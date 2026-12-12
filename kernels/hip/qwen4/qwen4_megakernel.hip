@@ -1447,30 +1447,20 @@ __device__ __forceinline__ float qwen4_v6_gemv_half_accum(
     return my_row;
 }
 
-#ifndef HIX2_QWEN4_SHARED_INCLUDE
-__shared__ struct {
-    uint64_t desc_va;
-    uint64_t out_va;
-    uint64_t out_off;
-    uint64_t x_i8_va;
-    float x_sc;
-    uint32_t rt_f32;
-} s_v6_slot[8];
-
-__device__ __forceinline__ float qwen4_v6_gemv_coop_accum(
-    bool allow_lds,
+template <int BATCH_W, typename GetDesc, typename StepTileFn, typename FlushBlkFn, typename FlushTailFn>
+__device__ __forceinline__ void qwen4_v6_run_coop_kt(
+    GetDesc&& get_desc,
     G_CPTR(Hix2Hi2V6Desc) desc,
     uint32_t rt,
     int sk_part,
     int s_splits,
     int n_kt,
-    uint64_t x_i8_va,
-    uint32_t vw,
-    uint32_t lane) {
-    float acc = 0.0f;
+    uint32_t lane,
+    StepTileFn&& step_tile,
+    FlushBlkFn&& flush_blk,
+    FlushTailFn&& flush_tail) {
+    static_assert(BATCH_W == 1 || BATCH_W == 2 || BATCH_W == 4, "BATCH_W must be 1, 2 or 4");
     G_CPTR(uint32_t) codes = reinterpret_cast<G_CPTR(uint32_t)>(desc->codes_va);
-    G_CPTR(uint32_t) tile_off = reinterpret_cast<G_CPTR(uint32_t)>(desc->tile_off_va);
-    G_CPTR(uint8_t) tile_cid = reinterpret_cast<G_CPTR(uint8_t)>(desc->tile_cid_va);
     uint32_t kt_cfg = static_cast<uint32_t>(s_splits) << 4;
     uint32_t blk_rem = 0x7FFFFFFFu;
     int kt = sk_part;
@@ -1492,51 +1482,174 @@ __device__ __forceinline__ float qwen4_v6_gemv_coop_accum(
     }
     asm volatile("" : "+v"(kt_cfg));
     asm volatile("" : "+v"(blk_rem));
-    int32_t iacc = 0;
+
+    uint32_t v_off32 = 0u;
+    uint32_t v_cid32 = 0u;
+    uint32_t meta_st = 0u; // [7:0] meta_idx, [15:8] meta_lim
+    asm volatile("" : "+v"(meta_st));
 
     #pragma nounroll
     while (kt < n_kt) {
-        const int x_off = kt * 4 + static_cast<int>(lane & 1u) * 2;
-        uint2 xv;
-        if (allow_lds) {
-            xv = *reinterpret_cast<L_CPTR(uint2)>(smem.fwht.s_xi8 + x_off);
-            asm volatile("" : "+v"(xv.x));
-        } else {
-            xv = *reinterpret_cast<G_CPTR(uint2)>(
-                reinterpret_cast<G_CPTR(uint32_t)>(x_i8_va) + x_off);
-        }
-        const int tid_tile = static_cast<int>(rt) * n_kt + kt;
-        const uint32_t off_u = hix2_readfirst_u32(tile_off[tid_tile]);
-        const int cid_t = static_cast<int>(hix2_readfirst_u32(static_cast<uint32_t>(tile_cid[tid_tile])));
-        uint32_t q0 = 0u, q1 = 0u;
-        hix2_v6_decode_tile_coop_w32_fn<false>(
-            [&]() __attribute__((always_inline)) {
-                return reinterpret_cast<G_CPTR(Hix2Hi2V6Desc)>(s_v6_slot[vw].desc_va);
-            },
-            (kt_cfg & (1u << 30)) != 0u, codes + off_u, cid_t, lane, q0, q1);
-        iacc = hix2_v6_sdot4(q0, xv.x, iacc);
-        iacc = hix2_v6_sdot4(q1, xv.y, iacc);
-
         const int kt_inc = static_cast<int>(kt_cfg & 0xFu);
-        kt += kt_inc;
-        if (--blk_rem == 0u || kt >= n_kt) {
-            const int tpb = static_cast<int>((kt_cfg >> 8) & 0xFFu);
-            if (tpb > 0) {
-                const int nbk = static_cast<int>((kt_cfg >> 16) & 0x3FFFu);
-                const int blk_idx = hix2_v6_div_blk(kt - kt_inc, tpb);
-                G_CPTR(Hix2Hi2V6Desc) bs_desc = reinterpret_cast<G_CPTR(Hix2Hi2V6Desc)>(s_v6_slot[vw].desc_va);
-                G_CPTR(uint16_t) bs_row = reinterpret_cast<G_CPTR(uint16_t)>(bs_desc->blk_scale_va)
-                    + static_cast<uint64_t>(rt * 16u + (lane >> 1)) * static_cast<uint64_t>(nbk);
-                acc += static_cast<float>(iacc) * hix2_h_bits2f(bs_row[blk_idx]);
-                iacc = 0;
-                blk_rem = (kt_inc == 1) ? static_cast<uint32_t>(tpb) : 1u;
-                const int sp = static_cast<int>((kt_cfg >> 4) & 0xFu);
-                if (kt_inc == 1 && sp > 1) kt += (sp - 1) * tpb;
+        const int sp = static_cast<int>((kt_cfg >> 4) & 0xFu);
+        const int tpb = static_cast<int>((kt_cfg >> 8) & 0xFFu);
+        const bool has_cb3_b = (kt_cfg & (1u << 30)) != 0u;
+        int meta_idx = static_cast<int>(meta_st & 0xFFu);
+        int meta_lim = static_cast<int>((meta_st >> 8) & 0xFFu);
+
+        if (meta_idx >= meta_lim) {
+            int kt_ln = kt + static_cast<int>(lane) * kt_inc;
+            if (kt_inc == 1 && tpb > 0) {
+                if (tpb <= 32 && ((tpb & (tpb - 1)) == 0)) {
+                    const int sh = __ffs(tpb) - 1;
+                    meta_lim = 32;
+                    const int blk_i = static_cast<int>(lane) >> sh;
+                    const int in_blk = static_cast<int>(lane) & (tpb - 1);
+                    kt_ln = kt + blk_i * (sp * tpb) + in_blk;
+                } else {
+                    const int rb = static_cast<int>(blk_rem);
+                    meta_lim = (rb < 32) ? rb : 32;
+                    kt_ln = kt + static_cast<int>(lane);
+                }
             } else {
-                acc += static_cast<float>(iacc);
+                meta_lim = 32;
+            }
+            meta_idx = 0;
+            const bool load_ok = (static_cast<int>(lane) < meta_lim) && (kt_ln < n_kt);
+            const int tid_tile = static_cast<int>(rt) * n_kt + kt_ln;
+            G_CPTR(Hix2Hi2V6Desc) md = get_desc();
+            G_CPTR(uint32_t) tile_off = reinterpret_cast<G_CPTR(uint32_t)>(md->tile_off_va);
+            G_CPTR(uint8_t) tile_cid = reinterpret_cast<G_CPTR(uint8_t)>(md->tile_cid_va);
+            v_off32 = load_ok ? tile_off[tid_tile] : 0u;
+            v_cid32 = load_ok ? static_cast<uint32_t>(tile_cid[tid_tile]) : 0u;
+        }
+
+        int b_cnt = 1;
+        if constexpr (BATCH_W == 1) {
+            const uint32_t mlane = static_cast<uint32_t>(meta_idx);
+            const uint32_t toff = hix2_readfirst_u32(hix2_v6_shfl_u32(v_off32, mlane));
+            const int cid_t = static_cast<int>(hix2_readfirst_u32(hix2_v6_shfl_u32(v_cid32, mlane)));
+            uint32_t q0 = 0u, q1 = 0u;
+            hix2_v6_decode_tile_coop_w32_fn<false>(
+                get_desc, has_cb3_b, codes + toff, cid_t, lane, q0, q1);
+            step_tile(kt, q0, q1);
+        } else {
+            if (kt_inc == 1) {
+                const int rem_kt = n_kt - kt;
+                b_cnt = (rem_kt < BATCH_W) ? rem_kt : BATCH_W;
+            } else {
+                if (kt + kt_inc < n_kt) b_cnt = 2;
+                if constexpr (BATCH_W == 4) {
+                    if (kt + 2 * kt_inc < n_kt) b_cnt = 3;
+                    if (kt + 3 * kt_inc < n_kt) b_cnt = 4;
+                }
+            }
+            const int rem_meta = meta_lim - meta_idx;
+            const int rem_blk = static_cast<int>(blk_rem);
+            if (rem_meta < b_cnt) b_cnt = rem_meta;
+            if (rem_blk < b_cnt) b_cnt = rem_blk;
+
+            auto issue_wlo = [&](int t) __attribute__((always_inline)) -> uint32_t {
+                const uint32_t mlane = static_cast<uint32_t>(meta_idx + t);
+                const uint32_t toff_o = hix2_readfirst_u32(hix2_v6_shfl_u32(v_off32, mlane));
+                const int cid_o = static_cast<int>(hix2_readfirst_u32(hix2_v6_shfl_u32(v_cid32, mlane)));
+                const uint32_t nw_p = (cid_o == 20) ? 26u
+                    : ((cid_o == 18 && !has_cb3_b) ? 30u
+                    : ((cid_o == 9) ? 32u : 0u));
+                return (lane < nw_p) ? hix2_v6_load_u32<false>(codes + toff_o + lane) : 0u;
+            };
+            const uint32_t w0 = issue_wlo(0);
+            const uint32_t w1 = (b_cnt > 1) ? issue_wlo(1) : 0u;
+            uint32_t w2 = 0u, w3 = 0u;
+            if constexpr (BATCH_W == 4) {
+                if (b_cnt > 2) w2 = issue_wlo(2);
+                if (b_cnt > 3) w3 = issue_wlo(3);
+            }
+
+            #pragma nounroll
+            for (int t = 0; t < b_cnt; ++t) {
+                const uint32_t mlane = static_cast<uint32_t>(meta_idx + t);
+                const uint32_t toff = hix2_readfirst_u32(hix2_v6_shfl_u32(v_off32, mlane));
+                const int cid_t = static_cast<int>(hix2_readfirst_u32(hix2_v6_shfl_u32(v_cid32, mlane)));
+                const uint32_t w_lo = (BATCH_W == 2)
+                    ? ((t == 0) ? w0 : w1)
+                    : ((t == 0) ? w0 : ((t == 1) ? w1 : ((t == 2) ? w2 : w3)));
+                uint32_t q0 = 0u, q1 = 0u;
+                hix2_v6_decode_tile_coop_w32_pre_fn<false>(
+                    get_desc, has_cb3_b, codes + toff, cid_t, lane, w_lo, q0, q1);
+                step_tile(kt + t * kt_inc, q0, q1);
             }
         }
+
+        const int last_kt = kt + (b_cnt - 1) * kt_inc;
+        kt += b_cnt * kt_inc;
+        meta_idx += b_cnt;
+        meta_st = static_cast<uint32_t>(meta_idx) | (static_cast<uint32_t>(meta_lim) << 8);
+        if (tpb > 0) {
+            blk_rem -= static_cast<uint32_t>(b_cnt);
+            if (blk_rem == 0u || kt >= n_kt) {
+                const int nbk = static_cast<int>((kt_cfg >> 16) & 0x3FFFu);
+                const int blk_idx = hix2_v6_div_blk(last_kt, tpb);
+                G_CPTR(Hix2Hi2V6Desc) bs_desc = get_desc();
+                G_CPTR(uint16_t) bs_row = reinterpret_cast<G_CPTR(uint16_t)>(bs_desc->blk_scale_va)
+                    + static_cast<uint64_t>(rt * 16u + (lane >> 1)) * static_cast<uint64_t>(nbk);
+                flush_blk(hix2_h_bits2f(bs_row[blk_idx]));
+                blk_rem = (kt_inc == 1) ? static_cast<uint32_t>(tpb) : 1u;
+                if (kt_inc == 1 && sp > 1) kt += (sp - 1) * tpb;
+            }
+        } else if (kt >= n_kt) {
+            flush_tail();
+        }
     }
+}
+
+#ifndef HIX2_QWEN4_SHARED_INCLUDE
+__shared__ struct {
+    uint64_t desc_va;
+    uint64_t out_va;
+    uint64_t out_off;
+    uint64_t x_i8_va;
+    float x_sc;
+    uint32_t rt_f32;
+} s_v6_slot[8];
+
+__device__ __forceinline__ float qwen4_v6_gemv_coop_accum(
+    bool allow_lds,
+    G_CPTR(Hix2Hi2V6Desc) desc,
+    uint32_t rt,
+    int sk_part,
+    int s_splits,
+    int n_kt,
+    uint64_t x_i8_va,
+    uint32_t vw,
+    uint32_t lane) {
+    float acc = 0.0f;
+    int32_t iacc = 0;
+    qwen4_v6_run_coop_kt<4>(
+        [&]() __attribute__((always_inline)) {
+            return reinterpret_cast<G_CPTR(Hix2Hi2V6Desc)>(s_v6_slot[vw].desc_va);
+        },
+        desc, rt, sk_part, s_splits, n_kt, lane,
+        [&](int kt_cur, uint32_t q0, uint32_t q1) __attribute__((always_inline)) {
+            const int x_off = kt_cur * 4 + static_cast<int>(lane & 1u) * 2;
+            uint2 xv;
+            if (allow_lds) {
+                xv = *reinterpret_cast<L_CPTR(uint2)>(smem.fwht.s_xi8 + x_off);
+                asm volatile("" : "+v"(xv.x));
+            } else {
+                xv = *reinterpret_cast<G_CPTR(uint2)>(
+                    reinterpret_cast<G_CPTR(uint32_t)>(x_i8_va) + x_off);
+            }
+            iacc = hix2_v6_sdot4(q0, xv.x, iacc);
+            iacc = hix2_v6_sdot4(q1, xv.y, iacc);
+        },
+        [&](float bs) __attribute__((always_inline)) {
+            acc += static_cast<float>(iacc) * bs;
+            iacc = 0;
+        },
+        [&]() __attribute__((always_inline)) {
+            acc += static_cast<float>(iacc);
+        });
     acc += hix2_shfl_xor_f32<1>(acc);
     return acc;
 }
@@ -1734,98 +1847,54 @@ __device__ __forceinline__ V6Reduced6 qwen4_v6_gemm_coop_m_fn(
     uint32_t vw,
     uint32_t lane) {
     float f0 = 0.f, f1 = 0.f, f2 = 0.f, f3 = 0.f, f4 = 0.f, f5 = 0.f;
-    G_CPTR(uint32_t) codes = reinterpret_cast<G_CPTR(uint32_t)>(desc->codes_va);
-    G_CPTR(uint32_t) tile_off = reinterpret_cast<G_CPTR(uint32_t)>(desc->tile_off_va);
-    G_CPTR(uint8_t) tile_cid = reinterpret_cast<G_CPTR(uint8_t)>(desc->tile_cid_va);
     const uint32_t k_cols = desc->k_cols;
-    uint32_t kt_cfg = static_cast<uint32_t>(s_splits) << 4;
-    uint32_t blk_rem = 0x7FFFFFFFu;
-    int kt = sk_part;
-    {
-        const uint64_t bs_va = desc->blk_scale_va;
-        const uint32_t blk_k = desc->blk_k;
-        const bool init_blk = (bs_va != 0ull) && (blk_k < k_cols) && (blk_k >= 16u);
-        const int init_tpb = init_blk ? static_cast<int>(blk_k >> 4) : 0;
-        const int init_nbk = (init_blk && init_tpb > 0) ? ((n_kt + init_tpb - 1) / init_tpb) : 0;
-        const bool init_split_blk = init_blk && (init_nbk >= s_splits);
-        const bool init_cb3 = (desc->flags & HIX2_HI2V6_FLAG_HAS_CB3) != 0u;
-        kt_cfg |= (init_split_blk ? 1u : static_cast<uint32_t>(s_splits))
-            | (static_cast<uint32_t>(init_tpb & 0xFF) << 8)
-            | (static_cast<uint32_t>(init_nbk & 0x3FFF) << 16)
-            | (init_cb3 ? (1u << 30) : 0u);
-        if (init_blk) blk_rem = init_split_blk ? static_cast<uint32_t>(init_tpb) : 1u;
-        if (init_split_blk) kt = sk_part * init_tpb;
-    }
-    asm volatile("" : "+v"(kt_cfg));
-    asm volatile("" : "+v"(blk_rem));
     int32_t i0 = 0, i1 = 0, i2 = 0, i3 = 0, i4 = 0, i5 = 0;
-
     G_CPTR(int8_t) x_i8_base = reinterpret_cast<G_CPTR(int8_t)>(x_i8_va);
     L_CPTR(int8_t) x_lds_base = reinterpret_cast<L_CPTR(int8_t)>(smem.sk.x_i8);
 
-    #pragma nounroll
-    while (kt < n_kt) {
-        const int tid_tile = static_cast<int>(rt) * n_kt + kt;
-        const uint32_t off_u = hix2_readfirst_u32(tile_off[tid_tile]);
-        const int cid_t = static_cast<int>(hix2_readfirst_u32(static_cast<uint32_t>(tile_cid[tid_tile])));
-        uint32_t q0 = 0u, q1 = 0u;
-        hix2_v6_decode_tile_coop_w32_fn<false>(
-            [&]() __attribute__((always_inline)) {
-                return reinterpret_cast<G_CPTR(Hix2Hi2V6Desc)>(smem.sk.m_slot[vw].desc_va);
-            },
-            (kt_cfg & (1u << 30)) != 0u, codes + off_u, cid_t, lane, q0, q1);
-
-        const uint32_t kt_b = static_cast<uint32_t>(kt) * 16u + (lane & 1u) * 8u;
-        auto do_tok = [&](uint32_t xr, int32_t& acc_i) __attribute__((always_inline)) {
-            const uint32_t byte_off = xr * k_cols + kt_b;
-            uint2 xv;
-            if (allow_lds) {
-                xv = *reinterpret_cast<L_CPTR(uint2)>(x_lds_base + byte_off);
-                asm volatile("" : "+v"(xv.x));
-            } else {
-                xv = *reinterpret_cast<G_CPTR(uint2)>(x_i8_base + byte_off);
-            }
-            acc_i = hix2_v6_sdot4(q0, xv.x, acc_i);
-            acc_i = hix2_v6_sdot4(q1, xv.y, acc_i);
-        };
-        do_tok(unpack10(xr_pack, 0u), i0);
-        if (m_act >= 2u) do_tok(unpack10(xr_pack, 1u), i1);
-        if (m_act >= 3u) do_tok(unpack10(xr_pack, 2u), i2);
-        if (m_act >= 4u) do_tok(unpack10(xr_pack, 3u), i3);
-        if (m_act >= 5u) do_tok(unpack10(xr_pack, 4u), i4);
-        if (m_act >= 6u) do_tok(unpack10(xr_pack, 5u), i5);
-
-        const int kt_inc = static_cast<int>(kt_cfg & 0xFu);
-        kt += kt_inc;
-        if (--blk_rem == 0u || kt >= n_kt) {
-            const int tpb = static_cast<int>((kt_cfg >> 8) & 0xFFu);
-            if (tpb > 0) {
-                const int nbk = static_cast<int>((kt_cfg >> 16) & 0x3FFFu);
-                const int blk_idx = hix2_v6_div_blk(kt - kt_inc, tpb);
-                G_CPTR(Hix2Hi2V6Desc) bs_desc = reinterpret_cast<G_CPTR(Hix2Hi2V6Desc)>(smem.sk.m_slot[vw].desc_va);
-                G_CPTR(uint16_t) bs_row = reinterpret_cast<G_CPTR(uint16_t)>(bs_desc->blk_scale_va)
-                    + static_cast<uint64_t>(rt * 16u + (lane >> 1)) * static_cast<uint64_t>(nbk);
-                const float bs = hix2_h_bits2f(bs_row[blk_idx]);
-                f0 += static_cast<float>(i0) * bs;
-                if (m_act >= 2u) f1 += static_cast<float>(i1) * bs;
-                if (m_act >= 3u) f2 += static_cast<float>(i2) * bs;
-                if (m_act >= 4u) f3 += static_cast<float>(i3) * bs;
-                if (m_act >= 5u) f4 += static_cast<float>(i4) * bs;
-                if (m_act >= 6u) f5 += static_cast<float>(i5) * bs;
-                i0 = 0; i1 = 0; i2 = 0; i3 = 0; i4 = 0; i5 = 0;
-                blk_rem = (kt_inc == 1) ? static_cast<uint32_t>(tpb) : 1u;
-                const int sp = static_cast<int>((kt_cfg >> 4) & 0xFu);
-                if (kt_inc == 1 && sp > 1) kt += (sp - 1) * tpb;
-            } else {
-                f0 += static_cast<float>(i0);
-                if (m_act >= 2u) f1 += static_cast<float>(i1);
-                if (m_act >= 3u) f2 += static_cast<float>(i2);
-                if (m_act >= 4u) f3 += static_cast<float>(i3);
-                if (m_act >= 5u) f4 += static_cast<float>(i4);
-                if (m_act >= 6u) f5 += static_cast<float>(i5);
-            }
-        }
-    }
+    qwen4_v6_run_coop_kt<1>(
+        [&]() __attribute__((always_inline)) {
+            return reinterpret_cast<G_CPTR(Hix2Hi2V6Desc)>(smem.sk.m_slot[vw].desc_va);
+        },
+        desc, rt, sk_part, s_splits, n_kt, lane,
+        [&](int kt_cur, uint32_t q0, uint32_t q1) __attribute__((always_inline)) {
+            const uint32_t kt_b = static_cast<uint32_t>(kt_cur) * 16u + (lane & 1u) * 8u;
+            auto do_tok = [&](uint32_t xr, int32_t& acc_i) __attribute__((always_inline)) {
+                const uint32_t byte_off = xr * k_cols + kt_b;
+                uint2 xv;
+                if (allow_lds) {
+                    xv = *reinterpret_cast<L_CPTR(uint2)>(x_lds_base + byte_off);
+                    asm volatile("" : "+v"(xv.x));
+                } else {
+                    xv = *reinterpret_cast<G_CPTR(uint2)>(x_i8_base + byte_off);
+                }
+                acc_i = hix2_v6_sdot4(q0, xv.x, acc_i);
+                acc_i = hix2_v6_sdot4(q1, xv.y, acc_i);
+            };
+            do_tok(unpack10(xr_pack, 0u), i0);
+            if (m_act >= 2u) do_tok(unpack10(xr_pack, 1u), i1);
+            if (m_act >= 3u) do_tok(unpack10(xr_pack, 2u), i2);
+            if (m_act >= 4u) do_tok(unpack10(xr_pack, 3u), i3);
+            if (m_act >= 5u) do_tok(unpack10(xr_pack, 4u), i4);
+            if (m_act >= 6u) do_tok(unpack10(xr_pack, 5u), i5);
+        },
+        [&](float bs) __attribute__((always_inline)) {
+            f0 += static_cast<float>(i0) * bs;
+            if (m_act >= 2u) f1 += static_cast<float>(i1) * bs;
+            if (m_act >= 3u) f2 += static_cast<float>(i2) * bs;
+            if (m_act >= 4u) f3 += static_cast<float>(i3) * bs;
+            if (m_act >= 5u) f4 += static_cast<float>(i4) * bs;
+            if (m_act >= 6u) f5 += static_cast<float>(i5) * bs;
+            i0 = 0; i1 = 0; i2 = 0; i3 = 0; i4 = 0; i5 = 0;
+        },
+        [&]() __attribute__((always_inline)) {
+            f0 += static_cast<float>(i0);
+            if (m_act >= 2u) f1 += static_cast<float>(i1);
+            if (m_act >= 3u) f2 += static_cast<float>(i2);
+            if (m_act >= 4u) f3 += static_cast<float>(i3);
+            if (m_act >= 5u) f4 += static_cast<float>(i4);
+            if (m_act >= 6u) f5 += static_cast<float>(i5);
+        });
 
     V6Reduced6 out = {0.f, 0.f, 0.f, 0.f, 0.f, 0.f};
     out.v0 = f0 + hix2_shfl_xor_f32<1>(f0);

@@ -293,7 +293,10 @@ fn serveHttpWithModel(
     }
     if (c.run_serve) {
         try banner_fn(c, eng, &autotuner, out);
-        try serveHttpLoop(c.allocator, c.serve_host, c.serve_port, eng.backend(), tok_ptr, srv_cfg, out);
+        serveHttpLoop(c.allocator, c.serve_host, c.serve_port, eng.backend(), tok_ptr, srv_cfg, out) catch |err| {
+            std.debug.print("[hix2-serve] fatal error from serveHttpLoop: {s}\n", .{@errorName(err)});
+            return err;
+        };
     }
 }
 

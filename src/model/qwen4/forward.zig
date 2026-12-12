@@ -3558,20 +3558,38 @@ pub fn submitLayerMoe(
             try self.device.submitKernelEx(rk.q, rk.k.moe_combine, .{ m_tot, 1, 1 }, .{ 256, 1, 1 }, 0, std.mem.asBytes(&mca), null, q_pipe);
         }
         try self.tp_group.?.allReduceF16Async(sub_out_vas[0..w], sub_out_vas[0..w], @as(usize, m_tot) * @as(usize, H), self.tp_queues[0..w]);
+        const fuse_next_norm = (l + 1 < num_layers) and !next_has_ple and (next_attn_norm_va != 0);
         for (0..w) |r| {
             const rk = self.rankAt(r);
-            const mlp_ca = abi.Hix2Qwen4HcCombineArgs{
-                .s_io_va = rk.scratch.s.va,
-                .sublayer_out_va = rk.scratch.sub_out.va,
-                .inj_logits_va = rk.scratch.hc_inj.va,
-                .m_tokens = m_tot,
-                .hidden_size = H,
-                .hc_count = HC,
-                .inv_hc = inv_hc,
-            };
-            try self.device.submitKernelEx(rk.q, rk.k.hc_combine, .{ m_tot, HC, 1 }, .{ 256, 1, 1 }, 0, std.mem.asBytes(&mlp_ca), null, q_pipe);
+            if (fuse_next_norm) {
+                const mlp_cna = abi.Hix2Qwen4HcCombineNormArgs{
+                    .s_io_va = rk.scratch.s.va,
+                    .sublayer_out_va = rk.scratch.sub_out.va,
+                    .inj_logits_va = rk.scratch.hc_inj.va,
+                    .norm_w_va = rk.w.layers[l + 1].attn_hc.norm.va,
+                    .s_hat_out_va = rk.scratch.s_hat.va,
+                    .m_tokens = m_tot,
+                    .hidden_size = H,
+                    .hc_count = HC,
+                    .inv_hc = inv_hc,
+                    .eps = mc.rms_norm_eps,
+                    .pad = 0,
+                };
+                try self.device.submitKernelEx(rk.q, rk.k.hc_combine_norm, .{ m_tot, HC, 1 }, .{ 256, 1, 1 }, 0, std.mem.asBytes(&mlp_cna), null, q_pipe);
+            } else {
+                const mlp_ca = abi.Hix2Qwen4HcCombineArgs{
+                    .s_io_va = rk.scratch.s.va,
+                    .sublayer_out_va = rk.scratch.sub_out.va,
+                    .inj_logits_va = rk.scratch.hc_inj.va,
+                    .m_tokens = m_tot,
+                    .hidden_size = H,
+                    .hc_count = HC,
+                    .inv_hc = inv_hc,
+                };
+                try self.device.submitKernelEx(rk.q, rk.k.hc_combine, .{ m_tot, HC, 1 }, .{ 256, 1, 1 }, 0, std.mem.asBytes(&mlp_ca), null, q_pipe);
+            }
         }
-        return false;
+        return fuse_next_norm;
     }
 }
 

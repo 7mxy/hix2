@@ -365,75 +365,9 @@ __device__ __forceinline__ void v6_gemm_decode_coop_pre(
     uint32_t w_lo,
     uint32_t& q0_out,
     uint32_t& q1_out) {
-    uint32_t ln = lane;
-    asm volatile("" : "+v"(ln));
-    if (cid_t == 20) {
-        int s0 = static_cast<int>(2u * ln + 1u) * 9 - 24;
-        if (s0 < 0) s0 += 576;
-        const uint32_t wi0 = static_cast<uint32_t>(s0 >> 5);
-        const uint32_t sb0 = static_cast<uint32_t>(s0 & 31);
-        const uint32_t wi1 = (wi0 + 1u < 18u) ? (wi0 + 1u) : 0u;
-        const uint32_t wa = hix2_v6_shfl_u32(w_lo, wi0);
-        const uint32_t wb = hix2_v6_shfl_u32(w_lo, wi1);
-        const uint64_t pair = (static_cast<uint64_t>(wa) << 32) | static_cast<uint64_t>(wb);
-        const uint32_t x0 = static_cast<uint32_t>(pair >> (40u - sb0)) & 0xFFFFFFu;
-        const uint32_t x1 = static_cast<uint32_t>(pair >> (31u - sb0)) & 0xFFFFFFu;
-        const uint32_t f_raw = hix2_v6_shfl_u32(w_lo, 18u + (ln >> 2));
-        const uint32_t f_sh = f_raw >> ((ln & 3u) * 2u);
-        const uint32_t h = ln & 1u;
-        const uint32_t k0 = h ? kHix2V6U24K0[2] : kHix2V6U24K0[0];
-        const uint32_t k1 = h ? kHix2V6U24K0[3] : kHix2V6U24K0[1];
-        const uint32_t vz = hix2_v6_vz_from_v(w_lo);
-        const uint32_t l1 = kHix2V6Cid20Lut[1] ^ vz;
-        const uint32_t l3 = kHix2V6Cid20Lut[3] ^ vz;
-        const uint32_t l5 = kHix2V6Cid20Lut[5] ^ vz;
-        const uint32_t l7 = kHix2V6Cid20Lut[7] ^ vz;
-        q0_out = hix2_v6_decode_cid20_k_luts(x0, f_sh & 0x01010101u, k0, l1, l3, l5, l7);
-        q1_out = hix2_v6_decode_cid20_k_luts(x1, (f_sh >> 1) & 0x01010101u, k1, l1, l3, l5, l7);
-        return;
-    }
-    if (cid_t == 18 && !has_cb3) {
-        int s0 = static_cast<int>(2u * ln + 1u) * 7 - 24;
-        if (s0 < 0) s0 += 448;
-        const uint32_t wi0 = static_cast<uint32_t>(s0 >> 5);
-        const uint32_t sb0 = static_cast<uint32_t>(s0 & 31);
-        const uint32_t wi1 = (wi0 + 1u < 14u) ? (wi0 + 1u) : 0u;
-        const uint32_t wa = hix2_v6_shfl_u32(w_lo, wi0);
-        const uint32_t wb = hix2_v6_shfl_u32(w_lo, wi1);
-        const uint64_t pair = (static_cast<uint64_t>(wa) << 32) | static_cast<uint64_t>(wb);
-        const uint32_t x0 = static_cast<uint32_t>(pair >> (40u - sb0)) & 0xFFFFFFu;
-        const uint32_t x1 = static_cast<uint32_t>(pair >> (33u - sb0)) & 0xFFFFFFu;
-        const uint32_t f_raw = hix2_v6_shfl_u32(w_lo, 14u + (ln >> 1));
-        const uint32_t h = ln & 1u;
-        const uint32_t f_sh = f_raw >> (h * 4u);
-        const uint32_t k0 = h ? kHix2V6U24K0[2] : kHix2V6U24K0[0];
-        const uint32_t k1 = h ? kHix2V6U24K0[3] : kHix2V6U24K0[1];
-        const uint32_t vz = hix2_v6_vz_from_v(w_lo);
-        const uint32_t a1 = kHix2V6Cid18Lut[1] ^ vz;
-        const uint32_t b1 = kHix2V6Cid18Lut[3] ^ vz;
-        q0_out = hix2_v6_decode_cid18_k_luts(x0, f_sh & 0x03030303u, k0, a1, b1);
-        q1_out = hix2_v6_decode_cid18_k_luts(x1, (f_sh >> 2) & 0x03030303u, k1, a1, b1);
-        return;
-    }
-    if (cid_t == 9) {
-        const uint32_t r = ln >> 1;
-        const uint32_t h = ln & 1u;
-        const uint32_t cur = hix2_v6_shfl_u32(w_lo, r);
-        const uint32_t prev = hix2_v6_shfl_u32(w_lo, (r == 0u) ? 15u : (r - 1u));
-        const uint32_t fw = hix2_v6_shfl_u32(w_lo, 16u + r);
-        const uint32_t x0 = h ? (cur >> 8) : hix2_v_perm_u32(prev, cur, 0x06050403u);
-        const uint32_t x1 = h ? cur : hix2_v_perm_u32(prev, cur, 0x05040302u);
-        const uint32_t f0 = (h ? (fw >> 2) : (fw << 2)) & 0x0C0C0C0Cu;
-        const uint32_t f1 = (h ? (fw >> 4) : fw) & 0x0C0C0C0Cu;
-        const uint32_t k0 = h ? kHix2V6U24K0[2] : kHix2V6U24K0[0];
-        const uint32_t k1 = h ? kHix2V6U24K0[3] : kHix2V6U24K0[1];
-        q0_out = hix2_v6_decode_cid9_k(x0, f0, k0);
-        q1_out = hix2_v6_decode_cid9_k(x1, f1, k1);
-        return;
-    }
-    hix2_v6_decode_tile_coop_w32_fn<false>(
+    hix2_v6_decode_tile_coop_w32_pre_fn<false>(
         [&]() __attribute__((always_inline)) { return desc; },
-        has_cb3, tile_ptr, cid_t, lane, q0_out, q1_out);
+        has_cb3, tile_ptr, cid_t, lane, w_lo, q0_out, q1_out);
 }
 
 template <int BM, bool HAS_BLK_SCALE, bool SPLIT_K>
@@ -581,44 +515,30 @@ __device__ __forceinline__ void v6_gemm_a8_loop(
                             toff_lane = tile_off[tid_tile];
                             tcid_lane = static_cast<uint32_t>(tile_cid[tid_tile]);
                         }
-                        if constexpr (BM == 64) {
+                        #pragma nounroll
+                        for (int kb = 0; kb < n_tiles_load; kb += 4) {
+                            const int b_cnt = (n_tiles_load - kb < 4) ? (n_tiles_load - kb) : 4;
+                            auto issue_wlo = [&](int t, uint32_t& toff_o, int& cid_o, uint32_t& wlo_o) __attribute__((always_inline)) {
+                                toff_o = hix2_readfirst_u32(hix2_v6_shfl_u32(toff_lane, static_cast<uint32_t>(kb + t)));
+                                cid_o = static_cast<int>(hix2_readfirst_u32(hix2_v6_shfl_u32(tcid_lane, static_cast<uint32_t>(kb + t))));
+                                const uint32_t nw_p = (cid_o == 20) ? 26u : ((cid_o == 18 && !has_cb3) ? 30u : ((cid_o == 9) ? 32u : 0u));
+                                wlo_o = (lane < nw_p) ? codes[toff_o + lane] : 0u;
+                            };
+                            uint32_t to0 = 0u, to1 = 0u, to2 = 0u, to3 = 0u;
+                            int c0 = 0, c1 = 0, c2 = 0, c3 = 0;
+                            uint32_t w0 = 0u, w1 = 0u, w2 = 0u, w3 = 0u;
+                            issue_wlo(0, to0, c0, w0);
+                            if (b_cnt > 1) issue_wlo(1, to1, c1, w1);
+                            if (b_cnt > 2) issue_wlo(2, to2, c2, w2);
+                            if (b_cnt > 3) issue_wlo(3, to3, c3, w3);
                             #pragma nounroll
-                            for (int kb = 0; kb < n_tiles_load; kb += 4) {
-                                const int b_cnt = (n_tiles_load - kb < 4) ? (n_tiles_load - kb) : 4;
-                                auto issue_wlo = [&](int t, uint32_t& toff_o, int& cid_o, uint32_t& wlo_o) __attribute__((always_inline)) {
-                                    toff_o = hix2_readfirst_u32(hix2_v6_shfl_u32(toff_lane, static_cast<uint32_t>(kb + t)));
-                                    cid_o = static_cast<int>(hix2_readfirst_u32(hix2_v6_shfl_u32(tcid_lane, static_cast<uint32_t>(kb + t))));
-                                    const uint32_t nw_p = (cid_o == 20) ? 26u : ((cid_o == 18 && !has_cb3) ? 30u : ((cid_o == 9) ? 32u : 0u));
-                                    wlo_o = (lane < nw_p) ? codes[toff_o + lane] : 0u;
-                                };
-                                uint32_t to0 = 0u, to1 = 0u, to2 = 0u, to3 = 0u;
-                                int c0 = 0, c1 = 0, c2 = 0, c3 = 0;
-                                uint32_t w0 = 0u, w1 = 0u, w2 = 0u, w3 = 0u;
-                                issue_wlo(0, to0, c0, w0);
-                                if (b_cnt > 1) issue_wlo(1, to1, c1, w1);
-                                if (b_cnt > 2) issue_wlo(2, to2, c2, w2);
-                                if (b_cnt > 3) issue_wlo(3, to3, c3, w3);
-                                #pragma nounroll
-                                for (int t = 0; t < b_cnt; ++t) {
-                                    const int kt_loc = kb + t;
-                                    const uint32_t toff = (t == 0) ? to0 : ((t == 1) ? to1 : ((t == 2) ? to2 : to3));
-                                    const int cid_t = (t == 0) ? c0 : ((t == 1) ? c1 : ((t == 2) ? c2 : c3));
-                                    const uint32_t w_lo = (t == 0) ? w0 : ((t == 1) ? w1 : ((t == 2) ? w2 : w3));
-                                    uint32_t q0 = 0u, q1 = 0u;
-                                    v6_gemm_decode_coop_pre(desc, codes + toff, cid_t, has_cb3, lane, w_lo, q0, q1);
-                                    const int row = r_loc * 16 + static_cast<int>(lane >> 1);
-                                    const int kw0 = kt_loc * 4 + static_cast<int>((lane & 1u) * 2u);
-                                    lds_w[kw0 + 0][row] = q0;
-                                    lds_w[kw0 + 1][row] = q1;
-                                }
-                            }
-                        } else {
-                            #pragma nounroll
-                            for (int kt_loc = 0; kt_loc < n_tiles_load; ++kt_loc) {
-                                const uint32_t toff = hix2_readfirst_u32(hix2_v6_shfl_u32(toff_lane, static_cast<uint32_t>(kt_loc)));
-                                const int cid_t = static_cast<int>(hix2_readfirst_u32(hix2_v6_shfl_u32(tcid_lane, static_cast<uint32_t>(kt_loc))));
+                            for (int t = 0; t < b_cnt; ++t) {
+                                const int kt_loc = kb + t;
+                                const uint32_t toff = (t == 0) ? to0 : ((t == 1) ? to1 : ((t == 2) ? to2 : to3));
+                                const int cid_t = (t == 0) ? c0 : ((t == 1) ? c1 : ((t == 2) ? c2 : c3));
+                                const uint32_t w_lo = (t == 0) ? w0 : ((t == 1) ? w1 : ((t == 2) ? w2 : w3));
                                 uint32_t q0 = 0u, q1 = 0u;
-                                v6_gemm_decode_coop(desc, codes + toff, cid_t, has_cb3, lane, q0, q1);
+                                v6_gemm_decode_coop_pre(desc, codes + toff, cid_t, has_cb3, lane, w_lo, q0, q1);
                                 const int row = r_loc * 16 + static_cast<int>(lane >> 1);
                                 const int kw0 = kt_loc * 4 + static_cast<int>((lane & 1u) * 2u);
                                 lds_w[kw0 + 0][row] = q0;

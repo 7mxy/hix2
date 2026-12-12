@@ -1414,33 +1414,30 @@ pub const MtpRuntime = struct {
                     const sel_cnts_va = if (use_sparse != 0) rk.scratch.qsa_sel_counts.va + toff * 4 else 0;
                     const attn_opts = if (bi == 0) q_pipe else q_par;
                     if (len_i > 8 and !active_capture and h_kv > 0 and (h_q % h_kv) == 0 and (h_q / h_kv) <= 8 and D == 256) {
-                        var sub_off: u32 = 0;
-                        while (sub_off < len_i) {
-                            const sub_m: u32 = @min(len_i - sub_off, engine.max_split_toks);
-                            const tile_q: u32 = if (sub_m >= 12) 16 else 4;
-                            const sub_splits = prefill_heuristics.computeAttnSplits(cu_count, sub_m, tile_q, h_kv, span, 16, 4, @intCast(types.qsa_max_splits));
-                            try forward.submitQsaAttnPrefill(
-                                engine,
-                                rk,
-                                qsa_kv_va,
-                                qsa_bt_va,
-                                if (use_sparse != 0) sel_blks_va + @as(u64, sub_off) * @as(u64, max_sel) * 4 else 0,
-                                if (use_sparse != 0) sel_cnts_va + @as(u64, sub_off) * 4 else 0,
-                                toff + sub_off,
-                                sub_m,
-                                it.pos_start + sub_off,
-                                seq_len_total,
-                                use_sparse,
-                                max_sel,
-                                sub_splits,
-                                0,
-                                prefill_threads,
-                                if (sub_off == 0) attn_opts else q_pipe,
-                            );
-                            if (sub_splits > 1) {
-                                try forward.submitQsaAttnReduce(engine, rk, toff + sub_off, sub_m, 0, sub_splits, q_pipe);
-                            }
-                            sub_off += sub_m;
+                        const n_splits_i: u32 = if (len_i > engine.max_split_toks) 1 else blk: {
+                            const tile_q: u32 = if (len_i >= 12) 8 else 4;
+                            break :blk prefill_heuristics.computeAttnSplits(cu_count, len_i, tile_q, h_kv, span, 16, 4, @intCast(types.qsa_max_splits));
+                        };
+                        try forward.submitQsaAttnPrefill(
+                            engine,
+                            rk,
+                            qsa_kv_va,
+                            qsa_bt_va,
+                            sel_blks_va,
+                            sel_cnts_va,
+                            toff,
+                            len_i,
+                            it.pos_start,
+                            seq_len_total,
+                            use_sparse,
+                            max_sel,
+                            n_splits_i,
+                            0,
+                            prefill_threads,
+                            attn_opts,
+                        );
+                        if (n_splits_i > 1) {
+                            try forward.submitQsaAttnReduce(engine, rk, toff, len_i, 0, n_splits_i, q_pipe);
                         }
                     } else {
                         const can_split = (len_i <= engine.max_split_toks) and

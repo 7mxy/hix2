@@ -314,6 +314,60 @@ __device__ __forceinline__ void hix2_p2p_sum_f16(
     }
 }
 
+__device__ __forceinline__ void hix2_p2p_gather_f16(
+    G_CPTR(Hix2P2pState) ps,
+    uint32_t seq,
+    G_CPTR(uint16_t) self_f16,
+    G_PTR(uint16_t) dst_f16,
+    uint32_t m_tokens,
+    uint32_t local_cols,
+    uint32_t gid,
+    uint32_t gstride) {
+    const uint32_t rank = ps->rank;
+    const uint32_t world = ps->world;
+    const uint32_t slot = seq & 1u;
+    if (((reinterpret_cast<uint64_t>(self_f16) & 15ull) == 0ull) &&
+        ((reinterpret_cast<uint64_t>(dst_f16) & 15ull) == 0ull) &&
+        ((local_cols & 7u) == 0u)) {
+        const uint32_t loc_v4 = local_cols >> 3;
+        const uint32_t full_v4 = world * loc_v4;
+        const uint64_t max_u4 = ps->max_bytes >> 4;
+        G_CPTR(uint4) mine4 = reinterpret_cast<G_CPTR(uint4)>(ps->peer_stage_va[rank]) +
+                              (static_cast<uint64_t>(slot) * world) * max_u4;
+        G_CPTR(uint4) self4 = reinterpret_cast<G_CPTR(uint4)>(self_f16);
+        G_PTR(uint4) dst4 = reinterpret_cast<G_PTR(uint4)>(dst_f16);
+        for (uint32_t j = 0u; j < world; ++j) {
+            G_CPTR(uint4) src_j = (j == rank)
+                ? self4
+                : (mine4 + static_cast<uint64_t>(j) * max_u4);
+            for (uint32_t t = 0u; t < m_tokens; ++t) {
+                G_CPTR(uint4) s_row = src_j + static_cast<uint64_t>(t) * loc_v4;
+                G_PTR(uint4) d_row = dst4 + static_cast<uint64_t>(t) * full_v4 + static_cast<uint64_t>(j) * loc_v4;
+                for (uint32_t c = gid; c < loc_v4; c += gstride) {
+                    d_row[c] = s_row[c];
+                }
+            }
+        }
+    } else {
+        const uint32_t full_cols = world * local_cols;
+        const uint64_t max_u16 = ps->max_bytes >> 1;
+        G_CPTR(uint16_t) mine = reinterpret_cast<G_CPTR(uint16_t)>(ps->peer_stage_va[rank]) +
+                                (static_cast<uint64_t>(slot) * world) * max_u16;
+        for (uint32_t j = 0u; j < world; ++j) {
+            G_CPTR(uint16_t) src_j = (j == rank)
+                ? self_f16
+                : (mine + static_cast<uint64_t>(j) * max_u16);
+            for (uint32_t t = 0u; t < m_tokens; ++t) {
+                G_CPTR(uint16_t) s_row = src_j + static_cast<uint64_t>(t) * local_cols;
+                G_PTR(uint16_t) d_row = dst_f16 + static_cast<uint64_t>(t) * full_cols + static_cast<uint64_t>(j) * local_cols;
+                for (uint32_t c = gid; c < local_cols; c += gstride) {
+                    d_row[c] = s_row[c];
+                }
+            }
+        }
+    }
+}
+
 __device__ __forceinline__ bool hix2_p2p_argmax_m_cta0(
     G_CPTR(Hix2P2pState) ps,
     const float* s_best_v,
@@ -346,7 +400,7 @@ __device__ __forceinline__ bool hix2_p2p_argmax_m_cta0(
         if (tid < m_rows) out_idx[tid] = s_best_idx[tid];
         return true;
     }
-    asm volatile("buffer_gl1_inv\n\tbuffer_gl0_inv\n\ts_waitcnt vmcnt(0)" ::: "memory");
+    asm volatile("buffer_gl1_inv\n\tbuffer_gl0_inv\n\ts_dcache_inv\n\ts_waitcnt vmcnt(0) lgkmcnt(0)" ::: "memory");
     G_CPTR(Hix2P2pValIdxPair) mine = reinterpret_cast<G_CPTR(Hix2P2pValIdxPair)>(ps->peer_stage_va[rank]) +
                                      (static_cast<uint64_t>(slot) * world) * max_pairs;
     if (tid < m_rows) {

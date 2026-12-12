@@ -1131,7 +1131,7 @@ pub const Qwen4Weights = struct {
         }
         const blob_ext: []const u8 = if (mc.quant_format.isHi2V6()) "hi2v6blob" else "hi2v5blob";
 
-        const sh = try types.Qwen4ShardingPlan.initWithOptions(&mc, tp_world, tp_rank, !cfg.enable_megakernel);
+        const sh = try types.Qwen4ShardingPlan.initWithOptions(&mc, tp_world, tp_rank, true);
 
         var ple_total_bytes: u64 = 0;
         for (stream.entries) |ent| {

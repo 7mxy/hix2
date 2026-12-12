@@ -16,7 +16,7 @@ comptime {
     if (@sizeOf(abi.Hix2Qwen4MegaSlotLayerState) != 48) @compileError("Hix2Qwen4MegaSlotLayerState size mismatch");
     if (@sizeOf(abi.Hix2Qwen4StepPacket) != 128) @compileError("Hix2Qwen4StepPacket size mismatch");
     if (@offsetOf(abi.Hix2Qwen4StepPacket, "complete_seq") != 64) @compileError("Hix2Qwen4StepPacket cacheline split mismatch");
-    if (@sizeOf(abi.Hix2Qwen4MegaState) != 744) @compileError("Hix2Qwen4MegaState size mismatch");
+    if (@sizeOf(abi.Hix2Qwen4MegaState) != 768) @compileError("Hix2Qwen4MegaState size mismatch");
     if (@sizeOf(abi.Hix2Qwen4MegaLaunchArgs) != 8) @compileError("Hix2Qwen4MegaLaunchArgs size mismatch");
     if (@alignOf(abi.Hix2Qwen4MegaLayerDesc) != 8) @compileError("Hix2Qwen4MegaLayerDesc align mismatch");
     if (@alignOf(abi.Hix2Qwen4MegaSlotLayerState) != 8) @compileError("Hix2Qwen4MegaSlotLayerState align mismatch");
@@ -24,7 +24,7 @@ comptime {
     if (@alignOf(abi.Hix2Qwen4MegaState) != 8) @compileError("Hix2Qwen4MegaState align mismatch");
     if (@sizeOf(abi.Hix2Qwen4VerifyStepPacket) != 128) @compileError("Hix2Qwen4VerifyStepPacket size mismatch");
     if (@offsetOf(abi.Hix2Qwen4VerifyStepPacket, "done_seq") != 64) @compileError("Hix2Qwen4VerifyStepPacket cacheline split mismatch");
-    if (@sizeOf(abi.Hix2Qwen4VerifyState) != 832) @compileError("Hix2Qwen4VerifyState size mismatch");
+    if (@sizeOf(abi.Hix2Qwen4VerifyState) != 856) @compileError("Hix2Qwen4VerifyState size mismatch");
     if (@sizeOf(abi.Hix2Qwen4VerifyLaunchArgs) != 8) @compileError("Hix2Qwen4VerifyLaunchArgs size mismatch");
     if (@alignOf(abi.Hix2Qwen4VerifyStepPacket) != 8) @compileError("Hix2Qwen4VerifyStepPacket align mismatch");
     if (@alignOf(abi.Hix2Qwen4VerifyState) != 8) @compileError("Hix2Qwen4VerifyState align mismatch");
@@ -117,6 +117,8 @@ pub const ScratchBuildInput = struct {
     s_va: u64,
     s_hat_va: u64,
     hc_u_va: u64,
+    hc_u_shard_va: u64 = 0,
+    hc_out_shard_va: u64 = 0,
     hc_inj_va: u64,
     blk_in_va: u64,
     sub_out_va: u64,
@@ -203,6 +205,9 @@ pub const BuildConfig = struct {
     qsa_q_row_off: u32 = 0,
     qsa_kv_row_off: u32 = 0,
     moe_sh_row_off: u32 = 0,
+    hc_r_local: u32 = 0,
+    hc_h_local: u32 = 0,
+    hc_h_off: u32 = 0,
 };
 
 pub const StepOut = struct {
@@ -254,6 +259,9 @@ pub const VerifyBuildConfig = struct {
     qsa_q_row_off: u32 = 0,
     qsa_kv_row_off: u32 = 0,
     moe_sh_row_off: u32 = 0,
+    hc_r_local: u32 = 0,
+    hc_h_local: u32 = 0,
+    hc_h_off: u32 = 0,
 };
 
 pub const VerifyStepOut = struct {
@@ -505,7 +513,11 @@ pub fn buildMegaState(
         .qsa_q_row_off = cfg.qsa_q_row_off,
         .qsa_kv_row_off = cfg.qsa_kv_row_off,
         .moe_sh_row_off = cfg.moe_sh_row_off,
-        .pad_tp_end = 0,
+        .hc_r_local = resolveOr(cfg.hc_r_local, mc.hc_lowrank),
+        .hc_u_shard_va = cfg.scratch.hc_u_shard_va,
+        .hc_out_shard_va = cfg.scratch.hc_out_shard_va,
+        .hc_h_local = resolveOr(cfg.hc_h_local, mc.hidden_size),
+        .hc_h_off = cfg.hc_h_off,
     };
 }
 
@@ -944,7 +956,11 @@ pub fn buildVerifyState(
         .qsa_q_row_off = cfg.qsa_q_row_off,
         .qsa_kv_row_off = cfg.qsa_kv_row_off,
         .moe_sh_row_off = cfg.moe_sh_row_off,
-        .pad_verify_end = 0,
+        .hc_r_local = resolveOr(cfg.hc_r_local, mc.hc_lowrank),
+        .hc_u_shard_va = cfg.scratch.hc_u_shard_va,
+        .hc_out_shard_va = cfg.scratch.hc_out_shard_va,
+        .hc_h_local = resolveOr(cfg.hc_h_local, mc.hidden_size),
+        .hc_h_off = cfg.hc_h_off,
     };
 }
 
@@ -1341,7 +1357,7 @@ test "qwen4 megakernel ABI sizes and cacheline packet alignment" {
     try std.testing.expectEqual(@as(usize, 48), @sizeOf(abi.Hix2Qwen4MegaSlotLayerState));
     try std.testing.expectEqual(@as(usize, 128), @sizeOf(abi.Hix2Qwen4StepPacket));
     try std.testing.expectEqual(@as(usize, 64), @offsetOf(abi.Hix2Qwen4StepPacket, "complete_seq"));
-    try std.testing.expectEqual(@as(usize, 744), @sizeOf(abi.Hix2Qwen4MegaState));
+    try std.testing.expectEqual(@as(usize, 768), @sizeOf(abi.Hix2Qwen4MegaState));
     try std.testing.expectEqual(@as(usize, 8), @sizeOf(abi.Hix2Qwen4MegaLaunchArgs));
 
     var pkt_mem: [128]u8 align(64) = std.mem.zeroes([128]u8);
@@ -1353,7 +1369,7 @@ test "qwen4 megakernel ABI sizes and cacheline packet alignment" {
     try std.testing.expectEqual(@as(u64, 0), (hal.Signal{ .handle_va = 0, .host_ptr = null }).valueVa());
     try std.testing.expectEqual(@as(usize, 128), @sizeOf(abi.Hix2Qwen4VerifyStepPacket));
     try std.testing.expectEqual(@as(usize, 64), @offsetOf(abi.Hix2Qwen4VerifyStepPacket, "done_seq"));
-    try std.testing.expectEqual(@as(usize, 832), @sizeOf(abi.Hix2Qwen4VerifyState));
+    try std.testing.expectEqual(@as(usize, 856), @sizeOf(abi.Hix2Qwen4VerifyState));
     try std.testing.expectEqual(@as(usize, 8), @sizeOf(abi.Hix2Qwen4VerifyLaunchArgs));
     try std.testing.expect(SUPPORTS_TP);
     try std.testing.expect(SUPPORTS_HI2_V6);

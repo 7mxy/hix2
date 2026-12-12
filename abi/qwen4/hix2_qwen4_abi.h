@@ -850,7 +850,11 @@ struct Hix2Qwen4MegaState {
     uint32_t qsa_q_row_off;            /* global row offset of QSA Q slice */
     uint32_t qsa_kv_row_off;           /* global row offset of QSA K/V slices */
     uint32_t moe_sh_row_off;           /* global row offset of MoE shared gate/up */
-    uint32_t pad_tp_end;
+    uint32_t hc_r_local;               /* local HC low-rank rows when HC is TP-sharded */
+    uint64_t hc_u_shard_va;            /* [max_m, hc_r_local] F16 scratch */
+    uint64_t hc_out_shard_va;          /* [max_m, hc_h_local] F16 scratch */
+    uint32_t hc_h_local;               /* local HC hidden cols when HC is TP-sharded */
+    uint32_t hc_h_off;                 /* global HC hidden col offset */
 };
 
 struct Hix2Qwen4MegaLaunchArgs {
@@ -1020,7 +1024,11 @@ struct Hix2Qwen4VerifyState {
     uint32_t qsa_q_row_off;
     uint32_t qsa_kv_row_off;
     uint32_t moe_sh_row_off;
-    uint32_t pad_verify_end;
+    uint32_t hc_r_local;
+    uint64_t hc_u_shard_va;
+    uint64_t hc_out_shard_va;
+    uint32_t hc_h_local;
+    uint32_t hc_h_off;
 };
 
 struct Hix2Qwen4VerifyLaunchArgs {
@@ -1480,11 +1488,11 @@ static_assert(sizeof(struct Hix2Qwen4MegaLayerDesc) == 344, "Hix2Qwen4MegaLayerD
 static_assert(sizeof(struct Hix2Qwen4MegaSlotLayerState) == 48, "Hix2Qwen4MegaSlotLayerState size");
 static_assert(sizeof(struct Hix2Qwen4StepPacket) == 128, "Hix2Qwen4StepPacket size");
 static_assert(__builtin_offsetof(struct Hix2Qwen4StepPacket, complete_seq) == 64, "Hix2Qwen4StepPacket cacheline split");
-static_assert(sizeof(struct Hix2Qwen4MegaState) == 744, "Hix2Qwen4MegaState size");
+static_assert(sizeof(struct Hix2Qwen4MegaState) == 768, "Hix2Qwen4MegaState size");
 static_assert(sizeof(struct Hix2Qwen4MegaLaunchArgs) == 8, "Hix2Qwen4MegaLaunchArgs size");
 static_assert(sizeof(struct Hix2Qwen4VerifyStepPacket) == 128, "Hix2Qwen4VerifyStepPacket size");
 static_assert(__builtin_offsetof(struct Hix2Qwen4VerifyStepPacket, done_seq) == 64, "Hix2Qwen4VerifyStepPacket cacheline split");
-static_assert(sizeof(struct Hix2Qwen4VerifyState) == 832, "Hix2Qwen4VerifyState size");
+static_assert(sizeof(struct Hix2Qwen4VerifyState) == 856, "Hix2Qwen4VerifyState size");
 static_assert(sizeof(struct Hix2Qwen4VerifyLaunchArgs) == 8, "Hix2Qwen4VerifyLaunchArgs size");
 static_assert(sizeof(struct Hix2Qwen4HcCombineNormArgs) == 64, "Hix2Qwen4HcCombineNormArgs size");
 static_assert(sizeof(struct Hix2Qwen4MoeHcCombineNormArgs) == 96, "Hix2Qwen4MoeHcCombineNormArgs size");

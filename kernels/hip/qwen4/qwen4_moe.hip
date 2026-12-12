@@ -660,6 +660,7 @@ void hix2_qwen4_moe_hc_combine_norm_prefill_f16(Hix2Qwen4MoeHcCombineNormArgs ar
     __shared__ float lds_sq[4][8];
     __shared__ float s_rw[16];
     __shared__ float s_alpha[4];
+    __shared__ uint32_t lds_sub[512][4];
     const uint32_t t = static_cast<uint32_t>(blockIdx.x);
     if (t >= args.m_tokens) return;
 
@@ -823,6 +824,123 @@ void hix2_qwen4_moe_hc_combine_norm_prefill_f16(Hix2Qwen4MoeHcCombineNormArgs ar
                         ow[j] = hix2_pack_h2_bits((f0 * ir) * (1.0f + w0), (f1 * ir) * (1.0f + w1));
                     }
                     sh4_base[static_cast<uint64_t>(c) * nv4 + tid] = make_uint4(ow[0], ow[1], ow[2], ow[3]);
+                }
+            }
+        }
+        return;
+    }
+
+    if (H <= 4096u && (H & 7u) == 0u && K <= 16u && HC <= 4u &&
+        ((args.routed_outs_va | args.shared_out_va | args.s_io_va) & 15ull) == 0ull &&
+        (args.next_norm_w_va == 0ull || ((args.next_norm_w_va | args.s_hat_out_va) & 15ull) == 0ull)) {
+        const uint32_t nv4 = H >> 3;
+        G_CPTR(uint4) sh4 = reinterpret_cast<G_CPTR(uint4)>(shared);
+        G_CPTR(uint4) rt4 = reinterpret_cast<G_CPTR(uint4)>(routed);
+        #pragma unroll
+        for (int p = 0; p < 2; ++p) {
+            const uint32_t idx = tid + static_cast<uint32_t>(p) * 256u;
+            if (idx < nv4) {
+                float acc[8];
+                const uint4 sv = sh4[idx];
+                const uint32_t sw[4] = { sv.x, sv.y, sv.z, sv.w };
+                #pragma unroll
+                for (int j = 0; j < 4; ++j) {
+                    float a, b;
+                    hix2_unpack_h2_word(sw[j], a, b);
+                    acc[2 * j] = sg * a;
+                    acc[2 * j + 1] = sg * b;
+                }
+                for (uint32_t k = 0u; k < K; ++k) {
+                    const float w = s_rw[k];
+                    const uint4 rv = rt4[static_cast<uint64_t>(k) * nv4 + idx];
+                    const uint32_t rwords[4] = { rv.x, rv.y, rv.z, rv.w };
+                    #pragma unroll
+                    for (int j = 0; j < 4; ++j) {
+                        float a, b;
+                        hix2_unpack_h2_word(rwords[j], a, b);
+                        acc[2 * j] += w * a;
+                        acc[2 * j + 1] += w * b;
+                    }
+                }
+                #pragma unroll
+                for (int j = 0; j < 4; ++j) {
+                    lds_sub[idx][j] = hix2_pack_h2_bits(acc[2 * j], acc[2 * j + 1]);
+                }
+            }
+        }
+
+        G_PTR(uint4) s_io_base4 = reinterpret_cast<G_PTR(uint4)>(
+            reinterpret_cast<G_PTR(uint16_t)>(args.s_io_va) + static_cast<uint64_t>(t) * HC * H);
+        const bool has_norm = (args.next_norm_w_va != 0ull);
+        float sq[4] = { 0.0f, 0.0f, 0.0f, 0.0f };
+        for (uint32_t c = 0u; c < HC; ++c) {
+            const float alpha = s_alpha[c];
+            float sq_c = 0.0f;
+            #pragma unroll
+            for (int p = 0; p < 2; ++p) {
+                const uint32_t idx = tid + static_cast<uint32_t>(p) * 256u;
+                if (idx < nv4) {
+                    const uint4 sc4 = s_io_base4[static_cast<uint64_t>(c) * nv4 + idx];
+                    const uint32_t scw[4] = { sc4.x, sc4.y, sc4.z, sc4.w };
+                    uint32_t vbw[4];
+                    #pragma unroll
+                    for (int j = 0; j < 4; ++j) {
+                        float c0, c1, s0, s1;
+                        hix2_unpack_h2_word(scw[j], c0, c1);
+                        hix2_unpack_h2_word(lds_sub[idx][j], s0, s1);
+                        const uint32_t pk = hix2_pack_h2_bits(c0 + alpha * s0, c1 + alpha * s1);
+                        vbw[j] = pk;
+                        if (has_norm) {
+                            float f0, f1;
+                            hix2_unpack_h2_word(pk, f0, f1);
+                            sq_c += f0 * f0 + f1 * f1;
+                        }
+                    }
+                    s_io_base4[static_cast<uint64_t>(c) * nv4 + idx] = make_uint4(vbw[0], vbw[1], vbw[2], vbw[3]);
+                }
+            }
+            sq[c] = sq_c;
+        }
+        if (!has_norm) return;
+
+        hix2_wave_sum4_f32(sq[0], sq[1], sq[2], sq[3]);
+        const uint32_t wave = tid >> 5;
+        const uint32_t lane = tid & 31u;
+        if (lane == 0u) {
+            #pragma unroll
+            for (uint32_t c = 0u; c < 4u; ++c) {
+                lds_sq[c][wave] = sq[c];
+            }
+        }
+        __syncthreads();
+        const float inv_H = 1.0f / static_cast<float>(H);
+        G_CPTR(uint4) nw4_base = reinterpret_cast<G_CPTR(uint4)>(args.next_norm_w_va);
+        G_PTR(uint4) sh4_base = reinterpret_cast<G_PTR(uint4)>(
+            reinterpret_cast<G_PTR(uint16_t)>(args.s_hat_out_va) + static_cast<uint64_t>(t) * HC * H);
+        for (uint32_t c = 0u; c < HC; ++c) {
+            float total_sq = 0.0f;
+            #pragma unroll
+            for (uint32_t w = 0u; w < 8u; ++w) {
+                total_sq += lds_sq[c][w];
+            }
+            const float ir = rsqrtf(total_sq * inv_H + args.eps);
+            #pragma unroll
+            for (int p = 0; p < 2; ++p) {
+                const uint32_t idx = tid + static_cast<uint32_t>(p) * 256u;
+                if (idx < nv4) {
+                    const uint4 vb4 = s_io_base4[static_cast<uint64_t>(c) * nv4 + idx];
+                    const uint4 nw4 = nw4_base[static_cast<uint64_t>(c) * nv4 + idx];
+                    const uint32_t vbw[4] = { vb4.x, vb4.y, vb4.z, vb4.w };
+                    const uint32_t nww[4] = { nw4.x, nw4.y, nw4.z, nw4.w };
+                    uint32_t ow[4];
+                    #pragma unroll
+                    for (int j = 0; j < 4; ++j) {
+                        float f0, f1, w0, w1;
+                        hix2_unpack_h2_word(vbw[j], f0, f1);
+                        hix2_unpack_h2_word(nww[j], w0, w1);
+                        ow[j] = hix2_pack_h2_bits((f0 * ir) * (1.0f + w0), (f1 * ir) * (1.0f + w1));
+                    }
+                    sh4_base[static_cast<uint64_t>(c) * nv4 + idx] = make_uint4(ow[0], ow[1], ow[2], ow[3]);
                 }
             }
         }
@@ -1203,7 +1321,7 @@ __device__ __forceinline__ void qwen4_moe_resolve_expert_v5_v6(
     uint32_t& col_seed,
     G_CPTR(float)& w13_rs,
     G_CPTR(uint16_t)& ics) {
-    const uint32_t eid = reinterpret_cast<G_CPTR(uint32_t)>(router_ids_va)[pid] % expert_mod;
+    const uint32_t eid = hix2_readfirst_u32(reinterpret_cast<G_CPTR(uint32_t)>(router_ids_va)[pid]) % expert_mod;
     if (w13_descs_va != 0ull) {
         const Hix2Hi2V6Desc& d13 = reinterpret_cast<G_CPTR(Hix2Hi2V6Desc)>(w13_descs_va)[eid];
         row_seed = d13.row_seed;
@@ -1294,15 +1412,20 @@ __device__ __forceinline__ void qwen4_moe_swiglu_fwht_multirow(
         }
     }
     am = hix2_wave_max_f32(am);
-    if (lane == 0u) s_am[wave] = am;
-    __syncthreads();
+    float tok_am = am;
+    if (tiles > 1u) {
+        if (lane == 0u) s_am[wave] = am;
+        __syncthreads();
+        if (active) {
+            const uint32_t base_w = local_row * tiles;
+            tok_am = s_am[base_w];
+            for (uint32_t j = 1u; j < tiles; ++j) {
+                tok_am = fmaxf(tok_am, s_am[base_w + j]);
+            }
+        }
+    }
 
     if (active) {
-        const uint32_t base_w = local_row * tiles;
-        float tok_am = s_am[base_w];
-        for (uint32_t j = 1u; j < tiles; ++j) {
-            tok_am = fmaxf(tok_am, s_am[base_w + j]);
-        }
         const float inv = (tok_am > 0.0f) ? (127.0f / tok_am) : 0.0f;
         const uint32_t base_c = t * 128u + lane * 4u;
         G_PTR(int8_t) row_out = reinterpret_cast<G_PTR(int8_t)>(out_i8_va) + static_cast<uint64_t>(pid) * k_cols;

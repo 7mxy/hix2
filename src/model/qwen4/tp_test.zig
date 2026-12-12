@@ -204,6 +204,34 @@ fn makeSyntheticMultiExpertBlob(
     return blob;
 }
 
+fn collectTpPromptTokens(
+    allocator: std.mem.Allocator,
+    eng: *Qwen4Engine,
+    prompt: []const u32,
+    max_tokens: u32,
+) ![]u32 {
+    var toks = std.ArrayList(u32).empty;
+    errdefer toks.deinit(allocator);
+    const id = try eng.enqueue(prompt, &.{}, .{ .max_tokens = max_tokens, .temperature = 0.0 }, null);
+    var done = false;
+    var guard: usize = 0;
+    while (!done) {
+        if (guard > 4096) return error.Timeout;
+        guard += 1;
+        _ = try eng.step();
+        const ds = try eng.takeDeltas(allocator);
+        defer allocator.free(ds);
+        for (ds) |d| {
+            if (d.req_id != id) continue;
+            if (!d.finished or d.finish_reason.len == 0 or d.completion_tokens > toks.items.len) {
+                try toks.append(allocator, d.token_id);
+            }
+            if (d.finished) done = true;
+        }
+    }
+    return try toks.toOwnedSlice(allocator);
+}
+
 pub fn runTestQwen4Tp(
     allocator: std.mem.Allocator,
     io: std.Io,
@@ -406,6 +434,167 @@ pub fn runTestQwen4Tp(
         try out.print(
             "[PASS] qwen4_tp (tp={d}, pf_cos={d:.6}, dc_cos={d:.6}, near_tie_margin={d:.6}, sigma={d:.4}, ref_rank_in_tp={d}, tp==mega={any}, mega_steps={d})\n",
             .{ w_u32, pf_cos, dc_cos, near_tie_margin, expected_quant_sigma, ref_rank_in_tp, tp_mega_toks, mega_steps_exec },
+        );
+    }
+
+    // 4. Flash-Next dimensions (H=2560, R_hc=320, h_q=24, h_v=48, inter=640, HI2 v6.1 + MTP K=5 verify_megakernel) TP=4 parity
+    if (w_u32 == 4) {
+        const fn_dir = try util.common.createPrivateTmpDir(allocator, "/tmp/hix2_qwen4_tp_fn");
+        defer {
+            inline for (.{ "config.json", "model.safetensors", "mtp.safetensors", "model.hix2pack" }) |fname| {
+                if (std.fmt.allocPrintSentinel(allocator, "{s}/{s}", .{ fn_dir, fname }, 0)) |p| {
+                    defer allocator.free(p);
+                    _ = linux.unlink(p.ptr);
+                } else |_| {}
+            }
+            if (allocator.allocSentinel(u8, fn_dir.len, 0)) |dz| {
+                defer allocator.free(dz);
+                @memcpy(dz, fn_dir);
+                _ = linux.rmdir(dz.ptr);
+            } else |_| {}
+            allocator.free(fn_dir);
+        }
+        const fn_pack_path = try std.fmt.allocPrint(allocator, "{s}/model.hix2pack", .{fn_dir});
+        defer allocator.free(fn_pack_path);
+        const fn_mtp_path = try std.fmt.allocPrint(allocator, "{s}/mtp.safetensors", .{fn_dir});
+        defer allocator.free(fn_mtp_path);
+
+        const fn_vocab: usize = 256;
+        const fn_inter: usize = 640;
+        try pack_qwen4_test.writeSyntheticQwen4V61FlashNextSafetensors(allocator, fn_dir, fn_vocab, fn_inter, 16, 4);
+        _ = try pack_qwen4.packQwen4CheckpointAtomicOpts(allocator, fn_dir, fn_pack_path, false, out);
+        try pack_qwen4_test.writeSyntheticQwen4MtpSafetensorsEx(allocator, fn_dir, "mtp.safetensors", fn_inter, 16, 0xF1A5, 2560, 320, 24);
+
+        const fn_gen: u32 = 10;
+        const fn_prompt = [_]u32{ 5, 19, 42, 7, 99, 13, 27, 61 };
+
+        // 4a. TP=1 reference logits for Flash-Next dims
+        const fn_ref_pf = try allocator.alloc(f32, fn_vocab);
+        defer allocator.free(fn_ref_pf);
+        const fn_ref_dc = try allocator.alloc(f32, fn_vocab);
+        defer allocator.free(fn_ref_dc);
+        {
+            var eng_fn1 = try Qwen4Engine.initFromPack(allocator, io, device, q, sig, hsaco_dir, mem_kind, fn_pack_path, .{
+                .max_seq_len = 64,
+                .max_chunk = 32,
+                .max_active_seqs = 2,
+                .served_model_name = "qwen4-fn-ref",
+                .ple_storage = .ram,
+                .enable_megakernel = false,
+                .speculator_mode = .none,
+            });
+            defer eng_fn1.deinit();
+            const sl0 = &eng_fn1.slots[0];
+            try eng_fn1.zeroSlotState(sl0);
+            try sl0.history.appendSlice(allocator, &fn_prompt);
+            const t0 = try eng_fn1.forwardChunk(sl0, &fn_prompt, 0, true, .{ .max_tokens = 4, .temperature = 0.0 });
+            try eng_fn1.copyOutFullLogits(fn_ref_pf, 0);
+            try sl0.history.append(allocator, t0);
+            _ = try eng_fn1.forwardChunk(sl0, sl0.history.items[sl0.history.items.len - 1 ..], @intCast(fn_prompt.len), true, .{ .max_tokens = 4, .temperature = 0.0 });
+            try eng_fn1.copyOutFullLogits(fn_ref_dc, 0);
+        }
+
+        // 4b. TP=4 eager baseline (logits vs TP=1 + 10-token sequence)
+        const fn_tp_pf = try allocator.alloc(f32, fn_vocab);
+        defer allocator.free(fn_tp_pf);
+        const fn_tp_dc = try allocator.alloc(f32, fn_vocab);
+        defer allocator.free(fn_tp_dc);
+        var fn_eager_toks: []u32 = &.{};
+        {
+            var eng_fn_eager = try Qwen4Engine.initFromPackTp(allocator, io, device, q, sig, hsaco_dir, mem_kind, fn_pack_path, .{
+                .max_seq_len = 64,
+                .max_chunk = 32,
+                .max_active_seqs = 2,
+                .served_model_name = "qwen4-fn-tp-eager",
+                .ple_storage = .ram,
+                .enable_megakernel = false,
+                .speculator_mode = .none,
+            }, w_u32, topo, gpu_ids, null);
+            defer eng_fn_eager.deinit();
+            {
+                const sl0 = &eng_fn_eager.slots[0];
+                try eng_fn_eager.zeroSlotState(sl0);
+                try sl0.history.appendSlice(allocator, &fn_prompt);
+                const t0 = try eng_fn_eager.forwardChunk(sl0, &fn_prompt, 0, true, .{ .max_tokens = 4, .temperature = 0.0 });
+                try eng_fn_eager.copyOutFullLogits(fn_tp_pf, 0);
+                try sl0.history.append(allocator, t0);
+                _ = try eng_fn_eager.forwardChunk(sl0, sl0.history.items[sl0.history.items.len - 1 ..], @intCast(fn_prompt.len), true, .{ .max_tokens = 4, .temperature = 0.0 });
+                try eng_fn_eager.copyOutFullLogits(fn_tp_dc, 0);
+            }
+            const fn_pf_cos = cosineSimF32(fn_ref_pf, fn_tp_pf);
+            const fn_dc_cos = cosineSimF32(fn_ref_dc, fn_tp_dc);
+            if (!(fn_pf_cos >= 0.995) or !(fn_dc_cos >= 0.995)) {
+                try out.print("[FAIL] qwen4_tp flash_next eager logits: pf_cos={d:.6} dc_cos={d:.6}\n", .{ fn_pf_cos, fn_dc_cos });
+                return error.VerificationFailed;
+            }
+            fn_eager_toks = try collectTpPromptTokens(allocator, eng_fn_eager, &fn_prompt, fn_gen);
+        }
+        defer allocator.free(fn_eager_toks);
+
+        // 4c. TP=4 decode megakernel parity
+        var fn_mega_steps: u64 = 0;
+        const fn_mega_toks = blk_m: {
+            var eng_fn_mega = try Qwen4Engine.initFromPackTp(allocator, io, device, q, sig, hsaco_dir, mem_kind, fn_pack_path, .{
+                .max_seq_len = 64,
+                .max_chunk = 32,
+                .max_active_seqs = 2,
+                .served_model_name = "qwen4-fn-tp-mega",
+                .ple_storage = .ram,
+                .enable_megakernel = true,
+                .speculator_mode = .none,
+            }, w_u32, topo, gpu_ids, null);
+            defer eng_fn_mega.deinit();
+            const res = try collectTpPromptTokens(allocator, eng_fn_mega, &fn_prompt, fn_gen);
+            fn_mega_steps = eng_fn_mega.snapshotMetrics().total_megakernel_steps;
+            break :blk_m res;
+        };
+        defer allocator.free(fn_mega_toks);
+        if (!std.mem.eql(u32, fn_eager_toks, fn_mega_toks) or (!no_mega_env and fn_mega_steps == 0)) {
+            try out.print(
+                "[FAIL] qwen4_tp flash_next decode_mega parity (tp=4): mega_steps={d}\n  eager={any}\n  mega ={any}\n",
+                .{ fn_mega_steps, fn_eager_toks, fn_mega_toks },
+            );
+            return error.VerificationFailed;
+        }
+
+        // 4d. TP=4 MTP K=5 (m=6) + verify_megakernel parity
+        var fn_vm_steps: u64 = 0;
+        var fn_spec_steps: u64 = 0;
+        const fn_vm_toks = blk_v: {
+            var eng_fn_vm = try Qwen4Engine.initFromPackTp(allocator, io, device, q, sig, hsaco_dir, mem_kind, fn_pack_path, .{
+                .max_seq_len = 64,
+                .max_chunk = 32,
+                .max_active_seqs = 2,
+                .served_model_name = "qwen4-fn-tp-vm",
+                .ple_storage = .ram,
+                .enable_megakernel = true,
+                .speculator_mode = .mtp,
+                .mtp_model_path = fn_mtp_path,
+            }, w_u32, topo, gpu_ids, null);
+            defer eng_fn_vm.deinit();
+            if (eng_fn_vm.verify_mega_worker == null or eng_fn_vm.mtp == null) return error.VerificationFailed;
+            for (eng_fn_vm.mtp.?.slots) |*ms| {
+                ms.sched.max_draft = 5;
+                ms.sched.probe_k = 5;
+                ms.sched.ema_accept = 1.0;
+            }
+            const res = try collectTpPromptTokens(allocator, eng_fn_vm, &fn_prompt, fn_gen);
+            fn_vm_steps = eng_fn_vm.verify_mega_worker.?.steps_executed;
+            fn_spec_steps = eng_fn_vm.total_spec_steps;
+            break :blk_v res;
+        };
+        defer allocator.free(fn_vm_toks);
+        if (!std.mem.eql(u32, fn_eager_toks, fn_vm_toks) or fn_vm_steps == 0 or fn_spec_steps == 0) {
+            try out.print(
+                "[FAIL] qwen4_tp flash_next verify_mega parity (tp=4): vm_steps={d} spec_steps={d}\n  eager={any}\n  vm   ={any}\n",
+                .{ fn_vm_steps, fn_spec_steps, fn_eager_toks, fn_vm_toks },
+            );
+            return error.VerificationFailed;
+        }
+
+        try out.print(
+            "[PASS] qwen4_tp flash_next (H=2560 R_hc=320 v6.1 tp=4 eager==decode_mega==verify_mega_m6 {d}/{d}, mega_steps={d}, vm_steps={d}, spec_steps={d})\n",
+            .{ fn_gen, fn_gen, fn_mega_steps, fn_vm_steps, fn_spec_steps },
         );
     }
 }

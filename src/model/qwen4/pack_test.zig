@@ -58,6 +58,19 @@ pub fn writeSyntheticQwen4V61Safetensors(
     return writeSyntheticQwen4Safetensors(allocator, dir_path, vocab, inter, n_exp, ngram_parts, .v6_1);
 }
 
+pub fn writeSyntheticQwen4V61FlashNextSafetensors(
+    allocator: std.mem.Allocator,
+    dir_path: []const u8,
+    vocab: usize,
+    inter: usize,
+    n_exp: usize,
+    ngram_parts: usize,
+) !void {
+    return writeSyntheticQwen4SafetensorsEx(allocator, dir_path, vocab, inter, n_exp, ngram_parts, .v6_1, 2560, 320, 24, 48);
+}
+
+pub const SynthQuantVer = enum { v5, v6, v6_1 };
+
 fn writeSyntheticQwen4Safetensors(
     allocator: std.mem.Allocator,
     dir_path: []const u8,
@@ -65,22 +78,34 @@ fn writeSyntheticQwen4Safetensors(
     inter: usize,
     n_exp: usize,
     ngram_parts: usize,
-    ver: enum { v5, v6, v6_1 },
+    ver: SynthQuantVer,
+) !void {
+    return writeSyntheticQwen4SafetensorsEx(allocator, dir_path, vocab, inter, n_exp, ngram_parts, ver, 2048, 256, 16, 32);
+}
+
+pub fn writeSyntheticQwen4SafetensorsEx(
+    allocator: std.mem.Allocator,
+    dir_path: []const u8,
+    vocab: usize,
+    inter: usize,
+    n_exp: usize,
+    ngram_parts: usize,
+    ver: SynthQuantVer,
+    H: usize,
+    R_hc: usize,
+    h_q: usize,
+    h_v: usize,
 ) !void {
     const is_v6 = (ver != .v5);
     const is_v61 = (ver == .v6_1);
-    const H: usize = 2048;
     const HC: usize = 4;
     const HCH: usize = HC * H;
-    const R_hc: usize = 256;
     const n_layers: usize = 4;
     const h_k: usize = 16;
     const d_k: usize = 128;
-    const h_v: usize = 32;
     const d_v: usize = 128;
-    const c_gdn: usize = 2 * h_k * d_k + h_v * d_v; // 8192
-    const vdim: usize = h_v * d_v; // 4096
-    const h_q: usize = 16;
+    const c_gdn: usize = 2 * h_k * d_k + h_v * d_v;
+    const vdim: usize = h_v * d_v;
     const h_kv: usize = 2;
     const D: usize = 256;
     const i_h: usize = 4;
@@ -434,17 +459,18 @@ fn writeSyntheticQwen4Safetensors(
             @memcpy(v_b, std.mem.sliceAsBytes(sizes));
             try specs.append(allocator, .{ .name = try allocator.dupe(u8, "model.language_model.layers.1.ple.ple_embedding.ngram_heads_vocab_sizes"), .dtype_str = "I64", .shape = .{ sizes.len, 0, 0, 0 }, .ndim = 1, .data = v_b });
 
-            const tspec = qwen4_ngram.computeTableSpec(sizes, @intCast(ngram_parts), 16, 128);
+            const ple_ng_hd: usize = H / 16;
+            const tspec = qwen4_ngram.computeTableSpec(sizes, @intCast(ngram_parts), 16, @intCast(ple_ng_hd));
             const sh_rows: usize = @intCast(tspec.shard_rows);
             for (0..ngram_parts) |sh| {
-                const row_i8 = try allocator.alloc(u8, sh_rows * i_d);
+                const row_i8 = try allocator.alloc(u8, sh_rows * ple_ng_hd);
                 const row_sc = try allocator.alloc(u8, sh_rows * 2);
                 var s_ng: u32 = @intCast(0x9200 + sh);
                 for (0..sh_rows) |rr| {
                     std.mem.writeInt(u16, row_sc[rr * 2 ..][0..2], @bitCast(@as(f16, 0.01)), .little);
-                    for (0..i_d) |d_i| row_i8[rr * i_d + d_i] = @bitCast(@as(i8, @intCast(@as(i32, @intCast(xs32(&s_ng) % 41)) - 20)));
+                    for (0..ple_ng_hd) |d_i| row_i8[rr * ple_ng_hd + d_i] = @bitCast(@as(i8, @intCast(@as(i32, @intCast(xs32(&s_ng) % 41)) - 20)));
                 }
-                try specs.append(allocator, .{ .name = try std.fmt.allocPrint(allocator, "model.language_model.layers.1.ple.ple_embedding.ngram_embedding.shard_{d}.hi2v5_row_i8", .{sh}), .dtype_str = "I8", .shape = .{ sh_rows, i_d, 0, 0 }, .ndim = 2, .data = row_i8 });
+                try specs.append(allocator, .{ .name = try std.fmt.allocPrint(allocator, "model.language_model.layers.1.ple.ple_embedding.ngram_embedding.shard_{d}.hi2v5_row_i8", .{sh}), .dtype_str = "I8", .shape = .{ sh_rows, ple_ng_hd, 0, 0 }, .ndim = 2, .data = row_i8 });
                 try specs.append(allocator, .{ .name = try std.fmt.allocPrint(allocator, "model.language_model.layers.1.ple.ple_embedding.ngram_embedding.shard_{d}.hi2v5_row_scale", .{sh}), .dtype_str = "F16", .shape = .{ sh_rows, 0, 0, 0 }, .ndim = 1, .data = row_sc });
             }
         }
@@ -743,11 +769,25 @@ pub fn writeSyntheticQwen4MtpSafetensors(
     n_exp: usize,
     seed_base: u32,
 ) !void {
+    return writeSyntheticQwen4MtpSafetensorsEx(allocator, dir_path, file_name, inter, n_exp, seed_base, 2048, 256, 16);
+}
+
+pub fn writeSyntheticQwen4MtpSafetensorsEx(
+    allocator: std.mem.Allocator,
+    dir_path: []const u8,
+    file_name: []const u8,
+    inter: usize,
+    n_exp: usize,
+    seed_base: u32,
+    H: usize,
+    R_hc: usize,
+    h_q: usize,
+) !void {
     var mc: model_config.ModelConfig = .{ .arch = .qwen4_moe };
-    mc.hidden_size = 2048;
+    mc.hidden_size = @intCast(H);
     mc.hc_count = 4;
-    mc.hc_lowrank = 256;
-    mc.num_attention_heads = 16;
+    mc.hc_lowrank = @intCast(R_hc);
+    mc.num_attention_heads = @intCast(h_q);
     mc.num_key_value_heads = 2;
     mc.head_dim = 256;
     mc.indexer_n_heads = 4;

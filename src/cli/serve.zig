@@ -293,7 +293,10 @@ fn serveHttpWithModel(
     }
     if (c.run_serve) {
         try banner_fn(c, eng, &autotuner, out);
-        try serveHttpLoop(c.allocator, c.serve_host, c.serve_port, eng.backend(), tok_ptr, srv_cfg, out);
+        serveHttpLoop(c.allocator, c.serve_host, c.serve_port, eng.backend(), tok_ptr, srv_cfg, out) catch |err| {
+            std.debug.print("[hix2-serve] fatal error from serveHttpLoop: {s}\n", .{@errorName(err)});
+            return err;
+        };
     }
 }
 
@@ -649,7 +652,10 @@ pub fn resolveQwen4AutoMaxSeq(
     extra_scratch_bytes: u64,
 ) u32 {
     const model_max: u32 = @intCast(@max(@as(usize, 4096), mc.max_position_embeddings));
-    const default_multi_seq: u32 = @min(@as(u32, 131_072), model_max);
+    const default_multi_seq: u32 = if (tp_world >= 2)
+        @min(@as(u32, 262_144), model_max)
+    else
+        @min(@as(u32, 131_072), model_max);
     const user_max_slots: usize = @max(@as(usize, 1), @min(user_max_active_seqs, 4));
     const Helper = struct {
         fn fits(
@@ -668,8 +674,16 @@ pub fn resolveQwen4AutoMaxSeq(
         ) bool {
             const est = qwen4_runner.weights.estimateServingVramFromConfig(m, fw, seq, chunk, km, tw, mtp) catch return false;
             const snap_reserve: u64 = if (seq >= 16_384) est.snapshot_slot_bytes else 0;
-            const total = est.weights_bytes +| ew +| est.scratch_bytes +| es +|
-                (@as(u64, slots) * (est.per_slot_bytes +| ep)) +| snap_reserve;
+            const slots_state: u64 = if (tw >= 2) blk_pool: {
+                const kv_blk_bytes = qwen4_runner.weights.computeKvBytesPerBlockTp(m, km, tw, mtp);
+                const full_kv_per_slot: u64 = ((@as(u64, seq) + 15) / 16 + 2) * kv_blk_bytes;
+                const non_kv_per_slot: u64 = est.per_slot_bytes -| full_kv_per_slot;
+                if (kv_blk_bytes > 0 and non_kv_per_slot > 0) {
+                    break :blk_pool (@as(u64, slots) * (non_kv_per_slot +| ep)) +| full_kv_per_slot;
+                }
+                break :blk_pool @as(u64, slots) * (est.per_slot_bytes +| ep);
+            } else @as(u64, slots) * (est.per_slot_bytes +| ep);
+            const total = est.weights_bytes +| ew +| est.scratch_bytes +| es +| slots_state +| snap_reserve;
             return total <= avail;
         }
     };
@@ -1588,11 +1602,48 @@ test "resolveQwen4AutoMaxSeq and computeQwen4VramSnapshots fit 24GiB and 32GiB G
     try std.testing.expect(seq_24_mtp_095 >= 192 * 1024);
     try std.testing.expect(seq_24_none_095 >= 328 * 1024);
 
-    // 32 GiB preserves 128K multi-slot by default, or scales > 650K when --max-active-seqs 1
+    // 32 GiB preserves 128K multi-slot by default on TP=1, or scales > 650K when --max-active-seqs 1
     const seq_32_multi = resolveQwen4AutoMaxSeq(&mc, w_base, avail_32_090, 768, 8, .int8_per32, 1, true, 0, 0, 0);
     const seq_32_single = resolveQwen4AutoMaxSeq(&mc, w_base, avail_32_090, 768, 1, .int8_per32, 1, true, 0, 0, 0);
     try std.testing.expectEqual(@as(u32, 131_072), seq_32_multi);
     try std.testing.expect(seq_32_single >= 650 * 1024);
+
+    // TP=4 Flash-Next (48L, H=2560, h_kv=2, D=256, int8_per32, ~30 GiB avail) auto-selects 262,144 via pooled KV
+    const mc_fn = model_config.ModelConfig{
+        .arch = .qwen4_moe,
+        .hidden_size = 2560,
+        .num_hidden_layers = 48,
+        .num_attention_heads = 24,
+        .num_key_value_heads = 2,
+        .head_dim = 256,
+        .full_attention_interval = 4,
+        .full_attn_layer_mask = 0x8888_8888_8888,
+        .ple_layer_id = 2,
+        .ple_embed_dim = 2560,
+        .ple_conv_kernel_size = 4,
+        .ngram_size = 3,
+        .linear_num_key_heads = 16,
+        .linear_num_value_heads = 48,
+        .linear_key_head_dim = 128,
+        .linear_value_head_dim = 128,
+        .linear_conv_kernel_dim = 4,
+        .hc_count = 4,
+        .hc_lowrank = 320,
+        .n_routed_experts = 512,
+        .num_experts_per_tok = 10,
+        .intermediate_size = 640,
+        .shared_expert_intermediate_size = 640,
+        .vocab_size = 248320,
+        .indexer_n_heads = 4,
+        .indexer_head_dim = 128,
+        .indexer_compress_ratio = 4,
+        .indexer_budget = 2048,
+        .max_position_embeddings = 262_144,
+    };
+    const w_fn_tp4_rank: u64 = 18_700_000_000;
+    const avail_fn_32_092: u64 = @intFromFloat(@as(f64, @floatFromInt(30 * giB)) * 0.98);
+    const seq_fn_tp4 = resolveQwen4AutoMaxSeq(&mc_fn, w_fn_tp4_rank, avail_fn_32_092, 2048, 8, .int8_per32, 4, true, 0, 0, 0);
+    try std.testing.expectEqual(@as(u32, 262_144), seq_fn_tp4);
 
     // Reserving 1 VRAM prefix snapshot slot keeps vram_snaps >= 1 on 24 GiB tight budgets.
     const est_24_mtp = try qwen4_runner.weights.estimateServingVramFromConfig(&mc, w_base, seq_24_mtp_095, 768, .int8_per32, 1, true);
@@ -1617,8 +1668,8 @@ pub fn selectQwen4PrefillChunk(
     scratch_bytes_per_tok: u64,
 ) u32 {
     const tp = @max(@as(u32, 1), tp_world);
-    const cap: u32 = @min(@as(u32, 1024), 768 +| (tp - 1) * 128);
-    const mult: u32 = @min(@as(u32, 16), 11 +| (tp - 1) * 2);
+    const cap: u32 = if (tp >= 4) 2048 else @min(@as(u32, 1024), 768 +| (tp - 1) * 128);
+    const mult: u32 = if (tp >= 4) 29 else @min(@as(u32, 16), 11 +| (tp - 1) * 2);
     return chunk_policy.selectPrefillChunk(.{
         .cu_count = cu_count,
         .tp_world = tp_world,
@@ -1634,7 +1685,7 @@ test "selectQwen4PrefillChunk scales TP=4 cap cleanly while keeping TP=1 at 768"
     const c_tp1 = selectQwen4PrefillChunk(72, 1, 0, 0, 0);
     const c_tp4 = selectQwen4PrefillChunk(72, 4, 0, 0, 0);
     try std.testing.expectEqual(@as(u32, 768), c_tp1);
-    try std.testing.expectEqual(@as(u32, 1024), c_tp4);
+    try std.testing.expectEqual(@as(u32, 2048), c_tp4);
 
     // Bounded scratch VRAM shrinks chunk safely below cap
     const c_tight = selectQwen4PrefillChunk(72, 4, 512 * 1024 * 1024, 128 * 1024 * 1024, 1024 * 1024);

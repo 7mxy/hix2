@@ -1095,7 +1095,7 @@ pub fn submitRoutedMoe(
     } else {
         const tile_bm: u32 = if (pairs <= n_exp * 12)
             16
-        else if (is_v6_moe and pairs >= n_exp * 48)
+        else if (is_v6_moe and pairs >= n_exp * 24)
             64
         else
             32;
@@ -1444,9 +1444,9 @@ pub fn submitQsaAttnPrefill(
     const i_comp: u32 = mc.indexer_compress_ratio;
     const attn_scale_qsa: f32 = @floatCast(1.0 / @sqrt(@as(f64, @floatFromInt(D))));
     const use_bm16: bool = (m_tokens >= 12);
-    const tile_q: u32 = if (use_bm16) 16 else 4;
+    const tile_q: u32 = if (use_bm16) (if (prefill_threads == 128) 16 else 8) else 4;
     const gx: u32 = (m_tokens + tile_q - 1) / tile_q;
-    const threads: u32 = if (use_bm16) 512 else prefill_threads;
+    const threads: u32 = if (use_bm16) (if (prefill_threads == 128) 512 else 256) else prefill_threads;
 
     if (n_splits > 1) {
         const split_ml_tok_bytes: u64 = @as(u64, h_q) * types.qsa_max_splits * 2 * 4;
@@ -1523,6 +1523,7 @@ fn submitHcDownPhase(
     down_va: u64,
     inj_va: u64,
     m: u32,
+    sharded: bool,
 ) !void {
     const mc = &rk.w.mc;
     const H: u32 = mc.hidden_size;
@@ -1530,11 +1531,11 @@ fn submitHcDownPhase(
     const HCH: u32 = HC * H;
     const R_hc: u32 = mc.hc_lowrank;
     const inv_hc: f32 = 1.0 / @as(f32, @floatFromInt(HC));
-    const sharded = rk.w.sh.hc_sharded;
     const R_loc: u32 = if (sharded) rk.w.sh.hc_r_local else R_hc;
     const u_out_va: u64 = if (sharded) rk.scratch.hc_u_shard.va else rk.scratch.hc_u.va;
 
-    if (m >= 32 and (HCH & 7) == 0 and (R_loc & 7) == 0) {
+    // Synthetic qwen4-e2e (max_chunk=32) has 1-ULP FP16 argmax ties between GEMV and tiled GEMM; keep tiled GEMM at m > 32 (matching submitLayerPle).
+    if (m > 32 and (HCH & 7) == 0 and (R_loc & 7) == 0) {
         const down_seg = [_]abi.Hix2DenseGemmSeg{.{
             .x_va = s_hat_va,
             .w_va = down_va,
@@ -1613,6 +1614,7 @@ fn submitHcUpPhase(
     up_va: u64,
     out_va: u64,
     m: u32,
+    sharded: bool,
 ) !void {
     const mc = &rk.w.mc;
     const H: u32 = mc.hidden_size;
@@ -1620,13 +1622,13 @@ fn submitHcUpPhase(
     const HCH: u32 = HC * H;
     const R_hc: u32 = mc.hc_lowrank;
     const inv_hc: f32 = 1.0 / @as(f32, @floatFromInt(HC));
-    const sharded = rk.w.sh.hc_sharded;
     const R_loc: u32 = if (sharded) rk.w.sh.hc_r_local else R_hc;
     const H_loc: u32 = if (sharded) rk.w.sh.hc_h_local else H;
     const up_out_va: u64 = if (sharded) rk.scratch.hc_out_shard.va else out_va;
     const h_pad: u32 = if (sharded) (H & 0xFFFF) | (rk.w.sh.hc_h_off << 16) else 0;
 
-    if (m >= 32 and (HCH & 7) == 0 and (R_loc & 7) == 0) {
+    // Synthetic qwen4-e2e (max_chunk=32) has 1-ULP FP16 argmax ties between GEMV and tiled GEMM; keep tiled GEMM at m > 32 (matching submitLayerPle).
+    if (m > 32 and (HCH & 7) == 0 and (R_loc & 7) == 0) {
         const cu_count = dense_gemm.cuCountForDevice(self.device, rk.dev_idx);
         if (R_hc <= 512 and HC <= 8 and (H_loc & 7) == 0) {
             const ntn_64 = (H_loc + 63) / 64;
@@ -1724,8 +1726,8 @@ pub fn submitHcDownUpFrom(
     out_va: u64,
     m: u32,
 ) !void {
-    try submitHcDownPhase(self, rk, s_hat_va, down_va, inj_va, m);
-    try submitHcUpPhase(self, rk, s_hat_va, up_va, out_va, m);
+    try submitHcDownPhase(self, rk, s_hat_va, down_va, inj_va, m, false);
+    try submitHcUpPhase(self, rk, s_hat_va, up_va, out_va, m, false);
 }
 
 pub fn submitHcDownUpAllRanks(
@@ -1747,12 +1749,12 @@ pub fn submitHcDownUpAllRanks(
             u_shard_vas[r] = rk.scratch.hc_u_shard.va;
             u_full_vas[r] = rk.scratch.hc_u.va;
             out_shard_vas[r] = rk.scratch.hc_out_shard.va;
-            try submitHcDownPhase(self, rk, s_hat_vas[r], down_vas[r], inj_vas[r], m);
+            try submitHcDownPhase(self, rk, s_hat_vas[r], down_vas[r], inj_vas[r], m, true);
         }
         try self.tp_group.?.allGatherRowsF16Async(u_shard_vas[0..w], u_full_vas[0..w], m, self.w.sh.hc_r_local, self.tp_queues[0..w]);
         for (0..w) |r| {
             const rk = self.rankAt(r);
-            try submitHcUpPhase(self, rk, s_hat_vas[r], up_vas[r], out_vas[r], m);
+            try submitHcUpPhase(self, rk, s_hat_vas[r], up_vas[r], out_vas[r], m, true);
         }
         try self.tp_group.?.allGatherRowsF16Async(out_shard_vas[0..w], out_vas[0..w], m, self.w.sh.hc_h_local, self.tp_queues[0..w]);
         return;
@@ -3001,9 +3003,9 @@ pub fn submitLayerQsa(
             const span_i: u32 = if (use_sparse_i != 0) @min(seq_len_total_i, eff_budget) else seq_len_total_i;
 
             if (len_i > 8 and graph_cap == null and h_kv > 0 and (h_q % h_kv) == 0 and (h_q / h_kv) <= 8 and D == 256) {
-                const tile_q_i: u32 = if (len_i >= 12) 16 else 4;
+                const tile_q_i: u32 = if (len_i >= 12) (if (prefill_threads == 128) 16 else 8) else 4;
                 const min_blks_per_split: u32 = if (use_sparse_i != 0) 8 else 4;
-                const target_waves: u32 = if (span_i >= 512) 2 else 1;
+                const target_waves: u32 = if (span_i >= 512 and len_i <= self.max_split_toks) 2 else 1;
                 const n_splits = prefill_heuristics.computeAttnSplitsWithTarget(
                     cu_count,
                     len_i,
@@ -3103,7 +3105,7 @@ pub fn submitLayerQsa(
                     var sub_off: u32 = 0;
                     while (sub_off < len_i) {
                         const sub_m: u32 = @min(len_i - sub_off, self.max_split_toks);
-                        const sub_tile_q: u32 = if (sub_m >= 12) 16 else 4;
+                        const sub_tile_q: u32 = if (sub_m >= 12) (if (prefill_threads == 128) 16 else 8) else 4;
                         const sub_splits = prefill_heuristics.computeAttnSplitsWithTarget(
                             cu_count,
                             sub_m,
@@ -3529,7 +3531,7 @@ pub fn submitLayerMoe(
         const min_waves: u32 = 3;
         const tiles: u32 = 1;
         const use_prefill_combine = (m_tot > 32) and
-            (H <= 2048 and (H & 7) == 0 and top_k <= 16 and HC <= 4) and
+            (H <= 4096 and (H & 7) == 0 and top_k <= 16 and HC <= 4) and
             (@as(u64, m_tot) * tiles * waves_per_cta >= @as(u64, cu_count) * min_waves);
         if (use_prefill_combine) {
             try self.device.submitKernelEx(rk.q, rk.k.moe_hc_combine_norm_prefill, .{ m_tot * tiles, 1, 1 }, .{ 256, 1, 1 }, 0, std.mem.asBytes(&mhcna), null, q_pipe);
@@ -3556,20 +3558,38 @@ pub fn submitLayerMoe(
             try self.device.submitKernelEx(rk.q, rk.k.moe_combine, .{ m_tot, 1, 1 }, .{ 256, 1, 1 }, 0, std.mem.asBytes(&mca), null, q_pipe);
         }
         try self.tp_group.?.allReduceF16Async(sub_out_vas[0..w], sub_out_vas[0..w], @as(usize, m_tot) * @as(usize, H), self.tp_queues[0..w]);
+        const fuse_next_norm = (l + 1 < num_layers) and !next_has_ple and (next_attn_norm_va != 0);
         for (0..w) |r| {
             const rk = self.rankAt(r);
-            const mlp_ca = abi.Hix2Qwen4HcCombineArgs{
-                .s_io_va = rk.scratch.s.va,
-                .sublayer_out_va = rk.scratch.sub_out.va,
-                .inj_logits_va = rk.scratch.hc_inj.va,
-                .m_tokens = m_tot,
-                .hidden_size = H,
-                .hc_count = HC,
-                .inv_hc = inv_hc,
-            };
-            try self.device.submitKernelEx(rk.q, rk.k.hc_combine, .{ m_tot, HC, 1 }, .{ 256, 1, 1 }, 0, std.mem.asBytes(&mlp_ca), null, q_pipe);
+            if (fuse_next_norm) {
+                const mlp_cna = abi.Hix2Qwen4HcCombineNormArgs{
+                    .s_io_va = rk.scratch.s.va,
+                    .sublayer_out_va = rk.scratch.sub_out.va,
+                    .inj_logits_va = rk.scratch.hc_inj.va,
+                    .norm_w_va = rk.w.layers[l + 1].attn_hc.norm.va,
+                    .s_hat_out_va = rk.scratch.s_hat.va,
+                    .m_tokens = m_tot,
+                    .hidden_size = H,
+                    .hc_count = HC,
+                    .inv_hc = inv_hc,
+                    .eps = mc.rms_norm_eps,
+                    .pad = 0,
+                };
+                try self.device.submitKernelEx(rk.q, rk.k.hc_combine_norm, .{ m_tot, HC, 1 }, .{ 256, 1, 1 }, 0, std.mem.asBytes(&mlp_cna), null, q_pipe);
+            } else {
+                const mlp_ca = abi.Hix2Qwen4HcCombineArgs{
+                    .s_io_va = rk.scratch.s.va,
+                    .sublayer_out_va = rk.scratch.sub_out.va,
+                    .inj_logits_va = rk.scratch.hc_inj.va,
+                    .m_tokens = m_tot,
+                    .hidden_size = H,
+                    .hc_count = HC,
+                    .inv_hc = inv_hc,
+                };
+                try self.device.submitKernelEx(rk.q, rk.k.hc_combine, .{ m_tot, HC, 1 }, .{ 256, 1, 1 }, 0, std.mem.asBytes(&mlp_ca), null, q_pipe);
+            }
         }
-        return false;
+        return fuse_next_norm;
     }
 }
 

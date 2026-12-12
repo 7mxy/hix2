@@ -2386,9 +2386,9 @@ pub const Qwen4Engine = struct {
         const had_inflight_prefill = self.chunk_inflight[0] or self.chunk_inflight[1];
         var ts0: std.os.linux.timespec = undefined;
         _ = std.os.linux.clock_gettime(.MONOTONIC, &ts0);
-        const need_mtp_prefill_sync = (self.mtp != null and pf_toks_this_step > 0);
+        const need_mtp_sync = if (self.mtp) |*mt| (!mt.force_k0_verify or pf_toks_this_step > 0) else false;
         const need_df2_prefill_sync = (self.dflash2 != null and pf_toks_this_step > 0);
-        self.mtp_capture_sync = need_mtp_prefill_sync;
+        self.mtp_capture_sync = need_mtp_sync;
         self.dflash2_capture_active = need_df2_prefill_sync;
         defer self.mtp_capture_sync = false;
         defer self.dflash2_capture_active = false;
@@ -2453,22 +2453,9 @@ pub const Qwen4Engine = struct {
                 }
             }
         }
-        if (need_mtp_prefill_sync) {
+        if (need_mtp_sync) {
             if (self.mtp) |*mt| {
-                for (self.batch_cands[0..n_batch], 0..) |c, bi| {
-                    if (c.is_decode) continue;
-                    const sl = &self.slots[c.slot_idx];
-                    if (sl.in_use and sl.req_id == c.req_id and sl.history.items.len >= c.pos_start + 1 + c.len) {
-                        try mt.syncPrefillChunk(
-                            self,
-                            sl,
-                            self.batch_tok_offs[bi],
-                            c.pos_start,
-                            sl.history.items[c.pos_start + 1 .. c.pos_start + 1 + c.len],
-                            c.is_last,
-                        );
-                    }
-                }
+                try mt.syncBatchStep(self, self.batch_cands[0..n_batch]);
             }
         }
         self.finishStepTelemetry();

@@ -72,6 +72,7 @@ pub const BatchSlotWork = struct {
 
 pub const MtpSlotState = struct {
     synced_pos: usize = 0,
+    pos_offset: usize = 0,
     next_draft_valid: bool = false,
     first_draft_tok: u32 = 0,
     cooldown_pending: u32 = 0,
@@ -100,6 +101,7 @@ pub const MtpSlotState = struct {
 
     pub fn reset(self: *MtpSlotState) void {
         self.synced_pos = 0;
+        self.pos_offset = 0;
         self.next_draft_valid = false;
         self.first_draft_tok = 0;
         self.cooldown_pending = 0;
@@ -1392,7 +1394,7 @@ pub const MtpRuntime = struct {
                             }
                             try engine.device.submitKernelEx(rk.q, rk.k.qsa_idx_topk_select, .{ len_i, 1, 1 }, .{ 256, 1, 1 }, 0, std.mem.asBytes(&tka), null, if (n_vis_max > max_sel) q_pipe else q_par);
                         } else {
-                            try engine.device.submitKernelEx(rk.q, rk.k.qsa_idx_topk, .{ len_i, 1, 1 }, .{ 256, 1, 1 }, 0, std.mem.asBytes(&tka), null, q_par);
+                            try engine.device.submitKernelEx(rk.q, rk.k.qsa_idx_topk, .{ len_i, 1, 1 }, .{ 256, 1, 1 }, 0, std.mem.asBytes(&tka), null, if (bi == 0) q_pipe else q_par);
                             if (active_capture) {
                                 try tp_entries[r].graph.recordPatch(@intCast(bi), @offsetOf(abi.Hix2Qwen4QsaIdxTopkArgs, "pos_start"), .pos_u32);
                                 try tp_entries[r].graph.recordPatch(@intCast(bi), @offsetOf(abi.Hix2Qwen4QsaIdxTopkArgs, "seq_len_total"), .seq_len_u32);
@@ -1564,9 +1566,8 @@ pub const MtpRuntime = struct {
                 const sw_vec_ok = ((sw_n & 3) == 0) and (((rk.scratch.sh_gu.va | rr.sh_up_tmp.va) & 7) == 0);
                 const sw_threads: u32 = if (sw_vec_ok) (sw_n >> 2) else sw_n;
                 try engine.device.submitKernelEx(rk.q, rk.k.mtp_swiglu, .{ (sw_threads + 255) / 256, 1, 1 }, .{ 256, 1, 1 }, 0, std.mem.asBytes(&sw_args), null, q_pipe);
-                try submitMtpDenseW8(engine, rk, rk.scratch.sh_gu.va, mw.sh_down, rk.scratch.sh_out.va, m_tot, q_pipe);
 
-                // Routed experts (W8A16)
+                // Routed experts gate+up (W8A16) overlaps with shared expert down (W8A16)
                 const gu_args = abi.Hix2Qwen4MtpMoeGateUpW8Args{
                     .x_va = rk.scratch.blk_in.va,
                     .w13_u8_va = mw.experts_w13.q_u8.va,
@@ -1578,7 +1579,8 @@ pub const MtpRuntime = struct {
                     .hidden_size = H,
                     .inter_size = inter_loc,
                 };
-                try engine.device.submitKernelEx(rk.q, rk.k.mtp_moe_gate_up_w8a16, .{ (inter_loc + 1) / 2, m_tot * top_k, 1 }, .{ 64, 1, 1 }, 0, std.mem.asBytes(&gu_args), null, q_par);
+                try engine.device.submitKernelEx(rk.q, rk.k.mtp_moe_gate_up_w8a16, .{ (inter_loc + 1) / 2, m_tot * top_k, 1 }, .{ 64, 1, 1 }, 0, std.mem.asBytes(&gu_args), null, q_pipe);
+                try submitMtpDenseW8(engine, rk, rk.scratch.sh_gu.va, mw.sh_down, rk.scratch.sh_out.va, m_tot, q_par);
                 const dn_args = abi.Hix2Qwen4MtpMoeDownW8Args{
                     .x_va = rk.scratch.gu.va,
                     .w2_u8_va = mw.experts_w2.q_u8.va,
@@ -2116,11 +2118,28 @@ pub const MtpRuntime = struct {
         next_tokens: []const u32,
         is_last: bool,
     ) !void {
+        return self.syncPrefillChunkWithVas(engine, sl, null, src_tok_off, pos_start, next_tokens, is_last);
+    }
+
+    fn syncPrefillChunkWithVas(
+        self: *MtpRuntime,
+        engine: anytype,
+        sl: *const types.Qwen4SeqSlot,
+        vas_override: ?[abi.HIX2_TP_MAX_WORLD]u64,
+        src_tok_off: usize,
+        pos_start: u32,
+        next_tokens: []const u32,
+        is_last: bool,
+    ) !void {
         const ms = &self.slots[sl.slot_idx];
         if (ms.last_req_id != sl.req_id) {
             ms.last_req_id = sl.req_id;
             ms.sched.resetForRequest();
             ms.reset();
+            // Anchor MTP locally at the first uncached token position so radix prefix hits
+            // (`pos_start > 0`) start cleanly at local MTP position 0 with shift-invariant RoPE.
+            ms.pos_offset = pos_start;
+            ms.synced_pos = pos_start;
             if (self.active_bank_slot) |abs| {
                 if (abs == sl.slot_idx) self.active_bank = 0;
             }
@@ -2129,8 +2148,7 @@ pub const MtpRuntime = struct {
         if (self.force_k0_verify and engine.supportsVerifyMegakernelForSlot(sl, 1)) {
             return;
         }
-        if (pos_start != ms.synced_pos) {
-            // Radix prefix hit bypassed earlier target prefill; cannot anchor MTP without prior hidden states.
+        if (pos_start != ms.synced_pos or pos_start < ms.pos_offset) {
             return;
         }
         if (next_tokens.len == 0) return;
@@ -2142,14 +2160,15 @@ pub const MtpRuntime = struct {
             try self.ensureStochasticHostBuffers(vocab_size, MAX_MTP_DRAFT, MAX_VERIFY_ROWS);
         }
 
-        const vas = try self.stageTargetSFromScratch(engine, src_tok_off, next_tokens.len);
+        const vas = vas_override orelse try self.stageTargetSFromScratch(engine, src_tok_off, next_tokens.len);
         const out_lg: ?[]f32 = if (is_last and is_stoch) self.draft_logits_host[0..vocab_size] else null;
+        const local_pos: u32 = @intCast(@as(usize, pos_start) - ms.pos_offset);
         const d0 = try self.mtpForwardTokens(
             engine,
             sl.slot_idx,
             next_tokens,
             vas[0..w],
-            pos_start,
+            local_pos,
             is_last,
             sl.sampling,
             out_lg,
@@ -2161,6 +2180,181 @@ pub const MtpRuntime = struct {
             ms.first_draft_tok = d0;
             ms.next_draft_valid = true;
             if (is_stoch) self.saveSlotD0Logits(sl.slot_idx, vocab_size, self.draft_logits_host[0..vocab_size]);
+        }
+    }
+
+    /// Syncs MTP state after a `forwardBatch` step (prefill chunks, ragged-mixed decode slots,
+    /// or fallback batched decode). Decode slots buffer target hidden states into `cooldown_s`
+    /// before any prefill `mtpForwardTokens` overwrites `rk.scratch.s`.
+    pub fn syncBatchStep(
+        self: *MtpRuntime,
+        engine: anytype,
+        cands: []const types.StepCandidate,
+    ) !void {
+        if (cands.len == 0) return;
+        const w: usize = @intCast(engine.tp_world);
+        const mc = &engine.w.mc;
+        const vocab_size: usize = @intCast(mc.vocab_size);
+        const HCH: usize = @as(usize, mc.hc_count) * @as(usize, mc.hidden_size);
+        const flush_cap: usize = @min(COOLDOWN_S_CAP, @max(@as(usize, 1), engine.cfg.max_chunk));
+
+        const MAX_SYNC_BATCH: usize = 128;
+        var cd_indices: [MAX_SYNC_BATCH]usize = undefined;
+        var n_cd: usize = 0;
+        var pf_indices: [MAX_SYNC_BATCH]usize = undefined;
+        var pf_tok_offs: [MAX_SYNC_BATCH]usize = undefined;
+        var n_pf: usize = 0;
+
+        for (cands, 0..) |c, bi| {
+            const sl = &engine.slots[c.slot_idx];
+            if (!sl.in_use or sl.req_id != c.req_id) continue;
+            if (c.is_decode) {
+                if (self.force_k0_verify) continue;
+                const ms = &self.slots[c.slot_idx];
+                if (ms.last_req_id == sl.req_id and
+                    ms.synced_pos >= ms.pos_offset and
+                    ms.synced_pos + ms.cooldown_pending == c.pos_start and
+                    sl.history.items.len >= c.pos_start + 2 and
+                    ms.cooldown_pending < COOLDOWN_S_CAP and
+                    n_cd < MAX_SYNC_BATCH and
+                    n_cd < self.ranks[0].aux_descs_cap - AUX_DESC_SLOTS)
+                {
+                    cd_indices[n_cd] = bi;
+                    n_cd += 1;
+                }
+            } else if (c.len > 0 and sl.history.items.len >= c.pos_start + 1 + c.len and n_pf < MAX_SYNC_BATCH) {
+                if (!(self.force_k0_verify and engine.supportsVerifyMegakernelForSlot(sl, 1))) {
+                    pf_indices[n_pf] = bi;
+                    pf_tok_offs[n_pf] = engine.batch_tok_offs[bi];
+                    n_pf += 1;
+                }
+            }
+        }
+
+        var ran_mtp_forward = false;
+        if (n_cd > 0) {
+            var need_sfence = false;
+            for (0..w) |r| {
+                const rk = engine.rankAt(r);
+                const rr = &self.ranks[r];
+                for (cd_indices[0..n_cd], 0..) |bi, ci| {
+                    const c = cands[bi];
+                    const ms = &self.slots[c.slot_idx];
+                    const src_va = rk.scratch.s.va + @as(u64, engine.batch_tok_offs[bi]) * @as(u64, HCH) * 2;
+                    const dst_va = rr.cooldown_s[c.slot_idx].va + @as(u64, ms.cooldown_pending) * @as(u64, HCH) * 2;
+                    try rr.prepareD2DCopyDescEx(engine.device, AUX_DESC_SLOTS + ci, src_va, dst_va, HCH * 2, false);
+                }
+                if (rr.aux_descs_buf.host_ptr != null) need_sfence = true;
+            }
+            if (need_sfence) asm volatile ("sfence" ::: .{ .memory = true });
+            for (0..w) |r| {
+                const rk = engine.rankAt(r);
+                const rr = &self.ranks[r];
+                try rr.launchAuxBatchCopy(engine.device, rk.q, rk.k.batch_copy_u32, AUX_DESC_SLOTS, n_cd, q_pipe);
+            }
+            for (cd_indices[0..n_cd]) |bi| {
+                const c = cands[bi];
+                const ms = &self.slots[c.slot_idx];
+                ms.cooldown_pending += 1;
+                ms.next_draft_valid = false;
+            }
+        }
+
+        if (n_pf == 1) {
+            const bi = pf_indices[0];
+            const c = cands[bi];
+            const sl = &engine.slots[c.slot_idx];
+            const next_toks = sl.history.items[c.pos_start + 1 .. c.pos_start + 1 + c.len];
+            try self.syncPrefillChunkWithVas(engine, sl, null, pf_tok_offs[0], c.pos_start, next_toks, c.is_last);
+            ran_mtp_forward = true;
+        } else if (n_pf >= 2) {
+            var pf_stage_offs: [MAX_SYNC_BATCH]usize = undefined;
+            var stage_off: usize = 0;
+            for (pf_indices[0..n_pf], 0..) |bi, pi| {
+                pf_stage_offs[pi] = stage_off;
+                stage_off += cands[bi].len;
+            }
+            for (0..w) |r| {
+                const rk = engine.rankAt(r);
+                const rr = &self.ranks[r];
+                const max_chunks_per_item = @max(@as(usize, 1), rr.snap_desc_region_cap / n_pf);
+                var n_descs: usize = 0;
+                for (pf_indices[0..n_pf], 0..) |bi, pi| {
+                    const c = cands[bi];
+                    const total_bytes = c.len * HCH * 2;
+                    const min_chunk_b = std.mem.alignForward(usize, (total_bytes + max_chunks_per_item - 1) / max_chunks_per_item, 4);
+                    const step_b = @max(SNAP_COPY_CHUNK_BYTES, min_chunk_b);
+                    const src_base = rk.scratch.s.va + @as(u64, pf_tok_offs[pi]) * @as(u64, HCH) * 2;
+                    const dst_base = rr.target_s_stage.va + @as(u64, pf_stage_offs[pi]) * @as(u64, HCH) * 2;
+                    var off_b: usize = 0;
+                    while (off_b < total_bytes) {
+                        const chunk_b = @min(step_b, total_bytes - off_b);
+                        rr.snap_descs_host[n_descs] = .{
+                            .src_va = src_base + off_b,
+                            .dst_va = dst_base + off_b,
+                            .count_u32 = @intCast(chunk_b / 4),
+                            .pad = 0,
+                        };
+                        n_descs += 1;
+                        off_b += chunk_b;
+                    }
+                }
+                try rr.flushSnapDescsRegion(engine.device, rk.q, rk.k.batch_copy_u32, 2, n_descs, q_pipe);
+            }
+            for (pf_indices[0..n_pf], 0..) |bi, pi| {
+                const c = cands[bi];
+                const sl = &engine.slots[c.slot_idx];
+                const next_toks = sl.history.items[c.pos_start + 1 .. c.pos_start + 1 + c.len];
+                var vas: [abi.HIX2_TP_MAX_WORLD]u64 = @splat(0);
+                for (0..w) |r| {
+                    vas[r] = self.ranks[r].target_s_stage.va + @as(u64, pf_stage_offs[pi]) * @as(u64, HCH) * 2;
+                }
+                try self.syncPrefillChunkWithVas(engine, sl, vas, 0, c.pos_start, next_toks, c.is_last);
+                ran_mtp_forward = true;
+            }
+        }
+
+        if (n_cd > 0) {
+            for (cd_indices[0..n_cd]) |bi| {
+                const c = cands[bi];
+                const sl = &engine.slots[c.slot_idx];
+                const ms = &self.slots[c.slot_idx];
+                if (ms.cooldown_pending < flush_cap) continue;
+                const is_stoch = (sl.sampling.temperature > 0.0);
+                if (is_stoch) try self.ensureStochasticHostBuffers(vocab_size, MAX_MTP_DRAFT, MAX_VERIFY_ROWS);
+                const n_pend: usize = ms.cooldown_pending;
+                const tok_slice = sl.history.items[ms.synced_pos + 1 .. ms.synced_pos + 1 + n_pend];
+                var cd_vas: [abi.HIX2_TP_MAX_WORLD]u64 = @splat(0);
+                for (0..w) |r| cd_vas[r] = self.ranks[r].cooldown_s[c.slot_idx].va;
+                const out_lg: ?[]f32 = if (is_stoch) self.draft_logits_host[0..vocab_size] else null;
+                const d0 = try self.mtpForwardTokens(
+                    engine,
+                    c.slot_idx,
+                    tok_slice,
+                    cd_vas[0..w],
+                    @intCast(ms.synced_pos - ms.pos_offset),
+                    true,
+                    sl.sampling,
+                    out_lg,
+                    false,
+                );
+                ms.synced_pos += n_pend;
+                ms.cooldown_pending = 0;
+                ms.first_draft_tok = d0;
+                ms.next_draft_valid = true;
+                if (is_stoch) self.saveSlotD0Logits(c.slot_idx, vocab_size, self.draft_logits_host[0..vocab_size]);
+                ran_mtp_forward = true;
+            }
+            if (!ran_mtp_forward) {
+                for (0..w) |r| {
+                    const rk = engine.rankAt(r);
+                    try engine.device.submitBarrier(rk.q, &.{}, rk.sig);
+                }
+                for (0..w) |r| {
+                    const rk = engine.rankAt(r);
+                    try engine.device.waitSignal(rk.q, rk.sig, 10_000_000_000);
+                }
+            }
         }
     }
 
@@ -2203,6 +2397,7 @@ pub const MtpRuntime = struct {
     ) !bool {
         const ms = &self.slots[sl.slot_idx];
         const k0_verify = self.force_k0_verify and engine.supportsVerifyMegakernelForSlot(sl, 1);
+        if (!k0_verify and (ms.last_req_id != sl.req_id or ms.synced_pos < ms.pos_offset)) return false;
         const can_continue_cooldown = (ms.cooldown_pending > 0 and ms.synced_pos + ms.cooldown_pending == sl.processed_pos);
         if (!k0_verify and !can_continue_cooldown and (ms.synced_pos != sl.processed_pos or !ms.next_draft_valid)) return false;
 
@@ -2293,7 +2488,7 @@ pub const MtpRuntime = struct {
                             sl.slot_idx,
                             tok_slice,
                             &[_]u64{rr0.cooldown_s[sl.slot_idx].va},
-                            @intCast(ms.synced_pos),
+                            @intCast(ms.synced_pos - ms.pos_offset),
                             true,
                             sl.sampling,
                             out_lg,
@@ -2303,6 +2498,7 @@ pub const MtpRuntime = struct {
                         ms.cooldown_pending = 0;
                         ms.first_draft_tok = d0;
                         ms.next_draft_valid = true;
+                        if (is_stoch) self.saveSlotD0Logits(sl.slot_idx, vocab_size, self.draft_logits_host[0..vocab_size]);
                     }
                 } else {
                     ms.reset();
@@ -2316,7 +2512,7 @@ pub const MtpRuntime = struct {
                 const tok_slice = sl.history.items[ms.synced_pos + 1 .. ms.synced_pos + 1 + n_pend];
                 var cd_vas: [abi.HIX2_TP_MAX_WORLD]u64 = @splat(0);
                 for (0..w) |r| cd_vas[r] = self.ranks[r].cooldown_s[sl.slot_idx].va;
-                _ = try self.mtpForwardTokens(engine, sl.slot_idx, tok_slice, cd_vas[0..w], @intCast(ms.synced_pos), false, sl.sampling, null, false);
+                _ = try self.mtpForwardTokens(engine, sl.slot_idx, tok_slice, cd_vas[0..w], @intCast(ms.synced_pos - ms.pos_offset), false, sl.sampling, null, false);
                 ms.synced_pos += n_pend;
                 ms.cooldown_pending = 0;
             }
@@ -2345,7 +2541,7 @@ pub const MtpRuntime = struct {
                     sl.slot_idx,
                     &[_]u32{next_tok},
                     vas[0..w],
-                    @intCast(pos_before),
+                    @intCast(pos_before - ms.pos_offset),
                     true,
                     sl.sampling,
                     out_lg,
@@ -2354,6 +2550,7 @@ pub const MtpRuntime = struct {
                 ms.synced_pos = pos_before + 1;
                 ms.first_draft_tok = d0;
                 ms.next_draft_valid = true;
+                if (is_stoch) self.saveSlotD0Logits(sl.slot_idx, vocab_size, self.draft_logits_host[0..vocab_size]);
             } else {
                 ms.reset();
             }
@@ -2371,7 +2568,7 @@ pub const MtpRuntime = struct {
                 sl.slot_idx,
                 tok_slice,
                 cd_vas[0..w],
-                @intCast(ms.synced_pos),
+                @intCast(ms.synced_pos - ms.pos_offset),
                 true,
                 sl.sampling,
                 out_lg_cd,
@@ -2381,12 +2578,15 @@ pub const MtpRuntime = struct {
             ms.cooldown_pending = 0;
             ms.first_draft_tok = d0_cd;
             ms.next_draft_valid = true;
+            if (is_stoch) self.saveSlotD0Logits(sl.slot_idx, vocab_size, self.draft_logits_host[0..vocab_size]);
         }
 
         const prof_mtp = self.prof_mtp;
         const t_step0 = if (prof_mtp) util.common.nowNs() else 0;
 
         const pos_before = sl.processed_pos;
+
+        const local_pos_before: usize = if (k0_verify) pos_before else pos_before - ms.pos_offset;
 
         // 1. Save MTP indexer tail ring (`1 KiB`) before chained speculative drafting (> 1 token)
         //    so truncation back to `pos_before` restores exact indexer state on every mod-4 boundary.
@@ -2416,7 +2616,7 @@ pub const MtpRuntime = struct {
             const kv_prep_item = [_]MtpBatchItem{.{
                 .sl_idx = sl.slot_idx,
                 .tokens = prep_dummy_toks[0 .. k_draft - 1],
-                .pos_start = @intCast(pos_before),
+                .pos_start = @intCast(local_pos_before),
                 .do_sample = false,
                 .sampling = sl.sampling,
             }};
@@ -2428,7 +2628,7 @@ pub const MtpRuntime = struct {
                     sl.slot_idx,
                     &[_]u32{draft_toks[di - 1]},
                     null,
-                    @intCast(pos_before + di - 1),
+                    @intCast(local_pos_before + di - 1),
                     true,
                     sl.sampling,
                     out_lg,
@@ -2844,7 +3044,7 @@ pub const MtpRuntime = struct {
                 );
             }
         }
-        for (self.ranks) |*rr| rr.kv_pager.truncateSequence(sl.slot_idx, pos_before);
+        for (self.ranks) |*rr| rr.kv_pager.truncateSequence(sl.slot_idx, local_pos_before);
 
         if (sl.in_use and sl.req_id == saved_req_id) {
             if (!k0_verify and !can_k0_verify_tail) {
@@ -2854,7 +3054,7 @@ pub const MtpRuntime = struct {
                     sl.slot_idx,
                     emit_toks[0..commit_n],
                     target_s_vas[0..w],
-                    @intCast(pos_before),
+                    @intCast(local_pos_before),
                     true,
                     sl.sampling,
                     out_lg,
@@ -2928,6 +3128,7 @@ pub const MtpRuntime = struct {
             const sl = &engine.slots[c.slot_idx];
             if (!sl.in_use or sl.req_id != c.req_id) return false;
             const ms = &self.slots[c.slot_idx];
+            if (ms.last_req_id != sl.req_id or ms.synced_pos < ms.pos_offset) return false;
             const can_cd = (ms.cooldown_pending > 0 and ms.synced_pos + ms.cooldown_pending == sl.processed_pos);
             if (!can_cd and (ms.synced_pos != sl.processed_pos or !ms.next_draft_valid)) return false;
             if (can_cd) any_cooldown = true;
@@ -2957,7 +3158,7 @@ pub const MtpRuntime = struct {
                     sl.slot_idx,
                     tok_slice,
                     cd_vas[0..w],
-                    @intCast(ms.synced_pos),
+                    @intCast(ms.synced_pos - ms.pos_offset),
                     true,
                     sl.sampling,
                     out_lg_cd,
@@ -3070,7 +3271,7 @@ pub const MtpRuntime = struct {
                 prep_items[n_prep] = .{
                     .sl_idx = bw.sl.slot_idx,
                     .tokens = prep_dummy_toks[0 .. bw.k_draft - 1],
-                    .pos_start = @intCast(bw.pos_before),
+                    .pos_start = @intCast(bw.pos_before - self.slots[bw.sl.slot_idx].pos_offset),
                     .do_sample = false,
                     .sampling = bw.sl.sampling,
                 };
@@ -3093,7 +3294,7 @@ pub const MtpRuntime = struct {
                     draft_items[n_active] = .{
                         .sl_idx = bw.sl.slot_idx,
                         .tokens = bw.draft_toks[di - 1 .. di],
-                        .pos_start = @intCast(bw.pos_before + di - 1),
+                        .pos_start = @intCast(bw.pos_before - self.slots[bw.sl.slot_idx].pos_offset + di - 1),
                         .do_sample = true,
                         .sampling = bw.sl.sampling,
                     };
@@ -3351,7 +3552,8 @@ pub const MtpRuntime = struct {
             }
         }
         for (work) |*bw| {
-            for (self.ranks) |*rr| rr.kv_pager.truncateSequence(bw.sl.slot_idx, bw.pos_before);
+            const local_pos = bw.pos_before - self.slots[bw.sl.slot_idx].pos_offset;
+            for (self.ranks) |*rr| rr.kv_pager.truncateSequence(bw.sl.slot_idx, local_pos);
         }
 
         var surv_items: [MAX_BATCH_SPEC]MtpBatchItem = undefined;
@@ -3370,7 +3572,7 @@ pub const MtpRuntime = struct {
                     .sl_idx = bw.sl.slot_idx,
                     .tokens = bw.emit_toks[0..bw.commit_n],
                     .target_s_vas = vas,
-                    .pos_start = @intCast(bw.pos_before),
+                    .pos_start = @intCast(bw.pos_before - ms.pos_offset),
                     .do_sample = true,
                     .sampling = bw.sl.sampling,
                 };
@@ -3441,4 +3643,21 @@ test "mtp observeTokenAlpha renewal invariance and adaptive K 3-5" {
     // Zero-replay concurrency (e.g. after forward.zig multi-item banking lands) boosts K at c=2..4
     try std.testing.expectEqual(@as(u32, 5), ms.selectAdaptiveK(2, MAX_MTP_DRAFT, true, 128));
     try std.testing.expectEqual(@as(u32, 4), ms.selectAdaptiveK(4, MAX_MTP_DRAFT, true, 128));
+}
+
+test "mtp slot state pos_offset reset and cooldown invariants" {
+    var ms = MtpSlotState{
+        .synced_pos = 65540,
+        .pos_offset = 65536,
+        .cooldown_pending = 3,
+        .next_draft_valid = false,
+        .last_req_id = 7,
+    };
+    try std.testing.expectEqual(@as(usize, 4), ms.synced_pos - ms.pos_offset);
+    try std.testing.expectEqual(@as(usize, 65543), ms.synced_pos + ms.cooldown_pending);
+    ms.reset();
+    try std.testing.expectEqual(@as(usize, 0), ms.synced_pos);
+    try std.testing.expectEqual(@as(usize, 0), ms.pos_offset);
+    try std.testing.expectEqual(@as(u32, 0), ms.cooldown_pending);
+    try std.testing.expect(!ms.next_draft_valid);
 }

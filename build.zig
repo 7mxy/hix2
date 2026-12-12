@@ -1405,6 +1405,13 @@ pub fn build(b: *std.Build) void {
             .optimize = optimize,
         }),
     });
+    const glp_tests = b.addTest(.{
+        .root_module = b.createModule(.{
+            .root_source_file = b.path("src/loader/glp.zig"),
+            .target = target,
+            .optimize = optimize,
+        }),
+    });
     const util_tests = b.addTest(.{
         .root_module = util_mod,
     });
@@ -1458,6 +1465,7 @@ pub fn build(b: *std.Build) void {
     test_step.dependOn(&b.addRunArtifact(gguf_tests).step);
     test_step.dependOn(&b.addRunArtifact(iq4_tests).step);
     test_step.dependOn(&b.addRunArtifact(model_config_tests).step);
+    test_step.dependOn(&b.addRunArtifact(glp_tests).step);
     test_step.dependOn(&b.addRunArtifact(util_tests).step);
     test_step.dependOn(&b.addRunArtifact(qwen4_ngram_tests).step);
 }

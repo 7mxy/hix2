@@ -486,9 +486,17 @@ void hix2_qwen4_qsa_attn_prefill_split_f16(Hix2Qwen4QsaAttnSplitArgs args) {
         args.sel_blocks_va, args.sel_counts_va, 0ull, args.partial_ml_va, args.partial_acc_va);
 }
 
+#if defined(HIX2_RDNA3)
 extern "C" __global__ __launch_bounds__(512, 1)
+#else
+extern "C" __global__ __launch_bounds__(256, 2)
+#endif
 void hix2_qwen4_qsa_attn_prefill_bm16_f16(Hix2Qwen4QsaAttnArgs args) {
+#if defined(HIX2_RDNA3)
     const uint32_t t0 = static_cast<uint32_t>(blockIdx.x) * 16u;
+#else
+    const uint32_t t0 = static_cast<uint32_t>(blockIdx.x) * 8u;
+#endif
     const uint32_t kh = static_cast<uint32_t>(blockIdx.y);
     if (t0 >= args.m_tokens || kh >= args.num_kv_heads || args.head_dim != 256u ||
         args.num_kv_heads == 0u || (args.num_q_heads % args.num_kv_heads) != 0u ||
@@ -503,11 +511,19 @@ void hix2_qwen4_qsa_attn_prefill_bm16_f16(Hix2Qwen4QsaAttnArgs args) {
         args.sel_blocks_va, args.sel_counts_va, args.out_va, 0ull, 0ull);
 }
 
+#if defined(HIX2_RDNA3)
 extern "C" __global__ __launch_bounds__(512, 1)
+#else
+extern "C" __global__ __launch_bounds__(256, 2)
+#endif
 void hix2_qwen4_qsa_attn_prefill_bm16_split_f16(Hix2Qwen4QsaAttnSplitArgs args) {
     uint32_t t_tile = 0u, kh = 0u, sp = 0u;
     hix2_qsa_swizzle_attn_grid<kQsaPrefillBm16RastQ>(t_tile, kh, sp);
+#if defined(HIX2_RDNA3)
     const uint32_t t0 = t_tile * 16u;
+#else
+    const uint32_t t0 = t_tile * 8u;
+#endif
     if (t0 >= args.m_tokens || kh >= args.num_kv_heads || sp >= args.num_splits ||
         args.head_dim != 256u || args.num_kv_heads == 0u || (args.num_q_heads % args.num_kv_heads) != 0u ||
         (args.num_q_heads / args.num_kv_heads) == 0u || (args.num_q_heads / args.num_kv_heads) > 8u) return;

@@ -1444,9 +1444,9 @@ pub fn submitQsaAttnPrefill(
     const i_comp: u32 = mc.indexer_compress_ratio;
     const attn_scale_qsa: f32 = @floatCast(1.0 / @sqrt(@as(f64, @floatFromInt(D))));
     const use_bm16: bool = (m_tokens >= 12);
-    const tile_q: u32 = if (use_bm16) 16 else 4;
+    const tile_q: u32 = if (use_bm16) (if (prefill_threads == 128) 16 else 8) else 4;
     const gx: u32 = (m_tokens + tile_q - 1) / tile_q;
-    const threads: u32 = if (use_bm16) 512 else prefill_threads;
+    const threads: u32 = if (use_bm16) (if (prefill_threads == 128) 512 else 256) else prefill_threads;
 
     if (n_splits > 1) {
         const split_ml_tok_bytes: u64 = @as(u64, h_q) * types.qsa_max_splits * 2 * 4;
@@ -3003,9 +3003,9 @@ pub fn submitLayerQsa(
             const span_i: u32 = if (use_sparse_i != 0) @min(seq_len_total_i, eff_budget) else seq_len_total_i;
 
             if (len_i > 8 and graph_cap == null and h_kv > 0 and (h_q % h_kv) == 0 and (h_q / h_kv) <= 8 and D == 256) {
-                const tile_q_i: u32 = if (len_i >= 12) 16 else 4;
+                const tile_q_i: u32 = if (len_i >= 12) (if (prefill_threads == 128) 16 else 8) else 4;
                 const min_blks_per_split: u32 = if (use_sparse_i != 0) 8 else 4;
-                const target_waves: u32 = if (span_i >= 512) 2 else 1;
+                const target_waves: u32 = if (span_i >= 512 and len_i <= self.max_split_toks) 2 else 1;
                 const n_splits = prefill_heuristics.computeAttnSplitsWithTarget(
                     cu_count,
                     len_i,
@@ -3105,7 +3105,7 @@ pub fn submitLayerQsa(
                     var sub_off: u32 = 0;
                     while (sub_off < len_i) {
                         const sub_m: u32 = @min(len_i - sub_off, self.max_split_toks);
-                        const sub_tile_q: u32 = if (sub_m >= 12) 16 else 4;
+                        const sub_tile_q: u32 = if (sub_m >= 12) (if (prefill_threads == 128) 16 else 8) else 4;
                         const sub_splits = prefill_heuristics.computeAttnSplitsWithTarget(
                             cu_count,
                             sub_m,

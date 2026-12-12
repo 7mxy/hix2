@@ -1095,7 +1095,7 @@ pub fn submitRoutedMoe(
     } else {
         const tile_bm: u32 = if (pairs <= n_exp * 12)
             16
-        else if (is_v6_moe and pairs >= n_exp * 48)
+        else if (is_v6_moe and pairs >= n_exp * 24)
             64
         else
             32;
@@ -3531,7 +3531,7 @@ pub fn submitLayerMoe(
         const min_waves: u32 = 3;
         const tiles: u32 = 1;
         const use_prefill_combine = (m_tot > 32) and
-            (H <= 2048 and (H & 7) == 0 and top_k <= 16 and HC <= 4) and
+            (H <= 4096 and (H & 7) == 0 and top_k <= 16 and HC <= 4) and
             (@as(u64, m_tot) * tiles * waves_per_cta >= @as(u64, cu_count) * min_waves);
         if (use_prefill_combine) {
             try self.device.submitKernelEx(rk.q, rk.k.moe_hc_combine_norm_prefill, .{ m_tot * tiles, 1, 1 }, .{ 256, 1, 1 }, 0, std.mem.asBytes(&mhcna), null, q_pipe);

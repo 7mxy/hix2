@@ -62,9 +62,11 @@ const BenchKernels = struct {
     hc_up_gate_mix_64x64: hal.KernelDesc,
     hc_down_silu_inj: hal.KernelDesc,
     hc_up_gate_mix: hal.KernelDesc,
+    hc_combine_norm: hal.KernelDesc,
     gdn_recurrence: hal.KernelDesc,
     gdn_chunk_prep_32: hal.KernelDesc,
     gdn_chunk_scan_32: hal.KernelDesc,
+    qsa_attn_prefill_bm16: hal.KernelDesc,
     qsa_attn_prefill_bm16_p1: hal.KernelDesc,
 
     fn load(allocator: std.mem.Allocator, io: std.Io, device: hal.DeviceHAL, hsaco_dir: []const u8) !BenchKernels {
@@ -82,9 +84,11 @@ const BenchKernels = struct {
             .hc_up_gate_mix_64x64 = try device.getKernel(hc_mod, "hix2_qwen4_hc_up_gate_mix_64x64_f16"),
             .hc_down_silu_inj = try device.getKernel(hc_mod, "hix2_qwen4_hc_down_silu_inj_f16"),
             .hc_up_gate_mix = try device.getKernel(hc_mod, "hix2_qwen4_hc_up_gate_mix_f16"),
+            .hc_combine_norm = try device.getKernel(hc_mod, "hix2_qwen4_hc_combine_norm_f16"),
             .gdn_recurrence = try device.getKernel(gdn_mod, "hix2_qwen4_gdn_recurrence_f32"),
             .gdn_chunk_prep_32 = try device.getKernel(gdn_mod, "hix2_qwen4_gdn_chunk_prep_32_f32"),
             .gdn_chunk_scan_32 = try device.getKernel(gdn_mod, "hix2_qwen4_gdn_chunk_scan_32_f32"),
+            .qsa_attn_prefill_bm16 = try device.getKernel(qsa_mod, "hix2_qwen4_qsa_attn_prefill_bm16_f16"),
             .qsa_attn_prefill_bm16_p1 = try device.getKernel(qsa_mod, "hix2_qwen4_qsa_attn_prefill_bm16_p1_f16"),
         };
     }
@@ -346,7 +350,7 @@ fn benchHi2Group(
 ) !void {
     try out.print("\n--- [1/5] HI2 v6.1 Kernels (blk_k=128) ---\n", .{});
     const is_rdna3 = device.gfxTarget(0) >= 110000;
-    const mixed_cids = [_]u8{ 9, 10, 25, 27 };
+    const mixed_cids = [_]u8{ 20, 18, 20, 18 };
     const plain8_cids = [_]u8{hi2_v6.PLAIN8_CODE_ID};
 
     const Case = struct {
@@ -621,6 +625,68 @@ fn benchHcGroup(
         const pair_gbps = @as(f64, @floatFromInt(dsi_bytes + ugm_bytes)) / (st_pair.avg_us * 1.0e3);
         try out.print("  {s:<28} M={d:4} H={d:4} R={d:3} it={d:3} | avg={d:8.2} us  best={d:8.2} us  wall={d:8.2} us | {d:6.2} GB/s (fused pair)\n", .{
             "hc_down+up_gate_mix_f16", M, H, R_hc, iters_light, st_pair.avg_us, st_pair.best_us, st_pair.wall_avg_us, pair_gbps,
+        });
+    }
+
+    // 3. hc_combine_norm_f16 (prefill M=4096 and decode M=6)
+    {
+        const M_pre = FlashNextTp4.m_prefill;
+        const s_io_h = try allocator.alloc(u16, @as(usize, M_pre) * HCH);
+        defer allocator.free(s_io_h);
+        const sub_out_h = try allocator.alloc(u16, @as(usize, M_pre) * H);
+        defer allocator.free(sub_out_h);
+        const inj_log_h = try allocator.alloc(u16, @as(usize, M_pre) * HC);
+        defer allocator.free(inj_log_h);
+        const norm_w_h = try allocator.alloc(u16, @as(usize, HC) * H);
+        defer allocator.free(norm_w_h);
+        qwen4_test.fillDetF16(s_io_h, 0xC201, 0.01);
+        qwen4_test.fillDetF16(sub_out_h, 0xC202, 0.01);
+        qwen4_test.fillDetF16(inj_log_h, 0xC203, 0.02);
+        qwen4_test.fillDetF16(norm_w_h, 0xC204, 0.005);
+
+        const s_io_d = try arena.allocUpload(device, std.mem.sliceAsBytes(s_io_h), 256);
+        const sub_out_d = try arena.allocUpload(device, std.mem.sliceAsBytes(sub_out_h), 256);
+        const inj_log_d = try arena.allocUpload(device, std.mem.sliceAsBytes(inj_log_h), 128);
+        const norm_w_d = try arena.allocUpload(device, std.mem.sliceAsBytes(norm_w_h), 128);
+
+        const cna_pre = abi.Hix2Qwen4HcCombineNormArgs{
+            .s_io_va = s_io_d.va,
+            .sublayer_out_va = sub_out_d.va,
+            .inj_logits_va = inj_log_d.va,
+            .norm_w_va = norm_w_d.va,
+            .s_hat_out_va = s_hat_d.va,
+            .m_tokens = M_pre,
+            .hidden_size = H,
+            .hc_count = HC,
+            .inv_hc = inv_hc,
+            .eps = 1.0e-6,
+            .pad = 0,
+        };
+        const st_cn_pre = try benchKernelList(device, q, sig, pool, sys_freq, iters_heavy, &.{.{
+            .kern = bk.hc_combine_norm,
+            .grid = .{ M_pre, 1, 1 },
+            .block = .{ 256, 1, 1 },
+            .args_bytes = std.mem.asBytes(&cna_pre),
+        }});
+        const cn_pre_bytes: usize = (@as(usize, 3) * M_pre * HCH + @as(usize, M_pre) * H + @as(usize, M_pre) * HC + @as(usize, HC) * H) * 2;
+        const cn_pre_gbps = @as(f64, @floatFromInt(cn_pre_bytes)) / (st_cn_pre.avg_us * 1.0e3);
+        try out.print("  {s:<28} M={d:4} H={d:4} R={d:3} it={d:3} | avg={d:8.2} us  best={d:8.2} us  wall={d:8.2} us | {d:6.2} GB/s\n", .{
+            "hc_combine_norm_f16", M_pre, H, HC, iters_heavy, st_cn_pre.avg_us, st_cn_pre.best_us, st_cn_pre.wall_avg_us, cn_pre_gbps,
+        });
+
+        const M_dec = FlashNextTp4.m_decode;
+        var cna_dec = cna_pre;
+        cna_dec.m_tokens = M_dec;
+        const st_cn_dec = try benchKernelList(device, q, sig, pool, sys_freq, iters_light, &.{.{
+            .kern = bk.hc_combine_norm,
+            .grid = .{ M_dec, HC, 1 },
+            .block = .{ 256, 1, 1 },
+            .args_bytes = std.mem.asBytes(&cna_dec),
+        }});
+        const cn_dec_bytes: usize = (@as(usize, 3) * M_dec * HCH + @as(usize, M_dec) * H + @as(usize, M_dec) * HC + @as(usize, HC) * H) * 2;
+        const cn_dec_gbps = @as(f64, @floatFromInt(cn_dec_bytes)) / (st_cn_dec.avg_us * 1.0e3);
+        try out.print("  {s:<28} M={d:4} H={d:4} R={d:3} it={d:3} | avg={d:8.2} us  best={d:8.2} us  wall={d:8.2} us | {d:6.2} GB/s\n", .{
+            "hc_combine_norm_f16", M_dec, H, HC, iters_light, st_cn_dec.avg_us, st_cn_dec.best_us, st_cn_dec.wall_avg_us, cn_dec_gbps,
         });
     }
 }
@@ -901,19 +967,25 @@ fn benchQsaGroup(
         .kv_mode = @backingInt(KvPagerMod.KvCacheMode.int8_per32),
     };
 
-    const st = try benchKernelList(device, q, sig, pool, sys_freq, iters_heavy, &.{.{
-        .kern = bk.qsa_attn_prefill_bm16_p1,
-        .grid = .{ gx, h_kv, 1 },
-        .block = .{ qsa_threads, 1, 1 },
-        .args_bytes = std.mem.asBytes(&qaa),
-    }});
+    const qsa_cases = [_]struct { label: []const u8, kern: hal.KernelDesc }{
+        .{ .label = "qsa_attn_prefill_bm16_p1_f16", .kern = bk.qsa_attn_prefill_bm16_p1 },
+        .{ .label = "qsa_attn_prefill_bm16_f16", .kern = bk.qsa_attn_prefill_bm16 },
+    };
     const sel_kv_tokens = @as(f64, @floatFromInt(max_sel)) * @as(f64, @floatFromInt(comp_ratio));
     const flops = 4.0 * @as(f64, @floatFromInt(M)) * sel_kv_tokens * @as(f64, @floatFromInt(h_q)) * @as(f64, @floatFromInt(D));
-    const tflops = flops / (st.avg_us * 1.0e6);
-    const best_tflops = flops / (st.best_us * 1.0e6);
-    try out.print("  {s:<28} M={d:4} grid=({d},{d},1) it={d:3} | avg={d:8.2} us  best={d:8.2} us  wall={d:8.2} us | {d:6.2} TFLOP/s (best {d:6.2} TFLOP/s)\n", .{
-        "qsa_attn_prefill_bm16_p1_f16", M, gx, h_kv, iters_heavy, st.avg_us, st.best_us, st.wall_avg_us, tflops, best_tflops,
-    });
+    for (qsa_cases) |qc| {
+        const st = try benchKernelList(device, q, sig, pool, sys_freq, iters_heavy, &.{.{
+            .kern = qc.kern,
+            .grid = .{ gx, h_kv, 1 },
+            .block = .{ qsa_threads, 1, 1 },
+            .args_bytes = std.mem.asBytes(&qaa),
+        }});
+        const tflops = flops / (st.avg_us * 1.0e6);
+        const best_tflops = flops / (st.best_us * 1.0e6);
+        try out.print("  {s:<28} M={d:4} grid=({d},{d},1) it={d:3} | avg={d:8.2} us  best={d:8.2} us  wall={d:8.2} us | {d:6.2} TFLOP/s (best {d:6.2} TFLOP/s)\n", .{
+            qc.label, M, gx, h_kv, iters_heavy, st.avg_us, st.best_us, st.wall_avg_us, tflops, best_tflops,
+        });
+    }
 }
 
 fn benchP2pCase(

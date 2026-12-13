@@ -18,7 +18,7 @@ pub fn pickBlocks(staged_bytes: usize, world: u32) u32 {
     if (staged_bytes <= 65536) return 8;
     if (staged_bytes <= 262144) return 16;
     if (staged_bytes <= 524288) return 32;
-    return 64;
+    return 72;
 }
 
 pub fn pickArgmaxBlocks(rows: usize) u32 {
@@ -858,5 +858,5 @@ test "pickBlocks covers small 4-CTA and large 64-CTA ranges" {
     try std.testing.expectEqual(@as(u32, 8), pickBlocks(65536, 4));
     try std.testing.expectEqual(@as(u32, 16), pickBlocks(262144, 4));
     try std.testing.expectEqual(@as(u32, 32), pickBlocks(524288, 4));
-    try std.testing.expectEqual(@as(u32, 64), pickBlocks(20 * 1024 * 1024, 4));
+    try std.testing.expectEqual(@as(u32, 72), pickBlocks(20 * 1024 * 1024, 4));
 }

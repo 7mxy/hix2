@@ -1332,6 +1332,10 @@ pub const KfdAql = struct {
                 try kfdIoctl(self.kfd_fd, IOC_CREATE_QUEUE, &cq);
             } else return err;
         };
+        errdefer {
+            var dq = KfdDestroyQueueArgs{ .queue_id = cq.queue_id };
+            _ = linux.ioctl(self.kfd_fd, IOC_DESTROY_QUEUE, @intFromPtr(&dq));
+        }
 
         const db_page_off = cq.doorbell_offset & ~@as(u64, 0x1fff);
         const db_byte_off: usize = @intCast(cq.doorbell_offset & 0x1fff);
@@ -1345,6 +1349,7 @@ pub const KfdAql = struct {
         );
         if (linux.errno(db_rc) != .SUCCESS) return error.MmapFailed;
         const db_page: [*]align(4096) u8 = @ptrFromInt(db_rc);
+        errdefer _ = linux.munmap(db_page, 8192);
         const db_ptr: *volatile u64 = @ptrCast(@alignCast(db_page + db_byte_off));
 
         const q_idx = self.queues.items.len;
@@ -1746,7 +1751,7 @@ pub const KfdAql = struct {
         const header = buildDispatchHeader(opts, acq, rel);
         @atomicStore(u16, &pkt.header, header, .release);
 
-        if (opts.flush_doorbell or (signal != null and !opts.suppress_doorbell) or (q.write_idx - q.last_flushed_idx) >= 64) {
+        if (opts.flush_doorbell or (signal != null and !opts.suppress_doorbell) or (q.write_idx - q.last_flushed_idx) >= 16) {
             flushQueuePtr(q);
         }
     }
@@ -1806,7 +1811,7 @@ pub const KfdAql = struct {
         if (acq == .system) {
             q.seen_host_gen = self.host_write_gen.load(.acquire);
         }
-        if (opts.flush_doorbell or (signal != null and !opts.suppress_doorbell) or (q.write_idx - q.last_flushed_idx) >= 64) {
+        if (opts.flush_doorbell or (signal != null and !opts.suppress_doorbell) or (q.write_idx - q.last_flushed_idx) >= 16) {
             flushQueuePtr(q);
         }
     }

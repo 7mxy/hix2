@@ -1576,7 +1576,7 @@ __device__ __forceinline__ void hix2_qsa_prefill_br4_core(
                 &s_lds.s_tail_sel_u32, tid);
         }
         if (tile_n == 0u) break;
-        hix2_lds_barrier();
+        if (pm.use_sparse == 0u) hix2_lds_barrier();
 
 #if defined(HIX2_RDNA3)
         hix2_f32x8 s_acc = {0.f, 0.f, 0.f, 0.f, 0.f, 0.f, 0.f, 0.f};
@@ -2843,7 +2843,7 @@ __device__ __forceinline__ void hix2_qsa_prefill_bm16_core(
                 s_lds.s_tail_sel_u32, tid, chunk_br);
         }
         if (tile_n == 0u) break;
-        hix2_lds_barrier();
+        if (pm.use_sparse == 0u) hix2_lds_barrier();
 
         // 2. Load ALL 32 keys x 256 dims into sK_half (and s_k_meta for INT8) in 1 barrier!
         {
@@ -3444,7 +3444,7 @@ __device__ __forceinline__ void hix2_qsa_prefill_bm16_rdna2_pass(
                 s_lds.s_tail_sel_u32, tid, chunk_br);
         }
         if (tile_n == 0u) break;
-        hix2_lds_barrier();
+        if (pm.use_sparse == 0u) hix2_lds_barrier();
 
         // 2 & 3. QK^T -> sS[rr][0..31] (wave-local across D=256, zero cross-wave LDS!)
         if constexpr (is_fp16) {
@@ -3812,31 +3812,31 @@ __device__ __forceinline__ void hix2_qsa_prefill_bm16_rdna2_pass(
                         p_i8[q] = hix2_pack_i8x4_from_f(
                             pv4.x * sc0, pv4.y * sc1, pv4.z * sc2, pv4.w * sc3, inv_p);
                     }
+                    uint4 v0 = *reinterpret_cast<const uint4*>(&sKV.sV_i8_t[0][kg_p][q_off]);
+                    uint4 v1 = *reinterpret_cast<const uint4*>(&sKV.sV_i8_t[0][kg_p][4u ^ q_off]);
                     #pragma unroll
-                    for (uint32_t d_grp = 0u; d_grp < 8u; ++d_grp) {
-                        #pragma unroll
-                        for (uint32_t d_sub = 0u; d_sub < 4u; ++d_sub) {
-                            const uint32_t d_i = d_grp * 4u + d_sub;
-                            int32_t idot = 0;
-                            {
-                                const uint4 v0 = *reinterpret_cast<const uint4*>(&sKV.sV_i8_t[d_i][kg_p][q_off]);
-                                idot = sdot4_i8(static_cast<int32_t>(p_i8[0]), static_cast<int32_t>(v0.x), idot);
-                                idot = sdot4_i8(static_cast<int32_t>(p_i8[1]), static_cast<int32_t>(v0.y), idot);
-                                idot = sdot4_i8(static_cast<int32_t>(p_i8[2]), static_cast<int32_t>(v0.z), idot);
-                                idot = sdot4_i8(static_cast<int32_t>(p_i8[3]), static_cast<int32_t>(v0.w), idot);
-                            }
-                            __builtin_amdgcn_sched_barrier(0);
-                            {
-                                const uint4 v1 = *reinterpret_cast<const uint4*>(&sKV.sV_i8_t[d_i][kg_p][4u ^ q_off]);
-                                idot = sdot4_i8(static_cast<int32_t>(p_i8[4]), static_cast<int32_t>(v1.x), idot);
-                                idot = sdot4_i8(static_cast<int32_t>(p_i8[5]), static_cast<int32_t>(v1.y), idot);
-                                idot = sdot4_i8(static_cast<int32_t>(p_i8[6]), static_cast<int32_t>(v1.z), idot);
-                                idot = sdot4_i8(static_cast<int32_t>(p_i8[7]), static_cast<int32_t>(v1.w), idot);
-                            }
-                            o_acc[p][d_grp][d_sub] = fmaf(
-                                static_cast<float>(idot), p_dn, o_acc[p][d_grp][d_sub]);
-                            __builtin_amdgcn_sched_barrier(0);
+                    for (uint32_t d_i = 0u; d_i < 32u; ++d_i) {
+                        uint4 v0_next = v0;
+                        uint4 v1_next = v1;
+                        if (d_i + 1u < 32u) {
+                            v0_next = *reinterpret_cast<const uint4*>(&sKV.sV_i8_t[d_i + 1u][kg_p][q_off]);
+                            v1_next = *reinterpret_cast<const uint4*>(&sKV.sV_i8_t[d_i + 1u][kg_p][4u ^ q_off]);
                         }
+                        int32_t idot = 0;
+                        idot = sdot4_i8(static_cast<int32_t>(p_i8[0]), static_cast<int32_t>(v0.x), idot);
+                        idot = sdot4_i8(static_cast<int32_t>(p_i8[1]), static_cast<int32_t>(v0.y), idot);
+                        idot = sdot4_i8(static_cast<int32_t>(p_i8[2]), static_cast<int32_t>(v0.z), idot);
+                        idot = sdot4_i8(static_cast<int32_t>(p_i8[3]), static_cast<int32_t>(v0.w), idot);
+                        idot = sdot4_i8(static_cast<int32_t>(p_i8[4]), static_cast<int32_t>(v1.x), idot);
+                        idot = sdot4_i8(static_cast<int32_t>(p_i8[5]), static_cast<int32_t>(v1.y), idot);
+                        idot = sdot4_i8(static_cast<int32_t>(p_i8[6]), static_cast<int32_t>(v1.z), idot);
+                        idot = sdot4_i8(static_cast<int32_t>(p_i8[7]), static_cast<int32_t>(v1.w), idot);
+                        const uint32_t d_grp = d_i >> 2;
+                        const uint32_t d_sub = d_i & 3u;
+                        o_acc[p][d_grp][d_sub] = fmaf(
+                            static_cast<float>(idot), p_dn, o_acc[p][d_grp][d_sub]);
+                        v0 = v0_next;
+                        v1 = v1_next;
                     }
                 }
             }

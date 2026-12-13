@@ -2080,20 +2080,18 @@ pub fn submitLayerPle(
     const staged_to_vram = (ple_async_active and stage_ple_vram and tile_reads > 2);
     const ple_e_va: u64 = if (staged_to_vram) blk: {
         const ple_bytes: usize = @as(usize, m_tot) * @as(usize, ple_dim) * 2;
+        const count_u32: u32 = @intCast(ple_bytes / 4);
+        const n_vec: u32 = count_u32 >> 2;
+        const copy_blocks: u32 = @min(@max((n_vec + 255) / 256, 1), 1024);
+        const copy_args = abi.Hix2CopyBytesU32Args{
+            .src_va = ple_stage_va,
+            .dst_va = stage_vram_va,
+            .count_u32 = count_u32,
+            .pad = 0,
+        };
+        try self.device.submitKernelEx(rk.q, rk.k.copy_bytes_u32, .{ copy_blocks, 1, 1 }, .{ 256, 1, 1 }, 0, std.mem.asBytes(&copy_args), null, q_pipe);
         if (graph_cap) |gc| {
-            const count_u32: u32 = @intCast(ple_bytes / 4);
-            const n_vec: u32 = count_u32 >> 2;
-            const copy_blocks: u32 = @min(@max((n_vec + 255) / 256, 1), 1024);
-            const copy_args = abi.Hix2CopyBytesU32Args{
-                .src_va = ple_stage_va,
-                .dst_va = stage_vram_va,
-                .count_u32 = count_u32,
-                .pad = 0,
-            };
-            try self.device.submitKernelEx(rk.q, rk.k.copy_bytes_u32, .{ copy_blocks, 1, 1 }, .{ 256, 1, 1 }, 0, std.mem.asBytes(&copy_args), null, q_pipe);
             try gc.graph.recordPatch(@intCast(lw.ple_idx), @offsetOf(abi.Hix2CopyBytesU32Args, "src_va"), .ple_e_va_u64);
-        } else {
-            try self.device.submitCopyAsync(rk.q, stage_vram_va, ple_stage_va, ple_bytes, null);
         }
         break :blk stage_vram_va;
     } else ple_stage_va;
@@ -4716,7 +4714,7 @@ fn forwardBatchImpl(
             if (use_sparse_i) g_key.sparse_mask |= @as(u16, 1) << @intCast(bi);
             const span_i: u32 = if (use_sparse_i) @min(seq_len_total_i, eff_budget) else seq_len_total_i;
             const tok_len_i: u32 = @intCast(it.tokens.len);
-            if (span_i >= 128 and split_tok_cursor_g + tok_len_i <= self.max_split_toks) {
+            if (tok_len_i <= 4 and span_i >= 128 and split_tok_cursor_g + tok_len_i <= self.max_split_toks) {
                 g_key.split_cnts[bi] = @intCast(computeQsaNumSplits(self.device, @intCast(rk0_g.dev_idx), h_kv0_g, tok_len_i, span_i, batch_n_g));
                 split_tok_cursor_g += tok_len_i;
             }

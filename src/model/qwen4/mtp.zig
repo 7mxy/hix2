@@ -3373,6 +3373,7 @@ pub const MtpRuntime = struct {
         }
 
         engine.mtp_capture_sync = true;
+        errdefer engine.mtp_capture_sync = false;
         try forward.forwardBatchVerify(engine, engine.batch_items[0..B], .{
             .need_full_logits = any_stoch,
             .preds_vas = v_preds_vas,
@@ -3386,7 +3387,6 @@ pub const MtpRuntime = struct {
             .num_banks = 0,
             .snap_pool_vas = @splat(@splat(0)),
         });
-        engine.mtp_capture_sync = false;
 
         // 4. Verify each slot in the batch and collect acceptance + replay set.
         var all_preds: [32]u32 = @splat(0);
@@ -3510,6 +3510,7 @@ pub const MtpRuntime = struct {
             var dummy_out: [MAX_BATCH_SPEC]u32 = @splat(0);
             try engine.forwardBatch(engine.batch_items[0..rep_idx], dummy_out[0..rep_idx]);
         }
+        engine.mtp_capture_sync = false;
 
         for (work) |*bw| {
             bw.sl.history.items.len = bw.orig_hist_len;

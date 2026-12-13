@@ -400,8 +400,6 @@ pub const Qwen4Engine = struct {
         const host_ngram_rids = try allocator.alloc(u64, num_ple_slices * max_m * @max(@as(usize, 1), max_ngram_heads));
         errdefer allocator.free(host_ngram_rids);
         const ple_emb_dim: usize = @max(H, @as(usize, @intCast(mc.ple_embed_dim)));
-        const host_ngram_f16 = try allocator.alloc(u16, num_ple_slices * types.pleEStrideBytes(max_m, ple_emb_dim) / 2);
-        errdefer allocator.free(host_ngram_f16);
         const host_rids = try allocator.alloc(u32, @max(max_pairs, 1));
         errdefer allocator.free(host_rids);
         const host_pred_rids = try allocator.alloc(u32, @max(top_k, 1));
@@ -441,6 +439,11 @@ pub const Qwen4Engine = struct {
             true,
         );
         errdefer ple_worker.freeGpuAndDestroy(device, true);
+        const host_ngram_f16: []u16 = if (!ple_worker.use_async)
+            try allocator.alloc(u16, num_ple_slices * types.pleEStrideBytes(max_m, ple_emb_dim) / 2)
+        else
+            &.{};
+        errdefer if (host_ngram_f16.len > 0) allocator.free(host_ngram_f16);
 
         const use_qsa_ws = (tp_world == 1 and w_r0.num_qsa_layers > 0 and cfg.qsa_ws_vram_slots > 0);
         const snap_n = @max(@as(usize, 1), cfg.max_snapshots);
@@ -1234,7 +1237,7 @@ pub const Qwen4Engine = struct {
         }
         self.ple_worker.freeGpuAndDestroy(self.device, gpu_idle);
         self.allocator.free(self.host_ngram_rids);
-        self.allocator.free(self.host_ngram_f16);
+        if (self.host_ngram_f16.len > 0) self.allocator.free(self.host_ngram_f16);
         self.allocator.free(self.host_rids);
         self.allocator.free(self.host_pred_rids);
         self.allocator.free(self.host_uniq_eids);
@@ -2118,6 +2121,7 @@ pub const Qwen4Engine = struct {
 
             var wr = self.waiting.orderedRemove(0);
             defer self.allocator.free(wr.prompt_tokens);
+            errdefer wr.freeVisionHostState(self.allocator);
             self.stopMegaWorker();
 
             if (wr.swapped) |*sw| {
@@ -2306,8 +2310,10 @@ pub const Qwen4Engine = struct {
             if (budget == 0) break;
             if (sl.mrope_pos.len > 0) has_mm_prefill = true;
             var target_end: usize = sl.prompt_len;
-            if (self.nextPrefillCheckpoint(sl, n_decode > 0)) |cp| {
-                if (cp > sl.processed_pos and cp < target_end) target_end = cp;
+            if (self.radix != null and (self.allRanksHaveVramSnap() or sl.prompt_len <= 512)) {
+                if (self.nextPrefillCheckpoint(sl, n_decode > 0)) |cp| {
+                    if (cp > sl.processed_pos and cp < target_end) target_end = cp;
+                }
             }
             const rem = target_end - sl.processed_pos;
             const chunk_len = @min(budget, rem);

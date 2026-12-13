@@ -404,13 +404,24 @@ pub fn submitV5DenseMatmulGroup(
                     .out_f32 = if (op.out_f32) 1 else 0,
                     .split_k = sk,
                 };
-                const kern = switch (bm) {
+                const v6_bk = op.vh.v6_desc0.blk_k;
+                const use_v6_bn128 = (bm == 64 and sk == 1 and self.device.gfxTarget(@intCast(rk.dev_idx)) < 110000 and
+                    (op.vh.v6_desc0.flags & abi.HIX2_HI2V6_FLAG_SOA) == 0 and
+                    (v6_bk == 0 or (v6_bk >= 128 and (v6_bk & 127) == 0)) and
+                    d0.r_total >= 128 and (d0.r_total & 127) == 0);
+                const kern = if (use_v6_bn128)
+                    rk.k.v6_gemm_a8_bm64_bn128
+                else switch (bm) {
                     16 => if (sk > 1) rk.k.v6_gemm_a8_bm16_splitk else rk.k.v6_gemm_a8_bm16,
                     64 => if (sk > 1) rk.k.v6_gemm_a8_bm64_splitk else rk.k.v6_gemm_a8_bm64,
                     else => if (sk > 1) rk.k.v6_gemm_a8_splitk else rk.k.v6_gemm_a8,
                 };
-                const v6_nt: u32 = if (bm == 64 or self.device.gfxTarget(@intCast(rk.dev_idx)) >= 110000) 128 else 64;
-                try self.device.submitKernelEx(rk.q, kern, .{ gx, g_r, sk }, .{ v6_nt, 1, 1 }, 0, std.mem.asBytes(&mm_args), null, opts);
+                const v6_nt: u32 = if (use_v6_bn128) 256 else if (bm == 64 or self.device.gfxTarget(@intCast(rk.dev_idx)) >= 110000) 128 else 64;
+                const mm_grid: [3]u32 = if (use_v6_bn128)
+                    .{ (d0.r_total + 127) / 128, gx, 1 }
+                else
+                    .{ gx, g_r, sk };
+                try self.device.submitKernelEx(rk.q, kern, mm_grid, .{ v6_nt, 1, 1 }, 0, std.mem.asBytes(&mm_args), null, opts);
             }
             continue;
         }
@@ -1545,14 +1556,18 @@ fn submitHcDownPhase(
     const HCH: u32 = HC * H;
     const R_hc: u32 = mc.hc_lowrank;
     const inv_hc: f32 = 1.0 / @as(f32, @floatFromInt(HC));
-    const R_loc: u32 = if (sharded) rk.w.sh.hc_r_local else R_hc;
+    const R_loc: u32 = if (sharded) rk.w.sh.hc_r_shard else R_hc;
     const u_out_va: u64 = if (sharded) rk.scratch.hc_u_shard.va else rk.scratch.hc_u.va;
+    const down_slice_va: u64 = if (sharded and !rk.w.sh.hc_sharded)
+        down_va + @as(u64, rk.w.sh.hc_r_shard_off) * HCH * 2
+    else
+        down_va;
 
     // Synthetic qwen4-e2e (max_chunk=32) has 1-ULP FP16 argmax ties between GEMV and tiled GEMM; keep tiled GEMM at m > 32 (matching submitLayerPle).
     if (m > 32 and (HCH & 7) == 0 and (R_loc & 7) == 0) {
         const down_seg = [_]abi.Hix2DenseGemmSeg{.{
             .x_va = s_hat_va,
-            .w_va = down_va,
+            .w_va = down_slice_va,
             .out_va = u_out_va,
             .g_begin = 0,
             .g_end = 0,
@@ -1636,10 +1651,14 @@ fn submitHcUpPhase(
     const HCH: u32 = HC * H;
     const R_hc: u32 = mc.hc_lowrank;
     const inv_hc: f32 = 1.0 / @as(f32, @floatFromInt(HC));
-    const R_loc: u32 = if (sharded) rk.w.sh.hc_r_local else R_hc;
-    const H_loc: u32 = if (sharded) rk.w.sh.hc_h_local else H;
+    const R_loc: u32 = if (sharded) rk.w.sh.hc_r_shard else R_hc;
+    const H_loc: u32 = if (sharded) rk.w.sh.hc_h_shard else H;
+    const h_off_loc: u32 = if (sharded) rk.w.sh.hc_h_shard_off else 0;
     const up_out_va: u64 = if (sharded) rk.scratch.hc_out_shard.va else out_va;
-    const h_pad: u32 = if (sharded) (H & 0xFFFF) | (rk.w.sh.hc_h_off << 16) else 0;
+    const h_pad: u32 = if (sharded)
+        (H & 0xFFFF) | (h_off_loc << 16) | (if (!rk.w.sh.hc_sharded) @as(u32, 0x80000000) else 0)
+    else
+        0;
 
     // Synthetic qwen4-e2e (max_chunk=32) has 1-ULP FP16 argmax ties between GEMV and tiled GEMM; keep tiled GEMM at m > 32 (matching submitLayerPle).
     if (m > 32 and (HCH & 7) == 0 and (R_loc & 7) == 0) {
@@ -1754,7 +1773,7 @@ pub fn submitHcDownUpAllRanks(
     up_vas: []const u64,
     out_vas: []const u64,
 ) !void {
-    if (self.w.sh.hc_sharded and w > 1) {
+    if (w > 1 and (self.w.sh.hc_sharded or (self.w.sh.hc_hybrid and m > 32))) {
         var u_shard_vas: [abi.HIX2_TP_MAX_WORLD]u64 = @splat(0);
         var u_full_vas: [abi.HIX2_TP_MAX_WORLD]u64 = @splat(0);
         var out_shard_vas: [abi.HIX2_TP_MAX_WORLD]u64 = @splat(0);
@@ -1765,12 +1784,12 @@ pub fn submitHcDownUpAllRanks(
             out_shard_vas[r] = rk.scratch.hc_out_shard.va;
             try submitHcDownPhase(self, rk, s_hat_vas[r], down_vas[r], inj_vas[r], m, true);
         }
-        try self.tp_group.?.allGatherRowsF16Async(u_shard_vas[0..w], u_full_vas[0..w], m, self.w.sh.hc_r_local, self.tp_queues[0..w]);
+        try self.tp_group.?.allGatherRowsF16Async(u_shard_vas[0..w], u_full_vas[0..w], m, self.w.sh.hc_r_shard, self.tp_queues[0..w]);
         for (0..w) |r| {
             const rk = self.rankAt(r);
             try submitHcUpPhase(self, rk, s_hat_vas[r], up_vas[r], out_vas[r], m, true);
         }
-        try self.tp_group.?.allGatherRowsF16Async(out_shard_vas[0..w], out_vas[0..w], m, self.w.sh.hc_h_local, self.tp_queues[0..w]);
+        try self.tp_group.?.allGatherRowsF16Async(out_shard_vas[0..w], out_vas[0..w], m, self.w.sh.hc_h_shard, self.tp_queues[0..w]);
         return;
     }
     for (0..w) |r| {

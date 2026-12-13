@@ -1131,7 +1131,12 @@ pub const Qwen4Weights = struct {
         }
         const blob_ext: []const u8 = if (mc.quant_format.isHi2V6()) "hi2v6blob" else "hi2v5blob";
 
-        const sh = try types.Qwen4ShardingPlan.initWithOptions(&mc, tp_world, tp_rank, true);
+        const offload_moe = cfg.moeOffloadEnabled();
+        const force_hc_shard = if (std.c.getenv("HIX2_QWEN4_HC_SHARD")) |raw|
+            std.mem.eql(u8, std.mem.sliceTo(raw, 0), "1")
+        else
+            false;
+        const sh = try types.Qwen4ShardingPlan.initWithOptions(&mc, tp_world, tp_rank, offload_moe or force_hc_shard);
 
         var ple_total_bytes: u64 = 0;
         for (stream.entries) |ent| {
@@ -1148,7 +1153,6 @@ pub const Qwen4Weights = struct {
         const load_mtp = (cfg.speculator_mode == .auto or cfg.speculator_mode == .mtp) and
             (cfg.mtp_model_path != null or has_mtp_pack);
 
-        const offload_moe = cfg.moeOffloadEnabled();
         const vram_bytes = types.computeWeightVramBytesTpEx(stream.entries, mc.n_routed_experts, offload_moe, tp_world, sh.shard_qsa_kv, sh.hc_sharded) +
             (if (load_mtp) types.Qwen4MtpWeights.computeWeightVramBytes(&mc, tp_world) + 64 * 1024 else 0);
 
@@ -2735,8 +2739,8 @@ pub fn initRankResources(
         .s = try scratch_arena.alloc(max_m * HCH * 2, 256),
         .s_hat = try scratch_arena.alloc(max_m * HCH * 2, 256),
         .hc_u = try scratch_arena.alloc(max_m * R_hc * 2, 256),
-        .hc_u_shard = try scratch_arena.alloc(if (weights.sh.hc_sharded) max_m * @as(usize, weights.sh.hc_r_local) * 2 else 64, 256),
-        .hc_out_shard = try scratch_arena.alloc(if (weights.sh.hc_sharded) max_m * @as(usize, weights.sh.hc_h_local) * 2 else 64, 256),
+        .hc_u_shard = try scratch_arena.alloc(if (weights.sh.hc_sharded or weights.sh.hc_hybrid) max_m * @as(usize, weights.sh.hc_r_shard) * 2 else 64, 256),
+        .hc_out_shard = try scratch_arena.alloc(if (weights.sh.hc_sharded or weights.sh.hc_hybrid) max_m * @as(usize, weights.sh.hc_h_shard) * 2 else 64, 256),
         .hc_inj = try scratch_arena.alloc(max_m * HC * 2, 256),
         .blk_in = try scratch_arena.alloc(max_m * H * 2, 256),
         .sub_out = try scratch_arena.alloc(max_m * H * 2, 256),

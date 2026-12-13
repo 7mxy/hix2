@@ -998,8 +998,9 @@ __device__ __forceinline__ void qwen4_hc_up_gate_mix_tiled_run(
     const Hix2Qwen4HcUpGateMixArgs& args) {
     const int M = static_cast<int>(args.m_tokens);
     const int H = static_cast<int>(args.hidden_size);
-    const int H_full = static_cast<int>(((args.pad & 0xFFFFu) != 0u) ? (args.pad & 0xFFFFu) : args.hidden_size);
-    const uint32_t h_off = args.pad >> 16;
+    const bool up_w_is_full = (args.pad & 0x80000000u) != 0u;
+    const int h_off = static_cast<int>((args.pad >> 16) & 0x7FFFu);
+    const int h_full = ((args.pad & 0xFFFFu) != 0u) ? static_cast<int>(args.pad & 0xFFFFu) : H;
     const int HC = static_cast<int>(args.hc_count);
     const int K = static_cast<int>(args.r_hc);
     if (M <= 0 || H <= 0 || HC <= 0 || K <= 0) return;
@@ -1060,7 +1061,10 @@ __device__ __forceinline__ void qwen4_hc_up_gate_mix_tiled_run(
 
     for (int hc = 0; hc < HC; ++hc) {
         acc.zero();
-        const uint64_t up_c_va = args.up_w_va + static_cast<uint64_t>(hc) * static_cast<uint64_t>(H) * static_cast<uint64_t>(K) * 2ull;
+        const uint64_t up_c_va = args.up_w_va +
+            (static_cast<uint64_t>(hc) * static_cast<uint64_t>(up_w_is_full ? h_full : H) +
+             (up_w_is_full ? static_cast<uint64_t>(h_off) : 0ull)) *
+            static_cast<uint64_t>(K) * 2ull;
         const auto rsw = hix2_kir::kir_make_buffer_rsrc(
             up_c_va, static_cast<uint32_t>(H) * static_cast<uint32_t>(K) * 2u);
 
@@ -1112,7 +1116,7 @@ __device__ __forceinline__ void qwen4_hc_up_gate_mix_tiled_run(
             [&](int row, int col, float g, float m_acc) -> float {
                 const float gl = hix2_round_f16_f(g);
                 const float sig = 1.0f / (1.0f + hw_exp2_f32(-gl * HIX2_LOG2E));
-                const uint64_t sh_off = (static_cast<uint64_t>(row) * HC + hc) * H_full + col;
+                const uint64_t sh_off = (static_cast<uint64_t>(row) * HC + hc) * h_full + col;
                 return m_acc + sig * hix2_h_bits2f(s_hat_base[sh_off]);
             });
         if (hc + 1 < HC) __syncthreads();

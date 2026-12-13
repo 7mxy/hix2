@@ -881,10 +881,15 @@ pub const Qwen4ShardingPlan = struct {
     lm_block_hi: u32,
     // HyperConnections
     hc_sharded: bool,
+    hc_hybrid: bool,
     hc_r_local: u32,
     hc_r_off: u32,
     hc_h_local: u32,
     hc_h_off: u32,
+    hc_r_shard: u32,
+    hc_r_shard_off: u32,
+    hc_h_shard: u32,
+    hc_h_shard_off: u32,
 
     pub const InterShard = struct {
         off: u32,
@@ -1029,13 +1034,17 @@ pub const Qwen4ShardingPlan = struct {
         }
 
         const lm = try computeVocabShard(mc.vocab_size, tp_world, tp_rank, mc.hi2_rot_out);
-        const hc_sharded = allow_hc_shard and (tp_world > 1) and
+        const hc_shard_eligible = (tp_world > 1) and
             (mc.hc_lowrank <= 512) and (mc.hc_count <= 8) and
             (mc.hc_lowrank >= tp_world) and ((mc.hc_lowrank % tp_world) == 0) and
             (mc.hidden_size >= tp_world) and ((mc.hidden_size % tp_world) == 0) and
             (((mc.hc_lowrank / tp_world) & 7) == 0) and (((mc.hidden_size / tp_world) & 7) == 0);
-        const hc_r_loc: u32 = if (hc_sharded) mc.hc_lowrank / tp_world else mc.hc_lowrank;
-        const hc_h_loc: u32 = if (hc_sharded) mc.hidden_size / tp_world else mc.hidden_size;
+        const hc_sharded = allow_hc_shard and hc_shard_eligible;
+        const hc_hybrid = (!hc_sharded) and hc_shard_eligible;
+        const hc_r_shard: u32 = if (hc_shard_eligible) mc.hc_lowrank / tp_world else mc.hc_lowrank;
+        const hc_h_shard: u32 = if (hc_shard_eligible) mc.hidden_size / tp_world else mc.hidden_size;
+        const hc_r_loc: u32 = if (hc_sharded) hc_r_shard else mc.hc_lowrank;
+        const hc_h_loc: u32 = if (hc_sharded) hc_h_shard else mc.hidden_size;
         return .{
             .tp_world = tp_world,
             .tp_rank = tp_rank,
@@ -1075,10 +1084,15 @@ pub const Qwen4ShardingPlan = struct {
             .lm_block_lo = lm.block_lo,
             .lm_block_hi = lm.block_hi,
             .hc_sharded = hc_sharded,
+            .hc_hybrid = hc_hybrid,
             .hc_r_local = hc_r_loc,
             .hc_r_off = if (hc_sharded) tp_rank * hc_r_loc else 0,
             .hc_h_local = hc_h_loc,
             .hc_h_off = if (hc_sharded) tp_rank * hc_h_loc else 0,
+            .hc_r_shard = hc_r_shard,
+            .hc_r_shard_off = if (hc_shard_eligible) tp_rank * hc_r_shard else 0,
+            .hc_h_shard = hc_h_shard,
+            .hc_h_shard_off = if (hc_shard_eligible) tp_rank * hc_h_shard else 0,
         };
     }
 };
@@ -1320,8 +1334,8 @@ pub fn computeScratchSizesTp(
         max_m * HCH * 2,
         max_m * HCH * 2,
         max_m * R_hc * 2,
-        max_m * @as(usize, sh.hc_r_local) * 2, // hc_u_shard
-        max_m * @as(usize, sh.hc_h_local) * 2, // hc_out_shard
+        if (sh.hc_sharded or sh.hc_hybrid) max_m * @as(usize, sh.hc_r_shard) * 2 else 64, // hc_u_shard
+        if (sh.hc_sharded or sh.hc_hybrid) max_m * @as(usize, sh.hc_h_shard) * 2 else 64, // hc_out_shard
         max_m * HC * 2,
         max_m * H * 2,
         max_m * H * 2,

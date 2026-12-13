@@ -1480,7 +1480,7 @@ pub const MtpRuntime = struct {
                 const rr = &self.ranks[r];
                 const mw = &(rk.w.mtp.?);
                 const sh = rk.w.sh;
-                const inter_loc: u32 = sh.inter_local;
+                const inter_loc: u32 = sh.tp_inter_local;
                 const sh_inter_loc: u32 = sh.sh_inter_local;
 
                 const qsa_ca = abi.Hix2Qwen4HcCombineArgs{

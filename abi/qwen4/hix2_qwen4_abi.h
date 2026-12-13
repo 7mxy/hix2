@@ -303,6 +303,25 @@ struct Hix2Qwen4MoeCombineArgs {
     uint32_t pad;
 };
 
+struct Hix2Qwen4MoeCombineEpArgs {
+    uint64_t x_va;
+    uint64_t routed_outs_va;
+    uint64_t shared_out_va;
+    uint64_t shared_gate_w_va;
+    uint64_t router_wts_va;
+    uint64_t router_ids_va;
+    uint64_t out_va;
+    uint32_t m_tokens;
+    uint32_t hidden_size;
+    uint32_t top_k;
+    uint32_t expert_mod;
+    uint32_t ep_world;
+    uint32_t ep_rank;
+};
+
+#define HIX2_QWEN4_MEGA_IS_V6_BIT  (1u << 0)
+#define HIX2_QWEN4_MEGA_MOE_EP_BIT (1u << 1)
+
 struct Hix2Qwen4EmbedInt8Args {
     uint64_t tok_ids_va;
     uint64_t row_i8_va;
@@ -1471,6 +1490,7 @@ static_assert(sizeof(struct Hix2Qwen4QsaIdxTopkArgs) == 72, "Hix2Qwen4QsaIdxTopk
 static_assert(sizeof(struct Hix2Qwen4QsaAttnArgs) == 104, "Hix2Qwen4QsaAttnArgs size");
 static_assert(sizeof(struct Hix2Qwen4RouterTopk8Args) == 56, "Hix2Qwen4RouterTopk8Args size");
 static_assert(sizeof(struct Hix2Qwen4MoeCombineArgs) == 64, "Hix2Qwen4MoeCombineArgs size");
+static_assert(sizeof(struct Hix2Qwen4MoeCombineEpArgs) == 80, "Hix2Qwen4MoeCombineEpArgs size");
 static_assert(sizeof(struct Hix2Qwen4EmbedInt8Args) == 48, "Hix2Qwen4EmbedInt8Args size");
 static_assert(sizeof(struct Hix2Qwen4HcDownSiluInjArgs) == 64, "Hix2Qwen4HcDownSiluInjArgs size");
 static_assert(sizeof(struct Hix2Qwen4HcUpGateMixArgs) == 56, "Hix2Qwen4HcUpGateMixArgs size");

@@ -1450,6 +1450,136 @@ pub fn sliceHi2V6BlobKShard(
     return out;
 }
 
+/// Extracts every expert slice `s` where `(s % ep_world) == ep_rank` into a compact `HI2BLOB3`
+/// containing `hdr.num_slices / ep_world` slices with full rows and columns.
+pub fn sliceHi2V6BlobExpertShard(
+    allocator: std.mem.Allocator,
+    src_blob: []const u8,
+    ep_world: u32,
+    ep_rank: u32,
+) ![]align(64) u8 {
+    const hdr = try parseBlobHeader(src_blob);
+    if (ep_world == 0 or ep_rank >= ep_world) return error.InvalidTpWorld;
+    if (hdr.num_slices == 0 or (hdr.num_slices % ep_world) != 0) return error.InvalidHi2V6Shape;
+
+    const n_local: usize = @intCast(hdr.num_slices / ep_world);
+    const ew: usize = @intCast(ep_world);
+    const er: usize = @intCast(ep_rank);
+    const n_rt: usize = hdr.r_slice / TILE_H_V6;
+    const n_kt: usize = hdr.k_pad / TILE_W_V6;
+    const tiles_per_slice: usize = n_rt * n_kt;
+
+    const is_soa = (hdr.flags & BLOB_FLAG_SOA) != 0;
+    const has_cb3 = (hdr.flags & BLOB_FLAG_HAS_CB3) != 0;
+    const outer_svh = (hdr.flags & BLOB_FLAG_OUTER_SVH) != 0;
+    const blk_k: u32 = if ((hdr.flags & BLOB_FLAG_HAS_BLK_SCALE) != 0) hdr.blk_k else 0;
+    const src_rs: [*]const f32 = @ptrCast(@alignCast(src_blob.ptr + hdr.row_scale_off));
+    const src_bs = readBlobBlkScale(src_blob, hdr);
+    const bs_per_slice: usize = if (blk_k > 0) @as(usize, hdr.r_slice) * (hdr.k_pad / blk_k) else 0;
+
+    if (is_soa) {
+        const words_per_slice: usize = n_rt * @as(usize, hdr.n_words) * n_kt;
+        const total_words = n_local * words_per_slice;
+        const out = try allocBlobCommon(
+            allocator,
+            @intCast(n_local),
+            hdr.r_slice,
+            hdr.k_pad,
+            hdr.uniform_cid,
+            hdr.n_words,
+            true,
+            has_cb3,
+            outer_svh,
+            blk_k,
+            total_words,
+            hdr.rot_in,
+            hdr.rot_out,
+            hdr.col_seed,
+            hdr.row_seed,
+            hdr.col_off,
+            hdr.row_off,
+        );
+        const out_hdr: *const Hi2V6BlobHeader = @ptrCast(@alignCast(out.ptr));
+        const src_codes: [*]const u32 = @ptrCast(@alignCast(src_blob.ptr + hdr.codes_off));
+        const dst_codes: [*]u32 = @ptrCast(@alignCast(out.ptr + out_hdr.codes_off));
+        const dst_rs: [*]f32 = @ptrCast(@alignCast(out.ptr + out_hdr.row_scale_off));
+        const dst_bs: ?[*]u16 = if (src_bs != null) @ptrCast(@alignCast(out.ptr + out_hdr.blk_scale_off)) else null;
+        for (0..n_local) |d| {
+            const s = er + d * ew;
+            @memcpy(dst_codes[d * words_per_slice ..][0..words_per_slice], src_codes[s * words_per_slice ..][0..words_per_slice]);
+            @memcpy(dst_rs[d * hdr.r_slice ..][0..hdr.r_slice], src_rs[s * hdr.r_slice ..][0..hdr.r_slice]);
+            if (has_cb3) {
+                @memcpy(out[@intCast(out_hdr.cb3_words_off + d * 16)..][0..16], src_blob[@intCast(hdr.cb3_words_off + s * 16)..][0..16]);
+            }
+            if (src_bs) |sbs| {
+                @memcpy(dst_bs.?[d * bs_per_slice ..][0..bs_per_slice], sbs[s * bs_per_slice ..][0..bs_per_slice]);
+            }
+        }
+        return out;
+    }
+
+    const src_to: [*]const u32 = @ptrCast(@alignCast(src_blob.ptr + hdr.tile_off_off));
+    const src_tc: [*]const u8 = src_blob.ptr + hdr.tile_cid_off;
+    const src_codes: [*]const u32 = @ptrCast(@alignCast(src_blob.ptr + hdr.codes_off));
+    const src_sco: [*]const u64 = @ptrCast(@alignCast(src_blob.ptr + hdr.slice_codes_off_off));
+
+    var total_words: usize = 0;
+    for (0..n_local) |d| {
+        const s = er + d * ew;
+        const s_to = src_to + s * (tiles_per_slice + 1);
+        total_words += s_to[tiles_per_slice];
+    }
+
+    const out = try allocBlobCommon(
+        allocator,
+        @intCast(n_local),
+        hdr.r_slice,
+        hdr.k_pad,
+        -1,
+        0,
+        false,
+        has_cb3,
+        outer_svh,
+        blk_k,
+        total_words,
+        hdr.rot_in,
+        hdr.rot_out,
+        hdr.col_seed,
+        hdr.row_seed,
+        hdr.col_off,
+        hdr.row_off,
+    );
+    const out_hdr: *const Hi2V6BlobHeader = @ptrCast(@alignCast(out.ptr));
+    const dst_codes: [*]u32 = @ptrCast(@alignCast(out.ptr + out_hdr.codes_off));
+    const dst_to: [*]u32 = @ptrCast(@alignCast(out.ptr + out_hdr.tile_off_off));
+    const dst_tc: [*]u8 = out.ptr + out_hdr.tile_cid_off;
+    const dst_rs: [*]f32 = @ptrCast(@alignCast(out.ptr + out_hdr.row_scale_off));
+    const dst_sco: [*]u64 = @ptrCast(@alignCast(out.ptr + out_hdr.slice_codes_off_off));
+    const dst_bs: ?[*]u16 = if (src_bs != null) @ptrCast(@alignCast(out.ptr + out_hdr.blk_scale_off)) else null;
+
+    var w_global: usize = 0;
+    for (0..n_local) |d| {
+        const s = er + d * ew;
+        dst_sco[d] = w_global;
+        const s_codes = src_codes + src_sco[s];
+        const s_to = src_to + s * (tiles_per_slice + 1);
+        const s_tc = src_tc + s * tiles_per_slice;
+        const slice_words = s_to[tiles_per_slice];
+        @memcpy(dst_codes[w_global..][0..slice_words], s_codes[0..slice_words]);
+        @memcpy(dst_to[d * (tiles_per_slice + 1) ..][0 .. tiles_per_slice + 1], s_to[0 .. tiles_per_slice + 1]);
+        @memcpy(dst_tc[d * tiles_per_slice ..][0..tiles_per_slice], s_tc[0..tiles_per_slice]);
+        w_global += slice_words;
+        @memcpy(dst_rs[d * hdr.r_slice ..][0..hdr.r_slice], src_rs[s * hdr.r_slice ..][0..hdr.r_slice]);
+        if (has_cb3) {
+            @memcpy(out[@intCast(out_hdr.cb3_words_off + d * 16)..][0..16], src_blob[@intCast(hdr.cb3_words_off + s * 16)..][0..16]);
+        }
+        if (src_bs) |sbs| {
+            @memcpy(dst_bs.?[d * bs_per_slice ..][0..bs_per_slice], sbs[s * bs_per_slice ..][0..bs_per_slice]);
+        }
+    }
+    return out;
+}
+
 const RecoveredBlobView = struct {
     aos_codes: []u32,
     tile_off: []u32,
@@ -1981,4 +2111,107 @@ test "HI2 v6.1 blk_scale dequant, a8_pertok parity, HI2BLOB3 SoA/AoS slicing, an
     try std.testing.expectError(error.InvalidHi2V6BlkScale, validateBlkScale(blk_scale, 1, rows, cols, 256, 128));
     try std.testing.expectError(error.InvalidHi2V6BlkScale, validateBlkScale(blk_scale, 1, rows, cols, 128, 0));
     try std.testing.expectError(error.LengthMismatch, validateBlkScale(blk_scale[0 .. blk_scale.len - 1], 1, rows, cols, 128, blk_k));
+}
+
+test "HI2 v6 expert shard slicing parity across SoA and Mixed AoS blobs" {
+    const alloc = std.testing.allocator;
+    const rows: u32 = 32;
+    const cols: u32 = 128;
+    const n_exp: u32 = 4;
+    const n_rt = rows / TILE_H_V6;
+    const n_kt = cols / TILE_W_V6;
+    const tps = n_rt * n_kt;
+    const tot_tiles = n_exp * tps;
+
+    const tile_cid = try alloc.alloc(u8, tot_tiles);
+    defer alloc.free(tile_cid);
+    const tile_off = try alloc.alloc(u32, tot_tiles + 1);
+    defer alloc.free(tile_off);
+
+    // Case 1: Uniform SoA (cid=20 across all 4 experts) with cb3 + blk_scale
+    @memset(tile_cid, 20);
+    const nw20 = (try codeSpec(20)).n_words;
+    for (0..tot_tiles + 1) |ti| tile_off[ti] = @intCast(ti * nw20);
+    var prng = std.Random.DefaultPrng.init(0x5A17_E404);
+    const rng = prng.random();
+    const soa_codes = try alloc.alloc(u32, n_exp * tps * nw20);
+    defer alloc.free(soa_codes);
+    for (soa_codes) |*c| c.* = rng.int(u32);
+    const row_scale = try alloc.alloc(f32, n_exp * rows);
+    defer alloc.free(row_scale);
+    for (row_scale, 0..) |*rs, i| rs.* = 0.05 + 0.01 * @as(f32, @floatFromInt(i % 13));
+    const blk_scale = try alloc.alloc(u16, n_exp * rows);
+    defer alloc.free(blk_scale);
+    for (blk_scale, 0..) |*bs, i| bs.* = @bitCast(@as(f16, @floatCast(0.5 + 0.03 * @as(f32, @floatFromInt(i % 11)))));
+
+    const soa_blob = try buildHi2V6Blob(alloc, .{
+        .num_slices = n_exp,
+        .r_slice = rows,
+        .k_pad = cols,
+        .codes = soa_codes,
+        .tile_off = tile_off,
+        .tile_code_id = tile_cid,
+        .row_scale = row_scale,
+        .rot_in = 128,
+        .rot_out = 1,
+        .blk_scale = blk_scale,
+        .blk_k = 128,
+    });
+    defer alloc.free(soa_blob);
+
+    for (0..2) |rk| {
+        const sh = try sliceHi2V6BlobExpertShard(alloc, soa_blob, 2, @intCast(rk));
+        defer alloc.free(sh);
+        const hdr = try parseBlobHeader(sh);
+        try std.testing.expectEqual(@as(u32, 2), hdr.num_slices);
+        try std.testing.expectEqual(rows, hdr.r_slice);
+        try std.testing.expectEqual(cols, hdr.k_pad);
+        try std.testing.expect((hdr.flags & BLOB_FLAG_SOA) != 0);
+        const sh_rs: [*]const f32 = @ptrCast(@alignCast(sh.ptr + hdr.row_scale_off));
+        for (0..2) |d| {
+            const orig_s = rk + d * 2;
+            try std.testing.expectEqualSlices(f32, row_scale[orig_s * rows ..][0..rows], sh_rs[d * rows ..][0..rows]);
+        }
+    }
+
+    // Case 2: Mixed AoS across 4 experts with per-tile code ids (18, 20, 23, 10)
+    const mix_cids = try alloc.alloc(u8, tot_tiles);
+    defer alloc.free(mix_cids);
+    const mix_offs = try alloc.alloc(u32, tot_tiles + 1);
+    defer alloc.free(mix_offs);
+    mix_offs[0] = 0;
+    const pat = [_]u8{ 18, 20, 23, 10 };
+    for (0..tot_tiles) |ti| {
+        const s = ti / tps;
+        const cid = pat[(s + ti) & 3];
+        mix_cids[ti] = cid;
+        mix_offs[ti + 1] = mix_offs[ti] + (try codeSpec(cid)).n_words;
+    }
+    const total_w: usize = mix_offs[tot_tiles];
+    const mix_codes = try alloc.alloc(u32, total_w);
+    defer alloc.free(mix_codes);
+    for (mix_codes) |*c| c.* = 0x03020100 ^ rng.int(u32);
+    const mix_blob = try buildHi2V6Blob(alloc, .{
+        .num_slices = n_exp,
+        .r_slice = rows,
+        .k_pad = cols,
+        .codes = mix_codes,
+        .tile_off = mix_offs,
+        .tile_code_id = mix_cids,
+        .row_scale = row_scale,
+        .rot_in = 128,
+        .rot_out = 1,
+        .blk_scale = blk_scale,
+        .blk_k = 128,
+    });
+    defer alloc.free(mix_blob);
+
+    const mix_sh = try sliceHi2V6BlobExpertShard(alloc, mix_blob, 2, 1);
+    defer alloc.free(mix_sh);
+    const mhdr = try parseBlobHeader(mix_sh);
+    try std.testing.expectEqual(@as(u32, 2), mhdr.num_slices);
+    try std.testing.expectEqual(@as(u32, 0), mhdr.flags & BLOB_FLAG_SOA);
+    const m_tc = mix_sh.ptr + mhdr.tile_cid_off;
+    try std.testing.expectEqualSlices(u8, mix_cids[1 * tps ..][0..tps], m_tc[0..tps]);
+    try std.testing.expectEqualSlices(u8, mix_cids[3 * tps ..][0..tps], m_tc[tps .. 2 * tps]);
 }

@@ -765,6 +765,36 @@ test "Qwen4ShardingPlan rotated 128-aligned shards and QSA KV pairing for Qwen3.
     }
 }
 
+test "Qwen4ShardingPlan EP=4 routed MoE sharding preserves MTP TP sharding" {
+    var mc = qwen4_cfg.defaultModelConfig();
+    mc.n_routed_experts = 512;
+    mc.intermediate_size = 640;
+    mc.shared_expert_intermediate_size = 640;
+    mc.quant_format = .hi2_v6_1;
+    mc.hi2_rot_in = 128;
+    mc.hi2_blk_k = 128;
+
+    for (0..4) |r| {
+        const rk: u32 = @intCast(r);
+        const sh = try Qwen4ShardingPlan.initWithOptions(&mc, 4, rk, .{ .allow_hc_shard = false, .allow_moe_ep = true });
+        try std.testing.expect(sh.moe_ep);
+        try std.testing.expectEqual(@as(u32, 4), sh.moe_ep_world);
+        try std.testing.expectEqual(rk, sh.moe_ep_rank);
+        try std.testing.expectEqual(@as(u32, 128), sh.n_routed_experts_local);
+        try std.testing.expectEqual(@as(u32, 640), sh.inter_local);
+        try std.testing.expectEqual(@as(u32, 640), sh.max_inter_local);
+        try std.testing.expectEqual(@as(u32, 0), sh.moe_w13_part_off);
+        try std.testing.expectEqual(@as(u32, 0), sh.moe_w2_k_lo);
+        try std.testing.expectEqual(@as(u32, 256), sh.max_sh_inter_local);
+        for (0..48) |l| {
+            const ms = sh.moeShardForLayer(&mc, l);
+            try std.testing.expectEqual(@as(u32, 0), ms.off);
+            try std.testing.expectEqual(@as(u32, 640), ms.len);
+        }
+        try std.testing.expect(sh.tp_inter_local == 128 or sh.tp_inter_local == 256);
+    }
+}
+
 test "HI2 v5 sub-tensor slicing parity: row, K, GDN QKV multi-range, and MoE w13 split-half" {
     const allocator = std.testing.allocator;
     const m_toks: usize = 2;

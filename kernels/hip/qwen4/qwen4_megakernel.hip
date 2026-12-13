@@ -1904,7 +1904,7 @@ __device__ __forceinline__ V6Reduced6 qwen4_v6_gemm_coop_m_fn(
 
     int32_t i0 = 0, i1 = 0, i2 = 0, i3 = 0, i4 = 0, i5 = 0;
 
-    qwen4_v6_run_coop_kt<1>(
+    qwen4_v6_run_coop_kt<2>(
         [&]() __attribute__((always_inline)) {
             return reinterpret_cast<G_CPTR(Hix2Hi2V6Desc)>(smem.sk.m_slot[vw].desc_va);
         },
@@ -3589,6 +3589,8 @@ __device__ __forceinline__ void qwen4_megakernel_body(uint64_t state_va) {
         uint32_t top_k;
         uint32_t router_ids[kMaxRouterPairs];
         float router_wts[kMaxRouterPairs];
+        uint32_t ep_cnt;
+        uint8_t ep_pids[16];
         uint32_t u_num_layers;
         uint32_t layer_idx;
         uint32_t s_hat_ready;
@@ -5744,6 +5746,20 @@ __device__ __forceinline__ void qwen4_megakernel_body(uint64_t state_va) {
                             }
                             qwen4_router_select_wave0_lds(
                                 s_loop.router_ids, s_loop.router_wts, n_exp, top_k, st->norm_topk_prob, lane, smem.router.s_logits[0]);
+                            if (lane == 0u) {
+                                const bool ep_act = IS_V6 && IS_TP &&
+                                    ((st->is_v6 & HIX2_QWEN4_MEGA_MOE_EP_BIT) != 0u);
+                                const uint32_t ep_w = ep_act ? st->tp_world : 1u;
+                                const uint32_t ep_r = ep_act ? st->tp_rank : 0u;
+                                uint32_t cnt = 0u;
+                                for (uint32_t p = 0u; p < top_k; ++p) {
+                                    const uint32_t geid = s_loop.router_ids[p] % n_exp;
+                                    if (!ep_act || ((geid % ep_w) == ep_r)) {
+                                        s_loop.ep_pids[cnt++] = static_cast<uint8_t>(p);
+                                    }
+                                }
+                                s_loop.ep_cnt = cnt;
+                            }
                         }
                         __syncthreads();
                         if (cta == 0u && tid < top_k) {
@@ -5777,9 +5793,15 @@ __device__ __forceinline__ void qwen4_megakernel_body(uint64_t state_va) {
                             }
                             __syncthreads();
                             if (tid == 0u) {
+                                const bool ep_act = IS_V6 && IS_TP &&
+                                    ((st->is_v6 & HIX2_QWEN4_MEGA_MOE_EP_BIT) != 0u);
+                                const uint32_t ep_w = ep_act ? st->tp_world : 1u;
+                                const uint32_t ep_r = ep_act ? st->tp_rank : 0u;
                                 uint32_t nu = 0u;
                                 for (uint32_t p = 0u; p < pairs; ++p) {
-                                    const uint32_t eid = s_loop.router_ids[p] % n_exp;
+                                    const uint32_t geid = s_loop.router_ids[p] % n_exp;
+                                    if (ep_act && ((geid % ep_w) != ep_r)) continue;
+                                    const uint32_t eid = ep_act ? (geid / ep_w) : geid;
                                     const uint32_t tok = p / top_k;
                                     uint32_t found = 0xFFFFFFFFu;
                                     if (n_exp <= 512u) {
@@ -5857,6 +5879,10 @@ __device__ __forceinline__ void qwen4_megakernel_body(uint64_t state_va) {
                 }
 
                 // Phase M1b: pair-quant w13
+                const bool is_moe_ep = IS_V6 && IS_TP &&
+                    ((uniform_u32(st->is_v6) & HIX2_QWEN4_MEGA_MOE_EP_BIT) != 0u);
+                const uint32_t ep_w = is_moe_ep ? uniform_u32(st->tp_world) : 1u;
+                const uint32_t ep_r = is_moe_ep ? uniform_u32(st->tp_rank) : 0u;
                 const uint32_t u13 = uniform_u32(qdesc_work_groups<IS_V6>(lay->moe_w13_descs_va));
                 const uint32_t u_sh = uniform_u32(qdesc_work_groups<IS_V6>(lay->moe_sh_gate_descs_va));
                 const uint64_t sh_up_i8_va = sh_up_matched ? st->sh_x_i8_va : st->aux_x_i8_0_va;
@@ -5864,7 +5890,9 @@ __device__ __forceinline__ void qwen4_megakernel_body(uint64_t state_va) {
                 if (pair_q) {
                     for (uint32_t pid = cta; pid < pairs; pid += mega_ctas) {
                         if (pid > cta) __syncthreads();
-                        const uint32_t eid = s_loop.router_ids[pid] % n_exp;
+                        const uint32_t geid = s_loop.router_ids[pid] % n_exp;
+                        if (is_moe_ep && ((geid % ep_w) != ep_r)) continue;
+                        const uint32_t eid = is_moe_ep ? (geid / ep_w) : geid;
                         const uint32_t x_src_row = IsVerify ? (pid / top_k) : 0u;
                         const uint64_t de_va = qdesc_at<IS_V6>(lay->moe_w13_descs_va, eid);
                         qwen4_fwht_quant_row_offset<IS_V6>(
@@ -5887,7 +5915,8 @@ __device__ __forceinline__ void qwen4_megakernel_body(uint64_t state_va) {
                         uint32_t first_part = 0u;
                         uint32_t n_uniq = 0u;
                         if constexpr (!IsVerify) {
-                            first_part = uniform_u32(top_k * u13);
+                            const uint32_t n_act = is_moe_ep ? uniform_u32(s_loop.ep_cnt) : top_k;
+                            first_part = uniform_u32(n_act * u13);
                             tot_m2 = uniform_u32(first_part + sh_blocks);
                         } else {
                             n_uniq = uniform_u32(reinterpret_cast<G_CPTR(uint32_t)>(st->moe_uniq_cnt_va)[0]);
@@ -5907,8 +5936,12 @@ __device__ __forceinline__ void qwen4_megakernel_body(uint64_t state_va) {
                                 acc_ns(lay->moe_sh_gate_descs_va);
                                 acc_ns(lay->moe_sh_up_descs_va);
                                 if constexpr (!IsVerify) {
-                                    for (uint32_t p = 0u; p < top_k; ++p) {
-                                        acc_ns(qdesc_at<true>(lay->moe_w13_descs_va, s_loop.router_ids[p] % n_exp));
+                                    const uint32_t n_act = is_moe_ep ? s_loop.ep_cnt : top_k;
+                                    for (uint32_t p = 0u; p < n_act; ++p) {
+                                        const uint32_t pid = is_moe_ep ? static_cast<uint32_t>(s_loop.ep_pids[p]) : p;
+                                        const uint32_t geid = s_loop.router_ids[pid] % n_exp;
+                                        const uint32_t eid = is_moe_ep ? (geid / ep_w) : geid;
+                                        acc_ns(qdesc_at<true>(lay->moe_w13_descs_va, eid));
                                     }
                                 } else {
                                     G_CPTR(uint32_t) ueids = reinterpret_cast<G_CPTR(uint32_t)>(st->moe_uniq_eids_va);
@@ -5988,6 +6021,10 @@ __device__ __forceinline__ void qwen4_megakernel_body(uint64_t state_va) {
                 const uint32_t inter = uniform_u32(qdesc_r_total<IS_V6>(lay->moe_w13_descs_va) >> 1);
                 const uint32_t sh_inter = uniform_u32(qdesc_r_total<IS_V6>(lay->moe_sh_gate_descs_va));
                 const uint32_t pairs = uniform_u32(IsVerify ? (m_tokens * top_k) : top_k);
+                const bool is_moe_ep = IS_V6 && IS_TP &&
+                    ((uniform_u32(st->is_v6) & HIX2_QWEN4_MEGA_MOE_EP_BIT) != 0u);
+                const uint32_t ep_w = is_moe_ep ? uniform_u32(st->tp_world) : 1u;
+                const uint32_t ep_r = is_moe_ep ? uniform_u32(st->tp_rank) : 0u;
                 mega_prof_mark<EnableProfile, IsVerify>(state_va, 12u, cta, tid);
 
                 // Phase M3: optional unrot for w13 / sh_gate / sh_up
@@ -6005,7 +6042,9 @@ __device__ __forceinline__ void qwen4_megakernel_body(uint64_t state_va) {
                                 const uint32_t p = wt / tiles_p;
                                 const uint32_t t = wt - p * tiles_p;
                                 const uint32_t tile_col = t * 128u + lane * 4u;
-                                const uint32_t eid = s_loop.router_ids[p] % n_exp;
+                                const uint32_t geid = s_loop.router_ids[p] % n_exp;
+                                if (is_moe_ep && ((geid % ep_w) != ep_r)) continue;
+                                const uint32_t eid = is_moe_ep ? (geid / ep_w) : geid;
                                 const uint64_t de_va = qdesc_at<IS_V6>(lay->moe_w13_descs_va, eid);
                                 const uint32_t r_seed = qdesc_row_seed<IS_V6>(de_va);
                                 const uint32_t base_off = IS_TP
@@ -6156,15 +6195,18 @@ __device__ __forceinline__ void qwen4_megakernel_body(uint64_t state_va) {
                         const uint32_t tot_m4 = pairs + m_tokens;
                         for (uint32_t tk = cta; tk < tot_m4; tk += mega_ctas) {
                             if (tk < pairs) {
-                                const uint32_t eid = s_loop.router_ids[tk] % n_exp;
-                                const uint64_t de_va = qdesc_at<IS_V6>(lay->moe_w2_descs_va, eid);
-                                qwen4_fwht_quant_row_offset<IS_V6>(
-                                    st->gu_va, 2u * inter, tk, tk,
-                                    qdesc_inv_col_scale_va<IS_V6>(de_va),
-                                    st->x_i8_va, st->x_sc_va, inter,
-                                    qdesc_rot_in<IS_V6>(de_va), HIX2_ACT_SWIGLU_PLAIN,
-                                    qdesc_col_off<IS_V6>(de_va), qdesc_col_seed<IS_V6>(de_va),
-                                    smem.fwht.lds_fwht, smem.fwht.s_am, smem.fwht.lds_tiles);
+                                const uint32_t geid = s_loop.router_ids[tk] % n_exp;
+                                if (!is_moe_ep || ((geid % ep_w) == ep_r)) {
+                                    const uint32_t eid = is_moe_ep ? (geid / ep_w) : geid;
+                                    const uint64_t de_va = qdesc_at<IS_V6>(lay->moe_w2_descs_va, eid);
+                                    qwen4_fwht_quant_row_offset<IS_V6>(
+                                        st->gu_va, 2u * inter, tk, tk,
+                                        qdesc_inv_col_scale_va<IS_V6>(de_va),
+                                        st->x_i8_va, st->x_sc_va, inter,
+                                        qdesc_rot_in<IS_V6>(de_va), HIX2_ACT_SWIGLU_PLAIN,
+                                        qdesc_col_off<IS_V6>(de_va), qdesc_col_seed<IS_V6>(de_va),
+                                        smem.fwht.lds_fwht, smem.fwht.s_am, smem.fwht.lds_tiles);
+                                }
                             } else {
                                 const uint32_t t = tk - pairs;
                                 qwen4_fwht_quant_row_offset<IS_V6>(
@@ -6186,7 +6228,8 @@ __device__ __forceinline__ void qwen4_megakernel_body(uint64_t state_va) {
                             uint32_t tot_r2 = 0u;
                             uint32_t n_uniq = 0u;
                             if constexpr (!IsVerify) {
-                                tot_r2 = uniform_u32(top_k * u2);
+                                const uint32_t n_act = is_moe_ep ? uniform_u32(s_loop.ep_cnt) : top_k;
+                                tot_r2 = uniform_u32(n_act * u2);
                                 tot_m5 = uniform_u32(tot_r2 + u2);
                             } else {
                                 n_uniq = uniform_u32(reinterpret_cast<G_CPTR(uint32_t)>(st->moe_uniq_cnt_va)[0]);
@@ -6204,8 +6247,12 @@ __device__ __forceinline__ void qwen4_megakernel_body(uint64_t state_va) {
                                     };
                                     acc_ns(lay->moe_sh_down_descs_va);
                                     if constexpr (!IsVerify) {
-                                        for (uint32_t p = 0u; p < top_k; ++p) {
-                                            acc_ns(qdesc_at<true>(lay->moe_w2_descs_va, s_loop.router_ids[p] % n_exp));
+                                        const uint32_t n_act = is_moe_ep ? s_loop.ep_cnt : top_k;
+                                        for (uint32_t p = 0u; p < n_act; ++p) {
+                                            const uint32_t pid = is_moe_ep ? static_cast<uint32_t>(s_loop.ep_pids[p]) : p;
+                                            const uint32_t geid = s_loop.router_ids[pid] % n_exp;
+                                            const uint32_t eid = is_moe_ep ? (geid / ep_w) : geid;
+                                            acc_ns(qdesc_at<true>(lay->moe_w2_descs_va, eid));
                                         }
                                     } else {
                                         G_CPTR(uint32_t) ueids = reinterpret_cast<G_CPTR(uint32_t)>(st->moe_uniq_eids_va);
@@ -6272,6 +6319,10 @@ __device__ __forceinline__ void qwen4_megakernel_body(uint64_t state_va) {
                 const uint32_t n_exp = uniform_u32(st->n_routed_experts);
                 const uint32_t HC = uniform_u32(st->hc_count);
                 const uint32_t pairs = uniform_u32(IsVerify ? (m_tokens * top_k) : top_k);
+                const bool is_moe_ep = IS_V6 && IS_TP &&
+                    ((uniform_u32(st->is_v6) & HIX2_QWEN4_MEGA_MOE_EP_BIT) != 0u);
+                const uint32_t ep_w = is_moe_ep ? uniform_u32(st->tp_world) : 1u;
+                const uint32_t ep_r = is_moe_ep ? uniform_u32(st->tp_rank) : 0u;
                 if constexpr (IS_V6 || IsVerify) {
                     mega_prof_mark<EnableProfile, IsVerify>(state_va, 14u, cta, tid);
                 }
@@ -6288,7 +6339,9 @@ __device__ __forceinline__ void qwen4_megakernel_body(uint64_t state_va) {
                                 const uint32_t p = wt / tiles_p;
                                 const uint32_t t = wt - p * tiles_p;
                                 const uint32_t tile_col = t * 128u + lane * 4u;
-                                const uint32_t eid = s_loop.router_ids[p] % n_exp;
+                                const uint32_t geid = s_loop.router_ids[p] % n_exp;
+                                if (is_moe_ep && ((geid % ep_w) != ep_r)) continue;
+                                const uint32_t eid = is_moe_ep ? (geid / ep_w) : geid;
                                 const uint64_t de_va = qdesc_at<IS_V6>(lay->moe_w2_descs_va, eid);
                                 const uint32_t r_off = qdesc_row_off<IS_V6>(de_va);
                                 const uint32_t r_seed = qdesc_row_seed<IS_V6>(de_va);
@@ -6404,6 +6457,7 @@ __device__ __forceinline__ void qwen4_megakernel_body(uint64_t state_va) {
                                     acc[2 * j + 1] = sg * b;
                                 }
                                 for (uint32_t k = 0u; k < top_k; ++k) {
+                                    if (is_moe_ep && (((s_loop.router_ids[t * top_k + k] % n_exp) % ep_w) != ep_r)) continue;
                                     const float w = s_loop.router_wts[t * top_k + k];
                                     const uint4 rv = rt4[static_cast<uint64_t>(k) * nv4 + iv4];
                                     const uint32_t rw[4] = { rv.x, rv.y, rv.z, rv.w };
@@ -6429,6 +6483,7 @@ __device__ __forceinline__ void qwen4_megakernel_body(uint64_t state_va) {
                                 const float sg = smem.moe_comb.s_alpha[t];
                                 float acc = sg * hix2_h_bits2f(shared[static_cast<uint64_t>(t) * H + i]);
                                 for (uint32_t k = 0u; k < top_k; ++k) {
+                                    if (is_moe_ep && (((s_loop.router_ids[t * top_k + k] % n_exp) % ep_w) != ep_r)) continue;
                                     const float wk = s_loop.router_wts[t * top_k + k];
                                     acc += wk * hix2_h_bits2f(routed[(static_cast<uint64_t>(t) * top_k + k) * H + i]);
                                 }
@@ -7000,10 +7055,15 @@ __device__ __forceinline__ void qwen4_megakernel_body(uint64_t state_va) {
                             } else if (site == 3u) {
                                 const uint32_t u0 = uniform_u32(s_loop.v6.u0);
                                 const uint32_t u5 = uniform_u32(s_loop.v6.u5);
+                                const bool ep_act = IS_V6 && IS_TP &&
+                                    ((uniform_u32(st->is_v6) & HIX2_QWEN4_MEGA_MOE_EP_BIT) != 0u);
+                                const uint32_t ep_w = ep_act ? uniform_u32(st->tp_world) : 1u;
                                 if (gt < u5) {
-                                    const uint32_t pid = gt / u0;
-                                    rt_base = gt - pid * u0;
-                                    const uint32_t eid = s_loop.router_ids[pid] % uniform_u32(s_loop.v6.u4);
+                                    const uint32_t idx = gt / u0;
+                                    rt_base = gt - idx * u0;
+                                    const uint32_t pid = ep_act ? static_cast<uint32_t>(s_loop.ep_pids[idx]) : idx;
+                                    const uint32_t geid = s_loop.router_ids[pid] % uniform_u32(s_loop.v6.u4);
+                                    const uint32_t eid = ep_act ? (geid / ep_w) : geid;
                                     x_row = ((uniform_u32(s_loop.v6.flags) & 4u) != 0u) ? pid : 0u;
                                     x_i8_va = st->x_i8_va; x_sc_va = st->x_sc_va;
                                     desc_va = qdesc_at<true>(lay->moe_w13_descs_va, eid);
@@ -7021,11 +7081,16 @@ __device__ __forceinline__ void qwen4_megakernel_body(uint64_t state_va) {
                                 }
                             } else if (site == 4u) {
                                 const uint32_t u3 = uniform_u32(s_loop.v6.u3);
+                                const bool ep_act = IS_V6 && IS_TP &&
+                                    ((uniform_u32(st->is_v6) & HIX2_QWEN4_MEGA_MOE_EP_BIT) != 0u);
+                                const uint32_t ep_w = ep_act ? uniform_u32(st->tp_world) : 1u;
                                 if (gt < u3) {
                                     const uint32_t u0 = uniform_u32(s_loop.v6.u0);
-                                    const uint32_t pid = gt / u0;
-                                    rt_base = gt - pid * u0;
-                                    const uint32_t eid = s_loop.router_ids[pid] % uniform_u32(s_loop.v6.u2);
+                                    const uint32_t idx = gt / u0;
+                                    rt_base = gt - idx * u0;
+                                    const uint32_t pid = ep_act ? static_cast<uint32_t>(s_loop.ep_pids[idx]) : idx;
+                                    const uint32_t geid = s_loop.router_ids[pid] % uniform_u32(s_loop.v6.u2);
+                                    const uint32_t eid = ep_act ? (geid / ep_w) : geid;
                                     x_i8_va = st->x_i8_va; x_sc_va = st->x_sc_va;
                                     desc_va = qdesc_at<true>(lay->moe_w2_descs_va, eid);
                                     out_va = st->r_out_va; x_row = pid;

@@ -782,6 +782,10 @@ fn submitMoeW13SwigluFwht(
             break :blk (pairs + rows_per_cta - 1) / rows_per_cta;
         } else pairs;
         if (is_v6_moe) {
+            const ep_bits: u32 = if (rk.w.sh.moe_ep)
+                ((@as(u32, rk.w.sh.moe_ep_world) << 8) | (@as(u32, rk.w.sh.moe_ep_rank) << 16))
+            else
+                0;
             const sf_v6_args = Hix2Qwen4MoeSwigluFwhtV6Args{
                 .gu_va = rk.scratch.gu.va,
                 .w13_descs_va = if (lw.moe.w13.isV6()) lw.moe.w13.descs.va else 0,
@@ -799,7 +803,7 @@ fn submitMoeW13SwigluFwht(
                 .rot_out = lw.moe.w13.desc0.rot_out,
                 .col_seed = if (lw.moe.w2.isV6()) lw.moe.w2.v6_desc0.col_seed else abi.HIX2_SEED_COL,
                 .row_seed = if (lw.moe.w13.isV6()) lw.moe.w13.v6_desc0.row_seed else abi.HIX2_SEED_ROW,
-                .flags = if (lw.moe.w2.isV6()) 0 else 1,
+                .flags = (if (lw.moe.w2.isV6()) @as(u32, 0) else 1) | ep_bits,
                 .pad = 0,
             };
             try self.device.submitKernelEx(rk.q, rk.k.moe_unrot_swiglu_fwht_v6_i8, .{ gx, 1, 1 }, .{ 256, 1, 1 }, 0, std.mem.asBytes(&sf_v6_args), null, q_pipe);
@@ -899,13 +903,19 @@ pub fn submitRoutedMoe(
     }
 
     const is_v6_moe = lw.moe.w13.isV6();
-    if (m_tokens <= 8) {
+    const is_ep = rk.w.sh.moe_ep;
+    const ep_bits: u32 = if (is_ep)
+        ((@as(u32, rk.w.sh.moe_ep_world) << 8) | (@as(u32, rk.w.sh.moe_ep_rank) << 16))
+    else
+        0;
+    const n_exp_local: u32 = if (is_ep) rk.w.sh.n_routed_experts_local else n_exp;
+    const use_v6_grouped = ((m_tokens >= 2 or is_ep) and is_v6_moe and pairs > 0 and pairs <= 128 and
+        rk.scratch.cta.size >= pairs * @sizeOf(abi.Hix2MoeUniqueGroup));
+    if (m_tokens <= 8 and (!is_ep or use_v6_grouped)) {
         if (!early_fwht_w13) {
             try maybeAdvanceShared(self, rk, sh_state, lw.moe, m_tokens);
         }
 
-        const use_v6_grouped = (m_tokens >= 2 and is_v6_moe and pairs > 0 and pairs <= 128 and
-            rk.scratch.cta.size >= pairs * @sizeOf(abi.Hix2MoeUniqueGroup));
         const use_v5_grouped = (m_tokens >= 5 and !is_v6_moe and pairs > 0 and pairs <= 64 and
             rk.scratch.cta.size >= pairs * @sizeOf(abi.Hix2MoeUniqueGroup));
 
@@ -917,7 +927,7 @@ pub fn submitRoutedMoe(
                 .pairs = pairs,
                 .top_k = top_k,
                 .expert_mod = n_exp,
-                .pad = if (use_v6_grouped) @as(u32, 2) else 0,
+                .pad = (if (use_v6_grouped) @as(u32, 2) else 0) | ep_bits,
             };
             try self.device.submitKernelEx(
                 rk.q,
@@ -1118,7 +1128,8 @@ pub fn submitRoutedMoe(
         const pairs_ctas: u32 = (pairs + 255) / 256;
         const cu_count: u32 = deviceCuCount(self.device, rk.dev_idx);
         const g_sort: u32 = @min(pairs_ctas, @min(cu_count, max_g_mem));
-        if (n_exp <= 512 and g_sort > 1) {
+        if (n_exp <= 512 and (g_sort > 1 or is_ep)) {
+            const g_sort_par: u32 = @max(@as(u32, 1), g_sort);
             const spa = abi.Hix2Qwen4MoeSortParArgs{
                 .router_ids_va = rids_va,
                 .sorted_ids_va = rk.scratch.srt.va,
@@ -1129,11 +1140,11 @@ pub fn submitRoutedMoe(
                 .top_k = top_k,
                 .expert_mod = n_exp,
                 .tile_bm = tile_bm,
-                .num_ctas_sort = g_sort,
-                .pad = 0,
+                .num_ctas_sort = g_sort_par,
+                .pad = ep_bits,
             };
-            try self.device.submitKernelEx(rk.q, rk.k.moe_sort_hist, .{ g_sort, 1, 1 }, .{ 256, 1, 1 }, 0, std.mem.asBytes(&spa), null, sa_opts);
-            try self.device.submitKernelEx(rk.q, rk.k.moe_sort_scatter, .{ g_sort, 1, 1 }, .{ 256, 1, 1 }, 0, std.mem.asBytes(&spa), null, q_pipe);
+            try self.device.submitKernelEx(rk.q, rk.k.moe_sort_hist, .{ g_sort_par, 1, 1 }, .{ 256, 1, 1 }, 0, std.mem.asBytes(&spa), null, sa_opts);
+            try self.device.submitKernelEx(rk.q, rk.k.moe_sort_scatter, .{ g_sort_par, 1, 1 }, .{ 256, 1, 1 }, 0, std.mem.asBytes(&spa), null, q_pipe);
         } else {
             const sa = abi.Hix2MoeSortTilesArgs{
                 .router_ids_va = rids_va,
@@ -1151,7 +1162,7 @@ pub fn submitRoutedMoe(
         if (!early_fwht_w13 or m_tokens < 64) {
             try maybeAdvanceShared(self, rk, sh_state, lw.moe, m_tokens);
         }
-        const moe_grid_x: u32 = types.moeMaxCtas(pairs, n_exp, tile_bm);
+        const moe_grid_x: u32 = types.moeMaxCtas(pairs, n_exp_local, tile_bm);
         const is_rdna2 = (self.device.gfxTarget(@intCast(rk.dev_idx)) < 110000);
         const w13_bk = lw.moe.w13.v6_desc0.blk_k;
         const w2_bk = lw.moe.w2.v6_desc0.blk_k;
@@ -1187,7 +1198,7 @@ pub fn submitRoutedMoe(
             .pairs = pairs,
             .x_src_div = w13_x_src_div,
             .out_stride = 2 * inter,
-            .expert_mod = n_exp,
+            .expert_mod = n_exp_local,
             .out_f32 = 0,
             .split_k = 0,
         };
@@ -1208,7 +1219,7 @@ pub fn submitRoutedMoe(
             .pairs = pairs,
             .x_src_div = 1,
             .out_stride = H,
-            .expert_mod = n_exp,
+            .expert_mod = n_exp_local,
             .out_f32 = 0,
             .split_k = 0,
         };
@@ -1226,7 +1237,7 @@ pub fn submitRoutedMoe(
                 .pairs = pairs,
                 .n_cols = H,
                 .expert_mod = n_exp,
-                ._pad = 0,
+                ._pad = ep_bits,
             };
             try self.device.submitKernelEx(rk.q, rk.k.v6_unrot_out_128_moe, .{ (pairs * (H >> 7) + 1) / 2, 1, 1 }, .{ 64, 1, 1 }, 0, std.mem.asBytes(&ur2_v6), null, q_pipe);
         } else {
@@ -1563,8 +1574,9 @@ fn submitHcDownPhase(
     else
         down_va;
 
-    // Synthetic qwen4-e2e (max_chunk=32) has 1-ULP FP16 argmax ties between GEMV and tiled GEMM; keep tiled GEMM at m > 32 (matching submitLayerPle).
-    if (m > 32 and (HCH & 7) == 0 and (R_loc & 7) == 0) {
+    // Synthetic qwen4-e2e (max_chunk=32) has 1-ULP FP16 argmax ties between GEMV and tiled GEMM; keep tiled GEMM at m > 32, or c = 12..32 when max_chunk > 32 (matching submitLayerPle).
+    const use_tiled_hc = (m > 32) or (m >= 12 and self.cfg.max_chunk > 32);
+    if (use_tiled_hc and (HCH & 7) == 0 and (R_loc & 7) == 0) {
         const down_seg = [_]abi.Hix2DenseGemmSeg{.{
             .x_va = s_hat_va,
             .w_va = down_slice_va,
@@ -1633,7 +1645,7 @@ fn submitHcDownPhase(
         .inv_hc = inv_hc,
         .pad = 0,
     };
-    try self.device.submitKernelEx(rk.q, rk.k.hc_down_silu_inj, .{ (R_loc + inj_rows + 1) / 2, (m + 3) / 4, 1 }, .{ 256, 1, 1 }, 0, std.mem.asBytes(&dsi), null, q_pipe);
+    try self.device.submitKernelEx(rk.q, rk.k.hc_down_silu_inj, .{ (R_loc + inj_rows + 1) / 2, (m + 5) / 6, 1 }, .{ 256, 1, 1 }, 0, std.mem.asBytes(&dsi), null, q_pipe);
 }
 
 fn submitHcUpPhase(
@@ -1660,8 +1672,9 @@ fn submitHcUpPhase(
     else
         0;
 
-    // Synthetic qwen4-e2e (max_chunk=32) has 1-ULP FP16 argmax ties between GEMV and tiled GEMM; keep tiled GEMM at m > 32 (matching submitLayerPle).
-    if (m > 32 and (HCH & 7) == 0 and (R_loc & 7) == 0) {
+    // Synthetic qwen4-e2e (max_chunk=32) has 1-ULP FP16 argmax ties between GEMV and tiled GEMM; keep tiled GEMM at m > 32, or c = 12..32 when max_chunk > 32 (matching submitLayerPle).
+    const use_tiled_hc = (m > 32) or (m >= 12 and self.cfg.max_chunk > 32);
+    if (use_tiled_hc and (HCH & 7) == 0 and (R_loc & 7) == 0) {
         const cu_count = dense_gemm.cuCountForDevice(self.device, rk.dev_idx);
         if (R_hc <= 512 and HC <= 8 and (H_loc & 7) == 0) {
             const ntn_64 = (H_loc + 63) / 64;
@@ -1742,11 +1755,11 @@ fn submitHcUpPhase(
         .inv_hc = inv_hc,
         .pad = h_pad,
     };
-    const grid_x: u32 = if (m <= 4 and HC == 4 and R_hc <= 512 and (R_hc & 7) == 0)
+    const grid_x: u32 = if (m <= 6 and HC == 4 and R_hc <= 512 and (R_hc & 7) == 0)
         @min((H_loc + 3) / 4, @as(u32, 256))
     else
         (H_loc + 3) / 4;
-    try self.device.submitKernelEx(rk.q, rk.k.hc_up_gate_mix, .{ grid_x, (m + 3) / 4, 1 }, .{ 128, 1, 1 }, 0, std.mem.asBytes(&ugm), null, q_pipe);
+    try self.device.submitKernelEx(rk.q, rk.k.hc_up_gate_mix, .{ grid_x, (m + 5) / 6, 1 }, .{ 128, 1, 1 }, 0, std.mem.asBytes(&ugm), null, q_pipe);
 }
 
 pub fn submitHcDownUpFrom(
@@ -1773,7 +1786,8 @@ pub fn submitHcDownUpAllRanks(
     up_vas: []const u64,
     out_vas: []const u64,
 ) !void {
-    if (w > 1 and (self.w.sh.hc_sharded or (self.w.sh.hc_hybrid and m > 32))) {
+    const use_tiled_hc_hyb = (m > 32) or (m >= 12 and self.cfg.max_chunk > 32);
+    if (w > 1 and (self.w.sh.hc_sharded or (self.w.sh.hc_hybrid and use_tiled_hc_hyb))) {
         var u_shard_vas: [abi.HIX2_TP_MAX_WORLD]u64 = @splat(0);
         var u_full_vas: [abi.HIX2_TP_MAX_WORLD]u64 = @splat(0);
         var out_shard_vas: [abi.HIX2_TP_MAX_WORLD]u64 = @splat(0);
@@ -3576,19 +3590,38 @@ pub fn submitLayerMoe(
         for (0..w) |r| {
             const rk = self.rankAt(r);
             const lw = &rk.w.layers[l];
-            const mca = abi.Hix2Qwen4MoeCombineArgs{
-                .x_va = rk.scratch.blk_in.va,
-                .routed_outs_va = rk.scratch.r_out.va,
-                .shared_out_va = rk.scratch.sh_out.va,
-                .shared_gate_w_va = lw.moe.sh_gate_w.va,
-                .router_wts_va = rk.scratch.rwts.va,
-                .out_va = rk.scratch.sub_out.va,
-                .m_tokens = m_tot,
-                .hidden_size = H,
-                .top_k = top_k,
-                .pad = 0,
-            };
-            try self.device.submitKernelEx(rk.q, rk.k.moe_combine, .{ m_tot, 1, 1 }, .{ 256, 1, 1 }, 0, std.mem.asBytes(&mca), null, q_pipe);
+            if (rk.w.sh.moe_ep) {
+                const mca_ep = abi.Hix2Qwen4MoeCombineEpArgs{
+                    .x_va = rk.scratch.blk_in.va,
+                    .routed_outs_va = rk.scratch.r_out.va,
+                    .shared_out_va = rk.scratch.sh_out.va,
+                    .shared_gate_w_va = lw.moe.sh_gate_w.va,
+                    .router_wts_va = rk.scratch.rwts.va,
+                    .router_ids_va = rk.scratch.rids.va,
+                    .out_va = rk.scratch.sub_out.va,
+                    .m_tokens = m_tot,
+                    .hidden_size = H,
+                    .top_k = top_k,
+                    .expert_mod = n_exp,
+                    .ep_world = rk.w.sh.moe_ep_world,
+                    .ep_rank = rk.w.sh.moe_ep_rank,
+                };
+                try self.device.submitKernelEx(rk.q, rk.k.moe_combine_ep, .{ m_tot, 1, 1 }, .{ 256, 1, 1 }, 0, std.mem.asBytes(&mca_ep), null, q_pipe);
+            } else {
+                const mca = abi.Hix2Qwen4MoeCombineArgs{
+                    .x_va = rk.scratch.blk_in.va,
+                    .routed_outs_va = rk.scratch.r_out.va,
+                    .shared_out_va = rk.scratch.sh_out.va,
+                    .shared_gate_w_va = lw.moe.sh_gate_w.va,
+                    .router_wts_va = rk.scratch.rwts.va,
+                    .out_va = rk.scratch.sub_out.va,
+                    .m_tokens = m_tot,
+                    .hidden_size = H,
+                    .top_k = top_k,
+                    .pad = 0,
+                };
+                try self.device.submitKernelEx(rk.q, rk.k.moe_combine, .{ m_tot, 1, 1 }, .{ 256, 1, 1 }, 0, std.mem.asBytes(&mca), null, q_pipe);
+            }
         }
         try self.tp_group.?.allReduceF16Async(sub_out_vas[0..w], sub_out_vas[0..w], @as(usize, m_tot) * @as(usize, H), self.tp_queues[0..w]);
         const fuse_next_norm = (l + 1 < num_layers) and !next_has_ple and (next_attn_norm_va != 0);

@@ -963,6 +963,20 @@ pub const Qwen4Weights = struct {
         return self.uploadV5BlobBytes(sliced);
     }
 
+    fn uploadQuantBlobExpertShard(self: *Qwen4Weights, name: []const u8, ep_world: u32, ep_rank: u32) !types.V5WeightHandle {
+        if (ep_world <= 1) return self.uploadV5Blob(name);
+        const raw = try self.readPackEntry(name);
+        defer self.allocator.free(raw);
+        if (self.mc.quant_format.isHi2V6()) {
+            const sliced = try hi2_v6.sliceHi2V6BlobExpertShard(self.allocator, raw, ep_world, ep_rank);
+            defer self.allocator.free(sliced);
+            return self.uploadV5BlobBytes(sliced);
+        }
+        const sliced = try hi2_v5.sliceExpertShardedV5Blob(self.allocator, raw, ep_world, ep_rank);
+        defer self.allocator.free(sliced);
+        return self.uploadV5BlobBytes(sliced);
+    }
+
     fn uploadV5DescsOnly(self: *Qwen4Weights, name: []const u8, shard_kind: enum { none, w13, w2 }, shard_off: u32, shard_len: u32) !struct { handle: types.V5WeightHandle, blob_bytes: []align(64) u8 } {
         const raw = try self.readPackEntry(name);
         const blob_bytes: []align(64) u8 = if (self.tp_world == 1 or shard_kind == .none) raw else blk: {
@@ -1136,7 +1150,17 @@ pub const Qwen4Weights = struct {
             std.mem.eql(u8, std.mem.sliceTo(raw, 0), "1")
         else
             false;
-        const sh = try types.Qwen4ShardingPlan.initWithOptions(&mc, tp_world, tp_rank, offload_moe or force_hc_shard);
+        const allow_moe_ep = (!offload_moe) and types.Qwen4ShardingPlan.resolveAllowMoeEp(&mc, tp_world);
+        const sh = try types.Qwen4ShardingPlan.initWithOptions(&mc, tp_world, tp_rank, .{
+            .allow_hc_shard = offload_moe or force_hc_shard,
+            .allow_moe_ep = allow_moe_ep,
+        });
+        if (tp_rank == 0 and tp_world > 1) {
+            std.log.info(
+                "qwen4 tp sharding: world={d} moe_ep={} ep_experts={d}/{d} inter_local={d} hc_sharded={}",
+                .{ tp_world, sh.moe_ep, sh.n_routed_experts_local, mc.n_routed_experts, sh.inter_local, sh.hc_sharded },
+            );
+        }
 
         var ple_total_bytes: u64 = 0;
         for (stream.entries) |ent| {
@@ -1422,22 +1446,36 @@ pub const Qwen4Weights = struct {
                 const r = try self.uploadV5DescsOnly(try std.fmt.bufPrint(&nbuf, "L{d}.moe.w13.{s}", .{ l, blob_ext }), .w13, moe_sh.off, moe_sh.len);
                 moe_w13_blobs.?[l] = r.blob_bytes;
                 break :blk r.handle;
-            } else try self.uploadV5BlobSplitHalfRowShard(
-                try std.fmt.bufPrint(&nbuf, "L{d}.moe.w13.{s}", .{ l, blob_ext }),
-                mc.intermediate_size,
-                moe_sh.off,
-                moe_sh.len,
-            );
+            } else if (sh.moe_ep)
+                try self.uploadQuantBlobExpertShard(
+                    try std.fmt.bufPrint(&nbuf, "L{d}.moe.w13.{s}", .{ l, blob_ext }),
+                    sh.moe_ep_world,
+                    sh.moe_ep_rank,
+                )
+            else
+                try self.uploadV5BlobSplitHalfRowShard(
+                    try std.fmt.bufPrint(&nbuf, "L{d}.moe.w13.{s}", .{ l, blob_ext }),
+                    mc.intermediate_size,
+                    moe_sh.off,
+                    moe_sh.len,
+                );
 
             const w2_res = if (offload_moe) blk: {
                 const r = try self.uploadV5DescsOnly(try std.fmt.bufPrint(&nbuf, "L{d}.moe.w2.{s}", .{ l, blob_ext }), .w2, moe_sh.off, moe_sh.len);
                 moe_w2_blobs.?[l] = r.blob_bytes;
                 break :blk r.handle;
-            } else try self.uploadV5BlobKShard(
-                try std.fmt.bufPrint(&nbuf, "L{d}.moe.w2.{s}", .{ l, blob_ext }),
-                moe_sh.off,
-                moe_sh.len,
-            );
+            } else if (sh.moe_ep)
+                try self.uploadQuantBlobExpertShard(
+                    try std.fmt.bufPrint(&nbuf, "L{d}.moe.w2.{s}", .{ l, blob_ext }),
+                    sh.moe_ep_world,
+                    sh.moe_ep_rank,
+                )
+            else
+                try self.uploadV5BlobKShard(
+                    try std.fmt.bufPrint(&nbuf, "L{d}.moe.w2.{s}", .{ l, blob_ext }),
+                    moe_sh.off,
+                    moe_sh.len,
+                );
 
             lw.moe = .{
                 .gate = try self.uploadEntry(try std.fmt.bufPrint(&nbuf, "L{d}.moe.gate", .{l})),
@@ -1525,8 +1563,8 @@ pub const Qwen4Weights = struct {
                 .sh_gate = try self.uploadMtpTensorRowSliceW8(ms_ptr, "mtp.layers.0.mlp.shared_expert.gate_proj.weight", "mtp.L0.moe.sh_gate", sh_inter_mtp, H, sh.moe_sh_off, sh.sh_inter_local),
                 .sh_up = try self.uploadMtpTensorRowSliceW8(ms_ptr, "mtp.layers.0.mlp.shared_expert.up_proj.weight", "mtp.L0.moe.sh_up", sh_inter_mtp, H, sh.moe_sh_off, sh.sh_inter_local),
                 .sh_down = try self.uploadMtpTensorColSliceW8(ms_ptr, "mtp.layers.0.mlp.shared_expert.down_proj.weight", "mtp.L0.moe.sh_down", H, sh_inter_mtp, sh.moe_sh_off, sh.sh_inter_local),
-                .experts_w13 = try self.uploadMtpExpertsW13W8(ms_ptr, n_exp_mtp, inter_mtp, H, sh.moe_w13_part_off, sh.inter_local),
-                .experts_w2 = try self.uploadMtpExpertsW2W8(ms_ptr, n_exp_mtp, H, inter_mtp, sh.moe_w2_k_lo, sh.inter_local),
+                .experts_w13 = try self.uploadMtpExpertsW13W8(ms_ptr, n_exp_mtp, inter_mtp, H, sh.tp_moe_off, sh.tp_inter_local),
+                .experts_w2 = try self.uploadMtpExpertsW2W8(ms_ptr, n_exp_mtp, H, inter_mtp, sh.tp_moe_off, sh.tp_inter_local),
                 .lm_head_q4 = try self.buildQ4ShadowLmHead(),
             };
         }

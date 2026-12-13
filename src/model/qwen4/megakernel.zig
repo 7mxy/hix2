@@ -258,6 +258,7 @@ pub const BuildConfig = struct {
     scratch: ScratchBuildInput,
     profile_va: u64 = 0,
     is_v6: ?bool = null, // null => mc.quant_format.isHi2V6()
+    moe_ep: bool = false,
     tp_world: u32 = 1,
     tp_rank: u32 = 0,
     dev_idx: u32 = 0,
@@ -312,6 +313,7 @@ pub const VerifyBuildConfig = struct {
     verify_logits_va: u64,
     num_banks: u32 = abi.HIX2_QWEN4_VERIFY_BANKS,
     is_v6: ?bool = null, // null => mc.quant_format.isHi2V6()
+    moe_ep: bool = false,
     tp_world: u32 = 1,
     tp_rank: u32 = 0,
     dev_idx: u32 = 0,
@@ -444,8 +446,10 @@ inline fn resolveOr(val: u32, fallback: u32) u32 {
     return if (val != 0) val else fallback;
 }
 
-inline fn resolveIsV6(mc: *const model_config.ModelConfig, is_v6_opt: ?bool) u32 {
-    return if (is_v6_opt orelse mc.quant_format.isHi2V6()) 1 else 0;
+inline fn resolveIsV6(mc: *const model_config.ModelConfig, is_v6_opt: ?bool, moe_ep: bool) u32 {
+    const v6 = is_v6_opt orelse mc.quant_format.isHi2V6();
+    return (if (v6) abi.HIX2_QWEN4_MEGA_IS_V6_BIT else 0) |
+        (if (v6 and moe_ep) abi.HIX2_QWEN4_MEGA_MOE_EP_BIT else 0);
 }
 
 pub fn buildMegaState(
@@ -574,7 +578,7 @@ pub fn buildMegaState(
         .inv_hc = inv_hc,
         .profile_va = cfg.profile_va,
         .p2p_state_va = cfg.p2p_state_va,
-        .is_v6 = resolveIsV6(mc, cfg.is_v6),
+        .is_v6 = resolveIsV6(mc, cfg.is_v6, cfg.moe_ep and cfg.tp_world > 1),
         .tp_world = @max(@as(u32, 1), cfg.tp_world),
         .tp_rank = cfg.tp_rank,
         .vocab_start = cfg.vocab_start,
@@ -1006,7 +1010,7 @@ pub fn buildVerifyState(
         .inv_hc = inv_hc,
         .num_banks = cfg.num_banks,
         .p2p_state_va = cfg.p2p_state_va,
-        .is_v6 = resolveIsV6(mc, cfg.is_v6),
+        .is_v6 = resolveIsV6(mc, cfg.is_v6, cfg.moe_ep and cfg.tp_world > 1),
         .tp_world = @max(@as(u32, 1), cfg.tp_world),
         .tp_rank = cfg.tp_rank,
         .vocab_start = cfg.vocab_start,

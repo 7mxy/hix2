@@ -317,7 +317,7 @@ fn testHcSuite(
         .inv_hc = 0.25,
         .pad = 0,
     };
-    try device.submitKernel(q, k.hc_down_silu_inj, .{ (R_hc + HC + 1) / 2, (m_tokens + 3) / 4, 1 }, .{ 256, 1, 1 }, 0, std.mem.asBytes(&a_dsi1), null);
+    try device.submitKernel(q, k.hc_down_silu_inj, .{ (R_hc + HC + 1) / 2, (m_tokens + 5) / 6, 1 }, .{ 256, 1, 1 }, 0, std.mem.asBytes(&a_dsi1), null);
     const a_ugm1 = abi.Hix2Qwen4HcUpGateMixArgs{
         .s_hat_va = s_hat_d.va,
         .hc_u_va = u_d.va,
@@ -330,7 +330,7 @@ fn testHcSuite(
         .inv_hc = 0.25,
         .pad = 0,
     };
-    try device.submitKernel(q, k.hc_up_gate_mix, .{ (H + 3) / 4, (m_tokens + 3) / 4, 1 }, .{ 128, 1, 1 }, 0, std.mem.asBytes(&a_ugm1), null);
+    try device.submitKernel(q, k.hc_up_gate_mix, .{ (H + 3) / 4, (m_tokens + 5) / 6, 1 }, .{ 128, 1, 1 }, 0, std.mem.asBytes(&a_ugm1), null);
     try device.submitKernel(q, k.hc_combine, .{ m_tokens, HC, 1 }, .{ 256, 1, 1 }, 0, std.mem.asBytes(&a_cmb), null);
     try device.submitKernel(q, k.hc_norm, .{ m_tokens, HC, 1 }, .{ 256, 1, 1 }, 0, std.mem.asBytes(&a_n2), null);
     const a_dsi2 = abi.Hix2Qwen4HcDownSiluInjArgs{
@@ -346,7 +346,7 @@ fn testHcSuite(
         .inv_hc = 0.25,
         .pad = 0,
     };
-    try device.submitKernel(q, k.hc_down_silu_inj, .{ (R_hc + 1) / 2, (m_tokens + 3) / 4, 1 }, .{ 256, 1, 1 }, 0, std.mem.asBytes(&a_dsi2), null);
+    try device.submitKernel(q, k.hc_down_silu_inj, .{ (R_hc + 1) / 2, (m_tokens + 5) / 6, 1 }, .{ 256, 1, 1 }, 0, std.mem.asBytes(&a_dsi2), null);
     const a_ugm2 = abi.Hix2Qwen4HcUpGateMixArgs{
         .s_hat_va = s_hat_d.va,
         .hc_u_va = u_d.va,
@@ -359,7 +359,7 @@ fn testHcSuite(
         .inv_hc = 0.25,
         .pad = 0,
     };
-    try device.submitKernel(q, k.hc_up_gate_mix, .{ (H + 3) / 4, (m_tokens + 3) / 4, 1 }, .{ 128, 1, 1 }, 0, std.mem.asBytes(&a_ugm2), sig);
+    try device.submitKernel(q, k.hc_up_gate_mix, .{ (H + 3) / 4, (m_tokens + 5) / 6, 1 }, .{ 128, 1, 1 }, 0, std.mem.asBytes(&a_ugm2), sig);
     try device.waitSignal(q, sig, 5_000_000_000);
 
     try arena.copyOut(device, std.mem.sliceAsBytes(got_blk), blk_in_d);

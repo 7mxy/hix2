@@ -190,6 +190,7 @@ pub const Qwen4Kernels = struct {
     router_select: hal.KernelDesc,
     router_select_batch: hal.KernelDesc,
     moe_combine: hal.KernelDesc,
+    moe_combine_ep: hal.KernelDesc,
     moe_hc_combine: hal.KernelDesc,
     moe_hc_combine_norm: hal.KernelDesc,
     moe_hc_combine_norm_prefill: hal.KernelDesc,
@@ -375,6 +376,7 @@ pub fn loadQwen4KernelsForDev(
         .router_select = try device.getKernel(moe_mod, "hix2_qwen4_router_select_f32"),
         .router_select_batch = try device.getKernel(moe_mod, "hix2_qwen4_router_select_batch_f32"),
         .moe_combine = try device.getKernel(moe_mod, "hix2_qwen4_moe_combine_f16"),
+        .moe_combine_ep = try device.getKernel(moe_mod, "hix2_qwen4_moe_combine_ep_f16"),
         .moe_hc_combine = try device.getKernel(moe_mod, "hix2_qwen4_moe_hc_combine_f16"),
         .moe_hc_combine_norm = try device.getKernel(moe_mod, "hix2_qwen4_moe_hc_combine_norm_f16"),
         .moe_hc_combine_norm_prefill = try device.getKernel(moe_mod, "hix2_qwen4_moe_hc_combine_norm_prefill_f16"),
@@ -871,6 +873,12 @@ pub const Qwen4ShardingPlan = struct {
     max_inter_local: u32,
     moe_w13_part_off: u32,
     moe_w2_k_lo: u32,
+    moe_ep: bool,
+    moe_ep_world: u32,
+    moe_ep_rank: u32,
+    n_routed_experts_local: u32,
+    tp_inter_local: u32,
+    tp_moe_off: u32,
     sh_inter_local: u32,
     max_sh_inter_local: u32,
     moe_sh_off: u32,
@@ -932,6 +940,7 @@ pub const Qwen4ShardingPlan = struct {
     }
 
     pub fn moeShardForLayer(self: Qwen4ShardingPlan, mc: *const model_config.ModelConfig, layer_idx: usize) InterShard {
+        if (self.moe_ep) return .{ .off = 0, .len = mc.intermediate_size };
         return computeInterShard(mc.intermediate_size, self.tp_world, self.tp_rank, self.inter_k_align, @intCast(layer_idx)) catch unreachable;
     }
 
@@ -972,11 +981,26 @@ pub const Qwen4ShardingPlan = struct {
         };
     }
 
-    pub fn init(mc: *const model_config.ModelConfig, tp_world: u32, tp_rank: u32) !Qwen4ShardingPlan {
-        return initWithOptions(mc, tp_world, tp_rank, true);
+    pub const ShardingOptions = struct {
+        allow_hc_shard: bool = true,
+        allow_moe_ep: bool = false,
+    };
+
+    pub fn resolveAllowMoeEp(mc: *const model_config.ModelConfig, tp_world: u32) bool {
+        if (tp_world <= 1) return false;
+        if (!mc.quant_format.isHi2V6()) return false;
+        if (mc.n_routed_experts == 0 or (mc.n_routed_experts % tp_world) != 0) return false;
+        if (std.c.getenv("HIX2_QWEN4_MOE_EP")) |raw| {
+            if (std.mem.eql(u8, std.mem.sliceTo(raw, 0), "0")) return false;
+        }
+        return true;
     }
 
-    pub fn initWithOptions(mc: *const model_config.ModelConfig, tp_world: u32, tp_rank: u32, allow_hc_shard: bool) !Qwen4ShardingPlan {
+    pub fn init(mc: *const model_config.ModelConfig, tp_world: u32, tp_rank: u32) !Qwen4ShardingPlan {
+        return initWithOptions(mc, tp_world, tp_rank, .{});
+    }
+
+    pub fn initWithOptions(mc: *const model_config.ModelConfig, tp_world: u32, tp_rank: u32, opts: ShardingOptions) !Qwen4ShardingPlan {
         if (tp_world != 1 and tp_world != 2 and tp_world != 4) return error.InvalidTpWorld;
         if (tp_rank >= tp_world) return error.InvalidTpRank;
 
@@ -1033,13 +1057,19 @@ pub const Qwen4ShardingPlan = struct {
             }
         }
 
+        const moe_ep = opts.allow_moe_ep and (tp_world > 1) and mc.quant_format.isHi2V6() and
+            (mc.n_routed_experts > 0) and ((mc.n_routed_experts % tp_world) == 0);
+        const moe_ep_world: u32 = if (moe_ep) tp_world else 1;
+        const moe_ep_rank: u32 = if (moe_ep) tp_rank else 0;
+        const n_routed_experts_local: u32 = if (moe_ep) mc.n_routed_experts / tp_world else mc.n_routed_experts;
+
         const lm = try computeVocabShard(mc.vocab_size, tp_world, tp_rank, mc.hi2_rot_out);
         const hc_shard_eligible = (tp_world > 1) and
             (mc.hc_lowrank <= 512) and (mc.hc_count <= 8) and
             (mc.hc_lowrank >= tp_world) and ((mc.hc_lowrank % tp_world) == 0) and
             (mc.hidden_size >= tp_world) and ((mc.hidden_size % tp_world) == 0) and
             (((mc.hc_lowrank / tp_world) & 7) == 0) and (((mc.hidden_size / tp_world) & 7) == 0);
-        const hc_sharded = allow_hc_shard and hc_shard_eligible;
+        const hc_sharded = opts.allow_hc_shard and hc_shard_eligible;
         const hc_hybrid = (!hc_sharded) and hc_shard_eligible;
         const hc_r_shard: u32 = if (hc_shard_eligible) mc.hc_lowrank / tp_world else mc.hc_lowrank;
         const hc_h_shard: u32 = if (hc_shard_eligible) mc.hidden_size / tp_world else mc.hidden_size;
@@ -1072,10 +1102,16 @@ pub const Qwen4ShardingPlan = struct {
             .qsa_o_k_lo = tp_rank * qsa_o_k_slice,
             .qsa_o_k_slice = qsa_o_k_slice,
             .inter_k_align = k_align,
-            .inter_local = moe0.len,
-            .max_inter_local = max_inter_loc,
-            .moe_w13_part_off = moe0.off,
-            .moe_w2_k_lo = moe0.off,
+            .inter_local = if (moe_ep) inter else moe0.len,
+            .max_inter_local = if (moe_ep) inter else max_inter_loc,
+            .moe_w13_part_off = if (moe_ep) 0 else moe0.off,
+            .moe_w2_k_lo = if (moe_ep) 0 else moe0.off,
+            .moe_ep = moe_ep,
+            .moe_ep_world = moe_ep_world,
+            .moe_ep_rank = moe_ep_rank,
+            .n_routed_experts_local = n_routed_experts_local,
+            .tp_inter_local = moe0.len,
+            .tp_moe_off = moe0.off,
             .sh_inter_local = sh0.len,
             .max_sh_inter_local = max_sh_inter_loc,
             .moe_sh_off = sh0.off,
@@ -1232,7 +1268,10 @@ pub fn computePerSlotStateBytesTp(
     kv_mode: KvPagerMod.KvCacheMode,
     tp_world: u32,
 ) usize {
-    const sh = Qwen4ShardingPlan.init(mc, tp_world, 0) catch Qwen4ShardingPlan.init(mc, 1, 0) catch unreachable;
+    const sh = Qwen4ShardingPlan.initWithOptions(mc, tp_world, 0, .{
+        .allow_hc_shard = true,
+        .allow_moe_ep = Qwen4ShardingPlan.resolveAllowMoeEp(mc, tp_world),
+    }) catch Qwen4ShardingPlan.init(mc, 1, 0) catch unreachable;
     const H: usize = @intCast(mc.hidden_size);
     const HC: usize = @intCast(mc.hc_count);
     const HCH: usize = HC * H;
@@ -1295,7 +1334,10 @@ pub fn computeScratchSizesTp(
     max_active_seqs: usize,
     tp_world: u32,
 ) [65 + v5_splitk_slots]usize {
-    const sh = Qwen4ShardingPlan.init(mc, tp_world, 0) catch Qwen4ShardingPlan.init(mc, 1, 0) catch unreachable;
+    const sh = Qwen4ShardingPlan.initWithOptions(mc, tp_world, 0, .{
+        .allow_hc_shard = true,
+        .allow_moe_ep = Qwen4ShardingPlan.resolveAllowMoeEp(mc, tp_world),
+    }) catch Qwen4ShardingPlan.init(mc, 1, 0) catch unreachable;
     const max_s: usize = @max(max_active_seqs, 1);
     const max_split_toks: usize = @max(@min(max_m, @max(max_s * 4, 32)), 4);
     const H: usize = @intCast(mc.hidden_size);
@@ -1320,6 +1362,11 @@ pub fn computeScratchSizesTp(
     const max_sel: usize = @max(@as(usize, 1), @as(usize, @intCast(mc.indexer_budget)) / i_comp);
     const max_pairs: usize = max_m * top_k;
     const max_ctas: usize = moeMaxCtas(@intCast(max_pairs), @intCast(n_exp), 16);
+    const cta_group_elems: usize = if (max_pairs > 128) 128 else max_pairs;
+    const cta_scratch_bytes: usize = @max(
+        max_ctas * @sizeOf(abi.Hix2MoeCtaInfo),
+        cta_group_elems * @sizeOf(abi.Hix2MoeUniqueGroup),
+    );
     const qsa_score_stride = max_seq / i_comp + 1;
     const x_i8_max_cols = @max(H, @max(c_gdn, @max(h_q * 2 * D, @max(h_q * D, @max(inter, sh_inter)))));
     const num_ple = @max(@as(usize, 1), countPleLayers(mc));
@@ -1367,7 +1414,7 @@ pub fn computeScratchSizesTp(
         max_pairs * 4,
         max_pairs * 4,
         max_pairs * 4,
-        max_ctas * @sizeOf(abi.Hix2MoeCtaInfo),
+        cta_scratch_bytes,
         64,
         max_pairs * x_i8_max_cols,
         max_pairs * 4,

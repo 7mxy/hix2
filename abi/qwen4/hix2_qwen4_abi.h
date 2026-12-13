@@ -347,6 +347,22 @@ struct Hix2Qwen4HcDownSiluInjArgs {
     uint32_t pad;
 };
 
+struct Hix2Qwen4HcDownSiluInjI8Args {
+    uint64_t s_hat_i8_va;
+    uint64_t s_hat_sc_va;
+    uint64_t down_w_i8_va;
+    uint64_t down_w_sc_va;
+    uint64_t inj_w_va;
+    uint64_t hc_u_out_va;
+    uint64_t hc_inj_out_va;
+    uint32_t m_tokens;
+    uint32_t r_hc;
+    uint32_t hc_count;
+    uint32_t hch_cols;
+    float inv_hc;
+    uint32_t pad;
+};
+
 struct Hix2Qwen4HcUpGateMixArgs {
     uint64_t s_hat_va;
     uint64_t hc_u_va;
@@ -732,6 +748,15 @@ struct Hix2Qwen4MegaLayerDesc {
     uint64_t moe_sh_gate_descs_va;
     uint64_t moe_sh_up_descs_va;
     uint64_t moe_sh_down_descs_va;
+    /* HyperConnections pre-quantized INT8 weights + scales */
+    uint64_t attn_hc_down_i8_va;
+    uint64_t attn_hc_down_sc_va;
+    uint64_t attn_hc_up_i8_va;
+    uint64_t attn_hc_up_sc_va;
+    uint64_t mlp_hc_down_i8_va;
+    uint64_t mlp_hc_down_sc_va;
+    uint64_t mlp_hc_up_i8_va;
+    uint64_t mlp_hc_up_sc_va;
 };
 
 struct Hix2Qwen4MegaSlotLayerState {
@@ -1516,6 +1541,7 @@ static_assert(sizeof(struct Hix2Qwen4MoeCombineArgs) == 64, "Hix2Qwen4MoeCombine
 static_assert(sizeof(struct Hix2Qwen4MoeCombineEpArgs) == 80, "Hix2Qwen4MoeCombineEpArgs size");
 static_assert(sizeof(struct Hix2Qwen4EmbedInt8Args) == 48, "Hix2Qwen4EmbedInt8Args size");
 static_assert(sizeof(struct Hix2Qwen4HcDownSiluInjArgs) == 64, "Hix2Qwen4HcDownSiluInjArgs size");
+static_assert(sizeof(struct Hix2Qwen4HcDownSiluInjI8Args) == 80, "Hix2Qwen4HcDownSiluInjI8Args size");
 static_assert(sizeof(struct Hix2Qwen4HcUpGateMixArgs) == 56, "Hix2Qwen4HcUpGateMixArgs size");
 static_assert(sizeof(struct Hix2Qwen4HcQuantRowsI8Args) == 32, "Hix2Qwen4HcQuantRowsI8Args size");
 static_assert(sizeof(struct Hix2Qwen4HcUpGateMixI8Args) == 72, "Hix2Qwen4HcUpGateMixI8Args size");
@@ -1529,7 +1555,7 @@ static_assert(sizeof(struct Hix2Qwen4QsaAttnSplitArgs) == 112, "Hix2Qwen4QsaAttn
 static_assert(sizeof(struct Hix2Qwen4QsaAttnReduceArgs) == 48, "Hix2Qwen4QsaAttnReduceArgs size");
 static_assert(sizeof(struct Hix2Qwen4QsaTailWarmupArgs) == 56, "Hix2Qwen4QsaTailWarmupArgs size");
 static_assert(sizeof(struct Hix2Qwen4QsaMissPlanArgs) == 104, "Hix2Qwen4QsaMissPlanArgs size");
-static_assert(sizeof(struct Hix2Qwen4MegaLayerDesc) == 344, "Hix2Qwen4MegaLayerDesc size");
+static_assert(sizeof(struct Hix2Qwen4MegaLayerDesc) == 408, "Hix2Qwen4MegaLayerDesc size");
 static_assert(sizeof(struct Hix2Qwen4MegaSlotLayerState) == 48, "Hix2Qwen4MegaSlotLayerState size");
 static_assert(sizeof(struct Hix2Qwen4StepPacket) == 128, "Hix2Qwen4StepPacket size");
 static_assert(__builtin_offsetof(struct Hix2Qwen4StepPacket, complete_seq) == 64, "Hix2Qwen4StepPacket cacheline split");

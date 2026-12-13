@@ -12,7 +12,7 @@ pub const SUPPORTS_TP: bool = true;
 pub const SUPPORTS_HI2_V6: bool = true;
 
 comptime {
-    if (@sizeOf(abi.Hix2Qwen4MegaLayerDesc) != 344) @compileError("Hix2Qwen4MegaLayerDesc size mismatch");
+    if (@sizeOf(abi.Hix2Qwen4MegaLayerDesc) != 408) @compileError("Hix2Qwen4MegaLayerDesc size mismatch");
     if (@sizeOf(abi.Hix2Qwen4MegaSlotLayerState) != 48) @compileError("Hix2Qwen4MegaSlotLayerState size mismatch");
     if (@sizeOf(abi.Hix2Qwen4StepPacket) != 128) @compileError("Hix2Qwen4StepPacket size mismatch");
     if (@offsetOf(abi.Hix2Qwen4StepPacket, "complete_seq") != 64) @compileError("Hix2Qwen4StepPacket cacheline split mismatch");
@@ -124,6 +124,10 @@ pub const HcInput = struct {
     down_va: u64,
     up_va: u64,
     inj_va: u64,
+    down_i8_va: u64 = 0,
+    down_sc_va: u64 = 0,
+    up_i8_va: u64 = 0,
+    up_sc_va: u64 = 0,
 };
 
 pub const GdnLayerInput = struct {
@@ -438,6 +442,14 @@ pub fn buildLayerDescs(
             .moe_sh_gate_descs_va = lin.moe.sh_gate_descs_va,
             .moe_sh_up_descs_va = lin.moe.sh_up_descs_va,
             .moe_sh_down_descs_va = lin.moe.sh_down_descs_va,
+            .attn_hc_down_i8_va = lin.attn_hc.down_i8_va,
+            .attn_hc_down_sc_va = lin.attn_hc.down_sc_va,
+            .attn_hc_up_i8_va = lin.attn_hc.up_i8_va,
+            .attn_hc_up_sc_va = lin.attn_hc.up_sc_va,
+            .mlp_hc_down_i8_va = lin.mlp_hc.down_i8_va,
+            .mlp_hc_down_sc_va = lin.mlp_hc.down_sc_va,
+            .mlp_hc_up_i8_va = lin.mlp_hc.up_i8_va,
+            .mlp_hc_up_sc_va = lin.mlp_hc.up_sc_va,
         };
     }
 }
@@ -1416,7 +1428,7 @@ pub const Qwen4VerifyMegaWorker = struct {
 };
 
 test "qwen4 megakernel ABI sizes and cacheline packet alignment" {
-    try std.testing.expectEqual(@as(usize, 344), @sizeOf(abi.Hix2Qwen4MegaLayerDesc));
+    try std.testing.expectEqual(@as(usize, 408), @sizeOf(abi.Hix2Qwen4MegaLayerDesc));
     try std.testing.expectEqual(@as(usize, 48), @sizeOf(abi.Hix2Qwen4MegaSlotLayerState));
     try std.testing.expectEqual(@as(usize, 128), @sizeOf(abi.Hix2Qwen4StepPacket));
     try std.testing.expectEqual(@as(usize, 64), @offsetOf(abi.Hix2Qwen4StepPacket, "complete_seq"));

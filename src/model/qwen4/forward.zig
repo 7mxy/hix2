@@ -1600,6 +1600,8 @@ fn submitHcDownPhase(
     rk: Qwen4RankView,
     s_hat_va: u64,
     down_va: u64,
+    down_i8_va: u64,
+    down_sc_va: u64,
     inj_va: u64,
     m: u32,
     sharded: bool,
@@ -1620,6 +1622,126 @@ fn submitHcDownPhase(
     // Synthetic qwen4-e2e (max_chunk=32) has 1-ULP FP16 argmax ties between GEMV and tiled GEMM; keep tiled GEMM at m > 32, or c = 12..32 when max_chunk > 32 (matching submitLayerPle).
     const use_tiled_hc = (m > 32) or (m >= 12 and self.cfg.max_chunk > 32);
     if (use_tiled_hc and (HCH & 7) == 0 and (R_loc & 7) == 0) {
+        const use_i8_down = (m > 32) and down_i8_va != 0 and down_sc_va != 0 and
+            (HCH & 15) == 0 and (R_loc & 7) == 0 and
+            rk.scratch.r_out.size >= @as(usize, m) * HCH and rk.scratch.x_sc.size >= @as(usize, m) * 4;
+        if (use_i8_down) {
+            const down_i8_slice_va: u64 = if (sharded and !rk.w.sh.hc_sharded)
+                down_i8_va + @as(u64, rk.w.sh.hc_r_shard_off) * HCH
+            else
+                down_i8_va;
+            const down_sc_slice_va: u64 = if (sharded and !rk.w.sh.hc_sharded)
+                down_sc_va + @as(u64, rk.w.sh.hc_r_shard_off) * 4
+            else
+                down_sc_va;
+
+            const q_shat = abi.Hix2Qwen4HcQuantRowsI8Args{
+                .x_va = s_hat_va,
+                .out_i8_va = rk.scratch.r_out.va,
+                .out_sc_va = rk.scratch.x_sc.va,
+                .n_rows = m,
+                .k_cols = HCH,
+            };
+            try self.device.submitKernelEx(rk.q, rk.k.hc_quant_rows_i8, .{ if (HCH > 512) m else (m + 7) / 8, 1, 1 }, .{ 256, 1, 1 }, 0, std.mem.asBytes(&q_shat), null, q_pipe);
+
+            const cu_count = dense_gemm.cuCountForDevice(self.device, rk.dev_idx);
+            const ntm = (m + 63) / 64;
+            const ntn128 = (R_loc + 127) / 128;
+            const base_ctas = ntm * ntn128;
+            const partial_elem_bytes: u64 = @as(u64, m) * R_loc * 4;
+            const max_sk_mem: u32 = if (partial_elem_bytes > 0) @intCast(@min(@as(u64, 16), rk.scratch.dense_sk_partial.size / partial_elem_bytes)) else 1;
+            const want_sk: u32 = if (R_loc <= 128) @as(u32, 9) else @as(u32, 4);
+            const eff_sk: u32 = if (HCH >= 1024 and max_sk_mem >= 2 and base_ctas < cu_count * 4) @min(want_sk, @min(max_sk_mem, HCH / 256)) else 1;
+
+            if (eff_sk >= 2) {
+                const sk_args = abi.Hix2Qwen4HcDownSiluInjI8Args{
+                    .s_hat_i8_va = rk.scratch.r_out.va,
+                    .s_hat_sc_va = rk.scratch.x_sc.va,
+                    .down_w_i8_va = down_i8_slice_va,
+                    .down_w_sc_va = down_sc_slice_va,
+                    .inj_w_va = 0,
+                    .hc_u_out_va = rk.scratch.dense_sk_partial.va,
+                    .hc_inj_out_va = 0,
+                    .m_tokens = m,
+                    .r_hc = R_loc,
+                    .hc_count = HC,
+                    .hch_cols = HCH,
+                    .inv_hc = inv_hc,
+                    .pad = eff_sk,
+                };
+                try self.device.submitKernelEx(rk.q, rk.k.hc_down_splitk_64x128_i8, .{ ntm, ntn128, eff_sk }, .{ 256, 1, 1 }, 0, std.mem.asBytes(&sk_args), null, q_pipe);
+                if (inj_va != 0) {
+                    const inj_args = abi.Hix2Qwen4HcDownSiluInjI8Args{
+                        .s_hat_i8_va = rk.scratch.r_out.va,
+                        .s_hat_sc_va = rk.scratch.x_sc.va,
+                        .down_w_i8_va = 0,
+                        .down_w_sc_va = 0,
+                        .inj_w_va = inj_va,
+                        .hc_u_out_va = 0,
+                        .hc_inj_out_va = rk.scratch.hc_inj.va,
+                        .m_tokens = m,
+                        .r_hc = R_loc,
+                        .hc_count = HC,
+                        .hch_cols = HCH,
+                        .inv_hc = inv_hc,
+                        .pad = 0,
+                    };
+                    try self.device.submitKernelEx(rk.q, rk.k.hc_inj_i8, .{ (m + 15) / 16, 1, 1 }, .{ 256, 1, 1 }, 0, std.mem.asBytes(&inj_args), null, q_par);
+                }
+                const red_args = abi.Hix2Qwen4HcDownSiluInjI8Args{
+                    .s_hat_i8_va = rk.scratch.dense_sk_partial.va,
+                    .s_hat_sc_va = rk.scratch.x_sc.va,
+                    .down_w_i8_va = 0,
+                    .down_w_sc_va = down_sc_slice_va,
+                    .inj_w_va = 0,
+                    .hc_u_out_va = u_out_va,
+                    .hc_inj_out_va = 0,
+                    .m_tokens = m,
+                    .r_hc = R_loc,
+                    .hc_count = HC,
+                    .hch_cols = HCH,
+                    .inv_hc = inv_hc,
+                    .pad = eff_sk,
+                };
+                try self.device.submitKernelEx(rk.q, rk.k.hc_down_splitk_reduce_f16, .{ ntn128, (m + 7) / 8, 1 }, .{ 256, 1, 1 }, 0, std.mem.asBytes(&red_args), null, q_pipe);
+            } else {
+                const d_args = abi.Hix2Qwen4HcDownSiluInjI8Args{
+                    .s_hat_i8_va = rk.scratch.r_out.va,
+                    .s_hat_sc_va = rk.scratch.x_sc.va,
+                    .down_w_i8_va = down_i8_slice_va,
+                    .down_w_sc_va = down_sc_slice_va,
+                    .inj_w_va = 0,
+                    .hc_u_out_va = u_out_va,
+                    .hc_inj_out_va = 0,
+                    .m_tokens = m,
+                    .r_hc = R_loc,
+                    .hc_count = HC,
+                    .hch_cols = HCH,
+                    .inv_hc = inv_hc,
+                    .pad = 0,
+                };
+                try self.device.submitKernelEx(rk.q, rk.k.hc_down_silu_inj_64x64_4w_i8, .{ ntm, (R_loc + 63) / 64, 1 }, .{ 128, 1, 1 }, 0, std.mem.asBytes(&d_args), null, q_pipe);
+                if (inj_va != 0) {
+                    const inj_args = abi.Hix2Qwen4HcDownSiluInjI8Args{
+                        .s_hat_i8_va = rk.scratch.r_out.va,
+                        .s_hat_sc_va = rk.scratch.x_sc.va,
+                        .down_w_i8_va = 0,
+                        .down_w_sc_va = 0,
+                        .inj_w_va = inj_va,
+                        .hc_u_out_va = 0,
+                        .hc_inj_out_va = rk.scratch.hc_inj.va,
+                        .m_tokens = m,
+                        .r_hc = R_loc,
+                        .hc_count = HC,
+                        .hch_cols = HCH,
+                        .inv_hc = inv_hc,
+                        .pad = 0,
+                    };
+                    try self.device.submitKernelEx(rk.q, rk.k.hc_inj_i8, .{ (m + 15) / 16, 1, 1 }, .{ 256, 1, 1 }, 0, std.mem.asBytes(&inj_args), null, q_par);
+                }
+            }
+            return;
+        }
         const down_seg = [_]abi.Hix2DenseGemmSeg{.{
             .x_va = s_hat_va,
             .w_va = down_slice_va,
@@ -1856,7 +1978,7 @@ pub fn submitHcDownUpFrom(
     out_va: u64,
     m: u32,
 ) !void {
-    try submitHcDownPhase(self, rk, s_hat_va, down_va, inj_va, m, false);
+    try submitHcDownPhase(self, rk, s_hat_va, down_va, 0, 0, inj_va, m, false);
     try submitHcUpPhase(self, rk, s_hat_va, up_va, 0, 0, out_va, m, false);
 }
 
@@ -1870,7 +1992,7 @@ pub fn submitHcDownUpAllRanks(
     up_vas: []const u64,
     out_vas: []const u64,
 ) !void {
-    return submitHcDownUpAllRanksEx(self, w, m, s_hat_vas, down_vas, inj_vas, up_vas, null, null, out_vas);
+    return submitHcDownUpAllRanksEx(self, w, m, s_hat_vas, down_vas, null, null, inj_vas, up_vas, null, null, out_vas);
 }
 
 pub fn submitHcDownUpAllRanksEx(
@@ -1879,6 +2001,8 @@ pub fn submitHcDownUpAllRanksEx(
     m: u32,
     s_hat_vas: []const u64,
     down_vas: []const u64,
+    down_i8_vas: ?[]const u64,
+    down_sc_vas: ?[]const u64,
     inj_vas: []const u64,
     up_vas: []const u64,
     up_i8_vas: ?[]const u64,
@@ -1895,7 +2019,9 @@ pub fn submitHcDownUpAllRanksEx(
             u_shard_vas[r] = rk.scratch.hc_u_shard.va;
             u_full_vas[r] = rk.scratch.hc_u.va;
             out_shard_vas[r] = rk.scratch.hc_out_shard.va;
-            try submitHcDownPhase(self, rk, s_hat_vas[r], down_vas[r], inj_vas[r], m, true);
+            const d_i8_va = if (down_i8_vas) |vs| vs[r] else 0;
+            const d_sc_va = if (down_sc_vas) |vs| vs[r] else 0;
+            try submitHcDownPhase(self, rk, s_hat_vas[r], down_vas[r], d_i8_va, d_sc_va, inj_vas[r], m, true);
         }
         try self.tp_group.?.allGatherRowsF16Async(u_shard_vas[0..w], u_full_vas[0..w], m, self.w.sh.hc_r_shard, self.tp_queues[0..w]);
         const shard_up = self.w.sh.hc_sharded or self.hc_up_shard_enabled;
@@ -1912,7 +2038,9 @@ pub fn submitHcDownUpAllRanksEx(
     }
     for (0..w) |r| {
         const rk = self.rankAt(r);
-        try submitHcDownPhase(self, rk, s_hat_vas[r], down_vas[r], inj_vas[r], m, false);
+        const d_i8_va = if (down_i8_vas) |vs| vs[r] else 0;
+        const d_sc_va = if (down_sc_vas) |vs| vs[r] else 0;
+        try submitHcDownPhase(self, rk, s_hat_vas[r], down_vas[r], d_i8_va, d_sc_va, inj_vas[r], m, false);
         const i8_va = if (up_i8_vas) |vs| vs[r] else 0;
         const sc_va = if (up_sc_vas) |vs| vs[r] else 0;
         try submitHcUpPhase(self, rk, s_hat_vas[r], up_vas[r], i8_va, sc_va, out_vas[r], m, false);
@@ -3479,6 +3607,8 @@ pub fn submitLayerMoe(
     const want_lookahead = self.cfg.moe_lookahead and (m_tot == 1) and (l + 1 < num_layers);
     var mlp_s_hat_vas: [abi.HIX2_TP_MAX_WORLD]u64 = @splat(0);
     var mlp_down_vas: [abi.HIX2_TP_MAX_WORLD]u64 = @splat(0);
+    var mlp_down_i8_vas: [abi.HIX2_TP_MAX_WORLD]u64 = @splat(0);
+    var mlp_down_sc_vas: [abi.HIX2_TP_MAX_WORLD]u64 = @splat(0);
     var mlp_inj_vas: [abi.HIX2_TP_MAX_WORLD]u64 = @splat(0);
     var mlp_up_vas: [abi.HIX2_TP_MAX_WORLD]u64 = @splat(0);
     var mlp_up_i8_vas: [abi.HIX2_TP_MAX_WORLD]u64 = @splat(0);
@@ -3489,6 +3619,8 @@ pub fn submitLayerMoe(
         const lw = &rk.w.layers[l];
         mlp_s_hat_vas[r] = rk.scratch.s_hat.va;
         mlp_down_vas[r] = lw.mlp_hc.down.va;
+        mlp_down_i8_vas[r] = lw.mlp_hc.down_i8.va;
+        mlp_down_sc_vas[r] = lw.mlp_hc.down_sc.va;
         mlp_inj_vas[r] = lw.mlp_hc.inj.va;
         mlp_up_vas[r] = lw.mlp_hc.up.va;
         mlp_up_i8_vas[r] = lw.mlp_hc.up_i8.va;
@@ -3509,7 +3641,7 @@ pub fn submitLayerMoe(
         };
         try self.device.submitKernelEx(rk.q, rk.k.hc_combine_norm, .{ m_tot, if (m_tot > 32) @as(u32, 1) else HC, 1 }, .{ 256, 1, 1 }, 0, std.mem.asBytes(&attn_cna), null, q_pipe);
     }
-    try submitHcDownUpAllRanksEx(self, w, m_tot, mlp_s_hat_vas[0..w], mlp_down_vas[0..w], mlp_inj_vas[0..w], mlp_up_vas[0..w], mlp_up_i8_vas[0..w], mlp_up_sc_vas[0..w], mlp_out_vas[0..w]);
+    try submitHcDownUpAllRanksEx(self, w, m_tot, mlp_s_hat_vas[0..w], mlp_down_vas[0..w], mlp_down_i8_vas[0..w], mlp_down_sc_vas[0..w], mlp_inj_vas[0..w], mlp_up_vas[0..w], mlp_up_i8_vas[0..w], mlp_up_sc_vas[0..w], mlp_out_vas[0..w]);
     try markRank0Phase(self, .hc_in, emit_phase, graph_entry0);
     for (0..w) |r| {
         const rk = self.rankAt(r);
@@ -4939,6 +5071,8 @@ fn forwardBatchImpl(
             const cur_s_hat_ready = s_hat_ready and (self.w.layers[l].ple == null);
             var attn_s_hat_vas: [abi.HIX2_TP_MAX_WORLD]u64 = @splat(0);
             var attn_down_vas: [abi.HIX2_TP_MAX_WORLD]u64 = @splat(0);
+            var attn_down_i8_vas: [abi.HIX2_TP_MAX_WORLD]u64 = @splat(0);
+            var attn_down_sc_vas: [abi.HIX2_TP_MAX_WORLD]u64 = @splat(0);
             var attn_inj_vas: [abi.HIX2_TP_MAX_WORLD]u64 = @splat(0);
             var attn_up_vas: [abi.HIX2_TP_MAX_WORLD]u64 = @splat(0);
             var attn_up_i8_vas: [abi.HIX2_TP_MAX_WORLD]u64 = @splat(0);
@@ -4949,6 +5083,8 @@ fn forwardBatchImpl(
                 const lw = &rk.w.layers[l];
                 attn_s_hat_vas[r] = rk.scratch.s_hat.va;
                 attn_down_vas[r] = lw.attn_hc.down.va;
+                attn_down_i8_vas[r] = lw.attn_hc.down_i8.va;
+                attn_down_sc_vas[r] = lw.attn_hc.down_sc.va;
                 attn_inj_vas[r] = lw.attn_hc.inj.va;
                 attn_up_vas[r] = lw.attn_hc.up.va;
                 attn_up_i8_vas[r] = lw.attn_hc.up_i8.va;
@@ -4968,7 +5104,7 @@ fn forwardBatchImpl(
                     try self.device.submitKernelEx(rk.q, rk.k.hc_norm, .{ m_tot, HC, 1 }, .{ 256, 1, 1 }, 0, std.mem.asBytes(&na), null, q_pipe);
                 }
             }
-            try submitHcDownUpAllRanksEx(self, w, m_tot, attn_s_hat_vas[0..w], attn_down_vas[0..w], attn_inj_vas[0..w], attn_up_vas[0..w], attn_up_i8_vas[0..w], attn_up_sc_vas[0..w], attn_out_vas[0..w]);
+            try submitHcDownUpAllRanksEx(self, w, m_tot, attn_s_hat_vas[0..w], attn_down_vas[0..w], attn_down_i8_vas[0..w], attn_down_sc_vas[0..w], attn_inj_vas[0..w], attn_up_vas[0..w], attn_up_i8_vas[0..w], attn_up_sc_vas[0..w], attn_out_vas[0..w]);
             for (0..w) |r| {
                 const rk = self.rankAt(r);
                 const lw = &rk.w.layers[l];

@@ -489,6 +489,118 @@ void hix2_qwen4_gdn_recurrence_banked_f32(Hix2Qwen4GdnRecurrenceBankedArgs args)
         smem);
 }
 
+struct GdnRecTile32Smem {
+    alignas(16) float s_q4[4][128];
+    alignas(16) float s_k4[4][128];
+    alignas(16) float s_v4[4][4];
+    float s_dec4[4];
+    float s_beta4[4];
+};
+
+// High-occupancy tile32 prefill recurrence: 4 rows/CTA (1 row/wave), 32 lanes hold 128 cols in s0,
+// coalesced global state load/store (0 state LDS, ~4.2 KB smem -> 16 waves/CU on gfx1030).
+extern "C" __global__ __launch_bounds__(128, 16)
+void hix2_qwen4_gdn_recurrence_tile32_f32(Hix2Qwen4GdnRecurrenceArgs args) {
+    const uint32_t hv = static_cast<uint32_t>(blockIdx.x);
+    const uint32_t tile = static_cast<uint32_t>(blockIdx.y);
+    if (hv >= args.num_v_heads || tile >= 32u || args.head_dim != 128u || args.m_tokens == 0u) return;
+
+    __shared__ GdnRecTile32Smem smem;
+
+    const int tid = static_cast<int>(threadIdx.x);
+    const uint32_t wave = static_cast<uint32_t>(tid >> 5);
+    const uint32_t lane = static_cast<uint32_t>(tid & 31);
+    const uint32_t j = tile * 4u + wave;
+    const uint32_t d0 = lane * 4u;
+
+    const uint32_t hk = hv / (args.num_v_heads / args.num_k_heads);
+    const uint32_t k_off = args.num_k_heads * 128u;
+    const uint32_t v_off = 2u * k_off;
+    const uint32_t qkv_stride = v_off + args.num_v_heads * 128u;
+
+    const float neg_exp_a_log = -expf(reinterpret_cast<G_CPTR(float)>(args.a_log_va)[hv]);
+    const float dt_b = hix2_h_bits2f(reinterpret_cast<G_CPTR(uint16_t)>(args.dt_bias_va)[hv]);
+
+    G_PTR(float) state_row = reinterpret_cast<G_PTR(float)>(args.state_io_va) +
+                             (static_cast<uint64_t>(hv) * 128u + j) * 128u + d0;
+    f32x4 s0 = *reinterpret_cast<G_CPTR(f32x4)>(state_row);
+
+    G_CPTR(uint16_t) qkv_base = reinterpret_cast<G_CPTR(uint16_t)>(args.qkv_va);
+    G_CPTR(uint16_t) a_base = reinterpret_cast<G_CPTR(uint16_t)>(args.a_va);
+    G_CPTR(uint16_t) b_base = reinterpret_cast<G_CPTR(uint16_t)>(args.b_va);
+    G_PTR(float) y_raw_base = reinterpret_cast<G_PTR(float)>(args.y_raw_va);
+
+    for (uint32_t t0 = 0u; t0 < args.m_tokens; t0 += 4u) {
+        const uint32_t tw = t0 + wave;
+        if (tw < args.m_tokens) {
+            G_CPTR(uint16_t) qkv_row = qkv_base + static_cast<uint64_t>(tw) * qkv_stride;
+            {
+                const uint2 q_u2 = *reinterpret_cast<G_CPTR(uint2)>(qkv_row + hk * 128u + d0);
+                const uint16_t* qh = reinterpret_cast<const uint16_t*>(&q_u2);
+                const float q0 = hix2_h_bits2f(qh[0]);
+                const float q1 = hix2_h_bits2f(qh[1]);
+                const float q2 = hix2_h_bits2f(qh[2]);
+                const float q3 = hix2_h_bits2f(qh[3]);
+                const float sq_q = hix2_gdn_sum128_exact(q0 * q0, q1 * q1, q2 * q2, q3 * q3);
+                const float inv_q = rsqrtf(sq_q + args.eps) * args.q_scale;
+                *reinterpret_cast<f32x4*>(&smem.s_q4[wave][d0]) =
+                    f32x4{ q0 * inv_q, q1 * inv_q, q2 * inv_q, q3 * inv_q };
+            }
+            {
+                const uint2 k_u2 = *reinterpret_cast<G_CPTR(uint2)>(qkv_row + k_off + hk * 128u + d0);
+                const uint16_t* kh = reinterpret_cast<const uint16_t*>(&k_u2);
+                const float k0 = hix2_h_bits2f(kh[0]);
+                const float k1 = hix2_h_bits2f(kh[1]);
+                const float k2 = hix2_h_bits2f(kh[2]);
+                const float k3 = hix2_h_bits2f(kh[3]);
+                const float sq_k = hix2_gdn_sum128_exact(k0 * k0, k1 * k1, k2 * k2, k3 * k3);
+                const float inv_k = rsqrtf(sq_k + args.eps);
+                *reinterpret_cast<f32x4*>(&smem.s_k4[wave][d0]) =
+                    f32x4{ k0 * inv_k, k1 * inv_k, k2 * inv_k, k3 * inv_k };
+            }
+            if (lane < 4u) {
+                smem.s_v4[wave][lane] = hix2_h_bits2f(
+                    qkv_row[v_off + hv * 128u + tile * 4u + lane]);
+            }
+            if (lane == 0u) {
+                const float av = hix2_h_bits2f(a_base[static_cast<uint64_t>(tw) * args.num_v_heads + hv]);
+                const float bv = hix2_h_bits2f(b_base[static_cast<uint64_t>(tw) * args.num_v_heads + hv]);
+                const float x_dt = av + dt_b;
+                const float sp = (x_dt > 20.0f) ? x_dt : log1pf(expf(x_dt));
+                smem.s_dec4[wave] = expf(neg_exp_a_log * sp);
+                smem.s_beta4[wave] = 1.0f / (1.0f + expf(-bv));
+            }
+        }
+        __syncthreads();
+
+        const uint32_t u_cnt = ((args.m_tokens - t0) < 4u) ? (args.m_tokens - t0) : 4u;
+        for (uint32_t u = 0u; u < u_cnt; ++u) {
+            const float decay = smem.s_dec4[u];
+            const float beta = smem.s_beta4[u];
+            const float vj = smem.s_v4[u][wave];
+            const f32x4 k4 = *reinterpret_cast<const f32x4*>(&smem.s_k4[u][d0]);
+            s0 *= decay;
+            float vp = (s0[0] * k4[0] + s0[1] * k4[1]) + (s0[2] * k4[2] + s0[3] * k4[3]);
+            vp = hix2_wave_sum_f32(vp);
+            const float delta = beta * (vj - vp);
+            s0 += delta * k4;
+            __builtin_amdgcn_sched_barrier(0);
+
+            const f32x4 q4 = *reinterpret_cast<const f32x4*>(&smem.s_q4[u][d0]);
+            float y = (s0[0] * q4[0] + s0[1] * q4[1]) + (s0[2] * q4[2] + s0[3] * q4[3]);
+            y = hix2_wave_sum_f32(y);
+            if (lane == 0u) {
+                y_raw_base[(static_cast<uint64_t>(t0 + u) * args.num_v_heads + hv) * 128u + j] = y;
+            }
+        }
+        if (t0 + 4u < args.m_tokens) __syncthreads();
+    }
+
+    if (args.update_state != 0u) {
+        *reinterpret_cast<G_PTR(f32x4)>(state_row) = s0;
+    }
+}
+
 extern "C" __global__ __launch_bounds__(128)
 void hix2_qwen4_gdn_norm_gate_f16(Hix2Qwen4GdnNormGateArgs args) {
     const uint32_t hv = static_cast<uint32_t>(blockIdx.x);

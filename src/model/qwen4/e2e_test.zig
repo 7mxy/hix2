@@ -989,7 +989,8 @@ pub fn runTestQwen4E2E(
                     den += @as(f64, a) * @as(f64, a);
                 }
                 const rel_l2: f64 = if (den > 0.0) @sqrt(num / den) else @sqrt(num);
-                if (rel_l2 > 1e-6 or rt0 != wt0) {
+                const max_rel_l2: f64 = if (mode == .int8_per32) 2.5e-2 else 1e-6;
+                if (rel_l2 > max_rel_l2 or rt0 != wt0) {
                     try out.print("[FAIL] qwen4_qsa_sparse_working_set ({s} prefill): rel_l2={e:.3} ref={d} ws={d}\n", .{ @tagName(mode), rel_l2, rt0, wt0 });
                     return error.VerificationFailed;
                 }

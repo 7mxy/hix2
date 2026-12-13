@@ -765,6 +765,9 @@ pub const MtpRuntime = struct {
     max_verify_rows_cap: usize = MAX_VERIFY_ROWS,
     active_bank_slot: ?usize = null,
     active_bank: u8 = 0,
+    prefill_async_sigs: [abi.HIX2_TP_MAX_WORLD]hal.Signal = undefined,
+    prefill_async_sigs_inited: bool = false,
+    prefill_async_inflight: bool = false,
 
     pub fn init(allocator: std.mem.Allocator, engine: anytype) !MtpRuntime {
         const w: usize = @intCast(engine.tp_world);
@@ -813,6 +816,27 @@ pub const MtpRuntime = struct {
         for (batch_work) |*bw| bw.* = .{};
         const prof_mtp = (std.c.getenv("HIX2_MTP_PROF") != null);
 
+        var prefill_async_sigs: [abi.HIX2_TP_MAX_WORLD]hal.Signal = undefined;
+        var prefill_async_sigs_inited = true;
+        var prefill_sigs_alloced: usize = 0;
+        errdefer if (prefill_sigs_alloced > 0) {
+            for (0..prefill_sigs_alloced) |sr| {
+                engine.device.freeSignal(@intCast(ranks[sr].dev_idx), prefill_async_sigs[sr]);
+            }
+        };
+        for (0..w) |r| {
+            prefill_async_sigs[r] = engine.device.allocSignal(@intCast(ranks[r].dev_idx)) catch {
+                prefill_async_sigs_inited = false;
+                break;
+            };
+            prefill_sigs_alloced += 1;
+        }
+        if (!prefill_async_sigs_inited) {
+            for (0..prefill_sigs_alloced) |sr| {
+                engine.device.freeSignal(@intCast(ranks[sr].dev_idx), prefill_async_sigs[sr]);
+            }
+        }
+
         return .{
             .allocator = allocator,
             .ranks = ranks,
@@ -822,10 +846,19 @@ pub const MtpRuntime = struct {
             .batch_spec_enabled = batch_spec_enabled,
             .max_draft_cap = max_draft_eff,
             .max_verify_rows_cap = ranks[0].max_verify_rows_cap,
+            .prefill_async_sigs = prefill_async_sigs,
+            .prefill_async_sigs_inited = prefill_async_sigs_inited,
         };
     }
 
     pub fn deinit(self: *MtpRuntime, device: hal.DeviceHAL) void {
+        if (self.prefill_async_sigs_inited) {
+            for (self.ranks, 0..) |rr, r| {
+                device.freeSignal(@intCast(rr.dev_idx), self.prefill_async_sigs[r]);
+            }
+            self.prefill_async_sigs_inited = false;
+        }
+        self.prefill_async_inflight = false;
         if (self.draft_logits_host.len > 0) self.allocator.free(self.draft_logits_host);
         if (self.target_logits_host.len > 0) self.allocator.free(self.target_logits_host);
         if (self.slot_d0_logits_host.len > 0) self.allocator.free(self.slot_d0_logits_host);
@@ -853,7 +886,18 @@ pub const MtpRuntime = struct {
         }
     }
 
+    pub fn drainAsyncPrefill(self: *MtpRuntime, engine: anytype) !void {
+        if (!self.prefill_async_inflight) return;
+        const w: usize = @intCast(engine.tp_world);
+        for (0..w) |r| {
+            const rk = engine.rankAt(r);
+            try engine.device.waitSignal(rk.q, &self.prefill_async_sigs[r], 10_000_000_000);
+        }
+        self.prefill_async_inflight = false;
+    }
+
     pub fn syncSlotBankToLive(self: *MtpRuntime, engine: anytype, sl_idx: usize) !void {
+        try self.drainAsyncPrefill(engine);
         if (self.active_bank_slot) |abs| {
             if (abs == sl_idx and self.active_bank != 0) {
                 engine.stopMegaWorker();
@@ -1007,6 +1051,7 @@ pub const MtpRuntime = struct {
     ) !void {
         if (items.len == 0) return;
         std.debug.assert(items.len <= self.slots.len and items.len <= engine.batch_tok_offs.len);
+        try self.drainAsyncPrefill(engine);
         engine.stopMegaWorker();
         engine.stopVerifyMegaWorker();
         const w: usize = @intCast(engine.tp_world);
@@ -1168,8 +1213,11 @@ pub const MtpRuntime = struct {
             (out_logits_rows == null) and
             src_is_graphable and
             (n_sample <= 1);
+        const defer_mtp_sig = (n_sample == 0) and self.prefill_async_sigs_inited and
+            (engine.prof == null or !engine.prof.?.wantPhases());
         var graph_replayed = false;
         var active_capture = false;
+        var captured_this_call = false;
         var tp_entries: [abi.HIX2_TP_MAX_WORLD]*MtpGraphCache.Entry = undefined;
         var tp_capturing: [abi.HIX2_TP_MAX_WORLD]bool = @splat(false);
         errdefer if (active_capture) {
@@ -1212,7 +1260,8 @@ pub const MtpRuntime = struct {
                 for (0..w) |r| {
                     const rk = engine.rankAt(r);
                     tp_entries[r].graph.applyPatchesExWithLen(&.{it0.pos_start}, &.{m_tot}, &.{0.0}, 0, 0);
-                    try engine.device.replayGraph(rk.q, &tp_entries[r].graph, rk.sig);
+                    const done_sig: *hal.Signal = if (defer_mtp_sig) &self.prefill_async_sigs[r] else rk.sig;
+                    try engine.device.replayGraph(rk.q, &tp_entries[r].graph, done_sig);
                 }
                 graph_replayed = true;
             } else {
@@ -1226,6 +1275,7 @@ pub const MtpRuntime = struct {
                     tp_capturing[r] = true;
                 }
                 active_capture = true;
+                captured_this_call = true;
             }
         }
 
@@ -1696,7 +1746,8 @@ pub const MtpRuntime = struct {
                         try forward.submitV5Dense(engine, rk, rk.scratch.final_h.va, rk.w.lm_head, rk.scratch.logits.va, @intCast(n_sample), rk.w.sh.vocab_local, true);
                     }
                 } else if (!active_capture) {
-                    try engine.device.submitBarrier(rk.q, &.{}, rk.sig);
+                    const done_sig: *hal.Signal = if (defer_mtp_sig) &self.prefill_async_sigs[r] else rk.sig;
+                    try engine.device.submitBarrier(rk.q, &.{}, done_sig);
                 }
             }
 
@@ -1926,6 +1977,10 @@ pub const MtpRuntime = struct {
         _ = inter_full;
 
         if (n_sample == 0) {
+            if (defer_mtp_sig and !captured_this_call) {
+                self.prefill_async_inflight = true;
+                return;
+            }
             for (0..w) |r| {
                 const rk = engine.rankAt(r);
                 try engine.device.waitSignal(rk.q, rk.sig, 10_000_000_000);
@@ -2128,6 +2183,7 @@ pub const MtpRuntime = struct {
         next_tokens: []const u32,
         is_last: bool,
     ) !void {
+        try self.drainAsyncPrefill(engine);
         const ms = &self.slots[sl.slot_idx];
         if (ms.last_req_id != sl.req_id) {
             ms.last_req_id = sl.req_id;
@@ -2189,6 +2245,7 @@ pub const MtpRuntime = struct {
         cands: []const types.StepCandidate,
     ) !void {
         if (cands.len == 0) return;
+        try self.drainAsyncPrefill(engine);
         const w: usize = @intCast(engine.tp_world);
         const mc = &engine.w.mc;
         const vocab_size: usize = @intCast(mc.vocab_size);
@@ -2392,6 +2449,7 @@ pub const MtpRuntime = struct {
         engine: anytype,
         sl: *types.Qwen4SeqSlot,
     ) !bool {
+        try self.drainAsyncPrefill(engine);
         const ms = &self.slots[sl.slot_idx];
         const k0_verify = self.force_k0_verify and engine.supportsVerifyMegakernelForSlot(sl, 1);
         if (!k0_verify and (ms.last_req_id != sl.req_id or ms.synced_pos < ms.pos_offset)) return false;
@@ -3110,6 +3168,7 @@ pub const MtpRuntime = struct {
         if (!self.batch_spec_enabled or self.force_k0_verify or cands.len < 2 or cands.len > self.batch_work.len or cands.len > MAX_BATCH_SPEC) {
             return false;
         }
+        try self.drainAsyncPrefill(engine);
         const B: usize = cands.len;
         const w: usize = @intCast(engine.tp_world);
         const mc = &engine.w.mc;

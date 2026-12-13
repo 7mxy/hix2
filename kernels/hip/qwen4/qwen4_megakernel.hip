@@ -2259,6 +2259,11 @@ __device__ __forceinline__ V6Reduced6 qwen4_v6_gemm_coop_m_fn(
     }
 
     int32_t i0 = 0, i1 = 0, i2 = 0, i3 = 0, i4 = 0, i5 = 0;
+    const uint32_t k_cols = static_cast<uint32_t>(n_kt) << 4;
+    const uint64_t l_xrp = smem.sk.m_slot[vw].xr_pack;
+    const uint32_t l_m = smem.sk.m_slot[vw].m_act;
+    G_CPTR(int8_t) x_i8_base = reinterpret_cast<G_CPTR(int8_t)>(smem.sk.m_slot[vw].x_i8_va);
+    L_CPTR(int8_t) x_lds_base = reinterpret_cast<L_CPTR(int8_t)>(smem.sk.x_i8);
 
     qwen4_v6_run_coop_kt<2>(
         [&]() __attribute__((always_inline)) {
@@ -2266,11 +2271,6 @@ __device__ __forceinline__ V6Reduced6 qwen4_v6_gemm_coop_m_fn(
         },
         desc, rt, sk_part, s_splits, n_kt, lane,
         [&](int kt_cur, uint32_t q0, uint32_t q1) __attribute__((always_inline)) {
-            const uint32_t k_cols = static_cast<uint32_t>(n_kt) << 4;
-            const uint64_t l_xrp = smem.sk.m_slot[vw].xr_pack;
-            const uint32_t l_m = smem.sk.m_slot[vw].m_act;
-            G_CPTR(int8_t) x_i8_base = reinterpret_cast<G_CPTR(int8_t)>(smem.sk.m_slot[vw].x_i8_va);
-            L_CPTR(int8_t) x_lds_base = reinterpret_cast<L_CPTR(int8_t)>(smem.sk.x_i8);
             const uint32_t kt_b = static_cast<uint32_t>(kt_cur) * 16u + (lane & 1u) * 8u;
             auto do_tok = [&](uint32_t xr, int32_t& acc_i) __attribute__((always_inline)) {
                 const uint32_t byte_off = xr * k_cols + kt_b;
@@ -2293,7 +2293,6 @@ __device__ __forceinline__ V6Reduced6 qwen4_v6_gemm_coop_m_fn(
         },
         [&](float bs) __attribute__((always_inline)) {
             L_PTR(float) fl = qwen4_v6_non_soa_tile_ptr(all_non_soa, vw);
-            const uint32_t l_m = smem.sk.m_slot[vw].m_act;
             fl[0u * 32u + lane] += static_cast<float>(i0) * bs;
             fl[1u * 32u + lane] += static_cast<float>(i1) * bs;
             if (l_m >= 3u) fl[2u * 32u + lane] += static_cast<float>(i2) * bs;
@@ -2304,7 +2303,6 @@ __device__ __forceinline__ V6Reduced6 qwen4_v6_gemm_coop_m_fn(
         },
         [&]() __attribute__((always_inline)) {
             L_PTR(float) fl = qwen4_v6_non_soa_tile_ptr(all_non_soa, vw);
-            const uint32_t l_m = smem.sk.m_slot[vw].m_act;
             fl[0u * 32u + lane] += static_cast<float>(i0);
             fl[1u * 32u + lane] += static_cast<float>(i1);
             if (l_m >= 3u) fl[2u * 32u + lane] += static_cast<float>(i2);

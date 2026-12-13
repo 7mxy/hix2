@@ -1946,10 +1946,12 @@ __device__ __forceinline__ void v6_gemv_a8_multi_coop_non_soa(
     uint64_t out_va,
     uint32_t out_stride,
     uint32_t out_f32) {
-    __shared__ float s_f[4][MAX_M][16];
+    __shared__ float s_f[16][MAX_M][16];
     __shared__ uint16_t s_bs[16][64];
 
     const uint32_t wave_s = hix2_readfirst_u32(wave);
+    const uint32_t n_waves = hix2_readfirst_u32(static_cast<uint32_t>(blockDim.x)) >> 5;
+    const uint32_t w_shift = 31u - __clz(n_waves);
     const uint32_t k_cols = hix2_readfirst_u32(desc->k_cols);
     const int n_kt = static_cast<int>(k_cols / HIX2_HI2V6_TILE_W);
     const bool has_cb3 = (hix2_readfirst_u32(desc->flags) & HIX2_HI2V6_FLAG_HAS_CB3) != 0u;
@@ -1965,12 +1967,14 @@ __device__ __forceinline__ void v6_gemv_a8_multi_coop_non_soa(
     const bool bs_in_lds = blk_per_kt && (n_blk_k <= 64);
     if (bs_in_lds) {
         const uint32_t tid = (wave_s << 5) + lane;
+        const uint32_t n_threads = n_waves << 5;
         const uint32_t total_bs = static_cast<uint32_t>(16 * n_blk_k);
-        for (uint32_t i = tid; i < total_bs; i += 128u) {
+        for (uint32_t i = tid; i < total_bs; i += n_threads) {
             const uint32_t r = i / static_cast<uint32_t>(n_blk_k);
             const uint32_t b = i - r * static_cast<uint32_t>(n_blk_k);
             s_bs[r][b] = blk_scale[(static_cast<size_t>(rt) * 16 + r) * n_blk_k + b];
         }
+        __syncthreads();
     }
 
     auto get_xrow = [&](uint32_t m) __attribute__((always_inline)) -> uint32_t {
@@ -1989,8 +1993,8 @@ __device__ __forceinline__ void v6_gemv_a8_multi_coop_non_soa(
     };
 
     const uint32_t n_kt_u = static_cast<uint32_t>(n_kt);
-    const uint32_t q_kt = n_kt_u >> 2;
-    const uint32_t r_kt = n_kt_u & 3u;
+    const uint32_t q_kt = n_kt_u >> w_shift;
+    const uint32_t r_kt = n_kt_u & (n_waves - 1u);
     const uint32_t kt_lo = static_cast<uint32_t>(wave_s * q_kt + ((wave_s < r_kt) ? wave_s : r_kt));
     const uint32_t kt_hi_u = kt_lo + static_cast<uint32_t>(q_kt + ((wave_s < r_kt) ? 1u : 0u));
     const int kt_lo_i = static_cast<int>(kt_lo);
@@ -2063,7 +2067,8 @@ __device__ __forceinline__ void v6_gemv_a8_multi_coop_non_soa(
             const bool apply_rs = (desc->flags & HIX2_HI2V6_FLAG_APPLY_RS) != 0u;
             const float rs = apply_rs ? reinterpret_cast<G_CPTR(float)>(desc->row_scale_va)[row] : 1.0f;
             const float bs = single_blk ? hix2_h_bits2f(blk_scale[row]) : 1.0f;
-            const float sum = s_f[0][0][lane] + s_f[1][0][lane] + s_f[2][0][lane] + s_f[3][0][lane];
+            float sum = 0.0f;
+            for (uint32_t w = 0u; w < n_waves; ++w) sum += s_f[w][0][lane];
             const uint32_t xr = get_xrow(0u);
             const uint32_t op = get_op(0u);
             const float val = sum * (reinterpret_cast<G_CPTR(float)>(x_sc_va)[xr] * rs * bs);
@@ -2076,8 +2081,6 @@ __device__ __forceinline__ void v6_gemv_a8_multi_coop_non_soa(
         }
         return;
     }
-
-    if (bs_in_lds) __syncthreads();
 
     float f_acc[MAX_M];
     #pragma unroll
@@ -2211,7 +2214,8 @@ __device__ __forceinline__ void v6_gemv_a8_multi_coop_non_soa(
         #pragma unroll
         for (int m = 0; m < MAX_M; ++m) {
             if (m < static_cast<int>(m_cnt)) {
-                const float sum = s_f[0][m][lane] + s_f[1][m][lane] + s_f[2][m][lane] + s_f[3][m][lane];
+                float sum = 0.0f;
+                for (uint32_t w = 0u; w < n_waves; ++w) sum += s_f[w][m][lane];
                 const uint32_t xr = get_xrow(static_cast<uint32_t>(m));
                 const uint32_t op = get_op(static_cast<uint32_t>(m));
                 const float val = sum * (x_sc[xr] * sc_rb);
@@ -2247,6 +2251,7 @@ __device__ __forceinline__ void v6_gemv_a8_multi_dense_impl(Hix2V5GemvA8Args arg
             args.x_i8_va, args.x_sc_va, args.out_va, args.out_stride, args.out_f32);
         return;
     }
+    if (wave >= 4u) return;
     V6MultiRowVal mv = {};
     if (hix2_readfirst_u32(static_cast<uint32_t>(desc->uniform_cid)) == 23u) {
         v6_gemv_a8_multi_dot_soa23<MAX_M, false>(desc, rt, wave, lane, m_cnt, m_base, 0u, 0u, args.x_i8_va, mv);
@@ -2424,22 +2429,22 @@ void hix2_v6_gemv_a8_smallk(Hix2V5GemvA8Args args) {
 #endif
 }
 
-extern "C" __global__ __launch_bounds__(128, 4)
+extern "C" __global__ __launch_bounds__(512) __attribute__((amdgpu_waves_per_eu(8, 12)))
 void hix2_v6_gemv_a8_m4(Hix2V5GemvA8Args args) {
     v6_gemv_a8_multi_dense_impl<4>(args);
 }
 
-extern "C" __global__ __launch_bounds__(128, 5)
+extern "C" __global__ __launch_bounds__(512) __attribute__((amdgpu_waves_per_eu(8, 12)))
 void hix2_v6_gemv_a8_m6(Hix2V5GemvA8Args args) {
     v6_gemv_a8_multi_dense_impl<6>(args);
 }
 
-extern "C" __global__ __launch_bounds__(128, 5)
+extern "C" __global__ __launch_bounds__(512) __attribute__((amdgpu_waves_per_eu(8, 12)))
 void hix2_v6_gemv_a8_m8(Hix2V5GemvA8Args args) {
     v6_gemv_a8_multi_dense_impl<8>(args);
 }
 
-extern "C" __global__ __launch_bounds__(128, 5)
+extern "C" __global__ __launch_bounds__(512) __attribute__((amdgpu_waves_per_eu(8, 12)))
 void hix2_v6_gemv_a8_grouped(Hix2V5GemvA8GroupedArgs args) {
     const uint32_t rt = static_cast<uint32_t>(blockIdx.x);
     const uint32_t g_idx = static_cast<uint32_t>(blockIdx.y);
@@ -2472,6 +2477,8 @@ void hix2_v6_gemv_a8_grouped(Hix2V5GemvA8GroupedArgs args) {
             args.x_i8_va, args.x_sc_va, args.out_va, args.out_stride, args.out_f32);
         return;
     }
+
+    if (wave >= 4u) return;
 
     V6MultiRowVal mv = {};
     if (hix2_readfirst_u32(static_cast<uint32_t>(desc->uniform_cid)) == 23u) {

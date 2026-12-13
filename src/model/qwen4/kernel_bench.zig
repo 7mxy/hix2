@@ -464,7 +464,7 @@ fn benchHi2Group(
             .gemv_m6 => .{
                 .kern = bk.v6_gemv_m6,
                 .grid = .{ (c.n + 15) / 16, (c.m + 5) / 6, 1 },
-                .block = .{ 128, 1, 1 },
+                .block = .{ if (std.mem.eql(u8, c.label, "hi2v6_gemv_a8_m6_non_soa")) 256 else 128, 1, 1 },
                 .args_bytes = std.mem.asBytes(&gemv_args),
             },
         };

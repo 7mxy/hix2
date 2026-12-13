@@ -120,6 +120,7 @@ pub const Qwen4Engine = struct {
     ple_job_pending: bool = false,
     mtp: ?mtp_mod.MtpRuntime = null,
     mtp_capture_sync: bool = false,
+    prefill_mtp_handoff: bool = false,
     dflash2: ?dflash2_mod.DFlash2Runtime = null,
     dflash2_capture_active: bool = false,
     dflash2_num_aux: u32 = 0,
@@ -203,6 +204,7 @@ pub const Qwen4Engine = struct {
     }
 
     pub fn drainInflightPrefill(self: *Qwen4Engine) !void {
+        if (self.mtp) |*mt| try mt.drainAsyncPrefill(self);
         if (self.chunk_inflight[0]) try self.drainChunkSlot(0);
         if (self.chunk_inflight[1]) try self.drainChunkSlot(1);
         if (self.ple_job_pending) {
@@ -1944,18 +1946,16 @@ pub const Qwen4Engine = struct {
         const end_boundary = ((sl.prompt_len - 1) / RadixMod.BLOCK_SIZE) * RadixMod.BLOCK_SIZE;
         if (sl.processed_pos >= end_boundary) return null;
 
+        const t256: usize = if (sl.prompt_len > 256) ((sl.prompt_len - 256) / 256) * 256 else 0;
         const stride: usize = @max(@as(usize, 2048), 4 * @as(usize, self.cfg.max_chunk));
         var best: usize = end_boundary;
         const next_stride = ((sl.processed_pos / stride) + 1) * stride;
-        if (next_stride > sl.processed_pos and next_stride < best) {
+        if (next_stride > sl.processed_pos and next_stride < best and (t256 == 0 or next_stride < t256)) {
             if (!is_mixed or (next_stride - sl.processed_pos) > 32) {
                 best = next_stride;
             }
         }
-        if (sl.prompt_len > 256) {
-            const t256 = ((sl.prompt_len - 256) / 256) * 256;
-            if (t256 > sl.processed_pos and t256 < best) best = t256;
-        }
+        if (t256 > sl.processed_pos and t256 < best) best = t256;
         return best;
     }
 
@@ -2312,7 +2312,11 @@ pub const Qwen4Engine = struct {
             var target_end: usize = sl.prompt_len;
             if (self.radix != null and (self.allRanksHaveVramSnap() or sl.prompt_len <= 512)) {
                 if (self.nextPrefillCheckpoint(sl, n_decode > 0)) |cp| {
-                    if (cp > sl.processed_pos and cp < target_end) target_end = cp;
+                    const cp_in_vram = self.allRanksHaveVramSnap() and
+                        weights.Qwen4PrefixSnapshot.compBytesForPrefix(&self.w.mc, cp) <= self.effectiveMaxCompBytes();
+                    if ((cp_in_vram or sl.prompt_len <= 512) and cp > sl.processed_pos and cp < target_end) {
+                        target_end = cp;
+                    }
                 }
             }
             const rem = target_end - sl.processed_pos;
@@ -2406,12 +2410,21 @@ pub const Qwen4Engine = struct {
         _ = std.os.linux.clock_gettime(.MONOTONIC, &ts0);
         const need_mtp_sync = if (self.mtp) |*mt| (!mt.force_k0_verify or pf_toks_this_step > 0) else false;
         const need_df2_prefill_sync = (self.dflash2 != null and pf_toks_this_step > 0);
+        const pure_prefill_mid = (n_decode == 0 and pf_toks_this_step > 0 and need_mtp_sync and self.dflash2 == null and blk: {
+            for (self.batch_cands[0..n_batch]) |c| {
+                if (c.is_last or c.do_sample) break :blk false;
+            }
+            break :blk true;
+        });
         self.mtp_capture_sync = need_mtp_sync;
+        self.prefill_mtp_handoff = pure_prefill_mid;
         self.dflash2_capture_active = need_df2_prefill_sync;
         defer self.mtp_capture_sync = false;
+        defer self.prefill_mtp_handoff = false;
         defer self.dflash2_capture_active = false;
         try self.forwardBatch(self.batch_items[0..n_batch], self.host_batch_out_toks[0..n_batch]);
         self.mtp_capture_sync = false;
+        self.prefill_mtp_handoff = false;
         self.dflash2_capture_active = false;
         if (n_decode > 0 and pf_toks_this_step > 0) {
             self.total_ragged_steps += 1;

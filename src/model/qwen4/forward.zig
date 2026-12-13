@@ -388,13 +388,15 @@ pub fn submitV5DenseMatmulGroup(
                     .use_slc = use_slc_v6,
                 };
                 if (m_tokens >= 2) {
+                    const v6_soa = (op.vh.v6_desc0.flags & abi.HIX2_HI2V6_FLAG_SOA) != 0;
+                    const m_blk: u32 = if (v6_soa) 128 else 256;
                     const m_kern = if (m_tokens <= 4)
                         rk.k.v6_gemv_a8_m4
                     else if (m_tokens <= 6)
                         rk.k.v6_gemv_a8_m6
                     else
                         rk.k.v6_gemv_a8_m8;
-                    try self.device.submitKernelEx(rk.q, m_kern, .{ n_rt, 1, 1 }, .{ 128, 1, 1 }, 0, std.mem.asBytes(&dv_args), null, opts);
+                    try self.device.submitKernelEx(rk.q, m_kern, .{ n_rt, 1, 1 }, .{ m_blk, 1, 1 }, 0, std.mem.asBytes(&dv_args), null, opts);
                 } else if (n_kt <= 16) {
                     const gx_sk: u32 = if (n_kt <= 8) (n_rt + 3) / 4 else (n_rt + 1) / 2;
                     try self.device.submitKernelEx(rk.q, rk.k.v6_gemv_a8_smallk, .{ gx_sk, 1, 1 }, .{ 32, 1, 1 }, 0, std.mem.asBytes(&dv_args), null, opts);
@@ -981,11 +983,13 @@ pub fn submitRoutedMoe(
                 .x_is_pid = if (w13_x_src_div == 1) 1 else 0,
             };
             if (use_v6_grouped) {
+                const w13_soa = (lw.moe.w13.v6_desc0.flags & abi.HIX2_HI2V6_FLAG_SOA) != 0;
+                const w13_blk: u32 = if (w13_soa) 128 else 256;
                 try self.device.submitKernelEx(
                     rk.q,
                     rk.k.v6_gemv_a8_grouped,
                     .{ (2 * inter + 15) / 16, pairs, 1 },
-                    .{ 128, 1, 1 },
+                    .{ w13_blk, 1, 1 },
                     0,
                     std.mem.asBytes(&g13_args),
                     null,
@@ -1021,11 +1025,13 @@ pub fn submitRoutedMoe(
                 .x_is_pid = 1,
             };
             if (use_v6_grouped) {
+                const w2_soa = (lw.moe.w2.v6_desc0.flags & abi.HIX2_HI2V6_FLAG_SOA) != 0;
+                const w2_blk: u32 = if (w2_soa) 128 else 256;
                 try self.device.submitKernelEx(
                     rk.q,
                     rk.k.v6_gemv_a8_grouped,
                     .{ (H + 15) / 16, pairs, 1 },
-                    .{ 128, 1, 1 },
+                    .{ w2_blk, 1, 1 },
                     0,
                     std.mem.asBytes(&g2_args),
                     null,
@@ -4979,7 +4985,7 @@ fn forwardBatchImpl(
                 ple_e_stride,
             );
         } else if (n_sample == 0) {
-            const can_defer_wait = (!active_capture) and (!self.mtp_capture_sync) and (!self.dflash2_capture_active) and
+            const can_defer_wait = (!active_capture) and (!self.mtp_capture_sync or self.prefill_mtp_handoff) and (!self.dflash2_capture_active) and
                 (prof_opt == null or !prof_opt.?.wantPhases()) and
                 (self.w.expert_pager == null) and
                 (vis_cnt == 0) and

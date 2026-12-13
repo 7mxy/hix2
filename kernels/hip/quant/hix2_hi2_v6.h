@@ -779,10 +779,8 @@ __device__ __forceinline__ void hix2_v6_extract_ksc9_pair(
     const uint32_t wi1 = (wi0 + 1u < 18u) ? (wi0 + 1u) : 0u;
     const uint32_t wa = hix2_v6_shfl_u32(w_lo, wi0);
     const uint32_t wb = hix2_v6_shfl_u32(w_lo, wi1);
-    const uint64_t pair = (static_cast<uint64_t>(wa) << 32) | static_cast<uint64_t>(wb);
-    const uint64_t sh = pair >> (31u - sb0);
-    x0 = static_cast<uint32_t>(sh >> 9) & 0xFFFFFFu;
-    x1 = static_cast<uint32_t>(sh) & 0xFFFFFFu;
+    x1 = __builtin_amdgcn_alignbit(wa, wb, 31u - sb0) & 0xFFFFFFu;
+    x0 = ((sb0 < 9u) ? (wa >> (8u - sb0)) : __builtin_amdgcn_alignbit(wa, wb, 40u - sb0)) & 0xFFFFFFu;
 }
 
 __device__ __forceinline__ void hix2_v6_extract_ksc7_pair(
@@ -794,8 +792,9 @@ __device__ __forceinline__ void hix2_v6_extract_ksc7_pair(
     const uint32_t wi1 = (wi0 + 1u < 14u) ? (wi0 + 1u) : 0u;
     const uint32_t wa = hix2_v6_shfl_u32(w_lo, wi0);
     const uint32_t wb = hix2_v6_shfl_u32(w_lo, wi1);
-    const uint64_t pair = (static_cast<uint64_t>(wa) << 32) | static_cast<uint64_t>(wb);
-    const uint32_t w31 = static_cast<uint32_t>(pair >> (33u - sb0));
+    const uint32_t w31 = (sb0 >= 2u)
+        ? __builtin_amdgcn_alignbit(wa, wb, 33u - sb0)
+        : ((sb0 == 1u) ? wa : (wa >> 1));
     x0 = (w31 >> 7) & 0xFFFFFFu;
     x1 = w31 & 0xFFFFFFu;
 }

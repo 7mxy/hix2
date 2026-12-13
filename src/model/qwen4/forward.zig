@@ -222,7 +222,7 @@ fn v5DenseUsesSplitK(device: hal.DeviceHAL, dev_idx: u32, vh: types.V5WeightHand
     return cfg.sk > 1;
 }
 
-pub fn submitDenseEx(
+fn submitDenseExWithMode(
     self: anytype,
     rk: Qwen4RankView,
     x_va: u64,
@@ -231,9 +231,11 @@ pub fn submitDenseEx(
     m_tokens: u32,
     n_rows: u32,
     k_cols: u32,
+    allow_tiled: bool,
     opts: hal.DispatchOpts,
 ) !void {
-    if (m_tokens > 32 and n_rows >= 32 and (k_cols & 7) == 0) {
+    const use_tiled_dense = allow_tiled and ((m_tokens > 32) or (m_tokens >= 12 and self.cfg.max_chunk > 32));
+    if (use_tiled_dense and n_rows >= 32 and (k_cols & 7) == 0) {
         const seg = [_]abi.Hix2DenseGemmSeg{.{
             .x_va = x_va,
             .w_va = w_va,
@@ -277,6 +279,20 @@ pub fn submitDenseEx(
         return;
     }
     try self.device.submitKernelEx(rk.q, rk.k.dense_gemv, .{ (n_rows + 1) / 2, m_tokens, 1 }, .{ 64, 1, 1 }, 0, std.mem.asBytes(&args), null, opts);
+}
+
+pub fn submitDenseEx(
+    self: anytype,
+    rk: Qwen4RankView,
+    x_va: u64,
+    w_va: u64,
+    out_va: u64,
+    m_tokens: u32,
+    n_rows: u32,
+    k_cols: u32,
+    opts: hal.DispatchOpts,
+) !void {
+    return submitDenseExWithMode(self, rk, x_va, w_va, out_va, m_tokens, n_rows, k_cols, true, opts);
 }
 
 fn submitV5FwhtQuantArgs(
@@ -2053,17 +2069,32 @@ pub fn submitLayerPle(
     const simd_cnt = self.device.simdCount(rk.dev_idx);
     const cu_count: u32 = if (simd_cnt > 0) @max(@as(u32, 1), simd_cnt / 2) else 72;
     const ple_dim: u32 = mc.ple_embed_dim;
-    const stage_ple_vram = (m_tot >= 32 and graph_cap == null and HCH >= 64 and H >= 64 and (ple_dim & 7) == 0);
-    // Synthetic qwen4-e2e (max_chunk=32) has a 1-ULP FP16 argmax tie on ple_key between dense_gemv (solo M=12) and tiled dense_gemm (M=32); keep fused dense_gemm at m_tot > 32 while staging ple_e to VRAM at M >= 32.
-    const use_fused_gemm = (m_tot > 32 and graph_cap == null and HCH >= 64 and H >= 64 and (ple_dim & 7) == 0);
+    const use_tiled_ple = (m_tot > 32) or (m_tot >= 12 and self.cfg.max_chunk > 32);
+    const stage_ple_vram = ((use_tiled_ple or (m_tot >= 32 and graph_cap == null)) and HCH >= 64 and H >= 64 and (ple_dim & 7) == 0);
+    const use_fused_gemm = (use_tiled_ple and HCH >= 64 and H >= 64 and (ple_dim & 7) == 0);
     const tile_reads: u32 = if (use_fused_gemm)
         ((HCH + 127) / 128) + ((H + 127) / 128)
     else
         ((HCH + 1) / 2) + ((H + 1) / 2);
     const stage_vram_va: u64 = rk.scratch.ple_e.va + @as(u64, lw.ple_idx) * @as(u64, ple_e_stride);
-    const ple_e_va: u64 = if (ple_async_active and stage_ple_vram and tile_reads > 2) blk: {
+    const staged_to_vram = (ple_async_active and stage_ple_vram and tile_reads > 2);
+    const ple_e_va: u64 = if (staged_to_vram) blk: {
         const ple_bytes: usize = @as(usize, m_tot) * @as(usize, ple_dim) * 2;
-        try self.device.submitCopyAsync(rk.q, stage_vram_va, ple_stage_va, ple_bytes, null);
+        if (graph_cap) |gc| {
+            const count_u32: u32 = @intCast(ple_bytes / 4);
+            const n_vec: u32 = count_u32 >> 2;
+            const copy_blocks: u32 = @min(@max((n_vec + 255) / 256, 1), 1024);
+            const copy_args = abi.Hix2CopyBytesU32Args{
+                .src_va = ple_stage_va,
+                .dst_va = stage_vram_va,
+                .count_u32 = count_u32,
+                .pad = 0,
+            };
+            try self.device.submitKernelEx(rk.q, rk.k.copy_bytes_u32, .{ copy_blocks, 1, 1 }, .{ 256, 1, 1 }, 0, std.mem.asBytes(&copy_args), null, q_pipe);
+            try gc.graph.recordPatch(@intCast(lw.ple_idx), @offsetOf(abi.Hix2CopyBytesU32Args, "src_va"), .ple_e_va_u64);
+        } else {
+            try self.device.submitCopyAsync(rk.q, stage_vram_va, ple_stage_va, ple_bytes, null);
+        }
         break :blk stage_vram_va;
     } else ple_stage_va;
 
@@ -2125,17 +2156,14 @@ pub fn submitLayerPle(
             key_opts,
         );
     } else {
-        try submitDenseEx(self, rk, ple_e_va, pw.key_proj.va, rk.scratch.ple_key.va, m_tot, HCH, ple_dim, key_opts);
-        if (graph_cap) |gc| {
-            if (ple_async_active and m_tot <= 32) {
-                try gc.graph.recordPatch(@intCast(lw.ple_idx), @offsetOf(abi.Hix2DenseGemvArgs, "x_va"), .ple_e_va_u64);
-            }
+        const need_gemv_patch = (graph_cap != null and ple_async_active and !staged_to_vram and m_tot <= 32);
+        try submitDenseExWithMode(self, rk, ple_e_va, pw.key_proj.va, rk.scratch.ple_key.va, m_tot, HCH, ple_dim, !need_gemv_patch, key_opts);
+        if (need_gemv_patch) {
+            try graph_cap.?.graph.recordPatch(@intCast(lw.ple_idx), @offsetOf(abi.Hix2DenseGemvArgs, "x_va"), .ple_e_va_u64);
         }
-        try submitDenseEx(self, rk, ple_e_va, pw.value_proj.va, rk.scratch.ple_val.va, m_tot, H, ple_dim, val_opts);
-        if (graph_cap) |gc| {
-            if (ple_async_active and m_tot <= 32) {
-                try gc.graph.recordPatch(@intCast(lw.ple_idx), @offsetOf(abi.Hix2DenseGemvArgs, "x_va"), .ple_e_va_u64);
-            }
+        try submitDenseExWithMode(self, rk, ple_e_va, pw.value_proj.va, rk.scratch.ple_val.va, m_tot, H, ple_dim, !need_gemv_patch, val_opts);
+        if (need_gemv_patch) {
+            try graph_cap.?.graph.recordPatch(@intCast(lw.ple_idx), @offsetOf(abi.Hix2DenseGemvArgs, "x_va"), .ple_e_va_u64);
         }
     }
 
@@ -2642,7 +2670,8 @@ pub fn submitLayerGdn(
                     .update_state = 1,
                 };
                 const scan_k = if (bt == 32) rk.k.gdn_chunk_scan_32 else rk.k.gdn_chunk_scan_16;
-                try self.device.submitKernelEx(rk.q, scan_k, .{ h_v, 8, 1 }, .{ 128, 1, 1 }, 0, std.mem.asBytes(&csa), null, if (scan_first) q_pipe else q_par);
+                const scan_y: u32 = if (cu_count > 0 and (h_v * 12) % cu_count == 0 and (h_v * 8) % cu_count != 0) 12 else 8;
+                try self.device.submitKernelEx(rk.q, scan_k, .{ h_v, scan_y, 1 }, .{ 128, 1, 1 }, 0, std.mem.asBytes(&csa), null, if (scan_first) q_pipe else q_par);
                 scan_first = false;
                 scan_chunk_off += n_chunks;
             }
@@ -4277,6 +4306,7 @@ pub fn forwardBatchVerify(
 fn submitVerifyHeadAndFinish(
     self: anytype,
     m_tot: u32,
+    n_items: usize,
     w: usize,
     s_hat_ready: bool,
     verify: VerifyBatchOpts,
@@ -4373,7 +4403,7 @@ fn submitVerifyHeadAndFinish(
             tp_capturing[0] = false;
             active_capture.* = false;
             const ple_base: u64 = if (ple_async_active.*) self.ple_worker.ple_stage_vas[0][ple_buf_used] else 0;
-            tp_entries[0].graph.applyPatchesExWithLenAndBank(pos_arr[0..1], tok_len_arr[0..1], rand_arr[0..1], ple_base, ple_e_stride, verify.base_bank);
+            tp_entries[0].graph.applyPatchesExWithLenAndBank(pos_arr[0..n_items], tok_len_arr[0..n_items], rand_arr[0..n_items], ple_base, ple_e_stride, verify.base_bank);
             try replayGraphRank(self, 0, rk.q, &tp_entries[0].graph, rk.sig);
             self.graph_captures += 1;
         } else {
@@ -4436,7 +4466,7 @@ fn submitVerifyHeadAndFinish(
                 try self.device.endGraphCapture(rk.q);
                 tp_capturing[r] = false;
                 const ple_base: u64 = if (ple_async_active.*) self.ple_worker.ple_stage_vas[r][ple_buf_used] else 0;
-                tp_entries[r].graph.applyPatchesExWithLenAndBank(pos_arr[0..1], tok_len_arr[0..1], rand_arr[0..1], ple_base, ple_e_stride, verify.base_bank);
+                tp_entries[r].graph.applyPatchesExWithLenAndBank(pos_arr[0..n_items], tok_len_arr[0..n_items], rand_arr[0..n_items], ple_base, ple_e_stride, verify.base_bank);
                 try replayGraphRank(self, r, rk.q, &tp_entries[r].graph, rk.sig);
             }
             active_capture.* = false;
@@ -4512,12 +4542,21 @@ fn forwardBatchImpl(
             }
             break :blk true;
         }) or
-        (verify_opt == null and n_sample == 0 and (self.dflash2_capture_active or self.mtp_capture_sync) and !any_stochastic and items.len == 1 and
-        items[0].tokens.len >= 1 and items[0].tokens.len <= 8 and
-        items[0].sl.slot_idx < 256 and items[0].sl.rope_delta == 0 and items[0].sl.mrope_pos.len == 0) or
-        (verify_opt != null and !verify_opt.?.need_full_logits and items.len == 1 and
-        items[0].tokens.len >= 2 and items[0].tokens.len <= 8 and
-        items[0].sl.slot_idx < 256 and items[0].sl.rope_delta == 0 and items[0].sl.mrope_pos.len == 0));
+        (verify_opt == null and n_sample == 0 and (self.dflash2_capture_active or self.mtp_capture_sync) and !any_stochastic and items.len > 0 and items.len <= types.GRAPH_MAX_BATCH and
+        blk: {
+            for (items) |it| {
+                if (it.tokens.len < 1 or it.tokens.len > 8 or it.sl.slot_idx >= 256 or it.sl.rope_delta != 0 or it.sl.mrope_pos.len > 0) break :blk false;
+            }
+            break :blk true;
+        }) or
+        (verify_opt != null and !verify_opt.?.need_full_logits and items.len > 0 and items.len <= types.GRAPH_MAX_BATCH and
+        (items.len == 1 or verify_opt.?.num_banks == 0) and
+        blk: {
+            for (items) |it| {
+                if (it.tokens.len < 2 or it.tokens.len > 8 or it.sl.slot_idx >= 256 or it.sl.rope_delta != 0 or it.sl.mrope_pos.len > 0) break :blk false;
+            }
+            break :blk true;
+        }));
     const io_slot: u8 = if (can_use_graph) 0 else self.step_io_slot;
     if (!can_use_graph) self.step_io_slot ^= 1;
     if (self.chunk_inflight[io_slot]) {
@@ -4663,6 +4702,7 @@ fn forwardBatchImpl(
             pos_arr[bi] = it.pos_start;
             tok_len_arr[bi] = @intCast(it.tokens.len);
             g_key.slots[bi] = @intCast(it.sl.slot_idx);
+            g_key.tok_lens[bi] = @intCast(it.tokens.len);
             if (verify_opt == null and it.sampling.temperature > 0.0) {
                 g_key.sampling_mask |= @as(u16, 1) << @intCast(bi);
                 rand_arr[bi] = util.sampling.randU01FromSeed(it.sampling.seed, it.sl.generated_count);
@@ -4926,6 +4966,7 @@ fn forwardBatchImpl(
             try submitVerifyHeadAndFinish(
                 self,
                 m_tot,
+                items.len,
                 w,
                 s_hat_ready,
                 vo,
@@ -4966,7 +5007,7 @@ fn forwardBatchImpl(
                     try self.device.endGraphCapture(rk.q);
                     tp_capturing[r] = false;
                     const ple_base: u64 = if (ple_async_active) self.ple_worker.ple_stage_vas[r][ple_buf_used] else 0;
-                    tp_entries[r].graph.applyPatchesExWithLenAndBank(pos_arr[0..1], tok_len_arr[0..1], rand_arr[0..1], ple_base, ple_e_stride, cur_base_bank);
+                    tp_entries[r].graph.applyPatchesExWithLenAndBank(pos_arr[0..items.len], tok_len_arr[0..items.len], rand_arr[0..items.len], ple_base, ple_e_stride, cur_base_bank);
                     try replayGraphRank(self, r, rk.q, &tp_entries[r].graph, rk.sig);
                 }
                 active_capture = false;

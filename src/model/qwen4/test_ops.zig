@@ -1122,6 +1122,45 @@ fn testQsaSuite(
             return error.VerificationFailed;
         }
         try out.print("[PASS] qwen4_qsa_dense (M=14+4+6, Hq=16, D=256, blk_tbl): attn_rel={e:.3} kc_rel={e:.3} iq_rel={e:.3}\n", .{ st_att.rel_l2, st_kc.rel_l2, st_iq.rel_l2 });
+
+        try arena.zeroSlice(allocator, device, attn_out_d);
+        const bm16_att_args = abi.Hix2Qwen4QsaAttnArgs{
+            .q_va = q_out_d.va,
+            .gate_va = gate_out_d.va,
+            .kv_pool_va = kv_pool_d.va,
+            .block_table_va = bt_d.va,
+            .sel_blocks_va = 0,
+            .sel_counts_va = 0,
+            .out_va = attn_out_d.va,
+            .m_tokens = M_tot,
+            .pos_start = 0,
+            .seq_len_total = M_tot,
+            .num_q_heads = H_q,
+            .num_kv_heads = H_kv,
+            .head_dim = D,
+            .block_size = BlkSz,
+            .compress_ratio = R_comp,
+            .max_sel_blocks = 512,
+            .use_sparse = 0,
+            .attn_scale = 1.0 / 16.0,
+            .kv_mode = abi.HIX2_KV_MODE_FP16,
+        };
+        const is_rdna3 = device.gfxTarget(0) >= 110000;
+        const gqa_bm16: u32 = H_q / H_kv;
+        const bm16_tile_q: u32 = if (is_rdna3) 16 else (if (gqa_bm16 <= 4) 8 else 32 / gqa_bm16);
+        const bm16_threads: u32 = if (is_rdna3) 512 else 256;
+        const bm16_gx: u32 = (@as(u32, @intCast(M_tot)) + bm16_tile_q - 1) / bm16_tile_q;
+        try device.submitKernel(q, k.qsa_attn_prefill_bm16_p1, .{ bm16_gx, H_kv, 1 }, .{ bm16_threads, 1, 1 }, 0, std.mem.asBytes(&bm16_att_args), sig);
+        try device.waitSignal(q, sig, 5_000_000_000);
+        try arena.copyOut(device, std.mem.sliceAsBytes(got_attn), attn_out_d);
+        const st_bm16 = compareF16VsF64(got_attn, attn_ref);
+        if (st_bm16.exceedsRel(1.5e-3)) {
+            try out.print("[FAIL] qwen4_qsa_dense_bm16_p1: attn_rel={e:.3} max_abs={e:.3}\n", .{ st_bm16.rel_l2, st_bm16.max_abs });
+            return error.VerificationFailed;
+        }
+        try out.print("[PASS] qwen4_qsa_dense_bm16_p1 (M={d}, Hq={d}, Hkv={d}, tile_q={d}, threads={d}): attn_rel={e:.3} max_abs={e:.3}\n", .{
+            M_tot, H_q, H_kv, bm16_tile_q, bm16_threads, st_bm16.rel_l2, st_bm16.max_abs,
+        });
     }
 
     // Part B: Sparse Indexer Top-K + Sparse Attention (seq_len=2560 > 2048, N_vis=640 -> top 512)

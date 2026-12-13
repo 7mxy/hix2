@@ -14,8 +14,8 @@ comptime {
 
 pub fn pickBlocks(staged_bytes: usize, world: u32) u32 {
     _ = world;
-    if (staged_bytes <= 8192) return 4;
-    if (staged_bytes <= 32768) return 8;
+    if (staged_bytes <= 16384) return 4;
+    if (staged_bytes <= 65536) return 8;
     if (staged_bytes <= 262144) return 16;
     if (staged_bytes <= 524288) return 32;
     return 64;
@@ -633,6 +633,56 @@ pub fn runP2pSelfTest(
         if (max_abs > 1.0e-2) return error.VerificationFailed;
     }
 
+    // FP16 TI8 async RS+AG tests (W > 2, aligned + unaligned tail elements, cross-rank bit-exactness)
+    if (w > 2 and grp.use_ti8) {
+        const ti8_elems = [_]usize{ 32768, 262144, 262144 + 19, 1048576, 1048576 - 13 };
+        for (ti8_elems) |n_f16| {
+            const sz = n_f16 * 2;
+            if (sz > max_test_bytes) continue;
+            const h16 = std.mem.bytesAsSlice(u16, host_in[0..sz]);
+            for (0..w) |r| {
+                for (0..n_f16) |i| {
+                    h16[i] = @bitCast(@as(f16, @floatCast(detPatternF64(r, i))));
+                }
+                try device.copyH2D(in_bufs[r], 0, host_in[0..sz]);
+            }
+            try grp.allReduceF16Async(in_vas[0..w], out_vas[0..w], n_f16, null);
+            for (0..w) |r| {
+                try device.submitBarrier(grp.queues[r], &.{}, &grp.sigs[r]);
+            }
+            for (0..w) |r| {
+                try device.waitSignal(grp.queues[r], &grp.sigs[r], 65_000_000_000);
+            }
+            try grp.checkAbort();
+            try device.copyD2H(host_out0[0..sz], out_bufs[0], 0);
+            const got0 = std.mem.bytesAsSlice(u16, host_out0[0..sz]);
+
+            var max_abs: f64 = 0.0;
+            for (0..n_f16) |i| {
+                var ref_sum: f64 = 0.0;
+                for (0..w) |r| {
+                    const hf: f16 = @floatCast(detPatternF64(r, i));
+                    ref_sum += @as(f64, @floatCast(hf));
+                }
+                const ref_h: f16 = @floatCast(ref_sum);
+                const g_f: f64 = @floatCast(@as(f16, @bitCast(got0[i])));
+                const r_f: f64 = @floatCast(ref_h);
+                max_abs = @max(max_abs, @abs(g_f - r_f));
+            }
+            for (1..w) |r| {
+                try device.copyD2H(host_out_r[0..sz], out_bufs[r], 0);
+                if (!std.mem.eql(u8, host_out0[0..sz], host_out_r[0..sz])) {
+                    try out.print("FAIL p2p_ar_ti8_f16 rank {d} mismatch n={d}\n", .{ r, n_f16 });
+                    return error.VerificationFailed;
+                }
+            }
+            try out.print("[PASS] p2p_ar_ti8_f16 (W={d}, bytes={d}, n={d}): max_abs={e:.3} rank_diff_bytes=0\n", .{
+                w, sz, n_f16, max_abs,
+            });
+            if (max_abs > 0.25) return error.VerificationFailed;
+        }
+    }
+
     // FP32 tests (exact fixed rank 0..W-1 reduction)
     for (sizes_bytes) |sz| {
         const n_f32 = sz / 4;
@@ -669,8 +719,10 @@ pub fn runP2pSelfTest(
         const ag_cases = [_]struct { m_rows: usize, row_elems: usize }{
             .{ .m_rows = 1, .row_elems = 80 },
             .{ .m_rows = 1, .row_elems = 640 },
+            .{ .m_rows = 1, .row_elems = 8192 },
             .{ .m_rows = 1, .row_elems = 65536 },
             .{ .m_rows = 4, .row_elems = 80 },
+            .{ .m_rows = 16, .row_elems = 512 },
             .{ .m_rows = 32, .row_elems = 640 },
         };
         for (ag_cases) |ac| {
@@ -798,4 +850,13 @@ pub fn runP2pSelfTest(
         });
     }
     try out.flush();
+}
+
+test "pickBlocks covers small 4-CTA and large 64-CTA ranges" {
+    try std.testing.expectEqual(@as(u32, 4), pickBlocks(4608, 4));
+    try std.testing.expectEqual(@as(u32, 4), pickBlocks(16384, 4));
+    try std.testing.expectEqual(@as(u32, 8), pickBlocks(65536, 4));
+    try std.testing.expectEqual(@as(u32, 16), pickBlocks(262144, 4));
+    try std.testing.expectEqual(@as(u32, 32), pickBlocks(524288, 4));
+    try std.testing.expectEqual(@as(u32, 64), pickBlocks(20 * 1024 * 1024, 4));
 }

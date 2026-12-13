@@ -370,7 +370,7 @@ __device__ __forceinline__ void v6_gemm_decode_coop_pre(
         has_cb3, tile_ptr, cid_t, lane, w_lo, q0_out, q1_out);
 }
 
-template <typename ConsumeFn>
+template <bool PRELOAD_WHI = false, int MAX_BATCH = 4, typename ConsumeFn>
 __device__ __forceinline__ void v6_coop_decode_batch4(
     G_CPTR(Hix2Hi2V6Desc) desc,
     G_CPTR(uint32_t) codes,
@@ -381,28 +381,50 @@ __device__ __forceinline__ void v6_coop_decode_batch4(
     int kb,
     int b_cnt,
     ConsumeFn&& consume) {
-    auto issue_wlo = [&](int t, uint32_t& toff_o, int& cid_o, uint32_t& wlo_o) __attribute__((always_inline)) {
+    auto issue_w = [&](int t, uint32_t& toff_o, int& cid_o, uint32_t& wlo_o, uint32_t& whi_o) __attribute__((always_inline)) {
         toff_o = hix2_readfirst_u32(hix2_v6_shfl_u32(toff_lane, static_cast<uint32_t>(kb + t)));
         cid_o = static_cast<int>(hix2_readfirst_u32(hix2_v6_shfl_u32(tcid_lane, static_cast<uint32_t>(kb + t))));
         const uint32_t nw_p = (cid_o == 20) ? 26u
             : ((cid_o == 18 && !has_cb3) ? 30u
             : ((cid_o == 9 || cid_o == 10 || cid_o == 25 || cid_o == 27) ? 32u : 0u));
         wlo_o = (lane < nw_p) ? codes[toff_o + lane] : 0u;
+        if constexpr (PRELOAD_WHI) {
+            const uint32_t nw_hi = (cid_o == 10) ? 2u : ((cid_o == 25) ? 8u : ((cid_o == 27) ? 10u : 0u));
+            whi_o = (lane < nw_hi) ? codes[toff_o + 32u + lane] : 0u;
+        }
     };
     uint32_t to0 = 0u, to1 = 0u, to2 = 0u, to3 = 0u;
     int c0 = 0, c1 = 0, c2 = 0, c3 = 0;
     uint32_t w0 = 0u, w1 = 0u, w2 = 0u, w3 = 0u;
-    issue_wlo(0, to0, c0, w0);
-    if (b_cnt > 1) issue_wlo(1, to1, c1, w1);
-    if (b_cnt > 2) issue_wlo(2, to2, c2, w2);
-    if (b_cnt > 3) issue_wlo(3, to3, c3, w3);
+    uint32_t wh0 = 0u, wh1 = 0u, wh2 = 0u, wh3 = 0u;
+    issue_w(0, to0, c0, w0, wh0);
+    if (b_cnt > 1) issue_w(1, to1, c1, w1, wh1);
+    if constexpr (MAX_BATCH > 2) {
+        if (b_cnt > 2) issue_w(2, to2, c2, w2, wh2);
+        if (b_cnt > 3) issue_w(3, to3, c3, w3, wh3);
+    }
     #pragma nounroll
     for (int t = 0; t < b_cnt; ++t) {
-        const uint32_t toff = (t == 0) ? to0 : ((t == 1) ? to1 : ((t == 2) ? to2 : to3));
-        const int cid_t = (t == 0) ? c0 : ((t == 1) ? c1 : ((t == 2) ? c2 : c3));
-        const uint32_t w_lo = (t == 0) ? w0 : ((t == 1) ? w1 : ((t == 2) ? w2 : w3));
+        const uint32_t toff = (MAX_BATCH > 2)
+            ? ((t == 0) ? to0 : ((t == 1) ? to1 : ((t == 2) ? to2 : to3)))
+            : ((t == 0) ? to0 : to1);
+        const int cid_t = (MAX_BATCH > 2)
+            ? ((t == 0) ? c0 : ((t == 1) ? c1 : ((t == 2) ? c2 : c3)))
+            : ((t == 0) ? c0 : c1);
+        const uint32_t w_lo = (MAX_BATCH > 2)
+            ? ((t == 0) ? w0 : ((t == 1) ? w1 : ((t == 2) ? w2 : w3)))
+            : ((t == 0) ? w0 : w1);
         uint32_t q0 = 0u, q1 = 0u;
-        v6_gemm_decode_coop_pre(desc, codes + toff, cid_t, has_cb3, lane, w_lo, q0, q1);
+        if constexpr (PRELOAD_WHI) {
+            const uint32_t w_hi = (MAX_BATCH > 2)
+                ? ((t == 0) ? wh0 : ((t == 1) ? wh1 : ((t == 2) ? wh2 : wh3)))
+                : ((t == 0) ? wh0 : wh1);
+            hix2_v6_decode_tile_coop_w32_pre_whi_fn<false>(
+                [&]() __attribute__((always_inline)) { return desc; },
+                has_cb3, codes + toff, cid_t, lane, w_lo, w_hi, q0, q1);
+        } else {
+            v6_gemm_decode_coop_pre(desc, codes + toff, cid_t, has_cb3, lane, w_lo, q0, q1);
+        }
         consume(t, q0, q1);
     }
 }
@@ -481,6 +503,9 @@ __device__ __forceinline__ void v6_gemm_a8_loop(
         }
     }
 
+    struct SoaVec4Tag { char x[3]; };
+    struct SoaTagT { char x[2]; };
+    struct SoaTagF { char x[1]; };
     const int nrg = (ci_count + kRowsPerTw - 1) / kRowsPerTw;
     const int a_iters = (nrg * kRowsPerTw * 8 + kNT - 1) / kNT;
     G_CPTR(int8_t) x_i8 = reinterpret_cast<G_CPTR(int8_t)>(args.x_i8_va);
@@ -488,10 +513,11 @@ __device__ __forceinline__ void v6_gemm_a8_loop(
     G_CPTR(uint32_t) tile_off = is_soa ? nullptr : reinterpret_cast<G_CPTR(uint32_t)>(desc->tile_off_va);
     G_CPTR(uint8_t) tile_cid = is_soa ? nullptr : reinterpret_cast<G_CPTR(uint8_t)>(desc->tile_cid_va);
 
-    struct SoaTagT { char x[2]; };
-    struct SoaTagF { char x[1]; };
     auto run_kt_loop = [&](auto is_soa_tag) __attribute__((always_inline)) {
-        constexpr bool kSoa = sizeof(decltype(is_soa_tag)) == 2;
+        constexpr int kTagKind = static_cast<int>(sizeof(decltype(is_soa_tag)));
+        constexpr bool kSoaVec4 = (kTagKind == 3);
+        constexpr bool kSoa = (kTagKind == 2);
+
         #pragma nounroll
         for (int kt_base = kt_start; kt_base < kt_end; kt_base += kBK_KT) {
             for (int i = 0; i < a_iters; ++i) {
@@ -511,7 +537,64 @@ __device__ __forceinline__ void v6_gemm_a8_loop(
 
             const int rem_kt = kt_end - kt_base;
             const int n_tiles_load = (rem_kt < kBK_KT) ? rem_kt : kBK_KT;
-            if constexpr (kSoa) {
+            if constexpr (kSoaVec4) {
+                if (n_tiles_load == 8) {
+                    uint32_t ln = lane;
+                    asm volatile("" : "+v"(ln));
+                    const uint32_t lane_k = ln & 1u;
+                    const uint32_t lane_w = ln >> 1;
+                    const uint32_t n_kt_u = static_cast<uint32_t>(n_kt);
+                    const uint32_t iter_stride = 16u * n_kt_u;
+                    const uint32_t lane_off = lane_w * n_kt_u + static_cast<uint32_t>(kt_base) + lane_k * 4u;
+                    const int kw_base = static_cast<int>(lane_k * 16u + (lane_w & 3u));
+                    #pragma unroll
+                    for (int rw = 0; rw < kRtPerWave; ++rw) {
+                        const int r_loc = wave * kRtPerWave + rw;
+                        const int rt_t = rt_base + r_loc;
+                        if (rt_t < n_rt) {
+                            G_CPTR(uint32_t) base_ptr = codes + static_cast<size_t>(rt_t) * 64ull * n_kt_u + lane_off;
+                            const int row_base = r_loc * 16 + static_cast<int>(lane_w >> 2);
+                            auto store_u4 = [&](int iter, uint4 v) __attribute__((always_inline)) {
+                                const int col = row_base + iter * 4;
+                                lds_w[kw_base + 0][col] = v.x;
+                                lds_w[kw_base + 4][col] = v.y;
+                                lds_w[kw_base + 8][col] = v.z;
+                                lds_w[kw_base + 12][col] = v.w;
+                            };
+                            const uint4 v0 = *reinterpret_cast<G_CPTR(uint4)>(base_ptr + 0u * iter_stride);
+                            const uint4 v1 = *reinterpret_cast<G_CPTR(uint4)>(base_ptr + 1u * iter_stride);
+                            store_u4(0, v0);
+                            store_u4(1, v1);
+                            const uint4 v2 = *reinterpret_cast<G_CPTR(uint4)>(base_ptr + 2u * iter_stride);
+                            const uint4 v3 = *reinterpret_cast<G_CPTR(uint4)>(base_ptr + 3u * iter_stride);
+                            store_u4(2, v2);
+                            store_u4(3, v3);
+                        }
+                    }
+                } else {
+                    const int r_loc = tid >> 4;
+                    const int kt_loc = (tid >> 1) & 7;
+                    const int w_slice = tid & 1;
+                    const int rt_t = rt_base + r_loc;
+                    const int kt_t = kt_base + kt_loc;
+                    if (rt_t < n_rt && kt_t < kt_end) {
+                        constexpr int kSub4 = kWSliceRows >> 2;
+                        #pragma nounroll
+                        for (int sh = 0; sh < kSub4; ++sh) {
+                            const int s4 = w_slice * kSub4 + sh;
+                            auto store_w4 = [&](int r_sub, uint32_t q0, uint32_t q1, uint32_t q2, uint32_t q3) {
+                                const int row = r_loc * 16 + s4 * 4 + r_sub;
+                                const int kw0 = kt_loc * 4;
+                                lds_w[kw0 + 0][row] = q0;
+                                lds_w[kw0 + 1][row] = q1;
+                                lds_w[kw0 + 2][row] = q2;
+                                lds_w[kw0 + 3][row] = q3;
+                            };
+                            hix2_v6_visit_plain8_slice<4, false>(codes, rt_t, kt_t, n_kt, s4, store_w4);
+                        }
+                    }
+                }
+            } else if constexpr (kSoa) {
                 const int r_loc = (kNT == 128) ? (tid >> 5) : (tid >> 4);
                 const int kt_loc = (kNT == 128) ? ((tid >> 2) & 7) : ((tid >> 1) & 7);
                 const int w_slice = (kNT == 128) ? (tid & 3) : (tid & 1);
@@ -555,7 +638,7 @@ __device__ __forceinline__ void v6_gemm_a8_loop(
                         #pragma nounroll
                         for (int kb = 0; kb < n_tiles_load; kb += 4) {
                             const int b_cnt = (n_tiles_load - kb < 4) ? (n_tiles_load - kb) : 4;
-                            v6_coop_decode_batch4(
+                            v6_coop_decode_batch4<false, 4>(
                                 desc, codes, has_cb3, lane, toff_lane, tcid_lane, kb, b_cnt,
                                 [&](int t, uint32_t q0, uint32_t q1) __attribute__((always_inline)) {
                                     const int kt_loc = kb + t;
@@ -635,7 +718,16 @@ __device__ __forceinline__ void v6_gemm_a8_loop(
         }
     };
     if (is_soa) {
-        run_kt_loop(SoaTagT{});
+        if constexpr (BM == 16) {
+            const bool vec4_ok = ((reinterpret_cast<uintptr_t>(codes) & 15ull) == 0ull) && ((n_kt & 3) == 0);
+            if (ucid == 23 && vec4_ok) {
+                run_kt_loop(SoaVec4Tag{});
+            } else {
+                run_kt_loop(SoaTagT{});
+            }
+        } else {
+            run_kt_loop(SoaTagT{});
+        }
     } else {
         run_kt_loop(SoaTagF{});
     }
@@ -799,9 +891,9 @@ __device__ __forceinline__ void v6_gemm_a8_impl(Hix2V5GemmA8Args args) {
 #else
     if (desc->blk_scale_va != 0ull) {
         v6_gemm_a8_loop<BM, true, SPLIT_K>(args, desc, is_routed, ci_count, rt_base, n_rt, n_kt, k, lds_a, lds_w, sh_id, sh_xrow, sh_xsc);
-    } else {
-        v6_gemm_a8_loop<BM, false, SPLIT_K>(args, desc, is_routed, ci_count, rt_base, n_rt, n_kt, k, lds_a, lds_w, sh_id, sh_xrow, sh_xsc);
+        return;
     }
+    v6_gemm_a8_loop<BM, false, SPLIT_K>(args, desc, is_routed, ci_count, rt_base, n_rt, n_kt, k, lds_a, lds_w, sh_id, sh_xrow, sh_xsc);
 #endif
 }
 
@@ -873,8 +965,20 @@ __device__ __forceinline__ void v6_gemm_a8_bm64_bn128_impl(Hix2V5GemmA8Args args
     const int tid = static_cast<int>(threadIdx.x);
     const int wave = static_cast<int>(__builtin_amdgcn_readfirstlane(tid >> 5));
     const uint32_t lane = static_cast<uint32_t>(tid & 31);
-    const uint32_t tr = lane >> 4;
-    const uint32_t tc = lane & 15u;
+    const int total_rows = static_cast<int>(__builtin_amdgcn_readfirstlane(desc->r_total));
+    if constexpr (IS_PLAIN8_SOA) {
+        if ((desc->flags & HIX2_HI2V6_FLAG_SOA) == 0u || desc->uniform_cid != 23) return;
+    } else {
+        if ((desc->flags & HIX2_HI2V6_FLAG_SOA) != 0u) return;
+    }
+    const bool has_cb3 = ((desc->flags & HIX2_HI2V6_FLAG_HAS_CB3) != 0u);
+    const bool has_blk_scale = (__builtin_amdgcn_readfirstlane((desc->blk_scale_va != 0ull && desc->blk_k >= HIX2_HI2V6_TILE_W) ? 1u : 0u) != 0u);
+    const int tiles_per_blk = has_blk_scale ? static_cast<int>(__builtin_amdgcn_readfirstlane(desc->blk_k / HIX2_HI2V6_TILE_W)) : 0;
+    const int n_blk_k = (has_blk_scale && tiles_per_blk > 0) ? ((n_kt + tiles_per_blk - 1) / tiles_per_blk) : 0;
+
+    G_CPTR(uint32_t) codes = reinterpret_cast<G_CPTR(uint32_t)>(desc->codes_va);
+    G_CPTR(uint32_t) tile_off = IS_PLAIN8_SOA ? nullptr : reinterpret_cast<G_CPTR(uint32_t)>(desc->tile_off_va);
+    G_CPTR(uint8_t) tile_cid = IS_PLAIN8_SOA ? nullptr : reinterpret_cast<G_CPTR(uint8_t)>(desc->tile_cid_va);
 
     G_CPTR(float) x_sc = reinterpret_cast<G_CPTR(float)>(args.x_sc_va);
     if (tid < 64) {
@@ -894,35 +998,18 @@ __device__ __forceinline__ void v6_gemm_a8_bm64_bn128_impl(Hix2V5GemmA8Args args
     }
     v6_lds_barrier();
 
-    const bool split_n = (__builtin_amdgcn_readfirstlane(ci_count) <= 32);
-    const int m_wave = split_n ? (wave & 3) : wave;
-    const int n_half = split_n ? (wave >> 2) : 0;
-    const bool w_act_a = (wave * 8) < ci_count;
-    const bool w_act = (m_wave * 8) < ci_count;
-    const int rt_w = rt_base + wave;
-    const bool w_live = (rt_w < n_rt);
+    const bool split_n = (hix2_readfirst_u32(static_cast<uint32_t>(ci_count)) <= 32u);
+    const int m_wave = static_cast<int>(hix2_readfirst_u32(static_cast<uint32_t>(split_n ? (wave & 3) : wave)));
+    const int n_half = static_cast<int>(hix2_readfirst_u32(static_cast<uint32_t>(split_n ? (wave >> 2) : 0)));
+    const bool w_act_a = (hix2_readfirst_u32(static_cast<uint32_t>((wave * 8) < ci_count ? 1u : 0u)) != 0u);
+    const bool w_act = (hix2_readfirst_u32(static_cast<uint32_t>((m_wave * 8) < ci_count ? 1u : 0u)) != 0u);
+    const int rt_w = static_cast<int>(hix2_readfirst_u32(static_cast<uint32_t>(rt_base + wave)));
+    const bool w_live = (hix2_readfirst_u32(static_cast<uint32_t>(rt_w < n_rt ? 1u : 0u)) != 0u);
 
-    const uint32_t arow = static_cast<uint32_t>(tid) >> 2;
-    const uint32_t aseg = static_cast<uint32_t>(tid) & 3u;
-    const uint32_t ax = arow ^ (aseg << 3);
-    const uint32_t ak = aseg * 8u;
-    const int32_t atk = sh_xrow[arow];
-    const bool aok = w_act_a && (atk >= 0);
-
-    const int total_rows = static_cast<int>(__builtin_amdgcn_readfirstlane(desc->r_total));
-    if constexpr (IS_PLAIN8_SOA) {
-        if ((desc->flags & HIX2_HI2V6_FLAG_SOA) == 0u || desc->uniform_cid != 23) return;
-    } else {
-        if ((desc->flags & HIX2_HI2V6_FLAG_SOA) != 0u) return;
-    }
-    const bool has_cb3 = ((desc->flags & HIX2_HI2V6_FLAG_HAS_CB3) != 0u);
-    const bool has_blk_scale = (__builtin_amdgcn_readfirstlane((desc->blk_scale_va != 0ull && desc->blk_k >= HIX2_HI2V6_TILE_W) ? 1u : 0u) != 0u);
-    const int tiles_per_blk = has_blk_scale ? static_cast<int>(__builtin_amdgcn_readfirstlane(desc->blk_k / HIX2_HI2V6_TILE_W)) : 0;
-    const int n_blk_k = (has_blk_scale && tiles_per_blk > 0) ? ((n_kt + tiles_per_blk - 1) / tiles_per_blk) : 0;
-
-    G_CPTR(uint32_t) codes = reinterpret_cast<G_CPTR(uint32_t)>(desc->codes_va);
-    G_CPTR(uint32_t) tile_off = IS_PLAIN8_SOA ? nullptr : reinterpret_cast<G_CPTR(uint32_t)>(desc->tile_off_va);
-    G_CPTR(uint8_t) tile_cid = IS_PLAIN8_SOA ? nullptr : reinterpret_cast<G_CPTR(uint8_t)>(desc->tile_cid_va);
+    const int32_t atk = sh_xrow[static_cast<uint32_t>(wave * 8) + (lane >> 2)];
+    G_CPTR(int8_t) a_row_ptr = (w_act_a && (atk >= 0))
+        ? (reinterpret_cast<G_CPTR(int8_t)>(args.x_i8_va) + static_cast<int64_t>(atk) * k)
+        : nullptr;
 
     union {
         int32_t i[4][8];
@@ -934,20 +1021,28 @@ __device__ __forceinline__ void v6_gemm_a8_bm64_bn128_impl(Hix2V5GemmA8Args args
         for (int ni = 0; ni < 8; ++ni) out.i[mi][ni] = 0;
     }
 
-    auto load_a_chunk = [&](int kt_base) __attribute__((always_inline)) {
-        if (w_act_a) {
-            uint4 av0 = make_uint4(0u, 0u, 0u, 0u);
-            uint4 av1 = make_uint4(0u, 0u, 0u, 0u);
-            if (aok) {
-                G_CPTR(int8_t) a_row_ptr = reinterpret_cast<G_CPTR(int8_t)>(args.x_i8_va) + static_cast<int64_t>(atk) * k;
-                const int kt_a0 = kt_base + static_cast<int>(aseg * 2u);
-                if (kt_a0 < n_kt) {
-                    av0 = *reinterpret_cast<G_CPTR(uint4)>(a_row_ptr + static_cast<int64_t>(kt_a0) * 16);
-                }
-                if (kt_a0 + 1 < n_kt) {
-                    av1 = *reinterpret_cast<G_CPTR(uint4)>(a_row_ptr + static_cast<int64_t>(kt_a0 + 1) * 16);
-                }
+    auto load_a_regs = [&](int kt_base, int n_tiles_load, uint4& av0, uint4& av1) __attribute__((always_inline)) {
+        av0 = make_uint4(0u, 0u, 0u, 0u);
+        av1 = make_uint4(0u, 0u, 0u, 0u);
+        if (a_row_ptr != nullptr) {
+            uint32_t ln = lane;
+            asm volatile("" : "+v"(ln));
+            const int kt_a0 = kt_base + static_cast<int>((ln & 3u) * 2u);
+            if (n_tiles_load == 8 || kt_a0 < n_kt) {
+                av0 = *reinterpret_cast<G_CPTR(uint4)>(a_row_ptr + static_cast<int64_t>(kt_a0) * 16);
             }
+            if (n_tiles_load == 8 || kt_a0 + 1 < n_kt) {
+                av1 = *reinterpret_cast<G_CPTR(uint4)>(a_row_ptr + static_cast<int64_t>(kt_a0 + 1) * 16);
+            }
+        }
+    };
+    auto store_a_regs = [&](uint4 av0, uint4 av1) __attribute__((always_inline)) {
+        if (w_act_a) {
+            uint32_t ln = lane;
+            asm volatile("" : "+v"(ln));
+            const uint32_t aseg = ln & 3u;
+            const uint32_t ax = (static_cast<uint32_t>(wave * 8) + (ln >> 2)) ^ (aseg << 3);
+            const uint32_t ak = aseg * 8u;
             s_a[ak + 0u][ax] = av0.x;
             s_a[ak + 1u][ax] = av0.y;
             s_a[ak + 2u][ax] = av0.z;
@@ -969,203 +1064,216 @@ __device__ __forceinline__ void v6_gemm_a8_bm64_bn128_impl(Hix2V5GemmA8Args args
         }
     };
 
-    if constexpr (IS_PLAIN8_SOA) {
-        struct BsTagT { char x[2]; };
-        struct BsTagF { char x[1]; };
-        auto run_plain8 = [&](auto has_bs_tag) __attribute__((always_inline)) {
-            constexpr bool kHasBs = sizeof(decltype(has_bs_tag)) == 2;
-            const bool vec4_ok = ((reinterpret_cast<uintptr_t>(codes) & 15ull) == 0ull) && ((n_kt & 3) == 0);
-            const uint32_t lane_k = lane & 1u;
-            const uint32_t lane_w = lane >> 1;
-            G_CPTR(uint32_t) rt_code_base = codes + static_cast<size_t>(rt_w) * 64ull * static_cast<size_t>(n_kt);
-            const uint32_t n_kt_u = static_cast<uint32_t>(n_kt);
-            const int row_base = wave * 16 + static_cast<int>(lane_w >> 2);
-            const int kw_base = static_cast<int>(lane_k * 16u + (lane_w & 3u));
-            const int swz_w = static_cast<int>(lane_k * 4u);
-            G_CPTR(uint16_t) blk_scale = kHasBs ? reinterpret_cast<G_CPTR(uint16_t)>(desc->blk_scale_va) : nullptr;
-
-            #pragma nounroll
-            for (int kt_base = 0; kt_base < n_kt; kt_base += 8) {
-                if (kt_base > 0) v6_lds_barrier();
-                load_a_chunk(kt_base);
-
-                const int rem_kt = n_kt - kt_base;
-                const int n_tiles_load = (rem_kt < 8) ? rem_kt : 8;
-                if (w_live) {
-                    const uint32_t lane_off = lane_w * n_kt_u + static_cast<uint32_t>(kt_base) + lane_k * 4u;
-                    const uint32_t iter_stride = 16u * n_kt_u;
-                    auto load_part = [&](int iter) __attribute__((always_inline)) -> uint4 {
-                        G_CPTR(uint32_t) ptr = rt_code_base + lane_off + static_cast<uint32_t>(iter) * iter_stride;
-                        if (n_tiles_load == 8 && vec4_ok) {
-                            return *reinterpret_cast<G_CPTR(uint4)>(ptr);
-                        }
-                        const int k0 = static_cast<int>(lane_k * 4u);
-                        if (k0 + 3 < n_tiles_load && vec4_ok) {
-                            return *reinterpret_cast<G_CPTR(uint4)>(ptr);
-                        }
-                        return make_uint4(
-                            (k0 + 0 < n_tiles_load) ? ptr[0] : 0u,
-                            (k0 + 1 < n_tiles_load) ? ptr[1] : 0u,
-                            (k0 + 2 < n_tiles_load) ? ptr[2] : 0u,
-                            (k0 + 3 < n_tiles_load) ? ptr[3] : 0u);
-                    };
-                    auto store_u4 = [&](int iter, uint4 v) __attribute__((always_inline)) {
-                        const int col = (row_base + iter * 4) ^ swz_w;
-                        lds_w[kw_base + 0][col] = v.x;
-                        lds_w[kw_base + 4][col] = v.y;
-                        lds_w[kw_base + 8][col] = v.z;
-                        lds_w[kw_base + 12][col] = v.w;
-                    };
-                    const uint4 v0 = load_part(0);
-                    const uint4 v1 = load_part(1);
-                    store_u4(0, v0);
-                    store_u4(1, v1);
-                    const uint4 v2 = load_part(2);
-                    const uint4 v3 = load_part(3);
-                    store_u4(2, v2);
-                    store_u4(3, v3);
-                } else {
-                    zero_lds_w_tail(n_tiles_load);
-                }
-
-                v6_lds_barrier();
-
-                if (w_act) {
-                    const int k_words = n_tiles_load * 4;
-                    const uint32_t m_base = static_cast<uint32_t>(m_wave) * 8u + tr * 4u;
-                    const uint32_t c0 = tc * 4u + (split_n ? static_cast<uint32_t>(n_half) * 64u : 0u);
-                    const uint32_t c1 = c0 + 64u;
-                    if constexpr (!kHasBs) {
-                        auto sdot4_4x4 = [&](int col_off, uint4 bv, uint4 a_vec) __attribute__((always_inline)) {
-                            #pragma unroll
-                            for (int mi = 0; mi < 4; ++mi) {
-                                const uint32_t av_m = (mi == 0) ? a_vec.x : ((mi == 1) ? a_vec.y : ((mi == 2) ? a_vec.z : a_vec.w));
-                                out.i[mi][col_off + 0] = hix2_v6_sdot4(bv.x, av_m, out.i[mi][col_off + 0]);
-                                out.i[mi][col_off + 1] = hix2_v6_sdot4(bv.y, av_m, out.i[mi][col_off + 1]);
-                                out.i[mi][col_off + 2] = hix2_v6_sdot4(bv.z, av_m, out.i[mi][col_off + 2]);
-                                out.i[mi][col_off + 3] = hix2_v6_sdot4(bv.w, av_m, out.i[mi][col_off + 3]);
-                            }
-                        };
-                        if (k_words > 0) {
-                            if (!split_n) {
-                                uint4 av = *reinterpret_cast<const uint4*>(&s_a[0][m_base]);
-                                uint4 b0 = *reinterpret_cast<const uint4*>(&lds_w[0][c0]);
-                                #pragma nounroll
-                                for (int kp = 0; kp < k_words; ++kp) {
-                                    const uint32_t swz = (static_cast<uint32_t>(kp) & 16u) >> 2u;
-                                    const uint4 b1 = *reinterpret_cast<const uint4*>(&lds_w[kp][c1 ^ swz]);
-                                    sdot4_4x4(0, b0, av);
-                                    uint4 av_next = av;
-                                    uint4 b0_next = b0;
-                                    if (kp + 1 < k_words) {
-                                        const uint32_t kp_n = static_cast<uint32_t>(kp + 1);
-                                        const uint32_t xora_n = kp_n & 24u;
-                                        const uint32_t swz_n = (kp_n & 16u) >> 2u;
-                                        av_next = *reinterpret_cast<const uint4*>(&s_a[kp + 1][m_base ^ xora_n]);
-                                        b0_next = *reinterpret_cast<const uint4*>(&lds_w[kp + 1][c0 ^ swz_n]);
-                                    }
-                                    sdot4_4x4(4, b1, av);
-                                    av = av_next;
-                                    b0 = b0_next;
-                                }
-                            } else {
-                                uint4 av = *reinterpret_cast<const uint4*>(&s_a[0][m_base]);
-                                uint4 b0 = *reinterpret_cast<const uint4*>(&lds_w[0][c0]);
-                                #pragma nounroll
-                                for (int kp = 0; kp < k_words; ++kp) {
-                                    uint4 av_next = av;
-                                    uint4 b0_next = b0;
-                                    if (kp + 1 < k_words) {
-                                        const uint32_t kp_n = static_cast<uint32_t>(kp + 1);
-                                        const uint32_t xora_n = kp_n & 24u;
-                                        const uint32_t swz_n = (kp_n & 16u) >> 2u;
-                                        av_next = *reinterpret_cast<const uint4*>(&s_a[kp + 1][m_base ^ xora_n]);
-                                        b0_next = *reinterpret_cast<const uint4*>(&lds_w[kp + 1][c0 ^ swz_n]);
-                                    }
-                                    sdot4_4x4(0, b0, av);
-                                    av = av_next;
-                                    b0 = b0_next;
-                                }
-                            }
-                        }
-                    } else {
-                        const int blk_idx = hix2_v6_div_blk(kt_base, tiles_per_blk);
-                        auto run_half_col = [&](uint32_t col, int out_off) __attribute__((always_inline)) {
-                            int32_t acc_h[4][4];
-                            #pragma unroll
-                            for (int mi = 0; mi < 4; ++mi) {
-                                #pragma unroll
-                                for (int ni = 0; ni < 4; ++ni) acc_h[mi][ni] = 0;
-                            }
-                            if (k_words > 0) {
-                                uint4 av = *reinterpret_cast<const uint4*>(&s_a[0][m_base]);
-                                uint4 bv = *reinterpret_cast<const uint4*>(&lds_w[0][col]);
-                                #pragma nounroll
-                                for (int kp = 0; kp < k_words; ++kp) {
-                                    uint4 av_next = av;
-                                    uint4 bv_next = bv;
-                                    if (kp + 1 < k_words) {
-                                        const uint32_t kp_n = static_cast<uint32_t>(kp + 1);
-                                        const uint32_t xora_n = kp_n & 24u;
-                                        const uint32_t swz_n = (kp_n & 16u) >> 2u;
-                                        av_next = *reinterpret_cast<const uint4*>(&s_a[kp + 1][m_base ^ xora_n]);
-                                        bv_next = *reinterpret_cast<const uint4*>(&lds_w[kp + 1][col ^ swz_n]);
-                                    }
-                                    #pragma unroll
-                                    for (int mi = 0; mi < 4; ++mi) {
-                                        const uint32_t av_m = (mi == 0) ? av.x : ((mi == 1) ? av.y : ((mi == 2) ? av.z : av.w));
-                                        acc_h[mi][0] = hix2_v6_sdot4(bv.x, av_m, acc_h[mi][0]);
-                                        acc_h[mi][1] = hix2_v6_sdot4(bv.y, av_m, acc_h[mi][1]);
-                                        acc_h[mi][2] = hix2_v6_sdot4(bv.z, av_m, acc_h[mi][2]);
-                                        acc_h[mi][3] = hix2_v6_sdot4(bv.w, av_m, acc_h[mi][3]);
-                                    }
-                                    av = av_next;
-                                    bv = bv_next;
-                                }
-                            }
-                            const int row_base_c = rt_base * 16 + static_cast<int>(col);
-                            #pragma unroll
-                            for (int j = 0; j < 4; ++j) {
-                                const float bs = (row_base_c + j < total_rows)
-                                    ? hix2_h_bits2f(blk_scale[static_cast<size_t>(row_base_c + j) * n_blk_k + blk_idx])
-                                    : 0.0f;
-                                #pragma unroll
-                                for (int mi = 0; mi < 4; ++mi) {
-                                    out.f[mi][out_off + j] += static_cast<float>(acc_h[mi][j]) * bs;
-                                }
-                            }
-                        };
-                        run_half_col(c0, 0);
-                        if (!split_n) run_half_col(c1, 4);
-                    }
-                }
+    // Unified Wave32 kp+=1 sdot4 kernel: processes c0 and c1 together when !split_n
+    // so s_a is read once per kp and b0/b1 LDS reads overlap behind 16-way sdot4 chains.
+    auto run_sdot_chunk = [&](auto use_swz_tag, int k_words, int32_t (&acc)[4][8]) __attribute__((always_inline)) {
+        constexpr bool kSwzW = sizeof(decltype(use_swz_tag)) == 2;
+        if (k_words <= 0) return;
+        uint32_t ln = lane;
+        asm volatile("" : "+v"(ln));
+        const uint32_t m_base = static_cast<uint32_t>(m_wave) * 8u + (ln >> 4) * 4u;
+        const uint32_t c0 = (ln & 15u) * 4u + (split_n ? static_cast<uint32_t>(n_half) * 64u : 0u);
+        const uint32_t c1 = c0 + 64u;
+        auto sdot4_4x4 = [&](int col_off, uint4 bv, uint4 a_vec) __attribute__((always_inline)) {
+            #pragma unroll
+            for (int mi = 0; mi < 4; ++mi) {
+                const uint32_t av_m = (mi == 0) ? a_vec.x : ((mi == 1) ? a_vec.y : ((mi == 2) ? a_vec.z : a_vec.w));
+                acc[mi][col_off + 0] = hix2_v6_sdot4(bv.x, av_m, acc[mi][col_off + 0]);
+                acc[mi][col_off + 1] = hix2_v6_sdot4(bv.y, av_m, acc[mi][col_off + 1]);
+                acc[mi][col_off + 2] = hix2_v6_sdot4(bv.z, av_m, acc[mi][col_off + 2]);
+                acc[mi][col_off + 3] = hix2_v6_sdot4(bv.w, av_m, acc[mi][col_off + 3]);
             }
         };
-        if (has_blk_scale) {
-            run_plain8(BsTagT{});
+        uint4 av = *reinterpret_cast<const uint4*>(&s_a[0][m_base]);
+        uint4 b0 = *reinterpret_cast<const uint4*>(&lds_w[0][c0]);
+        if (!split_n) {
+            #pragma nounroll
+            for (int kp = 0; kp < k_words; ++kp) {
+                const uint32_t swz = kSwzW ? ((static_cast<uint32_t>(kp) & 16u) >> 2u) : 0u;
+                const uint4 b1 = *reinterpret_cast<const uint4*>(&lds_w[kp][c1 ^ swz]);
+                sdot4_4x4(0, b0, av);
+                uint4 av_next = av;
+                uint4 b0_next = b0;
+                if (kp + 1 < k_words) {
+                    const uint32_t kp_n = static_cast<uint32_t>(kp + 1);
+                    const uint32_t xora_n = kp_n & 24u;
+                    const uint32_t swz_n = kSwzW ? ((kp_n & 16u) >> 2u) : 0u;
+                    av_next = *reinterpret_cast<const uint4*>(&s_a[kp + 1][m_base ^ xora_n]);
+                    b0_next = *reinterpret_cast<const uint4*>(&lds_w[kp + 1][c0 ^ swz_n]);
+                }
+                sdot4_4x4(4, b1, av);
+                av = av_next;
+                b0 = b0_next;
+            }
         } else {
-            run_plain8(BsTagF{});
+            #pragma nounroll
+            for (int kp = 0; kp < k_words; ++kp) {
+                uint4 av_next = av;
+                uint4 b0_next = b0;
+                if (kp + 1 < k_words) {
+                    const uint32_t kp_n = static_cast<uint32_t>(kp + 1);
+                    const uint32_t xora_n = kp_n & 24u;
+                    const uint32_t swz_n = kSwzW ? ((kp_n & 16u) >> 2u) : 0u;
+                    av_next = *reinterpret_cast<const uint4*>(&s_a[kp + 1][m_base ^ xora_n]);
+                    b0_next = *reinterpret_cast<const uint4*>(&lds_w[kp + 1][c0 ^ swz_n]);
+                }
+                sdot4_4x4(0, b0, av);
+                av = av_next;
+                b0 = b0_next;
+            }
         }
-    } else {
+    };
+
+    struct SwzTagT { char x[2]; };
+    struct SwzTagF { char x[1]; };
+    G_CPTR(uint16_t) blk_scale = has_blk_scale ? reinterpret_cast<G_CPTR(uint16_t)>(desc->blk_scale_va) : nullptr;
+    auto flush_blk_scale = [&](int kt_base, int32_t (&acc)[4][8]) __attribute__((always_inline)) {
+        const int blk_idx = hix2_v6_div_blk(kt_base, tiles_per_blk);
+        uint32_t ln_bs = lane;
+        asm volatile("" : "+v"(ln_bs));
+        const uint32_t c0 = (ln_bs & 15u) * 4u + (split_n ? static_cast<uint32_t>(n_half) * 64u : 0u);
+        const int row_a_c = rt_base * 16 + static_cast<int>(c0);
+        const size_t n_bk = static_cast<size_t>(n_blk_k);
+        G_CPTR(uint16_t) bs_a = blk_scale + static_cast<size_t>(row_a_c) * n_bk + blk_idx;
+        uint16_t bs_bits[8] = {0u, 0u, 0u, 0u, 0u, 0u, 0u, 0u};
+        #pragma unroll
+        for (int j = 0; j < 4; ++j) {
+            if (row_a_c + j < total_rows) bs_bits[j] = bs_a[static_cast<size_t>(j) * n_bk];
+        }
+        if (!split_n) {
+            const int row_b_c = row_a_c + 64;
+            G_CPTR(uint16_t) bs_b = bs_a + 64ull * n_bk;
+            #pragma unroll
+            for (int j = 0; j < 4; ++j) {
+                if (row_b_c + j < total_rows) bs_bits[4 + j] = bs_b[static_cast<size_t>(j) * n_bk];
+            }
+        }
+        #pragma unroll
+        for (int j = 0; j < 4; ++j) {
+            const float bs = (row_a_c + j < total_rows) ? hix2_h_bits2f(bs_bits[j]) : 0.0f;
+            #pragma unroll
+            for (int mi = 0; mi < 4; ++mi) {
+                out.f[mi][j] += static_cast<float>(acc[mi][j]) * bs;
+            }
+        }
+        if (!split_n) {
+            const int row_b_c = row_a_c + 64;
+            #pragma unroll
+            for (int j = 0; j < 4; ++j) {
+                const float bs = (row_b_c + j < total_rows) ? hix2_h_bits2f(bs_bits[4 + j]) : 0.0f;
+                #pragma unroll
+                for (int mi = 0; mi < 4; ++mi) {
+                    out.f[mi][4 + j] += static_cast<float>(acc[mi][4 + j]) * bs;
+                }
+            }
+        }
+    };
+
+    if constexpr (IS_PLAIN8_SOA) {
+        const bool vec4_ok = ((reinterpret_cast<uintptr_t>(codes) & 15ull) == 0ull) && ((n_kt & 3) == 0);
+        G_CPTR(uint32_t) rt_code_base = codes + static_cast<size_t>(rt_w) * 64ull * static_cast<size_t>(n_kt);
+        const uint32_t n_kt_u = static_cast<uint32_t>(n_kt);
+
+        auto load_plain8_regs = [&](int kt_base, int n_tiles_load, uint4& v0, uint4& v1, uint4& v2, uint4& v3) __attribute__((always_inline)) {
+            if (w_live) {
+                uint32_t ln = lane;
+                asm volatile("" : "+v"(ln));
+                const uint32_t lane_k = ln & 1u;
+                const uint32_t lane_w = ln >> 1;
+                const uint32_t lane_off = lane_w * n_kt_u + lane_k * 4u + static_cast<uint32_t>(kt_base);
+                const uint32_t iter_stride = 16u * n_kt_u;
+                const bool fast_vec4 = (n_tiles_load == 8) && vec4_ok;
+                const int k0 = static_cast<int>(lane_k * 4u);
+                auto load_part = [&](int iter) __attribute__((always_inline)) -> uint4 {
+                    G_CPTR(uint32_t) ptr = rt_code_base + lane_off + static_cast<uint32_t>(iter) * iter_stride;
+                    if (fast_vec4 || (k0 + 3 < n_tiles_load && vec4_ok)) {
+                        return *reinterpret_cast<G_CPTR(uint4)>(ptr);
+                    }
+                    return make_uint4(
+                        (k0 + 0 < n_tiles_load) ? ptr[0] : 0u,
+                        (k0 + 1 < n_tiles_load) ? ptr[1] : 0u,
+                        (k0 + 2 < n_tiles_load) ? ptr[2] : 0u,
+                        (k0 + 3 < n_tiles_load) ? ptr[3] : 0u);
+                };
+                v0 = load_part(0);
+                v1 = load_part(1);
+                v2 = load_part(2);
+                v3 = load_part(3);
+            }
+        };
+        auto store_plain8_regs = [&](int n_tiles_load, uint4 v0, uint4 v1, uint4 v2, uint4 v3) __attribute__((always_inline)) {
+            if (w_live) {
+                uint32_t ln = lane;
+                asm volatile("" : "+v"(ln));
+                const uint32_t lane_k = ln & 1u;
+                const uint32_t lane_w = ln >> 1;
+                const int row_base = wave * 16 + static_cast<int>(lane_w >> 2);
+                const int kw_base = static_cast<int>(lane_k * 16u + (lane_w & 3u));
+                const int swz_w = static_cast<int>(lane_k * 4u);
+                auto store_u4 = [&](int iter, uint4 v) __attribute__((always_inline)) {
+                    const int col = (row_base + iter * 4) ^ swz_w;
+                    lds_w[kw_base + 0][col] = v.x;
+                    lds_w[kw_base + 4][col] = v.y;
+                    lds_w[kw_base + 8][col] = v.z;
+                    lds_w[kw_base + 12][col] = v.w;
+                };
+                store_u4(0, v0);
+                store_u4(1, v1);
+                store_u4(2, v2);
+                store_u4(3, v3);
+            } else {
+                zero_lds_w_tail(n_tiles_load);
+            }
+        };
+
+        uint4 p_av0 = make_uint4(0u, 0u, 0u, 0u), p_av1 = make_uint4(0u, 0u, 0u, 0u);
+        uint4 p_v0 = make_uint4(0u, 0u, 0u, 0u), p_v1 = make_uint4(0u, 0u, 0u, 0u);
+        uint4 p_v2 = make_uint4(0u, 0u, 0u, 0u), p_v3 = make_uint4(0u, 0u, 0u, 0u);
         #pragma nounroll
         for (int kt_base = 0; kt_base < n_kt; kt_base += 8) {
-            if (kt_base > 0) v6_lds_barrier();
-            load_a_chunk(kt_base);
-
             const int rem_kt = n_kt - kt_base;
             const int n_tiles_load = (rem_kt < 8) ? rem_kt : 8;
-            if (w_live) {
-                uint32_t toff_lane = 0u;
-                uint32_t tcid_lane = 0u;
-                if (static_cast<int>(lane) < n_tiles_load) {
-                    const int tid_tile = rt_w * n_kt + kt_base + static_cast<int>(lane);
-                    toff_lane = tile_off[tid_tile];
-                    tcid_lane = static_cast<uint32_t>(tile_cid[tid_tile]);
+            if (kt_base == 0) {
+                load_a_regs(0, n_tiles_load, p_av0, p_av1);
+                load_plain8_regs(0, n_tiles_load, p_v0, p_v1, p_v2, p_v3);
+            } else {
+                v6_lds_barrier();
+            }
+            store_a_regs(p_av0, p_av1);
+            store_plain8_regs(n_tiles_load, p_v0, p_v1, p_v2, p_v3);
+            v6_lds_barrier();
+
+            const int next_kt = kt_base + 8;
+            if (next_kt < n_kt) {
+                const int next_rem = n_kt - next_kt;
+                const int next_n_tiles = (next_rem < 8) ? next_rem : 8;
+                load_a_regs(next_kt, next_n_tiles, p_av0, p_av1);
+                load_plain8_regs(next_kt, next_n_tiles, p_v0, p_v1, p_v2, p_v3);
+            }
+
+            if (w_act) {
+                const int k_words = n_tiles_load * 4;
+                if (has_blk_scale) {
+                    int32_t acc[4][8];
+                    #pragma unroll
+                    for (int mi = 0; mi < 4; ++mi) {
+                        #pragma unroll
+                        for (int ni = 0; ni < 8; ++ni) acc[mi][ni] = 0;
+                    }
+                    run_sdot_chunk(SwzTagT{}, k_words, acc);
+                    flush_blk_scale(kt_base, acc);
+                } else {
+                    run_sdot_chunk(SwzTagT{}, k_words, out.i);
                 }
+            }
+        }
+    } else {
+        auto decode_w_chunk = [&](int n_tiles_load, uint32_t toff_lane, uint32_t tcid_lane) __attribute__((always_inline)) {
+            if (w_live) {
                 #pragma nounroll
                 for (int kb = 0; kb < n_tiles_load; kb += 4) {
                     const int b_cnt = (n_tiles_load - kb < 4) ? (n_tiles_load - kb) : 4;
-                    v6_coop_decode_batch4(
+                    v6_coop_decode_batch4<true>(
                         desc, codes, has_cb3, lane, toff_lane, tcid_lane, kb, b_cnt,
                         [&](int t, uint32_t q0, uint32_t q1) __attribute__((always_inline)) {
                             const int kt_loc = kb + t;
@@ -1178,75 +1286,61 @@ __device__ __forceinline__ void v6_gemm_a8_bm64_bn128_impl(Hix2V5GemmA8Args args
             } else {
                 zero_lds_w_tail(n_tiles_load);
             }
+        };
 
+        uint4 p_av0 = make_uint4(0u, 0u, 0u, 0u), p_av1 = make_uint4(0u, 0u, 0u, 0u);
+        uint32_t p_toff = 0u, p_tcid = 0u;
+        #pragma nounroll
+        for (int kt_base = 0; kt_base < n_kt; kt_base += 8) {
+            const int rem_kt = n_kt - kt_base;
+            const int n_tiles_load = (rem_kt < 8) ? rem_kt : 8;
+            if (kt_base == 0) {
+                load_a_regs(0, n_tiles_load, p_av0, p_av1);
+                if (w_live && static_cast<int>(lane) < n_tiles_load) {
+                    const int tid_tile = rt_w * n_kt + static_cast<int>(lane);
+                    p_toff = tile_off[tid_tile];
+                    p_tcid = static_cast<uint32_t>(tile_cid[tid_tile]);
+                }
+            } else {
+                v6_lds_barrier();
+            }
+            store_a_regs(p_av0, p_av1);
+            decode_w_chunk(n_tiles_load, p_toff, p_tcid);
             v6_lds_barrier();
+
+            const int next_kt = kt_base + 8;
+            if (next_kt < n_kt) {
+                const int next_rem = n_kt - next_kt;
+                const int next_n_tiles = (next_rem < 8) ? next_rem : 8;
+                load_a_regs(next_kt, next_n_tiles, p_av0, p_av1);
+                if (w_live && static_cast<int>(lane) < next_n_tiles) {
+                    const int tid_tile = rt_w * n_kt + next_kt + static_cast<int>(lane);
+                    p_toff = tile_off[tid_tile];
+                    p_tcid = static_cast<uint32_t>(tile_cid[tid_tile]);
+                }
+            }
 
             if (w_act) {
                 const int k_words = n_tiles_load * 4;
-                const uint32_t m_base = static_cast<uint32_t>(m_wave) * 8u + tr * 4u;
-                const uint32_t c0 = tc * 4u + (split_n ? static_cast<uint32_t>(n_half) * 64u : 0u);
-                const uint32_t c1 = c0 + 64u;
-                G_CPTR(uint16_t) blk_scale = has_blk_scale ? reinterpret_cast<G_CPTR(uint16_t)>(desc->blk_scale_va) : nullptr;
-                const int blk_idx = has_blk_scale ? hix2_v6_div_blk(kt_base, tiles_per_blk) : 0;
-
-                auto run_half_col = [&](uint32_t col, int out_off) __attribute__((always_inline)) {
-                    int32_t acc_h[4][4];
+                if (has_blk_scale) {
+                    int32_t acc[4][8];
                     #pragma unroll
                     for (int mi = 0; mi < 4; ++mi) {
                         #pragma unroll
-                        for (int ni = 0; ni < 4; ++ni) acc_h[mi][ni] = 0;
+                        for (int ni = 0; ni < 8; ++ni) acc[mi][ni] = 0;
                     }
-                    if (k_words > 0) {
-                        uint4 av = *reinterpret_cast<const uint4*>(&s_a[0][m_base]);
-                        uint4 bv = *reinterpret_cast<const uint4*>(&lds_w[0][col]);
-                        #pragma nounroll
-                        for (int kp = 0; kp < k_words; ++kp) {
-                            uint4 av_next = av;
-                            uint4 bv_next = bv;
-                            if (kp + 1 < k_words) {
-                                const uint32_t xora_n = static_cast<uint32_t>(kp + 1) & 24u;
-                                av_next = *reinterpret_cast<const uint4*>(&s_a[kp + 1][m_base ^ xora_n]);
-                                bv_next = *reinterpret_cast<const uint4*>(&lds_w[kp + 1][col]);
-                            }
-                            #pragma unroll
-                            for (int mi = 0; mi < 4; ++mi) {
-                                const uint32_t av_m = (mi == 0) ? av.x : ((mi == 1) ? av.y : ((mi == 2) ? av.z : av.w));
-                                acc_h[mi][0] = hix2_v6_sdot4(bv.x, av_m, acc_h[mi][0]);
-                                acc_h[mi][1] = hix2_v6_sdot4(bv.y, av_m, acc_h[mi][1]);
-                                acc_h[mi][2] = hix2_v6_sdot4(bv.z, av_m, acc_h[mi][2]);
-                                acc_h[mi][3] = hix2_v6_sdot4(bv.w, av_m, acc_h[mi][3]);
-                            }
-                            av = av_next;
-                            bv = bv_next;
-                        }
-                    }
-                    if (has_blk_scale) {
-                        const int row_base_c = rt_base * 16 + static_cast<int>(col);
-                        #pragma unroll
-                        for (int j = 0; j < 4; ++j) {
-                            const float bs = (row_base_c + j < total_rows)
-                                ? hix2_h_bits2f(blk_scale[static_cast<size_t>(row_base_c + j) * n_blk_k + blk_idx])
-                                : 0.0f;
-                            #pragma unroll
-                            for (int mi = 0; mi < 4; ++mi) {
-                                out.f[mi][out_off + j] += static_cast<float>(acc_h[mi][j]) * bs;
-                            }
-                        }
-                    } else {
-                        #pragma unroll
-                        for (int mi = 0; mi < 4; ++mi) {
-                            #pragma unroll
-                            for (int j = 0; j < 4; ++j) out.i[mi][out_off + j] += acc_h[mi][j];
-                        }
-                    }
-                };
-                run_half_col(c0, 0);
-                if (!split_n) run_half_col(c1, 4);
+                    run_sdot_chunk(SwzTagF{}, k_words, acc);
+                    flush_blk_scale(kt_base, acc);
+                } else {
+                    run_sdot_chunk(SwzTagF{}, k_words, out.i);
+                }
             }
         }
     }
 
     if (!w_act) return;
+    const uint32_t tr = lane >> 4;
+    const uint32_t tc = lane & 15u;
     const int row_a = rt_base * 16 + static_cast<int>(tc * 4u) + (split_n ? (n_half * 64) : 0);
     if (row_a >= total_rows) return;
     const int row_b = row_a + 64;
@@ -1533,6 +1627,165 @@ struct V6MultiRowVal {
     float v0, v1, v2, v3, v4, v5, v6, v7;
 };
 
+template <int MAX_M>
+__device__ __forceinline__ void v6_gemv_a8_multi_reduce(
+    uint32_t lane,
+    uint32_t m_cnt,
+    const V6MultiDotAcc& acc,
+    V6MultiRowVal& mv) {
+    auto red_row = [&](int r, float s0, float s1, float s2, float s3,
+                       float s4, float s5, float s6, float s7) __attribute__((always_inline)) {
+        hix2_wave_sum4_f32(s0, s1, s2, s3);
+        if constexpr (MAX_M > 4) {
+            if (m_cnt > 4u) hix2_wave_sum4_f32(s4, s5, s6, s7);
+        }
+        if (lane == static_cast<uint32_t>(r)) {
+            mv.v0 = s0;
+            mv.v1 = s1;
+            mv.v2 = s2;
+            mv.v3 = s3;
+            if constexpr (MAX_M > 4) {
+                mv.v4 = s4;
+                mv.v5 = s5;
+                if constexpr (MAX_M > 6) {
+                    mv.v6 = s6;
+                    mv.v7 = s7;
+                }
+            }
+        }
+    };
+    red_row(0, acc.a0.x, acc.a1.x, acc.a2.x, acc.a3.x, acc.a4.x, acc.a5.x, acc.a6.x, acc.a7.x);
+    red_row(1, acc.a0.y, acc.a1.y, acc.a2.y, acc.a3.y, acc.a4.y, acc.a5.y, acc.a6.y, acc.a7.y);
+    red_row(2, acc.a0.z, acc.a1.z, acc.a2.z, acc.a3.z, acc.a4.z, acc.a5.z, acc.a6.z, acc.a7.z);
+    red_row(3, acc.a0.w, acc.a1.w, acc.a2.w, acc.a3.w, acc.a4.w, acc.a5.w, acc.a6.w, acc.a7.w);
+}
+
+template <int MAX_M, bool IS_GROUPED>
+__device__ __forceinline__ void v6_gemv_a8_multi_dot_soa23(
+    G_CPTR(Hix2Hi2V6Desc) desc,
+    uint32_t rt,
+    uint32_t wave,
+    uint32_t lane,
+    uint32_t m_cnt,
+    uint32_t m_base,
+    uint32_t xr_lo,
+    uint32_t xr_hi,
+    uint64_t x_i8_va,
+    V6MultiRowVal& mv) {
+    const uint32_t n_kt_u = hix2_readfirst_u32(desc->k_cols / HIX2_HI2V6_TILE_W);
+    G_CPTR(uint16_t) blk_scale = (desc->blk_scale_va != 0ull) ? reinterpret_cast<G_CPTR(uint16_t)>(desc->blk_scale_va) : nullptr;
+    const bool has_bs = (blk_scale != nullptr);
+    const bool single_blk = has_bs && (desc->blk_k == desc->k_cols);
+    const int tiles_per_blk = has_bs ? static_cast<int>(desc->blk_k / HIX2_HI2V6_TILE_W) : 0;
+    const uint32_t n_bk_u = has_bs ? hix2_readfirst_u32(n_kt_u / static_cast<uint32_t>(tiles_per_blk)) : 0u;
+    const uint32_t k_cols = desc->k_cols;
+    auto get_xrow = [&](uint32_t m) __attribute__((always_inline)) -> uint32_t {
+        if constexpr (IS_GROUPED) {
+            return (((m < 4u) ? xr_lo : xr_hi) >> ((m & 3u) * 8u)) & 0xFFu;
+        } else {
+            return m_base + m;
+        }
+    };
+    const uint32_t xr0_u = hix2_readfirst_u32(get_xrow(0u));
+    const int64_t xr0_i = static_cast<int64_t>(xr0_u);
+    G_CPTR(int8_t) x_i8_base = reinterpret_cast<G_CPTR(int8_t)>(x_i8_va) + static_cast<uint64_t>(xr0_u) * k_cols;
+
+    V6MultiDotAcc acc = {
+        make_float4(0.0f, 0.0f, 0.0f, 0.0f),
+        make_float4(0.0f, 0.0f, 0.0f, 0.0f),
+        make_float4(0.0f, 0.0f, 0.0f, 0.0f),
+        make_float4(0.0f, 0.0f, 0.0f, 0.0f),
+        make_float4(0.0f, 0.0f, 0.0f, 0.0f),
+        make_float4(0.0f, 0.0f, 0.0f, 0.0f),
+        make_float4(0.0f, 0.0f, 0.0f, 0.0f),
+        make_float4(0.0f, 0.0f, 0.0f, 0.0f),
+    };
+
+    G_CPTR(uint32_t) codes = reinterpret_cast<G_CPTR(uint32_t)>(desc->codes_va);
+    const uint32_t rt_u = hix2_readfirst_u32(rt);
+    const uint32_t q_u = hix2_readfirst_u32(wave);
+    const size_t row_base = static_cast<size_t>(rt_u) * 64ull + static_cast<size_t>(q_u) * 16ull;
+    G_CPTR(uint32_t) w_base = codes + row_base * static_cast<size_t>(n_kt_u);
+    G_CPTR(uint16_t) bs_row_base = (has_bs && !single_blk)
+        ? (blk_scale + (static_cast<size_t>(rt_u) * 16ull + static_cast<size_t>(q_u) * 4ull) * static_cast<size_t>(n_bk_u))
+        : nullptr;
+    const size_t n_kt_s = static_cast<size_t>(n_kt_u);
+    const size_t n_bk_s = static_cast<size_t>(n_bk_u);
+
+    #pragma nounroll
+    for (int kt = static_cast<int>(lane); kt < static_cast<int>(n_kt_u); kt += 32) {
+        uint32_t kt_v = static_cast<uint32_t>(kt);
+        asm volatile("" : "+v"(kt_v));
+        const int b = (bs_row_base != nullptr) ? hix2_v6_div_blk(static_cast<int>(kt_v), tiles_per_blk) : 0;
+        uint32_t h01 = 0u, h23 = 0u;
+        if (bs_row_base != nullptr) {
+            const uint32_t h0 = bs_row_base[0u * n_bk_s + b];
+            const uint32_t h1 = bs_row_base[1u * n_bk_s + b];
+            const uint32_t h2 = bs_row_base[2u * n_bk_s + b];
+            const uint32_t h3 = bs_row_base[3u * n_bk_s + b];
+            h01 = h0 | (h1 << 16);
+            h23 = h2 | (h3 << 16);
+        }
+
+        // Issue all 16 plain8 weight words (4 rows x 4 k-words) in one batch, then stream
+        // x_i8 once per token across all 4 rows.
+        G_CPTR(uint32_t) wp = w_base + kt_v;
+        const uint32_t q00 = wp[0u * n_kt_s], q01 = wp[1u * n_kt_s], q02 = wp[2u * n_kt_s], q03 = wp[3u * n_kt_s];
+        const uint32_t q10 = wp[4u * n_kt_s], q11 = wp[5u * n_kt_s], q12 = wp[6u * n_kt_s], q13 = wp[7u * n_kt_s];
+        const uint32_t q20 = wp[8u * n_kt_s], q21 = wp[9u * n_kt_s], q22 = wp[10u * n_kt_s], q23 = wp[11u * n_kt_s];
+        const uint32_t q30 = wp[12u * n_kt_s], q31 = wp[13u * n_kt_s], q32 = wp[14u * n_kt_s], q33 = wp[15u * n_kt_s];
+
+        const float bs0 = (bs_row_base != nullptr) ? hix2_h_bits2f(static_cast<uint16_t>(h01 & 0xFFFFu)) : 1.0f;
+        const float bs1 = (bs_row_base != nullptr) ? hix2_h_bits2f(static_cast<uint16_t>(h01 >> 16)) : 1.0f;
+        const float bs2 = (bs_row_base != nullptr) ? hix2_h_bits2f(static_cast<uint16_t>(h23 & 0xFFFFu)) : 1.0f;
+        const float bs3 = (bs_row_base != nullptr) ? hix2_h_bits2f(static_cast<uint16_t>(h23 >> 16)) : 1.0f;
+
+        const int64_t x0_off = static_cast<int64_t>(kt_v) * 16;
+        auto do_tok_all4 = [&](uint32_t m, float4& acc_m) __attribute__((always_inline)) {
+            const int64_t rel = (static_cast<int64_t>(get_xrow(m)) - xr0_i) * static_cast<int64_t>(k_cols) + x0_off;
+            const uint4 xv = *reinterpret_cast<G_CPTR(uint4)>(x_i8_base + rel);
+            int32_t d0 = hix2_v6_sdot4(q00, xv.x, 0);
+            d0 = hix2_v6_sdot4(q01, xv.y, d0);
+            d0 = hix2_v6_sdot4(q02, xv.z, d0);
+            d0 = hix2_v6_sdot4(q03, xv.w, d0);
+            acc_m.x += static_cast<float>(d0) * bs0;
+
+            int32_t d1 = hix2_v6_sdot4(q10, xv.x, 0);
+            d1 = hix2_v6_sdot4(q11, xv.y, d1);
+            d1 = hix2_v6_sdot4(q12, xv.z, d1);
+            d1 = hix2_v6_sdot4(q13, xv.w, d1);
+            acc_m.y += static_cast<float>(d1) * bs1;
+
+            int32_t d2 = hix2_v6_sdot4(q20, xv.x, 0);
+            d2 = hix2_v6_sdot4(q21, xv.y, d2);
+            d2 = hix2_v6_sdot4(q22, xv.z, d2);
+            d2 = hix2_v6_sdot4(q23, xv.w, d2);
+            acc_m.z += static_cast<float>(d2) * bs2;
+
+            int32_t d3 = hix2_v6_sdot4(q30, xv.x, 0);
+            d3 = hix2_v6_sdot4(q31, xv.y, d3);
+            d3 = hix2_v6_sdot4(q32, xv.z, d3);
+            d3 = hix2_v6_sdot4(q33, xv.w, d3);
+            acc_m.w += static_cast<float>(d3) * bs3;
+        };
+
+        do_tok_all4(0u, acc.a0);
+        if (m_cnt > 1u) do_tok_all4(1u, acc.a1);
+        if (m_cnt > 2u) do_tok_all4(2u, acc.a2);
+        if (m_cnt > 3u) do_tok_all4(3u, acc.a3);
+        if constexpr (MAX_M > 4) {
+            if (m_cnt > 4u) do_tok_all4(4u, acc.a4);
+            if (m_cnt > 5u) do_tok_all4(5u, acc.a5);
+            if constexpr (MAX_M > 6) {
+                if (m_cnt > 6u) do_tok_all4(6u, acc.a6);
+                if (m_cnt > 7u) do_tok_all4(7u, acc.a7);
+            }
+        }
+    }
+
+    v6_gemv_a8_multi_reduce<MAX_M>(lane, m_cnt, acc, mv);
+}
+
 template <int MAX_M, bool IS_GROUPED>
 __device__ __forceinline__ void v6_gemv_a8_multi_dot(
     G_CPTR(Hix2Hi2V6Desc) desc,
@@ -1611,31 +1864,7 @@ __device__ __forceinline__ void v6_gemv_a8_multi_dot(
             }
         });
 
-    auto red_row = [&](int r, float s0, float s1, float s2, float s3,
-                       float s4, float s5, float s6, float s7) __attribute__((always_inline)) {
-        hix2_wave_sum4_f32(s0, s1, s2, s3);
-        if constexpr (MAX_M > 4) {
-            if (m_cnt > 4u) hix2_wave_sum4_f32(s4, s5, s6, s7);
-        }
-        if (lane == static_cast<uint32_t>(r)) {
-            mv.v0 = s0;
-            mv.v1 = s1;
-            mv.v2 = s2;
-            mv.v3 = s3;
-            if constexpr (MAX_M > 4) {
-                mv.v4 = s4;
-                mv.v5 = s5;
-                if constexpr (MAX_M > 6) {
-                    mv.v6 = s6;
-                    mv.v7 = s7;
-                }
-            }
-        }
-    };
-    red_row(0, acc.a0.x, acc.a1.x, acc.a2.x, acc.a3.x, acc.a4.x, acc.a5.x, acc.a6.x, acc.a7.x);
-    red_row(1, acc.a0.y, acc.a1.y, acc.a2.y, acc.a3.y, acc.a4.y, acc.a5.y, acc.a6.y, acc.a7.y);
-    red_row(2, acc.a0.z, acc.a1.z, acc.a2.z, acc.a3.z, acc.a4.z, acc.a5.z, acc.a6.z, acc.a7.z);
-    red_row(3, acc.a0.w, acc.a1.w, acc.a2.w, acc.a3.w, acc.a4.w, acc.a5.w, acc.a6.w, acc.a7.w);
+    v6_gemv_a8_multi_reduce<MAX_M>(lane, m_cnt, acc, mv);
 }
 
 template <int MAX_M, bool IS_GROUPED>
@@ -1766,31 +1995,31 @@ __device__ __forceinline__ void v6_gemv_a8_multi_coop_non_soa(
             G_CPTR(int8_t) x_i8_row = reinterpret_cast<G_CPTR(int8_t)>(x_i8_va) + static_cast<uint64_t>(xr0_u) * k_cols;
             const uint32_t half_byte_off = (lane & 1u) * 8u;
             float f_acc0 = 0.0f;
-            int cur_kt = kt_lo_i;
             #pragma nounroll
-            while (cur_kt < kt_hi) {
-                int seg_hi = kt_hi;
-                int blk_idx = 0;
-                if (blk_per_kt) {
-                    blk_idx = hix2_v6_div_blk(cur_kt, tiles_per_blk);
-                    const int blk_end = (blk_idx + 1) * tiles_per_blk;
-                    if (blk_end < seg_hi) seg_hi = blk_end;
+            for (int kb32 = kt_lo_i; kb32 < kt_hi; kb32 += 32) {
+                const int rem32 = kt_hi - kb32;
+                const int n32 = (rem32 < 32) ? rem32 : 32;
+                uint32_t toff_lane = 0u;
+                uint32_t tcid_lane = 0u;
+                if (static_cast<int>(lane) < n32) {
+                    const int tid_tile = static_cast<int>(rt) * n_kt + kb32 + static_cast<int>(lane);
+                    toff_lane = tile_off[tid_tile];
+                    tcid_lane = static_cast<uint32_t>(tile_cid[tid_tile]);
                 }
-                int32_t i_acc0 = 0;
+                int pos = 0;
                 #pragma nounroll
-                for (int kb32 = cur_kt; kb32 < seg_hi; kb32 += 32) {
-                    const int rem32 = seg_hi - kb32;
-                    const int n32 = (rem32 < 32) ? rem32 : 32;
-                    uint32_t toff_lane = 0u;
-                    uint32_t tcid_lane = 0u;
-                    if (static_cast<int>(lane) < n32) {
-                        const int tid_tile = static_cast<int>(rt) * n_kt + kb32 + static_cast<int>(lane);
-                        toff_lane = tile_off[tid_tile];
-                        tcid_lane = static_cast<uint32_t>(tile_cid[tid_tile]);
+                while (pos < n32) {
+                    int seg_end = n32;
+                    int blk_idx = 0;
+                    if (blk_per_kt) {
+                        blk_idx = hix2_v6_div_blk(kb32 + pos, tiles_per_blk);
+                        const int blk_lim = (blk_idx + 1) * tiles_per_blk - kb32;
+                        if (blk_lim < seg_end) seg_end = blk_lim;
                     }
+                    int32_t i_acc0 = 0;
                     #pragma nounroll
-                    for (int kb = 0; kb < n32; kb += 4) {
-                        const int b_cnt = (n32 - kb < 4) ? (n32 - kb) : 4;
+                    for (int kb = pos; kb < seg_end; kb += 4) {
+                        const int b_cnt = (seg_end - kb < 4) ? (seg_end - kb) : 4;
                         v6_coop_decode_batch4(
                             desc, codes, has_cb3, lane, toff_lane, tcid_lane, kb, b_cnt,
                             [&](int t, uint32_t q0, uint32_t q1) __attribute__((always_inline)) {
@@ -1801,16 +2030,16 @@ __device__ __forceinline__ void v6_gemv_a8_multi_coop_non_soa(
                                 i_acc0 = hix2_v6_sdot4(q1, xv.y, i_acc0);
                             });
                     }
+                    i_acc0 += hix2_shfl_xor_i32<1>(i_acc0);
+                    if ((lane & 1u) == 0u) {
+                        const uint32_t r = lane >> 1;
+                        const float bs = blk_per_kt
+                            ? hix2_h_bits2f(blk_scale[(static_cast<size_t>(rt) * 16 + r) * n_blk_k + blk_idx])
+                            : 1.0f;
+                        f_acc0 += static_cast<float>(i_acc0) * bs;
+                    }
+                    pos = seg_end;
                 }
-                i_acc0 += hix2_shfl_xor_i32<1>(i_acc0);
-                if ((lane & 1u) == 0u) {
-                    const uint32_t r = lane >> 1;
-                    const float bs = blk_per_kt
-                        ? hix2_h_bits2f(blk_scale[(static_cast<size_t>(rt) * 16 + r) * n_blk_k + blk_idx])
-                        : 1.0f;
-                    f_acc0 += static_cast<float>(i_acc0) * bs;
-                }
-                cur_kt = seg_hi;
             }
             if ((lane & 1u) == 0u) {
                 s_f[wave_s][0][lane >> 1] = f_acc0;
@@ -1855,83 +2084,100 @@ __device__ __forceinline__ void v6_gemv_a8_multi_coop_non_soa(
         G_CPTR(int8_t) x_i8_base = reinterpret_cast<G_CPTR(int8_t)>(x_i8_va) + static_cast<uint64_t>(xr0_u) * k_cols;
         const uint32_t half_byte_off = (lane & 1u) * 8u;
 
-        int cur_kt = kt_lo_i;
         #pragma nounroll
-        while (cur_kt < kt_hi) {
-            int seg_hi = kt_hi;
-            int blk_idx = 0;
-            if (blk_per_kt) {
-                blk_idx = hix2_v6_div_blk(cur_kt, tiles_per_blk);
-                const int blk_end = (blk_idx + 1) * tiles_per_blk;
-                if (blk_end < seg_hi) seg_hi = blk_end;
+        for (int kb32 = kt_lo_i; kb32 < kt_hi; kb32 += 32) {
+            const int rem32 = kt_hi - kb32;
+            const int n32 = (rem32 < 32) ? rem32 : 32;
+            uint32_t toff_lane = 0u;
+            uint32_t tcid_lane = 0u;
+            if (static_cast<int>(lane) < n32) {
+                const int tid_tile = static_cast<int>(rt) * n_kt + kb32 + static_cast<int>(lane);
+                toff_lane = tile_off[tid_tile];
+                tcid_lane = static_cast<uint32_t>(tile_cid[tid_tile]);
             }
 
-            int32_t i_acc[MAX_M];
-            #pragma unroll
-            for (int m = 0; m < MAX_M; ++m) i_acc[m] = 0;
-
+            int pos = 0;
             #pragma nounroll
-            for (int kb32 = cur_kt; kb32 < seg_hi; kb32 += 32) {
-                const int rem32 = seg_hi - kb32;
-                const int n32 = (rem32 < 32) ? rem32 : 32;
-                uint32_t toff_lane = 0u;
-                uint32_t tcid_lane = 0u;
-                if (static_cast<int>(lane) < n32) {
-                    const int tid_tile = static_cast<int>(rt) * n_kt + kb32 + static_cast<int>(lane);
-                    toff_lane = tile_off[tid_tile];
-                    tcid_lane = static_cast<uint32_t>(tile_cid[tid_tile]);
+            while (pos < n32) {
+                int seg_end = n32;
+                int blk_idx = 0;
+                if (blk_per_kt) {
+                    blk_idx = hix2_v6_div_blk(kb32 + pos, tiles_per_blk);
+                    const int blk_lim = (blk_idx + 1) * tiles_per_blk - kb32;
+                    if (blk_lim < seg_end) seg_end = blk_lim;
                 }
 
+                int32_t i_acc[MAX_M];
+                #pragma unroll
+                for (int m = 0; m < MAX_M; ++m) i_acc[m] = 0;
+
                 #pragma nounroll
-                for (int kb = 0; kb < n32; kb += 4) {
-                    const int b_cnt = (n32 - kb < 4) ? (n32 - kb) : 4;
+                for (int kb = pos; kb < seg_end; kb += 4) {
+                    const int b_cnt = (seg_end - kb < 4) ? (seg_end - kb) : 4;
                     v6_coop_decode_batch4(
                         desc, codes, has_cb3, lane, toff_lane, tcid_lane, kb, b_cnt,
                         [&](int t, uint32_t q0, uint32_t q1) __attribute__((always_inline)) {
-                            const int kt = kb32 + kb + t;
-                            G_CPTR(int8_t) x_kt_base = x_i8_base + static_cast<int64_t>(kt) * 16;
-                            auto do_tok = [&](uint32_t m, int32_t& acc_m) __attribute__((always_inline)) {
+                            const int kt = static_cast<int>(hix2_readfirst_u32(static_cast<uint32_t>(kb32 + kb + t)));
+                            G_CPTR(int8_t) x_kt_base = x_i8_base + static_cast<int64_t>(kt) * 16 + half_byte_off;
+                            auto load_tok = [&](uint32_t m) __attribute__((always_inline)) -> uint2 {
+                                const uint32_t xr_m = hix2_readfirst_u32(get_xrow(m));
                                 const int64_t row_rel =
-                                    (static_cast<int64_t>(get_xrow(m)) - xr0_i) * static_cast<int64_t>(k_cols);
-                                const uint2 xv = *reinterpret_cast<G_CPTR(uint2)>(x_kt_base + row_rel + half_byte_off);
+                                    (static_cast<int64_t>(xr_m) - xr0_i) * static_cast<int64_t>(k_cols);
+                                return *reinterpret_cast<G_CPTR(uint2)>(x_kt_base + row_rel);
+                            };
+                            auto dot_tok = [&](uint2 xv, int32_t& acc_m) __attribute__((always_inline)) {
                                 acc_m = hix2_v6_sdot4(q0, xv.x, acc_m);
                                 acc_m = hix2_v6_sdot4(q1, xv.y, acc_m);
                             };
-                            do_tok(0u, i_acc[0]);
-                            if (m_cnt > 1u) do_tok(1u, i_acc[1]);
-                            if (m_cnt > 2u) do_tok(2u, i_acc[2]);
-                            if (m_cnt > 3u) do_tok(3u, i_acc[3]);
+                            const uint2 xv0 = load_tok(0u);
+                            const uint2 xv1 = (m_cnt > 1u) ? load_tok(1u) : make_uint2(0u, 0u);
+                            dot_tok(xv0, i_acc[0]);
+                            if (m_cnt > 1u) dot_tok(xv1, i_acc[1]);
+                            if (m_cnt > 2u) {
+                                const uint2 xv2 = load_tok(2u);
+                                const uint2 xv3 = (m_cnt > 3u) ? load_tok(3u) : make_uint2(0u, 0u);
+                                dot_tok(xv2, i_acc[2]);
+                                if (m_cnt > 3u) dot_tok(xv3, i_acc[3]);
+                            }
                             if constexpr (MAX_M > 4) {
-                                if (m_cnt > 4u) do_tok(4u, i_acc[4]);
-                                if (m_cnt > 5u) do_tok(5u, i_acc[5]);
+                                if (m_cnt > 4u) {
+                                    const uint2 xv4 = load_tok(4u);
+                                    const uint2 xv5 = (m_cnt > 5u) ? load_tok(5u) : make_uint2(0u, 0u);
+                                    dot_tok(xv4, i_acc[4]);
+                                    if (m_cnt > 5u) dot_tok(xv5, i_acc[5]);
+                                }
                                 if constexpr (MAX_M > 6) {
-                                    if (m_cnt > 6u) do_tok(6u, i_acc[6]);
-                                    if (m_cnt > 7u) do_tok(7u, i_acc[7]);
+                                    if (m_cnt > 6u) {
+                                        const uint2 xv6 = load_tok(6u);
+                                        const uint2 xv7 = (m_cnt > 7u) ? load_tok(7u) : make_uint2(0u, 0u);
+                                        dot_tok(xv6, i_acc[6]);
+                                        if (m_cnt > 7u) dot_tok(xv7, i_acc[7]);
+                                    }
                                 }
                             }
                         });
                 }
-            }
 
-            #pragma unroll
-            for (int m = 0; m < MAX_M; ++m) {
-                if (m < static_cast<int>(m_cnt)) {
-                    i_acc[m] += hix2_shfl_xor_i32<1>(i_acc[m]);
-                }
-            }
-            if ((lane & 1u) == 0u) {
-                const uint32_t r = lane >> 1;
-                const float bs = blk_per_kt
-                    ? hix2_h_bits2f(blk_scale[(static_cast<size_t>(rt) * 16 + r) * n_blk_k + blk_idx])
-                    : 1.0f;
                 #pragma unroll
                 for (int m = 0; m < MAX_M; ++m) {
                     if (m < static_cast<int>(m_cnt)) {
-                        s_f[wave_s][m][r] += static_cast<float>(i_acc[m]) * bs;
+                        i_acc[m] += hix2_shfl_xor_i32<1>(i_acc[m]);
                     }
                 }
+                if ((lane & 1u) == 0u) {
+                    const uint32_t r = lane >> 1;
+                    const float bs = blk_per_kt
+                        ? hix2_h_bits2f(blk_scale[(static_cast<size_t>(rt) * 16 + r) * n_blk_k + blk_idx])
+                        : 1.0f;
+                    #pragma unroll
+                    for (int m = 0; m < MAX_M; ++m) {
+                        if (m < static_cast<int>(m_cnt)) {
+                            s_f[wave_s][m][r] += static_cast<float>(i_acc[m]) * bs;
+                        }
+                    }
+                }
+                pos = seg_end;
             }
-            cur_kt = seg_hi;
         }
     }
 
@@ -1984,6 +2230,11 @@ __device__ __forceinline__ void v6_gemv_a8_multi_dense_impl(Hix2V5GemvA8Args arg
         return;
     }
     V6MultiRowVal mv = {};
+    if (hix2_readfirst_u32(static_cast<uint32_t>(desc->uniform_cid)) == 23u) {
+        v6_gemv_a8_multi_dot_soa23<MAX_M, false>(desc, rt, wave, lane, m_cnt, m_base, 0u, 0u, args.x_i8_va, mv);
+        v6_gemv_a8_multi_store<MAX_M, false>(desc, rt, wave, lane, m_cnt, m_base, 0u, 0u, 0u, 0u, args.x_sc_va, args.out_va, args.out_stride, args.out_f32, mv);
+        return;
+    }
     v6_gemv_a8_multi_dot<MAX_M, false>(desc, rt, wave, lane, m_cnt, m_base, 0u, 0u, args.x_i8_va, mv);
     v6_gemv_a8_multi_store<MAX_M, false>(desc, rt, wave, lane, m_cnt, m_base, 0u, 0u, 0u, 0u, args.x_sc_va, args.out_va, args.out_stride, args.out_f32, mv);
 }
@@ -2205,6 +2456,11 @@ void hix2_v6_gemv_a8_grouped(Hix2V5GemvA8GroupedArgs args) {
     }
 
     V6MultiRowVal mv = {};
+    if (hix2_readfirst_u32(static_cast<uint32_t>(desc->uniform_cid)) == 23u) {
+        v6_gemv_a8_multi_dot_soa23<6, true>(desc, rt, wave, lane, m_cnt, 0u, xr_lo, xr_hi, args.x_i8_va, mv);
+        v6_gemv_a8_multi_store<6, true>(desc, rt, wave, lane, m_cnt, 0u, xr_lo, xr_hi, op_lo, op_hi, args.x_sc_va, args.out_va, args.out_stride, args.out_f32, mv);
+        return;
+    }
     v6_gemv_a8_multi_dot<6, true>(desc, rt, wave, lane, m_cnt, 0u, xr_lo, xr_hi, args.x_i8_va, mv);
     v6_gemv_a8_multi_store<6, true>(desc, rt, wave, lane, m_cnt, 0u, xr_lo, xr_hi, op_lo, op_hi, args.x_sc_va, args.out_va, args.out_stride, args.out_f32, mv);
 }

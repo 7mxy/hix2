@@ -96,6 +96,7 @@ pub const CliConfig = struct {
     run_bench_sched: bool = false,
     run_bench_16k1k: bool = false,
     run_bench_lfm3: bool = false,
+    run_bench_qwen4_kernels: bool = false,
     bench_profile: bool = false,
 
     // Test / bench parameters
@@ -128,7 +129,8 @@ pub const CliConfig = struct {
 
     pub fn hasAnyBenchSuite(self: *const CliConfig) bool {
         return self.run_bench_attn or self.run_bench_decode_l3 or
-            self.run_bench_sched or self.run_bench_16k1k or self.run_bench_lfm3;
+            self.run_bench_sched or self.run_bench_16k1k or self.run_bench_lfm3 or
+            self.run_bench_qwen4_kernels;
     }
 
     pub fn hasGpuAction(self: *const CliConfig) bool {
@@ -344,6 +346,8 @@ fn applyBenchSuite(c: *CliConfig, name: []const u8) bool {
         c.run_bench_16k1k = true;
     } else if (std.mem.eql(u8, name, "lfm3")) {
         c.run_bench_lfm3 = true;
+    } else if (std.mem.eql(u8, name, "qwen4-kernels")) {
+        c.run_bench_qwen4_kernels = true;
     } else {
         return false;
     }
@@ -706,7 +710,7 @@ pub fn printUsage(cmd: Command, out: anytype) !void {
             \\Usage: hix2 bench <suite...> [options]
             \\
             \\Suites (pass one or more):
-            \\  attn | decode-l3 | sched | 16k1k | lfm3
+            \\  attn | decode-l3 | sched | 16k1k | lfm3 | qwen4-kernels
             \\
             \\Bench Options (plus hardware/model flags from 'serve'):
             \\  --iters <n>                       Timed iterations (default: 200)
@@ -852,6 +856,21 @@ test "applyArgs parses subcommands, positional args, and rejects removed flags" 
         try std.testing.expect(c.bench_profile);
         try std.testing.expectEqual(@as(u32, 10), c.iters);
         try std.testing.expect(c.shouldResolveModel());
+    }
+
+    // bench qwen4-kernels --gpus 0,1,2,3 --iters 30
+    {
+        var c = CliConfig{};
+        const argv = [_][]const u8{ "bench", "qwen4-kernels", "--gpus", "0,1,2,3", "--iters", "30" };
+        var it = SliceArgIter{ .items = &argv };
+        try applyArgs(&c, &it, &dw);
+        try std.testing.expectEqual(Command.bench, c.command);
+        try std.testing.expect(c.run_bench_qwen4_kernels);
+        try std.testing.expect(c.hasAnyBenchSuite());
+        try std.testing.expect(c.hasGpuAction());
+        try std.testing.expectEqualStrings("0,1,2,3", c.gpus_csv.?);
+        try std.testing.expectEqual(@as(u32, 30), c.iters);
+        try std.testing.expect(!c.shouldResolveModel());
     }
 
     // Reject removed internal flags on serve

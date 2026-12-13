@@ -83,6 +83,7 @@ pub const Qwen4GraphKey = struct {
     sparse_mask: u16 = 0,
     sampling_sig: u64 = 0,
     slots: [GRAPH_MAX_BATCH]u8 = @splat(0xFF),
+    tok_lens: [GRAPH_MAX_BATCH]u8 = @splat(0),
     split_cnts: [GRAPH_MAX_BATCH]u8 = @splat(0),
 };
 
@@ -206,6 +207,7 @@ pub const Qwen4Kernels = struct {
     softcap_argmax_part: hal.KernelDesc,
     softcap_argmax_final: hal.KernelDesc,
     sample_logits: hal.KernelDesc,
+    copy_bytes_u32: hal.KernelDesc,
     batch_copy_u32: hal.KernelDesc,
     // HI2 v5.0 & MoE sort
     v5_fwht_quant: hal.KernelDesc,
@@ -395,6 +397,7 @@ pub fn loadQwen4KernelsForDev(
         .softcap_argmax_part = try device.getKernel(common_mod, "hix2_softcap_argmax_part_f32"),
         .softcap_argmax_final = try device.getKernel(common_mod, "hix2_softcap_argmax_final_f32"),
         .sample_logits = try device.getKernel(common_mod, "hix2_sample_logits_f32"),
+        .copy_bytes_u32 = try device.getKernel(common_mod, "hix2_copy_bytes_u32"),
         .batch_copy_u32 = try device.getKernel(common_mod, "hix2_batch_copy_u32"),
         .v5_fwht_quant = try device.getKernel(v5_mod, "hix2_v5_fwht_quant_i8"),
         .v5_fwht_quant_multirow = try device.getKernel(v5_mod, "hix2_v5_fwht_quant_i8_multirow"),

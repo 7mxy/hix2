@@ -405,19 +405,25 @@ pub fn submitV5DenseMatmulGroup(
                     .split_k = sk,
                 };
                 const v6_bk = op.vh.v6_desc0.blk_k;
-                const use_v6_bn128 = (bm == 64 and sk == 1 and self.device.gfxTarget(@intCast(rk.dev_idx)) < 110000 and
-                    (op.vh.v6_desc0.flags & abi.HIX2_HI2V6_FLAG_SOA) == 0 and
+                const v6_soa = (op.vh.v6_desc0.flags & abi.HIX2_HI2V6_FLAG_SOA) != 0;
+                const v6_plain8 = (op.vh.v6_desc0.uniform_cid == 23);
+                const use_v6_bn128_geom = (bm == 64 and sk == 1 and self.device.gfxTarget(@intCast(rk.dev_idx)) < 110000 and
                     (v6_bk == 0 or (v6_bk >= 128 and (v6_bk & 127) == 0)) and
                     d0.r_total >= 128 and (d0.r_total & 127) == 0);
-                const kern = if (use_v6_bn128)
+                const use_v6_bn128 = use_v6_bn128_geom and !v6_soa;
+                const use_v6_bn128_plain8 = use_v6_bn128_geom and v6_soa and v6_plain8;
+                const use_v6_bn128_any = use_v6_bn128 or use_v6_bn128_plain8;
+                const kern = if (use_v6_bn128_plain8)
+                    rk.k.v6_gemm_a8_bm64_bn128_plain8
+                else if (use_v6_bn128)
                     rk.k.v6_gemm_a8_bm64_bn128
                 else switch (bm) {
                     16 => if (sk > 1) rk.k.v6_gemm_a8_bm16_splitk else rk.k.v6_gemm_a8_bm16,
                     64 => if (sk > 1) rk.k.v6_gemm_a8_bm64_splitk else rk.k.v6_gemm_a8_bm64,
                     else => if (sk > 1) rk.k.v6_gemm_a8_splitk else rk.k.v6_gemm_a8,
                 };
-                const v6_nt: u32 = if (use_v6_bn128) 256 else if (bm == 64 or self.device.gfxTarget(@intCast(rk.dev_idx)) >= 110000) 128 else 64;
-                const mm_grid: [3]u32 = if (use_v6_bn128)
+                const v6_nt: u32 = if (use_v6_bn128_any) 256 else if (bm == 64 or self.device.gfxTarget(@intCast(rk.dev_idx)) >= 110000) 128 else 64;
+                const mm_grid: [3]u32 = if (use_v6_bn128_any)
                     .{ (d0.r_total + 127) / 128, gx, 1 }
                 else
                     .{ gx, g_r, sk };
@@ -1510,7 +1516,11 @@ pub fn submitQsaAttnPrefill(
             .kv_mode = @backingInt(self.cfg.kv_mode),
             .pad = 0,
         };
-        const skern = if (use_bm16) rk.k.qsa_attn_prefill_bm16_split else rk.k.qsa_attn_prefill_split;
+        const is_rdna2_p1 = (self.device.gfxTarget(@intCast(rk.dev_idx)) < 110000 and h_kv > 0 and (h_q / h_kv) <= 4);
+        const skern = if (use_bm16)
+            (if (is_rdna2_p1) rk.k.qsa_attn_prefill_bm16_p1_split else rk.k.qsa_attn_prefill_bm16_split)
+        else
+            rk.k.qsa_attn_prefill_split;
         try self.device.submitKernelEx(rk.q, skern, .{ gx, h_kv, n_splits }, .{ threads, 1, 1 }, 0, std.mem.asBytes(&qsa_split), null, opts);
         return;
     }
@@ -1536,7 +1546,11 @@ pub fn submitQsaAttnPrefill(
         .attn_scale = attn_scale_qsa,
         .kv_mode = @backingInt(self.cfg.kv_mode),
     };
-    const pkern = if (use_bm16) rk.k.qsa_attn_prefill_bm16 else rk.k.qsa_attn_prefill;
+    const is_rdna2_p1 = (self.device.gfxTarget(@intCast(rk.dev_idx)) < 110000 and h_kv > 0 and (h_q / h_kv) <= 4);
+    const pkern = if (use_bm16)
+        (if (is_rdna2_p1) rk.k.qsa_attn_prefill_bm16_p1 else rk.k.qsa_attn_prefill_bm16)
+    else
+        rk.k.qsa_attn_prefill;
     try self.device.submitKernelEx(rk.q, pkern, .{ gx, h_kv, 1 }, .{ threads, 1, 1 }, 0, std.mem.asBytes(&qaa), null, opts);
 }
 
@@ -1679,7 +1693,7 @@ fn submitHcUpPhase(
         if (R_hc <= 512 and HC <= 8 and (H_loc & 7) == 0) {
             const ntn_64 = (H_loc + 63) / 64;
             const ctas_64 = ((m + 63) / 64) * ntn_64;
-            const use_32 = (m <= 32) or (ctas_64 < 2 * cu_count);
+            const use_32 = (self.device.gfxTarget(@intCast(rk.dev_idx)) < 110000) or (m <= 32) or (ctas_64 < 2 * cu_count);
             const bm_u: u32 = if (use_32) 32 else 64;
             const ugm = abi.Hix2Qwen4HcUpGateMixArgs{
                 .s_hat_va = s_hat_va,
@@ -1787,7 +1801,7 @@ pub fn submitHcDownUpAllRanks(
     out_vas: []const u64,
 ) !void {
     const use_tiled_hc_hyb = (m > 32) or (m >= 12 and self.cfg.max_chunk > 32);
-    if (w > 1 and (self.w.sh.hc_sharded or (self.w.sh.hc_hybrid and use_tiled_hc_hyb))) {
+    if (w > 1 and (self.w.sh.hc_sharded or (self.hc_hybrid_enabled and self.w.sh.hc_hybrid and use_tiled_hc_hyb))) {
         var u_shard_vas: [abi.HIX2_TP_MAX_WORLD]u64 = @splat(0);
         var u_full_vas: [abi.HIX2_TP_MAX_WORLD]u64 = @splat(0);
         var out_shard_vas: [abi.HIX2_TP_MAX_WORLD]u64 = @splat(0);
@@ -2159,6 +2173,7 @@ pub fn submitLayerPle(
                     .num_banks = vb.num_banks,
                 };
                 try self.device.submitKernelEx(rk.q, rk.k.ple_conv_add_banked, .{ conv_gx, 1, 1 }, .{ 256, 1, 1 }, 0, std.mem.asBytes(&pca_b), null, q_pipe);
+                if (graph_cap) |gc| try gc.graph.recordPatch(0, @offsetOf(abi.Hix2Qwen4PleConvAddBankedArgs, "base_bank"), .base_bank_u32);
                 continue;
             }
         }
@@ -2191,6 +2206,7 @@ pub fn submitLayerGdn(
     gw: *const types.LayerGdnWeights,
     items: []const types.BatchSeqItem,
     m_tot: u32,
+    graph_cap: ?*types.Qwen4GraphEntry,
     verify_opt: ?VerifyBatchOpts,
 ) !void {
     const mc = &self.w.mc;
@@ -2332,8 +2348,10 @@ pub fn submitLayerGdn(
         if (z_sk) {
             try submitV5DenseMatmul(self, rk, z_i8_va, z_sc_va, gw.z, rk.scratch.gdn_z.va, m_tot, vdim, false, q_pipe);
             try self.device.submitKernelEx(rk.q, conv_kern, .{ g_r_qkv, 1, 1 }, .{ 256, 1, 1 }, 0, std.mem.asBytes(&qkv_conv_args), null, q_par);
+            if (conv_vb) |vb| if (graph_cap) |gc| try gc.graph.recordBankVaPatch(@offsetOf(abi.Hix2V5GemvA8ConvSiluArgs, "conv_state_vas"), @intCast(m_tot), vb.num_banks, conv_bank_vas);
         } else {
             try self.device.submitKernelEx(rk.q, conv_kern, .{ g_r_qkv, 1, 1 }, .{ 256, 1, 1 }, 0, std.mem.asBytes(&qkv_conv_args), null, q_pipe);
+            if (conv_vb) |vb| if (graph_cap) |gc| try gc.graph.recordBankVaPatch(@offsetOf(abi.Hix2V5GemvA8ConvSiluArgs, "conv_state_vas"), @intCast(m_tot), vb.num_banks, conv_bank_vas);
             try submitV5DenseMatmul(self, rk, z_i8_va, z_sc_va, gw.z, rk.scratch.gdn_z.va, m_tot, vdim, false, q_par);
         }
         if (gw.z.desc0.rot_out > 1) {
@@ -2389,6 +2407,7 @@ pub fn submitLayerGdn(
                         .pad = 0,
                     };
                     try self.device.submitKernelEx(rk.q, rk.k.gdn_conv_silu_banked, .{ c_gdn / 256, 1, 1 }, .{ 256, 1, 1 }, 0, std.mem.asBytes(&gca_b), null, gca0_opts);
+                    if (graph_cap) |gc| try gc.graph.recordPatch(0, @offsetOf(abi.Hix2Qwen4GdnConvSiluBankedArgs, "base_bank"), .base_bank_u32);
                 } else {
                     for (items, 0..) |it, bi| {
                         const gca = abi.Hix2Qwen4GdnConvSiluArgs{
@@ -2453,6 +2472,7 @@ pub fn submitLayerGdn(
                     .pad = 0,
                 };
                 try self.device.submitKernelEx(rk.q, rk.k.gdn_rec_norm_gate_fwht_banked, .{ h_v, 4, 1 }, .{ 256, 1, 1 }, 0, std.mem.asBytes(&rfwa_b), null, q_pipe);
+                if (graph_cap) |gc| try gc.graph.recordPatch(0, @offsetOf(abi.Hix2Qwen4GdnRecNormGateFwhtBankedArgs, "base_bank"), .base_bank_u32);
                 try submitV5DenseMatmul(self, rk, rk.scratch.x_i8.va, rk.scratch.x_sc.va, gw.out, rk.scratch.sub_out.va, m_tot, H, false, q_pipe);
                 try submitV5Unrot(self, rk, gw.out, rk.scratch.sub_out.va, m_tot, H, false, q_pipe);
                 return;
@@ -2684,6 +2704,7 @@ pub fn submitLayerGdn(
                     .q_scale = q_scale_gdn,
                 };
                 try self.device.submitKernelEx(rk.q, rk.k.gdn_recurrence_banked, .{ h_v, 8, 1 }, .{ 128, 1, 1 }, 0, std.mem.asBytes(&gra_b), null, q_pipe);
+                if (graph_cap) |gc| try gc.graph.recordPatch(0, @offsetOf(abi.Hix2Qwen4GdnRecurrenceBankedArgs, "base_bank"), .base_bank_u32);
             } else {
                 const gra = abi.Hix2Qwen4GdnRecurrenceArgs{
                     .qkv_va = rk.scratch.gdn_qkv.va + toff * @as(u64, c_gdn) * 2,
@@ -2849,7 +2870,12 @@ pub fn submitLayerQsa(
             try self.device.submitKernelEx(rk.q, rk.k.qsa_idx_prep_prefill, .{ len_i, 1, 1 }, .{ 128, 1, 1 }, 0, std.mem.asBytes(&ipa), null, q_par);
         } else {
             try self.device.submitKernelEx(rk.q, rk.k.qsa_idx_prep, .{ len_i, i_h + 1, 1 }, .{ 128, 1, 1 }, 0, std.mem.asBytes(&ipa), null, q_par);
-            if (graph_cap) |gc| try gc.graph.recordPatch(@intCast(bi), @offsetOf(abi.Hix2Qwen4QsaIdxPrepArgs, "pos_start"), .pos_u32);
+            if (graph_cap) |gc| {
+                try gc.graph.recordPatch(@intCast(bi), @offsetOf(abi.Hix2Qwen4QsaIdxPrepArgs, "pos_start"), .pos_u32);
+                if (qsa_ring_vb) |vb| {
+                    try gc.graph.recordBankVaPatch(@offsetOf(abi.Hix2Qwen4QsaIdxPrepArgs, "k_raw_ring_va"), 1, vb.num_banks, qsa_ring_banks);
+                }
+            }
         }
     }
 
@@ -2886,7 +2912,10 @@ pub fn submitLayerQsa(
             };
             try self.device.submitKernelEx(rk.q, rk.k.qsa_idx_ring_commit_banked, .{ 1, 1, 1 }, .{ 128, 1, 1 }, 0, std.mem.asBytes(&rc_b), null, if (q3_first and first_rc) q_pipe else q_par);
             first_rc = false;
-            if (graph_cap) |gc| try gc.graph.recordPatch(@intCast(bi), @offsetOf(abi.Hix2Qwen4QsaIdxRingCommitBankedArgs, "pos_start"), .pos_u32);
+            if (graph_cap) |gc| {
+                try gc.graph.recordPatch(@intCast(bi), @offsetOf(abi.Hix2Qwen4QsaIdxRingCommitBankedArgs, "pos_start"), .pos_u32);
+                try gc.graph.recordPatch(0, @offsetOf(abi.Hix2Qwen4QsaIdxRingCommitBankedArgs, "base_bank"), .base_bank_u32);
+            }
             continue;
         }
         if (len_i > 4 and graph_cap == null and ((it.pos_start + len_i) % i_comp) == 0) {
@@ -3299,6 +3328,23 @@ fn tryAddTokenExperts(
     return true;
 }
 
+fn markRank0Phase(
+    self: anytype,
+    phase: prof_mod.PhaseId,
+    emit_phase: bool,
+    graph_entry0: ?*types.Qwen4GraphEntry,
+) !void {
+    if (emit_phase) {
+        if (self.prof) |p| {
+            if (p.allocPhaseSignal(phase)) |ps| {
+                try self.device.submitBarrierEx(self.rankAt(0).q, &.{}, ps, .{ .barrier = false, .acquire = .none, .release = .agent, .suppress_doorbell = true });
+            }
+        }
+    } else if (graph_entry0) |ge| {
+        try ge.graph.markPhase(@intFromEnum(phase));
+    }
+}
+
 pub fn submitLayerMoe(
     self: anytype,
     l: usize,
@@ -3308,6 +3354,8 @@ pub fn submitLayerMoe(
     is_last_layer: bool,
     next_has_ple: bool,
     next_attn_norm_va: u64,
+    emit_phase: bool,
+    graph_entry0: ?*types.Qwen4GraphEntry,
 ) !bool {
     _ = is_last_layer;
     const mc = &self.w.mc;
@@ -3351,6 +3399,7 @@ pub fn submitLayerMoe(
         try self.device.submitKernelEx(rk.q, rk.k.hc_combine_norm, .{ m_tot, HC, 1 }, .{ 256, 1, 1 }, 0, std.mem.asBytes(&attn_cna), null, q_pipe);
     }
     try submitHcDownUpAllRanks(self, w, m_tot, mlp_s_hat_vas[0..w], mlp_down_vas[0..w], mlp_inj_vas[0..w], mlp_up_vas[0..w], mlp_out_vas[0..w]);
+    try markRank0Phase(self, .hc_in, emit_phase, graph_entry0);
     for (0..w) |r| {
         const rk = self.rankAt(r);
         const lw = &rk.w.layers[l];
@@ -3623,7 +3672,9 @@ pub fn submitLayerMoe(
                 try self.device.submitKernelEx(rk.q, rk.k.moe_combine, .{ m_tot, 1, 1 }, .{ 256, 1, 1 }, 0, std.mem.asBytes(&mca), null, q_pipe);
             }
         }
+        try markRank0Phase(self, .moe, emit_phase, graph_entry0);
         try self.tp_group.?.allReduceF16Async(sub_out_vas[0..w], sub_out_vas[0..w], @as(usize, m_tot) * @as(usize, H), self.tp_queues[0..w]);
+        try markRank0Phase(self, .all_reduce, emit_phase, graph_entry0);
         const fuse_next_norm = (l + 1 < num_layers) and !next_has_ple and (next_attn_norm_va != 0);
         for (0..w) |r| {
             const rk = self.rankAt(r);
@@ -3701,6 +3752,7 @@ fn replayGraphRank(
 ) hal.Error!void {
     if (r == 0) {
         if (self.prof) |p| {
+            p.beginKernelTraceStep();
             var patch_buf: [prof_mod.MAX_PHASE_SIGNALS]hal.PhaseSignalPatch = undefined;
             const patches = p.buildGraphPhasePatches(graph.phase_marks.items, &patch_buf);
             if (patches.len > 0) {
@@ -4058,6 +4110,7 @@ pub fn waitAndReadBatchTokens(
 
 pub fn forwardMegakernelStep(self: anytype, it: types.BatchSeqItem, out_tok: *u32) !void {
     const prof_opt = self.prof;
+    errdefer if (prof_opt) |p| p.endKernelTraceStep(0, false);
     const t0_ns: u64 = if (prof_opt != null) prof_mod.nowMonotonicNs() else 0;
     const mc = &self.w.mc;
     const w: usize = @intCast(self.tp_world);
@@ -4307,7 +4360,7 @@ fn submitVerifyHeadAndFinish(
             tp_capturing[0] = false;
             active_capture.* = false;
             const ple_base: u64 = if (ple_async_active.*) self.ple_worker.ple_stage_vas[0][ple_buf_used] else 0;
-            tp_entries[0].graph.applyPatchesExWithLen(pos_arr[0..1], tok_len_arr[0..1], rand_arr[0..1], ple_base, ple_e_stride);
+            tp_entries[0].graph.applyPatchesExWithLenAndBank(pos_arr[0..1], tok_len_arr[0..1], rand_arr[0..1], ple_base, ple_e_stride, verify.base_bank);
             try replayGraphRank(self, 0, rk.q, &tp_entries[0].graph, rk.sig);
             self.graph_captures += 1;
         } else {
@@ -4370,7 +4423,7 @@ fn submitVerifyHeadAndFinish(
                 try self.device.endGraphCapture(rk.q);
                 tp_capturing[r] = false;
                 const ple_base: u64 = if (ple_async_active.*) self.ple_worker.ple_stage_vas[r][ple_buf_used] else 0;
-                tp_entries[r].graph.applyPatchesExWithLen(pos_arr[0..1], tok_len_arr[0..1], rand_arr[0..1], ple_base, ple_e_stride);
+                tp_entries[r].graph.applyPatchesExWithLenAndBank(pos_arr[0..1], tok_len_arr[0..1], rand_arr[0..1], ple_base, ple_e_stride, verify.base_bank);
                 try replayGraphRank(self, r, rk.q, &tp_entries[r].graph, rk.sig);
             }
             active_capture.* = false;
@@ -4418,6 +4471,7 @@ fn forwardBatchImpl(
     }
 
     const prof_opt = self.prof;
+    errdefer if (prof_opt) |p| p.endKernelTraceStep(0, false);
     const t0_ns: u64 = if (prof_opt != null) prof_mod.nowMonotonicNs() else 0;
     const w: usize = @intCast(self.tp_world);
     const mc = &self.w.mc;
@@ -4586,7 +4640,6 @@ fn forwardBatchImpl(
                 (if (n_sample == 0) @as(u8, 3) else @as(u8, 4))
             else
                 0,
-            .base_bank = if (verify_opt) |vo| if (vo.num_banks > 0) vo.base_bank else 0 else 0,
             .ple_mode = ple_mode,
         };
         const rk0_g = self.rankAt(0);
@@ -4632,10 +4685,11 @@ fn forwardBatchImpl(
                     }
                 }
             }
+            const cur_base_bank: u32 = if (verify_opt) |vo| vo.base_bank else 0;
             for (0..w) |r| {
                 const rk = self.rankAt(r);
                 const ple_base: u64 = if (ple_async_active) self.ple_worker.ple_stage_vas[r][ple_buf_used] else 0;
-                tp_entries[r].graph.applyPatchesExWithLen(pos_arr[0..items.len], tok_len_arr[0..items.len], rand_arr[0..items.len], ple_base, ple_e_stride);
+                tp_entries[r].graph.applyPatchesExWithLenAndBank(pos_arr[0..items.len], tok_len_arr[0..items.len], rand_arr[0..items.len], ple_base, ple_e_stride, cur_base_bank);
                 try replayGraphRank(self, r, rk.q, &tp_entries[r].graph, if (w > 1 and any_stochastic) null else rk.sig);
             }
             self.graph_hits += 1;
@@ -4695,6 +4749,7 @@ fn forwardBatchImpl(
         if (prof_opt) |p| {
             p.resetStepPhaseMarks();
             if (!active_capture) {
+                p.beginKernelTraceStep();
                 if (p.allocPhaseSignal(.step_total)) |ssig| {
                     try self.device.submitBarrierEx(self.rankAt(0).q, &.{}, ssig, .{ .barrier = false, .acquire = .none, .release = .agent, .suppress_doorbell = true });
                 }
@@ -4801,7 +4856,7 @@ fn forwardBatchImpl(
                     }
                 }
                 switch (lw.attn) {
-                    .gdn => |*gw| try submitLayerGdn(self, rk, lw, gw, items, m_tot, verify_opt),
+                    .gdn => |*gw| try submitLayerGdn(self, rk, lw, gw, items, m_tot, if (active_capture) tp_entries[r] else null, verify_opt),
                     .qsa => |*qw| try submitLayerQsa(self, rk, lw, qw, items, m_tot, r, if (active_capture) tp_entries[r] else null, verify_opt),
                 }
                 if (r == 0) {
@@ -4818,6 +4873,7 @@ fn forwardBatchImpl(
 
             if (w > 1) {
                 try self.tp_group.?.allReduceF16Async(sub_out_vas[0..w], sub_out_vas[0..w], @as(usize, m_tot) * @as(usize, H), self.tp_queues[0..w]);
+                try markRank0Phase(self, .all_reduce, emit_phase, if (active_capture) tp_entries[0] else null);
             }
 
             const is_last_layer = (l + 1 == num_layers);
@@ -4828,7 +4884,7 @@ fn forwardBatchImpl(
                 self.rankAt(0).w.final_hc_norm.va
             else
                 0;
-            s_hat_ready = try submitLayerMoe(self, l, m_tot, w, &sub_out_vas, is_last_layer, next_has_ple, next_attn_norm_va);
+            s_hat_ready = try submitLayerMoe(self, l, m_tot, w, &sub_out_vas, is_last_layer, next_has_ple, next_attn_norm_va, emit_phase, if (active_capture) tp_entries[0] else null);
             if (self.dflash2_capture_active) {
                 for (0..self.dflash2_num_aux) |ai| {
                     if (l == self.dflash2_target_layers[ai]) {
@@ -4849,13 +4905,8 @@ fn forwardBatchImpl(
                     }
                 }
             }
-            if (emit_phase) {
-                if (prof_opt.?.allocPhaseSignal(.moe)) |ps| {
-                    try self.device.submitBarrierEx(self.rankAt(0).q, &.{}, ps, .{ .barrier = false, .acquire = .none, .release = .agent, .suppress_doorbell = true });
-                }
-            } else if (active_capture) {
-                try tp_entries[0].graph.markPhase(@intFromEnum(prof_mod.PhaseId.moe));
-            }
+            const end_moe_phase: prof_mod.PhaseId = if (w > 1) .hc_in else .moe;
+            try markRank0Phase(self, end_moe_phase, emit_phase, if (active_capture) tp_entries[0] else null);
         }
 
         if (verify_opt) |vo| {
@@ -4877,6 +4928,7 @@ fn forwardBatchImpl(
             );
         } else if (n_sample == 0) {
             const can_defer_wait = (!active_capture) and (!self.mtp_capture_sync) and (!self.dflash2_capture_active) and
+                (prof_opt == null or !prof_opt.?.wantPhases()) and
                 (self.w.expert_pager == null) and
                 (vis_cnt == 0) and
                 (mrope_src == null) and
@@ -4895,12 +4947,13 @@ fn forwardBatchImpl(
                 return;
             }
             if (active_capture) {
+                const cur_base_bank: u32 = if (verify_opt) |vo| vo.base_bank else 0;
                 for (0..w) |r| {
                     const rk = self.rankAt(r);
                     try self.device.endGraphCapture(rk.q);
                     tp_capturing[r] = false;
                     const ple_base: u64 = if (ple_async_active) self.ple_worker.ple_stage_vas[r][ple_buf_used] else 0;
-                    tp_entries[r].graph.applyPatchesExWithLen(pos_arr[0..1], tok_len_arr[0..1], rand_arr[0..1], ple_base, ple_e_stride);
+                    tp_entries[r].graph.applyPatchesExWithLenAndBank(pos_arr[0..1], tok_len_arr[0..1], rand_arr[0..1], ple_base, ple_e_stride, cur_base_bank);
                     try replayGraphRank(self, r, rk.q, &tp_entries[r].graph, rk.sig);
                 }
                 active_capture = false;
@@ -4922,6 +4975,7 @@ fn forwardBatchImpl(
                 const sig_ts = self.device.readSignalTs(self.rankAt(0).sig);
                 const step_end_ts = if (sig_ts.end_ts != 0) sig_ts.end_ts else sig_ts.start_ts;
                 const gpu_dt = p.harvestPhaseSignals(step_end_ts);
+                p.endKernelTraceStep(0, true);
                 finishProfBatchStep(p, self, items, t0_ns, gpu_dt, graph_replayed, ple_ns_chunk);
             }
             return;
@@ -4946,6 +5000,7 @@ fn forwardBatchImpl(
             const sig_ts = self.device.readSignalTs(self.rankAt(0).sig);
             const step_end_ts = if (sig_ts.end_ts != 0) sig_ts.end_ts else sig_ts.start_ts;
             const gpu_dt = p.harvestPhaseSignals(step_end_ts);
+            p.endKernelTraceStep(0, true);
             finishProfBatchStep(p, self, items, t0_ns, gpu_dt, graph_replayed, 0);
         }
         return;
@@ -4957,6 +5012,7 @@ fn forwardBatchImpl(
         const sig_ts = self.device.readSignalTs(self.rankAt(0).sig);
         const step_end_ts = if (sig_ts.end_ts != 0) sig_ts.end_ts else sig_ts.start_ts;
         const gpu_dt = p.harvestPhaseSignals(step_end_ts);
+        p.endKernelTraceStep(0, true);
         if (w > 1) {
             var min_ts: u64 = std.math.maxInt(u64);
             var max_ts: u64 = 0;

@@ -59,6 +59,7 @@ pub const Hi2V6Kernels = struct {
     gemm_a8_bm16: hal.KernelDesc,
     gemm_a8_bm64: hal.KernelDesc,
     gemm_a8_bm64_bn128: hal.KernelDesc,
+    gemm_a8_bm64_bn128_plain8: hal.KernelDesc,
     gemm_a8_splitk: hal.KernelDesc,
     gemm_a8_bm16_splitk: hal.KernelDesc,
     gemm_a8_bm64_splitk: hal.KernelDesc,
@@ -91,6 +92,7 @@ pub fn loadHi2V6Kernels(
         .gemm_a8_bm16 = try device.getKernel(v6_mod, "hix2_v6_gemm_a8_bm16"),
         .gemm_a8_bm64 = try device.getKernel(v6_mod, "hix2_v6_gemm_a8_bm64"),
         .gemm_a8_bm64_bn128 = try device.getKernel(v6_mod, "hix2_v6_gemm_a8_bm64_bn128"),
+        .gemm_a8_bm64_bn128_plain8 = try device.getKernel(v6_mod, "hix2_v6_gemm_a8_bm64_bn128_plain8"),
         .gemm_a8_splitk = try device.getKernel(v6_mod, "hix2_v6_gemm_a8_splitk"),
         .gemm_a8_bm16_splitk = try device.getKernel(v6_mod, "hix2_v6_gemm_a8_bm16_splitk"),
         .gemm_a8_bm64_splitk = try device.getKernel(v6_mod, "hix2_v6_gemm_a8_bm64_splitk"),
@@ -450,7 +452,7 @@ fn runV6DenseCase(
             const kern = switch (mode) {
                 .gemm16 => k6.gemm_a8_bm16,
                 .gemm64 => k6.gemm_a8_bm64,
-                .gemm64_bn128 => k6.gemm_a8_bm64_bn128,
+                .gemm64_bn128 => if ((desc_host[0].flags & abi.HIX2_HI2V6_FLAG_SOA) != 0 and desc_host[0].uniform_cid == 23) k6.gemm_a8_bm64_bn128_plain8 else k6.gemm_a8_bm64_bn128,
                 .gemm16_sk => k6.gemm_a8_bm16_splitk,
                 .gemm32_sk => k6.gemm_a8_splitk,
                 .gemm64_sk => k6.gemm_a8_bm64_splitk,
@@ -1199,6 +1201,8 @@ pub fn runTestHi2V6Suite(
     try runV6DenseCase(allocator, device, q, sig, k5, k6, arena, "v61_gemm64_bn128_cid20_cid18_m64_blk128", 64, 256, 2560, &.{ 20, 18 }, 128, true, false, 128, .gemm64_bn128, false, out);
     try runV6DenseCase(allocator, device, q, sig, k5, k6, arena, "v61_gemm64_bn128_cid9_m96_tail_f32", 96, 192, 512, &.{ 9, 18 }, 1, true, false, 256, .gemm64_bn128, true, out);
     try runV6DenseCase(allocator, device, q, sig, k5, k6, arena, "v6_gemm64_bn128_mixed_cb3_m80_noblk", 80, 384, 384, &.{ 9, 23, 12, 16, 22, 32 }, 1, true, true, 0, .gemm64_bn128, false, out);
+    try runV6DenseCase(allocator, device, q, sig, k5, k6, arena, "v61_gemm64_bn128_plain8_m64_blk128", 64, 256, 2560, &.{23}, 128, true, false, 128, .gemm64_bn128, false, out);
+    try runV6DenseCase(allocator, device, q, sig, k5, k6, arena, "v61_gemm64_bn128_plain8_m96_f32", 96, 256, 512, &.{23}, 1, true, false, 128, .gemm64_bn128, true, out);
     try runV6MoeCase(allocator, device, q, sig, k5, k6, arena, "v61_moe_cid20_gemm64_bn128_w13_blk128", 8, 48, 4, 640, 2560, 4, 20, 128, 128, true, 0, .gemm64_bn128, out);
     try runV6MoeCase(allocator, device, q, sig, k5, k6, arena, "v61_moe_cid18_gemm64_bn128_w2_k384_noblk", 8, 48, 4, 2560, 384, 1, 18, 0, 128, true, 0, .gemm64_bn128, out);
     try runV6MoeCase(allocator, device, q, sig, k5, k6, arena, "v61_moe_cid9_gemm64_bn128_tail_n192", 8, 48, 2, 192, 512, 2, 9, 128, 1, true, 0, .gemm64_bn128, out);

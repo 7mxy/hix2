@@ -1668,8 +1668,8 @@ pub fn selectQwen4PrefillChunk(
     scratch_bytes_per_tok: u64,
 ) u32 {
     const tp = @max(@as(u32, 1), tp_world);
-    const cap: u32 = if (tp >= 4) 2048 else @min(@as(u32, 1024), 768 +| (tp - 1) * 128);
-    const mult: u32 = if (tp >= 4) 29 else @min(@as(u32, 16), 11 +| (tp - 1) * 2);
+    const cap: u32 = if (tp >= 4) 4096 else @min(@as(u32, 1024), 768 +| (tp - 1) * 128);
+    const mult: u32 = if (tp >= 4) 57 else @min(@as(u32, 16), 11 +| (tp - 1) * 2);
     return chunk_policy.selectPrefillChunk(.{
         .cu_count = cu_count,
         .tp_world = tp_world,
@@ -1685,7 +1685,7 @@ test "selectQwen4PrefillChunk scales TP=4 cap cleanly while keeping TP=1 at 768"
     const c_tp1 = selectQwen4PrefillChunk(72, 1, 0, 0, 0);
     const c_tp4 = selectQwen4PrefillChunk(72, 4, 0, 0, 0);
     try std.testing.expectEqual(@as(u32, 768), c_tp1);
-    try std.testing.expectEqual(@as(u32, 2048), c_tp4);
+    try std.testing.expectEqual(@as(u32, 4096), c_tp4);
 
     // Bounded scratch VRAM shrinks chunk safely below cap
     const c_tight = selectQwen4PrefillChunk(72, 4, 512 * 1024 * 1024, 128 * 1024 * 1024, 1024 * 1024);

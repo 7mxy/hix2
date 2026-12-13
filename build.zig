@@ -479,6 +479,12 @@ fn buildAllHipModulesForArch(
             .forbid_insns = &.{"flat_load_|flat_store_"},
         },
         .{
+            .name = "hix2_v6_gemm_a8_bm64_bn128_plain8",
+            .max_vgprs = "128",
+            .require_insns = if (is_rdna3) &.{WMMA_IU8} else &.{DOT4_I8},
+            .forbid_insns = &.{"flat_load_|flat_store_"},
+        },
+        .{
             .name = "hix2_v6_gemm_a8_splitk",
             .max_vgprs = "160",
             .require_insns = if (is_rdna3) &.{ "v_perm_b32", WMMA_IU8 } else &.{ "v_perm_b32", DOT4_I8 },
@@ -620,6 +626,8 @@ fn buildAllHipModulesForArch(
         .{ .name = "hix2_qwen4_qsa_attn_prefill_split_f16", .max_vgprs = if (is_rdna3) "256" else "160", .require_insns = &.{if (is_rdna3) WMMA_F16 else DOT2_F16}, .forbid_insns = &.{"flat_load_|flat_store_"} },
         .{ .name = "hix2_qwen4_qsa_attn_prefill_bm16_f16", .max_vgprs = if (is_rdna3) "256" else "160", .require_insns = &.{if (is_rdna3) WMMA_F16 else DOT2_F16}, .forbid_insns = &.{"flat_load_|flat_store_"} },
         .{ .name = "hix2_qwen4_qsa_attn_prefill_bm16_split_f16", .max_vgprs = if (is_rdna3) "256" else "160", .require_insns = &.{if (is_rdna3) WMMA_F16 else DOT2_F16}, .forbid_insns = &.{"flat_load_|flat_store_"} },
+        .{ .name = "hix2_qwen4_qsa_attn_prefill_bm16_p1_f16", .max_vgprs = if (is_rdna3) "256" else "128", .require_insns = &.{if (is_rdna3) WMMA_F16 else DOT2_F16}, .forbid_insns = &.{"flat_load_|flat_store_"} },
+        .{ .name = "hix2_qwen4_qsa_attn_prefill_bm16_p1_split_f16", .max_vgprs = if (is_rdna3) "256" else "128", .require_insns = &.{if (is_rdna3) WMMA_F16 else DOT2_F16}, .forbid_insns = &.{"flat_load_|flat_store_"} },
         .{ .name = "hix2_qwen4_qsa_attn_reduce_f16", .max_vgprs = "48", .forbid_insns = &.{"flat_load_|flat_store_"} },
     });
 

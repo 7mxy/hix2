@@ -811,6 +811,7 @@ __device__ __forceinline__ void v6_lds_barrier() {
 // Transposed grid: blockIdx.x = nb (ceil(N/128)), blockIdx.y = mb (M-tile or cta_info index).
 // Keeps only out[4][8] (32 VGPRs) live across chunks and scopes acc[4][8] (32 VGPRs) inside the
 // compute phase so gfx1030 stays <=128 VGPRs (8 waves/SIMD, 0 spills, 0 scratch).
+template <bool IS_PLAIN8_SOA>
 __device__ __forceinline__ void v6_gemm_a8_bm64_bn128_impl(Hix2V5GemmA8Args args) {
     const bool is_routed = (args.cta_info_va != 0ull);
     const uint32_t nb = static_cast<uint32_t>(blockIdx.x);
@@ -889,15 +890,19 @@ __device__ __forceinline__ void v6_gemm_a8_bm64_bn128_impl(Hix2V5GemmA8Args args
     const bool aok = w_act_a && (atk >= 0);
 
     const int total_rows = static_cast<int>(__builtin_amdgcn_readfirstlane(desc->r_total));
-    if ((desc->flags & HIX2_HI2V6_FLAG_SOA) != 0u) return;
+    if constexpr (IS_PLAIN8_SOA) {
+        if ((desc->flags & HIX2_HI2V6_FLAG_SOA) == 0u || desc->uniform_cid != 23) return;
+    } else {
+        if ((desc->flags & HIX2_HI2V6_FLAG_SOA) != 0u) return;
+    }
     const bool has_cb3 = ((desc->flags & HIX2_HI2V6_FLAG_HAS_CB3) != 0u);
     const bool has_blk_scale = (__builtin_amdgcn_readfirstlane((desc->blk_scale_va != 0ull && desc->blk_k >= HIX2_HI2V6_TILE_W) ? 1u : 0u) != 0u);
     const int tiles_per_blk = has_blk_scale ? static_cast<int>(__builtin_amdgcn_readfirstlane(desc->blk_k / HIX2_HI2V6_TILE_W)) : 0;
     const int n_blk_k = (has_blk_scale && tiles_per_blk > 0) ? ((n_kt + tiles_per_blk - 1) / tiles_per_blk) : 0;
 
     G_CPTR(uint32_t) codes = reinterpret_cast<G_CPTR(uint32_t)>(desc->codes_va);
-    G_CPTR(uint32_t) tile_off = reinterpret_cast<G_CPTR(uint32_t)>(desc->tile_off_va);
-    G_CPTR(uint8_t) tile_cid = reinterpret_cast<G_CPTR(uint8_t)>(desc->tile_cid_va);
+    G_CPTR(uint32_t) tile_off = IS_PLAIN8_SOA ? nullptr : reinterpret_cast<G_CPTR(uint32_t)>(desc->tile_off_va);
+    G_CPTR(uint8_t) tile_cid = IS_PLAIN8_SOA ? nullptr : reinterpret_cast<G_CPTR(uint8_t)>(desc->tile_cid_va);
 
     union {
         int32_t i[4][8];
@@ -939,25 +944,42 @@ __device__ __forceinline__ void v6_gemm_a8_bm64_bn128_impl(Hix2V5GemmA8Args args
         const int rem_kt = n_kt - kt_base;
         const int n_tiles_load = (rem_kt < 8) ? rem_kt : 8;
         if (w_live) {
-            uint32_t toff_lane = 0u;
-            uint32_t tcid_lane = 0u;
-            if (static_cast<int>(lane) < n_tiles_load) {
-                const int tid_tile = rt_w * n_kt + kt_base + static_cast<int>(lane);
-                toff_lane = tile_off[tid_tile];
-                tcid_lane = static_cast<uint32_t>(tile_cid[tid_tile]);
-            }
-            #pragma nounroll
-            for (int kb = 0; kb < n_tiles_load; kb += 4) {
-                const int b_cnt = (n_tiles_load - kb < 4) ? (n_tiles_load - kb) : 4;
-                v6_coop_decode_batch4(
-                    desc, codes, has_cb3, lane, toff_lane, tcid_lane, kb, b_cnt,
-                    [&](int t, uint32_t q0, uint32_t q1) __attribute__((always_inline)) {
-                        const int kt_loc = kb + t;
-                        const int row = wave * 16 + static_cast<int>(lane >> 1);
-                        const int kw0 = kt_loc * 4 + static_cast<int>((lane & 1u) * 2u);
-                        lds_w[kw0 + 0][row] = q0;
-                        lds_w[kw0 + 1][row] = q1;
-                    });
+            if constexpr (IS_PLAIN8_SOA) {
+                const uint32_t kt_loc = lane & 7u;
+                const uint32_t g = lane >> 3;
+                const size_t rt_base_off = static_cast<size_t>(rt_w) * 64ull * static_cast<size_t>(n_kt) +
+                    static_cast<size_t>(kt_base) + kt_loc;
+                const bool kt_live = (static_cast<int>(kt_loc) < n_tiles_load);
+                const int row_base = wave * 16;
+                #pragma nounroll
+                for (int i = 0; i < 16; ++i) {
+                    const int widx = i * 4 + static_cast<int>(g);
+                    const int r_sub = widx >> 2;
+                    const int kw_sub = widx & 3;
+                    const uint32_t wv = kt_live ? codes[rt_base_off + static_cast<size_t>(widx) * n_kt] : 0u;
+                    lds_w[static_cast<int>(kt_loc) * 4 + kw_sub][row_base + r_sub] = wv;
+                }
+            } else {
+                uint32_t toff_lane = 0u;
+                uint32_t tcid_lane = 0u;
+                if (static_cast<int>(lane) < n_tiles_load) {
+                    const int tid_tile = rt_w * n_kt + kt_base + static_cast<int>(lane);
+                    toff_lane = tile_off[tid_tile];
+                    tcid_lane = static_cast<uint32_t>(tile_cid[tid_tile]);
+                }
+                #pragma nounroll
+                for (int kb = 0; kb < n_tiles_load; kb += 4) {
+                    const int b_cnt = (n_tiles_load - kb < 4) ? (n_tiles_load - kb) : 4;
+                    v6_coop_decode_batch4(
+                        desc, codes, has_cb3, lane, toff_lane, tcid_lane, kb, b_cnt,
+                        [&](int t, uint32_t q0, uint32_t q1) __attribute__((always_inline)) {
+                            const int kt_loc = kb + t;
+                            const int row = wave * 16 + static_cast<int>(lane >> 1);
+                            const int kw0 = kt_loc * 4 + static_cast<int>((lane & 1u) * 2u);
+                            lds_w[kw0 + 0][row] = q0;
+                            lds_w[kw0 + 1][row] = q1;
+                        });
+                }
             }
         } else {
             const int row = wave * 16 + static_cast<int>(lane >> 1);
@@ -2111,7 +2133,16 @@ extern "C" __global__ __launch_bounds__(256)
 extern "C" __global__ __launch_bounds__(256) __attribute__((amdgpu_waves_per_eu(8, 8)))
 #endif
 void hix2_v6_gemm_a8_bm64_bn128(Hix2V5GemmA8Args args) {
-    v6_gemm_a8_bm64_bn128_impl(args);
+    v6_gemm_a8_bm64_bn128_impl<false>(args);
+}
+
+#if defined(HIX2_RDNA3)
+extern "C" __global__ __launch_bounds__(256)
+#else
+extern "C" __global__ __launch_bounds__(256, 2)
+#endif
+void hix2_v6_gemm_a8_bm64_bn128_plain8(Hix2V5GemmA8Args args) {
+    v6_gemm_a8_bm64_bn128_impl<true>(args);
 }
 
 extern "C" __global__ __launch_bounds__(256)

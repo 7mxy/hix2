@@ -572,19 +572,19 @@ pub fn runTestQwen4Tp(
                 .mtp_model_path = fn_mtp_path,
             }, w_u32, topo, gpu_ids, null);
             defer eng_fn_vm.deinit();
-            if (eng_fn_vm.verify_mega_worker == null or eng_fn_vm.mtp == null) return error.VerificationFailed;
+            if ((!no_mega_env and eng_fn_vm.verify_mega_worker == null) or eng_fn_vm.mtp == null) return error.VerificationFailed;
             for (eng_fn_vm.mtp.?.slots) |*ms| {
                 ms.sched.max_draft = 5;
                 ms.sched.probe_k = 5;
                 ms.sched.ema_accept = 1.0;
             }
             const res = try collectTpPromptTokens(allocator, eng_fn_vm, &fn_prompt, fn_gen);
-            fn_vm_steps = eng_fn_vm.verify_mega_worker.?.steps_executed;
+            fn_vm_steps = if (eng_fn_vm.verify_mega_worker) |vmw| vmw.steps_executed else 0;
             fn_spec_steps = eng_fn_vm.total_spec_steps;
             break :blk_v res;
         };
         defer allocator.free(fn_vm_toks);
-        if (!std.mem.eql(u32, fn_eager_toks, fn_vm_toks) or fn_vm_steps == 0 or fn_spec_steps == 0) {
+        if (!std.mem.eql(u32, fn_eager_toks, fn_vm_toks) or (!no_mega_env and fn_vm_steps == 0) or fn_spec_steps == 0) {
             try out.print(
                 "[FAIL] qwen4_tp flash_next verify_mega parity (tp=4): vm_steps={d} spec_steps={d}\n  eager={any}\n  vm   ={any}\n",
                 .{ fn_vm_steps, fn_spec_steps, fn_eager_toks, fn_vm_toks },

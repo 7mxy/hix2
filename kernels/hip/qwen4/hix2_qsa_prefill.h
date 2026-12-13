@@ -3897,7 +3897,7 @@ __device__ __forceinline__ void hix2_qsa_prefill_bm16_rdna2_pass(
 }
 #endif
 
-template <bool IsSplit>
+template <bool IsSplit, uint32_t kMaxPasses = 2u>
 __device__ __forceinline__ void hix2_qsa_prefill_bm16_impl(
     uint32_t t0,
     uint32_t kh,
@@ -3942,6 +3942,7 @@ __device__ __forceinline__ void hix2_qsa_prefill_bm16_impl(
     hix2_lds_barrier();
 
 #if defined(HIX2_RDNA3)
+    (void)kMaxPasses;
     if (kv_mode == HIX2_KV_MODE_FP16) {
         hix2_qsa_prefill_bm16_core<IsSplit, true>(s_lds);
     } else {
@@ -3949,9 +3950,9 @@ __device__ __forceinline__ void hix2_qsa_prefill_bm16_impl(
     }
 #else
     if (kv_mode == HIX2_KV_MODE_FP16) {
-        hix2_qsa_prefill_bm16_rdna2_pass<IsSplit, true, 2u, 8u>(s_lds, s_lds.params);
+        hix2_qsa_prefill_bm16_rdna2_pass<IsSplit, true, kMaxPasses, 8u>(s_lds, s_lds.params);
     } else {
-        hix2_qsa_prefill_bm16_rdna2_pass<IsSplit, false, 2u, 8u>(s_lds, s_lds.params);
+        hix2_qsa_prefill_bm16_rdna2_pass<IsSplit, false, kMaxPasses, 8u>(s_lds, s_lds.params);
     }
 #endif
 }

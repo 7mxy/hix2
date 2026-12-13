@@ -543,6 +543,9 @@ fn buildAllHipModulesForArch(
         .{ .name = "hix2_qwen4_hc_inj_f16", .max_vgprs = "48", .require_insns = &.{DOT2_F16}, .forbid_insns = &.{"flat_load_|flat_store_"} },
         .{ .name = "hix2_qwen4_hc_up_gate_mix_32x64_f16", .max_vgprs = if (is_rdna3) "136" else "112", .require_insns = &.{if (is_rdna3) WMMA_F16 else DOT2_F16}, .forbid_insns = &.{"flat_load_|flat_store_"} },
         .{ .name = "hix2_qwen4_hc_up_gate_mix_64x64_f16", .max_vgprs = if (is_rdna3) "240" else "200", .require_insns = &.{if (is_rdna3) WMMA_F16 else DOT2_F16}, .forbid_insns = &.{"flat_load_|flat_store_"} },
+        .{ .name = "hix2_qwen4_hc_quant_rows_i8", .max_vgprs = "48", .forbid_insns = &.{"flat_load_|flat_store_"} },
+        .{ .name = "hix2_qwen4_hc_up_gate_mix_64x64_i8", .max_vgprs = if (is_rdna3) "160" else "128", .require_insns = &.{DOT4_I8}, .forbid_insns = &.{"flat_load_|flat_store_"} },
+        .{ .name = "hix2_qwen4_hc_up_gate_mix_64x128_i8", .max_vgprs = if (is_rdna3) "160" else "128", .require_insns = &.{DOT4_I8}, .forbid_insns = &.{"flat_load_|flat_store_"} },
     });
 
     _ = buildHipHsacoModule(b, kir_exe, llvm_bin, rocm_path, gpu_arch, multi_arch, "kernels/hip/lfm3/lfm3_block.hip", "lfm3_block", isa_audit_step, &.{
@@ -763,6 +766,12 @@ fn buildAllHipModulesForArch(
         },
         .{
             .name = "hix2_qwen4_verify_megakernel_v6_tp",
+            .max_vgprs = if (is_rdna3) "144" else "128",
+            .require_insns = &.{ DOT2_F16, DOT4_I8, "v_perm_b32", "global_atomic_add|flat_atomic_add" },
+            .forbid_insns = &.{"flat_load_|flat_store_"},
+        },
+        .{
+            .name = "hix2_qwen4_verify_megakernel_v6_tp_prof",
             .max_vgprs = if (is_rdna3) "144" else "128",
             .require_insns = &.{ DOT2_F16, DOT4_I8, "v_perm_b32", "global_atomic_add|flat_atomic_add" },
             .forbid_insns = &.{"flat_load_|flat_store_"},

@@ -986,8 +986,12 @@ pub const Qwen4Engine = struct {
                         bank_alloced += 1;
                         rr.populateVerifyBankLayerStates(rk.slots, rk.w.layers, @intCast(bi), rk.kv_pager, bank_sls[bi]);
                     }
+                    const verify_prof = (std.c.getenv("HIX2_MTP_PROF") != null);
                     const verify_k = if (is_tp)
-                        (if (is_v6) rk.k.verify_megakernel_v6_tp else rk.k.verify_megakernel_tp)
+                        (if (is_v6)
+                            (if (verify_prof) rk.k.verify_megakernel_v6_tp_prof else rk.k.verify_megakernel_v6_tp)
+                        else
+                            rk.k.verify_megakernel_tp)
                     else if (is_v6)
                         rk.k.verify_megakernel_v6
                     else

@@ -360,6 +360,29 @@ struct Hix2Qwen4HcUpGateMixArgs {
     uint32_t pad;
 };
 
+struct Hix2Qwen4HcQuantRowsI8Args {
+    uint64_t x_va;
+    uint64_t out_i8_va;
+    uint64_t out_sc_va;
+    uint32_t n_rows;
+    uint32_t k_cols;
+};
+
+struct Hix2Qwen4HcUpGateMixI8Args {
+    uint64_t s_hat_va;
+    uint64_t hc_u_i8_va;
+    uint64_t hc_u_sc_va;
+    uint64_t up_w_i8_va;
+    uint64_t up_w_sc_va;
+    uint64_t out_va;
+    uint32_t m_tokens;
+    uint32_t hidden_size;
+    uint32_t hc_count;
+    uint32_t r_hc;
+    float inv_hc;
+    uint32_t pad;
+};
+
 struct Hix2Qwen4MoeHcCombineArgs {
     uint64_t x_va;
     uint64_t routed_outs_va;
@@ -1494,6 +1517,8 @@ static_assert(sizeof(struct Hix2Qwen4MoeCombineEpArgs) == 80, "Hix2Qwen4MoeCombi
 static_assert(sizeof(struct Hix2Qwen4EmbedInt8Args) == 48, "Hix2Qwen4EmbedInt8Args size");
 static_assert(sizeof(struct Hix2Qwen4HcDownSiluInjArgs) == 64, "Hix2Qwen4HcDownSiluInjArgs size");
 static_assert(sizeof(struct Hix2Qwen4HcUpGateMixArgs) == 56, "Hix2Qwen4HcUpGateMixArgs size");
+static_assert(sizeof(struct Hix2Qwen4HcQuantRowsI8Args) == 32, "Hix2Qwen4HcQuantRowsI8Args size");
+static_assert(sizeof(struct Hix2Qwen4HcUpGateMixI8Args) == 72, "Hix2Qwen4HcUpGateMixI8Args size");
 static_assert(sizeof(struct Hix2Qwen4MoeHcCombineArgs) == 80, "Hix2Qwen4MoeHcCombineArgs size");
 static_assert(sizeof(struct Hix2Qwen4GdnRecurrenceArgs) == 88, "Hix2Qwen4GdnRecurrenceArgs size");
 static_assert(sizeof(struct Hix2Qwen4GdnNormGateArgs) == 56, "Hix2Qwen4GdnNormGateArgs size");

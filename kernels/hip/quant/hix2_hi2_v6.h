@@ -146,15 +146,21 @@ __device__ __forceinline__ uint32_t hix2_v6_vz_from_v(uint32_t) {
 }
 #endif
 
-__device__ __forceinline__ uint32_t hix2_v6_decode_cid18_k_luts(
-    uint32_t x_win, uint32_t fw, uint32_t k, uint32_t a1, uint32_t b1) {
+__device__ __forceinline__ uint32_t hix2_v6_decode_cid18_k_luts_fw4(
+    uint32_t x_win, uint32_t fw4, uint32_t k, uint32_t a1, uint32_t b1) {
     const uint32_t a = hix2_v6_umul24(x_win, k);
     const uint32_t ia = (a >> 5) & 0x07070707u;
     const uint32_t ib = (a >> 1) & 0x07070707u;
     const uint32_t va = hix2_v_perm_u32(a1, kHix2V6Cid18Lut[0], ia);
     const uint32_t vb = hix2_v_perm_u32(b1, kHix2V6Cid18Lut[2], ib);
-    const uint32_t fw5 = (fw << 2) + fw;
-    return (((fw5 << 2) + va) + vb) ^ 0x80808080u;
+    uint32_t fw20 = 0u;
+    asm("v_lshl_add_u32 %0, %1, 2, %1" : "=v"(fw20) : "v"(fw4));
+    return ((fw20 + va) + vb) ^ 0x80808080u;
+}
+
+__device__ __forceinline__ uint32_t hix2_v6_decode_cid18_k_luts(
+    uint32_t x_win, uint32_t fw, uint32_t k, uint32_t a1, uint32_t b1) {
+    return hix2_v6_decode_cid18_k_luts_fw4(x_win, fw << 2, k, a1, b1);
 }
 
 __device__ __forceinline__ uint32_t hix2_v6_decode_cid18_k(uint32_t x_win, uint32_t fw, uint32_t k) {
@@ -182,12 +188,12 @@ __device__ __forceinline__ void hix2_v6_decode_p4sum_luts_raw(
     const uint32_t va_hi = hix2_v_perm_u32(l3, kHix2V6Cid20Lut[2], ia);
     const uint32_t msa = a & 0x80808080u;
     const uint32_t ma = msa - (msa >> 7);
-    va_out = (va_hi & ma) | (va_lo & ~ma);
+    asm("v_bfi_b32 %0, %1, %2, %3" : "=v"(va_out) : "v"(ma), "v"(va_hi), "v"(va_lo));
     const uint32_t vb_lo = hix2_v_perm_u32(l5, kHix2V6Cid20Lut[4], ib);
     const uint32_t vb_hi = hix2_v_perm_u32(l7, kHix2V6Cid20Lut[6], ib);
     const uint32_t msb = (a << 4) & 0x80808080u;
     const uint32_t mb = msb - (msb >> 7);
-    vb_out = (vb_hi & mb) | (vb_lo & ~mb);
+    asm("v_bfi_b32 %0, %1, %2, %3" : "=v"(vb_out) : "v"(mb), "v"(vb_hi), "v"(vb_lo));
 }
 
 __device__ __forceinline__ uint32_t hix2_v6_decode_cid20_k_luts_fw5(

@@ -47,12 +47,23 @@ pub fn readPackVramInfo(
     const w: u32 = @max(@as(u32, 1), tp_world);
     const sh = try types.Qwen4ShardingPlan.init(&mc, w, 0);
     const vis_bytes = visionVramBytes(&mc, stream.getEntry("vis.patch_w") != null);
+    const hc_i8_bytes = computeHcUpI8Overhead(&mc, sh);
     return .{
         .mc = mc,
-        .full_weights_bytes = types.computeWeightVramBytesTpEx(stream.entries, mc.n_routed_experts, false, w, sh.shard_qsa_kv, false) + vis_bytes,
-        .offloaded_weights_bytes = types.computeWeightVramBytesTpEx(stream.entries, mc.n_routed_experts, true, w, sh.shard_qsa_kv, false) + vis_bytes,
+        .full_weights_bytes = types.computeWeightVramBytesTpEx(stream.entries, mc.n_routed_experts, false, w, sh.shard_qsa_kv, false) + vis_bytes + hc_i8_bytes,
+        .offloaded_weights_bytes = types.computeWeightVramBytesTpEx(stream.entries, mc.n_routed_experts, true, w, sh.shard_qsa_kv, false) + vis_bytes + hc_i8_bytes,
         .has_mtp = stream.getEntry("mtp.fc_embedding") != null,
     };
+}
+
+fn computeHcUpI8Overhead(mc: *const model_config.ModelConfig, sh: types.Qwen4ShardingPlan) usize {
+    const H_loc: usize = if (sh.hc_sharded) @intCast(sh.hc_h_local) else @intCast(mc.hidden_size);
+    const rows_loc: usize = @as(usize, @intCast(mc.hc_count)) * H_loc;
+    const R_hc: usize = @intCast(mc.hc_lowrank);
+    if (rows_loc == 0 or R_hc == 0) return 0;
+    const i8_b = std.mem.alignForward(usize, @max(rows_loc * R_hc, 64), 128) + 256;
+    const sc_b = std.mem.alignForward(usize, @max(rows_loc * 4, 64), 128) + 256;
+    return 2 * @as(usize, @intCast(mc.num_hidden_layers)) * (i8_b + sc_b);
 }
 
 fn countLayerKinds(mc: *const model_config.ModelConfig) struct { ple: usize, gdn: usize, qsa: usize } {
@@ -131,6 +142,7 @@ pub fn estimateServingVramFromPackTp(
     const vis_bytes = visionVramBytes(&mc, stream.getEntry("vis.patch_w") != null);
     const w_bytes = types.computeWeightVramBytesTpEx(stream.entries, mc.n_routed_experts, offload_moe, w, sh.shard_qsa_kv, false) +
         vis_bytes +
+        computeHcUpI8Overhead(&mc, sh) +
         (if (offload_moe) @as(u64, moe_offload_vram_mb) * 1024 * 1024 else 0);
     return try estimateServingVramFromConfig(&mc, w_bytes, max_seq, max_chunk, kv_mode, w, false);
 }
@@ -774,15 +786,64 @@ pub const Qwen4Weights = struct {
         return self.uploadEntryByteRange(name, @as(usize, self.sh.hc_r_off) * row_bytes, @as(usize, self.sh.hc_r_local) * row_bytes);
     }
 
-    fn uploadHcUpShard(self: *Qwen4Weights, name: []const u8) !arena_mod.VramSlice {
-        if (!self.sh.hc_sharded) return self.uploadEntry(name);
-        const bytes = try self.readPackEntry(name);
-        defer self.allocator.free(bytes);
+    fn quantizeF16RowsToI8(
+        allocator: std.mem.Allocator,
+        f16_bytes: []const u8,
+        n_rows: usize,
+        k_cols: usize,
+    ) !struct { i8_buf: []u8, sc_buf: []f32 } {
+        const i8_buf = try allocator.alloc(u8, n_rows * k_cols);
+        errdefer allocator.free(i8_buf);
+        const sc_buf = try allocator.alloc(f32, n_rows);
+        errdefer allocator.free(sc_buf);
+        for (0..n_rows) |r| {
+            const src_off = r * k_cols * 2;
+            const dst_off = r * k_cols;
+            var amax: f32 = 0.0;
+            for (0..k_cols) |k| {
+                const bits = std.mem.readInt(u16, f16_bytes[src_off + k * 2 ..][0..2], .little);
+                const fv: f32 = @floatCast(@as(f16, @bitCast(bits)));
+                amax = @max(amax, @abs(fv));
+            }
+            const inv: f32 = if (amax > 0.0) 127.0 / amax else 0.0;
+            sc_buf[r] = amax * (1.0 / 127.0);
+            for (0..k_cols) |k| {
+                const bits = std.mem.readInt(u16, f16_bytes[src_off + k * 2 ..][0..2], .little);
+                const fv: f32 = @floatCast(@as(f16, @bitCast(bits)));
+                const qf = std.math.clamp(@round(fv * inv), -127.0, 127.0);
+                const qi: i8 = @intFromFloat(qf);
+                i8_buf[dst_off + k] = @bitCast(qi);
+            }
+        }
+        return .{ .i8_buf = i8_buf, .sc_buf = sc_buf };
+    }
+
+    fn uploadHcUpWithI8(
+        self: *Qwen4Weights,
+        name: []const u8,
+        want_i8: bool,
+    ) !struct { f16_slice: arena_mod.VramSlice, i8_slice: arena_mod.VramSlice, sc_slice: arena_mod.VramSlice } {
         const HC: usize = @intCast(self.mc.hc_count);
         const H: usize = @intCast(self.mc.hidden_size);
         const R_hc: usize = @intCast(self.mc.hc_lowrank);
+        const bytes = try self.readPackEntry(name);
+        defer self.allocator.free(bytes);
         if (bytes.len != HC * H * R_hc * 2) return error.ShapeMismatch;
-        const chunk_bytes: usize = @as(usize, self.sh.hc_h_local) * R_hc * 2;
+
+        const empty = arena_mod.VramSlice{ .va = 0, .offset = 0, .size = 0 };
+        if (!self.sh.hc_sharded) {
+            const f16_sl = try self.weights_arena.allocUpload(self.device, bytes, 128);
+            if (!want_i8) return .{ .f16_slice = f16_sl, .i8_slice = empty, .sc_slice = empty };
+            const q = try quantizeF16RowsToI8(self.allocator, bytes, HC * H, R_hc);
+            defer self.allocator.free(q.i8_buf);
+            defer self.allocator.free(q.sc_buf);
+            const i8_sl = try self.weights_arena.allocUpload(self.device, q.i8_buf, 128);
+            const sc_sl = try self.weights_arena.allocUpload(self.device, std.mem.sliceAsBytes(q.sc_buf), 128);
+            return .{ .f16_slice = f16_sl, .i8_slice = i8_sl, .sc_slice = sc_sl };
+        }
+
+        const H_loc: usize = @intCast(self.sh.hc_h_local);
+        const chunk_bytes: usize = H_loc * R_hc * 2;
         const src_chan_bytes: usize = H * R_hc * 2;
         const off_bytes: usize = @as(usize, self.sh.hc_h_off) * R_hc * 2;
         const dst = try self.allocator.alloc(u8, HC * chunk_bytes);
@@ -790,7 +851,18 @@ pub const Qwen4Weights = struct {
         for (0..HC) |c| {
             @memcpy(dst[c * chunk_bytes ..][0..chunk_bytes], bytes[c * src_chan_bytes + off_bytes ..][0..chunk_bytes]);
         }
-        return try self.weights_arena.allocUpload(self.device, dst, 128);
+        const f16_sl = try self.weights_arena.allocUpload(self.device, dst, 128);
+        if (!want_i8) return .{ .f16_slice = f16_sl, .i8_slice = empty, .sc_slice = empty };
+        const q = try quantizeF16RowsToI8(self.allocator, dst, HC * H_loc, R_hc);
+        defer self.allocator.free(q.i8_buf);
+        defer self.allocator.free(q.sc_buf);
+        const i8_sl = try self.weights_arena.allocUpload(self.device, q.i8_buf, 128);
+        const sc_sl = try self.weights_arena.allocUpload(self.device, std.mem.sliceAsBytes(q.sc_buf), 128);
+        return .{ .f16_slice = f16_sl, .i8_slice = i8_sl, .sc_slice = sc_sl };
+    }
+
+    fn uploadHcUpShard(self: *Qwen4Weights, name: []const u8) !arena_mod.VramSlice {
+        return (try self.uploadHcUpWithI8(name, false)).f16_slice;
     }
 
     fn uploadGdnConv1dShard(self: *Qwen4Weights, name: []const u8, kernel_size: u32) !arena_mod.VramSlice {
@@ -1178,6 +1250,7 @@ pub const Qwen4Weights = struct {
             (cfg.mtp_model_path != null or has_mtp_pack);
 
         const vram_bytes = types.computeWeightVramBytesTpEx(stream.entries, mc.n_routed_experts, offload_moe, tp_world, sh.shard_qsa_kv, sh.hc_sharded) +
+            computeHcUpI8Overhead(&mc, sh) +
             (if (load_mtp) types.Qwen4MtpWeights.computeWeightVramBytes(&mc, tp_world) + 64 * 1024 else 0);
 
         var weights_arena = try arena_mod.VramArena.init(device, dev_idx, vram_bytes, mem_kind);
@@ -1366,16 +1439,22 @@ pub const Qwen4Weights = struct {
                 self.num_ple_layers += 1;
             }
 
+            const attn_hc_up = try self.uploadHcUpWithI8(try std.fmt.bufPrint(&nbuf, "L{d}.attn_hc.up", .{l}), true);
             lw.attn_hc = .{
                 .norm = try self.uploadEntry(try std.fmt.bufPrint(&nbuf, "L{d}.attn_hc.norm", .{l})),
                 .down = try self.uploadHcDownShard(try std.fmt.bufPrint(&nbuf, "L{d}.attn_hc.down", .{l})),
-                .up = try self.uploadHcUpShard(try std.fmt.bufPrint(&nbuf, "L{d}.attn_hc.up", .{l})),
+                .up = attn_hc_up.f16_slice,
+                .up_i8 = attn_hc_up.i8_slice,
+                .up_sc = attn_hc_up.sc_slice,
                 .inj = try self.uploadEntry(try std.fmt.bufPrint(&nbuf, "L{d}.attn_hc.inj", .{l})),
             };
+            const mlp_hc_up = try self.uploadHcUpWithI8(try std.fmt.bufPrint(&nbuf, "L{d}.mlp_hc.up", .{l}), true);
             lw.mlp_hc = .{
                 .norm = try self.uploadEntry(try std.fmt.bufPrint(&nbuf, "L{d}.mlp_hc.norm", .{l})),
                 .down = try self.uploadHcDownShard(try std.fmt.bufPrint(&nbuf, "L{d}.mlp_hc.down", .{l})),
-                .up = try self.uploadHcUpShard(try std.fmt.bufPrint(&nbuf, "L{d}.mlp_hc.up", .{l})),
+                .up = mlp_hc_up.f16_slice,
+                .up_i8 = mlp_hc_up.i8_slice,
+                .up_sc = mlp_hc_up.sc_slice,
                 .inj = try self.uploadEntry(try std.fmt.bufPrint(&nbuf, "L{d}.mlp_hc.inj", .{l})),
             };
 

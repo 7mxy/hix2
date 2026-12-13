@@ -143,6 +143,9 @@ pub const Qwen4Kernels = struct {
     hc_inj: hal.KernelDesc,
     hc_up_gate_mix_32x64: hal.KernelDesc,
     hc_up_gate_mix_64x64: hal.KernelDesc,
+    hc_quant_rows_i8: hal.KernelDesc,
+    hc_up_gate_mix_64x64_i8: hal.KernelDesc,
+    hc_up_gate_mix_64x128_i8: hal.KernelDesc,
     // PLE
     ple_gate: hal.KernelDesc,
     ple_conv_add: hal.KernelDesc,
@@ -262,6 +265,7 @@ pub const Qwen4Kernels = struct {
     verify_megakernel_v6: hal.KernelDesc,
     verify_megakernel_tp: hal.KernelDesc,
     verify_megakernel_v6_tp: hal.KernelDesc,
+    verify_megakernel_v6_tp_prof: hal.KernelDesc,
     // Wave 2 HI2v5 & MoE sort additions
     moe_sort_hist: hal.KernelDesc,
     moe_sort_scatter: hal.KernelDesc,
@@ -338,6 +342,9 @@ pub fn loadQwen4KernelsForDev(
         .hc_inj = try device.getKernel(hc_mod, "hix2_qwen4_hc_inj_f16"),
         .hc_up_gate_mix_32x64 = try device.getKernel(hc_mod, "hix2_qwen4_hc_up_gate_mix_32x64_f16"),
         .hc_up_gate_mix_64x64 = try device.getKernel(hc_mod, "hix2_qwen4_hc_up_gate_mix_64x64_f16"),
+        .hc_quant_rows_i8 = try device.getKernel(hc_mod, "hix2_qwen4_hc_quant_rows_i8"),
+        .hc_up_gate_mix_64x64_i8 = try device.getKernel(hc_mod, "hix2_qwen4_hc_up_gate_mix_64x64_i8"),
+        .hc_up_gate_mix_64x128_i8 = try device.getKernel(hc_mod, "hix2_qwen4_hc_up_gate_mix_64x128_i8"),
         .ple_gate = try device.getKernel(ple_mod, "hix2_qwen4_ple_gate_f16"),
         .ple_conv_add = try device.getKernel(ple_mod, "hix2_qwen4_ple_conv_add_f16"),
         .ple_conv_update_state = try device.getKernel(ple_mod, "hix2_qwen4_ple_conv_update_state_f16"),
@@ -449,6 +456,7 @@ pub fn loadQwen4KernelsForDev(
         .verify_megakernel_v6 = try device.getKernel(verify_mega_mod, "hix2_qwen4_verify_megakernel_v6"),
         .verify_megakernel_tp = try device.getKernel(verify_mega_mod, "hix2_qwen4_verify_megakernel_tp"),
         .verify_megakernel_v6_tp = try device.getKernel(verify_mega_mod, "hix2_qwen4_verify_megakernel_v6_tp"),
+        .verify_megakernel_v6_tp_prof = try device.getKernel(verify_mega_mod, "hix2_qwen4_verify_megakernel_v6_tp_prof"),
         .moe_sort_hist = try device.getKernel(moe_mod, "hix2_qwen4_moe_sort_hist"),
         .moe_sort_scatter = try device.getKernel(moe_mod, "hix2_qwen4_moe_sort_scatter"),
         .moe_sort_tiles_1cta = try device.getKernel(moe_mod, "hix2_qwen4_moe_sort_tiles_1cta"),
@@ -563,6 +571,8 @@ pub const LayerHcWeights = struct {
     norm: arena_mod.VramSlice,
     down: arena_mod.VramSlice,
     up: arena_mod.VramSlice,
+    up_i8: arena_mod.VramSlice = .{ .va = 0, .offset = 0, .size = 0 },
+    up_sc: arena_mod.VramSlice = .{ .va = 0, .offset = 0, .size = 0 },
     inj: arena_mod.VramSlice,
 };
 

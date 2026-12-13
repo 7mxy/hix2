@@ -208,11 +208,10 @@ struct GdnRecSmem {
     union {
         alignas(16) float s_tile[16][128];
         struct {
-            alignas(16) float s_q4[4][128];
-            alignas(16) float s_k4[4][128];
-            alignas(16) float s_v4[4][16];
-            float s_dec4[4];
-            float s_beta4[4];
+            alignas(16) float s_q[8][128];
+            alignas(16) float s_k[8][128];
+            alignas(16) float s_v[8][16];
+            alignas(8) float2 s_db[8];
         };
     };
 };
@@ -237,6 +236,7 @@ template <bool Banked>
 __device__ __forceinline__ void hix2_qwen4_gdn_recurrence_tile_128_impl(
     uint32_t hv,
     uint32_t tile,
+    uint32_t num_tiles,
     int tid,
     uint32_t m_tokens,
     uint32_t num_k_heads,
@@ -260,7 +260,8 @@ __device__ __forceinline__ void hix2_qwen4_gdn_recurrence_tile_128_impl(
     const uint32_t row_in_wave = static_cast<uint32_t>(lane) >> 3;
     const uint32_t k_grp = static_cast<uint32_t>(lane) & 7u;
     const uint32_t j_loc = static_cast<uint32_t>(wave) * 4u + row_in_wave;
-    const uint32_t j_base = tile * 16u;
+    const uint32_t tile_rows = (num_tiles == 8u) ? 16u : ((tile < 8u) ? 11u : 10u);
+    const uint32_t j_base = (num_tiles == 8u) ? (tile * 16u) : ((tile < 8u) ? (tile * 11u) : (88u + (tile - 8u) * 10u));
     const uint32_t j = j_base + j_loc;
     const uint32_t k_col_off = k_grp * 4u;
 
@@ -272,142 +273,195 @@ __device__ __forceinline__ void hix2_qwen4_gdn_recurrence_tile_128_impl(
     const float neg_exp_a_log = -expf(a_log_p[hv]);
     const float dt_b = hix2_h_bits2f(dt_bias_p[hv]);
 
-    // Coalesced 16x128 state load through union smem.s_tile[16][128].
+    // Coalesced state tile load through union smem.s_tile[16][128].
     G_PTR(float) state_tile = state_base + static_cast<uint64_t>(j_base) * 128u;
-    for (uint32_t p = static_cast<uint32_t>(tid); p < 8u * 32u; p += 128u) {
+    for (uint32_t p = static_cast<uint32_t>(tid); p < tile_rows * 32u; p += 128u) {
         const uint32_t r = p >> 5;
         const uint32_t c4 = (p & 31u) * 4u;
         *reinterpret_cast<f32x4*>(&smem.s_tile[r][c4]) =
             *reinterpret_cast<G_CPTR(f32x4)>(state_tile + static_cast<uint64_t>(r) * 128u + c4);
-        *reinterpret_cast<f32x4*>(&smem.s_tile[r + 8u][c4]) =
-            *reinterpret_cast<G_CPTR(f32x4)>(state_tile + static_cast<uint64_t>(r + 8u) * 128u + c4);
     }
     __syncthreads();
 
-    const float* s_row_ptr = &smem.s_tile[j_loc][k_col_off];
-    f32x4 s0 = *reinterpret_cast<const f32x4*>(s_row_ptr + 0u);
-    f32x4 s1 = *reinterpret_cast<const f32x4*>(s_row_ptr + 32u);
-    f32x4 s2 = *reinterpret_cast<const f32x4*>(s_row_ptr + 64u);
-    f32x4 s3 = *reinterpret_cast<const f32x4*>(s_row_ptr + 96u);
+    f32x4 s0 = { 0.0f, 0.0f, 0.0f, 0.0f };
+    f32x4 s1 = { 0.0f, 0.0f, 0.0f, 0.0f };
+    f32x4 s2 = { 0.0f, 0.0f, 0.0f, 0.0f };
+    f32x4 s3 = { 0.0f, 0.0f, 0.0f, 0.0f };
+    if (j_loc < tile_rows) {
+        const float* s_row_ptr = &smem.s_tile[j_loc][k_col_off];
+        s0 = *reinterpret_cast<const f32x4*>(s_row_ptr + 0u);
+        s1 = *reinterpret_cast<const f32x4*>(s_row_ptr + 32u);
+        s2 = *reinterpret_cast<const f32x4*>(s_row_ptr + 64u);
+        s3 = *reinterpret_cast<const f32x4*>(s_row_ptr + 96u);
+    }
     __syncthreads();
 
     const uint32_t d0 = static_cast<uint32_t>(lane) * 4u;
-    for (uint32_t t0 = 0u; t0 < m_tokens; t0 += 4u) {
-        const uint32_t tw = t0 + static_cast<uint32_t>(wave);
-        if (tw < m_tokens) {
-            G_CPTR(uint16_t) qkv_row = qkv_base + static_cast<uint64_t>(tw) * qkv_stride;
-            {
-                const uint2 q_u2 = *reinterpret_cast<G_CPTR(uint2)>(qkv_row + hk * 128u + d0);
-                const uint16_t* qh = reinterpret_cast<const uint16_t*>(&q_u2);
-                const float q0 = hix2_h_bits2f(qh[0]);
-                const float q1 = hix2_h_bits2f(qh[1]);
-                const float q2 = hix2_h_bits2f(qh[2]);
-                const float q3 = hix2_h_bits2f(qh[3]);
-                const float sq_q = hix2_gdn_sum128_exact(q0 * q0, q1 * q1, q2 * q2, q3 * q3);
-                const float inv_q = rsqrtf(sq_q + eps) * q_scale;
-                *reinterpret_cast<f32x4*>(&smem.s_q4[wave][d0]) =
-                    f32x4{ q0 * inv_q, q1 * inv_q, q2 * inv_q, q3 * inv_q };
-            }
-            {
-                const uint2 k_u2 = *reinterpret_cast<G_CPTR(uint2)>(qkv_row + k_off + hk * 128u + d0);
-                const uint16_t* kh = reinterpret_cast<const uint16_t*>(&k_u2);
-                const float k0 = hix2_h_bits2f(kh[0]);
-                const float k1 = hix2_h_bits2f(kh[1]);
-                const float k2 = hix2_h_bits2f(kh[2]);
-                const float k3 = hix2_h_bits2f(kh[3]);
-                const float sq_k = hix2_gdn_sum128_exact(k0 * k0, k1 * k1, k2 * k2, k3 * k3);
-                const float inv_k = rsqrtf(sq_k + eps);
-                *reinterpret_cast<f32x4*>(&smem.s_k4[wave][d0]) =
-                    f32x4{ k0 * inv_k, k1 * inv_k, k2 * inv_k, k3 * inv_k };
-            }
-            if (lane < 16) {
-                smem.s_v4[wave][lane] = hix2_h_bits2f(
-                    qkv_row[v_off + hv * 128u + j_base + static_cast<uint32_t>(lane)]);
+
+    auto store_qk_v_token = [&](uint32_t tok_slot, uint2 q_u2, uint2 k_u2, uint16_t vh) {
+        {
+            float q0, q1, q2, q3;
+            hix2_unpack_h2_word(q_u2.x, q0, q1);
+            hix2_unpack_h2_word(q_u2.y, q2, q3);
+            const float sq_q = hix2_gdn_sum128_exact(q0 * q0, q1 * q1, q2 * q2, q3 * q3);
+            const float inv_q = rsqrtf(sq_q + eps) * q_scale;
+            *reinterpret_cast<f32x4*>(&smem.s_q[tok_slot][d0]) =
+                f32x4{ q0 * inv_q, q1 * inv_q, q2 * inv_q, q3 * inv_q };
+        }
+        {
+            float k0, k1, k2, k3;
+            hix2_unpack_h2_word(k_u2.x, k0, k1);
+            hix2_unpack_h2_word(k_u2.y, k2, k3);
+            const float sq_k = hix2_gdn_sum128_exact(k0 * k0, k1 * k1, k2 * k2, k3 * k3);
+            const float inv_k = rsqrtf(sq_k + eps);
+            *reinterpret_cast<f32x4*>(&smem.s_k[tok_slot][d0]) =
+                f32x4{ k0 * inv_k, k1 * inv_k, k2 * inv_k, k3 * inv_k };
+        }
+        if (static_cast<uint32_t>(lane) < tile_rows) {
+            smem.s_v[tok_slot][lane] = hix2_h_bits2f(vh);
+        }
+    };
+
+    auto store_ab_packed = [&](uint32_t tok_slot, uint16_t ah, uint16_t bh) {
+        const float av = hix2_h_bits2f(ah);
+        const float bv = hix2_h_bits2f(bh);
+        const float x_dt = av + dt_b;
+        const float sp = (x_dt > 20.0f) ? x_dt : log1pf(expf(x_dt));
+        smem.s_db[tok_slot] = make_float2(
+            expf(neg_exp_a_log * sp), 1.0f / (1.0f + expf(-bv)));
+    };
+
+    for (uint32_t t0 = 0u; t0 < m_tokens; t0 += 8u) {
+        const uint32_t rem = m_tokens - t0;
+        const uint32_t u_cnt = (rem < 8u) ? rem : 8u;
+        const uint32_t tw0 = t0 + static_cast<uint32_t>(wave);
+        const uint32_t tw1 = t0 + 4u + static_cast<uint32_t>(wave);
+        const bool has0 = (tw0 < m_tokens);
+        const bool has1 = (rem > 4u) && (tw1 < m_tokens);
+
+        uint2 q0_u2 = make_uint2(0u, 0u), k0_u2 = make_uint2(0u, 0u);
+        uint2 q1_u2 = make_uint2(0u, 0u), k1_u2 = make_uint2(0u, 0u);
+        uint16_t v0_h = 0u, v1_h = 0u;
+        uint16_t a0_h = 0u, b0_h = 0u, a1_h = 0u, b1_h = 0u;
+
+        // Issue global loads for both token halves back-to-back before normalizing into LDS.
+        if (has0) {
+            G_CPTR(uint16_t) qkv_row0 = qkv_base + static_cast<uint64_t>(tw0) * qkv_stride;
+            q0_u2 = *reinterpret_cast<G_CPTR(uint2)>(qkv_row0 + hk * 128u + d0);
+            k0_u2 = *reinterpret_cast<G_CPTR(uint2)>(qkv_row0 + k_off + hk * 128u + d0);
+            if (static_cast<uint32_t>(lane) < tile_rows) {
+                v0_h = qkv_row0[v_off + hv * 128u + j_base + static_cast<uint32_t>(lane)];
             }
             if (lane == 0) {
-                const float av = hix2_h_bits2f(a_base[static_cast<uint64_t>(tw) * num_v_heads + hv]);
-                const float bv = hix2_h_bits2f(b_base[static_cast<uint64_t>(tw) * num_v_heads + hv]);
-                const float x_dt = av + dt_b;
-                const float sp = (x_dt > 20.0f) ? x_dt : log1pf(expf(x_dt));
-                smem.s_dec4[wave] = expf(neg_exp_a_log * sp);
-                smem.s_beta4[wave] = 1.0f / (1.0f + expf(-bv));
+                a0_h = a_base[static_cast<uint64_t>(tw0) * num_v_heads + hv];
+                b0_h = b_base[static_cast<uint64_t>(tw0) * num_v_heads + hv];
             }
+        }
+        if (has1) {
+            G_CPTR(uint16_t) qkv_row1 = qkv_base + static_cast<uint64_t>(tw1) * qkv_stride;
+            q1_u2 = *reinterpret_cast<G_CPTR(uint2)>(qkv_row1 + hk * 128u + d0);
+            k1_u2 = *reinterpret_cast<G_CPTR(uint2)>(qkv_row1 + k_off + hk * 128u + d0);
+            if (static_cast<uint32_t>(lane) < tile_rows) {
+                v1_h = qkv_row1[v_off + hv * 128u + j_base + static_cast<uint32_t>(lane)];
+            }
+            if (lane == 0) {
+                a1_h = a_base[static_cast<uint64_t>(tw1) * num_v_heads + hv];
+                b1_h = b_base[static_cast<uint64_t>(tw1) * num_v_heads + hv];
+            }
+        }
+
+        if (has0) {
+            store_qk_v_token(static_cast<uint32_t>(wave), q0_u2, k0_u2, v0_h);
+            if (lane == 0) store_ab_packed(static_cast<uint32_t>(wave), a0_h, b0_h);
+        }
+        if (has1) {
+            store_qk_v_token(4u + static_cast<uint32_t>(wave), q1_u2, k1_u2, v1_h);
+            if (lane == 0) store_ab_packed(4u + static_cast<uint32_t>(wave), a1_h, b1_h);
         }
         __syncthreads();
 
-        const uint32_t u_cnt = ((m_tokens - t0) < 4u) ? (m_tokens - t0) : 4u;
-        for (uint32_t u = 0u; u < u_cnt; ++u) {
-            const float decay = smem.s_dec4[u];
-            const float beta = smem.s_beta4[u];
-            const float vj = smem.s_v4[u][j_loc];
-            const f32x4 k0 = *reinterpret_cast<const f32x4*>(&smem.s_k4[u][k_col_off + 0u]);
-            const f32x4 k1 = *reinterpret_cast<const f32x4*>(&smem.s_k4[u][k_col_off + 32u]);
-            const f32x4 k2 = *reinterpret_cast<const f32x4*>(&smem.s_k4[u][k_col_off + 64u]);
-            const f32x4 k3 = *reinterpret_cast<const f32x4*>(&smem.s_k4[u][k_col_off + 96u]);
-            s0 *= decay;
-            s1 *= decay;
-            s2 *= decay;
-            s3 *= decay;
-            float vp = ((s0[0] * k0[0] + s0[1] * k0[1] + s0[2] * k0[2] + s0[3] * k0[3]) +
-                        (s2[0] * k2[0] + s2[1] * k2[1] + s2[2] * k2[2] + s2[3] * k2[3])) +
-                       ((s1[0] * k1[0] + s1[1] * k1[1] + s1[2] * k1[2] + s1[3] * k1[3]) +
-                        (s3[0] * k3[0] + s3[1] * k3[1] + s3[2] * k3[2] + s3[3] * k3[3]));
-            vp += hix2_shfl_xor_f32<4>(vp);
-            vp += hix2_shfl_xor_f32<2>(vp);
-            vp += hix2_shfl_xor_f32<1>(vp);
-            const float delta = beta * (vj - vp);
-            s0 += delta * k0;
-            s1 += delta * k1;
-            s2 += delta * k2;
-            s3 += delta * k3;
-            __builtin_amdgcn_sched_barrier(0);
+        if (j_loc < tile_rows) {
+            G_PTR(float) y_ptr = y_raw_base + (static_cast<uint64_t>(t0) * num_v_heads + hv) * 128u + j;
+            const uint64_t y_stride = static_cast<uint64_t>(num_v_heads) * 128u;
+            #pragma nounroll
+            for (uint32_t u = 0u; u < u_cnt; ++u) {
+                const float2 db = smem.s_db[u];
+                const float decay = db.x;
+                const float beta = db.y;
+                const float vj = smem.s_v[u][j_loc];
+                const f32x4 k0 = *reinterpret_cast<const f32x4*>(&smem.s_k[u][k_col_off + 0u]);
+                const f32x4 k1 = *reinterpret_cast<const f32x4*>(&smem.s_k[u][k_col_off + 32u]);
+                const f32x4 k2 = *reinterpret_cast<const f32x4*>(&smem.s_k[u][k_col_off + 64u]);
+                const f32x4 k3 = *reinterpret_cast<const f32x4*>(&smem.s_k[u][k_col_off + 96u]);
+                s0 *= decay;
+                s1 *= decay;
+                s2 *= decay;
+                s3 *= decay;
+                float vp = ((s0[0] * k0[0] + s0[1] * k0[1] + s0[2] * k0[2] + s0[3] * k0[3]) +
+                            (s2[0] * k2[0] + s2[1] * k2[1] + s2[2] * k2[2] + s2[3] * k2[3])) +
+                           ((s1[0] * k1[0] + s1[1] * k1[1] + s1[2] * k1[2] + s1[3] * k1[3]) +
+                            (s3[0] * k3[0] + s3[1] * k3[1] + s3[2] * k3[2] + s3[3] * k3[3]));
+                vp += hix2_shfl_xor_f32<4>(vp);
+                vp += hix2_shfl_xor_f32<2>(vp);
+                vp += hix2_shfl_xor_f32<1>(vp);
+                const float delta = beta * (vj - vp);
+                s0 += delta * k0;
+                s1 += delta * k1;
+                s2 += delta * k2;
+                s3 += delta * k3;
+                __builtin_amdgcn_sched_barrier(0);
 
-            if constexpr (Banked) {
-                const uint32_t dst_bank = (base_bank + t0 + u) % num_banks;
-                G_PTR(float) dst_b = reinterpret_cast<G_PTR(float)>(state_bank_vas[dst_bank]) +
-                                     (static_cast<uint64_t>(hv) * 128u + j) * 128u + k_col_off;
-                *reinterpret_cast<G_PTR(f32x4)>(dst_b + 0u) = s0;
-                *reinterpret_cast<G_PTR(f32x4)>(dst_b + 32u) = s1;
-                *reinterpret_cast<G_PTR(f32x4)>(dst_b + 64u) = s2;
-                *reinterpret_cast<G_PTR(f32x4)>(dst_b + 96u) = s3;
-            }
+                if constexpr (Banked) {
+                    const uint32_t dst_bank = (base_bank + t0 + u) % num_banks;
+                    G_PTR(float) dst_b = reinterpret_cast<G_PTR(float)>(state_bank_vas[dst_bank]) +
+                                         (static_cast<uint64_t>(hv) * 128u + j) * 128u + k_col_off;
+                    *reinterpret_cast<G_PTR(f32x4)>(dst_b + 0u) = s0;
+                    *reinterpret_cast<G_PTR(f32x4)>(dst_b + 32u) = s1;
+                    *reinterpret_cast<G_PTR(f32x4)>(dst_b + 64u) = s2;
+                    *reinterpret_cast<G_PTR(f32x4)>(dst_b + 96u) = s3;
+                }
 
-            const f32x4 q0 = *reinterpret_cast<const f32x4*>(&smem.s_q4[u][k_col_off + 0u]);
-            const f32x4 q2 = *reinterpret_cast<const f32x4*>(&smem.s_q4[u][k_col_off + 64u]);
-            float y = (s0[0] * q0[0] + s0[1] * q0[1] + s0[2] * q0[2] + s0[3] * q0[3]) +
-                      (s2[0] * q2[0] + s2[1] * q2[1] + s2[2] * q2[2] + s2[3] * q2[3]);
-            {
-                const f32x4 q1 = *reinterpret_cast<const f32x4*>(&smem.s_q4[u][k_col_off + 32u]);
-                const f32x4 q3 = *reinterpret_cast<const f32x4*>(&smem.s_q4[u][k_col_off + 96u]);
-                y += (s1[0] * q1[0] + s1[1] * q1[1] + s1[2] * q1[2] + s1[3] * q1[3]) +
-                     (s3[0] * q3[0] + s3[1] * q3[1] + s3[2] * q3[2] + s3[3] * q3[3]);
-            }
-            y += hix2_shfl_xor_f32<4>(y);
-            y += hix2_shfl_xor_f32<2>(y);
-            y += hix2_shfl_xor_f32<1>(y);
-            if (k_grp == 0u) {
-                y_raw_base[(static_cast<uint64_t>(t0 + u) * num_v_heads + hv) * 128u + j] = y;
+                float y = 0.0f;
+                {
+                    const f32x4 q0 = *reinterpret_cast<const f32x4*>(&smem.s_q[u][k_col_off + 0u]);
+                    const f32x4 q2 = *reinterpret_cast<const f32x4*>(&smem.s_q[u][k_col_off + 64u]);
+                    y = (s0[0] * q0[0] + s0[1] * q0[1] + s0[2] * q0[2] + s0[3] * q0[3]) +
+                        (s2[0] * q2[0] + s2[1] * q2[1] + s2[2] * q2[2] + s2[3] * q2[3]);
+                }
+                {
+                    const f32x4 q1 = *reinterpret_cast<const f32x4*>(&smem.s_q[u][k_col_off + 32u]);
+                    const f32x4 q3 = *reinterpret_cast<const f32x4*>(&smem.s_q[u][k_col_off + 96u]);
+                    y += (s1[0] * q1[0] + s1[1] * q1[1] + s1[2] * q1[2] + s1[3] * q1[3]) +
+                         (s3[0] * q3[0] + s3[1] * q3[1] + s3[2] * q3[2] + s3[3] * q3[3]);
+                }
+                y += hix2_shfl_xor_f32<4>(y);
+                y += hix2_shfl_xor_f32<2>(y);
+                y += hix2_shfl_xor_f32<1>(y);
+                if (k_grp == 0u) {
+                    *y_ptr = y;
+                }
+                y_ptr += y_stride;
             }
         }
-        if (t0 + 4u < m_tokens) __syncthreads();
+        if (t0 + 8u < m_tokens) __syncthreads();
     }
 
     if constexpr (!Banked) {
         if (update_state != 0u) {
             __syncthreads();
-            float* dst_row_ptr = &smem.s_tile[j_loc][k_col_off];
-            *reinterpret_cast<f32x4*>(dst_row_ptr + 0u) = s0;
-            *reinterpret_cast<f32x4*>(dst_row_ptr + 32u) = s1;
-            *reinterpret_cast<f32x4*>(dst_row_ptr + 64u) = s2;
-            *reinterpret_cast<f32x4*>(dst_row_ptr + 96u) = s3;
+            if (j_loc < tile_rows) {
+                float* dst_row_ptr = &smem.s_tile[j_loc][k_col_off];
+                *reinterpret_cast<f32x4*>(dst_row_ptr + 0u) = s0;
+                *reinterpret_cast<f32x4*>(dst_row_ptr + 32u) = s1;
+                *reinterpret_cast<f32x4*>(dst_row_ptr + 64u) = s2;
+                *reinterpret_cast<f32x4*>(dst_row_ptr + 96u) = s3;
+            }
             __syncthreads();
-            for (uint32_t p = static_cast<uint32_t>(tid); p < 8u * 32u; p += 128u) {
+            for (uint32_t p = static_cast<uint32_t>(tid); p < tile_rows * 32u; p += 128u) {
                 const uint32_t r = p >> 5;
                 const uint32_t c4 = (p & 31u) * 4u;
                 *reinterpret_cast<G_PTR(f32x4)>(state_tile + static_cast<uint64_t>(r) * 128u + c4) =
                     *reinterpret_cast<const f32x4*>(&smem.s_tile[r][c4]);
-                *reinterpret_cast<G_PTR(f32x4)>(state_tile + static_cast<uint64_t>(r + 8u) * 128u + c4) =
-                    *reinterpret_cast<const f32x4*>(&smem.s_tile[r + 8u][c4]);
             }
         }
     }
@@ -417,12 +471,14 @@ extern "C" __global__ __launch_bounds__(128, 16)
 void hix2_qwen4_gdn_recurrence_f32(Hix2Qwen4GdnRecurrenceArgs args) {
     const uint32_t hv = static_cast<uint32_t>(blockIdx.x);
     const uint32_t tile = static_cast<uint32_t>(blockIdx.y);
-    if (hv >= args.num_v_heads || tile >= 8u || args.head_dim != 128u || args.m_tokens == 0u) return;
+    const uint32_t num_tiles = static_cast<uint32_t>(gridDim.y);
+    if (hv >= args.num_v_heads || (num_tiles != 8u && num_tiles != 12u) ||
+        tile >= num_tiles || args.head_dim != 128u || args.m_tokens == 0u) return;
 
     __shared__ GdnRecSmem smem;
 
     hix2_qwen4_gdn_recurrence_tile_128_impl<false>(
-        hv, tile, static_cast<int>(threadIdx.x),
+        hv, tile, num_tiles, static_cast<int>(threadIdx.x),
         args.m_tokens, args.num_k_heads, args.num_v_heads, args.update_state,
         args.eps, args.q_scale,
         reinterpret_cast<G_CPTR(uint16_t)>(args.qkv_va),
@@ -440,8 +496,10 @@ extern "C" __global__ __launch_bounds__(128, 16)
 void hix2_qwen4_gdn_recurrence_batched_f32(Hix2Qwen4GdnRecurrenceBatchedArgs args) {
     const uint32_t hv = static_cast<uint32_t>(blockIdx.x);
     const uint32_t tile = static_cast<uint32_t>(blockIdx.y);
+    const uint32_t num_tiles = static_cast<uint32_t>(gridDim.y);
     const uint32_t bi = static_cast<uint32_t>(blockIdx.z);
-    if (hv >= args.num_v_heads || tile >= 8u || bi >= args.batch_count ||
+    if (hv >= args.num_v_heads || (num_tiles != 8u && num_tiles != 12u) ||
+        tile >= num_tiles || bi >= args.batch_count ||
         bi >= HIX2_QWEN4_GDN_MAX_BATCH || args.head_dim != 128u) return;
     const uint32_t m_b = args.m_tokens[bi];
     if (m_b == 0u) return;
@@ -451,7 +509,7 @@ void hix2_qwen4_gdn_recurrence_batched_f32(Hix2Qwen4GdnRecurrenceBatchedArgs arg
     const uint64_t toff_b = static_cast<uint64_t>(args.tok_offs[bi]);
     const uint64_t qkv_stride = (static_cast<uint64_t>(args.num_k_heads) * 2u + args.num_v_heads) * 128u;
     hix2_qwen4_gdn_recurrence_tile_128_impl<false>(
-        hv, tile, static_cast<int>(threadIdx.x),
+        hv, tile, num_tiles, static_cast<int>(threadIdx.x),
         m_b, args.num_k_heads, args.num_v_heads, args.update_state,
         args.eps, args.q_scale,
         reinterpret_cast<G_CPTR(uint16_t)>(args.qkv_va) + toff_b * qkv_stride,
@@ -469,13 +527,15 @@ extern "C" __global__ __launch_bounds__(128, 16)
 void hix2_qwen4_gdn_recurrence_banked_f32(Hix2Qwen4GdnRecurrenceBankedArgs args) {
     const uint32_t hv = static_cast<uint32_t>(blockIdx.x);
     const uint32_t tile = static_cast<uint32_t>(blockIdx.y);
-    if (hv >= args.num_v_heads || tile >= 8u || args.head_dim != 128u ||
+    const uint32_t num_tiles = static_cast<uint32_t>(gridDim.y);
+    if (hv >= args.num_v_heads || (num_tiles != 8u && num_tiles != 12u) ||
+        tile >= num_tiles || args.head_dim != 128u ||
         args.m_tokens == 0u || args.num_banks == 0u) return;
 
     __shared__ GdnRecSmem smem;
 
     hix2_qwen4_gdn_recurrence_tile_128_impl<true>(
-        hv, tile, static_cast<int>(threadIdx.x),
+        hv, tile, num_tiles, static_cast<int>(threadIdx.x),
         args.m_tokens, args.num_k_heads, args.num_v_heads, 1u,
         args.eps, args.q_scale,
         reinterpret_cast<G_CPTR(uint16_t)>(args.qkv_va),

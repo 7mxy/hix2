@@ -609,15 +609,17 @@ extern "C" __global__ __launch_bounds__(512, 1)
 extern "C" __global__ __launch_bounds__(256, 2)
 #endif
 void hix2_qwen4_qsa_attn_prefill_bm16_p1_f16(Hix2Qwen4QsaAttnArgs args) {
+    if (args.num_kv_heads == 0u || (args.num_q_heads % args.num_kv_heads) != 0u) return;
+    const uint32_t gqa = args.num_q_heads / args.num_kv_heads;
 #if defined(HIX2_RDNA3)
     const uint32_t t0 = static_cast<uint32_t>(blockIdx.x) * 16u;
 #else
-    const uint32_t t0 = static_cast<uint32_t>(blockIdx.x) * 8u;
+    const uint32_t chunk_br = (gqa <= 4u) ? 8u : (32u / gqa);
+    const uint32_t t0 = static_cast<uint32_t>(blockIdx.x) * chunk_br;
 #endif
     const uint32_t kh = static_cast<uint32_t>(blockIdx.y);
     if (t0 >= args.m_tokens || kh >= args.num_kv_heads || args.head_dim != 256u ||
-        args.num_kv_heads == 0u || (args.num_q_heads % args.num_kv_heads) != 0u ||
-        (args.num_q_heads / args.num_kv_heads) == 0u || (args.num_q_heads / args.num_kv_heads) > 4u) return;
+        gqa == 0u || gqa > 8u) return;
 
     hix2_qsa_prefill_bm16_impl<false, 1u>(
         t0, kh, 0u, 1u,
@@ -634,16 +636,18 @@ extern "C" __global__ __launch_bounds__(512, 1)
 extern "C" __global__ __launch_bounds__(256, 2)
 #endif
 void hix2_qwen4_qsa_attn_prefill_bm16_p1_split_f16(Hix2Qwen4QsaAttnSplitArgs args) {
+    if (args.num_kv_heads == 0u || (args.num_q_heads % args.num_kv_heads) != 0u) return;
+    const uint32_t gqa = args.num_q_heads / args.num_kv_heads;
     uint32_t t_tile = 0u, kh = 0u, sp = 0u;
     hix2_qsa_swizzle_attn_grid<kQsaPrefillBm16RastQ>(t_tile, kh, sp);
 #if defined(HIX2_RDNA3)
     const uint32_t t0 = t_tile * 16u;
 #else
-    const uint32_t t0 = t_tile * 8u;
+    const uint32_t chunk_br = (gqa <= 4u) ? 8u : (32u / gqa);
+    const uint32_t t0 = t_tile * chunk_br;
 #endif
     if (t0 >= args.m_tokens || kh >= args.num_kv_heads || sp >= args.num_splits ||
-        args.head_dim != 256u || args.num_kv_heads == 0u || (args.num_q_heads % args.num_kv_heads) != 0u ||
-        (args.num_q_heads / args.num_kv_heads) == 0u || (args.num_q_heads / args.num_kv_heads) > 4u) return;
+        args.head_dim != 256u || gqa == 0u || gqa > 8u) return;
 
     hix2_qsa_prefill_bm16_impl<true, 1u>(
         t0, kh, sp, args.num_splits,

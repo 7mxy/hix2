@@ -1034,7 +1034,8 @@ __device__ __forceinline__ uint32_t hix2_qsa_next_sparse_tile(
     MaskT* s_km,
     uint32_t* s_wave_scan,
     uint32_t* s_tail_sel,
-    uint32_t tid) {
+    uint32_t tid,
+    uint32_t chunk_br_cap = kBR) {
     QsaPrefillSparseState st = st_lds;
     constexpr uint32_t kBlksPerThr = kStepBlks / kThreads;
     constexpr uint32_t kBitsPerBlk = (kBR <= 4u) ? 4u : ((kBR <= 8u) ? 8u : 16u);
@@ -1043,7 +1044,7 @@ __device__ __forceinline__ uint32_t hix2_qsa_next_sparse_tile(
 
     const uint32_t t0 = pm.t0;
     const uint32_t m_tokens = pm.m_tokens;
-    const uint32_t ntok = (m_tokens - t0 < kBR) ? (m_tokens - t0) : kBR;
+    const uint32_t ntok = (m_tokens - t0 < chunk_br_cap) ? (m_tokens - t0) : chunk_br_cap;
     const uint32_t pos_start = pm.pos_start;
     const uint32_t seq_len_total = pm.seq_len_total;
     const uint32_t p_first = pos_start + t0;
@@ -2839,7 +2840,7 @@ __device__ __forceinline__ void hix2_qsa_prefill_bm16_core(
                 QsaPrefillBm16Lds::kStepBlks,
                 QsaPrefillBm16Lds::kWaves>(
                 pm, s_lds.sp_st, s_lds.s_blk_mask_u32, s_lds.s_comp_blk, s_kp, s_km, s_lds.s_wave_scan,
-                s_lds.s_tail_sel_u32, tid);
+                s_lds.s_tail_sel_u32, tid, chunk_br);
         }
         if (tile_n == 0u) break;
         hix2_lds_barrier();
@@ -3295,7 +3296,8 @@ __device__ __forceinline__ void hix2_qsa_prefill_bm16_rdna2_pass(
     const uint32_t slot = tid >> 3;        // 0..31 (wave*4 + rg)
     const uint32_t kg = tid & 7u;          // 0..7
     const uint32_t gqa = pm.num_q_heads / pm.num_kv_heads;
-    const uint32_t ntok = (pm.m_tokens - pm.t0 < kChunkBR) ? (pm.m_tokens - pm.t0) : kChunkBR;
+    const uint32_t chunk_br = (kMaxPasses == 1u) ? ((gqa <= 4u) ? kChunkBR : (32u / gqa)) : kChunkBR;
+    const uint32_t ntok = (pm.m_tokens - pm.t0 < chunk_br) ? (pm.m_tokens - pm.t0) : chunk_br;
     const uint32_t active_rows = ntok * gqa;
     const uint64_t pool_recs = static_cast<uint64_t>(pm.num_kv_heads) * pm.block_size;
     const float attn_scale_l2 = pm.attn_scale * HIX2_LOG2E;
@@ -3439,7 +3441,7 @@ __device__ __forceinline__ void hix2_qsa_prefill_bm16_rdna2_pass(
                 QsaPrefillBm16Lds::kStepBlks,
                 QsaPrefillBm16Lds::kWaves>(
                 pm, s_lds.sp_st, s_lds.s_blk_mask_u32, s_lds.s_comp_blk, s_kp, s_km, s_lds.s_wave_scan,
-                s_lds.s_tail_sel_u32, tid);
+                s_lds.s_tail_sel_u32, tid, chunk_br);
         }
         if (tile_n == 0u) break;
         hix2_lds_barrier();

@@ -270,6 +270,12 @@ pub fn submitDenseEx(
         .k_cols = k_cols,
         .use_slc = 0,
     };
+    if (m_tokens >= 2 and n_rows >= 4) {
+        const gx: u32 = (n_rows + 3) / 4;
+        const gy: u32 = (m_tokens + 7) / 8;
+        try self.device.submitKernelEx(rk.q, rk.k.dense_gemv_m8, .{ gx, gy, 1 }, .{ 128, 1, 1 }, 0, std.mem.asBytes(&args), null, opts);
+        return;
+    }
     try self.device.submitKernelEx(rk.q, rk.k.dense_gemv, .{ (n_rows + 1) / 2, m_tokens, 1 }, .{ 64, 1, 1 }, 0, std.mem.asBytes(&args), null, opts);
 }
 
@@ -1486,7 +1492,10 @@ pub fn submitQsaAttnPrefill(
     const i_comp: u32 = mc.indexer_compress_ratio;
     const attn_scale_qsa: f32 = @floatCast(1.0 / @sqrt(@as(f64, @floatFromInt(D))));
     const use_bm16: bool = (m_tokens >= 12);
-    const tile_q: u32 = if (use_bm16) (if (prefill_threads == 128) 16 else 8) else 4;
+    const gqa: u32 = if (h_kv > 0) h_q / h_kv else 0;
+    const is_rdna2_p1: bool = (self.device.gfxTarget(@intCast(rk.dev_idx)) < 110000 and gqa > 0 and gqa <= 8);
+    const p1_chunk_br: u32 = if (gqa <= 4) 8 else 32 / gqa;
+    const tile_q: u32 = if (use_bm16) (if (prefill_threads == 128) 16 else if (is_rdna2_p1) p1_chunk_br else 8) else 4;
     const gx: u32 = (m_tokens + tile_q - 1) / tile_q;
     const threads: u32 = if (use_bm16) (if (prefill_threads == 128) 512 else 256) else prefill_threads;
 
@@ -1516,7 +1525,6 @@ pub fn submitQsaAttnPrefill(
             .kv_mode = @backingInt(self.cfg.kv_mode),
             .pad = 0,
         };
-        const is_rdna2_p1 = (self.device.gfxTarget(@intCast(rk.dev_idx)) < 110000 and h_kv > 0 and (h_q / h_kv) <= 4);
         const skern = if (use_bm16)
             (if (is_rdna2_p1) rk.k.qsa_attn_prefill_bm16_p1_split else rk.k.qsa_attn_prefill_bm16_split)
         else
@@ -1546,7 +1554,6 @@ pub fn submitQsaAttnPrefill(
         .attn_scale = attn_scale_qsa,
         .kv_mode = @backingInt(self.cfg.kv_mode),
     };
-    const is_rdna2_p1 = (self.device.gfxTarget(@intCast(rk.dev_idx)) < 110000 and h_kv > 0 and (h_q / h_kv) <= 4);
     const pkern = if (use_bm16)
         (if (is_rdna2_p1) rk.k.qsa_attn_prefill_bm16_p1 else rk.k.qsa_attn_prefill_bm16)
     else
@@ -1659,7 +1666,7 @@ fn submitHcDownPhase(
         .inv_hc = inv_hc,
         .pad = 0,
     };
-    try self.device.submitKernelEx(rk.q, rk.k.hc_down_silu_inj, .{ (R_loc + inj_rows + 1) / 2, (m + 5) / 6, 1 }, .{ 256, 1, 1 }, 0, std.mem.asBytes(&dsi), null, q_pipe);
+    try self.device.submitKernelEx(rk.q, rk.k.hc_down_silu_inj, .{ R_loc + inj_rows, (m + 5) / 6, 1 }, .{ 128, 1, 1 }, 0, std.mem.asBytes(&dsi), null, q_pipe);
 }
 
 fn submitHcUpPhase(
@@ -1693,7 +1700,7 @@ fn submitHcUpPhase(
         if (R_hc <= 512 and HC <= 8 and (H_loc & 7) == 0) {
             const ntn_64 = (H_loc + 63) / 64;
             const ctas_64 = ((m + 63) / 64) * ntn_64;
-            const use_32 = (self.device.gfxTarget(@intCast(rk.dev_idx)) < 110000) or (m <= 32) or (ctas_64 < 2 * cu_count);
+            const use_32 = (m <= 32) or (ctas_64 < 2 * cu_count);
             const bm_u: u32 = if (use_32) 32 else 64;
             const ugm = abi.Hix2Qwen4HcUpGateMixArgs{
                 .s_hat_va = s_hat_va,
@@ -1770,7 +1777,7 @@ fn submitHcUpPhase(
         .pad = h_pad,
     };
     const grid_x: u32 = if (m <= 6 and HC == 4 and R_hc <= 512 and (R_hc & 7) == 0)
-        @min((H_loc + 3) / 4, @as(u32, 256))
+        @min((H_loc + 3) / 4, @as(u32, 320))
     else
         (H_loc + 3) / 4;
     try self.device.submitKernelEx(rk.q, rk.k.hc_up_gate_mix, .{ grid_x, (m + 5) / 6, 1 }, .{ 128, 1, 1 }, 0, std.mem.asBytes(&ugm), null, q_pipe);
@@ -1813,11 +1820,14 @@ pub fn submitHcDownUpAllRanks(
             try submitHcDownPhase(self, rk, s_hat_vas[r], down_vas[r], inj_vas[r], m, true);
         }
         try self.tp_group.?.allGatherRowsF16Async(u_shard_vas[0..w], u_full_vas[0..w], m, self.w.sh.hc_r_shard, self.tp_queues[0..w]);
+        const shard_up = self.w.sh.hc_sharded or self.hc_up_shard_enabled;
         for (0..w) |r| {
             const rk = self.rankAt(r);
-            try submitHcUpPhase(self, rk, s_hat_vas[r], up_vas[r], out_vas[r], m, true);
+            try submitHcUpPhase(self, rk, s_hat_vas[r], up_vas[r], out_vas[r], m, shard_up);
         }
-        try self.tp_group.?.allGatherRowsF16Async(out_shard_vas[0..w], out_vas[0..w], m, self.w.sh.hc_h_shard, self.tp_queues[0..w]);
+        if (shard_up) {
+            try self.tp_group.?.allGatherRowsF16Async(out_shard_vas[0..w], out_vas[0..w], m, self.w.sh.hc_h_shard, self.tp_queues[0..w]);
+        }
         return;
     }
     for (0..w) |r| {
@@ -2602,7 +2612,8 @@ pub fn submitLayerGdn(
                 .q_scale = q_scale_gdn,
                 .pad = 0,
             };
-            try self.device.submitKernelEx(rk.q, rk.k.gdn_recurrence_batched, .{ h_v, 8, @intCast(b_cnt) }, .{ 128, 1, 1 }, 0, std.mem.asBytes(&grba), null, if (phase1_first) q_pipe else q_par);
+            const rec_b_y: u32 = if (cu_count > 0 and (h_v * @as(u32, @intCast(b_cnt)) * 12) % cu_count == 0 and (h_v * @as(u32, @intCast(b_cnt)) * 8) % cu_count != 0) 12 else 8;
+            try self.device.submitKernelEx(rk.q, rk.k.gdn_recurrence_batched, .{ h_v, rec_b_y, @intCast(b_cnt) }, .{ 128, 1, 1 }, 0, std.mem.asBytes(&grba), null, if (phase1_first) q_pipe else q_par);
             phase1_first = false;
         }
 
@@ -2672,7 +2683,8 @@ pub fn submitLayerGdn(
                 .q_scale = q_scale_gdn,
                 .pad = 0,
             };
-            try self.device.submitKernelEx(rk.q, rk.k.gdn_recurrence_batched, .{ h_v, 8, @intCast(b_cnt) }, .{ 128, 1, 1 }, 0, std.mem.asBytes(&grba), null, if (phase1_first) q_pipe else q_par);
+            const rec_b_y: u32 = if (cu_count > 0 and (h_v * @as(u32, @intCast(b_cnt)) * 12) % cu_count == 0 and (h_v * @as(u32, @intCast(b_cnt)) * 8) % cu_count != 0) 12 else 8;
+            try self.device.submitKernelEx(rk.q, rk.k.gdn_recurrence_batched, .{ h_v, rec_b_y, @intCast(b_cnt) }, .{ 128, 1, 1 }, 0, std.mem.asBytes(&grba), null, if (phase1_first) q_pipe else q_par);
             phase1_first = false;
             b_start = b_end;
         }
@@ -2683,6 +2695,7 @@ pub fn submitLayerGdn(
             var phase1_first = true;
             try submitGdnConvStateCommits(self, rk, lw.sub_idx, items, qkv_proj_va, c_gdn, mc.linear_conv_kernel_dim, &phase1_first);
         }
+        const rec_y: u32 = if (cu_count > 0 and (h_v * 12) % cu_count == 0 and (h_v * 8) % cu_count != 0) 12 else 8;
         var rec_bank_vas: [8]u64 = @splat(0);
         if (!use_conv2d) {
             if (resolveVerifyBankVas(rk, it.sl.slot_idx, verify_opt, .gdn_rec, lw.sub_idx, &rec_bank_vas)) |vb| {
@@ -2703,7 +2716,7 @@ pub fn submitLayerGdn(
                     .eps = mc.rms_norm_eps,
                     .q_scale = q_scale_gdn,
                 };
-                try self.device.submitKernelEx(rk.q, rk.k.gdn_recurrence_banked, .{ h_v, 8, 1 }, .{ 128, 1, 1 }, 0, std.mem.asBytes(&gra_b), null, q_pipe);
+                try self.device.submitKernelEx(rk.q, rk.k.gdn_recurrence_banked, .{ h_v, rec_y, 1 }, .{ 128, 1, 1 }, 0, std.mem.asBytes(&gra_b), null, q_pipe);
                 if (graph_cap) |gc| try gc.graph.recordPatch(0, @offsetOf(abi.Hix2Qwen4GdnRecurrenceBankedArgs, "base_bank"), .base_bank_u32);
             } else {
                 const gra = abi.Hix2Qwen4GdnRecurrenceArgs{
@@ -2723,7 +2736,7 @@ pub fn submitLayerGdn(
                     .q_scale = q_scale_gdn,
                     .pad = 0,
                 };
-                try self.device.submitKernelEx(rk.q, rk.k.gdn_recurrence, .{ h_v, 8, 1 }, .{ 128, 1, 1 }, 0, std.mem.asBytes(&gra), null, q_pipe);
+                try self.device.submitKernelEx(rk.q, rk.k.gdn_recurrence, .{ h_v, rec_y, 1 }, .{ 128, 1, 1 }, 0, std.mem.asBytes(&gra), null, q_pipe);
             }
         } else {
             const gra = abi.Hix2Qwen4GdnRecurrenceArgs{
@@ -2743,7 +2756,7 @@ pub fn submitLayerGdn(
                 .q_scale = q_scale_gdn,
                 .pad = 0,
             };
-            try self.device.submitKernelEx(rk.q, rk.k.gdn_recurrence, .{ h_v, 8, 1 }, .{ 128, 1, 1 }, 0, std.mem.asBytes(&gra), null, q_par);
+            try self.device.submitKernelEx(rk.q, rk.k.gdn_recurrence, .{ h_v, rec_y, 1 }, .{ 128, 1, 1 }, 0, std.mem.asBytes(&gra), null, q_par);
         }
     }
 
@@ -3396,7 +3409,7 @@ pub fn submitLayerMoe(
             .eps = mc.rms_norm_eps,
             .pad = 0,
         };
-        try self.device.submitKernelEx(rk.q, rk.k.hc_combine_norm, .{ m_tot, HC, 1 }, .{ 256, 1, 1 }, 0, std.mem.asBytes(&attn_cna), null, q_pipe);
+        try self.device.submitKernelEx(rk.q, rk.k.hc_combine_norm, .{ m_tot, if (m_tot > 32) @as(u32, 1) else HC, 1 }, .{ 256, 1, 1 }, 0, std.mem.asBytes(&attn_cna), null, q_pipe);
     }
     try submitHcDownUpAllRanks(self, w, m_tot, mlp_s_hat_vas[0..w], mlp_down_vas[0..w], mlp_inj_vas[0..w], mlp_up_vas[0..w], mlp_out_vas[0..w]);
     try markRank0Phase(self, .hc_in, emit_phase, graph_entry0);
@@ -3692,7 +3705,7 @@ pub fn submitLayerMoe(
                     .eps = mc.rms_norm_eps,
                     .pad = 0,
                 };
-                try self.device.submitKernelEx(rk.q, rk.k.hc_combine_norm, .{ m_tot, HC, 1 }, .{ 256, 1, 1 }, 0, std.mem.asBytes(&mlp_cna), null, q_pipe);
+                try self.device.submitKernelEx(rk.q, rk.k.hc_combine_norm, .{ m_tot, if (m_tot > 32) @as(u32, 1) else HC, 1 }, .{ 256, 1, 1 }, 0, std.mem.asBytes(&mlp_cna), null, q_pipe);
             } else {
                 const mlp_ca = abi.Hix2Qwen4HcCombineArgs{
                     .s_io_va = rk.scratch.s.va,

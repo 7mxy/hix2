@@ -127,7 +127,8 @@ pub const Qwen4Engine = struct {
     dflash2_aux_vas: [abi.HIX2_TP_MAX_WORLD]u64 = @splat(0),
     prof: ?*prof_mod.ProfSession = null,
     prof_mem_sync_countdown: u32 = 0,
-    hc_hybrid_enabled: bool = false,
+    hc_hybrid_enabled: bool = true,
+    hc_up_shard_enabled: bool = false,
 
     pub const MEGA_SUPPORTS_TP: bool =
         @hasDecl(megakernel, "SUPPORTS_TP") or
@@ -717,6 +718,10 @@ pub const Qwen4Engine = struct {
             } else |_| {}
         }
         eng.hc_hybrid_enabled = if (std.c.getenv("HIX2_QWEN4_HC_HYBRID")) |raw|
+            !std.mem.eql(u8, std.mem.sliceTo(raw, 0), "0")
+        else
+            true;
+        eng.hc_up_shard_enabled = if (std.c.getenv("HIX2_QWEN4_HC_UP_SHARD")) |raw|
             std.mem.eql(u8, std.mem.sliceTo(raw, 0), "1")
         else
             false;

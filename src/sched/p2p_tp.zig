@@ -15,8 +15,10 @@ comptime {
 pub fn pickBlocks(staged_bytes: usize, world: u32) u32 {
     _ = world;
     if (staged_bytes <= 8192) return 4;
-    if (staged_bytes <= 65536) return 16;
-    return 32;
+    if (staged_bytes <= 32768) return 8;
+    if (staged_bytes <= 262144) return 16;
+    if (staged_bytes <= 524288) return 32;
+    return 64;
 }
 
 pub fn pickArgmaxBlocks(rows: usize) u32 {
@@ -241,7 +243,13 @@ pub const TpGroup = struct {
                     .dtype = if (elem_bytes == 2) 0 else 1,
                     .pad = 0,
                 };
-                try self.device.submitKernelEx(q, kern, .{ nblocks, 1, 1 }, .{ 256, 1, 1 }, 0, std.mem.asBytes(&args), sig, .{ .flush_doorbell = true });
+                const need_sys_rel = sync_host or (ext_sigs != null);
+                const opts: hal.DispatchOpts = .{
+                    .acquire = if (sync_host) .system else .agent,
+                    .release = if (need_sys_rel) .system else .agent,
+                    .flush_doorbell = true,
+                };
+                try self.device.submitKernelEx(q, kern, .{ nblocks, 1, 1 }, .{ 256, 1, 1 }, 0, std.mem.asBytes(&args), sig, opts);
             }
             if (sync_host) {
                 for (0..self.world) |r| {
@@ -323,7 +331,13 @@ pub const TpGroup = struct {
                 .dtype = row_arg,
                 .pad = stride_arg,
             };
-            try self.device.submitKernelEx(q, self.ag_f16[r], .{ nblocks, 1, 1 }, .{ 256, 1, 1 }, 0, std.mem.asBytes(&args), sig, .{ .flush_doorbell = true });
+            const need_sys_rel = sync_host or (ext_sigs != null);
+            const opts: hal.DispatchOpts = .{
+                .acquire = if (sync_host) .system else .agent,
+                .release = if (need_sys_rel) .system else .agent,
+                .flush_doorbell = true,
+            };
+            try self.device.submitKernelEx(q, self.ag_f16[r], .{ nblocks, 1, 1 }, .{ 256, 1, 1 }, 0, std.mem.asBytes(&args), sig, opts);
         }
         if (sync_host) {
             for (0..self.world) |r| {
@@ -468,7 +482,13 @@ pub const TpGroup = struct {
                 .vocab_offset = vocab_offsets[r],
                 .pad = 0,
             };
-            try self.device.submitKernelEx(q, self.argmax_f32[r], .{ nblocks, 1, 1 }, .{ 256, 1, 1 }, 0, std.mem.asBytes(&args), sig, .{ .flush_doorbell = true });
+            const need_sys_rel = sync_host or (ext_sigs != null);
+            const opts: hal.DispatchOpts = .{
+                .acquire = if (sync_host) .system else .agent,
+                .release = if (need_sys_rel) .system else .agent,
+                .flush_doorbell = true,
+            };
+            try self.device.submitKernelEx(q, self.argmax_f32[r], .{ nblocks, 1, 1 }, .{ 256, 1, 1 }, 0, std.mem.asBytes(&args), sig, opts);
         }
         if (sync_host) {
             for (0..self.world) |r| {

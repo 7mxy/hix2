@@ -199,6 +199,7 @@ pub const Qwen4Kernels = struct {
     embed_inject: hal.KernelDesc,
     // Common ops
     dense_gemv: hal.KernelDesc,
+    dense_gemv_m8: hal.KernelDesc,
     dense_gemm: dense_gemm.Kernels,
     softcap_argmax: hal.KernelDesc,
     softcap_argmax_val: hal.KernelDesc,
@@ -387,6 +388,7 @@ pub fn loadQwen4KernelsForDev(
         .embed_int8 = try device.getKernel(moe_mod, "hix2_qwen4_embed_int8_f16"),
         .embed_inject = try device.getKernel(qvis_mod, "hix2_qwen4_embed_inject_f16"),
         .dense_gemv = try device.getKernel(common_mod, "hix2_dense_gemv_f16"),
+        .dense_gemv_m8 = try device.getKernel(common_mod, "hix2_dense_gemv_f16_m8"),
         .dense_gemm = try dense_gemm.Kernels.load(device, dgemm_mod),
         .softcap_argmax = try device.getKernel(common_mod, "hix2_softcap_argmax_f32"),
         .softcap_argmax_val = try device.getKernel(common_mod, "hix2_softcap_argmax_val_f32"),

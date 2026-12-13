@@ -405,12 +405,12 @@ pub fn submitV5DenseMatmulGroup(
                     .split_k = sk,
                 };
                 const v6_bk = op.vh.v6_desc0.blk_k;
-                const v6_is_soa = (op.vh.v6_desc0.flags & abi.HIX2_HI2V6_FLAG_SOA) != 0;
                 const use_v6_bn128 = (bm == 64 and sk == 1 and self.device.gfxTarget(@intCast(rk.dev_idx)) < 110000 and
-                    (v6_bk == 0 or (v6_bk >= 64 and (v6_bk & 63) == 0)) and
+                    (op.vh.v6_desc0.flags & abi.HIX2_HI2V6_FLAG_SOA) == 0 and
+                    (v6_bk == 0 or (v6_bk >= 128 and (v6_bk & 127) == 0)) and
                     d0.r_total >= 128 and (d0.r_total & 127) == 0);
                 const kern = if (use_v6_bn128)
-                    (if (v6_is_soa) rk.k.v6_gemm_a8_bm64_bn128_soa else rk.k.v6_gemm_a8_bm64_bn128)
+                    rk.k.v6_gemm_a8_bm64_bn128
                 else switch (bm) {
                     16 => if (sk > 1) rk.k.v6_gemm_a8_bm16_splitk else rk.k.v6_gemm_a8_bm16,
                     64 => if (sk > 1) rk.k.v6_gemm_a8_bm64_splitk else rk.k.v6_gemm_a8_bm64,
@@ -953,12 +953,11 @@ pub fn submitRoutedMoe(
                 .x_is_pid = if (w13_x_src_div == 1) 1 else 0,
             };
             if (use_v6_grouped) {
-                const w13_non_soa = (lw.moe.w13.v6_desc0.flags & abi.HIX2_HI2V6_FLAG_SOA) == 0;
                 try self.device.submitKernelEx(
                     rk.q,
-                    if (w13_non_soa) rk.k.v6_gemv_a8_grouped_w1 else rk.k.v6_gemv_a8_grouped,
+                    rk.k.v6_gemv_a8_grouped,
                     .{ (2 * inter + 15) / 16, pairs, 1 },
-                    .{ if (w13_non_soa) @as(u32, 32) else 128, 1, 1 },
+                    .{ 128, 1, 1 },
                     0,
                     std.mem.asBytes(&g13_args),
                     null,
@@ -994,12 +993,11 @@ pub fn submitRoutedMoe(
                 .x_is_pid = 1,
             };
             if (use_v6_grouped) {
-                const w2_non_soa = (lw.moe.w2.v6_desc0.flags & abi.HIX2_HI2V6_FLAG_SOA) == 0;
                 try self.device.submitKernelEx(
                     rk.q,
-                    if (w2_non_soa) rk.k.v6_gemv_a8_grouped_w1 else rk.k.v6_gemv_a8_grouped,
+                    rk.k.v6_gemv_a8_grouped,
                     .{ (H + 15) / 16, pairs, 1 },
-                    .{ if (w2_non_soa) @as(u32, 32) else 128, 1, 1 },
+                    .{ 128, 1, 1 },
                     0,
                     std.mem.asBytes(&g2_args),
                     null,
@@ -1168,14 +1166,13 @@ pub fn submitRoutedMoe(
         const is_rdna2 = (self.device.gfxTarget(@intCast(rk.dev_idx)) < 110000);
         const w13_bk = lw.moe.w13.v6_desc0.blk_k;
         const w2_bk = lw.moe.w2.v6_desc0.blk_k;
-        const w13_soa = (lw.moe.w13.v6_desc0.flags & abi.HIX2_HI2V6_FLAG_SOA) != 0;
-        const w2_soa = (lw.moe.w2.v6_desc0.flags & abi.HIX2_HI2V6_FLAG_SOA) != 0;
         const use_v6_bm64_bn128 = is_v6_moe and tile_bm == 64 and is_rdna2 and
-            (w13_soa == w2_soa) and
-            (w13_bk == 0 or (w13_bk >= 64 and (w13_bk & 63) == 0)) and
-            (w2_bk == 0 or (w2_bk >= 64 and (w2_bk & 63) == 0));
+            ((lw.moe.w13.v6_desc0.flags & abi.HIX2_HI2V6_FLAG_SOA) == 0) and
+            ((lw.moe.w2.v6_desc0.flags & abi.HIX2_HI2V6_FLAG_SOA) == 0) and
+            (w13_bk == 0 or (w13_bk >= 128 and (w13_bk & 127) == 0)) and
+            (w2_bk == 0 or (w2_bk >= 128 and (w2_bk & 127) == 0));
         const moe_gemm = if (use_v6_bm64_bn128)
-            (if (w13_soa) rk.k.v6_gemm_a8_bm64_bn128_soa else rk.k.v6_gemm_a8_bm64_bn128)
+            rk.k.v6_gemm_a8_bm64_bn128
         else if (is_v6_moe) switch (tile_bm) {
             16 => rk.k.v6_gemm_a8_bm16,
             64 => rk.k.v6_gemm_a8_bm64,
@@ -1648,7 +1645,7 @@ fn submitHcDownPhase(
         .inv_hc = inv_hc,
         .pad = 0,
     };
-    try self.device.submitKernelEx(rk.q, rk.k.hc_down_silu_inj_w1, .{ (R_loc + inj_rows + 1) / 2, (m + 5) / 6, 1 }, .{ 64, 1, 1 }, 0, std.mem.asBytes(&dsi), null, q_pipe);
+    try self.device.submitKernelEx(rk.q, rk.k.hc_down_silu_inj, .{ (R_loc + inj_rows + 1) / 2, (m + 5) / 6, 1 }, .{ 256, 1, 1 }, 0, std.mem.asBytes(&dsi), null, q_pipe);
 }
 
 fn submitHcUpPhase(
@@ -1679,11 +1676,10 @@ fn submitHcUpPhase(
     const use_tiled_hc = (m > 32) or (m >= 12 and self.cfg.max_chunk > 32);
     if (use_tiled_hc and (HCH & 7) == 0 and (R_loc & 7) == 0) {
         const cu_count = dense_gemm.cuCountForDevice(self.device, rk.dev_idx);
-        const ntn_64 = (H_loc + 63) / 64;
-        const ctas_64 = ((m + 63) / 64) * ntn_64;
-        const use_32 = (m <= 32) or (ctas_64 < 2 * cu_count);
-        const can_dense_gate_mix = !(sharded and !rk.w.sh.hc_sharded) and (H_loc & 7) == 0;
-        if (R_hc <= 512 and HC <= 8 and (H_loc & 7) == 0 and (use_32 or !can_dense_gate_mix)) {
+        if (R_hc <= 512 and HC <= 8 and (H_loc & 7) == 0) {
+            const ntn_64 = (H_loc + 63) / 64;
+            const ctas_64 = ((m + 63) / 64) * ntn_64;
+            const use_32 = (m <= 32) or (ctas_64 < 2 * cu_count);
             const bm_u: u32 = if (use_32) 32 else 64;
             const ugm = abi.Hix2Qwen4HcUpGateMixArgs{
                 .s_hat_va = s_hat_va,
@@ -1708,16 +1704,15 @@ fn submitHcUpPhase(
                 q_pipe,
             );
         } else {
-            const up_rows: u32 = HC * H_loc;
             const up_seg = [_]abi.Hix2DenseGemmSeg{.{
                 .x_va = rk.scratch.hc_u.va,
                 .w_va = up_va,
                 .out_va = rk.scratch.ple_key.va,
                 .g_begin = 0,
                 .g_end = 0,
-                .n_rows = up_rows,
+                .n_rows = HCH,
                 .ldx = R_hc,
-                .ldo = up_rows,
+                .ldo = HCH,
                 .out_f32 = 0,
             }};
             _ = try dense_gemm.submitExWithSplitK(
@@ -1735,17 +1730,15 @@ fn submitHcUpPhase(
             );
 
             const gma = abi.Hix2Qwen4HcGateMixArgs{
-                .s_hat_va = s_hat_va + @as(u64, h_off_loc) * 2,
+                .s_hat_va = s_hat_va,
                 .g_logits_va = rk.scratch.ple_key.va,
-                .out_va = up_out_va,
+                .out_va = out_va,
                 .m_tokens = m,
-                .hidden_size = H_loc,
+                .hidden_size = H,
                 .hc_count = HC,
                 .inv_hc = inv_hc,
-                .s_hat_h_stride = if (sharded) H else 0,
-                .pad = 0,
             };
-            try self.device.submitKernelEx(rk.q, rk.k.hc_gate_mix, .{ m, (H_loc + 1023) / 1024, 1 }, .{ 256, 1, 1 }, 0, std.mem.asBytes(&gma), null, q_pipe);
+            try self.device.submitKernelEx(rk.q, rk.k.hc_gate_mix, .{ m, (H + 255) / 256, 1 }, .{ 256, 1, 1 }, 0, std.mem.asBytes(&gma), null, q_pipe);
         }
         return;
     }
@@ -1762,10 +1755,7 @@ fn submitHcUpPhase(
         .inv_hc = inv_hc,
         .pad = h_pad,
     };
-    const use_subwave8 = (HC == 4) and (R_hc > 0) and ((R_hc & 63) == 0) and ((R_hc & 255) != 0) and (R_hc <= 512) and (@min(m, @as(u32, 6)) * R_hc <= 3072);
-    const grid_x: u32 = if (use_subwave8)
-        @min((H_loc + 15) / 16, @as(u32, 256))
-    else if (m <= 6 and HC == 4 and R_hc <= 512 and (R_hc & 7) == 0)
+    const grid_x: u32 = if (m <= 6 and HC == 4 and R_hc <= 512 and (R_hc & 7) == 0)
         @min((H_loc + 3) / 4, @as(u32, 256))
     else
         (H_loc + 3) / 4;
@@ -2712,11 +2702,7 @@ pub fn submitLayerGdn(
                     .q_scale = q_scale_gdn,
                     .pad = 0,
                 };
-                if (gra.m_tokens >= 32) {
-                    try self.device.submitKernelEx(rk.q, rk.k.gdn_recurrence_tile32, .{ h_v, 32, 1 }, .{ 128, 1, 1 }, 0, std.mem.asBytes(&gra), null, q_pipe);
-                } else {
-                    try self.device.submitKernelEx(rk.q, rk.k.gdn_recurrence, .{ h_v, 8, 1 }, .{ 128, 1, 1 }, 0, std.mem.asBytes(&gra), null, q_pipe);
-                }
+                try self.device.submitKernelEx(rk.q, rk.k.gdn_recurrence, .{ h_v, 8, 1 }, .{ 128, 1, 1 }, 0, std.mem.asBytes(&gra), null, q_pipe);
             }
         } else {
             const gra = abi.Hix2Qwen4GdnRecurrenceArgs{
@@ -2736,11 +2722,7 @@ pub fn submitLayerGdn(
                 .q_scale = q_scale_gdn,
                 .pad = 0,
             };
-            if (gra.m_tokens >= 32) {
-                try self.device.submitKernelEx(rk.q, rk.k.gdn_recurrence_tile32, .{ h_v, 32, 1 }, .{ 128, 1, 1 }, 0, std.mem.asBytes(&gra), null, q_par);
-            } else {
-                try self.device.submitKernelEx(rk.q, rk.k.gdn_recurrence, .{ h_v, 8, 1 }, .{ 128, 1, 1 }, 0, std.mem.asBytes(&gra), null, q_par);
-            }
+            try self.device.submitKernelEx(rk.q, rk.k.gdn_recurrence, .{ h_v, 8, 1 }, .{ 128, 1, 1 }, 0, std.mem.asBytes(&gra), null, q_par);
         }
     }
 

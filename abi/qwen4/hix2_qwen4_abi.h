@@ -111,8 +111,6 @@ struct Hix2Qwen4HcGateMixArgs {
     uint32_t hidden_size;
     uint32_t hc_count;
     float inv_hc;
-    uint32_t s_hat_h_stride;
-    uint32_t pad;
 };
 
 struct Hix2Qwen4HcCombineArgs {
@@ -1479,7 +1477,7 @@ static_assert(sizeof(struct Hix2Qwen4EmbedInjectArgs) == 32, "Hix2Qwen4EmbedInje
 static_assert(sizeof(struct Hix2Qwen4HcExpandArgs) == 32, "Hix2Qwen4HcExpandArgs size");
 static_assert(sizeof(struct Hix2Qwen4HcNormArgs) == 40, "Hix2Qwen4HcNormArgs size");
 static_assert(sizeof(struct Hix2Qwen4HcSiluDivArgs) == 24, "Hix2Qwen4HcSiluDivArgs size");
-static_assert(sizeof(struct Hix2Qwen4HcGateMixArgs) == 48, "Hix2Qwen4HcGateMixArgs size");
+static_assert(sizeof(struct Hix2Qwen4HcGateMixArgs) == 40, "Hix2Qwen4HcGateMixArgs size");
 static_assert(sizeof(struct Hix2Qwen4HcCombineArgs) == 40, "Hix2Qwen4HcCombineArgs size");
 static_assert(sizeof(struct Hix2Qwen4PleGateArgs) == 80, "Hix2Qwen4PleGateArgs size");
 static_assert(sizeof(struct Hix2Qwen4PleConvAddArgs) == 64, "Hix2Qwen4PleConvAddArgs size");

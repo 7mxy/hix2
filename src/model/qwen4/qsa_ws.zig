@@ -305,7 +305,7 @@ fn runSingleTokenGpuMissPlan(
         1,
         max_sel,
         span_t,
-        self.max_split_toks >= 1,
+        span_t >= 128 and self.max_split_toks >= 1,
         0,
         types.q_sys,
         null,

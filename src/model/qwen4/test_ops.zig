@@ -205,8 +205,8 @@ fn testHcSuite(
     try submitDenseMatmul(device, q, null, k.dense_gemv, u_d.va, w_up_d.va, g_log_d.va, m_tokens, HCH, R_hc);
     try submitDenseMatmul(device, q, null, k.dense_gemv, s_hat_d.va, w_inj_d.va, inj_d.va, m_tokens, HC, HCH);
 
-    const a_gm1 = abi.Hix2Qwen4HcGateMixArgs{ .s_hat_va = s_hat_d.va, .g_logits_va = g_log_d.va, .out_va = blk_in_d.va, .m_tokens = m_tokens, .hidden_size = H, .hc_count = HC, .inv_hc = 0.25, .s_hat_h_stride = 0, .pad = 0 };
-    try device.submitKernel(q, k.hc_gate_mix, .{ m_tokens, (H + 1023) / 1024, 1 }, .{ 256, 1, 1 }, 0, std.mem.asBytes(&a_gm1), null);
+    const a_gm1 = abi.Hix2Qwen4HcGateMixArgs{ .s_hat_va = s_hat_d.va, .g_logits_va = g_log_d.va, .out_va = blk_in_d.va, .m_tokens = m_tokens, .hidden_size = H, .hc_count = HC, .inv_hc = 0.25 };
+    try device.submitKernel(q, k.hc_gate_mix, .{ m_tokens, H / 256, 1 }, .{ 256, 1, 1 }, 0, std.mem.asBytes(&a_gm1), null);
 
     const a_cmb = abi.Hix2Qwen4HcCombineArgs{ .s_io_va = s_d.va, .sublayer_out_va = sub_d.va, .inj_logits_va = inj_d.va, .m_tokens = m_tokens, .hidden_size = H, .hc_count = HC, .inv_hc = 0.25 };
     try device.submitKernel(q, k.hc_combine, .{ m_tokens, HC, 1 }, .{ 256, 1, 1 }, 0, std.mem.asBytes(&a_cmb), null);
@@ -216,8 +216,8 @@ fn testHcSuite(
     try submitDenseMatmul(device, q, null, k.dense_gemv, s_hat_d.va, mix_down_d.va, u_d.va, m_tokens, R_hc, HCH);
     try device.submitKernel(q, k.hc_silu_div, .{ m_tokens, 1, 1 }, .{ 256, 1, 1 }, 0, std.mem.asBytes(&a_sd1), null);
     try submitDenseMatmul(device, q, null, k.dense_gemv, u_d.va, mix_up_d.va, g_log_d.va, m_tokens, HCH, R_hc);
-    const a_gm2 = abi.Hix2Qwen4HcGateMixArgs{ .s_hat_va = s_hat_d.va, .g_logits_va = g_log_d.va, .out_va = final_d.va, .m_tokens = m_tokens, .hidden_size = H, .hc_count = HC, .inv_hc = 0.25, .s_hat_h_stride = 0, .pad = 0 };
-    try device.submitKernel(q, k.hc_gate_mix, .{ m_tokens, (H + 1023) / 1024, 1 }, .{ 256, 1, 1 }, 0, std.mem.asBytes(&a_gm2), sig);
+    const a_gm2 = abi.Hix2Qwen4HcGateMixArgs{ .s_hat_va = s_hat_d.va, .g_logits_va = g_log_d.va, .out_va = final_d.va, .m_tokens = m_tokens, .hidden_size = H, .hc_count = HC, .inv_hc = 0.25 };
+    try device.submitKernel(q, k.hc_gate_mix, .{ m_tokens, H / 256, 1 }, .{ 256, 1, 1 }, 0, std.mem.asBytes(&a_gm2), sig);
     try device.waitSignal(q, sig, 5_000_000_000);
 
     const got_blk = try allocator.alloc(u16, M * H);
@@ -371,27 +371,6 @@ fn testHcSuite(
         return error.VerificationFailed;
     }
     try out.print("[PASS] qwen4_hc_fused_parity (M={d}): blk_rel={e:.3} fin_rel={e:.3}\n", .{ M, st_f_blk.rel_l2, st_f_fin.rel_l2 });
-
-    // Exercise 1-wave hc_down_silu_inj_w1 + 8-lane sub-wave hc_up_gate_mix grid.
-    try device.submitKernel(q, k.hc_expand, .{ m_tokens, HC, 1 }, .{ 256, 1, 1 }, 0, std.mem.asBytes(&a_exp), null);
-    try device.submitKernel(q, k.hc_norm, .{ m_tokens, HC, 1 }, .{ 256, 1, 1 }, 0, std.mem.asBytes(&a_n1), null);
-    try device.submitKernel(q, k.hc_down_silu_inj_w1, .{ (R_hc + HC + 1) / 2, (m_tokens + 5) / 6, 1 }, .{ 64, 1, 1 }, 0, std.mem.asBytes(&a_dsi1), null);
-    const ugm_gx: u32 = if ((R_hc & 63) == 0 and (R_hc & 255) != 0 and R_hc > 0) (H + 15) / 16 else (H + 3) / 4;
-    try device.submitKernel(q, k.hc_up_gate_mix, .{ ugm_gx, (m_tokens + 5) / 6, 1 }, .{ 128, 1, 1 }, 0, std.mem.asBytes(&a_ugm1), null);
-    try device.submitKernel(q, k.hc_combine, .{ m_tokens, HC, 1 }, .{ 256, 1, 1 }, 0, std.mem.asBytes(&a_cmb), null);
-    try device.submitKernel(q, k.hc_norm, .{ m_tokens, HC, 1 }, .{ 256, 1, 1 }, 0, std.mem.asBytes(&a_n2), null);
-    try device.submitKernel(q, k.hc_down_silu_inj_w1, .{ (R_hc + 1) / 2, (m_tokens + 5) / 6, 1 }, .{ 64, 1, 1 }, 0, std.mem.asBytes(&a_dsi2), null);
-    try device.submitKernel(q, k.hc_up_gate_mix, .{ ugm_gx, (m_tokens + 5) / 6, 1 }, .{ 128, 1, 1 }, 0, std.mem.asBytes(&a_ugm2), sig);
-    try device.waitSignal(q, sig, 5_000_000_000);
-    try arena.copyOut(device, std.mem.sliceAsBytes(got_blk), blk_in_d);
-    try arena.copyOut(device, std.mem.sliceAsBytes(got_fin), final_d);
-    const st_w1_blk = compareF16VsF64(got_blk, blk_ref);
-    const st_w1_fin = compareF16VsF64(got_fin, fin_ref);
-    if (st_w1_blk.exceedsRel(2.0e-3) or st_w1_fin.exceedsRel(2.0e-3)) {
-        try out.print("[FAIL] qwen4_hc_w1_subwave_parity (M={d}): blk_rel={e:.3} fin_rel={e:.3}\n", .{ M, st_w1_blk.rel_l2, st_w1_fin.rel_l2 });
-        return error.VerificationFailed;
-    }
-    try out.print("[PASS] qwen4_hc_w1_subwave_parity (M={d}): blk_rel={e:.3} fin_rel={e:.3}\n", .{ M, st_w1_blk.rel_l2, st_w1_fin.rel_l2 });
 }
 
 // ---------------------------------------------------------------------------
@@ -880,77 +859,6 @@ fn testGdnCase(
         return error.VerificationFailed;
     }
     try out.print("[PASS] qwen4_gdn_tiled_parity ({s}, M=6+3): out_rel={e:.3} state_rel={e:.3}\n", .{ label, st_rec_out.rel_l2, st_rec_st.rel_l2 });
-
-    // Tile-32 prefill recurrence parity vs tile-128 on y_raw and updated state (rel_l2 < 1e-5)
-    const y_raw_t128 = try allocator.alloc(f32, M_tot * Vdim);
-    defer allocator.free(y_raw_t128);
-    const y_raw_t32 = try allocator.alloc(f32, M_tot * Vdim);
-    defer allocator.free(y_raw_t32);
-    const s_t128 = try allocator.alloc(f32, H_v * D * D);
-    defer allocator.free(s_t128);
-    try arena.copyOut(device, std.mem.sliceAsBytes(y_raw_t128), y_raw_d);
-    try arena.copyOut(device, std.mem.sliceAsBytes(s_t128), s_rec_d);
-
-    try arena.zeroSlice(allocator, device, cst_d);
-    try arena.zeroSlice(allocator, device, s_rec_d);
-    try arena.zeroSlice(allocator, device, y_raw_d);
-    try arena.copyIn(device, qkv_d, std.mem.sliceAsBytes(qkv_all));
-    for (chunks, 0..) |ch, ci| {
-        const m_u: u32 = @intCast(ch.len);
-        const c_args = abi.Hix2Qwen4GdnConvSiluArgs{
-            .qkv_io_va = qkv_d.va + ch.start * C * 2,
-            .conv_w_va = cw_d.va,
-            .conv_state_io_va = cst_d.va,
-            .m_tokens = m_u,
-            .channels = C,
-            .kernel_size = 4,
-            .update_state = 1,
-        };
-        try device.submitKernel(q, k.gdn_conv_silu, .{ C / 256, 1, 1 }, .{ 256, 1, 1 }, 0, std.mem.asBytes(&c_args), null);
-
-        const rec_args = abi.Hix2Qwen4GdnRecurrenceArgs{
-            .qkv_va = qkv_d.va + ch.start * C * 2,
-            .a_va = a_d.va + ch.start * H_v * 2,
-            .b_va = b_d.va + ch.start * H_v * 2,
-            .a_log_va = alog_d.va,
-            .dt_bias_va = dt_d.va,
-            .state_io_va = s_rec_d.va,
-            .y_raw_va = y_raw_d.va + ch.start * Vdim * 4,
-            .m_tokens = m_u,
-            .num_k_heads = H_k,
-            .num_v_heads = H_v,
-            .head_dim = D,
-            .update_state = 1,
-            .eps = 1.0e-6,
-            .q_scale = q_scale,
-            .pad = 0,
-        };
-        const maybe_sig: ?*hal.Signal = if (ci == chunks.len - 1) sig else null;
-        try device.submitKernel(q, k.gdn_recurrence_tile32, .{ H_v, 32, 1 }, .{ 128, 1, 1 }, 0, std.mem.asBytes(&rec_args), maybe_sig);
-    }
-    try device.waitSignal(q, sig, 5_000_000_000);
-    try arena.copyOut(device, std.mem.sliceAsBytes(y_raw_t32), y_raw_d);
-    try arena.copyOut(device, std.mem.sliceAsBytes(got_state), s_rec_d);
-
-    const compareF32Slice = struct {
-        fn relL2(a: []const f32, b: []const f32) f64 {
-            var num: f64 = 0.0;
-            var den: f64 = 0.0;
-            for (a, b) |x, y| {
-                const d = @as(f64, x) - @as(f64, y);
-                num += d * d;
-                den += @as(f64, y) * @as(f64, y);
-            }
-            return if (den > 0.0) @sqrt(num / den) else @sqrt(num);
-        }
-    };
-    const y_rel = compareF32Slice.relL2(y_raw_t32, y_raw_t128);
-    const s_rel = compareF32Slice.relL2(got_state, s_t128);
-    if (!std.math.isFinite(y_rel) or !std.math.isFinite(s_rel) or y_rel > 1.0e-5 or s_rel > 1.0e-5) {
-        try out.print("[FAIL] qwen4_gdn_tile32_parity ({s}): y_rel={e:.3} state_rel={e:.3}\n", .{ label, y_rel, s_rel });
-        return error.VerificationFailed;
-    }
-    try out.print("[PASS] qwen4_gdn_tile32_parity ({s}, M=6+3): y_rel={e:.3} state_rel={e:.3}\n", .{ label, y_rel, s_rel });
 }
 
 // ---------------------------------------------------------------------------
@@ -2559,8 +2467,8 @@ fn testFourLayerE2E(
             try device.submitKernel(q, k.hc_silu_div, .{ bch.m, 1, 1 }, .{ 256, 1, 1 }, 0, std.mem.asBytes(&sda), null);
             try submitDenseMatmul(device, q, null, k.dense_gemv, u_d.va, hc_up_d.va, g_log_d.va, bch.m, HCH, R_hc);
             try submitDenseMatmul(device, q, null, k.dense_gemv, s_hat_d.va, hc_ij_d.va, inj_d.va, bch.m, HC, HCH);
-            const gma = abi.Hix2Qwen4HcGateMixArgs{ .s_hat_va = s_hat_d.va, .g_logits_va = g_log_d.va, .out_va = blk_in_d.va, .m_tokens = bch.m, .hidden_size = H, .hc_count = HC, .inv_hc = 0.25, .s_hat_h_stride = 0, .pad = 0 };
-            try device.submitKernel(q, k.hc_gate_mix, .{ bch.m, (H + 1023) / 1024, 1 }, .{ 256, 1, 1 }, 0, std.mem.asBytes(&gma), null);
+            const gma = abi.Hix2Qwen4HcGateMixArgs{ .s_hat_va = s_hat_d.va, .g_logits_va = g_log_d.va, .out_va = blk_in_d.va, .m_tokens = bch.m, .hidden_size = H, .hc_count = HC, .inv_hc = 0.25 };
+            try device.submitKernel(q, k.hc_gate_mix, .{ bch.m, H / 256, 1 }, .{ 256, 1, 1 }, 0, std.mem.asBytes(&gma), null);
 
             if (layer < 3) {
                 try submitDenseMatmul(device, q, null, k.dense_gemv, blk_in_d.va, gdn_qkvw_d.va, gdn_qkv_d.va, bch.m, C_gdn, H);
@@ -2594,8 +2502,8 @@ fn testFourLayerE2E(
         const fsda = abi.Hix2Qwen4HcSiluDivArgs{ .x_io_va = u_d.va, .m_tokens = bch.m, .dim = R_hc, .inv_scale = 0.25, .pad = 0 };
         try device.submitKernel(q, k.hc_silu_div, .{ bch.m, 1, 1 }, .{ 256, 1, 1 }, 0, std.mem.asBytes(&fsda), null);
         try submitDenseMatmul(device, q, null, k.dense_gemv, u_d.va, hc_up_d.va, g_log_d.va, bch.m, HCH, R_hc);
-        const fgma = abi.Hix2Qwen4HcGateMixArgs{ .s_hat_va = s_hat_d.va, .g_logits_va = g_log_d.va, .out_va = blk_in_d.va, .m_tokens = bch.m, .hidden_size = H, .hc_count = HC, .inv_hc = 0.25, .s_hat_h_stride = 0, .pad = 0 };
-        try device.submitKernel(q, k.hc_gate_mix, .{ bch.m, (H + 1023) / 1024, 1 }, .{ 256, 1, 1 }, 0, std.mem.asBytes(&fgma), null);
+        const fgma = abi.Hix2Qwen4HcGateMixArgs{ .s_hat_va = s_hat_d.va, .g_logits_va = g_log_d.va, .out_va = blk_in_d.va, .m_tokens = bch.m, .hidden_size = H, .hc_count = HC, .inv_hc = 0.25 };
+        try device.submitKernel(q, k.hc_gate_mix, .{ bch.m, H / 256, 1 }, .{ 256, 1, 1 }, 0, std.mem.asBytes(&fgma), null);
 
         const maybe_sig: ?*hal.Signal = if (bi == batches.len - 1) sig else null;
         try submitDenseMatmul(device, q, maybe_sig, k.dense_gemv, blk_in_d.va, lm_d.va, logits_d.va + bch.pos * Vocab * 2, bch.m, Vocab, H);

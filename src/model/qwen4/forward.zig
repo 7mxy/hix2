@@ -1116,7 +1116,7 @@ pub fn submitRoutedMoe(
     } else {
         const tile_bm: u32 = if (pairs <= n_exp * 12)
             16
-        else if (is_v6_moe and pairs >= n_exp * 24)
+        else if (is_v6_moe)
             64
         else
             32;

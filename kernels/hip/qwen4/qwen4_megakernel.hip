@@ -563,7 +563,6 @@ __device__ __forceinline__ float qwen4_softplus_f32(float x) {
     return __builtin_amdgcn_logf(1.0f + hw_exp2_f32(x * HIX2_LOG2E)) / HIX2_LOG2E;
 }
 
-template <bool AllowGlobalFast = false>
 __device__ __forceinline__ void dense_gemm_f16_lds_m(
     uint64_t x_va,
     uint64_t w_va,
@@ -665,78 +664,6 @@ __device__ __forceinline__ void dense_gemm_f16_lds_m(
         }
         __syncthreads();
         return;
-    }
-    if constexpr (AllowGlobalFast) {
-        if ((k_cols & 7u) == 0u && ((x_va | w_va | w_va2) & 15ull) == 0ull && m_tokens >= 1u && m_tokens <= 6u) {
-            G_CPTR(uint4) x4_src = reinterpret_cast<G_CPTR(uint4)>(x_va);
-            for (uint32_t rr = global_wave; rr < total_rows; rr = uniform_u32(rr + total_waves)) {
-                const bool second = (rr >= n_rows);
-                const uint32_t r = second ? (rr - n_rows) : rr;
-                G_CPTR(uint4) w4 = reinterpret_cast<G_CPTR(uint4)>(second ? w_va2 : w_va) + static_cast<uint64_t>(r) * n_v4;
-                G_PTR(uint16_t) out_p = reinterpret_cast<G_PTR(uint16_t)>(second ? out_f16_va2 : out_f16_va);
-                const uint32_t r_stride = second ? out_stride_elems2 : out_stride_elems;
-                const uint32_t r_tok_off = second ? 0u : out_tok_off;
-                float s0 = 0.0f, s1 = 0.0f, s2 = 0.0f, s3 = 0.0f, s4 = 0.0f, s5 = 0.0f;
-                for (uint32_t p = lane; p < n_v4; p += 32u) {
-                    const uint4 wv = hix2_load_u4_slc(&w4[p]);
-                    const uint4 xv0 = x4_src[p];
-                    s0 = hix2_dot2_u32(xv0.x, wv.x, s0);
-                    s0 = hix2_dot2_u32(xv0.y, wv.y, s0);
-                    s0 = hix2_dot2_u32(xv0.z, wv.z, s0);
-                    s0 = hix2_dot2_u32(xv0.w, wv.w, s0);
-                    if (m_tokens > 1u) {
-                        const uint4 xv1 = x4_src[static_cast<uint64_t>(1u) * n_v4 + p];
-                        s1 = hix2_dot2_u32(xv1.x, wv.x, s1);
-                        s1 = hix2_dot2_u32(xv1.y, wv.y, s1);
-                        s1 = hix2_dot2_u32(xv1.z, wv.z, s1);
-                        s1 = hix2_dot2_u32(xv1.w, wv.w, s1);
-                    }
-                    if (m_tokens > 2u) {
-                        const uint4 xv2 = x4_src[static_cast<uint64_t>(2u) * n_v4 + p];
-                        s2 = hix2_dot2_u32(xv2.x, wv.x, s2);
-                        s2 = hix2_dot2_u32(xv2.y, wv.y, s2);
-                        s2 = hix2_dot2_u32(xv2.z, wv.z, s2);
-                        s2 = hix2_dot2_u32(xv2.w, wv.w, s2);
-                    }
-                    if (m_tokens > 3u) {
-                        const uint4 xv3 = x4_src[static_cast<uint64_t>(3u) * n_v4 + p];
-                        s3 = hix2_dot2_u32(xv3.x, wv.x, s3);
-                        s3 = hix2_dot2_u32(xv3.y, wv.y, s3);
-                        s3 = hix2_dot2_u32(xv3.z, wv.z, s3);
-                        s3 = hix2_dot2_u32(xv3.w, wv.w, s3);
-                    }
-                    if (m_tokens > 4u) {
-                        const uint4 xv4 = x4_src[static_cast<uint64_t>(4u) * n_v4 + p];
-                        s4 = hix2_dot2_u32(xv4.x, wv.x, s4);
-                        s4 = hix2_dot2_u32(xv4.y, wv.y, s4);
-                        s4 = hix2_dot2_u32(xv4.z, wv.z, s4);
-                        s4 = hix2_dot2_u32(xv4.w, wv.w, s4);
-                    }
-                    if (m_tokens > 5u) {
-                        const uint4 xv5 = x4_src[static_cast<uint64_t>(5u) * n_v4 + p];
-                        s5 = hix2_dot2_u32(xv5.x, wv.x, s5);
-                        s5 = hix2_dot2_u32(xv5.y, wv.y, s5);
-                        s5 = hix2_dot2_u32(xv5.z, wv.z, s5);
-                        s5 = hix2_dot2_u32(xv5.w, wv.w, s5);
-                    }
-                }
-                s0 = hix2_wave_sum_f32(s0);
-                if (m_tokens > 1u) s1 = hix2_wave_sum_f32(s1);
-                if (m_tokens > 2u) s2 = hix2_wave_sum_f32(s2);
-                if (m_tokens > 3u) s3 = hix2_wave_sum_f32(s3);
-                if (m_tokens > 4u) s4 = hix2_wave_sum_f32(s4);
-                if (m_tokens > 5u) s5 = hix2_wave_sum_f32(s5);
-                if (lane == 0u) {
-                    out_p[r_tok_off + r] = hix2_f2h_bits(s0);
-                    if (m_tokens > 1u) out_p[static_cast<uint64_t>(1u) * r_stride + r_tok_off + r] = hix2_f2h_bits(s1);
-                    if (m_tokens > 2u) out_p[static_cast<uint64_t>(2u) * r_stride + r_tok_off + r] = hix2_f2h_bits(s2);
-                    if (m_tokens > 3u) out_p[static_cast<uint64_t>(3u) * r_stride + r_tok_off + r] = hix2_f2h_bits(s3);
-                    if (m_tokens > 4u) out_p[static_cast<uint64_t>(4u) * r_stride + r_tok_off + r] = hix2_f2h_bits(s4);
-                    if (m_tokens > 5u) out_p[static_cast<uint64_t>(5u) * r_stride + r_tok_off + r] = hix2_f2h_bits(s5);
-                }
-            }
-            return;
-        }
     }
     for (uint32_t t = 0u; t < m_tokens; ++t) {
         G_CPTR(uint16_t) xt = reinterpret_cast<G_CPTR(uint16_t)>(x_va) + static_cast<uint64_t>(t) * k_cols;
@@ -4016,7 +3943,7 @@ __device__ __forceinline__ void qwen4_megakernel_body(uint64_t state_va) {
                     }
                     mega_grid_sync<true, false, false, false>(state_va, &s_loop.step_gen);
                 } else {
-                    dense_gemm_f16_lds_m<IS_V6>(
+                    dense_gemm_f16_lds_m(
                         ple_e_va, lay->ple_key_proj_va, st->ple_key_va, m_tokens, HCH, ple_dim, HCH, 0u,
                         cta, mega_ctas, tid, global_wave, total_waves, lane, smem.gemv.xs4,
                         lay->ple_value_proj_va, st->ple_val_va, H, H);
@@ -4221,7 +4148,7 @@ __device__ __forceinline__ void qwen4_megakernel_body(uint64_t state_va) {
                                 const uint32_t sub_cta = uniform_u32(cta - n_fwht);
                                 const uint32_t sub_gw = uniform_u32(sub_cta * kMegaWaves + wave);
                                 const uint32_t sub_tw = uniform_u32(rem_ctas * kMegaWaves);
-                                dense_gemm_f16_lds_m<IS_V6>(
+                                dense_gemm_f16_lds_m(
                                     st->blk_in_va, lay->gdn_in_proj_a_va, st->gdn_a_va, m_tokens, h_v, H, h_v, 0u,
                                     sub_cta, rem_ctas, tid, sub_gw, sub_tw, lane, smem.gemv.xs4,
                                     lay->gdn_in_proj_b_va, st->gdn_b_va, h_v, h_v, false);
@@ -4229,7 +4156,7 @@ __device__ __forceinline__ void qwen4_megakernel_body(uint64_t state_va) {
                             mega_grid_sync<true, true, false, true>(state_va, &s_loop.step_gen);
                         } else {
                             mega_grid_sync<true, true, false, true>(state_va, &s_loop.step_gen);
-                            dense_gemm_f16_lds_m<IS_V6>(
+                            dense_gemm_f16_lds_m(
                                 st->blk_in_va, lay->gdn_in_proj_a_va, st->gdn_a_va, m_tokens, h_v, H, h_v, 0u,
                                 cta, mega_ctas, tid, global_wave, total_waves, lane, smem.gemv.xs4,
                                 lay->gdn_in_proj_b_va, st->gdn_b_va, h_v, h_v, false);
@@ -4735,7 +4662,7 @@ __device__ __forceinline__ void qwen4_megakernel_body(uint64_t state_va) {
                             const uint32_t g_w = uniform_u32((cta - n_fwht) * kMegaWaves + wave);
                             const uint32_t g_tw = uniform_u32((mega_ctas - n_fwht) * kMegaWaves);
                             if constexpr (IsVerify) {
-                                dense_gemm_f16_lds_m<IS_V6>(
+                                dense_gemm_f16_lds_m(
                                     st->blk_in_va, lay->qsa_idx_qk_va, st->qsa_idx_qk_va,
                                     m_tokens, idx_rows, H, idx_rows, 0u,
                                     cta - n_fwht, mega_ctas - n_fwht, tid, g_w, g_tw, lane, smem.gemv.xs4);
@@ -4755,7 +4682,7 @@ __device__ __forceinline__ void qwen4_megakernel_body(uint64_t state_va) {
                         }
                         mega_grid_sync<true, true, false, IsVerify>(state_va, &s_loop.step_gen);
                         if constexpr (IsVerify) {
-                            dense_gemm_f16_lds_m<IS_V6>(
+                            dense_gemm_f16_lds_m(
                                 st->blk_in_va, lay->qsa_idx_qk_va, st->qsa_idx_qk_va,
                                 m_tokens, idx_rows, H, idx_rows, 0u,
                                 cta, mega_ctas, tid, global_wave, total_waves, lane, smem.gemv.xs4);

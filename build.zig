@@ -473,6 +473,12 @@ fn buildAllHipModulesForArch(
             .forbid_insns = &.{"flat_load_|flat_store_"},
         },
         .{
+            .name = "hix2_v6_gemm_a8_bm64_bn128",
+            .max_vgprs = "128",
+            .require_insns = if (is_rdna3) &.{ "v_perm_b32", WMMA_IU8 } else &.{ "v_perm_b32", DOT4_I8 },
+            .forbid_insns = &.{"flat_load_|flat_store_"},
+        },
+        .{
             .name = "hix2_v6_gemm_a8_splitk",
             .max_vgprs = "160",
             .require_insns = if (is_rdna3) &.{ "v_perm_b32", WMMA_IU8 } else &.{ "v_perm_b32", DOT4_I8 },
@@ -884,6 +890,7 @@ fn buildAllHipModulesForArch(
     // Phase 4 Push-Only P2P Collective Module
     _ = buildHipHsacoModule(b, kir_exe, llvm_bin, rocm_path, gpu_arch, multi_arch, "kernels/hip/common/p2p_allreduce.hip", "p2p_allreduce", isa_audit_step, &.{
         .{ .name = "hix2_p2p_allreduce_f16", .max_vgprs = "80", .require_insns = &.{ "s_waitcnt_vscnt", "s_sleep", "global_store_dwordx4|global_store_b128" }, .forbid_insns = &.{"flat_load_"} },
+        .{ .name = "hix2_p2p_allreduce_ti8_f16", .max_vgprs = "80", .require_insns = &.{ "s_waitcnt_vscnt", "s_sleep", "global_store_dwordx4|global_store_b128" }, .forbid_insns = &.{"flat_load_"} },
         .{ .name = "hix2_p2p_allreduce_f32", .max_vgprs = "64", .require_insns = &.{ "s_waitcnt_vscnt", "s_sleep", "global_store_dwordx4|global_store_b128" }, .forbid_insns = &.{"flat_load_"} },
         .{ .name = "hix2_p2p_allgather_f16", .max_vgprs = "64", .require_insns = &.{ "s_waitcnt_vscnt", "s_sleep", "global_store_dwordx4|global_store_b128" }, .forbid_insns = &.{"flat_load_"} },
         .{ .name = "hix2_p2p_argmax_f32", .max_vgprs = "64", .require_insns = &.{ "s_waitcnt_vscnt", "s_sleep" }, .forbid_insns = &.{"flat_load_"} },

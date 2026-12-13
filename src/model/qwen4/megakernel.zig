@@ -35,6 +35,80 @@ pub fn resolveMegaCtas(simd_count: u32) u32 {
     return @min(want, abi.HIX2_QWEN4_MEGA_MAX_CTAS);
 }
 
+/// Extend `hal.maxResidentCtasForKernel` with RDNA2 (gfx103x) per-SIMD SGPR file
+/// residency (800 SGPRs/SIMD, 16-SGPR allocation granule, per-CU CTA residency).
+pub fn maxResidentCtasWithSgpr(
+    gpu: hal.GpuInfo,
+    block_threads: u32,
+    lds_bytes: u32,
+    kernel: hal.KernelDesc,
+) u32 {
+    const hal_res = hal.maxResidentCtasForKernel(gpu, block_threads, lds_bytes, kernel);
+    if (gpu.gfx_target >= 100000 and gpu.gfx_target < 110000 and kernel.sgpr_count > 0) {
+        const simd_per_cu = @max(@as(u32, 1), gpu.simd_per_cu);
+        const cu_count = @max(@as(u32, 1), gpu.simd_count / simd_per_cu);
+        const wave_sz = @max(@as(u32, 1), if (kernel.wavefront_size > 0) kernel.wavefront_size else gpu.wave_size);
+        const waves_per_cta = @max(@as(u32, 1), (block_threads + wave_sz - 1) / wave_sz);
+        const aligned_sgprs = @max(@as(u32, 16), ((kernel.sgpr_count + 15) / 16) * 16);
+        const waves_per_simd_sgpr = @min(@max(@as(u32, 1), gpu.max_waves_per_simd), 800 / aligned_sgprs);
+        const ctas_per_cu = (simd_per_cu * waves_per_simd_sgpr) / waves_per_cta;
+        const ctas_by_sgpr = cu_count * ctas_per_cu;
+        return @min(hal_res, ctas_by_sgpr);
+    }
+    return hal_res;
+}
+
+pub fn checkMegaResidency(
+    gpu: hal.GpuInfo,
+    mega_ctas: u32,
+    block_threads: u32,
+    lds_bytes: u32,
+    kernel: hal.KernelDesc,
+) hal.Error!u32 {
+    _ = try hal.checkMegakernelResidency(gpu, mega_ctas, block_threads, lds_bytes, kernel);
+    const max_res = maxResidentCtasWithSgpr(gpu, block_threads, lds_bytes, kernel);
+    if (mega_ctas > max_res) {
+        if (!@import("builtin").is_test) {
+            std.log.err(
+                "megakernel SGPR residency exceeded: requested {d} CTAs > max resident {d} CTAs " ++
+                    "(simd={d} simd/cu={d} sgprs={d} vgprs={d}/{d} lds={d}/{d}B block={d})",
+                .{
+                    mega_ctas,
+                    max_res,
+                    gpu.simd_count,
+                    gpu.simd_per_cu,
+                    kernel.sgpr_count,
+                    kernel.vgpr_count,
+                    kernel.kd_vgprs,
+                    @max(lds_bytes, kernel.group_segment_size),
+                    gpu.lds_size_bytes,
+                    block_threads,
+                },
+            );
+        }
+        return error.OccupancyExceeded;
+    }
+    return max_res;
+}
+
+fn selectMegaCtas(gpu_info: hal.GpuInfo, kernel: hal.KernelDesc) u32 {
+    const simd_count = gpu_info.simd_count;
+    const eff_res = maxResidentCtasWithSgpr(gpu_info, 256, 0, kernel);
+    const cap_res = if (eff_res > 0) eff_res else abi.HIX2_QWEN4_MEGA_MAX_CTAS;
+    const hw_ctas = @min(resolveMegaCtas(simd_count), cap_res);
+    const max_hw_ctas: u32 = @min(
+        if (simd_count > 0) @min(simd_count, abi.HIX2_QWEN4_MEGA_MAX_CTAS) else abi.HIX2_QWEN4_MEGA_MAX_CTAS,
+        cap_res,
+    );
+    if (std.c.getenv("HIX2_QWEN4_MEGA_CTAS")) |raw| {
+        const s = std.mem.sliceTo(raw, 0);
+        if (std.fmt.parseInt(u32, s, 10)) |v| {
+            if (v >= 1) return @min(v, max_hw_ctas);
+        } else |_| {}
+    }
+    return hw_ctas;
+}
+
 pub const PleLayerInput = struct {
     ple_idx: u32,
     key_proj_va: u64,
@@ -549,19 +623,8 @@ pub const Qwen4MegaWorker = struct {
         cfg: BuildConfig,
     ) !Qwen4MegaWorker {
         const gpu_info = device.gpuInfo(cfg.dev_idx);
-        const simd_count = gpu_info.simd_count;
-        const hw_ctas = resolveMegaCtas(simd_count);
-        const max_hw_ctas: u32 = if (simd_count > 0) @min(simd_count, abi.HIX2_QWEN4_MEGA_MAX_CTAS) else abi.HIX2_QWEN4_MEGA_MAX_CTAS;
-        const mega_ctas: u32 = blk: {
-            if (std.c.getenv("HIX2_QWEN4_MEGA_CTAS")) |raw| {
-                const s = std.mem.sliceTo(raw, 0);
-                if (std.fmt.parseInt(u32, s, 10)) |v| {
-                    if (v >= 1) break :blk @min(v, max_hw_ctas);
-                } else |_| {}
-            }
-            break :blk hw_ctas;
-        };
-        _ = try hal.checkMegakernelResidency(gpu_info, mega_ctas, 256, 0, mega_k);
+        const mega_ctas = selectMegaCtas(gpu_info, mega_k);
+        _ = try checkMegaResidency(gpu_info, mega_ctas, 256, 0, mega_k);
         const num_layers: usize = cfg.layers.len;
         const n_slot_states: usize = cfg.slot_layer_states.len;
         std.debug.assert(n_slot_states == @as(usize, cfg.max_active_seqs) * num_layers);
@@ -673,7 +736,7 @@ pub const Qwen4MegaWorker = struct {
         try self.mega_arena.zeroSlice(self.allocator, self.device, self.barrier_ctr_slice);
         try self.mega_arena.zeroSlice(self.allocator, self.device, self.barrier_gen_slice);
         self.next_seq = 1;
-        _ = try hal.checkMegakernelResidency(self.device.gpuInfo(self.dev_idx), self.mega_ctas, 256, 0, self.mega_k);
+        _ = try checkMegaResidency(self.device.gpuInfo(self.dev_idx), self.mega_ctas, 256, 0, self.mega_k);
         const launch_args = abi.Hix2Qwen4MegaLaunchArgs{ .state_va = self.state_slice.va };
         try self.device.submitKernel(
             self.q,
@@ -775,11 +838,11 @@ pub const Qwen4MegaWorker = struct {
         if (self.profile_enabled and self.session_steps_executed > 0) {
             asm volatile ("lfence" ::: .{ .memory = true });
             const names = [_][]const u8{
-                "embed",      "ple",         "attn_hc_in", "gdn_g1_g2",
-                "gdn_g3_g4",  "gdn_g4b_g5",  "qsa_q1_q2",  "qsa_q3_q4",
-                "qsa_q5",     "attn_hc_out", "mlp_hc_in",  "moe_m1",
-                "moe_m2",     "moe_m3_m4",   "moe_m5",     "moe_m6_m7",
-                "final_hc",   "lm_head",     "argmax",
+                "embed",     "ple",         "attn_hc_in", "gdn_g1_g2",
+                "gdn_g3_g4", "gdn_g4b_g5",  "qsa_q1_q2",  "qsa_q3_q4",
+                "qsa_q5",    "attn_hc_out", "mlp_hc_in",  "moe_m1",
+                "moe_m2",    "moe_m3_m4",   "moe_m5",     "moe_m6_m7",
+                "final_hc",  "lm_head",     "argmax",
             };
             const base: [*]const u64 = @ptrCast(@alignCast(self.pkt_buf.host_ptr.? + 256));
             const steps_f: f64 = @floatFromInt(self.session_steps_executed);
@@ -978,6 +1041,7 @@ pub const Qwen4VerifyMegaWorker = struct {
     barrier_gen_slice: arena_mod.VramSlice,
     state_slice: arena_mod.VramSlice,
     worker_active: bool = false,
+    profile_enabled: bool = false,
     next_seq: u64 = 1,
     steps_executed: u64 = 0,
     session_steps_executed: u64 = 0,
@@ -991,19 +1055,8 @@ pub const Qwen4VerifyMegaWorker = struct {
         cfg: VerifyBuildConfig,
     ) !Qwen4VerifyMegaWorker {
         const gpu_info = device.gpuInfo(cfg.dev_idx);
-        const simd_count = gpu_info.simd_count;
-        const hw_ctas = resolveMegaCtas(simd_count);
-        const max_hw_ctas: u32 = if (simd_count > 0) @min(simd_count, abi.HIX2_QWEN4_MEGA_MAX_CTAS) else abi.HIX2_QWEN4_MEGA_MAX_CTAS;
-        const mega_ctas: u32 = blk: {
-            if (std.c.getenv("HIX2_QWEN4_MEGA_CTAS")) |raw| {
-                const s = std.mem.sliceTo(raw, 0);
-                if (std.fmt.parseInt(u32, s, 10)) |v| {
-                    if (v >= 1) break :blk @min(v, max_hw_ctas);
-                } else |_| {}
-            }
-            break :blk hw_ctas;
-        };
-        _ = try hal.checkMegakernelResidency(gpu_info, mega_ctas, 256, 0, verify_k);
+        const mega_ctas = selectMegaCtas(gpu_info, verify_k);
+        _ = try checkMegaResidency(gpu_info, mega_ctas, 256, 0, verify_k);
         const num_layers: usize = cfg.layers.len;
         const n_slot_states: usize = @as(usize, cfg.max_active_seqs) * num_layers;
         for (cfg.bank_slot_layer_states) |b_states| {
@@ -1014,7 +1067,8 @@ pub const Qwen4VerifyMegaWorker = struct {
         errdefer device.freeMem(pkt_buf);
         const pkt_ptr = pkt_buf.host_ptr orelse return error.InvalidGpu;
         std.debug.assert((@intFromPtr(pkt_ptr) & 63) == 0);
-        @memset(pkt_ptr[0 .. 256 + 16 * @sizeOf(u64)], 0);
+        @memset(pkt_ptr[0..512], 0);
+        const profile_enabled = (std.c.getenv("HIX2_MTP_PROF") != null);
 
         const worker_sig = try device.allocSignal(cfg.dev_idx);
         errdefer device.freeSignal(cfg.dev_idx, worker_sig);
@@ -1113,17 +1167,21 @@ pub const Qwen4VerifyMegaWorker = struct {
             .barrier_ctr_slice = barrier_ctr_slice,
             .barrier_gen_slice = barrier_gen_slice,
             .state_slice = state_slice,
+            .profile_enabled = profile_enabled,
         };
     }
 
     pub fn startWorker(self: *Qwen4VerifyMegaWorker) !void {
         if (self.worker_active) return;
         @memset(self.pkt_buf.host_ptr.?[0..@sizeOf(abi.Hix2Qwen4VerifyStepPacket)], 0);
+        if (self.profile_enabled) {
+            @memset(self.pkt_buf.host_ptr.?[256..512], 0);
+        }
         self.session_steps_executed = 0;
         try self.mega_arena.zeroSlice(self.allocator, self.device, self.barrier_ctr_slice);
         try self.mega_arena.zeroSlice(self.allocator, self.device, self.barrier_gen_slice);
         self.next_seq = 1;
-        _ = try hal.checkMegakernelResidency(self.device.gpuInfo(self.dev_idx), self.mega_ctas, 256, 0, self.verify_k);
+        _ = try checkMegaResidency(self.device.gpuInfo(self.dev_idx), self.mega_ctas, 256, 0, self.verify_k);
         const launch_args = abi.Hix2Qwen4VerifyLaunchArgs{ .state_va = self.state_slice.va };
         try self.device.submitKernel(
             self.q,
@@ -1320,14 +1378,15 @@ pub const Qwen4VerifyMegaWorker = struct {
 
     pub fn deinit(self: *Qwen4VerifyMegaWorker, gpu_idle: bool) void {
         self.stopWorker();
-        if (std.c.getenv("HIX2_MTP_PROF") != null and self.steps_executed > 0) {
+        if (self.profile_enabled and self.steps_executed > 0) {
             if (self.pkt_buf.host_ptr) |hp| {
                 asm volatile ("lfence" ::: .{ .memory = true });
                 const names = [_][]const u8{
-                    "embed",       "ple",         "attn_hc_in", "gdn_g1_g2",
-                    "gdn_g3_g4",   "gdn_g5",      "qsa_q1_q2",  "qsa_q3_q4",
-                    "qsa_q5",      "attn_hc_out", "mlp_hc_in",  "moe_m1",
-                    "moe_m2_m3",   "moe_m4",      "moe_m5_m6",  "m7_final_lm",
+                    "embed",     "ple",         "attn_hc_in", "gdn_g1_g2",
+                    "gdn_g3_g4", "gdn_g5",      "qsa_q1_q2",  "qsa_q3_q4",
+                    "qsa_q5",    "attn_hc_out", "mlp_hc_in",  "moe_m1",
+                    "moe_m2",    "moe_m3_m4",   "moe_m5",     "moe_m6_m7",
+                    "final_hc",  "lm_head",     "argmax",
                 };
                 const base: [*]const u64 = @ptrCast(@alignCast(hp + 256));
                 const steps_f: f64 = @floatFromInt(self.steps_executed);
@@ -1380,6 +1439,54 @@ test "qwen4 megakernel resolveMegaCtas handles auto-detect and clamping" {
     try std.testing.expectEqual(@as(u32, 96), resolveMegaCtas(192));
     try std.testing.expectEqual(abi.HIX2_QWEN4_MEGA_MAX_CTAS, resolveMegaCtas(1024));
     try std.testing.expectEqual(DEFAULT_MEGA_CTAS, resolveMegaCtas(0));
+}
+
+test "qwen4 megakernel maxResidentCtasWithSgpr enforces RDNA2 SGPR limit" {
+    const v620 = hal.GpuInfo{
+        .dev_idx = 0,
+        .gpu_id = 1,
+        .drm_render_minor = 128,
+        .simd_count = 144,
+        .gfx_target = 100300,
+        .simd_per_cu = 2,
+        .max_waves_per_simd = 16,
+        .lds_size_bytes = 64 * 1024,
+        .wave_size = 32,
+    };
+    const vk_107 = hal.KernelDesc{
+        .module_idx = 0,
+        .symbol_ptr = 0,
+        .kernarg_size = 8,
+        .group_segment_size = 32144,
+        .private_segment_size = 0,
+        .hidden_offset = null,
+        .vgpr_count = 126,
+        .kd_vgprs = 128,
+        .sgpr_count = 107,
+        .wavefront_size = 32,
+    };
+    try std.testing.expectEqual(@as(u32, 72), maxResidentCtasWithSgpr(v620, 256, 0, vk_107));
+    try std.testing.expectEqual(@as(u32, 72), try checkMegaResidency(v620, 72, 256, 0, vk_107));
+    try std.testing.expectError(error.OccupancyExceeded, checkMegaResidency(v620, 108, 256, 0, vk_107));
+    try std.testing.expectError(error.OccupancyExceeded, checkMegaResidency(v620, 144, 256, 0, vk_107));
+
+    var vk_96 = vk_107;
+    vk_96.sgpr_count = 96;
+    try std.testing.expectEqual(@as(u32, 144), maxResidentCtasWithSgpr(v620, 256, 0, vk_96));
+    try std.testing.expectEqual(@as(u32, 144), try checkMegaResidency(v620, 144, 256, 0, vk_96));
+
+    const xtx = hal.GpuInfo{
+        .dev_idx = 0,
+        .gpu_id = 2,
+        .drm_render_minor = 129,
+        .simd_count = 192,
+        .gfx_target = 110000,
+        .simd_per_cu = 2,
+        .max_waves_per_simd = 16,
+        .lds_size_bytes = 64 * 1024,
+        .wave_size = 32,
+    };
+    try std.testing.expectEqual(@as(u32, 192), maxResidentCtasWithSgpr(xtx, 256, 0, vk_107));
 }
 
 test "qwen4 megakernel buildLayerDescs and buildMegaState populate GDN/QSA/PLE fields" {

@@ -35,7 +35,9 @@ pub const TpGroup = struct {
     queues: [abi.HIX2_TP_MAX_WORLD]hal.QueueHandle,
     sigs: [abi.HIX2_TP_MAX_WORLD]hal.Signal,
     ar_f16: [abi.HIX2_TP_MAX_WORLD]hal.KernelDesc,
+    ar_ti8_f16: [abi.HIX2_TP_MAX_WORLD]hal.KernelDesc,
     ar_f32: [abi.HIX2_TP_MAX_WORLD]hal.KernelDesc,
+    use_ti8: bool,
     ag_f16: [abi.HIX2_TP_MAX_WORLD]hal.KernelDesc,
     argmax_f32: [abi.HIX2_TP_MAX_WORLD]hal.KernelDesc,
     zero_u32: [abi.HIX2_TP_MAX_WORLD]hal.KernelDesc,
@@ -62,6 +64,8 @@ pub const TpGroup = struct {
         if (topo.num_gpus != w) return error.InvalidGpu;
         const max_bytes = (@max(max_bytes_in, 4096) + 255) & ~@as(usize, 255);
 
+        const use_ti8 = if (std.c.getenv("HIX2_P2P_NO_TI8")) |raw| !std.mem.eql(u8, std.mem.sliceTo(raw, 0), "1") else true;
+
         var self = TpGroup{
             .allocator = allocator,
             .device = device,
@@ -72,7 +76,9 @@ pub const TpGroup = struct {
             .queues = undefined,
             .sigs = undefined,
             .ar_f16 = undefined,
+            .ar_ti8_f16 = undefined,
             .ar_f32 = undefined,
+            .use_ti8 = use_ti8,
             .ag_f16 = undefined,
             .argmax_f32 = undefined,
             .zero_u32 = undefined,
@@ -101,6 +107,7 @@ pub const TpGroup = struct {
             self.sigs[r] = try device.allocSignal(dev);
             const mod = try device.loadHsacoFile(allocator, io, dev, hsaco_dir, "p2p_allreduce.hsaco");
             self.ar_f16[r] = try device.getKernel(mod, "hix2_p2p_allreduce_f16");
+            self.ar_ti8_f16[r] = try device.getKernel(mod, "hix2_p2p_allreduce_ti8_f16");
             self.ar_f32[r] = try device.getKernel(mod, "hix2_p2p_allreduce_f32");
             self.ag_f16[r] = try device.getKernel(mod, "hix2_p2p_allgather_f16");
             self.argmax_f32[r] = try device.getKernel(mod, "hix2_p2p_argmax_f32");
@@ -221,7 +228,10 @@ pub const TpGroup = struct {
             for (0..self.world) |r| {
                 const q = if (ext_queues) |qs| qs[r] else self.queues[r];
                 const sig: ?*hal.Signal = if (sync_host) (if (ext_sigs) |ss| &ss[r] else &self.sigs[r]) else null;
-                const kern = if (elem_bytes == 2) self.ar_f16[r] else self.ar_f32[r];
+                const kern = if (elem_bytes == 2)
+                    (if (!sync_host and self.use_ti8 and self.world > 2 and chunk >= 32768) self.ar_ti8_f16[r] else self.ar_f16[r])
+                else
+                    self.ar_f32[r];
                 const args = abi.Hix2P2pAllReduceArgs{
                     .p2p_state_va = self.state_vas[r],
                     .in_va = in_vas[r] + off * elem_bytes,

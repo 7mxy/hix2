@@ -235,7 +235,6 @@ void hix2_qwen4_qsa_idx_topk(Hix2Qwen4QsaIdxTopkArgs args) {
         return;
     }
 
-    alignas(16) __shared__ uint4 s_q[4][16];
     __shared__ uint32_t s_hist[256];
     __shared__ uint32_t s_prefix_ok;
     __shared__ uint32_t s_thresh;
@@ -248,8 +247,75 @@ void hix2_qwen4_qsa_idx_topk(Hix2Qwen4QsaIdxTopkArgs args) {
     G_PTR(uint32_t) scores_u32 = reinterpret_cast<G_PTR(uint32_t)>(args.scores_scratch_va) +
                                  static_cast<uint64_t>(t) * scratch_stride;
 
-    hix2_qwen4_idx_score_blocks_256(
-        q_idx, k_comp, scores_u32, n_vis, args.idx_n_heads, args.idx_scale, tid, &s_q[0][0]);
+    if (args.idx_n_heads <= 4u) {
+        constexpr uint32_t kWaves = 8u;
+        constexpr uint32_t kBPW = 4u;
+        const uint32_t wave = tid >> 5;
+        const uint32_t lane = tid & 31u;
+
+        uint2 q_reg[4];
+        #pragma unroll
+        for (uint32_t h = 0u; h < 4u; ++h) {
+            if (h < args.idx_n_heads) {
+                q_reg[h] = reinterpret_cast<G_CPTR(uint2)>(
+                    q_idx + static_cast<uint64_t>(h) * 128u)[lane];
+            } else {
+                q_reg[h] = make_uint2(0u, 0u);
+            }
+        }
+
+        for (uint32_t b_base = 0u; b_base < n_vis; b_base += kWaves * kBPW) {
+            uint2 kv[kBPW];
+            #pragma unroll
+            for (uint32_t i = 0u; i < kBPW; ++i) {
+                const uint32_t b = b_base + wave + i * kWaves;
+                if (b < n_vis) {
+                    kv[i] = reinterpret_cast<G_CPTR(uint2)>(
+                        k_comp + static_cast<uint64_t>(b) * 128u)[lane];
+                } else {
+                    kv[i] = make_uint2(0u, 0u);
+                }
+            }
+            #pragma unroll
+            for (uint32_t i = 0u; i < kBPW; ++i) {
+                const uint32_t b = b_base + wave + i * kWaves;
+                if (b >= n_vis) break;
+                const uint2 kvec = kv[i];
+                float dv[4];
+                #pragma unroll
+                for (uint32_t h = 0u; h < 4u; ++h) {
+                    if (h < args.idx_n_heads) {
+                        const float d = hix2_dot2_u32(q_reg[h].x, kvec.x, 0.0f);
+                        dv[h] = hix2_dot2_u32(q_reg[h].y, kvec.y, d);
+                    } else {
+                        dv[h] = 0.0f;
+                    }
+                }
+                #pragma unroll
+                for (uint32_t h = 0u; h < 4u; ++h) dv[h] += hix2_shfl_xor_f32<16>(dv[h]);
+                #pragma unroll
+                for (uint32_t h = 0u; h < 4u; ++h) dv[h] += hix2_shfl_xor_f32<8>(dv[h]);
+                #pragma unroll
+                for (uint32_t h = 0u; h < 4u; ++h) dv[h] += hix2_shfl_xor_f32<4>(dv[h]);
+                #pragma unroll
+                for (uint32_t h = 0u; h < 4u; ++h) dv[h] += hix2_shfl_xor_f32<2>(dv[h]);
+                #pragma unroll
+                for (uint32_t h = 0u; h < 4u; ++h) dv[h] += hix2_shfl_xor_f32<1>(dv[h]);
+                if (lane == 0u) {
+                    float sum_relu = 0.0f;
+                    #pragma unroll
+                    for (uint32_t h = 0u; h < 4u; ++h) {
+                        if (h < args.idx_n_heads && dv[h] > 0.0f) sum_relu += dv[h];
+                    }
+                    scores_u32[b] = nonneg_f32_to_u32(sum_relu * args.idx_scale);
+                }
+            }
+        }
+        __syncthreads();
+    } else {
+        hix2_qwen4_idx_score_blocks_256(
+            q_idx, k_comp, scores_u32, n_vis, args.idx_n_heads, args.idx_scale, tid, nullptr);
+    }
 
     hix2_radix_topk_compact_u32_256(
         scores_u32, n_vis, max_sel, tid, sel_blocks, sel_counts + t,

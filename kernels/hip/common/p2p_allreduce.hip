@@ -486,8 +486,510 @@ __device__ __forceinline__ void p2p_allreduce_impl(Hix2P2pAllReduceArgs args) {
     }
 }
 
+// ---------------------------------------------------------------------------
+// Three-Tier INT8 (ti8) Compressed 2-Phase RS+AG P2P AllReduce (FP16)
+// ---------------------------------------------------------------------------
+// Wire layout per shard slot (sg = max groups per shard, 32 elems/group):
+//   codes: uint2[4 * sg]   at 0                         (32 * sg B, 16B-aligned)
+//   rec:   uint32_t[sg]    at rec_off = 32 * sg         (4 * sg B, 16B-aligned)
+//   scale: uint16_t[sg]    at sc_off  = align16(36 * sg)(2 * sg B, 16B-aligned)
+//   tail:  uint16_t[<=31]  at align16(sc_off + 2 * sg)  (exact FP16 tail if n % 32 != 0)
+// Total slot bytes <= 38 * sg + 92 << n * 2 <= ps->max_bytes (zero ABI/alloc changes).
+
+static constexpr uint32_t kTi8Group = 32u;
+static constexpr uint32_t kTi8Epl = 8u;
+static constexpr uint32_t kTi8Lpg = 4u;
+static constexpr float kTi8Rlim = 253.0f;
+static constexpr float kTi8FloorInv = 1.0f / 96.0f;
+static constexpr float kTi8FltMax = 3.402823466e+38F;
+
+__device__ __forceinline__ void ti8_lds_barrier() {
+#if defined(__HIP_DEVICE_COMPILE__)
+    asm volatile("s_waitcnt lgkmcnt(0)\n\ts_barrier" ::: "memory");
+#else
+    __syncthreads();
+#endif
+}
+
+__device__ __forceinline__ void ti8_load8_f16(G_CPTR(uint16_t) p, float (&out)[kTi8Epl]) {
+    const uint4 raw = *reinterpret_cast<G_CPTR(uint4)>(p);
+    const uint32_t w[4] = {raw.x, raw.y, raw.z, raw.w};
+    #pragma unroll
+    for (int j = 0; j < 4; ++j) {
+        hix2_unpack_h2_word(w[j], out[2 * j], out[2 * j + 1]);
+    }
+}
+
+__device__ __forceinline__ void ti8_store8_f16(G_PTR(uint16_t) p, const float (&v)[kTi8Epl]) {
+    const uint4 out4 = make_uint4(
+        hix2_pack_h2_bits(v[0], v[1]),
+        hix2_pack_h2_bits(v[2], v[3]),
+        hix2_pack_h2_bits(v[4], v[5]),
+        hix2_pack_h2_bits(v[6], v[7]));
+    *reinterpret_cast<G_PTR(uint4)>(p) = out4;
+}
+
+__device__ __forceinline__ void ti8_wht32(float (&v)[kTi8Epl], uint32_t lig) {
+    #pragma unroll
+    for (int h = 1; h < static_cast<int>(kTi8Epl); h <<= 1) {
+        #pragma unroll
+        for (int i = 0; i < static_cast<int>(kTi8Epl); ++i) {
+            if ((i & h) == 0) {
+                const float x = v[i];
+                const float y = v[i ^ h];
+                v[i] = x + y;
+                v[i ^ h] = x - y;
+            }
+        }
+    }
+    const bool lo1 = (lig & 1u) == 0u;
+    #pragma unroll
+    for (int i = 0; i < static_cast<int>(kTi8Epl); ++i) {
+        const float o = hix2_shfl_xor_f32<1>(v[i]);
+        v[i] = lo1 ? (v[i] + o) : (o - v[i]);
+    }
+    const bool lo2 = (lig & 2u) == 0u;
+    #pragma unroll
+    for (int i = 0; i < static_cast<int>(kTi8Epl); ++i) {
+        const float o = hix2_shfl_xor_f32<2>(v[i]);
+        v[i] = lo2 ? (v[i] + o) : (o - v[i]);
+    }
+    constexpr float kNrm = 0.17677669529663687f; // 1 / sqrt(32)
+    #pragma unroll
+    for (int i = 0; i < static_cast<int>(kTi8Epl); ++i) {
+        v[i] *= kNrm;
+    }
+}
+
+template <int Mask>
+__device__ __forceinline__ void ti8_merge_stats(
+    float& m1,
+    float& m2,
+    float& sumsq,
+    int& gidx,
+    float& mval) {
+    const float om1 = hix2_shfl_xor_f32<Mask>(m1);
+    const float om2 = hix2_shfl_xor_f32<Mask>(m2);
+    const float osq = hix2_shfl_xor_f32<Mask>(sumsq);
+    const int ogidx = hix2_shfl_xor_i32<Mask>(gidx);
+    const float omval = hix2_shfl_xor_f32<Mask>(mval);
+    m2 = fmaxf(fminf(m1, om1), fmaxf(m2, om2));
+    if (om1 > m1) {
+        m1 = om1;
+        gidx = ogidx;
+        mval = omval;
+    }
+    sumsq += osq;
+}
+
+__device__ __forceinline__ void ti8_encode_group_v_f16(
+    float (&v)[kTi8Epl],
+    uint32_t lig,
+    uint2& codes,
+    uint32_t& rec,
+    uint16_t& scale_bits) {
+    float m1 = -1.0f;
+    float m2 = 0.0f;
+    float sumsq = 0.0f;
+    int li = 0;
+    float mval = 0.0f;
+    #pragma unroll
+    for (int i = 0; i < static_cast<int>(kTi8Epl); ++i) {
+        const float a = fabsf(v[i]);
+        sumsq += v[i] * v[i];
+        if (a > m1) {
+            m2 = m1;
+            m1 = a;
+            li = i;
+            mval = v[i];
+        } else if (a > m2) {
+            m2 = a;
+        }
+    }
+    int gidx = static_cast<int>(lig * kTi8Epl) + li;
+    ti8_merge_stats<1>(m1, m2, sumsq, gidx, mval);
+    ti8_merge_stats<2>(m1, m2, sumsq, gidx, mval);
+
+    const float rms_rest = sqrtf(fmaxf(0.0f, sumsq - m1 * m1) * (1.0f / 31.0f));
+    const float delta = rms_rest * kTi8FloorInv;
+    float mn = kTi8FltMax;
+    #pragma unroll
+    for (int i = 0; i < static_cast<int>(kTi8Epl); ++i) {
+        const float a = fabsf(v[i]);
+        if (a >= delta && a > 0.0f && a < mn) mn = a;
+    }
+    mn = fminf(mn, hix2_shfl_xor_f32<1>(mn));
+    mn = fminf(mn, hix2_shfl_xor_f32<2>(mn));
+
+    float amax;
+    const float tlim = (mn < (kTi8FltMax / kTi8Rlim)) ? (kTi8Rlim * mn) : kTi8FltMax;
+    if (isfinite(m1) && m1 <= tlim) {
+        amax = m1;
+        rec = 0u;
+    } else if (isfinite(m2) && (m2 <= tlim || !isfinite(m1))) {
+        amax = m2;
+        rec = 1u |
+              (static_cast<uint32_t>(gidx) << 4) |
+              (static_cast<uint32_t>(hix2_f2h_bits(mval)) << 16);
+    } else if (isfinite(m1)) {
+        ti8_wht32(v, lig);
+        float a = 0.0f;
+        #pragma unroll
+        for (int i = 0; i < static_cast<int>(kTi8Epl); ++i) {
+            a = fmaxf(a, fabsf(v[i]));
+        }
+        a = fmaxf(a, hix2_shfl_xor_f32<1>(a));
+        a = fmaxf(a, hix2_shfl_xor_f32<2>(a));
+        amax = a;
+        rec = 2u;
+    } else {
+        amax = 65504.0f * 127.0f;
+        rec = 0u;
+    }
+
+    scale_bits = hix2_f2h_bits(amax * (1.0f / 127.0f));
+    float s = hix2_h_bits2f(scale_bits);
+    if (!(s > 0.0f)) {
+        s = 1.0f;
+        scale_bits = 0x3C00u;
+    } else if (!isfinite(s)) {
+        s = 65504.0f;
+        scale_bits = 0x7BFFu;
+    }
+
+    const float inv = 1.0f / s;
+    uint32_t w0 = 0u;
+    uint32_t w1 = 0u;
+    #pragma unroll
+    for (int i = 0; i < static_cast<int>(kTi8Epl); ++i) {
+        const float sv = isfinite(v[i])
+            ? (v[i] * inv)
+            : (v[i] > 0.0f ? 127.0f : (v[i] < 0.0f ? -127.0f : 0.0f));
+        int qi = static_cast<int>(rintf(sv));
+        qi = (qi < -127) ? -127 : ((qi > 127) ? 127 : qi);
+        const uint32_t qb = static_cast<uint32_t>(static_cast<uint8_t>(static_cast<int8_t>(qi))) << ((i & 3) << 3);
+        if (i < 4) w0 |= qb;
+        else w1 |= qb;
+    }
+    codes = make_uint2(w0, w1);
+}
+
+__device__ __forceinline__ void ti8_encode_group_f16(
+    G_CPTR(uint16_t) p,
+    uint32_t lig,
+    uint2& codes,
+    uint32_t& rec,
+    uint16_t& scale_bits) {
+    float v[kTi8Epl];
+    ti8_load8_f16(p, v);
+    ti8_encode_group_v_f16(v, lig, codes, rec, scale_bits);
+}
+
+__device__ __forceinline__ void ti8_decode_group_f16(
+    uint2 codes,
+    uint32_t rec,
+    float s,
+    uint32_t lig,
+    float (&v)[kTi8Epl]) {
+    #pragma unroll
+    for (int i = 0; i < static_cast<int>(kTi8Epl); ++i) {
+        const uint32_t word = (i < 4) ? codes.x : codes.y;
+        const int8_t n = static_cast<int8_t>((word >> ((i & 3) << 3)) & 0xFFu);
+        v[i] = static_cast<float>(n) * s;
+    }
+    const uint32_t tag = rec & 3u;
+    if (tag == 2u) {
+        ti8_wht32(v, lig);
+    } else if (tag == 1u) {
+        const uint32_t oi = (rec >> 4) & 31u;
+        if ((oi >> 3) == lig) {
+            const int oi_e = static_cast<int>(oi & 7u);
+            const float oval = hix2_h_bits2f(static_cast<uint16_t>(rec >> 16));
+            #pragma unroll
+            for (int i = 0; i < static_cast<int>(kTi8Epl); ++i) {
+                if (i == oi_e) v[i] = oval;
+            }
+        }
+    }
+}
+
+struct alignas(16) Ti8BurstLds {
+    uint2 codes[256];
+    uint32_t rec[64];
+    uint16_t sc[64];
+};
+
+__device__ __forceinline__ void ti8_lds_burst_write(
+    G_PTR(uint8_t) dst,
+    const Ti8BurstLds& lds,
+    uint32_t g0,
+    uint32_t cnt,
+    uint32_t rec_off,
+    uint32_t sc_off,
+    uint32_t tid) {
+    const uint32_t n_codes_u4 = cnt * 2u;
+    if (tid < n_codes_u4) {
+        reinterpret_cast<G_PTR(uint4)>(dst + static_cast<uint64_t>(g0) * 32u)[tid] =
+            reinterpret_cast<const uint4*>(lds.codes)[tid];
+    }
+    const uint32_t n_rec_u4 = cnt >> 2;
+    if (tid >= 128u && tid < 128u + n_rec_u4) {
+        const uint32_t idx = tid - 128u;
+        reinterpret_cast<G_PTR(uint4)>(dst + rec_off + static_cast<uint64_t>(g0) * 4u)[idx] =
+            reinterpret_cast<const uint4*>(lds.rec)[idx];
+    }
+    const uint32_t rec_tail = cnt & 3u;
+    if (rec_tail > 0u && tid >= 192u && tid < 192u + rec_tail) {
+        const uint32_t idx = (n_rec_u4 << 2) + (tid - 192u);
+        reinterpret_cast<G_PTR(uint32_t)>(dst + rec_off + static_cast<uint64_t>(g0) * 4u)[idx] =
+            lds.rec[idx];
+    }
+    const uint32_t n_sc_u4 = cnt >> 3;
+    if (tid >= 160u && tid < 160u + n_sc_u4) {
+        const uint32_t idx = tid - 160u;
+        reinterpret_cast<G_PTR(uint4)>(dst + sc_off + static_cast<uint64_t>(g0) * 2u)[idx] =
+            reinterpret_cast<const uint4*>(lds.sc)[idx];
+    }
+    const uint32_t sc_tail = cnt & 7u;
+    if (sc_tail > 0u && tid >= 224u && tid < 224u + sc_tail) {
+        const uint32_t idx = (n_sc_u4 << 3) + (tid - 224u);
+        reinterpret_cast<G_PTR(uint16_t)>(dst + sc_off + static_cast<uint64_t>(g0) * 2u)[idx] =
+            lds.sc[idx];
+    }
+}
+
+__device__ __forceinline__ void p2p_allreduce_rs_ag_ti8_impl(Hix2P2pAllReduceArgs args) {
+    __shared__ uint32_t s_seq;
+    __shared__ uint32_t s_abort;
+    __shared__ Ti8BurstLds lds;
+
+    G_CPTR(Hix2P2pState) ps = reinterpret_cast<G_CPTR(Hix2P2pState)>(args.p2p_state_va);
+    G_CPTR(uint16_t) in_p = reinterpret_cast<G_CPTR(uint16_t)>(args.in_va);
+    G_PTR(uint16_t) out_p = reinterpret_cast<G_PTR(uint16_t)>(args.out_va);
+    const uint32_t n = args.n_elems;
+    const uint32_t n_blocks = args.n_blocks;
+    const uint32_t t = static_cast<uint32_t>(threadIdx.x);
+    const uint32_t b = static_cast<uint32_t>(blockIdx.x);
+    const uint32_t gid = b * kP2pThreads + t;
+    const uint32_t gstride = n_blocks * kP2pThreads;
+    const uint32_t rank = ps->rank;
+    const uint32_t world = ps->world;
+    const uint64_t max_bytes = ps->max_bytes;
+
+    G_PTR(uint32_t) seq_p = reinterpret_cast<G_PTR(uint32_t)>(ps->seq_va);
+    G_PTR(uint32_t) timeout_p = reinterpret_cast<G_PTR(uint32_t)>(ps->timeout_va);
+
+    if (t == 0u) {
+        s_seq = __atomic_load_n(seq_p, __ATOMIC_ACQUIRE) + 1u;
+        s_abort = (__atomic_load_n(timeout_p, __ATOMIC_RELAXED) != 0u) ? 1u : 0u;
+    }
+    ti8_lds_barrier();
+
+    const uint32_t seq1 = s_seq;
+    const uint32_t p1 = seq1 & 1u;
+    if (s_abort != 0u) {
+        if (b == 0u && t == 0u) {
+            __atomic_store_n(seq_p, seq1, __ATOMIC_RELEASE);
+            hix2_p2p_announce(ps, rank, world, seq1);
+        }
+        for (uint32_t i = gid; i < n; i += gstride) out_p[i] = in_p[i];
+        return;
+    }
+
+    const uint32_t n_groups = n / kTi8Group;
+    const uint32_t tail_elems = n - n_groups * kTi8Group;
+    const uint32_t gbase = n_groups / world;
+    const uint32_t grem = n_groups % world;
+    const uint32_t sg = gbase + ((grem != 0u) ? 1u : 0u);
+    auto g_off = [gbase, grem](uint32_t s) -> uint32_t {
+        return s * gbase + ((s < grem) ? s : grem);
+    };
+    auto g_len = [gbase, grem](uint32_t s) -> uint32_t {
+        return gbase + ((s < grem) ? 1u : 0u);
+    };
+
+    const uint32_t rec_off = 32u * sg;
+    const uint32_t sc_off = (36u * sg + 15u) & ~15u;
+    const uint32_t tail_off = (sc_off + 2u * sg + 15u) & ~15u;
+    const uint32_t gpb = (((sg + n_blocks - 1u) / n_blocks) + 7u) & ~7u;
+    const uint32_t gA = (b * gpb < sg) ? (b * gpb) : sg;
+    const uint32_t gB = (gA + gpb < sg) ? (gA + gpb) : sg;
+    const bool pow2_world = (world & (world - 1u)) == 0u;
+
+    // Phase 1: Encode local contribution to each peer's shard and burst-write into peer's Phase-1 slot.
+    const uint64_t p1_slot_off = (static_cast<uint64_t>(p1) * world + rank) * max_bytes;
+    for (uint32_t step = 1u; step < world; ++step) {
+        const uint32_t owner = pow2_world
+            ? (rank ^ step)
+            : ((rank + step < world) ? (rank + step) : (rank + step - world));
+        const uint32_t owner_len = g_len(owner);
+        const uint32_t gE = (gB < owner_len) ? gB : owner_len;
+        if (gA < gE) {
+            G_PTR(uint8_t) dst = reinterpret_cast<G_PTR(uint8_t)>(ps->peer_stage_va[owner]) + p1_slot_off;
+            G_CPTR(uint16_t) src = in_p + static_cast<uint64_t>(g_off(owner)) * kTi8Group;
+            for (uint32_t g0 = gA; g0 < gE; g0 += 64u) {
+                const uint32_t cnt = (gE - g0 < 64u) ? (gE - g0) : 64u;
+                if (t < cnt * kTi8Lpg) {
+                    const uint32_t k = g0 * kTi8Lpg + t;
+                    uint2 codes;
+                    uint32_t rec;
+                    uint16_t sc_bits;
+                    ti8_encode_group_f16(src + static_cast<uint64_t>(k) * kTi8Epl, t & 3u, codes, rec, sc_bits);
+                    lds.codes[t] = codes;
+                    if ((t & 3u) == 0u) {
+                        lds.rec[t >> 2] = rec;
+                        lds.sc[t >> 2] = sc_bits;
+                    }
+                }
+                ti8_lds_barrier();
+                ti8_lds_burst_write(dst, lds, g0, cnt, rec_off, sc_off, t);
+                ti8_lds_barrier();
+            }
+        }
+    }
+    if (tail_elems > 0u && b == 0u && rank != 0u && t < tail_elems) {
+        G_PTR(uint16_t) tail_dst = reinterpret_cast<G_PTR(uint16_t)>(
+            reinterpret_cast<G_PTR(uint8_t)>(ps->peer_stage_va[0]) + p1_slot_off + tail_off);
+        tail_dst[t] = in_p[static_cast<uint64_t>(n_groups) * kTi8Group + t];
+    }
+
+    asm volatile("s_waitcnt_vscnt null, 0" ::: "memory");
+    __syncthreads();
+
+    if (p2p_barrier_sync(ps, seq1, p1, n_blocks, true)) {
+        for (uint32_t i = gid; i < n; i += gstride) out_p[i] = in_p[i];
+        return;
+    }
+
+    // Phase 2: Reduce own shard in ascending rank order, re-encode once, burst-push to peers' Phase-2 slots,
+    // and store the exact same decoded ti8 roundtrip locally for cross-rank bit-exactness.
+    const uint32_t seq2 = seq1 + 1u;
+    const uint32_t p2 = seq2 & 1u;
+    const uint32_t my_glen = g_len(rank);
+    const uint32_t gM = (gB < my_glen) ? gB : my_glen;
+    G_CPTR(uint16_t) my_in = in_p + static_cast<uint64_t>(g_off(rank)) * kTi8Group;
+    G_PTR(uint16_t) my_out = out_p + static_cast<uint64_t>(g_off(rank)) * kTi8Group;
+    G_CPTR(uint8_t) mine_p1 = reinterpret_cast<G_CPTR(uint8_t)>(ps->peer_stage_va[rank]) +
+                              static_cast<uint64_t>(p1) * world * max_bytes;
+    const uint64_t p2_slot_off = (static_cast<uint64_t>(p2) * world + rank) * max_bytes;
+
+    for (uint32_t g0 = gA; g0 < gM; g0 += 64u) {
+        const uint32_t cnt = (gM - g0 < 64u) ? (gM - g0) : 64u;
+        if (t < cnt * kTi8Lpg) {
+            const uint32_t k = g0 * kTi8Lpg + t;
+            const uint32_t lig = t & 3u;
+            const uint32_t g = k >> 2;
+            float acc[kTi8Epl];
+            #pragma unroll
+            for (int i = 0; i < static_cast<int>(kTi8Epl); ++i) acc[i] = 0.0f;
+
+            #pragma nounroll
+            for (uint32_t r = 0u; r < world; ++r) {
+                float v[kTi8Epl];
+                if (r == rank) {
+                    ti8_load8_f16(my_in + static_cast<uint64_t>(k) * kTi8Epl, v);
+                } else {
+                    G_CPTR(uint8_t) base = mine_p1 + static_cast<uint64_t>(r) * max_bytes;
+                    const uint2 c = reinterpret_cast<G_CPTR(uint2)>(base)[k];
+                    const uint32_t rc = reinterpret_cast<G_CPTR(uint32_t)>(base + rec_off)[g];
+                    const float scl = hix2_h_bits2f(reinterpret_cast<G_CPTR(uint16_t)>(base + sc_off)[g]);
+                    ti8_decode_group_f16(c, rc, scl, lig, v);
+                }
+                #pragma unroll
+                for (int i = 0; i < static_cast<int>(kTi8Epl); ++i) acc[i] += v[i];
+            }
+
+            uint2 codes;
+            uint32_t rc2;
+            uint16_t scl2_bits;
+            ti8_encode_group_v_f16(acc, lig, codes, rc2, scl2_bits);
+            lds.codes[t] = codes;
+            if (lig == 0u) {
+                lds.rec[t >> 2] = rc2;
+                lds.sc[t >> 2] = scl2_bits;
+            }
+            ti8_decode_group_f16(codes, rc2, hix2_h_bits2f(scl2_bits), lig, acc);
+            ti8_store8_f16(my_out + static_cast<uint64_t>(k) * kTi8Epl, acc);
+        }
+        ti8_lds_barrier();
+        for (uint32_t step = 1u; step < world; ++step) {
+            const uint32_t dst_rank = pow2_world
+                ? (rank ^ step)
+                : ((rank + step < world) ? (rank + step) : (rank + step - world));
+            G_PTR(uint8_t) bB = reinterpret_cast<G_PTR(uint8_t)>(ps->peer_stage_va[dst_rank]) + p2_slot_off;
+            ti8_lds_burst_write(bB, lds, g0, cnt, rec_off, sc_off, t);
+        }
+        ti8_lds_barrier();
+    }
+    if (tail_elems > 0u && b == 0u && rank == 0u && t < tail_elems) {
+        const uint64_t tail_elem_base = static_cast<uint64_t>(n_groups) * kTi8Group;
+        float sum = hix2_h_bits2f(in_p[tail_elem_base + t]);
+        for (uint32_t r = 1u; r < world; ++r) {
+            G_CPTR(uint16_t) peer_tail = reinterpret_cast<G_CPTR(uint16_t)>(
+                mine_p1 + static_cast<uint64_t>(r) * max_bytes + tail_off);
+            sum += hix2_h_bits2f(peer_tail[t]);
+        }
+        const uint16_t res_t = hix2_f2h_bits(sum);
+        out_p[tail_elem_base + t] = res_t;
+        for (uint32_t j = 1u; j < world; ++j) {
+            G_PTR(uint16_t) peer_tail_dst = reinterpret_cast<G_PTR(uint16_t)>(
+                reinterpret_cast<G_PTR(uint8_t)>(ps->peer_stage_va[j]) + p2_slot_off + tail_off);
+            peer_tail_dst[t] = res_t;
+        }
+    }
+
+    asm volatile("s_waitcnt_vscnt null, 0" ::: "memory");
+    __syncthreads();
+
+    if (p2p_barrier_sync(ps, seq2, p2, n_blocks, false)) {
+        for (uint32_t i = gid; i < n; i += gstride) out_p[i] = in_p[i];
+        return;
+    }
+
+    // Phase 3: Assemble — decode each peer-owned shard from Phase-2 slot (matches owner roundtrip bit-for-bit).
+    G_CPTR(uint8_t) mine_p2 = reinterpret_cast<G_CPTR(uint8_t)>(ps->peer_stage_va[rank]) +
+                              static_cast<uint64_t>(p2) * world * max_bytes;
+    for (uint32_t step = 1u; step < world; ++step) {
+        const uint32_t owner = pow2_world
+            ? (rank ^ step)
+            : ((rank + step < world) ? (rank + step) : (rank + step - world));
+        const uint32_t owner_len = g_len(owner);
+        const uint32_t gE = (gB < owner_len) ? gB : owner_len;
+        if (gA >= gE) continue;
+        G_CPTR(uint8_t) baseB = mine_p2 + static_cast<uint64_t>(owner) * max_bytes;
+        G_PTR(uint16_t) dst = out_p + static_cast<uint64_t>(g_off(owner)) * kTi8Group;
+        for (uint32_t k = kTi8Lpg * gA + t; k < kTi8Lpg * gE; k += kP2pThreads) {
+            const uint32_t lig = k & 3u;
+            const uint32_t g = k >> 2;
+            const uint2 c = reinterpret_cast<G_CPTR(uint2)>(baseB)[k];
+            const uint32_t rc2 = reinterpret_cast<G_CPTR(uint32_t)>(baseB + rec_off)[g];
+            const float scl = hix2_h_bits2f(reinterpret_cast<G_CPTR(uint16_t)>(baseB + sc_off)[g]);
+            float v[kTi8Epl];
+            ti8_decode_group_f16(c, rc2, scl, lig, v);
+            ti8_store8_f16(dst + static_cast<uint64_t>(k) * kTi8Epl, v);
+        }
+    }
+    if (tail_elems > 0u && b == 0u && rank != 0u && t < tail_elems) {
+        G_CPTR(uint16_t) tail_src = reinterpret_cast<G_CPTR(uint16_t)>(mine_p2 + tail_off);
+        out_p[static_cast<uint64_t>(n_groups) * kTi8Group + t] = tail_src[t];
+    }
+}
+
 extern "C" __global__ __launch_bounds__(256)
 void hix2_p2p_allreduce_f16(Hix2P2pAllReduceArgs args) {
+    p2p_allreduce_impl<uint16_t>(args);
+}
+
+extern "C" __global__ __launch_bounds__(256)
+void hix2_p2p_allreduce_ti8_f16(Hix2P2pAllReduceArgs args) {
+    G_CPTR(Hix2P2pState) ps = reinterpret_cast<G_CPTR(Hix2P2pState)>(args.p2p_state_va);
+    const uint32_t n = args.n_elems;
+    const uint32_t world = ps->world;
+    const bool aligned_io = ((args.in_va | args.out_va) & 15ull) == 0ull;
+    if (world > 2u && n >= 32768u && ps->pace == 0u && aligned_io && (n / kTi8Group) >= world) {
+        p2p_allreduce_rs_ag_ti8_impl(args);
+        return;
+    }
     p2p_allreduce_impl<uint16_t>(args);
 }
 

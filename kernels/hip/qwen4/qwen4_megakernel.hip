@@ -63,7 +63,7 @@ struct MegaStateTraits<true> {
     static __device__ __forceinline__ uint64_t logits_va(G_CPTR(State) st) { return st->verify_logits_va; }
     static __device__ __forceinline__ uint64_t sls_base_va(G_CPTR(State) st, uint32_t bank) { return st->slot_layer_states_va[bank]; }
     static __device__ __forceinline__ uint32_t qsa_score_stride(G_CPTR(State) st) { return st->qsa_score_stride; }
-    static __device__ __forceinline__ uint64_t profile_va(G_CPTR(State)) { return 0ull; }
+    static __device__ __forceinline__ uint64_t profile_va(G_CPTR(State) st) { return st->step_pkt_va + 256ull; }
 };
 
 __shared__ union {
@@ -155,15 +155,17 @@ __shared__ union {
     struct {
         float s_red[2][4];
     } qsa_attn;
-    struct {
+    union {
         uint32_t sx_u32[kMaxM > 1u ? 4096u : 2048u];
-        float s_logits[kMaxM][512];
+        struct {
+            float s_logits[kMaxM][512];
 #ifdef HIX2_QWEN4_SHARED_INCLUDE
-        uint32_t uniq_eids[kMaxUniqExperts];
-        uint32_t uniq_masks[kMaxUniqExperts];
-        uint16_t uniq_pairs[kMaxUniqExperts * HIX2_QWEN4_VERIFY_MAX_M];
-        uint8_t uniq_map[512];
+            uint32_t uniq_eids[kMaxUniqExperts];
+            uint32_t uniq_masks[kMaxUniqExperts];
+            uint16_t uniq_pairs[kMaxUniqExperts * HIX2_QWEN4_VERIFY_MAX_M];
+            uint8_t uniq_map[512];
 #endif
+        };
     } router;
     struct {
         float lds_red[8];
@@ -517,9 +519,11 @@ __device__ __forceinline__ void mega_prof_mark(
     uint32_t bucket,
     uint32_t cta,
     uint32_t tid) {
-    if constexpr (EnableProfile && !IsVerify) {
+    if constexpr (EnableProfile) {
         if (hix2_uniform_u32<true>(hix2_phase_u32(cta)) == 0u && hix2_phase_u32(tid) == 0u) {
-            const uint64_t prof_va = reinterpret_cast<G_CPTR(Hix2Qwen4MegaState)>(hix2_uniform_u64<true>(state_va))->profile_va;
+            using StateT = typename MegaStateTraits<IsVerify>::State;
+            const uint64_t prof_va = MegaStateTraits<IsVerify>::profile_va(
+                reinterpret_cast<G_CPTR(StateT)>(hix2_uniform_u64<true>(state_va)));
             if (__builtin_expect(prof_va != 0ull, 0)) {
                 const uint64_t now = gpu_wall_clock64();
                 G_PTR(uint64_t) p = reinterpret_cast<G_PTR(uint64_t)>(prof_va);
@@ -1834,23 +1838,71 @@ struct V6Reduced6 {
     float v0, v1, v2, v3, v4, v5;
 };
 
-__device__ __forceinline__ V6Reduced6 qwen4_v6_gemm_coop_m_fn(
+__device__ __forceinline__ float qwen4_v6_gemm_coop_1_fn(
     bool allow_lds,
     G_CPTR(Hix2Hi2V6Desc) desc,
     uint32_t rt,
-    uint32_t m_act,
-    uint64_t x_i8_va,
-    uint64_t xr_pack,
+    uint64_t,
+    uint64_t,
     int sk_part,
     int s_splits,
     int n_kt,
     uint32_t vw,
     uint32_t lane) {
-    float f0 = 0.f, f1 = 0.f, f2 = 0.f, f3 = 0.f, f4 = 0.f, f5 = 0.f;
-    const uint32_t k_cols = desc->k_cols;
+    float f0 = 0.0f;
+    int32_t i0 = 0;
+
+    qwen4_v6_run_coop_kt<4>(
+        [&]() __attribute__((always_inline)) {
+            return reinterpret_cast<G_CPTR(Hix2Hi2V6Desc)>(smem.sk.m_slot[vw].desc_va);
+        },
+        desc, rt, sk_part, s_splits, n_kt, lane,
+        [&](int kt_cur, uint32_t q0, uint32_t q1) __attribute__((always_inline)) {
+            G_CPTR(Hix2Hi2V6Desc) l_desc = reinterpret_cast<G_CPTR(Hix2Hi2V6Desc)>(smem.sk.m_slot[vw].desc_va);
+            const uint32_t xr = unpack10(smem.sk.m_slot[vw].xr_pack, 0u);
+            const uint32_t byte_off = xr * l_desc->k_cols + static_cast<uint32_t>(kt_cur) * 16u + (lane & 1u) * 8u;
+            uint2 xv;
+            if (allow_lds) {
+                xv = *reinterpret_cast<L_CPTR(uint2)>(reinterpret_cast<L_CPTR(int8_t)>(smem.sk.x_i8) + byte_off);
+                asm volatile("" : "+v"(xv.x));
+            } else {
+                xv = *reinterpret_cast<G_CPTR(uint2)>(reinterpret_cast<G_CPTR(int8_t)>(smem.sk.m_slot[vw].x_i8_va) + byte_off);
+            }
+            i0 = hix2_v6_sdot4(q0, xv.x, i0);
+            i0 = hix2_v6_sdot4(q1, xv.y, i0);
+        },
+        [&](float bs) __attribute__((always_inline)) {
+            f0 += static_cast<float>(i0) * bs;
+            i0 = 0;
+        },
+        [&]() __attribute__((always_inline)) {
+            f0 += static_cast<float>(i0);
+        });
+
+    return f0 + hix2_shfl_xor_f32<1>(f0);
+}
+
+__device__ __forceinline__ V6Reduced6 qwen4_v6_gemm_coop_m_fn(
+    bool allow_lds,
+    G_CPTR(Hix2Hi2V6Desc) desc,
+    uint32_t rt,
+    uint32_t m_act,
+    int sk_part,
+    int s_splits,
+    int n_kt,
+    uint32_t vw,
+    uint32_t lane) {
+    // Spill f0..f5 (only touched every >=8 K-tiles) to wave-private LDS so
+    // BATCH_W=2 prefetch fits cleanly <= 128 VGPRs with 0v/0s spills.
+    L_PTR(float) f_lds = reinterpret_cast<L_PTR(float)>(&smem.sk.s_red.v6.tile[vw][0][0]);
+    f_lds[0u * 32u + lane] = 0.0f;
+    f_lds[1u * 32u + lane] = 0.0f;
+    if (m_act >= 3u) f_lds[2u * 32u + lane] = 0.0f;
+    if (m_act >= 4u) f_lds[3u * 32u + lane] = 0.0f;
+    if (m_act >= 5u) f_lds[4u * 32u + lane] = 0.0f;
+    if (m_act >= 6u) f_lds[5u * 32u + lane] = 0.0f;
+
     int32_t i0 = 0, i1 = 0, i2 = 0, i3 = 0, i4 = 0, i5 = 0;
-    G_CPTR(int8_t) x_i8_base = reinterpret_cast<G_CPTR(int8_t)>(x_i8_va);
-    L_CPTR(int8_t) x_lds_base = reinterpret_cast<L_CPTR(int8_t)>(smem.sk.x_i8);
 
     qwen4_v6_run_coop_kt<1>(
         [&]() __attribute__((always_inline)) {
@@ -1858,6 +1910,12 @@ __device__ __forceinline__ V6Reduced6 qwen4_v6_gemm_coop_m_fn(
         },
         desc, rt, sk_part, s_splits, n_kt, lane,
         [&](int kt_cur, uint32_t q0, uint32_t q1) __attribute__((always_inline)) {
+            G_CPTR(Hix2Hi2V6Desc) l_desc = reinterpret_cast<G_CPTR(Hix2Hi2V6Desc)>(smem.sk.m_slot[vw].desc_va);
+            const uint32_t k_cols = l_desc->k_cols;
+            const uint64_t l_xrp = smem.sk.m_slot[vw].xr_pack;
+            const uint32_t l_m = smem.sk.m_slot[vw].m_act;
+            G_CPTR(int8_t) x_i8_base = reinterpret_cast<G_CPTR(int8_t)>(smem.sk.m_slot[vw].x_i8_va);
+            L_CPTR(int8_t) x_lds_base = reinterpret_cast<L_CPTR(int8_t)>(smem.sk.x_i8);
             const uint32_t kt_b = static_cast<uint32_t>(kt_cur) * 16u + (lane & 1u) * 8u;
             auto do_tok = [&](uint32_t xr, int32_t& acc_i) __attribute__((always_inline)) {
                 const uint32_t byte_off = xr * k_cols + kt_b;
@@ -1871,38 +1929,61 @@ __device__ __forceinline__ V6Reduced6 qwen4_v6_gemm_coop_m_fn(
                 acc_i = hix2_v6_sdot4(q0, xv.x, acc_i);
                 acc_i = hix2_v6_sdot4(q1, xv.y, acc_i);
             };
-            do_tok(unpack10(xr_pack, 0u), i0);
-            if (m_act >= 2u) do_tok(unpack10(xr_pack, 1u), i1);
-            if (m_act >= 3u) do_tok(unpack10(xr_pack, 2u), i2);
-            if (m_act >= 4u) do_tok(unpack10(xr_pack, 3u), i3);
-            if (m_act >= 5u) do_tok(unpack10(xr_pack, 4u), i4);
-            if (m_act >= 6u) do_tok(unpack10(xr_pack, 5u), i5);
+            do_tok(unpack10(l_xrp, 0u), i0);
+            do_tok(unpack10(l_xrp, 1u), i1);
+            if (l_m >= 3u) do_tok(unpack10(l_xrp, 2u), i2);
+            if (l_m >= 4u) do_tok(unpack10(l_xrp, 3u), i3);
+            if (l_m >= 5u) do_tok(unpack10(l_xrp, 4u), i4);
+            if (l_m >= 6u) do_tok(unpack10(l_xrp, 5u), i5);
         },
         [&](float bs) __attribute__((always_inline)) {
-            f0 += static_cast<float>(i0) * bs;
-            if (m_act >= 2u) f1 += static_cast<float>(i1) * bs;
-            if (m_act >= 3u) f2 += static_cast<float>(i2) * bs;
-            if (m_act >= 4u) f3 += static_cast<float>(i3) * bs;
-            if (m_act >= 5u) f4 += static_cast<float>(i4) * bs;
-            if (m_act >= 6u) f5 += static_cast<float>(i5) * bs;
+            L_PTR(float) fl = reinterpret_cast<L_PTR(float)>(&smem.sk.s_red.v6.tile[vw][0][0]);
+            const uint32_t l_m = smem.sk.m_slot[vw].m_act;
+            fl[0u * 32u + lane] += static_cast<float>(i0) * bs;
+            fl[1u * 32u + lane] += static_cast<float>(i1) * bs;
+            if (l_m >= 3u) fl[2u * 32u + lane] += static_cast<float>(i2) * bs;
+            if (l_m >= 4u) fl[3u * 32u + lane] += static_cast<float>(i3) * bs;
+            if (l_m >= 5u) fl[4u * 32u + lane] += static_cast<float>(i4) * bs;
+            if (l_m >= 6u) fl[5u * 32u + lane] += static_cast<float>(i5) * bs;
             i0 = 0; i1 = 0; i2 = 0; i3 = 0; i4 = 0; i5 = 0;
         },
         [&]() __attribute__((always_inline)) {
-            f0 += static_cast<float>(i0);
-            if (m_act >= 2u) f1 += static_cast<float>(i1);
-            if (m_act >= 3u) f2 += static_cast<float>(i2);
-            if (m_act >= 4u) f3 += static_cast<float>(i3);
-            if (m_act >= 5u) f4 += static_cast<float>(i4);
-            if (m_act >= 6u) f5 += static_cast<float>(i5);
+            L_PTR(float) fl = reinterpret_cast<L_PTR(float)>(&smem.sk.s_red.v6.tile[vw][0][0]);
+            const uint32_t l_m = smem.sk.m_slot[vw].m_act;
+            fl[0u * 32u + lane] += static_cast<float>(i0);
+            fl[1u * 32u + lane] += static_cast<float>(i1);
+            if (l_m >= 3u) fl[2u * 32u + lane] += static_cast<float>(i2);
+            if (l_m >= 4u) fl[3u * 32u + lane] += static_cast<float>(i3);
+            if (l_m >= 5u) fl[4u * 32u + lane] += static_cast<float>(i4);
+            if (l_m >= 6u) fl[5u * 32u + lane] += static_cast<float>(i5);
         });
 
+    const uint32_t m_end = smem.sk.m_slot[vw].m_act;
     V6Reduced6 out = {0.f, 0.f, 0.f, 0.f, 0.f, 0.f};
-    out.v0 = f0 + hix2_shfl_xor_f32<1>(f0);
-    if (m_act >= 2u) out.v1 = f1 + hix2_shfl_xor_f32<1>(f1);
-    if (m_act >= 3u) out.v2 = f2 + hix2_shfl_xor_f32<1>(f2);
-    if (m_act >= 4u) out.v3 = f3 + hix2_shfl_xor_f32<1>(f3);
-    if (m_act >= 5u) out.v4 = f4 + hix2_shfl_xor_f32<1>(f4);
-    if (m_act >= 6u) out.v5 = f5 + hix2_shfl_xor_f32<1>(f5);
+    {
+        const float f0 = f_lds[0u * 32u + lane];
+        out.v0 = f0 + hix2_shfl_xor_f32<1>(f0);
+    }
+    if (m_end >= 2u) {
+        const float f1 = f_lds[1u * 32u + lane];
+        out.v1 = f1 + hix2_shfl_xor_f32<1>(f1);
+    }
+    if (m_end >= 3u) {
+        const float f2 = f_lds[2u * 32u + lane];
+        out.v2 = f2 + hix2_shfl_xor_f32<1>(f2);
+    }
+    if (m_end >= 4u) {
+        const float f3 = f_lds[3u * 32u + lane];
+        out.v3 = f3 + hix2_shfl_xor_f32<1>(f3);
+    }
+    if (m_end >= 5u) {
+        const float f4 = f_lds[4u * 32u + lane];
+        out.v4 = f4 + hix2_shfl_xor_f32<1>(f4);
+    }
+    if (m_end >= 6u) {
+        const float f5 = f_lds[5u * 32u + lane];
+        out.v5 = f5 + hix2_shfl_xor_f32<1>(f5);
+    }
     return out;
 }
 
@@ -2068,9 +2149,14 @@ __device__ __forceinline__ void qwen4_v6_gemm_task_m(
             const int kt_stride = static_cast<int>(s_splits * 32u);
             red = qwen4_v6_gemm_rt_m_fn(
                 desc, rt, q, wave, kt_start, kt_stride, static_cast<int>(n_kt), ln_t);
+        } else if (m_act == 1u) {
+            red.v0 = qwen4_v6_gemm_coop_1_fn(
+                allow_lds, desc, rt, x_i8_va, xr_pack,
+                static_cast<int>(eff_sk), static_cast<int>(eff_splits),
+                static_cast<int>(n_kt), vw, ln_t);
         } else {
             red = qwen4_v6_gemm_coop_m_fn(
-                allow_lds, desc, rt, m_act, x_i8_va, xr_pack,
+                allow_lds, desc, rt, m_act,
                 static_cast<int>(eff_sk), static_cast<int>(eff_splits),
                 static_cast<int>(n_kt), vw, ln_t);
         }
@@ -4368,6 +4454,7 @@ __device__ __forceinline__ void qwen4_megakernel_body(uint64_t state_va) {
                             if (half_idx + mega_ctas < total_halves) __syncthreads();
                         }
                         mega_grid_sync<true, false, false, true>(state_va, &s_loop.step_gen);
+                        mega_prof_mark<EnableProfile, true>(state_va, 4u, cta, tid);
 
                         // Wave G4b across (t, hv)
                         G_CPTR(float) y_raw_c = reinterpret_cast<G_CPTR(float)>(st->gdn_y_raw_va);

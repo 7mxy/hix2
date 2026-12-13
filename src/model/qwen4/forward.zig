@@ -1141,15 +1141,27 @@ pub fn submitRoutedMoe(
             try maybeAdvanceShared(self, rk, sh_state, lw.moe, m_tokens);
         }
         const moe_grid_x: u32 = types.moeMaxCtas(pairs, n_exp, tile_bm);
-        const moe_gemm = if (is_v6_moe) switch (tile_bm) {
+        const is_rdna2 = (self.device.gfxTarget(@intCast(rk.dev_idx)) < 110000);
+        const w13_bk = lw.moe.w13.v6_desc0.blk_k;
+        const w2_bk = lw.moe.w2.v6_desc0.blk_k;
+        const use_v6_bm64_bn128 = is_v6_moe and tile_bm == 64 and is_rdna2 and
+            ((lw.moe.w13.v6_desc0.flags & abi.HIX2_HI2V6_FLAG_SOA) == 0) and
+            ((lw.moe.w2.v6_desc0.flags & abi.HIX2_HI2V6_FLAG_SOA) == 0) and
+            (w13_bk == 0 or (w13_bk >= 128 and (w13_bk & 127) == 0)) and
+            (w2_bk == 0 or (w2_bk >= 128 and (w2_bk & 127) == 0));
+        const moe_gemm = if (use_v6_bm64_bn128)
+            rk.k.v6_gemm_a8_bm64_bn128
+        else if (is_v6_moe) switch (tile_bm) {
             16 => rk.k.v6_gemm_a8_bm16,
             64 => rk.k.v6_gemm_a8_bm64,
             else => rk.k.v6_gemm_a8,
         } else (if (tile_bm == 16) rk.k.v5_gemm_a8_bm16 else rk.k.v5_gemm_a8);
-        const moe_gy13: u32 = if (is_v6_moe) gr13 else (gr13 + 3) / 4;
-        const moe_gy2: u32 = if (is_v6_moe) gr2 else (gr2 + 3) / 4;
-        const moe_nt: u32 = if (is_v6_moe)
-            (if (tile_bm == 64 or self.device.gfxTarget(@intCast(rk.dev_idx)) >= 110000) @as(u32, 128) else 64)
+        const moe_gy13: u32 = if (use_v6_bm64_bn128) (2 * inter + 127) / 128 else if (is_v6_moe) gr13 else (gr13 + 3) / 4;
+        const moe_gy2: u32 = if (use_v6_bm64_bn128) (H + 127) / 128 else if (is_v6_moe) gr2 else (gr2 + 3) / 4;
+        const moe_nt: u32 = if (use_v6_bm64_bn128)
+            256
+        else if (is_v6_moe)
+            (if (tile_bm == 64 or !is_rdna2) @as(u32, 128) else 64)
         else
             128;
 
@@ -1168,7 +1180,8 @@ pub fn submitRoutedMoe(
             .out_f32 = 0,
             .split_k = 0,
         };
-        try self.device.submitKernelEx(rk.q, moe_gemm, .{ moe_grid_x, moe_gy13, 1 }, .{ moe_nt, 1, 1 }, 0, std.mem.asBytes(&mm1), null, q_pipe);
+        const mm1_grid: [3]u32 = if (use_v6_bm64_bn128) .{ moe_gy13, moe_grid_x, 1 } else .{ moe_grid_x, moe_gy13, 1 };
+        try self.device.submitKernelEx(rk.q, moe_gemm, mm1_grid, .{ moe_nt, 1, 1 }, 0, std.mem.asBytes(&mm1), null, q_pipe);
         try maybeAdvanceShared(self, rk, sh_state, lw.moe, m_tokens);
 
         try submitMoeW13SwigluFwht(self, rk, lw, rids_va, pairs, m_tokens, sh_state);
@@ -1188,7 +1201,8 @@ pub fn submitRoutedMoe(
             .out_f32 = 0,
             .split_k = 0,
         };
-        try self.device.submitKernelEx(rk.q, moe_gemm, .{ moe_grid_x, moe_gy2, 1 }, .{ moe_nt, 1, 1 }, 0, std.mem.asBytes(&mm2), null, q_pipe);
+        const mm2_grid: [3]u32 = if (use_v6_bm64_bn128) .{ moe_gy2, moe_grid_x, 1 } else .{ moe_grid_x, moe_gy2, 1 };
+        try self.device.submitKernelEx(rk.q, moe_gemm, mm2_grid, .{ moe_nt, 1, 1 }, 0, std.mem.asBytes(&mm2), null, q_pipe);
         try maybeAdvanceShared(self, rk, sh_state, lw.moe, m_tokens);
     }
 

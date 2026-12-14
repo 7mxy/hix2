@@ -125,6 +125,7 @@ fn u8ToDtype(v: u8) !st.DType {
         10 => .i64,
         11 => .u64,
         12 => .bool_t,
+        13 => .f8_e4m3,
         else => error.UnsupportedDType,
     };
 }

@@ -48,6 +48,7 @@ def emit_arch_spec_h(targets: dict[str, TargetSpec]) -> str:
         "    int l3_infinity_cache_mb;",
         "    int cache_line_bytes;",
         "    bool has_dot4_i8;",
+        "    bool has_dot8_i4;",
         "    bool has_dot2_f16;",
         "    bool has_wmma_f16;",
         "    bool has_wmma_bf16;",
@@ -67,7 +68,7 @@ def emit_arch_spec_h(targets: dict[str, TargetSpec]) -> str:
             f"{t.wave_size}, {t.simds_per_cu}, {t.vgprs_per_simd}, {t.vgpr_granule}, "
             f"{t.max_waves_per_simd}, {t.lds_per_cu_bytes}, {t.lds_banks}, "
             f"{t.l0_kb}, {t.l1_kb}, {t.l2_mb}, {t.l3_infinity_cache_mb}, {t.cache_line_bytes}, "
-            f"{b(t.has_dot4_i8)}, {b(t.has_dot2_f16)}, {b(t.has_wmma_f16)}, "
+            f"{b(t.has_dot4_i8)}, {b(t.has_dot8_i4)}, {b(t.has_dot2_f16)}, {b(t.has_wmma_f16)}, "
             f"{b(t.has_wmma_bf16)}, {b(t.has_wmma_i8)}, {b(t.has_wmma_i4)}, "
             f"{t.wmma_mnk[0]}, {t.wmma_mnk[1]}, {t.wmma_mnk[2]}"
             f"}};"
@@ -128,6 +129,7 @@ def emit_arch_spec_zig(targets: dict[str, TargetSpec]) -> str:
         "    l3_infinity_cache_mb: u32,",
         "    cache_line_bytes: u32,",
         "    has_dot4_i8: bool,",
+        "    has_dot8_i4: bool,",
         "    has_dot2_f16: bool,",
         "    has_wmma_f16: bool,",
         "    has_wmma_bf16: bool,",
@@ -154,7 +156,7 @@ def emit_arch_spec_zig(targets: dict[str, TargetSpec]) -> str:
             f" .lds_banks = {t.lds_banks}, .l0_kb = {t.l0_kb}, .l1_kb = {t.l1_kb},"
             f" .l2_mb = {t.l2_mb}, .l3_infinity_cache_mb = {t.l3_infinity_cache_mb},"
             f" .cache_line_bytes = {t.cache_line_bytes},"
-            f" .has_dot4_i8 = {zb(t.has_dot4_i8)}, .has_dot2_f16 = {zb(t.has_dot2_f16)},"
+            f" .has_dot4_i8 = {zb(t.has_dot4_i8)}, .has_dot8_i4 = {zb(t.has_dot8_i4)}, .has_dot2_f16 = {zb(t.has_dot2_f16)},"
             f" .has_wmma_f16 = {zb(t.has_wmma_f16)}, .has_wmma_bf16 = {zb(t.has_wmma_bf16)},"
             f" .has_wmma_i8 = {zb(t.has_wmma_i8)}, .has_wmma_i4 = {zb(t.has_wmma_i4)},"
             f" .wmma_mnk = .{{ .m = {t.wmma_mnk[0]}, .n = {t.wmma_mnk[1]}, .k = {t.wmma_mnk[2]} }} }},"

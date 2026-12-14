@@ -17,12 +17,17 @@
       "l3_infinity_cache_mb": 128,
       "cache_line_bytes": 128,
       "has_dot4_i8": true,
+      "has_dot8_i4": true,
       "has_dot2_f16": true,
       "has_wmma_f16": false,
       "has_wmma_bf16": false,
       "has_wmma_i8": false,
       "has_wmma_i4": false,
-      "wmma_mnk": [0, 0, 0]
+      "wmma_mnk": [
+        0,
+        0,
+        0
+      ]
     },
     {
       "name": "gfx1031",
@@ -41,12 +46,17 @@
       "l3_infinity_cache_mb": 96,
       "cache_line_bytes": 128,
       "has_dot4_i8": true,
+      "has_dot8_i4": true,
       "has_dot2_f16": true,
       "has_wmma_f16": false,
       "has_wmma_bf16": false,
       "has_wmma_i8": false,
       "has_wmma_i4": false,
-      "wmma_mnk": [0, 0, 0]
+      "wmma_mnk": [
+        0,
+        0,
+        0
+      ]
     },
     {
       "name": "gfx1100",
@@ -65,12 +75,17 @@
       "l3_infinity_cache_mb": 96,
       "cache_line_bytes": 128,
       "has_dot4_i8": true,
+      "has_dot8_i4": false,
       "has_dot2_f16": true,
       "has_wmma_f16": true,
       "has_wmma_bf16": true,
       "has_wmma_i8": true,
       "has_wmma_i4": true,
-      "wmma_mnk": [16, 16, 16]
+      "wmma_mnk": [
+        16,
+        16,
+        16
+      ]
     },
     {
       "name": "gfx1101",
@@ -89,12 +104,17 @@
       "l3_infinity_cache_mb": 64,
       "cache_line_bytes": 128,
       "has_dot4_i8": true,
+      "has_dot8_i4": false,
       "has_dot2_f16": true,
       "has_wmma_f16": true,
       "has_wmma_bf16": true,
       "has_wmma_i8": true,
       "has_wmma_i4": true,
-      "wmma_mnk": [16, 16, 16]
+      "wmma_mnk": [
+        16,
+        16,
+        16
+      ]
     },
     {
       "name": "gfx1150",
@@ -113,12 +133,17 @@
       "l3_infinity_cache_mb": 0,
       "cache_line_bytes": 128,
       "has_dot4_i8": true,
+      "has_dot8_i4": false,
       "has_dot2_f16": true,
       "has_wmma_f16": true,
       "has_wmma_bf16": true,
       "has_wmma_i8": true,
       "has_wmma_i4": true,
-      "wmma_mnk": [16, 16, 16]
+      "wmma_mnk": [
+        16,
+        16,
+        16
+      ]
     },
     {
       "name": "gfx1151",
@@ -137,12 +162,17 @@
       "l3_infinity_cache_mb": 32,
       "cache_line_bytes": 128,
       "has_dot4_i8": true,
+      "has_dot8_i4": false,
       "has_dot2_f16": true,
       "has_wmma_f16": true,
       "has_wmma_bf16": true,
       "has_wmma_i8": true,
       "has_wmma_i4": true,
-      "wmma_mnk": [16, 16, 16]
+      "wmma_mnk": [
+        16,
+        16,
+        16
+      ]
     },
     {
       "name": "gfx1200",
@@ -161,12 +191,17 @@
       "l3_infinity_cache_mb": 32,
       "cache_line_bytes": 128,
       "has_dot4_i8": true,
+      "has_dot8_i4": false,
       "has_dot2_f16": true,
       "has_wmma_f16": true,
       "has_wmma_bf16": true,
       "has_wmma_i8": true,
       "has_wmma_i4": true,
-      "wmma_mnk": [16, 16, 16]
+      "wmma_mnk": [
+        16,
+        16,
+        16
+      ]
     },
     {
       "name": "gfx1201",
@@ -185,12 +220,17 @@
       "l3_infinity_cache_mb": 64,
       "cache_line_bytes": 128,
       "has_dot4_i8": true,
+      "has_dot8_i4": false,
       "has_dot2_f16": true,
       "has_wmma_f16": true,
       "has_wmma_bf16": true,
       "has_wmma_i8": true,
       "has_wmma_i4": true,
-      "wmma_mnk": [16, 16, 16]
+      "wmma_mnk": [
+        16,
+        16,
+        16
+      ]
     }
   ]
 }

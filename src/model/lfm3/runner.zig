@@ -17,6 +17,121 @@ const cfgm = @import("config.zig");
 const C = cfgm.Lfm3Config;
 const lfm3_pipe: hal.DispatchOpts = .{ .flush_doorbell = false };
 
+// HI4 v0 kernel argument layouts (kernels/hip/common/hix2_kir_quant.h).
+const Hi4GemmArgs = extern struct {
+    wq_va: u64,
+    s1_va: u64,
+    s2_va: u64,
+    sumq_va: u64,
+    aq_va: u64,
+    sa_va: u64,
+    zp_va: u64,
+    out_va: u64,
+    esc_x_va: u64,
+    esc_w8_va: u64,
+    esc_scale_va: u64,
+    m_tokens: u32,
+    n_rows: u32,
+    k_cols: u32,
+    ldo: u32,
+    out_f32: u32,
+    group: u32,
+    n_esc_cols: u32,
+    pad: u32,
+};
+const Hi4ActQuantArgs = extern struct {
+    x_va: u64,
+    signs_va: u64,
+    aq_va: u64,
+    sa_va: u64,
+    zp_va: u64,
+    m_tokens: u32,
+    k_cols: u32,
+    n_blocks: u32,
+    group: u32,
+    qad: u32,
+    n_esc_cols: u32,
+    pad0: u32,
+    pad1: u32,
+    esc_cols_va: u64,
+    esc_x_va: u64,
+};
+const Hi4GemvArgs = extern struct {
+    wq_va: u64,
+    s1_va: u64,
+    s2_va: u64,
+    sumq_va: u64,
+    aq_va: u64,
+    sa_va: u64,
+    zp_va: u64,
+    out_va: u64,
+    m_tokens: u32,
+    n_rows: u32,
+    k_cols: u32,
+    ldo: u32,
+    group: u32,
+    out_f32: u32,
+    pad0: u32,
+    pad1: u32,
+};
+
+const Hi4EscRowsGemmArgs = extern struct {
+    esc_rows_va: u64,
+    esc_w8_va: u64,
+    esc_sumq_va: u64,
+    s1_va: u64,
+    s2_va: u64,
+    aq_va: u64,
+    sa_va: u64,
+    zp_va: u64,
+    out_va: u64,
+    m_tokens: u32,
+    n_esc_rows: u32,
+    n_rows: u32,
+    k_cols: u32,
+    ldo: u32,
+    out_f32: u32,
+    group: u32,
+    pad: u32,
+};
+comptime {
+    if (@sizeOf(Hi4GemmArgs) != 120) @compileError("Hi4GemmArgs size");
+    if (@sizeOf(Hi4ActQuantArgs) != 88) @compileError("Hi4ActQuantArgs size");
+    if (@sizeOf(Hi4EscRowsGemmArgs) != 104) @compileError("Hi4EscRowsGemmArgs size");
+}
+
+pub const Hi4Mat = struct {
+    wq: u64,
+    s1: u64,
+    s2: u64,
+    sumq: u64,
+    signs: u64,
+    rows: u32,
+    k: u32,
+    group: u32,
+    esc_rows: u64 = 0,
+    esc_w8: u64 = 0,
+    esc_sumq: u64 = 0,
+    esc_cols: u64 = 0,
+    esc_col_w8: u64 = 0,
+    esc_scale: u64 = 0,
+    n_esc_rows: u32 = 0,
+    n_esc_cols: u32 = 0,
+};
+
+pub const Mat = struct {
+    f16: u64 = 0,
+    hi4: ?Hi4Mat = null,
+};
+
+const hi4_max_k: u32 = @max(C.hidden, @max(C.inter, @max(C.n_q * C.head_dim, C.n_kv * C.head_dim)));
+const hi4_max_group: u32 = 16;
+const hi4_max_esc_cols: u32 = 2048;
+fn hi4ScratchBytes(max_m: u32) usize {
+    const m: usize = max_m;
+    return m * (hi4_max_k / 8) * 4 + 2 * m * (hi4_max_k / hi4_max_group) * 4 + m * hi4_max_esc_cols * 2 + 3 * 256;
+}
+
 pub const Kernels = struct {
     embed_gather: hal.KernelDesc,
     rmsnorm: hal.KernelDesc,
@@ -33,6 +148,12 @@ pub const Kernels = struct {
     decode_mega_batch: ?hal.KernelDesc,
     dense_multi: hal.KernelDesc,
     gemv_f16_multi: hal.KernelDesc,
+    hi4_gemm: ?hal.KernelDesc = null,
+    hi4_gemv: ?hal.KernelDesc = null,
+    hi4_gemm_rows: ?hal.KernelDesc = null,
+    hi4_gemm_kir: ?hal.KernelDesc = null,
+    hi4_act_quant: ?hal.KernelDesc = null,
+    hi4_esc_rows_gemm: ?hal.KernelDesc = null,
     argmax_rows: hal.KernelDesc,
     sample: hal.KernelDesc,
     gemm: dense_gemm.Kernels,
@@ -57,10 +178,21 @@ fn loadOptionalGpuKernel(device: hal.DeviceHAL, mod: hal.ModuleHandle, name: [:0
     };
 }
 
+fn loadOptionalModule(
+    allocator: std.mem.Allocator,
+    io: std.Io,
+    device: hal.DeviceHAL,
+    hsaco_dir: []const u8,
+    name: []const u8,
+) ?hal.ModuleHandle {
+    return loadModule(allocator, io, device, hsaco_dir, name) catch null;
+}
+
 pub fn loadKernels(allocator: std.mem.Allocator, io: std.Io, device: hal.DeviceHAL, hsaco_dir: []const u8) !Kernels {
     const blk = try loadModule(allocator, io, device, hsaco_dir, "lfm3_block");
     const common = try loadModule(allocator, io, device, hsaco_dir, "common_ops");
     const gemm = try loadModule(allocator, io, device, hsaco_dir, "dense_gemm");
+    const hi4 = loadOptionalModule(allocator, io, device, hsaco_dir, "hi4_gemm");
     return .{
         .embed_gather = try device.getKernel(blk, "hix2_lfm3_embed_gather_f16"),
         .rmsnorm = try device.getKernel(blk, "hix2_lfm3_rmsnorm_f16"),
@@ -77,6 +209,12 @@ pub fn loadKernels(allocator: std.mem.Allocator, io: std.Io, device: hal.DeviceH
         .decode_mega_batch = try loadOptionalGpuKernel(device, blk, "hix2_lfm3_decode_mega_batch_f16"),
         .dense_multi = try device.getKernel(common, "hix2_batched_dense_multi"),
         .gemv_f16_multi = try device.getKernel(common, "hix2_gemv_f16_multi"),
+        .hi4_gemm = if (hi4) |m| try loadOptionalGpuKernel(device, m, "hix2_hi4_gemm") else null,
+        .hi4_gemv = if (hi4) |m| try loadOptionalGpuKernel(device, m, "hix2_hi4_gemv") else null,
+        .hi4_gemm_rows = if (hi4) |m| try loadOptionalGpuKernel(device, m, "hix2_hi4_gemm_rows") else null,
+        .hi4_gemm_kir = if (hi4) |m| try loadOptionalGpuKernel(device, m, "hix2_hi4_gemm_kir") else null,
+        .hi4_act_quant = if (hi4) |m| try loadOptionalGpuKernel(device, m, "hix2_hi4_act_quant") else null,
+        .hi4_esc_rows_gemm = if (hi4) |m| try loadOptionalGpuKernel(device, m, "hix2_hi4_esc_rows_gemm") else null,
         .argmax_rows = try device.getKernel(common, "hix2_batched_softcap_argmax"),
         .sample = try device.getKernel(common, "hix2_sample_logits_f32"),
         .gemm = try dense_gemm.Kernels.load(device, gemm),
@@ -144,19 +282,19 @@ pub const LayerW = struct {
     post_op_norm: u64 = 0,
     ffn_norm: u64 = 0,
     post_ffn_norm: u64 = 0,
-    w1: u64 = 0,
-    w2: u64 = 0,
-    w3: u64 = 0,
+    w1: Mat = .{},
+    w2: Mat = .{},
+    w3: Mat = .{},
     // conv layers
-    in_proj: u64 = 0,
+    in_proj: Mat = .{},
     conv_w: u64 = 0,
-    out_proj: u64 = 0,
+    out_proj: Mat = .{},
     // attention layers
-    q_proj: u64 = 0,
-    k_proj: u64 = 0,
-    v_proj: u64 = 0,
-    o_proj: u64 = 0,
-    gate_proj: u64 = 0,
+    q_proj: Mat = .{},
+    k_proj: Mat = .{},
+    v_proj: Mat = .{},
+    o_proj: Mat = .{},
+    gate_proj: Mat = .{},
     q_norm: u64 = 0,
     k_norm: u64 = 0,
 };
@@ -165,6 +303,7 @@ pub const Weights = struct {
     layers: [C.layers]LayerW,
     embed: arena_mod.VramSlice,
     embed_norm: u64,
+    has_hi4: bool = false,
 };
 
 pub fn upload(
@@ -191,6 +330,94 @@ pub fn upload(
     return arena.allocUpload(device, buf, 256);
 }
 
+fn uploadEntry(
+    allocator: std.mem.Allocator,
+    device: hal.DeviceHAL,
+    arena: *arena_mod.VramArena,
+    pack: *const hix2pack.Hix2PackStream,
+    name: []const u8,
+) !u64 {
+    if (pack.getEntry(name) == null) return error.MissingTensor;
+    const buf = try pack.readEntryAlloc(allocator, name);
+    defer allocator.free(buf);
+    return (try arena.allocUpload(device, buf, 256)).va;
+}
+
+fn loadHi4Mat(
+    allocator: std.mem.Allocator,
+    device: hal.DeviceHAL,
+    arena: *arena_mod.VramArena,
+    pack: *const hix2pack.Hix2PackStream,
+    base: []const u8,
+    rows: usize,
+    cols: usize,
+) !Hi4Mat {
+    var nbuf: [320]u8 = undefined;
+    var out: Hi4Mat = .{
+        .wq = 0,
+        .s1 = 0,
+        .s2 = 0,
+        .sumq = 0,
+        .signs = 0,
+        .rows = @intCast(rows),
+        .k = @intCast(cols),
+        .group = 0,
+    };
+    const wname = try std.fmt.bufPrint(&nbuf, "{s}.hi4_weight", .{base});
+    const we = pack.getEntry(wname) orelse return error.MissingHi4Weight;
+    const wshape = we.shapeSlice();
+    if (wshape.len != 2 or wshape[0] != rows or wshape[1] * 8 != cols) return error.InvalidHi4Shape;
+    out.wq = try uploadEntry(allocator, device, arena, pack, wname);
+
+    const gsname = try std.fmt.bufPrint(&nbuf, "{s}.hi4_group_scale", .{base});
+    const ge = pack.getEntry(gsname) orelse return error.MissingHi4GroupScale;
+    const gshape = ge.shapeSlice();
+    if (gshape.len != 2 or gshape[0] != rows or gshape[1] == 0) return error.InvalidHi4Shape;
+    const group: u32 = @intCast(cols / gshape[1]);
+    if (group != 16 and group != 32) return error.UnsupportedHi4Group;
+    out.group = group;
+    out.s2 = try uploadEntry(allocator, device, arena, pack, gsname);
+
+    const s1name = try std.fmt.bufPrint(&nbuf, "{s}.hi4_row_scale", .{base});
+    out.s1 = try uploadEntry(allocator, device, arena, pack, s1name);
+
+    const sqname = try std.fmt.bufPrint(&nbuf, "{s}.hi4_sumq", .{base});
+    out.sumq = try uploadEntry(allocator, device, arena, pack, sqname);
+
+    const signsname = try std.fmt.bufPrint(&nbuf, "{s}.hi4_rot_signs", .{base});
+    if (pack.getEntry(signsname) != null) out.signs = try uploadEntry(allocator, device, arena, pack, signsname);
+
+    var b2: [320]u8 = undefined;
+    const ern = try std.fmt.bufPrint(&b2, "{s}.hi4_esc_rows", .{base});
+    if (pack.getEntry(ern) != null) {
+        const er = pack.getEntry(ern).?;
+        out.esc_rows = try uploadEntry(allocator, device, arena, pack, ern);
+        const ers = er.shapeSlice();
+        var n_esc: usize = 1;
+        for (ers) |d| n_esc *= d;
+        out.n_esc_rows = @intCast(n_esc);
+        const ewn = try std.fmt.bufPrint(&b2, "{s}.hi4_esc_weight8", .{base});
+        out.esc_w8 = try uploadEntry(allocator, device, arena, pack, ewn);
+        const esqn = try std.fmt.bufPrint(&b2, "{s}.hi4_esc_sumq", .{base});
+        out.esc_sumq = try uploadEntry(allocator, device, arena, pack, esqn);
+    }
+    const ecn = try std.fmt.bufPrint(&b2, "{s}.hi4_esc_cols", .{base});
+    if (pack.getEntry(ecn) != null) {
+        const ece = pack.getEntry(ecn).?;
+        out.esc_cols = try uploadEntry(allocator, device, arena, pack, ecn);
+        const ecs_shape = ece.shapeSlice();
+        var n_ec: usize = 1;
+        for (ecs_shape) |d| n_ec *= d;
+        out.n_esc_cols = @intCast(n_ec);
+        const ecw = try std.fmt.bufPrint(&b2, "{s}.hi4_esc_col_weight8", .{base});
+        const ecs = try std.fmt.bufPrint(&b2, "{s}.hi4_esc_col_scale", .{base});
+        out.esc_col_w8 = try uploadEntry(allocator, device, arena, pack, ecw);
+        out.esc_scale = try uploadEntry(allocator, device, arena, pack, ecs);
+        if (out.n_esc_cols > hi4_max_esc_cols) return error.TooManyHi4EscCols;
+    }
+    return out;
+}
+
 pub fn loadWeights(
     allocator: std.mem.Allocator,
     device: hal.DeviceHAL,
@@ -209,32 +436,43 @@ pub fn loadWeights(
                 const name = try std.fmt.bufPrint(buf, "model.language_model.layers.{d}.{s}", .{ idx, suffix });
                 return (try upload(a, d, ar, p, name, n)).va;
             }
+            fn mat(a: std.mem.Allocator, d: hal.DeviceHAL, ar: *arena_mod.VramArena, p: *const hix2pack.Hix2PackStream, buf: []u8, idx: usize, suffix: []const u8, rows: usize, cols: usize) !Mat {
+                const base = try std.fmt.bufPrint(buf, "model.language_model.layers.{d}.{s}", .{ idx, suffix });
+                var nbuf: [320]u8 = undefined;
+                const wname = try std.fmt.bufPrint(&nbuf, "{s}.weight", .{base});
+                if (p.getEntry(wname) != null) return .{ .f16 = (try upload(a, d, ar, p, wname, rows * cols)).va };
+                return .{ .hi4 = try loadHi4Mat(a, d, ar, p, base, rows, cols) };
+            }
         };
         l.op_norm = try T.get(allocator, device, arena, pack, &nb, i, "operator_norm.weight", H);
         l.post_op_norm = try T.get(allocator, device, arena, pack, &nb, i, "post_operator_norm.weight", H);
         l.ffn_norm = try T.get(allocator, device, arena, pack, &nb, i, "ffn_norm.weight", H);
         l.post_ffn_norm = try T.get(allocator, device, arena, pack, &nb, i, "post_ffn_norm.weight", H);
-        l.w1 = try T.get(allocator, device, arena, pack, &nb, i, "feed_forward.w1.weight", @as(usize, C.inter) * H);
-        l.w3 = try T.get(allocator, device, arena, pack, &nb, i, "feed_forward.w3.weight", @as(usize, C.inter) * H);
-        l.w2 = try T.get(allocator, device, arena, pack, &nb, i, "feed_forward.w2.weight", H * @as(usize, C.inter));
+        l.w1 = try T.mat(allocator, device, arena, pack, &nb, i, "feed_forward.w1", C.inter, H);
+        l.w3 = try T.mat(allocator, device, arena, pack, &nb, i, "feed_forward.w3", C.inter, H);
+        l.w2 = try T.mat(allocator, device, arena, pack, &nb, i, "feed_forward.w2", H, C.inter);
         switch (C.kinds[i]) {
             .conv => {
-                l.in_proj = try T.get(allocator, device, arena, pack, &nb, i, "conv.in_proj.weight", 3 * H * H);
+                l.in_proj = try T.mat(allocator, device, arena, pack, &nb, i, "conv.in_proj", 3 * H, H);
                 l.conv_w = try T.get(allocator, device, arena, pack, &nb, i, "conv.conv.weight", H * C.conv_k);
-                l.out_proj = try T.get(allocator, device, arena, pack, &nb, i, "conv.out_proj.weight", H * H);
+                l.out_proj = try T.mat(allocator, device, arena, pack, &nb, i, "conv.out_proj", H, H);
             },
             .full_attn, .sliding_attn => {
                 const qd: usize = @as(usize, C.n_q) * C.head_dim;
                 const kd: usize = @as(usize, C.n_kv) * C.head_dim;
-                l.q_proj = try T.get(allocator, device, arena, pack, &nb, i, "self_attn.q_proj.weight", qd * H);
-                l.k_proj = try T.get(allocator, device, arena, pack, &nb, i, "self_attn.k_proj.weight", kd * H);
-                l.v_proj = try T.get(allocator, device, arena, pack, &nb, i, "self_attn.v_proj.weight", kd * H);
-                l.o_proj = try T.get(allocator, device, arena, pack, &nb, i, "self_attn.o_proj.weight", H * qd);
-                l.gate_proj = try T.get(allocator, device, arena, pack, &nb, i, "self_attn.gate_proj.weight", @as(usize, C.n_q) * H);
+                l.q_proj = try T.mat(allocator, device, arena, pack, &nb, i, "self_attn.q_proj", qd, H);
+                l.k_proj = try T.mat(allocator, device, arena, pack, &nb, i, "self_attn.k_proj", kd, H);
+                l.v_proj = try T.mat(allocator, device, arena, pack, &nb, i, "self_attn.v_proj", kd, H);
+                l.o_proj = try T.mat(allocator, device, arena, pack, &nb, i, "self_attn.o_proj", H, qd);
+                l.gate_proj = try T.mat(allocator, device, arena, pack, &nb, i, "self_attn.gate_proj", C.n_q, H);
                 l.q_norm = try T.get(allocator, device, arena, pack, &nb, i, "self_attn.q_norm.weight", C.head_dim);
                 l.k_norm = try T.get(allocator, device, arena, pack, &nb, i, "self_attn.k_norm.weight", C.head_dim);
             },
         }
+        if (l.w1.hi4 != null or l.w2.hi4 != null or l.w3.hi4 != null or
+            l.in_proj.hi4 != null or l.out_proj.hi4 != null or l.q_proj.hi4 != null or
+            l.k_proj.hi4 != null or l.v_proj.hi4 != null or l.o_proj.hi4 != null or
+            l.gate_proj.hi4 != null) w.has_hi4 = true;
         w.layers[i] = l;
     }
     return w;
@@ -382,6 +620,11 @@ pub const Runner = struct {
     buf: hal.GpuBuf,
     logits: u64,
     out_tok: u64,
+    hi4_enabled: bool,
+    hi4_aq: u64,
+    hi4_sa: u64,
+    hi4_zp: u64,
+    hi4_esc_x: u64,
     /// Arena bytes `init` consumes for chunks of up to `max_m` tokens.
     pub fn bytes(max_m: u32, max_batch: u32) usize {
         const per_tok: usize = 2 * (C.hidden * 6 + 3 * C.hidden + 2 * C.n_kv * C.head_dim + C.n_q + 3 * C.inter) + 4;
@@ -391,7 +634,7 @@ pub const Runner = struct {
             4096 +
             @as(usize, mega_max_ctas) * @max(@as(usize, 1), max_batch) * 8 +
             4096;
-        return per_tok * max_m + megaAttnPartialBytes(max_batch) + @as(usize, @max(@as(u32, 1), max_batch)) * @sizeOf(abi.Hix2Lfm3SeqDesc) + @as(usize, @max(@as(u32, 1), max_batch)) * C.vocab_size * 4 + 24 * 256 + mega_bytes;
+        return per_tok * max_m + megaAttnPartialBytes(max_batch) + @as(usize, @max(@as(u32, 1), max_batch)) * @sizeOf(abi.Hix2Lfm3SeqDesc) + @as(usize, @max(@as(u32, 1), max_batch)) * C.vocab_size * 4 + 24 * 256 + mega_bytes + hi4ScratchBytes(max_m);
     }
 
     pub fn init(
@@ -452,8 +695,13 @@ pub const Runner = struct {
         r.max_batch = max_batch;
         r.logits = (try arena.alloc(@as(usize, @max(@as(u32, 1), max_batch)) * C.vocab_size * 4, 256)).va;
         r.out_tok = (try arena.alloc(@as(usize, @max(@as(u32, 1), max_batch)) * 4 + 256, 256)).va;
+        r.hi4_enabled = w.has_hi4;
+        r.hi4_aq = (try arena.alloc(M * (hi4_max_k / 8) * 4 + 256, 256)).va;
+        r.hi4_sa = (try arena.alloc(M * (hi4_max_k / hi4_max_group) * 4 + 256, 256)).va;
+        r.hi4_zp = (try arena.alloc(M * (hi4_max_k / hi4_max_group) * 4 + 256, 256)).va;
+        r.hi4_esc_x = (try arena.alloc(M * hi4_max_esc_cols * 2 + 256, 256)).va;
 
-        if (device.vtable.gpuInfo != null and max_batch <= abi.HIX2_LFM3_MEGA_MAX_B and
+        if (!w.has_hi4 and device.vtable.gpuInfo != null and max_batch <= abi.HIX2_LFM3_MEGA_MAX_B and
             k.decode_mega_b1 != null and k.decode_mega_b4 != null and k.decode_mega_batch != null)
         {
             const gpu = device.gpuInfo(q.dev_idx);
@@ -476,17 +724,17 @@ pub const Runner = struct {
                         .post_op_norm = lw.post_op_norm,
                         .ffn_norm = lw.ffn_norm,
                         .post_ffn_norm = lw.post_ffn_norm,
-                        .w1 = lw.w1,
-                        .w3 = lw.w3,
-                        .w2 = lw.w2,
-                        .in_proj = lw.in_proj,
+                        .w1 = lw.w1.f16,
+                        .w3 = lw.w3.f16,
+                        .w2 = lw.w2.f16,
+                        .in_proj = lw.in_proj.f16,
                         .conv_w = lw.conv_w,
-                        .out_proj = lw.out_proj,
-                        .q_proj = lw.q_proj,
-                        .k_proj = lw.k_proj,
-                        .v_proj = lw.v_proj,
-                        .o_proj = lw.o_proj,
-                        .gate_proj = lw.gate_proj,
+                        .out_proj = lw.out_proj.f16,
+                        .q_proj = lw.q_proj.f16,
+                        .k_proj = lw.k_proj.f16,
+                        .v_proj = lw.v_proj.f16,
+                        .o_proj = lw.o_proj.f16,
+                        .gate_proj = lw.gate_proj.f16,
                         .q_norm = lw.q_norm,
                         .k_norm = lw.k_norm,
                         .kind = switch (kd) {
@@ -590,18 +838,27 @@ pub const Runner = struct {
         try self.device.submitKernelEx(self.q, k, grid, block, 0, std.mem.asBytes(args), null, lfm3_pipe);
     }
 
-    const Proj = struct { w: u64, out: u64, n: u32 };
+    const Proj = struct { w: Mat, out: u64, n: u32 };
 
     /// out_i = x * w_i^T for every projection sharing the input `x` [m, k_cols] (f16 out): one fused tiled GEMM
     /// launch for prefill-sized batches, one fused multi-segment batched GEMV below `gemm_min_m`.
     fn proj(self: *Runner, x: u64, m: u32, k_cols: u32, ps: []const Proj) !void {
+        var all_hi4 = ps.len != 0;
+        var any_hi4 = false;
+        for (ps) |p| {
+            if (p.w.hi4 != null) any_hi4 = true else all_hi4 = false;
+        }
+        if (any_hi4) {
+            if (!all_hi4) return error.MixedHi4F16Projection;
+            return self.projHi4(x, m, k_cols, ps);
+        }
         if (m < gemm_min_m) {
             var segs: [abi.HIX2_BATCHED_DENSE_MAX_SEGS]abi.Hix2BatchedDenseSeg = undefined;
-            for (ps, 0..) |p, i| segs[i] = .{ .x_va = x, .w_va = p.w, .w_scale_va = 0, .out_va = p.out, .n_rows = p.n, .ldx = k_cols, .ldo = p.n, .out_f32 = 0 };
+            for (ps, 0..) |p, i| segs[i] = .{ .x_va = x, .w_va = p.w.f16, .w_scale_va = 0, .out_va = p.out, .n_rows = p.n, .ldx = k_cols, .ldo = p.n, .out_f32 = 0 };
             return self.multi(m, k_cols, segs[0..ps.len]);
         }
         var segs: [abi.HIX2_PREFILL_MAX_GEMM_SEG]abi.Hix2DenseGemmSeg = undefined;
-        for (ps, 0..) |p, i| segs[i] = .{ .x_va = x, .w_va = p.w, .out_va = p.out, .g_begin = 0, .g_end = 0, .n_rows = p.n, .ldx = k_cols, .ldo = p.n, .out_f32 = 0 };
+        for (ps, 0..) |p, i| segs[i] = .{ .x_va = x, .w_va = p.w.f16, .out_va = p.out, .g_begin = 0, .g_end = 0, .n_rows = p.n, .ldx = k_cols, .ldo = p.n, .out_f32 = 0 };
         _ = try dense_gemm.submitExWithSplitK(
             self.device,
             self.q,
@@ -615,6 +872,188 @@ pub const Runner = struct {
             null,
             lfm3_pipe,
         );
+    }
+
+    fn projHi4(self: *Runner, x: u64, m: u32, k_cols: u32, ps: []const Proj) !void {
+        const first = ps[0].w.hi4.?;
+        var shared = first.n_esc_cols == 0 and first.n_esc_rows == 0;
+        for (ps) |p| {
+            const h = p.w.hi4.?;
+            if (h.k != k_cols or h.k != first.k or h.group != first.group or h.signs != first.signs or
+                h.n_esc_cols != 0 or h.n_esc_rows != 0) shared = false;
+        }
+        if (shared) {
+            try self.hi4ActQuant(x, m, k_cols, first, 0);
+            for (ps) |p| try self.hi4Matmul(p.w.hi4.?, p.out, m, p.n, k_cols, 0);
+            return;
+        }
+        for (ps) |p| {
+            const h = p.w.hi4.?;
+            if (h.k != k_cols or h.rows != p.n) return error.InvalidHi4Shape;
+            const esc_x = if (h.n_esc_cols != 0) self.hi4_esc_x else 0;
+            try self.hi4ActQuant(x, m, k_cols, h, esc_x);
+            try self.hi4Matmul(h, p.out, m, p.n, k_cols, esc_x);
+            if (h.n_esc_rows != 0) try self.hi4EscRows(h, p.out, m, p.n, k_cols);
+        }
+    }
+
+    fn hi4ActQuant(self: *Runner, x: u64, m: u32, k_cols: u32, h: Hi4Mat, esc_x: u64) !void {
+        const act = self.k.hi4_act_quant orelse return error.MissingHi4Kernels;
+        if (m == 0 or k_cols == 0 or k_cols % 128 != 0 or h.k != k_cols) return error.InvalidHi4Shape;
+        if (h.n_esc_cols != 0 and esc_x == 0) return error.InvalidHi4Shape;
+        const args = Hi4ActQuantArgs{
+            .x_va = x,
+            .signs_va = h.signs,
+            .aq_va = self.hi4_aq,
+            .sa_va = self.hi4_sa,
+            .zp_va = self.hi4_zp,
+            .m_tokens = m,
+            .k_cols = k_cols,
+            .n_blocks = k_cols / 128,
+            .group = h.group,
+            .qad = 0,
+            .n_esc_cols = h.n_esc_cols,
+            .pad0 = 0,
+            .pad1 = 0,
+            .esc_cols_va = h.esc_cols,
+            .esc_x_va = esc_x,
+        };
+        try self.submit(act, .{ k_cols / 128, m, 1 }, .{ 32, 1, 1 }, &args);
+    }
+
+    fn hi4Matmul(self: *Runner, h: Hi4Mat, out: u64, m: u32, n_rows: u32, k_cols: u32, esc_x: u64) !void {
+        if (h.n_esc_cols == 0 and h.n_esc_rows == 0) {
+            if (m <= 8 and self.k.hi4_gemv != null)
+                return self.hi4Gemv(h, out, m, n_rows, k_cols);
+            if (m >= 64 and h.group == 32 and self.k.hi4_gemm_kir != null)
+                return self.hi4GemmKir(h, out, m, n_rows, k_cols);
+            if (m > 8 and self.k.hi4_gemm_rows != null)
+                return self.hi4GemmRows(h, out, m, n_rows, k_cols);
+        }
+        return self.hi4Gemm(h, out, m, n_rows, k_cols, esc_x);
+    }
+
+    fn hi4GemmKir(self: *Runner, h: Hi4Mat, out: u64, m: u32, n_rows: u32, k_cols: u32) !void {
+        const kern = self.k.hi4_gemm_kir orelse return error.MissingHi4Kernels;
+        if (h.rows != n_rows or h.k != k_cols) return error.InvalidHi4Shape;
+        const args = Hi4GemvArgs{
+            .wq_va = h.wq,
+            .s1_va = h.s1,
+            .s2_va = h.s2,
+            .sumq_va = h.sumq,
+            .aq_va = self.hi4_aq,
+            .sa_va = self.hi4_sa,
+            .zp_va = self.hi4_zp,
+            .out_va = out,
+            .m_tokens = m,
+            .n_rows = n_rows,
+            .k_cols = k_cols,
+            .ldo = n_rows,
+            .group = h.group,
+            .out_f32 = 0,
+            .pad0 = 0,
+            .pad1 = 0,
+        };
+        try self.submit(kern, .{ (n_rows + 127) / 128, (m + 63) / 64, 1 }, .{ 256, 1, 1 }, &args);
+    }
+
+    fn hi4GemmRows(self: *Runner, h: Hi4Mat, out: u64, m: u32, n_rows: u32, k_cols: u32) !void {
+        const kern = self.k.hi4_gemm_rows orelse return error.MissingHi4Kernels;
+        if (h.rows != n_rows or h.k != k_cols) return error.InvalidHi4Shape;
+        const args = Hi4GemvArgs{
+            .wq_va = h.wq,
+            .s1_va = h.s1,
+            .s2_va = h.s2,
+            .sumq_va = h.sumq,
+            .aq_va = self.hi4_aq,
+            .sa_va = self.hi4_sa,
+            .zp_va = self.hi4_zp,
+            .out_va = out,
+            .m_tokens = m,
+            .n_rows = n_rows,
+            .k_cols = k_cols,
+            .ldo = n_rows,
+            .group = h.group,
+            .out_f32 = 0,
+            .pad0 = 0,
+            .pad1 = 0,
+        };
+        try self.submit(kern, .{ (n_rows + 7) / 8, (m + 31) / 32, 1 }, .{ 256, 1, 1 }, &args);
+    }
+
+    fn hi4Gemv(self: *Runner, h: Hi4Mat, out: u64, m: u32, n_rows: u32, k_cols: u32) !void {
+        const kern = self.k.hi4_gemv orelse return error.MissingHi4Kernels;
+        if (h.rows != n_rows or h.k != k_cols) return error.InvalidHi4Shape;
+        const args = Hi4GemvArgs{
+            .wq_va = h.wq,
+            .s1_va = h.s1,
+            .s2_va = h.s2,
+            .sumq_va = h.sumq,
+            .aq_va = self.hi4_aq,
+            .sa_va = self.hi4_sa,
+            .zp_va = self.hi4_zp,
+            .out_va = out,
+            .m_tokens = m,
+            .n_rows = n_rows,
+            .k_cols = k_cols,
+            .ldo = n_rows,
+            .group = h.group,
+            .out_f32 = 0,
+            .pad0 = 0,
+            .pad1 = 0,
+        };
+        try self.submit(kern, .{ (n_rows + 7) / 8, 1, 1 }, .{ 256, 1, 1 }, &args);
+    }
+
+    fn hi4Gemm(self: *Runner, h: Hi4Mat, out: u64, m: u32, n_rows: u32, k_cols: u32, esc_x: u64) !void {
+        const kern = self.k.hi4_gemm orelse return error.MissingHi4Kernels;
+        if (h.rows != n_rows or h.k != k_cols) return error.InvalidHi4Shape;
+        const args = Hi4GemmArgs{
+            .wq_va = h.wq,
+            .s1_va = h.s1,
+            .s2_va = h.s2,
+            .sumq_va = h.sumq,
+            .aq_va = self.hi4_aq,
+            .sa_va = self.hi4_sa,
+            .zp_va = self.hi4_zp,
+            .out_va = out,
+            .esc_x_va = esc_x,
+            .esc_w8_va = if (h.n_esc_cols != 0) h.esc_col_w8 else 0,
+            .esc_scale_va = if (h.n_esc_cols != 0) h.esc_scale else 0,
+            .m_tokens = m,
+            .n_rows = n_rows,
+            .k_cols = k_cols,
+            .ldo = n_rows,
+            .out_f32 = 0,
+            .group = h.group,
+            .n_esc_cols = h.n_esc_cols,
+            .pad = 0,
+        };
+        try self.submit(kern, .{ (n_rows + 31) / 32, (m + 31) / 32, 1 }, .{ 256, 1, 1 }, &args);
+    }
+
+    fn hi4EscRows(self: *Runner, h: Hi4Mat, out: u64, m: u32, n_rows: u32, k_cols: u32) !void {
+        const kern = self.k.hi4_esc_rows_gemm orelse return error.MissingHi4Kernels;
+        const args = Hi4EscRowsGemmArgs{
+            .esc_rows_va = h.esc_rows,
+            .esc_w8_va = h.esc_w8,
+            .esc_sumq_va = h.esc_sumq,
+            .s1_va = h.s1,
+            .s2_va = h.s2,
+            .aq_va = self.hi4_aq,
+            .sa_va = self.hi4_sa,
+            .zp_va = self.hi4_zp,
+            .out_va = out,
+            .m_tokens = m,
+            .n_esc_rows = h.n_esc_rows,
+            .n_rows = n_rows,
+            .k_cols = k_cols,
+            .ldo = n_rows,
+            .out_f32 = 0,
+            .group = h.group,
+            .pad = 0,
+        };
+        try self.submit(kern, .{ (h.n_esc_rows + 31) / 32, (m + 31) / 32, 1 }, .{ 256, 1, 1 }, &args);
     }
 
     fn multi(self: *Runner, m: u32, k_cols: u32, segs: []const abi.Hix2BatchedDenseSeg) !void {
@@ -818,13 +1257,13 @@ pub const Runner = struct {
     fn mlp(self: *Runner, li: usize, h: u64, m: u32, normed_in: bool, next_norm: u64) !void {
         const l = &self.w.layers[li];
         if (!normed_in) try self.rms(h, l.ffn_norm, 0, self.n, m);
-        if (self.k.mlp_swiglu_gemm != null and m >= gemm_min_m and m <= 512) {
+        if (!self.w.has_hi4 and self.k.mlp_swiglu_gemm != null and m >= gemm_min_m and m <= 512) {
             const ntm = (m + 63) / 64;
             const ntn = (C.inter + 63) / 64;
             const ga = abi.Hix2Lfm3MlpSwigluGemmArgs{
                 .x_va = self.n,
-                .w1_va = l.w1,
-                .w3_va = l.w3,
+                .w1_va = l.w1.f16,
+                .w3_va = l.w3.f16,
                 .out_va = self.ms,
                 .m_tokens = m,
                 .n_rows = C.inter,

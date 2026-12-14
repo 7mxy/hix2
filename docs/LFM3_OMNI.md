@@ -1,8 +1,40 @@
 # LFM3-Omni-2B Support & Design Spec
 
 - **Source checkpoint:** Stock `LiquidAI/LFM3-Omni-2B` BF16 safetensors (`665` tensors in `model.safetensors`, `203` in `audio_tokenizer/model.safetensors`; all BF16 except `decoder.istft.window` F32).
-- **Runtime precision:** Convert BF16 to FP16 at `.hix2pack` pack time for `gfx1030` FP16 execution (no quantization).
+- **Runtime precision:** Convert BF16 to FP16 at `.hix2pack` pack time for `gfx1030` FP16 execution. Stock checkpoints are unquantized. HI4 v0 checkpoints are packed natively and dispatched to the `v_dot8_i32_i4` W4A4 kernels (see below).
 - **Companion specs:** [Audio Input Spec](lfm3/AUDIO_IN_SPEC.md) · [Speech Output Spec](lfm3/SPEECH_OUT_SPEC.md) · [Operator Manual](MANUAL.md)
+
+## HI4 v0 Checkpoints (native W4A4)
+
+`hix2 pack` recognizes a `quantization_config.quant_method == "hi4"` LFM3
+checkpoint and stores the native fields (`hi4_weight`, `hi4_row_scale`,
+`hi4_group_scale`, `hi4_rot_signs`) plus a pack-derived `hi4_sumq` zero-point
+term. It does **not** materialize FP16 weights for quantized linears.
+
+- Covered: HI4 v0 int4 weight + FP16 row scale + E4M3 group scale (g16/g32),
+  FWHT-128 rotation/signs, A8 row escapes and A8 column escapes.
+- LFM3 dispatch:
+  - decode (`m <= 8`): `hix2_hi4_act_quant` + `hix2_hi4_gemv`,
+    one warp per output row with the row's weights reused across all tokens.
+  - prefill (`m >= 64`, g32, no escapes): `hix2_hi4_act_quant` +
+    `hix2_hi4_gemm_kir` (HIX2-KIR 64-token x 128-row LDS tile, 32 dot8
+    accumulators/thread, scales staged in shared memory).
+  - smaller prefill (`9 <= m < 64`): `hix2_hi4_gemm_rows` (one warp per row,
+    32-token weight-reuse tile).
+  - escaped rows/columns still use `hix2_hi4_gemm` + `hix2_hi4_esc_rows_gemm`.
+- Verified 2026-12-14 on one V620 (`--gpus 4`), `LFM3-Omni-2B` HI4:
+  - native pack 2.34 GiB / 1,483 entries, vs 4.17 GiB FP16 fallback pack.
+  - decode e2e at 2,048 ctx: **119.3 tok/s**, 8.38 ms/step (FP16 fallback:
+    96.8 tok/s, 10.33 ms).
+  - prefill 2,048 tok: **6,807 tok/s** with the KIR tile
+    (row fallback: 3,310 tok/s; FP16 fallback: 7,742 tok/s).
+  - greedy outputs coherent (`Paris`, `2 + 2 = 4`, a correct sky-blue
+    explanation); KFD evictions 0.
+- Prefill is now within ~12 % of the FP16 path (6.8k vs 7.7k tok/s) with the
+  KIR tile; decode already wins on both memory and step time. Remaining KIR
+  headroom is in the per-group epilogue and weight-tile bank/ILP scheduling.
+  The older hand LDS variants were slower than the row schedule and are not
+  dispatched.
 
 Derived from the HuggingFace reference (`modeling_lfm3*.py`, `processing_lfm3_omni.py`, `feature_extraction_lfm3_omni.py`, `modeling_liquid_codec.py`) and verified tensor shapes. Items marked `UNVERIFIED` require checks against the reference implementation before relying on edge behavior.
 

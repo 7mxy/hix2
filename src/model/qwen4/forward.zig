@@ -3611,7 +3611,10 @@ pub fn submitLayerQsa(
                 const tile_q_i: u32 = if (len_i >= 12) (if (prefill_threads == 128) 16 else 8) else 4;
                 const min_blks_per_split: u32 = if (use_sparse_i != 0) 8 else 4;
                 const target_waves: u32 = if (span_i >= 512 and len_i <= self.max_split_toks) 2 else 1;
-                const n_splits = prefill_heuristics.computeAttnSplitsWithTarget(
+                const qsa_rec_bytes: u64 = @intCast(KvPagerMod.headRecordBytes(self.cfg.kv_mode, D));
+                const kv_bytes_per_key: u64 = if (use_sparse_i == 0) 2 * @as(u64, h_kv) * qsa_rec_bytes else 0;
+                const l3_stripe_bytes: u64 = if (use_sparse_i == 0) 64 * 1024 * 1024 else 0;
+                const n_splits = prefill_heuristics.computeAttnSplitsL3(
                     cu_count,
                     len_i,
                     tile_q_i,
@@ -3621,6 +3624,8 @@ pub fn submitLayerQsa(
                     min_blks_per_split,
                     @intCast(types.qsa_max_splits),
                     target_waves,
+                    kv_bytes_per_key,
+                    l3_stripe_bytes,
                 );
                 if (n_splits <= 1) {
                     try submitQsaAttnPrefillRes(
@@ -3713,7 +3718,7 @@ pub fn submitLayerQsa(
                     while (sub_off < len_i) {
                         const sub_m: u32 = @min(len_i - sub_off, self.max_split_toks);
                         const sub_tile_q: u32 = if (sub_m >= 12) (if (prefill_threads == 128) 16 else 8) else 4;
-                        const sub_splits = prefill_heuristics.computeAttnSplitsWithTarget(
+                        const sub_splits = prefill_heuristics.computeAttnSplitsL3(
                             cu_count,
                             sub_m,
                             sub_tile_q,
@@ -3723,6 +3728,8 @@ pub fn submitLayerQsa(
                             min_blks_per_split,
                             @intCast(types.qsa_max_splits),
                             target_waves,
+                            kv_bytes_per_key,
+                            l3_stripe_bytes,
                         );
                         try submitQsaAttnPrefillRes(
                             self,

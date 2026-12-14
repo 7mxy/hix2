@@ -170,12 +170,14 @@ template <bool IsFp16>
 __device__ __forceinline__ u32x4 load_kv_blk_16B(
     G_CPTR(uint8_t) blk_va,
     uint32_t voff_data,
-    uint32_t voff_meta) {
+    uint32_t voff_meta,
+    uint32_t use_slc) {
     if constexpr (IsFp16) {
-        const uint4 v = *reinterpret_cast<G_CPTR(uint4)>(blk_va + voff_data);
+        const uint4 v = hix2_load_uint4_slc(reinterpret_cast<G_CPTR(uint4)>(blk_va + voff_data), use_slc);
         (void)voff_meta;
         return u32x4{v.x, v.y, v.z, v.w};
     } else {
+        (void)use_slc;
         const uint2 b8 = *reinterpret_cast<G_CPTR(uint2)>(blk_va + voff_data);
         const uint32_t meta = *reinterpret_cast<G_CPTR(uint32_t)>(blk_va + voff_meta);
         float sc, zp;
@@ -231,11 +233,23 @@ __device__ __forceinline__ void prefill_attn_tiled_impl(const Hix2PrefillAttnSpl
 #endif
 
     const int tid = static_cast<int>(threadIdx.x);
-    const uint32_t kvh = static_cast<uint32_t>(blockIdx.y);
-    const uint32_t i0 = static_cast<uint32_t>(blockIdx.x) * kTileBR;
+    uint32_t t_tile = static_cast<uint32_t>(blockIdx.x);
+    uint32_t kvh = static_cast<uint32_t>(blockIdx.y);
+    uint32_t split = 0u;
+    if constexpr (IsSplit) {
+        const uint32_t nx = static_cast<uint32_t>(gridDim.x);
+        const uint32_t ny = static_cast<uint32_t>(gridDim.y);
+        const uint32_t nz = static_cast<uint32_t>(gridDim.z);
+        const uint32_t wg_id =
+            t_tile + nx * (kvh + ny * static_cast<uint32_t>(blockIdx.z));
+        const uint32_t stripe = wg_id / nx;
+        t_tile = wg_id - stripe * nx;
+        kvh = stripe / nz;
+        split = stripe - kvh * nz;
+    }
+    const uint32_t kv_slc = (gridDim.x <= 1u) ? 1u : 0u;
+    const uint32_t i0 = t_tile * kTileBR;
     if (kvh >= args.num_kv_heads || i0 >= args.m_tokens) return;
-
-    const uint32_t split = IsSplit ? static_cast<uint32_t>(blockIdx.z) : 0u;
     const uint32_t ntok = ((args.m_tokens - i0) < static_cast<uint32_t>(kTileBR)) ? (args.m_tokens - i0) : static_cast<uint32_t>(kTileBR);
     const uint32_t p_first = args.seq_pos_start + i0;
     const uint32_t p_last = p_first + ntok - 1u;
@@ -445,13 +459,13 @@ __device__ __forceinline__ void prefill_attn_tiled_impl(const Hix2PrefillAttnSpl
                     u32x4 v0 = u32x4{0u, 0u, 0u, 0u};
                     u32x4 v1 = u32x4{0u, 0u, 0u, 0u};
                     if (full_tile) {
-                        v0 = load_kv_blk_16B<IsFp16>(bp, voff_lo, voff_meta_lo);
-                        v1 = load_kv_blk_16B<IsFp16>(bp, voff_hi, voff_meta_hi);
+                        v0 = load_kv_blk_16B<IsFp16>(bp, voff_lo, voff_meta_lo, kv_slc);
+                        v1 = load_kv_blk_16B<IsFp16>(bp, voff_hi, voff_meta_hi, kv_slc);
                     } else {
                         const uint32_t n_a = n0_sub + static_cast<uint32_t>(tp + 16 * p);
                         const uint32_t n_b = n_a + 8u;
-                        if (n_a >= lo_all && n_a < hi_all) v0 = load_kv_blk_16B<IsFp16>(bp, voff_lo, voff_meta_lo);
-                        if (n_b >= lo_all && n_b < hi_all) v1 = load_kv_blk_16B<IsFp16>(bp, voff_hi, voff_meta_hi);
+                        if (n_a >= lo_all && n_a < hi_all) v0 = load_kv_blk_16B<IsFp16>(bp, voff_lo, voff_meta_lo, kv_slc);
+                        if (n_b >= lo_all && n_b < hi_all) v1 = load_kv_blk_16B<IsFp16>(bp, voff_hi, voff_meta_hi, kv_slc);
                     }
                     *reinterpret_cast<u32x4*>(sK + (tp + 16 * p) * DK + cc * 8) = v0;
                     *reinterpret_cast<u32x4*>(sK + (tp + 16 * p + 8) * DK + cc * 8) = v1;
@@ -546,19 +560,19 @@ __device__ __forceinline__ void prefill_attn_tiled_impl(const Hix2PrefillAttnSpl
                 G_CPTR(uint8_t) bp1 = reinterpret_cast<G_CPTR(uint8_t)>(
                     v_head_base + static_cast<uint64_t>(hix2_readfirst_u32(blks[sub * 2u + 1u])) * blk_stride);
                 if (full_tile) {
-                    va0 = load_kv_blk_16B<IsFp16>(bp0, voff_2a, vmeta_2a);
-                    vb0 = load_kv_blk_16B<IsFp16>(bp0, voff_2b, vmeta_2b);
-                    va1 = load_kv_blk_16B<IsFp16>(bp1, voff_2a, vmeta_2a);
-                    vb1 = load_kv_blk_16B<IsFp16>(bp1, voff_2b, vmeta_2b);
+                    va0 = load_kv_blk_16B<IsFp16>(bp0, voff_2a, vmeta_2a, kv_slc);
+                    vb0 = load_kv_blk_16B<IsFp16>(bp0, voff_2b, vmeta_2b, kv_slc);
+                    va1 = load_kv_blk_16B<IsFp16>(bp1, voff_2a, vmeta_2a, kv_slc);
+                    vb1 = load_kv_blk_16B<IsFp16>(bp1, voff_2b, vmeta_2b, kv_slc);
                 } else {
                     const uint32_t n0a = n0_sub + static_cast<uint32_t>(2 * tp);
                     const uint32_t n0b = n0a + 1u;
                     const uint32_t n1a = n0a + 16u;
                     const uint32_t n1b = n0b + 16u;
-                    if (n0a >= lo_all && n0a < hi_all) va0 = load_kv_blk_16B<IsFp16>(bp0, voff_2a, vmeta_2a);
-                    if (n0b >= lo_all && n0b < hi_all) vb0 = load_kv_blk_16B<IsFp16>(bp0, voff_2b, vmeta_2b);
-                    if (n1a >= lo_all && n1a < hi_all) va1 = load_kv_blk_16B<IsFp16>(bp1, voff_2a, vmeta_2a);
-                    if (n1b >= lo_all && n1b < hi_all) vb1 = load_kv_blk_16B<IsFp16>(bp1, voff_2b, vmeta_2b);
+                    if (n0a >= lo_all && n0a < hi_all) va0 = load_kv_blk_16B<IsFp16>(bp0, voff_2a, vmeta_2a, kv_slc);
+                    if (n0b >= lo_all && n0b < hi_all) vb0 = load_kv_blk_16B<IsFp16>(bp0, voff_2b, vmeta_2b, kv_slc);
+                    if (n1a >= lo_all && n1a < hi_all) va1 = load_kv_blk_16B<IsFp16>(bp1, voff_2a, vmeta_2a, kv_slc);
+                    if (n1b >= lo_all && n1b < hi_all) vb1 = load_kv_blk_16B<IsFp16>(bp1, voff_2b, vmeta_2b, kv_slc);
                 }
             }
 
@@ -662,7 +676,7 @@ __device__ __forceinline__ void prefill_attn_tiled_impl(const Hix2PrefillAttnSpl
                 G_PTR(float) dst = split_o + ml_idx * kHeadDim + static_cast<uint32_t>(d_col);
                 #pragma unroll
                 for (int ni = 0; ni < 8; ++ni) {
-                    dst[static_cast<uint32_t>(ni * 16)] = o_acc[ni][i];
+                    hix2_store_nt_f32(&dst[static_cast<uint32_t>(ni * 16)], o_acc[ni][i]);
                 }
                 __builtin_amdgcn_sched_barrier(0);
             }
@@ -716,8 +730,8 @@ __device__ __forceinline__ void prefill_attn_tiled_impl(const Hix2PrefillAttnSpl
             for (int p = 0; p < 4; ++p) {
                 G_CPTR(uint8_t) bp = reinterpret_cast<G_CPTR(uint8_t)>(
                     k_head_base + static_cast<uint64_t>(hix2_readfirst_u32(blks[p])) * blk_stride);
-                kreg[2 * p] = load_kv_blk_16B<IsFp16>(bp, voff_lo, voff_meta_lo);
-                kreg[2 * p + 1] = load_kv_blk_16B<IsFp16>(bp, voff_hi, voff_meta_hi);
+                kreg[2 * p] = load_kv_blk_16B<IsFp16>(bp, voff_lo, voff_meta_lo, kv_slc);
+                kreg[2 * p + 1] = load_kv_blk_16B<IsFp16>(bp, voff_hi, voff_meta_hi, kv_slc);
             }
         } else {
             #pragma unroll
@@ -727,8 +741,8 @@ __device__ __forceinline__ void prefill_attn_tiled_impl(const Hix2PrefillAttnSpl
                 const uint32_t na = n0 + static_cast<uint32_t>((tid >> 4) + RGS * (2 * p));
                 const uint32_t nb = na + static_cast<uint32_t>(RGS);
                 u32x4 va = u32x4{0u, 0u, 0u, 0u}, vb = u32x4{0u, 0u, 0u, 0u};
-                if (na >= lo_all && na < hi_all) va = load_kv_blk_16B<IsFp16>(bp, voff_lo, voff_meta_lo);
-                if (nb >= lo_all && nb < hi_all) vb = load_kv_blk_16B<IsFp16>(bp, voff_hi, voff_meta_hi);
+                if (na >= lo_all && na < hi_all) va = load_kv_blk_16B<IsFp16>(bp, voff_lo, voff_meta_lo, kv_slc);
+                if (nb >= lo_all && nb < hi_all) vb = load_kv_blk_16B<IsFp16>(bp, voff_hi, voff_meta_hi, kv_slc);
                 kreg[2 * p] = va;
                 kreg[2 * p + 1] = vb;
             }
@@ -791,8 +805,8 @@ __device__ __forceinline__ void prefill_attn_tiled_impl(const Hix2PrefillAttnSpl
                         v_head_base + static_cast<uint64_t>(hix2_readfirst_u32(blks[u >> 1])) * blk_stride);
                     G_CPTR(uint8_t) bpb = reinterpret_cast<G_CPTR(uint8_t)>(
                         v_head_base + static_cast<uint64_t>(hix2_readfirst_u32(blks[(u >> 1) + 2])) * blk_stride);
-                    vra[u] = load_kv_blk_16B<IsFp16>(bpa, vd, vm);
-                    vrb[u] = load_kv_blk_16B<IsFp16>(bpb, vd, vm);
+                    vra[u] = load_kv_blk_16B<IsFp16>(bpa, vd, vm, kv_slc);
+                    vrb[u] = load_kv_blk_16B<IsFp16>(bpb, vd, vm, kv_slc);
                 }
             } else {
                 #pragma unroll
@@ -806,12 +820,12 @@ __device__ __forceinline__ void prefill_attn_tiled_impl(const Hix2PrefillAttnSpl
                     if (na >= lo_all && na < hi_all) {
                         G_CPTR(uint8_t) bpa = reinterpret_cast<G_CPTR(uint8_t)>(
                             v_head_base + static_cast<uint64_t>(hix2_readfirst_u32(blks[u >> 1])) * blk_stride);
-                        va = load_kv_blk_16B<IsFp16>(bpa, vd, vm);
+                        va = load_kv_blk_16B<IsFp16>(bpa, vd, vm, kv_slc);
                     }
                     if (nb >= lo_all && nb < hi_all) {
                         G_CPTR(uint8_t) bpb = reinterpret_cast<G_CPTR(uint8_t)>(
                             v_head_base + static_cast<uint64_t>(hix2_readfirst_u32(blks[(u >> 1) + 2])) * blk_stride);
-                        vb = load_kv_blk_16B<IsFp16>(bpb, vd, vm);
+                        vb = load_kv_blk_16B<IsFp16>(bpb, vd, vm, kv_slc);
                     }
                     vra[u] = va;
                     vrb[u] = vb;
@@ -1027,9 +1041,9 @@ __device__ __forceinline__ void prefill_attn_tiled_impl(const Hix2PrefillAttnSpl
                 split_m[ml_idx] = m_nat;
                 split_l[ml_idx] = l;
             }
-            G_PTR(f32x4) dst4 = reinterpret_cast<G_PTR(f32x4)>(split_o + ml_idx * kHeadDim + static_cast<uint32_t>(kg) * 8u);
-            dst4[0] = f32x4{o_acc[ri][0], o_acc[ri][1], o_acc[ri][2], o_acc[ri][3]};
-            dst4[1] = f32x4{o_acc[ri][4], o_acc[ri][5], o_acc[ri][6], o_acc[ri][7]};
+            G_PTR(float) dst = split_o + ml_idx * kHeadDim + static_cast<uint32_t>(kg) * 8u;
+            hix2_store_nt_f4(dst, o_acc[ri][0], o_acc[ri][1], o_acc[ri][2], o_acc[ri][3]);
+            hix2_store_nt_f4(dst + 4u, o_acc[ri][4], o_acc[ri][5], o_acc[ri][6], o_acc[ri][7]);
         }
     } else {
         G_CPTR(float) sinks = reinterpret_cast<G_CPTR(float)>(args.sinks_va);
@@ -1056,7 +1070,8 @@ __device__ __forceinline__ void prefill_attn_tiled_impl(const Hix2PrefillAttnSpl
             const float den = l * w + expf(sink - mg);
             const float f = w / den;
 
-            const uint4 gr = *reinterpret_cast<G_CPTR(uint4)>(gate_base + (static_cast<uint64_t>(tg) * nh + hq) * kHeadDim + kg * 8);
+            const uint4 gr = hix2_load_uint4_slc(
+                reinterpret_cast<G_CPTR(uint4)>(gate_base + (static_cast<uint64_t>(tg) * nh + hq) * kHeadDim + kg * 8), 1u);
             auto gate2 = [f](uint32_t gw, float x0, float x1) -> uint32_t {
                 float g0, g1;
                 hix2_unpack_h2_word(gw, g0, g1);

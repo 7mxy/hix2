@@ -86,6 +86,8 @@ const BenchKernels = struct {
     gdn_chunk_scan_32: hal.KernelDesc,
     qsa_attn_prefill_bm16: hal.KernelDesc,
     qsa_attn_prefill_bm16_p1: hal.KernelDesc,
+    qsa_attn_prefill_bm16_p1_split: hal.KernelDesc,
+    qsa_attn_reduce: hal.KernelDesc,
     qsa_idx_score_gemm: hal.KernelDesc,
     qsa_idx_topk_select: hal.KernelDesc,
     qsa_idx_topk: hal.KernelDesc,
@@ -130,6 +132,8 @@ const BenchKernels = struct {
             .gdn_chunk_scan_32 = try device.getKernel(gdn_mod, "hix2_qwen4_gdn_chunk_scan_32_f32"),
             .qsa_attn_prefill_bm16 = try device.getKernel(qsa_mod, "hix2_qwen4_qsa_attn_prefill_bm16_f16"),
             .qsa_attn_prefill_bm16_p1 = try device.getKernel(qsa_mod, "hix2_qwen4_qsa_attn_prefill_bm16_p1_f16"),
+            .qsa_attn_prefill_bm16_p1_split = try device.getKernel(qsa_mod, "hix2_qwen4_qsa_attn_prefill_bm16_p1_split_f16"),
+            .qsa_attn_reduce = try device.getKernel(qsa_mod, "hix2_qwen4_qsa_attn_reduce_f16"),
             .qsa_idx_score_gemm = try device.getKernel(qsa_mod, "hix2_qwen4_qsa_idx_score_gemm"),
             .qsa_idx_topk_select = try device.getKernel(qsa_mod, "hix2_qwen4_qsa_idx_topk_select"),
             .qsa_idx_topk = try device.getKernel(qsa_mod, "hix2_qwen4_qsa_idx_topk"),
@@ -1486,6 +1490,144 @@ fn benchQsaGroup(
         const best_tflops = flops / (st.best_us * 1.0e6);
         try out.print("  {s:<28} M={d:4} grid=({d},{d},1) it={d:3} | avg={d:8.2} us  best={d:8.2} us  wall={d:8.2} us | {d:6.2} TFLOP/s (best {d:6.2} TFLOP/s)\n", .{
             qc.label, M, gx, h_kv, iters_heavy, st.avg_us, st.best_us, st.wall_avg_us, tflops, best_tflops,
+        });
+    }
+
+    // Wave 9A (1): FP16 sparse QSA prefill (default kv=fp16 hot shape, M=4096, seq=8192)
+    {
+        const fp16_seq: u32 = 8192;
+        const fp16_blocks: usize = fp16_seq / blk_sz; // 512 blocks = 16 MiB
+        const fp16_blk_bytes = KvPagerMod.bytesPerBlock(.fp16, h_kv, D, blk_sz);
+        const fp16_pool_bytes = fp16_blocks * fp16_blk_bytes;
+        const fp16_saved = arena.mark();
+        defer arena.reset(fp16_saved);
+
+        const fp16_pool_u16 = try allocator.alloc(u16, fp16_pool_bytes / 2);
+        defer allocator.free(fp16_pool_u16);
+        @memset(fp16_pool_u16, @as(u16, 0x3400)); // 0.25 in f16
+        const fp16_pool_d = try arena.allocUpload(device, std.mem.sliceAsBytes(fp16_pool_u16), 256);
+
+        var qaa_fp16 = qaa;
+        qaa_fp16.kv_pool_va = fp16_pool_d.va;
+        qaa_fp16.pos_start = fp16_seq - M;
+        qaa_fp16.seq_len_total = fp16_seq;
+        qaa_fp16.kv_mode = @backingInt(KvPagerMod.KvCacheMode.fp16);
+        const st_fp16 = try benchKernelList(device, q, sig, pool, sys_freq, iters_heavy, &.{.{
+            .kern = bk.qsa_attn_prefill_bm16_p1,
+            .grid = .{ gx, h_kv, 1 },
+            .block = .{ qsa_threads, 1, 1 },
+            .args_bytes = std.mem.asBytes(&qaa_fp16),
+        }});
+        try out.print("  {s:<28} M={d:4} grid=({d},{d},1) it={d:3} | avg={d:8.2} us  best={d:8.2} us | {d:6.2} TFLOP/s\n", .{
+            "qsa_prefill_bm16_p1_fp16", M, gx, h_kv, iters_heavy, st_fp16.avg_us, st_fp16.best_us, flops / (st_fp16.avg_us * 1.0e6),
+        });
+    }
+
+    // Wave 9A (2): Long-context L3 Split-KV dense QSA prefill (M=512, seq=65536 [64 MiB] & seq=262144 [256 MiB])
+    for ([_]u32{ 65536, 262144 }) |l3_seq| {
+        const l3_m: u32 = 512;
+        const l3_blocks: usize = l3_seq / blk_sz; // 16 KiB/block (h_kv=1 fp16)
+        const l3_blk_bytes = KvPagerMod.bytesPerBlock(.fp16, h_kv, D, blk_sz);
+        const l3_pool_bytes = l3_blocks * l3_blk_bytes;
+        const l3_splits: u32 = 4;
+        const l3_gx: u32 = (l3_m + tile_q - 1) / tile_q;
+        const iters_l3: u32 = @max(@as(u32, 1), @min(iters_heavy, if (l3_seq >= 262144) @as(u32, 3) else @as(u32, 6)));
+
+        const l3_saved = arena.mark();
+        defer arena.reset(l3_saved);
+
+        const l3_bt = try allocator.alloc(u32, l3_blocks);
+        defer allocator.free(l3_bt);
+        for (l3_bt, 0..) |*b, bi| b.* = @intCast(bi);
+        const l3_pool_d = try arena.alloc(l3_pool_bytes, 256);
+        try arena.zeroSlice(allocator, device, l3_pool_d);
+        const l3_bt_d = try arena.allocUpload(device, std.mem.sliceAsBytes(l3_bt), 128);
+        const ml_d = try arena.alloc(@as(usize, l3_m) * h_q * l3_splits * 2 * 4, 256);
+        const acc_d = try arena.alloc(@as(usize, l3_m) * h_q * l3_splits * D * 4, 256);
+
+        const qaa_dense1 = abi.Hix2Qwen4QsaAttnArgs{
+            .q_va = q_d.va,
+            .gate_va = gate_d.va,
+            .kv_pool_va = l3_pool_d.va,
+            .block_table_va = l3_bt_d.va,
+            .sel_blocks_va = sb_d.va,
+            .sel_counts_va = sc_d.va,
+            .out_va = out_d.va,
+            .m_tokens = l3_m,
+            .pos_start = l3_seq - l3_m,
+            .seq_len_total = l3_seq,
+            .num_q_heads = h_q,
+            .num_kv_heads = h_kv,
+            .head_dim = D,
+            .block_size = blk_sz,
+            .compress_ratio = comp_ratio,
+            .max_sel_blocks = max_sel,
+            .use_sparse = 0,
+            .attn_scale = @floatCast(1.0 / @sqrt(@as(f64, @floatFromInt(D)))),
+            .kv_mode = @backingInt(KvPagerMod.KvCacheMode.fp16),
+            .kv_res_va = 0,
+        };
+        const st_d1 = try benchKernelList(device, q, sig, pool, sys_freq, iters_l3, &.{.{
+            .kern = bk.qsa_attn_prefill_bm16_p1,
+            .grid = .{ l3_gx, h_kv, 1 },
+            .block = .{ qsa_threads, 1, 1 },
+            .args_bytes = std.mem.asBytes(&qaa_dense1),
+        }});
+
+        const qaa_split4 = abi.Hix2Qwen4QsaAttnSplitArgs{
+            .q_va = q_d.va,
+            .kv_pool_va = l3_pool_d.va,
+            .block_table_va = l3_bt_d.va,
+            .sel_blocks_va = sb_d.va,
+            .sel_counts_va = sc_d.va,
+            .partial_ml_va = ml_d.va,
+            .partial_acc_va = acc_d.va,
+            .m_tokens = l3_m,
+            .pos_start = l3_seq - l3_m,
+            .seq_len_total = l3_seq,
+            .num_q_heads = h_q,
+            .num_kv_heads = h_kv,
+            .head_dim = D,
+            .block_size = blk_sz,
+            .compress_ratio = comp_ratio,
+            .max_sel_blocks = max_sel,
+            .use_sparse = 0,
+            .num_splits = l3_splits,
+            .attn_scale = qaa_dense1.attn_scale,
+            .kv_mode = @backingInt(KvPagerMod.KvCacheMode.fp16),
+            .pad = 0,
+            .kv_res_va = 0,
+        };
+        const qaa_red = abi.Hix2Qwen4QsaAttnReduceArgs{
+            .partial_ml_va = ml_d.va,
+            .partial_acc_va = acc_d.va,
+            .gate_va = gate_d.va,
+            .out_va = out_d.va,
+            .m_tokens = l3_m,
+            .num_q_heads = h_q,
+            .head_dim = D,
+            .num_splits = l3_splits,
+        };
+        const st_d4 = try benchKernelList(device, q, sig, pool, sys_freq, iters_l3, &.{
+            .{
+                .kern = bk.qsa_attn_prefill_bm16_p1_split,
+                .grid = .{ l3_gx, h_kv, l3_splits },
+                .block = .{ qsa_threads, 1, 1 },
+                .args_bytes = std.mem.asBytes(&qaa_split4),
+            },
+            .{
+                .kern = bk.qsa_attn_reduce,
+                .grid = .{ l3_m, h_q, 1 },
+                .block = .{ 128, 1, 1 },
+                .args_bytes = std.mem.asBytes(&qaa_red),
+            },
+        });
+        const l3_flops = 4.0 * @as(f64, @floatFromInt(l3_m)) * @as(f64, @floatFromInt(l3_seq)) * @as(f64, @floatFromInt(h_q)) * @as(f64, @floatFromInt(D));
+        try out.print("  {s:<28} M={d:4} seq={d:<6} sp=1 it={d} | avg={d:8.2} us  best={d:8.2} us | {d:6.2} TFLOP/s\n", .{
+            "qsa_dense_l3_nsplit1_fp16", l3_m, l3_seq, iters_l3, st_d1.avg_us, st_d1.best_us, l3_flops / (st_d1.avg_us * 1.0e6),
+        });
+        try out.print("  {s:<28} M={d:4} seq={d:<6} sp={d} it={d} | avg={d:8.2} us (attn={d:.1} red={d:.1}) | {d:6.2} TFLOP/s\n", .{
+            "qsa_dense_l3_nsplit4_fp16", l3_m, l3_seq, l3_splits, iters_l3, st_d4.avg_us, st_d4.sub0_avg_us, st_d4.sub1_avg_us, l3_flops / (st_d4.avg_us * 1.0e6),
         });
     }
 

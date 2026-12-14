@@ -40,6 +40,7 @@ const qwen4_runner = @import("model/qwen4/runner.zig");
 const qwen4_e2e_test = @import("model/qwen4/e2e_test.zig");
 const qwen4_vision_test = @import("model/qwen4/vision_test.zig");
 const qwen4_tp_test = @import("model/qwen4/tp_test.zig");
+const qwen4_kernel_bench = @import("model/qwen4/kernel_bench.zig");
 const lfm3_test = @import("model/lfm3/test_ops.zig");
 const lfm3_golden = @import("model/lfm3/golden_test.zig");
 const lfm3_vision_test = @import("model/lfm3/vision_test.zig");
@@ -150,6 +151,8 @@ fn makeCommonServeOpts(
         .max_seq_len_opt = cli.max_seq_len_opt,
         .max_active_seqs = cli.max_active_seqs,
         .ram_budget_mb = cli.ram_budget_mb,
+        .kv_resident_tokens = cli.kv_resident_tokens,
+        .kv_host_tokens = cli.kv_host_tokens,
         .spill_dir = cli.spill_dir,
         .speculator_mode = cli.speculator_mode,
         .mtp_model_spec = cli.mtp_model_spec,
@@ -743,6 +746,9 @@ pub fn main(init: std.process.Init) !void {
     if (cli.run_bench_lfm3) {
         try lfm3_bench.runBench(allocator, io, device, q, &sig, hsaco_dir, mem_kind, pack_file_path orelse return error.InvalidArgs, @intCast(cli.prefill_len), cli.iters, cli.bench_profile, out);
     }
+    if (cli.run_bench_qwen4_kernels) {
+        try qwen4_kernel_bench.runBenchQwen4Kernels(allocator, io, device, q, &sig, hsaco_dir, topo, mem_kind, gpu_list, cli.iters, out);
+    }
     if (cli.run_test_vektor1) {
         try vektor1_test.runSelfTests(allocator, cli.cpu_isa_opt, cli.cpu_threads, out);
     }
@@ -849,6 +855,7 @@ test {
     _ = @import("model/qwen4/vision.zig");
     _ = @import("model/qwen4/megakernel.zig");
     _ = qwen4_tp_test;
+    _ = qwen4_kernel_bench;
     _ = model_pack;
     _ = pack_inkling2;
     _ = pack_inkling2_test;

@@ -13,6 +13,7 @@ const dense_gemm = @import("../dense_gemm.zig");
 const prefill_heuristics = @import("../prefill_heuristics.zig");
 const types = @import("types.zig");
 const weights = @import("weights.zig");
+const qsa_kvstream_mod = @import("qsa_kvstream.zig");
 const forward = @import("forward.zig");
 const megakernel = @import("megakernel.zig");
 const ngram = @import("ngram.zig");
@@ -212,6 +213,7 @@ pub const MtpRankRuntime = struct {
     cd_q: ?hal.QueueHandle = null,
     cd_sig: ?hal.Signal = null,
     kv_pager: KvPagerMod.KvPager,
+    qsa_kvstream: ?qsa_kvstream_mod.QsaKvStream = null,
     idx_k_ring: []arena_mod.VramSlice,
     idx_ring_save: []arena_mod.VramSlice,
     idx_k_comp: []arena_mod.VramSlice,
@@ -250,21 +252,48 @@ pub const MtpRankRuntime = struct {
         const max_chunk: usize = @max(max_verify_rows_cap, @as(usize, cfg.max_chunk));
         const max_seq: usize = @intCast(cfg.max_seq_len);
         const num_blks_per_seq: usize = (max_seq + RadixMod.BLOCK_SIZE - 1) / RadixMod.BLOCK_SIZE + 2;
-        const kv_blocks: usize = if (cfg.kv_blocks_per_layer > 0)
+        const use_qsa_stream = (cfg.kv_resident_tokens > 0);
+        const blk_bytes = KvPagerMod.bytesPerBlock(cfg.kv_mode, sh.h_kv_local, D, RadixMod.BLOCK_SIZE);
+        const stream_plan_opt: ?qsa_kvstream_mod.StreamPlan = if (use_qsa_stream) blk_sp: {
+            const total_host_qsa = weights.countLayerKinds(mc).qsa + 1;
+            const est_tp: u32 = if (sh.shard_qsa_kv)
+                @max(@as(u32, 1), @as(u32, @intCast(@as(usize, mc.num_key_value_heads) / @max(@as(usize, 1), sh.h_kv_local))))
+            else
+                1;
+            break :blk_sp qsa_kvstream_mod.planFromParams(
+                1,
+                total_host_qsa,
+                cfg.max_seq_len,
+                cfg.kv_resident_tokens,
+                cfg.kv_host_tokens,
+                max_slots,
+                mc.indexer_budget,
+                @intCast(i_comp),
+                RadixMod.BLOCK_SIZE,
+                blk_bytes,
+                est_tp,
+            );
+        } else null;
+        const kv_blocks: usize = if (use_qsa_stream)
+            (if (cfg.kv_blocks_per_layer > 0) cfg.kv_blocks_per_layer else stream_plan_opt.?.n_host_blocks)
+        else if (cfg.kv_blocks_per_layer > 0)
             @min(max_slots * num_blks_per_seq, cfg.kv_blocks_per_layer + 2 * max_slots)
         else
             max_slots * num_blks_per_seq;
         const qsa_specs = [_]KvPagerMod.KvLayerSpec{.{ .window = 0 }};
 
-        const kv_arena_bytes = KvPagerMod.KvPager.requiredArenaBytes(
-            cfg.kv_mode,
-            &qsa_specs,
-            max_slots,
-            kv_blocks,
-            max_seq,
-            sh.h_kv_local,
-            D,
-        );
+        const kv_arena_bytes = if (use_qsa_stream)
+            KvPagerMod.KvPager.requiredMetadataArenaBytes(&qsa_specs, max_slots, max_seq)
+        else
+            KvPagerMod.KvPager.requiredArenaBytes(
+                cfg.kv_mode,
+                &qsa_specs,
+                max_slots,
+                kv_blocks,
+                max_seq,
+                sh.h_kv_local,
+                D,
+            );
         const ring_sz = i_comp * i_d * 2;
         const comp_sz = (max_seq / i_comp + 2) * i_d * 2;
 
@@ -354,7 +383,7 @@ pub const MtpRankRuntime = struct {
             snap_pools[pi] = try arena.alloc(@max(fixed_snap_stride, 64), 256);
         }
 
-        var kv_pager = try KvPagerMod.KvPager.init(
+        var kv_pager = try KvPagerMod.KvPager.initEx(
             allocator,
             device,
             &arena,
@@ -365,8 +394,34 @@ pub const MtpRankRuntime = struct {
             max_seq,
             sh.h_kv_local,
             D,
+            !use_qsa_stream,
         );
         errdefer kv_pager.deinit();
+
+        var qsa_kvstream_opt: ?qsa_kvstream_mod.QsaKvStream = if (stream_plan_opt) |sp| blk_mqs: {
+            const max_sel_u: u32 = @max(@as(u32, 1), @as(u32, @intCast(mc.indexer_budget)) / @as(u32, @intCast(i_comp)));
+            var scfg = sp.toConfig(
+                dev_idx,
+                1,
+                RadixMod.BLOCK_SIZE,
+                @intCast(i_comp),
+                max_sel_u,
+                blk_bytes,
+                mem_kind,
+            );
+            scfg.n_host_blocks = kv_blocks;
+            scfg.stage_cap_blocks = @min(kv_blocks, sp.stage_cap_blocks);
+            scfg.n_ring_slots = qsa_kvstream_mod.computeEffectiveRingSlots(
+                cfg.kv_resident_tokens,
+                kv_blocks,
+                max_slots,
+                mc.indexer_budget,
+                @intCast(i_comp),
+                RadixMod.BLOCK_SIZE,
+            );
+            break :blk_mqs try qsa_kvstream_mod.QsaKvStream.init(allocator, device, null, scfg);
+        } else null;
+        errdefer if (qsa_kvstream_opt) |*mqs| mqs.deinit();
 
         const idx_k_ring = try allocator.alloc(arena_mod.VramSlice, max_slots);
         errdefer allocator.free(idx_k_ring);
@@ -435,6 +490,7 @@ pub const MtpRankRuntime = struct {
             .cd_q = cd_q,
             .cd_sig = cd_sig,
             .kv_pager = kv_pager,
+            .qsa_kvstream = qsa_kvstream_opt,
             .idx_k_ring = idx_k_ring,
             .idx_ring_save = idx_ring_save,
             .idx_k_comp = idx_k_comp,
@@ -466,6 +522,7 @@ pub const MtpRankRuntime = struct {
         allocator.free(self.idx_k_comp);
         allocator.free(self.idx_ring_save);
         allocator.free(self.idx_k_ring);
+        if (self.qsa_kvstream) |*mqs| mqs.deinit();
         self.kv_pager.deinit();
         self.arena.deinit(device);
     }
@@ -765,6 +822,9 @@ pub const MtpRuntime = struct {
     max_verify_rows_cap: usize = MAX_VERIFY_ROWS,
     active_bank_slot: ?usize = null,
     active_bank: u8 = 0,
+    prefill_async_sigs: [abi.HIX2_TP_MAX_WORLD]hal.Signal = undefined,
+    prefill_async_sigs_inited: bool = false,
+    prefill_async_inflight: bool = false,
 
     pub fn init(allocator: std.mem.Allocator, engine: anytype) !MtpRuntime {
         const w: usize = @intCast(engine.tp_world);
@@ -813,6 +873,27 @@ pub const MtpRuntime = struct {
         for (batch_work) |*bw| bw.* = .{};
         const prof_mtp = (std.c.getenv("HIX2_MTP_PROF") != null);
 
+        var prefill_async_sigs: [abi.HIX2_TP_MAX_WORLD]hal.Signal = undefined;
+        var prefill_async_sigs_inited = true;
+        var prefill_sigs_alloced: usize = 0;
+        errdefer if (prefill_sigs_alloced > 0) {
+            for (0..prefill_sigs_alloced) |sr| {
+                engine.device.freeSignal(@intCast(ranks[sr].dev_idx), prefill_async_sigs[sr]);
+            }
+        };
+        for (0..w) |r| {
+            prefill_async_sigs[r] = engine.device.allocSignal(@intCast(ranks[r].dev_idx)) catch {
+                prefill_async_sigs_inited = false;
+                break;
+            };
+            prefill_sigs_alloced += 1;
+        }
+        if (!prefill_async_sigs_inited) {
+            for (0..prefill_sigs_alloced) |sr| {
+                engine.device.freeSignal(@intCast(ranks[sr].dev_idx), prefill_async_sigs[sr]);
+            }
+        }
+
         return .{
             .allocator = allocator,
             .ranks = ranks,
@@ -822,10 +903,19 @@ pub const MtpRuntime = struct {
             .batch_spec_enabled = batch_spec_enabled,
             .max_draft_cap = max_draft_eff,
             .max_verify_rows_cap = ranks[0].max_verify_rows_cap,
+            .prefill_async_sigs = prefill_async_sigs,
+            .prefill_async_sigs_inited = prefill_async_sigs_inited,
         };
     }
 
     pub fn deinit(self: *MtpRuntime, device: hal.DeviceHAL) void {
+        if (self.prefill_async_sigs_inited) {
+            for (self.ranks, 0..) |rr, r| {
+                device.freeSignal(@intCast(rr.dev_idx), self.prefill_async_sigs[r]);
+            }
+            self.prefill_async_sigs_inited = false;
+        }
+        self.prefill_async_inflight = false;
         if (self.draft_logits_host.len > 0) self.allocator.free(self.draft_logits_host);
         if (self.target_logits_host.len > 0) self.allocator.free(self.target_logits_host);
         if (self.slot_d0_logits_host.len > 0) self.allocator.free(self.slot_d0_logits_host);
@@ -849,11 +939,23 @@ pub const MtpRuntime = struct {
         for (self.ranks) |*rr| {
             if (sl_idx < self.slots.len) {
                 rr.kv_pager.freeSequence(sl_idx);
+                if (rr.qsa_kvstream) |*mqs| mqs.onFreeSlot(sl_idx);
             }
         }
     }
 
+    pub fn drainAsyncPrefill(self: *MtpRuntime, engine: anytype) !void {
+        if (!self.prefill_async_inflight) return;
+        const w: usize = @intCast(engine.tp_world);
+        for (0..w) |r| {
+            const rk = engine.rankAt(r);
+            try engine.device.waitSignal(rk.q, &self.prefill_async_sigs[r], 10_000_000_000);
+        }
+        self.prefill_async_inflight = false;
+    }
+
     pub fn syncSlotBankToLive(self: *MtpRuntime, engine: anytype, sl_idx: usize) !void {
+        try self.drainAsyncPrefill(engine);
         if (self.active_bank_slot) |abs| {
             if (abs == sl_idx and self.active_bank != 0) {
                 engine.stopMegaWorker();
@@ -1007,6 +1109,7 @@ pub const MtpRuntime = struct {
     ) !void {
         if (items.len == 0) return;
         std.debug.assert(items.len <= self.slots.len and items.len <= engine.batch_tok_offs.len);
+        try self.drainAsyncPrefill(engine);
         engine.stopMegaWorker();
         engine.stopVerifyMegaWorker();
         const w: usize = @intCast(engine.tp_world);
@@ -1015,14 +1118,28 @@ pub const MtpRuntime = struct {
         var m_tot: u32 = 0;
         var n_sample: usize = 0;
         var any_stoch = false;
+        var pos_step_arr: [256]u32 = undefined;
+        var len_step_arr: [256]u32 = undefined;
+        var slot_step_arr: [256]usize = undefined;
+        var end_step_arr: [256]usize = undefined;
+        std.debug.assert(items.len <= pos_step_arr.len);
         for (items, 0..) |it, bi| {
             engine.batch_tok_offs[bi] = m_tot;
             m_tot += @intCast(it.tokens.len);
+            pos_step_arr[bi] = it.pos_start;
+            len_step_arr[bi] = @intCast(it.tokens.len);
+            slot_step_arr[bi] = it.sl_idx;
+            end_step_arr[bi] = it.pos_start + @as(u32, @intCast(it.tokens.len));
             if (it.do_sample) {
                 n_sample += 1;
                 if (it.sampling.temperature > 0.0) any_stoch = true;
             }
         }
+        const mtp_stage_active: bool = if (self.ranks[0].qsa_kvstream) |*mqs|
+            forward.computeQsaStageMode(mqs, pos_step_arr[0..items.len], len_step_arr[0..items.len])
+        else
+            false;
+        var mtp_stage_counts: [abi.HIX2_TP_MAX_WORLD]?qsa_kvstream_mod.QsaKvStream.StageCounts = @splat(null);
         std.debug.assert(m_tot > 0 and m_tot <= engine.cfg.max_chunk);
         std.debug.assert(out_tokens.len >= n_sample);
 
@@ -1058,6 +1175,20 @@ pub const MtpRuntime = struct {
                     try rr.kv_pager.ensureRangeAllLayers(it.sl_idx, it.pos_start, it.tokens.len);
                 }
                 try rr.kv_pager.syncTablesToDevice(engine.device, &rr.arena);
+            }
+            if (rr.qsa_kvstream) |*mqs| {
+                if (mtp_stage_active) {
+                    const sc = (if (items.len == 1)
+                        try mqs.tryBuildAndUploadInRingPrefill(&rr.kv_pager, slot_step_arr[0], pos_step_arr[0], end_step_arr[0])
+                    else
+                        null) orelse try mqs.buildAndUploadCompactedStage(&rr.kv_pager, slot_step_arr[0..items.len], pos_step_arr[0..items.len], end_step_arr[0..items.len]);
+                    mqs.ring_dirty = true;
+                    mtp_stage_counts[r] = sc;
+                } else if (mqs.ring_dirty) {
+                    if (!try mqs.seedRingMapsFromInRingPrefill(engine.device, &rr.kv_pager)) {
+                        try mqs.submitResetRingAllLayers(engine.device, rk.q, rk.k.qsa_kv_reset_ring, q_pipe);
+                    }
+                }
             }
             if (rr.tok_ids_host.host_ptr) |hp| {
                 const dst: [*]u32 = @ptrCast(@alignCast(hp));
@@ -1160,16 +1291,32 @@ pub const MtpRuntime = struct {
         if (need_sfence) {
             asm volatile ("sfence" ::: .{ .memory = true });
         }
+        if (mtp_stage_active) {
+            for (0..w) |r| {
+                const rk = engine.rankAt(r);
+                const rr = &self.ranks[r];
+                if (rr.qsa_kvstream) |*mqs| {
+                    if (mtp_stage_counts[r]) |sc| {
+                        if (sc.n_copy > 0) {
+                            try mqs.submitLayerStageCopy(engine.device, rk.k.qsa_kv_stage_copy, 0, sc.n_copy, &.{}, &mqs.stage_done_sigs[0]);
+                        }
+                    }
+                }
+            }
+        }
 
-        const can_use_graph = engine.cfg.enable_graphs and
+        const can_use_graph = engine.cfg.enable_graphs and !mtp_stage_active and
             (items.len == 1) and
             (m_tot <= MAX_VERIFY_ROWS) and
             (!any_stoch) and
             (out_logits_rows == null) and
             src_is_graphable and
             (n_sample <= 1);
+        const defer_mtp_sig = (n_sample == 0) and self.prefill_async_sigs_inited and
+            (engine.prof == null or !engine.prof.?.wantPhases());
         var graph_replayed = false;
         var active_capture = false;
+        var captured_this_call = false;
         var tp_entries: [abi.HIX2_TP_MAX_WORLD]*MtpGraphCache.Entry = undefined;
         var tp_capturing: [abi.HIX2_TP_MAX_WORLD]bool = @splat(false);
         errdefer if (active_capture) {
@@ -1211,8 +1358,24 @@ pub const MtpRuntime = struct {
             if (all_hit) {
                 for (0..w) |r| {
                     const rk = engine.rankAt(r);
+                    const rr = &self.ranks[r];
+                    if (rr.qsa_kvstream) |*mqs| {
+                        forward.writeQsaLayerResolveItems(
+                            mqs,
+                            &rr.kv_pager,
+                            0,
+                            rk.scratch,
+                            engine.batch_tok_offs[0..items.len],
+                            eff_budget,
+                            max_sel,
+                            slot_step_arr[0..items.len],
+                            pos_step_arr[0..items.len],
+                            len_step_arr[0..items.len],
+                        );
+                    }
                     tp_entries[r].graph.applyPatchesExWithLen(&.{it0.pos_start}, &.{m_tot}, &.{0.0}, 0, 0);
-                    try engine.device.replayGraph(rk.q, &tp_entries[r].graph, rk.sig);
+                    const done_sig: *hal.Signal = if (defer_mtp_sig) &self.prefill_async_sigs[r] else rk.sig;
+                    try engine.device.replayGraph(rk.q, &tp_entries[r].graph, done_sig);
                 }
                 graph_replayed = true;
             } else {
@@ -1226,6 +1389,7 @@ pub const MtpRuntime = struct {
                     tp_capturing[r] = true;
                 }
                 active_capture = true;
+                captured_this_call = true;
             }
         }
 
@@ -1306,7 +1470,34 @@ pub const MtpRuntime = struct {
                 const prefill_threads: u32 = if (engine.device.gfxTarget(@intCast(rk.dev_idx)) >= 110000) 128 else 256;
                 const cu_count: u32 = prefill_heuristics.cuCount(engine.device, @intCast(rk.dev_idx));
                 const max_blks_per_seq: u64 = rr.kv_pager.maxLogicalBlocksForLayer(0);
-                const qsa_kv_va = rr.kv_pager.kv_pool_slices[0].va;
+                const m_is_stream = (rr.qsa_kvstream != null);
+                const m_is_stage = m_is_stream and (mtp_stage_counts[r] != null);
+                const m_stage_n = if (mtp_stage_counts[r]) |sc| sc.n_active else 0;
+                const m_stage_copy = if (mtp_stage_counts[r]) |sc| sc.n_copy else 0;
+                const m_stage_in_ring = if (mtp_stage_counts[r]) |sc| sc.in_ring else false;
+                const qsa_kv_va: u64 = if (rr.qsa_kvstream) |*mqs|
+                    (if (m_is_stage and !m_stage_in_ring) mqs.stageVa() else mqs.ringLayerVa(0))
+                else
+                    rr.kv_pager.kv_pool_slices[0].va;
+                const qsa_kv_res_va: u64 = if (rr.qsa_kvstream) |*mqs|
+                    (if (m_is_stage) mqs.stageMapVa() else mqs.resVa(0))
+                else
+                    0;
+                const qsa_host_kv_va: u64 = if (rr.qsa_kvstream) |*mqs| mqs.hostLayerVa(0) else 0;
+                const qsa_stream_blocks: u32 = if (rr.qsa_kvstream) |*mqs| @intCast(mqs.cfg.n_host_blocks) else 0;
+                const qsa_stream_slots: u32 = if (rr.qsa_kvstream) |*mqs|
+                    (if (m_is_stage) m_stage_n else @intCast(mqs.cfg.n_ring_slots))
+                else
+                    0;
+                if (m_is_stage and m_stage_copy > 0) {
+                    const mqs = &(rr.qsa_kvstream.?);
+                    try engine.device.submitBarrierEx(
+                        rk.q,
+                        &.{ mqs.stage_done_sigs[0] },
+                        null,
+                        .{ .barrier = true, .acquire = .system, .release = .agent },
+                    );
+                }
 
                 for (items, 0..) |it, bi| {
                     const toff: u64 = engine.batch_tok_offs[bi];
@@ -1366,6 +1557,10 @@ pub const MtpRuntime = struct {
                         .mrope_pos_va = 0,
                         .mrope_len = 0,
                         .rope_delta = 0,
+                        .kv_host_pool_va = qsa_host_kv_va,
+                        .kv_res_va = qsa_kv_res_va,
+                        .kv_stream_blocks = qsa_stream_blocks,
+                        .kv_stream_slots = qsa_stream_slots,
                     };
                     try engine.device.submitKernelEx(rk.q, rk.k.qsa_prep, .{ len_i, h_q + h_kv, 1 }, .{ 128, 1, 1 }, 0, std.mem.asBytes(&qpa), null, q_par);
                     if (active_capture) try tp_entries[r].graph.recordPatch(@intCast(bi), @offsetOf(abi.Hix2Qwen4QsaPrepArgs, "pos_start"), .pos_u32);
@@ -1390,7 +1585,8 @@ pub const MtpRuntime = struct {
                         if (len_i > 4 and !active_capture and i_d == 128 and i_h <= 8) {
                             const n_vis_max: u32 = @min(seq_len_total / i_comp, (it.pos_start + len_i) / i_comp);
                             if (n_vis_max > max_sel) {
-                                try engine.device.submitKernelEx(rk.q, rk.k.qsa_idx_score_gemm, .{ (n_vis_max + 63) / 64, (len_i + 15) / 16, 1 }, .{ prefill_threads, 1, 1 }, 0, std.mem.asBytes(&tka), null, if (bi == 0) q_pipe else q_par);
+                                const idx_bm: u32 = if (engine.device.gfxTarget(@intCast(rk.dev_idx)) < 110000) 64 else 32;
+                                try engine.device.submitKernelEx(rk.q, rk.k.qsa_idx_score_gemm, .{ (n_vis_max + 63) / 64, (len_i + idx_bm - 1) / idx_bm, 1 }, .{ prefill_threads, 1, 1 }, 0, std.mem.asBytes(&tka), null, if (bi == 0) q_pipe else q_par);
                             }
                             try engine.device.submitKernelEx(rk.q, rk.k.qsa_idx_topk_select, .{ len_i, 1, 1 }, .{ 256, 1, 1 }, 0, std.mem.asBytes(&tka), null, if (n_vis_max > max_sel) q_pipe else q_par);
                         } else {
@@ -1403,10 +1599,29 @@ pub const MtpRuntime = struct {
                     }
                 }
 
+                if (m_is_stream and !m_is_stage) {
+                    const mqs = &(rr.qsa_kvstream.?);
+                    forward.writeQsaLayerResolveItems(
+                        mqs,
+                        &rr.kv_pager,
+                        0,
+                        rk.scratch,
+                        engine.batch_tok_offs[0..items.len],
+                        eff_budget,
+                        max_sel,
+                        slot_step_arr[0..items.len],
+                        pos_step_arr[0..items.len],
+                        len_step_arr[0..items.len],
+                    );
+                    try forward.submitQsaRingResolveAndCopy(engine.device, rk, mqs, 0, @intCast(items.len));
+                }
+
                 for (items, 0..) |it, bi| {
                     const toff: u64 = engine.batch_tok_offs[bi];
                     const len_i: u32 = @intCast(it.tokens.len);
                     const qsa_bt_va = rr.kv_pager.block_table_slices[0].va + @as(u64, it.sl_idx) * max_blks_per_seq * 4;
+                    const attn_bt_va: u64 = if (m_is_stage) rr.qsa_kvstream.?.stageBtVa(0, bi) else qsa_bt_va;
+                    const attn_res_va: u64 = if (m_is_stage) 0 else qsa_kv_res_va;
                     const seq_len_total: u32 = it.pos_start + len_i;
                     const use_sparse: u32 = if (seq_len_total > eff_budget) 1 else 0;
                     const span: u32 = if (use_sparse != 0) @min(seq_len_total, eff_budget) else seq_len_total;
@@ -1418,11 +1633,12 @@ pub const MtpRuntime = struct {
                             const tile_q: u32 = if (len_i >= 12) 8 else 4;
                             break :blk prefill_heuristics.computeAttnSplits(cu_count, len_i, tile_q, h_kv, span, 16, 4, @intCast(types.qsa_max_splits));
                         };
-                        try forward.submitQsaAttnPrefill(
+                        try forward.submitQsaAttnPrefillRes(
                             engine,
                             rk,
                             qsa_kv_va,
-                            qsa_bt_va,
+                            attn_res_va,
+                            attn_bt_va,
                             sel_blks_va,
                             sel_cnts_va,
                             toff,
@@ -1443,11 +1659,12 @@ pub const MtpRuntime = struct {
                         const can_split = (len_i <= engine.max_split_toks) and
                             ((len_i <= MAX_VERIFY_ROWS and span >= 128) or
                             (len_i > MAX_VERIFY_ROWS and prefill_heuristics.computeAttnSplits(cu_count, len_i, 1, h_kv, span, 16, 4, @intCast(types.qsa_max_splits)) > 1));
-                        _ = try forward.submitQsaAttnEx(
+                        _ = try forward.submitQsaAttnExRes(
                             engine,
                             rk,
                             qsa_kv_va,
-                            qsa_bt_va,
+                            attn_res_va,
+                            attn_bt_va,
                             sel_blks_va,
                             sel_cnts_va,
                             toff,
@@ -1480,7 +1697,7 @@ pub const MtpRuntime = struct {
                 const rr = &self.ranks[r];
                 const mw = &(rk.w.mtp.?);
                 const sh = rk.w.sh;
-                const inter_loc: u32 = sh.inter_local;
+                const inter_loc: u32 = sh.tp_inter_local;
                 const sh_inter_loc: u32 = sh.sh_inter_local;
 
                 const qsa_ca = abi.Hix2Qwen4HcCombineArgs{
@@ -1696,7 +1913,8 @@ pub const MtpRuntime = struct {
                         try forward.submitV5Dense(engine, rk, rk.scratch.final_h.va, rk.w.lm_head, rk.scratch.logits.va, @intCast(n_sample), rk.w.sh.vocab_local, true);
                     }
                 } else if (!active_capture) {
-                    try engine.device.submitBarrier(rk.q, &.{}, rk.sig);
+                    const done_sig: *hal.Signal = if (defer_mtp_sig) &self.prefill_async_sigs[r] else rk.sig;
+                    try engine.device.submitBarrier(rk.q, &.{}, done_sig);
                 }
             }
 
@@ -1926,6 +2144,10 @@ pub const MtpRuntime = struct {
         _ = inter_full;
 
         if (n_sample == 0) {
+            if (defer_mtp_sig and !captured_this_call) {
+                self.prefill_async_inflight = true;
+                return;
+            }
             for (0..w) |r| {
                 const rk = engine.rankAt(r);
                 try engine.device.waitSignal(rk.q, rk.sig, 10_000_000_000);
@@ -2128,6 +2350,7 @@ pub const MtpRuntime = struct {
         next_tokens: []const u32,
         is_last: bool,
     ) !void {
+        try self.drainAsyncPrefill(engine);
         const ms = &self.slots[sl.slot_idx];
         if (ms.last_req_id != sl.req_id) {
             ms.last_req_id = sl.req_id;
@@ -2189,6 +2412,7 @@ pub const MtpRuntime = struct {
         cands: []const types.StepCandidate,
     ) !void {
         if (cands.len == 0) return;
+        try self.drainAsyncPrefill(engine);
         const w: usize = @intCast(engine.tp_world);
         const mc = &engine.w.mc;
         const vocab_size: usize = @intCast(mc.vocab_size);
@@ -2392,6 +2616,7 @@ pub const MtpRuntime = struct {
         engine: anytype,
         sl: *types.Qwen4SeqSlot,
     ) !bool {
+        try self.drainAsyncPrefill(engine);
         const ms = &self.slots[sl.slot_idx];
         const k0_verify = self.force_k0_verify and engine.supportsVerifyMegakernelForSlot(sl, 1);
         if (!k0_verify and (ms.last_req_id != sl.req_id or ms.synced_pos < ms.pos_offset)) return false;
@@ -2754,6 +2979,7 @@ pub const MtpRuntime = struct {
 
             engine.stopMegaWorker();
             try engine.drainInflightPrefill();
+            try engine.ensureRingCleanBeforeMegakernel();
 
             var toks_buf: [abi.HIX2_QWEN4_VERIFY_MAX_M]u32 = @splat(0);
             @memcpy(toks_buf[0..ver_n], ver_in[0..ver_n]);
@@ -3110,6 +3336,7 @@ pub const MtpRuntime = struct {
         if (!self.batch_spec_enabled or self.force_k0_verify or cands.len < 2 or cands.len > self.batch_work.len or cands.len > MAX_BATCH_SPEC) {
             return false;
         }
+        try self.drainAsyncPrefill(engine);
         const B: usize = cands.len;
         const w: usize = @intCast(engine.tp_world);
         const mc = &engine.w.mc;
@@ -3373,6 +3600,7 @@ pub const MtpRuntime = struct {
         }
 
         engine.mtp_capture_sync = true;
+        errdefer engine.mtp_capture_sync = false;
         try forward.forwardBatchVerify(engine, engine.batch_items[0..B], .{
             .need_full_logits = any_stoch,
             .preds_vas = v_preds_vas,
@@ -3386,7 +3614,6 @@ pub const MtpRuntime = struct {
             .num_banks = 0,
             .snap_pool_vas = @splat(@splat(0)),
         });
-        engine.mtp_capture_sync = false;
 
         // 4. Verify each slot in the batch and collect acceptance + replay set.
         var all_preds: [32]u32 = @splat(0);
@@ -3510,6 +3737,7 @@ pub const MtpRuntime = struct {
             var dummy_out: [MAX_BATCH_SPEC]u32 = @splat(0);
             try engine.forwardBatch(engine.batch_items[0..rep_idx], dummy_out[0..rep_idx]);
         }
+        engine.mtp_capture_sync = false;
 
         for (work) |*bw| {
             bw.sl.history.items.len = bw.orig_hist_len;

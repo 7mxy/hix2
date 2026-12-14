@@ -45,3 +45,13 @@ __attribute__((amdgpu_waves_per_eu(8, 16)))
 void hix2_qwen4_verify_megakernel_v6_tp(Hix2Qwen4VerifyLaunchArgs launch_args) {
     qwen4_megakernel_body<true, true, true, false>(launch_args.state_va);
 }
+
+extern "C" __global__ __launch_bounds__(kMegaThreads)
+#if defined(__gfx1100__) || defined(__gfx1101__) || defined(__gfx1151__)
+__attribute__((amdgpu_waves_per_eu(8, 16)))
+#else
+__attribute__((amdgpu_waves_per_eu(8, 16)))
+#endif
+void hix2_qwen4_verify_megakernel_v6_tp_prof(Hix2Qwen4VerifyLaunchArgs launch_args) {
+    qwen4_megakernel_body<true, true, true, true>(launch_args.state_va);
+}

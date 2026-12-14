@@ -57,6 +57,20 @@ pub const KvPager = struct {
     sync_bytes_uploaded: u64 = 0,
     sync_calls: u64 = 0,
 
+    pub fn requiredMetadataArenaBytes(
+        layer_specs: []const KvLayerSpec,
+        num_seqs: usize,
+        max_seq_len: usize,
+    ) usize {
+        const max_full = (max_seq_len + BLOCK_SIZE - 1) / BLOCK_SIZE;
+        var total: usize = 0;
+        for (layer_specs) |spec| {
+            const max_l = if (spec.window > 0) (spec.window + BLOCK_SIZE - 1) / BLOCK_SIZE else max_full;
+            total += num_seqs * max_l * @sizeOf(u32) + 128;
+        }
+        return total;
+    }
+
     pub fn requiredArenaBytes(
         mode: KvCacheMode,
         layer_specs: []const KvLayerSpec,
@@ -68,12 +82,11 @@ pub const KvPager = struct {
     ) usize {
         const blk_bytes = bytesPerBlock(mode, num_kv_heads, head_dim, BLOCK_SIZE);
         const max_full = (max_seq_len + BLOCK_SIZE - 1) / BLOCK_SIZE;
-        var total: usize = 0;
+        var total: usize = requiredMetadataArenaBytes(layer_specs, num_seqs, max_seq_len);
         for (layer_specs) |spec| {
             const max_l = if (spec.window > 0) (spec.window + BLOCK_SIZE - 1) / BLOCK_SIZE else max_full;
             const n_phys = if (spec.window > 0) @min(blocks_per_layer, num_seqs * max_l) else blocks_per_layer;
             total += n_phys * blk_bytes + 256;
-            total += num_seqs * max_l * @sizeOf(u32) + 128;
         }
         return total;
     }
@@ -89,6 +102,22 @@ pub const KvPager = struct {
         max_seq_len: usize,
         num_kv_heads: usize,
         head_dim: usize,
+    ) !KvPager {
+        return initEx(allocator, device, arena, mode, layer_specs, num_seqs, blocks_per_layer, max_seq_len, num_kv_heads, head_dim, true);
+    }
+
+    pub fn initEx(
+        allocator: std.mem.Allocator,
+        device: ?hal.DeviceHAL,
+        arena: ?*ArenaMod.VramArena,
+        mode: KvCacheMode,
+        layer_specs: []const KvLayerSpec,
+        num_seqs: usize,
+        blocks_per_layer: usize,
+        max_seq_len: usize,
+        num_kv_heads: usize,
+        head_dim: usize,
+        alloc_vram_pools: bool,
     ) !KvPager {
         const n_layers = layer_specs.len;
         std.debug.assert(n_layers > 0);
@@ -166,7 +195,10 @@ pub const KvPager = struct {
             @memset(self.dirty_max[l], 0);
 
             if (arena) |ar| {
-                self.kv_pool_slices[l] = try ar.alloc(n_phys * blk_bytes, 128);
+                self.kv_pool_slices[l] = if (alloc_vram_pools)
+                    try ar.alloc(n_phys * blk_bytes, 128)
+                else
+                    ArenaMod.VramSlice{ .va = 0, .offset = 0, .size = 0 };
                 self.block_table_slices[l] = try ar.alloc(num_seqs * max_l * @sizeOf(u32), 64);
                 if (device) |dev| {
                     try ar.copyIn(dev, self.block_table_slices[l], std.mem.sliceAsBytes(self.host_tables[l]));

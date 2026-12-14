@@ -17,6 +17,7 @@ const pack_qwen4 = @import("pack.zig");
 const api = @import("../../server/openai_anthropic.zig");
 const ngram = @import("ngram.zig");
 const types = @import("types.zig");
+const qsa_kvstream_mod = @import("qsa_kvstream.zig");
 const vision_mod = @import("vision.zig");
 const cpu_pool = @import("../../cpu/pool.zig");
 
@@ -47,15 +48,32 @@ pub fn readPackVramInfo(
     const w: u32 = @max(@as(u32, 1), tp_world);
     const sh = try types.Qwen4ShardingPlan.init(&mc, w, 0);
     const vis_bytes = visionVramBytes(&mc, stream.getEntry("vis.patch_w") != null);
+    const hc_i8_bytes = computeHcI8Overhead(&mc, sh);
     return .{
         .mc = mc,
-        .full_weights_bytes = types.computeWeightVramBytesTpEx(stream.entries, mc.n_routed_experts, false, w, sh.shard_qsa_kv, false) + vis_bytes,
-        .offloaded_weights_bytes = types.computeWeightVramBytesTpEx(stream.entries, mc.n_routed_experts, true, w, sh.shard_qsa_kv, false) + vis_bytes,
+        .full_weights_bytes = types.computeWeightVramBytesTpEx(stream.entries, mc.n_routed_experts, false, w, sh.shard_qsa_kv, false) + vis_bytes + hc_i8_bytes,
+        .offloaded_weights_bytes = types.computeWeightVramBytesTpEx(stream.entries, mc.n_routed_experts, true, w, sh.shard_qsa_kv, false) + vis_bytes + hc_i8_bytes,
         .has_mtp = stream.getEntry("mtp.fc_embedding") != null,
     };
 }
 
-fn countLayerKinds(mc: *const model_config.ModelConfig) struct { ple: usize, gdn: usize, qsa: usize } {
+fn computeHcI8Overhead(mc: *const model_config.ModelConfig, sh: types.Qwen4ShardingPlan) usize {
+    const H_loc: usize = if (sh.hc_sharded) @intCast(sh.hc_h_local) else @intCast(mc.hidden_size);
+    const H: usize = @intCast(mc.hidden_size);
+    const HC: usize = @intCast(mc.hc_count);
+    const HCH: usize = HC * H;
+    const up_rows: usize = HC * H_loc;
+    const R_hc: usize = @intCast(mc.hc_lowrank);
+    const down_rows: usize = if (sh.hc_sharded) @intCast(sh.hc_r_local) else R_hc;
+    if (up_rows == 0 or down_rows == 0 or R_hc == 0 or HCH == 0) return 0;
+    const up_i8_b = std.mem.alignForward(usize, @max(up_rows * R_hc, 64), 128) + 256;
+    const up_sc_b = std.mem.alignForward(usize, @max(up_rows * 4, 64), 128) + 256;
+    const down_i8_b = std.mem.alignForward(usize, @max(down_rows * HCH, 64), 128) + 256;
+    const down_sc_b = std.mem.alignForward(usize, @max(down_rows * 4, 64), 128) + 256;
+    return 2 * @as(usize, @intCast(mc.num_hidden_layers)) * (up_i8_b + up_sc_b + down_i8_b + down_sc_b);
+}
+
+pub fn countLayerKinds(mc: *const model_config.ModelConfig) struct { ple: usize, gdn: usize, qsa: usize } {
     var ple: usize = 0;
     var gdn: usize = 0;
     var qsa: usize = 0;
@@ -131,6 +149,7 @@ pub fn estimateServingVramFromPackTp(
     const vis_bytes = visionVramBytes(&mc, stream.getEntry("vis.patch_w") != null);
     const w_bytes = types.computeWeightVramBytesTpEx(stream.entries, mc.n_routed_experts, offload_moe, w, sh.shard_qsa_kv, false) +
         vis_bytes +
+        computeHcI8Overhead(&mc, sh) +
         (if (offload_moe) @as(u64, moe_offload_vram_mb) * 1024 * 1024 else 0);
     return try estimateServingVramFromConfig(&mc, w_bytes, max_seq, max_chunk, kv_mode, w, false);
 }
@@ -767,22 +786,93 @@ pub const Qwen4Weights = struct {
         return try self.weights_arena.allocUpload(self.device, bytes[byte_off..][0..byte_len], 128);
     }
 
-    fn uploadHcDownShard(self: *Qwen4Weights, name: []const u8) !arena_mod.VramSlice {
-        if (!self.sh.hc_sharded) return self.uploadEntry(name);
+    fn uploadHcDownWithI8(
+        self: *Qwen4Weights,
+        name: []const u8,
+        want_i8: bool,
+    ) !struct { f16_slice: arena_mod.VramSlice, i8_slice: arena_mod.VramSlice, sc_slice: arena_mod.VramSlice } {
         const HCH: usize = @as(usize, @intCast(self.mc.hc_count)) * @as(usize, @intCast(self.mc.hidden_size));
+        const R_loc: usize = if (self.sh.hc_sharded) @intCast(self.sh.hc_r_local) else @intCast(self.mc.hc_lowrank);
         const row_bytes: usize = HCH * 2;
-        return self.uploadEntryByteRange(name, @as(usize, self.sh.hc_r_off) * row_bytes, @as(usize, self.sh.hc_r_local) * row_bytes);
+        const empty = arena_mod.VramSlice{ .va = 0, .offset = 0, .size = 0 };
+        const raw = try self.readPackEntry(name);
+        defer self.allocator.free(raw);
+        const byte_off: usize = if (self.sh.hc_sharded) @as(usize, self.sh.hc_r_off) * row_bytes else 0;
+        const byte_len: usize = R_loc * row_bytes;
+        if (byte_off + byte_len > raw.len) return error.ShapeMismatch;
+        const f16_bytes = raw[byte_off..][0..byte_len];
+        const f16_sl = try self.weights_arena.allocUpload(self.device, f16_bytes, 128);
+        if (!want_i8) return .{ .f16_slice = f16_sl, .i8_slice = empty, .sc_slice = empty };
+        const q = try quantizeF16RowsToI8(self.allocator, f16_bytes, R_loc, HCH);
+        defer self.allocator.free(q.i8_buf);
+        defer self.allocator.free(q.sc_buf);
+        const i8_sl = try self.weights_arena.allocUpload(self.device, q.i8_buf, 128);
+        const sc_sl = try self.weights_arena.allocUpload(self.device, std.mem.sliceAsBytes(q.sc_buf), 128);
+        return .{ .f16_slice = f16_sl, .i8_slice = i8_sl, .sc_slice = sc_sl };
     }
 
-    fn uploadHcUpShard(self: *Qwen4Weights, name: []const u8) !arena_mod.VramSlice {
-        if (!self.sh.hc_sharded) return self.uploadEntry(name);
-        const bytes = try self.readPackEntry(name);
-        defer self.allocator.free(bytes);
+    fn uploadHcDownShard(self: *Qwen4Weights, name: []const u8) !arena_mod.VramSlice {
+        return (try self.uploadHcDownWithI8(name, false)).f16_slice;
+    }
+
+    fn quantizeF16RowsToI8(
+        allocator: std.mem.Allocator,
+        f16_bytes: []const u8,
+        n_rows: usize,
+        k_cols: usize,
+    ) !struct { i8_buf: []u8, sc_buf: []f32 } {
+        const i8_buf = try allocator.alloc(u8, n_rows * k_cols);
+        errdefer allocator.free(i8_buf);
+        const sc_buf = try allocator.alloc(f32, n_rows);
+        errdefer allocator.free(sc_buf);
+        for (0..n_rows) |r| {
+            const src_off = r * k_cols * 2;
+            const dst_off = r * k_cols;
+            var amax: f32 = 0.0;
+            for (0..k_cols) |k| {
+                const bits = std.mem.readInt(u16, f16_bytes[src_off + k * 2 ..][0..2], .little);
+                const fv: f32 = @floatCast(@as(f16, @bitCast(bits)));
+                amax = @max(amax, @abs(fv));
+            }
+            const inv: f32 = if (amax > 0.0) 127.0 / amax else 0.0;
+            sc_buf[r] = amax * (1.0 / 127.0);
+            for (0..k_cols) |k| {
+                const bits = std.mem.readInt(u16, f16_bytes[src_off + k * 2 ..][0..2], .little);
+                const fv: f32 = @floatCast(@as(f16, @bitCast(bits)));
+                const qf = std.math.clamp(@round(fv * inv), -127.0, 127.0);
+                const qi: i8 = @intFromFloat(qf);
+                i8_buf[dst_off + k] = @bitCast(qi);
+            }
+        }
+        return .{ .i8_buf = i8_buf, .sc_buf = sc_buf };
+    }
+
+    fn uploadHcUpWithI8(
+        self: *Qwen4Weights,
+        name: []const u8,
+        want_i8: bool,
+    ) !struct { f16_slice: arena_mod.VramSlice, i8_slice: arena_mod.VramSlice, sc_slice: arena_mod.VramSlice } {
         const HC: usize = @intCast(self.mc.hc_count);
         const H: usize = @intCast(self.mc.hidden_size);
         const R_hc: usize = @intCast(self.mc.hc_lowrank);
+        const bytes = try self.readPackEntry(name);
+        defer self.allocator.free(bytes);
         if (bytes.len != HC * H * R_hc * 2) return error.ShapeMismatch;
-        const chunk_bytes: usize = @as(usize, self.sh.hc_h_local) * R_hc * 2;
+
+        const empty = arena_mod.VramSlice{ .va = 0, .offset = 0, .size = 0 };
+        if (!self.sh.hc_sharded) {
+            const f16_sl = try self.weights_arena.allocUpload(self.device, bytes, 128);
+            if (!want_i8) return .{ .f16_slice = f16_sl, .i8_slice = empty, .sc_slice = empty };
+            const q = try quantizeF16RowsToI8(self.allocator, bytes, HC * H, R_hc);
+            defer self.allocator.free(q.i8_buf);
+            defer self.allocator.free(q.sc_buf);
+            const i8_sl = try self.weights_arena.allocUpload(self.device, q.i8_buf, 128);
+            const sc_sl = try self.weights_arena.allocUpload(self.device, std.mem.sliceAsBytes(q.sc_buf), 128);
+            return .{ .f16_slice = f16_sl, .i8_slice = i8_sl, .sc_slice = sc_sl };
+        }
+
+        const H_loc: usize = @intCast(self.sh.hc_h_local);
+        const chunk_bytes: usize = H_loc * R_hc * 2;
         const src_chan_bytes: usize = H * R_hc * 2;
         const off_bytes: usize = @as(usize, self.sh.hc_h_off) * R_hc * 2;
         const dst = try self.allocator.alloc(u8, HC * chunk_bytes);
@@ -790,7 +880,18 @@ pub const Qwen4Weights = struct {
         for (0..HC) |c| {
             @memcpy(dst[c * chunk_bytes ..][0..chunk_bytes], bytes[c * src_chan_bytes + off_bytes ..][0..chunk_bytes]);
         }
-        return try self.weights_arena.allocUpload(self.device, dst, 128);
+        const f16_sl = try self.weights_arena.allocUpload(self.device, dst, 128);
+        if (!want_i8) return .{ .f16_slice = f16_sl, .i8_slice = empty, .sc_slice = empty };
+        const q = try quantizeF16RowsToI8(self.allocator, dst, HC * H_loc, R_hc);
+        defer self.allocator.free(q.i8_buf);
+        defer self.allocator.free(q.sc_buf);
+        const i8_sl = try self.weights_arena.allocUpload(self.device, q.i8_buf, 128);
+        const sc_sl = try self.weights_arena.allocUpload(self.device, std.mem.sliceAsBytes(q.sc_buf), 128);
+        return .{ .f16_slice = f16_sl, .i8_slice = i8_sl, .sc_slice = sc_sl };
+    }
+
+    fn uploadHcUpShard(self: *Qwen4Weights, name: []const u8) !arena_mod.VramSlice {
+        return (try self.uploadHcUpWithI8(name, false)).f16_slice;
     }
 
     fn uploadGdnConv1dShard(self: *Qwen4Weights, name: []const u8, kernel_size: u32) !arena_mod.VramSlice {
@@ -963,6 +1064,20 @@ pub const Qwen4Weights = struct {
         return self.uploadV5BlobBytes(sliced);
     }
 
+    fn uploadQuantBlobExpertShard(self: *Qwen4Weights, name: []const u8, ep_world: u32, ep_rank: u32) !types.V5WeightHandle {
+        if (ep_world <= 1) return self.uploadV5Blob(name);
+        const raw = try self.readPackEntry(name);
+        defer self.allocator.free(raw);
+        if (self.mc.quant_format.isHi2V6()) {
+            const sliced = try hi2_v6.sliceHi2V6BlobExpertShard(self.allocator, raw, ep_world, ep_rank);
+            defer self.allocator.free(sliced);
+            return self.uploadV5BlobBytes(sliced);
+        }
+        const sliced = try hi2_v5.sliceExpertShardedV5Blob(self.allocator, raw, ep_world, ep_rank);
+        defer self.allocator.free(sliced);
+        return self.uploadV5BlobBytes(sliced);
+    }
+
     fn uploadV5DescsOnly(self: *Qwen4Weights, name: []const u8, shard_kind: enum { none, w13, w2 }, shard_off: u32, shard_len: u32) !struct { handle: types.V5WeightHandle, blob_bytes: []align(64) u8 } {
         const raw = try self.readPackEntry(name);
         const blob_bytes: []align(64) u8 = if (self.tp_world == 1 or shard_kind == .none) raw else blk: {
@@ -1131,7 +1246,22 @@ pub const Qwen4Weights = struct {
         }
         const blob_ext: []const u8 = if (mc.quant_format.isHi2V6()) "hi2v6blob" else "hi2v5blob";
 
-        const sh = try types.Qwen4ShardingPlan.initWithOptions(&mc, tp_world, tp_rank, true);
+        const offload_moe = cfg.moeOffloadEnabled();
+        const force_hc_shard = if (std.c.getenv("HIX2_QWEN4_HC_SHARD")) |raw|
+            std.mem.eql(u8, std.mem.sliceTo(raw, 0), "1")
+        else
+            false;
+        const allow_moe_ep = (!offload_moe) and types.Qwen4ShardingPlan.resolveAllowMoeEp(&mc, tp_world);
+        const sh = try types.Qwen4ShardingPlan.initWithOptions(&mc, tp_world, tp_rank, .{
+            .allow_hc_shard = offload_moe or force_hc_shard,
+            .allow_moe_ep = allow_moe_ep,
+        });
+        if (tp_rank == 0 and tp_world > 1) {
+            std.log.info(
+                "qwen4 tp sharding: world={d} moe_ep={} ep_experts={d}/{d} inter_local={d} hc_sharded={}",
+                .{ tp_world, sh.moe_ep, sh.n_routed_experts_local, mc.n_routed_experts, sh.inter_local, sh.hc_sharded },
+            );
+        }
 
         var ple_total_bytes: u64 = 0;
         for (stream.entries) |ent| {
@@ -1148,8 +1278,8 @@ pub const Qwen4Weights = struct {
         const load_mtp = (cfg.speculator_mode == .auto or cfg.speculator_mode == .mtp) and
             (cfg.mtp_model_path != null or has_mtp_pack);
 
-        const offload_moe = cfg.moeOffloadEnabled();
         const vram_bytes = types.computeWeightVramBytesTpEx(stream.entries, mc.n_routed_experts, offload_moe, tp_world, sh.shard_qsa_kv, sh.hc_sharded) +
+            computeHcI8Overhead(&mc, sh) +
             (if (load_mtp) types.Qwen4MtpWeights.computeWeightVramBytes(&mc, tp_world) + 64 * 1024 else 0);
 
         var weights_arena = try arena_mod.VramArena.init(device, dev_idx, vram_bytes, mem_kind);
@@ -1338,16 +1468,28 @@ pub const Qwen4Weights = struct {
                 self.num_ple_layers += 1;
             }
 
+            const attn_hc_down = try self.uploadHcDownWithI8(try std.fmt.bufPrint(&nbuf, "L{d}.attn_hc.down", .{l}), true);
+            const attn_hc_up = try self.uploadHcUpWithI8(try std.fmt.bufPrint(&nbuf, "L{d}.attn_hc.up", .{l}), true);
             lw.attn_hc = .{
                 .norm = try self.uploadEntry(try std.fmt.bufPrint(&nbuf, "L{d}.attn_hc.norm", .{l})),
-                .down = try self.uploadHcDownShard(try std.fmt.bufPrint(&nbuf, "L{d}.attn_hc.down", .{l})),
-                .up = try self.uploadHcUpShard(try std.fmt.bufPrint(&nbuf, "L{d}.attn_hc.up", .{l})),
+                .down = attn_hc_down.f16_slice,
+                .down_i8 = attn_hc_down.i8_slice,
+                .down_sc = attn_hc_down.sc_slice,
+                .up = attn_hc_up.f16_slice,
+                .up_i8 = attn_hc_up.i8_slice,
+                .up_sc = attn_hc_up.sc_slice,
                 .inj = try self.uploadEntry(try std.fmt.bufPrint(&nbuf, "L{d}.attn_hc.inj", .{l})),
             };
+            const mlp_hc_down = try self.uploadHcDownWithI8(try std.fmt.bufPrint(&nbuf, "L{d}.mlp_hc.down", .{l}), true);
+            const mlp_hc_up = try self.uploadHcUpWithI8(try std.fmt.bufPrint(&nbuf, "L{d}.mlp_hc.up", .{l}), true);
             lw.mlp_hc = .{
                 .norm = try self.uploadEntry(try std.fmt.bufPrint(&nbuf, "L{d}.mlp_hc.norm", .{l})),
-                .down = try self.uploadHcDownShard(try std.fmt.bufPrint(&nbuf, "L{d}.mlp_hc.down", .{l})),
-                .up = try self.uploadHcUpShard(try std.fmt.bufPrint(&nbuf, "L{d}.mlp_hc.up", .{l})),
+                .down = mlp_hc_down.f16_slice,
+                .down_i8 = mlp_hc_down.i8_slice,
+                .down_sc = mlp_hc_down.sc_slice,
+                .up = mlp_hc_up.f16_slice,
+                .up_i8 = mlp_hc_up.i8_slice,
+                .up_sc = mlp_hc_up.sc_slice,
                 .inj = try self.uploadEntry(try std.fmt.bufPrint(&nbuf, "L{d}.mlp_hc.inj", .{l})),
             };
 
@@ -1418,22 +1560,36 @@ pub const Qwen4Weights = struct {
                 const r = try self.uploadV5DescsOnly(try std.fmt.bufPrint(&nbuf, "L{d}.moe.w13.{s}", .{ l, blob_ext }), .w13, moe_sh.off, moe_sh.len);
                 moe_w13_blobs.?[l] = r.blob_bytes;
                 break :blk r.handle;
-            } else try self.uploadV5BlobSplitHalfRowShard(
-                try std.fmt.bufPrint(&nbuf, "L{d}.moe.w13.{s}", .{ l, blob_ext }),
-                mc.intermediate_size,
-                moe_sh.off,
-                moe_sh.len,
-            );
+            } else if (sh.moe_ep)
+                try self.uploadQuantBlobExpertShard(
+                    try std.fmt.bufPrint(&nbuf, "L{d}.moe.w13.{s}", .{ l, blob_ext }),
+                    sh.moe_ep_world,
+                    sh.moe_ep_rank,
+                )
+            else
+                try self.uploadV5BlobSplitHalfRowShard(
+                    try std.fmt.bufPrint(&nbuf, "L{d}.moe.w13.{s}", .{ l, blob_ext }),
+                    mc.intermediate_size,
+                    moe_sh.off,
+                    moe_sh.len,
+                );
 
             const w2_res = if (offload_moe) blk: {
                 const r = try self.uploadV5DescsOnly(try std.fmt.bufPrint(&nbuf, "L{d}.moe.w2.{s}", .{ l, blob_ext }), .w2, moe_sh.off, moe_sh.len);
                 moe_w2_blobs.?[l] = r.blob_bytes;
                 break :blk r.handle;
-            } else try self.uploadV5BlobKShard(
-                try std.fmt.bufPrint(&nbuf, "L{d}.moe.w2.{s}", .{ l, blob_ext }),
-                moe_sh.off,
-                moe_sh.len,
-            );
+            } else if (sh.moe_ep)
+                try self.uploadQuantBlobExpertShard(
+                    try std.fmt.bufPrint(&nbuf, "L{d}.moe.w2.{s}", .{ l, blob_ext }),
+                    sh.moe_ep_world,
+                    sh.moe_ep_rank,
+                )
+            else
+                try self.uploadV5BlobKShard(
+                    try std.fmt.bufPrint(&nbuf, "L{d}.moe.w2.{s}", .{ l, blob_ext }),
+                    moe_sh.off,
+                    moe_sh.len,
+                );
 
             lw.moe = .{
                 .gate = try self.uploadEntry(try std.fmt.bufPrint(&nbuf, "L{d}.moe.gate", .{l})),
@@ -1521,8 +1677,8 @@ pub const Qwen4Weights = struct {
                 .sh_gate = try self.uploadMtpTensorRowSliceW8(ms_ptr, "mtp.layers.0.mlp.shared_expert.gate_proj.weight", "mtp.L0.moe.sh_gate", sh_inter_mtp, H, sh.moe_sh_off, sh.sh_inter_local),
                 .sh_up = try self.uploadMtpTensorRowSliceW8(ms_ptr, "mtp.layers.0.mlp.shared_expert.up_proj.weight", "mtp.L0.moe.sh_up", sh_inter_mtp, H, sh.moe_sh_off, sh.sh_inter_local),
                 .sh_down = try self.uploadMtpTensorColSliceW8(ms_ptr, "mtp.layers.0.mlp.shared_expert.down_proj.weight", "mtp.L0.moe.sh_down", H, sh_inter_mtp, sh.moe_sh_off, sh.sh_inter_local),
-                .experts_w13 = try self.uploadMtpExpertsW13W8(ms_ptr, n_exp_mtp, inter_mtp, H, sh.moe_w13_part_off, sh.inter_local),
-                .experts_w2 = try self.uploadMtpExpertsW2W8(ms_ptr, n_exp_mtp, H, inter_mtp, sh.moe_w2_k_lo, sh.inter_local),
+                .experts_w13 = try self.uploadMtpExpertsW13W8(ms_ptr, n_exp_mtp, inter_mtp, H, sh.tp_moe_off, sh.tp_inter_local),
+                .experts_w2 = try self.uploadMtpExpertsW2W8(ms_ptr, n_exp_mtp, H, inter_mtp, sh.tp_moe_off, sh.tp_inter_local),
                 .lm_head_q4 = try self.buildQ4ShadowLmHead(),
             };
         }
@@ -2457,6 +2613,7 @@ pub const Qwen4PeerRank = struct {
     state_arena: arena_mod.VramArena,
     scratch_arena: arena_mod.VramArena,
     kv_pager: ?KvPagerMod.KvPager = null,
+    qsa_kvstream: ?qsa_kvstream_mod.QsaKvStream = null,
     radix: ?RadixMod.RadixTree = null,
     kv_q_copy: ?hal.QueueHandle = null,
     owns_kv_q_copy: bool = false,
@@ -2481,6 +2638,7 @@ pub const Qwen4RankView = struct {
     state_arena: *arena_mod.VramArena,
     scratch_arena: *arena_mod.VramArena,
     kv_pager: *?KvPagerMod.KvPager,
+    qsa_kvstream: *?qsa_kvstream_mod.QsaKvStream,
     radix: *?RadixMod.RadixTree,
     kv_offload: *?KvOffloadMod.KvOffloadStore,
     vram_snap: *?VramQwen4PrefixSnapshot,
@@ -2494,6 +2652,7 @@ pub const RankResources = struct {
     state_arena: arena_mod.VramArena,
     scratch_arena: arena_mod.VramArena,
     kv_pager: ?KvPagerMod.KvPager,
+    qsa_kvstream: ?qsa_kvstream_mod.QsaKvStream,
     radix: ?RadixMod.RadixTree,
     kv_q_copy: ?hal.QueueHandle,
     owns_kv_q_copy: bool,
@@ -2520,6 +2679,7 @@ pub const RankResources = struct {
         }
         allocator.free(self.slots);
         if (self.kv_offload) |*kvo| kvo.deinit();
+        if (self.qsa_kvstream) |*qs| qs.deinit();
         if (self.owns_kv_q_copy) {
             if (self.kv_q_copy) |kc| device.destroyQueue(kc);
         }
@@ -2592,11 +2752,37 @@ pub fn initRankResources(
         weights.num_ple_layers * (std.mem.alignForward(usize, ple_st_sz, 256) + 256) +
         weights.num_gdn_layers * (std.mem.alignForward(usize, gdn_cst_sz, 256) + std.mem.alignForward(usize, gdn_rec_sz, 256) + 512) +
         weights.num_qsa_layers * (std.mem.alignForward(usize, qsa_ring_sz, 256) + std.mem.alignForward(usize, qsa_comp_sz, 256) + 512);
-    const kv_blocks: usize = if (cfg.kv_blocks_per_layer > 0) cfg.kv_blocks_per_layer else cfg.max_active_seqs * num_blocks;
+    const use_qsa_stream = (weights.num_qsa_layers > 0 and !use_qsa_ws and cfg.kv_resident_tokens > 0);
+    const blk_bytes = KvPagerMod.bytesPerBlock(cfg.kv_mode, h_kv, D, blk_sz);
+    const total_host_qsa = weights.num_qsa_layers + @as(usize, if (cfg.speculator_mode == .mtp or weights.mtp != null) 1 else 0);
+    const stream_plan_opt: ?qsa_kvstream_mod.StreamPlan = if (use_qsa_stream)
+        qsa_kvstream_mod.planFromParams(
+            weights.num_qsa_layers,
+            total_host_qsa,
+            cfg.max_seq_len,
+            cfg.kv_resident_tokens,
+            cfg.kv_host_tokens,
+            cfg.max_active_seqs,
+            mc.indexer_budget,
+            @intCast(i_comp),
+            blk_sz,
+            blk_bytes,
+            tp_world,
+        )
+    else
+        null;
+    const kv_blocks: usize = if (cfg.kv_blocks_per_layer > 0)
+        cfg.kv_blocks_per_layer
+    else if (stream_plan_opt) |sp|
+        sp.n_host_blocks
+    else
+        cfg.max_active_seqs * num_blocks;
     const qsa_specs = try allocator.alloc(KvPagerMod.KvLayerSpec, weights.num_qsa_layers);
     defer allocator.free(qsa_specs);
     @memset(qsa_specs, KvPagerMod.KvLayerSpec{ .window = 0 });
-    const kv_arena_bytes = if (weights.num_qsa_layers > 0 and !use_qsa_ws)
+    const kv_arena_bytes = if (weights.num_qsa_layers > 0 and use_qsa_stream)
+        KvPagerMod.KvPager.requiredMetadataArenaBytes(qsa_specs, cfg.max_active_seqs, max_seq)
+    else if (weights.num_qsa_layers > 0 and !use_qsa_ws)
         KvPagerMod.KvPager.requiredArenaBytes(cfg.kv_mode, qsa_specs, cfg.max_active_seqs, kv_blocks, max_seq, h_kv, D)
     else
         0;
@@ -2650,7 +2836,7 @@ pub fn initRankResources(
     }
 
     var kv_pager_opt: ?KvPagerMod.KvPager = if (weights.num_qsa_layers > 0 and !use_qsa_ws)
-        try KvPagerMod.KvPager.init(allocator, device, &state_arena, cfg.kv_mode, qsa_specs, cfg.max_active_seqs, kv_blocks, max_seq, h_kv, D)
+        try KvPagerMod.KvPager.initEx(allocator, device, &state_arena, cfg.kv_mode, qsa_specs, cfg.max_active_seqs, kv_blocks, max_seq, h_kv, D, !use_qsa_stream)
     else
         null;
     errdefer if (kv_pager_opt) |*kp| kp.deinit();
@@ -2669,7 +2855,7 @@ pub fn initRankResources(
         if (kv_q_copy) |kc| device.destroyQueue(kc);
     };
     var kv_offload_opt: ?KvOffloadMod.KvOffloadStore = null;
-    if (cfg.kvOffloadEnabled()) {
+    if (cfg.kvOffloadEnabled() and !use_qsa_stream) {
         if (kv_pager_opt) |*kp| {
             if (kv_q_copy == null) {
                 kv_q_copy = try device.createQueue(dev_idx, .normal);
@@ -2690,6 +2876,30 @@ pub fn initRankResources(
         }
     }
     errdefer if (kv_offload_opt) |*kvo| kvo.deinit();
+
+    var qsa_kvstream_opt: ?qsa_kvstream_mod.QsaKvStream = if (stream_plan_opt) |sp| blk: {
+        var stream_cfg = sp.toConfig(
+            dev_idx,
+            weights.num_qsa_layers,
+            blk_sz,
+            @intCast(i_comp),
+            @intCast(max_sel),
+            blk_bytes,
+            mem_kind,
+        );
+        stream_cfg.n_host_blocks = kv_blocks;
+        stream_cfg.stage_cap_blocks = @min(kv_blocks, sp.stage_cap_blocks);
+        stream_cfg.n_ring_slots = qsa_kvstream_mod.computeEffectiveRingSlots(
+            cfg.kv_resident_tokens,
+            kv_blocks,
+            @max(cfg.max_active_seqs, 1),
+            mc.indexer_budget,
+            @intCast(i_comp),
+            blk_sz,
+        );
+        break :blk try qsa_kvstream_mod.QsaKvStream.init(allocator, device, kv_q_copy, stream_cfg);
+    } else null;
+    errdefer if (qsa_kvstream_opt) |*qs| qs.deinit();
 
     const max_s: usize = @max(cfg.max_active_seqs, 1);
     const max_split_toks: usize = @max(@min(max_m, @max(max_s * 4, 32)), 4);
@@ -2735,8 +2945,8 @@ pub fn initRankResources(
         .s = try scratch_arena.alloc(max_m * HCH * 2, 256),
         .s_hat = try scratch_arena.alloc(max_m * HCH * 2, 256),
         .hc_u = try scratch_arena.alloc(max_m * R_hc * 2, 256),
-        .hc_u_shard = try scratch_arena.alloc(if (weights.sh.hc_sharded) max_m * @as(usize, weights.sh.hc_r_local) * 2 else 64, 256),
-        .hc_out_shard = try scratch_arena.alloc(if (weights.sh.hc_sharded) max_m * @as(usize, weights.sh.hc_h_local) * 2 else 64, 256),
+        .hc_u_shard = try scratch_arena.alloc(if (weights.sh.hc_sharded or weights.sh.hc_hybrid) max_m * @as(usize, weights.sh.hc_r_shard) * 2 else 64, 256),
+        .hc_out_shard = try scratch_arena.alloc(if (weights.sh.hc_sharded or weights.sh.hc_hybrid) max_m * @as(usize, weights.sh.hc_h_shard) * 2 else 64, 256),
         .hc_inj = try scratch_arena.alloc(max_m * HC * 2, 256),
         .blk_in = try scratch_arena.alloc(max_m * H * 2, 256),
         .sub_out = try scratch_arena.alloc(max_m * H * 2, 256),
@@ -2800,6 +3010,7 @@ pub fn initRankResources(
         .state_arena = state_arena,
         .scratch_arena = scratch_arena,
         .kv_pager = kv_pager_opt,
+        .qsa_kvstream = qsa_kvstream_opt,
         .radix = radix_opt,
         .kv_q_copy = kv_q_copy,
         .owns_kv_q_copy = owns_kv_q_copy,

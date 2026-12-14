@@ -20,6 +20,7 @@ pub const MemKind = enum {
     device_cached,
     device_uncached,
     host_pinned,
+    host_gpu_cached,
     host_vram_bar,
 };
 
@@ -57,6 +58,17 @@ pub const SignalTimestamps = struct {
 pub const PhaseSignalPatch = struct {
     pkt_idx: u32,
     signal: *Signal,
+};
+
+pub const KernelTraceEntry = struct {
+    symbol_ptr: u64,
+    sig: Signal,
+};
+
+pub const KernelTraceBuf = struct {
+    sigs: []Signal,
+    entries: []KernelTraceEntry,
+    len: usize = 0,
 };
 
 pub const GpuBuf = struct {
@@ -207,6 +219,8 @@ pub const DeviceHAL = struct {
         replayGraph: *const fn (ctx: *anyopaque, q: QueueHandle, graph: *const AqlGraph, signal: ?*Signal) Error!void,
         replayGraphPhases: ?*const fn (ctx: *anyopaque, q: QueueHandle, graph: *const AqlGraph, signal: ?*Signal, phase_patches: []const PhaseSignalPatch) Error!void = null,
         setQueueProfiling: ?*const fn (ctx: *anyopaque, q: QueueHandle, enable: bool) void = null,
+        setQueueKernelTrace: ?*const fn (ctx: *anyopaque, q: QueueHandle, trace: ?*KernelTraceBuf) void = null,
+        resolveKernelName: ?*const fn (ctx: *anyopaque, dev: u32, symbol_ptr: u64) []const u8 = null,
         getClockCounters: ?*const fn (ctx: *anyopaque, dev: u32) Error!ClockCounters = null,
         readSignalTs: ?*const fn (ctx: *anyopaque, sig: *const Signal) SignalTimestamps = null,
         openSmiEvents: ?*const fn (ctx: *anyopaque, dev: u32, mask: u64) Error!i32 = null,
@@ -427,6 +441,13 @@ pub const DeviceHAL = struct {
     }
     pub fn setQueueProfiling(self: DeviceHAL, q: QueueHandle, enable: bool) void {
         if (self.vtable.setQueueProfiling) |f| f(self.ctx, q, enable);
+    }
+    pub fn setQueueKernelTrace(self: DeviceHAL, q: QueueHandle, trace: ?*KernelTraceBuf) void {
+        if (self.vtable.setQueueKernelTrace) |f| f(self.ctx, q, trace);
+    }
+    pub fn resolveKernelName(self: DeviceHAL, dev: u32, symbol_ptr: u64) []const u8 {
+        if (self.vtable.resolveKernelName) |f| return f(self.ctx, dev, symbol_ptr);
+        return "";
     }
     pub fn getClockCounters(self: DeviceHAL, dev: u32) Error!ClockCounters {
         if (self.vtable.getClockCounters) |f| return f(self.ctx, dev);

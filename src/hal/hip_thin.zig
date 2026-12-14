@@ -291,7 +291,7 @@ pub const HipThin = struct {
         if (self.api.hipSetDevice(self.devs[dev]) != hipSuccess) return error.HipError;
         const sz = @max(bytes, 64);
         var ptr: ?*anyopaque = null;
-        if (kind == .host_pinned) {
+        if (kind == .host_pinned or kind == .host_gpu_cached) {
             if (self.api.hipHostMalloc(&ptr, sz, 0x40000002) != hipSuccess) return error.OutOfMemory;
         } else {
             if (self.api.hipMalloc(&ptr, sz) != hipSuccess) return error.OutOfMemory;
@@ -314,7 +314,7 @@ pub const HipThin = struct {
     fn freeMem(ctx: *anyopaque, buf: hal.GpuBuf) void {
         const self = fromCtx(ctx);
         const ptr: ?*anyopaque = @ptrFromInt(buf.va);
-        if (buf.kind == .host_pinned) {
+        if (buf.kind == .host_pinned or buf.kind == .host_gpu_cached) {
             _ = self.api.hipHostFree(ptr);
         } else {
             _ = self.api.hipFree(ptr);

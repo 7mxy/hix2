@@ -33,13 +33,18 @@ pub const Qwen4PeerRank = weights.Qwen4PeerRank;
 pub const VramQwen4PrefixSnapshot = weights.VramQwen4PrefixSnapshot;
 
 pub const Qwen4Engine = engine.Qwen4Engine;
+pub const qsa_kvstream = @import("qsa_kvstream.zig");
+
+comptime {
+    _ = qsa_kvstream;
+}
 
 test "Qwen4 QSA ABI struct sizes and int8_per32 KV sizing" {
-    try std.testing.expectEqual(@as(usize, 128), @sizeOf(abi.Hix2Qwen4QsaPrepArgs));
+    try std.testing.expectEqual(@as(usize, 152), @sizeOf(abi.Hix2Qwen4QsaPrepArgs));
     try std.testing.expectEqual(@as(usize, 96), @sizeOf(abi.Hix2Qwen4QsaIdxPrepArgs));
     try std.testing.expectEqual(@as(usize, 72), @sizeOf(abi.Hix2Qwen4QsaIdxTopkArgs));
-    try std.testing.expectEqual(@as(usize, 104), @sizeOf(abi.Hix2Qwen4QsaAttnArgs));
-    try std.testing.expectEqual(@as(usize, 112), @sizeOf(abi.Hix2Qwen4QsaAttnSplitArgs));
+    try std.testing.expectEqual(@as(usize, 112), @sizeOf(abi.Hix2Qwen4QsaAttnArgs));
+    try std.testing.expectEqual(@as(usize, 120), @sizeOf(abi.Hix2Qwen4QsaAttnSplitArgs));
     try std.testing.expectEqual(@as(usize, 48), @sizeOf(abi.Hix2Qwen4QsaAttnReduceArgs));
 
     const default_cfg = Qwen4EngineConfig{};

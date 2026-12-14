@@ -305,7 +305,7 @@ fn runSingleTokenGpuMissPlan(
         1,
         max_sel,
         span_t,
-        self.max_split_toks >= 1,
+        span_t >= 128 and self.max_split_toks >= 1,
         0,
         types.q_sys,
         null,
@@ -448,6 +448,10 @@ pub fn runQsaLayerWorkingSet(
                 .mrope_pos_va = if (it.sl.mrope_pos.len > 0) self.scratch.mrope_pos.va else 0,
                 .mrope_len = @intCast(it.sl.mrope_pos.len / 3),
                 .rope_delta = it.sl.rope_delta,
+                .kv_host_pool_va = 0,
+                .kv_res_va = 0,
+                .kv_stream_blocks = 0,
+                .kv_stream_slots = 0,
             };
             try self.device.submitKernelEx(self.q, self.k.qsa_prep, .{ sub_len, h_q + h_kv, 1 }, .{ 128, 1, 1 }, 0, std.mem.asBytes(&qpa), null, types.q_sys);
             try types.writeHostBuf(self.device, ws.d2h_descs, std.mem.sliceAsBytes(ws.host_d2h_descs[0..n_touched]));

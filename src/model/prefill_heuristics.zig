@@ -88,14 +88,10 @@ pub fn computeGdnConvChunkT(cu_count: u32, channels: u32, m_tokens: u32) u32 {
 }
 
 /// Selects chunkwise WY GDN prep+scan vs VGPR-resident `k_grp=8` serial recurrence.
-/// On Wave32 RDNA2/RDNA3 without FP32 matrix cores, `k_grp=8` VGPR-resident recurrence
-/// is ~3.2x-4.6x faster than WY (`14.97ms` vs `47.58ms`/`69.21ms` at M=576) with zero
-/// intermediate global scratch traffic and bit-exact parity with decode.
+/// With Wave 6 swizzled LDS + 4x8x8 parallel T-solve + FP16 shadow state, BT=32 WY
+/// runs ~2.04x faster than `gdn_recurrence` at M=4096 (`1.076ms` vs `2.193ms`) with <1e-4 parity.
 pub fn useGdnChunkWy(cu_count: u32, h_v: u32, m_tokens: u32) bool {
-    _ = cu_count;
-    _ = h_v;
-    _ = m_tokens;
-    return false;
+    return m_tokens >= 128 and chooseGdnChunkBt(cu_count, h_v, m_tokens) == 32;
 }
 
 /// Selects chunk tile `BT` (16 or 32) for chunkwise WY GDN prep/scan from CU count,
@@ -145,5 +141,9 @@ test "GDN chunkwise heuristics adapt cleanly across V620, XTX, and TP=2" {
     // TP=2 (h_v=16) on V620 -> stays at BT=16 up to M=256 (128 CTAs < 144)
     try std.testing.expectEqual(@as(u32, 16), chooseGdnChunkBt(72, 16, 256));
     try std.testing.expectEqual(@as(u32, 32), chooseGdnChunkBt(72, 16, 288));
-    try std.testing.expect(!useGdnChunkWy(72, 32, 576));
+    // FlashNext TP=4 (h_v=12) on V620 -> BT=32 at M=4096
+    try std.testing.expectEqual(@as(u32, 32), chooseGdnChunkBt(72, 12, 4096));
+    try std.testing.expect(!useGdnChunkWy(72, 32, 128));
+    try std.testing.expect(useGdnChunkWy(72, 32, 576));
+    try std.testing.expect(useGdnChunkWy(72, 12, 4096));
 }

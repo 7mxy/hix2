@@ -572,19 +572,19 @@ pub fn runTestQwen4Tp(
                 .mtp_model_path = fn_mtp_path,
             }, w_u32, topo, gpu_ids, null);
             defer eng_fn_vm.deinit();
-            if (eng_fn_vm.verify_mega_worker == null or eng_fn_vm.mtp == null) return error.VerificationFailed;
+            if ((!no_mega_env and eng_fn_vm.verify_mega_worker == null) or eng_fn_vm.mtp == null) return error.VerificationFailed;
             for (eng_fn_vm.mtp.?.slots) |*ms| {
                 ms.sched.max_draft = 5;
                 ms.sched.probe_k = 5;
                 ms.sched.ema_accept = 1.0;
             }
             const res = try collectTpPromptTokens(allocator, eng_fn_vm, &fn_prompt, fn_gen);
-            fn_vm_steps = eng_fn_vm.verify_mega_worker.?.steps_executed;
+            fn_vm_steps = if (eng_fn_vm.verify_mega_worker) |vmw| vmw.steps_executed else 0;
             fn_spec_steps = eng_fn_vm.total_spec_steps;
             break :blk_v res;
         };
         defer allocator.free(fn_vm_toks);
-        if (!std.mem.eql(u32, fn_eager_toks, fn_vm_toks) or fn_vm_steps == 0 or fn_spec_steps == 0) {
+        if (!std.mem.eql(u32, fn_eager_toks, fn_vm_toks) or (!no_mega_env and fn_vm_steps == 0) or fn_spec_steps == 0) {
             try out.print(
                 "[FAIL] qwen4_tp flash_next verify_mega parity (tp=4): vm_steps={d} spec_steps={d}\n  eager={any}\n  vm   ={any}\n",
                 .{ fn_vm_steps, fn_spec_steps, fn_eager_toks, fn_vm_toks },
@@ -596,6 +596,37 @@ pub fn runTestQwen4Tp(
             "[PASS] qwen4_tp flash_next (H=2560 R_hc=320 v6.1 tp=4 eager==decode_mega==verify_mega_m6 {d}/{d}, mega_steps={d}, vm_steps={d}, spec_steps={d})\n",
             .{ fn_gen, fn_gen, fn_mega_steps, fn_vm_steps, fn_spec_steps },
         );
+
+        // 4e. TP=4 Flash-Next + QSA RAM Offloading (kv_resident_tokens=32, MTP K=5 verify_megakernel)
+        var eng_fn_stream = try Qwen4Engine.initFromPackTp(allocator, io, device, q, sig, hsaco_dir, mem_kind, fn_pack_path, .{
+            .max_seq_len = 64,
+            .max_chunk = 16,
+            .max_active_seqs = 2,
+            .ple_storage = .ram,
+            .kv_resident_tokens = 32,
+            .kv_host_tokens = 128,
+            .enable_graphs = true,
+            .enable_megakernel = !no_mega_env,
+            .speculator_mode = .mtp,
+            .mtp_model_path = fn_mtp_path,
+        }, w_u32, topo, gpu_ids, null);
+        defer eng_fn_stream.deinit();
+        if (eng_fn_stream.qsa_kvstream == null or eng_fn_stream.mtp == null) return error.VerificationFailed;
+        for (eng_fn_stream.mtp.?.slots) |*ms| {
+            ms.sched.max_draft = 5;
+            ms.sched.probe_k = 5;
+            ms.sched.ema_accept = 1.0;
+        }
+        const fn_stream_toks = try collectTpPromptTokens(allocator, eng_fn_stream, &fn_prompt, fn_gen);
+        defer allocator.free(fn_stream_toks);
+        eng_fn_stream.syncQsaStreamStatsAndCheckOverflow();
+        if (!std.mem.eql(u32, fn_eager_toks, fn_stream_toks) or eng_fn_stream.qsa_kvstream.?.stats.overflow_events != 0) {
+            try out.print("[FAIL] qwen4_tp flash_next_kvstream parity (tp=4): ov={d}\n  eager={any}\n  stream={any}\n", .{
+                eng_fn_stream.qsa_kvstream.?.stats.overflow_events, fn_eager_toks, fn_stream_toks,
+            });
+            return error.VerificationFailed;
+        }
+        try out.print("[PASS] qwen4_tp flash_next_kvstream (tp=4 exact={d}/{d}, ov=0)\n", .{ fn_gen, fn_gen });
     }
 }
 
@@ -762,6 +793,36 @@ test "Qwen4ShardingPlan rotated 128-aligned shards and QSA KV pairing for Qwen3.
         // 48 layers * 5 blocks / 4 ranks = 60 blocks = 7680 dims per rank
         try std.testing.expectEqual(@as(u32, 7680), sum_inter[r]);
         try std.testing.expectEqual(@as(u32, 7680), sum_sh[r]);
+    }
+}
+
+test "Qwen4ShardingPlan EP=4 routed MoE sharding preserves MTP TP sharding" {
+    var mc = qwen4_cfg.defaultModelConfig();
+    mc.n_routed_experts = 512;
+    mc.intermediate_size = 640;
+    mc.shared_expert_intermediate_size = 640;
+    mc.quant_format = .hi2_v6_1;
+    mc.hi2_rot_in = 128;
+    mc.hi2_blk_k = 128;
+
+    for (0..4) |r| {
+        const rk: u32 = @intCast(r);
+        const sh = try Qwen4ShardingPlan.initWithOptions(&mc, 4, rk, .{ .allow_hc_shard = false, .allow_moe_ep = true });
+        try std.testing.expect(sh.moe_ep);
+        try std.testing.expectEqual(@as(u32, 4), sh.moe_ep_world);
+        try std.testing.expectEqual(rk, sh.moe_ep_rank);
+        try std.testing.expectEqual(@as(u32, 128), sh.n_routed_experts_local);
+        try std.testing.expectEqual(@as(u32, 640), sh.inter_local);
+        try std.testing.expectEqual(@as(u32, 640), sh.max_inter_local);
+        try std.testing.expectEqual(@as(u32, 0), sh.moe_w13_part_off);
+        try std.testing.expectEqual(@as(u32, 0), sh.moe_w2_k_lo);
+        try std.testing.expectEqual(@as(u32, 256), sh.max_sh_inter_local);
+        for (0..48) |l| {
+            const ms = sh.moeShardForLayer(&mc, l);
+            try std.testing.expectEqual(@as(u32, 0), ms.off);
+            try std.testing.expectEqual(@as(u32, 640), ms.len);
+        }
+        try std.testing.expect(sh.tp_inter_local == 128 or sh.tp_inter_local == 256);
     }
 }
 

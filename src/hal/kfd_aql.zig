@@ -472,7 +472,7 @@ fn discoverRdnaGpus(out: *[16]TopoGpu, arch_filter_gfx: ?u32) usize {
     return count;
 }
 
-const SIG_POOL_CAP: usize = 1024;
+const SIG_POOL_CAP: usize = 4096;
 
 const DeviceCtx = struct {
     dev_idx: u32,
@@ -509,6 +509,7 @@ const QueueCtx = struct {
     seen_host_gen: u64 = 0,
     kernarg_pos: usize = 0,
     capture_graph: ?*hal.AqlGraph = null,
+    kernel_trace: ?*hal.KernelTraceBuf = null,
 };
 
 const LoadedModule = struct {
@@ -580,6 +581,8 @@ pub const KfdAql = struct {
         .replayGraph = replayGraph,
         .replayGraphPhases = replayGraphPhases,
         .setQueueProfiling = setQueueProfiling,
+        .setQueueKernelTrace = setQueueKernelTrace,
+        .resolveKernelName = resolveKernelName,
         .getClockCounters = getClockCounters,
         .readSignalTs = readSignalTs,
         .openSmiEvents = openSmiEvents,
@@ -1089,17 +1092,17 @@ pub const KfdAql = struct {
         };
     }
 
-    fn allocGttBuf(self: *KfdAql, dev: u32, bytes: usize) hal.Error!hal.GpuBuf {
+    fn allocGttBuf(self: *KfdAql, dev: u32, bytes: usize, gpu_cached: bool) hal.Error!hal.GpuBuf {
         if (dev >= self.num_devs) return error.InvalidGpu;
         const aligned = (@max(bytes, 4096) + 0xfff) & ~@as(usize, 0xfff);
         const va = try reserveAlignedVa2M(self.devs[dev].ap, aligned);
-        const flags = KFD_IOC_ALLOC_MEM_FLAGS_GTT |
+        const flags: u32 = KFD_IOC_ALLOC_MEM_FLAGS_GTT |
             KFD_IOC_ALLOC_MEM_FLAGS_WRITABLE |
             KFD_IOC_ALLOC_MEM_FLAGS_EXECUTABLE |
             KFD_IOC_ALLOC_MEM_FLAGS_NO_SUBSTITUTE |
-            KFD_IOC_ALLOC_MEM_FLAGS_COHERENT |
-            KFD_IOC_ALLOC_MEM_FLAGS_UNCACHED;
-        return self.allocKfdGpuBuf(dev, va, aligned, flags, 0, true, true, .host_pinned, false);
+            (if (!gpu_cached) (KFD_IOC_ALLOC_MEM_FLAGS_COHERENT | KFD_IOC_ALLOC_MEM_FLAGS_UNCACHED) else 0);
+        const kind: hal.MemKind = if (gpu_cached) .host_gpu_cached else .host_pinned;
+        return self.allocKfdGpuBuf(dev, va, aligned, flags, 0, !gpu_cached, !gpu_cached, kind, false);
     }
 
     fn allocMemInternal(self: *KfdAql, dev: u32, bytes: usize, kind: hal.MemKind) hal.Error!hal.GpuBuf {
@@ -1107,8 +1110,8 @@ pub const KfdAql = struct {
         const d = self.devs[dev];
         const aligned = (@max(bytes, 4096) + 0xfff) & ~@as(usize, 0xfff);
 
-        if (kind == .host_pinned) {
-            return self.allocGttBuf(dev, bytes);
+        if (kind == .host_pinned or kind == .host_gpu_cached) {
+            return self.allocGttBuf(dev, bytes, kind == .host_gpu_cached);
         }
 
         // VRAM allocation (device_cached, device_uncached, or host_vram_bar)
@@ -1329,6 +1332,10 @@ pub const KfdAql = struct {
                 try kfdIoctl(self.kfd_fd, IOC_CREATE_QUEUE, &cq);
             } else return err;
         };
+        errdefer {
+            var dq = KfdDestroyQueueArgs{ .queue_id = cq.queue_id };
+            _ = linux.ioctl(self.kfd_fd, IOC_DESTROY_QUEUE, @intFromPtr(&dq));
+        }
 
         const db_page_off = cq.doorbell_offset & ~@as(u64, 0x1fff);
         const db_byte_off: usize = @intCast(cq.doorbell_offset & 0x1fff);
@@ -1342,6 +1349,7 @@ pub const KfdAql = struct {
         );
         if (linux.errno(db_rc) != .SUCCESS) return error.MmapFailed;
         const db_page: [*]align(4096) u8 = @ptrFromInt(db_rc);
+        errdefer _ = linux.munmap(db_page, 8192);
         const db_ptr: *volatile u64 = @ptrCast(@alignCast(db_page + db_byte_off));
 
         const q_idx = self.queues.items.len;
@@ -1498,7 +1506,7 @@ pub const KfdAql = struct {
         try waitRingSpaceN(q, total_pkts);
 
         const hgen = self.host_write_gen.load(.acquire);
-        const need_sys_acq = (q.seen_host_gen != hgen) or (graph.patches.items.len > 0);
+        const need_sys_acq = (q.seen_host_gen != hgen) or (graph.patches.items.len > 0) or (graph.bank_va_patches.items.len > 0);
         if (need_sys_acq) q.seen_host_gen = hgen;
 
         if (signal) |sig| {
@@ -1507,6 +1515,7 @@ pub const KfdAql = struct {
 
         const ring_pkts: [*]AqlDispatchPacket = @ptrCast(@alignCast(q.ring_buf.host_ptr.?));
         const base_idx = q.write_idx;
+        const kt_opt = q.kernel_trace;
         var patch_i: usize = 0;
         for (graph.packets.items, 0..) |raw_pkt, i| {
             const slot: usize = @intCast((base_idx + i) & (QUEUE_PACKETS - 1));
@@ -1514,26 +1523,55 @@ pub const KfdAql = struct {
             @memcpy(dst_bytes[2..64], raw_pkt[2..64]);
 
             var hdr: u16 = std.mem.readInt(u16, raw_pkt[0..2], .little);
+            const pkt_type: u8 = @truncate(hdr & 0xFF);
             if (i == 0 and need_sys_acq) {
                 hdr &= ~(@as(u16, 3) << HSA_PACKET_HEADER_SCACQUIRE_SHIFT);
                 hdr |= HSA_FENCE_SCOPE_SYSTEM << HSA_PACKET_HEADER_SCACQUIRE_SHIFT;
             }
             const is_end_sig_pkt = (i + 1 == n_pkts and signal != null and !need_trailing_barrier);
+            var patch_matched = false;
+            if (phase_patches.len > 0) {
+                while (patch_i < phase_patches.len and phase_patches[patch_i].pkt_idx < i) : (patch_i += 1) {}
+                if (patch_i < phase_patches.len and phase_patches[patch_i].pkt_idx == i) {
+                    patch_matched = true;
+                }
+            }
             if (is_end_sig_pkt) {
                 hdr &= ~(@as(u16, 3) << HSA_PACKET_HEADER_SCRELEASE_SHIFT);
                 hdr |= HSA_FENCE_SCOPE_SYSTEM << HSA_PACKET_HEADER_SCRELEASE_SHIFT;
                 ring_pkts[slot].completion_signal = signal.?.handle_va;
-            } else if (phase_patches.len > 0) {
-                while (patch_i < phase_patches.len and phase_patches[patch_i].pkt_idx < i) : (patch_i += 1) {}
-                if (patch_i < phase_patches.len and phase_patches[patch_i].pkt_idx == i) {
-                    const p_sig = phase_patches[patch_i].signal;
-                    if (p_sig.host_ptr) |hp| {
+                if (kt_opt) |kt| {
+                    if (pkt_type == HSA_PACKET_TYPE_KERNEL_DISPATCH and kt.len < kt.entries.len) {
+                        kt.entries[kt.len] = .{ .symbol_ptr = ring_pkts[slot].kernel_object, .sig = signal.?.* };
+                        kt.len += 1;
+                    }
+                }
+            } else if (patch_matched) {
+                const p_sig = phase_patches[patch_i].signal;
+                if (p_sig.host_ptr) |hp| {
+                    @atomicStore(i64, @as(*i64, @ptrCast(@volatileCast(hp))), 1, .release);
+                }
+                hdr &= ~(@as(u16, 3) << HSA_PACKET_HEADER_SCRELEASE_SHIFT);
+                hdr |= HSA_FENCE_SCOPE_AGENT << HSA_PACKET_HEADER_SCRELEASE_SHIFT;
+                ring_pkts[slot].completion_signal = p_sig.handle_va;
+                if (kt_opt) |kt| {
+                    if (pkt_type == HSA_PACKET_TYPE_KERNEL_DISPATCH and kt.len < kt.entries.len) {
+                        kt.entries[kt.len] = .{ .symbol_ptr = ring_pkts[slot].kernel_object, .sig = p_sig.* };
+                        kt.len += 1;
+                    }
+                }
+                patch_i += 1;
+            } else if (kt_opt) |kt| {
+                if (pkt_type == HSA_PACKET_TYPE_KERNEL_DISPATCH and kt.len < kt.sigs.len and kt.len < kt.entries.len) {
+                    const tsig = &kt.sigs[kt.len];
+                    if (tsig.host_ptr) |hp| {
                         @atomicStore(i64, @as(*i64, @ptrCast(@volatileCast(hp))), 1, .release);
                     }
                     hdr &= ~(@as(u16, 3) << HSA_PACKET_HEADER_SCRELEASE_SHIFT);
                     hdr |= HSA_FENCE_SCOPE_AGENT << HSA_PACKET_HEADER_SCRELEASE_SHIFT;
-                    ring_pkts[slot].completion_signal = p_sig.handle_va;
-                    patch_i += 1;
+                    ring_pkts[slot].completion_signal = tsig.handle_va;
+                    kt.entries[kt.len] = .{ .symbol_ptr = ring_pkts[slot].kernel_object, .sig = tsig.* };
+                    kt.len += 1;
                 }
             }
             @atomicStore(u16, &ring_pkts[slot].header, hdr, .release);
@@ -1684,6 +1722,24 @@ pub const KfdAql = struct {
         if (signal) |sig| {
             @atomicStore(i64, @as(*i64, @ptrCast(@volatileCast(sig.host_ptr.?))), 1, .release);
             pkt.completion_signal = sig.handle_va;
+            if (q.kernel_trace) |kt| {
+                if (kt.len < kt.entries.len) {
+                    kt.entries[kt.len] = .{ .symbol_ptr = k.symbol_ptr, .sig = sig.* };
+                    kt.len += 1;
+                }
+            }
+        } else if (q.kernel_trace) |kt| {
+            if (kt.len < kt.sigs.len and kt.len < kt.entries.len) {
+                const tsig = &kt.sigs[kt.len];
+                if (tsig.host_ptr) |hp| {
+                    @atomicStore(i64, @as(*i64, @ptrCast(@volatileCast(hp))), 1, .release);
+                }
+                pkt.completion_signal = tsig.handle_va;
+                kt.entries[kt.len] = .{ .symbol_ptr = k.symbol_ptr, .sig = tsig.* };
+                kt.len += 1;
+            } else {
+                pkt.completion_signal = 0;
+            }
         } else {
             pkt.completion_signal = 0;
         }
@@ -1695,7 +1751,7 @@ pub const KfdAql = struct {
         const header = buildDispatchHeader(opts, acq, rel);
         @atomicStore(u16, &pkt.header, header, .release);
 
-        if (opts.flush_doorbell or (signal != null and !opts.suppress_doorbell) or (q.write_idx - q.last_flushed_idx) >= 64) {
+        if (opts.flush_doorbell or (signal != null and !opts.suppress_doorbell) or (q.write_idx - q.last_flushed_idx) >= 16) {
             flushQueuePtr(q);
         }
     }
@@ -1755,7 +1811,7 @@ pub const KfdAql = struct {
         if (acq == .system) {
             q.seen_host_gen = self.host_write_gen.load(.acquire);
         }
-        if (opts.flush_doorbell or (signal != null and !opts.suppress_doorbell) or (q.write_idx - q.last_flushed_idx) >= 64) {
+        if (opts.flush_doorbell or (signal != null and !opts.suppress_doorbell) or (q.write_idx - q.last_flushed_idx) >= 16) {
             flushQueuePtr(q);
         }
     }
@@ -2174,6 +2230,26 @@ pub const KfdAql = struct {
         asm volatile ("mfence" ::: .{ .memory = true });
     }
 
+    fn setQueueKernelTrace(ctx: *anyopaque, q_handle: hal.QueueHandle, trace: ?*hal.KernelTraceBuf) void {
+        const self = fromCtx(ctx);
+        if (q_handle.idx >= self.queues.items.len) return;
+        const q = &(self.queues.items[q_handle.idx] orelse return);
+        q.kernel_trace = trace;
+    }
+
+    fn resolveKernelName(ctx: *anyopaque, dev: u32, symbol_ptr: u64) []const u8 {
+        const self = fromCtx(ctx);
+        for (self.modules.items) |m| {
+            if (m.dev_idx != dev) continue;
+            if (symbol_ptr < m.vram_buf.va or symbol_ptr >= m.vram_buf.va + m.vram_buf.size) continue;
+            const off = symbol_ptr - m.vram_buf.va;
+            for (m.parsed.kernels) |k| {
+                if (k.symbol_off == off) return k.name;
+            }
+        }
+        return "";
+    }
+
     fn getClockCounters(ctx: *anyopaque, dev: u32) hal.Error!hal.ClockCounters {
         const self = fromCtx(ctx);
         if (dev >= self.num_devs or self.kfd_fd < 0) return error.InvalidGpu;
@@ -2233,6 +2309,8 @@ test "shouldUseBlitForD2H routes large VRAM reads through GPU blit" {
     try std.testing.expect(!shouldUseBlitForD2H(.device_cached, false, 0));
     try std.testing.expect(!shouldUseBlitForD2H(.host_pinned, true, 4));
     try std.testing.expect(!shouldUseBlitForD2H(.host_pinned, true, 130_000_000));
+    try std.testing.expect(shouldUseBlitForD2H(.host_gpu_cached, false, 4));
+    try std.testing.expect(shouldUseBlitForD2H(.host_gpu_cached, false, 130_000_000));
     try std.testing.expect(shouldUseBlitForD2H(.device_cached, false, 4));
     try std.testing.expect(shouldUseBlitForD2H(.device_cached, false, D2H_BLIT_THRESHOLD));
     for ([_]hal.MemKind{ .device_cached, .device_uncached, .host_vram_bar }) |kind| {

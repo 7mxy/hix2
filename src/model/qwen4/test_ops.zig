@@ -8,6 +8,7 @@ const hi2_v5 = @import("../../loader/hi2_v5.zig");
 const model_config = @import("../../loader/model_config.zig");
 const qwen4_cfg = @import("config.zig");
 const ngram = @import("ngram.zig");
+const qsa_kvstream = @import("qsa_kvstream.zig");
 
 pub const Qwen4TestKernels = @import("runner.zig").Qwen4Kernels;
 
@@ -317,7 +318,7 @@ fn testHcSuite(
         .inv_hc = 0.25,
         .pad = 0,
     };
-    try device.submitKernel(q, k.hc_down_silu_inj, .{ (R_hc + HC + 1) / 2, (m_tokens + 3) / 4, 1 }, .{ 256, 1, 1 }, 0, std.mem.asBytes(&a_dsi1), null);
+    try device.submitKernel(q, k.hc_down_silu_inj, .{ (R_hc + HC + 1) / 2, (m_tokens + 5) / 6, 1 }, .{ 256, 1, 1 }, 0, std.mem.asBytes(&a_dsi1), null);
     const a_ugm1 = abi.Hix2Qwen4HcUpGateMixArgs{
         .s_hat_va = s_hat_d.va,
         .hc_u_va = u_d.va,
@@ -330,7 +331,7 @@ fn testHcSuite(
         .inv_hc = 0.25,
         .pad = 0,
     };
-    try device.submitKernel(q, k.hc_up_gate_mix, .{ (H + 3) / 4, (m_tokens + 3) / 4, 1 }, .{ 128, 1, 1 }, 0, std.mem.asBytes(&a_ugm1), null);
+    try device.submitKernel(q, k.hc_up_gate_mix, .{ (H + 3) / 4, (m_tokens + 5) / 6, 1 }, .{ 128, 1, 1 }, 0, std.mem.asBytes(&a_ugm1), null);
     try device.submitKernel(q, k.hc_combine, .{ m_tokens, HC, 1 }, .{ 256, 1, 1 }, 0, std.mem.asBytes(&a_cmb), null);
     try device.submitKernel(q, k.hc_norm, .{ m_tokens, HC, 1 }, .{ 256, 1, 1 }, 0, std.mem.asBytes(&a_n2), null);
     const a_dsi2 = abi.Hix2Qwen4HcDownSiluInjArgs{
@@ -346,7 +347,7 @@ fn testHcSuite(
         .inv_hc = 0.25,
         .pad = 0,
     };
-    try device.submitKernel(q, k.hc_down_silu_inj, .{ (R_hc + 1) / 2, (m_tokens + 3) / 4, 1 }, .{ 256, 1, 1 }, 0, std.mem.asBytes(&a_dsi2), null);
+    try device.submitKernel(q, k.hc_down_silu_inj, .{ (R_hc + 1) / 2, (m_tokens + 5) / 6, 1 }, .{ 256, 1, 1 }, 0, std.mem.asBytes(&a_dsi2), null);
     const a_ugm2 = abi.Hix2Qwen4HcUpGateMixArgs{
         .s_hat_va = s_hat_d.va,
         .hc_u_va = u_d.va,
@@ -359,7 +360,7 @@ fn testHcSuite(
         .inv_hc = 0.25,
         .pad = 0,
     };
-    try device.submitKernel(q, k.hc_up_gate_mix, .{ (H + 3) / 4, (m_tokens + 3) / 4, 1 }, .{ 128, 1, 1 }, 0, std.mem.asBytes(&a_ugm2), sig);
+    try device.submitKernel(q, k.hc_up_gate_mix, .{ (H + 3) / 4, (m_tokens + 5) / 6, 1 }, .{ 128, 1, 1 }, 0, std.mem.asBytes(&a_ugm2), sig);
     try device.waitSignal(q, sig, 5_000_000_000);
 
     try arena.copyOut(device, std.mem.sliceAsBytes(got_blk), blk_in_d);
@@ -967,6 +968,10 @@ fn testQsaSuite(
                 .mrope_pos_va = 0,
                 .mrope_len = 0,
                 .rope_delta = 0,
+                .kv_host_pool_va = 0,
+                .kv_res_va = 0,
+                .kv_stream_blocks = 0,
+                .kv_stream_slots = 0,
             };
             try device.submitKernel(q, k.qsa_prep, .{ sp.m, H_q + H_kv, 1 }, .{ 128, 1, 1 }, 0, std.mem.asBytes(&p_args), null);
 
@@ -1012,6 +1017,7 @@ fn testQsaSuite(
                 .use_sparse = 0,
                 .attn_scale = 1.0 / 16.0,
                 .kv_mode = abi.HIX2_KV_MODE_FP16,
+                .kv_res_va = 0,
             };
             const maybe_sig: ?*hal.Signal = if (si == splits.len - 1) sig else null;
             try device.submitKernel(q, k.qsa_attn, .{ sp.m, H_kv, 1 }, .{ 256, 1, 1 }, 0, std.mem.asBytes(&att_args), maybe_sig);
@@ -1122,6 +1128,46 @@ fn testQsaSuite(
             return error.VerificationFailed;
         }
         try out.print("[PASS] qwen4_qsa_dense (M=14+4+6, Hq=16, D=256, blk_tbl): attn_rel={e:.3} kc_rel={e:.3} iq_rel={e:.3}\n", .{ st_att.rel_l2, st_kc.rel_l2, st_iq.rel_l2 });
+
+        try arena.zeroSlice(allocator, device, attn_out_d);
+        const bm16_att_args = abi.Hix2Qwen4QsaAttnArgs{
+            .q_va = q_out_d.va,
+            .gate_va = gate_out_d.va,
+            .kv_pool_va = kv_pool_d.va,
+            .block_table_va = bt_d.va,
+            .sel_blocks_va = 0,
+            .sel_counts_va = 0,
+            .out_va = attn_out_d.va,
+            .m_tokens = M_tot,
+            .pos_start = 0,
+            .seq_len_total = M_tot,
+            .num_q_heads = H_q,
+            .num_kv_heads = H_kv,
+            .head_dim = D,
+            .block_size = BlkSz,
+            .compress_ratio = R_comp,
+            .max_sel_blocks = 512,
+            .use_sparse = 0,
+            .attn_scale = 1.0 / 16.0,
+            .kv_mode = abi.HIX2_KV_MODE_FP16,
+            .kv_res_va = 0,
+        };
+        const is_rdna3 = device.gfxTarget(0) >= 110000;
+        const gqa_bm16: u32 = H_q / H_kv;
+        const bm16_tile_q: u32 = if (is_rdna3) 16 else (if (gqa_bm16 <= 4) 8 else 32 / gqa_bm16);
+        const bm16_threads: u32 = if (is_rdna3) 512 else 256;
+        const bm16_gx: u32 = (@as(u32, @intCast(M_tot)) + bm16_tile_q - 1) / bm16_tile_q;
+        try device.submitKernel(q, k.qsa_attn_prefill_bm16_p1, .{ bm16_gx, H_kv, 1 }, .{ bm16_threads, 1, 1 }, 0, std.mem.asBytes(&bm16_att_args), sig);
+        try device.waitSignal(q, sig, 5_000_000_000);
+        try arena.copyOut(device, std.mem.sliceAsBytes(got_attn), attn_out_d);
+        const st_bm16 = compareF16VsF64(got_attn, attn_ref);
+        if (st_bm16.exceedsRel(1.5e-3)) {
+            try out.print("[FAIL] qwen4_qsa_dense_bm16_p1: attn_rel={e:.3} max_abs={e:.3}\n", .{ st_bm16.rel_l2, st_bm16.max_abs });
+            return error.VerificationFailed;
+        }
+        try out.print("[PASS] qwen4_qsa_dense_bm16_p1 (M={d}, Hq={d}, Hkv={d}, tile_q={d}, threads={d}): attn_rel={e:.3} max_abs={e:.3}\n", .{
+            M_tot, H_q, H_kv, bm16_tile_q, bm16_threads, st_bm16.rel_l2, st_bm16.max_abs,
+        });
     }
 
     // Part B: Sparse Indexer Top-K + Sparse Attention (seq_len=2560 > 2048, N_vis=640 -> top 512)
@@ -1216,6 +1262,7 @@ fn testQsaSuite(
             .use_sparse = 1,
             .attn_scale = 1.0 / 16.0,
             .kv_mode = abi.HIX2_KV_MODE_FP16,
+            .kv_res_va = 0,
         };
         try device.submitKernel(q, k.qsa_attn, .{ M_q, H_kv, 1 }, .{ 256, 1, 1 }, 0, std.mem.asBytes(&sa_args), sig);
         try device.waitSignal(q, sig, 10_000_000_000);
@@ -1393,6 +1440,7 @@ fn testQsaSuite(
             .attn_scale = 1.0 / 16.0,
             .kv_mode = abi.HIX2_KV_MODE_FP16,
             .pad = 0,
+            .kv_res_va = 0,
         };
         try device.submitKernel(q, k.qsa_attn_split, .{ M_q, H_kv, 8 }, .{ 256, 1, 1 }, 0, std.mem.asBytes(&split_sp), null);
         const red_sp = abi.Hix2Qwen4QsaAttnReduceArgs{
@@ -1437,6 +1485,7 @@ fn testQsaSuite(
             .attn_scale = 1.0 / 16.0,
             .kv_mode = abi.HIX2_KV_MODE_FP16,
             .pad = 0,
+            .kv_res_va = 0,
         };
         try device.submitKernel(q, k.qsa_attn_split, .{ 2, H_kv, 7 }, .{ 256, 1, 1 }, 0, std.mem.asBytes(&dense_split), null);
         const red_den = abi.Hix2Qwen4QsaAttnReduceArgs{
@@ -1471,6 +1520,7 @@ fn testQsaSuite(
             .use_sparse = 0,
             .attn_scale = 1.0 / 16.0,
             .kv_mode = abi.HIX2_KV_MODE_FP16,
+            .kv_res_va = 0,
         };
         try device.submitKernel(q, k.qsa_attn, .{ 2, H_kv, 1 }, .{ 256, 1, 1 }, 0, std.mem.asBytes(&ref_den_args), sig);
         try device.waitSignal(q, sig, 5_000_000_000);
@@ -1594,6 +1644,10 @@ fn testQsaSuite(
                 .mrope_pos_va = 0,
                 .mrope_len = 0,
                 .rope_delta = 0,
+                .kv_host_pool_va = 0,
+                .kv_res_va = 0,
+                .kv_stream_blocks = 0,
+                .kv_stream_slots = 0,
             };
             try device.submitKernel(q, k.qsa_prep, .{ ch.m, H_q + H_kv, 1 }, .{ 128, 1, 1 }, 0, std.mem.asBytes(&pa_f16), null);
 
@@ -1641,6 +1695,7 @@ fn testQsaSuite(
             .use_sparse = 0,
             .attn_scale = 1.0 / 16.0,
             .kv_mode = abi.HIX2_KV_MODE_FP16,
+            .kv_res_va = 0,
         };
         try device.submitKernel(q, k.qsa_attn, .{ M_pre, H_kv, 1 }, .{ 256, 1, 1 }, 0, std.mem.asBytes(&den_f16), null);
 
@@ -1672,6 +1727,7 @@ fn testQsaSuite(
             .use_sparse = 1,
             .attn_scale = 1.0 / 16.0,
             .kv_mode = abi.HIX2_KV_MODE_FP16,
+            .kv_res_va = 0,
         };
         try device.submitKernel(q, k.qsa_attn, .{ M_q, H_kv, 1 }, .{ 256, 1, 1 }, 0, std.mem.asBytes(&sp_f16), null);
 
@@ -1703,6 +1759,7 @@ fn testQsaSuite(
             .attn_scale = 1.0 / 16.0,
             .kv_mode = abi.HIX2_KV_MODE_INT8_PER32,
             .pad = 0,
+            .kv_res_va = 0,
         };
         try device.submitKernel(q, k.qsa_attn_split, .{ M_q, H_kv, 8 }, .{ 256, 1, 1 }, 0, std.mem.asBytes(&sp_split_i8), null);
         const red_i8 = abi.Hix2Qwen4QsaAttnReduceArgs{
@@ -2484,9 +2541,9 @@ fn testFourLayerE2E(
                 try submitDenseMatmul(device, q, null, k.dense_gemv, blk_in_d.va, qsa_qgw_d.va, qsa_qg_d.va, bch.m, H_q * 2 * D_qsa, H);
                 try submitDenseMatmul(device, q, null, k.dense_gemv, blk_in_d.va, qsa_kw_d.va, qsa_k_d.va, bch.m, H_kv * D_qsa, H);
                 try submitDenseMatmul(device, q, null, k.dense_gemv, blk_in_d.va, qsa_vw_d.va, qsa_v_d.va, bch.m, H_kv * D_qsa, H);
-                const qpa = abi.Hix2Qwen4QsaPrepArgs{ .q_gate_va = qsa_qg_d.va, .k_va = qsa_k_d.va, .v_va = qsa_v_d.va, .q_norm_w_va = qsa_qnw_d.va, .k_norm_w_va = qsa_knw_d.va, .q_out_va = qsa_q_d.va, .gate_out_va = qsa_g_d.va, .kv_pool_va = qsa_kv_d.va, .block_table_va = bt_d.va, .m_tokens = bch.m, .pos_start = bch.pos, .num_q_heads = H_q, .num_kv_heads = H_kv, .head_dim = D_qsa, .rotary_dim = 64, .block_size = 16, .rope_theta = 10_000_000.0, .eps = 1.0e-6, .kv_mode = abi.HIX2_KV_MODE_FP16, .mrope_pos_va = 0, .mrope_len = 0, .rope_delta = 0 };
+                const qpa = abi.Hix2Qwen4QsaPrepArgs{ .q_gate_va = qsa_qg_d.va, .k_va = qsa_k_d.va, .v_va = qsa_v_d.va, .q_norm_w_va = qsa_qnw_d.va, .k_norm_w_va = qsa_knw_d.va, .q_out_va = qsa_q_d.va, .gate_out_va = qsa_g_d.va, .kv_pool_va = qsa_kv_d.va, .block_table_va = bt_d.va, .m_tokens = bch.m, .pos_start = bch.pos, .num_q_heads = H_q, .num_kv_heads = H_kv, .head_dim = D_qsa, .rotary_dim = 64, .block_size = 16, .rope_theta = 10_000_000.0, .eps = 1.0e-6, .kv_mode = abi.HIX2_KV_MODE_FP16, .mrope_pos_va = 0, .mrope_len = 0, .rope_delta = 0, .kv_host_pool_va = 0, .kv_res_va = 0, .kv_stream_blocks = 0, .kv_stream_slots = 0 };
                 try device.submitKernel(q, k.qsa_prep, .{ bch.m, H_q + H_kv, 1 }, .{ 128, 1, 1 }, 0, std.mem.asBytes(&qpa), null);
-                const qaa = abi.Hix2Qwen4QsaAttnArgs{ .q_va = qsa_q_d.va, .gate_va = qsa_g_d.va, .kv_pool_va = qsa_kv_d.va, .block_table_va = bt_d.va, .sel_blocks_va = 0, .sel_counts_va = 0, .out_va = qsa_o_d.va, .m_tokens = bch.m, .pos_start = bch.pos, .seq_len_total = bch.pos + bch.m, .num_q_heads = H_q, .num_kv_heads = H_kv, .head_dim = D_qsa, .block_size = 16, .compress_ratio = 4, .max_sel_blocks = 512, .use_sparse = 0, .attn_scale = 1.0 / 16.0, .kv_mode = abi.HIX2_KV_MODE_FP16 };
+                const qaa = abi.Hix2Qwen4QsaAttnArgs{ .q_va = qsa_q_d.va, .gate_va = qsa_g_d.va, .kv_pool_va = qsa_kv_d.va, .block_table_va = bt_d.va, .sel_blocks_va = 0, .sel_counts_va = 0, .out_va = qsa_o_d.va, .m_tokens = bch.m, .pos_start = bch.pos, .seq_len_total = bch.pos + bch.m, .num_q_heads = H_q, .num_kv_heads = H_kv, .head_dim = D_qsa, .block_size = 16, .compress_ratio = 4, .max_sel_blocks = 512, .use_sparse = 0, .attn_scale = 1.0 / 16.0, .kv_mode = abi.HIX2_KV_MODE_FP16, .kv_res_va = 0 };
                 try device.submitKernel(q, k.qsa_attn, .{ bch.m, H_kv, 1 }, .{ 256, 1, 1 }, 0, std.mem.asBytes(&qaa), null);
                 try submitDenseMatmul(device, q, null, k.dense_gemv, qsa_o_d.va, qsa_ow_d.va, sub_o_d.va, bch.m, H, H_q * D_qsa);
             }
@@ -3413,6 +3470,7 @@ pub fn runTestQwen4(
     try testGdnConv2dAndChunkSuite(allocator, device, q, sig, &k, &arena, out);
     try testQsaSuite(allocator, device, q, sig, &k, &arena, out);
     try testQsaMissPlanSuite(allocator, device, q, sig, &k, &arena, out);
+    try testQsaKvStreamKernels(allocator, device, q, sig, &k, &arena, out);
     try testMoeAndEmbedSuite(allocator, device, q, sig, &k, &arena, out);
     try testSoftcapArgmaxMultiWgSuite(allocator, device, q, sig, &k, &arena, out);
     try testMtpKernelsSuite(allocator, device, q, sig, &k, &arena, out);
@@ -3599,4 +3657,364 @@ fn testMtpKernelsSuite(
     try out.print("[PASS] qwen4_mtp_kernels (norm8192={e:.2}, badd={e:.2}, moe_f16={e:.2})\n", .{
         norm_st.rel_l2, ba_st.rel_l2, moe_st.rel_l2,
     });
+}
+
+// ---------------------------------------------------------------------------
+// 11. QSA Host-Authoritative Streaming (`qwen4_qsa_kvstream.hsaco`) GPU Parity
+// ---------------------------------------------------------------------------
+fn testQsaKvStreamKernels(
+    allocator: std.mem.Allocator,
+    device: hal.DeviceHAL,
+    q: hal.QueueHandle,
+    sig: *hal.Signal,
+    k: *const Qwen4TestKernels,
+    arena: *arena_mod.VramArena,
+    out: anytype,
+) !void {
+    const saved = arena.mark();
+    defer arena.reset(saved);
+
+    // Part A: GPU hix2_qwen4_qsa_kv_resolve_meta vs pure-Zig resolveSerialRef (bit-exact across multi-step eviction + overflow rollback)
+    {
+        const n_blocks: usize = 64;
+        const n_slots: usize = 16;
+        const blk_sz: u32 = 16;
+        const r_comp: u32 = 4;
+        const max_sel: u32 = 64;
+        const max_items: usize = 4;
+
+        const bt_len: usize = 32;
+        const bt0 = try allocator.alloc(i32, bt_len);
+        defer allocator.free(bt0);
+        const bt1 = try allocator.alloc(i32, bt_len);
+        defer allocator.free(bt1);
+        for (0..bt_len) |i| {
+            bt0[i] = @intCast((i * 7 + 3) % n_blocks);
+            bt1[i] = @intCast((i * 11 + 5) % n_blocks);
+        }
+        const sel0 = try allocator.alloc(u32, 8 * max_sel);
+        defer allocator.free(sel0);
+        const cnt0 = [_]u32{ 5, 7, 4, 6, 8, 9, 3, 24 };
+        for (0..sel0.len) |i| sel0[i] = @intCast((i * 13 + 1) % 200);
+
+        const bt0_d = try arena.allocUpload(device, std.mem.sliceAsBytes(bt0), 256);
+        const bt1_d = try arena.allocUpload(device, std.mem.sliceAsBytes(bt1), 256);
+        const sel0_d = try arena.allocUpload(device, std.mem.sliceAsBytes(sel0), 256);
+        const cnt0_d = try arena.allocUpload(device, std.mem.sliceAsBytes(&cnt0), 256);
+
+        const items_d = try arena.alloc(max_items * @sizeOf(abi.Hix2Qwen4QsaKvResolveItem), 256);
+        const res_d = try arena.alloc(n_blocks * 4, 256);
+        const sb_d = try arena.alloc(n_slots * 4, 256);
+        const ss_d = try arena.alloc(n_slots * 2 * 4, 256);
+        const ctl_d = try arena.alloc(qsa_kvstream.CTL_LEN * 4, 256);
+        const mb_d = try arena.alloc(n_slots * 4, 256);
+        const ms_d = try arena.alloc(n_slots * 4, 256);
+
+        const rr_args = abi.Hix2Qwen4QsaKvResetRingArgs{
+            .res_va = res_d.va,
+            .slot_block_va = sb_d.va,
+            .slot_state_va = ss_d.va,
+            .ctl_va = ctl_d.va,
+            .n_blocks = n_blocks,
+            .n_slots = n_slots,
+        };
+        try device.submitKernel(q, k.qsa_kv_reset_ring, .{ 1, 1, 1 }, .{ 256, 1, 1 }, 0, std.mem.asBytes(&rr_args), sig);
+        try device.waitSignal(q, sig, 5_000_000_000);
+        try arena.zeroSlice(allocator, device, ctl_d); // ensure ctl[0] = 0
+
+        const ref_res = try allocator.alloc(i32, n_blocks);
+        defer allocator.free(ref_res);
+        @memset(ref_res, -1);
+        const ref_sb = try allocator.alloc(i32, n_slots);
+        defer allocator.free(ref_sb);
+        @memset(ref_sb, -1);
+        const ref_ss = try allocator.alloc(i32, n_slots * 2);
+        defer allocator.free(ref_ss);
+        @memset(ref_ss, 0);
+        var ref_ctl: [qsa_kvstream.CTL_LEN]i32 = @splat(0);
+        var ref_mb: [n_slots]i32 = @splat(0);
+        var ref_ms: [n_slots]i32 = @splat(0);
+
+        const got_res = try allocator.alloc(i32, n_blocks);
+        defer allocator.free(got_res);
+        const got_sb = try allocator.alloc(i32, n_slots);
+        defer allocator.free(got_sb);
+        const got_ss = try allocator.alloc(i32, n_slots * 2);
+        defer allocator.free(got_ss);
+        var got_ctl: [qsa_kvstream.CTL_LEN]i32 = @splat(0);
+        var got_mb: [n_slots]i32 = @splat(0);
+        var got_ms: [n_slots]i32 = @splat(0);
+
+        const StepSpec = struct { n: usize, items: [2]abi.Hix2Qwen4QsaKvResolveItem };
+        const steps = [_]StepSpec{
+            // Step 1: initial dense cold misses
+            .{ .n = 1, .items = .{ .{ .block_table_va = bt0_d.va, .sel_blocks_va = 0, .sel_counts_va = 0, .pos_start = 10, .m_tokens = 2, .use_sparse = 0, .pad = 0 }, std.mem.zeroes(abi.Hix2Qwen4QsaKvResolveItem) } },
+            // Step 2: mixed dense + sparse (hits + new misses)
+            .{ .n = 2, .items = .{ .{ .block_table_va = bt0_d.va, .sel_blocks_va = 0, .sel_counts_va = 0, .pos_start = 48, .m_tokens = 3, .use_sparse = 0, .pad = 0 }, .{ .block_table_va = bt1_d.va, .sel_blocks_va = sel0_d.va, .sel_counts_va = cnt0_d.va, .pos_start = 160, .m_tokens = 2, .use_sparse = 1, .pad = 0 } } },
+            // Step 3: CLOCK eviction pressure (> 16 unique blocks across steps)
+            .{ .n = 1, .items = .{ .{ .block_table_va = bt1_d.va, .sel_blocks_va = sel0_d.va, .sel_counts_va = cnt0_d.va, .pos_start = 240, .m_tokens = 4, .use_sparse = 1, .pad = 0 }, std.mem.zeroes(abi.Hix2Qwen4QsaKvResolveItem) } },
+            // Step 4: overflow (>16 unique misses in single step via cnt0[7]=24) -> rollback -2 to -1 & ctl[3]=1
+            .{ .n = 1, .items = .{ .{ .block_table_va = bt0_d.va, .sel_blocks_va = 0, .sel_counts_va = 0, .pos_start = 320, .m_tokens = 1, .use_sparse = 0, .pad = 0 }, std.mem.zeroes(abi.Hix2Qwen4QsaKvResolveItem) } },
+        };
+
+        var ref_bids = std.ArrayList(i32).empty;
+        defer ref_bids.deinit(allocator);
+        for (steps, 0..) |st, si| {
+            // Update step 4's last step to exceed 16 misses using a fresh full-table dense span
+            var cur_items = st.items;
+            if (si == 3) {
+                cur_items[0].pos_start = 300; // 0..300 -> 19 logical blocks
+            }
+            try arena.copyIn(device, items_d, std.mem.sliceAsBytes(cur_items[0..st.n]));
+            const res_args = abi.Hix2Qwen4QsaKvResolveArgs{
+                .items_va = items_d.va,
+                .res_va = res_d.va,
+                .slot_block_va = sb_d.va,
+                .slot_state_va = ss_d.va,
+                .ctl_va = ctl_d.va,
+                .miss_block_va = mb_d.va,
+                .miss_slot_va = ms_d.va,
+                .n_items = @intCast(st.n),
+                .n_blocks = n_blocks,
+                .n_slots = n_slots,
+                .compress_ratio = r_comp,
+                .block_size = blk_sz,
+                .max_sel_blocks = max_sel,
+            };
+            try device.submitKernel(q, k.qsa_kv_resolve_meta, .{ 1, 1, 1 }, .{ 1024, 1, 1 }, 0, std.mem.asBytes(&res_args), sig);
+            try device.waitSignal(q, sig, 5_000_000_000);
+
+            ref_bids.clearRetainingCapacity();
+            for (0..st.n) |ii| {
+                const it = cur_items[ii];
+                const bt = if (it.block_table_va == bt0_d.va) bt0 else bt1;
+                if (it.use_sparse == 0) {
+                    const end_tok = it.pos_start + it.m_tokens;
+                    const n_lb = (end_tok + blk_sz - 1) / blk_sz;
+                    for (0..n_lb) |lb| try ref_bids.append(allocator, bt[lb]);
+                } else {
+                    for (0..it.m_tokens) |t| {
+                        const row_cnt = @min(cnt0[t], max_sel);
+                        for (0..row_cnt) |c_i| {
+                            const cb = sel0[t * max_sel + c_i];
+                            const lb = (cb * r_comp) / blk_sz;
+                            if (c_i > 0) {
+                                const prev_cb = sel0[t * max_sel + c_i - 1];
+                                const prev_lb = (prev_cb * r_comp) / blk_sz;
+                                if (lb == prev_lb) continue;
+                            }
+                            if (lb < bt.len) try ref_bids.append(allocator, bt[lb]);
+                        }
+                        const seq_t = it.pos_start + @as(u32, @intCast(t)) + 1;
+                        const tail_start = (seq_t / r_comp) * r_comp;
+                        if (tail_start < seq_t) {
+                            const tlb0 = tail_start / blk_sz;
+                            const tlb1 = (seq_t - 1) / blk_sz;
+                            var lb = tlb0;
+                            while (lb <= tlb1) : (lb += 1) {
+                                if (lb < bt.len) try ref_bids.append(allocator, bt[lb]);
+                            }
+                        }
+                    }
+                }
+            }
+            try qsa_kvstream.resolveSerialRef(allocator, ref_bids.items, ref_res, ref_sb, ref_ss, &ref_ctl, &ref_mb, &ref_ms);
+
+            try arena.copyOut(device, std.mem.sliceAsBytes(got_res), res_d);
+            try arena.copyOut(device, std.mem.sliceAsBytes(got_sb), sb_d);
+            try arena.copyOut(device, std.mem.sliceAsBytes(got_ss), ss_d);
+            try arena.copyOut(device, std.mem.sliceAsBytes(&got_ctl), ctl_d);
+            try arena.copyOut(device, std.mem.sliceAsBytes(&got_mb), mb_d);
+            try arena.copyOut(device, std.mem.sliceAsBytes(&got_ms), ms_d);
+
+            if (!std.mem.eql(i32, ref_res, got_res) or
+                !std.mem.eql(i32, ref_sb, got_sb) or
+                !std.mem.eql(i32, ref_ss, got_ss) or
+                !std.mem.eql(i32, ref_ctl[0..9], got_ctl[0..9]))
+            {
+                try out.print(
+                    "[FAIL] qsa_kv_resolve_meta step={d}: ctl ref={any} got={any}\n",
+                    .{ si, ref_ctl[0..9], got_ctl[0..9] },
+                );
+                return error.VerificationFailed;
+            }
+            const mc_n: usize = @intCast(@max(got_ctl[2], 0));
+            if (!std.mem.eql(i32, ref_mb[0..mc_n], got_mb[0..mc_n]) or !std.mem.eql(i32, ref_ms[0..mc_n], got_ms[0..mc_n])) {
+                try out.print("[FAIL] qsa_kv_resolve_meta step={d} misses mismatch (cnt={d})\n", .{ si, mc_n });
+                return error.VerificationFailed;
+            }
+        }
+    }
+
+    // Part B: copy_misses + stage_copy + qsa_prep dual-write + qsa_attn indirection vs resident direct (0 diffs)
+    {
+        const H_q: usize = 8;
+        const H_kv: usize = 2;
+        const D: usize = 256;
+        const BlkSz: usize = 16;
+        const M: usize = 12;
+        const NumHostBlks: usize = 16;
+        const RingSlots: usize = 8;
+        const blk_bytes = KvPagerMod.bytesPerBlock(.int8_per32, H_kv, D, BlkSz);
+
+        const host_pool_d = try arena.alloc(NumHostBlks * blk_bytes, 256);
+        const direct_pool_d = try arena.alloc(NumHostBlks * blk_bytes, 256);
+        const ring_pool_d = try arena.alloc(RingSlots * blk_bytes, 256);
+        const stage_pool_d = try arena.alloc(RingSlots * blk_bytes, 256);
+        const res_d = try arena.alloc(NumHostBlks * 4, 256);
+        const sb_d = try arena.alloc(RingSlots * 4, 256);
+        const ss_d = try arena.alloc(RingSlots * 2 * 4, 256);
+        const ctl_d = try arena.alloc(qsa_kvstream.CTL_LEN * 4, 256);
+        const mb_d = try arena.alloc(RingSlots * 4, 256);
+        const ms_d = try arena.alloc(RingSlots * 4, 256);
+        const items_d = try arena.alloc(@sizeOf(abi.Hix2Qwen4QsaKvResolveItem), 256);
+
+        const reset_a = abi.Hix2Qwen4QsaKvResetRingArgs{
+            .res_va = res_d.va,
+            .slot_block_va = sb_d.va,
+            .slot_state_va = ss_d.va,
+            .ctl_va = ctl_d.va,
+            .n_blocks = NumHostBlks,
+            .n_slots = RingSlots,
+        };
+        try device.submitKernel(q, k.qsa_kv_reset_ring, .{ 1, 1, 1 }, .{ 256, 1, 1 }, 0, std.mem.asBytes(&reset_a), null);
+
+        const qg_h = try allocator.alloc(u16, M * H_q * 2 * D);
+        defer allocator.free(qg_h);
+        const k_h = try allocator.alloc(u16, M * H_kv * D);
+        defer allocator.free(k_h);
+        const v_h = try allocator.alloc(u16, M * H_kv * D);
+        defer allocator.free(v_h);
+        const qw_h = try allocator.alloc(u16, D);
+        defer allocator.free(qw_h);
+        const kw_h = try allocator.alloc(u16, D);
+        defer allocator.free(kw_h);
+        fillDetF16(qg_h, 0xA101, 0.02);
+        fillDetF16(k_h, 0xA102, 0.02);
+        fillDetF16(v_h, 0xA103, 0.02);
+        fillDetF16(qw_h, 0xA104, 0.05);
+        fillDetF16(kw_h, 0xA105, 0.05);
+
+        const qg_d = try arena.allocUpload(device, std.mem.sliceAsBytes(qg_h), 256);
+        const k_d = try arena.allocUpload(device, std.mem.sliceAsBytes(k_h), 256);
+        const v_d = try arena.allocUpload(device, std.mem.sliceAsBytes(v_h), 256);
+        const qw_d = try arena.allocUpload(device, std.mem.sliceAsBytes(qw_h), 256);
+        const kw_d = try arena.allocUpload(device, std.mem.sliceAsBytes(kw_h), 256);
+        const q_out_d = try arena.alloc(M * H_q * D * 2, 256);
+        const g_out_d = try arena.alloc(M * H_q * D * 2, 256);
+        const out_ref_d = try arena.alloc(M * H_q * D * 2, 256);
+        const out_ring_d = try arena.alloc(M * H_q * D * 2, 256);
+        const out_stage_d = try arena.alloc(M * H_q * D * 2, 256);
+
+        const bt = [_]u32{ 11, 5, 2, 9 };
+        const bt_d = try arena.allocUpload(device, std.mem.sliceAsBytes(&bt), 256);
+
+        // 1. Resident direct prep + attn -> reference output + expected KV block bytes
+        const pa_ref = abi.Hix2Qwen4QsaPrepArgs{
+            .q_gate_va = qg_d.va,
+            .k_va = k_d.va,
+            .v_va = v_d.va,
+            .q_norm_w_va = qw_d.va,
+            .k_norm_w_va = kw_d.va,
+            .q_out_va = q_out_d.va,
+            .gate_out_va = g_out_d.va,
+            .kv_pool_va = direct_pool_d.va,
+            .block_table_va = bt_d.va,
+            .m_tokens = M,
+            .pos_start = 0,
+            .num_q_heads = H_q,
+            .num_kv_heads = H_kv,
+            .head_dim = D,
+            .rotary_dim = 64,
+            .block_size = BlkSz,
+            .rope_theta = 10_000_000.0,
+            .eps = 1.0e-6,
+            .kv_mode = abi.HIX2_KV_MODE_INT8_PER32,
+            .mrope_pos_va = 0,
+            .mrope_len = 0,
+            .rope_delta = 0,
+            .kv_host_pool_va = 0,
+            .kv_res_va = 0,
+            .kv_stream_blocks = 0,
+            .kv_stream_slots = 0,
+        };
+        try device.submitKernel(q, k.qsa_prep, .{ M, H_q + H_kv, 1 }, .{ 128, 1, 1 }, 0, std.mem.asBytes(&pa_ref), null);
+
+        const att_ref = abi.Hix2Qwen4QsaAttnArgs{
+            .q_va = q_out_d.va,
+            .gate_va = g_out_d.va,
+            .kv_pool_va = direct_pool_d.va,
+            .block_table_va = bt_d.va,
+            .sel_blocks_va = 0,
+            .sel_counts_va = 0,
+            .out_va = out_ref_d.va,
+            .m_tokens = M,
+            .pos_start = 0,
+            .seq_len_total = M,
+            .num_q_heads = H_q,
+            .num_kv_heads = H_kv,
+            .head_dim = D,
+            .block_size = BlkSz,
+            .compress_ratio = 4,
+            .max_sel_blocks = 512,
+            .use_sparse = 0,
+            .attn_scale = 1.0 / 16.0,
+            .kv_mode = abi.HIX2_KV_MODE_INT8_PER32,
+            .kv_res_va = 0,
+        };
+        try device.submitKernel(q, k.qsa_attn, .{ M, H_kv, 1 }, .{ 256, 1, 1 }, 0, std.mem.asBytes(&att_ref), null);
+
+        // 2. Dual-write (when res[11] == -1) -> resolve_meta -> copy_misses -> ring qsa_attn
+        var pa_stream = pa_ref;
+        pa_stream.kv_pool_va = ring_pool_d.va;
+        pa_stream.kv_host_pool_va = host_pool_d.va;
+        pa_stream.kv_res_va = res_d.va;
+        pa_stream.kv_stream_blocks = NumHostBlks;
+        pa_stream.kv_stream_slots = RingSlots;
+        try device.submitKernel(q, k.qsa_prep, .{ M, H_q + H_kv, 1 }, .{ 128, 1, 1 }, 0, std.mem.asBytes(&pa_stream), null);
+
+        const r_item = abi.Hix2Qwen4QsaKvResolveItem{ .block_table_va = bt_d.va, .sel_blocks_va = 0, .sel_counts_va = 0, .pos_start = 0, .m_tokens = M, .use_sparse = 0, .pad = 0 };
+        try arena.copyIn(device, items_d, std.mem.asBytes(&r_item));
+        const r_args = abi.Hix2Qwen4QsaKvResolveArgs{ .items_va = items_d.va, .res_va = res_d.va, .slot_block_va = sb_d.va, .slot_state_va = ss_d.va, .ctl_va = ctl_d.va, .miss_block_va = mb_d.va, .miss_slot_va = ms_d.va, .n_items = 1, .n_blocks = NumHostBlks, .n_slots = RingSlots, .compress_ratio = 4, .block_size = BlkSz, .max_sel_blocks = 512 };
+        try device.submitKernel(q, k.qsa_kv_resolve_meta, .{ 1, 1, 1 }, .{ 1024, 1, 1 }, 0, std.mem.asBytes(&r_args), null);
+        const c_args = abi.Hix2Qwen4QsaKvCopyMissesArgs{ .ctl_va = ctl_d.va, .miss_block_va = mb_d.va, .miss_slot_va = ms_d.va, .host_mirror_va = host_pool_d.va, .vram_ring_va = ring_pool_d.va, .block_bytes = @intCast(blk_bytes), .n_blocks = NumHostBlks, .n_slots = RingSlots };
+        try device.submitKernel(q, k.qsa_kv_copy_misses, .{ 8, 1, 1 }, .{ 256, 1, 1 }, 0, std.mem.asBytes(&c_args), null);
+
+        var att_ring = att_ref;
+        att_ring.kv_pool_va = ring_pool_d.va;
+        att_ring.kv_res_va = res_d.va;
+        att_ring.out_va = out_ring_d.va;
+        try device.submitKernel(q, k.qsa_attn, .{ M, H_kv, 1 }, .{ 256, 1, 1 }, 0, std.mem.asBytes(&att_ring), null);
+
+        // 3. Stage copy + stage map qsa_attn -> exact bit-identical output
+        const active_d = try arena.allocUpload(device, std.mem.sliceAsBytes(&[_]u32{11}), 256);
+        var host_stage_map: [NumHostBlks]i32 = @splat(-1);
+        host_stage_map[11] = 0;
+        const smap_d = try arena.allocUpload(device, std.mem.sliceAsBytes(&host_stage_map), 256);
+        const stg_args = abi.Hix2Qwen4QsaKvStageCopyArgs{ .host_mirror_va = host_pool_d.va, .vram_stage_va = stage_pool_d.va, .active_blocks_va = active_d.va, .num_active = 1, .block_bytes = @intCast(blk_bytes) };
+        try device.submitKernel(q, k.qsa_kv_stage_copy, .{ 1, 1, 1 }, .{ 256, 1, 1 }, 0, std.mem.asBytes(&stg_args), null);
+
+        var att_stage = att_ref;
+        att_stage.kv_pool_va = stage_pool_d.va;
+        att_stage.kv_res_va = smap_d.va;
+        att_stage.out_va = out_stage_d.va;
+        try device.submitKernel(q, k.qsa_attn, .{ M, H_kv, 1 }, .{ 256, 1, 1 }, 0, std.mem.asBytes(&att_stage), sig);
+        try device.waitSignal(q, sig, 5_000_000_000);
+
+        const out_ref_u16 = try allocator.alloc(u16, M * H_q * D);
+        defer allocator.free(out_ref_u16);
+        const out_ring_u16 = try allocator.alloc(u16, M * H_q * D);
+        defer allocator.free(out_ring_u16);
+        const out_stage_u16 = try allocator.alloc(u16, M * H_q * D);
+        defer allocator.free(out_stage_u16);
+        try arena.copyOut(device, std.mem.sliceAsBytes(out_ref_u16), out_ref_d);
+        try arena.copyOut(device, std.mem.sliceAsBytes(out_ring_u16), out_ring_d);
+        try arena.copyOut(device, std.mem.sliceAsBytes(out_stage_u16), out_stage_d);
+        if (!std.mem.eql(u16, out_ref_u16, out_ring_u16) or !std.mem.eql(u16, out_ref_u16, out_stage_u16)) {
+            try out.print("[FAIL] qsa_kvstream_dual_write_attn mismatch vs resident direct\n", .{});
+            return error.VerificationFailed;
+        }
+    }
+
+    try out.print("[PASS] qwen4_qsa_kvstream (resolve_meta==resolveSerialRef, copy_misses, stage_copy, reset_ring, dual_write+attn 0-diff)\n", .{});
 }

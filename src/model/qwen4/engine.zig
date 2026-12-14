@@ -1,5 +1,6 @@
 const std = @import("std");
 const abi = @import("abi");
+const util = @import("util").common;
 const hal = @import("../../hal/hal.zig");
 const arena_mod = @import("../../mem/arena.zig");
 const KvPagerMod = @import("../../mem/kv_pager.zig");
@@ -29,6 +30,8 @@ const vision_mod = @import("vision.zig");
 
 pub const Qwen4Engine = struct {
     allocator: std.mem.Allocator,
+    locked_alloc: util.LockedAllocator,
+    mapped_pack: ?[]align(4096) const u8 = null,
     device: hal.DeviceHAL,
     q: hal.QueueHandle,
     sig: *hal.Signal,
@@ -419,28 +422,188 @@ pub const Qwen4Engine = struct {
             } else |_| {}
         }
 
+        const t_tp_load0 = util.nowNs();
         const eng = try allocator.create(Qwen4Engine);
         errdefer allocator.destroy(eng);
+        eng.locked_alloc = .{ .child = allocator };
+        const ts_alloc = eng.locked_alloc.allocator();
+
+        var shared_mmap: ?[]align(4096) const u8 = null;
+        if (tp_world > 1) {
+            var probe = try hix2pack.Hix2PackStream.open(allocator, pack_path, false, false);
+            defer probe.deinit();
+            if (weights.shouldUsePackMmap(&probe)) {
+                shared_mmap = probe.mmapReadOnly() catch null;
+            }
+        }
+        errdefer if (shared_mmap) |mp| hix2pack.Hix2PackStream.munmapReadOnly(mp);
 
         const kernels = try types.loadQwen4KernelsForDev(allocator, io, device, hsaco_dir, 0);
         const drain_sig = try device.allocSignal(0);
         errdefer device.freeSignal(0, drain_sig);
-        const moe_dp_r0: ?[]u8 = if (tp_world > 1 and cfg.moe_offload_disk_path != null)
-            try std.fmt.allocPrint(allocator, "{s}.r0", .{cfg.moe_offload_disk_path.?})
-        else
-            null;
-        defer if (moe_dp_r0) |p| allocator.free(p);
-        const kv_dp_r0: ?[]u8 = if (tp_world > 1 and cfg.kv_offload_disk_path != null)
-            try std.fmt.allocPrint(allocator, "{s}.r0", .{cfg.kv_offload_disk_path.?})
-        else
-            null;
-        defer if (kv_dp_r0) |p| allocator.free(p);
-        var cfg_r0 = eff_cfg;
-        if (moe_dp_r0) |p| cfg_r0.moe_offload_disk_path = p;
-        if (kv_dp_r0) |p| cfg_r0.kv_offload_disk_path = p;
 
-        var w_r0 = try weights.Qwen4Weights.initFromPackSharded(allocator, device, 0, mem_kind, pack_path, cfg_r0, tp_world, 0);
+        const PeerDevInit = struct {
+            q: hal.QueueHandle = undefined,
+            sig: hal.Signal = undefined,
+            drain_sig: hal.Signal = undefined,
+            k: types.Qwen4Kernels = undefined,
+            inited: bool = false,
+            transferred: bool = false,
+        };
+        var peer_dev_init: [abi.HIX2_TP_MAX_WORLD]PeerDevInit = @splat(.{});
+        errdefer for (1..tp_world) |r| {
+            const pd = &peer_dev_init[r];
+            if (pd.inited and !pd.transferred) {
+                device.freeSignal(@intCast(r), pd.drain_sig);
+                device.freeSignal(@intCast(r), pd.sig);
+                device.destroyQueue(pd.q);
+                pd.inited = false;
+            }
+        };
+        if (tp_world > 1) {
+            for (1..tp_world) |r| {
+                const dev_idx: u32 = @intCast(r);
+                const rq = try device.createQueue(dev_idx, .normal);
+                errdefer device.destroyQueue(rq);
+                const rsig = try device.allocSignal(dev_idx);
+                errdefer device.freeSignal(dev_idx, rsig);
+                const rdrain = try device.allocSignal(dev_idx);
+                errdefer device.freeSignal(dev_idx, rdrain);
+                const rk = try types.loadQwen4KernelsForDev(allocator, io, device, hsaco_dir, dev_idx);
+                peer_dev_init[r] = .{ .q = rq, .sig = rsig, .drain_sig = rdrain, .k = rk, .inited = true };
+            }
+        }
+
+        var moe_dp_bufs: [abi.HIX2_TP_MAX_WORLD]?[]u8 = @splat(null);
+        defer for (moe_dp_bufs) |buf_opt| if (buf_opt) |b| allocator.free(b);
+        var kv_dp_bufs: [abi.HIX2_TP_MAX_WORLD]?[]u8 = @splat(null);
+        defer for (kv_dp_bufs) |buf_opt| if (buf_opt) |b| allocator.free(b);
+        var rank_cfgs: [abi.HIX2_TP_MAX_WORLD]types.Qwen4EngineConfig = @splat(eff_cfg);
+        for (0..tp_world) |r| {
+            if (tp_world > 1) {
+                if (cfg.moe_offload_disk_path) |dp| {
+                    const p = try std.fmt.allocPrint(allocator, "{s}.r{d}", .{ dp, r });
+                    moe_dp_bufs[r] = p;
+                    rank_cfgs[r].moe_offload_disk_path = p;
+                }
+                if (cfg.kv_offload_disk_path) |dp| {
+                    const p = try std.fmt.allocPrint(allocator, "{s}.r{d}", .{ dp, r });
+                    kv_dp_bufs[r] = p;
+                    rank_cfgs[r].kv_offload_disk_path = p;
+                }
+            }
+        }
+
+        const RankLoadOut = struct {
+            w: ?weights.Qwen4Weights = null,
+            rr: ?weights.RankResources = null,
+            err: ?anyerror = null,
+        };
+        const RankLoadCtx = struct {
+            ts_alloc: std.mem.Allocator,
+            device: hal.DeviceHAL,
+            dev_idx: u32,
+            mem_kind: hal.MemKind,
+            pack_path: []const u8,
+            cfg: types.Qwen4EngineConfig,
+            tp_world: u32,
+            tp_rank: u32,
+            shared_mmap: ?[]const u8,
+            out: *RankLoadOut,
+
+            fn run(ctx: *@This()) void {
+                var lw = weights.Qwen4Weights.initFromPackShardedEx(
+                    ctx.ts_alloc,
+                    ctx.device,
+                    ctx.dev_idx,
+                    ctx.mem_kind,
+                    ctx.pack_path,
+                    ctx.cfg,
+                    ctx.tp_world,
+                    ctx.tp_rank,
+                    .{ .shared_mmap = ctx.shared_mmap },
+                ) catch |e| {
+                    ctx.out.err = e;
+                    return;
+                };
+                const lrr = weights.initRankResources(
+                    ctx.ts_alloc,
+                    ctx.device,
+                    ctx.dev_idx,
+                    ctx.mem_kind,
+                    &lw,
+                    ctx.cfg,
+                    ctx.tp_world,
+                    false,
+                ) catch |e| {
+                    lw.deinit();
+                    ctx.out.err = e;
+                    return;
+                };
+                ctx.out.w = lw;
+                ctx.out.rr = lrr;
+            }
+        };
+
+        var rank_outs: [abi.HIX2_TP_MAX_WORLD]RankLoadOut = @splat(.{});
+        errdefer for (&rank_outs) |*ro| {
+            if (ro.rr) |*rr_unmoved| rr_unmoved.deinitAll(ts_alloc, device);
+            if (ro.w) |*w_unmoved| w_unmoved.deinit();
+        };
+
+        const shared_mmap_slice: ?[]const u8 = if (shared_mmap) |mp| mp else null;
+        var w_r0: weights.Qwen4Weights = undefined;
+        var r0: weights.RankResources = undefined;
+
+        if (tp_world > 1) {
+            var rank_ctxs: [abi.HIX2_TP_MAX_WORLD]RankLoadCtx = undefined;
+            for (0..tp_world) |r| {
+                rank_ctxs[r] = .{
+                    .ts_alloc = ts_alloc,
+                    .device = device,
+                    .dev_idx = @intCast(r),
+                    .mem_kind = mem_kind,
+                    .pack_path = pack_path,
+                    .cfg = rank_cfgs[r],
+                    .tp_world = tp_world,
+                    .tp_rank = @intCast(r),
+                    .shared_mmap = shared_mmap_slice,
+                    .out = &rank_outs[r],
+                };
+            }
+            var rank_thrs: [abi.HIX2_TP_MAX_WORLD - 1]?std.Thread = @splat(null);
+            for (1..tp_world) |r| {
+                rank_thrs[r - 1] = std.Thread.spawn(.{}, RankLoadCtx.run, .{&rank_ctxs[r]}) catch blk_inline: {
+                    RankLoadCtx.run(&rank_ctxs[r]);
+                    break :blk_inline null;
+                };
+            }
+            RankLoadCtx.run(&rank_ctxs[0]);
+            for (rank_thrs) |t_opt| {
+                if (t_opt) |t| t.join();
+            }
+            for (0..tp_world) |r| {
+                if (rank_outs[r].err) |e| return e;
+            }
+            w_r0 = rank_outs[0].w.?;
+            r0 = rank_outs[0].rr.?;
+            rank_outs[0].w = null;
+            rank_outs[0].rr = null;
+        } else {
+            w_r0 = try weights.Qwen4Weights.initFromPackShardedEx(
+                allocator,
+                device,
+                0,
+                mem_kind,
+                pack_path,
+                rank_cfgs[0],
+                1,
+                0,
+                .{},
+            );
+        }
         errdefer w_r0.deinit();
+        const cfg_r0 = rank_cfgs[0];
 
         var disk_ple_reader: ?ngram.DiskPleReader = null;
         if (w_r0.ple_storage == .disk and w_r0.num_ple_layers > 0) {
@@ -516,7 +679,9 @@ pub const Qwen4Engine = struct {
         errdefer allocator.free(snaps);
         @memset(snaps, weights.Qwen4SnapSlot{});
 
-        var r0 = try weights.initRankResources(allocator, device, 0, mem_kind, &w_r0, cfg_r0, tp_world, use_qsa_ws);
+        if (tp_world == 1) {
+            r0 = try weights.initRankResources(allocator, device, 0, mem_kind, &w_r0, cfg_r0, tp_world, use_qsa_ws);
+        }
         errdefer r0.deinitAll(allocator, device);
 
         var qsa_ws_opt: ?qsa_ws.QsaWsRuntime = if (use_qsa_ws) blk: {
@@ -603,40 +768,21 @@ pub const Qwen4Engine = struct {
             peer_ranks = try allocator.alloc(weights.Qwen4PeerRank, tp_world - 1);
             for (1..tp_world) |r| {
                 const dev_idx: u32 = @intCast(r);
-                const rq = try device.createQueue(dev_idx, .normal);
-                errdefer device.destroyQueue(rq);
-                const rsig = try device.allocSignal(dev_idx);
-                errdefer device.freeSignal(dev_idx, rsig);
-                const rdrain = try device.allocSignal(dev_idx);
-                errdefer device.freeSignal(dev_idx, rdrain);
-                const rk = try types.loadQwen4KernelsForDev(allocator, io, device, hsaco_dir, dev_idx);
-                const moe_dp_r: ?[]u8 = if (cfg.moe_offload_disk_path) |dp|
-                    try std.fmt.allocPrint(allocator, "{s}.r{d}", .{ dp, r })
-                else
-                    null;
-                defer if (moe_dp_r) |p| allocator.free(p);
-                const kv_dp_r: ?[]u8 = if (cfg.kv_offload_disk_path) |dp|
-                    try std.fmt.allocPrint(allocator, "{s}.r{d}", .{ dp, r })
-                else
-                    null;
-                defer if (kv_dp_r) |p| allocator.free(p);
-                var cfg_r = eff_cfg;
-                if (moe_dp_r) |p| cfg_r.moe_offload_disk_path = p;
-                if (kv_dp_r) |p| cfg_r.kv_offload_disk_path = p;
-
-                var rw = try weights.Qwen4Weights.initFromPackSharded(allocator, device, dev_idx, mem_kind, pack_path, cfg_r, tp_world, @intCast(r));
-                errdefer rw.deinit();
-                var rr = try weights.initRankResources(allocator, device, dev_idx, mem_kind, &rw, cfg_r, tp_world, false);
-                errdefer rr.deinitAll(allocator, device);
+                const pd = &peer_dev_init[r];
+                const rw = rank_outs[r].w.?;
+                const rr = rank_outs[r].rr.?;
+                rank_outs[r].w = null;
+                rank_outs[r].rr = null;
+                pd.transferred = true;
                 const rsnaps = try allocator.alloc(weights.Qwen4PrefixSnapshot, snap_n);
                 @memset(rsnaps, weights.Qwen4PrefixSnapshot{});
 
                 peer_ranks[r - 1] = .{
                     .dev_idx = dev_idx,
-                    .q = rq,
-                    .sig = rsig,
-                    .drain_sig = rdrain,
-                    .k = rk,
+                    .q = pd.q,
+                    .sig = pd.sig,
+                    .drain_sig = pd.drain_sig,
+                    .k = pd.k,
                     .w = rw,
                     .state_arena = rr.state_arena,
                     .scratch_arena = rr.scratch_arena,
@@ -653,7 +799,7 @@ pub const Qwen4Engine = struct {
                     .slots = rr.slots,
                     .zero_descs_buf = rr.zero_descs_buf,
                 };
-                tp_queues[r] = rq;
+                tp_queues[r] = pd.q;
                 peers_inited = r;
             }
         }
@@ -695,6 +841,8 @@ pub const Qwen4Engine = struct {
 
         eng.* = .{
             .allocator = allocator,
+            .locked_alloc = .{ .child = allocator },
+            .mapped_pack = shared_mmap,
             .device = device,
             .q = q,
             .sig = sig,
@@ -796,6 +944,14 @@ pub const Qwen4Engine = struct {
             std.mem.eql(u8, std.mem.sliceTo(raw, 0), "1")
         else
             false;
+        if (eng.w.is_real_weights or std.c.getenv("HIX2_LOAD_PROF") != null) {
+            const wall_dt = util.nowNs() - t_tp_load0;
+            const wall_ms = @as(f64, @floatFromInt(if (wall_dt > 0) wall_dt else 0)) / 1_000_000.0;
+            std.log.info(
+                "qwen4 load complete: tp_world={d} shared_mmap={} wall={d:.1}ms",
+                .{ tp_world, shared_mmap != null, wall_ms },
+            );
+        }
         return eng;
     }
 
@@ -1428,6 +1584,10 @@ pub const Qwen4Engine = struct {
             self.scratch_arena.deinit(self.device);
             self.state_arena.deinit(self.device);
             self.w.deinit();
+            if (self.mapped_pack) |mp| {
+                hix2pack.Hix2PackStream.munmapReadOnly(mp);
+                self.mapped_pack = null;
+            }
             self.device.freeSignal(0, self.drain_sig);
         } else {
             std.debug.print("[ERROR] Qwen4Engine.deinit: GPU queue failed to drain; retaining VRAM arenas to avoid UAF\n", .{});

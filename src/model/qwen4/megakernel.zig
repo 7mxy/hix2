@@ -1207,7 +1207,7 @@ pub const Qwen4VerifyMegaWorker = struct {
             _ = try checkMegaResidency(device.gpuInfo(cfg.dev_idx), moe_ctas, 256, 0, cfg.moe_layer_k);
             _ = try checkMegaResidency(device.gpuInfo(cfg.dev_idx), mega_ctas, 256, 0, cfg.attn_slice_k);
 
-            const ka_cap: usize = (cfg.layers.len * 2 + 4) * 64;
+            const ka_cap: usize = (cfg.layers.len * 2 + 4) * 512;
             var g = try hal.AqlGraph.init(allocator, device, cfg.dev_idx, ka_cap);
             var capture_active = false;
             errdefer {

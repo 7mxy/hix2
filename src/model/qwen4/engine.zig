@@ -1317,6 +1317,14 @@ pub const Qwen4Engine = struct {
                         },
                     );
                     if (r == 0) self.verify_mega_worker = vmw else self.peer_verify_mega_workers[r - 1] = vmw;
+                    if (r == 0) {
+                        std.log.info("qwen4 verify_mega: split_verify={} eligible={} layers={d} mega_ctas={d}", .{
+                            vmw.split_graph != null,
+                            split_moe_eligible,
+                            rk.w.layers.len,
+                            vmw.mega_ctas,
+                        });
+                    }
                 }
             }
         }

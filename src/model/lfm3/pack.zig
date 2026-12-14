@@ -19,7 +19,7 @@ pub const CODEC_PREFIX = "audio_tokenizer.";
 /// Largest finite FP16 magnitude. A BF16 weight above this would become +/-inf.
 const F16_MAX: f32 = 65504.0;
 
-const ItemKind = enum { tensor, hi4 };
+const ItemKind = enum { tensor, sumq };
 
 const Item = struct {
     dir: *st_dir.SafetensorsDir,
@@ -31,14 +31,11 @@ const Item = struct {
     rows: usize = 0,
     cols: usize = 0,
     group: usize = 0,
-    rotation: bool = false,
+    escape_sumq: bool = false,
 };
 
-fn itemName(allocator: std.mem.Allocator, prefix: []const u8, key: []const u8, kind: ItemKind) ![]const u8 {
-    return if (kind == .hi4)
-        std.fmt.allocPrint(allocator, "{s}{s}.weight", .{ prefix, key })
-    else
-        std.fmt.allocPrint(allocator, "{s}{s}", .{ prefix, key });
+fn itemName(allocator: std.mem.Allocator, prefix: []const u8, key: []const u8) ![]const u8 {
+    return std.fmt.allocPrint(allocator, "{s}{s}", .{ prefix, key });
 }
 
 fn addDirItems(
@@ -52,99 +49,120 @@ fn addDirItems(
     try collectKeys(allocator, dir, &keys);
     for (keys.items) |k| {
         if (std.mem.indexOf(u8, k, ".hi4_") != null) {
-            if (!std.mem.endsWith(u8, k, ".hi4_weight")) continue;
-            const base = k[0 .. k.len - ".hi4_weight".len];
-            const res = (try dir.getTensor(k)) orelse return error.MissingTensor;
-            const shape = res.meta.shapeSlice();
-            if (shape.len != 2 or shape[1] % 4 != 0 or shape[1] == 0) return error.InvalidHi4Tensor;
             try list.append(allocator, .{
                 .dir = dir,
                 .prefix = prefix,
-                .key = base,
-                .name = try itemName(allocator, prefix, base, .hi4),
-                .kind = .hi4,
-                .rows = shape[0],
-                .cols = shape[1] * 8,
-                .group = mc.hi4_group_size,
-                .rotation = mc.hi4_rotation,
+                .key = k,
+                .name = try itemName(allocator, prefix, k),
+                .kind = .tensor,
             });
+            if (std.mem.endsWith(u8, k, ".hi4_weight")) {
+                const base = k[0 .. k.len - ".hi4_weight".len];
+                const res = (try dir.getTensor(k)) orelse return error.MissingTensor;
+                const shape = res.meta.shapeSlice();
+                if (shape.len != 2 or shape[1] % 4 != 0 or shape[1] == 0) return error.InvalidHi4Tensor;
+                try list.append(allocator, .{
+                    .dir = dir,
+                    .prefix = prefix,
+                    .key = base,
+                    .name = try std.fmt.allocPrint(allocator, "{s}{s}.hi4_sumq", .{ prefix, base }),
+                    .kind = .sumq,
+                    .rows = shape[0],
+                    .cols = shape[1] * 8,
+                    .group = mc.hi4_group_size,
+                });
+            } else if (std.mem.endsWith(u8, k, ".hi4_esc_rows")) {
+                const base = k[0 .. k.len - ".hi4_esc_rows".len];
+                const er = (try dir.getTensor(k)) orelse return error.MissingTensor;
+                const ek = try std.fmt.allocPrint(allocator, "{s}.hi4_esc_weight8", .{base});
+                const ew = (try dir.getTensor(ek)) orelse return error.MissingTensor;
+                const shape = ew.meta.shapeSlice();
+                if (shape.len != 2 or shape[1] % mc.hi4_group_size != 0) return error.InvalidHi4Tensor;
+                try list.append(allocator, .{
+                    .dir = dir,
+                    .prefix = prefix,
+                    .key = base,
+                    .name = try std.fmt.allocPrint(allocator, "{s}{s}.hi4_esc_sumq", .{ prefix, base }),
+                    .kind = .sumq,
+                    .rows = er.meta.numel(),
+                    .cols = shape[1],
+                    .group = mc.hi4_group_size,
+                    .escape_sumq = true,
+                });
+            }
             continue;
         }
         try list.append(allocator, .{
             .dir = dir,
             .prefix = prefix,
             .key = k,
-            .name = try itemName(allocator, prefix, k, .tensor),
+            .name = try itemName(allocator, prefix, k),
             .kind = .tensor,
         });
     }
 }
 
-fn hi4Field(allocator: std.mem.Allocator, base: []const u8, suffix: []const u8) ![]u8 {
-    return std.fmt.allocPrint(allocator, "{s}.hi4_{s}", .{ base, suffix });
+fn nibbleSum(word: u32) i32 {
+    var s: i32 = 0;
+    inline for (0..8) |j| {
+        const q: i32 = @intCast((word >> @as(u5, @intCast(j * 4))) & 0xF);
+        s += if (q >= 8) q - 16 else q;
+    }
+    return s;
 }
 
-fn optionalBytes(dir: *st_dir.SafetensorsDir, key: []const u8) !?[]const u8 {
-    const res = (try dir.getTensor(key)) orelse return null;
-    return res.bytes;
+/// Pack-derived zero-point terms: sum of the int4 codes per group.
+fn computeSumq(allocator: std.mem.Allocator, item: Item) ![]u8 {
+    const suffix = if (item.escape_sumq) ".hi4_esc_weight8" else ".hi4_weight";
+    const key = try std.fmt.allocPrint(allocator, "{s}{s}", .{ item.key, suffix });
+    defer allocator.free(key);
+    const res = (try item.dir.getTensor(key)) orelse return error.MissingTensor;
+    const groups = item.cols / item.group;
+    if (item.rows * groups == 0) return error.InvalidHi4Tensor;
+    const out = try allocator.alloc(u8, item.rows * groups * 4);
+    errdefer allocator.free(out);
+    if (item.escape_sumq) {
+        for (0..item.rows) |r| {
+            for (0..groups) |g| {
+                var s: i32 = 0;
+                const base = r * item.cols + g * item.group;
+                for (0..item.group) |j| s += @as(i8, @bitCast(res.bytes[base + j]));
+                std.mem.writeInt(i32, out[(r * groups + g) * 4 ..][0..4], s, .little);
+            }
+        }
+    } else {
+        const gw = item.group / 8;
+        for (0..item.rows) |r| {
+            for (0..groups) |g| {
+                var s: i32 = 0;
+                const base = r * (item.cols / 8) + g * gw;
+                for (0..gw) |j| {
+                    const word = std.mem.readInt(u32, res.bytes[(base + j) * 4 ..][0..4], .little);
+                    s += nibbleSum(word);
+                }
+                std.mem.writeInt(i32, out[(r * groups + g) * 4 ..][0..4], s, .little);
+            }
+        }
+    }
+    return out;
 }
 
-fn dequantizeHi4Item(allocator: std.mem.Allocator, item: Item) ![]u8 {
-    const wk = try hi4Field(allocator, item.key, "weight");
-    defer allocator.free(wk);
-    const rk = try hi4Field(allocator, item.key, "row_scale");
-    defer allocator.free(rk);
-    const gk = try hi4Field(allocator, item.key, "group_scale");
-    defer allocator.free(gk);
-    const sk = try hi4Field(allocator, item.key, "rot_signs");
-    defer allocator.free(sk);
-    const erk = try hi4Field(allocator, item.key, "esc_rows");
-    defer allocator.free(erk);
-    const ewk = try hi4Field(allocator, item.key, "esc_weight8");
-    defer allocator.free(ewk);
-    const eck = try hi4Field(allocator, item.key, "esc_cols");
-    defer allocator.free(eck);
-    const ecwk = try hi4Field(allocator, item.key, "esc_col_weight8");
-    defer allocator.free(ecwk);
-    const ecsk = try hi4Field(allocator, item.key, "esc_col_scale");
-    defer allocator.free(ecsk);
-
-    const weight = (try item.dir.getTensor(wk)) orelse return error.MissingTensor;
-    const row_scale = (try item.dir.getTensor(rk)) orelse return error.MissingTensor;
-    const group_scale = (try item.dir.getTensor(gk)) orelse return error.MissingTensor;
-    return hi4_dequant.dequantize(allocator, .{
-        .rows = item.rows,
-        .cols = item.cols,
-        .group = item.group,
-        .rotation = item.rotation,
-    }, .{
-        .weight = weight.bytes,
-        .row_scale = row_scale.bytes,
-        .group_scale = group_scale.bytes,
-        .rot_signs = try optionalBytes(item.dir, sk),
-        .esc_rows = try optionalBytes(item.dir, erk),
-        .esc_weight8 = try optionalBytes(item.dir, ewk),
-        .esc_cols = try optionalBytes(item.dir, eck),
-        .esc_col_weight8 = try optionalBytes(item.dir, ecwk),
-        .esc_col_scale = try optionalBytes(item.dir, ecsk),
-    });
-}
-
-fn outDtype(d: st.DType) !st.DType {
-    return switch (d) {
-        .bf16, .f16 => .f16,
-        .f32 => .f32,
-        else => error.UnsupportedDType,
-    };
-}
-
-/// Fails if converting this BF16 tensor to FP16 would overflow (keeps the "never trade quality" rule).
+/// Fails if converting this BF16 tensor to FP16 would overflow.
 pub fn checkBf16FitsF16(bytes: []const u8) !void {
     var i: usize = 0;
     while (i + 1 < bytes.len) : (i += 2) {
         const f = util.common.bf16BitsToF32(std.mem.readInt(u16, bytes[i..][0..2], .little));
         if (std.math.isFinite(f) and @abs(f) > F16_MAX) return error.Bf16OutOfFp16Range;
     }
+}
+
+fn outDtype(d: st.DType) !st.DType {
+    return switch (d) {
+        .bf16, .f16 => .f16,
+        .f32 => .f32,
+        .f8_e4m3, .i32, .u32, .i8, .u8, .bool_t => d,
+        else => error.UnsupportedDType,
+    };
 }
 
 fn lessStr(_: void, a: []const u8, b: []const u8) bool {
@@ -216,10 +234,11 @@ pub fn packLfm3CheckpointAtomic(
                 shape = try arena.dupe(usize, res.meta.shapeSlice());
                 byte_len = res.meta.numel() * dt.byteSize();
             },
-            .hi4 => {
-                dt = .f16;
-                shape = try arena.dupe(usize, &.{ item.rows, item.cols });
-                byte_len = item.rows * item.cols * 2;
+            .sumq => {
+                if (item.group == 0 or item.cols % item.group != 0) return error.InvalidHi4Tensor;
+                dt = .i32;
+                shape = try arena.dupe(usize, &.{ item.rows, item.cols / item.group });
+                byte_len = item.rows * (item.cols / item.group) * 4;
             },
         }
         try plan.append(arena, .{ .name = item.name, .dtype = dt, .shape = shape, .byte_len = byte_len });
@@ -265,8 +284,8 @@ pub fn packLfm3CheckpointAtomic(
                 defer allocator.free(buf);
                 try sw.writeNextEntry(item.name, buf);
             },
-            .hi4 => {
-                const buf = try dequantizeHi4Item(allocator, item);
+            .sumq => {
+                const buf = try computeSumq(allocator, item);
                 defer allocator.free(buf);
                 try sw.writeNextEntry(item.name, buf);
             },

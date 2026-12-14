@@ -59,6 +59,27 @@ struct KirHi4GemmArgs {
 static_assert(sizeof(KirHi4GemmArgs) == 120, "KirHi4GemmArgs size");
 
 // sumq[r, g] = sum of the group int4 codes of weight group g (loader prep).
+// W4A4 decode GEMV: one warp per output row, weight row loaded once and
+// reused across all m_tokens (m_tokens <= 8).
+struct Hix2Hi4GemvArgs {
+    uint64_t wq_va;
+    uint64_t s1_va;
+    uint64_t s2_va;
+    uint64_t sumq_va;
+    uint64_t aq_va;
+    uint64_t sa_va;
+    uint64_t zp_va;
+    uint64_t out_va;
+    uint32_t m_tokens;
+    uint32_t n_rows;
+    uint32_t k_cols;
+    uint32_t ldo;
+    uint32_t group;
+    uint32_t out_f32;
+    uint32_t pad0;
+    uint32_t pad1;
+};
+
 struct Hix2Hi4PrepSumsArgs {
     uint64_t wq_va;    // int32 [n_rows, k_cols/8]
     uint64_t sumq_va;  // int32 [n_rows, k_cols/group] out
@@ -292,6 +313,8 @@ __device__ __forceinline__ void kir_hi4_esc_rows_gemm_run(const Hix2Hi4EscRowsGe
 } // namespace hix2_kir
 
 #if defined(__HIPCC__)
+extern "C" __global__ void hix2_hi4_gemv(hix2_kir::Hix2Hi4GemvArgs);
+extern "C" __global__ void hix2_hi4_gemm_rows(hix2_kir::Hix2Hi4GemvArgs);
 extern "C" __global__ void hix2_hi4_gemm(hix2_kir::KirHi4GemmArgs);
 extern "C" __global__ void hix2_hi4_prep_sums(hix2_kir::Hix2Hi4PrepSumsArgs);
 extern "C" __global__ void hix2_hi4_act_quant(hix2_kir::Hix2Hi4ActQuantArgs);

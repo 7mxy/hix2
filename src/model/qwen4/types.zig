@@ -297,9 +297,12 @@ pub const Qwen4Kernels = struct {
     mtp_moe_gate_up: hal.KernelDesc,
     mtp_moe_down: hal.KernelDesc,
     mtp_dense_w8a16: hal.KernelDesc,
+    mtp_dense_w8a16_prefill: hal.KernelDesc,
     mtp_moe_gate_up_w8a16: hal.KernelDesc,
     mtp_moe_down_w8a16: hal.KernelDesc,
     mtp_q4_lm_argmax_part: hal.KernelDesc,
+    mtp_embed_gemma_norm: hal.KernelDesc,
+    mtp_dense_gate_up_swiglu_w8a16: hal.KernelDesc,
     // DFlash2 speculative drafter kernels
     dflash2: DFlash2Kernels,
 };
@@ -496,9 +499,12 @@ pub fn loadQwen4KernelsForDev(
         .mtp_moe_gate_up = try device.getKernel(mtp_mod, "hix2_qwen4_mtp_moe_gate_up_swiglu_f16"),
         .mtp_moe_down = try device.getKernel(mtp_mod, "hix2_qwen4_mtp_moe_down_f16"),
         .mtp_dense_w8a16 = try device.getKernel(mtp_mod, "hix2_qwen4_mtp_dense_w8a16"),
+        .mtp_dense_w8a16_prefill = try device.getKernel(mtp_mod, "hix2_qwen4_mtp_dense_w8a16_prefill"),
         .mtp_moe_gate_up_w8a16 = try device.getKernel(mtp_mod, "hix2_qwen4_mtp_moe_gate_up_swiglu_w8a16"),
         .mtp_moe_down_w8a16 = try device.getKernel(mtp_mod, "hix2_qwen4_mtp_moe_down_w8a16"),
         .mtp_q4_lm_argmax_part = try device.getKernel(mtp_mod, "hix2_qwen4_mtp_q4_lm_argmax_part"),
+        .mtp_embed_gemma_norm = try device.getKernel(mtp_mod, "hix2_qwen4_mtp_embed_gemma_norm_f16"),
+        .mtp_dense_gate_up_swiglu_w8a16 = try device.getKernel(mtp_mod, "hix2_qwen4_mtp_dense_gate_up_swiglu_w8a16"),
         .dflash2 = .{
             .hc_mean = try device.getKernel(df2_mod, "hix2_dflash2_hc_mean_f16"),
             .embed_rmsnorm = try device.getKernel(df2_mod, "hix2_dflash2_embed_rmsnorm_f16"),

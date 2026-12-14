@@ -521,8 +521,27 @@ const LoadedModule = struct {
     parsed: elf_hsaco.ParsedElf,
 };
 
+const FutexMutex = struct {
+    state: std.atomic.Value(u32) = .init(0),
+
+    fn lock(self: *FutexMutex) void {
+        if (self.state.cmpxchgWeak(0, 1, .acquire, .monotonic) == null) return;
+        while (true) {
+            if (self.state.swap(2, .acquire) == 0) return;
+            _ = linux.futex_4arg(&self.state.raw, .{ .cmd = .WAIT, .private = true }, 2, null);
+        }
+    }
+
+    fn unlock(self: *FutexMutex) void {
+        if (self.state.swap(0, .release) == 2) {
+            _ = linux.futex_3arg(&self.state.raw, .{ .cmd = .WAKE, .private = true }, 1);
+        }
+    }
+};
+
 pub const KfdAql = struct {
     allocator: std.mem.Allocator,
+    mu: FutexMutex = .{},
     kfd_fd: i32 = -1,
     num_devs: u32 = 0,
     devs: [8]DeviceCtx = undefined,
@@ -949,11 +968,17 @@ pub const KfdAql = struct {
     }
 
     fn allocMem(ctx: *anyopaque, dev: u32, bytes: usize, kind: hal.MemKind) hal.Error!hal.GpuBuf {
-        return fromCtx(ctx).allocMemInternal(dev, bytes, kind);
+        const self = fromCtx(ctx);
+        self.mu.lock();
+        defer self.mu.unlock();
+        return self.allocMemInternal(dev, bytes, kind);
     }
 
     fn importDmabuf(ctx: *anyopaque, dev: u32, dmabuf_fd: i32, size: usize) hal.Error!hal.GpuBuf {
-        return fromCtx(ctx).importDmabufInternal(dev, dmabuf_fd, size);
+        const self = fromCtx(ctx);
+        self.mu.lock();
+        defer self.mu.unlock();
+        return self.importDmabufInternal(dev, dmabuf_fd, size);
     }
 
     fn importDmabufInternal(self: *KfdAql, dev: u32, dmabuf_fd: i32, size: usize) hal.Error!hal.GpuBuf {
@@ -1131,7 +1156,10 @@ pub const KfdAql = struct {
     }
 
     fn freeMem(ctx: *anyopaque, buf: hal.GpuBuf) void {
-        fromCtx(ctx).freeMemInternal(buf);
+        const self = fromCtx(ctx);
+        self.mu.lock();
+        defer self.mu.unlock();
+        self.freeMemInternal(buf);
     }
 
     fn freeMemInternal(self: *KfdAql, buf: hal.GpuBuf) void {
@@ -1158,6 +1186,8 @@ pub const KfdAql = struct {
 
     fn enablePeerAccess(ctx: *anyopaque, src_dev: u32, dst_dev: u32, buf: hal.GpuBuf) hal.Error!u64 {
         const self = fromCtx(ctx);
+        self.mu.lock();
+        defer self.mu.unlock();
         if (src_dev >= self.num_devs or dst_dev >= self.num_devs) return error.InvalidGpu;
         if (src_dev != dst_dev) {
             const bit = @as(u8, 1) << @intCast(dst_dev);
@@ -1234,11 +1264,13 @@ pub const KfdAql = struct {
     }
 
     fn loadHsaco(ctx: *anyopaque, dev: u32, elf_bytes: []const u8) hal.Error!hal.ModuleHandle {
-        return fromCtx(ctx).loadModuleInternal(dev, elf_bytes, false);
+        const self = fromCtx(ctx);
+        self.mu.lock();
+        defer self.mu.unlock();
+        return self.loadModuleInternal(dev, elf_bytes, false);
     }
 
-    fn getKernel(ctx: *anyopaque, mod: hal.ModuleHandle, symbol: [:0]const u8) hal.Error!hal.KernelDesc {
-        const self = fromCtx(ctx);
+    fn getKernelInternal(self: *KfdAql, mod: hal.ModuleHandle, symbol: [:0]const u8) hal.Error!hal.KernelDesc {
         if (mod.idx >= self.modules.items.len) return error.KernelNotFound;
         const m = self.modules.items[mod.idx];
         for (m.parsed.kernels) |k| {
@@ -1260,8 +1292,21 @@ pub const KfdAql = struct {
         return error.KernelNotFound;
     }
 
+    fn getKernel(ctx: *anyopaque, mod: hal.ModuleHandle, symbol: [:0]const u8) hal.Error!hal.KernelDesc {
+        const self = fromCtx(ctx);
+        self.mu.lock();
+        defer self.mu.unlock();
+        return self.getKernelInternal(mod, symbol);
+    }
+
     fn createQueue(ctx: *anyopaque, dev: u32, priority: hal.QueuePriority) hal.Error!hal.QueueHandle {
         const self = fromCtx(ctx);
+        self.mu.lock();
+        defer self.mu.unlock();
+        return self.createQueueInternal(dev, priority);
+    }
+
+    fn createQueueInternal(self: *KfdAql, dev: u32, priority: hal.QueuePriority) hal.Error!hal.QueueHandle {
         if (dev >= self.num_devs) return error.InvalidGpu;
         const d = self.devs[dev];
 
@@ -1369,7 +1414,10 @@ pub const KfdAql = struct {
     }
 
     fn destroyQueue(ctx: *anyopaque, q: hal.QueueHandle) void {
-        fromCtx(ctx).destroyQueueInternal(q.idx);
+        const self = fromCtx(ctx);
+        self.mu.lock();
+        defer self.mu.unlock();
+        self.destroyQueueInternal(q.idx);
     }
 
     fn destroyQueueInternal(self: *KfdAql, q_idx: usize) void {
@@ -1913,6 +1961,8 @@ pub const KfdAql = struct {
     }
 
     fn ensureBlitReady(self: *KfdAql, dev: u32) hal.Error!void {
+        self.mu.lock();
+        defer self.mu.unlock();
         if (dev >= self.num_devs) return error.InvalidGpu;
         if (self.devs[dev].blit_kernel != null and self.devs[dev].blit_batch_kernel != null) return;
         const blit_bytes = if (self.devs[dev].topo.gfx_target >= 110000)
@@ -1923,15 +1973,15 @@ pub const KfdAql = struct {
 
         const stage = try self.allocMemInternal(dev, BLIT_STAGE_BYTES, .host_pinned);
         errdefer self.freeMemInternal(stage);
-        const q = try createQueue(self, dev, .normal);
+        const q = try self.createQueueInternal(dev, .normal);
         errdefer self.destroyQueueInternal(q.idx);
-        const sig0 = try allocSignal(self, dev);
-        errdefer freeSignal(self, dev, sig0);
-        const sig1 = try allocSignal(self, dev);
-        errdefer freeSignal(self, dev, sig1);
+        const sig0 = try self.allocSignalInternal(dev);
+        errdefer self.freeSignalInternal(dev, sig0);
+        const sig1 = try self.allocSignalInternal(dev);
+        errdefer self.freeSignalInternal(dev, sig1);
         const mod = try self.loadModuleInternal(dev, blit_bytes, true);
-        const kernel = try getKernel(self, mod, "hix2_blit_copy");
-        const batch_kernel = try getKernel(self, mod, "hix2_blit_batch");
+        const kernel = try self.getKernelInternal(mod, "hix2_blit_copy");
+        const batch_kernel = try self.getKernelInternal(mod, "hix2_blit_batch");
 
         self.devs[dev].blit_kernel = kernel;
         self.devs[dev].blit_batch_kernel = batch_kernel;
@@ -2177,6 +2227,12 @@ pub const KfdAql = struct {
 
     fn allocSignal(ctx: *anyopaque, dev: u32) hal.Error!hal.Signal {
         const self = fromCtx(ctx);
+        self.mu.lock();
+        defer self.mu.unlock();
+        return self.allocSignalInternal(dev);
+    }
+
+    fn allocSignalInternal(self: *KfdAql, dev: u32) hal.Error!hal.Signal {
         if (dev >= self.num_devs) return error.InvalidGpu;
         const d = &self.devs[dev];
         const idx: usize = if (d.sig_free_len > 0) blk: {
@@ -2209,6 +2265,12 @@ pub const KfdAql = struct {
 
     fn freeSignal(ctx: *anyopaque, dev: u32, sig: hal.Signal) void {
         const self = fromCtx(ctx);
+        self.mu.lock();
+        defer self.mu.unlock();
+        self.freeSignalInternal(dev, sig);
+    }
+
+    fn freeSignalInternal(self: *KfdAql, dev: u32, sig: hal.Signal) void {
         if (dev >= self.num_devs) return;
         const d = &self.devs[dev];
         if (sig.handle_va < d.sig_pool_buf.va) return;

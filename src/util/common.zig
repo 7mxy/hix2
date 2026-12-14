@@ -7,6 +7,75 @@ pub fn nowNs() i128 {
     return @as(i128, ts.sec) * 1_000_000_000 + ts.nsec;
 }
 
+pub const FutexMutex = struct {
+    state: std.atomic.Value(u32) = .init(0),
+
+    pub fn lock(self: *FutexMutex) void {
+        if (self.state.cmpxchgWeak(0, 1, .acquire, .monotonic) == null) return;
+        while (true) {
+            if (self.state.swap(2, .acquire) == 0) return;
+            _ = linux.futex_4arg(&self.state.raw, .{ .cmd = .WAIT, .private = true }, 2, null);
+        }
+    }
+
+    pub fn unlock(self: *FutexMutex) void {
+        if (self.state.swap(0, .release) == 2) {
+            _ = linux.futex_3arg(&self.state.raw, .{ .cmd = .WAKE, .private = true }, 1);
+        }
+    }
+};
+
+pub const LockedAllocator = struct {
+    child: std.mem.Allocator,
+    mu: FutexMutex = .{},
+
+    const vtable: std.mem.Allocator.VTable = .{
+        .alloc = alloc,
+        .resize = resize,
+        .remap = remap,
+        .free = free,
+    };
+
+    pub fn allocator(self: *LockedAllocator) std.mem.Allocator {
+        return .{
+            .ptr = self,
+            .vtable = &vtable,
+        };
+    }
+
+    fn fromCtx(ctx: *anyopaque) *LockedAllocator {
+        return @ptrCast(@alignCast(ctx));
+    }
+
+    fn alloc(ctx: *anyopaque, len: usize, alignment: std.mem.Alignment, ret_addr: usize) ?[*]u8 {
+        const self = fromCtx(ctx);
+        self.mu.lock();
+        defer self.mu.unlock();
+        return self.child.vtable.alloc(self.child.ptr, len, alignment, ret_addr);
+    }
+
+    fn resize(ctx: *anyopaque, memory: []u8, alignment: std.mem.Alignment, new_len: usize, ret_addr: usize) bool {
+        const self = fromCtx(ctx);
+        self.mu.lock();
+        defer self.mu.unlock();
+        return self.child.vtable.resize(self.child.ptr, memory, alignment, new_len, ret_addr);
+    }
+
+    fn remap(ctx: *anyopaque, memory: []u8, alignment: std.mem.Alignment, new_len: usize, ret_addr: usize) ?[*]u8 {
+        const self = fromCtx(ctx);
+        self.mu.lock();
+        defer self.mu.unlock();
+        return self.child.vtable.remap(self.child.ptr, memory, alignment, new_len, ret_addr);
+    }
+
+    fn free(ctx: *anyopaque, memory: []u8, alignment: std.mem.Alignment, ret_addr: usize) void {
+        const self = fromCtx(ctx);
+        self.mu.lock();
+        defer self.mu.unlock();
+        self.child.vtable.free(self.child.ptr, memory, alignment, ret_addr);
+    }
+};
+
 pub fn f16BitsToF32(b: u16) f32 {
     return @floatCast(@as(f16, @bitCast(b)));
 }
@@ -334,4 +403,23 @@ test "common error stats, splitmix64, and argmaxF32" {
     const h = f64ToF16Bits(1.5);
     try std.testing.expectApproxEqAbs(@as(f64, 1.5), f16BitsToF64(h), 1e-6);
     try std.testing.expect(splitmix64(0) != splitmix64(1));
+}
+
+test "LockedAllocator serializes multi-threaded allocations without leaks" {
+    var locked = LockedAllocator{ .child = std.testing.allocator };
+    const ts_alloc = locked.allocator();
+    const Worker = struct {
+        fn run(a: std.mem.Allocator) void {
+            for (0..64) |i| {
+                const buf = a.alloc(u8, 64 + (i % 13) * 16) catch unreachable;
+                @memset(buf, @intCast(i & 0xff));
+                a.free(buf);
+            }
+        }
+    };
+    var thrs: [4]std.Thread = undefined;
+    for (0..thrs.len) |i| {
+        thrs[i] = try std.Thread.spawn(.{}, Worker.run, .{ts_alloc});
+    }
+    for (thrs) |t| t.join();
 }

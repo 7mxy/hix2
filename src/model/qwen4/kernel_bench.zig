@@ -1,6 +1,7 @@
 //! Standalone single-kernel microbench suite for Qwen3.8-Flash-Next (TP=4 per-GPU shapes).
 //! Usage: `hix2 bench qwen4-kernels --arch gfx1030 --gpus <0[,1,2,3]> [--iters 30]`
 const std = @import("std");
+const linux = std.os.linux;
 const abi = @import("abi");
 const util = @import("util");
 const hal = @import("../../hal/hal.zig");
@@ -12,6 +13,11 @@ const qwen4_test = @import("test_ops.zig");
 const prefill_heuristics = @import("../prefill_heuristics.zig");
 const p2p_tp = @import("../../sched/p2p_tp.zig");
 const dense_gemm = @import("../dense_gemm.zig");
+const pack_qwen4 = @import("pack.zig");
+const pack_qwen4_test = @import("pack_test.zig");
+const types = @import("types.zig");
+const ngram = @import("ngram.zig");
+const Qwen4Engine = @import("engine.zig").Qwen4Engine;
 
 const nowNs = util.common.nowNs;
 const xs32 = util.common.xs32;
@@ -86,8 +92,20 @@ const BenchKernels = struct {
     gdn_chunk_scan_32: hal.KernelDesc,
     qsa_attn_prefill_bm16: hal.KernelDesc,
     qsa_attn_prefill_bm16_p1: hal.KernelDesc,
+    qsa_attn_prefill_bm16_p1_split: hal.KernelDesc,
+    qsa_attn_reduce: hal.KernelDesc,
     qsa_idx_score_gemm: hal.KernelDesc,
     qsa_idx_topk_select: hal.KernelDesc,
+    mtp_dense_w8a16: hal.KernelDesc,
+    mtp_dense_gate_up_swiglu_w8a16: hal.KernelDesc,
+    mtp_embed_gemma_norm: hal.KernelDesc,
+    mtp_gemma_rmsnorm: hal.KernelDesc,
+    embed_int8: hal.KernelDesc,
+    mtp_moe_gate_up_w8a16: hal.KernelDesc,
+    mtp_moe_down_w8a16: hal.KernelDesc,
+    moe_combine: hal.KernelDesc,
+    mtp_q4_lm_argmax_part: hal.KernelDesc,
+    mtp_swiglu: hal.KernelDesc,
     qsa_idx_topk: hal.KernelDesc,
 
     fn load(allocator: std.mem.Allocator, io: std.Io, device: hal.DeviceHAL, hsaco_dir: []const u8) !BenchKernels {
@@ -97,6 +115,8 @@ const BenchKernels = struct {
         const gdn_mod = try device.loadHsacoFile(allocator, io, 0, hsaco_dir, "qwen4_gdn.hsaco");
         const qsa_mod = try device.loadHsacoFile(allocator, io, 0, hsaco_dir, "qwen4_qsa.hsaco");
         const dgemm_mod = try device.loadHsacoFile(allocator, io, 0, hsaco_dir, "dense_gemm.hsaco");
+        const moe_mod = try device.loadHsacoFile(allocator, io, 0, hsaco_dir, "qwen4_moe.hsaco");
+        const mtp_mod = try device.loadHsacoFile(allocator, io, 0, hsaco_dir, "qwen4_mtp.hsaco");
         const common_mod = try device.loadHsacoFile(allocator, io, 0, hsaco_dir, "common_ops.hsaco");
         return .{
             .fwht_quant_i8 = try device.getKernel(v5_mod, "hix2_v5_fwht_quant_i8"),
@@ -130,8 +150,20 @@ const BenchKernels = struct {
             .gdn_chunk_scan_32 = try device.getKernel(gdn_mod, "hix2_qwen4_gdn_chunk_scan_32_f32"),
             .qsa_attn_prefill_bm16 = try device.getKernel(qsa_mod, "hix2_qwen4_qsa_attn_prefill_bm16_f16"),
             .qsa_attn_prefill_bm16_p1 = try device.getKernel(qsa_mod, "hix2_qwen4_qsa_attn_prefill_bm16_p1_f16"),
+            .qsa_attn_prefill_bm16_p1_split = try device.getKernel(qsa_mod, "hix2_qwen4_qsa_attn_prefill_bm16_p1_split_f16"),
+            .qsa_attn_reduce = try device.getKernel(qsa_mod, "hix2_qwen4_qsa_attn_reduce_f16"),
             .qsa_idx_score_gemm = try device.getKernel(qsa_mod, "hix2_qwen4_qsa_idx_score_gemm"),
             .qsa_idx_topk_select = try device.getKernel(qsa_mod, "hix2_qwen4_qsa_idx_topk_select"),
+            .mtp_dense_w8a16 = try device.getKernel(mtp_mod, "hix2_qwen4_mtp_dense_w8a16"),
+            .mtp_dense_gate_up_swiglu_w8a16 = try device.getKernel(mtp_mod, "hix2_qwen4_mtp_dense_gate_up_swiglu_w8a16"),
+            .mtp_embed_gemma_norm = try device.getKernel(mtp_mod, "hix2_qwen4_mtp_embed_gemma_norm_f16"),
+            .mtp_gemma_rmsnorm = try device.getKernel(mtp_mod, "hix2_qwen4_mtp_gemma_rmsnorm_f16"),
+            .embed_int8 = try device.getKernel(moe_mod, "hix2_qwen4_embed_int8_f16"),
+            .mtp_moe_gate_up_w8a16 = try device.getKernel(mtp_mod, "hix2_qwen4_mtp_moe_gate_up_swiglu_w8a16"),
+            .mtp_moe_down_w8a16 = try device.getKernel(mtp_mod, "hix2_qwen4_mtp_moe_down_w8a16"),
+            .moe_combine = try device.getKernel(moe_mod, "hix2_qwen4_moe_combine_f16"),
+            .mtp_q4_lm_argmax_part = try device.getKernel(mtp_mod, "hix2_qwen4_mtp_q4_lm_argmax_part"),
+            .mtp_swiglu = try device.getKernel(mtp_mod, "hix2_qwen4_mtp_swiglu_f16"),
             .qsa_idx_topk = try device.getKernel(qsa_mod, "hix2_qwen4_qsa_idx_topk"),
         };
     }
@@ -199,7 +231,7 @@ fn benchKernelList(
     iters: u32,
     dispatches: []const KernelDispatch,
 ) !BenchStats {
-    std.debug.assert(dispatches.len == 1 or dispatches.len == 2);
+    std.debug.assert(dispatches.len >= 1 and dispatches.len <= 3);
     const warmup_iters: u32 = 3;
     for (0..warmup_iters) |wi| {
         const is_last_w = (wi + 1 == warmup_iters);
@@ -1489,6 +1521,144 @@ fn benchQsaGroup(
         });
     }
 
+    // Wave 9A (1): FP16 sparse QSA prefill (default kv=fp16 hot shape, M=4096, seq=8192)
+    {
+        const fp16_seq: u32 = 8192;
+        const fp16_blocks: usize = fp16_seq / blk_sz; // 512 blocks = 16 MiB
+        const fp16_blk_bytes = KvPagerMod.bytesPerBlock(.fp16, h_kv, D, blk_sz);
+        const fp16_pool_bytes = fp16_blocks * fp16_blk_bytes;
+        const fp16_saved = arena.mark();
+        defer arena.reset(fp16_saved);
+
+        const fp16_pool_u16 = try allocator.alloc(u16, fp16_pool_bytes / 2);
+        defer allocator.free(fp16_pool_u16);
+        @memset(fp16_pool_u16, @as(u16, 0x3400)); // 0.25 in f16
+        const fp16_pool_d = try arena.allocUpload(device, std.mem.sliceAsBytes(fp16_pool_u16), 256);
+
+        var qaa_fp16 = qaa;
+        qaa_fp16.kv_pool_va = fp16_pool_d.va;
+        qaa_fp16.pos_start = fp16_seq - M;
+        qaa_fp16.seq_len_total = fp16_seq;
+        qaa_fp16.kv_mode = @backingInt(KvPagerMod.KvCacheMode.fp16);
+        const st_fp16 = try benchKernelList(device, q, sig, pool, sys_freq, iters_heavy, &.{.{
+            .kern = bk.qsa_attn_prefill_bm16_p1,
+            .grid = .{ gx, h_kv, 1 },
+            .block = .{ qsa_threads, 1, 1 },
+            .args_bytes = std.mem.asBytes(&qaa_fp16),
+        }});
+        try out.print("  {s:<28} M={d:4} grid=({d},{d},1) it={d:3} | avg={d:8.2} us  best={d:8.2} us | {d:6.2} TFLOP/s\n", .{
+            "qsa_prefill_bm16_p1_fp16", M, gx, h_kv, iters_heavy, st_fp16.avg_us, st_fp16.best_us, flops / (st_fp16.avg_us * 1.0e6),
+        });
+    }
+
+    // Wave 9A (2): Long-context L3 Split-KV dense QSA prefill (M=512, seq=65536 [64 MiB] & seq=262144 [256 MiB])
+    for ([_]u32{ 65536, 262144 }) |l3_seq| {
+        const l3_m: u32 = 512;
+        const l3_blocks: usize = l3_seq / blk_sz; // 16 KiB/block (h_kv=1 fp16)
+        const l3_blk_bytes = KvPagerMod.bytesPerBlock(.fp16, h_kv, D, blk_sz);
+        const l3_pool_bytes = l3_blocks * l3_blk_bytes;
+        const l3_splits: u32 = 4;
+        const l3_gx: u32 = (l3_m + tile_q - 1) / tile_q;
+        const iters_l3: u32 = @max(@as(u32, 1), @min(iters_heavy, if (l3_seq >= 262144) @as(u32, 3) else @as(u32, 6)));
+
+        const l3_saved = arena.mark();
+        defer arena.reset(l3_saved);
+
+        const l3_bt = try allocator.alloc(u32, l3_blocks);
+        defer allocator.free(l3_bt);
+        for (l3_bt, 0..) |*b, bi| b.* = @intCast(bi);
+        const l3_pool_d = try arena.alloc(l3_pool_bytes, 256);
+        try arena.zeroSlice(allocator, device, l3_pool_d);
+        const l3_bt_d = try arena.allocUpload(device, std.mem.sliceAsBytes(l3_bt), 128);
+        const ml_d = try arena.alloc(@as(usize, l3_m) * h_q * l3_splits * 2 * 4, 256);
+        const acc_d = try arena.alloc(@as(usize, l3_m) * h_q * l3_splits * D * 4, 256);
+
+        const qaa_dense1 = abi.Hix2Qwen4QsaAttnArgs{
+            .q_va = q_d.va,
+            .gate_va = gate_d.va,
+            .kv_pool_va = l3_pool_d.va,
+            .block_table_va = l3_bt_d.va,
+            .sel_blocks_va = sb_d.va,
+            .sel_counts_va = sc_d.va,
+            .out_va = out_d.va,
+            .m_tokens = l3_m,
+            .pos_start = l3_seq - l3_m,
+            .seq_len_total = l3_seq,
+            .num_q_heads = h_q,
+            .num_kv_heads = h_kv,
+            .head_dim = D,
+            .block_size = blk_sz,
+            .compress_ratio = comp_ratio,
+            .max_sel_blocks = max_sel,
+            .use_sparse = 0,
+            .attn_scale = @floatCast(1.0 / @sqrt(@as(f64, @floatFromInt(D)))),
+            .kv_mode = @backingInt(KvPagerMod.KvCacheMode.fp16),
+            .kv_res_va = 0,
+        };
+        const st_d1 = try benchKernelList(device, q, sig, pool, sys_freq, iters_l3, &.{.{
+            .kern = bk.qsa_attn_prefill_bm16_p1,
+            .grid = .{ l3_gx, h_kv, 1 },
+            .block = .{ qsa_threads, 1, 1 },
+            .args_bytes = std.mem.asBytes(&qaa_dense1),
+        }});
+
+        const qaa_split4 = abi.Hix2Qwen4QsaAttnSplitArgs{
+            .q_va = q_d.va,
+            .kv_pool_va = l3_pool_d.va,
+            .block_table_va = l3_bt_d.va,
+            .sel_blocks_va = sb_d.va,
+            .sel_counts_va = sc_d.va,
+            .partial_ml_va = ml_d.va,
+            .partial_acc_va = acc_d.va,
+            .m_tokens = l3_m,
+            .pos_start = l3_seq - l3_m,
+            .seq_len_total = l3_seq,
+            .num_q_heads = h_q,
+            .num_kv_heads = h_kv,
+            .head_dim = D,
+            .block_size = blk_sz,
+            .compress_ratio = comp_ratio,
+            .max_sel_blocks = max_sel,
+            .use_sparse = 0,
+            .num_splits = l3_splits,
+            .attn_scale = qaa_dense1.attn_scale,
+            .kv_mode = @backingInt(KvPagerMod.KvCacheMode.fp16),
+            .pad = 0,
+            .kv_res_va = 0,
+        };
+        const qaa_red = abi.Hix2Qwen4QsaAttnReduceArgs{
+            .partial_ml_va = ml_d.va,
+            .partial_acc_va = acc_d.va,
+            .gate_va = gate_d.va,
+            .out_va = out_d.va,
+            .m_tokens = l3_m,
+            .num_q_heads = h_q,
+            .head_dim = D,
+            .num_splits = l3_splits,
+        };
+        const st_d4 = try benchKernelList(device, q, sig, pool, sys_freq, iters_l3, &.{
+            .{
+                .kern = bk.qsa_attn_prefill_bm16_p1_split,
+                .grid = .{ l3_gx, h_kv, l3_splits },
+                .block = .{ qsa_threads, 1, 1 },
+                .args_bytes = std.mem.asBytes(&qaa_split4),
+            },
+            .{
+                .kern = bk.qsa_attn_reduce,
+                .grid = .{ l3_m, h_q, 1 },
+                .block = .{ 128, 1, 1 },
+                .args_bytes = std.mem.asBytes(&qaa_red),
+            },
+        });
+        const l3_flops = 4.0 * @as(f64, @floatFromInt(l3_m)) * @as(f64, @floatFromInt(l3_seq)) * @as(f64, @floatFromInt(h_q)) * @as(f64, @floatFromInt(D));
+        try out.print("  {s:<28} M={d:4} seq={d:<6} sp=1 it={d} | avg={d:8.2} us  best={d:8.2} us | {d:6.2} TFLOP/s\n", .{
+            "qsa_dense_l3_nsplit1_fp16", l3_m, l3_seq, iters_l3, st_d1.avg_us, st_d1.best_us, l3_flops / (st_d1.avg_us * 1.0e6),
+        });
+        try out.print("  {s:<28} M={d:4} seq={d:<6} sp={d} it={d} | avg={d:8.2} us (attn={d:.1} red={d:.1}) | {d:6.2} TFLOP/s\n", .{
+            "qsa_dense_l3_nsplit4_fp16", l3_m, l3_seq, l3_splits, iters_l3, st_d4.avg_us, st_d4.sub0_avg_us, st_d4.sub1_avg_us, l3_flops / (st_d4.avg_us * 1.0e6),
+        });
+    }
+
     // Indexer score GEMM & top-k select benchmarks (seq=65536 and seq=131072)
     {
         const idx_h: u32 = 4;
@@ -1741,6 +1911,632 @@ fn benchP2pGroup(
     }
 }
 
+fn benchMtpGroup(
+    allocator: std.mem.Allocator,
+    device: hal.DeviceHAL,
+    q: hal.QueueHandle,
+    sig: *hal.Signal,
+    pool: *SignalPool,
+    sys_freq: u64,
+    bk: *const BenchKernels,
+    arena: *arena_mod.VramArena,
+    iters: u32,
+    out: *std.Io.Writer,
+) !void {
+    const H: u32 = FlashNextTp4.h; // 2560
+    const inter: u32 = 640;
+    const top_k: u32 = 8;
+    const n_exp: u32 = 16;
+    const vocab_loc: u32 = 62080;
+    const n_groups: u32 = H >> 7; // 20
+    try out.print("\n--- [6/6] MTP Decode (m=1, H={d}, inter={d}, top_k={d}, V={d}) ---\n", .{ H, inter, top_k, vocab_loc });
+
+    const saved = arena.mark();
+    defer arena.reset(saved);
+
+    // 1 & 2. mtp_dense_w8a16 (m=4 fc_hidden, m=1 q/o_proj)
+    {
+        const n_rows: u32 = H;
+        const k_cols: u32 = H;
+        const x_h = try allocator.alloc(u16, 4 * k_cols);
+        defer allocator.free(x_h);
+        qwen4_test.fillDetF16(x_h, 0xC101, 0.02);
+        const w_u8_h = try allocator.alloc(u8, @as(usize, n_rows) * k_cols);
+        defer allocator.free(w_u8_h);
+        var rng: u32 = 0xC201;
+        for (w_u8_h) |*b| b.* = @intCast((xs32(&rng) % 127) + 64);
+        const w_sc_h = try allocator.alloc(f32, n_rows);
+        defer allocator.free(w_sc_h);
+        for (w_sc_h) |*s| s.* = 0.01;
+
+        const x_d = try arena.allocUpload(device, std.mem.sliceAsBytes(x_h), 256);
+        const w_d = try arena.allocUpload(device, w_u8_h, 256);
+        const sc_d = try arena.allocUpload(device, std.mem.sliceAsBytes(w_sc_h), 256);
+        const out_d = try arena.alloc(4 * @as(usize, n_rows) * 2, 256);
+        const dense_bytes = @as(f64, @floatFromInt(@as(usize, n_rows) * k_cols + @as(usize, n_rows) * 4));
+
+        for ([_]struct { label: []const u8, m: u32 }{
+            .{ .label = "mtp_dense_w8_m4", .m = 4 },
+            .{ .label = "mtp_dense_w8_m1", .m = 1 },
+        }) |dc| {
+            const da = abi.Hix2Qwen4MtpDenseW8Args{
+                .x_va = x_d.va,
+                .w_u8_va = w_d.va,
+                .w_scale_va = sc_d.va,
+                .out_va = out_d.va,
+                .m_tokens = dc.m,
+                .n_rows = n_rows,
+                .k_cols = k_cols,
+                .pad = 0,
+            };
+            const st = try benchKernelList(device, q, sig, pool, sys_freq, iters, &.{.{
+                .kern = bk.mtp_dense_w8a16,
+                .grid = .{ (n_rows + 3) / 4, (dc.m + 3) / 4, 1 },
+                .block = .{ 128, 1, 1 },
+                .args_bytes = std.mem.asBytes(&da),
+            }});
+            try out.print("  {s:<28} M={d:4} N={d:4} K={d:4} it={d:3} | avg={d:8.2} us  best={d:8.2} us  wall={d:8.2} us | {d:6.2} GB/s ({d:.2} MB)\n", .{
+                dc.label, dc.m, n_rows, k_cols, iters, st.avg_us, st.best_us, st.wall_avg_us, dense_bytes / (st.avg_us * 1.0e3), dense_bytes / 1.0e6,
+            });
+        }
+    }
+
+    // 3 & 4. mtp_moe_gate_up_swiglu_w8a16 and mtp_moe_down_w8a16 + moe_combine
+    arena.reset(saved);
+    {
+        const m: u32 = 1;
+        const x_h = try allocator.alloc(u16, H);
+        defer allocator.free(x_h);
+        qwen4_test.fillDetF16(x_h, 0xC301, 0.02);
+        const w13_u8_h = try allocator.alloc(u8, @as(usize, n_exp) * (2 * inter) * H);
+        defer allocator.free(w13_u8_h);
+        var rng: u32 = 0xC302;
+        for (w13_u8_h) |*b| b.* = @intCast((xs32(&rng) % 127) + 64);
+        const w13_sc_h = try allocator.alloc(f32, @as(usize, n_exp) * (2 * inter));
+        defer allocator.free(w13_sc_h);
+        for (w13_sc_h) |*s| s.* = 0.0005;
+        const w2_u8_h = try allocator.alloc(u8, @as(usize, n_exp) * H * inter);
+        defer allocator.free(w2_u8_h);
+        for (w2_u8_h) |*b| b.* = @intCast((xs32(&rng) % 127) + 64);
+        const w2_sc_h = try allocator.alloc(f32, @as(usize, n_exp) * H);
+        defer allocator.free(w2_sc_h);
+        for (w2_sc_h) |*s| s.* = 0.0005;
+        var rids_h: [top_k]u32 = undefined;
+        var rwts_h: [top_k]f32 = undefined;
+        for (0..top_k) |k| {
+            rids_h[k] = @intCast((k * 2) % n_exp);
+            rwts_h[k] = 1.0 / @as(f32, @floatFromInt(top_k));
+        }
+
+        const x_d = try arena.allocUpload(device, std.mem.sliceAsBytes(x_h), 256);
+        const w13_d = try arena.allocUpload(device, w13_u8_h, 256);
+        const w13_sc_d = try arena.allocUpload(device, std.mem.sliceAsBytes(w13_sc_h), 256);
+        const w2_d = try arena.allocUpload(device, w2_u8_h, 256);
+        const w2_sc_d = try arena.allocUpload(device, std.mem.sliceAsBytes(w2_sc_h), 256);
+        const rids_d = try arena.allocUpload(device, std.mem.sliceAsBytes(&rids_h), 256);
+        const rwts_d = try arena.allocUpload(device, std.mem.sliceAsBytes(&rwts_h), 256);
+        const gu_d = try arena.alloc(@as(usize, top_k) * inter * 2, 256);
+        const r_out_d = try arena.alloc(@as(usize, top_k) * H * 2, 256);
+        const sh_out_h = try allocator.alloc(u16, H);
+        defer allocator.free(sh_out_h);
+        qwen4_test.fillDetF16(sh_out_h, 0xC309, 0.02);
+        const sh_out_d = try arena.allocUpload(device, std.mem.sliceAsBytes(sh_out_h), 256);
+        const sh_gw_d = try arena.allocUpload(device, std.mem.sliceAsBytes(x_h), 256);
+        const sub_out_d = try arena.alloc(H * 2, 256);
+
+        const gu_args = abi.Hix2Qwen4MtpMoeGateUpW8Args{
+            .x_va = x_d.va,
+            .w13_u8_va = w13_d.va,
+            .w13_scale_va = w13_sc_d.va,
+            .router_ids_va = rids_d.va,
+            .out_va = gu_d.va,
+            .m_tokens = m,
+            .top_k = top_k,
+            .hidden_size = H,
+            .inter_size = inter,
+        };
+        const st_gu = try benchKernelList(device, q, sig, pool, sys_freq, iters, &.{.{
+            .kern = bk.mtp_moe_gate_up_w8a16,
+            .grid = .{ (inter + 1) / 2, m * top_k, 1 },
+            .block = .{ 64, 1, 1 },
+            .args_bytes = std.mem.asBytes(&gu_args),
+        }});
+        const gu_bytes = @as(f64, @floatFromInt(@as(usize, top_k) * (2 * inter * H + 2 * inter * 4)));
+        try out.print("  {s:<28} K={d:4} N={d:4} H={d:4} it={d:3} | avg={d:8.2} us  best={d:8.2} us  wall={d:8.2} us | {d:6.2} GB/s ({d:.2} MB)\n", .{
+            "mtp_moe_gu_w8_m1", top_k, inter, H, iters, st_gu.avg_us, st_gu.best_us, st_gu.wall_avg_us, gu_bytes / (st_gu.avg_us * 1.0e3), gu_bytes / 1.0e6,
+        });
+
+        const dn_args = abi.Hix2Qwen4MtpMoeDownW8Args{
+            .x_va = gu_d.va,
+            .w2_u8_va = w2_d.va,
+            .w2_scale_va = w2_sc_d.va,
+            .router_ids_va = rids_d.va,
+            .out_va = r_out_d.va,
+            .m_tokens = m,
+            .top_k = top_k,
+            .hidden_size = H,
+            .inter_size = inter,
+        };
+        const cb_args = abi.Hix2Qwen4MoeCombineArgs{
+            .x_va = x_d.va,
+            .routed_outs_va = r_out_d.va,
+            .shared_out_va = sh_out_d.va,
+            .shared_gate_w_va = sh_gw_d.va,
+            .router_wts_va = rwts_d.va,
+            .out_va = sub_out_d.va,
+            .m_tokens = m,
+            .hidden_size = H,
+            .top_k = top_k,
+            .pad = 0,
+        };
+        const st_dn = try benchKernelList(device, q, sig, pool, sys_freq, iters, &.{
+            .{
+                .kern = bk.mtp_moe_down_w8a16,
+                .grid = .{ (H + 1) / 2, m * top_k, 1 },
+                .block = .{ 64, 1, 1 },
+                .args_bytes = std.mem.asBytes(&dn_args),
+            },
+            .{
+                .kern = bk.moe_combine,
+                .grid = .{ m, 1, 1 },
+                .block = .{ 256, 1, 1 },
+                .args_bytes = std.mem.asBytes(&cb_args),
+            },
+        });
+        const dn_bytes = @as(f64, @floatFromInt(@as(usize, top_k) * (H * inter + H * 4)));
+        try out.print("  {s:<28} K={d:4} H={d:4} I={d:4} it={d:3} | avg={d:8.2} us  best={d:8.2} us  wall={d:8.2} us | {d:6.2} GB/s ({d:.2} MB)\n", .{
+            "mtp_moe_dn+comb_w8_m1", top_k, H, inter, iters, st_dn.avg_us, st_dn.best_us, st_dn.wall_avg_us, dn_bytes / (st_dn.avg_us * 1.0e3), dn_bytes / 1.0e6,
+        });
+
+        // Fused vs unfused shared-expert gate+up+swiglu (m=1, N=320, K=2560)
+        const sh_inter: u32 = 320;
+        const sh_up_tmp_d = try arena.alloc(sh_inter * 2, 256);
+        const sh_gu_ref_d = try arena.alloc(sh_inter * 2, 256);
+        const sh_gu_fused_d = try arena.alloc(sh_inter * 2, 256);
+        const w_g_va = w13_d.va;
+        const w_g_sc = w13_sc_d.va;
+        const w_u_va = w13_d.va + @as(u64, inter) * H;
+        const w_u_sc = w13_sc_d.va + @as(u64, inter) * 4;
+        const sg_da = abi.Hix2Qwen4MtpDenseW8Args{
+            .x_va = x_d.va,
+            .w_u8_va = w_g_va,
+            .w_scale_va = w_g_sc,
+            .out_va = sh_gu_ref_d.va,
+            .m_tokens = m,
+            .n_rows = sh_inter,
+            .k_cols = H,
+            .pad = 0,
+        };
+        const su_da = abi.Hix2Qwen4MtpDenseW8Args{
+            .x_va = x_d.va,
+            .w_u8_va = w_u_va,
+            .w_scale_va = w_u_sc,
+            .out_va = sh_up_tmp_d.va,
+            .m_tokens = m,
+            .n_rows = sh_inter,
+            .k_cols = H,
+            .pad = 0,
+        };
+        const sw_da = abi.Hix2Qwen4MtpSwigluArgs{
+            .gate_va = sh_gu_ref_d.va,
+            .up_va = sh_up_tmp_d.va,
+            .out_va = sh_gu_ref_d.va,
+            .n_elems = sh_inter,
+            .pad = 0,
+        };
+        const gusw_da = abi.Hix2Qwen4MtpDenseGateUpSwigluW8Args{
+            .x_va = x_d.va,
+            .w_gate_u8_va = w_g_va,
+            .w_gate_scale_va = w_g_sc,
+            .w_up_u8_va = w_u_va,
+            .w_up_scale_va = w_u_sc,
+            .out_va = sh_gu_fused_d.va,
+            .m_tokens = m,
+            .n_rows = sh_inter,
+            .k_cols = H,
+            .pad = 0,
+        };
+        const st_sh_unfused = try benchKernelList(device, q, sig, pool, sys_freq, iters, &.{
+            .{ .kern = bk.mtp_dense_w8a16, .grid = .{ (sh_inter + 3) / 4, 1, 1 }, .block = .{ 128, 1, 1 }, .args_bytes = std.mem.asBytes(&sg_da) },
+            .{ .kern = bk.mtp_dense_w8a16, .grid = .{ (sh_inter + 3) / 4, 1, 1 }, .block = .{ 128, 1, 1 }, .args_bytes = std.mem.asBytes(&su_da) },
+            .{ .kern = bk.mtp_swiglu, .grid = .{ ((sh_inter >> 2) + 255) / 256, 1, 1 }, .block = .{ 256, 1, 1 }, .args_bytes = std.mem.asBytes(&sw_da) },
+        });
+        const st_sh_fused = try benchKernelList(device, q, sig, pool, sys_freq, iters, &.{.{
+            .kern = bk.mtp_dense_gate_up_swiglu_w8a16,
+            .grid = .{ (sh_inter + 3) / 4, 1, 1 },
+            .block = .{ 128, 1, 1 },
+            .args_bytes = std.mem.asBytes(&gusw_da),
+        }});
+        try device.submitKernelEx(q, bk.mtp_dense_w8a16, .{ (sh_inter + 3) / 4, 1, 1 }, .{ 128, 1, 1 }, 0, std.mem.asBytes(&sg_da), null, batchDispatchOpts(false));
+        try device.submitKernelEx(q, bk.mtp_dense_w8a16, .{ (sh_inter + 3) / 4, 1, 1 }, .{ 128, 1, 1 }, 0, std.mem.asBytes(&su_da), null, batchDispatchOpts(false));
+        try device.submitKernelEx(q, bk.mtp_swiglu, .{ ((sh_inter >> 2) + 255) / 256, 1, 1 }, .{ 256, 1, 1 }, 0, std.mem.asBytes(&sw_da), null, batchDispatchOpts(false));
+        try device.submitKernelEx(q, bk.mtp_dense_gate_up_swiglu_w8a16, .{ (sh_inter + 3) / 4, 1, 1 }, .{ 128, 1, 1 }, 0, std.mem.asBytes(&gusw_da), sig, batchDispatchOpts(true));
+        try device.waitSignal(q, sig, 10_000_000_000);
+        var sh_ref_h: [sh_inter]u16 = undefined;
+        var sh_fus_h: [sh_inter]u16 = undefined;
+        try arena.copyOut(device, std.mem.sliceAsBytes(&sh_ref_h), sh_gu_ref_d);
+        try arena.copyOut(device, std.mem.sliceAsBytes(&sh_fus_h), sh_gu_fused_d);
+        var sh_max_abs: f64 = 0.0;
+        var sh_diff_sq: f64 = 0.0;
+        var sh_ref_sq: f64 = 0.0;
+        for (0..sh_inter) |i| {
+            const rv = util.common.f16BitsToF64(sh_ref_h[i]);
+            const fv = util.common.f16BitsToF64(sh_fus_h[i]);
+            const d = @abs(rv - fv);
+            if (d > sh_max_abs) sh_max_abs = d;
+            sh_diff_sq += d * d;
+            sh_ref_sq += rv * rv;
+        }
+        const sh_rel_l2 = @sqrt(sh_diff_sq / @max(sh_ref_sq, 1.0e-12));
+        try out.print("  {s:<28} M=   1 N= 320 K=2560 it={d:3} | avg={d:8.2} us  wall={d:8.2} us (vs unfused avg={d:6.2} wall={d:6.2}, max_abs={e:.2}, rel_l2={e:.2})\n", .{
+            "mtp_sh_gu_swiglu_fused", iters, st_sh_fused.avg_us, st_sh_fused.wall_avg_us, st_sh_unfused.avg_us, st_sh_unfused.wall_avg_us, sh_max_abs, sh_rel_l2,
+        });
+        if (sh_max_abs >= 1.0e-2 or sh_rel_l2 >= 2.0e-3 or std.math.isNan(sh_max_abs) or std.math.isNan(sh_rel_l2)) return error.VerificationFailed;
+
+        // Fused vs unfused embed_int8 + gemma_rmsnorm (m=1, H=2560)
+        const emb_vocab: u32 = 256;
+        const tok_id_h = [_]u32{42};
+        const emb_i8_h = try allocator.alloc(i8, @as(usize, emb_vocab) * H);
+        defer allocator.free(emb_i8_h);
+        var e_rng: u32 = 0xE501;
+        for (emb_i8_h) |*v| v.* = @intCast(@as(i32, @intCast(xs32(&e_rng) % 200)) - 100);
+        const emb_sc_h = try allocator.alloc(u16, emb_vocab);
+        defer allocator.free(emb_sc_h);
+        qwen4_test.fillDetF16(emb_sc_h, 0xE502, 0.02);
+        const norm_w_h = try allocator.alloc(u16, H);
+        defer allocator.free(norm_w_h);
+        qwen4_test.fillDetF16(norm_w_h, 0xE503, 0.1);
+
+        const tid_d = try arena.allocUpload(device, std.mem.sliceAsBytes(&tok_id_h), 256);
+        const ei8_d = try arena.allocUpload(device, std.mem.sliceAsBytes(emb_i8_h), 256);
+        const esc_d = try arena.allocUpload(device, std.mem.sliceAsBytes(emb_sc_h), 256);
+        const nw_d = try arena.allocUpload(device, std.mem.sliceAsBytes(norm_w_h), 256);
+        const emb_tmp_d = try arena.alloc(H * 2, 256);
+        const emb_ref_d = try arena.alloc(H * 2, 256);
+        const emb_fus_d = try arena.alloc(H * 2, 256);
+
+        const em_da = abi.Hix2Qwen4EmbedInt8Args{
+            .tok_ids_va = tid_d.va,
+            .row_i8_va = ei8_d.va,
+            .row_scale_va = esc_d.va,
+            .out_f16_va = emb_tmp_d.va,
+            .m_tokens = m,
+            .hidden_size = H,
+            .vocab_size = emb_vocab,
+            .pad = 0,
+        };
+        const gn_da = abi.Hix2Qwen4MtpGemmaNormArgs{
+            .x_va = emb_tmp_d.va,
+            .weight_va = nw_d.va,
+            .out_va = emb_ref_d.va,
+            .m_tokens = m,
+            .dim = H,
+            .eps = 1.0e-6,
+            .pad = 0,
+        };
+        const eg_da = abi.Hix2Qwen4MtpEmbedGemmaNormArgs{
+            .tok_ids_va = tid_d.va,
+            .row_i8_va = ei8_d.va,
+            .row_scale_va = esc_d.va,
+            .norm_w_va = nw_d.va,
+            .out_va = emb_fus_d.va,
+            .m_tokens = m,
+            .hidden_size = H,
+            .vocab_size = emb_vocab,
+            .eps = 1.0e-6,
+        };
+        const st_em_unfused = try benchKernelList(device, q, sig, pool, sys_freq, iters, &.{
+            .{ .kern = bk.embed_int8, .grid = .{ 1, H / 256, 1 }, .block = .{ 256, 1, 1 }, .args_bytes = std.mem.asBytes(&em_da) },
+            .{ .kern = bk.mtp_gemma_rmsnorm, .grid = .{ 1, 1, 1 }, .block = .{ 256, 1, 1 }, .args_bytes = std.mem.asBytes(&gn_da) },
+        });
+        const st_em_fused = try benchKernelList(device, q, sig, pool, sys_freq, iters, &.{.{
+            .kern = bk.mtp_embed_gemma_norm,
+            .grid = .{ 1, 1, 1 },
+            .block = .{ 256, 1, 1 },
+            .args_bytes = std.mem.asBytes(&eg_da),
+        }});
+        try device.submitKernelEx(q, bk.embed_int8, .{ 1, H / 256, 1 }, .{ 256, 1, 1 }, 0, std.mem.asBytes(&em_da), null, batchDispatchOpts(false));
+        try device.submitKernelEx(q, bk.mtp_gemma_rmsnorm, .{ 1, 1, 1 }, .{ 256, 1, 1 }, 0, std.mem.asBytes(&gn_da), null, batchDispatchOpts(false));
+        try device.submitKernelEx(q, bk.mtp_embed_gemma_norm, .{ 1, 1, 1 }, .{ 256, 1, 1 }, 0, std.mem.asBytes(&eg_da), sig, batchDispatchOpts(true));
+        try device.waitSignal(q, sig, 10_000_000_000);
+        const e_ref_h = try allocator.alloc(u16, H);
+        defer allocator.free(e_ref_h);
+        const e_fus_h = try allocator.alloc(u16, H);
+        defer allocator.free(e_fus_h);
+        try arena.copyOut(device, std.mem.sliceAsBytes(e_ref_h), emb_ref_d);
+        try arena.copyOut(device, std.mem.sliceAsBytes(e_fus_h), emb_fus_d);
+        var e_max_abs: f64 = 0.0;
+        for (0..H) |i| {
+            const d = @abs(util.common.f16BitsToF64(e_ref_h[i]) - util.common.f16BitsToF64(e_fus_h[i]));
+            if (d > e_max_abs) e_max_abs = d;
+        }
+        try out.print("  {s:<28} M=   1 H=2560        it={d:3} | avg={d:8.2} us  wall={d:8.2} us (vs unfused avg={d:6.2} wall={d:6.2}, max_abs={e:.2})\n", .{
+            "mtp_embed_gemma_norm", iters, st_em_fused.avg_us, st_em_fused.wall_avg_us, st_em_unfused.avg_us, st_em_unfused.wall_avg_us, e_max_abs,
+        });
+        if (e_max_abs >= 1.0e-3 or std.math.isNan(e_max_abs)) return error.VerificationFailed;
+    }
+
+    // 5. mtp_q4_lm_argmax_part (V=62080, H=2560)
+    arena.reset(saved);
+    {
+        const x_h = try allocator.alloc(u16, H);
+        defer allocator.free(x_h);
+        qwen4_test.fillDetF16(x_h, 0xC401, 0.02);
+        const w_q4_words: usize = @as(usize, vocab_loc) * (H >> 3); // 8 weights per u32
+        const w_q4_h = try allocator.alloc(u32, w_q4_words);
+        defer allocator.free(w_q4_h);
+        var rng: u32 = 0xC402;
+        for (w_q4_h) |*w| w.* = xs32(&rng);
+        const w_sc_h = try allocator.alloc(u16, @as(usize, vocab_loc) * n_groups);
+        defer allocator.free(w_sc_h);
+        qwen4_test.fillDetF16(w_sc_h, 0xC403, 0.02);
+
+        const x_d = try arena.allocUpload(device, std.mem.sliceAsBytes(x_h), 256);
+        const w_d = try arena.allocUpload(device, std.mem.sliceAsBytes(w_q4_h), 256);
+        const sc_d = try arena.allocUpload(device, std.mem.sliceAsBytes(w_sc_h), 256);
+        const pval_d = try arena.alloc(256 * 4, 256);
+        const pidx_d = try arena.alloc(256 * 4, 256);
+
+        const n_parts: u32 = @min(@as(u32, 256), @max(@as(u32, 1), (vocab_loc + 255) / 256));
+        const q_args = abi.Hix2Qwen4MtpQ4LmArgmaxArgs{
+            .x_va = x_d.va,
+            .w_q4_va = w_d.va,
+            .w_scale_va = sc_d.va,
+            .part_val_va = pval_d.va,
+            .part_idx_va = pidx_d.va,
+            .vocab_local = vocab_loc,
+            .hidden_size = H,
+            .col_off = 0,
+            .seed = abi.HIX2_SEED_COL,
+            .rot_in = 128,
+            .pad = 0,
+        };
+        const st_q4 = try benchKernelList(device, q, sig, pool, sys_freq, iters, &.{.{
+            .kern = bk.mtp_q4_lm_argmax_part,
+            .grid = .{ n_parts, 1, 1 },
+            .block = .{ 256, 1, 1 },
+            .args_bytes = std.mem.asBytes(&q_args),
+        }});
+        const q4_bytes = @as(f64, @floatFromInt(w_q4_words * 4 + @as(usize, vocab_loc) * n_groups * 2));
+        try out.print("  {s:<28} M=   1 V={d:5} H={d:4} it={d:3} | avg={d:8.2} us  best={d:8.2} us  wall={d:8.2} us | {d:6.2} GB/s ({d:.2} MB)\n", .{
+            "mtp_q4_lm_argmax", vocab_loc, H, iters, st_q4.avg_us, st_q4.best_us, st_q4.wall_avg_us, q4_bytes / (st_q4.avg_us * 1.0e3), q4_bytes / 1.0e6,
+        });
+    }
+}
+
+fn collectVerifyBenchTokens(
+    allocator: std.mem.Allocator,
+    eng: *Qwen4Engine,
+    prompt: []const u32,
+    max_tokens: u32,
+) ![]u32 {
+    var toks = std.ArrayList(u32).empty;
+    errdefer toks.deinit(allocator);
+    const id = try eng.enqueue(prompt, &.{}, .{ .max_tokens = max_tokens, .temperature = 0.0 }, null);
+    var done = false;
+    var guard: usize = 0;
+    while (!done) {
+        if (guard > 4096) return error.Timeout;
+        guard += 1;
+        _ = try eng.step();
+        const ds = try eng.takeDeltas(allocator);
+        defer allocator.free(ds);
+        for (ds) |d| {
+            if (d.req_id != id) continue;
+            if (!d.finished or d.finish_reason.len == 0 or d.completion_tokens > toks.items.len) {
+                try toks.append(allocator, d.token_id);
+            }
+            if (d.finished) done = true;
+        }
+    }
+    return try toks.toOwnedSlice(allocator);
+}
+
+fn benchVerifyMegaGroup(
+    allocator: std.mem.Allocator,
+    io: std.Io,
+    device: hal.DeviceHAL,
+    q: hal.QueueHandle,
+    sig: *hal.Signal,
+    hsaco_dir: []const u8,
+    topo: hal.TopologyInfo,
+    mem_kind: hal.MemKind,
+    gpu_list: []const u32,
+    sys_freq: u64,
+    iters_heavy: u32,
+    out: *std.Io.Writer,
+) !void {
+    const w: usize = gpu_list.len;
+    if (w != 4) {
+        try out.print("\n--- [7/7] Verify Megakernel (skipped: requires TP=4, got {d}) ---\n", .{w});
+        return;
+    }
+    try out.print("\n--- [7/7] Verify Megakernel (m=6, Flash-Next prod codebooks, TP=4) ---\n", .{});
+
+    const vm_dir = try util.common.createPrivateTmpDir(allocator, "/tmp/hix2_q4kb_vm");
+    defer {
+        inline for (.{ "config.json", "model.safetensors", "mtp.safetensors", "model.hix2pack" }) |fname| {
+            if (std.fmt.allocPrintSentinel(allocator, "{s}/{s}", .{ vm_dir, fname }, 0)) |p| {
+                defer allocator.free(p);
+                _ = linux.unlink(p.ptr);
+            } else |_| {}
+        }
+        if (allocator.allocSentinel(u8, vm_dir.len, 0)) |dz| {
+            defer allocator.free(dz);
+            @memcpy(dz, vm_dir);
+            _ = linux.rmdir(dz.ptr);
+        } else |_| {}
+        allocator.free(vm_dir);
+    }
+    const vm_pack_path = try std.fmt.allocPrint(allocator, "{s}/model.hix2pack", .{vm_dir});
+    defer allocator.free(vm_pack_path);
+    const vm_mtp_path = try std.fmt.allocPrint(allocator, "{s}/mtp.safetensors", .{vm_dir});
+    defer allocator.free(vm_mtp_path);
+
+    const fn_vocab: usize = 256;
+    const fn_inter: usize = 640;
+    const fn_n_exp: usize = 64;
+    try pack_qwen4_test.writeSyntheticQwen4V61FlashNextProdSafetensors(allocator, vm_dir, fn_vocab, fn_inter, fn_n_exp, 4);
+    {
+        var discard_buf: [256]u8 = undefined;
+        var disc = std.Io.Writer.Discarding.init(&discard_buf);
+        _ = try pack_qwen4.packQwen4CheckpointAtomicOpts(allocator, vm_dir, vm_pack_path, false, &disc.writer);
+    }
+    try pack_qwen4_test.writeSyntheticQwen4MtpSafetensorsEx(allocator, vm_dir, "mtp.safetensors", fn_inter, fn_n_exp, 0xF1A5, 2560, 320, 24);
+
+    const vm_prompt = [_]u32{ 5, 19, 42, 7, 99, 13, 27, 61 };
+    const parity_gen: u32 = 6;
+
+    const eager_toks = blk_e: {
+        var eng_e = try Qwen4Engine.initFromPackTp(allocator, io, device, q, sig, hsaco_dir, mem_kind, vm_pack_path, .{
+            .max_seq_len = 64,
+            .max_chunk = 32,
+            .max_active_seqs = 2,
+            .served_model_name = "qwen4-vm-bench-eager",
+            .ple_storage = .ram,
+            .enable_megakernel = false,
+            .speculator_mode = .none,
+        }, 4, topo, gpu_list, null);
+        defer eng_e.deinit();
+        break :blk_e try collectVerifyBenchTokens(allocator, eng_e, &vm_prompt, parity_gen);
+    };
+    defer allocator.free(eager_toks);
+
+    var eng_vm = try Qwen4Engine.initFromPackTp(allocator, io, device, q, sig, hsaco_dir, mem_kind, vm_pack_path, .{
+        .max_seq_len = 64,
+        .max_chunk = 32,
+        .max_active_seqs = 2,
+        .served_model_name = "qwen4-vm-bench",
+        .ple_storage = .ram,
+        .enable_megakernel = true,
+        .speculator_mode = .mtp,
+        .mtp_model_path = vm_mtp_path,
+    }, 4, topo, gpu_list, null);
+    defer eng_vm.deinit();
+
+    if (eng_vm.verify_mega_worker == null or eng_vm.mtp == null) return error.VerificationFailed;
+    for (eng_vm.mtp.?.slots) |*ms| {
+        ms.sched.max_draft = 5;
+        ms.sched.probe_k = 5;
+        ms.sched.ema_accept = 1.0;
+    }
+
+    const vm_toks = try collectVerifyBenchTokens(allocator, eng_vm, &vm_prompt, parity_gen);
+    defer allocator.free(vm_toks);
+    const vm_steps_par = eng_vm.verify_mega_worker.?.steps_executed;
+    const spec_steps_par = eng_vm.total_spec_steps;
+    if (!std.mem.eql(u32, eager_toks, vm_toks) or vm_steps_par == 0 or spec_steps_par == 0) {
+        try out.print(
+            "  [FAIL] verify_mega_m6 parity: vm_steps={d} spec_steps={d}\n    eager={any}\n    vm   ={any}\n",
+            .{ vm_steps_par, spec_steps_par, eager_toks, vm_toks },
+        );
+        return error.VerificationFailed;
+    }
+
+    // Prepare clean KV/GDN state at pos=8 and steady-state PLE buffer for 6 tokens.
+    const sl0 = &eng_vm.slots[0];
+    sl0.history.clearRetainingCapacity();
+    try eng_vm.zeroSlotState(sl0);
+    try sl0.history.appendSlice(allocator, &vm_prompt);
+    _ = try eng_vm.forwardChunk(sl0, &vm_prompt, 0, true, .{ .max_tokens = 16, .temperature = 0.0 });
+    const bench_toks = [_]u32{ 11, 22, 33, 44, 55, 66 };
+    try sl0.history.appendSlice(allocator, &bench_toks);
+
+    const mc = &eng_vm.w.mc;
+    const m_ver: u32 = 6;
+    const ple_buf_idx: u32 = 0;
+    if (eng_vm.w.num_ple_layers > 0) {
+        const ple_dim: usize = mc.ple_embed_dim;
+        const ple_e_stride: usize = types.pleEStrideBytes(m_ver, ple_dim);
+        const ng_eos: u32 = mc.eos_token_id orelse mc.eosTokenSlice()[0];
+        if (eng_vm.ple_worker.use_async) {
+            eng_vm.batch_ple_slices[0] = .{
+                .history_ptr = sl0.history.items.ptr,
+                .history_len = sl0.history.items.len,
+                .pos_start = @intCast(vm_prompt.len),
+                .tok_off = 0,
+                .len = m_ver,
+            };
+            try eng_vm.ple_worker.startJob(ple_buf_idx, m_ver, ple_e_stride, ng_eos, eng_vm.batch_ple_slices[0..1]);
+            try eng_vm.ple_worker.waitDone();
+        } else {
+            const rid_stride: usize = @as(usize, mc.ngram_size) * @as(usize, mc.heads_per_ngram);
+            for (eng_vm.w.layers) |*lw| {
+                const pw = if (lw.ple) |*p| p else continue;
+                const n_ng_heads: usize = pw.ngram_offsets.len;
+                const rids_slice = eng_vm.host_ngram_rids[lw.ple_idx * rid_stride ..][0 .. m_ver * n_ng_heads];
+                const e_slice = eng_vm.host_ngram_f16[lw.ple_idx * (ple_e_stride / 2) ..][0 .. m_ver * ple_dim];
+                try ngram.computeNgramRowIdsFromHistory(
+                    sl0.history.items,
+                    @intCast(vm_prompt.len),
+                    m_ver,
+                    ng_eos,
+                    mc.ngram_size,
+                    mc.heads_per_ngram,
+                    pw.layer_multipliers,
+                    pw.ngram_vocab_sizes,
+                    pw.ngram_offsets,
+                    rids_slice,
+                );
+                switch (pw.ngram_backing) {
+                    .ram => |rb| try ngram.gatherInt8ShardsToF16(rids_slice, rb.views, pw.ngram_spec, e_slice),
+                    .disk => {},
+                }
+            }
+            const up_bytes = (eng_vm.w.num_ple_layers - 1) * ple_e_stride + m_ver * ple_dim * 2;
+            for (0..w) |r| {
+                const rk = eng_vm.rankAt(r);
+                try rk.scratch_arena.copyIn(device, rk.scratch.ple_e, std.mem.sliceAsBytes(eng_vm.host_ngram_f16)[0..up_bytes]);
+            }
+        }
+    }
+
+    const n_warm: u32 = 3;
+    const n_iters: u32 = @max(@as(u32, 8), @min(iters_heavy, 20));
+    var sum_ticks: u64 = 0;
+    var best_ticks: u64 = std.math.maxInt(u64);
+    var sum_wall_ns: i128 = 0;
+
+    for (0..(n_warm + n_iters)) |it| {
+        const tw0 = nowNs();
+        var vseqs: [abi.HIX2_TP_MAX_WORLD]u64 = @splat(0);
+        for (0..w) |r| {
+            vseqs[r] = try eng_vm.verifyMegaWorkerAt(r).launchRunOnceStep(
+                m_ver,
+                0,
+                @intCast(vm_prompt.len),
+                0,
+                false,
+                false,
+                @backingInt(eng_vm.cfg.kv_mode),
+                ple_buf_idx,
+                mc.final_logit_softcapping,
+                bench_toks,
+            );
+        }
+        var cyc: u64 = 0;
+        for (0..w) |r| {
+            const vout = try eng_vm.verifyMegaWorkerAt(r).finishRunOnceStep(vseqs[r]);
+            if (r == 0) cyc = vout.cycles;
+        }
+        const tw1 = nowNs();
+        if (it >= n_warm) {
+            sum_ticks += cyc;
+            if (cyc < best_ticks) best_ticks = cyc;
+            sum_wall_ns += (tw1 - tw0);
+        }
+    }
+
+    const gpu_avg_us = ticksToUs(sum_ticks, sys_freq) / @as(f64, @floatFromInt(n_iters));
+    const gpu_best_us = ticksToUs(best_ticks, sys_freq);
+    const wall_avg_us = @as(f64, @floatFromInt(sum_wall_ns)) / (@as(f64, @floatFromInt(n_iters)) * 1.0e3);
+    const proj_48l_ms = gpu_avg_us * 12.0 / 1000.0;
+    try out.print(
+        "  {s:<28} M=   6 H=2560 tok_k=10 it={d:3} | avg={d:8.2} us  best={d:8.2} us  wall={d:8.2} us | proj_48L={d:6.2} ms (parity {d}/{d})\n",
+        .{ "verify_mega_m6_4L_prod", n_iters, gpu_avg_us, gpu_best_us, wall_avg_us, proj_48l_ms, parity_gen, parity_gen },
+    );
+}
+
 pub fn runBenchQwen4Kernels(
     allocator: std.mem.Allocator,
     io: std.Io,
@@ -1775,19 +2571,24 @@ pub fn runBenchQwen4Kernels(
     var pool = try SignalPool.init(allocator, device, @max(sig_cap, 2));
     defer pool.deinit(allocator);
 
-    const arena_bytes: usize = 768 * 1024 * 1024;
-    var arena = try arena_mod.VramArena.init(device, 0, arena_bytes, mem_kind);
-    defer arena.deinit(device);
+    var gdn_parity_ok = false;
+    {
+        const arena_bytes: usize = 768 * 1024 * 1024;
+        var arena = try arena_mod.VramArena.init(device, 0, arena_bytes, mem_kind);
+        defer arena.deinit(device);
 
-    try benchHi2Group(allocator, device, q, sig, &pool, gpu_tick_hz, &bk, &arena, iters_heavy, iters_light, out);
-    try benchHcGroup(allocator, device, q, sig, &pool, gpu_tick_hz, &bk, &arena, iters_heavy, iters_light, out);
-    const gdn_parity_ok = try benchGdnGroup(allocator, device, q, sig, &pool, gpu_tick_hz, &bk, &arena, cu_count, iters_heavy, out);
-    try benchQsaGroup(allocator, device, q, sig, &pool, gpu_tick_hz, &bk, &arena, iters_heavy, out);
-    if (topo.num_gpus > 1) {
-        try benchP2pGroup(allocator, io, device, hsaco_dir, topo, mem_kind, gpu_list, iters_heavy, iters_light, out);
-    } else {
-        try out.print("\n--- [5/5] P2P Collectives (skipped: single GPU) ---\n", .{});
+        try benchHi2Group(allocator, device, q, sig, &pool, gpu_tick_hz, &bk, &arena, iters_heavy, iters_light, out);
+        try benchHcGroup(allocator, device, q, sig, &pool, gpu_tick_hz, &bk, &arena, iters_heavy, iters_light, out);
+        gdn_parity_ok = try benchGdnGroup(allocator, device, q, sig, &pool, gpu_tick_hz, &bk, &arena, cu_count, iters_heavy, out);
+        try benchQsaGroup(allocator, device, q, sig, &pool, gpu_tick_hz, &bk, &arena, iters_heavy, out);
+        if (topo.num_gpus > 1) {
+            try benchP2pGroup(allocator, io, device, hsaco_dir, topo, mem_kind, gpu_list, iters_heavy, iters_light, out);
+        } else {
+            try out.print("\n--- [5/5] P2P Collectives (skipped: single GPU) ---\n", .{});
+        }
+        try benchMtpGroup(allocator, device, q, sig, &pool, gpu_tick_hz, &bk, &arena, iters_light, out);
     }
+    try benchVerifyMegaGroup(allocator, io, device, q, sig, hsaco_dir, topo, mem_kind, gpu_list, gpu_tick_hz, iters_heavy, out);
 
     const total_s = @as(f64, @floatFromInt(nowNs() - t_suite0)) / 1.0e9;
     try out.print("\n[{s}] qwen4-kernels complete in {d:.2} s\n", .{ if (gdn_parity_ok) "PASS" else "FAIL", total_s });

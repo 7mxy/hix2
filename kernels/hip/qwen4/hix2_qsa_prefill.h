@@ -55,6 +55,7 @@ __device__ __forceinline__ void hix2_qsa_swizzle_attn_grid(
     uint32_t& t_tile_out,
     uint32_t& kh_out,
     uint32_t& sp_out) {
+    (void)RastQ;
     const uint32_t nx = static_cast<uint32_t>(gridDim.x);
     const uint32_t ny = static_cast<uint32_t>(gridDim.y);
     const uint32_t nz = static_cast<uint32_t>(gridDim.z);
@@ -67,13 +68,10 @@ __device__ __forceinline__ void hix2_qsa_swizzle_attn_grid(
     const uint32_t wg_id =
         static_cast<uint32_t>(blockIdx.x) +
         nx * (static_cast<uint32_t>(blockIdx.y) + ny * static_cast<uint32_t>(blockIdx.z));
-    const uint32_t per_kh = nx * nz;
-    kh_out = wg_id / per_kh;
-    const uint32_t lb = wg_id % per_kh;
-    int tm = 0, sp = 0;
-    hix2_kir::kir_rasterize_tile<RastQ>(static_cast<int>(lb), static_cast<int>(nx), static_cast<int>(nz), tm, sp);
-    t_tile_out = static_cast<uint32_t>(tm);
-    sp_out = static_cast<uint32_t>(sp);
+    const uint32_t stripe = wg_id / nx;
+    t_tile_out = wg_id - stripe * nx;
+    kh_out = stripe / nz;
+    sp_out = stripe - kh_out * nz;
 }
 
 template <int Mask>
@@ -3581,14 +3579,14 @@ __device__ __forceinline__ void hix2_qsa_prefill_bm16_core(
                 ml_base[hs_idx * 2u + 1u] = l_run[i];
             }
             G_PTR(float) dst = acc_base + hs_idx * kD;
-            dst[d_base + 0u + col] = o_acc0[i];
-            dst[d_base + 16u + col] = o_acc1[i];
-            dst[d_base + 32u + col] = o_acc2[i];
-            dst[d_base + 48u + col] = o_acc3[i];
-            dst[d_base + 64u + col] = o_acc4[i];
-            dst[d_base + 80u + col] = o_acc5[i];
-            dst[d_base + 96u + col] = o_acc6[i];
-            dst[d_base + 112u + col] = o_acc7[i];
+            hix2_store_nt_f32(&dst[d_base + 0u + col], o_acc0[i]);
+            hix2_store_nt_f32(&dst[d_base + 16u + col], o_acc1[i]);
+            hix2_store_nt_f32(&dst[d_base + 32u + col], o_acc2[i]);
+            hix2_store_nt_f32(&dst[d_base + 48u + col], o_acc3[i]);
+            hix2_store_nt_f32(&dst[d_base + 64u + col], o_acc4[i]);
+            hix2_store_nt_f32(&dst[d_base + 80u + col], o_acc5[i]);
+            hix2_store_nt_f32(&dst[d_base + 96u + col], o_acc6[i]);
+            hix2_store_nt_f32(&dst[d_base + 112u + col], o_acc7[i]);
         }
     }
 }
@@ -4274,21 +4272,30 @@ __device__ __forceinline__ void hix2_qsa_prefill_bm16_rdna2_pass(
             if constexpr (!IsSplit) {
                 const float inv_l = (l_r > 0.0f) ? __builtin_amdgcn_rcpf(l_r) : 0.0f;
                 const uint64_t q_off = (static_cast<uint64_t>(pm.t0 + tq) * pm.num_q_heads + h) * kD + d_off_e;
-                G_CPTR(uint2) gate2 = reinterpret_cast<G_CPTR(uint2)>(reinterpret_cast<G_CPTR(uint16_t)>(pm.gate_va) + q_off);
+                G_CPTR(uint4) gate4 = reinterpret_cast<G_CPTR(uint4)>(reinterpret_cast<G_CPTR(uint16_t)>(pm.gate_va) + q_off);
                 G_PTR(uint2) out2 = reinterpret_cast<G_PTR(uint2)>(reinterpret_cast<G_PTR(uint16_t)>(pm.out_va) + q_off);
                 #pragma unroll
-                for (int i = 0; i < 8; ++i) {
-                    const uint2 g2 = gate2[i];
+                for (int i = 0; i < 4; ++i) {
+                    const uint4 g4 = hix2_load_uint4_slc(&gate4[i], 1u);
                     float g0, g1, g2f, g3;
-                    hix2_unpack_h2_word(g2.x, g0, g1);
-                    hix2_unpack_h2_word(g2.y, g2f, g3);
+                    hix2_unpack_h2_word(g4.x, g0, g1);
+                    hix2_unpack_h2_word(g4.y, g2f, g3);
                     const float s0 = __builtin_amdgcn_rcpf(1.0f + hw_exp2_f32(-g0 * HIX2_LOG2E));
                     const float s1 = __builtin_amdgcn_rcpf(1.0f + hw_exp2_f32(-g1 * HIX2_LOG2E));
                     const float s2 = __builtin_amdgcn_rcpf(1.0f + hw_exp2_f32(-g2f * HIX2_LOG2E));
                     const float s3 = __builtin_amdgcn_rcpf(1.0f + hw_exp2_f32(-g3 * HIX2_LOG2E));
-                    out2[i] = make_uint2(
-                        hix2_pack_h2_bits((o_acc[p][i][0] * inv_l) * s0, (o_acc[p][i][1] * inv_l) * s1),
-                        hix2_pack_h2_bits((o_acc[p][i][2] * inv_l) * s2, (o_acc[p][i][3] * inv_l) * s3));
+                    out2[2 * i] = make_uint2(
+                        hix2_pack_h2_bits((o_acc[p][2 * i][0] * inv_l) * s0, (o_acc[p][2 * i][1] * inv_l) * s1),
+                        hix2_pack_h2_bits((o_acc[p][2 * i][2] * inv_l) * s2, (o_acc[p][2 * i][3] * inv_l) * s3));
+                    hix2_unpack_h2_word(g4.z, g0, g1);
+                    hix2_unpack_h2_word(g4.w, g2f, g3);
+                    const float s4 = __builtin_amdgcn_rcpf(1.0f + hw_exp2_f32(-g0 * HIX2_LOG2E));
+                    const float s5 = __builtin_amdgcn_rcpf(1.0f + hw_exp2_f32(-g1 * HIX2_LOG2E));
+                    const float s6 = __builtin_amdgcn_rcpf(1.0f + hw_exp2_f32(-g2f * HIX2_LOG2E));
+                    const float s7 = __builtin_amdgcn_rcpf(1.0f + hw_exp2_f32(-g3 * HIX2_LOG2E));
+                    out2[2 * i + 1] = make_uint2(
+                        hix2_pack_h2_bits((o_acc[p][2 * i + 1][0] * inv_l) * s4, (o_acc[p][2 * i + 1][1] * inv_l) * s5),
+                        hix2_pack_h2_bits((o_acc[p][2 * i + 1][2] * inv_l) * s6, (o_acc[p][2 * i + 1][3] * inv_l) * s7));
                 }
             } else {
                 const uint64_t hs_idx = (static_cast<uint64_t>(pm.t0 + tq) * pm.num_q_heads + h) * pm.num_splits + pm.sp;
@@ -4297,11 +4304,10 @@ __device__ __forceinline__ void hix2_qsa_prefill_bm16_rdna2_pass(
                     ml[0] = (l_r > 0.0f) ? (m_r * kLn2) : -1.0e30f;
                     ml[1] = l_r;
                 }
-                G_PTR(f32x4) acc_dst = reinterpret_cast<G_PTR(f32x4)>(
-                    reinterpret_cast<G_PTR(float)>(pm.partial_acc_va) + hs_idx * kD + d_off_e);
+                G_PTR(float) acc_dst = reinterpret_cast<G_PTR(float)>(pm.partial_acc_va) + hs_idx * kD + d_off_e;
                 #pragma unroll
                 for (int i = 0; i < 8; ++i) {
-                    acc_dst[i] = o_acc[p][i];
+                    hix2_store_nt_f4(acc_dst + i * 4, o_acc[p][i][0], o_acc[p][i][1], o_acc[p][i][2], o_acc[p][i][3]);
                 }
             }
         }
@@ -4502,6 +4508,7 @@ __device__ __forceinline__ void hix2_qsa_prefill_bm16_rdna2_p1(
             G_CPTR(uint16_t) qp1 = q_ptr_base + (static_cast<uint64_t>(pm.t0 + (pk1 >> 3)) * pm.num_q_heads + (pm.kh * gqa + (pk1 & 7u))) * kD + d_off_q;
             const bool r0_ok = (slot_q * 2u < active_rows);
             const bool r1_ok = (slot_q * 2u + 1u < active_rows);
+            const uint32_t use_kv_slc = (gridDim.x <= 1u) ? 1u : 0u;
 
             #pragma nounroll
             for (uint32_t k_half = 0u; k_half < 2u; ++k_half) {
@@ -4509,8 +4516,8 @@ __device__ __forceinline__ void hix2_qsa_prefill_bm16_rdna2_p1(
                 if (k_abs < tile_n) {
                     G_CPTR(uint4) k4 = reinterpret_cast<G_CPTR(uint4)>(
                         kv_bytes + static_cast<uint64_t>(s_kp[k_abs]) * 512ull);
-                    *reinterpret_cast<uint4*>(&sKV.sK_half[key_loc * kKStride + seg16 * 16u]) = k4[seg16 * 2u];
-                    *reinterpret_cast<uint4*>(&sKV.sK_half[key_loc * kKStride + seg16 * 16u + 8u]) = k4[seg16 * 2u + 1u];
+                    *reinterpret_cast<uint4*>(&sKV.sK_half[key_loc * kKStride + seg16 * 16u]) = hix2_load_uint4_slc(&k4[seg16 * 2u], use_kv_slc);
+                    *reinterpret_cast<uint4*>(&sKV.sK_half[key_loc * kKStride + seg16 * 16u + 8u]) = hix2_load_uint4_slc(&k4[seg16 * 2u + 1u], use_kv_slc);
                 } else {
                     *reinterpret_cast<uint4*>(&sKV.sK_half[key_loc * kKStride + seg16 * 16u]) = make_uint4(0u, 0u, 0u, 0u);
                     *reinterpret_cast<uint4*>(&sKV.sK_half[key_loc * kKStride + seg16 * 16u + 8u]) = make_uint4(0u, 0u, 0u, 0u);
@@ -5036,21 +5043,30 @@ __device__ __forceinline__ void hix2_qsa_prefill_bm16_rdna2_p1(
                 if constexpr (!IsSplit) {
                     const float inv_l = (l_r > 0.0f) ? __builtin_amdgcn_rcpf(l_r) : 0.0f;
                     const uint64_t q_off = (static_cast<uint64_t>(pm.t0 + tq) * pm.num_q_heads + h) * kD + d_off_e;
-                    G_CPTR(uint2) gate2 = reinterpret_cast<G_CPTR(uint2)>(reinterpret_cast<G_CPTR(uint16_t)>(pm.gate_va) + q_off);
+                    G_CPTR(uint4) gate4 = reinterpret_cast<G_CPTR(uint4)>(reinterpret_cast<G_CPTR(uint16_t)>(pm.gate_va) + q_off);
                     G_PTR(uint2) out2 = reinterpret_cast<G_PTR(uint2)>(reinterpret_cast<G_PTR(uint16_t)>(pm.out_va) + q_off);
                     #pragma unroll
-                    for (int i = 0; i < 4; ++i) {
-                        const uint2 g2 = gate2[i];
+                    for (int i = 0; i < 2; ++i) {
+                        const uint4 g4 = hix2_load_uint4_slc(&gate4[i], 1u);
                         float g0, g1, g2f, g3;
-                        hix2_unpack_h2_word(g2.x, g0, g1);
-                        hix2_unpack_h2_word(g2.y, g2f, g3);
+                        hix2_unpack_h2_word(g4.x, g0, g1);
+                        hix2_unpack_h2_word(g4.y, g2f, g3);
                         const float s0 = __builtin_amdgcn_rcpf(1.0f + hw_exp2_f32(-g0 * HIX2_LOG2E));
                         const float s1 = __builtin_amdgcn_rcpf(1.0f + hw_exp2_f32(-g1 * HIX2_LOG2E));
                         const float s2 = __builtin_amdgcn_rcpf(1.0f + hw_exp2_f32(-g2f * HIX2_LOG2E));
                         const float s3 = __builtin_amdgcn_rcpf(1.0f + hw_exp2_f32(-g3 * HIX2_LOG2E));
-                        out2[i] = make_uint2(
-                            hix2_pack_h2_bits((o_acc[p][i][0] * inv_l) * s0, (o_acc[p][i][1] * inv_l) * s1),
-                            hix2_pack_h2_bits((o_acc[p][i][2] * inv_l) * s2, (o_acc[p][i][3] * inv_l) * s3));
+                        out2[2 * i] = make_uint2(
+                            hix2_pack_h2_bits((o_acc[p][2 * i][0] * inv_l) * s0, (o_acc[p][2 * i][1] * inv_l) * s1),
+                            hix2_pack_h2_bits((o_acc[p][2 * i][2] * inv_l) * s2, (o_acc[p][2 * i][3] * inv_l) * s3));
+                        hix2_unpack_h2_word(g4.z, g0, g1);
+                        hix2_unpack_h2_word(g4.w, g2f, g3);
+                        const float s4 = __builtin_amdgcn_rcpf(1.0f + hw_exp2_f32(-g0 * HIX2_LOG2E));
+                        const float s5 = __builtin_amdgcn_rcpf(1.0f + hw_exp2_f32(-g1 * HIX2_LOG2E));
+                        const float s6 = __builtin_amdgcn_rcpf(1.0f + hw_exp2_f32(-g2f * HIX2_LOG2E));
+                        const float s7 = __builtin_amdgcn_rcpf(1.0f + hw_exp2_f32(-g3 * HIX2_LOG2E));
+                        out2[2 * i + 1] = make_uint2(
+                            hix2_pack_h2_bits((o_acc[p][2 * i + 1][0] * inv_l) * s4, (o_acc[p][2 * i + 1][1] * inv_l) * s5),
+                            hix2_pack_h2_bits((o_acc[p][2 * i + 1][2] * inv_l) * s6, (o_acc[p][2 * i + 1][3] * inv_l) * s7));
                     }
                 } else {
                     const uint64_t hs_idx = (static_cast<uint64_t>(pm.t0 + tq) * pm.num_q_heads + h) * pm.num_splits + pm.sp;
@@ -5059,11 +5075,10 @@ __device__ __forceinline__ void hix2_qsa_prefill_bm16_rdna2_p1(
                         ml[0] = (l_r > 0.0f) ? (m_r * kLn2) : -1.0e30f;
                         ml[1] = l_r;
                     }
-                    G_PTR(f32x4) acc_dst = reinterpret_cast<G_PTR(f32x4)>(
-                        reinterpret_cast<G_PTR(float)>(pm.partial_acc_va) + hs_idx * kD + d_off_e);
+                    G_PTR(float) acc_dst = reinterpret_cast<G_PTR(float)>(pm.partial_acc_va) + hs_idx * kD + d_off_e;
                     #pragma unroll
                     for (int i = 0; i < 4; ++i) {
-                        acc_dst[i] = o_acc[p][i];
+                        hix2_store_nt_f4(acc_dst + i * 4, o_acc[p][i][0], o_acc[p][i][1], o_acc[p][i][2], o_acc[p][i][3]);
                     }
                 }
             }

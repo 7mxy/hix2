@@ -6,6 +6,7 @@ pub const RawAqlPacket = [64]u8;
 pub const PatchKind = enum(u8) {
     pos_u32,
     seq_len_u32,
+    last_pos_u32,
     rand_f32,
     ple_e_va_u64,
     base_bank_u32,
@@ -359,6 +360,10 @@ pub fn applyPatchesToSliceExWithLenAndBank(
                 const len_i: u32 = if (tok_len_per_seq) |tl| tl[si] else 1;
                 std.mem.writeInt(u32, hp[slot.kernarg_off..][0..4], pos_per_seq[si] + len_i, .little);
             },
+            .last_pos_u32 => {
+                const len_i: u32 = if (tok_len_per_seq) |tl| tl[si] else 1;
+                std.mem.writeInt(u32, hp[slot.kernarg_off..][0..4], pos_per_seq[si] + len_i - 1, .little);
+            },
             .rand_f32 => std.mem.writeInt(u32, hp[slot.kernarg_off..][0..4], @bitCast(rand_per_seq[si]), .little),
             .ple_e_va_u64 => std.mem.writeInt(u64, hp[slot.kernarg_off..][0..8], ple_base_va + @as(u64, si) * ple_stride_bytes, .little),
             .base_bank_u32 => std.mem.writeInt(u32, hp[slot.kernarg_off..][0..4], base_bank, .little),
@@ -406,6 +411,7 @@ test "aql_graph kernarg allocation, patching, and reset" {
     const patches = [_]PatchSlot{
         .{ .kernarg_off = 12, .seq_idx = 0, .kind = .pos_u32 },
         .{ .kernarg_off = 16, .seq_idx = 0, .kind = .seq_len_u32 },
+        .{ .kernarg_off = 20, .seq_idx = 0, .kind = .last_pos_u32 },
         .{ .kernarg_off = @intCast(off1 + 8), .seq_idx = 1, .kind = .rand_f32 },
         .{ .kernarg_off = 24, .seq_idx = 3, .kind = .ple_e_va_u64 },
     };
@@ -415,6 +421,7 @@ test "aql_graph kernarg allocation, patching, and reset" {
 
     try std.testing.expectEqual(@as(u32, 41), std.mem.readInt(u32, backing[12..16], .little));
     try std.testing.expectEqual(@as(u32, 42), std.mem.readInt(u32, backing[16..20], .little));
+    try std.testing.expectEqual(@as(u32, 41), std.mem.readInt(u32, backing[20..24], .little));
     const got_rand: f32 = @bitCast(std.mem.readInt(u32, backing[off1 + 8 ..][0..4], .little));
     try std.testing.expectApproxEqAbs(@as(f32, 0.75), got_rand, 1e-6);
     try std.testing.expectEqual(@as(u64, 0x1000_0600), std.mem.readInt(u64, backing[24..32], .little));
@@ -423,6 +430,7 @@ test "aql_graph kernarg allocation, patching, and reset" {
     applyPatchesToSliceExWithLen(&backing, &patches, &positions, &tok_lens, &rands, 0x1000_0000, 0x200);
     try std.testing.expectEqual(@as(u32, 41), std.mem.readInt(u32, backing[12..16], .little));
     try std.testing.expectEqual(@as(u32, 44), std.mem.readInt(u32, backing[16..20], .little));
+    try std.testing.expectEqual(@as(u32, 43), std.mem.readInt(u32, backing[20..24], .little));
 
     // Simulate reset + reuse
     ka_pos = 0;

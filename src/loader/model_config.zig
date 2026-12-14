@@ -429,6 +429,7 @@ fn parseHi2QuantVersion(qobj: std.json.ObjectMap) !struct { fmt: QuantFormat, ve
                 if (f == 5.0) return .{ .fmt = .hi2_v5_0, .ver = 5 };
                 if (f == 6.0) return .{ .fmt = .hi2_v6_0, .ver = 6 };
                 if (f == 6.1) return .{ .fmt = .hi2_v6_1, .ver = 6 };
+                if (f == 6.2) return .{ .fmt = .hi2_v6_1, .ver = 6 };
                 return error.UnsupportedHi2Version;
             },
             .string => |s| {
@@ -452,7 +453,10 @@ fn parseHi2QuantVersion(qobj: std.json.ObjectMap) !struct { fmt: QuantFormat, ve
                 }
                 if (std.mem.eql(u8, s, "6.1") or
                     std.mem.eql(u8, s, "v6.1") or
-                    std.mem.eql(u8, s, "hi2v6.1"))
+                    std.mem.eql(u8, s, "hi2v6.1") or
+                    std.mem.eql(u8, s, "6.2") or
+                    std.mem.eql(u8, s, "v6.2") or
+                    std.mem.eql(u8, s, "hi2v6.2"))
                 {
                     return .{ .fmt = .hi2_v6_1, .ver = 6 };
                 }
@@ -1327,7 +1331,10 @@ test "parseConfigJson parses HI2 v6.0 metadata and rejects unknown HI2 versions"
     // Unknown HI2 versions MUST fail loudly (never silently downgrade to v4 or v5)
     const bad_ver_str = "{\"model_type\":\"qwen4_moe\",\"quantization_config\":{\"quant_method\":\"hi2\",\"format_version\":\"7.0\"}}";
     try std.testing.expectError(error.UnsupportedHi2Version, parseConfigJson(std.testing.allocator, bad_ver_str));
-    const bad_ver_minor = "{\"model_type\":\"qwen4_moe\",\"quantization_config\":{\"quant_method\":\"hi2\",\"format_version\":\"6.2\"}}";
+    const v62_str = "{\"architectures\":[\"Qwen4MoeForConditionalGeneration\"],\"model_type\":\"qwen4_moe\",\"quantization_config\":{\"quant_method\":\"hi2\",\"format_version\":\"6.2\",\"outer_svh\":false},\"text_config\":{\"hidden_size\":2048,\"num_hidden_layers\":40,\"num_attention_heads\":16,\"num_key_value_heads\":2,\"head_dim\":256,\"num_experts\":256,\"moe_intermediate_size\":512}}";
+    const mc_v62 = try parseConfigJson(std.testing.allocator, v62_str);
+    try std.testing.expectEqual(QuantFormat.hi2_v6_1, mc_v62.quant_format);
+    const bad_ver_minor = "{\"model_type\":\"qwen4_moe\",\"quantization_config\":{\"quant_method\":\"hi2\",\"format_version\":\"6.3\"}}";
     try std.testing.expectError(error.UnsupportedHi2Version, parseConfigJson(std.testing.allocator, bad_ver_minor));
     const bad_ver_int = "{\"model_type\":\"qwen4_moe\",\"quantization_config\":{\"quant_method\":\"hi2\",\"format_version\":99}}";
     try std.testing.expectError(error.UnsupportedHi2Version, parseConfigJson(std.testing.allocator, bad_ver_int));

@@ -316,6 +316,7 @@ __device__ __forceinline__ void kir_hi4_esc_rows_gemm_run(const Hix2Hi4EscRowsGe
 extern "C" __global__ void hix2_hi4_gemv(hix2_kir::Hix2Hi4GemvArgs);
 extern "C" __global__ void hix2_hi4_gemm_rows(hix2_kir::Hix2Hi4GemvArgs);
 extern "C" __global__ void hix2_hi4_gemm(hix2_kir::KirHi4GemmArgs);
+extern "C" __global__ void hix2_hi4_gemm_kir(hix2_kir::Hix2Hi4GemvArgs);
 extern "C" __global__ void hix2_hi4_prep_sums(hix2_kir::Hix2Hi4PrepSumsArgs);
 extern "C" __global__ void hix2_hi4_act_quant(hix2_kir::Hix2Hi4ActQuantArgs);
 extern "C" __global__ void hix2_hi4_esc_rows_gemm(hix2_kir::Hix2Hi4EscRowsGemmArgs);

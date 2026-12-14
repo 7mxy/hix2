@@ -12,6 +12,7 @@
 
 #include "hix2_hi4_codec.h"
 #include "hix2_kir_quant.h"
+#include "hix2_kir_hi4.h"
 #include "hix2_rdna.h"
 
 namespace {
@@ -33,6 +34,12 @@ __device__ __forceinline__ unsigned int hi4_pack4(int q0, int q1, int q2, int q3
 }
 
 } // namespace
+
+extern "C" __global__ __launch_bounds__(256, 2)
+void hix2_hi4_gemm_kir(const hix2_kir::Hix2Hi4GemvArgs p) {
+    hix2_kir::kir_hi4_gemm_bm64(p);
+}
+
 
 // LDS-tiled prefill GEMM: each block computes 16 output rows x 8 tokens.
 // Weight-reuse prefill GEMM: one warp per output row, 16-token tile.

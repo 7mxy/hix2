@@ -151,6 +151,7 @@ pub const Kernels = struct {
     hi4_gemm: ?hal.KernelDesc = null,
     hi4_gemv: ?hal.KernelDesc = null,
     hi4_gemm_rows: ?hal.KernelDesc = null,
+    hi4_gemm_kir: ?hal.KernelDesc = null,
     hi4_act_quant: ?hal.KernelDesc = null,
     hi4_esc_rows_gemm: ?hal.KernelDesc = null,
     argmax_rows: hal.KernelDesc,
@@ -211,6 +212,7 @@ pub fn loadKernels(allocator: std.mem.Allocator, io: std.Io, device: hal.DeviceH
         .hi4_gemm = if (hi4) |m| try loadOptionalGpuKernel(device, m, "hix2_hi4_gemm") else null,
         .hi4_gemv = if (hi4) |m| try loadOptionalGpuKernel(device, m, "hix2_hi4_gemv") else null,
         .hi4_gemm_rows = if (hi4) |m| try loadOptionalGpuKernel(device, m, "hix2_hi4_gemm_rows") else null,
+        .hi4_gemm_kir = if (hi4) |m| try loadOptionalGpuKernel(device, m, "hix2_hi4_gemm_kir") else null,
         .hi4_act_quant = if (hi4) |m| try loadOptionalGpuKernel(device, m, "hix2_hi4_act_quant") else null,
         .hi4_esc_rows_gemm = if (hi4) |m| try loadOptionalGpuKernel(device, m, "hix2_hi4_esc_rows_gemm") else null,
         .argmax_rows = try device.getKernel(common, "hix2_batched_softcap_argmax"),
@@ -923,10 +925,36 @@ pub const Runner = struct {
         if (h.n_esc_cols == 0 and h.n_esc_rows == 0) {
             if (m <= 8 and self.k.hi4_gemv != null)
                 return self.hi4Gemv(h, out, m, n_rows, k_cols);
+            if (m >= 64 and h.group == 32 and self.k.hi4_gemm_kir != null)
+                return self.hi4GemmKir(h, out, m, n_rows, k_cols);
             if (m > 8 and self.k.hi4_gemm_rows != null)
                 return self.hi4GemmRows(h, out, m, n_rows, k_cols);
         }
         return self.hi4Gemm(h, out, m, n_rows, k_cols, esc_x);
+    }
+
+    fn hi4GemmKir(self: *Runner, h: Hi4Mat, out: u64, m: u32, n_rows: u32, k_cols: u32) !void {
+        const kern = self.k.hi4_gemm_kir orelse return error.MissingHi4Kernels;
+        if (h.rows != n_rows or h.k != k_cols) return error.InvalidHi4Shape;
+        const args = Hi4GemvArgs{
+            .wq_va = h.wq,
+            .s1_va = h.s1,
+            .s2_va = h.s2,
+            .sumq_va = h.sumq,
+            .aq_va = self.hi4_aq,
+            .sa_va = self.hi4_sa,
+            .zp_va = self.hi4_zp,
+            .out_va = out,
+            .m_tokens = m,
+            .n_rows = n_rows,
+            .k_cols = k_cols,
+            .ldo = n_rows,
+            .group = h.group,
+            .out_f32 = 0,
+            .pad0 = 0,
+            .pad1 = 0,
+        };
+        try self.submit(kern, .{ (n_rows + 127) / 128, (m + 63) / 64, 1 }, .{ 256, 1, 1 }, &args);
     }
 
     fn hi4GemmRows(self: *Runner, h: Hi4Mat, out: u64, m: u32, n_rows: u32, k_cols: u32) !void {

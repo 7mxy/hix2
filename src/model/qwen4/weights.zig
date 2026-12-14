@@ -2764,6 +2764,7 @@ pub fn initRankResources(
             cfg.kv_host_tokens,
             cfg.max_active_seqs,
             mc.indexer_budget,
+            @intCast(i_comp),
             blk_sz,
             blk_bytes,
             tp_world,
@@ -2893,6 +2894,7 @@ pub fn initRankResources(
             kv_blocks,
             @max(cfg.max_active_seqs, 1),
             mc.indexer_budget,
+            @intCast(i_comp),
             blk_sz,
         );
         break :blk try qsa_kvstream_mod.QsaKvStream.init(allocator, device, kv_q_copy, stream_cfg);

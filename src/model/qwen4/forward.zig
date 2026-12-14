@@ -1363,9 +1363,8 @@ pub fn computeQsaStageMode(
         const end_pos: usize = @as(usize, ps) + @as(usize, tl);
         tot_blks += (end_pos + bs - 1) / bs;
     }
-    if (max_m <= 8) return false;
-    if (tot_blks + 32 <= qs.cfg.n_ring_slots) return false;
-    return tot_blks <= qs.cfg.stage_cap_blocks;
+    if (tot_blks > qs.cfg.stage_cap_blocks) return false;
+    return (max_m >= 12) or (max_m > 8 and tot_blks + 32 > qs.cfg.n_ring_slots);
 }
 
 pub fn writeQsaLayerResolveItems(
@@ -3263,7 +3262,7 @@ pub fn submitLayerQsa(
     r: usize,
     graph_cap: ?*types.Qwen4GraphEntry,
     verify_opt: ?VerifyBatchOpts,
-    qsa_stage_num_active: ?u32,
+    qsa_stage_counts: ?qsa_kvstream_mod.QsaKvStream.StageCounts,
 ) !void {
     const mc = &self.w.mc;
     const sh = rk.w.sh;
@@ -3419,8 +3418,9 @@ pub fn submitLayerQsa(
     } else {
         const kp = &(rk.kv_pager.*.?);
         const is_stream = (rk.qsa_kvstream.* != null);
-        const is_stage = is_stream and (qsa_stage_num_active != null);
-        const stage_n_active: u32 = qsa_stage_num_active orelse 0;
+        const is_stage = is_stream and (qsa_stage_counts != null);
+        const stage_n_active: u32 = if (qsa_stage_counts) |sc| sc.n_active else 0;
+        const stage_n_copy: u32 = if (qsa_stage_counts) |sc| sc.n_copy else 0;
         const qsa_kv_va: u64 = if (rk.qsa_kvstream.*) |*qs|
             (if (is_stage) qs.stageVa() else qs.ringLayerVa(lw.sub_idx))
         else
@@ -3437,7 +3437,7 @@ pub fn submitLayerQsa(
             0;
         const max_blks_per_seq: u64 = kp.maxLogicalBlocksForLayer(lw.sub_idx);
 
-        if (is_stage) {
+        if (is_stage and stage_n_copy > 0) {
             const qs = &(rk.qsa_kvstream.*.?);
             try self.device.submitBarrierEx(
                 rk.q,
@@ -3822,7 +3822,7 @@ pub fn submitLayerQsa(
                 first_red = false;
             }
         }
-        if (is_stage) {
+        if (is_stage and stage_n_copy > 0) {
             const qs = &(rk.qsa_kvstream.*.?);
             try self.device.submitBarrierEx(
                 rk.q,
@@ -3835,7 +3835,7 @@ pub fn submitLayerQsa(
                     self.device,
                     rk.k.qsa_kv_stage_copy,
                     lw.sub_idx + 1,
-                    stage_n_active,
+                    stage_n_copy,
                     &.{ qs.attn_done_sigs[lw.sub_idx] },
                     &qs.stage_done_sigs[lw.sub_idx + 1],
                 );
@@ -5172,7 +5172,7 @@ fn forwardBatchImpl(
     const ng_eos: u32 = self.w.mc.eos_token_id orelse qwen4_cfg.Qwen4Defaults.eos_token_id;
 
     var used_pinned_tok = true;
-    var rank_stage_n_active: [abi.HIX2_TP_MAX_WORLD]?u32 = @splat(null);
+    var rank_stage_counts: [abi.HIX2_TP_MAX_WORLD]?qsa_kvstream_mod.QsaKvStream.StageCounts = @splat(null);
     var need_stream_drain = qsa_stage_active;
     if (!qsa_stage_active) {
         for (0..w) |r| {
@@ -5198,10 +5198,9 @@ fn forwardBatchImpl(
         if (rk.qsa_kvstream.*) |*qs| {
             if (qsa_stage_active) {
                 const kp_s = &(rk.kv_pager.*.?);
-                const n_act = try qs.buildAndUploadCompactedStage(kp_s, slot_step_arr[0..items.len], end_step_arr[0..items.len]);
+                const sc = try qs.buildAndUploadCompactedStage(kp_s, slot_step_arr[0..items.len], pos_step_arr[0..items.len], end_step_arr[0..items.len]);
                 qs.ring_dirty = true;
-                rank_stage_n_active[r] = n_act;
-                try qs.submitLayerStageCopy(self.device, rk.k.qsa_kv_stage_copy, 0, n_act, &.{}, &qs.stage_done_sigs[0]);
+                rank_stage_counts[r] = sc;
             } else if (qs.ring_dirty) {
                 try qs.submitResetRingAllLayers(self.device, rk.q, rk.k.qsa_kv_reset_ring, q_pipe);
             }
@@ -5215,6 +5214,18 @@ fn forwardBatchImpl(
         }
         used_pinned_tok = false;
         try rk.scratch_arena.copyIn(self.device, rk.scratch.tok_ids, std.mem.sliceAsBytes(self.host_batch_toks[0..m_tot]));
+    }
+    if (qsa_stage_active) {
+        for (0..w) |r| {
+            const rk = self.rankAt(r);
+            if (rk.qsa_kvstream.*) |*qs| {
+                if (rank_stage_counts[r]) |sc| {
+                    if (sc.n_copy > 0) {
+                        try qs.submitLayerStageCopy(self.device, rk.k.qsa_kv_stage_copy, 0, sc.n_copy, &.{}, &qs.stage_done_sigs[0]);
+                    }
+                }
+            }
+        }
     }
     if (used_pinned_tok) {
         asm volatile ("sfence" ::: .{ .memory = true });
@@ -5567,7 +5578,7 @@ fn forwardBatchImpl(
                 }
                 switch (lw.attn) {
                     .gdn => |*gw| try submitLayerGdn(self, rk, lw, gw, items, m_tot, if (active_capture) tp_entries[r] else null, verify_opt),
-                    .qsa => |*qw| try submitLayerQsa(self, rk, lw, qw, items, m_tot, r, if (active_capture) tp_entries[r] else null, verify_opt, rank_stage_n_active[r]),
+                    .qsa => |*qw| try submitLayerQsa(self, rk, lw, qw, items, m_tot, r, if (active_capture) tp_entries[r] else null, verify_opt, rank_stage_counts[r]),
                 }
                 if (r == 0) {
                     const p_id: prof_mod.PhaseId = if (lw.attn == .gdn) .gdn else .qsa;

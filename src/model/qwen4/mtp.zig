@@ -268,6 +268,7 @@ pub const MtpRankRuntime = struct {
                 cfg.kv_host_tokens,
                 max_slots,
                 mc.indexer_budget,
+                @intCast(i_comp),
                 RadixMod.BLOCK_SIZE,
                 blk_bytes,
                 est_tp,
@@ -415,6 +416,7 @@ pub const MtpRankRuntime = struct {
                 kv_blocks,
                 max_slots,
                 mc.indexer_budget,
+                @intCast(i_comp),
                 RadixMod.BLOCK_SIZE,
             );
             break :blk_mqs try qsa_kvstream_mod.QsaKvStream.init(allocator, device, null, scfg);
@@ -1136,7 +1138,7 @@ pub const MtpRuntime = struct {
             forward.computeQsaStageMode(mqs, pos_step_arr[0..items.len], len_step_arr[0..items.len])
         else
             false;
-        var mtp_stage_n_active: [abi.HIX2_TP_MAX_WORLD]?u32 = @splat(null);
+        var mtp_stage_counts: [abi.HIX2_TP_MAX_WORLD]?qsa_kvstream_mod.QsaKvStream.StageCounts = @splat(null);
         std.debug.assert(m_tot > 0 and m_tot <= engine.cfg.max_chunk);
         std.debug.assert(out_tokens.len >= n_sample);
 
@@ -1175,10 +1177,9 @@ pub const MtpRuntime = struct {
             }
             if (rr.qsa_kvstream) |*mqs| {
                 if (mtp_stage_active) {
-                    const n_act = try mqs.buildAndUploadCompactedStage(&rr.kv_pager, slot_step_arr[0..items.len], end_step_arr[0..items.len]);
+                    const sc = try mqs.buildAndUploadCompactedStage(&rr.kv_pager, slot_step_arr[0..items.len], pos_step_arr[0..items.len], end_step_arr[0..items.len]);
                     mqs.ring_dirty = true;
-                    mtp_stage_n_active[r] = n_act;
-                    try mqs.submitLayerStageCopy(engine.device, rk.k.qsa_kv_stage_copy, 0, n_act, &.{}, &mqs.stage_done_sigs[0]);
+                    mtp_stage_counts[r] = sc;
                 } else if (mqs.ring_dirty) {
                     try mqs.submitResetRingAllLayers(engine.device, rk.q, rk.k.qsa_kv_reset_ring, q_pipe);
                 }
@@ -1451,8 +1452,9 @@ pub const MtpRuntime = struct {
                 const cu_count: u32 = prefill_heuristics.cuCount(engine.device, @intCast(rk.dev_idx));
                 const max_blks_per_seq: u64 = rr.kv_pager.maxLogicalBlocksForLayer(0);
                 const m_is_stream = (rr.qsa_kvstream != null);
-                const m_is_stage = m_is_stream and (mtp_stage_n_active[r] != null);
-                const m_stage_n = mtp_stage_n_active[r] orelse 0;
+                const m_is_stage = m_is_stream and (mtp_stage_counts[r] != null);
+                const m_stage_n = if (mtp_stage_counts[r]) |sc| sc.n_active else 0;
+                const m_stage_copy = if (mtp_stage_counts[r]) |sc| sc.n_copy else 0;
                 const qsa_kv_va: u64 = if (rr.qsa_kvstream) |*mqs|
                     (if (m_is_stage) mqs.stageVa() else mqs.ringLayerVa(0))
                 else
@@ -1467,8 +1469,9 @@ pub const MtpRuntime = struct {
                     (if (m_is_stage) m_stage_n else @intCast(mqs.cfg.n_ring_slots))
                 else
                     0;
-                if (m_is_stage) {
+                if (m_is_stage and m_stage_copy > 0) {
                     const mqs = &(rr.qsa_kvstream.?);
+                    try mqs.submitLayerStageCopy(engine.device, rk.k.qsa_kv_stage_copy, 0, m_stage_copy, &.{}, &mqs.stage_done_sigs[0]);
                     try engine.device.submitBarrierEx(
                         rk.q,
                         &.{ mqs.stage_done_sigs[0] },

@@ -20,6 +20,7 @@ pub const MemKind = enum {
     device_cached,
     device_uncached,
     host_pinned,
+    host_gpu_cached,
     host_vram_bar,
 };
 

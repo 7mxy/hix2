@@ -59,10 +59,20 @@ pub fn pow2Ceil(n: usize) usize {
 
 /// Minimum safe VRAM ring slots so one decoding/verifying batch of `max_seqs`
 /// does not overflow a single layer's ring.
-pub fn computeMinSafeRingSlots(max_seqs: usize, indexer_budget: usize, block_size: usize) usize {
+/// QSA selects up to `ceil(indexer_budget / min(compress_ratio, block_size))`
+/// distinct physical blocks per query row (e.g. 512 for budget=2048, comp=4, bs=16).
+pub fn computeMinSafeRingSlots(
+    max_seqs: usize,
+    indexer_budget: usize,
+    compress_ratio: u32,
+    block_size: usize,
+) usize {
     const bs = @max(block_size, 1);
-    const sel_blks_per_row = (indexer_budget + bs - 1) / bs + 4;
-    return @max(@as(usize, 64), max_seqs * sel_blks_per_row + 64);
+    const cr: usize = @max(@as(usize, compress_ratio), 1);
+    const unit = @min(cr, bs);
+    const sel_blks_per_row = (indexer_budget + unit - 1) / unit + 4;
+    const eff_rows = @max(max_seqs, 6);
+    return @max(@as(usize, 64), eff_rows * sel_blks_per_row + 64);
 }
 
 pub fn computeEffectiveRingSlots(
@@ -70,12 +80,13 @@ pub fn computeEffectiveRingSlots(
     n_host_blocks: usize,
     max_seqs: usize,
     indexer_budget: usize,
+    compress_ratio: u32,
     block_size: usize,
 ) usize {
     if (resident_tokens == 0 or n_host_blocks == 0) return n_host_blocks;
     const bs = @max(block_size, 1);
     const req_slots = (@as(usize, resident_tokens) + bs - 1) / bs;
-    const safe_min = computeMinSafeRingSlots(max_seqs, indexer_budget, bs);
+    const safe_min = computeMinSafeRingSlots(max_seqs, indexer_budget, compress_ratio, bs);
     const clamped = @max(req_slots, safe_min);
     return @min(clamped, n_host_blocks);
 }
@@ -176,6 +187,7 @@ pub fn planFromParams(
     host_tokens: usize,
     max_active_seqs: usize,
     indexer_budget: usize,
+    compress_ratio: u32,
     block_size: u32,
     block_bytes: usize,
     tp_world: u32,
@@ -199,7 +211,14 @@ pub fn planFromParams(
         }
         break :blk b;
     };
-    const n_ring_slots = computeEffectiveRingSlots(resident_tokens, raw_host_blocks, @max(max_active_seqs, 1), indexer_budget, bs);
+    const n_ring_slots = computeEffectiveRingSlots(
+        resident_tokens,
+        raw_host_blocks,
+        @max(max_active_seqs, 1),
+        indexer_budget,
+        compress_ratio,
+        bs,
+    );
     const stage_cap_blocks = @min(raw_host_blocks, @max(n_ring_slots, min_seq_blocks));
     const max_items = @max(max_active_seqs * 2, 64);
     const cfg = Config{
@@ -209,6 +228,7 @@ pub fn planFromParams(
         .stage_cap_blocks = stage_cap_blocks,
         .block_bytes = block_bytes,
         .max_items = max_items,
+        .compress_ratio = compress_ratio,
         .block_size = block_size,
     };
     const vram_bytes: u64 = @intCast(estimateVramPoolBytes(cfg) + estimateVramMapsBytes(cfg));
@@ -251,6 +271,7 @@ pub const QsaKvStream = struct {
     layer_offs: []LayerOffsets,
     stage_map_off: usize,
     stage_bt_off: usize,
+    last_stage_item_off: usize = 0,
     stage_bt_item_offs: [256]usize = @splat(0),
 
     q_copy: ?hal.QueueHandle = null,
@@ -392,10 +413,7 @@ pub const QsaKvStream = struct {
 
         if (device) |dev| {
             vram_buf_opt = try dev.allocMem(cfg.dev_idx, vram_pool_bytes, cfg.vram_kind);
-            host_mirror_opt = try dev.allocMem(cfg.dev_idx, host_mirror_bytes, .host_pinned);
-            if (host_mirror_opt.?.host_ptr) |hp| {
-                @memset(hp[0..host_mirror_bytes], 0);
-            }
+            host_mirror_opt = try dev.allocMem(cfg.dev_idx, host_mirror_bytes, .host_gpu_cached);
             maps_buf_opt = try dev.allocMem(cfg.dev_idx, maps_total_bytes, cfg.vram_kind);
             resolve_items_opt = try dev.allocMem(cfg.dev_idx, resolve_total_bytes, .host_pinned);
             stage_active_opt = try dev.allocMem(cfg.dev_idx, stage_active_bytes, .host_pinned);
@@ -550,8 +568,7 @@ pub const QsaKvStream = struct {
     }
 
     pub fn stageBtVa(self: *const QsaKvStream, layer_idx: usize, batch_idx: usize) u64 {
-        const cap = @max(self.cfg.stage_cap_blocks, 1);
-        return self.mapsBaseVa() + @as(u64, self.stage_bt_off) + @as(u64, layer_idx * cap + self.stage_bt_item_offs[batch_idx]) * 4;
+        return self.mapsBaseVa() + @as(u64, self.stage_bt_off) + @as(u64, layer_idx * self.last_stage_item_off + self.stage_bt_item_offs[batch_idx]) * 4;
     }
 
     pub fn slotBlockVa(self: *const QsaKvStream, layer_idx: usize) u64 {
@@ -607,49 +624,73 @@ pub const QsaKvStream = struct {
         @memcpy(self.host_resolve_items[0..items.len], items);
     }
 
+    pub const StageCounts = struct {
+        n_active: u32,
+        n_copy: u32,
+    };
+
     /// Build compacted active-block schedule across all QSA layers and all sequences
-    /// in the step (`KvPager.host_tables` is identical across QSA layers in lockstep,
-    /// or scans layer 0..num_qsa_layers-1 uniformly). Populates `stage_active` [0..n_active)
-    /// and `stage_map[host_blk] = stage_idx` (-1 for inactive), then uploads to device.
+    /// in the step. Existing blocks (`lb < ceil(pos_start / block_size)`) are placed
+    /// in `stage_active[0..n_copy)` to be staged from `host_mirror`; brand-new blocks
+    /// written by `qsa_prep` are placed in `[n_copy..n_active)` and mapped in `stage_map`
+    /// + `stage_bt` without wasting host->VRAM copy bandwidth.
     pub fn buildAndUploadCompactedStage(
         self: *QsaKvStream,
         kp: *const KvPagerMod.KvPager,
         seq_slots: []const usize,
+        seq_pos_starts: []const u32,
         seq_end_positions: []const usize,
-    ) !u32 {
+    ) !StageCounts {
         std.debug.assert(seq_slots.len == seq_end_positions.len);
+        std.debug.assert(seq_pos_starts.len == seq_end_positions.len);
         const bs: usize = @intCast(self.cfg.block_size);
         const n_host = self.cfg.n_host_blocks;
         const cap = self.cfg.stage_cap_blocks;
 
         var n_active: usize = 0;
-        for (seq_slots, seq_end_positions) |si, end_pos| {
+        for (seq_slots, seq_pos_starts, seq_end_positions) |si, pos_start, end_pos| {
             if (end_pos == 0) continue;
             const n_lb = (end_pos + bs - 1) / bs;
-            // All QSA layers allocate in lockstep in KvPager; collect union across QSA layers.
+            const copy_end_lb = (@as(usize, pos_start) + bs - 1) / bs;
             for (0..self.cfg.num_qsa_layers) |l| {
                 const max_l = kp.maxLogicalBlocksForLayer(l);
                 const row = kp.host_tables[l][si * max_l ..];
                 for (0..@min(n_lb, max_l)) |lb| {
                     const b = row[lb];
                     if (b == KvPagerMod.TAP_NONE or b >= n_host) continue;
-                    if (self.host_stage_seen[b] == 0) {
+                    const mark: u8 = if (lb < copy_end_lb) 2 else 1;
+                    const prev_seen = self.host_stage_seen[b];
+                    if (prev_seen == 0) {
                         if (n_active >= cap) {
-                            // Clean up markings before failing.
                             for (self.host_stage_active[0..n_active]) |ab| self.host_stage_seen[ab] = 0;
                             return error.OutOfMemory;
                         }
-                        self.host_stage_seen[b] = 1;
+                        self.host_stage_seen[b] = mark;
                         self.host_stage_active[n_active] = b;
                         n_active += 1;
+                    } else if (mark > prev_seen) {
+                        self.host_stage_seen[b] = mark;
                     }
                 }
             }
         }
 
-        // Reset stage_map entries only where previously set or unconditionally when rebuilding.
+        // Partition active blocks: seen==2 (need host->VRAM copy) in [0..n_copy),
+        // seen==1 (freshly written in this step) in [n_copy..n_active).
+        var n_copy: usize = 0;
+        for (0..n_active) |i| {
+            const b = self.host_stage_active[i];
+            if (self.host_stage_seen[b] == 2) {
+                const tmp = self.host_stage_active[n_copy];
+                self.host_stage_active[n_copy] = b;
+                self.host_stage_active[i] = tmp;
+                n_copy += 1;
+            }
+        }
+        std.sort.heap(u32, self.host_stage_active[0..n_copy], {}, std.sort.asc(u32));
+        std.sort.heap(u32, self.host_stage_active[n_copy..n_active], {}, std.sort.asc(u32));
+
         @memset(self.host_stage_map, -1);
-        std.sort.heap(u32, self.host_stage_active[0..n_active], {}, std.sort.asc(u32));
         for (self.host_stage_active[0..n_active], 0..) |b, idx| {
             self.host_stage_map[b] = @intCast(idx);
             self.host_stage_seen[b] = 0;
@@ -657,64 +698,70 @@ pub const QsaKvStream = struct {
 
         var item_off: usize = 0;
         if (cap > 0) {
-            for (seq_slots, seq_end_positions, 0..) |si, end_pos, bi| {
+            for (seq_end_positions, 0..) |end_pos, bi| {
                 if (bi < self.stage_bt_item_offs.len) {
                     self.stage_bt_item_offs[bi] = item_off;
                 }
                 if (end_pos == 0) continue;
-                const n_lb = (end_pos + bs - 1) / bs;
-                if (item_off + n_lb > cap) return error.OutOfMemory;
+                item_off += (end_pos + bs - 1) / bs;
+            }
+            if (item_off > cap) return error.OutOfMemory;
+            if (item_off > 0) {
                 for (0..self.cfg.num_qsa_layers) |l| {
                     const max_l = kp.maxLogicalBlocksForLayer(l);
-                    const row = kp.host_tables[l][si * max_l ..];
-                    for (0..n_lb) |lb| {
-                        const b = if (lb < max_l) row[lb] else KvPagerMod.TAP_NONE;
-                        const mapped: i32 = if (b < n_host) self.host_stage_map[b] else -1;
-                        self.host_stage_bt[l * cap + item_off + lb] = if (mapped >= 0) @intCast(mapped) else 0;
+                    const dst_layer = self.host_stage_bt[l * item_off ..][0..item_off];
+                    for (seq_slots, seq_end_positions, 0..) |si, end_pos, bi| {
+                        if (end_pos == 0) continue;
+                        const n_lb = (end_pos + bs - 1) / bs;
+                        const row = kp.host_tables[l][si * max_l ..];
+                        const bi_off = self.stage_bt_item_offs[bi];
+                        for (0..n_lb) |lb| {
+                            const b = if (lb < max_l) row[lb] else KvPagerMod.TAP_NONE;
+                            const mapped: i32 = if (b < n_host) self.host_stage_map[b] else -1;
+                            dst_layer[bi_off + lb] = if (mapped >= 0) @intCast(mapped) else 0;
+                        }
                     }
                 }
-                item_off += n_lb;
             }
         }
+        self.last_stage_item_off = item_off;
 
         if (self.device) |dev| {
-            if (n_active > 0) {
+            if (n_copy > 0) {
                 if (self.stage_active_buf) |sab| {
                     if (sab.host_ptr) |hp| {
                         const dst: [*]u32 = @ptrCast(@alignCast(hp));
-                        @memcpy(dst[0..n_active], self.host_stage_active[0..n_active]);
+                        @memcpy(dst[0..n_copy], self.host_stage_active[0..n_copy]);
                     } else {
-                        try dev.copyH2D(sab, 0, std.mem.sliceAsBytes(self.host_stage_active[0..n_active]));
+                        try dev.copyH2D(sab, 0, std.mem.sliceAsBytes(self.host_stage_active[0..n_copy]));
                     }
                 }
             }
             if (self.maps_vram_buf) |mb| {
                 try dev.copyH2D(mb, self.stage_map_off, std.mem.sliceAsBytes(self.host_stage_map));
                 if (item_off > 0 and cap > 0) {
-                    for (0..self.cfg.num_qsa_layers) |l| {
-                        try dev.copyH2D(
-                            mb,
-                            self.stage_bt_off + l * cap * @sizeOf(u32),
-                            std.mem.sliceAsBytes(self.host_stage_bt[l * cap ..][0..item_off]),
-                        );
-                    }
+                    const bt_elems = self.cfg.num_qsa_layers * item_off;
+                    try dev.copyH2D(
+                        mb,
+                        self.stage_bt_off,
+                        std.mem.sliceAsBytes(self.host_stage_bt[0..bt_elems]),
+                    );
                 }
             }
         } else if (self.emu_maps) |em| {
             const dst: [*]i32 = @ptrCast(@alignCast(em.ptr + self.stage_map_off));
             @memcpy(dst[0..n_host], self.host_stage_map);
             if (item_off > 0 and cap > 0) {
-                for (0..self.cfg.num_qsa_layers) |l| {
-                    const dst_u32: [*]u32 = @ptrCast(@alignCast(em.ptr + self.stage_bt_off + l * cap * @sizeOf(u32)));
-                    @memcpy(dst_u32[0..item_off], self.host_stage_bt[l * cap ..][0..item_off]);
-                }
+                const dst_u32: [*]u32 = @ptrCast(@alignCast(em.ptr + self.stage_bt_off));
+                const bt_elems = self.cfg.num_qsa_layers * item_off;
+                @memcpy(dst_u32[0..bt_elems], self.host_stage_bt[0..bt_elems]);
             }
         }
 
         self.last_stage_num_active = @intCast(n_active);
         self.stats.stage_steps += 1;
-        self.stats.stage_blocks_copied += n_active * self.cfg.num_qsa_layers;
-        return @intCast(n_active);
+        self.stats.stage_blocks_copied += n_copy * self.cfg.num_qsa_layers;
+        return .{ .n_active = @intCast(n_active), .n_copy = @intCast(n_copy) };
     }
 
     pub fn submitResetRingAllLayers(
@@ -1044,8 +1091,8 @@ test "QsaKvStream sizing max(ring, stage) and safe ring floor" {
     const stage_bytes = std.mem.alignForward(usize, 16384 * 18 * 1024, 4096);    // 288 MiB
     try std.testing.expectEqual(@max(ring_bytes, stage_bytes), estimateVramPoolBytes(cfg));
 
-    const safe = computeEffectiveRingSlots(1024, 65536, 4, 2048, 16);
-    try std.testing.expect(safe >= 4 * (128 + 4) + 64);
+    const safe = computeEffectiveRingSlots(1024, 65536, 4, 2048, 4, 16);
+    try std.testing.expect(safe >= 6 * (512 + 4) + 64);
 }
 
 test "QsaKvStream host-emulated init, compacted stage builder, and CLOCK oracle" {
@@ -1070,8 +1117,14 @@ test "QsaKvStream host-emulated init, compacted stage builder, and CLOCK oracle"
     try kp.ensureRangeAllLayers(0, 0, 48); // 3 blocks (0..2)
     try kp.ensureRangeAllLayers(1, 0, 32); // 2 blocks (3..4)
 
-    const n_act = try stream.buildAndUploadCompactedStage(&kp, &.{ 0, 1 }, &.{ 48, 32 });
-    try std.testing.expectEqual(@as(u32, 5), n_act); // lockstep physical IDs 0..4 across 2 layers
+    const stg_fresh = try stream.buildAndUploadCompactedStage(&kp, &.{ 0, 1 }, &.{ 0, 0 }, &.{ 48, 32 });
+    try std.testing.expectEqual(@as(u32, 5), stg_fresh.n_active); // lockstep physical IDs 0..4 across 2 layers
+    try std.testing.expectEqual(@as(u32, 0), stg_fresh.n_copy);
+
+    try kp.ensureRangeAllLayers(0, 48, 16); // block 5
+    const stg_cont = try stream.buildAndUploadCompactedStage(&kp, &.{ 0, 1 }, &.{ 48, 0 }, &.{ 64, 32 });
+    try std.testing.expectEqual(@as(u32, 6), stg_cont.n_active);
+    try std.testing.expectEqual(@as(u32, 3), stg_cont.n_copy); // seq 0 blocks 0..2 need host->VRAM copy
 
     // Test serial CLOCK oracle: identity fill -> heat up -> CLOCK eviction -> overflow latch
     const res = try alloc.alloc(i32, n_blocks);

@@ -1092,17 +1092,17 @@ pub const KfdAql = struct {
         };
     }
 
-    fn allocGttBuf(self: *KfdAql, dev: u32, bytes: usize) hal.Error!hal.GpuBuf {
+    fn allocGttBuf(self: *KfdAql, dev: u32, bytes: usize, gpu_cached: bool) hal.Error!hal.GpuBuf {
         if (dev >= self.num_devs) return error.InvalidGpu;
         const aligned = (@max(bytes, 4096) + 0xfff) & ~@as(usize, 0xfff);
         const va = try reserveAlignedVa2M(self.devs[dev].ap, aligned);
-        const flags = KFD_IOC_ALLOC_MEM_FLAGS_GTT |
+        const flags: u32 = KFD_IOC_ALLOC_MEM_FLAGS_GTT |
             KFD_IOC_ALLOC_MEM_FLAGS_WRITABLE |
             KFD_IOC_ALLOC_MEM_FLAGS_EXECUTABLE |
             KFD_IOC_ALLOC_MEM_FLAGS_NO_SUBSTITUTE |
-            KFD_IOC_ALLOC_MEM_FLAGS_COHERENT |
-            KFD_IOC_ALLOC_MEM_FLAGS_UNCACHED;
-        return self.allocKfdGpuBuf(dev, va, aligned, flags, 0, true, true, .host_pinned, false);
+            (if (!gpu_cached) (KFD_IOC_ALLOC_MEM_FLAGS_COHERENT | KFD_IOC_ALLOC_MEM_FLAGS_UNCACHED) else 0);
+        const kind: hal.MemKind = if (gpu_cached) .host_gpu_cached else .host_pinned;
+        return self.allocKfdGpuBuf(dev, va, aligned, flags, 0, !gpu_cached, !gpu_cached, kind, false);
     }
 
     fn allocMemInternal(self: *KfdAql, dev: u32, bytes: usize, kind: hal.MemKind) hal.Error!hal.GpuBuf {
@@ -1110,8 +1110,8 @@ pub const KfdAql = struct {
         const d = self.devs[dev];
         const aligned = (@max(bytes, 4096) + 0xfff) & ~@as(usize, 0xfff);
 
-        if (kind == .host_pinned) {
-            return self.allocGttBuf(dev, bytes);
+        if (kind == .host_pinned or kind == .host_gpu_cached) {
+            return self.allocGttBuf(dev, bytes, kind == .host_gpu_cached);
         }
 
         // VRAM allocation (device_cached, device_uncached, or host_vram_bar)
@@ -2309,6 +2309,8 @@ test "shouldUseBlitForD2H routes large VRAM reads through GPU blit" {
     try std.testing.expect(!shouldUseBlitForD2H(.device_cached, false, 0));
     try std.testing.expect(!shouldUseBlitForD2H(.host_pinned, true, 4));
     try std.testing.expect(!shouldUseBlitForD2H(.host_pinned, true, 130_000_000));
+    try std.testing.expect(shouldUseBlitForD2H(.host_gpu_cached, false, 4));
+    try std.testing.expect(shouldUseBlitForD2H(.host_gpu_cached, false, 130_000_000));
     try std.testing.expect(shouldUseBlitForD2H(.device_cached, false, 4));
     try std.testing.expect(shouldUseBlitForD2H(.device_cached, false, D2H_BLIT_THRESHOLD));
     for ([_]hal.MemKind{ .device_cached, .device_uncached, .host_vram_bar }) |kind| {

@@ -890,7 +890,7 @@ pub const IoUringHttpServer = struct {
                     try c.tx_pending.appendSlice(self.allocator, resp);
                     c.close_after_send = !parsed.keep_alive;
                 } else {
-                    const body = try api.formatApiErrorJson(self.allocator, "profiling_disabled", "profiling disabled; start with --profile <step|phase|full> or HIX2_PROF=step|phase|full");
+                    const body = try api.formatApiErrorJson(self.allocator, "profiling_disabled", "profiling disabled; start with --profile <step|phase|full> or " ++ util.env.Names.prof ++ "=step|phase|full");
                     defer self.allocator.free(body);
                     const resp = try formatHttpJsonResponse(self.allocator, "404 Not Found", body, false);
                     defer self.allocator.free(resp);

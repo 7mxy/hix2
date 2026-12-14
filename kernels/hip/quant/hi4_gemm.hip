@@ -34,6 +34,7 @@ __device__ __forceinline__ unsigned int hi4_pack4(int q0, int q1, int q2, int q3
 
 } // namespace
 
+// LDS-tiled prefill GEMM: each block computes 16 output rows x 8 tokens.
 // Weight-reuse prefill GEMM: one warp per output row, 16-token tile.
 // A row's weight words are loaded once per tile and reused for all 16 tokens.
 extern "C" __global__ __launch_bounds__(256, 2)
@@ -70,13 +71,13 @@ void hix2_hi4_gemm_rows(const hix2_kir::Hix2Hi4GemvArgs p) {
 
     for (uint32_t g = lane; g < groups; g += 32u) {
         const uint64_t wb = wrow + static_cast<uint64_t>(g) * gw;
-        const unsigned int w0 = wq[wb + 0];
-        const unsigned int w1 = wq[wb + 1];
-        unsigned int w2 = 0u;
-        unsigned int w3 = 0u;
+        unsigned int w0, w1, w2 = 0u, w3 = 0u;
         if (gw == 4u) {
-            w2 = wq[wb + 2];
-            w3 = wq[wb + 3];
+            const uint4 wv = *reinterpret_cast<G_CPTR(uint4)>(&wq[wb]);
+            w0 = wv.x; w1 = wv.y; w2 = wv.z; w3 = wv.w;
+        } else {
+            const uint2 wv = *reinterpret_cast<G_CPTR(uint2)>(&wq[wb]);
+            w0 = wv.x; w1 = wv.y;
         }
         const float s2v = hix2_kir::hi4_e4m3_to_f32(s2[srow + g]);
         const int sq = sumq[srow + g];
@@ -85,11 +86,16 @@ void hix2_hi4_gemm_rows(const hix2_kir::Hix2Hi4GemvArgs p) {
             const uint64_t ab = static_cast<uint64_t>(mt) * k_words + static_cast<uint64_t>(g) * gw;
             const uint64_t gb = static_cast<uint64_t>(mt) * groups + g;
             int d = 0;
-            d = hix2_kir::hi4_dot8(aq[ab + 0], w0, d);
-            d = hix2_kir::hi4_dot8(aq[ab + 1], w1, d);
             if (gw == 4u) {
-                d = hix2_kir::hi4_dot8(aq[ab + 2], w2, d);
-                d = hix2_kir::hi4_dot8(aq[ab + 3], w3, d);
+                const uint4 av = *reinterpret_cast<G_CPTR(uint4)>(&aq[ab]);
+                d = hix2_kir::hi4_dot8(av.x, w0, d);
+                d = hix2_kir::hi4_dot8(av.y, w1, d);
+                d = hix2_kir::hi4_dot8(av.z, w2, d);
+                d = hix2_kir::hi4_dot8(av.w, w3, d);
+            } else {
+                const uint2 av = *reinterpret_cast<G_CPTR(uint2)>(&aq[ab]);
+                d = hix2_kir::hi4_dot8(av.x, w0, d);
+                d = hix2_kir::hi4_dot8(av.y, w1, d);
             }
             acc[j] += hix2_kir::hi4_group_out(r_s1, s2v, sa[gb], zp[gb], sq, d);
         }

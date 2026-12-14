@@ -1072,6 +1072,19 @@ pub const MtpRuntime = struct {
             .k_cols = w_w8.cols,
             .pad = 0,
         };
+        if (m_tokens >= 32) {
+            try engine.device.submitKernelEx(
+                rk.q,
+                rk.k.mtp_dense_w8a16_prefill,
+                .{ (w_w8.rows + 63) / 64, (m_tokens + 63) / 64, 1 },
+                .{ 256, 1, 1 },
+                0,
+                std.mem.asBytes(&args),
+                null,
+                opts,
+            );
+            return;
+        }
         try engine.device.submitKernelEx(
             rk.q,
             rk.k.mtp_dense_w8a16,
@@ -1161,6 +1174,13 @@ pub const MtpRuntime = struct {
         const vocab_size: u32 = mc.vocab_size;
         const inv_hc: f32 = 1.0 / @as(f32, @floatFromInt(HC));
 
+        var all_have_target_s = true;
+        for (items) |it| {
+            if (it.target_s_vas == null) {
+                all_have_target_s = false;
+                break;
+            }
+        }
         var need_sfence = false;
         var src_mode: u8 = if (items[0].target_s_vas == null) 0 else 1;
         var src_is_graphable = (items.len == 1);
@@ -1314,6 +1334,8 @@ pub const MtpRuntime = struct {
             (n_sample <= 1);
         const defer_mtp_sig = (n_sample == 0) and self.prefill_async_sigs_inited and
             (engine.prof == null or !engine.prof.?.wantPhases());
+        const kv_only_prefill = (n_sample == 0) and all_have_target_s and !can_use_graph;
+        const tail_sample_prefill = (items.len == 1) and (m_tot > 1) and items[0].do_sample and all_have_target_s and !can_use_graph and ((HC & 1) == 0);
         var graph_replayed = false;
         var active_capture = false;
         var captured_this_call = false;
@@ -1394,6 +1416,7 @@ pub const MtpRuntime = struct {
         }
 
         if (!graph_replayed) {
+            const m_eff: u32 = if (tail_sample_prefill) 1 else m_tot;
             var sub_out_vas: [abi.HIX2_TP_MAX_WORLD]u64 = @splat(0);
             for (0..w) |r| {
                 const rk = engine.rankAt(r);
@@ -1403,6 +1426,14 @@ pub const MtpRuntime = struct {
                 const h_q: u32 = sh.h_q_local;
                 const h_kv: u32 = sh.h_kv_local;
                 sub_out_vas[r] = rk.scratch.sub_out.va;
+
+                if (tail_sample_prefill) {
+                    const tail_s_src = rk.scratch.s.va + @as(u64, m_tot - 1) * @as(u64, HCH) * 2;
+                    const tail_inj_src = rk.scratch.hc_inj.va + @as(u64, m_tot - 1) * @as(u64, HC) * 2;
+                    try rr.prepareD2DCopyDescEx(engine.device, 0, rk.scratch.s.va, rr.last_s_mtp.va + @as(u64, items[0].sl_idx) * @as(u64, HCH) * 2, HCH * 2, false);
+                    try rr.prepareD2DCopyDescEx(engine.device, 1, tail_s_src, rk.scratch.s.va, HCH * 2, false);
+                    try rr.prepareD2DCopyDescEx(engine.device, 2, tail_inj_src, rk.scratch.hc_inj.va, HC * 2, true);
+                }
 
                 if (rank_needs_gather[r]) {
                     try rr.launchAuxBatchCopy(engine.device, rk.q, rk.k.batch_copy_u32, AUX_DESC_SLOTS + items.len, items.len, q_pipe);
@@ -1566,15 +1597,18 @@ pub const MtpRuntime = struct {
                     if (active_capture) try tp_entries[r].graph.recordPatch(@intCast(bi), @offsetOf(abi.Hix2Qwen4QsaPrepArgs, "pos_start"), .pos_u32);
 
                     const seq_len_total: u32 = it.pos_start + len_i;
-                    if (seq_len_total > eff_budget) {
+                    if (!kv_only_prefill and seq_len_total > eff_budget) {
+                        const topk_toff: u64 = if (tail_sample_prefill) @as(u64, m_tot - 1) else toff;
+                        const topk_pos: u32 = if (tail_sample_prefill) (it.pos_start + m_tot - 1) else it.pos_start;
+                        const topk_len: u32 = if (tail_sample_prefill) 1 else len_i;
                         const tka = abi.Hix2Qwen4QsaIdxTopkArgs{
-                            .q_idx_va = rk.scratch.qsa_idx_q.va + toff * @as(u64, i_h * i_d) * 2,
+                            .q_idx_va = rk.scratch.qsa_idx_q.va + topk_toff * @as(u64, i_h * i_d) * 2,
                             .k_comp_va = rr.idx_k_comp[it.sl_idx].va,
-                            .scores_scratch_va = rk.scratch.qsa_scores.va + toff * qsa_score_stride * 4,
-                            .sel_blocks_va = rk.scratch.qsa_sel_blocks.va + toff * @as(u64, max_sel) * 4,
-                            .sel_counts_va = rk.scratch.qsa_sel_counts.va + toff * 4,
-                            .m_tokens = len_i,
-                            .pos_start = it.pos_start,
+                            .scores_scratch_va = rk.scratch.qsa_scores.va + topk_toff * qsa_score_stride * 4,
+                            .sel_blocks_va = rk.scratch.qsa_sel_blocks.va + topk_toff * @as(u64, max_sel) * 4,
+                            .sel_counts_va = rk.scratch.qsa_sel_counts.va + topk_toff * 4,
+                            .m_tokens = topk_len,
+                            .pos_start = topk_pos,
                             .seq_len_total = seq_len_total,
                             .idx_n_heads = i_h,
                             .idx_head_dim = i_d,
@@ -1582,15 +1616,15 @@ pub const MtpRuntime = struct {
                             .max_sel_blocks = max_sel,
                             .idx_scale = idx_scale_qsa,
                         };
-                        if (len_i > 4 and !active_capture and i_d == 128 and i_h <= 8) {
-                            const n_vis_max: u32 = @min(seq_len_total / i_comp, (it.pos_start + len_i) / i_comp);
+                        if (topk_len > 4 and !active_capture and i_d == 128 and i_h <= 8) {
+                            const n_vis_max: u32 = @min(seq_len_total / i_comp, (topk_pos + topk_len) / i_comp);
                             if (n_vis_max > max_sel) {
                                 const idx_bm: u32 = if (engine.device.gfxTarget(@intCast(rk.dev_idx)) < 110000) 64 else 32;
-                                try engine.device.submitKernelEx(rk.q, rk.k.qsa_idx_score_gemm, .{ (n_vis_max + 63) / 64, (len_i + idx_bm - 1) / idx_bm, 1 }, .{ prefill_threads, 1, 1 }, 0, std.mem.asBytes(&tka), null, if (bi == 0) q_pipe else q_par);
+                                try engine.device.submitKernelEx(rk.q, rk.k.qsa_idx_score_gemm, .{ (n_vis_max + 63) / 64, (topk_len + idx_bm - 1) / idx_bm, 1 }, .{ prefill_threads, 1, 1 }, 0, std.mem.asBytes(&tka), null, if (bi == 0) q_pipe else q_par);
                             }
-                            try engine.device.submitKernelEx(rk.q, rk.k.qsa_idx_topk_select, .{ len_i, 1, 1 }, .{ 256, 1, 1 }, 0, std.mem.asBytes(&tka), null, if (n_vis_max > max_sel) q_pipe else q_par);
+                            try engine.device.submitKernelEx(rk.q, rk.k.qsa_idx_topk_select, .{ topk_len, 1, 1 }, .{ 256, 1, 1 }, 0, std.mem.asBytes(&tka), null, if (n_vis_max > max_sel) q_pipe else q_par);
                         } else {
-                            try engine.device.submitKernelEx(rk.q, rk.k.qsa_idx_topk, .{ len_i, 1, 1 }, .{ 256, 1, 1 }, 0, std.mem.asBytes(&tka), null, if (bi == 0) q_pipe else q_par);
+                            try engine.device.submitKernelEx(rk.q, rk.k.qsa_idx_topk, .{ topk_len, 1, 1 }, .{ 256, 1, 1 }, 0, std.mem.asBytes(&tka), null, if (bi == 0) q_pipe else q_par);
                             if (active_capture) {
                                 try tp_entries[r].graph.recordPatch(@intCast(bi), @offsetOf(abi.Hix2Qwen4QsaIdxTopkArgs, "pos_start"), .pos_u32);
                                 try tp_entries[r].graph.recordPatch(@intCast(bi), @offsetOf(abi.Hix2Qwen4QsaIdxTopkArgs, "seq_len_total"), .seq_len_u32);
@@ -1599,39 +1633,67 @@ pub const MtpRuntime = struct {
                     }
                 }
 
+                if (kv_only_prefill) {
+                    const done_sig: *hal.Signal = if (defer_mtp_sig) &self.prefill_async_sigs[r] else rk.sig;
+                    try engine.device.submitBarrier(rk.q, &.{}, done_sig);
+                    continue;
+                }
+
                 if (m_is_stream and !m_is_stage) {
                     const mqs = &(rr.qsa_kvstream.?);
-                    forward.writeQsaLayerResolveItems(
-                        mqs,
-                        &rr.kv_pager,
-                        0,
-                        rk.scratch,
-                        engine.batch_tok_offs[0..items.len],
-                        eff_budget,
-                        max_sel,
-                        slot_step_arr[0..items.len],
-                        pos_step_arr[0..items.len],
-                        len_step_arr[0..items.len],
-                    );
+                    if (tail_sample_prefill) {
+                        const tail_offs = [_]u32{ m_tot - 1 };
+                        const tail_slots = [_]usize{ items[0].sl_idx };
+                        const tail_pos = [_]u32{ items[0].pos_start + m_tot - 1 };
+                        const tail_lens = [_]u32{ 1 };
+                        forward.writeQsaLayerResolveItems(
+                            mqs,
+                            &rr.kv_pager,
+                            0,
+                            rk.scratch,
+                            &tail_offs,
+                            eff_budget,
+                            max_sel,
+                            &tail_slots,
+                            &tail_pos,
+                            &tail_lens,
+                        );
+                    } else {
+                        forward.writeQsaLayerResolveItems(
+                            mqs,
+                            &rr.kv_pager,
+                            0,
+                            rk.scratch,
+                            engine.batch_tok_offs[0..items.len],
+                            eff_budget,
+                            max_sel,
+                            slot_step_arr[0..items.len],
+                            pos_step_arr[0..items.len],
+                            len_step_arr[0..items.len],
+                        );
+                    }
                     try forward.submitQsaRingResolveAndCopy(engine.device, rk, mqs, 0, @intCast(items.len));
                 }
 
                 for (items, 0..) |it, bi| {
                     const toff: u64 = engine.batch_tok_offs[bi];
                     const len_i: u32 = @intCast(it.tokens.len);
+                    const attn_toff: u64 = if (tail_sample_prefill) @as(u64, m_tot - 1) else toff;
+                    const attn_pos: u32 = if (tail_sample_prefill) (it.pos_start + m_tot - 1) else it.pos_start;
+                    const attn_len: u32 = if (tail_sample_prefill) 1 else len_i;
                     const qsa_bt_va = rr.kv_pager.block_table_slices[0].va + @as(u64, it.sl_idx) * max_blks_per_seq * 4;
                     const attn_bt_va: u64 = if (m_is_stage) rr.qsa_kvstream.?.stageBtVa(0, bi) else qsa_bt_va;
                     const attn_res_va: u64 = if (m_is_stage) 0 else qsa_kv_res_va;
                     const seq_len_total: u32 = it.pos_start + len_i;
                     const use_sparse: u32 = if (seq_len_total > eff_budget) 1 else 0;
                     const span: u32 = if (use_sparse != 0) @min(seq_len_total, eff_budget) else seq_len_total;
-                    const sel_blks_va = if (use_sparse != 0) rk.scratch.qsa_sel_blocks.va + toff * @as(u64, max_sel) * 4 else 0;
-                    const sel_cnts_va = if (use_sparse != 0) rk.scratch.qsa_sel_counts.va + toff * 4 else 0;
+                    const sel_blks_va = if (use_sparse != 0) rk.scratch.qsa_sel_blocks.va + attn_toff * @as(u64, max_sel) * 4 else 0;
+                    const sel_cnts_va = if (use_sparse != 0) rk.scratch.qsa_sel_counts.va + attn_toff * 4 else 0;
                     const attn_opts = if (bi == 0) q_pipe else q_par;
-                    if (len_i > 8 and !active_capture and h_kv > 0 and (h_q % h_kv) == 0 and (h_q / h_kv) <= 8 and D == 256) {
-                        const n_splits_i: u32 = if (len_i > engine.max_split_toks) 1 else blk: {
-                            const tile_q: u32 = if (len_i >= 12) 8 else 4;
-                            break :blk prefill_heuristics.computeAttnSplits(cu_count, len_i, tile_q, h_kv, span, 16, 4, @intCast(types.qsa_max_splits));
+                    if (attn_len > 8 and !active_capture and h_kv > 0 and (h_q % h_kv) == 0 and (h_q / h_kv) <= 8 and D == 256) {
+                        const n_splits_i: u32 = if (attn_len > engine.max_split_toks) 1 else blk: {
+                            const tile_q: u32 = if (attn_len >= 12) 8 else 4;
+                            break :blk prefill_heuristics.computeAttnSplits(cu_count, attn_len, tile_q, h_kv, span, 16, 4, @intCast(types.qsa_max_splits));
                         };
                         try forward.submitQsaAttnPrefillRes(
                             engine,
@@ -1641,9 +1703,9 @@ pub const MtpRuntime = struct {
                             attn_bt_va,
                             sel_blks_va,
                             sel_cnts_va,
-                            toff,
-                            len_i,
-                            it.pos_start,
+                            attn_toff,
+                            attn_len,
+                            attn_pos,
                             seq_len_total,
                             use_sparse,
                             max_sel,
@@ -1653,12 +1715,12 @@ pub const MtpRuntime = struct {
                             attn_opts,
                         );
                         if (n_splits_i > 1) {
-                            try forward.submitQsaAttnReduce(engine, rk, toff, len_i, 0, n_splits_i, q_pipe);
+                            try forward.submitQsaAttnReduce(engine, rk, attn_toff, attn_len, 0, n_splits_i, q_pipe);
                         }
                     } else {
-                        const can_split = (len_i <= engine.max_split_toks) and
-                            ((len_i <= MAX_VERIFY_ROWS and span >= 128) or
-                            (len_i > MAX_VERIFY_ROWS and prefill_heuristics.computeAttnSplits(cu_count, len_i, 1, h_kv, span, 16, 4, @intCast(types.qsa_max_splits)) > 1));
+                        const can_split = (attn_len <= engine.max_split_toks) and
+                            ((attn_len <= MAX_VERIFY_ROWS and span >= 128) or
+                            (attn_len > MAX_VERIFY_ROWS and prefill_heuristics.computeAttnSplits(cu_count, attn_len, 1, h_kv, span, 16, 4, @intCast(types.qsa_max_splits)) > 1));
                         _ = try forward.submitQsaAttnExRes(
                             engine,
                             rk,
@@ -1667,9 +1729,9 @@ pub const MtpRuntime = struct {
                             attn_bt_va,
                             sel_blks_va,
                             sel_cnts_va,
-                            toff,
-                            len_i,
-                            it.pos_start,
+                            attn_toff,
+                            attn_len,
+                            attn_pos,
                             seq_len_total,
                             use_sparse,
                             max_sel,
@@ -1685,238 +1747,250 @@ pub const MtpRuntime = struct {
                     }
                 }
 
-                try submitMtpDenseW8(engine, rk, rk.scratch.qsa_attn_out.va, mw.o_proj, rk.scratch.sub_out.va, m_tot, q_pipe);
+                const o_proj_x_va: u64 = if (tail_sample_prefill)
+                    rk.scratch.qsa_attn_out.va + @as(u64, m_tot - 1) * @as(u64, mw.o_proj.cols) * 2
+                else
+                    rk.scratch.qsa_attn_out.va;
+                try submitMtpDenseW8(engine, rk, o_proj_x_va, mw.o_proj, rk.scratch.sub_out.va, m_eff, q_pipe);
             }
 
-            if (w > 1) {
-                try engine.tp_group.?.allReduceF16Async(sub_out_vas[0..w], sub_out_vas[0..w], @as(usize, m_tot) * @as(usize, H), engine.tp_queues[0..w]);
-            }
-
-            for (0..w) |r| {
-                const rk = engine.rankAt(r);
-                const rr = &self.ranks[r];
-                const mw = &(rk.w.mtp.?);
-                const sh = rk.w.sh;
-                const inter_loc: u32 = sh.tp_inter_local;
-                const sh_inter_loc: u32 = sh.sh_inter_local;
-
-                const qsa_ca = abi.Hix2Qwen4HcCombineArgs{
-                    .s_io_va = rk.scratch.s.va,
-                    .sublayer_out_va = rk.scratch.sub_out.va,
-                    .inj_logits_va = rk.scratch.hc_inj.va,
-                    .m_tokens = m_tot,
-                    .hidden_size = H,
-                    .hc_count = HC,
-                    .inv_hc = inv_hc,
-                };
-                try engine.device.submitKernelEx(rk.q, rk.k.hc_combine, .{ m_tot, HC, 1 }, .{ 256, 1, 1 }, 0, std.mem.asBytes(&qsa_ca), null, q_pipe);
-
-                // MTP Layer 0 MoE
-                try forward.submitHcSublayerIn(engine, rk, mw.mlp_hc, m_tot, false);
-                if (m_tot <= 8) {
-                    const ra = abi.Hix2Qwen4RouterTopk8Args{
-                        .x_va = rk.scratch.blk_in.va,
-                        .gate_w_va = mw.moe_gate.va,
-                        .out_ids_va = rk.scratch.rids.va,
-                        .out_weights_va = rk.scratch.rwts.va,
-                        .m_tokens = m_tot,
-                        .hidden_size = H,
-                        .num_experts = n_exp,
-                        .top_k = top_k,
-                        .norm_topk_prob = if (mc.norm_topk_prob) 1 else 0,
-                        .pad = 0,
-                    };
-                    try engine.device.submitKernelEx(rk.q, rk.k.router_topk8, .{ m_tot, 1, 1 }, .{ 256, 1, 1 }, 0, std.mem.asBytes(&ra), null, q_pipe);
-                } else {
-                    const rtr_seg = [_]abi.Hix2DenseGemmSeg{.{
-                        .x_va = rk.scratch.blk_in.va,
-                        .w_va = mw.moe_gate.va,
-                        .out_va = rk.scratch.r_out.va,
-                        .g_begin = 0,
-                        .g_end = 0,
-                        .n_rows = n_exp,
-                        .ldx = H,
-                        .ldo = n_exp,
-                        .out_f32 = 1,
-                    }};
-                    _ = try dense_gemm.submitExWithSplitK(
-                        engine.device,
-                        rk.q,
-                        rk.dev_idx,
-                        rk.k.dense_gemm,
-                        m_tot,
-                        H,
-                        &rtr_seg,
-                        false,
-                        .{ .va = rk.scratch.dense_sk_partial.va, .bytes = rk.scratch.dense_sk_partial.size },
-                        null,
-                        q_pipe,
-                    );
-                    const rs = abi.Hix2Qwen4RouterSelectArgs{
-                        .logits_va = rk.scratch.r_out.va,
-                        .out_ids_va = rk.scratch.rids.va,
-                        .out_weights_va = rk.scratch.rwts.va,
-                        .m_tokens = m_tot,
-                        .num_experts = n_exp,
-                        .top_k = top_k,
-                        .norm_topk_prob = if (mc.norm_topk_prob) 1 else 0,
-                        .pad = 0,
-                        .pad2 = 0,
-                    };
-                    try engine.device.submitKernelEx(rk.q, rk.k.router_select_batch, .{ (m_tot + 3) / 4, 1, 1 }, .{ 128, 1, 1 }, 0, std.mem.asBytes(&rs), null, q_pipe);
+            if (!kv_only_prefill) {
+                if (w > 1) {
+                    try engine.tp_group.?.allReduceF16Async(sub_out_vas[0..w], sub_out_vas[0..w], @as(usize, m_eff) * @as(usize, H), engine.tp_queues[0..w]);
                 }
 
-                // Shared expert (W8A16)
-                try submitMtpDenseW8(engine, rk, rk.scratch.blk_in.va, mw.sh_gate, rk.scratch.sh_gu.va, m_tot, q_par);
-                try submitMtpDenseW8(engine, rk, rk.scratch.blk_in.va, mw.sh_up, rr.sh_up_tmp.va, m_tot, q_par);
-                const sw_n: u32 = m_tot * sh_inter_loc;
-                const sw_args = abi.Hix2Qwen4MtpSwigluArgs{
-                    .gate_va = rk.scratch.sh_gu.va,
-                    .up_va = rr.sh_up_tmp.va,
-                    .out_va = rk.scratch.sh_gu.va,
-                    .n_elems = sw_n,
-                    .pad = 0,
-                };
-                const sw_vec_ok = ((sw_n & 3) == 0) and (((rk.scratch.sh_gu.va | rr.sh_up_tmp.va) & 7) == 0);
-                const sw_threads: u32 = if (sw_vec_ok) (sw_n >> 2) else sw_n;
-                try engine.device.submitKernelEx(rk.q, rk.k.mtp_swiglu, .{ (sw_threads + 255) / 256, 1, 1 }, .{ 256, 1, 1 }, 0, std.mem.asBytes(&sw_args), null, q_pipe);
-
-                // Routed experts gate+up (W8A16) overlaps with shared expert down (W8A16)
-                const gu_args = abi.Hix2Qwen4MtpMoeGateUpW8Args{
-                    .x_va = rk.scratch.blk_in.va,
-                    .w13_u8_va = mw.experts_w13.q_u8.va,
-                    .w13_scale_va = mw.experts_w13.row_scale.va,
-                    .router_ids_va = rk.scratch.rids.va,
-                    .out_va = rk.scratch.gu.va,
-                    .m_tokens = m_tot,
-                    .top_k = top_k,
-                    .hidden_size = H,
-                    .inter_size = inter_loc,
-                };
-                try engine.device.submitKernelEx(rk.q, rk.k.mtp_moe_gate_up_w8a16, .{ (inter_loc + 1) / 2, m_tot * top_k, 1 }, .{ 64, 1, 1 }, 0, std.mem.asBytes(&gu_args), null, q_pipe);
-                try submitMtpDenseW8(engine, rk, rk.scratch.sh_gu.va, mw.sh_down, rk.scratch.sh_out.va, m_tot, q_par);
-                const dn_args = abi.Hix2Qwen4MtpMoeDownW8Args{
-                    .x_va = rk.scratch.gu.va,
-                    .w2_u8_va = mw.experts_w2.q_u8.va,
-                    .w2_scale_va = mw.experts_w2.row_scale.va,
-                    .router_ids_va = rk.scratch.rids.va,
-                    .out_va = rk.scratch.r_out.va,
-                    .m_tokens = m_tot,
-                    .top_k = top_k,
-                    .hidden_size = H,
-                    .inter_size = inter_loc,
-                };
-                try engine.device.submitKernelEx(rk.q, rk.k.mtp_moe_down_w8a16, .{ (H + 1) / 2, m_tot * top_k, 1 }, .{ 64, 1, 1 }, 0, std.mem.asBytes(&dn_args), null, q_pipe);
-
-                if (w == 1) {
-                    const mhcna = abi.Hix2Qwen4MoeHcCombineNormArgs{
-                        .x_va = rk.scratch.blk_in.va,
-                        .routed_outs_va = rk.scratch.r_out.va,
-                        .shared_out_va = rk.scratch.sh_out.va,
-                        .shared_gate_w_va = mw.sh_gate_w.va,
-                        .router_wts_va = rk.scratch.rwts.va,
-                        .inj_logits_va = rk.scratch.hc_inj.va,
-                        .s_io_va = rk.scratch.s.va,
-                        .next_norm_w_va = mw.final_hc.norm.va,
-                        .s_hat_out_va = rk.scratch.s_hat.va,
-                        .m_tokens = m_tot,
-                        .hidden_size = H,
-                        .top_k = top_k,
-                        .hc_count = HC,
-                        .inv_hc = inv_hc,
-                        .eps = mc.rms_norm_eps,
-                    };
-                    try engine.device.submitKernelEx(rk.q, rk.k.moe_hc_combine_norm, .{ m_tot, HC, 1 }, .{ 256, 1, 1 }, 0, std.mem.asBytes(&mhcna), null, q_pipe);
-                } else {
-                    const mca = abi.Hix2Qwen4MoeCombineArgs{
-                        .x_va = rk.scratch.blk_in.va,
-                        .routed_outs_va = rk.scratch.r_out.va,
-                        .shared_out_va = rk.scratch.sh_out.va,
-                        .shared_gate_w_va = mw.sh_gate_w.va,
-                        .router_wts_va = rk.scratch.rwts.va,
-                        .out_va = rk.scratch.sub_out.va,
-                        .m_tokens = m_tot,
-                        .hidden_size = H,
-                        .top_k = top_k,
-                        .pad = 0,
-                    };
-                    try engine.device.submitKernelEx(rk.q, rk.k.moe_combine, .{ m_tot, 1, 1 }, .{ 256, 1, 1 }, 0, std.mem.asBytes(&mca), null, q_pipe);
-                }
-            }
-
-            if (w > 1) {
-                try engine.tp_group.?.allReduceF16Async(sub_out_vas[0..w], sub_out_vas[0..w], @as(usize, m_tot) * @as(usize, H), engine.tp_queues[0..w]);
                 for (0..w) |r| {
                     const rk = engine.rankAt(r);
+                    const rr = &self.ranks[r];
                     const mw = &(rk.w.mtp.?);
-                    const mlp_ca = abi.Hix2Qwen4HcCombineArgs{
+                    const sh = rk.w.sh;
+                    const inter_loc: u32 = sh.tp_inter_local;
+                    const sh_inter_loc: u32 = sh.sh_inter_local;
+
+                    if (tail_sample_prefill) {
+                        try rr.launchAuxBatchCopy(engine.device, rk.q, rk.k.batch_copy_u32, 1, 2, q_pipe);
+                    }
+
+                    const qsa_ca = abi.Hix2Qwen4HcCombineArgs{
                         .s_io_va = rk.scratch.s.va,
                         .sublayer_out_va = rk.scratch.sub_out.va,
                         .inj_logits_va = rk.scratch.hc_inj.va,
-                        .m_tokens = m_tot,
+                        .m_tokens = m_eff,
                         .hidden_size = H,
                         .hc_count = HC,
                         .inv_hc = inv_hc,
                     };
-                    try engine.device.submitKernelEx(rk.q, rk.k.hc_combine, .{ m_tot, HC, 1 }, .{ 256, 1, 1 }, 0, std.mem.asBytes(&mlp_ca), null, q_pipe);
-                    const f_na = abi.Hix2Qwen4HcNormArgs{
-                        .x_va = rk.scratch.s.va,
-                        .weight_va = mw.final_hc.norm.va,
-                        .out_va = rk.scratch.s_hat.va,
-                        .m_tokens = m_tot,
-                        .hidden_size = H,
-                        .hc_count = HC,
-                        .eps = mc.rms_norm_eps,
-                    };
-                    try engine.device.submitKernelEx(rk.q, rk.k.hc_norm, .{ m_tot, HC, 1 }, .{ 256, 1, 1 }, 0, std.mem.asBytes(&f_na), null, q_pipe);
-                }
-            }
+                    try engine.device.submitKernelEx(rk.q, rk.k.hc_combine, .{ m_eff, HC, 1 }, .{ 256, 1, 1 }, 0, std.mem.asBytes(&qsa_ca), null, q_pipe);
 
-            var all_q4_lm = (!any_stoch) and (n_sample == 1);
-            if (all_q4_lm) {
-                for (0..w) |r| {
-                    if (engine.rankAt(r).w.mtp.?.lm_head_q4 == null) {
-                        all_q4_lm = false;
-                        break;
-                    }
-                }
-            }
-
-            // Save last token's multi_hidden for chained speculative steps & optionally compute logits.
-            for (0..w) |r| {
-                const rk = engine.rankAt(r);
-                const rr = &self.ranks[r];
-                const mw = &(rk.w.mtp.?);
-                if (items.len == 1) {
-                    try rr.launchD2DCopySlot(engine.device, rk.q, rk.k.batch_copy_u32, 0, HCH * 2, q_pipe);
-                } else {
-                    try rr.launchAuxBatchCopy(engine.device, rk.q, rk.k.batch_copy_u32, AUX_DESC_SLOTS, items.len, q_pipe);
-                }
-                if (n_sample > 0) {
-                    var s_idx: usize = 0;
-                    for (items, 0..) |it, bi| {
-                        if (!it.do_sample) continue;
-                        const last_off_i: u64 = (@as(u64, engine.batch_tok_offs[bi]) + @as(u64, it.tokens.len) - 1) * @as(u64, HCH) * 2;
-                        try forward.submitHcDownUpFrom(
-                            engine,
-                            rk,
-                            rk.scratch.s_hat.va + last_off_i,
-                            mw.final_hc.down.va,
-                            0,
-                            mw.final_hc.up.va,
-                            rk.scratch.final_h.va + @as(u64, s_idx) * @as(u64, H) * 2,
-                            1,
+                    // MTP Layer 0 MoE
+                    try forward.submitHcSublayerIn(engine, rk, mw.mlp_hc, m_eff, false);
+                    if (m_eff <= 8) {
+                        const ra = abi.Hix2Qwen4RouterTopk8Args{
+                            .x_va = rk.scratch.blk_in.va,
+                            .gate_w_va = mw.moe_gate.va,
+                            .out_ids_va = rk.scratch.rids.va,
+                            .out_weights_va = rk.scratch.rwts.va,
+                            .m_tokens = m_eff,
+                            .hidden_size = H,
+                            .num_experts = n_exp,
+                            .top_k = top_k,
+                            .norm_topk_prob = if (mc.norm_topk_prob) 1 else 0,
+                            .pad = 0,
+                        };
+                        try engine.device.submitKernelEx(rk.q, rk.k.router_topk8, .{ m_eff, 1, 1 }, .{ 256, 1, 1 }, 0, std.mem.asBytes(&ra), null, q_pipe);
+                    } else {
+                        const rtr_seg = [_]abi.Hix2DenseGemmSeg{.{
+                            .x_va = rk.scratch.blk_in.va,
+                            .w_va = mw.moe_gate.va,
+                            .out_va = rk.scratch.r_out.va,
+                            .g_begin = 0,
+                            .g_end = 0,
+                            .n_rows = n_exp,
+                            .ldx = H,
+                            .ldo = n_exp,
+                            .out_f32 = 1,
+                        }};
+                        _ = try dense_gemm.submitExWithSplitK(
+                            engine.device,
+                            rk.q,
+                            rk.dev_idx,
+                            rk.k.dense_gemm,
+                            m_eff,
+                            H,
+                            &rtr_seg,
+                            false,
+                            .{ .va = rk.scratch.dense_sk_partial.va, .bytes = rk.scratch.dense_sk_partial.size },
+                            null,
+                            q_pipe,
                         );
-                        s_idx += 1;
+                        const rs = abi.Hix2Qwen4RouterSelectArgs{
+                            .logits_va = rk.scratch.r_out.va,
+                            .out_ids_va = rk.scratch.rids.va,
+                            .out_weights_va = rk.scratch.rwts.va,
+                            .m_tokens = m_eff,
+                            .num_experts = n_exp,
+                            .top_k = top_k,
+                            .norm_topk_prob = if (mc.norm_topk_prob) 1 else 0,
+                            .pad = 0,
+                            .pad2 = 0,
+                        };
+                        try engine.device.submitKernelEx(rk.q, rk.k.router_select_batch, .{ (m_eff + 3) / 4, 1, 1 }, .{ 128, 1, 1 }, 0, std.mem.asBytes(&rs), null, q_pipe);
                     }
-                    if (!all_q4_lm) {
-                        try forward.submitV5Dense(engine, rk, rk.scratch.final_h.va, rk.w.lm_head, rk.scratch.logits.va, @intCast(n_sample), rk.w.sh.vocab_local, true);
+
+                    // Shared expert (W8A16)
+                    try submitMtpDenseW8(engine, rk, rk.scratch.blk_in.va, mw.sh_gate, rk.scratch.sh_gu.va, m_eff, q_par);
+                    try submitMtpDenseW8(engine, rk, rk.scratch.blk_in.va, mw.sh_up, rr.sh_up_tmp.va, m_eff, q_par);
+                    const sw_n: u32 = m_eff * sh_inter_loc;
+                    const sw_args = abi.Hix2Qwen4MtpSwigluArgs{
+                        .gate_va = rk.scratch.sh_gu.va,
+                        .up_va = rr.sh_up_tmp.va,
+                        .out_va = rk.scratch.sh_gu.va,
+                        .n_elems = sw_n,
+                        .pad = 0,
+                    };
+                    const sw_vec_ok = ((sw_n & 3) == 0) and (((rk.scratch.sh_gu.va | rr.sh_up_tmp.va) & 7) == 0);
+                    const sw_threads: u32 = if (sw_vec_ok) (sw_n >> 2) else sw_n;
+                    try engine.device.submitKernelEx(rk.q, rk.k.mtp_swiglu, .{ (sw_threads + 255) / 256, 1, 1 }, .{ 256, 1, 1 }, 0, std.mem.asBytes(&sw_args), null, q_pipe);
+
+                    // Routed experts gate+up (W8A16) overlaps with shared expert down (W8A16)
+                    const gu_args = abi.Hix2Qwen4MtpMoeGateUpW8Args{
+                        .x_va = rk.scratch.blk_in.va,
+                        .w13_u8_va = mw.experts_w13.q_u8.va,
+                        .w13_scale_va = mw.experts_w13.row_scale.va,
+                        .router_ids_va = rk.scratch.rids.va,
+                        .out_va = rk.scratch.gu.va,
+                        .m_tokens = m_eff,
+                        .top_k = top_k,
+                        .hidden_size = H,
+                        .inter_size = inter_loc,
+                    };
+                    try engine.device.submitKernelEx(rk.q, rk.k.mtp_moe_gate_up_w8a16, .{ (inter_loc + 1) / 2, m_eff * top_k, 1 }, .{ 64, 1, 1 }, 0, std.mem.asBytes(&gu_args), null, q_pipe);
+                    try submitMtpDenseW8(engine, rk, rk.scratch.sh_gu.va, mw.sh_down, rk.scratch.sh_out.va, m_eff, q_par);
+                    const dn_args = abi.Hix2Qwen4MtpMoeDownW8Args{
+                        .x_va = rk.scratch.gu.va,
+                        .w2_u8_va = mw.experts_w2.q_u8.va,
+                        .w2_scale_va = mw.experts_w2.row_scale.va,
+                        .router_ids_va = rk.scratch.rids.va,
+                        .out_va = rk.scratch.r_out.va,
+                        .m_tokens = m_eff,
+                        .top_k = top_k,
+                        .hidden_size = H,
+                        .inter_size = inter_loc,
+                    };
+                    try engine.device.submitKernelEx(rk.q, rk.k.mtp_moe_down_w8a16, .{ (H + 1) / 2, m_eff * top_k, 1 }, .{ 64, 1, 1 }, 0, std.mem.asBytes(&dn_args), null, q_pipe);
+
+                    if (w == 1) {
+                        const mhcna = abi.Hix2Qwen4MoeHcCombineNormArgs{
+                            .x_va = rk.scratch.blk_in.va,
+                            .routed_outs_va = rk.scratch.r_out.va,
+                            .shared_out_va = rk.scratch.sh_out.va,
+                            .shared_gate_w_va = mw.sh_gate_w.va,
+                            .router_wts_va = rk.scratch.rwts.va,
+                            .inj_logits_va = rk.scratch.hc_inj.va,
+                            .s_io_va = rk.scratch.s.va,
+                            .next_norm_w_va = mw.final_hc.norm.va,
+                            .s_hat_out_va = rk.scratch.s_hat.va,
+                            .m_tokens = m_eff,
+                            .hidden_size = H,
+                            .top_k = top_k,
+                            .hc_count = HC,
+                            .inv_hc = inv_hc,
+                            .eps = mc.rms_norm_eps,
+                        };
+                        try engine.device.submitKernelEx(rk.q, rk.k.moe_hc_combine_norm, .{ m_eff, HC, 1 }, .{ 256, 1, 1 }, 0, std.mem.asBytes(&mhcna), null, q_pipe);
+                    } else {
+                        const mca = abi.Hix2Qwen4MoeCombineArgs{
+                            .x_va = rk.scratch.blk_in.va,
+                            .routed_outs_va = rk.scratch.r_out.va,
+                            .shared_out_va = rk.scratch.sh_out.va,
+                            .shared_gate_w_va = mw.sh_gate_w.va,
+                            .router_wts_va = rk.scratch.rwts.va,
+                            .out_va = rk.scratch.sub_out.va,
+                            .m_tokens = m_eff,
+                            .hidden_size = H,
+                            .top_k = top_k,
+                            .pad = 0,
+                        };
+                        try engine.device.submitKernelEx(rk.q, rk.k.moe_combine, .{ m_eff, 1, 1 }, .{ 256, 1, 1 }, 0, std.mem.asBytes(&mca), null, q_pipe);
                     }
-                } else if (!active_capture) {
-                    const done_sig: *hal.Signal = if (defer_mtp_sig) &self.prefill_async_sigs[r] else rk.sig;
-                    try engine.device.submitBarrier(rk.q, &.{}, done_sig);
                 }
-            }
+
+                if (w > 1) {
+                    try engine.tp_group.?.allReduceF16Async(sub_out_vas[0..w], sub_out_vas[0..w], @as(usize, m_eff) * @as(usize, H), engine.tp_queues[0..w]);
+                    for (0..w) |r| {
+                        const rk = engine.rankAt(r);
+                        const mw = &(rk.w.mtp.?);
+                        const mlp_ca = abi.Hix2Qwen4HcCombineArgs{
+                            .s_io_va = rk.scratch.s.va,
+                            .sublayer_out_va = rk.scratch.sub_out.va,
+                            .inj_logits_va = rk.scratch.hc_inj.va,
+                            .m_tokens = m_eff,
+                            .hidden_size = H,
+                            .hc_count = HC,
+                            .inv_hc = inv_hc,
+                        };
+                        try engine.device.submitKernelEx(rk.q, rk.k.hc_combine, .{ m_eff, HC, 1 }, .{ 256, 1, 1 }, 0, std.mem.asBytes(&mlp_ca), null, q_pipe);
+                        const f_na = abi.Hix2Qwen4HcNormArgs{
+                            .x_va = rk.scratch.s.va,
+                            .weight_va = mw.final_hc.norm.va,
+                            .out_va = rk.scratch.s_hat.va,
+                            .m_tokens = m_eff,
+                            .hidden_size = H,
+                            .hc_count = HC,
+                            .eps = mc.rms_norm_eps,
+                        };
+                        try engine.device.submitKernelEx(rk.q, rk.k.hc_norm, .{ m_eff, HC, 1 }, .{ 256, 1, 1 }, 0, std.mem.asBytes(&f_na), null, q_pipe);
+                    }
+                }
+
+                var all_q4_lm = (!any_stoch) and (n_sample == 1);
+                if (all_q4_lm) {
+                    for (0..w) |r| {
+                        if (engine.rankAt(r).w.mtp.?.lm_head_q4 == null) {
+                            all_q4_lm = false;
+                            break;
+                        }
+                    }
+                }
+
+                // Save last token's multi_hidden for chained speculative steps & optionally compute logits.
+                for (0..w) |r| {
+                    const rk = engine.rankAt(r);
+                    const rr = &self.ranks[r];
+                    const mw = &(rk.w.mtp.?);
+                    if (items.len == 1) {
+                        try rr.launchD2DCopySlot(engine.device, rk.q, rk.k.batch_copy_u32, 0, HCH * 2, q_pipe);
+                    } else {
+                        try rr.launchAuxBatchCopy(engine.device, rk.q, rk.k.batch_copy_u32, AUX_DESC_SLOTS, items.len, q_pipe);
+                    }
+                    if (n_sample > 0) {
+                        var s_idx: usize = 0;
+                        for (items, 0..) |it, bi| {
+                            if (!it.do_sample) continue;
+                            const last_off_i: u64 = if (tail_sample_prefill)
+                                0
+                            else
+                                (@as(u64, engine.batch_tok_offs[bi]) + @as(u64, it.tokens.len) - 1) * @as(u64, HCH) * 2;
+                            try forward.submitHcDownUpFrom(
+                                engine,
+                                rk,
+                                rk.scratch.s_hat.va + last_off_i,
+                                mw.final_hc.down.va,
+                                0,
+                                mw.final_hc.up.va,
+                                rk.scratch.final_h.va + @as(u64, s_idx) * @as(u64, H) * 2,
+                                1,
+                            );
+                            s_idx += 1;
+                        }
+                        if (!all_q4_lm) {
+                            try forward.submitV5Dense(engine, rk, rk.scratch.final_h.va, rk.w.lm_head, rk.scratch.logits.va, @intCast(n_sample), rk.w.sh.vocab_local, true);
+                        }
+                    } else if (!active_capture) {
+                        const done_sig: *hal.Signal = if (defer_mtp_sig) &self.prefill_async_sigs[r] else rk.sig;
+                        try engine.device.submitBarrier(rk.q, &.{}, done_sig);
+                    }
+                }
 
             if (n_sample == 0) {
                 if (active_capture) {
@@ -2139,6 +2213,7 @@ pub const MtpRuntime = struct {
                     }
                 }
             }
+        }
         }
 
         _ = inter_full;

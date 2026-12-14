@@ -1,8 +1,30 @@
 # LFM3-Omni-2B Support & Design Spec
 
 - **Source checkpoint:** Stock `LiquidAI/LFM3-Omni-2B` BF16 safetensors (`665` tensors in `model.safetensors`, `203` in `audio_tokenizer/model.safetensors`; all BF16 except `decoder.istft.window` F32).
-- **Runtime precision:** Convert BF16 to FP16 at `.hix2pack` pack time for `gfx1030` FP16 execution (no quantization).
+- **Runtime precision:** Convert BF16 to FP16 at `.hix2pack` pack time for `gfx1030` FP16 execution. Stock checkpoints are unquantized; HI4 v0 checkpoints are dequantized at pack time (see below).
 - **Companion specs:** [Audio Input Spec](lfm3/AUDIO_IN_SPEC.md) · [Speech Output Spec](lfm3/SPEECH_OUT_SPEC.md) · [Operator Manual](MANUAL.md)
+
+## HI4 v0 Checkpoints (pack-time dequant fallback)
+
+`hix2 pack` recognizes a `quantization_config.quant_method == "hi4"` LFM3
+checkpoint and reconstructs each `hi4_*` linear as an FP16 `.weight` entry in
+the `.hix2pack`. This makes HI4 checkpoints loadable and servable through the
+existing LFM3 FP16 GEMV/GEMM dispatch while the native W4A4 path is wired
+per model.
+
+- Covered: HI4 v0 int4 weight + FP16 row scale + E4M3 group scale (g16/g32),
+  FWHT-128 rotation/signs, A8 row escapes and A8 column escapes.
+- Still FP16 at runtime: the pack is about the same size as an unquantized
+  FP16 pack (~4.2 GiB for LFM3-Omni-2B), so this is a correctness/loader
+  fallback, not the native int4 memory or `v_dot8_i32_i4` speed win.
+- Verified 2026-12-14: real `LFM3-Omni-2B` HI4 checkpoint -> 4.17 GiB
+  `.hix2pack`, 868 weights; `hix2 serve` loaded it and answered a completion
+  request. The dequantizer matches the Python reference bit-for-bit at FP16
+  (`src/loader/hi4_dequant_test.zig`).
+
+Native HI4 W4A4 dispatch remains a separate optimization: `hix2_hi4_gemm`,
+`hix2_hi4_prep_sums` and `hix2_hi4_act_quant` are built and ISA-audited, but
+the LFM3 runner still consumes FP16 weights.
 
 Derived from the HuggingFace reference (`modeling_lfm3*.py`, `processing_lfm3_omni.py`, `feature_extraction_lfm3_omni.py`, `modeling_liquid_codec.py`) and verified tensor shapes. Items marked `UNVERIFIED` require checks against the reference implementation before relying on edge behavior.
 

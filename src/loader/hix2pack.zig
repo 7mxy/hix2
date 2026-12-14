@@ -630,11 +630,7 @@ pub fn shouldDropPageCacheForMem(pack_bytes: u64, mem_avail: ?u64) bool {
 }
 
 pub fn shouldDropPageCache(pack_bytes: u64) bool {
-    if (std.c.getenv("HIX2_DROP_PAGE_CACHE")) |raw| {
-        const s = std.mem.sliceTo(raw, 0);
-        if (std.mem.eql(u8, s, "1")) return true;
-        if (std.mem.eql(u8, s, "0")) return false;
-    }
+    if (util.env.getDropPageCacheOverride()) |override| return override;
     return shouldDropPageCacheForMem(pack_bytes, readLinuxMemAvailableBytes());
 }
 
@@ -1035,7 +1031,7 @@ test "parseMemAvailableBytes and shouldDropPageCache policy" {
     try std.testing.expect(shouldDropPageCacheForMem(std.math.maxInt(u64), 500 * gib));
 
     if (readLinuxMemAvailableBytes()) |avail| {
-        if (std.c.getenv("HIX2_DROP_PAGE_CACHE") == null) {
+        if (!util.env.isPresent(util.env.Names.drop_page_cache)) {
             if (avail > 64 * gib) {
                 try std.testing.expect(!shouldDropPageCache(1));
             } else {

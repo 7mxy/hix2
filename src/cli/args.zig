@@ -1,4 +1,5 @@
 const std = @import("std");
+const util_mod = @import("util");
 const hal = @import("../hal/hal.zig");
 const cpu_isa = @import("../cpu/isa.zig");
 const kv_conv_pager = @import("../model/inkling2/kv_conv_pager.zig");
@@ -59,6 +60,8 @@ pub const CliConfig = struct {
     mtp_model_spec: ?[]const u8 = null,
     dflash2_model_spec: ?[]const u8 = null,
     prof_mode: prof_mod.ProfMode = .off,
+    // Opt-in default (.off) guarantees zero allocation, disk I/O, or probe overhead
+    // unless enabled via --autotune <calibrate|bandit> or HIX2_AUTOTUNE.
     autotune_mode: live_autotune.AutotuneMode = .off,
     tune_cache_dir: ?[]const u8 = null,
 
@@ -156,10 +159,6 @@ pub const CliConfig = struct {
     }
 };
 
-fn parseEnvTrue(s: []const u8) bool {
-    return std.mem.eql(u8, s, "1") or std.ascii.eqlIgnoreCase(s, "true");
-}
-
 fn parseBackendKind(s: []const u8) !hal.BackendKind {
     if (std.mem.eql(u8, s, "kfd")) return .kfd_aql;
     if (std.mem.eql(u8, s, "hip")) return .hip_thin;
@@ -192,12 +191,12 @@ fn parseFloatRange(s: []const u8, min_v: f64, max_v: f64) !f64 {
     return parsed;
 }
 
-const FlagEq = struct {
+pub const FlagEq = struct {
     flag: []const u8,
     eq_val: ?[]const u8,
 };
 
-fn splitFlagEq(arg: []const u8) FlagEq {
+pub fn splitFlagEq(arg: []const u8) FlagEq {
     if (std.mem.startsWith(u8, arg, "--")) {
         if (std.mem.indexOfScalar(u8, arg, '=')) |idx| {
             return .{ .flag = arg[0..idx], .eq_val = arg[idx + 1 ..] };
@@ -205,6 +204,19 @@ fn splitFlagEq(arg: []const u8) FlagEq {
     }
     return .{ .flag = arg, .eq_val = null };
 }
+
+pub const AutotuneCliOpts = struct {
+    // Opt-in default (.off) guarantees zero allocation, disk I/O, or probe overhead
+    // unless enabled via --autotune <calibrate|bandit> or HIX2_AUTOTUNE.
+    autotune_mode: live_autotune.AutotuneMode = .off,
+    tune_cache_dir: ?[]const u8 = null,
+};
+
+pub const AUTOTUNE_HELP_LINES: []const u8 =
+    \\  --autotune <off|calibrate|bandit> Opt-in pre-compiled variant autotuner (env: HIX2_AUTOTUNE, default: off)
+    \\  --tune-cache-dir <path>           Autotune SKU JSON cache directory (env: HIX2_TUNE_CACHE_DIR, default: ~/.cache/hix2)
+    \\
+;
 
 fn isKnownOption(s: []const u8) bool {
     const sp = splitFlagEq(s);
@@ -230,9 +242,12 @@ fn isKnownOption(s: []const u8) bool {
     return false;
 }
 
-fn takeOptionValue(opt: []const u8, eq_val: ?[]const u8, arg_it: anytype, out: anytype) ![]const u8 {
+pub fn takeOptionValue(opt: []const u8, eq_val: ?[]const u8, arg_it: anytype, out: anytype) ![]const u8 {
     if (eq_val) |v| return v;
-    const val = arg_it.next() orelse return error.InvalidArgs;
+    const val = arg_it.next() orelse {
+        try out.print("Error: missing value for {s}\n", .{opt});
+        return error.InvalidArgs;
+    };
     if (isKnownOption(val)) {
         try out.print("Error: missing value for {s} (got option '{s}'; use {s}=<value> for dash-prefixed values)\n", .{ opt, splitFlagEq(val).flag, opt });
         return error.InvalidArgs;
@@ -240,23 +255,47 @@ fn takeOptionValue(opt: []const u8, eq_val: ?[]const u8, arg_it: anytype, out: a
     return val;
 }
 
-fn nonEmptyEnv(em: anytype, key: []const u8) ?[]const u8 {
-    const v = em.get(key) orelse return null;
-    return if (v.len > 0) v else null;
+pub fn parseAutotuneServeFlag(opts: *AutotuneCliOpts, arg: []const u8, arg_it: anytype, out: anytype) !bool {
+    const sp = splitFlagEq(arg);
+    if (std.mem.eql(u8, sp.flag, "--autotune")) {
+        const raw = try takeOptionValue(sp.flag, sp.eq_val, arg_it, out);
+        opts.autotune_mode = live_autotune.parseMode(raw) orelse {
+            try out.print("Error: unknown --autotune '{s}' (expected off, calibrate, or bandit)\n", .{raw});
+            return error.InvalidArgs;
+        };
+        return true;
+    }
+    if (std.mem.eql(u8, sp.flag, "--tune-cache-dir")) {
+        const raw = try takeOptionValue(sp.flag, sp.eq_val, arg_it, out);
+        if (raw.len == 0) {
+            try out.print("Error: --tune-cache-dir requires a non-empty path\n", .{});
+            return error.InvalidArgs;
+        }
+        opts.tune_cache_dir = raw;
+        return true;
+    }
+    return false;
+}
+
+pub fn parseAutotuneServeArgs(argv: []const []const u8, out: anytype) !AutotuneCliOpts {
+    var opts = AutotuneCliOpts{};
+    var it = SliceArgIter{ .items = argv };
+    while (it.next()) |arg| {
+        if (try parseAutotuneServeFlag(&opts, arg, &it, out)) continue;
+    }
+    return opts;
 }
 
 /// Apply the 6 minimal runtime env vars (`CLI flags override env`).
 /// HuggingFace Hub standard vars (`HF_HOME`, `HF_TOKEN`, `HUGGING_FACE_HUB_TOKEN`,
 /// `HF_ENDPOINT`) are read by `hf_hub.zig`.
 pub fn applyEnv(c: *CliConfig, em: anytype) !void {
-    if (nonEmptyEnv(em, "HIX2_MODEL")) |v| c.model_spec = v;
-    if (nonEmptyEnv(em, "HIX2_HOST")) |v| c.serve_host = v;
-    if (nonEmptyEnv(em, "HIX2_PORT")) |v| c.serve_port = std.fmt.parseInt(u16, v, 10) catch return error.InvalidArgs;
-    if (nonEmptyEnv(em, "HIX2_GPUS")) |v| c.gpus_csv = v;
-    if (nonEmptyEnv(em, "HIX2_HSACO_DIR")) |v| c.hsaco_dir_opt = v;
-    if (nonEmptyEnv(em, "HF_HUB_OFFLINE")) |v| if (parseEnvTrue(v)) {
-        c.offline_mode = true;
-    };
+    if (util_mod.env.getModel(em)) |v| c.model_spec = v;
+    if (util_mod.env.getHost(em)) |v| c.serve_host = v;
+    if (try util_mod.env.getPort(em)) |v| c.serve_port = v;
+    if (util_mod.env.getGpus(em)) |v| c.gpus_csv = v;
+    if (util_mod.env.getHsacoDir(em)) |v| c.hsaco_dir_opt = v;
+    if (util_mod.env.isHfHubOffline(em)) c.offline_mode = true;
 }
 
 fn isTestSuiteName(s: []const u8) bool {
@@ -458,23 +497,19 @@ fn parseServeOption(c: *CliConfig, arg: []const u8, arg_it: anytype, out: anytyp
             try out.print("Error: unknown --profile '{s}' (expected off, step, phase, or full)\n", .{pm_s});
             return error.InvalidArgs;
         };
-    } else if (std.mem.eql(u8, sp.flag, "--autotune")) {
-        const raw_mode = try takeOptionValue(sp.flag, sp.eq_val, arg_it, out);
-        c.autotune_mode = live_autotune.parseMode(raw_mode) orelse {
-            try out.print("Error: unknown --autotune '{s}' (expected off, calibrate, or bandit)\n", .{raw_mode});
-            return error.InvalidArgs;
-        };
-    } else if (std.mem.eql(u8, sp.flag, "--tune-cache-dir")) {
-        const raw_dir = try takeOptionValue(sp.flag, sp.eq_val, arg_it, out);
-        if (raw_dir.len == 0) {
-            try out.print("Error: --tune-cache-dir requires a non-empty path\n", .{});
-            return error.InvalidArgs;
-        }
-        c.tune_cache_dir = raw_dir;
     } else if (std.mem.eql(u8, sp.flag, "--prune-safetensors")) {
         if (sp.eq_val != null) return error.InvalidArgs;
         c.prune_safetensors = true;
     } else {
+        var at_opts = AutotuneCliOpts{
+            .autotune_mode = c.autotune_mode,
+            .tune_cache_dir = c.tune_cache_dir,
+        };
+        if (try parseAutotuneServeFlag(&at_opts, arg, arg_it, out)) {
+            c.autotune_mode = at_opts.autotune_mode;
+            c.tune_cache_dir = at_opts.tune_cache_dir;
+            return true;
+        }
         return false;
     }
     return true;
@@ -678,8 +713,7 @@ pub fn printUsage(cmd: Command, out: anytype) !void {
             \\  --mtp-model <dir|file>            Override/companion MTP weights (safetensors file or dir)
             \\  --dflash2-model <dir|file>        Companion DFlash2 draft model (safetensors file or dir)
             \\  --profile <off|step|phase|full>   Opt-in eBPF/AQL profiler + /debug/profile (default: off)
-            \\  --autotune <off|calibrate|bandit> Opt-in SKU kernel autotuner (default: off)
-            \\  --tune-cache-dir <dir>            Override live-autotuner SKU JSON cache directory
+        ++ "\n" ++ AUTOTUNE_HELP_LINES ++
             \\  -h, --help                        Show this help message
             \\
         , .{}),
@@ -1107,7 +1141,35 @@ test "applyArgs supports --speculator and --mtp-model and rejects invalid values
     }
 }
 
-const SliceArgIter = struct {
+test "applyArgs shares autotune flag parser with serve and preserves .off default" {
+    var discard_buf: [256]u8 = undefined;
+    var disc = std.Io.Writer.Discarding.init(&discard_buf);
+
+    {
+        var c = CliConfig{};
+        const argv = [_][]const u8{ "serve", "/tmp/q4.hix2pack" };
+        var it = SliceArgIter{ .items = &argv };
+        try applyArgs(&c, &it, &disc.writer);
+        try std.testing.expectEqual(live_autotune.AutotuneMode.off, c.autotune_mode);
+        try std.testing.expectEqual(@as(?[]const u8, null), c.tune_cache_dir);
+    }
+    {
+        var c = CliConfig{};
+        const argv = [_][]const u8{ "serve", "/tmp/q4.hix2pack", "--autotune=bandit", "--tune-cache-dir", "/tmp/hix2_tune" };
+        var it = SliceArgIter{ .items = &argv };
+        try applyArgs(&c, &it, &disc.writer);
+        try std.testing.expectEqual(live_autotune.AutotuneMode.bandit, c.autotune_mode);
+        try std.testing.expectEqualStrings("/tmp/hix2_tune", c.tune_cache_dir.?);
+    }
+    {
+        var c = CliConfig{};
+        const argv = [_][]const u8{ "serve", "/tmp/q4.hix2pack", "--autotune", "bogus" };
+        var it = SliceArgIter{ .items = &argv };
+        try std.testing.expectError(error.InvalidArgs, applyArgs(&c, &it, &disc.writer));
+    }
+}
+
+pub const SliceArgIter = struct {
     items: []const []const u8,
     idx: usize = 0,
 

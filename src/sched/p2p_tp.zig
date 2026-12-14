@@ -66,7 +66,7 @@ pub const TpGroup = struct {
         if (topo.num_gpus != w) return error.InvalidGpu;
         const max_bytes = (@max(max_bytes_in, 4096) + 255) & ~@as(usize, 255);
 
-        const use_ti8 = if (std.c.getenv("HIX2_P2P_NO_TI8")) |raw| !std.mem.eql(u8, std.mem.sliceTo(raw, 0), "1") else true;
+        const use_ti8 = util.env.getP2pUseTi8();
 
         var self = TpGroup{
             .allocator = allocator,

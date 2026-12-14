@@ -1,6 +1,7 @@
 const std = @import("std");
 const builtin = @import("builtin");
 const linux = std.os.linux;
+const util = @import("util");
 const hal = @import("../hal/hal.zig");
 const ebpf_monitor = @import("ebpf_monitor.zig");
 
@@ -115,8 +116,7 @@ pub fn parseProfModeStr(s: []const u8) ?ProfMode {
 pub fn parseProfModeEnv() ProfMode {
     const cli_v = g_cli_prof_mode.load(.acquire);
     if (cli_v != 0) return @enumFromInt(@min(cli_v, @intFromEnum(ProfMode.full)));
-    const raw = std.c.getenv("HIX2_PROF") orelse return .off;
-    const s = std.mem.sliceTo(raw, 0);
+    const s = util.env.getProfRaw() orelse return .off;
     return parseProfModeStr(s) orelse .off;
 }
 

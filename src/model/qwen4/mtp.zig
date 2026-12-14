@@ -21,6 +21,7 @@ const prof_mod = @import("../../sched/prof.zig");
 
 const q_pipe = types.q_pipe;
 const q_par = types.q_par;
+const q_sys = types.q_sys;
 
 pub const MAX_MTP_DRAFT: usize = 5;
 pub const MAX_VERIFY_ROWS: usize = MAX_MTP_DRAFT + 1;
@@ -238,6 +239,9 @@ pub const MtpRankRuntime = struct {
     tok_ids_host: hal.GpuBuf,
     out_tok_host: hal.GpuBuf,
     max_verify_rows_cap: usize,
+    mtp_mega_state_buf: ?hal.GpuBuf = null,
+    mtp_mega_sync_buf: ?hal.GpuBuf = null,
+    mtp_mega_ctas: u32 = 0,
     graph_cache: MtpGraphCache = .{},
     chain_graph_cache: MtpChainGraphCache = .{},
 
@@ -522,6 +526,8 @@ pub const MtpRankRuntime = struct {
     pub fn deinit(self: *MtpRankRuntime, allocator: std.mem.Allocator, device: hal.DeviceHAL) void {
         self.chain_graph_cache.deinit();
         self.graph_cache.deinit();
+        if (self.mtp_mega_state_buf) |b| device.freeMem(b);
+        if (self.mtp_mega_sync_buf) |b| device.freeMem(b);
         if (self.cd_sig) |cs| device.freeSignal(self.dev_idx, cs);
         if (self.cd_q) |cq| device.destroyQueue(cq);
         device.freeMem(self.out_tok_host);
@@ -829,6 +835,9 @@ pub const MtpRuntime = struct {
     slot_d0_logits_host: []f32 = &.{},
     prng_state: u64 = 0x51A7_E9F1_23C4_8B07,
     prof_mtp: bool = false,
+    no_mega: bool = false,
+    mega_inited: bool = false,
+    mega_eligible: bool = false,
     force_k0_verify: bool = false,
     batch_spec_enabled: bool = true,
     max_draft_cap: u32 = MAX_MTP_DRAFT,
@@ -884,7 +893,8 @@ pub const MtpRuntime = struct {
             sl.sched.max_draft = max_draft_eff;
         }
         for (batch_work) |*bw| bw.* = .{};
-        const prof_mtp = (std.c.getenv("HIX2_MTP_PROF") != null);
+        const prof_mtp = util.env.isMtpProfEnabled();
+        const no_mega = util.env.isMtpNoMega();
 
         var prefill_async_sigs: [abi.HIX2_TP_MAX_WORLD]hal.Signal = undefined;
         var prefill_async_sigs_inited = true;
@@ -913,6 +923,7 @@ pub const MtpRuntime = struct {
             .slots = slots,
             .batch_work = batch_work,
             .prof_mtp = prof_mtp,
+            .no_mega = no_mega,
             .batch_spec_enabled = batch_spec_enabled,
             .max_draft_cap = max_draft_eff,
             .max_verify_rows_cap = ranks[0].max_verify_rows_cap,
@@ -2710,7 +2721,7 @@ pub const MtpRuntime = struct {
     }
 
     /// Ensures MTP KV capacity and syncs tables once across all ranks before chained drafting.
-    fn prepareDraftKvRange(
+    pub fn prepareDraftKvRange(
         self: *MtpRuntime,
         engine: anytype,
         items: []const MtpBatchItem,
@@ -2733,7 +2744,188 @@ pub const MtpRuntime = struct {
     /// Folds `idx_ring_save` (slot 3) at preamble, chains `rk.scratch.tok_ids[s]`
     /// and `rk.scratch.s` in VRAM across steps, saves final `last_s_mtp` (slot 0),
     /// and copies `n_steps` drafted tokens to `rr0.out_tok_host` (slot 5).
-    fn mtpDraftChainGreedy(
+    fn ensureMtpMegaState(self: *MtpRuntime, engine: anytype) !bool {
+        if (self.no_mega) return false;
+        if (self.mega_inited) return self.mega_eligible;
+        self.mega_inited = true;
+        self.mega_eligible = false;
+
+        const w: usize = @intCast(engine.tp_world);
+        if (w > 1 and engine.tp_group == null) return false;
+        const mc = &engine.w.mc;
+        if (mc.head_dim != 256 or mc.indexer_head_dim != 128 or
+            mc.hidden_size == 0 or mc.hidden_size > 4096 or (mc.hidden_size & 127) != 0 or
+            mc.n_routed_experts == 0 or mc.n_routed_experts > 512 or
+            mc.num_experts_per_tok == 0 or mc.num_experts_per_tok > 16 or
+            mc.indexer_n_heads == 0 or mc.indexer_n_heads > 4 or
+            mc.hc_count == 0 or mc.hc_count > 8 or
+            mc.hc_lowrank == 0 or mc.hc_lowrank > 2048)
+        {
+            return false;
+        }
+
+        var min_ctas: u32 = 256;
+        for (0..w) |r| {
+            const rk = engine.rankAt(r);
+            const rr = &self.ranks[r];
+            if (rk.w.mtp == null or rk.w.mtp.?.lm_head_q4 == null or rr.qsa_kvstream != null) return false;
+            const cu_cnt: u32 = prefill_heuristics.cuCount(engine.device, @intCast(rk.dev_idx));
+            const max_res: u32 = megakernel.checkMegaResidency(
+                engine.device.gpuInfo(rk.dev_idx),
+                @min(cu_cnt, @as(u32, 72)),
+                256,
+                0,
+                if (w > 1) rk.k.mtp_draft_mega_tp else rk.k.mtp_draft_mega,
+            ) catch return false;
+            min_ctas = @min(min_ctas, @min(cu_cnt, @min(max_res, @as(u32, 72))));
+        }
+        if (min_ctas == 0) return false;
+
+        const zero_sync: [2048]u8 = @splat(0);
+        const idx_scale_qsa: f32 = @floatCast(1.0 / @sqrt(@as(f64, @floatFromInt(mc.indexer_head_dim))));
+        const qsa_attn_scale: f32 = @floatCast(1.0 / @sqrt(@as(f64, @floatFromInt(mc.head_dim))));
+        const inv_hc: f32 = 1.0 / @as(f32, @floatFromInt(mc.hc_count));
+        const rot_dim: u32 = @intFromFloat(@round(@as(f64, @floatFromInt(mc.head_dim)) * @as(f64, mc.partial_rotary_factor)));
+
+        for (0..w) |r| {
+            const rk = engine.rankAt(r);
+            const rr = &self.ranks[r];
+            const mw = &(rk.w.mtp.?);
+            const sh = rk.w.sh;
+            const q4 = mw.lm_head_q4.?;
+            const mem_kind = engine.weightsMemKind();
+            if (rr.mtp_mega_sync_buf == null) {
+                rr.mtp_mega_sync_buf = try engine.device.allocMem(rk.dev_idx, 2048, mem_kind);
+                try engine.device.copyH2D(rr.mtp_mega_sync_buf.?, 0, &zero_sync);
+            }
+            if (rr.mtp_mega_state_buf == null) {
+                rr.mtp_mega_state_buf = try engine.device.allocMem(rk.dev_idx, @sizeOf(abi.Hix2Qwen4MtpMegaState), mem_kind);
+            }
+            rr.mtp_mega_ctas = min_ctas;
+            const p2p_va: u64 = if (w > 1) engine.tp_group.?.state_vas[r] else 0;
+            const out_host_va: u64 = if (r == 0 and rr.out_tok_host.host_ptr != null) rr.out_tok_host.va else 0;
+            const st = abi.Hix2Qwen4MtpMegaState{
+                .barrier_ctr_va = rr.mtp_mega_sync_buf.?.va,
+                .barrier_gen_va = rr.mtp_mega_sync_buf.?.va + 1024,
+                .p2p_state_va = p2p_va,
+                .embed_row_i8_va = rk.w.embed_row_i8.va,
+                .embed_row_scale_va = rk.w.embed_row_scale.va,
+                .pre_fc_norm_emb_va = mw.pre_fc_norm_embedding.va,
+                .pre_fc_norm_hid_va = mw.pre_fc_norm_hidden.va,
+                .fc_emb_u8_va = mw.fc_embedding.q_u8.va,
+                .fc_emb_sc_va = mw.fc_embedding.row_scale.va,
+                .fc_hid_u8_va = mw.fc_hidden.q_u8.va,
+                .fc_hid_sc_va = mw.fc_hidden.row_scale.va,
+                .attn_hc_norm_va = mw.attn_hc.norm.va,
+                .attn_hc_down_va = mw.attn_hc.down.va,
+                .attn_hc_up_va = mw.attn_hc.up.va,
+                .attn_hc_inj_va = mw.attn_hc.inj.va,
+                .q_u8_va = mw.q_proj.q_u8.va,
+                .q_sc_va = mw.q_proj.row_scale.va,
+                .k_u8_va = mw.k_proj.q_u8.va,
+                .k_sc_va = mw.k_proj.row_scale.va,
+                .v_u8_va = mw.v_proj.q_u8.va,
+                .v_sc_va = mw.v_proj.row_scale.va,
+                .o_u8_va = mw.o_proj.q_u8.va,
+                .o_sc_va = mw.o_proj.row_scale.va,
+                .q_norm_va = mw.q_norm.va,
+                .k_norm_va = mw.k_norm.va,
+                .idx_qk_u8_va = mw.idx_qk.q_u8.va,
+                .idx_qk_sc_va = mw.idx_qk.row_scale.va,
+                .idx_q_ln_va = mw.idx_q_ln.va,
+                .idx_k_ln_va = mw.idx_k_ln.va,
+                .mlp_hc_norm_va = mw.mlp_hc.norm.va,
+                .mlp_hc_down_va = mw.mlp_hc.down.va,
+                .mlp_hc_up_va = mw.mlp_hc.up.va,
+                .mlp_hc_inj_va = mw.mlp_hc.inj.va,
+                .moe_gate_va = mw.moe_gate.va,
+                .sh_gate_w_va = mw.sh_gate_w.va,
+                .sh_gate_u8_va = mw.sh_gate.q_u8.va,
+                .sh_gate_sc_va = mw.sh_gate.row_scale.va,
+                .sh_up_u8_va = mw.sh_up.q_u8.va,
+                .sh_up_sc_va = mw.sh_up.row_scale.va,
+                .sh_down_u8_va = mw.sh_down.q_u8.va,
+                .sh_down_sc_va = mw.sh_down.row_scale.va,
+                .exp_w13_u8_va = mw.experts_w13.q_u8.va,
+                .exp_w13_sc_va = mw.experts_w13.row_scale.va,
+                .exp_w2_u8_va = mw.experts_w2.q_u8.va,
+                .exp_w2_sc_va = mw.experts_w2.row_scale.va,
+                .final_hc_norm_va = mw.final_hc.norm.va,
+                .final_hc_down_va = mw.final_hc.down.va,
+                .final_hc_up_va = mw.final_hc.up.va,
+                .lm_q4_w_va = q4.w_q4.va,
+                .lm_q4_sc_va = q4.w_scale.va,
+                .s_va = rk.scratch.s.va,
+                .s_hat_va = rk.scratch.s_hat.va,
+                .hc_u_va = rk.scratch.hc_u.va,
+                .hc_inj_va = rk.scratch.hc_inj.va,
+                .blk_in_va = rk.scratch.blk_in.va,
+                .sub_out_va = rk.scratch.sub_out.va,
+                .final_h_va = rk.scratch.final_h.va,
+                .norm_emb_va = rr.norm_emb.va,
+                .norm_hid_va = rr.norm_hid.va,
+                .qsa_q_gate_va = rk.scratch.qsa_q_gate.va,
+                .qsa_k_va = rk.scratch.qsa_k.va,
+                .qsa_v_va = rk.scratch.qsa_v.va,
+                .qsa_idx_qk_va = rk.scratch.qsa_idx_qk.va,
+                .qsa_idx_q_va = rk.scratch.qsa_idx_q.va,
+                .qsa_q_va = rk.scratch.qsa_q.va,
+                .qsa_gate_va = rk.scratch.qsa_gate.va,
+                .qsa_attn_out_va = rk.scratch.qsa_attn_out.va,
+                .qsa_scores_va = rk.scratch.qsa_scores.va,
+                .qsa_sel_blocks_va = rk.scratch.qsa_sel_blocks.va,
+                .qsa_sel_counts_va = rk.scratch.qsa_sel_counts.va,
+                .qsa_split_ml_va = rk.scratch.qsa_split_ml.va,
+                .qsa_split_acc_va = rk.scratch.qsa_split_acc.va,
+                .kv_pool_va = rr.kv_pager.kv_pool_slices[0].va,
+                .rids_va = rk.scratch.rids.va,
+                .rwts_va = rk.scratch.rwts.va,
+                .sh_gu_va = rk.scratch.sh_gu.va,
+                .sh_out_va = rk.scratch.sh_out.va,
+                .gu_va = rk.scratch.gu.va,
+                .tok_ids_va = rk.scratch.tok_ids.va,
+                .q4_part_val_va = rr.q4_part_val.va,
+                .q4_part_idx_va = rr.q4_part_idx.va,
+                .out_tok_host_va = out_host_va,
+                .hidden_size = mc.hidden_size,
+                .hc_count = mc.hc_count,
+                .hc_lowrank = mc.hc_lowrank,
+                .head_dim = mc.head_dim,
+                .rotary_dim = rot_dim,
+                .num_q_heads = sh.h_q_local,
+                .num_kv_heads = sh.h_kv_local,
+                .idx_n_heads = mc.indexer_n_heads,
+                .idx_head_dim = mc.indexer_head_dim,
+                .idx_compress_ratio = @max(@as(u32, 1), mc.indexer_compress_ratio),
+                .n_routed_experts = mc.n_routed_experts,
+                .top_k = mc.num_experts_per_tok,
+                .inter_local = sh.tp_inter_local,
+                .sh_inter_local = sh.sh_inter_local,
+                .vocab_size = mc.vocab_size,
+                .vocab_local = q4.vocab_local,
+                .vocab_start = sh.vocab_start,
+                .q4_col_off = q4.col_off,
+                .q4_rot_in = q4.rot_in,
+                .block_size = 16,
+                .kv_mode = @backingInt(engine.cfg.kv_mode),
+                .norm_topk_prob = if (mc.norm_topk_prob) 1 else 0,
+                .mega_ctas = min_ctas,
+                .rank = @intCast(r),
+                .rms_eps = mc.rms_norm_eps,
+                .rope_theta = mc.rope_theta,
+                .inv_hc = inv_hc,
+                .qsa_attn_scale = qsa_attn_scale,
+                .qsa_idx_scale = idx_scale_qsa,
+                .pad = 0,
+            };
+            try engine.device.copyH2D(rr.mtp_mega_state_buf.?, 0, std.mem.asBytes(&st));
+        }
+
+        self.mega_eligible = true;
+        return true;
+    }
+
+    pub fn mtpDraftChainGreedy(
         self: *MtpRuntime,
         engine: anytype,
         sl_idx: usize,
@@ -2775,6 +2967,57 @@ pub const MtpRuntime = struct {
         }
 
         const rk0_g = engine.rankAt(0);
+        if (!self.no_mega and all_q4_lm and (try self.ensureMtpMegaState(engine))) {
+            for (0..w) |r| {
+                const rk = engine.rankAt(r);
+                const rr = &self.ranks[r];
+                const max_blks_per_seq: u64 = rr.kv_pager.maxLogicalBlocksForLayer(0);
+                const qsa_bt_va: u64 = rr.kv_pager.block_table_slices[0].va + @as(u64, sl_idx) * max_blks_per_seq * 4;
+                const step_args = abi.Hix2Qwen4MtpMegaStepArgs{
+                    .state_va = rr.mtp_mega_state_buf.?.va,
+                    .last_s_slot_va = rr.last_s_mtp.va + @as(u64, sl_idx) * @as(u64, HCH) * 2,
+                    .kv_bt_va = qsa_bt_va,
+                    .idx_k_ring_va = rr.idx_k_ring[sl_idx].va,
+                    .idx_ring_save_va = rr.idx_ring_save[sl_idx].va,
+                    .idx_k_comp_va = rr.idx_k_comp[sl_idx].va,
+                    .d0 = d0,
+                    .pos_start = local_pos_before,
+                    .n_steps = @intCast(n_steps),
+                    .eff_budget = eff_budget,
+                    .max_sel_blocks = max_sel,
+                    .pad = 0,
+                };
+                const kern = if (w > 1) rk.k.mtp_draft_mega_tp else rk.k.mtp_draft_mega;
+                try engine.device.submitKernelEx(
+                    rk.q,
+                    kern,
+                    .{ rr.mtp_mega_ctas, 1, 1 },
+                    .{ 256, 1, 1 },
+                    0,
+                    std.mem.asBytes(&step_args),
+                    rk.sig,
+                    q_sys,
+                );
+            }
+            for (0..w) |r| {
+                const rk = engine.rankAt(r);
+                try engine.device.waitSignal(rk.q, rk.sig, 10_000_000_000);
+            }
+            const rk0_m = engine.rankAt(0);
+            const rr0_m = &self.ranks[0];
+            if (rr0_m.out_tok_host.host_ptr) |hp| {
+                asm volatile ("lfence" ::: .{ .memory = true });
+                const ptr: [*]const u32 = @ptrCast(@alignCast(hp));
+                @memcpy(out_toks[0..n_steps], ptr[0..n_steps]);
+            } else {
+                try rk0_m.scratch_arena.copyOut(engine.device, std.mem.sliceAsBytes(out_toks[0..n_steps]), .{
+                    .va = rk0_m.scratch.tok_ids.va + 4,
+                    .offset = rk0_m.scratch.tok_ids.offset + 4,
+                    .size = n_steps * 4,
+                });
+            }
+            return;
+        }
         var chain_key: MtpChainGraphKey = .{
             .slot_idx = @intCast(sl_idx),
             .n_steps = @intCast(n_steps),

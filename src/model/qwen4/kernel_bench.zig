@@ -2305,6 +2305,222 @@ fn benchMtpGroup(
     }
 }
 
+fn benchMtpDraftChainOnEngine(
+    allocator: std.mem.Allocator,
+    device: hal.DeviceHAL,
+    eng: *Qwen4Engine,
+    pos_start: u32,
+    n_iters: u32,
+    label: []const u8,
+    out: *std.Io.Writer,
+) !void {
+    const mtp = if (eng.mtp) |*m| m else return error.VerificationFailed;
+    const w: usize = @intCast(eng.tp_world);
+    const mc = &eng.w.mc;
+    const HCH: usize = @as(usize, mc.hc_count) * @as(usize, mc.hidden_size);
+    const s_bytes: usize = HCH * 2;
+    const ring_bytes: usize = mtp.ranks[0].idx_k_ring[0].size;
+    const n_steps: usize = 4;
+    const sl0 = &eng.slots[0];
+    try eng.zeroSlotState(sl0);
+
+    var dummy_toks: [4]u32 = .{ 11, 22, 33, 44 };
+    const kv_item = [_]@import("mtp.zig").MtpBatchItem{.{
+        .sl_idx = 0,
+        .tokens = &dummy_toks,
+        .pos_start = pos_start,
+        .do_sample = false,
+        .sampling = .{},
+    }};
+    try mtp.prepareDraftKvRange(eng, &kv_item);
+
+    // Seed non-zero initial last_s_mtp[0] and idx_k_ring[0] reproducibly on all ranks.
+    const init_s_h = try allocator.alloc(u16, HCH);
+    defer allocator.free(init_s_h);
+    qwen4_test.fillDetF16(init_s_h, 0xD417, 0.05);
+    const init_ring_h = try allocator.alloc(u16, ring_bytes / 2);
+    defer allocator.free(init_ring_h);
+    qwen4_test.fillDetF16(init_ring_h, 0xD418, 0.05);
+    const ref_s_h = try allocator.alloc(u16, HCH);
+    defer allocator.free(ref_s_h);
+    const mega_s_h = try allocator.alloc(u16, HCH);
+    defer allocator.free(mega_s_h);
+
+    const restoreInitState = struct {
+        fn call(
+            dev: hal.DeviceHAL,
+            e: *Qwen4Engine,
+            m: *@import("mtp.zig").MtpRuntime,
+            s_bytes_u: []const u8,
+            ring_bytes_u: []const u8,
+        ) !void {
+            const world: usize = @intCast(e.tp_world);
+            for (0..world) |r| {
+                const rr = &m.ranks[r];
+                try rr.arena.copyIn(dev, .{
+                    .va = rr.last_s_mtp.va,
+                    .offset = rr.last_s_mtp.offset,
+                    .size = s_bytes_u.len,
+                }, s_bytes_u);
+                try rr.arena.copyIn(dev, .{
+                    .va = rr.idx_k_ring[0].va,
+                    .offset = rr.idx_k_ring[0].offset,
+                    .size = ring_bytes_u.len,
+                }, ring_bytes_u);
+            }
+        }
+    }.call;
+
+    const prev_no_mega = mtp.no_mega;
+    defer mtp.no_mega = prev_no_mega;
+
+    var ref_toks: [4]u32 = @splat(0);
+    var mega_toks: [4]u32 = @splat(0);
+    try restoreInitState(device, eng, mtp, std.mem.sliceAsBytes(init_s_h), std.mem.sliceAsBytes(init_ring_h));
+    mtp.no_mega = true;
+    try mtp.mtpDraftChainGreedy(eng, 0, 17, pos_start, n_steps, &ref_toks);
+    try mtp.ranks[0].arena.copyOut(device, std.mem.sliceAsBytes(ref_s_h), .{
+        .va = mtp.ranks[0].last_s_mtp.va,
+        .offset = mtp.ranks[0].last_s_mtp.offset,
+        .size = s_bytes,
+    });
+
+    try restoreInitState(device, eng, mtp, std.mem.sliceAsBytes(init_s_h), std.mem.sliceAsBytes(init_ring_h));
+    mtp.no_mega = false;
+    try mtp.mtpDraftChainGreedy(eng, 0, 17, pos_start, n_steps, &mega_toks);
+    if (!mtp.mega_eligible) {
+        try out.print("  [FAIL] {s}: mtp_draft_mega not eligible (fell back to AQL)\n", .{label});
+        return error.VerificationFailed;
+    }
+    try mtp.ranks[0].arena.copyOut(device, std.mem.sliceAsBytes(mega_s_h), .{
+        .va = mtp.ranks[0].last_s_mtp.va,
+        .offset = mtp.ranks[0].last_s_mtp.offset,
+        .size = s_bytes,
+    });
+
+    var exact_toks: usize = 0;
+    for (0..n_steps) |si| {
+        if (ref_toks[si] == mega_toks[si]) exact_toks += 1;
+    }
+    var diff_sq: f64 = 0.0;
+    var ref_sq: f64 = 0.0;
+    var non_finite: usize = 0;
+    for (ref_s_h, mega_s_h) |rv, mv| {
+        const rf = util.common.f16BitsToF64(rv);
+        const mf = util.common.f16BitsToF64(mv);
+        if (!std.math.isFinite(mf)) non_finite += 1;
+        const d = rf - mf;
+        diff_sq += d * d;
+        ref_sq += rf * rf;
+    }
+    const rel_l2 = if (ref_sq > 0.0) @sqrt(diff_sq / ref_sq) else @sqrt(diff_sq);
+    if (exact_toks != n_steps or non_finite != 0 or rel_l2 >= 1.0e-3 or std.math.isNan(rel_l2)) {
+        try out.print(
+            "  [FAIL] {s} parity: tok={d}/{d} non_finite={d} rel_l2={e:.3}\n    ref ={any}\n    mega={any}\n",
+            .{ label, exact_toks, n_steps, non_finite, rel_l2, ref_toks, mega_toks },
+        );
+        return error.VerificationFailed;
+    }
+
+    // Check cross-rank parity on TP > 1
+    if (w > 1) {
+        const r1_s_h = try allocator.alloc(u16, HCH);
+        defer allocator.free(r1_s_h);
+        try mtp.ranks[1].arena.copyOut(device, std.mem.sliceAsBytes(r1_s_h), .{
+            .va = mtp.ranks[1].last_s_mtp.va,
+            .offset = mtp.ranks[1].last_s_mtp.offset,
+            .size = s_bytes,
+        });
+        var tp_diff: usize = 0;
+        for (mega_s_h, r1_s_h) |a, b| {
+            if (a != b) tp_diff += 1;
+        }
+        if (tp_diff != 0) {
+            try out.print("  [FAIL] {s} cross-rank last_s diff={d}\n", .{ label, tp_diff });
+            return error.VerificationFailed;
+        }
+    }
+
+    const n_warm: u32 = 3;
+    const iters_bench: u32 = @max(@as(u32, 6), @min(n_iters, 20));
+    var wall_ref_ns: i128 = 0;
+    var wall_mega_ns: i128 = 0;
+    for ([_]bool{ true, false }) |use_no_mega| {
+        mtp.no_mega = use_no_mega;
+        var sum_ns: i128 = 0;
+        for (0..(n_warm + iters_bench)) |it| {
+            const t0 = nowNs();
+            try mtp.mtpDraftChainGreedy(eng, 0, 17, pos_start, n_steps, &mega_toks);
+            const t1 = nowNs();
+            if (it >= n_warm) sum_ns += (t1 - t0);
+        }
+        if (use_no_mega) wall_ref_ns = sum_ns else wall_mega_ns = sum_ns;
+    }
+    const ref_us = @as(f64, @floatFromInt(wall_ref_ns)) / (@as(f64, @floatFromInt(iters_bench)) * 1.0e3);
+    const mega_us = @as(f64, @floatFromInt(wall_mega_ns)) / (@as(f64, @floatFromInt(iters_bench)) * 1.0e3);
+    const speedup = if (mega_us > 0.0) ref_us / mega_us else 0.0;
+    try out.print(
+        "  {s:<28} S=   4 H={d:4} it={d:3} | ref_aql={d:8.2} us ({d:6.1}/tok) -> mega={d:8.2} us ({d:6.1}/tok) | {d:.2}x (tok={d}/{d} s_rel_l2={e:.2})\n",
+        .{ label, mc.hidden_size, iters_bench, ref_us, ref_us / 4.0, mega_us, mega_us / 4.0, speedup, exact_toks, n_steps, rel_l2 },
+    );
+}
+
+fn benchMtpDraftChainSingleGpu(
+    allocator: std.mem.Allocator,
+    io: std.Io,
+    device: hal.DeviceHAL,
+    q: hal.QueueHandle,
+    sig: *hal.Signal,
+    hsaco_dir: []const u8,
+    topo: hal.TopologyInfo,
+    mem_kind: hal.MemKind,
+    gpu_list: []const u32,
+    n_iters: u32,
+    out: *std.Io.Writer,
+) !void {
+    const dir = try util.common.createPrivateTmpDir(allocator, "/tmp/hix2_q4kb_mtp1");
+    defer {
+        inline for (.{ "config.json", "model.safetensors", "mtp.safetensors", "model.hix2pack" }) |fname| {
+            if (std.fmt.allocPrintSentinel(allocator, "{s}/{s}", .{ dir, fname }, 0)) |p| {
+                defer allocator.free(p);
+                _ = linux.unlink(p.ptr);
+            } else |_| {}
+        }
+        if (allocator.allocSentinel(u8, dir.len, 0)) |dz| {
+            defer allocator.free(dz);
+            @memcpy(dz, dir);
+            _ = linux.rmdir(dz.ptr);
+        } else |_| {}
+        allocator.free(dir);
+    }
+    const pack_path = try std.fmt.allocPrint(allocator, "{s}/model.hix2pack", .{dir});
+    defer allocator.free(pack_path);
+    const mtp_path = try std.fmt.allocPrint(allocator, "{s}/mtp.safetensors", .{dir});
+    defer allocator.free(mtp_path);
+
+    try pack_qwen4_test.writeSyntheticQwen4V61FlashNextProdSafetensors(allocator, dir, 256, 640, 16, 4);
+    {
+        var discard_buf: [256]u8 = undefined;
+        var disc = std.Io.Writer.Discarding.init(&discard_buf);
+        _ = try pack_qwen4.packQwen4CheckpointAtomicOpts(allocator, dir, pack_path, false, &disc.writer);
+    }
+    try pack_qwen4_test.writeSyntheticQwen4MtpSafetensorsEx(allocator, dir, "mtp.safetensors", 640, 16, 0xF1A5, 2560, 320, 24);
+
+    var eng = try Qwen4Engine.initFromPackTp(allocator, io, device, q, sig, hsaco_dir, mem_kind, pack_path, .{
+        .max_seq_len = 64,
+        .max_chunk = 32,
+        .max_active_seqs = 1,
+        .served_model_name = "qwen4-mtp1-bench",
+        .ple_storage = .ram,
+        .enable_megakernel = false,
+        .speculator_mode = .mtp,
+        .mtp_model_path = mtp_path,
+    }, 1, topo, gpu_list[0..1], null);
+    defer eng.deinit();
+
+    try benchMtpDraftChainOnEngine(allocator, device, eng, 8, n_iters, "mtp_draft_mega_1gpu_4step", out);
+}
+
 fn collectVerifyBenchTokens(
     allocator: std.mem.Allocator,
     eng: *Qwen4Engine,
@@ -2664,6 +2880,9 @@ fn benchVerifyMegaGroup(
             .{ "verify_moe_m6_4L_prod", n_iters, moe_avg_us, moe_best_us, moe_wall_us, moe_48l_ms, moe_avg_us / @as(f64, @floatFromInt(n_layers_vm)) },
         );
     }
+
+    // [7c] Persistent MTP Draft Chain Monokernel A/B (4-step chain, TP4)
+    try benchMtpDraftChainOnEngine(allocator, device, eng_vm, 8, iters_heavy, "mtp_draft_mega_tp4_4step", out);
 }
 
 pub fn runBenchQwen4Kernels(
@@ -2717,6 +2936,7 @@ pub fn runBenchQwen4Kernels(
         }
         try benchMtpGroup(allocator, device, q, sig, &pool, gpu_tick_hz, &bk, &arena, iters_light, out);
     }
+    try benchMtpDraftChainSingleGpu(allocator, io, device, q, sig, hsaco_dir, topo, mem_kind, gpu_list, iters_heavy, out);
     try benchVerifyMegaGroup(allocator, io, device, q, sig, hsaco_dir, topo, mem_kind, gpu_list, gpu_tick_hz, iters_heavy, out);
 
     const total_s = @as(f64, @floatFromInt(nowNs() - t_suite0)) / 1.0e9;

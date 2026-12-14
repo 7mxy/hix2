@@ -55,3 +55,15 @@ __attribute__((amdgpu_waves_per_eu(8, 16)))
 void hix2_qwen4_verify_megakernel_v6_tp_prof(Hix2Qwen4VerifyLaunchArgs launch_args) {
     qwen4_megakernel_body<true, true, true, true>(launch_args.state_va);
 }
+
+extern "C" __global__ __launch_bounds__(kMegaThreads)
+__attribute__((amdgpu_waves_per_eu(8, 16)))
+void hix2_qwen4_verify_attn_slice_v6(Hix2Qwen4VerifySliceArgs slice_args) {
+    qwen4_megakernel_body<true, true, false, false, true>(slice_args.state_va, slice_args.layer_idx, slice_args.flags);
+}
+
+extern "C" __global__ __launch_bounds__(kMegaThreads)
+__attribute__((amdgpu_waves_per_eu(8, 16)))
+void hix2_qwen4_verify_attn_slice_v6_tp(Hix2Qwen4VerifySliceArgs slice_args) {
+    qwen4_megakernel_body<true, true, true, false, true>(slice_args.state_va, slice_args.layer_idx, slice_args.flags);
+}

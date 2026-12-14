@@ -1172,3 +1172,90 @@ __device__ __forceinline__ void hix2_v6_decode_tile_coop_w32_pre_whi_fn(
     hix2_v6_decode_tile_coop_w32_pre_impl<USE_SLC, true>(
         get_desc, has_cb3, tile_ptr, cid, lane, w_lo, w_hi, q0_out, q1_out);
 }
+
+// Precomputed lane-shuffle and bit-extract tables for fast paired CID 20 / CID 18
+// decoding in non-SoA HI2 v6/v6.1 cooperative GEMV/GEMM loops.
+struct Hix2V6Pre20_18 {
+    uint32_t p9_addr;
+    uint32_t p18_addr;
+    uint32_t p_sh;
+
+    __device__ __forceinline__ void init(uint32_t lane) {
+        const uint32_t ln = lane & 31u;
+        const uint32_t h = ln & 1u;
+
+        int s0_9 = static_cast<int>(2u * ln + 1u) * 9 - 24;
+        if (s0_9 < 0) s0_9 += 576;
+        const uint32_t wi0_9 = static_cast<uint32_t>(s0_9 >> 5);
+        const uint32_t sb0_9 = static_cast<uint32_t>(s0_9 & 31);
+        const uint32_t wi1_9 = (wi0_9 + 1u < 18u) ? (wi0_9 + 1u) : 0u;
+        const uint32_t lt9_9 = (sb0_9 < 9u) ? 1u : 0u;
+        const uint32_t sh0_9 = lt9_9 ? (8u - sb0_9) : (40u - sb0_9);
+        const uint32_t sh1_9 = 31u - sb0_9;
+        p9_addr = ((wi0_9 << 2) & 0xFFu)
+            | (((wi1_9 << 2) & 0xFFu) << 8)
+            | (((18u + (ln >> 2)) << 2) << 16)
+            | (((ln & 3u) * 2u) << 24);
+
+        int s0_7 = static_cast<int>(2u * ln + 1u) * 7 - 24;
+        if (s0_7 < 0) s0_7 += 448;
+        const uint32_t wi0_7 = static_cast<uint32_t>(s0_7 >> 5);
+        const uint32_t sb0_7 = static_cast<uint32_t>(s0_7 & 31);
+        const uint32_t wi1_7 = (wi0_7 + 1u < 14u) ? (wi0_7 + 1u) : 0u;
+        const uint32_t ge2_7 = (sb0_7 >= 2u) ? 1u : 0u;
+        const uint32_t eq1_7 = (sb0_7 == 1u) ? 1u : 0u;
+        const uint32_t sh_7 = ge2_7 ? (33u - sb0_7) : 0u;
+        p18_addr = ((wi0_7 << 2) & 0xFFu)
+            | (((wi1_7 << 2) & 0xFFu) << 8)
+            | (((14u + (ln >> 1)) << 2) << 16)
+            | ((h * 4u) << 24);
+
+        p_sh = sh0_9 | (sh1_9 << 8) | (lt9_9 << 15) | (sh_7 << 16) | (ge2_7 << 21) | (eq1_7 << 22);
+    }
+
+    __device__ __forceinline__ void shfl_single(
+        bool is20, uint32_t w_lo,
+        uint32_t& wa_o, uint32_t& wb_o, uint32_t& fr_o) const {
+        const uint32_t addr = is20 ? p9_addr : p18_addr;
+        wa_o = static_cast<uint32_t>(__builtin_amdgcn_ds_bpermute(static_cast<int>(addr & 0xFFu), static_cast<int>(w_lo)));
+        wb_o = static_cast<uint32_t>(__builtin_amdgcn_ds_bpermute(static_cast<int>((addr >> 8) & 0xFFu), static_cast<int>(w_lo)));
+        fr_o = static_cast<uint32_t>(__builtin_amdgcn_ds_bpermute(static_cast<int>((addr >> 16) & 0xFFu), static_cast<int>(w_lo)));
+    }
+
+    __device__ __forceinline__ void shfl_pair(
+        bool is20_a, uint32_t wa_lo,
+        bool is20_b, uint32_t wb_lo,
+        uint32_t& wa_0, uint32_t& wb_0, uint32_t& fr_0,
+        uint32_t& wa_1, uint32_t& wb_1, uint32_t& fr_1) const {
+        shfl_single(is20_a, wa_lo, wa_0, wb_0, fr_0);
+        shfl_single(is20_b, wb_lo, wa_1, wb_1, fr_1);
+    }
+
+    __device__ __forceinline__ void decode_from_shfl_luts(
+        bool is20, uint32_t wa, uint32_t wb, uint32_t f_raw,
+        uint32_t k0, uint32_t k1,
+        uint32_t l1, uint32_t l3, uint32_t l5, uint32_t l7,
+        uint32_t a1, uint32_t b1,
+        uint32_t& q0_out, uint32_t& q1_out) const {
+        if (is20) {
+            const uint32_t sh0 = p_sh & 31u;
+            const uint32_t sh1 = (p_sh >> 8) & 31u;
+            const uint32_t x1 = __builtin_amdgcn_alignbit(wa, wb, sh1) & 0xFFFFFFu;
+            const uint32_t x0_ab = __builtin_amdgcn_alignbit(wa, wb, sh0);
+            const uint32_t x0_sr = wa >> sh0;
+            const uint32_t x0 = (((p_sh & (1u << 15)) != 0u) ? x0_sr : x0_ab) & 0xFFFFFFu;
+            const uint32_t f_sh = f_raw >> (p9_addr >> 24);
+            q0_out = hix2_v6_decode_cid20_k_luts_fw5(x0, (f_sh << 5) & 0x20202020u, k0, l1, l3, l5, l7);
+            q1_out = hix2_v6_decode_cid20_k_luts_fw5(x1, (f_sh << 4) & 0x20202020u, k1, l1, l3, l5, l7);
+        } else {
+            const uint32_t sh7 = (p_sh >> 16) & 31u;
+            const uint32_t ab = __builtin_amdgcn_alignbit(wa, wb, sh7);
+            const uint32_t w31 = ((p_sh & (1u << 21)) != 0u) ? ab : wa;
+            const uint32_t x0 = (w31 >> 7) & 0xFFFFFFu;
+            const uint32_t x1 = w31 & 0xFFFFFFu;
+            const uint32_t f_sh = f_raw >> (p18_addr >> 24);
+            q0_out = hix2_v6_decode_cid18_k_luts_fw4(x0, (f_sh << 2) & 0x0C0C0C0Cu, k0, a1, b1);
+            q1_out = hix2_v6_decode_cid18_k_luts_fw4(x1, f_sh & 0x0C0C0C0Cu, k1, a1, b1);
+        }
+    }
+};

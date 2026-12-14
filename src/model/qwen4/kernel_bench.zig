@@ -17,6 +17,7 @@ const pack_qwen4 = @import("pack.zig");
 const pack_qwen4_test = @import("pack_test.zig");
 const types = @import("types.zig");
 const ngram = @import("ngram.zig");
+const megakernel = @import("megakernel.zig");
 const Qwen4Engine = @import("engine.zig").Qwen4Engine;
 
 const nowNs = util.common.nowNs;
@@ -2535,6 +2536,134 @@ fn benchVerifyMegaGroup(
         "  {s:<28} M=   6 H=2560 tok_k=10 it={d:3} | avg={d:8.2} us  best={d:8.2} us  wall={d:8.2} us | proj_48L={d:6.2} ms (parity {d}/{d})\n",
         .{ "verify_mega_m6_4L_prod", n_iters, gpu_avg_us, gpu_best_us, wall_avg_us, proj_48l_ms, parity_gen, parity_gen },
     );
+
+    // [7b] Standalone dedicated high-VGPR MoE verify monokernel microbench (4L, M=6, TP4)
+    {
+        const n_layers_vm: u32 = mc.num_hidden_layers;
+        const vm0 = eng_vm.verifyMegaWorkerAt(0);
+        const verify_state_vas = blk_st: {
+            var arr: [abi.HIX2_TP_MAX_WORLD]u64 = @splat(0);
+            for (0..w) |r| {
+                const vmw = eng_vm.verifyMegaWorkerAt(r);
+                arr[r] = vmw.state_slice.va;
+                const rk = eng_vm.rankAt(r);
+                const sh_x_bytes: usize = @as(usize, m_ver) * mc.hidden_size;
+                const copy_words: u32 = @intCast(sh_x_bytes / 4);
+                for (0..@as(usize, mc.num_experts_per_tok)) |kp| {
+                    const copy_a = abi.Hix2CopyBytesU32Args{
+                        .src_va = rk.scratch.sh_x_i8.va,
+                        .dst_va = rk.scratch.x_i8.va + @as(u64, kp) * @as(u64, sh_x_bytes),
+                        .count_u32 = copy_words,
+                        .pad = 0,
+                    };
+                    try device.submitKernelEx(rk.q, rk.k.copy_bytes_u32, .{ 1, 1, 1 }, .{ 256, 1, 1 }, 0, std.mem.asBytes(&copy_a), null, batchDispatchOpts(false));
+                    const copy_sc = abi.Hix2CopyBytesU32Args{
+                        .src_va = rk.scratch.sh_x_sc.va,
+                        .dst_va = rk.scratch.x_sc.va + @as(u64, kp * m_ver) * 4,
+                        .count_u32 = m_ver,
+                        .pad = 0,
+                    };
+                    try device.submitKernelEx(rk.q, rk.k.copy_bytes_u32, .{ 1, 1, 1 }, .{ 64, 1, 1 }, 0, std.mem.asBytes(&copy_sc), null, batchDispatchOpts(kp + 1 == @as(usize, mc.num_experts_per_tok)));
+                }
+                try device.submitBarrier(rk.q, &.{}, rk.sig);
+            }
+            for (0..w) |r| {
+                const rk = eng_vm.rankAt(r);
+                try device.waitSignal(rk.q, rk.sig, 10_000_000_000);
+            }
+            break :blk_st arr;
+        };
+
+        var start_sig = try device.allocSignal(0);
+        defer device.freeSignal(0, start_sig);
+
+        var moe_sum_us: f64 = 0.0;
+        var moe_best_us: f64 = std.math.inf(f64);
+        var moe_sum_wall_ns: i128 = 0;
+
+        for (0..(n_warm + n_iters)) |it| {
+            const tw0 = nowNs();
+            for (0..w) |r| {
+                const rk = eng_vm.rankAt(r);
+                const grid_ctas = megakernel.maxResidentCtasWithSgpr(device.gpuInfo(rk.dev_idx), 256, 0, rk.k.verify_moe_layer_v6_tp);
+                for (0..n_layers_vm) |li| {
+                    const is_first = (li == 0);
+                    const is_last = (li + 1 == n_layers_vm);
+                    const m_args = abi.Hix2Qwen4VerifyMoeLayerArgs{
+                        .state_va = verify_state_vas[r],
+                        .next_norm_va = if (is_last) rk.w.final_hc_norm.va else if (rk.w.layers[li + 1].ple != null) 0 else rk.w.layers[li + 1].attn_hc.norm.va,
+                        .layer_idx = @intCast(li),
+                        .m_tokens = m_ver,
+                        .flags = 0,
+                        .pad = 0,
+                    };
+                    const s_ptr: ?*hal.Signal = if (r == 0 and is_first)
+                        &start_sig
+                    else if (is_last)
+                        &eng_vm.verifyMegaWorkerAt(r).worker_sig
+                    else
+                        null;
+                    try device.submitKernelEx(
+                        rk.q,
+                        rk.k.verify_moe_layer_v6_tp,
+                        .{ grid_ctas, 1, 1 },
+                        .{ 256, 1, 1 },
+                        0,
+                        std.mem.asBytes(&m_args),
+                        s_ptr,
+                        batchDispatchOpts(true),
+                    );
+                }
+            }
+            for (0..w) |r| {
+                const vmw = eng_vm.verifyMegaWorkerAt(r);
+                try device.waitSignal(eng_vm.rankAt(r).q, &vmw.worker_sig, 10_000_000_000);
+            }
+            const tw1 = nowNs();
+            if (it >= n_warm) {
+                const ts0 = device.readSignalTs(&start_sig);
+                const ts1 = device.readSignalTs(&vm0.worker_sig);
+                if (ts0.start_ts != 0 and ts1.end_ts > ts0.start_ts) {
+                    const gpu_us = ticksToUs(ts1.end_ts - ts0.start_ts, sys_freq);
+                    moe_sum_us += gpu_us;
+                    moe_best_us = @min(moe_best_us, gpu_us);
+                }
+                moe_sum_wall_ns += (tw1 - tw0);
+            }
+        }
+
+        // Cross-rank P2P parity & finite sanity check on `sub_out_va` (`m_ver * H` FP16)
+        const sub_bytes: usize = @as(usize, m_ver) * mc.hidden_size * 2;
+        const r0_host = try allocator.alloc(u16, @as(usize, m_ver) * mc.hidden_size);
+        defer allocator.free(r0_host);
+        const r1_host = try allocator.alloc(u16, @as(usize, m_ver) * mc.hidden_size);
+        defer allocator.free(r1_host);
+        const rk0_sub = eng_vm.rankAt(0).scratch.sub_out;
+        const rk1_sub = eng_vm.rankAt(1).scratch.sub_out;
+        try eng_vm.rankAt(0).scratch_arena.copyOut(device, std.mem.sliceAsBytes(r0_host), .{ .va = rk0_sub.va, .offset = rk0_sub.offset, .size = sub_bytes });
+        try eng_vm.rankAt(1).scratch_arena.copyOut(device, std.mem.sliceAsBytes(r1_host), .{ .va = rk1_sub.va, .offset = rk1_sub.offset, .size = sub_bytes });
+        var p2p_diff: u32 = 0;
+        var non_finite: u32 = 0;
+        var nz_cnt: usize = 0;
+        for (r0_host, r1_host) |v0, v1| {
+            const f0: f32 = @floatCast(@as(f16, @bitCast(v0)));
+            if (!std.math.isFinite(f0)) non_finite += 1;
+            if (f0 != 0.0) nz_cnt += 1;
+            if (v0 != v1) p2p_diff += 1;
+        }
+        if (non_finite != 0 or nz_cnt == 0 or p2p_diff != 0) {
+            try out.print("  [FAIL] verify_moe_m6_4L_prod check: non_finite={d} nz={d} p2p_diff={d}\n", .{ non_finite, nz_cnt, p2p_diff });
+            return error.VerificationFailed;
+        }
+
+        const moe_avg_us = moe_sum_us / @as(f64, @floatFromInt(n_iters));
+        const moe_wall_us = @as(f64, @floatFromInt(moe_sum_wall_ns)) / (@as(f64, @floatFromInt(n_iters)) * 1.0e3);
+        const moe_48l_ms = moe_avg_us * 12.0 / 1000.0;
+        try out.print(
+            "  {s:<28} M=   6 H=2560 tok_k=10 it={d:3} | avg={d:8.2} us  best={d:8.2} us  wall={d:8.2} us | proj_48L={d:6.2} ms (perL={d:5.1} us p2p_diff=0)\n",
+            .{ "verify_moe_m6_4L_prod", n_iters, moe_avg_us, moe_best_us, moe_wall_us, moe_48l_ms, moe_avg_us / @as(f64, @floatFromInt(n_layers_vm)) },
+        );
+    }
 }
 
 pub fn runBenchQwen4Kernels(

@@ -282,6 +282,10 @@ pub const Qwen4Kernels = struct {
     verify_megakernel_tp: hal.KernelDesc,
     verify_megakernel_v6_tp: hal.KernelDesc,
     verify_megakernel_v6_tp_prof: hal.KernelDesc,
+    verify_attn_slice_v6: hal.KernelDesc,
+    verify_attn_slice_v6_tp: hal.KernelDesc,
+    verify_moe_layer_v6: hal.KernelDesc,
+    verify_moe_layer_v6_tp: hal.KernelDesc,
     // Wave 2 HI2v5 & MoE sort additions
     moe_sort_hist: hal.KernelDesc,
     moe_sort_scatter: hal.KernelDesc,
@@ -346,6 +350,7 @@ pub fn loadQwen4KernelsForDev(
     const pa8_mod = try device.loadHsacoFile(allocator, io, dev_idx, hsaco_dir, "hi2_prefill_a8.hsaco");
     const mega_mod = try device.loadHsacoFile(allocator, io, dev_idx, hsaco_dir, "qwen4_megakernel.hsaco");
     const verify_mega_mod = try device.loadHsacoFile(allocator, io, dev_idx, hsaco_dir, "qwen4_verify_megakernel.hsaco");
+    const verify_moe_mod = try device.loadHsacoFile(allocator, io, dev_idx, hsaco_dir, "qwen4_verify_moe.hsaco");
     const qvis_mod = try device.loadHsacoFile(allocator, io, dev_idx, hsaco_dir, "qwen4_vision.hsaco");
     const mtp_mod = try device.loadHsacoFile(allocator, io, dev_idx, hsaco_dir, "qwen4_mtp.hsaco");
     const df2_mod = try device.loadHsacoFile(allocator, io, dev_idx, hsaco_dir, "dflash2.hsaco");
@@ -486,6 +491,10 @@ pub fn loadQwen4KernelsForDev(
         .verify_megakernel_tp = try device.getKernel(verify_mega_mod, "hix2_qwen4_verify_megakernel_tp"),
         .verify_megakernel_v6_tp = try device.getKernel(verify_mega_mod, "hix2_qwen4_verify_megakernel_v6_tp"),
         .verify_megakernel_v6_tp_prof = try device.getKernel(verify_mega_mod, "hix2_qwen4_verify_megakernel_v6_tp_prof"),
+        .verify_attn_slice_v6 = try device.getKernel(verify_mega_mod, "hix2_qwen4_verify_attn_slice_v6"),
+        .verify_attn_slice_v6_tp = try device.getKernel(verify_mega_mod, "hix2_qwen4_verify_attn_slice_v6_tp"),
+        .verify_moe_layer_v6 = try device.getKernel(verify_moe_mod, "hix2_qwen4_verify_moe_layer_v6"),
+        .verify_moe_layer_v6_tp = try device.getKernel(verify_moe_mod, "hix2_qwen4_verify_moe_layer_v6_tp"),
         .moe_sort_hist = try device.getKernel(moe_mod, "hix2_qwen4_moe_sort_hist"),
         .moe_sort_scatter = try device.getKernel(moe_mod, "hix2_qwen4_moe_sort_scatter"),
         .moe_sort_tiles_1cta = try device.getKernel(moe_mod, "hix2_qwen4_moe_sort_tiles_1cta"),

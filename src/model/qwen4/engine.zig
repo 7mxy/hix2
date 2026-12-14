@@ -1243,6 +1243,22 @@ pub const Qwen4Engine = struct {
                         rk.k.verify_megakernel_v6
                     else
                         rk.k.verify_megakernel;
+                    const split_moe_eligible = blk_sme: {
+                        if (!is_v6) break :blk_sme false;
+                        for (rk.w.layers) |*lw| {
+                            const w13 = lw.moe.w13;
+                            const w2 = lw.moe.w2;
+                            if (!w13.isV6() or !w2.isV6()) break :blk_sme false;
+                            if ((w13.v6_desc0.flags & abi.HIX2_HI2V6_FLAG_SOA) != 0) break :blk_sme false;
+                            if ((w2.v6_desc0.flags & abi.HIX2_HI2V6_FLAG_SOA) != 0) break :blk_sme false;
+                            inline for (.{ lw.moe.sh_gate, lw.moe.sh_up, lw.moe.sh_down }) |shw| {
+                                if (!shw.isV6()) break :blk_sme false;
+                                const is_soa = (shw.v6_desc0.flags & abi.HIX2_HI2V6_FLAG_SOA) != 0;
+                                if (is_soa and shw.v6_desc0.uniform_cid != 23) break :blk_sme false;
+                            }
+                        }
+                        break :blk_sme true;
+                    };
                     const vmw = try megakernel.Qwen4VerifyMegaWorker.init(
                         self.allocator,
                         self.device,
@@ -1295,6 +1311,9 @@ pub const Qwen4Engine = struct {
                             .hc_r_local = sh.hc_r_local,
                             .hc_h_local = sh.hc_h_local,
                             .hc_h_off = sh.hc_h_off,
+                            .attn_slice_k = if (is_v6) (if (self.tp_world > 1) rk.k.verify_attn_slice_v6_tp else rk.k.verify_attn_slice_v6) else std.mem.zeroes(hal.KernelDesc),
+                            .moe_layer_k = if (is_v6) (if (self.tp_world > 1) rk.k.verify_moe_layer_v6_tp else rk.k.verify_moe_layer_v6) else std.mem.zeroes(hal.KernelDesc),
+                            .split_moe_eligible = split_moe_eligible,
                         },
                     );
                     if (r == 0) self.verify_mega_worker = vmw else self.peer_verify_mega_workers[r - 1] = vmw;

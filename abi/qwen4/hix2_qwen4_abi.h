@@ -1191,6 +1191,21 @@ struct Hix2Qwen4VerifyLaunchArgs {
     uint64_t state_va;
 };
 
+struct Hix2Qwen4VerifySliceArgs {
+    uint64_t state_va;
+    uint32_t layer_idx;
+    uint32_t flags; /* bit0: do_embed, bit1: do_lm_head, bit2: s_hat_ready */
+};
+
+struct Hix2Qwen4VerifyMoeLayerArgs {
+    uint64_t state_va;
+    uint64_t next_norm_va;
+    uint32_t layer_idx;
+    uint32_t m_tokens;
+    uint32_t flags; /* bit 0: skip_hc_comb_norm, bit 1: pair_q (read from router_ids) */
+    uint32_t pad;
+};
+
 struct Hix2Qwen4MoeSortParArgs {
     uint64_t router_ids_va;
     uint64_t sorted_ids_va;
@@ -1684,6 +1699,8 @@ static_assert(sizeof(struct Hix2Qwen4VerifyStepPacket) == 128, "Hix2Qwen4VerifyS
 static_assert(__builtin_offsetof(struct Hix2Qwen4VerifyStepPacket, done_seq) == 64, "Hix2Qwen4VerifyStepPacket cacheline split");
 static_assert(sizeof(struct Hix2Qwen4VerifyState) == 856, "Hix2Qwen4VerifyState size");
 static_assert(sizeof(struct Hix2Qwen4VerifyLaunchArgs) == 8, "Hix2Qwen4VerifyLaunchArgs size");
+static_assert(sizeof(struct Hix2Qwen4VerifySliceArgs) == 16, "Hix2Qwen4VerifySliceArgs size");
+static_assert(sizeof(struct Hix2Qwen4VerifyMoeLayerArgs) == 32, "Hix2Qwen4VerifyMoeLayerArgs size");
 static_assert(sizeof(struct Hix2Qwen4HcCombineNormArgs) == 64, "Hix2Qwen4HcCombineNormArgs size");
 static_assert(sizeof(struct Hix2Qwen4HcCombineNormQuantInjArgs) == 96, "Hix2Qwen4HcCombineNormQuantInjArgs size");
 static_assert(sizeof(struct Hix2Qwen4MoeHcCombineNormArgs) == 96, "Hix2Qwen4MoeHcCombineNormArgs size");

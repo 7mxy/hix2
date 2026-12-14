@@ -505,6 +505,16 @@ pub fn parseApiRequestWithOpts(
     if (root.get("stream")) |stv| {
         if (stv == .bool) sampling.stream = stv.bool;
     }
+    if (root.get("steer_alpha")) |sav| {
+        if (sav == .null) {
+            sampling.steer_alpha = null;
+        } else if (jsonFloat(sav)) |f| {
+            if (!std.math.isFinite(f)) return error.InvalidJsonBody;
+            sampling.steer_alpha = f;
+        } else {
+            return error.InvalidJsonBody;
+        }
+    }
     if (root.get("stream_options")) |sov| {
         if (sov == .object) {
             if (sov.object.get("include_usage")) |iuv| {
@@ -1564,4 +1574,42 @@ test "formatPrometheusMetrics emits GPU telemetry gauges and omits null attribut
     defer allocator.free(prom_empty);
     try std.testing.expect(std.mem.indexOf(u8, prom_empty, "hix2_gpu_") == null);
     try std.testing.expect(std.mem.indexOf(u8, prom_empty, "hix2_kfd_evicted_ms") == null);
+}
+
+test "OpenAI chat/completions and Anthropic messages parse optional steer_alpha override" {
+    const allocator = std.testing.allocator;
+
+    // Default null when omitted
+    {
+        const body = "{\"model\":\"qwen4\",\"messages\":[{\"role\":\"user\",\"content\":\"hi\"}]}";
+        var req = try parseApiRequestWithTemplate(allocator, "POST", "/v1/chat/completions", body, "qwen4", .chatml);
+        defer req.deinit();
+        try std.testing.expect(req.sampling.steer_alpha == null);
+    }
+    // Explicit 0.0 disables steering for request on OpenAI chat/completions
+    {
+        const body = "{\"model\":\"qwen4\",\"steer_alpha\":0.0,\"messages\":[{\"role\":\"user\",\"content\":\"hi\"}]}";
+        var req = try parseApiRequestWithTemplate(allocator, "POST", "/v1/chat/completions", body, "qwen4", .chatml);
+        defer req.deinit();
+        try std.testing.expectEqual(@as(f32, 0.0), req.sampling.steer_alpha.?);
+    }
+    // Explicit float/int override on Anthropic /v1/messages
+    {
+        const body = "{\"model\":\"qwen4\",\"steer_alpha\":1.75,\"messages\":[{\"role\":\"user\",\"content\":\"hi\"}]}";
+        var req = try parseApiRequestWithTemplate(allocator, "POST", "/v1/messages", body, "qwen4", .chatml);
+        defer req.deinit();
+        try std.testing.expectApproxEqAbs(@as(f32, 1.75), req.sampling.steer_alpha.?, 1e-6);
+    }
+    // Explicit null keeps server default
+    {
+        const body = "{\"model\":\"qwen4\",\"steer_alpha\":null,\"prompt\":\"hi\"}";
+        var req = try parseApiRequestWithTemplate(allocator, "POST", "/v1/completions", body, "qwen4", .chatml);
+        defer req.deinit();
+        try std.testing.expect(req.sampling.steer_alpha == null);
+    }
+    // Invalid type rejected
+    {
+        const body = "{\"model\":\"qwen4\",\"steer_alpha\":\"bad\",\"messages\":[{\"role\":\"user\",\"content\":\"hi\"}]}";
+        try std.testing.expectError(error.InvalidJsonBody, parseApiRequestWithTemplate(allocator, "POST", "/v1/chat/completions", body, "qwen4", .chatml));
+    }
 }

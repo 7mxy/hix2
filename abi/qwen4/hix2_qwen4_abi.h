@@ -1815,6 +1815,23 @@ struct Hix2Dflash2SelectorWalkArgs {
     uint32_t pad1;
 };
 
+/* weightle.ss GLP (spec_version = 3) activation steering kernel arguments.
+ * Attribution: GLP specification & weightle.ss reference design by Matt Suiche (@msuiche)
+ * — https://github.com/msuiche/weightless
+ */
+struct Hix2Qwen4SteerArgs {
+    uint64_t x_io_va;        /* [m_rows, hidden_size] f16 or f32 in/out buffer */
+    uint64_t dirs_va;        /* [rank, hidden_size] f32 direction basis U[j, :] */
+    uint64_t scales_va;      /* [rank] f32 per-component layer scales */
+    uint64_t tok_alphas_va;  /* optional [m_tokens] f32 per-token alpha (0 => scalar alpha) */
+    float alpha;             /* scalar steer_alpha when tok_alphas_va == 0 */
+    uint32_t m_rows;         /* total rows (m_tokens * hc_stride) */
+    uint32_t hidden_size;    /* H */
+    uint32_t rank;           /* k (1..64) */
+    uint32_t hc_stride;      /* row / hc_stride => token index into tok_alphas_va */
+    uint32_t pad;
+};
+
 #ifdef __cplusplus
 }
 
@@ -1919,6 +1936,7 @@ static_assert(sizeof(struct Hix2Dflash2SwigluArgs) == 32, "Hix2Dflash2SwigluArgs
 static_assert(sizeof(struct Hix2Dflash2TopkArgs) == 64, "Hix2Dflash2TopkArgs size");
 static_assert(sizeof(struct Hix2Dflash2ScoreEdgesArgs) == 88, "Hix2Dflash2ScoreEdgesArgs size");
 static_assert(sizeof(struct Hix2Dflash2SelectorWalkArgs) == 48, "Hix2Dflash2SelectorWalkArgs size");
+static_assert(sizeof(struct Hix2Qwen4SteerArgs) == 56, "Hix2Qwen4SteerArgs size");
 #endif
 
 #endif /* HIX2_QWEN4_ABI_H */

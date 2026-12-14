@@ -1,6 +1,8 @@
 // Pure-Zig weightle.ss GLP (spec_version 1..3) steering loader & conformance validator.
-// Attribution: GLP specification & weightle.ss reference design by Matt Suiche (@msuiche)
-// — https://github.com/msuiche/weightless
+// Attribution: GLP (GGUF Layer Projection) specification & weightle.ss reference design by
+// Matthieu Suiche (@msuiche / Matt Suiche) — https://github.com/msuiche/weightless
+// (https://weightless.msuiche.com), with thanks to the weightle.ss contributors
+// (@mgdowd, @Thireus, @robertelee78, @othexmr, @mrexodia, @TysAIs, @loanengine99-jpg).
 
 const std = @import("std");
 
@@ -217,6 +219,43 @@ fn applyLayerScales(s: []const u8, layer_mult: []f32) !void {
     }
 }
 
+/// Parse a comma-separated layer filter spec (e.g. `"12-24"` or `"10,12,14-16"`) into a `[num_layers]bool` mask.
+pub fn parseLayerFilter(allocator: std.mem.Allocator, spec: []const u8, num_layers: u32) ![]bool {
+    if (num_layers == 0) return error.InvalidModelDimensions;
+    const trimmed = std.mem.trim(u8, spec, " \t\r\n");
+    if (trimmed.len == 0) return error.InvalidSteerLayers;
+
+    const mask = try allocator.alloc(bool, @intCast(num_layers));
+    errdefer allocator.free(mask);
+    @memset(mask, false);
+
+    var any = false;
+    var it = std.mem.splitScalar(u8, trimmed, ',');
+    while (it.next()) |raw| {
+        const tok = std.mem.trim(u8, raw, " \t\r\n");
+        if (tok.len == 0) return error.InvalidSteerLayers;
+        if (std.mem.indexOfScalar(u8, tok, '-')) |dash| {
+            const lo_s = std.mem.trim(u8, tok[0..dash], " \t");
+            const hi_s = std.mem.trim(u8, tok[dash + 1 ..], " \t");
+            if (lo_s.len == 0 or hi_s.len == 0) return error.InvalidSteerLayers;
+            const lo = std.fmt.parseInt(u32, lo_s, 10) catch return error.InvalidSteerLayers;
+            const hi = std.fmt.parseInt(u32, hi_s, 10) catch return error.InvalidSteerLayers;
+            if (lo > hi or hi >= num_layers) return error.InvalidSteerLayers;
+            for (lo .. hi + 1) |l| {
+                mask[l] = true;
+            }
+            any = true;
+        } else {
+            const l = std.fmt.parseInt(u32, tok, 10) catch return error.InvalidSteerLayers;
+            if (l >= num_layers) return error.InvalidSteerLayers;
+            mask[l] = true;
+            any = true;
+        }
+    }
+    if (!any) return error.InvalidSteerLayers;
+    return mask;
+}
+
 pub fn loadFromFile(
     allocator: std.mem.Allocator,
     io: std.Io,
@@ -409,9 +448,17 @@ pub fn parseAndValidate(
         const parsed = try parseDirectionName(name);
         if (parsed.layer >= opts.num_layers) return error.GlpLayerOutOfRange;
         if (parsed.comp >= rank) return error.GlpComponentOutOfRange;
-        // Rule 4: reject direction.0 unless hook_point == residual_stream_post_layer
+        // Rule 4: reject direction.0 unless hook_point == residual_stream_post_layer (or explicit allow_hook_mismatch opt-in)
         if (parsed.layer == 0 and hook_point != .residual_stream_post_layer) {
-            return error.GlpLayer0ForbiddenForHook;
+            if (!opts.allow_hook_mismatch) {
+                return error.GlpLayer0ForbiddenForHook;
+            }
+            const msg = try std.fmt.allocPrint(
+                allocator,
+                "direction.0 allowed via --steer-allow-hook-mismatch for hook_point ({s})",
+                .{hook_point.asStr()},
+            );
+            try warnings_list.append(allocator, msg);
         }
 
         entries[t_i] = .{
@@ -905,4 +952,63 @@ test "GLP v1 absent mode defaults to add and layer_filter zeroes excluded layers
 
     applySteerHost(&plan, 1, plan.alpha_default, &h);
     try std.testing.expectApproxEqAbs(@as(f32, 1.25), h[0], 1e-6);
+}
+
+test "GLP parseLayerFilter, allow_hook_mismatch, and alpha == 0 no-op parity" {
+    const alloc = std.testing.allocator;
+
+    // 1. parseLayerFilter valid specs
+    {
+        const m = try parseLayerFilter(alloc, " 1, 3-5 , 7 ", 8);
+        defer alloc.free(m);
+        try std.testing.expectEqualSlices(bool, &.{ false, true, false, true, true, true, false, true }, m);
+    }
+    // 2. parseLayerFilter rejects invalid/out-of-range specs
+    try std.testing.expectError(error.InvalidSteerLayers, parseLayerFilter(alloc, "", 8));
+    try std.testing.expectError(error.InvalidSteerLayers, parseLayerFilter(alloc, "5-3", 8));
+    try std.testing.expectError(error.InvalidSteerLayers, parseLayerFilter(alloc, "8", 8));
+    try std.testing.expectError(error.InvalidSteerLayers, parseLayerFilter(alloc, "1,", 8));
+
+    // 3. allow_hook_mismatch allows hook mismatch & direction.0 override, and alpha == 0 is exact no-op
+    const d0 = [_]f32{ 0.6, 0.8, 0.0, 0.0 };
+    const kvs = [_]TestKvEntry{
+        .{ .key = "glp.spec_version", .val = .{ .u32_v = 3 } },
+        .{ .key = "glp.mode", .val = .{ .str = "project" } },
+        .{ .key = "glp.hook_point", .val = .{ .str = "hc_fold_pre_engram" } },
+    };
+    const tensors = [_]TestTensor{.{ .name = "direction.0", .data = &d0 }};
+    const raw = try buildTestGguf(alloc, &kvs, &tensors, false);
+    defer alloc.free(raw);
+
+    try std.testing.expectError(error.GlpLayer0ForbiddenForHook, parseAndValidate(alloc, raw, .{
+        .num_layers = 4,
+        .hidden_size = 4,
+        .is_hc_model = true,
+        .expected_hook_point = .hc_fold_pre_engram,
+        .allow_hook_mismatch = false,
+    }));
+
+    var plan = try parseAndValidate(alloc, raw, .{
+        .num_layers = 4,
+        .hidden_size = 4,
+        .is_hc_model = true,
+        .expected_hook_point = .residual_stream_post_layer,
+        .allow_hook_mismatch = true,
+    });
+    defer plan.deinit();
+    try std.testing.expect(plan.layer_active[0]);
+    try std.testing.expect(plan.warnings.len >= 1);
+
+    const orig = [_]f32{ 3.0, 4.0, -1.5, 2.25 };
+    var v_zero = orig;
+    applySteerHost(&plan, 0, 0.0, &v_zero);
+    for (orig, v_zero) |a, b| try std.testing.expectEqual(a, b);
+
+    var v_one = orig;
+    applySteerHost(&plan, 0, 1.0, &v_one);
+    // (3*0.6 + 4*0.8) = 5.0; subtract 5.0 * (0.6, 0.8, 0, 0) = (3.0, 4.0, 0, 0) => (0, 0, -1.5, 2.25)
+    try std.testing.expectApproxEqAbs(@as(f32, 0.0), v_one[0], 1e-5);
+    try std.testing.expectApproxEqAbs(@as(f32, 0.0), v_one[1], 1e-5);
+    try std.testing.expectApproxEqAbs(@as(f32, -1.5), v_one[2], 1e-5);
+    try std.testing.expectApproxEqAbs(@as(f32, 2.25), v_one[3], 1e-5);
 }

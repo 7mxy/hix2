@@ -131,6 +131,7 @@ pub const Qwen4Engine = struct {
     dflash2_num_aux: u32 = 0,
     dflash2_target_layers: [16]u32 = @splat(0),
     dflash2_aux_vas: [abi.HIX2_TP_MAX_WORLD]u64 = @splat(0),
+    steer: ?types.Qwen4SteerRuntime = null,
     prof: ?*prof_mod.ProfSession = null,
     prof_mem_sync_countdown: u32 = 0,
     hc_hybrid_enabled: bool = true,
@@ -167,6 +168,7 @@ pub const Qwen4Engine = struct {
             self.w.mc.num_experts_per_tok <= top_k_cap and
             self.w.expert_pager == null and
             self.qsa_ws == null and
+            self.steer == null and
             self.cfg.qsa_ws_indexer_budget_override == 0;
     }
 
@@ -397,6 +399,10 @@ pub const Qwen4Engine = struct {
             if (std.mem.eql(u8, std.mem.sliceTo(raw, 0), "1")) {
                 eff_cfg.enable_graphs = false;
             }
+        }
+        if (eff_cfg.steer_file != null and eff_cfg.enable_megakernel) {
+            eff_cfg.enable_megakernel = false;
+            std.debug.print("[hix2-steer] GLP steering enabled; auto-disabling decode/verify megakernels to use per-layer AQL graph/forward steering\n", .{});
         }
         const simd_cnt = device.simdCount(0);
         const cu_count: u32 = if (simd_cnt > 0) @max(@as(u32, 1), simd_cnt / 2) else 72;
@@ -925,6 +931,34 @@ pub const Qwen4Engine = struct {
         }
         errdefer if (eng.dflash2) |*df| df.deinit(eng.device);
         errdefer if (eng.mtp) |*mt| mt.deinit(eng.device);
+        if (eff_cfg.steer_file != null) {
+            eng.steer = try types.Qwen4SteerRuntime.init(allocator, io, device, &eng.w.mc, eff_cfg, tp_world, eng.weightsMemKind());
+            const st = &(eng.steer.?);
+            var active_layers: usize = 0;
+            for (st.plan.layer_active) |act| {
+                if (act) active_layers += 1;
+            }
+            for (st.plan.warnings) |warn| {
+                std.debug.print("[hix2-steer] warning: {s}\n", .{warn});
+            }
+            std.debug.print(
+                "[hix2-steer] loaded GLP v{d} mode={s} hook={s} rank={d} orthonormal={} active_layers={d}/{d} default_alpha={d:.4} (weightle.ss by @msuiche)\n",
+                .{
+                    st.plan.spec_version,
+                    @tagName(st.plan.mode),
+                    st.plan.hook_point.asStr(),
+                    st.plan.rank,
+                    st.plan.orthonormal,
+                    active_layers,
+                    st.plan.num_layers,
+                    st.default_alpha,
+                },
+            );
+        }
+        errdefer if (eng.steer) |*st| {
+            st.deinit(eng.device, true);
+            eng.steer = null;
+        };
         if (eng.supportsMegakernelModel()) {
             errdefer eng.deinitMegaWorkers(true);
             try eng.initMegaWorker();
@@ -1631,6 +1665,10 @@ pub const Qwen4Engine = struct {
             self.device.freeSignal(0, self.drain_sig);
         } else {
             std.debug.print("[ERROR] Qwen4Engine.deinit: GPU queue failed to drain; retaining VRAM arenas to avoid UAF\n", .{});
+        }
+        if (self.steer) |*st| {
+            st.deinit(self.device, gpu_idle);
+            self.steer = null;
         }
         if (self.prof) |p| {
             if (self.kv_offload) |*kvo| p.mem.disk_spill_bytes = kvo.stats.bytes_disk_write;

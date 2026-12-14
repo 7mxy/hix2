@@ -164,6 +164,10 @@ fn makeCommonServeOpts(
         .run_serve = cli.isServe(),
         .autotune_mode = cli.autotune_mode,
         .tune_cache_dir = cli.tune_cache_dir,
+        .steer_file = cli.steer_file,
+        .steer_alpha = cli.steer_alpha,
+        .steer_layers = cli.steer_layers,
+        .steer_allow_hook_mismatch = cli.steer_allow_hook_mismatch,
     };
 }
 

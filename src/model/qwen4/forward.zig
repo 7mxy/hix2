@@ -4051,6 +4051,54 @@ pub const NextHcReady = struct {
     s_hat_skip_f16: bool = false,
 };
 
+pub const SteerStepCtx = struct {
+    active: bool = false,
+    uniform: bool = true,
+    uniform_alpha: f32 = 0.0,
+    sig: u64 = 0,
+    use_tok_alphas: bool = false,
+};
+
+fn submitSteerSite(
+    self: anytype,
+    steer_ctx: SteerStepCtx,
+    l: usize,
+    m_tot: u32,
+    w: usize,
+    is_sub_out: bool,
+) !void {
+    if (!steer_ctx.active) return;
+    const st = &(self.steer.?);
+    if (!st.plan.layer_active[l]) return;
+
+    const mc = &self.w.mc;
+    const H: u32 = mc.hidden_size;
+    const HC: u32 = mc.hc_count;
+    const m_rows: u32 = if (is_sub_out) m_tot else m_tot * HC;
+    const hc_stride: u32 = if (is_sub_out) 1 else HC;
+    const rank: u32 = st.plan.rank;
+
+    for (0..w) |r| {
+        const rk = self.rankAt(r);
+        const sa = abi.Hix2Qwen4SteerArgs{
+            .x_io_va = if (is_sub_out) rk.scratch.sub_out.va else rk.scratch.s.va,
+            .dirs_va = st.layerDirsVa(r, l),
+            .scales_va = st.layerScalesVa(r, l),
+            .tok_alphas_va = if (steer_ctx.use_tok_alphas) st.ranks[r].tok_alphas_buf.va else 0,
+            .alpha = steer_ctx.uniform_alpha,
+            .m_rows = m_rows,
+            .hidden_size = H,
+            .rank = rank,
+            .hc_stride = hc_stride,
+            .pad = 0,
+        };
+        switch (st.plan.mode) {
+            .add => try self.device.submitKernelEx(rk.q, rk.k.steer_add_f16, .{ m_rows, (H + 255) / 256, 1 }, .{ 256, 1, 1 }, 0, std.mem.asBytes(&sa), null, q_pipe),
+            .project => try self.device.submitKernelEx(rk.q, rk.k.steer_project_f16, .{ m_rows, 1, 1 }, .{ 256, 1, 1 }, 0, std.mem.asBytes(&sa), null, q_pipe),
+        }
+    }
+}
+
 pub fn submitLayerMoe(
     self: anytype,
     l: usize,
@@ -4062,6 +4110,7 @@ pub fn submitLayerMoe(
     next_attn_norm_va: u64,
     emit_phase: bool,
     graph_entry0: ?*types.Qwen4GraphEntry,
+    steer_ctx: SteerStepCtx,
 ) !NextHcReady {
     _ = is_last_layer;
     const mc = &self.w.mc;
@@ -4312,7 +4361,8 @@ pub fn submitLayerMoe(
         }
     }
 
-    if (w == 1) {
+    const steer_ffn_here = steer_ctx.active and self.steer.?.plan.hook_point == .ffn_out_pre_residual and self.steer.?.plan.layer_active[l];
+    if (w == 1 and !steer_ffn_here) {
         const rk = self.rankAt(0);
         const lw = &rk.w.layers[l];
         const next_norm: u64 = if (!next_has_ple) next_attn_norm_va else 0;
@@ -4405,11 +4455,19 @@ pub fn submitLayerMoe(
             }
         }
         try markRank0Phase(self, .moe, emit_phase, graph_entry0);
-        try self.tp_group.?.allReduceF16Async(sub_out_vas[0..w], sub_out_vas[0..w], @as(usize, m_tot) * @as(usize, H), self.tp_queues[0..w]);
-        try markRank0Phase(self, .all_reduce, emit_phase, graph_entry0);
-        const fuse_next_norm = (l + 1 < num_layers) and !next_has_ple and (next_attn_norm_va != 0);
-        var next_prequant = fuse_next_norm;
-        var next_skip_shat_f16 = fuse_next_norm;
+        if (w > 1) {
+            try self.tp_group.?.allReduceF16Async(sub_out_vas[0..w], sub_out_vas[0..w], @as(usize, m_tot) * @as(usize, H), self.tp_queues[0..w]);
+            try markRank0Phase(self, .all_reduce, emit_phase, graph_entry0);
+        }
+        if (steer_ffn_here) {
+            try submitSteerSite(self, steer_ctx, l, m_tot, w, true);
+        }
+        const fuse_next_norm = if (w == 1)
+            (!next_has_ple and next_attn_norm_va != 0)
+        else
+            ((l + 1 < num_layers) and !next_has_ple and (next_attn_norm_va != 0));
+        var next_prequant = fuse_next_norm and (l + 1 < num_layers);
+        var next_skip_shat_f16 = next_prequant;
         if (next_prequant) {
             for (0..w) |r| {
                 const rk = self.rankAt(r);
@@ -4431,7 +4489,8 @@ pub fn submitLayerMoe(
                 const next_hc = &rk.w.layers[l + 1].attn_hc;
                 try submitHcCombineNormQuantInj(self, rk, next_hc, m_tot, next_skip_shat_f16, next_precomp_inj);
             } else if (fuse_next_norm) {
-                try submitHcCombineNorm(self, rk, rk.w.layers[l + 1].attn_hc.norm.va, rk.scratch.s_hat.va, m_tot);
+                const norm_w_va = if (w == 1) next_attn_norm_va else rk.w.layers[l + 1].attn_hc.norm.va;
+                try submitHcCombineNorm(self, rk, norm_w_va, rk.scratch.s_hat.va, m_tot);
             } else {
                 try submitHcCombine(self, rk, m_tot);
             }
@@ -5238,7 +5297,37 @@ fn forwardBatchImpl(
         break :blk_stg computeQsaStageMode(qs0, pos_step_arr[0..items.len], len_step_arr[0..items.len]);
     };
 
-    const can_use_graph = self.cfg.enable_graphs and self.w.expert_pager == null and self.qsa_ws == null and !qsa_stage_active and
+    var steer_ctx = SteerStepCtx{};
+    if (self.steer) |*st| {
+        var first_alpha: f32 = 0.0;
+        var any_nonzero = false;
+        var all_equal = true;
+        var tok_cursor: usize = 0;
+        for (items, 0..) |it, bi| {
+            const a_i = it.sampling.steer_alpha orelse st.default_alpha;
+            if (bi == 0) {
+                first_alpha = a_i;
+            } else if (a_i != first_alpha) {
+                all_equal = false;
+            }
+            if (a_i != 0.0) any_nonzero = true;
+            const len_i = it.tokens.len;
+            @memset(st.host_tok_alphas[tok_cursor .. tok_cursor + len_i], a_i);
+            tok_cursor += len_i;
+        }
+        if (any_nonzero) {
+            steer_ctx.active = true;
+            steer_ctx.uniform = all_equal;
+            steer_ctx.uniform_alpha = if (all_equal) first_alpha else 1.0;
+            steer_ctx.use_tok_alphas = !all_equal;
+            if (all_equal) {
+                const bits: u32 = @bitCast(first_alpha);
+                steer_ctx.sig = (@as(u64, bits) << 1) | 1;
+            }
+        }
+    }
+
+    const can_use_graph = self.cfg.enable_graphs and steer_ctx.uniform and self.w.expert_pager == null and self.qsa_ws == null and !qsa_stage_active and
         ((verify_opt == null and items.len > 0 and items.len <= types.GRAPH_MAX_BATCH and n_sample == items.len and
         blk: {
             for (items) |it| {
@@ -5317,11 +5406,19 @@ fn forwardBatchImpl(
             if (io_buf.host_ptr) |hp| {
                 const dst: [*]u32 = @ptrCast(@alignCast(hp + @as(usize, io_slot) * self.step_io_tok_stride));
                 @memcpy(dst[0..m_tot], self.host_batch_toks[0..m_tot]);
+                if (steer_ctx.use_tok_alphas) {
+                    const st = &(self.steer.?);
+                    try types.writeHostBuf(self.device, st.ranks[r].tok_alphas_buf, std.mem.sliceAsBytes(st.host_tok_alphas[0..m_tot]));
+                }
                 continue;
             }
         }
         used_pinned_tok = false;
         try rk.scratch_arena.copyIn(self.device, rk.scratch.tok_ids, std.mem.sliceAsBytes(self.host_batch_toks[0..m_tot]));
+        if (steer_ctx.use_tok_alphas) {
+            const st = &(self.steer.?);
+            try types.writeHostBuf(self.device, st.ranks[r].tok_alphas_buf, std.mem.sliceAsBytes(st.host_tok_alphas[0..m_tot]));
+        }
     }
     if (qsa_stage_active) {
         for (0..w) |r| {
@@ -5335,7 +5432,7 @@ fn forwardBatchImpl(
             }
         }
     }
-    if (used_pinned_tok) {
+    if (used_pinned_tok or steer_ctx.use_tok_alphas) {
         asm volatile ("sfence" ::: .{ .memory = true });
     }
 
@@ -5440,6 +5537,7 @@ fn forwardBatchImpl(
             else
                 0,
             .ple_mode = ple_mode,
+            .steer_sig = steer_ctx.sig,
         };
         const rk0_g = self.rankAt(0);
         const h_kv0_g: u32 = rk0_g.w.sh.h_kv_local;
@@ -5632,6 +5730,9 @@ fn forwardBatchImpl(
         }
         const num_layers = self.w.layers.len;
         for (0..num_layers) |l| {
+            if (steer_ctx.active and self.steer.?.plan.hook_point == .hc_fold_pre_engram) {
+                try submitSteerSite(self, steer_ctx, l, m_tot, w, false);
+            }
             const no_ple = (self.w.layers[l].ple == null);
             const cur_s_hat_ready = next_hc_ready.s_hat and no_ple;
             const cur_s_hat_i8 = next_hc_ready.s_hat_i8 and no_ple;
@@ -5752,16 +5853,32 @@ fn forwardBatchImpl(
                 try self.tp_group.?.allReduceF16Async(sub_out_vas[0..w], sub_out_vas[0..w], @as(usize, m_tot) * @as(usize, H), self.tp_queues[0..w]);
                 try markRank0Phase(self, .all_reduce, emit_phase, if (active_capture) tp_entries[0] else null);
             }
+            if (steer_ctx.active and (self.steer.?.plan.hook_point == .hc_fold_pre_engram or self.steer.?.plan.hook_point == .attn_out_pre_residual)) {
+                try submitSteerSite(self, steer_ctx, l, m_tot, w, true);
+            }
 
             const is_last_layer = (l + 1 == num_layers);
             const next_has_ple = if (!is_last_layer) (self.w.layers[l + 1].ple != null) else false;
-            const next_attn_norm_va: u64 = if (!is_last_layer and !next_has_ple)
+            const suppress_next_norm_fuse = if (steer_ctx.active) blk: {
+                const st = &(self.steer.?);
+                break :blk switch (st.plan.hook_point) {
+                    .residual_stream_post_layer => st.plan.layer_active[l],
+                    .hc_fold_pre_engram => !is_last_layer and st.plan.layer_active[l + 1],
+                    else => false,
+                };
+            } else false;
+            const next_attn_norm_va: u64 = if (suppress_next_norm_fuse)
+                0
+            else if (!is_last_layer and !next_has_ple)
                 self.rankAt(0).w.layers[l + 1].attn_hc.norm.va
             else if (is_last_layer and verify_opt != null and w == 1)
                 self.rankAt(0).w.final_hc_norm.va
             else
                 0;
-            next_hc_ready = try submitLayerMoe(self, l, m_tot, w, &sub_out_vas, is_last_layer, next_has_ple, next_attn_norm_va, emit_phase, if (active_capture) tp_entries[0] else null);
+            next_hc_ready = try submitLayerMoe(self, l, m_tot, w, &sub_out_vas, is_last_layer, next_has_ple, next_attn_norm_va, emit_phase, if (active_capture) tp_entries[0] else null, steer_ctx);
+            if (steer_ctx.active and self.steer.?.plan.hook_point == .residual_stream_post_layer) {
+                try submitSteerSite(self, steer_ctx, l, m_tot, w, false);
+            }
             if (self.dflash2_capture_active) {
                 for (0..self.dflash2_num_aux) |ai| {
                     if (l == self.dflash2_target_layers[ai]) {

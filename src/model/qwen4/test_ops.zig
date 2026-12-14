@@ -1958,7 +1958,7 @@ fn testMoeAndEmbedSuite(
     const srt_d = try arena.alloc(Pairs * 4, 128);
     const max_ctas: u32 = (Pairs + 31) / 32 + E;
     const cta_d = try arena.alloc(max_ctas * @sizeOf(abi.Hix2MoeCtaInfo), 128);
-    const ncta_d = try arena.alloc(4, 64);
+    const ncta_d = try arena.alloc(8, 64);
 
     const x_i8_d = try arena.alloc(Pairs * H, 128);
     const x_sc_d = try arena.alloc(Pairs * 4, 128);

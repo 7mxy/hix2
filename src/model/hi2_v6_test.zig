@@ -21,30 +21,11 @@ const Hix2V6UnrotOut128Args = extern struct {
     out_stride: u32,
 };
 
-const Hix2Qwen4MoeSwigluFwhtV6Args = extern struct {
-    gu_va: u64,
-    w13_descs_va: u64,
-    w2_descs_va: u64,
-    router_ids_va: u64,
-    out_i8_va: u64,
-    out_sc_va: u64,
-    pairs: u32,
-    expert_mod: u32,
-    k_cols: u32,
-    row_off_gate: u32,
-    row_off_up: u32,
-    col_off: u32,
-    rot_in: u32,
-    rot_out: u32,
-    col_seed: u32,
-    row_seed: u32,
-    flags: u32,
-    pad: u32,
-};
+const Hix2Qwen4MoeSwigluFwhtV6Args = abi.Hix2Qwen4MoeSwigluFwhtV6Args;
 
 comptime {
     if (@sizeOf(Hix2V6UnrotOut128Args) != 48) @compileError("Hix2V6UnrotOut128Args must be 48B");
-    if (@sizeOf(Hix2Qwen4MoeSwigluFwhtV6Args) != 96) @compileError("Hix2Qwen4MoeSwigluFwhtV6Args must be 96B");
+    if (@sizeOf(Hix2Qwen4MoeSwigluFwhtV6Args) != 112) @compileError("Hix2Qwen4MoeSwigluFwhtV6Args must be 112B");
 }
 
 pub const Hi2V6Kernels = struct {
@@ -1027,6 +1008,8 @@ fn runV6MoeSwigluFwhtCase(
             .row_seed = row_seed,
             .flags = if (w2_is_v5) 1 else 0,
             .pad = 0,
+            .sorted_ids_va = 0,
+            .num_ctas_va = 0,
         };
         try device.submitKernel(q, k6.moe_unrot_swiglu_fwht_v6_i8, .{ gx, 1, 1 }, .{ 256, 1, 1 }, 0, std.mem.asBytes(&args), sig);
     } else {

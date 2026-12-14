@@ -1097,7 +1097,6 @@ __device__ __forceinline__ void v6_gemm_a8_bm64_bn128_impl(Hix2V5GemmA8Args args
     if (tid == 0) {
         sh_all_fast = 1u;
         sh_all_alt55 = 1u;
-        sh_all_a = 1u;
     }
     if (tid < 64) {
         int32_t pid = -1;
@@ -1125,11 +1124,13 @@ __device__ __forceinline__ void v6_gemm_a8_bm64_bn128_impl(Hix2V5GemmA8Args args
     const bool w_live = (hix2_readfirst_u32(static_cast<uint32_t>(rt_w < n_rt ? 1u : 0u)) != 0u);
     const bool cta_all_w = (rt_base + 7 < n_rt);
 
-    const int32_t atk = sh_xrow[static_cast<uint32_t>(wave * 8) + (lane >> 2)];
-    G_CPTR(int8_t) __restrict__ a_row_ptr = (w_act_a && (atk >= 0))
+    const int32_t safe_xrow = static_cast<int32_t>(hix2_readfirst_u32(static_cast<uint32_t>(sh_xrow[0])));
+    const int32_t atk_raw = sh_xrow[static_cast<uint32_t>(wave * 8) + (lane >> 2)];
+    const int32_t atk = (atk_raw >= 0) ? atk_raw : safe_xrow;
+    G_CPTR(int8_t) __restrict__ a_row_ptr = (atk >= 0)
         ? (reinterpret_cast<G_CPTR(int8_t) __restrict__>(args.x_i8_va) + static_cast<int64_t>(atk) * k)
         : nullptr;
-    if (!__all((w_act_a && (a_row_ptr != nullptr)) ? 1 : 0) && lane == 0u) sh_all_a = 0u;
+    if (tid == 0) sh_all_a = (safe_xrow >= 0) ? 1u : 0u;
     if constexpr (IS_PLAIN8_SOA) v6_lds_barrier();
 
     union {
@@ -1653,7 +1654,7 @@ __device__ __forceinline__ void v6_gemm_a8_bm64_bn128_impl(Hix2V5GemmA8Args args
                             if (kt_base > 0) v6_lds_barrier();
                             const uint4 cur_av0 = p_av0;
                             const uint4 cur_av1 = p_av1;
-                            if (w_act_a && (lane >= 16u)) {
+                            if (lane >= 16u) {
                                 uint32_t ln = lane;
                                 asm volatile("" : "+v"(ln));
                                 const uint32_t aseg = ln & 3u;
@@ -1685,12 +1686,14 @@ __device__ __forceinline__ void v6_gemm_a8_bm64_bn128_impl(Hix2V5GemmA8Args args
                                     }
                                 }
                             }
-                            if constexpr (kHasBlk) {
-                                int32_t acc_blk[8][4];
-                                run_sdot_chunk_32_hybrid(acc_blk, cur_av0, cur_av1, c0_fast, V6TrueTag{});
-                                apply_blk_scale_lds(acc_blk);
-                            } else {
-                                run_sdot_chunk_32_hybrid(out.i, cur_av0, cur_av1, c0_fast, V6FalseTag{});
+                            if (w_act) {
+                                if constexpr (kHasBlk) {
+                                    int32_t acc_blk[8][4];
+                                    run_sdot_chunk_32_hybrid(acc_blk, cur_av0, cur_av1, c0_fast, V6TrueTag{});
+                                    apply_blk_scale_lds(acc_blk);
+                                } else {
+                                    run_sdot_chunk_32_hybrid(out.i, cur_av0, cur_av1, c0_fast, V6FalseTag{});
+                                }
                             }
                         }
                     }
@@ -2074,12 +2077,14 @@ __device__ __forceinline__ void v6_gemm_a8_bm64_bn128_impl(Hix2V5GemmA8Args args
                                     load_w_8_from_to(next_to, next_kt, is20_32, V6FalseTag{}, p_w0, p_w1, p_w2, p_w3, p_w4, p_w5, p_w6, p_w7);
                                 }
                             }
-                            if constexpr (kHasBlk) {
-                                int32_t acc_blk[8][4];
-                                run_sdot_chunk_32_hybrid_stash(acc_blk, c0_fast, V6TrueTag{});
-                                apply_blk_scale_lds(acc_blk);
-                            } else {
-                                run_sdot_chunk_32_hybrid_stash(out.i, c0_fast, V6FalseTag{});
+                            if (w_act) {
+                                if constexpr (kHasBlk) {
+                                    int32_t acc_blk[8][4];
+                                    run_sdot_chunk_32_hybrid_stash(acc_blk, c0_fast, V6TrueTag{});
+                                    apply_blk_scale_lds(acc_blk);
+                                } else {
+                                    run_sdot_chunk_32_hybrid_stash(out.i, c0_fast, V6FalseTag{});
+                                }
                             }
                         }
                     }

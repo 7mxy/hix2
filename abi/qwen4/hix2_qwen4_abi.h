@@ -324,6 +324,23 @@ struct Hix2Qwen4MoeCombineEpArgs {
     uint32_t ep_rank;
 };
 
+struct Hix2Qwen4MoeUnrotCombineEpArgs {
+    uint64_t x_va;
+    uint64_t routed_outs_va;
+    uint64_t shared_out_va;
+    uint64_t shared_gate_w_va;
+    uint64_t router_wts_va;
+    uint64_t router_ids_va;
+    uint64_t w2_descs_va;
+    uint64_t out_va;
+    uint32_t m_tokens;
+    uint32_t hidden_size;
+    uint32_t top_k;
+    uint32_t expert_mod;
+    uint32_t ep_world;
+    uint32_t ep_rank;
+};
+
 #define HIX2_QWEN4_MEGA_IS_V6_BIT  (1u << 0)
 #define HIX2_QWEN4_MEGA_MOE_EP_BIT (1u << 1)
 
@@ -1236,6 +1253,29 @@ struct Hix2Qwen4MoeSwigluFwhtArgs {
     uint32_t pad;
 };
 
+struct Hix2Qwen4MoeSwigluFwhtV6Args {
+    uint64_t gu_va;
+    uint64_t w13_descs_va;
+    uint64_t w2_descs_va;
+    uint64_t router_ids_va;
+    uint64_t out_i8_va;
+    uint64_t out_sc_va;
+    uint32_t pairs;
+    uint32_t expert_mod;
+    uint32_t k_cols;
+    uint32_t row_off_gate;
+    uint32_t row_off_up;
+    uint32_t col_off;
+    uint32_t rot_in;
+    uint32_t rot_out;
+    uint32_t col_seed;
+    uint32_t row_seed;
+    uint32_t flags;
+    uint32_t pad;
+    uint64_t sorted_ids_va;
+    uint64_t num_ctas_va;
+};
+
 struct Hix2Qwen4MtpGemmaNormArgs {
     uint64_t x_va;
     uint64_t weight_va;
@@ -1798,6 +1838,7 @@ static_assert(sizeof(struct Hix2Qwen4QsaAttnArgs) == 112, "Hix2Qwen4QsaAttnArgs 
 static_assert(sizeof(struct Hix2Qwen4RouterTopk8Args) == 56, "Hix2Qwen4RouterTopk8Args size");
 static_assert(sizeof(struct Hix2Qwen4MoeCombineArgs) == 64, "Hix2Qwen4MoeCombineArgs size");
 static_assert(sizeof(struct Hix2Qwen4MoeCombineEpArgs) == 80, "Hix2Qwen4MoeCombineEpArgs size");
+static_assert(sizeof(struct Hix2Qwen4MoeUnrotCombineEpArgs) == 88, "Hix2Qwen4MoeUnrotCombineEpArgs size");
 static_assert(sizeof(struct Hix2Qwen4EmbedInt8Args) == 48, "Hix2Qwen4EmbedInt8Args size");
 static_assert(sizeof(struct Hix2Qwen4HcDownSiluInjArgs) == 64, "Hix2Qwen4HcDownSiluInjArgs size");
 static_assert(sizeof(struct Hix2Qwen4HcDownSiluInjI8Args) == 80, "Hix2Qwen4HcDownSiluInjI8Args size");
@@ -1842,6 +1883,7 @@ static_assert(sizeof(struct Hix2Qwen4GdnChunkPrepArgs) == 112, "Hix2Qwen4GdnChun
 static_assert(sizeof(struct Hix2Qwen4GdnChunkScanArgs) == 80, "Hix2Qwen4GdnChunkScanArgs size");
 static_assert(sizeof(struct Hix2Qwen4MoeSortParArgs) == 64, "Hix2Qwen4MoeSortParArgs size");
 static_assert(sizeof(struct Hix2Qwen4MoeSwigluFwhtArgs) == 72, "Hix2Qwen4MoeSwigluFwhtArgs size");
+static_assert(sizeof(struct Hix2Qwen4MoeSwigluFwhtV6Args) == 112, "Hix2Qwen4MoeSwigluFwhtV6Args size");
 static_assert(sizeof(struct Hix2Qwen4MtpGemmaNormArgs) == 40, "Hix2Qwen4MtpGemmaNormArgs size");
 static_assert(sizeof(struct Hix2Qwen4MtpBroadcastAddArgs) == 40, "Hix2Qwen4MtpBroadcastAddArgs size");
 static_assert(sizeof(struct Hix2Qwen4MtpSwigluArgs) == 32, "Hix2Qwen4MtpSwigluArgs size");

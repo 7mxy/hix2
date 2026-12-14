@@ -25,6 +25,8 @@ comptime {
     if (@sizeOf(abi.Hix2Qwen4MtpMoeGateUpW8Args) != 56) @compileError("Hix2Qwen4MtpMoeGateUpW8Args size mismatch");
     if (@sizeOf(abi.Hix2Qwen4MtpMoeDownW8Args) != 56) @compileError("Hix2Qwen4MtpMoeDownW8Args size mismatch");
     if (@sizeOf(abi.Hix2Qwen4MtpQ4LmArgmaxArgs) != 64) @compileError("Hix2Qwen4MtpQ4LmArgmaxArgs size mismatch");
+    if (@sizeOf(abi.Hix2Qwen4MtpMegaState) != 776) @compileError("Hix2Qwen4MtpMegaState size mismatch");
+    if (@sizeOf(abi.Hix2Qwen4MtpMegaStepArgs) != 72) @compileError("Hix2Qwen4MtpMegaStepArgs size mismatch");
     if (@sizeOf(abi.Hix2Dflash2HcMeanArgs) != 40) @compileError("Hix2Dflash2HcMeanArgs size mismatch");
     if (@sizeOf(abi.Hix2Dflash2EmbedRmsNormArgs) != 48) @compileError("Hix2Dflash2EmbedRmsNormArgs size mismatch");
     if (@sizeOf(abi.Hix2Dflash2RmsNormArgs) != 40) @compileError("Hix2Dflash2RmsNormArgs size mismatch");
@@ -307,6 +309,8 @@ pub const Qwen4Kernels = struct {
     mtp_q4_lm_argmax_part: hal.KernelDesc,
     mtp_embed_gemma_norm: hal.KernelDesc,
     mtp_dense_gate_up_swiglu_w8a16: hal.KernelDesc,
+    mtp_draft_mega: hal.KernelDesc,
+    mtp_draft_mega_tp: hal.KernelDesc,
     // DFlash2 speculative drafter kernels
     dflash2: DFlash2Kernels,
 };
@@ -353,6 +357,7 @@ pub fn loadQwen4KernelsForDev(
     const verify_moe_mod = try device.loadHsacoFile(allocator, io, dev_idx, hsaco_dir, "qwen4_verify_moe.hsaco");
     const qvis_mod = try device.loadHsacoFile(allocator, io, dev_idx, hsaco_dir, "qwen4_vision.hsaco");
     const mtp_mod = try device.loadHsacoFile(allocator, io, dev_idx, hsaco_dir, "qwen4_mtp.hsaco");
+    const mtp_mega_mod = try device.loadHsacoFile(allocator, io, dev_idx, hsaco_dir, "qwen4_mtp_megakernel.hsaco");
     const df2_mod = try device.loadHsacoFile(allocator, io, dev_idx, hsaco_dir, "dflash2.hsaco");
 
     return .{
@@ -514,6 +519,8 @@ pub fn loadQwen4KernelsForDev(
         .mtp_q4_lm_argmax_part = try device.getKernel(mtp_mod, "hix2_qwen4_mtp_q4_lm_argmax_part"),
         .mtp_embed_gemma_norm = try device.getKernel(mtp_mod, "hix2_qwen4_mtp_embed_gemma_norm_f16"),
         .mtp_dense_gate_up_swiglu_w8a16 = try device.getKernel(mtp_mod, "hix2_qwen4_mtp_dense_gate_up_swiglu_w8a16"),
+        .mtp_draft_mega = try device.getKernel(mtp_mega_mod, "hix2_qwen4_mtp_draft_mega"),
+        .mtp_draft_mega_tp = try device.getKernel(mtp_mega_mod, "hix2_qwen4_mtp_draft_mega_tp"),
         .dflash2 = .{
             .hc_mean = try device.getKernel(df2_mod, "hix2_dflash2_hc_mean_f16"),
             .embed_rmsnorm = try device.getKernel(df2_mod, "hix2_dflash2_embed_rmsnorm_f16"),

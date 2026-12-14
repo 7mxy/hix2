@@ -715,7 +715,177 @@ pub const Qwen4Weights = struct {
         return self.quantizeAndUploadMtpW8(sliced, n_exp * H, inter_local);
     }
 
+    fn quantizeQ4LmGroup(vals_f: *const [128]f32, dst_q4_grp: *[64]u8, dst_sc: *u16) void {
+        var g_amax: f32 = 0.0;
+        for (vals_f) |wf| {
+            const av = @abs(wf);
+            if (av > g_amax) g_amax = av;
+        }
+        const g_sc_h: f16 = @floatCast(if (g_amax > 0.0) g_amax / 7.0 else 0.0);
+        dst_sc.* = @bitCast(g_sc_h);
+        const g_sc_f: f32 = @floatCast(g_sc_h);
+        const inv_g: f32 = if (g_sc_f != 0.0) (1.0 / g_sc_f) else 0.0;
+        var sub: usize = 0;
+        while (sub < 128) : (sub += 8) {
+            const out_b = (sub >> 1);
+            for (0..4) |b| {
+                const q0: i32 = @intFromFloat(std.math.clamp(@round(vals_f[sub + b] * inv_g), -7.0, 7.0));
+                const q1: i32 = @intFromFloat(std.math.clamp(@round(vals_f[sub + 4 + b] * inv_g), -7.0, 7.0));
+                const p0: u8 = @intCast(q0 + 8);
+                const p1: u8 = @intCast(q1 + 8);
+                dst_q4_grp[out_b + b] = p0 | (p1 << 4);
+            }
+        }
+    }
+
+    fn buildQ4ShadowLmHeadV6(self: *Qwen4Weights) !?types.MtpQ4Weight {
+        const H: usize = @intCast(self.mc.hidden_size);
+        if (H == 0 or H > 4096 or (H & 127) != 0) return null;
+        const v = try self.readPackView("lm_head.hi2v6blob");
+        defer v.deinit(self.allocator);
+        const raw = v.bytes;
+        const hdr = hi2_v6.parseBlobHeader(raw) catch return null;
+        if (hdr.num_slices != 1 or hdr.rot_out != 1 or
+            (hdr.rot_in != 128 and hdr.rot_in != 0) or
+            hdr.col_seed != hi2_v6.SEED_COL or hdr.k_pad != H or
+            (hdr.r_slice % hi2_v6.TILE_H_V6) != 0 or (H % hi2_v6.TILE_W_V6) != 0)
+        {
+            return null;
+        }
+        const row_start: usize = @as(usize, self.sh.lm_block_lo) * hi2_v5.ROW_GROUP;
+        const v_loc: usize = self.sh.vocab_local;
+        if (v_loc == 0 or row_start + v_loc > hdr.r_slice) return null;
+
+        const is_soa = (hdr.flags & hi2_v6.BLOB_FLAG_SOA) != 0;
+        const has_cb3 = (hdr.flags & hi2_v6.BLOB_FLAG_HAS_CB3) != 0 and hdr.cb3_words_off != 0;
+        const has_blk_scale = (hdr.flags & hi2_v6.BLOB_FLAG_HAS_BLK_SCALE) != 0 and hdr.blk_k > 0 and hdr.blk_scale_off != 0;
+        if (is_soa and (hdr.uniform_cid < 0 or hdr.n_words == 0 or hdr.n_words > 64)) return null;
+
+        const src_codes: [*]const u32 = @ptrCast(@alignCast(raw.ptr + @as(usize, @intCast(hdr.codes_off))));
+        const src_rs: [*]const f32 = @ptrCast(@alignCast(raw.ptr + @as(usize, @intCast(hdr.row_scale_off))));
+        const src_bs: ?[*]const u16 = if (has_blk_scale)
+            @ptrCast(@alignCast(raw.ptr + @as(usize, @intCast(hdr.blk_scale_off))))
+        else
+            null;
+        const n_blk_k: usize = if (has_blk_scale) H / hdr.blk_k else 0;
+        const tile_off: ?[*]const u32 = if (!is_soa)
+            @ptrCast(@alignCast(raw.ptr + @as(usize, @intCast(hdr.tile_off_off))))
+        else
+            null;
+        const tile_cid: ?[*]const u8 = if (!is_soa)
+            raw.ptr + @as(usize, @intCast(hdr.tile_cid_off))
+        else
+            null;
+
+        var cb3_a: ?[8]i8 = null;
+        var cb3_b: ?[8]i8 = null;
+        if (has_cb3) {
+            const cb_ptr: [*]const i8 = @ptrCast(raw.ptr + @as(usize, @intCast(hdr.cb3_words_off)));
+            cb3_a = cb_ptr[0..8].*;
+            cb3_b = cb_ptr[8..16].*;
+        }
+
+        const n_groups: usize = H >> 7;
+        const n_kt: usize = H / hi2_v6.TILE_W_V6;
+        const nw: usize = hdr.n_words;
+        const is_plain8_soa = is_soa and (hdr.uniform_cid == hi2_v6.PLAIN8_CODE_ID);
+
+        const w_q4 = try self.allocator.alloc(u8, v_loc * (H >> 1));
+        defer self.allocator.free(w_q4);
+        const w_scale = try self.allocator.alloc(u16, v_loc * n_groups);
+        defer self.allocator.free(w_scale);
+
+        const rt0: usize = row_start / hi2_v6.TILE_H_V6;
+        const rt1: usize = (row_start + v_loc + hi2_v6.TILE_H_V6 - 1) / hi2_v6.TILE_H_V6;
+        var tile_words: [64]u32 = undefined;
+        var tile_i8: [hi2_v6.TILE_ELEMS_V6]i8 = undefined;
+        var tile_group_i8: [hi2_v6.TILE_H_V6][128]i8 = undefined;
+        var vals_f: [128]f32 = undefined;
+
+        for (rt0..rt1) |rt| {
+            const rt_code_base = rt * n_kt * nw;
+            for (0..n_groups) |grp| {
+                const kt_base = grp * 8;
+                for (0..8) |tk| {
+                    const kt = kt_base + tk;
+                    if (is_plain8_soa) {
+                        for (0..64) |t| {
+                            const w = src_codes[rt_code_base + t * n_kt + kt];
+                            const tr = t >> 2;
+                            const tc0 = tk * 16 + (t & 3) * 4;
+                            inline for (0..4) |b| {
+                                const v_raw: i8 = @bitCast(@as(u8, @truncate(w >> (b * 8))));
+                                tile_group_i8[tr][tc0 + b] = if (v_raw == -128) -127 else v_raw;
+                            }
+                        }
+                    } else {
+                        if (is_soa) {
+                            for (0..nw) |wi| {
+                                tile_words[wi] = src_codes[rt_code_base + wi * n_kt + kt];
+                            }
+                            try hi2_v6.decodeTileV6(
+                                @intCast(hdr.uniform_cid),
+                                tile_words[0..nw],
+                                cb3_a,
+                                cb3_b,
+                                false,
+                                &tile_i8,
+                            );
+                        } else {
+                            const tid = rt * n_kt + kt;
+                            const w0 = tile_off.?[tid];
+                            const w1 = tile_off.?[tid + 1];
+                            try hi2_v6.decodeTileV6(
+                                tile_cid.?[tid],
+                                src_codes[w0..w1],
+                                cb3_a,
+                                cb3_b,
+                                false,
+                                &tile_i8,
+                            );
+                        }
+                        for (0..hi2_v6.TILE_H_V6) |tr| {
+                            @memcpy(tile_group_i8[tr][tk * 16 ..][0..16], tile_i8[tr * 16 ..][0..16]);
+                        }
+                    }
+                }
+
+                for (0..hi2_v6.TILE_H_V6) |tr| {
+                    const r_abs = rt * hi2_v6.TILE_H_V6 + tr;
+                    if (r_abs < row_start or r_abs >= row_start + v_loc) continue;
+                    const r_i = r_abs - row_start;
+                    const rs = src_rs[r_abs];
+                    const dst_q4_row = w_q4[r_i * (H >> 1) ..][0..(H >> 1)];
+                    const dst_sc_row = w_scale[r_i * n_groups ..][0..n_groups];
+                    if (src_bs) |bs| {
+                        const bs_row = bs + r_abs * n_blk_k;
+                        const blk_k: usize = hdr.blk_k;
+                        for (0..128) |j| {
+                            const bs_f: f32 = @floatCast(@as(f16, @bitCast(bs_row[(grp * 128 + j) / blk_k])));
+                            vals_f[j] = @as(f32, @floatFromInt(tile_group_i8[tr][j])) * rs * bs_f;
+                        }
+                    } else {
+                        for (0..128) |j| {
+                            vals_f[j] = @as(f32, @floatFromInt(tile_group_i8[tr][j])) * rs;
+                        }
+                    }
+                    quantizeQ4LmGroup(&vals_f, dst_q4_row[grp * 64 ..][0..64], &dst_sc_row[grp]);
+                }
+            }
+        }
+
+        return .{
+            .w_q4 = try self.weights_arena.allocUpload(self.device, w_q4, 256),
+            .w_scale = try self.weights_arena.allocUpload(self.device, std.mem.sliceAsBytes(w_scale), 256),
+            .vocab_local = @intCast(v_loc),
+            .hidden_size = @intCast(H),
+            .col_off = hdr.col_off,
+            .rot_in = hdr.rot_in,
+        };
+    }
+
     fn buildQ4ShadowLmHead(self: *Qwen4Weights) !?types.MtpQ4Weight {
+        if (self.mc.quant_format.isHi2V6()) return try self.buildQ4ShadowLmHeadV6();
         if (self.mc.quant_format != .hi2_v5_0) return null;
         const H: usize = @intCast(self.mc.hidden_size);
         if (H == 0 or H > 4096 or (H & 127) != 0) return null;
@@ -780,7 +950,6 @@ pub const Qwen4Weights = struct {
             for (0..n_groups) |grp| {
                 const c0 = grp * 128;
                 var vals_f: [128]f32 = undefined;
-                var g_amax: f32 = 0.0;
                 for (0..128) |j| {
                     const code = row_codes[c0 + j];
                     const w_i8: i8 = switch (nb) {
@@ -790,27 +959,9 @@ pub const Qwen4Weights = struct {
                         8 => @bitCast(code),
                         else => return error.UnsupportedNbits,
                     };
-                    const wf = @as(f32, @floatFromInt(w_i8)) * rs;
-                    vals_f[j] = wf;
-                    const av = @abs(wf);
-                    if (av > g_amax) g_amax = av;
+                    vals_f[j] = @as(f32, @floatFromInt(w_i8)) * rs;
                 }
-                const g_sc_h: f16 = @floatCast(if (g_amax > 0.0) g_amax / 7.0 else 0.0);
-                dst_sc_row[grp] = @bitCast(g_sc_h);
-                const g_sc_f: f32 = @floatCast(g_sc_h);
-                const inv_g: f32 = if (g_sc_f != 0.0) (1.0 / g_sc_f) else 0.0;
-                const grp_q4 = dst_q4_row[grp * 64 ..][0..64];
-                var sub: usize = 0;
-                while (sub < 128) : (sub += 8) {
-                    const out_b = (sub >> 1);
-                    for (0..4) |b| {
-                        const q0: i32 = @intFromFloat(std.math.clamp(@round(vals_f[sub + b] * inv_g), -7.0, 7.0));
-                        const q1: i32 = @intFromFloat(std.math.clamp(@round(vals_f[sub + 4 + b] * inv_g), -7.0, 7.0));
-                        const p0: u8 = @intCast(q0 + 8);
-                        const p1: u8 = @intCast(q1 + 8);
-                        grp_q4[out_b + b] = p0 | (p1 << 4);
-                    }
-                }
+                quantizeQ4LmGroup(&vals_f, dst_q4_row[grp * 64 ..][0..64], &dst_sc_row[grp]);
             }
         }
         return .{

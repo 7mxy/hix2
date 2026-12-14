@@ -51,6 +51,7 @@ pub const TargetSpec = struct {
     l3_infinity_cache_mb: u32,
     cache_line_bytes: u32,
     has_dot4_i8: bool,
+    has_dot8_i4: bool,
     has_dot2_f16: bool,
     has_wmma_f16: bool,
     has_wmma_bf16: bool,
@@ -103,6 +104,7 @@ pub const ALL_TARGETS = [_]TargetSpec{
         .l3_infinity_cache_mb = 128,
         .cache_line_bytes = 128,
         .has_dot4_i8 = true,
+        .has_dot8_i4 = true,
         .has_dot2_f16 = true,
         .has_wmma_f16 = false,
         .has_wmma_bf16 = false,
@@ -127,6 +129,7 @@ pub const ALL_TARGETS = [_]TargetSpec{
         .l3_infinity_cache_mb = 96,
         .cache_line_bytes = 128,
         .has_dot4_i8 = true,
+        .has_dot8_i4 = true,
         .has_dot2_f16 = true,
         .has_wmma_f16 = false,
         .has_wmma_bf16 = false,
@@ -151,6 +154,7 @@ pub const ALL_TARGETS = [_]TargetSpec{
         .l3_infinity_cache_mb = 96,
         .cache_line_bytes = 128,
         .has_dot4_i8 = true,
+        .has_dot8_i4 = false,
         .has_dot2_f16 = true,
         .has_wmma_f16 = true,
         .has_wmma_bf16 = true,
@@ -175,6 +179,7 @@ pub const ALL_TARGETS = [_]TargetSpec{
         .l3_infinity_cache_mb = 64,
         .cache_line_bytes = 128,
         .has_dot4_i8 = true,
+        .has_dot8_i4 = false,
         .has_dot2_f16 = true,
         .has_wmma_f16 = true,
         .has_wmma_bf16 = true,
@@ -199,6 +204,7 @@ pub const ALL_TARGETS = [_]TargetSpec{
         .l3_infinity_cache_mb = 0,
         .cache_line_bytes = 128,
         .has_dot4_i8 = true,
+        .has_dot8_i4 = false,
         .has_dot2_f16 = true,
         .has_wmma_f16 = true,
         .has_wmma_bf16 = true,
@@ -223,6 +229,7 @@ pub const ALL_TARGETS = [_]TargetSpec{
         .l3_infinity_cache_mb = 32,
         .cache_line_bytes = 128,
         .has_dot4_i8 = true,
+        .has_dot8_i4 = false,
         .has_dot2_f16 = true,
         .has_wmma_f16 = true,
         .has_wmma_bf16 = true,
@@ -247,6 +254,7 @@ pub const ALL_TARGETS = [_]TargetSpec{
         .l3_infinity_cache_mb = 32,
         .cache_line_bytes = 128,
         .has_dot4_i8 = true,
+        .has_dot8_i4 = false,
         .has_dot2_f16 = true,
         .has_wmma_f16 = true,
         .has_wmma_bf16 = true,
@@ -271,6 +279,7 @@ pub const ALL_TARGETS = [_]TargetSpec{
         .l3_infinity_cache_mb = 64,
         .cache_line_bytes = 128,
         .has_dot4_i8 = true,
+        .has_dot8_i4 = false,
         .has_dot2_f16 = true,
         .has_wmma_f16 = true,
         .has_wmma_bf16 = true,
@@ -281,7 +290,7 @@ pub const ALL_TARGETS = [_]TargetSpec{
 };
 
 pub fn specFor(id: ArchId) TargetSpec {
-    return ALL_TARGETS[@intFromEnum(id)];
+    return ALL_TARGETS[@backingInt(id)];
 }
 
 pub fn peakSpecFor(id: ArchId) ArchPeakSpec {

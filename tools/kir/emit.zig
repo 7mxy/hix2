@@ -56,6 +56,7 @@ pub fn emitArchSpecH(allocator: std.mem.Allocator) ![]u8 {
         \\    int l3_infinity_cache_mb;
         \\    int cache_line_bytes;
         \\    bool has_dot4_i8;
+        \\    bool has_dot8_i4;
         \\    bool has_dot2_f16;
         \\    bool has_wmma_f16;
         \\    bool has_wmma_bf16;
@@ -73,7 +74,7 @@ pub fn emitArchSpecH(allocator: std.mem.Allocator) ![]u8 {
         try appendFmt(
             &buf,
             allocator,
-            "inline constexpr ArchSpec kArch_{s} = {{{d}, {d}, {d}, {d}, {d}, {d}, {d}, {d}, {d}, {d}, {d}, {d}, {s}, {s}, {s}, {s}, {s}, {s}, {d}, {d}, {d}}};\n",
+            "inline constexpr ArchSpec kArch_{s} = {{{d}, {d}, {d}, {d}, {d}, {d}, {d}, {d}, {d}, {d}, {d}, {d}, {s}, {s}, {s}, {s}, {s}, {s}, {s}, {d}, {d}, {d}}};\n",
             .{
                 t.name(),
                 t.wave_size,
@@ -89,6 +90,7 @@ pub fn emitArchSpecH(allocator: std.mem.Allocator) ![]u8 {
                 t.l3_infinity_cache_mb,
                 t.cache_line_bytes,
                 boolStr(t.has_dot4_i8),
+                boolStr(t.has_dot8_i4),
                 boolStr(t.has_dot2_f16),
                 boolStr(t.has_wmma_f16),
                 boolStr(t.has_wmma_bf16),
@@ -165,6 +167,7 @@ pub fn emitArchSpecZig(allocator: std.mem.Allocator) ![]u8 {
         \\    l3_infinity_cache_mb: u32,
         \\    cache_line_bytes: u32,
         \\    has_dot4_i8: bool,
+        \\    has_dot8_i4: bool,
         \\    has_dot2_f16: bool,
         \\    has_wmma_f16: bool,
         \\    has_wmma_bf16: bool,
@@ -186,7 +189,7 @@ pub fn emitArchSpecZig(allocator: std.mem.Allocator) ![]u8 {
         try appendFmt(
             &buf,
             allocator,
-            "        .{s} => .{{ .id = .{s}, .family = .{s}, .default_cus = {d}, .wave_size = {d}, .simds_per_cu = {d}, .vgprs_per_simd = {d}, .vgpr_granule = {d}, .max_waves_per_simd = {d}, .lds_per_cu_bytes = {d}, .lds_banks = {d}, .l0_kb = {d}, .l1_kb = {d}, .l2_mb = {d}, .l3_infinity_cache_mb = {d}, .cache_line_bytes = {d}, .has_dot4_i8 = {s}, .has_dot2_f16 = {s}, .has_wmma_f16 = {s}, .has_wmma_bf16 = {s}, .has_wmma_i8 = {s}, .has_wmma_i4 = {s}, .wmma_mnk = .{{ .m = {d}, .n = {d}, .k = {d} }} }},\n",
+            "        .{s} => .{{ .id = .{s}, .family = .{s}, .default_cus = {d}, .wave_size = {d}, .simds_per_cu = {d}, .vgprs_per_simd = {d}, .vgpr_granule = {d}, .max_waves_per_simd = {d}, .lds_per_cu_bytes = {d}, .lds_banks = {d}, .l0_kb = {d}, .l1_kb = {d}, .l2_mb = {d}, .l3_infinity_cache_mb = {d}, .cache_line_bytes = {d}, .has_dot4_i8 = {s}, .has_dot8_i4 = {s}, .has_dot2_f16 = {s}, .has_wmma_f16 = {s}, .has_wmma_bf16 = {s}, .has_wmma_i8 = {s}, .has_wmma_i4 = {s}, .wmma_mnk = .{{ .m = {d}, .n = {d}, .k = {d} }} }},\n",
             .{
                 t.name(),
                 t.name(),
@@ -205,6 +208,7 @@ pub fn emitArchSpecZig(allocator: std.mem.Allocator) ![]u8 {
                 t.l3_infinity_cache_mb,
                 t.cache_line_bytes,
                 boolStr(t.has_dot4_i8),
+                boolStr(t.has_dot8_i4),
                 boolStr(t.has_dot2_f16),
                 boolStr(t.has_wmma_f16),
                 boolStr(t.has_wmma_bf16),

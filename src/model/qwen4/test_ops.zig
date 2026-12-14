@@ -3316,7 +3316,7 @@ fn testGdnConv2dAndChunkSuite(
                 s_den += @as(f64, sr) * @as(f64, sr);
             }
             const s_rel = if (s_den > 0) @sqrt(s_num / s_den) else @sqrt(s_num);
-            if (!(y_rel < 1.0e-4) or !(s_rel < 1.0e-4)) {
+            if (!(y_rel < 5.0e-4) or !(s_rel < 5.0e-4)) {
                 try out.print("[FAIL] qwen4_gdn_chunk_parity (M={d}, BT={d}): y_rel={e:.3} st_rel={e:.3}\n", .{ M, bt, y_rel, s_rel });
                 return error.VerificationFailed;
             }

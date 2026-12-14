@@ -1250,27 +1250,53 @@ struct QsaPrefillParams {
     float attn_scale;
 };
 
+template <bool HasKvRes = false>
 __device__ __forceinline__ uint32_t hix2_qsa_resolve_rec_idx(
     const QsaPrefillParams& pm,
-    uint32_t kp) {
+    uint32_t kp,
+    uint64_t kv_res_va_in = 0ull) {
     const uint32_t block_size = pm.block_size;
     G_CPTR(uint32_t) blk_tbl = reinterpret_cast<G_CPTR(uint32_t)>(pm.block_table_va);
     const uint64_t pool_recs = static_cast<uint64_t>(pm.num_kv_heads) * block_size;
-    if (__builtin_expect(block_size == 16u, 1)) {
-        const uint32_t pb = blk_tbl[kp >> 4];
+    if constexpr (!HasKvRes) {
+        if (__builtin_expect(block_size == 16u, 1)) {
+            const uint32_t pb = blk_tbl[kp >> 4];
+            return static_cast<uint32_t>(
+                static_cast<uint64_t>(pb) * 2u * pool_recs +
+                static_cast<uint64_t>(pm.kh) * 16u + (kp & 15u));
+        }
+        const uint32_t pb = blk_tbl[kp / block_size];
+        const uint32_t ps = kp % block_size;
         return static_cast<uint32_t>(
             static_cast<uint64_t>(pb) * 2u * pool_recs +
-            static_cast<uint64_t>(pm.kh) * 16u + (kp & 15u));
+            static_cast<uint64_t>(pm.kh) * block_size + ps);
+    } else {
+        uint32_t pb;
+        uint32_t ps;
+        if (__builtin_expect(block_size == 16u, 1)) {
+            pb = blk_tbl[kp >> 4];
+            ps = kp & 15u;
+        } else {
+            pb = blk_tbl[kp / block_size];
+            ps = kp % block_size;
+        }
+        const uint32_t rlo = static_cast<uint32_t>(
+            __builtin_amdgcn_readfirstlane(static_cast<uint32_t>(kv_res_va_in)));
+        const uint32_t rhi = static_cast<uint32_t>(
+            __builtin_amdgcn_readfirstlane(static_cast<uint32_t>(kv_res_va_in >> 32)));
+        const uint64_t kv_res_va = (static_cast<uint64_t>(rhi) << 32) | static_cast<uint64_t>(rlo);
+        if (__builtin_expect(kv_res_va != 0ull, 0)) {
+            const int32_t m = reinterpret_cast<G_CPTR(int32_t)>(kv_res_va)[pb];
+            pb = (m >= 0) ? static_cast<uint32_t>(m) : 0u;
+        }
+        return static_cast<uint32_t>(
+            static_cast<uint64_t>(pb) * 2u * pool_recs +
+            static_cast<uint64_t>(pm.kh) * block_size + ps);
     }
-    const uint32_t pb = blk_tbl[kp / block_size];
-    const uint32_t ps = kp % block_size;
-    return static_cast<uint32_t>(
-        static_cast<uint64_t>(pb) * 2u * pool_recs +
-        static_cast<uint64_t>(pm.kh) * block_size + ps);
 }
 
 // Generic sparse union tile iterator parameterized by kBR (4 or 16), kThreads, kWinBlks, kStepBlks.
-template <bool IsSplit, uint32_t kBR, uint32_t kBC, uint32_t kThreads, uint32_t kWinBlks, uint32_t kStepBlks, uint32_t kWaves, bool FastR4B16 = false, typename MaskT>
+template <bool IsSplit, uint32_t kBR, uint32_t kBC, uint32_t kThreads, uint32_t kWinBlks, uint32_t kStepBlks, uint32_t kWaves, bool FastR4B16 = false, bool HasKvRes = false, typename MaskT>
 __device__ __forceinline__ uint32_t hix2_qsa_next_sparse_tile(
     const QsaPrefillParams& pm,
     QsaPrefillSparseState& st_lds,
@@ -1281,7 +1307,8 @@ __device__ __forceinline__ uint32_t hix2_qsa_next_sparse_tile(
     uint32_t* s_wave_scan,
     uint32_t* s_tail_sel,
     uint32_t tid,
-    uint32_t chunk_br_cap = kBR) {
+    uint32_t chunk_br_cap = kBR,
+    uint64_t kv_res_va = 0ull) {
     QsaPrefillSparseState st = st_lds;
     uint64_t* wbm_ptr = &st_lds.win_bitmap;
     constexpr uint32_t kBlksPerThr = kStepBlks / kThreads;
@@ -1468,7 +1495,7 @@ __device__ __forceinline__ uint32_t hix2_qsa_next_sparse_tile(
                 const bool take = !IsSplit || ((st.tile_idx % num_splits) == sp);
                 if (take) {
                     if constexpr (FastR4B16) {
-                        if (R == 4u && pm.block_size == 16u && bc_blks == 8u && kBC == 32u) {
+                        if ((!HasKvRes || kv_res_va == 0ull) && R == 4u && pm.block_size == 16u && bc_blks == 8u && kBC == 32u) {
                             if (tid < 8u) {
                                 const uint32_t entry = s_comp_blk[st.sp_pos + tid];
                                 const uint32_t b_id = entry >> kBitsPerBlk;
@@ -1493,7 +1520,7 @@ __device__ __forceinline__ uint32_t hix2_qsa_next_sparse_tile(
                             const uint32_t ri = r_pow2 ? (tid & (R - 1u)) : (tid - bi * R);
                             const uint32_t entry = s_comp_blk[st.sp_pos + bi];
                             const uint32_t kp_base = r_pow2 ? ((entry >> kBitsPerBlk) << r_shift) : ((entry >> kBitsPerBlk) * R);
-                            s_kp[tid] = hix2_qsa_resolve_rec_idx(pm, kp_base + ri);
+                            s_kp[tid] = hix2_qsa_resolve_rec_idx<HasKvRes>(pm, kp_base + ri, kv_res_va);
                             s_km[tid] = static_cast<MaskT>(entry & kMaskVal);
                         }
                     } else if (tid < kBC) {
@@ -1501,7 +1528,7 @@ __device__ __forceinline__ uint32_t hix2_qsa_next_sparse_tile(
                         const uint32_t ri = r_pow2 ? (tid & (R - 1u)) : (tid - bi * R);
                         const uint32_t entry = s_comp_blk[st.sp_pos + bi];
                         const uint32_t kp_base = r_pow2 ? ((entry >> kBitsPerBlk) << r_shift) : ((entry >> kBitsPerBlk) * R);
-                        s_kp[tid] = hix2_qsa_resolve_rec_idx(pm, kp_base + ri);
+                        s_kp[tid] = hix2_qsa_resolve_rec_idx<HasKvRes>(pm, kp_base + ri, kv_res_va);
                         s_km[tid] = static_cast<MaskT>(entry & kMaskVal);
                     }
                 }
@@ -1575,7 +1602,7 @@ __device__ __forceinline__ uint32_t hix2_qsa_next_sparse_tile(
                 ++st.tile_idx;
                 if (take) {
                     if (tid < k_cnt) {
-                        s_kp[tid] = hix2_qsa_resolve_rec_idx(pm, my_kp);
+                        s_kp[tid] = hix2_qsa_resolve_rec_idx<HasKvRes>(pm, my_kp, kv_res_va);
                         s_km[tid] = my_km;
                     }
                     out_cnt = k_cnt;
@@ -1665,6 +1692,7 @@ struct alignas(16) QsaPrefillBr4Lds {
     uint32_t s_tail_sel_u32;
     QsaPrefillParams params;
     QsaPrefillSparseState sp_st;
+    uint64_t kv_res_va;
 };
 
 template <bool IsSplit, bool IsFp16>
@@ -1828,7 +1856,7 @@ __device__ __forceinline__ void hix2_qsa_prefill_br4_core(
                 tile_n = (rem < kBC) ? rem : kBC;
                 if (tid < tile_n) {
                     const uint32_t kp = n0 + tid;
-                    s_kp[tid] = hix2_qsa_resolve_rec_idx(pm, kp);
+                    s_kp[tid] = hix2_qsa_resolve_rec_idx<true>(pm, kp, s_lds.kv_res_va);
                     uint8_t m_kp = 0u;
                     if (n0 + kBC - 1u <= p_first && n0 + kBC <= pm.seq_len_total) {
                         m_kp = full_mask;
@@ -1850,9 +1878,11 @@ __device__ __forceinline__ void hix2_qsa_prefill_br4_core(
                 QsaPrefillBr4Lds::kThreads,
                 QsaPrefillBr4Lds::kWinBlks,
                 QsaPrefillBr4Lds::kStepBlks,
-                QsaPrefillBr4Lds::kWaves>(
+                QsaPrefillBr4Lds::kWaves,
+                false,
+                true>(
                 pm, s_lds.sp_st, s_lds.s_blk_mask_u32, s_lds.s_comp_blk, s_kp, s_km, s_lds.s_wave_scan,
-                &s_lds.s_tail_sel_u32, tid);
+                &s_lds.s_tail_sel_u32, tid, QsaPrefillBr4Lds::kBR, s_lds.kv_res_va);
         }
         if (tile_n == 0u) break;
         if (pm.use_sparse == 0u) hix2_lds_barrier();
@@ -2843,7 +2873,8 @@ __device__ __forceinline__ void hix2_qsa_prefill_br4_impl(
     uint64_t sel_counts_va,
     uint64_t out_va,
     uint64_t partial_ml_va,
-    uint64_t partial_acc_va) {
+    uint64_t partial_acc_va,
+    uint64_t kv_res_va = 0ull) {
     __shared__ QsaPrefillBr4Lds s_lds;
     if (static_cast<uint32_t>(threadIdx.x) == 0u) {
         const uint32_t p_first = pos_start + t0;
@@ -2859,6 +2890,7 @@ __device__ __forceinline__ void hix2_qsa_prefill_br4_impl(
             use_sparse, attn_scale,
         };
         s_lds.sp_st = { 0u, 0u, 0u, 0u, 0u, 0u, 0u, 0u, 0u, n_vis_first * R, 0ull };
+        s_lds.kv_res_va = kv_res_va;
     }
     hix2_lds_barrier();
 

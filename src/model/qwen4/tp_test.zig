@@ -596,6 +596,37 @@ pub fn runTestQwen4Tp(
             "[PASS] qwen4_tp flash_next (H=2560 R_hc=320 v6.1 tp=4 eager==decode_mega==verify_mega_m6 {d}/{d}, mega_steps={d}, vm_steps={d}, spec_steps={d})\n",
             .{ fn_gen, fn_gen, fn_mega_steps, fn_vm_steps, fn_spec_steps },
         );
+
+        // 4e. TP=4 Flash-Next + QSA RAM Offloading (kv_resident_tokens=32, MTP K=5 verify_megakernel)
+        var eng_fn_stream = try Qwen4Engine.initFromPackTp(allocator, io, device, q, sig, hsaco_dir, mem_kind, fn_pack_path, .{
+            .max_seq_len = 64,
+            .max_chunk = 16,
+            .max_active_seqs = 2,
+            .ple_storage = .ram,
+            .kv_resident_tokens = 32,
+            .kv_host_tokens = 128,
+            .enable_graphs = true,
+            .enable_megakernel = !no_mega_env,
+            .speculator_mode = .mtp,
+            .mtp_model_path = fn_mtp_path,
+        }, w_u32, topo, gpu_ids, null);
+        defer eng_fn_stream.deinit();
+        if (eng_fn_stream.qsa_kvstream == null or eng_fn_stream.mtp == null) return error.VerificationFailed;
+        for (eng_fn_stream.mtp.?.slots) |*ms| {
+            ms.sched.max_draft = 5;
+            ms.sched.probe_k = 5;
+            ms.sched.ema_accept = 1.0;
+        }
+        const fn_stream_toks = try collectTpPromptTokens(allocator, eng_fn_stream, &fn_prompt, fn_gen);
+        defer allocator.free(fn_stream_toks);
+        eng_fn_stream.syncQsaStreamStatsAndCheckOverflow();
+        if (!std.mem.eql(u32, fn_eager_toks, fn_stream_toks) or eng_fn_stream.qsa_kvstream.?.stats.overflow_events != 0) {
+            try out.print("[FAIL] qwen4_tp flash_next_kvstream parity (tp=4): ov={d}\n  eager={any}\n  stream={any}\n", .{
+                eng_fn_stream.qsa_kvstream.?.stats.overflow_events, fn_eager_toks, fn_stream_toks,
+            });
+            return error.VerificationFailed;
+        }
+        try out.print("[PASS] qwen4_tp flash_next_kvstream (tp=4 exact={d}/{d}, ov=0)\n", .{ fn_gen, fn_gen });
     }
 }
 

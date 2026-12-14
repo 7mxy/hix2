@@ -39,7 +39,7 @@ comptime {
     if (@sizeOf(abi.Hix2Dflash2TopkArgs) != 64) @compileError("Hix2Dflash2TopkArgs size mismatch");
     if (@sizeOf(abi.Hix2Dflash2ScoreEdgesArgs) != 88) @compileError("Hix2Dflash2ScoreEdgesArgs size mismatch");
     if (@sizeOf(abi.Hix2Dflash2SelectorWalkArgs) != 48) @compileError("Hix2Dflash2SelectorWalkArgs size mismatch");
-    if (@sizeOf(abi.Hix2Qwen4QsaPrepArgs) != 128) @compileError("Hix2Qwen4QsaPrepArgs size mismatch");
+    if (@sizeOf(abi.Hix2Qwen4QsaPrepArgs) != 152) @compileError("Hix2Qwen4QsaPrepArgs size mismatch");
     if (@sizeOf(abi.Hix2Qwen4QsaIdxPrepArgs) != 96) @compileError("Hix2Qwen4QsaIdxPrepArgs size mismatch");
     if (@sizeOf(abi.Hix2Qwen4VitGemmArgs) != 64) @compileError("Hix2Qwen4VitGemmArgs size mismatch");
     if (@sizeOf(abi.Hix2Qwen4VitPosAddArgs) != 48) @compileError("Hix2Qwen4VitPosAddArgs size mismatch");
@@ -47,9 +47,14 @@ comptime {
     if (@sizeOf(abi.Hix2Qwen4VitAttnArgs) != 48) @compileError("Hix2Qwen4VitAttnArgs size mismatch");
     if (@sizeOf(abi.Hix2Qwen4EmbedInjectArgs) != 32) @compileError("Hix2Qwen4EmbedInjectArgs size mismatch");
     if (@sizeOf(abi.Hix2Qwen4QsaIdxTopkArgs) != 72) @compileError("Hix2Qwen4QsaIdxTopkArgs size mismatch");
-    if (@sizeOf(abi.Hix2Qwen4QsaAttnArgs) != 104) @compileError("Hix2Qwen4QsaAttnArgs size mismatch");
-    if (@sizeOf(abi.Hix2Qwen4QsaAttnSplitArgs) != 112) @compileError("Hix2Qwen4QsaAttnSplitArgs size mismatch");
+    if (@sizeOf(abi.Hix2Qwen4QsaAttnArgs) != 112) @compileError("Hix2Qwen4QsaAttnArgs size mismatch");
+    if (@sizeOf(abi.Hix2Qwen4QsaAttnSplitArgs) != 120) @compileError("Hix2Qwen4QsaAttnSplitArgs size mismatch");
     if (@sizeOf(abi.Hix2Qwen4QsaAttnReduceArgs) != 48) @compileError("Hix2Qwen4QsaAttnReduceArgs size mismatch");
+    if (@sizeOf(abi.Hix2Qwen4QsaKvResolveItem) != 40) @compileError("Hix2Qwen4QsaKvResolveItem size mismatch");
+    if (@sizeOf(abi.Hix2Qwen4QsaKvResolveArgs) != 80) @compileError("Hix2Qwen4QsaKvResolveArgs size mismatch");
+    if (@sizeOf(abi.Hix2Qwen4QsaKvCopyMissesArgs) != 56) @compileError("Hix2Qwen4QsaKvCopyMissesArgs size mismatch");
+    if (@sizeOf(abi.Hix2Qwen4QsaKvStageCopyArgs) != 32) @compileError("Hix2Qwen4QsaKvStageCopyArgs size mismatch");
+    if (@sizeOf(abi.Hix2Qwen4QsaKvResetRingArgs) != 40) @compileError("Hix2Qwen4QsaKvResetRingArgs size mismatch");
     if (@sizeOf(abi.Hix2Qwen4GdnRecurrenceBatchedArgs) != 144) @compileError("Hix2Qwen4GdnRecurrenceBatchedArgs size mismatch");
     if (@sizeOf(abi.Hix2Qwen4GdnRecNormGateFwhtArgs) != 200) @compileError("Hix2Qwen4GdnRecNormGateFwhtArgs size mismatch");
     if (@sizeOf(abi.Hix2Qwen4GdnConvSilu2dArgs) != 48) @compileError("Hix2Qwen4GdnConvSilu2dArgs size mismatch");
@@ -112,6 +117,8 @@ pub const Qwen4EngineConfig = struct {
     kv_offload_ram_mb: usize = 0,
     kv_offload_ram_slots: usize = 0,
     kv_offload_disk_path: ?[]const u8 = null,
+    kv_resident_tokens: u32 = 0,
+    kv_host_tokens: usize = 0,
     qsa_ws_vram_slots: u32 = 0,
     qsa_ws_indexer_budget_override: u32 = 0,
     decode_snapshot_interval: usize = 512,
@@ -194,6 +201,10 @@ pub const Qwen4Kernels = struct {
     qsa_attn_reduce: hal.KernelDesc,
     qsa_tail_warmup: hal.KernelDesc,
     qsa_miss_plan: hal.KernelDesc,
+    qsa_kv_resolve_meta: hal.KernelDesc,
+    qsa_kv_copy_misses: hal.KernelDesc,
+    qsa_kv_stage_copy: hal.KernelDesc,
+    qsa_kv_reset_ring: hal.KernelDesc,
     // MoE + Embed
     router_topk8: hal.KernelDesc,
     router_logits: hal.KernelDesc,
@@ -323,6 +334,7 @@ pub fn loadQwen4KernelsForDev(
     const gdn_mod = try device.loadHsacoFile(allocator, io, dev_idx, hsaco_dir, "qwen4_gdn.hsaco");
     const qsa_mod = try device.loadHsacoFile(allocator, io, dev_idx, hsaco_dir, "qwen4_qsa.hsaco");
     const qsa_ws_mod = try device.loadHsacoFile(allocator, io, dev_idx, hsaco_dir, "qwen4_qsa_ws.hsaco");
+    const qsa_kvstream_mod = try device.loadHsacoFile(allocator, io, dev_idx, hsaco_dir, "qwen4_qsa_kvstream.hsaco");
     const moe_mod = try device.loadHsacoFile(allocator, io, dev_idx, hsaco_dir, "qwen4_moe.hsaco");
     const common_mod = try device.loadHsacoFile(allocator, io, dev_idx, hsaco_dir, "common_ops.hsaco");
     const dgemm_mod = try device.loadHsacoFile(allocator, io, dev_idx, hsaco_dir, "dense_gemm.hsaco");
@@ -395,6 +407,10 @@ pub fn loadQwen4KernelsForDev(
         .qsa_attn_reduce = try device.getKernel(qsa_mod, "hix2_qwen4_qsa_attn_reduce_f16"),
         .qsa_tail_warmup = try device.getKernel(qsa_ws_mod, "hix2_qwen4_qsa_tail_union_warmup"),
         .qsa_miss_plan = try device.getKernel(qsa_ws_mod, "hix2_qwen4_qsa_miss_plan"),
+        .qsa_kv_resolve_meta = try device.getKernel(qsa_kvstream_mod, "hix2_qwen4_qsa_kv_resolve_meta"),
+        .qsa_kv_copy_misses = try device.getKernel(qsa_kvstream_mod, "hix2_qwen4_qsa_kv_copy_misses"),
+        .qsa_kv_stage_copy = try device.getKernel(qsa_kvstream_mod, "hix2_qwen4_qsa_kv_stage_copy"),
+        .qsa_kv_reset_ring = try device.getKernel(qsa_kvstream_mod, "hix2_qwen4_qsa_kv_reset_ring"),
         .router_topk8 = try device.getKernel(moe_mod, "hix2_qwen4_router_topk8_f32"),
         .router_logits = try device.getKernel(moe_mod, "hix2_qwen4_router_logits_f32"),
         .router_select = try device.getKernel(moe_mod, "hix2_qwen4_router_select_f32"),

@@ -8,6 +8,8 @@ const qwen4_cfg = @import("config.zig");
 const ngram = @import("ngram.zig");
 const types = @import("types.zig");
 const weights = @import("weights.zig");
+const KvPagerMod = @import("../../mem/kv_pager.zig");
+const qsa_kvstream_mod = @import("qsa_kvstream.zig");
 const qsa_ws = @import("qsa_ws.zig");
 const dense_gemm = @import("../dense_gemm.zig");
 const prefill_heuristics = @import("../prefill_heuristics.zig");
@@ -1347,6 +1349,109 @@ pub fn computeQsaNumSplits(
 /// Dispatches split-K or single-pass QSA attention for `m_tokens` starting at `pos_start`.
 /// When `use_split` and `reduce_inline` are true, immediately dispatches `qsa_attn_reduce`;
 /// otherwise returns `n_splits` (> 0) so batched callers can coalesce reductions across items.
+pub fn computeQsaStageMode(
+    qs: *const qsa_kvstream_mod.QsaKvStream,
+    pos_starts: []const u32,
+    tok_lens: []const u32,
+) bool {
+    if (pos_starts.len == 0) return false;
+    var max_m: u32 = 0;
+    var tot_blks: usize = 0;
+    const bs: usize = @max(@as(usize, qs.cfg.block_size), 1);
+    for (pos_starts, tok_lens) |ps, tl| {
+        if (tl > max_m) max_m = tl;
+        const end_pos: usize = @as(usize, ps) + @as(usize, tl);
+        tot_blks += (end_pos + bs - 1) / bs;
+    }
+    if (max_m <= 8) return false;
+    if (tot_blks + 32 <= qs.cfg.n_ring_slots) return false;
+    return tot_blks <= qs.cfg.stage_cap_blocks;
+}
+
+pub fn writeQsaLayerResolveItems(
+    qs: *qsa_kvstream_mod.QsaKvStream,
+    kp: *const KvPagerMod.KvPager,
+    layer_idx: usize,
+    scratch: *const types.Qwen4Scratch,
+    batch_tok_offs: []const u32,
+    eff_budget: u32,
+    max_sel: u32,
+    slot_idxs: []const usize,
+    pos_starts: []const u32,
+    tok_lens: []const u32,
+) void {
+    std.debug.assert(slot_idxs.len <= qs.cfg.max_items);
+    const max_blks_per_seq: u64 = kp.maxLogicalBlocksForLayer(layer_idx);
+    const bt_base = kp.block_table_slices[layer_idx].va;
+    var items_buf: [256]abi.Hix2Qwen4QsaKvResolveItem = undefined;
+    const n = slot_idxs.len;
+    std.debug.assert(n <= items_buf.len);
+    for (0..n) |bi| {
+        const toff: u64 = batch_tok_offs[bi];
+        const len_i: u32 = tok_lens[bi];
+        const pos_i: u32 = pos_starts[bi];
+        const use_sparse_i: u32 = if (pos_i + len_i > eff_budget) 1 else 0;
+        items_buf[bi] = .{
+            .block_table_va = bt_base + @as(u64, slot_idxs[bi]) * max_blks_per_seq * 4,
+            .sel_blocks_va = if (use_sparse_i != 0) scratch.qsa_sel_blocks.va + toff * @as(u64, max_sel) * 4 else 0,
+            .sel_counts_va = if (use_sparse_i != 0) scratch.qsa_sel_counts.va + toff * 4 else 0,
+            .pos_start = pos_i,
+            .m_tokens = len_i,
+            .use_sparse = use_sparse_i,
+            .pad = 0,
+        };
+    }
+    qs.writeLayerResolveItems(layer_idx, items_buf[0..n]);
+    asm volatile ("sfence" ::: .{ .memory = true });
+}
+
+pub fn submitQsaRingResolveAndCopy(
+    device: hal.DeviceHAL,
+    rk: Qwen4RankView,
+    qs: *const qsa_kvstream_mod.QsaKvStream,
+    layer_idx: usize,
+    n_items: u32,
+) !void {
+    if (n_items == 0) return;
+    const ra = abi.Hix2Qwen4QsaKvResolveArgs{
+        .items_va = qs.resolveItemsLayerVa(layer_idx),
+        .res_va = qs.resVa(layer_idx),
+        .slot_block_va = qs.slotBlockVa(layer_idx),
+        .slot_state_va = qs.slotStateVa(layer_idx),
+        .ctl_va = qs.ctlVa(layer_idx),
+        .miss_block_va = qs.missBlockVa(layer_idx),
+        .miss_slot_va = qs.missSlotVa(layer_idx),
+        .n_items = n_items,
+        .n_blocks = @intCast(qs.cfg.n_host_blocks),
+        .n_slots = @intCast(qs.cfg.n_ring_slots),
+        .compress_ratio = qs.cfg.compress_ratio,
+        .block_size = qs.cfg.block_size,
+        .max_sel_blocks = qs.cfg.max_sel_blocks,
+    };
+    try device.submitKernelEx(rk.q, rk.k.qsa_kv_resolve_meta, .{ 1, 1, 1 }, .{ 1024, 1, 1 }, 0, std.mem.asBytes(&ra), null, q_sys);
+    const cu_count = deviceCuCount(device, rk.dev_idx);
+    const ca = abi.Hix2Qwen4QsaKvCopyMissesArgs{
+        .ctl_va = qs.ctlVa(layer_idx),
+        .miss_block_va = qs.missBlockVa(layer_idx),
+        .miss_slot_va = qs.missSlotVa(layer_idx),
+        .host_mirror_va = qs.hostLayerVa(layer_idx),
+        .vram_ring_va = qs.ringLayerVa(layer_idx),
+        .block_bytes = @intCast(qs.cfg.block_bytes),
+        .n_blocks = @intCast(qs.cfg.n_host_blocks),
+        .n_slots = @intCast(qs.cfg.n_ring_slots),
+    };
+    try device.submitKernelEx(
+        rk.q,
+        rk.k.qsa_kv_copy_misses,
+        .{ cu_count, 1, 1 },
+        .{ 256, 1, 1 },
+        0,
+        std.mem.asBytes(&ca),
+        null,
+        .{ .barrier = true, .acquire = .system, .release = .agent },
+    );
+}
+
 pub fn submitQsaAttn(
     self: anytype,
     rk: Qwen4RankView,
@@ -1367,10 +1472,11 @@ pub fn submitQsaAttn(
     graph_cap: ?*aql_graph.AqlGraph,
     batch_item_idx: usize,
 ) !u32 {
-    return submitQsaAttnEx(
+    return submitQsaAttnExRes(
         self,
         rk,
         kv_pool_va,
+        0,
         block_table_va,
         sel_blocks_va,
         sel_counts_va,
@@ -1395,6 +1501,54 @@ pub fn submitQsaAttnEx(
     self: anytype,
     rk: Qwen4RankView,
     kv_pool_va: u64,
+    block_table_va: u64,
+    sel_blocks_va: u64,
+    sel_counts_va: u64,
+    tok_off: u64,
+    m_tokens: u32,
+    pos_start: u32,
+    seq_len_total: u32,
+    use_sparse_i: u32,
+    max_sel: u32,
+    span_i: u32,
+    use_split: bool,
+    reduce_inline: bool,
+    split_off: u32,
+    opts: hal.DispatchOpts,
+    graph_cap: ?*aql_graph.AqlGraph,
+    batch_item_idx: usize,
+    batch_n: u32,
+) !u32 {
+    return submitQsaAttnExRes(
+        self,
+        rk,
+        kv_pool_va,
+        0,
+        block_table_va,
+        sel_blocks_va,
+        sel_counts_va,
+        tok_off,
+        m_tokens,
+        pos_start,
+        seq_len_total,
+        use_sparse_i,
+        max_sel,
+        span_i,
+        use_split,
+        reduce_inline,
+        split_off,
+        opts,
+        graph_cap,
+        batch_item_idx,
+        batch_n,
+    );
+}
+
+pub fn submitQsaAttnExRes(
+    self: anytype,
+    rk: Qwen4RankView,
+    kv_pool_va: u64,
+    kv_res_va: u64,
     block_table_va: u64,
     sel_blocks_va: u64,
     sel_counts_va: u64,
@@ -1447,6 +1601,7 @@ pub fn submitQsaAttnEx(
             .attn_scale = attn_scale_qsa,
             .kv_mode = @backingInt(self.cfg.kv_mode),
             .pad = 0,
+            .kv_res_va = kv_res_va,
         };
         try self.device.submitKernelEx(rk.q, rk.k.qsa_attn_split, .{ m_tokens, h_kv, n_splits }, .{ 256, 1, 1 }, 0, std.mem.asBytes(&qsa_split), null, opts);
         if (graph_cap) |gc| {
@@ -1479,6 +1634,7 @@ pub fn submitQsaAttnEx(
         .use_sparse = use_sparse_i,
         .attn_scale = attn_scale_qsa,
         .kv_mode = @backingInt(self.cfg.kv_mode),
+        .kv_res_va = kv_res_va,
     };
     try self.device.submitKernelEx(rk.q, rk.k.qsa_attn, .{ m_tokens, h_kv, 1 }, .{ 256, 1, 1 }, 0, std.mem.asBytes(&qaa), null, opts);
     if (graph_cap) |gc| {
@@ -1506,6 +1662,46 @@ pub fn submitQsaAttnPrefill(
     prefill_threads: u32,
     opts: hal.DispatchOpts,
 ) !void {
+    return submitQsaAttnPrefillRes(
+        self,
+        rk,
+        kv_pool_va,
+        0,
+        block_table_va,
+        sel_blocks_va,
+        sel_counts_va,
+        tok_off,
+        m_tokens,
+        pos_start,
+        seq_len_total,
+        use_sparse_i,
+        max_sel,
+        n_splits,
+        split_off,
+        prefill_threads,
+        opts,
+    );
+}
+
+pub fn submitQsaAttnPrefillRes(
+    self: anytype,
+    rk: Qwen4RankView,
+    kv_pool_va: u64,
+    kv_res_va: u64,
+    block_table_va: u64,
+    sel_blocks_va: u64,
+    sel_counts_va: u64,
+    tok_off: u64,
+    m_tokens: u32,
+    pos_start: u32,
+    seq_len_total: u32,
+    use_sparse_i: u32,
+    max_sel: u32,
+    n_splits: u32,
+    split_off: u32,
+    prefill_threads: u32,
+    opts: hal.DispatchOpts,
+) !void {
     const mc = &rk.w.mc;
     const sh = rk.w.sh;
     const h_q: u32 = sh.h_q_local;
@@ -1513,7 +1709,7 @@ pub fn submitQsaAttnPrefill(
     const D: u32 = mc.head_dim;
     const i_comp: u32 = mc.indexer_compress_ratio;
     const attn_scale_qsa: f32 = @floatCast(1.0 / @sqrt(@as(f64, @floatFromInt(D))));
-    const use_bm16: bool = (m_tokens >= 12);
+    const use_bm16: bool = (m_tokens >= 12) and (kv_res_va == 0);
     const gqa: u32 = if (h_kv > 0) h_q / h_kv else 0;
     const is_rdna2_p1: bool = (self.device.gfxTarget(@intCast(rk.dev_idx)) < 110000 and gqa > 0 and gqa <= 8);
     const p1_chunk_br: u32 = if (gqa <= 4) 8 else 32 / gqa;
@@ -1546,6 +1742,7 @@ pub fn submitQsaAttnPrefill(
             .attn_scale = attn_scale_qsa,
             .kv_mode = @backingInt(self.cfg.kv_mode),
             .pad = 0,
+            .kv_res_va = kv_res_va,
         };
         const skern = if (use_bm16)
             (if (is_rdna2_p1) rk.k.qsa_attn_prefill_bm16_p1_split else rk.k.qsa_attn_prefill_bm16_split)
@@ -1575,6 +1772,7 @@ pub fn submitQsaAttnPrefill(
         .use_sparse = use_sparse_i,
         .attn_scale = attn_scale_qsa,
         .kv_mode = @backingInt(self.cfg.kv_mode),
+        .kv_res_va = kv_res_va,
     };
     const pkern = if (use_bm16)
         (if (is_rdna2_p1) rk.k.qsa_attn_prefill_bm16_p1 else rk.k.qsa_attn_prefill_bm16)
@@ -3065,6 +3263,7 @@ pub fn submitLayerQsa(
     r: usize,
     graph_cap: ?*types.Qwen4GraphEntry,
     verify_opt: ?VerifyBatchOpts,
+    qsa_stage_num_active: ?u32,
 ) !void {
     const mc = &self.w.mc;
     const sh = rk.w.sh;
@@ -3219,8 +3418,34 @@ pub fn submitLayerQsa(
         try qsa_ws.runQsaLayerWorkingSet(self, &self.qsa_ws.?, lw.*, qw.*, items);
     } else {
         const kp = &(rk.kv_pager.*.?);
-        const qsa_kv_va = kp.kv_pool_slices[lw.sub_idx].va;
+        const is_stream = (rk.qsa_kvstream.* != null);
+        const is_stage = is_stream and (qsa_stage_num_active != null);
+        const stage_n_active: u32 = qsa_stage_num_active orelse 0;
+        const qsa_kv_va: u64 = if (rk.qsa_kvstream.*) |*qs|
+            (if (is_stage) qs.stageVa() else qs.ringLayerVa(lw.sub_idx))
+        else
+            kp.kv_pool_slices[lw.sub_idx].va;
+        const qsa_kv_res_va: u64 = if (rk.qsa_kvstream.*) |*qs|
+            (if (is_stage) qs.stageMapVa() else qs.resVa(lw.sub_idx))
+        else
+            0;
+        const qsa_host_kv_va: u64 = if (rk.qsa_kvstream.*) |*qs| qs.hostLayerVa(lw.sub_idx) else 0;
+        const qsa_stream_blocks: u32 = if (rk.qsa_kvstream.*) |*qs| @intCast(qs.cfg.n_host_blocks) else 0;
+        const qsa_stream_slots: u32 = if (rk.qsa_kvstream.*) |*qs|
+            (if (is_stage) stage_n_active else @intCast(qs.cfg.n_ring_slots))
+        else
+            0;
         const max_blks_per_seq: u64 = kp.maxLogicalBlocksForLayer(lw.sub_idx);
+
+        if (is_stage) {
+            const qs = &(rk.qsa_kvstream.*.?);
+            try self.device.submitBarrierEx(
+                rk.q,
+                &.{ qs.stage_done_sigs[lw.sub_idx] },
+                null,
+                .{ .barrier = true, .acquire = .system, .release = .agent },
+            );
+        }
 
         for (items, 0..) |it, bi| {
             const toff: u64 = self.batch_tok_offs[bi];
@@ -3251,6 +3476,10 @@ pub fn submitLayerQsa(
                 .mrope_pos_va = if (it.sl.mrope_pos.len > 0) rk.scratch.mrope_pos.va else 0,
                 .mrope_len = @intCast(it.sl.mrope_pos.len / 3),
                 .rope_delta = it.sl.rope_delta,
+                .kv_host_pool_va = qsa_host_kv_va,
+                .kv_res_va = qsa_kv_res_va,
+                .kv_stream_blocks = qsa_stream_blocks,
+                .kv_stream_slots = qsa_stream_slots,
             };
             try self.device.submitKernelEx(rk.q, rk.k.qsa_prep, .{ len_i, h_q + h_kv, 1 }, .{ 128, 1, 1 }, 0, std.mem.asBytes(&qpa), null, if (bi == 0) q_pipe else q_par);
             if (graph_cap) |gc| try gc.graph.recordPatch(@intCast(bi), @offsetOf(abi.Hix2Qwen4QsaPrepArgs, "pos_start"), .pos_u32);
@@ -3334,6 +3563,32 @@ pub fn submitLayerQsa(
             }
         }
 
+        if (is_stream and !is_stage) {
+            const qs = &(rk.qsa_kvstream.*.?);
+            var s_idxs: [256]usize = undefined;
+            var s_pos: [256]u32 = undefined;
+            var s_len: [256]u32 = undefined;
+            std.debug.assert(items.len <= s_idxs.len);
+            for (items, 0..) |it, bi| {
+                s_idxs[bi] = it.sl.slot_idx;
+                s_pos[bi] = it.pos_start;
+                s_len[bi] = @intCast(it.tokens.len);
+            }
+            writeQsaLayerResolveItems(
+                qs,
+                kp,
+                lw.sub_idx,
+                rk.scratch,
+                self.batch_tok_offs[0..items.len],
+                eff_budget,
+                max_sel,
+                s_idxs[0..items.len],
+                s_pos[0..items.len],
+                s_len[0..items.len],
+            );
+            try submitQsaRingResolveAndCopy(self.device, rk, qs, lw.sub_idx, @intCast(items.len));
+        }
+
         var split_offs: [128]u32 = undefined;
         var split_cnts: [128]u32 = undefined;
         var split_tok_cursor: u32 = 0;
@@ -3347,6 +3602,8 @@ pub fn submitLayerQsa(
             const use_sparse_i: u32 = if (seq_len_total_i > eff_budget) 1 else 0;
             const qsa_bt_va = kp.block_table_slices[lw.sub_idx].va +
                 @as(u64, it.sl.slot_idx) * max_blks_per_seq * 4;
+            const attn_bt_va: u64 = if (is_stage) rk.qsa_kvstream.*.?.stageBtVa(lw.sub_idx, bi) else qsa_bt_va;
+            const attn_res_va: u64 = if (is_stage) 0 else qsa_kv_res_va;
             const span_i: u32 = if (use_sparse_i != 0) @min(seq_len_total_i, eff_budget) else seq_len_total_i;
 
             if (len_i > 8 and graph_cap == null and h_kv > 0 and (h_q % h_kv) == 0 and (h_q / h_kv) <= 8 and D == 256) {
@@ -3365,11 +3622,12 @@ pub fn submitLayerQsa(
                     target_waves,
                 );
                 if (n_splits <= 1) {
-                    try submitQsaAttnPrefill(
+                    try submitQsaAttnPrefillRes(
                         self,
                         rk,
                         qsa_kv_va,
-                        qsa_bt_va,
+                        attn_res_va,
+                        attn_bt_va,
                         if (use_sparse_i != 0) rk.scratch.qsa_sel_blocks.va + toff * @as(u64, max_sel) * 4 else 0,
                         if (use_sparse_i != 0) rk.scratch.qsa_sel_counts.va + toff * 4 else 0,
                         toff,
@@ -3406,11 +3664,12 @@ pub fn submitLayerQsa(
                         any_split = false;
                         first_attn = true;
                     }
-                    try submitQsaAttnPrefill(
+                    try submitQsaAttnPrefillRes(
                         self,
                         rk,
                         qsa_kv_va,
-                        qsa_bt_va,
+                        attn_res_va,
+                        attn_bt_va,
                         if (use_sparse_i != 0) rk.scratch.qsa_sel_blocks.va + toff * @as(u64, max_sel) * 4 else 0,
                         if (use_sparse_i != 0) rk.scratch.qsa_sel_counts.va + toff * 4 else 0,
                         toff,
@@ -3464,11 +3723,12 @@ pub fn submitLayerQsa(
                             @intCast(types.qsa_max_splits),
                             target_waves,
                         );
-                        try submitQsaAttnPrefill(
+                        try submitQsaAttnPrefillRes(
                             self,
                             rk,
                             qsa_kv_va,
-                            qsa_bt_va,
+                            attn_res_va,
+                            attn_bt_va,
                             if (use_sparse_i != 0) rk.scratch.qsa_sel_blocks.va + (toff + sub_off) * @as(u64, max_sel) * 4 else 0,
                             if (use_sparse_i != 0) rk.scratch.qsa_sel_counts.va + (toff + sub_off) * 4 else 0,
                             toff + sub_off,
@@ -3513,11 +3773,12 @@ pub fn submitLayerQsa(
                     4,
                     @intCast(types.qsa_max_splits),
                 ) > 1));
-            const n_splits = try submitQsaAttnEx(
+            const n_splits = try submitQsaAttnExRes(
                 self,
                 rk,
                 qsa_kv_va,
-                qsa_bt_va,
+                attn_res_va,
+                attn_bt_va,
                 if (use_sparse_i != 0) rk.scratch.qsa_sel_blocks.va + toff * @as(u64, max_sel) * 4 else 0,
                 if (use_sparse_i != 0) rk.scratch.qsa_sel_counts.va + toff * 4 else 0,
                 toff,
@@ -3559,6 +3820,25 @@ pub fn submitLayerQsa(
                     if (first_red) q_pipe else q_par,
                 );
                 first_red = false;
+            }
+        }
+        if (is_stage) {
+            const qs = &(rk.qsa_kvstream.*.?);
+            try self.device.submitBarrierEx(
+                rk.q,
+                &.{},
+                &qs.attn_done_sigs[lw.sub_idx],
+                .{ .barrier = true, .acquire = .agent, .release = .system },
+            );
+            if (lw.sub_idx + 1 < qs.cfg.num_qsa_layers) {
+                try qs.submitLayerStageCopy(
+                    self.device,
+                    rk.k.qsa_kv_stage_copy,
+                    lw.sub_idx + 1,
+                    stage_n_active,
+                    &.{ qs.attn_done_sigs[lw.sub_idx] },
+                    &qs.stage_done_sigs[lw.sub_idx + 1],
+                );
             }
         }
     }
@@ -4531,6 +4811,7 @@ pub fn forwardMegakernelStep(self: anytype, it: types.BatchSeqItem, out_tok: *u3
     }
 
     self.stopVerifyMegaWorker();
+    try self.ensureRingCleanBeforeMegakernel();
     if (self.mtp) |*mt| {
         try mt.syncSlotBankToLive(self, it.sl.slot_idx);
     }
@@ -4827,12 +5108,21 @@ fn forwardBatchImpl(
     var m_tot: u32 = 0;
     var n_sample: u32 = 0;
     var any_stochastic = false;
+    var pos_step_arr: [256]u32 = undefined;
+    var len_step_arr: [256]u32 = undefined;
+    var slot_step_arr: [256]usize = undefined;
+    var end_step_arr: [256]usize = undefined;
+    std.debug.assert(items.len <= pos_step_arr.len);
     for (items, 0..) |it, bi| {
         const len_i: u32 = @intCast(it.tokens.len);
         if (len_i == 0 or m_tot + len_i > self.cfg.max_chunk) return error.InvalidChunkSize;
         self.batch_tok_offs[bi] = m_tot;
         @memcpy(self.host_batch_toks[m_tot .. m_tot + len_i], it.tokens);
         m_tot += len_i;
+        pos_step_arr[bi] = it.pos_start;
+        len_step_arr[bi] = len_i;
+        slot_step_arr[bi] = it.sl.slot_idx;
+        end_step_arr[bi] = it.pos_start + len_i;
         if (verify_opt == null and it.do_sample) {
             self.batch_sample_idx[n_sample] = @intCast(bi);
             n_sample += 1;
@@ -4840,7 +5130,13 @@ fn forwardBatchImpl(
         }
     }
 
-    const can_use_graph = self.cfg.enable_graphs and self.w.expert_pager == null and self.qsa_ws == null and
+    const qsa_stage_active: bool = blk_stg: {
+        const rk0_st = self.rankAt(0);
+        const qs0 = if (rk0_st.qsa_kvstream.*) |*q| q else break :blk_stg false;
+        break :blk_stg computeQsaStageMode(qs0, pos_step_arr[0..items.len], len_step_arr[0..items.len]);
+    };
+
+    const can_use_graph = self.cfg.enable_graphs and self.w.expert_pager == null and self.qsa_ws == null and !qsa_stage_active and
         ((verify_opt == null and items.len > 0 and items.len <= types.GRAPH_MAX_BATCH and n_sample == items.len and
         blk: {
             for (items) |it| {
@@ -4876,6 +5172,21 @@ fn forwardBatchImpl(
     const ng_eos: u32 = self.w.mc.eos_token_id orelse qwen4_cfg.Qwen4Defaults.eos_token_id;
 
     var used_pinned_tok = true;
+    var rank_stage_n_active: [abi.HIX2_TP_MAX_WORLD]?u32 = @splat(null);
+    var need_stream_drain = qsa_stage_active;
+    if (!qsa_stage_active) {
+        for (0..w) |r| {
+            if (self.rankAt(r).qsa_kvstream.*) |*qs| {
+                if (qs.ring_dirty) {
+                    need_stream_drain = true;
+                    break;
+                }
+            }
+        }
+    }
+    if (need_stream_drain) {
+        try self.drainInflightPrefill();
+    }
     for (0..w) |r| {
         const rk = self.rankAt(r);
         if (rk.kv_pager.*) |*kp| {
@@ -4883,6 +5194,17 @@ fn forwardBatchImpl(
                 try kp.ensureRangeAllLayers(it.sl.slot_idx, it.pos_start, it.tokens.len);
             }
             try kp.syncTablesToDevice(self.device, rk.state_arena);
+        }
+        if (rk.qsa_kvstream.*) |*qs| {
+            if (qsa_stage_active) {
+                const kp_s = &(rk.kv_pager.*.?);
+                const n_act = try qs.buildAndUploadCompactedStage(kp_s, slot_step_arr[0..items.len], end_step_arr[0..items.len]);
+                qs.ring_dirty = true;
+                rank_stage_n_active[r] = n_act;
+                try qs.submitLayerStageCopy(self.device, rk.k.qsa_kv_stage_copy, 0, n_act, &.{}, &qs.stage_done_sigs[0]);
+            } else if (qs.ring_dirty) {
+                try qs.submitResetRingAllLayers(self.device, rk.q, rk.k.qsa_kv_reset_ring, q_pipe);
+            }
         }
         if (self.step_io_bufs[r]) |io_buf| {
             if (io_buf.host_ptr) |hp| {
@@ -5045,8 +5367,26 @@ fn forwardBatchImpl(
                 }
             }
             const cur_base_bank: u32 = if (verify_opt) |vo| vo.base_bank else 0;
+            const max_sel_replay: u32 = @max(@as(u32, 1), eff_budget / @max(@as(u32, 1), mc.indexer_compress_ratio));
             for (0..w) |r| {
                 const rk = self.rankAt(r);
+                if (rk.qsa_kvstream.*) |*qs| {
+                    const kp_r = &(rk.kv_pager.*.?);
+                    for (0..qs.cfg.num_qsa_layers) |ql| {
+                        writeQsaLayerResolveItems(
+                            qs,
+                            kp_r,
+                            ql,
+                            rk.scratch,
+                            self.batch_tok_offs[0..items.len],
+                            eff_budget,
+                            max_sel_replay,
+                            slot_step_arr[0..items.len],
+                            pos_step_arr[0..items.len],
+                            len_step_arr[0..items.len],
+                        );
+                    }
+                }
                 const ple_base: u64 = if (ple_async_active) self.ple_worker.ple_stage_vas[r][ple_buf_used] else 0;
                 tp_entries[r].graph.applyPatchesExWithLenAndBank(pos_arr[0..items.len], tok_len_arr[0..items.len], rand_arr[0..items.len], ple_base, ple_e_stride, cur_base_bank);
                 try replayGraphRank(self, r, rk.q, &tp_entries[r].graph, if (w > 1 and any_stochastic) null else rk.sig);
@@ -5227,7 +5567,7 @@ fn forwardBatchImpl(
                 }
                 switch (lw.attn) {
                     .gdn => |*gw| try submitLayerGdn(self, rk, lw, gw, items, m_tot, if (active_capture) tp_entries[r] else null, verify_opt),
-                    .qsa => |*qw| try submitLayerQsa(self, rk, lw, qw, items, m_tot, r, if (active_capture) tp_entries[r] else null, verify_opt),
+                    .qsa => |*qw| try submitLayerQsa(self, rk, lw, qw, items, m_tot, r, if (active_capture) tp_entries[r] else null, verify_opt, rank_stage_n_active[r]),
                 }
                 if (r == 0) {
                     const p_id: prof_mod.PhaseId = if (lw.attn == .gdn) .gdn else .qsa;

@@ -52,6 +52,8 @@ pub const CliConfig = struct {
     moe_prefill_act: ?continuous_batch.MoePrefillAct = null,
     gpu_mem_util: f64 = 0.90,
     ram_budget_mb: usize = 0,
+    kv_resident_tokens: u32 = 0,
+    kv_host_tokens: usize = 0,
     spill_dir: ?[]const u8 = null,
     speculator_mode: spec.SpeculatorMode = .auto,
     mtp_model_spec: ?[]const u8 = null,
@@ -214,6 +216,7 @@ fn isKnownOption(s: []const u8) bool {
         "--cpu-threads",            "--hsaco-dir",         "--host",
         "--port",                   "--served-model-name", "--max-seq-len",
         "--max-active-seqs",        "--kv-cache",          "--moe-act",
+        "--kv-resident",            "--kv-host-tokens",
         "--gpu-memory-utilization", "--ram-budget-mb",     "--spill-dir",
         "--speculator",             "--mtp-model",         "--dflash2-model",     "--prune-safetensors",
         "--iters",                  "--ref",               "--prefill-len",
@@ -428,6 +431,12 @@ fn parseServeOption(c: *CliConfig, arg: []const u8, arg_it: anytype, out: anytyp
         };
     } else if (std.mem.eql(u8, sp.flag, "--gpu-memory-utilization")) {
         c.gpu_mem_util = try parseFloatRange(try takeOptionValue(sp.flag, sp.eq_val, arg_it, out), 0.10, 0.98);
+    } else if (std.mem.eql(u8, sp.flag, "--kv-resident")) {
+        const raw_kr = try takeOptionValue(sp.flag, sp.eq_val, arg_it, out);
+        c.kv_resident_tokens = std.fmt.parseInt(u32, raw_kr, 10) catch return error.InvalidArgs;
+    } else if (std.mem.eql(u8, sp.flag, "--kv-host-tokens")) {
+        const raw_kh = try takeOptionValue(sp.flag, sp.eq_val, arg_it, out);
+        c.kv_host_tokens = std.fmt.parseInt(usize, raw_kh, 10) catch return error.InvalidArgs;
     } else if (std.mem.eql(u8, sp.flag, "--ram-budget-mb")) {
         const raw_ram = try takeOptionValue(sp.flag, sp.eq_val, arg_it, out);
         c.ram_budget_mb = std.fmt.parseInt(usize, raw_ram, 10) catch return error.InvalidArgs;
@@ -661,6 +670,8 @@ pub fn printUsage(cmd: Command, out: anytype) !void {
             \\  --moe-act <a8|a16>                MoE prefill activation precision for Inkling2 (default: a8)
             \\  --gpu-memory-utilization <f>      Fraction of GPU VRAM for auto-sizing (default: 0.90)
             \\  --ram-budget-mb <n>               Host RAM offload MiB (Inkling2/Qwen4; required >0 with --spill-dir for KV disk spill, default: 0)
+            \\  --kv-resident <tokens>            Qwen4 QSA VRAM KV ring tokens/layer (0=off, host-authoritative streaming when >0)
+            \\  --kv-host-tokens <tokens>         Qwen4 QSA host pinned KV mirror token capacity (0=auto, default: 0)
             \\  --spill-dir <dir>                 Disk spill directory (Inkling2/Qwen4; unsupported on lfm3_omni)
             \\  --speculator <auto|mtp|dflash2|dspark|none>
             \\                                    Speculative decoding mode (default: auto)
@@ -778,6 +789,8 @@ test "applyArgs parses subcommands, positional args, and rejects removed flags" 
             "--port",            "9000",
             "--kv-cache",        "auto",
             "--ram-budget-mb",   "4096",
+            "--kv-resident",     "16384",
+            "--kv-host-tokens",  "1048576",
             "--spill-dir",       "/tmp/hix2-spill",
             "--max-active-seqs", "16",
         };
@@ -790,6 +803,8 @@ test "applyArgs parses subcommands, positional args, and rejects removed flags" 
         try std.testing.expectEqual(@as(u16, 9000), c.serve_port);
         try std.testing.expect(c.kv_cache_mode_opt == null);
         try std.testing.expectEqual(@as(usize, 4096), c.ram_budget_mb);
+        try std.testing.expectEqual(@as(u32, 16384), c.kv_resident_tokens);
+        try std.testing.expectEqual(@as(usize, 1048576), c.kv_host_tokens);
         try std.testing.expectEqualStrings("/tmp/hix2-spill", c.spill_dir.?);
         try std.testing.expectEqual(@as(usize, 16), c.max_active_seqs);
         try std.testing.expect(c.shouldResolveModel());

@@ -157,8 +157,13 @@ __device__ __forceinline__ void hix2_qwen4_qsa_attend_pos_w32(
     G_CPTR(uint8_t) kv_pool_bytes,
     float& m_i_log2,
     float& l_i,
-    float (&acc)[8]) {
-    const uint32_t pb = blk_tbl[blk16 ? (kp >> 4) : (kp / block_size)];
+    float (&acc)[8],
+    uint64_t kv_res_va = 0ull) {
+    uint32_t pb = blk_tbl[blk16 ? (kp >> 4) : (kp / block_size)];
+    if (kv_res_va != 0ull) {
+        const int32_t m = reinterpret_cast<G_CPTR(int32_t)>(kv_res_va)[pb];
+        pb = (m >= 0) ? static_cast<uint32_t>(m) : 0u;
+    }
     const uint32_t ps = blk16 ? (kp & 15u) : (kp % block_size);
     const uint64_t rec_idx = static_cast<uint64_t>(pb) * 2u * pool_recs +
                              static_cast<uint64_t>(kh) * block_size + ps;
@@ -261,7 +266,8 @@ __device__ __forceinline__ void hix2_qwen4_qsa_attn_core_impl(
     uint64_t partial_ml_va,
     uint64_t partial_acc_va,
     QsaKvTileLds& s_kv,
-    uint8_t (&s_valid)[kQsaTileT]) {
+    uint8_t (&s_valid)[kQsaTileT],
+    uint64_t kv_res_va = 0ull) {
     const uint32_t tid = static_cast<uint32_t>(threadIdx.x);
     const uint32_t wave = hix2_readfirst_u32(tid >> 5);
     const int lane = static_cast<int>(tid & 31u);
@@ -339,7 +345,11 @@ __device__ __forceinline__ void hix2_qwen4_qsa_attn_core_impl(
                     }
                 }
                 if (tok_ok) {
-                    const uint32_t pb = blk_tbl[blk16 ? (kp >> 4) : (kp / block_size)];
+                    uint32_t pb = blk_tbl[blk16 ? (kp >> 4) : (kp / block_size)];
+                    if (kv_res_va != 0ull) {
+                        const int32_t m = reinterpret_cast<G_CPTR(int32_t)>(kv_res_va)[pb];
+                        pb = (m >= 0) ? static_cast<uint32_t>(m) : 0u;
+                    }
                     const uint32_t ps = blk16 ? (kp & 15u) : (kp % block_size);
                     const uint64_t rec_idx = static_cast<uint64_t>(pb) * 2u * pool_recs +
                                              static_cast<uint64_t>(kh) * block_size + ps;
@@ -447,7 +457,11 @@ __device__ __forceinline__ void hix2_qwen4_qsa_attn_core_impl(
                 }
                 if (lane == 0) s_valid[wave] = tok_ok ? 1u : 0u;
                 if (tok_ok) {
-                    const uint32_t pb = blk_tbl[blk16 ? (kp >> 4) : (kp / block_size)];
+                    uint32_t pb = blk_tbl[blk16 ? (kp >> 4) : (kp / block_size)];
+                    if (kv_res_va != 0ull) {
+                        const int32_t m = reinterpret_cast<G_CPTR(int32_t)>(kv_res_va)[pb];
+                        pb = (m >= 0) ? static_cast<uint32_t>(m) : 0u;
+                    }
                     const uint32_t ps = blk16 ? (kp & 15u) : (kp % block_size);
                     const uint64_t rec_idx = static_cast<uint64_t>(pb) * 2u * pool_recs +
                                              static_cast<uint64_t>(kh) * block_size + ps;
@@ -550,7 +564,8 @@ __device__ __forceinline__ void hix2_qwen4_qsa_attn_core(
     uint64_t sel_counts_va,
     uint64_t out_va,
     uint64_t partial_ml_va,
-    uint64_t partial_acc_va) {
+    uint64_t partial_acc_va,
+    uint64_t kv_res_va = 0ull) {
     __shared__ QsaKvTileLds s_kv;
     __shared__ uint8_t s_valid[kQsaTileT];
 
@@ -559,13 +574,13 @@ __device__ __forceinline__ void hix2_qwen4_qsa_attn_core(
             t, kh, sp, num_splits, pos_start, seq_len_total, num_q_heads, num_kv_heads,
             block_size, compress_ratio, max_sel_blocks, use_sparse, attn_scale,
             q_va, gate_va, kv_pool_va, block_table_va, sel_blocks_va, sel_counts_va,
-            out_va, partial_ml_va, partial_acc_va, s_kv, s_valid);
+            out_va, partial_ml_va, partial_acc_va, s_kv, s_valid, kv_res_va);
     } else {
         hix2_qwen4_qsa_attn_core_impl<IsSplit, false>(
             t, kh, sp, num_splits, pos_start, seq_len_total, num_q_heads, num_kv_heads,
             block_size, compress_ratio, max_sel_blocks, use_sparse, attn_scale,
             q_va, gate_va, kv_pool_va, block_table_va, sel_blocks_va, sel_counts_va,
-            out_va, partial_ml_va, partial_acc_va, s_kv, s_valid);
+            out_va, partial_ml_va, partial_acc_va, s_kv, s_valid, kv_res_va);
     }
 }
 
@@ -1271,6 +1286,7 @@ struct alignas(16) QsaPrefillLds {
         uint32_t max_sel_blocks;
         uint32_t use_sparse;
         float attn_scale;
+        uint64_t kv_res_va;
     } params;
     struct {
         uint32_t sp_phase;
@@ -1292,7 +1308,11 @@ __device__ __forceinline__ uint32_t hix2_qwen4_qsa_resolve_rec_idx(
     const uint32_t block_size = s_lds.params.block_size;
     const bool blk16 = (block_size == 16u);
     G_CPTR(uint32_t) blk_tbl = reinterpret_cast<G_CPTR(uint32_t)>(s_lds.params.block_table_va);
-    const uint32_t pb = blk_tbl[blk16 ? (kp >> 4) : (kp / block_size)];
+    uint32_t pb = blk_tbl[blk16 ? (kp >> 4) : (kp / block_size)];
+    if (s_lds.params.kv_res_va != 0ull) {
+        const int32_t m = reinterpret_cast<G_CPTR(int32_t)>(s_lds.params.kv_res_va)[pb];
+        pb = (m >= 0) ? static_cast<uint32_t>(m) : 0u;
+    }
     const uint32_t ps = blk16 ? (kp & 15u) : (kp % block_size);
     const uint64_t pool_recs = static_cast<uint64_t>(s_lds.params.num_kv_heads) * block_size;
     return static_cast<uint32_t>(
@@ -2560,7 +2580,8 @@ __device__ __forceinline__ void hix2_qwen4_qsa_attn_prefill_impl(
     uint64_t sel_counts_va,
     uint64_t out_va,
     uint64_t partial_ml_va,
-    uint64_t partial_acc_va) {
+    uint64_t partial_acc_va,
+    uint64_t kv_res_va = 0ull) {
     __shared__ QsaPrefillLds s_lds;
     if (static_cast<uint32_t>(threadIdx.x) == 0u) {
         const uint32_t ntok = (m_tokens - t0 < QsaPrefillLds::kBR) ? (m_tokens - t0) : QsaPrefillLds::kBR;
@@ -2575,7 +2596,7 @@ __device__ __forceinline__ void hix2_qwen4_qsa_attn_prefill_impl(
             out_va, partial_ml_va, partial_acc_va,
             t0, kh, sp, num_splits, m_tokens, pos_start, seq_len_total,
             num_q_heads, num_kv_heads, block_size, compress_ratio, max_sel_blocks,
-            use_sparse, attn_scale,
+            use_sparse, attn_scale, kv_res_va,
         };
         s_lds.sp_st = { 0u, 0u, 0u, 0u, 0u, 0u, 0u, 0u, 0u, n_vis_first * R };
     }

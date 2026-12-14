@@ -17,6 +17,7 @@ const pack_qwen4 = @import("pack.zig");
 const api = @import("../../server/openai_anthropic.zig");
 const ngram = @import("ngram.zig");
 const types = @import("types.zig");
+const qsa_kvstream_mod = @import("qsa_kvstream.zig");
 const vision_mod = @import("vision.zig");
 const cpu_pool = @import("../../cpu/pool.zig");
 
@@ -72,7 +73,7 @@ fn computeHcI8Overhead(mc: *const model_config.ModelConfig, sh: types.Qwen4Shard
     return 2 * @as(usize, @intCast(mc.num_hidden_layers)) * (up_i8_b + up_sc_b + down_i8_b + down_sc_b);
 }
 
-fn countLayerKinds(mc: *const model_config.ModelConfig) struct { ple: usize, gdn: usize, qsa: usize } {
+pub fn countLayerKinds(mc: *const model_config.ModelConfig) struct { ple: usize, gdn: usize, qsa: usize } {
     var ple: usize = 0;
     var gdn: usize = 0;
     var qsa: usize = 0;
@@ -2612,6 +2613,7 @@ pub const Qwen4PeerRank = struct {
     state_arena: arena_mod.VramArena,
     scratch_arena: arena_mod.VramArena,
     kv_pager: ?KvPagerMod.KvPager = null,
+    qsa_kvstream: ?qsa_kvstream_mod.QsaKvStream = null,
     radix: ?RadixMod.RadixTree = null,
     kv_q_copy: ?hal.QueueHandle = null,
     owns_kv_q_copy: bool = false,
@@ -2636,6 +2638,7 @@ pub const Qwen4RankView = struct {
     state_arena: *arena_mod.VramArena,
     scratch_arena: *arena_mod.VramArena,
     kv_pager: *?KvPagerMod.KvPager,
+    qsa_kvstream: *?qsa_kvstream_mod.QsaKvStream,
     radix: *?RadixMod.RadixTree,
     kv_offload: *?KvOffloadMod.KvOffloadStore,
     vram_snap: *?VramQwen4PrefixSnapshot,
@@ -2649,6 +2652,7 @@ pub const RankResources = struct {
     state_arena: arena_mod.VramArena,
     scratch_arena: arena_mod.VramArena,
     kv_pager: ?KvPagerMod.KvPager,
+    qsa_kvstream: ?qsa_kvstream_mod.QsaKvStream,
     radix: ?RadixMod.RadixTree,
     kv_q_copy: ?hal.QueueHandle,
     owns_kv_q_copy: bool,
@@ -2675,6 +2679,7 @@ pub const RankResources = struct {
         }
         allocator.free(self.slots);
         if (self.kv_offload) |*kvo| kvo.deinit();
+        if (self.qsa_kvstream) |*qs| qs.deinit();
         if (self.owns_kv_q_copy) {
             if (self.kv_q_copy) |kc| device.destroyQueue(kc);
         }
@@ -2747,11 +2752,36 @@ pub fn initRankResources(
         weights.num_ple_layers * (std.mem.alignForward(usize, ple_st_sz, 256) + 256) +
         weights.num_gdn_layers * (std.mem.alignForward(usize, gdn_cst_sz, 256) + std.mem.alignForward(usize, gdn_rec_sz, 256) + 512) +
         weights.num_qsa_layers * (std.mem.alignForward(usize, qsa_ring_sz, 256) + std.mem.alignForward(usize, qsa_comp_sz, 256) + 512);
-    const kv_blocks: usize = if (cfg.kv_blocks_per_layer > 0) cfg.kv_blocks_per_layer else cfg.max_active_seqs * num_blocks;
+    const use_qsa_stream = (weights.num_qsa_layers > 0 and !use_qsa_ws and cfg.kv_resident_tokens > 0);
+    const blk_bytes = KvPagerMod.bytesPerBlock(cfg.kv_mode, h_kv, D, blk_sz);
+    const total_host_qsa = weights.num_qsa_layers + @as(usize, if (cfg.speculator_mode == .mtp or weights.mtp != null) 1 else 0);
+    const stream_plan_opt: ?qsa_kvstream_mod.StreamPlan = if (use_qsa_stream)
+        qsa_kvstream_mod.planFromParams(
+            weights.num_qsa_layers,
+            total_host_qsa,
+            cfg.max_seq_len,
+            cfg.kv_resident_tokens,
+            cfg.kv_host_tokens,
+            cfg.max_active_seqs,
+            mc.indexer_budget,
+            blk_sz,
+            blk_bytes,
+            tp_world,
+        )
+    else
+        null;
+    const kv_blocks: usize = if (cfg.kv_blocks_per_layer > 0)
+        cfg.kv_blocks_per_layer
+    else if (stream_plan_opt) |sp|
+        sp.n_host_blocks
+    else
+        cfg.max_active_seqs * num_blocks;
     const qsa_specs = try allocator.alloc(KvPagerMod.KvLayerSpec, weights.num_qsa_layers);
     defer allocator.free(qsa_specs);
     @memset(qsa_specs, KvPagerMod.KvLayerSpec{ .window = 0 });
-    const kv_arena_bytes = if (weights.num_qsa_layers > 0 and !use_qsa_ws)
+    const kv_arena_bytes = if (weights.num_qsa_layers > 0 and use_qsa_stream)
+        KvPagerMod.KvPager.requiredMetadataArenaBytes(qsa_specs, cfg.max_active_seqs, max_seq)
+    else if (weights.num_qsa_layers > 0 and !use_qsa_ws)
         KvPagerMod.KvPager.requiredArenaBytes(cfg.kv_mode, qsa_specs, cfg.max_active_seqs, kv_blocks, max_seq, h_kv, D)
     else
         0;
@@ -2805,7 +2835,7 @@ pub fn initRankResources(
     }
 
     var kv_pager_opt: ?KvPagerMod.KvPager = if (weights.num_qsa_layers > 0 and !use_qsa_ws)
-        try KvPagerMod.KvPager.init(allocator, device, &state_arena, cfg.kv_mode, qsa_specs, cfg.max_active_seqs, kv_blocks, max_seq, h_kv, D)
+        try KvPagerMod.KvPager.initEx(allocator, device, &state_arena, cfg.kv_mode, qsa_specs, cfg.max_active_seqs, kv_blocks, max_seq, h_kv, D, !use_qsa_stream)
     else
         null;
     errdefer if (kv_pager_opt) |*kp| kp.deinit();
@@ -2824,7 +2854,7 @@ pub fn initRankResources(
         if (kv_q_copy) |kc| device.destroyQueue(kc);
     };
     var kv_offload_opt: ?KvOffloadMod.KvOffloadStore = null;
-    if (cfg.kvOffloadEnabled()) {
+    if (cfg.kvOffloadEnabled() and !use_qsa_stream) {
         if (kv_pager_opt) |*kp| {
             if (kv_q_copy == null) {
                 kv_q_copy = try device.createQueue(dev_idx, .normal);
@@ -2845,6 +2875,29 @@ pub fn initRankResources(
         }
     }
     errdefer if (kv_offload_opt) |*kvo| kvo.deinit();
+
+    var qsa_kvstream_opt: ?qsa_kvstream_mod.QsaKvStream = if (stream_plan_opt) |sp| blk: {
+        var stream_cfg = sp.toConfig(
+            dev_idx,
+            weights.num_qsa_layers,
+            blk_sz,
+            @intCast(i_comp),
+            @intCast(max_sel),
+            blk_bytes,
+            mem_kind,
+        );
+        stream_cfg.n_host_blocks = kv_blocks;
+        stream_cfg.stage_cap_blocks = @min(kv_blocks, sp.stage_cap_blocks);
+        stream_cfg.n_ring_slots = qsa_kvstream_mod.computeEffectiveRingSlots(
+            cfg.kv_resident_tokens,
+            kv_blocks,
+            @max(cfg.max_active_seqs, 1),
+            mc.indexer_budget,
+            blk_sz,
+        );
+        break :blk try qsa_kvstream_mod.QsaKvStream.init(allocator, device, kv_q_copy, stream_cfg);
+    } else null;
+    errdefer if (qsa_kvstream_opt) |*qs| qs.deinit();
 
     const max_s: usize = @max(cfg.max_active_seqs, 1);
     const max_split_toks: usize = @max(@min(max_m, @max(max_s * 4, 32)), 4);
@@ -2955,6 +3008,7 @@ pub fn initRankResources(
         .state_arena = state_arena,
         .scratch_arena = scratch_arena,
         .kv_pager = kv_pager_opt,
+        .qsa_kvstream = qsa_kvstream_opt,
         .radix = radix_opt,
         .kv_q_copy = kv_q_copy,
         .owns_kv_q_copy = owns_kv_q_copy,

@@ -1466,6 +1466,7 @@ fn benchQsaGroup(
         .use_sparse = 1,
         .attn_scale = @floatCast(1.0 / @sqrt(@as(f64, @floatFromInt(D)))),
         .kv_mode = @backingInt(KvPagerMod.KvCacheMode.int8_per32),
+        .kv_res_va = 0,
     };
 
     const qsa_cases = [_]struct { label: []const u8, kern: hal.KernelDesc }{

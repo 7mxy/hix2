@@ -1116,6 +1116,54 @@ pub fn runTestQwen4E2E(
             "[PASS] qwen4_mtp_e2e_parity (v6+mtp.safetensors chunk16+decode24 exact=24/24, spec_steps={d}, acc={d}/{d})\n",
             .{ eng_v6_mtp.total_spec_steps, eng_v6_mtp.total_spec_accepted, eng_v6_mtp.total_spec_proposed },
         );
+
+        // 13. Qwen4 Host-Authoritative QSA RAM Offloading (qsa_kvstream) E2E Parity (AQL graphs + Megakernel + MTP)
+        {
+            var eng_i8_ref = try Qwen4Engine.initFromPack(allocator, io, device, q, sig, hsaco_dir, mem_kind, v6_pack_path, .{
+                .max_seq_len = 128,
+                .max_chunk = 16,
+                .max_active_seqs = 2,
+                .served_model_name = "qwen4-v6-i8-ref",
+                .ple_storage = .ram,
+                .kv_mode = .int8_per32,
+                .speculator_mode = .none,
+            });
+            defer eng_i8_ref.deinit();
+            const i8_ref_out = try runQwen4PromptAndCollect(allocator, eng_i8_ref, &long_prompt, 24);
+            defer allocator.free(i8_ref_out);
+
+            var eng_i8_stream = try Qwen4Engine.initFromPack(allocator, io, device, q, sig, hsaco_dir, mem_kind, v6_pack_path, .{
+                .max_seq_len = 128,
+                .max_chunk = 16,
+                .max_active_seqs = 2,
+                .served_model_name = "qwen4-v6-i8-stream",
+                .ple_storage = .ram,
+                .kv_mode = .int8_per32,
+                .kv_resident_tokens = 32,
+                .kv_host_tokens = 128,
+                .enable_graphs = true,
+                .enable_megakernel = true,
+                .speculator_mode = .mtp,
+                .mtp_model_path = mtp_st_path,
+            });
+            defer eng_i8_stream.deinit();
+            if (eng_i8_stream.qsa_kvstream == null or eng_i8_stream.mtp == null) return error.VerificationFailed;
+            const stream_out = try runQwen4PromptAndCollect(allocator, eng_i8_stream, &long_prompt, 24);
+            defer allocator.free(stream_out);
+            eng_i8_stream.syncQsaStreamStatsAndCheckOverflow();
+            const qs = &(eng_i8_stream.qsa_kvstream.?);
+            if (!std.mem.eql(u32, i8_ref_out, stream_out) or qs.stats.overflow_events != 0 or eng_i8_stream.total_spec_steps == 0) {
+                try out.print(
+                    "[FAIL] qwen4_kvstream_e2e_parity: ov={d} spec_steps={d} ref={any} stream={any}\n",
+                    .{ qs.stats.overflow_events, eng_i8_stream.total_spec_steps, i8_ref_out, stream_out },
+                );
+                return error.VerificationFailed;
+            }
+            try out.print(
+                "[PASS] qwen4_kvstream_e2e_parity (int8+graphs+mega+mtp exact=24/24, lookups={d}, misses={d}, ov=0)\n",
+                .{ qs.stats.total_lookups, qs.stats.total_misses },
+            );
+        }
     }
     try out.flush();
 }
@@ -1261,6 +1309,39 @@ pub fn runTestQwen4Megakernel(
     try eng_vm.captureRadixPrefix(&eng_vm.slots[0]);
     try out.print("[PASS] qwen4_verify_megakernel (HI2v5+MTP K=1..3 3-bank parity exact={d}/{d}, verify_steps={d})\n", .{
         max_tokens * 6, max_tokens * 6, eng_vm.verify_mega_worker.?.steps_executed,
+    });
+
+    // Verify Decode + Verify Megakernel parity with QSA RAM offloading enabled.
+    var eng_vm_stream = try Qwen4Engine.initFromPack(allocator, io, device, q, sig, hsaco_dir, mem_kind, pack_path, .{
+        .max_seq_len = 64,
+        .max_chunk = 8,
+        .max_active_seqs = 2,
+        .served_model_name = "qwen4-verify-mega-kvstream",
+        .ple_storage = .ram,
+        .kv_resident_tokens = 32,
+        .kv_host_tokens = 128,
+        .enable_megakernel = true,
+        .speculator_mode = .mtp,
+        .mtp_model_path = mtp_st_path,
+    });
+    defer eng_vm_stream.deinit();
+    if (eng_vm_stream.verify_mega_worker == null or eng_vm_stream.qsa_kvstream == null) return error.VerificationFailed;
+    for (eng_vm_stream.mtp.?.slots) |*ms| {
+        ms.sched.max_draft = 3;
+        ms.sched.probe_k = 3;
+        ms.sched.ema_accept = 1.0;
+    }
+    const vms_toks1 = try runQwen4PromptAndCollect(allocator, eng_vm_stream, &prompt1, max_tokens);
+    defer allocator.free(vms_toks1);
+    const vms_toks2 = try runQwen4PromptAndCollect(allocator, eng_vm_stream, &prompt2, max_tokens);
+    defer allocator.free(vms_toks2);
+    eng_vm_stream.syncQsaStreamStatsAndCheckOverflow();
+    if (!std.mem.eql(u32, ref_toks1, vms_toks1) or !std.mem.eql(u32, ref_toks2, vms_toks2) or eng_vm_stream.qsa_kvstream.?.stats.overflow_events != 0) {
+        try out.print("[FAIL] qwen4_verify_megakernel_kvstream_parity: ov={d}\n", .{eng_vm_stream.qsa_kvstream.?.stats.overflow_events});
+        return error.VerificationFailed;
+    }
+    try out.print("[PASS] qwen4_verify_megakernel_kvstream (decode+verify_mega exact={d}/{d}, ov=0)\n", .{
+        max_tokens * 2, max_tokens * 2,
     });
     try out.flush();
 }

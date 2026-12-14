@@ -151,6 +151,8 @@ fn makeCommonServeOpts(
         .max_seq_len_opt = cli.max_seq_len_opt,
         .max_active_seqs = cli.max_active_seqs,
         .ram_budget_mb = cli.ram_budget_mb,
+        .kv_resident_tokens = cli.kv_resident_tokens,
+        .kv_host_tokens = cli.kv_host_tokens,
         .spill_dir = cli.spill_dir,
         .speculator_mode = cli.speculator_mode,
         .mtp_model_spec = cli.mtp_model_spec,

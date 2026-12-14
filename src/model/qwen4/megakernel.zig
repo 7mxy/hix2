@@ -12,7 +12,7 @@ pub const SUPPORTS_TP: bool = true;
 pub const SUPPORTS_HI2_V6: bool = true;
 
 comptime {
-    if (@sizeOf(abi.Hix2Qwen4MegaLayerDesc) != 408) @compileError("Hix2Qwen4MegaLayerDesc size mismatch");
+    if (@sizeOf(abi.Hix2Qwen4MegaLayerDesc) != 472) @compileError("Hix2Qwen4MegaLayerDesc size mismatch");
     if (@sizeOf(abi.Hix2Qwen4MegaSlotLayerState) != 48) @compileError("Hix2Qwen4MegaSlotLayerState size mismatch");
     if (@sizeOf(abi.Hix2Qwen4StepPacket) != 128) @compileError("Hix2Qwen4StepPacket size mismatch");
     if (@offsetOf(abi.Hix2Qwen4StepPacket, "complete_seq") != 64) @compileError("Hix2Qwen4StepPacket cacheline split mismatch");
@@ -153,6 +153,15 @@ pub const QsaLayerInput = struct {
     idx_q_ln_va: u64,
     idx_k_ln_va: u64,
     kv_pool_va: u64,
+    kv_host_pool_va: u64 = 0,
+    kv_res_va: u64 = 0,
+    kv_slot_block_va: u64 = 0,
+    kv_slot_state_va: u64 = 0,
+    kv_ctl_va: u64 = 0,
+    kv_miss_block_va: u64 = 0,
+    kv_miss_slot_va: u64 = 0,
+    kv_n_blocks: u32 = 0,
+    kv_n_slots: u32 = 0,
 };
 
 pub const AttnInput = union(enum) {
@@ -435,6 +444,15 @@ pub fn buildLayerDescs(
             .qsa_idx_q_ln_va = qsa_vals.idx_q_ln_va,
             .qsa_idx_k_ln_va = qsa_vals.idx_k_ln_va,
             .qsa_kv_pool_va = qsa_vals.kv_pool_va,
+            .qsa_kv_host_pool_va = qsa_vals.kv_host_pool_va,
+            .qsa_kv_res_va = qsa_vals.kv_res_va,
+            .qsa_kv_slot_block_va = qsa_vals.kv_slot_block_va,
+            .qsa_kv_slot_state_va = qsa_vals.kv_slot_state_va,
+            .qsa_kv_ctl_va = qsa_vals.kv_ctl_va,
+            .qsa_kv_miss_block_va = qsa_vals.kv_miss_block_va,
+            .qsa_kv_miss_slot_va = qsa_vals.kv_miss_slot_va,
+            .qsa_kv_n_blocks = qsa_vals.kv_n_blocks,
+            .qsa_kv_n_slots = qsa_vals.kv_n_slots,
             .moe_gate_va = lin.moe.gate_va,
             .moe_w13_descs_va = lin.moe.w13_descs_va,
             .moe_w2_descs_va = lin.moe.w2_descs_va,
@@ -1428,7 +1446,7 @@ pub const Qwen4VerifyMegaWorker = struct {
 };
 
 test "qwen4 megakernel ABI sizes and cacheline packet alignment" {
-    try std.testing.expectEqual(@as(usize, 408), @sizeOf(abi.Hix2Qwen4MegaLayerDesc));
+    try std.testing.expectEqual(@as(usize, 472), @sizeOf(abi.Hix2Qwen4MegaLayerDesc));
     try std.testing.expectEqual(@as(usize, 48), @sizeOf(abi.Hix2Qwen4MegaSlotLayerState));
     try std.testing.expectEqual(@as(usize, 128), @sizeOf(abi.Hix2Qwen4StepPacket));
     try std.testing.expectEqual(@as(usize, 64), @offsetOf(abi.Hix2Qwen4StepPacket, "complete_seq"));

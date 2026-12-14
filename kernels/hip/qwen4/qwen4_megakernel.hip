@@ -6,6 +6,7 @@
 #include "hix2_mega_sample.h"
 #include "hix2_p2p_common.h"
 #include "hix2_qwen4.h"
+#include "hix2_qsa_kvstream.h"
 
 static constexpr int kMegaThreads = 256;
 static constexpr int kMegaWaves = 8;
@@ -170,6 +171,7 @@ __shared__ union {
     struct {
         float s_red[2][4];
     } qsa_attn;
+    Hix2QsaKvResolveSmem<kMegaThreads, 2048> kv_stream;
     union {
         uint32_t sx_u32[kMaxM > 1u ? 4096u : 2048u];
         struct {
@@ -202,6 +204,71 @@ __shared__ union {
     } lm;
     Hix2SampleSmem sample;
 } smem;
+
+template <bool IsVerify>
+static __device__ __forceinline__ void qwen4_mega_qsa_kv_resolve_cta0(
+    G_CPTR(Hix2Qwen4MegaLayerDesc) lay,
+    uint64_t bt_va,
+    uint64_t sb_va,
+    uint64_t sc_va,
+    uint32_t pos_base,
+    uint32_t m_tokens,
+    uint32_t use_sparse,
+    uint32_t compress_ratio,
+    uint32_t block_size,
+    uint32_t max_sel_blocks) {
+    uint64_t lay_u = reinterpret_cast<uint64_t>(lay);
+    asm volatile("" : "+s"(lay_u));
+    G_CPTR(Hix2Qwen4MegaLayerDesc) lay_v = reinterpret_cast<G_CPTR(Hix2Qwen4MegaLayerDesc)>(lay_u);
+    const Hix2Qwen4QsaKvResolveItem item = {
+        bt_va,
+        sb_va,
+        sc_va,
+        pos_base,
+        m_tokens,
+        use_sparse,
+        0u,
+    };
+    hix2_qsa_kv_resolve_items_core<kMegaThreads, 2048, true, !IsVerify>(
+        nullptr,
+        1u,
+        item,
+        reinterpret_cast<G_PTR(int32_t)>(lay_v->qsa_kv_res_va),
+        reinterpret_cast<G_PTR(int32_t)>(lay_v->qsa_kv_slot_block_va),
+        reinterpret_cast<G_PTR(int32_t)>(lay_v->qsa_kv_slot_state_va),
+        reinterpret_cast<G_PTR(int32_t)>(lay_v->qsa_kv_ctl_va),
+        reinterpret_cast<G_PTR(int32_t)>(lay_v->qsa_kv_miss_block_va),
+        reinterpret_cast<G_PTR(int32_t)>(lay_v->qsa_kv_miss_slot_va),
+        lay_v->qsa_kv_n_blocks,
+        lay_v->qsa_kv_n_slots,
+        compress_ratio,
+        block_size,
+        max_sel_blocks,
+        smem.kv_stream);
+}
+
+static __device__ __forceinline__ void qwen4_mega_qsa_kv_copy_misses(
+    G_CPTR(Hix2Qwen4MegaLayerDesc) lay,
+    uint32_t cta,
+    uint32_t mega_ctas,
+    uint32_t tid,
+    uint32_t bbytes) {
+    uint64_t lay_u = reinterpret_cast<uint64_t>(lay);
+    asm volatile("" : "+s"(lay_u));
+    G_CPTR(Hix2Qwen4MegaLayerDesc) lay_v = reinterpret_cast<G_CPTR(Hix2Qwen4MegaLayerDesc)>(lay_u);
+    hix2_qsa_kv_copy_misses_grid<kMegaThreads, 2>(
+        cta,
+        mega_ctas,
+        tid,
+        lay_v->qsa_kv_ctl_va,
+        lay_v->qsa_kv_miss_block_va,
+        lay_v->qsa_kv_miss_slot_va,
+        lay_v->qsa_kv_host_pool_va,
+        lay_v->qsa_kv_pool_va,
+        bbytes,
+        lay_v->qsa_kv_n_blocks,
+        lay_v->qsa_kv_n_slots);
+}
 
 template <bool IsVerify>
 __device__ __forceinline__ G_CPTR(typename MegaStateTraits<IsVerify>::State) uniform_st_t(uint64_t state_va) {
@@ -6066,27 +6133,73 @@ __device__ __forceinline__ void qwen4_megakernel_body(uint64_t state_va) {
                                     const uint32_t blk = reinterpret_cast<G_CPTR(uint32_t)>(sls->qsa_block_table_va)[pos / blk_sz];
                                     const uint32_t slot = pos % blk_sz;
                                     const uint64_t pool_recs = static_cast<uint64_t>(h_kv) * blk_sz;
+                                    uint64_t lay_p_u = reinterpret_cast<uint64_t>(lay);
+                                    asm volatile("" : "+s"(lay_p_u));
+                                    G_CPTR(Hix2Qwen4MegaLayerDesc) lay_p = reinterpret_cast<G_CPTR(Hix2Qwen4MegaLayerDesc)>(lay_p_u);
+                                    const uint64_t host_va = uniform_u64(lay_p->qsa_kv_host_pool_va);
+                                    const uint64_t pool_va = uniform_u64(lay_p->qsa_kv_pool_va);
+                                    const uint64_t res_va = uniform_u64(lay_p->qsa_kv_res_va);
+                                    const uint32_t n_blocks_p = lay_p->qsa_kv_n_blocks;
+                                    const uint32_t n_slots_p = lay_p->qsa_kv_n_slots;
+                                    const bool has_host = (host_va != 0ull) && (blk < n_blocks_p);
+                                    int32_t v_blk = -1;
+                                    if (pool_va != 0ull) {
+                                        if (res_va != 0ull) {
+                                            if (blk < n_blocks_p) {
+                                                const int32_t m = reinterpret_cast<G_CPTR(int32_t)>(res_va)[blk];
+                                                if (m >= 0 && static_cast<uint32_t>(m) < n_slots_p) v_blk = m;
+                                            }
+                                        } else {
+                                            v_blk = static_cast<int32_t>(blk);
+                                        }
+                                    }
                                     if (uniform_u32(s_loop.kv_mode) == HIX2_KV_MODE_FP16) {
-                                        const uint64_t dst_off = static_cast<uint64_t>(blk) * 2u * pool_stride +
-                                                                 (static_cast<uint64_t>(kh) * blk_sz + slot) * 256u;
-                                        G_PTR(uint16_t) k_dst = reinterpret_cast<G_PTR(uint16_t)>(lay->qsa_kv_pool_va) + dst_off;
-                                        G_PTR(uint16_t) v_dst = k_dst + pool_stride;
-                                        k_dst[idx0] = hix2_f2h_bits(r0);
-                                        k_dst[idx1] = hix2_f2h_bits(r1);
-                                        v_dst[htid] = v_ptr[htid];
-                                        v_dst[htid + 128u] = v_ptr[htid + 128u];
+                                        const uint64_t intra_off = (static_cast<uint64_t>(kh) * blk_sz + slot) * 256u;
+                                        const uint16_t k0_bits = hix2_f2h_bits(r0);
+                                        const uint16_t k1_bits = hix2_f2h_bits(r1);
+                                        const uint16_t v0_bits = v_ptr[htid];
+                                        const uint16_t v1_bits = v_ptr[htid + 128u];
+                                        if (v_blk >= 0) {
+                                            const uint64_t dst_off = static_cast<uint64_t>(v_blk) * 2u * pool_stride + intra_off;
+                                            G_PTR(uint16_t) k_dst = reinterpret_cast<G_PTR(uint16_t)>(pool_va) + dst_off;
+                                            G_PTR(uint16_t) v_dst = k_dst + pool_stride;
+                                            k_dst[idx0] = k0_bits;
+                                            k_dst[idx1] = k1_bits;
+                                            v_dst[htid] = v0_bits;
+                                            v_dst[htid + 128u] = v1_bits;
+                                        }
+                                        if (has_host) {
+                                            const uint64_t dst_off = static_cast<uint64_t>(blk) * 2u * pool_stride + intra_off;
+                                            G_PTR(uint16_t) k_dst_h = reinterpret_cast<G_PTR(uint16_t)>(host_va) + dst_off;
+                                            G_PTR(uint16_t) v_dst_h = k_dst_h + pool_stride;
+                                            k_dst_h[idx0] = k0_bits;
+                                            k_dst_h[idx1] = k1_bits;
+                                            v_dst_h[htid] = v0_bits;
+                                            v_dst_h[htid + 128u] = v1_bits;
+                                        }
                                     } else {
                                         constexpr uint64_t rec_bytes = 288ull;
-                                        const uint64_t k_rec_idx = static_cast<uint64_t>(blk) * 2u * pool_recs +
-                                                                   static_cast<uint64_t>(kh) * blk_sz + slot;
-                                        G_PTR(uint8_t) k_rec = reinterpret_cast<G_PTR(uint8_t)>(lay->qsa_kv_pool_va) + k_rec_idx * rec_bytes;
-                                        G_PTR(uint8_t) v_rec = k_rec + pool_recs * rec_bytes;
-                                        hix2_kv_quant_group32_write(r0, idx0 >> 5, idx0 & 31u, 256u, k_rec);
-                                        hix2_kv_quant_group32_write(r1, idx1 >> 5, idx1 & 31u, 256u, k_rec);
+                                        const uint64_t intra_rec = static_cast<uint64_t>(kh) * blk_sz + slot;
+                                        G_PTR(uint8_t) k_rec = nullptr;
+                                        G_PTR(uint8_t) v_rec = nullptr;
+                                        if (v_blk >= 0) {
+                                            const uint64_t k_rec_idx = static_cast<uint64_t>(v_blk) * 2u * pool_recs + intra_rec;
+                                            k_rec = reinterpret_cast<G_PTR(uint8_t)>(pool_va) + k_rec_idx * rec_bytes;
+                                            v_rec = k_rec + pool_recs * rec_bytes;
+                                        }
+                                        G_PTR(uint8_t) k_rec_h = nullptr;
+                                        G_PTR(uint8_t) v_rec_h = nullptr;
+                                        if (has_host) {
+                                            const uint64_t k_rec_idx_h = static_cast<uint64_t>(blk) * 2u * pool_recs + intra_rec;
+                                            k_rec_h = reinterpret_cast<G_PTR(uint8_t)>(host_va) + k_rec_idx_h * rec_bytes;
+                                            v_rec_h = k_rec_h + pool_recs * rec_bytes;
+                                        }
+                                        hix2_kv_quant_group32_dual_write(r0, idx0 >> 5, idx0 & 31u, 256u, k_rec, k_rec_h);
+                                        hix2_kv_quant_group32_dual_write(r1, idx1 >> 5, idx1 & 31u, 256u, k_rec, k_rec_h);
                                         const float v0 = hix2_h_bits2f(v_ptr[htid]);
                                         const float v1 = hix2_h_bits2f(v_ptr[htid + 128u]);
-                                        hix2_kv_quant_group32_write(v0, hwave, hlane, 256u, v_rec);
-                                        hix2_kv_quant_group32_write(v1, hwave + 4u, hlane, 256u, v_rec);
+                                        hix2_kv_quant_group32_dual_write(v0, hwave, hlane, 256u, v_rec, v_rec_h);
+                                        hix2_kv_quant_group32_dual_write(v1, hwave + 4u, hlane, 256u, v_rec, v_rec_h);
                                     }
                                 }
                             }
@@ -6230,6 +6343,33 @@ __device__ __forceinline__ void qwen4_megakernel_body(uint64_t state_va) {
                         }
                     }
                     mega_grid_sync<true, true, false, IsVerify>(state_va, &s_loop.step_gen);
+
+                    if (uniform_u64(lay->qsa_kv_host_pool_va) != 0ull) {
+                        if (cta == 0u) {
+                            qwen4_mega_qsa_kv_resolve_cta0<IsVerify>(
+                                lay,
+                                sls->qsa_block_table_va,
+                                st->qsa_sel_blocks_va,
+                                st->qsa_sel_counts_va,
+                                pos_base,
+                                m_tokens,
+                                do_sparse ? 1u : 0u,
+                                R,
+                                blk_sz,
+                                st->max_sel_blocks);
+                        }
+                        mega_grid_sync<true, true, false, IsVerify>(state_va, &s_loop.step_gen);
+                        const uint32_t kv_mode_u = uniform_u32(s_loop.kv_mode);
+                        const uint32_t rec_b = (kv_mode_u == HIX2_KV_MODE_FP16) ? (256u * 2u) : 288u;
+                        const uint32_t bbytes = blk_sz * h_kv * 2u * rec_b;
+                        qwen4_mega_qsa_kv_copy_misses(
+                            lay,
+                            cta,
+                            mega_ctas,
+                            tid,
+                            bbytes);
+                        mega_grid_sync<true, true, false, IsVerify>(state_va, &s_loop.step_gen);
+                    }
                 }
 
                 // Wave Q4: QSA Attention across m tokens (causal pos_base + t, split-KV when span >= 128)
@@ -6251,8 +6391,12 @@ __device__ __forceinline__ void qwen4_megakernel_body(uint64_t state_va) {
                     constexpr float kLn2 = 0.6931471805599453f;
                     const uint32_t q_stride = uniform_u32(h_q * 256u);
 
+                    uint64_t lay_a_u = reinterpret_cast<uint64_t>(lay);
+                    asm volatile("" : "+s"(lay_a_u));
+                    G_CPTR(Hix2Qwen4MegaLayerDesc) lay_a = reinterpret_cast<G_CPTR(Hix2Qwen4MegaLayerDesc)>(lay_a_u);
                     G_CPTR(uint32_t) blk_tbl = reinterpret_cast<G_CPTR(uint32_t)>(sls->qsa_block_table_va);
-                    G_CPTR(uint8_t) kv_pool_bytes = reinterpret_cast<G_CPTR(uint8_t)>(lay->qsa_kv_pool_va);
+                    G_CPTR(uint8_t) kv_pool_bytes = reinterpret_cast<G_CPTR(uint8_t)>(uniform_u64(lay_a->qsa_kv_pool_va));
+                    const uint64_t qsa_kv_res_va = uniform_u64(lay_a->qsa_kv_res_va);
 
                     const uint32_t max_seq_tot = pos_base + m_tokens;
                     const uint32_t span = (use_sparse != 0u) ? ((max_seq_tot < st->indexer_budget) ? max_seq_tot : st->indexer_budget) : max_seq_tot;
@@ -6309,7 +6453,7 @@ __device__ __forceinline__ void qwen4_megakernel_body(uint64_t state_va) {
                                     }
                                     hix2_qwen4_qsa_attend_pos_w32<!IsFp16>(
                                         kp, kh, static_cast<int>(lane), blk_sz, blk16, IsFp16, attn_scale, q4,
-                                        pool_recs, blk_tbl, kv_pool_bytes, m_i_log2, l_i, acc);
+                                        pool_recs, blk_tbl, kv_pool_bytes, m_i_log2, l_i, acc, qsa_kv_res_va);
                                 }
 
                                 const uint64_t hs_idx = (static_cast<uint64_t>(t) * h_q + h) * n_splits + sp;
@@ -6399,7 +6543,7 @@ __device__ __forceinline__ void qwen4_megakernel_body(uint64_t state_va) {
                                     }
                                     hix2_qwen4_qsa_attend_pos_w32<!IsFp16>(
                                         kp, kh, static_cast<int>(lane), blk_sz, blk16, IsFp16, attn_scale, q4,
-                                        pool_recs, blk_tbl, kv_pool_bytes, m_i_log2, l_i, acc);
+                                        pool_recs, blk_tbl, kv_pool_bytes, m_i_log2, l_i, acc, qsa_kv_res_va);
                                 }
 
                                 const float inv_l = (l_i > 0.0f) ? __builtin_amdgcn_rcpf(l_i) : 0.0f;

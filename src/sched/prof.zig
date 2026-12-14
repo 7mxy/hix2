@@ -259,6 +259,7 @@ pub const SubsystemMem = struct {
     vram_kv_free_bytes: u64 = 0,
     vram_kv_radix_bytes: u64 = 0,
     vram_qsa_ws_bytes: u64 = 0,
+    vram_qsa_stream_bytes: u64 = 0,
     vram_moe_offload_bytes: u64 = 0,
     vram_aql_graph_bytes: u64 = 0,
     gtt_ple_stage_bytes: u64 = 0,
@@ -266,6 +267,7 @@ pub const SubsystemMem = struct {
     gtt_kv_offload_bytes: u64 = 0,
     ram_ple_bytes: u64 = 0,
     ram_kv_offload_bytes: u64 = 0,
+    ram_qsa_mirror_bytes: u64 = 0,
     ram_radix_snap_bytes: u64 = 0,
     ram_moe_offload_bytes: u64 = 0,
     disk_spill_bytes: u64 = 0,
@@ -921,7 +923,7 @@ pub const ProfSession = struct {
             },
         ) catch {};
         out.print(
-            "[PROF-MEM-LIVE] vram(weights={d}MiB state={d}MiB scratch={d}MiB kv={d}MiB [act={d} free={d} radix={d}] qsa_ws={d}MiB moe_off={d}MiB aql={d}MiB) gtt(ple={d}MiB io={d}MiB kv={d}MiB) ram(ple={d}MiB kv={d}MiB radix={d}MiB moe={d}MiB) disk={d}MiB\n",
+            "[PROF-MEM-LIVE] vram(weights={d}MiB state={d}MiB scratch={d}MiB kv={d}MiB [act={d} free={d} radix={d}] qsa_ws={d}MiB qsa_stream={d}MiB moe_off={d}MiB aql={d}MiB) gtt(ple={d}MiB io={d}MiB kv={d}MiB) ram(ple={d}MiB kv={d}MiB qsa_mirror={d}MiB radix={d}MiB moe={d}MiB) disk={d}MiB\n",
             .{
                 self.mem.vram_weights_bytes / (1024 * 1024),
                 self.mem.vram_state_bytes / (1024 * 1024),
@@ -931,6 +933,7 @@ pub const ProfSession = struct {
                 self.mem.vram_kv_free_bytes / (1024 * 1024),
                 self.mem.vram_kv_radix_bytes / (1024 * 1024),
                 self.mem.vram_qsa_ws_bytes / (1024 * 1024),
+                self.mem.vram_qsa_stream_bytes / (1024 * 1024),
                 self.mem.vram_moe_offload_bytes / (1024 * 1024),
                 self.mem.vram_aql_graph_bytes / (1024 * 1024),
                 self.mem.gtt_ple_stage_bytes / (1024 * 1024),
@@ -938,23 +941,25 @@ pub const ProfSession = struct {
                 self.mem.gtt_kv_offload_bytes / (1024 * 1024),
                 self.mem.ram_ple_bytes / (1024 * 1024),
                 self.mem.ram_kv_offload_bytes / (1024 * 1024),
+                self.mem.ram_qsa_mirror_bytes / (1024 * 1024),
                 self.mem.ram_radix_snap_bytes / (1024 * 1024),
                 self.mem.ram_moe_offload_bytes / (1024 * 1024),
                 self.mem.disk_spill_bytes / (1024 * 1024),
             },
         ) catch {};
         out.print(
-            "[PROF-MEM-PEAK] vram(weights={d}MiB state={d}MiB scratch={d}MiB kv={d}MiB qsa_ws={d}MiB moe_off={d}MiB aql={d}MiB) gtt={d}MiB ram={d}MiB disk={d}MiB\n",
+            "[PROF-MEM-PEAK] vram(weights={d}MiB state={d}MiB scratch={d}MiB kv={d}MiB qsa_ws={d}MiB qsa_stream={d}MiB moe_off={d}MiB aql={d}MiB) gtt={d}MiB ram={d}MiB disk={d}MiB\n",
             .{
                 self.mem_peak.vram_weights_bytes / (1024 * 1024),
                 self.mem_peak.vram_state_bytes / (1024 * 1024),
                 self.mem_peak.vram_scratch_bytes / (1024 * 1024),
                 self.mem_peak.vram_kv_bytes / (1024 * 1024),
                 self.mem_peak.vram_qsa_ws_bytes / (1024 * 1024),
+                self.mem_peak.vram_qsa_stream_bytes / (1024 * 1024),
                 self.mem_peak.vram_moe_offload_bytes / (1024 * 1024),
                 self.mem_peak.vram_aql_graph_bytes / (1024 * 1024),
                 (self.mem_peak.gtt_ple_stage_bytes + self.mem_peak.gtt_step_io_bytes + self.mem_peak.gtt_kv_offload_bytes) / (1024 * 1024),
-                (self.mem_peak.ram_ple_bytes + self.mem_peak.ram_kv_offload_bytes + self.mem_peak.ram_radix_snap_bytes + self.mem_peak.ram_moe_offload_bytes) / (1024 * 1024),
+                (self.mem_peak.ram_ple_bytes + self.mem_peak.ram_kv_offload_bytes + self.mem_peak.ram_qsa_mirror_bytes + self.mem_peak.ram_radix_snap_bytes + self.mem_peak.ram_moe_offload_bytes) / (1024 * 1024),
                 self.mem_peak.disk_spill_bytes / (1024 * 1024),
             },
         ) catch {};

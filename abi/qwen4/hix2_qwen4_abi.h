@@ -217,6 +217,10 @@ struct Hix2Qwen4QsaPrepArgs {
     uint64_t mrope_pos_va;
     uint32_t mrope_len;
     int32_t rope_delta;
+    uint64_t kv_host_pool_va;
+    uint64_t kv_res_va;
+    uint32_t kv_stream_blocks;
+    uint32_t kv_stream_slots;
 };
 
 struct Hix2Qwen4QsaIdxPrepArgs {
@@ -275,6 +279,7 @@ struct Hix2Qwen4QsaAttnArgs {
     uint32_t use_sparse;
     float attn_scale;
     uint32_t kv_mode; /* 0 = HIX2_KV_MODE_FP16, 1 = HIX2_KV_MODE_INT8_PER32 */
+    uint64_t kv_res_va;
 };
 
 struct Hix2Qwen4RouterTopk8Args {
@@ -660,6 +665,7 @@ struct Hix2Qwen4QsaAttnSplitArgs {
     float attn_scale;
     uint32_t kv_mode; /* 0 = HIX2_KV_MODE_FP16, 1 = HIX2_KV_MODE_INT8_PER32 */
     uint32_t pad;
+    uint64_t kv_res_va;
 };
 
 struct Hix2Qwen4QsaAttnReduceArgs {
@@ -703,6 +709,61 @@ struct Hix2Qwen4QsaMissPlanArgs {
     uint32_t max_free_slots;
     uint32_t comp_per_logical;
     uint32_t reset_miss_count;
+};
+
+struct Hix2Qwen4QsaKvResolveItem {
+    uint64_t block_table_va;
+    uint64_t sel_blocks_va;
+    uint64_t sel_counts_va;
+    uint32_t pos_start;
+    uint32_t m_tokens;
+    uint32_t use_sparse;
+    uint32_t pad;
+};
+
+struct Hix2Qwen4QsaKvResolveArgs {
+    uint64_t items_va;
+    uint64_t res_va;
+    uint64_t slot_block_va;
+    uint64_t slot_state_va;
+    uint64_t ctl_va;
+    uint64_t miss_block_va;
+    uint64_t miss_slot_va;
+    uint32_t n_items;
+    uint32_t n_blocks;
+    uint32_t n_slots;
+    uint32_t compress_ratio;
+    uint32_t block_size;
+    uint32_t max_sel_blocks;
+};
+
+struct Hix2Qwen4QsaKvCopyMissesArgs {
+    uint64_t ctl_va;
+    uint64_t miss_block_va;
+    uint64_t miss_slot_va;
+    uint64_t host_mirror_va;
+    uint64_t vram_ring_va;
+    uint32_t block_bytes;
+    uint32_t n_blocks;
+    uint32_t n_slots;
+    uint32_t pad;
+};
+
+struct Hix2Qwen4QsaKvStageCopyArgs {
+    uint64_t host_mirror_va;
+    uint64_t vram_stage_va;
+    uint64_t active_blocks_va;
+    uint32_t num_active;
+    uint32_t block_bytes;
+};
+
+struct Hix2Qwen4QsaKvResetRingArgs {
+    uint64_t res_va;
+    uint64_t slot_block_va;
+    uint64_t slot_state_va;
+    uint64_t ctl_va;
+    uint32_t n_blocks;
+    uint32_t n_slots;
 };
 
 #define HIX2_QWEN4_MEGA_MAX_CTAS     256u
@@ -775,6 +836,16 @@ struct Hix2Qwen4MegaLayerDesc {
     uint64_t mlp_hc_down_sc_va;
     uint64_t mlp_hc_up_i8_va;
     uint64_t mlp_hc_up_sc_va;
+    /* Host-authoritative QSA KV streaming (0 = disabled / resident VRAM) */
+    uint64_t qsa_kv_host_pool_va;
+    uint64_t qsa_kv_res_va;
+    uint64_t qsa_kv_slot_block_va;
+    uint64_t qsa_kv_slot_state_va;
+    uint64_t qsa_kv_ctl_va;
+    uint64_t qsa_kv_miss_block_va;
+    uint64_t qsa_kv_miss_slot_va;
+    uint32_t qsa_kv_n_blocks;
+    uint32_t qsa_kv_n_slots;
 };
 
 struct Hix2Qwen4MegaSlotLayerState {
@@ -1550,10 +1621,10 @@ static_assert(sizeof(struct Hix2Qwen4PleConvAddArgs) == 64, "Hix2Qwen4PleConvAdd
 static_assert(sizeof(struct Hix2Qwen4PleKvProjArgs) == 56, "Hix2Qwen4PleKvProjArgs size");
 static_assert(sizeof(struct Hix2Qwen4GdnConvSiluArgs) == 40, "Hix2Qwen4GdnConvSiluArgs size");
 static_assert(sizeof(struct Hix2Qwen4GdnStepArgs) == 104, "Hix2Qwen4GdnStepArgs size");
-static_assert(sizeof(struct Hix2Qwen4QsaPrepArgs) == 128, "Hix2Qwen4QsaPrepArgs size");
+static_assert(sizeof(struct Hix2Qwen4QsaPrepArgs) == 152, "Hix2Qwen4QsaPrepArgs size");
 static_assert(sizeof(struct Hix2Qwen4QsaIdxPrepArgs) == 96, "Hix2Qwen4QsaIdxPrepArgs size");
 static_assert(sizeof(struct Hix2Qwen4QsaIdxTopkArgs) == 72, "Hix2Qwen4QsaIdxTopkArgs size");
-static_assert(sizeof(struct Hix2Qwen4QsaAttnArgs) == 104, "Hix2Qwen4QsaAttnArgs size");
+static_assert(sizeof(struct Hix2Qwen4QsaAttnArgs) == 112, "Hix2Qwen4QsaAttnArgs size");
 static_assert(sizeof(struct Hix2Qwen4RouterTopk8Args) == 56, "Hix2Qwen4RouterTopk8Args size");
 static_assert(sizeof(struct Hix2Qwen4MoeCombineArgs) == 64, "Hix2Qwen4MoeCombineArgs size");
 static_assert(sizeof(struct Hix2Qwen4MoeCombineEpArgs) == 80, "Hix2Qwen4MoeCombineEpArgs size");
@@ -1569,11 +1640,16 @@ static_assert(sizeof(struct Hix2Qwen4GdnNormGateArgs) == 56, "Hix2Qwen4GdnNormGa
 static_assert(sizeof(struct Hix2Qwen4GdnNormGateFwhtArgs) == 80, "Hix2Qwen4GdnNormGateFwhtArgs size");
 static_assert(sizeof(struct Hix2Qwen4GdnRecurrenceBatchedArgs) == 144, "Hix2Qwen4GdnRecurrenceBatchedArgs size");
 static_assert(sizeof(struct Hix2Qwen4GdnRecNormGateFwhtArgs) == 200, "Hix2Qwen4GdnRecNormGateFwhtArgs size");
-static_assert(sizeof(struct Hix2Qwen4QsaAttnSplitArgs) == 112, "Hix2Qwen4QsaAttnSplitArgs size");
+static_assert(sizeof(struct Hix2Qwen4QsaAttnSplitArgs) == 120, "Hix2Qwen4QsaAttnSplitArgs size");
 static_assert(sizeof(struct Hix2Qwen4QsaAttnReduceArgs) == 48, "Hix2Qwen4QsaAttnReduceArgs size");
 static_assert(sizeof(struct Hix2Qwen4QsaTailWarmupArgs) == 56, "Hix2Qwen4QsaTailWarmupArgs size");
 static_assert(sizeof(struct Hix2Qwen4QsaMissPlanArgs) == 104, "Hix2Qwen4QsaMissPlanArgs size");
-static_assert(sizeof(struct Hix2Qwen4MegaLayerDesc) == 408, "Hix2Qwen4MegaLayerDesc size");
+static_assert(sizeof(struct Hix2Qwen4QsaKvResolveItem) == 40, "Hix2Qwen4QsaKvResolveItem size");
+static_assert(sizeof(struct Hix2Qwen4QsaKvResolveArgs) == 80, "Hix2Qwen4QsaKvResolveArgs size");
+static_assert(sizeof(struct Hix2Qwen4QsaKvCopyMissesArgs) == 56, "Hix2Qwen4QsaKvCopyMissesArgs size");
+static_assert(sizeof(struct Hix2Qwen4QsaKvStageCopyArgs) == 32, "Hix2Qwen4QsaKvStageCopyArgs size");
+static_assert(sizeof(struct Hix2Qwen4QsaKvResetRingArgs) == 40, "Hix2Qwen4QsaKvResetRingArgs size");
+static_assert(sizeof(struct Hix2Qwen4MegaLayerDesc) == 472, "Hix2Qwen4MegaLayerDesc size");
 static_assert(sizeof(struct Hix2Qwen4MegaSlotLayerState) == 48, "Hix2Qwen4MegaSlotLayerState size");
 static_assert(sizeof(struct Hix2Qwen4StepPacket) == 128, "Hix2Qwen4StepPacket size");
 static_assert(__builtin_offsetof(struct Hix2Qwen4StepPacket, complete_seq) == 64, "Hix2Qwen4StepPacket cacheline split");

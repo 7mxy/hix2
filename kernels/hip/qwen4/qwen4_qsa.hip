@@ -64,30 +64,66 @@ void hix2_qwen4_qsa_prep_f16(Hix2Qwen4QsaPrepArgs args) {
         const uint32_t blk = blk_tbl[pos / args.block_size];
         const uint32_t slot = pos % args.block_size;
         const uint64_t pool_recs = static_cast<uint64_t>(args.num_kv_heads) * args.block_size;
+        const bool has_host = (args.kv_host_pool_va != 0ull) && (blk < args.kv_stream_blocks);
+        int32_t v_blk = -1;
+        if (args.kv_pool_va != 0ull) {
+            if (args.kv_res_va != 0ull) {
+                if (blk < args.kv_stream_blocks) {
+                    const int32_t m = reinterpret_cast<G_CPTR(int32_t)>(args.kv_res_va)[blk];
+                    if (m >= 0 && static_cast<uint32_t>(m) < args.kv_stream_slots) v_blk = m;
+                }
+            } else {
+                v_blk = static_cast<int32_t>(blk);
+            }
+        }
         if (args.kv_mode == HIX2_KV_MODE_FP16) {
             const uint64_t pool_stride = pool_recs * 256u;
-            const uint64_t dst_off = static_cast<uint64_t>(blk) * 2u * pool_stride +
-                                     (static_cast<uint64_t>(kh) * args.block_size + slot) * 256u;
-            G_PTR(uint16_t) k_dst = reinterpret_cast<G_PTR(uint16_t)>(args.kv_pool_va) + dst_off;
-            G_PTR(uint16_t) v_dst = k_dst + pool_stride;
-
-            k_dst[idx0] = hix2_f2h_bits(r0);
-            k_dst[idx1] = hix2_f2h_bits(r1);
-            v_dst[tid] = v_ptr[tid];
-            v_dst[tid + 128u] = v_ptr[tid + 128u];
+            const uint64_t intra_off = (static_cast<uint64_t>(kh) * args.block_size + slot) * 256u;
+            const uint16_t k0_bits = hix2_f2h_bits(r0);
+            const uint16_t k1_bits = hix2_f2h_bits(r1);
+            const uint16_t v0_bits = v_ptr[tid];
+            const uint16_t v1_bits = v_ptr[tid + 128u];
+            if (v_blk >= 0) {
+                const uint64_t dst_off = static_cast<uint64_t>(v_blk) * 2u * pool_stride + intra_off;
+                G_PTR(uint16_t) k_dst = reinterpret_cast<G_PTR(uint16_t)>(args.kv_pool_va) + dst_off;
+                G_PTR(uint16_t) v_dst = k_dst + pool_stride;
+                k_dst[idx0] = k0_bits;
+                k_dst[idx1] = k1_bits;
+                v_dst[tid] = v0_bits;
+                v_dst[tid + 128u] = v1_bits;
+            }
+            if (has_host) {
+                const uint64_t dst_off = static_cast<uint64_t>(blk) * 2u * pool_stride + intra_off;
+                G_PTR(uint16_t) k_dst_h = reinterpret_cast<G_PTR(uint16_t)>(args.kv_host_pool_va) + dst_off;
+                G_PTR(uint16_t) v_dst_h = k_dst_h + pool_stride;
+                k_dst_h[idx0] = k0_bits;
+                k_dst_h[idx1] = k1_bits;
+                v_dst_h[tid] = v0_bits;
+                v_dst_h[tid + 128u] = v1_bits;
+            }
         } else {
             constexpr uint64_t rec_bytes = 288ull;
-            const uint64_t k_rec_idx = static_cast<uint64_t>(blk) * 2u * pool_recs +
-                                       static_cast<uint64_t>(kh) * args.block_size + slot;
-            G_PTR(uint8_t) k_rec = reinterpret_cast<G_PTR(uint8_t)>(args.kv_pool_va) + k_rec_idx * rec_bytes;
-            G_PTR(uint8_t) v_rec = k_rec + pool_recs * rec_bytes;
-
-            hix2_kv_quant_group32_write(r0, idx0 >> 5, idx0 & 31u, 256u, k_rec);
-            hix2_kv_quant_group32_write(r1, idx1 >> 5, idx1 & 31u, 256u, k_rec);
+            const uint64_t intra_rec = static_cast<uint64_t>(kh) * args.block_size + slot;
+            G_PTR(uint8_t) k_rec = nullptr;
+            G_PTR(uint8_t) v_rec = nullptr;
+            if (v_blk >= 0) {
+                const uint64_t k_rec_idx = static_cast<uint64_t>(v_blk) * 2u * pool_recs + intra_rec;
+                k_rec = reinterpret_cast<G_PTR(uint8_t)>(args.kv_pool_va) + k_rec_idx * rec_bytes;
+                v_rec = k_rec + pool_recs * rec_bytes;
+            }
+            G_PTR(uint8_t) k_rec_h = nullptr;
+            G_PTR(uint8_t) v_rec_h = nullptr;
+            if (has_host) {
+                const uint64_t k_rec_idx_h = static_cast<uint64_t>(blk) * 2u * pool_recs + intra_rec;
+                k_rec_h = reinterpret_cast<G_PTR(uint8_t)>(args.kv_host_pool_va) + k_rec_idx_h * rec_bytes;
+                v_rec_h = k_rec_h + pool_recs * rec_bytes;
+            }
+            hix2_kv_quant_group32_dual_write(r0, idx0 >> 5, idx0 & 31u, 256u, k_rec, k_rec_h);
+            hix2_kv_quant_group32_dual_write(r1, idx1 >> 5, idx1 & 31u, 256u, k_rec, k_rec_h);
             const float v0 = hix2_h_bits2f(v_ptr[tid]);
             const float v1 = hix2_h_bits2f(v_ptr[tid + 128u]);
-            hix2_kv_quant_group32_write(v0, static_cast<uint32_t>(wave), static_cast<uint32_t>(lane), 256u, v_rec);
-            hix2_kv_quant_group32_write(v1, static_cast<uint32_t>(wave) + 4u, static_cast<uint32_t>(lane), 256u, v_rec);
+            hix2_kv_quant_group32_dual_write(v0, static_cast<uint32_t>(wave), static_cast<uint32_t>(lane), 256u, v_rec, v_rec_h);
+            hix2_kv_quant_group32_dual_write(v1, static_cast<uint32_t>(wave) + 4u, static_cast<uint32_t>(lane), 256u, v_rec, v_rec_h);
         }
     }
 }
@@ -334,7 +370,7 @@ void hix2_qwen4_qsa_attn_f16(Hix2Qwen4QsaAttnArgs args) {
         args.block_size, args.compress_ratio, args.max_sel_blocks, args.use_sparse,
         args.attn_scale, args.kv_mode,
         args.q_va, args.gate_va, args.kv_pool_va, args.block_table_va,
-        args.sel_blocks_va, args.sel_counts_va, args.out_va, 0ull, 0ull);
+        args.sel_blocks_va, args.sel_counts_va, args.out_va, 0ull, 0ull, args.kv_res_va);
 }
 
 extern "C" __global__ __launch_bounds__(256)
@@ -350,7 +386,7 @@ void hix2_qwen4_qsa_attn_split_f16(Hix2Qwen4QsaAttnSplitArgs args) {
         args.block_size, args.compress_ratio, args.max_sel_blocks, args.use_sparse,
         args.attn_scale, args.kv_mode,
         args.q_va, 0ull, args.kv_pool_va, args.block_table_va,
-        args.sel_blocks_va, args.sel_counts_va, 0ull, args.partial_ml_va, args.partial_acc_va);
+        args.sel_blocks_va, args.sel_counts_va, 0ull, args.partial_ml_va, args.partial_acc_va, args.kv_res_va);
 }
 
 extern "C" __global__ __launch_bounds__(128)
@@ -531,7 +567,7 @@ void hix2_qwen4_qsa_attn_prefill_f16(Hix2Qwen4QsaAttnArgs args) {
         args.block_size, args.compress_ratio, args.max_sel_blocks, args.use_sparse,
         args.attn_scale, args.kv_mode,
         args.q_va, args.gate_va, args.kv_pool_va, args.block_table_va,
-        args.sel_blocks_va, args.sel_counts_va, args.out_va, 0ull, 0ull);
+        args.sel_blocks_va, args.sel_counts_va, args.out_va, 0ull, 0ull, args.kv_res_va);
 }
 
 extern "C" __global__ __launch_bounds__(HIX2_QSA_PREFILL_THREADS, 2)
@@ -549,7 +585,7 @@ void hix2_qwen4_qsa_attn_prefill_split_f16(Hix2Qwen4QsaAttnSplitArgs args) {
         args.block_size, args.compress_ratio, args.max_sel_blocks, args.use_sparse,
         args.attn_scale, args.kv_mode,
         args.q_va, 0ull, args.kv_pool_va, args.block_table_va,
-        args.sel_blocks_va, args.sel_counts_va, 0ull, args.partial_ml_va, args.partial_acc_va);
+        args.sel_blocks_va, args.sel_counts_va, 0ull, args.partial_ml_va, args.partial_acc_va, args.kv_res_va);
 }
 
 #if defined(HIX2_RDNA3)

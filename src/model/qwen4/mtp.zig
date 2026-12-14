@@ -939,6 +939,7 @@ pub const MtpRuntime = struct {
         for (self.ranks) |*rr| {
             if (sl_idx < self.slots.len) {
                 rr.kv_pager.freeSequence(sl_idx);
+                if (rr.qsa_kvstream) |*mqs| mqs.onFreeSlot(sl_idx);
             }
         }
     }
@@ -1177,11 +1178,16 @@ pub const MtpRuntime = struct {
             }
             if (rr.qsa_kvstream) |*mqs| {
                 if (mtp_stage_active) {
-                    const sc = try mqs.buildAndUploadCompactedStage(&rr.kv_pager, slot_step_arr[0..items.len], pos_step_arr[0..items.len], end_step_arr[0..items.len]);
+                    const sc = (if (items.len == 1)
+                        try mqs.tryBuildAndUploadInRingPrefill(&rr.kv_pager, slot_step_arr[0], pos_step_arr[0], end_step_arr[0])
+                    else
+                        null) orelse try mqs.buildAndUploadCompactedStage(&rr.kv_pager, slot_step_arr[0..items.len], pos_step_arr[0..items.len], end_step_arr[0..items.len]);
                     mqs.ring_dirty = true;
                     mtp_stage_counts[r] = sc;
                 } else if (mqs.ring_dirty) {
-                    try mqs.submitResetRingAllLayers(engine.device, rk.q, rk.k.qsa_kv_reset_ring, q_pipe);
+                    if (!try mqs.seedRingMapsFromInRingPrefill(engine.device, &rr.kv_pager)) {
+                        try mqs.submitResetRingAllLayers(engine.device, rk.q, rk.k.qsa_kv_reset_ring, q_pipe);
+                    }
                 }
             }
             if (rr.tok_ids_host.host_ptr) |hp| {
@@ -1284,6 +1290,19 @@ pub const MtpRuntime = struct {
         if (src_mode == 255) src_is_graphable = false;
         if (need_sfence) {
             asm volatile ("sfence" ::: .{ .memory = true });
+        }
+        if (mtp_stage_active) {
+            for (0..w) |r| {
+                const rk = engine.rankAt(r);
+                const rr = &self.ranks[r];
+                if (rr.qsa_kvstream) |*mqs| {
+                    if (mtp_stage_counts[r]) |sc| {
+                        if (sc.n_copy > 0) {
+                            try mqs.submitLayerStageCopy(engine.device, rk.k.qsa_kv_stage_copy, 0, sc.n_copy, &.{}, &mqs.stage_done_sigs[0]);
+                        }
+                    }
+                }
+            }
         }
 
         const can_use_graph = engine.cfg.enable_graphs and !mtp_stage_active and
@@ -1455,8 +1474,9 @@ pub const MtpRuntime = struct {
                 const m_is_stage = m_is_stream and (mtp_stage_counts[r] != null);
                 const m_stage_n = if (mtp_stage_counts[r]) |sc| sc.n_active else 0;
                 const m_stage_copy = if (mtp_stage_counts[r]) |sc| sc.n_copy else 0;
+                const m_stage_in_ring = if (mtp_stage_counts[r]) |sc| sc.in_ring else false;
                 const qsa_kv_va: u64 = if (rr.qsa_kvstream) |*mqs|
-                    (if (m_is_stage) mqs.stageVa() else mqs.ringLayerVa(0))
+                    (if (m_is_stage and !m_stage_in_ring) mqs.stageVa() else mqs.ringLayerVa(0))
                 else
                     rr.kv_pager.kv_pool_slices[0].va;
                 const qsa_kv_res_va: u64 = if (rr.qsa_kvstream) |*mqs|
@@ -1471,7 +1491,6 @@ pub const MtpRuntime = struct {
                     0;
                 if (m_is_stage and m_stage_copy > 0) {
                     const mqs = &(rr.qsa_kvstream.?);
-                    try mqs.submitLayerStageCopy(engine.device, rk.k.qsa_kv_stage_copy, 0, m_stage_copy, &.{}, &mqs.stage_done_sigs[0]);
                     try engine.device.submitBarrierEx(
                         rk.q,
                         &.{ mqs.stage_done_sigs[0] },

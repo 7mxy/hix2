@@ -286,6 +286,8 @@ pub const QsaKvStream = struct {
 
     ring_dirty: bool = false,
     last_stage_num_active: u32 = 0,
+    in_ring_prefill_slot: ?usize = null,
+    in_ring_prefill_end_pos: u32 = 0,
     stats: Stats = .{},
 
     pub fn init(
@@ -627,7 +629,161 @@ pub const QsaKvStream = struct {
     pub const StageCounts = struct {
         n_active: u32,
         n_copy: u32,
+        in_ring: bool = false,
     };
+
+    pub fn clearInRingPrefill(self: *QsaKvStream) void {
+        self.in_ring_prefill_slot = null;
+        self.in_ring_prefill_end_pos = 0;
+    }
+
+    pub fn onFreeSlot(self: *QsaKvStream, slot_idx: usize) void {
+        if (self.in_ring_prefill_slot) |s| {
+            if (s == slot_idx) self.clearInRingPrefill();
+        }
+    }
+
+    /// Direct in-ring Stage Mode for single-sequence prefill fitting within `n_ring_slots`:
+    /// maps logical block `lb` directly to physical ring slot `lb` across all QSA layers so
+    /// chunked prefill writes directly into `ringLayerVa(l)` with zero host<->VRAM `stage_copy`
+    /// PCIe traffic, and decode can immediately warm-seed ring maps via `seedRingMapsFromInRingPrefill`.
+    pub fn tryBuildAndUploadInRingPrefill(
+        self: *QsaKvStream,
+        kp: *const KvPagerMod.KvPager,
+        slot_idx: usize,
+        pos_start: u32,
+        end_pos: usize,
+    ) !?StageCounts {
+        if (end_pos == 0) return null;
+        const bs: usize = @intCast(self.cfg.block_size);
+        const n_host = self.cfg.n_host_blocks;
+        const cap = self.cfg.stage_cap_blocks;
+        const end_blks: usize = (end_pos + bs - 1) / bs;
+        if (end_blks == 0 or end_blks > self.cfg.n_ring_slots) return null;
+        if (cap > 0 and end_blks > cap) return null;
+
+        const cont_ok = (pos_start == 0) or
+            (self.in_ring_prefill_slot != null and self.in_ring_prefill_slot.? == slot_idx and self.in_ring_prefill_end_pos == pos_start);
+        if (!cont_ok) return null;
+
+        const max_l0 = kp.maxLogicalBlocksForLayer(0);
+        if (end_blks > max_l0) return null;
+        const row0 = kp.host_tables[0][slot_idx * max_l0 ..];
+        for (0..end_blks) |lb| {
+            const b = row0[lb];
+            if (b == KvPagerMod.TAP_NONE or b >= n_host) return null;
+        }
+        for (1..self.cfg.num_qsa_layers) |l| {
+            const max_l = kp.maxLogicalBlocksForLayer(l);
+            if (end_blks > max_l) return null;
+            const row = kp.host_tables[l][slot_idx * max_l ..];
+            for (0..end_blks) |lb| {
+                if (row[lb] != row0[lb]) return null;
+            }
+        }
+
+        @memset(self.host_stage_map, -1);
+        for (0..end_blks) |lb| {
+            self.host_stage_map[row0[lb]] = @intCast(lb);
+        }
+        if (cap > 0) {
+            self.stage_bt_item_offs[0] = 0;
+            for (0..self.cfg.num_qsa_layers) |l| {
+                const dst_layer = self.host_stage_bt[l * end_blks ..][0..end_blks];
+                for (0..end_blks) |lb| {
+                    dst_layer[lb] = @intCast(lb);
+                }
+            }
+        }
+        self.last_stage_item_off = end_blks;
+
+        if (self.device) |dev| {
+            if (self.maps_vram_buf) |mb| {
+                try dev.copyH2D(mb, self.stage_map_off, std.mem.sliceAsBytes(self.host_stage_map));
+                if (cap > 0) {
+                    const bt_elems = self.cfg.num_qsa_layers * end_blks;
+                    try dev.copyH2D(
+                        mb,
+                        self.stage_bt_off,
+                        std.mem.sliceAsBytes(self.host_stage_bt[0..bt_elems]),
+                    );
+                }
+            }
+        } else if (self.emu_maps) |em| {
+            const dst: [*]i32 = @ptrCast(@alignCast(em.ptr + self.stage_map_off));
+            @memcpy(dst[0..n_host], self.host_stage_map);
+            if (cap > 0) {
+                const dst_u32: [*]u32 = @ptrCast(@alignCast(em.ptr + self.stage_bt_off));
+                const bt_elems = self.cfg.num_qsa_layers * end_blks;
+                @memcpy(dst_u32[0..bt_elems], self.host_stage_bt[0..bt_elems]);
+            }
+        }
+
+        self.in_ring_prefill_slot = slot_idx;
+        self.in_ring_prefill_end_pos = @intCast(end_pos);
+        self.ring_dirty = true;
+        self.last_stage_num_active = @intCast(end_blks);
+        self.stats.stage_steps += 1;
+        return .{ .n_active = @intCast(end_blks), .n_copy = 0, .in_ring = true };
+    }
+
+    /// Warm-seed ring residency tables (`res`, `slot_block`, `slot_state`, `ctl`) from an
+    /// active in-ring direct prefill so the following decode/verify steps hit 100% resident
+    /// VRAM ring slots without a full reset or cold PCIe miss copies.
+    pub fn seedRingMapsFromInRingPrefill(
+        self: *QsaKvStream,
+        device: ?hal.DeviceHAL,
+        kp: *const KvPagerMod.KvPager,
+    ) !bool {
+        const si = self.in_ring_prefill_slot orelse return false;
+        if (self.in_ring_prefill_end_pos == 0) return false;
+        const bs: usize = @intCast(self.cfg.block_size);
+        const end_blks: usize = (@as(usize, self.in_ring_prefill_end_pos) + bs - 1) / bs;
+        if (end_blks == 0 or end_blks > self.cfg.n_ring_slots) {
+            self.clearInRingPrefill();
+            return false;
+        }
+        const n_host = self.cfg.n_host_blocks;
+        const n_slots = self.cfg.n_ring_slots;
+
+        const seed_buf = try self.allocator.alloc(u8, self.stage_map_off);
+        defer self.allocator.free(seed_buf);
+        @memset(seed_buf, 0);
+
+        const next_hand: i32 = if (end_blks < n_slots) @intCast(end_blks) else 0;
+        for (0..self.cfg.num_qsa_layers) |l| {
+            const lo = self.layer_offs[l];
+            const res_i32: [*]i32 = @ptrCast(@alignCast(seed_buf.ptr + lo.res_off));
+            @memset(res_i32[0..n_host], -1);
+            const sb_i32: [*]i32 = @ptrCast(@alignCast(seed_buf.ptr + lo.slot_block_off));
+            @memset(sb_i32[0..n_slots], -1);
+            const ctl_i32: [*]i32 = @ptrCast(@alignCast(seed_buf.ptr + lo.ctl_off));
+            ctl_i32[1] = next_hand;
+
+            const max_l = kp.maxLogicalBlocksForLayer(l);
+            const row = kp.host_tables[l][si * max_l ..];
+            for (0..@min(end_blks, max_l)) |lb| {
+                const b = row[lb];
+                if (b != KvPagerMod.TAP_NONE and b < n_host) {
+                    res_i32[b] = @intCast(lb);
+                    sb_i32[lb] = @intCast(b);
+                }
+            }
+        }
+
+        if (device) |dev| {
+            if (self.maps_vram_buf) |mb| {
+                try dev.copyH2D(mb, 0, seed_buf);
+            }
+        } else if (self.emu_maps) |em| {
+            @memcpy(em[0..self.stage_map_off], seed_buf);
+        }
+
+        self.ring_dirty = false;
+        self.clearInRingPrefill();
+        self.stats.ring_resets += 1;
+        return true;
+    }
 
     /// Build compacted active-block schedule across all QSA layers and all sequences
     /// in the step. Existing blocks (`lb < ceil(pos_start / block_size)`) are placed
@@ -641,6 +797,7 @@ pub const QsaKvStream = struct {
         seq_pos_starts: []const u32,
         seq_end_positions: []const usize,
     ) !StageCounts {
+        self.clearInRingPrefill();
         std.debug.assert(seq_slots.len == seq_end_positions.len);
         std.debug.assert(seq_pos_starts.len == seq_end_positions.len);
         const bs: usize = @intCast(self.cfg.block_size);
@@ -771,6 +928,7 @@ pub const QsaKvStream = struct {
         reset_kern: hal.KernelDesc,
         opts: hal.DispatchOpts,
     ) !void {
+        self.clearInRingPrefill();
         const n_blk: u32 = @intCast(self.cfg.n_host_blocks);
         const n_slt: u32 = @intCast(self.cfg.n_ring_slots);
         const gx: u32 = @max(@as(u32, 1), (@max(n_blk, n_slt * 2) + 255) / 256);
@@ -1125,6 +1283,50 @@ test "QsaKvStream host-emulated init, compacted stage builder, and CLOCK oracle"
     const stg_cont = try stream.buildAndUploadCompactedStage(&kp, &.{ 0, 1 }, &.{ 48, 0 }, &.{ 64, 32 });
     try std.testing.expectEqual(@as(u32, 6), stg_cont.n_active);
     try std.testing.expectEqual(@as(u32, 3), stg_cont.n_copy); // seq 0 blocks 0..2 need host->VRAM copy
+
+    // Test 2-chunk in-ring direct prefill + warm ring map seeding (0 misses after prefill)
+    var ring_stream = try QsaKvStream.init(alloc, null, null, .{
+        .num_qsa_layers = 2,
+        .n_host_blocks = n_blocks,
+        .n_ring_slots = n_slots,
+        .stage_cap_blocks = 32,
+        .block_bytes = 256,
+        .max_items = 4,
+    });
+    defer ring_stream.deinit();
+
+    const ir0 = (try ring_stream.tryBuildAndUploadInRingPrefill(&kp, 0, 0, 48)).?;
+    try std.testing.expect(ir0.in_ring);
+    try std.testing.expectEqual(@as(u32, 3), ir0.n_active);
+    try std.testing.expectEqual(@as(u32, 0), ir0.n_copy);
+
+    const ir1 = (try ring_stream.tryBuildAndUploadInRingPrefill(&kp, 0, 48, 64)).?;
+    try std.testing.expect(ir1.in_ring);
+    try std.testing.expectEqual(@as(u32, 4), ir1.n_active);
+    try std.testing.expectEqual(@as(u32, 0), ir1.n_copy);
+
+    const seeded = try ring_stream.seedRingMapsFromInRingPrefill(null, &kp);
+    try std.testing.expect(seeded);
+    try std.testing.expect(!ring_stream.ring_dirty);
+
+    const em = ring_stream.emu_maps.?;
+    const l0 = ring_stream.layer_offs[0];
+    const r0_res: []i32 = @ptrCast(@alignCast(em[l0.res_off .. l0.res_off + ring_stream.res_stride_bytes]));
+    const r0_sb: [*]i32 = @ptrCast(@alignCast(em.ptr + l0.slot_block_off));
+    const r0_ss: [*]i32 = @ptrCast(@alignCast(em.ptr + l0.slot_state_off));
+    const r0_ctl: [*]i32 = @ptrCast(@alignCast(em.ptr + l0.ctl_off));
+    const r0_mb: [*]i32 = @ptrCast(@alignCast(em.ptr + l0.miss_block_off));
+    const r0_ms: [*]i32 = @ptrCast(@alignCast(em.ptr + l0.miss_slot_off));
+    const seq0_blks = [_]i32{
+        @intCast(kp.host_tables[0][0]),
+        @intCast(kp.host_tables[0][1]),
+        @intCast(kp.host_tables[0][2]),
+        @intCast(kp.host_tables[0][3]),
+    };
+    try resolveSerialRef(alloc, &seq0_blks, r0_res, r0_sb[0..n_slots], r0_ss[0 .. n_slots * 2], r0_ctl[0..CTL_LEN], r0_mb[0..pow2Ceil(n_slots)], r0_ms[0..n_slots]);
+    try std.testing.expectEqual(@as(i32, 4), r0_ctl[5]); // all 4 blocks hit
+    try std.testing.expectEqual(@as(i32, 0), r0_ctl[6]); // 0 misses
+    try std.testing.expectEqual(@as(i32, 0), r0_ctl[3]); // 0 overflow
 
     // Test serial CLOCK oracle: identity fill -> heat up -> CLOCK eviction -> overflow latch
     const res = try alloc.alloc(i32, n_blocks);

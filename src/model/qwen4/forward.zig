@@ -3421,8 +3421,9 @@ pub fn submitLayerQsa(
         const is_stage = is_stream and (qsa_stage_counts != null);
         const stage_n_active: u32 = if (qsa_stage_counts) |sc| sc.n_active else 0;
         const stage_n_copy: u32 = if (qsa_stage_counts) |sc| sc.n_copy else 0;
+        const stage_in_ring: bool = if (qsa_stage_counts) |sc| sc.in_ring else false;
         const qsa_kv_va: u64 = if (rk.qsa_kvstream.*) |*qs|
-            (if (is_stage) qs.stageVa() else qs.ringLayerVa(lw.sub_idx))
+            (if (is_stage and !stage_in_ring) qs.stageVa() else qs.ringLayerVa(lw.sub_idx))
         else
             kp.kv_pool_slices[lw.sub_idx].va;
         const qsa_kv_res_va: u64 = if (rk.qsa_kvstream.*) |*qs|
@@ -5198,11 +5199,17 @@ fn forwardBatchImpl(
         if (rk.qsa_kvstream.*) |*qs| {
             if (qsa_stage_active) {
                 const kp_s = &(rk.kv_pager.*.?);
-                const sc = try qs.buildAndUploadCompactedStage(kp_s, slot_step_arr[0..items.len], pos_step_arr[0..items.len], end_step_arr[0..items.len]);
+                const sc = (if (items.len == 1)
+                    try qs.tryBuildAndUploadInRingPrefill(kp_s, slot_step_arr[0], pos_step_arr[0], end_step_arr[0])
+                else
+                    null) orelse try qs.buildAndUploadCompactedStage(kp_s, slot_step_arr[0..items.len], pos_step_arr[0..items.len], end_step_arr[0..items.len]);
                 qs.ring_dirty = true;
                 rank_stage_counts[r] = sc;
             } else if (qs.ring_dirty) {
-                try qs.submitResetRingAllLayers(self.device, rk.q, rk.k.qsa_kv_reset_ring, q_pipe);
+                const kp_s = &(rk.kv_pager.*.?);
+                if (!try qs.seedRingMapsFromInRingPrefill(self.device, kp_s)) {
+                    try qs.submitResetRingAllLayers(self.device, rk.q, rk.k.qsa_kv_reset_ring, q_pipe);
+                }
             }
         }
         if (self.step_io_bufs[r]) |io_buf| {

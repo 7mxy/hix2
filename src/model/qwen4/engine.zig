@@ -278,18 +278,23 @@ pub const Qwen4Engine = struct {
         }
         if (!need_reset) return;
         try self.drainInflightPrefill();
+        var rank_needs_wait: [abi.HIX2_TP_MAX_WORLD]bool = @splat(false);
         for (0..self.tp_world) |r| {
             const rk = self.rankAt(r);
             if (rk.qsa_kvstream.*) |*qs| {
                 if (qs.ring_dirty) {
+                    if (rk.kv_pager.*) |*kp| {
+                        if (try qs.seedRingMapsFromInRingPrefill(self.device, kp)) continue;
+                    }
                     try qs.submitResetRingAllLayers(self.device, rk.q, rk.k.qsa_kv_reset_ring, types.q_pipe);
                     try self.device.submitBarrier(rk.q, &.{}, rk.sig);
+                    rank_needs_wait[r] = true;
                 }
             }
         }
         for (0..self.tp_world) |r| {
-            const rk = self.rankAt(r);
-            if (rk.qsa_kvstream.* != null) {
+            if (rank_needs_wait[r]) {
+                const rk = self.rankAt(r);
                 try self.device.waitSignal(rk.q, rk.sig, 5_000_000_000);
             }
         }
@@ -1695,6 +1700,7 @@ pub const Qwen4Engine = struct {
         for (0..self.tp_world) |r| {
             const rk = self.rankAt(r);
             if (rk.kv_pager.*) |*kp| kp.freeSequence(slot_idx);
+            if (rk.qsa_kvstream.*) |*qs| qs.onFreeSlot(slot_idx);
         }
     }
 

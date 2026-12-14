@@ -1950,6 +1950,14 @@ struct Qwen4V6Pre20_18 {
     }
 };
 
+#if defined(__gfx1100__) || defined(__gfx1101__) || defined(__gfx1151__)
+static constexpr int kQwen4V6CoopBatch4 = 2;
+static constexpr int kQwen4V6CoopBatch2 = 1;
+#else
+static constexpr int kQwen4V6CoopBatch4 = 4;
+static constexpr int kQwen4V6CoopBatch2 = 2;
+#endif
+
 template <int BATCH_W, typename GetDesc, typename StepTileFn, typename FlushBlkFn, typename FlushTailFn>
 __device__ __forceinline__ void qwen4_v6_run_coop_kt(
     GetDesc&& get_desc,
@@ -2201,7 +2209,7 @@ __device__ __forceinline__ float qwen4_v6_gemv_coop_accum(
     uint32_t lane) {
     float acc = 0.0f;
     int32_t iacc = 0;
-    qwen4_v6_run_coop_kt<4>(
+    qwen4_v6_run_coop_kt<kQwen4V6CoopBatch4>(
         [&]() __attribute__((always_inline)) {
             return reinterpret_cast<G_CPTR(Hix2Hi2V6Desc)>(s_v6_slot[vw].desc_va);
         },
@@ -2430,7 +2438,7 @@ __device__ __forceinline__ float qwen4_v6_gemm_coop_1_fn(
     const uint32_t x_row_off = xr * k_cols + (lane & 1u) * 8u;
     G_CPTR(int8_t) x_i8_base = allow_lds ? nullptr : (reinterpret_cast<G_CPTR(int8_t)>(x_i8_va) + x_row_off);
 
-    qwen4_v6_run_coop_kt<4>(
+    qwen4_v6_run_coop_kt<kQwen4V6CoopBatch4>(
         [&]() __attribute__((always_inline)) {
             return desc;
         },
@@ -2497,7 +2505,7 @@ __device__ __forceinline__ V6Reduced6 qwen4_v6_gemm_coop_m_fn(
     G_CPTR(int8_t) x_i8_base = reinterpret_cast<G_CPTR(int8_t)>(smem.sk.m_slot[vw].x_i8_va) + half_off;
     L_CPTR(int8_t) x_lds_base = reinterpret_cast<L_CPTR(int8_t)>(smem.sk.x_i8) + half_off;
 
-    qwen4_v6_run_coop_kt<2>(
+    qwen4_v6_run_coop_kt<kQwen4V6CoopBatch2>(
         [&]() __attribute__((always_inline)) {
             return reinterpret_cast<G_CPTR(Hix2Hi2V6Desc)>(smem.sk.m_slot[vw].desc_va);
         },

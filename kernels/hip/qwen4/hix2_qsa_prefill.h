@@ -2983,6 +2983,7 @@ struct alignas(16) QsaPrefillBm16Lds {
     } sKV; // 20,096 B
     alignas(16) float s_m_run[kRows];                   // 256 B
     alignas(16) float s_l_run[kRows];                   // 256 B
+    alignas(16) float s_q_sum[kRows][8];                // 2,048 B
 #endif
     alignas(16) uint32_t s_blk_mask_u32[kBlkMaskWords]; // 4,096 B (RDNA3) / 8,192 B (RDNA2)
     alignas(16) uint32_t s_comp_blk[kCompCap];          // 2,112 B
@@ -3152,7 +3153,7 @@ __device__ __forceinline__ void hix2_qsa_prefill_bm16_core(
                 QsaPrefillBm16Lds::kStepBlks,
                 QsaPrefillBm16Lds::kWaves>(
                 pm, s_lds.sp_st, s_lds.s_blk_mask_u32, s_lds.s_comp_blk, s_kp, s_km, s_lds.s_wave_scan,
-                s_lds.s_tail_sel_u32, tid, chunk_br);
+                s_lds.s_tail_sel_u32, tid, ntok);
         }
         if (tile_n == 0u) break;
         if (pm.use_sparse == 0u) hix2_lds_barrier();
@@ -3624,7 +3625,6 @@ __device__ __forceinline__ void hix2_qsa_prefill_bm16_rdna2_pass(
     }
 
     uint32_t tqg_packed = 0u;
-    float q_sum[kMaxPasses];
     float q_sc[kMaxPasses];
     uint32_t q_i8[kMaxPasses][8];
     #pragma unroll
@@ -3633,7 +3633,6 @@ __device__ __forceinline__ void hix2_qsa_prefill_bm16_rdna2_pass(
         const uint32_t tq = rr / gqa;
         const uint32_t g = rr - tq * gqa;
         tqg_packed |= ((tq << 3) | g) << (p * 10u);
-        q_sum[p] = 0.0f;
         q_sc[p] = 0.0f;
         #pragma unroll
         for (int u = 0; u < 8; ++u) q_i8[p][u] = 0u;
@@ -3657,7 +3656,7 @@ __device__ __forceinline__ void hix2_qsa_prefill_bm16_rdna2_pass(
                         q_max = fmaxf(q_max, fmaxf(fabsf(a0), fabsf(a1)));
                     }
                 }
-                q_sum[p] = qs;
+                s_lds.s_q_sum[rr][kg] = qs;
                 q_sc[p] = q_max * (1.0f / 127.0f);
                 const float inv_q = (q_max > 0.0f) ? (127.0f / q_max) : 0.0f;
                 #pragma unroll
@@ -3894,7 +3893,7 @@ __device__ __forceinline__ void hix2_qsa_prefill_bm16_rdna2_pass(
                     for (uint32_t j = 0u; j < 8u; ++j) {
                         float k_sc = 0.0f, k_zp = 0.0f;
                         hix2_unpack_h2_word(meta_w[j], k_sc, k_zp);
-                        d[j] = fmaf(static_cast<float>(idot[j]) * q_sc[p], k_sc, q_sum[p] * k_zp);
+                        d[j] = fmaf(static_cast<float>(idot[j]) * q_sc[p], k_sc, s_lds.s_q_sum[rr][kg_q] * k_zp);
                     }
                     float h4[4];
                     #pragma unroll
@@ -4023,11 +4022,11 @@ __device__ __forceinline__ void hix2_qsa_prefill_bm16_rdna2_pass(
                 const uint32_t p1 = __builtin_amdgcn_perm(vb.x, va.x, 0x07060302u);
                 const uint32_t p2 = __builtin_amdgcn_perm(vb.y, va.y, 0x05040100u);
                 const uint32_t p3 = __builtin_amdgcn_perm(vb.y, va.y, 0x07060302u);
+                *reinterpret_cast<uint4*>(&sKV.sV_half[m][d8 >> 2][(d8 & 3u) * 8u]) = make_uint4(p0, p1, p2, p3);
                 const uint32_t p4 = __builtin_amdgcn_perm(vb.z, va.z, 0x05040100u);
                 const uint32_t p5 = __builtin_amdgcn_perm(vb.z, va.z, 0x07060302u);
                 const uint32_t p6 = __builtin_amdgcn_perm(vb.w, va.w, 0x05040100u);
                 const uint32_t p7 = __builtin_amdgcn_perm(vb.w, va.w, 0x07060302u);
-                *reinterpret_cast<uint4*>(&sKV.sV_half[m][d8 >> 2][(d8 & 3u) * 8u]) = make_uint4(p0, p1, p2, p3);
                 *reinterpret_cast<uint4*>(&sKV.sV_half[m][d8 >> 2][(d8 & 3u) * 8u + 4u]) = make_uint4(p4, p5, p6, p7);
                 hix2_lds_barrier();
 
@@ -4059,6 +4058,7 @@ __device__ __forceinline__ void hix2_qsa_prefill_bm16_rdna2_pass(
                             o_acc[p][i][2] = hix2_dot2_u32(pwl[p], vw.z, o_acc[p][i][2]);
                             o_acc[p][i][3] = hix2_dot2_u32(pwl[p], vw.w, o_acc[p][i][3]);
                         }
+                        __builtin_amdgcn_sched_barrier(0);
                     }
                 }
                 hix2_lds_barrier();
@@ -4782,11 +4782,11 @@ __device__ __forceinline__ void hix2_qsa_prefill_bm16_rdna2_p1(
                 const uint32_t p1 = __builtin_amdgcn_perm(vb.x, va.x, 0x07060302u);
                 const uint32_t p2 = __builtin_amdgcn_perm(vb.y, va.y, 0x05040100u);
                 const uint32_t p3 = __builtin_amdgcn_perm(vb.y, va.y, 0x07060302u);
+                *reinterpret_cast<uint4*>(&sKV.sV_half[m][d8 >> 2][(d8 & 3u) * 8u]) = make_uint4(p0, p1, p2, p3);
                 const uint32_t p4 = __builtin_amdgcn_perm(vb.z, va.z, 0x05040100u);
                 const uint32_t p5 = __builtin_amdgcn_perm(vb.z, va.z, 0x07060302u);
                 const uint32_t p6 = __builtin_amdgcn_perm(vb.w, va.w, 0x05040100u);
                 const uint32_t p7 = __builtin_amdgcn_perm(vb.w, va.w, 0x07060302u);
-                *reinterpret_cast<uint4*>(&sKV.sV_half[m][d8 >> 2][(d8 & 3u) * 8u]) = make_uint4(p0, p1, p2, p3);
                 *reinterpret_cast<uint4*>(&sKV.sV_half[m][d8 >> 2][(d8 & 3u) * 8u + 4u]) = make_uint4(p4, p5, p6, p7);
                 hix2_lds_barrier();
 

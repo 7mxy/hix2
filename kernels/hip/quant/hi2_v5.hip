@@ -288,10 +288,6 @@ __device__ __forceinline__ void hix2_v5_fwht_quant_rot128_fast(
             if (has_ics) iv0 = *reinterpret_cast<G_CPTR(uint4)>(ics + bc0);
             float a0[8];
             hix2_v5_decode_8_elems<SwMode>(gv0, uv0, has_ics, iv0, bc0, col_off, seed, gate_cap, up_cap, a0);
-            const uint4 gv1 = *reinterpret_cast<G_CPTR(uint4)>(gp + bc1);
-            const uint4 uv1 = *reinterpret_cast<G_CPTR(uint4)>(up + bc1);
-            uint4 iv1 = make_uint4(0u, 0u, 0u, 0u);
-            if (has_ics) iv1 = *reinterpret_cast<G_CPTR(uint4)>(ics + bc1);
             hix2_v5_fwht128_dualtile_regs(a0, lane);
             #pragma unroll
             for (int i = 0; i < 4; ++i) {
@@ -299,6 +295,10 @@ __device__ __forceinline__ void hix2_v5_fwht_quant_rot128_fast(
                 regs[1][i] = a0[i + 4];
                 am = fmaxf(am, fmaxf(fabsf(a0[i]), fabsf(a0[i + 4])));
             }
+            const uint4 gv1 = *reinterpret_cast<G_CPTR(uint4)>(gp + bc1);
+            const uint4 uv1 = *reinterpret_cast<G_CPTR(uint4)>(up + bc1);
+            uint4 iv1 = make_uint4(0u, 0u, 0u, 0u);
+            if (has_ics) iv1 = *reinterpret_cast<G_CPTR(uint4)>(ics + bc1);
             float a1[8];
             hix2_v5_decode_8_elems<SwMode>(gv1, uv1, has_ics, iv1, bc1, col_off, seed, gate_cap, up_cap, a1);
             hix2_v5_fwht128_dualtile_regs(a1, lane);
@@ -596,7 +596,14 @@ __device__ __forceinline__ void hix2_v5_fwht_quant_general(
     }
 }
 
+#if defined(__gfx1100__) || defined(__gfx1101__) || defined(__gfx1151__)
+#pragma clang diagnostic push
+#pragma clang diagnostic ignored "-Wdeprecated-declarations"
+extern "C" __global__ __launch_bounds__(256) __attribute__((amdgpu_num_vgpr(64)))
+#pragma clang diagnostic pop
+#else
 extern "C" __global__ __launch_bounds__(256)
+#endif
 void hix2_v5_fwht_quant_i8(Hix2FwhtQuantI8Args args) {
     const uint32_t pid = static_cast<uint32_t>(blockIdx.x);
     if (pid >= args.n_rows) return;

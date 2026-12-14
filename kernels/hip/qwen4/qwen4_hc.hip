@@ -657,7 +657,6 @@ void hix2_qwen4_hc_combine_norm_quant_inj_f16(Hix2Qwen4HcCombineNormQuantInjArgs
                     row_max = fmaxf(row_max, fmaxf(fabsf(h0), fabsf(h1)));
                 }
                 const uint4 sh_v = make_uint4(ow[0], ow[1], ow[2], ow[3]);
-                out_v[p] = sh_v;
                 s_hat4[idx] = sh_v;
                 if (do_inj) {
                     #pragma unroll
@@ -706,11 +705,12 @@ void hix2_qwen4_hc_combine_norm_quant_inj_f16(Hix2Qwen4HcCombineNormQuantInjArgs
         for (uint32_t p = 0u; p < 5u; ++p) {
             const uint32_t idx = lid + p * 64u;
             if (idx < nv4) {
+                const uint4 sh_v = s_hat4[idx];
                 float f[8];
-                hix2_unpack_h2_word(out_v[p].x, f[0], f[1]);
-                hix2_unpack_h2_word(out_v[p].y, f[2], f[3]);
-                hix2_unpack_h2_word(out_v[p].z, f[4], f[5]);
-                hix2_unpack_h2_word(out_v[p].w, f[6], f[7]);
+                hix2_unpack_h2_word(sh_v.x, f[0], f[1]);
+                hix2_unpack_h2_word(sh_v.y, f[2], f[3]);
+                hix2_unpack_h2_word(sh_v.z, f[4], f[5]);
+                hix2_unpack_h2_word(sh_v.w, f[6], f[7]);
                 const uint32_t p0 = hix2_pack_i8x4_from_f(f[0], f[1], f[2], f[3], inv);
                 const uint32_t p1 = hix2_pack_i8x4_from_f(f[4], f[5], f[6], f[7], inv);
                 s_hat_i8_2[idx] = make_uint2(p0, p1);
@@ -1444,7 +1444,7 @@ __device__ __forceinline__ void qwen4_hc_up_gate_mix_dispatch(
     }
 }
 
-#if defined(HIX2_RDNA3)
+#if defined(__gfx1100__) || defined(__gfx1101__) || defined(__gfx1151__)
 #pragma clang diagnostic push
 #pragma clang diagnostic ignored "-Wdeprecated-declarations"
 extern "C" __global__ __launch_bounds__(128, 16) __attribute__((amdgpu_num_vgpr(80)))

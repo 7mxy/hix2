@@ -342,7 +342,7 @@ __device__ __forceinline__ void v6_gemm_a8_loop_rdna3(
         }
     }
 }
-#else
+#endif
 __device__ __forceinline__ void v6_gemm_decode_coop(
     G_CPTR(Hix2Hi2V6Desc) desc,
     G_CPTR(uint32_t) tile_ptr,
@@ -537,6 +537,7 @@ struct V6Pre20_18 {
     }
 };
 
+#if !defined(HIX2_RDNA3)
 template <int BM, bool HAS_BLK_SCALE, bool SPLIT_K>
 __device__ __forceinline__ void v6_gemm_a8_loop(
     Hix2V5GemmA8Args args,

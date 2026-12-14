@@ -437,6 +437,8 @@ fn parseHi2QuantVersion(qobj: std.json.ObjectMap) !struct { fmt: QuantFormat, ve
                 if (f == 5.0) return .{ .fmt = .hi2_v5_0, .ver = 5 };
                 if (f == 6.0) return .{ .fmt = .hi2_v6_0, .ver = 6 };
                 if (f == 6.1) return .{ .fmt = .hi2_v6_1, .ver = 6 };
+                if (f == 6.2) return .{ .fmt = .hi2_v6_1, .ver = 6 };
+                if (f == 6.3) return .{ .fmt = .hi2_v6_1, .ver = 6 };
                 return error.UnsupportedHi2Version;
             },
             .string => |s| {
@@ -460,7 +462,13 @@ fn parseHi2QuantVersion(qobj: std.json.ObjectMap) !struct { fmt: QuantFormat, ve
                 }
                 if (std.mem.eql(u8, s, "6.1") or
                     std.mem.eql(u8, s, "v6.1") or
-                    std.mem.eql(u8, s, "hi2v6.1"))
+                    std.mem.eql(u8, s, "hi2v6.1") or
+                    std.mem.eql(u8, s, "6.2") or
+                    std.mem.eql(u8, s, "v6.2") or
+                    std.mem.eql(u8, s, "hi2v6.2") or
+                    std.mem.eql(u8, s, "6.3") or
+                    std.mem.eql(u8, s, "v6.3") or
+                    std.mem.eql(u8, s, "hi2v6.3"))
                 {
                     return .{ .fmt = .hi2_v6_1, .ver = 6 };
                 }
@@ -622,7 +630,8 @@ pub fn parseConfigJson(allocator: std.mem.Allocator, json_bytes: []const u8) !Mo
             if (qc.object.get("blk_k")) |bkv| {
                 if (bkv != .null) {
                     const bk = jsonIntU32(bkv) orelse return error.UnsupportedHi2Config;
-                    if (bk == 0 or (bk % hi2_rot_in) != 0) return error.UnsupportedHi2Config;
+                    // v6.2 configs emit blk_k=0 when block scales are disabled.
+                    if (bk != 0 and (bk % hi2_rot_in) != 0) return error.UnsupportedHi2Config;
                     if (!quant_format.isHi2V6()) return error.UnsupportedHi2Config;
                     hi2_blk_k = bk;
                 }
@@ -1369,8 +1378,16 @@ test "parseConfigJson parses HI2 v6.0 metadata and rejects unknown HI2 versions"
     // Unknown HI2 versions MUST fail loudly (never silently downgrade to v4 or v5)
     const bad_ver_str = "{\"model_type\":\"qwen4_moe\",\"quantization_config\":{\"quant_method\":\"hi2\",\"format_version\":\"7.0\"}}";
     try std.testing.expectError(error.UnsupportedHi2Version, parseConfigJson(std.testing.allocator, bad_ver_str));
-    const bad_ver_minor = "{\"model_type\":\"qwen4_moe\",\"quantization_config\":{\"quant_method\":\"hi2\",\"format_version\":\"6.2\"}}";
+    const bad_ver_minor = "{\"model_type\":\"qwen4_moe\",\"quantization_config\":{\"quant_method\":\"hi2\",\"format_version\":\"6.4\"}}";
     try std.testing.expectError(error.UnsupportedHi2Version, parseConfigJson(std.testing.allocator, bad_ver_minor));
+    const v62 = "{\"model_type\":\"qwen4_moe\",\"quantization_config\":{\"quant_method\":\"hi2\",\"format_version\":\"6.2\",\"blk_k\":0,\"requires\":[\"u24_p3sum_k2\",\"u24_tri_k2p5\"]}}";
+    const mc_v62 = try parseConfigJson(std.testing.allocator, v62);
+    try std.testing.expectEqual(QuantFormat.hi2_v6_1, mc_v62.quant_format);
+    try std.testing.expectEqual(@as(u32, 6), mc_v62.quant_version);
+    try std.testing.expectEqual(@as(u32, 0), mc_v62.hi2_blk_k);
+    const v63 = "{\"model_type\":\"qwen4_moe\",\"quantization_config\":{\"quant_method\":\"hi2\",\"format_version\":\"6.3\"}}";
+    const mc_v63 = try parseConfigJson(std.testing.allocator, v63);
+    try std.testing.expectEqual(QuantFormat.hi2_v6_1, mc_v63.quant_format);
     const bad_ver_int = "{\"model_type\":\"qwen4_moe\",\"quantization_config\":{\"quant_method\":\"hi2\",\"format_version\":99}}";
     try std.testing.expectError(error.UnsupportedHi2Version, parseConfigJson(std.testing.allocator, bad_ver_int));
     const bad_ver_txt = "{\"model_type\":\"qwen4_moe\",\"quantization_config\":{\"quant_method\":\"hi2\",\"version\":\"abc\"}}";
@@ -1427,7 +1444,8 @@ test "parseConfigJson parses HI2 v6.1 metadata and validates optional blk_k" {
 
     // Negative blk_k validation
     const zero_bk = "{\"model_type\":\"qwen4_moe\",\"quantization_config\":{\"quant_method\":\"hi2\",\"format_version\":\"6.1\",\"blk_k\":0}}";
-    try std.testing.expectError(error.UnsupportedHi2Config, parseConfigJson(std.testing.allocator, zero_bk));
+    const mc_zero_bk = try parseConfigJson(std.testing.allocator, zero_bk);
+    try std.testing.expectEqual(@as(u32, 0), mc_zero_bk.hi2_blk_k);
     const neg_bk = "{\"model_type\":\"qwen4_moe\",\"quantization_config\":{\"quant_method\":\"hi2\",\"format_version\":\"6.1\",\"blk_k\":-128}}";
     try std.testing.expectError(error.UnsupportedHi2Config, parseConfigJson(std.testing.allocator, neg_bk));
     const unaligned_bk = "{\"model_type\":\"qwen4_moe\",\"quantization_config\":{\"quant_method\":\"hi2\",\"format_version\":\"6.1\",\"rot_in\":256,\"blk_k\":128}}";

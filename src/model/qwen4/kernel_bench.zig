@@ -1,6 +1,7 @@
 //! Standalone single-kernel microbench suite for Qwen3.8-Flash-Next (TP=4 per-GPU shapes).
 //! Usage: `hix2 bench qwen4-kernels --arch gfx1030 --gpus <0[,1,2,3]> [--iters 30]`
 const std = @import("std");
+const linux = std.os.linux;
 const abi = @import("abi");
 const util = @import("util");
 const hal = @import("../../hal/hal.zig");
@@ -12,6 +13,11 @@ const qwen4_test = @import("test_ops.zig");
 const prefill_heuristics = @import("../prefill_heuristics.zig");
 const p2p_tp = @import("../../sched/p2p_tp.zig");
 const dense_gemm = @import("../dense_gemm.zig");
+const pack_qwen4 = @import("pack.zig");
+const pack_qwen4_test = @import("pack_test.zig");
+const types = @import("types.zig");
+const ngram = @import("ngram.zig");
+const Qwen4Engine = @import("engine.zig").Qwen4Engine;
 
 const nowNs = util.common.nowNs;
 const xs32 = util.common.xs32;
@@ -2298,6 +2304,239 @@ fn benchMtpGroup(
     }
 }
 
+fn collectVerifyBenchTokens(
+    allocator: std.mem.Allocator,
+    eng: *Qwen4Engine,
+    prompt: []const u32,
+    max_tokens: u32,
+) ![]u32 {
+    var toks = std.ArrayList(u32).empty;
+    errdefer toks.deinit(allocator);
+    const id = try eng.enqueue(prompt, &.{}, .{ .max_tokens = max_tokens, .temperature = 0.0 }, null);
+    var done = false;
+    var guard: usize = 0;
+    while (!done) {
+        if (guard > 4096) return error.Timeout;
+        guard += 1;
+        _ = try eng.step();
+        const ds = try eng.takeDeltas(allocator);
+        defer allocator.free(ds);
+        for (ds) |d| {
+            if (d.req_id != id) continue;
+            if (!d.finished or d.finish_reason.len == 0 or d.completion_tokens > toks.items.len) {
+                try toks.append(allocator, d.token_id);
+            }
+            if (d.finished) done = true;
+        }
+    }
+    return try toks.toOwnedSlice(allocator);
+}
+
+fn benchVerifyMegaGroup(
+    allocator: std.mem.Allocator,
+    io: std.Io,
+    device: hal.DeviceHAL,
+    q: hal.QueueHandle,
+    sig: *hal.Signal,
+    hsaco_dir: []const u8,
+    topo: hal.TopologyInfo,
+    mem_kind: hal.MemKind,
+    gpu_list: []const u32,
+    sys_freq: u64,
+    iters_heavy: u32,
+    out: *std.Io.Writer,
+) !void {
+    const w: usize = gpu_list.len;
+    if (w != 4) {
+        try out.print("\n--- [7/7] Verify Megakernel (skipped: requires TP=4, got {d}) ---\n", .{w});
+        return;
+    }
+    try out.print("\n--- [7/7] Verify Megakernel (m=6, Flash-Next prod codebooks, TP=4) ---\n", .{});
+
+    const vm_dir = try util.common.createPrivateTmpDir(allocator, "/tmp/hix2_q4kb_vm");
+    defer {
+        inline for (.{ "config.json", "model.safetensors", "mtp.safetensors", "model.hix2pack" }) |fname| {
+            if (std.fmt.allocPrintSentinel(allocator, "{s}/{s}", .{ vm_dir, fname }, 0)) |p| {
+                defer allocator.free(p);
+                _ = linux.unlink(p.ptr);
+            } else |_| {}
+        }
+        if (allocator.allocSentinel(u8, vm_dir.len, 0)) |dz| {
+            defer allocator.free(dz);
+            @memcpy(dz, vm_dir);
+            _ = linux.rmdir(dz.ptr);
+        } else |_| {}
+        allocator.free(vm_dir);
+    }
+    const vm_pack_path = try std.fmt.allocPrint(allocator, "{s}/model.hix2pack", .{vm_dir});
+    defer allocator.free(vm_pack_path);
+    const vm_mtp_path = try std.fmt.allocPrint(allocator, "{s}/mtp.safetensors", .{vm_dir});
+    defer allocator.free(vm_mtp_path);
+
+    const fn_vocab: usize = 256;
+    const fn_inter: usize = 640;
+    const fn_n_exp: usize = 64;
+    try pack_qwen4_test.writeSyntheticQwen4V61FlashNextProdSafetensors(allocator, vm_dir, fn_vocab, fn_inter, fn_n_exp, 4);
+    {
+        var discard_buf: [256]u8 = undefined;
+        var disc = std.Io.Writer.Discarding.init(&discard_buf);
+        _ = try pack_qwen4.packQwen4CheckpointAtomicOpts(allocator, vm_dir, vm_pack_path, false, &disc.writer);
+    }
+    try pack_qwen4_test.writeSyntheticQwen4MtpSafetensorsEx(allocator, vm_dir, "mtp.safetensors", fn_inter, fn_n_exp, 0xF1A5, 2560, 320, 24);
+
+    const vm_prompt = [_]u32{ 5, 19, 42, 7, 99, 13, 27, 61 };
+    const parity_gen: u32 = 6;
+
+    const eager_toks = blk_e: {
+        var eng_e = try Qwen4Engine.initFromPackTp(allocator, io, device, q, sig, hsaco_dir, mem_kind, vm_pack_path, .{
+            .max_seq_len = 64,
+            .max_chunk = 32,
+            .max_active_seqs = 2,
+            .served_model_name = "qwen4-vm-bench-eager",
+            .ple_storage = .ram,
+            .enable_megakernel = false,
+            .speculator_mode = .none,
+        }, 4, topo, gpu_list, null);
+        defer eng_e.deinit();
+        break :blk_e try collectVerifyBenchTokens(allocator, eng_e, &vm_prompt, parity_gen);
+    };
+    defer allocator.free(eager_toks);
+
+    var eng_vm = try Qwen4Engine.initFromPackTp(allocator, io, device, q, sig, hsaco_dir, mem_kind, vm_pack_path, .{
+        .max_seq_len = 64,
+        .max_chunk = 32,
+        .max_active_seqs = 2,
+        .served_model_name = "qwen4-vm-bench",
+        .ple_storage = .ram,
+        .enable_megakernel = true,
+        .speculator_mode = .mtp,
+        .mtp_model_path = vm_mtp_path,
+    }, 4, topo, gpu_list, null);
+    defer eng_vm.deinit();
+
+    if (eng_vm.verify_mega_worker == null or eng_vm.mtp == null) return error.VerificationFailed;
+    for (eng_vm.mtp.?.slots) |*ms| {
+        ms.sched.max_draft = 5;
+        ms.sched.probe_k = 5;
+        ms.sched.ema_accept = 1.0;
+    }
+
+    const vm_toks = try collectVerifyBenchTokens(allocator, eng_vm, &vm_prompt, parity_gen);
+    defer allocator.free(vm_toks);
+    const vm_steps_par = eng_vm.verify_mega_worker.?.steps_executed;
+    const spec_steps_par = eng_vm.total_spec_steps;
+    if (!std.mem.eql(u32, eager_toks, vm_toks) or vm_steps_par == 0 or spec_steps_par == 0) {
+        try out.print(
+            "  [FAIL] verify_mega_m6 parity: vm_steps={d} spec_steps={d}\n    eager={any}\n    vm   ={any}\n",
+            .{ vm_steps_par, spec_steps_par, eager_toks, vm_toks },
+        );
+        return error.VerificationFailed;
+    }
+
+    // Prepare clean KV/GDN state at pos=8 and steady-state PLE buffer for 6 tokens.
+    const sl0 = &eng_vm.slots[0];
+    sl0.history.clearRetainingCapacity();
+    try eng_vm.zeroSlotState(sl0);
+    try sl0.history.appendSlice(allocator, &vm_prompt);
+    _ = try eng_vm.forwardChunk(sl0, &vm_prompt, 0, true, .{ .max_tokens = 16, .temperature = 0.0 });
+    const bench_toks = [_]u32{ 11, 22, 33, 44, 55, 66 };
+    try sl0.history.appendSlice(allocator, &bench_toks);
+
+    const mc = &eng_vm.w.mc;
+    const m_ver: u32 = 6;
+    const ple_buf_idx: u32 = 0;
+    if (eng_vm.w.num_ple_layers > 0) {
+        const ple_dim: usize = mc.ple_embed_dim;
+        const ple_e_stride: usize = types.pleEStrideBytes(m_ver, ple_dim);
+        const ng_eos: u32 = mc.eos_token_id orelse mc.eosTokenSlice()[0];
+        if (eng_vm.ple_worker.use_async) {
+            eng_vm.batch_ple_slices[0] = .{
+                .history_ptr = sl0.history.items.ptr,
+                .history_len = sl0.history.items.len,
+                .pos_start = @intCast(vm_prompt.len),
+                .tok_off = 0,
+                .len = m_ver,
+            };
+            try eng_vm.ple_worker.startJob(ple_buf_idx, m_ver, ple_e_stride, ng_eos, eng_vm.batch_ple_slices[0..1]);
+            try eng_vm.ple_worker.waitDone();
+        } else {
+            const rid_stride: usize = @as(usize, mc.ngram_size) * @as(usize, mc.heads_per_ngram);
+            for (eng_vm.w.layers) |*lw| {
+                const pw = if (lw.ple) |*p| p else continue;
+                const n_ng_heads: usize = pw.ngram_offsets.len;
+                const rids_slice = eng_vm.host_ngram_rids[lw.ple_idx * rid_stride ..][0 .. m_ver * n_ng_heads];
+                const e_slice = eng_vm.host_ngram_f16[lw.ple_idx * (ple_e_stride / 2) ..][0 .. m_ver * ple_dim];
+                try ngram.computeNgramRowIdsFromHistory(
+                    sl0.history.items,
+                    @intCast(vm_prompt.len),
+                    m_ver,
+                    ng_eos,
+                    mc.ngram_size,
+                    mc.heads_per_ngram,
+                    pw.layer_multipliers,
+                    pw.ngram_vocab_sizes,
+                    pw.ngram_offsets,
+                    rids_slice,
+                );
+                switch (pw.ngram_backing) {
+                    .ram => |rb| try ngram.gatherInt8ShardsToF16(rids_slice, rb.views, pw.ngram_spec, e_slice),
+                    .disk => {},
+                }
+            }
+            const up_bytes = (eng_vm.w.num_ple_layers - 1) * ple_e_stride + m_ver * ple_dim * 2;
+            for (0..w) |r| {
+                const rk = eng_vm.rankAt(r);
+                try rk.scratch_arena.copyIn(device, rk.scratch.ple_e, std.mem.sliceAsBytes(eng_vm.host_ngram_f16)[0..up_bytes]);
+            }
+        }
+    }
+
+    const n_warm: u32 = 3;
+    const n_iters: u32 = @max(@as(u32, 8), @min(iters_heavy, 20));
+    var sum_ticks: u64 = 0;
+    var best_ticks: u64 = std.math.maxInt(u64);
+    var sum_wall_ns: i128 = 0;
+
+    for (0..(n_warm + n_iters)) |it| {
+        const tw0 = nowNs();
+        var vseqs: [abi.HIX2_TP_MAX_WORLD]u64 = @splat(0);
+        for (0..w) |r| {
+            vseqs[r] = try eng_vm.verifyMegaWorkerAt(r).launchRunOnceStep(
+                m_ver,
+                0,
+                @intCast(vm_prompt.len),
+                0,
+                false,
+                false,
+                @backingInt(eng_vm.cfg.kv_mode),
+                ple_buf_idx,
+                mc.final_logit_softcapping,
+                bench_toks,
+            );
+        }
+        var cyc: u64 = 0;
+        for (0..w) |r| {
+            const vout = try eng_vm.verifyMegaWorkerAt(r).finishRunOnceStep(vseqs[r]);
+            if (r == 0) cyc = vout.cycles;
+        }
+        const tw1 = nowNs();
+        if (it >= n_warm) {
+            sum_ticks += cyc;
+            if (cyc < best_ticks) best_ticks = cyc;
+            sum_wall_ns += (tw1 - tw0);
+        }
+    }
+
+    const gpu_avg_us = ticksToUs(sum_ticks, sys_freq) / @as(f64, @floatFromInt(n_iters));
+    const gpu_best_us = ticksToUs(best_ticks, sys_freq);
+    const wall_avg_us = @as(f64, @floatFromInt(sum_wall_ns)) / (@as(f64, @floatFromInt(n_iters)) * 1.0e3);
+    const proj_48l_ms = gpu_avg_us * 12.0 / 1000.0;
+    try out.print(
+        "  {s:<28} M=   6 H=2560 tok_k=10 it={d:3} | avg={d:8.2} us  best={d:8.2} us  wall={d:8.2} us | proj_48L={d:6.2} ms (parity {d}/{d})\n",
+        .{ "verify_mega_m6_4L_prod", n_iters, gpu_avg_us, gpu_best_us, wall_avg_us, proj_48l_ms, parity_gen, parity_gen },
+    );
+}
+
 pub fn runBenchQwen4Kernels(
     allocator: std.mem.Allocator,
     io: std.Io,
@@ -2332,20 +2571,24 @@ pub fn runBenchQwen4Kernels(
     var pool = try SignalPool.init(allocator, device, @max(sig_cap, 2));
     defer pool.deinit(allocator);
 
-    const arena_bytes: usize = 768 * 1024 * 1024;
-    var arena = try arena_mod.VramArena.init(device, 0, arena_bytes, mem_kind);
-    defer arena.deinit(device);
+    var gdn_parity_ok = false;
+    {
+        const arena_bytes: usize = 768 * 1024 * 1024;
+        var arena = try arena_mod.VramArena.init(device, 0, arena_bytes, mem_kind);
+        defer arena.deinit(device);
 
-    try benchHi2Group(allocator, device, q, sig, &pool, gpu_tick_hz, &bk, &arena, iters_heavy, iters_light, out);
-    try benchHcGroup(allocator, device, q, sig, &pool, gpu_tick_hz, &bk, &arena, iters_heavy, iters_light, out);
-    const gdn_parity_ok = try benchGdnGroup(allocator, device, q, sig, &pool, gpu_tick_hz, &bk, &arena, cu_count, iters_heavy, out);
-    try benchQsaGroup(allocator, device, q, sig, &pool, gpu_tick_hz, &bk, &arena, iters_heavy, out);
-    if (topo.num_gpus > 1) {
-        try benchP2pGroup(allocator, io, device, hsaco_dir, topo, mem_kind, gpu_list, iters_heavy, iters_light, out);
-    } else {
-        try out.print("\n--- [5/5] P2P Collectives (skipped: single GPU) ---\n", .{});
+        try benchHi2Group(allocator, device, q, sig, &pool, gpu_tick_hz, &bk, &arena, iters_heavy, iters_light, out);
+        try benchHcGroup(allocator, device, q, sig, &pool, gpu_tick_hz, &bk, &arena, iters_heavy, iters_light, out);
+        gdn_parity_ok = try benchGdnGroup(allocator, device, q, sig, &pool, gpu_tick_hz, &bk, &arena, cu_count, iters_heavy, out);
+        try benchQsaGroup(allocator, device, q, sig, &pool, gpu_tick_hz, &bk, &arena, iters_heavy, out);
+        if (topo.num_gpus > 1) {
+            try benchP2pGroup(allocator, io, device, hsaco_dir, topo, mem_kind, gpu_list, iters_heavy, iters_light, out);
+        } else {
+            try out.print("\n--- [5/5] P2P Collectives (skipped: single GPU) ---\n", .{});
+        }
+        try benchMtpGroup(allocator, device, q, sig, &pool, gpu_tick_hz, &bk, &arena, iters_light, out);
     }
-    try benchMtpGroup(allocator, device, q, sig, &pool, gpu_tick_hz, &bk, &arena, iters_light, out);
+    try benchVerifyMegaGroup(allocator, io, device, q, sig, hsaco_dir, topo, mem_kind, gpu_list, gpu_tick_hz, iters_heavy, out);
 
     const total_s = @as(f64, @floatFromInt(nowNs() - t_suite0)) / 1.0e9;
     try out.print("\n[{s}] qwen4-kernels complete in {d:.2} s\n", .{ if (gdn_parity_ok) "PASS" else "FAIL", total_s });

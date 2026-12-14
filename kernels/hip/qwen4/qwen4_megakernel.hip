@@ -424,6 +424,11 @@ __device__ __forceinline__ bool qdesc_v6_is_non_soa(uint64_t desc_va) {
     return (reinterpret_cast<G_CPTR(Hix2Hi2V6Desc)>(desc_va)->flags & HIX2_HI2V6_FLAG_SOA) == 0u;
 }
 
+__device__ __forceinline__ bool qdesc_v6_is_plain8_soa(uint64_t desc_va) {
+    G_CPTR(Hix2Hi2V6Desc) d = reinterpret_cast<G_CPTR(Hix2Hi2V6Desc)>(desc_va);
+    return ((d->flags & HIX2_HI2V6_FLAG_SOA) != 0u) && (d->uniform_cid == 23);
+}
+
 __device__ __forceinline__ void mega_p2p_announce_fast(
     G_CPTR(Hix2P2pState) ps,
     uint32_t rank,
@@ -2901,6 +2906,131 @@ __device__ __forceinline__ void qwen4_v6_gemm_sk_dispatch(
         if ((split_cfg & 0x400u) != 0u && gt + mega_ctas < n_iters) __syncthreads();
     }
 }
+
+template <typename Fn>
+__device__ __forceinline__ void qwen4_v6_gemm_plain8_wave_m_dispatch(
+    bool allow_lds,
+    uint32_t tot_rt,
+    uint32_t task_off,
+    uint32_t cta,
+    uint32_t mega_ctas,
+    uint32_t wave,
+    uint32_t lane,
+    Fn&& resolve_task) {
+    const uint32_t tot_waves = mega_ctas * static_cast<uint32_t>(kMegaWaves);
+    const uint32_t g_wave = cta * static_cast<uint32_t>(kMegaWaves) + wave;
+    const uint32_t tot_slices = tot_rt * 8u;
+    for (uint32_t sl = g_wave; sl < tot_slices; sl += tot_waves) {
+        const uint32_t task_i = task_off + (sl >> 3);
+        const uint32_t slice_idx = sl & 7u;
+        uint64_t desc_va = 0ull, xi8 = 0ull, xsc = 0ull, ova = 0ull, ooff = 0ull;
+        uint32_t rt_idx = 0u, ostride = 0u, m_act = 1u;
+        uint64_t xrp = 0ull, orp = 0ull;
+        bool f32 = false;
+        resolve_task(task_i, desc_va, xi8, xsc, ova, ostride, ooff, f32, rt_idx, m_act, xrp, orp);
+        if (m_act == 0u) continue;
+        G_CPTR(Hix2Hi2V6Desc) desc = reinterpret_cast<G_CPTR(Hix2Hi2V6Desc)>(desc_va);
+        const uint32_t r_total = desc->r_total;
+        const uint32_t row0 = rt_idx * 16u + slice_idx * 2u;
+        if (row0 >= r_total) continue;
+        const uint32_t row1 = row0 + 1u;
+        const bool has_r1 = (row1 < r_total);
+        const uint32_t k_cols = desc->k_cols;
+        const uint32_t n_kt = k_cols >> 4;
+        G_CPTR(uint32_t) codes = reinterpret_cast<G_CPTR(uint32_t)>(desc->codes_va);
+        G_CPTR(uint32_t) base = codes + (static_cast<size_t>(rt_idx) * 64u + slice_idx * 8u) * n_kt;
+        const uint64_t bs_va = desc->blk_scale_va;
+        const bool blk_per_kt = (bs_va != 0ull) && (desc->blk_k < k_cols);
+        const int tiles_per_blk = blk_per_kt ? static_cast<int>(desc->blk_k >> 4) : 0;
+        const int n_blk_k = (blk_per_kt && tiles_per_blk > 0) ? static_cast<int>(n_kt / static_cast<uint32_t>(tiles_per_blk)) : 0;
+        G_CPTR(uint16_t) bs_p0 = blk_per_kt ? (reinterpret_cast<G_CPTR(uint16_t)>(bs_va) + static_cast<uint64_t>(row0) * n_blk_k) : nullptr;
+        G_CPTR(uint16_t) bs_p1 = (blk_per_kt && has_r1) ? (reinterpret_cast<G_CPTR(uint16_t)>(bs_va) + static_cast<uint64_t>(row1) * n_blk_k) : nullptr;
+        G_CPTR(uint4) x_g4 = reinterpret_cast<G_CPTR(uint4)>(xi8);
+        const uint32_t x_off0 = unpack10(xrp, 0u) * n_kt;
+        const uint32_t x_off1 = (m_act >= 2u) ? (unpack10(xrp, 1u) * n_kt) : 0u;
+        const uint32_t x_off2 = (m_act >= 3u) ? (unpack10(xrp, 2u) * n_kt) : 0u;
+        const uint32_t x_off3 = (m_act >= 4u) ? (unpack10(xrp, 3u) * n_kt) : 0u;
+        const uint32_t x_off4 = (m_act >= 5u) ? (unpack10(xrp, 4u) * n_kt) : 0u;
+        const uint32_t x_off5 = (m_act >= 6u) ? (unpack10(xrp, 5u) * n_kt) : 0u;
+        float a0 = 0.f, b0 = 0.f, a1 = 0.f, b1 = 0.f, a2 = 0.f, b2 = 0.f;
+        float a3 = 0.f, b3 = 0.f, a4 = 0.f, b4 = 0.f, a5 = 0.f, b5 = 0.f;
+        #pragma nounroll
+        for (uint32_t kt = lane; kt < n_kt; kt += 32u) {
+            const uint32_t q00 = hix2_load_u32_slc<true>(base + 0u * n_kt + kt);
+            const uint32_t q01 = hix2_load_u32_slc<true>(base + 1u * n_kt + kt);
+            const uint32_t q02 = hix2_load_u32_slc<true>(base + 2u * n_kt + kt);
+            const uint32_t q03 = hix2_load_u32_slc<true>(base + 3u * n_kt + kt);
+            const uint32_t q10 = hix2_load_u32_slc<true>(base + 4u * n_kt + kt);
+            const uint32_t q11 = hix2_load_u32_slc<true>(base + 5u * n_kt + kt);
+            const uint32_t q12 = hix2_load_u32_slc<true>(base + 6u * n_kt + kt);
+            const uint32_t q13 = hix2_load_u32_slc<true>(base + 7u * n_kt + kt);
+            float bs0 = 1.0f, bs1 = 1.0f;
+            if (blk_per_kt) {
+                const int bidx = hix2_v6_div_blk(static_cast<int>(kt), tiles_per_blk);
+                bs0 = hix2_h_bits2f(bs_p0[bidx]);
+                if (has_r1) bs1 = hix2_h_bits2f(bs_p1[bidx]);
+            }
+            auto accum_tok = [&](uint32_t xo, float& ra, float& rb) __attribute__((always_inline)) {
+                uint4 xv;
+                if (allow_lds) {
+                    xv = smem.sk.x_i8[xo + kt];
+                    asm volatile("" : "+v"(xv.x));
+                } else {
+                    xv = x_g4[xo + kt];
+                }
+                int32_t d0 = 0, d1 = 0;
+                d0 = hix2_v6_sdot4(q00, xv.x, d0); d1 = hix2_v6_sdot4(q10, xv.x, d1);
+                d0 = hix2_v6_sdot4(q01, xv.y, d0); d1 = hix2_v6_sdot4(q11, xv.y, d1);
+                d0 = hix2_v6_sdot4(q02, xv.z, d0); d1 = hix2_v6_sdot4(q12, xv.z, d1);
+                d0 = hix2_v6_sdot4(q03, xv.w, d0); d1 = hix2_v6_sdot4(q13, xv.w, d1);
+                ra += blk_per_kt ? (static_cast<float>(d0) * bs0) : static_cast<float>(d0);
+                rb += blk_per_kt ? (static_cast<float>(d1) * bs1) : static_cast<float>(d1);
+            };
+            accum_tok(x_off0, a0, b0);
+            if (m_act >= 2u) accum_tok(x_off1, a1, b1);
+            if (m_act >= 3u) accum_tok(x_off2, a2, b2);
+            if (m_act >= 4u) accum_tok(x_off3, a3, b3);
+            if (m_act >= 5u) accum_tok(x_off4, a4, b4);
+            if (m_act >= 6u) accum_tok(x_off5, a5, b5);
+        }
+        a0 = hix2_wave_sum_f32(a0); b0 = hix2_wave_sum_f32(b0);
+        if (m_act >= 2u) { a1 = hix2_wave_sum_f32(a1); b1 = hix2_wave_sum_f32(b1); }
+        if (m_act >= 3u) { a2 = hix2_wave_sum_f32(a2); b2 = hix2_wave_sum_f32(b2); }
+        if (m_act >= 4u) { a3 = hix2_wave_sum_f32(a3); b3 = hix2_wave_sum_f32(b3); }
+        if (m_act >= 5u) { a4 = hix2_wave_sum_f32(a4); b4 = hix2_wave_sum_f32(b4); }
+        if (m_act >= 6u) { a5 = hix2_wave_sum_f32(a5); b5 = hix2_wave_sum_f32(b5); }
+        if (lane < 2u) {
+            const uint32_t row = (lane == 0u) ? row0 : row1;
+            if (row < r_total) {
+                const bool apply_rs = ((desc->flags & HIX2_HI2V6_FLAG_APPLY_RS) != 0u) || (desc->rot_out <= 1u);
+                const float rs = apply_rs ? reinterpret_cast<G_CPTR(float)>(desc->row_scale_va)[row] : 1.0f;
+                const bool single_blk = (bs_va != 0ull) && (desc->blk_k >= k_cols);
+                const float bs = single_blk ? hix2_h_bits2f(reinterpret_cast<G_CPTR(uint16_t)>(bs_va)[row]) : 1.0f;
+                const float sc_rb = rs * bs;
+                G_CPTR(float) x_sc = reinterpret_cast<G_CPTR(float)>(xsc);
+                auto store_r = [&](uint32_t k, float ra, float rb) __attribute__((always_inline)) {
+                    const uint32_t xr = unpack10(xrp, k);
+                    const uint32_t orr = unpack10(orp, k);
+                    const float acc_val = (lane == 0u) ? ra : rb;
+                    float prod = acc_val * (sc_rb * x_sc[xr]);
+                    asm volatile("" : "+v"(prod));
+                    const uint64_t dst = static_cast<uint64_t>(orr) * ostride + ooff + row;
+                    if (f32) {
+                        reinterpret_cast<G_PTR(float)>(ova)[dst] = prod;
+                    } else {
+                        reinterpret_cast<G_PTR(uint16_t)>(ova)[dst] = hix2_f2h_bits(prod);
+                    }
+                };
+                store_r(0u, a0, b0);
+                if (m_act >= 2u) store_r(1u, a1, b1);
+                if (m_act >= 3u) store_r(2u, a2, b2);
+                if (m_act >= 4u) store_r(3u, a3, b3);
+                if (m_act >= 5u) store_r(4u, a4, b4);
+                if (m_act >= 6u) store_r(5u, a5, b5);
+            }
+        }
+    }
+}
 #endif
 
 #ifdef HIX2_QWEN4_SHARED_INCLUDE
@@ -5274,6 +5404,8 @@ __device__ __forceinline__ void qwen4_megakernel_body(uint64_t state_va) {
                             if constexpr (IS_V6) {
                                 if (all_ns0) ns_flags |= 16u;
                                 if (s0_ns || s1_ns) ns_flags |= 32u;
+                                if (IsVerify && qdesc_v6_is_plain8_soa(lay->gdn_qkv_descs_va) &&
+                                    qdesc_v6_is_plain8_soa(lay->gdn_z_descs_va)) ns_flags |= 64u;
                             }
                             s_loop.v6.site = 0u;
                             s_loop.v6.tot = wg_tot;
@@ -5797,6 +5929,9 @@ __device__ __forceinline__ void qwen4_megakernel_body(uint64_t state_va) {
                             if constexpr (IS_V6) {
                                 if (all_ns1) ns_flags |= 16u;
                                 if (sq_ns || sk_ns || sv_ns) ns_flags |= 32u;
+                                if (IsVerify && qdesc_v6_is_plain8_soa(lay->qsa_q_descs_va) &&
+                                    qdesc_v6_is_plain8_soa(lay->qsa_k_descs_va) &&
+                                    qdesc_v6_is_plain8_soa(lay->qsa_v_descs_va)) ns_flags |= 64u;
                             }
                             s_loop.v6.site = 1u;
                             s_loop.v6.tot = u_tot;
@@ -6647,7 +6782,8 @@ __device__ __forceinline__ void qwen4_megakernel_body(uint64_t state_va) {
                             mega_grid_sync<true, true, false, false>(state_va, &s_loop.step_gen);
                         }
                         if (tid == 0u) {
-                            const uint32_t ns_flags = is_ns2 ? 48u : 0u;
+                            const bool p8_2 = IS_V6 && IsVerify && qdesc_v6_is_plain8_soa(d_va);
+                            const uint32_t ns_flags = (is_ns2 ? 48u : 0u) | (p8_2 ? 64u : 0u);
                             s_loop.v6.site = 2u;
                             s_loop.v6.tot = qdesc_work_groups<IS_V6>(d_va);
                             s_loop.v6.va0 = d_va;
@@ -7080,31 +7216,40 @@ __device__ __forceinline__ void qwen4_megakernel_body(uint64_t state_va) {
                         if (tid == 0u) {
                             uint32_t ns_flags = 0u;
                             if constexpr (IS_V6) {
-                                bool all_ns = true;
-                                bool any_ns = false;
-                                auto acc_ns = [&](uint64_t dva) {
+                                bool routed_all_ns = true;
+                                bool routed_any_ns = false;
+                                auto acc_r_ns = [&](uint64_t dva) {
                                     const bool ns = qdesc_v6_is_non_soa(dva);
-                                    all_ns = all_ns && ns;
-                                    any_ns = any_ns || ns;
+                                    routed_all_ns = routed_all_ns && ns;
+                                    routed_any_ns = routed_any_ns || ns;
                                 };
-                                acc_ns(lay->moe_sh_gate_descs_va);
-                                acc_ns(lay->moe_sh_up_descs_va);
                                 if constexpr (!IsVerify) {
                                     const uint32_t n_act = is_moe_ep ? s_loop.ep_cnt : top_k;
                                     for (uint32_t p = 0u; p < n_act; ++p) {
                                         const uint32_t pid = is_moe_ep ? static_cast<uint32_t>(s_loop.ep_pids[p]) : p;
                                         const uint32_t geid = s_loop.router_ids[pid] % n_exp;
                                         const uint32_t eid = is_moe_ep ? (geid / ep_w) : geid;
-                                        acc_ns(qdesc_at<true>(lay->moe_w13_descs_va, eid));
+                                        acc_r_ns(qdesc_at<true>(lay->moe_w13_descs_va, eid));
                                     }
                                 } else {
                                     G_CPTR(uint32_t) ueids = reinterpret_cast<G_CPTR(uint32_t)>(st->moe_uniq_eids_va);
                                     for (uint32_t u = 0u; u < n_uniq; ++u) {
-                                        acc_ns(qdesc_at<true>(lay->moe_w13_descs_va, ueids[u]));
+                                        acc_r_ns(qdesc_at<true>(lay->moe_w13_descs_va, ueids[u]));
                                     }
                                 }
-                                if (all_ns) ns_flags |= 16u;
-                                if (any_ns) ns_flags |= 32u;
+                                const bool sh_p8 = qdesc_v6_is_plain8_soa(lay->moe_sh_gate_descs_va) &&
+                                    qdesc_v6_is_plain8_soa(lay->moe_sh_up_descs_va);
+                                if constexpr (IsVerify) {
+                                    if (sh_p8 && routed_all_ns) {
+                                        ns_flags |= 128u;
+                                    }
+                                }
+                                if ((ns_flags & 128u) == 0u) {
+                                    const bool sh_g_ns = qdesc_v6_is_non_soa(lay->moe_sh_gate_descs_va);
+                                    const bool sh_u_ns = qdesc_v6_is_non_soa(lay->moe_sh_up_descs_va);
+                                    if (routed_all_ns && sh_g_ns && sh_u_ns) ns_flags |= 16u;
+                                    if (routed_any_ns || sh_g_ns || sh_u_ns) ns_flags |= 32u;
+                                }
                             }
                             s_loop.v6.site = 3u;
                             s_loop.v6.tot = tot_m2;
@@ -7470,30 +7615,38 @@ __device__ __forceinline__ void qwen4_megakernel_body(uint64_t state_va) {
                             if (tid == 0u) {
                                 uint32_t ns_flags = 0u;
                                 if constexpr (IS_V6) {
-                                    bool all_ns = true;
-                                    bool any_ns = false;
-                                    auto acc_ns = [&](uint64_t dva) {
+                                    bool routed_all_ns = true;
+                                    bool routed_any_ns = false;
+                                    auto acc_r_ns = [&](uint64_t dva) {
                                         const bool ns = qdesc_v6_is_non_soa(dva);
-                                        all_ns = all_ns && ns;
-                                        any_ns = any_ns || ns;
+                                        routed_all_ns = routed_all_ns && ns;
+                                        routed_any_ns = routed_any_ns || ns;
                                     };
-                                    acc_ns(lay->moe_sh_down_descs_va);
                                     if constexpr (!IsVerify) {
                                         const uint32_t n_act = is_moe_ep ? s_loop.ep_cnt : top_k;
                                         for (uint32_t p = 0u; p < n_act; ++p) {
                                             const uint32_t pid = is_moe_ep ? static_cast<uint32_t>(s_loop.ep_pids[p]) : p;
                                             const uint32_t geid = s_loop.router_ids[pid] % n_exp;
                                             const uint32_t eid = is_moe_ep ? (geid / ep_w) : geid;
-                                            acc_ns(qdesc_at<true>(lay->moe_w2_descs_va, eid));
+                                            acc_r_ns(qdesc_at<true>(lay->moe_w2_descs_va, eid));
                                         }
                                     } else {
                                         G_CPTR(uint32_t) ueids = reinterpret_cast<G_CPTR(uint32_t)>(st->moe_uniq_eids_va);
                                         for (uint32_t u = 0u; u < n_uniq; ++u) {
-                                            acc_ns(qdesc_at<true>(lay->moe_w2_descs_va, ueids[u]));
+                                            acc_r_ns(qdesc_at<true>(lay->moe_w2_descs_va, ueids[u]));
                                         }
                                     }
-                                    if (all_ns) ns_flags |= 16u;
-                                    if (any_ns) ns_flags |= 32u;
+                                    const bool sh_p8 = qdesc_v6_is_plain8_soa(lay->moe_sh_down_descs_va);
+                                    if constexpr (IsVerify) {
+                                        if (sh_p8 && routed_all_ns) {
+                                            ns_flags |= 128u;
+                                        }
+                                    }
+                                    if ((ns_flags & 128u) == 0u) {
+                                        const bool sh_ns = qdesc_v6_is_non_soa(lay->moe_sh_down_descs_va);
+                                        if (routed_all_ns && sh_ns) ns_flags |= 16u;
+                                        if (routed_any_ns || sh_ns) ns_flags |= 32u;
+                                    }
                                 }
                                 s_loop.v6.site = 4u;
                                 s_loop.v6.tot = tot_m5;
@@ -8228,7 +8381,8 @@ __device__ __forceinline__ void qwen4_megakernel_body(uint64_t state_va) {
                     }
                 }
                 if (tid == 0u) {
-                    const uint32_t ns_flags = is_ns5 ? 48u : 0u;
+                    const bool p8_5 = IS_V6 && IsVerify && qdesc_v6_is_plain8_soa(st->lm_head_descs_va);
+                    const uint32_t ns_flags = (is_ns5 ? 48u : 0u) | (p8_5 ? 64u : 0u);
                     s_loop.v6.site = 5u;
                     s_loop.v6.tot = qdesc_work_groups<IS_V6>(st->lm_head_descs_va);
                     s_loop.v6.va0 = st->lm_head_descs_va;
@@ -8623,7 +8777,26 @@ __device__ __forceinline__ void qwen4_megakernel_body(uint64_t state_va) {
                         }
                     };
                     if constexpr (IS_V6) {
-                        qwen4_v6_gemm_sk_dispatch(uniform_u32(s_loop.v6.flags), tot_tasks, cta, mega_ctas, wave, lane, resolve_m_task);
+                        const uint32_t g_flags = uniform_u32(s_loop.v6.flags);
+                        const bool split_sr = ((g_flags & 128u) != 0u);
+                        const uint32_t split_u = split_sr
+                            ? uniform_u32((uniform_u32(s_loop.v6.site) == 3u) ? s_loop.v6.u5 : s_loop.v6.u0)
+                            : 0u;
+                        const uint32_t p8_tasks = split_sr ? split_u : (((g_flags & 64u) != 0u) ? tot_tasks : 0u);
+                        if (p8_tasks > 0u) {
+                            const bool p8_lds = split_sr ? false : allow_lds;
+                            qwen4_v6_gemm_plain8_wave_m_dispatch(p8_lds, p8_tasks, 0u, cta, mega_ctas, wave, lane, resolve_m_task);
+                        }
+                        const uint32_t sk_tasks = split_sr ? (tot_tasks - split_u) : (((g_flags & 64u) == 0u) ? tot_tasks : 0u);
+                        if (sk_tasks > 0u) {
+                            const uint32_t sk_flags = split_sr ? ((g_flags & ~64u) | 16u | 32u) : g_flags;
+                            qwen4_v6_gemm_sk_dispatch(sk_flags, sk_tasks, cta, mega_ctas, wave, lane,
+                                [&](uint32_t ru, uint64_t& d_va, uint64_t& xi8, uint64_t& xsc,
+                                    uint64_t& ova, uint32_t& ostride, uint64_t& ooff, bool& f32,
+                                    uint32_t& blk, uint32_t& m_act, uint64_t& xrp, uint64_t& orp) __attribute__((always_inline)) {
+                                    resolve_m_task(ru + split_u, d_va, xi8, xsc, ova, ostride, ooff, f32, blk, m_act, xrp, orp);
+                                });
+                        }
                     } else {
                         qwen4_v5_gemm_sk_dispatch(allow_lds, tot_tasks, cta, mega_ctas, tid, resolve_m_task);
                     }

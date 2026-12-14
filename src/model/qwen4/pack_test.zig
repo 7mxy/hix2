@@ -69,7 +69,26 @@ pub fn writeSyntheticQwen4V61FlashNextSafetensors(
     return writeSyntheticQwen4SafetensorsEx(allocator, dir_path, vocab, inter, n_exp, ngram_parts, .v6_1, 2560, 320, 24, 48);
 }
 
+pub fn writeSyntheticQwen4V61FlashNextProdSafetensors(
+    allocator: std.mem.Allocator,
+    dir_path: []const u8,
+    vocab: usize,
+    inter: usize,
+    n_exp: usize,
+    ngram_parts: usize,
+) !void {
+    return writeSyntheticQwen4SafetensorsWithOpts(allocator, dir_path, vocab, inter, n_exp, ngram_parts, .v6_1, 2560, 320, 24, 48, .{
+        .top_k = 10,
+        .prod_codebooks = true,
+    });
+}
+
 pub const SynthQuantVer = enum { v5, v6, v6_1 };
+
+pub const SynthSafetensorsOpts = struct {
+    top_k: usize = 8,
+    prod_codebooks: bool = false,
+};
 
 fn writeSyntheticQwen4Safetensors(
     allocator: std.mem.Allocator,
@@ -96,6 +115,23 @@ pub fn writeSyntheticQwen4SafetensorsEx(
     h_q: usize,
     h_v: usize,
 ) !void {
+    return writeSyntheticQwen4SafetensorsWithOpts(allocator, dir_path, vocab, inter, n_exp, ngram_parts, ver, H, R_hc, h_q, h_v, .{});
+}
+
+pub fn writeSyntheticQwen4SafetensorsWithOpts(
+    allocator: std.mem.Allocator,
+    dir_path: []const u8,
+    vocab: usize,
+    inter: usize,
+    n_exp: usize,
+    ngram_parts: usize,
+    ver: SynthQuantVer,
+    H: usize,
+    R_hc: usize,
+    h_q: usize,
+    h_v: usize,
+    opts: SynthSafetensorsOpts,
+) !void {
     const is_v6 = (ver != .v5);
     const is_v61 = (ver == .v6_1);
     const HC: usize = 4;
@@ -111,7 +147,27 @@ pub fn writeSyntheticQwen4SafetensorsEx(
     const i_h: usize = 4;
     const i_d: usize = 128;
 
-    const quant_cfg_json: []const u8 = switch (ver) {
+    var prod_qcfg: ?[]u8 = null;
+    defer if (prod_qcfg) |pq| allocator.free(pq);
+    const quant_cfg_json: []const u8 = if (opts.prod_codebooks) blk: {
+        var lo = std.ArrayList(u8).empty;
+        defer lo.deinit(allocator);
+        try lo.appendSlice(allocator, "{\"quant_method\": \"hi2\", \"format_version\": \"6.1\", \"codebook\": \"u24_trellis\", \"requires\": [\"plain8\", \"u24_p3sum_k3p75\", \"u24_p4sum_f3\", \"u24_p4sum_k3p25\", \"u24_tri_f2_k4p25_d2\"], \"outer_svh\": true, \"profile\": \"quality\", \"rot_in\": 128, \"rot_out\": 1, \"blk_k\": 128, \"layer_overrides\": {");
+        for (0..n_layers) |li| {
+            var ob: [256]u8 = undefined;
+            if (li > 0) try lo.appendSlice(allocator, ", ");
+            if (li != 3) {
+                try lo.appendSlice(allocator, try std.fmt.bufPrint(&ob, "\"model.language_model.layers.{d}.linear_attn.out_proj\": {{\"rot_in\": 128, \"rot_out\": 128}}, ", .{li}));
+            } else {
+                try lo.appendSlice(allocator, "\"model.language_model.layers.3.self_attn.o_proj\": {\"rot_in\": 128, \"rot_out\": 128}, ");
+            }
+            try lo.appendSlice(allocator, try std.fmt.bufPrint(&ob, "\"model.language_model.layers.{d}.mlp.experts.down\": {{\"rot_in\": 128, \"rot_out\": 128}}, ", .{li}));
+            try lo.appendSlice(allocator, try std.fmt.bufPrint(&ob, "\"model.language_model.layers.{d}.mlp.shared_expert.down_proj\": {{\"rot_in\": 128, \"rot_out\": 128}}", .{li}));
+        }
+        try lo.appendSlice(allocator, "}}");
+        prod_qcfg = try lo.toOwnedSlice(allocator);
+        break :blk prod_qcfg.?;
+    } else switch (ver) {
         .v6_1 => "{\"quant_method\": \"hi2\", \"format_version\": \"6.1\", \"codebook\": \"u24_trellis\", \"requires\": [\"plain8\", \"u24_tri_f2_k4_d2\"], \"outer_svh\": true, \"profile\": \"quality\", \"rot_in\": 128, \"rot_out\": 1, \"blk_k\": 128}",
         .v6 => "{\"quant_method\": \"hi2\", \"format_version\": \"6.0\", \"codebook\": \"u24_trellis\", \"requires\": [\"plain8\", \"u24_tri_f2_k4_d2\"], \"outer_svh\": true, \"profile\": \"quality\", \"rot_in\": 128, \"rot_out\": 1}",
         .v5 => "{\"quant_method\": \"hi2\", \"format_version\": 5, \"rot_in\": 128, \"rot_out\": 1}",
@@ -129,7 +185,7 @@ pub fn writeSyntheticQwen4SafetensorsEx(
         \\    "num_key_value_heads": {d},
         \\    "head_dim": {d},
         \\    "num_experts": {d},
-        \\    "num_experts_per_tok": 8,
+        \\    "num_experts_per_tok": {d},
         \\    "moe_intermediate_size": {d},
         \\    "shared_expert_intermediate_size": {d},
         \\    "hc_count": {d},
@@ -162,7 +218,7 @@ pub fn writeSyntheticQwen4SafetensorsEx(
         \\    "rope_parameters": {{"rope_theta": 10000000, "partial_rotary_factor": 0.25}}
         \\  }}
         \\}}
-    , .{ quant_cfg_json, H, n_layers, h_q, h_kv, D, n_exp, inter, inter, HC, R_hc, d_k, h_k, h_v, d_v, i_d, i_h, H, ngram_parts, vocab });
+    , .{ quant_cfg_json, H, n_layers, h_q, h_kv, D, n_exp, opts.top_k, inter, inter, HC, R_hc, d_k, h_k, h_v, d_v, i_d, i_h, H, ngram_parts, vocab });
     defer allocator.free(cfg_json);
 
     {
@@ -229,41 +285,49 @@ pub fn writeSyntheticQwen4SafetensorsEx(
             pref: []const u8,
             tot_r: usize,
             k: usize,
-            cid: u8,
+            tile_cids: []const u8,
             part_off_opt: ?[]const i32,
             seed: u32,
         ) !void {
-            const spec = try hi2_v6.codeSpec(cid);
             const n_rt = tot_r / hi2_v6.TILE_H_V6;
             const n_kt = k / hi2_v6.TILE_W_V6;
             const n_tiles = n_rt * n_kt;
-            const nw: usize = spec.n_words;
-            const total_words = n_tiles * nw;
+            var total_words: usize = 0;
+            for (0..n_tiles) |ti| {
+                const cid = tile_cids[ti % tile_cids.len];
+                total_words += (try hi2_v6.codeSpec(cid)).n_words;
+            }
 
             const codes_b = try al.alloc(u8, total_words * 4);
             const to_b = try al.alloc(u8, (n_tiles + 1) * 4);
             const tc_b = try al.alloc(u8, n_tiles);
             const rs_b = try al.alloc(u8, tot_r * 4);
 
-            for (0..n_tiles + 1) |ti| std.mem.writeInt(i32, to_b[ti * 4 ..][0..4], @intCast(ti * nw), .little);
-            @memset(tc_b, cid);
-
             var s = seed;
             for (0..tot_r) |ri| {
                 const rsf: f32 = @floatCast((0.0004 + 0.0001 * @as(f64, @floatFromInt(ri % 9))) * @as(f64, if ((ri & 1) == 0) 1.0 else -1.0));
                 std.mem.writeInt(u32, rs_b[ri * 4 ..][0..4], @bitCast(rsf), .little);
             }
-            for (0..total_words) |wi| {
-                const w: u32 = if (cid == hi2_v6.PLAIN8_CODE_ID) blk: {
-                    var packed_w: u32 = 0;
-                    for (0..4) |bi| {
-                        const sv: i8 = @intCast(@as(i32, @intCast(xs32(&s) % 121)) - 60);
-                        packed_w |= @as(u32, @as(u8, @bitCast(sv))) << @intCast(bi * 8);
-                    }
-                    break :blk packed_w;
-                } else (xs32(&s) & 0xFFFFFF);
-                std.mem.writeInt(u32, codes_b[wi * 4 ..][0..4], w, .little);
+            var cur_w: usize = 0;
+            for (0..n_tiles) |ti| {
+                const cid = tile_cids[ti % tile_cids.len];
+                const nw: usize = (try hi2_v6.codeSpec(cid)).n_words;
+                std.mem.writeInt(i32, to_b[ti * 4 ..][0..4], @intCast(cur_w), .little);
+                tc_b[ti] = cid;
+                for (0..nw) |wi| {
+                    const w: u32 = if (cid == hi2_v6.PLAIN8_CODE_ID) blk: {
+                        var packed_w: u32 = 0;
+                        for (0..4) |bi| {
+                            const sv: i8 = @intCast(@as(i32, @intCast(xs32(&s) % 121)) - 60);
+                            packed_w |= @as(u32, @as(u8, @bitCast(sv))) << @intCast(bi * 8);
+                        }
+                        break :blk packed_w;
+                    } else if (tile_cids.len == 1) (xs32(&s) & 0xFFFFFF) else xs32(&s);
+                    std.mem.writeInt(u32, codes_b[(cur_w + wi) * 4 ..][0..4], w, .little);
+                }
+                cur_w += nw;
             }
+            std.mem.writeInt(i32, to_b[n_tiles * 4 ..][0..4], @intCast(cur_w), .little);
 
             try list.append(al, .{ .name = try std.fmt.allocPrint(al, "{s}.hi2v6_codes", .{pref}), .dtype_str = "I32", .shape = .{ total_words, 0, 0, 0 }, .ndim = 1, .data = codes_b });
             try list.append(al, .{ .name = try std.fmt.allocPrint(al, "{s}.hi2v6_tile_off", .{pref}), .dtype_str = "I32", .shape = .{ n_tiles + 1, 0, 0, 0 }, .ndim = 1, .data = to_b });
@@ -293,7 +357,7 @@ pub fn writeSyntheticQwen4SafetensorsEx(
     const pushSingleV5 = struct {
         fn go(al: std.mem.Allocator, list: *std.ArrayList(SynthTensorSpec), pref: []const u8, r: usize, k: usize, nbits: u8, with_cs: bool, seed: u32, v6_mode: bool, v61_blk: bool) !void {
             if (v6_mode) {
-                try writeV6QuantTensors(al, list, pref, r, k, hi2_v6.PLAIN8_CODE_ID, null, seed);
+                try writeV6QuantTensors(al, list, pref, r, k, &.{hi2_v6.PLAIN8_CODE_ID}, null, seed);
                 if (v61_blk and !std.mem.eql(u8, pref, "lm_head")) {
                     try appendBlkScale(al, list, pref, r, k, 128, seed ^ 0x4242);
                 }
@@ -358,13 +422,13 @@ pub fn writeSyntheticQwen4SafetensorsEx(
     }.go;
 
     const pushStackedV5 = struct {
-        fn go(al: std.mem.Allocator, list: *std.ArrayList(SynthTensorSpec), pref: []const u8, ne: usize, np: usize, r_exp: usize, k: usize, with_cs: bool, seed: u32, v6_mode: bool, v61_blk: bool) !void {
+        fn go(al: std.mem.Allocator, list: *std.ArrayList(SynthTensorSpec), pref: []const u8, ne: usize, np: usize, r_exp: usize, k: usize, with_cs: bool, seed: u32, v6_mode: bool, v61_blk: bool, tile_cids: []const u8) !void {
             if (v6_mode) {
                 const part_r = r_exp / np;
                 const po = try al.alloc(i32, ne * np + 1);
                 defer al.free(po);
                 for (0..ne * np + 1) |pi| po[pi] = @intCast(pi * part_r);
-                try writeV6QuantTensors(al, list, pref, ne * r_exp, k, 9, po, seed);
+                try writeV6QuantTensors(al, list, pref, ne * r_exp, k, tile_cids, po, seed);
                 if (v61_blk) {
                     try appendBlkScale(al, list, pref, ne * r_exp, k, 128, seed ^ 0x5353);
                 }
@@ -510,8 +574,10 @@ pub fn writeSyntheticQwen4SafetensorsEx(
 
         try pushF16(allocator, &specs, try std.fmt.bufPrint(&nbuf, "model.language_model.layers.{d}.mlp.gate.weight", .{l}), &.{ n_exp, H }, lb + 20, 0.0, 0.002);
         try pushF16(allocator, &specs, try std.fmt.bufPrint(&nbuf, "model.language_model.layers.{d}.mlp.shared_expert_gate.weight", .{l}), &.{ 1, H }, lb + 21, 0.0, 0.003);
-        try pushStackedV5(allocator, &specs, try std.fmt.bufPrint(&nbuf, "model.language_model.layers.{d}.mlp.experts.gate_up", .{l}), n_exp, 2, 2 * inter, H, false, lb + 22, is_v6, is_v61);
-        try pushStackedV5(allocator, &specs, try std.fmt.bufPrint(&nbuf, "model.language_model.layers.{d}.mlp.experts.down", .{l}), n_exp, 1, H, inter, true, lb + 23, is_v6, is_v61);
+        const w13_cids: []const u8 = if (opts.prod_codebooks) &.{ 20, 20, 20, 20, 20, 20, 20, 18 } else &.{9};
+        const w2_cids: []const u8 = if (opts.prod_codebooks) &.{ 18, 18, 18, 18, 18, 18, 18, 18, 18, 18, 18, 18, 18, 18, 25, 10 } else &.{9};
+        try pushStackedV5(allocator, &specs, try std.fmt.bufPrint(&nbuf, "model.language_model.layers.{d}.mlp.experts.gate_up", .{l}), n_exp, 2, 2 * inter, H, false, lb + 22, is_v6, is_v61, w13_cids);
+        try pushStackedV5(allocator, &specs, try std.fmt.bufPrint(&nbuf, "model.language_model.layers.{d}.mlp.experts.down", .{l}), n_exp, 1, H, inter, true, lb + 23, is_v6, is_v61, w2_cids);
         try pushSingleV5(allocator, &specs, try std.fmt.bufPrint(&nbuf, "model.language_model.layers.{d}.mlp.shared_expert.gate_proj", .{l}), inter, H, 8, true, lb + 24, is_v6, is_v61);
         try pushSingleV5(allocator, &specs, try std.fmt.bufPrint(&nbuf, "model.language_model.layers.{d}.mlp.shared_expert.up_proj", .{l}), inter, H, 8, true, lb + 25, is_v6, is_v61);
         try pushSingleV5(allocator, &specs, try std.fmt.bufPrint(&nbuf, "model.language_model.layers.{d}.mlp.shared_expert.down_proj", .{l}), H, inter, 8, true, lb + 26, is_v6, is_v61);

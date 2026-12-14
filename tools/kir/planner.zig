@@ -616,7 +616,7 @@ pub fn solveSchedule(
 }
 
 // ---------------------------------------------------------------------------
-// Analytical roofline model & Pareto frontier pruning (mirrors autotune.py)
+// Analytical roofline model & Pareto frontier pruning (`kir pareto`)
 // ---------------------------------------------------------------------------
 
 pub const AnalyticalMetrics = struct {

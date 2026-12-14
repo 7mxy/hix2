@@ -1,5 +1,5 @@
 //! Deterministic code generator for HIX2-KIR (`hix2_arch_spec.h`, `src/gpu/arch_spec.zig`, `dense_gemm.hip`).
-//! Emits byte-for-byte identical output to `kernels/ir/emit.py` and supports `--check`.
+//! Supports `--check` drift verification against committed generated artifacts.
 
 const std = @import("std");
 const targets = @import("targets.zig");

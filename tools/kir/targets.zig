@@ -1,5 +1,5 @@
 //! Canonical RDNA2 / RDNA3 / RDNA4 hardware target specs for HIX2-KIR.
-//! Matches `kernels/ir/targets.json` verbatim.
+//! Single source of truth for `kir emit` and `tools/kir/planner.zig`.
 
 const std = @import("std");
 
@@ -329,7 +329,7 @@ pub fn parseArchName(raw_name: []const u8) ?ArchId {
 }
 
 /// Return (vgprs_per_simd, wave32_occupancy_granularity) matching `check_isa.py`
-/// and `targets.json` across both canonical targets and Navi33/Phoenix2 (`gfx1102`/`gfx1103`).
+/// across both canonical targets and Navi33/Phoenix2 (`gfx1102`/`gfx1103`).
 pub fn vgprFileSpec(mcpu: []const u8) struct { vgprs_per_simd: u32, granule: u32 } {
     var buf: [64]u8 = undefined;
     const base = normalizeArchBase(mcpu, &buf);

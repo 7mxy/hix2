@@ -12,9 +12,8 @@ Companion notes: [docs/kir_architecture.md](kir_architecture.md) · [docs/kir_fo
 
 ```mermaid
 flowchart TD
-    Targets["kernels/ir/targets.json<br/>8 RDNA targets (gfx1030..gfx1201)"]
+    Targets["tools/kir/targets.zig<br/>8 RDNA targets (gfx1030..gfx1201)"]
     KirZig["tools/kir/ (Pure-Zig build CLI)<br/>emit · check-isa · verify-isa · pareto"]
-    KirPy["kernels/ir/ (Build/dev Python tooling)<br/>ir.py · planner.py · emit.py · autotune.py"]
     Lean["formal/lean/Hix2Formal (Lean 4 v4.36.0)<br/>Wave32 · P2P Ring · MegaSync · KIR LDS"]
 
     ArchH["kernels/hip/common/hix2_arch_spec.h<br/>constexpr ArchSpec kTargetArch"]
@@ -26,9 +25,7 @@ flowchart TD
     Kfd["Linux /dev/kfd AQL Dispatch"]
 
     Targets --> KirZig
-    Targets --> KirPy
     KirZig -->|"kir emit"| ArchH
-    KirPy -->|"emit.py"| ArchH
     ArchH --> KirHdrs
     KirHdrs --> HipKernels
     HipKernels --> Hsaco
@@ -44,8 +41,8 @@ flowchart TD
 
 | Phase | Language / Tooling | Artifacts | Runtime Footprint |
 | --- | --- | --- | --- |
-| **Hardware Spec & Build CLI** | Pure Zig `0.17.1` (`tools/kir/`) + `targets.json` | `hix2_arch_spec.h`, `src/gpu/arch_spec.zig`, `dense_gemm.hip`, `.hsaco` audits | **0 B** shipped; build-time only |
-| **Offline Solver & Autotuner** | Stdlib Python 3 (`kernels/ir/`) | Pareto schedules, `.hsaco` ISA receipts | **0 B**; never imported at serve time |
+| **Hardware Spec & Build CLI** | Pure Zig `0.17.1` (`tools/kir/`) | `hix2_arch_spec.h`, `src/gpu/arch_spec.zig`, `dense_gemm.hip`, `.hsaco` audits | **0 B** shipped; build-time only |
+| **Offline Solver & ISA Audit** | Pure Zig (`tools/kir/{planner,verify_isa,emit}.zig`) | Pareto schedules, `.hsaco` ISA receipts | **0 B**; never imported at serve time |
 | **Formal Verification** | Lean 4 `v4.36.0` (`formal/lean/`) | Machine-checked proofs over Wave32, P2P, MegaSync, LDS swizzle | **0 B**; CI-gated |
 | **Kernel Templates** | Header-only HIP C++ (`kernels/hip/common/`) | `hix2_kir_{sched,mma,epilogue,gemm}.h` | Static Wave32 `.hsaco` code objects |
 | **Runtime Scheduling** | Pure Zig (`src/gpu/{arch_spec,live_autotune}.zig`) | Dynamic `split_k`, `rast_m`, `use_slc`, optional SKU bandit/calibration | `O(1)` lookup when `.off` (default) |
@@ -54,7 +51,7 @@ flowchart TD
 
 ## 2. Layer 1 — Target Hardware Specification
 
-Single source of truth: [`kernels/ir/targets.json`](../kernels/ir/targets.json), mirrored in [`tools/kir/targets.zig`](../tools/kir/targets.zig), emitted into C++ (`kernels/hip/common/hix2_arch_spec.h`) and Zig (`src/gpu/arch_spec.zig`).
+Single source of truth: [`tools/kir/targets.zig`](../tools/kir/targets.zig), emitted via `kir emit` into C++ (`kernels/hip/common/hix2_arch_spec.h`) and Zig (`src/gpu/arch_spec.zig`).
 
 | Arch | Family | Default CUs | Wave | VGPRs/SIMD (Granule) | Max Waves/SIMD | LDS / CU | L0 / L1 / L2 / L3 Infinity Cache | `dot4` / `dot2` | `wmma` (`mnk`) |
 | --- | --- | ---: | ---: | --- | ---: | ---: | --- | --- | --- |
@@ -73,7 +70,7 @@ Single source of truth: [`kernels/ir/targets.json`](../kernels/ir/targets.json),
 
 ## 3. Layer 2 — Micro-IR Schema & Analytical Solver
 
-Defined identically in [`kernels/ir/ir.py`](../kernels/ir/ir.py) / [`kernels/ir/planner.py`](../kernels/ir/planner.py) and [`tools/kir/planner.zig`](../tools/kir/planner.zig):
+Defined in [`tools/kir/targets.zig`](../tools/kir/targets.zig), [`tools/kir/planner.zig`](../tools/kir/planner.zig), and [`tools/kir/emit.zig`](../tools/kir/emit.zig):
 
 ### 3.1 Core IR Types
 
@@ -110,7 +107,7 @@ Defined identically in [`kernels/ir/ir.py`](../kernels/ir/ir.py) / [`kernels/ir/
 
 ## 4. Layer 3 — Pure-Zig Build CLI (`tools/kir/`) & Code Generation
 
-Built automatically during `zig build` via `buildHostKirTool` in `build.zig` (`tools/kir/main.zig`), providing zero-Python host tooling alongside the development/autotune scripts in `kernels/ir/`:
+Built automatically during `zig build` via `buildHostKirTool` in `build.zig` (`tools/kir/main.zig`), providing zero-Python host tooling:
 
 | Subcommand | Role | Key Flags |
 | --- | --- | --- |
@@ -140,7 +137,7 @@ Located under [`kernels/hip/common/`](../kernels/hip/common/):
 
 ## 6. Layer 5 — Three-Tier Verification & Autotuning Stack
 
-### Tier 1 — Static AMDGCN CFG & Happens-Before Verifier (`tools/kir/verify_isa.zig`, `kernels/ir/verify_isa.py`)
+### Tier 1 — Static AMDGCN CFG & Happens-Before Verifier (`tools/kir/verify_isa.zig`, `kir verify-isa`)
 
 Runs deterministically over LLVM AMDGCN disassembly (`llvm-objdump -d`) partitioned into scalar-branch basic blocks, tracking abstract state:
 
@@ -158,10 +155,12 @@ Mandatory ISA blocklist enforced across all compiled `.hsaco` modules (`zig buil
 
 ### Tier 2 — Offline Pareto / CompileIQ Search & Opt-In Live Autotuner
 
-- **Offline Closed-Loop Search (`kernels/ir/autotune.py`):**
-  1. `--mode dry-run`: Analytical multi-objective Pareto pruning across `(BM, BN, BK, TM, TN, NBUF, SRP, BROT, split_k)` using `targets.json`.
-  2. `--mode compile-audit`: Compiles Pareto survivors via ROCm LLVM, varying unroll/scheduler knobs, gated by Tier-1 HB verification and `check-isa --max-occupancy-delta 0`.
-  3. `--mode bench`: Benchmarks passing `.hsaco` variants on isolated silicon, recording latency percentiles, HBM/L3 % peak bandwidth, sysfs `power1_{average,input}`, and FP64 numerical parity (`rel_l2_err <= 1e-2`).
+- **Offline Analytical Pareto Search (`kir pareto`, implemented in `tools/kir/planner.zig`):**
+  1. `kir pareto [--arch ...] [--m ...] [--n ...] [--k ...] [--top-k ...] [--json]`: Enumerates and ranks Pareto-optimal schedules across `(BM, BN, BK, TM, TN, NBUF, SRP, BROT, split_k)` using `tools/kir/targets.zig`.
+  2. Scores each candidate's `effective_waves_per_simd`, `vgpr_headroom_to_cliff`, tile arithmetic intensity, L1/L2/L3 Infinity Cache fit, and CU utilization, then prunes strictly dominated configurations. `--json` emits a machine-readable ranking.
+- **Build-Time ISA & Occupancy Gate (`zig build isa-audit`):**
+  1. Compiles all Wave32 `.hsaco` modules via ROCm LLVM and runs `kir emit --check` for generated-artifact drift.
+  2. Runs `kir check-isa` per kernel with `--max-vgprs`, required/forbidden ISA patterns, and occupancy checks; `kir verify-isa` provides Tier-1 happens-before verification on disassembly or `.hsaco`.
 - **Runtime Selector (`src/gpu/live_autotune.zig`):**
   - Partitioned by live `SkuKey` (`arch_id`, `cu_count`, `l2_kb`, `l3_kb`, `power_cap_w`), `OpKind` (`dense_gemm`, `hi2_v6_gemm`, `hi2_v6_gemv`, `qsa_prefill`), and `MBucket` (`m1`..`m257_plus`), over up to `MAX_CANDIDATES = 8` pre-compiled, ISA-audited kernels.
   - `AutotuneMode.off` (default): `O(1)` analytical dispatch with zero allocation, zero disk I/O, and zero measurement overhead.
@@ -184,9 +183,9 @@ Pinned to **`leanprover/lean4:v4.36.0`** with **zero Mathlib**, zero `sorry`/`ad
 ## 7. Quick Verification Commands
 
 ```bash
-# 1. Check generated KIR artifacts for drift (Python tool or pure-Zig host CLI)
-python3 kernels/ir/emit.py --check && python3 kernels/ir/test_kir.py
+# 1. Check generated KIR artifacts for drift and run host KIR tests
 zig build && ./zig-out/bin/kir emit --check
+zig build test
 
 # 2. Build all Wave32 .hsaco kernels & run ISA audit (0v/0s spills, scratch=0B, HB checks)
 zig build -Doptimize=ReleaseFast isa-audit

@@ -6,6 +6,10 @@
 
 #define block_sum_128 hix2_block_sum_128_f32
 
+__device__ __forceinline__ uint2 hix2_gdn_pack_f32x4_h2(f32x4 v) {
+    return make_uint2(hix2_pack_h2_bits(v[0], v[1]), hix2_pack_h2_bits(v[2], v[3]));
+}
+
 extern "C" __global__ __launch_bounds__(256)
 void hix2_qwen4_gdn_conv_silu_f16(Hix2Qwen4GdnConvSiluArgs args) {
     const uint32_t c = static_cast<uint32_t>(blockIdx.x) * 256u + static_cast<uint32_t>(threadIdx.x);
@@ -34,8 +38,7 @@ void hix2_qwen4_gdn_conv_silu_f16(Hix2Qwen4GdnConvSiluArgs args) {
         h0 = h1;
         h1 = h2;
         h2 = x_b;
-        const float act = y / (1.0f + expf(-y));
-        qkv[idx] = hix2_f2h_bits(act);
+        qkv[idx] = hix2_f2h_bits(hix2_conv2d_silu_f32(y));
     }
 
     if (args.update_state != 0u) {
@@ -74,8 +77,7 @@ void hix2_qwen4_gdn_conv_silu_banked_f16(Hix2Qwen4GdnConvSiluBankedArgs args) {
         h0 = h1;
         h1 = h2;
         h2 = x_b;
-        const float act = y / (1.0f + expf(-y));
-        qkv[idx] = hix2_f2h_bits(act);
+        qkv[idx] = hix2_f2h_bits(hix2_conv2d_silu_f32(y));
         const uint32_t dst_bank = (args.base_bank + t) % args.num_banks;
         G_PTR(uint16_t) st_dst = reinterpret_cast<G_PTR(uint16_t)>(args.conv_state_bank_vas[dst_bank]) +
                                  static_cast<uint64_t>(c) * 3u;
@@ -900,11 +902,12 @@ void hix2_qwen4_gdn_conv_state_commit_f16(Hix2Qwen4GdnConvStateCommitArgs args) 
 
 template <uint32_t BT>
 __device__ __forceinline__ void hix2_qwen4_gdn_chunk_prep_impl(Hix2Qwen4GdnChunkPrepArgs args) {
+    constexpr uint32_t kD = 128u;
     const uint32_t hv = static_cast<uint32_t>(blockIdx.x);
     const uint32_t chunk_idx = static_cast<uint32_t>(blockIdx.y);
     const uint32_t M = args.m_tokens;
     const uint32_t c_start = chunk_idx * BT;
-    if (hv >= args.num_v_heads || c_start >= M || args.head_dim != 128u || args.num_k_heads == 0u) return;
+    if (hv >= args.num_v_heads || c_start >= M || args.head_dim != kD || args.num_k_heads == 0u) return;
 
     const uint32_t c_len = ((M - c_start) < BT) ? (M - c_start) : BT;
     const uint32_t num_chunks = (M + BT - 1u) / BT;
@@ -913,9 +916,9 @@ __device__ __forceinline__ void hix2_qwen4_gdn_chunk_prep_impl(Hix2Qwen4GdnChunk
     const uint32_t lane = tid & 31u;
 
     const uint32_t hk = hv / (args.num_v_heads / args.num_k_heads);
-    const uint32_t k_off = args.num_k_heads * 128u;
+    const uint32_t k_off = args.num_k_heads * kD;
     const uint32_t v_off = 2u * k_off;
-    const uint32_t qkv_stride = v_off + args.num_v_heads * 128u;
+    const uint32_t qkv_stride = v_off + args.num_v_heads * kD;
 
     union PrepWorkSmem {
         struct {
@@ -939,15 +942,15 @@ __device__ __forceinline__ void hix2_qwen4_gdn_chunk_prep_impl(Hix2Qwen4GdnChunk
     const float neg_exp_a_log = -expf(reinterpret_cast<G_CPTR(float)>(args.a_log_va)[hv]);
     const float dt_b = hix2_h_bits2f(reinterpret_cast<G_CPTR(uint16_t)>(args.dt_bias_va)[hv]);
 
-    const uint64_t head_elems = static_cast<uint64_t>(hv) * M * 128u;
+    const uint64_t head_elems = static_cast<uint64_t>(hv) * M * kD;
     const uint64_t head_tok_off = static_cast<uint64_t>(hv) * M + c_start;
-    G_PTR(uint16_t) w_base = reinterpret_cast<G_PTR(uint16_t)>(args.w_out_va) + head_tok_off * 128u;
-    G_PTR(uint16_t) qeff_base = reinterpret_cast<G_PTR(uint16_t)>(args.qeff_out_va) + head_tok_off * 128u;
-    G_PTR(float) uv_base = reinterpret_cast<G_PTR(float)>(args.uv_out_va) + head_tok_off * 128u;
+    G_PTR(uint16_t) w_base = reinterpret_cast<G_PTR(uint16_t)>(args.w_out_va) + head_tok_off * kD;
+    G_PTR(uint16_t) qeff_base = reinterpret_cast<G_PTR(uint16_t)>(args.qeff_out_va) + head_tok_off * kD;
+    G_PTR(uint16_t) uv_base = reinterpret_cast<G_PTR(uint16_t)>(args.uv_out_va) + head_tok_off * kD;
     G_PTR(float) kend_head_f32 = reinterpret_cast<G_PTR(float)>(args.kend_out_va) + head_elems;
-    G_PTR(uint16_t) kend_q_base = reinterpret_cast<G_PTR(uint16_t)>(kend_head_f32) + static_cast<uint64_t>(c_start) * 128u;
-    G_PTR(float) kend_sc_base = kend_head_f32 + static_cast<uint64_t>(M) * 64u + c_start;
-    G_PTR(float) ointra_base = reinterpret_cast<G_PTR(float)>(args.ointra_out_va) + head_tok_off * 128u;
+    G_PTR(uint16_t) kend_q_base = reinterpret_cast<G_PTR(uint16_t)>(kend_head_f32) + static_cast<uint64_t>(c_start) * kD;
+    G_PTR(float) kend_sc_base = kend_head_f32 + static_cast<uint64_t>(M) * (kD >> 1) + c_start;
+    G_PTR(uint16_t) ointra_base = reinterpret_cast<G_PTR(uint16_t)>(args.ointra_out_va) + head_tok_off * kD;
 
     for (uint32_t t = wave; t < BT; t += 8u) {
         const uint32_t d0 = lane * 4u;
@@ -1676,8 +1679,14 @@ __device__ __forceinline__ void hix2_qwen4_gdn_chunk_prep_impl(Hix2Qwen4GdnChunk
     __syncthreads();
     #pragma unroll
     for (uint32_t p = 0u; p < kPairs; ++p) {
-        if (act_a[p]) *reinterpret_cast<G_PTR(f32x4)>(uv_base + static_cast<uint64_t>(row_a[p]) * 128u + d4) = uv_reg[p * 2u + 0u];
-        if (act_b[p]) *reinterpret_cast<G_PTR(f32x4)>(uv_base + static_cast<uint64_t>(row_b[p]) * 128u + d4) = uv_reg[p * 2u + 1u];
+        if (act_a[p]) {
+            *reinterpret_cast<G_PTR(uint2)>(uv_base + static_cast<uint64_t>(row_a[p]) * kD + d4) =
+                hix2_gdn_pack_f32x4_h2(uv_reg[p * 2u + 0u]);
+        }
+        if (act_b[p]) {
+            *reinterpret_cast<G_PTR(uint2)>(uv_base + static_cast<uint64_t>(row_b[p]) * kD + d4) =
+                hix2_gdn_pack_f32x4_h2(uv_reg[p * 2u + 1u]);
+        }
     }
 
     // O_intra = P @ U_v -> ointra_out_va (f32x4)
@@ -1772,8 +1781,14 @@ __device__ __forceinline__ void hix2_qwen4_gdn_chunk_prep_impl(Hix2Qwen4GdnChunk
             }
             #pragma unroll
             for (uint32_t p = 0u; p < kPairs; ++p) {
-                if (act_a[p]) *reinterpret_cast<G_PTR(f32x4)>(ointra_base + static_cast<uint64_t>(row_a[p]) * 128u + d4) = suma[p];
-                if (act_b[p]) *reinterpret_cast<G_PTR(f32x4)>(ointra_base + static_cast<uint64_t>(row_b[p]) * 128u + d4) = sumb[p];
+                if (act_a[p]) {
+                    *reinterpret_cast<G_PTR(uint2)>(ointra_base + static_cast<uint64_t>(row_a[p]) * kD + d4) =
+                        hix2_gdn_pack_f32x4_h2(suma[p]);
+                }
+                if (act_b[p]) {
+                    *reinterpret_cast<G_PTR(uint2)>(ointra_base + static_cast<uint64_t>(row_b[p]) * kD + d4) =
+                        hix2_gdn_pack_f32x4_h2(sumb[p]);
+                }
             }
         }
     }
@@ -1791,12 +1806,13 @@ void hix2_qwen4_gdn_chunk_prep_32_f32(Hix2Qwen4GdnChunkPrepArgs args) {
 
 template <uint32_t BT>
 __device__ __forceinline__ void hix2_qwen4_gdn_chunk_scan_impl(Hix2Qwen4GdnChunkScanArgs args) {
+    constexpr uint32_t kD = 128u;
     const uint32_t hv = static_cast<uint32_t>(blockIdx.x);
     const uint32_t tile = static_cast<uint32_t>(blockIdx.y);
     const uint32_t num_tiles = static_cast<uint32_t>(gridDim.y);
     const uint32_t M = args.m_tokens;
     if (hv >= args.num_v_heads || (num_tiles != 8u && num_tiles != 12u) ||
-        tile >= num_tiles || M == 0u || args.head_dim != 128u) return;
+        tile >= num_tiles || M == 0u || args.head_dim != kD) return;
 
     const uint32_t tid = static_cast<uint32_t>(threadIdx.x);
     const uint32_t wave = tid >> 5;
@@ -1911,18 +1927,18 @@ __device__ __forceinline__ void hix2_qwen4_gdn_chunk_scan_impl(Hix2Qwen4GdnChunk
 
     float inv_s_scale = pack_state_h2();
 
-    const uint64_t head_elems = static_cast<uint64_t>(hv) * M * 128u;
+    const uint64_t head_elems = static_cast<uint64_t>(hv) * M * kD;
     const uint32_t num_chunks = (M + BT - 1u) / BT;
     G_CPTR(uint32_t) w_head_h2 = reinterpret_cast<G_CPTR(uint32_t)>(args.w_va) + (head_elems >> 1);
     G_CPTR(uint32_t) qeff_head_h2 = reinterpret_cast<G_CPTR(uint32_t)>(args.qeff_va) + (head_elems >> 1);
     G_CPTR(float) kend_head_f32 = reinterpret_cast<G_CPTR(float)>(args.kend_va) + head_elems;
     G_CPTR(uint32_t) kend_q_head_h2 = reinterpret_cast<G_CPTR(uint32_t)>(kend_head_f32);
-    G_CPTR(float) kend_sc_head = kend_head_f32 + static_cast<uint64_t>(M) * 64u;
-    G_CPTR(float) uv_head = reinterpret_cast<G_CPTR(float)>(args.uv_va) + head_elems;
-    G_CPTR(float) ointra_head = reinterpret_cast<G_CPTR(float)>(args.ointra_va) + head_elems;
+    G_CPTR(float) kend_sc_head = kend_head_f32 + static_cast<uint64_t>(M) * (kD >> 1);
+    G_CPTR(uint16_t) uv_head = reinterpret_cast<G_CPTR(uint16_t)>(args.uv_va) + head_elems;
+    G_CPTR(uint16_t) ointra_head = reinterpret_cast<G_CPTR(uint16_t)>(args.ointra_va) + head_elems;
     G_CPTR(float) decay_head = reinterpret_cast<G_CPTR(float)>(args.decay_va) + static_cast<uint64_t>(hv) * num_chunks;
-    const uint32_t y_tok_stride = args.num_v_heads * 128u;
-    G_PTR(float) y_head = reinterpret_cast<G_PTR(float)>(args.y_raw_va) + static_cast<uint64_t>(hv) * 128u + j_base;
+    const uint32_t y_tok_stride = args.num_v_heads * kD;
+    G_PTR(float) y_head = reinterpret_cast<G_PTR(float)>(args.y_raw_va) + static_cast<uint64_t>(hv) * kD + j_base;
 
     const uint32_t k_half = lane & 1u;
     const uint32_t j_grp = (lane >> 1) & 3u;
@@ -1967,9 +1983,9 @@ __device__ __forceinline__ void hix2_qwen4_gdn_chunk_scan_impl(Hix2Qwen4GdnChunk
         for (uint32_t b = 0u; b < BT / 8u; ++b) {
             const uint32_t t = uv_t0 + b * 8u;
             if (t < c_len && uv_col_act) {
-                const uint32_t tok_col = (c_start + t) * 128u + j_base + uv_col;
-                uv_tmp[b] = uv_head[tok_col];
-                oi_tmp[b] = ointra_head[tok_col];
+                const uint32_t tok_col = (c_start + t) * kD + j_base + uv_col;
+                uv_tmp[b] = hix2_h_bits2f(uv_head[tok_col]);
+                oi_tmp[b] = hix2_h_bits2f(ointra_head[tok_col]);
             } else {
                 uv_tmp[b] = 0.0f;
                 oi_tmp[b] = 0.0f;

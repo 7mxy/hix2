@@ -596,17 +596,19 @@ extern "C" __global__ __launch_bounds__(512, 1)
 extern "C" __global__ __launch_bounds__(256, 2)
 #endif
 void hix2_qwen4_qsa_attn_prefill_bm16_f16(Hix2Qwen4QsaAttnArgs args) {
+    if (args.num_kv_heads == 0u || (args.num_q_heads % args.num_kv_heads) != 0u) return;
+    const uint32_t gqa = args.num_q_heads / args.num_kv_heads;
     uint32_t t_tile = 0u, kh = 0u, sp = 0u;
     hix2_qsa_swizzle_attn_grid<kQsaPrefillBm16RastQ>(t_tile, kh, sp);
     (void)sp;
 #if defined(HIX2_RDNA3)
     const uint32_t t0 = t_tile * 16u;
 #else
-    const uint32_t t0 = t_tile * 8u;
+    const uint32_t chunk_br = (gqa <= 4u) ? 8u : (64u / gqa);
+    const uint32_t t0 = t_tile * chunk_br;
 #endif
     if (t0 >= args.m_tokens || kh >= args.num_kv_heads || args.head_dim != 256u ||
-        args.num_kv_heads == 0u || (args.num_q_heads % args.num_kv_heads) != 0u ||
-        (args.num_q_heads / args.num_kv_heads) == 0u || (args.num_q_heads / args.num_kv_heads) > 8u) return;
+        gqa == 0u || gqa > 8u) return;
 
     hix2_qsa_prefill_bm16_impl<false>(
         t0, kh, 0u, 1u,
@@ -614,7 +616,7 @@ void hix2_qwen4_qsa_attn_prefill_bm16_f16(Hix2Qwen4QsaAttnArgs args) {
         args.block_size, args.compress_ratio, args.max_sel_blocks, args.use_sparse,
         args.attn_scale, args.kv_mode,
         args.q_va, args.gate_va, args.kv_pool_va, args.block_table_va,
-        args.sel_blocks_va, args.sel_counts_va, args.out_va, 0ull, 0ull);
+        args.sel_blocks_va, args.sel_counts_va, args.out_va, 0ull, 0ull, args.kv_res_va);
 }
 
 #if defined(HIX2_RDNA3)
@@ -623,16 +625,18 @@ extern "C" __global__ __launch_bounds__(512, 1)
 extern "C" __global__ __launch_bounds__(256, 2)
 #endif
 void hix2_qwen4_qsa_attn_prefill_bm16_split_f16(Hix2Qwen4QsaAttnSplitArgs args) {
+    if (args.num_kv_heads == 0u || (args.num_q_heads % args.num_kv_heads) != 0u) return;
+    const uint32_t gqa = args.num_q_heads / args.num_kv_heads;
     uint32_t t_tile = 0u, kh = 0u, sp = 0u;
     hix2_qsa_swizzle_attn_grid<kQsaPrefillBm16RastQ>(t_tile, kh, sp);
 #if defined(HIX2_RDNA3)
     const uint32_t t0 = t_tile * 16u;
 #else
-    const uint32_t t0 = t_tile * 8u;
+    const uint32_t chunk_br = (gqa <= 4u) ? 8u : (64u / gqa);
+    const uint32_t t0 = t_tile * chunk_br;
 #endif
     if (t0 >= args.m_tokens || kh >= args.num_kv_heads || sp >= args.num_splits ||
-        args.head_dim != 256u || args.num_kv_heads == 0u || (args.num_q_heads % args.num_kv_heads) != 0u ||
-        (args.num_q_heads / args.num_kv_heads) == 0u || (args.num_q_heads / args.num_kv_heads) > 8u) return;
+        args.head_dim != 256u || gqa == 0u || gqa > 8u) return;
 
     hix2_qsa_prefill_bm16_impl<true>(
         t0, kh, sp, args.num_splits,
@@ -640,7 +644,7 @@ void hix2_qwen4_qsa_attn_prefill_bm16_split_f16(Hix2Qwen4QsaAttnSplitArgs args) 
         args.block_size, args.compress_ratio, args.max_sel_blocks, args.use_sparse,
         args.attn_scale, args.kv_mode,
         args.q_va, 0ull, args.kv_pool_va, args.block_table_va,
-        args.sel_blocks_va, args.sel_counts_va, 0ull, args.partial_ml_va, args.partial_acc_va);
+        args.sel_blocks_va, args.sel_counts_va, 0ull, args.partial_ml_va, args.partial_acc_va, args.kv_res_va);
 }
 
 #if defined(HIX2_RDNA3)
@@ -669,7 +673,7 @@ void hix2_qwen4_qsa_attn_prefill_bm16_p1_f16(Hix2Qwen4QsaAttnArgs args) {
         args.block_size, args.compress_ratio, args.max_sel_blocks, args.use_sparse,
         args.attn_scale, args.kv_mode,
         args.q_va, args.gate_va, args.kv_pool_va, args.block_table_va,
-        args.sel_blocks_va, args.sel_counts_va, args.out_va, 0ull, 0ull);
+        args.sel_blocks_va, args.sel_counts_va, args.out_va, 0ull, 0ull, args.kv_res_va);
 }
 
 #if defined(HIX2_RDNA3)
@@ -697,5 +701,5 @@ void hix2_qwen4_qsa_attn_prefill_bm16_p1_split_f16(Hix2Qwen4QsaAttnSplitArgs arg
         args.block_size, args.compress_ratio, args.max_sel_blocks, args.use_sparse,
         args.attn_scale, args.kv_mode,
         args.q_va, 0ull, args.kv_pool_va, args.block_table_va,
-        args.sel_blocks_va, args.sel_counts_va, 0ull, args.partial_ml_va, args.partial_acc_va);
+        args.sel_blocks_va, args.sel_counts_va, 0ull, args.partial_ml_va, args.partial_acc_va, args.kv_res_va);
 }

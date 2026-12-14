@@ -657,7 +657,8 @@ void hix2_qwen4_hc_combine_norm_quant_inj_f16(Hix2Qwen4HcCombineNormQuantInjArgs
                     row_max = fmaxf(row_max, fmaxf(fabsf(h0), fabsf(h1)));
                 }
                 const uint4 sh_v = make_uint4(ow[0], ow[1], ow[2], ow[3]);
-                s_hat4[idx] = sh_v;
+                if (args.s_hat_out_va != 0ull) s_hat4[idx] = sh_v;
+                out_v[p] = sh_v;
                 if (do_inj) {
                     #pragma unroll
                     for (uint32_t cn = 0u; cn < 4u; ++cn) {
@@ -705,7 +706,7 @@ void hix2_qwen4_hc_combine_norm_quant_inj_f16(Hix2Qwen4HcCombineNormQuantInjArgs
         for (uint32_t p = 0u; p < 5u; ++p) {
             const uint32_t idx = lid + p * 64u;
             if (idx < nv4) {
-                const uint4 sh_v = s_hat4[idx];
+                const uint4 sh_v = out_v[p];
                 float f[8];
                 hix2_unpack_h2_word(sh_v.x, f[0], f[1]);
                 hix2_unpack_h2_word(sh_v.y, f[2], f[3]);

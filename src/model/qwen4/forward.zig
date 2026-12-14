@@ -1758,11 +1758,12 @@ pub fn submitQsaAttnPrefillRes(
     const D: u32 = mc.head_dim;
     const i_comp: u32 = mc.indexer_compress_ratio;
     const attn_scale_qsa: f32 = @floatCast(1.0 / @sqrt(@as(f64, @floatFromInt(D))));
-    const use_bm16: bool = (m_tokens >= 12) and (kv_res_va == 0);
+    const use_bm16: bool = (m_tokens >= 12);
     const gqa: u32 = if (h_kv > 0) h_q / h_kv else 0;
-    const is_rdna2_p1: bool = (self.device.gfxTarget(@intCast(rk.dev_idx)) < 110000 and gqa > 0 and gqa <= 8);
-    const p1_chunk_br: u32 = if (gqa <= 4) 8 else 32 / gqa;
-    const tile_q: u32 = if (use_bm16) (if (prefill_threads == 128) 16 else if (is_rdna2_p1) p1_chunk_br else 8) else 4;
+    const is_rdna2: bool = (self.device.gfxTarget(@intCast(rk.dev_idx)) < 110000);
+    const is_rdna2_p1: bool = (is_rdna2 and gqa > 0 and gqa <= 4);
+    const bm16_chunk_br: u32 = if (gqa == 0 or gqa <= 4) 8 else if (is_rdna2) 64 / gqa else 8;
+    const tile_q: u32 = if (use_bm16) (if (prefill_threads == 128) 16 else bm16_chunk_br) else 4;
     const gx: u32 = (m_tokens + tile_q - 1) / tile_q;
     const threads: u32 = if (use_bm16) (if (prefill_threads == 128) 512 else 256) else prefill_threads;
 

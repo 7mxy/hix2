@@ -940,10 +940,13 @@ pub const Qwen4Engine = struct {
             !std.mem.eql(u8, std.mem.sliceTo(raw, 0), "0")
         else
             true;
+        const hc_up_shard_safe = (tp_world > 1) and (eng.tp_group != null) and
+            (eng.w.sh.hc_sharded or (eng.hc_hybrid_enabled and eng.w.sh.hc_hybrid)) and
+            ((eng.w.sh.hc_h_shard & 7) == 0);
         eng.hc_up_shard_enabled = if (std.c.getenv("HIX2_QWEN4_HC_UP_SHARD")) |raw|
-            std.mem.eql(u8, std.mem.sliceTo(raw, 0), "1")
+            (!std.mem.eql(u8, std.mem.sliceTo(raw, 0), "0")) and hc_up_shard_safe
         else
-            false;
+            hc_up_shard_safe;
         if (eng.w.is_real_weights or std.c.getenv("HIX2_LOAD_PROF") != null) {
             const wall_dt = util.nowNs() - t_tp_load0;
             const wall_ms = @as(f64, @floatFromInt(if (wall_dt > 0) wall_dt else 0)) / 1_000_000.0;

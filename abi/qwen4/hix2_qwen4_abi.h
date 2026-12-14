@@ -429,6 +429,24 @@ struct Hix2Qwen4HcCombineNormArgs {
     uint32_t pad;
 };
 
+struct Hix2Qwen4HcCombineNormQuantInjArgs {
+    uint64_t s_io_va;
+    uint64_t sublayer_out_va;
+    uint64_t inj_logits_va;
+    uint64_t norm_w_va;
+    uint64_t next_inj_w_va;
+    uint64_t s_hat_out_va;
+    uint64_t s_hat_i8_out_va;
+    uint64_t s_hat_sc_out_va;
+    uint64_t next_hc_inj_out_va;
+    uint32_t m_tokens;
+    uint32_t hidden_size;
+    uint32_t hc_count;
+    float inv_hc;
+    float eps;
+    uint32_t pad;
+};
+
 struct Hix2Qwen4MoeHcCombineNormArgs {
     uint64_t x_va;
     uint64_t routed_outs_va;
@@ -1566,6 +1584,7 @@ static_assert(__builtin_offsetof(struct Hix2Qwen4VerifyStepPacket, done_seq) == 
 static_assert(sizeof(struct Hix2Qwen4VerifyState) == 856, "Hix2Qwen4VerifyState size");
 static_assert(sizeof(struct Hix2Qwen4VerifyLaunchArgs) == 8, "Hix2Qwen4VerifyLaunchArgs size");
 static_assert(sizeof(struct Hix2Qwen4HcCombineNormArgs) == 64, "Hix2Qwen4HcCombineNormArgs size");
+static_assert(sizeof(struct Hix2Qwen4HcCombineNormQuantInjArgs) == 96, "Hix2Qwen4HcCombineNormQuantInjArgs size");
 static_assert(sizeof(struct Hix2Qwen4MoeHcCombineNormArgs) == 96, "Hix2Qwen4MoeHcCombineNormArgs size");
 static_assert(sizeof(struct Hix2Qwen4RouterLogitsArgs) == 40, "Hix2Qwen4RouterLogitsArgs size");
 static_assert(sizeof(struct Hix2Qwen4RouterSelectArgs) == 48, "Hix2Qwen4RouterSelectArgs size");

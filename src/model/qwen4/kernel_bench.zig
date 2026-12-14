@@ -67,6 +67,7 @@ const BenchKernels = struct {
     hc_down_silu_inj: hal.KernelDesc,
     hc_up_gate_mix: hal.KernelDesc,
     hc_combine_norm: hal.KernelDesc,
+    hc_combine_norm_quant_inj: hal.KernelDesc,
     hc_silu_div: hal.KernelDesc,
     hc_inj: hal.KernelDesc,
     hc_down_silu_inj_64x64_i8: hal.KernelDesc,
@@ -85,6 +86,9 @@ const BenchKernels = struct {
     gdn_chunk_scan_32: hal.KernelDesc,
     qsa_attn_prefill_bm16: hal.KernelDesc,
     qsa_attn_prefill_bm16_p1: hal.KernelDesc,
+    qsa_idx_score_gemm: hal.KernelDesc,
+    qsa_idx_topk_select: hal.KernelDesc,
+    qsa_idx_topk: hal.KernelDesc,
 
     fn load(allocator: std.mem.Allocator, io: std.Io, device: hal.DeviceHAL, hsaco_dir: []const u8) !BenchKernels {
         const v5_mod = try device.loadHsacoFile(allocator, io, 0, hsaco_dir, "hi2_v5.hsaco");
@@ -107,6 +111,7 @@ const BenchKernels = struct {
             .hc_down_silu_inj = try device.getKernel(hc_mod, "hix2_qwen4_hc_down_silu_inj_f16"),
             .hc_up_gate_mix = try device.getKernel(hc_mod, "hix2_qwen4_hc_up_gate_mix_f16"),
             .hc_combine_norm = try device.getKernel(hc_mod, "hix2_qwen4_hc_combine_norm_f16"),
+            .hc_combine_norm_quant_inj = try device.getKernel(hc_mod, "hix2_qwen4_hc_combine_norm_quant_inj_f16"),
             .hc_silu_div = try device.getKernel(hc_mod, "hix2_qwen4_hc_silu_div_f16"),
             .hc_inj = try device.getKernel(hc_mod, "hix2_qwen4_hc_inj_f16"),
             .hc_down_silu_inj_64x64_i8 = try device.getKernel(hc_mod, "hix2_qwen4_hc_down_silu_inj_64x64_i8"),
@@ -125,6 +130,9 @@ const BenchKernels = struct {
             .gdn_chunk_scan_32 = try device.getKernel(gdn_mod, "hix2_qwen4_gdn_chunk_scan_32_f32"),
             .qsa_attn_prefill_bm16 = try device.getKernel(qsa_mod, "hix2_qwen4_qsa_attn_prefill_bm16_f16"),
             .qsa_attn_prefill_bm16_p1 = try device.getKernel(qsa_mod, "hix2_qwen4_qsa_attn_prefill_bm16_p1_f16"),
+            .qsa_idx_score_gemm = try device.getKernel(qsa_mod, "hix2_qwen4_qsa_idx_score_gemm"),
+            .qsa_idx_topk_select = try device.getKernel(qsa_mod, "hix2_qwen4_qsa_idx_topk_select"),
+            .qsa_idx_topk = try device.getKernel(qsa_mod, "hix2_qwen4_qsa_idx_topk"),
         };
     }
 };
@@ -930,6 +938,8 @@ fn benchHcGroup(
 
     // 3. hc_combine_norm_f16 (prefill M=4096 and decode M=6)
     {
+        const saved_3 = arena.mark();
+        defer arena.reset(saved_3);
         const M_pre = FlashNextTp4.m_prefill;
         const s_io_h = try allocator.alloc(u16, @as(usize, M_pre) * HCH);
         defer allocator.free(s_io_h);
@@ -987,6 +997,197 @@ fn benchHcGroup(
         const cn_dec_gbps = @as(f64, @floatFromInt(cn_dec_bytes)) / (st_cn_dec.avg_us * 1.0e3);
         try out.print("  {s:<28} M={d:4} H={d:4} R={d:3} it={d:3} | avg={d:8.2} us  best={d:8.2} us  wall={d:8.2} us | {d:6.2} GB/s\n", .{
             "hc_combine_norm_f16", M_dec, H, HC, iters_light, st_cn_dec.avg_us, st_cn_dec.best_us, st_cn_dec.wall_avg_us, cn_dec_gbps,
+        });
+    }
+
+    // 3b. Fused hc_combine_norm_quant_inj_f16 (prefill M=4096) parity & perf vs unfused triple
+    {
+        const saved_3b = arena.mark();
+        defer arena.reset(saved_3b);
+        const M_pre = FlashNextTp4.m_prefill;
+        const s_io_h = try allocator.alloc(u16, @as(usize, M_pre) * HCH);
+        defer allocator.free(s_io_h);
+        const sub_out_h = try allocator.alloc(u16, @as(usize, M_pre) * H);
+        defer allocator.free(sub_out_h);
+        const inj_log_h = try allocator.alloc(u16, @as(usize, M_pre) * HC);
+        defer allocator.free(inj_log_h);
+        const norm_w_h = try allocator.alloc(u16, @as(usize, HC) * H);
+        defer allocator.free(norm_w_h);
+        qwen4_test.fillDetF16(s_io_h, 0xC301, 0.01);
+        qwen4_test.fillDetF16(sub_out_h, 0xC302, 0.01);
+        qwen4_test.fillDetF16(inj_log_h, 0xC303, 0.02);
+        qwen4_test.fillDetF16(norm_w_h, 0xC304, 0.005);
+
+        const s_io_d = try arena.allocUpload(device, std.mem.sliceAsBytes(s_io_h), 256);
+        const sub_out_d = try arena.allocUpload(device, std.mem.sliceAsBytes(sub_out_h), 256);
+        const inj_log_d = try arena.allocUpload(device, std.mem.sliceAsBytes(inj_log_h), 128);
+        const norm_w_d = try arena.allocUpload(device, std.mem.sliceAsBytes(norm_w_h), 128);
+        const s_hat_i8_d = try arena.alloc(@as(usize, M_pre) * HCH, 256);
+        const s_hat_sc_d = try arena.alloc(@as(usize, M_pre) * @sizeOf(f32), 256);
+        const next_inj_d = try arena.alloc(@as(usize, M_pre) * HC * @sizeOf(u16), 128);
+
+        const cna_ref = abi.Hix2Qwen4HcCombineNormArgs{
+            .s_io_va = s_io_d.va,
+            .sublayer_out_va = sub_out_d.va,
+            .inj_logits_va = inj_log_d.va,
+            .norm_w_va = norm_w_d.va,
+            .s_hat_out_va = s_hat_d.va,
+            .m_tokens = M_pre,
+            .hidden_size = H,
+            .hc_count = HC,
+            .inv_hc = inv_hc,
+            .eps = 1.0e-6,
+            .pad = 0,
+        };
+        const q_ref = abi.Hix2Qwen4HcQuantRowsI8Args{
+            .x_va = s_hat_d.va,
+            .out_i8_va = s_hat_i8_d.va,
+            .out_sc_va = s_hat_sc_d.va,
+            .n_rows = M_pre,
+            .k_cols = HCH,
+        };
+        const inj_ref = abi.Hix2Qwen4HcDownSiluInjI8Args{
+            .s_hat_i8_va = s_hat_i8_d.va,
+            .s_hat_sc_va = s_hat_sc_d.va,
+            .down_w_i8_va = 0,
+            .down_w_sc_va = 0,
+            .inj_w_va = inj_w_d.va,
+            .hc_u_out_va = 0,
+            .hc_inj_out_va = next_inj_d.va,
+            .m_tokens = M_pre,
+            .r_hc = R_hc,
+            .hc_count = HC,
+            .hch_cols = HCH,
+            .inv_hc = inv_hc,
+            .pad = 0,
+        };
+        const inj_f16_ref = abi.Hix2Qwen4HcDownSiluInjArgs{
+            .s_hat_va = s_hat_d.va,
+            .down_w_va = 0,
+            .inj_w_va = inj_w_d.va,
+            .hc_u_out_va = 0,
+            .hc_inj_out_va = next_inj_d.va,
+            .m_tokens = M_pre,
+            .r_hc = R_hc,
+            .hc_count = HC,
+            .hch_cols = HCH,
+            .inv_hc = inv_hc,
+            .pad = 0,
+        };
+
+        try device.submitKernel(q, bk.hc_combine_norm, .{ M_pre, 1, 1 }, .{ 256, 1, 1 }, 0, std.mem.asBytes(&cna_ref), null);
+        try device.submitKernel(q, bk.hc_quant_rows_i8, .{ M_pre, 1, 1 }, .{ 256, 1, 1 }, 0, std.mem.asBytes(&q_ref), null);
+        try device.submitKernel(q, bk.hc_inj_i8, .{ (M_pre + 15) / 16, 1, 1 }, .{ 256, 1, 1 }, 0, std.mem.asBytes(&inj_ref), sig);
+        try device.waitSignal(q, sig, 60_000_000_000);
+
+        const ref_sio = try allocator.alloc(u16, @as(usize, M_pre) * HCH);
+        defer allocator.free(ref_sio);
+        const ref_shat = try allocator.alloc(u16, @as(usize, M_pre) * HCH);
+        defer allocator.free(ref_shat);
+        const ref_i8 = try allocator.alloc(i8, @as(usize, M_pre) * HCH);
+        defer allocator.free(ref_i8);
+        const ref_sc = try allocator.alloc(f32, M_pre);
+        defer allocator.free(ref_sc);
+        const ref_inj_i8 = try allocator.alloc(u16, @as(usize, M_pre) * HC);
+        defer allocator.free(ref_inj_i8);
+        const ref_inj_f16 = try allocator.alloc(u16, @as(usize, M_pre) * HC);
+        defer allocator.free(ref_inj_f16);
+
+        try device.copyD2H(std.mem.sliceAsBytes(ref_sio), arena.buf, s_io_d.offset);
+        try device.copyD2H(std.mem.sliceAsBytes(ref_shat), arena.buf, s_hat_d.offset);
+        try device.copyD2H(std.mem.sliceAsBytes(ref_i8), arena.buf, s_hat_i8_d.offset);
+        try device.copyD2H(std.mem.sliceAsBytes(ref_sc), arena.buf, s_hat_sc_d.offset);
+        try device.copyD2H(std.mem.sliceAsBytes(ref_inj_i8), arena.buf, next_inj_d.offset);
+
+        try device.submitKernel(q, bk.hc_inj, .{ M_pre, 1, 1 }, .{ 256, 1, 1 }, 0, std.mem.asBytes(&inj_f16_ref), sig);
+        try device.waitSignal(q, sig, 60_000_000_000);
+        try device.copyD2H(std.mem.sliceAsBytes(ref_inj_f16), arena.buf, next_inj_d.offset);
+
+        try device.copyH2D(arena.buf, s_io_d.offset, std.mem.sliceAsBytes(s_io_h));
+        const cnqi_args = abi.Hix2Qwen4HcCombineNormQuantInjArgs{
+            .s_io_va = s_io_d.va,
+            .sublayer_out_va = sub_out_d.va,
+            .inj_logits_va = inj_log_d.va,
+            .norm_w_va = norm_w_d.va,
+            .next_inj_w_va = inj_w_d.va,
+            .s_hat_out_va = s_hat_d.va,
+            .s_hat_i8_out_va = s_hat_i8_d.va,
+            .s_hat_sc_out_va = s_hat_sc_d.va,
+            .next_hc_inj_out_va = next_inj_d.va,
+            .m_tokens = M_pre,
+            .hidden_size = H,
+            .hc_count = HC,
+            .inv_hc = inv_hc,
+            .eps = 1.0e-6,
+            .pad = 0,
+        };
+        try device.submitKernel(q, bk.hc_combine_norm_quant_inj, .{ M_pre, 1, 1 }, .{ 256, 1, 1 }, 0, std.mem.asBytes(&cnqi_args), sig);
+        try device.waitSignal(q, sig, 60_000_000_000);
+
+        const got_sio = try allocator.alloc(u16, @as(usize, M_pre) * HCH);
+        defer allocator.free(got_sio);
+        const got_shat = try allocator.alloc(u16, @as(usize, M_pre) * HCH);
+        defer allocator.free(got_shat);
+        const got_i8 = try allocator.alloc(i8, @as(usize, M_pre) * HCH);
+        defer allocator.free(got_i8);
+        const got_sc = try allocator.alloc(f32, M_pre);
+        defer allocator.free(got_sc);
+        const got_inj = try allocator.alloc(u16, @as(usize, M_pre) * HC);
+        defer allocator.free(got_inj);
+
+        try device.copyD2H(std.mem.sliceAsBytes(got_sio), arena.buf, s_io_d.offset);
+        try device.copyD2H(std.mem.sliceAsBytes(got_shat), arena.buf, s_hat_d.offset);
+        try device.copyD2H(std.mem.sliceAsBytes(got_i8), arena.buf, s_hat_i8_d.offset);
+        try device.copyD2H(std.mem.sliceAsBytes(got_sc), arena.buf, s_hat_sc_d.offset);
+        try device.copyD2H(std.mem.sliceAsBytes(got_inj), arena.buf, next_inj_d.offset);
+
+        var sio_diff: usize = 0;
+        for (got_sio, ref_sio) |g, r| { if (g != r) sio_diff += 1; }
+        var shat_diff: usize = 0;
+        for (got_shat, ref_shat) |g, r| { if (g != r) shat_diff += 1; }
+        var i8_diff: usize = 0;
+        for (got_i8, ref_i8) |g, r| { if (g != r) i8_diff += 1; }
+        var sc_max_err: f32 = 0.0;
+        for (got_sc, ref_sc) |g, r| { sc_max_err = @max(sc_max_err, @abs(g - r)); }
+        const st_inj_vs_f16 = util.common.compareF16(got_inj, ref_inj_f16);
+        const st_inj_vs_i8 = util.common.compareF16(got_inj, ref_inj_i8);
+
+        try out.print("  [PARITY] hc_combine_norm_quant_inj (M={d},H={d}): sio_diff={d} shat_diff={d} i8_diff={d} sc_err={e:.2} inj_vs_f16={e:.3} inj_vs_i8={e:.3}\n", .{
+            M_pre, H, sio_diff, shat_diff, i8_diff, sc_max_err, st_inj_vs_f16.rel_l2, st_inj_vs_i8.rel_l2,
+        });
+
+        try device.copyH2D(arena.buf, s_io_d.offset, std.mem.sliceAsBytes(s_io_h));
+        var cnqi_noinj = cnqi_args;
+        cnqi_noinj.next_inj_w_va = 0;
+        cnqi_noinj.next_hc_inj_out_va = 0;
+        try device.submitKernel(q, bk.hc_combine_norm_quant_inj, .{ M_pre, 1, 1 }, .{ 256, 1, 1 }, 0, std.mem.asBytes(&cnqi_noinj), sig);
+        try device.waitSignal(q, sig, 60_000_000_000);
+        try device.copyD2H(std.mem.sliceAsBytes(got_i8), arena.buf, s_hat_i8_d.offset);
+        try device.copyD2H(std.mem.sliceAsBytes(got_sc), arena.buf, s_hat_sc_d.offset);
+        var noinj_i8_diff: usize = 0;
+        for (got_i8, ref_i8) |g, r| { if (g != r) noinj_i8_diff += 1; }
+        var noinj_sc_err: f32 = 0.0;
+        for (got_sc, ref_sc) |g, r| { noinj_sc_err = @max(noinj_sc_err, @abs(g - r)); }
+        try out.print("  [PARITY] hc_combine_norm_quant_inj skip_inj: i8_diff={d} sc_err={e:.2}\n", .{ noinj_i8_diff, noinj_sc_err });
+
+        const st_unfused_12 = try benchKernelList(device, q, sig, pool, sys_freq, iters_heavy, &.{
+            .{ .kern = bk.hc_combine_norm, .grid = .{ M_pre, 1, 1 }, .block = .{ 256, 1, 1 }, .args_bytes = std.mem.asBytes(&cna_ref) },
+            .{ .kern = bk.hc_quant_rows_i8, .grid = .{ M_pre, 1, 1 }, .block = .{ 256, 1, 1 }, .args_bytes = std.mem.asBytes(&q_ref) },
+        });
+        const st_unfused_3 = try benchKernelList(device, q, sig, pool, sys_freq, iters_heavy, &.{
+            .{ .kern = bk.hc_inj_i8, .grid = .{ (M_pre + 15) / 16, 1, 1 }, .block = .{ 256, 1, 1 }, .args_bytes = std.mem.asBytes(&inj_ref) },
+        });
+        const st_fused = try benchKernelList(device, q, sig, pool, sys_freq, iters_heavy, &.{
+            .{ .kern = bk.hc_combine_norm_quant_inj, .grid = .{ M_pre, 1, 1 }, .block = .{ 256, 1, 1 }, .args_bytes = std.mem.asBytes(&cnqi_args) },
+        });
+        const unfused_sum = st_unfused_12.avg_us + st_unfused_3.avg_us;
+        const fused_bytes: usize = (@as(usize, 3) * M_pre * HCH + @as(usize, M_pre) * H + @as(usize, M_pre) * HC * 2 + @as(usize, HC) * H + @as(usize, HC) * HCH) * 2 + @as(usize, M_pre) * HCH + @as(usize, M_pre) * 4;
+        const fused_gbps = @as(f64, @floatFromInt(fused_bytes)) / (st_fused.avg_us * 1.0e3);
+        try out.print("  {s:<28} M={d:4} H={d:4} R={d:3} it={d:3} | avg={d:8.2} us  best={d:8.2} us | {d:6.2} GB/s ({d:5.2}x vs unfused {d:.2} us)\n", .{
+            "hc_combine_norm_quant_inj", M_pre, H, HC, iters_heavy, st_fused.avg_us, st_fused.best_us, fused_gbps, unfused_sum / st_fused.avg_us, unfused_sum,
+        });
+        try out.print("    unfused: cn={d:.2} quant={d:.2} cn+q={d:.2} inj={d:.2} sum={d:.2} us\n", .{
+            st_unfused_12.sub0_avg_us, st_unfused_12.sub1_avg_us, st_unfused_12.avg_us, st_unfused_3.avg_us, unfused_sum,
         });
     }
 }
@@ -1286,6 +1487,117 @@ fn benchQsaGroup(
             qc.label, M, gx, h_kv, iters_heavy, st.avg_us, st.best_us, st.wall_avg_us, tflops, best_tflops,
         });
     }
+
+    // Indexer score GEMM & top-k select benchmarks (seq=65536 and seq=131072)
+    {
+        const idx_h: u32 = 4;
+        const idx_d: u32 = 128;
+        const idx_bm: u32 = if (is_rdna3) 32 else 64;
+        const idx_threads: u32 = if (is_rdna3) 128 else 256;
+        const idx_scale: f32 = @floatCast(1.0 / @sqrt(@as(f64, @floatFromInt(idx_d))));
+        const seq_cases = [_]u32{ 65536, 131072 };
+        for (seq_cases, 0..) |s_tot, sci| {
+            const s_saved = arena.mark();
+            defer arena.reset(s_saved);
+
+            const pos_s = s_tot - M;
+            const n_vis_max: u32 = s_tot / comp_ratio;
+            const score_stride: u32 = n_vis_max + 1;
+
+            const idx_qi_h = try allocator.alloc(u16, @as(usize, M) * idx_h * idx_d);
+            defer allocator.free(idx_qi_h);
+            const idx_kc_h = try allocator.alloc(u16, @as(usize, n_vis_max) * idx_d);
+            defer allocator.free(idx_kc_h);
+            qwen4_test.fillDetF16(idx_qi_h, 0xF101 + @as(u32, @intCast(sci)), 0.08);
+            qwen4_test.fillDetF16(idx_kc_h, 0xF201 + @as(u32, @intCast(sci)), 0.08);
+
+            const idx_qi_d = try arena.allocUpload(device, std.mem.sliceAsBytes(idx_qi_h), 256);
+            const idx_kc_d = try arena.allocUpload(device, std.mem.sliceAsBytes(idx_kc_h), 256);
+            const idx_sc_d = try arena.alloc(@as(usize, M) * score_stride * 4, 256);
+            const idx_sb_d = try arena.alloc(@as(usize, M) * max_sel * 4, 256);
+            const idx_nc_d = try arena.alloc(@as(usize, M) * 4, 256);
+
+            const tka = abi.Hix2Qwen4QsaIdxTopkArgs{
+                .q_idx_va = idx_qi_d.va,
+                .k_comp_va = idx_kc_d.va,
+                .scores_scratch_va = idx_sc_d.va,
+                .sel_blocks_va = idx_sb_d.va,
+                .sel_counts_va = idx_nc_d.va,
+                .m_tokens = M,
+                .pos_start = pos_s,
+                .seq_len_total = s_tot,
+                .idx_n_heads = idx_h,
+                .idx_head_dim = idx_d,
+                .compress_ratio = comp_ratio,
+                .max_sel_blocks = max_sel,
+                .idx_scale = idx_scale,
+            };
+
+            const gemm_gx: u32 = (n_vis_max + 63) / 64;
+            const gemm_gy: u32 = (M + idx_bm - 1) / idx_bm;
+            const st_gemm = try benchKernelList(device, q, sig, pool, sys_freq, iters_heavy, &.{.{
+                .kern = bk.qsa_idx_score_gemm,
+                .grid = .{ gemm_gx, gemm_gy, 1 },
+                .block = .{ idx_threads, 1, 1 },
+                .args_bytes = std.mem.asBytes(&tka),
+            }});
+            const idx_ops = 2.0 * @as(f64, @floatFromInt(M)) * @as(f64, @floatFromInt(n_vis_max)) * @as(f64, @floatFromInt(idx_h)) * @as(f64, @floatFromInt(idx_d));
+            try out.print("  {s:<28} M={d:4} seq={d:6} grid=({d},{d},1) | avg={d:8.2} us  best={d:8.2} us | {d:6.2} TOP/s\n", .{
+                "qsa_idx_score_gemm", M, s_tot, gemm_gx, gemm_gy, st_gemm.avg_us, st_gemm.best_us, idx_ops / (st_gemm.avg_us * 1.0e6),
+            });
+
+            const st_sel = try benchKernelList(device, q, sig, pool, sys_freq, iters_heavy, &.{.{
+                .kern = bk.qsa_idx_topk_select,
+                .grid = .{ M, 1, 1 },
+                .block = .{ 256, 1, 1 },
+                .args_bytes = std.mem.asBytes(&tka),
+            }});
+            const sel_bytes = @as(f64, @floatFromInt(M)) * @as(f64, @floatFromInt(n_vis_max)) * 4.0;
+            try out.print("  {s:<28} M={d:4} seq={d:6} grid=({d},1,1) | avg={d:8.2} us  best={d:8.2} us | {d:6.2} GB/s\n", .{
+                "qsa_idx_topk_select", M, s_tot, M, st_sel.avg_us, st_sel.best_us, sel_bytes / (st_sel.avg_us * 1.0e3),
+            });
+
+            if (s_tot == 65536) {
+                const M_chk: u32 = 32;
+                const sc_ref_d = try arena.alloc(@as(usize, M_chk) * score_stride * 4, 256);
+                const sb_ref_d = try arena.alloc(@as(usize, M_chk) * max_sel * 4, 256);
+                const nc_ref_d = try arena.alloc(@as(usize, M_chk) * 4, 256);
+                var tka_ref = tka;
+                tka_ref.m_tokens = M_chk;
+                tka_ref.scores_scratch_va = sc_ref_d.va;
+                tka_ref.sel_blocks_va = sb_ref_d.va;
+                tka_ref.sel_counts_va = nc_ref_d.va;
+                try device.submitKernel(q, bk.qsa_idx_topk, .{ M_chk, 1, 1 }, .{ 256, 1, 1 }, 0, std.mem.asBytes(&tka_ref), null);
+                try device.submitKernel(q, bk.qsa_idx_score_gemm, .{ gemm_gx, gemm_gy, 1 }, .{ idx_threads, 1, 1 }, 0, std.mem.asBytes(&tka), null);
+                try device.submitKernel(q, bk.qsa_idx_topk_select, .{ M, 1, 1 }, .{ 256, 1, 1 }, 0, std.mem.asBytes(&tka), sig);
+                try device.waitSignal(q, sig, 10_000_000_000);
+
+                const got_sb = try allocator.alloc(u32, @as(usize, M_chk) * max_sel);
+                defer allocator.free(got_sb);
+                const ref_sb = try allocator.alloc(u32, @as(usize, M_chk) * max_sel);
+                defer allocator.free(ref_sb);
+                try arena.copyOut(device, std.mem.sliceAsBytes(got_sb), idx_sb_d);
+                try arena.copyOut(device, std.mem.sliceAsBytes(ref_sb), sb_ref_d);
+
+                var total_hit: usize = 0;
+                const total_exp: usize = @as(usize, M_chk) * max_sel;
+                var seen = try allocator.alloc(bool, n_vis_max);
+                defer allocator.free(seen);
+                for (0..M_chk) |ti| {
+                    @memset(seen, false);
+                    for (0..max_sel) |si| seen[ref_sb[ti * max_sel + si]] = true;
+                    for (0..max_sel) |si| {
+                        const b = got_sb[ti * max_sel + si];
+                        if (b < n_vis_max and seen[b]) total_hit += 1;
+                    }
+                }
+                const recall = @as(f64, @floatFromInt(total_hit)) / @as(f64, @floatFromInt(total_exp));
+                try out.print("  [RECALL] qsa_idx top-{d} vs FP16 oracle (M_chk={d}, n_vis={d}): {d:.5} ({d}/{d})\n", .{
+                    max_sel, M_chk, n_vis_max, recall, total_hit, total_exp,
+                });
+            }
+        }
+    }
 }
 
 fn benchP2pCase(
@@ -1462,7 +1774,7 @@ pub fn runBenchQwen4Kernels(
     var pool = try SignalPool.init(allocator, device, @max(sig_cap, 2));
     defer pool.deinit(allocator);
 
-    const arena_bytes: usize = 256 * 1024 * 1024;
+    const arena_bytes: usize = 768 * 1024 * 1024;
     var arena = try arena_mod.VramArena.init(device, 0, arena_bytes, mem_kind);
     defer arena.deinit(device);
 

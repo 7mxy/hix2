@@ -1440,7 +1440,8 @@ pub const MtpRuntime = struct {
                         if (len_i > 4 and !active_capture and i_d == 128 and i_h <= 8) {
                             const n_vis_max: u32 = @min(seq_len_total / i_comp, (it.pos_start + len_i) / i_comp);
                             if (n_vis_max > max_sel) {
-                                try engine.device.submitKernelEx(rk.q, rk.k.qsa_idx_score_gemm, .{ (n_vis_max + 63) / 64, (len_i + 15) / 16, 1 }, .{ prefill_threads, 1, 1 }, 0, std.mem.asBytes(&tka), null, if (bi == 0) q_pipe else q_par);
+                                const idx_bm: u32 = if (engine.device.gfxTarget(@intCast(rk.dev_idx)) < 110000) 64 else 32;
+                                try engine.device.submitKernelEx(rk.q, rk.k.qsa_idx_score_gemm, .{ (n_vis_max + 63) / 64, (len_i + idx_bm - 1) / idx_bm, 1 }, .{ prefill_threads, 1, 1 }, 0, std.mem.asBytes(&tka), null, if (bi == 0) q_pipe else q_par);
                             }
                             try engine.device.submitKernelEx(rk.q, rk.k.qsa_idx_topk_select, .{ len_i, 1, 1 }, .{ 256, 1, 1 }, 0, std.mem.asBytes(&tka), null, if (n_vis_max > max_sel) q_pipe else q_par);
                         } else {

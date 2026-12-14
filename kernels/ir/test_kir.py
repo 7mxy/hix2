@@ -741,5 +741,101 @@ class TestAutotuneLlvmKnobsAndTier1Gate(unittest.TestCase):
         self.assertTrue(receipt["winner"]["isa_verify"]["passed"])
 
 
+
+
+class TestHi4KIR(unittest.TestCase):
+    """HI4 v0 (W4A4 g32 E4M3) KIR conformance: capability gating + codec math."""
+
+    @classmethod
+    def setUpClass(cls):
+        cls.targets = load_targets(IR_DIR / "targets.json")
+
+    def test_dot8_i4_is_rdna2_only(self):
+        from ir import QuantDecoderSpec
+
+        self.assertTrue(self.targets["gfx1030"].has_dot8_i4)
+        self.assertTrue(self.targets["gfx1031"].has_dot8_i4)
+        for arch in ("gfx1100", "gfx1151", "gfx1201"):
+            self.assertFalse(self.targets[arch].has_dot8_i4, arch)
+
+        prob = TileProblem(name="hi4", bm=64, bn=64, bk=32, tm=4, tn=4, dtype_a="i4", dtype_b="i4")
+        qd = QuantDecoderSpec(
+            scheme="hi4", bits=4, group_size=32, hadamard_len=128, use_dot8_i4=True
+        )
+        self.assertEqual(solve_schedule(prob, self.targets["gfx1030"], quant=qd).mma_op, "dot8_i4")
+        # RDNA3/4 have no v_dot8_i32_i4; the planner routes int4 to WMMA there.
+        # HI4 dispatch itself stays gated on has_dot8_i4 (RDNA2 only).
+        self.assertEqual(
+            solve_schedule(prob, self.targets["gfx1100"], quant=qd).mma_op, "wmma_i4"
+        )
+
+    def test_codec_header_matches_reference(self):
+        import shutil
+
+        cc = shutil.which("c++") or shutil.which("clang++")
+        if cc is None:
+            self.skipTest("no host C++ compiler")
+        header_dir = KERNELS_DIR / "hip" / "common"
+        prog = r"""
+#include <stdio.h>
+#include "hix2_hi4_codec.h"
+int main() {
+    for (int b = 0; b < 128; ++b)
+        printf("e %d %.9g\n", b, hix2_kir::hi4_e4m3_to_f32((unsigned char)b));
+    unsigned v[4] = {0xFFFFFFFFu, 0x0F0F0F0Fu, 0x12345678u, 0x89ABCDEFu};
+    for (int i = 0; i < 4; ++i)
+        for (int j = 0; j < 4; ++j)
+            printf("d %d %d %d\n", i, j, hix2_kir::hi4_dot8(v[i], v[j], 0));
+    printf("g %.9g\n", hix2_kir::hi4_group_out(1.5f, 2.0f, 0.25f, -2, 32, 8));
+    return 0;
+}
+"""
+        with tempfile.TemporaryDirectory() as td:
+            src = Path(td) / "t.cpp"
+            exe = Path(td) / "t"
+            src.write_text(prog)
+            subprocess.run(
+                [cc, "-std=c++14", "-O0", "-I", str(header_dir), str(src), "-o", str(exe)],
+                check=True,
+                capture_output=True,
+            )
+            out = subprocess.run([str(exe)], check=True, capture_output=True, text=True).stdout
+
+        def ref_e4m3(b):
+            s = -1.0 if (b >> 7) & 1 else 1.0
+            e = (b >> 3) & 0xF
+            m = b & 7
+            if e == 0xF and m == 7:
+                return 0.0
+            if e == 0:
+                return s * (m / 8.0) * 2.0 ** -6
+            return s * (1.0 + m / 8.0) * 2.0 ** (e - 7)
+
+        def nib(w, j):
+            q = (w >> (4 * j)) & 0xF
+            return q - 16 if q >= 8 else q
+
+        def ref_dot(a, b):
+            return sum(nib(a, j) * nib(b, j) for j in range(8))
+
+        vals = [0xFFFFFFFF, 0x0F0F0F0F, 0x12345678, 0x89ABCDEF]
+        e_seen = d_seen = 0
+        for line in out.splitlines():
+            p = line.split()
+            if not p:
+                continue
+            if p[0] == "e":
+                b = int(p[1])
+                self.assertAlmostEqual(float(p[2]), ref_e4m3(b), places=5)
+                e_seen += 1
+            elif p[0] == "d":
+                i, j, got = int(p[1]), int(p[2]), int(p[3])
+                self.assertEqual(got, ref_dot(vals[i], vals[j]))
+                d_seen += 1
+            elif p[0] == "g":
+                self.assertAlmostEqual(float(p[1]), 1.5 * 2.0 * (0.25 * 8 - 2 * 32), places=4)
+        self.assertEqual(e_seen, 128)
+        self.assertEqual(d_seen, 16)
+
 if __name__ == "__main__":
     unittest.main(verbosity=2)

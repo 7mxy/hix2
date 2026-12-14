@@ -240,6 +240,7 @@ fn buildAllHipModulesForArch(
     const is_rdna3 = std.mem.startsWith(u8, gpu_arch, "gfx11");
     const DOT2_F16 = "v_dot2c_f32_f16|v_dot2_f32_f16|v_dot2acc_f32_f16";
     const DOT4_I8 = "v_dot4c_i32_i8|v_dot4_i32_i8|v_dot4_i32_iu8";
+    const DOT8_I4 = "v_dot8_i32_i4";
     const WMMA_F16 = "v_wmma_f32_16x16x16_f16";
     const WMMA_IU8 = "v_wmma_i32_16x16x16_iu8";
 
@@ -845,6 +846,31 @@ fn buildAllHipModulesForArch(
         .{ .name = "hix2_dense_gemm_32x64_sk", .max_vgprs = "256", .require_insns = &.{if (is_rdna3) WMMA_F16 else DOT2_F16} },
         .{ .name = "hix2_dense_gemm_sk_reduce", .max_vgprs = "48", .forbid_insns = &.{"flat_load_|flat_store_"} },
     });
+
+    // HI4 v0 (W4A4, g32 E4M3 stage-2) uses v_dot8_i32_i4, which only gfx103x
+    // exposes. The source still compiles on RDNA3/4 via the scalar fallback in
+    // hix2_hi4_codec.h, but the format is never dispatched there.
+    if (std.mem.startsWith(u8, gpu_arch, "gfx10")) {
+        _ = buildHipHsacoModule(b, kir_exe, llvm_bin, rocm_path, gpu_arch, multi_arch, "kernels/hip/quant/hi4_gemm.hip", "hi4_gemm", isa_audit_step, &.{
+            .{
+                .name = "hix2_hi4_gemm",
+                .max_vgprs = "128",
+                .require_insns = &.{DOT8_I4},
+                .forbid_insns = &.{"flat_load_|flat_store_"},
+            },
+            .{
+                .name = "hix2_hi4_prep_sums",
+                .max_vgprs = "48",
+                .forbid_insns = &.{"flat_load_|flat_store_"},
+            },
+            .{
+                .name = "hix2_hi4_act_quant",
+                .max_vgprs = "96",
+                .require_insns = &.{"v_rndne_f32"},
+                .forbid_insns = &.{"flat_load_|flat_store_"},
+            },
+        });
+    }
 
     _ = buildHipHsacoModule(b, kir_exe, llvm_bin, rocm_path, gpu_arch, multi_arch, "kernels/hip/quant/hi2_prefill_a8.hip", "hi2_prefill_a8", isa_audit_step, &.{
         .{ .name = "hix2_moe_router_topk8_prefill", .max_vgprs = "48" },

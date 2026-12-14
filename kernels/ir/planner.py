@@ -45,6 +45,7 @@ def load_targets(path: Path = DEFAULT_TARGETS_PATH) -> dict[str, TargetSpec]:
             l3_infinity_cache_mb=int(row["l3_infinity_cache_mb"]),
             cache_line_bytes=int(row["cache_line_bytes"]),
             has_dot4_i8=bool(row["has_dot4_i8"]),
+            has_dot8_i4=bool(row.get("has_dot8_i4", False)),
             has_dot2_f16=bool(row["has_dot2_f16"]),
             has_wmma_f16=bool(row["has_wmma_f16"]),
             has_wmma_bf16=bool(row["has_wmma_bf16"]),
@@ -77,8 +78,11 @@ def select_mma_op(problem: TileProblem, target: TargetSpec) -> str:
             return "wmma_i8"
         if target.has_dot4_i8:
             return "dot4_i8"
-    elif da == "i4" and target.has_wmma_i4 and problem.bm >= 32 and problem.bn >= 32:
-        return "wmma_i4"
+    elif da == "i4":
+        if target.has_wmma_i4 and problem.bm >= 32 and problem.bn >= 32:
+            return "wmma_i4"
+        if target.has_dot8_i4:
+            return "dot8_i4"
     raise ValueError(f"Unsupported MMA dtype={da!r} for target={target.name}")
 
 
@@ -296,6 +300,8 @@ def solve_schedule(
         req = (r"v_wmma_i32_16x16x16_iu8",)
     elif mma_op == "dot4_i8":
         req = (r"v_dot4c_i32_i8|v_dot4_i32_i8|v_dot4_i32_iu8",)
+    elif mma_op == "dot8_i4":
+        req = (r"v_dot8_i32_i4",)
     else:
         req = (r"v_dot2c_f32_f16|v_dot2_f32_f16|v_dot2acc_f32_f16",)
 

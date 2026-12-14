@@ -23,6 +23,7 @@ class TargetSpec:
     l3_infinity_cache_mb: int
     cache_line_bytes: int
     has_dot4_i8: bool
+    has_dot8_i4: bool
     has_dot2_f16: bool
     has_wmma_f16: bool
     has_wmma_bf16: bool
@@ -59,17 +60,22 @@ class TileProblem:
 
 @dataclass(frozen=True)
 class QuantDecoderSpec:
-    scheme: str = "none"  # none | hi2_v5 | hi2_v6 | i8 | i4
+    scheme: str = "none"  # none | hi2_v5 | hi2_v6 | hi4 | i8 | i4
     bits: int = 16
     group_size: int = 0
     hadamard_len: int = 0
     use_sdot4: bool = False
     use_lut: bool = False
+    use_dot8_i4: bool = False
+    use_zp: bool = False
 
     @property
     def extra_vgprs(self) -> int:
         if self.scheme == "none":
             return 0
+        if self.scheme == "hi4":
+            # 4 codeword regs + 4 E4M3 scale regs + zp/sum regs + 128-FWHT scratch
+            return 4 + 4 + 2 + (4 if self.hadamard_len > 0 else 0)
         base = 8 if self.bits <= 4 else 4
         return base + (4 if self.hadamard_len > 0 else 0) + (2 if self.use_lut else 0)
 

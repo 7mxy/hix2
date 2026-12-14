@@ -49,9 +49,14 @@ pub const QuantFormat = enum {
     hi2_v5_0,
     hi2_v6_0,
     hi2_v6_1,
+    hi4_v0,
 
     pub fn isHi2V6(self: QuantFormat) bool {
         return self == .hi2_v6_0 or self == .hi2_v6_1;
+    }
+
+    pub fn isHi4(self: QuantFormat) bool {
+        return self == .hi4_v0;
     }
 };
 
@@ -75,6 +80,8 @@ pub const ModelConfig = struct {
     hi2_rot_out: u16 = 1,
     hi2_blk_k: u32 = 0,
     hi2_outer_svh: bool = false,
+    hi4_group_size: u32 = 32,
+    hi4_rotation: bool = true,
     hi2_col_seed: u32 = hi2_v6.SEED_COL,
     hi2_row_seed: u32 = hi2_v6.SEED_ROW_V6,
     hi2_profile_buf: [32]u8 = @splat(0),
@@ -558,15 +565,41 @@ pub fn parseConfigJson(allocator: std.mem.Allocator, json_bytes: []const u8) !Mo
     var hi2_codebook_len: u8 = 0;
     var hi2_requires_mask: u64 = 0;
     var hi2_has_requires: bool = false;
+    var hi4_group_size: u32 = 32;
+    var hi4_rotation: bool = true;
     if (obj.get("quantization_config")) |qc| {
         if (qc == .object) {
             if (qc.object.get("quant_method")) |qm| {
-                if (qm != .string or !std.mem.eql(u8, qm.string, "hi2")) {
+                if (qm != .string) return error.UnsupportedQuantMethod;
+                if (std.mem.eql(u8, qm.string, "hi2")) {
+                    const hv = try parseHi2QuantVersion(qc.object);
+                    quant_format = hv.fmt;
+                    quant_version = hv.ver;
+                } else if (std.mem.eql(u8, qm.string, "hi4")) {
+                    quant_format = .hi4_v0;
+                    quant_version = 0;
+                    if (qc.object.get("version")) |vv| {
+                        if (vv != .string) return error.UnsupportedHi4Version;
+                        if (!std.mem.eql(u8, vv.string, "hi4-v0") and
+                            !std.mem.eql(u8, vv.string, "v0") and
+                            !std.mem.eql(u8, vv.string, "0")) return error.UnsupportedHi4Version;
+                    }
+                    if (qc.object.get("group_size")) |gv| {
+                        const g = jsonIntU32(gv) orelse return error.UnsupportedHi4Config;
+                        if (g != 16 and g != 32) return error.UnsupportedHi4Config;
+                        hi4_group_size = g;
+                    }
+                    if (qc.object.get("rotation")) |rv| {
+                        if (rv != .string) return error.UnsupportedHi4Config;
+                        if (std.mem.eql(u8, rv.string, "had")) {
+                            hi4_rotation = true;
+                        } else if (std.mem.eql(u8, rv.string, "none")) {
+                            hi4_rotation = false;
+                        } else return error.UnsupportedHi4Config;
+                    }
+                } else {
                     return error.UnsupportedQuantMethod;
                 }
-                const hv = try parseHi2QuantVersion(qc.object);
-                quant_format = hv.fmt;
-                quant_version = hv.ver;
             } else if (qc.object.get("format_version") != null or qc.object.get("version") != null) {
                 return error.UnsupportedQuantMethod;
             }
@@ -628,6 +661,8 @@ pub fn parseConfigJson(allocator: std.mem.Allocator, json_bytes: []const u8) !Mo
     mc.hi2_rot_out = hi2_rot_out;
     mc.hi2_blk_k = hi2_blk_k;
     mc.hi2_outer_svh = hi2_outer_svh orelse quant_format.isHi2V6();
+    mc.hi4_group_size = hi4_group_size;
+    mc.hi4_rotation = hi4_rotation;
     mc.hi2_col_seed = hi2_col_seed;
     mc.hi2_row_seed = hi2_row_seed;
     mc.hi2_profile_buf = hi2_profile_buf;
@@ -1456,4 +1491,23 @@ test "parseConfigJson and validateKernelSupport accept Qwen3.8-Flash-Next (qwen4
     try std.testing.expect(!mc.isPleLayer(0));
     try std.testing.expect(mc.isPleLayer(1));
     try std.testing.expect(!mc.isPleLayer(2));
+}
+
+test "parseConfigJson accepts HI4 v0 and rejects unknown HI4 versions" {
+    const hi4_sample =
+        \\{"architectures":["Qwen4MoeForConditionalGeneration"],"model_type":"qwen4_moe",
+        \\ "quantization_config":{"quant_method":"hi4","version":"hi4-v0",
+        \\ "group_size":16,"rotation":"had","activation_quant":"per_token_sym_int4"},
+        \\ "text_config":{"hidden_size":2048,"num_hidden_layers":16}}
+    ;
+    const mc = try parseConfigJson(std.testing.allocator, hi4_sample);
+    try std.testing.expectEqual(QuantFormat.hi4_v0, mc.quant_format);
+    try std.testing.expectEqual(@as(u32, 0), mc.quant_version);
+    try std.testing.expectEqual(@as(u32, 16), mc.hi4_group_size);
+    try std.testing.expect(mc.hi4_rotation);
+
+    const bad_ver = "{\"model_type\":\"qwen4_moe\",\"quantization_config\":{\"quant_method\":\"hi4\",\"version\":\"hi4-v9\"}}";
+    try std.testing.expectError(error.UnsupportedHi4Version, parseConfigJson(std.testing.allocator, bad_ver));
+    const bad_group = "{\"model_type\":\"qwen4_moe\",\"quantization_config\":{\"quant_method\":\"hi4\",\"group_size\":24}}";
+    try std.testing.expectError(error.UnsupportedHi4Config, parseConfigJson(std.testing.allocator, bad_group));
 }

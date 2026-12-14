@@ -365,6 +365,47 @@ struct Hix2V6MulRowScaleMoeArgs {
     uint32_t _pad;
 };
 
+/* HI4 v0: W4A4 uniform int4, g32 E4M3 stage-2, per-row fp16 stage-1,      */
+/* asymmetric per-token int4 activations, signed-Hadamard-128 rotation.    */
+/* Decoded by v_dot8_i32_i4 (gfx103x only).                                */
+struct Hix2Hi4GemmArgs {
+    uint64_t wq_va;    /* int32 [n_rows, k_cols/8] */
+    uint64_t s1_va;    /* f16   [n_rows] */
+    uint64_t s2_va;    /* e4m3  [n_rows, k_cols/32] */
+    uint64_t sumq_va;  /* int32 [n_rows, k_cols/32] */
+    uint64_t aq_va;    /* int32 [m_tokens, k_cols/8] */
+    uint64_t sa_va;    /* f32   [m_tokens, k_cols/32] */
+    uint64_t zp_va;    /* int32 [m_tokens, k_cols/32] */
+    uint64_t out_va;
+    uint32_t m_tokens;
+    uint32_t n_rows;
+    uint32_t k_cols;
+    uint32_t ldo;
+    uint32_t out_f32;
+    uint32_t _pad;
+};
+
+struct Hix2Hi4PrepSumsArgs {
+    uint64_t wq_va;    /* int32 [n_rows, k_cols/8] */
+    uint64_t sumq_va;  /* int32 [n_rows, k_cols/32] out */
+    uint32_t n_rows;
+    uint32_t k_cols;
+    uint32_t _pad0;
+    uint32_t _pad1;
+};
+
+struct Hix2Hi4ActQuantArgs {
+    uint64_t x_va;      /* f16 [m_tokens, k_cols] */
+    uint64_t signs_va;  /* int8 [k_cols/128, 128], or 0 */
+    uint64_t aq_va;     /* int32 [m_tokens, k_cols/8] out */
+    uint64_t sa_va;     /* f32 [m_tokens, k_cols/32] out */
+    uint64_t zp_va;     /* int32 [m_tokens, k_cols/32] out */
+    uint32_t m_tokens;
+    uint32_t k_cols;
+    uint32_t n_blocks;
+    uint32_t _pad;
+};
+
 #ifdef __cplusplus
 }
 
@@ -374,6 +415,9 @@ static_assert(sizeof(struct Hix2V5GemvA8GroupedArgs) == 64, "Hix2V5GemvA8Grouped
 static_assert(sizeof(struct Hix2Hi2V6Desc) == 104, "Hix2Hi2V6Desc size");
 static_assert(sizeof(struct Hix2V6MulRowScaleArgs) == 32, "Hix2V6MulRowScaleArgs size");
 static_assert(sizeof(struct Hix2V6MulRowScaleMoeArgs) == 40, "Hix2V6MulRowScaleMoeArgs size");
+static_assert(sizeof(struct Hix2Hi4GemmArgs) == 88, "Hix2Hi4GemmArgs size");
+static_assert(sizeof(struct Hix2Hi4PrepSumsArgs) == 32, "Hix2Hi4PrepSumsArgs size");
+static_assert(sizeof(struct Hix2Hi4ActQuantArgs) == 56, "Hix2Hi4ActQuantArgs size");
 #endif
 
 #endif /* HIX2_QUANT_ABI_H */

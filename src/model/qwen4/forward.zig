@@ -1566,6 +1566,56 @@ pub fn submitQsaAttnExRes(
     batch_item_idx: usize,
     batch_n: u32,
 ) !u32 {
+    return submitQsaAttnExResPatched(
+        self,
+        rk,
+        kv_pool_va,
+        kv_res_va,
+        block_table_va,
+        sel_blocks_va,
+        sel_counts_va,
+        tok_off,
+        m_tokens,
+        pos_start,
+        seq_len_total,
+        use_sparse_i,
+        max_sel,
+        span_i,
+        use_split,
+        reduce_inline,
+        split_off,
+        opts,
+        graph_cap,
+        batch_item_idx,
+        batch_n,
+        .pos_u32,
+    );
+}
+
+pub fn submitQsaAttnExResPatched(
+    self: anytype,
+    rk: Qwen4RankView,
+    kv_pool_va: u64,
+    kv_res_va: u64,
+    block_table_va: u64,
+    sel_blocks_va: u64,
+    sel_counts_va: u64,
+    tok_off: u64,
+    m_tokens: u32,
+    pos_start: u32,
+    seq_len_total: u32,
+    use_sparse_i: u32,
+    max_sel: u32,
+    span_i: u32,
+    use_split: bool,
+    reduce_inline: bool,
+    split_off: u32,
+    opts: hal.DispatchOpts,
+    graph_cap: ?*aql_graph.AqlGraph,
+    batch_item_idx: usize,
+    batch_n: u32,
+    pos_patch_kind: aql_graph.PatchKind,
+) !u32 {
     const mc = &rk.w.mc;
     const sh = rk.w.sh;
     const h_q: u32 = sh.h_q_local;
@@ -1604,7 +1654,7 @@ pub fn submitQsaAttnExRes(
         };
         try self.device.submitKernelEx(rk.q, rk.k.qsa_attn_split, .{ m_tokens, h_kv, n_splits }, .{ 256, 1, 1 }, 0, std.mem.asBytes(&qsa_split), null, opts);
         if (graph_cap) |gc| {
-            try gc.recordPatch(@intCast(batch_item_idx), @offsetOf(abi.Hix2Qwen4QsaAttnSplitArgs, "pos_start"), .pos_u32);
+            try gc.recordPatch(@intCast(batch_item_idx), @offsetOf(abi.Hix2Qwen4QsaAttnSplitArgs, "pos_start"), pos_patch_kind);
             try gc.recordPatch(@intCast(batch_item_idx), @offsetOf(abi.Hix2Qwen4QsaAttnSplitArgs, "seq_len_total"), .seq_len_u32);
         }
         if (reduce_inline) {
@@ -1637,7 +1687,7 @@ pub fn submitQsaAttnExRes(
     };
     try self.device.submitKernelEx(rk.q, rk.k.qsa_attn, .{ m_tokens, h_kv, 1 }, .{ 256, 1, 1 }, 0, std.mem.asBytes(&qaa), null, opts);
     if (graph_cap) |gc| {
-        try gc.recordPatch(@intCast(batch_item_idx), @offsetOf(abi.Hix2Qwen4QsaAttnArgs, "pos_start"), .pos_u32);
+        try gc.recordPatch(@intCast(batch_item_idx), @offsetOf(abi.Hix2Qwen4QsaAttnArgs, "pos_start"), pos_patch_kind);
         try gc.recordPatch(@intCast(batch_item_idx), @offsetOf(abi.Hix2Qwen4QsaAttnArgs, "seq_len_total"), .seq_len_u32);
     }
     return 0;

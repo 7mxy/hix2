@@ -1320,6 +1320,31 @@ struct Hix2Qwen4MtpQ4LmArgmaxArgs {
     uint32_t pad;
 };
 
+struct Hix2Qwen4MtpEmbedGemmaNormArgs {
+    uint64_t tok_ids_va;
+    uint64_t row_i8_va;
+    uint64_t row_scale_va;
+    uint64_t norm_w_va;
+    uint64_t out_va;
+    uint32_t m_tokens;
+    uint32_t hidden_size;
+    uint32_t vocab_size;
+    float eps;
+};
+
+struct Hix2Qwen4MtpDenseGateUpSwigluW8Args {
+    uint64_t x_va;
+    uint64_t w_gate_u8_va;
+    uint64_t w_gate_scale_va;
+    uint64_t w_up_u8_va;
+    uint64_t w_up_scale_va;
+    uint64_t out_va;
+    uint32_t m_tokens;
+    uint32_t n_rows;
+    uint32_t k_cols;
+    uint32_t pad;
+};
+
 struct Hix2Qwen4PleConvAddBankedArgs {
     uint64_t h_io_va;
     uint64_t gated_va;
@@ -1679,6 +1704,8 @@ static_assert(sizeof(struct Hix2Qwen4MtpDenseW8Args) == 48, "Hix2Qwen4MtpDenseW8
 static_assert(sizeof(struct Hix2Qwen4MtpMoeGateUpW8Args) == 56, "Hix2Qwen4MtpMoeGateUpW8Args size");
 static_assert(sizeof(struct Hix2Qwen4MtpMoeDownW8Args) == 56, "Hix2Qwen4MtpMoeDownW8Args size");
 static_assert(sizeof(struct Hix2Qwen4MtpQ4LmArgmaxArgs) == 64, "Hix2Qwen4MtpQ4LmArgmaxArgs size");
+static_assert(sizeof(struct Hix2Qwen4MtpEmbedGemmaNormArgs) == 56, "Hix2Qwen4MtpEmbedGemmaNormArgs size");
+static_assert(sizeof(struct Hix2Qwen4MtpDenseGateUpSwigluW8Args) == 64, "Hix2Qwen4MtpDenseGateUpSwigluW8Args size");
 static_assert(sizeof(struct Hix2Qwen4PleConvAddBankedArgs) == 120, "Hix2Qwen4PleConvAddBankedArgs size");
 static_assert(sizeof(struct Hix2Qwen4GdnConvSiluBankedArgs) == 104, "Hix2Qwen4GdnConvSiluBankedArgs size");
 static_assert(sizeof(struct Hix2Qwen4GdnRecNormGateFwhtBankedArgs) == 208, "Hix2Qwen4GdnRecNormGateFwhtBankedArgs size");

@@ -532,7 +532,11 @@ void hix2_qwen4_qsa_idx_prep_prefill_f16(Hix2Qwen4QsaIdxPrepArgs args) {
     if (ka1) k_comp[kidx1] = hix2_f2h_bits(r1);
 }
 
+#if defined(HIX2_RDNA2)
+extern "C" __global__ __launch_bounds__(HIX2_QSA_PREFILL_THREADS, 2) __attribute__((amdgpu_waves_per_eu(8, 8)))
+#else
 extern "C" __global__ __launch_bounds__(HIX2_QSA_PREFILL_THREADS, 2)
+#endif
 void hix2_qwen4_qsa_idx_score_gemm(Hix2Qwen4QsaIdxTopkArgs args) {
     if (args.idx_head_dim != 128u || args.idx_n_heads == 0u) return;
     hix2_qsa_idx_score_gemm_impl(

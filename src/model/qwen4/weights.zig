@@ -3480,7 +3480,7 @@ pub fn initRankResources(
         .argmax_tp_val = try scratch_arena.alloc(max_s * 4, 256),
         .argmax_tp_idx = try scratch_arena.alloc(max_s * 4, 256),
         .v5_splitk_partials = v5_partials,
-        .dense_sk_partial = try scratch_arena.alloc(4 * 1024 * 1024, 256),
+        .dense_sk_partial = try scratch_arena.alloc(16 * 1024 * 1024, 256),
         .pred_rids = try scratch_arena.alloc(@max(top_k, 8) * 4, 256),
         .pred_rwts = try scratch_arena.alloc(@max(top_k, 8) * 4, 256),
     };

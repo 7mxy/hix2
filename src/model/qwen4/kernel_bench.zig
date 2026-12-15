@@ -79,6 +79,7 @@ const BenchKernels = struct {
     hc_quant_rows_i8: hal.KernelDesc,
     hc_up_gate_mix_64x64_i8: hal.KernelDesc,
     hc_up_gate_mix_64x128_i8: hal.KernelDesc,
+    hc_up_gate_mix_64x128_i8_shat8: hal.KernelDesc,
     hc_down_silu_inj: hal.KernelDesc,
     hc_up_gate_mix: hal.KernelDesc,
     hc_combine_norm: hal.KernelDesc,
@@ -91,6 +92,7 @@ const BenchKernels = struct {
     hc_down_silu_inj_32x64_i8: hal.KernelDesc,
     hc_down_silu_inj_64x128_i8: hal.KernelDesc,
     hc_down_splitk_64x64_i8: hal.KernelDesc,
+    hc_down_splitk_64x80_i8: hal.KernelDesc,
     hc_down_splitk_64x128_i8: hal.KernelDesc,
     hc_down_splitk_reduce_f16: hal.KernelDesc,
     hc_inj_i8: hal.KernelDesc,
@@ -144,6 +146,7 @@ const BenchKernels = struct {
             .hc_quant_rows_i8 = try device.getKernel(hc_mod, "hix2_qwen4_hc_quant_rows_i8"),
             .hc_up_gate_mix_64x64_i8 = try device.getKernel(hc_mod, "hix2_qwen4_hc_up_gate_mix_64x64_i8"),
             .hc_up_gate_mix_64x128_i8 = try device.getKernel(hc_mod, "hix2_qwen4_hc_up_gate_mix_64x128_i8"),
+            .hc_up_gate_mix_64x128_i8_shat8 = try device.getKernel(hc_mod, "hix2_qwen4_hc_up_gate_mix_64x128_i8_shat8"),
             .hc_down_silu_inj = try device.getKernel(hc_mod, "hix2_qwen4_hc_down_silu_inj_f16"),
             .hc_up_gate_mix = try device.getKernel(hc_mod, "hix2_qwen4_hc_up_gate_mix_f16"),
             .hc_combine_norm = try device.getKernel(hc_mod, "hix2_qwen4_hc_combine_norm_f16"),
@@ -156,6 +159,7 @@ const BenchKernels = struct {
             .hc_down_silu_inj_32x64_i8 = try device.getKernel(hc_mod, "hix2_qwen4_hc_down_silu_inj_32x64_i8"),
             .hc_down_silu_inj_64x128_i8 = try device.getKernel(hc_mod, "hix2_qwen4_hc_down_silu_inj_64x128_i8"),
             .hc_down_splitk_64x64_i8 = try device.getKernel(hc_mod, "hix2_qwen4_hc_down_splitk_64x64_i8"),
+            .hc_down_splitk_64x80_i8 = try device.getKernel(hc_mod, "hix2_qwen4_hc_down_splitk_64x80_i8"),
             .hc_down_splitk_64x128_i8 = try device.getKernel(hc_mod, "hix2_qwen4_hc_down_splitk_64x128_i8"),
             .hc_down_splitk_reduce_f16 = try device.getKernel(hc_mod, "hix2_qwen4_hc_down_splitk_reduce_f16"),
             .hc_inj_i8 = try device.getKernel(hc_mod, "hix2_qwen4_hc_inj_i8"),
@@ -1195,6 +1199,7 @@ fn benchHcGroup(
             .up_w_i8_va = up_w_i8_d.va,
             .up_w_sc_va = up_w_sc_d.va,
             .out_va = out_i8_d.va,
+            .s_hat_sc_va = 0,
             .m_tokens = M,
             .hidden_size = H,
             .hc_count = HC,
@@ -1260,16 +1265,20 @@ fn benchHcGroup(
             };
             const ugm_i8_sh = abi.Hix2Qwen4HcUpGateMixI8Args{
                 .s_hat_va = s_hat_d.va, .hc_u_i8_va = hc_u_i8_d.va, .hc_u_sc_va = hc_u_sc_d.va,
-                .up_w_i8_va = up_sh_d.va, .up_w_sc_va = up_sc_sh_d.va, .out_va = out_i8_d.va,
+                .up_w_i8_va = up_sh_d.va, .up_w_sc_va = up_sc_sh_d.va, .out_va = out_i8_d.va, .s_hat_sc_va = 0,
                 .m_tokens = m_sh, .hidden_size = h_sh, .hc_count = HC, .r_hc = R_hc, .inv_hc = inv_hc, .pad = pad_sh,
             };
             try device.submitKernel(q, bk.hc_up_gate_mix_64x64, .{ (m_sh + 63) / 64, (h_sh + 63) / 64, 1 }, .{ 128, 1, 1 }, 0, std.mem.asBytes(&ugm_f16_sh), null);
             try device.submitKernel(q, bk.hc_up_gate_mix_64x128_i8, .{ (m_sh + 63) / 64, (h_sh + 127) / 128, 1 }, .{ 256, 1, 1 }, 0, std.mem.asBytes(&ugm_i8_sh), sig);
             try device.waitSignal(q, sig, 60_000_000_000);
             const n_sh = @as(usize, m_sh) * h_sh;
-            try device.copyD2H(std.mem.sliceAsBytes(ref_out_h[0..n_sh]), arena.buf, out_d.offset);
-            try device.copyD2H(std.mem.sliceAsBytes(got_out_h[0..n_sh]), arena.buf, out_i8_d.offset);
-            const st_sh = util.common.compareF16(got_out_h[0..n_sh], ref_out_h[0..n_sh]);
+            const sh_ref_h = try allocator.alloc(u16, n_sh);
+            defer allocator.free(sh_ref_h);
+            const sh_got_h = try allocator.alloc(u16, n_sh);
+            defer allocator.free(sh_got_h);
+            try device.copyD2H(std.mem.sliceAsBytes(sh_ref_h), arena.buf, out_d.offset);
+            try device.copyD2H(std.mem.sliceAsBytes(sh_got_h), arena.buf, out_i8_d.offset);
+            const st_sh = util.common.compareF16(sh_got_h, sh_ref_h);
             try out.print("  [PARITY] hc_i8_sharded (M={d},H={d},off={d}): 64x128 rel_l2={e:.3} max_abs={e:.3}\n", .{
                 m_sh, h_sh, h_off_sh, st_sh.rel_l2, st_sh.max_abs,
             });
@@ -1283,6 +1292,37 @@ fn benchHcGroup(
             "hc_quant+64x128_i8", M, H, R_hc, iters_heavy, st_p128_pair.avg_us, st_p128_pair.best_us, st_p128_pair.wall_avg_us, flops / (st_p128_pair.avg_us * 1.0e6), st.avg_us / st_p128_pair.avg_us,
         });
         try out.print("    sub0(quant)={d:.2} us  sub1(gemm)={d:.2} us  gap={d:.2} us\n", .{ st_p128_pair.sub0_avg_us, st_p128_pair.sub1_avg_us, st_p128_pair.avg_us - st_p128_pair.sub0_avg_us - st_p128_pair.sub1_avg_us });
+
+        // Wave 10B: i8 s_hat epilogue mode parity + timing
+        {
+            const sh_saved = arena.mark();
+            defer arena.reset(sh_saved);
+            const sh_i8_d = try arena.alloc(@as(usize, M) * HCH, 256);
+            const sh_sc_d = try arena.alloc(@as(usize, M) * @sizeOf(f32), 256);
+            const q_sh = abi.Hix2Qwen4HcQuantRowsI8Args{
+                .x_va = s_hat_d.va,
+                .out_i8_va = sh_i8_d.va,
+                .out_sc_va = sh_sc_d.va,
+                .n_rows = M,
+                .k_cols = HCH,
+            };
+            try device.submitKernel(q, bk.hc_quant_rows_i8, .{ M, 1, 1 }, .{ 256, 1, 1 }, 0, std.mem.asBytes(&q_sh), sig);
+            try device.waitSignal(q, sig, 60_000_000_000);
+            var ugm_i8_shat = ugm_i8;
+            ugm_i8_shat.s_hat_va = sh_i8_d.va;
+            ugm_i8_shat.s_hat_sc_va = sh_sc_d.va;
+            try device.submitKernel(q, bk.hc_up_gate_mix_64x128_i8_shat8, .{ (M + 63) / 64, (H + 127) / 128, 1 }, .{ 256, 1, 1 }, 0, std.mem.asBytes(&ugm_i8_shat), sig);
+            try device.waitSignal(q, sig, 60_000_000_000);
+            try device.copyD2H(std.mem.sliceAsBytes(got_out_h), arena.buf, out_i8_d.offset);
+            const st_p128_i8sh = util.common.compareF16(got_out_h, ref_out_h);
+            const st_i8sh = try benchKernelList(device, q, sig, pool, sys_freq, iters_heavy, &.{
+                .{ .kern = bk.hc_quant_rows_i8, .grid = .{ (M + 7) / 8, 1, 1 }, .block = .{ 256, 1, 1 }, .args_bytes = std.mem.asBytes(&q_u_args) },
+                .{ .kern = bk.hc_up_gate_mix_64x128_i8_shat8, .grid = .{ (M + 63) / 64, (H + 127) / 128, 1 }, .block = .{ 256, 1, 1 }, .args_bytes = std.mem.asBytes(&ugm_i8_shat) },
+            });
+            try out.print("  {s:<28} M={d:4} H={d:4} R={d:3} it={d:3} | avg={d:8.2} us  best={d:8.2} us | {d:6.2} TOP/s (rel={e:.3} max={e:.3})\n", .{
+                "hc_quant+64x128_i8(i8sh)", M, H, R_hc, iters_heavy, st_i8sh.avg_us, st_i8sh.best_us, flops / (st_i8sh.avg_us * 1.0e6), st_p128_i8sh.rel_l2, st_p128_i8sh.max_abs,
+            });
+        }
     }
 
     // 1c. Prefill hc_quant_rows_i8 (K=10240) + hc_down_silu_inj_*_i8 vs FP16 dense_gemm
@@ -1410,6 +1450,31 @@ fn benchHcGroup(
             try out.print("  hc_down_sk{d}_64x128_i8+red   M={d:4} K={d:5} N={d:3} it={d:3} | avg={d:8.2} us  best={d:8.2} us | {d:6.2} TOP/s (sub0={d:.1} sub1={d:.1} rel={e:.3})\n", .{
                 sk, M, HCH, N_cur, iters_heavy, st_sk128.avg_us, st_sk128.best_us, flops_d / (st_sk128.avg_us * 1.0e6), st_sk128.sub0_avg_us, st_sk128.sub1_avg_us, p_sk128.rel_l2,
             });
+
+            if (N_cur % 80 == 0) {
+                const sk80_list: []const u32 = if (N_cur == 80) &.{ 3, 5, 9 } else &.{4};
+                for (sk80_list) |sk80| {
+                    var sk80_args = dsi_i8_noinj;
+                    sk80_args.hc_u_out_va = sk_partial_d.va;
+                    sk80_args.pad = sk80;
+                    var red80_args = dsi_i8_noinj;
+                    red80_args.s_hat_i8_va = sk_partial_d.va;
+                    red80_args.hc_u_out_va = hc_u_i8_out_d.va;
+                    red80_args.pad = sk80;
+                    try device.submitKernel(q, bk.hc_down_splitk_64x80_i8, .{ (M + 63) / 64, N_cur / 80, sk80 }, .{ 160, 1, 1 }, 0, std.mem.asBytes(&sk80_args), null);
+                    try device.submitKernel(q, bk.hc_down_splitk_reduce_f16, .{ (N_cur + 127) / 128, (M + 7) / 8, 1 }, .{ 256, 1, 1 }, 0, std.mem.asBytes(&red80_args), sig);
+                    try device.waitSignal(q, sig, 60_000_000_000);
+                    try device.copyD2H(std.mem.sliceAsBytes(got_u_h), arena.buf, hc_u_i8_out_d.offset);
+                    const p_sk80 = util.common.compareF16(got_u_h, ref_u_h);
+                    const st_sk80 = try benchKernelList(device, q, sig, pool, sys_freq, iters_heavy, &.{
+                        .{ .kern = bk.hc_down_splitk_64x80_i8, .grid = .{ (M + 63) / 64, N_cur / 80, sk80 }, .block = .{ 160, 1, 1 }, .args_bytes = std.mem.asBytes(&sk80_args) },
+                        .{ .kern = bk.hc_down_splitk_reduce_f16, .grid = .{ (N_cur + 127) / 128, (M + 7) / 8, 1 }, .block = .{ 256, 1, 1 }, .args_bytes = std.mem.asBytes(&red80_args) },
+                    });
+                    try out.print("  hc_down_sk{d}_64x80_i8+red    M={d:4} K={d:5} N={d:3} it={d:3} | avg={d:8.2} us  best={d:8.2} us | {d:6.2} TOP/s (sub0={d:.1} sub1={d:.1} rel={e:.3})\n", .{
+                        sk80, M, HCH, N_cur, iters_heavy, st_sk80.avg_us, st_sk80.best_us, flops_d / (st_sk80.avg_us * 1.0e6), st_sk80.sub0_avg_us, st_sk80.sub1_avg_us, p_sk80.rel_l2,
+                    });
+                }
+            }
 
             if (N_cur == R_hc) {
                 try device.submitKernel(q, bk.hc_inj_i8, .{ (M + 15) / 16, 1, 1 }, .{ 256, 1, 1 }, 0, std.mem.asBytes(&dsi_i8_inj), sig);
@@ -1747,6 +1812,25 @@ fn benchHcGroup(
         try out.print("    unfused: cn={d:.2} quant={d:.2} cn+q={d:.2} inj={d:.2} sum={d:.2} us\n", .{
             st_unfused_12.sub0_avg_us, st_unfused_12.sub1_avg_us, st_unfused_12.avg_us, st_unfused_3.avg_us, unfused_sum,
         });
+
+        try device.copyH2D(arena.buf, s_io_d.offset, std.mem.sliceAsBytes(s_io_h));
+        var cnqi_nosh = cnqi_args;
+        cnqi_nosh.s_hat_out_va = 0;
+        try device.submitKernel(q, bk.hc_combine_norm_quant_inj, .{ M_pre, 1, 1 }, .{ 256, 1, 1 }, 0, std.mem.asBytes(&cnqi_nosh), sig);
+        try device.waitSignal(q, sig, 60_000_000_000);
+        try device.copyD2H(std.mem.sliceAsBytes(got_i8), arena.buf, s_hat_i8_d.offset);
+        try device.copyD2H(std.mem.sliceAsBytes(got_sc), arena.buf, s_hat_sc_d.offset);
+        var nosh_i8_diff: usize = 0;
+        for (got_i8, ref_i8) |g, r| { if (g != r) nosh_i8_diff += 1; }
+        var nosh_sc_err: f32 = 0.0;
+        for (got_sc, ref_sc) |g, r| { nosh_sc_err = @max(nosh_sc_err, @abs(g - r)); }
+        const st_nosh = try benchKernelList(device, q, sig, pool, sys_freq, iters_heavy, &.{
+            .{ .kern = bk.hc_combine_norm_quant_inj, .grid = .{ M_pre, 1, 1 }, .block = .{ 256, 1, 1 }, .args_bytes = std.mem.asBytes(&cnqi_nosh) },
+        });
+        const nosh_bytes = fused_bytes - @as(usize, M_pre) * HCH * 2;
+        try out.print("  {s:<28} M={d:4} H={d:4} R={d:3} it={d:3} | avg={d:8.2} us  best={d:8.2} us | {d:6.2} GB/s (i8_diff={d} sc_err={e:.2})\n", .{
+            "hc_combine_norm_qi(no_shat)", M_pre, H, HC, iters_heavy, st_nosh.avg_us, st_nosh.best_us, @as(f64, @floatFromInt(nosh_bytes)) / (st_nosh.avg_us * 1.0e3), nosh_i8_diff, nosh_sc_err,
+        });
     }
 }
 
@@ -2047,10 +2131,10 @@ fn benchQsaGroup(
         });
     }
 
-    // Wave 9A (1): FP16 sparse QSA prefill (default kv=fp16 hot shape, M=4096, seq=8192)
+    // Wave 9A (1): FP16 sparse QSA prefill (equal work to INT8: M=4096, seq=32768, 2048 blocks)
     {
-        const fp16_seq: u32 = 8192;
-        const fp16_blocks: usize = fp16_seq / blk_sz; // 512 blocks = 16 MiB
+        const fp16_seq: u32 = seq_total;
+        const fp16_blocks: usize = fp16_seq / blk_sz; // 2048 blocks = 32 MiB
         const fp16_blk_bytes = KvPagerMod.bytesPerBlock(.fp16, h_kv, D, blk_sz);
         const fp16_pool_bytes = fp16_blocks * fp16_blk_bytes;
         const fp16_saved = arena.mark();
@@ -2230,7 +2314,8 @@ fn benchQsaGroup(
                 .idx_scale = idx_scale,
             };
 
-            const gemm_gx: u32 = (n_vis_max + 63) / 64;
+            const idx_bn: u32 = if (is_rdna3) 64 else 128;
+            const gemm_gx: u32 = (n_vis_max + idx_bn - 1) / idx_bn;
             const gemm_gy: u32 = (M + idx_bm - 1) / idx_bm;
             const st_gemm = try benchKernelList(device, q, sig, pool, sys_freq, iters_heavy, &.{.{
                 .kern = bk.qsa_idx_score_gemm,
@@ -2249,7 +2334,7 @@ fn benchQsaGroup(
                 .block = .{ 256, 1, 1 },
                 .args_bytes = std.mem.asBytes(&tka),
             }});
-            const sel_bytes = @as(f64, @floatFromInt(M)) * @as(f64, @floatFromInt(n_vis_max)) * 4.0;
+            const sel_bytes = @as(f64, @floatFromInt(M)) * @as(f64, @floatFromInt(n_vis_max)) * 2.0;
             try out.print("  {s:<28} M={d:4} seq={d:6} grid=({d},1,1) | avg={d:8.2} us  best={d:8.2} us | {d:6.2} GB/s\n", .{
                 "qsa_idx_topk_select", M, s_tot, M, st_sel.avg_us, st_sel.best_us, sel_bytes / (st_sel.avg_us * 1.0e3),
             });

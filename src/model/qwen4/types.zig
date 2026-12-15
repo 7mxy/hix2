@@ -156,8 +156,10 @@ pub const Qwen4Kernels = struct {
     hc_quant_rows_i8: hal.KernelDesc,
     hc_up_gate_mix_64x64_i8: hal.KernelDesc,
     hc_up_gate_mix_64x128_i8: hal.KernelDesc,
+    hc_up_gate_mix_64x128_i8_shat8: hal.KernelDesc,
     hc_down_silu_inj_64x64_4w_i8: hal.KernelDesc,
     hc_down_splitk_64x128_i8: hal.KernelDesc,
+    hc_down_splitk_64x80_i8: hal.KernelDesc,
     hc_down_splitk_reduce_f16: hal.KernelDesc,
     hc_inj_i8: hal.KernelDesc,
     // PLE
@@ -377,9 +379,11 @@ pub fn loadQwen4KernelsForDev(
         .hc_up_gate_mix_64x64 = try device.getKernel(hc_mod, "hix2_qwen4_hc_up_gate_mix_64x64_f16"),
         .hc_quant_rows_i8 = try device.getKernel(hc_mod, "hix2_qwen4_hc_quant_rows_i8"),
         .hc_up_gate_mix_64x64_i8 = try device.getKernel(hc_mod, "hix2_qwen4_hc_up_gate_mix_64x64_i8"),
-        .hc_up_gate_mix_64x128_i8 = try device.getKernel(hc_mod, "hix2_qwen4_hc_up_gate_mix_64x128_i8"),
+            .hc_up_gate_mix_64x128_i8 = try device.getKernel(hc_mod, "hix2_qwen4_hc_up_gate_mix_64x128_i8"),
+            .hc_up_gate_mix_64x128_i8_shat8 = try device.getKernel(hc_mod, "hix2_qwen4_hc_up_gate_mix_64x128_i8_shat8"),
         .hc_down_silu_inj_64x64_4w_i8 = try device.getKernel(hc_mod, "hix2_qwen4_hc_down_silu_inj_64x64_4w_i8"),
         .hc_down_splitk_64x128_i8 = try device.getKernel(hc_mod, "hix2_qwen4_hc_down_splitk_64x128_i8"),
+        .hc_down_splitk_64x80_i8 = try device.getKernel(hc_mod, "hix2_qwen4_hc_down_splitk_64x80_i8"),
         .hc_down_splitk_reduce_f16 = try device.getKernel(hc_mod, "hix2_qwen4_hc_down_splitk_reduce_f16"),
         .hc_inj_i8 = try device.getKernel(hc_mod, "hix2_qwen4_hc_inj_i8"),
         .ple_gate = try device.getKernel(ple_mod, "hix2_qwen4_ple_gate_f16"),
@@ -1512,7 +1516,7 @@ pub fn computeScratchSizesTp(
         hi2_v5.V5_SPLITK_MAX_ELEMS * 4,
         hi2_v5.V5_SPLITK_MAX_ELEMS * 4,
         hi2_v5.V5_SPLITK_MAX_ELEMS * 4,
-        4 * 1024 * 1024, // dense_sk_partial
+        16 * 1024 * 1024, // dense_sk_partial
         @max(top_k, 8) * 4,
         @max(top_k, 8) * 4,
     };

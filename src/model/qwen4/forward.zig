@@ -2626,6 +2626,7 @@ pub fn submitLayerPle(
     active_capture: bool,
     graph_cap: ?*types.Qwen4GraphEntry,
     verify_opt: ?VerifyBatchOpts,
+    ple_pre_staged: bool,
 ) !void {
     const pw = &(lw.ple orelse return);
     const mc = &self.w.mc;
@@ -2636,7 +2637,7 @@ pub fn submitLayerPle(
     const ple_stage_va: u64 = ple_stage_base_va + @as(u64, lw.ple_idx) * @as(u64, ple_e_stride);
     const key_opts = q_pipe;
     const val_opts = q_par;
-    if (ple_async_active) {
+    if (ple_async_active and !ple_pre_staged) {
         const sig_p = self.ple_worker.pleSig(rk.rank, lw.ple_idx);
         const ready_val = @atomicLoad(i64, @as(*const i64, @ptrCast(@volatileCast(sig_p.host_ptr.?))), .acquire);
         if (active_capture or ready_val != 0) {
@@ -2662,8 +2663,10 @@ pub fn submitLayerPle(
     else
         ((HCH + 1) / 2) + ((H + 1) / 2);
     const stage_vram_va: u64 = rk.scratch.ple_e.va + @as(u64, lw.ple_idx) * @as(u64, ple_e_stride);
-    const staged_to_vram = (ple_async_active and stage_ple_vram and tile_reads > 2);
-    const ple_e_va: u64 = if (staged_to_vram) blk: {
+    const staged_to_vram = ple_pre_staged or (ple_async_active and stage_ple_vram and tile_reads > 2);
+    const ple_e_va: u64 = if (ple_pre_staged)
+        stage_vram_va
+    else if (staged_to_vram) blk: {
         const ple_bytes: usize = @as(usize, m_tot) * @as(usize, ple_dim) * 2;
         const count_u32: u32 = @intCast(ple_bytes / 4);
         const n_vec: u32 = count_u32 >> 2;
@@ -5642,6 +5645,53 @@ fn forwardBatchImpl(
             var attn_up_i8_vas: [abi.HIX2_TP_MAX_WORLD]u64 = @splat(0);
             var attn_up_sc_vas: [abi.HIX2_TP_MAX_WORLD]u64 = @splat(0);
             var attn_out_vas: [abi.HIX2_TP_MAX_WORLD]u64 = @splat(0);
+            // For large TP prefill chunks, avoid w× redundant GPU PCIe reads of host-pinned
+            // ple_stage_bufs: each rank pulls only its 1/w slice into scratch.ple_key and
+            // exchanges via P2P allGatherF16Async into scratch.ple_e (bit-exact, zero aliasing).
+            const ple_pre_staged: bool = blk_ple_ag: {
+                if (no_ple or w <= 1 or !ple_async_active or active_capture or m_tot < 64) break :blk_ple_ag false;
+                const HCH_loc: u32 = HC * H;
+                if (HCH_loc < 64 or H < 64 or (ple_dim & 7) != 0) break :blk_ple_ag false;
+                const ple_elems: usize = @as(usize, m_tot) * ple_dim;
+                if ((ple_elems % w) != 0) break :blk_ple_ag false;
+                const slice_elems: usize = ple_elems / w;
+                if ((slice_elems & 7) != 0) break :blk_ple_ag false;
+                const slice_bytes: usize = slice_elems * 2;
+                if (slice_bytes > self.rankAt(0).scratch.ple_key.size) break :blk_ple_ag false;
+                if (self.tp_group == null) break :blk_ple_ag false;
+                const ple_idx = self.w.layers[l].ple_idx;
+                var ag_in_vas: [abi.HIX2_TP_MAX_WORLD]u64 = @splat(0);
+                var ag_out_vas: [abi.HIX2_TP_MAX_WORLD]u64 = @splat(0);
+                const count_u32: u32 = @intCast(slice_bytes / 4);
+                const n_vec: u32 = count_u32 >> 2;
+                const copy_blocks: u32 = @min(@max((n_vec + 255) / 256, 1), 1024);
+                for (0..w) |r| {
+                    const rk = self.rankAt(r);
+                    const sig_p = self.ple_worker.pleSig(r, ple_idx);
+                    const ready_val = @atomicLoad(i64, @as(*const i64, @ptrCast(@volatileCast(sig_p.host_ptr.?))), .acquire);
+                    if (ready_val != 0) {
+                        try self.device.submitBarrierEx(rk.q, &.{sig_p}, null, .{
+                            .barrier = false,
+                            .acquire = .none,
+                            .release = .none,
+                            .flush_doorbell = false,
+                        });
+                    }
+                    const src_va = self.ple_worker.ple_stage_vas[r][ple_buf_used] + @as(u64, ple_idx) * @as(u64, ple_e_stride) + @as(u64, r) * @as(u64, slice_bytes);
+                    const dst_va = rk.scratch.ple_key.va;
+                    const copy_args = abi.Hix2CopyBytesU32Args{
+                        .src_va = src_va,
+                        .dst_va = dst_va,
+                        .count_u32 = count_u32,
+                        .pad = 0,
+                    };
+                    try self.device.submitKernelEx(rk.q, rk.k.copy_bytes_u32, .{ copy_blocks, 1, 1 }, .{ 256, 1, 1 }, 0, std.mem.asBytes(&copy_args), null, q_pipe);
+                    ag_in_vas[r] = dst_va;
+                    ag_out_vas[r] = rk.scratch.ple_e.va + @as(u64, ple_idx) * @as(u64, ple_e_stride);
+                }
+                try self.tp_group.?.allGatherF16Async(ag_in_vas[0..w], ag_out_vas[0..w], slice_elems, self.tp_queues[0..w]);
+                break :blk_ple_ag true;
+            };
             for (0..w) |r| {
                 const rk = self.rankAt(r);
                 const lw = &rk.w.layers[l];
@@ -5654,7 +5704,7 @@ fn forwardBatchImpl(
                 attn_up_i8_vas[r] = lw.attn_hc.up_i8.va;
                 attn_up_sc_vas[r] = lw.attn_hc.up_sc.va;
                 attn_out_vas[r] = rk.scratch.blk_in.va;
-                try submitLayerPle(self, rk, lw, items, m_tot, ple_async_active, ple_buf_used, ple_e_stride, active_capture, if (active_capture) tp_entries[r] else null, verify_opt);
+                try submitLayerPle(self, rk, lw, items, m_tot, ple_async_active, ple_buf_used, ple_e_stride, active_capture, if (active_capture) tp_entries[r] else null, verify_opt, ple_pre_staged);
                 if (!cur_s_hat_ready) {
                     const na = abi.Hix2Qwen4HcNormArgs{
                         .x_va = rk.scratch.s.va,

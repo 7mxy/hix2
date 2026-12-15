@@ -1158,7 +1158,7 @@ struct QsaPrefillSparseState {
     uint32_t s_off;
     uint32_t sp_pos;
     uint32_t n_buf;
-    uint32_t tile_idx;
+    uint32_t split_rem;
     uint32_t tail_bi;
     uint32_t tail_ri;
     uint32_t tail_kp;
@@ -1433,7 +1433,7 @@ __device__ __forceinline__ uint32_t hix2_qsa_next_sparse_tile(
             }
         } else if (st.sp_phase == 2u) {
             if (st.sp_pos + bc_blks <= st.n_buf) {
-                const bool take = !IsSplit || ((st.tile_idx % num_splits) == sp);
+                const bool take = !IsSplit || (st.split_rem == sp);
                 if (take) {
                     if constexpr (FastR4B16) {
                         if ((!HasKvRes || kv_res_va == 0ull) && R == 4u && pm.block_size == 16u && bc_blks == 8u && kBC == 32u) {
@@ -1474,7 +1474,12 @@ __device__ __forceinline__ uint32_t hix2_qsa_next_sparse_tile(
                     }
                 }
                 st.sp_pos += bc_blks;
-                ++st.tile_idx;
+                if constexpr (IsSplit) {
+                    const uint32_t next_rem = st.split_rem + 1u;
+                    st.split_rem = (next_rem == num_splits) ? 0u : next_rem;
+                } else {
+                    ++st.split_rem;
+                }
                 if (take) {
                     out_cnt = kBC;
                     break;
@@ -1539,8 +1544,13 @@ __device__ __forceinline__ uint32_t hix2_qsa_next_sparse_tile(
             }
             if (st.tail_bi >= st.n_buf && st.tail_kp >= hi_all) st.sp_phase = 4u;
             if (k_cnt > 0u) {
-                const bool take = !IsSplit || ((st.tile_idx % num_splits) == sp);
-                ++st.tile_idx;
+                const bool take = !IsSplit || (st.split_rem == sp);
+                if constexpr (IsSplit) {
+                    const uint32_t next_rem = st.split_rem + 1u;
+                    st.split_rem = (next_rem == num_splits) ? 0u : next_rem;
+                } else {
+                    ++st.split_rem;
+                }
                 if (take) {
                     if (tid < k_cnt) {
                         s_kp[tid] = hix2_qsa_resolve_rec_idx<HasKvRes>(pm, my_kp, kv_res_va);
@@ -4257,6 +4267,22 @@ __device__ __forceinline__ void hix2_qsa_prefill_bm16_rdna2_pass(
     }
 }
 
+// Exact bounded unsigned division via FP32 reciprocal (avoids inlining the
+// multi-instruction integer udiv expansion and its SGPR liveness into split
+// QSA prefill kernels). Split dense bounds keep the quotient well below 2^23,
+// so the reciprocal estimate is within 1 of floor(n / d).
+__device__ __forceinline__ uint32_t hix2_qsa_udiv_u32_rcp(uint32_t n, uint32_t d) {
+    const float inv = __builtin_amdgcn_rcpf(static_cast<float>(d));
+    uint32_t q = static_cast<uint32_t>(static_cast<float>(n) * inv);
+    const uint32_t prod = q * d;
+    if (prod > n) {
+        --q;
+    } else if (n - prod >= d) {
+        ++q;
+    }
+    return q;
+}
+
 template <bool IsSplit, bool IsFp16, uint32_t kChunkBR, typename LdsT>
 __device__ __forceinline__ void hix2_qsa_prefill_bm16_rdna2_p1(
     LdsT& s_lds,
@@ -4358,8 +4384,13 @@ __device__ __forceinline__ void hix2_qsa_prefill_bm16_rdna2_p1(
         const uint32_t p_first = pm.pos_start + pm.t0;
         const uint32_t hi_all = (p_first + ntok < pm.seq_len_total) ? (p_first + ntok) : pm.seq_len_total;
         const uint32_t n_tiles_dense = (hi_all + kBC - 1u) / kBC;
-        dense_tile = IsSplit ? ((pm.sp * n_tiles_dense) / pm.num_splits) : 0u;
-        dense_hi = IsSplit ? (((pm.sp + 1u) * n_tiles_dense) / pm.num_splits) : n_tiles_dense;
+        if constexpr (IsSplit) {
+            dense_tile = hix2_qsa_udiv_u32_rcp(pm.sp * n_tiles_dense, pm.num_splits);
+            dense_hi = hix2_qsa_udiv_u32_rcp((pm.sp + 1u) * n_tiles_dense, pm.num_splits);
+        } else {
+            dense_tile = 0u;
+            dense_hi = n_tiles_dense;
+        }
     } else {
         if (tid < 8u) s_lds.s_tail_sel_u32[tid] = 0u;
         hix2_lds_barrier();

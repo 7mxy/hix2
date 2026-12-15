@@ -31,6 +31,8 @@ struct MoeVerifyMeta {
     uint64_t p_xsc_va;
     uint64_t p_out_va;
     uint64_t p_ooff;
+    uint32_t p_sub_cta;
+    uint32_t p_sub_n_ctas;
     uint32_t router_ids[kMoeMaxPairs];
     float router_wts[kMoeMaxPairs];
     uint32_t uniq_eids[kMoeMaxUniq];
@@ -595,8 +597,8 @@ __device__ __forceinline__ bool moe_run_gemv_phase() {
             const bool sh_p8 = IS_M2
                 ? (qdesc_v6_is_plain8_soa(lay->moe_sh_gate_descs_va) && qdesc_v6_is_plain8_soa(lay->moe_sh_up_descs_va))
                 : qdesc_v6_is_plain8_soa(lay->moe_sh_down_descs_va);
-            const uint32_t ps = hix2_uniform_u32<false>(s_meta.gemv_pass);
-            if (ps == 0u && sh_p8) {
+            const uint32_t ps_raw = hix2_uniform_u32<false>(s_meta.gemv_pass);
+            if (ps_raw == 0u && sh_p8) {
                 moe_verify_plain8_dense(
                     IS_M2 ? lay->moe_sh_gate_descs_va : lay->moe_sh_down_descs_va,
                     IS_M2 ? lay->moe_sh_up_descs_va : 0ull,
@@ -608,9 +610,50 @@ __device__ __forceinline__ bool moe_run_gemv_phase() {
                     m_tokens, cta, n_ctas, wave, lane);
                 __syncthreads();
             }
+            const uint32_t n_uniq_u = hix2_uniform_u32<false>(s_meta.n_uniq);
+            const bool cta_split = (!sh_p8) && (n_ctas >= 16u) && (n_uniq_u > 0u);
+            uint32_t ps = ps_raw;
+            uint32_t sub_cta = cta;
+            uint32_t sub_n_ctas = n_ctas;
+            if (cta_split) {
+                // Disjoint CTA sub-ranges: shared expert pass(es) and routed pass
+                // execute simultaneously with one final barrier.
+                const uint32_t sh_rows = IS_M2 ? sh_inter : H;
+                const uint32_t n_rt_sh = (sh_rows + 15u) >> 4;
+                const uint32_t sh_steps = (n_rt_sh + 7u) >> 3;
+                const uint32_t sh_want = (sh_steps > 1u) ? sh_steps : 1u;
+                const uint32_t sh_cap = IS_M2 ? (n_ctas >> 3) : (n_ctas >> 2);
+                const uint32_t sh_ctas = (sh_want < sh_cap) ? sh_want : sh_cap;
+                if constexpr (IS_M2) {
+                    const uint32_t sh_tot = 2u * sh_ctas;
+                    if (cta < sh_ctas) {
+                        ps = 0u;
+                        sub_cta = cta;
+                        sub_n_ctas = sh_ctas;
+                    } else if (cta < sh_tot) {
+                        ps = 1u;
+                        sub_cta = cta - sh_ctas;
+                        sub_n_ctas = sh_ctas;
+                    } else {
+                        ps = 2u;
+                        sub_cta = cta - sh_tot;
+                        sub_n_ctas = n_ctas - sh_tot;
+                    }
+                } else {
+                    if (cta < sh_ctas) {
+                        ps = 0u;
+                        sub_cta = cta;
+                        sub_n_ctas = sh_ctas;
+                    } else {
+                        ps = 1u;
+                        sub_cta = cta - sh_ctas;
+                        sub_n_ctas = n_ctas - sh_ctas;
+                    }
+                }
+            }
             const uint32_t n_passes = sh_p8 ? 1u : (IS_M2 ? 3u : 2u);
             const bool is_routed = sh_p8 || (ps + 1u == n_passes);
-            const bool has_more_passes = (ps + 1u < n_passes);
+            const bool has_more_passes = (!cta_split) && (ps + 1u < n_passes);
             const bool eff_pair_q = is_routed && (!IS_M2 || pair_q);
             const uint64_t p_desc = IS_M2
                 ? (is_routed ? lay->moe_w13_descs_va : ((ps == 0u) ? lay->moe_sh_gate_descs_va : lay->moe_sh_up_descs_va))
@@ -632,17 +675,19 @@ __device__ __forceinline__ bool moe_run_gemv_phase() {
                     (IS_M2 ? 2u : 0u) |
                     (eff_pair_q ? 4u : 0u) |
                     (has_more_passes ? 8u : 0u);
+                s_meta.p_sub_cta = sub_cta;
+                s_meta.p_sub_n_ctas = sub_n_ctas;
             }
             __syncthreads();
         }
         {
-            const uint32_t cta = hix2_uniform_u32<true>(s_meta.cta);
+            const uint32_t sub_cta = hix2_uniform_u32<true>(s_meta.p_sub_cta);
             const uint32_t m_tokens = hix2_uniform_u32<true>(s_meta.m_tokens);
             const uint32_t tid = hix2_phase_u32(static_cast<uint32_t>(threadIdx.x));
             const uint32_t wave = hix2_uniform_u32<false>(tid >> 5);
             const uint32_t lane = tid & 31u;
-            const uint32_t n_ctas = hix2_uniform_u32<false>(static_cast<uint32_t>(gridDim.x));
-            moe_verify_non_soa_gemv(m_tokens, cta, n_ctas, tid, wave, lane);
+            const uint32_t sub_n_ctas = hix2_uniform_u32<false>(s_meta.p_sub_n_ctas);
+            moe_verify_non_soa_gemv(m_tokens, sub_cta, sub_n_ctas, tid, wave, lane);
         }
         if ((hix2_uniform_u32<true>(s_meta.p_pass_flags) & 8u) != 0u) {
             if (hix2_phase_u32(static_cast<uint32_t>(threadIdx.x)) == 0u) {

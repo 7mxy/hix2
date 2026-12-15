@@ -26,12 +26,11 @@ const kfd_encoder = if (build_options.kfd_available) @import("kfd_encoder") else
 const KfdBatchRuntime = kfd_encoder.KfdBatchRuntime;
 test { _ = hq; }
 
-extern fn kir_metal_encode_batch(
+extern fn kir_metal_encode_batch_codec(
     msl_path: [*:0]const u8,
     src: [*]const f32,
     n_tiles: u32,
-    ks: u32,
-    nw: u32,
+    cid: u32,
     q: [*]i8,
     words: [*]u32,
     err: [*]u8,
@@ -77,6 +76,9 @@ fn metalEncodeBatch(
             2 => .{ .ks = 10, .nw = 20 },
             5 => .{ .ks = 7, .nw = 22 },
             8 => .{ .ks = 12, .nw = 24 },
+            11 => .{ .ks = 6, .nw = 28 },
+            12 => .{ .ks = 6, .nw = 28 },
+            15 => .{ .ks = 7, .nw = 22 },
             else => return error.UnsupportedMetalCodec,
         };
         if (targets.len == 0 or targets.len % 256 != 0) return error.InvalidMetalBatchShape;
@@ -87,12 +89,11 @@ fn metalEncodeBatch(
 
         var err_buf: [1024]u8 = undefined;
         err_buf[0] = 0;
-        const rc = kir_metal_encode_batch(
+        const rc = kir_metal_encode_batch_codec(
             state.msl_path.ptr,
             targets.ptr,
             @intCast(n_tiles),
-            cfg.ks,
-            cfg.nw,
+            cid,
             q_tiles.ptr,
             words.ptr,
             err_buf[0..].ptr,
@@ -145,10 +146,11 @@ fn resolveMetalMslPath(allocator: std.mem.Allocator, io: std.Io, cid: u8) ![:0]u
             const path = std.mem.span(raw);
             if (path.len != 0) return allocator.dupeSentinel(u8, path, 0);
         }
-        const msl_file = if (cid == 5)
-            "viterbi_u24_f1_k2p75.metal"
-        else
-            "viterbi_u24_k2p5.metal";
+        const msl_file = switch (cid) {
+            5 => "viterbi_u24_f1_k2p75.metal",
+            11, 12, 15 => "viterbi_u24_generic.metal",
+            else => "viterbi_u24_k2p5.metal",
+        };
         const cwd_prefixes = [_][]const u8{
             "kernels/metal/quant/",
             "../../kernels/metal/quant/",
@@ -187,7 +189,7 @@ fn maybeMetalBatch(
 ) !?MetalBatchRuntime {
     if (comptime !build_options.metal_available) return null;
     if (!metalRequested()) return null;
-    if (cid != 2 and cid != 5 and cid != 8) return null;
+    if (cid != 2 and cid != 5 and cid != 8 and cid != 11 and cid != 12 and cid != 15) return null;
     const path = try resolveMetalMslPath(allocator, io, cid);
     return .{
         .state = .{ .msl_path = path },
@@ -1051,5 +1053,41 @@ test "generic scalar codecs 11 12 15 decode to encoder q with finite MSE" {
         const mse = err / 256.0;
         try std.testing.expect(std.math.isFinite(mse));
         try std.testing.expect(mse < 16.0);
+    }
+}
+
+test "metal batch codecs decode to q" {
+    if (comptime !build_options.metal_available) return error.SkipZigTest;
+    const allocator = std.testing.allocator;
+    var prng = std.Random.DefaultPrng.init(31);
+    const rand = prng.random();
+
+    for ([_]u8{ 2, 5, 8, 11, 12, 15 }) |cid| {
+        const spec = try v6.codeSpec(cid);
+        const path = try resolveMetalMslPath(allocator, std.testing.io, cid);
+        defer allocator.free(path);
+
+        var target: [256]f32 = undefined;
+        for (&target) |*x| x.* = rand.floatNorm(f32) * 5.196;
+
+        var qv: [256]i8 = undefined;
+        var words: [32]u32 = undefined;
+        var err_buf: [1024]u8 = undefined;
+        err_buf[0] = 0;
+        const rc = kir_metal_encode_batch_codec(
+            path.ptr,
+            &target,
+            1,
+            cid,
+            &qv,
+            &words,
+            err_buf[0..].ptr,
+            err_buf.len,
+        );
+        try std.testing.expectEqual(@as(c_int, 0), rc);
+
+        var decoded: [256]i8 = undefined;
+        try v6.decodeTileV6(cid, words[0..spec.n_words], null, null, true, &decoded);
+        try std.testing.expectEqualSlices(i8, &qv, &decoded);
     }
 }

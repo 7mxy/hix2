@@ -118,6 +118,7 @@ pub const MatrixEncoded = struct {
 /// cid 5 (`u24_tri_f1_k2p75_d4`, f_bits=1) is only encodable through the
 /// host batch kernel; the scalar ziggurat encoder stays no-fine only.
 fn batchCodecSupported(cid: u8, spec: v6.V6CodeSpec) bool {
+    if (genericCodecSupported(spec)) return true;
     if (spec.fam != v6.FAM_U24_TRI) return false;
     if (spec.f_bits == 0) return true;
     return cid == 5 and spec.f_bits == 1;

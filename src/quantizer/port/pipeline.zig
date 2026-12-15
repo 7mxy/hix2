@@ -8751,6 +8751,8 @@ pub const JobDispatcher = struct {
 pub const JobRunOptions = struct {
     lease_poll_limit: usize = 1,
     lease_poll_sleep_ms: u64 = 0,
+    lock_poll_limit: usize = 1,
+    lock_poll_sleep_ms: u64 = 0,
 };
 
 const WorkerEmitState = struct {
@@ -9139,8 +9141,18 @@ pub fn superviseJob(
     defer allocator.free(sup_path);
     const worker_path = try pathJoin(allocator, dir, "worker.lock");
     defer allocator.free(worker_path);
-    var sup_guard = try store.tryTakeLock(sup_path) orelse return 1;
-    defer sup_guard.release();
+    var sup_guard: ?LockGuard = null;
+    var lock_attempts: usize = 0;
+    while (sup_guard == null) : (lock_attempts += 1) {
+        sup_guard = try store.tryTakeLock(sup_path);
+        if (sup_guard != null) break;
+        if (lock_attempts + 1 >= options.lock_poll_limit) return 1;
+        if (options.lock_poll_sleep_ms > 0) {
+            io.sleep(std.Io.Duration.fromMilliseconds(@intCast(options.lock_poll_sleep_ms)), .awake) catch {};
+        }
+    }
+    var sup_guard_owned = sup_guard.?;
+    defer sup_guard_owned.release();
     {
         var w = try store.tryTakeLock(worker_path) orelse return 1;
         w.release();

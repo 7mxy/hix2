@@ -1941,24 +1941,55 @@ fn quantizeWorkerMain(ctx: *QuantizeWorkerContext) void {
         alloc.free(ctx.job_id);
         alloc.destroy(ctx);
     }
-    _ = pipeline.superviseJob(
-        ctx.jobs,
-        alloc,
-        ctx.io,
-        ctx.job_id,
-        jobDispatcher(),
-        .{
-            .lease_poll_limit = std.math.maxInt(usize),
-            .lease_poll_sleep_ms = 100,
-        },
-    ) catch |err| {
-        ctx.jobs.failQueued(
+    while (true) {
+        const code = pipeline.superviseJob(
+            ctx.jobs,
             alloc,
+            ctx.io,
             ctx.job_id,
-            @errorName(err),
-            "quantize worker failed before starting",
-        ) catch {};
-    };
+            jobDispatcher(),
+            .{
+                .lease_poll_limit = std.math.maxInt(usize),
+                .lease_poll_sleep_ms = 100,
+                .lock_poll_limit = 200,
+                .lock_poll_sleep_ms = 10,
+            },
+        ) catch |err| {
+            ctx.jobs.failQueued(
+                alloc,
+                ctx.job_id,
+                @errorName(err),
+                "quantize worker failed before starting",
+            ) catch {};
+            return;
+        };
+        if (code == 0) return;
+        // Another supervisor may own the job, or a status reconciliation may
+        // briefly hold supervisor.lock. Retry only when no active supervisor
+        // has published a heartbeat; otherwise the existing worker owns it.
+        var record = ctx.jobs.status(alloc, ctx.job_id, 0, 1) catch |err| switch (err) {
+            error.UnknownJob => return,
+            else => {
+                ctx.io.sleep(std.Io.Duration.fromMilliseconds(10), .awake) catch {};
+                continue;
+            },
+        };
+        defer record.deinit(alloc);
+        const state = record.getString("state") orelse "";
+        if (pipeline.isTerminalState(state)) return;
+        var active_supervisor = false;
+        if (record.get("ownership")) |ownership| {
+            const sup_owned = ownership.getBool("supervisor") orelse false;
+            const stale = ownership.getBool("heartbeat_stale") orelse false;
+            if (sup_owned and !stale) {
+                if (ownership.get("supervisor_heartbeat")) |hb| {
+                    if (!hb.isNull()) active_supervisor = true;
+                }
+            }
+        }
+        if (active_supervisor) return;
+        ctx.io.sleep(std.Io.Duration.fromMilliseconds(10), .awake) catch {};
+    }
 }
 
 pub fn startQuantizeWorker(jobs: *JobStore, io: std.Io, job_id: []const u8) !void {
@@ -1985,6 +2016,8 @@ pub fn startQuantizeWorker(jobs: *JobStore, io: std.Io, job_id: []const u8) !voi
             .{
                 .lease_poll_limit = std.math.maxInt(usize),
                 .lease_poll_sleep_ms = 100,
+                .lock_poll_limit = 200,
+                .lock_poll_sleep_ms = 10,
             },
         ) catch |supervise_err| {
             jobs.failQueued(
@@ -3102,6 +3135,40 @@ fn testMakeToyQuantModel(allocator: std.mem.Allocator, io: std.Io, dir: []const 
     try testWriteFile(io, st_path, bytes);
 }
 
+fn testReportWaitTimeout(
+    allocator: std.mem.Allocator,
+    io: std.Io,
+    record: *const JsonValue,
+    job_id: []const u8,
+) void {
+    const state = record.getString("state") orelse "unknown";
+    std.debug.print("testWaitJobTerminal timeout: job_id={s} state={s}\n", .{ job_id, state });
+    if (pipeline.jsonToCompactAlloc(allocator, record)) |compact| {
+        defer allocator.free(compact);
+        std.debug.print("status={s}\n", .{compact});
+    } else |_| {}
+    if (record.getString("log_path")) |log_path| {
+        if (pipeline.readFileAlloc(io, allocator, log_path, 64 * 1024)) |bytes| {
+            defer allocator.free(bytes);
+            std.debug.print("worker.log({s})={s}\n", .{ log_path, bytes });
+        } else |err| {
+            std.debug.print("worker.log({s}) error={s}\n", .{ log_path, @errorName(err) });
+        }
+        if (std.fs.path.dirname(log_path)) |dir| {
+            const supervisor_log = pipeline.pathJoin(allocator, dir, "supervisor.log") catch null;
+            if (supervisor_log) |path| {
+                defer allocator.free(path);
+                if (pipeline.readFileAlloc(io, allocator, path, 64 * 1024)) |bytes| {
+                    defer allocator.free(bytes);
+                    std.debug.print("supervisor.log({s})={s}\n", .{ path, bytes });
+                } else |err| {
+                    std.debug.print("supervisor.log({s}) error={s}\n", .{ path, @errorName(err) });
+                }
+            }
+        }
+    }
+}
+
 fn testWaitJobTerminal(
     allocator: std.mem.Allocator,
     io: std.Io,
@@ -3119,9 +3186,13 @@ fn testWaitJobTerminal(
         {
             return record;
         }
-        record.deinit(allocator);
         const now_ns = std.Io.Clock.awake.now(io).nanoseconds;
-        if (now_ns - start_ns > 20_000_000_000) return error.TestTimeout;
+        if (now_ns - start_ns > 20_000_000_000) {
+            testReportWaitTimeout(allocator, io, &record, job_id);
+            record.deinit(allocator);
+            return error.TestTimeout;
+        }
+        record.deinit(allocator);
         io.sleep(std.Io.Duration.fromMilliseconds(10), .awake) catch {};
     }
 }
@@ -4501,7 +4572,17 @@ test "queued quantize job recovers on MCP restart" {
     defer alloc.free(job_id);
     try std.testing.expectEqualStrings("queued", record.getString("state").?);
 
+    const job_dir = try pipeline.pathJoin(alloc, jobs_root, job_id);
+    defer alloc.free(job_dir);
+    const supervisor_lock = try pipeline.pathJoin(alloc, job_dir, "supervisor.lock");
+    defer alloc.free(supervisor_lock);
+    var contention = try pipeline.LockGuard.acquire(io, supervisor_lock);
+    defer contention.release();
+
     var recovered_server = try McpServer.init(alloc, io, &policy, &store, .{});
+    io.sleep(std.Io.Duration.fromMilliseconds(100), .awake) catch {};
+    contention.release();
+
     var done = try testWaitJobTerminal(alloc, io, &store, job_id);
     defer done.deinit(alloc);
     try std.testing.expectEqualStrings("succeeded", done.getString("state").?);

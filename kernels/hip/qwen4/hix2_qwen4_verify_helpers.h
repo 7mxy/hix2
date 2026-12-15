@@ -231,7 +231,7 @@ __device__ __forceinline__ bool mega_p2p_wait_peers_fast(
             G_PTR(uint32_t) timeout_p = reinterpret_cast<G_PTR(uint32_t)>(ps->timeout_va);
             G_PTR(uint64_t) report_p = reinterpret_cast<G_PTR(uint64_t)>(ps->report_va);
             if (__atomic_load_n(timeout_p, __ATOMIC_RELAXED) != 0u) {
-                hix2_p2p_abort_ms(timeout_p, report_p, 2u, j, seq, dt / ticks_per_ms, bits | 2u);
+                hix2_p2p_abort_ms(timeout_p, report_p, 2u, j, seq, hix2_p2p_ticks_to_ms(dt, ticks_per_ms), bits | 2u);
                 return true;
             }
             if (dt >= next_probe) {
@@ -244,7 +244,7 @@ __device__ __forceinline__ bool mega_p2p_wait_peers_fast(
             }
             if (dt > wait_ticks) {
                 if (live && seen_dt >= 0 && (dt - static_cast<uint64_t>(seen_dt)) < wait_ticks) continue;
-                hix2_p2p_abort_ms(timeout_p, report_p, 2u, j, seq, dt / ticks_per_ms, bits | (live ? 4u : 0u));
+                hix2_p2p_abort_ms(timeout_p, report_p, 2u, j, seq, hix2_p2p_ticks_to_ms(dt, ticks_per_ms), bits | (live ? 4u : 0u));
                 return true;
             }
         }

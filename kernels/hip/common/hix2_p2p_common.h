@@ -30,6 +30,15 @@ __device__ __forceinline__ void hix2_g_atomic_store_sys_u64(G_PTR(uint64_t) p, u
     __hip_atomic_store(p, v, __ATOMIC_RELAXED, __HIP_MEMORY_SCOPE_SYSTEM);
 }
 
+// Diagnostic ms conversion on the cold P2P timeout path. Using float reciprocal
+// avoids inlining a ~120-insn 64-bit software udiv (+9..12 SGPRs) into every
+// TP megakernel / verify slice call site.
+__device__ __forceinline__ uint64_t hix2_p2p_ticks_to_ms(uint64_t dt, uint64_t ticks_per_ms) {
+    const float f_dt = static_cast<float>(dt);
+    const float f_tpm = static_cast<float>(ticks_per_ms);
+    return static_cast<uint64_t>(f_dt * __builtin_amdgcn_rcpf(f_tpm));
+}
+
 __device__ __forceinline__ void hix2_p2p_abort_ms(
     G_PTR(uint32_t) timeout_p,
     G_PTR(uint64_t) report_p,
@@ -110,16 +119,16 @@ __device__ __forceinline__ bool hix2_p2p_wait_peers(
                 if (!hix2_p2p_before(hix2_g_atomic_load_sys_u32(&myflags[j]), seq)) {
                     break;
                 }
-                hix2_p2p_abort_ms(timeout_p, report_p, 2u, j, seq, dt / ticks_per_ms, bits);
+                hix2_p2p_abort_ms(timeout_p, report_p, 2u, j, seq, hix2_p2p_ticks_to_ms(dt, ticks_per_ms), bits);
                 return true;
             }
             if (track_live) {
-                hix2_g_atomic_store_sys_u64(&report_p[1], hix2_p2p_ms_code(2u, j, seq, dt / ticks_per_ms, HIX2_AR_REC_LIVE | bits));
+                hix2_g_atomic_store_sys_u64(&report_p[1], hix2_p2p_ms_code(2u, j, seq, hix2_p2p_ticks_to_ms(dt, ticks_per_ms), HIX2_AR_REC_LIVE | bits));
                 live = true;
             }
         }
         if (track_live && (live || dt > slow_ticks)) {
-            hix2_g_atomic_store_sys_u64(&report_p[1], hix2_p2p_ms_code(2u, j, seq, dt / ticks_per_ms, bits));
+            hix2_g_atomic_store_sys_u64(&report_p[1], hix2_p2p_ms_code(2u, j, seq, hix2_p2p_ticks_to_ms(dt, ticks_per_ms), bits));
         }
     }
     return false;

@@ -39,6 +39,7 @@ struct MtpMegaMeta {
     uint32_t cta;
     uint32_t mega_ctas;
     uint32_t ar_ret_ph;
+    uint32_t advance;
     uint32_t rids[16];
     float rwts[16];
     float red[16];
@@ -134,13 +135,16 @@ __device__ __forceinline__ void mtp_phase_embed_and_hid_norm(
     uint32_t mega_ctas,
     uint32_t tid) {
     const uint32_t s = s_meta.step_idx;
-    const uint64_t hid_in_va = (s == 0u) ? s_meta.last_s_slot_va : st->s_va;
     const uint32_t H = st->hidden_size;
     const uint32_t HC = st->hc_count;
     const uint32_t HCH = H * HC;
     const float eps = st->rms_eps;
+    const bool advance = (s_meta.advance != 0u);
+    const uint64_t hid_in_va = advance
+        ? (st->s_va + static_cast<uint64_t>((s * HCH) * 2u))
+        : ((s == 0u) ? s_meta.last_s_slot_va : st->s_va);
 
-    if (s == 0u && (mega_ctas <= 2u ? (cta == 0u) : (cta == 2u))) {
+    if (!advance && s == 0u && (mega_ctas <= 2u ? (cta == 0u) : (cta == 2u))) {
         const uint32_t ring_words = (st->idx_compress_ratio * st->idx_head_dim) >> 1;
         G_CPTR(uint32_t) src_r = reinterpret_cast<G_CPTR(uint32_t)>(s_meta.idx_k_ring_va);
         G_PTR(uint32_t) dst_r = reinterpret_cast<G_PTR(uint32_t)>(s_meta.idx_ring_save_va);
@@ -794,7 +798,8 @@ __device__ __forceinline__ void mtp_phase_qsa_ring_and_score(
         }
     }
 
-    if (seq_len_s > s_meta.eff_budget) {
+    const bool need_scores = (s_meta.advance == 0u) || (s_meta.step_idx + 1u == s_meta.n_steps);
+    if (seq_len_s > s_meta.eff_budget && need_scores) {
         const uint32_t i_h = st->idx_n_heads;
         const uint32_t n_vis = seq_len_s / R;
         const float idx_scale = st->qsa_idx_scale;
@@ -1553,7 +1558,9 @@ __device__ __forceinline__ void mtp_phase_q4_lm_final(
             }
         }
         if (tid == 0u) {
-            reinterpret_cast<G_PTR(uint32_t)>(st->tok_ids_va)[step_idx + 1u] = s_meta.win_tok;
+            if (s_meta.advance == 0u) {
+                reinterpret_cast<G_PTR(uint32_t)>(st->tok_ids_va)[step_idx + 1u] = s_meta.win_tok;
+            }
             if (st->out_tok_host_va != 0ull) {
                 reinterpret_cast<G_PTR(uint32_t)>(st->out_tok_host_va)[step_idx] = s_meta.win_tok;
             }
@@ -1562,6 +1569,11 @@ __device__ __forceinline__ void mtp_phase_q4_lm_final(
     }
 }
 
+// `args.pad` selects the kernel mode:
+//   0 = chained greedy drafting (inputs: `d0`, hidden in `last_s_slot_va`),
+//   1 = post-verify tail advance (inputs: tokens in `args.idx_ring_save_va` as a pinned
+//       u32 array and target hidden rows `[n_steps, HCH]` in `st->s_va`; ring save is
+//       skipped because the host restored `idx_k_ring` before launch).
 template <bool IS_TP>
 __device__ __forceinline__ void mtp_draft_mega_body(Hix2Qwen4MtpMegaStepArgs args) {
     if (args.n_steps == 0u) return;
@@ -1595,6 +1607,7 @@ __device__ __forceinline__ void mtp_draft_mega_body(Hix2Qwen4MtpMegaStepArgs arg
             s_meta.cta = cta0;
             s_meta.mega_ctas = mega_ctas0;
             s_meta.ar_ret_ph = 0u;
+            s_meta.advance = args.pad;
         }
     }
     __syncthreads();
@@ -1660,8 +1673,21 @@ __device__ __forceinline__ void mtp_draft_mega_body(Hix2Qwen4MtpMegaStepArgs arg
         case 7u: {
             MTP_PHASE_CTA_TID;
             mtp_phase_qsa_ring_and_score(st, cta, mega_ctas, tid);
-            const uint32_t seq_len_s = s_meta.pos_start + s_meta.step_idx + 1u;
-            if (seq_len_s <= s_meta.eff_budget) {
+            const uint32_t step_cur = hix2_uniform_u32<false>(s_meta.step_idx);
+            const uint32_t n_steps = hix2_uniform_u32<false>(s_meta.n_steps);
+            const uint32_t advance = hix2_uniform_u32<false>(s_meta.advance);
+            if (advance != 0u && step_cur + 1u < n_steps) {
+                // No cross-CTA reads between here and phase 6 of the next token; the
+                // next phase-0 grid sync flushes the cta0 ring write before any read.
+                __syncthreads();
+                if (cta == 0u && tid == 0u) {
+                    const uint32_t next_step = s_meta.step_idx + 1u;
+                    s_meta.tok_cur = reinterpret_cast<G_CPTR(uint32_t)>(s_meta.idx_ring_save_va)[next_step];
+                }
+                if (tid == 0u) s_meta.step_idx += 1u;
+                next_ph = 0u;
+                need_grid_sync = false;
+            } else if ((s_meta.pos_start + step_cur + 1u) <= s_meta.eff_budget) {
                 next_ph = 9u;
                 need_grid_sync = false;
             }

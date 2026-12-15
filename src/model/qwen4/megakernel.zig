@@ -116,17 +116,8 @@ fn selectMegaCtas(gpu_info: hal.GpuInfo, kernel: hal.KernelDesc) u32 {
     return selectMegaCtasImpl(gpu_info, maxResidentCtasWithSgpr(gpu_info, 256, 0, kernel), false);
 }
 
-fn selectSpecializedSliceCtas(
-    gpu_info: hal.GpuInfo,
-    gdn_k: hal.KernelDesc,
-    qsa_k: hal.KernelDesc,
-    lm_k: hal.KernelDesc,
-) u32 {
-    const cap = @min(
-        maxResidentCtasWithSgpr(gpu_info, 256, 0, gdn_k),
-        @min(maxResidentCtasWithSgpr(gpu_info, 256, 0, qsa_k), maxResidentCtasWithSgpr(gpu_info, 256, 0, lm_k)),
-    );
-    return selectMegaCtasImpl(gpu_info, cap, true);
+fn selectSliceCtas(gpu_info: hal.GpuInfo, kernel: hal.KernelDesc) u32 {
+    return selectMegaCtasImpl(gpu_info, maxResidentCtasWithSgpr(gpu_info, 256, 0, kernel), true);
 }
 
 pub const PleLayerInput = struct {
@@ -1103,6 +1094,9 @@ pub const Qwen4VerifyMegaWorker = struct {
     worker_sig: hal.Signal,
     verify_k: hal.KernelDesc,
     mega_ctas: u32,
+    gdn_ctas: u32 = 0,
+    qsa_ctas: u32 = 0,
+    lm_ctas: u32 = 0,
     moe_ctas: u32 = 0,
     split_graph: ?hal.AqlGraph = null,
     pkt_buf: hal.GpuBuf,
@@ -1146,16 +1140,19 @@ pub const Qwen4VerifyMegaWorker = struct {
             std.c.getenv("HIX2_QWEN4_VERIFY_NO_SPLIT_MOE") == null and
             std.c.getenv("HIX2_QWEN4_NO_GRAPHS") == null;
         const specialized = split_verify and use_specialized;
+        const gdn_ctas: u32 = if (specialized) selectSliceCtas(gpu_info, gdn_slice_k) else 0;
+        const qsa_ctas: u32 = if (specialized) selectSliceCtas(gpu_info, qsa_slice_k) else 0;
+        const lm_ctas: u32 = if (specialized) selectSliceCtas(gpu_info, lm_slice_k) else 0;
         const mega_ctas = if (specialized)
-            selectSpecializedSliceCtas(gpu_info, gdn_slice_k, qsa_slice_k, lm_slice_k)
+            @max(gdn_ctas, @max(qsa_ctas, lm_ctas))
         else if (split_verify)
             selectMegaCtas(gpu_info, attn_slice_k)
         else
             selectMegaCtas(gpu_info, verify_k);
         if (specialized) {
-            _ = try checkMegaResidency(gpu_info, mega_ctas, 256, 0, gdn_slice_k);
-            _ = try checkMegaResidency(gpu_info, mega_ctas, 256, 0, qsa_slice_k);
-            _ = try checkMegaResidency(gpu_info, mega_ctas, 256, 0, lm_slice_k);
+            _ = try checkMegaResidency(gpu_info, gdn_ctas, 256, 0, gdn_slice_k);
+            _ = try checkMegaResidency(gpu_info, qsa_ctas, 256, 0, qsa_slice_k);
+            _ = try checkMegaResidency(gpu_info, lm_ctas, 256, 0, lm_slice_k);
         } else if (split_verify) {
             _ = try checkMegaResidency(gpu_info, mega_ctas, 256, 0, attn_slice_k);
         } else {
@@ -1191,7 +1188,7 @@ pub const Qwen4VerifyMegaWorker = struct {
         const state_bytes = std.mem.alignForward(usize, @sizeOf(abi.Hix2Qwen4VerifyState), 256);
         const total_arena_bytes = layers_bytes +
             abi.HIX2_QWEN4_VERIFY_BANKS * (slot_states_bytes + 256) +
-            ple_sigs_bytes + argmax_val_bytes + argmax_idx_bytes + moe_uniq_bytes + state_bytes + 12288;
+            ple_sigs_bytes + argmax_val_bytes + argmax_idx_bytes + moe_uniq_bytes + state_bytes * 3 + 32768;
 
         var mega_arena = try arena_mod.VramArena.init(device, cfg.dev_idx, total_arena_bytes, mem_kind);
         errdefer mega_arena.deinit(device);
@@ -1227,8 +1224,10 @@ pub const Qwen4VerifyMegaWorker = struct {
             break :blk s;
         };
 
-        const barrier_ctr_slice = try mega_arena.alloc(2048, 256);
-        const barrier_gen_slice = try mega_arena.alloc(3072, 256);
+        // 3 disjoint barrier regions so specialized slices with independent CTA counts
+        // (gdn=144, qsa=72, lm=144) never mix cumulative barrier tickets; MoE uses +1024B inside region 0.
+        const barrier_ctr_slice = try mega_arena.alloc(2048 * 3, 256);
+        const barrier_gen_slice = try mega_arena.alloc(3072 * 3, 256);
         try mega_arena.zeroSlice(allocator, device, barrier_ctr_slice);
         try mega_arena.zeroSlice(allocator, device, barrier_gen_slice);
 
@@ -1253,9 +1252,29 @@ pub const Qwen4VerifyMegaWorker = struct {
             moe_uniq_masks_slice.va,
             moe_uniq_pairs_slice.va,
             moe_uniq_cnt_slice.va,
-            mega_ctas,
+            if (specialized) gdn_ctas else mega_ctas,
         );
         const state_slice = try mega_arena.allocUpload(device, std.mem.asBytes(&state_struct), 256);
+        var qsa_state_va: u64 = state_slice.va;
+        var lm_state_va: u64 = state_slice.va;
+        const qsa_disjoint = specialized and (qsa_ctas != gdn_ctas);
+        const lm_disjoint = specialized and (lm_ctas != gdn_ctas);
+        if (qsa_disjoint) {
+            var qsa_st = state_struct;
+            qsa_st.mega_ctas = qsa_ctas;
+            qsa_st.barrier_ctr_va = barrier_ctr_slice.va + 2048;
+            qsa_st.barrier_gen_va = barrier_gen_slice.va + 3072;
+            const qsa_st_slice = try mega_arena.allocUpload(device, std.mem.asBytes(&qsa_st), 256);
+            qsa_state_va = qsa_st_slice.va;
+        }
+        if (lm_disjoint) {
+            var lm_st = state_struct;
+            lm_st.mega_ctas = lm_ctas;
+            lm_st.barrier_ctr_va = barrier_ctr_slice.va + 4096;
+            lm_st.barrier_gen_va = barrier_gen_slice.va + 6144;
+            const lm_st_slice = try mega_arena.allocUpload(device, std.mem.asBytes(&lm_st), 256);
+            lm_state_va = lm_st_slice.va;
+        }
 
         var split_graph: ?hal.AqlGraph = null;
         var moe_ctas: u32 = 0;
@@ -1276,21 +1295,30 @@ pub const Qwen4VerifyMegaWorker = struct {
             }
             try device.beginGraphCapture(q, &g);
             capture_active = true;
+            var seen_qsa_slice = false;
             for (cfg.layers, 0..) |lin, l_idx| {
+                const is_qsa_layer = (lin.attn == .qsa);
+                const qsa_init_cache: u32 = if (qsa_disjoint and is_qsa_layer and !seen_qsa_slice) 8 else 0;
+                if (is_qsa_layer) seen_qsa_slice = true;
                 const s_flags: u32 = (if (l_idx == 0) @as(u32, 1) else 0) |
-                    (if (l_idx > 0 and lin.ple == null) @as(u32, 4) else 0);
+                    (if (l_idx > 0 and lin.ple == null) @as(u32, 4) else 0) |
+                    qsa_init_cache;
                 const slice_args = abi.Hix2Qwen4VerifySliceArgs{
-                    .state_va = state_slice.va,
+                    .state_va = if (qsa_disjoint and is_qsa_layer) qsa_state_va else state_slice.va,
                     .layer_idx = @intCast(l_idx),
                     .flags = s_flags,
                 };
+                const slice_grid_ctas: u32 = if (specialized)
+                    (if (is_qsa_layer) qsa_ctas else gdn_ctas)
+                else
+                    mega_ctas;
                 try device.submitKernelEx(
                     q,
                     if (specialized)
-                        (if (lin.attn == .qsa) qsa_slice_k else gdn_slice_k)
+                        (if (is_qsa_layer) qsa_slice_k else gdn_slice_k)
                     else
                         attn_slice_k,
-                    .{ mega_ctas, 1, 1 },
+                    .{ slice_grid_ctas, 1, 1 },
                     .{ 256, 1, 1 },
                     0,
                     std.mem.asBytes(&slice_args),
@@ -1322,14 +1350,14 @@ pub const Qwen4VerifyMegaWorker = struct {
                 );
             }
             const lm_args = abi.Hix2Qwen4VerifySliceArgs{
-                .state_va = state_slice.va,
+                .state_va = if (lm_disjoint) lm_state_va else state_slice.va,
                 .layer_idx = @intCast(cfg.layers.len),
-                .flags = 2 | 4,
+                .flags = (2 | 4) | (if (lm_disjoint) @as(u32, 8) else 0),
             };
             try device.submitKernelEx(
                 q,
                 if (specialized) lm_slice_k else attn_slice_k,
-                .{ mega_ctas, 1, 1 },
+                .{ if (specialized) lm_ctas else mega_ctas, 1, 1 },
                 .{ 256, 1, 1 },
                 0,
                 std.mem.asBytes(&lm_args),
@@ -1349,6 +1377,9 @@ pub const Qwen4VerifyMegaWorker = struct {
             .worker_sig = worker_sig,
             .verify_k = verify_k,
             .mega_ctas = mega_ctas,
+            .gdn_ctas = gdn_ctas,
+            .qsa_ctas = qsa_ctas,
+            .lm_ctas = lm_ctas,
             .moe_ctas = moe_ctas,
             .split_graph = split_graph,
             .pkt_buf = pkt_buf,
@@ -1523,13 +1554,17 @@ pub const Qwen4VerifyMegaWorker = struct {
 
     pub fn readBarrierAbort(self: *const Qwen4VerifyMegaWorker) bool {
         var buf: [abi.HIX2_MEGA_SYNC_BYTES]u8 = @splat(0);
-        if (self.barrier_gen_slice.size < buf.len) return false;
-        self.mega_arena.copyOut(self.device, &buf, .{
-            .va = self.barrier_gen_slice.va,
-            .offset = self.barrier_gen_slice.offset,
-            .size = buf.len,
-        }) catch return false;
-        return std.mem.readInt(u32, buf[abi.HIX2_MEGA_ABORT_BYTE_OFF..][0..4], .little) != 0;
+        const regions: [3]usize = .{ 0, 3072, 6144 };
+        for (regions) |reg_off| {
+            if (self.barrier_gen_slice.size < reg_off + buf.len) continue;
+            self.mega_arena.copyOut(self.device, &buf, .{
+                .va = self.barrier_gen_slice.va + reg_off,
+                .offset = self.barrier_gen_slice.offset + reg_off,
+                .size = buf.len,
+            }) catch continue;
+            if (std.mem.readInt(u32, buf[abi.HIX2_MEGA_ABORT_BYTE_OFF..][0..4], .little) != 0) return true;
+        }
+        return false;
     }
 
     pub fn waitStep(self: *Qwen4VerifyMegaWorker, seq: u64) !VerifyStepOut {

@@ -1360,46 +1360,49 @@ pub const Qwen4Weights = struct {
         defer v.deinit(self.allocator);
         const raw = v.bytes;
         const ts0 = util.nowNs();
-        const sliced = if (self.mc.quant_format.isHi2V6())
-            switch (shard) {
+        if (self.mc.quant_format.isHi2V6()) {
+            const sliced: []align(64) u8 = switch (shard) {
                 .full => unreachable,
                 .row_shard => |s| try hi2_v6.sliceHi2V6BlobRowSharded(self.allocator, raw, s.row_lo, s.row_count),
                 .row_ranges => |ranges| try hi2_v6.sliceHi2V6BlobRowRanges(self.allocator, raw, ranges),
                 .k_shard => |s| try hi2_v6.sliceHi2V6BlobKShard(self.allocator, raw, s.k_lo, s.k_slice),
                 .split_half_row_shard => |s| try hi2_v6.sliceHi2V6BlobSplitHalfRowSharded(self.allocator, raw, s.half_rows, s.part_off, s.part_len),
                 .expert_shard => |s| try hi2_v6.sliceHi2V6BlobExpertShard(self.allocator, raw, s.ep_world, s.ep_rank),
-            }
-        else
-            switch (shard) {
-                .full => unreachable,
-                .row_shard => |s| blk: {
-                    const b_lo = s.row_lo / hi2_v5.ROW_GROUP;
-                    const b_hi = (s.row_lo + s.row_count) / hi2_v5.ROW_GROUP;
-                    break :blk try hi2_v5.sliceRowShardedV5Blob(self.allocator, raw, b_lo, b_hi, s.row_count);
-                },
-                .row_ranges => |ranges| blk: {
-                    var v5_ranges: [8]hi2_v5.RowBlockRange = undefined;
-                    if (ranges.len > v5_ranges.len) return error.InvalidRowSlice;
-                    for (ranges, 0..) |rg, idx| {
-                        v5_ranges[idx] = .{
-                            .block_lo = rg.row_start / hi2_v5.ROW_GROUP,
-                            .block_hi = (rg.row_start + rg.row_count) / hi2_v5.ROW_GROUP,
-                            .r_slice = rg.row_count,
-                        };
-                    }
-                    break :blk try hi2_v5.sliceRowRangesV5Blob(self.allocator, raw, v5_ranges[0..ranges.len]);
-                },
-                .k_shard => |s| try hi2_v5.sliceKShardedV5Blob(self.allocator, raw, s.k_lo, s.k_slice),
-                .split_half_row_shard => |s| try hi2_v5.sliceSplitHalfRowShardedV5Blob(
-                    self.allocator,
-                    raw,
-                    s.half_rows,
-                    s.part_off / hi2_v5.ROW_GROUP,
-                    (s.part_off + s.part_len + hi2_v5.ROW_GROUP - 1) / hi2_v5.ROW_GROUP,
-                    s.part_len,
-                ),
-                .expert_shard => |s| try hi2_v5.sliceExpertShardedV5Blob(self.allocator, raw, s.ep_world, s.ep_rank),
             };
+            if (self.active_slice_ns) |acc| acc.* += elapsedNsSince(ts0);
+            defer self.allocator.free(sliced);
+            return self.fillV5OrV6BlobDescs(sliced, true);
+        }
+        const sliced: []u8 = switch (shard) {
+            .full => unreachable,
+            .row_shard => |s| blk: {
+                const b_lo = s.row_lo / hi2_v5.ROW_GROUP;
+                const b_hi = (s.row_lo + s.row_count) / hi2_v5.ROW_GROUP;
+                break :blk try hi2_v5.sliceRowShardedV5Blob(self.allocator, raw, b_lo, b_hi, s.row_count);
+            },
+            .row_ranges => |ranges| blk: {
+                var v5_ranges: [8]hi2_v5.RowBlockRange = undefined;
+                if (ranges.len > v5_ranges.len) return error.InvalidRowSlice;
+                for (ranges, 0..) |rg, idx| {
+                    v5_ranges[idx] = .{
+                        .block_lo = rg.row_start / hi2_v5.ROW_GROUP,
+                        .block_hi = (rg.row_start + rg.row_count) / hi2_v5.ROW_GROUP,
+                        .r_slice = rg.row_count,
+                    };
+                }
+                break :blk try hi2_v5.sliceRowRangesV5Blob(self.allocator, raw, v5_ranges[0..ranges.len]);
+            },
+            .k_shard => |s| try hi2_v5.sliceKShardedV5Blob(self.allocator, raw, s.k_lo, s.k_slice),
+            .split_half_row_shard => |s| try hi2_v5.sliceSplitHalfRowShardedV5Blob(
+                self.allocator,
+                raw,
+                s.half_rows,
+                s.part_off / hi2_v5.ROW_GROUP,
+                (s.part_off + s.part_len + hi2_v5.ROW_GROUP - 1) / hi2_v5.ROW_GROUP,
+                s.part_len,
+            ),
+            .expert_shard => |s| try hi2_v5.sliceExpertShardedV5Blob(self.allocator, raw, s.ep_world, s.ep_rank),
+        };
         if (self.active_slice_ns) |acc| acc.* += elapsedNsSince(ts0);
         defer self.allocator.free(sliced);
         return self.fillV5OrV6BlobDescs(sliced, true);

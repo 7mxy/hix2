@@ -2988,6 +2988,101 @@ pub const MtpRuntime = struct {
         return true;
     }
 
+    /// True when the persistent MTP draft monokernel is available and enabled.
+    fn supportsMtpDraftMega(self: *MtpRuntime, engine: anytype) !bool {
+        if (self.no_mega or util.env.getQwen4NoMega()) return false;
+        return self.ensureMtpMegaState(engine);
+    }
+
+    /// Advances the 1-layer MTP KV/indexer state through committed `tokens` in a
+    /// single persistent mega launch, reading target hidden rows from `rk.scratch.s`
+    /// (the verify output layout) and returning the next draft token in `out_tok`.
+    /// Falls back (`false`) when the mega path is unavailable or inputs are not
+    /// contiguous in `rk.scratch.s`.
+    fn mtpAdvanceTokensMega(
+        self: *MtpRuntime,
+        engine: anytype,
+        sl_idx: usize,
+        tokens: []const u32,
+        target_s_vas: []const u64,
+        pos_start: u32,
+        out_tok: *u32,
+    ) !bool {
+        if (tokens.len == 0 or tokens.len > MAX_VERIFY_ROWS) return false;
+        const w: usize = @intCast(engine.tp_world);
+        if (target_s_vas.len < w) return false;
+        const mc = &engine.w.mc;
+        const H: u32 = mc.hidden_size;
+        const HC: u32 = mc.hc_count;
+        const HCH: u64 = @as(u64, HC) * @as(u64, H);
+        for (0..w) |r| {
+            const rk = engine.rankAt(r);
+            const rr = &self.ranks[r];
+            if (target_s_vas[r] != rk.scratch.s.va) return false;
+            if (rr.tok_ids_host.host_ptr == null) return false;
+            if (r == 0 and rr.out_tok_host.host_ptr == null) return false;
+        }
+        if (!(try self.supportsMtpDraftMega(engine))) return false;
+
+        try self.drainAsyncPrefill(engine);
+        engine.stopMegaWorker();
+        engine.stopVerifyMegaWorker();
+
+        for (0..w) |r| {
+            const rr = &self.ranks[r];
+            const dst: [*]u32 = @ptrCast(@alignCast(rr.tok_ids_host.host_ptr.?));
+            @memcpy(dst[0..tokens.len], tokens);
+            try rr.kv_pager.ensureRangeAllLayers(sl_idx, pos_start, tokens.len);
+            try rr.kv_pager.syncTablesToDevice(engine.device, &rr.arena);
+        }
+        asm volatile ("sfence" ::: .{ .memory = true });
+
+        const i_comp: u32 = mc.indexer_compress_ratio;
+        const eff_budget: u32 = engine.effectiveIndexerBudget();
+        const max_sel: u32 = @max(@as(u32, 1), eff_budget / i_comp);
+        for (0..w) |r| {
+            const rk = engine.rankAt(r);
+            const rr = &self.ranks[r];
+            const max_blks_per_seq: u64 = rr.kv_pager.maxLogicalBlocksForLayer(0);
+            const qsa_bt_va: u64 = rr.kv_pager.block_table_slices[0].va + @as(u64, sl_idx) * max_blks_per_seq * 4;
+            const step_args = abi.Hix2Qwen4MtpMegaStepArgs{
+                .state_va = rr.mtp_mega_state_buf.?.va,
+                .last_s_slot_va = rr.last_s_mtp.va + @as(u64, sl_idx) * HCH * 2,
+                .kv_bt_va = qsa_bt_va,
+                .idx_k_ring_va = rr.idx_k_ring[sl_idx].va,
+                // Advance mode (`pad = 1`) passes the pinned token array here and skips
+                // the draft-mode ring-save preamble (host restored `idx_k_ring` already).
+                .idx_ring_save_va = rr.tok_ids_host.va,
+                .idx_k_comp_va = rr.idx_k_comp[sl_idx].va,
+                .d0 = tokens[0],
+                .pos_start = pos_start,
+                .n_steps = @intCast(tokens.len),
+                .eff_budget = eff_budget,
+                .max_sel_blocks = max_sel,
+                .pad = 1,
+            };
+            const kern = if (w > 1) rk.k.mtp_draft_mega_tp else rk.k.mtp_draft_mega;
+            try engine.device.submitKernelEx(
+                rk.q,
+                kern,
+                .{ rr.mtp_mega_ctas, 1, 1 },
+                .{ 256, 1, 1 },
+                0,
+                std.mem.asBytes(&step_args),
+                rk.sig,
+                q_sys,
+            );
+        }
+        for (0..w) |r| {
+            const rk = engine.rankAt(r);
+            try engine.device.waitSignal(rk.q, rk.sig, 10_000_000_000);
+        }
+        asm volatile ("lfence" ::: .{ .memory = true });
+        const out_ptr: [*]const u32 = @ptrCast(@alignCast(self.ranks[0].out_tok_host.host_ptr.?));
+        out_tok.* = out_ptr[tokens.len - 1];
+        return true;
+    }
+
     pub fn mtpDraftChainGreedy(
         self: *MtpRuntime,
         engine: anytype,
@@ -3022,7 +3117,7 @@ pub const MtpRuntime = struct {
         }
 
         const rk0_g = engine.rankAt(0);
-        if (!self.no_mega and all_q4_lm and (try self.ensureMtpMegaState(engine))) {
+        if (all_q4_lm and (try self.supportsMtpDraftMega(engine))) {
             for (0..w) |r| {
                 const rk = engine.rankAt(r);
                 const rr = &self.ranks[r];
@@ -4058,18 +4153,32 @@ pub const MtpRuntime = struct {
 
         if (sl.in_use and sl.req_id == saved_req_id) {
             if (!k0_verify and !can_k0_verify_tail) {
-                const out_lg: ?[]f32 = if (is_stoch) self.draft_logits_host[0..vocab_size] else null;
-                const d0 = try self.mtpForwardTokens(
-                    engine,
-                    sl.slot_idx,
-                    emit_toks[0..commit_n],
-                    target_s_vas[0..w],
-                    @intCast(local_pos_before),
-                    true,
-                    sl.sampling,
-                    out_lg,
-                    false,
-                );
+                var d0: u32 = 0;
+                var advanced_mega = false;
+                if (!is_stoch) {
+                    advanced_mega = try self.mtpAdvanceTokensMega(
+                        engine,
+                        sl.slot_idx,
+                        emit_toks[0..commit_n],
+                        target_s_vas[0..w],
+                        @intCast(local_pos_before),
+                        &d0,
+                    );
+                }
+                if (!advanced_mega) {
+                    const out_lg: ?[]f32 = if (is_stoch) self.draft_logits_host[0..vocab_size] else null;
+                    d0 = try self.mtpForwardTokens(
+                        engine,
+                        sl.slot_idx,
+                        emit_toks[0..commit_n],
+                        target_s_vas[0..w],
+                        @intCast(local_pos_before),
+                        true,
+                        sl.sampling,
+                        out_lg,
+                        false,
+                    );
+                }
                 ms.synced_pos = pos_before + commit_n;
                 ms.first_draft_tok = d0;
                 ms.next_draft_valid = true;

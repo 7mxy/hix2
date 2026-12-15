@@ -412,6 +412,47 @@ __device__ __forceinline__ bool mega_p2p_allreduce_sub_out_ex(
     }
 }
 
+template <bool IsTp>
+__device__ __forceinline__ bool mega_p2p_allreduce_sub_out_after_push_ex(
+    G_CPTR(Hix2P2pState) ps,
+    uint32_t seq,
+    G_PTR(uint32_t) ctr,
+    G_PTR(uint32_t) gen,
+    uint32_t mega_ctas,
+    uint32_t* s_step_gen,
+    uint64_t buf_va,
+    uint32_t n_elems) {
+    if constexpr (!IsTp) {
+        (void)ps; (void)seq; (void)ctr; (void)gen; (void)mega_ctas;
+        (void)s_step_gen; (void)buf_va; (void)n_elems;
+        return false;
+    } else {
+        const uint32_t world = ps->world;
+        const uint32_t cta = hix2_uniform_u32<false>(static_cast<uint32_t>(blockIdx.x));
+        const uint32_t tid = hix2_phase_u32(static_cast<uint32_t>(threadIdx.x));
+        const uint32_t gid = cta * static_cast<uint32_t>(kQwen4MegaThreads) + tid;
+        G_PTR(uint16_t) buf_p = reinterpret_cast<G_PTR(uint16_t)>(buf_va);
+        const uint32_t n4 = n_elems >> 3;
+        const uint32_t active_ctas =
+            (n4 + static_cast<uint32_t>(kQwen4MegaThreads) - 1u) / static_cast<uint32_t>(kQwen4MegaThreads);
+        const uint32_t eff_ctas = (active_ctas > 0u && active_ctas < mega_ctas) ? active_ctas : mega_ctas;
+        const uint32_t gstride = eff_ctas * static_cast<uint32_t>(kQwen4MegaThreads);
+        if (mega_p2p_sync_fused(ctr, gen, mega_ctas, s_step_gen, ps, seq)) {
+            return true;
+        }
+        if (cta < eff_ctas) {
+            const uint32_t rank = ps->rank;
+            const uint32_t slot = seq & 1u;
+            const uint64_t max_u4 = ps->max_bytes >> 4;
+            G_CPTR(uint4) mine4 = reinterpret_cast<G_CPTR(uint4)>(ps->peer_stage_va[rank]) +
+                                  (static_cast<uint64_t>(slot) * world) * max_u4;
+            mega_p2p_sum_vec_f16(buf_p, buf_p, mine4, max_u4, rank, world, n4, gid, gstride);
+        }
+        hix2_mega_barrier_sync<true, false>(ctr, gen, mega_ctas, s_step_gen);
+        return hix2_mega_sync_aborted(*s_step_gen);
+    }
+}
+
 template <bool IS_V6 = false>
 __device__ __forceinline__ void qwen4_fwht_quant_row_offset(
     uint64_t x_va,

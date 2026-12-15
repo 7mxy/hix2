@@ -1055,49 +1055,97 @@ __device__ __forceinline__ void moe_verify_layer_body(Hix2Qwen4VerifyMoeLayerArg
             }
 
             // Combine routed + shared outputs -> sub_out_va, then P2P AR + HC combine/norm.
-            const uint32_t nu2 = H >> 2;
-            const bool can_comb_u2 = (top_k <= 16u) && ((H & 3u) == 0u) &&
-                (((st->sh_out_va | st->r_out_va | st->sub_out_va) & 7ull) == 0ull);
+            const uint32_t flags_u = hix2_uniform_u32<false>(s_meta.flags);
+            const uint32_t nu4 = H >> 3;
+            const bool can_comb_u4 = (top_k <= 16u) && ((H & 7u) == 0u) &&
+                (((st->sh_out_va | st->r_out_va | st->sub_out_va) & 15ull) == 0ull);
             G_CPTR(uint16_t) routed = reinterpret_cast<G_CPTR(uint16_t)>(st->r_out_va);
             G_CPTR(uint16_t) shared = reinterpret_cast<G_CPTR(uint16_t)>(st->sh_out_va);
             G_PTR(uint16_t) sub = reinterpret_cast<G_PTR(uint16_t)>(st->sub_out_va);
-            if (can_comb_u2) {
-                const uint32_t tot_mu2 = hix2_uniform_u32<false>(m_tokens * nu2);
-                for (uint32_t gv = cta * kQwen4MegaThreads + tid; gv < tot_mu2; gv += mega_ctas * kQwen4MegaThreads) {
-                    const uint32_t t = gv / nu2;
-                    const uint32_t iu2 = gv - t * nu2;
+            G_CPTR(Hix2P2pState) p2p_ps = nullptr;
+            uint32_t p2p_seq = 0u;
+            bool fused_push = false;
+            if constexpr (IS_TP) {
+                if ((flags_u & 1u) == 0u && can_comb_u4 && st->p2p_state_va != 0ull) {
+                    G_CPTR(Hix2P2pState) ps = reinterpret_cast<G_CPTR(Hix2P2pState)>(
+                        hix2_uniform_u64<false>(st->p2p_state_va));
+                    if (ps->world > 1u) {
+                        p2p_ps = ps;
+                        p2p_seq = hix2_p2p_next_seq(ps);
+                        fused_push = true;
+                    }
+                }
+            }
+            if (can_comb_u4) {
+                const uint32_t tot_mu4 = hix2_uniform_u32<false>(m_tokens * nu4);
+                uint32_t push_world = 1u;
+                uint32_t push_rank = 0u;
+                uint64_t push_dst_off4 = 0ull;
+                if (fused_push) {
+                    push_world = p2p_ps->world;
+                    push_rank = p2p_ps->rank;
+                    const uint32_t slot = p2p_seq & 1u;
+                    const uint64_t max_u4 = p2p_ps->max_bytes >> 4;
+                    push_dst_off4 = (static_cast<uint64_t>(slot) * push_world + push_rank) * max_u4;
+                }
+                for (uint32_t gv = cta * kQwen4MegaThreads + tid; gv < tot_mu4; gv += mega_ctas * kQwen4MegaThreads) {
+                    const uint32_t t = gv / nu4;
+                    const uint32_t iu4 = gv - t * nu4;
                     const float sg = s_moe.hc.s_alpha[t];
-                    G_CPTR(uint2) sh2 = reinterpret_cast<G_CPTR(uint2)>(shared + static_cast<uint64_t>(t) * H);
-                    G_CPTR(uint2) rt2 = reinterpret_cast<G_CPTR(uint2)>(routed + static_cast<uint64_t>(t) * top_k * H);
-                    const uint2 sv = sh2[iu2];
-                    float a0, b0, a1, b1;
+                    G_CPTR(uint4) sh4 = reinterpret_cast<G_CPTR(uint4)>(shared + static_cast<uint64_t>(t) * H);
+                    G_CPTR(uint4) rt4 = reinterpret_cast<G_CPTR(uint4)>(routed + static_cast<uint64_t>(t) * top_k * H);
+                    const uint4 sv = sh4[iu4];
+                    float a0, b0, a1, b1, a2, b2, a3, b3;
                     hix2_unpack_h2_word(sv.x, a0, b0);
                     hix2_unpack_h2_word(sv.y, a1, b1);
+                    hix2_unpack_h2_word(sv.z, a2, b2);
+                    hix2_unpack_h2_word(sv.w, a3, b3);
                     float acc0 = sg * a0, acc1 = sg * b0, acc2 = sg * a1, acc3 = sg * b1;
+                    float acc4 = sg * a2, acc5 = sg * b2, acc6 = sg * a3, acc7 = sg * b3;
                     if (is_moe_ep) {
                         const uint32_t loc_cnt = static_cast<uint32_t>(s_meta.tok_ep_cnt[t]);
                         for (uint32_t j = 0u; j < loc_cnt; ++j) {
                             const uint32_t k = static_cast<uint32_t>(s_meta.tok_ep_k[t][j]);
                             const float w = s_meta.router_wts[t * top_k + k];
-                            const uint2 rv = rt2[static_cast<uint64_t>(k) * nu2 + iu2];
+                            const uint4 rv = rt4[static_cast<uint64_t>(k) * nu4 + iu4];
                             hix2_unpack_h2_word(rv.x, a0, b0);
                             hix2_unpack_h2_word(rv.y, a1, b1);
+                            hix2_unpack_h2_word(rv.z, a2, b2);
+                            hix2_unpack_h2_word(rv.w, a3, b3);
                             acc0 += w * a0; acc1 += w * b0;
                             acc2 += w * a1; acc3 += w * b1;
+                            acc4 += w * a2; acc5 += w * b2;
+                            acc6 += w * a3; acc7 += w * b3;
                         }
                     } else {
                         for (uint32_t k = 0u; k < top_k; ++k) {
                             const float w = s_meta.router_wts[t * top_k + k];
-                            const uint2 rv = rt2[static_cast<uint64_t>(k) * nu2 + iu2];
+                            const uint4 rv = rt4[static_cast<uint64_t>(k) * nu4 + iu4];
                             hix2_unpack_h2_word(rv.x, a0, b0);
                             hix2_unpack_h2_word(rv.y, a1, b1);
+                            hix2_unpack_h2_word(rv.z, a2, b2);
+                            hix2_unpack_h2_word(rv.w, a3, b3);
                             acc0 += w * a0; acc1 += w * b0;
                             acc2 += w * a1; acc3 += w * b1;
+                            acc4 += w * a2; acc5 += w * b2;
+                            acc6 += w * a3; acc7 += w * b3;
                         }
                     }
-                    reinterpret_cast<G_PTR(uint2)>(sub)[gv] = make_uint2(
+                    const uint4 out_v = make_uint4(
                         hix2_pack_h2_bits(acc0, acc1),
-                        hix2_pack_h2_bits(acc2, acc3));
+                        hix2_pack_h2_bits(acc2, acc3),
+                        hix2_pack_h2_bits(acc4, acc5),
+                        hix2_pack_h2_bits(acc6, acc7));
+                    reinterpret_cast<G_PTR(uint4)>(sub)[gv] = out_v;
+                    if (fused_push) {
+                        for (uint32_t k = 1u; k < push_world; ++k) {
+                            const uint32_t j = (push_rank + k < push_world) ? (push_rank + k) : (push_rank + k - push_world);
+                            reinterpret_cast<G_PTR(uint4)>(p2p_ps->peer_stage_va[j])[push_dst_off4 + gv] = out_v;
+                        }
+                    }
+                }
+                if (fused_push) {
+                    asm volatile("s_waitcnt_vscnt null, 0" ::: "memory");
                 }
             } else {
                 const uint32_t tot_elem = hix2_uniform_u32<false>(m_tokens * H);
@@ -1114,16 +1162,24 @@ __device__ __forceinline__ void moe_verify_layer_body(Hix2Qwen4VerifyMoeLayerArg
                 }
             }
 
-            if ((hix2_uniform_u32<false>(s_meta.flags) & 1u) == 0u) {
-                hix2_mega_barrier_sync<true, false>(b_ctr, b_gen, mega_ctas, &s_meta.step_gen);
-                if (hix2_mega_sync_aborted(s_meta.step_gen)) {
-                    return;
-                }
-                if constexpr (IS_TP) {
-                    if (mega_p2p_allreduce_sub_out_ex<true>(
-                        st->p2p_state_va, b_ctr, b_gen, mega_ctas, &s_meta.step_gen,
+            if ((flags_u & 1u) == 0u) {
+                if (fused_push) {
+                    if (mega_p2p_allreduce_sub_out_after_push_ex<true>(
+                        p2p_ps, p2p_seq, b_ctr, b_gen, mega_ctas, &s_meta.step_gen,
                         st->sub_out_va, m_tokens * H)) {
                         return;
+                    }
+                } else {
+                    hix2_mega_barrier_sync<true, false>(b_ctr, b_gen, mega_ctas, &s_meta.step_gen);
+                    if (hix2_mega_sync_aborted(s_meta.step_gen)) {
+                        return;
+                    }
+                    if constexpr (IS_TP) {
+                        if (mega_p2p_allreduce_sub_out_ex<true>(
+                            st->p2p_state_va, b_ctr, b_gen, mega_ctas, &s_meta.step_gen,
+                            st->sub_out_va, m_tokens * H)) {
+                            return;
+                        }
                     }
                 }
                 moe_verify_hc_combine_norm(st, m_tokens, hix2_uniform_u64<false>(s_meta.next_norm_va), cta, tid, mega_ctas);

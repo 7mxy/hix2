@@ -51,6 +51,15 @@ pub fn build(b: *std.Build) void {
         .target = target,
         .optimize = optimize,
     });
+    const verify_mod = b.createModule(.{
+        .root_source_file = b.path("verify.zig"),
+        .target = target,
+        .optimize = optimize,
+        .link_libc = is_macos,
+    });
+    verify_mod.addImport("hi2_v6", v6);
+    verify_mod.addImport("safetensors_portable", sfp);
+    verify_mod.addImport("safetensors_write", sfw);
     const root = b.createModule(.{
         .root_source_file = b.path("main.zig"),
         .target = target,
@@ -61,6 +70,7 @@ pub fn build(b: *std.Build) void {
     root.addImport("hi2_v6_profiles", v6_profiles);
     root.addImport("hi2_v62", quant);
     root.addImport("hi2_hessian", hess);
+    root.addImport("verify", verify_mod);
     root.addImport("safetensors_portable", sfp);
     root.addImport("safetensors_write", sfw);
     root.addImport("safetensors_shards", sf_shards);
@@ -97,6 +107,10 @@ pub fn build(b: *std.Build) void {
     const shard_tests = b.addTest(.{ .root_module = shard_test_mod });
     const run_shard_tests = b.addRunArtifact(shard_tests);
     test_step.dependOn(&run_shard_tests.step);
+
+    const verify_tests = b.addTest(.{ .root_module = verify_mod });
+    const run_verify_tests = b.addRunArtifact(verify_tests);
+    test_step.dependOn(&run_verify_tests.step);
 
     if (target.result.os.tag == .linux) {
         const kfd_options = b.addOptions();

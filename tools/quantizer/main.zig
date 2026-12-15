@@ -8,6 +8,7 @@ const shards = @import("safetensors_shards");
 const v6 = @import("hi2_v6");
 const profiles = @import("hi2_v6_profiles");
 const hq = @import("hi2_hessian");
+const verify = @import("verify");
 const build_options = @import("build_options");
 test { _ = hq; }
 
@@ -474,6 +475,12 @@ pub fn main(init: std.process.Init) !void {
             }
             std.debug.print("]\t{d} bytes\n", .{tm.data_off_end - tm.data_off_start});
         }
+        return;
+    }
+    if (std.mem.eql(u8, cmd, "verify-model")) {
+        const src_path = args.next() orelse return error.MissingPath;
+        const quant_path = args.next() orelse return error.MissingQuantPath;
+        try verify.run(alloc, init.io, src_path, quant_path);
         return;
     }
     if (std.mem.eql(u8, cmd, "quantize-tensor")) {

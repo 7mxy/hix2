@@ -25,6 +25,8 @@ pub fn a8SimAvailable() bool {
 
 fn a8SimEnabled() bool {
     return a8_sim.enabled();
+}
+
 // HI4 v0 kernel argument layouts (kernels/hip/common/hix2_kir_quant.h).
 const Hi4GemmArgs = extern struct {
     wq_va: u64,

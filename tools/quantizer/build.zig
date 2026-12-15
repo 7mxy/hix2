@@ -53,6 +53,18 @@ pub fn build(b: *std.Build) void {
         .target = target,
         .optimize = optimize,
     });
+    const arch_spec = b.createModule(.{
+        .root_source_file = b.path("../../src/gpu/arch_spec.zig"),
+        .target = target,
+        .optimize = optimize,
+    });
+    const kir_plan = b.createModule(.{
+        .root_source_file = b.path("../../src/quantizer/kir_plan.zig"),
+        .target = target,
+        .optimize = optimize,
+    });
+    kir_plan.addImport("arch_spec", arch_spec);
+    kir_plan.addImport("hi2_v6", v6);
     const verify_mod = b.createModule(.{
         .root_source_file = b.path("verify.zig"),
         .target = target,
@@ -80,6 +92,11 @@ pub fn build(b: *std.Build) void {
     if (is_macos) {
         root.addCSourceFile(.{
             .file = b.path("../../tools/kir-metal/metal_batch.m"),
+            .flags = &.{ "-fobjc-arc", "-fblocks" },
+            .language = .objective_c,
+        });
+        root.addCSourceFile(.{
+            .file = b.path("../../tools/kir-metal/metal_hessian_accum.m"),
             .flags = &.{ "-fobjc-arc", "-fblocks" },
             .language = .objective_c,
         });
@@ -147,6 +164,7 @@ pub fn build(b: *std.Build) void {
         });
         kfd_encoder_mod.addImport("kfd_backend", kfd_backend_mod);
         kfd_encoder_mod.addImport("hi2_v62", quant);
+        kfd_encoder_mod.addImport("kir_plan", kir_plan);
         root.addImport("kfd_encoder", kfd_encoder_mod);
 
         const kfd_tests = b.addTest(.{ .root_module = kfd_backend_mod });

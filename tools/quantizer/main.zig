@@ -37,6 +37,28 @@ extern fn kir_metal_encode_batch_codec(
     err_cap: usize,
 ) c_int;
 
+const KIR_HESSIAN_ACCUM_PATH_NAX: c_int = 2;
+
+extern fn kir_metal_hessian_accum_nax_status(
+    msl_path: [*:0]const u8,
+    available: *c_int,
+    detail: [*]u8,
+    detail_cap: usize,
+) c_int;
+
+extern fn kir_metal_hessian_accum_with_path(
+    msl_path: [*:0]const u8,
+    x: [*]const f32,
+    h: [*]f32,
+    m: u32,
+    k: u32,
+    flags: u32,
+    path: c_int,
+    used_path: *c_int,
+    err: [*]u8,
+    err_cap: usize,
+) c_int;
+
 const MetalBatchState = struct {
     msl_path: [:0]const u8,
 };
@@ -140,6 +162,41 @@ fn existingMetalPathZ(
     return try allocator.dupeSentinel(u8, path, 0);
 }
 
+fn resolveMetalShaderPath(
+    allocator: std.mem.Allocator,
+    io: std.Io,
+    msl_file: []const u8,
+) ![:0]u8 {
+    const cwd_prefixes = [_][]const u8{
+        "kernels/metal/quant/",
+        "../../kernels/metal/quant/",
+    };
+    for (cwd_prefixes) |prefix| {
+        const candidate = try std.fmt.allocPrint(allocator, "{s}{s}", .{ prefix, msl_file });
+        defer allocator.free(candidate);
+        if (try existingMetalPathZ(allocator, io, candidate)) |found| return found;
+    }
+    var dir_buf: [std.fs.max_path_bytes]u8 = undefined;
+    if (std.process.executableDirPath(io, &dir_buf)) |dir_len| {
+        const exe_dir = dir_buf[0..dir_len];
+        const rel_prefixes = [_][]const u8{
+            "../../../../kernels/metal/quant/",
+            "../../../kernels/metal/quant/",
+            "../../kernels/metal/quant/",
+        };
+        for (rel_prefixes) |prefix| {
+            const joined = try std.fmt.allocPrint(
+                allocator,
+                "{s}/{s}{s}",
+                .{ exe_dir, prefix, msl_file },
+            );
+            defer allocator.free(joined);
+            if (try existingMetalPathZ(allocator, io, joined)) |found| return found;
+        }
+    } else |_| {}
+    return error.MetalMslPathNotFound;
+}
+
 fn resolveMetalMslPath(allocator: std.mem.Allocator, io: std.Io, cid: u8) ![:0]u8 {
     if (comptime build_options.metal_available) {
         if (std.c.getenv("HI2_METAL_MSL")) |raw| {
@@ -151,33 +208,33 @@ fn resolveMetalMslPath(allocator: std.mem.Allocator, io: std.Io, cid: u8) ![:0]u
             11, 12, 15 => "viterbi_u24_generic.metal",
             else => "viterbi_u24_k2p5.metal",
         };
-        const cwd_prefixes = [_][]const u8{
-            "kernels/metal/quant/",
-            "../../kernels/metal/quant/",
+        return resolveMetalShaderPath(allocator, io, msl_file);
+    }
+    return error.MetalMslPathNotFound;
+}
+
+fn resolveHessianMslPath(allocator: std.mem.Allocator, io: std.Io) ![:0]u8 {
+    if (comptime build_options.metal_available) {
+        const env_names = [_][*:0]const u8{
+            "HI2_METAL_HESSIAN_MSL",
+            "HI2_HESSIAN_MSL",
+            "KIR_HESSIAN_ACCUM_MSL",
         };
-        for (cwd_prefixes) |prefix| {
-            const candidate = try std.fmt.allocPrint(allocator, "{s}{s}", .{ prefix, msl_file });
-            defer allocator.free(candidate);
-            if (try existingMetalPathZ(allocator, io, candidate)) |found| return found;
-        }
-        var dir_buf: [std.fs.max_path_bytes]u8 = undefined;
-        if (std.process.executableDirPath(io, &dir_buf)) |dir_len| {
-            const exe_dir = dir_buf[0..dir_len];
-            const rel_prefixes = [_][]const u8{
-                "../../../../kernels/metal/quant/",
-                "../../../kernels/metal/quant/",
-                "../../kernels/metal/quant/",
-            };
-            for (rel_prefixes) |prefix| {
-                const joined = try std.fmt.allocPrint(
-                    allocator,
-                    "{s}/{s}{s}",
-                    .{ exe_dir, prefix, msl_file },
-                );
-                defer allocator.free(joined);
-                if (try existingMetalPathZ(allocator, io, joined)) |found| return found;
+        for (env_names) |name| {
+            if (std.c.getenv(name)) |raw| {
+                const path = std.mem.span(raw);
+                if (path.len != 0) return allocator.dupeSentinel(u8, path, 0);
             }
-        } else |_| {}
+        }
+        if (std.c.getenv("HI2_METAL_MSL")) |raw| {
+            const path = std.mem.span(raw);
+            if (path.len != 0 and
+                std.mem.indexOf(u8, std.fs.path.basename(path), "hessian") != null)
+            {
+                return allocator.dupeSentinel(u8, path, 0);
+            }
+        }
+        return resolveMetalShaderPath(allocator, io, "hessian_accum.metal");
     }
     return error.MetalMslPathNotFound;
 }
@@ -228,6 +285,7 @@ const QuantCli = struct {
     blk_k: u32 = 0,
     hessian_set: bool = false,
     hessian: ?[]const u8 = null,
+    hessian_accumulate: bool = false,
     target_bpw_set: bool = false,
     target_bpw: f64 = 2.5,
     target_bpw_text: []const u8 = "2.5",
@@ -246,6 +304,7 @@ const QuantOptions = struct {
     blk_k: u32 = 0,
     qad: bool = true,
     hessian: ?[]const u8 = null,
+    hessian_accumulate: bool = false,
     target_bpw: f64 = 2.5,
     target_bpw_text: []const u8 = "2.5",
     codec_id: u8 = 2,
@@ -317,6 +376,15 @@ fn parseQuantCli(allocator: std.mem.Allocator, raw: []const []const u8) !QuantCl
             } else {
                 cli.hessian = v;
             }
+        } else if (std.mem.eql(u8, a, "--hessian-accumulate") or
+            std.mem.eql(u8, a, "--hessian_accumulate"))
+        {
+            cli.hessian_accumulate = true;
+        } else if (std.mem.startsWith(u8, a, "--hessian-accumulate=") or
+            std.mem.startsWith(u8, a, "--hessian_accumulate="))
+        {
+            const eq = std.mem.indexOfScalar(u8, a, '=').?;
+            cli.hessian_accumulate = try parseQadToken(a[eq + 1 ..]);
         } else if (std.mem.eql(u8, a, "--blk-k") or
             std.mem.eql(u8, a, "--blk_k") or
             std.mem.eql(u8, a, "--blk"))
@@ -417,6 +485,7 @@ fn resolveQuantOptions(cli: *const QuantCli, required: usize) !QuantOptions {
         .allow_nonproduction = cli.allow_nonproduction,
         .shard_bytes = cli.shard_bytes,
         .kfd_hsaco = cli.kfd_hsaco,
+        .hessian_accumulate = cli.hessian_accumulate,
     };
     if (optional.len > 0) {
         const spec = try parseBlkKToken(optional[0]);
@@ -441,6 +510,8 @@ fn resolveQuantOptions(cli: *const QuantCli, required: usize) !QuantOptions {
     }
     if (cli.qad_set) opts.qad = cli.qad;
     if (cli.hessian_set) opts.hessian = cli.hessian;
+    if (opts.hessian_accumulate and opts.hessian == null)
+        return error.HessianAccumulateRequiresHessianOption;
     if (cli.target_bpw_set) {
         opts.target_bpw = cli.target_bpw;
         opts.target_bpw_text = cli.target_bpw_text;
@@ -468,6 +539,149 @@ fn shardOutputDir(allocator: std.mem.Allocator, out_path: []const u8) ![]u8 {
     return allocator.dupe(u8, out_path);
 }
 
+const RawF32Bytes = []align(@alignOf(f32)) u8;
+const RawF32BytesConst = []align(@alignOf(f32)) const u8;
+
+fn readRawF32Bytes(
+    allocator: std.mem.Allocator,
+    io: std.Io,
+    path: []const u8,
+    limit: usize,
+) !RawF32Bytes {
+    return std.Io.Dir.cwd().readFileAllocOptions(
+        io,
+        path,
+        allocator,
+        .limited(limit),
+        .of(f32),
+        null,
+    );
+}
+
+fn writeRawF32File(io: std.Io, path: []const u8, values: []const f32) !void {
+    const file = if (std.fs.path.isAbsolute(path))
+        try std.Io.Dir.createFileAbsolute(io, path, .{})
+    else
+        try std.Io.Dir.cwd().createFile(io, path, .{});
+    defer file.close(io);
+    try file.writeStreamingAll(io, std.mem.sliceAsBytes(values));
+}
+
+fn hessianMetalRequested() bool {
+    if (comptime build_options.metal_available) {
+        if (std.c.getenv("HI2_METAL")) |raw| {
+            const value = std.mem.span(raw);
+            if (std.mem.eql(u8, value, "1") or
+                std.mem.eql(u8, value, "true") or
+                std.mem.eql(u8, value, "yes") or
+                std.mem.eql(u8, value, "on")) return true;
+            if (std.mem.eql(u8, value, "0") or
+                std.mem.eql(u8, value, "false") or
+                std.mem.eql(u8, value, "no") or
+                std.mem.eql(u8, value, "off")) return false;
+            if (value.len == 0) return true;
+            return false;
+        }
+        return true;
+    }
+    return false;
+}
+
+fn accumulateHessianCpu(h: []f32, x: []const f32, m: usize, k: usize) void {
+    std.debug.assert(h.len == k * k and x.len == m * k);
+    for (0..k) |i| {
+        for (i..k) |j| {
+            var acc: f64 = 0;
+            for (0..m) |s| {
+                acc += @as(f64, x[s * k + i]) * @as(f64, x[s * k + j]);
+            }
+            const value: f32 = @floatCast(acc);
+            h[i * k + j] = value;
+            h[j * k + i] = value;
+        }
+    }
+}
+
+/// Accumulate `H = X^T X` for row-major `X [m, k]`. Returns true when the
+/// Metal NAX path produced H; otherwise computes on CPU.
+fn accumulateHessian(
+    allocator: std.mem.Allocator,
+    io: std.Io,
+    x: []const f32,
+    h: []f32,
+    m: usize,
+    k: usize,
+) !bool {
+    const x_count = std.math.mul(usize, m, k) catch return error.InvalidHessianShape;
+    const h_count = std.math.mul(usize, k, k) catch return error.InvalidHessianShape;
+    if (x.len != x_count or h.len != h_count) return error.InvalidHessianShape;
+    if (m == 0 or k == 0) return error.InvalidHessianShape;
+    if (m > std.math.maxInt(u32) or k > std.math.maxInt(u32))
+        return error.InvalidHessianShape;
+    if (comptime build_options.metal_available) {
+        if (hessianMetalRequested()) {
+            if (resolveHessianMslPath(allocator, io)) |msl_path| {
+                defer allocator.free(msl_path);
+                var available: c_int = 0;
+                var status_detail: [256]u8 = undefined;
+                status_detail[0] = 0;
+                const status_rc = kir_metal_hessian_accum_nax_status(
+                    msl_path.ptr,
+                    &available,
+                    status_detail[0..].ptr,
+                    status_detail.len,
+                );
+                if (status_rc == 0 and available != 0) {
+                    var used_path: c_int = -1;
+                    var err_buf: [1024]u8 = undefined;
+                    err_buf[0] = 0;
+                    const rc = kir_metal_hessian_accum_with_path(
+                        msl_path.ptr,
+                        x.ptr,
+                        h.ptr,
+                        @intCast(m),
+                        @intCast(k),
+                        0,
+                        KIR_HESSIAN_ACCUM_PATH_NAX,
+                        &used_path,
+                        err_buf[0..].ptr,
+                        err_buf.len,
+                    );
+                    if (rc == 0 and used_path == KIR_HESSIAN_ACCUM_PATH_NAX) {
+                        return true;
+                    }
+                    if (rc != 0) {
+                        const msg = std.mem.sliceTo(&err_buf, 0);
+                        std.debug.print(
+                            "hessian-accumulate: Metal NAX failed ({d}): {s}; using CPU\n",
+                            .{ rc, if (msg.len != 0) msg else "unknown Metal error" },
+                        );
+                    }
+                }
+            } else |_| {}
+        }
+    }
+    accumulateHessianCpu(h, x, m, k);
+    return false;
+}
+
+fn computeHessianInverseFromH64(
+    allocator: std.mem.Allocator,
+    h64: []const f64,
+    cols: usize,
+) ![]f32 {
+    var fac = try hq.inverseFactor(allocator, h64, cols, 0.01);
+    defer fac.deinit(allocator);
+    const hinv = try allocator.alloc(f32, cols * cols);
+    errdefer allocator.free(hinv);
+    for (0..cols) |i| for (0..cols) |j| {
+        var sum: f64 = 0;
+        for (0..cols) |t| sum += fac.u[t * cols + i] * fac.u[t * cols + j];
+        hinv[i * cols + j] = @floatCast(sum);
+    };
+    return hinv;
+}
+
 fn computeHessianInverse(
     allocator: std.mem.Allocator,
     hessian_bytes: []const u8,
@@ -479,16 +693,40 @@ fn computeHessianInverse(
     for (0..cols * cols) |i| {
         h64[i] = @floatCast(@as(f32, @bitCast(std.mem.readInt(u32, hessian_bytes[i * 4 ..][0..4], .little))));
     }
-    var fac = try hq.inverseFactor(allocator, h64, cols, 0.01);
-    defer fac.deinit(allocator);
-    const hinv = try allocator.alloc(f32, cols * cols);
-    errdefer allocator.free(hinv);
-    for (0..cols) |i| for (0..cols) |j| {
-        var sum: f64 = 0;
-        for (0..cols) |t| sum += fac.u[t * cols + i] * fac.u[t * cols + j];
-        hinv[i * cols + j] = @floatCast(sum);
-    };
-    return hinv;
+    return computeHessianInverseFromH64(allocator, h64, cols);
+}
+
+fn computeHessianInverseFromF32(
+    allocator: std.mem.Allocator,
+    h32: []const f32,
+    cols: usize,
+) ![]f32 {
+    if (h32.len != cols * cols) return error.InvalidHessianShape;
+    const h64 = try allocator.alloc(f64, cols * cols);
+    defer allocator.free(h64);
+    for (h32, 0..) |value, i| h64[i] = @floatCast(value);
+    return computeHessianInverseFromH64(allocator, h64, cols);
+}
+
+fn computeHessianInverseFromSamples(
+    allocator: std.mem.Allocator,
+    io: std.Io,
+    sample_bytes: RawF32BytesConst,
+    cols: usize,
+) ![]f32 {
+    if (cols == 0) return error.InvalidHessianShape;
+    const row_bytes = std.math.mul(usize, cols, 4) catch return error.InvalidHessianShape;
+    if (sample_bytes.len == 0 or sample_bytes.len % row_bytes != 0)
+        return error.InvalidHessianSampleShape;
+    const m = sample_bytes.len / row_bytes;
+    if (m > std.math.maxInt(u32) or cols > std.math.maxInt(u32))
+        return error.InvalidHessianShape;
+    const h_count = std.math.mul(usize, cols, cols) catch return error.InvalidHessianShape;
+    const x: []const f32 = std.mem.bytesAsSlice(f32, sample_bytes);
+    const h = try allocator.alloc(f32, h_count);
+    defer allocator.free(h);
+    _ = try accumulateHessian(allocator, io, x, h, m, cols);
+    return computeHessianInverseFromF32(allocator, h, cols);
 }
 
 pub fn main(init: std.process.Init) !void {
@@ -540,6 +778,36 @@ pub fn main(init: std.process.Init) !void {
         const src_path = args.next() orelse return error.MissingPath;
         const quant_path = args.next() orelse return error.MissingQuantPath;
         try verify.run(alloc, init.io, src_path, quant_path);
+        return;
+    }
+    if (std.mem.eql(u8, cmd, "hessian-accumulate")) {
+        const x_path = args.next() orelse return error.MissingPath;
+        const h_path = args.next() orelse return error.MissingOutput;
+        const m_s = args.next() orelse return error.MissingHessianRows;
+        const k_s = args.next() orelse return error.MissingHessianCols;
+        if (args.next() != null) return error.TooManyArgumentsForHessianAccumulate;
+        const m = std.fmt.parseInt(usize, m_s, 10) catch return error.InvalidHessianDimensions;
+        const k = std.fmt.parseInt(usize, k_s, 10) catch return error.InvalidHessianDimensions;
+        if (m == 0 or k == 0 or m > std.math.maxInt(u32) or k > std.math.maxInt(u32))
+            return error.InvalidHessianShape;
+        const x_elems = std.math.mul(usize, m, k) catch return error.InvalidHessianShape;
+        const h_elems = std.math.mul(usize, k, k) catch return error.InvalidHessianShape;
+        const x_bytes = std.math.mul(usize, x_elems, @sizeOf(f32)) catch return error.InvalidHessianShape;
+        const read_limit = std.math.add(usize, x_bytes, 1) catch return error.InvalidHessianShape;
+        const x_raw = readRawF32Bytes(alloc, init.io, x_path, read_limit) catch |err| switch (err) {
+            error.StreamTooLong => return error.InvalidHessianInputSize,
+            else => return err,
+        };
+        defer alloc.free(x_raw);
+        if (x_raw.len != x_bytes) return error.InvalidHessianInputSize;
+        const x: []const f32 = std.mem.bytesAsSlice(f32, x_raw);
+        const h = try alloc.alloc(f32, h_elems);
+        defer alloc.free(h);
+        const used_metal = try accumulateHessian(alloc, init.io, x, h, m, k);
+        try writeRawF32File(init.io, h_path, h);
+        std.debug.print("hessian-accumulate: {d}x{d} -> {s} ({d}x{d}, {s})\n", .{
+            m, k, h_path, k, k, if (used_metal) "metal-nax" else "cpu",
+        });
         return;
     }
     if (std.mem.eql(u8, cmd, "quantize-tensor")) {
@@ -599,9 +867,15 @@ pub fn main(init: std.process.Init) !void {
             else => return error.UnsupportedDType,
         }
         var enc = if (hess_path) |hp| blk: {
-            const hb = try std.Io.Dir.cwd().readFileAlloc(init.io, hp, alloc, .limited(1 << 34));
-            defer alloc.free(hb);
-            const hinv = try computeHessianInverse(alloc, hb, cols);
+            const hinv = if (opts.hessian_accumulate) blk_inv: {
+                const xb = try readRawF32Bytes(alloc, init.io, hp, 1 << 34);
+                defer alloc.free(xb);
+                break :blk_inv try computeHessianInverseFromSamples(alloc, init.io, xb, cols);
+            } else blk_inv: {
+                const hb = try std.Io.Dir.cwd().readFileAlloc(init.io, hp, alloc, .limited(1 << 34));
+                defer alloc.free(hb);
+                break :blk_inv try computeHessianInverse(alloc, hb, cols);
+            };
             defer alloc.free(hinv);
             break :blk try q.encodeMatrixGptqWith(alloc, cid, rows, cols, data, hinv, batch);
         } else try q.encodeMatrixBlkWith(alloc, cid, rows, cols, data, blk_k, batch);
@@ -662,14 +936,15 @@ pub fn main(init: std.process.Init) !void {
             std.debug.print("production policy error: --hessian/positional HESS GPTQ requires blk_k=0 (got {d}); use --target-bpw <=2.5 or --blk-k 0\n", .{blk_k});
             return error.ProductionHessianOptionConflictsWithBlkKOption;
         }
-        const hess_bytes: ?[]u8 = if (hess_path) |hp|
-            try std.Io.Dir.cwd().readFileAlloc(init.io, hp, alloc, .limited(1 << 34))
+        const hess_bytes: ?RawF32Bytes = if (hess_path) |hp|
+            try readRawF32Bytes(alloc, init.io, hp, 1 << 34)
         else
             null;
         defer {
             if (hess_bytes) |hb| alloc.free(hb);
         }
         var hess_hinv: ?[]f32 = null;
+        var hess_hinv_cols: usize = 0;
         defer {
             if (hess_hinv) |h| alloc.free(h);
         }
@@ -725,8 +1000,26 @@ pub fn main(init: std.process.Init) !void {
                 else => unreachable,
             }
             var enc = if (hess_bytes) |hb| blk: {
+                if (opts.hessian_accumulate) {
+                    if (hess_hinv == null or hess_hinv_cols != cols) {
+                        if (hess_hinv) |old| {
+                            alloc.free(old);
+                            hess_hinv = null;
+                        }
+                        hess_hinv = try computeHessianInverseFromSamples(alloc, init.io, hb, cols);
+                        hess_hinv_cols = cols;
+                    }
+                    break :blk try q.encodeMatrixGptqWith(alloc, cid, rows, cols, data, hess_hinv.?, batch);
+                }
                 if (hb.len != cols * cols * 4) return error.InvalidModelHessianShapeForHessianOption;
-                if (hess_hinv == null) hess_hinv = try computeHessianInverse(alloc, hb, cols);
+                if (hess_hinv == null or hess_hinv_cols != cols) {
+                    if (hess_hinv) |old| {
+                        alloc.free(old);
+                        hess_hinv = null;
+                    }
+                    hess_hinv = try computeHessianInverse(alloc, hb, cols);
+                    hess_hinv_cols = cols;
+                }
                 break :blk try q.encodeMatrixGptqWith(alloc, cid, rows, cols, data, hess_hinv.?, batch);
             } else try q.encodeMatrixBlkWith(alloc, cid, rows, cols, data, blk_k, batch);
             errdefer enc.deinit(alloc);
@@ -877,6 +1170,88 @@ pub fn main(init: std.process.Init) !void {
         return;
     }
     std.debug.print("usage: hi2-zig selftest\n", .{});
+}
+
+test "parseQuantCli accepts hessian-accumulate option" {
+    const allocator = std.testing.allocator;
+    var cli = try parseQuantCli(allocator, &.{
+        "src.safetensors",
+        "tensor",
+        "out.safetensors",
+        "--hessian",
+        "samples.f32",
+        "--hessian-accumulate",
+    });
+    defer cli.deinit(allocator);
+    const opts = try resolveQuantOptions(&cli, 3);
+    try std.testing.expect(opts.hessian_accumulate);
+    try std.testing.expectEqualStrings("samples.f32", opts.hessian.?);
+
+    var no_hessian = try parseQuantCli(allocator, &.{
+        "src.safetensors",
+        "tensor",
+        "out.safetensors",
+        "--hessian-accumulate",
+    });
+    defer no_hessian.deinit(allocator);
+    try std.testing.expectError(
+        error.HessianAccumulateRequiresHessianOption,
+        resolveQuantOptions(&no_hessian, 3),
+    );
+}
+
+test "hessian-accumulate CPU and Metal parity" {
+    const allocator = std.testing.allocator;
+    const shapes = [_]struct { m: usize, k: usize }{
+        .{ .m = 16, .k = 16 },
+        .{ .m = 33, .k = 65 },
+        .{ .m = 65, .k = 33 },
+        .{ .m = 2145, .k = 20 },
+    };
+    for (shapes) |shape| {
+        const x = try allocator.alloc(f32, shape.m * shape.k);
+        defer allocator.free(x);
+        for (x, 0..) |*value, i| {
+            const raw: i32 = @as(i32, @intCast((i * 13 + 3) % 17)) - 8;
+            value.* = @as(f32, @floatFromInt(raw)) * 0.0625;
+        }
+        const expected = try allocator.alloc(f32, shape.k * shape.k);
+        defer allocator.free(expected);
+        accumulateHessianCpu(expected, x, shape.m, shape.k);
+        const got = try allocator.alloc(f32, shape.k * shape.k);
+        defer allocator.free(got);
+        const used_metal = try accumulateHessian(allocator, std.testing.io, x, got, shape.m, shape.k);
+        var max_err: f32 = 0;
+        for (expected, got) |lhs, rhs| {
+            const diff = @abs(lhs - rhs);
+            if (diff > max_err) max_err = diff;
+        }
+        if (used_metal) {
+            try std.testing.expect(max_err <= 1e-4);
+        } else {
+            try std.testing.expectEqual(@as(f32, 0), max_err);
+        }
+    }
+}
+
+test "accumulated Hessian keeps GPTQ inverse-Hessian semantics" {
+    const allocator = std.testing.allocator;
+    const m: usize = 12;
+    const k: usize = 8;
+    var x: [m * k]f32 = undefined;
+    for (&x, 0..) |*value, i| {
+        const raw: i32 = @as(i32, @intCast((i * 7 + 1) % 11)) - 5;
+        value.* = @as(f32, @floatFromInt(raw)) * 0.125;
+    }
+    var h: [k * k]f32 = undefined;
+    accumulateHessianCpu(&h, &x, m, k);
+    const from_f32 = try computeHessianInverseFromF32(allocator, &h, k);
+    defer allocator.free(from_f32);
+    const from_bytes = try computeHessianInverse(allocator, std.mem.sliceAsBytes(&h), k);
+    defer allocator.free(from_bytes);
+    for (from_f32, from_bytes) |lhs, rhs| {
+        try std.testing.expectApproxEqAbs(lhs, rhs, 1e-7);
+    }
 }
 
 test "parseQuantCli accepts shard-bytes options" {

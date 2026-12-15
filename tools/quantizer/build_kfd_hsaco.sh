@@ -12,12 +12,16 @@
 # Outputs:
 #   <OUT_DIR>/fwht128.hsaco
 #   <OUT_DIR>/viterbi_u24_k2p5.hsaco
+#   <OUT_DIR>/viterbi_u24_k3.hsaco
+#   <OUT_DIR>/viterbi_u24_f1.hsaco
+#   <OUT_DIR>/viterbi_u24_generic.hsaco
 #
-# No ROCm runtime, HIP runtime libraries, or Python are required. The two
-# quantizer kernels include no HIP headers; a minimal device prelude supplies
-# the HIP builtins, and clang runs with -nogpuinc -nogpulib. Tool paths can be
-# overridden with CLANG, LLVM_MC, LD_LLD, or LLVM_BIN; otherwise the script
-# looks in ROCm's llvm/bin, Homebrew LLVM, and PATH.
+# No ROCm runtime, HIP runtime libraries, or Python are required. The
+# quantizer kernels include no HIP runtime headers; a minimal device prelude
+# supplies the HIP builtins, and clang runs with -nogpuinc -nogpulib. The
+# Viterbi kernels include the shared HIX2-KIR header hix2_viterbi_u24.h. Tool
+# paths can be overridden with CLANG, LLVM_MC, LD_LLD, or LLVM_BIN; otherwise
+# the script looks in ROCm's llvm/bin, Homebrew LLVM, and PATH.
 #
 # Usage:
 #   tools/quantizer/build_kfd_hsaco.sh [OUT_DIR]
@@ -77,9 +81,10 @@ cleanup() {
 }
 trap cleanup EXIT
 
-# kernels/hip/quant/fwht128.hip and viterbi_u24_k2p5.hip use only HIP device
-# syntax and clang builtins (no HIP headers). Supply the minimal builtins so the
-# offline compile needs only clang/llvm-mc/ld.lld.
+# kernels/hip/quant/*.hip use only HIP device syntax, clang builtins, and the
+# HIX2-KIR headers (hix2_abi.h / hix2_arch_spec.h / hix2_viterbi_u24.h) with no
+# HIP runtime headers. Supply the minimal builtins so the offline compile needs
+# only clang/llvm-mc/ld.lld.
 cat > "${TMP_DIR}/hip_prelude.hpp" <<'EOF'
 #pragma once
 #define __global__ __attribute__((global))
@@ -87,7 +92,7 @@ cat > "${TMP_DIR}/hip_prelude.hpp" <<'EOF'
 #define __host__ __attribute__((host))
 #define __shared__ __attribute__((shared))
 #define __forceinline__ __attribute__((always_inline)) inline
-#define __launch_bounds__(x) __attribute__((amdgpu_flat_work_group_size(1, x)))
+#define __launch_bounds__(x, ...) __attribute__((amdgpu_flat_work_group_size(1, x)))
 struct __hip_dim3 {
     unsigned int x, y, z;
 };
@@ -147,5 +152,8 @@ compile_kernel() {
 
 compile_kernel fwht128
 compile_kernel viterbi_u24_k2p5
+compile_kernel viterbi_u24_k3
+compile_kernel viterbi_u24_f1
+compile_kernel viterbi_u24_generic
 
 printf 'quantizer HSACO dir: %s\n' "${OUT_DIR}"

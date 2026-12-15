@@ -6009,6 +6009,8 @@ fn quantWriteSafetensors(
     try af.replace(io);
 }
 
+const QUANT_QAD_OBJECTIVE: []const u8 = "weight_mse";
+
 const QuantTensorStats = struct {
     rows: usize = 0,
     cols: usize = 0,
@@ -6016,7 +6018,179 @@ const QuantTensorStats = struct {
     bytes: u64 = 0,
     sumsq: f64 = 0.0,
     sumerr: f64 = 0.0,
+    qad_ran: bool = false,
+    qad_reason: ?[]const u8 = null,
+    qad_objective: ?[]const u8 = null,
+    qad_before_sumerr: f64 = 0.0,
+    qad_sqnr_before_db: ?f64 = null,
+    qad_sqnr_after_db: ?f64 = null,
+    qad_sqnr_delta_db: ?f64 = null,
 };
+
+const QuantQadRefineOutcome = struct {
+    ran: bool = false,
+    reason: ?[]const u8 = null,
+    before_sumerr: f64 = 0.0,
+    after_sumerr: f64 = 0.0,
+    sqnr_before_db: ?f64 = null,
+    sqnr_after_db: ?f64 = null,
+    sqnr_delta_db: ?f64 = null,
+};
+
+fn quantSqnrDeltaDb(sumsq: f64, before_err: f64, after_err: f64) ?f64 {
+    const before = quantSqnrDb(sumsq, before_err);
+    const after = quantSqnrDb(sumsq, after_err);
+    if (before != null and after != null) return after.? - before.?;
+    if (after_err <= before_err) return 0.0;
+    return null;
+}
+
+fn quantQadUnsupportedReason(
+    codec: codecs_extra.Codec,
+    cols: usize,
+    blk_k: usize,
+    has_blk_scales: bool,
+) ?[]const u8 {
+    if (codec.n_words == 0 or codec.n_words > codecs_extra.MAX_WORDS) return "unsupported_codec";
+    if (has_blk_scales and (blk_k == 0 or cols % blk_k != 0)) return "unsupported_block_scale_layout";
+    return null;
+}
+
+/// Weight-level QAD polish for an encoded v6.2 tensor: closed-form least-squares
+/// scale refit against the rotated original using the decoded tile codes.
+/// Mirrors `qad_v6.refineRowScalesClosedForm` / `hi2_v62.qadRefineRowScales`
+/// row-scale math, generalized to include the encoded block scales when
+/// present. Codes are frozen, so the bitstream layout and BPW are unchanged.
+fn quantQadRefineTensor(
+    allocator: std.mem.Allocator,
+    data: []const f32,
+    rows: usize,
+    cols: usize,
+    codes: []const u32,
+    tile_off: []const u32,
+    tile_ids: []const u8,
+    row_scale: []f32,
+    blk_scales: ?[]f16,
+    blk_k: usize,
+    sumsq: f64,
+    before_sumerr: f64,
+) !QuantQadRefineOutcome {
+    const n_blk: usize = if (blk_scales != null) cols / blk_k else 0;
+    const q = try allocator.alloc(i8, rows * cols);
+    defer allocator.free(q);
+    try codecs_extra.decodeTiles(
+        codecs_extra.Words.init(codes),
+        tile_off,
+        tile_ids,
+        @intCast(rows),
+        @intCast(cols),
+        .{ .strict = true },
+        q,
+    );
+
+    const old_scales = try allocator.dupe(f32, row_scale);
+    defer allocator.free(old_scales);
+    const old_blk: ?[]f16 = if (blk_scales) |bs| try allocator.dupe(f16, bs) else null;
+    defer if (old_blk) |bs| allocator.free(bs);
+    const row_buf = try allocator.alloc(f32, cols);
+    defer allocator.free(row_buf);
+
+    const max_f32: f64 = 3.4028234663852886e38;
+    const max_f16: f64 = 65504.0;
+    var total_after: f64 = 0.0;
+    for (0..rows) |r| {
+        @memcpy(row_buf, data[r * cols ..][0..cols]);
+        try quantRotateRow(row_buf);
+        const qrow = q[r * cols ..][0..cols];
+        const old_scale = old_scales[r];
+        var old_err: f64 = 0.0;
+        var num: f64 = 0.0;
+        var den: f64 = 0.0;
+        for (0..cols) |c| {
+            const x: f64 = @floatCast(row_buf[c]);
+            const qv: f64 = @floatFromInt(qrow[c]);
+            const rel_f32: f32 = if (blk_scales) |bs| @floatCast(bs[r * n_blk + c / blk_k]) else 1.0;
+            const old_eff: f64 = @floatCast(old_scale * rel_f32);
+            const d = qv * old_eff - x;
+            old_err += d * d;
+            const qrel = qv * @as(f64, @floatCast(rel_f32));
+            num += x * qrel;
+            den += qrel * qrel;
+        }
+        var new_scale = old_scale;
+        if (den > 0.0) {
+            const cand = num / den;
+            if (std.math.isFinite(cand) and cand > 0.0 and cand <= max_f32) {
+                const cand_f32: f32 = @floatCast(cand);
+                if (std.math.isFinite(cand_f32) and cand_f32 > 0.0) new_scale = cand_f32;
+            }
+        }
+        row_scale[r] = new_scale;
+
+        if (blk_scales) |bs| {
+            if (new_scale > 0.0) {
+                for (0..n_blk) |b| {
+                    const lo = b * blk_k;
+                    const hi = lo + blk_k;
+                    var bnum: f64 = 0.0;
+                    var bden: f64 = 0.0;
+                    for (lo..hi) |c| {
+                        const x: f64 = @floatCast(row_buf[c]);
+                        const qv: f64 = @floatFromInt(qrow[c]);
+                        bnum += x * qv;
+                        bden += qv * qv;
+                    }
+                    if (bden > 0.0) {
+                        const rel = bnum / (@as(f64, @floatCast(new_scale)) * bden);
+                        if (std.math.isFinite(rel) and rel > 0.0 and rel <= max_f16) {
+                            const rel_f32: f32 = @floatCast(rel);
+                            const h: f16 = @floatCast(rel_f32);
+                            const hf: f32 = @floatCast(h);
+                            if (std.math.isFinite(hf) and hf > 0.0) bs[r * n_blk + b] = h;
+                        }
+                    }
+                }
+            }
+        }
+
+        var new_err: f64 = 0.0;
+        for (0..cols) |c| {
+            const x: f64 = @floatCast(row_buf[c]);
+            const qv: f64 = @floatFromInt(qrow[c]);
+            const rel_f32: f32 = if (blk_scales) |bs| @floatCast(bs[r * n_blk + c / blk_k]) else 1.0;
+            const eff: f64 = @floatCast(row_scale[r] * rel_f32);
+            const d = qv * eff - x;
+            new_err += d * d;
+        }
+        if (new_err <= old_err) {
+            total_after += new_err;
+        } else {
+            row_scale[r] = old_scale;
+            if (blk_scales) |bs| {
+                const old_row = old_blk.?[r * n_blk ..][0..n_blk];
+                @memcpy(bs[r * n_blk ..][0..n_blk], old_row);
+            }
+            total_after += old_err;
+        }
+    }
+
+    var outcome = QuantQadRefineOutcome{
+        .ran = true,
+        .before_sumerr = before_sumerr,
+        .after_sumerr = total_after,
+        .sqnr_before_db = quantSqnrDb(sumsq, before_sumerr),
+        .sqnr_after_db = quantSqnrDb(sumsq, total_after),
+        .sqnr_delta_db = quantSqnrDeltaDb(sumsq, before_sumerr, total_after),
+    };
+    if (total_after > before_sumerr) {
+        @memcpy(row_scale, old_scales);
+        if (blk_scales) |bs| @memcpy(bs, old_blk.?);
+        outcome.after_sumerr = before_sumerr;
+        outcome.sqnr_after_db = outcome.sqnr_before_db;
+        outcome.sqnr_delta_db = 0.0;
+    }
+    return outcome;
+}
 
 fn quantEncodeTensor(
     allocator: std.mem.Allocator,
@@ -6026,6 +6200,7 @@ fn quantEncodeTensor(
     name: []const u8,
     codec: codecs_extra.Codec,
     blk_k: usize,
+    qad: bool,
 ) !QuantTensorStats {
     const meta = sf.entries.get(name) orelse return error.TensorNotFound;
     if (meta.shape.len != 2) return error.InvalidMatrixShape;
@@ -6147,6 +6322,39 @@ fn quantEncodeTensor(
                         stats.sumerr += d * d;
                     }
                 }
+            }
+        }
+    }
+
+    if (qad) {
+        if (quantQadUnsupportedReason(codec, cols, blk_k, blk_scales != null)) |reason| {
+            stats.qad_reason = reason;
+        } else {
+            const before_sumerr = stats.sumerr;
+            const outcome = try quantQadRefineTensor(
+                allocator,
+                data,
+                rows,
+                cols,
+                out_words,
+                tile_off,
+                tile_ids,
+                scales,
+                blk_scales,
+                blk_k,
+                stats.sumsq,
+                before_sumerr,
+            );
+            if (outcome.ran) {
+                stats.qad_ran = true;
+                stats.qad_objective = QUANT_QAD_OBJECTIVE;
+                stats.qad_before_sumerr = before_sumerr;
+                stats.qad_sqnr_before_db = outcome.sqnr_before_db;
+                stats.qad_sqnr_after_db = outcome.sqnr_after_db;
+                stats.qad_sqnr_delta_db = outcome.sqnr_delta_db;
+                stats.sumerr = outcome.after_sumerr;
+            } else {
+                stats.qad_reason = outcome.reason orelse "unsupported_tensor";
             }
         }
     }
@@ -6289,6 +6497,11 @@ fn quantizeRunBackendExecute(
     var total_sumerr: f64 = 0.0;
     var quantized_layers: usize = 0;
     var copied_tensors: usize = 0;
+    var qad_ran_layers: usize = 0;
+    var qad_total_sumsq: f64 = 0.0;
+    var qad_total_before_sumerr: f64 = 0.0;
+    var qad_total_after_sumerr: f64 = 0.0;
+    var qad_unsupported_reason: ?[]const u8 = null;
 
     for (names) |name| {
         const shard = cp.weight_map.get(name) orelse continue;
@@ -6331,12 +6544,22 @@ fn quantizeRunBackendExecute(
             copied_tensors += 1;
             continue;
         }
-        const stats = try quantEncodeTensor(allocator, oa, &out_fields, sf, name, codec, blk_k);
+        const stats = try quantEncodeTensor(allocator, oa, &out_fields, sf, name, codec, blk_k, cfg.qad);
         quantized_layers += 1;
         total_weights += stats.weights;
         total_quant_bytes += stats.bytes;
         total_sumsq += stats.sumsq;
         total_sumerr += stats.sumerr;
+        if (cfg.qad) {
+            if (stats.qad_ran) {
+                qad_ran_layers += 1;
+                qad_total_sumsq += stats.sumsq;
+                qad_total_before_sumerr += stats.qad_before_sumerr;
+                qad_total_after_sumerr += stats.sumerr;
+            } else if (qad_unsupported_reason == null) {
+                qad_unsupported_reason = stats.qad_reason orelse "unsupported_tensor";
+            }
+        }
         if (progress) |p| {
             const msg = try std.fmt.allocPrint(
                 allocator,
@@ -6361,6 +6584,19 @@ fn quantizeRunBackendExecute(
         } else {
             try jsonObjectPut(allocator, &item, "sqnr_db", .null);
         }
+        if (cfg.qad) {
+            try jsonObjectPut(allocator, &item, "qad", .{ .boolean = stats.qad_ran });
+            if (stats.qad_ran) {
+                try jsonObjectPutString(allocator, &item, "qad_objective", stats.qad_objective orelse QUANT_QAD_OBJECTIVE);
+                if (stats.qad_sqnr_delta_db) |d| {
+                    try jsonObjectPut(allocator, &item, "qad_sqnr_delta_db", .{ .float = d });
+                } else {
+                    try jsonObjectPut(allocator, &item, "qad_sqnr_delta_db", .null);
+                }
+            } else {
+                try jsonObjectPutString(allocator, &item, "qad_reason", stats.qad_reason orelse "unsupported_tensor");
+            }
+        }
         try tensor_reports.append(allocator, .{ .object = item });
         item = JsonObject.empty;
     }
@@ -6369,6 +6605,7 @@ fn quantizeRunBackendExecute(
         @as(f64, @floatFromInt(total_quant_bytes)) * 8.0 / @as(f64, @floatFromInt(total_weights))
     else
         0.0;
+    const qad_did_run = cfg.qad and qad_ran_layers > 0;
 
     const dst = cfg.dst;
     const st_path = try pathJoin(allocator, dst, "model.safetensors");
@@ -6403,7 +6640,7 @@ fn quantizeRunBackendExecute(
     try jsonObjectPut(allocator, &qcfg, "requires", .{ .array = req_arr });
     try jsonObjectPut(allocator, &qcfg, "target_bpw", .{ .float = cfg.target_bpw });
     try jsonObjectPutString(allocator, &qcfg, "rounding", "nearest");
-    try jsonObjectPut(allocator, &qcfg, "qad", .{ .boolean = false });
+    try jsonObjectPut(allocator, &qcfg, "qad", .{ .boolean = qad_did_run });
     if (blk_k > 0) try jsonObjectPut(allocator, &qcfg, "blk_k", .{ .integer = @intCast(blk_k) });
     try jsonObjectPut(allocator, &out_cfg.object, "quantization_config", .{ .object = qcfg });
     qcfg = JsonObject.empty;
@@ -6431,7 +6668,27 @@ fn quantizeRunBackendExecute(
     } else {
         try jsonObjectPut(allocator, &report, "sqnr_db", .null);
     }
-    try jsonObjectPut(allocator, &report, "qad", .{ .boolean = false });
+    try jsonObjectPut(allocator, &report, "qad", .{ .boolean = qad_did_run });
+    if (qad_did_run) {
+        try jsonObjectPutString(allocator, &report, "qad_objective", QUANT_QAD_OBJECTIVE);
+        if (quantSqnrDb(qad_total_sumsq, qad_total_before_sumerr)) |q| {
+            try jsonObjectPut(allocator, &report, "qad_sqnr_before_db", .{ .float = q });
+        } else {
+            try jsonObjectPut(allocator, &report, "qad_sqnr_before_db", .null);
+        }
+        if (quantSqnrDb(qad_total_sumsq, qad_total_after_sumerr)) |q| {
+            try jsonObjectPut(allocator, &report, "qad_sqnr_after_db", .{ .float = q });
+        } else {
+            try jsonObjectPut(allocator, &report, "qad_sqnr_after_db", .null);
+        }
+        if (quantSqnrDeltaDb(qad_total_sumsq, qad_total_before_sumerr, qad_total_after_sumerr)) |d| {
+            try jsonObjectPut(allocator, &report, "qad_sqnr_delta_db", .{ .float = d });
+        } else {
+            try jsonObjectPut(allocator, &report, "qad_sqnr_delta_db", .null);
+        }
+    } else if (cfg.qad) {
+        try jsonObjectPutString(allocator, &report, "qad_reason", qad_unsupported_reason orelse "unsupported_tensor");
+    }
     const tensor_arr = try tensor_reports.toOwnedSlice(allocator);
     try jsonObjectPut(allocator, &report, "tensors", .{ .array = tensor_arr });
     const report_path = try pathJoin(allocator, dst, "hi2v6_report.json");
@@ -9906,4 +10163,382 @@ test "job progress bounds oversized event payloads" {
         }
     }
     try std.testing.expect(found);
+}
+
+fn testQuantOutField(fields: []const QuantOutTensor, suffix: []const u8) ?QuantOutTensor {
+    for (fields) |field| {
+        if (std.mem.endsWith(u8, field.name, suffix)) return field;
+    }
+    return null;
+}
+
+fn testQuantAligned(comptime T: type, bytes: []const u8) []const T {
+    const aligned: []align(@alignOf(T)) const u8 = @alignCast(bytes);
+    return std.mem.bytesAsSlice(T, aligned);
+}
+
+fn testQuantToyValues(allocator: std.mem.Allocator, rows: usize, cols: usize) ![]f64 {
+    const vals = try allocator.alloc(f64, rows * cols);
+    for (0..rows) |r| {
+        for (0..cols) |c| {
+            const i = r * cols + c;
+            const base = (@as(f64, @floatFromInt((i * 37) % 113)) - 56.0) / 23.0;
+            const wave = @sin(@as(f64, @floatFromInt(i)) * 0.071 + @as(f64, @floatFromInt(r)) * 0.3) * 0.55;
+            vals[i] = base + wave;
+        }
+    }
+    return vals;
+}
+
+fn testQuantUnrotateRow(row: []f32) void {
+    var base: usize = 0;
+    while (base < row.len) : (base += 128) {
+        var tmp: [128]f64 = undefined;
+        for (0..128) |i| tmp[i] = @floatCast(row[base + i]);
+        quantFwht128Inplace(&tmp);
+        for (0..128) |i| {
+            const sign: f64 = @floatCast(quantColSign(QUANT_COL_SEED, @intCast(base + i)));
+            row[base + i] = @floatCast(tmp[i] * sign);
+        }
+    }
+}
+
+fn testWriteQuantToyModel(
+    allocator: std.mem.Allocator,
+    io: std.Io,
+    dir: []const u8,
+    vals: []const f64,
+    rows: usize,
+    cols: usize,
+) !void {
+    try testEnsureDir(io, allocator, dir);
+    const cfg_path = try pathJoin(allocator, dir, "config.json");
+    defer allocator.free(cfg_path);
+    try testWriteFile(
+        io,
+        cfg_path,
+        "{\"model_type\":\"qwen3\",\"architectures\":[\"Qwen3ForCausalLM\"],\"num_hidden_layers\":1,\"hidden_size\":128}",
+    );
+    const bytes = try testBuildSafetensors(allocator, &.{
+        .{
+            .name = "model.layers.0.self_attn.q_proj.weight",
+            .dtype = .f32,
+            .shape = &.{ rows, cols },
+            .values = vals,
+        },
+    });
+    defer allocator.free(bytes);
+    const st_path = try pathJoin(allocator, dir, "model.safetensors");
+    defer allocator.free(st_path);
+    try testWriteFile(io, st_path, bytes);
+}
+
+test "quant v6.2 weight QAD refines encoded scales without changing bitstream" {
+    const alloc = std.testing.allocator;
+    const io = std.testing.io;
+    const rows: usize = 16;
+    const cols: usize = 256;
+    const blk_k: usize = 128;
+    const codec = quantSelectCodec(3.5);
+    const vals = try testQuantToyValues(alloc, rows, cols);
+    defer alloc.free(vals);
+    const bytes = try testBuildSafetensors(alloc, &.{
+        .{
+            .name = "model.layers.0.self_attn.q_proj.weight",
+            .dtype = .f32,
+            .shape = &.{ rows, cols },
+            .values = vals,
+        },
+    });
+    defer alloc.free(bytes);
+    var sf = try SafetensorsFile.openBytes(alloc, io, bytes);
+    defer sf.deinit();
+
+    var arena_off = std.heap.ArenaAllocator.init(alloc);
+    defer arena_off.deinit();
+    var fields_off = std.ArrayList(QuantOutTensor).empty;
+    defer fields_off.deinit(arena_off.allocator());
+    const stats_off = try quantEncodeTensor(
+        alloc,
+        arena_off.allocator(),
+        &fields_off,
+        &sf,
+        "model.layers.0.self_attn.q_proj.weight",
+        codec,
+        blk_k,
+        false,
+    );
+    try std.testing.expect(!stats_off.qad_ran);
+    try std.testing.expect(stats_off.qad_sqnr_delta_db == null);
+
+    var arena_on = std.heap.ArenaAllocator.init(alloc);
+    defer arena_on.deinit();
+    var fields_on = std.ArrayList(QuantOutTensor).empty;
+    defer fields_on.deinit(arena_on.allocator());
+    const stats_on = try quantEncodeTensor(
+        alloc,
+        arena_on.allocator(),
+        &fields_on,
+        &sf,
+        "model.layers.0.self_attn.q_proj.weight",
+        codec,
+        blk_k,
+        true,
+    );
+    try std.testing.expect(stats_on.qad_ran);
+    try std.testing.expectEqualStrings("weight_mse", stats_on.qad_objective.?);
+    try std.testing.expect(stats_on.qad_sqnr_delta_db != null);
+    try std.testing.expect(stats_on.qad_sqnr_delta_db.? >= 0.0);
+    try std.testing.expect(stats_on.qad_sqnr_after_db.? >= stats_on.qad_sqnr_before_db.? - 1e-9);
+    try std.testing.expectEqual(stats_off.bytes, stats_on.bytes);
+
+    const off_codes_f = testQuantOutField(fields_off.items, ".hi2v6_codes").?;
+    const off_off_f = testQuantOutField(fields_off.items, ".hi2v6_tile_off").?;
+    const off_ids_f = testQuantOutField(fields_off.items, ".hi2v6_tile_code_id").?;
+    const off_scale_f = testQuantOutField(fields_off.items, ".hi2v6_row_scale").?;
+    const off_blk_f = testQuantOutField(fields_off.items, ".hi2v6_blk_scale").?;
+    const on_codes_f = testQuantOutField(fields_on.items, ".hi2v6_codes").?;
+    const on_off_f = testQuantOutField(fields_on.items, ".hi2v6_tile_off").?;
+    const on_ids_f = testQuantOutField(fields_on.items, ".hi2v6_tile_code_id").?;
+    const on_scale_f = testQuantOutField(fields_on.items, ".hi2v6_row_scale").?;
+    const on_blk_f = testQuantOutField(fields_on.items, ".hi2v6_blk_scale").?;
+
+    // QAD only refines scales: codes/tile layout remain bit-identical.
+    try std.testing.expectEqualSlices(u8, off_codes_f.data, on_codes_f.data);
+    try std.testing.expectEqualSlices(u8, off_off_f.data, on_off_f.data);
+    try std.testing.expectEqualSlices(u8, off_ids_f.data, on_ids_f.data);
+
+    const codes_on = testQuantAligned(u32, on_codes_f.data);
+    const off_on = testQuantAligned(u32, on_off_f.data);
+    const ids_on = testQuantAligned(u8, on_ids_f.data);
+    const scales_off = testQuantAligned(f32, off_scale_f.data);
+    const scales_on = testQuantAligned(f32, on_scale_f.data);
+    const blk_off = testQuantAligned(f16, off_blk_f.data);
+    const blk_on = testQuantAligned(f16, on_blk_f.data);
+    try std.testing.expectEqual(rows, scales_on.len);
+    try std.testing.expectEqual(rows * (cols / blk_k), blk_on.len);
+
+    // Disabled QAD must match the legacy RMS/sigma and block-ratio scales bit for bit.
+    const row_buf = try alloc.alloc(f32, cols);
+    defer alloc.free(row_buf);
+    const n_blk = cols / blk_k;
+    var saw_scale_diff = false;
+    for (0..rows) |r| {
+        for (0..cols) |c| row_buf[c] = @floatCast(vals[r * cols + c]);
+        try quantRotateRow(row_buf);
+        const rms = quantRowRms(row_buf);
+        const sigma: f32 = codec.sigma_c;
+        const expected_scale: f32 = if (rms > 0.0 and sigma > 0.0) rms / sigma else 1.0;
+        try std.testing.expectEqual(expected_scale, scales_off[r]);
+        try std.testing.expect(std.math.isFinite(scales_on[r]) and scales_on[r] > 0.0);
+        if (scales_on[r] != scales_off[r]) saw_scale_diff = true;
+        for (0..n_blk) |b| {
+            const lo = b * blk_k;
+            const hi = lo + blk_k;
+            const brms = quantRowRms(row_buf[lo..hi]);
+            const rel: f32 = if (rms == 0.0 or brms == 0.0) 1.0 else brms / rms;
+            const expected_rel: f16 = @floatCast(rel);
+            try std.testing.expectEqual(expected_rel, blk_off[r * n_blk + b]);
+            const refined_rel: f32 = @floatCast(blk_on[r * n_blk + b]);
+            try std.testing.expect(std.math.isFinite(refined_rel) and refined_rel > 0.0);
+        }
+    }
+    try std.testing.expect(saw_scale_diff);
+
+    // Decode the refined bitstream and verify finite original-domain round-trip.
+    const q = try alloc.alloc(i8, rows * cols);
+    defer alloc.free(q);
+    try codecs_extra.decodeTiles(
+        codecs_extra.Words.init(codes_on),
+        off_on,
+        ids_on,
+        @intCast(rows),
+        @intCast(cols),
+        .{ .strict = true },
+        q,
+    );
+    const recon = try alloc.alloc(f32, rows * cols);
+    defer alloc.free(recon);
+    var after_sumsq: f64 = 0.0;
+    var after_sumerr: f64 = 0.0;
+    for (0..rows) |r| {
+        for (0..cols) |c| row_buf[c] = @floatCast(vals[r * cols + c]);
+        try quantRotateRow(row_buf);
+        for (0..cols) |c| {
+            const b = c / blk_k;
+            const rel: f32 = @floatCast(blk_on[r * n_blk + b]);
+            const eff = scales_on[r] * rel;
+            const qv: f64 = @floatFromInt(q[r * cols + c]);
+            const x: f64 = @floatCast(row_buf[c]);
+            const y: f64 = qv * @as(f64, eff);
+            after_sumsq += x * x;
+            const d = y - x;
+            after_sumerr += d * d;
+            recon[r * cols + c] = @floatCast(y);
+        }
+        testQuantUnrotateRow(recon[r * cols ..][0..cols]);
+    }
+    try std.testing.expect(after_sumerr <= stats_off.sumerr * (1.0 + 1e-9));
+    const after_sqnr = quantSqnrDb(after_sumsq, after_sumerr).?;
+    const before_sqnr = quantSqnrDb(stats_off.sumsq, stats_off.sumerr).?;
+    try std.testing.expect(after_sqnr >= before_sqnr - 1e-6);
+    var orig_sumsq: f64 = 0.0;
+    var orig_sumerr: f64 = 0.0;
+    for (0..rows * cols) |i| {
+        const y = recon[i];
+        try std.testing.expect(std.math.isFinite(y));
+        const x: f64 = @floatCast(@as(f32, @floatCast(vals[i])));
+        const y64: f64 = @floatCast(y);
+        orig_sumsq += x * x;
+        const d = y64 - x;
+        orig_sumerr += d * d;
+    }
+    const orig_sqnr = quantSqnrDb(orig_sumsq, orig_sumerr).?;
+    try std.testing.expect(orig_sqnr >= before_sqnr - 0.01);
+}
+
+test "quantizeRunBackend reports weight QAD metadata and preserves bpw" {
+    const alloc = std.testing.allocator;
+    const io = std.testing.io;
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    const root = try tmp.dir.realPathFileAlloc(io, ".", alloc);
+    defer alloc.free(root);
+    const model_dir = try pathJoin(alloc, root, "model");
+    defer alloc.free(model_dir);
+    const rows: usize = 16;
+    const cols: usize = 256;
+    const vals = try testQuantToyValues(alloc, rows, cols);
+    defer alloc.free(vals);
+    try testWriteQuantToyModel(alloc, io, model_dir, vals, rows, cols);
+    const dst_off = try pathJoin(alloc, root, "out_off");
+    defer alloc.free(dst_off);
+    const dst_on = try pathJoin(alloc, root, "out_on");
+    defer alloc.free(dst_on);
+
+    var rc_off = try RunConfig.init(alloc, model_dir, dst_off);
+    defer rc_off.deinit();
+    rc_off.allow_nonproduction = true;
+    rc_off.target_bpw = 3.5;
+    rc_off.qad = false;
+    rc_off.verify = false;
+    var report_off = try executeRun(alloc, io, &rc_off, quantizeRunBackend(), null, .{});
+    defer report_off.deinit(alloc);
+
+    var rc_on = try RunConfig.init(alloc, model_dir, dst_on);
+    defer rc_on.deinit();
+    rc_on.allow_nonproduction = true;
+    rc_on.target_bpw = 3.5;
+    rc_on.qad = true;
+    rc_on.verify = false;
+    var report_on = try executeRun(alloc, io, &rc_on, quantizeRunBackend(), null, .{});
+    defer report_on.deinit(alloc);
+
+    try std.testing.expectEqual(false, report_off.get("qad").?.asBool().?);
+    try std.testing.expect(report_off.get("qad_objective") == null);
+    try std.testing.expect(report_off.get("qad_sqnr_delta_db") == null);
+    try std.testing.expectEqual(true, report_on.get("qad").?.asBool().?);
+    try std.testing.expectEqualStrings("weight_mse", report_on.getString("qad_objective").?);
+    const delta = report_on.getFloat("qad_sqnr_delta_db").?;
+    try std.testing.expect(std.math.isFinite(delta));
+    try std.testing.expect(delta >= 0.0);
+    try std.testing.expect(report_on.getFloat("qad_sqnr_after_db").? >= report_on.getFloat("qad_sqnr_before_db").? - 1e-9);
+    try std.testing.expect(report_on.getFloat("sqnr_db").? >= report_off.getFloat("sqnr_db").? - 1e-9);
+    try std.testing.expectApproxEqAbs(report_on.getFloat("actual_quant_bpw").?, report_off.getFloat("actual_quant_bpw").?, 1e-12);
+    try std.testing.expectEqual(@as(i64, 1), report_on.getInteger("quantized_layers").?);
+
+    const off_tensor = &report_off.get("tensors").?.array[0];
+    const on_tensor = &report_on.get("tensors").?.array[0];
+    try std.testing.expect(off_tensor.get("qad") == null);
+    try std.testing.expectEqual(true, on_tensor.get("qad").?.asBool().?);
+    try std.testing.expectEqualStrings("weight_mse", on_tensor.getString("qad_objective").?);
+    try std.testing.expect(on_tensor.getFloat("qad_sqnr_delta_db").? >= 0.0);
+
+    for ([_][]const u8{ dst_off, dst_on }, [_]bool{ false, true }) |dst, want_qad| {
+        const report_path = try pathJoin(alloc, dst, "hi2v6_report.json");
+        defer alloc.free(report_path);
+        var disk_report = try readJsonFile(alloc, io, report_path, 16 * 1024 * 1024);
+        defer disk_report.deinit(alloc);
+        try std.testing.expectEqual(want_qad, disk_report.get("qad").?.asBool().?);
+        const cfg_path = try pathJoin(alloc, dst, "config.json");
+        defer alloc.free(cfg_path);
+        var out_cfg = try readJsonFile(alloc, io, cfg_path, 16 * 1024 * 1024);
+        defer out_cfg.deinit(alloc);
+        try std.testing.expectEqual(want_qad, out_cfg.get("quantization_config").?.get("qad").?.asBool().?);
+    }
+
+    const path_off = try pathJoin(alloc, dst_off, "model.safetensors");
+    defer alloc.free(path_off);
+    const path_on = try pathJoin(alloc, dst_on, "model.safetensors");
+    defer alloc.free(path_on);
+    var sf_off = try SafetensorsFile.open(alloc, io, path_off);
+    defer sf_off.deinit();
+    var sf_on = try SafetensorsFile.open(alloc, io, path_on);
+    defer sf_on.deinit();
+
+    for ([_][]const u8{
+        "model.layers.0.self_attn.q_proj.hi2v6_codes",
+        "model.layers.0.self_attn.q_proj.hi2v6_tile_off",
+        "model.layers.0.self_attn.q_proj.hi2v6_tile_code_id",
+    }) |field_name| {
+        var t_off = try sf_off.loadTensor(alloc, field_name);
+        defer t_off.deinit();
+        var t_on = try sf_on.loadTensor(alloc, field_name);
+        defer t_on.deinit();
+        try std.testing.expectEqualSlices(u8, t_off.data, t_on.data);
+    }
+
+    var scale_off_t = try sf_off.loadTensor(alloc, "model.layers.0.self_attn.q_proj.hi2v6_row_scale");
+    defer scale_off_t.deinit();
+    var scale_on_t = try sf_on.loadTensor(alloc, "model.layers.0.self_attn.q_proj.hi2v6_row_scale");
+    defer scale_on_t.deinit();
+    const out_scales_off = testQuantAligned(f32, scale_off_t.data);
+    const out_scales_on = testQuantAligned(f32, scale_on_t.data);
+    try std.testing.expectEqual(rows, out_scales_on.len);
+    var saw_refined = false;
+    for (out_scales_off, out_scales_on) |s_off, s_on| {
+        try std.testing.expect(std.math.isFinite(s_off) and s_off > 0.0);
+        try std.testing.expect(std.math.isFinite(s_on) and s_on > 0.0);
+        if (s_on != s_off) saw_refined = true;
+    }
+    try std.testing.expect(saw_refined);
+
+    var blk_on_t = try sf_on.loadTensor(alloc, "model.layers.0.self_attn.q_proj.hi2v6_blk_scale");
+    defer blk_on_t.deinit();
+    const out_blk_on = testQuantAligned(f16, blk_on_t.data);
+    for (out_blk_on) |rel_h| {
+        const rel: f32 = @floatCast(rel_h);
+        try std.testing.expect(std.math.isFinite(rel) and rel > 0.0);
+    }
+
+    // Decode the QAD output through the shared codec decoder; reconstructed
+    // weights must be finite.
+    var codes_t = try sf_on.loadTensor(alloc, "model.layers.0.self_attn.q_proj.hi2v6_codes");
+    defer codes_t.deinit();
+    var off_t = try sf_on.loadTensor(alloc, "model.layers.0.self_attn.q_proj.hi2v6_tile_off");
+    defer off_t.deinit();
+    var ids_t = try sf_on.loadTensor(alloc, "model.layers.0.self_attn.q_proj.hi2v6_tile_code_id");
+    defer ids_t.deinit();
+    const out_codes = testQuantAligned(u32, codes_t.data);
+    const out_off = testQuantAligned(u32, off_t.data);
+    const out_ids = testQuantAligned(u8, ids_t.data);
+    const q = try alloc.alloc(i8, rows * cols);
+    defer alloc.free(q);
+    try codecs_extra.decodeTiles(
+        codecs_extra.Words.init(out_codes),
+        out_off,
+        out_ids,
+        @intCast(rows),
+        @intCast(cols),
+        .{ .strict = true },
+        q,
+    );
+    const n_blk = cols / 128;
+    for (0..rows) |r| {
+        for (0..cols) |c| {
+            const rel: f32 = @floatCast(out_blk_on[r * n_blk + c / 128]);
+            const w: f64 = @as(f64, @floatFromInt(q[r * cols + c])) * @as(f64, out_scales_on[r] * rel);
+            try std.testing.expect(std.math.isFinite(w));
+        }
+    }
 }

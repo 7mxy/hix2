@@ -2652,7 +2652,10 @@ pub fn submitLayerPle(
     const cu_count: u32 = if (simd_cnt > 0) @max(@as(u32, 1), simd_cnt / 2) else 72;
     const ple_dim: u32 = mc.ple_embed_dim;
     const use_tiled_ple = (m_tot > 32) or (m_tot >= 12 and self.cfg.max_chunk > 32);
-    const stage_ple_vram = ((use_tiled_ple or (m_tot >= 32 and graph_cap == null)) and HCH >= 64 and H >= 64 and (ple_dim & 7) == 0);
+    // Async PLE staging buffers live in host coherent (uncached) RAM; for small-M decode
+    // (m_tot=1..11) dense_gemv_m8 launches thousands of waves across key_proj/value_proj that
+    // would each re-read ple_e over PCIe unless staged once into VRAM first.
+    const stage_ple_vram = (ple_async_active and HCH >= 64 and H >= 64 and (ple_dim & 7) == 0);
     const use_fused_gemm = (use_tiled_ple and HCH >= 64 and H >= 64 and (ple_dim & 7) == 0);
     const tile_reads: u32 = if (use_fused_gemm)
         ((HCH + 127) / 128) + ((H + 127) / 128)
@@ -2693,7 +2696,7 @@ pub fn submitLayerPle(
         const ple_grid_x: u32 = @min((HCH + H + 7) / 8, @as(u32, 128));
         try self.device.submitKernelEx(rk.q, rk.k.ple_kv_proj, .{ ple_grid_x, 1, 1 }, .{ 256, 1, 1 }, 0, std.mem.asBytes(&pkva), null, q_pipe);
         if (graph_cap) |gc| {
-            if (ple_async_active and m_tot <= 32) {
+            if (ple_async_active and !staged_to_vram and m_tot <= 32) {
                 try gc.graph.recordPatch(@intCast(lw.ple_idx), @offsetOf(abi.Hix2Qwen4PleKvProjArgs, "x_va"), .ple_e_va_u64);
             }
         }

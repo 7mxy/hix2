@@ -107,6 +107,8 @@ pub const QuantDecoderSpec = struct {
     hadamard_len: u32 = 0,
     use_sdot4: bool = false,
     use_lut: bool = false,
+    /// Uniform HI2 v6 fast-path codec id (0 = mixed/generic, 20 = cid20, 18 = cid18).
+    uniform_cid: u32 = 0,
 
     pub fn extraVgprs(self: QuantDecoderSpec) u32 {
         if (self.scheme == .none) return 0;
@@ -955,6 +957,26 @@ const V6_DECODER = QuantDecoderSpec{
     .use_lut = true,
 };
 
+const V6_CID20_DECODER = QuantDecoderSpec{
+    .scheme = .hi2_v6,
+    .bits = 4,
+    .group_size = 16,
+    .hadamard_len = 128,
+    .use_sdot4 = true,
+    .use_lut = true,
+    .uniform_cid = 20,
+};
+
+const V6_CID18_DECODER = QuantDecoderSpec{
+    .scheme = .hi2_v6,
+    .bits = 4,
+    .group_size = 16,
+    .hadamard_len = 128,
+    .use_sdot4 = true,
+    .use_lut = true,
+    .uniform_cid = 18,
+};
+
 const V6_PLAIN8_DECODER = QuantDecoderSpec{
     .scheme = .hi2_v6,
     .bits = 8,
@@ -1004,11 +1026,19 @@ const HI2_V6_KERNELS = [_]QuantKernelDef{
     .{ .name = "hix2_v6_gemm_a8_splitk", .kind = .gemm, .threads = 64, .threads_rdna3 = 128, .bm = 32, .bn = 64, .bk = 64, .tm = 2, .tn = 16, .split_k = true, .lds_bytes = 13824, .lds_rdna3_bytes = 27648, .base_vgprs = 146, .decoder = V6_DECODER },
     .{ .name = "hix2_v6_gemm_a8_bm16", .kind = .gemm, .threads = 64, .threads_rdna3 = 128, .bm = 16, .bn = 64, .bk = 64, .tm = 2, .tn = 8, .lds_bytes = 11520, .lds_rdna3_bytes = 23040, .base_vgprs = 114, .decoder = V6_DECODER },
     .{ .name = "hix2_v6_gemm_a8_bm16_splitk", .kind = .gemm, .threads = 64, .threads_rdna3 = 128, .bm = 16, .bn = 64, .bk = 64, .tm = 2, .tn = 8, .split_k = true, .lds_bytes = 11520, .lds_rdna3_bytes = 23040, .base_vgprs = 114, .decoder = V6_DECODER },
+    .{ .name = "hix2_v6_gemm_a8_bm16_cid20", .kind = .gemm, .threads = 64, .threads_rdna3 = 128, .bm = 16, .bn = 64, .bk = 64, .tm = 2, .tn = 8, .lds_bytes = 11520, .lds_rdna3_bytes = 23040, .base_vgprs = 114, .decoder = V6_CID20_DECODER },
+    .{ .name = "hix2_v6_gemm_a8_bm16_cid18", .kind = .gemm, .threads = 64, .threads_rdna3 = 128, .bm = 16, .bn = 64, .bk = 64, .tm = 2, .tn = 8, .lds_bytes = 11520, .lds_rdna3_bytes = 23040, .base_vgprs = 114, .decoder = V6_CID18_DECODER },
+    .{ .name = "hix2_v6_gemm_a8_bm16_splitk_cid20", .kind = .gemm, .threads = 64, .threads_rdna3 = 128, .bm = 16, .bn = 64, .bk = 64, .tm = 2, .tn = 8, .split_k = true, .lds_bytes = 11520, .lds_rdna3_bytes = 23040, .base_vgprs = 114, .decoder = V6_CID20_DECODER },
+    .{ .name = "hix2_v6_gemm_a8_bm16_splitk_cid18", .kind = .gemm, .threads = 64, .threads_rdna3 = 128, .bm = 16, .bn = 64, .bk = 64, .tm = 2, .tn = 8, .split_k = true, .lds_bytes = 11520, .lds_rdna3_bytes = 23040, .base_vgprs = 114, .decoder = V6_CID18_DECODER },
     .{ .name = "hix2_v6_gemm_a8_bm64", .kind = .gemm, .threads = 128, .threads_rdna3 = 128, .bm = 64, .bn = 64, .bk = 64, .tm = 8, .tn = 4, .lds_bytes = 18432, .lds_rdna3_bytes = 36864, .base_vgprs = 194, .decoder = V6_DECODER },
     .{ .name = "hix2_v6_gemm_a8_bm64_splitk", .kind = .gemm, .threads = 128, .threads_rdna3 = 128, .bm = 64, .bn = 64, .bk = 64, .tm = 8, .tn = 4, .split_k = true, .lds_bytes = 18432, .lds_rdna3_bytes = 36864, .base_vgprs = 194, .decoder = V6_DECODER },
     .{ .name = "hix2_v6_gemm_a8_bm64_bn128", .kind = .gemm, .threads = 256, .bm = 64, .bn = 128, .bk = 64, .tm = 4, .tn = 8, .lds_bytes = 27392, .base_vgprs = 114, .decoder = V6_DECODER },
+    .{ .name = "hix2_v6_gemm_a8_bm64_bn128_cid20", .kind = .gemm, .threads = 256, .bm = 64, .bn = 128, .bk = 64, .tm = 4, .tn = 8, .lds_bytes = 27392, .base_vgprs = 114, .decoder = V6_CID20_DECODER },
+    .{ .name = "hix2_v6_gemm_a8_bm64_bn128_cid18", .kind = .gemm, .threads = 256, .bm = 64, .bn = 128, .bk = 64, .tm = 4, .tn = 8, .lds_bytes = 27392, .base_vgprs = 114, .decoder = V6_CID18_DECODER },
     .{ .name = "hix2_v6_gemm_a8_bm64_bn128_plain8", .kind = .gemm, .threads = 256, .bm = 64, .bn = 128, .bk = 64, .tm = 4, .tn = 8, .lds_bytes = 27392, .base_vgprs = 120, .decoder = V6_PLAIN8_DECODER },
     .{ .name = "hix2_v6_gemm_a8_bm32_bn128", .kind = .gemm, .threads = 128, .bm = 32, .bn = 128, .bk = 64, .tm = 4, .tn = 8, .lds_bytes = 12288, .base_vgprs = 114, .decoder = V6_DECODER },
+    .{ .name = "hix2_v6_gemm_a8_bm32_bn128_cid20", .kind = .gemm, .threads = 128, .bm = 32, .bn = 128, .bk = 64, .tm = 4, .tn = 8, .lds_bytes = 12288, .base_vgprs = 114, .decoder = V6_CID20_DECODER },
+    .{ .name = "hix2_v6_gemm_a8_bm32_bn128_cid18", .kind = .gemm, .threads = 128, .bm = 32, .bn = 128, .bk = 64, .tm = 4, .tn = 8, .lds_bytes = 12288, .base_vgprs = 114, .decoder = V6_CID18_DECODER },
     .{ .name = "hix2_v6_gemm_a8_bm32_bn128_plain8", .kind = .gemm, .threads = 128, .bm = 32, .bn = 128, .bk = 64, .tm = 4, .tn = 8, .lds_bytes = 12288, .base_vgprs = 120, .decoder = V6_PLAIN8_DECODER },
 };
 
@@ -1147,6 +1177,9 @@ fn candidateLessThan(_: void, a: ParetoCandidate, b: ParetoCandidate) bool {
     }
     if (a.metrics.lds_bytes != b.metrics.lds_bytes) {
         return a.metrics.lds_bytes < b.metrics.lds_bytes;
+    }
+    if (a.schedule.quant.uniform_cid != b.schedule.quant.uniform_cid) {
+        return a.schedule.quant.uniform_cid > b.schedule.quant.uniform_cid;
     }
     return std.mem.lessThan(u8, a.schedule.problem.name, b.schedule.problem.name);
 }

@@ -628,6 +628,26 @@ __device__ __forceinline__ void v6_gemm_a8_loop(
         constexpr bool kSoaVec4 = (kTagKind == 3);
         constexpr bool kSoa = (kTagKind == 2);
 
+        bool fast_ok = false;
+        if constexpr (BM == 16 && kTagKind == 1) {
+            bool w_fast_ok = true;
+            #pragma unroll
+            for (int rw = 0; rw < kRtPerWave; ++rw) {
+                const int r_t = rt_base + wave * kRtPerWave + rw;
+                if (r_t < n_rt) {
+                    for (int t = static_cast<int>(lane); t < n_kt; t += 32) {
+                        const uint8_t cid = tile_cid[r_t * n_kt + t];
+                        const bool is20 = (cid == 20u);
+                        const bool is18_fast = (cid == 18u && !has_cb3);
+                        if (!(is20 || is18_fast)) w_fast_ok = false;
+                    }
+                }
+            }
+            const bool cta_all_w = (rt_base + 3 < n_rt);
+            const bool blk_fast_ok = !HAS_BLK_SCALE || (tiles_per_blk >= 8);
+            fast_ok = cta_all_w && blk_fast_ok && (__all(w_fast_ok ? 1 : 0) != 0);
+        }
+
         #pragma nounroll
         for (int kt_base = kt_start; kt_base < kt_end; kt_base += kBK_KT) {
             for (int i = 0; i < a_iters; ++i) {
@@ -733,32 +753,156 @@ __device__ __forceinline__ void v6_gemm_a8_loop(
                     }
                 }
             } else {
-                #pragma nounroll
-                for (int rw = 0; rw < kRtPerWave; ++rw) {
-                    const int r_loc = wave * kRtPerWave + rw;
-                    const int rt_t = rt_base + r_loc;
-                    if (rt_t < n_rt) {
-                        uint32_t toff_lane = 0u;
-                        uint32_t tcid_lane = 0u;
-                        if (static_cast<int>(lane) < n_tiles_load) {
-                            const int tid_tile = rt_t * n_kt + kt_base + static_cast<int>(lane);
-                            toff_lane = tile_off[tid_tile];
-                            tcid_lane = static_cast<uint32_t>(tile_cid[tid_tile]);
-                        }
-                        #pragma nounroll
-                        for (int kb = 0; kb < n_tiles_load; kb += 4) {
-                            const int b_cnt = (n_tiles_load - kb < 4) ? (n_tiles_load - kb) : 4;
-                            v6_coop_decode_batch4<false, 4>(
-                                desc, codes, has_cb3, lane, toff_lane, tcid_lane, kb, b_cnt,
-                                [&](int t, uint32_t q0, uint32_t q1) __attribute__((always_inline)) {
-                                    const int kt_loc = kb + t;
-                                    const int row = r_loc * 16 + static_cast<int>(lane >> 1);
-                                    const int kw0 = kt_loc * 4 + static_cast<int>((lane & 1u) * 2u);
-                                    lds_w[kw0 + 0][row] = q0;
-                                    lds_w[kw0 + 1][row] = q1;
-                                });
+                auto decode_w_generic_non_soa = [&]() __attribute__((always_inline)) {
+                    #pragma nounroll
+                    for (int rw = 0; rw < kRtPerWave; ++rw) {
+                        const int r_loc = wave * kRtPerWave + rw;
+                        const int rt_t = rt_base + r_loc;
+                        if (rt_t < n_rt) {
+                            uint32_t toff_lane = 0u;
+                            uint32_t tcid_lane = 0u;
+                            if (static_cast<int>(lane) < n_tiles_load) {
+                                const int tid_tile = rt_t * n_kt + kt_base + static_cast<int>(lane);
+                                toff_lane = tile_off[tid_tile];
+                                tcid_lane = static_cast<uint32_t>(tile_cid[tid_tile]);
+                            }
+                            #pragma nounroll
+                            for (int kb = 0; kb < n_tiles_load; kb += 4) {
+                                const int b_cnt = (n_tiles_load - kb < 4) ? (n_tiles_load - kb) : 4;
+                                v6_coop_decode_batch4<false, 4>(
+                                    desc, codes, has_cb3, lane, toff_lane, tcid_lane, kb, b_cnt,
+                                    [&](int t, uint32_t q0, uint32_t q1) __attribute__((always_inline)) {
+                                        const int kt_loc = kb + t;
+                                        const int row = r_loc * 16 + static_cast<int>(lane >> 1);
+                                        const int kw0 = kt_loc * 4 + static_cast<int>((lane & 1u) * 2u);
+                                        lds_w[kw0 + 0][row] = q0;
+                                        lds_w[kw0 + 1][row] = q1;
+                                    });
+                            }
                         }
                     }
+                };
+                if constexpr (BM == 16) {
+                    if (!fast_ok) {
+                        decode_w_generic_non_soa();
+                    } else {
+                        const uint64_t codes_va_raw = reinterpret_cast<uint64_t>(codes);
+                        const uint64_t codes_va_s =
+                            static_cast<uint64_t>(hix2_readfirst_u32(static_cast<uint32_t>(codes_va_raw))) |
+                            (static_cast<uint64_t>(hix2_readfirst_u32(static_cast<uint32_t>(codes_va_raw >> 32))) << 32);
+                        const uint64_t tile_off_va_s =
+                            static_cast<uint64_t>(hix2_readfirst_u32(static_cast<uint32_t>(desc->tile_off_va))) |
+                            (static_cast<uint64_t>(hix2_readfirst_u32(static_cast<uint32_t>(desc->tile_off_va >> 32))) << 32);
+                        #pragma nounroll
+                        for (int rw = 0; rw < kRtPerWave; ++rw) {
+                            const int r_loc = wave * kRtPerWave + rw;
+                            const int rt_t = rt_base + r_loc;
+                            const uint32_t kt_u = hix2_readfirst_u32(static_cast<uint32_t>(kt_base));
+                            const __attribute__((address_space(4))) uint32_t* __restrict__ tp =
+                                reinterpret_cast<const __attribute__((address_space(4))) uint32_t*>(tile_off_va_s)
+                                + static_cast<size_t>(rt_t) * static_cast<size_t>(n_kt)
+                                + static_cast<size_t>(kt_u);
+                            uint32_t tcid_lane = 0u;
+                            if (static_cast<int>(lane) < n_tiles_load) {
+                                tcid_lane = static_cast<uint32_t>(tile_cid[rt_t * n_kt + kt_base + static_cast<int>(lane)]);
+                            }
+                            const uint32_t valid_mask = (1u << n_tiles_load) - 1u;
+                            const uint32_t is20_sub = hix2_readfirst_u32(__ballot(tcid_lane == 20u)) & valid_mask;
+                            uint32_t ln_w = lane;
+                            asm volatile("" : "+v"(ln_w));
+                            uint32_t ln_d = lane;
+                            asm volatile("" : "+v"(ln_d));
+                            uint32_t opaque0 = 0u;
+                            asm volatile("" : "+v"(opaque0));
+                            const uint32_t boff26 = (ln_w < 26u) ? (ln_w * 4u) : 0u;
+                            const uint32_t boff30 = (ln_w < 30u) ? (ln_w * 4u) : 0u;
+                            auto gload_w = [&](uint32_t off, uint32_t boff, uint32_t& out_w) __attribute__((always_inline)) {
+                                const uint64_t base = codes_va_s + static_cast<uint64_t>(off) * 4ull;
+                                asm("global_load_dword %0, %1, %2" : "=v"(out_w) : "v"(boff), "s"(base));
+                            };
+                            uint32_t w0 = 0u, w1 = 0u, w2 = 0u, w3 = 0u;
+                            uint32_t w4 = 0u, w5 = 0u, w6 = 0u, w7 = 0u;
+                            if (n_tiles_load == 8) {
+                                if (is20_sub == 0xFFu) {
+                                    gload_w(hix2_readfirst_u32(tp[0]), boff26, w0);
+                                    gload_w(hix2_readfirst_u32(tp[1]), boff26, w1);
+                                    gload_w(hix2_readfirst_u32(tp[2]), boff26, w2);
+                                    gload_w(hix2_readfirst_u32(tp[3]), boff26, w3);
+                                    gload_w(hix2_readfirst_u32(tp[4]), boff26, w4);
+                                    gload_w(hix2_readfirst_u32(tp[5]), boff26, w5);
+                                    gload_w(hix2_readfirst_u32(tp[6]), boff26, w6);
+                                    gload_w(hix2_readfirst_u32(tp[7]), boff26, w7);
+                                } else if (is20_sub == 0x00u) {
+                                    gload_w(hix2_readfirst_u32(tp[0]), boff30, w0);
+                                    gload_w(hix2_readfirst_u32(tp[1]), boff30, w1);
+                                    gload_w(hix2_readfirst_u32(tp[2]), boff30, w2);
+                                    gload_w(hix2_readfirst_u32(tp[3]), boff30, w3);
+                                    gload_w(hix2_readfirst_u32(tp[4]), boff30, w4);
+                                    gload_w(hix2_readfirst_u32(tp[5]), boff30, w5);
+                                    gload_w(hix2_readfirst_u32(tp[6]), boff30, w6);
+                                    gload_w(hix2_readfirst_u32(tp[7]), boff30, w7);
+                                } else {
+                                    gload_w(hix2_readfirst_u32(tp[0]), ((is20_sub & 1u) != 0u) ? boff26 : boff30, w0);
+                                    gload_w(hix2_readfirst_u32(tp[1]), ((is20_sub & 2u) != 0u) ? boff26 : boff30, w1);
+                                    gload_w(hix2_readfirst_u32(tp[2]), ((is20_sub & 4u) != 0u) ? boff26 : boff30, w2);
+                                    gload_w(hix2_readfirst_u32(tp[3]), ((is20_sub & 8u) != 0u) ? boff26 : boff30, w3);
+                                    gload_w(hix2_readfirst_u32(tp[4]), ((is20_sub & 16u) != 0u) ? boff26 : boff30, w4);
+                                    gload_w(hix2_readfirst_u32(tp[5]), ((is20_sub & 32u) != 0u) ? boff26 : boff30, w5);
+                                    gload_w(hix2_readfirst_u32(tp[6]), ((is20_sub & 64u) != 0u) ? boff26 : boff30, w6);
+                                    gload_w(hix2_readfirst_u32(tp[7]), ((is20_sub & 128u) != 0u) ? boff26 : boff30, w7);
+                                }
+                            } else {
+                                if (0 < n_tiles_load) gload_w(hix2_readfirst_u32(tp[0]), ((is20_sub & 1u) != 0u) ? boff26 : boff30, w0);
+                                if (1 < n_tiles_load) gload_w(hix2_readfirst_u32(tp[1]), ((is20_sub & 2u) != 0u) ? boff26 : boff30, w1);
+                                if (2 < n_tiles_load) gload_w(hix2_readfirst_u32(tp[2]), ((is20_sub & 4u) != 0u) ? boff26 : boff30, w2);
+                                if (3 < n_tiles_load) gload_w(hix2_readfirst_u32(tp[3]), ((is20_sub & 8u) != 0u) ? boff26 : boff30, w3);
+                                if (4 < n_tiles_load) gload_w(hix2_readfirst_u32(tp[4]), ((is20_sub & 16u) != 0u) ? boff26 : boff30, w4);
+                                if (5 < n_tiles_load) gload_w(hix2_readfirst_u32(tp[5]), ((is20_sub & 32u) != 0u) ? boff26 : boff30, w5);
+                                if (6 < n_tiles_load) gload_w(hix2_readfirst_u32(tp[6]), ((is20_sub & 64u) != 0u) ? boff26 : boff30, w6);
+                                if (7 < n_tiles_load) gload_w(hix2_readfirst_u32(tp[7]), ((is20_sub & 128u) != 0u) ? boff26 : boff30, w7);
+                            }
+                            V6Pre20_18 pre_ns;
+                            pre_ns.init(ln_d);
+                            const int dec_row = r_loc * 16 + static_cast<int>(ln_d >> 1);
+                            const int dec_kw_lane = static_cast<int>((ln_d & 1u) * 2u);
+                            const bool dec_h = (ln_d & 1u) != 0u;
+                            const uint32_t dec_k0 = dec_h ? 0xBE79B1u : 0x9C08B7u;
+                            const uint32_t dec_k1 = dec_h ? 0x93FDEDu : 0x21C301u;
+                            const uint32_t l1 = kHix2V6Cid20Lut[1] ^ opaque0;
+                            const uint32_t l3 = kHix2V6Cid20Lut[3] ^ opaque0;
+                            const uint32_t l5 = kHix2V6Cid20Lut[5] ^ opaque0;
+                            const uint32_t l7 = kHix2V6Cid20Lut[7] ^ opaque0;
+                            const uint32_t a1 = kHix2V6Cid18Lut[1] ^ opaque0;
+                            const uint32_t b1 = kHix2V6Cid18Lut[3] ^ opaque0;
+                            auto decode_run = [&](int n, auto f_fn) __attribute__((always_inline)) {
+                                #pragma nounroll
+                                for (int k = 0; k < n; ++k) {
+                                    const uint32_t wl = (k == 0) ? w0 : ((k == 1) ? w1 : ((k == 2) ? w2 : ((k == 3) ? w3 :
+                                                        ((k == 4) ? w4 : ((k == 5) ? w5 : ((k == 6) ? w6 : w7))))));
+                                    const bool f = f_fn(k);
+                                    uint32_t wa, wb, fr, q0, q1;
+                                    pre_ns.shfl_single(f, wl, wa, wb, fr);
+                                    pre_ns.decode_from_shfl_luts(f, wa, wb, fr, dec_k0, dec_k1, l1, l3, l5, l7, a1, b1, q0, q1);
+                                    const int kw0 = k * 4 + dec_kw_lane;
+                                    lds_w[kw0 + 0][dec_row] = q0;
+                                    lds_w[kw0 + 1][dec_row] = q1;
+                                }
+                            };
+                            if (n_tiles_load == 8) {
+                                if (is20_sub == 0xFFu) {
+                                    decode_run(8, [](int) { return true; });
+                                } else if (is20_sub == 0x00u) {
+                                    decode_run(8, [](int) { return false; });
+                                } else {
+                                    decode_run(8, [&](int k) { return ((is20_sub >> k) & 1u) != 0u; });
+                                }
+                            } else {
+                                decode_run(n_tiles_load, [&](int k) { return ((is20_sub >> k) & 1u) != 0u; });
+                            }
+                        }
+                    }
+                } else {
+                    decode_w_generic_non_soa();
                 }
             }
             __syncthreads();

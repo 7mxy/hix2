@@ -231,6 +231,7 @@ const QuantCli = struct {
     target_bpw_text: []const u8 = "2.5",
     shard_bytes: ?usize = null,
     kfd_hsaco: ?[]const u8 = null,
+    codec: ?[]const u8 = null,
 
     fn deinit(self: *QuantCli, allocator: std.mem.Allocator) void {
         self.positional.deinit(allocator);
@@ -384,6 +385,12 @@ fn parseQuantCli(allocator: std.mem.Allocator, raw: []const []const u8) !QuantCl
             const v = a[eq + 1 ..];
             if (v.len == 0) return error.InvalidValueForKfdHsacoOption;
             cli.kfd_hsaco = v;
+        } else if (std.mem.eql(u8, a, "--codec")) {
+            if (i + 1 >= raw.len) return error.MissingValueForCodecOption;
+            i += 1;
+            cli.codec = raw[i];
+        } else if (std.mem.startsWith(u8, a, "--codec=")) {
+            cli.codec = a["--codec=".len..];
         } else if (std.mem.startsWith(u8, a, "--")) {
             std.debug.print("quantizer error: unknown option {s}\n", .{a});
             return error.UnknownOptionForQuantizerCli;
@@ -438,6 +445,9 @@ fn resolveQuantOptions(cli: *const QuantCli, required: usize) !QuantOptions {
     }
     opts.codec_id = try profiles.codecIdForBpw(opts.target_bpw);
     if (opts.blk_k_auto) opts.blk_k = try resolveAutoBlkK(opts.target_bpw);
+    if (cli.codec) |name| {
+        opts.codec_id = (try profiles.codecByName(name)).code_id;
+    }
     return opts;
 }
 
@@ -995,5 +1005,51 @@ test "encodeMatrixGptqWith batches row tiles per column step" {
                 try std.testing.expectEqual(expected, encoded.codes[(rt * n_kt + kt) * spec.n_words + w]);
             }
         }
+    }
+}
+
+test "parseQuantCli accepts forced codec names" {
+    const allocator = std.testing.allocator;
+    var cli = try parseQuantCli(allocator, &.{
+        "src.safetensors", "tensor", "out.safetensors", "--codec", "u24_p3sum_k2p75",
+    });
+    defer cli.deinit(allocator);
+    const opts = try resolveQuantOptions(&cli, 3);
+    try std.testing.expectEqual(@as(u8, 15), opts.codec_id);
+
+    var cli_eq = try parseQuantCli(allocator, &.{
+        "src.safetensors", "tensor", "out.safetensors", "--codec=u24_ih4s_k3p5_d3",
+    });
+    defer cli_eq.deinit(allocator);
+    const opts_eq = try resolveQuantOptions(&cli_eq, 3);
+    try std.testing.expectEqual(@as(u8, 11), opts_eq.codec_id);
+}
+
+test "generic scalar codecs 11 12 15 decode to encoder q with finite MSE" {
+    const allocator = std.testing.allocator;
+    var prng = std.Random.DefaultPrng.init(29);
+    const rand = prng.random();
+
+    for ([_]u8{ 11, 12, 15 }) |cid| {
+        const spec = try v6.codeSpec(cid);
+        var target: [256]f32 = undefined;
+        for (&target) |*x| x.* = rand.floatNorm(f32) * 5.196;
+
+        var qv: [256]i8 = undefined;
+        var words: [32]u32 = undefined;
+        try q.encodeTile(allocator, cid, &target, &qv, words[0..spec.n_words]);
+
+        var decoded: [256]i8 = undefined;
+        try v6.decodeTileV6(cid, words[0..spec.n_words], null, null, true, &decoded);
+        try std.testing.expectEqualSlices(i8, &qv, &decoded);
+
+        var err: f64 = 0;
+        for (target, qv) |x, y| {
+            const d = @as(f64, x) - @as(f64, @floatFromInt(y));
+            err += d * d;
+        }
+        const mse = err / 256.0;
+        try std.testing.expect(std.math.isFinite(mse));
+        try std.testing.expect(mse < 16.0);
     }
 }

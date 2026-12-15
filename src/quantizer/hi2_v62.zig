@@ -123,8 +123,19 @@ fn batchCodecSupported(cid: u8, spec: v6.V6CodeSpec) bool {
     return cid == 5 and spec.f_bits == 1;
 }
 
-fn scalarCodecSupported(spec: v6.V6CodeSpec) bool {
+fn scalarTriCodecSupported(spec: v6.V6CodeSpec) bool {
     return spec.fam == v6.FAM_U24_TRI and spec.f_bits == 0;
+}
+
+/// Generic scalar families: codebook sum (`p3sum`) and two-stream nibble
+/// (`ih4s`) with 0/1/2 fine bits per weight.
+fn genericCodecSupported(spec: v6.V6CodeSpec) bool {
+    if (spec.fam != v6.FAM_U24_IH4S and spec.fam != v6.FAM_U24_P3SUM) return false;
+    return spec.f_bits <= 2;
+}
+
+fn scalarCodecSupported(spec: v6.V6CodeSpec) bool {
+    return scalarTriCodecSupported(spec) or genericCodecSupported(spec);
 }
 
 
@@ -273,7 +284,7 @@ pub fn encodeMatrixBlkWith(
             }
             if (batch == null) {
                 const out = codes[tile_idx * n_words ..][0..n_words];
-                try encodeTriTile(allocator, cid, target, &q, out);
+                try encodeTile(allocator, cid, target, &q, out);
             }
         }
     }
@@ -403,7 +414,7 @@ pub fn encodeMatrixGptqWith(
                     for (0..16) |cc| target[rr * 16 + cc] = group[rr * cols + kt * 16 + cc];
                 }
                 const out = codes[(rt * n_kt + kt) * n_words ..][0..n_words];
-                try encodeTriTile(allocator, cid, &target, &q, out);
+                try encodeTile(allocator, cid, &target, &q, out);
 
                 const next_col = (kt + 1) * 16;
                 if (next_col >= cols) continue;
@@ -438,8 +449,9 @@ pub fn qadRefineRowScales(
     enc: *MatrixEncoded,
 ) !void {
     const spec = try v6.codeSpec(cid);
-    if (spec.fam != v6.FAM_U24_TRI or
-        (spec.f_bits != 0 and !(cid == 5 and spec.f_bits == 1))) return error.UnsupportedCodec;
+    const supported = scalarCodecSupported(spec) or
+        (spec.fam == v6.FAM_U24_TRI and cid == 5 and spec.f_bits == 1);
+    if (!supported) return error.UnsupportedCodec;
     if (rows != enc.row_scale.len or cols % 16 != 0 or rows % 16 != 0) return error.InvalidMatrixShape;
     const n_kt = cols / 16;
     const row_buf = try allocator.alloc(f32, cols);
@@ -465,7 +477,22 @@ pub fn qadRefineRowScales(
     }
 }
 
-/// Encode one 256-weight tile with the no-fine u24-tri codec.
+/// Encode one 256-weight tile with the scalar CPU encoder.
+pub fn encodeTile(
+    allocator: std.mem.Allocator,
+    cid: u8,
+    target: *const [256]f32,
+    q_out: *[256]i8,
+    words_out: []u32,
+) !void {
+    const spec = try v6.codeSpec(cid);
+    if (!scalarCodecSupported(spec)) return error.UnsupportedCodec;
+    return encodeTriTile(allocator, cid, target, q_out, words_out);
+}
+
+/// Encode one 256-weight tile. Existing no-fine `u24_tri` codecs keep the
+/// original top-128 encoder path; fine-bit `ih4s`/`p3sum` codecs delegate to
+/// the generic scalar encoder.
 pub fn encodeTriTile(
     allocator: std.mem.Allocator,
     cid: u8,
@@ -473,9 +500,11 @@ pub fn encodeTriTile(
     q_out: *[256]i8,
     words_out: []u32,
 ) !void {
-    _ = allocator;
     const spec = try v6.codeSpec(cid);
-    if (!scalarCodecSupported(spec)) {
+    if (genericCodecSupported(spec)) {
+        return encodeGenericTile(allocator, cid, spec, target, q_out, words_out);
+    }
+    if (!scalarTriCodecSupported(spec)) {
         return error.UnsupportedCodec;
     }
     if (words_out.len != spec.n_words) return error.InvalidHi2V6TileWords;
@@ -676,6 +705,344 @@ pub fn encodeTriTile(
     }
 }
 
+const StepEval = struct {
+    cost: f32,
+    fw: u32,
+};
+
+fn roundEvenF32(x: f32) f32 {
+    const lo = @floor(x);
+    const frac = x - lo;
+    if (frac == 0.5) {
+        if (@floor(lo * 0.5) == lo * 0.5) return lo;
+        return lo + 1.0;
+    }
+    return @round(x);
+}
+
+fn fineBaseLanes(
+    spec: v6.V6CodeSpec,
+    ca: *const [8]i8,
+    cb: *const [8]i8,
+    win: u32,
+    k0: u32,
+    k1: u32,
+    lanes: *[4]i32,
+) void {
+    const a: u32 = (win & 0xFF_FFFF) *% (k0 & 0xFF_FFFF);
+    switch (spec.fam) {
+        v6.FAM_U24_TRI => {
+            const hi = (a >> 4) & 0x0F0F0F0F;
+            const lo = a & 0x0F0F0F0F;
+            for (0..4) |v| {
+                const sh: u5 = @intCast(8 * v);
+                lanes[v] = @as(i32, @intCast((hi >> sh) & 0xFF)) -
+                    @as(i32, @intCast((lo >> sh) & 0xFF));
+            }
+        },
+        v6.FAM_U24_IH4S => {
+            const b: u32 = (win & 0xFF_FFFF) *% (k1 & 0xFF_FFFF);
+            const pos = (a & 0x0F0F0F0F) + ((a >> 4) & 0x0F0F0F0F);
+            const neg = (b & 0x0F0F0F0F) + ((b >> 4) & 0x0F0F0F0F);
+            for (0..4) |v| {
+                const sh: u5 = @intCast(8 * v);
+                lanes[v] = @as(i32, @intCast((pos >> sh) & 0xFF)) -
+                    @as(i32, @intCast((neg >> sh) & 0xFF));
+            }
+        },
+        v6.FAM_U24_P3SUM => {
+            for (0..4) |v| {
+                const sh: u5 = @intCast(8 * v);
+                const bk: usize = @intCast((a >> sh) & 0xFF);
+                lanes[v] = @as(i32, ca[(bk >> 5) & 7]) + @as(i32, cb[(bk >> 1) & 7]);
+            }
+        },
+        else => unreachable,
+    }
+}
+
+fn evalGenericStep(
+    spec: v6.V6CodeSpec,
+    ca: *const [8]i8,
+    cb: *const [8]i8,
+    win: u32,
+    k0: u32,
+    k1: u32,
+    y: *const [4]f32,
+    out_q: ?*[4]i8,
+) StepEval {
+    var base: [4]i32 = undefined;
+    fineBaseLanes(spec, ca, cb, win, k0, k1, &base);
+    const fb = spec.f_bits;
+    const delta_i: i32 = @intCast(spec.delta);
+    const delta_f: f32 = @floatFromInt(spec.delta);
+    var err: f32 = 0;
+    var fw: u32 = 0;
+    for (0..4) |v| {
+        const sh: u5 = @intCast(8 * v);
+        const c = base[v];
+        const yv = y[v];
+        var tot: i32 = undefined;
+        if (fb == 0) {
+            tot = c;
+        } else if (fb == 1) {
+            const f: i32 = if (yv > @as(f32, @floatFromInt(c))) 1 else 0;
+            tot = std.math.clamp(c + delta_i * (2 * f - 1), -127, 127);
+            fw |= @as(u32, @intCast(f)) << sh;
+        } else if (fb == 2) {
+            const arg: f32 = (yv - @as(f32, @floatFromInt(c))) / (2.0 * delta_f) + 1.5;
+            const r = roundEvenF32(arg);
+            const f: i32 = @intFromFloat(std.math.clamp(r, 0.0, 3.0));
+            tot = std.math.clamp(c + delta_i * (2 * f - 3), -127, 127);
+            fw |= @as(u32, @intCast(f)) << sh;
+        } else {
+            unreachable;
+        }
+        if (out_q) |dst| dst[v] = @intCast(tot);
+        const d: f32 = @as(f32, @floatFromInt(tot)) - yv;
+        err += d * d;
+    }
+    return .{ .cost = err, .fw = fw };
+}
+
+fn encodeGenericTile(
+    allocator: std.mem.Allocator,
+    cid: u8,
+    spec: v6.V6CodeSpec,
+    target: *const [256]f32,
+    q_out: *[256]i8,
+    words_out: []u32,
+) !void {
+    _ = allocator;
+    _ = cid;
+    if (!genericCodecSupported(spec)) return error.UnsupportedCodec;
+    if (words_out.len != spec.n_words) return error.InvalidHi2V6TileWords;
+
+    const ca = v6.scaleCb3Table(v6.DEFAULT_CB3_A, spec.cb_pct);
+    const cb = v6.scaleCb3Table(v6.DEFAULT_CB3_B, spec.cb_pct);
+
+    const ks: u32 = spec.ks_c;
+    const m_bits: u32 = 24 - ks;
+    const state_mask: u32 = (@as(u32, 1) << @intCast(m_bits)) - 1;
+    const n_close: u32 = (m_bits + ks - 1) / ks;
+    const bc: u32 = 64 * ks;
+    const n_branches: u32 = @as(u32, 1) << @intCast(ks);
+    const wc: usize = (@as(usize, 64) * ks + 31) / 32;
+    const n_fine: usize = 8 * @as(usize, spec.f_bits);
+    if (wc + n_fine != words_out.len) return error.InvalidHi2V6TileWords;
+
+    var cur: [MAX_BEAM]u64 = undefined;
+    var cands: [MAX_CAND]Candidate = undefined;
+    var prev_hist: [64][MAX_BEAM]u8 = undefined;
+    var br_hist: [64][MAX_BEAM]u16 = undefined;
+    var s0: u32 = 0;
+
+    for (0..2) |pass| {
+        for (0..MAX_BEAM) |i| {
+            cur[i] = keyOf(0, if (i == 0) 0 else std.math.inf(f32));
+        }
+        const start_state: u32 = if (pass == 0) 0 else s0;
+
+        for (0..64) |t| {
+            var req_mask: u32 = 0;
+            var req_val: u32 = 0;
+            if (pass == 1 and t >= 64 - n_close) {
+                for (0..ks) |j| {
+                    const pos: u32 = @intCast(t * ks + j);
+                    if (pos >= bc - m_bits) {
+                        const s0_bit: u5 = @intCast(bc - 1 - pos);
+                        const b_bit: u32 = @as(u32, 1) << @intCast(ks - 1 - j);
+                        req_mask |= b_bit;
+                        req_val |= ((start_state >> s0_bit) & 1) * b_bit;
+                    }
+                }
+            }
+
+            const k0 = v6.U24_K0[t & 3];
+            const k1 = v6.U24_K1[t & 3];
+            const y: [4]f32 = .{
+                target[t * 4 + 0],
+                target[t * 4 + 1],
+                target[t * 4 + 2],
+                target[t * 4 + 3],
+            };
+
+            for (0..MAX_CAND) |i| {
+                cands[i] = .{ .key = keyOf(0xFFFF_FFFF, std.math.inf(f32)), .meta = 0 };
+            }
+
+            if (t == 0) {
+                if (ks <= 8) {
+                    for (0..@min(n_branches, 256)) |bi| {
+                        const branch: u32 = @intCast(bi);
+                        if ((branch & req_mask) != req_val) continue;
+                        const win: u32 = ((start_state << @intCast(ks)) | branch) & 0xFF_FFFF;
+                        const res = evalGenericStep(spec, &ca, &cb, win, k0, k1, &y, null);
+                        const meta = packMeta(0, branch);
+                        const idx = branch;
+                        if (res.cost < costOf(cands[idx].key)) {
+                            cands[idx] = .{ .key = keyOf(win & state_mask, res.cost), .meta = meta };
+                        }
+                    }
+                } else {
+                    const reps = n_branches / 256;
+                    for (0..256) |tid| {
+                        var c0: f32 = std.math.inf(f32);
+                        var c1: f32 = std.math.inf(f32);
+                        var st0: u32 = 0xFFFF_FFFF;
+                        var st1: u32 = 0xFFFF_FFFF;
+                        var m0: u32 = 0;
+                        var m1: u32 = 0;
+                        for (0..reps) |k| {
+                            const branch: u32 = (@as(u32, @intCast(k)) << 8) | @as(u32, @intCast(tid));
+                            if ((branch & req_mask) != req_val) continue;
+                            const win: u32 = ((start_state << @intCast(ks)) | branch) & 0xFF_FFFF;
+                            const tot = evalGenericStep(spec, &ca, &cb, win, k0, k1, &y, null).cost;
+                            const nst = win & state_mask;
+                            const meta = packMeta(0, branch);
+                            if (tot < c0) {
+                                c1 = c0;
+                                st1 = st0;
+                                m1 = m0;
+                                c0 = tot;
+                                st0 = nst;
+                                m0 = meta;
+                            } else if (tot < c1) {
+                                c1 = tot;
+                                st1 = nst;
+                                m1 = meta;
+                            }
+                        }
+                        cands[tid] = .{ .key = keyOf(st0, c0), .meta = m0 };
+                        cands[tid + 256] = .{ .key = keyOf(st1, c1), .meta = m1 };
+                    }
+                }
+            } else {
+                const half_b = n_branches / 2;
+                for (0..256) |tid| {
+                    const pi: usize = tid >> 1;
+                    const prev_idx: u32 = @intCast(pi);
+                    const half: u32 = @intCast(tid & 1);
+                    const pc = costOf(cur[pi]);
+                    var c0: f32 = std.math.inf(f32);
+                    var c1: f32 = std.math.inf(f32);
+                    var st0: u32 = 0xFFFF_FFFF;
+                    var st1: u32 = 0xFFFF_FFFF;
+                    var m0: u32 = 0;
+                    var m1: u32 = 0;
+                    if (pc < 1e29) {
+                        const ps = stateOf(cur[pi]);
+                        const b_start: u32 = half * half_b;
+                        for (b_start..b_start + half_b) |branch_raw| {
+                            const branch: u32 = @intCast(branch_raw);
+                            if ((branch & req_mask) != req_val) continue;
+                            const win: u32 = ((ps << @intCast(ks)) | branch) & 0xFF_FFFF;
+                            const tot = pc + evalGenericStep(spec, &ca, &cb, win, k0, k1, &y, null).cost;
+                            const nst = win & state_mask;
+                            const meta = packMeta(prev_idx, branch);
+                            if (tot < c0) {
+                                c1 = c0;
+                                st1 = st0;
+                                m1 = m0;
+                                c0 = tot;
+                                st0 = nst;
+                                m0 = meta;
+                            } else if (tot < c1) {
+                                c1 = tot;
+                                st1 = nst;
+                                m1 = meta;
+                            }
+                        }
+                    }
+                    cands[tid] = .{ .key = keyOf(st0, c0), .meta = m0 };
+                    cands[tid + 256] = .{ .key = keyOf(st1, c1), .meta = m1 };
+                }
+            }
+
+            sortTop(&cands);
+            for (0..MAX_BEAM) |i| {
+                cur[i] = cands[i].key;
+                if (pass == 1) {
+                    const meta = cands[i].meta;
+                    prev_hist[t][i] = @intCast(meta & 0x7F);
+                    br_hist[t][i] = @intCast((meta >> 7) & 0xFFF);
+                }
+            }
+        }
+
+        if (pass == 0) {
+            s0 = stateOf(cur[0]) & state_mask;
+        } else {
+            var cur_idx: usize = 0;
+            var branch_by_t: [64]u16 = undefined;
+            var ti: usize = 64;
+            while (ti > 0) {
+                ti -= 1;
+                branch_by_t[ti] = br_hist[ti][cur_idx];
+                cur_idx = prev_hist[ti][cur_idx];
+            }
+
+            var fw_by_t: [64]u32 = undefined;
+            for (0..64) |tid| {
+                var win: u32 = 0;
+                for (0..4) |kk| {
+                    const st = (tid + 64 - (3 - kk)) & 63;
+                    win = (win << @intCast(ks)) | branch_by_t[st];
+                }
+                win &= 0xFF_FFFF;
+                var qv: [4]i8 = undefined;
+                const yf = yFor(target, tid);
+                const res = evalGenericStep(
+                    spec,
+                    &ca,
+                    &cb,
+                    win,
+                    k0For(tid & 3),
+                    v6.U24_K1[tid & 3],
+                    &yf,
+                    &qv,
+                );
+                fw_by_t[tid] = res.fw;
+                for (0..4) |v| q_out[tid * 4 + v] = qv[v];
+            }
+
+            for (0..wc) |wi| {
+                const bit_start = wi * 32;
+                const bit_end = @min(bit_start + 32, bc);
+                var cw: u32 = 0;
+                var ts = bit_start / ks;
+                while (ts * ks < bit_end) : (ts += 1) {
+                    const br: u32 = branch_by_t[ts];
+                    const s_lo = ts * ks;
+                    const s_hi = s_lo + ks;
+                    const ov_lo = @max(s_lo, bit_start);
+                    const ov_hi = @min(s_hi, bit_end);
+                    for (ov_lo..ov_hi) |p| {
+                        const b = (br >> @intCast(s_hi - 1 - p)) & 1;
+                        cw |= b << @intCast(bit_start + 31 - p);
+                    }
+                }
+                words_out[wi] = cw;
+            }
+
+            const fb = spec.f_bits;
+            if (fb > 0) {
+                const steps_per_word: usize = 8 / @as(usize, fb);
+                const lane_mask: u32 = if (fb == 1) 0x0101_0101 else 0x0303_0303;
+                for (0..n_fine) |wi| {
+                    var wval: u32 = 0;
+                    for (0..steps_per_word) |s| {
+                        const t = wi * steps_per_word + s;
+                        const shift: u5 = @intCast(@as(usize, fb) * s);
+                        wval |= (fw_by_t[t] & lane_mask) << shift;
+                    }
+                    words_out[wc + wi] = wval;
+                }
+            }
+        }
+    }
+}
+
 fn k0For(p: usize) u32 {
     return v6.U24_K0[p];
 }
@@ -712,7 +1079,7 @@ test "u24 tri encoder bytes decode to its own q" {
 
         var q: [256]i8 = undefined;
         var words: [32]u32 = undefined;
-        try encodeTriTile(
+        try encodeTile(
             allocator,
             cid,
             &target,
@@ -770,4 +1137,53 @@ test "gptq with identity inverse Hessian matches RTN codes" {
     defer b.deinit(allocator);
     try std.testing.expectEqualSlices(u32, a.codes, b.codes);
     try std.testing.expectEqualSlices(u8, a.tile_code_id, b.tile_code_id);
+}
+
+test "generic fine codecs decode to encoder q with finite MSE" {
+    const allocator = std.testing.allocator;
+    var prng = std.Random.DefaultPrng.init(23);
+    const rand = prng.random();
+
+    for ([_]u8{ 11, 12, 15 }) |cid| {
+        const spec = try v6.codeSpec(cid);
+        var target: [256]f32 = undefined;
+        for (&target) |*x| x.* = rand.floatNorm(f32) * 5.196;
+
+        var q: [256]i8 = undefined;
+        var words: [32]u32 = undefined;
+        try encodeTile(allocator, cid, &target, &q, words[0..spec.n_words]);
+
+        var decoded: [256]i8 = undefined;
+        try v6.decodeTileV6(cid, words[0..spec.n_words], null, null, true, &decoded);
+        try std.testing.expectEqualSlices(i8, &q, &decoded);
+
+        var err: f64 = 0;
+        for (target, q) |x, y| {
+            const d = @as(f64, x) - @as(f64, @floatFromInt(y));
+            err += d * d;
+        }
+        const mse = err / 256.0;
+        try std.testing.expect(std.math.isFinite(mse));
+        try std.testing.expect(mse < 16.0);
+    }
+}
+
+test "encodeMatrixBlk accepts generic codecs without batch" {
+    const allocator = std.testing.allocator;
+    const rows: usize = 16;
+    const cols: usize = 128;
+    var data: [rows * cols]f32 = undefined;
+    for (&data, 0..) |*x, i| {
+        x.* = @as(f32, @floatFromInt(@as(i32, @intCast((i * 13) % 29)) - 14)) / 5.0;
+    }
+    for ([_]u8{ 11, 12, 15 }) |cid| {
+        const spec = try v6.codeSpec(cid);
+        var enc = try encodeMatrixBlk(allocator, cid, rows, cols, &data, 0);
+        defer enc.deinit(allocator);
+        const n_kt = cols / 16;
+        try std.testing.expectEqual(@as(usize, 1), enc.tile_code_id.len);
+        try std.testing.expectEqual(cid, enc.tile_code_id[0]);
+        try std.testing.expectEqual(n_kt * @as(usize, spec.n_words), enc.codes.len);
+        try std.testing.expectEqual(rows, enc.row_scale.len);
+    }
 }

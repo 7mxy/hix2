@@ -69,11 +69,6 @@ pub fn build(b: *std.Build) void {
         .target = target,
         .optimize = optimize,
     });
-    const safetensors = b.createModule(.{
-        .root_source_file = b.path("../../src/loader/safetensors.zig"),
-        .target = target,
-        .optimize = optimize,
-    });
     const hi2_v5 = b.createModule(.{
         .root_source_file = b.path("../../src/loader/hi2_v5.zig"),
         .target = target,
@@ -121,6 +116,19 @@ pub fn build(b: *std.Build) void {
         .target = target,
         .optimize = optimize,
     });
+    const port_v5 = b.createModule(.{
+        .root_source_file = b.path("../../src/quantizer/port/v5.zig"),
+        .target = target,
+        .optimize = optimize,
+    });
+    port_v5.addImport("hi2_v5", hi2_v5);
+    port_v5.addImport("kir_compute", kir_compute);
+    const port_hi4 = b.createModule(.{
+        .root_source_file = b.path("../../src/quantizer/port/hi4.zig"),
+        .target = target,
+        .optimize = optimize,
+    });
+    port_hi4.addImport("kir_compute", kir_compute);
     const port_qad_v6 = b.createModule(.{
         .root_source_file = b.path("../../src/quantizer/port/qad_v6.zig"),
         .target = target,
@@ -134,67 +142,20 @@ pub fn build(b: *std.Build) void {
         .target = target,
         .optimize = optimize,
     });
-    const port_streaming_v6 = b.createModule(.{
-        .root_source_file = b.path("../../src/quantizer/port/streaming_v6.zig"),
-        .target = target,
-        .optimize = optimize,
-    });
-    port_streaming_v6.addImport("hi2_v6", v6);
-    port_streaming_v6.addImport("hi2_v6_profiles", v6_profiles);
     const port_moe_transform = b.createModule(.{
         .root_source_file = b.path("../../src/quantizer/port/moe_transform.zig"),
         .target = target,
         .optimize = optimize,
     });
-    const port_pipeline = b.createModule(.{
-        .root_source_file = b.path("../../src/quantizer/port/pipeline.zig"),
-        .target = target,
-        .optimize = optimize,
-        .link_libc = true,
-    });
-    const port_export_quality = b.createModule(.{
-        .root_source_file = b.path("../../src/quantizer/port/export_quality.zig"),
-        .target = target,
-        .optimize = optimize,
-    });
-    port_export_quality.addImport("hi2_v6", v6);
-    port_export_quality.addImport("hi2_v6_profiles", v6_profiles);
-    const port_conformance = b.createModule(.{
-        .root_source_file = b.path("../../src/quantizer/port/conformance.zig"),
-        .target = target,
-        .optimize = optimize,
-    });
-    port_conformance.addImport("hi2_v6", v6);
-    port_conformance.addImport("safetensors", safetensors);
-    port_conformance.addImport("safetensors_write", sfw);
-    port_conformance.addImport("hi2_v5", hi2_v5);
-    port_conformance.addImport("kir_compute", kir_compute);
-    const port_v5 = b.createModule(.{
-        .root_source_file = b.path("../../src/quantizer/port/v5.zig"),
-        .target = target,
-        .optimize = optimize,
-    });
-    port_v5.addImport("hi2_v5", hi2_v5);
-    port_v5.addImport("kir_compute", kir_compute);
-    const port_hi4 = b.createModule(.{
-        .root_source_file = b.path("../../src/quantizer/port/hi4.zig"),
-        .target = target,
-        .optimize = optimize,
-    });
-    port_hi4.addImport("hi2_v6", v6);
-    port_hi4.addImport("hi2_v6_profiles", v6_profiles);
-    port_hi4.addImport("kir_compute", kir_compute);
     const port_mod = b.createModule(.{
         .root_source_file = b.path("../../src/quantizer/port/mod.zig"),
         .target = target,
         .optimize = optimize,
         .link_libc = true,
     });
-    port_mod.addImport("hi2_v6", v6);
-    port_mod.addImport("hi2_v6_profiles", v6_profiles);
-    port_mod.addImport("safetensors", safetensors);
-    port_mod.addImport("safetensors_write", sfw);
     port_mod.addImport("hi2_v5", hi2_v5);
+    port_mod.addImport("hi2_v6", v6);
+    port_mod.addImport("safetensors_write", sfw);
     // The root executable also pulls hi2_v62, which owns
     // src/quantizer/kir_compute.zig through a relative import. Give the
     // aggregate port module an isolated copy so both can share one build.
@@ -286,16 +247,8 @@ pub fn build(b: *std.Build) void {
     test_step.dependOn(&b.addRunArtifact(port_qad_v6_tests).step);
     const port_calib_tests = b.addTest(.{ .root_module = port_calib });
     test_step.dependOn(&b.addRunArtifact(port_calib_tests).step);
-    const port_streaming_v6_tests = b.addTest(.{ .root_module = port_streaming_v6 });
-    test_step.dependOn(&b.addRunArtifact(port_streaming_v6_tests).step);
     const port_moe_transform_tests = b.addTest(.{ .root_module = port_moe_transform });
     test_step.dependOn(&b.addRunArtifact(port_moe_transform_tests).step);
-    const port_pipeline_tests = b.addTest(.{ .root_module = port_pipeline });
-    test_step.dependOn(&b.addRunArtifact(port_pipeline_tests).step);
-    const port_export_quality_tests = b.addTest(.{ .root_module = port_export_quality });
-    test_step.dependOn(&b.addRunArtifact(port_export_quality_tests).step);
-    const port_conformance_tests = b.addTest(.{ .root_module = port_conformance });
-    test_step.dependOn(&b.addRunArtifact(port_conformance_tests).step);
     const port_v5_tests = b.addTest(.{ .root_module = port_v5 });
     test_step.dependOn(&b.addRunArtifact(port_v5_tests).step);
     const port_hi4_tests = b.addTest(.{ .root_module = port_hi4 });

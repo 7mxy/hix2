@@ -6,9 +6,8 @@
 //!
 //! Architecture:
 //! - HIX2-KIR input rotation/signs use the shared `kir_compute` primitives.
-//! - HI4 tensor eligibility delegates to the shared v6 eligibility primitive
-//!   in `calib.zig` and the shared v6 hard-exclude matcher in `streaming_v6.zig`;
-//!   pattern parsing stays injected.
+//! - HI4 tensor eligibility preserves the shared v6 eligibility rules and
+//!   hard-exclude matcher locally; pattern parsing stays injected.
 //! - This module owns only HI4-specific codec math: E4M3 stage-2 scales, int4
 //!   nibble packing/W4A4 lane semantics, 16-level TCQ tables/Viterbi, A8 escape
 //!   encode/decode, asymmetric int4 activation QAD, the HI4 wire tensor set,
@@ -29,8 +28,6 @@
 
 const std = @import("std");
 const kir = @import("kir_compute");
-const calib = @import("calib.zig");
-const streaming = @import("streaming_v6.zig");
 
 pub const HI4_VERSION: []const u8 = "hi4-v0";
 pub const HI4_QUANT_METHOD: []const u8 = "hi4";
@@ -2766,18 +2763,145 @@ pub fn exportReportFromJson(
 // HI4 tensor eligibility (shared v6 eligibility primitives)
 // ---------------------------------------------------------------------------
 
-pub const TensorMeta = calib.TensorMeta;
-pub const NamePredicate = calib.NamePredicate;
+pub const TILE_H_V6: usize = 16;
+pub const DEFAULT_ROT_IN: usize = 128;
+
+pub const NamePredicate = struct {
+    ctx: ?*anyopaque = null,
+    func: *const fn (ctx: ?*anyopaque, name: []const u8) bool,
+
+    pub fn matches(self: NamePredicate, name: []const u8) bool {
+        return self.func(self.ctx, name);
+    }
+};
+
+pub const TensorMeta = struct {
+    name: []const u8,
+    rank: usize = 2,
+    rows: usize = 0,
+    cols: usize = 0,
+    is_floating: bool = true,
+};
+
+pub const V6EligibilityOptions = struct {
+    include: ?NamePredicate = null,
+    exclude: ?NamePredicate = null,
+    hard_exclude: ?NamePredicate = null,
+    plain6_include: ?NamePredicate = null,
+    tier6_include: ?NamePredicate = null,
+    plain8_include: ?NamePredicate = null,
+    row_table_include: ?NamePredicate = null,
+    rot_in: usize = DEFAULT_ROT_IN,
+};
+
+/// HI2 v6.2 linear eligibility from `export_v6.is_eligible_v6`:
+/// rows % 16 == 0 (nonempty), cols % rot_in == 0, with hard-exclude and tier
+/// override predicates. Pattern matching stays an injected predicate.
+pub fn isEligibleV6Tensor(
+    meta: TensorMeta,
+    options: V6EligibilityOptions,
+) bool {
+    if (meta.rank != 2) return false;
+    if (!std.mem.endsWith(u8, meta.name, ".weight")) return false;
+    if (!meta.is_floating) return false;
+    if (meta.cols == 0 or options.rot_in == 0) return false;
+    if ((meta.cols % options.rot_in) != 0) return false;
+    if (meta.rows < TILE_H_V6 or (meta.rows % TILE_H_V6) != 0) return false;
+    if (options.row_table_include) |pred| {
+        if (pred.matches(meta.name)) return false;
+    }
+    if (options.hard_exclude) |pred| {
+        if (pred.matches(meta.name)) return false;
+    }
+    if (options.include) |pred| {
+        if (!pred.matches(meta.name)) return false;
+    }
+    if (options.plain8_include) |pred| {
+        if (pred.matches(meta.name)) return true;
+    }
+    if (options.tier6_include) |pred| {
+        if (pred.matches(meta.name)) return true;
+    }
+    if (options.plain6_include) |pred| {
+        if (pred.matches(meta.name)) return true;
+    }
+    if (options.exclude) |pred| {
+        return !pred.matches(meta.name);
+    }
+    return true;
+}
+
+fn endsWithWordDot(name: []const u8, word: []const u8) bool {
+    if (std.mem.startsWith(u8, name, word) and name.len > word.len and name[word.len] == '.') return true;
+    var start: usize = 0;
+    while (start < name.len) {
+        const pos = std.mem.indexOfPos(u8, name, start, word) orelse return false;
+        const prev_ok = pos > 0 and name[pos - 1] == '.';
+        const end = pos + word.len;
+        const next_ok = end < name.len and name[end] == '.';
+        if (prev_ok and next_ok) return true;
+        start = pos + 1;
+    }
+    return false;
+}
+
+fn hasNgramShard(name: []const u8) bool {
+    const needle = "ngram_embedding.shard_";
+    const pos = std.mem.indexOf(u8, name, needle) orelse return false;
+    const after = pos + needle.len;
+    if (after >= name.len or !std.ascii.isDigit(name[after])) return false;
+    return true;
+}
+
+/// Shared v6 hard-exclude matcher from `streaming_v6.hardExcludeV6Matcher`.
+fn matchHardExcludeV6Core(name: []const u8) bool {
+    const constants = [_][]const u8{
+        "norm",
+        "router",
+        "indexer",
+        "conv1d",
+        "hyper_connection",
+        "shared_expert_gate",
+        "engram_layer.multi_head_embedding",
+        "hc_head",
+        "hc_attn_layer",
+        "hc_mlp_layer",
+        "attn_hc",
+        "ffn_hc",
+    };
+    for (constants) |needle| {
+        if (std.mem.indexOf(u8, name, needle) != null) return true;
+    }
+    if (std.mem.endsWith(u8, name, ".mlp.gate") or std.mem.endsWith(u8, name, ".mlp.gate.weight")) return true;
+    if (std.mem.endsWith(u8, name, ".in_proj_a") or std.mem.endsWith(u8, name, ".in_proj_a.weight") or
+        std.mem.endsWith(u8, name, ".in_proj_b") or std.mem.endsWith(u8, name, ".in_proj_b.weight"))
+    {
+        return true;
+    }
+    if (std.mem.indexOf(u8, name, ".ple.key_proj") != null or
+        std.mem.indexOf(u8, name, ".ple.value_proj") != null or
+        std.mem.indexOf(u8, name, ".ple.conv1d") != null)
+    {
+        return true;
+    }
+    const boundary_words = [_][]const u8{ "visual", "mtp", "vit", "vision_tower", "dfly_layers" };
+    for (boundary_words) |w| {
+        if (endsWithWordDot(name, w)) return true;
+    }
+    if (hasNgramShard(name)) return true;
+    if (std.mem.endsWith(u8, name, ".bias")) return true;
+    return false;
+}
 
 fn matchHardExcludeV6(_: ?*anyopaque, name: []const u8) bool {
-    return streaming.hardExcludeV6Matcher().matches(name);
+    return matchHardExcludeV6Core(name);
 }
 
 pub fn defaultHardExcludeV6Predicate() NamePredicate {
     return .{ .func = &matchHardExcludeV6 };
 }
 
-/// HI4 linear eligibility: delegates to the shared v6 eligibility rules with
+/// HI4 linear eligibility: applies the shared v6 eligibility rules with
 /// `rot_in = 128`, injected include/exclude predicates, and the shared v6
 /// hard-exclude matcher (mirrors `hi4_export._eligible_modules`).
 pub fn isEligibleHi4Tensor(
@@ -2785,7 +2909,7 @@ pub fn isEligibleHi4Tensor(
     include: ?NamePredicate,
     exclude: ?NamePredicate,
 ) bool {
-    return calib.isEligibleV6Tensor(meta, .{
+    return isEligibleV6Tensor(meta, .{
         .include = include,
         .exclude = exclude,
         .hard_exclude = defaultHardExcludeV6Predicate(),

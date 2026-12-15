@@ -2309,19 +2309,17 @@ test "metal batch codecs decode to q" {
 
 const LoadedTestFields = struct {
     allocator: std.mem.Allocator,
-    sf: port.pipeline.SafetensorsFile,
-    tensors: std.ArrayList(port.pipeline.Tensor),
-    fields: std.ArrayList(hi4.TensorField),
+    bytes: []u8,
+    arena: std.heap.ArenaAllocator,
+    fields: []hi4.TensorField,
 
     fn deinit(self: *LoadedTestFields) void {
-        self.fields.deinit(self.allocator);
-        for (self.tensors.items) |*t| t.deinit();
-        self.tensors.deinit(self.allocator);
-        self.sf.deinit();
+        self.arena.deinit();
+        self.allocator.free(self.bytes);
     }
 
     fn field(self: *const LoadedTestFields, name: []const u8) ?*const hi4.TensorField {
-        for (self.fields.items) |*f| {
+        for (self.fields) |*f| {
             if (std.mem.eql(u8, f.name, name)) return f;
         }
         return null;
@@ -2333,36 +2331,82 @@ fn readSafetensorsFields(
     io: std.Io,
     path: []const u8,
 ) !LoadedTestFields {
-    var sf = try port.pipeline.SafetensorsFile.open(allocator, io, path);
-    errdefer sf.deinit();
-    var tensors = std.ArrayList(port.pipeline.Tensor).empty;
-    errdefer {
-        for (tensors.items) |*t| t.deinit();
-        tensors.deinit(allocator);
-    }
-    var fields = std.ArrayList(hi4.TensorField).empty;
-    errdefer fields.deinit(allocator);
-    var it = sf.entries.iterator();
+    const bytes = try std.Io.Dir.cwd().readFileAlloc(io, path, allocator, .limited(1 << 30));
+    errdefer allocator.free(bytes);
+    if (bytes.len < 8) return error.InvalidSafetensors;
+    const header_len_u64 = std.mem.readInt(u64, bytes[0..8], .little);
+    if (header_len_u64 > 256 * 1024 * 1024) return error.InvalidSafetensors;
+    const header_len: usize = @intCast(header_len_u64);
+    if (8 + header_len > bytes.len) return error.InvalidSafetensors;
+    const payload_start = 8 + header_len;
+
+    var arena = std.heap.ArenaAllocator.init(allocator);
+    errdefer arena.deinit();
+    const aa = arena.allocator();
+    const parsed = try std.json.parseFromSlice(std.json.Value, aa, bytes[8..payload_start], .{});
+    const root = switch (parsed.value) {
+        .object => |obj| obj,
+        else => return error.InvalidSafetensors,
+    };
+    var fields: std.ArrayList(hi4.TensorField) = .empty;
+    var it = root.iterator();
     while (it.next()) |entry| {
         const name = entry.key_ptr.*;
-        var t = try sf.loadTensor(allocator, name);
-        tensors.append(allocator, t) catch |err| {
-            t.deinit();
-            return err;
+        if (std.mem.eql(u8, name, "__metadata__")) continue;
+        const obj = switch (entry.value_ptr.*) {
+            .object => |o| o,
+            else => return error.InvalidSafetensors,
         };
-        const stored = &tensors.items[tensors.items.len - 1];
-        try fields.append(allocator, .{
+        const dtype_str = switch (obj.get("dtype") orelse return error.InvalidSafetensors) {
+            .string => |s| s,
+            else => return error.InvalidSafetensors,
+        };
+        const shape_arr = switch (obj.get("shape") orelse return error.InvalidSafetensors) {
+            .array => |a| a,
+            else => return error.InvalidSafetensors,
+        };
+        const shape = try aa.alloc(usize, shape_arr.items.len);
+        for (shape_arr.items, 0..) |dim_v, i| {
+            const dim_i = switch (dim_v) {
+                .integer => |v| v,
+                else => return error.InvalidSafetensors,
+            };
+            if (dim_i < 0) return error.InvalidSafetensors;
+            shape[i] = @intCast(dim_i);
+        }
+        const off_arr = switch (obj.get("data_offsets") orelse return error.InvalidSafetensors) {
+            .array => |a| a,
+            else => return error.InvalidSafetensors,
+        };
+        if (off_arr.items.len != 2) return error.InvalidSafetensors;
+        const off0_i = switch (off_arr.items[0]) {
+            .integer => |v| v,
+            else => return error.InvalidSafetensors,
+        };
+        const off1_i = switch (off_arr.items[1]) {
+            .integer => |v| v,
+            else => return error.InvalidSafetensors,
+        };
+        if (off0_i < 0 or off1_i < off0_i) return error.InvalidSafetensors;
+        const off0: usize = @intCast(off0_i);
+        const off1: usize = @intCast(off1_i);
+        if (off1 > bytes.len - payload_start) return error.InvalidSafetensors;
+        const data = try aa.alignedAlloc(u8, .fromByteUnits(8), off1 - off0);
+        @memcpy(data, bytes[payload_start + off0 .. payload_start + off1]);
+        const field = hi4.TensorField{
             .name = name,
-            .dtype = try hi4.FieldDType.fromSafetensorsName(stored.dtype.name()),
-            .shape = stored.shape,
-            .data = stored.data[0..],
-        });
+            .dtype = try hi4.FieldDType.fromSafetensorsName(dtype_str),
+            .shape = shape,
+            .data = data,
+        };
+        try field.validateBytes();
+        try fields.append(aa, field);
     }
     return .{
         .allocator = allocator,
-        .sf = sf,
-        .tensors = tensors,
-        .fields = fields,
+        .bytes = bytes,
+        .arena = arena,
+        .fields = try fields.toOwnedSlice(aa),
     };
 }
 
@@ -2445,7 +2489,7 @@ test "quantize-tensor hi4 output loads finite through loadDequantizedHi4" {
     try std.testing.expect(loaded.field("layer.hi4_rot_signs") != null);
 
     const cfg = "{\"quantization_config\":{\"quant_method\":\"hi4\",\"version\":\"hi4-v0\",\"rotation\":\"had\"}}";
-    var state = try hi4.loadDequantizedHi4(allocator, cfg, loaded.fields.items);
+    var state = try hi4.loadDequantizedHi4(allocator, cfg, loaded.fields);
     defer state.deinit();
     const weight = (try state.getF32("layer.weight")) orelse return error.MissingLoadedWeight;
     try std.testing.expectEqual(rows * cols, weight.len);
@@ -2565,7 +2609,7 @@ test "quantize-model hi4 writes tensor layout, config, and report manifest" {
     const embed_field = loaded.field("model.embed_tokens.weight") orelse return error.MissingEmbedField;
     try std.testing.expectEqualSlices(u8, std.mem.sliceAsBytes(&embed), embed_field.data);
 
-    var state = try hi4.loadDequantizedHi4(allocator, out_cfg_bytes, loaded.fields.items);
+    var state = try hi4.loadDequantizedHi4(allocator, out_cfg_bytes, loaded.fields);
     defer state.deinit();
     const loaded_weight = (try state.getF32("model.layers.0.self_attn.q_proj.weight")) orelse
         return error.MissingLoadedWeight;

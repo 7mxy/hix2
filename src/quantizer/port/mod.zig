@@ -14,3 +14,4 @@ pub const pipeline = @import("pipeline.zig");
 pub const export_quality = @import("export_quality.zig");
 pub const conformance = @import("conformance.zig");
 pub const v5 = @import("v5.zig");
+pub const hi4 = @import("hi4.zig");

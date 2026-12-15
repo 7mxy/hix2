@@ -176,6 +176,14 @@ pub fn build(b: *std.Build) void {
     });
     port_v5.addImport("hi2_v5", hi2_v5);
     port_v5.addImport("kir_compute", kir_compute);
+    const port_hi4 = b.createModule(.{
+        .root_source_file = b.path("../../src/quantizer/port/hi4.zig"),
+        .target = target,
+        .optimize = optimize,
+    });
+    port_hi4.addImport("hi2_v6", v6);
+    port_hi4.addImport("hi2_v6_profiles", v6_profiles);
+    port_hi4.addImport("kir_compute", kir_compute);
     const port_mod = b.createModule(.{
         .root_source_file = b.path("../../src/quantizer/port/mod.zig"),
         .target = target,
@@ -277,6 +285,8 @@ pub fn build(b: *std.Build) void {
     test_step.dependOn(&b.addRunArtifact(port_conformance_tests).step);
     const port_v5_tests = b.addTest(.{ .root_module = port_v5 });
     test_step.dependOn(&b.addRunArtifact(port_v5_tests).step);
+    const port_hi4_tests = b.addTest(.{ .root_module = port_hi4 });
+    test_step.dependOn(&b.addRunArtifact(port_hi4_tests).step);
     const port_mod_tests = b.addTest(.{ .root_module = port_mod });
     test_step.dependOn(&b.addRunArtifact(port_mod_tests).step);
 

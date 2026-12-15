@@ -2,9 +2,11 @@
 // SPDX-FileCopyrightText: Copyright contributors to the hix2 project
 const std = @import("std");
 const q = @import("hi2_v62");
-const st = @import("safetensors_portable");
+const sfp = @import("safetensors_portable");
 const sw = @import("safetensors_write");
+const shards = @import("safetensors_shards");
 const v6 = @import("hi2_v6");
+const profiles = @import("hi2_v6_profiles");
 const hq = @import("hi2_hessian");
 const build_options = @import("build_options");
 test { _ = hq; }
@@ -196,6 +198,7 @@ const QuantCli = struct {
     target_bpw_set: bool = false,
     target_bpw: f64 = 2.5,
     target_bpw_text: []const u8 = "2.5",
+    shard_bytes: ?usize = null,
 
     fn deinit(self: *QuantCli, allocator: std.mem.Allocator) void {
         self.positional.deinit(allocator);
@@ -211,6 +214,7 @@ const QuantOptions = struct {
     target_bpw: f64 = 2.5,
     target_bpw_text: []const u8 = "2.5",
     codec_id: u8 = 2,
+    shard_bytes: ?usize = null,
 };
 
 fn parseQadToken(s: []const u8) !bool {
@@ -233,6 +237,13 @@ fn parseTargetBpwToken(s: []const u8) !f64 {
         return error.InvalidValueForTargetBpwOption;
     if (!std.math.isFinite(value) or value <= 0)
         return error.InvalidValueForTargetBpwOption;
+    return value;
+}
+
+fn parseShardBytesToken(s: []const u8) !usize {
+    const value = std.fmt.parseInt(usize, s, 10) catch
+        return error.InvalidValueForShardBytesOption;
+    if (value == 0) return error.InvalidValueForShardBytesOption;
     return value;
 }
 
@@ -315,6 +326,17 @@ fn parseQuantCli(allocator: std.mem.Allocator, raw: []const []const u8) !QuantCl
             cli.target_bpw = try parseTargetBpwToken(v);
             cli.target_bpw_set = true;
             cli.target_bpw_text = v;
+        } else if (std.mem.eql(u8, a, "--shard-bytes") or
+            std.mem.eql(u8, a, "--shard_bytes"))
+        {
+            if (i + 1 >= raw.len) return error.MissingValueForShardBytesOption;
+            i += 1;
+            cli.shard_bytes = try parseShardBytesToken(raw[i]);
+        } else if (std.mem.startsWith(u8, a, "--shard-bytes=") or
+            std.mem.startsWith(u8, a, "--shard_bytes="))
+        {
+            const eq = std.mem.indexOfScalar(u8, a, '=').?;
+            cli.shard_bytes = try parseShardBytesToken(a[eq + 1 ..]);
         } else if (std.mem.startsWith(u8, a, "--")) {
             std.debug.print("quantizer error: unknown option {s}\n", .{a});
             return error.UnknownOptionForQuantizerCli;
@@ -325,26 +347,20 @@ fn parseQuantCli(allocator: std.mem.Allocator, raw: []const []const u8) !QuantCl
     return cli;
 }
 
+const OUTPUT_FORMAT_VERSION: profiles.FormatVersion = .v6_2;
+
 fn resolveAutoBlkK(target_bpw: f64) !u32 {
     if (target_bpw < 3.0) return 0;
     return 128;
 }
 
-pub fn codecIdForTargetBpw(target_bpw: f64) !u8 {
-    if (target_bpw <= 2.5) return 2;
-    if (target_bpw >= 3.0) return 8;
-    if (@abs(target_bpw - 2.75) <= 1e-9) return 5;
-    std.debug.print(
-        "quantizer error: target_bpw {d} is not a supported codec point (u24_tri_f1_k2p75_d4 is 2.75); use <=2.5, 2.75, or >=3.0\n",
-        .{target_bpw},
-    );
-    return error.Codec2p75RequiresFineBits;
-}
-
 fn resolveQuantOptions(cli: *const QuantCli, required: usize) !QuantOptions {
     const optional = cli.positional.items[required..];
     if (optional.len > 4) return error.TooManyPositionalArgumentsForQuantizerCli;
-    var opts = QuantOptions{ .allow_nonproduction = cli.allow_nonproduction };
+    var opts = QuantOptions{
+        .allow_nonproduction = cli.allow_nonproduction,
+        .shard_bytes = cli.shard_bytes,
+    };
     if (optional.len > 0) {
         const spec = try parseBlkKToken(optional[0]);
         opts.blk_k_auto = spec.is_auto;
@@ -372,7 +388,7 @@ fn resolveQuantOptions(cli: *const QuantCli, required: usize) !QuantOptions {
         opts.target_bpw = cli.target_bpw;
         opts.target_bpw_text = cli.target_bpw_text;
     }
-    opts.codec_id = try codecIdForTargetBpw(opts.target_bpw);
+    opts.codec_id = try profiles.codecIdForBpw(opts.target_bpw);
     if (opts.blk_k_auto) opts.blk_k = try resolveAutoBlkK(opts.target_bpw);
     return opts;
 }
@@ -382,6 +398,14 @@ fn enforceProductionPolicy(opts: *const QuantOptions) !void {
         std.debug.print("production policy error: qad=0 requires --allow-nonproduction\n", .{});
         return error.ProductionQadOptionRequiresAllowNonproduction;
     }
+}
+
+fn shardOutputDir(allocator: std.mem.Allocator, out_path: []const u8) ![]u8 {
+    if (std.mem.endsWith(u8, out_path, ".safetensors")) {
+        const parent = std.fs.path.dirname(out_path) orelse ".";
+        return allocator.dupe(u8, if (parent.len == 0) "." else parent);
+    }
+    return allocator.dupe(u8, out_path);
 }
 
 fn computeHessianInverse(
@@ -440,7 +464,7 @@ pub fn main(init: std.process.Init) !void {
     }
     if (std.mem.eql(u8, cmd, "inspect")) {
         const path = args.next() orelse return error.MissingPath;
-        var sf = try st.SafetensorsFile.open(alloc, init.io, path);
+        var sf = try sfp.SafetensorsFile.open(alloc, init.io, path);
         defer sf.deinit();
         for (sf.tensors) |tm| {
             std.debug.print("{s}\t{s}\t[", .{ tm.name, tm.dtype.name() });
@@ -466,6 +490,8 @@ pub fn main(init: std.process.Init) !void {
         const out_path = cli.positional.items[2];
         const opts = try resolveQuantOptions(&cli, 3);
         try enforceProductionPolicy(&opts);
+        if (opts.shard_bytes != null) return error.ShardBytesOptionOnlySupportedForQuantizeModel;
+        _ = try profiles.requireWritableVersion(OUTPUT_FORMAT_VERSION);
         const cid = opts.codec_id;
         const blk_k = opts.blk_k;
         const do_qad = opts.qad;
@@ -473,7 +499,7 @@ pub fn main(init: std.process.Init) !void {
         var metal_batch = try maybeMetalBatch(alloc, init.io, cid);
         defer if (metal_batch) |*m| m.deinit(alloc);
         const batch: ?q.BatchEncoder = if (metal_batch) |*m| m.encoder() else null;
-        var sf = try st.SafetensorsFile.open(alloc, init.io, path);
+        var sf = try sfp.SafetensorsFile.open(alloc, init.io, path);
         defer sf.deinit();
         const meta = sf.get(tensor_name) orelse return error.TensorNotFound;
         if (meta.ndim != 2) return error.Expected2D;
@@ -554,6 +580,7 @@ pub fn main(init: std.process.Init) !void {
         const out_cfg = cli.positional.items[3];
         const opts = try resolveQuantOptions(&cli, 4);
         try enforceProductionPolicy(&opts);
+        const out_profile = try profiles.requireWritableVersion(OUTPUT_FORMAT_VERSION);
         const cid = opts.codec_id;
         const blk_k = opts.blk_k;
         const do_qad = opts.qad;
@@ -576,7 +603,7 @@ pub fn main(init: std.process.Init) !void {
         defer {
             if (hess_hinv) |h| alloc.free(h);
         }
-        var sf = try st.SafetensorsFile.open(alloc, init.io, src_st);
+        var sf = try sfp.SafetensorsFile.open(alloc, init.io, src_st);
         defer sf.deinit();
 
         var fields = std.ArrayList(sw.Field).empty;
@@ -660,7 +687,18 @@ pub fn main(init: std.process.Init) !void {
             nq += 1;
             std.debug.print("quantized {s} [{d},{d}]\n", .{ meta.name, rows, cols });
         }
-        try sw.write(alloc, init.io, out_st, fields.items);
+        var shard_plan: ?shards.Plan = null;
+        defer if (shard_plan) |*p| p.deinit();
+        var shard_dir_owned: ?[]u8 = null;
+        defer if (shard_dir_owned) |d| alloc.free(d);
+        if (opts.shard_bytes) |budget_bytes| {
+            const shard_dir = try shardOutputDir(alloc, out_st);
+            shard_dir_owned = shard_dir;
+            try std.Io.Dir.cwd().createDirPath(init.io, shard_dir);
+            shard_plan = try shards.writeShards(alloc, init.io, shard_dir, fields.items, budget_bytes);
+        } else {
+            try sw.write(alloc, init.io, out_st, fields.items);
+        }
 
         const cfg_data = try std.Io.Dir.cwd().readFileAlloc(init.io, src_cfg, alloc, .limited(4 * 1024 * 1024));
         defer alloc.free(cfg_data);
@@ -670,11 +708,11 @@ pub fn main(init: std.process.Init) !void {
             try std.fmt.bufPrint(&blk_suffix_buf, ",\"blk_k\":{d}", .{blk_k})
         else
             "";
-        const codec_spec = try v6.codeSpec(cid);
+        const codec_spec = try profiles.codecById(cid);
         const qcfg = try std.fmt.allocPrint(
             alloc,
-            ",\"quantization_config\":{{\"quant_method\":\"hi2\",\"format_version\":\"6.2\",\"codebook\":\"u24_trellis\",\"profile\":\"quality\",\"transform\":\"fwht_1d\",\"activation_quant\":\"pertok_sym_int8\",\"outer_svh\":true,\"rot_in\":128,\"rot_out\":1,\"col_seed\":305419896,\"row_seed\":2654435769,\"tile\":[16,16],\"requires\":[\"{s}\"],\"target_bpw\":{s},\"rounding\":\"nearest\",\"qad\":{s},\"tile_alloc\":\"error_v1\"{s}}}",
-            .{ codec_spec.name, opts.target_bpw_text, if (do_qad) "true" else "false", blk_suffix },
+            ",\"quantization_config\":{{\"quant_method\":\"hi2\",\"format_version\":\"{s}\",\"codebook\":\"u24_trellis\",\"profile\":\"quality\",\"transform\":\"fwht_1d\",\"activation_quant\":\"pertok_sym_int8\",\"outer_svh\":true,\"rot_in\":128,\"rot_out\":1,\"col_seed\":305419896,\"row_seed\":2654435769,\"tile\":[16,16],\"requires\":[\"{s}\"],\"target_bpw\":{s},\"rounding\":\"nearest\",\"qad\":{s},\"tile_alloc\":\"error_v1\"{s}}}",
+            .{ out_profile.canonicalVersion(), codec_spec.name, opts.target_bpw_text, if (do_qad) "true" else "false", blk_suffix },
         );
         defer alloc.free(qcfg);
         var out_cfg_data = std.ArrayList(u8).empty;
@@ -688,7 +726,13 @@ pub fn main(init: std.process.Init) !void {
             try std.Io.Dir.cwd().createFile(init.io, out_cfg, .{});
         defer cf.close(init.io);
         try cf.writeStreamingAll(init.io, out_cfg_data.items);
-        std.debug.print("wrote {s} and {s}: {d} quantized, {d} copied\n", .{ out_st, out_cfg, nq, ncopy });
+        if (shard_plan) |plan| {
+            std.debug.print("wrote {s} ({d} shards) and {s}: {d} quantized, {d} copied\n", .{
+                shard_dir_owned.?, plan.shardCount(), out_cfg, nq, ncopy,
+            });
+        } else {
+            std.debug.print("wrote {s} and {s}: {d} quantized, {d} copied\n", .{ out_st, out_cfg, nq, ncopy });
+        }
         return;
     }
     if (std.mem.eql(u8, cmd, "encode-row")) {
@@ -700,7 +744,7 @@ pub fn main(init: std.process.Init) !void {
         const col_s = args.next() orelse "0";
         const row = try std.fmt.parseInt(usize, row_s, 10);
         const col = try std.fmt.parseInt(usize, col_s, 10);
-        var sf = try st.SafetensorsFile.open(alloc, init.io, path);
+        var sf = try sfp.SafetensorsFile.open(alloc, init.io, path);
         defer sf.deinit();
         const meta = sf.get(tensor_name) orelse return error.TensorNotFound;
         if (meta.ndim != 2) return error.Expected2D;
@@ -763,6 +807,30 @@ pub fn main(init: std.process.Init) !void {
         return;
     }
     std.debug.print("usage: hi2-zig selftest\n", .{});
+}
+
+test "parseQuantCli accepts shard-bytes options" {
+    const allocator = std.testing.allocator;
+    var cli = try parseQuantCli(allocator, &.{
+        "src.safetensors", "config.json", "out.safetensors", "out.json", "--shard-bytes", "4096",
+    });
+    defer cli.deinit(allocator);
+    try std.testing.expectEqual(@as(?usize, 4096), cli.shard_bytes);
+    const opts = try resolveQuantOptions(&cli, 4);
+    try std.testing.expectEqual(@as(?usize, 4096), opts.shard_bytes);
+
+    var cli_eq = try parseQuantCli(allocator, &.{
+        "src.safetensors", "config.json", "out.safetensors", "out.json", "--shard-bytes=8192",
+    });
+    defer cli_eq.deinit(allocator);
+    try std.testing.expectEqual(@as(?usize, 8192), cli_eq.shard_bytes);
+
+    try std.testing.expectError(
+        error.InvalidValueForShardBytesOption,
+        parseQuantCli(allocator, &.{
+            "src.safetensors", "config.json", "out.safetensors", "out.json", "--shard-bytes", "0",
+        }),
+    );
 }
 
 test "encodeMatrixBlkWith collects all tiles into one batch call" {

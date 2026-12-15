@@ -75,3 +75,7 @@ HI2_METAL=1 ./zig-out/bin/hi2-zig quantize-model SRC.safetensors CONFIG.json OUT
 
 2.75 -> `u24_tri_f1_k2p75_d4` (ks=7, nw=22); 3.0 -> `u24_tri_k3` (ks=12, nw=24).
 The Metal ABI is C/Objective-C (`tools/kir-metal/metal_batch.m`); there is no Python runtime path.
+
+Multi-shard output: append `--shard-bytes N` and pass a directory as OUT path. The writer emits
+`model-0000N-of-0000M.safetensors` plus `model.safetensors.index.json`; the payload budget is
+counted per tensor payload, and a tensor larger than the budget is rejected rather than split.

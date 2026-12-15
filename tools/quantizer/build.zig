@@ -28,12 +28,24 @@ pub fn build(b: *std.Build) void {
         .target = target,
         .optimize = optimize,
     });
+    const sf_shards = b.createModule(.{
+        .root_source_file = b.path("../../src/loader/safetensors_shards.zig"),
+        .target = target,
+        .optimize = optimize,
+    });
+    sf_shards.addImport("safetensors_write", sfw);
     const quant = b.createModule(.{
         .root_source_file = b.path("../../src/quantizer/hi2_v62.zig"),
         .target = target,
         .optimize = optimize,
     });
     quant.addImport("hi2_v6", v6);
+    const v6_profiles = b.createModule(.{
+        .root_source_file = b.path("../../src/loader/hi2_v6_profiles.zig"),
+        .target = target,
+        .optimize = optimize,
+    });
+    v6_profiles.addImport("hi2_v6", v6);
     const hess = b.createModule(.{
         .root_source_file = b.path("../../src/quantizer/hi2_hessian.zig"),
         .target = target,
@@ -46,10 +58,12 @@ pub fn build(b: *std.Build) void {
         .link_libc = is_macos,
     });
     root.addImport("hi2_v6", v6);
+    root.addImport("hi2_v6_profiles", v6_profiles);
     root.addImport("hi2_v62", quant);
     root.addImport("hi2_hessian", hess);
     root.addImport("safetensors_portable", sfp);
     root.addImport("safetensors_write", sfw);
+    root.addImport("safetensors_shards", sf_shards);
     root.addImport("build_options", build_options.createModule());
     if (is_macos) {
         root.addCSourceFile(.{
@@ -69,6 +83,20 @@ pub fn build(b: *std.Build) void {
     const run_tests = b.addRunArtifact(tests);
     const test_step = b.step("test", "Run quantizer core tests");
     test_step.dependOn(&run_tests.step);
+
+    const profile_tests = b.addTest(.{ .root_module = v6_profiles });
+    const run_profile_tests = b.addRunArtifact(profile_tests);
+    test_step.dependOn(&run_profile_tests.step);
+
+    const shard_test_mod = b.createModule(.{
+        .root_source_file = b.path("shard_test.zig"),
+        .target = target,
+        .optimize = optimize,
+    });
+    shard_test_mod.addImport("safetensors_shards", sf_shards);
+    const shard_tests = b.addTest(.{ .root_module = shard_test_mod });
+    const run_shard_tests = b.addRunArtifact(shard_tests);
+    test_step.dependOn(&run_shard_tests.step);
 
     if (target.result.os.tag == .linux) {
         const kfd_options = b.addOptions();

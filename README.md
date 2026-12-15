@@ -87,6 +87,8 @@ Verified with `0B` register scratch, `0 ms` KFD evictions, and no ROCm libraries
 
 | Workload | V620 (`gfx1030`) | RX 7900 XTX (`gfx1100`) | Notes |
 |---|---:|---:|---|
+| **Qwen3.8-Flash-Next (`HI2 v6.1 3.9bpw`, `TP=4`)** cold prefill `16K / 64K / 128K` | **`4,519 / 4,572 / 4,393 tok/s`** wall (`~4,810 tok/s` GPU `64K`, `4,743` @ `#125`) | — | `PRs #119–#128`, 4× V620 `0,2,6,7`, `int8` KV, exact `64K`/`128K` needle, `evicted=0 ms` |
+| **Qwen3.8-Flash-Next (`HI2 v6.1 3.9bpw`, `TP=4`)** MTP-4 decode `c=1` (`T=0`) | **`151.6–152.5 tok/s`** e2e (`164.0 tok/s` pure dec, `26.03 ms/step` `decode_256`) | — | `PRs #121/#124/#126`, persistent verify+MTP mega (`144`-CTA GDN/MoE/LM), `evicted=0 ms` |
 | **Qwen4-35B-A3B (`HI2 v5 4bpw`)** decode `c=1` (`T=0`) | **`87.9 tok/s`** (`11.38 ms/tok`; `14.18 ms/tok` `NO_MEGA`) | **`160.4 tok/s`** (`6.23 ms/tok`; `8.51 ms/tok` `NO_MEGA`) | `PR #95` ABBA, `0/34` diffs, `evicted=0 ms` |
 | **Qwen4-35B-A3B** MTP Spec Decode (`v5` / `v6.0`) | **`113.18 tok/s`** `K=2` (`8.84 ms/tok`, `1.31x`) / **`74.92 tok/s`** `v6.0` | **`212.58 tok/s`** `K=3` (`4.70 ms/tok`, `1.30x`; `K=2` `211.7`) | `PR #90` (`7265c5d`), `64/64` exact greedy, `0 ms` evict |
 | **Qwen4-35B-A3B (`4bpw`)** cold prefill `4K / 16K / 32K` | **`2,910 / 2,744 / 2,712 tok/s`** (`1.37s / 5.79s / 11.73s` TTFT) | **`6,531 / 5,913 / 5,673 tok/s`** (`0.63s / 2.75s / 5.73s` TTFT) | `PR #95` ABBA, `int8` KV, `evicted=0 ms` |

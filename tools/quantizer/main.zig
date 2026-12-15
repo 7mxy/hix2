@@ -12,6 +12,7 @@ const verify = @import("verify");
 const dequant = @import("dequant");
 const port = @import("port_mod");
 const extra_codecs = port.codecs_extra;
+const hi4 = port.hi4;
 const build_options = @import("build_options");
 const kfd_encoder = if (build_options.kfd_available) @import("kfd_encoder") else struct {
     pub const KfdBatchRuntime = struct {
@@ -445,6 +446,25 @@ const BlkKSpec = struct {
     value: u32 = 0,
 };
 
+const QuantFormat = enum {
+    v6_2,
+    hi4,
+};
+
+fn parseQuantFormatToken(s: []const u8) !QuantFormat {
+    if (std.ascii.eqlIgnoreCase(s, "hi4")) return .hi4;
+    if (std.mem.eql(u8, s, "v6.2") or
+        std.mem.eql(u8, s, "v6_2") or
+        std.mem.eql(u8, s, "v62") or
+        std.mem.eql(u8, s, "6.2") or
+        std.mem.eql(u8, s, "hi2") or
+        std.mem.eql(u8, s, "hi2v6"))
+    {
+        return .v6_2;
+    }
+    return error.InvalidValueForFormatOption;
+}
+
 const QuantCli = struct {
     positional: std.ArrayList([]const u8) = .empty,
     allow_nonproduction: bool = false,
@@ -462,6 +482,7 @@ const QuantCli = struct {
     shard_bytes: ?usize = null,
     kfd_hsaco: ?[]const u8 = null,
     codec: ?[]const u8 = null,
+    format: QuantFormat = .v6_2,
 
     fn deinit(self: *QuantCli, allocator: std.mem.Allocator) void {
         self.positional.deinit(allocator);
@@ -480,6 +501,7 @@ const QuantOptions = struct {
     codec_id: u8 = 2,
     shard_bytes: ?usize = null,
     kfd_hsaco: ?[]const u8 = null,
+    format: QuantFormat = .v6_2,
 };
 
 fn parseQadToken(s: []const u8) !bool {
@@ -631,6 +653,12 @@ fn parseQuantCli(allocator: std.mem.Allocator, raw: []const []const u8) !QuantCl
             cli.codec = raw[i];
         } else if (std.mem.startsWith(u8, a, "--codec=")) {
             cli.codec = a["--codec=".len..];
+        } else if (std.mem.eql(u8, a, "--format")) {
+            if (i + 1 >= raw.len) return error.MissingValueForFormatOption;
+            i += 1;
+            cli.format = try parseQuantFormatToken(raw[i]);
+        } else if (std.mem.startsWith(u8, a, "--format=")) {
+            cli.format = try parseQuantFormatToken(a["--format=".len..]);
         } else if (std.mem.startsWith(u8, a, "--")) {
             std.debug.print("quantizer error: unknown option {s}\n", .{a});
             return error.UnknownOptionForQuantizerCli;
@@ -656,6 +684,7 @@ fn resolveQuantOptions(cli: *const QuantCli, required: usize) !QuantOptions {
         .shard_bytes = cli.shard_bytes,
         .kfd_hsaco = cli.kfd_hsaco,
         .hessian_accumulate = cli.hessian_accumulate,
+        .format = cli.format,
     };
     if (optional.len > 0) {
         const spec = try parseBlkKToken(optional[0]);
@@ -1147,6 +1176,321 @@ fn qadRefineRowScalesForCodec(
     return q.qadRefineRowScales(allocator, cid, rows, cols, data, enc);
 }
 
+fn readTensorF32(
+    allocator: std.mem.Allocator,
+    sf: *const sfp.SafetensorsFile,
+    meta: *const sfp.TensorMeta,
+    n: usize,
+) ![]f32 {
+    const data = try allocator.alloc(f32, n);
+    errdefer allocator.free(data);
+    const bytes = sf.data(meta);
+    switch (meta.dtype) {
+        .f32 => {
+            const expected = std.math.mul(usize, n, 4) catch return error.InvalidTensorBytes;
+            if (bytes.len != expected) return error.InvalidTensorBytes;
+            @memcpy(std.mem.sliceAsBytes(data), bytes[0..expected]);
+        },
+        .f16 => {
+            const expected = std.math.mul(usize, n, 2) catch return error.InvalidTensorBytes;
+            if (bytes.len != expected) return error.InvalidTensorBytes;
+            for (0..n) |i| {
+                data[i] = @floatCast(@as(f16, @bitCast(std.mem.readInt(u16, bytes[i * 2 ..][0..2], .little))));
+            }
+        },
+        .bf16 => {
+            const expected = std.math.mul(usize, n, 2) catch return error.InvalidTensorBytes;
+            if (bytes.len != expected) return error.InvalidTensorBytes;
+            for (0..n) |i| {
+                data[i] = @bitCast(@as(u32, std.mem.readInt(u16, bytes[i * 2 ..][0..2], .little)) << 16);
+            }
+        },
+        else => return error.UnsupportedDType,
+    }
+    return data;
+}
+
+fn computeHi4HessianFromSamples(
+    allocator: std.mem.Allocator,
+    io: std.Io,
+    sample_bytes: RawF32BytesConst,
+    cols: usize,
+) ![]f32 {
+    if (cols == 0) return error.InvalidHessianShape;
+    const row_bytes = std.math.mul(usize, cols, 4) catch return error.InvalidHessianShape;
+    if (sample_bytes.len == 0 or sample_bytes.len % row_bytes != 0)
+        return error.InvalidHessianSampleShape;
+    const m = sample_bytes.len / row_bytes;
+    if (m > std.math.maxInt(u32) or cols > std.math.maxInt(u32))
+        return error.InvalidHessianShape;
+    const h_count = std.math.mul(usize, cols, cols) catch return error.InvalidHessianShape;
+    const x: []const f32 = std.mem.bytesAsSlice(f32, sample_bytes);
+    const h = try allocator.alloc(f32, h_count);
+    errdefer allocator.free(h);
+    _ = try accumulateHessian(allocator, io, x, h, m, cols);
+    return h;
+}
+
+fn writeFileBytes(io: std.Io, path: []const u8, bytes: []const u8) !void {
+    const file = if (std.fs.path.isAbsolute(path))
+        try std.Io.Dir.createFileAbsolute(io, path, .{})
+    else
+        try std.Io.Dir.cwd().createFile(io, path, .{});
+    defer file.close(io);
+    try file.writeStreamingAll(io, bytes);
+}
+
+fn hi4ExportOptions(qad: bool, calibrated: bool) hi4.ExportOptions {
+    return .{
+        .group = hi4.HI4_GROUP,
+        .gptq = true,
+        .qad = qad,
+        .act_order = true,
+        .escape_rows_frac = 0.0,
+        .escape_cols_frac = 0.0,
+        .activation_qad = true,
+        .calibrated = calibrated,
+        .damp = 0.01,
+        .verify = true,
+    };
+}
+
+fn quantizeTensorHi4(
+    allocator: std.mem.Allocator,
+    io: std.Io,
+    path: []const u8,
+    tensor_name: []const u8,
+    out_path: []const u8,
+    opts: *const QuantOptions,
+) !void {
+    var sf = try sfp.SafetensorsFile.open(allocator, io, path);
+    defer sf.deinit();
+    const meta = sf.get(tensor_name) orelse return error.TensorNotFound;
+    if (meta.ndim != 2) return error.Expected2D;
+    const rows = meta.shape[0];
+    const cols = meta.shape[1];
+    if (rows == 0 or cols == 0 or cols % hi4.HI4_ROT != 0)
+        return error.InvalidMatrixShape;
+    const n = std.math.mul(usize, rows, cols) catch return error.InvalidMatrixShape;
+    const data = try readTensorF32(allocator, &sf, meta, n);
+    defer allocator.free(data);
+
+    var hess_owned: ?[]f32 = null;
+    defer if (hess_owned) |h| allocator.free(h);
+    var hess_raw: ?RawF32Bytes = null;
+    defer if (hess_raw) |h| allocator.free(h);
+    var h_view: ?hi4.DenseMatrix = null;
+    if (opts.hessian) |hp| {
+        if (opts.hessian_accumulate) {
+            const xb = try readRawF32Bytes(allocator, io, hp, 1 << 34);
+            defer allocator.free(xb);
+            hess_owned = try computeHi4HessianFromSamples(allocator, io, xb, cols);
+            h_view = .{ .f32 = try hi4.F32View.init(hess_owned.?, cols, cols) };
+        } else {
+            hess_raw = try readRawF32Bytes(allocator, io, hp, 1 << 34);
+            const hb = hess_raw.?;
+            if (hb.len != cols * cols * 4) return error.InvalidHessianShape;
+            const hslice: []const f32 = std.mem.bytesAsSlice(f32, hb);
+            h_view = .{ .f32 = try hi4.F32View.init(hslice, cols, cols) };
+        }
+    }
+    const has_hessian = opts.hessian != null;
+    const export_opts = hi4ExportOptions(opts.qad, has_hessian);
+    const qopts = try hi4.quantizeOptionsForExport(export_opts, has_hessian, rows, cols);
+    var tensor = try hi4.quantizeMatrixHi4(
+        allocator,
+        try hi4.F32View.init(data, rows, cols),
+        h_view,
+        qopts,
+    );
+    defer tensor.deinit(allocator);
+    var base: []const u8 = tensor_name;
+    if (std.mem.endsWith(u8, base, ".weight")) base = base[0 .. base.len - ".weight".len];
+    var field_set = try hi4.toTensorsHi4(allocator, &tensor, base);
+    defer field_set.deinit();
+    const metadata = [_]hi4.SafetensorsMetadataEntry{
+        .{ .key = "format", .value = "pt" },
+        .{ .key = "hi4_version", .value = hi4.HI4_VERSION },
+    };
+    try hi4.writeTensorFieldsSafetensors(allocator, io, out_path, field_set.fields, &metadata);
+    std.debug.print("{s}: {d}x{d} -> {s} (hi4, {d} fields, group {d})\n", .{
+        tensor_name, rows, cols, out_path, field_set.fields.len, qopts.group,
+    });
+}
+
+fn quantizeModelHi4(
+    allocator: std.mem.Allocator,
+    io: std.Io,
+    src_st: []const u8,
+    src_cfg: []const u8,
+    out_st: []const u8,
+    out_cfg: []const u8,
+    opts: *const QuantOptions,
+) !void {
+    if (opts.shard_bytes != null) return error.ShardBytesNotSupportedWithHi4Format;
+    const start_ns = std.Io.Clock.awake.now(io).nanoseconds;
+    var sf = try sfp.SafetensorsFile.open(allocator, io, src_st);
+    defer sf.deinit();
+    const hess_bytes: ?RawF32Bytes = if (opts.hessian) |hp|
+        try readRawF32Bytes(allocator, io, hp, 1 << 34)
+    else
+        null;
+    defer if (hess_bytes) |hb| allocator.free(hb);
+
+    const HessCacheEntry = struct {
+        cols: usize,
+        data: []f32,
+    };
+    var hess_cache = std.ArrayList(HessCacheEntry).empty;
+    defer {
+        for (hess_cache.items) |entry| allocator.free(entry.data);
+        hess_cache.deinit(allocator);
+    }
+    var all_fields = std.ArrayList(hi4.TensorField).empty;
+    defer all_fields.deinit(allocator);
+    var field_sets = std.ArrayList(hi4.TensorFieldSet).empty;
+    defer {
+        for (field_sets.items) |*fs| fs.deinit();
+        field_sets.deinit(allocator);
+    }
+    var tensors = std.ArrayList(hi4.Hi4Tensor).empty;
+    defer {
+        for (tensors.items) |*t| t.deinit(allocator);
+        tensors.deinit(allocator);
+    }
+    var sqnr_samples = std.ArrayList(hi4.SqnrSample).empty;
+    defer sqnr_samples.deinit(allocator);
+
+    const has_hessian = opts.hessian != null;
+    const export_opts = hi4ExportOptions(opts.qad, has_hessian);
+    var nq: usize = 0;
+    var ncopy: usize = 0;
+    var weights: u64 = 0;
+    var qbytes: u64 = 0;
+
+    for (sf.tensors) |*meta| {
+        const floating = meta.dtype == .f32 or meta.dtype == .f16 or meta.dtype == .bf16;
+        const hi4_meta = hi4.TensorMeta{
+            .name = meta.name,
+            .rank = meta.ndim,
+            .rows = if (meta.ndim >= 1) meta.shape[0] else 0,
+            .cols = if (meta.ndim >= 2) meta.shape[1] else 0,
+            .is_floating = floating,
+        };
+        const skip = std.mem.indexOf(u8, meta.name, "embed_tokens") != null or
+            std.mem.indexOf(u8, meta.name, "lm_head") != null or
+            std.mem.indexOf(u8, meta.name, "norm") != null;
+        if (skip or !hi4.isEligibleHi4Tensor(hi4_meta, null, null)) {
+            const dtype = try hi4.FieldDType.fromSafetensorsName(meta.dtype.name());
+            try all_fields.append(allocator, .{
+                .name = meta.name,
+                .dtype = dtype,
+                .shape = meta.shapeSlice(),
+                .data = sf.data(meta),
+            });
+            ncopy += 1;
+            continue;
+        }
+        const rows = meta.shape[0];
+        const cols = meta.shape[1];
+        const n = std.math.mul(usize, rows, cols) catch return error.InvalidMatrixShape;
+        const data = try readTensorF32(allocator, &sf, meta, n);
+        defer allocator.free(data);
+
+        var h_view: ?hi4.DenseMatrix = null;
+        if (has_hessian) {
+            if (opts.hessian_accumulate) {
+                var h_data: ?[]f32 = null;
+                for (hess_cache.items) |entry| {
+                    if (entry.cols == cols) {
+                        h_data = entry.data;
+                        break;
+                    }
+                }
+                if (h_data == null) {
+                    const h = try computeHi4HessianFromSamples(allocator, io, hess_bytes.?, cols);
+                    hess_cache.append(allocator, .{ .cols = cols, .data = h }) catch |err| {
+                        allocator.free(h);
+                        return err;
+                    };
+                    h_data = h;
+                }
+                h_view = .{ .f32 = try hi4.F32View.init(h_data.?, cols, cols) };
+            } else {
+                const hb = hess_bytes.?;
+                if (hb.len != cols * cols * 4) return error.InvalidModelHessianShapeForHessianOption;
+                const hslice: []const f32 = std.mem.bytesAsSlice(f32, hb);
+                h_view = .{ .f32 = try hi4.F32View.init(hslice, cols, cols) };
+            }
+        }
+        const qopts = try hi4.quantizeOptionsForExport(export_opts, has_hessian, rows, cols);
+        var tensor = try hi4.quantizeMatrixHi4(
+            allocator,
+            try hi4.F32View.init(data, rows, cols),
+            h_view,
+            qopts,
+        );
+        tensors.append(allocator, tensor) catch |err| {
+            tensor.deinit(allocator);
+            return err;
+        };
+        const tptr = &tensors.items[tensors.items.len - 1];
+
+        if (sqnr_samples.items.len < 4) {
+            const decoded = try hi4.dequantizeHi4Unrotated(allocator, tptr, true);
+            defer allocator.free(decoded);
+            try sqnr_samples.append(allocator, .{
+                .name = meta.name,
+                .db = try hi4.sqnrDb(data, decoded),
+            });
+        }
+
+        var base: []const u8 = meta.name;
+        if (std.mem.endsWith(u8, base, ".weight")) base = base[0 .. base.len - ".weight".len];
+        var field_set = try hi4.toTensorsHi4(allocator, tptr, base);
+        field_sets.append(allocator, field_set) catch |err| {
+            field_set.deinit();
+            return err;
+        };
+        const stored = &field_sets.items[field_sets.items.len - 1];
+        try all_fields.appendSlice(allocator, stored.fields);
+
+        qbytes = try std.math.add(u64, qbytes, try hi4.tensorSetPayloadBytes(tptr));
+        const tensor_weights = try std.math.mul(u64, @intCast(rows), @intCast(cols));
+        weights = try std.math.add(u64, weights, tensor_weights);
+        nq += 1;
+        std.debug.print("quantized {s} [{d},{d}] (hi4)\n", .{ meta.name, rows, cols });
+    }
+
+    const metadata = [_]hi4.SafetensorsMetadataEntry{
+        .{ .key = "format", .value = "pt" },
+        .{ .key = "hi4_version", .value = hi4.HI4_VERSION },
+    };
+    try hi4.writeTensorFieldsSafetensors(allocator, io, out_st, all_fields.items, &metadata);
+
+    const actual_bpw = hi4.actualBpw(qbytes, weights);
+    const qcfg = try hi4.buildQuantizationConfig(export_opts, actual_bpw);
+    const cfg_data = try std.Io.Dir.cwd().readFileAlloc(io, src_cfg, allocator, .limited(4 * 1024 * 1024));
+    defer allocator.free(cfg_data);
+    const merged_cfg = try hi4.applyQuantizationConfigToConfigJson(allocator, cfg_data, qcfg);
+    defer allocator.free(merged_cfg);
+    try writeFileBytes(io, out_cfg, merged_cfg);
+
+    const elapsed_s = @as(f64, @floatFromInt(std.Io.Clock.awake.now(io).nanoseconds - start_ns)) / 1_000_000_000.0;
+    const samples: ?[]const hi4.SqnrSample = if (sqnr_samples.items.len > 0) sqnr_samples.items else null;
+    var report = try hi4.buildExportReport(allocator, nq, ncopy, weights, qbytes, elapsed_s, samples);
+    defer report.deinit(allocator);
+    const report_json = try hi4.exportReportToJson(allocator, report);
+    defer allocator.free(report_json);
+    const cfg_dir = std.fs.path.dirname(out_cfg) orelse ".";
+    const report_path = try std.fs.path.join(allocator, &.{ cfg_dir, hi4.HI4_REPORT_FILENAME });
+    defer allocator.free(report_path);
+    try writeFileBytes(io, report_path, report_json);
+    std.debug.print("wrote {s}, {s}, and {s}: {d} quantized, {d} copied (hi4)\n", .{
+        out_st, out_cfg, report_path, nq, ncopy,
+    });
+}
+
 fn computeHessianInverseFromSamples(
     allocator: std.mem.Allocator,
     io: std.Io,
@@ -1291,6 +1635,10 @@ pub fn main(init: std.process.Init) !void {
         try enforceProductionPolicy(&opts);
         if (opts.shard_bytes != null) return error.ShardBytesOptionOnlySupportedForQuantizeModel;
         _ = try profiles.requireWritableVersion(OUTPUT_FORMAT_VERSION);
+        if (opts.format == .hi4) {
+            try quantizeTensorHi4(alloc, init.io, path, tensor_name, out_path, &opts);
+            return;
+        }
         const cid = opts.codec_id;
         const blk_k = opts.blk_k;
         const do_qad = opts.qad;
@@ -1387,6 +1735,10 @@ pub fn main(init: std.process.Init) !void {
         const out_cfg = cli.positional.items[3];
         const opts = try resolveQuantOptions(&cli, 4);
         try enforceProductionPolicy(&opts);
+        if (opts.format == .hi4) {
+            try quantizeModelHi4(alloc, init.io, src_st, src_cfg, out_st, out_cfg, &opts);
+            return;
+        }
         const out_profile = try profiles.requireWritableVersion(OUTPUT_FORMAT_VERSION);
         const cid = opts.codec_id;
         const blk_k = opts.blk_k;
@@ -1953,6 +2305,294 @@ test "metal batch codecs decode to q" {
         try v6.decodeTileV6(cid, words[0..spec.n_words], null, null, true, &decoded);
         try std.testing.expectEqualSlices(i8, &qv, &decoded);
     }
+}
+
+const LoadedTestFields = struct {
+    allocator: std.mem.Allocator,
+    sf: port.pipeline.SafetensorsFile,
+    tensors: std.ArrayList(port.pipeline.Tensor),
+    fields: std.ArrayList(hi4.TensorField),
+
+    fn deinit(self: *LoadedTestFields) void {
+        self.fields.deinit(self.allocator);
+        for (self.tensors.items) |*t| t.deinit();
+        self.tensors.deinit(self.allocator);
+        self.sf.deinit();
+    }
+
+    fn field(self: *const LoadedTestFields, name: []const u8) ?*const hi4.TensorField {
+        for (self.fields.items) |*f| {
+            if (std.mem.eql(u8, f.name, name)) return f;
+        }
+        return null;
+    }
+};
+
+fn readSafetensorsFields(
+    allocator: std.mem.Allocator,
+    io: std.Io,
+    path: []const u8,
+) !LoadedTestFields {
+    var sf = try port.pipeline.SafetensorsFile.open(allocator, io, path);
+    errdefer sf.deinit();
+    var tensors = std.ArrayList(port.pipeline.Tensor).empty;
+    errdefer {
+        for (tensors.items) |*t| t.deinit();
+        tensors.deinit(allocator);
+    }
+    var fields = std.ArrayList(hi4.TensorField).empty;
+    errdefer fields.deinit(allocator);
+    var it = sf.entries.iterator();
+    while (it.next()) |entry| {
+        const name = entry.key_ptr.*;
+        var t = try sf.loadTensor(allocator, name);
+        tensors.append(allocator, t) catch |err| {
+            t.deinit();
+            return err;
+        };
+        const stored = &tensors.items[tensors.items.len - 1];
+        try fields.append(allocator, .{
+            .name = name,
+            .dtype = try hi4.FieldDType.fromSafetensorsName(stored.dtype.name()),
+            .shape = stored.shape,
+            .data = stored.data[0..],
+        });
+    }
+    return .{
+        .allocator = allocator,
+        .sf = sf,
+        .tensors = tensors,
+        .fields = fields,
+    };
+}
+
+test "parseQuantCli selects hi4 format explicitly and keeps v6.2 default" {
+    const allocator = std.testing.allocator;
+    var default_cli = try parseQuantCli(allocator, &.{
+        "src.safetensors", "tensor", "out.safetensors",
+    });
+    defer default_cli.deinit(allocator);
+    const default_opts = try resolveQuantOptions(&default_cli, 3);
+    try std.testing.expectEqual(QuantFormat.v6_2, default_opts.format);
+
+    var hi4_cli = try parseQuantCli(allocator, &.{
+        "src.safetensors", "config.json", "out.safetensors", "out.json", "--format", "hi4",
+    });
+    defer hi4_cli.deinit(allocator);
+    const hi4_opts = try resolveQuantOptions(&hi4_cli, 4);
+    try std.testing.expectEqual(QuantFormat.hi4, hi4_opts.format);
+
+    var hi4_eq = try parseQuantCli(allocator, &.{
+        "src.safetensors", "tensor", "out.safetensors", "--format=hi4",
+    });
+    defer hi4_eq.deinit(allocator);
+    const hi4_eq_opts = try resolveQuantOptions(&hi4_eq, 3);
+    try std.testing.expectEqual(QuantFormat.hi4, hi4_eq_opts.format);
+
+    var v6_cli = try parseQuantCli(allocator, &.{
+        "src.safetensors", "tensor", "out.safetensors", "--format", "v6.2",
+    });
+    defer v6_cli.deinit(allocator);
+    const v6_opts = try resolveQuantOptions(&v6_cli, 3);
+    try std.testing.expectEqual(QuantFormat.v6_2, v6_opts.format);
+
+    try std.testing.expectError(
+        error.InvalidValueForFormatOption,
+        parseQuantCli(allocator, &.{
+            "src.safetensors", "tensor", "out.safetensors", "--format", "nope",
+        }),
+    );
+}
+
+test "quantize-tensor hi4 output loads finite through loadDequantizedHi4" {
+    const allocator = std.testing.allocator;
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    var path_buf: [std.fs.max_path_bytes]u8 = undefined;
+    const dir_len = try tmp.dir.realPath(std.testing.io, &path_buf);
+    const dir_path = path_buf[0..dir_len];
+    const src_path = try std.fmt.allocPrint(allocator, "{s}/src.safetensors", .{dir_path});
+    defer allocator.free(src_path);
+    const out_path = try std.fmt.allocPrint(allocator, "{s}/out.safetensors", .{dir_path});
+    defer allocator.free(out_path);
+
+    const rows: usize = 16;
+    const cols: usize = 128;
+    var data: [rows * cols]f32 = undefined;
+    for (&data, 0..) |*x, i| {
+        const raw: i32 = @intCast((i * 17 + 5) % 23);
+        x.* = @as(f32, @floatFromInt(raw - 11)) / 4.0;
+    }
+    const shape = [_]usize{ rows, cols };
+    try sw.write(allocator, std.testing.io, src_path, &.{
+        .{
+            .name = "layer.weight",
+            .dtype = "F32",
+            .shape = &shape,
+            .data = std.mem.sliceAsBytes(&data),
+        },
+    });
+
+    const opts = QuantOptions{ .format = .hi4 };
+    try quantizeTensorHi4(allocator, std.testing.io, src_path, "layer.weight", out_path, &opts);
+
+    var loaded = try readSafetensorsFields(allocator, std.testing.io, out_path);
+    defer loaded.deinit();
+    try std.testing.expect(loaded.field("layer.hi4_weight") != null);
+    try std.testing.expect(loaded.field("layer.hi4_row_scale") != null);
+    const gs = loaded.field("layer.hi4_group_scale") orelse return error.MissingHi4GroupScale;
+    try std.testing.expectEqual(hi4.FieldDType.f8_e4m3, gs.dtype);
+    try std.testing.expect(loaded.field("layer.hi4_rot_signs") != null);
+
+    const cfg = "{\"quantization_config\":{\"quant_method\":\"hi4\",\"version\":\"hi4-v0\",\"rotation\":\"had\"}}";
+    var state = try hi4.loadDequantizedHi4(allocator, cfg, loaded.fields.items);
+    defer state.deinit();
+    const weight = (try state.getF32("layer.weight")) orelse return error.MissingLoadedWeight;
+    try std.testing.expectEqual(rows * cols, weight.len);
+    for (weight) |v| try std.testing.expect(std.math.isFinite(v));
+}
+
+test "quantize-model hi4 writes tensor layout, config, and report manifest" {
+    const allocator = std.testing.allocator;
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    var path_buf: [std.fs.max_path_bytes]u8 = undefined;
+    const dir_len = try tmp.dir.realPath(std.testing.io, &path_buf);
+    const dir_path = path_buf[0..dir_len];
+    const src_st = try std.fmt.allocPrint(allocator, "{s}/src.safetensors", .{dir_path});
+    defer allocator.free(src_st);
+    const src_cfg = try std.fmt.allocPrint(allocator, "{s}/config.json", .{dir_path});
+    defer allocator.free(src_cfg);
+    const out_st = try std.fmt.allocPrint(allocator, "{s}/out.safetensors", .{dir_path});
+    defer allocator.free(out_st);
+    const out_cfg = try std.fmt.allocPrint(allocator, "{s}/out.json", .{dir_path});
+    defer allocator.free(out_cfg);
+
+    const rows: usize = 16;
+    const cols: usize = 128;
+    var linear: [rows * cols]f32 = undefined;
+    for (&linear, 0..) |*x, i| {
+        const raw: i32 = @intCast((i * 19 + 3) % 31);
+        x.* = @as(f32, @floatFromInt(raw - 15)) / 6.0;
+    }
+    var norm: [cols]f32 = undefined;
+    for (&norm, 0..) |*x, i| {
+        x.* = @as(f32, @floatFromInt(@as(i32, @intCast(i)) - 64)) / 32.0;
+    }
+    var embed: [rows * cols]f32 = undefined;
+    for (&embed, 0..) |*x, i| x.* = @as(f32, @floatFromInt(i % 7)) * 0.125;
+
+    const linear_shape = [_]usize{ rows, cols };
+    const norm_shape = [_]usize{cols};
+    const embed_shape = [_]usize{ rows, cols };
+    try sw.write(allocator, std.testing.io, src_st, &.{
+        .{
+            .name = "model.layers.0.self_attn.q_proj.weight",
+            .dtype = "F32",
+            .shape = &linear_shape,
+            .data = std.mem.sliceAsBytes(&linear),
+        },
+        .{
+            .name = "model.norm.weight",
+            .dtype = "F32",
+            .shape = &norm_shape,
+            .data = std.mem.sliceAsBytes(&norm),
+        },
+        .{
+            .name = "model.embed_tokens.weight",
+            .dtype = "F32",
+            .shape = &embed_shape,
+            .data = std.mem.sliceAsBytes(&embed),
+        },
+    });
+    try writeFileBytes(std.testing.io, src_cfg, "{\"model_type\":\"toy\",\"hidden_size\":128}");
+
+    const opts = QuantOptions{ .format = .hi4 };
+    try quantizeModelHi4(
+        allocator,
+        std.testing.io,
+        src_st,
+        src_cfg,
+        out_st,
+        out_cfg,
+        &opts,
+    );
+
+    const out_cfg_bytes = try std.Io.Dir.cwd().readFileAlloc(
+        std.testing.io,
+        out_cfg,
+        allocator,
+        .limited(1 << 20),
+    );
+    defer allocator.free(out_cfg_bytes);
+    var parsed_cfg = try std.json.parseFromSlice(std.json.Value, allocator, out_cfg_bytes, .{});
+    defer parsed_cfg.deinit();
+    try std.testing.expectEqualStrings(
+        "toy",
+        parsed_cfg.value.object.get("model_type").?.string,
+    );
+    const qc = parsed_cfg.value.object.get("quantization_config").?.object;
+    try std.testing.expectEqualStrings("hi4", qc.get("quant_method").?.string);
+    try std.testing.expectEqualStrings("hi4-v0", qc.get("version").?.string);
+    try std.testing.expectEqual(@as(i64, 32), qc.get("group_size").?.integer);
+    try std.testing.expectEqualStrings("had", qc.get("rotation").?.string);
+    try std.testing.expect(qc.get("bpw").?.float > 0.0);
+
+    var loaded = try readSafetensorsFields(allocator, std.testing.io, out_st);
+    defer loaded.deinit();
+    const base = "model.layers.0.self_attn.q_proj";
+    const weight_field = try std.fmt.allocPrint(allocator, "{s}.hi4_weight", .{base});
+    defer allocator.free(weight_field);
+    const row_scale_field = try std.fmt.allocPrint(allocator, "{s}.hi4_row_scale", .{base});
+    defer allocator.free(row_scale_field);
+    const group_scale_field = try std.fmt.allocPrint(allocator, "{s}.hi4_group_scale", .{base});
+    defer allocator.free(group_scale_field);
+    const rot_signs_field = try std.fmt.allocPrint(allocator, "{s}.hi4_rot_signs", .{base});
+    defer allocator.free(rot_signs_field);
+    try std.testing.expect(loaded.field(weight_field) != null);
+    try std.testing.expect(loaded.field(row_scale_field) != null);
+    try std.testing.expect(loaded.field(group_scale_field) != null);
+    try std.testing.expectEqual(
+        hi4.FieldDType.f8_e4m3,
+        loaded.field(group_scale_field).?.dtype,
+    );
+    try std.testing.expect(loaded.field(rot_signs_field) != null);
+    try std.testing.expect(loaded.field("model.layers.0.self_attn.q_proj.weight") == null);
+
+    const norm_field = loaded.field("model.norm.weight") orelse return error.MissingNormField;
+    try std.testing.expectEqual(hi4.FieldDType.f32, norm_field.dtype);
+    try std.testing.expectEqualSlices(u8, std.mem.sliceAsBytes(&norm), norm_field.data);
+    const embed_field = loaded.field("model.embed_tokens.weight") orelse return error.MissingEmbedField;
+    try std.testing.expectEqualSlices(u8, std.mem.sliceAsBytes(&embed), embed_field.data);
+
+    var state = try hi4.loadDequantizedHi4(allocator, out_cfg_bytes, loaded.fields.items);
+    defer state.deinit();
+    const loaded_weight = (try state.getF32("model.layers.0.self_attn.q_proj.weight")) orelse
+        return error.MissingLoadedWeight;
+    try std.testing.expectEqual(rows * cols, loaded_weight.len);
+    for (loaded_weight) |v| try std.testing.expect(std.math.isFinite(v));
+    const loaded_norm = (try state.getF32("model.norm.weight")) orelse return error.MissingLoadedNorm;
+    try std.testing.expectEqualSlices(f32, &norm, loaded_norm);
+
+    const report_path = try std.fs.path.join(allocator, &.{ dir_path, hi4.HI4_REPORT_FILENAME });
+    defer allocator.free(report_path);
+    const report_bytes = try std.Io.Dir.cwd().readFileAlloc(
+        std.testing.io,
+        report_path,
+        allocator,
+        .limited(1 << 20),
+    );
+    defer allocator.free(report_bytes);
+    var report = try hi4.exportReportFromJson(allocator, report_bytes);
+    defer report.deinit(allocator);
+    try std.testing.expectEqualStrings(hi4.HI4_QUANT_METHOD, report.quant_method);
+    try std.testing.expectEqualStrings(hi4.HI4_VERSION, report.version);
+    try std.testing.expectEqual(@as(usize, 1), report.quantized_layers);
+    try std.testing.expectEqual(@as(usize, 2), report.non_quant_tensors);
+    try std.testing.expectEqual(@as(u64, rows * cols), report.weights);
+    try std.testing.expect(report.bpw > 0.0);
+    try std.testing.expect(report.sqnr_min_db != null);
+    try std.testing.expect(std.math.isFinite(report.sqnr_min_db.?));
 }
 
 test "cli extra codec 9 encodes decodable tile words and verifies with finite SQNR" {

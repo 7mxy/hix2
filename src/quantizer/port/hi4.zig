@@ -47,6 +47,7 @@ pub const HI4_SEED_COL: u32 = kir.SEED_COL;
 pub const HI4_WORD_NIBBLES: usize = 8;
 pub const HI4_NIBBLE_BITS: usize = 4;
 pub const HI4_MAX_GROUP: usize = 32;
+pub const HI4_REPORT_FILENAME: []const u8 = "hi4_report.json";
 const MAX_SCALE_GROUP: usize = 64;
 const MIN_ROW_SCALE: f32 = 1e-6;
 const MIN_SCALE_F32: f32 = 1e-30;
@@ -723,6 +724,20 @@ pub fn dequantizeHi4(
     errdefer allocator.free(out);
     const view = try F32Mut.init(out, t.rows, t.cols);
     try dequantizeHi4Into(t, include_col_escapes, view);
+    return out;
+}
+
+/// Dequantizes an HI4 tensor and unrotates its rows back to the input basis.
+pub fn dequantizeHi4Unrotated(
+    allocator: std.mem.Allocator,
+    t: *const Hi4Tensor,
+    include_col_escapes: bool,
+) ![]f32 {
+    const out = try dequantizeHi4(allocator, t, include_col_escapes);
+    errdefer allocator.free(out);
+    for (0..t.rows) |r| {
+        try kir.unrot1dSeed(out[r * t.cols ..][0..t.cols], 0, HI4_SEED_COL);
+    }
     return out;
 }
 
@@ -2036,6 +2051,73 @@ pub const TensorFieldSet = struct {
         return null;
     }
 };
+
+pub const SafetensorsMetadataEntry = struct {
+    key: []const u8,
+    value: []const u8,
+};
+
+/// Writes a set of tensor fields as a safetensors container, preserving the
+/// HI4 field dtypes (including F8_E4M3 group scales) and optional metadata.
+pub fn writeTensorFieldsSafetensors(
+    allocator: std.mem.Allocator,
+    io: std.Io,
+    path: []const u8,
+    fields: []const TensorField,
+    metadata: []const SafetensorsMetadataEntry,
+) !void {
+    var header = std.Io.Writer.Allocating.init(allocator);
+    defer header.deinit();
+    var jw: std.json.Stringify = .{
+        .writer = &header.writer,
+        .options = .{},
+    };
+    try jw.beginObject();
+    if (metadata.len != 0) {
+        try jw.objectField("__metadata__");
+        try jw.beginObject();
+        for (metadata) |entry| {
+            try jw.objectField(entry.key);
+            try jw.write(entry.value);
+        }
+        try jw.endObject();
+    }
+    var offset: u64 = 0;
+    for (fields) |*field| {
+        try field.validateBytes();
+        const len: u64 = @intCast(field.data.len);
+        const end = try addU64(offset, len);
+        try jw.objectField(field.name);
+        try jw.beginObject();
+        try jw.objectField("dtype");
+        try jw.write(field.dtype.safetensorsName());
+        try jw.objectField("shape");
+        try jw.beginArray();
+        for (field.shape) |dim| try jw.write(dim);
+        try jw.endArray();
+        try jw.objectField("data_offsets");
+        try jw.beginArray();
+        try jw.write(offset);
+        try jw.write(end);
+        try jw.endArray();
+        try jw.endObject();
+        offset = end;
+    }
+    try jw.endObject();
+
+    const header_bytes = header.written();
+    if (header_bytes.len > std.math.maxInt(u64)) return error.InvalidHi4Shape;
+    var len_buf: [8]u8 = undefined;
+    std.mem.writeInt(u64, &len_buf, @intCast(header_bytes.len), .little);
+    const file = if (std.fs.path.isAbsolute(path))
+        try std.Io.Dir.createFileAbsolute(io, path, .{})
+    else
+        try std.Io.Dir.cwd().createFile(io, path, .{});
+    defer file.close(io);
+    try file.writeStreamingAll(io, &len_buf);
+    try file.writeStreamingAll(io, header_bytes);
+    for (fields) |field| try file.writeStreamingAll(io, field.data);
+}
 
 fn appendTensorField(
     allocator: std.mem.Allocator,

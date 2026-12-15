@@ -930,6 +930,8 @@ __device__ __forceinline__ void hix2_qwen4_gdn_chunk_prep_impl(Hix2Qwen4GdnChunk
     __shared__ float s_g[BT];
     __shared__ float s_beta[BT];
     __shared__ float s_bexp[BT];
+    __shared__ float s_qsc[BT];
+    __shared__ float s_gend[BT];
     __shared__ float s_inv_q[BT];
     __shared__ float s_inv_k[BT];
 
@@ -1005,8 +1007,18 @@ __device__ __forceinline__ void hix2_qwen4_gdn_chunk_prep_impl(Hix2Qwen4GdnChunk
     }
     __syncthreads();
 
+    const float g_last = s_g[c_len - 1u];
     if (tid < BT) {
-        s_bexp[tid] = (tid < c_len) ? (s_beta[tid] * expf(fminf(s_g[tid], 0.0f)) * s_inv_k[tid]) : 0.0f;
+        if (tid < c_len) {
+            const float gexp = expf(fminf(s_g[tid], 0.0f));
+            s_bexp[tid] = s_beta[tid] * gexp * s_inv_k[tid];
+            s_qsc[tid] = gexp * s_inv_q[tid];
+            s_gend[tid] = s_inv_k[tid] * expf(fminf(g_last - s_g[tid], 0.0f));
+        } else {
+            s_bexp[tid] = 0.0f;
+            s_qsc[tid] = 0.0f;
+            s_gend[tid] = 0.0f;
+        }
     }
 
     if constexpr (BT == 16u) {
@@ -1100,7 +1112,6 @@ __device__ __forceinline__ void hix2_qwen4_gdn_chunk_prep_impl(Hix2Qwen4GdnChunk
     }
     __syncthreads();
 
-    const float g_last = s_g[c_len - 1u];
     if constexpr (BT == 32u) {
         if (wave < 4u) {
             const uint32_t row_off = wave * 8u;
@@ -1121,7 +1132,7 @@ __device__ __forceinline__ void hix2_qwen4_gdn_chunk_prep_impl(Hix2Qwen4GdnChunk
         } else {
             const uint32_t d0 = lane * 4u;
             for (uint32_t t = wave - 4u; t < c_len; t += 4u) {
-                const float sc_end = s_inv_k[t] * expf(fminf(g_last - s_g[t], 0.0f));
+                const float sc_end = s_gend[t];
                 const uint2 k_u2 = *reinterpret_cast<const uint2*>(&smem.qk.s_kh2[t][(d0 >> 1) ^ ((t & 7u) * 4u)]);
                 *reinterpret_cast<G_PTR(uint2)>(kend_q_base + static_cast<uint64_t>(t) * 128u + d0) = k_u2;
                 if (lane == 0u) kend_sc_base[t] = sc_end;
@@ -1197,7 +1208,7 @@ __device__ __forceinline__ void hix2_qwen4_gdn_chunk_prep_impl(Hix2Qwen4GdnChunk
         } else {
             const uint32_t d0 = lane * 4u;
             for (uint32_t t = wave - 1u; t < c_len; t += 7u) {
-                const float sc_end = s_inv_k[t] * expf(fminf(g_last - s_g[t], 0.0f));
+                const float sc_end = s_gend[t];
                 const uint2 k_u2 = *reinterpret_cast<const uint2*>(&smem.qk.s_kh2[t][(d0 >> 1) ^ ((t & 7u) * 4u)]);
                 *reinterpret_cast<G_PTR(uint2)>(kend_q_base + static_cast<uint64_t>(t) * 128u + d0) = k_u2;
                 if (lane == 0u) kend_sc_base[t] = sc_end;
@@ -1248,10 +1259,12 @@ __device__ __forceinline__ void hix2_qwen4_gdn_chunk_prep_impl(Hix2Qwen4GdnChunk
                     float ma0[kPairs], mb0[kPairs], ma1[kPairs], mb1[kPairs];
                     #pragma unroll
                     for (uint32_t p = 0u; p < kPairs; ++p) {
-                        ma0[p] = s_m[row_a[p]][j];
-                        mb0[p] = s_m[row_b[p]][j];
-                        ma1[p] = s_m[row_a[p]][j + 1u];
-                        mb1[p] = s_m[row_b[p]][j + 1u];
+                        const float2 ra = *reinterpret_cast<const float2*>(&s_m[row_a[p]][j]);
+                        const float2 rb = *reinterpret_cast<const float2*>(&s_m[row_b[p]][j]);
+                        ma0[p] = ra.x;
+                        ma1[p] = ra.y;
+                        mb0[p] = rb.x;
+                        mb1[p] = rb.y;
                     }
                     __builtin_amdgcn_sched_barrier(0);
                     float k0, k1, k2, k3;
@@ -1289,8 +1302,9 @@ __device__ __forceinline__ void hix2_qwen4_gdn_chunk_prep_impl(Hix2Qwen4GdnChunk
                         float mb0[kPairs], mb1[kPairs];
                         #pragma unroll
                         for (uint32_t p = 0u; p < kPairs; ++p) {
-                            mb0[p] = s_m[row_b[p]][j];
-                            mb1[p] = s_m[row_b[p]][j + 1u];
+                            const float2 rb = *reinterpret_cast<const float2*>(&s_m[row_b[p]][j]);
+                            mb0[p] = rb.x;
+                            mb1[p] = rb.y;
                         }
                         __builtin_amdgcn_sched_barrier(0);
                         float k0, k1, k2, k3;
@@ -1403,10 +1417,12 @@ __device__ __forceinline__ void hix2_qwen4_gdn_chunk_prep_impl(Hix2Qwen4GdnChunk
                     float pa0[kPairs], pb0[kPairs], pa1[kPairs], pb1[kPairs];
                     #pragma unroll
                     for (uint32_t p = 0u; p < kPairs; ++p) {
-                        pa0[p] = s_p[row_a[p]][j];
-                        pb0[p] = s_p[row_b[p]][j];
-                        pa1[p] = s_p[row_a[p]][j + 1u];
-                        pb1[p] = s_p[row_b[p]][j + 1u];
+                        const float2 ra = *reinterpret_cast<const float2*>(&s_p[row_a[p]][j]);
+                        const float2 rb = *reinterpret_cast<const float2*>(&s_p[row_b[p]][j]);
+                        pa0[p] = ra.x;
+                        pa1[p] = ra.y;
+                        pb0[p] = rb.x;
+                        pb1[p] = rb.y;
                     }
                     __builtin_amdgcn_sched_barrier(0);
                     float w0, w1, w2, w3;
@@ -1441,8 +1457,9 @@ __device__ __forceinline__ void hix2_qwen4_gdn_chunk_prep_impl(Hix2Qwen4GdnChunk
                         float pb0[kPairs], pb1[kPairs];
                         #pragma unroll
                         for (uint32_t p = 0u; p < kPairs; ++p) {
-                            pb0[p] = s_p[row_b[p]][j];
-                            pb1[p] = s_p[row_b[p]][j + 1u];
+                            const float2 rb = *reinterpret_cast<const float2*>(&s_p[row_b[p]][j]);
+                            pb0[p] = rb.x;
+                            pb1[p] = rb.y;
                         }
                         __builtin_amdgcn_sched_barrier(0);
                         float w0, w1, w2, w3;
@@ -1530,7 +1547,7 @@ __device__ __forceinline__ void hix2_qwen4_gdn_chunk_prep_impl(Hix2Qwen4GdnChunk
                     float q0, q1, q2, q3;
                     hix2_unpack_h2_word(qu.x, q0, q1);
                     hix2_unpack_h2_word(qu.y, q2, q3);
-                    const float sc_a = expf(fminf(s_g[ia], 0.0f)) * s_inv_q[ia];
+                    const float sc_a = s_qsc[ia];
                     const uint2 pka = make_uint2(
                         hix2_pack_h2_bits(sc_a * q0 - pwa[p][0], sc_a * q1 - pwa[p][1]),
                         hix2_pack_h2_bits(sc_a * q2 - pwa[p][2], sc_a * q3 - pwa[p][3]));
@@ -1542,7 +1559,7 @@ __device__ __forceinline__ void hix2_qwen4_gdn_chunk_prep_impl(Hix2Qwen4GdnChunk
                     float q0, q1, q2, q3;
                     hix2_unpack_h2_word(qu.x, q0, q1);
                     hix2_unpack_h2_word(qu.y, q2, q3);
-                    const float sc_b = expf(fminf(s_g[ib], 0.0f)) * s_inv_q[ib];
+                    const float sc_b = s_qsc[ib];
                     const uint2 pkb = make_uint2(
                         hix2_pack_h2_bits(sc_b * q0 - pwb[p][0], sc_b * q1 - pwb[p][1]),
                         hix2_pack_h2_bits(sc_b * q2 - pwb[p][2], sc_b * q3 - pwb[p][3]));
@@ -1588,10 +1605,12 @@ __device__ __forceinline__ void hix2_qwen4_gdn_chunk_prep_impl(Hix2Qwen4GdnChunk
                     float ma0[kPairs], mb0[kPairs], ma1[kPairs], mb1[kPairs];
                     #pragma unroll
                     for (uint32_t p = 0u; p < kPairs; ++p) {
-                        ma0[p] = s_m[row_a[p]][j];
-                        mb0[p] = s_m[row_b[p]][j];
-                        ma1[p] = s_m[row_a[p]][j + 1u];
-                        mb1[p] = s_m[row_b[p]][j + 1u];
+                        const float2 ra = *reinterpret_cast<const float2*>(&s_m[row_a[p]][j]);
+                        const float2 rb = *reinterpret_cast<const float2*>(&s_m[row_b[p]][j]);
+                        ma0[p] = ra.x;
+                        ma1[p] = ra.y;
+                        mb0[p] = rb.x;
+                        mb1[p] = rb.y;
                     }
                     __builtin_amdgcn_sched_barrier(0);
                     #pragma unroll
@@ -1615,8 +1634,9 @@ __device__ __forceinline__ void hix2_qwen4_gdn_chunk_prep_impl(Hix2Qwen4GdnChunk
                         float mb0[kPairs], mb1[kPairs];
                         #pragma unroll
                         for (uint32_t p = 0u; p < kPairs; ++p) {
-                            mb0[p] = s_m[row_b[p]][j];
-                            mb1[p] = s_m[row_b[p]][j + 1u];
+                            const float2 rb = *reinterpret_cast<const float2*>(&s_m[row_b[p]][j]);
+                            mb0[p] = rb.x;
+                            mb1[p] = rb.y;
                         }
                         __builtin_amdgcn_sched_barrier(0);
                         #pragma unroll
@@ -1698,10 +1718,12 @@ __device__ __forceinline__ void hix2_qwen4_gdn_chunk_prep_impl(Hix2Qwen4GdnChunk
                     float pa0[kPairs], pb0[kPairs], pa1[kPairs], pb1[kPairs];
                     #pragma unroll
                     for (uint32_t p = 0u; p < kPairs; ++p) {
-                        pa0[p] = s_p[row_a[p]][j];
-                        pb0[p] = s_p[row_b[p]][j];
-                        pa1[p] = s_p[row_a[p]][j + 1u];
-                        pb1[p] = s_p[row_b[p]][j + 1u];
+                        const float2 ra = *reinterpret_cast<const float2*>(&s_p[row_a[p]][j]);
+                        const float2 rb = *reinterpret_cast<const float2*>(&s_p[row_b[p]][j]);
+                        pa0[p] = ra.x;
+                        pa1[p] = ra.y;
+                        pb0[p] = rb.x;
+                        pb1[p] = rb.y;
                     }
                     __builtin_amdgcn_sched_barrier(0);
                     #pragma unroll
@@ -1725,8 +1747,9 @@ __device__ __forceinline__ void hix2_qwen4_gdn_chunk_prep_impl(Hix2Qwen4GdnChunk
                         float pb0[kPairs], pb1[kPairs];
                         #pragma unroll
                         for (uint32_t p = 0u; p < kPairs; ++p) {
-                            pb0[p] = s_p[row_b[p]][j];
-                            pb1[p] = s_p[row_b[p]][j + 1u];
+                            const float2 rb = *reinterpret_cast<const float2*>(&s_p[row_b[p]][j]);
+                            pb0[p] = rb.x;
+                            pb1[p] = rb.y;
                         }
                         __builtin_amdgcn_sched_barrier(0);
                         #pragma unroll
@@ -2006,57 +2029,57 @@ __device__ __forceinline__ void hix2_qwen4_gdn_chunk_scan_impl(Hix2Qwen4GdnChunk
                     __builtin_amdgcn_sched_barrier(0);
                     // Compute m0 (t0 W) -> prefetch q0 while computing m1 (t1 W) -> prefetch q1 -> compute q0, q1
                     accW0[0] = hix2_dot2_u32(m0.x, sr0.x, accW0[0]);
-                    accW0[0] = hix2_dot2_u32(m0.y, sr0.y, accW0[0]);
-                    accW0[0] = hix2_dot2_u32(m0.z, sr0.z, accW0[0]);
-                    accW0[0] = hix2_dot2_u32(m0.w, sr0.w, accW0[0]);
                     accW0[1] = hix2_dot2_u32(m0.x, sr1.x, accW0[1]);
-                    accW0[1] = hix2_dot2_u32(m0.y, sr1.y, accW0[1]);
-                    accW0[1] = hix2_dot2_u32(m0.z, sr1.z, accW0[1]);
-                    accW0[1] = hix2_dot2_u32(m0.w, sr1.w, accW0[1]);
                     accW0[2] = hix2_dot2_u32(m0.x, sr2.x, accW0[2]);
+                    accW0[0] = hix2_dot2_u32(m0.y, sr0.y, accW0[0]);
+                    accW0[1] = hix2_dot2_u32(m0.y, sr1.y, accW0[1]);
                     accW0[2] = hix2_dot2_u32(m0.y, sr2.y, accW0[2]);
+                    accW0[0] = hix2_dot2_u32(m0.z, sr0.z, accW0[0]);
+                    accW0[1] = hix2_dot2_u32(m0.z, sr1.z, accW0[1]);
                     accW0[2] = hix2_dot2_u32(m0.z, sr2.z, accW0[2]);
+                    accW0[0] = hix2_dot2_u32(m0.w, sr0.w, accW0[0]);
+                    accW0[1] = hix2_dot2_u32(m0.w, sr1.w, accW0[1]);
                     accW0[2] = hix2_dot2_u32(m0.w, sr2.w, accW0[2]);
                     __builtin_amdgcn_sched_barrier(0);
                     m0 = *reinterpret_cast<const uint4*>(&smem.s_qeff_h2[t0][kw]);
                     accW1[0] = hix2_dot2_u32(m1.x, sr0.x, accW1[0]);
-                    accW1[0] = hix2_dot2_u32(m1.y, sr0.y, accW1[0]);
-                    accW1[0] = hix2_dot2_u32(m1.z, sr0.z, accW1[0]);
-                    accW1[0] = hix2_dot2_u32(m1.w, sr0.w, accW1[0]);
                     accW1[1] = hix2_dot2_u32(m1.x, sr1.x, accW1[1]);
-                    accW1[1] = hix2_dot2_u32(m1.y, sr1.y, accW1[1]);
-                    accW1[1] = hix2_dot2_u32(m1.z, sr1.z, accW1[1]);
-                    accW1[1] = hix2_dot2_u32(m1.w, sr1.w, accW1[1]);
                     accW1[2] = hix2_dot2_u32(m1.x, sr2.x, accW1[2]);
+                    accW1[0] = hix2_dot2_u32(m1.y, sr0.y, accW1[0]);
+                    accW1[1] = hix2_dot2_u32(m1.y, sr1.y, accW1[1]);
                     accW1[2] = hix2_dot2_u32(m1.y, sr2.y, accW1[2]);
+                    accW1[0] = hix2_dot2_u32(m1.z, sr0.z, accW1[0]);
+                    accW1[1] = hix2_dot2_u32(m1.z, sr1.z, accW1[1]);
                     accW1[2] = hix2_dot2_u32(m1.z, sr2.z, accW1[2]);
+                    accW1[0] = hix2_dot2_u32(m1.w, sr0.w, accW1[0]);
+                    accW1[1] = hix2_dot2_u32(m1.w, sr1.w, accW1[1]);
                     accW1[2] = hix2_dot2_u32(m1.w, sr2.w, accW1[2]);
                     __builtin_amdgcn_sched_barrier(0);
                     m1 = *reinterpret_cast<const uint4*>(&smem.s_qeff_h2[t1][kw]);
                     accQ0[0] = hix2_dot2_u32(m0.x, sr0.x, accQ0[0]);
-                    accQ0[0] = hix2_dot2_u32(m0.y, sr0.y, accQ0[0]);
-                    accQ0[0] = hix2_dot2_u32(m0.z, sr0.z, accQ0[0]);
-                    accQ0[0] = hix2_dot2_u32(m0.w, sr0.w, accQ0[0]);
                     accQ0[1] = hix2_dot2_u32(m0.x, sr1.x, accQ0[1]);
-                    accQ0[1] = hix2_dot2_u32(m0.y, sr1.y, accQ0[1]);
-                    accQ0[1] = hix2_dot2_u32(m0.z, sr1.z, accQ0[1]);
-                    accQ0[1] = hix2_dot2_u32(m0.w, sr1.w, accQ0[1]);
                     accQ0[2] = hix2_dot2_u32(m0.x, sr2.x, accQ0[2]);
+                    accQ0[0] = hix2_dot2_u32(m0.y, sr0.y, accQ0[0]);
+                    accQ0[1] = hix2_dot2_u32(m0.y, sr1.y, accQ0[1]);
                     accQ0[2] = hix2_dot2_u32(m0.y, sr2.y, accQ0[2]);
+                    accQ0[0] = hix2_dot2_u32(m0.z, sr0.z, accQ0[0]);
+                    accQ0[1] = hix2_dot2_u32(m0.z, sr1.z, accQ0[1]);
                     accQ0[2] = hix2_dot2_u32(m0.z, sr2.z, accQ0[2]);
+                    accQ0[0] = hix2_dot2_u32(m0.w, sr0.w, accQ0[0]);
+                    accQ0[1] = hix2_dot2_u32(m0.w, sr1.w, accQ0[1]);
                     accQ0[2] = hix2_dot2_u32(m0.w, sr2.w, accQ0[2]);
                     __builtin_amdgcn_sched_barrier(0);
                     accQ1[0] = hix2_dot2_u32(m1.x, sr0.x, accQ1[0]);
-                    accQ1[0] = hix2_dot2_u32(m1.y, sr0.y, accQ1[0]);
-                    accQ1[0] = hix2_dot2_u32(m1.z, sr0.z, accQ1[0]);
-                    accQ1[0] = hix2_dot2_u32(m1.w, sr0.w, accQ1[0]);
                     accQ1[1] = hix2_dot2_u32(m1.x, sr1.x, accQ1[1]);
-                    accQ1[1] = hix2_dot2_u32(m1.y, sr1.y, accQ1[1]);
-                    accQ1[1] = hix2_dot2_u32(m1.z, sr1.z, accQ1[1]);
-                    accQ1[1] = hix2_dot2_u32(m1.w, sr1.w, accQ1[1]);
                     accQ1[2] = hix2_dot2_u32(m1.x, sr2.x, accQ1[2]);
+                    accQ1[0] = hix2_dot2_u32(m1.y, sr0.y, accQ1[0]);
+                    accQ1[1] = hix2_dot2_u32(m1.y, sr1.y, accQ1[1]);
                     accQ1[2] = hix2_dot2_u32(m1.y, sr2.y, accQ1[2]);
+                    accQ1[0] = hix2_dot2_u32(m1.z, sr0.z, accQ1[0]);
+                    accQ1[1] = hix2_dot2_u32(m1.z, sr1.z, accQ1[1]);
                     accQ1[2] = hix2_dot2_u32(m1.z, sr2.z, accQ1[2]);
+                    accQ1[0] = hix2_dot2_u32(m1.w, sr0.w, accQ1[0]);
+                    accQ1[1] = hix2_dot2_u32(m1.w, sr1.w, accQ1[1]);
                     accQ1[2] = hix2_dot2_u32(m1.w, sr2.w, accQ1[2]);
                     __builtin_amdgcn_sched_barrier(0);
                 }
@@ -2292,19 +2315,16 @@ __device__ __forceinline__ void hix2_qwen4_gdn_chunk_scan_impl(Hix2Qwen4GdnChunk
                     }
                     __builtin_amdgcn_sched_barrier(0);
                     #pragma unroll
-                    for (uint32_t k = 0u; k < 3u; ++k) {
-                        if (k < rc) {
-                            float acc = s_reg[r_base + k];
-                            acc = fmaf(ua[k][0], ke[0], acc);
-                            acc = fmaf(ua[k][1], ke[1], acc);
-                            acc = fmaf(ua[k][2], ke[2], acc);
-                            acc = fmaf(ua[k][3], ke[3], acc);
-                            acc = fmaf(ub[k][0], ke[4], acc);
-                            acc = fmaf(ub[k][1], ke[5], acc);
-                            acc = fmaf(ub[k][2], ke[6], acc);
-                            acc = fmaf(ub[k][3], ke[7], acc);
-                            s_reg[r_base + k] = acc;
-                        }
+                    for (uint32_t tt = 0u; tt < 4u; ++tt) {
+                        s_reg[r_base + 0u] = fmaf(ua[0][tt], ke[tt], s_reg[r_base + 0u]);
+                        s_reg[r_base + 1u] = fmaf(ua[1][tt], ke[tt], s_reg[r_base + 1u]);
+                        if (rc > 2u) s_reg[r_base + 2u] = fmaf(ua[2][tt], ke[tt], s_reg[r_base + 2u]);
+                    }
+                    #pragma unroll
+                    for (uint32_t tt = 0u; tt < 4u; ++tt) {
+                        s_reg[r_base + 0u] = fmaf(ub[0][tt], ke[4u + tt], s_reg[r_base + 0u]);
+                        s_reg[r_base + 1u] = fmaf(ub[1][tt], ke[4u + tt], s_reg[r_base + 1u]);
+                        if (rc > 2u) s_reg[r_base + 2u] = fmaf(ub[2][tt], ke[4u + tt], s_reg[r_base + 2u]);
                     }
                     __builtin_amdgcn_sched_barrier(0);
                 }

@@ -2220,13 +2220,28 @@ __device__ __forceinline__ void qwen4_hc_up_gate_mix_i8_run(
         const uint64_t hc_base_raw = b_tile_base + static_cast<uint64_t>(hc) * b_stride_hc;
         const uint64_t hc_base = static_cast<uint64_t>(hix2_readfirst_u32(static_cast<uint32_t>(hc_base_raw))) |
                                  (static_cast<uint64_t>(hix2_readfirst_u32(static_cast<uint32_t>(hc_base_raw >> 32))) << 32);
-        pb0 = (b_v0 && k_byte < K)
-            ? qwen4_load_i8x16(reinterpret_cast<G_CPTR(int8_t)>(hc_base + b_row_off), k_byte, K, fast_io)
-            : make_uint4(0u, 0u, 0u, 0u);
-        if constexpr (BN == 128) {
-            pb1 = (b_v1 && k_byte < K)
-                ? qwen4_load_i8x16(reinterpret_cast<G_CPTR(int8_t)>(hc_base + 64ull * K + b_row_off), k_byte, K, fast_io)
+        if (fast_io) {
+            if (b_v0) {
+                pb0 = *reinterpret_cast<G_CPTR(uint4)>(reinterpret_cast<G_CPTR(int8_t)>(hc_base + b_row_off) + k_byte);
+            } else {
+                pb0 = make_uint4(0u, 0u, 0u, 0u);
+            }
+            if constexpr (BN == 128) {
+                if (b_v1) {
+                    pb1 = *reinterpret_cast<G_CPTR(uint4)>(reinterpret_cast<G_CPTR(int8_t)>(hc_base + 64ull * K + b_row_off) + k_byte);
+                } else {
+                    pb1 = make_uint4(0u, 0u, 0u, 0u);
+                }
+            }
+        } else {
+            pb0 = (b_v0 && k_byte < K)
+                ? qwen4_load_i8x16(reinterpret_cast<G_CPTR(int8_t)>(hc_base + b_row_off), k_byte, K, fast_io)
                 : make_uint4(0u, 0u, 0u, 0u);
+            if constexpr (BN == 128) {
+                pb1 = (b_v1 && k_byte < K)
+                    ? qwen4_load_i8x16(reinterpret_cast<G_CPTR(int8_t)>(hc_base + 64ull * K + b_row_off), k_byte, K, fast_io)
+                    : make_uint4(0u, 0u, 0u, 0u);
+            }
         }
     };
 
@@ -2524,7 +2539,7 @@ __device__ __forceinline__ void qwen4_hc_up_gate_mix_i8_run(
             if (fast_io && vec_c0) {
                 const uint32_t p0 = hix2_pack_h2_bits(v0 * inv_hc, v1 * inv_hc);
                 const uint32_t p1 = hix2_pack_h2_bits(v2 * inv_hc, v3 * inv_hc);
-                *reinterpret_cast<G_PTR(uint2)>(out_row + col0) = make_uint2(p0, p1);
+                __builtin_nontemporal_store(v2u32{p0, p1}, reinterpret_cast<G_PTR(v2u32)>(out_row + col0));
             } else {
                 const float vs[4] = {v0, v1, v2, v3};
                 #pragma unroll
@@ -2539,7 +2554,7 @@ __device__ __forceinline__ void qwen4_hc_up_gate_mix_i8_run(
                 if (fast_io && vec_c1) {
                     const uint32_t p0 = hix2_pack_h2_bits(u0 * inv_hc, u1 * inv_hc);
                     const uint32_t p1 = hix2_pack_h2_bits(u2 * inv_hc, u3 * inv_hc);
-                    *reinterpret_cast<G_PTR(uint2)>(out_row + col1) = make_uint2(p0, p1);
+                    __builtin_nontemporal_store(v2u32{p0, p1}, reinterpret_cast<G_PTR(v2u32)>(out_row + col1));
                 } else {
                     const float us[4] = {u0, u1, u2, u3};
                     #pragma unroll
@@ -2639,10 +2654,17 @@ __device__ __forceinline__ Qwen4HcTileVec<(BYTES_PER_T >> 4)> qwen4_hc_load_tile
     constexpr int NVECS = BYTES_PER_T >> 4;
     Qwen4HcTileVec<NVECS> out;
     const int kb = kt * BK + seg * BYTES_PER_T;
-    if (ptr != nullptr && kb < K) {
-        #pragma unroll
-        for (int i = 0; i < NVECS; ++i) {
-            out.v[i] = qwen4_load_i8x16(ptr, kb + i * 16, K, fast_io);
+    if (ptr != nullptr && (fast_io || kb < K)) {
+        if (fast_io) {
+            #pragma unroll
+            for (int i = 0; i < NVECS; ++i) {
+                out.v[i] = *reinterpret_cast<G_CPTR(uint4)>(ptr + kb + i * 16);
+            }
+        } else {
+            #pragma unroll
+            for (int i = 0; i < NVECS; ++i) {
+                out.v[i] = qwen4_load_i8x16(ptr, kb + i * 16, K, false);
+            }
         }
     } else {
         #pragma unroll
@@ -3323,9 +3345,14 @@ void hix2_qwen4_hc_down_splitk_64x80_i8(Hix2Qwen4HcDownSiluInjI8Args args) {
         if (row < M) {
             G_PTR(float) dst = partial_base + static_cast<uint64_t>(row) * N;
             if (fast_io && vec_c0) {
-                *reinterpret_cast<G_PTR(float4)>(dst + col0) = make_float4(
-                    static_cast<float>(acc[mi][0]), static_cast<float>(acc[mi][1]),
-                    static_cast<float>(acc[mi][2]), static_cast<float>(acc[mi][3]));
+                __builtin_nontemporal_store(
+                    v4u32{
+                        __builtin_bit_cast(uint32_t, static_cast<float>(acc[mi][0])),
+                        __builtin_bit_cast(uint32_t, static_cast<float>(acc[mi][1])),
+                        __builtin_bit_cast(uint32_t, static_cast<float>(acc[mi][2])),
+                        __builtin_bit_cast(uint32_t, static_cast<float>(acc[mi][3])),
+                    },
+                    reinterpret_cast<G_PTR(v4u32)>(dst + col0));
             } else {
                 #pragma unroll
                 for (int ni = 0; ni < 4; ++ni) {
@@ -3333,9 +3360,14 @@ void hix2_qwen4_hc_down_splitk_64x80_i8(Hix2Qwen4HcDownSiluInjI8Args args) {
                 }
             }
             if (fast_io && vec_c1) {
-                *reinterpret_cast<G_PTR(float4)>(dst + col0 + 4) = make_float4(
-                    static_cast<float>(acc[mi][4]), static_cast<float>(acc[mi][5]),
-                    static_cast<float>(acc[mi][6]), static_cast<float>(acc[mi][7]));
+                __builtin_nontemporal_store(
+                    v4u32{
+                        __builtin_bit_cast(uint32_t, static_cast<float>(acc[mi][4])),
+                        __builtin_bit_cast(uint32_t, static_cast<float>(acc[mi][5])),
+                        __builtin_bit_cast(uint32_t, static_cast<float>(acc[mi][6])),
+                        __builtin_bit_cast(uint32_t, static_cast<float>(acc[mi][7])),
+                    },
+                    reinterpret_cast<G_PTR(v4u32)>(dst + col0 + 4));
             } else {
                 #pragma unroll
                 for (int ni = 0; ni < 4; ++ni) {

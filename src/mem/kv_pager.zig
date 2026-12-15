@@ -54,6 +54,9 @@ pub const KvPager = struct {
     ref_counts: [][]u32,
     dirty_min: [][]u32,
     dirty_max: [][]u32,
+    /// Exclusive upper bound of possibly-mapped logical blocks per (layer, seq).
+    /// Invariant: host_tables[l][s * max_l + lb] == TAP_NONE for all lb >= high_water[l][s].
+    high_water: [][]u32,
     sync_bytes_uploaded: u64 = 0,
     sync_calls: u64 = 0,
 
@@ -146,6 +149,7 @@ pub const KvPager = struct {
             .ref_counts = try allocator.alloc([]u32, n_layers),
             .dirty_min = try allocator.alloc([]u32, n_layers),
             .dirty_max = try allocator.alloc([]u32, n_layers),
+            .high_water = try allocator.alloc([]u32, n_layers),
         };
         errdefer allocator.free(self.layer_specs);
         errdefer allocator.free(self.max_logical_per_layer);
@@ -157,6 +161,7 @@ pub const KvPager = struct {
         errdefer allocator.free(self.ref_counts);
         errdefer allocator.free(self.dirty_min);
         errdefer allocator.free(self.dirty_max);
+        errdefer allocator.free(self.high_water);
 
         var inited_layers: usize = 0;
         errdefer {
@@ -166,6 +171,7 @@ pub const KvPager = struct {
                 allocator.free(self.ref_counts[l]);
                 allocator.free(self.dirty_min[l]);
                 allocator.free(self.dirty_max[l]);
+                allocator.free(self.high_water[l]);
             }
         }
 
@@ -193,6 +199,9 @@ pub const KvPager = struct {
             self.dirty_max[l] = try allocator.alloc(u32, num_seqs);
             errdefer allocator.free(self.dirty_max[l]);
             @memset(self.dirty_max[l], 0);
+            self.high_water[l] = try allocator.alloc(u32, num_seqs);
+            errdefer allocator.free(self.high_water[l]);
+            @memset(self.high_water[l], 0);
 
             if (arena) |ar| {
                 self.kv_pool_slices[l] = if (alloc_vram_pools)
@@ -220,6 +229,7 @@ pub const KvPager = struct {
             self.allocator.free(self.ref_counts[l]);
             self.allocator.free(self.dirty_min[l]);
             self.allocator.free(self.dirty_max[l]);
+            self.allocator.free(self.high_water[l]);
         }
         self.allocator.free(self.layer_specs);
         self.allocator.free(self.max_logical_per_layer);
@@ -231,6 +241,7 @@ pub const KvPager = struct {
         self.allocator.free(self.ref_counts);
         self.allocator.free(self.dirty_min);
         self.allocator.free(self.dirty_max);
+        self.allocator.free(self.high_water);
     }
 
     pub fn maxLogicalBlocksForLayer(self: *const KvPager, layer_idx: usize) usize {
@@ -252,7 +263,14 @@ pub const KvPager = struct {
         return self.free_counts[layer_idx];
     }
 
+    fn noteSlotHighWater(self: *KvPager, layer_idx: usize, seq_idx: usize, lb: usize) void {
+        const hi: u32 = @intCast(lb + 1);
+        if (hi > self.high_water[layer_idx][seq_idx]) self.high_water[layer_idx][seq_idx] = hi;
+    }
+
     pub fn markDirty(self: *KvPager, layer_idx: usize, seq_idx: usize, lb: usize) void {
+        // External writers (radix_tree bind/promote) write host_tables directly then markDirty.
+        self.noteSlotHighWater(layer_idx, seq_idx, lb);
         const lb32: u32 = @intCast(lb);
         if (lb32 < self.dirty_min[layer_idx][seq_idx]) self.dirty_min[layer_idx][seq_idx] = lb32;
         if (lb32 + 1 > self.dirty_max[layer_idx][seq_idx]) self.dirty_max[layer_idx][seq_idx] = lb32 + 1;
@@ -270,6 +288,7 @@ pub const KvPager = struct {
             const phys = self.free_stacks[layer_idx][fc - 1];
             self.free_counts[layer_idx] = fc - 1;
             self.host_tables[layer_idx][tbl_idx] = phys;
+            self.noteSlotHighWater(layer_idx, seq_idx, lb);
             self.ref_counts[layer_idx][phys] = 1;
             self.markDirty(layer_idx, seq_idx, lb);
         }
@@ -301,6 +320,7 @@ pub const KvPager = struct {
             for (0..n_blks) |lb| {
                 const phys = src_row[lb];
                 if (phys == TAP_NONE) return error.InvalidArgs;
+                self.noteSlotHighWater(l, dst_seq, lb);
                 const cur = dst_row[lb];
                 if (cur == phys) continue;
                 if (cur != TAP_NONE) {
@@ -357,22 +377,26 @@ pub const KvPager = struct {
         std.debug.assert(seq_idx < self.num_seqs);
         for (0..self.num_layers) |l| {
             const max_l = self.maxLogicalBlocksForLayer(l);
-            const row = self.host_tables[l][seq_idx * max_l ..][0..max_l];
-            for (row, 0..) |*entry, lb| {
-                if (entry.* != TAP_NONE) {
-                    const phys = entry.*;
-                    if (self.ref_counts[l][phys] > 0) {
-                        self.ref_counts[l][phys] -= 1;
+            const hi = @min(max_l, @as(usize, self.high_water[l][seq_idx]));
+            if (hi > 0) {
+                const row = self.host_tables[l][seq_idx * max_l ..][0..max_l];
+                for (row[0..hi], 0..) |*entry, lb| {
+                    if (entry.* != TAP_NONE) {
+                        const phys = entry.*;
+                        if (self.ref_counts[l][phys] > 0) {
+                            self.ref_counts[l][phys] -= 1;
+                        }
+                        if (self.ref_counts[l][phys] == 0) {
+                            const fc = self.free_counts[l];
+                            self.free_stacks[l][fc] = phys;
+                            self.free_counts[l] = fc + 1;
+                        }
+                        entry.* = TAP_NONE;
+                        self.markDirty(l, seq_idx, lb);
                     }
-                    if (self.ref_counts[l][phys] == 0) {
-                        const fc = self.free_counts[l];
-                        self.free_stacks[l][fc] = phys;
-                        self.free_counts[l] = fc + 1;
-                    }
-                    entry.* = TAP_NONE;
-                    self.markDirty(l, seq_idx, lb);
                 }
             }
+            self.high_water[l][seq_idx] = 0;
         }
     }
 
@@ -382,9 +406,10 @@ pub const KvPager = struct {
         for (0..self.num_layers) |l| {
             if (self.layer_specs[l].window > 0) continue;
             const max_l = self.maxLogicalBlocksForLayer(l);
-            if (keep_blks >= max_l) continue;
+            const hi = @min(max_l, @as(usize, self.high_water[l][seq_idx]));
+            if (keep_blks >= hi) continue;
             const row = self.host_tables[l][seq_idx * max_l ..][0..max_l];
-            for (row[keep_blks..], keep_blks..) |*entry, lb| {
+            for (row[keep_blks..hi], keep_blks..) |*entry, lb| {
                 if (entry.* != TAP_NONE) {
                     const phys = entry.*;
                     if (self.ref_counts[l][phys] > 0) {
@@ -399,6 +424,7 @@ pub const KvPager = struct {
                     self.markDirty(l, seq_idx, lb);
                 }
             }
+            self.high_water[l][seq_idx] = @intCast(keep_blks);
         }
     }
 };
@@ -424,4 +450,91 @@ test "KvPager supports Qwen4 10 full-attn layers (2 KV heads, D=256)" {
     try std.testing.expectEqual(@as(usize, 62), pager.freeBlocksRemaining(9));
     pager.freeSequence(1);
     try std.testing.expectEqual(@as(usize, 64), pager.freeBlocksRemaining(9));
+}
+
+test "KvPager high_water bound tracks slot ownership across bind/truncate/free" {
+    const specs = [_]KvLayerSpec{ .{ .window = 0 }, .{ .window = 0 } };
+    var pager = try KvPager.init(std.testing.allocator, null, null, .int8_per32, &specs, 2, 32, 512, 2, 256);
+    defer pager.deinit();
+
+    const max_l = pager.maxLogicalBlocksForLayer(0);
+    try std.testing.expectEqual(@as(usize, 32), max_l);
+    try std.testing.expectEqual(@as(u32, 0), pager.high_water[0][0]);
+
+    // Out-of-order slot allocation extends high_water to the highest assigned block + 1.
+    const phys0 = try pager.ensureSlot(0, 0, 0);
+    const phys2 = try pager.ensureSlot(0, 0, 2 * BLOCK_SIZE);
+    const phys5 = try pager.ensureSlot(0, 0, 5 * BLOCK_SIZE);
+    try std.testing.expectEqual(@as(u32, 6), pager.high_water[0][0]);
+    try std.testing.expectEqual(@as(usize, 29), pager.freeBlocksRemaining(0));
+    _ = try pager.ensureSlot(0, 0, 1 * BLOCK_SIZE);
+    _ = try pager.ensureSlot(0, 1, 0);
+    _ = try pager.ensureSlot(0, 1, 1 * BLOCK_SIZE);
+    _ = try pager.ensureSlot(0, 1, 2 * BLOCK_SIZE);
+
+    // Prefix sharing binds dst blocks and raises dst high_water independently.
+    try pager.sharePrefixBlocks(0, 1, 3 * BLOCK_SIZE);
+    try std.testing.expectEqual(@as(u32, 3), pager.high_water[0][1]);
+    try std.testing.expectEqual(@as(u32, 3), pager.high_water[1][1]);
+    try std.testing.expectEqual(@as(u32, 6), pager.high_water[0][0]);
+    try std.testing.expectEqual(@as(usize, 28), pager.freeBlocksRemaining(0));
+    try std.testing.expectEqual(phys0, pager.host_tables[0][0]);
+    try std.testing.expectEqual(phys2, pager.host_tables[0][max_l + 2]);
+    try std.testing.expectEqual(@as(u32, 2), pager.ref_counts[0][phys0]);
+
+    // Truncation frees only mapped blocks below high_water and tightens the bound.
+    pager.truncateSequence(0, 2 * BLOCK_SIZE);
+    try std.testing.expectEqual(@as(u32, 2), pager.high_water[0][0]);
+    try std.testing.expectEqual(@as(u32, 3), pager.high_water[0][1]);
+    try std.testing.expectEqual(TAP_NONE, pager.host_tables[0][2]);
+    try std.testing.expectEqual(TAP_NONE, pager.host_tables[0][5]);
+    try std.testing.expectEqual(@as(usize, 29), pager.freeBlocksRemaining(0));
+
+    // Repeated truncation to a length >= high_water is a no-op.
+    pager.truncateSequence(0, 10 * BLOCK_SIZE);
+    try std.testing.expectEqual(@as(u32, 2), pager.high_water[0][0]);
+    try std.testing.expectEqual(@as(usize, 29), pager.freeBlocksRemaining(0));
+
+    // Re-allocation after truncation reuses freed blocks and extends the bound again.
+    const phys5b = try pager.ensureSlot(0, 0, 5 * BLOCK_SIZE);
+    _ = try pager.ensureSlot(0, 0, 4 * BLOCK_SIZE);
+    try std.testing.expectEqual(phys5, phys5b);
+    try std.testing.expectEqual(@as(u32, 6), pager.high_water[0][0]);
+    try std.testing.expectEqual(@as(usize, 27), pager.freeBlocksRemaining(0));
+    pager.truncateSequence(0, 2 * BLOCK_SIZE);
+    try std.testing.expectEqual(@as(u32, 2), pager.high_water[0][0]);
+    try std.testing.expectEqual(@as(usize, 29), pager.freeBlocksRemaining(0));
+    try std.testing.expectEqual(TAP_NONE, pager.host_tables[0][4]);
+    try std.testing.expectEqual(TAP_NONE, pager.host_tables[0][5]);
+    try std.testing.expectEqual(phys0, pager.host_tables[0][0]);
+
+    // freeSequence releases only the owned blocks below high_water.
+    pager.freeSequence(0);
+    try std.testing.expectEqual(@as(u32, 0), pager.high_water[0][0]);
+    try std.testing.expectEqual(@as(usize, 29), pager.freeBlocksRemaining(0));
+
+    // External direct table writers (radix_tree) call markDirty; high_water must follow.
+    const fc = pager.free_counts[0];
+    const phys_ext = pager.free_stacks[0][fc - 1];
+    pager.free_counts[0] = fc - 1;
+    pager.host_tables[0][7] = phys_ext;
+    pager.ref_counts[0][phys_ext] = 1;
+    pager.markDirty(0, 0, 7);
+    try std.testing.expectEqual(@as(u32, 8), pager.high_water[0][0]);
+    pager.freeSequence(0);
+    try std.testing.expectEqual(@as(u32, 0), pager.high_water[0][0]);
+    try std.testing.expectEqual(@as(usize, 29), pager.freeBlocksRemaining(0));
+
+    pager.freeSequence(1);
+    try std.testing.expectEqual(@as(u32, 0), pager.high_water[0][1]);
+    try std.testing.expectEqual(@as(usize, 32), pager.freeBlocksRemaining(0));
+    for (0..pager.num_layers) |l| {
+        const ml = pager.maxLogicalBlocksForLayer(l);
+        for (0..pager.num_seqs) |s| {
+            try std.testing.expectEqual(@as(u32, 0), pager.high_water[l][s]);
+            for (0..ml) |lb| {
+                try std.testing.expectEqual(TAP_NONE, pager.host_tables[l][s * ml + lb]);
+            }
+        }
+    }
 }

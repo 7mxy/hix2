@@ -13,6 +13,7 @@ static constexpr uint32_t kMtpMoeGuU4Cap = 512u;    // <= 4096 FP16 elems
 // Free word in the 1024 B barrier_ctr region (striped sync uses words 0..128).
 static constexpr uint32_t kMtpRouterCtrWord = 192u;
 using mtp_u32x2 = uint32_t __attribute__((ext_vector_type(2)));
+using mtp_u32x4 = uint32_t __attribute__((ext_vector_type(4)));
 
 struct MtpMegaMeta {
     uint64_t state_va;
@@ -1414,23 +1415,117 @@ __device__ __forceinline__ void mtp_phase_q4_lm_part(
     float best_val = -1.0e30f;
     uint32_t best_idx = 0xFFFFFFFFu;
 
-    for (uint32_t row = global_wave; row < vocab_loc; row += total_waves) {
-        G_CPTR(uint2) w_row = w_base + static_cast<uint64_t>(row) * k_u2;
-        G_CPTR(uint16_t) sc_row = sc_base + static_cast<uint64_t>(row) * n_groups;
-        const uint32_t sc_lane = (lane < n_groups) ? static_cast<uint32_t>(sc_row[lane]) : 0u;
-        float row_acc = 0.0f;
+    auto accum_group = [&](uint32_t w0, uint32_t w1, uint4 xv, float g_sc, float& acc) __attribute__((always_inline)) {
+        uint32_t q0, q1, q2, q3;
+        hix2_v5_unpack_i4_2(w0, cb0, cb1, cb2, cb3, q0, q1);
+        hix2_v5_unpack_i4_2(w1, cb0, cb1, cb2, cb3, q2, q3);
+        int32_t d = sdot4_i8(static_cast<int32_t>(q0), static_cast<int32_t>(xv.x), 0);
+        d = sdot4_i8(static_cast<int32_t>(q1), static_cast<int32_t>(xv.y), d);
+        d = sdot4_i8(static_cast<int32_t>(q2), static_cast<int32_t>(xv.z), d);
+        d = sdot4_i8(static_cast<int32_t>(q3), static_cast<int32_t>(xv.w), d);
+        acc += static_cast<float>(d) * g_sc;
+    };
+    auto finish_row = [&](uint32_t row, float row_acc) __attribute__((always_inline)) {
+        float logit = hix2_wave_sum_f32(row_acc) * x_sc;
+        if (isnan(logit)) logit = -1.0e30f;
+        if (lane == 0u) {
+            if (logit > best_val || (logit == best_val && row < best_idx)) {
+                best_val = logit;
+                best_idx = row;
+            }
+        }
+    };
+
+    const bool use_u4_w = ((k_u2 & 1u) == 0u) && ((st->lm_q4_w_va & 15ull) == 0ull);
+    if (use_u4_w) {
+        // Adjacent 16-element weight groups share one 128-element scale and one 16-byte uint4 load.
+        // 2x-p unroll issues two 16B nontemporal loads per iteration while keeping VGPRs <= 90.
+        const uint32_t n_pairs = k_u2 >> 1;
+        G_CPTR(mtp_u32x4) w4_base = reinterpret_cast<G_CPTR(mtp_u32x4)>(w_base);
         #pragma nounroll
-        for (uint32_t k_base = 0u; k_base < k_u2; k_base += 64u) {
-            const uint32_t idx0 = k_base + lane;
-            const uint32_t idx1 = k_base + 32u + lane;
-            if (idx1 < k_u2) {
-                const mtp_u32x2 wv0 = __builtin_nontemporal_load(reinterpret_cast<G_CPTR(mtp_u32x2)>(w_row + idx0));
-                const mtp_u32x2 wv1 = __builtin_nontemporal_load(reinterpret_cast<G_CPTR(mtp_u32x2)>(w_row + idx1));
-                {
+        for (uint32_t row = global_wave; row < vocab_loc; row += total_waves) {
+            G_CPTR(mtp_u32x4) w4_r = w4_base + static_cast<uint64_t>(row) * n_pairs;
+            G_CPTR(uint16_t) sc_r = sc_base + static_cast<uint64_t>(row) * n_groups;
+            const uint32_t sc_lane = (lane < n_groups) ? static_cast<uint32_t>(sc_r[lane]) : 0u;
+            float row_acc = 0.0f;
+            #pragma nounroll
+            for (uint32_t p_base = 0u; p_base < n_pairs; p_base += 64u) {
+                const uint32_t p0 = p_base + lane;
+                const uint32_t p1 = p_base + 32u + lane;
+                if (p1 < n_pairs) {
+                    const mtp_u32x4 wv0 = __builtin_nontemporal_load(w4_r + p0);
+                    const mtp_u32x4 wv1 = __builtin_nontemporal_load(w4_r + p1);
+                    {
+                        const uint32_t idx0 = 2u * p0;
+                        const float gs = hix2_h_bits2f(static_cast<uint16_t>(__shfl(static_cast<int>(sc_lane), static_cast<int>(idx0 >> 3))));
+                        const uint4 xv0 = *reinterpret_cast<const uint4*>(&s_u.lm.s_x_u32[idx0 * 4u]);
+                        accum_group(wv0[0], wv0[1], xv0, gs, row_acc);
+                        const uint4 xv1 = *reinterpret_cast<const uint4*>(&s_u.lm.s_x_u32[(idx0 + 1u) * 4u]);
+                        accum_group(wv0[2], wv0[3], xv1, gs, row_acc);
+                    }
+                    {
+                        const uint32_t idx1 = 2u * p1;
+                        const float gs = hix2_h_bits2f(static_cast<uint16_t>(__shfl(static_cast<int>(sc_lane), static_cast<int>(idx1 >> 3))));
+                        const uint4 xv0 = *reinterpret_cast<const uint4*>(&s_u.lm.s_x_u32[idx1 * 4u]);
+                        accum_group(wv1[0], wv1[1], xv0, gs, row_acc);
+                        const uint4 xv1 = *reinterpret_cast<const uint4*>(&s_u.lm.s_x_u32[(idx1 + 1u) * 4u]);
+                        accum_group(wv1[2], wv1[3], xv1, gs, row_acc);
+                    }
+                } else if (p0 < n_pairs) {
+                    const mtp_u32x4 wv0 = __builtin_nontemporal_load(w4_r + p0);
+                    const uint32_t idx0 = 2u * p0;
+                    const float gs = hix2_h_bits2f(static_cast<uint16_t>(__shfl(static_cast<int>(sc_lane), static_cast<int>(idx0 >> 3))));
+                    const uint4 xv0 = *reinterpret_cast<const uint4*>(&s_u.lm.s_x_u32[idx0 * 4u]);
+                    accum_group(wv0[0], wv0[1], xv0, gs, row_acc);
+                    const uint4 xv1 = *reinterpret_cast<const uint4*>(&s_u.lm.s_x_u32[(idx0 + 1u) * 4u]);
+                    accum_group(wv0[2], wv0[3], xv1, gs, row_acc);
+                }
+            }
+            finish_row(row, row_acc);
+        }
+    } else {
+        for (uint32_t row = global_wave; row < vocab_loc; row += total_waves) {
+            G_CPTR(uint2) w_row = w_base + static_cast<uint64_t>(row) * k_u2;
+            G_CPTR(uint16_t) sc_row = sc_base + static_cast<uint64_t>(row) * n_groups;
+            const uint32_t sc_lane = (lane < n_groups) ? static_cast<uint32_t>(sc_row[lane]) : 0u;
+            float row_acc = 0.0f;
+            #pragma nounroll
+            for (uint32_t k_base = 0u; k_base < k_u2; k_base += 64u) {
+                const uint32_t idx0 = k_base + lane;
+                const uint32_t idx1 = k_base + 32u + lane;
+                if (idx1 < k_u2) {
+                    const mtp_u32x2 wv0 = __builtin_nontemporal_load(reinterpret_cast<G_CPTR(mtp_u32x2)>(w_row + idx0));
+                    const mtp_u32x2 wv1 = __builtin_nontemporal_load(reinterpret_cast<G_CPTR(mtp_u32x2)>(w_row + idx1));
+                    {
+                        const uint4 xv = *reinterpret_cast<const uint4*>(&s_u.lm.s_x_u32[idx0 * 4u]);
+                        uint32_t q0, q1, q2, q3;
+                        hix2_v5_unpack_i4_2(wv0[0], cb0, cb1, cb2, cb3, q0, q1);
+                        hix2_v5_unpack_i4_2(wv0[1], cb0, cb1, cb2, cb3, q2, q3);
+                        int32_t d = sdot4_i8(static_cast<int32_t>(q0), static_cast<int32_t>(xv.x), 0);
+                        d = sdot4_i8(static_cast<int32_t>(q1), static_cast<int32_t>(xv.y), d);
+                        d = sdot4_i8(static_cast<int32_t>(q2), static_cast<int32_t>(xv.z), d);
+                        d = sdot4_i8(static_cast<int32_t>(q3), static_cast<int32_t>(xv.w), d);
+                        const uint16_t g_bits = static_cast<uint16_t>(__shfl(static_cast<int>(sc_lane), static_cast<int>(idx0 >> 3), 32));
+                        row_acc += static_cast<float>(d) * hix2_h_bits2f(g_bits);
+                    }
+                    {
+                        const uint4 xv = *reinterpret_cast<const uint4*>(&s_u.lm.s_x_u32[idx1 * 4u]);
+                        uint32_t q0, q1, q2, q3;
+                        hix2_v5_unpack_i4_2(wv1[0], cb0, cb1, cb2, cb3, q0, q1);
+                        hix2_v5_unpack_i4_2(wv1[1], cb0, cb1, cb2, cb3, q2, q3);
+                        int32_t d = sdot4_i8(static_cast<int32_t>(q0), static_cast<int32_t>(xv.x), 0);
+                        d = sdot4_i8(static_cast<int32_t>(q1), static_cast<int32_t>(xv.y), d);
+                        d = sdot4_i8(static_cast<int32_t>(q2), static_cast<int32_t>(xv.z), d);
+                        d = sdot4_i8(static_cast<int32_t>(q3), static_cast<int32_t>(xv.w), d);
+                        const uint16_t g_bits = static_cast<uint16_t>(__shfl(static_cast<int>(sc_lane), static_cast<int>(idx1 >> 3), 32));
+                        row_acc += static_cast<float>(d) * hix2_h_bits2f(g_bits);
+                    }
+                } else if (idx0 < k_u2) {
+                    const mtp_u32x2 wv = __builtin_nontemporal_load(reinterpret_cast<G_CPTR(mtp_u32x2)>(w_row + idx0));
                     const uint4 xv = *reinterpret_cast<const uint4*>(&s_u.lm.s_x_u32[idx0 * 4u]);
                     uint32_t q0, q1, q2, q3;
-                    hix2_v5_unpack_i4_2(wv0[0], cb0, cb1, cb2, cb3, q0, q1);
-                    hix2_v5_unpack_i4_2(wv0[1], cb0, cb1, cb2, cb3, q2, q3);
+                    hix2_v5_unpack_i4_2(wv[0], cb0, cb1, cb2, cb3, q0, q1);
+                    hix2_v5_unpack_i4_2(wv[1], cb0, cb1, cb2, cb3, q2, q3);
                     int32_t d = sdot4_i8(static_cast<int32_t>(q0), static_cast<int32_t>(xv.x), 0);
                     d = sdot4_i8(static_cast<int32_t>(q1), static_cast<int32_t>(xv.y), d);
                     d = sdot4_i8(static_cast<int32_t>(q2), static_cast<int32_t>(xv.z), d);
@@ -1438,38 +1533,14 @@ __device__ __forceinline__ void mtp_phase_q4_lm_part(
                     const uint16_t g_bits = static_cast<uint16_t>(__shfl(static_cast<int>(sc_lane), static_cast<int>(idx0 >> 3), 32));
                     row_acc += static_cast<float>(d) * hix2_h_bits2f(g_bits);
                 }
-                {
-                    const uint4 xv = *reinterpret_cast<const uint4*>(&s_u.lm.s_x_u32[idx1 * 4u]);
-                    uint32_t q0, q1, q2, q3;
-                    hix2_v5_unpack_i4_2(wv1[0], cb0, cb1, cb2, cb3, q0, q1);
-                    hix2_v5_unpack_i4_2(wv1[1], cb0, cb1, cb2, cb3, q2, q3);
-                    int32_t d = sdot4_i8(static_cast<int32_t>(q0), static_cast<int32_t>(xv.x), 0);
-                    d = sdot4_i8(static_cast<int32_t>(q1), static_cast<int32_t>(xv.y), d);
-                    d = sdot4_i8(static_cast<int32_t>(q2), static_cast<int32_t>(xv.z), d);
-                    d = sdot4_i8(static_cast<int32_t>(q3), static_cast<int32_t>(xv.w), d);
-                    const uint16_t g_bits = static_cast<uint16_t>(__shfl(static_cast<int>(sc_lane), static_cast<int>(idx1 >> 3), 32));
-                    row_acc += static_cast<float>(d) * hix2_h_bits2f(g_bits);
-                }
-            } else if (idx0 < k_u2) {
-                const mtp_u32x2 wv = __builtin_nontemporal_load(reinterpret_cast<G_CPTR(mtp_u32x2)>(w_row + idx0));
-                const uint4 xv = *reinterpret_cast<const uint4*>(&s_u.lm.s_x_u32[idx0 * 4u]);
-                uint32_t q0, q1, q2, q3;
-                hix2_v5_unpack_i4_2(wv[0], cb0, cb1, cb2, cb3, q0, q1);
-                hix2_v5_unpack_i4_2(wv[1], cb0, cb1, cb2, cb3, q2, q3);
-                int32_t d = sdot4_i8(static_cast<int32_t>(q0), static_cast<int32_t>(xv.x), 0);
-                d = sdot4_i8(static_cast<int32_t>(q1), static_cast<int32_t>(xv.y), d);
-                d = sdot4_i8(static_cast<int32_t>(q2), static_cast<int32_t>(xv.z), d);
-                d = sdot4_i8(static_cast<int32_t>(q3), static_cast<int32_t>(xv.w), d);
-                const uint16_t g_bits = static_cast<uint16_t>(__shfl(static_cast<int>(sc_lane), static_cast<int>(idx0 >> 3), 32));
-                row_acc += static_cast<float>(d) * hix2_h_bits2f(g_bits);
             }
-        }
-        float logit = hix2_wave_sum_f32(row_acc) * x_sc;
-        if (isnan(logit)) logit = -1.0e30f;
-        if (lane == 0u) {
-            if (logit > best_val || (logit == best_val && row < best_idx)) {
-                best_val = logit;
-                best_idx = row;
+            float logit = hix2_wave_sum_f32(row_acc) * x_sc;
+            if (isnan(logit)) logit = -1.0e30f;
+            if (lane == 0u) {
+                if (logit > best_val || (logit == best_val && row < best_idx)) {
+                    best_val = logit;
+                    best_idx = row;
+                }
             }
         }
     }

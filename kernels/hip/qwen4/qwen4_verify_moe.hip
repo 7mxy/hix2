@@ -618,12 +618,15 @@ __device__ __forceinline__ bool moe_run_gemv_phase() {
             if (cta_split) {
                 // Disjoint CTA sub-ranges: shared expert pass(es) and routed pass
                 // execute simultaneously with one final barrier.
-                const uint32_t sh_rows = IS_M2 ? sh_inter : H;
-                const uint32_t n_rt_sh = (sh_rows + 15u) >> 4;
-                const uint32_t sh_steps = (n_rt_sh + 7u) >> 3;
-                const uint32_t sh_want = (sh_steps > 1u) ? sh_steps : 1u;
+                // Proportional split: shared work is 1/(n_uniq+1) of total rows,
+                // so both sides finish in the same number of passes.
+                const uint32_t sh_groups = n_uniq_u + 1u;
                 const uint32_t sh_cap = IS_M2 ? (n_ctas >> 3) : (n_ctas >> 2);
-                const uint32_t sh_ctas = (sh_want < sh_cap) ? sh_want : sh_cap;
+                const uint32_t sh_want = IS_M2
+                    ? ((n_ctas + sh_groups) / (2u * sh_groups))
+                    : ((n_ctas + (sh_groups >> 1)) / sh_groups);
+                const uint32_t sh_want_c = (sh_want < 1u) ? 1u : sh_want;
+                const uint32_t sh_ctas = (sh_want_c < sh_cap) ? sh_want_c : sh_cap;
                 if constexpr (IS_M2) {
                     const uint32_t sh_tot = 2u * sh_ctas;
                     if (cta < sh_ctas) {
@@ -983,7 +986,10 @@ __device__ __forceinline__ void moe_verify_layer_body(Hix2Qwen4VerifyMoeLayerArg
 
             const bool rw2 = (qdesc_rot_out<true>(lay->moe_w2_descs_va) > 1u);
             const bool rshd = (qdesc_rot_out<true>(lay->moe_sh_down_descs_va) > 1u);
-            if (rw2 || rshd) {
+            const bool fuse_m6_m7 = (rw2 || rshd) && ((H & 127u) == 0u) &&
+                (top_k <= 16u) && (m_tokens <= kMoeMaxM) &&
+                (((st->sh_out_va | st->r_out_va | st->sub_out_va) & 15ull) == 0ull);
+            if (!fuse_m6_m7 && (rw2 || rshd)) {
                 const uint32_t tiles_p = H >> 7;
                 const uint32_t n_act_p = rw2 ? (is_moe_ep ? hix2_uniform_u32<false>(s_meta.ep_cnt) : pairs) : 0u;
                 const uint32_t tot_rw2 = n_act_p * tiles_p;
@@ -1121,7 +1127,93 @@ __device__ __forceinline__ void moe_verify_layer_body(Hix2Qwen4VerifyMoeLayerArg
                     }
                 }
             }
-            if (can_comb_u4) {
+            if (fuse_m6_m7) {
+                // Fused M6+M7: unrot sh_out/r_out per 128-tile and combine directly into
+                // sub_out_va (+ P2P peer stage pushes), skipping the M6 VRAM round-trip/barrier.
+                const uint32_t tiles_h = H >> 7;
+                const uint32_t tot_tiles = m_tokens * tiles_h;
+                const uint32_t wave_id = wave * mega_ctas + cta;
+                uint32_t push_world = 1u;
+                uint32_t push_rank = 0u;
+                uint64_t push_slot_off = 0ull;
+                if (fused_push) {
+                    push_world = p2p_ps->world;
+                    push_rank = p2p_ps->rank;
+                    const uint32_t slot = p2p_seq & 1u;
+                    push_slot_off = (static_cast<uint64_t>(slot) * push_world + push_rank) *
+                        (p2p_ps->max_bytes >> 1);
+                }
+                for (uint32_t wt = wave_id; wt < tot_tiles; wt += total_waves) {
+                    const uint32_t t = wt / tiles_h;
+                    const uint32_t tile = wt - t * tiles_h;
+                    const uint32_t tile_col = tile * 128u + lane * 4u;
+                    const uint64_t row_off = static_cast<uint64_t>(t) * H + tile_col;
+                    const float sg = s_moe.hc.s_alpha[t];
+                    const uint2 sv = *reinterpret_cast<G_CPTR(uint2)>(shared + row_off);
+                    float a[4];
+                    hix2_unpack_h2_word(sv.x, a[0], a[1]);
+                    hix2_unpack_h2_word(sv.y, a[2], a[3]);
+                    if (rshd) {
+                        const uint64_t de = lay->moe_sh_down_descs_va;
+                        const uint32_t r_off = qdesc_row_off<true>(de);
+                        const uint32_t r_seed = qdesc_row_seed<true>(de);
+                        G_CPTR(float) prs = qdesc_needs_post_rs<true>(de)
+                            ? reinterpret_cast<G_CPTR(float)>(qdesc_row_scale_va<true>(de))
+                            : nullptr;
+                        hix2_fwht128_wave32_regs(a, lane);
+                        #pragma unroll
+                        for (int i = 0; i < 4; ++i) {
+                            float u = a[i] * hix2_rademacher_sign(r_seed, r_off + tile_col + static_cast<uint32_t>(i));
+                            if (prs != nullptr) u = hix2_round_f16_f(u) * prs[tile_col + static_cast<uint32_t>(i)];
+                            a[i] = hix2_round_f16_f(u);
+                        }
+                    }
+                    float acc0 = sg * a[0], acc1 = sg * a[1], acc2 = sg * a[2], acc3 = sg * a[3];
+                    for (uint32_t k = 0u; k < top_k; ++k) {
+                        const uint32_t p = t * top_k + k;
+                        const uint32_t geid = s_meta.router_ids[p] % n_exp;
+                        if (is_moe_ep && ((geid % ep_w) != ep_r)) continue;
+                        const uint32_t eid = is_moe_ep ? (geid / ep_w) : geid;
+                        const uint2 rv = *reinterpret_cast<G_CPTR(uint2)>(
+                            routed + static_cast<uint64_t>(p) * H + tile_col);
+                        float r[4];
+                        hix2_unpack_h2_word(rv.x, r[0], r[1]);
+                        hix2_unpack_h2_word(rv.y, r[2], r[3]);
+                        if (rw2) {
+                            const uint64_t de = qdesc_at<true>(lay->moe_w2_descs_va, eid);
+                            const uint32_t r_off = qdesc_row_off<true>(de);
+                            const uint32_t r_seed = qdesc_row_seed<true>(de);
+                            G_CPTR(float) prs = qdesc_needs_post_rs<true>(de)
+                                ? reinterpret_cast<G_CPTR(float)>(qdesc_row_scale_va<true>(de))
+                                : nullptr;
+                            hix2_fwht128_wave32_regs(r, lane);
+                            #pragma unroll
+                            for (int i = 0; i < 4; ++i) {
+                                float u = r[i] * hix2_rademacher_sign(r_seed, r_off + tile_col + static_cast<uint32_t>(i));
+                                if (prs != nullptr) u = hix2_round_f16_f(u) * prs[tile_col + static_cast<uint32_t>(i)];
+                                r[i] = hix2_round_f16_f(u);
+                            }
+                        }
+                        const float w = s_meta.router_wts[p];
+                        acc0 += w * r[0]; acc1 += w * r[1];
+                        acc2 += w * r[2]; acc3 += w * r[3];
+                    }
+                    const uint2 out_v = make_uint2(
+                        hix2_pack_h2_bits(acc0, acc1),
+                        hix2_pack_h2_bits(acc2, acc3));
+                    *reinterpret_cast<G_PTR(uint2)>(sub + row_off) = out_v;
+                    if (fused_push) {
+                        for (uint32_t k = 1u; k < push_world; ++k) {
+                            const uint32_t j = (push_rank + k < push_world) ? (push_rank + k) : (push_rank + k - push_world);
+                            G_PTR(uint16_t) peer16 = reinterpret_cast<G_PTR(uint16_t)>(p2p_ps->peer_stage_va[j]) + push_slot_off;
+                            *reinterpret_cast<G_PTR(uint2)>(peer16 + row_off) = out_v;
+                        }
+                    }
+                }
+                if (fused_push) {
+                    asm volatile("s_waitcnt_vscnt null, 0" ::: "memory");
+                }
+            } else if (can_comb_u4) {
                 const uint32_t tot_mu4 = hix2_uniform_u32<false>(m_tokens * nu4);
                 uint32_t push_world = 1u;
                 uint32_t push_rank = 0u;

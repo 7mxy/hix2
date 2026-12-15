@@ -10,6 +10,8 @@ const profiles = @import("hi2_v6_profiles");
 const hq = @import("hi2_hessian");
 const verify = @import("verify");
 const dequant = @import("dequant");
+const port = @import("port_mod");
+const extra_codecs = port.codecs_extra;
 const build_options = @import("build_options");
 const kfd_encoder = if (build_options.kfd_available) @import("kfd_encoder") else struct {
     pub const KfdBatchRuntime = struct {
@@ -876,6 +878,275 @@ fn computeHessianInverseFromF32(
     return computeHessianInverseFromH64(allocator, h64, cols);
 }
 
+fn extraCodecFor(cid: u8) ?extra_codecs.Codec {
+    for (extra_codecs.CODECS) |codec| {
+        if (codec.code_id == cid) return codec;
+    }
+    return null;
+}
+
+/// Row scale matching the v6.2 encoder: `rms(row) / sigma_c`, zero rows map to 1.
+fn extraRowScale(row: []const f32, sigma_c: f32) f32 {
+    if (row.len == 0) return 1.0;
+    var sum_sq: f64 = 0;
+    for (row) |x| {
+        const v: f64 = @floatCast(x);
+        sum_sq += v * v;
+    }
+    const rms: f32 = @floatCast(@sqrt(sum_sq / @as(f64, @floatFromInt(row.len))));
+    if (!(rms > 0.0) or !(sigma_c > 0.0)) return 1.0;
+    return rms / sigma_c;
+}
+
+/// Encode one normalized 16x16 tile through the ported codec surface.
+fn encodeExtraTile(
+    codec: extra_codecs.Codec,
+    target: *const [256]f32,
+    words: []u32,
+    q_out: *[256]i8,
+) !void {
+    if (codec.isPlain()) {
+        const ones: [16]f32 = @splat(1.0);
+        return extra_codecs.encodePlainSlab(codec, target, 16, null, &ones, q_out, words);
+    }
+    return extra_codecs.encodeU24Tile(codec, target, words, q_out);
+}
+
+fn encodeMatrixBlkExtra(
+    allocator: std.mem.Allocator,
+    codec: extra_codecs.Codec,
+    rows: usize,
+    cols: usize,
+    data: []const f32,
+    blk_k: u32,
+) !q.MatrixEncoded {
+    if (rows == 0 or cols == 0 or rows % 16 != 0 or cols % 128 != 0)
+        return error.InvalidMatrixShape;
+    if (data.len != rows * cols) return error.InvalidMatrixData;
+    if (blk_k != 0 and (blk_k % 128 != 0 or cols % blk_k != 0))
+        return error.InvalidBlockSize;
+
+    const n_rt = rows / 16;
+    const n_kt = cols / 16;
+    const n_words: usize = @intCast(codec.n_words);
+    const n_blk: usize = if (blk_k == 0) 0 else cols / blk_k;
+
+    const codes = try allocator.alloc(u32, n_rt * n_kt * n_words);
+    errdefer allocator.free(codes);
+    const ids = try allocator.alloc(u8, n_rt);
+    errdefer allocator.free(ids);
+    @memset(ids, codec.code_id);
+    const scales = try allocator.alloc(f32, rows);
+    errdefer allocator.free(scales);
+    const blk_scales: ?[]f16 = if (n_blk == 0) null else try allocator.alloc(f16, rows * n_blk);
+    errdefer if (blk_scales) |bs| allocator.free(bs);
+
+    const group = try allocator.alloc(f32, 16 * cols);
+    defer allocator.free(group);
+    var target: [256]f32 = undefined;
+    var q_tile: [256]i8 = undefined;
+
+    var rt: usize = 0;
+    while (rt < n_rt) : (rt += 1) {
+        for (0..16) |rr| {
+            const r = rt * 16 + rr;
+            const dst = group[rr * cols ..][0..cols];
+            @memcpy(dst, data[r * cols ..][0..cols]);
+            try q.rot1d(dst, 0);
+            scales[r] = extraRowScale(dst, codec.sigma_c);
+            if (blk_scales) |bs| {
+                var ss: f64 = 0;
+                for (dst) |x| ss += @as(f64, x) * @as(f64, x);
+                const rms = @sqrt(ss / @as(f64, @floatFromInt(cols)));
+                for (0..n_blk) |b| {
+                    const lo = b * blk_k;
+                    const hi = lo + blk_k;
+                    var sb: f64 = 0;
+                    for (dst[lo..hi]) |x| sb += @as(f64, x) * @as(f64, x);
+                    const brms = @sqrt(sb / @as(f64, @floatFromInt(blk_k)));
+                    const rel: f32 = if (rms == 0 or brms == 0) 1.0 else @floatCast(brms / rms);
+                    bs[r * n_blk + b] = @floatCast(rel);
+                }
+            }
+        }
+        for (0..n_kt) |kt| {
+            const b = if (blk_k == 0) 0 else (kt * 16) / blk_k;
+            for (0..16) |rr| {
+                const r = rt * 16 + rr;
+                const blk_rel: f32 = if (blk_scales) |bs| @floatCast(bs[r * n_blk + b]) else 1.0;
+                const sc = scales[r] * blk_rel;
+                for (0..16) |cc| {
+                    target[rr * 16 + cc] = group[rr * cols + kt * 16 + cc] / sc;
+                }
+            }
+            const tile_idx = rt * n_kt + kt;
+            const words = codes[tile_idx * n_words ..][0..n_words];
+            try encodeExtraTile(codec, &target, words, &q_tile);
+        }
+    }
+    return .{
+        .codes = codes,
+        .tile_code_id = ids,
+        .row_scale = scales,
+        .blk_scale = blk_scales,
+        .blk_k = blk_k,
+    };
+}
+
+fn encodeMatrixGptqExtra(
+    allocator: std.mem.Allocator,
+    codec: extra_codecs.Codec,
+    rows: usize,
+    cols: usize,
+    data: []const f32,
+    hinv: []const f32,
+) !q.MatrixEncoded {
+    if (rows == 0 or cols == 0 or rows % 16 != 0 or cols % 128 != 0)
+        return error.InvalidMatrixShape;
+    if (data.len != rows * cols) return error.InvalidMatrixData;
+    if (hinv.len != cols * cols) return error.InvalidHessianShape;
+
+    const n_rt = rows / 16;
+    const n_kt = cols / 16;
+    const n_words: usize = @intCast(codec.n_words);
+
+    const codes = try allocator.alloc(u32, n_rt * n_kt * n_words);
+    errdefer allocator.free(codes);
+    const ids = try allocator.alloc(u8, n_rt);
+    errdefer allocator.free(ids);
+    @memset(ids, codec.code_id);
+    const scales = try allocator.alloc(f32, rows);
+    errdefer allocator.free(scales);
+    const wrot = try allocator.alloc(f32, rows * cols);
+    defer allocator.free(wrot);
+    for (0..rows) |r| {
+        const dst = wrot[r * cols ..][0..cols];
+        @memcpy(dst, data[r * cols ..][0..cols]);
+        try q.rot1d(dst, 0);
+        scales[r] = extraRowScale(dst, codec.sigma_c);
+    }
+
+    const group = try allocator.alloc(f32, 16 * cols);
+    defer allocator.free(group);
+    var target: [256]f32 = undefined;
+    var q_tile: [256]i8 = undefined;
+    var rt: usize = 0;
+    while (rt < n_rt) : (rt += 1) {
+        for (0..16) |rr| {
+            const r = rt * 16 + rr;
+            const sc = scales[r];
+            for (0..cols) |j| group[rr * cols + j] = wrot[r * cols + j] / sc;
+        }
+        for (0..n_kt) |kt| {
+            for (0..16) |rr| {
+                for (0..16) |cc| {
+                    target[rr * 16 + cc] = group[rr * cols + kt * 16 + cc];
+                }
+            }
+            const tile_idx = rt * n_kt + kt;
+            const words = codes[tile_idx * n_words ..][0..n_words];
+            try encodeExtraTile(codec, &target, words, &q_tile);
+
+            const next_col = (kt + 1) * 16;
+            if (next_col >= cols) continue;
+            for (0..16) |c| {
+                const gc = kt * 16 + c;
+                const hdiag = hinv[gc * cols + gc];
+                if (hdiag <= 0) continue;
+                for (next_col..cols) |j| {
+                    const coef = hinv[gc * cols + j] / hdiag;
+                    if (coef == 0) continue;
+                    for (0..16) |rr| {
+                        const e = target[rr * 16 + c] - @as(f32, @floatFromInt(q_tile[rr * 16 + c]));
+                        group[rr * cols + j] -= e * coef;
+                    }
+                }
+            }
+        }
+    }
+    return .{ .codes = codes, .tile_code_id = ids, .row_scale = scales };
+}
+
+fn encodeMatrixBlkForCodec(
+    allocator: std.mem.Allocator,
+    cid: u8,
+    rows: usize,
+    cols: usize,
+    data: []const f32,
+    blk_k: u32,
+    batch: ?q.BatchEncoder,
+) !q.MatrixEncoded {
+    if (extraCodecFor(cid)) |codec| {
+        return encodeMatrixBlkExtra(allocator, codec, rows, cols, data, blk_k);
+    }
+    return q.encodeMatrixBlkWith(allocator, cid, rows, cols, data, blk_k, batch);
+}
+
+fn encodeMatrixGptqForCodec(
+    allocator: std.mem.Allocator,
+    cid: u8,
+    rows: usize,
+    cols: usize,
+    data: []const f32,
+    hinv: []const f32,
+    batch: ?q.BatchEncoder,
+) !q.MatrixEncoded {
+    if (extraCodecFor(cid)) |codec| {
+        return encodeMatrixGptqExtra(allocator, codec, rows, cols, data, hinv);
+    }
+    return q.encodeMatrixGptqWith(allocator, cid, rows, cols, data, hinv, batch);
+}
+
+fn qadRefineExtraRowScales(
+    allocator: std.mem.Allocator,
+    codec: extra_codecs.Codec,
+    rows: usize,
+    cols: usize,
+    data: []const f32,
+    enc: *q.MatrixEncoded,
+) !void {
+    if (rows != enc.row_scale.len or cols % 16 != 0 or rows % 16 != 0)
+        return error.InvalidMatrixShape;
+    if (data.len != rows * cols) return error.InvalidMatrixData;
+    const n_kt = cols / 16;
+    const n_words: usize = @intCast(codec.n_words);
+    const row_buf = try allocator.alloc(f32, cols);
+    defer allocator.free(row_buf);
+    var q_tile: [256]i8 = undefined;
+    for (0..rows) |r| {
+        @memcpy(row_buf, data[r * cols ..][0..cols]);
+        try q.rot1d(row_buf, 0);
+        const rt = r / 16;
+        const rr = r % 16;
+        var num: f64 = 0;
+        var den: f64 = 0;
+        for (0..n_kt) |kt| {
+            const words = enc.codes[(rt * n_kt + kt) * n_words ..][0..n_words];
+            try extra_codecs.decodeTile(codec, extra_codecs.Words.init(words), .{ .strict = true }, &q_tile);
+            for (0..16) |cc| {
+                const qv: f64 = @floatFromInt(q_tile[rr * 16 + cc]);
+                num += @as(f64, row_buf[kt * 16 + cc]) * qv;
+                den += qv * qv;
+            }
+        }
+        if (den > 0) enc.row_scale[r] = @floatCast(num / den);
+    }
+}
+
+fn qadRefineRowScalesForCodec(
+    allocator: std.mem.Allocator,
+    cid: u8,
+    rows: usize,
+    cols: usize,
+    data: []const f32,
+    enc: *q.MatrixEncoded,
+) !void {
+    if (extraCodecFor(cid)) |codec| {
+        return qadRefineExtraRowScales(allocator, codec, rows, cols, data, enc);
+    }
+    return q.qadRefineRowScales(allocator, cid, rows, cols, data, enc);
+}
+
 fn computeHessianInverseFromSamples(
     allocator: std.mem.Allocator,
     io: std.Io,
@@ -1071,10 +1342,10 @@ pub fn main(init: std.process.Init) !void {
                 break :blk_inv try computeHessianInverse(alloc, hb, cols);
             };
             defer alloc.free(hinv);
-            break :blk try q.encodeMatrixGptqWith(alloc, cid, rows, cols, data, hinv, batch);
-        } else try q.encodeMatrixBlkWith(alloc, cid, rows, cols, data, blk_k, batch);
+            break :blk try encodeMatrixGptqForCodec(alloc, cid, rows, cols, data, hinv, batch);
+        } else try encodeMatrixBlkForCodec(alloc, cid, rows, cols, data, blk_k, batch);
         defer enc.deinit(alloc);
-        if (do_qad) try q.qadRefineRowScales(alloc, cid, rows, cols, data, &enc);
+        if (do_qad) try qadRefineRowScalesForCodec(alloc, cid, rows, cols, data, &enc);
         var base: []const u8 = tensor_name;
         if (std.mem.endsWith(u8, base, ".weight")) base = base[0 .. base.len - ".weight".len];
         if (base.len + 32 > 512) return error.NameTooLong;
@@ -1203,7 +1474,7 @@ pub fn main(init: std.process.Init) !void {
                         hess_hinv = try computeHessianInverseFromSamples(alloc, init.io, hb, cols);
                         hess_hinv_cols = cols;
                     }
-                    break :blk try q.encodeMatrixGptqWith(alloc, cid, rows, cols, data, hess_hinv.?, batch);
+                    break :blk try encodeMatrixGptqForCodec(alloc, cid, rows, cols, data, hess_hinv.?, batch);
                 }
                 if (hb.len != cols * cols * 4) return error.InvalidModelHessianShapeForHessianOption;
                 if (hess_hinv == null or hess_hinv_cols != cols) {
@@ -1214,10 +1485,10 @@ pub fn main(init: std.process.Init) !void {
                     hess_hinv = try computeHessianInverse(alloc, hb, cols);
                     hess_hinv_cols = cols;
                 }
-                break :blk try q.encodeMatrixGptqWith(alloc, cid, rows, cols, data, hess_hinv.?, batch);
-            } else try q.encodeMatrixBlkWith(alloc, cid, rows, cols, data, blk_k, batch);
+                break :blk try encodeMatrixGptqForCodec(alloc, cid, rows, cols, data, hess_hinv.?, batch);
+            } else try encodeMatrixBlkForCodec(alloc, cid, rows, cols, data, blk_k, batch);
             errdefer enc.deinit(alloc);
-            if (do_qad) try q.qadRefineRowScales(alloc, cid, rows, cols, data, &enc);
+            if (do_qad) try qadRefineRowScalesForCodec(alloc, cid, rows, cols, data, &enc);
             try encoded.append(alloc, enc);
             var base: []const u8 = meta.name;
             if (std.mem.endsWith(u8, base, ".weight")) base = base[0 .. base.len - ".weight".len];
@@ -1682,4 +1953,81 @@ test "metal batch codecs decode to q" {
         try v6.decodeTileV6(cid, words[0..spec.n_words], null, null, true, &decoded);
         try std.testing.expectEqualSlices(i8, &qv, &decoded);
     }
+}
+
+test "cli extra codec 9 encodes decodable tile words and verifies with finite SQNR" {
+    const allocator = std.testing.allocator;
+    const codec = try extra_codecs.codecById(9);
+    try std.testing.expectEqual(@as(u8, 9), codec.code_id);
+    try std.testing.expectEqual(@as(u16, 32), codec.n_words);
+
+    var cli = try parseQuantCli(allocator, &.{
+        "src.safetensors", "layer.weight", "out.safetensors", "--codec", codec.name,
+    });
+    defer cli.deinit(allocator);
+    const opts = try resolveQuantOptions(&cli, 3);
+    try std.testing.expectEqual(@as(u8, 9), opts.codec_id);
+
+    const rows: usize = 16;
+    const cols: usize = 128;
+    var data: [rows * cols]f32 = undefined;
+    for (&data, 0..) |*x, i| {
+        const raw: i32 = @intCast((i * 13 + 7) % 29);
+        x.* = @as(f32, @floatFromInt(raw - 14)) / 5.0;
+    }
+    var enc = try encodeMatrixBlkForCodec(allocator, opts.codec_id, rows, cols, &data, 0, null);
+    defer enc.deinit(allocator);
+
+    try std.testing.expectEqual(@as(usize, 1), enc.tile_code_id.len);
+    try std.testing.expectEqual(@as(u8, 9), enc.tile_code_id[0]);
+    try std.testing.expectEqual(rows, enc.row_scale.len);
+    const n_kt = cols / 16;
+    const n_words: usize = codec.n_words;
+    try std.testing.expectEqual(n_kt * n_words, enc.codes.len);
+
+    var nonzero_words: usize = 0;
+    var nonzero_q: usize = 0;
+    for (0..n_kt) |kt| {
+        const words = enc.codes[kt * n_words ..][0..n_words];
+        var decoded_port: [256]i8 = undefined;
+        try extra_codecs.decodeTile(codec, extra_codecs.Words.init(words), .{ .strict = true }, &decoded_port);
+        var decoded_v6: [256]i8 = undefined;
+        try v6.decodeTileV6(9, words, null, null, true, &decoded_v6);
+        try std.testing.expectEqualSlices(i8, &decoded_port, &decoded_v6);
+        for (words) |w| {
+            if (w != 0) nonzero_words += 1;
+        }
+        for (decoded_port) |qv| {
+            if (qv != 0) nonzero_q += 1;
+        }
+    }
+    try std.testing.expect(nonzero_words > 0);
+    try std.testing.expect(nonzero_q > 0);
+
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    var path_buf: [std.fs.max_path_bytes]u8 = undefined;
+    const dir_len = try tmp.dir.realPath(std.testing.io, &path_buf);
+    const src_path = try std.fmt.allocPrint(allocator, "{s}/src.safetensors", .{path_buf[0..dir_len]});
+    defer allocator.free(src_path);
+    const quant_path = try std.fmt.allocPrint(allocator, "{s}/quant.safetensors", .{path_buf[0..dir_len]});
+    defer allocator.free(quant_path);
+    const src_shape = [_]usize{ rows, cols };
+    try sw.write(allocator, std.testing.io, src_path, &.{
+        .{ .name = "layer.weight", .dtype = "F32", .shape = &src_shape, .data = std.mem.sliceAsBytes(&data) },
+    });
+    const codes_shape = [_]usize{enc.codes.len};
+    const ids_shape = [_]usize{enc.tile_code_id.len};
+    const scales_shape = [_]usize{enc.row_scale.len};
+    try sw.write(allocator, std.testing.io, quant_path, &.{
+        .{ .name = "layer.hi2v6_codes", .dtype = "I32", .shape = &codes_shape, .data = std.mem.sliceAsBytes(enc.codes) },
+        .{ .name = "layer.hi2v6_tile_code_id", .dtype = "U8", .shape = &ids_shape, .data = enc.tile_code_id },
+        .{ .name = "layer.hi2v6_row_scale", .dtype = "F32", .shape = &scales_shape, .data = std.mem.sliceAsBytes(enc.row_scale) },
+    });
+    var report = try verify.verifyModel(allocator, std.testing.io, src_path, quant_path);
+    defer report.deinit(allocator);
+    try std.testing.expectEqual(@as(usize, 1), report.tensors.len);
+    try std.testing.expectEqual(@as(?u8, 9), report.tensors[0].cid);
+    try std.testing.expect(std.math.isFinite(report.sqnr_db));
+    try std.testing.expect(report.sqnr_db > 0.0);
 }

@@ -195,7 +195,19 @@ pub fn build(b: *std.Build) void {
     port_mod.addImport("safetensors", safetensors);
     port_mod.addImport("safetensors_write", sfw);
     port_mod.addImport("hi2_v5", hi2_v5);
-    port_mod.addImport("kir_compute", kir_compute);
+    // The root executable also pulls hi2_v62, which owns
+    // src/quantizer/kir_compute.zig through a relative import. Give the
+    // aggregate port module an isolated copy so both can share one build.
+    const port_kir_src = b.addWriteFiles().addCopyFile(
+        b.path("../../src/quantizer/kir_compute.zig"),
+        "kir_compute.zig",
+    );
+    const port_kir = b.createModule(.{
+        .root_source_file = port_kir_src,
+        .target = target,
+        .optimize = optimize,
+    });
+    port_mod.addImport("kir_compute", port_kir);
     const root = b.createModule(.{
         .root_source_file = b.path("main.zig"),
         .target = target,
@@ -207,6 +219,7 @@ pub fn build(b: *std.Build) void {
     root.addImport("hi2_v62", quant);
     root.addImport("hi2_hessian", hess);
     root.addImport("kir_compute", kir_compute);
+    root.addImport("port_mod", port_mod);
     root.addImport("verify", verify_mod);
     root.addImport("dequant", dequant_mod);
     root.addImport("safetensors_portable", sfp);

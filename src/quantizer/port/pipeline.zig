@@ -25,6 +25,7 @@
 const std = @import("std");
 const builtin = @import("builtin");
 const codecs_extra = @import("codecs_extra.zig");
+const hi4 = @import("hi4.zig");
 
 pub const SCHEMA_VERSION: u32 = 1;
 
@@ -33,6 +34,7 @@ pub const FORMAT_VERSION_V60: []const u8 = "6.0";
 pub const FORMAT_VERSION_V61: []const u8 = "6.1";
 pub const FORMAT_VERSION_V62: []const u8 = "6.2";
 pub const FORMAT_VERSION_V63: []const u8 = "6.3";
+pub const FORMAT_VERSION_HI4: []const u8 = "hi4";
 
 pub const DEFAULT_CALIB_SEQS: i64 = 256;
 pub const DEFAULT_SEQ_LEN: i64 = 2048;
@@ -3618,6 +3620,7 @@ pub const RunConfig = struct {
     moe_layout: []const u8 = "auto",
     expert_min_tokens: i64 = 128,
     max_shard_mb: i64 = 4096,
+    shard_bytes: ?usize = null,
     target_bpw: f64 = 3.5,
     bpw_map: ?[]const u8 = null,
     codebook: []const u8 = "u24_trellis",
@@ -3727,6 +3730,7 @@ pub const RunConfig = struct {
             .moe_layout = try a.dupe(u8, self.moe_layout),
             .expert_min_tokens = self.expert_min_tokens,
             .max_shard_mb = self.max_shard_mb,
+            .shard_bytes = self.shard_bytes,
             .target_bpw = self.target_bpw,
             .bpw_map = if (self.bpw_map) |v| try a.dupe(u8, v) else null,
             .codebook = try a.dupe(u8, self.codebook),
@@ -3809,7 +3813,7 @@ fn isAllowedConfigField(key: []const u8) bool {
     const allowed = [_][]const u8{
         "src", "dst", "workdir", "cache_dir", "format_version", "mode", "model_dtype",
         "trust_remote_code", "dense_dtype", "hardlink_untouched", "engram_quant",
-        "moe_layout", "expert_min_tokens", "max_shard_mb", "target_bpw", "bpw_map",
+        "moe_layout", "expert_min_tokens", "max_shard_mb", "shard_bytes", "target_bpw", "bpw_map",
         "codebook", "bits", "smooth", "damp", "act_order", "refine_passes",
         "post_gptq_col_scale", "use_sensitivity", "calib", "calib_seqs", "seq_len",
         "allow_short_calib", "allow_nonproduction", "qad", "qad_mode", "qad_layers",
@@ -3924,7 +3928,12 @@ pub fn configFromDict(allocator: std.mem.Allocator, document: *const JsonValue, 
         if (fv.* == .null) return error.InvalidRecipeType;
         const raw = try cfgExpectString(fv);
         const norm = if (std.mem.eql(u8, raw, "6.3")) "6.2" else raw;
-        if (!std.mem.eql(u8, norm, "5.0") and !std.mem.eql(u8, norm, "6.2")) return error.UnsupportedFormatVersion;
+        if (!std.mem.eql(u8, norm, "5.0") and
+            !std.mem.eql(u8, norm, "6.2") and
+            !std.mem.eql(u8, norm, FORMAT_VERSION_HI4))
+        {
+            return error.UnsupportedFormatVersion;
+        }
         rc.format_version = try rc.dupe(norm);
     }
 
@@ -3932,6 +3941,7 @@ pub fn configFromDict(allocator: std.mem.Allocator, document: *const JsonValue, 
         if (bv.* == .null) {
             rc.bits = null;
         } else {
+            if (std.mem.eql(u8, rc.format_version, FORMAT_VERSION_HI4)) return error.BitsNotAllowed;
             const arr = bv.asArray() orelse return error.InvalidRecipeType;
             if (arr.len == 0) return error.BitsNotAllowed;
             const allowed_v6 = [_]i64{ 2, 3, 4, 6, 8 };
@@ -3963,6 +3973,15 @@ pub fn configFromDict(allocator: std.mem.Allocator, document: *const JsonValue, 
     if (src.get("moe_layout")) |v| rc.moe_layout = try rc.dupe(try cfgExpectString(v));
     if (src.get("expert_min_tokens")) |v| rc.expert_min_tokens = try cfgExpectInt(v);
     if (src.get("max_shard_mb")) |v| rc.max_shard_mb = try cfgExpectInt(v);
+    if (src.get("shard_bytes")) |v| {
+        if (v.* == .null) {
+            rc.shard_bytes = null;
+        } else {
+            const iv = try cfgExpectInt(v);
+            if (iv <= 0 or iv > std.math.maxInt(usize)) return error.InvalidConfig;
+            rc.shard_bytes = @intCast(iv);
+        }
+    }
     if (src.get("target_bpw")) |v| rc.target_bpw = try cfgExpectFloat(v);
     if (src.get("bpw_map")) |v| try configSetOptString(&rc, &rc.bpw_map, v);
     if (src.get("codebook")) |v| rc.codebook = try rc.dupe(try cfgExpectString(v));
@@ -4083,6 +4102,9 @@ pub fn configDict(rc: *const RunConfig, allocator: std.mem.Allocator) !JsonValue
     try jsonObjectPutString(allocator, &obj, "moe_layout", rc.moe_layout);
     try jsonObjectPut(allocator, &obj, "expert_min_tokens", .{ .integer = rc.expert_min_tokens });
     try jsonObjectPut(allocator, &obj, "max_shard_mb", .{ .integer = rc.max_shard_mb });
+    if (rc.shard_bytes) |sb| {
+        try jsonObjectPut(allocator, &obj, "shard_bytes", .{ .integer = @intCast(sb) });
+    }
     try jsonObjectPut(allocator, &obj, "target_bpw", .{ .float = rc.target_bpw });
     try putOptStr(allocator, &obj, "bpw_map", rc.bpw_map);
     try jsonObjectPutString(allocator, &obj, "codebook", rc.codebook);
@@ -4429,6 +4451,33 @@ fn isEligibleV5(
     return !exclude_re.search(name);
 }
 
+fn hi4RegexMatches(ctx: ?*anyopaque, name: []const u8) bool {
+    const re: *const Regex = @ptrCast(@alignCast(ctx.?));
+    return re.search(name);
+}
+
+fn hi4NamePredicate(re: ?*const Regex) ?hi4.NamePredicate {
+    const ptr = re orelse return null;
+    return .{ .ctx = @ptrCast(@constCast(ptr)), .func = &hi4RegexMatches };
+}
+
+fn isEligibleHi4(
+    name: []const u8,
+    shape: []const usize,
+    floating: bool,
+    include_re: ?*const Regex,
+    exclude_re: *const Regex,
+) bool {
+    const meta = hi4.TensorMeta{
+        .name = name,
+        .rank = shape.len,
+        .rows = if (shape.len >= 1) shape[0] else 0,
+        .cols = if (shape.len >= 2) shape[1] else 0,
+        .is_floating = floating,
+    };
+    return hi4.isEligibleHi4Tensor(meta, hi4NamePredicate(include_re), hi4NamePredicate(exclude_re));
+}
+
 pub const InputFacts = struct {
     eligible_tensors: u64 = 0,
     eligible_dense_tensors: u64 = 0,
@@ -4498,6 +4547,7 @@ pub fn checkInputs(allocator: std.mem.Allocator, io: std.Io, rc: *const RunConfi
         std.mem.eql(u8, rc.format_version, "6.1") or
         std.mem.eql(u8, rc.format_version, "6.2") or
         std.mem.eql(u8, rc.format_version, "6.3");
+    const is_hi4 = std.mem.eql(u8, rc.format_version, FORMAT_VERSION_HI4);
 
     var plain6_re: ?Regex = null;
     defer if (plain6_re) |*r| r.deinit();
@@ -4549,7 +4599,12 @@ pub fn checkInputs(allocator: std.mem.Allocator, io: std.Io, rc: *const RunConfi
             const meta = entry.value_ptr.*;
             const shape = meta.shape;
             const floating = meta.dtype.isModelFloatEligible();
-            if (try isFusedExpertTensor(allocator, name, shape, floating, inc_ptr, &exclude_re)) {
+            if (is_hi4) {
+                if (isEligibleHi4(name, shape, floating, inc_ptr, &exclude_re)) {
+                    eligible += 1;
+                    total_weights += std.math.mul(u64, @intCast(shape[0]), @intCast(shape[1])) catch return error.ShapeOverflow;
+                }
+            } else if (try isFusedExpertTensor(allocator, name, shape, floating, inc_ptr, &exclude_re)) {
                 fused_expert_tensors += 1;
                 const parts = fusedExpertParts(name).?;
                 fused_logical_tensors += fusedLogicalCount(shape, parts.kind);
@@ -5559,7 +5614,9 @@ pub fn resolveConfig(
     if (std.mem.eql(u8, cfg.format_version, "6.0") or std.mem.eql(u8, cfg.format_version, "6.1")) return error.UnsupportedLegacyFormat;
     if (std.mem.eql(u8, cfg.format_version, "6.3")) cfg.format_version = "6.2";
     const is_v6 = std.mem.eql(u8, cfg.format_version, "6.2");
-    if (!is_v6 and !std.mem.eql(u8, cfg.format_version, "5.0")) return error.UnsupportedFormatVersion;
+    const is_v5 = std.mem.eql(u8, cfg.format_version, FORMAT_VERSION_V5);
+    const is_hi4 = std.mem.eql(u8, cfg.format_version, FORMAT_VERSION_HI4);
+    if (!is_v6 and !is_v5 and !is_hi4) return error.UnsupportedFormatVersion;
 
     if (is_v6) {
         if (std.mem.eql(u8, cfg.codebook, "gauss_lm") or std.mem.eql(u8, cfg.codebook, "gauss_lm_i8")) cfg.codebook = "u24_trellis";
@@ -5573,7 +5630,7 @@ pub fn resolveConfig(
         if (cfg.expert_protect_bpw) |v| {
             if (!(v >= 1.5 and v <= 8.0)) return error.InvalidConfig;
         }
-    } else {
+    } else if (is_v5) {
         if (std.mem.eql(u8, cfg.codebook, "gauss_lm") or std.mem.eql(u8, cfg.codebook, "u24_trellis")) cfg.codebook = "gauss_lm_i8";
         if (!std.mem.eql(u8, cfg.codebook, "gauss_lm_i8")) return error.UnsupportedCodebook;
         if (cfg.plain6_include != null or cfg.tier6_include != null or cfg.qad_manifest or
@@ -5582,6 +5639,22 @@ pub fn resolveConfig(
         {
             return error.ConfigRequiresV62;
         }
+    } else {
+        if (cfg.calib != null) return error.UnsupportedHi4Calibration;
+        if (cfg.bits != null) return error.BitsNotAllowed;
+        if (!std.mem.eql(u8, cfg.codebook, "u24_trellis")) return error.UnsupportedCodebook;
+        if (!std.mem.eql(u8, cfg.v6_profile, "quality")) return error.InvalidProfile;
+        if (!(cfg.target_bpw >= 1.5 and cfg.target_bpw <= 8.0)) return error.InvalidConfig;
+        if (!std.mem.eql(u8, cfg.row_table_quant, "none")) return error.UnsupportedRowTableQuantize;
+        if (cfg.plain6_include != null or cfg.tier6_include != null or cfg.plain8_include != null or
+            cfg.row_table_include != null or cfg.qad_manifest or cfg.blk_k != null or
+            cfg.moe_down_bpw != null or cfg.expert_protect_frac != 0.0 or
+            cfg.expert_protect_bpw != null or cfg.bpw_map != null or cfg.v62_candidates != null or
+            cfg.smooth != 0.0)
+        {
+            return error.ConfigRequiresV62;
+        }
+        if (cfg.rot_in != 128 or cfg.rot_out != 1) return error.UnsupportedHi4Config;
     }
     if (!(cfg.rot_in == 128 or cfg.rot_in == 256 or cfg.rot_in == 512)) return error.InvalidConfig;
     if (!(cfg.rot_out == 1 or cfg.rot_out == 128)) return error.InvalidConfig;
@@ -5752,6 +5825,8 @@ pub fn planRun(
         if (ids[0] > ids[1]) std.mem.swap(u8, &ids[0], &ids[1]);
         try bits_list.append(allocator, ids[0]);
         if (ids[1] != ids[0]) try bits_list.append(allocator, ids[1]);
+    } else if (std.mem.eql(u8, cfg.format_version, FORMAT_VERSION_HI4)) {
+        try bits_list.append(allocator, 4);
     } else if (cfg.bits) |bits| {
         for (bits) |b| try bits_list.append(allocator, b);
     } else {
@@ -6414,6 +6489,230 @@ fn quantEncodeTensor(
     return stats;
 }
 
+fn hi4ExportOptionsForConfig(cfg: *const RunConfig) hi4.ExportOptions {
+    return .{
+        .group = hi4.HI4_GROUP,
+        .gptq = true,
+        .qad = cfg.qad,
+        .act_order = true,
+        .escape_rows_frac = 0.0,
+        .escape_cols_frac = 0.0,
+        .activation_qad = true,
+        .calibrated = false,
+        .damp = 0.01,
+        .verify = cfg.verify,
+    };
+}
+
+fn quantizeRunBackendHi4(
+    allocator: std.mem.Allocator,
+    io: std.Io,
+    resolved: *const ResolvedConfig,
+    progress: ?*Progress,
+) anyerror!JsonValue {
+    const cfg = &resolved.config;
+    const start_ns = std.Io.Clock.awake.now(io).nanoseconds;
+    var out_arena = std.heap.ArenaAllocator.init(allocator);
+    defer out_arena.deinit();
+    const oa = out_arena.allocator();
+    var all_fields = std.ArrayList(hi4.TensorField).empty;
+    defer all_fields.deinit(oa);
+    var sqnr_samples = std.ArrayList(hi4.SqnrSample).empty;
+    defer sqnr_samples.deinit(allocator);
+
+    var cp = try Checkpoint.open(allocator, io, cfg.src);
+    defer cp.deinit();
+
+    var include_re: ?Regex = null;
+    defer if (include_re) |*r| r.deinit();
+    if (cfg.include) |pat| {
+        if (pat.len > 0) include_re = Regex.compile(allocator, pat) catch return error.InvalidRegex;
+    }
+    var exclude_re = Regex.compile(allocator, cfg.exclude) catch return error.InvalidRegex;
+    defer exclude_re.deinit();
+    const inc_ptr = optRegexPtr(&include_re);
+
+    const names = try allocator.alloc([]const u8, cp.weight_map.count());
+    defer allocator.free(names);
+    var ni: usize = 0;
+    var name_it = cp.weight_map.keyIterator();
+    while (name_it.next()) |k| {
+        names[ni] = k.*;
+        ni += 1;
+    }
+    std.mem.sort([]const u8, names, {}, struct {
+        fn lt(_: void, a: []const u8, b: []const u8) bool {
+            return std.mem.order(u8, a, b) == .lt;
+        }
+    }.lt);
+
+    const export_opts = hi4ExportOptionsForConfig(cfg);
+    var quantized_layers: usize = 0;
+    var copied_tensors: usize = 0;
+    var weights: u64 = 0;
+    var qbytes: u64 = 0;
+
+    for (names) |name| {
+        const shard = cp.weight_map.get(name) orelse continue;
+        const sf = try cp.getHandle(shard);
+        const meta = sf.entries.get(name) orelse return error.TensorNotFound;
+        const shape = meta.shape;
+        const floating = meta.dtype.isModelFloatEligible();
+        if (!isEligibleHi4(name, shape, floating, inc_ptr, &exclude_re)) {
+            const field_dtype = try hi4.FieldDType.fromSafetensorsName(meta.dtype.name());
+            const header_len_u64 = std.mem.readInt(u64, sf.bytes[0..8], .little);
+            const data_base = 8 + @as(usize, @intCast(header_len_u64));
+            const start_file = data_base + meta.data_start;
+            const end_file = data_base + meta.data_end;
+            if (end_file > sf.bytes.len or start_file > end_file) return error.InvalidSafetensors;
+            const shape_copy = try oa.alloc(usize, shape.len);
+            if (shape.len > 0) @memcpy(shape_copy, shape);
+            try all_fields.append(oa, .{
+                .name = try oa.dupe(u8, name),
+                .dtype = field_dtype,
+                .shape = shape_copy,
+                .data = sf.bytes[start_file..end_file],
+            });
+            copied_tensors += 1;
+            continue;
+        }
+
+        const rows = shape[0];
+        const cols = shape[1];
+        var raw_tensor = try sf.loadTensor(allocator, name);
+        defer raw_tensor.deinit();
+        const data = try raw_tensor.toF32Alloc(allocator);
+        defer allocator.free(data);
+
+        const qopts = try hi4.quantizeOptionsForExport(export_opts, false, rows, cols);
+        const tensor = try hi4.quantizeMatrixHi4(
+            oa,
+            try hi4.F32View.init(data, rows, cols),
+            null,
+            qopts,
+        );
+        if (sqnr_samples.items.len < 4) {
+            const decoded = try hi4.dequantizeHi4Unrotated(allocator, &tensor, true);
+            defer allocator.free(decoded);
+            const db = try hi4.sqnrDb(data, decoded);
+            if (std.math.isFinite(db)) {
+                try sqnr_samples.append(allocator, .{
+                    .name = name,
+                    .db = db,
+                });
+            }
+        }
+        var base: []const u8 = name;
+        if (std.mem.endsWith(u8, base, ".weight")) base = base[0 .. base.len - ".weight".len];
+        const field_set = try hi4.toTensorsHi4(oa, &tensor, base);
+        try all_fields.appendSlice(oa, field_set.fields);
+
+        qbytes = try std.math.add(u64, qbytes, try hi4.tensorSetPayloadBytes(&tensor));
+        weights = try std.math.add(u64, weights, try std.math.mul(u64, @intCast(rows), @intCast(cols)));
+        quantized_layers += 1;
+        if (progress) |p| {
+            const msg = try std.fmt.allocPrint(
+                allocator,
+                "quantized {s} [{d},{d}] (hi4, group={d})",
+                .{ name, rows, cols, qopts.group },
+            );
+            defer allocator.free(msg);
+            p.log(allocator, msg);
+        }
+    }
+    if (quantized_layers == 0) return error.NoEligibleWeights;
+
+    const actual_bpw = hi4.actualBpw(qbytes, weights);
+    const metadata = [_]hi4.SafetensorsMetadataEntry{
+        .{ .key = "format", .value = "pt" },
+        .{ .key = "hi4_version", .value = hi4.HI4_VERSION },
+    };
+    const dst = cfg.dst;
+    const shard_budget: usize = if (cfg.shard_bytes) |sb| sb else blk: {
+        const mb = std.math.cast(usize, cfg.max_shard_mb) orelse return error.InvalidConfig;
+        const bytes = std.math.mul(usize, mb, 1024 * 1024) catch return error.InvalidConfig;
+        if (bytes == 0) return error.InvalidConfig;
+        break :blk bytes;
+    };
+    var total_payload: u64 = 0;
+    for (all_fields.items) |f| {
+        total_payload = try std.math.add(u64, total_payload, @intCast(f.data.len));
+    }
+    const use_sharded = cfg.shard_bytes != null or
+        cfg.max_shard_mb < 4096 or
+        total_payload > @as(u64, shard_budget);
+    var shard_count: usize = 1;
+    if (use_sharded) {
+        try std.Io.Dir.cwd().createDirPath(io, dst);
+        shard_count = blk: {
+            var plan = try hi4.writeTensorFieldsSafetensorsSharded(
+                allocator,
+                io,
+                dst,
+                all_fields.items,
+                &metadata,
+                shard_budget,
+            );
+            defer plan.deinit();
+            break :blk plan.shardCount();
+        };
+    } else {
+        const st_path = try pathJoin(allocator, dst, "model.safetensors");
+        defer allocator.free(st_path);
+        try hi4.writeTensorFieldsSafetensors(allocator, io, st_path, all_fields.items, &metadata);
+    }
+
+    const qcfg = try hi4.buildQuantizationConfig(export_opts, actual_bpw);
+    const src_cfg_path = try pathJoin(allocator, cfg.src, "config.json");
+    defer allocator.free(src_cfg_path);
+    var src_cfg_bytes: []u8 = undefined;
+    if (try pathIsFile(io, allocator, src_cfg_path)) {
+        src_cfg_bytes = try readFileAlloc(io, allocator, src_cfg_path, 4 * 1024 * 1024);
+    } else {
+        src_cfg_bytes = try allocator.dupe(u8, "{}");
+    }
+    defer allocator.free(src_cfg_bytes);
+    const merged_cfg = try hi4.applyQuantizationConfigToConfigJson(allocator, src_cfg_bytes, qcfg);
+    defer allocator.free(merged_cfg);
+    const out_cfg_path = try pathJoin(allocator, dst, "config.json");
+    defer allocator.free(out_cfg_path);
+    try atomicWriteFile(io, out_cfg_path, merged_cfg);
+
+    const elapsed_s = @as(f64, @floatFromInt(std.Io.Clock.awake.now(io).nanoseconds - start_ns)) / 1_000_000_000.0;
+    const samples: ?[]const hi4.SqnrSample = if (sqnr_samples.items.len > 0) sqnr_samples.items else null;
+    var hi4_report = try hi4.buildExportReport(
+        allocator,
+        quantized_layers,
+        copied_tensors,
+        weights,
+        qbytes,
+        elapsed_s,
+        samples,
+    );
+    defer hi4_report.deinit(allocator);
+    const report_json = try hi4.exportReportToJson(allocator, hi4_report);
+    defer allocator.free(report_json);
+    const report_path = try pathJoin(allocator, dst, hi4.HI4_REPORT_FILENAME);
+    defer allocator.free(report_path);
+    try atomicWriteFile(io, report_path, report_json);
+
+    var report_val = try parseJson(allocator, report_json);
+    errdefer report_val.deinit(allocator);
+    if (report_val != .object) return error.InvalidBackendReport;
+    try jsonObjectPut(allocator, &report_val.object, "actual_quant_bpw", .{ .float = actual_bpw });
+    try jsonObjectPutString(allocator, &report_val.object, "format_version", FORMAT_VERSION_HI4);
+    if (progress) |p| {
+        const msg = try std.fmt.allocPrint(
+            allocator,
+            "wrote {d} hi4 quantized tensors ({d} copied, {d} shards, {d:.3} bpw)",
+            .{ quantized_layers, copied_tensors, shard_count, actual_bpw },
+        );
+        defer allocator.free(msg);
+        p.log(allocator, msg);
+    }
+    return report_val;
+}
+
 fn quantizeRunBackendExecute(
     _: ?*anyopaque,
     allocator: std.mem.Allocator,
@@ -6425,6 +6724,9 @@ fn quantizeRunBackendExecute(
     progress: ?*Progress,
 ) anyerror!JsonValue {
     const cfg = &resolved.config;
+    if (std.mem.eql(u8, cfg.format_version, FORMAT_VERSION_HI4)) {
+        return quantizeRunBackendHi4(allocator, io, resolved, progress);
+    }
     if (!std.mem.eql(u8, cfg.format_version, "6.2")) return error.UnsupportedFormatVersion;
     if (resolved.input_facts.fused_expert_tensors != 0) return error.UnsupportedFusedExpertQuantize;
     if (cfg.rot_in != 128) return error.UnsupportedRotationForQuantize;
@@ -10541,4 +10843,304 @@ test "quantizeRunBackend reports weight QAD metadata and preserves bpw" {
             try std.testing.expect(std.math.isFinite(w));
         }
     }
+}
+
+fn testHi4AppendFieldsFromFile(
+    arena: std.mem.Allocator,
+    io: std.Io,
+    path: []const u8,
+    fields: *std.ArrayList(hi4.TensorField),
+) !void {
+    const bytes = try readFileAlloc(io, arena, path, 256 * 1024 * 1024);
+    var sf = try SafetensorsFile.openBytes(std.testing.allocator, io, bytes);
+    defer sf.deinit();
+    const header_len_u64 = std.mem.readInt(u64, sf.bytes[0..8], .little);
+    const data_base = 8 + @as(usize, @intCast(header_len_u64));
+    var it = sf.entries.iterator();
+    while (it.next()) |entry| {
+        const meta = entry.value_ptr.*;
+        const dtype = try hi4.FieldDType.fromSafetensorsName(meta.dtype.name());
+        const shape_copy = try arena.alloc(usize, meta.shape.len);
+        if (meta.shape.len > 0) @memcpy(shape_copy, meta.shape);
+        const start = data_base + meta.data_start;
+        const end = data_base + meta.data_end;
+        if (end > sf.bytes.len or start > end) return error.InvalidSafetensors;
+        try fields.append(arena, .{
+            .name = try arena.dupe(u8, entry.key_ptr.*),
+            .dtype = dtype,
+            .shape = shape_copy,
+            .data = sf.bytes[start..end],
+        });
+    }
+}
+
+fn testHi4AppendFieldsFromShardedDir(
+    arena: std.mem.Allocator,
+    io: std.Io,
+    dir: []const u8,
+    fields: *std.ArrayList(hi4.TensorField),
+) !void {
+    const index_path = try pathJoin(arena, dir, "model.safetensors.index.json");
+    var index = try readJsonFile(arena, io, index_path, 16 * 1024 * 1024);
+    _ = &index;
+    const wm = index.get("weight_map") orelse return error.InvalidSafetensors;
+    if (wm.* != .object) return error.InvalidSafetensors;
+    var shard_names = std.ArrayList([]const u8).empty;
+    var seen = std.StringHashMap(void).init(arena);
+    var it = wm.object.iterator();
+    while (it.next()) |entry| {
+        const shard = entry.value_ptr.asString() orelse return error.InvalidSafetensors;
+        if (seen.contains(shard)) continue;
+        try seen.put(shard, {});
+        try shard_names.append(arena, shard);
+    }
+    std.mem.sort([]const u8, shard_names.items, {}, struct {
+        fn lt(_: void, a: []const u8, b: []const u8) bool {
+            return std.mem.order(u8, a, b) == .lt;
+        }
+    }.lt);
+    for (shard_names.items) |shard| {
+        const shard_path = try pathJoin(arena, dir, shard);
+        try testHi4AppendFieldsFromFile(arena, io, shard_path, fields);
+    }
+}
+
+fn testHi4FindField(fields: []const hi4.TensorField, name: []const u8) ?*const hi4.TensorField {
+    for (fields) |*f| {
+        if (std.mem.eql(u8, f.name, name)) return f;
+    }
+    return null;
+}
+
+test "quantizeRunBackend hi4 executes recipe, decodes finite, and matches sharded output" {
+    const alloc = std.testing.allocator;
+    const io = std.testing.io;
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    const root = try tmp.dir.realPathFileAlloc(io, ".", alloc);
+    defer alloc.free(root);
+    const model_dir = try pathJoin(alloc, root, "model");
+    defer alloc.free(model_dir);
+    try testEnsureDir(io, alloc, model_dir);
+    const rows: usize = 16;
+    const cols: usize = 128;
+    const vals = try testQuantToyValues(alloc, rows, cols);
+    defer alloc.free(vals);
+    const norm_vals = try alloc.alloc(f64, cols);
+    defer alloc.free(norm_vals);
+    for (0..cols) |i| {
+        norm_vals[i] = 0.25 + @as(f64, @floatFromInt(i % 5)) * 0.1;
+    }
+    const model_bytes = try testBuildSafetensors(alloc, &.{
+        .{
+            .name = "model.layers.0.self_attn.q_proj.weight",
+            .dtype = .f16,
+            .shape = &.{ rows, cols },
+            .values = vals,
+        },
+        .{
+            .name = "model.layers.0.input_layernorm.weight",
+            .dtype = .f32,
+            .shape = &.{cols},
+            .values = norm_vals,
+        },
+    });
+    defer alloc.free(model_bytes);
+    const src_st = try pathJoin(alloc, model_dir, "model.safetensors");
+    defer alloc.free(src_st);
+    try testWriteFile(io, src_st, model_bytes);
+    const src_cfg = try pathJoin(alloc, model_dir, "config.json");
+    defer alloc.free(src_cfg);
+    try testWriteFile(
+        io,
+        src_cfg,
+        "{\"model_type\":\"qwen3\",\"architectures\":[\"Qwen3ForCausalLM\"],\"num_hidden_layers\":1,\"hidden_size\":128}",
+    );
+
+    const single_dst = try pathJoin(alloc, root, "single");
+    defer alloc.free(single_dst);
+    const single_recipe = try std.fmt.allocPrint(
+        alloc,
+        "{{\"schema_version\":1,\"config\":{{\"src\":\"{s}\",\"dst\":\"{s}\",\"format_version\":\"hi4\",\"devices\":[\"cpu\"],\"qad\":false,\"verify\":false,\"allow_nonproduction\":true,\"target_bpw\":3.5}}}}",
+        .{ model_dir, single_dst },
+    );
+    defer alloc.free(single_recipe);
+    var single_doc = try parseJson(alloc, single_recipe);
+    defer single_doc.deinit(alloc);
+    var single_rc = try configFromDict(alloc, &single_doc, null);
+    defer single_rc.deinit();
+    try std.testing.expectEqualStrings("hi4", single_rc.format_version);
+    var single_report = try executeRun(alloc, io, &single_rc, quantizeRunBackend(), null, .{});
+    defer single_report.deinit(alloc);
+    try std.testing.expectEqualStrings("hi4", single_report.getString("quant_method").?);
+    try std.testing.expectEqualStrings("hi4-v0", single_report.getString("version").?);
+    try std.testing.expectEqualStrings("hi4", single_report.getString("format_version").?);
+    try std.testing.expectEqual(@as(i64, 1), single_report.getInteger("quantized_layers").?);
+    try std.testing.expectEqual(@as(i64, 1), single_report.getInteger("non_quant_tensors").?);
+    try std.testing.expectEqual(@as(i64, rows * cols), single_report.getInteger("weights").?);
+    try std.testing.expect(single_report.getFloat("actual_quant_bpw").? > 0.0);
+    try std.testing.expect(single_report.getFloat("bpw").? > 0.0);
+    if (single_report.getFloat("sqnr_min_db")) |sqnr| {
+        try std.testing.expect(std.math.isFinite(sqnr));
+    }
+
+    const manifest_path = try pathJoin(alloc, single_dst, "hi2_run.json");
+    defer alloc.free(manifest_path);
+    try std.testing.expect(try pathIsFile(io, alloc, manifest_path));
+    var manifest = try readJsonFile(alloc, io, manifest_path, 64 * 1024 * 1024);
+    defer manifest.deinit(alloc);
+    try std.testing.expectEqualStrings("succeeded", manifest.getString("state").?);
+    try std.testing.expectEqualStrings("hi4", manifest.get("config").?.getString("format_version").?);
+    try std.testing.expectEqualStrings("hi4", manifest.get("result").?.getString("quant_method").?);
+    try std.testing.expectEqual(@as(i64, 1), manifest.get("result").?.getInteger("quantized_layers").?);
+
+    const out_cfg_path = try pathJoin(alloc, single_dst, "config.json");
+    defer alloc.free(out_cfg_path);
+    const out_cfg_bytes = try readFileAlloc(io, alloc, out_cfg_path, 4 * 1024 * 1024);
+    defer alloc.free(out_cfg_bytes);
+    var out_cfg = try parseJson(alloc, out_cfg_bytes);
+    defer out_cfg.deinit(alloc);
+    try std.testing.expectEqualStrings("qwen3", out_cfg.getString("model_type").?);
+    const qcfg = out_cfg.get("quantization_config").?;
+    try std.testing.expectEqualStrings("hi4", qcfg.getString("quant_method").?);
+    try std.testing.expectEqualStrings("hi4-v0", qcfg.getString("version").?);
+    try std.testing.expectEqual(@as(i64, 32), qcfg.getInteger("group_size").?);
+    try std.testing.expectEqual(@as(i64, 32), qcfg.getInteger("activation_group_size").?);
+    try std.testing.expectEqualStrings("per_token_asym_int4", qcfg.getString("activation_quant").?);
+    try std.testing.expectEqualStrings("had", qcfg.getString("rotation").?);
+    try std.testing.expect(qcfg.getFloat("bpw").? > 0.0);
+
+    const report_path = try pathJoin(alloc, single_dst, hi4.HI4_REPORT_FILENAME);
+    defer alloc.free(report_path);
+    const report_bytes = try readFileAlloc(io, alloc, report_path, 4 * 1024 * 1024);
+    defer alloc.free(report_bytes);
+    var disk_report = try hi4.exportReportFromJson(alloc, report_bytes);
+    defer disk_report.deinit(alloc);
+    try std.testing.expectEqualStrings(hi4.HI4_QUANT_METHOD, disk_report.quant_method);
+    try std.testing.expectEqualStrings(hi4.HI4_VERSION, disk_report.version);
+    try std.testing.expectEqual(@as(usize, 1), disk_report.quantized_layers);
+    try std.testing.expectEqual(@as(usize, 1), disk_report.non_quant_tensors);
+    try std.testing.expectEqual(@as(u64, rows * cols), disk_report.weights);
+    try std.testing.expect(disk_report.bpw > 0.0);
+
+    const single_st = try pathJoin(alloc, single_dst, "model.safetensors");
+    defer alloc.free(single_st);
+    try std.testing.expect(try pathIsFile(io, alloc, single_st));
+    var single_arena = std.heap.ArenaAllocator.init(alloc);
+    defer single_arena.deinit();
+    var single_fields = std.ArrayList(hi4.TensorField).empty;
+    try testHi4AppendFieldsFromFile(single_arena.allocator(), io, single_st, &single_fields);
+    const hi4_weight_name = "model.layers.0.self_attn.q_proj.hi4_weight";
+    const row_scale_name = "model.layers.0.self_attn.q_proj.hi4_row_scale";
+    const group_scale_name = "model.layers.0.self_attn.q_proj.hi4_group_scale";
+    const rot_signs_name = "model.layers.0.self_attn.q_proj.hi4_rot_signs";
+    try std.testing.expect(testHi4FindField(single_fields.items, "model.layers.0.self_attn.q_proj.weight") == null);
+    const weight_field = testHi4FindField(single_fields.items, hi4_weight_name) orelse return error.MissingHi4Weight;
+    try std.testing.expectEqual(hi4.FieldDType.i32, weight_field.dtype);
+    try std.testing.expectEqualSlices(usize, &.{ rows, cols / 8 }, weight_field.shape);
+    const row_scale_field = testHi4FindField(single_fields.items, row_scale_name) orelse return error.MissingHi4RowScale;
+    try std.testing.expectEqual(hi4.FieldDType.f16, row_scale_field.dtype);
+    try std.testing.expectEqualSlices(usize, &.{rows}, row_scale_field.shape);
+    const group_scale_field = testHi4FindField(single_fields.items, group_scale_name) orelse return error.MissingHi4GroupScale;
+    try std.testing.expectEqual(hi4.FieldDType.f8_e4m3, group_scale_field.dtype);
+    try std.testing.expectEqualSlices(usize, &.{ rows, cols / hi4.HI4_GROUP }, group_scale_field.shape);
+    const rot_signs_field = testHi4FindField(single_fields.items, rot_signs_name) orelse return error.MissingHi4RotSigns;
+    try std.testing.expectEqual(hi4.FieldDType.i8, rot_signs_field.dtype);
+    const norm_field = testHi4FindField(single_fields.items, "model.layers.0.input_layernorm.weight") orelse return error.MissingNormField;
+    try std.testing.expectEqual(hi4.FieldDType.f32, norm_field.dtype);
+    try std.testing.expectEqualSlices(usize, &.{cols}, norm_field.shape);
+
+    var single_loaded = try hi4.loadDequantizedHi4(alloc, out_cfg_bytes, single_fields.items);
+    defer single_loaded.deinit();
+    const single_weight = (try single_loaded.getF32("model.layers.0.self_attn.q_proj.weight")) orelse
+        return error.MissingLoadedWeight;
+    try std.testing.expectEqual(rows * cols, single_weight.len);
+    for (single_weight) |v| try std.testing.expect(std.math.isFinite(v));
+
+    const shard_dst = try pathJoin(alloc, root, "sharded");
+    defer alloc.free(shard_dst);
+    const shard_recipe = try std.fmt.allocPrint(
+        alloc,
+        "{{\"schema_version\":1,\"config\":{{\"src\":\"{s}\",\"dst\":\"{s}\",\"format_version\":\"hi4\",\"devices\":[\"cpu\"],\"qad\":false,\"verify\":false,\"allow_nonproduction\":true,\"target_bpw\":3.5,\"shard_bytes\":1500}}}}",
+        .{ model_dir, shard_dst },
+    );
+    defer alloc.free(shard_recipe);
+    var shard_doc = try parseJson(alloc, shard_recipe);
+    defer shard_doc.deinit(alloc);
+    var shard_rc = try configFromDict(alloc, &shard_doc, null);
+    defer shard_rc.deinit();
+    try std.testing.expectEqual(@as(?usize, 1500), shard_rc.shard_bytes);
+    var shard_report = try executeRun(alloc, io, &shard_rc, quantizeRunBackend(), null, .{});
+    defer shard_report.deinit(alloc);
+    try std.testing.expectEqual(@as(i64, 1), shard_report.getInteger("quantized_layers").?);
+    try std.testing.expectApproxEqAbs(
+        single_report.getFloat("actual_quant_bpw").?,
+        shard_report.getFloat("actual_quant_bpw").?,
+        1e-12,
+    );
+    const index_path = try pathJoin(alloc, shard_dst, "model.safetensors.index.json");
+    defer alloc.free(index_path);
+    try std.testing.expect(try pathIsFile(io, alloc, index_path));
+    const shard_plain_st = try pathJoin(alloc, shard_dst, "model.safetensors");
+    defer alloc.free(shard_plain_st);
+    try std.testing.expect(!(try pathIsFile(io, alloc, shard_plain_st)));
+    const shard_entries = try listDirAlloc(alloc, io, shard_dst);
+    defer freeNameList(alloc, shard_entries);
+    var shard_file_count: usize = 0;
+    for (shard_entries) |entry_name| {
+        if (std.mem.startsWith(u8, entry_name, "model-") and std.mem.endsWith(u8, entry_name, ".safetensors")) {
+            shard_file_count += 1;
+        }
+    }
+    try std.testing.expect(shard_file_count >= 2);
+
+    const shard_cfg_path = try pathJoin(alloc, shard_dst, "config.json");
+    defer alloc.free(shard_cfg_path);
+    const shard_cfg_bytes = try readFileAlloc(io, alloc, shard_cfg_path, 4 * 1024 * 1024);
+    defer alloc.free(shard_cfg_bytes);
+    var shard_cfg = try parseJson(alloc, shard_cfg_bytes);
+    defer shard_cfg.deinit(alloc);
+    try std.testing.expectEqualStrings("hi4", shard_cfg.get("quantization_config").?.getString("quant_method").?);
+
+    var sharded_arena = std.heap.ArenaAllocator.init(alloc);
+    defer sharded_arena.deinit();
+    var sharded_fields = std.ArrayList(hi4.TensorField).empty;
+    try testHi4AppendFieldsFromShardedDir(sharded_arena.allocator(), io, shard_dst, &sharded_fields);
+    try std.testing.expectEqual(single_fields.items.len, sharded_fields.items.len);
+    for (single_fields.items) |sf| {
+        const hf = testHi4FindField(sharded_fields.items, sf.name) orelse return error.MissingShardedField;
+        try std.testing.expectEqual(sf.dtype, hf.dtype);
+        try std.testing.expectEqualSlices(usize, sf.shape, hf.shape);
+        try std.testing.expectEqualSlices(u8, sf.data, hf.data);
+    }
+    var sharded_loaded = try hi4.loadDequantizedHi4(alloc, shard_cfg_bytes, sharded_fields.items);
+    defer sharded_loaded.deinit();
+    const sharded_weight = (try sharded_loaded.getF32("model.layers.0.self_attn.q_proj.weight")) orelse
+        return error.MissingLoadedWeight;
+    try std.testing.expectEqual(single_weight.len, sharded_weight.len);
+    for (single_weight, sharded_weight) |a, b| try std.testing.expectEqual(a, b);
+
+    const bad_dst = try pathJoin(alloc, root, "bad-hi4");
+    defer alloc.free(bad_dst);
+    const bad_recipe = try std.fmt.allocPrint(
+        alloc,
+        "{{\"schema_version\":1,\"config\":{{\"src\":\"{s}\",\"dst\":\"{s}\",\"format_version\":\"hi4\",\"devices\":[\"cpu\"],\"qad\":false,\"allow_nonproduction\":true,\"row_table_quant\":\"int8row\"}}}}",
+        .{ model_dir, bad_dst },
+    );
+    defer alloc.free(bad_recipe);
+    var bad_doc = try parseJson(alloc, bad_recipe);
+    defer bad_doc.deinit(alloc);
+    var bad_rc = try configFromDict(alloc, &bad_doc, null);
+    defer bad_rc.deinit();
+    try std.testing.expectError(
+        error.UnsupportedRowTableQuantize,
+        executeRun(alloc, io, &bad_rc, quantizeRunBackend(), null, .{}),
+    );
+    try std.testing.expect(!(try pathExists(io, alloc, bad_dst)));
+    var bad_ver_doc = try parseJson(
+        alloc,
+        "{\"schema_version\":1,\"config\":{\"src\":\"m\",\"dst\":\"d\",\"format_version\":\"hi4-bad\"}}",
+    );
+    defer bad_ver_doc.deinit(alloc);
+    try std.testing.expectError(error.UnsupportedFormatVersion, configFromDict(alloc, &bad_ver_doc, null));
 }

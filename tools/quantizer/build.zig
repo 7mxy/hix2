@@ -155,12 +155,18 @@ pub fn build(b: *std.Build) void {
         .optimize = optimize,
         .link_libc = true,
     });
+    port_pipeline.addImport("kir_compute", kir_compute);
+    port_pipeline.addImport("safetensors_write", sfw);
+    port_pipeline.addImport("safetensors_shards", sf_shards);
     const port_service = b.createModule(.{
         .root_source_file = b.path("../../src/quantizer/port/service.zig"),
         .target = target,
         .optimize = optimize,
         .link_libc = true,
     });
+    port_service.addImport("kir_compute", kir_compute);
+    port_service.addImport("safetensors_write", sfw);
+    port_service.addImport("safetensors_shards", sf_shards);
     const port_mod = b.createModule(.{
         .root_source_file = b.path("../../src/quantizer/port/mod.zig"),
         .target = target,

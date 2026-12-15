@@ -775,7 +775,7 @@ fn artifactKindName(kind: []const u8) bool {
 
 fn artifactFilesFor(kind: []const u8) ?[]const []const u8 {
     if (std.mem.eql(u8, kind, "manifest")) return &.{ "hi2_run.json", "hi2_portable_manifest.json" };
-    if (std.mem.eql(u8, kind, "report")) return &.{ "hi2v6_report.json", "hi2v5_report.json", "hi2_report.json" };
+    if (std.mem.eql(u8, kind, "report")) return &.{ "hi2v6_report.json", "hi2v5_report.json", "hi4_report.json", "hi2_report.json" };
     if (std.mem.eql(u8, kind, "quality")) return &.{"hi2_quality.json"};
     return null;
 }
@@ -1046,7 +1046,7 @@ pub fn inspectArtifact(
     defer allocator.free(path);
     var result = try inspectModel(allocator, io, path);
     errdefer result.deinit(allocator);
-    const reports = [_][]const u8{ "hi2v6_report.json", "hi2v5_report.json" };
+    const reports = [_][]const u8{ "hi2v6_report.json", "hi2v5_report.json", "hi4_report.json" };
     for (reports) |name| {
         const full = try pipeline.pathJoin(allocator, path, name);
         defer allocator.free(full);
@@ -1164,7 +1164,7 @@ pub fn validateRecipeInput(document: *const JsonValue) !void {
         } else if (std.mem.eql(u8, key, "workdir") or std.mem.eql(u8, key, "cache_dir")) {
             return error.InvalidRecipeInput;
         } else if (std.mem.eql(u8, key, "format_version")) {
-            if (!isEnumString(value, &.{ "5.0", "6.1", "6.2", "6.3" })) return error.InvalidRecipeInput;
+            if (!isEnumString(value, &.{ "5.0", "6.1", "6.2", "6.3", "hi4" })) return error.InvalidRecipeInput;
         } else if (std.mem.eql(u8, key, "codebook")) {
             if (!isEnumString(value, &.{ "u24_trellis", "gauss_lm_i8", "gauss_lm" })) return error.InvalidRecipeInput;
         } else if (std.mem.eql(u8, key, "v6_profile")) {

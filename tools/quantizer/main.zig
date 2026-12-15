@@ -10,6 +10,20 @@ const profiles = @import("hi2_v6_profiles");
 const hq = @import("hi2_hessian");
 const verify = @import("verify");
 const build_options = @import("build_options");
+const kfd_encoder = if (build_options.kfd_available) @import("kfd_encoder") else struct {
+    pub const KfdBatchRuntime = struct {
+        fn init(_: std.mem.Allocator, _: std.Io, _: []const u8) !@This() {
+            unreachable;
+        }
+
+        fn deinit(_: *@This()) void {}
+
+        fn encoder(_: *@This()) q.BatchEncoder {
+            unreachable;
+        }
+    };
+};
+const KfdBatchRuntime = kfd_encoder.KfdBatchRuntime;
 test { _ = hq; }
 
 extern fn kir_metal_encode_batch(
@@ -181,6 +195,22 @@ fn maybeMetalBatch(
     };
 }
 
+fn maybeKfdBatch(
+    allocator: std.mem.Allocator,
+    io: std.Io,
+    hsaco_dir: ?[]const u8,
+) !?KfdBatchRuntime {
+    if (comptime build_options.kfd_available) {
+        const dir = hsaco_dir orelse return null;
+        return try KfdBatchRuntime.init(allocator, io, dir);
+    }
+    if (hsaco_dir != null) {
+        std.debug.print("quantizer error: --kfd-hsaco requires a Linux build\n", .{});
+        return error.KfdHsacoRequiresLinuxBuild;
+    }
+    return null;
+}
+
 const BlkKSpec = struct {
     is_auto: bool = false,
     value: u32 = 0,
@@ -200,6 +230,7 @@ const QuantCli = struct {
     target_bpw: f64 = 2.5,
     target_bpw_text: []const u8 = "2.5",
     shard_bytes: ?usize = null,
+    kfd_hsaco: ?[]const u8 = null,
 
     fn deinit(self: *QuantCli, allocator: std.mem.Allocator) void {
         self.positional.deinit(allocator);
@@ -216,6 +247,7 @@ const QuantOptions = struct {
     target_bpw_text: []const u8 = "2.5",
     codec_id: u8 = 2,
     shard_bytes: ?usize = null,
+    kfd_hsaco: ?[]const u8 = null,
 };
 
 fn parseQadToken(s: []const u8) !bool {
@@ -338,6 +370,20 @@ fn parseQuantCli(allocator: std.mem.Allocator, raw: []const []const u8) !QuantCl
         {
             const eq = std.mem.indexOfScalar(u8, a, '=').?;
             cli.shard_bytes = try parseShardBytesToken(a[eq + 1 ..]);
+        } else if (std.mem.eql(u8, a, "--kfd-hsaco") or
+            std.mem.eql(u8, a, "--kfd_hsaco"))
+        {
+            if (i + 1 >= raw.len) return error.MissingValueForKfdHsacoOption;
+            i += 1;
+            if (raw[i].len == 0) return error.InvalidValueForKfdHsacoOption;
+            cli.kfd_hsaco = raw[i];
+        } else if (std.mem.startsWith(u8, a, "--kfd-hsaco=") or
+            std.mem.startsWith(u8, a, "--kfd_hsaco="))
+        {
+            const eq = std.mem.indexOfScalar(u8, a, '=').?;
+            const v = a[eq + 1 ..];
+            if (v.len == 0) return error.InvalidValueForKfdHsacoOption;
+            cli.kfd_hsaco = v;
         } else if (std.mem.startsWith(u8, a, "--")) {
             std.debug.print("quantizer error: unknown option {s}\n", .{a});
             return error.UnknownOptionForQuantizerCli;
@@ -361,6 +407,7 @@ fn resolveQuantOptions(cli: *const QuantCli, required: usize) !QuantOptions {
     var opts = QuantOptions{
         .allow_nonproduction = cli.allow_nonproduction,
         .shard_bytes = cli.shard_bytes,
+        .kfd_hsaco = cli.kfd_hsaco,
     };
     if (optional.len > 0) {
         const spec = try parseBlkKToken(optional[0]);
@@ -505,7 +552,9 @@ pub fn main(init: std.process.Init) !void {
         const hess_path = opts.hessian;
         var metal_batch = try maybeMetalBatch(alloc, init.io, cid);
         defer if (metal_batch) |*m| m.deinit(alloc);
-        const batch: ?q.BatchEncoder = if (metal_batch) |*m| m.encoder() else null;
+        var kfd_batch = try maybeKfdBatch(alloc, init.io, opts.kfd_hsaco);
+        defer if (kfd_batch) |*k| k.deinit();
+        const batch: ?q.BatchEncoder = if (metal_batch) |*m| m.encoder() else if (kfd_batch) |*k| k.encoder() else null;
         var sf = try sfp.SafetensorsFile.open(alloc, init.io, path);
         defer sf.deinit();
         const meta = sf.get(tensor_name) orelse return error.TensorNotFound;
@@ -594,7 +643,9 @@ pub fn main(init: std.process.Init) !void {
         const hess_path = opts.hessian;
         var metal_batch = try maybeMetalBatch(alloc, init.io, cid);
         defer if (metal_batch) |*m| m.deinit(alloc);
-        const batch: ?q.BatchEncoder = if (metal_batch) |*m| m.encoder() else null;
+        var kfd_batch = try maybeKfdBatch(alloc, init.io, opts.kfd_hsaco);
+        defer if (kfd_batch) |*k| k.deinit();
+        const batch: ?q.BatchEncoder = if (metal_batch) |*m| m.encoder() else if (kfd_batch) |*k| k.encoder() else null;
         if (hess_path != null and blk_k != 0) {
             std.debug.print("production policy error: --hessian/positional HESS GPTQ requires blk_k=0 (got {d}); use --target-bpw <=2.5 or --blk-k 0\n", .{blk_k});
             return error.ProductionHessianOptionConflictsWithBlkKOption;

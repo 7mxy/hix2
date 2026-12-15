@@ -9,9 +9,11 @@ pub fn build(b: *std.Build) void {
         "Enable Metal batch Viterbi by default on macOS CLI builds",
     ) orelse false;
     const is_macos = target.result.os.tag == .macos;
+    const is_linux = target.result.os.tag == .linux;
     const build_options = b.addOptions();
     build_options.addOption(bool, "metal_available", is_macos);
     build_options.addOption(bool, "metal_default", is_macos and metal_default);
+    build_options.addOption(bool, "kfd_available", is_linux);
 
     const v6 = b.createModule(.{
         .root_source_file = b.path("../../src/loader/hi2_v6.zig"),
@@ -112,7 +114,7 @@ pub fn build(b: *std.Build) void {
     const run_verify_tests = b.addRunArtifact(verify_tests);
     test_step.dependOn(&run_verify_tests.step);
 
-    if (target.result.os.tag == .linux) {
+    if (is_linux) {
         const kfd_options = b.addOptions();
         kfd_options.addOption([]const u8, "gpu_arch", "gfx1030");
         kfd_options.addOption([]const []const u8, "gpu_arches", &.{"gfx1030"});
@@ -136,6 +138,17 @@ pub fn build(b: *std.Build) void {
             .link_libc = true,
         });
         kfd_backend_mod.addImport("kfd_aql", kfd_hal);
+
+        const kfd_encoder_mod = b.createModule(.{
+            .root_source_file = b.path("kfd_encoder.zig"),
+            .target = target,
+            .optimize = optimize,
+            .link_libc = true,
+        });
+        kfd_encoder_mod.addImport("kfd_backend", kfd_backend_mod);
+        kfd_encoder_mod.addImport("hi2_v62", quant);
+        root.addImport("kfd_encoder", kfd_encoder_mod);
+
         const kfd_tests = b.addTest(.{ .root_module = kfd_backend_mod });
         const run_kfd = b.addRunArtifact(kfd_tests);
         const kfd_step = b.step("kfd-test", "Compile KFD/AQL rocmless backend (Linux target)");

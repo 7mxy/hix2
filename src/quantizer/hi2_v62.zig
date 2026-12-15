@@ -134,6 +134,19 @@ fn genericCodecSupported(spec: v6.V6CodeSpec) bool {
     return spec.f_bits <= 2;
 }
 
+fn sigmaCFor(cid: u8) f64 {
+    return switch (cid) {
+        0 => 5.196, 1 => 5.196, 2 => 5.196, 3 => 6.557, 4 => 7.937,
+        5 => 6.557, 6 => 6.0, 7 => 7.937, 8 => 5.196, 9 => 6.856,
+        10 => 6.856, 11 => 11.445, 12 => 12.649, 13 => 7.681, 14 => 26.749,
+        15 => 31.169, 16 => 33.399, 17 => 31.169, 18 => 34.864, 19 => 37.901,
+        20 => 35.951, 21 => 39.205, 22 => 17.9, 23 => 73.32, 24 => 28.866,
+        25 => 36.447, 26 => 34.605, 27 => 36.447, 28 => 28.788, 29 => 36.337,
+        30 => 42.149, 31 => 36.309, 32 => 36.66,
+        else => 5.196,
+    };
+}
+
 fn scalarCodecSupported(spec: v6.V6CodeSpec) bool {
     return scalarTriCodecSupported(spec) or genericCodecSupported(spec);
 }
@@ -253,7 +266,7 @@ pub fn encodeMatrixBlkWith(
             var ss: f64 = 0;
             for (dst) |x| ss += @as(f64, x) * @as(f64, x);
             const rms = @sqrt(ss / @as(f64, @floatFromInt(cols)));
-            const sc: f32 = if (rms == 0) 1.0 else @floatCast(rms / 5.196);
+            const sc: f32 = if (rms == 0) 1.0 else @floatCast(rms / sigmaCFor(cid));
             scales[rt * 16 + rr] = sc;
             if (blk_scales) |bs| {
                 for (0..n_blk) |b| {
@@ -349,7 +362,7 @@ pub fn encodeMatrixGptqWith(
         var ss: f64 = 0;
         for (dst) |x| ss += @as(f64, x) * @as(f64, x);
         const rms = @sqrt(ss / @as(f64, @floatFromInt(cols)));
-        scales[r] = if (rms == 0) 1.0 else @floatCast(rms / 5.196);
+        scales[r] = if (rms == 0) 1.0 else @floatCast(rms / sigmaCFor(cid));
     }
 
     if (batch) |encoder| {

@@ -155,6 +155,12 @@ pub fn build(b: *std.Build) void {
         .optimize = optimize,
         .link_libc = true,
     });
+    const port_service = b.createModule(.{
+        .root_source_file = b.path("../../src/quantizer/port/service.zig"),
+        .target = target,
+        .optimize = optimize,
+        .link_libc = true,
+    });
     const port_mod = b.createModule(.{
         .root_source_file = b.path("../../src/quantizer/port/mod.zig"),
         .target = target,
@@ -215,6 +221,64 @@ pub fn build(b: *std.Build) void {
     const exe = b.addExecutable(.{ .name = "hi2-zig", .root_module = root });
     b.installArtifact(exe);
 
+    // Scripted stdio MCP handshake: spawn the built binary, send
+    // initialize -> tools/list -> hi2_inspect on a tiny generated model, and
+    // check the newline-delimited JSON-RPC responses. Exact command:
+    //   zig build mcp-smoke
+    const toy_header = "{\"model.layers.0.self_attn.q_proj.weight\":{\"dtype\":\"F16\",\"shape\":[16,128],\"data_offsets\":[0,4096]}}";
+    const toy_bytes_len = 8 + toy_header.len + 16 * 128 * 2;
+    const toy_bytes = b.allocator.alloc(u8, toy_bytes_len) catch @panic("OOM");
+    std.mem.writeInt(u64, toy_bytes[0..8], @intCast(toy_header.len), .little);
+    @memcpy(toy_bytes[8 .. 8 + toy_header.len], toy_header);
+    @memset(toy_bytes[8 + toy_header.len ..], 0);
+    const toy_files = b.addWriteFiles();
+    const toy_config = toy_files.add(
+        "config.json",
+        "{\"model_type\":\"qwen3\",\"architectures\":[\"Qwen3ForCausalLM\"],\"num_hidden_layers\":2,\"hidden_size\":128}",
+    );
+    _ = toy_files.add("model.safetensors", toy_bytes);
+    const mcp_smoke_script =
+        \\set -eu
+        \\bin="$1"
+        \\config="$2"
+        \\model_dir=$(cd "$(dirname "$config")" && pwd -P)
+        \\test -f "$model_dir/model.safetensors"
+        \\tmp=$(mktemp -d)
+        \\trap 'rm -rf "$tmp"' EXIT
+        \\tmp=$(cd "$tmp" && pwd -P)
+        \\mkdir -p "$tmp/out"
+        \\inspect=$(printf '{"jsonrpc":"2.0","id":3,"method":"tools/call","params":{"name":"hi2_inspect","arguments":{"path":"%s"}}}' "$model_dir")
+        \\{
+        \\  printf '%s\n' '{"jsonrpc":"2.0","id":1,"method":"initialize","params":{"protocolVersion":"2026-07-28","capabilities":{},"clientInfo":{"name":"mcp-smoke","version":"0"}}}'
+        \\  printf '%s\n' '{"jsonrpc":"2.0","method":"notifications/initialized"}'
+        \\  printf '%s\n' '{"jsonrpc":"2.0","id":2,"method":"tools/list"}'
+        \\  printf '%s\n' "$inspect"
+        \\  printf '%s\n' '{"jsonrpc":"2.0","id":4,"method":"shutdown"}'
+        \\} | "$bin" mcp --model-root "$model_dir" --output-root "$tmp/out" --state-dir "$tmp/state" > "$tmp/responses.jsonl"
+        \\test "$(wc -l < "$tmp/responses.jsonl" | tr -d ' ')" -eq 4
+        \\grep -q '"id":1' "$tmp/responses.jsonl"
+        \\grep -q '"protocolVersion"' "$tmp/responses.jsonl"
+        \\tools_line=$(sed -n '2p' "$tmp/responses.jsonl")
+        \\test "$(printf '%s' "$tools_line" | grep -o '"name":"hi2_[a-z_]*"' | wc -l | tr -d ' ')" -eq 8
+        \\for t in hi2_inspect hi2_plan hi2_quantize hi2_evaluate hi2_status hi2_cancel hi2_validate hi2_portable; do
+        \\  printf '%s' "$tools_line" | grep -q "\"name\":\"$t\""
+        \\done
+        \\inspect_line=$(sed -n '3p' "$tmp/responses.jsonl")
+        \\printf '%s' "$inspect_line" | grep -q '"id":3'
+        \\printf '%s' "$inspect_line" | grep -q '"isError":false'
+        \\printf '%s' "$inspect_line" | grep -q '"resource_id":"model:'
+        \\grep -q '"id":4' "$tmp/responses.jsonl"
+        \\
+    ;
+    const mcp_smoke = b.addSystemCommand(&.{ "sh", "-c", mcp_smoke_script, "mcp-smoke" });
+    mcp_smoke.addArtifactArg(exe);
+    mcp_smoke.addFileArg(toy_config);
+    const mcp_smoke_step = b.step(
+        "mcp-smoke",
+        "Run scripted stdio MCP handshake (initialize -> tools/list -> hi2_inspect on a toy model)",
+    );
+    mcp_smoke_step.dependOn(&mcp_smoke.step);
+
     // Keep the pure compute module compiled by the default `zig build` step
     // even though no production kernel imports it yet.
     const kir_compute_check = b.addObject(.{
@@ -260,6 +324,9 @@ pub fn build(b: *std.Build) void {
     test_step.dependOn(&b.addRunArtifact(port_moe_transform_tests).step);
     const port_pipeline_tests = b.addTest(.{ .root_module = port_pipeline });
     test_step.dependOn(&b.addRunArtifact(port_pipeline_tests).step);
+    const port_service_tests = b.addTest(.{ .root_module = port_service });
+    test_step.dependOn(&b.addRunArtifact(port_service_tests).step);
+    test_step.dependOn(&mcp_smoke.step);
     const port_v5_tests = b.addTest(.{ .root_module = port_v5 });
     test_step.dependOn(&b.addRunArtifact(port_v5_tests).step);
     const port_hi4_tests = b.addTest(.{ .root_module = port_hi4 });

@@ -11,6 +11,8 @@ const hq = @import("hi2_hessian");
 const verify = @import("verify");
 const dequant = @import("dequant");
 const port = @import("port_mod");
+const service = port.service;
+const port_pipeline = port.pipeline;
 const extra_codecs = port.codecs_extra;
 const hi4 = port.hi4;
 const build_options = @import("build_options");
@@ -1240,6 +1242,152 @@ fn writeFileBytes(io: std.Io, path: []const u8, bytes: []const u8) !void {
     try file.writeStreamingAll(io, bytes);
 }
 
+const McpUsage =
+    \\usage: hi2-zig mcp [options]
+    \\  --model-root DIR        Add a readable model root (repeatable; default: cwd)
+    \\  --calibration-root DIR  Add a readable calibration root (repeatable)
+    \\  --output-root DIR       Add a writable output/artifact root (repeatable)
+    \\  --state-dir DIR         Private 0700 state root (repeatable override; default: $HI2_MCP_STATE_DIR or $HOME/.local/state/hi2-mcp)
+    \\Speaks newline-delimited JSON-RPC 2.0 MCP over stdin/stdout.
+    \\
+;
+
+const McpCli = struct {
+    model_roots: std.ArrayList([]const u8) = .empty,
+    calibration_roots: std.ArrayList([]const u8) = .empty,
+    output_roots: std.ArrayList([]const u8) = .empty,
+    state_dir: ?[]const u8 = null,
+    help: bool = false,
+
+    fn deinit(self: *McpCli, allocator: std.mem.Allocator) void {
+        for (self.model_roots.items) |p| allocator.free(p);
+        self.model_roots.deinit(allocator);
+        for (self.calibration_roots.items) |p| allocator.free(p);
+        self.calibration_roots.deinit(allocator);
+        for (self.output_roots.items) |p| allocator.free(p);
+        self.output_roots.deinit(allocator);
+        if (self.state_dir) |p| allocator.free(p);
+    }
+};
+
+fn appendMcpRoot(
+    allocator: std.mem.Allocator,
+    list: *std.ArrayList([]const u8),
+    args: *std.process.Args.Iterator,
+) !void {
+    const raw = args.next() orelse return error.MissingMcpArgumentValue;
+    const value = try allocator.dupe(u8, raw);
+    errdefer allocator.free(value);
+    try list.append(allocator, value);
+}
+
+fn parseMcpArgs(
+    allocator: std.mem.Allocator,
+    io: std.Io,
+    args: *std.process.Args.Iterator,
+) !McpCli {
+    var cli = McpCli{};
+    errdefer cli.deinit(allocator);
+    while (args.next()) |raw| {
+        const arg: []const u8 = raw;
+        if (std.mem.eql(u8, arg, "--help") or std.mem.eql(u8, arg, "-h")) {
+            cli.help = true;
+            return cli;
+        }
+        if (std.mem.eql(u8, arg, "--model-root")) {
+            try appendMcpRoot(allocator, &cli.model_roots, args);
+            continue;
+        }
+        if (std.mem.eql(u8, arg, "--calibration-root")) {
+            try appendMcpRoot(allocator, &cli.calibration_roots, args);
+            continue;
+        }
+        if (std.mem.eql(u8, arg, "--output-root")) {
+            try appendMcpRoot(allocator, &cli.output_roots, args);
+            continue;
+        }
+        if (std.mem.eql(u8, arg, "--state-dir")) {
+            const raw_value = args.next() orelse return error.MissingMcpArgumentValue;
+            const value = try allocator.dupe(u8, raw_value);
+            if (cli.state_dir) |old| allocator.free(old);
+            cli.state_dir = value;
+            continue;
+        }
+        return error.UnknownMcpArgument;
+    }
+    if (cli.model_roots.items.len == 0) {
+        const cwd = try std.Io.Dir.cwd().realPathFileAlloc(io, ".", allocator);
+        defer allocator.free(cwd);
+        try cli.model_roots.append(allocator, try allocator.dupe(u8, cwd));
+    }
+    if (cli.state_dir == null) {
+        if (std.c.getenv("HI2_MCP_STATE_DIR")) |env| {
+            const value = std.mem.span(env);
+            if (value.len != 0) cli.state_dir = try allocator.dupe(u8, value);
+        }
+    }
+    if (cli.state_dir == null) {
+        if (std.c.getenv("HOME")) |env| {
+            const home = std.mem.span(env);
+            if (home.len != 0) {
+                cli.state_dir = try std.fs.path.join(allocator, &.{ home, ".local", "state", "hi2-mcp" });
+            }
+        }
+    }
+    if (cli.state_dir == null) {
+        const cwd = try std.Io.Dir.cwd().realPathFileAlloc(io, ".", allocator);
+        defer allocator.free(cwd);
+        cli.state_dir = try std.fs.path.join(allocator, &.{ cwd, ".hi2-mcp-state" });
+    }
+    return cli;
+}
+
+fn runMcpStdio(
+    allocator: std.mem.Allocator,
+    io: std.Io,
+    args: *std.process.Args.Iterator,
+) !void {
+    var cli = try parseMcpArgs(allocator, io, args);
+    defer cli.deinit(allocator);
+    if (cli.help) {
+        std.debug.print("{s}", .{McpUsage});
+        return;
+    }
+    var policy = try service.WorkspacePolicy.init(
+        allocator,
+        io,
+        cli.model_roots.items,
+        cli.calibration_roots.items,
+        cli.output_roots.items,
+        cli.state_dir.?,
+    );
+    defer policy.deinit();
+    const jobs_root = try port_pipeline.pathJoin(allocator, policy.state_root, "jobs");
+    defer allocator.free(jobs_root);
+    var store = try service.JobStore.init(allocator, io, jobs_root);
+    defer store.deinit();
+    var server = try service.McpServer.init(allocator, io, &policy, &store, .{});
+    var session = service.JsonRpcSession.init(&server);
+
+    const read_buf = try allocator.alloc(u8, 4 * 1024 * 1024);
+    defer allocator.free(read_buf);
+    var reader = std.Io.File.stdin().readerStreaming(io, read_buf);
+    var write_buf: [4096]u8 = undefined;
+    var writer = std.Io.File.stdout().writerStreaming(io, &write_buf);
+    defer writer.interface.flush() catch {};
+
+    while (!session.shutdown_requested) {
+        const line = try reader.interface.takeDelimiter('\n') orelse break;
+        const response = try session.handleLine(allocator, line);
+        if (response) |owned| {
+            defer allocator.free(owned);
+            try writer.interface.writeAll(owned);
+            try writer.interface.writeByte('\n');
+            try writer.interface.flush();
+        }
+    }
+}
+
 fn hi4ExportOptions(qad: bool, calibrated: bool) hi4.ExportOptions {
     return .{
         .group = hi4.HI4_GROUP,
@@ -1540,6 +1688,10 @@ pub fn main(init: std.process.Init) !void {
     var args = std.process.Args.iterate(init.minimal.args);
     _ = args.next();
     const cmd = args.next() orelse "selftest";
+    if (std.mem.eql(u8, cmd, "mcp")) {
+        try runMcpStdio(alloc, init.io, &args);
+        return;
+    }
     if (std.mem.eql(u8, cmd, "bench")) {
         const n_s = args.next() orelse "64";
         const n = try std.fmt.parseInt(usize, n_s, 10);
@@ -2010,7 +2162,7 @@ pub fn main(init: std.process.Init) !void {
         return;
     }
     std.debug.print(
-        "usage: hi2-zig <selftest|bench|inspect|verify-model|dequant-model|hessian-accumulate|quantize-tensor|quantize-model|encode-row> ...\n",
+        "usage: hi2-zig <selftest|bench|inspect|verify-model|dequant-model|hessian-accumulate|quantize-tensor|quantize-model|encode-row|mcp> ...\n",
         .{},
     );
 }

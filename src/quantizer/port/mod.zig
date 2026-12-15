@@ -10,5 +10,6 @@ pub const qad_v6 = @import("qad_v6.zig");
 pub const calib = @import("calib.zig");
 pub const moe_transform = @import("moe_transform.zig");
 pub const pipeline = @import("pipeline.zig");
+pub const service = @import("service.zig");
 pub const v5 = @import("v5.zig");
 pub const hi4 = @import("hi4.zig");

@@ -41,6 +41,7 @@ pub const ModelArch = enum {
     inkling2_loop,
     qwen4_moe,
     lfm3_omni,
+    lfm3,
 };
 
 pub const QuantFormat = enum {
@@ -324,7 +325,7 @@ pub const ModelConfig = struct {
                     return error.UnsupportedModelDimensions;
                 }
             },
-            .lfm3_omni => {
+            .lfm3_omni, .lfm3 => {
                 if (self.hidden_size != 2048 or
                     self.num_hidden_layers != 24 or
                     self.num_attention_heads != 16 or
@@ -492,8 +493,8 @@ fn copyShortHi2Str(dst: *[32]u8, len_out: *u8, val: std.json.Value) ![]const u8 
 pub fn defaultsForArch(arch: ModelArch) ModelConfig {
     return switch (arch) {
         .inkling2_loop => .{},
-        .lfm3_omni => .{
-            .arch = .lfm3_omni,
+        .lfm3_omni, .lfm3 => .{
+            .arch = arch,
             .chat_template = .lfm3,
             .final_logit_softcapping = 0.0,
             .mlp_gate_softcap = 0.0,
@@ -536,6 +537,8 @@ pub fn parseConfigJson(allocator: std.mem.Allocator, json_bytes: []const u8) !Mo
                 detected_arch = .qwen4_moe;
             } else if (std.mem.eql(u8, mt.string, "lfm3_omni")) {
                 detected_arch = .lfm3_omni;
+            } else if (std.mem.eql(u8, mt.string, "lfm3")) {
+                detected_arch = .lfm3;
             }
         }
     }
@@ -552,6 +555,9 @@ pub fn parseConfigJson(allocator: std.mem.Allocator, json_bytes: []const u8) !Mo
                         break;
                     } else if (std.mem.eql(u8, a.string, "Lfm3OmniForConditionalGeneration")) {
                         detected_arch = .lfm3_omni;
+                        break;
+                    } else if (std.mem.eql(u8, a.string, "Lfm3ForCausalLM") or std.mem.eql(u8, a.string, "Lfm3TextForCausalLM")) {
+                        detected_arch = .lfm3;
                         break;
                     }
                 }

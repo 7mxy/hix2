@@ -3,6 +3,8 @@
 // Top-128 beam, 512 candidates, matching the CPU reference search.
 // Layout: KS=7 coarse bits/step, 1 fine bit per weight (delta=4), 22 words/tile
 // (14 MSB-first coarse words + 8 byte-lane LSB-first fine words).
+// Saturation fixture (16x256): y[t][i] = (((i + t) & 1) ? 1 : -1) *
+// (112 + ((i * 7 + t * 11) % 16)); Metal words/q match CPU scalar cid 5.
 #include <metal_stdlib>
 using namespace metal;
 
@@ -14,7 +16,6 @@ using namespace metal;
 #endif
 constant uint KS = KIR_KS;
 constant uint NW = KIR_NW;
-constant uint FB = 1u;
 constant uint DELTA = 4u;
 constant uint BEAM = 128u;
 constant uint CAND = 512u;
@@ -24,41 +25,36 @@ constant uint WC = (64u * KS + 31u) / 32u;
 constant uint STATE_MASK = (1u << (24u - KS)) - 1u;
 constant uint K0[4] = {0x9C08B7u, 0x21C301u, 0xBE79B1u, 0x93FDEDu};
 
-// Evaluate one 4-weight step with per-weight fine-bit selection. Each lane's
-// fine bit only affects this step, so minimizing over fw=0/1 per lane gives the
-// exact branch cost. q (optional) receives the chosen weights; fw_out (optional)
-// receives the 4-bit mask of chosen fine bits.
+// Evaluate one 4-weight step with per-weight fine-bit selection matching the
+// CPU scalar/KIR path: f = (y > c), tot = clamp(c + delta*(2f-1), -127, 127),
+// then squared error. q (optional) receives the chosen weights; fw_out
+// (optional) receives the 4-bit mask of chosen fine bits.
+// Saturation edge: near +127/-127 the clamp changes which candidate has the
+// smaller squared error (e.g. c=126, y=125: CPU picks f=0 -> tot=122, while
+// min-error over clamped candidates picks f=1 -> tot=127). Select f from the
+// threshold before clamping so words/q match CPU scalar/KIR at the boundary.
 static inline float eval_step(uint win, uint k0, threadgroup const float* y,
                               device int8_t* q, uint lane,
                               threadgroup uchar* fw_out) {
     uint a = (win & 0xFFFFFFu) * k0;
     uint hi = (a >> 4) & 0x0F0F0F0Fu;
     uint lo = a & 0x0F0F0F0Fu;
-    const int bias = (int)(DELTA * ((1u << FB) - 1u));
-    const int step = (int)(2u * DELTA);
     float err = 0.0f;
     uint fw = 0u;
     for (uint v = 0u; v < 4u; v++) {
         int hv = (int)((hi >> (8u * v)) & 0x0Fu);
         int lv = (int)((lo >> (8u * v)) & 0x0Fu);
-        int base = hv - lv - bias;
-        int t0 = max(-127, min(127, base));
-        int t1 = max(-127, min(127, base + step));
-        float d0 = (float)t0 - y[v];
-        float d1 = (float)t1 - y[v];
-        float e0 = d0 * d0;
-        float e1 = d1 * d1;
-        int tot = t0;
-        if (e1 < e0) {
-            tot = t1;
-            err += e1;
+        int c = hv - lv;
+        int f = (y[v] > (float)c) ? 1 : 0;
+        int tot = max(-127, min(127, c + (int)DELTA * (2 * f - 1)));
+        if (f != 0) {
             fw |= 1u << v;
-        } else {
-            err += e0;
         }
         if (q != nullptr) {
             q[lane * 4u + v] = (int8_t)tot;
         }
+        float d = (float)tot - y[v];
+        err += d * d;
     }
     if (fw_out != nullptr) {
         *fw_out = (uchar)fw;

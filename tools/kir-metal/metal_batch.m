@@ -21,6 +21,26 @@
 //                                  uint32_t *words,    // n_tiles*nw
 //                                  char *error_buf,
 //                                  size_t error_cap);
+//
+// Optional raw-row preprocess entry point (one dispatch per matrix strip):
+//
+// Benchmark note (Apple M4 Pro, synthetic 7680x2048 f32, 2.75 bpw cid 5,
+// blk_k=0, QAD off, ReleaseFast; median of 3 quantize-tensor runs):
+//   before: CPU rot1d/RMS + Metal Viterbi -> 5.95 s wall / 0.72 s user
+//   after:  kir_metal_preprocess_rows + Metal Viterbi -> 5.40 s wall / 0.20 s user
+//   (~17 ms warm preprocess dispatch including shared-buffer copies).
+//
+// int kir_metal_preprocess_rows(const char *msl_path,
+//                               const float *src,    // rows*cols raw f32 rows
+//                               uint32_t rows,
+//                               uint32_t cols,       // multiple of 128
+//                               float sigma_c,
+//                               uint32_t blk_k,      // 0 or multiple of 128 dividing cols
+//                               float *targets,      // rows*cols, 16x16 tile-major
+//                               float *row_scale,    // rows
+//                               void *blk_scale,     // optional f16 bits [rows,n_blk]
+//                               char *error_buf,
+//                               size_t error_cap);
 #import <Foundation/Foundation.h>
 #import <Metal/Metal.h>
 #import <QuartzCore/QuartzCore.h>
@@ -243,4 +263,169 @@ int kir_metal_encode_batch(const char *msl_path,
         return 1;
     }
     return kir_metal_encode_batch_codec(msl_path, src, n_tiles, cid, q, words, err, err_cap);
+}
+
+// Must match kernels/metal/quant/preprocess_rows.metal.
+typedef struct {
+    uint32_t rows;
+    uint32_t cols;
+    uint32_t blk_k;
+    uint32_t n_blk;
+    float sigma_c;
+    uint32_t reserved;
+} PreprocessRowsParams;
+
+_Static_assert(sizeof(PreprocessRowsParams) == 24,
+               "PreprocessRowsParams must match the MSL constant buffer layout");
+
+typedef struct {
+    id<MTLDevice> device;
+    id<MTLComputePipelineState> pipeline;
+    char path[4096];
+} PreprocessCache;
+
+static PreprocessCache g_pre_cache[8];
+static size_t g_pre_cache_count = 0;
+
+static PreprocessCache *preprocess_cache_get(const char *path,
+                                             char *err, size_t err_cap) {
+    for (size_t i = 0; i < g_pre_cache_count; i++) {
+        if (strcmp(g_pre_cache[i].path, path) == 0) return &g_pre_cache[i];
+    }
+    if (g_pre_cache_count >= sizeof(g_pre_cache) / sizeof(g_pre_cache[0])) {
+        set_error(err, err_cap, @"Metal preprocess cache is full");
+        return NULL;
+    }
+    const size_t path_len = strlen(path);
+    if (path_len >= sizeof(g_pre_cache[0].path)) {
+        set_error(err, err_cap, @"Metal preprocess MSL path is too long");
+        return NULL;
+    }
+
+    id<MTLDevice> dev = MTLCreateSystemDefaultDevice();
+    if (dev == nil) {
+        set_error(err, err_cap, @"no Metal device");
+        return NULL;
+    }
+
+    NSError *e = nil;
+    NSString *p = [NSString stringWithUTF8String:path];
+    if (p == nil) {
+        set_error(err, err_cap, @"invalid Metal preprocess MSL path");
+        return NULL;
+    }
+    NSString *body = [NSString stringWithContentsOfFile:p
+                                               encoding:NSUTF8StringEncoding
+                                                  error:&e];
+    if (body == nil) {
+        set_error(err, err_cap, e != nil ? e.localizedDescription : @"failed to read MSL");
+        return NULL;
+    }
+    id<MTLLibrary> lib = [dev newLibraryWithSource:body options:nil error:&e];
+    if (lib == nil) {
+        set_error(err, err_cap, e != nil ? e.localizedDescription : @"failed to compile MSL");
+        return NULL;
+    }
+    id<MTLFunction> fn = [lib newFunctionWithName:@"kir_metal_preprocess_rows"];
+    if (fn == nil) {
+        set_error(err, err_cap, @"kernel kir_metal_preprocess_rows not found");
+        return NULL;
+    }
+    id<MTLComputePipelineState> ps = [dev newComputePipelineStateWithFunction:fn error:&e];
+    if (ps == nil) {
+        set_error(err, err_cap, e != nil ? e.localizedDescription : @"failed to create pipeline");
+        return NULL;
+    }
+    PreprocessCache *c = &g_pre_cache[g_pre_cache_count++];
+    c->device = dev;
+    c->pipeline = ps;
+    memcpy(c->path, path, path_len + 1);
+    return c;
+}
+
+int kir_metal_preprocess_rows(const char *msl_path,
+                              const float *src,
+                              uint32_t rows,
+                              uint32_t cols,
+                              float sigma_c,
+                              uint32_t blk_k,
+                              float *targets,
+                              float *row_scale,
+                              void *blk_scale,
+                              char *error_buf,
+                              size_t error_cap) {
+    if (msl_path == NULL || src == NULL || targets == NULL ||
+        row_scale == NULL || rows == 0u || cols == 0u ||
+        (rows % 16u) != 0u || (cols % 128u) != 0u) {
+        set_error(error_buf, error_cap, @"invalid preprocess arguments");
+        return 1;
+    }
+    uint32_t n_blk = 0u;
+    if (blk_k != 0u) {
+        if ((blk_k % 128u) != 0u || (cols % blk_k) != 0u ||
+            blk_scale == NULL) {
+            set_error(error_buf, error_cap, @"invalid preprocess block size");
+            return 1;
+        }
+        n_blk = cols / blk_k;
+    }
+    const uint64_t n_elems = (uint64_t)rows * (uint64_t)cols;
+    const uint64_t n_blk_elems = (uint64_t)rows * (uint64_t)n_blk;
+    if (n_elems > (uint64_t)SIZE_MAX / sizeof(float) ||
+        n_blk_elems > (uint64_t)SIZE_MAX / sizeof(uint16_t)) {
+        set_error(error_buf, error_cap, @"preprocess dimensions overflow");
+        return 1;
+    }
+    const size_t src_bytes = (size_t)n_elems * sizeof(float);
+    const size_t target_bytes = src_bytes;
+    const size_t scale_bytes = (size_t)rows * sizeof(float);
+    const size_t blk_bytes = n_blk != 0u
+        ? (size_t)n_blk_elems * sizeof(uint16_t) : 2u;
+
+    @autoreleasepool {
+        PreprocessCache *c = preprocess_cache_get(msl_path, error_buf, error_cap);
+        if (c == NULL) return 2;
+
+        id<MTLBuffer> bsrc = shared_buffer(c->device, src_bytes, src, error_buf, error_cap);
+        if (bsrc == nil) return 3;
+        id<MTLBuffer> bdst = shared_buffer(c->device, target_bytes, NULL, error_buf, error_cap);
+        if (bdst == nil) return 3;
+        id<MTLBuffer> brs = shared_buffer(c->device, scale_bytes, NULL, error_buf, error_cap);
+        if (brs == nil) return 3;
+        id<MTLBuffer> bblk = shared_buffer(c->device, blk_bytes, NULL, error_buf, error_cap);
+        if (bblk == nil) return 3;
+
+        id<MTLCommandQueue> queue = [c->device newCommandQueue];
+        if (queue == nil) {
+            set_error(error_buf, error_cap, @"failed to create command queue");
+            return 4;
+        }
+        id<MTLCommandBuffer> cb = [queue commandBuffer];
+        id<MTLComputeCommandEncoder> enc = [cb computeCommandEncoder];
+        PreprocessRowsParams params = { rows, cols, blk_k, n_blk, sigma_c, 0u };
+        [enc setComputePipelineState:c->pipeline];
+        [enc setBuffer:bsrc offset:0 atIndex:0];
+        [enc setBuffer:bdst offset:0 atIndex:1];
+        [enc setBuffer:brs offset:0 atIndex:2];
+        [enc setBuffer:bblk offset:0 atIndex:3];
+        [enc setBytes:&params length:sizeof(params) atIndex:4];
+        [enc dispatchThreadgroups:MTLSizeMake(rows, 1, 1)
+             threadsPerThreadgroup:MTLSizeMake(128, 1, 1)];
+        [enc endEncoding];
+        [cb commit];
+        [cb waitUntilCompleted];
+        if (cb.status != MTLCommandBufferStatusCompleted) {
+            set_error(error_buf, error_cap,
+                      cb.error != nil ? cb.error.localizedDescription
+                                      : @"preprocess command buffer failed");
+            return 5;
+        }
+        memcpy(targets, [bdst contents], target_bytes);
+        memcpy(row_scale, [brs contents], scale_bytes);
+        if (n_blk != 0u) {
+            memcpy(blk_scale, [bblk contents],
+                   (size_t)n_blk_elems * sizeof(uint16_t));
+        }
+    }
+    return 0;
 }

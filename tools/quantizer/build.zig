@@ -65,6 +65,11 @@ pub fn build(b: *std.Build) void {
     });
     kir_plan.addImport("arch_spec", arch_spec);
     kir_plan.addImport("hi2_v6", v6);
+    const kir_compute = b.createModule(.{
+        .root_source_file = b.path("../../src/quantizer/kir_compute.zig"),
+        .target = target,
+        .optimize = optimize,
+    });
     const verify_mod = b.createModule(.{
         .root_source_file = b.path("verify.zig"),
         .target = target,
@@ -92,6 +97,7 @@ pub fn build(b: *std.Build) void {
     root.addImport("hi2_v6_profiles", v6_profiles);
     root.addImport("hi2_v62", quant);
     root.addImport("hi2_hessian", hess);
+    root.addImport("kir_compute", kir_compute);
     root.addImport("verify", verify_mod);
     root.addImport("dequant", dequant_mod);
     root.addImport("safetensors_portable", sfp);
@@ -117,10 +123,26 @@ pub fn build(b: *std.Build) void {
     const exe = b.addExecutable(.{ .name = "hi2-zig", .root_module = root });
     b.installArtifact(exe);
 
+    // Keep the pure compute module compiled by the default `zig build` step
+    // even though no production kernel imports it yet.
+    const kir_compute_check = b.addObject(.{
+        .name = "kir_compute_check",
+        .root_module = kir_compute,
+    });
+    b.getInstallStep().dependOn(&kir_compute_check.step);
+
     const tests = b.addTest(.{ .root_module = root });
     const run_tests = b.addRunArtifact(tests);
     const test_step = b.step("test", "Run quantizer core tests");
     test_step.dependOn(&run_tests.step);
+
+    const kir_compute_tests = b.addTest(.{ .root_module = kir_compute });
+    const run_kir_compute_tests = b.addRunArtifact(kir_compute_tests);
+    test_step.dependOn(&run_kir_compute_tests.step);
+
+    const hi2_v62_tests = b.addTest(.{ .root_module = quant });
+    const run_hi2_v62_tests = b.addRunArtifact(hi2_v62_tests);
+    test_step.dependOn(&run_hi2_v62_tests.step);
 
     const profile_tests = b.addTest(.{ .root_module = v6_profiles });
     const run_profile_tests = b.addRunArtifact(profile_tests);

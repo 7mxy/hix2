@@ -13,9 +13,19 @@ const arena_mod = @import("../../mem/arena.zig");
 const hix2pack = @import("../../loader/hix2pack.zig");
 const dense_gemm = @import("../dense_gemm.zig");
 const cfgm = @import("config.zig");
+const a8_sim = @import("a8_sim.zig");
 
 const C = cfgm.Lfm3Config;
 const lfm3_pipe: hal.DispatchOpts = .{ .flush_doorbell = false };
+
+/// True when this build carries the env-gated A8 activation simulation hook.
+pub fn a8SimAvailable() bool {
+    return true;
+}
+
+fn a8SimEnabled() bool {
+    return a8_sim.enabled();
+}
 
 pub const Kernels = struct {
     embed_gather: hal.KernelDesc,
@@ -362,6 +372,8 @@ pub const Runner = struct {
     mega_state_batch_va: u64 = 0,
     mega_io_buf: ?hal.GpuBuf = null,
     mega_step: u32 = 0,
+    /// Host scratch for the env-gated A8 activation simulation (`HIX2_A8_SIM=1`).
+    a8_scratch: []f16 = &.{},
     cached_desc_n: usize = 0,
     cached_desc_conv: [abi.HIX2_LFM3_MEGA_MAX_B]u64 = @splat(0),
     cached_desc_bt: [abi.HIX2_LFM3_MEGA_MAX_B]u64 = @splat(0),
@@ -432,6 +444,7 @@ pub const Runner = struct {
         r.mega_state_batch_va = 0;
         r.mega_io_buf = null;
         r.mega_step = 0;
+        r.a8_scratch = &.{};
         r.cached_desc_n = 0;
         r.cached_desc_conv = @splat(0);
         r.cached_desc_bt = @splat(0);
@@ -454,7 +467,7 @@ pub const Runner = struct {
         r.out_tok = (try arena.alloc(@as(usize, @max(@as(u32, 1), max_batch)) * 4 + 256, 256)).va;
 
         if (device.vtable.gpuInfo != null and max_batch <= abi.HIX2_LFM3_MEGA_MAX_B and
-            k.decode_mega_b1 != null and k.decode_mega_b4 != null and k.decode_mega_batch != null)
+            k.decode_mega_b1 != null and k.decode_mega_b4 != null and k.decode_mega_batch != null and !a8SimEnabled())
         {
             const gpu = device.gpuInfo(q.dev_idx);
             r.is_rdna3 = gpu.gfx_target >= 110000 and gpu.gfx_target != hal.CPU_GFX_TARGET;
@@ -578,6 +591,10 @@ pub const Runner = struct {
             self.device.freeMem(b);
             self.mega_io_buf = null;
         }
+        if (self.a8_scratch.len > 0) {
+            self.allocator.free(self.a8_scratch);
+            self.a8_scratch = &.{};
+        }
         self.graph_cache.deinit();
     }
 
@@ -592,9 +609,32 @@ pub const Runner = struct {
 
     const Proj = struct { w: u64, out: u64, n: u32 };
 
+    /// Env-gated A8 activation simulation: round-trip `x` [m, k_cols] f16 through per-token
+    /// symmetric int8 quantization in place so the existing matmul consumes dequantized values.
+    fn a8SimAct(self: *Runner, x: u64, m: u32, k_cols: u32) !void {
+        const elems: usize = @as(usize, m) * @as(usize, k_cols);
+        if (elems == 0) return;
+        if (x < self.buf.va) return error.InvalidActivation;
+        const off_u64 = x - self.buf.va;
+        const bytes_u64: u64 = @as(u64, @intCast(elems)) * 2;
+        if (off_u64 > self.buf.size or bytes_u64 > self.buf.size - off_u64) return error.InvalidActivation;
+        const off: usize = @intCast(off_u64);
+        if (self.a8_scratch.len < elems) {
+            const fresh = try self.allocator.alloc(f16, elems);
+            if (self.a8_scratch.len > 0) self.allocator.free(self.a8_scratch);
+            self.a8_scratch = fresh;
+        }
+        const host = self.a8_scratch[0..elems];
+        try self.sync();
+        try self.device.copyD2H(std.mem.sliceAsBytes(host), self.buf, off);
+        a8_sim.quantizeDequantizeInPlace(f16, host, @as(usize, m), @as(usize, k_cols));
+        try self.device.copyH2D(self.buf, off, std.mem.sliceAsBytes(host));
+    }
+
     /// out_i = x * w_i^T for every projection sharing the input `x` [m, k_cols] (f16 out): one fused tiled GEMM
     /// launch for prefill-sized batches, one fused multi-segment batched GEMV below `gemm_min_m`.
     fn proj(self: *Runner, x: u64, m: u32, k_cols: u32, ps: []const Proj) !void {
+        if (a8SimEnabled()) try self.a8SimAct(x, m, k_cols);
         if (m < gemm_min_m) {
             var segs: [abi.HIX2_BATCHED_DENSE_MAX_SEGS]abi.Hix2BatchedDenseSeg = undefined;
             for (ps, 0..) |p, i| segs[i] = .{ .x_va = x, .w_va = p.w, .w_scale_va = 0, .out_va = p.out, .n_rows = p.n, .ldx = k_cols, .ldo = p.n, .out_f32 = 0 };
@@ -818,7 +858,7 @@ pub const Runner = struct {
     fn mlp(self: *Runner, li: usize, h: u64, m: u32, normed_in: bool, next_norm: u64) !void {
         const l = &self.w.layers[li];
         if (!normed_in) try self.rms(h, l.ffn_norm, 0, self.n, m);
-        if (self.k.mlp_swiglu_gemm != null and m >= gemm_min_m and m <= 512) {
+        if (self.k.mlp_swiglu_gemm != null and m >= gemm_min_m and m <= 512 and !a8SimEnabled()) {
             const ntm = (m + 63) / 64;
             const ntn = (C.inter + 63) / 64;
             const ga = abi.Hix2Lfm3MlpSwigluGemmArgs{
@@ -983,12 +1023,13 @@ pub const Runner = struct {
         self.bat_conv = all_decode;
         self.bat_attn = all_decode;
 
-        if (obs == null and self.mega_enabled and all_rows_one) {
+        const a8_on = a8SimEnabled();
+        if (obs == null and self.mega_enabled and all_rows_one and !a8_on) {
             try self.submitMegaDecode(refs, h, &.{}, 0, 0, 1);
             return;
         }
 
-        const use_graph = (obs == null) and (refs.len == 1 and refs[0].rows == 1);
+        const use_graph = (obs == null) and (refs.len == 1 and refs[0].rows == 1) and !a8_on;
         var graph_entry: ?*Lfm3GraphCache.Entry = null;
         var capturing = false;
         if (use_graph) {
@@ -1245,6 +1286,7 @@ pub const Runner = struct {
     /// Final norm + tied head for `n` rows starting at `rows_va`: f32 logits [n, vocab] into `out_f32_va` (queued).
     fn rowsLogits(self: *Runner, rows_va: u64, n: u32, out_f32_va: u64) !void {
         try self.rms(rows_va, self.w.embed_norm, 0, self.n, n);
+        if (a8SimEnabled()) try self.a8SimAct(self.n, n, C.hidden);
         const seg = [_]abi.Hix2BatchedDenseSeg{.{ .x_va = self.n, .w_va = self.w.embed.va, .w_scale_va = 0, .out_va = out_f32_va, .n_rows = C.vocab_size, .ldx = C.hidden, .ldo = C.vocab_size, .out_f32 = 1 }};
         try self.multi(n, C.hidden, &seg);
     }

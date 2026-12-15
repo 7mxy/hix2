@@ -11,6 +11,7 @@
 #
 # Outputs:
 #   <OUT_DIR>/fwht128.hsaco
+#   <OUT_DIR>/preprocess_rows.hsaco
 #   <OUT_DIR>/viterbi_u24_k2p5.hsaco
 #   <OUT_DIR>/viterbi_u24_k3.hsaco
 #   <OUT_DIR>/viterbi_u24_f1.hsaco
@@ -19,7 +20,8 @@
 # No ROCm runtime, HIP runtime libraries, or Python are required. The
 # quantizer kernels include no HIP runtime headers; a minimal device prelude
 # supplies the HIP builtins, and clang runs with -nogpuinc -nogpulib. The
-# Viterbi kernels include the shared HIX2-KIR header hix2_viterbi_u24.h. Tool
+# Viterbi kernels include the shared HIX2-KIR header hix2_viterbi_u24.h; the
+# preprocess kernel includes hix2_quant_compute.h. Tool
 # paths can be overridden with CLANG, LLVM_MC, LD_LLD, or LLVM_BIN; otherwise
 # the script looks in ROCm's llvm/bin, Homebrew LLVM, and PATH.
 #
@@ -151,6 +153,7 @@ compile_kernel() {
 }
 
 compile_kernel fwht128
+compile_kernel preprocess_rows
 compile_kernel viterbi_u24_k2p5
 compile_kernel viterbi_u24_k3
 compile_kernel viterbi_u24_f1

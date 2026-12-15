@@ -31,6 +31,14 @@ neither of which exists in this tree yet.
 
 ## Results
 
+50k-token gate (v2 profiles, 60k truncated corpus):
+
+| arm | PPL base | PPL quant | ratio | ratio 95% CI | mean KL | top1 | gate |
+|---|---:|---:|---:|---:|---:|---:|---|
+| 2.75 a16 | 4.497030 | 9.319752 | **2.072424** | [2.016059, 2.133606] | 0.809985 | 0.693912 | FAIL (1.10/0.12/0.85) |
+
+Earlier 3,246-token diagnostic (superseded by the 50k run for 2.75; no 50k 3.0 run yet):
+
 | checkpoint | PPL base | PPL quant | ratio | mean KL | top1 | gate |
 |---|---:|---:|---:|---:|---:|---|
 | 2.75 bpw | 26.465950 | 69.980516 | **2.644172** | 1.220311 | 0.543130 | FAIL |
@@ -46,8 +54,9 @@ Thresholds: PPL ratio <= 1.05, mean KL <= 0.02, top1 agreement >= 0.95.
   bit-identical after FP16 cast.
 - The dequantized 2.75 weights reproduce the encoder's measured
   `14.9691 dB` weight SQNR; the worst quantized tensor is ~0.2045 relative L2.
-- The harness is A16/FP16, so these numbers do not include A8 activation
-  quantization error.
+- The 50k A16 arm is A16/FP16, so it does not include A8 activation
+  quantization error. A8 simulation exists but the 50k A8 run was stopped to
+  prioritize the port; there is no A8 receipt yet.
 - Therefore the PPL gap is **not** a dequant rotation/scale defect. It is the
   weight/activation fidelity of the current model-level quantizer path.
 - `quantize-model` has no per-layer Hessian/GPTQ calibration unless a Hessian

@@ -2,13 +2,15 @@
 // SPDX-FileCopyrightText: Copyright contributors to the hix2 project
 //! First native Zig slice of the HI2 v6.2 quantizer.
 //!
-//! This is a direct port of the no-fine `u24_tri` top-128 tail-biting Viterbi
-//! encoder in `hi2/csrc/viterbi_v6_hip.hip`.  It deliberately reuses the
-//! hix2 loader's codec table and exact tile decoder so the bytes it writes are
-//! checked by the same code that serves them.
+//! This is a direct port of the `u24_tri` top-128 tail-biting Viterbi encoder
+//! in `hi2/csrc/viterbi_v6_hip.hip`, with the generic fine-bit scalar path
+//! shared by `u24_ih4s`, `u24_p3sum`, and fine-bit `u24_tri` codecs.  It
+//! deliberately reuses the hix2 loader's codec table and exact tile decoder so
+//! the bytes it writes are checked by the same code that serves them.
 
 const std = @import("std");
 const v6 = @import("hi2_v6");
+const kir_compute = @import("kir_compute.zig");
 
 const MAX_BEAM = 128;
 const MAX_CAND = 4 * MAX_BEAM;
@@ -83,19 +85,7 @@ fn sortTop(cands: []Candidate) void {
 
 
 /// 1D FWHT-128 with the column signs used by HI2 v6.2 (`rot_1d`).
-pub fn rot1d(row: []f32, col_off: u32) !void {
-    if (row.len % 128 != 0) return error.InvalidRotationLength;
-    var tmp: [128]f64 = undefined;
-    var base: usize = 0;
-    while (base < row.len) : (base += 128) {
-        for (0..128) |j| {
-            tmp[j] = @as(f64, row[base + j]) *
-                v6.pwSgnF64(col_off + @as(u32, @intCast(base + j)), v6.SEED_COL);
-        }
-        v6.fwhtTileInplaceF64(&tmp, 128);
-        for (0..128) |j| row[base + j] = @floatCast(tmp[j]);
-    }
-}
+pub const rot1d = kir_compute.rot1d;
 
 pub const MatrixEncoded = struct {
     codes: []u32,
@@ -115,22 +105,27 @@ pub const MatrixEncoded = struct {
 /// Host-provided batch encoder for complete matrices of 16x16 target tiles.
 /// `targets` is `[n_tiles, 256]` row-major f32; the callback fills `q`
 /// (`[n_tiles, 256]` i8) and `words` (`[n_tiles, n_words]` u32).
-/// cid 5 (`u24_tri_f1_k2p75_d4`, f_bits=1) is only encodable through the
-/// host batch kernel; the scalar ziggurat encoder stays no-fine only.
+/// Host batch kernels cover no-fine `u24_tri`, cid 5
+/// (`u24_tri_f1_k2p75_d4`), and generic `u24_ih4s`/`u24_p3sum`; the scalar
+/// path handles every fine-bit f1 `u24_tri` codec in the registry.
 fn batchCodecSupported(cid: u8, spec: v6.V6CodeSpec) bool {
-    if (genericCodecSupported(spec)) return true;
-    if (spec.fam != v6.FAM_U24_TRI) return false;
-    if (spec.f_bits == 0) return true;
-    return cid == 5 and spec.f_bits == 1;
+    if (spec.fam == v6.FAM_U24_TRI) {
+        if (spec.f_bits == 0) return true;
+        return cid == 5 and spec.f_bits == 1;
+    }
+    return genericCodecSupported(spec);
 }
 
+/// Legacy no-fine top-128 path kept for the existing `u24_tri` codecs.
 fn scalarTriCodecSupported(spec: v6.V6CodeSpec) bool {
     return spec.fam == v6.FAM_U24_TRI and spec.f_bits == 0;
 }
 
 /// Generic scalar families: codebook sum (`p3sum`) and two-stream nibble
-/// (`ih4s`) with 0/1/2 fine bits per weight.
+/// (`ih4s`) with 0/1/2 fine bits per weight, plus every fine-bit f1
+/// `u24_tri` codec through the same Viterbi evaluator.
 fn genericCodecSupported(spec: v6.V6CodeSpec) bool {
+    if (spec.fam == v6.FAM_U24_TRI) return spec.f_bits == 1;
     if (spec.fam != v6.FAM_U24_IH4S and spec.fam != v6.FAM_U24_P3SUM) return false;
     return spec.f_bits <= 2;
 }
@@ -153,6 +148,22 @@ fn scalarCodecSupported(spec: v6.V6CodeSpec) bool {
 }
 
 
+/// Optional backend hook that transforms raw row-major `data` (`[rows, cols]`)
+/// directly into normalized `[n_tiles, 256]` f32 targets plus per-row scales
+/// (and optional v6.1 block scales). When null, `encodeMatrixBlkWith` runs the
+/// CPU `rot1d`/RMS transform before `encode_fn`.
+pub const PreprocessFn = *const fn (
+    ctx: ?*anyopaque,
+    data: []const f32,
+    rows: usize,
+    cols: usize,
+    sigma_c: f32,
+    blk_k: u32,
+    targets: []f32,
+    row_scale: []f32,
+    blk_scale: ?[]f16,
+) anyerror!void;
+
 pub const BatchEncoder = struct {
     ctx: ?*anyopaque = null,
     encode_fn: *const fn (
@@ -162,6 +173,48 @@ pub const BatchEncoder = struct {
         q: []i8,
         words: []u32,
     ) anyerror!void,
+    preprocess_fn: ?PreprocessFn = null,
+
+    pub fn preprocess(
+        self: BatchEncoder,
+        data: []const f32,
+        rows: usize,
+        cols: usize,
+        sigma_c: f32,
+        blk_k: u32,
+        targets: []f32,
+        row_scale: []f32,
+        blk_scale: ?[]f16,
+    ) !void {
+        const preprocess_fn = self.preprocess_fn orelse return error.PreprocessUnavailable;
+        if (rows == 0 or cols == 0 or rows % 16 != 0 or cols % 128 != 0)
+            return error.InvalidPreprocessShape;
+        const n_elems = std.math.mul(usize, rows, cols) catch return error.InvalidPreprocessShape;
+        if (data.len != n_elems or targets.len != n_elems or row_scale.len != rows)
+            return error.InvalidPreprocessShape;
+        if (blk_k != 0) {
+            if (blk_k % 128 != 0 or cols % blk_k != 0)
+                return error.InvalidPreprocessBlockSize;
+            const n_blk = cols / blk_k;
+            const n_blk_elems = std.math.mul(usize, rows, n_blk) catch
+                return error.InvalidPreprocessShape;
+            if (blk_scale == null or blk_scale.?.len != n_blk_elems)
+                return error.InvalidPreprocessBlockScale;
+        } else if (blk_scale != null) {
+            return error.InvalidPreprocessBlockScale;
+        }
+        try preprocess_fn(
+            self.ctx,
+            data,
+            rows,
+            cols,
+            sigma_c,
+            blk_k,
+            targets,
+            row_scale,
+            blk_scale,
+        );
+    }
 
     pub fn encode(
         self: BatchEncoder,
@@ -181,7 +234,8 @@ pub const BatchEncoder = struct {
 };
 
 /// Quantize a full 2-D row-major matrix into the v6.2 slim wire fields.
-/// `cid` must be a no-fine `u24_tri` codec (1 or 2).
+/// `cid` must be a scalar-supported codec (no-fine or fine-bit f1 `u24_tri`,
+/// or generic `ih4s`/`p3sum`).
 pub fn encodeMatrix(
     allocator: std.mem.Allocator,
     cid: u8,
@@ -253,6 +307,29 @@ pub fn encodeMatrixBlkWith(
         null;
     defer if (batch_q) |buf| allocator.free(buf);
 
+    if (batch) |encoder| {
+        if (encoder.preprocess_fn != null) {
+            try encoder.preprocess(
+                data,
+                rows,
+                cols,
+                @floatCast(sigmaCFor(cid)),
+                blk_k,
+                batch_targets.?,
+                scales,
+                blk_scales,
+            );
+            try encoder.encode(cid, batch_targets.?, batch_q.?, codes);
+            return .{
+                .codes = codes,
+                .tile_code_id = ids,
+                .row_scale = scales,
+                .blk_scale = blk_scales,
+                .blk_k = blk_k,
+            };
+        }
+    }
+
     const group = try allocator.alloc(f32, 16 * cols);
     defer allocator.free(group);
     var stack_target: [256]f32 = undefined;
@@ -264,12 +341,12 @@ pub fn encodeMatrixBlkWith(
             const dst = group[rr * cols ..][0..cols];
             @memcpy(dst, src);
             try rot1d(dst, 0);
-            var ss: f64 = 0;
-            for (dst) |x| ss += @as(f64, x) * @as(f64, x);
-            const rms = @sqrt(ss / @as(f64, @floatFromInt(cols)));
-            const sc: f32 = if (rms == 0) 1.0 else @floatCast(rms / sigmaCFor(cid));
+            const sc = kir_compute.deriveRowScale(dst, @floatCast(sigmaCFor(cid)));
             scales[rt * 16 + rr] = sc;
             if (blk_scales) |bs| {
+                var ss: f64 = 0;
+                for (dst) |x| ss += @as(f64, x) * @as(f64, x);
+                const rms = @sqrt(ss / @as(f64, @floatFromInt(cols)));
                 for (0..n_blk) |b| {
                     const lo = b * blk_k;
                     const hi = lo + blk_k;
@@ -360,10 +437,7 @@ pub fn encodeMatrixGptqWith(
         const dst = wrot[r * cols ..][0..cols];
         @memcpy(dst, data[r * cols ..][0..cols]);
         try rot1d(dst, 0);
-        var ss: f64 = 0;
-        for (dst) |x| ss += @as(f64, x) * @as(f64, x);
-        const rms = @sqrt(ss / @as(f64, @floatFromInt(cols)));
-        scales[r] = if (rms == 0) 1.0 else @floatCast(rms / sigmaCFor(cid));
+        scales[r] = kir_compute.deriveRowScale(dst, @floatCast(sigmaCFor(cid)));
     }
 
     if (batch) |encoder| {
@@ -463,9 +537,7 @@ pub fn qadRefineRowScales(
     enc: *MatrixEncoded,
 ) !void {
     const spec = try v6.codeSpec(cid);
-    const supported = scalarCodecSupported(spec) or
-        (spec.fam == v6.FAM_U24_TRI and cid == 5 and spec.f_bits == 1);
-    if (!supported) return error.UnsupportedCodec;
+    if (!scalarCodecSupported(spec)) return error.UnsupportedCodec;
     if (rows != enc.row_scale.len or cols % 16 != 0 or rows % 16 != 0) return error.InvalidMatrixShape;
     const n_kt = cols / 16;
     const row_buf = try allocator.alloc(f32, cols);
@@ -505,8 +577,8 @@ pub fn encodeTile(
 }
 
 /// Encode one 256-weight tile. Existing no-fine `u24_tri` codecs keep the
-/// original top-128 encoder path; fine-bit `ih4s`/`p3sum` codecs delegate to
-/// the generic scalar encoder.
+/// original top-128 encoder path; fine-bit `u24_tri`, `ih4s`, and `p3sum`
+/// codecs delegate to the generic scalar encoder.
 pub fn encodeTriTile(
     allocator: std.mem.Allocator,
     cid: u8,
@@ -1200,4 +1272,424 @@ test "encodeMatrixBlk accepts generic codecs without batch" {
         try std.testing.expectEqual(n_kt * @as(usize, spec.n_words), enc.codes.len);
         try std.testing.expectEqual(rows, enc.row_scale.len);
     }
+}
+
+test "u24_tri_f1_k2p75_d4 16x256 scalar encode/decode self-consistency" {
+    const allocator = std.testing.allocator;
+    const cid: u8 = 5;
+    const rows: usize = 16;
+    const cols: usize = 256;
+    const spec = try v6.codeSpec(cid);
+    try std.testing.expectEqual(@as(u16, 22), spec.n_words);
+
+    var data: [rows * cols]f32 = undefined;
+    var prng = std.Random.DefaultPrng.init(41);
+    const rand = prng.random();
+    for (&data) |*x| x.* = rand.floatNorm(f32);
+
+    var enc = try encodeMatrixBlkWith(allocator, cid, rows, cols, &data, 0, null);
+    defer enc.deinit(allocator);
+
+    const n_kt = cols / 16;
+    try std.testing.expectEqual(@as(usize, 16), n_kt);
+    try std.testing.expectEqual(@as(usize, 1), enc.tile_code_id.len);
+    try std.testing.expectEqual(cid, enc.tile_code_id[0]);
+    try std.testing.expectEqual(n_kt * @as(usize, spec.n_words), enc.codes.len);
+    try std.testing.expectEqual(rows, enc.row_scale.len);
+
+    const tile_off = try allocator.alloc(u32, n_kt + 1);
+    defer allocator.free(tile_off);
+    for (0..n_kt) |kt| tile_off[kt] = @intCast(kt * spec.n_words);
+    tile_off[n_kt] = @intCast(enc.codes.len);
+    const tile_ids = try allocator.alloc(u8, n_kt);
+    defer allocator.free(tile_ids);
+    @memset(tile_ids, cid);
+
+    var q_tile: [256]i8 = undefined;
+    for (0..n_kt) |kt| {
+        const words = enc.codes[kt * spec.n_words ..][0..spec.n_words];
+        try v6.decodeTileV6(cid, words, null, null, true, &q_tile);
+    }
+
+    const decoded = try v6.dequantizeLinearV6F64(
+        allocator,
+        enc.codes,
+        tile_off,
+        tile_ids,
+        enc.row_scale,
+        @intCast(rows),
+        @intCast(cols),
+        .{},
+    );
+    defer allocator.free(decoded);
+
+    var err: f64 = 0;
+    var ref: f64 = 0;
+    for (data, decoded) |x, y| {
+        try std.testing.expect(std.math.isFinite(y));
+        const d = @as(f64, x) - y;
+        err += d * d;
+        ref += @as(f64, x) * @as(f64, x);
+    }
+    const rel_mse = err / ref;
+    try std.testing.expect(std.math.isFinite(rel_mse));
+    try std.testing.expect(rel_mse < 0.25);
+}
+
+test "all u24_tri f1 codecs match format layout and sign rule" {
+    const allocator = std.testing.allocator;
+    var prng = std.Random.DefaultPrng.init(43);
+    const rand = prng.random();
+
+    var seen: usize = 0;
+    for (v6.CODES_V6) |spec| {
+        if (spec.fam != v6.FAM_U24_TRI or spec.f_bits != 1) continue;
+        seen += 1;
+        const cid = spec.code_id;
+        const wc: usize = (@as(usize, 64) * spec.ks_c + 31) / 32;
+        try std.testing.expectEqual(@as(usize, spec.n_words), wc + 8);
+
+        var target: [256]f32 = undefined;
+        for (&target) |*x| x.* = rand.floatNorm(f32) * 6.557;
+
+        var q: [256]i8 = undefined;
+        var words: [64]u32 = undefined;
+        try encodeTile(allocator, cid, &target, &q, words[0..spec.n_words]);
+
+        var decoded: [256]i8 = undefined;
+        try v6.decodeTileV6(cid, words[0..spec.n_words], null, null, true, &decoded);
+        try std.testing.expectEqualSlices(i8, &q, &decoded);
+
+        const bc: u32 = 64 * @as(u32, spec.ks_c);
+        for (0..64) |t| {
+            var x: u32 = 0;
+            const end_pos: i64 = @intCast((t + 1) * @as(usize, spec.ks_c));
+            for (0..24) |off| {
+                const pos = end_pos - 24 + @as(i64, @intCast(off));
+                const idx: usize = @intCast(@mod(pos, @as(i64, bc)));
+                const bit = (words[idx >> 5] >> @intCast(31 - (idx & 31))) & 1;
+                x = (x << 1) | bit;
+            }
+            const a: u32 = (x & 0xFF_FFFF) *% v6.U24_K0[t & 3];
+            const hi = (a >> 4) & 0x0F0F0F0F;
+            const lo = a & 0x0F0F0F0F;
+            const wi = wc + (t >> 3);
+            const sb: u5 = @intCast(t & 7);
+            const fw = (words[wi] >> sb) & 0x0101_0101;
+            for (0..4) |v| {
+                const sh: u5 = @intCast(8 * v);
+                const base: i32 = @as(i32, @intCast((hi >> sh) & 0x0F)) -
+                    @as(i32, @intCast((lo >> sh) & 0x0F));
+                const f: i32 = @intCast((fw >> sh) & 1);
+                const expected_f: i32 = if (target[t * 4 + v] > @as(f32, @floatFromInt(base))) 1 else 0;
+                try std.testing.expectEqual(expected_f, f);
+                const expected_q: i8 = @intCast(std.math.clamp(
+                    base + @as(i32, @intCast(spec.delta)) * (2 * f - 1),
+                    -127,
+                    127,
+                ));
+                try std.testing.expectEqual(expected_q, q[t * 4 + v]);
+            }
+        }
+
+        var err: f64 = 0;
+        for (target, q) |xv, qv| {
+            const d = @as(f64, xv) - @as(f64, @floatFromInt(qv));
+            err += d * d;
+        }
+        const mse = err / 256.0;
+        try std.testing.expect(std.math.isFinite(mse));
+        try std.testing.expect(mse < 16.0);
+    }
+    try std.testing.expectEqual(@as(usize, 5), seen);
+}
+
+test "u24_tri f1 gptq and qad scalar paths work without batch" {
+    const allocator = std.testing.allocator;
+    const cid: u8 = 5;
+    const rows: usize = 16;
+    const cols: usize = 128;
+    const n_kt = cols / 16;
+    const spec = try v6.codeSpec(cid);
+
+    var data: [rows * cols]f32 = undefined;
+    for (&data, 0..) |*x, i| {
+        x.* = @as(f32, @floatFromInt(@as(i32, @intCast((i * 17) % 37)) - 18)) / 7.0;
+    }
+
+    const hinv = try allocator.alloc(f32, cols * cols);
+    defer allocator.free(hinv);
+    @memset(hinv, 0);
+    for (0..cols) |i| hinv[i * cols + i] = 1.0;
+
+    var rtn = try encodeMatrix(allocator, cid, rows, cols, &data);
+    defer rtn.deinit(allocator);
+    var gptq = try encodeMatrixGptq(allocator, cid, rows, cols, &data, hinv);
+    defer gptq.deinit(allocator);
+    try std.testing.expectEqualSlices(u32, rtn.codes, gptq.codes);
+    try std.testing.expectEqualSlices(u8, rtn.tile_code_id, gptq.tile_code_id);
+    try std.testing.expectEqual(n_kt * @as(usize, spec.n_words), rtn.codes.len);
+
+    const tile_off = try allocator.alloc(u32, n_kt + 1);
+    defer allocator.free(tile_off);
+    for (0..n_kt) |kt| tile_off[kt] = @intCast(kt * spec.n_words);
+    tile_off[n_kt] = @intCast(rtn.codes.len);
+    const tile_ids = try allocator.alloc(u8, n_kt);
+    defer allocator.free(tile_ids);
+    @memset(tile_ids, cid);
+
+    const before = try v6.dequantizeLinearV6F64(
+        allocator,
+        rtn.codes,
+        tile_off,
+        tile_ids,
+        rtn.row_scale,
+        @intCast(rows),
+        @intCast(cols),
+        .{},
+    );
+    defer allocator.free(before);
+    var err_before: f64 = 0;
+    for (data, before) |x, y| {
+        try std.testing.expect(std.math.isFinite(y));
+        const d = @as(f64, x) - y;
+        err_before += d * d;
+    }
+
+    try qadRefineRowScales(allocator, cid, rows, cols, &data, &rtn);
+    try std.testing.expectEqualSlices(u32, rtn.codes, gptq.codes);
+    for (rtn.row_scale) |s| {
+        try std.testing.expect(std.math.isFinite(s));
+        try std.testing.expect(s > 0.0);
+    }
+
+    const after = try v6.dequantizeLinearV6F64(
+        allocator,
+        rtn.codes,
+        tile_off,
+        tile_ids,
+        rtn.row_scale,
+        @intCast(rows),
+        @intCast(cols),
+        .{},
+    );
+    defer allocator.free(after);
+    var err_after: f64 = 0;
+    for (data, after) |x, y| {
+        try std.testing.expect(std.math.isFinite(y));
+        const d = @as(f64, x) - y;
+        err_after += d * d;
+    }
+    try std.testing.expect(std.math.isFinite(err_after));
+    try std.testing.expect(err_after <= err_before + 1e-6 * @max(err_before, 1.0));
+}
+
+fn legacyRot1dForTest(row: []f32, col_off: u32) void {
+    var tmp: [128]f64 = undefined;
+    var base: usize = 0;
+    while (base < row.len) : (base += 128) {
+        for (0..128) |j| {
+            tmp[j] = @as(f64, row[base + j]) *
+                v6.pwSgnF64(col_off + @as(u32, @intCast(base + j)), v6.SEED_COL);
+        }
+        v6.fwhtTileInplaceF64(&tmp, 128);
+        for (0..128) |j| row[base + j] = @floatCast(tmp[j]);
+    }
+}
+
+fn legacyRowScaleForTest(row: []const f32, sigma_c: f64) f32 {
+    var ss: f64 = 0;
+    for (row) |x| ss += @as(f64, x) * @as(f64, x);
+    const rms = @sqrt(ss / @as(f64, @floatFromInt(row.len)));
+    return if (rms == 0) 1.0 else @floatCast(rms / sigma_c);
+}
+
+fn sqnrDbForTest(original: []const f32, decoded: []const f64) f64 {
+    var err: f64 = 0;
+    var sig: f64 = 0;
+    for (original, decoded) |x, y| {
+        const d = @as(f64, x) - y;
+        err += d * d;
+        sig += @as(f64, x) * @as(f64, x);
+    }
+    return 10.0 * @log10(sig / err);
+}
+
+test "kir_compute row transform and cid 5 encode parity" {
+    const allocator = std.testing.allocator;
+    const rows: usize = 16;
+    const cols: usize = 256;
+    const cid: u8 = 5;
+    const spec = try v6.codeSpec(cid);
+    const n_kt = cols / 16;
+    const n_words: usize = spec.n_words;
+
+    var data: [rows * cols]f32 = undefined;
+    for (&data, 0..) |*x, i| {
+        const v: i32 = @intCast((i * 37 + 11) % 101);
+        x.* = (@as(f32, @floatFromInt(v)) - 50.0) / 23.0;
+    }
+
+    var legacy_rows: [rows * cols]f32 = data;
+    var kir_rows: [rows * cols]f32 = data;
+    var legacy_scales: [rows]f32 = undefined;
+    var kir_scales: [rows]f32 = undefined;
+    const sigma_c = sigmaCFor(cid);
+    for (0..rows) |r| {
+        const old_row = legacy_rows[r * cols ..][0..cols];
+        const new_row = kir_rows[r * cols ..][0..cols];
+        legacyRot1dForTest(old_row, 0);
+        try rot1d(new_row, 0);
+        for (old_row, new_row) |old_v, new_v| {
+            try std.testing.expectApproxEqAbs(old_v, new_v, 1e-6);
+        }
+        legacy_scales[r] = legacyRowScaleForTest(old_row, sigma_c);
+        kir_scales[r] = kir_compute.deriveRowScale(new_row, @floatCast(sigma_c));
+        try std.testing.expectApproxEqAbs(legacy_scales[r], kir_scales[r], 1e-6);
+    }
+
+    const legacy_codes = try allocator.alloc(u32, n_kt * n_words);
+    defer allocator.free(legacy_codes);
+    var legacy_q: [n_kt * 256]i8 = undefined;
+    var target: [256]f32 = undefined;
+    for (0..n_kt) |kt| {
+        for (0..16) |rr| {
+            for (0..16) |cc| {
+                target[rr * 16 + cc] =
+                    legacy_rows[rr * cols + kt * 16 + cc] / legacy_scales[rr];
+            }
+        }
+        var q_tile: [256]i8 = undefined;
+        try encodeTile(
+            allocator,
+            cid,
+            &target,
+            &q_tile,
+            legacy_codes[kt * n_words ..][0..n_words],
+        );
+        @memcpy(legacy_q[kt * 256 ..][0..256], &q_tile);
+    }
+
+    var enc = try encodeMatrixBlkWith(allocator, cid, rows, cols, &data, 0, null);
+    defer enc.deinit(allocator);
+    try std.testing.expectEqual(@as(usize, n_kt * n_words), enc.codes.len);
+    for (enc.row_scale, legacy_scales) |new_s, old_s| {
+        try std.testing.expectApproxEqAbs(old_s, new_s, 1e-6);
+    }
+
+    const words_same = std.mem.eql(u32, legacy_codes, enc.codes);
+    var q_same = true;
+    for (0..n_kt) |kt| {
+        var old_decoded_q: [256]i8 = undefined;
+        var new_decoded_q: [256]i8 = undefined;
+        try v6.decodeTileV6(
+            cid,
+            legacy_codes[kt * n_words ..][0..n_words],
+            null,
+            null,
+            true,
+            &old_decoded_q,
+        );
+        try v6.decodeTileV6(
+            cid,
+            enc.codes[kt * n_words ..][0..n_words],
+            null,
+            null,
+            true,
+            &new_decoded_q,
+        );
+        if (!std.mem.eql(i8, &old_decoded_q, &new_decoded_q)) q_same = false;
+        if (!std.mem.eql(i8, &old_decoded_q, legacy_q[kt * 256 ..][0..256])) q_same = false;
+    }
+
+    if (!words_same or !q_same) {
+        var tile_off: [n_kt + 1]u32 = undefined;
+        for (0..n_kt) |kt| tile_off[kt] = @intCast(kt * n_words);
+        tile_off[n_kt] = @intCast(legacy_codes.len);
+        var tile_ids: [n_kt]u8 = undefined;
+        @memset(&tile_ids, cid);
+        const legacy_decoded = try v6.dequantizeLinearV6F64(
+            allocator,
+            legacy_codes,
+            &tile_off,
+            &tile_ids,
+            legacy_scales[0..],
+            @intCast(rows),
+            @intCast(cols),
+            .{},
+        );
+        defer allocator.free(legacy_decoded);
+        const kir_decoded = try v6.dequantizeLinearV6F64(
+            allocator,
+            enc.codes,
+            &tile_off,
+            &tile_ids,
+            enc.row_scale,
+            @intCast(rows),
+            @intCast(cols),
+            .{},
+        );
+        defer allocator.free(kir_decoded);
+        const legacy_sqnr = sqnrDbForTest(data[0..], legacy_decoded);
+        const kir_sqnr = sqnrDbForTest(data[0..], kir_decoded);
+        try std.testing.expectApproxEqRel(legacy_sqnr, kir_sqnr, 1e-6);
+    }
+}
+
+test "quantize-tensor --target-bpw 2.75 works without Metal or KFD" {
+    const allocator = std.testing.allocator;
+    var selected: ?v6.V6CodeSpec = null;
+    for (v6.CODES_V6) |spec| {
+        if (spec.bpw_x100 == 275 and std.mem.eql(u8, spec.name, "u24_tri_f1_k2p75_d4")) {
+            selected = spec;
+            break;
+        }
+    }
+    const spec = selected orelse return error.MissingBpw275Codec;
+    try std.testing.expectEqual(@as(u8, 5), spec.code_id);
+    try std.testing.expectEqual(@as(u16, 22), spec.n_words);
+
+    const rows: usize = 16;
+    const cols: usize = 128;
+    const n_kt = cols / 16;
+    var data: [rows * cols]f32 = undefined;
+    for (&data, 0..) |*x, i| {
+        x.* = @as(f32, @floatFromInt(@as(i32, @intCast((i * 13) % 29)) - 14)) / 5.0;
+    }
+
+    var enc = try encodeMatrixBlkWith(allocator, spec.code_id, rows, cols, &data, 0, null);
+    defer enc.deinit(allocator);
+    try qadRefineRowScales(allocator, spec.code_id, rows, cols, &data, &enc);
+    try std.testing.expectEqual(n_kt * @as(usize, spec.n_words), enc.codes.len);
+    try std.testing.expectEqual(@as(usize, 1), enc.tile_code_id.len);
+    try std.testing.expectEqual(spec.code_id, enc.tile_code_id[0]);
+
+    const tile_off = try allocator.alloc(u32, n_kt + 1);
+    defer allocator.free(tile_off);
+    for (0..n_kt) |kt| tile_off[kt] = @intCast(kt * spec.n_words);
+    tile_off[n_kt] = @intCast(enc.codes.len);
+    const tile_ids = try allocator.alloc(u8, n_kt);
+    defer allocator.free(tile_ids);
+    @memset(tile_ids, spec.code_id);
+    const decoded = try v6.dequantizeLinearV6F64(
+        allocator,
+        enc.codes,
+        tile_off,
+        tile_ids,
+        enc.row_scale,
+        @intCast(rows),
+        @intCast(cols),
+        .{},
+    );
+    defer allocator.free(decoded);
+    var err: f64 = 0;
+    var ref: f64 = 0;
+    for (data, decoded) |x, y| {
+        try std.testing.expect(std.math.isFinite(y));
+        const d = @as(f64, x) - y;
+        err += d * d;
+        ref += @as(f64, x) * @as(f64, x);
+    }
+    try std.testing.expect(ref > 0.0);
+    try std.testing.expect(err / ref < 0.25);
 }

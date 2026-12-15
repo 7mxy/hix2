@@ -13,6 +13,7 @@ const dequant = @import("dequant");
 const build_options = @import("build_options");
 const kfd_encoder = if (build_options.kfd_available) @import("kfd_encoder") else struct {
     pub const KfdBatchRuntime = struct {
+        codec_id: u8 = 2,
         fn init(_: std.mem.Allocator, _: std.Io, _: []const u8) !@This() {
             unreachable;
         }
@@ -23,6 +24,20 @@ const kfd_encoder = if (build_options.kfd_available) @import("kfd_encoder") else
             unreachable;
         }
     };
+
+    pub fn preprocessRowsCb(
+        _: ?*anyopaque,
+        _: []const f32,
+        _: usize,
+        _: usize,
+        _: f32,
+        _: u32,
+        _: []f32,
+        _: []f32,
+        _: ?[]f16,
+    ) anyerror!void {
+        unreachable;
+    }
 };
 const KfdBatchRuntime = kfd_encoder.KfdBatchRuntime;
 test { _ = hq; }
@@ -34,6 +49,20 @@ extern fn kir_metal_encode_batch_codec(
     cid: u32,
     q: [*]i8,
     words: [*]u32,
+    err: [*]u8,
+    err_cap: usize,
+) c_int;
+
+extern fn kir_metal_preprocess_rows(
+    msl_path: [*:0]const u8,
+    src: [*]const f32,
+    rows: u32,
+    cols: u32,
+    sigma_c: f32,
+    blk_k: u32,
+    targets: [*]f32,
+    row_scale: [*]f32,
+    blk_scale: [*]f16,
     err: [*]u8,
     err_cap: usize,
 ) c_int;
@@ -62,6 +91,7 @@ extern fn kir_metal_hessian_accum_with_path(
 
 const MetalBatchState = struct {
     msl_path: [:0]const u8,
+    preprocess_msl_path: ?[:0]const u8 = null,
 };
 
 const MetalCodecCfg = struct {
@@ -69,12 +99,45 @@ const MetalCodecCfg = struct {
     nw: u32,
 };
 
+const MetalCodecEntry = struct {
+    cid: u8,
+    cfg: MetalCodecCfg,
+};
+
+const metal_codec_table = [_]MetalCodecEntry{
+    .{ .cid = 2, .cfg = .{ .ks = 10, .nw = 20 } },
+    .{ .cid = 5, .cfg = .{ .ks = 7, .nw = 22 } },
+    .{ .cid = 8, .cfg = .{ .ks = 12, .nw = 24 } },
+    .{ .cid = 11, .cfg = .{ .ks = 6, .nw = 28 } },
+    .{ .cid = 12, .cfg = .{ .ks = 6, .nw = 28 } },
+    .{ .cid = 15, .cfg = .{ .ks = 7, .nw = 22 } },
+};
+
+fn metalCodecCfg(cid: u8) ?MetalCodecCfg {
+    for (metal_codec_table) |entry| {
+        if (entry.cid == cid) return entry.cfg;
+    }
+    return null;
+}
+
+fn metalTableSupports(cid: u8) bool {
+    return metalCodecCfg(cid) != null;
+}
+
+const kfd_kernel_cids = [_]u8{ 2, 5, 8, 11, 12, 15 };
+
+fn kfdKernelSupports(cid: u8) bool {
+    return std.mem.indexOfScalar(u8, &kfd_kernel_cids, cid) != null;
+}
+
 const MetalBatchRuntime = struct {
     state: MetalBatchState,
     path: [:0]u8,
+    preprocess_path: ?[:0]u8 = null,
 
     fn deinit(self: *MetalBatchRuntime, allocator: std.mem.Allocator) void {
         allocator.free(self.path);
+        if (self.preprocess_path) |p| allocator.free(p);
         self.* = undefined;
     }
 
@@ -82,6 +145,7 @@ const MetalBatchRuntime = struct {
         return .{
             .ctx = @ptrCast(&self.state),
             .encode_fn = metalEncodeBatch,
+            .preprocess_fn = if (self.preprocess_path != null) metalPreprocessRows else null,
         };
     }
 };
@@ -95,15 +159,7 @@ fn metalEncodeBatch(
 ) anyerror!void {
     if (comptime build_options.metal_available) {
         const state: *const MetalBatchState = @ptrCast(@alignCast(ctx orelse return error.MissingMetalContext));
-        const cfg: MetalCodecCfg = switch (cid) {
-            2 => .{ .ks = 10, .nw = 20 },
-            5 => .{ .ks = 7, .nw = 22 },
-            8 => .{ .ks = 12, .nw = 24 },
-            11 => .{ .ks = 6, .nw = 28 },
-            12 => .{ .ks = 6, .nw = 28 },
-            15 => .{ .ks = 7, .nw = 22 },
-            else => return error.UnsupportedMetalCodec,
-        };
+        const cfg: MetalCodecCfg = metalCodecCfg(cid) orelse return error.UnsupportedMetalCodec;
         if (targets.len == 0 or targets.len % 256 != 0) return error.InvalidMetalBatchShape;
         const n_tiles = targets.len / 256;
         if (n_tiles == 0 or n_tiles > std.math.maxInt(u32)) return error.InvalidMetalBatchShape;
@@ -129,6 +185,69 @@ fn metalEncodeBatch(
                 if (msg.len != 0) msg else "unknown Metal error",
             });
             return error.MetalBatchEncodeFailed;
+        }
+        return;
+    }
+    return error.MetalUnavailable;
+}
+
+fn metalPreprocessRows(
+    ctx: ?*anyopaque,
+    data: []const f32,
+    rows: usize,
+    cols: usize,
+    sigma_c: f32,
+    blk_k: u32,
+    targets: []f32,
+    row_scale: []f32,
+    blk_scale: ?[]f16,
+) anyerror!void {
+    if (comptime build_options.metal_available) {
+        const state: *const MetalBatchState = @ptrCast(@alignCast(ctx orelse return error.MissingMetalContext));
+        const pre_path = state.preprocess_msl_path orelse return error.MetalPreprocessUnavailable;
+        if (rows == 0 or cols == 0 or rows % 16 != 0 or cols % 128 != 0)
+            return error.InvalidMetalPreprocessShape;
+        if (rows > std.math.maxInt(u32) or cols > std.math.maxInt(u32))
+            return error.InvalidMetalPreprocessShape;
+        const n_elems = std.math.mul(usize, rows, cols) catch
+            return error.InvalidMetalPreprocessShape;
+        if (data.len != n_elems or targets.len != n_elems or row_scale.len != rows)
+            return error.InvalidMetalPreprocessShape;
+        var dummy_blk = [_]f16{0};
+        var blk_ptr: [*]f16 = dummy_blk[0..].ptr;
+        if (blk_k != 0) {
+            if (blk_k % 128 != 0 or cols % blk_k != 0)
+                return error.InvalidMetalPreprocessShape;
+            const bs = blk_scale orelse return error.InvalidMetalPreprocessShape;
+            const n_blk = cols / blk_k;
+            const n_blk_elems = std.math.mul(usize, rows, n_blk) catch
+                return error.InvalidMetalPreprocessShape;
+            if (bs.len != n_blk_elems) return error.InvalidMetalPreprocessShape;
+            blk_ptr = bs.ptr;
+        }
+
+        var err_buf: [1024]u8 = undefined;
+        err_buf[0] = 0;
+        const rc = kir_metal_preprocess_rows(
+            pre_path.ptr,
+            data.ptr,
+            @intCast(rows),
+            @intCast(cols),
+            sigma_c,
+            blk_k,
+            targets.ptr,
+            row_scale.ptr,
+            blk_ptr,
+            err_buf[0..].ptr,
+            err_buf.len,
+        );
+        if (rc != 0) {
+            const msg = std.mem.sliceTo(&err_buf, 0);
+            std.debug.print("metal preprocess error {d}: {s}\n", .{
+                rc,
+                if (msg.len != 0) msg else "unknown Metal error",
+            });
+            return error.MetalBatchPreprocessFailed;
         }
         return;
     }
@@ -214,6 +333,36 @@ fn resolveMetalMslPath(allocator: std.mem.Allocator, io: std.Io, cid: u8) ![:0]u
     return error.MetalMslPathNotFound;
 }
 
+fn resolveMetalPreprocessMslPath(allocator: std.mem.Allocator, io: std.Io) ![:0]u8 {
+    if (comptime build_options.metal_available) {
+        if (std.c.getenv("HI2_METAL_PREPROCESS_MSL")) |raw| {
+            const path = std.mem.span(raw);
+            if (path.len != 0) return allocator.dupeSentinel(u8, path, 0);
+        }
+        if (std.c.getenv("HI2_METAL_MSL")) |raw| {
+            const path = std.mem.span(raw);
+            if (path.len != 0 and
+                std.mem.indexOf(u8, std.fs.path.basename(path), "preprocess") != null)
+            {
+                return allocator.dupeSentinel(u8, path, 0);
+            }
+            if (path.len != 0) {
+                if (std.fs.path.dirname(path)) |dir| {
+                    const sibling = try std.fmt.allocPrint(
+                        allocator,
+                        "{s}/preprocess_rows.metal",
+                        .{dir},
+                    );
+                    defer allocator.free(sibling);
+                    if (try existingMetalPathZ(allocator, io, sibling)) |found| return found;
+                }
+            }
+        }
+        return resolveMetalShaderPath(allocator, io, "preprocess_rows.metal");
+    }
+    return error.MetalMslPathNotFound;
+}
+
 fn resolveHessianMslPath(allocator: std.mem.Allocator, io: std.Io) ![:0]u8 {
     if (comptime build_options.metal_available) {
         const env_names = [_][*:0]const u8{
@@ -247,19 +396,30 @@ fn maybeMetalBatch(
 ) !?MetalBatchRuntime {
     if (comptime !build_options.metal_available) return null;
     if (!metalRequested()) return null;
-    if (cid != 2 and cid != 5 and cid != 8 and cid != 11 and cid != 12 and cid != 15) return null;
+    if (!metalTableSupports(cid)) return null;
     const path = try resolveMetalMslPath(allocator, io, cid);
+    errdefer allocator.free(path);
+    const pre_path = resolveMetalPreprocessMslPath(allocator, io) catch |err| switch (err) {
+        error.MetalMslPathNotFound => null,
+        else => return err,
+    };
     return .{
-        .state = .{ .msl_path = path },
+        .state = .{
+            .msl_path = path,
+            .preprocess_msl_path = if (pre_path) |p| p else null,
+        },
         .path = path,
+        .preprocess_path = pre_path,
     };
 }
 
 fn maybeKfdBatch(
     allocator: std.mem.Allocator,
     io: std.Io,
+    cid: u8,
     hsaco_dir: ?[]const u8,
 ) !?KfdBatchRuntime {
+    if (!kfdKernelSupports(cid)) return null;
     if (comptime build_options.kfd_available) {
         const dir = hsaco_dir orelse return null;
         return try KfdBatchRuntime.init(allocator, io, dir);
@@ -269,6 +429,13 @@ fn maybeKfdBatch(
         return error.KfdHsacoRequiresLinuxBuild;
     }
     return null;
+}
+
+fn kfdBatchEncoder(runtime: *KfdBatchRuntime, cid: u8) q.BatchEncoder {
+    runtime.codec_id = cid;
+    var encoder = runtime.encoder();
+    encoder.preprocess_fn = kfd_encoder.preprocessRowsCb;
+    return encoder;
 }
 
 const BlkKSpec = struct {
@@ -859,9 +1026,9 @@ pub fn main(init: std.process.Init) !void {
         const hess_path = opts.hessian;
         var metal_batch = try maybeMetalBatch(alloc, init.io, cid);
         defer if (metal_batch) |*m| m.deinit(alloc);
-        var kfd_batch = try maybeKfdBatch(alloc, init.io, opts.kfd_hsaco);
+        var kfd_batch = try maybeKfdBatch(alloc, init.io, cid, opts.kfd_hsaco);
         defer if (kfd_batch) |*k| k.deinit();
-        const batch: ?q.BatchEncoder = if (metal_batch) |*m| m.encoder() else if (kfd_batch) |*k| k.encoder() else null;
+        const batch: ?q.BatchEncoder = if (metal_batch) |*m| m.encoder() else if (kfd_batch) |*k| kfdBatchEncoder(k, cid) else null;
         var sf = try sfp.SafetensorsFile.open(alloc, init.io, path);
         defer sf.deinit();
         const meta = sf.get(tensor_name) orelse return error.TensorNotFound;
@@ -956,9 +1123,9 @@ pub fn main(init: std.process.Init) !void {
         const hess_path = opts.hessian;
         var metal_batch = try maybeMetalBatch(alloc, init.io, cid);
         defer if (metal_batch) |*m| m.deinit(alloc);
-        var kfd_batch = try maybeKfdBatch(alloc, init.io, opts.kfd_hsaco);
+        var kfd_batch = try maybeKfdBatch(alloc, init.io, cid, opts.kfd_hsaco);
         defer if (kfd_batch) |*k| k.deinit();
-        const batch: ?q.BatchEncoder = if (metal_batch) |*m| m.encoder() else if (kfd_batch) |*k| k.encoder() else null;
+        const batch: ?q.BatchEncoder = if (metal_batch) |*m| m.encoder() else if (kfd_batch) |*k| kfdBatchEncoder(k, cid) else null;
         if (hess_path != null and blk_k != 0) {
             std.debug.print("production policy error: --hessian/positional HESS GPTQ requires blk_k=0 (got {d}); use --target-bpw <=2.5 or --blk-k 0\n", .{blk_k});
             return error.ProductionHessianOptionConflictsWithBlkKOption;
@@ -1200,6 +1367,26 @@ pub fn main(init: std.process.Init) !void {
         "usage: hi2-zig <selftest|bench|inspect|verify-model|dequant-model|hessian-accumulate|quantize-tensor|quantize-model|encode-row> ...\n",
         .{},
     );
+}
+
+test "batch backend capability lookup rejects unimplemented codecs" {
+    for ([_]u8{ 2, 5, 8, 11, 12, 15 }) |cid| {
+        try std.testing.expect(kfdKernelSupports(cid));
+        try std.testing.expect(metalTableSupports(cid));
+    }
+    for ([_]u8{ 0, 1, 3, 4, 6, 7, 14, 16, 17, 18 }) |cid| {
+        try std.testing.expect(!kfdKernelSupports(cid));
+        try std.testing.expect(!metalTableSupports(cid));
+    }
+    // Scalar-only codecs must not select a KFD batch runtime even when a
+    // HSACO directory was requested.
+    for ([_]u8{ 0, 16 }) |cid| {
+        if (try maybeKfdBatch(std.testing.allocator, std.testing.io, cid, "/nonexistent")) |runtime| {
+            var owned = runtime;
+            owned.deinit();
+            return error.ScalarCodecSelectedKfdBatch;
+        }
+    }
 }
 
 test "parseQuantCli accepts hessian-accumulate option" {

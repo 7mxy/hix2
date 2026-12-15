@@ -105,7 +105,7 @@ fn freeNames(allocator: Allocator, names: [][]u8) void {
 
 test "tensor larger than shard budget fails without splitting" {
     const allocator = std.testing.allocator;
-    var tmp = std.testing.tmpDir(.{});
+    var tmp = std.testing.tmpDir(.{ .iterate = true });
     defer tmp.cleanup();
 
     var path_buf: [std.fs.max_path_bytes]u8 = undefined;
@@ -215,9 +215,9 @@ test "output names and shard order are deterministic" {
         .{ .name = "layer.2.weight", .dtype = "F32", .shape = &.{1}, .data = &data_2 },
     };
 
-    var tmp_a = std.testing.tmpDir(.{});
+    var tmp_a = std.testing.tmpDir(.{ .iterate = true });
     defer tmp_a.cleanup();
-    var tmp_b = std.testing.tmpDir(.{});
+    var tmp_b = std.testing.tmpDir(.{ .iterate = true });
     defer tmp_b.cleanup();
 
     var path_buf_a: [std.fs.max_path_bytes]u8 = undefined;

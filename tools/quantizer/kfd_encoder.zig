@@ -13,7 +13,9 @@
 //! Viterbi kernel; re-running FWHT-128 over the 16x16 tiles would double-rotate
 //! and mix rows, changing the HI2 format semantics. Both `fwht128.hsaco` and
 //! `viterbi_u24_k2p5.hsaco` are still loaded by `Backend.loadKernelsFromDir` so
-//! the backend verifies the complete quantizer kernel pair.
+//! the backend verifies the complete quantizer kernel pair. The runtime also
+//! loads `preprocess_rows.hsaco` and exposes `preprocessRows` to run that
+//! raw-row transform on the GPU; product wiring lives in `hi2_v62`.
 //!
 //! `kir_plan` supplies each codec's `(ks, nw, fine-bit)` geometry, dispatch
 //! chunking (`tiles_per_dispatch`), and launch bounds; this file maps cid to the
@@ -45,6 +47,26 @@ const GENERIC_HSACO_FILE: []const u8 = "viterbi_u24_generic.hsaco";
 const IH4S_D3_KERNEL_NAME: [:0]const u8 = "kir_hip_viterbi_u24_ih4s_k3p5_d3";
 const IH4S_KERNEL_NAME: [:0]const u8 = "kir_hip_viterbi_u24_ih4s_k3p5";
 const P3SUM_KERNEL_NAME: [:0]const u8 = "kir_hip_viterbi_u24_p3sum_k2p75";
+const PREPROCESS_HSACO_FILE: []const u8 = "preprocess_rows.hsaco";
+const PREPROCESS_KERNEL_NAME: [:0]const u8 = "kir_hip_preprocess_rows";
+/// Match kernels/hip/quant/preprocess_rows.hip and the gfx1030 KIR plan:
+/// 256 threads = 8 waves; each wave handles one row.
+const PREPROCESS_TILE_ELEMS: u32 = 128;
+const PREPROCESS_THREADS: u32 = 256;
+const PREPROCESS_ROWS_PER_BLOCK: u32 = 8;
+const PREPROCESS_MIN_WAVES_PER_SIMD: u32 = 8;
+const PREPROCESS_LDS_BYTES: u32 = 0;
+
+const PreprocessRowsArgs = extern struct {
+    src_va: u64 = 0,
+    targets_va: u64 = 0,
+    row_scale_va: u64 = 0,
+    blk_scale_va: u64 = 0,
+    rows: u32 = 0,
+    cols: u32 = 0,
+    blk_k: u32 = 0,
+    sigma_c: f32 = 0,
+};
 
 const ViterbiKernelArgs = extern struct {
     src_va: u64 = 0,
@@ -60,15 +82,50 @@ comptime {
     if (@offsetOf(ViterbiKernelArgs, "qout_va") != 8) @compileError("ViterbiKernelArgs.qout_va offset");
     if (@offsetOf(ViterbiKernelArgs, "words_va") != 16) @compileError("ViterbiKernelArgs.words_va offset");
     if (@offsetOf(ViterbiKernelArgs, "num_tiles") != 24) @compileError("ViterbiKernelArgs.num_tiles offset");
+
+    if (@sizeOf(PreprocessRowsArgs) != 48) @compileError("PreprocessRowsArgs must be 48 bytes");
+    if (@offsetOf(PreprocessRowsArgs, "src_va") != 0) @compileError("PreprocessRowsArgs.src_va offset");
+    if (@offsetOf(PreprocessRowsArgs, "targets_va") != 8) @compileError("PreprocessRowsArgs.targets_va offset");
+    if (@offsetOf(PreprocessRowsArgs, "row_scale_va") != 16) @compileError("PreprocessRowsArgs.row_scale_va offset");
+    if (@offsetOf(PreprocessRowsArgs, "blk_scale_va") != 24) @compileError("PreprocessRowsArgs.blk_scale_va offset");
+    if (@offsetOf(PreprocessRowsArgs, "rows") != 32) @compileError("PreprocessRowsArgs.rows offset");
+    if (@offsetOf(PreprocessRowsArgs, "cols") != 36) @compileError("PreprocessRowsArgs.cols offset");
+    if (@offsetOf(PreprocessRowsArgs, "blk_k") != 40) @compileError("PreprocessRowsArgs.blk_k offset");
+    if (@offsetOf(PreprocessRowsArgs, "sigma_c") != 44) @compileError("PreprocessRowsArgs.sigma_c offset");
+
+    if (TARGET_ARCH_SPEC.wave_size != 32) @compileError("preprocess_rows requires wave32");
+    if (PREPROCESS_THREADS % TARGET_ARCH_SPEC.wave_size != 0)
+        @compileError("preprocess_rows block must be whole waves");
+    if (PREPROCESS_THREADS / TARGET_ARCH_SPEC.wave_size != PREPROCESS_ROWS_PER_BLOCK)
+        @compileError("preprocess_rows wave/row mapping mismatch");
+    if (PREPROCESS_LDS_BYTES > TARGET_ARCH_SPEC.lds_per_cu_bytes)
+        @compileError("preprocess_rows LDS exceeds target budget");
+    const preprocess_probe = kir_plan.planEncode(
+        TARGET_ARCH_SPEC,
+        KFD_CODEC_ID,
+        kir_plan.TILE_H,
+        kir_plan.TILE_W * 8,
+    ) catch @compileError("preprocess_rows planner probe failed");
+    if (preprocess_probe.launch_bounds.threads_per_block != PREPROCESS_THREADS)
+        @compileError("preprocess_rows threads drift from KIR planner");
+    if (preprocess_probe.launch_bounds.min_waves_per_simd != PREPROCESS_MIN_WAVES_PER_SIMD)
+        @compileError("preprocess_rows occupancy drift from KIR planner");
 }
 
 fn checkKernelDescriptor(kernel: kfd_backend.KernelDesc) !kfd_backend.KernelDesc {
     if (kernel.wavefront_size != TARGET_ARCH_SPEC.wave_size) return error.UnsupportedWavefront;
     if (kernel.private_segment_size != 0) return error.ScratchNotZero;
+    if (kernel.group_segment_size > TARGET_ARCH_SPEC.lds_per_cu_bytes) return error.LdsBudgetExceeded;
     return kernel;
 }
 
-fn loadViterbiKernel(
+fn checkPreprocessKernelDescriptor(kernel: kfd_backend.KernelDesc) !kfd_backend.KernelDesc {
+    const checked = try checkKernelDescriptor(kernel);
+    if (checked.group_segment_size > PREPROCESS_LDS_BYTES) return error.LdsBudgetExceeded;
+    return checked;
+}
+
+fn loadCheckedKernel(
     backend: *kfd_backend.Backend,
     allocator: std.mem.Allocator,
     io: std.Io,
@@ -93,6 +150,11 @@ pub const KfdBatchRuntime = struct {
     src_buf: ?kfd_backend.GpuBuf = null,
     q_buf: ?kfd_backend.GpuBuf = null,
     words_buf: ?kfd_backend.GpuBuf = null,
+    preprocess_target_buf: ?kfd_backend.GpuBuf = null,
+    preprocess_scale_buf: ?kfd_backend.GpuBuf = null,
+    preprocess_blk_buf: ?kfd_backend.GpuBuf = null,
+    /// Codec whose `kir_plan` geometry drives `preprocessRows` chunking/bounds.
+    codec_id: u8 = KFD_CODEC_ID,
     live_num_cus: u32,
     k2p5_kernel: kfd_backend.KernelDesc,
     k3_kernel: kfd_backend.KernelDesc,
@@ -100,6 +162,7 @@ pub const KfdBatchRuntime = struct {
     ih4s_d3_kernel: kfd_backend.KernelDesc,
     ih4s_kernel: kfd_backend.KernelDesc,
     p3sum_kernel: kfd_backend.KernelDesc,
+    preprocess_kernel: kfd_backend.KernelDesc,
 
     /// Initializes the KFD device/queue and loads the quantizer HSACOs from
     /// `hsaco_dir` (`<dir>/<gfx>/<file>` or `<dir>/<file>`).
@@ -114,7 +177,7 @@ pub const KfdBatchRuntime = struct {
         errdefer backend.deinit();
         try backend.loadKernelsFromDir(allocator, io, hsaco_dir);
         const k2p5_kernel = backend.viterbi_kernel orelse return error.KernelNotLoaded;
-        const k3_kernel = try loadViterbiKernel(
+        const k3_kernel = try loadCheckedKernel(
             &backend,
             allocator,
             io,
@@ -122,7 +185,7 @@ pub const KfdBatchRuntime = struct {
             K3_HSACO_FILE,
             K3_KERNEL_NAME,
         );
-        const f1_kernel = try loadViterbiKernel(
+        const f1_kernel = try loadCheckedKernel(
             &backend,
             allocator,
             io,
@@ -130,6 +193,14 @@ pub const KfdBatchRuntime = struct {
             F1_HSACO_FILE,
             F1_KERNEL_NAME,
         );
+        const preprocess_kernel = try checkPreprocessKernelDescriptor(try loadCheckedKernel(
+            &backend,
+            allocator,
+            io,
+            hsaco_dir,
+            PREPROCESS_HSACO_FILE,
+            PREPROCESS_KERNEL_NAME,
+        ));
         const generic_module = try backend.device.loadHsacoFile(
             allocator,
             io,
@@ -158,6 +229,7 @@ pub const KfdBatchRuntime = struct {
             .ih4s_d3_kernel = ih4s_d3_kernel,
             .ih4s_kernel = ih4s_kernel,
             .p3sum_kernel = p3sum_kernel,
+            .preprocess_kernel = preprocess_kernel,
         };
     }
 
@@ -165,9 +237,15 @@ pub const KfdBatchRuntime = struct {
         if (self.src_buf) |buf| self.backend.freeMem(buf);
         if (self.q_buf) |buf| self.backend.freeMem(buf);
         if (self.words_buf) |buf| self.backend.freeMem(buf);
+        if (self.preprocess_target_buf) |buf| self.backend.freeMem(buf);
+        if (self.preprocess_scale_buf) |buf| self.backend.freeMem(buf);
+        if (self.preprocess_blk_buf) |buf| self.backend.freeMem(buf);
         self.src_buf = null;
         self.q_buf = null;
         self.words_buf = null;
+        self.preprocess_target_buf = null;
+        self.preprocess_scale_buf = null;
+        self.preprocess_blk_buf = null;
         self.backend.deinit();
         self.* = undefined;
     }
@@ -258,6 +336,177 @@ pub const KfdBatchRuntime = struct {
         );
     }
 
+    fn dispatchPreprocess(
+        self: *KfdBatchRuntime,
+        kernel: kfd_backend.KernelDesc,
+        threads_per_block: u32,
+        src_va: u64,
+        targets_va: u64,
+        row_scale_va: u64,
+        blk_scale_va: u64,
+        rows: u32,
+        cols: u32,
+        blk_k: u32,
+        sigma_c: f32,
+    ) !void {
+        if (rows == 0) return;
+        if (threads_per_block != PREPROCESS_THREADS) return error.LaunchBoundsMismatch;
+        const blocks = (rows - 1) / PREPROCESS_ROWS_PER_BLOCK + 1;
+        const args = PreprocessRowsArgs{
+            .src_va = src_va,
+            .targets_va = targets_va,
+            .row_scale_va = row_scale_va,
+            .blk_scale_va = blk_scale_va,
+            .rows = rows,
+            .cols = cols,
+            .blk_k = blk_k,
+            .sigma_c = sigma_c,
+        };
+        try self.backend.device.submitKernel(
+            self.backend.queue,
+            kernel,
+            .{ blocks, 1, 1 },
+            .{ threads_per_block, 1, 1 },
+            0,
+            std.mem.asBytes(&args),
+            &self.backend.signal,
+        );
+        try self.backend.device.waitSignal(
+            self.backend.queue,
+            &self.backend.signal,
+            kfd_backend.DEFAULT_TIMEOUT_NS,
+        );
+    }
+
+    /// GPU raw-row preprocessing for the HI2 v6.2 encoder transform.
+    ///
+    /// Matches `hi2_v62.PreprocessFn`: `data` is raw row-major `[rows, cols]`
+    /// f32 (`rows % 16 == 0`, `cols % 128 == 0`); `targets` receives normalized
+    /// f32 `[n_tiles, 256]` in the 16x16 tile layout consumed by `encodeBatch`;
+    /// `row_scale` receives `rms / sigma_c` per row (`1.0` for zero rows); and
+    /// when `blk_k != 0`, `blk_scale` receives the f16 relative block scales
+    /// (`[rows, cols / blk_k]`). Each row is column-signed with `HIX2_SEED_COL`,
+    /// transformed by normalized FWHT-128 per 128-wide block, then divided by
+    /// its (block) scale, the exact transform `hi2_v62.encodeMatrixBlkWith`
+    /// performs on the CPU.
+    ///
+    /// Chunking and launch bounds come from the same `kir_plan.planEncodeLive`
+    /// plan as `encodeBatch` (using `self.codec_id`, default `KFD_CODEC_ID`):
+    /// dispatches cover whole 16-row strips sized to fit
+    /// `plan.tiles_per_dispatch` 16x16 tiles, and the kernel must match the
+    /// plan's wave size, VGPR, LDS, and launch bounds.
+    pub fn preprocessRows(
+        self: *KfdBatchRuntime,
+        data: []const f32,
+        rows: usize,
+        cols: usize,
+        sigma_c: f32,
+        blk_k: u32,
+        targets: []f32,
+        row_scale: []f32,
+        blk_scale: ?[]f16,
+    ) !void {
+        if (rows == 0 or cols == 0 or rows % kir_plan.TILE_H != 0 or
+            cols % PREPROCESS_TILE_ELEMS != 0 or
+            rows > std.math.maxInt(u32) or cols > std.math.maxInt(u32))
+        {
+            return error.InvalidKfdBatchShape;
+        }
+        const rows_u32: u32 = @intCast(rows);
+        const cols_u32: u32 = @intCast(cols);
+        const elems = std.math.mul(usize, rows, cols) catch return error.InvalidKfdBatchShape;
+        if (data.len != elems or targets.len != elems or row_scale.len != rows) {
+            return error.InvalidKfdBatchShape;
+        }
+        var n_blk: u32 = 0;
+        if (blk_k != 0) {
+            if (blk_k % PREPROCESS_TILE_ELEMS != 0 or cols_u32 % blk_k != 0) {
+                return error.InvalidKfdBatchShape;
+            }
+            n_blk = cols_u32 / blk_k;
+            const bs = blk_scale orelse return error.InvalidKfdBatchShape;
+            const n_blk_elems = std.math.mul(usize, rows, @as(usize, n_blk)) catch
+                return error.InvalidKfdBatchShape;
+            if (bs.len != n_blk_elems) return error.InvalidKfdBatchShape;
+        } else if (blk_scale != null) {
+            return error.InvalidKfdBatchShape;
+        }
+
+        const plan = kir_plan.planEncodeLive(
+            TARGET_ARCH_SPEC,
+            self.live_num_cus,
+            self.codec_id,
+            rows_u32,
+            cols_u32,
+        ) catch |err| switch (err) {
+            error.UnsupportedCodec => return error.UnsupportedKfdCodec,
+            error.InvalidShape => return error.InvalidKfdBatchShape,
+            else => return err,
+        };
+        if (plan.tiles_per_dispatch == 0) return error.PlanDispatchMismatch;
+
+        const kernel = self.preprocess_kernel;
+        if (kernel.wavefront_size != plan.launch_bounds.wave_size) return error.UnsupportedWavefront;
+        if (kernel.vgpr_count > plan.launch_bounds.max_vgprs) return error.VgprBudgetExceeded;
+        if (kernel.group_segment_size > plan.launch_bounds.lds_bytes) return error.LdsBudgetExceeded;
+        if (plan.launch_bounds.threads_per_block != PREPROCESS_THREADS) return error.LaunchBoundsMismatch;
+        if (plan.launch_bounds.min_waves_per_simd != PREPROCESS_MIN_WAVES_PER_SIMD) {
+            return error.LaunchBoundsMismatch;
+        }
+
+        const bytes = elems * @sizeOf(f32);
+        const scale_bytes = @as(usize, rows) * @sizeOf(f32);
+        const blk_bytes: usize = if (blk_k != 0) @as(usize, rows) * @as(usize, n_blk) * @sizeOf(f16) else 0;
+        const src_buf = try self.ensureBuffer(&self.src_buf, bytes);
+        const target_buf = try self.ensureBuffer(&self.preprocess_target_buf, bytes);
+        const scale_buf = try self.ensureBuffer(&self.preprocess_scale_buf, scale_bytes);
+        const blk_buf: ?kfd_backend.GpuBuf = if (blk_k != 0)
+            try self.ensureBuffer(&self.preprocess_blk_buf, blk_bytes)
+        else
+            null;
+        try self.backend.copyH2D(src_buf, 0, std.mem.sliceAsBytes(data));
+
+        // Same planned 16x16-tile budget as Viterbi, in whole 16-row strips so
+        // per-row RMS and tile-major strip offsets stay contiguous per dispatch.
+        const tiles_per_strip: u64 = @as(u64, cols_u32) / @as(u64, kir_plan.TILE_W);
+        const strips_per_dispatch = @max(
+            @as(u64, 1),
+            @as(u64, plan.tiles_per_dispatch) / tiles_per_strip,
+        );
+        const rows_per_dispatch: u32 = @intCast(@min(
+            @as(u64, rows_u32),
+            strips_per_dispatch * @as(u64, kir_plan.TILE_H),
+        ));
+
+        const row_bytes: u64 = @as(u64, cols_u32) * @sizeOf(f32);
+        const blk_row_bytes: u64 = if (blk_k != 0) @as(u64, n_blk) * @sizeOf(f16) else 0;
+        var row_base: u32 = 0;
+        while (row_base < rows_u32) {
+            const remaining = rows_u32 - row_base;
+            const chunk_rows = @min(rows_per_dispatch, remaining);
+            const row_offset: u64 = @as(u64, row_base) * row_bytes;
+            const blk_va: u64 = if (blk_buf) |buf| buf.va + @as(u64, row_base) * blk_row_bytes else 0;
+            try self.dispatchPreprocess(
+                kernel,
+                plan.launch_bounds.threads_per_block,
+                src_buf.va + row_offset,
+                target_buf.va + row_offset,
+                scale_buf.va + @as(u64, row_base) * @sizeOf(f32),
+                blk_va,
+                chunk_rows,
+                cols_u32,
+                blk_k,
+                sigma_c,
+            );
+            row_base += chunk_rows;
+        }
+        try self.backend.copyD2H(target_buf, 0, std.mem.sliceAsBytes(targets));
+        try self.backend.copyD2H(scale_buf, 0, std.mem.sliceAsBytes(row_scale));
+        if (blk_buf) |buf| {
+            try self.backend.copyD2H(buf, 0, std.mem.sliceAsBytes(blk_scale.?));
+        }
+    }
+
     /// `BatchEncoder.encode_fn`: encodes `targets` (`[n_tiles, 256]` f32,
     /// already FWHT-rotated and row-scaled by `hi2_v62`) into `q_tiles`
     /// (`[n_tiles, 256]` i8) and `words` (`[n_tiles, nw]` u32).
@@ -320,3 +569,26 @@ pub const KfdBatchRuntime = struct {
         try self.backend.copyD2H(words_buf, 0, std.mem.sliceAsBytes(words));
     }
 };
+
+/// `hi2_v62.PreprocessFn`-compatible callback over a `KfdBatchRuntime` ctx.
+/// Set `runtime.codec_id` to the active quantizer codec for exact per-codec
+/// `kir_plan` chunking/bounds; it defaults to `KFD_CODEC_ID`.
+pub fn preprocessRowsCb(
+    ctx: ?*anyopaque,
+    data: []const f32,
+    rows: usize,
+    cols: usize,
+    sigma_c: f32,
+    blk_k: u32,
+    targets: []f32,
+    row_scale: []f32,
+    blk_scale: ?[]f16,
+) anyerror!void {
+    const self: *KfdBatchRuntime = @ptrCast(@alignCast(ctx orelse return error.MissingKfdContext));
+    return self.preprocessRows(data, rows, cols, sigma_c, blk_k, targets, row_scale, blk_scale);
+}
+
+comptime {
+    const preprocess_cb: hi2_v62.PreprocessFn = preprocessRowsCb;
+    _ = preprocess_cb;
+}

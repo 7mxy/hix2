@@ -255,3 +255,61 @@ helper (`hix2` KFD itself uses `--gpus`/`HIX2_GPUS`).
 2. Run `tools/quality/prepare_runtime.sh <dequant-dir>` from
    `/home/chenco_adm/hix2-quality` for each checkpoint and inspect
    `tools/quality/report.json`.
+
+## Large held-out corpus (`heldout_corpus_50k.txt`)
+
+[`tools/quality/heldout_corpus_50k.txt`](heldout_corpus_50k.txt) is a larger
+deterministic, checked-in held-out corpus built by
+[`tools/quality/build_corpus.sh`](build_corpus.sh). Regenerate it with:
+
+```bash
+bash tools/quality/build_corpus.sh
+sh tools/quality/build_corpus.sh   # POSIX form; byte-identical output
+```
+
+The builder is deterministic: no random seed, `LC_ALL=C` path sorting, and a
+stable first-occurrence deduplication pass produce the same bytes and sha256 on
+every run.
+
+### Source set and exclusions
+
+- **Included:** repository documentation and C sources/headers with suffixes
+  `.md`, `.h`, `.hpp`, `.c`, and `.cpp` across the repository (`README.md`,
+  `AGENTS.md`, `CONTRIBUTING.md`, `docs/`, `abi/`, `kernels/`, `ebpf/`,
+  `specs/`, `tools/` documentation, etc.).
+- **Path ordering:** files are sorted lexicographically by repository-relative
+  path (`LC_ALL=C`).
+- **Exclusion rule:** exclude VCS/cache/build artifacts (`.git`,
+  `.zig-cache`, `zig-out`, `tools/quantizer/.zig-cache`,
+  `tools/quantizer/zig-out`, `__pycache__`) and the entire `tools/quality/`
+  directory so quality reports, the legacy corpus, and this generated corpus
+  never feed into themselves. No quantizer calibration data, model snapshots,
+  or generated binary artifacts are used.
+- **Per-file cap:** at most `16 KiB` (`16,384` bytes) is taken from each file
+  at a line boundary, keeping broad coverage across the repository and a
+  `500–700 KiB` total. Each file is wrapped in explicit
+  `===== BEGIN <path> =====` / `===== END <path> =====` separators.
+- **Deduplication:** exact duplicate blank-line-separated text blocks are
+  removed globally, keeping the first occurrence in sorted path order.
+
+This corpus is source text only (no model training samples) and contains no
+random sampling.
+
+### Tokenizer and token count
+
+Tokenize with the LFM3-1.7B tokenizer
+`LiquidAI/LFM3-1.7B/tokenizer.json` (vocab 128,000; sha256
+`7e226e34bface23ccf6e495d157bf77186c1c30a7659880e1a8994db528c3701`), located at:
+
+- par1-cs25: `/home/chenco_adm/.cache/huggingface/hub/models--LiquidAI--LFM3-1.7B/snapshots/f382538cba9c99c6706a608e91c567c7b530b751/tokenizer.json`
+- M5 box: `/Users/kletorch/Models/LFM3-1.7B-HI2-2.75/tokenizer.json`
+- local M4: `/Users/kletorch/Projects/zml-work/models/LFM3-1.7B/tokenizer.json`
+
+The corpus is ~`540 KiB` of deduplicated text, so after tokenization it is
+expected to exceed `50,000` tokens (roughly `130k–180k` tokens at typical
+`3–4 bytes/token` for this source mix; exact count depends on BPE merges and
+the BOS token added by `BpeTokenizer.encode(..., true)`). The quality gate must
+report the actual token count as `n_tokens` in `report.json`; the acceptance
+requirement is `n_tokens >= 50000`. Do not treat the estimate as a substitute
+for the gate's reported value, and point `HIX2_QUALITY_CORPUS` or `--text` at
+`tools/quality/heldout_corpus_50k.txt` when running the large-corpus gate.

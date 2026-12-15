@@ -1449,32 +1449,14 @@ __device__ __forceinline__ void mtp_phase_q4_lm_part(
             const uint32_t sc_lane = (lane < n_groups) ? static_cast<uint32_t>(sc_r[lane]) : 0u;
             float row_acc = 0.0f;
             #pragma nounroll
-            for (uint32_t p_base = 0u; p_base < n_pairs; p_base += 64u) {
+            for (uint32_t p_base = 0u; p_base < n_pairs; p_base += 32u) {
                 const uint32_t p0 = p_base + lane;
-                const uint32_t p1 = p_base + 32u + lane;
-                if (p1 < n_pairs) {
-                    const mtp_u32x4 wv0 = __builtin_nontemporal_load(w4_r + p0);
-                    const mtp_u32x4 wv1 = __builtin_nontemporal_load(w4_r + p1);
-                    {
-                        const uint32_t idx0 = 2u * p0;
-                        const float gs = hix2_h_bits2f(static_cast<uint16_t>(__shfl(static_cast<int>(sc_lane), static_cast<int>(idx0 >> 3))));
-                        const uint4 xv0 = *reinterpret_cast<const uint4*>(&s_u.lm.s_x_u32[idx0 * 4u]);
-                        accum_group(wv0[0], wv0[1], xv0, gs, row_acc);
-                        const uint4 xv1 = *reinterpret_cast<const uint4*>(&s_u.lm.s_x_u32[(idx0 + 1u) * 4u]);
-                        accum_group(wv0[2], wv0[3], xv1, gs, row_acc);
-                    }
-                    {
-                        const uint32_t idx1 = 2u * p1;
-                        const float gs = hix2_h_bits2f(static_cast<uint16_t>(__shfl(static_cast<int>(sc_lane), static_cast<int>(idx1 >> 3))));
-                        const uint4 xv0 = *reinterpret_cast<const uint4*>(&s_u.lm.s_x_u32[idx1 * 4u]);
-                        accum_group(wv1[0], wv1[1], xv0, gs, row_acc);
-                        const uint4 xv1 = *reinterpret_cast<const uint4*>(&s_u.lm.s_x_u32[(idx1 + 1u) * 4u]);
-                        accum_group(wv1[2], wv1[3], xv1, gs, row_acc);
-                    }
-                } else if (p0 < n_pairs) {
+                // Wave-uniform __shfl BEFORE p0 < n_pairs so tail lanes (16..19 when n_pairs=80) stay active.
+                const uint16_t gs_b = static_cast<uint16_t>(__shfl(static_cast<int>(sc_lane), static_cast<int>(p0 >> 2), 32));
+                if (p0 < n_pairs) {
                     const mtp_u32x4 wv0 = __builtin_nontemporal_load(w4_r + p0);
                     const uint32_t idx0 = 2u * p0;
-                    const float gs = hix2_h_bits2f(static_cast<uint16_t>(__shfl(static_cast<int>(sc_lane), static_cast<int>(idx0 >> 3))));
+                    const float gs = hix2_h_bits2f(gs_b);
                     const uint4 xv0 = *reinterpret_cast<const uint4*>(&s_u.lm.s_x_u32[idx0 * 4u]);
                     accum_group(wv0[0], wv0[1], xv0, gs, row_acc);
                     const uint4 xv1 = *reinterpret_cast<const uint4*>(&s_u.lm.s_x_u32[(idx0 + 1u) * 4u]);

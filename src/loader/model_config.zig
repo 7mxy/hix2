@@ -41,6 +41,7 @@ pub const ModelArch = enum {
     inkling2_loop,
     qwen4_moe,
     lfm3_omni,
+    lfm3,
 };
 
 pub const QuantFormat = enum {
@@ -316,7 +317,7 @@ pub const ModelConfig = struct {
                     return error.UnsupportedModelDimensions;
                 }
             },
-            .lfm3_omni => {
+            .lfm3_omni, .lfm3 => {
                 if (self.hidden_size != 2048 or
                     self.num_hidden_layers != 24 or
                     self.num_attention_heads != 16 or
@@ -480,8 +481,8 @@ fn copyShortHi2Str(dst: *[32]u8, len_out: *u8, val: std.json.Value) ![]const u8 
 pub fn defaultsForArch(arch: ModelArch) ModelConfig {
     return switch (arch) {
         .inkling2_loop => .{},
-        .lfm3_omni => .{
-            .arch = .lfm3_omni,
+        .lfm3_omni, .lfm3 => .{
+            .arch = arch,
             .chat_template = .lfm3,
             .final_logit_softcapping = 0.0,
             .mlp_gate_softcap = 0.0,
@@ -524,6 +525,8 @@ pub fn parseConfigJson(allocator: std.mem.Allocator, json_bytes: []const u8) !Mo
                 detected_arch = .qwen4_moe;
             } else if (std.mem.eql(u8, mt.string, "lfm3_omni")) {
                 detected_arch = .lfm3_omni;
+            } else if (std.mem.eql(u8, mt.string, "lfm3")) {
+                detected_arch = .lfm3;
             }
         }
     }
@@ -540,6 +543,9 @@ pub fn parseConfigJson(allocator: std.mem.Allocator, json_bytes: []const u8) !Mo
                         break;
                     } else if (std.mem.eql(u8, a.string, "Lfm3OmniForConditionalGeneration")) {
                         detected_arch = .lfm3_omni;
+                        break;
+                    } else if (std.mem.eql(u8, a.string, "Lfm3ForCausalLM")) {
+                        detected_arch = .lfm3;
                         break;
                     }
                 }
@@ -655,7 +661,7 @@ pub fn parseConfigJson(allocator: std.mem.Allocator, json_bytes: []const u8) !Mo
     } else obj;
 
     // LFM3 keeps its special-token ids inside text_config, not at the top level.
-    if (arch == .lfm3_omni) {
+    if (arch == .lfm3_omni or arch == .lfm3) {
         if (text_obj.get("eos_token_id")) |ev| mc.addEosTokenIdsFromJson(ev);
         if (text_obj.get("pad_token_id")) |pv| mc.pad_token_id = extractFirstTokenId(pv);
         if (text_obj.get("bos_token_id")) |bv| mc.bos_token_id = extractFirstTokenId(bv);
@@ -1252,6 +1258,61 @@ test "parseConfigJson detects LFM3-Omni and reads the backbone from text_config"
     try std.testing.expectEqual(@as(?u32, 125030), mc.image_token_id);
     // only layer 2 is "full_attention"; sliding_attention and conv are not
     try std.testing.expectEqual(@as(u64, 1 << 2), mc.full_attn_layer_mask);
+}
+
+test "parseConfigJson detects text-only LFM3 (Lfm3ForCausalLM)" {
+    const json =
+        \\{
+        \\  "architectures": ["Lfm3ForCausalLM"],
+        \\  "model_type": "lfm3",
+        \\  "hidden_size": 2048, "intermediate_size": 7680, "head_dim": 128,
+        \\  "num_attention_heads": 16, "num_key_value_heads": 4, "num_hidden_layers": 24,
+        \\  "vocab_size": 128000, "max_position_embeddings": 128000,
+        \\  "bos_token_id": 124894, "eos_token_id": 124900, "pad_token_id": 124893,
+        \\  "layer_types": [
+        \\    "conv","conv","full_attention","conv","sliding_attention","conv",
+        \\    "full_attention","conv","sliding_attention","conv","full_attention","conv",
+        \\    "sliding_attention","conv","full_attention","conv","sliding_attention","conv",
+        \\    "full_attention","conv","sliding_attention","conv","full_attention","conv"
+        \\  ]
+        \\}
+    ;
+    const mc = try parseConfigJson(std.testing.allocator, json);
+    try mc.validateKernelSupport();
+    try std.testing.expectEqual(ModelArch.lfm3, mc.arch);
+    try std.testing.expectEqual(ChatTemplateKind.lfm3, mc.chat_template);
+    try std.testing.expectEqual(QuantFormat.none, mc.quant_format);
+    try std.testing.expectEqual(@as(u32, 2048), mc.hidden_size);
+    try std.testing.expectEqual(@as(u32, 24), mc.num_hidden_layers);
+    try std.testing.expectEqual(@as(u32, 7680), mc.intermediate_size);
+    try std.testing.expectEqual(@as(u32, 16), mc.num_attention_heads);
+    try std.testing.expectEqual(@as(u32, 4), mc.num_key_value_heads);
+    try std.testing.expectEqual(@as(u32, 128), mc.head_dim);
+    try std.testing.expectEqual(@as(u32, 128000), mc.vocab_size);
+    try std.testing.expectEqual(@as(?u32, 124894), mc.bos_token_id);
+    try std.testing.expectEqual(@as(?u32, 124900), mc.eos_token_id);
+    try std.testing.expectEqual(@as(?u32, 124893), mc.pad_token_id);
+    try std.testing.expectEqual(@as(f32, 0.0), mc.final_logit_softcapping);
+    try std.testing.expectEqual(@as(f32, 0.0), mc.mlp_gate_softcap);
+    try std.testing.expectEqual(@as(f32, 0.0), mc.mlp_up_softcap);
+    try std.testing.expectEqual(@as(f32, 1.0), mc.route_scale);
+    try std.testing.expect(!mc.isLoopLayer(0));
+    try std.testing.expectEqual(@as(u32, 24), mc.totalVisits());
+    // full_attention at 2, 6, 10, 14, 18, 22; conv and sliding_attention are not
+    const expected_mask: u64 = (@as(u64, 1) << 2) | (@as(u64, 1) << 6) | (@as(u64, 1) << 10) |
+        (@as(u64, 1) << 14) | (@as(u64, 1) << 18) | (@as(u64, 1) << 22);
+    try std.testing.expectEqual(expected_mask, mc.full_attn_layer_mask);
+
+    // Architectures-only and model_type-only detection both map to .lfm3.
+    const arch_only = try parseConfigJson(std.testing.allocator, "{\"architectures\":[\"Lfm3ForCausalLM\"]}");
+    try std.testing.expectEqual(ModelArch.lfm3, arch_only.arch);
+    const type_only = try parseConfigJson(std.testing.allocator, "{\"model_type\":\"lfm3\"}");
+    try std.testing.expectEqual(ModelArch.lfm3, type_only.arch);
+
+    // LFM3 kernel geometry is still pinned.
+    const bad_dims = "{\"model_type\":\"lfm3\",\"hidden_size\":1024,\"num_hidden_layers\":24,\"num_attention_heads\":16,\"num_key_value_heads\":4,\"head_dim\":128}";
+    const mc_bad = try parseConfigJson(std.testing.allocator, bad_dims);
+    try std.testing.expectError(error.UnsupportedModelDimensions, mc_bad.validateKernelSupport());
 }
 
 test "parseConfigJson detects Qwen4Exp and parses vision_config" {

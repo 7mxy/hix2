@@ -72,6 +72,7 @@ const cli_args = @import("cli/args.zig");
 const cli_suites = @import("cli/suites.zig");
 const cli_serve = @import("cli/serve.zig");
 const cli_graphs_bench = @import("cli/graphs_bench.zig");
+const cli_quality = @import("cli/quality.zig");
 
 const nowNs = util_mod.common.nowNs;
 
@@ -185,6 +186,20 @@ pub fn main(init: std.process.Init) !void {
     if (cli.show_help) {
         try cli_args.printUsage(cli.command, out);
         return;
+    }
+
+    // Quality input validation (tokenizer/corpus/empty text) must fail before any GPU init.
+    var quality_inputs: ?cli_quality.Inputs = null;
+    defer if (quality_inputs) |*qi| qi.deinit(allocator);
+    if (cli.command == .quality) {
+        quality_inputs = try cli_quality.loadInputs(
+            allocator,
+            io,
+            cli.tokenizer_path.?,
+            cli.quality_text_path.?,
+            cli.quality_max_tokens_opt,
+            out,
+        );
     }
 
     const run_smoke = cli.run_smoke;
@@ -307,6 +322,10 @@ pub fn main(init: std.process.Init) !void {
     const hsaco_dir = resolveHsacoDir(io, cli.hsaco_dir_opt);
     const gpu_list = try cli_args.resolveGpuList(&cli, allocator, out);
     defer allocator.free(gpu_list);
+    if (cli.command == .quality and gpu_list.len != 1) {
+        try out.print("Error: 'hix2 quality' supports exactly one GPU via --gpus <N> (got '{s}')\n", .{cli.gpus_csv orelse ""});
+        return error.InvalidArgs;
+    }
 
     var cpu_dev_opt: ?*cpu_hal.CpuHal = null;
     const device = switch (cli.backend_kind) {
@@ -743,6 +762,22 @@ pub fn main(init: std.process.Init) !void {
     if (cli.run_bench_lfm3) {
         try lfm3_bench.runBench(allocator, io, device, q, &sig, hsaco_dir, mem_kind, pack_file_path orelse return error.InvalidArgs, @intCast(cli.prefill_len), cli.iters, cli.bench_profile, out);
     }
+    if (cli.command == .quality) {
+        _ = try cli_quality.run(
+            allocator,
+            io,
+            device,
+            q,
+            &sig,
+            hsaco_dir,
+            mem_kind,
+            cli.quality_base_path.?,
+            cli.quality_quant_path.?,
+            quality_inputs.?.ids,
+            cli.quality_out_path,
+            out,
+        );
+    }
     if (cli.run_test_vektor1) {
         try vektor1_test.runSelfTests(allocator, cli.cpu_isa_opt, cli.cpu_threads, out);
     }
@@ -865,6 +900,7 @@ test {
     _ = lfm3_engine;
     _ = @import("model/lfm3/config.zig");
     _ = @import("model/lfm3/pack.zig");
+    _ = @import("model/lfm3/ppl.zig");
     _ = @import("model/lfm3/pack_test.zig");
     _ = @import("media/aac.zig");
     _ = @import("media/h264.zig");
@@ -874,4 +910,5 @@ test {
     _ = cli_args;
     _ = cli_suites;
     _ = cli_serve;
+    _ = cli_quality;
 }

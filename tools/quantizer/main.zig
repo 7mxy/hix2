@@ -9,6 +9,7 @@ const v6 = @import("hi2_v6");
 const profiles = @import("hi2_v6_profiles");
 const hq = @import("hi2_hessian");
 const verify = @import("verify");
+const dequant = @import("dequant");
 const build_options = @import("build_options");
 const kfd_encoder = if (build_options.kfd_available) @import("kfd_encoder") else struct {
     pub const KfdBatchRuntime = struct {
@@ -780,6 +781,32 @@ pub fn main(init: std.process.Init) !void {
         try verify.run(alloc, init.io, src_path, quant_path);
         return;
     }
+    if (std.mem.eql(u8, cmd, "dequant-model")) {
+        const usage = "usage: hi2-zig dequant-model <quant.safetensors> <out_dir>\n";
+        const quant_path = args.next() orelse {
+            std.debug.print("dequant-model error: missing <quant.safetensors> and <out_dir>\n{s}", .{usage});
+            return error.MissingPath;
+        };
+        if (std.mem.eql(u8, quant_path, "--help") or
+            std.mem.eql(u8, quant_path, "-h"))
+        {
+            std.debug.print("{s}", .{usage});
+            return;
+        }
+        const out_dir = args.next() orelse {
+            std.debug.print("dequant-model error: missing <out_dir>\n{s}", .{usage});
+            return error.MissingOutput;
+        };
+        if (args.next() != null) {
+            std.debug.print("dequant-model error: unexpected extra arguments\n{s}", .{usage});
+            return error.TooManyArgumentsForDequantModel;
+        }
+        var stderr_buf: [4096]u8 = undefined;
+        var stderr_writer = std.Io.File.stderr().writerStreaming(init.io, &stderr_buf);
+        defer stderr_writer.interface.flush() catch {};
+        _ = try dequant.dequantModel(alloc, quant_path, out_dir, &stderr_writer.interface);
+        return;
+    }
     if (std.mem.eql(u8, cmd, "hessian-accumulate")) {
         const x_path = args.next() orelse return error.MissingPath;
         const h_path = args.next() orelse return error.MissingOutput;
@@ -1169,7 +1196,10 @@ pub fn main(init: std.process.Init) !void {
         }
         return;
     }
-    std.debug.print("usage: hi2-zig selftest\n", .{});
+    std.debug.print(
+        "usage: hi2-zig <selftest|bench|inspect|verify-model|dequant-model|hessian-accumulate|quantize-tensor|quantize-model|encode-row> ...\n",
+        .{},
+    );
 }
 
 test "parseQuantCli accepts hessian-accumulate option" {

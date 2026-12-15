@@ -1248,6 +1248,7 @@ pub const Runner = struct {
         const seg = [_]abi.Hix2BatchedDenseSeg{.{ .x_va = self.n, .w_va = self.w.embed.va, .w_scale_va = 0, .out_va = out_f32_va, .n_rows = C.vocab_size, .ldx = C.hidden, .ldo = C.vocab_size, .out_f32 = 1 }};
         try self.multi(n, C.hidden, &seg);
     }
+    pub fn allLogits(self: *Runner, rows_va: u64, n: u32, out_f32_va: u64) !void { try self.rowsLogits(rows_va, n, out_f32_va); }
 
     /// Logits of the last row, synced (golden test).
     pub fn logitsLast(self: *Runner, h: u64, m: u32, out_f32_va: u64) !void {

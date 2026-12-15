@@ -74,6 +74,14 @@ pub fn build(b: *std.Build) void {
     verify_mod.addImport("hi2_v6", v6);
     verify_mod.addImport("safetensors_portable", sfp);
     verify_mod.addImport("safetensors_write", sfw);
+    const dequant_mod = b.createModule(.{
+        .root_source_file = b.path("dequant.zig"),
+        .target = target,
+        .optimize = optimize,
+    });
+    dequant_mod.addImport("hi2_v6", v6);
+    dequant_mod.addImport("safetensors_portable", sfp);
+    dequant_mod.addImport("safetensors_write", sfw);
     const root = b.createModule(.{
         .root_source_file = b.path("main.zig"),
         .target = target,
@@ -85,6 +93,7 @@ pub fn build(b: *std.Build) void {
     root.addImport("hi2_v62", quant);
     root.addImport("hi2_hessian", hess);
     root.addImport("verify", verify_mod);
+    root.addImport("dequant", dequant_mod);
     root.addImport("safetensors_portable", sfp);
     root.addImport("safetensors_write", sfw);
     root.addImport("safetensors_shards", sf_shards);

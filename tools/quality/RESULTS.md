@@ -36,8 +36,9 @@ neither of which exists in this tree yet.
 | arm | PPL base | PPL quant | ratio | ratio 95% CI | mean KL | top1 | gate |
 |---|---:|---:|---:|---:|---:|---:|---|
 | 2.75 a16 | 4.497030 | 9.319752 | **2.072424** | [2.016059, 2.133606] | 0.809985 | 0.693912 | FAIL (1.10/0.12/0.85) |
+| 3.0 a16 | 4.497030 | 5.540082 | **1.231942** | [1.219726, 1.245345] | 0.270518 | 0.816397 | FAIL (1.06/0.08/0.90) |
 
-Earlier 3,246-token diagnostic (superseded by the 50k run for 2.75; no 50k 3.0 run yet):
+Earlier 3,246-token diagnostic (superseded by the 50k runs above):
 
 | checkpoint | PPL base | PPL quant | ratio | mean KL | top1 | gate |
 |---|---:|---:|---:|---:|---:|---|

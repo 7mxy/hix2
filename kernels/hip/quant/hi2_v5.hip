@@ -216,12 +216,12 @@ __device__ __forceinline__ void hix2_v5_fwht_rot_256_512_vec(
     }
 }
 
-union V5FwhtQuantSmem {
-    struct {
+struct V5FwhtQuantSmem {
+    union {
         alignas(16) float lds_fwht[2][8][128];
-        alignas(16) float lds_extra[16][128];
         float s_am[8];
     };
+    alignas(16) float lds_extra[16][128];
 };
 
 template <uint32_t SwMode>

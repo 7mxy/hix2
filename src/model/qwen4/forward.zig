@@ -2025,10 +2025,11 @@ fn submitHcDownPhase(
             const use_sk_80 = (R_loc > 0) and ((R_loc % 80) == 0);
             const ntn_sk = if (use_sk_80) (R_loc / 80) else ntn128;
             const base_ctas = ntm * ntn_sk;
+            const ctas_64x64 = ntm * ((R_loc + 63) / 64);
             const partial_elem_bytes: u64 = @as(u64, m) * R_loc * 4;
             const max_sk_mem: u32 = if (partial_elem_bytes > 0) @intCast(@min(@as(u64, 16), rk.scratch.dense_sk_partial.size / partial_elem_bytes)) else 1;
             const want_sk: u32 = if (R_loc <= 128) @as(u32, 9) else @as(u32, 4);
-            const eff_sk: u32 = if (HCH >= 1024 and max_sk_mem >= 2 and base_ctas < cu_count * 4) @min(want_sk, @min(max_sk_mem, HCH / 256)) else 1;
+            const eff_sk: u32 = if (HCH >= 1024 and max_sk_mem >= 2 and base_ctas < cu_count * 4 and ctas_64x64 < cu_count * 4) @min(want_sk, @min(max_sk_mem, HCH / 256)) else 1;
 
             if (eff_sk >= 2) {
                 const sk_args = abi.Hix2Qwen4HcDownSiluInjI8Args{

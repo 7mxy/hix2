@@ -1,3 +1,5 @@
+const std = @import("std");
+
 /// Normative HI2 v4.1 Lloyd-Max unit Gaussian FP16 levels (ascending order),
 /// exact bit-for-bit match to `hi2/format_v4.py`.
 pub const GAUSS_LM_2 = [4]u16{ 0xbe0b, 0xb73f, 0x373f, 0x3e0b };
@@ -16,10 +18,28 @@ pub const UNIFORM_SYM_4 = [16]u16{
     0x315d, 0x3806, 0x3ab4, 0x3cb1, 0x3e09, 0x3f60, 0x405c, 0x4107,
 };
 
-/// Normative HI2 v5.0 signed `int8` Lloyd-Max N(0,1) codebooks (ascending logical code order).
-pub const GAUSS_LM_I8_2 = [4]i8{ -127, -48, 48, 127 };
-pub const GAUSS_LM_I8_3 = [8]i8{ -127, -79, -46, -15, 15, 46, 79, 127 };
+/// Normative HI2 v5.0 signed `int8` Lloyd-Max N(0,1) codebooks (ascending logical code order),
+/// exact match to `hi2/format_v5.py`.
+pub const GAUSS_LM_I8_2 = [4]i8{ -127, -38, 38, 127 };
+pub const GAUSS_LM_I8_3 = [8]i8{ -127, -79, -45, -14, 14, 45, 79, 127 };
 pub const GAUSS_LM_I8_4 = [16]i8{
-    -127, -99, -77, -60, -45, -32, -19, -6,
-    6,    19,  32,  45,  60,  77,  99,  127,
+    -127, -96, -75, -58, -44, -31, -18, -6,
+    6,    18,  31,  44,  58,  75,  96,  127,
 };
+
+test "HI2 v5.0 GAUSS_LM_I8 codebooks match normative format_v5.py vectors" {
+    try std.testing.expectEqualSlices(i8, &[_]i8{ -127, -38, 38, 127 }, &GAUSS_LM_I8_2);
+    try std.testing.expectEqualSlices(
+        i8,
+        &[_]i8{ -127, -79, -45, -14, 14, 45, 79, 127 },
+        &GAUSS_LM_I8_3,
+    );
+    try std.testing.expectEqualSlices(
+        i8,
+        &[_]i8{
+            -127, -96, -75, -58, -44, -31, -18, -6,
+            6,    18,  31,  44,  58,  75,  96,  127,
+        },
+        &GAUSS_LM_I8_4,
+    );
+}

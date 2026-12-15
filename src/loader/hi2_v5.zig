@@ -1270,10 +1270,24 @@ test "hi2_v5 splitk dispatch" {
 }
 
 test "v5 zero-LDS v_perm_b32 unpack matches normative codebooks for 2, 3 (asym), 4, and plain8" {
-    try std.testing.expectEqual(@as(u32, abi.HIX2_V5_CB2_I8_DEFAULT), packCb2I8(GAUSS_LM_I8_2));
+    try std.testing.expectEqualSlices(i8, &[_]i8{ -127, -38, 38, 127 }, &GAUSS_LM_I8_2);
+    try std.testing.expectEqualSlices(
+        i8,
+        &[_]i8{ -127, -79, -45, -14, 14, 45, 79, 127 },
+        &GAUSS_LM_I8_3,
+    );
+    try std.testing.expectEqualSlices(
+        i8,
+        &[_]i8{
+            -127, -96, -75, -58, -44, -31, -18, -6,
+            6,    18,  31,  44,  58,  75,  96,  127,
+        },
+        &GAUSS_LM_I8_4,
+    );
+    try std.testing.expectEqual(@as(u32, 0x7F26DA81), packCb2I8(GAUSS_LM_I8_2));
     const def3 = packCb3I8(GAUSS_LM_I8_3);
-    try std.testing.expectEqual(@as(u32, abi.HIX2_V5_CB3_I8_POS_DEFAULT), def3.pos);
-    try std.testing.expectEqual(@as(u32, abi.HIX2_V5_CB3_I8_NEG_DEFAULT), def3.neg);
+    try std.testing.expectEqual(@as(u32, 0x7F4F2D0E), def3.pos);
+    try std.testing.expectEqual(@as(u32, 0x81B1D3F2), def3.neg);
 
     // 2-bit: 16 codes -> 1 u32 -> 4x v_perm_b32
     var c2: [16]u8 = undefined;

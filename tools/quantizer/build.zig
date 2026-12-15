@@ -53,6 +53,35 @@ pub fn build(b: *std.Build) void {
         .target = target,
         .optimize = optimize,
     });
+    const translate_abi = b.addTranslateC(.{
+        .root_source_file = b.path("../../abi/hix2_abi.h"),
+        .target = target,
+        .optimize = optimize,
+    });
+    const abi = translate_abi.createModule();
+    const util = b.createModule(.{
+        .root_source_file = b.path("../../src/util/util.zig"),
+        .target = target,
+        .optimize = optimize,
+    });
+    const codebooks = b.createModule(.{
+        .root_source_file = b.path("../../src/cpu/codebooks.zig"),
+        .target = target,
+        .optimize = optimize,
+    });
+    const safetensors = b.createModule(.{
+        .root_source_file = b.path("../../src/loader/safetensors.zig"),
+        .target = target,
+        .optimize = optimize,
+    });
+    const hi2_v5 = b.createModule(.{
+        .root_source_file = b.path("../../src/loader/hi2_v5.zig"),
+        .target = target,
+        .optimize = optimize,
+    });
+    hi2_v5.addImport("abi", abi);
+    hi2_v5.addImport("codebooks", codebooks);
+    hi2_v5.addImport("util", util);
     const arch_spec = b.createModule(.{
         .root_source_file = b.path("../../src/gpu/arch_spec.zig"),
         .target = target,
@@ -87,6 +116,78 @@ pub fn build(b: *std.Build) void {
     dequant_mod.addImport("hi2_v6", v6);
     dequant_mod.addImport("safetensors_portable", sfp);
     dequant_mod.addImport("safetensors_write", sfw);
+    const port_codecs_extra = b.createModule(.{
+        .root_source_file = b.path("../../src/quantizer/port/codecs_extra.zig"),
+        .target = target,
+        .optimize = optimize,
+    });
+    const port_qad_v6 = b.createModule(.{
+        .root_source_file = b.path("../../src/quantizer/port/qad_v6.zig"),
+        .target = target,
+        .optimize = optimize,
+    });
+    port_qad_v6.addImport("hi2_v6", v6);
+    port_qad_v6.addImport("kir_compute", kir_compute);
+    port_qad_v6.addImport("safetensors_write", sfw);
+    const port_calib = b.createModule(.{
+        .root_source_file = b.path("../../src/quantizer/port/calib.zig"),
+        .target = target,
+        .optimize = optimize,
+    });
+    const port_streaming_v6 = b.createModule(.{
+        .root_source_file = b.path("../../src/quantizer/port/streaming_v6.zig"),
+        .target = target,
+        .optimize = optimize,
+    });
+    port_streaming_v6.addImport("hi2_v6", v6);
+    port_streaming_v6.addImport("hi2_v6_profiles", v6_profiles);
+    const port_moe_transform = b.createModule(.{
+        .root_source_file = b.path("../../src/quantizer/port/moe_transform.zig"),
+        .target = target,
+        .optimize = optimize,
+    });
+    const port_pipeline = b.createModule(.{
+        .root_source_file = b.path("../../src/quantizer/port/pipeline.zig"),
+        .target = target,
+        .optimize = optimize,
+        .link_libc = true,
+    });
+    const port_export_quality = b.createModule(.{
+        .root_source_file = b.path("../../src/quantizer/port/export_quality.zig"),
+        .target = target,
+        .optimize = optimize,
+    });
+    port_export_quality.addImport("hi2_v6", v6);
+    port_export_quality.addImport("hi2_v6_profiles", v6_profiles);
+    const port_conformance = b.createModule(.{
+        .root_source_file = b.path("../../src/quantizer/port/conformance.zig"),
+        .target = target,
+        .optimize = optimize,
+    });
+    port_conformance.addImport("hi2_v6", v6);
+    port_conformance.addImport("safetensors", safetensors);
+    port_conformance.addImport("safetensors_write", sfw);
+    port_conformance.addImport("hi2_v5", hi2_v5);
+    port_conformance.addImport("kir_compute", kir_compute);
+    const port_v5 = b.createModule(.{
+        .root_source_file = b.path("../../src/quantizer/port/v5.zig"),
+        .target = target,
+        .optimize = optimize,
+    });
+    port_v5.addImport("hi2_v5", hi2_v5);
+    port_v5.addImport("kir_compute", kir_compute);
+    const port_mod = b.createModule(.{
+        .root_source_file = b.path("../../src/quantizer/port/mod.zig"),
+        .target = target,
+        .optimize = optimize,
+        .link_libc = true,
+    });
+    port_mod.addImport("hi2_v6", v6);
+    port_mod.addImport("hi2_v6_profiles", v6_profiles);
+    port_mod.addImport("safetensors", safetensors);
+    port_mod.addImport("safetensors_write", sfw);
+    port_mod.addImport("hi2_v5", hi2_v5);
+    port_mod.addImport("kir_compute", kir_compute);
     const root = b.createModule(.{
         .root_source_file = b.path("main.zig"),
         .target = target,
@@ -157,6 +258,27 @@ pub fn build(b: *std.Build) void {
     const shard_tests = b.addTest(.{ .root_module = shard_test_mod });
     const run_shard_tests = b.addRunArtifact(shard_tests);
     test_step.dependOn(&run_shard_tests.step);
+
+    const port_codecs_extra_tests = b.addTest(.{ .root_module = port_codecs_extra });
+    test_step.dependOn(&b.addRunArtifact(port_codecs_extra_tests).step);
+    const port_qad_v6_tests = b.addTest(.{ .root_module = port_qad_v6 });
+    test_step.dependOn(&b.addRunArtifact(port_qad_v6_tests).step);
+    const port_calib_tests = b.addTest(.{ .root_module = port_calib });
+    test_step.dependOn(&b.addRunArtifact(port_calib_tests).step);
+    const port_streaming_v6_tests = b.addTest(.{ .root_module = port_streaming_v6 });
+    test_step.dependOn(&b.addRunArtifact(port_streaming_v6_tests).step);
+    const port_moe_transform_tests = b.addTest(.{ .root_module = port_moe_transform });
+    test_step.dependOn(&b.addRunArtifact(port_moe_transform_tests).step);
+    const port_pipeline_tests = b.addTest(.{ .root_module = port_pipeline });
+    test_step.dependOn(&b.addRunArtifact(port_pipeline_tests).step);
+    const port_export_quality_tests = b.addTest(.{ .root_module = port_export_quality });
+    test_step.dependOn(&b.addRunArtifact(port_export_quality_tests).step);
+    const port_conformance_tests = b.addTest(.{ .root_module = port_conformance });
+    test_step.dependOn(&b.addRunArtifact(port_conformance_tests).step);
+    const port_v5_tests = b.addTest(.{ .root_module = port_v5 });
+    test_step.dependOn(&b.addRunArtifact(port_v5_tests).step);
+    const port_mod_tests = b.addTest(.{ .root_module = port_mod });
+    test_step.dependOn(&b.addRunArtifact(port_mod_tests).step);
 
     const verify_tests = b.addTest(.{ .root_module = verify_mod });
     const run_verify_tests = b.addRunArtifact(verify_tests);

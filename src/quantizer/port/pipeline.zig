@@ -24,6 +24,7 @@
 
 const std = @import("std");
 const builtin = @import("builtin");
+const codecs_extra = @import("codecs_extra.zig");
 
 pub const SCHEMA_VERSION: u32 = 1;
 
@@ -742,6 +743,25 @@ pub const LockGuard = struct {
         errdefer file.close(io);
         const got = try file.tryLock(io, .exclusive);
         if (!got) return error.ResourceBusy;
+        return .{ .file = file, .io = io, .locked = true };
+    }
+
+    pub fn acquireBlocking(io: std.Io, path: []const u8) !LockGuard {
+        try ensureParentDir(io, path);
+        const file = if (std.fs.path.isAbsolute(path))
+            try std.Io.Dir.createFileAbsolute(io, path, .{
+                .read = true,
+                .truncate = false,
+                .permissions = std.Io.File.Permissions.fromMode(0o600),
+            })
+        else
+            try std.Io.Dir.cwd().createFile(io, path, .{
+                .read = true,
+                .truncate = false,
+                .permissions = std.Io.File.Permissions.fromMode(0o600),
+            });
+        errdefer file.close(io);
+        try file.lock(io, .exclusive);
         return .{ .file = file, .io = io, .locked = true };
     }
 
@@ -5835,6 +5855,605 @@ pub const RunBackend = struct {
     ) anyerror!JsonValue,
 };
 
+// ---------------------------------------------------------------------------
+// Native HI2 v6.2 quantization backend
+// ---------------------------------------------------------------------------
+pub const QUANT_COL_SEED: u32 = 0x12345678;
+pub const QUANT_ROW_SEED: u32 = 0x9E3779B9;
+
+fn quantColSign(seed: u32, idx: u32) f32 {
+    const h = (seed ^ idx) *% 2654435761;
+    return if ((h >> 31) != 0) -1.0 else 1.0;
+}
+
+fn quantFwht128Inplace(s: *[128]f64) void {
+    var n: usize = 1;
+    while (n < 128) : (n *= 2) {
+        var i: usize = 0;
+        while (i < 128) : (i += 2 * n) {
+            for (0..n) |j| {
+                const a = s[i + j];
+                const b = s[i + n + j];
+                s[i + j] = a + b;
+                s[i + n + j] = a - b;
+            }
+        }
+    }
+    const scale: f64 = 1.0 / @sqrt(@as(f64, 128.0));
+    for (s) |*v| v.* *= scale;
+}
+
+fn quantRotate128Inplace(vec: *[128]f32, col_off: u32, seed: u32) void {
+    var tmp: [128]f64 = undefined;
+    for (vec, 0..) |v, i| {
+        const sign: f64 = @floatCast(quantColSign(seed, col_off +% @as(u32, @intCast(i))));
+        tmp[i] = @as(f64, v) * sign;
+    }
+    quantFwht128Inplace(&tmp);
+    for (vec, 0..) |*dst, i| dst.* = @floatCast(tmp[i]);
+}
+
+fn quantRotateRow(row: []f32) !void {
+    if (row.len % 128 != 0) return error.InvalidRotationLength;
+    var base: usize = 0;
+    while (base < row.len) : (base += 128) {
+        const tile: *[128]f32 = row[base..][0..128];
+        quantRotate128Inplace(tile, @intCast(base), QUANT_COL_SEED);
+    }
+}
+
+fn quantRowRms(row: []const f32) f32 {
+    if (row.len == 0) return 0.0;
+    var sum_sq: f64 = 0.0;
+    for (row) |x| {
+        const v: f64 = @floatCast(x);
+        sum_sq += v * v;
+    }
+    return @floatCast(@sqrt(sum_sq / @as(f64, @floatFromInt(row.len))));
+}
+
+fn quantRoundHalfEven(x: f32) f32 {
+    if (!std.math.isFinite(x)) return x;
+    const fl = @floor(x);
+    const frac = x - fl;
+    if (frac < 0.5) return fl;
+    if (frac > 0.5) return fl + 1.0;
+    if (@abs(fl) < 8388608.0) {
+        const fli: i64 = @intFromFloat(fl);
+        return if (@mod(fli, 2) == 0) fl else fl + 1.0;
+    }
+    return fl;
+}
+
+fn quantSqnrDb(sumsq: f64, sumerr: f64) ?f64 {
+    if (sumsq <= 0.0) return if (sumerr == 0.0) 0.0 else null;
+    if (sumerr <= 0.0) return null;
+    if (!std.math.isFinite(sumerr)) return null;
+    return 10.0 * std.math.log10(sumsq / sumerr);
+}
+
+fn quantSelectCodec(target_bpw: f64) codecs_extra.Codec {
+    var best = codecs_extra.CODECS[0];
+    var best_diff = @abs(target_bpw - @as(f64, best.bpw()));
+    for (codecs_extra.CODECS[1..]) |codec| {
+        const diff = @abs(target_bpw - @as(f64, codec.bpw()));
+        if (diff < best_diff - 1e-9 or
+            (@abs(diff - best_diff) <= 1e-9 and codec.bpw_x100 < best.bpw_x100))
+        {
+            best = codec;
+            best_diff = diff;
+        }
+    }
+    return best;
+}
+
+const QuantOutTensor = struct {
+    name: []const u8,
+    dtype: DType,
+    shape: []const usize,
+    data: []const u8,
+};
+
+fn quantWriteSafetensors(
+    allocator: std.mem.Allocator,
+    io: std.Io,
+    path: []const u8,
+    tensors: []const QuantOutTensor,
+) !void {
+    var header_obj = JsonObject.empty;
+    defer {
+        var tmp = JsonValue{ .object = header_obj };
+        tmp.deinit(allocator);
+    }
+    var offset: usize = 0;
+    for (tensors) |t| {
+        var entry = JsonObject.empty;
+        var entry_owned = true;
+        errdefer {
+            if (entry_owned) {
+                var tmp = JsonValue{ .object = entry };
+                tmp.deinit(allocator);
+            }
+        }
+        try jsonObjectPutString(allocator, &entry, "dtype", t.dtype.name());
+        const shape_arr = try allocator.alloc(JsonValue, t.shape.len);
+        for (t.shape, 0..) |d, i| shape_arr[i] = .{ .integer = @intCast(d) };
+        try jsonObjectPut(allocator, &entry, "shape", .{ .array = shape_arr });
+        const end = std.math.add(usize, offset, t.data.len) catch return error.ShapeOverflow;
+        const off_arr = try allocator.alloc(JsonValue, 2);
+        off_arr[0] = .{ .integer = @intCast(offset) };
+        off_arr[1] = .{ .integer = @intCast(end) };
+        try jsonObjectPut(allocator, &entry, "data_offsets", .{ .array = off_arr });
+        try jsonObjectPut(allocator, &header_obj, t.name, .{ .object = entry });
+        entry_owned = false;
+        offset = end;
+    }
+    const header_val = JsonValue{ .object = header_obj };
+    const header_bytes = try jsonToCompactAlloc(allocator, &header_val);
+    defer allocator.free(header_bytes);
+    try ensureParentDir(io, path);
+    var af = try std.Io.Dir.cwd().createFileAtomic(io, path, .{
+        .permissions = std.Io.File.Permissions.fromMode(0o600),
+        .make_path = true,
+        .replace = true,
+    });
+    defer af.deinit(io);
+    var len_buf: [8]u8 = undefined;
+    std.mem.writeInt(u64, &len_buf, @intCast(header_bytes.len), .little);
+    try af.file.writeStreamingAll(io, &len_buf);
+    try af.file.writeStreamingAll(io, header_bytes);
+    for (tensors) |t| {
+        if (t.data.len > 0) try af.file.writeStreamingAll(io, t.data);
+    }
+    try af.file.sync(io);
+    try af.replace(io);
+}
+
+const QuantTensorStats = struct {
+    rows: usize = 0,
+    cols: usize = 0,
+    weights: u64 = 0,
+    bytes: u64 = 0,
+    sumsq: f64 = 0.0,
+    sumerr: f64 = 0.0,
+};
+
+fn quantEncodeTensor(
+    allocator: std.mem.Allocator,
+    out_alloc: std.mem.Allocator,
+    out_fields: *std.ArrayList(QuantOutTensor),
+    sf: *SafetensorsFile,
+    name: []const u8,
+    codec: codecs_extra.Codec,
+    blk_k: usize,
+) !QuantTensorStats {
+    const meta = sf.entries.get(name) orelse return error.TensorNotFound;
+    if (meta.shape.len != 2) return error.InvalidMatrixShape;
+    const rows = meta.shape[0];
+    const cols = meta.shape[1];
+    if (rows == 0 or cols == 0 or rows % 16 != 0 or cols % 128 != 0)
+        return error.InvalidMatrixShape;
+    if (blk_k != 0 and (blk_k % 128 != 0 or cols % blk_k != 0))
+        return error.InvalidBlockSize;
+
+    const n_rt = rows / 16;
+    const n_kt = cols / 16;
+    const n_tiles = n_rt * n_kt;
+    const n_blk = if (blk_k == 0) 0 else cols / blk_k;
+    const n_words: usize = @intCast(codec.n_words);
+
+    const out_words = try out_alloc.alloc(u32, n_tiles * n_words);
+    const tile_off = try out_alloc.alloc(u32, n_tiles + 1);
+    const tile_ids = try out_alloc.alloc(u8, n_tiles);
+    const scales = try out_alloc.alloc(f32, rows);
+    const blk_scales: ?[]f16 = if (n_blk == 0) null else try out_alloc.alloc(f16, rows * n_blk);
+
+    var tensor = try sf.loadTensor(allocator, name);
+    defer tensor.deinit();
+    const data = try tensor.toF32Alloc(allocator);
+    defer allocator.free(data);
+    const group = try allocator.alloc(f32, 16 * cols);
+    defer allocator.free(group);
+
+    var stats = QuantTensorStats{
+        .rows = rows,
+        .cols = cols,
+        .weights = @intCast(rows * cols),
+        .bytes = @intCast(out_words.len * 4 + tile_off.len * 4 + tile_ids.len +
+            scales.len * 4 + (if (blk_scales) |bs| bs.len * 2 else 0)),
+    };
+    @memset(tile_ids, codec.code_id);
+    tile_off[0] = 0;
+    for (0..n_tiles) |tid| {
+        tile_off[tid + 1] = @intCast((tid + 1) * n_words);
+    }
+
+    var stack_target: [256]f32 = undefined;
+    var stack_q: [256]i8 = undefined;
+    const qmax: i32 = switch (codec.fam) {
+        .plain6 => 31,
+        .plain7 => 63,
+        .plain8 => 127,
+        else => 0,
+    };
+
+    for (0..n_rt) |rt| {
+        for (0..16) |rr| {
+            const r = rt * 16 + rr;
+            const src = data[r * cols ..][0..cols];
+            const dst = group[rr * cols ..][0..cols];
+            @memcpy(dst, src);
+            try quantRotateRow(dst);
+            const rms = quantRowRms(dst);
+            const sigma = @as(f32, codec.sigma_c);
+            const sc: f32 = if (rms > 0.0 and sigma > 0.0) rms / sigma else 1.0;
+            scales[r] = sc;
+            if (blk_scales) |bs| {
+                for (0..n_blk) |b| {
+                    const lo = b * blk_k;
+                    const hi = lo + blk_k;
+                    const brms = quantRowRms(dst[lo..hi]);
+                    const rel: f32 = if (rms == 0.0 or brms == 0.0) 1.0 else brms / rms;
+                    bs[r * n_blk + b] = @floatCast(rel);
+                }
+            }
+        }
+        for (0..n_kt) |kt| {
+            const tid = rt * n_kt + kt;
+            const words = out_words[tid * n_words ..][0..n_words];
+            const b_idx = if (n_blk == 0) 0 else (kt * 16) / blk_k;
+            if (codec.isPlain()) {
+                for (0..16) |rr| {
+                    const r = rt * 16 + rr;
+                    const rel: f32 = if (blk_scales) |bs| @floatCast(bs[r * n_blk + b_idx]) else 1.0;
+                    const eff = scales[r] * rel;
+                    const safe = @max(eff, 1e-30);
+                    for (0..16) |cc| {
+                        const orig = group[rr * cols + kt * 16 + cc];
+                        const ratio = orig / safe;
+                        const rounded = quantRoundHalfEven(ratio);
+                        const clamped = std.math.clamp(rounded, -@as(f32, @floatFromInt(qmax)), @as(f32, @floatFromInt(qmax)));
+                        const qi: i32 = @intFromFloat(clamped);
+                        stack_q[rr * 16 + cc] = @intCast(qi);
+                        const recon: f64 = @as(f64, @floatFromInt(qi)) * @as(f64, eff);
+                        const orig64: f64 = orig;
+                        stats.sumsq += orig64 * orig64;
+                        const d = recon - orig64;
+                        stats.sumerr += d * d;
+                    }
+                }
+                try codecs_extra.packPlainTile(codec, &stack_q, words);
+            } else {
+                for (0..16) |rr| {
+                    const r = rt * 16 + rr;
+                    const rel: f32 = if (blk_scales) |bs| @floatCast(bs[r * n_blk + b_idx]) else 1.0;
+                    const eff = scales[r] * rel;
+                    const safe = @max(eff, 1e-30);
+                    for (0..16) |cc| {
+                        stack_target[rr * 16 + cc] = group[rr * cols + kt * 16 + cc] / safe;
+                    }
+                }
+                try codecs_extra.encodeU24Tile(codec, &stack_target, words, &stack_q);
+                for (0..16) |rr| {
+                    const r = rt * 16 + rr;
+                    const rel: f32 = if (blk_scales) |bs| @floatCast(bs[r * n_blk + b_idx]) else 1.0;
+                    const eff = scales[r] * rel;
+                    for (0..16) |cc| {
+                        const orig = group[rr * cols + kt * 16 + cc];
+                        const recon: f64 = @as(f64, @floatFromInt(stack_q[rr * 16 + cc])) * @as(f64, eff);
+                        const orig64: f64 = orig;
+                        stats.sumsq += orig64 * orig64;
+                        const d = recon - orig64;
+                        stats.sumerr += d * d;
+                    }
+                }
+            }
+        }
+    }
+
+    const base = if (std.mem.endsWith(u8, name, ".weight"))
+        name[0 .. name.len - ".weight".len]
+    else
+        name;
+    const codes_name = try std.fmt.allocPrint(out_alloc, "{s}.hi2v6_codes", .{base});
+    const off_name = try std.fmt.allocPrint(out_alloc, "{s}.hi2v6_tile_off", .{base});
+    const ids_name = try std.fmt.allocPrint(out_alloc, "{s}.hi2v6_tile_code_id", .{base});
+    const scale_name = try std.fmt.allocPrint(out_alloc, "{s}.hi2v6_row_scale", .{base});
+    const codes_shape = try out_alloc.alloc(usize, 1);
+    codes_shape[0] = out_words.len;
+    const off_shape = try out_alloc.alloc(usize, 1);
+    off_shape[0] = tile_off.len;
+    const ids_shape = try out_alloc.alloc(usize, 1);
+    ids_shape[0] = tile_ids.len;
+    const scale_shape = try out_alloc.alloc(usize, 1);
+    scale_shape[0] = scales.len;
+    try out_fields.append(out_alloc, .{
+        .name = codes_name,
+        .dtype = .i32,
+        .shape = codes_shape,
+        .data = std.mem.sliceAsBytes(out_words),
+    });
+    try out_fields.append(out_alloc, .{
+        .name = off_name,
+        .dtype = .i32,
+        .shape = off_shape,
+        .data = std.mem.sliceAsBytes(tile_off),
+    });
+    try out_fields.append(out_alloc, .{
+        .name = ids_name,
+        .dtype = .u8,
+        .shape = ids_shape,
+        .data = tile_ids,
+    });
+    try out_fields.append(out_alloc, .{
+        .name = scale_name,
+        .dtype = .f32,
+        .shape = scale_shape,
+        .data = std.mem.sliceAsBytes(scales),
+    });
+    if (blk_scales) |bs| {
+        const blk_name = try std.fmt.allocPrint(out_alloc, "{s}.hi2v6_blk_scale", .{base});
+        const blk_shape = try out_alloc.alloc(usize, 2);
+        blk_shape[0] = rows;
+        blk_shape[1] = n_blk;
+        try out_fields.append(out_alloc, .{
+            .name = blk_name,
+            .dtype = .f16,
+            .shape = blk_shape,
+            .data = std.mem.sliceAsBytes(bs),
+        });
+    }
+    return stats;
+}
+
+fn quantizeRunBackendExecute(
+    _: ?*anyopaque,
+    allocator: std.mem.Allocator,
+    io: std.Io,
+    resolved: *const ResolvedConfig,
+    _: ?[]const u8,
+    _: []const u8,
+    _: []const u8,
+    progress: ?*Progress,
+) anyerror!JsonValue {
+    const cfg = &resolved.config;
+    if (!std.mem.eql(u8, cfg.format_version, "6.2")) return error.UnsupportedFormatVersion;
+    if (resolved.input_facts.fused_expert_tensors != 0) return error.UnsupportedFusedExpertQuantize;
+    if (cfg.rot_in != 128) return error.UnsupportedRotationForQuantize;
+    if (!std.mem.eql(u8, cfg.row_table_quant, "none")) return error.UnsupportedRowTableQuantize;
+    const codec = quantSelectCodec(cfg.target_bpw);
+    const blk_k: usize = if (cfg.blk_k) |v| @intCast(v) else 0;
+
+    var out_arena = std.heap.ArenaAllocator.init(allocator);
+    defer out_arena.deinit();
+    const oa = out_arena.allocator();
+    var out_fields = std.ArrayList(QuantOutTensor).empty;
+    defer out_fields.deinit(oa);
+
+    var cp = try Checkpoint.open(allocator, io, cfg.src);
+    defer cp.deinit();
+
+    var include_re: ?Regex = null;
+    defer if (include_re) |*r| r.deinit();
+    if (cfg.include) |pat| {
+        if (pat.len > 0) include_re = Regex.compile(allocator, pat) catch return error.InvalidRegex;
+    }
+    var exclude_re = Regex.compile(allocator, cfg.exclude) catch return error.InvalidRegex;
+    defer exclude_re.deinit();
+    var hard_v6 = Regex.compile(allocator, HARD_EXCLUDE_V6) catch return error.InvalidRegex;
+    defer hard_v6.deinit();
+    var plain6_re: ?Regex = null;
+    defer if (plain6_re) |*r| r.deinit();
+    if (cfg.plain6_include) |pat| {
+        if (pat.len > 0) plain6_re = Regex.compile(allocator, pat) catch return error.InvalidRegex;
+    }
+    var tier6_re: ?Regex = null;
+    defer if (tier6_re) |*r| r.deinit();
+    if (cfg.tier6_include) |pat| {
+        if (pat.len > 0) tier6_re = Regex.compile(allocator, pat) catch return error.InvalidRegex;
+    }
+    var plain8_re: ?Regex = null;
+    defer if (plain8_re) |*r| r.deinit();
+    if (cfg.plain8_include) |pat| {
+        if (pat.len > 0) plain8_re = Regex.compile(allocator, pat) catch return error.InvalidRegex;
+    }
+    var row_table_re: ?Regex = null;
+    defer if (row_table_re) |*r| r.deinit();
+    const rt_pat = cfg.row_table_include orelse DEFAULT_ROW_TABLE_INCLUDE;
+    row_table_re = Regex.compile(allocator, rt_pat) catch return error.InvalidRegex;
+
+    const names = try allocator.alloc([]const u8, cp.weight_map.count());
+    defer allocator.free(names);
+    var ni: usize = 0;
+    var name_it = cp.weight_map.keyIterator();
+    while (name_it.next()) |k| {
+        names[ni] = k.*;
+        ni += 1;
+    }
+    std.mem.sort([]const u8, names, {}, struct {
+        fn lt(_: void, a: []const u8, b: []const u8) bool {
+            return std.mem.order(u8, a, b) == .lt;
+        }
+    }.lt);
+
+    var tensor_reports = std.ArrayList(JsonValue).empty;
+    errdefer {
+        for (tensor_reports.items) |*v| v.deinit(allocator);
+        tensor_reports.deinit(allocator);
+    }
+    defer tensor_reports.deinit(allocator);
+
+    var total_weights: u64 = 0;
+    var total_quant_bytes: u64 = 0;
+    var total_sumsq: f64 = 0.0;
+    var total_sumerr: f64 = 0.0;
+    var quantized_layers: usize = 0;
+    var copied_tensors: usize = 0;
+
+    for (names) |name| {
+        const shard = cp.weight_map.get(name) orelse continue;
+        const sf = try cp.getHandle(shard);
+        const meta = sf.entries.get(name) orelse return error.TensorNotFound;
+        const floating = meta.dtype.isModelFloatEligible();
+        const inc_ptr = optRegexPtr(&include_re);
+        const p6_ptr = optRegexPtr(&plain6_re);
+        const t6_ptr = optRegexPtr(&tier6_re);
+        const p8_ptr = optRegexPtr(&plain8_re);
+        const rt_ptr = optRegexPtr(&row_table_re);
+        if (try isFusedExpertTensor(allocator, name, meta.shape, floating, inc_ptr, &exclude_re)) {
+            return error.UnsupportedFusedExpertQuantize;
+        }
+        const eligible = isEligibleV6(
+            name,
+            meta.shape,
+            floating,
+            inc_ptr,
+            &exclude_re,
+            &hard_v6,
+            cfg.rot_in,
+            p6_ptr,
+            t6_ptr,
+            p8_ptr,
+            rt_ptr,
+        );
+        if (!eligible) {
+            const header_len_u64 = std.mem.readInt(u64, sf.bytes[0..8], .little);
+            const data_base = 8 + @as(usize, @intCast(header_len_u64));
+            const start_file = data_base + meta.data_start;
+            const end_file = data_base + meta.data_end;
+            if (end_file > sf.bytes.len or start_file > end_file) return error.InvalidSafetensors;
+            try out_fields.append(oa, .{
+                .name = name,
+                .dtype = meta.dtype,
+                .shape = meta.shape,
+                .data = sf.bytes[start_file..end_file],
+            });
+            copied_tensors += 1;
+            continue;
+        }
+        const stats = try quantEncodeTensor(allocator, oa, &out_fields, sf, name, codec, blk_k);
+        quantized_layers += 1;
+        total_weights += stats.weights;
+        total_quant_bytes += stats.bytes;
+        total_sumsq += stats.sumsq;
+        total_sumerr += stats.sumerr;
+        if (progress) |p| {
+            const msg = try std.fmt.allocPrint(
+                allocator,
+                "quantized {s} [{d},{d}] codec={s} (cid={d})",
+                .{ name, stats.rows, stats.cols, codec.name, codec.code_id },
+            );
+            defer allocator.free(msg);
+            p.log(allocator, msg);
+        }
+        var item = JsonObject.empty;
+        errdefer {
+            var tmp = JsonValue{ .object = item };
+            tmp.deinit(allocator);
+        }
+        try jsonObjectPutString(allocator, &item, "name", name);
+        try jsonObjectPut(allocator, &item, "rows", .{ .integer = @intCast(stats.rows) });
+        try jsonObjectPut(allocator, &item, "cols", .{ .integer = @intCast(stats.cols) });
+        try jsonObjectPut(allocator, &item, "codec_id", .{ .integer = @intCast(codec.code_id) });
+        try jsonObjectPut(allocator, &item, "weights", .{ .integer = @intCast(stats.weights) });
+        if (quantSqnrDb(stats.sumsq, stats.sumerr)) |q| {
+            try jsonObjectPut(allocator, &item, "sqnr_db", .{ .float = q });
+        } else {
+            try jsonObjectPut(allocator, &item, "sqnr_db", .null);
+        }
+        try tensor_reports.append(allocator, .{ .object = item });
+        item = JsonObject.empty;
+    }
+    if (quantized_layers == 0) return error.NoEligibleWeights;
+    const actual_bpw: f64 = if (total_weights > 0)
+        @as(f64, @floatFromInt(total_quant_bytes)) * 8.0 / @as(f64, @floatFromInt(total_weights))
+    else
+        0.0;
+
+    const dst = cfg.dst;
+    const st_path = try pathJoin(allocator, dst, "model.safetensors");
+    defer allocator.free(st_path);
+    try quantWriteSafetensors(allocator, io, st_path, out_fields.items);
+
+    var out_cfg = try cloneJson(allocator, &cp.config);
+    defer out_cfg.deinit(allocator);
+    if (out_cfg != .object) return error.InvalidModelConfig;
+    var qcfg = JsonObject.empty;
+    errdefer {
+        var tmp = JsonValue{ .object = qcfg };
+        tmp.deinit(allocator);
+    }
+    try jsonObjectPutString(allocator, &qcfg, "quant_method", "hi2");
+    try jsonObjectPutString(allocator, &qcfg, "format_version", "6.2");
+    try jsonObjectPutString(allocator, &qcfg, "codebook", "u24_trellis");
+    try jsonObjectPutString(allocator, &qcfg, "profile", cfg.v6_profile);
+    try jsonObjectPutString(allocator, &qcfg, "transform", "fwht_1d");
+    try jsonObjectPutString(allocator, &qcfg, "activation_quant", "pertok_sym_int8");
+    try jsonObjectPut(allocator, &qcfg, "outer_svh", .{ .boolean = true });
+    try jsonObjectPut(allocator, &qcfg, "rot_in", .{ .integer = 128 });
+    try jsonObjectPut(allocator, &qcfg, "rot_out", .{ .integer = 1 });
+    try jsonObjectPut(allocator, &qcfg, "col_seed", .{ .integer = @as(i64, QUANT_COL_SEED) });
+    try jsonObjectPut(allocator, &qcfg, "row_seed", .{ .integer = @as(i64, QUANT_ROW_SEED) });
+    const tile_arr = try allocator.alloc(JsonValue, 2);
+    tile_arr[0] = .{ .integer = 16 };
+    tile_arr[1] = .{ .integer = 16 };
+    try jsonObjectPut(allocator, &qcfg, "tile", .{ .array = tile_arr });
+    const req_arr = try allocator.alloc(JsonValue, 1);
+    req_arr[0] = try jsonString(allocator, codec.name);
+    try jsonObjectPut(allocator, &qcfg, "requires", .{ .array = req_arr });
+    try jsonObjectPut(allocator, &qcfg, "target_bpw", .{ .float = cfg.target_bpw });
+    try jsonObjectPutString(allocator, &qcfg, "rounding", "nearest");
+    try jsonObjectPut(allocator, &qcfg, "qad", .{ .boolean = false });
+    if (blk_k > 0) try jsonObjectPut(allocator, &qcfg, "blk_k", .{ .integer = @intCast(blk_k) });
+    try jsonObjectPut(allocator, &out_cfg.object, "quantization_config", .{ .object = qcfg });
+    qcfg = JsonObject.empty;
+    const cfg_path = try pathJoin(allocator, dst, "config.json");
+    defer allocator.free(cfg_path);
+    try atomicWriteJson(allocator, io, cfg_path, &out_cfg);
+
+    var report = JsonObject.empty;
+    errdefer {
+        var tmp = JsonValue{ .object = report };
+        tmp.deinit(allocator);
+    }
+    try jsonObjectPut(allocator, &report, "schema_version", .{ .integer = SCHEMA_VERSION });
+    try jsonObjectPutString(allocator, &report, "format_version", "6.2");
+    try jsonObjectPutString(allocator, &report, "codebook", "u24_trellis");
+    try jsonObjectPutString(allocator, &report, "codec", codec.name);
+    try jsonObjectPut(allocator, &report, "codec_id", .{ .integer = @intCast(codec.code_id) });
+    try jsonObjectPut(allocator, &report, "target_bpw", .{ .float = cfg.target_bpw });
+    try jsonObjectPut(allocator, &report, "actual_quant_bpw", .{ .float = actual_bpw });
+    try jsonObjectPut(allocator, &report, "quantized_layers", .{ .integer = @intCast(quantized_layers) });
+    try jsonObjectPut(allocator, &report, "non_quant_tensors", .{ .integer = @intCast(copied_tensors) });
+    try jsonObjectPut(allocator, &report, "weights", .{ .integer = @intCast(total_weights) });
+    if (quantSqnrDb(total_sumsq, total_sumerr)) |q| {
+        try jsonObjectPut(allocator, &report, "sqnr_db", .{ .float = q });
+    } else {
+        try jsonObjectPut(allocator, &report, "sqnr_db", .null);
+    }
+    try jsonObjectPut(allocator, &report, "qad", .{ .boolean = false });
+    const tensor_arr = try tensor_reports.toOwnedSlice(allocator);
+    try jsonObjectPut(allocator, &report, "tensors", .{ .array = tensor_arr });
+    const report_path = try pathJoin(allocator, dst, "hi2v6_report.json");
+    defer allocator.free(report_path);
+    var report_val = JsonValue{ .object = report };
+    try atomicWriteJson(allocator, io, report_path, &report_val);
+    if (progress) |p| {
+        const msg = try std.fmt.allocPrint(
+            allocator,
+            "wrote {d} quantized tensors at {d:.3} actual bpw ({s})",
+            .{ quantized_layers, actual_bpw, codec.name },
+        );
+        defer allocator.free(msg);
+        p.log(allocator, msg);
+    }
+    return report_val;
+}
+
+pub fn quantizeRunBackend() RunBackend {
+    return .{ .execute = quantizeRunBackendExecute };
+}
+
 pub fn executeRun(
     allocator: std.mem.Allocator,
     io: std.Io,
@@ -7247,13 +7866,76 @@ pub const JobStore = struct {
         self.* = undefined;
     }
 
+    pub fn queuedJobIds(
+        self: *JobStore,
+        allocator: std.mem.Allocator,
+        operation: ?[]const u8,
+    ) ![][]u8 {
+        var guard = try self.registryLock(allocator);
+        defer guard.release();
+        var reg = try loadJobRegistry(allocator, self.io, self.root);
+        defer reg.value.deinit(allocator);
+        const jobs = reg.value.getPtr("jobs") orelse return allocator.alloc([]u8, 0);
+        if (jobs.* != .object) return error.InvalidJobRegistry;
+        var ids = std.ArrayList([]u8).empty;
+        errdefer {
+            for (ids.items) |id| allocator.free(id);
+            ids.deinit(allocator);
+        }
+        var it = jobs.object.iterator();
+        while (it.next()) |entry| {
+            const row = entry.value_ptr;
+            const state = row.getString("state") orelse continue;
+            if (!std.mem.eql(u8, state, "queued")) continue;
+            if (operation) |op| {
+                const row_op = row.getString("operation") orelse continue;
+                if (!std.mem.eql(u8, row_op, op)) continue;
+            }
+            const jid = row.getString("job_id") orelse continue;
+            try ids.append(allocator, try allocator.dupe(u8, jid));
+        }
+        std.mem.sort([]u8, ids.items, {}, struct {
+            fn lt(_: void, a: []u8, b: []u8) bool {
+                return std.mem.order(u8, a, b) == .lt;
+            }
+        }.lt);
+        return try ids.toOwnedSlice(allocator);
+    }
+
+    pub fn failQueued(
+        self: *JobStore,
+        allocator: std.mem.Allocator,
+        job_id: []const u8,
+        error_type: []const u8,
+        message: []const u8,
+    ) !void {
+        try validateJobId(job_id);
+        var guard = try self.registryLock(allocator);
+        defer guard.release();
+        var reg = try loadJobRegistry(allocator, self.io, self.root);
+        defer reg.value.deinit(allocator);
+        const row = jobFindRow(&reg.value, job_id) orelse return error.UnknownJob;
+        if (rowIsTerminal(row)) return;
+        var err_obj = JsonObject.empty;
+        defer {
+            var tmp = JsonValue{ .object = err_obj };
+            tmp.deinit(allocator);
+        }
+        try jsonObjectPutString(allocator, &err_obj, "type", error_type);
+        try jsonObjectPutString(allocator, &err_obj, "message", message);
+        const err_val = JsonValue{ .object = err_obj };
+        if (!jsonFieldIsNull(row, "cancel_requested_at")) {
+            try self.finishJob(allocator, &reg.value, row, "cancelled", null, &err_val, null);
+        } else {
+            try self.finishJob(allocator, &reg.value, row, "failed", null, &err_val, null);
+        }
+        try saveJobRegistry(allocator, self.io, self.root, &reg);
+    }
+
     fn registryLock(self: *const JobStore, allocator: std.mem.Allocator) !LockGuard {
         const path = try pathJoin(allocator, self.root, ".jobs.lock");
         defer allocator.free(path);
-        return LockGuard.acquire(self.io, path) catch |err| switch (err) {
-            error.ResourceBusy => return error.StateBusy,
-            else => return err,
-        };
+        return LockGuard.acquireBlocking(self.io, path);
     }
 
     fn jobDir(self: *const JobStore, allocator: std.mem.Allocator, job_id: []const u8) ![]u8 {

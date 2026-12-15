@@ -1909,6 +1909,97 @@ fn resolveArtifactFileParent(policy: *const WorkspacePolicy, allocator: std.mem.
     }
 }
 
+pub fn dispatchJob(
+    _: ?*anyopaque,
+    allocator: std.mem.Allocator,
+    io: std.Io,
+    _: *JobStore,
+    _: []const u8,
+    operation: []const u8,
+    request: *const JsonValue,
+    progress: *Progress,
+) anyerror!JsonValue {
+    if (!std.mem.eql(u8, operation, "quantize")) return error.UnsupportedOperation;
+    var rc = try pipeline.configFromDict(allocator, request, null);
+    defer rc.deinit();
+    return pipeline.executeRun(allocator, io, &rc, pipeline.quantizeRunBackend(), progress, .{});
+}
+
+pub fn jobDispatcher() pipeline.JobDispatcher {
+    return .{ .dispatch = dispatchJob };
+}
+
+const QuantizeWorkerContext = struct {
+    io: std.Io,
+    jobs: *JobStore,
+    job_id: []u8,
+};
+
+fn quantizeWorkerMain(ctx: *QuantizeWorkerContext) void {
+    const alloc = std.heap.page_allocator;
+    defer {
+        alloc.free(ctx.job_id);
+        alloc.destroy(ctx);
+    }
+    _ = pipeline.superviseJob(
+        ctx.jobs,
+        alloc,
+        ctx.io,
+        ctx.job_id,
+        jobDispatcher(),
+        .{
+            .lease_poll_limit = std.math.maxInt(usize),
+            .lease_poll_sleep_ms = 100,
+        },
+    ) catch |err| {
+        ctx.jobs.failQueued(
+            alloc,
+            ctx.job_id,
+            @errorName(err),
+            "quantize worker failed before starting",
+        ) catch {};
+    };
+}
+
+pub fn startQuantizeWorker(jobs: *JobStore, io: std.Io, job_id: []const u8) !void {
+    const alloc = std.heap.page_allocator;
+    const job_copy = try alloc.dupe(u8, job_id);
+    const ctx = alloc.create(QuantizeWorkerContext) catch |err| {
+        alloc.free(job_copy);
+        return err;
+    };
+    ctx.* = .{
+        .io = io,
+        .jobs = jobs,
+        .job_id = job_copy,
+    };
+    const thread = std.Thread.spawn(.{}, quantizeWorkerMain, .{ctx}) catch |err| {
+        alloc.free(job_copy);
+        alloc.destroy(ctx);
+        _ = pipeline.superviseJob(
+            jobs,
+            alloc,
+            io,
+            job_id,
+            jobDispatcher(),
+            .{
+                .lease_poll_limit = std.math.maxInt(usize),
+                .lease_poll_sleep_ms = 100,
+            },
+        ) catch |supervise_err| {
+            jobs.failQueued(
+                alloc,
+                job_id,
+                @errorName(supervise_err),
+                "worker spawn failed; synchronous supervision failed",
+            ) catch {};
+            return err;
+        };
+        return;
+    };
+    thread.detach();
+}
+
 pub const McpServer = struct {
     io: std.Io,
     policy: *const WorkspacePolicy,
@@ -1931,13 +2022,26 @@ pub const McpServer = struct {
         if (info.kind != .dir or info.uid != pipeline.currentUid() or (info.mode & 0o777) != 0o700) {
             return error.InvalidJobRoot;
         }
-        return .{
+        var server = McpServer{
             .io = io,
             .policy = policy,
             .jobs = jobs,
             .enable_tasks = options.enable_tasks,
             .resolve_options = options.resolve_options,
         };
+        try server.recoverQueuedQuantizeJobs(allocator);
+        return server;
+    }
+
+    fn recoverQueuedQuantizeJobs(self: *McpServer, allocator: std.mem.Allocator) !void {
+        const ids = try self.jobs.queuedJobIds(allocator, "quantize");
+        defer {
+            for (ids) |id| allocator.free(id);
+            allocator.free(ids);
+        }
+        for (ids) |id| {
+            try startQuantizeWorker(self.jobs, self.io, id);
+        }
     }
 
     pub fn tools(_: *const McpServer) []const Tool {
@@ -2112,7 +2216,17 @@ pub const McpServer = struct {
         const key = try requireIdempotencyKey(obj);
         var normalized = try validateRecipe(self.policy, allocator, recipe);
         defer normalized.deinit(allocator);
-        return self.submitJob(allocator, "quantize", &normalized, key);
+        var handle = try self.submitJob(allocator, "quantize", &normalized, key);
+        errdefer handle.deinit(allocator);
+        const job_id = handle.getString("job_id") orelse return error.InvalidJobRecord;
+        const state = handle.getString("state") orelse "";
+        if (std.mem.eql(u8, state, "queued") or
+            std.mem.eql(u8, state, "running") or
+            std.mem.eql(u8, state, "cancelling"))
+        {
+            try startQuantizeWorker(self.jobs, self.io, job_id);
+        }
+        return handle;
     }
 
     fn toolEvaluate(self: *McpServer, allocator: std.mem.Allocator, arguments: *const JsonValue) !JsonValue {
@@ -2961,6 +3075,57 @@ fn testMakeTinyModel(allocator: std.mem.Allocator, io: std.Io, dir: []const u8) 
     try testWriteFile(io, st_path, bytes);
 }
 
+fn testMakeToyQuantModel(allocator: std.mem.Allocator, io: std.Io, dir: []const u8) !void {
+    try std.Io.Dir.cwd().createDirPath(io, dir);
+    const cfg_path = try pipeline.pathJoin(allocator, dir, "config.json");
+    defer allocator.free(cfg_path);
+    try testWriteFile(io, cfg_path, "{\"model_type\":\"qwen3\",\"architectures\":[\"Qwen3ForCausalLM\"],\"num_hidden_layers\":1,\"hidden_size\":128}");
+    const header = "{\"model.layers.0.self_attn.q_proj.weight\":{\"dtype\":\"F16\",\"shape\":[16,128],\"data_offsets\":[0,4096]},\"model.layers.0.input_layernorm.weight\":{\"dtype\":\"F16\",\"shape\":[128],\"data_offsets\":[4096,4352]}}";
+    const matrix_len: usize = 16 * 128 * 2;
+    const norm_len: usize = 128 * 2;
+    const bytes = try allocator.alloc(u8, 8 + header.len + matrix_len + norm_len);
+    defer allocator.free(bytes);
+    std.mem.writeInt(u64, bytes[0..8], @intCast(header.len), .little);
+    @memcpy(bytes[8 .. 8 + header.len], header);
+    const data_base = 8 + header.len;
+    for (0..16 * 128) |i| {
+        const centered: f32 = @as(f32, @floatFromInt(i % 37)) - 18.0;
+        const value: f16 = @floatCast(centered / 18.0);
+        std.mem.writeInt(u16, bytes[data_base + i * 2 ..][0..2], @bitCast(value), .little);
+    }
+    for (0..128) |i| {
+        const value: f16 = @floatCast(0.25 + @as(f32, @floatFromInt(i % 5)) * 0.1);
+        std.mem.writeInt(u16, bytes[data_base + matrix_len + i * 2 ..][0..2], @bitCast(value), .little);
+    }
+    const st_path = try pipeline.pathJoin(allocator, dir, "model.safetensors");
+    defer allocator.free(st_path);
+    try testWriteFile(io, st_path, bytes);
+}
+
+fn testWaitJobTerminal(
+    allocator: std.mem.Allocator,
+    io: std.Io,
+    store: *JobStore,
+    job_id: []const u8,
+) !JsonValue {
+    const start_ns = std.Io.Clock.awake.now(io).nanoseconds;
+    while (true) {
+        var record = try store.status(allocator, job_id, 0, pipeline.MAX_STATUS_EVENTS);
+        const state = record.getString("state") orelse "";
+        if (std.mem.eql(u8, state, "succeeded") or
+            std.mem.eql(u8, state, "failed") or
+            std.mem.eql(u8, state, "interrupted") or
+            std.mem.eql(u8, state, "cancelled"))
+        {
+            return record;
+        }
+        record.deinit(allocator);
+        const now_ns = std.Io.Clock.awake.now(io).nanoseconds;
+        if (now_ns - start_ns > 20_000_000_000) return error.TestTimeout;
+        io.sleep(std.Io.Duration.fromMilliseconds(10), .awake) catch {};
+    }
+}
+
 fn testParse(allocator: std.mem.Allocator, text: []const u8) !JsonValue {
     return pipeline.parseJson(allocator, text);
 }
@@ -3213,6 +3378,26 @@ test "mcp server resolves tools, plans, submits idempotent jobs, and cancels" {
         .err => return error.TestUnexpectedResult,
     }
 
+    var q_done = try testWaitJobTerminal(alloc, io, &store, q_job);
+    defer q_done.deinit(alloc);
+    try std.testing.expectEqualStrings("succeeded", q_done.getString("state").?);
+    try std.testing.expectEqual(@as(i64, 1), q_done.get("result").?.getInteger("quantized_layers").?);
+    try std.testing.expect(q_done.get("result").?.getFloat("actual_quant_bpw").? > 0.0);
+    const q_status_text = try std.fmt.allocPrint(alloc, "{{\"job_id\":\"{s}\"}}", .{q_job});
+    defer alloc.free(q_status_text);
+    var q_status_args = try testParse(alloc, q_status_text);
+    defer q_status_args.deinit(alloc);
+    var q_status_outcome = server.callTool(alloc, "hi2_status", &q_status_args);
+    switch (q_status_outcome) {
+        .ok => |*val| {
+            defer val.deinit(alloc);
+            try std.testing.expectEqualStrings("succeeded", val.getString("state").?);
+            try std.testing.expectEqual(@as(i64, 1), val.get("result").?.getInteger("quantized_layers").?);
+            try std.testing.expect(val.get("result").?.getFloat("actual_quant_bpw").? > 0.0);
+        },
+        .err => return error.TestUnexpectedResult,
+    }
+
     // Status and cancellation through tools.
     const status_text = try std.fmt.allocPrint(alloc, "{{\"job_id\":\"{s}\"}}", .{first_job});
     defer alloc.free(status_text);
@@ -3273,7 +3458,7 @@ test "mcp server resolves tools, plans, submits idempotent jobs, and cancels" {
     const queued_events = events_json.get("events").?.array;
     try std.testing.expect(queued_events.len >= 1);
     try std.testing.expectEqualStrings("queued", queued_events[0].getString("status").?);
-    try std.testing.expectEqual(queued_events[0].getInteger("cursor").?, events_json.getInteger("next_cursor").?);
+    try std.testing.expectEqual(queued_events[queued_events.len - 1].getInteger("cursor").?, events_json.getInteger("next_cursor").?);
 
     const log_uri = try jobResourceUri(alloc, q_job, "log");
     defer alloc.free(log_uri);
@@ -3281,8 +3466,9 @@ test "mcp server resolves tools, plans, submits idempotent jobs, and cancels" {
     defer alloc.free(log_text);
     var log_json = try pipeline.parseJson(alloc, log_text);
     defer log_json.deinit(alloc);
+    try std.testing.expect(log_json.get("available") == null);
     try std.testing.expectEqualStrings("", log_json.getString("data").?);
-    try std.testing.expect(!log_json.getBool("available").?);
+    try std.testing.expect(log_json.getBool("eof").?);
 
     const manifest_path = try pipeline.pathJoin(alloc, artifact_dir, "hi2_run.json");
     defer alloc.free(manifest_path);
@@ -3335,6 +3521,20 @@ test "mcp server resolves tools, plans, submits idempotent jobs, and cancels" {
     defer list_json.deinit(alloc);
     try std.testing.expectEqual(@as(usize, 2), list_json.array.len);
 
+    var q_get = try tasks.get(alloc, ok_ctx, q_job);
+    switch (q_get) {
+        .ok => |*val| {
+            defer val.deinit(alloc);
+            try std.testing.expectEqualStrings("complete", val.getString("resultType").?);
+            try std.testing.expectEqualStrings("completed", val.getString("status").?);
+            const result = val.get("result") orelse return error.TestUnexpectedResult;
+            try std.testing.expect(!result.getBool("isError").?);
+            const structured = result.get("structuredContent").?;
+            try std.testing.expectEqualStrings("succeeded", structured.getString("state").?);
+            try std.testing.expectEqual(@as(i64, 1), structured.get("result").?.getInteger("quantized_layers").?);
+        },
+        .err => return error.TestUnexpectedResult,
+    }
     var cancel_tasks = try tasks.cancel(alloc, ok_ctx, q_job);
     switch (cancel_tasks) {
         .ok => |*val| {
@@ -3393,7 +3593,7 @@ test "mcp server resolves tools, plans, submits idempotent jobs, and cancels" {
             defer val.deinit(alloc);
             try std.testing.expectEqualStrings("task", val.getString("resultType").?);
             try std.testing.expectEqualStrings(q_job, val.getString("taskId").?);
-            try std.testing.expectEqualStrings("cancelled", val.getString("status").?);
+            try std.testing.expectEqualStrings("completed", val.getString("status").?);
             try std.testing.expect(val.get("result") == null);
         },
     }
@@ -3902,6 +4102,11 @@ test "json-rpc session serves initialize tools resources and jobs over stdio fra
     }
     defer alloc.free(job_id);
 
+    var done = try testWaitJobTerminal(alloc, io, &store, job_id);
+    defer done.deinit(alloc);
+    try std.testing.expectEqualStrings("succeeded", done.getString("state").?);
+    try std.testing.expectEqual(@as(i64, 1), done.get("result").?.getInteger("quantized_layers").?);
+
     {
         const response = (try session.handleLine(alloc, "{\"jsonrpc\":\"2.0\",\"id\":8,\"method\":\"resources/list\"}")).?;
         defer alloc.free(response);
@@ -3943,7 +4148,8 @@ test "json-rpc session serves initialize tools resources and jobs over stdio fra
         var status_doc = try pipeline.parseJson(alloc, contents[0].getString("text").?);
         defer status_doc.deinit(alloc);
         try std.testing.expectEqualStrings(job_id, status_doc.getString("job_id").?);
-        try std.testing.expectEqualStrings("queued", status_doc.getString("state").?);
+        try std.testing.expectEqualStrings("succeeded", status_doc.getString("state").?);
+        try std.testing.expectEqual(@as(i64, 1), status_doc.get("result").?.getInteger("quantized_layers").?);
     }
 
     {
@@ -3971,7 +4177,8 @@ test "json-rpc session serves initialize tools resources and jobs over stdio fra
         defer doc.deinit(alloc);
         const structured = doc.get("result").?.get("structuredContent").?;
         try std.testing.expectEqualStrings(job_id, structured.getString("job_id").?);
-        try std.testing.expectEqualStrings("queued", structured.getString("state").?);
+        try std.testing.expectEqualStrings("succeeded", structured.getString("state").?);
+        try std.testing.expectEqual(@as(i64, 1), structured.get("result").?.getInteger("quantized_layers").?);
     }
 
     {
@@ -3987,8 +4194,8 @@ test "json-rpc session serves initialize tools resources and jobs over stdio fra
         defer doc.deinit(alloc);
         const structured = doc.get("result").?.get("structuredContent").?;
         try std.testing.expectEqualStrings(job_id, structured.getString("job_id").?);
-        try std.testing.expectEqualStrings("cancelled", structured.getString("state").?);
-        try std.testing.expectEqualStrings("cancelled", structured.getString("cancellation").?);
+        try std.testing.expectEqualStrings("succeeded", structured.getString("state").?);
+        try std.testing.expectEqualStrings("already_finished", structured.getString("cancellation").?);
     }
 
     {
@@ -4008,4 +4215,312 @@ test "json-rpc session serves initialize tools resources and jobs over stdio fra
         try std.testing.expect(doc.get("result").?.* == .object);
         try std.testing.expect(session.shutdown_requested);
     }
+}
+
+test "hi2_quantize toy model executes through MCP with receipt result and manifest" {
+    const alloc = std.testing.allocator;
+    const io = std.testing.io;
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    const root = try tmp.dir.realPathFileAlloc(io, ".", alloc);
+    defer alloc.free(root);
+    const model_root = try pipeline.pathJoin(alloc, root, "models");
+    defer alloc.free(model_root);
+    const model_dir = try pipeline.pathJoin(alloc, model_root, "toy");
+    defer alloc.free(model_dir);
+    const out_root = try pipeline.pathJoin(alloc, root, "outputs");
+    defer alloc.free(out_root);
+    const state_root = try pipeline.pathJoin(alloc, root, "state");
+    defer alloc.free(state_root);
+    try testMakeToyQuantModel(alloc, io, model_dir);
+    try std.Io.Dir.cwd().createDirPath(io, out_root);
+    var policy = try WorkspacePolicy.init(alloc, io, &.{model_root}, &.{}, &.{out_root}, state_root);
+    defer policy.deinit();
+    const jobs_root = try pipeline.pathJoin(alloc, state_root, "jobs");
+    defer alloc.free(jobs_root);
+    var store = try JobStore.init(alloc, io, jobs_root);
+    defer store.deinit();
+    var server = try McpServer.init(alloc, io, &policy, &store, .{});
+
+    const dst = try pipeline.pathJoin(alloc, out_root, "toy-hi2");
+    defer alloc.free(dst);
+    const q_text = try std.fmt.allocPrint(
+        alloc,
+        "{{\"recipe\":{{\"schema_version\":1,\"config\":{{\"src\":\"{s}\",\"dst\":\"{s}\",\"devices\":[\"cpu\"],\"qad\":false,\"verify\":false,\"allow_nonproduction\":true,\"target_bpw\":3.5}}}},\"idempotency_key\":\"toy-exec\"}}",
+        .{ model_dir, dst },
+    );
+    defer alloc.free(q_text);
+    var q_args = try testParse(alloc, q_text);
+    defer q_args.deinit(alloc);
+    var q_outcome = server.callTool(alloc, "hi2_quantize", &q_args);
+    const job_id = switch (q_outcome) {
+        .ok => |*val| blk: {
+            defer val.deinit(alloc);
+            try std.testing.expectEqualStrings("queued", val.getString("state").?);
+            try std.testing.expectEqualStrings("quantize", val.getString("operation").?);
+            break :blk try alloc.dupe(u8, val.getString("job_id").?);
+        },
+        .err => return error.TestUnexpectedResult,
+    };
+    defer alloc.free(job_id);
+
+    var done = try testWaitJobTerminal(alloc, io, &store, job_id);
+    defer done.deinit(alloc);
+    try std.testing.expectEqualStrings("succeeded", done.getString("state").?);
+    const result = done.get("result").?;
+    try std.testing.expectEqual(@as(i64, 1), result.getInteger("quantized_layers").?);
+    try std.testing.expectEqual(@as(i64, 1), result.getInteger("non_quant_tensors").?);
+    try std.testing.expectEqualStrings("u24_p4sum_k3p25", result.getString("codec").?);
+    try std.testing.expect(result.getFloat("actual_quant_bpw").? > 3.0);
+    try std.testing.expect(result.getFloat("sqnr_db").? > 0.0);
+
+    const status_text = try std.fmt.allocPrint(alloc, "{{\"job_id\":\"{s}\"}}", .{job_id});
+    defer alloc.free(status_text);
+    var status_args = try testParse(alloc, status_text);
+    defer status_args.deinit(alloc);
+    var status_outcome = server.callTool(alloc, "hi2_status", &status_args);
+    switch (status_outcome) {
+        .ok => |*val| {
+            defer val.deinit(alloc);
+            try std.testing.expectEqualStrings("succeeded", val.getString("state").?);
+            try std.testing.expectEqual(@as(i64, 1), val.get("result").?.getInteger("quantized_layers").?);
+            try std.testing.expectEqualStrings("u24_p4sum_k3p25", val.get("result").?.getString("codec").?);
+        },
+        .err => return error.TestUnexpectedResult,
+    }
+
+    const job_dir = try pipeline.pathJoin(alloc, jobs_root, job_id);
+    defer alloc.free(job_dir);
+    const receipt_path = try pipeline.pathJoin(alloc, job_dir, "receipt.json");
+    defer alloc.free(receipt_path);
+    var receipt = try pipeline.readJsonFile(alloc, io, receipt_path, 64 * 1024 * 1024);
+    defer receipt.deinit(alloc);
+    try std.testing.expectEqual(@as(i64, 1), receipt.getInteger("schema_version").?);
+    try std.testing.expectEqualStrings(job_id, receipt.getString("job_id").?);
+    try std.testing.expectEqual(@as(usize, 32), receipt.getString("token").?.len);
+    try std.testing.expectEqualStrings("succeeded", receipt.getString("state").?);
+    try std.testing.expect(receipt.get("error").?.isNull());
+    try std.testing.expectEqual(@as(i64, 1), receipt.get("result").?.getInteger("quantized_layers").?);
+    const worker_log = try pipeline.pathJoin(alloc, job_dir, "worker.log");
+    defer alloc.free(worker_log);
+    try std.testing.expect(try pipeline.pathIsFile(io, alloc, worker_log));
+
+    const manifest_path = try pipeline.pathJoin(alloc, dst, "hi2_run.json");
+    defer alloc.free(manifest_path);
+    try std.testing.expect(try pipeline.pathIsFile(io, alloc, manifest_path));
+    var manifest = try pipeline.readJsonFile(alloc, io, manifest_path, 64 * 1024 * 1024);
+    defer manifest.deinit(alloc);
+    try std.testing.expectEqualStrings("succeeded", manifest.getString("state").?);
+    try std.testing.expectEqual(@as(i64, 1), manifest.get("result").?.getInteger("quantized_layers").?);
+
+    const model_out = try pipeline.pathJoin(alloc, dst, "model.safetensors");
+    defer alloc.free(model_out);
+    try std.testing.expect(try pipeline.pathIsFile(io, alloc, model_out));
+    const cfg_path = try pipeline.pathJoin(alloc, dst, "config.json");
+    defer alloc.free(cfg_path);
+    var out_cfg = try pipeline.readJsonFile(alloc, io, cfg_path, 64 * 1024 * 1024);
+    defer out_cfg.deinit(alloc);
+    const qcfg = out_cfg.get("quantization_config") orelse return error.TestUnexpectedResult;
+    try std.testing.expectEqualStrings("hi2", qcfg.getString("quant_method").?);
+    try std.testing.expectEqualStrings("6.2", qcfg.getString("format_version").?);
+    try std.testing.expectEqualStrings("u24_trellis", qcfg.getString("codebook").?);
+    try std.testing.expectEqualStrings("u24_p4sum_k3p25", qcfg.get("requires").?.array[0].asString().?);
+    try std.testing.expectEqual(@as(i64, 128), qcfg.getInteger("blk_k").?);
+    const report_path = try pipeline.pathJoin(alloc, dst, "hi2v6_report.json");
+    defer alloc.free(report_path);
+    var report = try pipeline.readJsonFile(alloc, io, report_path, 64 * 1024 * 1024);
+    defer report.deinit(alloc);
+    try std.testing.expectEqualStrings("u24_p4sum_k3p25", report.getString("codec").?);
+    try std.testing.expectEqual(@as(i64, 1), report.getInteger("quantized_layers").?);
+
+    var cp = try pipeline.Checkpoint.open(alloc, io, dst);
+    defer cp.deinit();
+    for ([_][]const u8{
+        "model.layers.0.self_attn.q_proj.hi2v6_codes",
+        "model.layers.0.self_attn.q_proj.hi2v6_tile_off",
+        "model.layers.0.self_attn.q_proj.hi2v6_tile_code_id",
+        "model.layers.0.self_attn.q_proj.hi2v6_row_scale",
+        "model.layers.0.self_attn.q_proj.hi2v6_blk_scale",
+    }) |field_name| {
+        try std.testing.expect(cp.weight_map.get(field_name) != null);
+    }
+    try std.testing.expect(cp.weight_map.get("model.layers.0.self_attn.q_proj.weight") == null);
+    try std.testing.expect(cp.weight_map.get("model.layers.0.input_layernorm.weight") != null);
+}
+
+test "hi2_quantize malformed config fails queued job instead of hanging" {
+    const alloc = std.testing.allocator;
+    const io = std.testing.io;
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    const root = try tmp.dir.realPathFileAlloc(io, ".", alloc);
+    defer alloc.free(root);
+    const model_root = try pipeline.pathJoin(alloc, root, "models");
+    defer alloc.free(model_root);
+    const model_dir = try pipeline.pathJoin(alloc, model_root, "toy");
+    defer alloc.free(model_dir);
+    const out_root = try pipeline.pathJoin(alloc, root, "outputs");
+    defer alloc.free(out_root);
+    const state_root = try pipeline.pathJoin(alloc, root, "state");
+    defer alloc.free(state_root);
+    try testMakeToyQuantModel(alloc, io, model_dir);
+    try std.Io.Dir.cwd().createDirPath(io, out_root);
+    var policy = try WorkspacePolicy.init(alloc, io, &.{model_root}, &.{}, &.{out_root}, state_root);
+    defer policy.deinit();
+    const jobs_root = try pipeline.pathJoin(alloc, state_root, "jobs");
+    defer alloc.free(jobs_root);
+    var store = try JobStore.init(alloc, io, jobs_root);
+    defer store.deinit();
+    var server = try McpServer.init(alloc, io, &policy, &store, .{});
+    const dst = try pipeline.pathJoin(alloc, out_root, "bad-queued");
+    defer alloc.free(dst);
+
+    const bad_text = try std.fmt.allocPrint(
+        alloc,
+        "{{\"recipe\":{{\"schema_version\":1,\"config\":{{\"src\":\"{s}\",\"dst\":\"{s}\",\"devices\":[\"cpu\"],\"qad\":false,\"verify\":false,\"allow_nonproduction\":true,\"target_bpw\":0}}}},\"idempotency_key\":\"bad-input\"}}",
+        .{ model_dir, dst },
+    );
+    defer alloc.free(bad_text);
+    var bad_args = try testParse(alloc, bad_text);
+    defer bad_args.deinit(alloc);
+    const bad_outcome = server.callTool(alloc, "hi2_quantize", &bad_args);
+    try std.testing.expect(bad_outcome == .err);
+    try std.testing.expectEqualStrings("invalid_request", bad_outcome.err.code);
+    {
+        const queued = try store.queuedJobIds(alloc, null);
+        defer {
+            for (queued) |id| alloc.free(id);
+            alloc.free(queued);
+        }
+        try std.testing.expectEqual(@as(usize, 0), queued.len);
+    }
+
+    const recipe_text = try std.fmt.allocPrint(
+        alloc,
+        "{{\"schema_version\":1,\"config\":{{\"src\":\"{s}\",\"dst\":\"{s}\",\"devices\":[\"cpu\"],\"qad\":false,\"verify\":false,\"allow_nonproduction\":true,\"target_bpw\":3.5}}}}",
+        .{ model_dir, dst },
+    );
+    defer alloc.free(recipe_text);
+    var recipe_doc = try testParse(alloc, recipe_text);
+    defer recipe_doc.deinit(alloc);
+    var normalized = try validateRecipe(&policy, alloc, &recipe_doc);
+    defer normalized.deinit(alloc);
+    var record = try store.submit(alloc, "quantize", &normalized, "malformed-queued");
+    defer record.deinit(alloc);
+    const job_id = try alloc.dupe(u8, record.getString("job_id").?);
+    defer alloc.free(job_id);
+    try std.testing.expectEqualStrings("queued", record.getString("state").?);
+
+    const registry_path = try pipeline.pathJoin(alloc, jobs_root, "jobs.json");
+    defer alloc.free(registry_path);
+    var registry = try pipeline.readJsonFile(alloc, io, registry_path, 512 * 1024 * 1024);
+    defer registry.deinit(alloc);
+    const jobs_ptr = registry.getPtr("jobs") orelse return error.TestUnexpectedResult;
+    const row_ptr = jobs_ptr.getPtr(job_id) orelse return error.TestUnexpectedResult;
+    const request_ptr = row_ptr.getPtr("request") orelse return error.TestUnexpectedResult;
+    try pipeline.jsonObjectPut(alloc, &request_ptr.object, "schema_version", .{ .integer = 2 });
+    try pipeline.atomicWriteJson(alloc, io, registry_path, &registry);
+
+    var recovered_server = try McpServer.init(alloc, io, &policy, &store, .{});
+    const status_text = try std.fmt.allocPrint(alloc, "{{\"job_id\":\"{s}\"}}", .{job_id});
+    defer alloc.free(status_text);
+    var status_args = try testParse(alloc, status_text);
+    defer status_args.deinit(alloc);
+    var status_outcome = recovered_server.callTool(alloc, "hi2_status", &status_args);
+    switch (status_outcome) {
+        .ok => |*val| {
+            defer val.deinit(alloc);
+            try std.testing.expectEqualStrings(job_id, val.getString("job_id").?);
+        },
+        .err => return error.TestUnexpectedResult,
+    }
+
+    var failed = try testWaitJobTerminal(alloc, io, &store, job_id);
+    defer failed.deinit(alloc);
+    try std.testing.expectEqualStrings("failed", failed.getString("state").?);
+    try std.testing.expectEqualStrings("InvalidRecipeDocument", failed.get("error").?.getString("type").?);
+    const job_dir = try pipeline.pathJoin(alloc, jobs_root, job_id);
+    defer alloc.free(job_dir);
+    const receipt_path = try pipeline.pathJoin(alloc, job_dir, "receipt.json");
+    defer alloc.free(receipt_path);
+    var receipt = try pipeline.readJsonFile(alloc, io, receipt_path, 64 * 1024 * 1024);
+    defer receipt.deinit(alloc);
+    try std.testing.expectEqualStrings("failed", receipt.getString("state").?);
+    try std.testing.expectEqualStrings("InvalidRecipeDocument", receipt.get("error").?.getString("type").?);
+    const worker_log = try pipeline.pathJoin(alloc, job_dir, "worker.log");
+    defer alloc.free(worker_log);
+    try std.testing.expect(try pipeline.pathIsFile(io, alloc, worker_log));
+    {
+        const queued = try store.queuedJobIds(alloc, null);
+        defer {
+            for (queued) |id| alloc.free(id);
+            alloc.free(queued);
+        }
+        try std.testing.expectEqual(@as(usize, 0), queued.len);
+    }
+}
+
+test "queued quantize job recovers on MCP restart" {
+    const alloc = std.testing.allocator;
+    const io = std.testing.io;
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    const root = try tmp.dir.realPathFileAlloc(io, ".", alloc);
+    defer alloc.free(root);
+    const model_root = try pipeline.pathJoin(alloc, root, "models");
+    defer alloc.free(model_root);
+    const model_dir = try pipeline.pathJoin(alloc, model_root, "toy");
+    defer alloc.free(model_dir);
+    const out_root = try pipeline.pathJoin(alloc, root, "outputs");
+    defer alloc.free(out_root);
+    const state_root = try pipeline.pathJoin(alloc, root, "state");
+    defer alloc.free(state_root);
+    try testMakeToyQuantModel(alloc, io, model_dir);
+    try std.Io.Dir.cwd().createDirPath(io, out_root);
+    var policy = try WorkspacePolicy.init(alloc, io, &.{model_root}, &.{}, &.{out_root}, state_root);
+    defer policy.deinit();
+    const jobs_root = try pipeline.pathJoin(alloc, state_root, "jobs");
+    defer alloc.free(jobs_root);
+    var store = try JobStore.init(alloc, io, jobs_root);
+    defer store.deinit();
+    const dst = try pipeline.pathJoin(alloc, out_root, "recovered");
+    defer alloc.free(dst);
+    const recipe_text = try std.fmt.allocPrint(
+        alloc,
+        "{{\"schema_version\":1,\"config\":{{\"src\":\"{s}\",\"dst\":\"{s}\",\"devices\":[\"cpu\"],\"qad\":false,\"verify\":false,\"allow_nonproduction\":true,\"target_bpw\":3.5}}}}",
+        .{ model_dir, dst },
+    );
+    defer alloc.free(recipe_text);
+    var recipe_doc = try testParse(alloc, recipe_text);
+    defer recipe_doc.deinit(alloc);
+    var normalized = try validateRecipe(&policy, alloc, &recipe_doc);
+    defer normalized.deinit(alloc);
+    var record = try store.submit(alloc, "quantize", &normalized, "recover-key");
+    defer record.deinit(alloc);
+    const job_id = try alloc.dupe(u8, record.getString("job_id").?);
+    defer alloc.free(job_id);
+    try std.testing.expectEqualStrings("queued", record.getString("state").?);
+
+    var recovered_server = try McpServer.init(alloc, io, &policy, &store, .{});
+    var done = try testWaitJobTerminal(alloc, io, &store, job_id);
+    defer done.deinit(alloc);
+    try std.testing.expectEqualStrings("succeeded", done.getString("state").?);
+    try std.testing.expectEqual(@as(i64, 1), done.get("result").?.getInteger("quantized_layers").?);
+
+    const status_text = try std.fmt.allocPrint(alloc, "{{\"job_id\":\"{s}\"}}", .{job_id});
+    defer alloc.free(status_text);
+    var status_args = try testParse(alloc, status_text);
+    defer status_args.deinit(alloc);
+    var status_outcome = recovered_server.callTool(alloc, "hi2_status", &status_args);
+    switch (status_outcome) {
+        .ok => |*val| {
+            defer val.deinit(alloc);
+            try std.testing.expectEqualStrings("succeeded", val.getString("state").?);
+            try std.testing.expectEqual(@as(i64, 1), val.get("result").?.getInteger("quantized_layers").?);
+        },
+        .err => return error.TestUnexpectedResult,
+    }
+    const model_out = try pipeline.pathJoin(alloc, dst, "model.safetensors");
+    defer alloc.free(model_out);
+    try std.testing.expect(try pipeline.pathIsFile(io, alloc, model_out));
 }

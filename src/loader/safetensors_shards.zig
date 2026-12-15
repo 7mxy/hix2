@@ -161,6 +161,18 @@ pub fn writeShards(
     fields: []const sw.Field,
     budget_bytes: usize,
 ) !Plan {
+    return writeShardsWithMetadata(allocator, io, out_dir, fields, budget_bytes, &.{});
+}
+
+/// Same as `writeShards`, embedding `metadata` in every shard header.
+pub fn writeShardsWithMetadata(
+    allocator: std.mem.Allocator,
+    io: std.Io,
+    out_dir: []const u8,
+    fields: []const sw.Field,
+    budget_bytes: usize,
+    metadata: []const sw.MetadataEntry,
+) !Plan {
     var plan = try planShards(allocator, fields, budget_bytes);
     errdefer plan.deinit();
 
@@ -169,7 +181,13 @@ pub fn writeShards(
         const shard_name = try shardFileName(&name_buf, shard_index, plan.shards.len);
         const shard_path = try std.fs.path.join(allocator, &.{ out_dir, shard_name });
         defer allocator.free(shard_path);
-        try sw.write(allocator, io, shard_path, fields[range.field_start..range.field_end]);
+        try sw.writeWithMetadata(
+            allocator,
+            io,
+            shard_path,
+            fields[range.field_start..range.field_end],
+            metadata,
+        );
     }
 
     try writeIndexFile(allocator, io, out_dir, fields, &plan);

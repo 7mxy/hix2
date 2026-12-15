@@ -129,6 +129,8 @@ pub fn build(b: *std.Build) void {
         .optimize = optimize,
     });
     port_hi4.addImport("kir_compute", kir_compute);
+    port_hi4.addImport("safetensors_write", sfw);
+    port_hi4.addImport("safetensors_shards", sf_shards);
     const port_qad_v6 = b.createModule(.{
         .root_source_file = b.path("../../src/quantizer/port/qad_v6.zig"),
         .target = target,
@@ -147,6 +149,12 @@ pub fn build(b: *std.Build) void {
         .target = target,
         .optimize = optimize,
     });
+    const port_pipeline = b.createModule(.{
+        .root_source_file = b.path("../../src/quantizer/port/pipeline.zig"),
+        .target = target,
+        .optimize = optimize,
+        .link_libc = true,
+    });
     const port_mod = b.createModule(.{
         .root_source_file = b.path("../../src/quantizer/port/mod.zig"),
         .target = target,
@@ -156,6 +164,7 @@ pub fn build(b: *std.Build) void {
     port_mod.addImport("hi2_v5", hi2_v5);
     port_mod.addImport("hi2_v6", v6);
     port_mod.addImport("safetensors_write", sfw);
+    port_mod.addImport("safetensors_shards", sf_shards);
     // The root executable also pulls hi2_v62, which owns
     // src/quantizer/kir_compute.zig through a relative import. Give the
     // aggregate port module an isolated copy so both can share one build.
@@ -249,6 +258,8 @@ pub fn build(b: *std.Build) void {
     test_step.dependOn(&b.addRunArtifact(port_calib_tests).step);
     const port_moe_transform_tests = b.addTest(.{ .root_module = port_moe_transform });
     test_step.dependOn(&b.addRunArtifact(port_moe_transform_tests).step);
+    const port_pipeline_tests = b.addTest(.{ .root_module = port_pipeline });
+    test_step.dependOn(&b.addRunArtifact(port_pipeline_tests).step);
     const port_v5_tests = b.addTest(.{ .root_module = port_v5 });
     test_step.dependOn(&b.addRunArtifact(port_v5_tests).step);
     const port_hi4_tests = b.addTest(.{ .root_module = port_hi4 });

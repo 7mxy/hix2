@@ -20,14 +20,18 @@
 //!
 //! Module gate (module-root rules prevent plain `zig test <file>` from
 //! importing shared modules):
-//!   zig test --dep kir_compute --dep hi2_v6 --dep hi2_v6_profiles \
+//!   zig test --dep kir_compute --dep safetensors_write \
+//!     --dep safetensors_shards \
 //!     -Mroot=src/quantizer/port/hi4.zig \
 //!     -Mkir_compute=src/quantizer/kir_compute.zig \
-//!     --dep hi2_v6 -Mhi2_v6_profiles=src/loader/hi2_v6_profiles.zig \
-//!     -Mhi2_v6=src/loader/hi2_v6.zig
+//!     -Msafetensors_write=src/loader/safetensors_write.zig \
+//!     --dep safetensors_write \
+//!     -Msafetensors_shards=src/loader/safetensors_shards.zig
 
 const std = @import("std");
 const kir = @import("kir_compute");
+const sw = @import("safetensors_write");
+const shards = @import("safetensors_shards");
 
 pub const HI4_VERSION: []const u8 = "hi4-v0";
 pub const HI4_QUANT_METHOD: []const u8 = "hi4";
@@ -2054,8 +2058,36 @@ pub const SafetensorsMetadataEntry = struct {
     value: []const u8,
 };
 
-/// Writes a set of tensor fields as a safetensors container, preserving the
-/// HI4 field dtypes (including F8_E4M3 group scales) and optional metadata.
+fn toWriterFields(allocator: std.mem.Allocator, fields: []const TensorField) ![]sw.Field {
+    const out = try allocator.alloc(sw.Field, fields.len);
+    errdefer allocator.free(out);
+    for (fields, 0..) |*field, i| {
+        try field.validateBytes();
+        out[i] = .{
+            .name = field.name,
+            .dtype = field.dtype.safetensorsName(),
+            .shape = field.shape,
+            .data = field.data,
+        };
+    }
+    return out;
+}
+
+fn toWriterMetadata(
+    allocator: std.mem.Allocator,
+    metadata: []const SafetensorsMetadataEntry,
+) ![]sw.MetadataEntry {
+    const out = try allocator.alloc(sw.MetadataEntry, metadata.len);
+    errdefer allocator.free(out);
+    for (metadata, 0..) |entry, i| {
+        out[i] = .{ .key = entry.key, .value = entry.value };
+    }
+    return out;
+}
+
+/// Writes a set of tensor fields as a safetensors container through the shared
+/// writer, preserving the HI4 field dtypes (including F8_E4M3 group scales)
+/// and optional metadata.
 pub fn writeTensorFieldsSafetensors(
     allocator: std.mem.Allocator,
     io: std.Io,
@@ -2063,57 +2095,36 @@ pub fn writeTensorFieldsSafetensors(
     fields: []const TensorField,
     metadata: []const SafetensorsMetadataEntry,
 ) !void {
-    var header = std.Io.Writer.Allocating.init(allocator);
-    defer header.deinit();
-    var jw: std.json.Stringify = .{
-        .writer = &header.writer,
-        .options = .{},
-    };
-    try jw.beginObject();
-    if (metadata.len != 0) {
-        try jw.objectField("__metadata__");
-        try jw.beginObject();
-        for (metadata) |entry| {
-            try jw.objectField(entry.key);
-            try jw.write(entry.value);
-        }
-        try jw.endObject();
-    }
-    var offset: u64 = 0;
-    for (fields) |*field| {
-        try field.validateBytes();
-        const len: u64 = @intCast(field.data.len);
-        const end = try addU64(offset, len);
-        try jw.objectField(field.name);
-        try jw.beginObject();
-        try jw.objectField("dtype");
-        try jw.write(field.dtype.safetensorsName());
-        try jw.objectField("shape");
-        try jw.beginArray();
-        for (field.shape) |dim| try jw.write(dim);
-        try jw.endArray();
-        try jw.objectField("data_offsets");
-        try jw.beginArray();
-        try jw.write(offset);
-        try jw.write(end);
-        try jw.endArray();
-        try jw.endObject();
-        offset = end;
-    }
-    try jw.endObject();
+    const writer_fields = try toWriterFields(allocator, fields);
+    defer allocator.free(writer_fields);
+    const writer_metadata = try toWriterMetadata(allocator, metadata);
+    defer allocator.free(writer_metadata);
+    try sw.writeWithMetadata(allocator, io, path, writer_fields, writer_metadata);
+}
 
-    const header_bytes = header.written();
-    if (header_bytes.len > std.math.maxInt(u64)) return error.InvalidHi4Shape;
-    var len_buf: [8]u8 = undefined;
-    std.mem.writeInt(u64, &len_buf, @intCast(header_bytes.len), .little);
-    const file = if (std.fs.path.isAbsolute(path))
-        try std.Io.Dir.createFileAbsolute(io, path, .{})
-    else
-        try std.Io.Dir.cwd().createFile(io, path, .{});
-    defer file.close(io);
-    try file.writeStreamingAll(io, &len_buf);
-    try file.writeStreamingAll(io, header_bytes);
-    for (fields) |field| try file.writeStreamingAll(io, field.data);
+/// Writes a set of tensor fields as sharded safetensors files plus
+/// `model.safetensors.index.json` through the shared sharded writer. Returns
+/// the owned shard plan; call `deinit` on it.
+pub fn writeTensorFieldsSafetensorsSharded(
+    allocator: std.mem.Allocator,
+    io: std.Io,
+    out_dir: []const u8,
+    fields: []const TensorField,
+    metadata: []const SafetensorsMetadataEntry,
+    budget_bytes: usize,
+) !shards.Plan {
+    const writer_fields = try toWriterFields(allocator, fields);
+    defer allocator.free(writer_fields);
+    const writer_metadata = try toWriterMetadata(allocator, metadata);
+    defer allocator.free(writer_metadata);
+    return shards.writeShardsWithMetadata(
+        allocator,
+        io,
+        out_dir,
+        writer_fields,
+        budget_bytes,
+        writer_metadata,
+    );
 }
 
 fn appendTensorField(
@@ -4217,4 +4228,263 @@ test "hi4 public helpers and declarations" {
     try std.testing.expectError(error.UnsupportedFieldDType, FieldDType.fromSafetensorsName("NOPE"));
 
     std.testing.refAllDecls(@This());
+}
+
+const TestSafetensorsFields = struct {
+    arena: std.heap.ArenaAllocator,
+    fields: []TensorField,
+
+    fn deinit(self: *TestSafetensorsFields) void {
+        self.arena.deinit();
+        self.* = undefined;
+    }
+};
+
+fn appendTestSafetensorsFile(
+    allocator: std.mem.Allocator,
+    io: std.Io,
+    path: []const u8,
+    list: *std.ArrayList(TensorField),
+) !void {
+    const bytes = try std.Io.Dir.cwd().readFileAlloc(io, path, allocator, .limited(1 << 30));
+    if (bytes.len < 8) return error.InvalidSafetensors;
+    const header_len_u64 = std.mem.readInt(u64, bytes[0..8], .little);
+    if (header_len_u64 > 256 * 1024 * 1024) return error.InvalidSafetensors;
+    const header_len: usize = @intCast(header_len_u64);
+    if (8 + header_len > bytes.len) return error.InvalidSafetensors;
+    const payload_start = 8 + header_len;
+
+    const parsed = try std.json.parseFromSlice(
+        std.json.Value,
+        allocator,
+        bytes[8..payload_start],
+        .{},
+    );
+    const root = switch (parsed.value) {
+        .object => |obj| obj,
+        else => return error.InvalidSafetensors,
+    };
+    var it = root.iterator();
+    while (it.next()) |entry| {
+        const name = entry.key_ptr.*;
+        if (std.mem.eql(u8, name, "__metadata__")) continue;
+        const obj = switch (entry.value_ptr.*) {
+            .object => |o| o,
+            else => return error.InvalidSafetensors,
+        };
+        const dtype_str = switch (obj.get("dtype") orelse return error.InvalidSafetensors) {
+            .string => |s| s,
+            else => return error.InvalidSafetensors,
+        };
+        const shape_arr = switch (obj.get("shape") orelse return error.InvalidSafetensors) {
+            .array => |a| a,
+            else => return error.InvalidSafetensors,
+        };
+        const shape = try allocator.alloc(usize, shape_arr.items.len);
+        for (shape_arr.items, 0..) |dim_v, i| {
+            const dim_i = switch (dim_v) {
+                .integer => |v| v,
+                else => return error.InvalidSafetensors,
+            };
+            if (dim_i < 0) return error.InvalidSafetensors;
+            shape[i] = @intCast(dim_i);
+        }
+        const off_arr = switch (obj.get("data_offsets") orelse return error.InvalidSafetensors) {
+            .array => |a| a,
+            else => return error.InvalidSafetensors,
+        };
+        if (off_arr.items.len != 2) return error.InvalidSafetensors;
+        const off0_i = switch (off_arr.items[0]) {
+            .integer => |v| v,
+            else => return error.InvalidSafetensors,
+        };
+        const off1_i = switch (off_arr.items[1]) {
+            .integer => |v| v,
+            else => return error.InvalidSafetensors,
+        };
+        if (off0_i < 0 or off1_i < off0_i) return error.InvalidSafetensors;
+        const off0: usize = @intCast(off0_i);
+        const off1: usize = @intCast(off1_i);
+        if (off1 > bytes.len - payload_start) return error.InvalidSafetensors;
+        const data = try allocator.alignedAlloc(u8, .fromByteUnits(8), off1 - off0);
+        @memcpy(data, bytes[payload_start + off0 .. payload_start + off1]);
+        const field = TensorField{
+            .name = try allocator.dupe(u8, name),
+            .dtype = try FieldDType.fromSafetensorsName(dtype_str),
+            .shape = shape,
+            .data = data,
+        };
+        try field.validateBytes();
+        try list.append(allocator, field);
+    }
+}
+
+fn loadTestFieldsFromFile(
+    allocator: std.mem.Allocator,
+    io: std.Io,
+    path: []const u8,
+) !TestSafetensorsFields {
+    var arena = std.heap.ArenaAllocator.init(allocator);
+    errdefer arena.deinit();
+    var list = std.ArrayList(TensorField).empty;
+    try appendTestSafetensorsFile(arena.allocator(), io, path, &list);
+    return .{
+        .arena = arena,
+        .fields = try list.toOwnedSlice(arena.allocator()),
+    };
+}
+
+fn loadTestFieldsFromShards(
+    allocator: std.mem.Allocator,
+    io: std.Io,
+    dir_path: []const u8,
+) !TestSafetensorsFields {
+    var arena = std.heap.ArenaAllocator.init(allocator);
+    errdefer arena.deinit();
+    const aa = arena.allocator();
+    const index_path = try std.fs.path.join(aa, &.{ dir_path, shards.INDEX_FILE_NAME });
+    const index_bytes = try std.Io.Dir.cwd().readFileAlloc(
+        io,
+        index_path,
+        aa,
+        .limited(16 * 1024 * 1024),
+    );
+    const parsed = try std.json.parseFromSlice(std.json.Value, aa, index_bytes, .{});
+    const root = switch (parsed.value) {
+        .object => |obj| obj,
+        else => return error.InvalidSafetensors,
+    };
+    const weight_map = switch (root.get("weight_map") orelse return error.InvalidSafetensors) {
+        .object => |obj| obj,
+        else => return error.InvalidSafetensors,
+    };
+    var names = std.ArrayList([]const u8).empty;
+    var seen = std.StringHashMap(void).init(allocator);
+    defer seen.deinit();
+    var it = weight_map.iterator();
+    while (it.next()) |entry| {
+        const name = switch (entry.value_ptr.*) {
+            .string => |s| s,
+            else => return error.InvalidSafetensors,
+        };
+        if (seen.contains(name)) continue;
+        try seen.put(name, {});
+        try names.append(aa, name);
+    }
+    std.mem.sort([]const u8, names.items, {}, struct {
+        fn lessThan(_: void, lhs: []const u8, rhs: []const u8) bool {
+            return std.mem.lessThan(u8, lhs, rhs);
+        }
+    }.lessThan);
+    var list = std.ArrayList(TensorField).empty;
+    for (names.items) |shard_name| {
+        const shard_path = try std.fs.path.join(aa, &.{ dir_path, shard_name });
+        try appendTestSafetensorsFile(aa, io, shard_path, &list);
+    }
+    return .{
+        .arena = arena,
+        .fields = try list.toOwnedSlice(aa),
+    };
+}
+
+test "hi4 shard round-trip dequantizes finite and matches single file" {
+    const allocator = std.testing.allocator;
+    const rows = 16;
+    const cols = 128;
+    var w_buf: [rows * cols]f32 = undefined;
+    for (&w_buf, 0..) |*x, i| {
+        const raw: i32 = @intCast((i * 23 + 7) % 37);
+        x.* = @as(f32, @floatFromInt(raw - 18)) / 8.0;
+    }
+    const qopts = try quantizeOptionsForExport(
+        .{ .group = 32, .gptq = false, .qad = true, .act_order = false, .calibrated = false, .verify = false },
+        false,
+        rows,
+        cols,
+    );
+    var tensor = try quantizeMatrixHi4(
+        allocator,
+        try F32View.init(w_buf[0..], rows, cols),
+        null,
+        qopts,
+    );
+    defer tensor.deinit(allocator);
+    var field_set = try toTensorsHi4(allocator, &tensor, "layer");
+    defer field_set.deinit();
+    const metadata = [_]SafetensorsMetadataEntry{
+        .{ .key = "format", .value = "pt" },
+        .{ .key = "hi4_version", .value = HI4_VERSION },
+    };
+
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    var path_buf: [std.fs.max_path_bytes]u8 = undefined;
+    const dir_len = try tmp.dir.realPath(std.testing.io, &path_buf);
+    const dir_path = path_buf[0..dir_len];
+    const single_path = try std.fs.path.join(allocator, &.{ dir_path, "single.safetensors" });
+    defer allocator.free(single_path);
+    const shard_dir = try std.fs.path.join(allocator, &.{ dir_path, "shards" });
+    defer allocator.free(shard_dir);
+    try std.Io.Dir.cwd().createDirPath(std.testing.io, shard_dir);
+
+    try writeTensorFieldsSafetensors(
+        allocator,
+        std.testing.io,
+        single_path,
+        field_set.fields,
+        &metadata,
+    );
+    var plan = try writeTensorFieldsSafetensorsSharded(
+        allocator,
+        std.testing.io,
+        shard_dir,
+        field_set.fields,
+        &metadata,
+        1024,
+    );
+    defer plan.deinit();
+    try std.testing.expect(plan.shardCount() >= 2);
+
+    var single = try loadTestFieldsFromFile(allocator, std.testing.io, single_path);
+    defer single.deinit();
+    var sharded = try loadTestFieldsFromShards(allocator, std.testing.io, shard_dir);
+    defer sharded.deinit();
+    try std.testing.expectEqual(single.fields.len, sharded.fields.len);
+    for (single.fields) |single_field| {
+        var found: ?*const TensorField = null;
+        for (sharded.fields) |*sharded_field| {
+            if (std.mem.eql(u8, single_field.name, sharded_field.name)) {
+                found = sharded_field;
+                break;
+            }
+        }
+        const sharded_field = found orelse return error.MissingShardedField;
+        try std.testing.expectEqual(single_field.dtype, sharded_field.dtype);
+        try std.testing.expectEqualSlices(usize, single_field.shape, sharded_field.shape);
+        try std.testing.expectEqualSlices(u8, single_field.data, sharded_field.data);
+    }
+    const group_scale_field = field_set.get("layer.hi4_group_scale") orelse
+        return error.MissingGroupScale;
+    try std.testing.expectEqual(FieldDType.f8_e4m3, group_scale_field.dtype);
+    try std.testing.expectEqual(
+        rows * (cols / qopts.group),
+        group_scale_field.data.len,
+    );
+
+    const cfg = "{\"quantization_config\":{\"rotation\":\"had\"}}";
+    var loaded_single = try loadDequantizedHi4(allocator, cfg, single.fields);
+    defer loaded_single.deinit();
+    var loaded_sharded = try loadDequantizedHi4(allocator, cfg, sharded.fields);
+    defer loaded_sharded.deinit();
+    const single_weight = (try loaded_single.getF32("layer.weight")) orelse
+        return error.MissingLoadedWeight;
+    const sharded_weight = (try loaded_sharded.getF32("layer.weight")) orelse
+        return error.MissingLoadedWeight;
+    try std.testing.expectEqual(rows * cols, single_weight.len);
+    try std.testing.expectEqual(single_weight.len, sharded_weight.len);
+    for (single_weight, sharded_weight) |a, b| {
+        try std.testing.expect(std.math.isFinite(a));
+        try std.testing.expect(std.math.isFinite(b));
+        try std.testing.expectEqual(a, b);
+    }
 }

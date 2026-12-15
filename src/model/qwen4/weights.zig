@@ -371,6 +371,24 @@ pub const SharedPackOptions = struct {
     shared_mmap: ?[]const u8 = null,
 };
 
+const QuantBlobShard = union(enum) {
+    full,
+    row_shard: struct { row_lo: u32, row_count: u32 },
+    row_ranges: []const hi2_v6.RowRange,
+    k_shard: struct { k_lo: u32, k_slice: u32 },
+    split_half_row_shard: struct { half_rows: u32, part_off: u32, part_len: u32 },
+    expert_shard: struct { ep_world: u32, ep_rank: u32 },
+};
+
+const MtpTensorValues = struct {
+    vals: []const u16,
+    owned: ?[]u16 = null,
+
+    fn deinit(self: MtpTensorValues, allocator: std.mem.Allocator) void {
+        if (self.owned) |buf| allocator.free(buf);
+    }
+};
+
 const PackView = struct {
     bytes: []const u8,
     owned_alloc: ?[]align(64) u8,
@@ -613,6 +631,39 @@ pub const Qwen4Weights = struct {
         };
     }
 
+    fn sliceMtpTensor(
+        self: *Qwen4Weights,
+        src_opt: ?*st_dir.MtpTensorSource,
+        hf_name: []const u8,
+        pack_name: []const u8,
+        total_rows: usize,
+        total_cols: usize,
+        row_off: usize,
+        row_cnt: usize,
+        col_off: usize,
+        col_cnt: usize,
+    ) !MtpTensorValues {
+        const vals = try self.readMtpRawF16Bytes(src_opt, hf_name, pack_name, total_rows * total_cols);
+        if (row_off == 0 and row_cnt == total_rows and col_off == 0 and col_cnt == total_cols) {
+            return .{ .vals = vals, .owned = vals };
+        }
+        if (col_off == 0 and col_cnt == total_cols) {
+            return .{
+                .vals = vals[row_off * total_cols .. (row_off + row_cnt) * total_cols],
+                .owned = vals,
+            };
+        }
+        const sliced = self.allocator.alloc(u16, row_cnt * col_cnt) catch |err| {
+            self.allocator.free(vals);
+            return err;
+        };
+        for (0..row_cnt) |r_i| {
+            @memcpy(sliced[r_i * col_cnt ..][0..col_cnt], vals[(row_off + r_i) * total_cols + col_off ..][0..col_cnt]);
+        }
+        self.allocator.free(vals);
+        return .{ .vals = sliced, .owned = sliced };
+    }
+
     fn uploadMtpTensorW8(
         self: *Qwen4Weights,
         src_opt: ?*st_dir.MtpTensorSource,
@@ -621,9 +672,9 @@ pub const Qwen4Weights = struct {
         rows: usize,
         cols: usize,
     ) !types.MtpW8Weight {
-        const vals = try self.readMtpRawF16Bytes(src_opt, hf_name, pack_name, rows * cols);
-        defer self.allocator.free(vals);
-        return self.quantizeAndUploadMtpW8(vals, rows, cols);
+        const sliced = try self.sliceMtpTensor(src_opt, hf_name, pack_name, rows, cols, 0, rows, 0, cols);
+        defer sliced.deinit(self.allocator);
+        return self.quantizeAndUploadMtpW8(sliced.vals, rows, cols);
     }
 
     fn uploadMtpTensorRowSliceW8(
@@ -636,9 +687,9 @@ pub const Qwen4Weights = struct {
         row_off: usize,
         row_cnt: usize,
     ) !types.MtpW8Weight {
-        const vals = try self.readMtpRawF16Bytes(src_opt, hf_name, pack_name, total_rows * cols);
-        defer self.allocator.free(vals);
-        return self.quantizeAndUploadMtpW8(vals[row_off * cols .. (row_off + row_cnt) * cols], row_cnt, cols);
+        const sliced = try self.sliceMtpTensor(src_opt, hf_name, pack_name, total_rows, cols, row_off, row_cnt, 0, cols);
+        defer sliced.deinit(self.allocator);
+        return self.quantizeAndUploadMtpW8(sliced.vals, row_cnt, cols);
     }
 
     fn uploadMtpTensorColSliceW8(
@@ -651,17 +702,36 @@ pub const Qwen4Weights = struct {
         col_off: usize,
         col_cnt: usize,
     ) !types.MtpW8Weight {
-        const vals = try self.readMtpRawF16Bytes(src_opt, hf_name, pack_name, rows * total_cols);
-        defer self.allocator.free(vals);
-        if (col_off == 0 and col_cnt == total_cols) {
-            return self.quantizeAndUploadMtpW8(vals, rows, total_cols);
+        const sliced = try self.sliceMtpTensor(src_opt, hf_name, pack_name, rows, total_cols, 0, rows, col_off, col_cnt);
+        defer sliced.deinit(self.allocator);
+        return self.quantizeAndUploadMtpW8(sliced.vals, rows, col_cnt);
+    }
+
+    fn sliceMtpExpertsW13(
+        self: *Qwen4Weights,
+        src_opt: ?*st_dir.MtpTensorSource,
+        n_exp: usize,
+        inter: usize,
+        H: usize,
+        part_off: usize,
+        inter_local: usize,
+    ) !MtpTensorValues {
+        const vals = try self.readMtpRawF16Bytes(src_opt, "mtp.layers.0.mlp.experts.gate_up_proj", "mtp.L0.moe.w13", n_exp * 2 * inter * H);
+        if (part_off == 0 and inter_local == inter) {
+            return .{ .vals = vals, .owned = vals };
         }
-        const sliced = try self.allocator.alloc(u16, rows * col_cnt);
-        defer self.allocator.free(sliced);
-        for (0..rows) |r_i| {
-            @memcpy(sliced[r_i * col_cnt ..][0..col_cnt], vals[r_i * total_cols + col_off ..][0..col_cnt]);
+        const sliced = self.allocator.alloc(u16, n_exp * 2 * inter_local * H) catch |err| {
+            self.allocator.free(vals);
+            return err;
+        };
+        for (0..n_exp) |e| {
+            const src_e = vals[e * 2 * inter * H ..][0 .. 2 * inter * H];
+            const dst_e = sliced[e * 2 * inter_local * H ..][0 .. 2 * inter_local * H];
+            @memcpy(dst_e[0 .. inter_local * H], src_e[part_off * H ..][0 .. inter_local * H]);
+            @memcpy(dst_e[inter_local * H .. 2 * inter_local * H], src_e[(inter + part_off) * H ..][0 .. inter_local * H]);
         }
-        return self.quantizeAndUploadMtpW8(sliced, rows, col_cnt);
+        self.allocator.free(vals);
+        return .{ .vals = sliced, .owned = sliced };
     }
 
     fn uploadMtpExpertsW13W8(
@@ -673,20 +743,37 @@ pub const Qwen4Weights = struct {
         part_off: usize,
         inter_local: usize,
     ) !types.MtpW8Weight {
-        const vals = try self.readMtpRawF16Bytes(src_opt, "mtp.layers.0.mlp.experts.gate_up_proj", "mtp.L0.moe.w13", n_exp * 2 * inter * H);
-        defer self.allocator.free(vals);
-        if (part_off == 0 and inter_local == inter) {
-            return self.quantizeAndUploadMtpW8(vals, n_exp * 2 * inter, H);
+        const sliced = try self.sliceMtpExpertsW13(src_opt, n_exp, inter, H, part_off, inter_local);
+        defer sliced.deinit(self.allocator);
+        return self.quantizeAndUploadMtpW8(sliced.vals, n_exp * 2 * inter_local, H);
+    }
+
+    fn sliceMtpExpertsW2(
+        self: *Qwen4Weights,
+        src_opt: ?*st_dir.MtpTensorSource,
+        n_exp: usize,
+        H: usize,
+        inter: usize,
+        k_lo: usize,
+        inter_local: usize,
+    ) !MtpTensorValues {
+        const vals = try self.readMtpRawF16Bytes(src_opt, "mtp.layers.0.mlp.experts.down_proj", "mtp.L0.moe.w2", n_exp * H * inter);
+        if (k_lo == 0 and inter_local == inter) {
+            return .{ .vals = vals, .owned = vals };
         }
-        const sliced = try self.allocator.alloc(u16, n_exp * 2 * inter_local * H);
-        defer self.allocator.free(sliced);
+        const sliced = self.allocator.alloc(u16, n_exp * H * inter_local) catch |err| {
+            self.allocator.free(vals);
+            return err;
+        };
         for (0..n_exp) |e| {
-            const src_e = vals[e * 2 * inter * H ..][0 .. 2 * inter * H];
-            const dst_e = sliced[e * 2 * inter_local * H ..][0 .. 2 * inter_local * H];
-            @memcpy(dst_e[0 .. inter_local * H], src_e[part_off * H ..][0 .. inter_local * H]);
-            @memcpy(dst_e[inter_local * H .. 2 * inter_local * H], src_e[(inter + part_off) * H ..][0 .. inter_local * H]);
+            for (0..H) |r_i| {
+                const src_off = (e * H + r_i) * inter + k_lo;
+                const dst_off = (e * H + r_i) * inter_local;
+                @memcpy(sliced[dst_off..][0..inter_local], vals[src_off..][0..inter_local]);
+            }
         }
-        return self.quantizeAndUploadMtpW8(sliced, n_exp * 2 * inter_local, H);
+        self.allocator.free(vals);
+        return .{ .vals = sliced, .owned = sliced };
     }
 
     fn uploadMtpExpertsW2W8(
@@ -698,21 +785,9 @@ pub const Qwen4Weights = struct {
         k_lo: usize,
         inter_local: usize,
     ) !types.MtpW8Weight {
-        const vals = try self.readMtpRawF16Bytes(src_opt, "mtp.layers.0.mlp.experts.down_proj", "mtp.L0.moe.w2", n_exp * H * inter);
-        defer self.allocator.free(vals);
-        if (k_lo == 0 and inter_local == inter) {
-            return self.quantizeAndUploadMtpW8(vals, n_exp * H, inter);
-        }
-        const sliced = try self.allocator.alloc(u16, n_exp * H * inter_local);
-        defer self.allocator.free(sliced);
-        for (0..n_exp) |e| {
-            for (0..H) |r_i| {
-                const src_off = (e * H + r_i) * inter + k_lo;
-                const dst_off = (e * H + r_i) * inter_local;
-                @memcpy(sliced[dst_off..][0..inter_local], vals[src_off..][0..inter_local]);
-            }
-        }
-        return self.quantizeAndUploadMtpW8(sliced, n_exp * H, inter_local);
+        const sliced = try self.sliceMtpExpertsW2(src_opt, n_exp, H, inter, k_lo, inter_local);
+        defer sliced.deinit(self.allocator);
+        return self.quantizeAndUploadMtpW8(sliced.vals, n_exp * H, inter_local);
     }
 
     fn quantizeQ4LmGroup(vals_f: *const [128]f32, dst_q4_grp: *[64]u8, dst_sc: *u16) void {
@@ -986,9 +1061,9 @@ pub const Qwen4Weights = struct {
             if (ent.byte_len != expected_elems * 2) return error.ShapeMismatch;
             return try self.uploadEntry(pack_name);
         }
-        const vals = try self.readMtpRawF16Bytes(src_opt, hf_name, pack_name, expected_elems);
-        defer self.allocator.free(vals);
-        return try self.weights_arena.allocUpload(self.device, std.mem.sliceAsBytes(vals), 128);
+        const sliced = try self.sliceMtpTensor(src_opt, hf_name, pack_name, 1, expected_elems, 0, 1, 0, expected_elems);
+        defer sliced.deinit(self.allocator);
+        return try self.weights_arena.allocUpload(self.device, std.mem.sliceAsBytes(sliced.vals), 128);
     }
 
     fn uploadMtpTensorRowSlice(
@@ -1009,9 +1084,9 @@ pub const Qwen4Weights = struct {
             if (ent.byte_len != total_rows * cols * 2) return error.ShapeMismatch;
             return try self.uploadEntryByteRange(pack_name, row_off * cols * 2, row_cnt * cols * 2);
         }
-        const vals = try self.readMtpRawF16Bytes(src_opt, hf_name, pack_name, total_rows * cols);
-        defer self.allocator.free(vals);
-        return try self.weights_arena.allocUpload(self.device, std.mem.sliceAsBytes(vals[row_off * cols .. (row_off + row_cnt) * cols]), 128);
+        const sliced_vals = try self.sliceMtpTensor(src_opt, hf_name, pack_name, total_rows, cols, row_off, row_cnt, 0, cols);
+        defer sliced_vals.deinit(self.allocator);
+        return try self.weights_arena.allocUpload(self.device, std.mem.sliceAsBytes(sliced_vals.vals), 128);
     }
 
     fn uploadMtpTensorColSlice(
@@ -1027,14 +1102,9 @@ pub const Qwen4Weights = struct {
         if (col_off == 0 and col_cnt == total_cols) {
             return try self.uploadMtpTensor(src_opt, hf_name, pack_name, rows * total_cols);
         }
-        const vals = try self.readMtpRawF16Bytes(src_opt, hf_name, pack_name, rows * total_cols);
-        defer self.allocator.free(vals);
-        const sliced = try self.allocator.alloc(u16, rows * col_cnt);
-        defer self.allocator.free(sliced);
-        for (0..rows) |r_i| {
-            @memcpy(sliced[r_i * col_cnt ..][0..col_cnt], vals[r_i * total_cols + col_off ..][0..col_cnt]);
-        }
-        return try self.weights_arena.allocUpload(self.device, std.mem.sliceAsBytes(sliced), 128);
+        const sliced = try self.sliceMtpTensor(src_opt, hf_name, pack_name, rows, total_cols, 0, rows, col_off, col_cnt);
+        defer sliced.deinit(self.allocator);
+        return try self.weights_arena.allocUpload(self.device, std.mem.sliceAsBytes(sliced.vals), 128);
     }
 
     fn uploadMtpExpertsW13(
@@ -1049,17 +1119,9 @@ pub const Qwen4Weights = struct {
         if (part_off == 0 and inter_local == inter) {
             return try self.uploadMtpTensor(src_opt, "mtp.layers.0.mlp.experts.gate_up_proj", "mtp.L0.moe.w13", n_exp * 2 * inter * H);
         }
-        const vals = try self.readMtpRawF16Bytes(src_opt, "mtp.layers.0.mlp.experts.gate_up_proj", "mtp.L0.moe.w13", n_exp * 2 * inter * H);
-        defer self.allocator.free(vals);
-        const sliced = try self.allocator.alloc(u16, n_exp * 2 * inter_local * H);
-        defer self.allocator.free(sliced);
-        for (0..n_exp) |e| {
-            const src_e = vals[e * 2 * inter * H ..][0 .. 2 * inter * H];
-            const dst_e = sliced[e * 2 * inter_local * H ..][0 .. 2 * inter_local * H];
-            @memcpy(dst_e[0 .. inter_local * H], src_e[part_off * H ..][0 .. inter_local * H]);
-            @memcpy(dst_e[inter_local * H .. 2 * inter_local * H], src_e[(inter + part_off) * H ..][0 .. inter_local * H]);
-        }
-        return try self.weights_arena.allocUpload(self.device, std.mem.sliceAsBytes(sliced), 128);
+        const sliced = try self.sliceMtpExpertsW13(src_opt, n_exp, inter, H, part_off, inter_local);
+        defer sliced.deinit(self.allocator);
+        return try self.weights_arena.allocUpload(self.device, std.mem.sliceAsBytes(sliced.vals), 128);
     }
 
     fn uploadMtpExpertsW2(
@@ -1074,18 +1136,9 @@ pub const Qwen4Weights = struct {
         if (k_lo == 0 and inter_local == inter) {
             return try self.uploadMtpTensor(src_opt, "mtp.layers.0.mlp.experts.down_proj", "mtp.L0.moe.w2", n_exp * H * inter);
         }
-        const vals = try self.readMtpRawF16Bytes(src_opt, "mtp.layers.0.mlp.experts.down_proj", "mtp.L0.moe.w2", n_exp * H * inter);
-        defer self.allocator.free(vals);
-        const sliced = try self.allocator.alloc(u16, n_exp * H * inter_local);
-        defer self.allocator.free(sliced);
-        for (0..n_exp) |e| {
-            for (0..H) |r_i| {
-                const src_off = (e * H + r_i) * inter + k_lo;
-                const dst_off = (e * H + r_i) * inter_local;
-                @memcpy(sliced[dst_off..][0..inter_local], vals[src_off..][0..inter_local]);
-            }
-        }
-        return try self.weights_arena.allocUpload(self.device, std.mem.sliceAsBytes(sliced), 128);
+        const sliced = try self.sliceMtpExpertsW2(src_opt, n_exp, H, inter, k_lo, inter_local);
+        defer sliced.deinit(self.allocator);
+        return try self.weights_arena.allocUpload(self.device, std.mem.sliceAsBytes(sliced.vals), 128);
     }
 
     fn uploadEntryByteRange(self: *Qwen4Weights, name: []const u8, byte_off: usize, byte_len: usize) !arena_mod.VramSlice {
@@ -1095,34 +1148,68 @@ pub const Qwen4Weights = struct {
         return try self.uploadSlice(v.bytes[byte_off..][0..byte_len], 128);
     }
 
-    fn uploadHcDownWithI8(
+    fn uploadHcProjectionWithI8(
         self: *Qwen4Weights,
+        kind: enum { down, up },
         name: []const u8,
         want_i8: bool,
     ) !struct { f16_slice: arena_mod.VramSlice, i8_slice: arena_mod.VramSlice, sc_slice: arena_mod.VramSlice } {
-        const HCH: usize = @as(usize, @intCast(self.mc.hc_count)) * @as(usize, @intCast(self.mc.hidden_size));
-        const R_loc: usize = if (self.sh.hc_sharded) @intCast(self.sh.hc_r_local) else @intCast(self.mc.hc_lowrank);
-        const row_bytes: usize = HCH * 2;
-        const empty = arena_mod.VramSlice{ .va = 0, .offset = 0, .size = 0 };
+        const HC: usize = @intCast(self.mc.hc_count);
+        const H: usize = @intCast(self.mc.hidden_size);
+        const R_hc: usize = @intCast(self.mc.hc_lowrank);
+        const HCH: usize = HC * H;
         const v = try self.readPackView(name);
         defer v.deinit(self.allocator);
         const raw = v.bytes;
-        const byte_off: usize = if (self.sh.hc_sharded) @as(usize, self.sh.hc_r_off) * row_bytes else 0;
-        const byte_len: usize = R_loc * row_bytes;
-        if (byte_off + byte_len > raw.len) return error.ShapeMismatch;
-        const f16_bytes = raw[byte_off..][0..byte_len];
+        var owned: ?[]u8 = null;
+        defer {
+            if (owned) |buf| self.allocator.free(buf);
+        }
+        var f16_bytes: []const u8 = undefined;
+        var n_rows: usize = undefined;
+        var k_cols: usize = undefined;
+        switch (kind) {
+            .down => {
+                const R_loc: usize = if (self.sh.hc_sharded) @intCast(self.sh.hc_r_local) else @intCast(self.mc.hc_lowrank);
+                const row_bytes: usize = HCH * 2;
+                const byte_off: usize = if (self.sh.hc_sharded) @as(usize, self.sh.hc_r_off) * row_bytes else 0;
+                const byte_len: usize = R_loc * row_bytes;
+                if (byte_off + byte_len > raw.len) return error.ShapeMismatch;
+                f16_bytes = raw[byte_off..][0..byte_len];
+                n_rows = R_loc;
+                k_cols = HCH;
+            },
+            .up => {
+                if (raw.len != HC * H * R_hc * 2) return error.ShapeMismatch;
+                if (!self.sh.hc_sharded) {
+                    f16_bytes = raw;
+                    n_rows = HC * H;
+                    k_cols = R_hc;
+                } else {
+                    const H_loc: usize = @intCast(self.sh.hc_h_local);
+                    const chunk_bytes: usize = H_loc * R_hc * 2;
+                    const src_chan_bytes: usize = H * R_hc * 2;
+                    const off_bytes: usize = @as(usize, self.sh.hc_h_off) * R_hc * 2;
+                    const dst = try self.allocator.alloc(u8, HC * chunk_bytes);
+                    owned = dst;
+                    for (0..HC) |c| {
+                        @memcpy(dst[c * chunk_bytes ..][0..chunk_bytes], raw[c * src_chan_bytes + off_bytes ..][0..chunk_bytes]);
+                    }
+                    f16_bytes = dst;
+                    n_rows = HC * H_loc;
+                    k_cols = R_hc;
+                }
+            },
+        }
+        const empty = arena_mod.VramSlice{ .va = 0, .offset = 0, .size = 0 };
         const f16_sl = try self.uploadSlice(f16_bytes, 128);
         if (!want_i8) return .{ .f16_slice = f16_sl, .i8_slice = empty, .sc_slice = empty };
-        const q = try quantizeF16RowsToI8(self.allocator, f16_bytes, R_loc, HCH);
+        const q = try quantizeF16RowsToI8(self.allocator, f16_bytes, n_rows, k_cols);
         defer self.allocator.free(q.i8_buf);
         defer self.allocator.free(q.sc_buf);
         const i8_sl = try self.uploadSlice(q.i8_buf, 128);
         const sc_sl = try self.uploadSlice(std.mem.sliceAsBytes(q.sc_buf), 128);
         return .{ .f16_slice = f16_sl, .i8_slice = i8_sl, .sc_slice = sc_sl };
-    }
-
-    fn uploadHcDownShard(self: *Qwen4Weights, name: []const u8) !arena_mod.VramSlice {
-        return (try self.uploadHcDownWithI8(name, false)).f16_slice;
     }
 
     fn quantizeF16RowsToI8(
@@ -1157,53 +1244,6 @@ pub const Qwen4Weights = struct {
         return .{ .i8_buf = i8_buf, .sc_buf = sc_buf };
     }
 
-    fn uploadHcUpWithI8(
-        self: *Qwen4Weights,
-        name: []const u8,
-        want_i8: bool,
-    ) !struct { f16_slice: arena_mod.VramSlice, i8_slice: arena_mod.VramSlice, sc_slice: arena_mod.VramSlice } {
-        const HC: usize = @intCast(self.mc.hc_count);
-        const H: usize = @intCast(self.mc.hidden_size);
-        const R_hc: usize = @intCast(self.mc.hc_lowrank);
-        const v = try self.readPackView(name);
-        defer v.deinit(self.allocator);
-        const bytes = v.bytes;
-        if (bytes.len != HC * H * R_hc * 2) return error.ShapeMismatch;
-
-        const empty = arena_mod.VramSlice{ .va = 0, .offset = 0, .size = 0 };
-        if (!self.sh.hc_sharded) {
-            const f16_sl = try self.uploadSlice(bytes, 128);
-            if (!want_i8) return .{ .f16_slice = f16_sl, .i8_slice = empty, .sc_slice = empty };
-            const q = try quantizeF16RowsToI8(self.allocator, bytes, HC * H, R_hc);
-            defer self.allocator.free(q.i8_buf);
-            defer self.allocator.free(q.sc_buf);
-            const i8_sl = try self.uploadSlice(q.i8_buf, 128);
-            const sc_sl = try self.uploadSlice(std.mem.sliceAsBytes(q.sc_buf), 128);
-            return .{ .f16_slice = f16_sl, .i8_slice = i8_sl, .sc_slice = sc_sl };
-        }
-
-        const H_loc: usize = @intCast(self.sh.hc_h_local);
-        const chunk_bytes: usize = H_loc * R_hc * 2;
-        const src_chan_bytes: usize = H * R_hc * 2;
-        const off_bytes: usize = @as(usize, self.sh.hc_h_off) * R_hc * 2;
-        const dst = try self.allocator.alloc(u8, HC * chunk_bytes);
-        defer self.allocator.free(dst);
-        for (0..HC) |c| {
-            @memcpy(dst[c * chunk_bytes ..][0..chunk_bytes], bytes[c * src_chan_bytes + off_bytes ..][0..chunk_bytes]);
-        }
-        const f16_sl = try self.uploadSlice(dst, 128);
-        if (!want_i8) return .{ .f16_slice = f16_sl, .i8_slice = empty, .sc_slice = empty };
-        const q = try quantizeF16RowsToI8(self.allocator, dst, HC * H_loc, R_hc);
-        defer self.allocator.free(q.i8_buf);
-        defer self.allocator.free(q.sc_buf);
-        const i8_sl = try self.uploadSlice(q.i8_buf, 128);
-        const sc_sl = try self.uploadSlice(std.mem.sliceAsBytes(q.sc_buf), 128);
-        return .{ .f16_slice = f16_sl, .i8_slice = i8_sl, .sc_slice = sc_sl };
-    }
-
-    fn uploadHcUpShard(self: *Qwen4Weights, name: []const u8) !arena_mod.VramSlice {
-        return (try self.uploadHcUpWithI8(name, false)).f16_slice;
-    }
 
     fn uploadGdnConv1dShard(self: *Qwen4Weights, name: []const u8, kernel_size: u32) !arena_mod.VramSlice {
         if (self.tp_world == 1) return self.uploadEntry(name);
@@ -1242,14 +1282,17 @@ pub const Qwen4Weights = struct {
         return d5;
     }
 
-    fn uploadV5BlobBytes(self: *Qwen4Weights, blob_bytes: []const u8) !types.V5WeightHandle {
+    fn fillV5OrV6BlobDescs(self: *Qwen4Weights, blob_bytes: []const u8, upload_blob: bool) !types.V5WeightHandle {
         if (blob_bytes.len >= @sizeOf(hi2_v6.Hi2V6BlobHeader) and
             std.mem.eql(u8, blob_bytes[0..8], &hi2_v6.HI2_V6_BLOB_MAGIC))
         {
             const hdr = try hi2_v6.parseBlobHeader(blob_bytes);
             if (hdr.num_slices == 0) return error.InvalidBlobMagic;
             const n_slices: usize = hdr.num_slices;
-            const blob_slice = try self.uploadSlice(blob_bytes, 128);
+            const blob_slice: arena_mod.VramSlice = if (upload_blob)
+                try self.uploadSlice(blob_bytes, 128)
+            else
+                .{ .va = 0, .offset = 0, .size = 0 };
             const descs_host = try self.allocator.alloc(abi.Hix2Hi2V6Desc, n_slices);
             defer self.allocator.free(descs_host);
             try hi2_blob.fillV6DescsFromBlob(blob_bytes, blob_slice.va, descs_host);
@@ -1271,7 +1314,10 @@ pub const Qwen4Weights = struct {
             return error.InvalidBlobMagic;
         }
         const n_slices: usize = hdr.num_experts;
-        const blob_slice = try self.uploadSlice(blob_bytes, 128);
+        const blob_slice: arena_mod.VramSlice = if (upload_blob)
+            try self.uploadSlice(blob_bytes, 128)
+        else
+            .{ .va = 0, .offset = 0, .size = 0 };
         const descs_host = try self.allocator.alloc(abi.Hix2Hi2V5Desc, n_slices);
         defer self.allocator.free(descs_host);
         try hi2_v5.fillV5DescsFromBlob(blob_bytes, blob_slice.va, descs_host);
@@ -1296,105 +1342,67 @@ pub const Qwen4Weights = struct {
         };
     }
 
-    fn uploadV5Blob(self: *Qwen4Weights, name: []const u8) !types.V5WeightHandle {
-        const v = try self.readPackView(name);
-        defer v.deinit(self.allocator);
-        return self.uploadV5BlobBytes(v.bytes);
-    }
-
-    fn uploadQuantBlobRowShard(self: *Qwen4Weights, name: []const u8, row_lo: u32, row_count: u32) !types.V5WeightHandle {
-        if (self.tp_world == 1) return self.uploadV5Blob(name);
-        const v = try self.readPackView(name);
-        defer v.deinit(self.allocator);
-        const raw = v.bytes;
-        const ts0 = util.nowNs();
-        const sliced = if (self.mc.quant_format.isHi2V6())
-            try hi2_v6.sliceHi2V6BlobRowSharded(self.allocator, raw, row_lo, row_count)
-        else blk_v5: {
-            const b_lo = row_lo / hi2_v5.ROW_GROUP;
-            const b_hi = (row_lo + row_count) / hi2_v5.ROW_GROUP;
-            break :blk_v5 try hi2_v5.sliceRowShardedV5Blob(self.allocator, raw, b_lo, b_hi, row_count);
-        };
-        if (self.active_slice_ns) |acc| acc.* += elapsedNsSince(ts0);
-        defer self.allocator.free(sliced);
-        return self.uploadV5BlobBytes(sliced);
-    }
-
-    fn uploadQuantBlobRowRanges(self: *Qwen4Weights, name: []const u8, ranges: []const hi2_v6.RowRange) !types.V5WeightHandle {
-        if (self.tp_world == 1) return self.uploadV5Blob(name);
+    fn sliceQuantBlob(self: *Qwen4Weights, name: []const u8, shard: QuantBlobShard) !types.V5WeightHandle {
+        switch (shard) {
+            .full => {
+                const v = try self.readPackView(name);
+                defer v.deinit(self.allocator);
+                return self.fillV5OrV6BlobDescs(v.bytes, true);
+            },
+            .row_shard, .row_ranges, .k_shard, .split_half_row_shard => {
+                if (self.tp_world == 1) return self.sliceQuantBlob(name, .full);
+            },
+            .expert_shard => |es| {
+                if (es.ep_world <= 1) return self.sliceQuantBlob(name, .full);
+            },
+        }
         const v = try self.readPackView(name);
         defer v.deinit(self.allocator);
         const raw = v.bytes;
         const ts0 = util.nowNs();
         const sliced = if (self.mc.quant_format.isHi2V6())
-            try hi2_v6.sliceHi2V6BlobRowRanges(self.allocator, raw, ranges)
-        else blk_v5: {
-            var v5_ranges: [8]hi2_v5.RowBlockRange = undefined;
-            if (ranges.len > v5_ranges.len) return error.InvalidRowSlice;
-            for (ranges, 0..) |rg, idx| {
-                v5_ranges[idx] = .{
-                    .block_lo = rg.row_start / hi2_v5.ROW_GROUP,
-                    .block_hi = (rg.row_start + rg.row_count) / hi2_v5.ROW_GROUP,
-                    .r_slice = rg.row_count,
-                };
+            switch (shard) {
+                .full => unreachable,
+                .row_shard => |s| try hi2_v6.sliceHi2V6BlobRowSharded(self.allocator, raw, s.row_lo, s.row_count),
+                .row_ranges => |ranges| try hi2_v6.sliceHi2V6BlobRowRanges(self.allocator, raw, ranges),
+                .k_shard => |s| try hi2_v6.sliceHi2V6BlobKShard(self.allocator, raw, s.k_lo, s.k_slice),
+                .split_half_row_shard => |s| try hi2_v6.sliceHi2V6BlobSplitHalfRowSharded(self.allocator, raw, s.half_rows, s.part_off, s.part_len),
+                .expert_shard => |s| try hi2_v6.sliceHi2V6BlobExpertShard(self.allocator, raw, s.ep_world, s.ep_rank),
             }
-            break :blk_v5 try hi2_v5.sliceRowRangesV5Blob(self.allocator, raw, v5_ranges[0..ranges.len]);
-        };
-        if (self.active_slice_ns) |acc| acc.* += elapsedNsSince(ts0);
-        defer self.allocator.free(sliced);
-        return self.uploadV5BlobBytes(sliced);
-    }
-
-    fn uploadV5BlobKShard(self: *Qwen4Weights, name: []const u8, k_lo: u32, k_slice: u32) !types.V5WeightHandle {
-        if (self.tp_world == 1) return self.uploadV5Blob(name);
-        const v = try self.readPackView(name);
-        defer v.deinit(self.allocator);
-        const raw = v.bytes;
-        const ts0 = util.nowNs();
-        const sliced = if (self.mc.quant_format.isHi2V6())
-            try hi2_v6.sliceHi2V6BlobKShard(self.allocator, raw, k_lo, k_slice)
         else
-            try hi2_v5.sliceKShardedV5Blob(self.allocator, raw, k_lo, k_slice);
+            switch (shard) {
+                .full => unreachable,
+                .row_shard => |s| blk: {
+                    const b_lo = s.row_lo / hi2_v5.ROW_GROUP;
+                    const b_hi = (s.row_lo + s.row_count) / hi2_v5.ROW_GROUP;
+                    break :blk try hi2_v5.sliceRowShardedV5Blob(self.allocator, raw, b_lo, b_hi, s.row_count);
+                },
+                .row_ranges => |ranges| blk: {
+                    var v5_ranges: [8]hi2_v5.RowBlockRange = undefined;
+                    if (ranges.len > v5_ranges.len) return error.InvalidRowSlice;
+                    for (ranges, 0..) |rg, idx| {
+                        v5_ranges[idx] = .{
+                            .block_lo = rg.row_start / hi2_v5.ROW_GROUP,
+                            .block_hi = (rg.row_start + rg.row_count) / hi2_v5.ROW_GROUP,
+                            .r_slice = rg.row_count,
+                        };
+                    }
+                    break :blk try hi2_v5.sliceRowRangesV5Blob(self.allocator, raw, v5_ranges[0..ranges.len]);
+                },
+                .k_shard => |s| try hi2_v5.sliceKShardedV5Blob(self.allocator, raw, s.k_lo, s.k_slice),
+                .split_half_row_shard => |s| try hi2_v5.sliceSplitHalfRowShardedV5Blob(
+                    self.allocator,
+                    raw,
+                    s.half_rows,
+                    s.part_off / hi2_v5.ROW_GROUP,
+                    (s.part_off + s.part_len + hi2_v5.ROW_GROUP - 1) / hi2_v5.ROW_GROUP,
+                    s.part_len,
+                ),
+                .expert_shard => |s| try hi2_v5.sliceExpertShardedV5Blob(self.allocator, raw, s.ep_world, s.ep_rank),
+            };
         if (self.active_slice_ns) |acc| acc.* += elapsedNsSince(ts0);
         defer self.allocator.free(sliced);
-        return self.uploadV5BlobBytes(sliced);
-    }
-
-    fn uploadV5BlobSplitHalfRowShard(self: *Qwen4Weights, name: []const u8, half_rows: u32, part_off: u32, part_len: u32) !types.V5WeightHandle {
-        if (self.tp_world == 1) return self.uploadV5Blob(name);
-        const v = try self.readPackView(name);
-        defer v.deinit(self.allocator);
-        const raw = v.bytes;
-        const ts0 = util.nowNs();
-        const sliced = if (self.mc.quant_format.isHi2V6())
-            try hi2_v6.sliceHi2V6BlobSplitHalfRowSharded(self.allocator, raw, half_rows, part_off, part_len)
-        else
-            try hi2_v5.sliceSplitHalfRowShardedV5Blob(
-                self.allocator,
-                raw,
-                half_rows,
-                part_off / hi2_v5.ROW_GROUP,
-                (part_off + part_len + hi2_v5.ROW_GROUP - 1) / hi2_v5.ROW_GROUP,
-                part_len,
-            );
-        if (self.active_slice_ns) |acc| acc.* += elapsedNsSince(ts0);
-        defer self.allocator.free(sliced);
-        return self.uploadV5BlobBytes(sliced);
-    }
-
-    fn uploadQuantBlobExpertShard(self: *Qwen4Weights, name: []const u8, ep_world: u32, ep_rank: u32) !types.V5WeightHandle {
-        if (ep_world <= 1) return self.uploadV5Blob(name);
-        const v = try self.readPackView(name);
-        defer v.deinit(self.allocator);
-        const raw = v.bytes;
-        const ts0 = util.nowNs();
-        const sliced = if (self.mc.quant_format.isHi2V6())
-            try hi2_v6.sliceHi2V6BlobExpertShard(self.allocator, raw, ep_world, ep_rank)
-        else
-            try hi2_v5.sliceExpertShardedV5Blob(self.allocator, raw, ep_world, ep_rank);
-        if (self.active_slice_ns) |acc| acc.* += elapsedNsSince(ts0);
-        defer self.allocator.free(sliced);
-        return self.uploadV5BlobBytes(sliced);
+        return self.fillV5OrV6BlobDescs(sliced, true);
     }
 
     fn uploadV5DescsOnly(self: *Qwen4Weights, name: []const u8, shard_kind: enum { none, w13, w2 }, shard_off: u32, shard_len: u32) !struct { handle: types.V5WeightHandle, blob_bytes: []align(64) u8 } {
@@ -1433,61 +1441,8 @@ pub const Qwen4Weights = struct {
             break :blk aligned;
         };
         errdefer self.allocator.free(blob_bytes);
-        if (blob_bytes.len >= @sizeOf(hi2_v6.Hi2V6BlobHeader) and
-            std.mem.eql(u8, blob_bytes[0..8], &hi2_v6.HI2_V6_BLOB_MAGIC))
-        {
-            const hdr = try hi2_v6.parseBlobHeader(blob_bytes);
-            if (hdr.num_slices == 0) return error.InvalidBlobMagic;
-            const n_slices: usize = hdr.num_slices;
-            const descs_host = try self.allocator.alloc(abi.Hix2Hi2V6Desc, n_slices);
-            defer self.allocator.free(descs_host);
-            try hi2_blob.fillV6DescsFromBlob(blob_bytes, 0, descs_host);
-            const descs_slice = try self.uploadSlice(std.mem.sliceAsBytes(descs_host), 128);
-            const d6 = descs_host[0];
-            return .{
-                .handle = .{
-                    .version = .v6,
-                    .blob = .{ .va = 0, .offset = 0, .size = 0 },
-                    .descs = descs_slice,
-                    .desc0 = v5MirrorFromV6Desc(d6),
-                    .v6_desc0 = d6,
-                    .num_slices = hdr.num_slices,
-                    .needs_pair_quant = false,
-                },
-                .blob_bytes = blob_bytes,
-            };
-        }
-        if (blob_bytes.len < @sizeOf(hi2_v5.Hi2V5BlobHeader)) return error.InvalidBlob;
-        const hdr: *const hi2_v5.Hi2V5BlobHeader = @ptrCast(@alignCast(blob_bytes.ptr));
-        if (!std.mem.eql(u8, &hdr.magic, &hi2_v5.HI2_V5_BLOB_MAGIC) or hdr.num_experts == 0) {
-            return error.InvalidBlobMagic;
-        }
-        const n_slices: usize = hdr.num_experts;
-        const descs_host = try self.allocator.alloc(abi.Hix2Hi2V5Desc, n_slices);
-        defer self.allocator.free(descs_host);
-        try hi2_v5.fillV5DescsFromBlob(blob_bytes, 0, descs_host);
-        const descs_slice = try self.uploadSlice(std.mem.sliceAsBytes(descs_host), 128);
-        const d0 = descs_host[0];
-        var needs_pair = (n_slices > 1 and d0.inv_col_scale_va != 0);
-        if (!needs_pair and n_slices > 1) {
-            for (descs_host[1..]) |dj| {
-                if (dj.inv_col_scale_va != 0 or dj.rot_in != d0.rot_in or dj.col_off != d0.col_off) {
-                    needs_pair = true;
-                    break;
-                }
-            }
-        }
-        return .{
-            .handle = .{
-                .version = .v5,
-                .blob = .{ .va = 0, .offset = 0, .size = 0 },
-                .descs = descs_slice,
-                .desc0 = d0,
-                .num_slices = hdr.num_experts,
-                .needs_pair_quant = needs_pair,
-            },
-            .blob_bytes = blob_bytes,
-        };
+        const handle = try self.fillV5OrV6BlobDescs(blob_bytes, false);
+        return .{ .handle = handle, .blob_bytes = blob_bytes };
     }
 
     fn readI64Array(self: *const Qwen4Weights, name: []const u8) ![]i64 {
@@ -1706,13 +1661,12 @@ pub const Qwen4Weights = struct {
         self.embed_row_i8 = try self.uploadEntry("embed.row_i8");
         self.embed_row_scale = try self.uploadEntry("embed.row_scale");
         self.final_hc_norm = try self.uploadEntry("final_hc.norm");
-        self.final_hc_down = try self.uploadHcDownShard("final_hc.down");
-        self.final_hc_up = try self.uploadHcUpShard("final_hc.up");
+        self.final_hc_down = (try self.uploadHcProjectionWithI8(.down, "final_hc.down", false)).f16_slice;
+        self.final_hc_up = (try self.uploadHcProjectionWithI8(.up, "final_hc.up", false)).f16_slice;
         var nbuf: [256]u8 = undefined;
-        self.lm_head = try self.uploadQuantBlobRowShard(
+        self.lm_head = try self.sliceQuantBlob(
             try std.fmt.bufPrint(&nbuf, "lm_head.{s}", .{blob_ext}),
-            sh.lm_block_lo * hi2_v5.ROW_GROUP,
-            sh.vocab_local,
+            .{ .row_shard = .{ .row_lo = sh.lm_block_lo * hi2_v5.ROW_GROUP, .row_count = sh.vocab_local } },
         );
         self.profile.embed_lm_ns = elapsedNsSince(t_emb0);
 
@@ -1900,8 +1854,8 @@ pub const Qwen4Weights = struct {
             }
 
             const t_hc0 = util.nowNs();
-            const attn_hc_down = try self.uploadHcDownWithI8(try std.fmt.bufPrint(&nbuf, "L{d}.attn_hc.down", .{l}), true);
-            const attn_hc_up = try self.uploadHcUpWithI8(try std.fmt.bufPrint(&nbuf, "L{d}.attn_hc.up", .{l}), true);
+            const attn_hc_down = try self.uploadHcProjectionWithI8(.down, try std.fmt.bufPrint(&nbuf, "L{d}.attn_hc.down", .{l}), true);
+            const attn_hc_up = try self.uploadHcProjectionWithI8(.up, try std.fmt.bufPrint(&nbuf, "L{d}.attn_hc.up", .{l}), true);
             lw.attn_hc = .{
                 .norm = try self.uploadEntry(try std.fmt.bufPrint(&nbuf, "L{d}.attn_hc.norm", .{l})),
                 .down = attn_hc_down.f16_slice,
@@ -1912,8 +1866,8 @@ pub const Qwen4Weights = struct {
                 .up_sc = attn_hc_up.sc_slice,
                 .inj = try self.uploadEntry(try std.fmt.bufPrint(&nbuf, "L{d}.attn_hc.inj", .{l})),
             };
-            const mlp_hc_down = try self.uploadHcDownWithI8(try std.fmt.bufPrint(&nbuf, "L{d}.mlp_hc.down", .{l}), true);
-            const mlp_hc_up = try self.uploadHcUpWithI8(try std.fmt.bufPrint(&nbuf, "L{d}.mlp_hc.up", .{l}), true);
+            const mlp_hc_down = try self.uploadHcProjectionWithI8(.down, try std.fmt.bufPrint(&nbuf, "L{d}.mlp_hc.down", .{l}), true);
+            const mlp_hc_up = try self.uploadHcProjectionWithI8(.up, try std.fmt.bufPrint(&nbuf, "L{d}.mlp_hc.up", .{l}), true);
             lw.mlp_hc = .{
                 .norm = try self.uploadEntry(try std.fmt.bufPrint(&nbuf, "L{d}.mlp_hc.norm", .{l})),
                 .down = mlp_hc_down.f16_slice,
@@ -1936,13 +1890,12 @@ pub const Qwen4Weights = struct {
                 const hv_off: usize = sh.gdn_hv_lo;
                 const hv_loc: usize = sh.h_v_local;
                 lw.attn = .{ .gdn = .{
-                    .qkv = try self.uploadQuantBlobRowRanges(try std.fmt.bufPrint(&nbuf, "L{d}.gdn.qkv.{s}", .{ l, blob_ext }), &qkv_ranges),
-                    .z = try self.uploadQuantBlobRowShard(
+                    .qkv = try self.sliceQuantBlob(try std.fmt.bufPrint(&nbuf, "L{d}.gdn.qkv.{s}", .{ l, blob_ext }), .{ .row_ranges = &qkv_ranges }),
+                    .z = try self.sliceQuantBlob(
                         try std.fmt.bufPrint(&nbuf, "L{d}.gdn.z.{s}", .{ l, blob_ext }),
-                        sh.gdn_z_row_off,
-                        sh.v_dim_local,
+                        .{ .row_shard = .{ .row_lo = sh.gdn_z_row_off, .row_count = sh.v_dim_local } },
                     ),
-                    .out = try self.uploadV5BlobKShard(try std.fmt.bufPrint(&nbuf, "L{d}.gdn.out.{s}", .{ l, blob_ext }), sh.gdn_out_k_lo, sh.v_dim_local),
+                    .out = try self.sliceQuantBlob(try std.fmt.bufPrint(&nbuf, "L{d}.gdn.out.{s}", .{ l, blob_ext }), .{ .k_shard = .{ .k_lo = sh.gdn_out_k_lo, .k_slice = sh.v_dim_local } }),
                     .in_proj_a = try self.uploadEntryByteRange(try std.fmt.bufPrint(&nbuf, "L{d}.gdn.in_proj_a", .{l}), hv_off * H * 2, hv_loc * H * 2),
                     .in_proj_b = try self.uploadEntryByteRange(try std.fmt.bufPrint(&nbuf, "L{d}.gdn.in_proj_b", .{l}), hv_off * H * 2, hv_loc * H * 2),
                     .conv1d = try self.uploadGdnConv1dShard(try std.fmt.bufPrint(&nbuf, "L{d}.gdn.conv1d", .{l}), mc.linear_conv_kernel_dim),
@@ -1954,29 +1907,27 @@ pub const Qwen4Weights = struct {
                 self.num_gdn_layers += 1;
             } else {
                 const q_name = try std.fmt.bufPrint(&nbuf, "L{d}.qsa.q.{s}", .{ l, blob_ext });
-                const q_vh = try self.uploadQuantBlobRowShard(q_name, sh.qsa_q_row_off, sh.qsa_q_rows_local);
+                const q_vh = try self.sliceQuantBlob(q_name, .{ .row_shard = .{ .row_lo = sh.qsa_q_row_off, .row_count = sh.qsa_q_rows_local } });
                 const k_vh = if (sh.shard_qsa_kv)
-                    try self.uploadQuantBlobRowShard(
+                    try self.sliceQuantBlob(
                         try std.fmt.bufPrint(&nbuf, "L{d}.qsa.k.{s}", .{ l, blob_ext }),
-                        sh.qsa_kv_row_off,
-                        sh.qsa_kv_rows_local,
+                        .{ .row_shard = .{ .row_lo = sh.qsa_kv_row_off, .row_count = sh.qsa_kv_rows_local } },
                     )
                 else
-                    try self.uploadV5Blob(try std.fmt.bufPrint(&nbuf, "L{d}.qsa.k.{s}", .{ l, blob_ext }));
+                    try self.sliceQuantBlob(try std.fmt.bufPrint(&nbuf, "L{d}.qsa.k.{s}", .{ l, blob_ext }), .full);
                 const v_vh = if (sh.shard_qsa_kv)
-                    try self.uploadQuantBlobRowShard(
+                    try self.sliceQuantBlob(
                         try std.fmt.bufPrint(&nbuf, "L{d}.qsa.v.{s}", .{ l, blob_ext }),
-                        sh.qsa_kv_row_off,
-                        sh.qsa_kv_rows_local,
+                        .{ .row_shard = .{ .row_lo = sh.qsa_kv_row_off, .row_count = sh.qsa_kv_rows_local } },
                     )
                 else
-                    try self.uploadV5Blob(try std.fmt.bufPrint(&nbuf, "L{d}.qsa.v.{s}", .{ l, blob_ext }));
+                    try self.sliceQuantBlob(try std.fmt.bufPrint(&nbuf, "L{d}.qsa.v.{s}", .{ l, blob_ext }), .full);
 
                 lw.attn = .{ .qsa = .{
                     .q = q_vh,
                     .k = k_vh,
                     .v = v_vh,
-                    .o = try self.uploadV5BlobKShard(try std.fmt.bufPrint(&nbuf, "L{d}.qsa.o.{s}", .{ l, blob_ext }), sh.qsa_o_k_lo, sh.qsa_o_k_slice),
+                    .o = try self.sliceQuantBlob(try std.fmt.bufPrint(&nbuf, "L{d}.qsa.o.{s}", .{ l, blob_ext }), .{ .k_shard = .{ .k_lo = sh.qsa_o_k_lo, .k_slice = sh.qsa_o_k_slice } }),
                     .q_norm = try self.uploadEntry(try std.fmt.bufPrint(&nbuf, "L{d}.qsa.q_norm", .{l})),
                     .k_norm = try self.uploadEntry(try std.fmt.bufPrint(&nbuf, "L{d}.qsa.k_norm", .{l})),
                     .idx_qk = try self.uploadEntry(try std.fmt.bufPrint(&nbuf, "L{d}.qsa.idx_qk", .{l})),
@@ -2002,17 +1953,14 @@ pub const Qwen4Weights = struct {
                 moe_w13_blobs.?[l] = r.blob_bytes;
                 break :blk r.handle;
             } else if (sh.moe_ep)
-                try self.uploadQuantBlobExpertShard(
+                try self.sliceQuantBlob(
                     try std.fmt.bufPrint(&nbuf, "L{d}.moe.w13.{s}", .{ l, blob_ext }),
-                    sh.moe_ep_world,
-                    sh.moe_ep_rank,
+                    .{ .expert_shard = .{ .ep_world = sh.moe_ep_world, .ep_rank = sh.moe_ep_rank } },
                 )
             else
-                try self.uploadV5BlobSplitHalfRowShard(
+                try self.sliceQuantBlob(
                     try std.fmt.bufPrint(&nbuf, "L{d}.moe.w13.{s}", .{ l, blob_ext }),
-                    mc.intermediate_size,
-                    moe_sh.off,
-                    moe_sh.len,
+                    .{ .split_half_row_shard = .{ .half_rows = mc.intermediate_size, .part_off = moe_sh.off, .part_len = moe_sh.len } },
                 );
 
             const w2_res = if (offload_moe) blk: {
@@ -2020,16 +1968,14 @@ pub const Qwen4Weights = struct {
                 moe_w2_blobs.?[l] = r.blob_bytes;
                 break :blk r.handle;
             } else if (sh.moe_ep)
-                try self.uploadQuantBlobExpertShard(
+                try self.sliceQuantBlob(
                     try std.fmt.bufPrint(&nbuf, "L{d}.moe.w2.{s}", .{ l, blob_ext }),
-                    sh.moe_ep_world,
-                    sh.moe_ep_rank,
+                    .{ .expert_shard = .{ .ep_world = sh.moe_ep_world, .ep_rank = sh.moe_ep_rank } },
                 )
             else
-                try self.uploadV5BlobKShard(
+                try self.sliceQuantBlob(
                     try std.fmt.bufPrint(&nbuf, "L{d}.moe.w2.{s}", .{ l, blob_ext }),
-                    moe_sh.off,
-                    moe_sh.len,
+                    .{ .k_shard = .{ .k_lo = moe_sh.off, .k_slice = moe_sh.len } },
                 );
 
             lw.moe = .{
@@ -2037,20 +1983,17 @@ pub const Qwen4Weights = struct {
                 .sh_gate_w = try self.uploadEntry(try std.fmt.bufPrint(&nbuf, "L{d}.moe.sh_gate_w", .{l})),
                 .w13 = w13_res,
                 .w2 = w2_res,
-                .sh_gate = try self.uploadQuantBlobRowShard(
+                .sh_gate = try self.sliceQuantBlob(
                     try std.fmt.bufPrint(&nbuf, "L{d}.moe.sh_gate.{s}", .{ l, blob_ext }),
-                    sh_sh.off,
-                    sh_sh.len,
+                    .{ .row_shard = .{ .row_lo = sh_sh.off, .row_count = sh_sh.len } },
                 ),
-                .sh_up = try self.uploadQuantBlobRowShard(
+                .sh_up = try self.sliceQuantBlob(
                     try std.fmt.bufPrint(&nbuf, "L{d}.moe.sh_up.{s}", .{ l, blob_ext }),
-                    sh_sh.off,
-                    sh_sh.len,
+                    .{ .row_shard = .{ .row_lo = sh_sh.off, .row_count = sh_sh.len } },
                 ),
-                .sh_down = try self.uploadV5BlobKShard(
+                .sh_down = try self.sliceQuantBlob(
                     try std.fmt.bufPrint(&nbuf, "L{d}.moe.sh_down.{s}", .{ l, blob_ext }),
-                    sh_sh.off,
-                    sh_sh.len,
+                    .{ .k_shard = .{ .k_lo = sh_sh.off, .k_slice = sh_sh.len } },
                 ),
                 .inter_local = moe_sh.len,
                 .w13_part_off = moe_sh.off,

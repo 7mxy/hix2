@@ -6,6 +6,7 @@
 
 #define HIX2_V6_GENERIC_LANE_NOUNROLL 1
 #include "hix2_qwen4_verify_helpers.h"
+#include "hix2_qwen4_phase_hc.h"
 
 namespace {
 
@@ -565,130 +566,10 @@ __device__ __forceinline__ void moe_verify_hc_combine_norm(
     uint32_t cta,
     uint32_t tid,
     uint32_t mega_ctas) {
-    const uint32_t H = hix2_uniform_u32<false>(st->hidden_size);
-    const uint32_t HC = hix2_uniform_u32<false>(st->hc_count);
-    const float inv_hc = st->inv_hc;
-    const float eps = st->rms_eps;
-    const bool fast_v4 = ((H & 7u) == 0u) && ((H >> 3) <= 1536u) &&
-                         (((st->s_va | st->sub_out_va) & 15ull) == 0ull);
-    const bool fast_hat_v4 = fast_v4 && (next_norm_va != 0ull) && (((st->s_hat_va | next_norm_va) & 15ull) == 0ull);
-    const uint32_t tot_tc = hix2_uniform_u32<false>(m_tokens * HC);
-    const uint32_t nv4 = H >> 3;
-    G_CPTR(uint16_t) inj_p = reinterpret_cast<G_CPTR(uint16_t)>(st->hc_inj_va);
-
-    for (uint32_t tc = cta; tc < tot_tc; tc += mega_ctas) {
-        const uint32_t t = tc / HC;
-        const uint32_t c = tc - t * HC;
-        const float alpha = 2.0f / (1.0f + hw_exp2_f32(-(hix2_h_bits2f(inj_p[static_cast<uint64_t>(t) * HC + c]) * inv_hc) * HIX2_LOG2E));
-        const uint64_t s_off = (static_cast<uint64_t>(t) * HC + c) * H;
-        const uint64_t sub_off = static_cast<uint64_t>(t) * H;
-        const uint64_t n_off = static_cast<uint64_t>(c) * H;
-        if (fast_v4) {
-            G_PTR(uint4) s_v4_p = reinterpret_cast<G_PTR(uint4)>(reinterpret_cast<G_PTR(uint16_t)>(st->s_va) + s_off);
-            G_CPTR(uint4) sb_v4_p = reinterpret_cast<G_CPTR(uint4)>(reinterpret_cast<G_CPTR(uint16_t)>(st->sub_out_va) + sub_off);
-            float sq = 0.0f;
-            for (uint32_t p = tid; p < nv4; p += static_cast<uint32_t>(kQwen4MegaThreads)) {
-                const uint4 sc4 = s_v4_p[p];
-                const uint4 sb4 = sb_v4_p[p];
-                const uint32_t scw[4] = { sc4.x, sc4.y, sc4.z, sc4.w };
-                const uint32_t sbw[4] = { sb4.x, sb4.y, sb4.z, sb4.w };
-                uint32_t ow[4];
-                #pragma unroll
-                for (int j = 0; j < 4; ++j) {
-                    float c0, c1, b0, b1;
-                    hix2_unpack_h2_word(scw[j], c0, c1);
-                    hix2_unpack_h2_word(sbw[j], b0, b1);
-                    const uint16_t h0 = hix2_f2h_bits(c0 + alpha * b0);
-                    const uint16_t h1 = hix2_f2h_bits(c1 + alpha * b1);
-                    ow[j] = static_cast<uint32_t>(h0) | (static_cast<uint32_t>(h1) << 16);
-                    if (next_norm_va != 0ull) {
-                        const float n0 = hix2_h_bits2f(h0);
-                        const float n1 = hix2_h_bits2f(h1);
-                        sq += n0 * n0 + n1 * n1;
-                    }
-                }
-                const uint4 out4 = make_uint4(ow[0], ow[1], ow[2], ow[3]);
-                s_v4_p[p] = out4;
-                if (fast_hat_v4) s_moe.hc.s_x4[p] = out4;
-            }
-            if (next_norm_va != 0ull) {
-                const float inv_rms = rsqrtf(hix2_block_sum_256_f32(sq, s_moe.hc.lds_red) / static_cast<float>(H) + eps);
-                if (fast_hat_v4) {
-                    G_CPTR(uint4) nw_v4_p = reinterpret_cast<G_CPTR(uint4)>(reinterpret_cast<G_CPTR(uint16_t)>(next_norm_va) + n_off);
-                    G_PTR(uint4) hat_v4_p = reinterpret_cast<G_PTR(uint4)>(reinterpret_cast<G_PTR(uint16_t)>(st->s_hat_va) + s_off);
-                    for (uint32_t p = tid; p < nv4; p += static_cast<uint32_t>(kQwen4MegaThreads)) {
-                        const uint4 ow4 = s_moe.hc.s_x4[p];
-                        const uint4 nw4 = nw_v4_p[p];
-                        const uint32_t oww[4] = { ow4.x, ow4.y, ow4.z, ow4.w };
-                        const uint32_t nww[4] = { nw4.x, nw4.y, nw4.z, nw4.w };
-                        uint32_t hw[4];
-                        #pragma unroll
-                        for (int j = 0; j < 4; ++j) {
-                            float n0, n1, w0, w1;
-                            hix2_unpack_h2_word(oww[j], n0, n1);
-                            hix2_unpack_h2_word(nww[j], w0, w1);
-                            hw[j] = hix2_pack_h2_bits((n0 * inv_rms) * (1.0f + w0), (n1 * inv_rms) * (1.0f + w1));
-                        }
-                        hat_v4_p[p] = make_uint4(hw[0], hw[1], hw[2], hw[3]);
-                    }
-                } else {
-                    G_CPTR(uint16_t) sc_r = reinterpret_cast<G_CPTR(uint16_t)>(st->s_va) + s_off;
-                    G_CPTR(uint16_t) nw_p = reinterpret_cast<G_CPTR(uint16_t)>(next_norm_va) + n_off;
-                    G_PTR(uint16_t) hat_p = reinterpret_cast<G_PTR(uint16_t)>(st->s_hat_va) + s_off;
-                    for (uint32_t i = tid; i < H; i += static_cast<uint32_t>(kQwen4MegaThreads)) {
-                        hat_p[i] = hix2_f2h_bits((hix2_h_bits2f(sc_r[i]) * inv_rms) * (1.0f + hix2_h_bits2f(nw_p[i])));
-                    }
-                }
-            }
-        } else {
-            G_PTR(uint16_t) sc = reinterpret_cast<G_PTR(uint16_t)>(st->s_va) + s_off;
-            G_CPTR(uint16_t) sb = reinterpret_cast<G_CPTR(uint16_t)>(st->sub_out_va) + sub_off;
-            float sq = 0.0f;
-            for (uint32_t i = tid; i < H; i += static_cast<uint32_t>(kQwen4MegaThreads)) {
-                const uint16_t nv = hix2_f2h_bits(hix2_h_bits2f(sc[i]) + alpha * hix2_h_bits2f(sb[i]));
-                sc[i] = nv;
-                if (next_norm_va != 0ull) {
-                    const float nf = hix2_h_bits2f(nv);
-                    sq += nf * nf;
-                }
-            }
-            if (next_norm_va != 0ull) {
-                const float inv_rms = rsqrtf(hix2_block_sum_256_f32(sq, s_moe.hc.lds_red) / static_cast<float>(H) + eps);
-                G_CPTR(uint16_t) nw_p = reinterpret_cast<G_CPTR(uint16_t)>(next_norm_va) + n_off;
-                G_PTR(uint16_t) hat_p = reinterpret_cast<G_PTR(uint16_t)>(st->s_hat_va) + s_off;
-                for (uint32_t i = tid; i < H; i += static_cast<uint32_t>(kQwen4MegaThreads)) {
-                    hat_p[i] = hix2_f2h_bits((hix2_h_bits2f(sc[i]) * inv_rms) * (1.0f + hix2_h_bits2f(nw_p[i])));
-                }
-            }
-        }
-        if (tc + mega_ctas < tot_tc) __syncthreads();
-    }
-}
-
-template <bool EnableProfile>
-__device__ __forceinline__ void moe_prof_mark(
-    G_CPTR(Hix2Qwen4VerifyState) st,
-    uint32_t bucket,
-    uint32_t cta,
-    uint32_t tid) {
-    if constexpr (EnableProfile) {
-        if (hix2_uniform_u32<true>(hix2_phase_u32(cta)) == 0u && hix2_phase_u32(tid) == 0u) {
-            const uint64_t prof_va = st->step_pkt_va + 256ull;
-            if (__builtin_expect(prof_va != 0ull, 0)) {
-                const uint64_t now = gpu_wall_clock64();
-                G_PTR(uint64_t) p = reinterpret_cast<G_PTR(uint64_t)>(prof_va);
-                if (bucket < 31u) {
-                    p[bucket] += now - p[31];
-                }
-                p[31] = now;
-            }
-        }
-    } else {
-        (void)st;
-        (void)bucket;
-        (void)cta;
-        (void)tid;
-    }
+    hix2_qwen4_hc_combine_norm_core<Hix2Qwen4VerifyState, true, true, false, true>(
+        st, s_moe.hc.lds_red, s_moe.hc.s_x4,
+        m_tokens, next_norm_va, 0ull, 1u, 0.0f,
+        cta, tid, mega_ctas);
 }
 
 template <bool IS_M2>
@@ -864,7 +745,7 @@ __device__ __forceinline__ void moe_verify_layer_body(Hix2Qwen4VerifyMoeLayerArg
             const uint32_t cta = hix2_uniform_u32<true>(s_meta.cta);
             const uint32_t m_tokens = hix2_uniform_u32<true>(s_meta.m_tokens);
             const uint32_t tid = hix2_phase_u32(static_cast<uint32_t>(threadIdx.x));
-            moe_prof_mark<EnableProfile>(st, 12u, cta, tid);
+            hix2_qwen4_prof_mark<EnableProfile, Hix2Qwen4VerifyState>(st, 12u, cta, tid);
             const uint32_t wave = hix2_uniform_u32<false>(tid >> 5);
             const uint32_t lane = tid & 31u;
             const uint32_t mega_ctas = hix2_uniform_u32<false>(static_cast<uint32_t>(gridDim.x));
@@ -1027,7 +908,7 @@ __device__ __forceinline__ void moe_verify_layer_body(Hix2Qwen4VerifyMoeLayerArg
             }
             hix2_mega_barrier_sync<true, false>(b_ctr, b_gen, mega_ctas, &s_meta.step_gen);
             if (hix2_mega_sync_aborted(s_meta.step_gen)) return;
-            moe_prof_mark<EnableProfile>(st, 13u, cta, tid);
+            hix2_qwen4_prof_mark<EnableProfile, Hix2Qwen4VerifyState>(st, 13u, cta, tid);
     }
 
     if (!moe_run_gemv_phase<false>()) return;
@@ -1039,7 +920,7 @@ __device__ __forceinline__ void moe_verify_layer_body(Hix2Qwen4VerifyMoeLayerArg
             const uint32_t cta = hix2_uniform_u32<true>(s_meta.cta);
             const uint32_t m_tokens = hix2_uniform_u32<true>(s_meta.m_tokens);
             const uint32_t tid = hix2_phase_u32(static_cast<uint32_t>(threadIdx.x));
-            moe_prof_mark<EnableProfile>(st, 14u, cta, tid);
+            hix2_qwen4_prof_mark<EnableProfile, Hix2Qwen4VerifyState>(st, 14u, cta, tid);
             const uint32_t wave = hix2_uniform_u32<false>(tid >> 5);
             const uint32_t lane = tid & 31u;
             const uint32_t mega_ctas = hix2_uniform_u32<false>(static_cast<uint32_t>(gridDim.x));
@@ -1247,29 +1128,25 @@ __device__ __forceinline__ void moe_verify_layer_body(Hix2Qwen4VerifyMoeLayerArg
                 }
                 moe_verify_hc_combine_norm(st, m_tokens, hix2_uniform_u64<false>(s_meta.next_norm_va), cta, tid, mega_ctas);
             }
-            moe_prof_mark<EnableProfile>(st, 15u, cta, tid);
+            hix2_qwen4_prof_mark<EnableProfile, Hix2Qwen4VerifyState>(st, 15u, cta, tid);
     }
 }
 
 } // namespace
 
-extern "C" __global__ __attribute__((amdgpu_flat_work_group_size(256, 256), amdgpu_waves_per_eu(8, 12)))
-void hix2_qwen4_verify_moe_layer_v6(Hix2Qwen4VerifyMoeLayerArgs args) {
+HIX2_QWEN4_MOE_VERIFY_KERNEL(hix2_qwen4_verify_moe_layer_v6, Hix2Qwen4VerifyMoeLayerArgs, args) {
     moe_verify_layer_body<false>(args);
 }
 
-extern "C" __global__ __attribute__((amdgpu_flat_work_group_size(256, 256), amdgpu_waves_per_eu(8, 12)))
-void hix2_qwen4_verify_moe_layer_v6_tp(Hix2Qwen4VerifyMoeLayerArgs args) {
+HIX2_QWEN4_MOE_VERIFY_KERNEL(hix2_qwen4_verify_moe_layer_v6_tp, Hix2Qwen4VerifyMoeLayerArgs, args) {
     moe_verify_layer_body<true>(args);
 }
 
-extern "C" __global__ __attribute__((amdgpu_flat_work_group_size(256, 256), amdgpu_waves_per_eu(8, 12)))
-void hix2_qwen4_verify_moe_layer_v6_prof(Hix2Qwen4VerifyMoeLayerArgs args) {
+HIX2_QWEN4_MOE_VERIFY_KERNEL(hix2_qwen4_verify_moe_layer_v6_prof, Hix2Qwen4VerifyMoeLayerArgs, args) {
     moe_verify_layer_body<false, true>(args);
 }
 
-extern "C" __global__ __attribute__((amdgpu_flat_work_group_size(256, 256), amdgpu_waves_per_eu(8, 12)))
-void hix2_qwen4_verify_moe_layer_v6_tp_prof(Hix2Qwen4VerifyMoeLayerArgs args) {
+HIX2_QWEN4_MOE_VERIFY_KERNEL(hix2_qwen4_verify_moe_layer_v6_tp_prof, Hix2Qwen4VerifyMoeLayerArgs, args) {
     moe_verify_layer_body<true, true>(args);
 }
 

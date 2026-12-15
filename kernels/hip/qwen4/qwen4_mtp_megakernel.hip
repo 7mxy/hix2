@@ -3,6 +3,7 @@
 // k=5 draft chain with a single persistent monokernel launch (up to 144 CTAs).
 
 #include "hix2_qwen4_verify_helpers.h"
+#include "hix2_qwen4_phase_hc.h"
 
 namespace {
 
@@ -370,58 +371,8 @@ __device__ __forceinline__ void mtp_phase_hc_norm_only(
     uint32_t cta,
     uint32_t mega_ctas,
     uint32_t tid) {
-    const uint32_t H = st->hidden_size;
-    const uint32_t HC = st->hc_count;
-    const float eps = st->rms_eps;
-    const uint32_t nv4 = H >> 3;
-    const bool can_v4 = ((H & 7u) == 0u) && (((st->s_va | norm_va | st->s_hat_va) & 15ull) == 0ull);
-    G_CPTR(uint16_t) nw = reinterpret_cast<G_CPTR(uint16_t)>(norm_va);
-    for (uint32_t c = cta; c < HC; c += mega_ctas) {
-        const uint64_t off = static_cast<uint64_t>(c) * H;
-        G_CPTR(uint16_t) x_p = reinterpret_cast<G_CPTR(uint16_t)>(st->s_va) + off;
-        G_PTR(uint16_t) out_p = reinterpret_cast<G_PTR(uint16_t)>(st->s_hat_va) + off;
-        G_CPTR(uint16_t) w_p = nw + off;
-        if (can_v4 && nv4 <= 256u) {
-            uint4 xv = make_uint4(0u, 0u, 0u, 0u);
-            float sq = 0.0f;
-            if (tid < nv4) {
-                xv = reinterpret_cast<G_CPTR(uint4)>(x_p)[tid];
-                const uint32_t ws[4] = { xv.x, xv.y, xv.z, xv.w };
-                #pragma unroll
-                for (int k = 0; k < 4; ++k) {
-                    float a, b;
-                    hix2_unpack_h2_word(ws[k], a, b);
-                    sq += a * a + b * b;
-                }
-            }
-            const float inv_rms = rsqrtf(mtp_block_sum_256(sq, s_meta.red) / static_cast<float>(H) + eps);
-            if (tid < nv4) {
-                const uint4 wv = reinterpret_cast<G_CPTR(uint4)>(w_p)[tid];
-                const uint32_t xw[4] = { xv.x, xv.y, xv.z, xv.w };
-                const uint32_t ww[4] = { wv.x, wv.y, wv.z, wv.w };
-                uint32_t ow[4];
-                #pragma unroll
-                for (int k = 0; k < 4; ++k) {
-                    float x0, x1, w0, w1;
-                    hix2_unpack_h2_word(xw[k], x0, x1);
-                    hix2_unpack_h2_word(ww[k], w0, w1);
-                    ow[k] = hix2_pack_h2_bits((x0 * inv_rms) * (1.0f + w0), (x1 * inv_rms) * (1.0f + w1));
-                }
-                reinterpret_cast<G_PTR(uint4)>(out_p)[tid] = make_uint4(ow[0], ow[1], ow[2], ow[3]);
-            }
-        } else {
-            float sq = 0.0f;
-            for (uint32_t i = tid; i < H; i += 256u) {
-                const float x = hix2_h_bits2f(x_p[i]);
-                sq += x * x;
-            }
-            const float inv_rms = rsqrtf(mtp_block_sum_256(sq, s_meta.red) / static_cast<float>(H) + eps);
-            for (uint32_t i = tid; i < H; i += 256u) {
-                out_p[i] = hix2_f2h_bits((hix2_h_bits2f(x_p[i]) * inv_rms) * (1.0f + hix2_h_bits2f(w_p[i])));
-            }
-        }
-        if (c + mega_ctas < HC) __syncthreads();
-    }
+    hix2_qwen4_hc_norm_f16<Hix2Qwen4MtpMegaState, false, true>(
+        st, norm_va, 1u, cta, tid, mega_ctas, s_meta.red);
 }
 
 __device__ __forceinline__ void mtp_phase_hc_combine_norm(
@@ -430,86 +381,9 @@ __device__ __forceinline__ void mtp_phase_hc_combine_norm(
     uint32_t cta,
     uint32_t mega_ctas,
     uint32_t tid) {
-    const uint32_t H = st->hidden_size;
-    const uint32_t HC = st->hc_count;
-    const float eps = st->rms_eps;
-    const float inv_hc = st->inv_hc;
-    const uint32_t nv4 = H >> 3;
-    const bool can_v4 = ((H & 7u) == 0u) && (((st->s_va | st->sub_out_va | next_norm_va | st->s_hat_va) & 15ull) == 0ull);
-    G_CPTR(uint16_t) inj_p = reinterpret_cast<G_CPTR(uint16_t)>(st->hc_inj_va);
-    G_CPTR(uint16_t) sub_p = reinterpret_cast<G_CPTR(uint16_t)>(st->sub_out_va);
-    G_CPTR(uint16_t) nw = reinterpret_cast<G_CPTR(uint16_t)>(next_norm_va);
-
-    for (uint32_t c = cta; c < HC; c += mega_ctas) {
-        const float inj_v = hix2_h_bits2f(inj_p[c]) * inv_hc;
-        const float alpha = 2.0f / (1.0f + hw_exp2_f32(-inj_v * HIX2_LOG2E));
-        const uint64_t off = static_cast<uint64_t>(c) * H;
-        G_PTR(uint16_t) s_io = reinterpret_cast<G_PTR(uint16_t)>(st->s_va) + off;
-        G_PTR(uint16_t) s_hat = reinterpret_cast<G_PTR(uint16_t)>(st->s_hat_va) + off;
-        G_CPTR(uint16_t) w_p = nw + off;
-        if (can_v4 && nv4 <= 512u) {
-            uint4 out_p[2];
-            float sq = 0.0f;
-            G_PTR(uint4) s4 = reinterpret_cast<G_PTR(uint4)>(s_io);
-            G_CPTR(uint4) sub4 = reinterpret_cast<G_CPTR(uint4)>(sub_p);
-            #pragma unroll
-            for (int p = 0; p < 2; ++p) {
-                const uint32_t idx = tid + static_cast<uint32_t>(p) * 256u;
-                if (idx < nv4) {
-                    const uint4 sv = s4[idx];
-                    const uint4 av = sub4[idx];
-                    const uint32_t sw[4] = { sv.x, sv.y, sv.z, sv.w };
-                    const uint32_t aw[4] = { av.x, av.y, av.z, av.w };
-                    uint32_t ow[4];
-                    #pragma unroll
-                    for (int k = 0; k < 4; ++k) {
-                        float c0, c1, a0, a1;
-                        hix2_unpack_h2_word(sw[k], c0, c1);
-                        hix2_unpack_h2_word(aw[k], a0, a1);
-                        const float o0 = hix2_round_f16_f(c0 + alpha * a0);
-                        const float o1 = hix2_round_f16_f(c1 + alpha * a1);
-                        sq += o0 * o0 + o1 * o1;
-                        ow[k] = hix2_pack_h2_bits(o0, o1);
-                    }
-                    out_p[p] = make_uint4(ow[0], ow[1], ow[2], ow[3]);
-                    s4[idx] = out_p[p];
-                }
-            }
-            const float inv_rms = rsqrtf(mtp_block_sum_256(sq, s_meta.red) / static_cast<float>(H) + eps);
-            G_CPTR(uint4) w4 = reinterpret_cast<G_CPTR(uint4)>(w_p);
-            G_PTR(uint4) sh4 = reinterpret_cast<G_PTR(uint4)>(s_hat);
-            #pragma unroll
-            for (int p = 0; p < 2; ++p) {
-                const uint32_t idx = tid + static_cast<uint32_t>(p) * 256u;
-                if (idx < nv4) {
-                    const uint4 wv = w4[idx];
-                    const uint32_t xw[4] = { out_p[p].x, out_p[p].y, out_p[p].z, out_p[p].w };
-                    const uint32_t ww[4] = { wv.x, wv.y, wv.z, wv.w };
-                    uint32_t ow[4];
-                    #pragma unroll
-                    for (int k = 0; k < 4; ++k) {
-                        float x0, x1, w0, w1;
-                        hix2_unpack_h2_word(xw[k], x0, x1);
-                        hix2_unpack_h2_word(ww[k], w0, w1);
-                        ow[k] = hix2_pack_h2_bits((x0 * inv_rms) * (1.0f + w0), (x1 * inv_rms) * (1.0f + w1));
-                    }
-                    sh4[idx] = make_uint4(ow[0], ow[1], ow[2], ow[3]);
-                }
-            }
-        } else {
-            float sq = 0.0f;
-            for (uint32_t i = tid; i < H; i += 256u) {
-                const float o = hix2_round_f16_f(hix2_h_bits2f(s_io[i]) + alpha * hix2_h_bits2f(sub_p[i]));
-                s_io[i] = hix2_f2h_bits(o);
-                sq += o * o;
-            }
-            const float inv_rms = rsqrtf(mtp_block_sum_256(sq, s_meta.red) / static_cast<float>(H) + eps);
-            for (uint32_t i = tid; i < H; i += 256u) {
-                s_hat[i] = hix2_f2h_bits((hix2_h_bits2f(s_io[i]) * inv_rms) * (1.0f + hix2_h_bits2f(w_p[i])));
-            }
-        }
-        if (c + mega_ctas < HC) __syncthreads();
-    }
+    hix2_qwen4_hc_combine_norm_core<Hix2Qwen4MtpMegaState, true, true, true, false>(
+        st, s_meta.red, s_u.hc.x4, 1u, next_norm_va, 0ull, 1u, 0.0f,
+        cta, tid, mega_ctas);
 }
 
 __device__ __forceinline__ void mtp_phase_hc_down(

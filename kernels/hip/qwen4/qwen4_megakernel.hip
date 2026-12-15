@@ -1,4 +1,6 @@
 #include "hix2_qwen4_verify_helpers.h"
+#include "hix2_qwen4_phase_hc.h"
+#include "hix2_qwen4_phase_quant.h"
 #include "hix2_mega_sample.h"
 #include "hix2_qsa_kvstream.h"
 
@@ -450,31 +452,6 @@ __device__ __forceinline__ void mega_grid_sync(
     }
 }
 
-template <bool EnableProfile, bool IsVerify = false>
-__device__ __forceinline__ void mega_prof_mark(
-    uint64_t state_va,
-    uint32_t bucket,
-    uint32_t cta,
-    uint32_t tid) {
-    if constexpr (EnableProfile) {
-        if (hix2_uniform_u32<true>(hix2_phase_u32(cta)) == 0u && hix2_phase_u32(tid) == 0u) {
-            using StateT = typename MegaStateTraits<IsVerify>::State;
-            const uint64_t prof_va = MegaStateTraits<IsVerify>::profile_va(
-                reinterpret_cast<G_CPTR(StateT)>(hix2_uniform_u64<true>(state_va)));
-            if (__builtin_expect(prof_va != 0ull, 0)) {
-                const uint64_t now = gpu_wall_clock64();
-                G_PTR(uint64_t) p = reinterpret_cast<G_PTR(uint64_t)>(prof_va);
-                if (bucket < 31u) {
-                    p[bucket] += now - p[31];
-                }
-                p[31] = now;
-            }
-        }
-    } else {
-        (void)state_va; (void)bucket; (void)cta; (void)tid;
-    }
-}
-
 template <bool V>
 struct Hix2BoolTag {
     static constexpr bool value = V;
@@ -641,53 +618,6 @@ __device__ __forceinline__ void dense_gemm_f16_lds_m(
     }
 }
 
-__device__ __forceinline__ void qwen4_fwht_quant_row_seed(
-    uint64_t x_va,
-    uint64_t inv_col_scale_va,
-    uint64_t experts_desc_va,
-    uint64_t router_ids_va,
-    uint64_t out_i8_va,
-    uint64_t out_sc_va,
-    uint32_t pid,
-    uint32_t x_src_div,
-    uint32_t expert_mod,
-    uint32_t k_cols,
-    uint32_t rot_in,
-    uint32_t sw_mode,
-    uint32_t col_off,
-    uint32_t col_seed,
-    L_PTR(float) lds_fwht_flat,
-    L_PTR(float) s_am,
-    L_PTR(float) lds_tiles = nullptr) {
-    hix2_v5_fwht_quant_row<false>(
-        x_va, inv_col_scale_va, experts_desc_va, router_ids_va, out_i8_va, out_sc_va,
-        pid, x_src_div, expert_mod, k_cols, rot_in, sw_mode, col_off, col_seed,
-        0.0f, 0.0f, lds_fwht_flat, s_am, lds_tiles);
-}
-
-__device__ __forceinline__ void qwen4_v5_fwht_quant_row(
-    uint64_t x_va,
-    uint64_t inv_col_scale_va,
-    uint64_t experts_desc_va,
-    uint64_t router_ids_va,
-    uint64_t out_i8_va,
-    uint64_t out_sc_va,
-    uint32_t pid,
-    uint32_t x_src_div,
-    uint32_t expert_mod,
-    uint32_t k_cols,
-    uint32_t rot_in,
-    uint32_t sw_mode,
-    uint32_t col_off,
-    L_PTR(float) lds_fwht_flat,
-    L_PTR(float) s_am,
-    L_PTR(float) lds_tiles = nullptr) {
-    qwen4_fwht_quant_row_seed(
-        x_va, inv_col_scale_va, experts_desc_va, router_ids_va, out_i8_va, out_sc_va,
-        pid, x_src_div, expert_mod, k_cols, rot_in, sw_mode, col_off, HIX2_SEED_COL,
-        lds_fwht_flat, s_am, lds_tiles);
-}
-
 template <bool IS_V6 = false>
 __device__ __forceinline__ void qwen4_fwht_quant_desc(
     uint64_t x_va,
@@ -697,7 +627,7 @@ __device__ __forceinline__ void qwen4_fwht_quant_desc(
     L_PTR(float) lds_fwht_flat,
     L_PTR(float) s_am,
     L_PTR(float) lds_tiles = nullptr) {
-    qwen4_fwht_quant_row_seed(
+    hix2_qwen4_fwht_quant_row_seed(
         x_va,
         qdesc_inv_col_scale_va<IS_V6>(desc_va),
         0ull, 0ull,
@@ -709,75 +639,6 @@ __device__ __forceinline__ void qwen4_fwht_quant_desc(
         qdesc_col_off<IS_V6>(desc_va),
         qdesc_col_seed<IS_V6>(desc_va),
         lds_fwht_flat, s_am, lds_tiles);
-}
-
-__device__ __forceinline__ void qwen4_v5_fwht_quant_from_lds_tiles_seed(
-    L_PTR(float) lds_tiles,
-    uint64_t inv_col_scale_va,
-    uint64_t out_i8_va,
-    uint64_t out_sc_va,
-    uint32_t k_cols,
-    uint32_t col_off,
-    uint32_t col_seed,
-    L_PTR(float) s_am) {
-    const uint32_t tid = phase_u32(static_cast<uint32_t>(threadIdx.x));
-    const uint32_t wave = tid >> 5;
-    const uint32_t lane = tid & 31u;
-    const uint32_t tiles = k_cols >> 7;
-    G_CPTR(uint16_t) ics = reinterpret_cast<G_CPTR(uint16_t)>(inv_col_scale_va);
-
-    float am = 0.0f;
-    for (uint32_t t_base = 0u; t_base < tiles; t_base += 8u) {
-        const uint32_t t = t_base + wave;
-        if (t < tiles) {
-            const uint32_t base_c = t * 128u + lane * 4u;
-            const float4 lv = *reinterpret_cast<const float4*>(lds_tiles + base_c);
-            float tmp[4] = { lv.x, lv.y, lv.z, lv.w };
-            #pragma unroll
-            for (int i = 0; i < 4; ++i) {
-                const uint32_t c = base_c + static_cast<uint32_t>(i);
-                float v = tmp[i];
-                if (ics != nullptr) v *= hix2_h_bits2f(ics[c]);
-                tmp[i] = v * hix2_rademacher_sign(col_seed, col_off + c);
-            }
-            hix2_fwht128_wave32_regs(tmp, lane);
-            *reinterpret_cast<float4*>(lds_tiles + base_c) = make_float4(tmp[0], tmp[1], tmp[2], tmp[3]);
-            #pragma unroll
-            for (int i = 0; i < 4; ++i) am = fmaxf(am, fabsf(tmp[i]));
-        }
-    }
-    am = hix2_wave_max_f32(am);
-    if (lane == 0u) s_am[wave] = am;
-    __syncthreads();
-
-    float tok_am = s_am[0];
-    #pragma unroll
-    for (int i = 1; i < 8; ++i) tok_am = fmaxf(tok_am, s_am[i]);
-    const float inv = (tok_am > 0.0f) ? (127.0f / tok_am) : 0.0f;
-
-    G_PTR(int8_t) row_out = reinterpret_cast<G_PTR(int8_t)>(out_i8_va);
-    G_PTR(float) sc_out = reinterpret_cast<G_PTR(float)>(out_sc_va);
-    for (uint32_t t_base = 0u; t_base < tiles; t_base += 8u) {
-        const uint32_t t = t_base + wave;
-        if (t < tiles) {
-            const uint32_t base_c = t * 128u + lane * 4u;
-            const float4 v = *reinterpret_cast<const float4*>(lds_tiles + base_c);
-            *reinterpret_cast<G_PTR(uint32_t)>(row_out + base_c) = hix2_v5_pack_i8x4(v.x, v.y, v.z, v.w, inv);
-        }
-    }
-    if (tid == 0u) sc_out[0] = tok_am * (1.0f / 127.0f);
-}
-
-__device__ __forceinline__ void qwen4_v5_fwht_quant_from_lds_tiles(
-    L_PTR(float) lds_tiles,
-    uint64_t inv_col_scale_va,
-    uint64_t out_i8_va,
-    uint64_t out_sc_va,
-    uint32_t k_cols,
-    uint32_t col_off,
-    L_PTR(float) s_am) {
-    qwen4_v5_fwht_quant_from_lds_tiles_seed(
-        lds_tiles, inv_col_scale_va, out_i8_va, out_sc_va, k_cols, col_off, HIX2_SEED_COL, s_am);
 }
 
 template <bool IS_V6 = false>
@@ -818,25 +679,7 @@ __device__ __forceinline__ float qwen4_fwht_quant_to_lds(
             for (int i = 0; i < 4; ++i) am = fmaxf(am, fabsf(tmp[i]));
         }
     }
-    am = hix2_wave_max_f32(am);
-    if (lane == 0u) s_am[wave] = am;
-    __syncthreads();
-
-    float tok_am = s_am[0];
-    #pragma unroll
-    for (int i = 1; i < 8; ++i) tok_am = fmaxf(tok_am, s_am[i]);
-    const float inv = (tok_am > 0.0f) ? (127.0f / tok_am) : 0.0f;
-
-    for (uint32_t t_base = 0u; t_base < tiles; t_base += 8u) {
-        const uint32_t t = t_base + wave;
-        if (t < tiles) {
-            const uint32_t base_c = t * 128u + lane * 4u;
-            const float4 v = *reinterpret_cast<const float4*>(lds_tiles + base_c);
-            s_xi8[t * 32u + lane] = static_cast<int32_t>(hix2_v5_pack_i8x4(v.x, v.y, v.z, v.w, inv));
-        }
-    }
-    __syncthreads();
-    return tok_am * (1.0f / 127.0f);
+    return hix2_qwen4_fwht_pack_lds<false>(am, lds_tiles, s_am, s_xi8, k_cols, wave, lane);
 }
 
 template <bool IS_V6 = false>
@@ -883,22 +726,7 @@ __device__ __forceinline__ float qwen4_swiglu_fwht_quant_to_lds(
         #pragma unroll
         for (int i = 0; i < 4; ++i) am = fmaxf(am, fabsf(tmp[i]));
     }
-    am = hix2_wave_max_f32(am);
-    if (lane == 0u) s_am[wave] = am;
-    __syncthreads();
-
-    float tok_am = s_am[0];
-    #pragma unroll
-    for (int i = 1; i < 8; ++i) tok_am = fmaxf(tok_am, s_am[i]);
-    const float inv = (tok_am > 0.0f) ? (127.0f / tok_am) : 0.0f;
-
-    if (wave < tiles) {
-        const uint32_t base_c = wave * 128u + lane * 4u;
-        const float4 v = *reinterpret_cast<const float4*>(lds_tiles + base_c);
-        s_xi8[wave * 32u + lane] = static_cast<int32_t>(hix2_v5_pack_i8x4(v.x, v.y, v.z, v.w, inv));
-    }
-    __syncthreads();
-    return tok_am * (1.0f / 127.0f);
+    return hix2_qwen4_fwht_pack_lds<true>(am, lds_tiles, s_am, s_xi8, k_cols, wave, lane);
 }
 
 template <bool XInLds = false>
@@ -2754,62 +2582,7 @@ __device__ __forceinline__ void qwen4_hc_sublayer_in_unified(
         const uint32_t cta = uniform_u32(static_cast<uint32_t>(blockIdx.x));
         const uint32_t tid = phase_u32(static_cast<uint32_t>(threadIdx.x));
         const uint32_t mega_ctas = uniform_u32(st->mega_ctas);
-        const uint32_t H = uniform_u32(st->hidden_size);
-        const uint32_t HC = uniform_u32(st->hc_count);
-        const float eps = st->rms_eps;
-        const uint32_t tot_tc = uniform_u32(m_tokens * HC);
-        const uint32_t nv4 = H >> 3;
-        const bool can_v4 = ((H & 7u) == 0u) && (((st->s_va | norm_va | st->s_hat_va) & 15ull) == 0ull);
-        G_CPTR(uint16_t) nw = reinterpret_cast<G_CPTR(uint16_t)>(norm_va);
-        for (uint32_t tc = cta; tc < tot_tc; tc += mega_ctas) {
-            const uint32_t t = tc / HC;
-            const uint32_t c = tc - t * HC;
-            const uint64_t s_off = (static_cast<uint64_t>(t) * HC + c) * H;
-            const uint64_t n_off = static_cast<uint64_t>(c) * H;
-            G_CPTR(uint16_t) x_p = reinterpret_cast<G_CPTR(uint16_t)>(st->s_va) + s_off;
-            G_PTR(uint16_t) out_p = reinterpret_cast<G_PTR(uint16_t)>(st->s_hat_va) + s_off;
-            G_CPTR(uint16_t) w_p = nw + n_off;
-            if (can_v4 && nv4 <= static_cast<uint32_t>(kMegaThreads)) {
-                uint4 xv = make_uint4(0u, 0u, 0u, 0u);
-                float sq = 0.0f;
-                if (tid < nv4) {
-                    xv = reinterpret_cast<G_CPTR(uint4)>(x_p)[tid];
-                    const uint32_t words[4] = { xv.x, xv.y, xv.z, xv.w };
-                    #pragma unroll
-                    for (int k = 0; k < 4; ++k) {
-                        float a, b;
-                        hix2_unpack_h2_word(words[k], a, b);
-                        sq += a * a + b * b;
-                    }
-                }
-                const float inv_rms = rsqrtf(block_sum_256(sq, smem.hc.lds_red) / static_cast<float>(H) + eps);
-                if (tid < nv4) {
-                    const uint4 wv = reinterpret_cast<G_CPTR(uint4)>(w_p)[tid];
-                    const uint32_t xw[4] = { xv.x, xv.y, xv.z, xv.w };
-                    const uint32_t ww[4] = { wv.x, wv.y, wv.z, wv.w };
-                    uint32_t ow[4];
-                    #pragma unroll
-                    for (int k = 0; k < 4; ++k) {
-                        float x0, x1, w0, w1;
-                        hix2_unpack_h2_word(xw[k], x0, x1);
-                        hix2_unpack_h2_word(ww[k], w0, w1);
-                        ow[k] = hix2_pack_h2_bits((x0 * inv_rms) * (1.0f + w0), (x1 * inv_rms) * (1.0f + w1));
-                    }
-                    reinterpret_cast<G_PTR(uint4)>(out_p)[tid] = make_uint4(ow[0], ow[1], ow[2], ow[3]);
-                }
-            } else {
-                float sq = 0.0f;
-                for (uint32_t i = tid; i < H; i += static_cast<uint32_t>(kMegaThreads)) {
-                    const float x = hix2_h_bits2f(x_p[i]);
-                    sq += x * x;
-                }
-                const float inv_rms = rsqrtf(block_sum_256(sq, smem.hc.lds_red) / static_cast<float>(H) + eps);
-                for (uint32_t i = tid; i < H; i += static_cast<uint32_t>(kMegaThreads)) {
-                    out_p[i] = hix2_f2h_bits((hix2_h_bits2f(x_p[i]) * inv_rms) * (1.0f + hix2_h_bits2f(w_p[i])));
-                }
-            }
-            if (tc + mega_ctas < tot_tc) __syncthreads();
-        }
+        hix2_qwen4_hc_norm_f16<StateT, true>(st, norm_va, m_tokens, cta, tid, mega_ctas, smem.hc.lds_red);
         mega_grid_sync<true, false, false, IsVerify, IS_TP>(state_va, lds_step_gen);
     }
 
@@ -3628,143 +3401,10 @@ __device__ __forceinline__ void qwen4_hc_combine_norm_unified(
     const uint32_t cta = uniform_u32(static_cast<uint32_t>(blockIdx.x));
     const uint32_t tid = phase_u32(static_cast<uint32_t>(threadIdx.x));
     const uint32_t mega_ctas = uniform_u32(st->mega_ctas);
-    const uint32_t H = uniform_u32(st->hidden_size);
-    const uint32_t HC = uniform_u32(st->hc_count);
-    const float inv_hc = st->inv_hc;
-    const float eps = st->rms_eps;
-    const uint32_t attn_s_grid = uniform_u32(attn_grid_sk);
-    G_CPTR(float) attn_rs = (attn_s_grid > 1u && !IS_V6)
-        ? reinterpret_cast<G_CPTR(float)>(qdesc_row_scale_va<false>(attn_desc_va))
-        : nullptr;
-    const bool fast_v4 = ((H & 7u) == 0u) && ((H >> 3) <= 1536u) &&
-                         (((st->s_va | st->sub_out_va) & 15ull) == 0ull) &&
-                         (attn_s_grid <= 1u || (reinterpret_cast<uint64_t>(attn_rs) & 15ull) == 0ull);
-    const bool fast_hat_v4 = fast_v4 && (next_norm_va != 0ull) && (((st->s_hat_va | next_norm_va) & 15ull) == 0ull);
-    const uint32_t tot_tc = uniform_u32(m_tokens * HC);
-    const uint32_t nv4 = H >> 3;
-    const uint32_t hv4 = H >> 2;
-    const uint64_t m_stride_u4 = static_cast<uint64_t>(m_tokens) * hv4;
-    G_CPTR(uint16_t) inj_p = reinterpret_cast<G_CPTR(uint16_t)>(st->hc_inj_va);
-
-    for (uint32_t tc = cta; tc < tot_tc; tc += mega_ctas) {
-        const uint32_t t = tc / HC;
-        const uint32_t c = tc - t * HC;
-        const float alpha = 2.0f / (1.0f + hw_exp2_f32(-(hix2_h_bits2f(inj_p[static_cast<uint64_t>(t) * HC + c]) * inv_hc) * HIX2_LOG2E));
-        const uint64_t s_off = (static_cast<uint64_t>(t) * HC + c) * H;
-        const uint64_t sub_off = static_cast<uint64_t>(t) * H;
-        const uint64_t n_off = static_cast<uint64_t>(c) * H;
-        if (fast_v4) {
-            G_PTR(uint4) s_v4_p = reinterpret_cast<G_PTR(uint4)>(reinterpret_cast<G_PTR(uint16_t)>(st->s_va) + s_off);
-            G_CPTR(uint4) sb_v4_p = reinterpret_cast<G_CPTR(uint4)>(reinterpret_cast<G_CPTR(uint16_t)>(st->sub_out_va) + sub_off);
-            float sq = 0.0f;
-            for (uint32_t p = tid; p < nv4; p += static_cast<uint32_t>(kMegaThreads)) {
-                const uint4 sc4 = s_v4_p[p];
-                uint4 sb4;
-                if (!IS_V6 && !IsVerify && attn_s_grid > 1u) {
-                    G_CPTR(int32_t) l_i32 = reinterpret_cast<G_CPTR(int32_t)>(MegaStateTraits<IsVerify>::logits_va(st));
-                    G_CPTR(uint4) rs4_p = reinterpret_cast<G_CPTR(uint4)>(attn_rs);
-                    const uint4 rs4_0 = rs4_p[p * 2u];
-                    const uint4 rs4_1 = rs4_p[p * 2u + 1u];
-                    const float rs_arr[8] = {
-                        __uint_as_float(rs4_0.x), __uint_as_float(rs4_0.y), __uint_as_float(rs4_0.z), __uint_as_float(rs4_0.w),
-                        __uint_as_float(rs4_1.x), __uint_as_float(rs4_1.y), __uint_as_float(rs4_1.z), __uint_as_float(rs4_1.w)
-                    };
-                    int32_t acc[8] = {0, 0, 0, 0, 0, 0, 0, 0};
-                    for (uint32_t sg = 0u; sg < attn_s_grid; ++sg) {
-                        const uint64_t sg_off4 = (static_cast<uint64_t>(sg) * m_stride_u4 + static_cast<uint64_t>(t) * hv4 + p * 2u);
-                        const uint4 p0 = reinterpret_cast<G_CPTR(uint4)>(l_i32)[sg_off4];
-                        const uint4 p1 = reinterpret_cast<G_CPTR(uint4)>(l_i32)[sg_off4 + 1ull];
-                        acc[0] += static_cast<int32_t>(p0.x); acc[1] += static_cast<int32_t>(p0.y);
-                        acc[2] += static_cast<int32_t>(p0.z); acc[3] += static_cast<int32_t>(p0.w);
-                        acc[4] += static_cast<int32_t>(p1.x); acc[5] += static_cast<int32_t>(p1.y);
-                        acc[6] += static_cast<int32_t>(p1.z); acc[7] += static_cast<int32_t>(p1.w);
-                    }
-                    uint32_t aw[4];
-                    #pragma unroll
-                    for (int j = 0; j < 4; ++j) {
-                        float f0 = static_cast<float>(acc[j * 2]) * (rs_arr[j * 2] * attn_x_sc);
-                        float f1 = static_cast<float>(acc[j * 2 + 1]) * (rs_arr[j * 2 + 1] * attn_x_sc);
-                        const uint16_t h0 = hix2_f2h_bits(f0);
-                        const uint16_t h1 = hix2_f2h_bits(f1);
-                        aw[j] = static_cast<uint32_t>(h0) | (static_cast<uint32_t>(h1) << 16);
-                    }
-                    sb4 = make_uint4(aw[0], aw[1], aw[2], aw[3]);
-                } else {
-                    sb4 = sb_v4_p[p];
-                }
-                const uint32_t scw[4] = { sc4.x, sc4.y, sc4.z, sc4.w };
-                const uint32_t sbw[4] = { sb4.x, sb4.y, sb4.z, sb4.w };
-                uint32_t ow[4];
-                #pragma unroll
-                for (int j = 0; j < 4; ++j) {
-                    float c0, c1, b0, b1;
-                    hix2_unpack_h2_word(scw[j], c0, c1);
-                    hix2_unpack_h2_word(sbw[j], b0, b1);
-                    const uint16_t h0 = hix2_f2h_bits(c0 + alpha * b0);
-                    const uint16_t h1 = hix2_f2h_bits(c1 + alpha * b1);
-                    ow[j] = static_cast<uint32_t>(h0) | (static_cast<uint32_t>(h1) << 16);
-                    if (next_norm_va != 0ull) {
-                        const float n0 = hix2_h_bits2f(h0);
-                        const float n1 = hix2_h_bits2f(h1);
-                        sq += n0 * n0 + n1 * n1;
-                    }
-                }
-                const uint4 out4 = make_uint4(ow[0], ow[1], ow[2], ow[3]);
-                s_v4_p[p] = out4;
-                if (fast_hat_v4) smem.hc.s_x4[p] = out4;
-            }
-            if (next_norm_va != 0ull) {
-                const float inv_rms = rsqrtf(block_sum_256(sq, smem.hc.lds_red) / static_cast<float>(H) + eps);
-                if (fast_hat_v4) {
-                    G_CPTR(uint4) nw_v4_p = reinterpret_cast<G_CPTR(uint4)>(reinterpret_cast<G_CPTR(uint16_t)>(next_norm_va) + n_off);
-                    G_PTR(uint4) hat_v4_p = reinterpret_cast<G_PTR(uint4)>(reinterpret_cast<G_PTR(uint16_t)>(st->s_hat_va) + s_off);
-                    for (uint32_t p = tid; p < nv4; p += static_cast<uint32_t>(kMegaThreads)) {
-                        const uint4 ow4 = smem.hc.s_x4[p];
-                        const uint4 nw4 = nw_v4_p[p];
-                        const uint32_t oww[4] = { ow4.x, ow4.y, ow4.z, ow4.w };
-                        const uint32_t nww[4] = { nw4.x, nw4.y, nw4.z, nw4.w };
-                        uint32_t hw[4];
-                        #pragma unroll
-                        for (int j = 0; j < 4; ++j) {
-                            float n0, n1, w0, w1;
-                            hix2_unpack_h2_word(oww[j], n0, n1);
-                            hix2_unpack_h2_word(nww[j], w0, w1);
-                            hw[j] = hix2_pack_h2_bits((n0 * inv_rms) * (1.0f + w0), (n1 * inv_rms) * (1.0f + w1));
-                        }
-                        hat_v4_p[p] = make_uint4(hw[0], hw[1], hw[2], hw[3]);
-                    }
-                } else {
-                    G_CPTR(uint16_t) sc_r = reinterpret_cast<G_CPTR(uint16_t)>(st->s_va) + s_off;
-                    G_CPTR(uint16_t) nw_p = reinterpret_cast<G_CPTR(uint16_t)>(next_norm_va) + n_off;
-                    G_PTR(uint16_t) hat_p = reinterpret_cast<G_PTR(uint16_t)>(st->s_hat_va) + s_off;
-                    for (uint32_t i = tid; i < H; i += static_cast<uint32_t>(kMegaThreads)) {
-                        hat_p[i] = hix2_f2h_bits((hix2_h_bits2f(sc_r[i]) * inv_rms) * (1.0f + hix2_h_bits2f(nw_p[i])));
-                    }
-                }
-            }
-        } else {
-            G_PTR(uint16_t) sc = reinterpret_cast<G_PTR(uint16_t)>(st->s_va) + s_off;
-            G_CPTR(uint16_t) sb = reinterpret_cast<G_CPTR(uint16_t)>(st->sub_out_va) + sub_off;
-            float sq = 0.0f;
-            for (uint32_t i = tid; i < H; i += static_cast<uint32_t>(kMegaThreads)) {
-                const uint16_t nv = hix2_f2h_bits(hix2_h_bits2f(sc[i]) + alpha * hix2_h_bits2f(sb[i]));
-                sc[i] = nv;
-                if (next_norm_va != 0ull) {
-                    const float nf = hix2_h_bits2f(nv);
-                    sq += nf * nf;
-                }
-            }
-            if (next_norm_va != 0ull) {
-                const float inv_rms = rsqrtf(block_sum_256(sq, smem.hc.lds_red) / static_cast<float>(H) + eps);
-                G_CPTR(uint16_t) nw_p = reinterpret_cast<G_CPTR(uint16_t)>(next_norm_va) + n_off;
-                G_PTR(uint16_t) hat_p = reinterpret_cast<G_PTR(uint16_t)>(st->s_hat_va) + s_off;
-                for (uint32_t i = tid; i < H; i += static_cast<uint32_t>(kMegaThreads)) {
-                    hat_p[i] = hix2_f2h_bits((hix2_h_bits2f(sc[i]) * inv_rms) * (1.0f + hix2_h_bits2f(nw_p[i])));
-                }
-            }
-        }
-        if (tc + mega_ctas < tot_tc) __syncthreads();
-    }
+    hix2_qwen4_hc_combine_norm_core<StateT, IsVerify, IS_V6, false, true>(
+        st, smem.hc.lds_red, smem.hc.s_x4,
+        m_tokens, next_norm_va, attn_desc_va, attn_grid_sk, attn_x_sc,
+        cta, tid, mega_ctas);
     mega_grid_sync<true, false, false, IsVerify, IS_TP>(state_va, lds_step_gen);
 }
 
@@ -4448,10 +4088,10 @@ __device__ __forceinline__ void qwen4_megakernel_body(
             }
             if constexpr (SplitSlice) {
                 if ((uniform_u32(s_loop.slice_flags) & 3u) != 0u) {
-                    mega_prof_mark<EnableProfile, IsVerify>(state_va, 31u, cta, tid);
+                    hix2_qwen4_prof_mark<EnableProfile, StateT>(state_va, 31u, cta, tid);
                 }
             } else {
-                mega_prof_mark<EnableProfile, IsVerify>(state_va, 31u, cta, tid);
+                hix2_qwen4_prof_mark<EnableProfile, StateT>(state_va, 31u, cta, tid);
             }
 
             // 1. Embed INT8 lookup + HC expand -> s_va[m_tokens, HC, H]
@@ -4478,7 +4118,7 @@ __device__ __forceinline__ void qwen4_megakernel_body(
                 }
             }
             mega_grid_sync<true, true, false, IsVerify, IS_TP>(state_va, &s_loop.step_gen);
-            mega_prof_mark<EnableProfile, IsVerify>(state_va, 0u, cta, tid);
+            hix2_qwen4_prof_mark<EnableProfile, StateT>(state_va, 0u, cta, tid);
             }
             }
         }
@@ -4666,7 +4306,7 @@ __device__ __forceinline__ void qwen4_megakernel_body(
                     }
                     mega_grid_sync<true, false, false, true, IS_TP>(state_va, &s_loop.step_gen);
                 }
-                mega_prof_mark<EnableProfile, IsVerify>(state_va, 1u, cta, tid);
+                hix2_qwen4_prof_mark<EnableProfile, StateT>(state_va, 1u, cta, tid);
                 }
             }
 
@@ -4679,7 +4319,7 @@ __device__ __forceinline__ void qwen4_megakernel_body(
                     state_va, &s_loop.step_gen, m_tokens,
                     lay->attn_hc_norm_va, lay->attn_hc_down_va, lay->attn_hc_up_va, lay->attn_hc_inj_va,
                     st_l->blk_in_va, s_hat_r, lay);
-                mega_prof_mark<EnableProfile, IsVerify>(state_va, 2u, cta, tid);
+                hix2_qwen4_prof_mark<EnableProfile, StateT>(state_va, 2u, cta, tid);
                 const bool gdn_mode = (uniform_u32(lay->attn_type) == HIX2_QWEN4_ATTN_GDN);
                 if (tid == 0u) {
                     s_loop.is_gdn = gdn_mode ? 1u : 0u;
@@ -4932,7 +4572,7 @@ __device__ __forceinline__ void qwen4_megakernel_body(
             if constexpr (kHasGdn) {
                 {
                     Q4_PHASE_CTA_TID;
-                    mega_prof_mark<EnableProfile, IsVerify>(state_va, 3u, cta, tid);
+                    hix2_qwen4_prof_mark<EnableProfile, StateT>(state_va, 3u, cta, tid);
                 }
 
                 // Wave G3: optional unrots (with TP split-slice & v6 post-unrot row_scale) + gdn_conv_silu
@@ -5109,7 +4749,7 @@ __device__ __forceinline__ void qwen4_megakernel_body(
                             if (half_idx + mega_ctas < total_halves) __syncthreads();
                         }
                         mega_grid_sync<true, false, false, false, IS_TP>(state_va, &s_loop.step_gen);
-                        mega_prof_mark<EnableProfile, false>(state_va, 4u, cta, tid);
+                        hix2_qwen4_prof_mark<EnableProfile, StateT>(state_va, 4u, cta, tid);
 
                         G_CPTR(float) y_raw_c = reinterpret_cast<G_CPTR(float)>(st->gdn_y_raw_va);
                         G_CPTR(uint16_t) z_p = reinterpret_cast<G_CPTR(uint16_t)>(st->gdn_z_va);
@@ -5268,7 +4908,7 @@ __device__ __forceinline__ void qwen4_megakernel_body(
                             if (half_idx + mega_ctas < total_chunks) __syncthreads();
                         }
                         mega_grid_sync<true, false, false, true, IS_TP>(state_va, &s_loop.step_gen);
-                        mega_prof_mark<EnableProfile, true>(state_va, 4u, cta, tid);
+                        hix2_qwen4_prof_mark<EnableProfile, StateT>(state_va, 4u, cta, tid);
 
                         // Wave G4b across (t, hv)
                         G_CPTR(float) y_raw_c = reinterpret_cast<G_CPTR(float)>(st->gdn_y_raw_va);
@@ -5492,7 +5132,7 @@ __device__ __forceinline__ void qwen4_megakernel_body(
             if constexpr (kHasQsa) {
                 {
                     Q4_PHASE_CTA_TID;
-                    mega_prof_mark<EnableProfile, IsVerify>(state_va, 6u, cta, tid);
+                    hix2_qwen4_prof_mark<EnableProfile, StateT>(state_va, 6u, cta, tid);
                 }
 
                 // Wave Q3a: optional Q/K/V unrot + qsa_idx_prep
@@ -6212,7 +5852,7 @@ __device__ __forceinline__ void qwen4_megakernel_body(
                         run_qsa_wave(Hix2BoolTag<false>{});
                     }
                     mega_grid_sync<true, false, false, IsVerify, IS_TP>(state_va, &s_loop.step_gen);
-                    mega_prof_mark<EnableProfile, IsVerify>(state_va, 7u, cta, tid);
+                    hix2_qwen4_prof_mark<EnableProfile, StateT>(state_va, 7u, cta, tid);
                     if (tid == 0u) {
                         s_loop.phase = 5u;
                         s_loop.run_gem = 0u;
@@ -6351,7 +5991,7 @@ __device__ __forceinline__ void qwen4_megakernel_body(
                         if (tid == 0u) s_loop.attn_grid_sk = 1u;
                         __syncthreads();
                     }
-                    mega_prof_mark<EnableProfile, IsVerify>(state_va, (uniform_u32(s_loop.is_gdn) != 0u) ? 5u : 8u, cta, tid);
+                    hix2_qwen4_prof_mark<EnableProfile, StateT>(state_va, (uniform_u32(s_loop.is_gdn) != 0u) ? 5u : 8u, cta, tid);
 
                     if constexpr (IS_TP) {
                         (void)mega_p2p_allreduce_sub_out<IsVerify, true>(
@@ -6369,14 +6009,14 @@ __device__ __forceinline__ void qwen4_megakernel_body(
                         state_va, &s_loop.step_gen, m_tokens,
                         lay->mlp_hc_norm_va, d_va,
                         uniform_u32(s_loop.attn_grid_sk), s_loop.attn_x_sc);
-                    mega_prof_mark<EnableProfile, IsVerify>(state_va, 9u, cta, tid);
+                    hix2_qwen4_prof_mark<EnableProfile, StateT>(state_va, 9u, cta, tid);
 
                     // 2e. MoE mHC input (norm skipped: already fused into 2d) -> blk_in_va & hc_inj_va
                     qwen4_hc_sublayer_in_unified<IsVerify, IS_TP, 2u>(
                         state_va, &s_loop.step_gen, m_tokens,
                         lay->mlp_hc_norm_va, lay->mlp_hc_down_va, lay->mlp_hc_up_va, lay->mlp_hc_inj_va,
                         st->blk_in_va, true, lay);
-                    mega_prof_mark<EnableProfile, IsVerify>(state_va, 10u, cta, tid);
+                    hix2_qwen4_prof_mark<EnableProfile, StateT>(state_va, 10u, cta, tid);
                 }
 
             // 2f. MoE: router + overlapped shared + routed V5/V6 + moe_hc_combine
@@ -6709,7 +6349,7 @@ __device__ __forceinline__ void qwen4_megakernel_body(
                     }
                     mega_grid_sync<true, true, false, IsVerify, IS_TP>(state_va, &s_loop.step_gen);
                 }
-                mega_prof_mark<EnableProfile, IsVerify>(state_va, 11u, cta, tid);
+                hix2_qwen4_prof_mark<EnableProfile, StateT>(state_va, 11u, cta, tid);
 
                 // Phase M2: w13 + sh_gate + sh_up GEMV/GEMM (skipped in SplitSlice attention mode)
                 if constexpr (SplitSlice) {
@@ -6845,7 +6485,7 @@ __device__ __forceinline__ void qwen4_megakernel_body(
                     ((uniform_u32(st->is_v6) & HIX2_QWEN4_MEGA_MOE_EP_BIT) != 0u);
                 const uint32_t ep_w = is_moe_ep ? uniform_u32(st->tp_world) : 1u;
                 const uint32_t ep_r = is_moe_ep ? uniform_u32(st->tp_rank) : 0u;
-                mega_prof_mark<EnableProfile, IsVerify>(state_va, 12u, cta, tid);
+                hix2_qwen4_prof_mark<EnableProfile, StateT>(state_va, 12u, cta, tid);
 
                 // Phase M3: optional unrot for w13 / sh_gate / sh_up (fused into M4 on verify when rot==128)
                 bool m3_ran = false;
@@ -6957,7 +6597,7 @@ __device__ __forceinline__ void qwen4_megakernel_body(
                         if (uniform_u32((fuse_ok && all_w2_ok) ? 1u : 0u) != 0u) {
                             ran_fused = true;
                             if constexpr (EnableProfile) {
-                                if (m3_ran) mega_prof_mark<EnableProfile, false>(state_va, 13u, cta, tid);
+                                if (m3_ran) hix2_qwen4_prof_mark<EnableProfile, StateT>(state_va, 13u, cta, tid);
                             }
                             if (cta < w2_ctas + sh_ctas) {
                                 const bool is_w2 = (cta < w2_ctas);
@@ -7014,7 +6654,7 @@ __device__ __forceinline__ void qwen4_megakernel_body(
                                 }
                             }
                             mega_grid_sync<true, false, false, false, IS_TP>(state_va, &s_loop.step_gen);
-                            mega_prof_mark<EnableProfile, false>(state_va, 14u, cta, tid);
+                            hix2_qwen4_prof_mark<EnableProfile, StateT>(state_va, 14u, cta, tid);
                             if (tid == 0u) {
                                 s_loop.phase = 8u;
                                 s_loop.run_gem = 0u;
@@ -7118,7 +6758,7 @@ __device__ __forceinline__ void qwen4_megakernel_body(
                             if (tk + mega_ctas < tot_m4) __syncthreads();
                         }
                         mega_grid_sync<true, true, false, IsVerify, IS_TP>(state_va, &s_loop.step_gen);
-                        mega_prof_mark<EnableProfile, IsVerify>(state_va, 13u, cta, tid);
+                        hix2_qwen4_prof_mark<EnableProfile, StateT>(state_va, 13u, cta, tid);
 
                         const uint32_t u2 = uniform_u32(qdesc_work_groups<IS_V6>(lay->moe_w2_descs_va));
                         if constexpr (IS_V6 || IsVerify) {
@@ -7204,7 +6844,7 @@ __device__ __forceinline__ void qwen4_megakernel_body(
                                 qwen4_v5_gemv_sk_dispatch<1u>(tot_m5, cta, mega_ctas, tid, smem.sk.s_red.sk_i, resolve_m5);
                             }
                             mega_grid_sync<true, false, false, false, IS_TP>(state_va, &s_loop.step_gen);
-                            mega_prof_mark<EnableProfile, false>(state_va, 14u, cta, tid);
+                            hix2_qwen4_prof_mark<EnableProfile, StateT>(state_va, 14u, cta, tid);
                             if (tid == 0u) {
                                 s_loop.phase = 8u;
                                 s_loop.run_gem = 0u;
@@ -7232,7 +6872,7 @@ __device__ __forceinline__ void qwen4_megakernel_body(
                 const uint32_t ep_w = is_moe_ep ? uniform_u32(st->tp_world) : 1u;
                 const uint32_t ep_r = is_moe_ep ? uniform_u32(st->tp_rank) : 0u;
                 if constexpr (IS_V6 || IsVerify) {
-                    mega_prof_mark<EnableProfile, IsVerify>(state_va, 14u, cta, tid);
+                    hix2_qwen4_prof_mark<EnableProfile, StateT>(state_va, 14u, cta, tid);
                 }
 
                 // Phase M6: optional unrot for w2 / sh_down
@@ -7652,7 +7292,7 @@ __device__ __forceinline__ void qwen4_megakernel_body(
                         }
                         mega_grid_sync<true, false, false, IsVerify, IS_TP>(state_va, &s_loop.step_gen);
                     }
-                    mega_prof_mark<EnableProfile, IsVerify>(state_va, 15u, cta, tid);
+                    hix2_qwen4_prof_mark<EnableProfile, StateT>(state_va, 15u, cta, tid);
                 }
                 if (tid == 0u) {
                     s_loop.s_hat_ready = (next_norm_va != 0ull) ? 1u : 0u;
@@ -7675,7 +7315,7 @@ __device__ __forceinline__ void qwen4_megakernel_body(
                 state_va, &s_loop.step_gen, m_tokens,
                 st_f->final_hc_norm_va, st_f->final_hc_down_va, st_f->final_hc_up_va, 0ull,
                 st_f->final_h_va, (uniform_u32(s_loop.s_hat_ready) != 0u));
-            mega_prof_mark<EnableProfile, IsVerify>(state_va, 16u, s_loop.cta, static_cast<uint32_t>(threadIdx.x));
+            hix2_qwen4_prof_mark<EnableProfile, StateT>(state_va, 16u, s_loop.cta, static_cast<uint32_t>(threadIdx.x));
         }
 
         // 4. LM Head GEMV/GEMM + Optional Unrot + Softcap + Deterministic Argmax (+ P2P Argmax)
@@ -8375,7 +8015,7 @@ __device__ __forceinline__ void qwen4_megakernel_body(
             state_va = hix2_uniform_u64<true>(s_loop.state_va);
             Q4_PHASE_CTA_TID;
             mega_grid_sync<true, false, false, IsVerify, IS_TP>(state_va, &s_loop.step_gen);
-            mega_prof_mark<EnableProfile, IsVerify>(state_va, 17u, cta, tid);
+            hix2_qwen4_prof_mark<EnableProfile, StateT>(state_va, 17u, cta, tid);
         }
 
         if (__builtin_expect(hix2_mega_sync_aborted(s_loop.step_gen), 0)) {
@@ -8409,7 +8049,7 @@ __device__ __forceinline__ void qwen4_megakernel_body(
                         s_loop.temperature, s_loop.top_p, s_loop.top_k, s_loop.rand_u01,
                         &smem.sample);
                     if (tid == 0u) {
-                        mega_prof_mark<EnableProfile, false>(state_va, 18u, 0u, 0u);
+                        hix2_qwen4_prof_mark<EnableProfile, StateT>(state_va, 18u, 0u, 0u);
                         G_PTR(PacketT) pkt = reinterpret_cast<G_PTR(PacketT)>(st->step_pkt_va);
                         pkt->out_token_id = sampled;
                         pkt->status = HIX2_QWEN4_STEP_STATUS_OK;
@@ -8451,7 +8091,7 @@ __device__ __forceinline__ void qwen4_megakernel_body(
                 }
                 __syncthreads();
                 if (tid == 0u) {
-                    mega_prof_mark<EnableProfile, IsVerify>(state_va, 18u, 0u, 0u);
+                    hix2_qwen4_prof_mark<EnableProfile, StateT>(state_va, 18u, 0u, 0u);
                     G_PTR(PacketT) pkt = reinterpret_cast<G_PTR(PacketT)>(st->step_pkt_va);
                     if constexpr (IsVerify) {
                         for (uint32_t t = 0u; t < m_tokens; ++t) {
@@ -8471,7 +8111,7 @@ __device__ __forceinline__ void qwen4_megakernel_body(
                 }
             } else if constexpr (IsVerify) {
                 if (tid == 0u) {
-                    mega_prof_mark<EnableProfile, true>(state_va, 18u, 0u, 0u);
+                    hix2_qwen4_prof_mark<EnableProfile, StateT>(state_va, 18u, 0u, 0u);
                     G_PTR(PacketT) pkt = reinterpret_cast<G_PTR(PacketT)>(st->step_pkt_va);
                     pkt->status = HIX2_QWEN4_STEP_STATUS_OK;
                     pkt->step_cycles = gpu_wall_clock64() - s_loop.t0_clk;
@@ -8495,39 +8135,27 @@ __device__ __forceinline__ void qwen4_megakernel_body(
 } // namespace
 
 #ifndef HIX2_QWEN4_SHARED_INCLUDE
-extern "C" __global__ __launch_bounds__(kMegaThreads)
-__attribute__((amdgpu_waves_per_eu(8, 16)))
-void hix2_qwen4_decode_megakernel(Hix2Qwen4MegaLaunchArgs launch_args) {
+HIX2_QWEN4_MEGA_KERNEL(hix2_qwen4_decode_megakernel, Hix2Qwen4MegaLaunchArgs, launch_args) {
     qwen4_megakernel_body<false, false, false, false>(launch_args.state_va);
 }
 
-extern "C" __global__ __launch_bounds__(kMegaThreads)
-__attribute__((amdgpu_waves_per_eu(8, 16)))
-void hix2_qwen4_decode_megakernel_prof(Hix2Qwen4MegaLaunchArgs launch_args) {
+HIX2_QWEN4_MEGA_KERNEL(hix2_qwen4_decode_megakernel_prof, Hix2Qwen4MegaLaunchArgs, launch_args) {
     qwen4_megakernel_body<false, false, false, true>(launch_args.state_va);
 }
 
-extern "C" __global__ __launch_bounds__(kMegaThreads)
-__attribute__((amdgpu_waves_per_eu(8, 16)))
-void hix2_qwen4_decode_megakernel_v6(Hix2Qwen4MegaLaunchArgs launch_args) {
+HIX2_QWEN4_MEGA_KERNEL(hix2_qwen4_decode_megakernel_v6, Hix2Qwen4MegaLaunchArgs, launch_args) {
     qwen4_megakernel_body<false, true, false, false>(launch_args.state_va);
 }
 
-extern "C" __global__ __launch_bounds__(kMegaThreads)
-__attribute__((amdgpu_waves_per_eu(8, 16)))
-void hix2_qwen4_decode_megakernel_tp(Hix2Qwen4MegaLaunchArgs launch_args) {
+HIX2_QWEN4_MEGA_KERNEL(hix2_qwen4_decode_megakernel_tp, Hix2Qwen4MegaLaunchArgs, launch_args) {
     qwen4_megakernel_body<false, false, true, false>(launch_args.state_va);
 }
 
-extern "C" __global__ __launch_bounds__(kMegaThreads)
-__attribute__((amdgpu_waves_per_eu(8, 16)))
-void hix2_qwen4_decode_megakernel_v6_tp(Hix2Qwen4MegaLaunchArgs launch_args) {
+HIX2_QWEN4_MEGA_KERNEL(hix2_qwen4_decode_megakernel_v6_tp, Hix2Qwen4MegaLaunchArgs, launch_args) {
     qwen4_megakernel_body<false, true, true, false>(launch_args.state_va);
 }
 
-extern "C" __global__ __launch_bounds__(kMegaThreads)
-__attribute__((amdgpu_waves_per_eu(8, 16)))
-void hix2_qwen4_decode_megakernel_v6_tp_prof(Hix2Qwen4MegaLaunchArgs launch_args) {
+HIX2_QWEN4_MEGA_KERNEL(hix2_qwen4_decode_megakernel_v6_tp_prof, Hix2Qwen4MegaLaunchArgs, launch_args) {
     qwen4_megakernel_body<false, true, true, true>(launch_args.state_va);
 }
 #endif

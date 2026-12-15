@@ -25,6 +25,7 @@
 //   esc_row_w8[E_r, K]  int8   A8 row codes (full row)
 //   esc_row_sumq[E_r, K/g] int32 sum of the g int8 codes per group
 
+#include "hix2_fwht.h"
 #include "hix2_hi4_codec.h"
 #include "hix2_kir_sched.h"
 
@@ -306,6 +307,320 @@ __device__ __forceinline__ void kir_hi4_esc_rows_gemm_run(const Hix2Hi4EscRowsGe
             reinterpret_cast<G_PTR(float)>(p.out_va)[off] = acc[i];
         } else {
             reinterpret_cast<G_PTR(uint16_t)>(p.out_va)[off] = hix2_f2h_bits(acc[i]);
+        }
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Shared quant kernel helpers (dedup HI2 v5/v6 and HI4 wrappers)
+// ---------------------------------------------------------------------------
+
+// Split-K partial reduction shared by HI2 v5 (int32 partials, mandatory scales)
+// and HI2 v6 (float partials, optional null scales). Both share the same
+// `Hix2V5SplitKReduceArgs` layout.
+template <typename ArgsT, bool Int32Partial, bool NullSafeScales>
+__device__ __forceinline__ void kir_splitk_reduce_impl(const ArgsT& args) {
+    const uint32_t row = static_cast<uint32_t>(blockIdx.x) * 256u + static_cast<uint32_t>(threadIdx.x);
+    const uint32_t m = static_cast<uint32_t>(blockIdx.y);
+    if (row >= args.r_total || m >= args.m_tokens) return;
+    const uint64_t plane_stride = static_cast<uint64_t>(args.m_tokens) * args.r_total;
+    const uint64_t elem_off = static_cast<uint64_t>(m) * args.r_total + row;
+
+    if constexpr (Int32Partial) {
+        G_CPTR(int32_t) part = reinterpret_cast<G_CPTR(int32_t)>(args.partial_va);
+        int32_t acc = 0;
+        for (uint32_t z = 0u; z < args.split_k; ++z) {
+            acc += part[static_cast<uint64_t>(z) * plane_stride + elem_off];
+        }
+        const float rs = reinterpret_cast<G_CPTR(float)>(args.row_scale_va)[row];
+        const float xm = reinterpret_cast<G_CPTR(float)>(args.x_sc_va)[m];
+        const uint64_t out_off = static_cast<uint64_t>(m) * args.out_stride + row;
+        if (args.out_f32 != 0u) {
+            reinterpret_cast<G_PTR(float)>(args.out_va)[out_off] = static_cast<float>(acc) * (rs * xm);
+        } else {
+            float prod = static_cast<float>(acc) * (rs * xm);
+            asm volatile("" : "+v"(prod));
+            reinterpret_cast<G_PTR(uint16_t)>(args.out_va)[out_off] = hix2_f2h_bits(prod);
+        }
+    } else {
+        G_CPTR(float) part = reinterpret_cast<G_CPTR(float)>(args.partial_va);
+        float acc = 0.0f;
+        for (uint32_t z = 0u; z < args.split_k; ++z) {
+            acc += part[static_cast<uint64_t>(z) * plane_stride + elem_off];
+        }
+        const float rs = NullSafeScales
+            ? ((args.row_scale_va != 0ull) ? reinterpret_cast<G_CPTR(float)>(args.row_scale_va)[row] : 1.0f)
+            : reinterpret_cast<G_CPTR(float)>(args.row_scale_va)[row];
+        const float xm = NullSafeScales
+            ? ((args.x_sc_va != 0ull) ? reinterpret_cast<G_CPTR(float)>(args.x_sc_va)[m] : 1.0f)
+            : reinterpret_cast<G_CPTR(float)>(args.x_sc_va)[m];
+        const uint64_t out_off = static_cast<uint64_t>(m) * args.out_stride + row;
+        float prod = acc * (rs * xm);
+        asm volatile("" : "+v"(prod));
+        if (args.out_f32 != 0u) {
+            reinterpret_cast<G_PTR(float)>(args.out_va)[out_off] = prod;
+        } else {
+            reinterpret_cast<G_PTR(uint16_t)>(args.out_va)[out_off] = hix2_f2h_bits(prod);
+        }
+    }
+}
+
+// Shared 128-column output unrotation (D_out * H_128), 0 LDS, supports in-place.
+// HasRowScale=false preserves HI2 v5's no-row-scale path; HasRowScale=true adds
+// the optional HI2 v6 per-column row-scale multiply when row_scale != nullptr.
+template <bool HasRowScale>
+__device__ __forceinline__ void kir_unrot_out_128_tile(
+    uint64_t in_va,
+    uint64_t out_va,
+    G_CPTR(float) row_scale,
+    uint64_t off,
+    uint32_t tile_col,
+    uint32_t row_off,
+    uint32_t seed,
+    uint32_t is_f32,
+    uint32_t lane) {
+    float a[4];
+    if (is_f32 != 0u) {
+        const float4 iv = *reinterpret_cast<G_CPTR(float4)>(reinterpret_cast<G_CPTR(float)>(in_va) + off);
+        a[0] = iv.x;
+        a[1] = iv.y;
+        a[2] = iv.z;
+        a[3] = iv.w;
+    } else {
+        const uint2 iv = *reinterpret_cast<G_CPTR(uint2)>(reinterpret_cast<G_CPTR(uint16_t)>(in_va) + off);
+        const uint16_t* ih = reinterpret_cast<const uint16_t*>(&iv);
+        #pragma unroll
+        for (int i = 0; i < 4; ++i) a[i] = hix2_h_bits2f(ih[i]);
+    }
+
+    hix2_fwht128_wave32_regs(a, lane);
+
+    #pragma unroll
+    for (int i = 0; i < 4; ++i) {
+        a[i] *= hix2_rademacher_sign(seed, row_off + tile_col + static_cast<uint32_t>(i));
+    }
+    if constexpr (HasRowScale) {
+        if (row_scale != nullptr) {
+            const float4 rs = *reinterpret_cast<G_CPTR(float4)>(row_scale + tile_col);
+            a[0] *= rs.x;
+            a[1] *= rs.y;
+            a[2] *= rs.z;
+            a[3] *= rs.w;
+        }
+    }
+
+    if (is_f32 != 0u) {
+        *reinterpret_cast<G_PTR(float4)>(reinterpret_cast<G_PTR(float)>(out_va) + off) =
+            make_float4(a[0], a[1], a[2], a[3]);
+    } else {
+        const uint32_t lo = hix2_pack_h2_bits(a[0], a[1]);
+        const uint32_t hi = hix2_pack_h2_bits(a[2], a[3]);
+        *reinterpret_cast<G_PTR(uint2)>(reinterpret_cast<G_PTR(uint16_t)>(out_va) + off) = make_uint2(lo, hi);
+    }
+}
+
+template <uint32_t CtaSk, uint32_t N>
+__device__ __forceinline__ void kir_v5_cta_sk_reduce_core(
+    uint32_t tid,
+    uint32_t sub_tid,
+    uint32_t sk_idx,
+    uint32_t count,
+    int32_t (&acc)[N]) {
+    __shared__ int32_t s_red[N][CtaSk * 64u];
+    #pragma unroll
+    for (uint32_t m = 0u; m < N; ++m) {
+        if (m < count) s_red[m][tid] = acc[m];
+    }
+    __syncthreads();
+    if (sk_idx == 0u) {
+        #pragma unroll
+        for (uint32_t m = 0u; m < N; ++m) {
+            if (m < count) {
+                if constexpr (CtaSk == 4u) {
+                    acc[m] += s_red[m][64u + sub_tid] + s_red[m][128u + sub_tid] + s_red[m][192u + sub_tid];
+                } else {
+                    acc[m] += s_red[m][64u + sub_tid];
+                }
+            }
+        }
+    }
+}
+
+template <uint32_t CtaSk>
+__device__ __forceinline__ void kir_v5_cta_sk_reduce(
+    uint32_t tid,
+    uint32_t sub_tid,
+    uint32_t sk_idx,
+    uint32_t n_m,
+    int32_t& acc0,
+    int32_t& acc1,
+    int32_t& acc2,
+    int32_t& acc3) {
+    int32_t acc[4] = { acc0, acc1, acc2, acc3 };
+    kir_v5_cta_sk_reduce_core<CtaSk, 4u>(tid, sub_tid, sk_idx, n_m, acc);
+    acc0 = acc[0];
+    acc1 = acc[1];
+    acc2 = acc[2];
+    acc3 = acc[3];
+}
+
+template <uint32_t CtaSk>
+__device__ __forceinline__ void kir_v5_cta_sk_reduce(
+    uint32_t tid,
+    uint32_t sub_tid,
+    uint32_t sk_idx,
+    uint32_t count,
+    int32_t (&acc)[8]) {
+    kir_v5_cta_sk_reduce_core<CtaSk, 8u>(tid, sub_tid, sk_idx, count, acc);
+}
+
+// HI4 weight-reuse prefill GEMM: WAVES warps per block, one output row per
+// warp, TOKENS tokens per CTA tile. Weight words load once per tile.
+template <int WAVES = 8, int TOKENS = 32>
+__device__ __forceinline__ void kir_hi4_gemm_rows_run(const Hix2Hi4GemvArgs& p) {
+    const uint32_t tid = static_cast<uint32_t>(threadIdx.x);
+    const uint32_t lane = tid & 31u;
+    const uint32_t wave = tid >> 5u;
+    const uint32_t row = static_cast<uint32_t>(blockIdx.x) * static_cast<uint32_t>(WAVES) + wave;
+    if (row >= p.n_rows) return;
+    if (p.group != 16u && p.group != 32u) return;
+
+    const uint32_t mt0 = static_cast<uint32_t>(blockIdx.y) * static_cast<uint32_t>(TOKENS);
+    if (mt0 >= p.m_tokens) return;
+    const uint32_t rem = p.m_tokens - mt0;
+    const uint32_t ntok = rem < static_cast<uint32_t>(TOKENS) ? rem : static_cast<uint32_t>(TOKENS);
+    const uint32_t group = p.group;
+    const uint32_t gw = group >> 3;
+    const uint32_t groups = p.k_cols / group;
+    const uint32_t k_words = p.k_cols >> 3;
+    G_CPTR(unsigned int) wq = reinterpret_cast<G_CPTR(unsigned int)>(p.wq_va);
+    G_CPTR(uint16_t) s1 = reinterpret_cast<G_CPTR(uint16_t)>(p.s1_va);
+    G_CPTR(unsigned char) s2 = reinterpret_cast<G_CPTR(unsigned char)>(p.s2_va);
+    G_CPTR(int) sumq = reinterpret_cast<G_CPTR(int)>(p.sumq_va);
+    G_CPTR(unsigned int) aq = reinterpret_cast<G_CPTR(unsigned int)>(p.aq_va);
+    G_CPTR(float) sa = reinterpret_cast<G_CPTR(float)>(p.sa_va);
+    G_CPTR(float) zp = reinterpret_cast<G_CPTR(float)>(p.zp_va);
+
+    __shared__ float s_acc[WAVES][TOKENS][32];
+    for (uint32_t j = 0; j < ntok; ++j) s_acc[wave][j][lane] = 0.0f;
+    const float r_s1 = hix2_h_bits2f(s1[row]);
+    const uint64_t wrow = static_cast<uint64_t>(row) * k_words;
+    const uint64_t srow = static_cast<uint64_t>(row) * groups;
+
+    for (uint32_t g = lane; g < groups; g += 32u) {
+        const uint64_t wb = wrow + static_cast<uint64_t>(g) * gw;
+        unsigned int w0, w1, w2 = 0u, w3 = 0u;
+        if (gw == 4u) {
+            const uint4 wv = *reinterpret_cast<G_CPTR(uint4)>(&wq[wb]);
+            w0 = wv.x; w1 = wv.y; w2 = wv.z; w3 = wv.w;
+        } else {
+            const uint2 wv = *reinterpret_cast<G_CPTR(uint2)>(&wq[wb]);
+            w0 = wv.x; w1 = wv.y;
+        }
+        const float s2v = hi4_e4m3_to_f32(s2[srow + g]);
+        const int sq = sumq[srow + g];
+        for (uint32_t j = 0; j < ntok; ++j) {
+            const uint32_t mt = mt0 + j;
+            const uint64_t ab = static_cast<uint64_t>(mt) * k_words + static_cast<uint64_t>(g) * gw;
+            const uint64_t gb = static_cast<uint64_t>(mt) * groups + g;
+            int d = 0;
+            if (gw == 4u) {
+                const uint4 av = *reinterpret_cast<G_CPTR(uint4)>(&aq[ab]);
+                d = hi4_dot8(av.x, w0, d);
+                d = hi4_dot8(av.y, w1, d);
+                d = hi4_dot8(av.z, w2, d);
+                d = hi4_dot8(av.w, w3, d);
+            } else {
+                const uint2 av = *reinterpret_cast<G_CPTR(uint2)>(&aq[ab]);
+                d = hi4_dot8(av.x, w0, d);
+                d = hi4_dot8(av.y, w1, d);
+            }
+            s_acc[wave][j][lane] += hi4_group_out(r_s1, s2v, sa[gb], zp[gb], sq, d);
+        }
+    }
+
+    for (uint32_t j = 0; j < ntok; ++j) {
+        float v = s_acc[wave][j][lane];
+        for (int off = 16; off > 0; off >>= 1) v += __shfl_down(v, off);
+        if (lane == 0u) {
+            const uint64_t off = static_cast<uint64_t>(mt0 + j) * p.ldo + row;
+            if (p.out_f32 != 0u) {
+                reinterpret_cast<G_PTR(float)>(p.out_va)[off] = v;
+            } else {
+                reinterpret_cast<G_PTR(uint16_t)>(p.out_va)[off] = hix2_f2h_bits(v);
+            }
+        }
+    }
+}
+
+// HI4 decode GEMV: WAVES warps per block, one output row per wave, up to 8
+// tokens reused per weight-row load.
+template <int WAVES = 8>
+__device__ __forceinline__ void kir_hi4_gemv_run(const Hix2Hi4GemvArgs& p) {
+    const uint32_t tid = static_cast<uint32_t>(threadIdx.x);
+    const uint32_t lane = tid & 31u;
+    const uint32_t wave = tid >> 5u;
+    const uint32_t row = static_cast<uint32_t>(blockIdx.x) * static_cast<uint32_t>(WAVES) + wave;
+    if (row >= p.n_rows) return;
+    if (p.m_tokens == 0u || p.m_tokens > 8u) return;
+    if (p.group != 16u && p.group != 32u) return;
+
+    const uint32_t group = p.group;
+    const uint32_t gw = group >> 3;
+    const uint32_t groups = p.k_cols / group;
+    const uint32_t k_words = p.k_cols >> 3;
+    G_CPTR(unsigned int) wq = reinterpret_cast<G_CPTR(unsigned int)>(p.wq_va);
+    G_CPTR(uint16_t) s1 = reinterpret_cast<G_CPTR(uint16_t)>(p.s1_va);
+    G_CPTR(unsigned char) s2 = reinterpret_cast<G_CPTR(unsigned char)>(p.s2_va);
+    G_CPTR(int) sumq = reinterpret_cast<G_CPTR(int)>(p.sumq_va);
+    G_CPTR(unsigned int) aq = reinterpret_cast<G_CPTR(unsigned int)>(p.aq_va);
+    G_CPTR(float) sa = reinterpret_cast<G_CPTR(float)>(p.sa_va);
+    G_CPTR(float) zp = reinterpret_cast<G_CPTR(float)>(p.zp_va);
+
+    float acc[8] = {0.0f, 0.0f};
+    const float r_s1 = hix2_h_bits2f(s1[row]);
+    const uint64_t wrow = static_cast<uint64_t>(row) * k_words;
+    const uint64_t srow = static_cast<uint64_t>(row) * groups;
+
+    for (uint32_t g = lane; g < groups; g += 32u) {
+        const uint64_t wb = wrow + static_cast<uint64_t>(g) * gw;
+        const unsigned int w0 = wq[wb + 0];
+        const unsigned int w1 = wq[wb + 1];
+        unsigned int w2 = 0u;
+        unsigned int w3 = 0u;
+        if (gw == 4u) {
+            w2 = wq[wb + 2];
+            w3 = wq[wb + 3];
+        }
+        const float s2v = hi4_e4m3_to_f32(s2[srow + g]);
+        const int sq = sumq[srow + g];
+        #pragma unroll
+        for (uint32_t mt = 0; mt < 8u; ++mt) {
+            if (mt >= p.m_tokens) break;
+            const uint64_t ab = static_cast<uint64_t>(mt) * k_words + static_cast<uint64_t>(g) * gw;
+            const uint64_t gb = static_cast<uint64_t>(mt) * groups + g;
+            int d = 0;
+            d = hi4_dot8(aq[ab + 0], w0, d);
+            d = hi4_dot8(aq[ab + 1], w1, d);
+            if (gw == 4u) {
+                d = hi4_dot8(aq[ab + 2], w2, d);
+                d = hi4_dot8(aq[ab + 3], w3, d);
+            }
+            acc[mt] += hi4_group_out(r_s1, s2v, sa[gb], zp[gb], sq, d);
+        }
+    }
+
+    #pragma unroll
+    for (uint32_t mt = 0; mt < 8u; ++mt) {
+        float v = acc[mt];
+        for (int off = 16; off > 0; off >>= 1) v += __shfl_down(v, off);
+        if (lane == 0u && mt < p.m_tokens) {
+            const uint64_t off = static_cast<uint64_t>(mt) * p.ldo + row;
+            if (p.out_f32 != 0u) {
+                reinterpret_cast<G_PTR(float)>(p.out_va)[off] = v;
+            } else {
+                reinterpret_cast<G_PTR(uint16_t)>(p.out_va)[off] = hix2_f2h_bits(v);
+            }
         }
     }
 }

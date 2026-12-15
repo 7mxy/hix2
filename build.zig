@@ -980,6 +980,35 @@ fn buildAllHipModulesForArch(
                 .forbid_insns = &.{"flat_load_|flat_store_"},
             },
             .{
+                .name = "hix2_hi4_gemv",
+                .max_vgprs = "128",
+                .require_insns = &.{DOT8_I4},
+                .forbid_insns = &.{"flat_load_|flat_store_"},
+            },
+            .{
+                .name = "hix2_hi4_gemm_rows",
+                .max_vgprs = "128",
+                .require_insns = &.{DOT8_I4},
+                .forbid_insns = &.{"flat_load_|flat_store_"},
+            },
+            .{
+                .name = "hix2_hi4_gemm_kir",
+                .max_vgprs = "128",
+                .require_insns = &.{DOT8_I4},
+                .forbid_insns = &.{"flat_load_|flat_store_"},
+            },
+            .{
+                .name = "hix2_hi4_esc_rows_gemm",
+                .max_vgprs = "128",
+                .require_insns = &.{DOT4_I8},
+                .forbid_insns = &.{"flat_load_|flat_store_"},
+            },
+            .{
+                .name = "hix2_hi4_prep_esc_sums",
+                .max_vgprs = "48",
+                .forbid_insns = &.{"flat_load_|flat_store_"},
+            },
+            .{
                 .name = "hix2_hi4_prep_sums",
                 .max_vgprs = "48",
                 .forbid_insns = &.{"flat_load_|flat_store_"},

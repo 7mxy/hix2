@@ -25,7 +25,55 @@ __device__ __forceinline__ float rademacher_sign(uint32_t col_idx) {
 }
 
 #define pack_i8x4_from_f hix2_pack_i8x4_from_f
-
+__device__ __forceinline__ void hix2_router_topk_select_row(
+    float* s_sc,
+    G_CPTR(float) bias,
+    G_PTR(uint32_t) out_ids,
+    G_PTR(float) out_wts,
+    uint32_t ne,
+    uint32_t tk,
+    uint32_t lane,
+    float route_scale) {
+    uint32_t used_mask = 0u;
+    float sum_w = 0.0f;
+    const uint32_t n_chunks = (ne + 31u) >> 5;
+    for (uint32_t k = 0u; k < tk; ++k) {
+        float bv = -1.0e30f;
+        uint32_t be = 0xFFFFFFFFu;
+        for (uint32_t j = 0u; j < n_chunks; ++j) {
+            const uint32_t e = j * 32u + lane;
+            if (e < ne && ((used_mask >> j) & 1u) == 0u) {
+                const float sb = s_sc[e] + bias[e];
+                if (sb > bv || (sb == bv && e < be)) {
+                    bv = sb;
+                    be = e;
+                }
+            }
+        }
+        #pragma unroll
+        for (int mask = 16; mask >= 1; mask >>= 1) {
+            const float ob = (mask == 16) ? shfl_xor_f32<16>(bv) : ((mask == 8) ? shfl_xor_f32<8>(bv) : ((mask == 4) ? shfl_xor_f32<4>(bv) : ((mask == 2) ? shfl_xor_f32<2>(bv) : shfl_xor_f32<1>(bv))));
+            const uint32_t oe = (mask == 16) ? shfl_xor_u32<16>(be) : ((mask == 8) ? shfl_xor_u32<8>(be) : ((mask == 4) ? shfl_xor_u32<4>(be) : ((mask == 2) ? shfl_xor_u32<2>(be) : shfl_xor_u32<1>(be))));
+            if (ob > bv || (ob == bv && oe < be)) {
+                bv = ob;
+                be = oe;
+            }
+        }
+        if ((be & 31u) == lane && (be >> 5) < 16u) {
+            used_mask |= (1u << (be >> 5));
+        }
+        if (lane == 0u) {
+            out_ids[k] = be;
+            const float csc = s_sc[be];
+            out_wts[k] = csc;
+            sum_w += csc;
+        }
+    }
+    if (lane == 0u) {
+        const float inv_s = route_scale / (sum_w + 1.0e-20f);
+        for (uint32_t k = 0u; k < tk; ++k) out_wts[k] *= inv_s;
+    }
+}
 // ---------------------------------------------------------------------------
 // 1. Batched Router TopK-8 Prefill: grid=(m_tokens, 1, 1), block=(128, 1, 1)
 // ---------------------------------------------------------------------------
@@ -83,47 +131,7 @@ void hix2_moe_router_topk8_prefill(Hix2RouterPrefillArgs args) {
         G_CPTR(float) bias = reinterpret_cast<G_CPTR(float)>(args.bias_va);
         G_PTR(uint32_t) out_ids = reinterpret_cast<G_PTR(uint32_t)>(args.out_ids_va) + static_cast<uint64_t>(tok) * args.top_k;
         G_PTR(float) out_wts = reinterpret_cast<G_PTR(float)>(args.out_weights_va) + static_cast<uint64_t>(tok) * args.top_k;
-
-        uint32_t used_mask = 0u;
-        float sum_w = 0.0f;
-        const uint32_t tk = args.top_k;
-        const uint32_t n_chunks = (ne + 31u) >> 5;
-        for (uint32_t k = 0u; k < tk; ++k) {
-            float bv = -1.0e30f;
-            uint32_t be = 0xFFFFFFFFu;
-            for (uint32_t j = 0u; j < n_chunks; ++j) {
-                const uint32_t e = j * 32u + lane;
-                if (e < ne && ((used_mask >> j) & 1u) == 0u) {
-                    const float sb = s_sc[e] + bias[e];
-                    if (sb > bv || (sb == bv && e < be)) {
-                        bv = sb;
-                        be = e;
-                    }
-                }
-            }
-            #pragma unroll
-            for (int mask = 16; mask >= 1; mask >>= 1) {
-                const float ob = (mask == 16) ? shfl_xor_f32<16>(bv) : ((mask == 8) ? shfl_xor_f32<8>(bv) : ((mask == 4) ? shfl_xor_f32<4>(bv) : ((mask == 2) ? shfl_xor_f32<2>(bv) : shfl_xor_f32<1>(bv))));
-                const uint32_t oe = (mask == 16) ? shfl_xor_u32<16>(be) : ((mask == 8) ? shfl_xor_u32<8>(be) : ((mask == 4) ? shfl_xor_u32<4>(be) : ((mask == 2) ? shfl_xor_u32<2>(be) : shfl_xor_u32<1>(be))));
-                if (ob > bv || (ob == bv && oe < be)) {
-                    bv = ob;
-                    be = oe;
-                }
-            }
-            if ((be & 31u) == lane && (be >> 5) < 16u) {
-                used_mask |= (1u << (be >> 5));
-            }
-            if (lane == 0u) {
-                out_ids[k] = be;
-                const float csc = s_sc[be];
-                out_wts[k] = csc;
-                sum_w += csc;
-            }
-        }
-        if (lane == 0u) {
-            const float inv_s = args.route_scale / (sum_w + 1.0e-20f);
-            for (uint32_t k = 0u; k < tk; ++k) out_wts[k] *= inv_s;
-        }
+        hix2_router_topk_select_row(s_sc, bias, out_ids, out_wts, ne, args.top_k, lane, args.route_scale);
     }
 }
 
@@ -284,44 +292,7 @@ void hix2_moe_router_select_prefill(Hix2RouterSelectArgs args) {
         if (e < ne) s_sc[wave][e] = scores[e];
     }
 
-    uint32_t used_mask = 0u;
-    float sum_w = 0.0f;
-    for (uint32_t k = 0u; k < tk; ++k) {
-        float bv = -1.0e30f;
-        uint32_t be = 0xFFFFFFFFu;
-        for (uint32_t j = 0u; j < n_chunks; ++j) {
-            const uint32_t e = j * 32u + lane;
-            if (e < ne && ((used_mask >> j) & 1u) == 0u) {
-                const float sb = s_sc[wave][e] + bias[e];
-                if (sb > bv || (sb == bv && e < be)) {
-                    bv = sb;
-                    be = e;
-                }
-            }
-        }
-        #pragma unroll
-        for (int mask = 16; mask >= 1; mask >>= 1) {
-            const float ob = (mask == 16) ? shfl_xor_f32<16>(bv) : ((mask == 8) ? shfl_xor_f32<8>(bv) : ((mask == 4) ? shfl_xor_f32<4>(bv) : ((mask == 2) ? shfl_xor_f32<2>(bv) : shfl_xor_f32<1>(bv))));
-            const uint32_t oe = (mask == 16) ? shfl_xor_u32<16>(be) : ((mask == 8) ? shfl_xor_u32<8>(be) : ((mask == 4) ? shfl_xor_u32<4>(be) : ((mask == 2) ? shfl_xor_u32<2>(be) : shfl_xor_u32<1>(be))));
-            if (ob > bv || (ob == bv && oe < be)) {
-                bv = ob;
-                be = oe;
-            }
-        }
-        if ((be & 31u) == lane && (be >> 5) < 16u) {
-            used_mask |= (1u << (be >> 5));
-        }
-        if (lane == 0u) {
-            out_ids[k] = be;
-            const float csc = s_sc[wave][be];
-            out_wts[k] = csc;
-            sum_w += csc;
-        }
-    }
-    if (lane == 0u) {
-        const float inv_s = args.route_scale / (sum_w + 1.0e-20f);
-        for (uint32_t k = 0u; k < tk; ++k) out_wts[k] *= inv_s;
-    }
+    hix2_router_topk_select_row(s_sc[wave], bias, out_ids, out_wts, ne, tk, lane, args.route_scale);
 }
 
 // ---------------------------------------------------------------------------

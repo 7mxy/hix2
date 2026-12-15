@@ -1,8 +1,8 @@
 //! Native Zig 0.17.1 host CLI for HIX2-KIR:
-//!   kir emit [--check] [--root <dir>] [--hip-dir <dir>] [--common-dir <dir>] [--zig-dir <dir>]
+//!   kir emit [--check] [--root <dir>] [--hip-dir <dir>] [--common-dir <dir>] [--quant-dir <dir>] [--zig-dir <dir>]
 //!   kir check-isa --hsaco <path> --kernel <name> --max-vgprs <n> [options]
 //!   kir verify-isa (--asm <path> | --hsaco <path>) [--kernel <name>] [--mcpu <arch>] [--check-p2p] [--json]
-//!   kir pareto [--arch <arch>] [--m <n>] [--n <n>] [--k <n>] [--num-cus <n>] [--top-k <n>] [--json]
+//!   kir pareto [--arch <arch>] [--op dense_gemm|hi2_v5|hi2_v6|hi4] [--m <n>] [--n <n>] [--k <n>] [--num-cus <n>] [--top-k <n>] [--json]
 
 const std = @import("std");
 pub const targets = @import("targets.zig");
@@ -36,10 +36,10 @@ fn printUsage(w: anytype) !void {
         \\Usage: kir <subcommand> [options]
         \\
         \\Subcommands:
-        \\  emit        Emit or --check generated KIR artifacts (hix2_arch_spec.h, src/gpu/arch_spec.zig, dense_gemm.hip)
+        \\  emit        Emit or --check generated KIR artifacts (arch specs, dense/quant wrapper .hip files)
         \\  check-isa   Audit .hsaco ELF64 metadata, .kd VGPRs, occupancy cliffs, and required/forbidden ISA patterns
         \\  verify-isa  Run Tier-1 static AMDGCN CFG / divergent barrier / LDS / P2P happens-before verifier
-        \\  pareto      Solve and rank Pareto-optimal dense_gemm tile schedules for a target RDNA architecture
+        \\  pareto      Solve and rank Pareto-optimal dense_gemm or quant-family schedules for a target RDNA architecture
         \\
     );
 }
@@ -62,6 +62,7 @@ fn cmdEmit(
     var root: []const u8 = ".";
     var hip_dir: ?[]const u8 = null;
     var common_dir: ?[]const u8 = null;
+    var quant_dir: ?[]const u8 = null;
     var zig_dir: ?[]const u8 = null;
 
     while (it.next()) |arg| {
@@ -74,11 +75,11 @@ fn cmdEmit(
         } else if (std.mem.eql(u8, arg, "--common-dir")) {
             common_dir = try nextArgVal(it, arg, err_w);
         } else if (std.mem.eql(u8, arg, "--quant-dir")) {
-            _ = try nextArgVal(it, arg, err_w);
+            quant_dir = try nextArgVal(it, arg, err_w);
         } else if (std.mem.eql(u8, arg, "--zig-dir")) {
             zig_dir = try nextArgVal(it, arg, err_w);
         } else if (std.mem.eql(u8, arg, "--help") or std.mem.eql(u8, arg, "-h")) {
-            try out.writeAll("Usage: kir emit [--check] [--root <dir>] [--hip-dir <dir>] [--common-dir <dir>] [--zig-dir <dir>]\n");
+            try out.writeAll("Usage: kir emit [--check] [--root <dir>] [--hip-dir <dir>] [--common-dir <dir>] [--quant-dir <dir>] [--zig-dir <dir>]\n");
             return 0;
         } else {
             try err_w.print("Unknown emit flag: {s}\n", .{arg});
@@ -91,6 +92,7 @@ fn cmdEmit(
         .check_only = check_only,
         .hip_dir = hip_dir,
         .common_dir = common_dir,
+        .quant_dir = quant_dir,
         .zig_dir = zig_dir,
     });
     defer {
@@ -463,6 +465,7 @@ fn cmdPareto(
     err_w: anytype,
 ) !u8 {
     var arch_str: []const u8 = "gfx1030";
+    var op_str: []const u8 = "dense_gemm";
     var m: u32 = 64;
     var n: u32 = 4096;
     var k: u32 = 4096;
@@ -473,6 +476,8 @@ fn cmdPareto(
     while (it.next()) |arg| {
         if (std.mem.eql(u8, arg, "--arch")) {
             arch_str = try nextArgVal(it, arg, err_w);
+        } else if (std.mem.eql(u8, arg, "--op")) {
+            op_str = try nextArgVal(it, arg, err_w);
         } else if (std.mem.eql(u8, arg, "--m")) {
             m = std.fmt.parseInt(u32, try nextArgVal(it, arg, err_w), 10) catch return error.InvalidArgs;
         } else if (std.mem.eql(u8, arg, "--n")) {
@@ -486,7 +491,7 @@ fn cmdPareto(
         } else if (std.mem.eql(u8, arg, "--json")) {
             json_mode = true;
         } else if (std.mem.eql(u8, arg, "--help") or std.mem.eql(u8, arg, "-h")) {
-            try out.writeAll("Usage: kir pareto [--arch <gfx1030|gfx1100|...>] [--m <n>] [--n <n>] [--k <n>] [--num-cus <n>] [--top-k <n>] [--json]\n");
+            try out.writeAll("Usage: kir pareto [--arch <gfx1030|gfx1100|...>] [--op dense_gemm|hi2_v5|hi2_v6|hi4] [--m <n>] [--n <n>] [--k <n>] [--num-cus <n>] [--top-k <n>] [--json]\n");
             return 0;
         } else {
             try err_w.print("Unknown pareto flag: {s}\n", .{arg});
@@ -498,9 +503,16 @@ fn cmdPareto(
         try err_w.print("Unsupported --arch: {s}\n", .{arch_str});
         return 2;
     };
+    const op = planner.parseQuantOp(op_str) orelse {
+        try err_w.print("Unsupported --op: {s} (expected dense_gemm, hi2_v5, hi2_v6, or hi4)\n", .{op_str});
+        return 2;
+    };
     const target = targets.specFor(arch_id);
 
-    var pool = try planner.enumerateDenseGemmCandidates(allocator, target, m, n, k, num_cus);
+    var pool = if (op == .dense_gemm)
+        try planner.enumerateDenseGemmCandidates(allocator, target, m, n, k, num_cus)
+    else
+        try planner.enumerateQuantCandidates(allocator, target, op, m, n, k, num_cus);
     defer pool.deinit(allocator);
 
     var cands = try allocator.alloc(planner.ParetoCandidate, pool.schedules.len);
@@ -518,8 +530,8 @@ fn cmdPareto(
     const shown = @min(top_k, frontier.len);
     if (json_mode) {
         try out.print(
-            "{{\"arch\":\"{s}\",\"op\":\"dense_gemm\",\"problem\":{{\"m\":{d},\"n\":{d},\"k\":{d}}},\"search_stats\":{{\"enumerated\":{d},\"valid\":{d},\"pareto_survivors\":{d}}},\"candidates\":[",
-            .{ target.name(), m, n, k, pool.enumerated, pool.schedules.len, frontier.len },
+            "{{\"arch\":\"{s}\",\"op\":\"{s}\",\"problem\":{{\"m\":{d},\"n\":{d},\"k\":{d}}},\"search_stats\":{{\"enumerated\":{d},\"valid\":{d},\"pareto_survivors\":{d}}},\"candidates\":[",
+            .{ target.name(), op.name(), m, n, k, pool.enumerated, pool.schedules.len, frontier.len },
         );
         for (frontier[0..shown], 0..) |c, idx| {
             if (idx > 0) try out.writeByte(',');
@@ -741,6 +753,58 @@ test "emit matches repo hix2_arch_spec.h, src/gpu/arch_spec.zig, and dense_gemm.
         std.testing.allocator.free(drifts);
     }
     try std.testing.expectEqual(@as(usize, 0), drifts.len);
+}
+
+test "quant-family pareto enumeration and scoring across gfx1030, gfx1100, and gfx1201" {
+    try std.testing.expectEqual(planner.QuantOp.dense_gemm, planner.parseQuantOp("dense_gemm").?);
+    try std.testing.expectEqual(planner.QuantOp.hi2_v5, planner.parseQuantOp("hi2_v5").?);
+    try std.testing.expectEqual(planner.QuantOp.hi2_v6, planner.parseQuantOp("hi2_v6").?);
+    try std.testing.expectEqual(planner.QuantOp.hi4, planner.parseQuantOp("hi4").?);
+    try std.testing.expect(planner.parseQuantOp("bogus") == null);
+
+    var gfx1030_top_score: f64 = 0.0;
+    var gfx1100_top_score: f64 = 0.0;
+    for ([_]targets.ArchId{ .gfx1030, .gfx1100, .gfx1201 }) |aid| {
+        const tgt = targets.specFor(aid);
+        for ([_]planner.QuantOp{ .hi2_v5, .hi2_v6 }) |op| {
+            var pool = try planner.enumerateQuantCandidates(std.testing.allocator, tgt, op, 512, 4096, 4096, tgt.default_cus);
+            defer pool.deinit(std.testing.allocator);
+            try std.testing.expect(pool.schedules.len > 0);
+            try std.testing.expectEqual(pool.schedules.len, pool.enumerated);
+            for (pool.schedules) |sc| {
+                const expected_scheme: planner.QuantScheme = if (op == .hi2_v5) .hi2_v5 else .hi2_v6;
+                try std.testing.expectEqual(expected_scheme, sc.quant.scheme);
+                try std.testing.expect(sc.vgpr_estimate > sc.quant.extraVgprs());
+            }
+            var cands = try std.testing.allocator.alloc(planner.ParetoCandidate, pool.schedules.len);
+            defer std.testing.allocator.free(cands);
+            for (pool.schedules, 0..) |sc, i| {
+                cands[i] = .{
+                    .schedule = sc,
+                    .metrics = planner.computeAnalyticalMetrics(sc, 512, 4096, 4096, tgt.default_cus, null, null),
+                };
+            }
+            const frontier = try planner.paretoPrune(std.testing.allocator, cands);
+            defer std.testing.allocator.free(frontier);
+            try std.testing.expect(frontier.len > 0);
+            try std.testing.expect(frontier.len <= pool.schedules.len);
+            try std.testing.expectEqual(@as(u32, 1), frontier[0].rank);
+            if (op == .hi2_v6 and aid == .gfx1030) gfx1030_top_score = frontier[0].metrics.est_score;
+            if (op == .hi2_v6 and aid == .gfx1100) gfx1100_top_score = frontier[0].metrics.est_score;
+        }
+        var hi4_pool = try planner.enumerateQuantCandidates(std.testing.allocator, tgt, .hi4, 64, 4096, 4096, null);
+        defer hi4_pool.deinit(std.testing.allocator);
+        if (tgt.has_dot8_i4) {
+            try std.testing.expect(hi4_pool.schedules.len > 0);
+            for (hi4_pool.schedules) |sc| {
+                try std.testing.expectEqual(planner.QuantScheme.i4, sc.quant.scheme);
+            }
+        } else {
+            try std.testing.expectEqual(@as(usize, 0), hi4_pool.schedules.len);
+            try std.testing.expect(hi4_pool.enumerated > 0);
+        }
+    }
+    try std.testing.expect(gfx1100_top_score > gfx1030_top_score);
 }
 
 test "synthetic ELF64 .hsaco .kd VGPR decode, NT_AMDGPU_METADATA MsgPack, and audit report gates" {

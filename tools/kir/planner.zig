@@ -81,6 +81,25 @@ pub const QuantScheme = enum {
     i4,
 };
 
+pub const QuantOp = enum {
+    dense_gemm,
+    hi2_v5,
+    hi2_v6,
+    hi4,
+
+    pub fn name(self: QuantOp) []const u8 {
+        return @tagName(self);
+    }
+};
+
+pub fn parseQuantOp(raw: []const u8) ?QuantOp {
+    if (std.mem.eql(u8, raw, "dense_gemm")) return .dense_gemm;
+    if (std.mem.eql(u8, raw, "hi2_v5")) return .hi2_v5;
+    if (std.mem.eql(u8, raw, "hi2_v6")) return .hi2_v6;
+    if (std.mem.eql(u8, raw, "hi4")) return .hi4;
+    return null;
+}
+
 pub const QuantDecoderSpec = struct {
     scheme: QuantScheme = .none,
     bits: u32 = 16,
@@ -893,6 +912,225 @@ pub fn enumerateDenseGemmCandidates(
     return .{
         .schedules = try scheds.toOwnedSlice(allocator),
         .names = try names.toOwnedSlice(allocator),
+        .enumerated = enumerated,
+    };
+}
+
+const QuantKernelKind = enum { gemv, gemm };
+
+const QuantKernelDef = struct {
+    name: []const u8,
+    kind: QuantKernelKind,
+    threads: u32,
+    threads_rdna3: u32 = 0,
+    bm: u32,
+    bn: u32,
+    bk: u32,
+    tm: u32,
+    tn: u32,
+    nbuf: u32 = 1,
+    split_k: bool = false,
+    lds_bytes: u32 = 0,
+    lds_rdna3_bytes: u32 = 0,
+    base_vgprs: u32,
+    decoder: QuantDecoderSpec,
+    srp_override: u32 = 0,
+};
+
+const V5_DECODER = QuantDecoderSpec{
+    .scheme = .hi2_v5,
+    .bits = 8,
+    .group_size = 0,
+    .hadamard_len = 128,
+    .use_sdot4 = true,
+    .use_lut = false,
+};
+
+const V6_DECODER = QuantDecoderSpec{
+    .scheme = .hi2_v6,
+    .bits = 4,
+    .group_size = 16,
+    .hadamard_len = 128,
+    .use_sdot4 = true,
+    .use_lut = true,
+};
+
+const V6_PLAIN8_DECODER = QuantDecoderSpec{
+    .scheme = .hi2_v6,
+    .bits = 8,
+    .group_size = 0,
+    .hadamard_len = 128,
+    .use_sdot4 = true,
+    .use_lut = false,
+};
+
+const HI4_DECODER = QuantDecoderSpec{
+    .scheme = .i4,
+    .bits = 4,
+    .group_size = 32,
+    .hadamard_len = 128,
+    .use_sdot4 = false,
+    .use_lut = false,
+};
+
+const HI2_V5_KERNELS = [_]QuantKernelDef{
+    .{ .name = "hix2_v5_gemv_a8", .kind = .gemv, .threads = 64, .bm = 4, .bn = 64, .bk = 128, .tm = 1, .tn = 4, .base_vgprs = 72, .decoder = V5_DECODER },
+    .{ .name = "hix2_v5_gemv_a8_splitk", .kind = .gemv, .threads = 64, .bm = 4, .bn = 64, .bk = 128, .tm = 1, .tn = 4, .split_k = true, .base_vgprs = 72, .decoder = V5_DECODER },
+    .{ .name = "hix2_v5_gemv_a8_cta_sk2", .kind = .gemv, .threads = 128, .bm = 4, .bn = 64, .bk = 128, .tm = 1, .tn = 2, .split_k = true, .lds_bytes = 2048, .base_vgprs = 72, .decoder = V5_DECODER },
+    .{ .name = "hix2_v5_gemv_a8_cta_sk4", .kind = .gemv, .threads = 256, .bm = 4, .bn = 64, .bk = 128, .tm = 1, .tn = 1, .split_k = true, .lds_bytes = 4096, .base_vgprs = 72, .decoder = V5_DECODER },
+    .{ .name = "hix2_v5_gemv_a8_cta_sk4_conv_silu", .kind = .gemv, .threads = 256, .bm = 4, .bn = 64, .bk = 128, .tm = 1, .tn = 1, .split_k = true, .lds_bytes = 4096, .base_vgprs = 72, .decoder = V5_DECODER },
+    .{ .name = "hix2_v5_gemv_a8_grouped", .kind = .gemv, .threads = 64, .bm = 8, .bn = 64, .bk = 128, .tm = 1, .tn = 8, .base_vgprs = 88, .decoder = V5_DECODER },
+    .{ .name = "hix2_v5_gemv_a8_cta_sk2_grouped", .kind = .gemv, .threads = 128, .bm = 8, .bn = 64, .bk = 128, .tm = 1, .tn = 4, .split_k = true, .lds_bytes = 4096, .base_vgprs = 88, .decoder = V5_DECODER },
+    .{ .name = "hix2_v5_gemv_a8_cta_sk4_grouped", .kind = .gemv, .threads = 256, .bm = 8, .bn = 64, .bk = 128, .tm = 1, .tn = 2, .split_k = true, .lds_bytes = 8192, .base_vgprs = 88, .decoder = V5_DECODER },
+    .{ .name = "hix2_v5_gemv_a8_cta_sk4_m8", .kind = .gemv, .threads = 256, .bm = 8, .bn = 64, .bk = 128, .tm = 1, .tn = 2, .split_k = true, .lds_bytes = 8192, .base_vgprs = 88, .decoder = V5_DECODER },
+    .{ .name = "hix2_v5_gemv_a8_cta_sk4_conv_silu_m8", .kind = .gemv, .threads = 256, .bm = 8, .bn = 64, .bk = 128, .tm = 1, .tn = 2, .split_k = true, .lds_bytes = 8192, .base_vgprs = 88, .decoder = V5_DECODER },
+    .{ .name = "hix2_v5_gemm_a8", .kind = .gemm, .threads = 128, .bm = 32, .bn = 256, .bk = 128, .tm = 4, .tn = 16, .lds_bytes = 8576, .base_vgprs = 184, .decoder = V5_DECODER },
+    .{ .name = "hix2_v5_gemm_a8_splitk", .kind = .gemm, .threads = 128, .bm = 32, .bn = 256, .bk = 128, .tm = 4, .tn = 16, .split_k = true, .lds_bytes = 8576, .base_vgprs = 184, .decoder = V5_DECODER },
+    .{ .name = "hix2_v5_gemm_a8_bm16", .kind = .gemm, .threads = 128, .bm = 16, .bn = 256, .bk = 128, .tm = 2, .tn = 16, .lds_bytes = 4288, .base_vgprs = 120, .decoder = V5_DECODER },
+    .{ .name = "hix2_v5_gemm_a8_bm16_splitk", .kind = .gemm, .threads = 128, .bm = 16, .bn = 256, .bk = 128, .tm = 2, .tn = 16, .split_k = true, .lds_bytes = 4288, .base_vgprs = 120, .decoder = V5_DECODER },
+    .{ .name = "hix2_v5_gemm_a8_bm64", .kind = .gemm, .threads = 128, .bm = 64, .bn = 256, .bk = 128, .tm = 4, .tn = 32, .lds_bytes = 17152, .base_vgprs = 200, .decoder = V5_DECODER },
+    .{ .name = "hix2_v5_gemm_a8_bm64_splitk", .kind = .gemm, .threads = 128, .bm = 64, .bn = 256, .bk = 128, .tm = 4, .tn = 32, .split_k = true, .lds_bytes = 17152, .base_vgprs = 200, .decoder = V5_DECODER },
+};
+
+const HI2_V6_KERNELS = [_]QuantKernelDef{
+    .{ .name = "hix2_v6_gemv_a8", .kind = .gemv, .threads = 64, .bm = 1, .bn = 16, .bk = 64, .tm = 1, .tn = 1, .base_vgprs = 82, .decoder = V6_DECODER },
+    .{ .name = "hix2_v6_gemv_a8_cta_sk4", .kind = .gemv, .threads = 128, .bm = 1, .bn = 16, .bk = 64, .tm = 1, .tn = 1, .split_k = true, .lds_bytes = 128, .base_vgprs = 82, .decoder = V6_DECODER },
+    .{ .name = "hix2_v6_gemv_a8_smallk", .kind = .gemv, .threads = 32, .bm = 1, .bn = 16, .bk = 64, .tm = 1, .tn = 1, .base_vgprs = 82, .decoder = V6_DECODER },
+    .{ .name = "hix2_v6_gemv_a8_m4", .kind = .gemv, .threads = 512, .bm = 4, .bn = 16, .bk = 64, .tm = 1, .tn = 1, .base_vgprs = 82, .decoder = V6_DECODER },
+    .{ .name = "hix2_v6_gemv_a8_m6", .kind = .gemv, .threads = 512, .bm = 6, .bn = 16, .bk = 64, .tm = 1, .tn = 1, .base_vgprs = 82, .decoder = V6_DECODER },
+    .{ .name = "hix2_v6_gemv_a8_m8", .kind = .gemv, .threads = 512, .bm = 8, .bn = 16, .bk = 64, .tm = 1, .tn = 1, .base_vgprs = 98, .decoder = V6_DECODER },
+    .{ .name = "hix2_v6_gemv_a8_grouped", .kind = .gemv, .threads = 512, .bm = 6, .bn = 16, .bk = 64, .tm = 1, .tn = 1, .base_vgprs = 82, .decoder = V6_DECODER },
+    .{ .name = "hix2_v6_gemm_a8", .kind = .gemm, .threads = 64, .threads_rdna3 = 128, .bm = 32, .bn = 64, .bk = 64, .tm = 2, .tn = 16, .lds_bytes = 13824, .lds_rdna3_bytes = 27648, .base_vgprs = 146, .decoder = V6_DECODER },
+    .{ .name = "hix2_v6_gemm_a8_splitk", .kind = .gemm, .threads = 64, .threads_rdna3 = 128, .bm = 32, .bn = 64, .bk = 64, .tm = 2, .tn = 16, .split_k = true, .lds_bytes = 13824, .lds_rdna3_bytes = 27648, .base_vgprs = 146, .decoder = V6_DECODER },
+    .{ .name = "hix2_v6_gemm_a8_bm16", .kind = .gemm, .threads = 64, .threads_rdna3 = 128, .bm = 16, .bn = 64, .bk = 64, .tm = 2, .tn = 8, .lds_bytes = 11520, .lds_rdna3_bytes = 23040, .base_vgprs = 114, .decoder = V6_DECODER },
+    .{ .name = "hix2_v6_gemm_a8_bm16_splitk", .kind = .gemm, .threads = 64, .threads_rdna3 = 128, .bm = 16, .bn = 64, .bk = 64, .tm = 2, .tn = 8, .split_k = true, .lds_bytes = 11520, .lds_rdna3_bytes = 23040, .base_vgprs = 114, .decoder = V6_DECODER },
+    .{ .name = "hix2_v6_gemm_a8_bm64", .kind = .gemm, .threads = 128, .threads_rdna3 = 128, .bm = 64, .bn = 64, .bk = 64, .tm = 8, .tn = 4, .lds_bytes = 18432, .lds_rdna3_bytes = 36864, .base_vgprs = 194, .decoder = V6_DECODER },
+    .{ .name = "hix2_v6_gemm_a8_bm64_splitk", .kind = .gemm, .threads = 128, .threads_rdna3 = 128, .bm = 64, .bn = 64, .bk = 64, .tm = 8, .tn = 4, .split_k = true, .lds_bytes = 18432, .lds_rdna3_bytes = 36864, .base_vgprs = 194, .decoder = V6_DECODER },
+    .{ .name = "hix2_v6_gemm_a8_bm64_bn128", .kind = .gemm, .threads = 256, .bm = 64, .bn = 128, .bk = 64, .tm = 4, .tn = 8, .lds_bytes = 27392, .base_vgprs = 114, .decoder = V6_DECODER },
+    .{ .name = "hix2_v6_gemm_a8_bm64_bn128_plain8", .kind = .gemm, .threads = 256, .bm = 64, .bn = 128, .bk = 64, .tm = 4, .tn = 8, .lds_bytes = 27392, .base_vgprs = 120, .decoder = V6_PLAIN8_DECODER },
+    .{ .name = "hix2_v6_gemm_a8_bm32_bn128", .kind = .gemm, .threads = 128, .bm = 32, .bn = 128, .bk = 64, .tm = 4, .tn = 8, .lds_bytes = 12288, .base_vgprs = 114, .decoder = V6_DECODER },
+    .{ .name = "hix2_v6_gemm_a8_bm32_bn128_plain8", .kind = .gemm, .threads = 128, .bm = 32, .bn = 128, .bk = 64, .tm = 4, .tn = 8, .lds_bytes = 12288, .base_vgprs = 120, .decoder = V6_PLAIN8_DECODER },
+};
+
+const HI4_KERNELS = [_]QuantKernelDef{
+    .{ .name = "hix2_hi4_gemm_kir", .kind = .gemm, .threads = 256, .bm = 64, .bn = 128, .bk = 128, .tm = 4, .tn = 8, .lds_bytes = 19200, .base_vgprs = 116, .decoder = HI4_DECODER },
+    .{ .name = "hix2_hi4_gemm_rows", .kind = .gemm, .threads = 256, .bm = 32, .bn = 8, .bk = 128, .tm = 1, .tn = 1, .base_vgprs = 116, .decoder = HI4_DECODER },
+    .{ .name = "hix2_hi4_gemv", .kind = .gemv, .threads = 256, .bm = 8, .bn = 8, .bk = 128, .tm = 1, .tn = 1, .base_vgprs = 116, .decoder = HI4_DECODER },
+    .{ .name = "hix2_hi4_gemm", .kind = .gemm, .threads = 256, .bm = 32, .bn = 32, .bk = 128, .tm = 2, .tn = 2, .base_vgprs = 116, .decoder = HI4_DECODER },
+    .{ .name = "hix2_hi4_esc_rows_gemm", .kind = .gemm, .threads = 256, .bm = 32, .bn = 32, .bk = 128, .tm = 2, .tn = 2, .base_vgprs = 116, .decoder = HI4_DECODER },
+};
+
+pub fn enumerateQuantCandidates(
+    allocator: std.mem.Allocator,
+    target: TargetSpec,
+    op: QuantOp,
+    m: u32,
+    n: u32,
+    k: u32,
+    num_cus: ?u32,
+) !EnumeratedPool {
+    const defs: []const QuantKernelDef = switch (op) {
+        .hi2_v5 => &HI2_V5_KERNELS,
+        .hi2_v6 => &HI2_V6_KERNELS,
+        .hi4 => &HI4_KERNELS,
+        .dense_gemm => return error.InvalidQuantOp,
+    };
+
+    var scheds: std.ArrayList(KernelSchedule) = .empty;
+    errdefer scheds.deinit(allocator);
+    var enumerated: usize = 0;
+
+    for (defs) |def| {
+        enumerated += 1;
+        if (op == .hi4 and !target.has_dot8_i4) continue;
+
+        const threads = if (target.family != .rdna2 and def.threads_rdna3 != 0) def.threads_rdna3 else def.threads;
+        const lds_bytes = if (target.family != .rdna2 and def.lds_rdna3_bytes != 0) def.lds_rdna3_bytes else def.lds_bytes;
+        const dtype: Dtype = if (def.decoder.scheme == .i4) .i4 else .i8;
+        const prob = TileProblem{
+            .name = def.name,
+            .bm = def.bm,
+            .bn = def.bn,
+            .bk = def.bk,
+            .tm = def.tm,
+            .tn = def.tn,
+            .nbuf = def.nbuf,
+            .pad = 0,
+            .swizzle = true,
+            .b_rot = 0,
+            .srp_override = def.srp_override,
+            .rast_m = null,
+            .split_k = def.split_k,
+            .k_tailed = true,
+            .dtype_a = dtype,
+            .dtype_b = dtype,
+            .dtype_acc = .f32,
+            .dtype_out = .f16,
+        };
+
+        const vgpr_estimate = @max(@as(u32, 1), def.base_vgprs + def.decoder.extraVgprs());
+        const occ = calcWave32Occupancy(target, vgpr_estimate);
+        const waves = @max(@as(u32, 1), threads / target.wave_size);
+        const mma_op: MmaOp = switch (def.kind) {
+            .gemv => .dot4_i8,
+            .gemm => if (target.has_wmma_i8 and prob.bm >= 32 and prob.bn >= 32 and prob.bk >= 16) .wmma_i8 else .dot4_i8,
+        };
+
+        const waves_per_cu_cap = occ.waves_per_simd * target.simds_per_cu;
+        const max_blocks_by_waves = @max(@as(u32, 1), waves_per_cu_cap / waves);
+        const max_blocks_by_lds = if (lds_bytes == 0)
+            max_blocks_by_waves
+        else
+            @max(@as(u32, 1), target.lds_per_cu_bytes / lds_bytes);
+        const max_blocks_per_cu = @min(max_blocks_by_waves, max_blocks_by_lds);
+        const min_blocks_per_cu: u32 = if (max_blocks_per_cu >= 2 and occ.vgpr_alloc <= 128 and lds_bytes <= 32768) 2 else 1;
+        const waves_needed_per_simd = @max(@as(u32, 1), (min_blocks_per_cu * waves + target.simds_per_cu - 1) / target.simds_per_cu);
+        const max_vgprs_bound = @min(@as(u32, 256), target.vgprs_per_simd / waves_needed_per_simd);
+        const cache_policy = planCachePolicy(target, prob, m, n, k, num_cus, dtype.elemBytes());
+
+        const mwaves: u32 = @min(@as(u32, 2), waves);
+        const nwaves: u32 = @max(@as(u32, 1), waves / mwaves);
+        const wm: u32 = @max(@as(u32, 1), (prob.bm / mwaves) / 16);
+        const wn: u32 = @max(@as(u32, 1), (prob.bn / nwaves) / 16);
+
+        try scheds.append(allocator, .{
+            .problem = prob,
+            .target = target,
+            .mma_op = mma_op,
+            .threads = threads,
+            .waves = waves,
+            .mwaves = mwaves,
+            .nwaves = nwaves,
+            .wm = wm,
+            .wn = wn,
+            .srp = @max(@as(u32, 1), def.srp_override),
+            .lds_stride_elems = def.bk,
+            .stage_bytes = lds_bytes / @max(@as(u32, 1), def.nbuf),
+            .lds_bytes = lds_bytes,
+            .bank_conflict_free = true,
+            .vgpr_estimate = vgpr_estimate,
+            .vgpr_alloc = occ.vgpr_alloc,
+            .max_vgprs_bound = max_vgprs_bound,
+            .waves_per_simd = occ.waves_per_simd,
+            .min_blocks_per_cu = min_blocks_per_cu,
+            .max_blocks_per_cu = max_blocks_per_cu,
+            .cache_policy = cache_policy,
+            .isa_manifest = .{
+                .kernel_name = def.name,
+                .max_vgprs = max_vgprs_bound,
+                .require_insns = requireInsnsForMma(mma_op),
+                .forbid_insns = &DEFAULT_FORBID_INSNS,
+                .min_waves_per_simd = occ.waves_per_simd,
+                .lds_bytes = lds_bytes,
+            },
+            .quant = def.decoder,
+            .epilogue = .{},
+        });
+    }
+
+    return .{
+        .schedules = try scheds.toOwnedSlice(allocator),
+        .names = try allocator.alloc([]u8, 0),
         .enumerated = enumerated,
     };
 }

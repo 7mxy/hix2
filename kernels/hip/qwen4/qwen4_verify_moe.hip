@@ -36,6 +36,7 @@ struct MoeVerifyMeta {
     uint32_t uniq_masks[kMoeMaxUniq];
     uint16_t uniq_pairs[kMoeMaxUniq * kMoeMaxM];
     uint8_t ep_pids[kMoeMaxPairs];
+    uint8_t pid_to_ep[kMoeMaxPairs];
     uint8_t tok_ep_cnt[kMoeMaxM];
     uint8_t tok_ep_k[kMoeMaxM][16];
     uint32_t ep_cnt;
@@ -79,22 +80,31 @@ template <bool USE_SLC>
 __device__ __forceinline__ void moe_decode_pair_20_18(
     const Hix2V6Pre20_18& pre,
     uint32_t lane,
+    bool is20_a, bool is20_b,
     uint32_t wa_a, uint32_t wb_a, uint32_t fr_a,
     uint32_t wa_b, uint32_t wb_b, uint32_t fr_b,
     uint32_t& qa0, uint32_t& qa1, uint32_t& qb0, uint32_t& qb1) {
     (void)USE_SLC;
     const bool h_lane = (lane & 1u) != 0u;
-    const uint32_t vz = hix2_v6_vz_from_v(wa_a);
     const uint32_t k0 = h_lane ? 0xBE79B1u : 0x9C08B7u;
     const uint32_t k1 = h_lane ? 0x93FDEDu : 0x21C301u;
-    const uint32_t l1 = kHix2V6Cid20Lut[1] ^ vz;
-    const uint32_t l3 = kHix2V6Cid20Lut[3] ^ vz;
-    const uint32_t l5 = kHix2V6Cid20Lut[5] ^ vz;
-    const uint32_t l7 = kHix2V6Cid20Lut[7] ^ vz;
-    const uint32_t a1 = kHix2V6Cid18Lut[1] ^ vz;
-    const uint32_t b1 = kHix2V6Cid18Lut[3] ^ vz;
-    pre.decode_from_shfl_luts(true, wa_a, wb_a, fr_a, k0, k1, l1, l3, l5, l7, a1, b1, qa0, qa1);
-    pre.decode_from_shfl_luts(false, wa_b, wb_b, fr_b, k0, k1, l1, l3, l5, l7, a1, b1, qb0, qb1);
+    auto decode_tile_luts = [&](bool is20, uint32_t wa, uint32_t wb, uint32_t fr,
+                                uint32_t& q0, uint32_t& q1) __attribute__((always_inline)) {
+        const uint32_t vz = hix2_v6_vz_from_v(wa);
+        if (is20) {
+            const uint32_t l1 = kHix2V6Cid20Lut[1] ^ vz;
+            const uint32_t l3 = kHix2V6Cid20Lut[3] ^ vz;
+            const uint32_t l5 = kHix2V6Cid20Lut[5] ^ vz;
+            const uint32_t l7 = kHix2V6Cid20Lut[7] ^ vz;
+            pre.decode_from_shfl_luts(true, wa, wb, fr, k0, k1, l1, l3, l5, l7, 0u, 0u, q0, q1);
+        } else {
+            const uint32_t a1 = kHix2V6Cid18Lut[1] ^ vz;
+            const uint32_t b1 = kHix2V6Cid18Lut[3] ^ vz;
+            pre.decode_from_shfl_luts(false, wa, wb, fr, k0, k1, 0u, 0u, 0u, 0u, a1, b1, q0, q1);
+        }
+    };
+    decode_tile_luts(is20_a, wa_a, wb_a, fr_a, qa0, qa1);
+    decode_tile_luts(is20_b, wa_b, wb_b, fr_b, qb0, qb1);
 }
 
 // Grouped / dense HI2 v6/v6.1 non-SoA GEMV engine with CTA-cached LDS input staging.
@@ -125,25 +135,35 @@ __device__ __forceinline__ void moe_verify_non_soa_gemv(
     if (n_rt == 0u || n_kt == 0u) return;
 
     const bool single_chunk = (n_kt <= kMoeChunkCap);
+    const uint32_t ep_cnt_u = hix2_uniform_u32<false>(s_meta.ep_cnt);
+    const bool stage_all_ep = is_grouped && (!is_m2 || pair_q) && single_chunk &&
+        (ep_cnt_u > 0u) && (ep_cnt_u <= 32u) &&
+        (ep_cnt_u * n_kt <= kMoeMaxM * kMoeChunkCap);
     const bool stage_all = single_chunk && (!is_grouped || (is_m2 && !pair_q));
+    const bool stage_all_any = stage_all || stage_all_ep;
+    uint32_t x_row_u32 = stage_all_any ? (n_kt * 4u) : (kMoeChunkCap * 4u);
+    asm volatile("" : "+v"(x_row_u32));
+    uint32_t* const x_lds_base = &s_moe.gemv.x_u32[0][0];
 
-    if (stage_all) {
+    if (stage_all_any) {
         G_CPTR(int8_t) x_i8_base = reinterpret_cast<G_CPTR(int8_t)>(hix2_uniform_u64<true>(s_meta.p_xi8_va));
-        const uint32_t tot_x = m_tokens * n_kt;
+        const uint32_t n_stage_rows = stage_all ? m_tokens : ep_cnt_u;
+        const uint32_t tot_x = n_stage_rows * n_kt;
         for (uint32_t idx = tid; idx < tot_x; idx += kQwen4MegaThreads) {
-            const uint32_t tok = idx / n_kt;
-            const uint32_t t_loc = idx - tok * n_kt;
+            const uint32_t row = idx / n_kt;
+            const uint32_t t_loc = idx - row * n_kt;
+            const uint32_t src_row = stage_all ? row : static_cast<uint32_t>(s_meta.ep_pids[row]);
             const uint4 xv = *reinterpret_cast<G_CPTR(uint4)>(
-                x_i8_base + static_cast<uint64_t>(tok) * k_cols + static_cast<uint64_t>(t_loc) * 16ull);
-            *reinterpret_cast<uint4*>(&s_moe.gemv.x_u32[tok][t_loc * 4u]) = xv;
+                x_i8_base + static_cast<uint64_t>(src_row) * k_cols + static_cast<uint64_t>(t_loc) * 16ull);
+            *reinterpret_cast<uint4*>(&x_lds_base[row * x_row_u32 + t_loc * 4u]) = xv;
         }
         __syncthreads();
     }
 
     const uint32_t steps_per_exp = hix2_uniform_u32<false>((n_rt + 7u) >> 3);
-    const uint32_t div_val = stage_all ? n_rt : steps_per_exp;
+    const uint32_t div_val = stage_all_any ? n_rt : steps_per_exp;
     uint32_t g_beg = 0u, g_end = 0u, g_step = 1u;
-    if (stage_all) {
+    if (stage_all_any) {
         g_beg = cta * 8u + wave;
         g_end = hix2_uniform_u32<false>(n_u * n_rt);
         g_step = hix2_uniform_u32<false>(n_ctas * 8u);
@@ -167,13 +187,14 @@ __device__ __forceinline__ void moe_verify_non_soa_gemv(
     for (uint32_t g = g_beg; g < g_end; g += g_step) {
         const uint32_t u = hix2_uniform_u32<false>(g / div_val);
         const uint32_t rem_g = g - u * div_val;
-        const uint32_t rt = stage_all ? hix2_uniform_u32<false>(rem_g) : (rem_g * 8u + wave);
+        const uint32_t rt = stage_all_any ? hix2_uniform_u32<false>(rem_g) : (rem_g * 8u + wave);
         const bool active_rt = (rt < n_rt);
 
         uint32_t eid = 0u;
         uint32_t m_act = m_tokens;
         uint32_t tok_pack = 0u;
-        if (stage_all) {
+        uint32_t slot_pack = 0u;
+        if (stage_all_any) {
             if (is_grouped) {
                 eid = hix2_uniform_u32<false>(s_meta.uniq_eids[u]);
                 uint32_t m_rem = hix2_uniform_u32<false>(s_meta.uniq_masks[u]);
@@ -182,11 +203,16 @@ __device__ __forceinline__ void moe_verify_non_soa_gemv(
                     const uint32_t tk = static_cast<uint32_t>(__ffs(static_cast<int>(m_rem)) - 1);
                     m_rem &= (m_rem - 1u);
                     tok_pack |= (tk << (cnt * 4u));
+                    const uint32_t lds_slot = stage_all_ep
+                        ? static_cast<uint32_t>(s_meta.pid_to_ep[s_meta.uniq_pairs[u * kMoeMaxM + tk]])
+                        : tk;
+                    slot_pack |= (lds_slot << (cnt * 5u));
                     ++cnt;
                 }
                 m_act = cnt;
             } else {
                 tok_pack = 0x543210u;
+                slot_pack = 0u | (1u << 5) | (2u << 10) | (3u << 15) | (4u << 20) | (5u << 25);
             }
         } else {
             if (is_grouped) {
@@ -241,7 +267,7 @@ __device__ __forceinline__ void moe_verify_non_soa_gemv(
             const uint32_t rem_chunk = n_kt - kt_chunk;
             const uint32_t chunk_tiles = (rem_chunk < kMoeChunkCap) ? rem_chunk : kMoeChunkCap;
 
-            if (!stage_all && (!single_chunk || cached_u != u)) {
+            if (!stage_all_any && (!single_chunk || cached_u != u)) {
                 if (!single_chunk && kt_chunk > 0u) __syncthreads();
                 G_CPTR(int8_t) x_i8_base = reinterpret_cast<G_CPTR(int8_t)>(hix2_uniform_u64<true>(s_meta.p_xi8_va));
                 const uint32_t tot_x = m_act * chunk_tiles;
@@ -271,19 +297,24 @@ __device__ __forceinline__ void moe_verify_non_soa_gemv(
                         tcid_lane = static_cast<uint32_t>(reinterpret_cast<G_CPTR(uint8_t)>(desc->tile_cid_va)[tid_tile]);
                     }
 
-                    const uint32_t fast_mask = __ballot(tcid_lane == 20u || (tcid_lane == 18u && !has_cb3));
-                    const uint32_t is20_mask = __ballot(tcid_lane == 20u);
+                    const uint32_t fast_mask = hix2_readfirst_u32(__ballot(tcid_lane == 20u || (tcid_lane == 18u && !has_cb3)));
+                    const uint32_t is20_mask = hix2_readfirst_u32(__ballot(tcid_lane == 20u));
                     const uint32_t x_w_base = sub_k * 4u + (lane & 1u) * 2u;
                     const uint32_t w_mask = (w_cnt >= 32) ? 0xFFFFFFFFu : ((1u << w_cnt) - 1u);
                     const bool seg2_aligned = ((w_kt & 1) == 0) && ((w_cnt & 1) == 0) &&
                         (!blk_per_kt || ((tiles_per_blk & 1) == 0));
-                    const bool alt_20_18 = ((is20_mask & w_mask) == (0x55555555u & w_mask));
-                    const bool all_fast = seg2_aligned && ((fast_mask & w_mask) == w_mask) && alt_20_18;
+                    const bool all_fast = seg2_aligned && ((fast_mask & w_mask) == w_mask);
+                    uint32_t slot_pack_v = slot_pack;
+                    uint32_t tok_pack_v = tok_pack;
+                    asm volatile("" : "+v"(slot_pack_v), "+v"(tok_pack_v));
+                    (void)tok_pack_v;
 
                     auto dot_tile_lds = [&](uint32_t x_off, uint32_t q0, uint32_t q1, int32_t (&ia)[kMoeMaxM]) __attribute__((always_inline)) {
                         auto run_m = [&](int m_i) __attribute__((always_inline)) {
-                            const uint32_t lds_tok = stage_all ? ((tok_pack >> (m_i * 4)) & 0xFu) : static_cast<uint32_t>(m_i);
-                            const uint2 xv = *reinterpret_cast<const uint2*>(&s_moe.gemv.x_u32[lds_tok][x_off]);
+                            const uint32_t lds_slot = stage_all_any
+                                ? ((slot_pack_v >> (m_i * 5)) & 0x1Fu)
+                                : static_cast<uint32_t>(m_i);
+                            const uint2 xv = *reinterpret_cast<const uint2*>(&x_lds_base[lds_slot * x_row_u32 + x_off]);
                             ia[m_i] = hix2_v6_sdot4(q0, xv.x, ia[m_i]);
                             ia[m_i] = hix2_v6_sdot4(q1, xv.y, ia[m_i]);
                         };
@@ -301,8 +332,10 @@ __device__ __forceinline__ void moe_verify_non_soa_gemv(
                         asm volatile("" : "+v"(b_t0), "+v"(b_t1));
                         const size_t to0 = static_cast<size_t>(hix2_readfirst_u32(b_t0));
                         const size_t to1 = static_cast<size_t>(hix2_readfirst_u32(b_t1));
-                        o0 = (codes + to0)[lane26];
-                        o1 = (codes + to1)[lane30];
+                        const uint32_t idx0 = (((is20_mask >> kb_s) & 1u) != 0u) ? lane26 : lane30;
+                        const uint32_t idx1 = (((is20_mask >> (kb_s + 1)) & 1u) != 0u) ? lane26 : lane30;
+                        o0 = (codes + to0)[idx0];
+                        o1 = (codes + to1)[idx1];
                     };
 
                     uint32_t pw0 = 0u, pw1 = 0u;
@@ -331,10 +364,12 @@ __device__ __forceinline__ void moe_verify_non_soa_gemv(
                         if (all_fast) {
                             #pragma nounroll
                             for (int kb = pos; kb < seg_end; kb += 2) {
+                                const bool is20_0 = ((is20_mask >> kb) & 1u) != 0u;
+                                const bool is20_1 = ((is20_mask >> (kb + 1)) & 1u) != 0u;
                                 uint32_t wa0, wb0, fr0, wa1, wb1, fr1;
-                                pre.shfl_pair(true, pw0, false, pw1, wa0, wb0, fr0, wa1, wb1, fr1);
+                                pre.shfl_pair(is20_0, pw0, is20_1, pw1, wa0, wb0, fr0, wa1, wb1, fr1);
                                 uint32_t q00, q01, q10, q11;
-                                moe_decode_pair_20_18<false>(pre, lane, wa0, wb0, fr0, wa1, wb1, fr1, q00, q01, q10, q11);
+                                moe_decode_pair_20_18<false>(pre, lane, is20_0, is20_1, wa0, wb0, fr0, wa1, wb1, fr1, q00, q01, q10, q11);
                                 if (kb + 2 < w_cnt) {
                                     load_b2_20_18(kb + 2, pw0, pw1);
                                 }
@@ -395,11 +430,12 @@ __device__ __forceinline__ void moe_verify_non_soa_gemv(
                 #pragma unroll
                 for (int m = 0; m < static_cast<int>(kMoeMaxM); ++m) {
                     if (m < static_cast<int>(m_act)) {
-                        const uint32_t tk = stage_all ? ((tok_pack >> (m * 4)) & 0xFu) : 0u;
-                        const uint32_t xrow = stage_all ? tk : s_moe.gemv.xrows[m];
-                        const uint32_t orow = stage_all
-                            ? (is_grouped ? static_cast<uint32_t>(s_meta.uniq_pairs[u * kMoeMaxM + tk]) : tk)
-                            : s_moe.gemv.orows[m];
+                        const uint32_t tk = stage_all_any ? ((tok_pack >> (m * 4)) & 0xFu) : 0u;
+                        const uint32_t pid_tk = is_grouped
+                            ? static_cast<uint32_t>(s_meta.uniq_pairs[u * kMoeMaxM + tk])
+                            : tk;
+                        const uint32_t xrow = stage_all_ep ? pid_tk : (stage_all ? tk : s_moe.gemv.xrows[m]);
+                        const uint32_t orow = stage_all_any ? pid_tk : s_moe.gemv.orows[m];
                         const float prod = f_acc[m] * (sc_rb * x_sc_ptr[xrow]);
                         const uint64_t dst = static_cast<uint64_t>(orow) * out_stride + out_off + row;
                         reinterpret_cast<G_PTR(uint16_t)>(out_va)[dst] = hix2_f2h_bits(prod);
@@ -629,6 +665,32 @@ __device__ __forceinline__ void moe_verify_hc_combine_norm(
     }
 }
 
+template <bool EnableProfile>
+__device__ __forceinline__ void moe_prof_mark(
+    G_CPTR(Hix2Qwen4VerifyState) st,
+    uint32_t bucket,
+    uint32_t cta,
+    uint32_t tid) {
+    if constexpr (EnableProfile) {
+        if (hix2_uniform_u32<true>(hix2_phase_u32(cta)) == 0u && hix2_phase_u32(tid) == 0u) {
+            const uint64_t prof_va = st->step_pkt_va + 256ull;
+            if (__builtin_expect(prof_va != 0ull, 0)) {
+                const uint64_t now = gpu_wall_clock64();
+                G_PTR(uint64_t) p = reinterpret_cast<G_PTR(uint64_t)>(prof_va);
+                if (bucket < 31u) {
+                    p[bucket] += now - p[31];
+                }
+                p[31] = now;
+            }
+        }
+    } else {
+        (void)st;
+        (void)bucket;
+        (void)cta;
+        (void)tid;
+    }
+}
+
 template <bool IS_M2>
 __device__ __forceinline__ bool moe_run_gemv_phase() {
     #pragma nounroll
@@ -721,7 +783,7 @@ __device__ __forceinline__ bool moe_run_gemv_phase() {
     }
 }
 
-template <bool IS_TP>
+template <bool IS_TP, bool EnableProfile = false>
 __device__ __forceinline__ void moe_verify_layer_body(Hix2Qwen4VerifyMoeLayerArgs args) {
     {
         G_CPTR(Hix2Qwen4VerifyState) st = reinterpret_cast<G_CPTR(Hix2Qwen4VerifyState)>(hix2_uniform_u64<true>(args.state_va));
@@ -780,8 +842,10 @@ __device__ __forceinline__ void moe_verify_layer_body(Hix2Qwen4VerifyMoeLayerArg
                 for (uint32_t k = 0u; k < top_k; ++k) {
                     const uint32_t p = t * top_k + k;
                     if (!is_moe_ep || (((s_meta.router_ids[p] % n_exp) % ep_w) == ep_r)) {
-                        s_meta.ep_pids[cnt++] = static_cast<uint8_t>(p);
+                        s_meta.ep_pids[cnt] = static_cast<uint8_t>(p);
+                        s_meta.pid_to_ep[p] = static_cast<uint8_t>(cnt);
                         s_meta.tok_ep_k[t][tcnt++] = static_cast<uint8_t>(k);
+                        ++cnt;
                     }
                 }
                 s_meta.tok_ep_cnt[t] = static_cast<uint8_t>(tcnt);
@@ -800,6 +864,7 @@ __device__ __forceinline__ void moe_verify_layer_body(Hix2Qwen4VerifyMoeLayerArg
             const uint32_t cta = hix2_uniform_u32<true>(s_meta.cta);
             const uint32_t m_tokens = hix2_uniform_u32<true>(s_meta.m_tokens);
             const uint32_t tid = hix2_phase_u32(static_cast<uint32_t>(threadIdx.x));
+            moe_prof_mark<EnableProfile>(st, 12u, cta, tid);
             const uint32_t wave = hix2_uniform_u32<false>(tid >> 5);
             const uint32_t lane = tid & 31u;
             const uint32_t mega_ctas = hix2_uniform_u32<false>(static_cast<uint32_t>(gridDim.x));
@@ -962,6 +1027,7 @@ __device__ __forceinline__ void moe_verify_layer_body(Hix2Qwen4VerifyMoeLayerArg
             }
             hix2_mega_barrier_sync<true, false>(b_ctr, b_gen, mega_ctas, &s_meta.step_gen);
             if (hix2_mega_sync_aborted(s_meta.step_gen)) return;
+            moe_prof_mark<EnableProfile>(st, 13u, cta, tid);
     }
 
     if (!moe_run_gemv_phase<false>()) return;
@@ -973,6 +1039,7 @@ __device__ __forceinline__ void moe_verify_layer_body(Hix2Qwen4VerifyMoeLayerArg
             const uint32_t cta = hix2_uniform_u32<true>(s_meta.cta);
             const uint32_t m_tokens = hix2_uniform_u32<true>(s_meta.m_tokens);
             const uint32_t tid = hix2_phase_u32(static_cast<uint32_t>(threadIdx.x));
+            moe_prof_mark<EnableProfile>(st, 14u, cta, tid);
             const uint32_t wave = hix2_uniform_u32<false>(tid >> 5);
             const uint32_t lane = tid & 31u;
             const uint32_t mega_ctas = hix2_uniform_u32<false>(static_cast<uint32_t>(gridDim.x));
@@ -1180,6 +1247,7 @@ __device__ __forceinline__ void moe_verify_layer_body(Hix2Qwen4VerifyMoeLayerArg
                 }
                 moe_verify_hc_combine_norm(st, m_tokens, hix2_uniform_u64<false>(s_meta.next_norm_va), cta, tid, mega_ctas);
             }
+            moe_prof_mark<EnableProfile>(st, 15u, cta, tid);
     }
 }
 
@@ -1193,5 +1261,15 @@ void hix2_qwen4_verify_moe_layer_v6(Hix2Qwen4VerifyMoeLayerArgs args) {
 extern "C" __global__ __attribute__((amdgpu_flat_work_group_size(256, 256), amdgpu_waves_per_eu(8, 12)))
 void hix2_qwen4_verify_moe_layer_v6_tp(Hix2Qwen4VerifyMoeLayerArgs args) {
     moe_verify_layer_body<true>(args);
+}
+
+extern "C" __global__ __attribute__((amdgpu_flat_work_group_size(256, 256), amdgpu_waves_per_eu(8, 12)))
+void hix2_qwen4_verify_moe_layer_v6_prof(Hix2Qwen4VerifyMoeLayerArgs args) {
+    moe_verify_layer_body<false, true>(args);
+}
+
+extern "C" __global__ __attribute__((amdgpu_flat_work_group_size(256, 256), amdgpu_waves_per_eu(8, 12)))
+void hix2_qwen4_verify_moe_layer_v6_tp_prof(Hix2Qwen4VerifyMoeLayerArgs args) {
+    moe_verify_layer_body<true, true>(args);
 }
 

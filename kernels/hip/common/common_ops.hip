@@ -530,6 +530,16 @@ __device__ __forceinline__ void hix2_gemv_m8_dot_step(
     if constexpr (NM == 1u) {
         const uint4 xa = x4[p];
         acc[0] = hix2_dot_u4_f16(xa, wv, acc[0]);
+    } else if constexpr (NM > 6u) {
+        // Keep NM=7..8 inside <=80 VGPRs (without v_movrel) while preserving 2-accumulator parity.
+        #pragma unroll
+        for (uint32_t m = 0u; m < NM; ++m) {
+            if (ExactM || m < rem_m) {
+                const uint4 xcur = x4[static_cast<uint64_t>(m) * n_v4 + p];
+                acc[m] = hix2_dot_u4_f16(xcur, wv, acc[m]);
+                __builtin_amdgcn_sched_barrier(0);
+            }
+        }
     } else {
         uint4 xa = x4[p];
         uint4 xb = hix2_load_u4_or_zero(x4, static_cast<uint64_t>(n_v4) + p, ExactM || rem_m > 1u);
@@ -565,62 +575,52 @@ __device__ __forceinline__ void hix2_dense_gemv_f16_m8_v4(
     G_CPTR(uint4) x4 = reinterpret_cast<G_CPTR(uint4)>(x_base_g);
     G_CPTR(uint4) w4 = reinterpret_cast<G_CPTR(uint4)>(w_row_g);
 
-    float acc[NM];
-    if constexpr (NM <= 6u) {
-        // Match hix2_dense_gemv_f16's 2-accumulator (s0+s1, k+=64) reduction order for M<=6 FP16 tie parity.
-        float acc0[NM];
-        float acc1[NM];
-        #pragma unroll
-        for (uint32_t m = 0u; m < NM; ++m) {
-            acc0[m] = 0.0f;
-            acc1[m] = 0.0f;
+    // Match hix2_dense_gemv_f16's 2-accumulator (s0+s1, k+=64) reduction order for all M<=8
+    // so ragged/batched prefills (rem_m=7..8) are bit-identical to solo M<=6 and M=1.
+    float acc0[NM];
+    float acc1[NM];
+    #pragma unroll
+    for (uint32_t m = 0u; m < NM; ++m) {
+        acc0[m] = 0.0f;
+        acc1[m] = 0.0f;
+    }
+    uint32_t k = 0u;
+    for (; k + 64u <= n_v4; k += 64u) {
+        {
+            const uint4 wv0 = hix2_load_uint4_slc(w4 + k + lane, eff_slc);
+            hix2_gemv_m8_dot_step<NM, ExactM>(wv0, x4, k + lane, n_v4, rem_m, acc0);
         }
-        uint32_t k = 0u;
-        for (; k + 64u <= n_v4; k += 64u) {
-            {
-                const uint4 wv0 = hix2_load_uint4_slc(w4 + k + lane, eff_slc);
-                hix2_gemv_m8_dot_step<NM, ExactM>(wv0, x4, k + lane, n_v4, rem_m, acc0);
-            }
-            {
-                const uint4 wv1 = hix2_load_uint4_slc(w4 + k + lane + 32u, eff_slc);
-                hix2_gemv_m8_dot_step<NM, ExactM>(wv1, x4, k + lane + 32u, n_v4, rem_m, acc1);
-            }
-        }
-        for (; k + lane < n_v4; k += 32u) {
-            const uint4 wv = hix2_load_uint4_slc(w4 + k + lane, eff_slc);
-            hix2_gemv_m8_dot_step<NM, ExactM>(wv, x4, k + lane, n_v4, rem_m, acc0);
-        }
-        #pragma unroll
-        for (uint32_t m = 0u; m < NM; ++m) acc[m] = acc0[m] + acc1[m];
-    } else {
-        #pragma unroll
-        for (uint32_t m = 0u; m < NM; ++m) acc[m] = 0.0f;
-
-        for (uint32_t p = lane; p < n_v4; p += 32u) {
-            const uint4 wv = hix2_load_uint4_slc(w4 + p, eff_slc);
-            hix2_gemv_m8_dot_step<NM, ExactM>(wv, x4, p, n_v4, rem_m, acc);
+        {
+            const uint4 wv1 = hix2_load_uint4_slc(w4 + k + lane + 32u, eff_slc);
+            hix2_gemv_m8_dot_step<NM, ExactM>(wv1, x4, k + lane + 32u, n_v4, rem_m, acc1);
         }
     }
+    for (; k + lane < n_v4; k += 32u) {
+        const uint4 wv = hix2_load_uint4_slc(w4 + k + lane, eff_slc);
+        hix2_gemv_m8_dot_step<NM, ExactM>(wv, x4, k + lane, n_v4, rem_m, acc0);
+    }
+    #pragma unroll
+    for (uint32_t m = 0u; m < NM; ++m) acc0[m] += acc1[m];
 
     if constexpr (NM == 1u) {
-        acc[0] = hix2_wave_sum_f32(acc[0]);
+        acc0[0] = hix2_wave_sum_f32(acc0[0]);
     } else if constexpr (NM == 2u) {
-        hix2_wave_sum2_f32(acc[0], acc[1]);
+        hix2_wave_sum2_f32(acc0[0], acc0[1]);
     } else if constexpr (NM == 4u) {
-        hix2_wave_sum4_f32(acc[0], acc[1], acc[2], acc[3]);
+        hix2_wave_sum4_f32(acc0[0], acc0[1], acc0[2], acc0[3]);
     } else if constexpr (NM == 6u) {
-        hix2_wave_sum4_f32(acc[0], acc[1], acc[2], acc[3]);
-        hix2_wave_sum2_f32(acc[4], acc[5]);
+        hix2_wave_sum4_f32(acc0[0], acc0[1], acc0[2], acc0[3]);
+        hix2_wave_sum2_f32(acc0[4], acc0[5]);
     } else {
-        hix2_wave_sum4_f32(acc[0], acc[1], acc[2], acc[3]);
-        hix2_wave_sum4_f32(acc[4], acc[5], acc[6], acc[7]);
+        hix2_wave_sum4_f32(acc0[0], acc0[1], acc0[2], acc0[3]);
+        hix2_wave_sum4_f32(acc0[4], acc0[5], acc0[6], acc0[7]);
     }
 
     if (lane == 0u) {
         #pragma unroll
         for (uint32_t ti = 0u; ti < NM; ++ti) {
             if (ExactM || ti < rem_m) {
-                hix2_store_gemv_out(out16_g, out32_g, m_base + ti, n_rows, row, acc[ti]);
+                hix2_store_gemv_out(out16_g, out32_g, m_base + ti, n_rows, row, acc0[ti]);
             }
         }
     }

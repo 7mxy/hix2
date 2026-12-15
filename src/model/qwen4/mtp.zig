@@ -2766,20 +2766,30 @@ pub const MtpRuntime = struct {
             return false;
         }
 
-        var min_ctas: u32 = 256;
+        var env_ctas: ?u32 = null;
+        if (std.c.getenv("HIX2_MTP_MEGA_CTAS")) |raw| {
+            const s = std.mem.sliceTo(raw, 0);
+            if (std.fmt.parseInt(u32, s, 10)) |v| {
+                if (v >= 1) env_ctas = v;
+            } else |_| {}
+        }
+        const cta_cap: u32 = @min(@as(u32, 144), abi.HIX2_QWEN4_MEGA_MAX_CTAS);
+        var min_ctas: u32 = abi.HIX2_QWEN4_MEGA_MAX_CTAS;
         for (0..w) |r| {
             const rk = engine.rankAt(r);
             const rr = &self.ranks[r];
             if (rk.w.mtp == null or rk.w.mtp.?.lm_head_q4 == null or rr.qsa_kvstream != null) return false;
+            const gpu = engine.device.gpuInfo(rk.dev_idx);
+            const kern = if (w > 1) rk.k.mtp_draft_mega_tp else rk.k.mtp_draft_mega;
             const cu_cnt: u32 = prefill_heuristics.cuCount(engine.device, @intCast(rk.dev_idx));
-            const max_res: u32 = megakernel.checkMegaResidency(
-                engine.device.gpuInfo(rk.dev_idx),
-                @min(cu_cnt, @as(u32, 72)),
-                256,
-                0,
-                if (w > 1) rk.k.mtp_draft_mega_tp else rk.k.mtp_draft_mega,
-            ) catch return false;
-            min_ctas = @min(min_ctas, @min(cu_cnt, @min(max_res, @as(u32, 72))));
+            const raw_res: u32 = megakernel.maxResidentCtasWithSgpr(gpu, 256, 0, kern);
+            if (raw_res == 0) return false;
+            const max_res: u32 = @min(raw_res, abi.HIX2_QWEN4_MEGA_MAX_CTAS);
+            var cap: u32 = @min(cu_cnt * 2, @min(max_res, cta_cap));
+            if (env_ctas) |v| cap = @min(v, max_res);
+            if (cap == 0) return false;
+            _ = megakernel.checkMegaResidency(gpu, cap, 256, 0, kern) catch return false;
+            min_ctas = @min(min_ctas, cap);
         }
         if (min_ctas == 0) return false;
 

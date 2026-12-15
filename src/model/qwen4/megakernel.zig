@@ -91,11 +91,14 @@ pub fn checkMegaResidency(
     return max_res;
 }
 
-fn selectMegaCtas(gpu_info: hal.GpuInfo, kernel: hal.KernelDesc) u32 {
+fn selectMegaCtasImpl(gpu_info: hal.GpuInfo, raw_res: u32, prefer_full_simd: bool) u32 {
     const simd_count = gpu_info.simd_count;
-    const eff_res = maxResidentCtasWithSgpr(gpu_info, 256, 0, kernel);
-    const cap_res = if (eff_res > 0) eff_res else abi.HIX2_QWEN4_MEGA_MAX_CTAS;
-    const hw_ctas = @min(resolveMegaCtas(simd_count), cap_res);
+    const cap_res = if (raw_res > 0) raw_res else abi.HIX2_QWEN4_MEGA_MAX_CTAS;
+    const default_ctas = if (prefer_full_simd and simd_count > 0)
+        @min(simd_count, abi.HIX2_QWEN4_MEGA_MAX_CTAS)
+    else
+        resolveMegaCtas(simd_count);
+    const hw_ctas = @min(default_ctas, cap_res);
     const max_hw_ctas: u32 = @min(
         if (simd_count > 0) @min(simd_count, abi.HIX2_QWEN4_MEGA_MAX_CTAS) else abi.HIX2_QWEN4_MEGA_MAX_CTAS,
         cap_res,
@@ -107,6 +110,23 @@ fn selectMegaCtas(gpu_info: hal.GpuInfo, kernel: hal.KernelDesc) u32 {
         } else |_| {}
     }
     return hw_ctas;
+}
+
+fn selectMegaCtas(gpu_info: hal.GpuInfo, kernel: hal.KernelDesc) u32 {
+    return selectMegaCtasImpl(gpu_info, maxResidentCtasWithSgpr(gpu_info, 256, 0, kernel), false);
+}
+
+fn selectSpecializedSliceCtas(
+    gpu_info: hal.GpuInfo,
+    gdn_k: hal.KernelDesc,
+    qsa_k: hal.KernelDesc,
+    lm_k: hal.KernelDesc,
+) u32 {
+    const cap = @min(
+        maxResidentCtasWithSgpr(gpu_info, 256, 0, gdn_k),
+        @min(maxResidentCtasWithSgpr(gpu_info, 256, 0, qsa_k), maxResidentCtasWithSgpr(gpu_info, 256, 0, lm_k)),
+    );
+    return selectMegaCtasImpl(gpu_info, cap, true);
 }
 
 pub const PleLayerInput = struct {
@@ -352,7 +372,14 @@ pub const VerifyBuildConfig = struct {
     hc_h_local: u32 = 0,
     hc_h_off: u32 = 0,
     attn_slice_k: hal.KernelDesc = std.mem.zeroes(hal.KernelDesc),
+    gdn_slice_k: hal.KernelDesc = std.mem.zeroes(hal.KernelDesc),
+    gdn_slice_prof_k: hal.KernelDesc = std.mem.zeroes(hal.KernelDesc),
+    qsa_slice_k: hal.KernelDesc = std.mem.zeroes(hal.KernelDesc),
+    qsa_slice_prof_k: hal.KernelDesc = std.mem.zeroes(hal.KernelDesc),
+    lm_slice_k: hal.KernelDesc = std.mem.zeroes(hal.KernelDesc),
+    lm_slice_prof_k: hal.KernelDesc = std.mem.zeroes(hal.KernelDesc),
     moe_layer_k: hal.KernelDesc = std.mem.zeroes(hal.KernelDesc),
+    moe_layer_prof_k: hal.KernelDesc = std.mem.zeroes(hal.KernelDesc),
     split_moe_eligible: bool = true,
 };
 
@@ -1076,6 +1103,7 @@ pub const Qwen4VerifyMegaWorker = struct {
     worker_sig: hal.Signal,
     verify_k: hal.KernelDesc,
     mega_ctas: u32,
+    moe_ctas: u32 = 0,
     split_graph: ?hal.AqlGraph = null,
     pkt_buf: hal.GpuBuf,
     mega_arena: arena_mod.VramArena,
@@ -1084,6 +1112,7 @@ pub const Qwen4VerifyMegaWorker = struct {
     state_slice: arena_mod.VramSlice,
     worker_active: bool = false,
     profile_enabled: bool = false,
+    specialized: bool = false,
     next_seq: u64 = 1,
     steps_executed: u64 = 0,
     session_steps_executed: u64 = 0,
@@ -1097,8 +1126,41 @@ pub const Qwen4VerifyMegaWorker = struct {
         cfg: VerifyBuildConfig,
     ) !Qwen4VerifyMegaWorker {
         const gpu_info = device.gpuInfo(cfg.dev_idx);
-        const mega_ctas = selectMegaCtas(gpu_info, verify_k);
-        _ = try checkMegaResidency(gpu_info, mega_ctas, 256, 0, verify_k);
+        const profile_enabled = (std.c.getenv("HIX2_MTP_PROF") != null);
+        const attn_slice_k = cfg.attn_slice_k;
+        const gdn_slice_k = if (profile_enabled and cfg.gdn_slice_prof_k.symbol_ptr != 0) cfg.gdn_slice_prof_k else cfg.gdn_slice_k;
+        const qsa_slice_k = if (profile_enabled and cfg.qsa_slice_prof_k.symbol_ptr != 0) cfg.qsa_slice_prof_k else cfg.qsa_slice_k;
+        const lm_slice_k = if (profile_enabled and cfg.lm_slice_prof_k.symbol_ptr != 0) cfg.lm_slice_prof_k else cfg.lm_slice_k;
+        const moe_layer_k = if (profile_enabled and cfg.moe_layer_prof_k.symbol_ptr != 0) cfg.moe_layer_prof_k else cfg.moe_layer_k;
+        const is_v6_flag = resolveIsV6(cfg.mc, cfg.is_v6, cfg.moe_ep and cfg.tp_world > 1) != 0;
+        const has_specialized_slices = gdn_slice_k.symbol_ptr != 0 and qsa_slice_k.symbol_ptr != 0 and lm_slice_k.symbol_ptr != 0;
+        const specialized_layout_ok = cfg.layers.len > 0 and cfg.layers[0].attn == .gdn and blk: {
+            for (cfg.layers) |lin| {
+                if (lin.attn == .qsa and lin.ple != null) break :blk false;
+            }
+            break :blk true;
+        };
+        const use_specialized = has_specialized_slices and specialized_layout_ok;
+        const split_verify = is_v6_flag and cfg.split_moe_eligible and
+            (use_specialized or attn_slice_k.symbol_ptr != 0) and moe_layer_k.symbol_ptr != 0 and
+            std.c.getenv("HIX2_QWEN4_VERIFY_NO_SPLIT_MOE") == null and
+            std.c.getenv("HIX2_QWEN4_NO_GRAPHS") == null;
+        const specialized = split_verify and use_specialized;
+        const mega_ctas = if (specialized)
+            selectSpecializedSliceCtas(gpu_info, gdn_slice_k, qsa_slice_k, lm_slice_k)
+        else if (split_verify)
+            selectMegaCtas(gpu_info, attn_slice_k)
+        else
+            selectMegaCtas(gpu_info, verify_k);
+        if (specialized) {
+            _ = try checkMegaResidency(gpu_info, mega_ctas, 256, 0, gdn_slice_k);
+            _ = try checkMegaResidency(gpu_info, mega_ctas, 256, 0, qsa_slice_k);
+            _ = try checkMegaResidency(gpu_info, mega_ctas, 256, 0, lm_slice_k);
+        } else if (split_verify) {
+            _ = try checkMegaResidency(gpu_info, mega_ctas, 256, 0, attn_slice_k);
+        } else {
+            _ = try checkMegaResidency(gpu_info, mega_ctas, 256, 0, verify_k);
+        }
         const num_layers: usize = cfg.layers.len;
         const n_slot_states: usize = @as(usize, cfg.max_active_seqs) * num_layers;
         for (cfg.bank_slot_layer_states) |b_states| {
@@ -1110,7 +1172,6 @@ pub const Qwen4VerifyMegaWorker = struct {
         const pkt_ptr = pkt_buf.host_ptr orelse return error.InvalidGpu;
         std.debug.assert((@intFromPtr(pkt_ptr) & 63) == 0);
         @memset(pkt_ptr[0..512], 0);
-        const profile_enabled = (std.c.getenv("HIX2_MTP_PROF") != null);
 
         const worker_sig = try device.allocSignal(cfg.dev_idx);
         errdefer device.freeSignal(cfg.dev_idx, worker_sig);
@@ -1197,15 +1258,14 @@ pub const Qwen4VerifyMegaWorker = struct {
         const state_slice = try mega_arena.allocUpload(device, std.mem.asBytes(&state_struct), 256);
 
         var split_graph: ?hal.AqlGraph = null;
-        if (state_struct.is_v6 != 0 and cfg.split_moe_eligible and !profile_enabled and
-            cfg.attn_slice_k.symbol_ptr != 0 and cfg.moe_layer_k.symbol_ptr != 0 and
-            std.c.getenv("HIX2_QWEN4_VERIFY_NO_SPLIT_MOE") == null and
-            std.c.getenv("HIX2_QWEN4_NO_GRAPHS") == null)
-        {
-            const raw_moe_ctas = maxResidentCtasWithSgpr(device.gpuInfo(cfg.dev_idx), 256, 0, cfg.moe_layer_k);
-            const moe_ctas = if (raw_moe_ctas > 0) raw_moe_ctas else mega_ctas;
-            _ = try checkMegaResidency(device.gpuInfo(cfg.dev_idx), moe_ctas, 256, 0, cfg.moe_layer_k);
-            _ = try checkMegaResidency(device.gpuInfo(cfg.dev_idx), mega_ctas, 256, 0, cfg.attn_slice_k);
+        var moe_ctas: u32 = 0;
+        if (split_verify) {
+            const raw_moe_ctas = maxResidentCtasWithSgpr(gpu_info, 256, 0, moe_layer_k);
+            moe_ctas = if (raw_moe_ctas > 0) raw_moe_ctas else mega_ctas;
+            _ = try checkMegaResidency(gpu_info, moe_ctas, 256, 0, moe_layer_k);
+            if (!specialized) {
+                _ = try checkMegaResidency(gpu_info, mega_ctas, 256, 0, attn_slice_k);
+            }
 
             const ka_cap: usize = (cfg.layers.len * 2 + 4) * 512;
             var g = try hal.AqlGraph.init(allocator, device, cfg.dev_idx, ka_cap);
@@ -1226,7 +1286,10 @@ pub const Qwen4VerifyMegaWorker = struct {
                 };
                 try device.submitKernelEx(
                     q,
-                    cfg.attn_slice_k,
+                    if (specialized)
+                        (if (lin.attn == .qsa) qsa_slice_k else gdn_slice_k)
+                    else
+                        attn_slice_k,
                     .{ mega_ctas, 1, 1 },
                     .{ 256, 1, 1 },
                     0,
@@ -1249,7 +1312,7 @@ pub const Qwen4VerifyMegaWorker = struct {
                 };
                 try device.submitKernelEx(
                     q,
-                    cfg.moe_layer_k,
+                    moe_layer_k,
                     .{ moe_ctas, 1, 1 },
                     .{ 256, 1, 1 },
                     0,
@@ -1265,7 +1328,7 @@ pub const Qwen4VerifyMegaWorker = struct {
             };
             try device.submitKernelEx(
                 q,
-                cfg.attn_slice_k,
+                if (specialized) lm_slice_k else attn_slice_k,
                 .{ mega_ctas, 1, 1 },
                 .{ 256, 1, 1 },
                 0,
@@ -1286,6 +1349,7 @@ pub const Qwen4VerifyMegaWorker = struct {
             .worker_sig = worker_sig,
             .verify_k = verify_k,
             .mega_ctas = mega_ctas,
+            .moe_ctas = moe_ctas,
             .split_graph = split_graph,
             .pkt_buf = pkt_buf,
             .mega_arena = mega_arena,
@@ -1293,6 +1357,7 @@ pub const Qwen4VerifyMegaWorker = struct {
             .barrier_gen_slice = barrier_gen_slice,
             .state_slice = state_slice,
             .profile_enabled = profile_enabled,
+            .specialized = specialized,
         };
     }
 
@@ -1526,8 +1591,8 @@ pub const Qwen4VerifyMegaWorker = struct {
                 var sum_ticks: u64 = 0;
                 for (0..names.len) |i| sum_ticks += base[i];
                 std.debug.print(
-                    "[VERIFY-MEGA-PROFILE] ctas={d} steps={d} total_ticks_per_step={d:.0} (~{d:.3} ms @100MHz):\n",
-                    .{ self.mega_ctas, self.steps_executed, @as(f64, @floatFromInt(sum_ticks)) / steps_f, @as(f64, @floatFromInt(sum_ticks)) / (steps_f * 100_000.0) },
+                    "[VERIFY-MEGA-PROFILE] split_verify={} ctas={d} moe_ctas={d} steps={d} total_ticks_per_step={d:.0} (~{d:.3} ms @100MHz):\n",
+                    .{ self.split_graph != null, self.mega_ctas, self.moe_ctas, self.steps_executed, @as(f64, @floatFromInt(sum_ticks)) / steps_f, @as(f64, @floatFromInt(sum_ticks)) / (steps_f * 100_000.0) },
                 );
                 for (names, 0..) |nm, i| {
                     const ms = @as(f64, @floatFromInt(base[i])) / (steps_f * 100_000.0);

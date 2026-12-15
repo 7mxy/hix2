@@ -2747,7 +2747,7 @@ pub fn runLlvmObjdump(
 
     const res = try std.process.run(allocator, io, .{
         .argv = &.{ objdump, mcpu_arg, "-d", hsaco_path },
-        .stdout_limit = .limited(64 * 1024 * 1024),
+        .stdout_limit = .limited(256 * 1024 * 1024),
         .stderr_limit = .limited(4 * 1024 * 1024),
     });
     defer allocator.free(res.stderr);

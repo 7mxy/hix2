@@ -522,7 +522,28 @@ pub fn runQsaLayerWorkingSet(
             .max_sel_blocks = max_sel,
             .idx_scale = idx_scale_qsa,
         };
-        try self.device.submitKernelEx(self.q, self.k.qsa_idx_topk, .{ len_i, 1, 1 }, .{ 256, 1, 1 }, 0, std.mem.asBytes(&tka), null, types.q_sys);
+        if (len_i > 4 and i_d == 128 and i_h <= 8) {
+            const n_vis_max: u32 = @min(seq_len_total_i / i_comp, (it.pos_start + len_i) / i_comp);
+            if (n_vis_max > max_sel) {
+                const idx_rdna2 = self.device.gfxTarget(@intCast(rk0.dev_idx)) < 110000;
+                const idx_bm: u32 = if (idx_rdna2) 64 else 32;
+                const idx_bn: u32 = if (idx_rdna2) 128 else 64;
+                const idx_nt: u32 = if (idx_rdna2) 256 else 128;
+                try self.device.submitKernelEx(
+                    self.q,
+                    self.k.qsa_idx_score_gemm,
+                    .{ (n_vis_max + idx_bn - 1) / idx_bn, (len_i + idx_bm - 1) / idx_bm, 1 },
+                    .{ idx_nt, 1, 1 },
+                    0,
+                    std.mem.asBytes(&tka),
+                    null,
+                    types.q_sys,
+                );
+            }
+            try self.device.submitKernelEx(self.q, self.k.qsa_idx_topk_select, .{ len_i, 1, 1 }, .{ 256, 1, 1 }, 0, std.mem.asBytes(&tka), null, types.q_sys);
+        } else {
+            try self.device.submitKernelEx(self.q, self.k.qsa_idx_topk, .{ len_i, 1, 1 }, .{ 256, 1, 1 }, 0, std.mem.asBytes(&tka), null, types.q_sys);
+        }
 
         if (len_i == 1) {
             try runSingleTokenGpuMissPlan(
@@ -625,27 +646,50 @@ pub fn runQsaLayerWorkingSet(
 
             const wave_tok_off = toff + t_start;
             const span_w: u32 = @min(it.pos_start + t_end, eff_budget);
-            const allow_split = (wave_m <= 4 and span_w >= 128 and wave_m <= self.max_split_toks);
-            _ = try forward.submitQsaAttn(
-                self,
-                rk0,
-                kv_pool_va,
-                ws_bt_va,
-                ws.sel_blocks_pin.va + wave_tok_off * @as(u64, max_sel) * 4,
-                ws.sel_counts_pin.va + wave_tok_off * 4,
-                wave_tok_off,
-                wave_m,
-                it.pos_start + t_start,
-                seq_len_total_i,
-                1,
-                max_sel,
-                span_w,
-                allow_split,
-                0,
-                types.q_sys,
-                null,
-                bi,
-            );
+            if (wave_m > 8 and h_kv > 0 and (h_q % h_kv) == 0 and (h_q / h_kv) <= 8 and D == 256) {
+                const prefill_threads: u32 = if (self.device.gfxTarget(@intCast(rk0.dev_idx)) >= 110000) 128 else 256;
+                try forward.submitQsaAttnPrefillRes(
+                    self,
+                    rk0,
+                    kv_pool_va,
+                    0,
+                    ws_bt_va,
+                    ws.sel_blocks_pin.va + wave_tok_off * @as(u64, max_sel) * 4,
+                    ws.sel_counts_pin.va + wave_tok_off * 4,
+                    wave_tok_off,
+                    wave_m,
+                    it.pos_start + t_start,
+                    seq_len_total_i,
+                    1,
+                    max_sel,
+                    1,
+                    0,
+                    prefill_threads,
+                    types.q_sys,
+                );
+            } else {
+                const allow_split = (wave_m <= 4 and span_w >= 128 and wave_m <= self.max_split_toks);
+                _ = try forward.submitQsaAttn(
+                    self,
+                    rk0,
+                    kv_pool_va,
+                    ws_bt_va,
+                    ws.sel_blocks_pin.va + wave_tok_off * @as(u64, max_sel) * 4,
+                    ws.sel_counts_pin.va + wave_tok_off * 4,
+                    wave_tok_off,
+                    wave_m,
+                    it.pos_start + t_start,
+                    seq_len_total_i,
+                    1,
+                    max_sel,
+                    span_w,
+                    allow_split,
+                    0,
+                    types.q_sys,
+                    null,
+                    bi,
+                );
+            }
             try self.syncComputeQueue();
             for (ws.host_pinned_slots[0..wave_n_blks]) |s| ws.pool.unpinSlot(s);
             t_start = t_end;

@@ -9,6 +9,7 @@ const arena_mod = @import("../../mem/arena.zig");
 const KvPagerMod = @import("../../mem/kv_pager.zig");
 const hi2_v6 = @import("../../loader/hi2_v6.zig");
 const hi2_blob = @import("../../loader/hi2_blob.zig");
+const hix2pack = @import("../../loader/hix2pack.zig");
 const qwen4_test = @import("test_ops.zig");
 const prefill_heuristics = @import("../prefill_heuristics.zig");
 const p2p_tp = @import("../../sched/p2p_tp.zig");
@@ -431,6 +432,239 @@ fn buildSynthHi2V6BlobEx(
         .weight_scale_bytes = weight_scale_bytes,
         .is_soa = is_soa,
     };
+}
+
+const Moe39BlobKey = struct {
+    layer: u32,
+    is_w13: bool,
+};
+
+const Moe39BlobCfg = struct {
+    num_slices: u32,
+    r_slice: u32,
+    k_cols: u32,
+    blk_k: u32,
+    rot_out: u16,
+    seed: u32,
+    majority_cid: u8,
+    minority_cid: u8,
+};
+
+fn moe39BlobKey(name: []const u8) ?Moe39BlobKey {
+    if (name.len < 4 or name[0] != 'L' or name[1] < '0' or name[1] > '9' or name[2] != '.') return null;
+    const layer: u32 = @intCast(name[1] - '0');
+    if (layer >= 4) return null;
+    if (std.mem.eql(u8, name[3..], "moe.w13.hi2v6blob")) return .{ .layer = layer, .is_w13 = true };
+    if (std.mem.eql(u8, name[3..], "moe.w2.hi2v6blob")) return .{ .layer = layer, .is_w13 = false };
+    return null;
+}
+
+fn moe39BlobCfg(key: Moe39BlobKey, n_exp: u32, inter: u32, H: u32) Moe39BlobCfg {
+    const seed: u32 = 0x3900_0000 + (key.layer << 8) + (if (key.is_w13) @as(u32, 0) else @as(u32, 0x80));
+    if (key.is_w13) {
+        return .{
+            .num_slices = n_exp,
+            .r_slice = 2 * inter,
+            .k_cols = H,
+            .blk_k = 128,
+            .rot_out = 1,
+            .seed = seed,
+            .majority_cid = 20,
+            .minority_cid = 18,
+        };
+    }
+    return .{
+        .num_slices = n_exp,
+        .r_slice = H,
+        .k_cols = inter,
+        .blk_k = 128,
+        .rot_out = 128,
+        .seed = seed,
+        .majority_cid = 18,
+        .minority_cid = 20,
+    };
+}
+
+// Real Flash-Next 3.9bpw chunks are uniform within each 32-tile wave: mostly cid 20 for
+// gate_up and cid 18 for down. Use a deterministic ~6/7-majority per-wave pattern so the
+// non-SoA blobs exercise both uniform waves and mixed {18,20} waves while staying decodable
+// by the non-SoA-only verify_moe kernel.
+fn synthChunkCid(rt: u32, kt: u32, seed: u32, majority_cid: u8, minority_cid: u8) u8 {
+    const chunk: u32 = kt >> 5;
+    const h = (rt *% 2654435761) ^ (chunk *% 40503) ^ seed;
+    return if ((h % 7) == 6) minority_cid else majority_cid;
+}
+
+fn synthChunkBlobLayoutBytes(
+    allocator: std.mem.Allocator,
+    num_slices: u32,
+    r_slice: u32,
+    k_cols: u32,
+    blk_k: u32,
+    seed: u32,
+    majority_cid: u8,
+    minority_cid: u8,
+) !u64 {
+    const n_rt: usize = r_slice / hi2_v6.TILE_H_V6;
+    const n_kt: usize = k_cols / hi2_v6.TILE_W_V6;
+    const n_tiles: usize = @as(usize, num_slices) * n_rt * n_kt;
+    const tile_cid = try allocator.alloc(u8, n_tiles);
+    defer allocator.free(tile_cid);
+    var total_words: usize = 0;
+    for (0..n_tiles) |ti| {
+        const rt: u32 = @intCast(ti / n_kt);
+        const kt: u32 = @intCast(ti % n_kt);
+        const cid = synthChunkCid(rt, kt, seed, majority_cid, minority_cid);
+        const spec = try hi2_v6.codeSpec(cid);
+        tile_cid[ti] = cid;
+        total_words += @as(usize, spec.n_words);
+    }
+    const layout = try hi2_v6.computeV6BlobLayout(num_slices, r_slice, k_cols, tile_cid, total_words, false, blk_k);
+    return @intCast(layout.total_bytes);
+}
+
+fn buildSynthHi2V6ChunkBlob(
+    allocator: std.mem.Allocator,
+    num_slices: u32,
+    r_slice: u32,
+    k_cols: u32,
+    blk_k: u32,
+    rot_out: u16,
+    seed: u32,
+    majority_cid: u8,
+    minority_cid: u8,
+) !SynthHi2V6Matrix {
+    var rng = seed;
+    const n_rt: usize = r_slice / hi2_v6.TILE_H_V6;
+    const n_kt: usize = k_cols / hi2_v6.TILE_W_V6;
+    const n_tiles: usize = @as(usize, num_slices) * n_rt * n_kt;
+    const tile_cid = try allocator.alloc(u8, n_tiles);
+    defer allocator.free(tile_cid);
+    const tile_off = try allocator.alloc(u32, n_tiles + 1);
+    defer allocator.free(tile_off);
+    var cur_w: u32 = 0;
+    for (0..n_tiles) |ti| {
+        const rt: u32 = @intCast(ti / n_kt);
+        const kt: u32 = @intCast(ti % n_kt);
+        const cid = synthChunkCid(rt, kt, seed, majority_cid, minority_cid);
+        const spec = try hi2_v6.codeSpec(cid);
+        tile_cid[ti] = cid;
+        tile_off[ti] = cur_w;
+        cur_w += spec.n_words;
+    }
+    tile_off[n_tiles] = cur_w;
+
+    const codes = try allocator.alloc(u32, cur_w);
+    defer allocator.free(codes);
+    for (codes) |*w| {
+        w.* = xs32(&rng) & 0x7F7F_7F7F;
+    }
+
+    const total_rows: usize = @as(usize, num_slices) * r_slice;
+    const row_scale = try allocator.alloc(f32, total_rows);
+    defer allocator.free(row_scale);
+    for (row_scale, 0..) |*rs, ri| {
+        const mag: f32 = @floatCast(0.0004 + 0.0001 * @as(f64, @floatFromInt(ri % 9)));
+        rs.* = if ((ri & 1) == 0) mag else -mag;
+    }
+
+    const n_blk = k_cols / blk_k;
+    const blk_scale = try allocator.alloc(u16, total_rows * n_blk);
+    defer allocator.free(blk_scale);
+    for (blk_scale) |*v| {
+        const fv: f16 = @floatCast(0.35 + 0.15 * @as(f64, @floatFromInt(xs32(&rng) % 9)));
+        v.* = @bitCast(fv);
+    }
+
+    const blob = try hi2_v6.buildHi2V6Blob(allocator, .{
+        .num_slices = num_slices,
+        .r_slice = r_slice,
+        .k_pad = k_cols,
+        .codes = codes,
+        .tile_off = tile_off,
+        .tile_code_id = tile_cid,
+        .row_scale = row_scale,
+        .cb3_a = null,
+        .cb3_b = null,
+        .rot_in = 128,
+        .rot_out = rot_out,
+        .outer_svh = true,
+        .col_seed = hi2_v6.SEED_COL,
+        .row_seed = hi2_v6.SEED_ROW_V6,
+        .col_off = 0,
+        .row_off = 0,
+        .blk_scale = blk_scale,
+        .blk_k = blk_k,
+    });
+    const hdr = try hi2_v6.parseBlobHeader(blob);
+    const is_soa = (hdr.flags & hi2_v6.BLOB_FLAG_SOA) != 0;
+    const meta_bytes: usize = if (is_soa) 0 else (n_tiles + 1) * @sizeOf(u32) + n_tiles * @sizeOf(u8);
+    const weight_scale_bytes = codes.len * @sizeOf(u32) + row_scale.len * @sizeOf(f32) + blk_scale.len * @sizeOf(u16) + meta_bytes;
+    return .{
+        .blob = blob,
+        .weight_scale_bytes = weight_scale_bytes,
+        .is_soa = is_soa,
+    };
+}
+
+fn writeMoe39bpwPack(
+    allocator: std.mem.Allocator,
+    src_pack_path: []const u8,
+    dst_pack_path: []const u8,
+    n_exp: u32,
+    inter: u32,
+    H: u32,
+) !void {
+    var src = try hix2pack.Hix2PackStream.open(allocator, src_pack_path, false, false);
+    defer src.deinit();
+
+    var blob_sizes: [8]u64 = @splat(0);
+    for (0..4) |li| {
+        const l: u32 = @intCast(li);
+        const c13 = moe39BlobCfg(.{ .layer = l, .is_w13 = true }, n_exp, inter, H);
+        blob_sizes[li * 2] = try synthChunkBlobLayoutBytes(allocator, c13.num_slices, c13.r_slice, c13.k_cols, c13.blk_k, c13.seed, c13.majority_cid, c13.minority_cid);
+        const c2 = moe39BlobCfg(.{ .layer = l, .is_w13 = false }, n_exp, inter, H);
+        blob_sizes[li * 2 + 1] = try synthChunkBlobLayoutBytes(allocator, c2.num_slices, c2.r_slice, c2.k_cols, c2.blk_k, c2.seed, c2.majority_cid, c2.minority_cid);
+    }
+
+    const plan = try allocator.alloc(hix2pack.PackPlanItem, src.entries.len);
+    defer allocator.free(plan);
+    var rep_shapes: [8][1]usize = undefined;
+    for (src.entries, 0..) |*e, ei| {
+        if (moe39BlobKey(e.name)) |key| {
+            const bi: usize = @as(usize, key.layer) * 2 + (if (key.is_w13) @as(usize, 0) else @as(usize, 1));
+            const nb: usize = @intCast(blob_sizes[bi]);
+            rep_shapes[bi][0] = nb;
+            plan[ei] = .{ .name = e.name, .dtype = e.dtype, .shape = rep_shapes[bi][0..1], .byte_len = @intCast(nb) };
+        } else {
+            plan[ei] = .{ .name = e.name, .dtype = e.dtype, .shape = e.shapeSlice(), .byte_len = e.byte_len };
+        }
+    }
+
+    const dst_z = try allocator.allocSentinel(u8, dst_pack_path.len, 0);
+    defer allocator.free(dst_z);
+    @memcpy(dst_z, dst_pack_path);
+    var sw = try hix2pack.PackStreamWriter.beginExclusive(allocator, dst_pack_path, src.header.meta, plan);
+    var finished = false;
+    errdefer if (!finished) {
+        _ = linux.unlink(dst_z.ptr);
+    };
+    defer sw.deinit();
+
+    for (src.entries) |*e| {
+        if (moe39BlobKey(e.name)) |key| {
+            const cfg = moe39BlobCfg(key, n_exp, inter, H);
+            var mat = try buildSynthHi2V6ChunkBlob(allocator, cfg.num_slices, cfg.r_slice, cfg.k_cols, cfg.blk_k, cfg.rot_out, cfg.seed, cfg.majority_cid, cfg.minority_cid);
+            defer mat.deinit(allocator);
+            try sw.writeNextEntry(e.name, mat.blob);
+        } else {
+            const raw = try src.readEntryAlloc(allocator, e.name);
+            defer allocator.free(raw);
+            try sw.writeNextEntry(e.name, raw);
+        }
+    }
+    _ = try sw.finish();
+    finished = true;
 }
 
 fn buildSynthHi2V6Matrix(
@@ -3159,6 +3393,210 @@ fn collectVerifyBenchTokens(
     return try toks.toOwnedSlice(allocator);
 }
 
+fn prepareVerifyMegaBenchState(
+    allocator: std.mem.Allocator,
+    device: hal.DeviceHAL,
+    eng_vm: *Qwen4Engine,
+    vm_prompt: []const u32,
+    bench_toks: []const u32,
+    m_ver: u32,
+    ple_buf_idx: u32,
+    w: usize,
+) !void {
+    const sl0 = &eng_vm.slots[0];
+    sl0.history.clearRetainingCapacity();
+    try eng_vm.zeroSlotState(sl0);
+    try sl0.history.appendSlice(allocator, vm_prompt);
+    _ = try eng_vm.forwardChunk(sl0, vm_prompt, 0, true, .{ .max_tokens = 16, .temperature = 0.0 });
+    try sl0.history.appendSlice(allocator, bench_toks);
+
+    const mc = &eng_vm.w.mc;
+    if (eng_vm.w.num_ple_layers > 0) {
+        const ple_dim: usize = mc.ple_embed_dim;
+        const ple_e_stride: usize = types.pleEStrideBytes(m_ver, ple_dim);
+        const ng_eos: u32 = mc.eos_token_id orelse mc.eosTokenSlice()[0];
+        if (eng_vm.ple_worker.use_async) {
+            eng_vm.batch_ple_slices[0] = .{
+                .history_ptr = sl0.history.items.ptr,
+                .history_len = sl0.history.items.len,
+                .pos_start = @intCast(vm_prompt.len),
+                .tok_off = 0,
+                .len = m_ver,
+            };
+            try eng_vm.ple_worker.startJob(@intCast(ple_buf_idx), m_ver, ple_e_stride, ng_eos, eng_vm.batch_ple_slices[0..1]);
+            try eng_vm.ple_worker.waitDone();
+        } else {
+            const rid_stride: usize = @as(usize, mc.ngram_size) * @as(usize, mc.heads_per_ngram);
+            for (eng_vm.w.layers) |*lw| {
+                const pw = if (lw.ple) |*p| p else continue;
+                const n_ng_heads: usize = pw.ngram_offsets.len;
+                const rids_slice = eng_vm.host_ngram_rids[lw.ple_idx * rid_stride ..][0 .. m_ver * n_ng_heads];
+                const e_slice = eng_vm.host_ngram_f16[lw.ple_idx * (ple_e_stride / 2) ..][0 .. m_ver * ple_dim];
+                try ngram.computeNgramRowIdsFromHistory(
+                    sl0.history.items,
+                    @intCast(vm_prompt.len),
+                    m_ver,
+                    ng_eos,
+                    mc.ngram_size,
+                    mc.heads_per_ngram,
+                    pw.layer_multipliers,
+                    pw.ngram_vocab_sizes,
+                    pw.ngram_offsets,
+                    rids_slice,
+                );
+                switch (pw.ngram_backing) {
+                    .ram => |rb| try ngram.gatherInt8ShardsToF16(rids_slice, rb.views, pw.ngram_spec, e_slice),
+                    .disk => {},
+                }
+            }
+            const up_bytes = (eng_vm.w.num_ple_layers - 1) * ple_e_stride + m_ver * ple_dim * 2;
+            for (0..w) |r| {
+                const rk = eng_vm.rankAt(r);
+                try rk.scratch_arena.copyIn(device, rk.scratch.ple_e, std.mem.sliceAsBytes(eng_vm.host_ngram_f16)[0..up_bytes]);
+            }
+        }
+    }
+}
+
+fn benchVerifyMoe4L(
+    allocator: std.mem.Allocator,
+    device: hal.DeviceHAL,
+    eng_vm: *Qwen4Engine,
+    m_ver: u32,
+    w: usize,
+    sys_freq: u64,
+    n_warm: u32,
+    n_iters: u32,
+    label: []const u8,
+    out: *std.Io.Writer,
+) !void {
+    const mc = &eng_vm.w.mc;
+    const n_layers_vm: u32 = mc.num_hidden_layers;
+    const vm0 = eng_vm.verifyMegaWorkerAt(0);
+    const verify_state_vas = blk_st: {
+        var arr: [abi.HIX2_TP_MAX_WORLD]u64 = @splat(0);
+        for (0..w) |r| {
+            const vmw = eng_vm.verifyMegaWorkerAt(r);
+            arr[r] = vmw.state_slice.va;
+            const rk = eng_vm.rankAt(r);
+            const sh_x_bytes: usize = @as(usize, m_ver) * mc.hidden_size;
+            const copy_words: u32 = @intCast(sh_x_bytes / 4);
+            for (0..@as(usize, mc.num_experts_per_tok)) |kp| {
+                const copy_a = abi.Hix2CopyBytesU32Args{
+                    .src_va = rk.scratch.sh_x_i8.va,
+                    .dst_va = rk.scratch.x_i8.va + @as(u64, kp) * @as(u64, sh_x_bytes),
+                    .count_u32 = copy_words,
+                    .pad = 0,
+                };
+                try device.submitKernelEx(rk.q, rk.k.copy_bytes_u32, .{ 1, 1, 1 }, .{ 256, 1, 1 }, 0, std.mem.asBytes(&copy_a), null, batchDispatchOpts(false));
+                const copy_sc = abi.Hix2CopyBytesU32Args{
+                    .src_va = rk.scratch.sh_x_sc.va,
+                    .dst_va = rk.scratch.x_sc.va + @as(u64, kp * m_ver) * 4,
+                    .count_u32 = m_ver,
+                    .pad = 0,
+                };
+                try device.submitKernelEx(rk.q, rk.k.copy_bytes_u32, .{ 1, 1, 1 }, .{ 64, 1, 1 }, 0, std.mem.asBytes(&copy_sc), null, batchDispatchOpts(kp + 1 == @as(usize, mc.num_experts_per_tok)));
+            }
+            try device.submitBarrier(rk.q, &.{}, rk.sig);
+        }
+        for (0..w) |r| {
+            const rk = eng_vm.rankAt(r);
+            try device.waitSignal(rk.q, rk.sig, 10_000_000_000);
+        }
+        break :blk_st arr;
+    };
+
+    var start_sig = try device.allocSignal(0);
+    defer device.freeSignal(0, start_sig);
+
+    var moe_sum_us: f64 = 0.0;
+    var moe_best_us: f64 = std.math.inf(f64);
+    var moe_sum_wall_ns: i128 = 0;
+
+    for (0..(n_warm + n_iters)) |it| {
+        const tw0 = nowNs();
+        for (0..w) |r| {
+            const rk = eng_vm.rankAt(r);
+            const grid_ctas = megakernel.maxResidentCtasWithSgpr(device.gpuInfo(rk.dev_idx), 256, 0, rk.k.verify_moe_layer_v6_tp);
+            for (0..n_layers_vm) |li| {
+                const is_first = (li == 0);
+                const is_last = (li + 1 == n_layers_vm);
+                const m_args = abi.Hix2Qwen4VerifyMoeLayerArgs{
+                    .state_va = verify_state_vas[r],
+                    .next_norm_va = if (is_last) rk.w.final_hc_norm.va else if (rk.w.layers[li + 1].ple != null) 0 else rk.w.layers[li + 1].attn_hc.norm.va,
+                    .layer_idx = @intCast(li),
+                    .m_tokens = m_ver,
+                    .flags = 0,
+                    .pad = 0,
+                };
+                const s_ptr: ?*hal.Signal = if (r == 0 and is_first)
+                    &start_sig
+                else if (is_last)
+                    &eng_vm.verifyMegaWorkerAt(r).worker_sig
+                else
+                    null;
+                try device.submitKernelEx(
+                    rk.q,
+                    rk.k.verify_moe_layer_v6_tp,
+                    .{ grid_ctas, 1, 1 },
+                    .{ 256, 1, 1 },
+                    0,
+                    std.mem.asBytes(&m_args),
+                    s_ptr,
+                    batchDispatchOpts(true),
+                );
+            }
+        }
+        for (0..w) |r| {
+            const vmw = eng_vm.verifyMegaWorkerAt(r);
+            try device.waitSignal(eng_vm.rankAt(r).q, &vmw.worker_sig, 10_000_000_000);
+        }
+        const tw1 = nowNs();
+        if (it >= n_warm) {
+            const ts0 = device.readSignalTs(&start_sig);
+            const ts1 = device.readSignalTs(&vm0.worker_sig);
+            if (ts0.start_ts != 0 and ts1.end_ts > ts0.start_ts) {
+                const gpu_us = ticksToUs(ts1.end_ts - ts0.start_ts, sys_freq);
+                moe_sum_us += gpu_us;
+                moe_best_us = @min(moe_best_us, gpu_us);
+            }
+            moe_sum_wall_ns += (tw1 - tw0);
+        }
+    }
+
+    // Cross-rank P2P parity & finite sanity check on `sub_out_va` (`m_ver * H` FP16)
+    const sub_bytes: usize = @as(usize, m_ver) * mc.hidden_size * 2;
+    const r0_host = try allocator.alloc(u16, @as(usize, m_ver) * mc.hidden_size);
+    defer allocator.free(r0_host);
+    const r1_host = try allocator.alloc(u16, @as(usize, m_ver) * mc.hidden_size);
+    defer allocator.free(r1_host);
+    const rk0_sub = eng_vm.rankAt(0).scratch.sub_out;
+    const rk1_sub = eng_vm.rankAt(1).scratch.sub_out;
+    try eng_vm.rankAt(0).scratch_arena.copyOut(device, std.mem.sliceAsBytes(r0_host), .{ .va = rk0_sub.va, .offset = rk0_sub.offset, .size = sub_bytes });
+    try eng_vm.rankAt(1).scratch_arena.copyOut(device, std.mem.sliceAsBytes(r1_host), .{ .va = rk1_sub.va, .offset = rk1_sub.offset, .size = sub_bytes });
+    var p2p_diff: u32 = 0;
+    var non_finite: u32 = 0;
+    var nz_cnt: usize = 0;
+    for (r0_host, r1_host) |v0, v1| {
+        const f0: f32 = @floatCast(@as(f16, @bitCast(v0)));
+        if (!std.math.isFinite(f0)) non_finite += 1;
+        if (f0 != 0.0) nz_cnt += 1;
+        if (v0 != v1) p2p_diff += 1;
+    }
+    if (non_finite != 0 or nz_cnt == 0 or p2p_diff != 0) {
+        try out.print("  [FAIL] {s} check: non_finite={d} nz={d} p2p_diff={d}\n", .{ label, non_finite, nz_cnt, p2p_diff });
+        return error.VerificationFailed;
+    }
+
+    const moe_avg_us = moe_sum_us / @as(f64, @floatFromInt(n_iters));
+    const moe_wall_us = @as(f64, @floatFromInt(moe_sum_wall_ns)) / (@as(f64, @floatFromInt(n_iters)) * 1.0e3);
+    const moe_48l_ms = moe_avg_us * 12.0 / 1000.0;
+    try out.print(
+        "  {s:<28} M=   6 H=2560 tok_k=10 it={d:3} | avg={d:8.2} us  best={d:8.2} us  wall={d:8.2} us | proj_48L={d:6.2} ms (perL={d:5.1} us p2p_diff=0)\n",
+        .{ label, n_iters, moe_avg_us, moe_best_us, moe_wall_us, moe_48l_ms, moe_avg_us / @as(f64, @floatFromInt(n_layers_vm)) },
+    );
+}
+
 fn benchVerifyMegaGroup(
     allocator: std.mem.Allocator,
     io: std.Io,
@@ -3182,7 +3620,7 @@ fn benchVerifyMegaGroup(
 
     const vm_dir = try util.common.createPrivateTmpDir(allocator, "/tmp/hix2_q4kb_vm");
     defer {
-        inline for (.{ "config.json", "model.safetensors", "mtp.safetensors", "model.hix2pack" }) |fname| {
+        inline for (.{ "config.json", "model.safetensors", "mtp.safetensors", "model.hix2pack", "model39.hix2pack" }) |fname| {
             if (std.fmt.allocPrintSentinel(allocator, "{s}/{s}", .{ vm_dir, fname }, 0)) |p| {
                 defer allocator.free(p);
                 _ = linux.unlink(p.ptr);
@@ -3261,62 +3699,11 @@ fn benchVerifyMegaGroup(
     }
 
     // Prepare clean KV/GDN state at pos=8 and steady-state PLE buffer for 6 tokens.
-    const sl0 = &eng_vm.slots[0];
-    sl0.history.clearRetainingCapacity();
-    try eng_vm.zeroSlotState(sl0);
-    try sl0.history.appendSlice(allocator, &vm_prompt);
-    _ = try eng_vm.forwardChunk(sl0, &vm_prompt, 0, true, .{ .max_tokens = 16, .temperature = 0.0 });
     const bench_toks = [_]u32{ 11, 22, 33, 44, 55, 66 };
-    try sl0.history.appendSlice(allocator, &bench_toks);
-
     const mc = &eng_vm.w.mc;
     const m_ver: u32 = 6;
     const ple_buf_idx: u32 = 0;
-    if (eng_vm.w.num_ple_layers > 0) {
-        const ple_dim: usize = mc.ple_embed_dim;
-        const ple_e_stride: usize = types.pleEStrideBytes(m_ver, ple_dim);
-        const ng_eos: u32 = mc.eos_token_id orelse mc.eosTokenSlice()[0];
-        if (eng_vm.ple_worker.use_async) {
-            eng_vm.batch_ple_slices[0] = .{
-                .history_ptr = sl0.history.items.ptr,
-                .history_len = sl0.history.items.len,
-                .pos_start = @intCast(vm_prompt.len),
-                .tok_off = 0,
-                .len = m_ver,
-            };
-            try eng_vm.ple_worker.startJob(ple_buf_idx, m_ver, ple_e_stride, ng_eos, eng_vm.batch_ple_slices[0..1]);
-            try eng_vm.ple_worker.waitDone();
-        } else {
-            const rid_stride: usize = @as(usize, mc.ngram_size) * @as(usize, mc.heads_per_ngram);
-            for (eng_vm.w.layers) |*lw| {
-                const pw = if (lw.ple) |*p| p else continue;
-                const n_ng_heads: usize = pw.ngram_offsets.len;
-                const rids_slice = eng_vm.host_ngram_rids[lw.ple_idx * rid_stride ..][0 .. m_ver * n_ng_heads];
-                const e_slice = eng_vm.host_ngram_f16[lw.ple_idx * (ple_e_stride / 2) ..][0 .. m_ver * ple_dim];
-                try ngram.computeNgramRowIdsFromHistory(
-                    sl0.history.items,
-                    @intCast(vm_prompt.len),
-                    m_ver,
-                    ng_eos,
-                    mc.ngram_size,
-                    mc.heads_per_ngram,
-                    pw.layer_multipliers,
-                    pw.ngram_vocab_sizes,
-                    pw.ngram_offsets,
-                    rids_slice,
-                );
-                switch (pw.ngram_backing) {
-                    .ram => |rb| try ngram.gatherInt8ShardsToF16(rids_slice, rb.views, pw.ngram_spec, e_slice),
-                    .disk => {},
-                }
-            }
-            const up_bytes = (eng_vm.w.num_ple_layers - 1) * ple_e_stride + m_ver * ple_dim * 2;
-            for (0..w) |r| {
-                const rk = eng_vm.rankAt(r);
-                try rk.scratch_arena.copyIn(device, rk.scratch.ple_e, std.mem.sliceAsBytes(eng_vm.host_ngram_f16)[0..up_bytes]);
-            }
-        }
-    }
+    try prepareVerifyMegaBenchState(allocator, device, eng_vm, &vm_prompt, &bench_toks, m_ver, ple_buf_idx, w);
 
     const n_warm: u32 = 3;
     const n_iters: u32 = @max(@as(u32, 8), @min(iters_heavy, 20));
@@ -3364,131 +3751,85 @@ fn benchVerifyMegaGroup(
     );
 
     // [7b] Standalone dedicated high-VGPR MoE verify monokernel microbench (4L, M=6, TP4)
+    try benchVerifyMoe4L(allocator, device, eng_vm, m_ver, w, sys_freq, n_warm, n_iters, "verify_moe_m6_4L_prod", out);
+
+    // [7b-39bpw] Real-3.9bpw chunk-uniform {20,18} MoE verify microbench (4L, M=6, TP4)
     {
-        const n_layers_vm: u32 = mc.num_hidden_layers;
-        const vm0 = eng_vm.verifyMegaWorkerAt(0);
-        const verify_state_vas = blk_st: {
-            var arr: [abi.HIX2_TP_MAX_WORLD]u64 = @splat(0);
-            for (0..w) |r| {
-                const vmw = eng_vm.verifyMegaWorkerAt(r);
-                arr[r] = vmw.state_slice.va;
-                const rk = eng_vm.rankAt(r);
-                const sh_x_bytes: usize = @as(usize, m_ver) * mc.hidden_size;
-                const copy_words: u32 = @intCast(sh_x_bytes / 4);
-                for (0..@as(usize, mc.num_experts_per_tok)) |kp| {
-                    const copy_a = abi.Hix2CopyBytesU32Args{
-                        .src_va = rk.scratch.sh_x_i8.va,
-                        .dst_va = rk.scratch.x_i8.va + @as(u64, kp) * @as(u64, sh_x_bytes),
-                        .count_u32 = copy_words,
-                        .pad = 0,
-                    };
-                    try device.submitKernelEx(rk.q, rk.k.copy_bytes_u32, .{ 1, 1, 1 }, .{ 256, 1, 1 }, 0, std.mem.asBytes(&copy_a), null, batchDispatchOpts(false));
-                    const copy_sc = abi.Hix2CopyBytesU32Args{
-                        .src_va = rk.scratch.sh_x_sc.va,
-                        .dst_va = rk.scratch.x_sc.va + @as(u64, kp * m_ver) * 4,
-                        .count_u32 = m_ver,
-                        .pad = 0,
-                    };
-                    try device.submitKernelEx(rk.q, rk.k.copy_bytes_u32, .{ 1, 1, 1 }, .{ 64, 1, 1 }, 0, std.mem.asBytes(&copy_sc), null, batchDispatchOpts(kp + 1 == @as(usize, mc.num_experts_per_tok)));
-                }
-                try device.submitBarrier(rk.q, &.{}, rk.sig);
-            }
-            for (0..w) |r| {
-                const rk = eng_vm.rankAt(r);
-                try device.waitSignal(rk.q, rk.sig, 10_000_000_000);
-            }
-            break :blk_st arr;
+        try out.print("\n--- [7b-39bpw] MoE Verify 3.9bpw chunk-uniform {{20,18}} (4L, M=6, TP4) ---\n", .{});
+        const pack39_path = try std.fmt.allocPrint(allocator, "{s}/model39.hix2pack", .{vm_dir});
+        defer allocator.free(pack39_path);
+        try writeMoe39bpwPack(allocator, vm_pack_path, pack39_path, @intCast(fn_n_exp), @intCast(fn_inter), 2560);
+
+        const eager_toks39 = blk_e39: {
+            var eng_e39 = try Qwen4Engine.initFromPackTp(allocator, io, device, q, sig, hsaco_dir, mem_kind, pack39_path, .{
+                .max_seq_len = 64,
+                .max_chunk = 32,
+                .max_active_seqs = 2,
+                .served_model_name = "qwen4-vm39-bench-eager",
+                .ple_storage = .ram,
+                .enable_megakernel = false,
+                .speculator_mode = .none,
+            }, 4, topo, gpu_list, null);
+            defer eng_e39.deinit();
+            break :blk_e39 try collectVerifyBenchTokens(allocator, eng_e39, &vm_prompt, parity_gen);
         };
+        defer allocator.free(eager_toks39);
 
-        var start_sig = try device.allocSignal(0);
-        defer device.freeSignal(0, start_sig);
+        var eng_vm39 = try Qwen4Engine.initFromPackTp(allocator, io, device, q, sig, hsaco_dir, mem_kind, pack39_path, .{
+            .max_seq_len = 64,
+            .max_chunk = 32,
+            .max_active_seqs = 2,
+            .served_model_name = "qwen4-vm39-bench",
+            .ple_storage = .ram,
+            .enable_megakernel = true,
+            .speculator_mode = .mtp,
+            .mtp_model_path = vm_mtp_path,
+        }, 4, topo, gpu_list, null);
+        defer eng_vm39.deinit();
 
-        var moe_sum_us: f64 = 0.0;
-        var moe_best_us: f64 = std.math.inf(f64);
-        var moe_sum_wall_ns: i128 = 0;
-
-        for (0..(n_warm + n_iters)) |it| {
-            const tw0 = nowNs();
-            for (0..w) |r| {
-                const rk = eng_vm.rankAt(r);
-                const grid_ctas = megakernel.maxResidentCtasWithSgpr(device.gpuInfo(rk.dev_idx), 256, 0, rk.k.verify_moe_layer_v6_tp);
-                for (0..n_layers_vm) |li| {
-                    const is_first = (li == 0);
-                    const is_last = (li + 1 == n_layers_vm);
-                    const m_args = abi.Hix2Qwen4VerifyMoeLayerArgs{
-                        .state_va = verify_state_vas[r],
-                        .next_norm_va = if (is_last) rk.w.final_hc_norm.va else if (rk.w.layers[li + 1].ple != null) 0 else rk.w.layers[li + 1].attn_hc.norm.va,
-                        .layer_idx = @intCast(li),
-                        .m_tokens = m_ver,
-                        .flags = 0,
-                        .pad = 0,
-                    };
-                    const s_ptr: ?*hal.Signal = if (r == 0 and is_first)
-                        &start_sig
-                    else if (is_last)
-                        &eng_vm.verifyMegaWorkerAt(r).worker_sig
-                    else
-                        null;
-                    try device.submitKernelEx(
-                        rk.q,
-                        rk.k.verify_moe_layer_v6_tp,
-                        .{ grid_ctas, 1, 1 },
-                        .{ 256, 1, 1 },
-                        0,
-                        std.mem.asBytes(&m_args),
-                        s_ptr,
-                        batchDispatchOpts(true),
-                    );
-                }
-            }
-            for (0..w) |r| {
-                const vmw = eng_vm.verifyMegaWorkerAt(r);
-                try device.waitSignal(eng_vm.rankAt(r).q, &vmw.worker_sig, 10_000_000_000);
-            }
-            const tw1 = nowNs();
-            if (it >= n_warm) {
-                const ts0 = device.readSignalTs(&start_sig);
-                const ts1 = device.readSignalTs(&vm0.worker_sig);
-                if (ts0.start_ts != 0 and ts1.end_ts > ts0.start_ts) {
-                    const gpu_us = ticksToUs(ts1.end_ts - ts0.start_ts, sys_freq);
-                    moe_sum_us += gpu_us;
-                    moe_best_us = @min(moe_best_us, gpu_us);
-                }
-                moe_sum_wall_ns += (tw1 - tw0);
-            }
+        if (eng_vm39.verify_mega_worker == null or eng_vm39.mtp == null) return error.VerificationFailed;
+        for (eng_vm39.mtp.?.slots) |*ms| {
+            ms.sched.max_draft = 5;
+            ms.sched.probe_k = 5;
+            ms.sched.ema_accept = 1.0;
         }
 
-        // Cross-rank P2P parity & finite sanity check on `sub_out_va` (`m_ver * H` FP16)
-        const sub_bytes: usize = @as(usize, m_ver) * mc.hidden_size * 2;
-        const r0_host = try allocator.alloc(u16, @as(usize, m_ver) * mc.hidden_size);
-        defer allocator.free(r0_host);
-        const r1_host = try allocator.alloc(u16, @as(usize, m_ver) * mc.hidden_size);
-        defer allocator.free(r1_host);
-        const rk0_sub = eng_vm.rankAt(0).scratch.sub_out;
-        const rk1_sub = eng_vm.rankAt(1).scratch.sub_out;
-        try eng_vm.rankAt(0).scratch_arena.copyOut(device, std.mem.sliceAsBytes(r0_host), .{ .va = rk0_sub.va, .offset = rk0_sub.offset, .size = sub_bytes });
-        try eng_vm.rankAt(1).scratch_arena.copyOut(device, std.mem.sliceAsBytes(r1_host), .{ .va = rk1_sub.va, .offset = rk1_sub.offset, .size = sub_bytes });
-        var p2p_diff: u32 = 0;
-        var non_finite: u32 = 0;
-        var nz_cnt: usize = 0;
-        for (r0_host, r1_host) |v0, v1| {
-            const f0: f32 = @floatCast(@as(f16, @bitCast(v0)));
-            if (!std.math.isFinite(f0)) non_finite += 1;
-            if (f0 != 0.0) nz_cnt += 1;
-            if (v0 != v1) p2p_diff += 1;
-        }
-        if (non_finite != 0 or nz_cnt == 0 or p2p_diff != 0) {
-            try out.print("  [FAIL] verify_moe_m6_4L_prod check: non_finite={d} nz={d} p2p_diff={d}\n", .{ non_finite, nz_cnt, p2p_diff });
+        const vm_toks39 = try collectVerifyBenchTokens(allocator, eng_vm39, &vm_prompt, parity_gen);
+        defer allocator.free(vm_toks39);
+        const vm_steps_par39 = eng_vm39.verify_mega_worker.?.steps_executed;
+        const spec_steps_par39 = eng_vm39.total_spec_steps;
+        if (!std.mem.eql(u32, eager_toks39, vm_toks39) or vm_steps_par39 == 0 or spec_steps_par39 == 0) {
+            try out.print(
+                "  [FAIL] verify_moe_m6_4L_39bpw parity: vm_steps={d} spec_steps={d}\n    eager={any}\n    vm   ={any}\n",
+                .{ vm_steps_par39, spec_steps_par39, eager_toks39, vm_toks39 },
+            );
             return error.VerificationFailed;
         }
+        try out.print("  {s:<28} M=   6 H=2560 tok_k=10 parity {d}/{d} (chunk-uniform cid 20/18)\n", .{ "verify_moe_39bpw_parity", parity_gen, parity_gen });
 
-        const moe_avg_us = moe_sum_us / @as(f64, @floatFromInt(n_iters));
-        const moe_wall_us = @as(f64, @floatFromInt(moe_sum_wall_ns)) / (@as(f64, @floatFromInt(n_iters)) * 1.0e3);
-        const moe_48l_ms = moe_avg_us * 12.0 / 1000.0;
-        try out.print(
-            "  {s:<28} M=   6 H=2560 tok_k=10 it={d:3} | avg={d:8.2} us  best={d:8.2} us  wall={d:8.2} us | proj_48L={d:6.2} ms (perL={d:5.1} us p2p_diff=0)\n",
-            .{ "verify_moe_m6_4L_prod", n_iters, moe_avg_us, moe_best_us, moe_wall_us, moe_48l_ms, moe_avg_us / @as(f64, @floatFromInt(n_layers_vm)) },
-        );
+        try prepareVerifyMegaBenchState(allocator, device, eng_vm39, &vm_prompt, &bench_toks, m_ver, ple_buf_idx, w);
+        const mc39 = &eng_vm39.w.mc;
+        for (0..n_warm) |_| {
+            var vseqs39: [abi.HIX2_TP_MAX_WORLD]u64 = @splat(0);
+            for (0..w) |r| {
+                vseqs39[r] = try eng_vm39.verifyMegaWorkerAt(r).launchRunOnceStep(
+                    m_ver,
+                    0,
+                    @intCast(vm_prompt.len),
+                    0,
+                    false,
+                    false,
+                    @backingInt(eng_vm39.cfg.kv_mode),
+                    ple_buf_idx,
+                    mc39.final_logit_softcapping,
+                    bench_toks,
+                );
+            }
+            for (0..w) |r| {
+                _ = try eng_vm39.verifyMegaWorkerAt(r).finishRunOnceStep(vseqs39[r]);
+            }
+        }
+        try benchVerifyMoe4L(allocator, device, eng_vm39, m_ver, w, sys_freq, n_warm, n_iters, "verify_moe_m6_4L_39bpw", out);
     }
 
     // [7c] Persistent MTP Draft Chain Monokernel A/B (4-step chain, TP4)

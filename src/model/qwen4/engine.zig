@@ -1234,15 +1234,6 @@ pub const Qwen4Engine = struct {
                         rr.populateVerifyBankLayerStates(rk.slots, rk.w.layers, @intCast(bi), rk.kv_pager, bank_sls[bi]);
                     }
                     const verify_prof = (std.c.getenv("HIX2_MTP_PROF") != null);
-                    const verify_k = if (is_tp)
-                        (if (is_v6)
-                            (if (verify_prof) rk.k.verify_megakernel_v6_tp_prof else rk.k.verify_megakernel_v6_tp)
-                        else
-                            rk.k.verify_megakernel_tp)
-                    else if (is_v6)
-                        rk.k.verify_megakernel_v6
-                    else
-                        rk.k.verify_megakernel;
                     const split_moe_eligible = blk_sme: {
                         if (!is_v6) break :blk_sme false;
                         for (rk.w.layers) |*lw| {
@@ -1259,6 +1250,17 @@ pub const Qwen4Engine = struct {
                         }
                         break :blk_sme true;
                     };
+                    const split_env_disabled = (std.c.getenv("HIX2_QWEN4_VERIFY_NO_SPLIT_MOE") != null) or
+                        (std.c.getenv("HIX2_QWEN4_NO_GRAPHS") != null);
+                    const verify_k = if (is_tp)
+                        (if (is_v6)
+                            (if (verify_prof and (!split_moe_eligible or split_env_disabled)) rk.k.verify_megakernel_v6_tp_prof else rk.k.verify_megakernel_v6_tp)
+                        else
+                            rk.k.verify_megakernel_tp)
+                    else if (is_v6)
+                        rk.k.verify_megakernel_v6
+                    else
+                        rk.k.verify_megakernel;
                     const vmw = try megakernel.Qwen4VerifyMegaWorker.init(
                         self.allocator,
                         self.device,
@@ -1312,17 +1314,26 @@ pub const Qwen4Engine = struct {
                             .hc_h_local = sh.hc_h_local,
                             .hc_h_off = sh.hc_h_off,
                             .attn_slice_k = if (is_v6) (if (self.tp_world > 1) rk.k.verify_attn_slice_v6_tp else rk.k.verify_attn_slice_v6) else std.mem.zeroes(hal.KernelDesc),
+                            .gdn_slice_k = if (is_v6) (if (self.tp_world > 1) rk.k.verify_gdn_slice_v6_tp else rk.k.verify_gdn_slice_v6) else std.mem.zeroes(hal.KernelDesc),
+                            .gdn_slice_prof_k = if (is_v6) (if (self.tp_world > 1) rk.k.verify_gdn_slice_v6_tp_prof else rk.k.verify_gdn_slice_v6_prof) else std.mem.zeroes(hal.KernelDesc),
+                            .qsa_slice_k = if (is_v6) (if (self.tp_world > 1) rk.k.verify_qsa_slice_v6_tp else rk.k.verify_qsa_slice_v6) else std.mem.zeroes(hal.KernelDesc),
+                            .qsa_slice_prof_k = if (is_v6) (if (self.tp_world > 1) rk.k.verify_qsa_slice_v6_tp_prof else rk.k.verify_qsa_slice_v6_prof) else std.mem.zeroes(hal.KernelDesc),
+                            .lm_slice_k = if (is_v6) (if (self.tp_world > 1) rk.k.verify_lm_slice_v6_tp else rk.k.verify_lm_slice_v6) else std.mem.zeroes(hal.KernelDesc),
+                            .lm_slice_prof_k = if (is_v6) (if (self.tp_world > 1) rk.k.verify_lm_slice_v6_tp_prof else rk.k.verify_lm_slice_v6_prof) else std.mem.zeroes(hal.KernelDesc),
                             .moe_layer_k = if (is_v6) (if (self.tp_world > 1) rk.k.verify_moe_layer_v6_tp else rk.k.verify_moe_layer_v6) else std.mem.zeroes(hal.KernelDesc),
+                            .moe_layer_prof_k = if (is_v6) (if (self.tp_world > 1) rk.k.verify_moe_layer_v6_tp_prof else rk.k.verify_moe_layer_v6_prof) else std.mem.zeroes(hal.KernelDesc),
                             .split_moe_eligible = split_moe_eligible,
                         },
                     );
                     if (r == 0) self.verify_mega_worker = vmw else self.peer_verify_mega_workers[r - 1] = vmw;
                     if (r == 0) {
-                        std.log.info("qwen4 verify_mega: split_verify={} eligible={} layers={d} mega_ctas={d}", .{
+                        std.log.info("qwen4 verify_mega: split_verify={} specialized={} eligible={} layers={d} mega_ctas={d} moe_ctas={d}", .{
                             vmw.split_graph != null,
+                            vmw.specialized,
                             split_moe_eligible,
                             rk.w.layers.len,
                             vmw.mega_ctas,
+                            vmw.moe_ctas,
                         });
                     }
                 }

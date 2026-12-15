@@ -290,8 +290,22 @@ pub const Qwen4Kernels = struct {
     verify_megakernel_v6_tp_prof: hal.KernelDesc,
     verify_attn_slice_v6: hal.KernelDesc,
     verify_attn_slice_v6_tp: hal.KernelDesc,
+    verify_gdn_slice_v6: hal.KernelDesc,
+    verify_gdn_slice_v6_tp: hal.KernelDesc,
+    verify_gdn_slice_v6_prof: hal.KernelDesc,
+    verify_gdn_slice_v6_tp_prof: hal.KernelDesc,
+    verify_qsa_slice_v6: hal.KernelDesc,
+    verify_qsa_slice_v6_tp: hal.KernelDesc,
+    verify_qsa_slice_v6_prof: hal.KernelDesc,
+    verify_qsa_slice_v6_tp_prof: hal.KernelDesc,
+    verify_lm_slice_v6: hal.KernelDesc,
+    verify_lm_slice_v6_tp: hal.KernelDesc,
+    verify_lm_slice_v6_prof: hal.KernelDesc,
+    verify_lm_slice_v6_tp_prof: hal.KernelDesc,
     verify_moe_layer_v6: hal.KernelDesc,
     verify_moe_layer_v6_tp: hal.KernelDesc,
+    verify_moe_layer_v6_prof: hal.KernelDesc,
+    verify_moe_layer_v6_tp_prof: hal.KernelDesc,
     // Wave 2 HI2v5 & MoE sort additions
     moe_sort_hist: hal.KernelDesc,
     moe_sort_scatter: hal.KernelDesc,
@@ -363,6 +377,25 @@ pub fn loadQwen4KernelsForDev(
     const mtp_mod = try device.loadHsacoFile(allocator, io, dev_idx, hsaco_dir, "qwen4_mtp.hsaco");
     const mtp_mega_mod = try device.loadHsacoFile(allocator, io, dev_idx, hsaco_dir, "qwen4_mtp_megakernel.hsaco");
     const df2_mod = try device.loadHsacoFile(allocator, io, dev_idx, hsaco_dir, "dflash2.hsaco");
+    const verify_attn_slice_v6 = try device.getKernel(verify_mega_mod, "hix2_qwen4_verify_attn_slice_v6");
+    const verify_attn_slice_v6_tp = try device.getKernel(verify_mega_mod, "hix2_qwen4_verify_attn_slice_v6_tp");
+    const verify_moe_layer_v6 = try device.getKernel(verify_moe_mod, "hix2_qwen4_verify_moe_layer_v6");
+    const verify_moe_layer_v6_tp = try device.getKernel(verify_moe_mod, "hix2_qwen4_verify_moe_layer_v6_tp");
+    const zero_kern = std.mem.zeroes(hal.KernelDesc);
+    const verify_gdn_slice_v6 = device.getKernel(verify_mega_mod, "hix2_qwen4_verify_gdn_slice_v6") catch zero_kern;
+    const verify_gdn_slice_v6_tp = device.getKernel(verify_mega_mod, "hix2_qwen4_verify_gdn_slice_v6_tp") catch zero_kern;
+    const verify_gdn_slice_v6_prof = device.getKernel(verify_mega_mod, "hix2_qwen4_verify_gdn_slice_v6_prof") catch zero_kern;
+    const verify_gdn_slice_v6_tp_prof = device.getKernel(verify_mega_mod, "hix2_qwen4_verify_gdn_slice_v6_tp_prof") catch zero_kern;
+    const verify_qsa_slice_v6 = device.getKernel(verify_mega_mod, "hix2_qwen4_verify_qsa_slice_v6") catch zero_kern;
+    const verify_qsa_slice_v6_tp = device.getKernel(verify_mega_mod, "hix2_qwen4_verify_qsa_slice_v6_tp") catch zero_kern;
+    const verify_qsa_slice_v6_prof = device.getKernel(verify_mega_mod, "hix2_qwen4_verify_qsa_slice_v6_prof") catch zero_kern;
+    const verify_qsa_slice_v6_tp_prof = device.getKernel(verify_mega_mod, "hix2_qwen4_verify_qsa_slice_v6_tp_prof") catch zero_kern;
+    const verify_lm_slice_v6 = device.getKernel(verify_mega_mod, "hix2_qwen4_verify_lm_slice_v6") catch zero_kern;
+    const verify_lm_slice_v6_tp = device.getKernel(verify_mega_mod, "hix2_qwen4_verify_lm_slice_v6_tp") catch zero_kern;
+    const verify_lm_slice_v6_prof = device.getKernel(verify_mega_mod, "hix2_qwen4_verify_lm_slice_v6_prof") catch zero_kern;
+    const verify_lm_slice_v6_tp_prof = device.getKernel(verify_mega_mod, "hix2_qwen4_verify_lm_slice_v6_tp_prof") catch zero_kern;
+    const verify_moe_layer_v6_prof = device.getKernel(verify_moe_mod, "hix2_qwen4_verify_moe_layer_v6_prof") catch verify_moe_layer_v6;
+    const verify_moe_layer_v6_tp_prof = device.getKernel(verify_moe_mod, "hix2_qwen4_verify_moe_layer_v6_tp_prof") catch verify_moe_layer_v6_tp;
 
     return .{
         .hc_expand = try device.getKernel(hc_mod, "hix2_qwen4_hc_expand_f16"),
@@ -504,10 +537,24 @@ pub fn loadQwen4KernelsForDev(
         .verify_megakernel_tp = try device.getKernel(verify_mega_mod, "hix2_qwen4_verify_megakernel_tp"),
         .verify_megakernel_v6_tp = try device.getKernel(verify_mega_mod, "hix2_qwen4_verify_megakernel_v6_tp"),
         .verify_megakernel_v6_tp_prof = try device.getKernel(verify_mega_mod, "hix2_qwen4_verify_megakernel_v6_tp_prof"),
-        .verify_attn_slice_v6 = try device.getKernel(verify_mega_mod, "hix2_qwen4_verify_attn_slice_v6"),
-        .verify_attn_slice_v6_tp = try device.getKernel(verify_mega_mod, "hix2_qwen4_verify_attn_slice_v6_tp"),
-        .verify_moe_layer_v6 = try device.getKernel(verify_moe_mod, "hix2_qwen4_verify_moe_layer_v6"),
-        .verify_moe_layer_v6_tp = try device.getKernel(verify_moe_mod, "hix2_qwen4_verify_moe_layer_v6_tp"),
+        .verify_attn_slice_v6 = verify_attn_slice_v6,
+        .verify_attn_slice_v6_tp = verify_attn_slice_v6_tp,
+        .verify_gdn_slice_v6 = verify_gdn_slice_v6,
+        .verify_gdn_slice_v6_tp = verify_gdn_slice_v6_tp,
+        .verify_gdn_slice_v6_prof = verify_gdn_slice_v6_prof,
+        .verify_gdn_slice_v6_tp_prof = verify_gdn_slice_v6_tp_prof,
+        .verify_qsa_slice_v6 = verify_qsa_slice_v6,
+        .verify_qsa_slice_v6_tp = verify_qsa_slice_v6_tp,
+        .verify_qsa_slice_v6_prof = verify_qsa_slice_v6_prof,
+        .verify_qsa_slice_v6_tp_prof = verify_qsa_slice_v6_tp_prof,
+        .verify_lm_slice_v6 = verify_lm_slice_v6,
+        .verify_lm_slice_v6_tp = verify_lm_slice_v6_tp,
+        .verify_lm_slice_v6_prof = verify_lm_slice_v6_prof,
+        .verify_lm_slice_v6_tp_prof = verify_lm_slice_v6_tp_prof,
+        .verify_moe_layer_v6 = verify_moe_layer_v6,
+        .verify_moe_layer_v6_tp = verify_moe_layer_v6_tp,
+        .verify_moe_layer_v6_prof = verify_moe_layer_v6_prof,
+        .verify_moe_layer_v6_tp_prof = verify_moe_layer_v6_tp_prof,
         .moe_sort_hist = try device.getKernel(moe_mod, "hix2_qwen4_moe_sort_hist"),
         .moe_sort_scatter = try device.getKernel(moe_mod, "hix2_qwen4_moe_sort_scatter"),
         .moe_sort_tiles_1cta = try device.getKernel(moe_mod, "hix2_qwen4_moe_sort_tiles_1cta"),

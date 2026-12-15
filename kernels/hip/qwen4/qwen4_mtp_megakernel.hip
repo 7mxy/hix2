@@ -1,6 +1,6 @@
 // Persistent greedy chained MTP draft monokernel for Qwen4 (m=1, 1 layer).
 // Replaces ~140 AQL dispatches + ~100 full-GPU drains + P2P sync launches per
-// k=5 draft chain with a single persistent 72-CTA monokernel launch.
+// k=5 draft chain with a single persistent monokernel launch (up to 144 CTAs).
 
 #include "hix2_qwen4_verify_helpers.h"
 
@@ -9,6 +9,8 @@ namespace {
 static constexpr uint32_t kMtpFcLdsU4Cap = 1600u;   // (1 + 4) * (2560 / 8)
 static constexpr uint32_t kMtpHcLdsU4Cap = 1280u;   // 4 * (2560 / 8)
 static constexpr uint32_t kMtpMoeGuU4Cap = 512u;    // <= 4096 FP16 elems
+// Free word in the 1024 B barrier_ctr region (striped sync uses words 0..128).
+static constexpr uint32_t kMtpRouterCtrWord = 192u;
 using mtp_u32x2 = uint32_t __attribute__((ext_vector_type(2)));
 
 struct MtpMegaMeta {
@@ -65,6 +67,7 @@ __shared__ union {
     struct {
         uint32_t sx_u32[2048];
         float s_logits[512];
+        uint32_t s_done;
     } router;
     struct {
         alignas(16) uint4 gu4[kMtpMoeGuU4Cap];
@@ -82,9 +85,17 @@ __device__ __forceinline__ G_CPTR(Hix2Qwen4MtpMegaState) mtp_st(uint64_t state_v
     return reinterpret_cast<G_CPTR(Hix2Qwen4MtpMegaState)>(hix2_uniform_u64<true>(state_va));
 }
 
-template <bool InvVec = true, bool InvSmem = true>
+// Striped sync (>96 CTAs) uses per-group counters/barrier-word offsets that are
+// incompatible with the non-striped counter protocol used by mega_p2p_sync_fused
+// (TP allreduce) and its trailing hix2_mega_barrier_sync. TP kernels therefore
+// stay on the non-striped grid barrier at any CTA count.
+template <bool InvVec = true, bool InvSmem = true, bool UseStriped = true>
 __device__ __forceinline__ bool mtp_grid_sync(uint64_t state_va) {
-    hix2_mega_grid_sync_striped<Hix2Qwen4MtpMegaState, InvVec, InvSmem, 0u, false, false>(state_va, &s_meta.step_gen);
+    if constexpr (UseStriped) {
+        hix2_mega_grid_sync_striped<Hix2Qwen4MtpMegaState, InvVec, InvSmem, 0u, false, false>(state_va, &s_meta.step_gen);
+    } else {
+        hix2_mega_grid_sync<Hix2Qwen4MtpMegaState, InvVec, InvSmem, 0u, false, false>(state_va, &s_meta.step_gen);
+    }
     return hix2_mega_sync_aborted(s_meta.step_gen);
 }
 
@@ -1144,9 +1155,30 @@ __device__ __forceinline__ void mtp_phase_router_and_sh_gu(
     const uint32_t wave = tid >> 5;
     const uint32_t lane = tid & 31u;
     const uint32_t H = st->hidden_size;
+    const uint32_t ne = st->n_routed_experts;
+    const uint32_t sh_rows = st->sh_inter_local;
 
-    if (cta == 0u) {
-        const uint32_t ne = st->n_routed_experts;
+    // Router logits for all ne experts are split across CTAs 0..R-1 when there
+    // are enough experts, CTAs, and gu_va capacity (ne*4 B). gu_va is dead
+    // after phase 17 of the previous step and is not written until phase 16, so
+    // it safely stages the logits. Tiny synthetic models (ne<=32), mega_ctas==1,
+    // or tight gu_va keep the serial CTA-0 path.
+    uint32_t R = 1u;
+    if (mega_ctas > 1u && ne > 32u &&
+        static_cast<uint64_t>(st->top_k) * 4ull * static_cast<uint64_t>(st->inter_local) >=
+            static_cast<uint64_t>(ne) * 4ull) {
+        const uint32_t tasks = ne + sh_rows;
+        const float inv_tasks = __builtin_amdgcn_rcpf(static_cast<float>(tasks));
+        uint32_t r = static_cast<uint32_t>(static_cast<float>(mega_ctas * ne) * inv_tasks + 0.5f);
+        const uint32_t r_ne = (ne + 7u) >> 3;
+        if (r > 64u) r = 64u;
+        if (r > r_ne) r = r_ne;
+        if (r >= mega_ctas) r = mega_ctas - 1u;
+        if (r > 1u) R = r;
+    }
+    R = hix2_uniform_u32<true>(R);
+
+    if (cta < R) {
         const uint32_t h_words = H >> 1;
         G_CPTR(uint32_t) x_row = reinterpret_cast<G_CPTR(uint32_t)>(st->blk_in_va);
         for (uint32_t w = tid; w < h_words; w += 256u) s_u.router.sx_u32[w] = x_row[w];
@@ -1154,7 +1186,8 @@ __device__ __forceinline__ void mtp_phase_router_and_sh_gu(
         G_CPTR(uint32_t) gw_base = reinterpret_cast<G_CPTR(uint32_t)>(st->moe_gate_va);
         const bool can_v4 = ((H & 7u) == 0u) && ((st->moe_gate_va & 15ull) == 0ull);
         const uint32_t h_v4 = h_words >> 2;
-        for (uint32_t e = wave; e < ne; e += 8u) {
+        G_PTR(float) logits_g = reinterpret_cast<G_PTR(float)>(st->gu_va);
+        for (uint32_t e = cta * 8u + wave; e < ne; e += R * 8u) {
             G_CPTR(uint32_t) gw = gw_base + static_cast<uint64_t>(e) * h_words;
             float acc = 0.0f;
             if (can_v4) {
@@ -1172,7 +1205,45 @@ __device__ __forceinline__ void mtp_phase_router_and_sh_gu(
                 for (uint32_t w = lane; w < h_words; w += 32u) acc = hix2_dot2_u32(s_u.router.sx_u32[w], gw[w], acc);
             }
             acc = hix2_wave_sum_f32(acc);
-            if (lane == 0u) s_u.router.s_logits[e] = acc;
+            if (lane == 0u) {
+                if (R > 1u) logits_g[e] = acc;
+                else s_u.router.s_logits[e] = acc;
+            }
+        }
+        if (R > 1u) {
+            asm volatile("s_waitcnt_vscnt null, 0" ::: "memory");
+            __syncthreads();
+            G_PTR(uint32_t) rc = reinterpret_cast<G_PTR(uint32_t)>(st->barrier_ctr_va) + kMtpRouterCtrWord;
+            if (tid == 0u) __atomic_fetch_add(rc, 1u, __ATOMIC_RELEASE);
+            if (cta != 0u) return;
+            if (tid == 0u) {
+                G_PTR(uint32_t) gen_p = reinterpret_cast<G_PTR(uint32_t)>(st->barrier_gen_va);
+                uint32_t spins = 0u;
+                while (hix2_load_u32_glc(rc) < R) {
+                    ++spins;
+                    if ((spins & 0xFFu) == 0u &&
+                        hix2_load_u32_glc(gen_p + HIX2_MEGA_ABORT_WORD_OFF) != 0u) break;
+                    if (spins >= HIX2_MEGA_BARRIER_MAX_SPINS) {
+                        hix2_store_u32_glc(gen_p + HIX2_MEGA_ABORT_WORD_OFF, 1u);
+                        break;
+                    }
+                    __builtin_amdgcn_s_sleep(0);
+                }
+                __atomic_thread_fence(__ATOMIC_ACQUIRE);
+                s_u.router.s_done = (hix2_load_u32_glc(rc) >= R) ? 1u : 0u;
+                if (s_u.router.s_done != 0u) hix2_store_u32_glc(rc, 0u);
+                asm volatile("buffer_gl1_inv\n\ts_waitcnt vmcnt(0)" ::: "memory");
+            }
+            __syncthreads();
+            if (s_u.router.s_done == 0u) return;
+            asm volatile("buffer_gl0_inv\n\ts_dcache_inv\n\ts_waitcnt vmcnt(0) lgkmcnt(0)" ::: "memory");
+            for (uint32_t e = tid; e < ne; e += 256u) s_u.router.s_logits[e] = logits_g[e];
+            __syncthreads();
+            if (wave == 0u) {
+                hix2_qwen4_router_select_wave0(
+                    st->rids_va, st->rwts_va, ne, st->top_k, st->norm_topk_prob, lane, s_u.router.s_logits);
+            }
+            return;
         }
         __syncthreads();
         if (wave == 0u) {
@@ -1183,11 +1254,11 @@ __device__ __forceinline__ void mtp_phase_router_and_sh_gu(
         __syncthreads();
     }
 
-    const uint32_t sh_cta = (mega_ctas > 1u) ? (cta - 1u) : 0u;
-    const uint32_t sh_ctas = (mega_ctas > 1u) ? (mega_ctas - 1u) : 1u;
+    const uint32_t sh_cta = (R == 1u && mega_ctas == 1u) ? 0u : (cta - R);
+    const uint32_t sh_ctas = (R == 1u && mega_ctas == 1u) ? 1u : (mega_ctas - R);
     const uint32_t sh_wave = sh_cta * 8u + wave;
     const uint32_t sh_waves = sh_ctas * 8u;
-    const uint32_t n_rows = st->sh_inter_local;
+    const uint32_t n_rows = sh_rows;
     const uint32_t xv4 = H >> 3;
     const uint32_t kw4 = H >> 4;
     const bool use_lds = ((H & 15u) == 0u) && (xv4 <= kMtpFcLdsU4Cap) &&
@@ -1470,9 +1541,37 @@ __device__ __forceinline__ void mtp_phase_q4_lm_part(
         const uint32_t sc_lane = (lane < n_groups) ? static_cast<uint32_t>(sc_row[lane]) : 0u;
         float row_acc = 0.0f;
         #pragma nounroll
-        for (uint32_t k_base = 0u; k_base < k_u2; k_base += 32u) {
+        for (uint32_t k_base = 0u; k_base < k_u2; k_base += 64u) {
             const uint32_t idx0 = k_base + lane;
-            if (idx0 < k_u2) {
+            const uint32_t idx1 = k_base + 32u + lane;
+            if (idx1 < k_u2) {
+                const mtp_u32x2 wv0 = __builtin_nontemporal_load(reinterpret_cast<G_CPTR(mtp_u32x2)>(w_row + idx0));
+                const mtp_u32x2 wv1 = __builtin_nontemporal_load(reinterpret_cast<G_CPTR(mtp_u32x2)>(w_row + idx1));
+                {
+                    const uint4 xv = *reinterpret_cast<const uint4*>(&s_u.lm.s_x_u32[idx0 * 4u]);
+                    uint32_t q0, q1, q2, q3;
+                    hix2_v5_unpack_i4_2(wv0[0], cb0, cb1, cb2, cb3, q0, q1);
+                    hix2_v5_unpack_i4_2(wv0[1], cb0, cb1, cb2, cb3, q2, q3);
+                    int32_t d = sdot4_i8(static_cast<int32_t>(q0), static_cast<int32_t>(xv.x), 0);
+                    d = sdot4_i8(static_cast<int32_t>(q1), static_cast<int32_t>(xv.y), d);
+                    d = sdot4_i8(static_cast<int32_t>(q2), static_cast<int32_t>(xv.z), d);
+                    d = sdot4_i8(static_cast<int32_t>(q3), static_cast<int32_t>(xv.w), d);
+                    const uint16_t g_bits = static_cast<uint16_t>(__shfl(static_cast<int>(sc_lane), static_cast<int>(idx0 >> 3), 32));
+                    row_acc += static_cast<float>(d) * hix2_h_bits2f(g_bits);
+                }
+                {
+                    const uint4 xv = *reinterpret_cast<const uint4*>(&s_u.lm.s_x_u32[idx1 * 4u]);
+                    uint32_t q0, q1, q2, q3;
+                    hix2_v5_unpack_i4_2(wv1[0], cb0, cb1, cb2, cb3, q0, q1);
+                    hix2_v5_unpack_i4_2(wv1[1], cb0, cb1, cb2, cb3, q2, q3);
+                    int32_t d = sdot4_i8(static_cast<int32_t>(q0), static_cast<int32_t>(xv.x), 0);
+                    d = sdot4_i8(static_cast<int32_t>(q1), static_cast<int32_t>(xv.y), d);
+                    d = sdot4_i8(static_cast<int32_t>(q2), static_cast<int32_t>(xv.z), d);
+                    d = sdot4_i8(static_cast<int32_t>(q3), static_cast<int32_t>(xv.w), d);
+                    const uint16_t g_bits = static_cast<uint16_t>(__shfl(static_cast<int>(sc_lane), static_cast<int>(idx1 >> 3), 32));
+                    row_acc += static_cast<float>(d) * hix2_h_bits2f(g_bits);
+                }
+            } else if (idx0 < k_u2) {
                 const mtp_u32x2 wv = __builtin_nontemporal_load(reinterpret_cast<G_CPTR(mtp_u32x2)>(w_row + idx0));
                 const uint4 xv = *reinterpret_cast<const uint4*>(&s_u.lm.s_x_u32[idx0 * 4u]);
                 uint32_t q0, q1, q2, q3;
@@ -1612,6 +1711,11 @@ __device__ __forceinline__ void mtp_draft_mega_body(Hix2Qwen4MtpMegaStepArgs arg
             s_meta.step_idx = 0u;
             s_meta.phase = 0u;
             s_meta.step_gen = hix2_load_u32_glc(reinterpret_cast<G_CPTR(uint32_t)>(mtp_st(args.state_va)->barrier_gen_va));
+            if (cta0 == 0u) {
+                hix2_store_u32_glc(
+                    reinterpret_cast<G_PTR(uint32_t)>(mtp_st(args.state_va)->barrier_ctr_va) + kMtpRouterCtrWord,
+                    0u);
+            }
             s_meta.timed_out = 0u;
             s_meta.tok_cur = args.d0;
             s_meta.cta = cta0;
@@ -1757,7 +1861,7 @@ __device__ __forceinline__ void mtp_draft_mega_body(Hix2Qwen4MtpMegaStepArgs arg
             const uint32_t step_cur = hix2_uniform_u32<false>(s_meta.step_idx);
             const uint32_t n_steps = hix2_uniform_u32<false>(s_meta.n_steps);
             if (step_cur + 1u < n_steps) {
-                if (mtp_grid_sync<true, true>(state_va)) return;
+                if (mtp_grid_sync<true, true, !IS_TP>(state_va)) return;
                 if (cta != 0u && tid == 0u) {
                     s_meta.tok_cur = reinterpret_cast<G_CPTR(uint32_t)>(st->tok_ids_va)[step_cur + 1u];
                 }
@@ -1791,9 +1895,9 @@ __device__ __forceinline__ void mtp_draft_mega_body(Hix2Qwen4MtpMegaStepArgs arg
 
         if (need_grid_sync) {
             if (inv_smem) {
-                if (mtp_grid_sync<true, true>(state_va)) return;
+                if (mtp_grid_sync<true, true, !IS_TP>(state_va)) return;
             } else {
-                if (mtp_grid_sync<true, false>(state_va)) return;
+                if (mtp_grid_sync<true, false, !IS_TP>(state_va)) return;
             }
         }
 

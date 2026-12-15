@@ -1852,30 +1852,46 @@ __device__ __forceinline__ void v6_gemm_a8_bm64_bn128_impl(Hix2V5GemmA8Args args
                 gload_s(to_in[7], boff30, w7);
             } else {
                 const uint32_t is20_sub = hix2_readfirst_u32((is20_mask >> (kt_base & 24)) & 0xFFu);
-                gload_s(to_in[0], ((is20_sub & 1u) != 0u) ? boff26 : boff30, w0);
-                gload_s(to_in[1], ((is20_sub & 2u) != 0u) ? boff26 : boff30, w1);
-                gload_s(to_in[2], ((is20_sub & 4u) != 0u) ? boff26 : boff30, w2);
-                gload_s(to_in[3], ((is20_sub & 8u) != 0u) ? boff26 : boff30, w3);
-                gload_s(to_in[4], ((is20_sub & 16u) != 0u) ? boff26 : boff30, w4);
-                gload_s(to_in[5], ((is20_sub & 32u) != 0u) ? boff26 : boff30, w5);
-                gload_s(to_in[6], ((is20_sub & 64u) != 0u) ? boff26 : boff30, w6);
-                gload_s(to_in[7], ((is20_sub & 128u) != 0u) ? boff26 : boff30, w7);
+                if (is20_sub == 0xFFu) {
+                    gload_s(to_in[0], boff26, w0);
+                    gload_s(to_in[1], boff26, w1);
+                    gload_s(to_in[2], boff26, w2);
+                    gload_s(to_in[3], boff26, w3);
+                    gload_s(to_in[4], boff26, w4);
+                    gload_s(to_in[5], boff26, w5);
+                    gload_s(to_in[6], boff26, w6);
+                    gload_s(to_in[7], boff26, w7);
+                } else if (is20_sub == 0x00u) {
+                    gload_s(to_in[0], boff30, w0);
+                    gload_s(to_in[1], boff30, w1);
+                    gload_s(to_in[2], boff30, w2);
+                    gload_s(to_in[3], boff30, w3);
+                    gload_s(to_in[4], boff30, w4);
+                    gload_s(to_in[5], boff30, w5);
+                    gload_s(to_in[6], boff30, w6);
+                    gload_s(to_in[7], boff30, w7);
+                } else {
+                    gload_s(to_in[0], ((is20_sub & 1u) != 0u) ? boff26 : boff30, w0);
+                    gload_s(to_in[1], ((is20_sub & 2u) != 0u) ? boff26 : boff30, w1);
+                    gload_s(to_in[2], ((is20_sub & 4u) != 0u) ? boff26 : boff30, w2);
+                    gload_s(to_in[3], ((is20_sub & 8u) != 0u) ? boff26 : boff30, w3);
+                    gload_s(to_in[4], ((is20_sub & 16u) != 0u) ? boff26 : boff30, w4);
+                    gload_s(to_in[5], ((is20_sub & 32u) != 0u) ? boff26 : boff30, w5);
+                    gload_s(to_in[6], ((is20_sub & 64u) != 0u) ? boff26 : boff30, w6);
+                    gload_s(to_in[7], ((is20_sub & 128u) != 0u) ? boff26 : boff30, w7);
+                }
             }
         };
 
-        auto decode_w_fast_8 = [&](int n_tiles_load, int chunk_off, uint32_t is20_mask,
-                                   uint32_t w0, uint32_t w1, uint32_t w2, uint32_t w3,
-                                   uint32_t w4, uint32_t w5, uint32_t w6, uint32_t w7) __attribute__((always_inline)) {
+        auto decode_w_fast_8_loop = [&](const V6Pre20_18& pre_ns, int n_tiles_load, int chunk_off, uint32_t is20_mask,
+                                        uint32_t w0, uint32_t w1, uint32_t w2, uint32_t w3,
+                                        uint32_t w4, uint32_t w5, uint32_t w6, uint32_t w7) __attribute__((always_inline)) {
             if (!w_live) {
                 zero_lds_w_tail_8(n_tiles_load);
                 return;
             }
             uint32_t ln_d = lane;
             asm volatile("" : "+v"(ln_d));
-            V6Pre20_18 pre_ns;
-            pre_ns.p9_addr = sh_ntoff[ln_d];
-            pre_ns.p18_addr = sh_ntoff[32u + ln_d];
-            pre_ns.p_sh = sh_ntoff[64u + ln_d];
             const int dec_row_base = wave * 16 + static_cast<int>(ln_d >> 1);
             const int dec_kw_lane = static_cast<int>((ln_d & 1u) * 2u);
             const bool dec_h = (ln_d & 1u) != 0u;
@@ -1888,42 +1904,83 @@ __device__ __forceinline__ void v6_gemm_a8_bm64_bn128_impl(Hix2V5GemmA8Args args
             const uint32_t l7 = kHix2V6Cid20Lut[7];
             const uint32_t a1 = kHix2V6Cid18Lut[1];
             const uint32_t b1 = kHix2V6Cid18Lut[3];
-            auto dec_tile_q = [&](int kt_loc, bool is20, uint32_t wa, uint32_t wb, uint32_t fr) __attribute__((always_inline)) {
-                uint32_t q0, q1;
+            #pragma nounroll
+            for (int k = 0; k < n_tiles_load; ++k) {
+                const uint32_t wl = (k == 0) ? w0 : ((k == 1) ? w1 : ((k == 2) ? w2 : ((k == 3) ? w3 :
+                                    ((k == 4) ? w4 : ((k == 5) ? w5 : ((k == 6) ? w6 : w7))))));
+                const bool f = ((is20_sub >> k) & 1u) != 0u;
+                uint32_t wa, wb, fr, q0, q1;
+                pre_ns.shfl_single(f, wl, wa, wb, fr);
+                pre_ns.decode_from_shfl_luts(f, wa, wb, fr, dec_k0, dec_k1, l1, l3, l5, l7, a1, b1, q0, q1);
+                const int kw0 = k * 4 + dec_kw_lane;
+                lds_w[kw0 + 0][dec_row_base] = q0;
+                lds_w[kw0 + 1][dec_row_base] = q1;
+            }
+        };
+
+        auto decode_w_fast_8_full = [&](const V6Pre20_18& pre_ns, int chunk_off, uint32_t is20_mask,
+                                        uint32_t w0, uint32_t w1, uint32_t w2, uint32_t w3,
+                                        uint32_t w4, uint32_t w5, uint32_t w6, uint32_t w7) __attribute__((always_inline)) {
+            if (!w_live) {
+                zero_lds_w_tail_8(8);
+                return;
+            }
+            uint32_t ln_d = lane;
+            asm volatile("" : "+v"(ln_d));
+            const int dec_row_base = wave * 16 + static_cast<int>(ln_d >> 1);
+            const int dec_kw_lane = static_cast<int>((ln_d & 1u) * 2u);
+            const bool dec_h = (ln_d & 1u) != 0u;
+            const uint32_t dec_k0 = dec_h ? 0xBE79B1u : 0x9C08B7u;
+            const uint32_t dec_k1 = dec_h ? 0x93FDEDu : 0x21C301u;
+            const uint32_t is20_sub = hix2_readfirst_u32((is20_mask >> chunk_off) & 0xFFu);
+            const uint32_t l1 = kHix2V6Cid20Lut[1];
+            const uint32_t l3 = kHix2V6Cid20Lut[3];
+            const uint32_t l5 = kHix2V6Cid20Lut[5];
+            const uint32_t l7 = kHix2V6Cid20Lut[7];
+            const uint32_t a1 = kHix2V6Cid18Lut[1];
+            const uint32_t b1 = kHix2V6Cid18Lut[3];
+            auto dec_only = [&](bool is20, uint32_t wa, uint32_t wb, uint32_t fr, uint32_t& q0, uint32_t& q1) __attribute__((always_inline)) {
                 pre_ns.decode_from_shfl_luts(is20, wa, wb, fr, dec_k0, dec_k1, l1, l3, l5, l7, a1, b1, q0, q1);
+            };
+            auto store_q = [&](int kt_loc, uint32_t q0, uint32_t q1) __attribute__((always_inline)) {
                 const int kw0 = kt_loc * 4 + dec_kw_lane;
                 lds_w[kw0 + 0][dec_row_base] = q0;
                 lds_w[kw0 + 1][dec_row_base] = q1;
             };
-            if (n_tiles_load == 8 && is20_sub == 0x55u) {
+            auto dec_pipe8 = [&](auto f_fn) __attribute__((always_inline)) {
                 uint32_t wa0, wb0, fr0, wa1, wb1, fr1, wa2, wb2, fr2;
-                pre_ns.shfl_single(true, w0, wa0, wb0, fr0);
-                pre_ns.shfl_single(false, w1, wa1, wb1, fr1);
-                __builtin_amdgcn_sched_barrier(0);
-                pre_ns.shfl_single(true, w2, wa2, wb2, fr2);
-                dec_tile_q(0, true, wa0, wb0, fr0);
-                pre_ns.shfl_single(false, w3, wa0, wb0, fr0);
-                dec_tile_q(1, false, wa1, wb1, fr1);
-                pre_ns.shfl_single(true, w4, wa1, wb1, fr1);
-                dec_tile_q(2, true, wa2, wb2, fr2);
-                pre_ns.shfl_single(false, w5, wa2, wb2, fr2);
-                dec_tile_q(3, false, wa0, wb0, fr0);
-                pre_ns.shfl_single(true, w6, wa0, wb0, fr0);
-                dec_tile_q(4, true, wa1, wb1, fr1);
-                pre_ns.shfl_single(false, w7, wa1, wb1, fr1);
-                dec_tile_q(5, false, wa2, wb2, fr2);
-                dec_tile_q(6, true, wa0, wb0, fr0);
-                dec_tile_q(7, false, wa1, wb1, fr1);
+                uint32_t q0a, q1a, q0b, q1b;
+                pre_ns.shfl_single(f_fn(0), w0, wa0, wb0, fr0);
+                pre_ns.shfl_single(f_fn(1), w1, wa1, wb1, fr1);
+                pre_ns.shfl_single(f_fn(2), w2, wa2, wb2, fr2);
+                dec_only(f_fn(0), wa0, wb0, fr0, q0a, q1a);
+                pre_ns.shfl_single(f_fn(3), w3, wa0, wb0, fr0);
+                dec_only(f_fn(1), wa1, wb1, fr1, q0b, q1b);
+                pre_ns.shfl_single(f_fn(4), w4, wa1, wb1, fr1);
+                store_q(0, q0a, q1a);
+                store_q(1, q0b, q1b);
+                dec_only(f_fn(2), wa2, wb2, fr2, q0a, q1a);
+                pre_ns.shfl_single(f_fn(5), w5, wa2, wb2, fr2);
+                dec_only(f_fn(3), wa0, wb0, fr0, q0b, q1b);
+                pre_ns.shfl_single(f_fn(6), w6, wa0, wb0, fr0);
+                store_q(2, q0a, q1a);
+                store_q(3, q0b, q1b);
+                dec_only(f_fn(4), wa1, wb1, fr1, q0a, q1a);
+                pre_ns.shfl_single(f_fn(7), w7, wa1, wb1, fr1);
+                dec_only(f_fn(5), wa2, wb2, fr2, q0b, q1b);
+                store_q(4, q0a, q1a);
+                store_q(5, q0b, q1b);
+                dec_only(f_fn(6), wa0, wb0, fr0, q0a, q1a);
+                dec_only(f_fn(7), wa1, wb1, fr1, q0b, q1b);
+                store_q(6, q0a, q1a);
+                store_q(7, q0b, q1b);
+            };
+            if (is20_sub == 0xFFu) {
+                dec_pipe8([](int) { return true; });
+            } else if (is20_sub == 0x00u) {
+                dec_pipe8([](int) { return false; });
             } else {
-                #pragma nounroll
-                for (int k = 0; k < n_tiles_load; ++k) {
-                    const uint32_t wl = (k == 0) ? w0 : ((k == 1) ? w1 : ((k == 2) ? w2 : ((k == 3) ? w3 :
-                                        ((k == 4) ? w4 : ((k == 5) ? w5 : ((k == 6) ? w6 : w7))))));
-                    const bool f = ((is20_sub >> k) & 1u) != 0u;
-                    uint32_t wa, wb, fr;
-                    pre_ns.shfl_single(f, wl, wa, wb, fr);
-                    dec_tile_q(k, f, wa, wb, fr);
-                }
+                dec_pipe8([&](int k) { return ((is20_sub >> k) & 1u) != 0u; });
             }
         };
 
@@ -2061,7 +2118,7 @@ __device__ __forceinline__ void v6_gemm_a8_bm64_bn128_impl(Hix2V5GemmA8Args args
                             if (cta_all_alt55) {
                                 decode_w_fast_8_alt55(pre_hoisted, p_w0, p_w1, p_w2, p_w3, p_w4, p_w5, p_w6, p_w7);
                             } else {
-                                decode_w_fast_8(8, cur_chunk, is20_32, p_w0, p_w1, p_w2, p_w3, p_w4, p_w5, p_w6, p_w7);
+                                decode_w_fast_8_full(pre_hoisted, cur_chunk, is20_32, p_w0, p_w1, p_w2, p_w3, p_w4, p_w5, p_w6, p_w7);
                             }
                             v6_lds_barrier();
                             if (next_kt < full_kt) {
@@ -2110,7 +2167,7 @@ __device__ __forceinline__ void v6_gemm_a8_bm64_bn128_impl(Hix2V5GemmA8Args args
                         uint32_t tw0 = 0u, tw1 = 0u, tw2 = 0u, tw3 = 0u;
                         uint32_t tw4 = 0u, tw5 = 0u, tw6 = 0u, tw7 = 0u;
                         load_w_8(tail_chunk, rem_n, toff32, is20_32, tw0, tw1, tw2, tw3, tw4, tw5, tw6, tw7);
-                        decode_w_fast_8(rem_n, tail_chunk, is20_32, tw0, tw1, tw2, tw3, tw4, tw5, tw6, tw7);
+                        decode_w_fast_8_loop(pre_hoisted, rem_n, tail_chunk, is20_32, tw0, tw1, tw2, tw3, tw4, tw5, tw6, tw7);
                         store_a_regs_8(t_av0, t_av1);
                         v6_lds_barrier();
                         exec_step(full_kt, rem_n, blk_tag);
@@ -2125,6 +2182,14 @@ __device__ __forceinline__ void v6_gemm_a8_bm64_bn128_impl(Hix2V5GemmA8Args args
                 const int step_kt = (has_blk_scale && tiles_per_blk < 8) ? tiles_per_blk : 8;
                 uint32_t toff32 = 0u, tcid32 = 0u;
                 uint32_t fast32 = 0u, is20_32 = 0u;
+                V6Pre20_18 pre_slow;
+                {
+                    uint32_t ln_ps = lane;
+                    asm volatile("" : "+v"(ln_ps));
+                    pre_slow.p9_addr = sh_ntoff[ln_ps];
+                    pre_slow.p18_addr = sh_ntoff[32u + ln_ps];
+                    pre_slow.p_sh = sh_ntoff[64u + ln_ps];
+                }
                 #pragma nounroll
                 for (int kt_base = 0; kt_base < n_kt; kt_base += step_kt) {
                     if (kt_base > 0) v6_lds_barrier();
@@ -2147,7 +2212,7 @@ __device__ __forceinline__ void v6_gemm_a8_bm64_bn128_impl(Hix2V5GemmA8Args args
                         uint32_t tw0 = 0u, tw1 = 0u, tw2 = 0u, tw3 = 0u;
                         uint32_t tw4 = 0u, tw5 = 0u, tw6 = 0u, tw7 = 0u;
                         load_w_8(chunk, cur_n, toff32, is20_32, tw0, tw1, tw2, tw3, tw4, tw5, tw6, tw7);
-                        decode_w_fast_8(cur_n, chunk, is20_32, tw0, tw1, tw2, tw3, tw4, tw5, tw6, tw7);
+                        decode_w_fast_8_loop(pre_slow, cur_n, chunk, is20_32, tw0, tw1, tw2, tw3, tw4, tw5, tw6, tw7);
                     } else {
                         decode_w_generic_8(cur_n, chunk, toff32, tcid32);
                     }
@@ -2870,14 +2935,34 @@ __device__ __forceinline__ void v6_gemm_a8_bm32_bn128_impl(Hix2V5GemmA8Args args
                 gload_s(to_in[7], boff30, w7);
             } else {
                 const uint32_t is20_s = hix2_readfirst_u32(is20_byte);
-                gload_s(to_in[0], ((is20_s & 1u) != 0u) ? boff26 : boff30, w0);
-                gload_s(to_in[1], ((is20_s & 2u) != 0u) ? boff26 : boff30, w1);
-                gload_s(to_in[2], ((is20_s & 4u) != 0u) ? boff26 : boff30, w2);
-                gload_s(to_in[3], ((is20_s & 8u) != 0u) ? boff26 : boff30, w3);
-                gload_s(to_in[4], ((is20_s & 16u) != 0u) ? boff26 : boff30, w4);
-                gload_s(to_in[5], ((is20_s & 32u) != 0u) ? boff26 : boff30, w5);
-                gload_s(to_in[6], ((is20_s & 64u) != 0u) ? boff26 : boff30, w6);
-                gload_s(to_in[7], ((is20_s & 128u) != 0u) ? boff26 : boff30, w7);
+                if (is20_s == 0xFFu) {
+                    gload_s(to_in[0], boff26, w0);
+                    gload_s(to_in[1], boff26, w1);
+                    gload_s(to_in[2], boff26, w2);
+                    gload_s(to_in[3], boff26, w3);
+                    gload_s(to_in[4], boff26, w4);
+                    gload_s(to_in[5], boff26, w5);
+                    gload_s(to_in[6], boff26, w6);
+                    gload_s(to_in[7], boff26, w7);
+                } else if (is20_s == 0x00u) {
+                    gload_s(to_in[0], boff30, w0);
+                    gload_s(to_in[1], boff30, w1);
+                    gload_s(to_in[2], boff30, w2);
+                    gload_s(to_in[3], boff30, w3);
+                    gload_s(to_in[4], boff30, w4);
+                    gload_s(to_in[5], boff30, w5);
+                    gload_s(to_in[6], boff30, w6);
+                    gload_s(to_in[7], boff30, w7);
+                } else {
+                    gload_s(to_in[0], ((is20_s & 1u) != 0u) ? boff26 : boff30, w0);
+                    gload_s(to_in[1], ((is20_s & 2u) != 0u) ? boff26 : boff30, w1);
+                    gload_s(to_in[2], ((is20_s & 4u) != 0u) ? boff26 : boff30, w2);
+                    gload_s(to_in[3], ((is20_s & 8u) != 0u) ? boff26 : boff30, w3);
+                    gload_s(to_in[4], ((is20_s & 16u) != 0u) ? boff26 : boff30, w4);
+                    gload_s(to_in[5], ((is20_s & 32u) != 0u) ? boff26 : boff30, w5);
+                    gload_s(to_in[6], ((is20_s & 64u) != 0u) ? boff26 : boff30, w6);
+                    gload_s(to_in[7], ((is20_s & 128u) != 0u) ? boff26 : boff30, w7);
+                }
             }
         };
 
@@ -2951,23 +3036,59 @@ __device__ __forceinline__ void v6_gemm_a8_bm32_bn128_impl(Hix2V5GemmA8Args args
             const uint32_t a1 = kHix2V6Cid18Lut[1];
             const uint32_t b1 = kHix2V6Cid18Lut[3];
             const uint32_t m_s = hix2_readfirst_u32(is20_byte);
-            auto do_one = [&](int kt_loc, uint32_t w_lo, bool is20) __attribute__((always_inline)) {
-                uint32_t wa, wb, fr, q0, q1;
-                pre_ns.shfl_single(is20, w_lo, wa, wb, fr);
+            auto dec_only = [&](bool is20, uint32_t wa, uint32_t wb, uint32_t fr, uint32_t& q0, uint32_t& q1) __attribute__((always_inline)) {
                 pre_ns.decode_from_shfl_luts(is20, wa, wb, fr, dec_k0, dec_k1, l1, l3, l5, l7, a1, b1, q0, q1);
+            };
+            auto store_q = [&](int kt_loc, uint32_t q0, uint32_t q1) __attribute__((always_inline)) {
                 const int kw0 = (kt_loc & 3) * 4 + dec_kw_lane;
                 const int r = (kt_loc < 4) ? dec_row_0 : dec_row_1;
                 lds_w[kw0 + 0][r] = q0;
                 lds_w[kw0 + 1][r] = q1;
             };
-            do_one(0, w0, (m_s & 1u) != 0u);
-            do_one(1, w1, (m_s & 2u) != 0u);
-            do_one(2, w2, (m_s & 4u) != 0u);
-            do_one(3, w3, (m_s & 8u) != 0u);
-            do_one(4, w4, (m_s & 16u) != 0u);
-            do_one(5, w5, (m_s & 32u) != 0u);
-            do_one(6, w6, (m_s & 64u) != 0u);
-            do_one(7, w7, (m_s & 128u) != 0u);
+            auto dec_pipe8 = [&](auto f_fn) __attribute__((always_inline)) {
+                uint32_t wa0, wb0, fr0, wa1, wb1, fr1, wa2, wb2, fr2;
+                uint32_t q0a, q1a, q0b, q1b;
+                pre_ns.shfl_single(f_fn(0), w0, wa0, wb0, fr0);
+                pre_ns.shfl_single(f_fn(1), w1, wa1, wb1, fr1);
+                pre_ns.shfl_single(f_fn(2), w2, wa2, wb2, fr2);
+                dec_only(f_fn(0), wa0, wb0, fr0, q0a, q1a);
+                pre_ns.shfl_single(f_fn(3), w3, wa0, wb0, fr0);
+                dec_only(f_fn(1), wa1, wb1, fr1, q0b, q1b);
+                pre_ns.shfl_single(f_fn(4), w4, wa1, wb1, fr1);
+                store_q(0, q0a, q1a);
+                store_q(1, q0b, q1b);
+                dec_only(f_fn(2), wa2, wb2, fr2, q0a, q1a);
+                pre_ns.shfl_single(f_fn(5), w5, wa2, wb2, fr2);
+                dec_only(f_fn(3), wa0, wb0, fr0, q0b, q1b);
+                pre_ns.shfl_single(f_fn(6), w6, wa0, wb0, fr0);
+                store_q(2, q0a, q1a);
+                store_q(3, q0b, q1b);
+                dec_only(f_fn(4), wa1, wb1, fr1, q0a, q1a);
+                pre_ns.shfl_single(f_fn(7), w7, wa1, wb1, fr1);
+                dec_only(f_fn(5), wa2, wb2, fr2, q0b, q1b);
+                store_q(4, q0a, q1a);
+                store_q(5, q0b, q1b);
+                dec_only(f_fn(6), wa0, wb0, fr0, q0a, q1a);
+                dec_only(f_fn(7), wa1, wb1, fr1, q0b, q1b);
+                store_q(6, q0a, q1a);
+                store_q(7, q0b, q1b);
+            };
+            if (m_s == 0xFFu) {
+                dec_pipe8([](int) { return true; });
+            } else if (m_s == 0x00u) {
+                dec_pipe8([](int) { return false; });
+            } else {
+                #pragma nounroll
+                for (int k = 0; k < 8; ++k) {
+                    const uint32_t wl = (k == 0) ? w0 : ((k == 1) ? w1 : ((k == 2) ? w2 : ((k == 3) ? w3 :
+                                        ((k == 4) ? w4 : ((k == 5) ? w5 : ((k == 6) ? w6 : w7))))));
+                    const bool f = ((m_s >> k) & 1u) != 0u;
+                    uint32_t wa, wb, fr, q0, q1;
+                    pre_ns.shfl_single(f, wl, wa, wb, fr);
+                    dec_only(f, wa, wb, fr, q0, q1);
+                    store_q(k, q0, q1);
+                }
+            }
         };
 
         auto decode_w_generic_4 = [&](int n_tiles_load, int kt_base) __attribute__((always_inline)) {

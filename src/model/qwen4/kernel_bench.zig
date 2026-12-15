@@ -702,12 +702,16 @@ fn benchHi2Group(
         n: u32,
         k: u32,
         cids: []const u8,
+        chunk_maj: u8 = 0,
+        chunk_min: u8 = 0,
         kind: enum { bm64_bn128_plain8, bm64_bn128, bm16, gemv_m6 },
         iters: u32,
     };
     const cases = [_]Case{
         .{ .label = "hi2v6_bm64_bn128_plain8", .m = FlashNextTp4.m_prefill, .n = FlashNextTp4.h, .k = FlashNextTp4.h, .cids = &plain8_cids, .kind = .bm64_bn128_plain8, .iters = iters_heavy },
         .{ .label = "hi2v6_bm64_bn128_non_soa", .m = FlashNextTp4.m_prefill, .n = FlashNextTp4.hi2_non_soa_n, .k = FlashNextTp4.h, .cids = &mixed_cids, .kind = .bm64_bn128, .iters = iters_heavy },
+        .{ .label = "hi2v6_bm64_bn128_cid20", .m = FlashNextTp4.m_prefill, .n = FlashNextTp4.hi2_non_soa_n, .k = FlashNextTp4.h, .cids = &mixed_cids, .chunk_maj = 20, .chunk_min = 18, .kind = .bm64_bn128, .iters = iters_heavy },
+        .{ .label = "hi2v6_bm64_bn128_cid18", .m = FlashNextTp4.m_prefill, .n = FlashNextTp4.hi2_non_soa_n, .k = FlashNextTp4.h, .cids = &mixed_cids, .chunk_maj = 18, .chunk_min = 20, .kind = .bm64_bn128, .iters = iters_heavy },
         .{ .label = "hi2v6_bm16_plain8", .m = FlashNextTp4.m_c4, .n = FlashNextTp4.h, .k = FlashNextTp4.h, .cids = &plain8_cids, .kind = .bm16, .iters = iters_light },
         .{ .label = "hi2v6_gemv_a8_m6_plain8", .m = FlashNextTp4.m_decode, .n = FlashNextTp4.h, .k = FlashNextTp4.h, .cids = &plain8_cids, .kind = .gemv_m6, .iters = iters_light },
         .{ .label = "hi2v6_gemv_a8_m6_non_soa", .m = FlashNextTp4.m_decode, .n = FlashNextTp4.hi2_non_soa_n, .k = FlashNextTp4.h, .cids = &mixed_cids, .kind = .gemv_m6, .iters = iters_light },
@@ -718,7 +722,10 @@ fn benchHi2Group(
 
     for (cases, 0..) |c, ci| {
         arena.reset(saved);
-        var synth = try buildSynthHi2V6Matrix(allocator, c.n, c.k, c.cids, FlashNextTp4.hi2_blk_k, 0xA100_0001 + @as(u32, @intCast(ci)));
+        var synth = if (c.chunk_maj != 0)
+            try buildSynthHi2V6ChunkBlob(allocator, 1, c.n, c.k, FlashNextTp4.hi2_blk_k, 1, 0xA100_0001 + @as(u32, @intCast(ci)), c.chunk_maj, c.chunk_min)
+        else
+            try buildSynthHi2V6Matrix(allocator, c.n, c.k, c.cids, FlashNextTp4.hi2_blk_k, 0xA100_0001 + @as(u32, @intCast(ci)));
         defer synth.deinit(allocator);
 
         const blob_dev = try arena.allocUpload(device, synth.blob, 256);

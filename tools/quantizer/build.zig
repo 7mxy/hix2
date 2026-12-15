@@ -1,0 +1,102 @@
+const std = @import("std");
+
+pub fn build(b: *std.Build) void {
+    const target = b.standardTargetOptions(.{});
+    const optimize = b.standardOptimizeOption(.{});
+    const metal_default = b.option(
+        bool,
+        "metal",
+        "Enable Metal batch Viterbi by default on macOS CLI builds",
+    ) orelse false;
+    const is_macos = target.result.os.tag == .macos;
+    const build_options = b.addOptions();
+    build_options.addOption(bool, "metal_available", is_macos);
+    build_options.addOption(bool, "metal_default", is_macos and metal_default);
+
+    const v6 = b.createModule(.{
+        .root_source_file = b.path("../../src/loader/hi2_v6.zig"),
+        .target = target,
+        .optimize = optimize,
+    });
+    const sfp = b.createModule(.{
+        .root_source_file = b.path("../../src/loader/safetensors_portable.zig"),
+        .target = target,
+        .optimize = optimize,
+    });
+    const sfw = b.createModule(.{
+        .root_source_file = b.path("../../src/loader/safetensors_write.zig"),
+        .target = target,
+        .optimize = optimize,
+    });
+    const quant = b.createModule(.{
+        .root_source_file = b.path("../../src/quantizer/hi2_v62.zig"),
+        .target = target,
+        .optimize = optimize,
+    });
+    quant.addImport("hi2_v6", v6);
+    const hess = b.createModule(.{
+        .root_source_file = b.path("../../src/quantizer/hi2_hessian.zig"),
+        .target = target,
+        .optimize = optimize,
+    });
+    const root = b.createModule(.{
+        .root_source_file = b.path("main.zig"),
+        .target = target,
+        .optimize = optimize,
+        .link_libc = is_macos,
+    });
+    root.addImport("hi2_v6", v6);
+    root.addImport("hi2_v62", quant);
+    root.addImport("hi2_hessian", hess);
+    root.addImport("safetensors_portable", sfp);
+    root.addImport("safetensors_write", sfw);
+    root.addImport("build_options", build_options.createModule());
+    if (is_macos) {
+        root.addCSourceFile(.{
+            .file = b.path("../../tools/kir-metal/metal_batch.m"),
+            .flags = &.{ "-fobjc-arc", "-fblocks" },
+            .language = .objective_c,
+        });
+        root.linkFramework("Metal", .{ .needed = true });
+        root.linkFramework("Foundation", .{ .needed = true });
+        root.linkFramework("QuartzCore", .{ .needed = true });
+        root.linkSystemLibrary("objc", .{ .needed = true, .use_pkg_config = .no });
+    }
+    const exe = b.addExecutable(.{ .name = "hi2-zig", .root_module = root });
+    b.installArtifact(exe);
+
+    const tests = b.addTest(.{ .root_module = root });
+    const run_tests = b.addRunArtifact(tests);
+    const test_step = b.step("test", "Run quantizer core tests");
+    test_step.dependOn(&run_tests.step);
+
+    if (target.result.os.tag == .linux) {
+        const kfd_options = b.addOptions();
+        kfd_options.addOption([]const u8, "gpu_arch", "gfx1030");
+        kfd_options.addOption([]const []const u8, "gpu_arches", &.{"gfx1030"});
+        const kfd_build_options = kfd_options.createModule();
+        const empty_blit = b.addWriteFiles().add("empty_kfd_blit.hsaco", "");
+
+        const kfd_hal = b.createModule(.{
+            .root_source_file = b.path("../../src/hal/kfd_aql.zig"),
+            .target = target,
+            .optimize = optimize,
+            .link_libc = true,
+        });
+        kfd_hal.addImport("build_options", kfd_build_options);
+        kfd_hal.addAnonymousImport("blit_copy_rdna2_hsaco", .{ .root_source_file = empty_blit });
+        kfd_hal.addAnonymousImport("blit_copy_rdna3_hsaco", .{ .root_source_file = empty_blit });
+
+        const kfd_backend_mod = b.createModule(.{
+            .root_source_file = b.path("kfd_backend.zig"),
+            .target = target,
+            .optimize = optimize,
+            .link_libc = true,
+        });
+        kfd_backend_mod.addImport("kfd_aql", kfd_hal);
+        const kfd_tests = b.addTest(.{ .root_module = kfd_backend_mod });
+        const run_kfd = b.addRunArtifact(kfd_tests);
+        const kfd_step = b.step("kfd-test", "Compile KFD/AQL rocmless backend (Linux target)");
+        kfd_step.dependOn(&run_kfd.step);
+    }
+}

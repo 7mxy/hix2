@@ -20,7 +20,7 @@ comptime {
     if (@sizeOf(BlitBatchArgs) != 24) @compileError("BlitBatchArgs must be 24 bytes");
 }
 const hal = @import("hal.zig");
-const elf_hsaco = @import("elf_hsaco.zig");
+pub const elf_hsaco = @import("elf_hsaco.zig");
 
 const HSA_PACKET_TYPE_KERNEL_DISPATCH: u16 = 2;
 const HSA_PACKET_TYPE_BARRIER_AND: u16 = 3;

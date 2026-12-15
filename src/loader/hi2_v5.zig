@@ -826,7 +826,100 @@ pub fn sliceKShardedV5Blob(
     return res;
 }
 
-/// Decodes a single row from an unrotated `int8row` lookup table (`hi2v5_row_i8` + `hi2v5_row_scale` fp16)
+/// Extracts every expert slice `s` where `(s % ep_world) == ep_rank` into an `HI2BLOB2` container.
+pub fn sliceExpertShardedV5Blob(
+    allocator: std.mem.Allocator,
+    blob_bytes: []const u8,
+    ep_world: u32,
+    ep_rank: u32,
+) ![]u8 {
+    if (ep_world == 0 or ep_rank >= ep_world) return error.InvalidTpWorld;
+    if (blob_bytes.len < @sizeOf(Hi2V5BlobHeader)) return error.InvalidBlob;
+    const hdr: *const Hi2V5BlobHeader = @ptrCast(@alignCast(blob_bytes.ptr));
+    if (!std.mem.eql(u8, &hdr.magic, &HI2_V5_BLOB_MAGIC) or hdr.num_experts == 0) {
+        return error.InvalidBlobMagic;
+    }
+    if ((hdr.num_experts % ep_world) != 0) return error.InvalidExpertCount;
+    const n_exp: usize = hdr.num_experts;
+    const n_local: usize = n_exp / @as(usize, ep_world);
+    const recs: [*]const Hi2V5BlobRecord = @ptrCast(@alignCast(blob_bytes.ptr + @sizeOf(Hi2V5BlobHeader)));
+
+    var out_slices = try allocator.alloc(RepackedV5Slice, n_local);
+    var initialized: usize = 0;
+    errdefer {
+        for (out_slices[0..initialized]) |*sl| sl.deinit();
+        allocator.free(out_slices);
+    }
+
+    for (0..n_local) |d| {
+        const e = @as(usize, ep_rank) + d * @as(usize, ep_world);
+        const rec = recs[e];
+        const g_r: usize = (rec.r_total + ROW_GROUP - 1) / ROW_GROUP;
+        if (rec.block_off_off + (g_r + 1) * @sizeOf(u32) > blob_bytes.len or
+            rec.block_nbits_off + g_r > blob_bytes.len or
+            rec.row_scale_off + @as(usize, rec.r_total) * @sizeOf(f32) > blob_bytes.len)
+        {
+            return error.InvalidBlobBounds;
+        }
+        const src_bo: [*]const u32 = @ptrCast(@alignCast(blob_bytes.ptr + @as(usize, @intCast(rec.block_off_off))));
+        const total_words: usize = src_bo[g_r];
+        if (rec.codes_off + total_words * @sizeOf(u32) > blob_bytes.len) return error.InvalidBlobBounds;
+        const src_codes: [*]const u32 = @ptrCast(@alignCast(blob_bytes.ptr + @as(usize, @intCast(rec.codes_off))));
+        const src_bnb = blob_bytes.ptr + @as(usize, @intCast(rec.block_nbits_off));
+        const src_rs: [*]const f32 = @ptrCast(@alignCast(blob_bytes.ptr + @as(usize, @intCast(rec.row_scale_off))));
+
+        const codes = try allocator.alloc(u32, total_words);
+        errdefer allocator.free(codes);
+        @memcpy(codes, src_codes[0..total_words]);
+
+        const bo = try allocator.alloc(u32, g_r + 1);
+        errdefer allocator.free(bo);
+        @memcpy(bo, src_bo[0 .. g_r + 1]);
+
+        const bnb = try allocator.alloc(u8, g_r);
+        errdefer allocator.free(bnb);
+        @memcpy(bnb, src_bnb[0..g_r]);
+
+        const rs = try allocator.alloc(f32, rec.r_total);
+        errdefer allocator.free(rs);
+        @memcpy(rs, src_rs[0..rec.r_total]);
+
+        var ics: ?[]u16 = null;
+        if (rec.inv_col_scale_off != 0) {
+            if (rec.inv_col_scale_off + @as(usize, rec.k_cols) * @sizeOf(u16) > blob_bytes.len) return error.InvalidBlobBounds;
+            const src_ics: [*]const u16 = @ptrCast(@alignCast(blob_bytes.ptr + @as(usize, @intCast(rec.inv_col_scale_off))));
+            const buf = try allocator.alloc(u16, rec.k_cols);
+            @memcpy(buf, src_ics[0..rec.k_cols]);
+            ics = buf;
+        }
+
+        out_slices[d] = .{
+            .allocator = allocator,
+            .r_total = rec.r_total,
+            .k_cols = rec.k_cols,
+            .rot_in = rec.rot_in,
+            .rot_out = rec.rot_out,
+            .flags = rec.flags,
+            .col_off = rec.col_off,
+            .row_off = rec.row_off,
+            .cb2_i8 = rec.cb2_i8,
+            .cb3_i8_pos = rec.cb3_i8_pos,
+            .cb3_i8_neg = rec.cb3_i8_neg,
+            .cb4_i8 = rec.cb4_i8,
+            .kfirst_codes = codes,
+            .kfirst_block_off = bo,
+            .block_nbits = bnb,
+            .row_scale = rs,
+            .inv_col_scale = ics,
+        };
+        initialized += 1;
+    }
+
+    const res = try packHi2V5BlobFromSlices(allocator, out_slices);
+    for (out_slices[0..initialized]) |*sl| sl.deinit();
+    allocator.free(out_slices);
+    return res;
+}
 /// per `format-spec-v5.md` §2.6, rejecting forbidden `-128` entries and non-positive scales.
 pub fn dequantInt8RowSlice(
     row_i8: []const i8,

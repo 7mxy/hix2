@@ -1,6 +1,7 @@
 const std = @import("std");
 const builtin = @import("builtin");
 const linux = std.os.linux;
+const util = @import("util");
 const hal = @import("../hal/hal.zig");
 const ebpf_monitor = @import("ebpf_monitor.zig");
 
@@ -115,8 +116,7 @@ pub fn parseProfModeStr(s: []const u8) ?ProfMode {
 pub fn parseProfModeEnv() ProfMode {
     const cli_v = g_cli_prof_mode.load(.acquire);
     if (cli_v != 0) return @enumFromInt(@min(cli_v, @intFromEnum(ProfMode.full)));
-    const raw = std.c.getenv("HIX2_PROF") orelse return .off;
-    const s = std.mem.sliceTo(raw, 0);
+    const s = util.env.getProfRaw() orelse return .off;
     return parseProfModeStr(s) orelse .off;
 }
 
@@ -259,6 +259,7 @@ pub const SubsystemMem = struct {
     vram_kv_free_bytes: u64 = 0,
     vram_kv_radix_bytes: u64 = 0,
     vram_qsa_ws_bytes: u64 = 0,
+    vram_qsa_stream_bytes: u64 = 0,
     vram_moe_offload_bytes: u64 = 0,
     vram_aql_graph_bytes: u64 = 0,
     gtt_ple_stage_bytes: u64 = 0,
@@ -266,6 +267,7 @@ pub const SubsystemMem = struct {
     gtt_kv_offload_bytes: u64 = 0,
     ram_ple_bytes: u64 = 0,
     ram_kv_offload_bytes: u64 = 0,
+    ram_qsa_mirror_bytes: u64 = 0,
     ram_radix_snap_bytes: u64 = 0,
     ram_moe_offload_bytes: u64 = 0,
     disk_spill_bytes: u64 = 0,
@@ -276,7 +278,15 @@ pub const PhaseSignalSlot = struct {
     phase: PhaseId,
 };
 
-pub const MAX_PHASE_SIGNALS: usize = 256;
+pub const MAX_PHASE_SIGNALS: usize = 512;
+pub const MAX_KTRACE_SIGNALS: usize = 2560;
+
+pub const KernelStat = struct {
+    symbol_ptr: u64,
+    name: []u8,
+    count: u64 = 0,
+    gpu_ticks: u64 = 0,
+};
 
 /// KFD SMI bitmask constants matching `<linux/kfd_ioctl.h>`.
 pub const KFD_SMI_EVENT_MASK_ALL_SELF: u64 =
@@ -324,6 +334,12 @@ pub const ProfSession = struct {
     phase_mark_len: usize = 0,
     phase_gpu_ticks: [PhaseId.COUNT]u64 = @splat(0),
     phase_gpu_counts: [PhaseId.COUNT]u64 = @splat(0),
+
+    // Per-kernel GPU timing trace (allocated only in `.full` mode)
+    ktrace_sigs: []hal.Signal = &.{},
+    ktrace_entries: []hal.KernelTraceEntry = &.{},
+    ktrace_buf: ?hal.KernelTraceBuf = null,
+    kernel_stats: std.ArrayList(KernelStat) = .empty,
 
     // Step & concurrency accumulators
     steps_eager_graph: u64 = 0,
@@ -409,11 +425,29 @@ pub const ProfSession = struct {
             }
             self.phase_sigs = sigs;
         }
+        if (mode == .full) {
+            const ksigs = try allocator.alloc(hal.Signal, MAX_KTRACE_SIGNALS);
+            var kinited: usize = 0;
+            errdefer {
+                for (0..kinited) |i| device.freeSignal(0, ksigs[i]);
+                allocator.free(ksigs);
+            }
+            for (0..MAX_KTRACE_SIGNALS) |i| {
+                ksigs[i] = try device.allocSignal(0);
+                kinited += 1;
+            }
+            errdefer allocator.free(ksigs);
+            const kents = try allocator.alloc(hal.KernelTraceEntry, MAX_KTRACE_SIGNALS);
+            self.ktrace_sigs = ksigs;
+            self.ktrace_entries = kents;
+            self.ktrace_buf = .{ .sigs = ksigs, .entries = kents, .len = 0 };
+        }
         return self;
     }
 
     pub fn deinit(self: *ProfSession, gpu_idle: bool) void {
         self.drainSmiEvents();
+        self.device.setQueueKernelTrace(self.q, null);
         self.device.setQueueProfiling(self.q, false);
         if (self.smi_fd >= 0) {
             _ = linux.close(self.smi_fd);
@@ -422,7 +456,14 @@ pub const ProfSession = struct {
         if (gpu_idle and self.phase_sigs.len > 0) {
             for (self.phase_sigs) |s| self.device.freeSignal(0, s);
         }
+        if (gpu_idle and self.ktrace_sigs.len > 0) {
+            for (self.ktrace_sigs) |s| self.device.freeSignal(0, s);
+        }
         if (self.phase_sigs.len > 0) self.allocator.free(self.phase_sigs);
+        if (self.ktrace_sigs.len > 0) self.allocator.free(self.ktrace_sigs);
+        if (self.ktrace_entries.len > 0) self.allocator.free(self.ktrace_entries);
+        for (self.kernel_stats.items) |ks| self.allocator.free(ks.name);
+        self.kernel_stats.deinit(self.allocator);
         self.reqs.deinit(self.allocator);
         self.allocator.destroy(self);
     }
@@ -650,6 +691,55 @@ pub const ProfSession = struct {
         self.phase_mark_len = 0;
     }
 
+    pub fn beginKernelTraceStep(self: *ProfSession) void {
+        if (self.mode != .full) return;
+        if (self.ktrace_buf) |*kt| {
+            kt.len = 0;
+            self.device.setQueueKernelTrace(self.q, kt);
+        }
+    }
+
+    pub fn endKernelTraceStep(self: *ProfSession, dev_idx: u32, harvest: bool) void {
+        if (self.mode != .full) return;
+        self.device.setQueueKernelTrace(self.q, null);
+        const kt = if (self.ktrace_buf) |*b| b else return;
+        const n = kt.len;
+        kt.len = 0;
+        if (!harvest or n == 0) return;
+
+        self.mu.lock();
+        defer self.mu.unlock();
+        for (kt.entries[0..n]) |ent| {
+            const ts = self.device.readSignalTs(&ent.sig);
+            const dt: u64 = if (ts.start_ts != 0 and ts.end_ts >= ts.start_ts) ts.end_ts - ts.start_ts else 0;
+            var found: ?*KernelStat = null;
+            for (self.kernel_stats.items) |*ks| {
+                if (ks.symbol_ptr == ent.symbol_ptr) {
+                    found = ks;
+                    break;
+                }
+            }
+            if (found) |ks| {
+                ks.count += 1;
+                ks.gpu_ticks += dt;
+            } else {
+                const raw = self.device.resolveKernelName(dev_idx, ent.symbol_ptr);
+                const dup_name = if (raw.len > 0)
+                    (self.allocator.dupe(u8, raw) catch continue)
+                else
+                    (std.fmt.allocPrint(self.allocator, "kobj_0x{x}", .{ent.symbol_ptr}) catch continue);
+                self.kernel_stats.append(self.allocator, .{
+                    .symbol_ptr = ent.symbol_ptr,
+                    .name = dup_name,
+                    .count = 1,
+                    .gpu_ticks = dt,
+                }) catch {
+                    self.allocator.free(dup_name);
+                };
+            }
+        }
+    }
+
     /// Harvest completed phase `AmdSignal.end_ts` deltas AFTER the step's `waitSignal`.
     /// Adds zero extra GPU barriers; measures elapsed GPU ticks between consecutive phase boundaries.
     pub fn harvestPhaseSignals(self: *ProfSession, step_end_ts: u64) u64 {
@@ -833,7 +923,7 @@ pub const ProfSession = struct {
             },
         ) catch {};
         out.print(
-            "[PROF-MEM-LIVE] vram(weights={d}MiB state={d}MiB scratch={d}MiB kv={d}MiB [act={d} free={d} radix={d}] qsa_ws={d}MiB moe_off={d}MiB aql={d}MiB) gtt(ple={d}MiB io={d}MiB kv={d}MiB) ram(ple={d}MiB kv={d}MiB radix={d}MiB moe={d}MiB) disk={d}MiB\n",
+            "[PROF-MEM-LIVE] vram(weights={d}MiB state={d}MiB scratch={d}MiB kv={d}MiB [act={d} free={d} radix={d}] qsa_ws={d}MiB qsa_stream={d}MiB moe_off={d}MiB aql={d}MiB) gtt(ple={d}MiB io={d}MiB kv={d}MiB) ram(ple={d}MiB kv={d}MiB qsa_mirror={d}MiB radix={d}MiB moe={d}MiB) disk={d}MiB\n",
             .{
                 self.mem.vram_weights_bytes / (1024 * 1024),
                 self.mem.vram_state_bytes / (1024 * 1024),
@@ -843,6 +933,7 @@ pub const ProfSession = struct {
                 self.mem.vram_kv_free_bytes / (1024 * 1024),
                 self.mem.vram_kv_radix_bytes / (1024 * 1024),
                 self.mem.vram_qsa_ws_bytes / (1024 * 1024),
+                self.mem.vram_qsa_stream_bytes / (1024 * 1024),
                 self.mem.vram_moe_offload_bytes / (1024 * 1024),
                 self.mem.vram_aql_graph_bytes / (1024 * 1024),
                 self.mem.gtt_ple_stage_bytes / (1024 * 1024),
@@ -850,23 +941,25 @@ pub const ProfSession = struct {
                 self.mem.gtt_kv_offload_bytes / (1024 * 1024),
                 self.mem.ram_ple_bytes / (1024 * 1024),
                 self.mem.ram_kv_offload_bytes / (1024 * 1024),
+                self.mem.ram_qsa_mirror_bytes / (1024 * 1024),
                 self.mem.ram_radix_snap_bytes / (1024 * 1024),
                 self.mem.ram_moe_offload_bytes / (1024 * 1024),
                 self.mem.disk_spill_bytes / (1024 * 1024),
             },
         ) catch {};
         out.print(
-            "[PROF-MEM-PEAK] vram(weights={d}MiB state={d}MiB scratch={d}MiB kv={d}MiB qsa_ws={d}MiB moe_off={d}MiB aql={d}MiB) gtt={d}MiB ram={d}MiB disk={d}MiB\n",
+            "[PROF-MEM-PEAK] vram(weights={d}MiB state={d}MiB scratch={d}MiB kv={d}MiB qsa_ws={d}MiB qsa_stream={d}MiB moe_off={d}MiB aql={d}MiB) gtt={d}MiB ram={d}MiB disk={d}MiB\n",
             .{
                 self.mem_peak.vram_weights_bytes / (1024 * 1024),
                 self.mem_peak.vram_state_bytes / (1024 * 1024),
                 self.mem_peak.vram_scratch_bytes / (1024 * 1024),
                 self.mem_peak.vram_kv_bytes / (1024 * 1024),
                 self.mem_peak.vram_qsa_ws_bytes / (1024 * 1024),
+                self.mem_peak.vram_qsa_stream_bytes / (1024 * 1024),
                 self.mem_peak.vram_moe_offload_bytes / (1024 * 1024),
                 self.mem_peak.vram_aql_graph_bytes / (1024 * 1024),
                 (self.mem_peak.gtt_ple_stage_bytes + self.mem_peak.gtt_step_io_bytes + self.mem_peak.gtt_kv_offload_bytes) / (1024 * 1024),
-                (self.mem_peak.ram_ple_bytes + self.mem_peak.ram_kv_offload_bytes + self.mem_peak.ram_radix_snap_bytes + self.mem_peak.ram_moe_offload_bytes) / (1024 * 1024),
+                (self.mem_peak.ram_ple_bytes + self.mem_peak.ram_kv_offload_bytes + self.mem_peak.ram_qsa_mirror_bytes + self.mem_peak.ram_radix_snap_bytes + self.mem_peak.ram_moe_offload_bytes) / (1024 * 1024),
                 self.mem_peak.disk_spill_bytes / (1024 * 1024),
             },
         ) catch {};
@@ -940,6 +1033,16 @@ pub const ProfSession = struct {
             ) catch {};
         }
         out.flush() catch {};
+    }
+
+    fn appendJsonEscaped(alloc: std.mem.Allocator, out: *std.ArrayList(u8), s: []const u8) !void {
+        for (s) |ch| {
+            switch (ch) {
+                '"' => try out.appendSlice(alloc, "\\\""),
+                '\\' => try out.appendSlice(alloc, "\\\\"),
+                else => try out.append(alloc, ch),
+            }
+        }
     }
 
     fn appendMemJson(alloc: std.mem.Allocator, out: *std.ArrayList(u8), m: SubsystemMem) !void {
@@ -1066,6 +1169,19 @@ pub const ProfSession = struct {
             });
             defer allocator.free(ps);
             try out.appendSlice(allocator, ps);
+        }
+
+        try out.appendSlice(allocator, "],\"kernels\":[");
+        for (self.kernel_stats.items, 0..) |ks, ki| {
+            if (ki > 0) try out.appendSlice(allocator, ",");
+            const tot_ms = @as(f64, @floatFromInt(ks.gpu_ticks)) / 100_000.0;
+            try out.appendSlice(allocator, "{\"name\":\"");
+            try appendJsonEscaped(allocator, &out, ks.name);
+            const kstr = try std.fmt.allocPrint(allocator, "\",\"count\":{d},\"total_ms\":{d:.4}}}", .{
+                ks.count, tot_ms,
+            });
+            defer allocator.free(kstr);
+            try out.appendSlice(allocator, kstr);
         }
 
         try out.appendSlice(allocator, "],\"memory\":{\"live\":");

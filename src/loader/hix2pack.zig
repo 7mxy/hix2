@@ -125,6 +125,7 @@ fn u8ToDtype(v: u8) !st.DType {
         10 => .i64,
         11 => .u64,
         12 => .bool_t,
+        13 => .f8_e4m3,
         else => error.UnsupportedDType,
     };
 }
@@ -580,6 +581,59 @@ const LazyIoRing = struct {
     init_attempted: bool = false,
 };
 
+pub fn parseMemAvailableBytes(meminfo: []const u8) ?u64 {
+    var lines = std.mem.splitScalar(u8, meminfo, '\n');
+    while (lines.next()) |raw_line| {
+        const line = std.mem.trimEnd(u8, raw_line, "\r");
+        if (!std.mem.startsWith(u8, line, "MemAvailable:")) continue;
+        var rest = std.mem.trimStart(u8, line["MemAvailable:".len..], " \t");
+        if (rest.len == 0) return null;
+        var end: usize = 0;
+        while (end < rest.len and rest[end] >= '0' and rest[end] <= '9') : (end += 1) {}
+        if (end == 0) return null;
+        const val = std.fmt.parseInt(u64, rest[0..end], 10) catch return null;
+        const unit = std.mem.trim(u8, rest[end..], " \t");
+        if (unit.len == 0 or std.mem.eql(u8, unit, "kB") or std.mem.eql(u8, unit, "KB")) {
+            return val *| 1024;
+        }
+        if (std.mem.eql(u8, unit, "MB")) return val *| (1024 * 1024);
+        if (std.mem.eql(u8, unit, "B")) return val;
+        return val *| 1024;
+    }
+    return null;
+}
+
+fn readLinuxMemAvailableBytes() ?u64 {
+    const rc = linux.open("/proc/meminfo", .{ .ACCMODE = .RDONLY, .CLOEXEC = true }, 0);
+    if (linux.errno(rc) != .SUCCESS) return null;
+    const fd: linux.fd_t = @intCast(rc);
+    defer _ = linux.close(fd);
+
+    var buf: [4096]u8 = undefined;
+    var filled: usize = 0;
+    while (filled < buf.len) {
+        const rrc = linux.read(fd, buf[filled..].ptr, buf.len - filled);
+        const err = linux.errno(rrc);
+        if (err == .INTR) continue;
+        if (err != .SUCCESS) break;
+        const n: usize = @intCast(rrc);
+        if (n == 0) break;
+        filled += n;
+    }
+    return parseMemAvailableBytes(buf[0..filled]);
+}
+
+pub fn shouldDropPageCacheForMem(pack_bytes: u64, mem_avail: ?u64) bool {
+    const headroom_bytes: u64 = 64 * 1024 * 1024 * 1024;
+    const avail = mem_avail orelse return true;
+    return avail < pack_bytes +| headroom_bytes;
+}
+
+pub fn shouldDropPageCache(pack_bytes: u64) bool {
+    if (util.env.getDropPageCacheOverride()) |override| return override;
+    return shouldDropPageCacheForMem(pack_bytes, readLinuxMemAvailableBytes());
+}
+
 /// Streaming reader keeping `< 350 MiB` host RAM by reading individual `.hix2pack`
 /// entries via `io_uring` directly on demand instead of buffering all payload in RAM.
 pub const Hix2PackStream = struct {
@@ -589,6 +643,7 @@ pub const Hix2PackStream = struct {
     entries: []Hix2PackEntry,
     name_map: std.StringHashMap(usize),
     use_io_uring: bool,
+    drop_page_cache: bool = true,
     lazy_ring: ?*LazyIoRing = null,
 
     pub fn open(allocator: std.mem.Allocator, path: []const u8, use_io_uring: bool, verify_sha256: bool) !Hix2PackStream {
@@ -688,6 +743,7 @@ pub const Hix2PackStream = struct {
             .entries = entries,
             .name_map = name_map,
             .use_io_uring = use_io_uring,
+            .drop_page_cache = shouldDropPageCache(hdr.payload_offset +| hdr.payload_bytes),
             .lazy_ring = lazy_ring,
         };
     }
@@ -727,6 +783,14 @@ pub const Hix2PackStream = struct {
         try preadExactFd(self.fd, dst, abs_off);
     }
 
+    /// Thread-safe pread entry read bypassing the single shared `IoUring` instance.
+    pub fn readEntryIntoPread(self: *const Hix2PackStream, e: *const Hix2PackEntry, dst: []u8) !void {
+        if (dst.len != e.byte_len) return error.LengthMismatch;
+        if (dst.len == 0) return;
+        const abs_off = self.header.payload_offset + e.data_offset;
+        try preadExactFd(self.fd, dst, abs_off);
+    }
+
     pub fn readEntryAlloc(self: *const Hix2PackStream, allocator: std.mem.Allocator, name: []const u8) ![]align(64) u8 {
         const e = self.getEntry(name) orelse return error.MissingEntry;
         const len: usize = @intCast(e.byte_len);
@@ -757,7 +821,9 @@ pub const Hix2PackStream = struct {
         const buf = try allocator.alignedAlloc(u8, .fromByteUnits(64), len);
         errdefer allocator.free(buf);
         try self.readEntryInto(e, buf);
-        self.dropEntryPageCache(e);
+        if (self.drop_page_cache) {
+            self.dropEntryPageCache(e);
+        }
         return buf;
     }
 
@@ -944,4 +1010,34 @@ test "PackStreamWriter and Hix2PackStream round-trip with SHA256 verify" {
     defer allocator.free(got_a_drop);
     try std.testing.expectEqualSlices(u8, &buf_a, got_a_drop);
     try std.testing.expect((try ps.readEntryOptAlloc(allocator, "missing.tensor")) == null);
+}
+
+test "parseMemAvailableBytes and shouldDropPageCache policy" {
+    const sample =
+        \\MemTotal:       527490304 kB
+        \\MemFree:        142000000 kB
+        \\MemAvailable:   425924948 kB
+        \\Buffers:           102400 kB
+    ;
+    try std.testing.expectEqual(@as(?u64, 425_924_948 * 1024), parseMemAvailableBytes(sample));
+    try std.testing.expectEqual(@as(?u64, null), parseMemAvailableBytes("MemTotal: 100 kB\n"));
+
+    const gib: u64 = 1024 * 1024 * 1024;
+    try std.testing.expect(shouldDropPageCacheForMem(1, null));
+    try std.testing.expect(shouldDropPageCacheForMem(1, 16 * gib));
+    try std.testing.expect(shouldDropPageCacheForMem(1, 64 * gib));
+    try std.testing.expect(!shouldDropPageCacheForMem(1, 65 * gib));
+    try std.testing.expect(!shouldDropPageCacheForMem(121 * gib, 500 * gib));
+    try std.testing.expect(shouldDropPageCacheForMem(std.math.maxInt(u64), 500 * gib));
+
+    if (readLinuxMemAvailableBytes()) |avail| {
+        if (!util.env.isPresent(util.env.Names.drop_page_cache)) {
+            if (avail > 64 * gib) {
+                try std.testing.expect(!shouldDropPageCache(1));
+            } else {
+                try std.testing.expect(shouldDropPageCache(1));
+            }
+            try std.testing.expect(shouldDropPageCache(avail));
+        }
+    }
 }

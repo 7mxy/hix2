@@ -25,6 +25,8 @@ comptime {
     if (@sizeOf(abi.Hix2Qwen4MtpMoeGateUpW8Args) != 56) @compileError("Hix2Qwen4MtpMoeGateUpW8Args size mismatch");
     if (@sizeOf(abi.Hix2Qwen4MtpMoeDownW8Args) != 56) @compileError("Hix2Qwen4MtpMoeDownW8Args size mismatch");
     if (@sizeOf(abi.Hix2Qwen4MtpQ4LmArgmaxArgs) != 64) @compileError("Hix2Qwen4MtpQ4LmArgmaxArgs size mismatch");
+    if (@sizeOf(abi.Hix2Qwen4MtpMegaState) != 776) @compileError("Hix2Qwen4MtpMegaState size mismatch");
+    if (@sizeOf(abi.Hix2Qwen4MtpMegaStepArgs) != 72) @compileError("Hix2Qwen4MtpMegaStepArgs size mismatch");
     if (@sizeOf(abi.Hix2Dflash2HcMeanArgs) != 40) @compileError("Hix2Dflash2HcMeanArgs size mismatch");
     if (@sizeOf(abi.Hix2Dflash2EmbedRmsNormArgs) != 48) @compileError("Hix2Dflash2EmbedRmsNormArgs size mismatch");
     if (@sizeOf(abi.Hix2Dflash2RmsNormArgs) != 40) @compileError("Hix2Dflash2RmsNormArgs size mismatch");
@@ -39,7 +41,7 @@ comptime {
     if (@sizeOf(abi.Hix2Dflash2TopkArgs) != 64) @compileError("Hix2Dflash2TopkArgs size mismatch");
     if (@sizeOf(abi.Hix2Dflash2ScoreEdgesArgs) != 88) @compileError("Hix2Dflash2ScoreEdgesArgs size mismatch");
     if (@sizeOf(abi.Hix2Dflash2SelectorWalkArgs) != 48) @compileError("Hix2Dflash2SelectorWalkArgs size mismatch");
-    if (@sizeOf(abi.Hix2Qwen4QsaPrepArgs) != 128) @compileError("Hix2Qwen4QsaPrepArgs size mismatch");
+    if (@sizeOf(abi.Hix2Qwen4QsaPrepArgs) != 152) @compileError("Hix2Qwen4QsaPrepArgs size mismatch");
     if (@sizeOf(abi.Hix2Qwen4QsaIdxPrepArgs) != 96) @compileError("Hix2Qwen4QsaIdxPrepArgs size mismatch");
     if (@sizeOf(abi.Hix2Qwen4VitGemmArgs) != 64) @compileError("Hix2Qwen4VitGemmArgs size mismatch");
     if (@sizeOf(abi.Hix2Qwen4VitPosAddArgs) != 48) @compileError("Hix2Qwen4VitPosAddArgs size mismatch");
@@ -47,9 +49,14 @@ comptime {
     if (@sizeOf(abi.Hix2Qwen4VitAttnArgs) != 48) @compileError("Hix2Qwen4VitAttnArgs size mismatch");
     if (@sizeOf(abi.Hix2Qwen4EmbedInjectArgs) != 32) @compileError("Hix2Qwen4EmbedInjectArgs size mismatch");
     if (@sizeOf(abi.Hix2Qwen4QsaIdxTopkArgs) != 72) @compileError("Hix2Qwen4QsaIdxTopkArgs size mismatch");
-    if (@sizeOf(abi.Hix2Qwen4QsaAttnArgs) != 104) @compileError("Hix2Qwen4QsaAttnArgs size mismatch");
-    if (@sizeOf(abi.Hix2Qwen4QsaAttnSplitArgs) != 112) @compileError("Hix2Qwen4QsaAttnSplitArgs size mismatch");
+    if (@sizeOf(abi.Hix2Qwen4QsaAttnArgs) != 112) @compileError("Hix2Qwen4QsaAttnArgs size mismatch");
+    if (@sizeOf(abi.Hix2Qwen4QsaAttnSplitArgs) != 120) @compileError("Hix2Qwen4QsaAttnSplitArgs size mismatch");
     if (@sizeOf(abi.Hix2Qwen4QsaAttnReduceArgs) != 48) @compileError("Hix2Qwen4QsaAttnReduceArgs size mismatch");
+    if (@sizeOf(abi.Hix2Qwen4QsaKvResolveItem) != 40) @compileError("Hix2Qwen4QsaKvResolveItem size mismatch");
+    if (@sizeOf(abi.Hix2Qwen4QsaKvResolveArgs) != 80) @compileError("Hix2Qwen4QsaKvResolveArgs size mismatch");
+    if (@sizeOf(abi.Hix2Qwen4QsaKvCopyMissesArgs) != 56) @compileError("Hix2Qwen4QsaKvCopyMissesArgs size mismatch");
+    if (@sizeOf(abi.Hix2Qwen4QsaKvStageCopyArgs) != 32) @compileError("Hix2Qwen4QsaKvStageCopyArgs size mismatch");
+    if (@sizeOf(abi.Hix2Qwen4QsaKvResetRingArgs) != 40) @compileError("Hix2Qwen4QsaKvResetRingArgs size mismatch");
     if (@sizeOf(abi.Hix2Qwen4GdnRecurrenceBatchedArgs) != 144) @compileError("Hix2Qwen4GdnRecurrenceBatchedArgs size mismatch");
     if (@sizeOf(abi.Hix2Qwen4GdnRecNormGateFwhtArgs) != 200) @compileError("Hix2Qwen4GdnRecNormGateFwhtArgs size mismatch");
     if (@sizeOf(abi.Hix2Qwen4GdnConvSilu2dArgs) != 48) @compileError("Hix2Qwen4GdnConvSilu2dArgs size mismatch");
@@ -78,12 +85,12 @@ pub const Qwen4GraphKey = struct {
     n_seqs: u16 = 0,
     m_tokens: u8 = 1,
     is_verify: u8 = 0,
-    base_bank: u8 = 0,
     ple_mode: u8 = 0, // 0=none, 1=async (ple_e_va patched), 3=sync
     sampling_mask: u16 = 0,
     sparse_mask: u16 = 0,
     sampling_sig: u64 = 0,
     slots: [GRAPH_MAX_BATCH]u8 = @splat(0xFF),
+    tok_lens: [GRAPH_MAX_BATCH]u8 = @splat(0),
     split_cnts: [GRAPH_MAX_BATCH]u8 = @splat(0),
 };
 
@@ -112,6 +119,8 @@ pub const Qwen4EngineConfig = struct {
     kv_offload_ram_mb: usize = 0,
     kv_offload_ram_slots: usize = 0,
     kv_offload_disk_path: ?[]const u8 = null,
+    kv_resident_tokens: u32 = 0,
+    kv_host_tokens: usize = 0,
     qsa_ws_vram_slots: u32 = 0,
     qsa_ws_indexer_budget_override: u32 = 0,
     decode_snapshot_interval: usize = 512,
@@ -138,11 +147,21 @@ pub const Qwen4Kernels = struct {
     hc_gate_mix: hal.KernelDesc,
     hc_combine: hal.KernelDesc,
     hc_combine_norm: hal.KernelDesc,
+    hc_combine_norm_quant_inj: hal.KernelDesc,
     hc_down_silu_inj: hal.KernelDesc,
     hc_up_gate_mix: hal.KernelDesc,
     hc_inj: hal.KernelDesc,
     hc_up_gate_mix_32x64: hal.KernelDesc,
     hc_up_gate_mix_64x64: hal.KernelDesc,
+    hc_quant_rows_i8: hal.KernelDesc,
+    hc_up_gate_mix_64x64_i8: hal.KernelDesc,
+    hc_up_gate_mix_64x128_i8: hal.KernelDesc,
+    hc_up_gate_mix_64x128_i8_shat8: hal.KernelDesc,
+    hc_down_silu_inj_64x64_4w_i8: hal.KernelDesc,
+    hc_down_splitk_64x128_i8: hal.KernelDesc,
+    hc_down_splitk_64x80_i8: hal.KernelDesc,
+    hc_down_splitk_reduce_f16: hal.KernelDesc,
+    hc_inj_i8: hal.KernelDesc,
     // PLE
     ple_gate: hal.KernelDesc,
     ple_conv_add: hal.KernelDesc,
@@ -181,15 +200,23 @@ pub const Qwen4Kernels = struct {
     qsa_attn_prefill_split: hal.KernelDesc,
     qsa_attn_prefill_bm16: hal.KernelDesc,
     qsa_attn_prefill_bm16_split: hal.KernelDesc,
+    qsa_attn_prefill_bm16_p1: hal.KernelDesc,
+    qsa_attn_prefill_bm16_p1_split: hal.KernelDesc,
     qsa_attn_reduce: hal.KernelDesc,
     qsa_tail_warmup: hal.KernelDesc,
     qsa_miss_plan: hal.KernelDesc,
+    qsa_kv_resolve_meta: hal.KernelDesc,
+    qsa_kv_copy_misses: hal.KernelDesc,
+    qsa_kv_stage_copy: hal.KernelDesc,
+    qsa_kv_reset_ring: hal.KernelDesc,
     // MoE + Embed
     router_topk8: hal.KernelDesc,
     router_logits: hal.KernelDesc,
     router_select: hal.KernelDesc,
     router_select_batch: hal.KernelDesc,
     moe_combine: hal.KernelDesc,
+    moe_combine_ep: hal.KernelDesc,
+    moe_unrot_combine_ep: hal.KernelDesc,
     moe_hc_combine: hal.KernelDesc,
     moe_hc_combine_norm: hal.KernelDesc,
     moe_hc_combine_norm_prefill: hal.KernelDesc,
@@ -197,12 +224,14 @@ pub const Qwen4Kernels = struct {
     embed_inject: hal.KernelDesc,
     // Common ops
     dense_gemv: hal.KernelDesc,
+    dense_gemv_m8: hal.KernelDesc,
     dense_gemm: dense_gemm.Kernels,
     softcap_argmax: hal.KernelDesc,
     softcap_argmax_val: hal.KernelDesc,
     softcap_argmax_part: hal.KernelDesc,
     softcap_argmax_final: hal.KernelDesc,
     sample_logits: hal.KernelDesc,
+    copy_bytes_u32: hal.KernelDesc,
     batch_copy_u32: hal.KernelDesc,
     // HI2 v5.0 & MoE sort
     v5_fwht_quant: hal.KernelDesc,
@@ -236,6 +265,9 @@ pub const Qwen4Kernels = struct {
     v6_gemm_a8: hal.KernelDesc,
     v6_gemm_a8_bm16: hal.KernelDesc,
     v6_gemm_a8_bm64: hal.KernelDesc,
+    v6_gemm_a8_bm32_bn128: hal.KernelDesc,
+    v6_gemm_a8_bm64_bn128: hal.KernelDesc,
+    v6_gemm_a8_bm64_bn128_plain8: hal.KernelDesc,
     v6_gemm_a8_splitk: hal.KernelDesc,
     v6_gemm_a8_bm16_splitk: hal.KernelDesc,
     v6_gemm_a8_bm64_splitk: hal.KernelDesc,
@@ -255,6 +287,25 @@ pub const Qwen4Kernels = struct {
     verify_megakernel_v6: hal.KernelDesc,
     verify_megakernel_tp: hal.KernelDesc,
     verify_megakernel_v6_tp: hal.KernelDesc,
+    verify_megakernel_v6_tp_prof: hal.KernelDesc,
+    verify_attn_slice_v6: hal.KernelDesc,
+    verify_attn_slice_v6_tp: hal.KernelDesc,
+    verify_gdn_slice_v6: hal.KernelDesc,
+    verify_gdn_slice_v6_tp: hal.KernelDesc,
+    verify_gdn_slice_v6_prof: hal.KernelDesc,
+    verify_gdn_slice_v6_tp_prof: hal.KernelDesc,
+    verify_qsa_slice_v6: hal.KernelDesc,
+    verify_qsa_slice_v6_tp: hal.KernelDesc,
+    verify_qsa_slice_v6_prof: hal.KernelDesc,
+    verify_qsa_slice_v6_tp_prof: hal.KernelDesc,
+    verify_lm_slice_v6: hal.KernelDesc,
+    verify_lm_slice_v6_tp: hal.KernelDesc,
+    verify_lm_slice_v6_prof: hal.KernelDesc,
+    verify_lm_slice_v6_tp_prof: hal.KernelDesc,
+    verify_moe_layer_v6: hal.KernelDesc,
+    verify_moe_layer_v6_tp: hal.KernelDesc,
+    verify_moe_layer_v6_prof: hal.KernelDesc,
+    verify_moe_layer_v6_tp_prof: hal.KernelDesc,
     // Wave 2 HI2v5 & MoE sort additions
     moe_sort_hist: hal.KernelDesc,
     moe_sort_scatter: hal.KernelDesc,
@@ -270,9 +321,14 @@ pub const Qwen4Kernels = struct {
     mtp_moe_gate_up: hal.KernelDesc,
     mtp_moe_down: hal.KernelDesc,
     mtp_dense_w8a16: hal.KernelDesc,
+    mtp_dense_w8a16_prefill: hal.KernelDesc,
     mtp_moe_gate_up_w8a16: hal.KernelDesc,
     mtp_moe_down_w8a16: hal.KernelDesc,
     mtp_q4_lm_argmax_part: hal.KernelDesc,
+    mtp_embed_gemma_norm: hal.KernelDesc,
+    mtp_dense_gate_up_swiglu_w8a16: hal.KernelDesc,
+    mtp_draft_mega: hal.KernelDesc,
+    mtp_draft_mega_tp: hal.KernelDesc,
     // DFlash2 speculative drafter kernels
     dflash2: DFlash2Kernels,
 };
@@ -307,6 +363,7 @@ pub fn loadQwen4KernelsForDev(
     const gdn_mod = try device.loadHsacoFile(allocator, io, dev_idx, hsaco_dir, "qwen4_gdn.hsaco");
     const qsa_mod = try device.loadHsacoFile(allocator, io, dev_idx, hsaco_dir, "qwen4_qsa.hsaco");
     const qsa_ws_mod = try device.loadHsacoFile(allocator, io, dev_idx, hsaco_dir, "qwen4_qsa_ws.hsaco");
+    const qsa_kvstream_mod = try device.loadHsacoFile(allocator, io, dev_idx, hsaco_dir, "qwen4_qsa_kvstream.hsaco");
     const moe_mod = try device.loadHsacoFile(allocator, io, dev_idx, hsaco_dir, "qwen4_moe.hsaco");
     const common_mod = try device.loadHsacoFile(allocator, io, dev_idx, hsaco_dir, "common_ops.hsaco");
     const dgemm_mod = try device.loadHsacoFile(allocator, io, dev_idx, hsaco_dir, "dense_gemm.hsaco");
@@ -315,9 +372,30 @@ pub fn loadQwen4KernelsForDev(
     const pa8_mod = try device.loadHsacoFile(allocator, io, dev_idx, hsaco_dir, "hi2_prefill_a8.hsaco");
     const mega_mod = try device.loadHsacoFile(allocator, io, dev_idx, hsaco_dir, "qwen4_megakernel.hsaco");
     const verify_mega_mod = try device.loadHsacoFile(allocator, io, dev_idx, hsaco_dir, "qwen4_verify_megakernel.hsaco");
+    const verify_moe_mod = try device.loadHsacoFile(allocator, io, dev_idx, hsaco_dir, "qwen4_verify_moe.hsaco");
     const qvis_mod = try device.loadHsacoFile(allocator, io, dev_idx, hsaco_dir, "qwen4_vision.hsaco");
     const mtp_mod = try device.loadHsacoFile(allocator, io, dev_idx, hsaco_dir, "qwen4_mtp.hsaco");
+    const mtp_mega_mod = try device.loadHsacoFile(allocator, io, dev_idx, hsaco_dir, "qwen4_mtp_megakernel.hsaco");
     const df2_mod = try device.loadHsacoFile(allocator, io, dev_idx, hsaco_dir, "dflash2.hsaco");
+    const verify_attn_slice_v6 = try device.getKernel(verify_mega_mod, "hix2_qwen4_verify_attn_slice_v6");
+    const verify_attn_slice_v6_tp = try device.getKernel(verify_mega_mod, "hix2_qwen4_verify_attn_slice_v6_tp");
+    const verify_moe_layer_v6 = try device.getKernel(verify_moe_mod, "hix2_qwen4_verify_moe_layer_v6");
+    const verify_moe_layer_v6_tp = try device.getKernel(verify_moe_mod, "hix2_qwen4_verify_moe_layer_v6_tp");
+    const zero_kern = std.mem.zeroes(hal.KernelDesc);
+    const verify_gdn_slice_v6 = device.getKernel(verify_mega_mod, "hix2_qwen4_verify_gdn_slice_v6") catch zero_kern;
+    const verify_gdn_slice_v6_tp = device.getKernel(verify_mega_mod, "hix2_qwen4_verify_gdn_slice_v6_tp") catch zero_kern;
+    const verify_gdn_slice_v6_prof = device.getKernel(verify_mega_mod, "hix2_qwen4_verify_gdn_slice_v6_prof") catch zero_kern;
+    const verify_gdn_slice_v6_tp_prof = device.getKernel(verify_mega_mod, "hix2_qwen4_verify_gdn_slice_v6_tp_prof") catch zero_kern;
+    const verify_qsa_slice_v6 = device.getKernel(verify_mega_mod, "hix2_qwen4_verify_qsa_slice_v6") catch zero_kern;
+    const verify_qsa_slice_v6_tp = device.getKernel(verify_mega_mod, "hix2_qwen4_verify_qsa_slice_v6_tp") catch zero_kern;
+    const verify_qsa_slice_v6_prof = device.getKernel(verify_mega_mod, "hix2_qwen4_verify_qsa_slice_v6_prof") catch zero_kern;
+    const verify_qsa_slice_v6_tp_prof = device.getKernel(verify_mega_mod, "hix2_qwen4_verify_qsa_slice_v6_tp_prof") catch zero_kern;
+    const verify_lm_slice_v6 = device.getKernel(verify_mega_mod, "hix2_qwen4_verify_lm_slice_v6") catch zero_kern;
+    const verify_lm_slice_v6_tp = device.getKernel(verify_mega_mod, "hix2_qwen4_verify_lm_slice_v6_tp") catch zero_kern;
+    const verify_lm_slice_v6_prof = device.getKernel(verify_mega_mod, "hix2_qwen4_verify_lm_slice_v6_prof") catch zero_kern;
+    const verify_lm_slice_v6_tp_prof = device.getKernel(verify_mega_mod, "hix2_qwen4_verify_lm_slice_v6_tp_prof") catch zero_kern;
+    const verify_moe_layer_v6_prof = device.getKernel(verify_moe_mod, "hix2_qwen4_verify_moe_layer_v6_prof") catch verify_moe_layer_v6;
+    const verify_moe_layer_v6_tp_prof = device.getKernel(verify_moe_mod, "hix2_qwen4_verify_moe_layer_v6_tp_prof") catch verify_moe_layer_v6_tp;
 
     return .{
         .hc_expand = try device.getKernel(hc_mod, "hix2_qwen4_hc_expand_f16"),
@@ -326,11 +404,21 @@ pub fn loadQwen4KernelsForDev(
         .hc_gate_mix = try device.getKernel(hc_mod, "hix2_qwen4_hc_gate_mix_f16"),
         .hc_combine = try device.getKernel(hc_mod, "hix2_qwen4_hc_combine_f16"),
         .hc_combine_norm = try device.getKernel(hc_mod, "hix2_qwen4_hc_combine_norm_f16"),
+        .hc_combine_norm_quant_inj = try device.getKernel(hc_mod, "hix2_qwen4_hc_combine_norm_quant_inj_f16"),
         .hc_down_silu_inj = try device.getKernel(hc_mod, "hix2_qwen4_hc_down_silu_inj_f16"),
         .hc_up_gate_mix = try device.getKernel(hc_mod, "hix2_qwen4_hc_up_gate_mix_f16"),
         .hc_inj = try device.getKernel(hc_mod, "hix2_qwen4_hc_inj_f16"),
         .hc_up_gate_mix_32x64 = try device.getKernel(hc_mod, "hix2_qwen4_hc_up_gate_mix_32x64_f16"),
         .hc_up_gate_mix_64x64 = try device.getKernel(hc_mod, "hix2_qwen4_hc_up_gate_mix_64x64_f16"),
+        .hc_quant_rows_i8 = try device.getKernel(hc_mod, "hix2_qwen4_hc_quant_rows_i8"),
+        .hc_up_gate_mix_64x64_i8 = try device.getKernel(hc_mod, "hix2_qwen4_hc_up_gate_mix_64x64_i8"),
+            .hc_up_gate_mix_64x128_i8 = try device.getKernel(hc_mod, "hix2_qwen4_hc_up_gate_mix_64x128_i8"),
+            .hc_up_gate_mix_64x128_i8_shat8 = try device.getKernel(hc_mod, "hix2_qwen4_hc_up_gate_mix_64x128_i8_shat8"),
+        .hc_down_silu_inj_64x64_4w_i8 = try device.getKernel(hc_mod, "hix2_qwen4_hc_down_silu_inj_64x64_4w_i8"),
+        .hc_down_splitk_64x128_i8 = try device.getKernel(hc_mod, "hix2_qwen4_hc_down_splitk_64x128_i8"),
+        .hc_down_splitk_64x80_i8 = try device.getKernel(hc_mod, "hix2_qwen4_hc_down_splitk_64x80_i8"),
+        .hc_down_splitk_reduce_f16 = try device.getKernel(hc_mod, "hix2_qwen4_hc_down_splitk_reduce_f16"),
+        .hc_inj_i8 = try device.getKernel(hc_mod, "hix2_qwen4_hc_inj_i8"),
         .ple_gate = try device.getKernel(ple_mod, "hix2_qwen4_ple_gate_f16"),
         .ple_conv_add = try device.getKernel(ple_mod, "hix2_qwen4_ple_conv_add_f16"),
         .ple_conv_update_state = try device.getKernel(ple_mod, "hix2_qwen4_ple_conv_update_state_f16"),
@@ -366,26 +454,36 @@ pub fn loadQwen4KernelsForDev(
         .qsa_attn_prefill_split = try device.getKernel(qsa_mod, "hix2_qwen4_qsa_attn_prefill_split_f16"),
         .qsa_attn_prefill_bm16 = try device.getKernel(qsa_mod, "hix2_qwen4_qsa_attn_prefill_bm16_f16"),
         .qsa_attn_prefill_bm16_split = try device.getKernel(qsa_mod, "hix2_qwen4_qsa_attn_prefill_bm16_split_f16"),
+        .qsa_attn_prefill_bm16_p1 = try device.getKernel(qsa_mod, "hix2_qwen4_qsa_attn_prefill_bm16_p1_f16"),
+        .qsa_attn_prefill_bm16_p1_split = try device.getKernel(qsa_mod, "hix2_qwen4_qsa_attn_prefill_bm16_p1_split_f16"),
         .qsa_attn_reduce = try device.getKernel(qsa_mod, "hix2_qwen4_qsa_attn_reduce_f16"),
         .qsa_tail_warmup = try device.getKernel(qsa_ws_mod, "hix2_qwen4_qsa_tail_union_warmup"),
         .qsa_miss_plan = try device.getKernel(qsa_ws_mod, "hix2_qwen4_qsa_miss_plan"),
+        .qsa_kv_resolve_meta = try device.getKernel(qsa_kvstream_mod, "hix2_qwen4_qsa_kv_resolve_meta"),
+        .qsa_kv_copy_misses = try device.getKernel(qsa_kvstream_mod, "hix2_qwen4_qsa_kv_copy_misses"),
+        .qsa_kv_stage_copy = try device.getKernel(qsa_kvstream_mod, "hix2_qwen4_qsa_kv_stage_copy"),
+        .qsa_kv_reset_ring = try device.getKernel(qsa_kvstream_mod, "hix2_qwen4_qsa_kv_reset_ring"),
         .router_topk8 = try device.getKernel(moe_mod, "hix2_qwen4_router_topk8_f32"),
         .router_logits = try device.getKernel(moe_mod, "hix2_qwen4_router_logits_f32"),
         .router_select = try device.getKernel(moe_mod, "hix2_qwen4_router_select_f32"),
         .router_select_batch = try device.getKernel(moe_mod, "hix2_qwen4_router_select_batch_f32"),
         .moe_combine = try device.getKernel(moe_mod, "hix2_qwen4_moe_combine_f16"),
+        .moe_combine_ep = try device.getKernel(moe_mod, "hix2_qwen4_moe_combine_ep_f16"),
+        .moe_unrot_combine_ep = try device.getKernel(moe_mod, "hix2_qwen4_moe_unrot_combine_ep_f16"),
         .moe_hc_combine = try device.getKernel(moe_mod, "hix2_qwen4_moe_hc_combine_f16"),
         .moe_hc_combine_norm = try device.getKernel(moe_mod, "hix2_qwen4_moe_hc_combine_norm_f16"),
         .moe_hc_combine_norm_prefill = try device.getKernel(moe_mod, "hix2_qwen4_moe_hc_combine_norm_prefill_f16"),
         .embed_int8 = try device.getKernel(moe_mod, "hix2_qwen4_embed_int8_f16"),
         .embed_inject = try device.getKernel(qvis_mod, "hix2_qwen4_embed_inject_f16"),
         .dense_gemv = try device.getKernel(common_mod, "hix2_dense_gemv_f16"),
+        .dense_gemv_m8 = try device.getKernel(common_mod, "hix2_dense_gemv_f16_m8"),
         .dense_gemm = try dense_gemm.Kernels.load(device, dgemm_mod),
         .softcap_argmax = try device.getKernel(common_mod, "hix2_softcap_argmax_f32"),
         .softcap_argmax_val = try device.getKernel(common_mod, "hix2_softcap_argmax_val_f32"),
         .softcap_argmax_part = try device.getKernel(common_mod, "hix2_softcap_argmax_part_f32"),
         .softcap_argmax_final = try device.getKernel(common_mod, "hix2_softcap_argmax_final_f32"),
         .sample_logits = try device.getKernel(common_mod, "hix2_sample_logits_f32"),
+        .copy_bytes_u32 = try device.getKernel(common_mod, "hix2_copy_bytes_u32"),
         .batch_copy_u32 = try device.getKernel(common_mod, "hix2_batch_copy_u32"),
         .v5_fwht_quant = try device.getKernel(v5_mod, "hix2_v5_fwht_quant_i8"),
         .v5_fwht_quant_multirow = try device.getKernel(v5_mod, "hix2_v5_fwht_quant_i8_multirow"),
@@ -417,6 +515,9 @@ pub fn loadQwen4KernelsForDev(
         .v6_gemm_a8 = try device.getKernel(v6_mod, "hix2_v6_gemm_a8"),
         .v6_gemm_a8_bm16 = try device.getKernel(v6_mod, "hix2_v6_gemm_a8_bm16"),
         .v6_gemm_a8_bm64 = try device.getKernel(v6_mod, "hix2_v6_gemm_a8_bm64"),
+        .v6_gemm_a8_bm32_bn128 = try device.getKernel(v6_mod, "hix2_v6_gemm_a8_bm32_bn128"),
+        .v6_gemm_a8_bm64_bn128 = try device.getKernel(v6_mod, "hix2_v6_gemm_a8_bm64_bn128"),
+        .v6_gemm_a8_bm64_bn128_plain8 = try device.getKernel(v6_mod, "hix2_v6_gemm_a8_bm64_bn128_plain8"),
         .v6_gemm_a8_splitk = try device.getKernel(v6_mod, "hix2_v6_gemm_a8_splitk"),
         .v6_gemm_a8_bm16_splitk = try device.getKernel(v6_mod, "hix2_v6_gemm_a8_bm16_splitk"),
         .v6_gemm_a8_bm64_splitk = try device.getKernel(v6_mod, "hix2_v6_gemm_a8_bm64_splitk"),
@@ -435,6 +536,25 @@ pub fn loadQwen4KernelsForDev(
         .verify_megakernel_v6 = try device.getKernel(verify_mega_mod, "hix2_qwen4_verify_megakernel_v6"),
         .verify_megakernel_tp = try device.getKernel(verify_mega_mod, "hix2_qwen4_verify_megakernel_tp"),
         .verify_megakernel_v6_tp = try device.getKernel(verify_mega_mod, "hix2_qwen4_verify_megakernel_v6_tp"),
+        .verify_megakernel_v6_tp_prof = try device.getKernel(verify_mega_mod, "hix2_qwen4_verify_megakernel_v6_tp_prof"),
+        .verify_attn_slice_v6 = verify_attn_slice_v6,
+        .verify_attn_slice_v6_tp = verify_attn_slice_v6_tp,
+        .verify_gdn_slice_v6 = verify_gdn_slice_v6,
+        .verify_gdn_slice_v6_tp = verify_gdn_slice_v6_tp,
+        .verify_gdn_slice_v6_prof = verify_gdn_slice_v6_prof,
+        .verify_gdn_slice_v6_tp_prof = verify_gdn_slice_v6_tp_prof,
+        .verify_qsa_slice_v6 = verify_qsa_slice_v6,
+        .verify_qsa_slice_v6_tp = verify_qsa_slice_v6_tp,
+        .verify_qsa_slice_v6_prof = verify_qsa_slice_v6_prof,
+        .verify_qsa_slice_v6_tp_prof = verify_qsa_slice_v6_tp_prof,
+        .verify_lm_slice_v6 = verify_lm_slice_v6,
+        .verify_lm_slice_v6_tp = verify_lm_slice_v6_tp,
+        .verify_lm_slice_v6_prof = verify_lm_slice_v6_prof,
+        .verify_lm_slice_v6_tp_prof = verify_lm_slice_v6_tp_prof,
+        .verify_moe_layer_v6 = verify_moe_layer_v6,
+        .verify_moe_layer_v6_tp = verify_moe_layer_v6_tp,
+        .verify_moe_layer_v6_prof = verify_moe_layer_v6_prof,
+        .verify_moe_layer_v6_tp_prof = verify_moe_layer_v6_tp_prof,
         .moe_sort_hist = try device.getKernel(moe_mod, "hix2_qwen4_moe_sort_hist"),
         .moe_sort_scatter = try device.getKernel(moe_mod, "hix2_qwen4_moe_sort_scatter"),
         .moe_sort_tiles_1cta = try device.getKernel(moe_mod, "hix2_qwen4_moe_sort_tiles_1cta"),
@@ -448,9 +568,14 @@ pub fn loadQwen4KernelsForDev(
         .mtp_moe_gate_up = try device.getKernel(mtp_mod, "hix2_qwen4_mtp_moe_gate_up_swiglu_f16"),
         .mtp_moe_down = try device.getKernel(mtp_mod, "hix2_qwen4_mtp_moe_down_f16"),
         .mtp_dense_w8a16 = try device.getKernel(mtp_mod, "hix2_qwen4_mtp_dense_w8a16"),
+        .mtp_dense_w8a16_prefill = try device.getKernel(mtp_mod, "hix2_qwen4_mtp_dense_w8a16_prefill"),
         .mtp_moe_gate_up_w8a16 = try device.getKernel(mtp_mod, "hix2_qwen4_mtp_moe_gate_up_swiglu_w8a16"),
         .mtp_moe_down_w8a16 = try device.getKernel(mtp_mod, "hix2_qwen4_mtp_moe_down_w8a16"),
         .mtp_q4_lm_argmax_part = try device.getKernel(mtp_mod, "hix2_qwen4_mtp_q4_lm_argmax_part"),
+        .mtp_embed_gemma_norm = try device.getKernel(mtp_mod, "hix2_qwen4_mtp_embed_gemma_norm_f16"),
+        .mtp_dense_gate_up_swiglu_w8a16 = try device.getKernel(mtp_mod, "hix2_qwen4_mtp_dense_gate_up_swiglu_w8a16"),
+        .mtp_draft_mega = try device.getKernel(mtp_mega_mod, "hix2_qwen4_mtp_draft_mega"),
+        .mtp_draft_mega_tp = try device.getKernel(mtp_mega_mod, "hix2_qwen4_mtp_draft_mega_tp"),
         .dflash2 = .{
             .hc_mean = try device.getKernel(df2_mod, "hix2_dflash2_hc_mean_f16"),
             .embed_rmsnorm = try device.getKernel(df2_mod, "hix2_dflash2_embed_rmsnorm_f16"),
@@ -548,7 +673,11 @@ pub const LayerAttentionWeights = union(enum) {
 pub const LayerHcWeights = struct {
     norm: arena_mod.VramSlice,
     down: arena_mod.VramSlice,
+    down_i8: arena_mod.VramSlice = .{ .va = 0, .offset = 0, .size = 0 },
+    down_sc: arena_mod.VramSlice = .{ .va = 0, .offset = 0, .size = 0 },
     up: arena_mod.VramSlice,
+    up_i8: arena_mod.VramSlice = .{ .va = 0, .offset = 0, .size = 0 },
+    up_sc: arena_mod.VramSlice = .{ .va = 0, .offset = 0, .size = 0 },
     inj: arena_mod.VramSlice,
 };
 
@@ -869,6 +998,12 @@ pub const Qwen4ShardingPlan = struct {
     max_inter_local: u32,
     moe_w13_part_off: u32,
     moe_w2_k_lo: u32,
+    moe_ep: bool,
+    moe_ep_world: u32,
+    moe_ep_rank: u32,
+    n_routed_experts_local: u32,
+    tp_inter_local: u32,
+    tp_moe_off: u32,
     sh_inter_local: u32,
     max_sh_inter_local: u32,
     moe_sh_off: u32,
@@ -879,10 +1014,15 @@ pub const Qwen4ShardingPlan = struct {
     lm_block_hi: u32,
     // HyperConnections
     hc_sharded: bool,
+    hc_hybrid: bool,
     hc_r_local: u32,
     hc_r_off: u32,
     hc_h_local: u32,
     hc_h_off: u32,
+    hc_r_shard: u32,
+    hc_r_shard_off: u32,
+    hc_h_shard: u32,
+    hc_h_shard_off: u32,
 
     pub const InterShard = struct {
         off: u32,
@@ -925,6 +1065,7 @@ pub const Qwen4ShardingPlan = struct {
     }
 
     pub fn moeShardForLayer(self: Qwen4ShardingPlan, mc: *const model_config.ModelConfig, layer_idx: usize) InterShard {
+        if (self.moe_ep) return .{ .off = 0, .len = mc.intermediate_size };
         return computeInterShard(mc.intermediate_size, self.tp_world, self.tp_rank, self.inter_k_align, @intCast(layer_idx)) catch unreachable;
     }
 
@@ -965,11 +1106,26 @@ pub const Qwen4ShardingPlan = struct {
         };
     }
 
-    pub fn init(mc: *const model_config.ModelConfig, tp_world: u32, tp_rank: u32) !Qwen4ShardingPlan {
-        return initWithOptions(mc, tp_world, tp_rank, true);
+    pub const ShardingOptions = struct {
+        allow_hc_shard: bool = true,
+        allow_moe_ep: bool = false,
+    };
+
+    pub fn resolveAllowMoeEp(mc: *const model_config.ModelConfig, tp_world: u32) bool {
+        if (tp_world <= 1) return false;
+        if (!mc.quant_format.isHi2V6()) return false;
+        if (mc.n_routed_experts == 0 or (mc.n_routed_experts % tp_world) != 0) return false;
+        if (std.c.getenv("HIX2_QWEN4_MOE_EP")) |raw| {
+            if (std.mem.eql(u8, std.mem.sliceTo(raw, 0), "0")) return false;
+        }
+        return true;
     }
 
-    pub fn initWithOptions(mc: *const model_config.ModelConfig, tp_world: u32, tp_rank: u32, allow_hc_shard: bool) !Qwen4ShardingPlan {
+    pub fn init(mc: *const model_config.ModelConfig, tp_world: u32, tp_rank: u32) !Qwen4ShardingPlan {
+        return initWithOptions(mc, tp_world, tp_rank, .{});
+    }
+
+    pub fn initWithOptions(mc: *const model_config.ModelConfig, tp_world: u32, tp_rank: u32, opts: ShardingOptions) !Qwen4ShardingPlan {
         if (tp_world != 1 and tp_world != 2 and tp_world != 4) return error.InvalidTpWorld;
         if (tp_rank >= tp_world) return error.InvalidTpRank;
 
@@ -1026,14 +1182,24 @@ pub const Qwen4ShardingPlan = struct {
             }
         }
 
+        const moe_ep = opts.allow_moe_ep and (tp_world > 1) and mc.quant_format.isHi2V6() and
+            (mc.n_routed_experts > 0) and ((mc.n_routed_experts % tp_world) == 0);
+        const moe_ep_world: u32 = if (moe_ep) tp_world else 1;
+        const moe_ep_rank: u32 = if (moe_ep) tp_rank else 0;
+        const n_routed_experts_local: u32 = if (moe_ep) mc.n_routed_experts / tp_world else mc.n_routed_experts;
+
         const lm = try computeVocabShard(mc.vocab_size, tp_world, tp_rank, mc.hi2_rot_out);
-        const hc_sharded = allow_hc_shard and (tp_world > 1) and
+        const hc_shard_eligible = (tp_world > 1) and
             (mc.hc_lowrank <= 512) and (mc.hc_count <= 8) and
             (mc.hc_lowrank >= tp_world) and ((mc.hc_lowrank % tp_world) == 0) and
             (mc.hidden_size >= tp_world) and ((mc.hidden_size % tp_world) == 0) and
             (((mc.hc_lowrank / tp_world) & 7) == 0) and (((mc.hidden_size / tp_world) & 7) == 0);
-        const hc_r_loc: u32 = if (hc_sharded) mc.hc_lowrank / tp_world else mc.hc_lowrank;
-        const hc_h_loc: u32 = if (hc_sharded) mc.hidden_size / tp_world else mc.hidden_size;
+        const hc_sharded = opts.allow_hc_shard and hc_shard_eligible;
+        const hc_hybrid = (!hc_sharded) and hc_shard_eligible;
+        const hc_r_shard: u32 = if (hc_shard_eligible) mc.hc_lowrank / tp_world else mc.hc_lowrank;
+        const hc_h_shard: u32 = if (hc_shard_eligible) mc.hidden_size / tp_world else mc.hidden_size;
+        const hc_r_loc: u32 = if (hc_sharded) hc_r_shard else mc.hc_lowrank;
+        const hc_h_loc: u32 = if (hc_sharded) hc_h_shard else mc.hidden_size;
         return .{
             .tp_world = tp_world,
             .tp_rank = tp_rank,
@@ -1061,10 +1227,16 @@ pub const Qwen4ShardingPlan = struct {
             .qsa_o_k_lo = tp_rank * qsa_o_k_slice,
             .qsa_o_k_slice = qsa_o_k_slice,
             .inter_k_align = k_align,
-            .inter_local = moe0.len,
-            .max_inter_local = max_inter_loc,
-            .moe_w13_part_off = moe0.off,
-            .moe_w2_k_lo = moe0.off,
+            .inter_local = if (moe_ep) inter else moe0.len,
+            .max_inter_local = if (moe_ep) inter else max_inter_loc,
+            .moe_w13_part_off = if (moe_ep) 0 else moe0.off,
+            .moe_w2_k_lo = if (moe_ep) 0 else moe0.off,
+            .moe_ep = moe_ep,
+            .moe_ep_world = moe_ep_world,
+            .moe_ep_rank = moe_ep_rank,
+            .n_routed_experts_local = n_routed_experts_local,
+            .tp_inter_local = moe0.len,
+            .tp_moe_off = moe0.off,
             .sh_inter_local = sh0.len,
             .max_sh_inter_local = max_sh_inter_loc,
             .moe_sh_off = sh0.off,
@@ -1073,10 +1245,15 @@ pub const Qwen4ShardingPlan = struct {
             .lm_block_lo = lm.block_lo,
             .lm_block_hi = lm.block_hi,
             .hc_sharded = hc_sharded,
+            .hc_hybrid = hc_hybrid,
             .hc_r_local = hc_r_loc,
             .hc_r_off = if (hc_sharded) tp_rank * hc_r_loc else 0,
             .hc_h_local = hc_h_loc,
             .hc_h_off = if (hc_sharded) tp_rank * hc_h_loc else 0,
+            .hc_r_shard = hc_r_shard,
+            .hc_r_shard_off = if (hc_shard_eligible) tp_rank * hc_r_shard else 0,
+            .hc_h_shard = hc_h_shard,
+            .hc_h_shard_off = if (hc_shard_eligible) tp_rank * hc_h_shard else 0,
         };
     }
 };
@@ -1216,7 +1393,10 @@ pub fn computePerSlotStateBytesTp(
     kv_mode: KvPagerMod.KvCacheMode,
     tp_world: u32,
 ) usize {
-    const sh = Qwen4ShardingPlan.init(mc, tp_world, 0) catch Qwen4ShardingPlan.init(mc, 1, 0) catch unreachable;
+    const sh = Qwen4ShardingPlan.initWithOptions(mc, tp_world, 0, .{
+        .allow_hc_shard = true,
+        .allow_moe_ep = Qwen4ShardingPlan.resolveAllowMoeEp(mc, tp_world),
+    }) catch Qwen4ShardingPlan.init(mc, 1, 0) catch unreachable;
     const H: usize = @intCast(mc.hidden_size);
     const HC: usize = @intCast(mc.hc_count);
     const HCH: usize = HC * H;
@@ -1279,7 +1459,10 @@ pub fn computeScratchSizesTp(
     max_active_seqs: usize,
     tp_world: u32,
 ) [65 + v5_splitk_slots]usize {
-    const sh = Qwen4ShardingPlan.init(mc, tp_world, 0) catch Qwen4ShardingPlan.init(mc, 1, 0) catch unreachable;
+    const sh = Qwen4ShardingPlan.initWithOptions(mc, tp_world, 0, .{
+        .allow_hc_shard = true,
+        .allow_moe_ep = Qwen4ShardingPlan.resolveAllowMoeEp(mc, tp_world),
+    }) catch Qwen4ShardingPlan.init(mc, 1, 0) catch unreachable;
     const max_s: usize = @max(max_active_seqs, 1);
     const max_split_toks: usize = @max(@min(max_m, @max(max_s * 4, 32)), 4);
     const H: usize = @intCast(mc.hidden_size);
@@ -1304,6 +1487,11 @@ pub fn computeScratchSizesTp(
     const max_sel: usize = @max(@as(usize, 1), @as(usize, @intCast(mc.indexer_budget)) / i_comp);
     const max_pairs: usize = max_m * top_k;
     const max_ctas: usize = moeMaxCtas(@intCast(max_pairs), @intCast(n_exp), 16);
+    const cta_group_elems: usize = if (max_pairs > 128) 128 else max_pairs;
+    const cta_scratch_bytes: usize = @max(
+        max_ctas * @sizeOf(abi.Hix2MoeCtaInfo),
+        cta_group_elems * @sizeOf(abi.Hix2MoeUniqueGroup),
+    );
     const qsa_score_stride = max_seq / i_comp + 1;
     const x_i8_max_cols = @max(H, @max(c_gdn, @max(h_q * 2 * D, @max(h_q * D, @max(inter, sh_inter)))));
     const num_ple = @max(@as(usize, 1), countPleLayers(mc));
@@ -1318,8 +1506,8 @@ pub fn computeScratchSizesTp(
         max_m * HCH * 2,
         max_m * HCH * 2,
         max_m * R_hc * 2,
-        max_m * @as(usize, sh.hc_r_local) * 2, // hc_u_shard
-        max_m * @as(usize, sh.hc_h_local) * 2, // hc_out_shard
+        if (sh.hc_sharded or sh.hc_hybrid) max_m * @as(usize, sh.hc_r_shard) * 2 else 64, // hc_u_shard
+        if (sh.hc_sharded or sh.hc_hybrid) max_m * @as(usize, sh.hc_h_shard) * 2 else 64, // hc_out_shard
         max_m * HC * 2,
         max_m * H * 2,
         max_m * H * 2,
@@ -1351,7 +1539,7 @@ pub fn computeScratchSizesTp(
         max_pairs * 4,
         max_pairs * 4,
         max_pairs * 4,
-        max_ctas * @sizeOf(abi.Hix2MoeCtaInfo),
+        cta_scratch_bytes,
         64,
         max_pairs * x_i8_max_cols,
         max_pairs * 4,
@@ -1375,7 +1563,7 @@ pub fn computeScratchSizesTp(
         hi2_v5.V5_SPLITK_MAX_ELEMS * 4,
         hi2_v5.V5_SPLITK_MAX_ELEMS * 4,
         hi2_v5.V5_SPLITK_MAX_ELEMS * 4,
-        4 * 1024 * 1024, // dense_sk_partial
+        16 * 1024 * 1024, // dense_sk_partial
         @max(top_k, 8) * 4,
         @max(top_k, 8) * 4,
     };

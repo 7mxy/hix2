@@ -40,6 +40,7 @@ const qwen4_runner = @import("model/qwen4/runner.zig");
 const qwen4_e2e_test = @import("model/qwen4/e2e_test.zig");
 const qwen4_vision_test = @import("model/qwen4/vision_test.zig");
 const qwen4_tp_test = @import("model/qwen4/tp_test.zig");
+const qwen4_kernel_bench = @import("model/qwen4/kernel_bench.zig");
 const lfm3_test = @import("model/lfm3/test_ops.zig");
 const lfm3_golden = @import("model/lfm3/golden_test.zig");
 const lfm3_vision_test = @import("model/lfm3/vision_test.zig");
@@ -72,7 +73,6 @@ const cli_args = @import("cli/args.zig");
 const cli_suites = @import("cli/suites.zig");
 const cli_serve = @import("cli/serve.zig");
 const cli_graphs_bench = @import("cli/graphs_bench.zig");
-const cli_quality = @import("cli/quality.zig");
 
 const nowNs = util_mod.common.nowNs;
 
@@ -151,6 +151,8 @@ fn makeCommonServeOpts(
         .max_seq_len_opt = cli.max_seq_len_opt,
         .max_active_seqs = cli.max_active_seqs,
         .ram_budget_mb = cli.ram_budget_mb,
+        .kv_resident_tokens = cli.kv_resident_tokens,
+        .kv_host_tokens = cli.kv_host_tokens,
         .spill_dir = cli.spill_dir,
         .speculator_mode = cli.speculator_mode,
         .mtp_model_spec = cli.mtp_model_spec,
@@ -186,20 +188,6 @@ pub fn main(init: std.process.Init) !void {
     if (cli.show_help) {
         try cli_args.printUsage(cli.command, out);
         return;
-    }
-
-    // Quality input validation (tokenizer/corpus/empty text) must fail before any GPU init.
-    var quality_inputs: ?cli_quality.Inputs = null;
-    defer if (quality_inputs) |*qi| qi.deinit(allocator);
-    if (cli.command == .quality) {
-        quality_inputs = try cli_quality.loadInputs(
-            allocator,
-            io,
-            cli.tokenizer_path.?,
-            cli.quality_text_path.?,
-            cli.quality_max_tokens_opt,
-            out,
-        );
     }
 
     const run_smoke = cli.run_smoke;
@@ -322,10 +310,6 @@ pub fn main(init: std.process.Init) !void {
     const hsaco_dir = resolveHsacoDir(io, cli.hsaco_dir_opt);
     const gpu_list = try cli_args.resolveGpuList(&cli, allocator, out);
     defer allocator.free(gpu_list);
-    if (cli.command == .quality and gpu_list.len != 1) {
-        try out.print("Error: 'hix2 quality' supports exactly one GPU via --gpus <N> (got '{s}')\n", .{cli.gpus_csv orelse ""});
-        return error.InvalidArgs;
-    }
 
     var cpu_dev_opt: ?*cpu_hal.CpuHal = null;
     const device = switch (cli.backend_kind) {
@@ -666,7 +650,6 @@ pub fn main(init: std.process.Init) !void {
         }
         const q4_max_seq: u32 = @intCast(cli.max_seq_len_opt orelse @min(@as(usize, 8192), active_model_cfg.max_position_embeddings));
         const q4_chunk: u32 = @intCast(cli.prefill_chunk_opt orelse 256);
-        const q4_kv_mode = cli.kv_cache_mode_opt orelse .fp16;
         const want_q4_df2: bool = (cli.speculator_mode == .dflash2);
         const df2_spec_path: ?[]const u8 = cli.dflash2_model_spec orelse cli.mtp_model_spec;
         if (want_q4_df2 and df2_spec_path == null) {
@@ -675,6 +658,19 @@ pub fn main(init: std.process.Init) !void {
         }
         const want_q4_mtp: bool = (cli.speculator_mode == .auto or cli.speculator_mode == .mtp) and
             (cli.mtp_model_spec != null or try qwen4_runner.weights.packHasMtp(allocator, pfp));
+        const q4_kv_mode = cli.kv_cache_mode_opt orelse try cli_serve.resolveQwen4TestKvMode(
+            allocator,
+            io,
+            topo,
+            cli.tp_world,
+            cli.gpu_mem_util,
+            pfp,
+            q4_max_seq,
+            q4_chunk,
+            want_q4_mtp,
+            want_q4_df2,
+            df2_spec_path,
+        );
         var q4_est_t = try qwen4_runner.weights.estimateServingVramFromPackTpWithSpec(allocator, pfp, q4_max_seq, q4_chunk, 0, q4_kv_mode, cli.tp_world, want_q4_mtp);
         if (want_q4_df2) {
             try qwen4_runner.weights.addDFlash2VramEstimate(allocator, &q4_est_t, pfp, q4_max_seq, q4_chunk, cli.tp_world, df2_spec_path);
@@ -703,6 +699,7 @@ pub fn main(init: std.process.Init) !void {
             .common = makeCommonServeOpts(allocator, io, device, q, hsaco_dir, topo, mem_kind, pack_file_path, tokenizer_path, served_model_name, active_model_cfg, default_eos_id, gpu_list, cli),
             .sig = &sig,
             .kv_cache_mode = cli.kv_cache_mode_opt orelse .fp16,
+            .auto_kv_mode = (cli.kv_cache_mode_opt == null),
         }, out);
     }
 
@@ -762,21 +759,8 @@ pub fn main(init: std.process.Init) !void {
     if (cli.run_bench_lfm3) {
         try lfm3_bench.runBench(allocator, io, device, q, &sig, hsaco_dir, mem_kind, pack_file_path orelse return error.InvalidArgs, @intCast(cli.prefill_len), cli.iters, cli.bench_profile, out);
     }
-    if (cli.command == .quality) {
-        _ = try cli_quality.run(
-            allocator,
-            io,
-            device,
-            q,
-            &sig,
-            hsaco_dir,
-            mem_kind,
-            cli.quality_base_path.?,
-            cli.quality_quant_path.?,
-            quality_inputs.?.ids,
-            cli.quality_out_path,
-            out,
-        );
+    if (cli.run_bench_qwen4_kernels) {
+        try qwen4_kernel_bench.runBenchQwen4Kernels(allocator, io, device, q, &sig, hsaco_dir, topo, mem_kind, gpu_list, cli.iters, out);
     }
     if (cli.run_test_vektor1) {
         try vektor1_test.runSelfTests(allocator, cli.cpu_isa_opt, cli.cpu_threads, out);
@@ -884,6 +868,7 @@ test {
     _ = @import("model/qwen4/vision.zig");
     _ = @import("model/qwen4/megakernel.zig");
     _ = qwen4_tp_test;
+    _ = qwen4_kernel_bench;
     _ = model_pack;
     _ = pack_inkling2;
     _ = pack_inkling2_test;
@@ -900,7 +885,6 @@ test {
     _ = lfm3_engine;
     _ = @import("model/lfm3/config.zig");
     _ = @import("model/lfm3/pack.zig");
-    _ = @import("model/lfm3/ppl.zig");
     _ = @import("model/lfm3/pack_test.zig");
     _ = @import("media/aac.zig");
     _ = @import("media/h264.zig");
@@ -910,5 +894,4 @@ test {
     _ = cli_args;
     _ = cli_suites;
     _ = cli_serve;
-    _ = cli_quality;
 }

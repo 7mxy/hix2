@@ -235,11 +235,7 @@ pub const DFlash2Weights = struct {
     }
 
     pub fn resolveUseW8A16() bool {
-        if (std.c.getenv("HIX2_DFLASH2_FP16")) |raw| {
-            const s = std.mem.sliceTo(raw, 0);
-            if (std.mem.eql(u8, s, "1") or std.mem.eql(u8, s, "true")) return false;
-        }
-        return true;
+        return !util.env.getDFlash2Fp16();
     }
 
     pub fn load(

@@ -1,6 +1,6 @@
 # HIX2-KIR Formal Verification & CompileIQ Schedule Search Blueprint
 
-> **Design invariant:** Zero Python, zero Lean runtime, and zero verification overhead in production inference. All verification and compiler/schedule search run **strictly offline at build/CI time** over `kernels/ir/` and compiled `.hsaco` binaries, preserving `hix2`'s native Zig runtime (`src/gpu/arch_spec.zig`, `src/gpu/live_autotune.zig`).
+> **Design invariant:** Zero Python, zero Lean runtime, and zero verification overhead in production inference. All verification and compiler/schedule search run **strictly offline at build/CI time** over `tools/kir/` and compiled `.hsaco` binaries, preserving `hix2`'s native Zig runtime (`src/gpu/arch_spec.zig`, `src/gpu/live_autotune.zig`).
 
 This blueprint adapts three external lines of work to HIX2-KIR on AMD RDNA2 (`gfx1030`/`gfx1031`), RDNA3/3.5 (`gfx1100`–`gfx1151`), and RDNA4 (`gfx1200`/`gfx1201`):
 
@@ -28,13 +28,13 @@ In LKV and TensorLean, compiler-emitted PTX is stripped of bulk arithmetic into 
 
 ---
 
-## 2. Tier 1: Static AMDGCN CFG & Happens-Before Verifier in Python
+## 2. Tier 1: Static AMDGCN CFG & Happens-Before Verifier (`tools/kir/verify_isa.zig`)
 
-Tier 1 extends `kernels/check_isa.py` from regex/metadata checks (`vgpr_count`, `private_segment_fixed_size`, `DEFAULT_FORBID_INSNS`, occupancy delta) into a **deterministic static analyzer over LLVM-disassembled AMDGCN basic blocks** (`llvm-objdump -d`). Zero external solvers are required—pure Python stdlib, keeping `kernels/ir/` dependency-free.
+Tier 1 extends the regex/metadata checks in `kernels/check_isa.py` (`vgpr_count`, `private_segment_fixed_size`, `DEFAULT_FORBID_INSNS`, occupancy delta) with a **deterministic static analyzer over LLVM-disassembled AMDGCN basic blocks** (`llvm-objdump -d`), implemented in pure Zig (`tools/kir/verify_isa.zig`, invoked as `kir verify-isa`). Zero external solvers are required—pure Zig stdlib, keeping `tools/kir/` dependency-free.
 
 ### 2.1 Abstract Domain & Intra-Kernel CFG Extraction
 
-For each kernel symbol extracted via `check_isa.extract_kernel_disasm(disasm, kernel_name)`, parse instructions into basic blocks $B = (V, E)$ partitioned on scalar branches (`s_branch`, `s_cbranch_*`, `s_setpc_b64`, `s_endpgm`). Track a lightweight per-program-point abstract state:
+For each kernel symbol extracted via `verify_isa.extractKernelDisasm(disasm, kernel_name)`, parse instructions into basic blocks $B = (V, E)$ partitioned on scalar branches (`s_branch`, `s_cbranch_*`, `s_setpc_b64`, `s_endpgm`). Track a lightweight per-program-point abstract state:
 
 $$\sigma = \langle \text{exec\_state}, \; \text{vcnt}, \; \text{vscnt}, \; \text{lgkmcnt}, \; \text{lds\_epoch}, \; \text{gl0\_dirty}, \; \text{gl1\_dirty}, \; \text{smem\_dirty}, \; \text{in\_spin} \rangle$$
 
@@ -69,15 +69,15 @@ Where:
 | **Address aliasing** | Static CFG cannot prove `lds + 0` (`buf=0`) and `lds + STAGE*2` (`buf=1`) are disjoint if base pointer is in a VGPR | Aliasing computed via dynamic runtime offsets (`peer_stage_va[j]`) across workgroups | Tag KIR-emitted LDS double-buffer offsets or verify `NBUF=2` phase separation on loop unroll; escalate cross-CTA/P2P protocols to Tier 3 |
 | **Uniformity** | Branch on `s_cmp` derived from `v_readfirstlane` may look divergent if LLVM re-materializes into VALU | Subtle partial-wave entry into an inline-asm block if compiler splits blocks | Require `hix2_uniform_u32` (`readfirstlane` + `+s` pin, `hix2_mega_sync.h:12`) and check `EXEC` bitmask invariants across block predecessors |
 | **Loop bounds** | Unknown trip count `kt1 - kt0` merges loop body and tail states | Bugs only reachable on exact edge trip counts (e.g., `kt1 - kt0 == 1` in `kir_run_k_loop` `BM < 128` path) | Unroll abstract interpretation for $k \in \{0, 1, 2, \ge 3\}$ symbolic trip counts |
-| **Hardware hazards** | — | Microarchitectural hazards opaque to ISA-level CFG (e.g., GFX11 `VALUTransUseHazard` in `hix2_rdna.h:60-63`) | Keep explicit hazard pattern checks (`v_exp_f32` followed by `s_waitcnt_depctr`) inside `check_isa.py` |
+| **Hardware hazards** | — | Microarchitectural hazards opaque to ISA-level CFG (e.g., GFX11 `VALUTransUseHazard` in `hix2_rdna.h:60-63`) | Keep explicit hazard pattern checks (`v_exp_f32` followed by `s_waitcnt_depctr`) inside `check_isa.py` / `verify_isa.zig` |
 
-**Build-time enforcement:** Integrate Tier 1 as a `--verify-hb` mode inside `kernels/check_isa.py` invoked by `autotune.py --mode compile-audit` and CI `.hsaco` verification, alongside `kernels/ir/emit.py --check`. Failing any Tier 1 check aborts `.hsaco` acceptance at build time—**zero runtime bytes, zero runtime cost**.
+**Build-time enforcement:** Tier 1 is exposed as `kir verify-isa` and runs alongside `zig build isa-audit` (which enforces `kir emit --check` and `kir check-isa` gates on every `.hsaco`). Failing any Tier 1 check aborts `.hsaco` acceptance at build time—**zero runtime bytes, zero runtime cost**.
 
 ---
 
 ## 3. Tier 2: CompileIQ-Style Offline LLVM Knob + KIR Schedule Search
 
-Currently, `kernels/ir/autotune.py` searches KIR-level `TileProblem` parameters (`bm`, `bn`, `bk`, `tm`, `tn`, `nbuf`, `srp_override`, `b_rot`, `split_k`, `rast_m`) using analytical Pareto pruning (`pareto_prune`), compiles survivors with fixed `-O3` (`compile_and_audit_candidate`), gates with `check_isa.py --max-occupancy-delta 0`, and benchmarks on silicon (`bench_candidate`).
+Currently, `tools/kir/planner.zig` (exposed via `kir pareto`) searches KIR-level `TileProblem` parameters (`bm`, `bn`, `bk`, `tm`, `tn`, `nbuf`, `srp_override`, `b_rot`, `split_k`, `rast_m`) using analytical Pareto pruning (`paretoPrune`), while `zig build isa-audit` compiles kernels with ROCm LLVM and gates them through `kir check-isa` (`--max-occupancy-delta 0` when supplied) and `kir emit --check`.
 
 Following **NVIDIA CompileIQ**, Tier 2 extends this into a **joint two-layer offline search** over **(KIR Schedule Space) × (LLVM AMDGPU Code-Gen Knobs)**:
 
@@ -87,7 +87,7 @@ $$\mathcal{S}_{\text{KIR}} = (BM, BN, BK, NBUF, \text{split\_k}, \text{rast\_m})
 
 | Dimension | Parameter | Candidate Values / Flags | Effect on RDNA2/3/4 `.hsaco` |
 | --- | --- | --- | --- |
-| **KIR Tile** | `(BM, BN, BK, NBUF, split_k, rast_m)` | Enumerated via `planner.solve_schedule` (`autotune.py:131-206`) | Controls LDS footprint, `tile_ai`, L2/L3 working set, and bank-conflict-free swizzle (`SWZ`) |
+| **KIR Tile** | `(BM, BN, BK, NBUF, split_k, rast_m)` | Enumerated via `planner.enumerateDenseGemmCandidates` / `planner.solveSchedule` (`tools/kir/planner.zig`) | Controls LDS footprint, `tile_ai`, L2/L3 working set, and bank-conflict-free swizzle (`SWZ`) |
 | **LLVM Unroll** | `unroll_threshold` | `-mllvm -unroll-threshold={150,300,600}` (and `#pragma unroll` variants) | Trades I-cache footprint and VGPR live ranges vs loop branch overhead in `kir_run_k_loop` |
 | **LLVM Scheduler** | `sched_strategy` | `-mllvm -misched={default,ilp,converge}` / `-amdgpu-enable-post-misched={0,1}` + `sched_barrier` placement (`hix2_kir_mma.h:201`) | Controls `raw_buffer_load_b128` ↔ `v_dot2`/`v_wmma` overlap vs VGPR occupancy cliff (`vgpr_granule` 16 or 24) |
 | **Occupancy Hint** | `waves_per_eu` | `__attribute__((amdgpu_waves_per_eu(min, max)))` / `__launch_bounds__(T, min_blocks)` | Directs LLVM register allocator (`SIFormMemoryClauses` / RA) to cap VGPRs at `max_vgprs_bound` |
@@ -95,14 +95,14 @@ $$\mathcal{S}_{\text{KIR}} = (BM, BN, BK, NBUF, \text{split\_k}, \text{rast\_m})
 
 ### 3.2 Closed-Loop Search, Gating, and Locking Pipeline
 
-1. **Stage A — Analytical Pruning:** `planner.solve_schedule` + `pareto_prune` eliminates invalid LDS/VGPR configurations and strictly dominated `(BM, BN, BK, ...)` shapes before invoking `clang`.
+1. **Stage A — Analytical Pruning:** `planner.solveSchedule` + `planner.paretoPrune` (via `kir pareto`) eliminates invalid LDS/VGPR configurations and strictly dominated `(BM, BN, BK, ...)` shapes before invoking `clang`.
 2. **Stage B — Evolutionary / Multi-Armed Search over $\mathcal{S}_{\text{KIR}} \times \mathcal{S}_{\text{LLVM}}$:** On the top-$K$ analytical survivors, an offline evolutionary loop (mutating LLVM knobs + `AuxA`/`AuxB` SLC flags) compiles `.hsaco` candidates via `clang` → `llvm-mc` → `ld.lld`.
 3. **Stage C — Dual Correctness + ISA Gate (Mandatory before Benchmarking):**
-   - **Tier 1 Verifier (`check_isa.py --verify-hb`):** Rejects any LLVM scheduling transformation (e.g., aggressive `post-misched` hoisting a `ds_read` above `s_barrier` or sinking `s_waitcnt_vscnt`) that violates happens-before invariants.
-   - **ISA & Occupancy-Delta Gate (`check_isa.py --max-occupancy-delta 0`):** Rejects VGPR/SGPR spills (`spill=0v/0s`, `scratch=0B`), forbidden instructions (`DEFAULT_FORBID_INSNS`), and occupancy-cliff regressions (`kd_vgprs` crossing 16/24-VGPR granules).
-4. **Stage D — Silicon Microbench & Pareto Lock-In:** Survivors run under `bench_candidate` (recording median/min/p95 $\mu$s, HBM/L3 % peak BW, TFLOPS, hwmon `power1_{average,input}`, and FP64 numerical parity `rel_l2_err <= 1e-2`).
+   - **Tier 1 Verifier (`kir verify-isa`):** Rejects any LLVM scheduling transformation (e.g., aggressive `post-misched` hoisting a `ds_read` above `s_barrier` or sinking `s_waitcnt_vscnt`) that violates happens-before invariants.
+   - **ISA & Occupancy-Delta Gate (`kir check-isa --max-occupancy-delta 0`):** Rejects VGPR/SGPR spills (`spill=0v/0s`, `scratch=0B`), forbidden instructions (`DEFAULT_FORBID_INSNS`), and occupancy-cliff regressions (`kd_vgprs` crossing 16/24-VGPR granules).
+4. **Stage D — Silicon Microbench & Pareto Lock-In:** Survivors are benchmarked on isolated silicon (recording median/min/p95 $\mu$s, HBM/L3 % peak BW, TFLOPS, hwmon `power1_{average,input}`, and FP64 numerical parity `rel_l2_err <= 1e-2`).
 5. **Stage E — Static Artifact Emission (CompileIQ "Booster Pack" Equivalent):**
-   - **Build-time lock:** Winning `(TileProblem, LLVM knob profile)` pairs are emitted into `kernels/ir/emit.py` / `build.zig` compilation flags and precompiled into numbered `.hsaco` variants (`MAX_CANDIDATES = 8` per `(OpKind, MBucket)` in `src/gpu/live_autotune.zig:10`).
+   - **Build-time lock:** Winning `(TileProblem, LLVM knob profile)` pairs are emitted into `tools/kir/emit.zig` / `build.zig` compilation flags and precompiled into numbered `.hsaco` variants (`MAX_CANDIDATES = 8` per `(OpKind, MBucket)` in `src/gpu/live_autotune.zig:10`).
    - **Runtime selection:** `src/gpu/live_autotune.zig::LiveAutotuner` selects among these **pre-verified, pre-compiled** `.hsaco` variants using live KFD SKU identity (`SkuKey`: `arch_id`, `cu_count`, `l2_kb`, `l3_kb`, `power_cap_w`):
      - `AutotuneMode.off` (default): `O(1)` analytical lookup via `analyticalDefaultCandidate`, zero disk I/O, zero allocations, zero runtime overhead.
      - `AutotuneMode.calibrate` / `.bandit`: Opt-in SKU calibration or UCB1 bandit selection (`convergence_window=12`, thermal shift reopening via `reopenOnThermalShift`) cached per-SKU in `tune_<arch>_cu<N>_l2<K>_l3<K>_p<W>.json`.
@@ -138,11 +138,11 @@ Following `facebookresearch/lean_kernel_verify`, compile `.hsaco` disassembly (o
 | Decision Gate | **GO for Tier 3 (Adopt Lean 4 Backend)** | **NO-GO (Stay on Tier 1 + Tier 2)** |
 | --- | --- | --- |
 | **Sync protocol churn** | Frequent edits to cross-GPU P2P (`hix2_p2p_common.h`), striped grid barriers (`hix2_mega_sync.h`), or new RDNA4 split-barrier/async primitives | Sync headers are stable and bugs caught in practice are local LDS/EXEC/waitcnt regressions |
-| **Tier 1 + Tier 2 gap** | Post-Tier-1 bugs escape into silicon tests (e.g., cross-CTA race, subtle `seq` wraparound, swizzle bank overlap) | Tier 1 (`check_isa.py --verify-hb`) + Tier 2 (`autotune.py`) catch 100% of observed kernel regressions |
-| **CI latency budget** | `native_decide` proofs for the 3 P0–P2 targets complete in **< 3 min** on CPU CI and trigger **only** on diffs to `kernels/hip/common/hix2_{p2p_common,mega_sync,kir_sched,kir_gemm}.h` or `kernels/ir/` | Proof maintenance blocks PR velocity or breaks on every ROCm LLVM minor bump |
+| **Tier 1 + Tier 2 gap** | Post-Tier-1 bugs escape into silicon tests (e.g., cross-CTA race, subtle `seq` wraparound, swizzle bank overlap) | Tier 1 (`kir verify-isa`) + Tier 2 (`kir pareto`) catch 100% of observed kernel regressions |
+| **CI latency budget** | `native_decide` proofs for the 3 P0–P2 targets complete in **< 3 min** on CPU CI and trigger **only** on diffs to `kernels/hip/common/hix2_{p2p_common,mega_sync,kir_sched,kir_gemm}.h` or `tools/kir/` | Proof maintenance blocks PR velocity or breaks on every ROCm LLVM minor bump |
 
 ### 4.4 Recommended Adoption Sequence for `hix2`
 
-1. **Immediate (High ROI, Zero New Deps):** Implement **Tier 1** as `--verify-hb` inside `kernels/check_isa.py`, enforcing divergent `EXEC`-barrier safety, LDS barrier pairing (excluding `ds_bpermute`/`ds_swizzle`), and P2P/megakernel `vscnt`/cache-invalidation edges across all `.hsaco` targets (`gfx1030`, `gfx1100`, `gfx1200+`).
-2. **Near-Term:** Upgrade `kernels/ir/autotune.py` to **Tier 2** by adding LLVM knob dimensions (`unroll_threshold`, `sched_strategy`, `waves_per_eu`, `use_slc`), gating every compiled variant with Tier 1 + `--max-occupancy-delta 0`, and publishing top Pareto `.hsaco` winners to `src/gpu/live_autotune.zig` (keeping `.off` as the zero-overhead default).
+1. **Immediate (High ROI, Zero New Deps):** Use **Tier 1** via `kir verify-isa` (complementing `kernels/check_isa.py`), enforcing divergent `EXEC`-barrier safety, LDS barrier pairing (excluding `ds_bpermute`/`ds_swizzle`), and P2P/megakernel `vscnt`/cache-invalidation edges across all `.hsaco` targets (`gfx1030`, `gfx1100`, `gfx1200+`).
+2. **Near-Term:** Upgrade `tools/kir/` search (`kir pareto`) to **Tier 2** by adding LLVM knob dimensions (`unroll_threshold`, `sched_strategy`, `waves_per_eu`, `use_slc`), gating every compiled variant with Tier 1 + `--max-occupancy-delta 0`, and publishing top Pareto `.hsaco` winners to `src/gpu/live_autotune.zig` (keeping `.off` as the zero-overhead default).
 3. **Selective / Triggered:** Stand up **Tier 3** (Lean 4 `native_decide`) strictly as an isolated offline proof harness for **P0 (`hix2_p2p_common.h`) and P1 (`hix2_mega_sync.h`)** once Tier 1+2 are green, expanding to `hix2_kir_sched.h` swizzle/double-buffer proofs only if the Go criteria above are met.

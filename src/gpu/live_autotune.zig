@@ -4,6 +4,7 @@
 const std = @import("std");
 const builtin = @import("builtin");
 const linux = std.os.linux;
+const util = @import("util");
 const arch_spec = @import("arch_spec.zig");
 
 pub const CACHE_SCHEMA_VERSION: []const u8 = "hix2_live_autotune_v1";
@@ -906,22 +907,16 @@ fn jsonBool(obj: std.json.ObjectMap, key: []const u8) ?bool {
     return if (v == .bool) v.bool else null;
 }
 
-fn getenvSlice(key: [*:0]const u8) ?[]const u8 {
-    const raw = std.c.getenv(key) orelse return null;
-    const s = std.mem.sliceTo(raw, 0);
-    return if (s.len > 0) s else null;
-}
-
 fn resolveCacheDirAlloc(allocator: std.mem.Allocator, override: ?[]const u8) !?[]u8 {
     if (override) |dir| {
         const trimmed = std.mem.trimEnd(u8, dir, "/");
         if (trimmed.len > 0) return try allocator.dupe(u8, trimmed);
     }
-    if (getenvSlice("HIX2_TUNE_CACHE_DIR")) |env_dir| {
+    if (util.env.getTuneCacheDir()) |env_dir| {
         const trimmed = std.mem.trimEnd(u8, env_dir, "/");
         if (trimmed.len > 0) return try allocator.dupe(u8, trimmed);
     }
-    if (getenvSlice("HOME")) |home| {
+    if (util.env.getHomeDir()) |home| {
         const trimmed = std.mem.trimEnd(u8, home, "/");
         if (trimmed.len > 0) return try std.fmt.allocPrint(allocator, "{s}/.cache/hix2", .{trimmed});
     }

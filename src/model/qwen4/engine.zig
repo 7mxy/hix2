@@ -1,5 +1,6 @@
 const std = @import("std");
 const abi = @import("abi");
+const util = @import("util").common;
 const hal = @import("../../hal/hal.zig");
 const arena_mod = @import("../../mem/arena.zig");
 const KvPagerMod = @import("../../mem/kv_pager.zig");
@@ -21,6 +22,7 @@ const prof_mod = @import("../../sched/prof.zig");
 const types = @import("types.zig");
 const weights = @import("weights.zig");
 const qsa_ws = @import("qsa_ws.zig");
+const qsa_kvstream_mod = @import("qsa_kvstream.zig");
 const forward = @import("forward.zig");
 const mtp_mod = @import("mtp.zig");
 const dflash2_mod = @import("dflash2.zig");
@@ -28,6 +30,8 @@ const vision_mod = @import("vision.zig");
 
 pub const Qwen4Engine = struct {
     allocator: std.mem.Allocator,
+    locked_alloc: util.LockedAllocator,
+    mapped_pack: ?[]align(4096) const u8 = null,
     device: hal.DeviceHAL,
     q: hal.QueueHandle,
     sig: *hal.Signal,
@@ -45,6 +49,7 @@ pub const Qwen4Engine = struct {
     state_arena: arena_mod.VramArena,
     scratch_arena: arena_mod.VramArena,
     kv_pager: ?KvPagerMod.KvPager = null,
+    qsa_kvstream: ?qsa_kvstream_mod.QsaKvStream = null,
     qsa_ws: ?qsa_ws.QsaWsRuntime = null,
     radix: ?RadixMod.RadixTree = null,
     kv_q_copy: ?hal.QueueHandle = null,
@@ -120,6 +125,7 @@ pub const Qwen4Engine = struct {
     ple_job_pending: bool = false,
     mtp: ?mtp_mod.MtpRuntime = null,
     mtp_capture_sync: bool = false,
+    prefill_mtp_handoff: bool = false,
     dflash2: ?dflash2_mod.DFlash2Runtime = null,
     dflash2_capture_active: bool = false,
     dflash2_num_aux: u32 = 0,
@@ -127,6 +133,8 @@ pub const Qwen4Engine = struct {
     dflash2_aux_vas: [abi.HIX2_TP_MAX_WORLD]u64 = @splat(0),
     prof: ?*prof_mod.ProfSession = null,
     prof_mem_sync_countdown: u32 = 0,
+    hc_hybrid_enabled: bool = true,
+    hc_up_shard_enabled: bool = false,
 
     pub const MEGA_SUPPORTS_TP: bool =
         @hasDecl(megakernel, "SUPPORTS_TP") or
@@ -201,6 +209,7 @@ pub const Qwen4Engine = struct {
     }
 
     pub fn drainInflightPrefill(self: *Qwen4Engine) !void {
+        if (self.mtp) |*mt| try mt.drainAsyncPrefill(self);
         if (self.chunk_inflight[0]) try self.drainChunkSlot(0);
         if (self.chunk_inflight[1]) try self.drainChunkSlot(1);
         if (self.ple_job_pending) {
@@ -226,6 +235,7 @@ pub const Qwen4Engine = struct {
                 .state_arena = &self.state_arena,
                 .scratch_arena = &self.scratch_arena,
                 .kv_pager = &self.kv_pager,
+                .qsa_kvstream = &self.qsa_kvstream,
                 .radix = &self.radix,
                 .kv_offload = &self.kv_offload,
                 .vram_snap = &self.vram_snap,
@@ -247,6 +257,7 @@ pub const Qwen4Engine = struct {
             .state_arena = &pr.state_arena,
             .scratch_arena = &pr.scratch_arena,
             .kv_pager = &pr.kv_pager,
+            .qsa_kvstream = &pr.qsa_kvstream,
             .radix = &pr.radix,
             .kv_offload = &pr.kv_offload,
             .vram_snap = &pr.vram_snap,
@@ -255,6 +266,65 @@ pub const Qwen4Engine = struct {
             .slots = pr.slots,
             .zero_descs_buf = pr.zero_descs_buf,
         };
+    }
+
+    pub fn ensureRingCleanBeforeMegakernel(self: *Qwen4Engine) !void {
+        var need_reset = false;
+        for (0..self.tp_world) |r| {
+            const rk = self.rankAt(r);
+            if (rk.qsa_kvstream.*) |*qs| {
+                if (qs.ring_dirty) {
+                    need_reset = true;
+                    break;
+                }
+            }
+        }
+        if (!need_reset) return;
+        try self.drainInflightPrefill();
+        var rank_needs_wait: [abi.HIX2_TP_MAX_WORLD]bool = @splat(false);
+        for (0..self.tp_world) |r| {
+            const rk = self.rankAt(r);
+            if (rk.qsa_kvstream.*) |*qs| {
+                if (qs.ring_dirty) {
+                    if (rk.kv_pager.*) |*kp| {
+                        if (try qs.seedRingMapsFromInRingPrefill(self.device, kp)) continue;
+                    }
+                    try qs.submitResetRingAllLayers(self.device, rk.q, rk.k.qsa_kv_reset_ring, types.q_pipe);
+                    try self.device.submitBarrier(rk.q, &.{}, rk.sig);
+                    rank_needs_wait[r] = true;
+                }
+            }
+        }
+        for (0..self.tp_world) |r| {
+            if (rank_needs_wait[r]) {
+                const rk = self.rankAt(r);
+                try self.device.waitSignal(rk.q, rk.sig, 5_000_000_000);
+            }
+        }
+    }
+
+    pub fn syncQsaStreamStatsAndCheckOverflow(self: *Qwen4Engine) void {
+        for (0..self.tp_world) |r| {
+            const rk = self.rankAt(r);
+            if (rk.qsa_kvstream.*) |*qs| {
+                const ov = qs.checkOverflowAndSyncStats(self.device) catch false;
+                if (ov) {
+                    std.debug.print("[WARN][qsa_kvstream] ring overflow on rank={d}, marking ring_dirty for reset\n", .{r});
+                    qs.ring_dirty = true;
+                }
+            }
+        }
+        if (self.mtp) |*mt| {
+            for (mt.ranks, 0..) |*rr, r| {
+                if (rr.qsa_kvstream) |*mqs| {
+                    const ov = mqs.checkOverflowAndSyncStats(self.device) catch false;
+                    if (ov) {
+                        std.debug.print("[WARN][qsa_kvstream] mtp ring overflow on rank={d}, marking ring_dirty for reset\n", .{r});
+                        mqs.ring_dirty = true;
+                    }
+                }
+            }
+        }
     }
 
     pub fn copyOutFullLogits(self: *const Qwen4Engine, dst_full: []f32, sample_row: usize) !void {
@@ -352,28 +422,188 @@ pub const Qwen4Engine = struct {
             } else |_| {}
         }
 
+        const t_tp_load0 = util.nowNs();
         const eng = try allocator.create(Qwen4Engine);
         errdefer allocator.destroy(eng);
+        eng.locked_alloc = .{ .child = allocator };
+        const ts_alloc = eng.locked_alloc.allocator();
+
+        var shared_mmap: ?[]align(4096) const u8 = null;
+        if (tp_world > 1) {
+            var probe = try hix2pack.Hix2PackStream.open(allocator, pack_path, false, false);
+            defer probe.deinit();
+            if (weights.shouldUsePackMmap(&probe)) {
+                shared_mmap = probe.mmapReadOnly() catch null;
+            }
+        }
+        errdefer if (shared_mmap) |mp| hix2pack.Hix2PackStream.munmapReadOnly(mp);
 
         const kernels = try types.loadQwen4KernelsForDev(allocator, io, device, hsaco_dir, 0);
         const drain_sig = try device.allocSignal(0);
         errdefer device.freeSignal(0, drain_sig);
-        const moe_dp_r0: ?[]u8 = if (tp_world > 1 and cfg.moe_offload_disk_path != null)
-            try std.fmt.allocPrint(allocator, "{s}.r0", .{cfg.moe_offload_disk_path.?})
-        else
-            null;
-        defer if (moe_dp_r0) |p| allocator.free(p);
-        const kv_dp_r0: ?[]u8 = if (tp_world > 1 and cfg.kv_offload_disk_path != null)
-            try std.fmt.allocPrint(allocator, "{s}.r0", .{cfg.kv_offload_disk_path.?})
-        else
-            null;
-        defer if (kv_dp_r0) |p| allocator.free(p);
-        var cfg_r0 = eff_cfg;
-        if (moe_dp_r0) |p| cfg_r0.moe_offload_disk_path = p;
-        if (kv_dp_r0) |p| cfg_r0.kv_offload_disk_path = p;
 
-        var w_r0 = try weights.Qwen4Weights.initFromPackSharded(allocator, device, 0, mem_kind, pack_path, cfg_r0, tp_world, 0);
+        const PeerDevInit = struct {
+            q: hal.QueueHandle = undefined,
+            sig: hal.Signal = undefined,
+            drain_sig: hal.Signal = undefined,
+            k: types.Qwen4Kernels = undefined,
+            inited: bool = false,
+            transferred: bool = false,
+        };
+        var peer_dev_init: [abi.HIX2_TP_MAX_WORLD]PeerDevInit = @splat(.{});
+        errdefer for (1..tp_world) |r| {
+            const pd = &peer_dev_init[r];
+            if (pd.inited and !pd.transferred) {
+                device.freeSignal(@intCast(r), pd.drain_sig);
+                device.freeSignal(@intCast(r), pd.sig);
+                device.destroyQueue(pd.q);
+                pd.inited = false;
+            }
+        };
+        if (tp_world > 1) {
+            for (1..tp_world) |r| {
+                const dev_idx: u32 = @intCast(r);
+                const rq = try device.createQueue(dev_idx, .normal);
+                errdefer device.destroyQueue(rq);
+                const rsig = try device.allocSignal(dev_idx);
+                errdefer device.freeSignal(dev_idx, rsig);
+                const rdrain = try device.allocSignal(dev_idx);
+                errdefer device.freeSignal(dev_idx, rdrain);
+                const rk = try types.loadQwen4KernelsForDev(allocator, io, device, hsaco_dir, dev_idx);
+                peer_dev_init[r] = .{ .q = rq, .sig = rsig, .drain_sig = rdrain, .k = rk, .inited = true };
+            }
+        }
+
+        var moe_dp_bufs: [abi.HIX2_TP_MAX_WORLD]?[]u8 = @splat(null);
+        defer for (moe_dp_bufs) |buf_opt| if (buf_opt) |b| allocator.free(b);
+        var kv_dp_bufs: [abi.HIX2_TP_MAX_WORLD]?[]u8 = @splat(null);
+        defer for (kv_dp_bufs) |buf_opt| if (buf_opt) |b| allocator.free(b);
+        var rank_cfgs: [abi.HIX2_TP_MAX_WORLD]types.Qwen4EngineConfig = @splat(eff_cfg);
+        for (0..tp_world) |r| {
+            if (tp_world > 1) {
+                if (cfg.moe_offload_disk_path) |dp| {
+                    const p = try std.fmt.allocPrint(allocator, "{s}.r{d}", .{ dp, r });
+                    moe_dp_bufs[r] = p;
+                    rank_cfgs[r].moe_offload_disk_path = p;
+                }
+                if (cfg.kv_offload_disk_path) |dp| {
+                    const p = try std.fmt.allocPrint(allocator, "{s}.r{d}", .{ dp, r });
+                    kv_dp_bufs[r] = p;
+                    rank_cfgs[r].kv_offload_disk_path = p;
+                }
+            }
+        }
+
+        const RankLoadOut = struct {
+            w: ?weights.Qwen4Weights = null,
+            rr: ?weights.RankResources = null,
+            err: ?anyerror = null,
+        };
+        const RankLoadCtx = struct {
+            ts_alloc: std.mem.Allocator,
+            device: hal.DeviceHAL,
+            dev_idx: u32,
+            mem_kind: hal.MemKind,
+            pack_path: []const u8,
+            cfg: types.Qwen4EngineConfig,
+            tp_world: u32,
+            tp_rank: u32,
+            shared_mmap: ?[]const u8,
+            out: *RankLoadOut,
+
+            fn run(ctx: *@This()) void {
+                var lw = weights.Qwen4Weights.initFromPackShardedEx(
+                    ctx.ts_alloc,
+                    ctx.device,
+                    ctx.dev_idx,
+                    ctx.mem_kind,
+                    ctx.pack_path,
+                    ctx.cfg,
+                    ctx.tp_world,
+                    ctx.tp_rank,
+                    .{ .shared_mmap = ctx.shared_mmap },
+                ) catch |e| {
+                    ctx.out.err = e;
+                    return;
+                };
+                const lrr = weights.initRankResources(
+                    ctx.ts_alloc,
+                    ctx.device,
+                    ctx.dev_idx,
+                    ctx.mem_kind,
+                    &lw,
+                    ctx.cfg,
+                    ctx.tp_world,
+                    false,
+                ) catch |e| {
+                    lw.deinit();
+                    ctx.out.err = e;
+                    return;
+                };
+                ctx.out.w = lw;
+                ctx.out.rr = lrr;
+            }
+        };
+
+        var rank_outs: [abi.HIX2_TP_MAX_WORLD]RankLoadOut = @splat(.{});
+        errdefer for (&rank_outs) |*ro| {
+            if (ro.rr) |*rr_unmoved| rr_unmoved.deinitAll(ts_alloc, device);
+            if (ro.w) |*w_unmoved| w_unmoved.deinit();
+        };
+
+        const shared_mmap_slice: ?[]const u8 = if (shared_mmap) |mp| mp else null;
+        var w_r0: weights.Qwen4Weights = undefined;
+        var r0: weights.RankResources = undefined;
+
+        if (tp_world > 1) {
+            var rank_ctxs: [abi.HIX2_TP_MAX_WORLD]RankLoadCtx = undefined;
+            for (0..tp_world) |r| {
+                rank_ctxs[r] = .{
+                    .ts_alloc = ts_alloc,
+                    .device = device,
+                    .dev_idx = @intCast(r),
+                    .mem_kind = mem_kind,
+                    .pack_path = pack_path,
+                    .cfg = rank_cfgs[r],
+                    .tp_world = tp_world,
+                    .tp_rank = @intCast(r),
+                    .shared_mmap = shared_mmap_slice,
+                    .out = &rank_outs[r],
+                };
+            }
+            var rank_thrs: [abi.HIX2_TP_MAX_WORLD - 1]?std.Thread = @splat(null);
+            for (1..tp_world) |r| {
+                rank_thrs[r - 1] = std.Thread.spawn(.{}, RankLoadCtx.run, .{&rank_ctxs[r]}) catch blk_inline: {
+                    RankLoadCtx.run(&rank_ctxs[r]);
+                    break :blk_inline null;
+                };
+            }
+            RankLoadCtx.run(&rank_ctxs[0]);
+            for (rank_thrs) |t_opt| {
+                if (t_opt) |t| t.join();
+            }
+            for (0..tp_world) |r| {
+                if (rank_outs[r].err) |e| return e;
+            }
+            w_r0 = rank_outs[0].w.?;
+            r0 = rank_outs[0].rr.?;
+            rank_outs[0].w = null;
+            rank_outs[0].rr = null;
+        } else {
+            w_r0 = try weights.Qwen4Weights.initFromPackShardedEx(
+                allocator,
+                device,
+                0,
+                mem_kind,
+                pack_path,
+                rank_cfgs[0],
+                1,
+                0,
+                .{},
+            );
+        }
         errdefer w_r0.deinit();
+        const cfg_r0 = rank_cfgs[0];
 
         var disk_ple_reader: ?ngram.DiskPleReader = null;
         if (w_r0.ple_storage == .disk and w_r0.num_ple_layers > 0) {
@@ -398,8 +628,6 @@ pub const Qwen4Engine = struct {
         const host_ngram_rids = try allocator.alloc(u64, num_ple_slices * max_m * @max(@as(usize, 1), max_ngram_heads));
         errdefer allocator.free(host_ngram_rids);
         const ple_emb_dim: usize = @max(H, @as(usize, @intCast(mc.ple_embed_dim)));
-        const host_ngram_f16 = try allocator.alloc(u16, num_ple_slices * types.pleEStrideBytes(max_m, ple_emb_dim) / 2);
-        errdefer allocator.free(host_ngram_f16);
         const host_rids = try allocator.alloc(u32, @max(max_pairs, 1));
         errdefer allocator.free(host_rids);
         const host_pred_rids = try allocator.alloc(u32, @max(top_k, 1));
@@ -439,6 +667,11 @@ pub const Qwen4Engine = struct {
             true,
         );
         errdefer ple_worker.freeGpuAndDestroy(device, true);
+        const host_ngram_f16: []u16 = if (!ple_worker.use_async)
+            try allocator.alloc(u16, num_ple_slices * types.pleEStrideBytes(max_m, ple_emb_dim) / 2)
+        else
+            &.{};
+        errdefer if (host_ngram_f16.len > 0) allocator.free(host_ngram_f16);
 
         const use_qsa_ws = (tp_world == 1 and w_r0.num_qsa_layers > 0 and cfg.qsa_ws_vram_slots > 0);
         const snap_n = @max(@as(usize, 1), cfg.max_snapshots);
@@ -446,7 +679,9 @@ pub const Qwen4Engine = struct {
         errdefer allocator.free(snaps);
         @memset(snaps, weights.Qwen4SnapSlot{});
 
-        var r0 = try weights.initRankResources(allocator, device, 0, mem_kind, &w_r0, cfg_r0, tp_world, use_qsa_ws);
+        if (tp_world == 1) {
+            r0 = try weights.initRankResources(allocator, device, 0, mem_kind, &w_r0, cfg_r0, tp_world, use_qsa_ws);
+        }
         errdefer r0.deinitAll(allocator, device);
 
         var qsa_ws_opt: ?qsa_ws.QsaWsRuntime = if (use_qsa_ws) blk: {
@@ -510,6 +745,7 @@ pub const Qwen4Engine = struct {
                 }
                 allocator.free(pr.slots);
                 if (pr.kv_offload) |*kvo| kvo.deinit();
+                if (pr.qsa_kvstream) |*qs| qs.deinit();
                 if (pr.owns_kv_q_copy) {
                     if (pr.kv_q_copy) |kc| device.destroyQueue(kc);
                 }
@@ -532,44 +768,26 @@ pub const Qwen4Engine = struct {
             peer_ranks = try allocator.alloc(weights.Qwen4PeerRank, tp_world - 1);
             for (1..tp_world) |r| {
                 const dev_idx: u32 = @intCast(r);
-                const rq = try device.createQueue(dev_idx, .normal);
-                errdefer device.destroyQueue(rq);
-                const rsig = try device.allocSignal(dev_idx);
-                errdefer device.freeSignal(dev_idx, rsig);
-                const rdrain = try device.allocSignal(dev_idx);
-                errdefer device.freeSignal(dev_idx, rdrain);
-                const rk = try types.loadQwen4KernelsForDev(allocator, io, device, hsaco_dir, dev_idx);
-                const moe_dp_r: ?[]u8 = if (cfg.moe_offload_disk_path) |dp|
-                    try std.fmt.allocPrint(allocator, "{s}.r{d}", .{ dp, r })
-                else
-                    null;
-                defer if (moe_dp_r) |p| allocator.free(p);
-                const kv_dp_r: ?[]u8 = if (cfg.kv_offload_disk_path) |dp|
-                    try std.fmt.allocPrint(allocator, "{s}.r{d}", .{ dp, r })
-                else
-                    null;
-                defer if (kv_dp_r) |p| allocator.free(p);
-                var cfg_r = eff_cfg;
-                if (moe_dp_r) |p| cfg_r.moe_offload_disk_path = p;
-                if (kv_dp_r) |p| cfg_r.kv_offload_disk_path = p;
-
-                var rw = try weights.Qwen4Weights.initFromPackSharded(allocator, device, dev_idx, mem_kind, pack_path, cfg_r, tp_world, @intCast(r));
-                errdefer rw.deinit();
-                var rr = try weights.initRankResources(allocator, device, dev_idx, mem_kind, &rw, cfg_r, tp_world, false);
-                errdefer rr.deinitAll(allocator, device);
+                const pd = &peer_dev_init[r];
+                const rw = rank_outs[r].w.?;
+                const rr = rank_outs[r].rr.?;
+                rank_outs[r].w = null;
+                rank_outs[r].rr = null;
+                pd.transferred = true;
                 const rsnaps = try allocator.alloc(weights.Qwen4PrefixSnapshot, snap_n);
                 @memset(rsnaps, weights.Qwen4PrefixSnapshot{});
 
                 peer_ranks[r - 1] = .{
                     .dev_idx = dev_idx,
-                    .q = rq,
-                    .sig = rsig,
-                    .drain_sig = rdrain,
-                    .k = rk,
+                    .q = pd.q,
+                    .sig = pd.sig,
+                    .drain_sig = pd.drain_sig,
+                    .k = pd.k,
                     .w = rw,
                     .state_arena = rr.state_arena,
                     .scratch_arena = rr.scratch_arena,
                     .kv_pager = rr.kv_pager,
+                    .qsa_kvstream = rr.qsa_kvstream,
                     .radix = rr.radix,
                     .kv_q_copy = rr.kv_q_copy,
                     .owns_kv_q_copy = rr.owns_kv_q_copy,
@@ -581,7 +799,7 @@ pub const Qwen4Engine = struct {
                     .slots = rr.slots,
                     .zero_descs_buf = rr.zero_descs_buf,
                 };
-                tp_queues[r] = rq;
+                tp_queues[r] = pd.q;
                 peers_inited = r;
             }
         }
@@ -623,6 +841,8 @@ pub const Qwen4Engine = struct {
 
         eng.* = .{
             .allocator = allocator,
+            .locked_alloc = .{ .child = allocator },
+            .mapped_pack = shared_mmap,
             .device = device,
             .q = q,
             .sig = sig,
@@ -646,6 +866,7 @@ pub const Qwen4Engine = struct {
             .state_arena = r0.state_arena,
             .scratch_arena = r0.scratch_arena,
             .kv_pager = r0.kv_pager,
+            .qsa_kvstream = r0.qsa_kvstream,
             .qsa_ws = qsa_ws_opt,
             .radix = r0.radix,
             .kv_q_copy = r0.kv_q_copy,
@@ -715,6 +936,22 @@ pub const Qwen4Engine = struct {
                 eng.syncProfMem();
             } else |_| {}
         }
+        eng.hc_hybrid_enabled = if (std.c.getenv("HIX2_QWEN4_HC_HYBRID")) |raw|
+            !std.mem.eql(u8, std.mem.sliceTo(raw, 0), "0")
+        else
+            true;
+        eng.hc_up_shard_enabled = if (std.c.getenv("HIX2_QWEN4_HC_UP_SHARD")) |raw|
+            std.mem.eql(u8, std.mem.sliceTo(raw, 0), "1")
+        else
+            false;
+        if (eng.w.is_real_weights or std.c.getenv("HIX2_LOAD_PROF") != null) {
+            const wall_dt = util.nowNs() - t_tp_load0;
+            const wall_ms = @as(f64, @floatFromInt(if (wall_dt > 0) wall_dt else 0)) / 1_000_000.0;
+            std.log.info(
+                "qwen4 load complete: tp_world={d} shared_mmap={} wall={d:.1}ms",
+                .{ tp_world, shared_mmap != null, wall_ms },
+            );
+        }
         return eng;
     }
 
@@ -765,18 +1002,35 @@ pub const Qwen4Engine = struct {
                         .dt_bias_va = gw.dt_bias.va,
                         .norm_va = gw.norm.va,
                     } },
-                    .qsa => |*qw| .{ .qsa = .{
-                        .q_descs_va = qw.q.descs.va,
-                        .k_descs_va = qw.k.descs.va,
-                        .v_descs_va = qw.v.descs.va,
-                        .o_descs_va = qw.o.descs.va,
-                        .q_norm_va = qw.q_norm.va,
-                        .k_norm_va = qw.k_norm.va,
-                        .idx_qk_va = qw.idx_qk.va,
-                        .idx_q_ln_va = qw.idx_q_ln.va,
-                        .idx_k_ln_va = qw.idx_k_ln.va,
-                        .kv_pool_va = if (rk.kv_pager.*) |*kp| kp.kv_pool_slices[lw.sub_idx].va else 0,
-                    } },
+                    .qsa => |*qw| blk_qsa: {
+                        const kv_pool_va = if (rk.qsa_kvstream.*) |*qs|
+                            qs.ringLayerVa(lw.sub_idx)
+                        else if (rk.kv_pager.*) |*kp|
+                            kp.kv_pool_slices[lw.sub_idx].va
+                        else
+                            0;
+                        break :blk_qsa .{ .qsa = .{
+                            .q_descs_va = qw.q.descs.va,
+                            .k_descs_va = qw.k.descs.va,
+                            .v_descs_va = qw.v.descs.va,
+                            .o_descs_va = qw.o.descs.va,
+                            .q_norm_va = qw.q_norm.va,
+                            .k_norm_va = qw.k_norm.va,
+                            .idx_qk_va = qw.idx_qk.va,
+                            .idx_q_ln_va = qw.idx_q_ln.va,
+                            .idx_k_ln_va = qw.idx_k_ln.va,
+                            .kv_pool_va = kv_pool_va,
+                            .kv_host_pool_va = if (rk.qsa_kvstream.*) |*qs| qs.hostLayerVa(lw.sub_idx) else 0,
+                            .kv_res_va = if (rk.qsa_kvstream.*) |*qs| qs.resVa(lw.sub_idx) else 0,
+                            .kv_slot_block_va = if (rk.qsa_kvstream.*) |*qs| qs.slotBlockVa(lw.sub_idx) else 0,
+                            .kv_slot_state_va = if (rk.qsa_kvstream.*) |*qs| qs.slotStateVa(lw.sub_idx) else 0,
+                            .kv_ctl_va = if (rk.qsa_kvstream.*) |*qs| qs.ctlVa(lw.sub_idx) else 0,
+                            .kv_miss_block_va = if (rk.qsa_kvstream.*) |*qs| qs.missBlockVa(lw.sub_idx) else 0,
+                            .kv_miss_slot_va = if (rk.qsa_kvstream.*) |*qs| qs.missSlotVa(lw.sub_idx) else 0,
+                            .kv_n_blocks = if (rk.qsa_kvstream.*) |*qs| @intCast(qs.cfg.n_host_blocks) else 0,
+                            .kv_n_slots = if (rk.qsa_kvstream.*) |*qs| @intCast(qs.cfg.n_ring_slots) else 0,
+                        } };
+                    },
                 };
                 layers_in[l] = .{
                     .ple = ple_in,
@@ -786,12 +1040,20 @@ pub const Qwen4Engine = struct {
                         .down_va = lw.attn_hc.down.va,
                         .up_va = lw.attn_hc.up.va,
                         .inj_va = lw.attn_hc.inj.va,
+                        .down_i8_va = lw.attn_hc.down_i8.va,
+                        .down_sc_va = lw.attn_hc.down_sc.va,
+                        .up_i8_va = lw.attn_hc.up_i8.va,
+                        .up_sc_va = lw.attn_hc.up_sc.va,
                     },
                     .mlp_hc = .{
                         .norm_va = lw.mlp_hc.norm.va,
                         .down_va = lw.mlp_hc.down.va,
                         .up_va = lw.mlp_hc.up.va,
                         .inj_va = lw.mlp_hc.inj.va,
+                        .down_i8_va = lw.mlp_hc.down_i8.va,
+                        .down_sc_va = lw.mlp_hc.down_sc.va,
+                        .up_i8_va = lw.mlp_hc.up_i8.va,
+                        .up_sc_va = lw.mlp_hc.up_sc.va,
                     },
                     .attn = attn_in,
                     .moe = .{
@@ -930,6 +1192,7 @@ pub const Qwen4Engine = struct {
                     .slot_layer_states = sls_in,
                     .scratch = scratch_in,
                     .is_v6 = is_v6,
+                    .moe_ep = sh.moe_ep,
                     .tp_world = self.tp_world,
                     .tp_rank = @intCast(r),
                     .dev_idx = rk.dev_idx,
@@ -970,8 +1233,30 @@ pub const Qwen4Engine = struct {
                         bank_alloced += 1;
                         rr.populateVerifyBankLayerStates(rk.slots, rk.w.layers, @intCast(bi), rk.kv_pager, bank_sls[bi]);
                     }
+                    const verify_prof = (std.c.getenv("HIX2_MTP_PROF") != null);
+                    const split_moe_eligible = blk_sme: {
+                        if (!is_v6) break :blk_sme false;
+                        for (rk.w.layers) |*lw| {
+                            const w13 = lw.moe.w13;
+                            const w2 = lw.moe.w2;
+                            if (!w13.isV6() or !w2.isV6()) break :blk_sme false;
+                            if ((w13.v6_desc0.flags & abi.HIX2_HI2V6_FLAG_SOA) != 0) break :blk_sme false;
+                            if ((w2.v6_desc0.flags & abi.HIX2_HI2V6_FLAG_SOA) != 0) break :blk_sme false;
+                            inline for (.{ lw.moe.sh_gate, lw.moe.sh_up, lw.moe.sh_down }) |shw| {
+                                if (!shw.isV6()) break :blk_sme false;
+                                const is_soa = (shw.v6_desc0.flags & abi.HIX2_HI2V6_FLAG_SOA) != 0;
+                                if (is_soa and shw.v6_desc0.uniform_cid != 23) break :blk_sme false;
+                            }
+                        }
+                        break :blk_sme true;
+                    };
+                    const split_env_disabled = (std.c.getenv("HIX2_QWEN4_VERIFY_NO_SPLIT_MOE") != null) or
+                        (std.c.getenv("HIX2_QWEN4_NO_GRAPHS") != null);
                     const verify_k = if (is_tp)
-                        (if (is_v6) rk.k.verify_megakernel_v6_tp else rk.k.verify_megakernel_tp)
+                        (if (is_v6)
+                            (if (verify_prof and (!split_moe_eligible or split_env_disabled)) rk.k.verify_megakernel_v6_tp_prof else rk.k.verify_megakernel_v6_tp)
+                        else
+                            rk.k.verify_megakernel_tp)
                     else if (is_v6)
                         rk.k.verify_megakernel_v6
                     else
@@ -1003,6 +1288,7 @@ pub const Qwen4Engine = struct {
                             .verify_final_h_va = rr.verify_final_h.va,
                             .verify_logits_va = rr.verify_logits.va,
                             .is_v6 = is_v6,
+                            .moe_ep = sh.moe_ep,
                             .tp_world = self.tp_world,
                             .tp_rank = @intCast(r),
                             .dev_idx = rk.dev_idx,
@@ -1027,9 +1313,31 @@ pub const Qwen4Engine = struct {
                             .hc_r_local = sh.hc_r_local,
                             .hc_h_local = sh.hc_h_local,
                             .hc_h_off = sh.hc_h_off,
+                            .attn_slice_k = if (is_v6) (if (self.tp_world > 1) rk.k.verify_attn_slice_v6_tp else rk.k.verify_attn_slice_v6) else std.mem.zeroes(hal.KernelDesc),
+                            .gdn_slice_k = if (is_v6) (if (self.tp_world > 1) rk.k.verify_gdn_slice_v6_tp else rk.k.verify_gdn_slice_v6) else std.mem.zeroes(hal.KernelDesc),
+                            .gdn_slice_prof_k = if (is_v6) (if (self.tp_world > 1) rk.k.verify_gdn_slice_v6_tp_prof else rk.k.verify_gdn_slice_v6_prof) else std.mem.zeroes(hal.KernelDesc),
+                            .qsa_slice_k = if (is_v6) (if (self.tp_world > 1) rk.k.verify_qsa_slice_v6_tp else rk.k.verify_qsa_slice_v6) else std.mem.zeroes(hal.KernelDesc),
+                            .qsa_slice_prof_k = if (is_v6) (if (self.tp_world > 1) rk.k.verify_qsa_slice_v6_tp_prof else rk.k.verify_qsa_slice_v6_prof) else std.mem.zeroes(hal.KernelDesc),
+                            .lm_slice_k = if (is_v6) (if (self.tp_world > 1) rk.k.verify_lm_slice_v6_tp else rk.k.verify_lm_slice_v6) else std.mem.zeroes(hal.KernelDesc),
+                            .lm_slice_prof_k = if (is_v6) (if (self.tp_world > 1) rk.k.verify_lm_slice_v6_tp_prof else rk.k.verify_lm_slice_v6_prof) else std.mem.zeroes(hal.KernelDesc),
+                            .moe_layer_k = if (is_v6) (if (self.tp_world > 1) rk.k.verify_moe_layer_v6_tp else rk.k.verify_moe_layer_v6) else std.mem.zeroes(hal.KernelDesc),
+                            .moe_layer_prof_k = if (is_v6) (if (self.tp_world > 1) rk.k.verify_moe_layer_v6_tp_prof else rk.k.verify_moe_layer_v6_prof) else std.mem.zeroes(hal.KernelDesc),
+                            .split_moe_eligible = split_moe_eligible,
                         },
                     );
                     if (r == 0) self.verify_mega_worker = vmw else self.peer_verify_mega_workers[r - 1] = vmw;
+                    if (r == 0) {
+                        std.log.info("qwen4 verify_mega: split_verify={} specialized={} eligible={} layers={d} gdn_ctas={d} qsa_ctas={d} lm_ctas={d} moe_ctas={d}", .{
+                            vmw.split_graph != null,
+                            vmw.specialized,
+                            split_moe_eligible,
+                            rk.w.layers.len,
+                            if (vmw.specialized) vmw.gdn_ctas else vmw.mega_ctas,
+                            if (vmw.specialized) vmw.qsa_ctas else vmw.mega_ctas,
+                            if (vmw.specialized) vmw.lm_ctas else vmw.mega_ctas,
+                            vmw.moe_ctas,
+                        });
+                    }
                 }
             }
         }
@@ -1222,7 +1530,7 @@ pub const Qwen4Engine = struct {
         }
         self.ple_worker.freeGpuAndDestroy(self.device, gpu_idle);
         self.allocator.free(self.host_ngram_rids);
-        self.allocator.free(self.host_ngram_f16);
+        if (self.host_ngram_f16.len > 0) self.allocator.free(self.host_ngram_f16);
         self.allocator.free(self.host_rids);
         self.allocator.free(self.host_pred_rids);
         self.allocator.free(self.host_uniq_eids);
@@ -1244,6 +1552,10 @@ pub const Qwen4Engine = struct {
             if (pr.kv_offload) |*kvo| {
                 kvo.deinit();
                 pr.kv_offload = null;
+            }
+            if (pr.qsa_kvstream) |*qs| {
+                qs.deinit();
+                pr.qsa_kvstream = null;
             }
             if (pr.owns_kv_q_copy) {
                 if (pr.kv_q_copy) |kc| self.device.destroyQueue(kc);
@@ -1267,6 +1579,10 @@ pub const Qwen4Engine = struct {
         if (self.kv_offload) |*kvo| {
             kvo.deinit();
             self.kv_offload = null;
+        }
+        if (self.qsa_kvstream) |*qs| {
+            qs.deinit();
+            self.qsa_kvstream = null;
         }
         if (self.owns_kv_q_copy) {
             if (self.kv_q_copy) |kc| self.device.destroyQueue(kc);
@@ -1308,6 +1624,10 @@ pub const Qwen4Engine = struct {
             self.scratch_arena.deinit(self.device);
             self.state_arena.deinit(self.device);
             self.w.deinit();
+            if (self.mapped_pack) |mp| {
+                hix2pack.Hix2PackStream.munmapReadOnly(mp);
+                self.mapped_pack = null;
+            }
             self.device.freeSignal(0, self.drain_sig);
         } else {
             std.debug.print("[ERROR] Qwen4Engine.deinit: GPU queue failed to drain; retaining VRAM arenas to avoid UAF\n", .{});
@@ -1580,6 +1900,7 @@ pub const Qwen4Engine = struct {
         for (0..self.tp_world) |r| {
             const rk = self.rankAt(r);
             if (rk.kv_pager.*) |*kp| kp.freeSequence(slot_idx);
+            if (rk.qsa_kvstream.*) |*qs| qs.onFreeSlot(slot_idx);
         }
     }
 
@@ -1929,18 +2250,16 @@ pub const Qwen4Engine = struct {
         const end_boundary = ((sl.prompt_len - 1) / RadixMod.BLOCK_SIZE) * RadixMod.BLOCK_SIZE;
         if (sl.processed_pos >= end_boundary) return null;
 
+        const t256: usize = if (sl.prompt_len > 256) ((sl.prompt_len - 256) / 256) * 256 else 0;
         const stride: usize = @max(@as(usize, 2048), 4 * @as(usize, self.cfg.max_chunk));
         var best: usize = end_boundary;
         const next_stride = ((sl.processed_pos / stride) + 1) * stride;
-        if (next_stride > sl.processed_pos and next_stride < best) {
+        if (next_stride > sl.processed_pos and next_stride < best and (t256 == 0 or next_stride < t256)) {
             if (!is_mixed or (next_stride - sl.processed_pos) > 32) {
                 best = next_stride;
             }
         }
-        if (sl.prompt_len > 256) {
-            const t256 = ((sl.prompt_len - 256) / 256) * 256;
-            if (t256 > sl.processed_pos and t256 < best) best = t256;
-        }
+        if (t256 > sl.processed_pos and t256 < best) best = t256;
         return best;
     }
 
@@ -2106,6 +2425,7 @@ pub const Qwen4Engine = struct {
 
             var wr = self.waiting.orderedRemove(0);
             defer self.allocator.free(wr.prompt_tokens);
+            errdefer wr.freeVisionHostState(self.allocator);
             self.stopMegaWorker();
 
             if (wr.swapped) |*sw| {
@@ -2288,17 +2608,28 @@ pub const Qwen4Engine = struct {
 
         var has_mm_prefill = false;
         var pf_toks_this_step: usize = 0;
+        var pf_blks_est: usize = 0;
+        const stream_stage_cap: usize = if (self.qsa_kvstream) |*qs| qs.cfg.stage_cap_blocks else std.math.maxInt(usize);
         for (self.slots) |*sl| {
             if (!sl.in_use or sl.processed_pos >= sl.prompt_len) continue;
             if (sl.mrope_pos.len > 0 and has_mm_prefill) continue;
             if (budget == 0) break;
             if (sl.mrope_pos.len > 0) has_mm_prefill = true;
             var target_end: usize = sl.prompt_len;
-            if (self.nextPrefillCheckpoint(sl, n_decode > 0)) |cp| {
-                if (cp > sl.processed_pos and cp < target_end) target_end = cp;
+            if (self.radix != null and (self.allRanksHaveVramSnap() or sl.prompt_len <= 512)) {
+                if (self.nextPrefillCheckpoint(sl, n_decode > 0)) |cp| {
+                    const cp_in_vram = self.allRanksHaveVramSnap() and
+                        weights.Qwen4PrefixSnapshot.compBytesForPrefix(&self.w.mc, cp) <= self.effectiveMaxCompBytes();
+                    if ((cp_in_vram or sl.prompt_len <= 512) and cp > sl.processed_pos and cp < target_end) {
+                        target_end = cp;
+                    }
+                }
             }
             const rem = target_end - sl.processed_pos;
             const chunk_len = @min(budget, rem);
+            const cand_blks = (sl.processed_pos + chunk_len + 15) / 16;
+            if (pf_toks_this_step > 0 and pf_blks_est + cand_blks > stream_stage_cap) break;
+            pf_blks_est += cand_blks;
             const is_last = (sl.processed_pos + chunk_len == sl.prompt_len);
             const want_tok = is_last and sl.sampling.max_tokens > 0;
             self.batch_cands[n_cand] = .{
@@ -2388,12 +2719,21 @@ pub const Qwen4Engine = struct {
         _ = std.os.linux.clock_gettime(.MONOTONIC, &ts0);
         const need_mtp_sync = if (self.mtp) |*mt| (!mt.force_k0_verify or pf_toks_this_step > 0) else false;
         const need_df2_prefill_sync = (self.dflash2 != null and pf_toks_this_step > 0);
+        const pure_prefill_mid = (n_decode == 0 and pf_toks_this_step > 0 and need_mtp_sync and self.dflash2 == null and blk: {
+            for (self.batch_cands[0..n_batch]) |c| {
+                if (c.is_last or c.do_sample) break :blk false;
+            }
+            break :blk true;
+        });
         self.mtp_capture_sync = need_mtp_sync;
+        self.prefill_mtp_handoff = pure_prefill_mid;
         self.dflash2_capture_active = need_df2_prefill_sync;
         defer self.mtp_capture_sync = false;
+        defer self.prefill_mtp_handoff = false;
         defer self.dflash2_capture_active = false;
         try self.forwardBatch(self.batch_items[0..n_batch], self.host_batch_out_toks[0..n_batch]);
         self.mtp_capture_sync = false;
+        self.prefill_mtp_handoff = false;
         self.dflash2_capture_active = false;
         if (n_decode > 0 and pf_toks_this_step > 0) {
             self.total_ragged_steps += 1;
@@ -2430,6 +2770,7 @@ pub const Qwen4Engine = struct {
                         sl.cached_prefix_len = 0;
                         sl.cached_prompt_tokens = 0;
                         self.total_requests_completed += 1;
+                        self.syncQsaStreamStatsAndCheckOverflow();
                     } else {
                         try self.recordGeneratedToken(sl, self.host_batch_out_toks[bi]);
                     }
@@ -2531,6 +2872,13 @@ pub const Qwen4Engine = struct {
         if (self.qsa_ws) |*ws| {
             if (ws.pool.vram_buf) |vb| m.vram_qsa_ws_bytes = vb.size;
         }
+        for (0..self.tp_world) |r| {
+            const rk = self.rankAt(r);
+            if (rk.qsa_kvstream.*) |*qs| {
+                m.vram_qsa_stream_bytes += qs.vramTotalBytes();
+                m.ram_qsa_mirror_bytes += qs.hostMirrorBytes();
+            }
+        }
         if (self.w.expert_pager) |*ep| {
             for (ep.core.layers) |lp| {
                 if (lp.pool.vram_buf) |vb| m.vram_moe_offload_bytes += vb.size;
@@ -2571,6 +2919,10 @@ pub const Qwen4Engine = struct {
             for (mt.ranks) |*rr| {
                 m.vram_state_bytes += rr.arena.offset;
                 m.vram_aql_graph_bytes += rr.graph_cache.totalVramBytes();
+                if (rr.qsa_kvstream) |*mqs| {
+                    m.vram_qsa_stream_bytes += mqs.vramTotalBytes();
+                    m.ram_qsa_mirror_bytes += mqs.hostMirrorBytes();
+                }
             }
         }
         p.updateMem(m);
@@ -2615,6 +2967,7 @@ pub const Qwen4Engine = struct {
             sl.cached_prefix_len = 0;
             sl.cached_prompt_tokens = 0;
             self.total_requests_completed += 1;
+            self.syncQsaStreamStatsAndCheckOverflow();
         }
     }
 

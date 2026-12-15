@@ -667,6 +667,23 @@ pub const VirtualPagePool = struct {
                 }
             }
         }
+        if (b.page_count > 0) {
+            const total_len = self.inflight_batch_pages.items.len;
+            const rm_end = b.page_start + b.page_count;
+            if (rm_end < total_len) {
+                std.mem.copyForwards(
+                    u32,
+                    self.inflight_batch_pages.items[b.page_start .. total_len - b.page_count],
+                    self.inflight_batch_pages.items[rm_end..total_len],
+                );
+            }
+            self.inflight_batch_pages.items.len = total_len - b.page_count;
+            for (self.inflight_batches.items, 0..) |*ib, bi| {
+                if (bi != batch_idx and ib.page_start > b.page_start) {
+                    ib.page_start -= b.page_count;
+                }
+            }
+        }
         _ = self.inflight_batches.swapRemove(batch_idx);
         if (batch_idx < self.inflight_batches.items.len) {
             const moved = self.inflight_batches.items[batch_idx];

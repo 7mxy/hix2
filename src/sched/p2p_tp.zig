@@ -14,9 +14,11 @@ comptime {
 
 pub fn pickBlocks(staged_bytes: usize, world: u32) u32 {
     _ = world;
-    if (staged_bytes <= 8192) return 4;
-    if (staged_bytes <= 65536) return 16;
-    return 32;
+    if (staged_bytes <= 16384) return 4;
+    if (staged_bytes <= 65536) return 8;
+    if (staged_bytes <= 262144) return 16;
+    if (staged_bytes <= 524288) return 32;
+    return 72;
 }
 
 pub fn pickArgmaxBlocks(rows: usize) u32 {
@@ -35,7 +37,9 @@ pub const TpGroup = struct {
     queues: [abi.HIX2_TP_MAX_WORLD]hal.QueueHandle,
     sigs: [abi.HIX2_TP_MAX_WORLD]hal.Signal,
     ar_f16: [abi.HIX2_TP_MAX_WORLD]hal.KernelDesc,
+    ar_ti8_f16: [abi.HIX2_TP_MAX_WORLD]hal.KernelDesc,
     ar_f32: [abi.HIX2_TP_MAX_WORLD]hal.KernelDesc,
+    use_ti8: bool,
     ag_f16: [abi.HIX2_TP_MAX_WORLD]hal.KernelDesc,
     argmax_f32: [abi.HIX2_TP_MAX_WORLD]hal.KernelDesc,
     zero_u32: [abi.HIX2_TP_MAX_WORLD]hal.KernelDesc,
@@ -62,6 +66,8 @@ pub const TpGroup = struct {
         if (topo.num_gpus != w) return error.InvalidGpu;
         const max_bytes = (@max(max_bytes_in, 4096) + 255) & ~@as(usize, 255);
 
+        const use_ti8 = util.env.getP2pUseTi8();
+
         var self = TpGroup{
             .allocator = allocator,
             .device = device,
@@ -72,7 +78,9 @@ pub const TpGroup = struct {
             .queues = undefined,
             .sigs = undefined,
             .ar_f16 = undefined,
+            .ar_ti8_f16 = undefined,
             .ar_f32 = undefined,
+            .use_ti8 = use_ti8,
             .ag_f16 = undefined,
             .argmax_f32 = undefined,
             .zero_u32 = undefined,
@@ -101,6 +109,7 @@ pub const TpGroup = struct {
             self.sigs[r] = try device.allocSignal(dev);
             const mod = try device.loadHsacoFile(allocator, io, dev, hsaco_dir, "p2p_allreduce.hsaco");
             self.ar_f16[r] = try device.getKernel(mod, "hix2_p2p_allreduce_f16");
+            self.ar_ti8_f16[r] = try device.getKernel(mod, "hix2_p2p_allreduce_ti8_f16");
             self.ar_f32[r] = try device.getKernel(mod, "hix2_p2p_allreduce_f32");
             self.ag_f16[r] = try device.getKernel(mod, "hix2_p2p_allgather_f16");
             self.argmax_f32[r] = try device.getKernel(mod, "hix2_p2p_argmax_f32");
@@ -221,7 +230,10 @@ pub const TpGroup = struct {
             for (0..self.world) |r| {
                 const q = if (ext_queues) |qs| qs[r] else self.queues[r];
                 const sig: ?*hal.Signal = if (sync_host) (if (ext_sigs) |ss| &ss[r] else &self.sigs[r]) else null;
-                const kern = if (elem_bytes == 2) self.ar_f16[r] else self.ar_f32[r];
+                const kern = if (elem_bytes == 2)
+                    (if (!sync_host and self.use_ti8 and self.world > 2 and chunk >= 32768) self.ar_ti8_f16[r] else self.ar_f16[r])
+                else
+                    self.ar_f32[r];
                 const args = abi.Hix2P2pAllReduceArgs{
                     .p2p_state_va = self.state_vas[r],
                     .in_va = in_vas[r] + off * elem_bytes,
@@ -231,7 +243,13 @@ pub const TpGroup = struct {
                     .dtype = if (elem_bytes == 2) 0 else 1,
                     .pad = 0,
                 };
-                try self.device.submitKernelEx(q, kern, .{ nblocks, 1, 1 }, .{ 256, 1, 1 }, 0, std.mem.asBytes(&args), sig, .{ .flush_doorbell = true });
+                const need_sys_rel = sync_host or (ext_sigs != null);
+                const opts: hal.DispatchOpts = .{
+                    .acquire = if (sync_host) .system else .agent,
+                    .release = if (need_sys_rel) .system else .agent,
+                    .flush_doorbell = true,
+                };
+                try self.device.submitKernelEx(q, kern, .{ nblocks, 1, 1 }, .{ 256, 1, 1 }, 0, std.mem.asBytes(&args), sig, opts);
             }
             if (sync_host) {
                 for (0..self.world) |r| {
@@ -313,7 +331,13 @@ pub const TpGroup = struct {
                 .dtype = row_arg,
                 .pad = stride_arg,
             };
-            try self.device.submitKernelEx(q, self.ag_f16[r], .{ nblocks, 1, 1 }, .{ 256, 1, 1 }, 0, std.mem.asBytes(&args), sig, .{ .flush_doorbell = true });
+            const need_sys_rel = sync_host or (ext_sigs != null);
+            const opts: hal.DispatchOpts = .{
+                .acquire = if (sync_host) .system else .agent,
+                .release = if (need_sys_rel) .system else .agent,
+                .flush_doorbell = true,
+            };
+            try self.device.submitKernelEx(q, self.ag_f16[r], .{ nblocks, 1, 1 }, .{ 256, 1, 1 }, 0, std.mem.asBytes(&args), sig, opts);
         }
         if (sync_host) {
             for (0..self.world) |r| {
@@ -458,7 +482,13 @@ pub const TpGroup = struct {
                 .vocab_offset = vocab_offsets[r],
                 .pad = 0,
             };
-            try self.device.submitKernelEx(q, self.argmax_f32[r], .{ nblocks, 1, 1 }, .{ 256, 1, 1 }, 0, std.mem.asBytes(&args), sig, .{ .flush_doorbell = true });
+            const need_sys_rel = sync_host or (ext_sigs != null);
+            const opts: hal.DispatchOpts = .{
+                .acquire = if (sync_host) .system else .agent,
+                .release = if (need_sys_rel) .system else .agent,
+                .flush_doorbell = true,
+            };
+            try self.device.submitKernelEx(q, self.argmax_f32[r], .{ nblocks, 1, 1 }, .{ 256, 1, 1 }, 0, std.mem.asBytes(&args), sig, opts);
         }
         if (sync_host) {
             for (0..self.world) |r| {
@@ -603,6 +633,56 @@ pub fn runP2pSelfTest(
         if (max_abs > 1.0e-2) return error.VerificationFailed;
     }
 
+    // FP16 TI8 async RS+AG tests (W > 2, aligned + unaligned tail elements, cross-rank bit-exactness)
+    if (w > 2 and grp.use_ti8) {
+        const ti8_elems = [_]usize{ 32768, 262144, 262144 + 19, 1048576, 1048576 - 13 };
+        for (ti8_elems) |n_f16| {
+            const sz = n_f16 * 2;
+            if (sz > max_test_bytes) continue;
+            const h16 = std.mem.bytesAsSlice(u16, host_in[0..sz]);
+            for (0..w) |r| {
+                for (0..n_f16) |i| {
+                    h16[i] = @bitCast(@as(f16, @floatCast(detPatternF64(r, i))));
+                }
+                try device.copyH2D(in_bufs[r], 0, host_in[0..sz]);
+            }
+            try grp.allReduceF16Async(in_vas[0..w], out_vas[0..w], n_f16, null);
+            for (0..w) |r| {
+                try device.submitBarrier(grp.queues[r], &.{}, &grp.sigs[r]);
+            }
+            for (0..w) |r| {
+                try device.waitSignal(grp.queues[r], &grp.sigs[r], 65_000_000_000);
+            }
+            try grp.checkAbort();
+            try device.copyD2H(host_out0[0..sz], out_bufs[0], 0);
+            const got0 = std.mem.bytesAsSlice(u16, host_out0[0..sz]);
+
+            var max_abs: f64 = 0.0;
+            for (0..n_f16) |i| {
+                var ref_sum: f64 = 0.0;
+                for (0..w) |r| {
+                    const hf: f16 = @floatCast(detPatternF64(r, i));
+                    ref_sum += @as(f64, @floatCast(hf));
+                }
+                const ref_h: f16 = @floatCast(ref_sum);
+                const g_f: f64 = @floatCast(@as(f16, @bitCast(got0[i])));
+                const r_f: f64 = @floatCast(ref_h);
+                max_abs = @max(max_abs, @abs(g_f - r_f));
+            }
+            for (1..w) |r| {
+                try device.copyD2H(host_out_r[0..sz], out_bufs[r], 0);
+                if (!std.mem.eql(u8, host_out0[0..sz], host_out_r[0..sz])) {
+                    try out.print("FAIL p2p_ar_ti8_f16 rank {d} mismatch n={d}\n", .{ r, n_f16 });
+                    return error.VerificationFailed;
+                }
+            }
+            try out.print("[PASS] p2p_ar_ti8_f16 (W={d}, bytes={d}, n={d}): max_abs={e:.3} rank_diff_bytes=0\n", .{
+                w, sz, n_f16, max_abs,
+            });
+            if (max_abs > 0.25) return error.VerificationFailed;
+        }
+    }
+
     // FP32 tests (exact fixed rank 0..W-1 reduction)
     for (sizes_bytes) |sz| {
         const n_f32 = sz / 4;
@@ -639,8 +719,10 @@ pub fn runP2pSelfTest(
         const ag_cases = [_]struct { m_rows: usize, row_elems: usize }{
             .{ .m_rows = 1, .row_elems = 80 },
             .{ .m_rows = 1, .row_elems = 640 },
+            .{ .m_rows = 1, .row_elems = 8192 },
             .{ .m_rows = 1, .row_elems = 65536 },
             .{ .m_rows = 4, .row_elems = 80 },
+            .{ .m_rows = 16, .row_elems = 512 },
             .{ .m_rows = 32, .row_elems = 640 },
         };
         for (ag_cases) |ac| {
@@ -768,4 +850,13 @@ pub fn runP2pSelfTest(
         });
     }
     try out.flush();
+}
+
+test "pickBlocks covers small 4-CTA and large 64-CTA ranges" {
+    try std.testing.expectEqual(@as(u32, 4), pickBlocks(4608, 4));
+    try std.testing.expectEqual(@as(u32, 4), pickBlocks(16384, 4));
+    try std.testing.expectEqual(@as(u32, 8), pickBlocks(65536, 4));
+    try std.testing.expectEqual(@as(u32, 16), pickBlocks(262144, 4));
+    try std.testing.expectEqual(@as(u32, 32), pickBlocks(524288, 4));
+    try std.testing.expectEqual(@as(u32, 72), pickBlocks(20 * 1024 * 1024, 4));
 }

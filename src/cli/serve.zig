@@ -2,6 +2,7 @@ const std = @import("std");
 const linux = std.os.linux;
 const abi = @import("abi");
 const util_mod = @import("util");
+const cli_args = @import("args.zig");
 const hal = @import("../hal/hal.zig");
 const hix2pack = @import("../loader/hix2pack.zig");
 const model_config = @import("../loader/model_config.zig");
@@ -474,6 +475,8 @@ pub const CommonServeOpts = struct {
     max_seq_len_opt: ?usize,
     max_active_seqs: usize,
     ram_budget_mb: usize = 0,
+    kv_resident_tokens: u32 = 0,
+    kv_host_tokens: usize = 0,
     spill_dir: ?[]const u8 = null,
     speculator_mode: spec.SpeculatorMode = .auto,
     mtp_model_spec: ?[]const u8 = null,
@@ -486,100 +489,21 @@ pub const CommonServeOpts = struct {
     tune_cache_dir: ?[]const u8 = null,
 };
 
-pub const AutotuneCliOpts = struct {
-    autotune_mode: live_autotune.AutotuneMode = .off,
-    tune_cache_dir: ?[]const u8 = null,
-};
-
-pub const AUTOTUNE_HELP_LINES: []const u8 =
-    \\  --autotune <off|calibrate|bandit> Opt-in pre-compiled variant autotuner (env: HIX2_AUTOTUNE, default: off)
-    \\  --tune-cache-dir <path>           Autotune SKU JSON cache directory (env: HIX2_TUNE_CACHE_DIR, default: ~/.cache/hix2)
-    \\
-;
-
-const ServeFlagEq = struct {
-    flag: []const u8,
-    eq_val: ?[]const u8,
-};
-
-fn splitServeFlagEq(arg: []const u8) ServeFlagEq {
-    if (std.mem.startsWith(u8, arg, "--")) {
-        if (std.mem.indexOfScalar(u8, arg, '=')) |idx| {
-            return .{ .flag = arg[0..idx], .eq_val = arg[idx + 1 ..] };
-        }
-    }
-    return .{ .flag = arg, .eq_val = null };
-}
-
-fn takeServeFlagValue(opt: []const u8, eq_val: ?[]const u8, arg_it: anytype, out: anytype) ![]const u8 {
-    if (eq_val) |v| return v;
-    const val = arg_it.next() orelse {
-        try out.print("Error: missing value for {s}\n", .{opt});
-        return error.InvalidArgs;
-    };
-    if (std.mem.startsWith(u8, val, "--")) {
-        try out.print("Error: missing value for {s} (got option '{s}'; use {s}=<value>)\n", .{ opt, val, opt });
-        return error.InvalidArgs;
-    }
-    return val;
-}
-
-pub fn parseAutotuneServeFlag(opts: *AutotuneCliOpts, arg: []const u8, arg_it: anytype, out: anytype) !bool {
-    const sp = splitServeFlagEq(arg);
-    if (std.mem.eql(u8, sp.flag, "--autotune")) {
-        const raw = try takeServeFlagValue(sp.flag, sp.eq_val, arg_it, out);
-        opts.autotune_mode = live_autotune.parseMode(raw) orelse {
-            try out.print("Error: unknown --autotune '{s}' (expected off, calibrate, or bandit)\n", .{raw});
-            return error.InvalidArgs;
-        };
-        return true;
-    }
-    if (std.mem.eql(u8, sp.flag, "--tune-cache-dir")) {
-        const raw = try takeServeFlagValue(sp.flag, sp.eq_val, arg_it, out);
-        if (raw.len == 0) {
-            try out.print("Error: --tune-cache-dir requires a non-empty path\n", .{});
-            return error.InvalidArgs;
-        }
-        opts.tune_cache_dir = raw;
-        return true;
-    }
-    return false;
-}
-
-pub fn parseAutotuneServeArgs(argv: []const []const u8, out: anytype) !AutotuneCliOpts {
-    var opts = AutotuneCliOpts{};
-    var idx: usize = 0;
-    const Iter = struct {
-        items: []const []const u8,
-        pos: *usize,
-        pub fn next(self: *@This()) ?[]const u8 {
-            if (self.pos.* >= self.items.len) return null;
-            const v = self.items[self.pos.*];
-            self.pos.* += 1;
-            return v;
-        }
-    };
-    var it = Iter{ .items = argv, .pos = &idx };
-    while (it.next()) |arg| {
-        if (try parseAutotuneServeFlag(&opts, arg, &it, out)) continue;
-    }
-    return opts;
-}
+pub const AutotuneCliOpts = cli_args.AutotuneCliOpts;
+pub const AUTOTUNE_HELP_LINES = cli_args.AUTOTUNE_HELP_LINES;
+pub const parseAutotuneServeFlag = cli_args.parseAutotuneServeFlag;
+pub const parseAutotuneServeArgs = cli_args.parseAutotuneServeArgs;
 
 pub fn resolveAutotuneOptsWithEnv(c: CommonServeOpts) AutotuneCliOpts {
     var mode = c.autotune_mode;
     if (mode == .off) {
-        if (std.c.getenv("HIX2_AUTOTUNE")) |raw| {
-            const s = std.mem.sliceTo(raw, 0);
+        if (util_mod.env.getAutotuneRaw()) |s| {
             if (live_autotune.parseMode(s)) |parsed| mode = parsed;
         }
     }
     var dir = c.tune_cache_dir;
     if (dir == null) {
-        if (std.c.getenv("HIX2_TUNE_CACHE_DIR")) |raw| {
-            const s = std.mem.sliceTo(raw, 0);
-            if (s.len > 0) dir = s;
-        }
+        if (util_mod.env.getTuneCacheDir()) |s| dir = s;
     }
     return .{ .autotune_mode = mode, .tune_cache_dir = dir };
 }
@@ -626,6 +550,7 @@ pub const Qwen4ServeOpts = struct {
     common: CommonServeOpts,
     sig: *hal.Signal,
     kv_cache_mode: kv_conv_pager.KvCacheMode = .fp16,
+    auto_kv_mode: bool = false,
 };
 
 pub fn computeQwen4VramSnapshots(
@@ -636,6 +561,99 @@ pub fn computeQwen4VramSnapshots(
 ) usize {
     if (snapshot_slot_bytes == 0 or max_cap == 0 or avail_vram <= used_vram) return 0;
     return @min(max_cap, @as(usize, @intCast((avail_vram - used_vram) / snapshot_slot_bytes)));
+}
+
+pub const Qwen4StreamSizing = struct {
+    main: qwen4_runner.qsa_kvstream.StreamPlan,
+    mtp: ?qwen4_runner.qsa_kvstream.StreamPlan,
+    vram_bytes: u64,
+    host_mirror_bytes: u64,
+};
+
+pub fn computeQwen4StreamSizing(
+    mc: *const model_config.ModelConfig,
+    max_seq: u32,
+    kv_mode: kv_conv_pager.KvCacheMode,
+    tp_world: u32,
+    want_mtp: bool,
+    kv_resident_tokens: u32,
+    kv_host_tokens: usize,
+    max_active_seqs: usize,
+) ?Qwen4StreamSizing {
+    if (kv_resident_tokens == 0) return null;
+    const counts = qwen4_runner.weights.countLayerKinds(mc);
+    if (counts.qsa == 0) return null;
+    const total_qsa = counts.qsa + @as(usize, if (want_mtp) 1 else 0);
+    const tot_blk = qwen4_runner.weights.computeKvBytesPerBlockTp(mc, kv_mode, tp_world, want_mtp);
+    const per_layer_blk_bytes: usize = @intCast(tot_blk / @max(total_qsa, 1));
+    const main_plan = qwen4_runner.qsa_kvstream.planFromParams(
+        counts.qsa,
+        total_qsa,
+        max_seq,
+        kv_resident_tokens,
+        kv_host_tokens,
+        max_active_seqs,
+        mc.indexer_budget,
+        mc.indexer_compress_ratio,
+        16,
+        per_layer_blk_bytes,
+        tp_world,
+    );
+    const mtp_plan = if (want_mtp) qwen4_runner.qsa_kvstream.planFromParams(
+        1,
+        total_qsa,
+        max_seq,
+        kv_resident_tokens,
+        kv_host_tokens,
+        max_active_seqs,
+        mc.indexer_budget,
+        mc.indexer_compress_ratio,
+        16,
+        per_layer_blk_bytes,
+        tp_world,
+    ) else null;
+    return .{
+        .main = main_plan,
+        .mtp = mtp_plan,
+        .vram_bytes = main_plan.vram_bytes + (if (mtp_plan) |mp| mp.vram_bytes else 0),
+        .host_mirror_bytes = main_plan.host_mirror_bytes + (if (mtp_plan) |mp| mp.host_mirror_bytes else 0),
+    };
+}
+
+pub fn computeQwen4MaxSlots(
+    mc: *const model_config.ModelConfig,
+    est_per_slot_bytes: u64,
+    avail_state_vram: u64,
+    max_seq: u32,
+    kv_mode: kv_conv_pager.KvCacheMode,
+    tp_world: u32,
+    want_mtp: bool,
+    kv_resident_tokens: u32,
+    kv_host_tokens: usize,
+    user_max_active_seqs: usize,
+) usize {
+    const q4_max_slots_cap: usize = if (kv_resident_tokens > 0)
+        @max(@as(usize, 1), user_max_active_seqs)
+    else if (tp_world >= 2)
+        8
+    else
+        4;
+    const num_blocks_per_seq: usize = (@as(usize, max_seq) + 15) / 16 + 2;
+    const kv_blk_bytes = qwen4_runner.weights.computeKvBytesPerBlockTp(mc, kv_mode, tp_world, want_mtp);
+    const full_kv_per_slot: u64 = @as(u64, num_blocks_per_seq) * kv_blk_bytes;
+    const non_kv_per_slot: u64 = est_per_slot_bytes -| full_kv_per_slot;
+    const fitting_slots: usize = if (computeQwen4StreamSizing(mc, max_seq, kv_mode, tp_world, want_mtp, kv_resident_tokens, kv_host_tokens, user_max_active_seqs)) |ss| blk: {
+        if (non_kv_per_slot > 0 and avail_state_vram >= ss.vram_bytes) {
+            break :blk @intCast((avail_state_vram -| ss.vram_bytes) / non_kv_per_slot);
+        }
+        break :blk q4_max_slots_cap;
+    } else if (est_per_slot_bytes > 0) blk: {
+        if (tp_world >= 2 and non_kv_per_slot > 0 and avail_state_vram >= full_kv_per_slot) {
+            break :blk @intCast((avail_state_vram -| full_kv_per_slot) / non_kv_per_slot);
+        }
+        break :blk @intCast(avail_state_vram / est_per_slot_bytes);
+    } else q4_max_slots_cap;
+    return @max(@as(usize, 1), @min(@min(user_max_active_seqs, q4_max_slots_cap), fitting_slots));
 }
 
 pub fn resolveQwen4AutoMaxSeq(
@@ -718,6 +736,171 @@ pub fn resolveQwen4AutoMaxSeq(
     return @min(@as(u32, 32_768), model_max);
 }
 
+pub fn resolveQwen4AutoKvMode(
+    mc: *const model_config.ModelConfig,
+    full_weights_bytes: u64,
+    avail_vram: u64,
+    target_chunk: u32,
+    user_max_active_seqs: usize,
+    explicit_max_seq_len: ?usize,
+    kv_resident_tokens: u32,
+    tp_world: u32,
+    want_mtp: bool,
+    extra_weights_bytes: u64,
+    extra_per_slot_bytes: u64,
+    extra_scratch_bytes: u64,
+) kv_conv_pager.KvCacheMode {
+    if (kv_resident_tokens > 0) return .int8_per32;
+
+    const seq_fp16: u32 = if (explicit_max_seq_len) |exp|
+        @intCast(exp)
+    else
+        resolveQwen4AutoMaxSeq(
+            mc,
+            full_weights_bytes,
+            avail_vram,
+            target_chunk,
+            user_max_active_seqs,
+            .fp16,
+            tp_world,
+            want_mtp,
+            extra_weights_bytes,
+            extra_per_slot_bytes,
+            extra_scratch_bytes,
+        );
+    const seq_i8: u32 = if (explicit_max_seq_len) |exp|
+        @intCast(exp)
+    else
+        resolveQwen4AutoMaxSeq(
+            mc,
+            full_weights_bytes,
+            avail_vram,
+            target_chunk,
+            user_max_active_seqs,
+            .int8_per32,
+            tp_world,
+            want_mtp,
+            extra_weights_bytes,
+            extra_per_slot_bytes,
+            extra_scratch_bytes,
+        );
+    if (seq_i8 > seq_fp16) return .int8_per32;
+
+    const est_fp16 = qwen4_runner.weights.estimateServingVramFromConfig(
+        mc,
+        full_weights_bytes,
+        seq_fp16,
+        target_chunk,
+        .fp16,
+        tp_world,
+        want_mtp,
+    ) catch return .int8_per32;
+    const est_i8 = qwen4_runner.weights.estimateServingVramFromConfig(
+        mc,
+        full_weights_bytes,
+        seq_i8,
+        target_chunk,
+        .int8_per32,
+        tp_world,
+        want_mtp,
+    ) catch return .fp16;
+
+    const fixed_fp16 = est_fp16.weights_bytes +| extra_weights_bytes +| est_fp16.scratch_bytes +| extra_scratch_bytes;
+    const fixed_i8 = est_i8.weights_bytes +| extra_weights_bytes +| est_i8.scratch_bytes +| extra_scratch_bytes;
+    const slot_fp16 = est_fp16.per_slot_bytes +| extra_per_slot_bytes;
+    const slot_i8 = est_i8.per_slot_bytes +| extra_per_slot_bytes;
+    if (fixed_fp16 +| slot_fp16 > avail_vram) return .int8_per32;
+
+    const avail_state_fp16 = avail_vram -| fixed_fp16;
+    const avail_state_i8 = avail_vram -| fixed_i8;
+    const slots_fp16 = computeQwen4MaxSlots(
+        mc,
+        slot_fp16,
+        avail_state_fp16,
+        seq_fp16,
+        .fp16,
+        tp_world,
+        want_mtp,
+        0,
+        0,
+        user_max_active_seqs,
+    );
+    const slots_i8 = computeQwen4MaxSlots(
+        mc,
+        slot_i8,
+        avail_state_i8,
+        seq_i8,
+        .int8_per32,
+        tp_world,
+        want_mtp,
+        0,
+        0,
+        user_max_active_seqs,
+    );
+    if (slots_i8 > slots_fp16) return .int8_per32;
+
+    if (seq_fp16 >= 16_384) {
+        const used_fp16 = fixed_fp16 +| (@as(u64, slots_fp16) * slot_fp16);
+        const used_i8 = fixed_i8 +| (@as(u64, slots_i8) * slot_i8);
+        const snaps_fp16 = computeQwen4VramSnapshots(avail_vram, used_fp16, est_fp16.snapshot_slot_bytes, 16);
+        const snaps_i8 = computeQwen4VramSnapshots(avail_vram, used_i8, est_i8.snapshot_slot_bytes, 16);
+        if (snaps_fp16 == 0 and snaps_i8 >= 1) return .int8_per32;
+    }
+
+    return .fp16;
+}
+
+pub fn resolveQwen4TestKvMode(
+    allocator: std.mem.Allocator,
+    io: std.Io,
+    topo: hal.TopologyInfo,
+    tp_world: u32,
+    gpu_mem_util: f64,
+    pack_path: []const u8,
+    max_seq: u32,
+    target_chunk: u32,
+    want_mtp: bool,
+    want_df2: bool,
+    df2_spec_path: ?[]const u8,
+) !kv_conv_pager.KvCacheMode {
+    const pack_info = try qwen4_runner.weights.readPackVramInfo(allocator, pack_path, tp_world);
+    var df2_extra = qwen4_runner.Qwen4VramEstimate{
+        .weights_bytes = 0,
+        .per_slot_bytes = 0,
+        .scratch_bytes = 0,
+    };
+    if (want_df2) {
+        try qwen4_runner.weights.addDFlash2VramEstimate(allocator, &df2_extra, pack_path, max_seq, target_chunk, tp_world, df2_spec_path);
+    }
+    const min_est = try qwen4_runner.weights.estimateServingVramFromConfig(
+        &pack_info.mc,
+        pack_info.full_weights_bytes,
+        max_seq,
+        target_chunk,
+        .int8_per32,
+        tp_world,
+        want_mtp,
+    );
+    const min_wait = min_est.weights_bytes +| df2_extra.weights_bytes +|
+        min_est.scratch_bytes +| df2_extra.scratch_bytes +|
+        min_est.per_slot_bytes +| df2_extra.per_slot_bytes;
+    const pre_avail = computeMinAvailVram(io, allocator, topo, @intCast(tp_world), gpu_mem_util, min_wait);
+    return resolveQwen4AutoKvMode(
+        &pack_info.mc,
+        pack_info.full_weights_bytes,
+        pre_avail,
+        target_chunk,
+        2,
+        max_seq,
+        0,
+        tp_world,
+        want_mtp,
+        df2_extra.weights_bytes,
+        df2_extra.per_slot_bytes,
+        df2_extra.scratch_bytes,
+    );
+}
+
 pub fn runQwen4ServeOrLoopback(opts: Qwen4ServeOpts, out: anytype) !void {
     const c = opts.common;
     const pfp = c.pack_file_path orelse {
@@ -772,15 +955,15 @@ pub fn runQwen4ServeOrLoopback(opts: Qwen4ServeOpts, out: anytype) !void {
     if (want_q4_df2) {
         try qwen4_runner.weights.addDFlash2VramEstimate(c.allocator, &df2_extra, pfp, 4096, q4_target_chunk, c.tp_world, df2_spec_path);
     }
-    const q4_max_seq: u32 = if (c.max_seq_len_opt) |exp_seq|
-        @intCast(exp_seq)
-    else blk: {
+    const need_pre_avail = opts.auto_kv_mode or (c.max_seq_len_opt == null);
+    const pre_avail: u64 = if (need_pre_avail) blk_pa: {
+        const probe_kv: kv_conv_pager.KvCacheMode = if (opts.auto_kv_mode) .int8_per32 else opts.kv_cache_mode;
         const min_est = try qwen4_runner.weights.estimateServingVramFromConfig(
             &pack_info.mc,
             pack_info.full_weights_bytes,
             4096,
             q4_probe_chunk,
-            opts.kv_cache_mode,
+            probe_kv,
             c.tp_world,
             want_q4_mtp,
         );
@@ -793,27 +976,47 @@ pub fn runQwen4ServeOrLoopback(opts: Qwen4ServeOpts, out: anytype) !void {
             @min(min_full, min_off_w +| min_fixed +| (512 * 1024 * 1024))
         else
             min_full;
-        const pre_avail = computeMinAvailVram(c.io, c.allocator, c.topo, @intCast(c.tp_world), c.gpu_mem_util, min_wait);
-        break :blk resolveQwen4AutoMaxSeq(
+        break :blk_pa computeMinAvailVram(c.io, c.allocator, c.topo, @intCast(c.tp_world), c.gpu_mem_util, min_wait);
+    } else 0;
+    const eff_kv_mode: kv_conv_pager.KvCacheMode = if (opts.auto_kv_mode)
+        resolveQwen4AutoKvMode(
             &pack_info.mc,
             pack_info.full_weights_bytes,
             pre_avail,
             q4_target_chunk,
             c.max_active_seqs,
-            opts.kv_cache_mode,
+            c.max_seq_len_opt,
+            c.kv_resident_tokens,
+            c.tp_world,
+            want_q4_mtp,
+            df2_extra.weights_bytes,
+            df2_extra.per_slot_bytes,
+            df2_extra.scratch_bytes,
+        )
+    else
+        opts.kv_cache_mode;
+    const q4_max_seq: u32 = if (c.max_seq_len_opt) |exp_seq|
+        @intCast(exp_seq)
+    else
+        resolveQwen4AutoMaxSeq(
+            &pack_info.mc,
+            pack_info.full_weights_bytes,
+            pre_avail,
+            q4_target_chunk,
+            c.max_active_seqs,
+            eff_kv_mode,
             c.tp_world,
             want_q4_mtp,
             df2_extra.weights_bytes,
             df2_extra.per_slot_bytes,
             df2_extra.scratch_bytes,
         );
-    };
     var q4_est_full = try qwen4_runner.weights.estimateServingVramFromConfig(
         &pack_info.mc,
         pack_info.full_weights_bytes,
         q4_max_seq,
         q4_probe_chunk,
-        opts.kv_cache_mode,
+        eff_kv_mode,
         c.tp_world,
         want_q4_mtp,
     );
@@ -822,7 +1025,7 @@ pub fn runQwen4ServeOrLoopback(opts: Qwen4ServeOpts, out: anytype) !void {
         pack_info.full_weights_bytes,
         q4_max_seq,
         512,
-        opts.kv_cache_mode,
+        eff_kv_mode,
         c.tp_world,
         want_q4_mtp,
     );
@@ -831,7 +1034,7 @@ pub fn runQwen4ServeOrLoopback(opts: Qwen4ServeOpts, out: anytype) !void {
         pack_info.offloaded_weights_bytes,
         q4_max_seq,
         q4_probe_chunk,
-        opts.kv_cache_mode,
+        eff_kv_mode,
         c.tp_world,
         want_q4_mtp,
     );
@@ -843,7 +1046,22 @@ pub fn runQwen4ServeOrLoopback(opts: Qwen4ServeOpts, out: anytype) !void {
     const q4_per_tok_scratch: u64 = (q4_est_512.scratch_bytes -| q4_est_full.scratch_bytes) / 256;
     const q4_base_scratch: u64 = q4_est_full.scratch_bytes -| (256 * q4_per_tok_scratch);
     const off_weights = q4_est_off.weights_bytes;
-    const fixed_overhead = q4_est_full.scratch_bytes + q4_est_full.per_slot_bytes;
+    const q4_stream_sizing = computeQwen4StreamSizing(
+        &pack_info.mc,
+        q4_max_seq,
+        eff_kv_mode,
+        c.tp_world,
+        want_q4_mtp,
+        c.kv_resident_tokens,
+        c.kv_host_tokens,
+        c.max_active_seqs,
+    );
+    const q4_num_blocks_per_seq_est: usize = (q4_max_seq + 15) / 16 + 2;
+    const q4_kv_blk_bytes_est: u64 = qwen4_runner.weights.computeKvBytesPerBlockTp(&pack_info.mc, eff_kv_mode, c.tp_world, want_q4_mtp);
+    const q4_full_kv_est: u64 = @as(u64, q4_num_blocks_per_seq_est) * q4_kv_blk_bytes_est;
+    const q4_non_kv_est: u64 = q4_est_full.per_slot_bytes -| q4_full_kv_est;
+    const fixed_overflow_state: u64 = if (q4_stream_sizing) |ss| ss.vram_bytes +| q4_non_kv_est else q4_est_full.per_slot_bytes;
+    const fixed_overhead = q4_est_full.scratch_bytes +| fixed_overflow_state;
     const min_moe_pool: u64 = 512 * 1024 * 1024;
     const full_threshold = q4_est_full.weights_bytes +| fixed_overhead;
     const moe_threshold = off_weights +| fixed_overhead +| min_moe_pool;
@@ -877,7 +1095,8 @@ pub fn runQwen4ServeOrLoopback(opts: Qwen4ServeOpts, out: anytype) !void {
             return error.InvalidArgs;
         }
     }
-    var spill = if (c.spill_dir != null and (offload_plan.kv_offload_ram_mb > 0 or offload_plan.moe_offload_vram_mb > 0))
+    const eff_kv_offload_ram_mb: usize = if (c.kv_resident_tokens > 0) 0 else offload_plan.kv_offload_ram_mb;
+    var spill = if (c.spill_dir != null and (eff_kv_offload_ram_mb > 0 or offload_plan.moe_offload_vram_mb > 0))
         try resolveSpillPaths(c.allocator, c.io, c.spill_dir)
     else
         SpillPaths{ .allocator = c.allocator };
@@ -889,20 +1108,26 @@ pub fn runQwen4ServeOrLoopback(opts: Qwen4ServeOpts, out: anytype) !void {
         q4_est_full.weights_bytes;
     const q4_target_scratch: u64 = q4_base_scratch + @as(u64, q4_target_chunk) * q4_per_tok_scratch;
     const q4_fixed = q4_weights_active + q4_target_scratch;
-    const q4_max_slots_cap: usize = if (c.tp_world >= 2) 8 else 4;
-    const q4_num_blocks_per_seq: usize = (q4_max_seq + 15) / 16 + 2;
-    const q4_kv_blk_bytes: u64 = qwen4_runner.weights.computeKvBytesPerBlockTp(&pack_info.mc, opts.kv_cache_mode, c.tp_world, want_q4_mtp);
-    const q4_full_kv_per_slot: u64 = @as(u64, q4_num_blocks_per_seq) * q4_kv_blk_bytes;
-    const q4_non_kv_per_slot: u64 = q4_est_full.per_slot_bytes -| q4_full_kv_per_slot;
+    const q4_num_blocks_per_seq: usize = q4_num_blocks_per_seq_est;
+    const q4_kv_blk_bytes: u64 = q4_kv_blk_bytes_est;
+    const q4_full_kv_per_slot: u64 = q4_full_kv_est;
+    const q4_non_kv_per_slot: u64 = q4_non_kv_est;
     const q4_avail_state: u64 = q4_avail_vram -| q4_fixed;
-    const q4_fitting_slots: usize = if (q4_est_full.per_slot_bytes > 0) blk: {
-        if (c.tp_world >= 2 and q4_non_kv_per_slot > 0 and q4_avail_state >= q4_full_kv_per_slot) {
-            break :blk @intCast((q4_avail_state -| q4_full_kv_per_slot) / q4_non_kv_per_slot);
-        }
-        break :blk @intCast(q4_avail_state / q4_est_full.per_slot_bytes);
-    } else q4_max_slots_cap;
-    const q4_max_seqs: usize = @max(@as(usize, 1), @min(@min(c.max_active_seqs, q4_max_slots_cap), q4_fitting_slots));
-    const q4_min_state_est: u64 = if (c.tp_world >= 2)
+    const q4_max_seqs: usize = computeQwen4MaxSlots(
+        &pack_info.mc,
+        q4_est_full.per_slot_bytes,
+        q4_avail_state,
+        q4_max_seq,
+        eff_kv_mode,
+        c.tp_world,
+        want_q4_mtp,
+        c.kv_resident_tokens,
+        c.kv_host_tokens,
+        c.max_active_seqs,
+    );
+    const q4_min_state_est: u64 = if (q4_stream_sizing) |ss|
+        (@as(u64, q4_max_seqs) * q4_non_kv_per_slot) +| ss.vram_bytes
+    else if (c.tp_world >= 2)
         (@as(u64, q4_max_seqs) * q4_non_kv_per_slot) +| q4_full_kv_per_slot
     else
         @as(u64, q4_max_seqs) * q4_est_full.per_slot_bytes;
@@ -916,15 +1141,33 @@ pub fn runQwen4ServeOrLoopback(opts: Qwen4ServeOpts, out: anytype) !void {
     );
     const q4_actual_scratch: u64 = q4_base_scratch + @as(u64, q4_chunk) * q4_per_tok_scratch;
     const q4_snap_reserve: u64 = if (q4_max_seq >= 16_384) q4_est_full.snapshot_slot_bytes else 0;
-    const q4_kv_blocks_per_layer: usize = if (c.tp_world >= 2 and q4_kv_blk_bytes > 0) blk: {
+    const q4_kv_blocks_per_layer: usize = if (q4_stream_sizing) |ss|
+        ss.main.n_host_blocks
+    else if (c.tp_world >= 2 and q4_kv_blk_bytes > 0) blk: {
         const kv_budget = q4_avail_vram -| (q4_weights_active +| q4_actual_scratch +| (@as(u64, q4_max_seqs) * q4_non_kv_per_slot) +| q4_snap_reserve);
         const fit_blocks: usize = @intCast(kv_budget / q4_kv_blk_bytes);
         break :blk @max(q4_num_blocks_per_seq, @min(q4_max_seqs * q4_num_blocks_per_seq, fit_blocks));
     } else 0;
-    const q4_state_vram_used: u64 = if (q4_kv_blocks_per_layer > 0)
+    const q4_state_vram_used: u64 = if (q4_stream_sizing) |ss|
+        (@as(u64, q4_max_seqs) * q4_non_kv_per_slot) +| ss.vram_bytes
+    else if (q4_kv_blocks_per_layer > 0)
         (@as(u64, q4_max_seqs) * q4_non_kv_per_slot) +| (@as(u64, q4_kv_blocks_per_layer) * q4_kv_blk_bytes)
     else
         @as(u64, q4_max_seqs) * q4_est_full.per_slot_bytes;
+    if (q4_stream_sizing) |ss| {
+        try out.print(
+            "info: qwen4 qsa kv-stream: resident_slots={d} ({d} tok) host_blocks={d} ({d} tok) stage_cap={d} vram={d}MiB/rank host_mirror={d}MiB/rank\n",
+            .{
+                ss.main.n_ring_slots,
+                ss.main.n_ring_slots * 16,
+                ss.main.n_host_blocks,
+                ss.main.n_host_blocks * 16,
+                ss.main.stage_cap_blocks,
+                ss.vram_bytes / (1024 * 1024),
+                ss.host_mirror_bytes / (1024 * 1024),
+            },
+        );
+    }
     const q4_vram_snaps: usize = computeQwen4VramSnapshots(
         q4_avail_vram,
         q4_weights_active +| q4_state_vram_used +| q4_actual_scratch,
@@ -939,9 +1182,11 @@ pub fn runQwen4ServeOrLoopback(opts: Qwen4ServeOpts, out: anytype) !void {
         .max_vram_snapshots = q4_vram_snaps,
         .served_model_name = c.served_model_name,
         .ple_storage = .auto,
-        .kv_mode = opts.kv_cache_mode,
-        .kv_offload_ram_mb = offload_plan.kv_offload_ram_mb,
-        .kv_offload_disk_path = if (offload_plan.kv_offload_ram_mb > 0) spill.kv_path else null,
+        .kv_mode = eff_kv_mode,
+        .kv_offload_ram_mb = eff_kv_offload_ram_mb,
+        .kv_offload_disk_path = if (eff_kv_offload_ram_mb > 0) spill.kv_path else null,
+        .kv_resident_tokens = c.kv_resident_tokens,
+        .kv_host_tokens = c.kv_host_tokens,
         .moe_offload_vram_mb = offload_plan.moe_offload_vram_mb,
         .moe_offload_ram_mb = offload_plan.moe_offload_ram_mb,
         .moe_offload_disk_path = if (offload_plan.moe_offload_vram_mb > 0) spill.moe_path else null,
@@ -1494,6 +1739,49 @@ test "Qwen4ServeOpts defaults kv_cache_mode to fp16 and resolveAutoOffload adapt
         .sig = undefined,
     };
     try std.testing.expectEqual(kv_conv_pager.KvCacheMode.fp16, o.kv_cache_mode);
+    try std.testing.expect(!o.auto_kv_mode);
+
+    // Auto KV selection picks int8_per32 under tight VRAM / streaming / multi-slot pressure,
+    // and fp16 when context + requested concurrency + snapshots all fit cleanly.
+    const mc_q4 = model_config.ModelConfig{
+        .arch = .qwen4_moe,
+        .hidden_size = 2048,
+        .num_hidden_layers = 40,
+        .num_attention_heads = 16,
+        .num_key_value_heads = 2,
+        .head_dim = 256,
+        .full_attention_interval = 4,
+        .full_attn_layer_mask = 0x88_8888_8888,
+        .ple_layer_id = 2,
+        .ple_embed_dim = 2048,
+        .ple_conv_kernel_size = 4,
+        .ngram_size = 3,
+        .linear_num_key_heads = 16,
+        .linear_num_value_heads = 32,
+        .linear_key_head_dim = 128,
+        .linear_value_head_dim = 128,
+        .linear_conv_kernel_dim = 4,
+        .hc_count = 4,
+        .hc_lowrank = 256,
+        .n_routed_experts = 256,
+        .num_experts_per_tok = 8,
+        .intermediate_size = 512,
+        .shared_expert_intermediate_size = 512,
+        .vocab_size = 248320,
+        .indexer_n_heads = 4,
+        .indexer_head_dim = 128,
+        .indexer_compress_ratio = 4,
+        .indexer_budget = 2048,
+        .max_position_embeddings = 1_048_576,
+    };
+    const w_q4_base: u64 = 19_488_564_096;
+    const giB_q4: u64 = 1024 * 1024 * 1024;
+    const avail_q4_24: u64 = @intFromFloat(@as(f64, @floatFromInt(24 * giB_q4)) * 0.90);
+    const avail_q4_32: u64 = @intFromFloat(@as(f64, @floatFromInt(32 * giB_q4)) * 0.90);
+    try std.testing.expectEqual(kv_conv_pager.KvCacheMode.int8_per32, resolveQwen4AutoKvMode(&mc_q4, w_q4_base, avail_q4_24, 768, 8, null, 0, 1, true, 0, 0, 0));
+    try std.testing.expectEqual(kv_conv_pager.KvCacheMode.int8_per32, resolveQwen4AutoKvMode(&mc_q4, w_q4_base, avail_q4_32, 768, 8, null, 0, 1, true, 0, 0, 0));
+    try std.testing.expectEqual(kv_conv_pager.KvCacheMode.int8_per32, resolveQwen4AutoKvMode(&mc_q4, w_q4_base, avail_q4_32, 768, 2, 8192, 16384, 1, true, 0, 0, 0));
+    try std.testing.expectEqual(kv_conv_pager.KvCacheMode.fp16, resolveQwen4AutoKvMode(&mc_q4, w_q4_base, avail_q4_32, 256, 2, 8192, 0, 1, true, 0, 0, 0));
 
     const giB: u64 = 1024 * 1024 * 1024;
     // Fits resident in VRAM -> moe offload disabled, full ram budget assigned to KV
@@ -1645,6 +1933,12 @@ test "resolveQwen4AutoMaxSeq and computeQwen4VramSnapshots fit 24GiB and 32GiB G
     const seq_fn_tp4 = resolveQwen4AutoMaxSeq(&mc_fn, w_fn_tp4_rank, avail_fn_32_092, 2048, 8, .int8_per32, 4, true, 0, 0, 0);
     try std.testing.expectEqual(@as(u32, 262_144), seq_fn_tp4);
 
+    // With QSA RAM offloading (--kv-resident 16384 --kv-host-tokens 1048576), 8 concurrent slots @ 262k fit easily on 32 GiB VRAM.
+    const est_fn_262k = try qwen4_runner.weights.estimateServingVramFromConfig(&mc_fn, w_fn_tp4_rank, 262_144, 4096, .int8_per32, 4, true);
+    const avail_fn_state_32_090 = avail_32_090 -| (est_fn_262k.weights_bytes +| est_fn_262k.scratch_bytes);
+    const slots_fn_stream = computeQwen4MaxSlots(&mc_fn, est_fn_262k.per_slot_bytes, avail_fn_state_32_090, 262_144, .int8_per32, 4, true, 16384, 1_048_576, 8);
+    try std.testing.expectEqual(@as(usize, 8), slots_fn_stream);
+
     // Reserving 1 VRAM prefix snapshot slot keeps vram_snaps >= 1 on 24 GiB tight budgets.
     const est_24_mtp = try qwen4_runner.weights.estimateServingVramFromConfig(&mc, w_base, seq_24_mtp_095, 768, .int8_per32, 1, true);
     const used_24_mtp = est_24_mtp.weights_bytes +| est_24_mtp.per_slot_bytes +| est_24_mtp.scratch_bytes;
@@ -1668,8 +1962,8 @@ pub fn selectQwen4PrefillChunk(
     scratch_bytes_per_tok: u64,
 ) u32 {
     const tp = @max(@as(u32, 1), tp_world);
-    const cap: u32 = if (tp >= 4) 2048 else @min(@as(u32, 1024), 768 +| (tp - 1) * 128);
-    const mult: u32 = if (tp >= 4) 29 else @min(@as(u32, 16), 11 +| (tp - 1) * 2);
+    const cap: u32 = if (tp >= 4) 4096 else @min(@as(u32, 1024), 768 +| (tp - 1) * 128);
+    const mult: u32 = if (tp >= 4) 57 else @min(@as(u32, 16), 11 +| (tp - 1) * 2);
     return chunk_policy.selectPrefillChunk(.{
         .cu_count = cu_count,
         .tp_world = tp_world,
@@ -1685,7 +1979,7 @@ test "selectQwen4PrefillChunk scales TP=4 cap cleanly while keeping TP=1 at 768"
     const c_tp1 = selectQwen4PrefillChunk(72, 1, 0, 0, 0);
     const c_tp4 = selectQwen4PrefillChunk(72, 4, 0, 0, 0);
     try std.testing.expectEqual(@as(u32, 768), c_tp1);
-    try std.testing.expectEqual(@as(u32, 2048), c_tp4);
+    try std.testing.expectEqual(@as(u32, 4096), c_tp4);
 
     // Bounded scratch VRAM shrinks chunk safely below cap
     const c_tight = selectQwen4PrefillChunk(72, 4, 512 * 1024 * 1024, 128 * 1024 * 1024, 1024 * 1024);
@@ -1693,7 +1987,7 @@ test "selectQwen4PrefillChunk scales TP=4 cap cleanly while keeping TP=1 at 768"
 }
 
 test "parseAutotuneServeArgs parses --autotune and --tune-cache-dir and rejects invalid values" {
-    var err_buf: [256]u8 = undefined;
+    var err_buf: [512]u8 = undefined;
     var ew = std.Io.Writer.fixed(&err_buf);
 
     const def = try parseAutotuneServeArgs(&.{}, &ew);

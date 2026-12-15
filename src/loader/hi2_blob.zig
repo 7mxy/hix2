@@ -1555,6 +1555,65 @@ fn readHi2V6BlkScaleAlloc(
     return .{ .data = out, .blk_k = blk_k };
 }
 
+const SlimHi2V6Layout = struct {
+    tile_code_id: []u8,
+    tile_off: []u32,
+    n_kt: usize,
+
+    fn deinit(self: *SlimHi2V6Layout, allocator: std.mem.Allocator) void {
+        allocator.free(self.tile_code_id);
+        allocator.free(self.tile_off);
+    }
+};
+
+/// Expand a v6.2 slim per-strip `tile_code_id` plane into the per-tile planes
+/// the blob builder consumes.  Mirrors `hi2.format_v6.expand_slim_layout_v6`.
+fn expandSlimHi2V6Layout(
+    allocator: std.mem.Allocator,
+    cid_bytes: []const u8,
+    codes_words: usize,
+    n_rt: usize,
+) !SlimHi2V6Layout {
+    if (n_rt == 0 or cid_bytes.len != n_rt) return error.LengthMismatch;
+    if (codes_words == 0) return error.InvalidHi2V6TileBounds;
+    var nws = try allocator.alloc(usize, n_rt);
+    defer allocator.free(nws);
+    var tot: usize = 0;
+    for (cid_bytes, 0..) |cid, i| {
+        const spec = try hi2_v6.codeSpec(cid);
+        if (spec.n_words == 0) return error.InvalidHi2V6TileBounds;
+        nws[i] = spec.n_words;
+        tot += spec.n_words;
+    }
+    if (tot == 0 or (codes_words % tot) != 0) return error.InvalidHi2V6TileBounds;
+    const n_kt = codes_words / tot;
+    if (n_kt == 0) return error.InvalidHi2V6TileBounds;
+    const n_tiles = std.math.mul(usize, n_rt, n_kt) catch return error.InvalidHi2V6TileBounds;
+
+    const tile_code_id = try allocator.alloc(u8, n_tiles);
+    errdefer allocator.free(tile_code_id);
+    const tile_off = try allocator.alloc(u32, n_tiles + 1);
+    errdefer allocator.free(tile_off);
+
+    var word_base: usize = 0;
+    for (0..n_rt) |rt| {
+        const cid = cid_bytes[rt];
+        const nw = nws[rt];
+        const base = word_base;
+        for (0..n_kt) |kt| {
+            const tid = rt * n_kt + kt;
+            tile_code_id[tid] = cid;
+            const off = base + kt * nw;
+            if (off > std.math.maxInt(u32)) return error.InvalidHi2V6TileBounds;
+            tile_off[tid] = @intCast(off);
+        }
+        word_base += nw * n_kt;
+    }
+    if (word_base != codes_words or word_base > std.math.maxInt(u32)) return error.InvalidHi2V6TileBounds;
+    tile_off[n_tiles] = @intCast(word_base);
+    return .{ .tile_code_id = tile_code_id, .tile_off = tile_off, .n_kt = n_kt };
+}
+
 pub fn measureSingleHi2V6BlobBytes(
     dir: *SafetensorsDir,
     prefix: []const u8,
@@ -1562,26 +1621,44 @@ pub fn measureSingleHi2V6BlobBytes(
     expected_blk_k: u32,
 ) !u64 {
     var name_buf: [256]u8 = undefined;
-    const to_res = (try dir.getTensor(try std.fmt.bufPrint(&name_buf, "{s}.hi2v6_tile_off", .{prefix}))) orelse return error.MissingHi2Tensor;
+    const codes_res = (try dir.getTensor(try std.fmt.bufPrint(&name_buf, "{s}.hi2v6_codes", .{prefix}))) orelse return error.MissingHi2Tensor;
     const tc_res = (try dir.getTensor(try std.fmt.bufPrint(&name_buf, "{s}.hi2v6_tile_code_id", .{prefix}))) orelse return error.MissingHi2Tensor;
     const rs_res = (try dir.getTensor(try std.fmt.bufPrint(&name_buf, "{s}.hi2v6_row_scale", .{prefix}))) orelse return error.MissingHi2Tensor;
+    const to_res_opt = try dir.getTensor(try std.fmt.bufPrint(&name_buf, "{s}.hi2v6_tile_off", .{prefix}));
     const has_cb3 = (try dir.getTensor(try std.fmt.bufPrint(&name_buf, "{s}.hi2v6_cb3_a", .{prefix}))) != null or
         (try dir.getTensor(try std.fmt.bufPrint(&name_buf, "{s}.hi2v6_cb3_b", .{prefix}))) != null;
 
     const r_total: u32 = @intCast(rs_res.meta.numel());
     if (r_total == 0 or (r_total % hi2_v6.TILE_H_V6) != 0) return error.InvalidHi2V6Shape;
     const n_rt: usize = r_total / hi2_v6.TILE_H_V6;
-    const n_tiles: usize = tc_res.meta.numel();
-    if (n_tiles == 0 or (n_tiles % n_rt) != 0 or to_res.meta.numel() != n_tiles + 1) return error.LengthMismatch;
-    const k_cols: u32 = @intCast((n_tiles / n_rt) * hi2_v6.TILE_W_V6);
-    const total_words = try readNonNegI32(to_res.bytes, n_tiles);
+
+    const scratch = std.heap.page_allocator;
+    var slim_opt: ?SlimHi2V6Layout = null;
+    defer if (slim_opt) |*s| s.deinit(scratch);
+    var tile_code_id: []const u8 = tc_res.bytes;
+    var total_words: usize = 0;
+    var k_cols: u32 = 0;
+    if (to_res_opt) |to_res| {
+        const n_tiles: usize = tc_res.meta.numel();
+        if (n_tiles == 0 or (n_tiles % n_rt) != 0 or to_res.meta.numel() != n_tiles + 1) return error.LengthMismatch;
+        k_cols = @intCast((n_tiles / n_rt) * hi2_v6.TILE_W_V6);
+        total_words = try readNonNegI32(to_res.bytes, n_tiles);
+    } else {
+        // Slim container: one code id per 16-row strip, tile offsets derived.
+        const codes_words = codes_res.meta.numel();
+        const slim = try expandSlimHi2V6Layout(scratch, tc_res.bytes, codes_words, n_rt);
+        slim_opt = slim;
+        tile_code_id = slim.tile_code_id;
+        total_words = codes_words;
+        k_cols = @intCast(slim.n_kt * hi2_v6.TILE_W_V6);
+    }
 
     const blk_k: u32 = if (try dir.getTensor(try std.fmt.bufPrint(&name_buf, "{s}.hi2v6_blk_scale", .{prefix}))) |bs_res|
         try inferHi2V6BlkScaleShape(bs_res, r_total, k_cols, rot_in, expected_blk_k)
     else
         0;
 
-    const layout = try hi2_v6.computeV6BlobLayout(1, r_total, k_cols, tc_res.bytes, total_words, has_cb3, blk_k);
+    const layout = try hi2_v6.computeV6BlobLayout(1, r_total, k_cols, tile_code_id, total_words, has_cb3, blk_k);
     return @intCast(layout.total_bytes);
 }
 
@@ -1597,9 +1674,11 @@ const OwnedSingleHi2V6 = struct {
     cb3_b_opt: ?[]const i8,
     blk_scale_opt: ?[]u16,
     blk_k: u32,
+    owns_tile_code_id: bool,
 
     fn deinit(self: *OwnedSingleHi2V6) void {
         if (self.blk_scale_opt) |bs| self.allocator.free(bs);
+        if (self.owns_tile_code_id) self.allocator.free(self.tile_code_id);
         self.allocator.free(self.row_scale);
         self.allocator.free(self.tile_off);
         self.allocator.free(self.codes);
@@ -1615,21 +1694,34 @@ fn readSingleHi2V6FromDir(
 ) !OwnedSingleHi2V6 {
     var name_buf: [256]u8 = undefined;
     const codes_res = (try dir.getTensor(try std.fmt.bufPrint(&name_buf, "{s}.hi2v6_codes", .{prefix}))) orelse return error.MissingHi2Tensor;
-    const to_res = (try dir.getTensor(try std.fmt.bufPrint(&name_buf, "{s}.hi2v6_tile_off", .{prefix}))) orelse return error.MissingHi2Tensor;
+    const to_res_opt = try dir.getTensor(try std.fmt.bufPrint(&name_buf, "{s}.hi2v6_tile_off", .{prefix}));
     const tc_res = (try dir.getTensor(try std.fmt.bufPrint(&name_buf, "{s}.hi2v6_tile_code_id", .{prefix}))) orelse return error.MissingHi2Tensor;
     const rs_res = (try dir.getTensor(try std.fmt.bufPrint(&name_buf, "{s}.hi2v6_row_scale", .{prefix}))) orelse return error.MissingHi2Tensor;
 
     const r_total: u32 = @intCast(rs_res.meta.numel());
     if (r_total == 0 or (r_total % hi2_v6.TILE_H_V6) != 0) return error.InvalidHi2V6Shape;
     const n_rt: usize = r_total / hi2_v6.TILE_H_V6;
-    const n_tiles: usize = tc_res.meta.numel();
-    if (n_tiles == 0 or (n_tiles % n_rt) != 0 or to_res.meta.numel() != n_tiles + 1) return error.LengthMismatch;
-    const k_cols: u32 = @intCast((n_tiles / n_rt) * hi2_v6.TILE_W_V6);
 
     const codes = try readU32TensorAlloc(allocator, codes_res);
     errdefer allocator.free(codes);
-    const tile_off = try readU32TensorAlloc(allocator, to_res);
+    var tile_off: []u32 = undefined;
+    var tile_code_id: []const u8 = tc_res.bytes;
+    var owns_tile_code_id = false;
+    var k_cols: u32 = 0;
+    if (to_res_opt) |to_res| {
+        const n_tiles: usize = tc_res.meta.numel();
+        if (n_tiles == 0 or (n_tiles % n_rt) != 0 or to_res.meta.numel() != n_tiles + 1) return error.LengthMismatch;
+        k_cols = @intCast((n_tiles / n_rt) * hi2_v6.TILE_W_V6);
+        tile_off = try readU32TensorAlloc(allocator, to_res);
+    } else {
+        const slim = try expandSlimHi2V6Layout(allocator, tc_res.bytes, codes.len, n_rt);
+        tile_off = slim.tile_off;
+        tile_code_id = slim.tile_code_id;
+        owns_tile_code_id = true;
+        k_cols = @intCast(slim.n_kt * hi2_v6.TILE_W_V6);
+    }
     errdefer allocator.free(tile_off);
+    errdefer if (owns_tile_code_id) allocator.free(tile_code_id);
     const row_scale = try readV5RowScale(allocator, rs_res, 0, r_total);
     errdefer allocator.free(row_scale);
 
@@ -1657,12 +1749,13 @@ fn readSingleHi2V6FromDir(
         .k_cols = k_cols,
         .codes = codes,
         .tile_off = tile_off,
-        .tile_code_id = tc_res.bytes,
+        .tile_code_id = tile_code_id,
         .row_scale = row_scale,
         .cb3_a_opt = cb3_a_opt,
         .cb3_b_opt = cb3_b_opt,
         .blk_scale_opt = blk_scale_opt,
         .blk_k = blk_k,
+        .owns_tile_code_id = owns_tile_code_id,
     };
 }
 
@@ -1755,7 +1848,8 @@ pub fn measureStackedHi2V6MergedPartsBytes(
 ) !u64 {
     if (num_experts == 0 or num_parts == 0) return error.LengthMismatch;
     var name_buf: [256]u8 = undefined;
-    const to_res = (try dir.getTensor(try std.fmt.bufPrint(&name_buf, "{s}.hi2v6_tile_off", .{prefix}))) orelse return error.MissingHi2Tensor;
+    const codes_res = (try dir.getTensor(try std.fmt.bufPrint(&name_buf, "{s}.hi2v6_codes", .{prefix}))) orelse return error.MissingHi2Tensor;
+    const to_res_opt = try dir.getTensor(try std.fmt.bufPrint(&name_buf, "{s}.hi2v6_tile_off", .{prefix}));
     const tc_res = (try dir.getTensor(try std.fmt.bufPrint(&name_buf, "{s}.hi2v6_tile_code_id", .{prefix}))) orelse return error.MissingHi2Tensor;
     const po_res = (try dir.getTensor(try std.fmt.bufPrint(&name_buf, "{s}.hi2v6_part_off", .{prefix}))) orelse return error.MissingHi2Tensor;
     if (po_res.meta.numel() != num_experts * num_parts + 1) return error.LengthMismatch;
@@ -1775,10 +1869,26 @@ pub fn measureStackedHi2V6MergedPartsBytes(
         try inferHi2V6BlkScaleShape(bs_res, num_experts * r_slice, k_cols, rot_in, expected_blk_k)
     else
         0;
-    const n_tiles = tc_res.meta.numel();
-    if (to_res.meta.numel() != n_tiles + 1) return error.LengthMismatch;
-    const total_words = try readNonNegI32(to_res.bytes, n_tiles);
-    const layout = try hi2_v6.computeV6BlobLayout(@intCast(num_experts), r_slice, k_cols, tc_res.bytes, total_words, has_cb3, blk_k);
+    const scratch = std.heap.page_allocator;
+    var slim_opt: ?SlimHi2V6Layout = null;
+    defer if (slim_opt) |*s| s.deinit(scratch);
+    var tile_code_id: []const u8 = tc_res.bytes;
+    var total_words: usize = 0;
+    if (to_res_opt) |to_res| {
+        const n_tiles = tc_res.meta.numel();
+        if (to_res.meta.numel() != n_tiles + 1) return error.LengthMismatch;
+        total_words = try readNonNegI32(to_res.bytes, n_tiles);
+    } else {
+        const total_rows: usize = @as(usize, num_experts) * r_slice;
+        if ((total_rows % hi2_v6.TILE_H_V6) != 0) return error.InvalidHi2V6Shape;
+        const n_rt = total_rows / hi2_v6.TILE_H_V6;
+        const slim = try expandSlimHi2V6Layout(scratch, tc_res.bytes, codes_res.meta.numel(), n_rt);
+        slim_opt = slim;
+        if (slim.n_kt * hi2_v6.TILE_W_V6 != k_cols) return error.InvalidHi2V6Shape;
+        tile_code_id = slim.tile_code_id;
+        total_words = codes_res.meta.numel();
+    }
+    const layout = try hi2_v6.computeV6BlobLayout(@intCast(num_experts), r_slice, k_cols, tile_code_id, total_words, has_cb3, blk_k);
     return @intCast(layout.total_bytes);
 }
 
@@ -1800,7 +1910,7 @@ pub fn packStackedHi2V6MergedPartsFromDir(
     if (num_experts == 0 or num_parts == 0) return error.LengthMismatch;
     var name_buf: [256]u8 = undefined;
     const codes_res = (try dir.getTensor(try std.fmt.bufPrint(&name_buf, "{s}.hi2v6_codes", .{prefix}))) orelse return error.MissingHi2Tensor;
-    const to_res = (try dir.getTensor(try std.fmt.bufPrint(&name_buf, "{s}.hi2v6_tile_off", .{prefix}))) orelse return error.MissingHi2Tensor;
+    const to_res_opt = try dir.getTensor(try std.fmt.bufPrint(&name_buf, "{s}.hi2v6_tile_off", .{prefix}));
     const tc_res = (try dir.getTensor(try std.fmt.bufPrint(&name_buf, "{s}.hi2v6_tile_code_id", .{prefix}))) orelse return error.MissingHi2Tensor;
     const rs_res = (try dir.getTensor(try std.fmt.bufPrint(&name_buf, "{s}.hi2v6_row_scale", .{prefix}))) orelse return error.MissingHi2Tensor;
     const po_res = (try dir.getTensor(try std.fmt.bufPrint(&name_buf, "{s}.hi2v6_part_off", .{prefix}))) orelse return error.MissingHi2Tensor;
@@ -1819,8 +1929,27 @@ pub fn packStackedHi2V6MergedPartsFromDir(
 
     const codes = try readU32TensorAlloc(allocator, codes_res);
     defer allocator.free(codes);
-    const tile_off = try readU32TensorAlloc(allocator, to_res);
+    var tile_off: []u32 = undefined;
+    var tile_code_id: []const u8 = tc_res.bytes;
+    var owns_tile_code_id = false;
+    if (to_res_opt) |to_res| {
+        tile_off = try readU32TensorAlloc(allocator, to_res);
+    } else {
+        const total_rows: usize = @as(usize, num_experts) * r_slice;
+        if ((total_rows % hi2_v6.TILE_H_V6) != 0) return error.InvalidHi2V6Shape;
+        const n_rt = total_rows / hi2_v6.TILE_H_V6;
+        const slim = try expandSlimHi2V6Layout(allocator, tc_res.bytes, codes.len, n_rt);
+        if (slim.n_kt * hi2_v6.TILE_W_V6 != k_cols) {
+            allocator.free(slim.tile_code_id);
+            allocator.free(slim.tile_off);
+            return error.InvalidHi2V6Shape;
+        }
+        tile_off = slim.tile_off;
+        tile_code_id = slim.tile_code_id;
+        owns_tile_code_id = true;
+    }
     defer allocator.free(tile_off);
+    defer if (owns_tile_code_id) allocator.free(tile_code_id);
     const row_scale = try readV5RowScale(allocator, rs_res, 0, num_experts * r_slice);
     defer allocator.free(row_scale);
 
@@ -1872,7 +2001,7 @@ pub fn packStackedHi2V6MergedPartsFromDir(
         .k_pad = k_cols,
         .codes = codes,
         .tile_off = tile_off,
-        .tile_code_id = tc_res.bytes,
+        .tile_code_id = tile_code_id,
         .row_scale = row_scale,
         .cb3_a = cb3_a_buf,
         .cb3_b = cb3_b_buf,
@@ -1884,6 +2013,28 @@ pub fn packStackedHi2V6MergedPartsFromDir(
         .blk_scale = blk_scale_opt,
         .blk_k = blk_k,
     });
+}
+
+test "expandSlimHi2V6Layout matches v6.2 slim derivation" {
+    const allocator = std.testing.allocator;
+    const cids = [_]u8{ 14, 2, 1 };
+    var slim = try expandSlimHi2V6Layout(allocator, &cids, 104, 3);
+    defer slim.deinit(allocator);
+    try std.testing.expectEqual(@as(usize, 2), slim.n_kt);
+    try std.testing.expectEqualSlices(u8, &[_]u8{ 14, 14, 2, 2, 1, 1 }, slim.tile_code_id);
+    try std.testing.expectEqualSlices(u32, &[_]u32{ 0, 16, 32, 52, 72, 88, 104 }, slim.tile_off);
+
+    const uniform = [_]u8{ 1, 1, 1 };
+    var u = try expandSlimHi2V6Layout(allocator, &uniform, 96, 3);
+    defer u.deinit(allocator);
+    try std.testing.expectEqual(@as(usize, 2), u.n_kt);
+    try std.testing.expectEqualSlices(u8, &[_]u8{ 1, 1, 1, 1, 1, 1 }, u.tile_code_id);
+    try std.testing.expectEqualSlices(u32, &[_]u32{ 0, 16, 32, 48, 64, 80, 96 }, u.tile_off);
+
+    const bad_id = [_]u8{200};
+    try std.testing.expectError(error.UnknownHi2V6CodeId, expandSlimHi2V6Layout(allocator, &bad_id, 16, 1));
+    const one = [_]u8{1};
+    try std.testing.expectError(error.InvalidHi2V6TileBounds, expandSlimHi2V6Layout(allocator, &one, 17, 1));
 }
 
 test "inferHi2V6BlkScaleShape and readHi2V6BlkScaleAlloc validate v6.1 blk_scale" {

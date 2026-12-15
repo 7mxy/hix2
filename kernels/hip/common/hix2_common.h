@@ -317,12 +317,13 @@ __device__ __forceinline__ void hix2_block_argmax_256(
     }
 }
 
-__device__ __forceinline__ void hix2_kv_quant_group32_write(
+__device__ __forceinline__ void hix2_kv_quant_group32_dual_write(
     float val,
     uint32_t grp,
     uint32_t lane,
     uint32_t meta_byte_off,
-    G_PTR(uint8_t) rec) {
+    G_PTR(uint8_t) rec,
+    G_PTR(uint8_t) rec2) {
     float lo = val;
     float hi = val;
     lo = fminf(lo, hix2_shfl_xor_f32<16>(lo)); hi = fmaxf(hi, hix2_shfl_xor_f32<16>(hi));
@@ -348,11 +349,30 @@ __device__ __forceinline__ void hix2_kv_quant_group32_write(
         (__shfl(qb, static_cast<int>(base_l + 3u), HIX2_WAVE_SIZE) << 24);
 
     if (lane < 8u) {
-        reinterpret_cast<G_PTR(uint32_t)>(rec + grp * 32u)[lane] = packed4;
+        if (rec != nullptr) {
+            reinterpret_cast<G_PTR(uint32_t)>(rec + grp * 32u)[lane] = packed4;
+        }
+        if (rec2 != nullptr) {
+            reinterpret_cast<G_PTR(uint32_t)>(rec2 + grp * 32u)[lane] = packed4;
+        }
     }
     if (lane == 0u) {
-        *reinterpret_cast<G_PTR(uint32_t)>(rec + meta_byte_off + grp * 4u) = meta_word;
+        if (rec != nullptr) {
+            *reinterpret_cast<G_PTR(uint32_t)>(rec + meta_byte_off + grp * 4u) = meta_word;
+        }
+        if (rec2 != nullptr) {
+            *reinterpret_cast<G_PTR(uint32_t)>(rec2 + meta_byte_off + grp * 4u) = meta_word;
+        }
     }
+}
+
+__device__ __forceinline__ void hix2_kv_quant_group32_write(
+    float val,
+    uint32_t grp,
+    uint32_t lane,
+    uint32_t meta_byte_off,
+    G_PTR(uint8_t) rec) {
+    hix2_kv_quant_group32_dual_write(val, grp, lane, meta_byte_off, rec, nullptr);
 }
 
 __device__ __forceinline__ uint32_t hix2_block256_exc_scan_u32(

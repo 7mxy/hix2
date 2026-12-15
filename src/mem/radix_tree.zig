@@ -1030,11 +1030,15 @@ pub const RadixTree = struct {
             const parent = node.parent;
             const blk_hash = node.block_hash;
             if (node.pinned_snapshot_slot) |ss| {
+                var append_failed = false;
                 if (freed_snaps) |fs| {
                     if (snap_alloc) |sa| {
-                        fs.append(sa, ss) catch {};
+                        fs.append(sa, ss) catch {
+                            append_failed = true;
+                        };
                     }
                 }
+                if (append_failed) break;
                 node.pinned_snapshot_slot = null;
             }
             self.unlinkEdge(parent, blk_hash, ev_id);

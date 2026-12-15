@@ -1,7 +1,20 @@
 # LFM3-1.7B HI2 v6.2 quality proof
 
-Status: **FAIL** for both measured checkpoints. This is a valid quality proof, not a
-shipping receipt.
+Status: **FAIL** for both measured checkpoints in the **A16 weight-only**
+configuration. This is not an HI2 A8 receipt and not a shipping receipt.
+
+## Activation mode (critical)
+
+This harness runs **A16**: the HI2 weights are canonically dequantized to FP16
+and the LFM3 runner uses FP16 activations. It does **not** exercise HI2's A8
+per-token activation quantization or the A8 GEMM path. The 2.75/3.0 results
+below are therefore a weight-reconstruction diagnostic, not an A8 quality
+proof.
+
+A8 adds activation quantization error, so an A16 failure cannot be assumed to
+pass at A8. Conversely, an A16 pass would not certify A8. A real A8 gate needs
+the LFM3 HI2 runtime (or an explicit A8 activation-quantization simulation),
+neither of which exists in this tree yet.
 
 ## Harness
 
@@ -33,6 +46,8 @@ Thresholds: PPL ratio <= 1.05, mean KL <= 0.02, top1 agreement >= 0.95.
   bit-identical after FP16 cast.
 - The dequantized 2.75 weights reproduce the encoder's measured
   `14.9691 dB` weight SQNR; the worst quantized tensor is ~0.2045 relative L2.
+- The harness is A16/FP16, so these numbers do not include A8 activation
+  quantization error.
 - Therefore the PPL gap is **not** a dequant rotation/scale defect. It is the
   weight/activation fidelity of the current model-level quantizer path.
 - `quantize-model` has no per-layer Hessian/GPTQ calibration unless a Hessian

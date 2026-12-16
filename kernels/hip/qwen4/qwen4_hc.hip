@@ -2483,26 +2483,13 @@ __device__ __forceinline__ void qwen4_hc_up_gate_mix_i8_run(
                 } else {
                     G_CPTR(uint16_t) sh_f16_p = reinterpret_cast<G_CPTR(uint16_t)>(args.s_hat_va) + h_off + col_base;
                     #pragma unroll
-                    for (int mb = 0; mb < 4; mb += 2) {
-                        const int row0 = m0 + m_wave_base + mb + 0;
-                        const int row1 = m0 + m_wave_base + mb + 1;
-                        uint2 sv0 = make_uint2(0u, 0u);
-                        uint2 sv1 = make_uint2(0u, 0u);
-                        if (row0 < M) {
-                            sv0 = *reinterpret_cast<G_CPTR(uint2)>(sh_f16_p + (static_cast<uint64_t>(row0) * HC + hc) * h_full);
-                        }
-                        if (row1 < M) {
-                            sv1 = *reinterpret_cast<G_CPTR(uint2)>(sh_f16_p + (static_cast<uint64_t>(row1) * HC + hc) * h_full);
-                        }
-                        if (row0 < M) {
-                            const float xm0 = sh_xsc[m_wave_base + mb + 0];
-                            accum_half2(mb + 0, pk_off + 0, sv0.x, acc[mb + 0][acc_off + 0], acc[mb + 0][acc_off + 1], xm0, ws.x, ws.y);
-                            accum_half2(mb + 0, pk_off + 1, sv0.y, acc[mb + 0][acc_off + 2], acc[mb + 0][acc_off + 3], xm0, ws.z, ws.w);
-                        }
-                        if (row1 < M) {
-                            const float xm1 = sh_xsc[m_wave_base + mb + 1];
-                            accum_half2(mb + 1, pk_off + 0, sv1.x, acc[mb + 1][acc_off + 0], acc[mb + 1][acc_off + 1], xm1, ws.x, ws.y);
-                            accum_half2(mb + 1, pk_off + 1, sv1.y, acc[mb + 1][acc_off + 2], acc[mb + 1][acc_off + 3], xm1, ws.z, ws.w);
+                    for (int mi = 0; mi < 4; ++mi) {
+                        const int row = m0 + m_wave_base + mi;
+                        if (row < M) {
+                            const float xm = sh_xsc[m_wave_base + mi];
+                            const uint2 sv = *reinterpret_cast<G_CPTR(uint2)>(sh_f16_p + (static_cast<uint64_t>(row) * HC + hc) * h_full);
+                            accum_half2(mi, pk_off + 0, sv.x, acc[mi][acc_off + 0], acc[mi][acc_off + 1], xm, ws.x, ws.y);
+                            accum_half2(mi, pk_off + 1, sv.y, acc[mi][acc_off + 2], acc[mi][acc_off + 3], xm, ws.z, ws.w);
                         }
                     }
                 }

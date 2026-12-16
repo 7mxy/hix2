@@ -101,6 +101,25 @@ jobs:
           #print axioms Hix2Formal.KirLds.storeOff_col_bank_conflict_free
           #print axioms Hix2Formal.KirLds.pingPongBase_disjoint
           #print axioms Hix2Formal.KirLds.kirRunKLoop_nbuf2_race_free
+          #print axioms Hix2Formal.Cid9.cid9PrevLane_eq_arith
+          #print axioms Hix2Formal.Cid9.cid9PrevLane_lt_32
+          #print axioms Hix2Formal.Cid9.cid9PrevLane_same_half_wave
+          #print axioms Hix2Formal.Cid9.cid9PrevLane_bijective
+          #print axioms Hix2Formal.Cid9.cid9PrevLane_sub1_wraps
+          #print axioms Hix2Formal.Cid9.cid9Bm64_in_bounds
+          #print axioms Hix2Formal.Cid9.cid9Bm64_write_injective
+          #print axioms Hix2Formal.Cid9.cid9Bm64_write_bank_conflict_free
+          #print axioms Hix2Formal.Cid9.cid9Bm32_in_bounds
+          #print axioms Hix2Formal.Cid9.cid9Bm32_write_injective
+          #print axioms Hix2Formal.Cid9.cid9Bm32_write_bank_conflict_free
+          #print axioms Hix2Formal.Cid9.cid9PrevRow_lt_16
+          #print axioms Hix2Formal.Cid9.cid9_word_bounds_and_disjoint
+          #print axioms Hix2Formal.Cid9.cid9_cw_injective
+          #print axioms Hix2Formal.Cid9.blkScale_in_bounds
+          #print axioms Hix2Formal.Cid9.extractBytePair_roundtrip
+          #print axioms Hix2Formal.Cid9.selectV6Bn128_exact_grid
+          #print axioms Hix2Formal.Cid9.qwen4Rdna2MoeTier_in_range
+          #print axioms Hix2Formal.Cid9.qwen4Rdna2MoeTier_qwen4_cases
           EOF
           python3 - <<'PY'
           import re, sys

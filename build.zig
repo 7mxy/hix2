@@ -1052,30 +1052,74 @@ fn buildAllHipModulesForArch(
         .{ .name = "hix2_moe_prefill_a8_bm16", .max_vgprs = "128", .require_insns = if (is_rdna3) &.{ WMMA_IU8, "v_perm_b32" } else &.{ DOT4_I8, "v_perm_b32" } },
     });
 
-    _ = buildHipHsacoModule(b, kir_exe, llvm_bin, rocm_path, gpu_arch, multi_arch, "kernels/hip/quant/iq4.hip", "iq4", isa_audit_step, &.{
-        .{
-            .name = "hix2_iq4_quant_a8",
-            .max_vgprs = "48",
+    var ggml_audit_specs: [2 + 6 * 6]KernelAuditSpec = undefined;
+    ggml_audit_specs[0] = .{
+        .name = "hix2_ggml_quant_a8",
+        .max_vgprs = "48",
+        .require_insns = &.{DOT4_I8},
+        .forbid_insns = &.{ "ds_write|ds_read", "flat_load_|flat_store_" },
+    };
+    ggml_audit_specs[1] = .{
+        .name = "hix2_ggml_splitk_reduce",
+        .max_vgprs = "48",
+        .forbid_insns = &.{ "ds_write|ds_read", "flat_load_|flat_store_" },
+    };
+    const ggml_kinds = [_]struct { name: []const u8, needs_perm: bool }{
+        .{ .name = "iq4_nl", .needs_perm = true },
+        .{ .name = "iq4_xs", .needs_perm = true },
+        .{ .name = "q4_k", .needs_perm = false },
+        .{ .name = "q5_k", .needs_perm = false },
+        .{ .name = "q6_k", .needs_perm = false },
+        .{ .name = "q8_0", .needs_perm = false },
+    };
+    inline for (ggml_kinds, 0..) |k, ki| {
+        const base = 2 + ki * 6;
+        const req_dot: []const []const u8 = if (k.needs_perm)
+            (if (is_rdna3) &.{ "v_perm_b32", DOT4_I8, "global_load_.*slc" } else &.{ "v_perm_b32", DOT4_I8 })
+        else
+            (if (is_rdna3) &.{ DOT4_I8, "global_load_.*slc" } else &.{DOT4_I8});
+        const req_gemm: []const []const u8 = if (k.needs_perm)
+            (if (is_rdna3) &.{ "v_perm_b32", WMMA_IU8 } else &.{ "v_perm_b32", DOT4_I8 })
+        else
+            (if (is_rdna3) &.{WMMA_IU8} else &.{DOT4_I8});
+        ggml_audit_specs[base + 0] = .{
+            .name = comptime std.fmt.comptimePrint("hix2_ggml_{s}_gemv_a8", .{k.name}),
+            .max_vgprs = "64",
+            .require_insns = req_dot,
             .forbid_insns = &.{ "ds_write|ds_read", "flat_load_|flat_store_" },
-        },
-        .{
-            .name = "hix2_iq4_gemv_a8",
-            .max_vgprs = if (is_rdna3) "96" else "80",
-            .require_insns = &.{ "v_perm_b32", DOT4_I8, "global_load_.*slc" },
-            .forbid_insns = &.{"ds_write|ds_read"},
-        },
-        .{
-            .name = "hix2_iq4_gemv_a8_cta_sk4",
-            .max_vgprs = if (is_rdna3) "96" else "80",
-            .require_insns = &.{ "v_perm_b32", DOT4_I8, "global_load_.*slc" },
-        },
-        .{
-            .name = "hix2_iq4_gemm_a8",
-            .max_vgprs = if (is_rdna3) "128" else "112",
-            .require_insns = if (is_rdna3) &.{ "v_perm_b32", WMMA_IU8 } else &.{ "v_perm_b32", DOT4_I8 },
+        };
+        ggml_audit_specs[base + 1] = .{
+            .name = comptime std.fmt.comptimePrint("hix2_ggml_{s}_gemv_a8_cta_sk4", .{k.name}),
+            .max_vgprs = if (is_rdna3) "80" else "64",
+            .require_insns = req_dot,
             .forbid_insns = &.{"flat_load_|flat_store_"},
-        },
-    });
+        };
+        ggml_audit_specs[base + 2] = .{
+            .name = comptime std.fmt.comptimePrint("hix2_ggml_{s}_gemv_a8_grouped", .{k.name}),
+            .max_vgprs = if (is_rdna3) "80" else "64",
+            .require_insns = req_dot,
+            .forbid_insns = &.{ "ds_write|ds_read", "flat_load_|flat_store_" },
+        };
+        ggml_audit_specs[base + 3] = .{
+            .name = comptime std.fmt.comptimePrint("hix2_ggml_{s}_gemv_a8_cta_sk4_grouped", .{k.name}),
+            .max_vgprs = "96",
+            .require_insns = req_dot,
+            .forbid_insns = &.{"flat_load_|flat_store_"},
+        };
+        ggml_audit_specs[base + 4] = .{
+            .name = comptime std.fmt.comptimePrint("hix2_ggml_{s}_gemm_a8", .{k.name}),
+            .max_vgprs = if (is_rdna3) "128" else "112",
+            .require_insns = req_gemm,
+            .forbid_insns = &.{"flat_load_|flat_store_"},
+        };
+        ggml_audit_specs[base + 5] = .{
+            .name = comptime std.fmt.comptimePrint("hix2_ggml_{s}_gemm_a8_splitk", .{k.name}),
+            .max_vgprs = if (is_rdna3) "128" else "112",
+            .require_insns = req_gemm,
+            .forbid_insns = &.{"flat_load_|flat_store_"},
+        };
+    }
+    _ = buildHipHsacoModule(b, kir_exe, llvm_bin, rocm_path, gpu_arch, multi_arch, "kernels/hip/quant/ggml_quant.hip", "ggml_quant", isa_audit_step, &ggml_audit_specs);
 
     _ = buildHipHsacoModule(b, kir_exe, llvm_bin, rocm_path, gpu_arch, multi_arch, "kernels/hip/quant/hi2_prefill_a16.hip", "hi2_prefill_a16", isa_audit_step, &.{
         .{ .name = "hix2_moe_prefill_a16", .max_vgprs = if (is_rdna3) "256" else "128", .require_insns = if (is_rdna3) &.{ WMMA_F16, "v_perm_b32" } else &.{ DOT2_F16, "v_perm_b32" }, .forbid_insns = &.{"flat_load_|flat_store_"} },
@@ -1459,6 +1503,18 @@ pub fn build(b: *std.Build) void {
             .optimize = optimize,
         }),
     });
+    const ggml_quant_tests = b.addTest(.{
+        .root_module = b.createModule(.{
+            .root_source_file = b.path("src/loader/ggml_quant.zig"),
+            .target = target,
+            .optimize = optimize,
+            .link_libc = true,
+            .imports = &.{
+                .{ .name = "abi", .module = abi_mod },
+                .{ .name = "codebooks", .module = codebooks_mod },
+            },
+        }),
+    });
     const iq4_tests = b.addTest(.{
         .root_module = b.createModule(.{
             .root_source_file = b.path("src/loader/iq4.zig"),
@@ -1482,6 +1538,7 @@ pub fn build(b: *std.Build) void {
     test_step.dependOn(&b.addRunArtifact(hi2_v5_tests).step);
     test_step.dependOn(&b.addRunArtifact(hi2_v6_tests).step);
     test_step.dependOn(&b.addRunArtifact(gguf_tests).step);
+    test_step.dependOn(&b.addRunArtifact(ggml_quant_tests).step);
     test_step.dependOn(&b.addRunArtifact(iq4_tests).step);
     test_step.dependOn(&b.addRunArtifact(model_config_tests).step);
     test_step.dependOn(&b.addRunArtifact(glp_tests).step);

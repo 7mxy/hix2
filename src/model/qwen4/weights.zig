@@ -14,6 +14,7 @@ const df_weights = @import("../../loader/dflash2_weights.zig");
 const hi2_v5 = @import("../../loader/hi2_v5.zig");
 const hi2_v6 = @import("../../loader/hi2_v6.zig");
 const hi2_blob = @import("../../loader/hi2_blob.zig");
+const ggml_quant = @import("../../loader/ggml_quant.zig");
 const model_config = @import("../../loader/model_config.zig");
 const pack_qwen4 = @import("pack.zig");
 const api = @import("../../server/openai_anthropic.zig");
@@ -22,6 +23,36 @@ const types = @import("types.zig");
 const qsa_kvstream_mod = @import("qsa_kvstream.zig");
 const vision_mod = @import("vision.zig");
 const cpu_pool = @import("../../cpu/pool.zig");
+
+fn validateQwen4LoadInvariants(mc: *const model_config.ModelConfig) !void {
+    if (!mc.quant_format.isGgml()) {
+        return pack_qwen4.validateQwen4KernelInvariants(mc);
+    }
+    if (mc.arch != .qwen4_moe) return error.UnsupportedModelArchitecture;
+    if (mc.hidden_size < 128 or
+        mc.hidden_size > 4096 or
+        (mc.hidden_size % 128) != 0 or
+        mc.hc_count != 4 or
+        mc.hc_lowrank < 64 or
+        (mc.hc_lowrank % 64) != 0 or
+        mc.head_dim != 256 or
+        mc.linear_conv_kernel_dim != 4 or
+        mc.linear_key_head_dim != 128 or
+        mc.linear_value_head_dim != 128 or
+        mc.indexer_head_dim != 128 or
+        mc.indexer_compress_ratio != 4 or
+        mc.n_routed_experts == 0 or
+        mc.n_routed_experts > 512 or
+        mc.num_experts_per_tok == 0 or
+        mc.num_experts_per_tok > 16 or
+        mc.intermediate_size == 0 or
+        (mc.intermediate_size % 128) != 0 or
+        mc.shared_expert_intermediate_size == 0 or
+        (mc.shared_expert_intermediate_size % 128) != 0)
+    {
+        return error.UnsupportedModelDimensions;
+    }
+}
 
 fn visionVramBytes(mc: *const model_config.ModelConfig, has_vision: bool) u64 {
     if (!has_vision) return 0;
@@ -46,7 +77,7 @@ pub fn readPackVramInfo(
     const cfg_bytes = try stream.readEntryAlloc(allocator, "meta.config_json");
     defer allocator.free(cfg_bytes);
     const mc = try model_config.parseConfigJson(allocator, cfg_bytes);
-    try pack_qwen4.validateQwen4KernelInvariants(&mc);
+    try validateQwen4LoadInvariants(&mc);
     const w: u32 = @max(@as(u32, 1), tp_world);
     const sh = try types.Qwen4ShardingPlan.init(&mc, w, 0);
     const vis_bytes = visionVramBytes(&mc, stream.getEntry("vis.patch_w") != null);
@@ -143,7 +174,7 @@ pub fn estimateServingVramFromPackTp(
     const cfg_bytes = try stream.readEntryAlloc(allocator, "meta.config_json");
     defer allocator.free(cfg_bytes);
     const mc = try model_config.parseConfigJson(allocator, cfg_bytes);
-    try pack_qwen4.validateQwen4KernelInvariants(&mc);
+    try validateQwen4LoadInvariants(&mc);
 
     const w: u32 = @max(@as(u32, 1), tp_world);
     const sh = try types.Qwen4ShardingPlan.init(&mc, w, 0);
@@ -1282,7 +1313,247 @@ pub const Qwen4Weights = struct {
         return d5;
     }
 
+    fn v5MirrorFromGgmlDesc(dg: abi.Hix2GgmlDesc) abi.Hix2Hi2V5Desc {
+        var d5 = std.mem.zeroes(abi.Hix2Hi2V5Desc);
+        d5.r_total = dg.r_total;
+        d5.k_cols = dg.k_cols;
+        d5.rot_in = 1;
+        d5.rot_out = 1;
+        return d5;
+    }
+
+    fn copyGgmlKShardPlane(
+        allocator: std.mem.Allocator,
+        src: []const u8,
+        rg_cnt: usize,
+        n_kb_src: usize,
+        kb_off: usize,
+        n_kb_dst: usize,
+        per_kb_bytes: usize,
+    ) ![]u8 {
+        if (per_kb_bytes == 0) return &.{};
+        const out = try allocator.alloc(u8, rg_cnt * n_kb_dst * per_kb_bytes);
+        const src_rg_stride = n_kb_src * per_kb_bytes;
+        const dst_rg_stride = n_kb_dst * per_kb_bytes;
+        for (0..rg_cnt) |rg| {
+            const s_off = rg * src_rg_stride + kb_off * per_kb_bytes;
+            const d_off = rg * dst_rg_stride;
+            @memcpy(out[d_off..][0..dst_rg_stride], src[s_off..][0..dst_rg_stride]);
+        }
+        return out;
+    }
+
+    const GgmlRgRange = struct { rg_lo: usize, rg_cnt: usize };
+
+    fn copyGgmlRowRangesPlane(
+        allocator: std.mem.Allocator,
+        src: []const u8,
+        rg_ranges: []const GgmlRgRange,
+        total_rg: usize,
+        per_rg_bytes: usize,
+    ) ![]u8 {
+        if (per_rg_bytes == 0) return &.{};
+        const out = try allocator.alloc(u8, total_rg * per_rg_bytes);
+        var cursor: usize = 0;
+        for (rg_ranges) |rr| {
+            const n_bytes = rr.rg_cnt * per_rg_bytes;
+            @memcpy(out[cursor..][0..n_bytes], src[rr.rg_lo * per_rg_bytes ..][0..n_bytes]);
+            cursor += n_bytes;
+        }
+        return out;
+    }
+
+    fn ggmlKindFromU32(v: u32) !ggml_quant.GgmlKind {
+        return switch (v) {
+            abi.HIX2_GGML_KIND_IQ4_NL => .iq4_nl,
+            abi.HIX2_GGML_KIND_IQ4_XS => .iq4_xs,
+            abi.HIX2_GGML_KIND_Q4_K => .q4_k,
+            abi.HIX2_GGML_KIND_Q5_K => .q5_k,
+            abi.HIX2_GGML_KIND_Q6_K => .q6_k,
+            abi.HIX2_GGML_KIND_Q8_0 => .q8_0,
+            else => error.UnsupportedGgmlType,
+        };
+    }
+
+    fn sliceGgmlBlob(allocator: std.mem.Allocator, raw: []const u8, shard: QuantBlobShard) ![]u8 {
+        const n_slices = try ggml_quant.parseGgmlBlobNumDescs(raw);
+        const src_descs = try allocator.alloc(abi.Hix2GgmlDesc, n_slices);
+        defer allocator.free(src_descs);
+        _ = try ggml_quant.fillGgmlDescsFromBlob(raw, 0, src_descs);
+
+        const out_count: usize = switch (shard) {
+            .expert_shard => |es| blk: {
+                if ((n_slices % es.ep_world) != 0) return error.InvalidTpWorld;
+                break :blk n_slices / es.ep_world;
+            },
+            else => n_slices,
+        };
+        const out_slices = try allocator.alloc(ggml_quant.RepackedGgmlSlice, out_count);
+        var n_built: usize = 0;
+        defer {
+            for (0..n_built) |i| out_slices[i].deinit(allocator);
+            allocator.free(out_slices);
+        }
+
+        for (0..out_count) |oi| {
+            const si: usize = switch (shard) {
+                .expert_shard => |es| es.ep_rank + oi * es.ep_world,
+                else => oi,
+            };
+            const sd = src_descs[si];
+            const kind = try ggmlKindFromU32(sd.kind);
+            const bk = kind.blkElems();
+            if ((sd.r_total % ggml_quant.ROW_GROUP) != 0 or sd.k_cols == 0 or (sd.k_cols % bk) != 0) {
+                return error.CorruptGgmlBlob;
+            }
+            const rg_src: usize = @intCast(sd.r_total / ggml_quant.ROW_GROUP);
+            const n_kb: usize = @intCast(sd.k_cols / bk);
+            const qs_per_kb: usize = kind.qsWordsPerBlk() * 64 * 4;
+            const d_per_kb: usize = 64 * kind.dWordBytes();
+            const sc_per_kb: usize = kind.scalesWordsPerBlk() * 64 * 4;
+            const aux_per_kb: usize = kind.auxWordsPerBlk() * 64 * 4;
+
+            const qs_rg_bytes = n_kb * qs_per_kb;
+            const d_rg_bytes = n_kb * d_per_kb;
+            const sc_rg_bytes = n_kb * sc_per_kb;
+            const aux_rg_bytes = n_kb * aux_per_kb;
+
+            const src_qs = raw[@intCast(sd.qs_va)..][0 .. rg_src * qs_rg_bytes];
+            const src_d = raw[@intCast(sd.d_va)..][0 .. rg_src * d_rg_bytes];
+            const src_sc: []const u8 = if (sc_rg_bytes > 0) raw[@intCast(sd.scales_va)..][0 .. rg_src * sc_rg_bytes] else &.{};
+            const src_aux: []const u8 = if (aux_rg_bytes > 0) raw[@intCast(sd.aux_va)..][0 .. rg_src * aux_rg_bytes] else &.{};
+
+            switch (shard) {
+                .k_shard => |s| {
+                    if (s.k_slice == 0 or (s.k_lo % bk) != 0 or (s.k_slice % bk) != 0) return error.UnalignedKCols;
+                    if (s.k_lo + s.k_slice > sd.k_cols) return error.SliceOutOfBounds;
+                    const kb_off: usize = @intCast(s.k_lo / bk);
+                    const n_kb_out: usize = @intCast(s.k_slice / bk);
+                    const qs_out = try copyGgmlKShardPlane(allocator, src_qs, rg_src, n_kb, kb_off, n_kb_out, qs_per_kb);
+                    errdefer if (qs_out.len > 0) allocator.free(qs_out);
+                    const d_out = try copyGgmlKShardPlane(allocator, src_d, rg_src, n_kb, kb_off, n_kb_out, d_per_kb);
+                    errdefer if (d_out.len > 0) allocator.free(d_out);
+                    const sc_out = try copyGgmlKShardPlane(allocator, src_sc, rg_src, n_kb, kb_off, n_kb_out, sc_per_kb);
+                    errdefer if (sc_out.len > 0) allocator.free(sc_out);
+                    const aux_out = try copyGgmlKShardPlane(allocator, src_aux, rg_src, n_kb, kb_off, n_kb_out, aux_per_kb);
+                    out_slices[oi] = .{
+                        .qs_bytes = qs_out,
+                        .d_bytes = d_out,
+                        .scales_bytes = sc_out,
+                        .aux_bytes = aux_out,
+                        .r_logical = sd.r_total,
+                        .r_total = sd.r_total,
+                        .k_cols = s.k_slice,
+                        .kind = kind,
+                        .flags = sd.flags,
+                    };
+                },
+                .full, .row_shard, .row_ranges, .split_half_row_shard, .expert_shard => {
+                    var rg_buf: [8]GgmlRgRange = undefined;
+                    var n_rg_ranges: usize = 0;
+                    var r_logical_out: u32 = sd.r_total;
+                    switch (shard) {
+                        .full, .expert_shard => {
+                            rg_buf[0] = .{ .rg_lo = 0, .rg_cnt = rg_src };
+                            n_rg_ranges = 1;
+                        },
+                        .row_shard => |s| {
+                            if ((s.row_lo % ggml_quant.ROW_GROUP) != 0) return error.InvalidRowSlice;
+                            const r_aligned = std.mem.alignForward(u32, s.row_count, ggml_quant.ROW_GROUP);
+                            if (s.row_lo + s.row_count > sd.r_total or (s.row_lo + r_aligned) > sd.r_total) {
+                                return error.SliceOutOfBounds;
+                            }
+                            rg_buf[0] = .{ .rg_lo = s.row_lo / ggml_quant.ROW_GROUP, .rg_cnt = r_aligned / ggml_quant.ROW_GROUP };
+                            n_rg_ranges = 1;
+                            r_logical_out = s.row_count;
+                        },
+                        .row_ranges => |ranges| {
+                            if (ranges.len > rg_buf.len) return error.InvalidRowSlice;
+                            var sum_r: u32 = 0;
+                            for (ranges, 0..) |rg, idx| {
+                                if ((rg.row_start % ggml_quant.ROW_GROUP) != 0 or (rg.row_count % ggml_quant.ROW_GROUP) != 0) {
+                                    return error.InvalidRowSlice;
+                                }
+                                if (rg.row_start + rg.row_count > sd.r_total) return error.SliceOutOfBounds;
+                                rg_buf[idx] = .{ .rg_lo = rg.row_start / ggml_quant.ROW_GROUP, .rg_cnt = rg.row_count / ggml_quant.ROW_GROUP };
+                                sum_r += rg.row_count;
+                            }
+                            n_rg_ranges = ranges.len;
+                            r_logical_out = sum_r;
+                        },
+                        .split_half_row_shard => |s| {
+                            if ((s.half_rows % ggml_quant.ROW_GROUP) != 0 or
+                                (s.part_off % ggml_quant.ROW_GROUP) != 0 or
+                                (s.part_len % ggml_quant.ROW_GROUP) != 0)
+                            {
+                                return error.InvalidRowSlice;
+                            }
+                            if (2 * s.half_rows > sd.r_total or s.part_off + s.part_len > s.half_rows) {
+                                return error.SliceOutOfBounds;
+                            }
+                            rg_buf[0] = .{ .rg_lo = s.part_off / ggml_quant.ROW_GROUP, .rg_cnt = s.part_len / ggml_quant.ROW_GROUP };
+                            rg_buf[1] = .{ .rg_lo = (s.half_rows + s.part_off) / ggml_quant.ROW_GROUP, .rg_cnt = s.part_len / ggml_quant.ROW_GROUP };
+                            n_rg_ranges = 2;
+                            r_logical_out = 2 * s.part_len;
+                        },
+                        .k_shard => unreachable,
+                    }
+                    var total_rg: usize = 0;
+                    for (rg_buf[0..n_rg_ranges]) |rr| total_rg += rr.rg_cnt;
+                    const qs_out = try copyGgmlRowRangesPlane(allocator, src_qs, rg_buf[0..n_rg_ranges], total_rg, qs_rg_bytes);
+                    errdefer if (qs_out.len > 0) allocator.free(qs_out);
+                    const d_out = try copyGgmlRowRangesPlane(allocator, src_d, rg_buf[0..n_rg_ranges], total_rg, d_rg_bytes);
+                    errdefer if (d_out.len > 0) allocator.free(d_out);
+                    const sc_out = try copyGgmlRowRangesPlane(allocator, src_sc, rg_buf[0..n_rg_ranges], total_rg, sc_rg_bytes);
+                    errdefer if (sc_out.len > 0) allocator.free(sc_out);
+                    const aux_out = try copyGgmlRowRangesPlane(allocator, src_aux, rg_buf[0..n_rg_ranges], total_rg, aux_rg_bytes);
+                    out_slices[oi] = .{
+                        .qs_bytes = qs_out,
+                        .d_bytes = d_out,
+                        .scales_bytes = sc_out,
+                        .aux_bytes = aux_out,
+                        .r_logical = r_logical_out,
+                        .r_total = @intCast(total_rg * ggml_quant.ROW_GROUP),
+                        .k_cols = sd.k_cols,
+                        .kind = kind,
+                        .flags = sd.flags,
+                    };
+                },
+            }
+            n_built += 1;
+        }
+        return ggml_quant.buildGgmlBlob(allocator, out_slices);
+    }
+
     fn fillV5OrV6BlobDescs(self: *Qwen4Weights, blob_bytes: []const u8, upload_blob: bool) !types.V5WeightHandle {
+        if (blob_bytes.len >= ggml_quant.GGML_BLOB_MAGIC.len and
+            std.mem.eql(u8, blob_bytes[0..ggml_quant.GGML_BLOB_MAGIC.len], &ggml_quant.GGML_BLOB_MAGIC))
+        {
+            const n_slices = try ggml_quant.parseGgmlBlobNumDescs(blob_bytes);
+            const blob_slice: arena_mod.VramSlice = if (upload_blob)
+                try self.uploadSlice(blob_bytes, 256)
+            else
+                .{ .va = 0, .offset = 0, .size = 0 };
+            const descs_host = try self.allocator.alloc(abi.Hix2GgmlDesc, n_slices);
+            defer self.allocator.free(descs_host);
+            _ = try ggml_quant.fillGgmlDescsFromBlob(blob_bytes, blob_slice.va, descs_host);
+            const d0 = descs_host[0];
+            const kind = try ggmlKindFromU32(d0.kind);
+            for (descs_host[1..]) |dj| {
+                if (dj.kind != d0.kind) return error.MixedGgmlBlobKinds;
+            }
+            const descs_slice = try self.uploadSlice(std.mem.sliceAsBytes(descs_host), 256);
+            return .{
+                .version = .ggml,
+                .blob = blob_slice,
+                .descs = descs_slice,
+                .desc0 = v5MirrorFromGgmlDesc(d0),
+                .ggml_desc0 = d0,
+                .ggml_kind = kind,
+                .num_slices = n_slices,
+                .needs_pair_quant = false,
+            };
+        }
         if (blob_bytes.len >= @sizeOf(hi2_v6.Hi2V6BlobHeader) and
             std.mem.eql(u8, blob_bytes[0..8], &hi2_v6.HI2_V6_BLOB_MAGIC))
         {
@@ -1360,6 +1631,12 @@ pub const Qwen4Weights = struct {
         defer v.deinit(self.allocator);
         const raw = v.bytes;
         const ts0 = util.nowNs();
+        if (self.mc.quant_format.isGgml()) {
+            const sliced = try sliceGgmlBlob(self.allocator, raw, shard);
+            if (self.active_slice_ns) |acc| acc.* += elapsedNsSince(ts0);
+            defer self.allocator.free(sliced);
+            return self.fillV5OrV6BlobDescs(sliced, true);
+        }
         if (self.mc.quant_format.isHi2V6()) {
             const sliced: []align(64) u8 = switch (shard) {
                 .full => unreachable,
@@ -1419,6 +1696,7 @@ pub const Qwen4Weights = struct {
             defer if (self.active_slice_ns) |acc| {
                 acc.* += elapsedNsSince(ts0);
             };
+            if (self.mc.quant_format.isGgml()) return error.UnsupportedQuantMethod;
             if (self.mc.quant_format.isHi2V6()) {
                 break :blk switch (shard_kind) {
                     .none => unreachable,
@@ -1539,7 +1817,8 @@ pub const Qwen4Weights = struct {
         const has_v5_flag = (stream.header.meta.flags & hix2pack.PACK_FLAG_HI2_V5) != 0;
         const has_v6_flag = (stream.header.meta.flags & hix2pack.PACK_FLAG_HI2_V6) != 0;
         const has_v6_1_flag = (stream.header.meta.flags & hix2pack.PACK_FLAG_HI2_V6_1) != 0;
-        if ((stream.header.meta.flags & hix2pack.PACK_FLAG_ARCH_QWEN4) == 0 or (!has_v5_flag and !has_v6_flag)) {
+        const has_ggml_flag = (stream.header.meta.flags & hix2pack.PACK_FLAG_GGML) != 0;
+        if ((stream.header.meta.flags & hix2pack.PACK_FLAG_ARCH_QWEN4) == 0 or (!has_v5_flag and !has_v6_flag and !has_ggml_flag)) {
             return error.UnsupportedPackFormat;
         }
 
@@ -1550,16 +1829,25 @@ pub const Qwen4Weights = struct {
             defer allocator.free(gb);
             mc.applyGenerationConfigJson(allocator, gb);
         }
-        try pack_qwen4.validateQwen4KernelInvariants(&mc);
+        try validateQwen4LoadInvariants(&mc);
         if ((mc.quant_format == .hi2_v6_1 and (!has_v6_flag or !has_v6_1_flag)) or
             (mc.quant_format == .hi2_v6_0 and !has_v6_flag) or
-            (mc.quant_format == .hi2_v5_0 and !has_v5_flag))
+            (mc.quant_format == .hi2_v5_0 and !has_v5_flag) or
+            (mc.quant_format.isGgml() and !has_ggml_flag))
         {
             return error.UnsupportedPackFormat;
         }
-        const blob_ext: []const u8 = if (mc.quant_format.isHi2V6()) "hi2v6blob" else "hi2v5blob";
+        const blob_ext: []const u8 = if (mc.quant_format.isGgml())
+            "ggmlblob"
+        else if (mc.quant_format.isHi2V6())
+            "hi2v6blob"
+        else
+            "hi2v5blob";
 
         const offload_moe = cfg.moeOffloadEnabled();
+        if (offload_moe and mc.quant_format.isGgml()) {
+            return error.UnsupportedQuantMethod;
+        }
         const force_hc_shard = if (std.c.getenv("HIX2_QWEN4_HC_SHARD")) |raw|
             std.mem.eql(u8, std.mem.sliceTo(raw, 0), "1")
         else
@@ -3334,6 +3622,10 @@ pub fn initRankResources(
     const ple_emb_dim: usize = @max(H, @as(usize, @intCast(mc.ple_embed_dim)));
     const qsa_score_stride = max_seq / i_comp + 1;
     const x_i8_max_cols = @max(H, @max(c_gdn, @max(h_q * 2 * D, @max(h_q * D, @max(inter, sh_inter)))));
+    const is_ggml = mc.quant_format.isGgml();
+    const x_sc_cols: usize = if (is_ggml) @max(@as(usize, 1), x_i8_max_cols / 32) else 1;
+    const h_sc_cols: usize = if (is_ggml) @max(@as(usize, 1), H / 32) else 1;
+    const sh_sc_cols: usize = if (is_ggml) @max(@as(usize, 1), @max(H, sh_inter) / 32) else 1;
     const scratch_bytes = types.computeScratchVramBytesTp(mc, max_seq, max_m, cfg.max_active_seqs, tp_world);
 
     var scratch_arena = try arena_mod.VramArena.init(device, dev_idx, scratch_bytes, mem_kind);
@@ -3408,19 +3700,23 @@ pub fn initRankResources(
         .cta = try scratch_arena.alloc(max_ctas * @sizeOf(abi.Hix2MoeCtaInfo), 256),
         .ncta = try scratch_arena.alloc(64, 256),
         .x_i8 = try scratch_arena.alloc(max_pairs * x_i8_max_cols, 256),
-        .x_sc = try scratch_arena.alloc(max_pairs * 4, 256),
+        .x_sc = try scratch_arena.alloc(max_pairs * x_sc_cols * 4, 256),
+        .x_sum = try scratch_arena.alloc(if (is_ggml) max_pairs * x_sc_cols * 4 else 64, 256),
         .aux_x_i8_0 = try scratch_arena.alloc(max_m * H, 256),
         .aux_x_i8_1 = try scratch_arena.alloc(max_m * H, 256),
-        .aux_x_sc_0 = try scratch_arena.alloc(max_m * 4, 256),
-        .aux_x_sc_1 = try scratch_arena.alloc(max_m * 4, 256),
+        .aux_x_sc_0 = try scratch_arena.alloc(max_m * h_sc_cols * 4, 256),
+        .aux_x_sc_1 = try scratch_arena.alloc(max_m * h_sc_cols * 4, 256),
+        .aux_x_sum_0 = try scratch_arena.alloc(if (is_ggml) max_m * h_sc_cols * 4 else 64, 256),
+        .aux_x_sum_1 = try scratch_arena.alloc(if (is_ggml) max_m * h_sc_cols * 4 else 64, 256),
         .sh_x_i8 = try scratch_arena.alloc(max_m * @max(H, sh_inter), 256),
-        .sh_x_sc = try scratch_arena.alloc(max_m * 4, 256),
+        .sh_x_sc = try scratch_arena.alloc(max_m * sh_sc_cols * 4, 256),
+        .sh_x_sum = try scratch_arena.alloc(if (is_ggml) max_m * sh_sc_cols * 4 else 64, 256),
         .gu = try scratch_arena.alloc(max_pairs * 2 * inter * 2, 256),
         .r_out = try scratch_arena.alloc(max_pairs * H * 2, 256),
         .sh_gu = try scratch_arena.alloc(max_m * 2 * sh_inter * 2, 256),
         .sh_out = try scratch_arena.alloc(max_m * H * 2, 256),
         .final_h = try scratch_arena.alloc(max_s * H * 2, 256),
-        .logits = try scratch_arena.alloc(max_s * vocab_local * 4, 256),
+        .logits = try scratch_arena.alloc(max_s * vocab_local * 4 + (if (is_ggml) @as(usize, 256) else 0), 256),
         .out_tok = try scratch_arena.alloc(@max(max_s * 4, 64), 256),
         .argmax_part_val = try scratch_arena.alloc(max_s * 64 * 4, 256),
         .argmax_part_idx = try scratch_arena.alloc(max_s * 64 * 4, 256),

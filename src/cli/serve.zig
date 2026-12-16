@@ -256,8 +256,15 @@ fn serveHttpWithModel(
 ) !void {
     var owned_tok: ?tokenizer.BpeTokenizer = if (tok_override == null and c.tokenizer_path != null)
         try tokenizer.BpeTokenizer.loadFromFile(c.allocator, c.tokenizer_path.?)
-    else
-        null;
+    else if (tok_override == null and c.tokenizer_path == null and c.pack_file_path != null) blk: {
+        var pack_s = try hix2pack.Hix2PackStream.open(c.allocator, c.pack_file_path.?, false, false);
+        defer pack_s.deinit();
+        if (try pack_s.readEntryOptAlloc(c.allocator, "meta.tokenizer_json")) |tok_bytes| {
+            defer c.allocator.free(tok_bytes);
+            break :blk try tokenizer.BpeTokenizer.loadFromSlice(c.allocator, tok_bytes);
+        }
+        break :blk null;
+    } else null;
     defer if (owned_tok) |*t| t.deinit();
     const tok_ptr: ?*const tokenizer.BpeTokenizer = tok_override orelse (if (owned_tok) |*t| t else null);
 

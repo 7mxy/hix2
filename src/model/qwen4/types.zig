@@ -8,6 +8,7 @@ const KvOffloadMod = @import("../../mem/kv_offload.zig");
 const hix2pack = @import("../../loader/hix2pack.zig");
 const hi2_v5 = @import("../../loader/hi2_v5.zig");
 const hi2_v6 = @import("../../loader/hi2_v6.zig");
+const ggml_quant = @import("../../loader/ggml_quant.zig");
 const model_config = @import("../../loader/model_config.zig");
 const backend_mod = @import("../backend.zig");
 const api = @import("../../server/openai_anthropic.zig");
@@ -73,6 +74,11 @@ comptime {
     if (@sizeOf(abi.Hix2Qwen4QsaIdxRingCommitBankedArgs) != 104) @compileError("Hix2Qwen4QsaIdxRingCommitBankedArgs size mismatch");
     if (@sizeOf(abi.Hix2Qwen4MoeGroupSmallMArgs) != 40) @compileError("Hix2Qwen4MoeGroupSmallMArgs size mismatch");
     if (@sizeOf(abi.Hix2Qwen4SteerArgs) != 56) @compileError("Hix2Qwen4SteerArgs size mismatch");
+    if (@sizeOf(abi.Hix2GgmlDesc) != 64) @compileError("Hix2GgmlDesc size mismatch");
+    if (@sizeOf(abi.Hix2GgmlQuantA8Args) != 48) @compileError("Hix2GgmlQuantA8Args size mismatch");
+    if (@sizeOf(abi.Hix2GgmlGemvA8Args) != 72) @compileError("Hix2GgmlGemvA8Args size mismatch");
+    if (@sizeOf(abi.Hix2GgmlGemvA8GroupedArgs) != 72) @compileError("Hix2GgmlGemvA8GroupedArgs size mismatch");
+    if (@sizeOf(abi.Hix2GgmlGemmA8Args) != 88) @compileError("Hix2GgmlGemmA8Args size mismatch");
 }
 
 pub const q_pipe = hal.DispatchOpts{ .barrier = true, .flush_doorbell = false };
@@ -347,6 +353,28 @@ pub const Qwen4Kernels = struct {
     steer_add_f32: hal.KernelDesc,
     steer_project_f16: hal.KernelDesc,
     steer_project_f32: hal.KernelDesc,
+    // Unified GGML quantized kernels (ggml_quant.hsaco)
+    ggml: GgmlKernels,
+};
+
+pub const GgmlKindKernels = struct {
+    gemv_a8: hal.KernelDesc,
+    gemv_a8_cta_sk4: hal.KernelDesc,
+    gemv_a8_grouped: hal.KernelDesc,
+    gemv_a8_cta_sk4_grouped: hal.KernelDesc,
+    gemm_a8: hal.KernelDesc,
+    gemm_a8_splitk: hal.KernelDesc,
+};
+
+pub const GgmlKernels = struct {
+    loaded: bool = false,
+    quant_a8: hal.KernelDesc = std.mem.zeroes(hal.KernelDesc),
+    splitk_reduce: hal.KernelDesc = std.mem.zeroes(hal.KernelDesc),
+    by_kind: [6]GgmlKindKernels = std.mem.zeroes([6]GgmlKindKernels),
+
+    pub fn forKind(self: *const GgmlKernels, kind: ggml_quant.GgmlKind) GgmlKindKernels {
+        return self.by_kind[@intFromEnum(kind)];
+    }
 };
 
 pub const DFlash2Kernels = struct {
@@ -427,6 +455,25 @@ pub fn loadQwen4KernelsForDevEx(
         try device.loadHsacoFile(allocator, io, dev_idx, hsaco_dir, "qwen4_steer.hsaco")
     else
         null;
+    const ggml_kernels: GgmlKernels = if (device.loadHsacoFile(allocator, io, dev_idx, hsaco_dir, "ggml_quant.hsaco")) |ggml_mod| blk: {
+        var gk: GgmlKernels = .{
+            .loaded = true,
+            .quant_a8 = try device.getKernel(ggml_mod, "hix2_ggml_quant_a8"),
+            .splitk_reduce = try device.getKernel(ggml_mod, "hix2_ggml_splitk_reduce"),
+            .by_kind = undefined,
+        };
+        inline for (.{ "iq4_nl", "iq4_xs", "q4_k", "q5_k", "q6_k", "q8_0" }, 0..) |sfx, ki| {
+            gk.by_kind[ki] = .{
+                .gemv_a8 = try device.getKernel(ggml_mod, "hix2_ggml_" ++ sfx ++ "_gemv_a8"),
+                .gemv_a8_cta_sk4 = try device.getKernel(ggml_mod, "hix2_ggml_" ++ sfx ++ "_gemv_a8_cta_sk4"),
+                .gemv_a8_grouped = try device.getKernel(ggml_mod, "hix2_ggml_" ++ sfx ++ "_gemv_a8_grouped"),
+                .gemv_a8_cta_sk4_grouped = try device.getKernel(ggml_mod, "hix2_ggml_" ++ sfx ++ "_gemv_a8_cta_sk4_grouped"),
+                .gemm_a8 = try device.getKernel(ggml_mod, "hix2_ggml_" ++ sfx ++ "_gemm_a8"),
+                .gemm_a8_splitk = try device.getKernel(ggml_mod, "hix2_ggml_" ++ sfx ++ "_gemm_a8_splitk"),
+            };
+        }
+        break :blk gk;
+    } else |_| .{};
 
     return .{
         .hc_expand = try device.getKernel(hc_mod, "hix2_qwen4_hc_expand_f16"),
@@ -631,6 +678,7 @@ pub fn loadQwen4KernelsForDevEx(
         .steer_add_f32 = if (steer_mod) |sm| try device.getKernel(sm, "hix2_qwen4_steer_add_f32") else zero_kern,
         .steer_project_f16 = if (steer_mod) |sm| try device.getKernel(sm, "hix2_qwen4_steer_project_f16") else zero_kern,
         .steer_project_f32 = if (steer_mod) |sm| try device.getKernel(sm, "hix2_qwen4_steer_project_f32") else zero_kern,
+        .ggml = ggml_kernels,
     };
 }
 
@@ -750,7 +798,7 @@ pub const Qwen4SteerRuntime = struct {
     }
 };
 
-pub const QuantVersion = enum { v5, v6 };
+pub const QuantVersion = enum { v5, v6, ggml };
 
 pub const V5WeightHandle = struct {
     version: QuantVersion = .v5,
@@ -758,11 +806,25 @@ pub const V5WeightHandle = struct {
     descs: arena_mod.VramSlice,
     desc0: abi.Hix2Hi2V5Desc,
     v6_desc0: abi.Hix2Hi2V6Desc = std.mem.zeroes(abi.Hix2Hi2V6Desc),
+    ggml_desc0: abi.Hix2GgmlDesc = std.mem.zeroes(abi.Hix2GgmlDesc),
+    ggml_kind: ggml_quant.GgmlKind = .iq4_nl,
     num_slices: u32,
     needs_pair_quant: bool,
 
     pub fn isV6(self: V5WeightHandle) bool {
         return self.version == .v6;
+    }
+
+    pub fn isGgml(self: V5WeightHandle) bool {
+        return self.version == .ggml;
+    }
+
+    pub fn rTotal(self: V5WeightHandle) u32 {
+        return if (self.version == .ggml) self.ggml_desc0.r_total else self.desc0.r_total;
+    }
+
+    pub fn kCols(self: V5WeightHandle) u32 {
+        return if (self.version == .ggml) self.ggml_desc0.k_cols else self.desc0.k_cols;
     }
 
     pub fn needsPostUnrotRowScale(self: V5WeightHandle) bool {
@@ -1148,6 +1210,7 @@ pub const Qwen4ShardingPlan = struct {
     qsa_o_k_slice: u32,
     // MoE
     inter_k_align: u32,
+    sh_k_align: u32 = 0,
     inter_local: u32,
     max_inter_local: u32,
     moe_w13_part_off: u32,
@@ -1224,7 +1287,8 @@ pub const Qwen4ShardingPlan = struct {
     }
 
     pub fn shShardForLayer(self: Qwen4ShardingPlan, mc: *const model_config.ModelConfig, layer_idx: usize) InterShard {
-        return computeInterShard(mc.shared_expert_intermediate_size, self.tp_world, self.tp_rank, self.inter_k_align, @intCast(layer_idx)) catch unreachable;
+        const align_k: u32 = if (self.sh_k_align != 0) self.sh_k_align else self.inter_k_align;
+        return computeInterShard(mc.shared_expert_intermediate_size, self.tp_world, self.tp_rank, align_k, @intCast(layer_idx)) catch unreachable;
     }
 
     pub fn computeVocabShard(vocab_size: u32, tp_world: u32, tp_rank: u32, rot_out: u16) !struct {
@@ -1321,18 +1385,34 @@ pub const Qwen4ShardingPlan = struct {
         const qsa_kv_rows_loc = h_kv_loc * d_qsa;
         const qsa_o_k_slice = h_q_loc * d_qsa;
 
-        const k_align: u32 = if (tp_world == 1) 1 else @max(@as(u32, 64), @max(@as(u32, mc.hi2_rot_in), mc.hi2_blk_k));
+        const hi2_k_align: u32 = if (tp_world == 1) 1 else @max(@as(u32, 64), @max(@as(u32, mc.hi2_rot_in), mc.hi2_blk_k));
+        const k_align: u32 = if (tp_world == 1)
+            1
+        else if (mc.quant_format.isGgml())
+            256
+        else
+            hi2_k_align;
+        const sh_k_align: u32 = k_align;
         const moe0 = try computeInterShard(inter, tp_world, tp_rank, k_align, 0);
-        const sh0 = try computeInterShard(sh_inter, tp_world, tp_rank, k_align, 0);
+        const sh0 = try computeInterShard(sh_inter, tp_world, tp_rank, sh_k_align, 0);
         const max_inter_loc = maxInterShardLen(inter, tp_world, k_align);
-        const max_sh_inter_loc = maxInterShardLen(sh_inter, tp_world, k_align);
+        const max_sh_inter_loc = maxInterShardLen(sh_inter, tp_world, sh_k_align);
 
         if (tp_world > 1) {
             if ((k_dim_loc % 64) != 0 or (v_dim_loc % 64) != 0 or (c_gdn_loc % 256) != 0 or
                 (qsa_q_rows_loc % 64) != 0 or (qsa_kv_rows_loc % 64) != 0 or
+                moe0.len == 0 or sh0.len == 0 or
                 (moe0.len % 64) != 0 or (sh0.len % 64) != 0)
             {
                 return error.InvalidTpWorld;
+            }
+            if (mc.quant_format.isGgml()) {
+                // K-quants & IQ4_XS use 256-element K superblocks; enforce 256-alignment on all K-sharded tensors.
+                if ((v_dim_loc % 256) != 0 or (qsa_o_k_slice % 256) != 0 or
+                    (moe0.len % 256) != 0 or (sh0.len % 256) != 0)
+                {
+                    return error.InvalidTpWorld;
+                }
             }
         }
 
@@ -1381,6 +1461,7 @@ pub const Qwen4ShardingPlan = struct {
             .qsa_o_k_lo = tp_rank * qsa_o_k_slice,
             .qsa_o_k_slice = qsa_o_k_slice,
             .inter_k_align = k_align,
+            .sh_k_align = sh_k_align,
             .inter_local = if (moe_ep) inter else moe0.len,
             .max_inter_local = if (moe_ep) inter else max_inter_loc,
             .moe_w13_part_off = if (moe_ep) 0 else moe0.off,
@@ -1413,12 +1494,12 @@ pub const Qwen4ShardingPlan = struct {
 };
 
 fn endsWithQuantBlob(name: []const u8) bool {
-    return std.mem.endsWith(u8, name, ".hi2v5blob") or std.mem.endsWith(u8, name, ".hi2v6blob");
+    return std.mem.endsWith(u8, name, ".hi2v5blob") or std.mem.endsWith(u8, name, ".hi2v6blob") or std.mem.endsWith(u8, name, ".ggmlblob");
 }
 
 fn matchQuantBlobName(name: []const u8, stem: []const u8) bool {
     if (!std.mem.startsWith(u8, name, stem)) return false;
-    return std.mem.eql(u8, name[stem.len..], ".hi2v5blob") or std.mem.eql(u8, name[stem.len..], ".hi2v6blob");
+    return std.mem.eql(u8, name[stem.len..], ".hi2v5blob") or std.mem.eql(u8, name[stem.len..], ".hi2v6blob") or std.mem.eql(u8, name[stem.len..], ".ggmlblob");
 }
 
 fn endsWithQuantBlobSub(name: []const u8, sub: []const u8) bool {
@@ -1426,6 +1507,8 @@ fn endsWithQuantBlobSub(name: []const u8, sub: []const u8) bool {
         ".hi2v5blob"
     else if (std.mem.endsWith(u8, name, ".hi2v6blob"))
         ".hi2v6blob"
+    else if (std.mem.endsWith(u8, name, ".ggmlblob"))
+        ".ggmlblob"
     else
         return false;
     const prefix = name[0 .. name.len - ext.len];
@@ -1519,7 +1602,12 @@ pub fn computeWeightVramBytesTpEx(
             vram_bytes += std.mem.alignForward(usize, @max(eff_len, 64), 128) + 256;
         }
         if (endsWithQuantBlob(ent.name)) {
-            const desc_sz: usize = if (std.mem.endsWith(u8, ent.name, ".hi2v6blob")) @sizeOf(abi.Hix2Hi2V6Desc) else @sizeOf(abi.Hix2Hi2V5Desc);
+            const desc_sz: usize = if (std.mem.endsWith(u8, ent.name, ".hi2v6blob"))
+                @sizeOf(abi.Hix2Hi2V6Desc)
+            else if (std.mem.endsWith(u8, ent.name, ".ggmlblob"))
+                @sizeOf(abi.Hix2GgmlDesc)
+            else
+                @sizeOf(abi.Hix2Hi2V5Desc);
             const desc_bytes = @as(usize, n_routed_experts) * desc_sz;
             vram_bytes += std.mem.alignForward(usize, @max(desc_bytes, 64), 128) + 256;
         }
@@ -1612,7 +1700,7 @@ pub fn computeScratchSizesTp(
     max_m: usize,
     max_active_seqs: usize,
     tp_world: u32,
-) [65 + v5_splitk_slots]usize {
+) [69 + v5_splitk_slots]usize {
     const sh = Qwen4ShardingPlan.initWithOptions(mc, tp_world, 0, .{
         .allow_hc_shard = true,
         .allow_moe_ep = Qwen4ShardingPlan.resolveAllowMoeEp(mc, tp_world),
@@ -1648,6 +1736,10 @@ pub fn computeScratchSizesTp(
     );
     const qsa_score_stride = max_seq / i_comp + 1;
     const x_i8_max_cols = @max(H, @max(c_gdn, @max(h_q * 2 * D, @max(h_q * D, @max(inter, sh_inter)))));
+    const is_ggml = mc.quant_format.isGgml();
+    const x_sc_cols: usize = if (is_ggml) @max(@as(usize, 1), x_i8_max_cols / 32) else 1;
+    const h_sc_cols: usize = if (is_ggml) @max(@as(usize, 1), H / 32) else 1;
+    const sh_sc_cols: usize = if (is_ggml) @max(@as(usize, 1), @max(H, sh_inter) / 32) else 1;
     const num_ple = @max(@as(usize, 1), countPleLayers(mc));
     const max_mrope: usize = @min(max_seq, @as(usize, 65536));
 
@@ -1696,19 +1788,19 @@ pub fn computeScratchSizesTp(
         cta_scratch_bytes,
         64,
         max_pairs * x_i8_max_cols,
-        max_pairs * 4,
+        max_pairs * x_sc_cols * 4,
         max_m * H, // aux_x_i8_0
         max_m * H, // aux_x_i8_1
-        max_m * 4, // aux_x_sc_0
-        max_m * 4, // aux_x_sc_1
+        max_m * h_sc_cols * 4, // aux_x_sc_0
+        max_m * h_sc_cols * 4, // aux_x_sc_1
         max_m * @max(H, sh_inter), // sh_x_i8
-        max_m * 4, // sh_x_sc
+        max_m * sh_sc_cols * 4, // sh_x_sc
         max_pairs * 2 * inter * 2,
         max_pairs * H * 2,
         max_m * 2 * sh_inter * 2,
         max_m * H * 2,
         max_s * H * 2,
-        max_s * vocab_local * 4,
+        max_s * vocab_local * 4 + (if (is_ggml) @as(usize, 256) else 0),
         @max(max_s * 4, 64),
         max_s * 64 * 4, // argmax_part_val
         max_s * 64 * 4, // argmax_part_idx
@@ -1720,6 +1812,10 @@ pub fn computeScratchSizesTp(
         16 * 1024 * 1024, // dense_sk_partial
         @max(top_k, 8) * 4,
         @max(top_k, 8) * 4,
+        if (is_ggml) max_pairs * x_sc_cols * 4 else 64, // x_sum
+        if (is_ggml) max_m * h_sc_cols * 4 else 64, // aux_x_sum_0
+        if (is_ggml) max_m * h_sc_cols * 4 else 64, // aux_x_sum_1
+        if (is_ggml) max_m * sh_sc_cols * 4 else 64, // sh_x_sum
     };
 }
 
@@ -1827,12 +1923,16 @@ pub const Qwen4Scratch = struct {
     ncta: arena_mod.VramSlice,
     x_i8: arena_mod.VramSlice,
     x_sc: arena_mod.VramSlice,
+    x_sum: arena_mod.VramSlice = .{ .va = 0, .offset = 0, .size = 0 },
     aux_x_i8_0: arena_mod.VramSlice,
     aux_x_i8_1: arena_mod.VramSlice,
     aux_x_sc_0: arena_mod.VramSlice,
     aux_x_sc_1: arena_mod.VramSlice,
+    aux_x_sum_0: arena_mod.VramSlice = .{ .va = 0, .offset = 0, .size = 0 },
+    aux_x_sum_1: arena_mod.VramSlice = .{ .va = 0, .offset = 0, .size = 0 },
     sh_x_i8: arena_mod.VramSlice,
     sh_x_sc: arena_mod.VramSlice,
+    sh_x_sum: arena_mod.VramSlice = .{ .va = 0, .offset = 0, .size = 0 },
     gu: arena_mod.VramSlice,
     r_out: arena_mod.VramSlice,
     sh_gu: arena_mod.VramSlice,
@@ -1978,6 +2078,31 @@ test "computeWeightVramBytesTp reserves per-expert metadata for TP MoE shards" {
     const hc_tp4_noshard = computeWeightVramBytesTpEx(&hc_entries, 512, false, 4, false, false);
     try std.testing.expectEqual(hc_tp1, hc_tp4_noshard);
     try std.testing.expect(hc_tp4_noshard > hc_tp4 + (hc_entries[0].byte_len + hc_entries[1].byte_len) / 2);
+}
+
+test "Qwen4ShardingPlan enforces 256-element K-block alignment for GGML TP>1" {
+    var mc_bad = model_config.ModelConfig{
+        .quant_format = .ggml,
+        .linear_num_key_heads = 16,
+        .linear_key_head_dim = 128,
+        .linear_num_value_heads = 32,
+        .linear_value_head_dim = 128,
+        .num_attention_heads = 16,
+        .num_key_value_heads = 4,
+        .head_dim = 256,
+        .intermediate_size = 768,
+        .shared_expert_intermediate_size = 1024,
+        .vocab_size = 248320,
+    };
+    try std.testing.expectError(error.InvalidTpWorld, Qwen4ShardingPlan.init(&mc_bad, 4, 0));
+
+    var mc_ok = mc_bad;
+    mc_ok.intermediate_size = 1024;
+    const plan = try Qwen4ShardingPlan.init(&mc_ok, 4, 3);
+    try std.testing.expectEqual(@as(u32, 256), plan.inter_k_align);
+    try std.testing.expectEqual(@as(u32, 256), plan.inter_local);
+    try std.testing.expectEqual(@as(u32, 768), plan.moe_w2_k_lo);
+    try std.testing.expectEqual(@as(u32, 256), plan.sh_inter_local);
 }
 
 test {

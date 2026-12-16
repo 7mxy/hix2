@@ -447,61 +447,92 @@ struct Hix2Hi4PrepEscSumsArgs {
 };
 
 /* -------------------------------------------------------------------------
- * GGML IQ4_NL & IQ4_XS ABI (R_GROUP=64 K-first packed weights & A8 act)
+ * Unified GGML Quantized ABI (R_GROUP=64 K-first: IQ4_NL/XS, Q4_K/Q5_K/Q6_K, Q8_0)
  * ------------------------------------------------------------------------- */
+#define HIX2_GGML_R_GROUP     64u
+#define HIX2_GGML_KIND_IQ4_NL 0u
+#define HIX2_GGML_KIND_IQ4_XS 1u
+#define HIX2_GGML_KIND_Q4_K   2u
+#define HIX2_GGML_KIND_Q5_K   3u
+#define HIX2_GGML_KIND_Q6_K   4u
+#define HIX2_GGML_KIND_Q8_0   5u
+
 #define HIX2_IQ4_R_GROUP 64u
-#define HIX2_IQ4_KIND_NL 0u
-#define HIX2_IQ4_KIND_XS 1u
+#define HIX2_IQ4_KIND_NL HIX2_GGML_KIND_IQ4_NL
+#define HIX2_IQ4_KIND_XS HIX2_GGML_KIND_IQ4_XS
 
 #define HIX2_IQ4_CB0 0xBFAD9881u /* [-127, -104, -83, -65] */
 #define HIX2_IQ4_CB1 0xF6EADDCFu /* [-49, -35, -22, -10]   */
 #define HIX2_IQ4_CB2 0x26190D01u /* [1, 13, 25, 38]        */
 #define HIX2_IQ4_CB3 0x71594535u /* [53, 69, 89, 113]      */
 
-struct Hix2Iq4Desc {
-    uint64_t codes_va;   /* K-first nibble words: [G_R, k_cols/8, 64] uint32_t */
-    uint64_t scales_va;  /* NL: [G_R, ceil(k/32/2), 64] uint32_t; XS: [G_R, k/256, 64] uint2 */
+struct Hix2GgmlDesc {
+    uint64_t qs_va;     /* [rg][kb][w][64] u32: IQ4_NL w=4, Q8_0 w=8, IQ4_XS/Q4_K/Q5_K/Q6_K w=32 */
+    uint64_t d_va;      /* [rg][kb][64]: IQ4_NL/IQ4_XS/Q6_K/Q8_0 u16 d; Q4_K/Q5_K u32 {f16 d, f16 dmin} */
+    uint64_t scales_va; /* [rg][kb][w][64] u32: IQ4_XS w=2 (i8[8]); Q4_K/Q5_K w=4 (u8[8] sc,mn); Q6_K w=4 (i8[16]); else 0 */
+    uint64_t aux_va;    /* [rg][kb][w][64] u32: Q5_K w=8 (qh[32]); Q6_K w=16 (qh[64]); else 0 */
     uint32_t r_total;
     uint32_t k_cols;
-    uint32_t kind;       /* HIX2_IQ4_KIND_NL or HIX2_IQ4_KIND_XS */
-    uint32_t pad;
+    uint32_t kind;      /* HIX2_GGML_KIND_* */
+    uint32_t flags;
+    uint32_t pad[4];
 };
 
-struct Hix2Iq4QuantA8Args {
-    uint64_t x_f16_va;   /* uint16_t[m_tokens, x_stride] */
-    uint64_t x_i8_va;    /* int8_t[m_tokens, k_cols] */
-    uint64_t x_sc_va;    /* float[m_tokens, k_cols/32] */
-    uint32_t m_tokens;
+struct Hix2GgmlQuantA8Args {
+    uint64_t x_va;       /* uint16_t[n_rows, x_stride] (or [n_rows, 2*k_cols] when swiglu_mode!=0) */
+    uint64_t out_i8_va;  /* int8_t[n_rows, k_cols] */
+    uint64_t out_sc_va;  /* float[n_rows, k_cols/32] */
+    uint64_t out_sum_va; /* float[n_rows, k_cols/32] = float(sum_i8) * out_sc */
+    uint32_t n_rows;
     uint32_t k_cols;
-    uint32_t x_stride;
-    uint32_t pad;
+    uint32_t swiglu_mode;
+    uint32_t x_stride;   /* 0 => dense k_cols (or 2*k_cols if swiglu_mode != 0) */
 };
 
-struct Hix2Iq4GemvA8Args {
-    uint64_t desc_va;       /* Hix2Iq4Desc* (single or [expert_mod]) */
+struct Hix2GgmlGemvA8Args {
     uint64_t x_i8_va;       /* int8_t[m, k_cols] */
     uint64_t x_sc_va;       /* float[m, k_cols/32] */
-    uint64_t out_va;        /* uint16_t or float [m_tokens, out_stride] */
+    uint64_t x_sum_va;      /* float[m, k_cols/32] */
+    uint64_t desc_va;       /* Hix2GgmlDesc* (single or [expert_mod]) */
     uint64_t router_ids_va; /* int32_t[m_tokens], or 0 for dense */
+    uint64_t out_va;        /* uint16_t or float [m_tokens, out_stride] */
     uint32_t m_tokens;
+    uint32_t out_stride;
+    uint32_t expert_mod;
+    uint32_t x_src_div;
+    uint32_t out_f32;
+    uint32_t use_slc;
+};
+
+struct Hix2GgmlGemvA8GroupedArgs {
+    uint64_t x_i8_va;
+    uint64_t x_sc_va;
+    uint64_t x_sum_va;
+    uint64_t desc_va;
+    uint64_t groups_va;   /* Hix2MoeUniqueGroup[pairs] */
+    uint64_t num_uniq_va; /* uint32_t[1] */
+    uint64_t out_va;
     uint32_t out_stride;
     uint32_t out_f32;
     uint32_t use_slc;
-    uint32_t expert_mod;
-    uint32_t x_src_div;
-    uint32_t pad0;
-    uint32_t pad1;
+    uint32_t x_is_pid;
 };
 
-struct Hix2Iq4GemmA8Args {
-    uint64_t desc_va;    /* Hix2Iq4Desc* */
-    uint64_t x_i8_va;    /* int8_t[m_tokens, k_cols] */
-    uint64_t x_sc_va;    /* float[m_tokens, k_cols/32] */
-    uint64_t out_va;     /* uint16_t or float [m_tokens, out_stride] */
-    uint32_t m_tokens;
+struct Hix2GgmlGemmA8Args {
+    uint64_t x_i8_va;
+    uint64_t x_sc_va;
+    uint64_t x_sum_va;
+    uint64_t sorted_ids_va;
+    uint64_t cta_info_va;
+    uint64_t num_ctas_va;
+    uint64_t descs_va;
+    uint64_t out_va;      /* out_f16/out_f32 or float partial[split_k, pairs, out_stride] */
+    uint32_t pairs;
+    uint32_t x_src_div;
     uint32_t out_stride;
+    uint32_t expert_mod;
     uint32_t out_f32;
-    uint32_t pad;
+    uint32_t split_k;
 };
 
 #ifdef __cplusplus
@@ -518,10 +549,11 @@ static_assert(sizeof(struct Hix2Hi4PrepSumsArgs) == 32, "Hix2Hi4PrepSumsArgs siz
 static_assert(sizeof(struct Hix2Hi4ActQuantArgs) == 88, "Hix2Hi4ActQuantArgs size");
 static_assert(sizeof(struct Hix2Hi4EscRowsGemmArgs) == 104, "Hix2Hi4EscRowsGemmArgs size");
 static_assert(sizeof(struct Hix2Hi4PrepEscSumsArgs) == 32, "Hix2Hi4PrepEscSumsArgs size");
-static_assert(sizeof(struct Hix2Iq4Desc) == 32, "Hix2Iq4Desc size");
-static_assert(sizeof(struct Hix2Iq4QuantA8Args) == 40, "Hix2Iq4QuantA8Args size");
-static_assert(sizeof(struct Hix2Iq4GemvA8Args) == 72, "Hix2Iq4GemvA8Args size");
-static_assert(sizeof(struct Hix2Iq4GemmA8Args) == 48, "Hix2Iq4GemmA8Args size");
+static_assert(sizeof(struct Hix2GgmlDesc) == 64, "Hix2GgmlDesc size");
+static_assert(sizeof(struct Hix2GgmlQuantA8Args) == 48, "Hix2GgmlQuantA8Args size");
+static_assert(sizeof(struct Hix2GgmlGemvA8Args) == 72, "Hix2GgmlGemvA8Args size");
+static_assert(sizeof(struct Hix2GgmlGemvA8GroupedArgs) == 72, "Hix2GgmlGemvA8GroupedArgs size");
+static_assert(sizeof(struct Hix2GgmlGemmA8Args) == 88, "Hix2GgmlGemmA8Args size");
 #endif
 
 #endif /* HIX2_QUANT_ABI_H */

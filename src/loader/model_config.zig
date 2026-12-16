@@ -53,6 +53,7 @@ pub const QuantFormat = enum {
     hi4_v0,
     iq4_nl,
     iq4_xs,
+    ggml,
 
     pub fn isHi2V6(self: QuantFormat) bool {
         return self == .hi2_v6_0 or self == .hi2_v6_1;
@@ -64,6 +65,10 @@ pub const QuantFormat = enum {
 
     pub fn isIq4(self: QuantFormat) bool {
         return self == .iq4_nl or self == .iq4_xs;
+    }
+
+    pub fn isGgml(self: QuantFormat) bool {
+        return self == .ggml or self.isIq4();
     }
 };
 
@@ -597,6 +602,9 @@ pub fn parseConfigJson(allocator: std.mem.Allocator, json_bytes: []const u8) !Mo
                     const hv = try parseHi2QuantVersion(qc.object);
                     quant_format = hv.fmt;
                     quant_version = hv.ver;
+                } else if (std.mem.eql(u8, qm.string, "ggml")) {
+                    quant_format = .ggml;
+                    quant_version = 1;
                 } else if (std.mem.eql(u8, qm.string, "hi4")) {
                     quant_format = .hi4_v0;
                     quant_version = 0;

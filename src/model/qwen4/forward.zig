@@ -4,6 +4,7 @@ const util = @import("util");
 const hal = @import("../../hal/hal.zig");
 const aql_graph = @import("../../hal/aql_graph.zig");
 const hi2_v5 = @import("../../loader/hi2_v5.zig");
+const ggml_quant = @import("../../loader/ggml_quant.zig");
 const qwen4_cfg = @import("config.zig");
 const ngram = @import("ngram.zig");
 const types = @import("types.zig");
@@ -41,8 +42,9 @@ comptime {
 }
 
 fn v5InputQuantMatches(a: types.V5WeightHandle, b: types.V5WeightHandle) bool {
-    return a.version == b.version and
-        a.desc0.k_cols == b.desc0.k_cols and
+    if (a.version != b.version) return false;
+    if (a.isGgml()) return a.kCols() == b.kCols();
+    return a.desc0.k_cols == b.desc0.k_cols and
         a.desc0.rot_in == b.desc0.rot_in and
         a.desc0.col_off == b.desc0.col_off and
         a.desc0.inv_col_scale_va == b.desc0.inv_col_scale_va and
@@ -178,7 +180,7 @@ fn chooseDenseGemmConfig(
 }
 
 fn v5DenseUsesSplitK(device: hal.DeviceHAL, dev_idx: u32, vh: types.V5WeightHandle, m_tokens: u32) bool {
-    if (vh.isV6()) return false;
+    if (vh.isV6() or vh.isGgml()) return false;
     const d0 = vh.desc0;
     if (canUseV5CtaSk4(device, dev_idx, m_tokens, d0.r_total, d0.k_cols)) return false;
     if (m_tokens <= 4) {
@@ -328,9 +330,178 @@ pub fn submitV5FwhtQuant(
     try submitV5FwhtQuantArgs(self, rk, fq_args, opts);
 }
 
+fn canUseGgmlCtaSk4(m_tokens: u32, r_total: u32, k_cols: u32) bool {
+    return m_tokens > 0 and m_tokens <= 4 and k_cols >= 512 and r_total <= 16384 and ((r_total + 63) / 64) >= 8;
+}
+
+fn chooseGgmlDenseSplitK(
+    kind: ggml_quant.GgmlKind,
+    m_tokens: u32,
+    r_total: u32,
+    k_cols: u32,
+    cu_count: u32,
+    max_partial_elems: usize,
+) u32 {
+    const n_kb: u32 = k_cols / kind.blkElems();
+    if (n_kb < 4 or k_cols < 512) return 1;
+    const gx: u32 = (m_tokens + 31) / 32;
+    const g_r: u32 = (r_total + 63) / 64;
+    const ctas: u32 = gx * g_r;
+    const eff_cu: u32 = if (cu_count > 0) cu_count else 72;
+    if (ctas == 0 or ctas >= eff_cu) return 1;
+    const target_ctas: u32 = eff_cu * 2;
+    var max_sk: u32 = 1;
+    while (max_sk * 2 <= 8 and ctas * max_sk * 2 <= target_ctas) {
+        max_sk *= 2;
+    }
+    var sk: u32 = max_sk;
+    while (sk > 1) : (sk /= 2) {
+        if (n_kb >= sk * 2 and @as(usize, sk) * @as(usize, m_tokens) * @as(usize, r_total) <= max_partial_elems) {
+            return sk;
+        }
+    }
+    return 1;
+}
+
+pub fn submitGgmlQuantA8(
+    self: anytype,
+    rk: Qwen4RankView,
+    x_va: u64,
+    out_i8_va: u64,
+    out_sc_va: u64,
+    out_sum_va: u64,
+    n_rows: u32,
+    k_cols: u32,
+    swiglu_mode: u32,
+    x_stride: u32,
+    opts: hal.DispatchOpts,
+) !void {
+    if (n_rows == 0 or k_cols == 0) return;
+    const args = abi.Hix2GgmlQuantA8Args{
+        .x_va = x_va,
+        .out_i8_va = out_i8_va,
+        .out_sc_va = out_sc_va,
+        .out_sum_va = out_sum_va,
+        .n_rows = n_rows,
+        .k_cols = k_cols,
+        .swiglu_mode = swiglu_mode,
+        .x_stride = x_stride,
+    };
+    const qx: u32 = (k_cols / 4 + 255) / 256;
+    try self.device.submitKernelEx(rk.q, rk.k.ggml.quant_a8, .{ qx, n_rows, 1 }, .{ 256, 1, 1 }, 0, std.mem.asBytes(&args), null, opts);
+}
+
+const GgmlMoeMatmulMode = enum { routed_gemv, grouped_gemv, sorted_gemm };
+
+fn submitGgmlMoeMatmul(
+    self: anytype,
+    rk: Qwen4RankView,
+    vh: types.V5WeightHandle,
+    mode: GgmlMoeMatmulMode,
+    x_i8_va: u64,
+    x_sc_va: u64,
+    x_sum_va: u64,
+    rids_va: u64,
+    out_va: u64,
+    pairs: u32,
+    x_src_div: u32,
+    out_stride: u32,
+    expert_mod: u32,
+    moe_grid_x: u32,
+    opts: hal.DispatchOpts,
+) !void {
+    const kk = rk.k.ggml.forKind(vh.ggml_kind);
+    const r_total = vh.rTotal();
+    const k_cols = vh.kCols();
+    const g_r: u32 = (r_total + 63) / 64;
+    const use_sk4: bool = (k_cols >= 512 and r_total <= 16384);
+    switch (mode) {
+        .routed_gemv => {
+            const args = abi.Hix2GgmlGemvA8Args{
+                .x_i8_va = x_i8_va,
+                .x_sc_va = x_sc_va,
+                .x_sum_va = x_sum_va,
+                .desc_va = vh.descs.va,
+                .router_ids_va = rids_va,
+                .out_va = out_va,
+                .m_tokens = pairs,
+                .out_stride = out_stride,
+                .expert_mod = expert_mod,
+                .x_src_div = x_src_div,
+                .out_f32 = 0,
+                .use_slc = 1,
+            };
+            try self.device.submitKernelEx(
+                rk.q,
+                if (use_sk4) kk.gemv_a8_cta_sk4 else kk.gemv_a8,
+                .{ g_r, pairs, 1 },
+                .{ if (use_sk4) @as(u32, 128) else 64, 1, 1 },
+                0,
+                std.mem.asBytes(&args),
+                null,
+                opts,
+            );
+        },
+        .grouped_gemv => {
+            const args = abi.Hix2GgmlGemvA8GroupedArgs{
+                .x_i8_va = x_i8_va,
+                .x_sc_va = x_sc_va,
+                .x_sum_va = x_sum_va,
+                .desc_va = vh.descs.va,
+                .groups_va = rk.scratch.cta.va,
+                .num_uniq_va = rk.scratch.ncta.va,
+                .out_va = out_va,
+                .out_stride = out_stride,
+                .out_f32 = 0,
+                .use_slc = 1,
+                .x_is_pid = if (x_src_div == 1) 1 else 0,
+            };
+            try self.device.submitKernelEx(
+                rk.q,
+                if (use_sk4) kk.gemv_a8_cta_sk4_grouped else kk.gemv_a8_grouped,
+                .{ g_r, pairs, 1 },
+                .{ if (use_sk4) @as(u32, 128) else 64, 1, 1 },
+                0,
+                std.mem.asBytes(&args),
+                null,
+                opts,
+            );
+        },
+        .sorted_gemm => {
+            const args = abi.Hix2GgmlGemmA8Args{
+                .x_i8_va = x_i8_va,
+                .x_sc_va = x_sc_va,
+                .x_sum_va = x_sum_va,
+                .sorted_ids_va = rk.scratch.srt.va,
+                .cta_info_va = rk.scratch.cta.va,
+                .num_ctas_va = rk.scratch.ncta.va,
+                .descs_va = vh.descs.va,
+                .out_va = out_va,
+                .pairs = pairs,
+                .x_src_div = x_src_div,
+                .out_stride = out_stride,
+                .expert_mod = expert_mod,
+                .out_f32 = 0,
+                .split_k = 0,
+            };
+            try self.device.submitKernelEx(
+                rk.q,
+                kk.gemm_a8,
+                .{ moe_grid_x, g_r, 1 },
+                .{ 128, 1, 1 },
+                0,
+                std.mem.asBytes(&args),
+                null,
+                opts,
+            );
+        },
+    }
+}
+
 pub const V5DenseMatmulOp = struct {
     x_i8_va: u64,
     x_sc_va: u64,
+    x_sum_va: u64 = 0,
     vh: types.V5WeightHandle,
     out_va: u64,
     out_stride: u32,
@@ -424,6 +595,7 @@ pub fn submitV5DenseMatmulGroup(
     std.debug.assert(ops.len <= types.v5_splitk_slots);
     var sks: [types.v5_splitk_slots]u32 = @splat(1);
     var sk_is_v6: [types.v5_splitk_slots]bool = @splat(false);
+    var sk_is_ggml: [types.v5_splitk_slots]bool = @splat(false);
     var any_splitk = false;
     const cu_count = deviceCuCount(self.device, rk.dev_idx);
 
@@ -431,6 +603,70 @@ pub fn submitV5DenseMatmulGroup(
         const d0 = op.vh.desc0;
         const g_r = (d0.r_total + 63) / 64;
         const opts = if (i == 0) first_opts else q_par;
+        if (op.vh.isGgml()) {
+            const gd0 = op.vh.ggml_desc0;
+            const kk = rk.k.ggml.forKind(op.vh.ggml_kind);
+            if (m_tokens <= 4) {
+                const use_sk4 = canUseGgmlCtaSk4(m_tokens, gd0.r_total, gd0.k_cols);
+                const dv_args = abi.Hix2GgmlGemvA8Args{
+                    .x_i8_va = op.x_i8_va,
+                    .x_sc_va = op.x_sc_va,
+                    .x_sum_va = op.x_sum_va,
+                    .desc_va = op.vh.descs.va,
+                    .router_ids_va = 0,
+                    .out_va = op.out_va,
+                    .m_tokens = m_tokens,
+                    .out_stride = op.out_stride,
+                    .expert_mod = 1,
+                    .x_src_div = 1,
+                    .out_f32 = @intFromBool(op.out_f32),
+                    .use_slc = 1,
+                };
+                try self.device.submitKernelEx(
+                    rk.q,
+                    if (use_sk4) kk.gemv_a8_cta_sk4 else kk.gemv_a8,
+                    .{ g_r, m_tokens, 1 },
+                    .{ if (use_sk4) @as(u32, 128) else 64, 1, 1 },
+                    0,
+                    std.mem.asBytes(&dv_args),
+                    null,
+                    opts,
+                );
+            } else {
+                const sk = chooseGgmlDenseSplitK(op.vh.ggml_kind, m_tokens, gd0.r_total, gd0.k_cols, cu_count, hi2_v5.V5_SPLITK_MAX_ELEMS);
+                sks[i] = sk;
+                sk_is_ggml[i] = true;
+                if (sk > 1) any_splitk = true;
+                const gx: u32 = (m_tokens + 31) / 32;
+                const mm_args = abi.Hix2GgmlGemmA8Args{
+                    .x_i8_va = op.x_i8_va,
+                    .x_sc_va = op.x_sc_va,
+                    .x_sum_va = op.x_sum_va,
+                    .sorted_ids_va = 0,
+                    .cta_info_va = 0,
+                    .num_ctas_va = 0,
+                    .descs_va = op.vh.descs.va,
+                    .out_va = if (sk > 1) rk.scratch.v5_splitk_partials[i].va else op.out_va,
+                    .pairs = m_tokens,
+                    .x_src_div = 1,
+                    .out_stride = if (sk > 1) gd0.r_total else op.out_stride,
+                    .expert_mod = 1,
+                    .out_f32 = if (sk > 1) 1 else @intFromBool(op.out_f32),
+                    .split_k = if (sk > 1) sk else 0,
+                };
+                try self.device.submitKernelEx(
+                    rk.q,
+                    if (sk > 1) kk.gemm_a8_splitk else kk.gemm_a8,
+                    .{ gx, g_r, if (sk > 1) sk else 1 },
+                    .{ 128, 1, 1 },
+                    0,
+                    std.mem.asBytes(&mm_args),
+                    null,
+                    opts,
+                );
+            }
+            continue;
+        }
         if (op.vh.isV6()) {
             if (m_tokens <= 8) {
                 const n_rt: u32 = (d0.r_total + 15) / 16;
@@ -558,8 +794,8 @@ pub fn submitV5DenseMatmulGroup(
         const d0 = op.vh.desc0;
         const red_args = makeV5SplitKReduceArgs(
             rk.scratch.v5_splitk_partials[i].va,
-            if (sk_is_v6[i] and op.vh.needsPostUnrotRowScale()) 0 else d0.row_scale_va,
-            op.x_sc_va,
+            if ((sk_is_v6[i] and op.vh.needsPostUnrotRowScale()) or sk_is_ggml[i]) 0 else d0.row_scale_va,
+            if (sk_is_ggml[i]) 0 else op.x_sc_va,
             op.out_va,
             m_tokens,
             d0.r_total,
@@ -567,9 +803,15 @@ pub fn submitV5DenseMatmulGroup(
             sk,
             op.out_f32,
         );
+        const red_kern = if (sk_is_ggml[i])
+            rk.k.ggml.splitk_reduce
+        else if (sk_is_v6[i])
+            rk.k.v6_splitk_reduce
+        else
+            rk.k.v5_splitk_reduce;
         try self.device.submitKernelEx(
             rk.q,
-            if (sk_is_v6[i]) rk.k.v6_splitk_reduce else rk.k.v5_splitk_reduce,
+            red_kern,
             .{ (d0.r_total + 255) / 256, m_tokens, 1 },
             .{ 256, 1, 1 },
             0,
@@ -703,6 +945,20 @@ pub fn submitV5Dense(
     out_stride: u32,
     out_f32: bool,
 ) !void {
+    if (vh.isGgml()) {
+        const k_cols = vh.kCols();
+        try submitGgmlQuantA8(self, rk, x_va, rk.scratch.x_i8.va, rk.scratch.x_sc.va, rk.scratch.x_sum.va, m_tokens, k_cols, abi.HIX2_ACT_SWIGLU_NONE, k_cols, q_pipe);
+        try submitV5DenseMatmulGroup(self, rk, m_tokens, &.{.{
+            .x_i8_va = rk.scratch.x_i8.va,
+            .x_sc_va = rk.scratch.x_sc.va,
+            .x_sum_va = rk.scratch.x_sum.va,
+            .vh = vh,
+            .out_va = out_va,
+            .out_stride = out_stride,
+            .out_f32 = out_f32,
+        }}, q_pipe);
+        return;
+    }
     try submitV5FwhtQuant(self, rk, x_va, vh, rk.scratch.x_i8.va, rk.scratch.x_sc.va, m_tokens, q_pipe);
     try submitV5DenseMatmul(self, rk, rk.scratch.x_i8.va, rk.scratch.x_sc.va, vh, out_va, m_tokens, out_stride, out_f32, q_pipe);
     try submitV5Unrot(self, rk, vh, out_va, m_tokens, out_stride, out_f32, q_pipe);
@@ -722,20 +978,29 @@ pub fn advanceSharedExpert(
     const up_matched = v5InputQuantMatches(moe.sh_gate, moe.sh_up);
     const up_i8_va = if (up_matched) rk.scratch.sh_x_i8.va else rk.scratch.aux_x_i8_0.va;
     const up_sc_va = if (up_matched) rk.scratch.sh_x_sc.va else rk.scratch.aux_x_sc_0.va;
+    const up_sum_va = if (up_matched) rk.scratch.sh_x_sum.va else rk.scratch.aux_x_sum_0.va;
     const sh_up_out_va = rk.scratch.sh_gu.va + @as(u64, sh_inter) * 2;
+    const is_ggml = moe.sh_gate.isGgml();
 
     switch (state.*) {
         .fwht_in => {
-            try submitV5FwhtQuant(self, rk, rk.scratch.blk_in.va, moe.sh_gate, rk.scratch.sh_x_i8.va, rk.scratch.sh_x_sc.va, m, opts);
-            if (!up_matched) {
-                try submitV5FwhtQuant(self, rk, rk.scratch.blk_in.va, moe.sh_up, rk.scratch.aux_x_i8_0.va, rk.scratch.aux_x_sc_0.va, m, q_par);
+            if (is_ggml) {
+                try submitGgmlQuantA8(self, rk, rk.scratch.blk_in.va, rk.scratch.sh_x_i8.va, rk.scratch.sh_x_sc.va, rk.scratch.sh_x_sum.va, m, H, abi.HIX2_ACT_SWIGLU_NONE, H, opts);
+                if (!up_matched) {
+                    try submitGgmlQuantA8(self, rk, rk.scratch.blk_in.va, rk.scratch.aux_x_i8_0.va, rk.scratch.aux_x_sc_0.va, rk.scratch.aux_x_sum_0.va, m, H, abi.HIX2_ACT_SWIGLU_NONE, H, q_par);
+                }
+            } else {
+                try submitV5FwhtQuant(self, rk, rk.scratch.blk_in.va, moe.sh_gate, rk.scratch.sh_x_i8.va, rk.scratch.sh_x_sc.va, m, opts);
+                if (!up_matched) {
+                    try submitV5FwhtQuant(self, rk, rk.scratch.blk_in.va, moe.sh_up, rk.scratch.aux_x_i8_0.va, rk.scratch.aux_x_sc_0.va, m, q_par);
+                }
             }
             state.* = .gate_up_mm;
         },
         .gate_up_mm => {
             try submitV5DenseMatmulGroup(self, rk, m, &.{
-                .{ .x_i8_va = rk.scratch.sh_x_i8.va, .x_sc_va = rk.scratch.sh_x_sc.va, .vh = moe.sh_gate, .out_va = rk.scratch.sh_gu.va, .out_stride = 2 * sh_inter },
-                .{ .x_i8_va = up_i8_va, .x_sc_va = up_sc_va, .vh = moe.sh_up, .out_va = sh_up_out_va, .out_stride = 2 * sh_inter },
+                .{ .x_i8_va = rk.scratch.sh_x_i8.va, .x_sc_va = rk.scratch.sh_x_sc.va, .x_sum_va = rk.scratch.sh_x_sum.va, .vh = moe.sh_gate, .out_va = rk.scratch.sh_gu.va, .out_stride = 2 * sh_inter },
+                .{ .x_i8_va = up_i8_va, .x_sc_va = up_sc_va, .x_sum_va = up_sum_va, .vh = moe.sh_up, .out_va = sh_up_out_va, .out_stride = 2 * sh_inter },
             }, opts);
             state.* = if (moe.sh_gate.desc0.rot_out > 1 or moe.sh_up.desc0.rot_out > 1) .gate_up_unrot else .fwht_down;
         },
@@ -751,29 +1016,41 @@ pub fn advanceSharedExpert(
             state.* = .fwht_down;
         },
         .fwht_down => {
-            const fw_sh = abi.Hix2FwhtQuantI8Args{
-                .x_va = rk.scratch.sh_gu.va,
-                .inv_col_scale_va = moe.sh_down.desc0.inv_col_scale_va,
-                .experts_desc_va = 0,
-                .router_ids_va = 0,
-                .out_i8_va = rk.scratch.sh_x_i8.va,
-                .out_sc_va = rk.scratch.sh_x_sc.va,
-                .n_rows = m,
-                .x_src_div = 1,
-                .expert_mod = 1,
-                .k_cols = sh_inter,
-                .rot_in = moe.sh_down.desc0.rot_in,
-                .swiglu_mode = abi.HIX2_ACT_SWIGLU_PLAIN,
-                .gate_cap = 0.0,
-                .up_cap = 0.0,
-                .col_off = moe.sh_down.desc0.col_off,
-                .seed = if (moe.sh_down.isV6()) moe.sh_down.v6_desc0.col_seed else abi.HIX2_SEED_COL,
-            };
-            try submitV5FwhtQuantArgs(self, rk, fw_sh, opts);
+            if (moe.sh_down.isGgml()) {
+                try submitGgmlQuantA8(self, rk, rk.scratch.sh_gu.va, rk.scratch.sh_x_i8.va, rk.scratch.sh_x_sc.va, rk.scratch.sh_x_sum.va, m, sh_inter, abi.HIX2_ACT_SWIGLU_PLAIN, 2 * sh_inter, opts);
+            } else {
+                const fw_sh = abi.Hix2FwhtQuantI8Args{
+                    .x_va = rk.scratch.sh_gu.va,
+                    .inv_col_scale_va = moe.sh_down.desc0.inv_col_scale_va,
+                    .experts_desc_va = 0,
+                    .router_ids_va = 0,
+                    .out_i8_va = rk.scratch.sh_x_i8.va,
+                    .out_sc_va = rk.scratch.sh_x_sc.va,
+                    .n_rows = m,
+                    .x_src_div = 1,
+                    .expert_mod = 1,
+                    .k_cols = sh_inter,
+                    .rot_in = moe.sh_down.desc0.rot_in,
+                    .swiglu_mode = abi.HIX2_ACT_SWIGLU_PLAIN,
+                    .gate_cap = 0.0,
+                    .up_cap = 0.0,
+                    .col_off = moe.sh_down.desc0.col_off,
+                    .seed = if (moe.sh_down.isV6()) moe.sh_down.v6_desc0.col_seed else abi.HIX2_SEED_COL,
+                };
+                try submitV5FwhtQuantArgs(self, rk, fw_sh, opts);
+            }
             state.* = .down_mm;
         },
         .down_mm => {
-            try submitV5DenseMatmul(self, rk, rk.scratch.sh_x_i8.va, rk.scratch.sh_x_sc.va, moe.sh_down, rk.scratch.sh_out.va, m, H, false, opts);
+            try submitV5DenseMatmulGroup(self, rk, m, &.{.{
+                .x_i8_va = rk.scratch.sh_x_i8.va,
+                .x_sc_va = rk.scratch.sh_x_sc.va,
+                .x_sum_va = rk.scratch.sh_x_sum.va,
+                .vh = moe.sh_down,
+                .out_va = rk.scratch.sh_out.va,
+                .out_stride = H,
+                .out_f32 = false,
+            }}, opts);
             state.* = if (moe.sh_down.desc0.rot_out > 1) .down_unrot else .done;
         },
         .down_unrot => {
@@ -949,26 +1226,116 @@ pub fn submitRoutedMoe(
     const pair_q = lw.moe.w13.needs_pair_quant;
     const w13_x_src_div: u32 = if (pair_q) 1 else top_k;
 
+    const is_ggml_moe = lw.moe.w13.isGgml();
     if (!early_fwht_w13) {
-        const fw13 = abi.Hix2FwhtQuantI8Args{
-            .x_va = blk_in_va,
-            .inv_col_scale_va = if (pair_q) 0 else lw.moe.w13.desc0.inv_col_scale_va,
-            .experts_desc_va = if (pair_q) lw.moe.w13.descs.va else 0,
-            .router_ids_va = if (pair_q) rids_va else 0,
-            .out_i8_va = rk.scratch.x_i8.va,
-            .out_sc_va = rk.scratch.x_sc.va,
-            .n_rows = if (pair_q) pairs else m_tokens,
-            .x_src_div = if (pair_q) top_k else 1,
-            .expert_mod = if (pair_q) n_exp else 1,
-            .k_cols = H,
-            .rot_in = lw.moe.w13.desc0.rot_in,
-            .swiglu_mode = abi.HIX2_ACT_SWIGLU_NONE,
-            .gate_cap = 0.0,
-            .up_cap = 0.0,
-            .col_off = lw.moe.w13.desc0.col_off,
-            .seed = if (lw.moe.w13.isV6()) lw.moe.w13.v6_desc0.col_seed else abi.HIX2_SEED_COL,
-        };
-        try submitV5FwhtQuantArgs(self, rk, fw13, q_pipe);
+        if (is_ggml_moe) {
+            try submitGgmlQuantA8(self, rk, blk_in_va, rk.scratch.x_i8.va, rk.scratch.x_sc.va, rk.scratch.x_sum.va, m_tokens, H, abi.HIX2_ACT_SWIGLU_NONE, H, q_pipe);
+        } else {
+            const fw13 = abi.Hix2FwhtQuantI8Args{
+                .x_va = blk_in_va,
+                .inv_col_scale_va = if (pair_q) 0 else lw.moe.w13.desc0.inv_col_scale_va,
+                .experts_desc_va = if (pair_q) lw.moe.w13.descs.va else 0,
+                .router_ids_va = if (pair_q) rids_va else 0,
+                .out_i8_va = rk.scratch.x_i8.va,
+                .out_sc_va = rk.scratch.x_sc.va,
+                .n_rows = if (pair_q) pairs else m_tokens,
+                .x_src_div = if (pair_q) top_k else 1,
+                .expert_mod = if (pair_q) n_exp else 1,
+                .k_cols = H,
+                .rot_in = lw.moe.w13.desc0.rot_in,
+                .swiglu_mode = abi.HIX2_ACT_SWIGLU_NONE,
+                .gate_cap = 0.0,
+                .up_cap = 0.0,
+                .col_off = lw.moe.w13.desc0.col_off,
+                .seed = if (lw.moe.w13.isV6()) lw.moe.w13.v6_desc0.col_seed else abi.HIX2_SEED_COL,
+            };
+            try submitV5FwhtQuantArgs(self, rk, fw13, q_pipe);
+        }
+    }
+
+    if (is_ggml_moe) {
+        if (m_tokens <= 8) {
+            if (!early_fwht_w13) {
+                try maybeAdvanceShared(self, rk, sh_state, lw.moe, m_tokens);
+            }
+            const use_grouped = (m_tokens >= 2 and pairs > 0 and pairs <= 128 and
+                rk.scratch.cta.size >= pairs * @sizeOf(abi.Hix2MoeUniqueGroup));
+            const mode: GgmlMoeMatmulMode = if (use_grouped) .grouped_gemv else .routed_gemv;
+            if (use_grouped) {
+                const grp_args = abi.Hix2Qwen4MoeGroupSmallMArgs{
+                    .router_ids_va = rids_va,
+                    .groups_va = rk.scratch.cta.va,
+                    .num_uniq_va = rk.scratch.ncta.va,
+                    .pairs = pairs,
+                    .top_k = top_k,
+                    .expert_mod = n_exp,
+                    .pad = 0,
+                };
+                try self.device.submitKernelEx(rk.q, rk.k.moe_group_small_m, .{ 1, 1, 1 }, .{ 64, 1, 1 }, 0, std.mem.asBytes(&grp_args), null, q_pipe);
+            }
+            try submitGgmlMoeMatmul(self, rk, lw.moe.w13, mode, rk.scratch.x_i8.va, rk.scratch.x_sc.va, rk.scratch.x_sum.va, rids_va, rk.scratch.gu.va, pairs, top_k, 2 * inter, n_exp, 0, q_pipe);
+            try maybeAdvanceShared(self, rk, sh_state, lw.moe, m_tokens);
+            try submitGgmlQuantA8(self, rk, rk.scratch.gu.va, rk.scratch.x_i8.va, rk.scratch.x_sc.va, rk.scratch.x_sum.va, pairs, inter, abi.HIX2_ACT_SWIGLU_PLAIN, 2 * inter, q_pipe);
+            try maybeAdvanceShared(self, rk, sh_state, lw.moe, m_tokens);
+            try submitGgmlMoeMatmul(self, rk, lw.moe.w2, mode, rk.scratch.x_i8.va, rk.scratch.x_sc.va, rk.scratch.x_sum.va, rids_va, r_out_va, pairs, 1, H, n_exp, 0, q_pipe);
+            try maybeAdvanceShared(self, rk, sh_state, lw.moe, m_tokens);
+        } else {
+            const tile_bm: u32 = if (pairs <= n_exp * 12) 16 else 32;
+            const sa_opts = if (!early_fwht_w13 and sh_state != null) q_par else q_pipe;
+            const max_g_mem: u32 = if (n_exp > 0 and n_exp <= 512)
+                @intCast(@min(@as(usize, 32), rk.scratch.gu.size / (@as(usize, n_exp) * 4)))
+            else
+                0;
+            const pairs_ctas: u32 = (pairs + 255) / 256;
+            const cu_count: u32 = deviceCuCount(self.device, rk.dev_idx);
+            const g_sort: u32 = @min(pairs_ctas, @min(cu_count, max_g_mem));
+            if (n_exp <= 512 and g_sort > 1) {
+                const spa = abi.Hix2Qwen4MoeSortParArgs{
+                    .router_ids_va = rids_va,
+                    .sorted_ids_va = rk.scratch.srt.va,
+                    .cta_info_va = rk.scratch.cta.va,
+                    .num_ctas_va = rk.scratch.ncta.va,
+                    .cta_hist_va = rk.scratch.gu.va,
+                    .m_tokens = m_tokens,
+                    .top_k = top_k,
+                    .expert_mod = n_exp,
+                    .tile_bm = tile_bm,
+                    .num_ctas_sort = g_sort,
+                    .pad = 0,
+                };
+                try self.device.submitKernelEx(rk.q, rk.k.moe_sort_hist, .{ g_sort, 1, 1 }, .{ 256, 1, 1 }, 0, std.mem.asBytes(&spa), null, sa_opts);
+                try self.device.submitKernelEx(rk.q, rk.k.moe_sort_scatter, .{ g_sort, 1, 1 }, .{ 256, 1, 1 }, 0, std.mem.asBytes(&spa), null, q_pipe);
+            } else {
+                const sa = abi.Hix2MoeSortTilesArgs{
+                    .router_ids_va = rids_va,
+                    .sorted_ids_va = rk.scratch.srt.va,
+                    .cta_info_va = rk.scratch.cta.va,
+                    .num_ctas_va = rk.scratch.ncta.va,
+                    .m_tokens = m_tokens,
+                    .top_k = top_k,
+                    .expert_mod = n_exp,
+                    .tile_bm = tile_bm,
+                };
+                const sort_kern = if (n_exp <= 512) rk.k.moe_sort_tiles_1cta else rk.k.moe_sort_tiles;
+                try self.device.submitKernelEx(rk.q, sort_kern, .{ 1, 1, 1 }, .{ 256, 1, 1 }, 0, std.mem.asBytes(&sa), null, sa_opts);
+            }
+            if (!early_fwht_w13 or m_tokens < 64) {
+                try maybeAdvanceShared(self, rk, sh_state, lw.moe, m_tokens);
+            }
+            const moe_grid_x: u32 = types.moeMaxCtas(pairs, n_exp, tile_bm);
+            try submitGgmlMoeMatmul(self, rk, lw.moe.w13, .sorted_gemm, rk.scratch.x_i8.va, rk.scratch.x_sc.va, rk.scratch.x_sum.va, rids_va, rk.scratch.gu.va, pairs, top_k, 2 * inter, n_exp, moe_grid_x, q_pipe);
+            try maybeAdvanceShared(self, rk, sh_state, lw.moe, m_tokens);
+            try submitGgmlQuantA8(self, rk, rk.scratch.gu.va, rk.scratch.x_i8.va, rk.scratch.x_sc.va, rk.scratch.x_sum.va, pairs, inter, abi.HIX2_ACT_SWIGLU_PLAIN, 2 * inter, q_pipe);
+            try maybeAdvanceShared(self, rk, sh_state, lw.moe, m_tokens);
+            try submitGgmlMoeMatmul(self, rk, lw.moe.w2, .sorted_gemm, rk.scratch.x_i8.va, rk.scratch.x_sc.va, rk.scratch.x_sum.va, rids_va, r_out_va, pairs, 1, H, n_exp, moe_grid_x, q_pipe);
+            try maybeAdvanceShared(self, rk, sh_state, lw.moe, m_tokens);
+        }
+        if (sh_state) |ss| {
+            while (ss.* != .done) {
+                try advanceSharedExpert(self, rk, ss, lw.moe, m_tokens, q_pipe);
+            }
+        }
+        return;
     }
 
     const is_v6_moe = lw.moe.w13.isV6();
@@ -2847,10 +3214,18 @@ pub fn submitLayerGdn(
     const z_matched = v5InputQuantMatches(gw.qkv, gw.z);
     const z_i8_va = if (z_matched) rk.scratch.x_i8.va else rk.scratch.aux_x_i8_0.va;
     const z_sc_va = if (z_matched) rk.scratch.x_sc.va else rk.scratch.aux_x_sc_0.va;
+    const z_sum_va = if (z_matched) rk.scratch.x_sum.va else rk.scratch.aux_x_sum_0.va;
 
-    try submitV5FwhtQuant(self, rk, rk.scratch.blk_in.va, gw.qkv, rk.scratch.x_i8.va, rk.scratch.x_sc.va, m_tot, q_pipe);
-    if (!z_matched) {
-        try submitV5FwhtQuant(self, rk, rk.scratch.blk_in.va, gw.z, rk.scratch.aux_x_i8_0.va, rk.scratch.aux_x_sc_0.va, m_tot, q_par);
+    if (gw.qkv.isGgml()) {
+        try submitGgmlQuantA8(self, rk, rk.scratch.blk_in.va, rk.scratch.x_i8.va, rk.scratch.x_sc.va, rk.scratch.x_sum.va, m_tot, H, abi.HIX2_ACT_SWIGLU_NONE, H, q_pipe);
+        if (!z_matched) {
+            try submitGgmlQuantA8(self, rk, rk.scratch.blk_in.va, rk.scratch.aux_x_i8_0.va, rk.scratch.aux_x_sc_0.va, rk.scratch.aux_x_sum_0.va, m_tot, H, abi.HIX2_ACT_SWIGLU_NONE, H, q_par);
+        }
+    } else {
+        try submitV5FwhtQuant(self, rk, rk.scratch.blk_in.va, gw.qkv, rk.scratch.x_i8.va, rk.scratch.x_sc.va, m_tot, q_pipe);
+        if (!z_matched) {
+            try submitV5FwhtQuant(self, rk, rk.scratch.blk_in.va, gw.z, rk.scratch.aux_x_i8_0.va, rk.scratch.aux_x_sc_0.va, m_tot, q_par);
+        }
     }
     if (m_tot > 32 and h_v >= 32 and (H & 7) == 0) {
         const gdn_ab_segs = [_]abi.Hix2DenseGemmSeg{
@@ -2888,6 +3263,7 @@ pub fn submitLayerGdn(
     const z_sk = v5DenseUsesSplitK(self.device, rk.dev_idx, gw.z, m_tot);
     const can_fuse_qkv_conv = !qkv_sk and
         !gw.qkv.isV6() and
+        !gw.qkv.isGgml() and
         (gw.qkv.desc0.rot_out <= 1) and
         (gw.qkv.desc0.r_total == c_gdn) and
         (mc.linear_conv_kernel_dim == 4) and
@@ -2971,8 +3347,8 @@ pub fn submitLayerGdn(
         }
     } else {
         try submitV5DenseMatmulGroup(self, rk, m_tot, &.{
-            .{ .x_i8_va = rk.scratch.x_i8.va, .x_sc_va = rk.scratch.x_sc.va, .vh = gw.qkv, .out_va = qkv_proj_va, .out_stride = c_gdn },
-            .{ .x_i8_va = z_i8_va, .x_sc_va = z_sc_va, .vh = gw.z, .out_va = rk.scratch.gdn_z.va, .out_stride = vdim },
+            .{ .x_i8_va = rk.scratch.x_i8.va, .x_sc_va = rk.scratch.x_sc.va, .x_sum_va = rk.scratch.x_sum.va, .vh = gw.qkv, .out_va = qkv_proj_va, .out_stride = c_gdn },
+            .{ .x_i8_va = z_i8_va, .x_sc_va = z_sc_va, .x_sum_va = z_sum_va, .vh = gw.z, .out_va = rk.scratch.gdn_z.va, .out_stride = vdim },
         }, q_pipe);
 
         const qkv_rot = gw.qkv.desc0.rot_out > 1;
@@ -3433,24 +3809,36 @@ pub fn submitLayerQsa(
     const k_match_q = v5InputQuantMatches(qw.q, qw.k);
     const k_i8_va = if (k_match_q) rk.scratch.x_i8.va else rk.scratch.aux_x_i8_0.va;
     const k_sc_va = if (k_match_q) rk.scratch.x_sc.va else rk.scratch.aux_x_sc_0.va;
+    const k_sum_va = if (k_match_q) rk.scratch.x_sum.va else rk.scratch.aux_x_sum_0.va;
     const v_match_q = v5InputQuantMatches(qw.q, qw.v);
     const v_match_k = (!k_match_q) and v5InputQuantMatches(qw.k, qw.v);
     const v_i8_va = if (v_match_q) rk.scratch.x_i8.va else if (v_match_k) rk.scratch.aux_x_i8_0.va else rk.scratch.aux_x_i8_1.va;
     const v_sc_va = if (v_match_q) rk.scratch.x_sc.va else if (v_match_k) rk.scratch.aux_x_sc_0.va else rk.scratch.aux_x_sc_1.va;
+    const v_sum_va = if (v_match_q) rk.scratch.x_sum.va else if (v_match_k) rk.scratch.aux_x_sum_0.va else rk.scratch.aux_x_sum_1.va;
 
-    try submitV5FwhtQuant(self, rk, rk.scratch.blk_in.va, qw.q, rk.scratch.x_i8.va, rk.scratch.x_sc.va, m_tot, q_pipe);
-    if (!k_match_q) {
-        try submitV5FwhtQuant(self, rk, rk.scratch.blk_in.va, qw.k, rk.scratch.aux_x_i8_0.va, rk.scratch.aux_x_sc_0.va, m_tot, q_par);
-    }
-    if (!v_match_q and !v_match_k) {
-        try submitV5FwhtQuant(self, rk, rk.scratch.blk_in.va, qw.v, rk.scratch.aux_x_i8_1.va, rk.scratch.aux_x_sc_1.va, m_tot, q_par);
+    if (qw.q.isGgml()) {
+        try submitGgmlQuantA8(self, rk, rk.scratch.blk_in.va, rk.scratch.x_i8.va, rk.scratch.x_sc.va, rk.scratch.x_sum.va, m_tot, H, abi.HIX2_ACT_SWIGLU_NONE, H, q_pipe);
+        if (!k_match_q) {
+            try submitGgmlQuantA8(self, rk, rk.scratch.blk_in.va, rk.scratch.aux_x_i8_0.va, rk.scratch.aux_x_sc_0.va, rk.scratch.aux_x_sum_0.va, m_tot, H, abi.HIX2_ACT_SWIGLU_NONE, H, q_par);
+        }
+        if (!v_match_q and !v_match_k) {
+            try submitGgmlQuantA8(self, rk, rk.scratch.blk_in.va, rk.scratch.aux_x_i8_1.va, rk.scratch.aux_x_sc_1.va, rk.scratch.aux_x_sum_1.va, m_tot, H, abi.HIX2_ACT_SWIGLU_NONE, H, q_par);
+        }
+    } else {
+        try submitV5FwhtQuant(self, rk, rk.scratch.blk_in.va, qw.q, rk.scratch.x_i8.va, rk.scratch.x_sc.va, m_tot, q_pipe);
+        if (!k_match_q) {
+            try submitV5FwhtQuant(self, rk, rk.scratch.blk_in.va, qw.k, rk.scratch.aux_x_i8_0.va, rk.scratch.aux_x_sc_0.va, m_tot, q_par);
+        }
+        if (!v_match_q and !v_match_k) {
+            try submitV5FwhtQuant(self, rk, rk.scratch.blk_in.va, qw.v, rk.scratch.aux_x_i8_1.va, rk.scratch.aux_x_sc_1.va, m_tot, q_par);
+        }
     }
     try submitDenseEx(self, rk, rk.scratch.blk_in.va, qw.idx_qk.va, rk.scratch.qsa_idx_qk.va, m_tot, (i_h + 1) * i_d, H, q_par);
 
     try submitV5DenseMatmulGroup(self, rk, m_tot, &.{
-        .{ .x_i8_va = rk.scratch.x_i8.va, .x_sc_va = rk.scratch.x_sc.va, .vh = qw.q, .out_va = rk.scratch.qsa_q_gate.va, .out_stride = h_q * 2 * D },
-        .{ .x_i8_va = k_i8_va, .x_sc_va = k_sc_va, .vh = qw.k, .out_va = rk.scratch.qsa_k.va, .out_stride = h_kv * D },
-        .{ .x_i8_va = v_i8_va, .x_sc_va = v_sc_va, .vh = qw.v, .out_va = rk.scratch.qsa_v.va, .out_stride = h_kv * D },
+        .{ .x_i8_va = rk.scratch.x_i8.va, .x_sc_va = rk.scratch.x_sc.va, .x_sum_va = rk.scratch.x_sum.va, .vh = qw.q, .out_va = rk.scratch.qsa_q_gate.va, .out_stride = h_q * 2 * D },
+        .{ .x_i8_va = k_i8_va, .x_sc_va = k_sc_va, .x_sum_va = k_sum_va, .vh = qw.k, .out_va = rk.scratch.qsa_k.va, .out_stride = h_kv * D },
+        .{ .x_i8_va = v_i8_va, .x_sc_va = v_sc_va, .x_sum_va = v_sum_va, .vh = qw.v, .out_va = rk.scratch.qsa_v.va, .out_stride = h_kv * D },
     }, q_pipe);
 
     var qsa_ring_banks: [8]u64 = @splat(0);
@@ -4253,7 +4641,11 @@ pub fn submitLayerMoe(
             }
             try advanceSharedExpert(self, rk, &sh_states[r], lw.moe, m_tot, q_par);
             if (!lw.moe.w13.needs_pair_quant) {
-                try submitV5FwhtQuant(self, rk, rk.scratch.blk_in.va, lw.moe.w13, rk.scratch.x_i8.va, rk.scratch.x_sc.va, m_tot, q_par);
+                if (lw.moe.w13.isGgml()) {
+                    try submitGgmlQuantA8(self, rk, rk.scratch.blk_in.va, rk.scratch.x_i8.va, rk.scratch.x_sc.va, rk.scratch.x_sum.va, m_tot, H, abi.HIX2_ACT_SWIGLU_NONE, H, q_par);
+                } else {
+                    try submitV5FwhtQuant(self, rk, rk.scratch.blk_in.va, lw.moe.w13, rk.scratch.x_i8.va, rk.scratch.x_sc.va, m_tot, q_par);
+                }
                 early_fwht_w13[r] = true;
             }
             const rs = abi.Hix2Qwen4RouterSelectArgs{
@@ -4289,7 +4681,11 @@ pub fn submitLayerMoe(
             try self.device.submitKernelEx(rk.q, rk.k.router_topk8, .{ m_tot, 1, 1 }, .{ 256, 1, 1 }, 0, std.mem.asBytes(&ra), null, q_pipe);
             try advanceSharedExpert(self, rk, &sh_states[r], lw.moe, m_tot, q_par);
             if (!lw.moe.w13.needs_pair_quant) {
-                try submitV5FwhtQuant(self, rk, rk.scratch.blk_in.va, lw.moe.w13, rk.scratch.x_i8.va, rk.scratch.x_sc.va, m_tot, q_par);
+                if (lw.moe.w13.isGgml()) {
+                    try submitGgmlQuantA8(self, rk, rk.scratch.blk_in.va, rk.scratch.x_i8.va, rk.scratch.x_sc.va, rk.scratch.x_sum.va, m_tot, H, abi.HIX2_ACT_SWIGLU_NONE, H, q_par);
+                } else {
+                    try submitV5FwhtQuant(self, rk, rk.scratch.blk_in.va, lw.moe.w13, rk.scratch.x_i8.va, rk.scratch.x_sc.va, m_tot, q_par);
+                }
                 early_fwht_w13[r] = true;
             }
         }

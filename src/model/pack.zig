@@ -5,6 +5,7 @@ const hix2pack = @import("../loader/hix2pack.zig");
 const model_config = @import("../loader/model_config.zig");
 const inkling2_pack = @import("inkling2/pack.zig");
 const qwen4_pack = @import("qwen4/pack.zig");
+const qwen4_pack_gguf = @import("qwen4/pack_gguf.zig");
 const lfm3_pack = @import("lfm3/pack.zig");
 
 pub const ModelConfigs = struct {
@@ -140,14 +141,23 @@ pub fn allocPlanItems(allocator: std.mem.Allocator, specs: []const PlanSpec) ![]
     return items;
 }
 
-/// Parses `<model_dir>/config.json` and streams an aligned, SHA256-verified
-/// `.hix2pack` atomically via architecture-specific packer dispatch.
+/// Detects GGUF vs safetensors (`<model_dir>/config.json`) checkpoints and streams
+/// an aligned, SHA256-verified `.hix2pack` atomically via architecture-specific dispatch.
 pub fn packCheckpointAtomic(
     allocator: std.mem.Allocator,
     model_dir: []const u8,
     out_pack_path: []const u8,
     out: anytype,
 ) !hix2pack.Hix2PackHeader {
+    if (qwen4_pack_gguf.isGgufSourcePath(allocator, model_dir)) {
+        const gguf_arch = try qwen4_pack_gguf.detectGgufArchitecture(allocator, model_dir);
+        defer allocator.free(gguf_arch);
+        if (std.mem.eql(u8, gguf_arch, "qwen4exp")) {
+            return qwen4_pack_gguf.packQwen4GgufCheckpointAtomic(allocator, model_dir, out_pack_path, out);
+        }
+        return error.UnsupportedModelArchitecture;
+    }
+
     var cfgs = try loadModelConfigs(allocator, model_dir, false);
     defer cfgs.deinit(allocator);
 
@@ -156,4 +166,8 @@ pub fn packCheckpointAtomic(
         .qwen4_moe => qwen4_pack.packQwen4CheckpointAtomic(allocator, model_dir, out_pack_path, out),
         .lfm3_omni, .lfm3 => lfm3_pack.packLfm3CheckpointAtomic(allocator, model_dir, out_pack_path, out),
     };
+}
+
+test {
+    _ = qwen4_pack_gguf;
 }

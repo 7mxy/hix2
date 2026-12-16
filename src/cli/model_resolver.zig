@@ -4,6 +4,7 @@ const hf_hub = @import("../loader/hf_hub.zig");
 const hix2pack = @import("../loader/hix2pack.zig");
 const model_config = @import("../loader/model_config.zig");
 const model_pack = @import("../model/pack.zig");
+const qwen4_pack_gguf = @import("../model/qwen4/pack_gguf.zig");
 
 pub const ResolvedModel = struct {
     allocator: std.mem.Allocator,
@@ -170,27 +171,38 @@ fn prepareDirPack(
     default_served_name: []const u8,
     out: anytype,
 ) !ResolvedModel {
+    const is_gguf_file = std.mem.endsWith(u8, dir_path, ".gguf");
+    const effective_dir: []const u8 = if (is_gguf_file)
+        (std.fs.path.dirname(dir_path) orelse ".")
+    else
+        dir_path;
+
     const pack_path = if (opts.pack_file_override) |pf|
         try allocator.dupe(u8, pf)
     else
-        try std.fmt.allocPrint(allocator, "{s}/model.hix2pack", .{dir_path});
+        try std.fmt.allocPrint(allocator, "{s}/model.hix2pack", .{std.mem.trimEnd(u8, effective_dir, "/")});
     errdefer allocator.free(pack_path);
 
-    var cfg_info = try readConfigMetadataInDirOrPack(allocator, io, dir_path, if (canOpenPack(allocator, pack_path)) pack_path else null);
+    var cfg_info = try readConfigMetadataInDirOrPack(allocator, io, effective_dir, if (canOpenPack(allocator, pack_path)) pack_path else null);
 
     var from_cache = false;
     var packed_now = false;
     if (canOpenPack(allocator, pack_path)) {
         from_cache = true;
     } else {
-        const idx_path = try std.fmt.allocPrint(allocator, "{s}/model.safetensors.index.json", .{dir_path});
+        const idx_path = try std.fmt.allocPrint(allocator, "{s}/model.safetensors.index.json", .{effective_dir});
         defer allocator.free(idx_path);
-        const mono_path = try std.fmt.allocPrint(allocator, "{s}/model.safetensors", .{dir_path});
+        const mono_path = try std.fmt.allocPrint(allocator, "{s}/model.safetensors", .{effective_dir});
         defer allocator.free(mono_path);
-        if (!pathExists(io, idx_path) and !pathExists(io, mono_path)) {
+        const is_gguf = qwen4_pack_gguf.isGgufSourcePath(allocator, dir_path);
+        if (!pathExists(io, idx_path) and !pathExists(io, mono_path) and !is_gguf) {
             return error.MissingModelWeights;
         }
-        try out.print("[pack] packing HF checkpoint '{s}' -> '{s}' (embed DSpark 32K hot vocab)...\n", .{ dir_path, pack_path });
+        try out.print("[pack] packing {s} checkpoint '{s}' -> '{s}'...\n", .{
+            if (is_gguf) "GGUF" else "HF",
+            dir_path,
+            pack_path,
+        });
         try out.flush();
         _ = try model_pack.packCheckpointAtomic(allocator, dir_path, pack_path, out);
         packed_now = true;
@@ -200,7 +212,7 @@ fn prepareDirPack(
     var pruned_bytes: u64 = 0;
     var pruned_files: usize = 0;
     if (opts.prune_safetensors) {
-        const st = try pruneSafetensorsInDir(allocator, io, dir_path, pack_path);
+        const st = try pruneSafetensorsInDir(allocator, io, effective_dir, pack_path);
         pruned_files = st.files_removed;
         pruned_bytes = st.bytes_freed;
         if (st.files_removed > 0) {
@@ -213,12 +225,12 @@ fn prepareDirPack(
     if (opts.tokenizer_override) |to| {
         tok_path = try allocator.dupe(u8, to);
     } else {
-        const cand = try std.fmt.allocPrint(allocator, "{s}/tokenizer.json", .{dir_path});
+        const cand = try std.fmt.allocPrint(allocator, "{s}/tokenizer.json", .{std.mem.trimEnd(u8, effective_dir, "/")});
         if (pathExists(io, cand)) {
             tok_path = cand;
         } else {
             allocator.free(cand);
-            const compat = try std.fmt.allocPrint(allocator, "{s}/tokenizer-compat/tokenizer.json", .{dir_path});
+            const compat = try std.fmt.allocPrint(allocator, "{s}/tokenizer-compat/tokenizer.json", .{std.mem.trimEnd(u8, effective_dir, "/")});
             if (pathExists(io, compat)) {
                 tok_path = compat;
             } else {
@@ -230,7 +242,7 @@ fn prepareDirPack(
 
     const served = try allocator.dupe(u8, opts.served_model_name_override orelse default_served_name);
     errdefer allocator.free(served);
-    const snap_dup = try allocator.dupe(u8, dir_path);
+    const snap_dup = try allocator.dupe(u8, effective_dir);
 
     return .{
         .allocator = allocator,
@@ -310,6 +322,12 @@ pub fn resolveAndPrepareModel(
             return try prepareDirPack(allocator, io, md, opts, def_name, out);
         }
         return error.NoModelSpecified;
+    }
+
+    if (std.mem.endsWith(u8, opts.model_spec.?, ".gguf")) {
+        const def_name = try defaultServedNameForPath(allocator, opts.model_spec.?);
+        defer allocator.free(def_name);
+        return try prepareDirPack(allocator, io, opts.model_spec.?, opts, def_name, out);
     }
 
     const parsed = try hf_hub.parseModelSpec(io, opts.model_spec.?);

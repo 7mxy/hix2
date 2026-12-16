@@ -16,7 +16,8 @@ Operational rules for agents and contributors modifying, building, and qualifyin
    - Every offline `.hsaco` kernel must pass `wave=32` and `scratch=0B`.
    - Zero `flat_load_` in prefill attention, L3 combine, L3 multi-query decode, P2P kernels, and ViT cell-packing kernels (`hix2_vit_rgb_to_cells`, `hix2_vit_nv12_to_cells`).
    - Keep `hix2_decode_megakernel` at `vgpr <= 128` (`>= 2` waves/SIMD).
-4. **Honest Telemetry & Eviction Gate:**
+4. **Honest Telemetry, Proper Benchmarks & Eviction Gate:**
+   - **Follow [`BENCHMARKING.md`](./BENCHMARKING.md) for all serving & performance benchmarks:** never use toy `512`–`4K`-only prefill or short bursts as headline results; require **`64K–128K` cold prefill** (unique nonce + needle check), sustained **`512`-tok + long-context (`16K`/`64K`) `c=1` decode**, and **`c=4` + mixed prefill/decode ITL guards** under `env -u HIX2_MTP_PROF`, loopback `127.0.0.1`, and `>= 2` repeats (`ABBA` for perf PRs).
    - Every GPU verification run must pass `kfd_evicted_ms_delta=0 ms`.
    - Never claim `DMESG_CLEAN` without actually running `dmesg` (unprivileged accounts cannot read kernel ring buffers; rely on `evicted_ms` + `ebpf_monitor`).
 

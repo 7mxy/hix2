@@ -14,6 +14,7 @@ pub const PACK_FLAG_HI2_V6: u32 = 128;
 pub const PACK_FLAG_HI2_V6_1: u32 = 256;
 pub const PACK_FLAG_IQ4_NL: u32 = 512;
 pub const PACK_FLAG_IQ4_XS: u32 = 1024;
+pub const PACK_FLAG_GGML: u32 = 2048;
 pub const HEADER_SIZE: usize = 104;
 pub const TOC_FIXED_SIZE: usize = 88;
 pub const PAYLOAD_START_ALIGN: usize = 4096;

@@ -8,10 +8,15 @@ const util = @import("util");
 /// Matches `BlivionIaG/hi2` `hi2/format_v5.py` and `docs/format-spec-v5.md` bit-for-bit.
 pub const ROW_GROUP: u32 = abi.HIX2_HI2V5_R_GROUP;
 
-/// Normative signed `int8` Lloyd-Max N(0,1) codebooks (ascending logical code order).
+/// Legacy unversioned HI2 v5.0 defaults (used when `.hi2v5_cb*_i8` tensors are absent).
 pub const GAUSS_LM_I8_2 = codebooks.GAUSS_LM_I8_2;
 pub const GAUSS_LM_I8_3 = codebooks.GAUSS_LM_I8_3;
 pub const GAUSS_LM_I8_4 = codebooks.GAUSS_LM_I8_4;
+
+/// Normative `hi2/format_v5.py` signed `int8` codebooks for explicit row-table generation.
+pub const FORMAT_V5_GAUSS_LM_I8_2 = codebooks.FORMAT_V5_GAUSS_LM_I8_2;
+pub const FORMAT_V5_GAUSS_LM_I8_3 = codebooks.FORMAT_V5_GAUSS_LM_I8_3;
+pub const FORMAT_V5_GAUSS_LM_I8_4 = codebooks.FORMAT_V5_GAUSS_LM_I8_4;
 
 pub const HI2_V5_BLOB_MAGIC: [8]u8 = "HI2BLOB2".*;
 
@@ -1363,6 +1368,20 @@ test "hi2_v5 splitk dispatch" {
 }
 
 test "v5 zero-LDS v_perm_b32 unpack matches normative codebooks for 2, 3 (asym), 4, and plain8" {
+    try std.testing.expectEqualSlices(i8, &[_]i8{ -127, -48, 48, 127 }, &GAUSS_LM_I8_2);
+    try std.testing.expectEqualSlices(
+        i8,
+        &[_]i8{ -127, -79, -46, -15, 15, 46, 79, 127 },
+        &GAUSS_LM_I8_3,
+    );
+    try std.testing.expectEqualSlices(
+        i8,
+        &[_]i8{
+            -127, -99, -77, -60, -45, -32, -19, -6,
+            6,    19,  32,  45,  60,  77,  99,  127,
+        },
+        &GAUSS_LM_I8_4,
+    );
     try std.testing.expectEqual(@as(u32, abi.HIX2_V5_CB2_I8_DEFAULT), packCb2I8(GAUSS_LM_I8_2));
     const def3 = packCb3I8(GAUSS_LM_I8_3);
     try std.testing.expectEqual(@as(u32, abi.HIX2_V5_CB3_I8_POS_DEFAULT), def3.pos);

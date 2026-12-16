@@ -11,6 +11,46 @@ checkpoint and stores the native fields (`hi4_weight`, `hi4_row_scale`,
 `hi4_group_scale`, `hi4_rot_signs`) plus a pack-derived `hi4_sumq` zero-point
 term. It does **not** materialize FP16 weights for quantized linears.
 
+### Calibration and production export
+
+Production HI4 export is calibrated (GPTQ + act-order + LWC + QAD), not
+data-free RTN. Capture rotated input Hessians for every eligible linear with
+the HF calibration helper (pinned to `kir.rot1dSeed`: FWHT-128 + column signs,
+seed `0x12345678`, `col_off=0`; raw f32 `[K, K]` files named
+`<tensor_name>.hi4_hessian.f32`, with provenance in `manifest.json`):
+
+```bash
+cd hix2-wt-quantizer/tools/quantizer
+zig build -Doptimize=ReleaseFast
+python3 calibrate_hi4_hessian.py --model <src_hf_dir> \
+  --corpus <calib_qad.txt> --tokens 131072 --seq-len 512 \
+  --out-dir <calib_dir>/hessians --manifest <calib_dir>/manifest.json
+./zig-out/bin/hi2-zig quantize-model <src_hf_dir> <dst_dir> \
+  --format hi4 --qad=1 --group 32 --hessian-dir <calib_dir>/hessians \
+  --shard-bytes 1073741824
+./zig-out/bin/hi2-zig verify-hi4 <dst_dir> --source <src_hf_dir>
+../../zig-out/bin/hix2 pack <dst_dir> <out.hix2pack>
+```
+
+`--hessian-dir` requires one file for every eligible linear, rejects missing,
+extra or shape-mismatched Hessians, and never falls back to RTN. A production
+`--group 16` is supported for a +0.25 bpw quality step; `--group 32` is the
+shipping default. HI4 export without `--hessian-dir` (or a single `--hessian` map) is refused
+unless `--allow-nonproduction` is passed. `gptq=true` and `act_order_gptq=true`
+are written only when all Hessians were used; `verify-hi4` rejects production
+checkpoints with either flag false or absent.
+
+The source is the full HF snapshot directory, including `audio_tokenizer/`;
+the output gets merged `config.json` (`quantization_config.quant_method: hi4`,
+`version: hi4-v0`, `group_size: 32`, `activation_quant: per_token_asym_int4`,
+`activation_qad: true`, `qad: true`, `gptq: true`, `act_order_gptq: true`,
+`rotation: had`), sharded `model-*.safetensors` + `model.safetensors.index.json`
+when `--shard-bytes` is set, `hi4_report.json`, and all auxiliary files
+(`audio_tokenizer/model.safetensors` is copied unchanged). Only the
+runtime-wired `model.language_model.*` linear weights are quantized;
+embeddings, norms, vision/audio towers, projectors, depthformer and the audio
+codec are copied through (pack converts BF16 to FP16).
+
 - Covered: HI4 v0 int4 weight + FP16 row scale + E4M3 group scale (g16/g32),
   FWHT-128 rotation/signs, A8 row escapes and A8 column escapes.
 - LFM3 dispatch:

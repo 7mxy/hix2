@@ -7,6 +7,8 @@ const continuous_batch = @import("../model/inkling2/engine.zig");
 const spec = @import("../spec/spec.zig");
 const prof_mod = @import("../sched/prof.zig");
 const live_autotune = @import("../gpu/live_autotune.zig");
+const ppl = @import("../model/lfm3/ppl.zig");
+const cli_quality = @import("quality.zig");
 
 pub const Command = enum {
     help,
@@ -14,6 +16,7 @@ pub const Command = enum {
     pack,
     @"test",
     bench,
+    quality,
 };
 
 pub const CliConfig = struct {
@@ -43,6 +46,18 @@ pub const CliConfig = struct {
     // Pack
     pack_model_dir: ?[]const u8 = null,
     pack_out_path: ?[]const u8 = null,
+
+    // Quality gate
+    quality_base_path: ?[]const u8 = null,
+    quality_quant_path: ?[]const u8 = null,
+    quality_text_path: ?[]const u8 = null,
+    quality_max_tokens_opt: ?usize = null,
+    quality_out_path: ?[]const u8 = null,
+    quality_target_bpw: ppl.TargetBpw = .bpw_3_0,
+    quality_activation: ppl.Activation = .a16,
+    quality_gate_tier: ppl.GateTier = .production,
+    quality_bootstrap: usize = 1000,
+    quality_min_tokens: usize = 50000,
 
     // Serve & memory budget
     serve_host: []const u8 = "0.0.0.0",
@@ -125,6 +140,16 @@ pub const CliConfig = struct {
         return self.command == .serve;
     }
 
+    pub fn qualityOptions(self: *const CliConfig) ppl.Options {
+        return .{
+            .target_bpw = self.quality_target_bpw,
+            .activation = self.quality_activation,
+            .gate_tier = self.quality_gate_tier,
+            .bootstrap_samples = self.quality_bootstrap,
+            .min_tokens = self.quality_min_tokens,
+        };
+    }
+
     pub fn hasAnyTestSuite(self: *const CliConfig) bool {
         return self.run_smoke or self.run_test_layer0 or self.run_test_decode or
             self.run_contract or self.run_test_prefill or self.run_concurrency or
@@ -145,7 +170,7 @@ pub const CliConfig = struct {
     }
 
     pub fn hasGpuAction(self: *const CliConfig) bool {
-        return self.command == .serve or self.run_smoke or self.run_test_layer0 or
+        return self.command == .serve or self.command == .quality or self.run_smoke or self.run_test_layer0 or
             self.run_test_decode or self.run_contract or self.run_test_prefill or
             self.run_concurrency or self.test_spec or self.run_vision or
             self.run_test_server or self.run_test_graphs or self.run_test_p2p or
@@ -227,22 +252,25 @@ pub const AUTOTUNE_HELP_LINES: []const u8 =
 fn isKnownOption(s: []const u8) bool {
     const sp = splitFlagEq(s);
     const known = [_][]const u8{
-        "-h",                       "--help",              "--model",
-        "--revision",               "--cache-dir",         "--hf-token",
-        "--offline",                "--tokenizer",         "--gpus",
-        "--arch",                   "--backend",           "--cpu-isa",
-        "--cpu-threads",            "--hsaco-dir",         "--host",
-        "--port",                   "--served-model-name", "--max-seq-len",
-        "--max-active-seqs",        "--kv-cache",          "--moe-act",
-        "--kv-resident",            "--kv-host-tokens",
-        "--gpu-memory-utilization", "--ram-budget-mb",     "--spill-dir",
-        "--speculator",             "--mtp-model",         "--dflash2-model",     "--prune-safetensors",
-        "--iters",                  "--ref",               "--prefill-len",
-        "--prefill-chunk",          "--golden-dir",        "--vision-golden-dir",
-        "--video-golden-dir",       "--audio-golden-dir",  "--speech-golden-dir",
-        "--profile",                "--autotune",          "--tune-cache-dir",
-        "--steer-file",             "--steer-alpha",       "--steer-layers",
-        "--steer-allow-hook-mismatch",
+        "-h",                 "--help",                      "--model",
+        "--revision",         "--cache-dir",                 "--hf-token",
+        "--offline",          "--tokenizer",                 "--gpus",
+        "--arch",             "--backend",                   "--cpu-isa",
+        "--cpu-threads",      "--hsaco-dir",                 "--host",
+        "--port",             "--served-model-name",         "--max-seq-len",
+        "--max-active-seqs",  "--kv-cache",                  "--moe-act",
+        "--kv-resident",      "--kv-host-tokens",            "--gpu-memory-utilization",
+        "--ram-budget-mb",    "--spill-dir",                 "--speculator",
+        "--mtp-model",        "--dflash2-model",             "--prune-safetensors",
+        "--iters",            "--ref",                       "--prefill-len",
+        "--prefill-chunk",    "--golden-dir",                "--vision-golden-dir",
+        "--video-golden-dir", "--audio-golden-dir",          "--speech-golden-dir",
+        "--profile",          "--autotune",                  "--tune-cache-dir",
+        "--base",             "--quant",                     "--text",
+        "--max-tokens",       "--out",                       "--target-bpw",
+        "--activation",       "--gate-tier",                 "--bootstrap",
+        "--min-tokens",       "--steer-file",                "--steer-alpha",
+        "--steer-layers",     "--steer-allow-hook-mismatch",
     };
     for (known) |opt| {
         if (std.mem.eql(u8, sp.flag, opt)) return true;
@@ -308,13 +336,13 @@ pub fn applyEnv(c: *CliConfig, em: anytype) !void {
 
 fn isTestSuiteName(s: []const u8) bool {
     const suites = [_][]const u8{
-        "smoke",            "layer0",      "decode",    "contract",
-        "prefill",          "concurrency", "spec",      "vision",
-        "loader",           "hf",          "server",    "graphs",
-        "p2p",              "tp",          "ebpf",      "vpage",
-        "kv-offload",       "moe-offload", "hi2v5",     "iq4",
-        "real-inkling2",    "real-qwen4",  "qwen4",     "qwen4-e2e",
-        "qwen4-vision",     "qwen4-megakernel", "qwen4-tp", "lfm3",
+        "smoke",         "layer0",           "decode",   "contract",
+        "prefill",       "concurrency",      "spec",     "vision",
+        "loader",        "hf",               "server",   "graphs",
+        "p2p",           "tp",               "ebpf",     "vpage",
+        "kv-offload",    "moe-offload",      "hi2v5",    "iq4",
+        "real-inkling2", "real-qwen4",       "qwen4",    "qwen4-e2e",
+        "qwen4-vision",  "qwen4-megakernel", "qwen4-tp", "lfm3",
         "vektor1",
     };
     for (suites) |name| {
@@ -412,6 +440,7 @@ fn parseCommandToken(s: []const u8) ?Command {
     if (std.mem.eql(u8, s, "pack")) return .pack;
     if (std.mem.eql(u8, s, "test")) return .@"test";
     if (std.mem.eql(u8, s, "bench")) return .bench;
+    if (std.mem.eql(u8, s, "quality")) return .quality;
     return null;
 }
 
@@ -554,6 +583,78 @@ fn parseServeOption(c: *CliConfig, arg: []const u8, arg_it: anytype, out: anytyp
     return true;
 }
 
+fn parseQualityOption(c: *CliConfig, arg: []const u8, arg_it: anytype, out: anytype) !bool {
+    const sp = splitFlagEq(arg);
+    if (std.mem.eql(u8, sp.flag, "--base")) {
+        c.quality_base_path = try takeOptionValue(sp.flag, sp.eq_val, arg_it, out);
+    } else if (std.mem.eql(u8, sp.flag, "--quant")) {
+        c.quality_quant_path = try takeOptionValue(sp.flag, sp.eq_val, arg_it, out);
+    } else if (std.mem.eql(u8, sp.flag, "--text")) {
+        c.quality_text_path = try takeOptionValue(sp.flag, sp.eq_val, arg_it, out);
+    } else if (std.mem.eql(u8, sp.flag, "--max-tokens")) {
+        const raw = try takeOptionValue(sp.flag, sp.eq_val, arg_it, out);
+        const parsed = std.fmt.parseInt(usize, raw, 10) catch {
+            try out.print("Error: invalid --max-tokens '{s}' (expected integer >= 2)\n", .{raw});
+            return error.InvalidArgs;
+        };
+        if (parsed < 2) {
+            try out.print("Error: --max-tokens must be >= 2 (got {d})\n", .{parsed});
+            return error.InvalidArgs;
+        }
+        c.quality_max_tokens_opt = parsed;
+    } else if (std.mem.eql(u8, sp.flag, "--out")) {
+        const path = try takeOptionValue(sp.flag, sp.eq_val, arg_it, out);
+        if (path.len == 0) {
+            try out.print("Error: --out requires a non-empty path\n", .{});
+            return error.InvalidArgs;
+        }
+        c.quality_out_path = path;
+    } else if (std.mem.eql(u8, sp.flag, "--target-bpw")) {
+        const raw = try takeOptionValue(sp.flag, sp.eq_val, arg_it, out);
+        c.quality_target_bpw = ppl.TargetBpw.parse(raw) catch {
+            try out.print("Error: unknown --target-bpw '{s}' (expected 2.75 or 3.0)\n", .{raw});
+            return error.InvalidArgs;
+        };
+    } else if (std.mem.eql(u8, sp.flag, "--activation")) {
+        const raw = try takeOptionValue(sp.flag, sp.eq_val, arg_it, out);
+        c.quality_activation = ppl.Activation.parse(raw) catch {
+            try out.print("Error: unknown --activation '{s}' (expected a16 or a8)\n", .{raw});
+            return error.InvalidArgs;
+        };
+    } else if (std.mem.eql(u8, sp.flag, "--gate-tier")) {
+        const raw = try takeOptionValue(sp.flag, sp.eq_val, arg_it, out);
+        c.quality_gate_tier = ppl.GateTier.parse(raw) catch {
+            try out.print("Error: unknown --gate-tier '{s}' (expected production or near)\n", .{raw});
+            return error.InvalidArgs;
+        };
+    } else if (std.mem.eql(u8, sp.flag, "--bootstrap")) {
+        const raw = try takeOptionValue(sp.flag, sp.eq_val, arg_it, out);
+        const parsed = std.fmt.parseInt(usize, raw, 10) catch {
+            try out.print("Error: invalid --bootstrap '{s}' (expected integer 1..1000000)\n", .{raw});
+            return error.InvalidArgs;
+        };
+        if (parsed < 1 or parsed > 1_000_000) {
+            try out.print("Error: --bootstrap must be in 1..1000000 (got {d})\n", .{parsed});
+            return error.InvalidArgs;
+        }
+        c.quality_bootstrap = parsed;
+    } else if (std.mem.eql(u8, sp.flag, "--min-tokens")) {
+        const raw = try takeOptionValue(sp.flag, sp.eq_val, arg_it, out);
+        const parsed = std.fmt.parseInt(usize, raw, 10) catch {
+            try out.print("Error: invalid --min-tokens '{s}' (expected integer >= 1)\n", .{raw});
+            return error.InvalidArgs;
+        };
+        if (parsed < 1) {
+            try out.print("Error: --min-tokens must be >= 1 (got {d})\n", .{parsed});
+            return error.InvalidArgs;
+        }
+        c.quality_min_tokens = parsed;
+    } else {
+        return false;
+    }
+    return true;
+}
+
 pub fn applyArgs(c: *CliConfig, arg_it: anytype, out: anytype) !void {
     const first = arg_it.next() orelse {
         c.command = .help;
@@ -572,7 +673,7 @@ pub fn applyArgs(c: *CliConfig, arg_it: anytype, out: anytype) !void {
     }
 
     c.command = parseCommandToken(first) orelse {
-        try out.print("Unknown command: '{s}' (expected serve, pack, test, or bench; use --help)\n", .{first});
+        try out.print("Unknown command: '{s}' (expected serve, pack, test, bench, or quality; use --help)\n", .{first});
         return error.InvalidArgs;
     };
 
@@ -673,6 +774,16 @@ pub fn applyArgs(c: *CliConfig, arg_it: anytype, out: anytype) !void {
                     return error.InvalidArgs;
                 }
             },
+            .quality => {
+                if (try parseCommonOption(c, arg, arg_it, &cli_model_seen, out)) continue;
+                if (try parseQualityOption(c, arg, arg_it, out)) continue;
+                if (std.mem.startsWith(u8, arg, "-")) {
+                    try out.print("Unknown quality option: {s} (use hix2 quality --help)\n", .{arg});
+                    return error.InvalidArgs;
+                }
+                try out.print("Unexpected positional argument for quality: {s}\n", .{arg});
+                return error.InvalidArgs;
+            },
         }
     }
 
@@ -683,6 +794,29 @@ pub fn applyArgs(c: *CliConfig, arg_it: anytype, out: anytype) !void {
                 try out.print("Error: 'hix2 pack' requires <model-dir> (use hix2 pack --help)\n", .{});
                 return error.InvalidArgs;
             }
+        },
+        .quality => {
+            if (c.quality_base_path == null or c.quality_base_path.?.len == 0) {
+                try out.print("Error: 'hix2 quality' requires --base <base.hix2pack> (use hix2 quality --help)\n", .{});
+                return error.InvalidArgs;
+            }
+            if (c.quality_quant_path == null or c.quality_quant_path.?.len == 0) {
+                try out.print("Error: 'hix2 quality' requires --quant <quant.hix2pack> (use hix2 quality --help)\n", .{});
+                return error.InvalidArgs;
+            }
+            if (c.tokenizer_path == null or c.tokenizer_path.?.len == 0) {
+                try out.print("Error: 'hix2 quality' requires --tokenizer <tokenizer.json> (use hix2 quality --help)\n", .{});
+                return error.InvalidArgs;
+            }
+            if (c.quality_text_path == null or c.quality_text_path.?.len == 0) {
+                try out.print("Error: 'hix2 quality' requires --text <corpus.txt> (use hix2 quality --help)\n", .{});
+                return error.InvalidArgs;
+            }
+            if (c.gpus_csv == null or c.gpus_csv.?.len == 0) {
+                try out.print("Error: 'hix2 quality' requires --gpus <N> (use hix2 quality --help)\n", .{});
+                return error.InvalidArgs;
+            }
+            cli_quality.setOptions(c.qualityOptions());
         },
         .@"test" => {
             if (!c.hasAnyTestSuite()) {
@@ -709,6 +843,8 @@ pub fn printUsage(cmd: Command, out: anytype) !void {
             \\  hix2 pack <model-dir> [out.hix2pack] Repack safetensors dir into 128 B-aligned .hix2pack
             \\  hix2 test <suite...> [options]       Run validation & parity suites
             \\  hix2 bench <suite...> [options]      Run throughput & latency benchmarks
+            \\  hix2 quality --base B --quant Q --tokenizer T --text C --gpus N
+            \\                                       Run LFM3 PPL/KL/top-1 quality gate
             \\
             \\Run 'hix2 <command> --help' for command-specific options.
             \\Environment variables: HIX2_MODEL, HIX2_HOST, HIX2_PORT, HIX2_GPUS, HIX2_HSACO_DIR, HF_HUB_OFFLINE, HF_HOME, HF_TOKEN, HF_ENDPOINT.
@@ -807,6 +943,38 @@ pub fn printUsage(cmd: Command, out: anytype) !void {
             \\  --prefill-len <n>                 Context / prefill length (default: 16384)
             \\  --profile                         Print per-op decode breakdown (bench lfm3)
             \\  -h, --help                        Show this help message
+            \\
+        , .{}),
+        .quality => try out.print(
+            \\Usage: hix2 quality --base <base.hix2pack> --quant <quant.hix2pack> --tokenizer <tokenizer.json> --text <corpus.txt> --gpus <N> [options]
+            \\
+            \\Required:
+            \\  --base <base.hix2pack>            Baseline/base LFM3 .hix2pack
+            \\  --quant <quant.hix2pack>          Quantized LFM3 .hix2pack to compare
+            \\  --tokenizer <tokenizer.json>      HuggingFace tokenizer.json path
+            \\  --text <corpus.txt>               UTF-8 evaluation corpus path
+            \\  --gpus <N>                        GPU index to run on (single GPU)
+            \\
+            \\Options:
+            \\  --max-tokens <n>                  Truncate encoded corpus to at most n tokens (n >= 2)
+            \\  --target-bpw <2.75|3.0>           Gate profile bitrate (default: 3.0)
+            \\  --activation <a16|a8>             Activation precision profile; a8 sets HIX2_A8_SIM=1 (default: a16)
+            \\  --gate-tier <production|near>     Gate strictness tier (default: production)
+            \\  --bootstrap <n>                   Deterministic 64-token block bootstrap samples for 95% CIs (default: 1000)
+            \\  --min-tokens <n>                  Minimum scored corpus tokens required before scoring (default: 50000)
+            \\  --out <report.json>               Write JSON quality report to path
+            \\  --hsaco-dir <dir>                 Override .hsaco directory (env: HIX2_HSACO_DIR)
+            \\  --arch <gfx...>                   Restrict runtime GPU arch selection
+            \\  --backend <kfd|hip|cpu>           HAL backend (default: kfd)
+            \\  --cpu-isa <auto|scalar|avx2|avx512> CPU SIMD ISA (default: auto)
+            \\  --cpu-threads <n>                 CPU worker threads, 0=auto (default: 0)
+            \\  -h, --help                        Show this help message
+            \\
+            \\Gate profiles (ppl_ratio / mean_kl / top1_agree):
+            \\  3.0 a16  production 1.06/0.08/0.90 | near 1.03/0.03/0.94
+            \\  2.75 a16 production 1.10/0.12/0.85 | near 1.06/0.06/0.90
+            \\  3.0 a8   production 1.08/0.10/0.88 | near 1.05/0.05/0.92
+            \\  2.75 a8  production 1.15/0.18/0.80 | near 1.10/0.10/0.86
             \\
         , .{}),
     }
@@ -1163,6 +1331,205 @@ test "applyArgs supports --profile <mode> on serve/test and rejects invalid valu
         const argv = [_][]const u8{ "serve", "org/repo", "--profile", "bogus" };
         var it = SliceArgIter{ .items = &argv };
         try std.testing.expectError(error.InvalidArgs, applyArgs(&c, &it, &dw));
+    }
+}
+
+test "applyArgs parses quality subcommand and validates required flags" {
+    var discard_buf: [512]u8 = undefined;
+    var dw = std.Io.Writer.fixed(&discard_buf);
+
+    {
+        var c = CliConfig{};
+        const argv = [_][]const u8{
+            "quality",
+            "--base",
+            "/models/base.hix2pack",
+            "--quant",
+            "/models/quant.hix2pack",
+            "--tokenizer",
+            "/models/tokenizer.json",
+            "--text",
+            "/tmp/corpus.txt",
+            "--gpus",
+            "3",
+            "--max-tokens",
+            "128",
+            "--out",
+            "/tmp/report.json",
+        };
+        var it = SliceArgIter{ .items = &argv };
+        try applyArgs(&c, &it, &dw);
+        try std.testing.expectEqual(Command.quality, c.command);
+        try std.testing.expectEqualStrings("/models/base.hix2pack", c.quality_base_path.?);
+        try std.testing.expectEqualStrings("/models/quant.hix2pack", c.quality_quant_path.?);
+        try std.testing.expectEqualStrings("/models/tokenizer.json", c.tokenizer_path.?);
+        try std.testing.expectEqualStrings("/tmp/corpus.txt", c.quality_text_path.?);
+        try std.testing.expectEqualStrings("3", c.gpus_csv.?);
+        try std.testing.expectEqual(@as(usize, 128), c.quality_max_tokens_opt.?);
+        try std.testing.expectEqualStrings("/tmp/report.json", c.quality_out_path.?);
+        try std.testing.expect(c.hasGpuAction());
+        try std.testing.expect(!c.shouldResolveModel());
+    }
+
+    // --help must short-circuit required-flag validation.
+    {
+        var c = CliConfig{};
+        const argv = [_][]const u8{ "quality", "--help" };
+        var it = SliceArgIter{ .items = &argv };
+        try applyArgs(&c, &it, &dw);
+        try std.testing.expectEqual(Command.quality, c.command);
+        try std.testing.expect(c.show_help);
+    }
+
+    // Missing --base is reported by name.
+    {
+        var err_buf: [256]u8 = undefined;
+        var ew = std.Io.Writer.fixed(&err_buf);
+        var c = CliConfig{};
+        const argv = [_][]const u8{
+            "quality", "--quant", "/q", "--tokenizer", "/t", "--text", "/c", "--gpus", "0",
+        };
+        var it = SliceArgIter{ .items = &argv };
+        try std.testing.expectError(error.InvalidArgs, applyArgs(&c, &it, &ew));
+        try std.testing.expect(std.mem.indexOf(u8, err_buf[0..ew.end], "--base") != null);
+    }
+
+    // Missing --gpus is reported by name.
+    {
+        var err_buf: [256]u8 = undefined;
+        var ew = std.Io.Writer.fixed(&err_buf);
+        var c = CliConfig{};
+        const argv = [_][]const u8{
+            "quality", "--base", "/b", "--quant", "/q", "--tokenizer", "/t", "--text", "/c",
+        };
+        var it = SliceArgIter{ .items = &argv };
+        try std.testing.expectError(error.InvalidArgs, applyArgs(&c, &it, &ew));
+        try std.testing.expect(std.mem.indexOf(u8, err_buf[0..ew.end], "--gpus") != null);
+    }
+
+    // --max-tokens rejects values below 2.
+    {
+        var c = CliConfig{};
+        const argv = [_][]const u8{
+            "quality", "--base", "/b", "--quant", "/q", "--tokenizer", "/t", "--text", "/c", "--gpus", "0", "--max-tokens", "1",
+        };
+        var it = SliceArgIter{ .items = &argv };
+        try std.testing.expectError(error.InvalidArgs, applyArgs(&c, &it, &dw));
+    }
+}
+
+test "applyArgs parses quality gate profiles and validates flags" {
+    var discard_buf: [8192]u8 = undefined;
+    var dw = std.Io.Writer.fixed(&discard_buf);
+    defer cli_quality.resetOptions();
+
+    {
+        var c = CliConfig{};
+        const argv = [_][]const u8{
+            "quality",
+            "--base",
+            "/b",
+            "--quant",
+            "/q",
+            "--tokenizer",
+            "/t",
+            "--text",
+            "/c",
+            "--gpus",
+            "0",
+            "--target-bpw",
+            "2.75",
+            "--activation",
+            "a8",
+            "--gate-tier",
+            "near",
+            "--bootstrap",
+            "128",
+            "--min-tokens",
+            "4096",
+        };
+        var it = SliceArgIter{ .items = &argv };
+        try applyArgs(&c, &it, &dw);
+        try std.testing.expectEqual(Command.quality, c.command);
+        try std.testing.expectEqual(ppl.TargetBpw.bpw_2_75, c.quality_target_bpw);
+        try std.testing.expectEqual(ppl.Activation.a8, c.quality_activation);
+        try std.testing.expectEqual(ppl.GateTier.near, c.quality_gate_tier);
+        try std.testing.expectEqual(@as(usize, 128), c.quality_bootstrap);
+        try std.testing.expectEqual(@as(usize, 4096), c.quality_min_tokens);
+        const opts = cli_quality.getOptions();
+        try std.testing.expectEqual(ppl.TargetBpw.bpw_2_75, opts.target_bpw);
+        try std.testing.expectEqual(ppl.Activation.a8, opts.activation);
+        try std.testing.expectEqual(ppl.GateTier.near, opts.gate_tier);
+        try std.testing.expectEqual(@as(usize, 128), opts.bootstrap_samples);
+        try std.testing.expectEqual(@as(usize, 4096), opts.min_tokens);
+    }
+    {
+        var c = CliConfig{};
+        const argv = [_][]const u8{
+            "quality", "--base", "/b", "--quant", "/q", "--tokenizer", "/t", "--text", "/c", "--gpus=0",
+        };
+        var it = SliceArgIter{ .items = &argv };
+        try applyArgs(&c, &it, &dw);
+        try std.testing.expectEqual(ppl.TargetBpw.bpw_3_0, c.quality_target_bpw);
+        try std.testing.expectEqual(ppl.Activation.a16, c.quality_activation);
+        try std.testing.expectEqual(ppl.GateTier.production, c.quality_gate_tier);
+        try std.testing.expectEqual(@as(usize, 1000), c.quality_bootstrap);
+        try std.testing.expectEqual(@as(usize, 50000), c.quality_min_tokens);
+    }
+    {
+        var c = CliConfig{};
+        const argv = [_][]const u8{
+            "quality",          "--base=/b",        "--quant=/q",             "--tokenizer=/t", "--text=/c",      "--gpus=0",
+            "--target-bpw=3.0", "--activation=a16", "--gate-tier=production", "--bootstrap=7",  "--min-tokens=2",
+        };
+        var it = SliceArgIter{ .items = &argv };
+        try applyArgs(&c, &it, &dw);
+        try std.testing.expectEqual(ppl.TargetBpw.bpw_3_0, c.quality_target_bpw);
+        try std.testing.expectEqual(@as(usize, 7), c.quality_bootstrap);
+        try std.testing.expectEqual(@as(usize, 2), c.quality_min_tokens);
+    }
+
+    const base_argv = [_][]const u8{ "quality", "--base", "/b", "--quant", "/q", "--tokenizer", "/t", "--text", "/c", "--gpus", "0" };
+    const bad = [_]struct { flag: []const u8, val: []const u8 }{
+        .{ .flag = "--target-bpw", .val = "2.5" },
+        .{ .flag = "--activation", .val = "a4" },
+        .{ .flag = "--gate-tier", .val = "strict" },
+        .{ .flag = "--bootstrap", .val = "0" },
+        .{ .flag = "--bootstrap", .val = "1000001" },
+        .{ .flag = "--min-tokens", .val = "0" },
+        .{ .flag = "--bootstrap", .val = "abc" },
+        .{ .flag = "--min-tokens", .val = "abc" },
+    };
+    for (bad) |b| {
+        var c = CliConfig{};
+        var argv_buf: [24][]const u8 = undefined;
+        var len: usize = 0;
+        for (base_argv) |a| {
+            argv_buf[len] = a;
+            len += 1;
+        }
+        argv_buf[len] = b.flag;
+        len += 1;
+        argv_buf[len] = b.val;
+        len += 1;
+        var it = SliceArgIter{ .items = argv_buf[0..len] };
+        try std.testing.expectError(error.InvalidArgs, applyArgs(&c, &it, &dw));
+    }
+    {
+        var c = CliConfig{};
+        const argv = [_][]const u8{ "quality", "--base", "/b", "--quant", "/q", "--tokenizer", "/t", "--text", "/c", "--gpus", "0", "--activation", "--min-tokens", "10" };
+        var it = SliceArgIter{ .items = &argv };
+        try std.testing.expectError(error.InvalidArgs, applyArgs(&c, &it, &dw));
+    }
+}
+
+test "quality help lists gate profile flags" {
+    var buf: [8192]u8 = undefined;
+    var w = std.Io.Writer.fixed(&buf);
+    try printUsage(.quality, &w);
+    const text = buf[0..w.end];
+    for ([_][]const u8{ "--target-bpw", "--activation", "--gate-tier", "--bootstrap", "--min-tokens" }) |flag| {
+        try std.testing.expect(std.mem.indexOf(u8, text, flag) != null);
     }
 }
 

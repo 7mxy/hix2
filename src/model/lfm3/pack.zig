@@ -60,7 +60,10 @@ fn addDirItems(
                 const base = k[0 .. k.len - ".hi4_weight".len];
                 const res = (try dir.getTensor(k)) orelse return error.MissingTensor;
                 const shape = res.meta.shapeSlice();
-                if (shape.len != 2 or shape[1] % 4 != 0 or shape[1] == 0) return error.InvalidHi4Tensor;
+                const group = mc.hi4_group_size;
+                if (group != 16 and group != 32) return error.InvalidHi4Tensor;
+                const group_words = group / 8;
+                if (shape.len != 2 or shape[1] == 0 or shape[1] % group_words != 0) return error.InvalidHi4Tensor;
                 try list.append(allocator, .{
                     .dir = dir,
                     .prefix = prefix,
@@ -187,6 +190,106 @@ fn fileExists(allocator: std.mem.Allocator, path: []const u8) bool {
     return linux.errno(linux.access(z.ptr, 0)) == .SUCCESS;
 }
 
+const Hi4PackStats = struct {
+    quantized_layers: usize = 0,
+    copied_tensors: usize = 0,
+    native_fields: usize = 0,
+    sumq_entries: usize = 0,
+    weight_fields: usize = 0,
+    row_scale_fields: usize = 0,
+    group_scale_fields: usize = 0,
+    rot_signs_fields: usize = 0,
+    weights: u64 = 0,
+    qbytes: u64 = 0,
+};
+
+fn requireHi4Tensor(
+    allocator: std.mem.Allocator,
+    dir: *st_dir.SafetensorsDir,
+    base: []const u8,
+    suffix: []const u8,
+    want_dtype: st.DType,
+    want_shape: []const usize,
+) !void {
+    const name = try std.fmt.allocPrint(allocator, "{s}.{s}", .{ base, suffix });
+    const res = (try dir.getTensor(name)) orelse return error.MissingHi4Field;
+    if (res.meta.dtype != want_dtype) return error.InvalidHi4FieldDType;
+    if (!std.mem.eql(usize, res.meta.shapeSlice(), want_shape)) return error.InvalidHi4FieldShape;
+}
+
+fn validateHi4Items(
+    allocator: std.mem.Allocator,
+    items: []const Item,
+    mc: anytype,
+) !Hi4PackStats {
+    var stats = Hi4PackStats{};
+    for (items) |item| {
+        switch (item.kind) {
+            .sumq => stats.sumq_entries += 1,
+            .tensor => {
+                if (std.mem.indexOf(u8, item.key, ".hi4_") == null) {
+                    stats.copied_tensors += 1;
+                    continue;
+                }
+                stats.native_fields += 1;
+                const res = (try item.dir.getTensor(item.key)) orelse return error.MissingTensor;
+                stats.qbytes += @as(u64, @intCast(res.meta.numel())) *
+                    @as(u64, @intCast(res.meta.dtype.byteSize()));
+                const pos = std.mem.lastIndexOf(u8, item.key, ".hi4_") orelse return error.InvalidHi4Tensor;
+                const base = item.key[0..pos];
+                const suffix = item.key[pos + ".hi4_".len ..];
+                if (std.mem.eql(u8, suffix, "weight")) {
+                    stats.weight_fields += 1;
+                    if (res.meta.ndim != 2 or res.meta.dtype != .i32) return error.InvalidHi4Tensor;
+                    const shape = res.meta.shapeSlice();
+                    const group = mc.hi4_group_size;
+                    if (group != 16 and group != 32) return error.InvalidHi4Tensor;
+                    const group_words = group / 8;
+                    if (shape[0] == 0 or shape[1] == 0 or shape[1] % group_words != 0) {
+                        return error.InvalidHi4Tensor;
+                    }
+                    const cols = try std.math.mul(usize, shape[1], 8);
+                    if (cols % 128 != 0) return error.InvalidHi4Tensor;
+                    if (mc.hi4_rotation and cols % 128 != 0) return error.InvalidHi4Tensor;
+
+                    const weight_name = try std.fmt.allocPrint(allocator, "{s}.weight", .{base});
+                    if ((try item.dir.getTensor(weight_name)) != null) return error.DuplicateHi4WeightTensor;
+
+                    const row_shape = try allocator.alloc(usize, 1);
+                    row_shape[0] = shape[0];
+                    try requireHi4Tensor(allocator, item.dir, base, "hi4_row_scale", .f16, row_shape);
+
+                    const group_shape = try allocator.alloc(usize, 2);
+                    group_shape[0] = shape[0];
+                    group_shape[1] = cols / group;
+                    try requireHi4Tensor(allocator, item.dir, base, "hi4_group_scale", .f8_e4m3, group_shape);
+
+                    if (mc.hi4_rotation) {
+                        const signs_shape = try allocator.alloc(usize, 2);
+                        signs_shape[0] = cols / 128;
+                        signs_shape[1] = 128;
+                        try requireHi4Tensor(allocator, item.dir, base, "hi4_rot_signs", .i8, signs_shape);
+                    }
+
+                    stats.quantized_layers += 1;
+                    stats.weights = try std.math.add(
+                        u64,
+                        stats.weights,
+                        try std.math.mul(u64, @intCast(shape[0]), @intCast(cols)),
+                    );
+                } else if (std.mem.eql(u8, suffix, "row_scale")) {
+                    stats.row_scale_fields += 1;
+                } else if (std.mem.eql(u8, suffix, "group_scale")) {
+                    stats.group_scale_fields += 1;
+                } else if (std.mem.eql(u8, suffix, "rot_signs")) {
+                    stats.rot_signs_fields += 1;
+                }
+            },
+        }
+    }
+    return stats;
+}
+
 pub fn packLfm3CheckpointAtomic(
     allocator: std.mem.Allocator,
     model_dir: []const u8,
@@ -201,7 +304,7 @@ pub fn packLfm3CheckpointAtomic(
     const cfg_bytes = cfgs.cfg_json.?;
     const gen_bytes = cfgs.gen_json;
     const mc = cfgs.mc;
-    if (mc.arch != .lfm3_omni) return error.UnsupportedModelArchitecture;
+    if (mc.arch != .lfm3_omni and mc.arch != .lfm3) return error.UnsupportedModelArchitecture;
     try mc.validateKernelSupport();
 
     var main_dir = try st_dir.SafetensorsDir.open(arena, model_dir);
@@ -216,6 +319,15 @@ pub fn packLfm3CheckpointAtomic(
     var items = std.ArrayList(Item).empty;
     try addDirItems(arena, &items, &main_dir, "", mc);
     if (codec_dir) |*cd| try addDirItems(arena, &items, cd, CODEC_PREFIX, mc);
+
+    const hi4_stats = try validateHi4Items(arena, items.items, mc);
+    const has_hi4_tensors = hi4_stats.native_fields != 0;
+    if (mc.quant_format == .hi4_v0) {
+        if (!has_hi4_tensors) return error.NoHi4Tensors;
+        if (hi4_stats.quantized_layers == 0 or hi4_stats.weights == 0) return error.NoHi4QuantizedLayers;
+    } else if (has_hi4_tensors) {
+        return error.MissingHi4QuantMethod;
+    }
 
     // Plan + source id (config, then every tensor name/dtype/shape).
     var id_hasher = std.crypto.hash.sha2.Sha256.init(.{});
@@ -272,6 +384,27 @@ pub fn packLfm3CheckpointAtomic(
     defer sw.deinit();
 
     try out.print("[pack-lfm3] {d} weights -> {s}\n", .{ items.items.len, out_pack_path });
+    if (has_hi4_tensors) {
+        const bpw = 8.0 * @as(f64, @floatFromInt(hi4_stats.qbytes)) /
+            @as(f64, @floatFromInt(hi4_stats.weights));
+        try out.print(
+            "[pack-lfm3] hi4: quant_method=hi4 group={d} rotation={s} quantized_layers={d} copied_tensors={d} native_fields={d} weight={d} row_scale={d} group_scale={d} rot_signs={d} sumq={d} weights={d} bpw={d:.4}\n",
+            .{
+                mc.hi4_group_size,
+                if (mc.hi4_rotation) "had" else "none",
+                hi4_stats.quantized_layers,
+                hi4_stats.copied_tensors,
+                hi4_stats.native_fields,
+                hi4_stats.weight_fields,
+                hi4_stats.row_scale_fields,
+                hi4_stats.group_scale_fields,
+                hi4_stats.rot_signs_fields,
+                hi4_stats.sumq_entries,
+                hi4_stats.weights,
+                bpw,
+            },
+        );
+    }
     try out.flush();
 
     for (items.items) |item| {

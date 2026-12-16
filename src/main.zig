@@ -35,6 +35,7 @@ const radix_tree = @import("mem/radix_tree.zig");
 const backend_mod = @import("model/backend.zig");
 const layer0 = @import("model/inkling2/layer0.zig");
 const hi2_v5_test = @import("model/hi2_v5_test.zig");
+const iq4_test = @import("model/iq4_test.zig");
 const qwen4_test = @import("model/qwen4/test_ops.zig");
 const qwen4_runner = @import("model/qwen4/runner.zig");
 const qwen4_e2e_test = @import("model/qwen4/e2e_test.zig");
@@ -164,6 +165,10 @@ fn makeCommonServeOpts(
         .run_serve = cli.isServe(),
         .autotune_mode = cli.autotune_mode,
         .tune_cache_dir = cli.tune_cache_dir,
+        .steer_file = cli.steer_file,
+        .steer_alpha = cli.steer_alpha,
+        .steer_layers = cli.steer_layers,
+        .steer_allow_hook_mismatch = cli.steer_allow_hook_mismatch,
     };
 }
 
@@ -747,6 +752,9 @@ pub fn main(init: std.process.Init) !void {
     }
     if (cli.run_test_hi2v5) {
         try hi2_v5_test.runTestHi2V5(allocator, io, device, q, &sig, hsaco_dir, mem_kind, out);
+    }
+    if (cli.run_test_iq4) {
+        try iq4_test.runTestIq4(allocator, io, device, q, &sig, hsaco_dir, mem_kind, cli.iters, out);
     }
     if (cli.run_test_vpage) {
         try vpage_test.runTestVPage(allocator, io, device, q, &sig, hsaco_dir, mem_kind, out);

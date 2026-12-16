@@ -51,7 +51,7 @@ __device__ __forceinline__ uint64_t hix2_qwen4_profile_va(G_CPTR(Hix2Qwen4Verify
 }
 
 __device__ __forceinline__ void hix2_qwen4_prof_mark_va(uint64_t prof_va, uint32_t bucket) {
-    if (__builtin_expect(prof_va != 0ull, 0)) {
+    if (prof_va != 0ull) {
         const uint64_t now = gpu_wall_clock64();
         G_PTR(uint64_t) p = reinterpret_cast<G_PTR(uint64_t)>(prof_va);
         if (bucket < 31u) {
@@ -68,8 +68,12 @@ __device__ __forceinline__ void hix2_qwen4_prof_mark(
     uint32_t cta,
     uint32_t tid) {
     if constexpr (EnableProfile) {
-        if (hix2_uniform_u32<true>(hix2_phase_u32(cta)) == 0u && hix2_phase_u32(tid) == 0u) {
-            hix2_qwen4_prof_mark_va(hix2_qwen4_profile_va(st), bucket);
+        if (hix2_phase_u32(cta) == 0u && hix2_phase_u32(tid) == 0u) {
+            uint64_t st_v = reinterpret_cast<uint64_t>(st);
+            asm volatile("" : "+v"(st_v));
+            const uint64_t prof_va = hix2_qwen4_profile_va(
+                reinterpret_cast<G_CPTR(StateT)>(st_v));
+            hix2_qwen4_prof_mark_va(prof_va, bucket);
         }
     } else {
         (void)st; (void)bucket; (void)cta; (void)tid;
@@ -83,9 +87,11 @@ __device__ __forceinline__ void hix2_qwen4_prof_mark(
     uint32_t cta,
     uint32_t tid) {
     if constexpr (EnableProfile) {
-        if (hix2_uniform_u32<true>(hix2_phase_u32(cta)) == 0u && hix2_phase_u32(tid) == 0u) {
+        if (hix2_phase_u32(cta) == 0u && hix2_phase_u32(tid) == 0u) {
+            uint64_t st_v = state_va;
+            asm volatile("" : "+v"(st_v));
             const uint64_t prof_va = hix2_qwen4_profile_va(
-                reinterpret_cast<G_CPTR(StateT)>(hix2_uniform_u64<true>(state_va)));
+                reinterpret_cast<G_CPTR(StateT)>(st_v));
             hix2_qwen4_prof_mark_va(prof_va, bucket);
         }
     } else {

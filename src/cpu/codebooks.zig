@@ -65,3 +65,9 @@ test "HI2 v5.0 GAUSS_LM_I8 legacy and format_v5.py vectors" {
         &FORMAT_V5_GAUSS_LM_I8_4,
     );
 }
+
+/// Canonical GGML IQ4_NL / IQ4_XS 4-bit non-linear int8 codebook (`kvalues_iq4nl`).
+pub const KVALUES_IQ4NL = [16]i8{
+    -127, -104, -83, -65, -49, -35, -22, -10,
+    1,    13,   25,  38,  53,  69,  89,  113,
+};

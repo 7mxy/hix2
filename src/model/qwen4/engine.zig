@@ -131,6 +131,7 @@ pub const Qwen4Engine = struct {
     dflash2_num_aux: u32 = 0,
     dflash2_target_layers: [16]u32 = @splat(0),
     dflash2_aux_vas: [abi.HIX2_TP_MAX_WORLD]u64 = @splat(0),
+    steer: ?types.Qwen4SteerRuntime = null,
     prof: ?*prof_mod.ProfSession = null,
     prof_mem_sync_countdown: u32 = 0,
     hc_hybrid_enabled: bool = true,
@@ -167,6 +168,7 @@ pub const Qwen4Engine = struct {
             self.w.mc.num_experts_per_tok <= top_k_cap and
             self.w.expert_pager == null and
             self.qsa_ws == null and
+            self.steer == null and
             self.cfg.qsa_ws_indexer_budget_override == 0;
     }
 
@@ -398,6 +400,10 @@ pub const Qwen4Engine = struct {
                 eff_cfg.enable_graphs = false;
             }
         }
+        if (eff_cfg.steer_file != null and eff_cfg.enable_megakernel) {
+            eff_cfg.enable_megakernel = false;
+            std.debug.print("[hix2-steer] GLP steering enabled; auto-disabling decode/verify megakernels to use per-layer AQL graph/forward steering\n", .{});
+        }
         const simd_cnt = device.simdCount(0);
         const cu_count: u32 = if (simd_cnt > 0) @max(@as(u32, 1), simd_cnt / 2) else 72;
         const fast_path_max_m: u32 = if (tp_world >= 4) 256 else if (tp_world >= 2) 192 else 128;
@@ -438,7 +444,8 @@ pub const Qwen4Engine = struct {
         }
         errdefer if (shared_mmap) |mp| hix2pack.Hix2PackStream.munmapReadOnly(mp);
 
-        const kernels = try types.loadQwen4KernelsForDev(allocator, io, device, hsaco_dir, 0);
+        const load_steer = (eff_cfg.steer_file != null);
+        const kernels = try types.loadQwen4KernelsForDevEx(allocator, io, device, hsaco_dir, 0, load_steer);
         const drain_sig = try device.allocSignal(0);
         errdefer device.freeSignal(0, drain_sig);
 
@@ -469,7 +476,7 @@ pub const Qwen4Engine = struct {
                 errdefer device.freeSignal(dev_idx, rsig);
                 const rdrain = try device.allocSignal(dev_idx);
                 errdefer device.freeSignal(dev_idx, rdrain);
-                const rk = try types.loadQwen4KernelsForDev(allocator, io, device, hsaco_dir, dev_idx);
+                const rk = try types.loadQwen4KernelsForDevEx(allocator, io, device, hsaco_dir, dev_idx, load_steer);
                 peer_dev_init[r] = .{ .q = rq, .sig = rsig, .drain_sig = rdrain, .k = rk, .inited = true };
             }
         }
@@ -925,6 +932,34 @@ pub const Qwen4Engine = struct {
         }
         errdefer if (eng.dflash2) |*df| df.deinit(eng.device);
         errdefer if (eng.mtp) |*mt| mt.deinit(eng.device);
+        if (eff_cfg.steer_file != null) {
+            eng.steer = try types.Qwen4SteerRuntime.init(allocator, io, device, &eng.w.mc, eff_cfg, tp_world, eng.weightsMemKind());
+            const st = &(eng.steer.?);
+            var active_layers: usize = 0;
+            for (st.plan.layer_active) |act| {
+                if (act) active_layers += 1;
+            }
+            for (st.plan.warnings) |warn| {
+                std.debug.print("[hix2-steer] warning: {s}\n", .{warn});
+            }
+            std.debug.print(
+                "[hix2-steer] loaded GLP v{d} mode={s} hook={s} rank={d} orthonormal={} active_layers={d}/{d} default_alpha={d:.4} (weightle.ss by @msuiche)\n",
+                .{
+                    st.plan.spec_version,
+                    @tagName(st.plan.mode),
+                    st.plan.hook_point.asStr(),
+                    st.plan.rank,
+                    st.plan.orthonormal,
+                    active_layers,
+                    st.plan.num_layers,
+                    st.default_alpha,
+                },
+            );
+        }
+        errdefer if (eng.steer) |*st| {
+            st.deinit(eng.device, true);
+            eng.steer = null;
+        };
         if (eng.supportsMegakernelModel()) {
             errdefer eng.deinitMegaWorkers(true);
             try eng.initMegaWorker();
@@ -1632,6 +1667,10 @@ pub const Qwen4Engine = struct {
         } else {
             std.debug.print("[ERROR] Qwen4Engine.deinit: GPU queue failed to drain; retaining VRAM arenas to avoid UAF\n", .{});
         }
+        if (self.steer) |*st| {
+            st.deinit(self.device, gpu_idle);
+            self.steer = null;
+        }
         if (self.prof) |p| {
             if (self.kv_offload) |*kvo| p.mem.disk_spill_bytes = kvo.stats.bytes_disk_write;
             p.printSummaryDebug();
@@ -2278,8 +2317,28 @@ pub const Qwen4Engine = struct {
         return false;
     }
 
+    fn canonicalSteerAlphaBits(v: f32) u32 {
+        return if (v == 0.0) 0 else @bitCast(v);
+    }
+
+    fn effectiveSteerAlphaBits(self: *const Qwen4Engine, req_alpha: ?f32) u32 {
+        const st = if (self.steer) |*s| s else return 0;
+        return canonicalSteerAlphaBits(req_alpha orelse st.default_alpha);
+    }
+
+    fn steerAlphaMatchesSnap(self: *const Qwen4Engine, snap_slot_opt: ?u32, req_alpha: ?f32) bool {
+        const ss = snap_slot_opt orelse return false;
+        if (ss >= self.snaps.len or !self.snaps[ss].used) return false;
+        if (self.steer == null) return true;
+        return self.snaps[ss].steer_alpha_bits == self.effectiveSteerAlphaBits(req_alpha);
+    }
+
     pub fn captureRadixPrefix(self: *Qwen4Engine, sl: *types.Qwen4SeqSlot) !void {
         if (sl.vis_emb.len > 0 or sl.mrope_pos.len > 0 or sl.rope_delta != 0) return;
+        if (self.steer) |*st| {
+            const sl_bits = canonicalSteerAlphaBits(sl.sampling.steer_alpha orelse st.default_alpha);
+            if (sl_bits != canonicalSteerAlphaBits(st.default_alpha)) return;
+        }
         if (sl.processed_pos <= sl.cached_prefix_len) return;
         if (sl.processed_pos % RadixMod.BLOCK_SIZE != 0) return;
         if (sl.history.items.len < sl.processed_pos) return;
@@ -2324,6 +2383,7 @@ pub const Qwen4Engine = struct {
         self.snaps[ss].used = true;
         self.snaps[ss].in_vram = use_vram;
         self.snaps[ss].comp_bytes = comp_bytes;
+        self.snaps[ss].steer_alpha_bits = self.effectiveSteerAlphaBits(sl.sampling.steer_alpha);
         self.snap_lru_clock += 1;
         self.snaps[ss].last_used_seq = self.snap_lru_clock;
         errdefer self.freeSnapSlot(ss);
@@ -2407,7 +2467,7 @@ pub const Qwen4Engine = struct {
                     if (self.waiting.items[0].vis_emb.len == 0 and self.waiting.items[0].mrope_pos.len == 0 and peek_tok.len > 1) {
                         if (self.radix) |*rt| {
                             const probe = rt.matchPrefix(peek_tok[0 .. peek_tok.len - 1]);
-                            if (probe.snapshot_slot != null) {
+                            if (self.steerAlphaMatchesSnap(probe.snapshot_slot, self.waiting.items[0].sampling.steer_alpha)) {
                                 reusable_blks = probe.vram_snapshot_blocks;
                             }
                         }
@@ -2494,7 +2554,7 @@ pub const Qwen4Engine = struct {
                         if (wr.prompt_tokens.len > 1) {
                             const probe_len = wr.prompt_tokens.len - 1;
                             const probe = rt.matchPrefix(wr.prompt_tokens[0..probe_len]);
-                            if (probe.snapshot_slot != null and probe.snapshot_tokens > 0 and probe.snapshot_tokens <= probe_len) {
+                            if (self.steerAlphaMatchesSnap(probe.snapshot_slot, wr.sampling.steer_alpha) and probe.snapshot_tokens > 0 and probe.snapshot_tokens <= probe_len) {
                                 const max_blks = probe.snapshot_tokens / RadixMod.BLOCK_SIZE;
                                 const promo_blks = max_blks -| probe.vram_snapshot_blocks;
                                 const m_res = if (self.kv_offload) |*kvo| blk: {

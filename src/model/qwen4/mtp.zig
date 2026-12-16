@@ -88,6 +88,10 @@ pub const MtpSlotState = struct {
     pos_offset: usize = 0,
     next_draft_valid: bool = false,
     first_draft_tok: u32 = 0,
+    prefetched_draft_count: u32 = 0,
+    prefetched_draft_pos: usize = 0,
+    prefetched_draft_req_id: u64 = 0,
+    prefetched_draft_toks: [MAX_MTP_DRAFT]u32 = @splat(0),
     cooldown_pending: u32 = 0,
     last_req_id: u64 = 0,
     token_alpha_ema: f64 = 0.72,
@@ -117,6 +121,10 @@ pub const MtpSlotState = struct {
         self.pos_offset = 0;
         self.next_draft_valid = false;
         self.first_draft_tok = 0;
+        self.prefetched_draft_count = 0;
+        self.prefetched_draft_pos = 0;
+        self.prefetched_draft_req_id = 0;
+        self.prefetched_draft_toks = @splat(0);
         self.cooldown_pending = 0;
         self.token_alpha_ema = self.initial_alpha;
         self.alpha_cooldown_steps = 0;
@@ -2824,7 +2832,7 @@ pub const MtpRuntime = struct {
                 if (v >= 1) env_ctas = v;
             } else |_| {}
         }
-        const cta_cap: u32 = @min(@as(u32, 144), abi.HIX2_QWEN4_MEGA_MAX_CTAS);
+        const cta_cap: u32 = @min(@as(u32, 256), abi.HIX2_QWEN4_MEGA_MAX_CTAS);
         var min_ctas: u32 = abi.HIX2_QWEN4_MEGA_MAX_CTAS;
         for (0..w) |r| {
             const rk = engine.rankAt(r);
@@ -2836,7 +2844,7 @@ pub const MtpRuntime = struct {
             const raw_res: u32 = megakernel.maxResidentCtasWithSgpr(gpu, 256, 0, kern);
             if (raw_res == 0) return false;
             const max_res: u32 = @min(raw_res, abi.HIX2_QWEN4_MEGA_MAX_CTAS);
-            var cap: u32 = @min(cu_cnt * 2, @min(max_res, cta_cap));
+            var cap: u32 = @min(cu_cnt * 4, @min(max_res, cta_cap));
             if (env_ctas) |v| cap = @min(v, max_res);
             if (cap == 0) return false;
             _ = megakernel.checkMegaResidency(gpu, cap, 256, 0, kern) catch return false;
@@ -2867,6 +2875,7 @@ pub const MtpRuntime = struct {
             rr.mtp_mega_ctas = min_ctas;
             const p2p_va: u64 = if (w > 1) engine.tp_group.?.state_vas[r] else 0;
             const out_host_va: u64 = if (r == 0 and rr.out_tok_host.host_ptr != null) rr.out_tok_host.va else 0;
+            const tok_host_va: u64 = if (rr.tok_ids_host.host_ptr != null) rr.tok_ids_host.va else 0;
             const st = abi.Hix2Qwen4MtpMegaState{
                 .barrier_ctr_va = rr.mtp_mega_sync_buf.?.va,
                 .barrier_gen_va = rr.mtp_mega_sync_buf.?.va + 1024,
@@ -2950,6 +2959,7 @@ pub const MtpRuntime = struct {
                 .q4_part_val_va = rr.q4_part_val.va,
                 .q4_part_idx_va = rr.q4_part_idx.va,
                 .out_tok_host_va = out_host_va,
+                .tok_ids_host_va = tok_host_va,
                 .hidden_size = mc.hidden_size,
                 .hc_count = mc.hc_count,
                 .hc_lowrank = mc.hc_lowrank,
@@ -2999,6 +3009,130 @@ pub const MtpRuntime = struct {
     /// (the verify output layout) and returning the next draft token in `out_tok`.
     /// Falls back (`false`) when the mega path is unavailable or inputs are not
     /// contiguous in `rk.scratch.s`.
+    fn invalidatePrefetchedDraft(self: *MtpRuntime, engine: anytype, sl_idx: usize) !void {
+        if (sl_idx >= self.slots.len) return;
+        const ms = &self.slots[sl_idx];
+        const cnt = ms.prefetched_draft_count;
+        ms.prefetched_draft_count = 0;
+        ms.prefetched_draft_pos = 0;
+        ms.prefetched_draft_req_id = 0;
+        ms.prefetched_draft_toks = @splat(0);
+        if (cnt > 1) {
+            const w: usize = @intCast(engine.tp_world);
+            for (0..w) |r| {
+                const rk = engine.rankAt(r);
+                const rr = &self.ranks[r];
+                const rsz = rr.idx_k_ring[sl_idx].size;
+                try rr.submitD2DCopy(
+                    engine.device,
+                    rk.q,
+                    rk.k.batch_copy_u32,
+                    6,
+                    rr.idx_ring_save[sl_idx].va,
+                    rr.idx_k_ring[sl_idx].va,
+                    rsz,
+                    q_pipe,
+                );
+                try engine.device.submitBarrier(rk.q, &.{}, rk.sig);
+            }
+            for (0..w) |r| {
+                const rk = engine.rankAt(r);
+                try engine.device.waitSignal(rk.q, rk.sig, 10_000_000_000);
+            }
+            const local_synced = ms.synced_pos -| ms.pos_offset;
+            for (self.ranks) |*rr| rr.kv_pager.truncateSequence(sl_idx, local_synced);
+        }
+    }
+
+    /// Fuses post-verify token advance (`tokens.len` rows in `rk.scratch.s`) and
+    /// `next_k - 1` chained greedy draft steps into a single `pad = 2` persistent launch.
+    fn mtpAdvanceAndDraftMega(
+        self: *MtpRuntime,
+        engine: anytype,
+        sl_idx: usize,
+        tokens: []const u32,
+        target_s_vas: []const u64,
+        pos_start: u32,
+        next_k: usize,
+        out_toks: []u32,
+    ) !bool {
+        if (tokens.len == 0 or tokens.len > MAX_VERIFY_ROWS) return false;
+        if (next_k <= 1 or next_k > MAX_MTP_DRAFT or out_toks.len < next_k) return false;
+        const w: usize = @intCast(engine.tp_world);
+        if (target_s_vas.len < w) return false;
+        const mc = &engine.w.mc;
+        const H: u32 = mc.hidden_size;
+        const HC: u32 = mc.hc_count;
+        const HCH: u64 = @as(u64, HC) * @as(u64, H);
+        const total_steps = tokens.len + (next_k - 1);
+        for (0..w) |r| {
+            const rk = engine.rankAt(r);
+            const rr = &self.ranks[r];
+            if (target_s_vas[r] != rk.scratch.s.va) return false;
+            if (rr.tok_ids_host.host_ptr == null) return false;
+            if (r == 0 and (rr.out_tok_host.host_ptr == null or total_steps * 4 > rr.out_tok_host.size)) return false;
+        }
+        if (!(try self.supportsMtpDraftMega(engine))) return false;
+
+        try self.drainAsyncPrefill(engine);
+        engine.stopMegaWorker();
+        engine.stopVerifyMegaWorker();
+
+        for (0..w) |r| {
+            const rr = &self.ranks[r];
+            const dst: [*]u32 = @ptrCast(@alignCast(rr.tok_ids_host.host_ptr.?));
+            @memcpy(dst[0..tokens.len], tokens);
+            try rr.kv_pager.ensureRangeAllLayers(sl_idx, pos_start, total_steps);
+            try rr.kv_pager.syncTablesToDevice(engine.device, &rr.arena);
+        }
+        asm volatile ("sfence" ::: .{ .memory = true });
+
+        const i_comp: u32 = mc.indexer_compress_ratio;
+        const eff_budget: u32 = engine.effectiveIndexerBudget();
+        const max_sel: u32 = @max(@as(u32, 1), eff_budget / i_comp);
+        const n_draft: u32 = @intCast(next_k - 1);
+        const packed_steps: u32 = @as(u32, @intCast(tokens.len)) | (n_draft << 16);
+        for (0..w) |r| {
+            const rk = engine.rankAt(r);
+            const rr = &self.ranks[r];
+            const max_blks_per_seq: u64 = rr.kv_pager.maxLogicalBlocksForLayer(0);
+            const qsa_bt_va: u64 = rr.kv_pager.block_table_slices[0].va + @as(u64, sl_idx) * max_blks_per_seq * 4;
+            const step_args = abi.Hix2Qwen4MtpMegaStepArgs{
+                .state_va = rr.mtp_mega_state_buf.?.va,
+                .last_s_slot_va = rr.last_s_mtp.va + @as(u64, sl_idx) * HCH * 2,
+                .kv_bt_va = qsa_bt_va,
+                .idx_k_ring_va = rr.idx_k_ring[sl_idx].va,
+                .idx_ring_save_va = rr.idx_ring_save[sl_idx].va,
+                .idx_k_comp_va = rr.idx_k_comp[sl_idx].va,
+                .d0 = tokens[0],
+                .pos_start = pos_start,
+                .n_steps = packed_steps,
+                .eff_budget = eff_budget,
+                .max_sel_blocks = max_sel,
+                .pad = 2,
+            };
+            const kern = if (w > 1) rk.k.mtp_draft_mega_tp else rk.k.mtp_draft_mega;
+            try engine.device.submitKernelEx(
+                rk.q,
+                kern,
+                .{ rr.mtp_mega_ctas, 1, 1 },
+                .{ 256, 1, 1 },
+                0,
+                std.mem.asBytes(&step_args),
+                rk.sig,
+                q_sys,
+            );
+        }
+        for (0..w) |r| {
+            const rk = engine.rankAt(r);
+            try engine.device.waitSignal(rk.q, rk.sig, 10_000_000_000);
+        }
+        asm volatile ("lfence" ::: .{ .memory = true });
+        const out_ptr: [*]const u32 = @ptrCast(@alignCast(self.ranks[0].out_tok_host.host_ptr.?));
+        @memcpy(out_toks[0..next_k], out_ptr[tokens.len - 1 .. tokens.len - 1 + next_k]);
+        return true;
+    }
+
     fn mtpAdvanceTokensMega(
         self: *MtpRuntime,
         engine: anytype,
@@ -3509,6 +3643,17 @@ pub const MtpRuntime = struct {
         const is_stoch = (sl.sampling.temperature > 0.0);
         if (is_stoch) try self.ensureStochasticHostBuffers(vocab_size, MAX_MTP_DRAFT, MAX_VERIFY_ROWS);
 
+        const can_use_prefetch = (k_draft > 1) and !k0_verify and !can_k0_verify_tail and !is_stoch and
+            engine.cfg.enable_graphs and (self.ranks[0].qsa_kvstream == null) and
+            (k_draft - 1 <= MAX_MTP_DRAFT) and
+            (ms.prefetched_draft_count == k_draft) and
+            (ms.prefetched_draft_pos == sl.processed_pos) and
+            (ms.prefetched_draft_req_id == sl.req_id) and
+            (ms.cooldown_pending == 0);
+        if (ms.prefetched_draft_count > 0 and !can_use_prefetch) {
+            try self.invalidatePrefetchedDraft(engine, sl.slot_idx);
+        }
+
         if (k_draft == 0 and !k0_verify and !can_k0_verify_tail) {
             const pos_before = sl.processed_pos;
             if (engine.kv_pager) |_| {
@@ -3681,62 +3826,74 @@ pub const MtpRuntime = struct {
         const use_chain_graph = (k_draft > 1) and engine.cfg.enable_graphs and !is_stoch and
             (self.ranks[0].qsa_kvstream == null) and (k_draft - 1 <= MAX_MTP_DRAFT);
 
-        // 1. Save MTP indexer tail ring (`1 KiB`) before chained speculative drafting (> 1 token)
-        //    so truncation back to `pos_before` restores exact indexer state on every mod-4 boundary.
-        if (k_draft > 1 and !use_chain_graph) {
-            for (0..w) |r| {
-                const rk = engine.rankAt(r);
-                const rr = &self.ranks[r];
-                const rsz = rr.idx_k_ring[sl.slot_idx].size;
-                try rr.submitD2DCopy(
-                    engine.device,
-                    rk.q,
-                    rk.k.batch_copy_u32,
-                    3,
-                    rr.idx_k_ring[sl.slot_idx].va,
-                    rr.idx_ring_save[sl.slot_idx].va,
-                    rsz,
-                    q_pipe,
-                );
-            }
-        }
-
         // 2. Collect `k_draft` speculative tokens (`d_0` already ready; chain `d_1 .. d_{k-1}`).
         var draft_toks: [MAX_MTP_DRAFT]u32 = @splat(0);
         if (k_draft > 0) draft_toks[0] = ms.first_draft_tok;
-        if (k_draft > 1) {
-            var prep_dummy_toks: [MAX_MTP_DRAFT]u32 = @splat(0);
-            const kv_prep_item = [_]MtpBatchItem{.{
-                .sl_idx = sl.slot_idx,
-                .tokens = prep_dummy_toks[0 .. k_draft - 1],
-                .pos_start = @intCast(local_pos_before),
-                .do_sample = false,
-                .sampling = sl.sampling,
-            }};
-            try self.prepareDraftKvRange(engine, &kv_prep_item);
-            if (use_chain_graph) {
-                try self.mtpDraftChainGreedy(
-                    engine,
-                    sl.slot_idx,
-                    draft_toks[0],
-                    @intCast(local_pos_before),
-                    k_draft - 1,
-                    draft_toks[1..k_draft],
-                );
-            } else {
-                for (1..k_draft) |di| {
-                    const out_lg: ?[]f32 = if (is_stoch) self.draft_logits_host[di * vocab_size ..][0..vocab_size] else null;
-                    draft_toks[di] = try self.mtpForwardTokens(
+        const prefetch_hit = (k_draft > 1) and use_chain_graph and
+            (ms.prefetched_draft_count == k_draft) and
+            (ms.prefetched_draft_pos == sl.processed_pos) and
+            (ms.prefetched_draft_req_id == sl.req_id);
+        if (prefetch_hit) {
+            @memcpy(draft_toks[0..k_draft], ms.prefetched_draft_toks[0..k_draft]);
+            ms.prefetched_draft_count = 0;
+            ms.prefetched_draft_pos = 0;
+            ms.prefetched_draft_req_id = 0;
+            ms.prefetched_draft_toks = @splat(0);
+        } else {
+            if (ms.prefetched_draft_count > 0) {
+                try self.invalidatePrefetchedDraft(engine, sl.slot_idx);
+            }
+            if (k_draft > 1 and !use_chain_graph) {
+                for (0..w) |r| {
+                    const rk = engine.rankAt(r);
+                    const rr = &self.ranks[r];
+                    const rsz = rr.idx_k_ring[sl.slot_idx].size;
+                    try rr.submitD2DCopy(
+                        engine.device,
+                        rk.q,
+                        rk.k.batch_copy_u32,
+                        3,
+                        rr.idx_k_ring[sl.slot_idx].va,
+                        rr.idx_ring_save[sl.slot_idx].va,
+                        rsz,
+                        q_pipe,
+                    );
+                }
+            }
+            if (k_draft > 1) {
+                var prep_dummy_toks: [MAX_MTP_DRAFT]u32 = @splat(0);
+                const kv_prep_item = [_]MtpBatchItem{.{
+                    .sl_idx = sl.slot_idx,
+                    .tokens = prep_dummy_toks[0 .. k_draft - 1],
+                    .pos_start = @intCast(local_pos_before),
+                    .do_sample = false,
+                    .sampling = sl.sampling,
+                }};
+                try self.prepareDraftKvRange(engine, &kv_prep_item);
+                if (use_chain_graph) {
+                    try self.mtpDraftChainGreedy(
                         engine,
                         sl.slot_idx,
-                        &[_]u32{draft_toks[di - 1]},
-                        null,
-                        @intCast(local_pos_before + di - 1),
-                        true,
-                        sl.sampling,
-                        out_lg,
-                        true,
+                        draft_toks[0],
+                        @intCast(local_pos_before),
+                        k_draft - 1,
+                        draft_toks[1..k_draft],
                     );
+                } else {
+                    for (1..k_draft) |di| {
+                        const out_lg: ?[]f32 = if (is_stoch) self.draft_logits_host[di * vocab_size ..][0..vocab_size] else null;
+                        draft_toks[di] = try self.mtpForwardTokens(
+                            engine,
+                            sl.slot_idx,
+                            &[_]u32{draft_toks[di - 1]},
+                            null,
+                            @intCast(local_pos_before + di - 1),
+                            true,
+                            sl.sampling,
+                            out_lg,
+                            true,
+                        );
+                    }
                 }
             }
         }
@@ -4155,7 +4312,32 @@ pub const MtpRuntime = struct {
             if (!k0_verify and !can_k0_verify_tail) {
                 var d0: u32 = 0;
                 var advanced_mega = false;
-                if (!is_stoch) {
+                var fused_draft_toks: [MAX_MTP_DRAFT]u32 = @splat(0);
+                var fused_k: usize = 0;
+                const next_rem_toks: usize = sl.sampling.max_tokens -| sl.generated_count;
+                const next_rem_seq: usize = engine.cfg.max_seq_len -| (sl.history.items.len + 1);
+                const next_max_room: usize = @min(next_rem_toks, next_rem_seq);
+                const next_zero_replay = engine.supportsVerifyMegakernelForSlot(sl, MAX_VERIFY_ROWS) or slotSupportsBankedVerify(engine, sl);
+                const next_k: usize = if (next_max_room <= 1 or sl.processed_pos + MAX_VERIFY_ROWS + 2 >= engine.cfg.max_seq_len)
+                    0
+                else
+                    @intCast(ms.selectAdaptiveK(1, self.max_draft_cap, next_zero_replay, next_max_room));
+                if (!is_stoch and next_k > 1 and engine.cfg.enable_graphs and self.ranks[0].qsa_kvstream == null) {
+                    if (try self.mtpAdvanceAndDraftMega(
+                        engine,
+                        sl.slot_idx,
+                        emit_toks[0..commit_n],
+                        target_s_vas[0..w],
+                        @intCast(local_pos_before),
+                        next_k,
+                        &fused_draft_toks,
+                    )) {
+                        advanced_mega = true;
+                        d0 = fused_draft_toks[0];
+                        fused_k = next_k;
+                    }
+                }
+                if (!advanced_mega and !is_stoch) {
                     advanced_mega = try self.mtpAdvanceTokensMega(
                         engine,
                         sl.slot_idx,
@@ -4182,6 +4364,17 @@ pub const MtpRuntime = struct {
                 ms.synced_pos = pos_before + commit_n;
                 ms.first_draft_tok = d0;
                 ms.next_draft_valid = true;
+                if (fused_k > 1) {
+                    ms.prefetched_draft_count = @intCast(fused_k);
+                    ms.prefetched_draft_pos = pos_before + commit_n;
+                    ms.prefetched_draft_req_id = saved_req_id;
+                    @memcpy(ms.prefetched_draft_toks[0..fused_k], fused_draft_toks[0..fused_k]);
+                } else {
+                    ms.prefetched_draft_count = 0;
+                    ms.prefetched_draft_pos = 0;
+                    ms.prefetched_draft_req_id = 0;
+                    ms.prefetched_draft_toks = @splat(0);
+                }
                 if (is_stoch) self.saveSlotD0Logits(sl.slot_idx, vocab_size, self.draft_logits_host[0..vocab_size]);
                 if (prof_mtp) {
                     const t_end = util.common.nowNs();
@@ -4260,6 +4453,11 @@ pub const MtpRuntime = struct {
         }
 
         try self.syncAllDirtyBankToLive(engine);
+        for (cands) |c| {
+            if (self.slots[c.slot_idx].prefetched_draft_count > 0) {
+                try self.invalidatePrefetchedDraft(engine, c.slot_idx);
+            }
+        }
 
         if (any_cooldown) {
             for (cands) |c| {
@@ -4773,6 +4971,9 @@ test "mtp slot state pos_offset reset and cooldown invariants" {
         .cooldown_pending = 3,
         .next_draft_valid = false,
         .last_req_id = 7,
+        .prefetched_draft_count = 5,
+        .prefetched_draft_pos = 65540,
+        .prefetched_draft_req_id = 7,
     };
     try std.testing.expectEqual(@as(usize, 4), ms.synced_pos - ms.pos_offset);
     try std.testing.expectEqual(@as(usize, 65543), ms.synced_pos + ms.cooldown_pending);
@@ -4780,5 +4981,8 @@ test "mtp slot state pos_offset reset and cooldown invariants" {
     try std.testing.expectEqual(@as(usize, 0), ms.synced_pos);
     try std.testing.expectEqual(@as(usize, 0), ms.pos_offset);
     try std.testing.expectEqual(@as(u32, 0), ms.cooldown_pending);
+    try std.testing.expectEqual(@as(u32, 0), ms.prefetched_draft_count);
+    try std.testing.expectEqual(@as(usize, 0), ms.prefetched_draft_pos);
+    try std.testing.expectEqual(@as(u64, 0), ms.prefetched_draft_req_id);
     try std.testing.expect(!ms.next_draft_valid);
 }

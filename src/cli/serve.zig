@@ -487,6 +487,10 @@ pub const CommonServeOpts = struct {
     run_serve: bool,
     autotune_mode: live_autotune.AutotuneMode = .off,
     tune_cache_dir: ?[]const u8 = null,
+    steer_file: ?[]const u8 = null,
+    steer_alpha: ?f32 = null,
+    steer_layers: ?[]const u8 = null,
+    steer_allow_hook_mismatch: bool = false,
 };
 
 pub const AutotuneCliOpts = cli_args.AutotuneCliOpts;
@@ -1196,6 +1200,10 @@ pub fn runQwen4ServeOrLoopback(opts: Qwen4ServeOpts, out: anytype) !void {
         .speculator_mode = c.speculator_mode,
         .mtp_model_path = c.mtp_model_spec,
         .dflash2_model_path = df2_spec_path,
+        .steer_file = c.steer_file,
+        .steer_alpha = c.steer_alpha,
+        .steer_layers = c.steer_layers,
+        .steer_allow_hook_mismatch = c.steer_allow_hook_mismatch,
     }, c.tp_world, c.topo, c.gpu_ids, null);
     defer q4_eng.deinit();
     if (q4_eng.vision != null) {
@@ -1214,8 +1222,9 @@ pub fn runQwen4ServeOrLoopback(opts: Qwen4ServeOpts, out: anytype) !void {
                 const vm_t = ebpf_monitor.snapshotTelemetry(cmn.io, cmn.allocator);
                 const vram_snaps_cnt: usize = if (eng_ptr.vram_snap) |vs| vs.num_slots else 0;
                 const mtp_max_draft: u32 = if (eng_ptr.mtp) |*mt| mt.max_draft_cap else 0;
+                const steer_mode_s: []const u8 = if (eng_ptr.steer) |*st| @tagName(st.plan.mode) else "off";
                 try w.print(
-                    "[hix2-serve] arch=qwen4_moe model={s} tp={d} layers={d} max_seq_len={d} chunk={d} max_seqs={d} vram_snaps={d} kv={s} ple_storage={s} moe_offload_vram_mb={d} megakernel={} verify_mega={} speculator={s} mtp_max_draft={d} memlock_unlimited={} compact_unevictable={} evicted_ms={d}",
+                    "[hix2-serve] arch=qwen4_moe model={s} tp={d} layers={d} max_seq_len={d} chunk={d} max_seqs={d} vram_snaps={d} kv={s} ple_storage={s} moe_offload_vram_mb={d} megakernel={} verify_mega={} steer={s} speculator={s} mtp_max_draft={d} memlock_unlimited={} compact_unevictable={} evicted_ms={d}",
                     .{
                         cmn.served_model_name,
                         cmn.tp_world,
@@ -1229,6 +1238,7 @@ pub fn runQwen4ServeOrLoopback(opts: Qwen4ServeOpts, out: anytype) !void {
                         eng_ptr.cfg.moe_offload_vram_mb,
                         eng_ptr.mega_worker != null,
                         eng_ptr.verify_mega_worker != null,
+                        steer_mode_s,
                         if (eng_ptr.dflash2 != null) "dflash2" else if (eng_ptr.mtp != null) "mtp" else "none",
                         mtp_max_draft,
                         integ.memlock_unlimited,
@@ -1261,6 +1271,10 @@ pub fn runLfm3Serve(opts: Lfm3ServeOpts, out: anytype) !void {
     }
     if (c.ram_budget_mb > 0 or c.spill_dir != null) {
         try out.print("Error: lfm3_omni does not support --ram-budget-mb or --spill-dir\n", .{});
+        return error.InvalidArgs;
+    }
+    if (c.steer_file != null) {
+        try out.print("Error: --steer-file GLP steering is currently supported on qwen4_moe only\n", .{});
         return error.InvalidArgs;
     }
     const lfm3_max_seq: u32 = @intCast(c.max_seq_len_opt orelse @min(@as(usize, 32768), c.active_model_cfg.max_position_embeddings));
@@ -1336,6 +1350,10 @@ pub const Inkling2ServeOpts = struct {
 
 pub fn runInkling2ServeOrLoopback(opts: Inkling2ServeOpts, out: anytype) !void {
     const c = opts.common;
+    if (c.steer_file != null) {
+        try out.print("Error: --steer-file GLP steering is currently supported on qwen4_moe only\n", .{});
+        return error.InvalidArgs;
+    }
     var pack_payload_bytes: u64 = 0;
     var pack_hi2_bytes: u64 = 0;
     var pack_dense_i8_bytes: u64 = 0;

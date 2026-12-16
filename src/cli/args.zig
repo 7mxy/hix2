@@ -79,6 +79,11 @@ pub const CliConfig = struct {
     // unless enabled via --autotune <calibrate|bandit> or HIX2_AUTOTUNE.
     autotune_mode: live_autotune.AutotuneMode = .off,
     tune_cache_dir: ?[]const u8 = null,
+    // weightle.ss GLP (spec_version = 3) steering
+    steer_file: ?[]const u8 = null,
+    steer_alpha: ?f32 = null,
+    steer_layers: ?[]const u8 = null,
+    steer_allow_hook_mismatch: bool = false,
 
     // Test & bench suites
     run_smoke: bool = false,
@@ -101,6 +106,7 @@ pub const CliConfig = struct {
     run_test_kv_offload: bool = false,
     run_test_moe_offload: bool = false,
     run_test_hi2v5: bool = false,
+    run_test_iq4: bool = false,
     run_test_real_inkling2: bool = false,
     run_test_real_qwen4: bool = false,
     run_test_qwen4: bool = false,
@@ -151,7 +157,7 @@ pub const CliConfig = struct {
             self.run_test_hf or self.run_test_server or self.run_test_graphs or
             self.run_test_p2p or self.run_test_tp or self.run_test_ebpf or
             self.run_test_vpage or self.run_test_kv_offload or self.run_test_moe_offload or
-            self.run_test_hi2v5 or self.run_test_real_inkling2 or self.run_test_real_qwen4 or
+            self.run_test_hi2v5 or self.run_test_iq4 or self.run_test_real_inkling2 or self.run_test_real_qwen4 or
             self.run_test_qwen4 or self.run_test_qwen4_e2e or self.run_test_qwen4_vision or
             self.run_test_qwen4_megakernel or self.run_test_qwen4_tp or
             self.run_test_lfm3 or self.run_test_vektor1;
@@ -170,7 +176,7 @@ pub const CliConfig = struct {
             self.run_test_server or self.run_test_graphs or self.run_test_p2p or
             self.run_test_tp or self.run_test_ebpf or self.run_test_vpage or
             self.run_test_kv_offload or self.run_test_moe_offload or
-            self.run_test_hi2v5 or self.run_test_real_inkling2 or self.run_test_real_qwen4 or
+            self.run_test_hi2v5 or self.run_test_iq4 or self.run_test_real_inkling2 or self.run_test_real_qwen4 or
             self.run_test_qwen4 or self.run_test_qwen4_e2e or self.run_test_qwen4_vision or
             self.run_test_qwen4_megakernel or self.run_test_qwen4_tp or
             self.run_test_lfm3 or self.hasAnyBenchSuite();
@@ -246,24 +252,25 @@ pub const AUTOTUNE_HELP_LINES: []const u8 =
 fn isKnownOption(s: []const u8) bool {
     const sp = splitFlagEq(s);
     const known = [_][]const u8{
-        "-h",                       "--help",              "--model",
-        "--revision",               "--cache-dir",         "--hf-token",
-        "--offline",                "--tokenizer",         "--gpus",
-        "--arch",                   "--backend",           "--cpu-isa",
-        "--cpu-threads",            "--hsaco-dir",         "--host",
-        "--port",                   "--served-model-name", "--max-seq-len",
-        "--max-active-seqs",        "--kv-cache",          "--moe-act",
-        "--kv-resident",            "--kv-host-tokens",
-        "--gpu-memory-utilization", "--ram-budget-mb",     "--spill-dir",
-        "--speculator",             "--mtp-model",         "--dflash2-model",     "--prune-safetensors",
-        "--iters",                  "--ref",               "--prefill-len",
-        "--prefill-chunk",          "--golden-dir",        "--vision-golden-dir",
-        "--video-golden-dir",       "--audio-golden-dir",  "--speech-golden-dir",
-        "--profile",                "--autotune",          "--tune-cache-dir",
-        "--base",                   "--quant",             "--text",
-        "--max-tokens",             "--out",
-        "--target-bpw",             "--activation",        "--gate-tier",
-        "--bootstrap",              "--min-tokens",
+        "-h",                 "--help",                      "--model",
+        "--revision",         "--cache-dir",                 "--hf-token",
+        "--offline",          "--tokenizer",                 "--gpus",
+        "--arch",             "--backend",                   "--cpu-isa",
+        "--cpu-threads",      "--hsaco-dir",                 "--host",
+        "--port",             "--served-model-name",         "--max-seq-len",
+        "--max-active-seqs",  "--kv-cache",                  "--moe-act",
+        "--kv-resident",      "--kv-host-tokens",            "--gpu-memory-utilization",
+        "--ram-budget-mb",    "--spill-dir",                 "--speculator",
+        "--mtp-model",        "--dflash2-model",             "--prune-safetensors",
+        "--iters",            "--ref",                       "--prefill-len",
+        "--prefill-chunk",    "--golden-dir",                "--vision-golden-dir",
+        "--video-golden-dir", "--audio-golden-dir",          "--speech-golden-dir",
+        "--profile",          "--autotune",                  "--tune-cache-dir",
+        "--base",             "--quant",                     "--text",
+        "--max-tokens",       "--out",                       "--target-bpw",
+        "--activation",       "--gate-tier",                 "--bootstrap",
+        "--min-tokens",       "--steer-file",                "--steer-alpha",
+        "--steer-layers",     "--steer-allow-hook-mismatch",
     };
     for (known) |opt| {
         if (std.mem.eql(u8, sp.flag, opt)) return true;
@@ -329,13 +336,14 @@ pub fn applyEnv(c: *CliConfig, em: anytype) !void {
 
 fn isTestSuiteName(s: []const u8) bool {
     const suites = [_][]const u8{
-        "smoke",            "layer0",      "decode",    "contract",
-        "prefill",          "concurrency", "spec",      "vision",
-        "loader",           "hf",          "server",    "graphs",
-        "p2p",              "tp",          "ebpf",      "vpage",
-        "kv-offload",       "moe-offload", "hi2v5",     "real-inkling2",
-        "real-qwen4",       "qwen4",       "qwen4-e2e", "qwen4-vision",
-        "qwen4-megakernel", "qwen4-tp",    "lfm3",      "vektor1",
+        "smoke",         "layer0",           "decode",   "contract",
+        "prefill",       "concurrency",      "spec",     "vision",
+        "loader",        "hf",               "server",   "graphs",
+        "p2p",           "tp",               "ebpf",     "vpage",
+        "kv-offload",    "moe-offload",      "hi2v5",    "iq4",
+        "real-inkling2", "real-qwen4",       "qwen4",    "qwen4-e2e",
+        "qwen4-vision",  "qwen4-megakernel", "qwen4-tp", "lfm3",
+        "vektor1",
     };
     for (suites) |name| {
         if (std.mem.eql(u8, s, name)) return true;
@@ -382,6 +390,8 @@ fn applyTestSuite(c: *CliConfig, name: []const u8) bool {
         c.run_test_moe_offload = true;
     } else if (std.mem.eql(u8, name, "hi2v5")) {
         c.run_test_hi2v5 = true;
+    } else if (std.mem.eql(u8, name, "iq4")) {
+        c.run_test_iq4 = true;
     } else if (std.mem.eql(u8, name, "real-inkling2")) {
         c.run_test_real_inkling2 = true;
     } else if (std.mem.eql(u8, name, "real-qwen4")) {
@@ -530,6 +540,34 @@ fn parseServeOption(c: *CliConfig, arg: []const u8, arg_it: anytype, out: anytyp
     } else if (std.mem.eql(u8, sp.flag, "--prune-safetensors")) {
         if (sp.eq_val != null) return error.InvalidArgs;
         c.prune_safetensors = true;
+    } else if (std.mem.eql(u8, sp.flag, "--steer-file")) {
+        const raw_sf = try takeOptionValue(sp.flag, sp.eq_val, arg_it, out);
+        if (raw_sf.len == 0) {
+            try out.print("Error: --steer-file requires a non-empty GGUF path\n", .{});
+            return error.InvalidArgs;
+        }
+        c.steer_file = raw_sf;
+    } else if (std.mem.eql(u8, sp.flag, "--steer-alpha")) {
+        const raw_sa = try takeOptionValue(sp.flag, sp.eq_val, arg_it, out);
+        const parsed_f = std.fmt.parseFloat(f32, raw_sa) catch {
+            try out.print("Error: invalid --steer-alpha '{s}' (expected finite float)\n", .{raw_sa});
+            return error.InvalidArgs;
+        };
+        if (!std.math.isFinite(parsed_f)) {
+            try out.print("Error: --steer-alpha must be finite (got '{s}')\n", .{raw_sa});
+            return error.InvalidArgs;
+        }
+        c.steer_alpha = parsed_f;
+    } else if (std.mem.eql(u8, sp.flag, "--steer-layers")) {
+        const raw_sl = try takeOptionValue(sp.flag, sp.eq_val, arg_it, out);
+        if (std.mem.trim(u8, raw_sl, " \t\r\n").len == 0) {
+            try out.print("Error: --steer-layers requires a non-empty layer spec (e.g. 12-24 or 10,12,14)\n", .{});
+            return error.InvalidArgs;
+        }
+        c.steer_layers = raw_sl;
+    } else if (std.mem.eql(u8, sp.flag, "--steer-allow-hook-mismatch")) {
+        if (sp.eq_val != null) return error.InvalidArgs;
+        c.steer_allow_hook_mismatch = true;
     } else {
         var at_opts = AutotuneCliOpts{
             .autotune_mode = c.autotune_mode,
@@ -851,6 +889,12 @@ pub fn printUsage(cmd: Command, out: anytype) !void {
             \\  --dflash2-model <dir|file>        Companion DFlash2 draft model (safetensors file or dir)
             \\  --profile <off|step|phase|full>   Opt-in eBPF/AQL profiler + /debug/profile (default: off)
         ++ "\n" ++ AUTOTUNE_HELP_LINES ++
+            \\
+            \\Activation Steering (GLP spec_version = 3 by Matt Suiche @msuiche — github.com/msuiche/weightless / weightle.ss):
+            \\  --steer-file <path.gguf>          Load GLP v1-v3 GGUF steering directions (auto-disables megakernel)
+            \\  --steer-alpha <f32>               Override GLP alpha_default (0.0 = no-op; default: file metadata or 1.0)
+            \\  --steer-layers <spec>             Filter active layers (e.g. 12-24 or 10,12,14)
+            \\  --steer-allow-hook-mismatch       Opt-in to override glp.hook_point / direction.0 checks
             \\  -h, --help                        Show this help message
             \\
         , .{}),
@@ -872,7 +916,7 @@ pub fn printUsage(cmd: Command, out: anytype) !void {
             \\Suites (pass one or more):
             \\  smoke | layer0 | decode | contract | prefill | concurrency | spec | vision
             \\  loader | hf [<org/repo>] | server | graphs | p2p | tp | ebpf | vpage
-            \\  kv-offload | moe-offload | hi2v5 | real-inkling2 | real-qwen4
+            \\  kv-offload | moe-offload | hi2v5 | iq4 | real-inkling2 | real-qwen4
             \\  qwen4 | qwen4-e2e | qwen4-vision | qwen4-megakernel | qwen4-tp | lfm3 | vektor1
             \\
             \\Test Options (plus hardware/model flags from 'serve'):
@@ -1435,8 +1479,8 @@ test "applyArgs parses quality gate profiles and validates flags" {
     {
         var c = CliConfig{};
         const argv = [_][]const u8{
-            "quality", "--base=/b", "--quant=/q", "--tokenizer=/t", "--text=/c", "--gpus=0",
-            "--target-bpw=3.0", "--activation=a16", "--gate-tier=production", "--bootstrap=7", "--min-tokens=2",
+            "quality",          "--base=/b",        "--quant=/q",             "--tokenizer=/t", "--text=/c",      "--gpus=0",
+            "--target-bpw=3.0", "--activation=a16", "--gate-tier=production", "--bootstrap=7",  "--min-tokens=2",
         };
         var it = SliceArgIter{ .items = &argv };
         try applyArgs(&c, &it, &dw);
@@ -1534,6 +1578,69 @@ test "applyArgs shares autotune flag parser with serve and preserves .off defaul
         const argv = [_][]const u8{ "serve", "/tmp/q4.hix2pack", "--autotune", "bogus" };
         var it = SliceArgIter{ .items = &argv };
         try std.testing.expectError(error.InvalidArgs, applyArgs(&c, &it, &disc.writer));
+    }
+}
+
+test "applyArgs parses --steer-* GLP options and rejects invalid values" {
+    var discard_buf: [512]u8 = undefined;
+    var disc = std.Io.Writer.Discarding.init(&discard_buf);
+
+    {
+        var c = CliConfig{};
+        const argv = [_][]const u8{
+            "serve",
+            "/tmp/q4.hix2pack",
+            "--steer-file",
+            "/tmp/steer.gguf",
+            "--steer-alpha",
+            "0.75",
+            "--steer-layers=12-24,28",
+            "--steer-allow-hook-mismatch",
+        };
+        var it = SliceArgIter{ .items = &argv };
+        try applyArgs(&c, &it, &disc.writer);
+        try std.testing.expectEqualStrings("/tmp/steer.gguf", c.steer_file.?);
+        try std.testing.expectApproxEqAbs(@as(f32, 0.75), c.steer_alpha.?, 1e-6);
+        try std.testing.expectEqualStrings("12-24,28", c.steer_layers.?);
+        try std.testing.expect(c.steer_allow_hook_mismatch);
+    }
+    // Negative and zero alphas are valid
+    {
+        var c = CliConfig{};
+        const argv = [_][]const u8{ "serve", "/tmp/q4.hix2pack", "--steer-file=/tmp/s.gguf", "--steer-alpha=-1.25" };
+        var it = SliceArgIter{ .items = &argv };
+        try applyArgs(&c, &it, &disc.writer);
+        try std.testing.expectApproxEqAbs(@as(f32, -1.25), c.steer_alpha.?, 1e-6);
+    }
+    // Reject non-finite alpha
+    for ([_][]const u8{ "nan", "inf", "-inf", "abc" }) |bad_alpha| {
+        var c = CliConfig{};
+        const argv = [_][]const u8{ "serve", "/tmp/q4.hix2pack", "--steer-alpha", bad_alpha };
+        var it = SliceArgIter{ .items = &argv };
+        try std.testing.expectError(error.InvalidArgs, applyArgs(&c, &it, &disc.writer));
+    }
+    // Reject --steer-allow-hook-mismatch=1 and empty --steer-layers
+    {
+        var c = CliConfig{};
+        const argv = [_][]const u8{ "serve", "/tmp/q4.hix2pack", "--steer-allow-hook-mismatch=1" };
+        var it = SliceArgIter{ .items = &argv };
+        try std.testing.expectError(error.InvalidArgs, applyArgs(&c, &it, &disc.writer));
+    }
+    {
+        var c = CliConfig{};
+        const argv = [_][]const u8{ "serve", "/tmp/q4.hix2pack", "--steer-layers", "  " };
+        var it = SliceArgIter{ .items = &argv };
+        try std.testing.expectError(error.InvalidArgs, applyArgs(&c, &it, &disc.writer));
+    }
+    // Help text includes mandatory Matt Suiche / weightle.ss attribution
+    {
+        var hbuf: [4096]u8 = undefined;
+        var hw = std.Io.Writer.fixed(&hbuf);
+        try printUsage(.serve, &hw);
+        const help_s = hbuf[0..hw.end];
+        try std.testing.expect(std.mem.indexOf(u8, help_s, "@msuiche") != null);
+        try std.testing.expect(std.mem.indexOf(u8, help_s, "github.com/msuiche/weightless") != null);
+        try std.testing.expect(std.mem.indexOf(u8, help_s, "spec_version = 3") != null);
     }
 }
 

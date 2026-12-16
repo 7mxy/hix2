@@ -142,7 +142,7 @@ __device__ __forceinline__ void hix2_qwen4_qsa_online_accum_i8_w32(
     m_i_log2 = new_m;
 }
 
-template <bool SupportInt8 = true>
+template <bool SupportInt8 = true, bool Pow2Blk = false>
 __device__ __forceinline__ void hix2_qwen4_qsa_attend_pos_w32(
     uint32_t kp,
     uint32_t kh,
@@ -159,14 +159,25 @@ __device__ __forceinline__ void hix2_qwen4_qsa_attend_pos_w32(
     float& l_i,
     float (&acc)[8],
     uint64_t kv_res_va = 0ull) {
-    uint32_t pb = blk_tbl[blk16 ? (kp >> 4) : (kp / block_size)];
+    uint32_t blk_idx, ps;
+    if constexpr (Pow2Blk) {
+        const uint32_t blk_shift = 31u - __clz(block_size);
+        blk_idx = kp >> blk_shift;
+        ps = kp & (block_size - 1u);
+    } else {
+        blk_idx = blk16 ? (kp >> 4) : (kp / block_size);
+        ps = blk16 ? (kp & 15u) : (kp % block_size);
+    }
+    uint32_t blk_idx_v = blk_idx;
+    asm volatile("" : "+v"(blk_idx_v));
+    uint32_t pb = blk_tbl[blk_idx_v];
     if (kv_res_va != 0ull) {
         const int32_t m = reinterpret_cast<G_CPTR(int32_t)>(kv_res_va)[pb];
         pb = (m >= 0) ? static_cast<uint32_t>(m) : 0u;
     }
-    const uint32_t ps = blk16 ? (kp & 15u) : (kp % block_size);
-    const uint64_t rec_idx = static_cast<uint64_t>(pb) * 2u * pool_recs +
-                             static_cast<uint64_t>(kh) * block_size + ps;
+    const uint64_t rec_idx = Pow2Blk
+        ? static_cast<uint64_t>(pb * (2u * static_cast<uint32_t>(pool_recs)) + kh * block_size + ps)
+        : (static_cast<uint64_t>(pb) * 2u * pool_recs + static_cast<uint64_t>(kh) * block_size + ps);
     if (!SupportInt8 || is_fp16) {
         G_CPTR(uint16_t) k_src = reinterpret_cast<G_CPTR(uint16_t)>(kv_pool_bytes) + rec_idx * 256u;
         G_CPTR(uint16_t) v_src = k_src + pool_recs * 256u;
@@ -177,7 +188,9 @@ __device__ __forceinline__ void hix2_qwen4_qsa_attend_pos_w32(
     } else {
         constexpr uint64_t rec_bytes = 288ull; // 256B int8 + 8 * half2(scale, zero)
         const uint32_t grp = static_cast<uint32_t>(lane >> 2);
-        G_CPTR(uint8_t) k_rec = kv_pool_bytes + rec_idx * rec_bytes;
+        uint64_t k_rec_v = reinterpret_cast<uint64_t>(kv_pool_bytes + rec_idx * rec_bytes);
+        asm volatile("" : "+v"(k_rec_v));
+        G_CPTR(uint8_t) k_rec = reinterpret_cast<G_CPTR(uint8_t)>(k_rec_v);
         G_CPTR(uint8_t) v_rec = k_rec + pool_recs * rec_bytes;
         const uint2 k8 = reinterpret_cast<G_CPTR(uint2)>(k_rec)[lane];
         const uint32_t k_meta = *reinterpret_cast<G_CPTR(uint32_t)>(k_rec + 256u + grp * 4u);

@@ -169,6 +169,10 @@ Tagged `v*` releases auto-publish the distroless image to `ghcr.io/blivioniag/hi
 | `--ram-budget-mb <n>` | — | `0` | `0` or `>= TP world` (MiB) | Host RAM offload budget (Inkling-2-Mini / Qwen4 only; required `> 0` for KV disk spill) |
 | `--spill-dir <dir>` | — | `null` | directory path | Parent directory for private disk spill (Inkling-2-Mini / Qwen4 only; KV spill requires `--ram-budget-mb > 0`, auto MoE offload may still spill experts at `0`) |
 | `--profile <mode>` | `HIX2_PROF` | `off` | `off` \| `step` \| `phase` \| `full` | Opt-in zero-ROCm AQL/KFD/USDT profiler & `/debug/profile` (`0.00%` overhead when `off`) |
+| `--steer-file <path.gguf>` | — | `null` | GGUF v3 file | Load weightle.ss GLP (`spec_version = 3` by Matt Suiche `@msuiche`, `github.com/msuiche/weightless`) steering directions (`qwen4_moe` only; auto-disables megakernels; zero overhead when unset) |
+| `--steer-alpha <f32>` | — | `null` | finite float | Override GLP `glp.alpha_default` (`0.0` = no-op; default: file metadata or `1.0`) |
+| `--steer-layers <spec>` | — | `null` | e.g. `12-24` or `10,12,14` | Filter active steering layers |
+| `--steer-allow-hook-mismatch` | — | `false` | flag | Explicit opt-in to override `glp.hook_point` / `direction.0` conformance checks |
 | `-h`, `--help` | — | — | flag | Print command usage and exit |
 
 ### `hix2 pack <model-dir> [out.hix2pack]`
@@ -185,9 +189,15 @@ Repacks a safetensors directory into a `.hix2pack` archive (defaults to `<model-
 - `GET /metrics`: Exports Prometheus gauges and counters (`text/plain; version=0.0.4`).
 - `GET /debug/profile`: Opt-in JSON telemetry (per-request timelines, concurrency/async overlap, non-stalling AQL phase GPU durations, live/peak subsystem memory & radix context attribution, KFD SMI events, `io_uring` & TP skew). Returns `404 Not Found` unless started with `--profile <step|phase|full>` or `HIX2_PROF=step|phase|full`.
 - `GET /v1/models`: Returns the active served model ID in OpenAI list format.
-- `POST /v1/completions`: OpenAI text completions (`stream: false | true` SSE).
-- `POST /v1/chat/completions`: OpenAI chat completions (`stream: false | true` SSE, multimodal text, image, video, and audio).
-- `POST /v1/messages`: Anthropic Messages API (`system`, text, base64 `image` blocks, `stream: false | true` SSE).
+- `POST /v1/completions`: OpenAI text completions (`stream: false | true` SSE). Accepts optional `"steer_alpha": <float|null>` per-request override (`0.0` disables GLP steering for that request).
+- `POST /v1/chat/completions`: OpenAI chat completions (`stream: false | true` SSE, multimodal text, image, video, and audio). Accepts optional `"steer_alpha": <float|null>`.
+- `POST /v1/messages`: Anthropic Messages API (`system`, text, base64 `image` blocks, `stream: false | true` SSE). Accepts optional `"steer_alpha": <float|null>`.
+
+### Activation Steering (weightle.ss GLP `spec_version = 3`)
+
+Attribution: GLP (`spec_version = 3`, GGUF Layer Projection) steering specification, format conventions, and [`weightle.ss`](https://weightless.msuiche.com) reference design by **Matthieu Suiche (`@msuiche`, Matt Suiche)** — [github.com/msuiche/weightless](https://github.com/msuiche/weightless) ([write-up](https://www.msuiche.com/posts/autoresearch-abliteration-without-redistributing-the-model/)), with acknowledgments to the `weightle.ss` contributors (`@mgdowd`, `@Thireus`, `@robertelee78`, `@othexmr`, `@mrexodia`, `@TysAIs`, `@loanengine99-jpg`).
+
+When `--steer-file <path.gguf>` is omitted, zero steering kernels or AQL graph packets are emitted. When enabled on `qwen4_moe`, `hix2` validates the GGUF v3 header, tensor SHA-256, hook point (`hc_fold_pre_engram` dual-site primary residual + companion attention `sub_out`, plus `residual_stream_post_layer`, `attn_out_pre_residual`, and `ffn_out_pre_residual`), and rank-`k` `f64` orthonormality, auto-disables decode/verify megakernels, and runs per-layer steering through the AQL graph/forward path (preserving TP=1/2/4 replication and per-request `"steer_alpha"` overrides).
 
 ### Multimodal Media Inputs
 

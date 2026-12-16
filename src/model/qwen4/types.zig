@@ -1389,15 +1389,10 @@ pub const Qwen4ShardingPlan = struct {
         const k_align: u32 = if (tp_world == 1)
             1
         else if (mc.quant_format.isGgml())
-            (if ((inter % 256) == 0 and (inter / 256) >= tp_world) @as(u32, 256) else 64)
+            256
         else
             hi2_k_align;
-        const sh_k_align: u32 = if (tp_world == 1)
-            1
-        else if (mc.quant_format.isGgml())
-            (if ((sh_inter % 256) == 0 and (sh_inter / 256) >= tp_world) @as(u32, 256) else 64)
-        else
-            hi2_k_align;
+        const sh_k_align: u32 = k_align;
         const moe0 = try computeInterShard(inter, tp_world, tp_rank, k_align, 0);
         const sh0 = try computeInterShard(sh_inter, tp_world, tp_rank, sh_k_align, 0);
         const max_inter_loc = maxInterShardLen(inter, tp_world, k_align);
@@ -1406,9 +1401,18 @@ pub const Qwen4ShardingPlan = struct {
         if (tp_world > 1) {
             if ((k_dim_loc % 64) != 0 or (v_dim_loc % 64) != 0 or (c_gdn_loc % 256) != 0 or
                 (qsa_q_rows_loc % 64) != 0 or (qsa_kv_rows_loc % 64) != 0 or
+                moe0.len == 0 or sh0.len == 0 or
                 (moe0.len % 64) != 0 or (sh0.len % 64) != 0)
             {
                 return error.InvalidTpWorld;
+            }
+            if (mc.quant_format.isGgml()) {
+                // K-quants & IQ4_XS use 256-element K superblocks; enforce 256-alignment on all K-sharded tensors.
+                if ((v_dim_loc % 256) != 0 or (qsa_o_k_slice % 256) != 0 or
+                    (moe0.len % 256) != 0 or (sh0.len % 256) != 0)
+                {
+                    return error.InvalidTpWorld;
+                }
             }
         }
 
@@ -2074,6 +2078,31 @@ test "computeWeightVramBytesTp reserves per-expert metadata for TP MoE shards" {
     const hc_tp4_noshard = computeWeightVramBytesTpEx(&hc_entries, 512, false, 4, false, false);
     try std.testing.expectEqual(hc_tp1, hc_tp4_noshard);
     try std.testing.expect(hc_tp4_noshard > hc_tp4 + (hc_entries[0].byte_len + hc_entries[1].byte_len) / 2);
+}
+
+test "Qwen4ShardingPlan enforces 256-element K-block alignment for GGML TP>1" {
+    var mc_bad = model_config.ModelConfig{
+        .quant_format = .ggml,
+        .linear_num_key_heads = 16,
+        .linear_key_head_dim = 128,
+        .linear_num_value_heads = 32,
+        .linear_value_head_dim = 128,
+        .num_attention_heads = 16,
+        .num_key_value_heads = 4,
+        .head_dim = 256,
+        .intermediate_size = 768,
+        .shared_expert_intermediate_size = 1024,
+        .vocab_size = 248320,
+    };
+    try std.testing.expectError(error.InvalidTpWorld, Qwen4ShardingPlan.init(&mc_bad, 4, 0));
+
+    var mc_ok = mc_bad;
+    mc_ok.intermediate_size = 1024;
+    const plan = try Qwen4ShardingPlan.init(&mc_ok, 4, 3);
+    try std.testing.expectEqual(@as(u32, 256), plan.inter_k_align);
+    try std.testing.expectEqual(@as(u32, 256), plan.inter_local);
+    try std.testing.expectEqual(@as(u32, 768), plan.moe_w2_k_lo);
+    try std.testing.expectEqual(@as(u32, 256), plan.sh_inter_local);
 }
 
 test {

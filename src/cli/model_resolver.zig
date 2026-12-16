@@ -163,6 +163,24 @@ pub fn pruneSafetensorsInDir(
     return stats;
 }
 
+fn defaultGgufPackPath(allocator: std.mem.Allocator, gguf_path: []const u8) ![]u8 {
+    const dir_path = std.fs.path.dirname(gguf_path) orelse ".";
+    const base = std.fs.path.basename(gguf_path);
+    const no_ext = if (std.mem.endsWith(u8, base, ".gguf")) base[0 .. base.len - ".gguf".len] else base;
+    const stem = if (std.mem.lastIndexOf(u8, no_ext, "-of-")) |of_pos| blk: {
+        const before_of = no_ext[0..of_pos];
+        const dash_pos = std.mem.lastIndexOfScalar(u8, before_of, '-') orelse break :blk no_ext;
+        const idx_s = before_of[dash_pos + 1 ..];
+        const tot_s = no_ext[of_pos + 4 ..];
+        if (idx_s.len == 0 or tot_s.len == 0) break :blk no_ext;
+        _ = std.fmt.parseInt(u32, idx_s, 10) catch break :blk no_ext;
+        _ = std.fmt.parseInt(u32, tot_s, 10) catch break :blk no_ext;
+        break :blk before_of[0..dash_pos];
+    } else no_ext;
+    const safe_stem = if (stem.len > 0) stem else "model";
+    return std.fmt.allocPrint(allocator, "{s}/{s}.hix2pack", .{ std.mem.trimEnd(u8, dir_path, "/"), safe_stem });
+}
+
 fn prepareDirPack(
     allocator: std.mem.Allocator,
     io: std.Io,
@@ -179,6 +197,8 @@ fn prepareDirPack(
 
     const pack_path = if (opts.pack_file_override) |pf|
         try allocator.dupe(u8, pf)
+    else if (is_gguf_file)
+        try defaultGgufPackPath(allocator, dir_path)
     else
         try std.fmt.allocPrint(allocator, "{s}/model.hix2pack", .{std.mem.trimEnd(u8, effective_dir, "/")});
     errdefer allocator.free(pack_path);
@@ -689,4 +709,22 @@ test "runHfSelfTest offline uses local cache without network and fails on cache 
     }
 
     try runHfSelfTest(allocator, io, &env_map, "BlivionIaG/TestOfflineRepo", null, null, tmp_cache, true, &ow);
+}
+
+test "defaultGgufPackPath separates distinct GGUF models and groups split shards" {
+    const alloc = std.testing.allocator;
+    const p1 = try defaultGgufPackPath(alloc, "/models/Qwen4-IQ4_NL.gguf");
+    defer alloc.free(p1);
+    const p2 = try defaultGgufPackPath(alloc, "/models/Qwen4-Q5_K_M.gguf");
+    defer alloc.free(p2);
+    try std.testing.expectEqualStrings("/models/Qwen4-IQ4_NL.hix2pack", p1);
+    try std.testing.expectEqualStrings("/models/Qwen4-Q5_K_M.hix2pack", p2);
+    try std.testing.expect(!std.mem.eql(u8, p1, p2));
+
+    const s1 = try defaultGgufPackPath(alloc, "/models/Qwen4-UD-00001-of-00002.gguf");
+    defer alloc.free(s1);
+    const s2 = try defaultGgufPackPath(alloc, "/models/Qwen4-UD-00002-of-00002.gguf");
+    defer alloc.free(s2);
+    try std.testing.expectEqualStrings("/models/Qwen4-UD.hix2pack", s1);
+    try std.testing.expectEqualStrings(s1, s2);
 }

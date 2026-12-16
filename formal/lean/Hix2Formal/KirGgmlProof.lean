@@ -295,4 +295,9 @@ theorem sk4_partition_disjoint (w1 s1 w2 s2 : Nat)
     s1 = s2 ∧ w1 = w2 :=
   prod_add_inj hw1 hw2 hEq
 
+theorem ggmlTpKShard_aligned_all_kinds (k : GgmlKind) (kLo kSlice : Nat)
+    (hLo : kLo % 256 = 0) (hSl : kSlice % 256 = 0) :
+    kLo % blkElems k = 0 ∧ kSlice % blkElems k = 0 := by
+  cases k <;> simp [blkElems] <;> omega
+
 end Hix2Formal.KirGgml

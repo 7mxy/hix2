@@ -138,6 +138,7 @@ jobs:
           #print axioms Hix2Formal.KirGgml.xLdsOff_row_aligned16
           #print axioms Hix2Formal.KirGgml.sk4_partition_covers
           #print axioms Hix2Formal.KirGgml.sk4_partition_disjoint
+          #print axioms Hix2Formal.KirGgml.ggmlTpKShard_aligned_all_kinds
           EOF
           python3 - <<'PY'
           import re, sys

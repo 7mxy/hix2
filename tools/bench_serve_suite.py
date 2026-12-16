@@ -180,11 +180,12 @@ def calibrate_prompt(
 ) -> str:
     # Fast 1-step proportional estimation using a separate cal salt so measured salt stays 100% cold.
     cal_salt = f"cal_{salt_prefix}_{int(time.time() * 1000)}"
-    probe_n = min(8192, max(512, int(target_tokens * 0.5)))
+    probe_n = min(65536, max(512, int(target_tokens * 0.5)))
     probe = make_varied_prompt(probe_n, cal_salt, needle=needle)
     r_probe = stream_chat(base, model, probe, max_tokens=1, temperature=0.0)
     pt = max(1, r_probe["prompt_tokens"])
-    scaled_n = max(64, int(probe_n * (target_tokens / pt) * 0.992))
+    safety = 0.96 if target_tokens >= 65536 else 0.99
+    scaled_n = max(64, int(probe_n * (target_tokens / pt) * safety))
     # Generate final cold prompt with a brand new unique salt!
     cold_salt = f"cold_{salt_prefix}_{int(time.time() * 1000)}_{random.randint(100, 999)}"
     return make_varied_prompt(scaled_n, cold_salt, needle=needle)
@@ -247,9 +248,18 @@ def run_suite(args: argparse.Namespace) -> Dict[str, Any]:
             if target_p > args.max_ctx:
                 continue
             passkey = f"{random.randint(100000, 999999)}" if use_needle else None
-            p_str = calibrate_prompt(base, args.model, target_p, name, needle=passkey)
-            m_b = parse_metrics(base)
-            r = stream_chat(base, args.model, p_str, max_tokens=dec_n, temperature=0.0)
+            eff_target = target_p
+            for attempt in range(3):
+                p_str = calibrate_prompt(base, args.model, eff_target, name, needle=passkey)
+                m_b = parse_metrics(base)
+                try:
+                    r = stream_chat(base, args.model, p_str, max_tokens=dec_n, temperature=0.0)
+                    break
+                except urllib.error.HTTPError as e:
+                    if e.code == 400 and attempt < 2:
+                        eff_target = int(eff_target * 0.96)
+                        continue
+                    raise
             m_a = parse_metrics(base)
             entry = summarize_req(r)
             entry["radix_hits_delta"] = m_a.get("hix2_radix_hits_total", 0.0) - m_b.get("hix2_radix_hits_total", 0.0)

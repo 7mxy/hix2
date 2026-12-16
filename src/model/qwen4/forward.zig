@@ -1187,9 +1187,11 @@ pub fn submitRoutedMoe(
             try maybeAdvanceShared(self, rk, sh_state, lw.moe, m_tokens);
         }
     } else {
-        const tile_bm: u32 = if (pairs <= n_exp * 12)
+        const is_rdna2 = (self.device.gfxTarget(@intCast(rk.dev_idx)) < 110000);
+        const bm16_max_pairs: u32 = n_exp * (if (is_v6_moe and is_rdna2) @as(u32, 2) else 12);
+        const tile_bm: u32 = if (pairs <= bm16_max_pairs)
             16
-        else if (is_v6_moe)
+        else if (is_v6_moe and pairs > n_exp * 12)
             64
         else
             32;
@@ -1236,7 +1238,6 @@ pub fn submitRoutedMoe(
             try maybeAdvanceShared(self, rk, sh_state, lw.moe, m_tokens);
         }
         const moe_grid_x: u32 = types.moeMaxCtas(pairs, n_exp_local, tile_bm);
-        const is_rdna2 = (self.device.gfxTarget(@intCast(rk.dev_idx)) < 110000);
         const bn13 = if (is_v6_moe) selectV6Bn128Kernel(rk.k, &lw.moe.w13.v6_desc0, tile_bm, 1, is_rdna2) else null;
         const bn2 = if (is_v6_moe) selectV6Bn128Kernel(rk.k, &lw.moe.w2.v6_desc0, tile_bm, 1, is_rdna2) else null;
         const moe_fallback_gemm = if (is_v6_moe) switch (tile_bm) {

@@ -23,7 +23,8 @@ The full component map, including the eBPF watchdog, weight loader, prefix and K
 | Model | Modalities | GPU Serve | CPU Diagnostics |
 |---|---|---|---|
 | **Inkling-2-Mini** (`HI2 v4.1` + DSpark) | Text, Image, MJPEG | 1–8 GPUs (`TP=1, 2, 4` P2P) | — |
-| **Qwen4** (`HI2 v5` / `v6.0` / `v6.1` + MTP / DFlash2 + Vision) | Text, Image, MJPEG | 1, 2, or 4 GPUs | — |
+| **Qwen4** (`HI2 v5` / `v6.0` / `v6.1` + MTP / DFlash2 + GLP v3 + Vision) | Text, Image, MJPEG | 1, 2, or 4 GPUs | — |
+| **Qwen4** (`GGUF IQ4`) | Text | 1 GPU | — |
 | **LFM3-Omni** | Text, Image, Video, Audio, Speech | 1 GPU | `test` / `bench` |
 | **Vektor-1** | Text self-test | — | `test vektor1` |
 
@@ -68,15 +69,19 @@ zig build test --summary all
 # Direct from HuggingFace Hub (auto-packs .hix2pack)
 ./zig-out/bin/hix2 serve BlivionIaG/Inkling-2-Mini-HI2-3.5bpw --prune-safetensors --gpus 0
 
+# Direct from GGUF IQ4 checkpoint (auto-packs .gguf.hix2pack)
+./zig-out/bin/hix2 serve /path/to/Qwen4-35B-A3B-UD-IQ4_NL.gguf --gpus 0 --kv-cache int8
+
 # Or pre-pack locally
 ./zig-out/bin/hix2 pack /path/to/checkpoint /tmp/model.hix2pack --prune-safetensors
 ./zig-out/bin/hix2 serve /tmp/model.hix2pack --gpus 0 --kv-cache int8 --port 8000
 ```
 
 ```bash
+# Query the server (match "model" to the active id returned by GET /v1/models)
 curl -s http://localhost:8000/v1/chat/completions \
   -H "Content-Type: application/json" \
-  -d '{"model":"BlivionIaG/Inkling-2-Mini-HI2-3.5bpw","max_tokens":64,"messages":[{"role":"user","content":"Hello hix2"}]}'
+  -d '{"model":"Qwen4-35B-A3B-UD-IQ4_NL.gguf","max_tokens":64,"messages":[{"role":"user","content":"Hello hix2"}]}'
 ```
 
 Subcommands: `serve`, `pack`, `test`, `bench`. CLI flags override env vars; see [docs/MANUAL.md](docs/MANUAL.md).
@@ -88,7 +93,9 @@ Verified with `0B` register scratch, `0 ms` KFD evictions, and no ROCm libraries
 | Workload | V620 (`gfx1030`) | RX 7900 XTX (`gfx1100`) | Notes |
 |---|---:|---:|---|
 | **Qwen3.8-Flash-Next (`HI2 v6.1 3.9bpw`, `TP=4`)** cold prefill `64K / 128K / 256K` | **`5,003 / 4,870 / 4,592 tok/s`** GPU (`4,772 / 4,668 / 4,421` wall `0,1,2,3`; `4,947 / 4,805 / 4,533` GPU `0,2,6,7`) | — | `PRs #119–#135`, 4× V620, `int8` KV, exact `64K`/`128K`/`256K` needle, `evicted=0 ms` |
-| **Qwen3.8-Flash-Next (`HI2 v6.1 3.9bpw`, `TP=4`)** decode `c=1 / c=4 / c=8` (`T=0`) | **`138.1–180.7`** pure dec `c=1` (`135.2–165.9` e2e `0,1,2,3`; `137.5–179.6` pure dec `0,2,6,7`) / **`140.2`** `c=4` / **`219.6 tok/s`** `c=8` agg | — | `PRs #121–#142`, persistent verify+MTP mega (`144`-CTA GDN/MoE/LM, `22.51 ms/step` mean GPU, `M6->M7` fused P2P, CTA-0 VRAM PLE staging, `c=4/8` `HIX2_MTP_BATCH_SPEC=0`), `evicted=0 ms` |
+| **Qwen3.8-Flash-Next (`HI2 v6.1 3.9bpw`, `TP=4`)** decode `c=1 / c=4 / c=8` (`T=0`) | **`153.35–185.36`** pure dec `c=1` (`144.46–170.52` e2e `0,1,2,3`; `184.41` `math256` `0,2,6,7`) / **`146.24`** `c=4` agg (`p95 89.41 ms`) / **`219.6 tok/s`** `c=8` agg | — | `PRs #121–#147`, persistent verify+MTP mega (`144`-CTA GDN/QSA/MoE/LM slices, `LDS<=16 KiB` MTP `pad=2` post+draft fusion, `M6->M7` fused P2P, CTA-0 VRAM PLE staging), `evicted=0 ms` |
+| **Qwen4-35B-A3B (`HI2 v6`, `TP=1`)** `BENCHMARKING.md` suite | **`3,353 / 3,378 / 3,289 tok/s`** cold pf `16K/64K/128K` / **`54.77`** `c=4 4K` agg (`p95 75.48 ms`) | — | `PR #150` (`cid=9` `bn128` + grouped GEMV, `int8` KV, `64K`/`128K` needles pass, mixed `887.35` pf / `71.09 ms` ITL p50), `evicted=0 ms` |
+| **Qwen4-35B-A3B (`GGUF UD-IQ4_NL`, `TP=1`)** `BENCHMARKING.md` suite | **`115.72 / 78.29`** `math512/code512` (`63.66/65.38` MTP off) / **`1,711 / 1,687 / 1,669 tok/s`** cold pf `16K/64K/128K` | — | `PR #149` (unified `IQ4` HIX2-KIR, `int8` KV, vs `llama.cpp` `59.37` dec & `1,384/952/669` pf, `128K` needle pass), `evicted=0 ms` |
 | **Qwen4-35B-A3B (`HI2 v5 4bpw`)** decode `c=1` (`T=0`) | **`87.9 tok/s`** (`11.38 ms/tok`; `14.18 ms/tok` `NO_MEGA`) | **`160.4 tok/s`** (`6.23 ms/tok`; `8.51 ms/tok` `NO_MEGA`) | `PR #95` ABBA, `0/34` diffs, `evicted=0 ms` |
 | **Qwen4-35B-A3B** MTP Spec Decode (`v5` / `v6.0`) | **`113.18 tok/s`** `K=2` (`8.84 ms/tok`, `1.31x`) / **`74.92 tok/s`** `v6.0` | **`212.58 tok/s`** `K=3` (`4.70 ms/tok`, `1.30x`; `K=2` `211.7`) | `PR #90` (`7265c5d`), `64/64` exact greedy, `0 ms` evict |
 | **Qwen4-35B-A3B (`4bpw`)** cold prefill `4K / 16K / 32K` | **`2,910 / 2,744 / 2,712 tok/s`** (`1.37s / 5.79s / 11.73s` TTFT) | **`6,531 / 5,913 / 5,673 tok/s`** (`0.63s / 2.75s / 5.73s` TTFT) | `PR #95` ABBA, `int8` KV, `evicted=0 ms` |
@@ -112,6 +119,7 @@ Full receipts and methodology: [docs/BENCHMARKS.md](docs/BENCHMARKS.md).
 - [docs/ARCHITECTURE.md](docs/ARCHITECTURE.md) — HAL, `/dev/kfd` AQL, HI2 layout, megakernel, P2P TP
 - [docs/KIR_SPEC.md](docs/KIR_SPEC.md) — HIX2-KIR specification, 3-tier verification (CFG/HB, CompileIQ autotune, Lean 4 proofs), and Pure-Zig build/runtime architecture
 - [docs/BENCHMARKS.md](docs/BENCHMARKS.md) — Full benchmark matrices and parity receipts
+- [BENCHMARKING.md](BENCHMARKING.md) — Serving benchmark standard, workload suite, and ABBA/KFD invariants
 - [docs/DFLASH2_FEASIBILITY.md](docs/DFLASH2_FEASIBILITY.md) — Qwen4 MTP & DFlash2 speculative decoding architecture and tradeoffs
 - [docs/LFM3_OMNI.md](docs/LFM3_OMNI.md) — LFM3-Omni multimodal and speech pipeline
 - [docs/RDNA1_ISA_QUICKREF.md](docs/RDNA1_ISA_QUICKREF.md) · [RDNA2](docs/RDNA2_ISA_QUICKREF.md) · [RDNA3](docs/RDNA3_ISA_QUICKREF.md) · [RDNA3.5](docs/RDNA35_ISA_QUICKREF.md) — ISA quick references

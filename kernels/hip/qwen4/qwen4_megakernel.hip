@@ -2848,12 +2848,11 @@ __device__ __forceinline__ void qwen4_hc_sublayer_in_unified(
                         #pragma nounroll
                         for (uint32_t k0 = 0u; k0 < hch_i8_v4; k0 += 256u) {
                             const uint32_t k_len = (k0 + 256u <= hch_i8_v4) ? 256u : (hch_i8_v4 - k0);
-                            #pragma nounroll
-                            for (uint32_t t = 0u; t < eff_m; ++t) {
-                                G_CPTR(uint4) src_t = reinterpret_cast<G_CPTR(uint4)>(sh_i8_va_ldg) + static_cast<uint64_t>(t) * hch_i8_v4 + k0;
-                                L_PTR(uint4) dst_t = smem.hc.s_x4 + t * 256u;
-                                for (uint32_t pk = tid; pk < k_len; pk += static_cast<uint32_t>(kMegaThreads)) {
-                                    dst_t[pk] = src_t[pk];
+                            if (tid < k_len) {
+                                #pragma nounroll
+                                for (uint32_t t = 0u; t < eff_m; ++t) {
+                                    G_CPTR(uint4) src_t = reinterpret_cast<G_CPTR(uint4)>(sh_i8_va_ldg) + static_cast<uint64_t>(t) * hch_i8_v4 + k0;
+                                    smem.hc.s_x4[t * 256u + tid] = src_t[tid];
                                 }
                             }
                             uint4 wv_cur = (r_valid && p_start < k_len) ? hix2_load_u4_slc(&w_row[k0 + p_start]) : make_uint4(0u, 0u, 0u, 0u);
@@ -3919,6 +3918,7 @@ __device__ __forceinline__ void qwen4_qsa_idx_topk_select_cta0(
         s_hist, s_prefix_ok, s_thresh, s_gt_count);
 }
 
+template <bool Pow2R = false>
 __device__ __forceinline__ void qwen4_qsa_idx_topk_cta0(
     uint64_t q_idx_va,
     uint64_t k_comp_va,
@@ -3937,7 +3937,9 @@ __device__ __forceinline__ void qwen4_qsa_idx_topk_cta0(
     L_PTR(uint32_t) s_gt_count) {
     const uint32_t tid = phase_u32(static_cast<uint32_t>(threadIdx.x));
     const uint32_t seq_len_total = pos + 1u;
-    const uint32_t n_vis = seq_len_total / compress_ratio;
+    const uint32_t n_vis = Pow2R
+        ? (seq_len_total >> (31u - __clz(compress_ratio)))
+        : (seq_len_total / compress_ratio);
     G_PTR(uint32_t) sel_blocks = reinterpret_cast<G_PTR(uint32_t)>(sel_blocks_va);
     G_PTR(uint32_t) sel_counts = reinterpret_cast<G_PTR(uint32_t)>(sel_counts_va);
 
@@ -5497,12 +5499,17 @@ __device__ __forceinline__ void qwen4_megakernel_body(
                         }
                     } else {
                         const uint32_t tot_q = uniform_u32(m_tokens * i_h);
+                        const uint32_t r_shift_idx = 31u - __clz(R);
                         G_CPTR(uint16_t) q_ln = reinterpret_cast<G_CPTR(uint16_t)>(lay->qsa_idx_q_ln_va);
                         for (uint32_t base = cta * 2u; base < tot_q; base += mega_ctas * 2u) {
                             const uint32_t th = base + half;
                             const bool active = (th < tot_q);
-                            const uint32_t t = active ? (th / i_h) : 0u;
-                            const uint32_t by = active ? (th - t * i_h) : 0u;
+                            uint32_t t = 0u, by = th;
+                            if (active) {
+                                while (by >= i_h) { by -= i_h; ++t; }
+                            } else {
+                                by = 0u;
+                            }
                             float x0 = 0.0f, x1 = 0.0f;
                             uint16_t nw0 = 0u, nw1 = 0u;
                             if (active) {
@@ -5532,7 +5539,7 @@ __device__ __forceinline__ void qwen4_megakernel_body(
                             for (uint32_t t = 0u; t < m_tokens; ++t) {
                                 const uint32_t pos = pos_base + t;
                                 G_CPTR(uint16_t) qk_k = reinterpret_cast<G_CPTR(uint16_t)>(st->qsa_idx_qk_va) + (static_cast<uint64_t>(t) * (i_h + 1u) + i_h) * 128u;
-                                if ((pos % R) == (R - 1u)) {
+                                if ((pos & (R - 1u)) == (R - 1u)) {
                                     float mean0 = 0.0f, mean1 = 0.0f;
                                     if (half == 0u) {
                                         for (uint32_t u = 0u; u < R; ++u) {
@@ -5551,17 +5558,17 @@ __device__ __forceinline__ void qwen4_megakernel_body(
                                     if (half == 0u) {
                                         float r0 = a0 ? hix2_round_f16_f((x0k * inv_rms_k) * (1.0f + hix2_h_bits2f(k_ln[idx0]))) : 0.0f;
                                         float r1 = a1 ? hix2_round_f16_f((x1k * inv_rms_k) * (1.0f + hix2_h_bits2f(k_ln[idx1]))) : 0.0f;
-                                        const uint32_t base_pos = (pos / R) * R;
+                                        const uint32_t base_pos = (pos >> r_shift_idx) << r_shift_idx;
                                         const uint32_t rope_pos = static_cast<uint32_t>(static_cast<int32_t>(base_pos) + s_loop.rope_delta);
                                         apply_partial_neox_rope_128(htid, rope_pos, rot_dim, rope_theta, r0, r1);
-                                        const uint32_t blk = pos / R;
+                                        const uint32_t blk = pos >> r_shift_idx;
                                         G_PTR(uint16_t) out_k = reinterpret_cast<G_PTR(uint16_t)>(sls->qsa_idx_k_comp_va) + static_cast<uint64_t>(blk) * 128u;
                                         if (a0) out_k[idx0] = hix2_f2h_bits(r0);
                                         if (a1) out_k[idx1] = hix2_f2h_bits(r1);
                                     }
                                 }
                                 if (tid < 128u) {
-                                    smem.qsa_prep.idx_ring[pos % R][tid] = qk_k[tid];
+                                    smem.qsa_prep.idx_ring[pos & (R - 1u)][tid] = qk_k[tid];
                                 }
                                 __syncthreads();
                                 if (tid < 128u) {
@@ -5586,15 +5593,9 @@ __device__ __forceinline__ void qwen4_megakernel_body(
                     const uint32_t mega_ctas = uniform_u32(st->mega_ctas);
                     const uint32_t pos_base = uniform_u32(s_loop.pos);
                     const uint32_t R = uniform_u32(st->indexer_compress_ratio);
+                    const uint32_t r_shift = 31u - __clz(R);
                     const uint32_t i_h = uniform_u32(st->indexer_n_heads);
                     const uint32_t i_d = uniform_u32(st->indexer_head_dim);
-                    const uint32_t h_q = uniform_u32(st->num_attention_heads);
-                    const uint32_t h_kv = uniform_u32(st->num_key_value_heads);
-                    const uint32_t D = uniform_u32(st->head_dim);
-                    const uint32_t rot_dim = uniform_u32(st->rotary_dim);
-                    const uint32_t blk_sz = uniform_u32(st->block_size);
-                    const float rope_theta = st->rope_theta;
-                    const float eps = st->rms_eps;
                     const bool do_sparse = (uniform_u32(s_loop.use_sparse) != 0u);
                     const uint32_t score_stride = MegaStateTraits<IsVerify>::qsa_score_stride(st);
 
@@ -5613,6 +5614,13 @@ __device__ __forceinline__ void qwen4_megakernel_body(
                     };
 
                     auto run_qsa_prep = [&](uint32_t c_off, uint32_t c_stride) {
+                        const uint32_t h_q = uniform_u32(st->num_attention_heads);
+                        const uint32_t h_kv = uniform_u32(st->num_key_value_heads);
+                        const uint32_t D = uniform_u32(st->head_dim);
+                        const uint32_t rot_dim = uniform_u32(st->rotary_dim);
+                        const uint32_t blk_sz = uniform_u32(st->block_size);
+                        const float rope_theta = st->rope_theta;
+                        const float eps = st->rms_eps;
                         const uint32_t half = tid >> 7;
                         const uint32_t htid = tid & 127u;
                         const uint32_t hwave = htid >> 5;
@@ -5625,13 +5633,24 @@ __device__ __forceinline__ void qwen4_megakernel_body(
                         const uint32_t qg_stride = uniform_u32(h_q * 2u * D);
                         const uint32_t n_heads_tot = uniform_u32(h_q + h_kv);
                         const uint32_t tot_th = uniform_u32(m_tokens * n_heads_tot);
-                        const uint64_t pool_stride = static_cast<uint64_t>(h_kv) * blk_sz * 256u;
+                        const uint32_t blk_shift_p = 31u - __clz(blk_sz);
+                        const uint32_t pool_recs_p = h_kv * blk_sz;
+                        const uint32_t pool_stride_p = pool_recs_p * 256u;
 
                         for (uint32_t base = c_off * 2u; base < tot_th; base += c_stride * 2u) {
                             const uint32_t th = base + half;
                             const bool active = (th < tot_th);
-                            const uint32_t t = active ? (th / n_heads_tot) : 0u;
-                            const uint32_t by = active ? (th - t * n_heads_tot) : 0u;
+                            uint32_t t = 0u, by = th;
+                            if (active) {
+                                if constexpr (IsVerify) {
+                                    while (by >= n_heads_tot) { by -= n_heads_tot; ++t; }
+                                } else {
+                                    t = th / n_heads_tot;
+                                    by = th - t * n_heads_tot;
+                                }
+                            } else {
+                                by = 0u;
+                            }
                             const bool is_q = (by < h_q);
                             float x0 = 0.0f, x1 = 0.0f;
                             uint16_t nw0 = 0u, nw1 = 0u;
@@ -5673,11 +5692,11 @@ __device__ __forceinline__ void qwen4_megakernel_body(
                                 } else {
                                     const uint32_t kh = by - h_q;
                                     G_CPTR(uint16_t) v_ptr = reinterpret_cast<G_CPTR(uint16_t)>(st->qsa_v_va) + static_cast<uint64_t>(t) * kv_stride + static_cast<uint64_t>(kh) * 256u;
-                                    const uint32_t blk = reinterpret_cast<G_CPTR(uint32_t)>(sls->qsa_block_table_va)[pos / blk_sz];
-                                    const uint32_t slot = pos % blk_sz;
-                                    const uint64_t pool_recs = static_cast<uint64_t>(h_kv) * blk_sz;
+                                    const uint32_t blk_idx = IsVerify ? (pos >> blk_shift_p) : (pos / blk_sz);
+                                    const uint32_t blk = reinterpret_cast<G_CPTR(uint32_t)>(sls->qsa_block_table_va)[blk_idx];
+                                    const uint32_t slot = IsVerify ? (pos & (blk_sz - 1u)) : (pos % blk_sz);
                                     uint64_t lay_p_u = reinterpret_cast<uint64_t>(lay);
-                                    asm volatile("" : "+s"(lay_p_u));
+                                    if constexpr (!IsVerify) asm volatile("" : "+s"(lay_p_u));
                                     G_CPTR(Hix2Qwen4MegaLayerDesc) lay_p = reinterpret_cast<G_CPTR(Hix2Qwen4MegaLayerDesc)>(lay_p_u);
                                     const uint64_t host_va = uniform_u64(lay_p->qsa_kv_host_pool_va);
                                     const uint64_t pool_va = uniform_u64(lay_p->qsa_kv_pool_va);
@@ -5697,24 +5716,24 @@ __device__ __forceinline__ void qwen4_megakernel_body(
                                         }
                                     }
                                     if (uniform_u32(s_loop.kv_mode) == HIX2_KV_MODE_FP16) {
-                                        const uint64_t intra_off = (static_cast<uint64_t>(kh) * blk_sz + slot) * 256u;
+                                        const uint32_t intra_off = (kh * blk_sz + slot) * 256u;
                                         const uint16_t k0_bits = hix2_f2h_bits(r0);
                                         const uint16_t k1_bits = hix2_f2h_bits(r1);
                                         const uint16_t v0_bits = v_ptr[htid];
                                         const uint16_t v1_bits = v_ptr[htid + 128u];
                                         if (v_blk >= 0) {
-                                            const uint64_t dst_off = static_cast<uint64_t>(v_blk) * 2u * pool_stride + intra_off;
+                                            const uint64_t dst_off = static_cast<uint64_t>(v_blk) * 2u * pool_stride_p + intra_off;
                                             G_PTR(uint16_t) k_dst = reinterpret_cast<G_PTR(uint16_t)>(pool_va) + dst_off;
-                                            G_PTR(uint16_t) v_dst = k_dst + pool_stride;
+                                            G_PTR(uint16_t) v_dst = k_dst + pool_stride_p;
                                             k_dst[idx0] = k0_bits;
                                             k_dst[idx1] = k1_bits;
                                             v_dst[htid] = v0_bits;
                                             v_dst[htid + 128u] = v1_bits;
                                         }
                                         if (has_host) {
-                                            const uint64_t dst_off = static_cast<uint64_t>(blk) * 2u * pool_stride + intra_off;
+                                            const uint64_t dst_off = static_cast<uint64_t>(blk) * 2u * pool_stride_p + intra_off;
                                             G_PTR(uint16_t) k_dst_h = reinterpret_cast<G_PTR(uint16_t)>(host_va) + dst_off;
-                                            G_PTR(uint16_t) v_dst_h = k_dst_h + pool_stride;
+                                            G_PTR(uint16_t) v_dst_h = k_dst_h + pool_stride_p;
                                             k_dst_h[idx0] = k0_bits;
                                             k_dst_h[idx1] = k1_bits;
                                             v_dst_h[htid] = v0_bits;
@@ -5722,20 +5741,20 @@ __device__ __forceinline__ void qwen4_megakernel_body(
                                         }
                                     } else {
                                         constexpr uint64_t rec_bytes = 288ull;
-                                        const uint64_t intra_rec = static_cast<uint64_t>(kh) * blk_sz + slot;
+                                        const uint32_t intra_rec = kh * blk_sz + slot;
                                         G_PTR(uint8_t) k_rec = nullptr;
                                         G_PTR(uint8_t) v_rec = nullptr;
                                         if (v_blk >= 0) {
-                                            const uint64_t k_rec_idx = static_cast<uint64_t>(v_blk) * 2u * pool_recs + intra_rec;
+                                            const uint64_t k_rec_idx = static_cast<uint64_t>(v_blk) * 2u * pool_recs_p + intra_rec;
                                             k_rec = reinterpret_cast<G_PTR(uint8_t)>(pool_va) + k_rec_idx * rec_bytes;
-                                            v_rec = k_rec + pool_recs * rec_bytes;
+                                            v_rec = k_rec + static_cast<uint64_t>(pool_recs_p) * rec_bytes;
                                         }
                                         G_PTR(uint8_t) k_rec_h = nullptr;
                                         G_PTR(uint8_t) v_rec_h = nullptr;
                                         if (has_host) {
-                                            const uint64_t k_rec_idx_h = static_cast<uint64_t>(blk) * 2u * pool_recs + intra_rec;
+                                            const uint64_t k_rec_idx_h = static_cast<uint64_t>(blk) * 2u * pool_recs_p + intra_rec;
                                             k_rec_h = reinterpret_cast<G_PTR(uint8_t)>(host_va) + k_rec_idx_h * rec_bytes;
-                                            v_rec_h = k_rec_h + pool_recs * rec_bytes;
+                                            v_rec_h = k_rec_h + static_cast<uint64_t>(pool_recs_p) * rec_bytes;
                                         }
                                         hix2_kv_quant_group32_dual_write(r0, idx0 >> 5, idx0 & 31u, 256u, k_rec, k_rec_h);
                                         hix2_kv_quant_group32_dual_write(r1, idx1 >> 5, idx1 & 31u, 256u, k_rec, k_rec_h);
@@ -5819,11 +5838,11 @@ __device__ __forceinline__ void qwen4_megakernel_body(
                     } else {
                         run_qsa_prep(cta, mega_ctas);
                         if (do_sparse) {
-                            const uint32_t max_vis = (pos_base + m_tokens) / R;
+                            const uint32_t max_vis = (pos_base + m_tokens) >> r_shift;
                             if (max_vis > st->max_sel_blocks && i_h <= 4u && mega_ctas > m_tokens) {
                                 mega_grid_sync<true, false, false, true, IS_TP>(state_va, &s_loop.step_gen);
                                 for (uint32_t t = 0u; t < m_tokens; ++t) {
-                                    const uint32_t n_vis = (pos_base + t + 1u) / R;
+                                    const uint32_t n_vis = (pos_base + t + 1u) >> r_shift;
                                     if (n_vis <= st->max_sel_blocks) continue;
                                     const uint32_t total_q4 = i_h * 16u;
                                     G_CPTR(uint4) q4_src = reinterpret_cast<G_CPTR(uint4)>(st->qsa_idx_q_va + static_cast<uint64_t>(t) * i_h * i_d * 2ull);
@@ -5855,7 +5874,7 @@ __device__ __forceinline__ void qwen4_megakernel_body(
                                 mega_grid_sync<true, false, false, true, IS_TP>(state_va, &s_loop.step_gen);
                                 if (cta < m_tokens) {
                                     const uint32_t t = cta;
-                                    const uint32_t n_vis = (pos_base + t + 1u) / R;
+                                    const uint32_t n_vis = (pos_base + t + 1u) >> r_shift;
                                     const uint64_t sb_t = st->qsa_sel_blocks_va + static_cast<uint64_t>(t) * st->max_sel_blocks * 4ull;
                                     const uint64_t sc_t = st->qsa_sel_counts_va + static_cast<uint64_t>(t) * 4ull;
                                     if (n_vis <= st->max_sel_blocks) {
@@ -5872,7 +5891,7 @@ __device__ __forceinline__ void qwen4_megakernel_body(
                             } else {
                                 mega_grid_sync<true, false, false, true, IS_TP>(state_va, &s_loop.step_gen);
                                 for (uint32_t t = cta; t < m_tokens; t += mega_ctas) {
-                                    qwen4_qsa_idx_topk_cta0(
+                                    qwen4_qsa_idx_topk_cta0<true>(
                                         st->qsa_idx_q_va + static_cast<uint64_t>(t) * i_h * i_d * 2ull,
                                         sls->qsa_idx_k_comp_va,
                                         st->qsa_scores_va + static_cast<uint64_t>(t) * score_stride * 4ull,
@@ -5888,6 +5907,8 @@ __device__ __forceinline__ void qwen4_megakernel_body(
                     mega_grid_sync<true, true, false, IsVerify, IS_TP>(state_va, &s_loop.step_gen);
 
                     if (uniform_u64(lay->qsa_kv_host_pool_va) != 0ull) {
+                        const uint32_t h_kv_cp = uniform_u32(st->num_key_value_heads);
+                        const uint32_t blk_sz_cp = uniform_u32(st->block_size);
                         if (cta == 0u) {
                             qwen4_mega_qsa_kv_resolve_cta0<IsVerify>(
                                 lay,
@@ -5898,13 +5919,13 @@ __device__ __forceinline__ void qwen4_megakernel_body(
                                 m_tokens,
                                 do_sparse ? 1u : 0u,
                                 R,
-                                blk_sz,
+                                blk_sz_cp,
                                 st->max_sel_blocks);
                         }
                         mega_grid_sync<true, true, false, IsVerify, IS_TP>(state_va, &s_loop.step_gen);
                         const uint32_t kv_mode_u = uniform_u32(s_loop.kv_mode);
                         const uint32_t rec_b = (kv_mode_u == HIX2_KV_MODE_FP16) ? (256u * 2u) : 288u;
-                        const uint32_t bbytes = blk_sz * h_kv * 2u * rec_b;
+                        const uint32_t bbytes = blk_sz_cp * h_kv_cp * 2u * rec_b;
                         qwen4_mega_qsa_kv_copy_misses(
                             lay,
                             cta,
@@ -5929,13 +5950,13 @@ __device__ __forceinline__ void qwen4_megakernel_body(
                     const float attn_scale = st->qsa_attn_scale;
                     const uint32_t gqa_ratio = h_q / h_kv;
                     const uint64_t pool_recs = static_cast<uint64_t>(h_kv) * blk_sz;
+                    const uint32_t pool_recs32 = h_kv * blk_sz;
                     const bool blk16 = (blk_sz == 16u);
                     constexpr float kLog2E = 1.4426950408889634f;
                     constexpr float kLn2 = 0.6931471805599453f;
-                    const uint32_t q_stride = uniform_u32(h_q * 256u);
 
                     uint64_t lay_a_u = reinterpret_cast<uint64_t>(lay);
-                    asm volatile("" : "+s"(lay_a_u));
+                    if constexpr (!IsVerify) asm volatile("" : "+s"(lay_a_u));
                     G_CPTR(Hix2Qwen4MegaLayerDesc) lay_a = reinterpret_cast<G_CPTR(Hix2Qwen4MegaLayerDesc)>(lay_a_u);
                     G_CPTR(uint32_t) blk_tbl = reinterpret_cast<G_CPTR(uint32_t)>(sls->qsa_block_table_va);
                     G_CPTR(uint8_t) kv_pool_bytes = reinterpret_cast<G_CPTR(uint8_t)>(uniform_u64(lay_a->qsa_kv_pool_va));
@@ -5947,36 +5968,67 @@ __device__ __forceinline__ void qwen4_megakernel_body(
 
                     auto run_qsa_wave = [&](auto fp16_tag) {
                         constexpr bool IsFp16 = decltype(fp16_tag)::value;
+                        const uint32_t r_shift = 31u - __clz(R);
                         if (span >= 128u) {
-                            const uint32_t raw_sp = span / 64u;
+                            const uint32_t raw_sp = span >> 6;
                             const uint32_t n_splits = (raw_sp < 2u) ? 2u : ((raw_sp > 32u) ? 32u : raw_sp);
                             const uint32_t mh = h_q * n_splits;
                             const uint32_t total_work = uniform_u32(m_tokens * mh);
 
                             for (uint32_t wid = global_wave; wid < total_work; wid += total_waves) {
-                                const uint32_t t = IsVerify ? (wid / mh) : 0u;
-                                const uint32_t rem = IsVerify ? (wid - t * mh) : wid;
-                                const uint32_t sp = rem / h_q;
-                                const uint32_t h = rem - sp * h_q;
-                                const uint32_t kh = h / gqa_ratio;
+                                uint32_t t = 0u, rem = wid;
+                                if constexpr (IsVerify) {
+                                    while (rem >= mh) { rem -= mh; ++t; }
+                                }
+                                uint32_t sp = 0u, h = rem;
+                                if constexpr (IsVerify) {
+                                    while (h >= h_q) { h -= h_q; ++sp; }
+                                } else {
+                                    sp = rem / h_q;
+                                    h = rem - sp * h_q;
+                                }
+                                uint32_t kh = 0u;
+                                if constexpr (IsVerify) {
+                                    uint32_t hr = h;
+                                    while (hr >= gqa_ratio) { hr -= gqa_ratio; ++kh; }
+                                } else {
+                                    kh = h / gqa_ratio;
+                                }
                                 const uint32_t pos = pos_base + t;
                                 const uint32_t seq_len_t = pos + 1u;
-                                G_CPTR(uint32_t) sb = reinterpret_cast<G_CPTR(uint32_t)>(st->qsa_sel_blocks_va + static_cast<uint64_t>(t) * st->max_sel_blocks * 4ull);
-                                const uint32_t n_sel = is_sp ? reinterpret_cast<G_CPTR(uint32_t)>(st->qsa_sel_counts_va)[t] : 0u;
+                                G_CPTR(StateT) st_pre = IsVerify ? uniform_st_t<IsVerify>(hix2_uniform_u64<true>(s_loop.state_va)) : st;
+                                G_CPTR(uint32_t) sb = reinterpret_cast<G_CPTR(uint32_t)>(st_pre->qsa_sel_blocks_va + static_cast<uint64_t>(t) * st_pre->max_sel_blocks * 4ull);
+                                const uint32_t n_sel = is_sp ? reinterpret_cast<G_CPTR(uint32_t)>(st_pre->qsa_sel_counts_va)[t] : 0u;
                                 const uint32_t sel_items = n_sel * R;
-                                const uint32_t tail_start = (seq_len_t / R) * R;
+                                const uint32_t tail_start = IsVerify ? ((seq_len_t >> r_shift) << r_shift) : ((seq_len_t / R) * R);
                                 const uint32_t tail_len = (seq_len_t > tail_start) ? (seq_len_t - tail_start) : 0u;
                                 const uint32_t total_items = is_sp ? (sel_items + tail_len) : seq_len_t;
-                                const uint32_t chunk = (total_items + n_splits - 1u) / n_splits;
+                                uint32_t chunk;
+                                if constexpr (IsVerify) {
+                                    if (n_splits == 32u) {
+                                        chunk = (total_items + 31u) >> 5;
+                                    } else {
+                                        uint32_t rem_c = total_items + n_splits - 1u;
+                                        uint32_t q = 0u;
+                                        const uint32_t ns16 = n_splits << 4;
+                                        while (rem_c >= ns16) { rem_c -= ns16; q += 16u; }
+                                        const uint32_t ns4 = n_splits << 2;
+                                        while (rem_c >= ns4) { rem_c -= ns4; q += 4u; }
+                                        while (rem_c >= n_splits) { rem_c -= n_splits; ++q; }
+                                        chunk = q;
+                                    }
+                                } else {
+                                    chunk = (total_items + n_splits - 1u) / n_splits;
+                                }
                                 const uint32_t start = sp * chunk;
                                 const uint32_t end = (start + chunk < total_items) ? (start + chunk) : total_items;
 
-                                const uint4 q4 = reinterpret_cast<G_CPTR(uint4)>(st->qsa_q_va + (static_cast<uint64_t>(t) * q_stride + static_cast<uint64_t>(h) * 256u) * 2ull)[lane];
+                                const uint4 q4 = reinterpret_cast<G_CPTR(uint4)>(st_pre->qsa_q_va + (static_cast<uint64_t>(t) * h_q + h) * 512ull)[lane];
                                 float m_i_log2 = -1.0e30f;
                                 float l_i = 0.0f;
                                 float acc[8] = {0.0f, 0.0f, 0.0f, 0.0f, 0.0f, 0.0f, 0.0f, 0.0f};
 
-                                uint32_t si = (is_sp && start < sel_items) ? (start / R) : 0u;
+                                uint32_t si = (is_sp && start < sel_items) ? (IsVerify ? (start >> r_shift) : (start / R)) : 0u;
                                 uint32_t u = (is_sp && start < sel_items) ? (start - si * R) : 0u;
                                 uint32_t cur_sb_base = (is_sp && start < sel_items) ? (sb[si] * R) : 0u;
                                 for (uint32_t idx = start; idx < end; ++idx) {
@@ -5990,33 +6042,38 @@ __device__ __forceinline__ void qwen4_megakernel_body(
                                             ++si;
                                             if (idx + 1u < end && idx + 1u < sel_items) cur_sb_base = sb[si] * R;
                                         }
-                                        if (kp > pos || kp >= seq_len_t) continue;
+                                        if (kp > pos) continue;
                                     } else {
                                         kp = tail_start + (idx - sel_items);
                                     }
-                                    hix2_qwen4_qsa_attend_pos_w32<!IsFp16>(
+                                    hix2_qwen4_qsa_attend_pos_w32<!IsFp16, IsVerify>(
                                         kp, kh, static_cast<int>(lane), blk_sz, blk16, IsFp16, attn_scale, q4,
-                                        pool_recs, blk_tbl, kv_pool_bytes, m_i_log2, l_i, acc, qsa_kv_res_va);
+                                        IsVerify ? static_cast<uint64_t>(pool_recs32) : pool_recs,
+                                        blk_tbl, kv_pool_bytes, m_i_log2, l_i, acc, qsa_kv_res_va);
                                 }
 
                                 const uint64_t hs_idx = (static_cast<uint64_t>(t) * h_q + h) * n_splits + sp;
+                                G_CPTR(StateT) st_post = IsVerify ? uniform_st_t<IsVerify>(hix2_uniform_u64<true>(s_loop.state_va)) : st;
                                 if (lane == 0u) {
-                                    G_PTR(float) ml = reinterpret_cast<G_PTR(float)>(st->qsa_split_ml_va) + hs_idx * 2u;
+                                    G_PTR(float) ml = reinterpret_cast<G_PTR(float)>(st_post->qsa_split_ml_va) + hs_idx * 2u;
                                     ml[0] = (l_i > 0.0f) ? (m_i_log2 * kLn2) : -1.0e30f;
                                     ml[1] = l_i;
                                 }
-                                G_PTR(f32x4) pacc4 = reinterpret_cast<G_PTR(f32x4)>(st->qsa_split_acc_va + (hs_idx * 256u + static_cast<uint64_t>(lane) * 8u) * 4ull);
+                                G_PTR(f32x4) pacc4 = reinterpret_cast<G_PTR(f32x4)>(st_post->qsa_split_acc_va + (hs_idx * 256u + static_cast<uint64_t>(lane) * 8u) * 4ull);
                                 pacc4[0] = f32x4{acc[0], acc[1], acc[2], acc[3]};
                                 pacc4[1] = f32x4{acc[4], acc[5], acc[6], acc[7]};
                             }
-                            mega_grid_sync<true, false, false, IsVerify, IS_TP>(state_va, &s_loop.step_gen);
+                            G_CPTR(StateT) st_cmb = IsVerify ? uniform_st_t<IsVerify>(hix2_uniform_u64<true>(s_loop.state_va)) : st;
+                            mega_grid_sync<true, false, false, IsVerify, IS_TP>(reinterpret_cast<uint64_t>(st_cmb), &s_loop.step_gen);
 
                             const uint32_t tot_mh_q = uniform_u32(m_tokens * h_q);
                             for (uint32_t th = global_wave; th < tot_mh_q; th += total_waves) {
-                                const uint32_t t = IsVerify ? (th / h_q) : 0u;
-                                const uint32_t h = IsVerify ? (th - t * h_q) : th;
+                                uint32_t t = 0u, h = th;
+                                if constexpr (IsVerify) {
+                                    while (h >= h_q) { h -= h_q; ++t; }
+                                }
                                 const uint64_t base_hs = (static_cast<uint64_t>(t) * h_q + h) * n_splits;
-                                G_CPTR(float) ml_base = reinterpret_cast<G_CPTR(float)>(st->qsa_split_ml_va) + base_hs * 2u;
+                                G_CPTR(float) ml_base = reinterpret_cast<G_CPTR(float)>(st_cmb->qsa_split_ml_va) + base_hs * 2u;
 
                                 float g_m = -1.0e30f;
                                 for (uint32_t sp = 0u; sp < n_splits; ++sp) {
@@ -6033,7 +6090,7 @@ __device__ __forceinline__ void qwen4_megakernel_body(
                                         const float w = hw_exp2_f32((m_s - g_m) * kLog2E);
                                         tot_l += w * l_s;
                                         G_CPTR(f32x4) pa4 = reinterpret_cast<G_CPTR(f32x4)>(
-                                            st->qsa_split_acc_va + ((base_hs + sp) * 256u + static_cast<uint64_t>(lane) * 8u) * 4ull);
+                                            st_cmb->qsa_split_acc_va + ((base_hs + sp) * 256u + static_cast<uint64_t>(lane) * 8u) * 4ull);
                                         const f32x4 v0 = pa4[0];
                                         const f32x4 v1 = pa4[1];
                                         a[0] += w * v0[0]; a[1] += w * v0[1]; a[2] += w * v0[2]; a[3] += w * v0[3];
@@ -6041,27 +6098,36 @@ __device__ __forceinline__ void qwen4_megakernel_body(
                                     }
                                 }
                                 const float inv_l = (tot_l > 0.0f) ? __builtin_amdgcn_rcpf(tot_l) : 0.0f;
-                                const uint64_t elem_off = static_cast<uint64_t>(t) * q_stride + static_cast<uint64_t>(h) * 256ull;
+                                const uint64_t elem_off = (static_cast<uint64_t>(t) * h_q + h) * 256ull;
                                 hix2_qwen4_qsa_gate_store_w32(
-                                    st->qsa_gate_va, st->qsa_attn_out_va, elem_off,
+                                    st_cmb->qsa_gate_va, st_cmb->qsa_attn_out_va, elem_off,
                                     static_cast<int>(lane), inv_l, a);
                             }
                         } else {
                             const uint32_t tot_mh_q = uniform_u32(m_tokens * h_q);
                             for (uint32_t th = global_wave; th < tot_mh_q; th += total_waves) {
-                                const uint32_t t = IsVerify ? (th / h_q) : 0u;
-                                const uint32_t h = IsVerify ? (th - t * h_q) : th;
-                                const uint32_t kh = h / gqa_ratio;
+                                uint32_t t = 0u, h = th;
+                                if constexpr (IsVerify) {
+                                    while (h >= h_q) { h -= h_q; ++t; }
+                                }
+                                uint32_t kh = 0u;
+                                if constexpr (IsVerify) {
+                                    uint32_t hr = h;
+                                    while (hr >= gqa_ratio) { hr -= gqa_ratio; ++kh; }
+                                } else {
+                                    kh = h / gqa_ratio;
+                                }
                                 const uint32_t pos = pos_base + t;
                                 const uint32_t seq_len_t = pos + 1u;
-                                G_CPTR(uint32_t) sb = reinterpret_cast<G_CPTR(uint32_t)>(st->qsa_sel_blocks_va + static_cast<uint64_t>(t) * st->max_sel_blocks * 4ull);
-                                const uint32_t n_sel = is_sp ? reinterpret_cast<G_CPTR(uint32_t)>(st->qsa_sel_counts_va)[t] : 0u;
+                                G_CPTR(StateT) st_pre = IsVerify ? uniform_st_t<IsVerify>(hix2_uniform_u64<true>(s_loop.state_va)) : st;
+                                G_CPTR(uint32_t) sb = reinterpret_cast<G_CPTR(uint32_t)>(st_pre->qsa_sel_blocks_va + static_cast<uint64_t>(t) * st_pre->max_sel_blocks * 4ull);
+                                const uint32_t n_sel = is_sp ? reinterpret_cast<G_CPTR(uint32_t)>(st_pre->qsa_sel_counts_va)[t] : 0u;
                                 const uint32_t sel_items = n_sel * R;
-                                const uint32_t tail_start = (seq_len_t / R) * R;
+                                const uint32_t tail_start = IsVerify ? ((seq_len_t >> r_shift) << r_shift) : ((seq_len_t / R) * R);
                                 const uint32_t tail_len = (seq_len_t > tail_start) ? (seq_len_t - tail_start) : 0u;
                                 const uint32_t total_items = is_sp ? (sel_items + tail_len) : seq_len_t;
-                                const uint64_t elem_off = static_cast<uint64_t>(t) * q_stride + static_cast<uint64_t>(h) * 256ull;
-                                const uint4 q4 = reinterpret_cast<G_CPTR(uint4)>(st->qsa_q_va + elem_off * 2ull)[lane];
+                                const uint64_t elem_off = (static_cast<uint64_t>(t) * h_q + h) * 256ull;
+                                const uint4 q4 = reinterpret_cast<G_CPTR(uint4)>(st_pre->qsa_q_va + elem_off * 2ull)[lane];
                                 float m_i_log2 = -1.0e30f;
                                 float l_i = 0.0f;
                                 float acc[8] = {0.0f, 0.0f, 0.0f, 0.0f, 0.0f, 0.0f, 0.0f, 0.0f};
@@ -6080,18 +6146,20 @@ __device__ __forceinline__ void qwen4_megakernel_body(
                                             ++si;
                                             if (idx + 1u < sel_items) cur_sb_base = sb[si] * R;
                                         }
-                                        if (kp > pos || kp >= seq_len_t) continue;
+                                        if (kp > pos) continue;
                                     } else {
                                         kp = tail_start + (idx - sel_items);
                                     }
-                                    hix2_qwen4_qsa_attend_pos_w32<!IsFp16>(
+                                    hix2_qwen4_qsa_attend_pos_w32<!IsFp16, IsVerify>(
                                         kp, kh, static_cast<int>(lane), blk_sz, blk16, IsFp16, attn_scale, q4,
-                                        pool_recs, blk_tbl, kv_pool_bytes, m_i_log2, l_i, acc, qsa_kv_res_va);
+                                        IsVerify ? static_cast<uint64_t>(pool_recs32) : pool_recs,
+                                        blk_tbl, kv_pool_bytes, m_i_log2, l_i, acc, qsa_kv_res_va);
                                 }
 
+                                G_CPTR(StateT) st_post = IsVerify ? uniform_st_t<IsVerify>(hix2_uniform_u64<true>(s_loop.state_va)) : st;
                                 const float inv_l = (l_i > 0.0f) ? __builtin_amdgcn_rcpf(l_i) : 0.0f;
                                 hix2_qwen4_qsa_gate_store_w32(
-                                    st->qsa_gate_va, st->qsa_attn_out_va, elem_off,
+                                    st_post->qsa_gate_va, st_post->qsa_attn_out_va, elem_off,
                                     static_cast<int>(lane), inv_l, acc);
                             }
                         }
@@ -6101,8 +6169,9 @@ __device__ __forceinline__ void qwen4_megakernel_body(
                     } else {
                         run_qsa_wave(Hix2BoolTag<false>{});
                     }
-                    mega_grid_sync<true, false, false, IsVerify, IS_TP>(state_va, &s_loop.step_gen);
-                    hix2_qwen4_prof_mark<EnableProfile, StateT>(state_va, 7u, cta, tid);
+                    const uint64_t q4_end_st_va = IsVerify ? hix2_uniform_u64<true>(s_loop.state_va) : state_va;
+                    mega_grid_sync<true, false, false, IsVerify, IS_TP>(q4_end_st_va, &s_loop.step_gen);
+                    hix2_qwen4_prof_mark<EnableProfile, StateT>(q4_end_st_va, 7u, cta, tid);
                     if (tid == 0u) {
                         s_loop.phase = 5u;
                         s_loop.run_gem = 0u;

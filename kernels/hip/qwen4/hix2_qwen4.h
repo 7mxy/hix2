@@ -142,7 +142,7 @@ __device__ __forceinline__ void hix2_qwen4_qsa_online_accum_i8_w32(
     m_i_log2 = new_m;
 }
 
-template <bool SupportInt8 = true>
+template <bool SupportInt8 = true, bool Pow2Blk = false>
 __device__ __forceinline__ void hix2_qwen4_qsa_attend_pos_w32(
     uint32_t kp,
     uint32_t kh,
@@ -159,14 +159,23 @@ __device__ __forceinline__ void hix2_qwen4_qsa_attend_pos_w32(
     float& l_i,
     float (&acc)[8],
     uint64_t kv_res_va = 0ull) {
-    uint32_t pb = blk_tbl[blk16 ? (kp >> 4) : (kp / block_size)];
+    uint32_t blk_idx, ps;
+    if constexpr (Pow2Blk) {
+        const uint32_t blk_shift = 31u - __clz(block_size);
+        blk_idx = kp >> blk_shift;
+        ps = kp & (block_size - 1u);
+    } else {
+        blk_idx = blk16 ? (kp >> 4) : (kp / block_size);
+        ps = blk16 ? (kp & 15u) : (kp % block_size);
+    }
+    uint32_t pb = blk_tbl[blk_idx];
     if (kv_res_va != 0ull) {
         const int32_t m = reinterpret_cast<G_CPTR(int32_t)>(kv_res_va)[pb];
         pb = (m >= 0) ? static_cast<uint32_t>(m) : 0u;
     }
-    const uint32_t ps = blk16 ? (kp & 15u) : (kp % block_size);
-    const uint64_t rec_idx = static_cast<uint64_t>(pb) * 2u * pool_recs +
-                             static_cast<uint64_t>(kh) * block_size + ps;
+    const uint64_t rec_idx = Pow2Blk
+        ? static_cast<uint64_t>(pb * (2u * static_cast<uint32_t>(pool_recs)) + kh * block_size + ps)
+        : (static_cast<uint64_t>(pb) * 2u * pool_recs + static_cast<uint64_t>(kh) * block_size + ps);
     if (!SupportInt8 || is_fp16) {
         G_CPTR(uint16_t) k_src = reinterpret_cast<G_CPTR(uint16_t)>(kv_pool_bytes) + rec_idx * 256u;
         G_CPTR(uint16_t) v_src = k_src + pool_recs * 256u;

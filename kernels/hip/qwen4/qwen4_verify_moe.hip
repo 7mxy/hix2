@@ -13,16 +13,6 @@ namespace {
 static constexpr uint32_t kMoeMaxUniq = HIX2_QWEN4_VERIFY_MAX_UNIQ_EXPERTS;
 static constexpr uint32_t kMoeChunkCap = 160u;
 
-template <bool C, typename T, typename F>
-struct MoeSelectType {
-    using type = T;
-};
-
-template <typename T, typename F>
-struct MoeSelectType<false, T, F> {
-    using type = F;
-};
-
 template <uint32_t MaxM>
 struct MoeVerifyMeta {
     static constexpr uint32_t kMaxPairs = MaxM * 16u;
@@ -63,6 +53,8 @@ union MoeVerifySmem {
         alignas(16) uint32_t x_u32[MaxM][kMoeChunkCap * 4u];
         uint32_t xrows[MaxM];
         uint32_t orows[MaxM];
+        uint32_t wave_tok_pack[8];
+        uint16_t wave_slot67[(MaxM > 6u) ? 8 : 1];
     } gemv;
     struct {
         union {
@@ -231,10 +223,10 @@ __device__ __forceinline__ void moe_verify_non_soa_gemv(
 
         uint32_t eid = 0u;
         uint32_t m_act = m_tokens;
-        uint32_t tok_pack = 0u;
-        using SlotPackT = typename MoeSelectType<(MaxM > 6u), uint64_t, uint32_t>::type;
-        SlotPackT slot_pack = 0;
+        uint32_t slot_pack = 0u;
         if (stage_all_any) {
+            uint32_t tok_pack = 0u;
+            uint16_t wave_s67 = 0u;
             if (is_grouped) {
                 eid = hix2_uniform_u32<false>(s_meta.uniq_eids[u]);
                 uint32_t m_rem = hix2_uniform_u32<false>(s_meta.uniq_masks[u]);
@@ -246,20 +238,26 @@ __device__ __forceinline__ void moe_verify_non_soa_gemv(
                     const uint32_t lds_slot = stage_all_ep
                         ? static_cast<uint32_t>(s_meta.pid_to_ep[s_meta.uniq_pairs[u * kMoeMaxM + tk]])
                         : tk;
-                    slot_pack |= (static_cast<SlotPackT>(lds_slot) << (cnt * 5u));
+                    if (cnt < 6u) {
+                        slot_pack |= (lds_slot << (cnt * 5u));
+                    } else if constexpr (MaxM > 6u) {
+                        wave_s67 |= static_cast<uint16_t>(lds_slot << ((cnt - 6u) * 5u));
+                    }
                     ++cnt;
                 }
                 m_act = cnt;
             } else {
+                tok_pack = (MaxM > 6u) ? 0x76543210u : 0x543210u;
+                slot_pack = 0u | (1u << 5) | (2u << 10) | (3u << 15) | (4u << 20) | (5u << 25);
                 if constexpr (MaxM > 6u) {
-                    tok_pack = 0x76543210u;
-                    slot_pack = 0ull | (1ull << 5) | (2ull << 10) | (3ull << 15) |
-                        (4ull << 20) | (5ull << 25) | (6ull << 30) | (7ull << 35);
-                } else {
-                    tok_pack = 0x543210u;
-                    slot_pack = 0u | (1u << 5) | (2u << 10) | (3u << 15) | (4u << 20) | (5u << 25);
+                    wave_s67 = static_cast<uint16_t>(6u | (7u << 5));
                 }
             }
+            if (lane == 0u) {
+                s_moe.gemv.wave_tok_pack[wave] = tok_pack;
+                if constexpr (MaxM > 6u) s_moe.gemv.wave_slot67[wave] = wave_s67;
+            }
+            __syncwarp();
         } else {
             if (is_grouped) {
                 eid = hix2_uniform_u32<false>(s_meta.uniq_eids[u]);
@@ -350,16 +348,19 @@ __device__ __forceinline__ void moe_verify_non_soa_gemv(
                     const bool seg2_aligned = ((w_kt & 1) == 0) && ((w_cnt & 1) == 0) &&
                         (!blk_per_kt || ((tiles_per_blk & 1) == 0));
                     const bool all_fast = seg2_aligned && ((fast_mask & w_mask) == w_mask);
-                    SlotPackT slot_pack_v = slot_pack;
-                    uint32_t tok_pack_v = tok_pack;
-                    asm volatile("" : "+v"(slot_pack_v), "+v"(tok_pack_v));
-                    (void)tok_pack_v;
+                    uint32_t slot_pack_v = slot_pack;
+                    asm volatile("" : "+v"(slot_pack_v));
 
                     auto dot_tile_lds = [&](uint32_t x_off, uint32_t q0, uint32_t q1, int32_t (&ia)[kMoeMaxM]) __attribute__((always_inline)) {
                         auto run_m = [&](int m_i) __attribute__((always_inline)) {
-                            const uint32_t lds_slot = stage_all_any
-                                ? static_cast<uint32_t>((slot_pack_v >> (m_i * 5)) & 0x1Fu)
-                                : static_cast<uint32_t>(m_i);
+                            uint32_t lds_slot = static_cast<uint32_t>(m_i);
+                            if (stage_all_any) {
+                                if (m_i < 6) {
+                                    lds_slot = (slot_pack_v >> (m_i * 5)) & 0x1Fu;
+                                } else {
+                                    lds_slot = static_cast<uint32_t>((s_moe.gemv.wave_slot67[wave] >> ((m_i - 6) * 5)) & 0x1Fu);
+                                }
+                            }
                             const uint2 xv = *reinterpret_cast<const uint2*>(&x_lds_base[lds_slot * x_row_u32 + x_off]);
                             ia[m_i] = hix2_v6_sdot4(q0, xv.x, ia[m_i]);
                             ia[m_i] = hix2_v6_sdot4(q1, xv.y, ia[m_i]);
@@ -477,10 +478,11 @@ __device__ __forceinline__ void moe_verify_non_soa_gemv(
                 const uint64_t out_va = hix2_uniform_u64<true>(s_meta.p_out_va);
                 const uint64_t out_off = hix2_uniform_u64<true>(s_meta.p_ooff);
                 const uint32_t out_stride = hix2_uniform_u32<true>(s_meta.p_ostride);
+                const uint32_t ep_tok_pack = stage_all_any ? s_moe.gemv.wave_tok_pack[wave] : 0u;
                 #pragma unroll
                 for (int m = 0; m < static_cast<int>(kMoeMaxM); ++m) {
                     if (m < static_cast<int>(m_act)) {
-                        const uint32_t tk = stage_all_any ? ((tok_pack >> (m * 4)) & 0xFu) : 0u;
+                        const uint32_t tk = stage_all_any ? ((ep_tok_pack >> (m * 4)) & 0xFu) : 0u;
                         const uint32_t pid_tk = is_grouped
                             ? static_cast<uint32_t>(s_meta.uniq_pairs[u * kMoeMaxM + tk])
                             : tk;

@@ -3479,6 +3479,10 @@ __device__ __forceinline__ void qwen4_hc_sublayer_in_unified(
                     #pragma nounroll
                     for (uint32_t i = g_wave; i < H_loc; i += g_waves) {
                         float o0 = 0.0f, o1 = 0.0f, o2 = 0.0f, o3 = 0.0f, o4 = 0.0f, o5 = 0.0f;
+                        uint32_t sh_ch_stride_v = H;
+                        asm volatile("" : "+v"(sh_ch_stride_v));
+                        const uint32_t sh_tok_stride_v = sh_ch_stride_v << 2;
+                        G_CPTR(uint16_t) sh_ch_p = s_hat_base + h_off + i;
                         #pragma nounroll
                         for (uint32_t c = 0u; c < 4u; ++c) {
                             float d0 = 0.0f, d1 = 0.0f, d2 = 0.0f, d3 = 0.0f, d4 = 0.0f, d5 = 0.0f;
@@ -3505,18 +3509,21 @@ __device__ __forceinline__ void qwen4_hc_sublayer_in_unified(
                             if (eff_m > 4u) d4 = hix2_wave_sum_f32(d4);
                             if (eff_m > 5u) d5 = hix2_wave_sum_f32(d5);
                             if (lane == 0u) {
-                                auto mix_c = [&](uint32_t t, float d) __attribute__((always_inline)) -> float {
+                                G_CPTR(uint16_t) sh_p = sh_ch_p;
+                                auto mix_c = [&](float d) __attribute__((always_inline)) -> float {
                                     const float gl = hix2_round_f16_f(d);
                                     const float sig = 1.0f / (1.0f + hw_exp2_f32(-gl * HIX2_LOG2E));
-                                    const float sh = hix2_h_bits2f(s_hat_base[(static_cast<uint64_t>(t) * 4u + c) * H + h_off + i]);
+                                    const float sh = hix2_h_bits2f(*sh_p);
+                                    sh_p += sh_tok_stride_v;
                                     return sig * sh;
                                 };
-                                o0 += mix_c(0u, d0);
-                                if (eff_m > 1u) o1 += mix_c(1u, d1);
-                                if (eff_m > 2u) o2 += mix_c(2u, d2);
-                                if (eff_m > 3u) o3 += mix_c(3u, d3);
-                                if (eff_m > 4u) o4 += mix_c(4u, d4);
-                                if (eff_m > 5u) o5 += mix_c(5u, d5);
+                                o0 += mix_c(d0);
+                                if (eff_m > 1u) o1 += mix_c(d1);
+                                if (eff_m > 2u) o2 += mix_c(d2);
+                                if (eff_m > 3u) o3 += mix_c(d3);
+                                if (eff_m > 4u) o4 += mix_c(d4);
+                                if (eff_m > 5u) o5 += mix_c(d5);
+                                sh_ch_p += sh_ch_stride_v;
                             }
                         }
                         if (lane == 0u) {
@@ -6144,7 +6151,11 @@ __device__ __forceinline__ void qwen4_megakernel_body(
                                         if (++u == R) {
                                             u = 0u;
                                             ++si;
-                                            if (idx + 1u < sel_items) cur_sb_base = sb[si] * R;
+                                            if (idx + 1u < sel_items) {
+                                                uint32_t si_v = si;
+                                                asm volatile("" : "+v"(si_v));
+                                                cur_sb_base = sb[si_v] * R;
+                                            }
                                         }
                                         if (kp > pos) continue;
                                     } else {

@@ -42,6 +42,15 @@ __device__ __forceinline__ uint32_t hix2_qwen4_phase_u32(uint32_t v) {
     }
 }
 
+template <bool Uniform>
+__device__ __forceinline__ uint64_t hix2_qwen4_phase_u64(uint64_t v) {
+    if constexpr (Uniform) {
+        return hix2_uniform_u64<false>(v);
+    } else {
+        return v;
+    }
+}
+
 __device__ __forceinline__ uint64_t hix2_qwen4_profile_va(G_CPTR(Hix2Qwen4MegaState) st) {
     return st->profile_va;
 }
@@ -446,5 +455,67 @@ __device__ __forceinline__ void hix2_qwen4_hc_combine_norm_core(
             }
         }
         if (tc + mega_ctas < tot_tc) __syncthreads();
+    }
+}
+
+template <typename StateT, bool IS_TP, bool UniformFields>
+__device__ __forceinline__ void hix2_qwen4_dflash2_hc_mean_capture(
+    G_CPTR(StateT) st,
+    G_CPTR(Hix2Qwen4MegaLayerDesc) lay,
+    uint32_t m_tokens,
+    uint32_t cta,
+    uint32_t tid,
+    uint32_t mega_ctas) {
+    if constexpr (IS_TP) {
+        if (hix2_qwen4_phase_u32<UniformFields>(st->tp_rank) != 0u) return;
+    }
+    const uint64_t aux_va = hix2_qwen4_phase_u64<UniformFields>(st->dflash2_aux_va);
+    const uint32_t num_aux = hix2_qwen4_phase_u32<UniformFields>(st->dflash2_num_aux);
+    const uint32_t aux_slot = hix2_qwen4_phase_u32<UniformFields>(static_cast<uint32_t>(lay->dflash2_aux_slot));
+    if (aux_va == 0ull || aux_slot >= num_aux) return;
+
+    const uint32_t H = hix2_qwen4_phase_u32<UniformFields>(st->hidden_size);
+    const uint32_t HC = hix2_qwen4_phase_u32<UniformFields>(st->hc_count);
+    const float inv_hc = st->inv_hc;
+    const uint32_t gid = cta * 256u + tid;
+    const uint32_t gstride = mega_ctas * 256u;
+    G_CPTR(uint16_t) s_base = reinterpret_cast<G_CPTR(uint16_t)>(st->s_va);
+    G_PTR(uint16_t) out_base = reinterpret_cast<G_PTR(uint16_t)>(aux_va);
+
+    if ((H & 3u) == 0u && (((st->s_va | aux_va) & 7ull) == 0ull)) {
+        const uint32_t nv2 = H >> 2;
+        const uint32_t tot_tv = m_tokens * nv2;
+        for (uint32_t idx = gid; idx < tot_tv; idx += gstride) {
+            const uint32_t t = idx / nv2;
+            const uint32_t i = idx - t * nv2;
+            G_CPTR(uint16_t) s_tok = s_base + static_cast<uint64_t>(t) * HC * H;
+            G_PTR(uint2) o2 = reinterpret_cast<G_PTR(uint2)>(
+                out_base + (static_cast<uint64_t>(t) * num_aux + aux_slot) * H);
+            float acc[4] = { 0.0f, 0.0f, 0.0f, 0.0f };
+            for (uint32_t c = 0u; c < HC; ++c) {
+                const uint2 v2 = reinterpret_cast<G_CPTR(uint2)>(s_tok + static_cast<uint64_t>(c) * H)[i];
+                float a0, b0, a1, b1;
+                hix2_unpack_h2_word(v2.x, a0, b0);
+                hix2_unpack_h2_word(v2.y, a1, b1);
+                acc[0] += a0; acc[1] += b0;
+                acc[2] += a1; acc[3] += b1;
+            }
+            o2[i] = make_uint2(
+                hix2_pack_h2_sat_bits(acc[0] * inv_hc, acc[1] * inv_hc),
+                hix2_pack_h2_sat_bits(acc[2] * inv_hc, acc[3] * inv_hc));
+        }
+    } else {
+        const uint32_t tot_ti = m_tokens * H;
+        for (uint32_t idx = gid; idx < tot_ti; idx += gstride) {
+            const uint32_t t = idx / H;
+            const uint32_t i = idx - t * H;
+            G_CPTR(uint16_t) s_tok = s_base + static_cast<uint64_t>(t) * HC * H;
+            G_PTR(uint16_t) out_tok = out_base + (static_cast<uint64_t>(t) * num_aux + aux_slot) * H;
+            float acc = 0.0f;
+            for (uint32_t c = 0u; c < HC; ++c) {
+                acc += hix2_h_bits2f(s_tok[static_cast<uint64_t>(c) * H + i]);
+            }
+            out_tok[i] = hix2_f2h_sat_bits(acc * inv_hc);
+        }
     }
 }

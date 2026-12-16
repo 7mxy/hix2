@@ -864,6 +864,8 @@ struct Hix2Qwen4MegaLayerDesc {
     uint64_t qsa_kv_miss_slot_va;
     uint32_t qsa_kv_n_blocks;
     uint32_t qsa_kv_n_slots;
+    uint8_t dflash2_aux_slot;   /* 0..7 when captured for DFlash2, 0xFF = disabled */
+    uint8_t dflash2_pad[7];
 };
 
 struct Hix2Qwen4MegaSlotLayerState {
@@ -1035,7 +1037,7 @@ struct Hix2Qwen4MegaLaunchArgs {
     uint64_t state_va;
 };
 
-#define HIX2_QWEN4_VERIFY_MAX_M            6u
+#define HIX2_QWEN4_VERIFY_MAX_M            8u
 #define HIX2_QWEN4_VERIFY_BANKS            8u
 #define HIX2_QWEN4_VERIFY_MAX_UNIQ_EXPERTS 96u
 #define HIX2_QWEN4_VERIFY_CMD_NONE         0u
@@ -1052,20 +1054,21 @@ struct Hix2Qwen4VerifyStepPacket {
     /* Cacheline 0 (64 bytes): Host -> GPU command & inputs */
     uint64_t seq;
     uint32_t cmd;
-    uint32_t m_tokens;          /* 1 .. HIX2_QWEN4_VERIFY_MAX_M */
     uint32_t slot_idx;
     uint32_t pos_start;
-    uint32_t base_bank;         /* 0 .. num_banks - 1 */
-    uint32_t flags;             /* HIX2_QWEN4_VPKT_* */
     float softcap;
-    uint32_t num_banks;         /* optional override (0 => state->num_banks) */
+    uint8_t m_tokens;           /* 1 .. HIX2_QWEN4_VERIFY_MAX_M */
+    uint8_t base_bank;          /* 0 .. num_banks - 1 */
+    uint8_t num_banks;          /* optional override (0 => state->num_banks) */
+    uint8_t flags;              /* HIX2_QWEN4_VPKT_* */
+    uint32_t pad_cl0;
     uint32_t tokens[HIX2_QWEN4_VERIFY_MAX_M];
     /* Cacheline 1 (64 bytes): GPU -> Host completion & outputs */
     uint64_t done_seq;
     uint64_t step_cycles;
     uint32_t status;
     uint32_t preds[HIX2_QWEN4_VERIFY_MAX_M];
-    uint32_t pad_cl1[5];
+    uint32_t pad_cl1[3];
 };
 
 struct Hix2Qwen4VerifyState {
@@ -1203,6 +1206,9 @@ struct Hix2Qwen4VerifyState {
     uint64_t hc_out_shard_va;
     uint32_t hc_h_local;
     uint32_t hc_h_off;
+    uint64_t dflash2_aux_va;    /* rank 0 DFlash2 [m_tokens, num_aux, H] f16 capture buffer (0 = disabled) */
+    uint32_t dflash2_num_aux;
+    uint32_t dflash2_pad;
 };
 
 struct Hix2Qwen4VerifyLaunchArgs {
@@ -1815,6 +1821,26 @@ struct Hix2Dflash2SelectorWalkArgs {
     uint32_t pad1;
 };
 
+struct Hix2Dflash2TpBcastArgs {
+    uint64_t p2p_state_va;
+    uint64_t src_va;
+    uint64_t dst_va;
+    uint32_t n_bytes;
+    uint32_t pad;
+};
+
+struct Hix2Dflash2TpTopkMergeArgs {
+    uint64_t p2p_state_va;
+    uint64_t in_ids_va;
+    uint64_t in_vals_va;
+    uint64_t out_ids_va;
+    uint64_t out_vals_va;
+    uint32_t vocab_start;
+    uint32_t vocab_size;
+    uint32_t num_steps;
+    uint32_t top_k;
+};
+
 /* weightle.ss GLP (spec_version = 3) activation steering kernel arguments.
  * Attribution: GLP specification & weightle.ss reference design by Matt Suiche (@msuiche)
  * — https://github.com/msuiche/weightless
@@ -1879,7 +1905,7 @@ static_assert(sizeof(struct Hix2Qwen4QsaKvResolveArgs) == 80, "Hix2Qwen4QsaKvRes
 static_assert(sizeof(struct Hix2Qwen4QsaKvCopyMissesArgs) == 56, "Hix2Qwen4QsaKvCopyMissesArgs size");
 static_assert(sizeof(struct Hix2Qwen4QsaKvStageCopyArgs) == 32, "Hix2Qwen4QsaKvStageCopyArgs size");
 static_assert(sizeof(struct Hix2Qwen4QsaKvResetRingArgs) == 40, "Hix2Qwen4QsaKvResetRingArgs size");
-static_assert(sizeof(struct Hix2Qwen4MegaLayerDesc) == 472, "Hix2Qwen4MegaLayerDesc size");
+static_assert(sizeof(struct Hix2Qwen4MegaLayerDesc) == 480, "Hix2Qwen4MegaLayerDesc size");
 static_assert(sizeof(struct Hix2Qwen4MegaSlotLayerState) == 48, "Hix2Qwen4MegaSlotLayerState size");
 static_assert(sizeof(struct Hix2Qwen4StepPacket) == 128, "Hix2Qwen4StepPacket size");
 static_assert(__builtin_offsetof(struct Hix2Qwen4StepPacket, complete_seq) == 64, "Hix2Qwen4StepPacket cacheline split");
@@ -1887,7 +1913,7 @@ static_assert(sizeof(struct Hix2Qwen4MegaState) == 768, "Hix2Qwen4MegaState size
 static_assert(sizeof(struct Hix2Qwen4MegaLaunchArgs) == 8, "Hix2Qwen4MegaLaunchArgs size");
 static_assert(sizeof(struct Hix2Qwen4VerifyStepPacket) == 128, "Hix2Qwen4VerifyStepPacket size");
 static_assert(__builtin_offsetof(struct Hix2Qwen4VerifyStepPacket, done_seq) == 64, "Hix2Qwen4VerifyStepPacket cacheline split");
-static_assert(sizeof(struct Hix2Qwen4VerifyState) == 856, "Hix2Qwen4VerifyState size");
+static_assert(sizeof(struct Hix2Qwen4VerifyState) == 872, "Hix2Qwen4VerifyState size");
 static_assert(sizeof(struct Hix2Qwen4VerifyLaunchArgs) == 8, "Hix2Qwen4VerifyLaunchArgs size");
 static_assert(sizeof(struct Hix2Qwen4VerifySliceArgs) == 16, "Hix2Qwen4VerifySliceArgs size");
 static_assert(sizeof(struct Hix2Qwen4VerifyMoeLayerArgs) == 32, "Hix2Qwen4VerifyMoeLayerArgs size");
@@ -1936,6 +1962,8 @@ static_assert(sizeof(struct Hix2Dflash2SwigluArgs) == 32, "Hix2Dflash2SwigluArgs
 static_assert(sizeof(struct Hix2Dflash2TopkArgs) == 64, "Hix2Dflash2TopkArgs size");
 static_assert(sizeof(struct Hix2Dflash2ScoreEdgesArgs) == 88, "Hix2Dflash2ScoreEdgesArgs size");
 static_assert(sizeof(struct Hix2Dflash2SelectorWalkArgs) == 48, "Hix2Dflash2SelectorWalkArgs size");
+static_assert(sizeof(struct Hix2Dflash2TpBcastArgs) == 32, "Hix2Dflash2TpBcastArgs size");
+static_assert(sizeof(struct Hix2Dflash2TpTopkMergeArgs) == 56, "Hix2Dflash2TpTopkMergeArgs size");
 static_assert(sizeof(struct Hix2Qwen4SteerArgs) == 56, "Hix2Qwen4SteerArgs size");
 #endif
 

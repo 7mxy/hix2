@@ -1692,13 +1692,19 @@ pub fn runRealQwen4SuiteTpWithSpec(
         eng.total_spec_steps = 0;
         eng.total_spec_proposed = 0;
         eng.total_spec_accepted = 0;
+        const vm_before: u64 = if (eng.verify_mega_worker) |vmw| vmw.steps_executed else 0;
         const t_df0 = util.common.nowNs();
         const df_gen1 = try runQwen4PromptAndCollect(allocator, eng, p1_ids, @intCast(gen_n));
         const t_df1 = util.common.nowNs();
         defer allocator.free(df_gen1);
+        const vm_steps: u64 = if (eng.verify_mega_worker) |vmw| (vmw.steps_executed - vm_before) else 0;
 
         if (df_gen1.len != gen_n or !std.mem.eql(u32, ref_tokens, df_gen1)) {
             try out.print("[FAIL] real_qwen4_dflash2_parity: base={any} dflash2={any}\n", .{ ref_tokens, df_gen1 });
+            return error.VerificationFailed;
+        }
+        if (eng.verify_mega_worker != null and eng.total_spec_steps > 0 and vm_steps == 0) {
+            try out.print("[FAIL] real_qwen4_dflash2_parity: verify_mega_worker executed 0 steps\n", .{});
             return error.VerificationFailed;
         }
         var mega_prefix: usize = 0;
@@ -1719,8 +1725,8 @@ pub fn runRealQwen4SuiteTpWithSpec(
         else
             1.0;
         try out.print(
-            "[PASS] real_qwen4_dflash2_parity (exact={d}/{d}, mega_prefix={d}/{d}, steps={d}, acc={d}/{d}, alpha={d:.3}, tok/step={d:.2}, e2e={d:.2} ms/tok {d:.2} tok/s)\n",
-            .{ df_gen1.len, gen_n, mega_prefix, gen_n, eng.total_spec_steps, eng.total_spec_accepted, eng.total_spec_proposed, alpha, avg_tok_step, df_ms_tok, df_tok_s },
+            "[PASS] real_qwen4_dflash2_parity (exact={d}/{d}, mega_prefix={d}/{d}, vm_steps={d}, steps={d}, acc={d}/{d}, alpha={d:.3}, tok/step={d:.2}, e2e={d:.2} ms/tok {d:.2} tok/s)\n",
+            .{ df_gen1.len, gen_n, mega_prefix, gen_n, vm_steps, eng.total_spec_steps, eng.total_spec_accepted, eng.total_spec_proposed, alpha, avg_tok_step, df_ms_tok, df_tok_s },
         );
         try out.flush();
     }

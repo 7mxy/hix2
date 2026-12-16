@@ -3,6 +3,7 @@ const linux = std.os.linux;
 const abi = @import("abi");
 const util = @import("util");
 const hal = @import("../../hal/hal.zig");
+const arena_mod = @import("../../mem/arena.zig");
 const hi2_v5 = @import("../../loader/hi2_v5.zig");
 const hix2pack = @import("../../loader/hix2pack.zig");
 const model_config = @import("../../loader/model_config.zig");
@@ -627,6 +628,271 @@ pub fn runTestQwen4Tp(
             return error.VerificationFailed;
         }
         try out.print("[PASS] qwen4_tp flash_next_kvstream (tp=4 exact={d}/{d}, ov=0)\n", .{ fn_gen, fn_gen });
+
+        // 4f. TP=4 DFlash2 P2P kernels (tp_bcast_f16 + tp_topk16_merge_f32) and 8-wave attention parity
+        {
+            const tg = &(eng_fn_stream.tp_group.?);
+            const df_k: usize = 7;
+            const df_h: usize = 2560;
+            const bcast_elems = df_k * df_h;
+            const bcast_bytes = bcast_elems * 2;
+            const df_topk: usize = 16;
+            const n_cands = df_k * df_topk;
+
+            var df_arenas: [4]arena_mod.VramArena = undefined;
+            var df_inited: usize = 0;
+            defer for (0..df_inited) |r| df_arenas[r].deinit(device);
+
+            var bcast_slices: [4]arena_mod.VramSlice = undefined;
+            var topk_in_ids: [4]arena_mod.VramSlice = undefined;
+            var topk_in_vals: [4]arena_mod.VramSlice = undefined;
+            var topk_out_ids: arena_mod.VramSlice = undefined;
+            var topk_out_vals: arena_mod.VramSlice = undefined;
+
+            const host_bcast = try allocator.alloc(u16, bcast_elems);
+            defer allocator.free(host_bcast);
+            for (host_bcast, 0..) |*dst, idx| {
+                const v: f16 = @floatCast((@as(f64, @floatFromInt((idx * 17 + 3) % 1001)) - 500.0) * 0.01);
+                dst.* = @bitCast(v);
+            }
+
+            const h_in_ids = try allocator.alloc(u32, n_cands);
+            defer allocator.free(h_in_ids);
+            const h_in_vals = try allocator.alloc(f32, n_cands);
+            defer allocator.free(h_in_vals);
+            const exp_ids = try allocator.alloc(u32, n_cands);
+            defer allocator.free(exp_ids);
+            const exp_vals = try allocator.alloc(f32, n_cands);
+            defer allocator.free(exp_vals);
+
+            var all_ids: [4][7 * 16]u32 = undefined;
+            var all_vals: [4][7 * 16]f32 = undefined;
+
+            for (0..4) |r| {
+                const rk = eng_fn_stream.rankAt(r);
+                df_arenas[r] = try arena_mod.VramArena.init(device, rk.dev_idx, 1024 * 1024, mem_kind);
+                df_inited += 1;
+
+                if (r == 0) {
+                    bcast_slices[r] = try df_arenas[r].allocUpload(device, std.mem.sliceAsBytes(host_bcast), 256);
+                } else {
+                    bcast_slices[r] = try df_arenas[r].alloc(bcast_bytes, 256);
+                    try df_arenas[r].zeroSlice(allocator, device, bcast_slices[r]);
+                }
+
+                for (0..df_k) |s| {
+                    for (0..df_topk) |ki| {
+                        const pos = s * df_topk + ki;
+                        const lid: u32 = @intCast((r * 7 + s * 13 + ki * 5) % 64);
+                        const score: f32 = @as(f32, @floatFromInt(1000 - @as(i32, @intCast(ki * 20 + ((r + s) % 4) * 5)))) * 0.01;
+                        h_in_ids[pos] = lid;
+                        h_in_vals[pos] = score;
+                        all_ids[r][pos] = @as(u32, @intCast(r * 64)) + lid;
+                        all_vals[r][pos] = score;
+                    }
+                }
+                topk_in_ids[r] = try df_arenas[r].allocUpload(device, std.mem.sliceAsBytes(h_in_ids), 256);
+                topk_in_vals[r] = try df_arenas[r].allocUpload(device, std.mem.sliceAsBytes(h_in_vals), 256);
+                if (r == 0) {
+                    topk_out_ids = try df_arenas[r].alloc(n_cands * 4, 256);
+                    topk_out_vals = try df_arenas[r].alloc(n_cands * 4, 256);
+                }
+            }
+
+            for (0..df_k) |s| {
+                var pos_r: [4]usize = .{ 0, 0, 0, 0 };
+                for (0..df_topk) |ki| {
+                    var best_r: usize = 0;
+                    var best_v: f32 = -1.0e38;
+                    var best_id: u32 = 0xFFFFFFFF;
+                    for (0..4) |r| {
+                        const p = pos_r[r];
+                        if (p >= df_topk) continue;
+                        const cand_v = all_vals[r][s * df_topk + p];
+                        const cand_id = all_ids[r][s * df_topk + p];
+                        if (cand_v > best_v or (cand_v == best_v and cand_id < best_id)) {
+                            best_v = cand_v;
+                            best_id = cand_id;
+                            best_r = r;
+                        }
+                    }
+                    exp_ids[s * df_topk + ki] = best_id;
+                    exp_vals[s * df_topk + ki] = best_v;
+                    pos_r[best_r] += 1;
+                }
+            }
+
+            for (0..4) |r| {
+                const rk = eng_fn_stream.rankAt(r);
+                const bc_args = abi.Hix2Dflash2TpBcastArgs{
+                    .p2p_state_va = tg.state_vas[r],
+                    .src_va = if (r == 0) bcast_slices[0].va else 0,
+                    .dst_va = bcast_slices[r].va,
+                    .n_bytes = @intCast(bcast_bytes),
+                    .pad = 0,
+                };
+                try device.submitKernelEx(rk.q, rk.k.dflash2.tp_bcast, .{ 1, 1, 1 }, .{ 256, 1, 1 }, 0, std.mem.asBytes(&bc_args), null, .{ .barrier = true });
+
+                const mg_args = abi.Hix2Dflash2TpTopkMergeArgs{
+                    .p2p_state_va = tg.state_vas[r],
+                    .in_ids_va = topk_in_ids[r].va,
+                    .in_vals_va = topk_in_vals[r].va,
+                    .out_ids_va = if (r == 0) topk_out_ids.va else 0,
+                    .out_vals_va = if (r == 0) topk_out_vals.va else 0,
+                    .vocab_start = @intCast(r * 64),
+                    .vocab_size = 256,
+                    .num_steps = @intCast(df_k),
+                    .top_k = @intCast(df_topk),
+                };
+                try device.submitKernelEx(rk.q, rk.k.dflash2.tp_topk16_merge, .{ 1, 1, 1 }, .{ 256, 1, 1 }, 0, std.mem.asBytes(&mg_args), rk.sig, .{ .barrier = true });
+            }
+            for (0..4) |r| {
+                const rk = eng_fn_stream.rankAt(r);
+                try device.waitSignal(rk.q, rk.sig, 10_000_000_000);
+            }
+
+            const got_bcast = try allocator.alloc(u16, bcast_elems);
+            defer allocator.free(got_bcast);
+            for (1..4) |r| {
+                try df_arenas[r].copyOut(device, std.mem.sliceAsBytes(got_bcast), bcast_slices[r]);
+                if (!std.mem.eql(u16, host_bcast, got_bcast)) {
+                    try out.print("[FAIL] qwen4_tp dflash2_tp_bcast_f16 parity rank={d}\n", .{r});
+                    return error.VerificationFailed;
+                }
+            }
+
+            const got_ids = try allocator.alloc(u32, n_cands);
+            defer allocator.free(got_ids);
+            const got_vals = try allocator.alloc(f32, n_cands);
+            defer allocator.free(got_vals);
+            try df_arenas[0].copyOut(device, std.mem.sliceAsBytes(got_ids), topk_out_ids);
+            try df_arenas[0].copyOut(device, std.mem.sliceAsBytes(got_vals), topk_out_vals);
+            if (!std.mem.eql(u32, exp_ids, got_ids)) {
+                try out.print("[FAIL] qwen4_tp dflash2_tp_topk16_merge_f32 ID mismatch\n", .{});
+                return error.VerificationFailed;
+            }
+            for (exp_vals, got_vals) |ev, gv| {
+                try std.testing.expectApproxEqAbs(ev, gv, 1e-6);
+            }
+
+            // 8-wave sliding-window DFlash2 attention parity (m=8, is_causal=0, win=256, pos_start=260)
+            const a_m: usize = 8;
+            const a_hq: usize = 8;
+            const a_hkv: usize = 2;
+            const a_d: usize = 128;
+            const a_blk_sz: usize = 32;
+            const a_win: usize = 256;
+            const a_pos_start: usize = 260;
+            const a_n_blks: usize = a_win / a_blk_sz;
+            const pool_stride = a_hkv * a_blk_sz * a_d;
+            const a_scale: f32 = @floatCast(1.0 / @sqrt(@as(f64, @floatFromInt(a_d))));
+
+            const h_q = try allocator.alloc(u16, a_m * a_hq * a_d);
+            defer allocator.free(h_q);
+            const h_kv = try allocator.alloc(u16, a_n_blks * 2 * pool_stride);
+            defer allocator.free(h_kv);
+            const h_bt = try allocator.alloc(u32, a_n_blks);
+            defer allocator.free(h_bt);
+            for (0..a_n_blks) |bi| h_bt[bi] = @intCast((bi * 5 + 3) % a_n_blks);
+            for (h_q, 0..) |*dst, idx| {
+                const v: f16 = @floatCast((@as(f64, @floatFromInt((idx * 29 + 7) % 401)) - 200.0) * 0.005);
+                dst.* = @bitCast(v);
+            }
+            for (h_kv, 0..) |*dst, idx| {
+                const v: f16 = @floatCast((@as(f64, @floatFromInt((idx * 13 + 11) % 401)) - 200.0) * 0.005);
+                dst.* = @bitCast(v);
+            }
+
+            const q_dev = try df_arenas[0].allocUpload(device, std.mem.sliceAsBytes(h_q), 256);
+            const kv_dev = try df_arenas[0].allocUpload(device, std.mem.sliceAsBytes(h_kv), 256);
+            const bt_dev = try df_arenas[0].allocUpload(device, std.mem.sliceAsBytes(h_bt), 256);
+            const o_dev = try df_arenas[0].alloc(a_m * a_hq * a_d * 2, 256);
+
+            const rk0 = eng_fn_stream.rankAt(0);
+            const df_attn_args = abi.Hix2Dflash2AttnArgs{
+                .q_va = q_dev.va,
+                .kv_pool_va = kv_dev.va,
+                .block_table_va = bt_dev.va,
+                .out_va = o_dev.va,
+                .m_tokens = @intCast(a_m),
+                .pos_start = @intCast(a_pos_start),
+                .num_q_heads = @intCast(a_hq),
+                .num_kv_heads = @intCast(a_hkv),
+                .head_dim = @intCast(a_d),
+                .block_size = @intCast(a_blk_sz),
+                .window_size = @intCast(a_win),
+                .is_causal = 0,
+                .attn_scale = a_scale,
+                .pad = 0,
+            };
+            try device.launchAndWait(rk0.q, rk0.k.dflash2.attn, .{ @intCast(a_m), @intCast(a_hq), 1 }, .{ 256, 1, 1 }, 0, df_attn_args, rk0.sig, 10_000_000_000);
+
+            const got_o_u16 = try allocator.alloc(u16, a_m * a_hq * a_d);
+            defer allocator.free(got_o_u16);
+            try df_arenas[0].copyOut(device, std.mem.sliceAsBytes(got_o_u16), o_dev);
+            const got_o_f32 = try allocator.alloc(f32, a_m * a_hq * a_d);
+            defer allocator.free(got_o_f32);
+            const ref_o_f32 = try allocator.alloc(f32, a_m * a_hq * a_d);
+            defer allocator.free(ref_o_f32);
+            for (got_o_u16, 0..) |hv, i| got_o_f32[i] = util.common.f16BitsToF32(hv);
+
+            const kp_end = a_pos_start + a_m;
+            const kp_start = kp_end - a_win;
+            const gqa_ratio = a_hq / a_hkv;
+            for (0..a_m) |t| {
+                for (0..a_hq) |h| {
+                    const kh = h / gqa_ratio;
+                    const q_base = (t * a_hq + h) * a_d;
+                    var max_s: f64 = -1.0e30;
+                    var scores: [a_win]f64 = undefined;
+                    for (kp_start..kp_end, 0..) |kp, ki| {
+                        const eff_kp = kp & (a_win - 1);
+                        const blk = h_bt[eff_kp / a_blk_sz];
+                        const slot = eff_kp % a_blk_sz;
+                        const k_off = blk * 2 * pool_stride + (kh * a_blk_sz + slot) * a_d;
+                        var dot: f64 = 0.0;
+                        for (0..a_d) |d_i| {
+                            dot += util.common.f16BitsToF64(h_q[q_base + d_i]) * util.common.f16BitsToF64(h_kv[k_off + d_i]);
+                        }
+                        scores[ki] = dot * @as(f64, a_scale);
+                        if (scores[ki] > max_s) max_s = scores[ki];
+                    }
+                    var denom: f64 = 0.0;
+                    for (0..a_win) |ki| {
+                        scores[ki] = @exp(scores[ki] - max_s);
+                        denom += scores[ki];
+                    }
+                    var acc_d: [a_d]f64 = @splat(0.0);
+                    for (kp_start..kp_end, 0..) |kp, ki| {
+                        const eff_kp = kp & (a_win - 1);
+                        const blk = h_bt[eff_kp / a_blk_sz];
+                        const slot = eff_kp % a_blk_sz;
+                        const v_off = blk * 2 * pool_stride + pool_stride + (kh * a_blk_sz + slot) * a_d;
+                        const wv = scores[ki] / denom;
+                        for (0..a_d) |d_i| {
+                            acc_d[d_i] += wv * util.common.f16BitsToF64(h_kv[v_off + d_i]);
+                        }
+                    }
+                    for (0..a_d) |d_i| {
+                        ref_o_f32[q_base + d_i] = util.common.f16BitsToF32(@bitCast(@as(f16, @floatCast(acc_d[d_i]))));
+                    }
+                }
+            }
+            const attn_cos = cosineSimF32(ref_o_f32, got_o_f32);
+            var max_attn_err: f32 = 0.0;
+            for (ref_o_f32, got_o_f32) |rv, gv| {
+                const d_err = @abs(rv - gv);
+                if (d_err > max_attn_err) max_attn_err = d_err;
+            }
+            if (!(attn_cos >= 0.9999) or !(max_attn_err <= 0.025)) {
+                try out.print("[FAIL] qwen4_tp dflash2_attn_f16_8wave parity: cos={d:.6} max_err={d:.6}\n", .{ attn_cos, max_attn_err });
+                return error.VerificationFailed;
+            }
+            try out.print(
+                "[PASS] qwen4_tp dflash2_p2p_and_attn8w (tp_bcast=exact {d}B, tp_topk16=exact, attn8w cos={d:.6} max_err={d:.5})\n",
+                .{ bcast_bytes, attn_cos, max_attn_err },
+            );
+        }
     }
 }
 

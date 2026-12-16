@@ -10,6 +10,9 @@ const api = @import("../../server/openai_anthropic.zig");
 const spec = @import("../../spec/spec.zig");
 const types = @import("types.zig");
 const forward = @import("forward.zig");
+const megakernel = @import("megakernel.zig");
+const ngram = @import("ngram.zig");
+const prof_mod = @import("../../sched/prof.zig");
 
 const q_pipe = types.q_pipe;
 const q_par = types.q_par;
@@ -25,6 +28,8 @@ pub const DFlash2SlotState = struct {
     synced_pos: usize = 0,
     last_req_id: u64 = 0,
     draft_graph: ?hal.AqlGraph = null,
+    peer_draft_graphs: [abi.HIX2_TP_MAX_WORLD - 1]?hal.AqlGraph = @splat(null),
+    draft_graph_world: u32 = 0,
     draft_graph_m: u32 = 0,
     draft_graph_is_stoch: bool = false,
     pos_patch_offs: [16]u32 = @splat(0),
@@ -35,13 +40,13 @@ pub const DFlash2SlotState = struct {
         .ema_accept = 0.78,
         .initial_ema = 0.78,
         .decay = 0.85,
-        .min_ema = 0.30,
-        .cooldown_interval = 32,
-        .probe_k = MAX_DFLASH2_DRAFT,
-        .k7_ema = 0.30,
-        .k5_ema = 2.0,
-        .k4_ema = 2.0,
-        .k3_ema = 2.0,
+        .min_ema = 0.12,
+        .cooldown_interval = 12,
+        .probe_k = 5,
+        .k7_ema = 0.40,
+        .k5_ema = 0.28,
+        .k4_ema = 0.20,
+        .k3_ema = 0.12,
         .k2_ema = 2.0,
     },
 
@@ -54,6 +59,13 @@ pub const DFlash2SlotState = struct {
             g.deinit();
             self.draft_graph = null;
         }
+        for (&self.peer_draft_graphs) |*pg| {
+            if (pg.*) |*g| {
+                g.deinit();
+                pg.* = null;
+            }
+        }
+        self.draft_graph_world = 0;
         self.draft_graph_m = 0;
         self.n_pos_patches = 0;
         self.anchor_patch_off = 0;
@@ -387,6 +399,90 @@ pub const DFlash2RankRuntime = struct {
         };
         try device.submitKernelEx(q, batch_copy_u32, .{ @intCast(n_descs), 1, 1 }, .{ 256, 1, 1 }, 0, std.mem.asBytes(&args), null, opts);
     }
+
+    pub fn populateVerifyBankLayerStates(
+        self: *const DFlash2RankRuntime,
+        slots: []const types.Qwen4SeqSlot,
+        layers: []const types.LayerWeights,
+        bank: u8,
+        kv_pager_opt: *const ?KvPagerMod.KvPager,
+        out: []megakernel.SlotLayerStateInput,
+    ) void {
+        const num_layers = layers.len;
+        std.debug.assert(out.len == slots.len * num_layers);
+        std.debug.assert(bank == 0 or bank - 1 < self.snap_pools.len);
+        if (bank == 0) {
+            for (slots, 0..) |*sl, si| {
+                for (layers, 0..) |*lw, l| {
+                    const is_qsa = (lw.attn == .qsa);
+                    const bt_va: u64 = if (is_qsa) blk: {
+                        if (kv_pager_opt.*) |*kp| {
+                            const max_blks: u64 = kp.maxLogicalBlocksForLayer(lw.sub_idx);
+                            break :blk kp.block_table_slices[lw.sub_idx].va + @as(u64, sl.slot_idx) * max_blks * 4;
+                        }
+                        break :blk 0;
+                    } else 0;
+                    out[si * num_layers + l] = .{
+                        .ple_conv_state_va = if (lw.ple != null) sl.ple_conv_state[lw.ple_idx].va else 0,
+                        .gdn_conv_state_va = if (!is_qsa) sl.gdn_conv_state[lw.sub_idx].va else 0,
+                        .gdn_rec_state_va = if (!is_qsa) sl.gdn_rec_state[lw.sub_idx].va else 0,
+                        .qsa_block_table_va = bt_va,
+                        .qsa_idx_k_ring_va = if (is_qsa) sl.qsa_idx_k_ring[lw.sub_idx].va else 0,
+                        .qsa_idx_k_comp_va = if (is_qsa) sl.qsa_idx_k_comp[lw.sub_idx].va else 0,
+                    };
+                }
+            }
+            return;
+        }
+
+        const pool_va = self.snap_pools[bank - 1].va;
+        const ref_sl = &slots[0];
+        var cur_off: usize = 0;
+        const ple_off: usize = cur_off;
+        for (ref_sl.ple_conv_state) |s| cur_off += std.mem.alignForward(usize, s.size, 256);
+        const gdn_conv_off: usize = cur_off;
+        for (ref_sl.gdn_conv_state) |s| cur_off += std.mem.alignForward(usize, s.size, 256);
+        const gdn_rec_off: usize = cur_off;
+        for (ref_sl.gdn_rec_state) |s| cur_off += std.mem.alignForward(usize, s.size, 256);
+        const qsa_ring_off: usize = cur_off;
+
+        for (slots, 0..) |*sl, si| {
+            for (layers, 0..) |*lw, l| {
+                const is_qsa = (lw.attn == .qsa);
+                const bt_va: u64 = if (is_qsa) blk: {
+                    if (kv_pager_opt.*) |*kp| {
+                        const max_blks: u64 = kp.maxLogicalBlocksForLayer(lw.sub_idx);
+                        break :blk kp.block_table_slices[lw.sub_idx].va + @as(u64, sl.slot_idx) * max_blks * 4;
+                    }
+                    break :blk 0;
+                } else 0;
+                out[si * num_layers + l] = .{
+                    .ple_conv_state_va = if (lw.ple != null) blk: {
+                        var o = ple_off;
+                        for (ref_sl.ple_conv_state[0..lw.ple_idx]) |s| o += std.mem.alignForward(usize, s.size, 256);
+                        break :blk pool_va + o;
+                    } else 0,
+                    .gdn_conv_state_va = if (!is_qsa) blk: {
+                        var o = gdn_conv_off;
+                        for (ref_sl.gdn_conv_state[0..lw.sub_idx]) |s| o += std.mem.alignForward(usize, s.size, 256);
+                        break :blk pool_va + o;
+                    } else 0,
+                    .gdn_rec_state_va = if (!is_qsa) blk: {
+                        var o = gdn_rec_off;
+                        for (ref_sl.gdn_rec_state[0..lw.sub_idx]) |s| o += std.mem.alignForward(usize, s.size, 256);
+                        break :blk pool_va + o;
+                    } else 0,
+                    .qsa_block_table_va = bt_va,
+                    .qsa_idx_k_ring_va = if (is_qsa) blk: {
+                        var o = qsa_ring_off;
+                        for (ref_sl.qsa_idx_k_ring[0..lw.sub_idx]) |s| o += std.mem.alignForward(usize, s.size, 256);
+                        break :blk pool_va + o;
+                    } else 0,
+                    .qsa_idx_k_comp_va = if (is_qsa) sl.qsa_idx_k_comp[lw.sub_idx].va else 0,
+                };
+            }
+        }
+    }
 };
 
 pub const DFlash2Runtime = struct {
@@ -401,6 +497,10 @@ pub const DFlash2Runtime = struct {
     force_k0_ref: bool = false,
     active_bank_slot: ?usize = null,
     active_bank: u8 = 0,
+    ctx_kv_sig: ?hal.Signal = null,
+    ctx_kv_q: hal.QueueHandle = undefined,
+    ctx_kv_dev: u32 = 0,
+    ctx_kv_inflight: bool = false,
 
     pub fn init(allocator: std.mem.Allocator, engine: anytype, model_spec: []const u8) !DFlash2Runtime {
         const mc = &engine.w.mc;
@@ -446,6 +546,10 @@ pub const DFlash2Runtime = struct {
         const slots = try allocator.alloc(DFlash2SlotState, n_slots);
         for (slots) |*sl| sl.* = .{};
 
+        const rk0_init = engine.rankAt(0);
+        const ctx_kv_sig = try engine.device.allocSignal(rk0_init.dev_idx);
+        errdefer engine.device.freeSignal(rk0_init.dev_idx, ctx_kv_sig);
+
         engine.dflash2_num_aux = weights.cfg.num_target_layers;
         engine.dflash2_target_layers = @splat(0);
         @memcpy(engine.dflash2_target_layers[0..weights.cfg.target_layer_ids.len], &weights.cfg.target_layer_ids);
@@ -458,11 +562,22 @@ pub const DFlash2Runtime = struct {
             .weights = weights,
             .ranks = ranks,
             .slots = slots,
+            .ctx_kv_sig = ctx_kv_sig,
+            .ctx_kv_q = rk0_init.q,
+            .ctx_kv_dev = rk0_init.dev_idx,
             .prof_dflash2 = (std.c.getenv("HIX2_DFLASH2_PROF") != null),
         };
     }
 
     pub fn deinit(self: *DFlash2Runtime, device: hal.DeviceHAL) void {
+        if (self.ctx_kv_sig) |*sig| {
+            if (self.ctx_kv_inflight) {
+                device.waitSignal(self.ctx_kv_q, sig, 10_000_000_000) catch {};
+                self.ctx_kv_inflight = false;
+            }
+            device.freeSignal(self.ctx_kv_dev, sig.*);
+            self.ctx_kv_sig = null;
+        }
         if (self.target_logits_host.len > 0) self.allocator.free(self.target_logits_host);
         self.verify_scratch.deinit(self.allocator);
         for (self.slots) |*sl| sl.deinitGraph();
@@ -601,6 +716,28 @@ pub const DFlash2Runtime = struct {
         }
     }
 
+    pub fn drainAsyncCtxKv(self: *DFlash2Runtime, engine: anytype) !void {
+        if (!self.ctx_kv_inflight) return;
+        const rk0 = engine.rankAt(0);
+        if (self.ctx_kv_sig) |*sig| {
+            try engine.device.waitSignal(rk0.q, sig, 10_000_000_000);
+        }
+        self.ctx_kv_inflight = false;
+    }
+
+    pub fn prefillNeedsCapture(
+        self: *const DFlash2Runtime,
+        sl: *const types.Qwen4SeqSlot,
+        pos_start: u32,
+        chunk_len: usize,
+    ) bool {
+        if (chunk_len == 0) return false;
+        const win_sz: usize = self.weights.cfg.sliding_window;
+        if (win_sz == 0) return true;
+        const win_start: usize = sl.prompt_len -| win_sz;
+        return (@as(usize, pos_start) + chunk_len) > win_start;
+    }
+
     pub fn precomputeContextKv(
         self: *DFlash2Runtime,
         engine: anytype,
@@ -608,8 +745,10 @@ pub const DFlash2Runtime = struct {
         src_tok_off: usize,
         pos_start: u32,
         count: usize,
+        sync_wait: bool,
     ) !void {
         if (count == 0) return;
+        try self.drainAsyncCtxKv(engine);
         const rk0 = engine.rankAt(0);
         const rr0 = &self.ranks[0];
         const cfg = &self.weights.cfg;
@@ -655,8 +794,12 @@ pub const DFlash2Runtime = struct {
             };
             try engine.device.submitKernelEx(rk0.q, rk0.k.dflash2.ctx_kv_prep, .{ m, cfg.num_key_value_heads, 1 }, .{ 64, 1, 1 }, 0, std.mem.asBytes(&kv_prep), null, q_pipe);
         }
-        try engine.device.submitBarrier(rk0.q, &.{}, rk0.sig);
-        try engine.device.waitSignal(rk0.q, rk0.sig, 10_000_000_000);
+        const sig = if (self.ctx_kv_sig) |*cs| cs else rk0.sig;
+        try engine.device.submitBarrier(rk0.q, &.{}, sig);
+        self.ctx_kv_inflight = true;
+        if (sync_wait) {
+            try self.drainAsyncCtxKv(engine);
+        }
     }
 
     pub fn syncPrefillChunk(
@@ -669,6 +812,7 @@ pub const DFlash2Runtime = struct {
     ) !void {
         const ds = &self.slots[sl.slot_idx];
         if (ds.last_req_id != sl.req_id) {
+            try self.drainAsyncCtxKv(engine);
             if (self.active_bank_slot) |abs| {
                 if (abs == sl.slot_idx) {
                     self.active_bank_slot = null;
@@ -681,7 +825,14 @@ pub const DFlash2Runtime = struct {
             if (self.ranks[0].kv_pager) |*kp| kp.freeSequence(sl.slot_idx);
         }
         if (pos_start != ds.synced_pos or chunk_len == 0) return;
-        try self.precomputeContextKv(engine, sl.slot_idx, src_tok_off, pos_start, chunk_len);
+        const win_sz: usize = self.weights.cfg.sliding_window;
+        const win_start: usize = if (win_sz > 0) (sl.prompt_len -| win_sz) else 0;
+        const chunk_end: usize = @as(usize, pos_start) + chunk_len;
+        if (chunk_end > win_start) {
+            const skip: usize = if (pos_start < win_start) (win_start - pos_start) else 0;
+            const eff_pos: u32 = @intCast(@as(usize, pos_start) + skip);
+            try self.precomputeContextKv(engine, sl.slot_idx, src_tok_off + skip, eff_pos, chunk_len - skip, false);
+        }
         ds.synced_pos += chunk_len;
     }
 
@@ -720,17 +871,26 @@ pub const DFlash2Runtime = struct {
 
         const w: usize = @intCast(engine.tp_world);
         const ds = &self.slots[sl_idx];
-        const use_graph = (w == 1 and engine.cfg.enable_graphs);
+        const use_graph = engine.cfg.enable_graphs and (w == 1 or engine.tp_group != null);
         var capturing_graph = false;
+        var capturing_peer_graphs: [abi.HIX2_TP_MAX_WORLD - 1]bool = @splat(false);
         var replayed_graph = false;
-        errdefer if (capturing_graph) {
-            engine.device.endGraphCapture(rk0.q) catch {};
-            ds.deinitGraph();
-        };
+        errdefer {
+            if (capturing_graph) {
+                engine.device.endGraphCapture(rk0.q) catch {};
+            }
+            for (1..w) |r| {
+                if (capturing_peer_graphs[r - 1]) {
+                    engine.device.endGraphCapture(engine.rankAt(r).q) catch {};
+                }
+            }
+            if (capturing_graph) ds.deinitGraph();
+        }
 
         if (use_graph) {
+            const peer_ready = (w == 1) or (ds.peer_draft_graphs[0] != null);
             if (ds.draft_graph) |*g| {
-                if (ds.draft_graph_m == M and ds.draft_graph_is_stoch == is_stoch) {
+                if (ds.draft_graph_world == @as(u32, @intCast(w)) and ds.draft_graph_m == M and ds.draft_graph_is_stoch == is_stoch and peer_ready) {
                     if (g.kernarg_buf.host_ptr) |hp| {
                         for (ds.pos_patch_offs[0..ds.n_pos_patches]) |off| {
                             std.mem.writeInt(u32, hp[off..][0..4], pos_start, .little);
@@ -739,7 +899,16 @@ pub const DFlash2Runtime = struct {
                         asm volatile ("sfence" ::: .{ .memory = true });
                     }
                     try engine.device.replayGraph(rk0.q, g, rk0.sig);
-                    try engine.device.waitSignal(rk0.q, rk0.sig, 10_000_000_000);
+                    if (w > 1) {
+                        for (1..w) |r| {
+                            const rk = engine.rankAt(r);
+                            try engine.device.replayGraph(rk.q, &(ds.peer_draft_graphs[r - 1].?), rk.sig);
+                        }
+                    }
+                    for (0..w) |r| {
+                        const rk = engine.rankAt(r);
+                        try engine.device.waitSignal(rk.q, rk.sig, 10_000_000_000);
+                    }
                     replayed_graph = true;
                 } else {
                     ds.deinitGraph();
@@ -747,6 +916,7 @@ pub const DFlash2Runtime = struct {
             }
             if (!replayed_graph) {
                 ds.draft_graph = try hal.AqlGraph.init(self.allocator, engine.device, rk0.dev_idx, 32 * 1024);
+                ds.draft_graph_world = @intCast(w);
                 ds.draft_graph_m = M;
                 ds.draft_graph_is_stoch = is_stoch;
                 ds.n_pos_patches = 0;
@@ -862,7 +1032,7 @@ pub const DFlash2Runtime = struct {
                 .attn_scale = attn_scale,
                 .pad = 0,
             };
-            try engine.device.submitKernelEx(rk0.q, rk0.k.dflash2.attn, .{ M, cfg.num_attention_heads, 1 }, .{ 32, 1, 1 }, 0, std.mem.asBytes(&attn_args), null, q_pipe);
+            try engine.device.submitKernelEx(rk0.q, rk0.k.dflash2.attn, .{ M, cfg.num_attention_heads, 1 }, .{ 256, 1, 1 }, 0, std.mem.asBytes(&attn_args), null, q_pipe);
             if (capturing_graph) {
                 if (ds.draft_graph) |*g| {
                     if (ds.n_pos_patches < ds.pos_patch_offs.len) {
@@ -987,26 +1157,68 @@ pub const DFlash2Runtime = struct {
             try engine.device.submitKernelEx(rk0.q, rk0.k.dflash2.topk16_part, .{ num_parts, K, 1 }, .{ 256, 1, 1 }, 0, std.mem.asBytes(&tk_args), null, q_pipe);
             try engine.device.submitKernelEx(rk0.q, rk0.k.dflash2.topk16_final, .{ 1, K, 1 }, .{ 256, 1, 1 }, 0, std.mem.asBytes(&tk_args), null, q_pipe);
         } else {
-            // TP > 1: replicate K * H * 2 mask hidden states, compute local top-16 per rank, merge on host.
-            var mask_h_host: [MAX_DFLASH2_DRAFT * 4096]u16 = undefined;
-            const mask_bytes = @as(usize, K) * @as(usize, H) * 2;
-            std.debug.assert(K * H <= mask_h_host.len);
-            try engine.device.submitBarrier(rk0.q, &.{}, rk0.sig);
-            try engine.device.waitSignal(rk0.q, rk0.sig, 10_000_000_000);
-            try rr0.arena.copyOut(engine.device, std.mem.sliceAsBytes(mask_h_host[0 .. K * H]), .{
-                .va = q_h_masks_va,
-                .offset = rr0.q_h.offset + @as(usize, H) * 2,
-                .size = mask_bytes,
-            });
-            for (0..w) |r| {
+            // TP > 1: P2P-broadcast mask hidden states on GPU, compute local top-16 per rank, P2P-push & merge on rank 0.
+            const tg = &(engine.tp_group.?);
+            const mask_bytes: u32 = K * H * 2;
+            const n_parts_0: u32 = @min(@as(u32, 256), @max(@as(u32, 1), (rk0.w.sh.vocab_local + 1023) / 1024));
+
+            // Rank 0 branch (already in ds.draft_graph if capturing_graph)
+            const bc0_args = abi.Hix2Dflash2TpBcastArgs{
+                .p2p_state_va = tg.state_vas[0],
+                .src_va = q_h_masks_va,
+                .dst_va = q_h_masks_va,
+                .n_bytes = mask_bytes,
+                .pad = 0,
+            };
+            try engine.device.submitKernelEx(rk0.q, rk0.k.dflash2.tp_bcast, .{ 1, 1, 1 }, .{ 256, 1, 1 }, 0, std.mem.asBytes(&bc0_args), null, q_pipe);
+            try forward.submitV5Dense(engine, rk0, q_h_masks_va, rk0.w.lm_head, rr0.draft_logits_f32.va, K, rk0.w.sh.vocab_local, true);
+            const tk0_args = abi.Hix2Dflash2TopkArgs{
+                .logits_va = rr0.draft_logits_f32.va,
+                .part_val_va = rr0.topk_part_val.va,
+                .part_idx_va = rr0.topk_part_idx.va,
+                .out_ids_va = rr0.cand_ids.va,
+                .out_vals_va = rr0.unary_logits.va,
+                .vocab_size = rk0.w.sh.vocab_local,
+                .num_steps = K,
+                .num_parts = n_parts_0,
+                .top_k = top_k,
+                .output_multiplier = cfg.output_multiplier,
+                .softcap = cfg.final_logit_softcapping,
+            };
+            try engine.device.submitKernelEx(rk0.q, rk0.k.dflash2.topk16_part, .{ n_parts_0, K, 1 }, .{ 256, 1, 1 }, 0, std.mem.asBytes(&tk0_args), null, q_pipe);
+            try engine.device.submitKernelEx(rk0.q, rk0.k.dflash2.topk16_final, .{ 1, K, 1 }, .{ 256, 1, 1 }, 0, std.mem.asBytes(&tk0_args), null, q_pipe);
+            const mg0_args = abi.Hix2Dflash2TpTopkMergeArgs{
+                .p2p_state_va = tg.state_vas[0],
+                .in_ids_va = rr0.cand_ids.va,
+                .in_vals_va = rr0.unary_logits.va,
+                .out_ids_va = rr0.cand_ids.va,
+                .out_vals_va = rr0.unary_logits.va,
+                .vocab_start = rk0.w.sh.vocab_start,
+                .vocab_size = cfg.vocab_size,
+                .num_steps = K,
+                .top_k = top_k,
+            };
+            try engine.device.submitKernelEx(rk0.q, rk0.k.dflash2.tp_topk16_merge, .{ 1, 1, 1 }, .{ 256, 1, 1 }, 0, std.mem.asBytes(&mg0_args), null, q_pipe);
+
+            // Peer ranks 1..w-1
+            for (1..w) |r| {
                 const rk = engine.rankAt(r);
                 const rr = &self.ranks[r];
-                if (r > 0) {
-                    try rr.arena.copyIn(engine.device, rr.draft_h_masks, std.mem.sliceAsBytes(mask_h_host[0 .. K * H]));
+                if (capturing_graph) {
+                    ds.peer_draft_graphs[r - 1] = try hal.AqlGraph.init(self.allocator, engine.device, rk.dev_idx, 16 * 1024);
+                    try engine.device.beginGraphCapture(rk.q, &(ds.peer_draft_graphs[r - 1].?));
+                    capturing_peer_graphs[r - 1] = true;
                 }
-                const h_va = if (r == 0) q_h_masks_va else rr.draft_h_masks.va;
+                const bc_args = abi.Hix2Dflash2TpBcastArgs{
+                    .p2p_state_va = tg.state_vas[r],
+                    .src_va = 0,
+                    .dst_va = rr.draft_h_masks.va,
+                    .n_bytes = mask_bytes,
+                    .pad = 0,
+                };
+                try engine.device.submitKernelEx(rk.q, rk.k.dflash2.tp_bcast, .{ 1, 1, 1 }, .{ 256, 1, 1 }, 0, std.mem.asBytes(&bc_args), null, q_pipe);
                 const v_loc: u32 = rk.w.sh.vocab_local;
-                try forward.submitV5Dense(engine, rk, h_va, rk.w.lm_head, rr.draft_logits_f32.va, K, v_loc, true);
+                try forward.submitV5Dense(engine, rk, rr.draft_h_masks.va, rk.w.lm_head, rr.draft_logits_f32.va, K, v_loc, true);
                 const num_parts: u32 = @min(@as(u32, 256), @max(@as(u32, 1), (v_loc + 1023) / 1024));
                 const tk_args = abi.Hix2Dflash2TopkArgs{
                     .logits_va = rr.draft_logits_f32.va,
@@ -1023,53 +1235,25 @@ pub const DFlash2Runtime = struct {
                 };
                 try engine.device.submitKernelEx(rk.q, rk.k.dflash2.topk16_part, .{ num_parts, K, 1 }, .{ 256, 1, 1 }, 0, std.mem.asBytes(&tk_args), null, q_pipe);
                 try engine.device.submitKernelEx(rk.q, rk.k.dflash2.topk16_final, .{ 1, K, 1 }, .{ 256, 1, 1 }, 0, std.mem.asBytes(&tk_args), null, q_pipe);
-                try engine.device.submitBarrier(rk.q, &.{}, rk.sig);
-            }
-            var rank_ids: [abi.HIX2_TP_MAX_WORLD][MAX_DFLASH2_DRAFT * MAX_TOPK]u32 = undefined;
-            var rank_vals: [abi.HIX2_TP_MAX_WORLD][MAX_DFLASH2_DRAFT * MAX_TOPK]f32 = undefined;
-            const n_cands = @as(usize, K) * @as(usize, top_k);
-            for (0..w) |r| {
-                const rk = engine.rankAt(r);
-                const rr = &self.ranks[r];
-                try engine.device.waitSignal(rk.q, rk.sig, 10_000_000_000);
-                try rr.arena.copyOut(engine.device, std.mem.sliceAsBytes(rank_ids[r][0..n_cands]), .{
-                    .va = rr.cand_ids.va,
-                    .offset = rr.cand_ids.offset,
-                    .size = n_cands * 4,
-                });
-                try rr.arena.copyOut(engine.device, std.mem.sliceAsBytes(rank_vals[r][0..n_cands]), .{
-                    .va = rr.unary_logits.va,
-                    .offset = rr.unary_logits.offset,
-                    .size = n_cands * 4,
-                });
-            }
-            var merged_ids: [MAX_DFLASH2_DRAFT * MAX_TOPK]u32 = undefined;
-            var merged_vals: [MAX_DFLASH2_DRAFT * MAX_TOPK]f32 = undefined;
-            for (0..K) |s| {
-                var pos_r: [abi.HIX2_TP_MAX_WORLD]usize = @splat(0);
-                for (0..top_k) |ki| {
-                    var best_r: usize = 0;
-                    var best_v: f32 = -1.0e38;
-                    var best_id: u32 = std.math.maxInt(u32);
-                    for (0..w) |r| {
-                        if (pos_r[r] >= top_k) continue;
-                        const idx = s * top_k + pos_r[r];
-                        const gid = engine.rankAt(r).w.sh.vocab_start + rank_ids[r][idx];
-                        if (gid >= cfg.vocab_size) continue;
-                        const gv = rank_vals[r][idx];
-                        if (gv > best_v or (gv == best_v and gid < best_id)) {
-                            best_v = gv;
-                            best_id = gid;
-                            best_r = r;
-                        }
-                    }
-                    merged_ids[s * top_k + ki] = best_id;
-                    merged_vals[s * top_k + ki] = best_v;
-                    pos_r[best_r] += 1;
+                const mg_args = abi.Hix2Dflash2TpTopkMergeArgs{
+                    .p2p_state_va = tg.state_vas[r],
+                    .in_ids_va = rr.cand_ids.va,
+                    .in_vals_va = rr.unary_logits.va,
+                    .out_ids_va = 0,
+                    .out_vals_va = 0,
+                    .vocab_start = rk.w.sh.vocab_start,
+                    .vocab_size = cfg.vocab_size,
+                    .num_steps = K,
+                    .top_k = top_k,
+                };
+                try engine.device.submitKernelEx(rk.q, rk.k.dflash2.tp_topk16_merge, .{ 1, 1, 1 }, .{ 256, 1, 1 }, 0, std.mem.asBytes(&mg_args), null, q_pipe);
+                if (capturing_graph) {
+                    try engine.device.endGraphCapture(rk.q);
+                    capturing_peer_graphs[r - 1] = false;
+                } else {
+                    try engine.device.submitBarrier(rk.q, &.{}, rk.sig);
                 }
             }
-            try rr0.arena.copyIn(engine.device, .{ .va = rr0.cand_ids.va, .offset = rr0.cand_ids.offset, .size = n_cands * 4 }, std.mem.sliceAsBytes(merged_ids[0..n_cands]));
-            try rr0.arena.copyIn(engine.device, .{ .va = rr0.unary_logits.va, .offset = rr0.unary_logits.offset, .size = n_cands * 4 }, std.mem.sliceAsBytes(merged_vals[0..n_cands]));
         }
 
         // Candidate selector projection & edge scoring
@@ -1131,10 +1315,22 @@ pub const DFlash2Runtime = struct {
             try engine.device.endGraphCapture(rk0.q);
             capturing_graph = false;
             try engine.device.replayGraph(rk0.q, &(ds.draft_graph.?), rk0.sig);
-            try engine.device.waitSignal(rk0.q, rk0.sig, 10_000_000_000);
+            if (w > 1) {
+                for (1..w) |r| {
+                    const rk = engine.rankAt(r);
+                    try engine.device.replayGraph(rk.q, &(ds.peer_draft_graphs[r - 1].?), rk.sig);
+                }
+            }
+            for (0..w) |r| {
+                const rk = engine.rankAt(r);
+                try engine.device.waitSignal(rk.q, rk.sig, 10_000_000_000);
+            }
         } else {
             try engine.device.submitBarrier(rk0.q, &.{}, rk0.sig);
-            try engine.device.waitSignal(rk0.q, rk0.sig, 10_000_000_000);
+            for (0..w) |r| {
+                const rk = engine.rankAt(r);
+                try engine.device.waitSignal(rk.q, rk.sig, 10_000_000_000);
+            }
         }
         } // end if (!replayed_graph)
 
@@ -1202,6 +1398,7 @@ pub const DFlash2Runtime = struct {
         if (is_stoch) try self.ensureStochasticHostBuffer(vocab_size);
 
         if (k_sched == 0) {
+            try self.drainAsyncCtxKv(engine);
             const pos_before = sl.processed_pos;
             if (engine.kv_pager) |_| {
                 const cur_blks = (pos_before + RadixMod.BLOCK_SIZE - 1) / RadixMod.BLOCK_SIZE;
@@ -1230,7 +1427,7 @@ pub const DFlash2Runtime = struct {
             const next_tok = out_tok[0];
             try engine.recordGeneratedToken(sl, next_tok);
             if (sl.in_use and sl.req_id == ds.last_req_id) {
-                try self.precomputeContextKv(engine, sl.slot_idx, 0, @intCast(pos_before), 1);
+                try self.precomputeContextKv(engine, sl.slot_idx, 0, @intCast(pos_before), 1, false);
                 ds.synced_pos = pos_before + 1;
                 if (engine.cfg.decode_snapshot_interval > 0 and sl.processed_pos % engine.cfg.decode_snapshot_interval == 0) {
                     try engine.captureRadixPrefix(sl);
@@ -1275,41 +1472,7 @@ pub const DFlash2Runtime = struct {
         }
 
         const mc = &engine.w.mc;
-        const use_banked_verify: bool = (ver_n <= NUM_VERIFY_BANKS and
-            engine.w.expert_pager == null and
-            engine.qsa_ws == null and
-            sl.mrope_pos.len == 0 and
-            sl.vis_emb.len == 0 and
-            sl.rope_delta == 0 and
-            (engine.w.num_ple_layers == 0 or (mc.ple_conv_kernel_size -| 1) * @max(@as(u32, 1), mc.ngram_size) <= 16) and
-            mc.indexer_compress_ratio <= 16);
-
-        var base_bank: u8 = 0;
-        var snap_pool_vas: [abi.HIX2_TP_MAX_WORLD][7]u64 = @splat(@splat(0));
-        if (use_banked_verify) {
-            if (self.active_bank_slot) |abs| {
-                if (abs != sl.slot_idx) {
-                    try self.syncSlotBankToLive(engine, abs);
-                }
-            }
-            self.active_bank_slot = sl.slot_idx;
-            base_bank = self.active_bank;
-            for (0..w) |r| {
-                const rr = &self.ranks[r];
-                for (0..NUM_BANK_POOLS) |bi| {
-                    snap_pool_vas[r][bi] = rr.snap_pools[bi].va;
-                }
-            }
-        } else {
-            try self.syncSlotBankToLive(engine, sl.slot_idx);
-            // Snapshot target non-KV slot state before batched verify.
-            for (0..w) |r| {
-                const rk = engine.rankAt(r);
-                const rr = &self.ranks[r];
-                try rr.submitBankStateCopy(engine.device, rk.q, rk.k.batch_copy_u32, &rk.slots[sl.slot_idx], 1, true, q_pipe);
-            }
-        }
-
+        const use_verify_mega: bool = engine.supportsVerifyMegakernelForSlot(sl, ver_n) and ver_n >= 2;
         var ver_in: [MAX_DFLASH2_VERIFY]u32 = undefined;
         ver_in[0] = anchor_tok;
         @memcpy(ver_in[1..ver_n], draft_toks[0..k_draft]);
@@ -1318,132 +1481,333 @@ pub const DFlash2Runtime = struct {
         try sl.history.appendSlice(engine.allocator, draft_toks[0..k_draft]);
         errdefer sl.history.items.len = orig_hist_len;
 
-        engine.dflash2_capture_active = true;
-        defer engine.dflash2_capture_active = false;
-        engine.batch_items[0] = .{
-            .sl = sl,
-            .tokens = ver_in[0..ver_n],
-            .pos_start = @intCast(pos_before),
-            .do_sample = false,
-            .sampling = sl.sampling,
-        };
-        var v_preds_vas: [abi.HIX2_TP_MAX_WORLD]u64 = @splat(0);
-        var v_final_h_vas: [abi.HIX2_TP_MAX_WORLD]u64 = @splat(0);
-        var v_logits_vas: [abi.HIX2_TP_MAX_WORLD]u64 = @splat(0);
-        var v_ap_val_vas: [abi.HIX2_TP_MAX_WORLD]u64 = @splat(0);
-        var v_ap_idx_vas: [abi.HIX2_TP_MAX_WORLD]u64 = @splat(0);
-        var v_tp_val_vas: [abi.HIX2_TP_MAX_WORLD]u64 = @splat(0);
-        var v_tp_idx_vas: [abi.HIX2_TP_MAX_WORLD]u64 = @splat(0);
-        for (0..w) |r| {
-            const rr = &self.ranks[r];
-            v_preds_vas[r] = if (r == 0 and rr.verify_preds_host.host_ptr != null) rr.verify_preds_host.va else rr.verify_preds.va;
-            v_final_h_vas[r] = rr.verify_final_h.va;
-            v_logits_vas[r] = rr.verify_logits.va;
-            v_ap_val_vas[r] = rr.verify_argmax_val.va;
-            v_ap_idx_vas[r] = rr.verify_argmax_idx.va;
-            v_tp_val_vas[r] = rr.verify_tp_val.va;
-            v_tp_idx_vas[r] = rr.verify_tp_idx.va;
-        }
-        try forward.forwardBatchVerify(engine, engine.batch_items[0..1], .{
-            .need_full_logits = is_stoch,
-            .preds_vas = v_preds_vas,
-            .final_h_vas = v_final_h_vas,
-            .logits_vas = v_logits_vas,
-            .argmax_part_val_vas = v_ap_val_vas,
-            .argmax_part_idx_vas = v_ap_idx_vas,
-            .tp_val_vas = v_tp_val_vas,
-            .tp_idx_vas = v_tp_idx_vas,
-            .base_bank = base_bank,
-            .num_banks = if (use_banked_verify) NUM_VERIFY_BANKS else 0,
-            .snap_pool_vas = snap_pool_vas,
-        });
-        const t_after_verify = if (self.prof_dflash2) util.common.nowNs() else 0;
-
         var ver_preds: [MAX_DFLASH2_VERIFY]u32 = @splat(0);
         var n_accepted: usize = 0;
         var bonus_or_fix_tok: u32 = 0;
-        if (!is_stoch) {
-            const rr0 = &self.ranks[0];
-            if (rr0.verify_preds_host.host_ptr) |hp| {
-                asm volatile ("lfence" ::: .{ .memory = true });
-                const p_ptr: [*]const u32 = @ptrCast(@alignCast(hp));
-                @memcpy(ver_preds[0..ver_n], p_ptr[0..ver_n]);
+        var commit_n: usize = 1;
+        var t_after_verify: i128 = 0;
+        var t_after_replay: i128 = 0;
+
+        if (use_verify_mega) {
+            if (self.active_bank_slot) |abs| {
+                if (abs != sl.slot_idx or self.active_bank >= abi.HIX2_QWEN4_VERIFY_BANKS) {
+                    try self.syncSlotBankToLive(engine, abs);
+                }
+            }
+            self.active_bank_slot = sl.slot_idx;
+            const base_bank = self.active_bank;
+
+            for (0..w) |r| {
+                const rk = engine.rankAt(r);
+                if (rk.kv_pager.*) |*kp| {
+                    try kp.syncTablesToDevice(engine.device, rk.state_arena);
+                }
+            }
+
+            const ng_eos: u32 = mc.eos_token_id orelse mc.eosTokenSlice()[0];
+            const ple_dim: usize = mc.ple_embed_dim;
+            const ple_e_stride: usize = types.pleEStrideBytes(ver_n, ple_dim);
+            var ple_buf_idx: u32 = 0;
+            var ple_async_active = false;
+            defer if (ple_async_active) {
+                engine.ple_worker.waitDone() catch {};
+            };
+
+            if (engine.w.num_ple_layers > 0) {
+                if (engine.ple_worker.use_async) {
+                    const buf_idx = engine.ple_buf_idx;
+                    engine.ple_buf_idx ^= 1;
+                    ple_buf_idx = buf_idx;
+                    engine.batch_ple_slices[0] = .{
+                        .history_ptr = sl.history.items.ptr,
+                        .history_len = sl.history.items.len,
+                        .pos_start = @intCast(pos_before),
+                        .tok_off = 0,
+                        .len = @intCast(ver_n),
+                    };
+                    try engine.ple_worker.startJob(buf_idx, @intCast(ver_n), ple_e_stride, ng_eos, engine.batch_ple_slices[0..1]);
+                    ple_async_active = true;
+                } else {
+                    const rid_stride: usize = @as(usize, mc.ngram_size) * @as(usize, mc.heads_per_ngram);
+                    var n_disk: usize = 0;
+                    for (engine.w.layers) |*lw| {
+                        const pw = if (lw.ple) |*p| p else continue;
+                        const n_ng_heads: usize = pw.ngram_offsets.len;
+                        const rids_slice = engine.host_ngram_rids[lw.ple_idx * rid_stride ..][0 .. ver_n * n_ng_heads];
+                        const e_slice = engine.host_ngram_f16[lw.ple_idx * (ple_e_stride / 2) ..][0 .. ver_n * ple_dim];
+                        try ngram.computeNgramRowIdsFromHistory(
+                            sl.history.items,
+                            @intCast(pos_before),
+                            @intCast(ver_n),
+                            ng_eos,
+                            mc.ngram_size,
+                            mc.heads_per_ngram,
+                            pw.layer_multipliers,
+                            pw.ngram_vocab_sizes,
+                            pw.ngram_offsets,
+                            rids_slice,
+                        );
+                        switch (pw.ngram_backing) {
+                            .ram => |rb| try ngram.gatherInt8ShardsToF16(rids_slice, rb.views, pw.ngram_spec, e_slice),
+                            .disk => |descs| {
+                                engine.disk_ple_jobs[n_disk] = .{ .row_ids = rids_slice, .shards = descs, .spec = pw.ngram_spec, .out_f16 = e_slice };
+                                n_disk += 1;
+                            },
+                        }
+                    }
+                    if (n_disk > 0) try engine.disk_ple_reader.?.gatherManyToF16(engine.disk_ple_jobs[0..n_disk]);
+                    const up_bytes = (engine.w.num_ple_layers - 1) * ple_e_stride + ver_n * ple_dim * 2;
+                    for (0..w) |r| {
+                        const rk = engine.rankAt(r);
+                        try rk.scratch_arena.copyIn(engine.device, rk.scratch.ple_e, std.mem.sliceAsBytes(engine.host_ngram_f16)[0..up_bytes]);
+                    }
+                }
+            }
+
+            engine.stopMegaWorker();
+            try engine.drainInflightPrefill();
+            try engine.ensureRingCleanBeforeMegakernel();
+
+            var toks_buf: [abi.HIX2_QWEN4_VERIFY_MAX_M]u32 = @splat(0);
+            @memcpy(toks_buf[0..ver_n], ver_in[0..ver_n]);
+            const use_sparse: bool = (pos_before + ver_n > mc.indexer_budget);
+            const t_mega_prof0: u64 = if (engine.prof != null) prof_mod.nowMonotonicNs() else 0;
+            var verify_seqs: [abi.HIX2_TP_MAX_WORLD]u64 = @splat(0);
+            for (0..w) |r| {
+                verify_seqs[r] = try engine.verifyMegaWorkerAt(r).launchRunOnceStep(
+                    @intCast(ver_n),
+                    @intCast(sl.slot_idx),
+                    @intCast(pos_before),
+                    base_bank,
+                    use_sparse,
+                    is_stoch,
+                    @backingInt(engine.cfg.kv_mode),
+                    ple_buf_idx,
+                    mc.final_logit_softcapping,
+                    toks_buf,
+                );
+            }
+            var vres_mega: megakernel.VerifyStepOut = undefined;
+            for (0..w) |r| {
+                const vout = try engine.verifyMegaWorkerAt(r).finishRunOnceStep(verify_seqs[r]);
+                if (r == 0) vres_mega = vout;
+            }
+            engine.total_megakernel_steps += 1;
+            var ple_ns_mega: u64 = 0;
+            if (ple_async_active) {
+                const t_ple0: u64 = if (engine.prof != null) prof_mod.nowMonotonicNs() else 0;
+                try engine.ple_worker.waitDone();
+                if (engine.prof != null) ple_ns_mega = prof_mod.nowMonotonicNs() -| t_ple0;
+                ple_async_active = false;
+            }
+            if (engine.prof) |p| {
+                const t_mega_now = prof_mod.nowMonotonicNs();
+                p.recordStepEx(t_mega_now -| t_mega_prof0, vres_mega.cycles, 1, 0, 0, true, false, false, ple_ns_mega);
+            }
+            t_after_verify = if (self.prof_dflash2) util.common.nowNs() else 0;
+
+            if (!is_stoch) {
+                for (0..ver_n) |ti| ver_preds[ti] = vres_mega.preds[ti];
+                var acc: usize = 0;
+                while (acc < k_draft) : (acc += 1) {
+                    if (ver_preds[acc] != draft_toks[acc]) break;
+                }
+                n_accepted = acc;
+                bonus_or_fix_tok = ver_preds[n_accepted];
             } else {
-                try rr0.arena.copyOut(engine.device, std.mem.sliceAsBytes(ver_preds[0..ver_n]), .{
-                    .va = rr0.verify_preds.va,
-                    .offset = rr0.verify_preds.offset,
-                    .size = ver_n * 4,
-                });
+                const top_k: usize = self.weights.cfg.selector_top_k;
+                const t_logits = self.target_logits_host[0 .. ver_n * vocab_size];
+                try self.copyVerifyLogits(engine, t_logits, ver_n);
+                const vres = try spec.verifyStochasticSparseTopKWithScratch(
+                    self.allocator,
+                    &self.verify_scratch,
+                    draft_toks[0..k_draft],
+                    cand_ids_host[0 .. k_draft * top_k],
+                    realized_scores_host[0 .. k_draft * top_k],
+                    top_k,
+                    t_logits,
+                    vocab_size,
+                    mc.final_logit_softcapping,
+                    @floatCast(sl.sampling.temperature),
+                    sl.sampling.top_k,
+                    @floatCast(sl.sampling.top_p),
+                    &self.prng_state,
+                );
+                n_accepted = vres.n_accepted;
+                bonus_or_fix_tok = vres.bonus_or_fix_tok;
             }
-            var acc: usize = 0;
-            while (acc < k_draft) : (acc += 1) {
-                if (ver_preds[acc] != draft_toks[acc]) break;
-            }
-            n_accepted = acc;
-            bonus_or_fix_tok = ver_preds[n_accepted];
-        } else {
-            const top_k: usize = self.weights.cfg.selector_top_k;
-            const t_logits = self.target_logits_host[0 .. ver_n * vocab_size];
-            try self.copyVerifyLogits(engine, t_logits, ver_n);
-            const vres = try spec.verifyStochasticSparseTopKWithScratch(
-                self.allocator,
-                &self.verify_scratch,
-                draft_toks[0..k_draft],
-                cand_ids_host[0 .. k_draft * top_k],
-                realized_scores_host[0 .. k_draft * top_k],
-                top_k,
-                t_logits,
-                vocab_size,
-                engine.w.mc.final_logit_softcapping,
-                @floatCast(sl.sampling.temperature),
-                sl.sampling.top_k,
-                @floatCast(sl.sampling.top_p),
-                &self.prng_state,
-            );
-            n_accepted = vres.n_accepted;
-            bonus_or_fix_tok = vres.bonus_or_fix_tok;
-        }
 
-        const commit_n: usize = n_accepted + 1;
-        engine.total_spec_steps += 1;
-        engine.total_spec_proposed += k_draft;
-        engine.total_spec_accepted += n_accepted;
-        if (engine.prof) |p| p.onSpecStep(sl.req_id, k_draft, n_accepted);
-        ds.sched.observe(@intCast(n_accepted), @intCast(k_draft));
+            commit_n = n_accepted + 1;
+            engine.total_spec_steps += 1;
+            engine.total_spec_proposed += k_draft;
+            engine.total_spec_accepted += n_accepted;
+            if (engine.prof) |p| p.onSpecStep(sl.req_id, k_draft, n_accepted);
+            ds.sched.observe(@intCast(n_accepted), @intCast(k_draft));
 
-        if (use_banked_verify) {
             if (commit_n < ver_n) {
                 engine.truncateSequenceAllRanks(sl.slot_idx, pos_before + commit_n);
             }
             self.active_bank = @intCast((@as(u16, base_bank) + @as(u16, @intCast(n_accepted))) % NUM_VERIFY_BANKS);
-        } else if (commit_n < ver_n) {
-            sl.history.items.len = orig_hist_len + n_accepted;
-            for (0..w) |r| {
-                const rk = engine.rankAt(r);
-                const rr = &self.ranks[r];
-                try rr.submitBankStateCopy(engine.device, rk.q, rk.k.batch_copy_u32, &rk.slots[sl.slot_idx], 1, false, q_pipe);
-                try engine.device.submitBarrier(rk.q, &.{}, rk.sig);
-            }
-            for (0..w) |r| {
-                const rk = engine.rankAt(r);
-                try engine.device.waitSignal(rk.q, rk.sig, 10_000_000_000);
-            }
-            engine.truncateSequenceAllRanks(sl.slot_idx, pos_before);
+            t_after_replay = if (self.prof_dflash2) util.common.nowNs() else 0;
+        } else {
+            const use_banked_verify: bool = (ver_n <= NUM_VERIFY_BANKS and
+                engine.w.expert_pager == null and
+                engine.qsa_ws == null and
+                sl.mrope_pos.len == 0 and
+                sl.vis_emb.len == 0 and
+                sl.rope_delta == 0 and
+                (engine.w.num_ple_layers == 0 or (mc.ple_conv_kernel_size -| 1) * @max(@as(u32, 1), mc.ngram_size) <= 16) and
+                mc.indexer_compress_ratio <= 16);
 
+            var base_bank: u8 = 0;
+            var snap_pool_vas: [abi.HIX2_TP_MAX_WORLD][7]u64 = @splat(@splat(0));
+            if (use_banked_verify) {
+                if (self.active_bank_slot) |abs| {
+                    if (abs != sl.slot_idx) {
+                        try self.syncSlotBankToLive(engine, abs);
+                    }
+                }
+                self.active_bank_slot = sl.slot_idx;
+                base_bank = self.active_bank;
+                for (0..w) |r| {
+                    const rr = &self.ranks[r];
+                    for (0..NUM_BANK_POOLS) |bi| {
+                        snap_pool_vas[r][bi] = rr.snap_pools[bi].va;
+                    }
+                }
+            } else {
+                try self.syncSlotBankToLive(engine, sl.slot_idx);
+                for (0..w) |r| {
+                    const rk = engine.rankAt(r);
+                    const rr = &self.ranks[r];
+                    try rr.submitBankStateCopy(engine.device, rk.q, rk.k.batch_copy_u32, &rk.slots[sl.slot_idx], 1, true, q_pipe);
+                }
+            }
+
+            engine.dflash2_capture_active = true;
+            defer engine.dflash2_capture_active = false;
             engine.batch_items[0] = .{
                 .sl = sl,
-                .tokens = ver_in[0..commit_n],
+                .tokens = ver_in[0..ver_n],
                 .pos_start = @intCast(pos_before),
                 .do_sample = false,
                 .sampling = sl.sampling,
             };
-            var dummy_out: [1]u32 = .{0};
-            try engine.forwardBatch(engine.batch_items[0..1], &dummy_out);
+            var v_preds_vas: [abi.HIX2_TP_MAX_WORLD]u64 = @splat(0);
+            var v_final_h_vas: [abi.HIX2_TP_MAX_WORLD]u64 = @splat(0);
+            var v_logits_vas: [abi.HIX2_TP_MAX_WORLD]u64 = @splat(0);
+            var v_ap_val_vas: [abi.HIX2_TP_MAX_WORLD]u64 = @splat(0);
+            var v_ap_idx_vas: [abi.HIX2_TP_MAX_WORLD]u64 = @splat(0);
+            var v_tp_val_vas: [abi.HIX2_TP_MAX_WORLD]u64 = @splat(0);
+            var v_tp_idx_vas: [abi.HIX2_TP_MAX_WORLD]u64 = @splat(0);
+            for (0..w) |r| {
+                const rr = &self.ranks[r];
+                v_preds_vas[r] = if (r == 0 and rr.verify_preds_host.host_ptr != null) rr.verify_preds_host.va else rr.verify_preds.va;
+                v_final_h_vas[r] = rr.verify_final_h.va;
+                v_logits_vas[r] = rr.verify_logits.va;
+                v_ap_val_vas[r] = rr.verify_argmax_val.va;
+                v_ap_idx_vas[r] = rr.verify_argmax_idx.va;
+                v_tp_val_vas[r] = rr.verify_tp_val.va;
+                v_tp_idx_vas[r] = rr.verify_tp_idx.va;
+            }
+            try forward.forwardBatchVerify(engine, engine.batch_items[0..1], .{
+                .need_full_logits = is_stoch,
+                .preds_vas = v_preds_vas,
+                .final_h_vas = v_final_h_vas,
+                .logits_vas = v_logits_vas,
+                .argmax_part_val_vas = v_ap_val_vas,
+                .argmax_part_idx_vas = v_ap_idx_vas,
+                .tp_val_vas = v_tp_val_vas,
+                .tp_idx_vas = v_tp_idx_vas,
+                .base_bank = base_bank,
+                .num_banks = if (use_banked_verify) NUM_VERIFY_BANKS else 0,
+                .snap_pool_vas = snap_pool_vas,
+            });
+            t_after_verify = if (self.prof_dflash2) util.common.nowNs() else 0;
+
+            if (!is_stoch) {
+                const rr0 = &self.ranks[0];
+                if (rr0.verify_preds_host.host_ptr) |hp| {
+                    asm volatile ("lfence" ::: .{ .memory = true });
+                    const p_ptr: [*]const u32 = @ptrCast(@alignCast(hp));
+                    @memcpy(ver_preds[0..ver_n], p_ptr[0..ver_n]);
+                } else {
+                    try rr0.arena.copyOut(engine.device, std.mem.sliceAsBytes(ver_preds[0..ver_n]), .{
+                        .va = rr0.verify_preds.va,
+                        .offset = rr0.verify_preds.offset,
+                        .size = ver_n * 4,
+                    });
+                }
+                var acc: usize = 0;
+                while (acc < k_draft) : (acc += 1) {
+                    if (ver_preds[acc] != draft_toks[acc]) break;
+                }
+                n_accepted = acc;
+                bonus_or_fix_tok = ver_preds[n_accepted];
+            } else {
+                const top_k: usize = self.weights.cfg.selector_top_k;
+                const t_logits = self.target_logits_host[0 .. ver_n * vocab_size];
+                try self.copyVerifyLogits(engine, t_logits, ver_n);
+                const vres = try spec.verifyStochasticSparseTopKWithScratch(
+                    self.allocator,
+                    &self.verify_scratch,
+                    draft_toks[0..k_draft],
+                    cand_ids_host[0 .. k_draft * top_k],
+                    realized_scores_host[0 .. k_draft * top_k],
+                    top_k,
+                    t_logits,
+                    vocab_size,
+                    engine.w.mc.final_logit_softcapping,
+                    @floatCast(sl.sampling.temperature),
+                    sl.sampling.top_k,
+                    @floatCast(sl.sampling.top_p),
+                    &self.prng_state,
+                );
+                n_accepted = vres.n_accepted;
+                bonus_or_fix_tok = vres.bonus_or_fix_tok;
+            }
+
+            commit_n = n_accepted + 1;
+            engine.total_spec_steps += 1;
+            engine.total_spec_proposed += k_draft;
+            engine.total_spec_accepted += n_accepted;
+            if (engine.prof) |p| p.onSpecStep(sl.req_id, k_draft, n_accepted);
+            ds.sched.observe(@intCast(n_accepted), @intCast(k_draft));
+
+            if (use_banked_verify) {
+                if (commit_n < ver_n) {
+                    engine.truncateSequenceAllRanks(sl.slot_idx, pos_before + commit_n);
+                }
+                self.active_bank = @intCast((@as(u16, base_bank) + @as(u16, @intCast(n_accepted))) % NUM_VERIFY_BANKS);
+            } else if (commit_n < ver_n) {
+                sl.history.items.len = orig_hist_len + n_accepted;
+                for (0..w) |r| {
+                    const rk = engine.rankAt(r);
+                    const rr = &self.ranks[r];
+                    try rr.submitBankStateCopy(engine.device, rk.q, rk.k.batch_copy_u32, &rk.slots[sl.slot_idx], 1, false, q_pipe);
+                    try engine.device.submitBarrier(rk.q, &.{}, rk.sig);
+                }
+                for (0..w) |r| {
+                    const rk = engine.rankAt(r);
+                    try engine.device.waitSignal(rk.q, rk.sig, 10_000_000_000);
+                }
+                engine.truncateSequenceAllRanks(sl.slot_idx, pos_before);
+
+                engine.batch_items[0] = .{
+                    .sl = sl,
+                    .tokens = ver_in[0..commit_n],
+                    .pos_start = @intCast(pos_before),
+                    .do_sample = false,
+                    .sampling = sl.sampling,
+                };
+                var dummy_out: [1]u32 = .{0};
+                try engine.forwardBatch(engine.batch_items[0..1], &dummy_out);
+            }
+            engine.dflash2_capture_active = false;
+            t_after_replay = if (self.prof_dflash2) util.common.nowNs() else 0;
         }
         sl.processed_pos = pos_before + commit_n;
         sl.history.items.len = orig_hist_len;
-        engine.dflash2_capture_active = false;
-        const t_after_replay = if (self.prof_dflash2) util.common.nowNs() else 0;
 
         engine.total_decode_steps += commit_n;
         var emit_toks: [MAX_DFLASH2_VERIFY]u32 = undefined;
@@ -1457,7 +1821,7 @@ pub const DFlash2Runtime = struct {
         }
 
         if (sl.in_use and sl.req_id == saved_req_id) {
-            try self.precomputeContextKv(engine, sl.slot_idx, 0, @intCast(pos_before), commit_n);
+            try self.precomputeContextKv(engine, sl.slot_idx, 0, @intCast(pos_before), commit_n, false);
             ds.synced_pos = pos_before + commit_n;
             if (engine.cfg.decode_snapshot_interval > 0 and
                 (sl.processed_pos / engine.cfg.decode_snapshot_interval) > (pos_before / engine.cfg.decode_snapshot_interval))
@@ -1467,10 +1831,11 @@ pub const DFlash2Runtime = struct {
             if (self.prof_dflash2) {
                 const t_end = util.common.nowNs();
                 std.debug.print(
-                    "[DFLASH2_PROF] k={d} acc={d} draft={d:.2}ms ver={d:.2}ms replay={d:.2}ms ctx_kv={d:.2}ms tot={d:.2}ms\n",
+                    "[DFLASH2_PROF] k={d} acc={d} mega={} draft={d:.2}ms ver={d:.2}ms replay={d:.2}ms ctx_kv={d:.2}ms tot={d:.2}ms\n",
                     .{
                         k_draft,
                         n_accepted,
+                        use_verify_mega,
                         @as(f64, @floatFromInt(t_after_draft -| t0)) / 1.0e6,
                         @as(f64, @floatFromInt(t_after_verify -| t_after_draft)) / 1.0e6,
                         @as(f64, @floatFromInt(t_after_replay -| t_after_verify)) / 1.0e6,

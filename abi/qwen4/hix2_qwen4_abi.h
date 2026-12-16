@@ -1484,6 +1484,7 @@ struct Hix2Qwen4MtpMegaState {
     uint64_t q4_part_val_va;
     uint64_t q4_part_idx_va;
     uint64_t out_tok_host_va;
+    uint64_t tok_ids_host_va;
     uint32_t hidden_size;
     uint32_t hc_count;
     uint32_t hc_lowrank;
@@ -1896,7 +1897,7 @@ static_assert(sizeof(struct Hix2Qwen4MtpMoeDownW8Args) == 56, "Hix2Qwen4MtpMoeDo
 static_assert(sizeof(struct Hix2Qwen4MtpQ4LmArgmaxArgs) == 64, "Hix2Qwen4MtpQ4LmArgmaxArgs size");
 static_assert(sizeof(struct Hix2Qwen4MtpEmbedGemmaNormArgs) == 56, "Hix2Qwen4MtpEmbedGemmaNormArgs size");
 static_assert(sizeof(struct Hix2Qwen4MtpDenseGateUpSwigluW8Args) == 64, "Hix2Qwen4MtpDenseGateUpSwigluW8Args size");
-static_assert(sizeof(struct Hix2Qwen4MtpMegaState) == 776, "Hix2Qwen4MtpMegaState size");
+static_assert(sizeof(struct Hix2Qwen4MtpMegaState) == 784, "Hix2Qwen4MtpMegaState size");
 static_assert(sizeof(struct Hix2Qwen4MtpMegaStepArgs) == 72, "Hix2Qwen4MtpMegaStepArgs size");
 static_assert(sizeof(struct Hix2Qwen4PleConvAddBankedArgs) == 120, "Hix2Qwen4PleConvAddBankedArgs size");
 static_assert(sizeof(struct Hix2Qwen4GdnConvSiluBankedArgs) == 104, "Hix2Qwen4GdnConvSiluBankedArgs size");

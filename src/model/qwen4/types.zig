@@ -25,7 +25,7 @@ comptime {
     if (@sizeOf(abi.Hix2Qwen4MtpMoeGateUpW8Args) != 56) @compileError("Hix2Qwen4MtpMoeGateUpW8Args size mismatch");
     if (@sizeOf(abi.Hix2Qwen4MtpMoeDownW8Args) != 56) @compileError("Hix2Qwen4MtpMoeDownW8Args size mismatch");
     if (@sizeOf(abi.Hix2Qwen4MtpQ4LmArgmaxArgs) != 64) @compileError("Hix2Qwen4MtpQ4LmArgmaxArgs size mismatch");
-    if (@sizeOf(abi.Hix2Qwen4MtpMegaState) != 776) @compileError("Hix2Qwen4MtpMegaState size mismatch");
+    if (@sizeOf(abi.Hix2Qwen4MtpMegaState) != 784) @compileError("Hix2Qwen4MtpMegaState size mismatch");
     if (@sizeOf(abi.Hix2Qwen4MtpMegaStepArgs) != 72) @compileError("Hix2Qwen4MtpMegaStepArgs size mismatch");
     if (@sizeOf(abi.Hix2Dflash2HcMeanArgs) != 40) @compileError("Hix2Dflash2HcMeanArgs size mismatch");
     if (@sizeOf(abi.Hix2Dflash2EmbedRmsNormArgs) != 48) @compileError("Hix2Dflash2EmbedRmsNormArgs size mismatch");

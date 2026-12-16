@@ -757,6 +757,8 @@ fn buildAllHipModulesForArch(
         .{ .name = "hix2_dflash2_topk16_final_f32", .max_vgprs = "48", .forbid_insns = &.{"flat_load_|flat_store_"} },
         .{ .name = "hix2_dflash2_score_edges_f32", .max_vgprs = "48", .forbid_insns = &.{"flat_load_|flat_store_"} },
         .{ .name = "hix2_dflash2_selector_walk", .max_vgprs = "32", .forbid_insns = &.{"flat_load_|flat_store_"} },
+        .{ .name = "hix2_dflash2_tp_bcast_f16", .max_vgprs = "48", .require_insns = &.{ "s_waitcnt_vscnt", "s_sleep" }, .forbid_insns = &.{"flat_load_|flat_store_"} },
+        .{ .name = "hix2_dflash2_tp_topk16_merge_f32", .max_vgprs = "48", .require_insns = &.{ "s_waitcnt_vscnt", "s_sleep" }, .forbid_insns = &.{"flat_load_|flat_store_"} },
     });
 
     _ = buildHipHsacoModule(b, kir_exe, llvm_bin, rocm_path, gpu_arch, multi_arch, "kernels/hip/qwen4/qwen4_vision.hip", "qwen4_vision", isa_audit_step, &.{
@@ -920,6 +922,108 @@ fn buildAllHipModulesForArch(
             .require_insns = &.{ DOT2_F16, DOT4_I8, "v_perm_b32", "global_atomic_add|flat_atomic_add" },
             .forbid_insns = &.{"flat_load_|flat_store_"},
         },
+        .{
+            .name = "hix2_qwen4_verify_megakernel_v6_m8",
+            .max_vgprs = if (is_rdna3) "144" else "128",
+            .require_insns = &.{ DOT2_F16, DOT4_I8, "v_perm_b32", "global_atomic_add|flat_atomic_add" },
+            .forbid_insns = &.{"flat_load_|flat_store_"},
+        },
+        .{
+            .name = "hix2_qwen4_verify_megakernel_v6_tp_m8",
+            .max_vgprs = if (is_rdna3) "144" else "128",
+            .require_insns = &.{ DOT2_F16, DOT4_I8, "v_perm_b32", "global_atomic_add|flat_atomic_add" },
+            .forbid_insns = &.{"flat_load_|flat_store_"},
+        },
+        .{
+            .name = "hix2_qwen4_verify_megakernel_v6_tp_prof_m8",
+            .max_vgprs = if (is_rdna3) "144" else "128",
+            .require_insns = &.{ DOT2_F16, DOT4_I8, "v_perm_b32", "global_atomic_add|flat_atomic_add" },
+            .forbid_insns = &.{"flat_load_|flat_store_"},
+        },
+        .{
+            .name = "hix2_qwen4_verify_attn_slice_v6_m8",
+            .max_vgprs = if (is_rdna3) "144" else "128",
+            .require_insns = &.{ DOT2_F16, DOT4_I8, "v_perm_b32", "global_atomic_add|flat_atomic_add" },
+            .forbid_insns = &.{"flat_load_|flat_store_"},
+        },
+        .{
+            .name = "hix2_qwen4_verify_attn_slice_v6_tp_m8",
+            .max_vgprs = if (is_rdna3) "144" else "128",
+            .require_insns = &.{ DOT2_F16, DOT4_I8, "v_perm_b32", "global_atomic_add|flat_atomic_add" },
+            .forbid_insns = &.{"flat_load_|flat_store_"},
+        },
+        .{
+            .name = "hix2_qwen4_verify_gdn_slice_v6_m8",
+            .max_vgprs = if (is_rdna3) "144" else "128",
+            .require_insns = &.{ DOT2_F16, DOT4_I8, "v_perm_b32", "global_atomic_add|flat_atomic_add" },
+            .forbid_insns = &.{"flat_load_|flat_store_"},
+        },
+        .{
+            .name = "hix2_qwen4_verify_gdn_slice_v6_tp_m8",
+            .max_vgprs = if (is_rdna3) "144" else "128",
+            .require_insns = &.{ DOT2_F16, DOT4_I8, "v_perm_b32", "global_atomic_add|flat_atomic_add" },
+            .forbid_insns = &.{"flat_load_|flat_store_"},
+        },
+        .{
+            .name = "hix2_qwen4_verify_gdn_slice_v6_prof_m8",
+            .max_vgprs = if (is_rdna3) "144" else "128",
+            .require_insns = &.{ DOT2_F16, DOT4_I8, "v_perm_b32", "global_atomic_add|flat_atomic_add" },
+            .forbid_insns = &.{"flat_load_|flat_store_"},
+        },
+        .{
+            .name = "hix2_qwen4_verify_gdn_slice_v6_tp_prof_m8",
+            .max_vgprs = if (is_rdna3) "144" else "128",
+            .require_insns = &.{ DOT2_F16, DOT4_I8, "v_perm_b32", "global_atomic_add|flat_atomic_add" },
+            .forbid_insns = &.{"flat_load_|flat_store_"},
+        },
+        .{
+            .name = "hix2_qwen4_verify_qsa_slice_v6_m8",
+            .max_vgprs = if (is_rdna3) "144" else "128",
+            .require_insns = &.{ DOT2_F16, DOT4_I8, "v_perm_b32", "global_atomic_add|flat_atomic_add" },
+            .forbid_insns = &.{"flat_load_|flat_store_"},
+        },
+        .{
+            .name = "hix2_qwen4_verify_qsa_slice_v6_tp_m8",
+            .max_vgprs = if (is_rdna3) "144" else "128",
+            .require_insns = &.{ DOT2_F16, DOT4_I8, "v_perm_b32", "global_atomic_add|flat_atomic_add" },
+            .forbid_insns = &.{"flat_load_|flat_store_"},
+        },
+        .{
+            .name = "hix2_qwen4_verify_qsa_slice_v6_prof_m8",
+            .max_vgprs = if (is_rdna3) "144" else "128",
+            .require_insns = &.{ DOT2_F16, DOT4_I8, "v_perm_b32", "global_atomic_add|flat_atomic_add" },
+            .forbid_insns = &.{"flat_load_|flat_store_"},
+        },
+        .{
+            .name = "hix2_qwen4_verify_qsa_slice_v6_tp_prof_m8",
+            .max_vgprs = if (is_rdna3) "144" else "128",
+            .require_insns = &.{ DOT2_F16, DOT4_I8, "v_perm_b32", "global_atomic_add|flat_atomic_add" },
+            .forbid_insns = &.{"flat_load_|flat_store_"},
+        },
+        .{
+            .name = "hix2_qwen4_verify_lm_slice_v6_m8",
+            .max_vgprs = if (is_rdna3) "144" else "128",
+            .require_insns = &.{ DOT2_F16, DOT4_I8, "v_perm_b32", "global_atomic_add|flat_atomic_add" },
+            .forbid_insns = &.{"flat_load_|flat_store_"},
+        },
+        .{
+            .name = "hix2_qwen4_verify_lm_slice_v6_tp_m8",
+            .max_vgprs = if (is_rdna3) "144" else "128",
+            .require_insns = &.{ DOT2_F16, DOT4_I8, "v_perm_b32", "global_atomic_add|flat_atomic_add" },
+            .forbid_insns = &.{"flat_load_|flat_store_"},
+        },
+        .{
+            .name = "hix2_qwen4_verify_lm_slice_v6_prof_m8",
+            .max_vgprs = if (is_rdna3) "144" else "128",
+            .require_insns = &.{ DOT2_F16, DOT4_I8, "v_perm_b32", "global_atomic_add|flat_atomic_add" },
+            .forbid_insns = &.{"flat_load_|flat_store_"},
+        },
+        .{
+            .name = "hix2_qwen4_verify_lm_slice_v6_tp_prof_m8",
+            .max_vgprs = if (is_rdna3) "144" else "128",
+            .require_insns = &.{ DOT2_F16, DOT4_I8, "v_perm_b32", "global_atomic_add|flat_atomic_add" },
+            .forbid_insns = &.{"flat_load_|flat_store_"},
+        },
     });
     _ = buildHipHsacoModule(b, kir_exe, llvm_bin, rocm_path, gpu_arch, multi_arch, "kernels/hip/qwen4/qwen4_verify_moe.hip", "qwen4_verify_moe", isa_audit_step, &.{
         .{
@@ -942,6 +1046,30 @@ fn buildAllHipModulesForArch(
         },
         .{
             .name = "hix2_qwen4_verify_moe_layer_v6_tp_prof",
+            .max_vgprs = if (is_rdna3) "144" else "128",
+            .require_insns = &.{ DOT2_F16, DOT4_I8, "v_perm_b32", "global_atomic_add|flat_atomic_add" },
+            .forbid_insns = &.{"flat_load_|flat_store_"},
+        },
+        .{
+            .name = "hix2_qwen4_verify_moe_layer_v6_m8",
+            .max_vgprs = if (is_rdna3) "144" else "128",
+            .require_insns = &.{ DOT2_F16, DOT4_I8, "v_perm_b32", "global_atomic_add|flat_atomic_add" },
+            .forbid_insns = &.{"flat_load_|flat_store_"},
+        },
+        .{
+            .name = "hix2_qwen4_verify_moe_layer_v6_tp_m8",
+            .max_vgprs = if (is_rdna3) "144" else "128",
+            .require_insns = &.{ DOT2_F16, DOT4_I8, "v_perm_b32", "global_atomic_add|flat_atomic_add" },
+            .forbid_insns = &.{"flat_load_|flat_store_"},
+        },
+        .{
+            .name = "hix2_qwen4_verify_moe_layer_v6_prof_m8",
+            .max_vgprs = if (is_rdna3) "144" else "128",
+            .require_insns = &.{ DOT2_F16, DOT4_I8, "v_perm_b32", "global_atomic_add|flat_atomic_add" },
+            .forbid_insns = &.{"flat_load_|flat_store_"},
+        },
+        .{
+            .name = "hix2_qwen4_verify_moe_layer_v6_tp_prof_m8",
             .max_vgprs = if (is_rdna3) "144" else "128",
             .require_insns = &.{ DOT2_F16, DOT4_I8, "v_perm_b32", "global_atomic_add|flat_atomic_add" },
             .forbid_insns = &.{"flat_load_|flat_store_"},

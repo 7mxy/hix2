@@ -5,6 +5,7 @@ import Hix2Formal.KirLdsProof
 import Hix2Formal.Qwen4Invariants
 import Hix2Formal.Cid9Proof
 import Hix2Formal.KirGgmlProof
+import Hix2Formal.DFlash2VerifyProof
 
 /-!
 # HIX2 Formal Verification Suite (`Hix2Formal`)

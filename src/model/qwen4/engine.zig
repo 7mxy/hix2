@@ -177,10 +177,23 @@ pub const Qwen4Engine = struct {
     }
 
     pub fn supportsVerifyMegakernelForSlot(self: *const Qwen4Engine, sl: *const types.Qwen4SeqSlot, m_tokens: usize) bool {
+        const max_m: usize = if (self.dflash2 != null) abi.HIX2_QWEN4_VERIFY_MAX_M else 6;
+        const uniq_aux_layers = blk_df: {
+            if (self.dflash2 == null) break :blk_df true;
+            const n_aux: usize = self.dflash2_num_aux;
+            for (0..n_aux) |i| {
+                for (i + 1..n_aux) |j| {
+                    if (self.dflash2_target_layers[i] == self.dflash2_target_layers[j]) break :blk_df false;
+                }
+            }
+            break :blk_df true;
+        };
         return self.verify_mega_worker != null and
             self.supportsMegakernelModel() and
             self.cfg.max_chunk >= m_tokens and
-            m_tokens <= abi.HIX2_QWEN4_VERIFY_MAX_M and
+            m_tokens <= max_m and
+            uniq_aux_layers and
+            (@as(usize, self.w.mc.num_experts_per_tok) * m_tokens <= abi.HIX2_QWEN4_VERIFY_MAX_UNIQ_EXPERTS) and
             sl.mrope_pos.len == 0 and
             sl.vis_emb.len == 0 and
             sl.rope_delta == 0;
@@ -212,6 +225,7 @@ pub const Qwen4Engine = struct {
 
     pub fn drainInflightPrefill(self: *Qwen4Engine) !void {
         if (self.mtp) |*mt| try mt.drainAsyncPrefill(self);
+        if (self.dflash2) |*df| try df.drainAsyncCtxKv(self);
         if (self.chunk_inflight[0]) try self.drainChunkSlot(0);
         if (self.chunk_inflight[1]) try self.drainChunkSlot(1);
         if (self.ple_job_pending) {
@@ -1077,9 +1091,19 @@ pub const Qwen4Engine = struct {
                         } };
                     },
                 };
+                var df2_slot: u8 = 0xFF;
+                if (self.dflash2 != null) {
+                    for (0..self.dflash2_num_aux) |ai| {
+                        if (self.dflash2_target_layers[ai] == l) {
+                            df2_slot = @intCast(ai);
+                            break;
+                        }
+                    }
+                }
                 layers_in[l] = .{
                     .ple = ple_in,
                     .sub_idx = @intCast(lw.sub_idx),
+                    .dflash2_aux_slot = df2_slot,
                     .attn_hc = .{
                         .norm_va = lw.attn_hc.norm.va,
                         .down_va = lw.attn_hc.down.va,
@@ -1266,123 +1290,197 @@ pub const Qwen4Engine = struct {
             );
             if (r == 0) self.mega_worker = mw else self.peer_mega_workers[r - 1] = mw;
 
-            if (self.mtp) |*mt| {
-                if (self.cfg.max_chunk >= abi.HIX2_QWEN4_VERIFY_MAX_M) {
-                    const rr = &mt.ranks[r];
-                    var bank_sls: [abi.HIX2_QWEN4_VERIFY_BANKS][]megakernel.SlotLayerStateInput = undefined;
-                    bank_sls[0] = sls_in;
-                    var bank_alloced: usize = 1;
-                    defer for (1..bank_alloced) |bi| self.allocator.free(bank_sls[bi]);
-                    for (1..abi.HIX2_QWEN4_VERIFY_BANKS) |bi| {
-                        bank_sls[bi] = try self.allocator.alloc(megakernel.SlotLayerStateInput, max_s * num_layers);
-                        bank_alloced += 1;
-                        rr.populateVerifyBankLayerStates(rk.slots, rk.w.layers, @intCast(bi), rk.kv_pager, bank_sls[bi]);
+            const use_m8 = (self.dflash2 != null);
+            const req_verify_m: usize = if (use_m8) abi.HIX2_QWEN4_VERIFY_MAX_M else 6;
+            const has_verify_spec = (self.mtp != null) or (self.dflash2 != null);
+            if (has_verify_spec and self.cfg.max_chunk >= req_verify_m and (!use_m8 or is_v6)) {
+                var bank_sls: [abi.HIX2_QWEN4_VERIFY_BANKS][]megakernel.SlotLayerStateInput = undefined;
+                bank_sls[0] = sls_in;
+                var bank_alloced: usize = 1;
+                defer for (1..bank_alloced) |bi| self.allocator.free(bank_sls[bi]);
+                for (1..abi.HIX2_QWEN4_VERIFY_BANKS) |bi| {
+                    bank_sls[bi] = try self.allocator.alloc(megakernel.SlotLayerStateInput, max_s * num_layers);
+                    bank_alloced += 1;
+                    if (self.mtp) |*mt| {
+                        mt.ranks[r].populateVerifyBankLayerStates(rk.slots, rk.w.layers, @intCast(bi), rk.kv_pager, bank_sls[bi]);
+                    } else if (self.dflash2) |*df| {
+                        df.ranks[r].populateVerifyBankLayerStates(rk.slots, rk.w.layers, @intCast(bi), rk.kv_pager, bank_sls[bi]);
                     }
-                    const verify_prof = (std.c.getenv("HIX2_MTP_PROF") != null);
-                    const split_moe_eligible = blk_sme: {
-                        if (!is_v6) break :blk_sme false;
-                        for (rk.w.layers) |*lw| {
-                            const w13 = lw.moe.w13;
-                            const w2 = lw.moe.w2;
-                            if (!w13.isV6() or !w2.isV6()) break :blk_sme false;
-                            if ((w13.v6_desc0.flags & abi.HIX2_HI2V6_FLAG_SOA) != 0) break :blk_sme false;
-                            if ((w2.v6_desc0.flags & abi.HIX2_HI2V6_FLAG_SOA) != 0) break :blk_sme false;
-                            inline for (.{ lw.moe.sh_gate, lw.moe.sh_up, lw.moe.sh_down }) |shw| {
-                                if (!shw.isV6()) break :blk_sme false;
-                                const is_soa = (shw.v6_desc0.flags & abi.HIX2_HI2V6_FLAG_SOA) != 0;
-                                if (is_soa and shw.v6_desc0.uniform_cid != 23) break :blk_sme false;
-                            }
+                }
+                const verify_final_h_va: u64 = if (self.mtp) |*mt|
+                    mt.ranks[r].verify_final_h.va
+                else
+                    self.dflash2.?.ranks[r].verify_final_h.va;
+                const verify_logits_va: u64 = if (self.mtp) |*mt|
+                    mt.ranks[r].verify_logits.va
+                else
+                    self.dflash2.?.ranks[r].verify_logits.va;
+                const verify_prof = (std.c.getenv("HIX2_MTP_PROF") != null);
+                const split_moe_eligible = blk_sme: {
+                    if (!is_v6) break :blk_sme false;
+                    for (rk.w.layers) |*lw| {
+                        const w13 = lw.moe.w13;
+                        const w2 = lw.moe.w2;
+                        if (!w13.isV6() or !w2.isV6()) break :blk_sme false;
+                        if ((w13.v6_desc0.flags & abi.HIX2_HI2V6_FLAG_SOA) != 0) break :blk_sme false;
+                        if ((w2.v6_desc0.flags & abi.HIX2_HI2V6_FLAG_SOA) != 0) break :blk_sme false;
+                        inline for (.{ lw.moe.sh_gate, lw.moe.sh_up, lw.moe.sh_down }) |shw| {
+                            if (!shw.isV6()) break :blk_sme false;
+                            const is_soa = (shw.v6_desc0.flags & abi.HIX2_HI2V6_FLAG_SOA) != 0;
+                            if (is_soa and shw.v6_desc0.uniform_cid != 23) break :blk_sme false;
                         }
-                        break :blk_sme true;
-                    };
-                    const split_env_disabled = (std.c.getenv("HIX2_QWEN4_VERIFY_NO_SPLIT_MOE") != null) or
-                        (std.c.getenv("HIX2_QWEN4_NO_GRAPHS") != null);
-                    const verify_k = if (is_tp)
-                        (if (is_v6)
-                            (if (verify_prof and (!split_moe_eligible or split_env_disabled)) rk.k.verify_megakernel_v6_tp_prof else rk.k.verify_megakernel_v6_tp)
-                        else
-                            rk.k.verify_megakernel_tp)
-                    else if (is_v6)
-                        rk.k.verify_megakernel_v6
-                    else
-                        rk.k.verify_megakernel;
-                    const vmw = try megakernel.Qwen4VerifyMegaWorker.init(
-                        self.allocator,
-                        self.device,
-                        rk.q,
-                        self.weightsMemKind(),
-                        verify_k,
-                        .{
-                            .mc = mc,
-                            .max_seq_len = self.cfg.max_seq_len,
-                            .max_active_seqs = @intCast(max_s),
-                            .num_ple_layers = @intCast(self.w.num_ple_layers),
-                            .ple_e_stride_bytes = ple_e_stride,
-                            .use_async_ple = self.ple_worker.use_async,
-                            .ple_stage_buf_vas = ple_stage_vas_r,
-                            .ple_ready_sig_vas = ple_sig_vas,
-                            .embed_row_i8_va = rk.w.embed_row_i8.va,
-                            .embed_row_scale_va = rk.w.embed_row_scale.va,
-                            .final_hc_norm_va = rk.w.final_hc_norm.va,
-                            .final_hc_down_va = rk.w.final_hc_down.va,
-                            .final_hc_up_va = rk.w.final_hc_up.va,
-                            .lm_head_descs_va = rk.w.lm_head.descs.va,
-                            .layers = layers_in,
-                            .bank_slot_layer_states = bank_sls,
-                            .scratch = scratch_in,
-                            .verify_final_h_va = rr.verify_final_h.va,
-                            .verify_logits_va = rr.verify_logits.va,
-                            .is_v6 = is_v6,
-                            .moe_ep = sh.moe_ep,
-                            .tp_world = self.tp_world,
-                            .tp_rank = @intCast(r),
-                            .dev_idx = rk.dev_idx,
-                            .p2p_state_va = p2p_va,
-                            .vocab_start = sh.vocab_start,
-                            .local_vocab_size = sh.vocab_local,
-                            .global_vocab_size = mc.vocab_size,
-                            .local_intermediate_size = sh.inter_local,
-                            .global_intermediate_size = mc.intermediate_size,
-                            .local_shared_intermediate_size = sh.sh_inter_local,
-                            .local_linear_num_key_heads = sh.h_k_local,
-                            .local_linear_num_value_heads = sh.h_v_local,
-                            .local_num_attention_heads = sh.h_q_local,
-                            .local_num_key_value_heads = sh.h_kv_local,
-                            .gdn_q_row_off = sh.gdn_q_row_off,
-                            .gdn_k_row_off = sh.gdn_k_row_off,
-                            .gdn_v_row_off = sh.gdn_v_row_off,
-                            .gdn_z_row_off = sh.gdn_z_row_off,
-                            .qsa_q_row_off = sh.qsa_q_row_off,
-                            .qsa_kv_row_off = sh.qsa_kv_row_off,
-                            .moe_sh_row_off = sh.moe_sh_off,
-                            .hc_r_local = sh.hc_r_local,
-                            .hc_h_local = sh.hc_h_local,
-                            .hc_h_off = sh.hc_h_off,
-                            .attn_slice_k = if (is_v6) (if (self.tp_world > 1) rk.k.verify_attn_slice_v6_tp else rk.k.verify_attn_slice_v6) else std.mem.zeroes(hal.KernelDesc),
-                            .gdn_slice_k = if (is_v6) (if (self.tp_world > 1) rk.k.verify_gdn_slice_v6_tp else rk.k.verify_gdn_slice_v6) else std.mem.zeroes(hal.KernelDesc),
-                            .gdn_slice_prof_k = if (is_v6) (if (self.tp_world > 1) rk.k.verify_gdn_slice_v6_tp_prof else rk.k.verify_gdn_slice_v6_prof) else std.mem.zeroes(hal.KernelDesc),
-                            .qsa_slice_k = if (is_v6) (if (self.tp_world > 1) rk.k.verify_qsa_slice_v6_tp else rk.k.verify_qsa_slice_v6) else std.mem.zeroes(hal.KernelDesc),
-                            .qsa_slice_prof_k = if (is_v6) (if (self.tp_world > 1) rk.k.verify_qsa_slice_v6_tp_prof else rk.k.verify_qsa_slice_v6_prof) else std.mem.zeroes(hal.KernelDesc),
-                            .lm_slice_k = if (is_v6) (if (self.tp_world > 1) rk.k.verify_lm_slice_v6_tp else rk.k.verify_lm_slice_v6) else std.mem.zeroes(hal.KernelDesc),
-                            .lm_slice_prof_k = if (is_v6) (if (self.tp_world > 1) rk.k.verify_lm_slice_v6_tp_prof else rk.k.verify_lm_slice_v6_prof) else std.mem.zeroes(hal.KernelDesc),
-                            .moe_layer_k = if (is_v6) (if (self.tp_world > 1) rk.k.verify_moe_layer_v6_tp else rk.k.verify_moe_layer_v6) else std.mem.zeroes(hal.KernelDesc),
-                            .moe_layer_prof_k = if (is_v6) (if (self.tp_world > 1) rk.k.verify_moe_layer_v6_tp_prof else rk.k.verify_moe_layer_v6_prof) else std.mem.zeroes(hal.KernelDesc),
-                            .split_moe_eligible = split_moe_eligible,
-                        },
-                    );
-                    if (r == 0) self.verify_mega_worker = vmw else self.peer_verify_mega_workers[r - 1] = vmw;
-                    if (r == 0) {
-                        std.log.info("qwen4 verify_mega: split_verify={} specialized={} eligible={} layers={d} gdn_ctas={d} qsa_ctas={d} lm_ctas={d} moe_ctas={d}", .{
-                            vmw.split_graph != null,
-                            vmw.specialized,
-                            split_moe_eligible,
-                            rk.w.layers.len,
-                            if (vmw.specialized) vmw.gdn_ctas else vmw.mega_ctas,
-                            if (vmw.specialized) vmw.qsa_ctas else vmw.mega_ctas,
-                            if (vmw.specialized) vmw.lm_ctas else vmw.mega_ctas,
-                            vmw.moe_ctas,
-                        });
                     }
+                    break :blk_sme true;
+                };
+                const split_env_disabled = (std.c.getenv("HIX2_QWEN4_VERIFY_NO_SPLIT_MOE") != null) or
+                    (std.c.getenv("HIX2_QWEN4_NO_GRAPHS") != null);
+                const verify_k = if (use_m8)
+                    (if (is_tp)
+                        (if (verify_prof and (!split_moe_eligible or split_env_disabled)) rk.k.verify_megakernel_v6_tp_prof_m8 else rk.k.verify_megakernel_v6_tp_m8)
+                    else
+                        rk.k.verify_megakernel_v6_m8)
+                else if (is_tp)
+                    (if (is_v6)
+                        (if (verify_prof and (!split_moe_eligible or split_env_disabled)) rk.k.verify_megakernel_v6_tp_prof else rk.k.verify_megakernel_v6_tp)
+                    else
+                        rk.k.verify_megakernel_tp)
+                else if (is_v6)
+                    rk.k.verify_megakernel_v6
+                else
+                    rk.k.verify_megakernel;
+                const attn_slice_k = if (use_m8)
+                    (if (self.tp_world > 1) rk.k.verify_attn_slice_v6_tp_m8 else rk.k.verify_attn_slice_v6_m8)
+                else if (is_v6)
+                    (if (self.tp_world > 1) rk.k.verify_attn_slice_v6_tp else rk.k.verify_attn_slice_v6)
+                else
+                    std.mem.zeroes(hal.KernelDesc);
+                const gdn_slice_k = if (use_m8)
+                    (if (self.tp_world > 1) rk.k.verify_gdn_slice_v6_tp_m8 else rk.k.verify_gdn_slice_v6_m8)
+                else if (is_v6)
+                    (if (self.tp_world > 1) rk.k.verify_gdn_slice_v6_tp else rk.k.verify_gdn_slice_v6)
+                else
+                    std.mem.zeroes(hal.KernelDesc);
+                const gdn_slice_prof_k = if (use_m8)
+                    (if (self.tp_world > 1) rk.k.verify_gdn_slice_v6_tp_prof_m8 else rk.k.verify_gdn_slice_v6_prof_m8)
+                else if (is_v6)
+                    (if (self.tp_world > 1) rk.k.verify_gdn_slice_v6_tp_prof else rk.k.verify_gdn_slice_v6_prof)
+                else
+                    std.mem.zeroes(hal.KernelDesc);
+                const qsa_slice_k = if (use_m8)
+                    (if (self.tp_world > 1) rk.k.verify_qsa_slice_v6_tp_m8 else rk.k.verify_qsa_slice_v6_m8)
+                else if (is_v6)
+                    (if (self.tp_world > 1) rk.k.verify_qsa_slice_v6_tp else rk.k.verify_qsa_slice_v6)
+                else
+                    std.mem.zeroes(hal.KernelDesc);
+                const qsa_slice_prof_k = if (use_m8)
+                    (if (self.tp_world > 1) rk.k.verify_qsa_slice_v6_tp_prof_m8 else rk.k.verify_qsa_slice_v6_prof_m8)
+                else if (is_v6)
+                    (if (self.tp_world > 1) rk.k.verify_qsa_slice_v6_tp_prof else rk.k.verify_qsa_slice_v6_prof)
+                else
+                    std.mem.zeroes(hal.KernelDesc);
+                const lm_slice_k = if (use_m8)
+                    (if (self.tp_world > 1) rk.k.verify_lm_slice_v6_tp_m8 else rk.k.verify_lm_slice_v6_m8)
+                else if (is_v6)
+                    (if (self.tp_world > 1) rk.k.verify_lm_slice_v6_tp else rk.k.verify_lm_slice_v6)
+                else
+                    std.mem.zeroes(hal.KernelDesc);
+                const lm_slice_prof_k = if (use_m8)
+                    (if (self.tp_world > 1) rk.k.verify_lm_slice_v6_tp_prof_m8 else rk.k.verify_lm_slice_v6_prof_m8)
+                else if (is_v6)
+                    (if (self.tp_world > 1) rk.k.verify_lm_slice_v6_tp_prof else rk.k.verify_lm_slice_v6_prof)
+                else
+                    std.mem.zeroes(hal.KernelDesc);
+                const moe_layer_k = if (use_m8)
+                    (if (self.tp_world > 1) rk.k.verify_moe_layer_v6_tp_m8 else rk.k.verify_moe_layer_v6_m8)
+                else if (is_v6)
+                    (if (self.tp_world > 1) rk.k.verify_moe_layer_v6_tp else rk.k.verify_moe_layer_v6)
+                else
+                    std.mem.zeroes(hal.KernelDesc);
+                const moe_layer_prof_k = if (use_m8)
+                    (if (self.tp_world > 1) rk.k.verify_moe_layer_v6_tp_prof_m8 else rk.k.verify_moe_layer_v6_prof_m8)
+                else if (is_v6)
+                    (if (self.tp_world > 1) rk.k.verify_moe_layer_v6_tp_prof else rk.k.verify_moe_layer_v6_prof)
+                else
+                    std.mem.zeroes(hal.KernelDesc);
+                const vmw = try megakernel.Qwen4VerifyMegaWorker.init(
+                    self.allocator,
+                    self.device,
+                    rk.q,
+                    self.weightsMemKind(),
+                    verify_k,
+                    .{
+                        .mc = mc,
+                        .max_seq_len = self.cfg.max_seq_len,
+                        .max_active_seqs = @intCast(max_s),
+                        .num_ple_layers = @intCast(self.w.num_ple_layers),
+                        .ple_e_stride_bytes = ple_e_stride,
+                        .use_async_ple = self.ple_worker.use_async,
+                        .ple_stage_buf_vas = ple_stage_vas_r,
+                        .ple_ready_sig_vas = ple_sig_vas,
+                        .embed_row_i8_va = rk.w.embed_row_i8.va,
+                        .embed_row_scale_va = rk.w.embed_row_scale.va,
+                        .final_hc_norm_va = rk.w.final_hc_norm.va,
+                        .final_hc_down_va = rk.w.final_hc_down.va,
+                        .final_hc_up_va = rk.w.final_hc_up.va,
+                        .lm_head_descs_va = rk.w.lm_head.descs.va,
+                        .layers = layers_in,
+                        .bank_slot_layer_states = bank_sls,
+                        .scratch = scratch_in,
+                        .verify_final_h_va = verify_final_h_va,
+                        .verify_logits_va = verify_logits_va,
+                        .is_v6 = is_v6,
+                        .moe_ep = sh.moe_ep,
+                        .tp_world = self.tp_world,
+                        .tp_rank = @intCast(r),
+                        .dev_idx = rk.dev_idx,
+                        .p2p_state_va = p2p_va,
+                        .vocab_start = sh.vocab_start,
+                        .local_vocab_size = sh.vocab_local,
+                        .global_vocab_size = mc.vocab_size,
+                        .local_intermediate_size = sh.inter_local,
+                        .global_intermediate_size = mc.intermediate_size,
+                        .local_shared_intermediate_size = sh.sh_inter_local,
+                        .local_linear_num_key_heads = sh.h_k_local,
+                        .local_linear_num_value_heads = sh.h_v_local,
+                        .local_num_attention_heads = sh.h_q_local,
+                        .local_num_key_value_heads = sh.h_kv_local,
+                        .gdn_q_row_off = sh.gdn_q_row_off,
+                        .gdn_k_row_off = sh.gdn_k_row_off,
+                        .gdn_v_row_off = sh.gdn_v_row_off,
+                        .gdn_z_row_off = sh.gdn_z_row_off,
+                        .qsa_q_row_off = sh.qsa_q_row_off,
+                        .qsa_kv_row_off = sh.qsa_kv_row_off,
+                        .moe_sh_row_off = sh.moe_sh_off,
+                        .hc_r_local = sh.hc_r_local,
+                        .hc_h_local = sh.hc_h_local,
+                        .hc_h_off = sh.hc_h_off,
+                        .dflash2_aux_va = if (r == 0 and self.dflash2 != null) self.dflash2_aux_vas[0] else 0,
+                        .dflash2_num_aux = if (self.dflash2 != null) self.dflash2_num_aux else 0,
+                        .attn_slice_k = attn_slice_k,
+                        .gdn_slice_k = gdn_slice_k,
+                        .gdn_slice_prof_k = gdn_slice_prof_k,
+                        .qsa_slice_k = qsa_slice_k,
+                        .qsa_slice_prof_k = qsa_slice_prof_k,
+                        .lm_slice_k = lm_slice_k,
+                        .lm_slice_prof_k = lm_slice_prof_k,
+                        .moe_layer_k = moe_layer_k,
+                        .moe_layer_prof_k = moe_layer_prof_k,
+                        .split_moe_eligible = split_moe_eligible,
+                    },
+                );
+                if (r == 0) self.verify_mega_worker = vmw else self.peer_verify_mega_workers[r - 1] = vmw;
+                if (r == 0) {
+                    std.log.info("qwen4 verify_mega: m8={} split_verify={} specialized={} eligible={} layers={d} gdn_ctas={d} qsa_ctas={d} lm_ctas={d} moe_ctas={d}", .{
+                        use_m8,
+                        vmw.split_graph != null,
+                        vmw.specialized,
+                        split_moe_eligible,
+                        rk.w.layers.len,
+                        if (vmw.specialized) vmw.gdn_ctas else vmw.mega_ctas,
+                        if (vmw.specialized) vmw.qsa_ctas else vmw.mega_ctas,
+                        if (vmw.specialized) vmw.lm_ctas else vmw.mega_ctas,
+                        vmw.moe_ctas,
+                    });
                 }
             }
         }
@@ -2788,7 +2886,15 @@ pub const Qwen4Engine = struct {
         var ts0: std.os.linux.timespec = undefined;
         _ = std.os.linux.clock_gettime(.MONOTONIC, &ts0);
         const need_mtp_sync = if (self.mtp) |*mt| (!mt.force_k0_verify or pf_toks_this_step > 0) else false;
-        const need_df2_prefill_sync = (self.dflash2 != null and pf_toks_this_step > 0);
+        const need_df2_prefill_sync = if (self.dflash2) |*df| blk: {
+            if (pf_toks_this_step == 0) break :blk false;
+            for (self.batch_cands[0..n_batch]) |c| {
+                if (!c.is_decode and df.prefillNeedsCapture(&self.slots[c.slot_idx], c.pos_start, c.len)) {
+                    break :blk true;
+                }
+            }
+            break :blk false;
+        } else false;
         const pure_prefill_mid = (n_decode == 0 and pf_toks_this_step > 0 and need_mtp_sync and self.dflash2 == null and blk: {
             for (self.batch_cands[0..n_batch]) |c| {
                 if (c.is_last or c.do_sample) break :blk false;
@@ -2853,7 +2959,7 @@ pub const Qwen4Engine = struct {
                 try self.recordGeneratedToken(sl, self.host_batch_out_toks[bi]);
             }
         }
-        if (need_df2_prefill_sync) {
+        if (pf_toks_this_step > 0) {
             if (self.dflash2) |*df| {
                 for (self.batch_cands[0..n_batch], 0..) |c, bi| {
                     if (c.is_decode) continue;

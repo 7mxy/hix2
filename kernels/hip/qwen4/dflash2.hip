@@ -1,5 +1,6 @@
 #include "hix2_abi.h"
 #include "hix2_common.h"
+#include "hix2_p2p_common.h"
 #include "hix2_qwen4.h"
 
 namespace {
@@ -228,17 +229,26 @@ void hix2_dflash2_w8_gemm(Hix2Dflash2W8GemmArgs args) {
     const float scale = reinterpret_cast<G_CPTR(float)>(args.w_scale_va)[r];
 
     float acc[8] = { 0.0f, 0.0f, 0.0f, 0.0f, 0.0f, 0.0f, 0.0f, 0.0f };
+    uint4 w4_cur = make_uint4(0u, 0u, 0u, 0u);
+    if (lane * 16u + 16u <= args.k_cols) {
+        w4_cur = hix2_load_uint4_slc(reinterpret_cast<G_CPTR(uint4)>(w_row + lane * 16u), 1u);
+    }
     for (uint32_t c = 0u; c < args.k_cols; c += 512u) {
         const uint32_t col = c + lane * 16u;
+        const uint32_t col_nxt = col + 512u;
         if (col + 16u <= args.k_cols) {
-            const uint4 w4 = hix2_load_uint4_slc(reinterpret_cast<G_CPTR(uint4)>(w_row + col), 1u);
+            uint4 w4_nxt = make_uint4(0u, 0u, 0u, 0u);
+            if (col_nxt + 16u <= args.k_cols) {
+                w4_nxt = hix2_load_uint4_slc(reinterpret_cast<G_CPTR(uint4)>(w_row + col_nxt), 1u);
+            }
             #pragma unroll
             for (uint32_t m = 0u; m < 8u; ++m) {
                 if (m < m_cnt) {
                     G_CPTR(uint4) x4 = reinterpret_cast<G_CPTR(uint4)>(x_ptr + static_cast<uint64_t>(m) * args.ldx + col);
-                    acc[m] = dflash2_dot_w8_u4_x2(w4, x4[0], x4[1], acc[m]);
+                    acc[m] = dflash2_dot_w8_u4_x2(w4_cur, x4[0], x4[1], acc[m]);
                 }
             }
+            w4_cur = w4_nxt;
         } else if (col < args.k_cols) {
             for (uint32_t k = col; k < args.k_cols; ++k) {
                 const float wv = static_cast<float>(static_cast<int32_t>(w_row[k]) - 128);
@@ -482,15 +492,17 @@ void hix2_dflash2_qk_prep_f16(Hix2Dflash2QkPrepArgs args) {
 
 // ---------------------------------------------------------------------------
 // 10. Wave32 GQA Paged Attention (sliding window, causal/non-causal, D=128)
-//     Grid: (m_tokens, num_q_heads, 1), Block: (32, 1, 1)
+//     Grid: (m_tokens, num_q_heads, 1), Block: (256, 1, 1) — 8 Wave32s split sliding_window KV
 // ---------------------------------------------------------------------------
-extern "C" __global__ __launch_bounds__(32)
+extern "C" __global__ __launch_bounds__(256)
 void hix2_dflash2_attn_f16(Hix2Dflash2AttnArgs args) {
     const uint32_t t = static_cast<uint32_t>(blockIdx.x);
     const uint32_t h = static_cast<uint32_t>(blockIdx.y);
     if (t >= args.m_tokens || h >= args.num_q_heads || args.head_dim != 128u) return;
 
-    const uint32_t lane = static_cast<uint32_t>(threadIdx.x);
+    const uint32_t tid = static_cast<uint32_t>(threadIdx.x);
+    const uint32_t wave = tid >> 5;
+    const uint32_t lane = tid & 31u;
     const uint32_t gqa_ratio = args.num_q_heads / args.num_kv_heads;
     const uint32_t kh = h / gqa_ratio;
     const uint32_t q_pos = args.pos_start + t;
@@ -509,38 +521,91 @@ void hix2_dflash2_attn_f16(Hix2Dflash2AttnArgs args) {
     float l_i = 0.0f;
     float acc[4] = { 0.0f, 0.0f, 0.0f, 0.0f };
 
-    for (uint32_t kp = kp_start; kp < kp_end; ++kp) {
+    auto load_kv_step = [&](uint32_t kp, uint2& k2_out, uint2& v2_out) __attribute__((always_inline)) {
         const uint32_t eff_kp = (args.window_size > 0u) ? (kp & (args.window_size - 1u)) : kp;
         const uint32_t blk = blk_tbl[eff_kp / args.block_size];
         const uint32_t slot = eff_kp % args.block_size;
         const uint64_t kv_off = static_cast<uint64_t>(blk) * 2u * pool_stride +
                                 (static_cast<uint64_t>(kh) * args.block_size + slot) * 128u + lane * 4u;
-        const uint2 k2 = *reinterpret_cast<G_CPTR(uint2)>(kv_pool + kv_off);
-        const uint2 v2 = *reinterpret_cast<G_CPTR(uint2)>(kv_pool + kv_off + pool_stride);
+        k2_out = *reinterpret_cast<G_CPTR(uint2)>(kv_pool + kv_off);
+        v2_out = *reinterpret_cast<G_CPTR(uint2)>(kv_pool + kv_off + pool_stride);
+    };
 
-        float dot = hix2_dot2_u32(q2.x, k2.x, 0.0f);
-        dot = hix2_dot2_u32(q2.y, k2.y, dot);
+    const uint32_t kp0 = kp_start + wave;
+    uint2 k2_cur = make_uint2(0u, 0u);
+    uint2 v2_cur = make_uint2(0u, 0u);
+    if (kp0 < kp_end) {
+        load_kv_step(kp0, k2_cur, v2_cur);
+    }
+
+    for (uint32_t kp = kp0; kp < kp_end; kp += 8u) {
+        uint2 k2_nxt = make_uint2(0u, 0u);
+        uint2 v2_nxt = make_uint2(0u, 0u);
+        const uint32_t kp_nxt = kp + 8u;
+        if (kp_nxt < kp_end) {
+            load_kv_step(kp_nxt, k2_nxt, v2_nxt);
+        }
+
+        float dot = hix2_dot2_u32(q2.x, k2_cur.x, 0.0f);
+        dot = hix2_dot2_u32(q2.y, k2_cur.y, dot);
         const float score_l2 = (hix2_wave_sum_f32(dot) * args.attn_scale) * HIX2_LOG2E;
 
         const float new_m = fmaxf(m_i_log2, score_l2);
         const float alpha = hw_exp2_f32(m_i_log2 - new_m);
         const float w = hw_exp2_f32(score_l2 - new_m);
         float v0, v1, v2f, v3;
-        hix2_unpack_h2_word(v2.x, v0, v1);
-        hix2_unpack_h2_word(v2.y, v2f, v3);
+        hix2_unpack_h2_word(v2_cur.x, v0, v1);
+        hix2_unpack_h2_word(v2_cur.y, v2f, v3);
         acc[0] = acc[0] * alpha + w * v0;
         acc[1] = acc[1] * alpha + w * v1;
         acc[2] = acc[2] * alpha + w * v2f;
         acc[3] = acc[3] * alpha + w * v3;
         l_i = l_i * alpha + w;
         m_i_log2 = new_m;
+
+        k2_cur = k2_nxt;
+        v2_cur = v2_nxt;
     }
 
-    const float inv_l = (l_i > 0.0f) ? (1.0f / l_i) : 0.0f;
-    uint2 out2;
-    out2.x = hix2_pack_h2_sat_bits(acc[0] * inv_l, acc[1] * inv_l);
-    out2.y = hix2_pack_h2_sat_bits(acc[2] * inv_l, acc[3] * inv_l);
-    *reinterpret_cast<G_PTR(uint2)>(reinterpret_cast<G_PTR(uint16_t)>(args.out_va) + q_off) = out2;
+    __shared__ float s_m[8];
+    __shared__ float s_l[8];
+    __shared__ float s_o[8][4][32];
+    if (lane == 0u) {
+        s_m[wave] = m_i_log2;
+        s_l[wave] = l_i;
+    }
+    s_o[wave][0][lane] = acc[0];
+    s_o[wave][1][lane] = acc[1];
+    s_o[wave][2][lane] = acc[2];
+    s_o[wave][3][lane] = acc[3];
+    __syncthreads();
+
+    if (wave == 0u) {
+        float m_max = -1.0e30f;
+        #pragma unroll
+        for (uint32_t w_i = 0u; w_i < 8u; ++w_i) {
+            if (s_l[w_i] > 0.0f) m_max = fmaxf(m_max, s_m[w_i]);
+        }
+        float l_tot = 0.0f;
+        float o_tot[4] = { 0.0f, 0.0f, 0.0f, 0.0f };
+        #pragma unroll
+        for (uint32_t w_i = 0u; w_i < 8u; ++w_i) {
+            const float lw = s_l[w_i];
+            if (lw > 0.0f) {
+                const float sc = hw_exp2_f32(s_m[w_i] - m_max);
+                l_tot += lw * sc;
+                o_tot[0] += s_o[w_i][0][lane] * sc;
+                o_tot[1] += s_o[w_i][1][lane] * sc;
+                o_tot[2] += s_o[w_i][2][lane] * sc;
+                o_tot[3] += s_o[w_i][3][lane] * sc;
+            }
+        }
+        const float inv_l = (l_tot > 0.0f) ? (1.0f / l_tot) : 0.0f;
+        uint2 out2;
+        out2.x = hix2_pack_h2_sat_bits(o_tot[0] * inv_l, o_tot[1] * inv_l);
+        out2.y = hix2_pack_h2_sat_bits(o_tot[2] * inv_l, o_tot[3] * inv_l);
+        *reinterpret_cast<G_PTR(uint2)>(reinterpret_cast<G_PTR(uint16_t)>(args.out_va) + q_off) = out2;
+    }
 }
 
 // ---------------------------------------------------------------------------
@@ -845,5 +910,149 @@ void hix2_dflash2_selector_walk(Hix2Dflash2SelectorWalkArgs args) {
             out_tokens[step] = cand_ids[static_cast<uint64_t>(step) * args.top_k + cand_i];
         }
         prev = cand_i;
+    }
+}
+
+// ---------------------------------------------------------------------------
+// 15. TP Broadcast FP16 / Raw Bytes from Rank 0 to All Peers (P2P Uncached)
+//     Grid: (1, 1, 1), Block: (256, 1, 1)
+// ---------------------------------------------------------------------------
+extern "C" __global__ __launch_bounds__(256)
+void hix2_dflash2_tp_bcast_f16(Hix2Dflash2TpBcastArgs args) {
+    G_CPTR(Hix2P2pState) ps = reinterpret_cast<G_CPTR(Hix2P2pState)>(args.p2p_state_va);
+    const uint32_t tid = static_cast<uint32_t>(threadIdx.x);
+    const uint32_t rank = ps->rank;
+    const uint32_t world = ps->world;
+    if (world <= 1u || args.n_bytes == 0u) return;
+
+    __shared__ uint32_t s_aborted;
+    const uint32_t max_chunk = static_cast<uint32_t>(ps->max_bytes);
+    for (uint32_t off = 0u; off < args.n_bytes; off += max_chunk) {
+        const uint32_t rem = args.n_bytes - off;
+        const uint32_t chunk = (rem < max_chunk) ? rem : max_chunk;
+        const uint32_t seq = hix2_p2p_next_seq(ps);
+        const uint32_t slot = seq & 1u;
+
+        if (rank == 0u) {
+            const uint64_t src_addr = args.src_va + off;
+            if ((src_addr & 15ull) == 0ull && (chunk & 15u) == 0u) {
+                const uint32_t n4 = chunk >> 4;
+                const uint64_t slot_off4 = (static_cast<uint64_t>(slot) * world) * (ps->max_bytes >> 4);
+                G_CPTR(uint4) src4 = reinterpret_cast<G_CPTR(uint4)>(src_addr);
+                for (uint32_t i = tid; i < n4; i += 256u) {
+                    const uint4 v = src4[i];
+                    for (uint32_t j = 1u; j < world; ++j) {
+                        reinterpret_cast<G_PTR(uint4)>(ps->peer_stage_va[j])[slot_off4 + i] = v;
+                    }
+                }
+            } else {
+                const uint64_t slot_off1 = (static_cast<uint64_t>(slot) * world) * ps->max_bytes;
+                G_CPTR(uint8_t) src1 = reinterpret_cast<G_CPTR(uint8_t)>(src_addr);
+                for (uint32_t i = tid; i < chunk; i += 256u) {
+                    const uint8_t v = src1[i];
+                    for (uint32_t j = 1u; j < world; ++j) {
+                        reinterpret_cast<G_PTR(uint8_t)>(ps->peer_stage_va[j])[slot_off1 + i] = v;
+                    }
+                }
+            }
+            asm volatile("s_waitcnt_vscnt null, 0" ::: "memory");
+        }
+        __syncthreads();
+        if (tid == 0u) {
+            s_aborted = hix2_p2p_cta0_sync_seq(ps, seq) ? 1u : 0u;
+        }
+        __syncthreads();
+        if (s_aborted != 0u) return;
+
+        if (rank != 0u) {
+            const uint64_t dst_addr = args.dst_va + off;
+            if ((dst_addr & 15ull) == 0ull && (chunk & 15u) == 0u) {
+                const uint32_t n4 = chunk >> 4;
+                const uint64_t slot_off4 = (static_cast<uint64_t>(slot) * world) * (ps->max_bytes >> 4);
+                G_CPTR(uint4) stg4 = reinterpret_cast<G_CPTR(uint4)>(ps->peer_stage_va[rank]) + slot_off4;
+                G_PTR(uint4) dst4 = reinterpret_cast<G_PTR(uint4)>(dst_addr);
+                for (uint32_t i = tid; i < n4; i += 256u) {
+                    dst4[i] = stg4[i];
+                }
+            } else {
+                const uint64_t slot_off1 = (static_cast<uint64_t>(slot) * world) * ps->max_bytes;
+                G_CPTR(uint8_t) stg1 = reinterpret_cast<G_CPTR(uint8_t)>(ps->peer_stage_va[rank]) + slot_off1;
+                G_PTR(uint8_t) dst1 = reinterpret_cast<G_PTR(uint8_t)>(dst_addr);
+                for (uint32_t i = tid; i < chunk; i += 256u) {
+                    dst1[i] = stg1[i];
+                }
+            }
+        }
+        __syncthreads();
+    }
+}
+
+// ---------------------------------------------------------------------------
+// 16. TP Top-K Candidate Push + Merge on Rank 0 (No Host Round-Trip)
+//     Grid: (1, 1, 1), Block: (256, 1, 1)
+// ---------------------------------------------------------------------------
+extern "C" __global__ __launch_bounds__(256)
+void hix2_dflash2_tp_topk16_merge_f32(Hix2Dflash2TpTopkMergeArgs args) {
+    G_CPTR(Hix2P2pState) ps = reinterpret_cast<G_CPTR(Hix2P2pState)>(args.p2p_state_va);
+    const uint32_t tid = static_cast<uint32_t>(threadIdx.x);
+    const uint32_t rank = ps->rank;
+    const uint32_t world = ps->world;
+    if (world <= 1u || world > HIX2_TP_MAX_WORLD || args.num_steps == 0u || args.top_k == 0u) return;
+
+    const uint32_t seq = hix2_p2p_next_seq(ps);
+    const uint32_t slot = seq & 1u;
+    const uint32_t n_items = args.num_steps * args.top_k;
+    const uint64_t max_pairs = ps->max_bytes / sizeof(Hix2P2pValIdxPair);
+    const uint64_t dst_off = (static_cast<uint64_t>(slot) * world + rank) * max_pairs;
+
+    if (tid < n_items) {
+        const uint32_t lid = reinterpret_cast<G_CPTR(uint32_t)>(args.in_ids_va)[tid];
+        const uint32_t gid = args.vocab_start + lid;
+        const bool valid = (gid < args.vocab_size);
+        const Hix2P2pValIdxPair pr = {
+            valid ? reinterpret_cast<G_CPTR(float)>(args.in_vals_va)[tid] : -1.0e38f,
+            valid ? gid : 0xFFFFFFFFu
+        };
+        reinterpret_cast<G_PTR(Hix2P2pValIdxPair)>(ps->peer_stage_va[0])[dst_off + tid] = pr;
+    }
+    asm volatile("s_waitcnt_vscnt null, 0" ::: "memory");
+    __syncthreads();
+
+    __shared__ uint32_t s_aborted;
+    if (tid == 0u) {
+        s_aborted = hix2_p2p_cta0_sync_seq(ps, seq) ? 1u : 0u;
+    }
+    __syncthreads();
+    if (s_aborted != 0u) return;
+
+    __shared__ uint32_t s_pos_r[32][HIX2_TP_MAX_WORLD];
+    if (rank == 0u && tid < args.num_steps && tid < 32u) {
+        const uint32_t s = tid;
+        G_CPTR(Hix2P2pValIdxPair) stg = reinterpret_cast<G_CPTR(Hix2P2pValIdxPair)>(ps->peer_stage_va[0]) +
+            (static_cast<uint64_t>(slot) * world) * max_pairs;
+        #pragma unroll
+        for (uint32_t r = 0u; r < HIX2_TP_MAX_WORLD; ++r) s_pos_r[s][r] = 0u;
+
+        G_PTR(uint32_t) out_ids = reinterpret_cast<G_PTR(uint32_t)>(args.out_ids_va) + static_cast<uint64_t>(s) * args.top_k;
+        G_PTR(float) out_vals = reinterpret_cast<G_PTR(float)>(args.out_vals_va) + static_cast<uint64_t>(s) * args.top_k;
+        for (uint32_t ki = 0u; ki < args.top_k; ++ki) {
+            uint32_t best_r = 0u;
+            float best_v = -1.0e38f;
+            uint32_t best_id = 0xFFFFFFFFu;
+            for (uint32_t r = 0u; r < world; ++r) {
+                const uint32_t pr_idx = s_pos_r[s][r];
+                if (pr_idx >= args.top_k) continue;
+                const Hix2P2pValIdxPair pr = stg[
+                    static_cast<uint64_t>(r) * max_pairs + static_cast<uint64_t>(s) * args.top_k + pr_idx];
+                if (pr.v > best_v || (pr.v == best_v && pr.idx < best_id)) {
+                    best_v = pr.v;
+                    best_id = pr.idx;
+                    best_r = r;
+                }
+            }
+            out_ids[ki] = best_id;
+            out_vals[ki] = best_v;
+            s_pos_r[s][best_r] += 1u;
+        }
     }
 }

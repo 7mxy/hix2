@@ -37,6 +37,10 @@ __device__ __forceinline__ uint32_t qwen4_unpack10(uint64_t packed, uint32_t k) 
     return static_cast<uint32_t>((packed >> (k * 10u)) & 0x3FFu);
 }
 
+__device__ __forceinline__ uint32_t qwen4_unpack8(uint64_t packed, uint32_t k) {
+    return static_cast<uint32_t>((packed >> (k * 8u)) & 0xFFu);
+}
+
 template <bool IS_V6>
 __device__ __forceinline__ uint32_t qdesc_r_total(uint64_t desc_va) {
     if constexpr (IS_V6) {

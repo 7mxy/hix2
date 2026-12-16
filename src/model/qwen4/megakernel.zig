@@ -12,7 +12,7 @@ pub const SUPPORTS_TP: bool = true;
 pub const SUPPORTS_HI2_V6: bool = true;
 
 comptime {
-    if (@sizeOf(abi.Hix2Qwen4MegaLayerDesc) != 472) @compileError("Hix2Qwen4MegaLayerDesc size mismatch");
+    if (@sizeOf(abi.Hix2Qwen4MegaLayerDesc) != 480) @compileError("Hix2Qwen4MegaLayerDesc size mismatch");
     if (@sizeOf(abi.Hix2Qwen4MegaSlotLayerState) != 48) @compileError("Hix2Qwen4MegaSlotLayerState size mismatch");
     if (@sizeOf(abi.Hix2Qwen4StepPacket) != 128) @compileError("Hix2Qwen4StepPacket size mismatch");
     if (@offsetOf(abi.Hix2Qwen4StepPacket, "complete_seq") != 64) @compileError("Hix2Qwen4StepPacket cacheline split mismatch");
@@ -24,7 +24,7 @@ comptime {
     if (@alignOf(abi.Hix2Qwen4MegaState) != 8) @compileError("Hix2Qwen4MegaState align mismatch");
     if (@sizeOf(abi.Hix2Qwen4VerifyStepPacket) != 128) @compileError("Hix2Qwen4VerifyStepPacket size mismatch");
     if (@offsetOf(abi.Hix2Qwen4VerifyStepPacket, "done_seq") != 64) @compileError("Hix2Qwen4VerifyStepPacket cacheline split mismatch");
-    if (@sizeOf(abi.Hix2Qwen4VerifyState) != 856) @compileError("Hix2Qwen4VerifyState size mismatch");
+    if (@sizeOf(abi.Hix2Qwen4VerifyState) != 872) @compileError("Hix2Qwen4VerifyState size mismatch");
     if (@sizeOf(abi.Hix2Qwen4VerifyLaunchArgs) != 8) @compileError("Hix2Qwen4VerifyLaunchArgs size mismatch");
     if (@alignOf(abi.Hix2Qwen4VerifyStepPacket) != 8) @compileError("Hix2Qwen4VerifyStepPacket align mismatch");
     if (@alignOf(abi.Hix2Qwen4VerifyState) != 8) @compileError("Hix2Qwen4VerifyState align mismatch");
@@ -199,6 +199,7 @@ pub const LayerBuildInput = struct {
     mlp_hc: HcInput,
     attn: AttnInput,
     moe: MoeInput,
+    dflash2_aux_slot: u8 = 0xFF,
 };
 
 pub const SlotLayerStateInput = struct {
@@ -362,6 +363,8 @@ pub const VerifyBuildConfig = struct {
     hc_r_local: u32 = 0,
     hc_h_local: u32 = 0,
     hc_h_off: u32 = 0,
+    dflash2_aux_va: u64 = 0,
+    dflash2_num_aux: u32 = 0,
     attn_slice_k: hal.KernelDesc = std.mem.zeroes(hal.KernelDesc),
     gdn_slice_k: hal.KernelDesc = std.mem.zeroes(hal.KernelDesc),
     gdn_slice_prof_k: hal.KernelDesc = std.mem.zeroes(hal.KernelDesc),
@@ -489,6 +492,8 @@ pub fn buildLayerDescs(
             .mlp_hc_down_sc_va = lin.mlp_hc.down_sc_va,
             .mlp_hc_up_i8_va = lin.mlp_hc.up_i8_va,
             .mlp_hc_up_sc_va = lin.mlp_hc.up_sc_va,
+            .dflash2_aux_slot = lin.dflash2_aux_slot,
+            .dflash2_pad = @splat(0),
         };
     }
 }
@@ -1083,6 +1088,9 @@ pub fn buildVerifyState(
         .hc_out_shard_va = cfg.scratch.hc_out_shard_va,
         .hc_h_local = resolveOr(cfg.hc_h_local, mc.hidden_size),
         .hc_h_off = cfg.hc_h_off,
+        .dflash2_aux_va = cfg.dflash2_aux_va,
+        .dflash2_num_aux = cfg.dflash2_num_aux,
+        .dflash2_pad = 0,
     };
 }
 
@@ -1110,6 +1118,8 @@ pub const Qwen4VerifyMegaWorker = struct {
     next_seq: u64 = 1,
     steps_executed: u64 = 0,
     session_steps_executed: u64 = 0,
+    last_launched_m: u32 = 0,
+    max_m_executed: u32 = 0,
 
     pub fn init(
         allocator: std.mem.Allocator,
@@ -1430,16 +1440,17 @@ pub const Qwen4VerifyMegaWorker = struct {
         tokens: [abi.HIX2_QWEN4_VERIFY_MAX_M]u32,
     ) void {
         std.debug.assert(m_tokens >= 1 and m_tokens <= abi.HIX2_QWEN4_VERIFY_MAX_M);
-        pkt.m_tokens = m_tokens;
+        pkt.m_tokens = @intCast(m_tokens);
         pkt.slot_idx = slot_idx;
         pkt.pos_start = pos_start;
-        pkt.base_bank = base_bank;
-        pkt.flags = (if (use_sparse) abi.HIX2_QWEN4_VPKT_SPARSE_BIT else 0) |
+        pkt.base_bank = @intCast(base_bank);
+        pkt.flags = @intCast((if (use_sparse) abi.HIX2_QWEN4_VPKT_SPARSE_BIT else 0) |
             (if (need_full_logits) abi.HIX2_QWEN4_VPKT_FULL_LOGITS_BIT else 0) |
             (if (kv_mode != 0) abi.HIX2_QWEN4_VPKT_KV_INT8_BIT else 0) |
-            (if ((ple_buf_idx & 1) != 0) abi.HIX2_QWEN4_VPKT_PLE_BUF1_BIT else 0);
+            (if ((ple_buf_idx & 1) != 0) abi.HIX2_QWEN4_VPKT_PLE_BUF1_BIT else 0));
         pkt.softcap = softcap;
         pkt.num_banks = 0;
+        pkt.pad_cl0 = 0;
         for (0..abi.HIX2_QWEN4_VERIFY_MAX_M) |ti| {
             pkt.tokens[ti] = tokens[ti];
         }
@@ -1459,6 +1470,7 @@ pub const Qwen4VerifyMegaWorker = struct {
         tokens: [abi.HIX2_QWEN4_VERIFY_MAX_M]u32,
     ) !u64 {
         if (!self.worker_active) return error.WorkerNotStarted;
+        self.last_launched_m = m_tokens;
         const pkt: *volatile abi.Hix2Qwen4VerifyStepPacket = @ptrCast(@alignCast(self.pkt_buf.host_ptr.?));
         writeStepPacket(pkt, m_tokens, slot_idx, pos_start, base_bank, use_sparse, need_full_logits, kv_mode, ple_buf_idx, softcap, tokens);
         @atomicStore(u32, @as(*u32, @ptrCast(@volatileCast(&pkt.cmd))), abi.HIX2_QWEN4_VERIFY_CMD_RUN, .release);
@@ -1485,6 +1497,7 @@ pub const Qwen4VerifyMegaWorker = struct {
         tokens: [abi.HIX2_QWEN4_VERIFY_MAX_M]u32,
     ) !u64 {
         if (self.worker_active) self.stopWorker();
+        self.last_launched_m = m_tokens;
         if (self.steps_executed > 0 and (self.steps_executed & 0xFFFF) == 0) {
             try self.mega_arena.zeroSlice(self.allocator, self.device, self.barrier_ctr_slice);
             try self.mega_arena.zeroSlice(self.allocator, self.device, self.barrier_gen_slice);
@@ -1591,6 +1604,9 @@ pub const Qwen4VerifyMegaWorker = struct {
         }
         self.steps_executed += 1;
         self.session_steps_executed += 1;
+        if (self.last_launched_m > self.max_m_executed) {
+            self.max_m_executed = self.last_launched_m;
+        }
         return .{
             .preds = preds,
             .status = pkt.status,
@@ -1649,7 +1665,7 @@ pub const Qwen4VerifyMegaWorker = struct {
 };
 
 test "qwen4 megakernel ABI sizes and cacheline packet alignment" {
-    try std.testing.expectEqual(@as(usize, 472), @sizeOf(abi.Hix2Qwen4MegaLayerDesc));
+    try std.testing.expectEqual(@as(usize, 480), @sizeOf(abi.Hix2Qwen4MegaLayerDesc));
     try std.testing.expectEqual(@as(usize, 48), @sizeOf(abi.Hix2Qwen4MegaSlotLayerState));
     try std.testing.expectEqual(@as(usize, 128), @sizeOf(abi.Hix2Qwen4StepPacket));
     try std.testing.expectEqual(@as(usize, 64), @offsetOf(abi.Hix2Qwen4StepPacket, "complete_seq"));
@@ -1665,7 +1681,7 @@ test "qwen4 megakernel ABI sizes and cacheline packet alignment" {
     try std.testing.expectEqual(@as(u64, 0), (hal.Signal{ .handle_va = 0, .host_ptr = null }).valueVa());
     try std.testing.expectEqual(@as(usize, 128), @sizeOf(abi.Hix2Qwen4VerifyStepPacket));
     try std.testing.expectEqual(@as(usize, 64), @offsetOf(abi.Hix2Qwen4VerifyStepPacket, "done_seq"));
-    try std.testing.expectEqual(@as(usize, 856), @sizeOf(abi.Hix2Qwen4VerifyState));
+    try std.testing.expectEqual(@as(usize, 872), @sizeOf(abi.Hix2Qwen4VerifyState));
     try std.testing.expectEqual(@as(usize, 8), @sizeOf(abi.Hix2Qwen4VerifyLaunchArgs));
     try std.testing.expectEqual(@as(usize, 16), @sizeOf(abi.Hix2Qwen4VerifySliceArgs));
     try std.testing.expectEqual(@as(usize, 32), @sizeOf(abi.Hix2Qwen4VerifyMoeLayerArgs));
@@ -1931,12 +1947,12 @@ test "qwen4 megakernel TP HI2 v6 buildVerifyState and writeStepPacket pack field
 
     var pkt_mem: [128]u8 align(64) = std.mem.zeroes([128]u8);
     const vp: *volatile abi.Hix2Qwen4VerifyStepPacket = @ptrCast(&pkt_mem);
-    Qwen4VerifyMegaWorker.writeStepPacket(vp, 6, 1, 42, 3, true, true, 1, 1, 0.0, .{ 10, 11, 12, 13, 14, 15 });
-    const exp_flags = abi.HIX2_QWEN4_VPKT_SPARSE_BIT |
+    Qwen4VerifyMegaWorker.writeStepPacket(vp, 8, 1, 42, 3, true, true, 1, 1, 0.0, .{ 10, 11, 12, 13, 14, 15, 16, 17 });
+    const exp_flags: u8 = @intCast(abi.HIX2_QWEN4_VPKT_SPARSE_BIT |
         abi.HIX2_QWEN4_VPKT_FULL_LOGITS_BIT |
         abi.HIX2_QWEN4_VPKT_KV_INT8_BIT |
-        abi.HIX2_QWEN4_VPKT_PLE_BUF1_BIT;
+        abi.HIX2_QWEN4_VPKT_PLE_BUF1_BIT);
     try std.testing.expectEqual(exp_flags, vp.flags);
-    try std.testing.expectEqual(@as(u32, 6), vp.m_tokens);
-    try std.testing.expectEqual(@as(u32, 15), vp.tokens[5]);
+    try std.testing.expectEqual(@as(u8, 8), vp.m_tokens);
+    try std.testing.expectEqual(@as(u32, 17), vp.tokens[7]);
 }

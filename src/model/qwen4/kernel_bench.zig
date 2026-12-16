@@ -3757,11 +3757,11 @@ fn benchVerifyMegaGroup(
     }
 
     // Prepare clean KV/GDN state at pos=8 and steady-state PLE buffer for 6 tokens.
-    const bench_toks = [_]u32{ 11, 22, 33, 44, 55, 66 };
+    const bench_toks: [abi.HIX2_QWEN4_VERIFY_MAX_M]u32 = .{ 11, 22, 33, 44, 55, 66, 0, 0 };
     const mc = &eng_vm.w.mc;
     const m_ver: u32 = 6;
     const ple_buf_idx: u32 = 0;
-    try prepareVerifyMegaBenchState(allocator, device, eng_vm, &vm_prompt, &bench_toks, m_ver, ple_buf_idx, w);
+    try prepareVerifyMegaBenchState(allocator, device, eng_vm, &vm_prompt, bench_toks[0..m_ver], m_ver, ple_buf_idx, w);
 
     const n_warm: u32 = 3;
     const n_iters: u32 = @max(@as(u32, 8), @min(iters_heavy, 20));
@@ -3865,7 +3865,7 @@ fn benchVerifyMegaGroup(
         }
         try out.print("  {s:<28} M=   6 H=2560 tok_k=10 parity {d}/{d} (chunk-uniform cid 20/18)\n", .{ "verify_moe_39bpw_parity", parity_gen, parity_gen });
 
-        try prepareVerifyMegaBenchState(allocator, device, eng_vm39, &vm_prompt, &bench_toks, m_ver, ple_buf_idx, w);
+        try prepareVerifyMegaBenchState(allocator, device, eng_vm39, &vm_prompt, bench_toks[0..m_ver], m_ver, ple_buf_idx, w);
         const mc39 = &eng_vm39.w.mc;
         for (0..n_warm) |_| {
             var vseqs39: [abi.HIX2_TP_MAX_WORLD]u64 = @splat(0);

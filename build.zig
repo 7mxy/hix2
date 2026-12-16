@@ -573,6 +573,13 @@ fn buildAllHipModulesForArch(
         .{ .name = "hix2_qwen4_hc_inj_i8", .max_vgprs = "48", .require_insns = &.{DOT2_F16}, .forbid_insns = &.{"flat_load_|flat_store_"} },
     });
 
+    _ = buildHipHsacoModule(b, kir_exe, llvm_bin, rocm_path, gpu_arch, multi_arch, "kernels/hip/qwen4/qwen4_steer.hip", "qwen4_steer", isa_audit_step, &.{
+        .{ .name = "hix2_qwen4_steer_add_f16", .max_vgprs = "32", .forbid_insns = &.{"flat_load_|flat_store_"} },
+        .{ .name = "hix2_qwen4_steer_add_f32", .max_vgprs = "32", .forbid_insns = &.{"flat_load_|flat_store_"} },
+        .{ .name = "hix2_qwen4_steer_project_f16", .max_vgprs = "48", .forbid_insns = &.{"flat_load_|flat_store_"} },
+        .{ .name = "hix2_qwen4_steer_project_f32", .max_vgprs = "48", .forbid_insns = &.{"flat_load_|flat_store_"} },
+    });
+
     _ = buildHipHsacoModule(b, kir_exe, llvm_bin, rocm_path, gpu_arch, multi_arch, "kernels/hip/lfm3/lfm3_block.hip", "lfm3_block", isa_audit_step, &.{
         .{ .name = "hix2_lfm3_embed_gather_f16", .max_vgprs = "24", .forbid_insns = &.{"flat_load_|flat_store_"} },
         .{ .name = "hix2_lfm3_rmsnorm_f16", .max_vgprs = "32", .forbid_insns = &.{"flat_load_|flat_store_"} },
@@ -1405,6 +1412,13 @@ pub fn build(b: *std.Build) void {
             .optimize = optimize,
         }),
     });
+    const glp_tests = b.addTest(.{
+        .root_module = b.createModule(.{
+            .root_source_file = b.path("src/loader/glp.zig"),
+            .target = target,
+            .optimize = optimize,
+        }),
+    });
     const util_tests = b.addTest(.{
         .root_module = util_mod,
     });
@@ -1458,6 +1472,7 @@ pub fn build(b: *std.Build) void {
     test_step.dependOn(&b.addRunArtifact(gguf_tests).step);
     test_step.dependOn(&b.addRunArtifact(iq4_tests).step);
     test_step.dependOn(&b.addRunArtifact(model_config_tests).step);
+    test_step.dependOn(&b.addRunArtifact(glp_tests).step);
     test_step.dependOn(&b.addRunArtifact(util_tests).step);
     test_step.dependOn(&b.addRunArtifact(qwen4_ngram_tests).step);
 }

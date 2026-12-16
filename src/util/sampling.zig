@@ -10,6 +10,8 @@ pub const SamplingParams = struct {
     stream: bool = false,
     /// Speech output (LFM3-Omni): 0 = text only, 1 = interleaved text + audio, 2 = audio only (TTS).
     speech: u8 = 0,
+    /// Optional per-request weightle.ss GLP steering alpha override (null = server default, 0.0 = disable).
+    steer_alpha: ?f32 = null,
 };
 
 pub fn randU01FromSeed(seed: u64, step: u64) f32 {

@@ -409,6 +409,9 @@ pub fn synthesizeConfigJson(allocator: std.mem.Allocator, gd: *const GgufDir) ![
 
     const hidden_size = gd.getU32("qwen4exp.embedding_length") orelse return error.MissingConfigField;
     const vocab_size: u32 = gd.getU32("qwen4exp.vocab_size") orelse blk: {
+        if (gd.findTensor("token_embd.weight")) |emb| {
+            if (emb.info.n_dims >= 2) break :blk @intCast(emb.info.dims[1]);
+        }
         const tok_kv = gd.getKv("tokenizer.ggml.tokens") orelse return error.MissingConfigField;
         switch (tok_kv.*) {
             .array_t => |arr| break :blk @intCast(arr.items.len),
@@ -1422,11 +1425,11 @@ fn packQwen4GgufInternal(
             const kl = try gd.getTensorReq(try std.fmt.bufPrint(&kbuf, "blk.{d}.attn_k.weight", .{l}));
             const vl = try gd.getTensorReq(try std.fmt.bufPrint(&kbuf, "blk.{d}.attn_v.weight", .{l}));
             const ol = try gd.getTensorReq(try std.fmt.bufPrint(&kbuf, "blk.{d}.attn_output.weight", .{l}));
-            try checkDims2D(ql.info, h_q * D, H);
+            try checkDims2D(ql.info, 2 * h_q * D, H);
             try checkDims2D(kl.info, h_kv * D, H);
             try checkDims2D(vl.info, h_kv * D, H);
             try checkDims2D(ol.info, H, h_q * D);
-            try addPlan(allocator, &specs, try std.fmt.bufPrint(&nbuf, "L{d}.qsa.q.ggmlblob", .{l}), .u8, &.{try measureSingleQuantBlobBytes(ql.info.ggml_type, h_q * D, H)});
+            try addPlan(allocator, &specs, try std.fmt.bufPrint(&nbuf, "L{d}.qsa.q.ggmlblob", .{l}), .u8, &.{try measureSingleQuantBlobBytes(ql.info.ggml_type, 2 * h_q * D, H)});
             try addPlan(allocator, &specs, try std.fmt.bufPrint(&nbuf, "L{d}.qsa.k.ggmlblob", .{l}), .u8, &.{try measureSingleQuantBlobBytes(kl.info.ggml_type, h_kv * D, H)});
             try addPlan(allocator, &specs, try std.fmt.bufPrint(&nbuf, "L{d}.qsa.v.ggmlblob", .{l}), .u8, &.{try measureSingleQuantBlobBytes(vl.info.ggml_type, h_kv * D, H)});
             try addPlan(allocator, &specs, try std.fmt.bufPrint(&nbuf, "L{d}.qsa.o.ggmlblob", .{l}), .u8, &.{try measureSingleQuantBlobBytes(ol.info.ggml_type, H, h_q * D)});
@@ -1830,7 +1833,7 @@ fn packQwen4GgufInternal(
             const vl = try gd.getTensorReq(try std.fmt.bufPrint(&kbuf, "blk.{d}.attn_v.weight", .{l}));
             const ol = try gd.getTensorReq(try std.fmt.bufPrint(&kbuf, "blk.{d}.attn_output.weight", .{l}));
 
-            const qb = try buildSingleQuantBlobFromRaw(allocator, ql.info.ggml_type, ql.data, @intCast(h_q * D), @intCast(H));
+            const qb = try buildSingleQuantBlobFromRaw(allocator, ql.info.ggml_type, ql.data, @intCast(2 * h_q * D), @intCast(H));
             defer allocator.free(qb);
             try sw.writeNextEntry(try std.fmt.bufPrint(&nbuf, "L{d}.qsa.q.ggmlblob", .{l}), qb);
             const kb = try buildSingleQuantBlobFromRaw(allocator, kl.info.ggml_type, kl.data, @intCast(h_kv * D), @intCast(H));
@@ -2129,12 +2132,12 @@ fn writeMtpBlockEntries(
         const kl = try gd.getTensorReq(try std.fmt.bufPrint(&kbuf, "blk.{d}.attn_k.weight", .{il}));
         const vl = try gd.getTensorReq(try std.fmt.bufPrint(&kbuf, "blk.{d}.attn_v.weight", .{il}));
         const ol = try gd.getTensorReq(try std.fmt.bufPrint(&kbuf, "blk.{d}.attn_output.weight", .{il}));
-        try checkDims2D(ql.info, h_q * D, H);
+        try checkDims2D(ql.info, 2 * h_q * D, H);
         try checkDims2D(kl.info, h_kv * D, H);
         try checkDims2D(vl.info, h_kv * D, H);
         try checkDims2D(ol.info, H, h_q * D);
 
-        const qb = try convertTensorToF16Bytes(allocator, ql, h_q * D, H, false);
+        const qb = try convertTensorToF16Bytes(allocator, ql, 2 * h_q * D, H, false);
         defer allocator.free(qb);
         try sw.writeNextEntry("mtp.L0.qsa.q", qb);
         const kb = try convertTensorToF16Bytes(allocator, kl, h_kv * D, H, false);
@@ -2536,7 +2539,7 @@ fn buildSyntheticQwen4GgufTestShards(
     }
 
     // Layer 1 (QSA)
-    try addQ8(aa, &s1_tensors, "blk.1.attn_q.weight", &.{ H, h_q * D }, 0.2);
+    try addQ8(aa, &s1_tensors, "blk.1.attn_q.weight", &.{ H, 2 * h_q * D }, 0.2);
     try addQ8(aa, &s1_tensors, "blk.1.attn_k.weight", &.{ H, h_kv * D }, 0.21);
     try addQ8(aa, &s1_tensors, "blk.1.attn_v.weight", &.{ H, h_kv * D }, 0.22);
     try addQ8(aa, &s1_tensors, "blk.1.attn_output.weight", &.{ h_q * D, H }, -0.15);
@@ -2560,7 +2563,7 @@ fn buildSyntheticQwen4GgufTestShards(
     try addF16(aa, &s2_tensors, "blk.2.hc_ffn_norm.weight", &.{HCH}, 0.3, true);
     try addF16(aa, &s2_tensors, "blk.2.hc_ffn_down_inject.weight", &.{ HCH, R_hc + HC }, 0.1, false);
     try addF16(aa, &s2_tensors, "blk.2.hc_ffn_up.weight", &.{ R_hc, HCH }, -0.1, false);
-    try addQ8(aa, &s2_tensors, "blk.2.attn_q.weight", &.{ H, h_q * D }, 0.1);
+    try addQ8(aa, &s2_tensors, "blk.2.attn_q.weight", &.{ H, 2 * h_q * D }, 0.1);
     try addQ8(aa, &s2_tensors, "blk.2.attn_k.weight", &.{ H, h_kv * D }, 0.1);
     try addQ8(aa, &s2_tensors, "blk.2.attn_v.weight", &.{ H, h_kv * D }, 0.1);
     try addQ8(aa, &s2_tensors, "blk.2.attn_output.weight", &.{ h_q * D, H }, 0.1);

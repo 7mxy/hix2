@@ -121,6 +121,23 @@ jobs:
           #print axioms Hix2Formal.Cid9.qwen4Rdna2MoeTier_in_range
           #print axioms Hix2Formal.Cid9.qwen4Rdna2Moe_gemv_split
           #print axioms Hix2Formal.Cid9.qwen4Rdna2MoeTier_qwen4_cases
+          #print axioms Hix2Formal.KirGgml.ggmlPlaneIdx_lt_total
+          #print axioms Hix2Formal.KirGgml.ggmlPlaneIdx_bijective
+          #print axioms Hix2Formal.KirGgml.ggmlPlaneIdx_rg_disjoint
+          #print axioms Hix2Formal.KirGgml.ggmlKind_all_valid
+          #print axioms Hix2Formal.KirGgml.tileVHead_in_bounds
+          #print axioms Hix2Formal.KirGgml.untileVHead_in_bounds
+          #print axioms Hix2Formal.KirGgml.untile_tile_right_inv
+          #print axioms Hix2Formal.KirGgml.tile_untile_left_inv
+          #print axioms Hix2Formal.KirGgml.untileVHead_bijective
+          #print axioms Hix2Formal.KirGgml.qwen4_gdn_untile_dims
+          #print axioms Hix2Formal.KirGgml.q4k_q5k_xsum_dot_eq
+          #print axioms Hix2Formal.KirGgml.q6k_xsum_dot_eq
+          #print axioms Hix2Formal.KirGgml.xLdsOff_lt_cap
+          #print axioms Hix2Formal.KirGgml.xLdsOff_bijective
+          #print axioms Hix2Formal.KirGgml.xLdsOff_row_aligned16
+          #print axioms Hix2Formal.KirGgml.sk4_partition_covers
+          #print axioms Hix2Formal.KirGgml.sk4_partition_disjoint
           EOF
           python3 - <<'PY'
           import re, sys

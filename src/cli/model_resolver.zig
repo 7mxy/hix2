@@ -269,7 +269,7 @@ fn prepareDirPack(
 
     var pruned_bytes: u64 = 0;
     var pruned_files: usize = 0;
-    if (opts.prune_safetensors and !is_gguf_source) {
+    if (opts.prune_safetensors and !is_gguf_source and canOpenHfPack(allocator, pack_path)) {
         const st = try pruneSafetensorsInDir(allocator, io, effective_dir, pack_path);
         pruned_files = st.files_removed;
         pruned_bytes = st.bytes_freed;

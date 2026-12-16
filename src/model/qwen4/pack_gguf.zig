@@ -348,7 +348,7 @@ pub fn detectGgufArchitecture(allocator: std.mem.Allocator, path: []const u8) ![
 
 fn computeGgufSourceId(gd: *const GgufDir) [32]u8 {
     var hasher = std.crypto.hash.sha2.Sha256.init(.{});
-    hasher.update("hix2-gguf-src-v2:");
+    hasher.update("hix2-gguf-src-v3:");
     for (gd.shard_paths, gd.shards) |sp, *sh| {
         hasher.update(std.fs.path.basename(sp));
         var len_buf: [8]u8 = undefined;
@@ -356,20 +356,31 @@ fn computeGgufSourceId(gd: *const GgufDir) [32]u8 {
         hasher.update(&len_buf);
         std.mem.writeInt(u64, &len_buf, sh.tensors.len, .little);
         hasher.update(&len_buf);
-        const head_n = @min(@as(usize, 4096), sh.raw_slice.len);
-        hasher.update(sh.raw_slice[0..head_n]);
+        std.mem.writeInt(u64, &len_buf, sh.data_offset, .little);
+        hasher.update(&len_buf);
+        // Hash the complete GGUF header (all KV metadata + all tensor descriptors/dims).
+        const hdr_n = @min(sh.data_offset, sh.raw_slice.len);
+        hasher.update(sh.raw_slice[0..hdr_n]);
+        // Plus O(1) payload sample windows (head, middle, tail) beyond the header.
+        const pay_n = @min(hdr_n + 4096, sh.raw_slice.len);
+        hasher.update(sh.raw_slice[hdr_n..pay_n]);
         if (sh.raw_slice.len > 4096) {
-            const mid_start = (sh.raw_slice.len - @min(@as(usize, 4096), sh.raw_slice.len)) / 2;
+            const mid_start = (sh.raw_slice.len - 4096) / 2;
             const mid_n = @min(@as(usize, 4096), sh.raw_slice.len - mid_start);
             hasher.update(sh.raw_slice[mid_start .. mid_start + mid_n]);
-            const tail_n = @min(@as(usize, 4096), sh.raw_slice.len);
-            hasher.update(sh.raw_slice[sh.raw_slice.len - tail_n ..]);
+            hasher.update(sh.raw_slice[sh.raw_slice.len - 4096 ..]);
         }
         for (sh.tensors) |t| {
             hasher.update(t.name);
             var t_u32: [4]u8 = undefined;
             std.mem.writeInt(u32, &t_u32, @intFromEnum(t.ggml_type), .little);
             hasher.update(&t_u32);
+            std.mem.writeInt(u32, &t_u32, t.n_dims, .little);
+            hasher.update(&t_u32);
+            for (0..t.n_dims) |di| {
+                std.mem.writeInt(u64, &len_buf, t.dims[di], .little);
+                hasher.update(&len_buf);
+            }
             std.mem.writeInt(u64, &len_buf, t.offset, .little);
             hasher.update(&len_buf);
         }

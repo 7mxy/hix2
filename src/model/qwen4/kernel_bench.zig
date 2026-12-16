@@ -66,7 +66,9 @@ const FlashNextTp4 = struct {
 const BenchKernels = struct {
     fwht_quant_i8: hal.KernelDesc,
     v6_gemm_bm64_bn128_plain8: hal.KernelDesc,
+    v6_gemm_bm64_bn128_cid9: hal.KernelDesc,
     v6_gemm_bm64_bn128: hal.KernelDesc,
+    v6_gemm_bm32_bn128_cid9: hal.KernelDesc,
     v6_gemm_bm32_bn128: hal.KernelDesc,
     v6_gemm_bm16: hal.KernelDesc,
     v6_gemv_m6: hal.KernelDesc,
@@ -133,7 +135,9 @@ const BenchKernels = struct {
         return .{
             .fwht_quant_i8 = try device.getKernel(v5_mod, "hix2_v5_fwht_quant_i8"),
             .v6_gemm_bm64_bn128_plain8 = try device.getKernel(v6_mod, "hix2_v6_gemm_a8_bm64_bn128_plain8"),
+            .v6_gemm_bm64_bn128_cid9 = try device.getKernel(v6_mod, "hix2_v6_gemm_a8_bm64_bn128_cid9"),
             .v6_gemm_bm64_bn128 = try device.getKernel(v6_mod, "hix2_v6_gemm_a8_bm64_bn128"),
+            .v6_gemm_bm32_bn128_cid9 = try device.getKernel(v6_mod, "hix2_v6_gemm_a8_bm32_bn128_cid9"),
             .v6_gemm_bm32_bn128 = try device.getKernel(v6_mod, "hix2_v6_gemm_a8_bm32_bn128"),
             .v6_gemm_bm16 = try device.getKernel(v6_mod, "hix2_v6_gemm_a8_bm16"),
             .v6_gemv_m6 = try device.getKernel(v6_mod, "hix2_v6_gemv_a8_m6"),
@@ -695,6 +699,7 @@ fn benchHi2Group(
     const is_rdna3 = device.gfxTarget(0) >= 110000;
     const mixed_cids = [_]u8{ 20, 18, 20, 18 };
     const plain8_cids = [_]u8{hi2_v6.PLAIN8_CODE_ID};
+    const cid9_cids = [_]u8{9};
 
     const Case = struct {
         label: []const u8,
@@ -704,15 +709,19 @@ fn benchHi2Group(
         cids: []const u8,
         chunk_maj: u8 = 0,
         chunk_min: u8 = 0,
-        kind: enum { bm64_bn128_plain8, bm64_bn128, bm16, gemv_m6 },
+        kind: enum { bm64_bn128_plain8, bm64_bn128_cid9, bm64_bn128, bm32_bn128_cid9, bm16, gemv_m6 },
         iters: u32,
     };
     const cases = [_]Case{
         .{ .label = "hi2v6_bm64_bn128_plain8", .m = FlashNextTp4.m_prefill, .n = FlashNextTp4.h, .k = FlashNextTp4.h, .cids = &plain8_cids, .kind = .bm64_bn128_plain8, .iters = iters_heavy },
+        .{ .label = "hi2v6_bm64_bn128_cid9_w13", .m = 768, .n = 1024, .k = 2048, .cids = &cid9_cids, .kind = .bm64_bn128_cid9, .iters = iters_heavy },
+        .{ .label = "hi2v6_bm64_bn128_cid9_w2", .m = 768, .n = 2048, .k = 512, .cids = &cid9_cids, .kind = .bm64_bn128_cid9, .iters = iters_heavy },
+        .{ .label = "hi2v6_bm32_bn128_cid9_m32", .m = 32, .n = 1024, .k = 2048, .cids = &cid9_cids, .kind = .bm32_bn128_cid9, .iters = iters_light },
         .{ .label = "hi2v6_bm64_bn128_non_soa", .m = FlashNextTp4.m_prefill, .n = FlashNextTp4.hi2_non_soa_n, .k = FlashNextTp4.h, .cids = &mixed_cids, .kind = .bm64_bn128, .iters = iters_heavy },
         .{ .label = "hi2v6_bm64_bn128_cid20", .m = FlashNextTp4.m_prefill, .n = FlashNextTp4.hi2_non_soa_n, .k = FlashNextTp4.h, .cids = &mixed_cids, .chunk_maj = 20, .chunk_min = 18, .kind = .bm64_bn128, .iters = iters_heavy },
         .{ .label = "hi2v6_bm64_bn128_cid18", .m = FlashNextTp4.m_prefill, .n = FlashNextTp4.hi2_non_soa_n, .k = FlashNextTp4.h, .cids = &mixed_cids, .chunk_maj = 18, .chunk_min = 20, .kind = .bm64_bn128, .iters = iters_heavy },
         .{ .label = "hi2v6_bm16_plain8", .m = FlashNextTp4.m_c4, .n = FlashNextTp4.h, .k = FlashNextTp4.h, .cids = &plain8_cids, .kind = .bm16, .iters = iters_light },
+        .{ .label = "hi2v6_bm16_cid9_m16", .m = 16, .n = 1024, .k = 2048, .cids = &cid9_cids, .kind = .bm16, .iters = iters_light },
         .{ .label = "hi2v6_gemv_a8_m6_plain8", .m = FlashNextTp4.m_decode, .n = FlashNextTp4.h, .k = FlashNextTp4.h, .cids = &plain8_cids, .kind = .gemv_m6, .iters = iters_light },
         .{ .label = "hi2v6_gemv_a8_m6_non_soa", .m = FlashNextTp4.m_decode, .n = FlashNextTp4.hi2_non_soa_n, .k = FlashNextTp4.h, .cids = &mixed_cids, .kind = .gemv_m6, .iters = iters_light },
     };
@@ -799,10 +808,22 @@ fn benchHi2Group(
                 .block = .{ 256, 1, 1 },
                 .args_bytes = std.mem.asBytes(&gemm_args),
             },
+            .bm64_bn128_cid9 => .{
+                .kern = bk.v6_gemm_bm64_bn128_cid9,
+                .grid = .{ (c.n + 127) / 128, (c.m + 63) / 64, 1 },
+                .block = .{ 256, 1, 1 },
+                .args_bytes = std.mem.asBytes(&gemm_args),
+            },
             .bm64_bn128 => .{
                 .kern = bk.v6_gemm_bm64_bn128,
                 .grid = .{ (c.n + 127) / 128, (c.m + 63) / 64, 1 },
                 .block = .{ 256, 1, 1 },
+                .args_bytes = std.mem.asBytes(&gemm_args),
+            },
+            .bm32_bn128_cid9 => .{
+                .kern = bk.v6_gemm_bm32_bn128_cid9,
+                .grid = .{ (c.n + 127) / 128, (c.m + 31) / 32, 1 },
+                .block = .{ 128, 1, 1 },
                 .args_bytes = std.mem.asBytes(&gemm_args),
             },
             .bm16 => .{

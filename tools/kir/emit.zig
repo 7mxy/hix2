@@ -817,14 +817,9 @@ pub fn emitHi2V6GemmHip(allocator: std.mem.Allocator) ![]u8 {
         \\
         \\    if (wave >= 4u) return;
         \\
-        \\    V6MultiRowVal mv = {};
-        \\    if (hix2_readfirst_u32(static_cast<uint32_t>(desc->uniform_cid)) == 23u) {
-        \\        v6_gemv_a8_multi_dot_soa23<6, true>(desc, rt, wave, lane, m_cnt, 0u, xr_lo, xr_hi, args.x_i8_va, mv);
-        \\        v6_gemv_a8_multi_store<6, true>(desc, rt, wave, lane, m_cnt, 0u, xr_lo, xr_hi, op_lo, op_hi, args.x_sc_va, args.out_va, args.out_stride, args.out_f32, mv);
-        \\        return;
-        \\    }
-        \\    v6_gemv_a8_multi_dot<6, true>(desc, rt, wave, lane, m_cnt, 0u, xr_lo, xr_hi, args.x_i8_va, mv);
-        \\    v6_gemv_a8_multi_store<6, true>(desc, rt, wave, lane, m_cnt, 0u, xr_lo, xr_hi, op_lo, op_hi, args.x_sc_va, args.out_va, args.out_stride, args.out_f32, mv);
+        \\    v6_gemv_a8_multi_soa_exec<6, true>(
+        \\        desc, rt, wave, lane, m_cnt, 0u, xr_lo, xr_hi, op_lo, op_hi,
+        \\        args.x_i8_va, args.x_sc_va, args.out_va, args.out_stride, args.out_f32);
         \\}
         \\
         \\
@@ -884,7 +879,7 @@ pub fn emitHi2V6GemmHip(allocator: std.mem.Allocator) ![]u8 {
         "hix2_v6_gemm_a8_bm64_bn128",
         "extern \"C\" __global__ __launch_bounds__(256)",
         "extern \"C\" __global__ __launch_bounds__(256) __attribute__((amdgpu_waves_per_eu(8, 8)))",
-        "v6_gemm_a8_bm64_bn128_impl<false>",
+        "v6_gemm_a8_bm64_bn128_impl<0>",
     );
     try appendV6ArchGemmWrapper(
         &buf,
@@ -892,7 +887,15 @@ pub fn emitHi2V6GemmHip(allocator: std.mem.Allocator) ![]u8 {
         "hix2_v6_gemm_a8_bm64_bn128_plain8",
         "extern \"C\" __global__ __launch_bounds__(256)",
         "extern \"C\" __global__ __launch_bounds__(256) __attribute__((amdgpu_waves_per_eu(8, 8)))",
-        "v6_gemm_a8_bm64_bn128_impl<true>",
+        "v6_gemm_a8_bm64_bn128_impl<1>",
+    );
+    try appendV6ArchGemmWrapper(
+        &buf,
+        allocator,
+        "hix2_v6_gemm_a8_bm64_bn128_cid9",
+        "extern \"C\" __global__ __launch_bounds__(256)",
+        "extern \"C\" __global__ __launch_bounds__(256) __attribute__((amdgpu_waves_per_eu(8, 8)))",
+        "v6_gemm_a8_bm64_bn128_impl<2>",
     );
     try appendV6ArchGemmWrapper(
         &buf,
@@ -900,7 +903,7 @@ pub fn emitHi2V6GemmHip(allocator: std.mem.Allocator) ![]u8 {
         "hix2_v6_gemm_a8_bm32_bn128",
         "extern \"C\" __global__ __launch_bounds__(128)",
         "extern \"C\" __global__ __launch_bounds__(128) __attribute__((amdgpu_waves_per_eu(8, 8)))",
-        "v6_gemm_a8_bm32_bn128_impl<false>",
+        "v6_gemm_a8_bm32_bn128_impl<0>",
     );
     try appendV6ArchGemmWrapper(
         &buf,
@@ -908,7 +911,15 @@ pub fn emitHi2V6GemmHip(allocator: std.mem.Allocator) ![]u8 {
         "hix2_v6_gemm_a8_bm32_bn128_plain8",
         "extern \"C\" __global__ __launch_bounds__(128)",
         "extern \"C\" __global__ __launch_bounds__(128) __attribute__((amdgpu_waves_per_eu(8, 8)))",
-        "v6_gemm_a8_bm32_bn128_impl<true>",
+        "v6_gemm_a8_bm32_bn128_impl<1>",
+    );
+    try appendV6ArchGemmWrapper(
+        &buf,
+        allocator,
+        "hix2_v6_gemm_a8_bm32_bn128_cid9",
+        "extern \"C\" __global__ __launch_bounds__(128)",
+        "extern \"C\" __global__ __launch_bounds__(128) __attribute__((amdgpu_waves_per_eu(8, 8)))",
+        "v6_gemm_a8_bm32_bn128_impl<2>",
     );
 
     try buf.appendSlice(allocator,

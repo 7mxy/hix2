@@ -1814,6 +1814,68 @@ __device__ __forceinline__ L_PTR(float) qwen4_v6_non_soa_tile_ptr(
         : reinterpret_cast<L_PTR(float)>(&smem.sk.s_red.v6.tile[wave_idx][0][0]);
 }
 
+template <uint32_t MaxM, uint32_t Base>
+__device__ __forceinline__ void qwen4_v6_gemm_coop_half(
+    bool allow_lds,
+    bool all_non_soa,
+    G_CPTR(Hix2Hi2V6Desc) desc,
+    uint32_t rt,
+    int sk_part,
+    int s_splits,
+    int n_kt,
+    uint32_t vw,
+    uint32_t lane) {
+    auto& smem = mega_smem<MaxM>();
+    int32_t i0 = 0, i1 = 0, i2 = 0, i3 = 0;
+    qwen4_v6_run_coop_kt<1>(
+        [&]() __attribute__((always_inline)) {
+            return reinterpret_cast<G_CPTR(Hix2Hi2V6Desc)>(smem.sk.m_slot[vw].desc_va);
+        },
+        desc, rt, sk_part, s_splits, n_kt, lane,
+        [&](int kt_cur, uint32_t q0, uint32_t q1) __attribute__((always_inline)) {
+            const uint32_t k_cols = static_cast<uint32_t>(n_kt) << 4;
+            const uint64_t l_xrp = smem.sk.m_slot[vw].xr_pack;
+            const uint32_t l_m = smem.sk.m_slot[vw].m_act;
+            const uint32_t half_off = (lane & 1u) * 8u;
+            G_CPTR(int8_t) x_i8_base = reinterpret_cast<G_CPTR(int8_t)>(smem.sk.m_slot[vw].x_i8_va) + half_off;
+            L_CPTR(int8_t) x_lds_base = reinterpret_cast<L_CPTR(int8_t)>(smem.sk.x_i8) + half_off;
+            const uint32_t kt_b = static_cast<uint32_t>(kt_cur) * 16u;
+            auto do_tok = [&](uint32_t xr, int32_t& acc_i) __attribute__((always_inline)) {
+                const uint32_t byte_off = xr * k_cols + kt_b;
+                uint2 xv;
+                if (allow_lds) {
+                    xv = *reinterpret_cast<L_CPTR(uint2)>(x_lds_base + byte_off);
+                    asm volatile("" : "+v"(xv.x));
+                } else {
+                    xv = *reinterpret_cast<G_CPTR(uint2)>(x_i8_base + byte_off);
+                }
+                acc_i = hix2_v6_sdot4(q0, xv.x, acc_i);
+                acc_i = hix2_v6_sdot4(q1, xv.y, acc_i);
+            };
+            if (l_m > Base + 0u) do_tok(unpack10<MaxM>(l_xrp, Base + 0u), i0);
+            if (l_m > Base + 1u) do_tok(unpack10<MaxM>(l_xrp, Base + 1u), i1);
+            if (l_m > Base + 2u) do_tok(unpack10<MaxM>(l_xrp, Base + 2u), i2);
+            if (l_m > Base + 3u) do_tok(unpack10<MaxM>(l_xrp, Base + 3u), i3);
+        },
+        [&](float bs) __attribute__((always_inline)) {
+            const uint32_t l_m = smem.sk.m_slot[vw].m_act;
+            L_PTR(float) fl = qwen4_v6_non_soa_tile_ptr<MaxM>(all_non_soa, vw);
+            if (l_m > Base + 0u) fl[(Base + 0u) * 32u + lane] += static_cast<float>(i0) * bs;
+            if (l_m > Base + 1u) fl[(Base + 1u) * 32u + lane] += static_cast<float>(i1) * bs;
+            if (l_m > Base + 2u) fl[(Base + 2u) * 32u + lane] += static_cast<float>(i2) * bs;
+            if (l_m > Base + 3u) fl[(Base + 3u) * 32u + lane] += static_cast<float>(i3) * bs;
+            i0 = 0; i1 = 0; i2 = 0; i3 = 0;
+        },
+        [&]() __attribute__((always_inline)) {
+            const uint32_t l_m = smem.sk.m_slot[vw].m_act;
+            L_PTR(float) fl = qwen4_v6_non_soa_tile_ptr<MaxM>(all_non_soa, vw);
+            if (l_m > Base + 0u) fl[(Base + 0u) * 32u + lane] += static_cast<float>(i0);
+            if (l_m > Base + 1u) fl[(Base + 1u) * 32u + lane] += static_cast<float>(i1);
+            if (l_m > Base + 2u) fl[(Base + 2u) * 32u + lane] += static_cast<float>(i2);
+            if (l_m > Base + 3u) fl[(Base + 3u) * 32u + lane] += static_cast<float>(i3);
+        });
+}
+
 template <uint32_t MaxM>
 __device__ __forceinline__ V6Reduced<MaxM> qwen4_v6_gemm_coop_m_fn(
     bool allow_lds,
@@ -1843,72 +1905,66 @@ __device__ __forceinline__ V6Reduced<MaxM> qwen4_v6_gemm_coop_m_fn(
         }
     }
 
-    int32_t i0 = 0, i1 = 0, i2 = 0, i3 = 0, i4 = 0, i5 = 0, i6 = 0, i7 = 0;
-    const uint32_t k_cols = static_cast<uint32_t>(n_kt) << 4;
-    const uint64_t l_xrp = smem.sk.m_slot[vw].xr_pack;
-    const uint32_t l_m = smem.sk.m_slot[vw].m_act;
-    const uint32_t half_off = (lane & 1u) * 8u;
-    G_CPTR(int8_t) x_i8_base = reinterpret_cast<G_CPTR(int8_t)>(smem.sk.m_slot[vw].x_i8_va) + half_off;
-    L_CPTR(int8_t) x_lds_base = reinterpret_cast<L_CPTR(int8_t)>(smem.sk.x_i8) + half_off;
+    if constexpr (MaxM <= 6u) {
+        int32_t i0 = 0, i1 = 0, i2 = 0, i3 = 0, i4 = 0, i5 = 0;
+        const uint32_t k_cols = static_cast<uint32_t>(n_kt) << 4;
+        const uint64_t l_xrp = smem.sk.m_slot[vw].xr_pack;
+        const uint32_t l_m = smem.sk.m_slot[vw].m_act;
+        const uint32_t half_off = (lane & 1u) * 8u;
+        G_CPTR(int8_t) x_i8_base = reinterpret_cast<G_CPTR(int8_t)>(smem.sk.m_slot[vw].x_i8_va) + half_off;
+        L_CPTR(int8_t) x_lds_base = reinterpret_cast<L_CPTR(int8_t)>(smem.sk.x_i8) + half_off;
 
-    qwen4_v6_run_coop_kt<(MaxM > 6u) ? 1 : kQwen4V6CoopBatch2>(
-        [&]() __attribute__((always_inline)) {
-            return reinterpret_cast<G_CPTR(Hix2Hi2V6Desc)>(smem.sk.m_slot[vw].desc_va);
-        },
-        desc, rt, sk_part, s_splits, n_kt, lane,
-        [&](int kt_cur, uint32_t q0, uint32_t q1) __attribute__((always_inline)) {
-            const uint32_t kt_b = static_cast<uint32_t>(kt_cur) * 16u;
-            auto do_tok = [&](uint32_t xr, int32_t& acc_i) __attribute__((always_inline)) {
-                const uint32_t byte_off = xr * k_cols + kt_b;
-                uint2 xv;
-                if (allow_lds) {
-                    xv = *reinterpret_cast<L_CPTR(uint2)>(x_lds_base + byte_off);
-                    asm volatile("" : "+v"(xv.x));
-                } else {
-                    xv = *reinterpret_cast<G_CPTR(uint2)>(x_i8_base + byte_off);
-                }
-                acc_i = hix2_v6_sdot4(q0, xv.x, acc_i);
-                acc_i = hix2_v6_sdot4(q1, xv.y, acc_i);
-            };
-            do_tok(unpack10<MaxM>(l_xrp, 0u), i0);
-            do_tok(unpack10<MaxM>(l_xrp, 1u), i1);
-            if (l_m >= 3u) do_tok(unpack10<MaxM>(l_xrp, 2u), i2);
-            if (l_m >= 4u) do_tok(unpack10<MaxM>(l_xrp, 3u), i3);
-            if (l_m >= 5u) do_tok(unpack10<MaxM>(l_xrp, 4u), i4);
-            if (l_m >= 6u) do_tok(unpack10<MaxM>(l_xrp, 5u), i5);
-            if constexpr (MaxM > 6u) {
-                if (l_m >= 7u) do_tok(unpack10<MaxM>(l_xrp, 6u), i6);
-                if (l_m >= 8u) do_tok(unpack10<MaxM>(l_xrp, 7u), i7);
-            }
-        },
-        [&](float bs) __attribute__((always_inline)) {
-            L_PTR(float) fl = qwen4_v6_non_soa_tile_ptr<MaxM>(all_non_soa, vw);
-            fl[0u * 32u + lane] += static_cast<float>(i0) * bs;
-            fl[1u * 32u + lane] += static_cast<float>(i1) * bs;
-            if (l_m >= 3u) fl[2u * 32u + lane] += static_cast<float>(i2) * bs;
-            if (l_m >= 4u) fl[3u * 32u + lane] += static_cast<float>(i3) * bs;
-            if (l_m >= 5u) fl[4u * 32u + lane] += static_cast<float>(i4) * bs;
-            if (l_m >= 6u) fl[5u * 32u + lane] += static_cast<float>(i5) * bs;
-            if constexpr (MaxM > 6u) {
-                if (l_m >= 7u) fl[6u * 32u + lane] += static_cast<float>(i6) * bs;
-                if (l_m >= 8u) fl[7u * 32u + lane] += static_cast<float>(i7) * bs;
-                i6 = 0; i7 = 0;
-            }
-            i0 = 0; i1 = 0; i2 = 0; i3 = 0; i4 = 0; i5 = 0;
-        },
-        [&]() __attribute__((always_inline)) {
-            L_PTR(float) fl = qwen4_v6_non_soa_tile_ptr<MaxM>(all_non_soa, vw);
-            fl[0u * 32u + lane] += static_cast<float>(i0);
-            fl[1u * 32u + lane] += static_cast<float>(i1);
-            if (l_m >= 3u) fl[2u * 32u + lane] += static_cast<float>(i2);
-            if (l_m >= 4u) fl[3u * 32u + lane] += static_cast<float>(i3);
-            if (l_m >= 5u) fl[4u * 32u + lane] += static_cast<float>(i4);
-            if (l_m >= 6u) fl[5u * 32u + lane] += static_cast<float>(i5);
-            if constexpr (MaxM > 6u) {
-                if (l_m >= 7u) fl[6u * 32u + lane] += static_cast<float>(i6);
-                if (l_m >= 8u) fl[7u * 32u + lane] += static_cast<float>(i7);
-            }
-        });
+        qwen4_v6_run_coop_kt<kQwen4V6CoopBatch2>(
+            [&]() __attribute__((always_inline)) {
+                return reinterpret_cast<G_CPTR(Hix2Hi2V6Desc)>(smem.sk.m_slot[vw].desc_va);
+            },
+            desc, rt, sk_part, s_splits, n_kt, lane,
+            [&](int kt_cur, uint32_t q0, uint32_t q1) __attribute__((always_inline)) {
+                const uint32_t kt_b = static_cast<uint32_t>(kt_cur) * 16u;
+                auto do_tok = [&](uint32_t xr, int32_t& acc_i) __attribute__((always_inline)) {
+                    const uint32_t byte_off = xr * k_cols + kt_b;
+                    uint2 xv;
+                    if (allow_lds) {
+                        xv = *reinterpret_cast<L_CPTR(uint2)>(x_lds_base + byte_off);
+                        asm volatile("" : "+v"(xv.x));
+                    } else {
+                        xv = *reinterpret_cast<G_CPTR(uint2)>(x_i8_base + byte_off);
+                    }
+                    acc_i = hix2_v6_sdot4(q0, xv.x, acc_i);
+                    acc_i = hix2_v6_sdot4(q1, xv.y, acc_i);
+                };
+                do_tok(unpack10<MaxM>(l_xrp, 0u), i0);
+                do_tok(unpack10<MaxM>(l_xrp, 1u), i1);
+                if (l_m >= 3u) do_tok(unpack10<MaxM>(l_xrp, 2u), i2);
+                if (l_m >= 4u) do_tok(unpack10<MaxM>(l_xrp, 3u), i3);
+                if (l_m >= 5u) do_tok(unpack10<MaxM>(l_xrp, 4u), i4);
+                if (l_m >= 6u) do_tok(unpack10<MaxM>(l_xrp, 5u), i5);
+            },
+            [&](float bs) __attribute__((always_inline)) {
+                L_PTR(float) fl = qwen4_v6_non_soa_tile_ptr<MaxM>(all_non_soa, vw);
+                fl[0u * 32u + lane] += static_cast<float>(i0) * bs;
+                fl[1u * 32u + lane] += static_cast<float>(i1) * bs;
+                if (l_m >= 3u) fl[2u * 32u + lane] += static_cast<float>(i2) * bs;
+                if (l_m >= 4u) fl[3u * 32u + lane] += static_cast<float>(i3) * bs;
+                if (l_m >= 5u) fl[4u * 32u + lane] += static_cast<float>(i4) * bs;
+                if (l_m >= 6u) fl[5u * 32u + lane] += static_cast<float>(i5) * bs;
+                i0 = 0; i1 = 0; i2 = 0; i3 = 0; i4 = 0; i5 = 0;
+            },
+            [&]() __attribute__((always_inline)) {
+                L_PTR(float) fl = qwen4_v6_non_soa_tile_ptr<MaxM>(all_non_soa, vw);
+                fl[0u * 32u + lane] += static_cast<float>(i0);
+                fl[1u * 32u + lane] += static_cast<float>(i1);
+                if (l_m >= 3u) fl[2u * 32u + lane] += static_cast<float>(i2);
+                if (l_m >= 4u) fl[3u * 32u + lane] += static_cast<float>(i3);
+                if (l_m >= 5u) fl[4u * 32u + lane] += static_cast<float>(i4);
+                if (l_m >= 6u) fl[5u * 32u + lane] += static_cast<float>(i5);
+            });
+    } else {
+        qwen4_v6_gemm_coop_half<MaxM, 0u>(allow_lds, all_non_soa, desc, rt, sk_part, s_splits, n_kt, vw, lane);
+        if (smem.sk.m_slot[vw].m_act > 4u) {
+            qwen4_v6_gemm_coop_half<MaxM, 4u>(allow_lds, all_non_soa, desc, rt, sk_part, s_splits, n_kt, vw, lane);
+        }
+    }
 
     L_CPTR(float) f_lds = qwen4_v6_non_soa_tile_ptr<MaxM>(all_non_soa, vw);
 
@@ -3596,12 +3652,15 @@ __device__ __forceinline__ void qwen4_hc_sublayer_in_unified(
                         uint4 wv1_nxt = make_uint4(0u, 0u, 0u, 0u);
                         const uint32_t c_nxt = c + 2u;
                         const bool same_i = (c_nxt < 4u);
-                        if (same_i || has_next_i) {
-                            const uint64_t nbase =
-                                static_cast<uint64_t>(same_i ? (2u * H_loc + i) : (i + g_waves)) * r_i8_v4;
-                            if (p0_ok) wv0_nxt = hix2_load_u4_slc(&up_u4[nbase + lane_off0]);
-                            if (p1_ok) wv1_nxt = hix2_load_u4_slc(&up_u4[nbase + lane_off1]);
-                        }
+                        auto load_nxt_w = [&]() __attribute__((always_inline)) {
+                            if (same_i || has_next_i) {
+                                const uint64_t nbase =
+                                    static_cast<uint64_t>(same_i ? (2u * H_loc + i) : (i + g_waves)) * r_i8_v4;
+                                if (p0_ok) wv0_nxt = hix2_load_u4_slc(&up_u4[nbase + lane_off0]);
+                                if (p1_ok) wv1_nxt = hix2_load_u4_slc(&up_u4[nbase + lane_off1]);
+                            }
+                        };
+                        if constexpr (MaxM <= 6u) load_nxt_w();
                         int32_t d0 = 0, d1 = 0, d2 = 0, d3 = 0, d4 = 0, d5 = 0, d6 = 0, d7 = 0;
                         auto dot_p = [&](const uint4 wv, uint32_t p) __attribute__((always_inline)) {
                             uint32_t xoff = p;
@@ -3673,6 +3732,7 @@ __device__ __forceinline__ void qwen4_hc_sublayer_in_unified(
                         };
                         if (p0_ok) dot_p(wv0_cur, p0);
                         if (p1_ok) dot_p(wv1_cur, p1);
+                        if constexpr (MaxM > 6u) load_nxt_w();
                         // 16-lane reduce-scatter (xor 8,4,2,1): token t lands in ll with
                         // MaxM<=6: b21=0: t=b2*2+b3; b1=1,b2=0: t=4+b3; MaxM>6: t=(b1<<2)|(b2<<1)|b3.
                         const bool hi8 = (ll & 8u) != 0u;
@@ -3801,7 +3861,7 @@ __device__ __forceinline__ void qwen4_hc_sublayer_in_unified(
             G_CPTR(uint4) up_u4 = reinterpret_cast<G_CPTR(uint4)>(up_va);
             G_PTR(uint16_t) out_base = reinterpret_cast<G_PTR(uint16_t)>(up_out_va);
             bool up_handled = false;
-            if constexpr (IsVerify) {
+            if constexpr (IsVerify && MaxM <= 6u) {
                 if (r_v4 == 4u && eff_m <= MaxM) {
                     up_handled = true;
                     const uint32_t i_step = mega_ctas * 64u;

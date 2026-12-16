@@ -177,7 +177,7 @@ pub const Qwen4Engine = struct {
     }
 
     pub fn supportsVerifyMegakernelForSlot(self: *const Qwen4Engine, sl: *const types.Qwen4SeqSlot, m_tokens: usize) bool {
-        const max_m: usize = if (self.dflash2 != null) abi.HIX2_QWEN4_VERIFY_MAX_M else 6;
+        const max_m: usize = if (self.dflash2 != null or (self.mtp != null and self.w.mc.quant_format.isHi2V6())) abi.HIX2_QWEN4_VERIFY_MAX_M else 6;
         const uniq_aux_layers = blk_df: {
             if (self.dflash2 == null) break :blk_df true;
             const n_aux: usize = self.dflash2_num_aux;
@@ -1290,10 +1290,11 @@ pub const Qwen4Engine = struct {
             );
             if (r == 0) self.mega_worker = mw else self.peer_mega_workers[r - 1] = mw;
 
-            const use_m8 = (self.dflash2 != null);
-            const req_verify_m: usize = if (use_m8) abi.HIX2_QWEN4_VERIFY_MAX_M else 6;
+            const primary_m8 = (self.dflash2 != null);
+            const dual_m8 = (!primary_m8) and (self.mtp != null) and is_v6 and (self.cfg.max_chunk >= abi.HIX2_QWEN4_VERIFY_MAX_M);
+            const req_verify_m: usize = if (primary_m8) abi.HIX2_QWEN4_VERIFY_MAX_M else 6;
             const has_verify_spec = (self.mtp != null) or (self.dflash2 != null);
-            if (has_verify_spec and self.cfg.max_chunk >= req_verify_m and (!use_m8 or is_v6)) {
+            if (has_verify_spec and self.cfg.max_chunk >= req_verify_m and (!primary_m8 or is_v6)) {
                 var bank_sls: [abi.HIX2_QWEN4_VERIFY_BANKS][]megakernel.SlotLayerStateInput = undefined;
                 bank_sls[0] = sls_in;
                 var bank_alloced: usize = 1;
@@ -1334,11 +1335,23 @@ pub const Qwen4Engine = struct {
                 };
                 const split_env_disabled = (std.c.getenv("HIX2_QWEN4_VERIFY_NO_SPLIT_MOE") != null) or
                     (std.c.getenv("HIX2_QWEN4_NO_GRAPHS") != null);
-                const verify_k = if (use_m8)
-                    (if (is_tp)
-                        (if (verify_prof and (!split_moe_eligible or split_env_disabled)) rk.k.verify_megakernel_v6_tp_prof_m8 else rk.k.verify_megakernel_v6_tp_m8)
-                    else
-                        rk.k.verify_megakernel_v6_m8)
+                const zero_k = std.mem.zeroes(hal.KernelDesc);
+                const verify_m8_k = if (is_tp)
+                    (if (verify_prof and (!split_moe_eligible or split_env_disabled)) rk.k.verify_megakernel_v6_tp_prof_m8 else rk.k.verify_megakernel_v6_tp_m8)
+                else
+                    rk.k.verify_megakernel_v6_m8;
+                const attn_slice_m8_k = if (self.tp_world > 1) rk.k.verify_attn_slice_v6_tp_m8 else rk.k.verify_attn_slice_v6_m8;
+                const gdn_slice_m8_k = if (self.tp_world > 1) rk.k.verify_gdn_slice_v6_tp_m8 else rk.k.verify_gdn_slice_v6_m8;
+                const gdn_slice_prof_m8_k = if (self.tp_world > 1) rk.k.verify_gdn_slice_v6_tp_prof_m8 else rk.k.verify_gdn_slice_v6_prof_m8;
+                const qsa_slice_m8_k = if (self.tp_world > 1) rk.k.verify_qsa_slice_v6_tp_m8 else rk.k.verify_qsa_slice_v6_m8;
+                const qsa_slice_prof_m8_k = if (self.tp_world > 1) rk.k.verify_qsa_slice_v6_tp_prof_m8 else rk.k.verify_qsa_slice_v6_prof_m8;
+                const lm_slice_m8_k = if (self.tp_world > 1) rk.k.verify_lm_slice_v6_tp_m8 else rk.k.verify_lm_slice_v6_m8;
+                const lm_slice_prof_m8_k = if (self.tp_world > 1) rk.k.verify_lm_slice_v6_tp_prof_m8 else rk.k.verify_lm_slice_v6_prof_m8;
+                const moe_layer_m8_k = if (self.tp_world > 1) rk.k.verify_moe_layer_v6_tp_m8 else rk.k.verify_moe_layer_v6_m8;
+                const moe_layer_prof_m8_k = if (self.tp_world > 1) rk.k.verify_moe_layer_v6_tp_prof_m8 else rk.k.verify_moe_layer_v6_prof_m8;
+
+                const verify_k = if (primary_m8)
+                    verify_m8_k
                 else if (is_tp)
                     (if (is_v6)
                         (if (verify_prof and (!split_moe_eligible or split_env_disabled)) rk.k.verify_megakernel_v6_tp_prof else rk.k.verify_megakernel_v6_tp)
@@ -1348,60 +1361,60 @@ pub const Qwen4Engine = struct {
                     rk.k.verify_megakernel_v6
                 else
                     rk.k.verify_megakernel;
-                const attn_slice_k = if (use_m8)
-                    (if (self.tp_world > 1) rk.k.verify_attn_slice_v6_tp_m8 else rk.k.verify_attn_slice_v6_m8)
+                const attn_slice_k = if (primary_m8)
+                    attn_slice_m8_k
                 else if (is_v6)
                     (if (self.tp_world > 1) rk.k.verify_attn_slice_v6_tp else rk.k.verify_attn_slice_v6)
                 else
-                    std.mem.zeroes(hal.KernelDesc);
-                const gdn_slice_k = if (use_m8)
-                    (if (self.tp_world > 1) rk.k.verify_gdn_slice_v6_tp_m8 else rk.k.verify_gdn_slice_v6_m8)
+                    zero_k;
+                const gdn_slice_k = if (primary_m8)
+                    gdn_slice_m8_k
                 else if (is_v6)
                     (if (self.tp_world > 1) rk.k.verify_gdn_slice_v6_tp else rk.k.verify_gdn_slice_v6)
                 else
-                    std.mem.zeroes(hal.KernelDesc);
-                const gdn_slice_prof_k = if (use_m8)
-                    (if (self.tp_world > 1) rk.k.verify_gdn_slice_v6_tp_prof_m8 else rk.k.verify_gdn_slice_v6_prof_m8)
+                    zero_k;
+                const gdn_slice_prof_k = if (primary_m8)
+                    gdn_slice_prof_m8_k
                 else if (is_v6)
                     (if (self.tp_world > 1) rk.k.verify_gdn_slice_v6_tp_prof else rk.k.verify_gdn_slice_v6_prof)
                 else
-                    std.mem.zeroes(hal.KernelDesc);
-                const qsa_slice_k = if (use_m8)
-                    (if (self.tp_world > 1) rk.k.verify_qsa_slice_v6_tp_m8 else rk.k.verify_qsa_slice_v6_m8)
+                    zero_k;
+                const qsa_slice_k = if (primary_m8)
+                    qsa_slice_m8_k
                 else if (is_v6)
                     (if (self.tp_world > 1) rk.k.verify_qsa_slice_v6_tp else rk.k.verify_qsa_slice_v6)
                 else
-                    std.mem.zeroes(hal.KernelDesc);
-                const qsa_slice_prof_k = if (use_m8)
-                    (if (self.tp_world > 1) rk.k.verify_qsa_slice_v6_tp_prof_m8 else rk.k.verify_qsa_slice_v6_prof_m8)
+                    zero_k;
+                const qsa_slice_prof_k = if (primary_m8)
+                    qsa_slice_prof_m8_k
                 else if (is_v6)
                     (if (self.tp_world > 1) rk.k.verify_qsa_slice_v6_tp_prof else rk.k.verify_qsa_slice_v6_prof)
                 else
-                    std.mem.zeroes(hal.KernelDesc);
-                const lm_slice_k = if (use_m8)
-                    (if (self.tp_world > 1) rk.k.verify_lm_slice_v6_tp_m8 else rk.k.verify_lm_slice_v6_m8)
+                    zero_k;
+                const lm_slice_k = if (primary_m8)
+                    lm_slice_m8_k
                 else if (is_v6)
                     (if (self.tp_world > 1) rk.k.verify_lm_slice_v6_tp else rk.k.verify_lm_slice_v6)
                 else
-                    std.mem.zeroes(hal.KernelDesc);
-                const lm_slice_prof_k = if (use_m8)
-                    (if (self.tp_world > 1) rk.k.verify_lm_slice_v6_tp_prof_m8 else rk.k.verify_lm_slice_v6_prof_m8)
+                    zero_k;
+                const lm_slice_prof_k = if (primary_m8)
+                    lm_slice_prof_m8_k
                 else if (is_v6)
                     (if (self.tp_world > 1) rk.k.verify_lm_slice_v6_tp_prof else rk.k.verify_lm_slice_v6_prof)
                 else
-                    std.mem.zeroes(hal.KernelDesc);
-                const moe_layer_k = if (use_m8)
-                    (if (self.tp_world > 1) rk.k.verify_moe_layer_v6_tp_m8 else rk.k.verify_moe_layer_v6_m8)
+                    zero_k;
+                const moe_layer_k = if (primary_m8)
+                    moe_layer_m8_k
                 else if (is_v6)
                     (if (self.tp_world > 1) rk.k.verify_moe_layer_v6_tp else rk.k.verify_moe_layer_v6)
                 else
-                    std.mem.zeroes(hal.KernelDesc);
-                const moe_layer_prof_k = if (use_m8)
-                    (if (self.tp_world > 1) rk.k.verify_moe_layer_v6_tp_prof_m8 else rk.k.verify_moe_layer_v6_prof_m8)
+                    zero_k;
+                const moe_layer_prof_k = if (primary_m8)
+                    moe_layer_prof_m8_k
                 else if (is_v6)
                     (if (self.tp_world > 1) rk.k.verify_moe_layer_v6_tp_prof else rk.k.verify_moe_layer_v6_prof)
                 else
-                    std.mem.zeroes(hal.KernelDesc);
+                    zero_k;
                 const vmw = try megakernel.Qwen4VerifyMegaWorker.init(
                     self.allocator,
                     self.device,
@@ -1465,13 +1478,24 @@ pub const Qwen4Engine = struct {
                         .lm_slice_prof_k = lm_slice_prof_k,
                         .moe_layer_k = moe_layer_k,
                         .moe_layer_prof_k = moe_layer_prof_k,
+                        .verify_m8_k = if (dual_m8) verify_m8_k else zero_k,
+                        .attn_slice_m8_k = if (dual_m8) attn_slice_m8_k else zero_k,
+                        .gdn_slice_m8_k = if (dual_m8) gdn_slice_m8_k else zero_k,
+                        .gdn_slice_prof_m8_k = if (dual_m8) gdn_slice_prof_m8_k else zero_k,
+                        .qsa_slice_m8_k = if (dual_m8) qsa_slice_m8_k else zero_k,
+                        .qsa_slice_prof_m8_k = if (dual_m8) qsa_slice_prof_m8_k else zero_k,
+                        .lm_slice_m8_k = if (dual_m8) lm_slice_m8_k else zero_k,
+                        .lm_slice_prof_m8_k = if (dual_m8) lm_slice_prof_m8_k else zero_k,
+                        .moe_layer_m8_k = if (dual_m8) moe_layer_m8_k else zero_k,
+                        .moe_layer_prof_m8_k = if (dual_m8) moe_layer_prof_m8_k else zero_k,
                         .split_moe_eligible = split_moe_eligible,
                     },
                 );
                 if (r == 0) self.verify_mega_worker = vmw else self.peer_verify_mega_workers[r - 1] = vmw;
                 if (r == 0) {
-                    std.log.info("qwen4 verify_mega: m8={} split_verify={} specialized={} eligible={} layers={d} gdn_ctas={d} qsa_ctas={d} lm_ctas={d} moe_ctas={d}", .{
-                        use_m8,
+                    std.log.info("qwen4 verify_mega: m8={} dual_m8={} split_verify={} specialized={} eligible={} layers={d} gdn_ctas={d} qsa_ctas={d} lm_ctas={d} moe_ctas={d} m8_qsa_ctas={d}", .{
+                        primary_m8,
+                        dual_m8,
                         vmw.split_graph != null,
                         vmw.specialized,
                         split_moe_eligible,
@@ -1480,6 +1504,7 @@ pub const Qwen4Engine = struct {
                         if (vmw.specialized) vmw.qsa_ctas else vmw.mega_ctas,
                         if (vmw.specialized) vmw.lm_ctas else vmw.mega_ctas,
                         vmw.moe_ctas,
+                        if (dual_m8) (if (vmw.specialized) vmw.qsa_ctas_m8 else vmw.mega_ctas_m8) else 0,
                     });
                 }
             }
@@ -2309,8 +2334,8 @@ pub const Qwen4Engine = struct {
                 .eos_token_id = sl.eos_token_id,
                 .swapped = sw,
             });
-        if (self.prof) |p| p.onPreempt(sl.req_id);
-        sl.in_use = false;
+            if (self.prof) |p| p.onPreempt(sl.req_id);
+            sl.in_use = false;
             sl.req_id = 0;
             sl.prompt_len = 0;
             sl.processed_pos = 0;

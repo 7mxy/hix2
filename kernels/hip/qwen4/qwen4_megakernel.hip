@@ -2030,7 +2030,7 @@ __device__ __forceinline__ void qwen4_v6_gemm_rt_half(
         const int cur_rt = static_cast<int>(hix2_readfirst_u32(smem.sk.m_slot[wave].rt));
         int slice_arg = static_cast<int>(wave & 3u);
         asm volatile("" : "+s"(slice_arg));
-        hix2_v6_visit_slice_soa<4, false, true>(
+        hix2_v6_visit_slice_soa<4, false, true, true>(
             cur_desc, cur_rt, kt, n_kt, slice_arg,
             [&](int r_sub, uint32_t q0, uint32_t q1, uint32_t q2, uint32_t q3) {
                 smem.sk.s_red.v6.tile[wave][r_sub][lane] = make_uint4(q0, q1, q2, q3);

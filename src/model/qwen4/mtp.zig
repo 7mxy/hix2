@@ -23,7 +23,7 @@ const q_pipe = types.q_pipe;
 const q_par = types.q_par;
 const q_sys = types.q_sys;
 
-pub const MAX_MTP_DRAFT: usize = 5;
+pub const MAX_MTP_DRAFT: usize = 7;
 pub const MAX_VERIFY_ROWS: usize = MAX_MTP_DRAFT + 1;
 pub const NUM_VERIFY_BANKS: usize = MAX_VERIFY_ROWS;
 pub const NUM_BANK_POOLS: usize = NUM_VERIFY_BANKS - 1;
@@ -109,7 +109,7 @@ pub const MtpSlotState = struct {
         .min_ema = 0.30,
         .cooldown_interval = 24,
         .probe_k = 2,
-        .k7_ema = 2.0,
+        .k7_ema = 0.88,
         .k5_ema = 0.76,
         .k4_ema = 0.62,
         .k3_ema = 0.44,
@@ -146,7 +146,7 @@ pub const MtpSlotState = struct {
         self.sched.observe(accepted, drafted);
     }
 
-    /// Selects adaptive MTP draft length (targeting 3-5 at solo / zero-replay and
+    /// Selects adaptive MTP draft length (targeting 3-7 at solo / zero-replay and
     /// concurrency-scaled depth at c=2..8) based on acceptance history and batch regime.
     pub fn selectAdaptiveK(
         self: *MtpSlotState,
@@ -165,7 +165,11 @@ pub const MtpSlotState = struct {
         const a = self.token_alpha_ema;
         var k: u32 = 0;
         if (batch_size == 1) {
-            if (a >= 0.76) {
+            if (a >= 0.88) {
+                k = 7;
+            } else if (a >= 0.82) {
+                k = 6;
+            } else if (a >= 0.76) {
                 k = 5;
             } else if (a >= 0.62) {
                 k = 4;
@@ -473,7 +477,7 @@ pub const MtpRankRuntime = struct {
         const aux_descs_buf = try device.allocMem(dev_idx, aux_descs_cap * @sizeOf(abi.Hix2BatchCopyDesc), .host_pinned);
         errdefer device.freeMem(aux_descs_buf);
 
-        const host_row_bytes = std.mem.alignForward(usize, @max(@as(usize, 16), max_verify_rows_cap) * 4, 64);
+        const host_row_bytes = std.mem.alignForward(usize, @max(@as(usize, 16), @max(max_verify_rows_cap, MAX_VERIFY_ROWS + MAX_MTP_DRAFT)) * 4, 64);
         const verify_preds_host = try device.allocMem(dev_idx, host_row_bytes, .host_pinned);
         errdefer device.freeMem(verify_preds_host);
 
@@ -884,10 +888,14 @@ pub const MtpRuntime = struct {
         const batch_work = try allocator.alloc(BatchSlotWork, n_slots);
         errdefer allocator.free(batch_work);
 
-        var max_draft_eff: u32 = MAX_MTP_DRAFT;
+        const max_supported_draft: u32 = if (engine.w.mc.quant_format.isHi2V6() and engine.cfg.max_chunk >= abi.HIX2_QWEN4_VERIFY_MAX_M)
+            MAX_MTP_DRAFT
+        else
+            5;
+        var max_draft_eff: u32 = max_supported_draft;
         if (std.c.getenv("HIX2_MTP_MAX_DRAFT")) |raw_md| {
-            const parsed = std.fmt.parseInt(u32, std.mem.sliceTo(raw_md, 0), 10) catch MAX_MTP_DRAFT;
-            max_draft_eff = @min(@as(u32, MAX_MTP_DRAFT), @max(@as(u32, 1), parsed));
+            const parsed = std.fmt.parseInt(u32, std.mem.sliceTo(raw_md, 0), 10) catch max_supported_draft;
+            max_draft_eff = @min(max_supported_draft, @max(@as(u32, 1), parsed));
         }
         var batch_spec_enabled = true;
         if (std.c.getenv("HIX2_MTP_BATCH_SPEC")) |raw_bs| {
@@ -1072,7 +1080,7 @@ pub const MtpRuntime = struct {
             const rr = &self.ranks[r];
             const v_start: usize = rk.w.sh.vocab_start;
             const v_loc: usize = rk.w.sh.vocab_local;
-            const tmp = row_buf[0 .. v_loc];
+            const tmp = row_buf[0..v_loc];
             for (0..m_rows) |row| {
                 const sl = arena_mod.VramSlice{
                     .va = rr.verify_logits.va + row * v_loc * 4,
@@ -1916,10 +1924,10 @@ pub const MtpRuntime = struct {
                     const rr = &self.ranks[r];
                     if (rr.qsa_kvstream) |*mqs| {
                         if (tail_sample_only) {
-                            const tail_offs = [_]u32{ m_tot - 1 };
-                            const tail_slots = [_]usize{ it0.sl_idx };
-                            const tail_pos = [_]u32{ it0.pos_start + m_tot - 1 };
-                            const tail_lens = [_]u32{ 1 };
+                            const tail_offs = [_]u32{m_tot - 1};
+                            const tail_slots = [_]usize{it0.sl_idx};
+                            const tail_pos = [_]u32{it0.pos_start + m_tot - 1};
+                            const tail_lens = [_]u32{1};
                             forward.writeQsaLayerResolveItems(
                                 mqs,
                                 &rr.kv_pager,
@@ -2019,7 +2027,7 @@ pub const MtpRuntime = struct {
                     const mqs = &(rr.qsa_kvstream.?);
                     try engine.device.submitBarrierEx(
                         rk.q,
-                        &.{ mqs.stage_done_sigs[0] },
+                        &.{mqs.stage_done_sigs[0]},
                         null,
                         .{ .barrier = true, .acquire = .system, .release = .agent },
                     );
@@ -2061,10 +2069,10 @@ pub const MtpRuntime = struct {
                 if (m_is_stream and !m_is_stage) {
                     const mqs = &(rr.qsa_kvstream.?);
                     if (tail_sample_only) {
-                        const tail_offs = [_]u32{ m_tot - 1 };
-                        const tail_slots = [_]usize{ items[0].sl_idx };
-                        const tail_pos = [_]u32{ items[0].pos_start + m_tot - 1 };
-                        const tail_lens = [_]u32{ 1 };
+                        const tail_offs = [_]u32{m_tot - 1};
+                        const tail_slots = [_]usize{items[0].sl_idx};
+                        const tail_pos = [_]u32{items[0].pos_start + m_tot - 1};
+                        const tail_lens = [_]u32{1};
                         forward.writeQsaLayerResolveItems(
                             mqs,
                             &rr.kv_pager,
@@ -2139,7 +2147,7 @@ pub const MtpRuntime = struct {
                     } else {
                         const can_split = (attn_len <= engine.max_split_toks) and
                             ((attn_len <= MAX_VERIFY_ROWS and span >= 128) or
-                            (attn_len > MAX_VERIFY_ROWS and prefill_heuristics.computeAttnSplits(cu_count, attn_len, 1, h_kv, span, 16, 4, @intCast(types.qsa_max_splits)) > 1));
+                                (attn_len > MAX_VERIFY_ROWS and prefill_heuristics.computeAttnSplits(cu_count, attn_len, 1, h_kv, span, 16, 4, @intCast(types.qsa_max_splits)) > 1));
                         _ = try forward.submitQsaAttnExResPatched(
                             engine,
                             rk,
@@ -2226,112 +2234,112 @@ pub const MtpRuntime = struct {
                     }
                 }
 
-            if (n_sample == 0) {
-                if (active_capture) {
-                    const it0 = items[0];
-                    for (0..w) |r| {
-                        const rk = engine.rankAt(r);
-                        try engine.device.endGraphCapture(rk.q);
-                        tp_capturing[r] = false;
-                        tp_entries[r].graph.applyPatchesExWithLen(&.{it0.pos_start}, &.{m_tot}, &.{0.0}, 0, 0);
-                        try engine.device.replayGraph(rk.q, &tp_entries[r].graph, rk.sig);
-                    }
-                    active_capture = false;
-                }
-            } else if (all_q4_lm) {
-                if (w == 1) {
-                    const rk = engine.rankAt(0);
-                    const rr = &self.ranks[0];
-                    const out_tok_va = if (rr.out_tok_host.host_ptr != null) rr.out_tok_host.va else engine.stepOutTokVa(0, rk);
-                    try submitMtpQ4LmArgmax(engine, rk, rr, out_tok_va, 0);
+                if (n_sample == 0) {
                     if (active_capture) {
-                        try engine.device.endGraphCapture(rk.q);
-                        tp_capturing[0] = false;
-                        active_capture = false;
-                        tp_entries[0].graph.applyPatchesExWithLen(&.{items[0].pos_start}, &.{m_tot}, &.{0.0}, 0, 0);
-                        try engine.device.replayGraph(rk.q, &tp_entries[0].graph, rk.sig);
-                    } else {
-                        try engine.device.submitBarrier(rk.q, &.{}, rk.sig);
-                    }
-                } else {
-                    var val_vas: [abi.HIX2_TP_MAX_WORLD]u64 = @splat(0);
-                    var idx_vas: [abi.HIX2_TP_MAX_WORLD]u64 = @splat(0);
-                    var out_tok_vas: [abi.HIX2_TP_MAX_WORLD]u64 = @splat(0);
-                    var vocab_offs: [abi.HIX2_TP_MAX_WORLD]u32 = @splat(0);
-                    var tp_sigs_val: [abi.HIX2_TP_MAX_WORLD]hal.Signal = undefined;
-                    for (0..w) |r| {
-                        const rk = engine.rankAt(r);
-                        const rr = &self.ranks[r];
-                        val_vas[r] = rk.scratch.argmax_tp_val.va;
-                        idx_vas[r] = rk.scratch.argmax_tp_idx.va;
-                        out_tok_vas[r] = if (r == 0 and rr.out_tok_host.host_ptr != null) rr.out_tok_host.va else engine.stepOutTokVa(r, rk);
-                        vocab_offs[r] = rk.w.sh.vocab_start;
-                        tp_sigs_val[r] = rk.sig.*;
-                        try submitMtpQ4LmArgmax(engine, rk, rr, rk.scratch.argmax_tp_idx.va, rk.scratch.argmax_tp_val.va);
-                    }
-                    if (active_capture) {
-                        try engine.tp_group.?.argmaxF32Async(val_vas[0..w], idx_vas[0..w], out_tok_vas[0..w], vocab_offs[0..w], 1, engine.tp_queues[0..w], null);
+                        const it0 = items[0];
                         for (0..w) |r| {
                             const rk = engine.rankAt(r);
                             try engine.device.endGraphCapture(rk.q);
                             tp_capturing[r] = false;
-                            tp_entries[r].graph.applyPatchesExWithLen(&.{items[0].pos_start}, &.{m_tot}, &.{0.0}, 0, 0);
+                            tp_entries[r].graph.applyPatchesExWithLen(&.{it0.pos_start}, &.{m_tot}, &.{0.0}, 0, 0);
                             try engine.device.replayGraph(rk.q, &tp_entries[r].graph, rk.sig);
                         }
                         active_capture = false;
+                    }
+                } else if (all_q4_lm) {
+                    if (w == 1) {
+                        const rk = engine.rankAt(0);
+                        const rr = &self.ranks[0];
+                        const out_tok_va = if (rr.out_tok_host.host_ptr != null) rr.out_tok_host.va else engine.stepOutTokVa(0, rk);
+                        try submitMtpQ4LmArgmax(engine, rk, rr, out_tok_va, 0);
+                        if (active_capture) {
+                            try engine.device.endGraphCapture(rk.q);
+                            tp_capturing[0] = false;
+                            active_capture = false;
+                            tp_entries[0].graph.applyPatchesExWithLen(&.{items[0].pos_start}, &.{m_tot}, &.{0.0}, 0, 0);
+                            try engine.device.replayGraph(rk.q, &tp_entries[0].graph, rk.sig);
+                        } else {
+                            try engine.device.submitBarrier(rk.q, &.{}, rk.sig);
+                        }
                     } else {
-                        try engine.tp_group.?.argmaxF32Async(val_vas[0..w], idx_vas[0..w], out_tok_vas[0..w], vocab_offs[0..w], 1, engine.tp_queues[0..w], tp_sigs_val[0..w]);
-                    }
-                }
-            } else if (!any_stoch) {
-                const use_pinned_out = (self.ranks[0].out_tok_host.host_ptr != null and n_sample <= self.max_verify_rows_cap);
-                if (w == 1) {
-                    const rk = engine.rankAt(0);
-                    const rr = &self.ranks[0];
-                    const out_tok_base_va = if (use_pinned_out) rr.out_tok_host.va else engine.stepOutTokVa(0, rk);
-                    try submitMtpSoftcapArgmax(engine, rk, rk.scratch.logits.va, rk.scratch.argmax_part_val.va, rk.scratch.argmax_part_idx.va, out_tok_base_va, null, vocab_size, mc.final_logit_softcapping, n_sample, q_pipe, q_par);
-                    if (active_capture) {
-                        try engine.device.endGraphCapture(rk.q);
-                        tp_capturing[0] = false;
-                        active_capture = false;
-                        tp_entries[0].graph.applyPatchesExWithLen(&.{items[0].pos_start}, &.{m_tot}, &.{0.0}, 0, 0);
-                        try engine.device.replayGraph(rk.q, &tp_entries[0].graph, rk.sig);
-                    } else {
-                        try engine.device.submitBarrier(rk.q, &.{}, rk.sig);
-                    }
-                } else {
-                    var val_vas: [abi.HIX2_TP_MAX_WORLD]u64 = @splat(0);
-                    var idx_vas: [abi.HIX2_TP_MAX_WORLD]u64 = @splat(0);
-                    var out_tok_vas: [abi.HIX2_TP_MAX_WORLD]u64 = @splat(0);
-                    var vocab_offs: [abi.HIX2_TP_MAX_WORLD]u32 = @splat(0);
-                    var tp_sigs_val: [abi.HIX2_TP_MAX_WORLD]hal.Signal = undefined;
-                    for (0..w) |r| {
-                        const rk = engine.rankAt(r);
-                        const rr = &self.ranks[r];
-                        const v_loc: u32 = rk.w.sh.vocab_local;
-                        val_vas[r] = rk.scratch.argmax_tp_val.va;
-                        idx_vas[r] = rk.scratch.argmax_tp_idx.va;
-                        out_tok_vas[r] = if (r == 0 and use_pinned_out) rr.out_tok_host.va else engine.stepOutTokVa(r, rk);
-                        vocab_offs[r] = rk.w.sh.vocab_start;
-                        tp_sigs_val[r] = rk.sig.*;
-                        try submitMtpSoftcapArgmax(engine, rk, rk.scratch.logits.va, rk.scratch.argmax_part_val.va, rk.scratch.argmax_part_idx.va, rk.scratch.argmax_tp_idx.va, rk.scratch.argmax_tp_val.va, v_loc, mc.final_logit_softcapping, n_sample, q_pipe, q_par);
-                    }
-                    if (active_capture) {
-                        try engine.tp_group.?.argmaxF32Async(val_vas[0..w], idx_vas[0..w], out_tok_vas[0..w], vocab_offs[0..w], @intCast(n_sample), engine.tp_queues[0..w], null);
+                        var val_vas: [abi.HIX2_TP_MAX_WORLD]u64 = @splat(0);
+                        var idx_vas: [abi.HIX2_TP_MAX_WORLD]u64 = @splat(0);
+                        var out_tok_vas: [abi.HIX2_TP_MAX_WORLD]u64 = @splat(0);
+                        var vocab_offs: [abi.HIX2_TP_MAX_WORLD]u32 = @splat(0);
+                        var tp_sigs_val: [abi.HIX2_TP_MAX_WORLD]hal.Signal = undefined;
                         for (0..w) |r| {
                             const rk = engine.rankAt(r);
-                            try engine.device.endGraphCapture(rk.q);
-                            tp_capturing[r] = false;
-                            tp_entries[r].graph.applyPatchesExWithLen(&.{items[0].pos_start}, &.{m_tot}, &.{0.0}, 0, 0);
-                            try engine.device.replayGraph(rk.q, &tp_entries[r].graph, rk.sig);
+                            const rr = &self.ranks[r];
+                            val_vas[r] = rk.scratch.argmax_tp_val.va;
+                            idx_vas[r] = rk.scratch.argmax_tp_idx.va;
+                            out_tok_vas[r] = if (r == 0 and rr.out_tok_host.host_ptr != null) rr.out_tok_host.va else engine.stepOutTokVa(r, rk);
+                            vocab_offs[r] = rk.w.sh.vocab_start;
+                            tp_sigs_val[r] = rk.sig.*;
+                            try submitMtpQ4LmArgmax(engine, rk, rr, rk.scratch.argmax_tp_idx.va, rk.scratch.argmax_tp_val.va);
                         }
-                        active_capture = false;
+                        if (active_capture) {
+                            try engine.tp_group.?.argmaxF32Async(val_vas[0..w], idx_vas[0..w], out_tok_vas[0..w], vocab_offs[0..w], 1, engine.tp_queues[0..w], null);
+                            for (0..w) |r| {
+                                const rk = engine.rankAt(r);
+                                try engine.device.endGraphCapture(rk.q);
+                                tp_capturing[r] = false;
+                                tp_entries[r].graph.applyPatchesExWithLen(&.{items[0].pos_start}, &.{m_tot}, &.{0.0}, 0, 0);
+                                try engine.device.replayGraph(rk.q, &tp_entries[r].graph, rk.sig);
+                            }
+                            active_capture = false;
+                        } else {
+                            try engine.tp_group.?.argmaxF32Async(val_vas[0..w], idx_vas[0..w], out_tok_vas[0..w], vocab_offs[0..w], 1, engine.tp_queues[0..w], tp_sigs_val[0..w]);
+                        }
+                    }
+                } else if (!any_stoch) {
+                    const use_pinned_out = (self.ranks[0].out_tok_host.host_ptr != null and n_sample <= self.max_verify_rows_cap);
+                    if (w == 1) {
+                        const rk = engine.rankAt(0);
+                        const rr = &self.ranks[0];
+                        const out_tok_base_va = if (use_pinned_out) rr.out_tok_host.va else engine.stepOutTokVa(0, rk);
+                        try submitMtpSoftcapArgmax(engine, rk, rk.scratch.logits.va, rk.scratch.argmax_part_val.va, rk.scratch.argmax_part_idx.va, out_tok_base_va, null, vocab_size, mc.final_logit_softcapping, n_sample, q_pipe, q_par);
+                        if (active_capture) {
+                            try engine.device.endGraphCapture(rk.q);
+                            tp_capturing[0] = false;
+                            active_capture = false;
+                            tp_entries[0].graph.applyPatchesExWithLen(&.{items[0].pos_start}, &.{m_tot}, &.{0.0}, 0, 0);
+                            try engine.device.replayGraph(rk.q, &tp_entries[0].graph, rk.sig);
+                        } else {
+                            try engine.device.submitBarrier(rk.q, &.{}, rk.sig);
+                        }
                     } else {
-                        try engine.tp_group.?.argmaxF32Async(val_vas[0..w], idx_vas[0..w], out_tok_vas[0..w], vocab_offs[0..w], @intCast(n_sample), engine.tp_queues[0..w], tp_sigs_val[0..w]);
+                        var val_vas: [abi.HIX2_TP_MAX_WORLD]u64 = @splat(0);
+                        var idx_vas: [abi.HIX2_TP_MAX_WORLD]u64 = @splat(0);
+                        var out_tok_vas: [abi.HIX2_TP_MAX_WORLD]u64 = @splat(0);
+                        var vocab_offs: [abi.HIX2_TP_MAX_WORLD]u32 = @splat(0);
+                        var tp_sigs_val: [abi.HIX2_TP_MAX_WORLD]hal.Signal = undefined;
+                        for (0..w) |r| {
+                            const rk = engine.rankAt(r);
+                            const rr = &self.ranks[r];
+                            const v_loc: u32 = rk.w.sh.vocab_local;
+                            val_vas[r] = rk.scratch.argmax_tp_val.va;
+                            idx_vas[r] = rk.scratch.argmax_tp_idx.va;
+                            out_tok_vas[r] = if (r == 0 and use_pinned_out) rr.out_tok_host.va else engine.stepOutTokVa(r, rk);
+                            vocab_offs[r] = rk.w.sh.vocab_start;
+                            tp_sigs_val[r] = rk.sig.*;
+                            try submitMtpSoftcapArgmax(engine, rk, rk.scratch.logits.va, rk.scratch.argmax_part_val.va, rk.scratch.argmax_part_idx.va, rk.scratch.argmax_tp_idx.va, rk.scratch.argmax_tp_val.va, v_loc, mc.final_logit_softcapping, n_sample, q_pipe, q_par);
+                        }
+                        if (active_capture) {
+                            try engine.tp_group.?.argmaxF32Async(val_vas[0..w], idx_vas[0..w], out_tok_vas[0..w], vocab_offs[0..w], @intCast(n_sample), engine.tp_queues[0..w], null);
+                            for (0..w) |r| {
+                                const rk = engine.rankAt(r);
+                                try engine.device.endGraphCapture(rk.q);
+                                tp_capturing[r] = false;
+                                tp_entries[r].graph.applyPatchesExWithLen(&.{items[0].pos_start}, &.{m_tot}, &.{0.0}, 0, 0);
+                                try engine.device.replayGraph(rk.q, &tp_entries[r].graph, rk.sig);
+                            }
+                            active_capture = false;
+                        } else {
+                            try engine.tp_group.?.argmaxF32Async(val_vas[0..w], idx_vas[0..w], out_tok_vas[0..w], vocab_offs[0..w], @intCast(n_sample), engine.tp_queues[0..w], tp_sigs_val[0..w]);
+                        }
                     }
                 }
             }
-        }
         }
 
         if (n_sample == 0) {
@@ -2439,7 +2447,7 @@ pub const MtpRuntime = struct {
             .sampling = sampling,
         }};
         var out_tok: [1]u32 = .{0};
-        try self.mtpForwardBatch(engine, &item, out_tok[0 .. if (do_sample_last) 1 else 0], out_logits_row, skip_kv_sync);
+        try self.mtpForwardBatch(engine, &item, out_tok[0..if (do_sample_last) 1 else 0], out_logits_row, skip_kv_sync);
         return out_tok[0];
     }
 
@@ -3633,7 +3641,7 @@ pub const MtpRuntime = struct {
             engine.supportsVerifyMegakernelForSlot(sl, 1));
         if (max_room == 0 or (!k0_verify and max_room <= 1 and !can_k0_verify_tail) or sl.processed_pos + MAX_VERIFY_ROWS + 2 >= engine.cfg.max_seq_len) return false;
 
-        const zero_replay = engine.supportsVerifyMegakernelForSlot(sl, MAX_VERIFY_ROWS) or slotSupportsBankedVerify(engine, sl);
+        const zero_replay = engine.supportsVerifyMegakernelForSlot(sl, self.max_draft_cap + 1) or slotSupportsBankedVerify(engine, sl);
         const k_draft: usize = if (k0_verify or max_room <= 1)
             0
         else
@@ -4317,7 +4325,7 @@ pub const MtpRuntime = struct {
                 const next_rem_toks: usize = sl.sampling.max_tokens -| sl.generated_count;
                 const next_rem_seq: usize = engine.cfg.max_seq_len -| (sl.history.items.len + 1);
                 const next_max_room: usize = @min(next_rem_toks, next_rem_seq);
-                const next_zero_replay = engine.supportsVerifyMegakernelForSlot(sl, MAX_VERIFY_ROWS) or slotSupportsBankedVerify(engine, sl);
+                const next_zero_replay = engine.supportsVerifyMegakernelForSlot(sl, self.max_draft_cap + 1) or slotSupportsBankedVerify(engine, sl);
                 const next_k: usize = if (next_max_room <= 1 or sl.processed_pos + MAX_VERIFY_ROWS + 2 >= engine.cfg.max_seq_len)
                     0
                 else
@@ -4929,14 +4937,14 @@ pub const MtpRuntime = struct {
     }
 };
 
-test "mtp 6-bank constants match max draft 5" {
-    try std.testing.expectEqual(@as(usize, 5), MAX_MTP_DRAFT);
-    try std.testing.expectEqual(@as(usize, 6), MAX_VERIFY_ROWS);
-    try std.testing.expectEqual(@as(usize, 6), NUM_VERIFY_BANKS);
-    try std.testing.expectEqual(@as(usize, 5), NUM_BANK_POOLS);
+test "mtp 8-bank constants match max draft 7" {
+    try std.testing.expectEqual(@as(usize, 7), MAX_MTP_DRAFT);
+    try std.testing.expectEqual(@as(usize, 8), MAX_VERIFY_ROWS);
+    try std.testing.expectEqual(@as(usize, 8), NUM_VERIFY_BANKS);
+    try std.testing.expectEqual(@as(usize, 7), NUM_BANK_POOLS);
 }
 
-test "mtp observeTokenAlpha renewal invariance and adaptive K 3-5" {
+test "mtp observeTokenAlpha renewal invariance and adaptive K 3-7" {
     var ms = MtpSlotState{};
     // Steady ~0.78 conditional acceptance stays high regardless of draft depth 3 vs 5
     ms.observeTokenAlpha(3, 5); // 3 / 4 = 0.75
@@ -4947,6 +4955,20 @@ test "mtp observeTokenAlpha renewal invariance and adaptive K 3-5" {
     try std.testing.expectEqual(@as(u32, 4), ms.selectAdaptiveK(2, MAX_MTP_DRAFT, false, 128));
     try std.testing.expectEqual(@as(u32, 3), ms.selectAdaptiveK(4, MAX_MTP_DRAFT, false, 128));
     try std.testing.expectEqual(@as(u32, 3), ms.selectAdaptiveK(8, MAX_MTP_DRAFT, false, 128));
+
+    // High acceptance (~0.84 / ~0.90) unlocks K=6 and K=7 on solo while capping c>=2 at <=5
+    var high6 = MtpSlotState{ .token_alpha_ema = 0.84 };
+    try std.testing.expectEqual(@as(u32, 6), high6.selectAdaptiveK(1, MAX_MTP_DRAFT, true, 128));
+    try std.testing.expectEqual(@as(u32, 5), high6.selectAdaptiveK(1, 5, true, 128));
+    try std.testing.expectEqual(@as(u32, 5), high6.selectAdaptiveK(2, MAX_MTP_DRAFT, true, 128));
+    try std.testing.expectEqual(@as(u32, 4), high6.selectAdaptiveK(4, MAX_MTP_DRAFT, true, 128));
+
+    var high7 = MtpSlotState{ .token_alpha_ema = 0.90 };
+    try std.testing.expectEqual(@as(u32, 7), high7.selectAdaptiveK(1, MAX_MTP_DRAFT, true, 128));
+    try std.testing.expectEqual(@as(u32, 5), high7.selectAdaptiveK(1, 5, true, 128));
+    try std.testing.expectEqual(@as(u32, 5), high7.selectAdaptiveK(2, MAX_MTP_DRAFT, true, 128));
+    try std.testing.expectEqual(@as(u32, 4), high7.selectAdaptiveK(4, MAX_MTP_DRAFT, true, 128));
+    try std.testing.expectEqual(@as(u32, 3), high7.selectAdaptiveK(8, MAX_MTP_DRAFT, true, 128));
 
     // Mid-acceptance (~0.66) selects K=4 on solo, K=3 on c=2..4
     var mid = MtpSlotState{ .token_alpha_ema = 0.66 };

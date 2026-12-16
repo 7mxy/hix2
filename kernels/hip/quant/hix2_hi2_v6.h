@@ -244,6 +244,7 @@ __device__ __forceinline__ uint32_t hix2_v6_decode_cid20_step(uint32_t x_win, ui
     return hix2_v6_decode_cid20_k(x_win, fw, kHix2V6U24K0[PHASE]);
 }
 
+template <bool VgprIdx = false>
 __device__ __forceinline__ uint32_t hix2_v6_decode_u24_step_generic(
     const Hix2V6CodeMeta& meta,
     uint32_t x_win,
@@ -338,23 +339,34 @@ __device__ __forceinline__ uint32_t hix2_v6_decode_u24_step_generic(
     const int fb = meta.f_bits;
     const int sym = (1 << fb) - 1;
     const int bias_asym = (fb >= 3) ? (1 << (fb - 1)) : 0;
+    const int mul_k_v = (fb >= 3) ? 1 : ((fb > 0) ? 2 : 0);
+    const int sub_k_v = (fb >= 3) ? bias_asym : ((fb > 0) ? sym : 0);
 #if defined(HIX2_V6_GENERIC_LANE_NOUNROLL)
     #pragma nounroll
 #else
     #pragma unroll
 #endif
     for (int lane = 0; lane < 4; ++lane) {
-        const int a_val = static_cast<int>((va_pk >> (8 * lane)) & 0xFFu);
-        const int b_val = static_cast<int>((vb_pk >> (8 * lane)) & 0xFFu);
+        int sh = 8 * lane;
+        if constexpr (VgprIdx) {
+            asm volatile("" : "+v"(sh));
+        }
+        const int a_val = static_cast<int>((va_pk >> sh) & 0xFFu);
+        const int b_val = static_cast<int>((vb_pk >> sh) & 0xFFu);
         int val = a_val + b_val - bias_sub;
-        const int f_lane = static_cast<int>((fw >> (8 * lane)) & 0xFFu);
-        if (fb >= 3) {
+        const int f_lane = static_cast<int>((fw >> sh) & 0xFFu);
+        if constexpr (VgprIdx) {
+            int mul_vgpr = mul_k_v;
+            int sub_vgpr = sub_k_v;
+            asm volatile("" : "+v"(mul_vgpr), "+v"(sub_vgpr));
+            val += meta.delta * (mul_vgpr * f_lane - sub_vgpr);
+        } else if (fb >= 3) {
             val += meta.delta * (f_lane - bias_asym);
         } else if (fb > 0) {
             val += meta.delta * (2 * f_lane - sym);
         }
         const uint8_t b = static_cast<uint8_t>(static_cast<int8_t>(hix2_v6_clamp_i8(val)));
-        out |= static_cast<uint32_t>(b) << (8 * lane);
+        out |= static_cast<uint32_t>(b) << sh;
     }
     return out;
 }
@@ -571,7 +583,7 @@ __device__ __forceinline__ void hix2_v6_visit_cid20_slice(
     }
 }
 
-template <int ROWS, bool USE_SLC, typename Fn>
+template <int ROWS, bool USE_SLC, bool VgprIdx = false, typename Fn>
 __device__ __forceinline__ void hix2_v6_visit_slice_generic_g(
     G_CPTR(uint32_t) tile_ptr,
     int stride,
@@ -666,24 +678,31 @@ __device__ __forceinline__ void hix2_v6_visit_slice_generic_g(
     #pragma nounroll
     for (int r_sub = 0; r_sub < ROWS; ++r_sub) {
         const int r = r_off + r_sub;
+        int v_stride = stride;
+        if constexpr (VgprIdx) {
+            asm volatile("" : "+v"(v_stride));
+        }
         uint32_t q0 = 0u, q1 = 0u, q2 = 0u, q3 = 0u;
         #pragma nounroll
         for (int p = 0; p < 4; ++p) {
-            const int t = r * 4 + p;
+            int t = r * 4 + p;
+            if constexpr (VgprIdx) {
+                asm volatile("" : "+v"(t));
+            }
             int s = (t + 1) * meta.ks_c - 24;
             if (s < 0) s += bc;
             const int wi = s >> 5;
             const int sb = s & 31;
-            const uint32_t w_hi = hix2_v6_load_u32<USE_SLC>(tile_ptr + wi * stride);
+            const uint32_t w_hi = hix2_v6_load_u32<USE_SLC>(tile_ptr + wi * v_stride);
             uint32_t x_win;
             if (sb <= 8) {
                 x_win = (w_hi >> (8 - sb)) & 0xFFFFFFu;
             } else {
-                const uint32_t w_lo = hix2_v6_load_u32<USE_SLC>(tile_ptr + ((wi + 1 < wc) ? (wi + 1) : 0) * stride);
+                const uint32_t w_lo = hix2_v6_load_u32<USE_SLC>(tile_ptr + ((wi + 1 < wc) ? (wi + 1) : 0) * v_stride);
                 x_win = ((w_hi << (sb - 8)) | (w_lo >> (40 - sb))) & 0xFFFFFFu;
             }
-            const uint32_t fw = hix2_v6_extract_fine_word<USE_SLC>(wf, stride, meta.f_bits, t);
-            const uint32_t qw = hix2_v6_decode_u24_step_generic(meta, x_win, fw, p, has_cb3, cb3_a0, cb3_a1, cb3_b0, cb3_b1);
+            const uint32_t fw = hix2_v6_extract_fine_word<USE_SLC>(wf, v_stride, meta.f_bits, t);
+            const uint32_t qw = hix2_v6_decode_u24_step_generic<VgprIdx>(meta, x_win, fw, p, has_cb3, cb3_a0, cb3_a1, cb3_b0, cb3_b1);
             if (p == 0) q0 = qw;
             else if (p == 1) q1 = qw;
             else if (p == 2) q2 = qw;
@@ -693,7 +712,7 @@ __device__ __forceinline__ void hix2_v6_visit_slice_generic_g(
     }
 }
 
-template <int ROWS, bool USE_SLC, bool ASSUME_SOA = false, typename Fn>
+template <int ROWS, bool USE_SLC, bool ASSUME_SOA = false, bool VgprIdx = false, typename Fn>
 __device__ __forceinline__ void hix2_v6_visit_slice_soa(
     G_CPTR(Hix2Hi2V6Desc) desc,
     int rt,
@@ -726,7 +745,7 @@ __device__ __forceinline__ void hix2_v6_visit_slice_soa(
         tile_ptr = codes + tile_off[tid_tile];
         cid_t = static_cast<int>(tile_cid[tid_tile]);
     }
-    hix2_v6_visit_slice_generic_g<ROWS, USE_SLC>(
+    hix2_v6_visit_slice_generic_g<ROWS, USE_SLC, VgprIdx>(
         tile_ptr, tile_stride, cid_t, has_cb3,
         desc->cb3_a_words[0], desc->cb3_a_words[1],
         desc->cb3_b_words[0], desc->cb3_b_words[1],

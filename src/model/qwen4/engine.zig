@@ -178,10 +178,22 @@ pub const Qwen4Engine = struct {
 
     pub fn supportsVerifyMegakernelForSlot(self: *const Qwen4Engine, sl: *const types.Qwen4SeqSlot, m_tokens: usize) bool {
         const max_m: usize = if (self.dflash2 != null) abi.HIX2_QWEN4_VERIFY_MAX_M else 6;
+        const uniq_aux_layers = blk_df: {
+            if (self.dflash2 == null) break :blk_df true;
+            const n_aux: usize = self.dflash2_num_aux;
+            for (0..n_aux) |i| {
+                for (i + 1..n_aux) |j| {
+                    if (self.dflash2_target_layers[i] == self.dflash2_target_layers[j]) break :blk_df false;
+                }
+            }
+            break :blk_df true;
+        };
         return self.verify_mega_worker != null and
             self.supportsMegakernelModel() and
             self.cfg.max_chunk >= m_tokens and
             m_tokens <= max_m and
+            uniq_aux_layers and
+            (@as(usize, self.w.mc.num_experts_per_tok) * m_tokens <= abi.HIX2_QWEN4_VERIFY_MAX_UNIQ_EXPERTS) and
             sl.mrope_pos.len == 0 and
             sl.vis_emb.len == 0 and
             sl.rope_delta == 0;

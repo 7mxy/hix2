@@ -1118,6 +1118,8 @@ pub const Qwen4VerifyMegaWorker = struct {
     next_seq: u64 = 1,
     steps_executed: u64 = 0,
     session_steps_executed: u64 = 0,
+    last_launched_m: u32 = 0,
+    max_m_executed: u32 = 0,
 
     pub fn init(
         allocator: std.mem.Allocator,
@@ -1468,6 +1470,7 @@ pub const Qwen4VerifyMegaWorker = struct {
         tokens: [abi.HIX2_QWEN4_VERIFY_MAX_M]u32,
     ) !u64 {
         if (!self.worker_active) return error.WorkerNotStarted;
+        self.last_launched_m = m_tokens;
         const pkt: *volatile abi.Hix2Qwen4VerifyStepPacket = @ptrCast(@alignCast(self.pkt_buf.host_ptr.?));
         writeStepPacket(pkt, m_tokens, slot_idx, pos_start, base_bank, use_sparse, need_full_logits, kv_mode, ple_buf_idx, softcap, tokens);
         @atomicStore(u32, @as(*u32, @ptrCast(@volatileCast(&pkt.cmd))), abi.HIX2_QWEN4_VERIFY_CMD_RUN, .release);
@@ -1494,6 +1497,7 @@ pub const Qwen4VerifyMegaWorker = struct {
         tokens: [abi.HIX2_QWEN4_VERIFY_MAX_M]u32,
     ) !u64 {
         if (self.worker_active) self.stopWorker();
+        self.last_launched_m = m_tokens;
         if (self.steps_executed > 0 and (self.steps_executed & 0xFFFF) == 0) {
             try self.mega_arena.zeroSlice(self.allocator, self.device, self.barrier_ctr_slice);
             try self.mega_arena.zeroSlice(self.allocator, self.device, self.barrier_gen_slice);
@@ -1600,6 +1604,9 @@ pub const Qwen4VerifyMegaWorker = struct {
         }
         self.steps_executed += 1;
         self.session_steps_executed += 1;
+        if (self.last_launched_m > self.max_m_executed) {
+            self.max_m_executed = self.last_launched_m;
+        }
         return .{
             .preds = preds,
             .status = pkt.status,

@@ -3269,7 +3269,7 @@ __device__ __forceinline__ void qwen4_hc_sublayer_in_unified(
                                     wv_cur = wv_nxt;
                                 }
                             }
-                            if (k0 + 256u < hch_i8_v4) __syncthreads();
+                            if (k0 + kHcTileV4 < hch_i8_v4) __syncthreads();
                         }
                     }
                 }

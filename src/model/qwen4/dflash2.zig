@@ -544,6 +544,7 @@ pub const DFlash2Runtime = struct {
 
         const n_slots = @max(@as(usize, 1), engine.slots.len);
         const slots = try allocator.alloc(DFlash2SlotState, n_slots);
+        errdefer allocator.free(slots);
         for (slots) |*sl| sl.* = .{};
 
         const rk0_init = engine.rankAt(0);
@@ -908,6 +909,9 @@ pub const DFlash2Runtime = struct {
                     for (0..w) |r| {
                         const rk = engine.rankAt(r);
                         try engine.device.waitSignal(rk.q, rk.sig, 10_000_000_000);
+                    }
+                    if (w > 1) {
+                        if (engine.tp_group) |*tg| try tg.checkAbort();
                     }
                     replayed_graph = true;
                 } else {
@@ -1325,11 +1329,17 @@ pub const DFlash2Runtime = struct {
                 const rk = engine.rankAt(r);
                 try engine.device.waitSignal(rk.q, rk.sig, 10_000_000_000);
             }
+            if (w > 1) {
+                if (engine.tp_group) |*tg| try tg.checkAbort();
+            }
         } else {
             try engine.device.submitBarrier(rk0.q, &.{}, rk0.sig);
             for (0..w) |r| {
                 const rk = engine.rankAt(r);
                 try engine.device.waitSignal(rk.q, rk.sig, 10_000_000_000);
+            }
+            if (w > 1) {
+                if (engine.tp_group) |*tg| try tg.checkAbort();
             }
         }
         } // end if (!replayed_graph)
@@ -1438,7 +1448,7 @@ pub const DFlash2Runtime = struct {
             return true;
         }
 
-        const k_draft: usize = @min(max_draft_cfg, @min(max_room - 1, @as(usize, engine.cfg.max_chunk) - 1));
+        const k_draft: usize = @min(@as(usize, k_sched), @min(max_draft_cfg, @min(max_room - 1, @as(usize, engine.cfg.max_chunk) - 1)));
         const ver_n: usize = k_draft + 1;
         const pos_before = sl.processed_pos;
         const anchor_tok = sl.history.items[sl.history.items.len - 1];
@@ -1528,7 +1538,7 @@ pub const DFlash2Runtime = struct {
                     try engine.ple_worker.startJob(buf_idx, @intCast(ver_n), ple_e_stride, ng_eos, engine.batch_ple_slices[0..1]);
                     ple_async_active = true;
                 } else {
-                    const rid_stride: usize = @as(usize, mc.ngram_size) * @as(usize, mc.heads_per_ngram);
+                    const rid_stride: usize = ver_n * @as(usize, mc.ngram_size) * @as(usize, mc.heads_per_ngram);
                     var n_disk: usize = 0;
                     for (engine.w.layers) |*lw| {
                         const pw = if (lw.ple) |*p| p else continue;

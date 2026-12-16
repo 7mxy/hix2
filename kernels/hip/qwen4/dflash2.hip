@@ -925,6 +925,7 @@ void hix2_dflash2_tp_bcast_f16(Hix2Dflash2TpBcastArgs args) {
     const uint32_t world = ps->world;
     if (world <= 1u || args.n_bytes == 0u) return;
 
+    __shared__ uint32_t s_aborted;
     const uint32_t max_chunk = static_cast<uint32_t>(ps->max_bytes);
     for (uint32_t off = 0u; off < args.n_bytes; off += max_chunk) {
         const uint32_t rem = args.n_bytes - off;
@@ -958,9 +959,10 @@ void hix2_dflash2_tp_bcast_f16(Hix2Dflash2TpBcastArgs args) {
         }
         __syncthreads();
         if (tid == 0u) {
-            (void)hix2_p2p_cta0_sync_seq(ps, seq);
+            s_aborted = hix2_p2p_cta0_sync_seq(ps, seq) ? 1u : 0u;
         }
         __syncthreads();
+        if (s_aborted != 0u) return;
 
         if (rank != 0u) {
             const uint64_t dst_addr = args.dst_va + off;
@@ -1016,10 +1018,12 @@ void hix2_dflash2_tp_topk16_merge_f32(Hix2Dflash2TpTopkMergeArgs args) {
     asm volatile("s_waitcnt_vscnt null, 0" ::: "memory");
     __syncthreads();
 
+    __shared__ uint32_t s_aborted;
     if (tid == 0u) {
-        (void)hix2_p2p_cta0_sync_seq(ps, seq);
+        s_aborted = hix2_p2p_cta0_sync_seq(ps, seq) ? 1u : 0u;
     }
     __syncthreads();
+    if (s_aborted != 0u) return;
 
     __shared__ uint32_t s_pos_r[32][HIX2_TP_MAX_WORLD];
     if (rank == 0u && tid < args.num_steps && tid < 32u) {

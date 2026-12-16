@@ -1692,7 +1692,10 @@ pub fn runRealQwen4SuiteTpWithSpec(
         eng.total_spec_steps = 0;
         eng.total_spec_proposed = 0;
         eng.total_spec_accepted = 0;
-        const vm_before: u64 = if (eng.verify_mega_worker) |vmw| vmw.steps_executed else 0;
+        const vm_before: u64 = if (eng.verify_mega_worker) |*vmw| blk_vm: {
+            vmw.max_m_executed = 0;
+            break :blk_vm vmw.steps_executed;
+        } else 0;
         const t_df0 = util.common.nowNs();
         const df_gen1 = try runQwen4PromptAndCollect(allocator, eng, p1_ids, @intCast(gen_n));
         const t_df1 = util.common.nowNs();
@@ -1703,9 +1706,26 @@ pub fn runRealQwen4SuiteTpWithSpec(
             try out.print("[FAIL] real_qwen4_dflash2_parity: base={any} dflash2={any}\n", .{ ref_tokens, df_gen1 });
             return error.VerificationFailed;
         }
+        const is_v6 = (eng.w.layers.len > 0 and eng.w.layers[0].moe.w13.isV6());
+        const require_v6_m8 = is_v6 and
+            eng.supportsMegakernelModel() and
+            (eng.cfg.max_chunk >= abi.HIX2_QWEN4_VERIFY_MAX_M);
+        if (require_v6_m8 and eng.verify_mega_worker == null) {
+            try out.print("[FAIL] real_qwen4_dflash2_parity: verify_mega_worker missing on v6 M8 path\n", .{});
+            return error.VerificationFailed;
+        }
         if (eng.verify_mega_worker != null and eng.total_spec_steps > 0 and vm_steps == 0) {
             try out.print("[FAIL] real_qwen4_dflash2_parity: verify_mega_worker executed 0 steps\n", .{});
             return error.VerificationFailed;
+        }
+        if (require_v6_m8 and eng.dflash2.?.weights.cfg.numDraftTokens() + 1 == abi.HIX2_QWEN4_VERIFY_MAX_M) {
+            if (eng.verify_mega_worker.?.max_m_executed < abi.HIX2_QWEN4_VERIFY_MAX_M) {
+                try out.print("[FAIL] real_qwen4_dflash2_parity: expected M={d} verify step, got max_m={d}\n", .{
+                    abi.HIX2_QWEN4_VERIFY_MAX_M,
+                    eng.verify_mega_worker.?.max_m_executed,
+                });
+                return error.VerificationFailed;
+            }
         }
         var mega_prefix: usize = 0;
         while (mega_prefix < df_gen1.len and mega_prefix < gen1.len and df_gen1[mega_prefix] == gen1[mega_prefix]) : (mega_prefix += 1) {}

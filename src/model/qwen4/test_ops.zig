@@ -375,6 +375,180 @@ fn testHcSuite(
 }
 
 // ---------------------------------------------------------------------------
+// 1b. Standalone FP64 CPU oracle for all three i8 hc_up_gate_mix kernels
+// ---------------------------------------------------------------------------
+fn testHcUpGateMixI8Oracle(
+    allocator: std.mem.Allocator,
+    device: hal.DeviceHAL,
+    q: hal.QueueHandle,
+    sig: *hal.Signal,
+    k: *const Qwen4TestKernels,
+    arena: *arena_mod.VramArena,
+    out: anytype,
+) !void {
+    const Variant = enum { k64x64_i8, k64x128_i8, k64x128_i8_shat8 };
+    const ShapeCase = struct {
+        label: []const u8,
+        variant: Variant,
+        M: usize,
+        H: usize,
+        HC: usize,
+        R_hc: usize,
+        h_off: usize,
+        h_full: usize,
+        sharded: bool,
+    };
+    const cases = [_]ShapeCase{
+        // Production 64x64_i8 regime: use_shat8=false, m <= 64, ctas_128 < cu_count
+        .{ .label = "64x64_i8_m48_fast", .variant = .k64x64_i8, .M = 48, .H = 1024, .HC = 4, .R_hc = 64, .h_off = 0, .h_full = 1024, .sharded = false },
+        .{ .label = "64x64_i8_m37_tail", .variant = .k64x64_i8, .M = 37, .H = 2048, .HC = 4, .R_hc = 64, .h_off = 0, .h_full = 2048, .sharded = false },
+        .{ .label = "64x64_i8_sharded_slow", .variant = .k64x64_i8, .M = 64, .H = 196, .HC = 4, .R_hc = 68, .h_off = 196, .h_full = 392, .sharded = true },
+        // Production 64x128_i8 regime: use_shat8=false, m > 64 (or ctas_128 >= cu_count)
+        .{ .label = "64x128_i8_m80_fast", .variant = .k64x128_i8, .M = 80, .H = 2048, .HC = 4, .R_hc = 64, .h_off = 0, .h_full = 2048, .sharded = false },
+        .{ .label = "64x128_i8_m128_k128", .variant = .k64x128_i8, .M = 128, .H = 512, .HC = 4, .R_hc = 128, .h_off = 0, .h_full = 512, .sharded = false },
+        .{ .label = "64x128_i8_sharded_slow", .variant = .k64x128_i8, .M = 70, .H = 196, .HC = 4, .R_hc = 68, .h_off = 196, .h_full = 392, .sharded = true },
+        // Production 64x128_i8_shat8 regime: shat_is_i8=true, m > 64
+        .{ .label = "64x128_i8_shat8_m80_fast", .variant = .k64x128_i8_shat8, .M = 80, .H = 2048, .HC = 4, .R_hc = 64, .h_off = 0, .h_full = 2048, .sharded = false },
+        .{ .label = "64x128_i8_shat8_m128_k128", .variant = .k64x128_i8_shat8, .M = 128, .H = 512, .HC = 4, .R_hc = 128, .h_off = 0, .h_full = 512, .sharded = false },
+        .{ .label = "64x128_i8_shat8_sharded_slow", .variant = .k64x128_i8_shat8, .M = 70, .H = 196, .HC = 4, .R_hc = 68, .h_off = 196, .h_full = 392, .sharded = true },
+    };
+
+    var rng: u32 = 0x7a19_c301;
+    for (cases) |c| {
+        const saved = arena.mark();
+        defer arena.reset(saved);
+
+        const inv_hc: f32 = 1.0 / @as(f32, @floatFromInt(c.HC));
+        const up_H = if (c.sharded) c.h_full else c.H;
+        const pad_u: u32 = if (c.sharded)
+            (@as(u32, 0x8000_0000) | (@as(u32, @intCast(c.h_off)) << 16) | @as(u32, @intCast(c.h_full)))
+        else
+            0;
+
+        const hc_u_i8 = try allocator.alloc(i8, c.M * c.R_hc);
+        defer allocator.free(hc_u_i8);
+        const hc_u_sc = try allocator.alloc(f32, c.M);
+        defer allocator.free(hc_u_sc);
+        const up_w_i8 = try allocator.alloc(i8, c.HC * up_H * c.R_hc);
+        defer allocator.free(up_w_i8);
+        const up_w_sc = try allocator.alloc(f32, c.HC * up_H);
+        defer allocator.free(up_w_sc);
+
+        for (hc_u_i8) |*v| v.* = @intCast(@as(i32, @intCast(xs32(&rng) % 181)) - 90);
+        for (hc_u_sc, 0..) |*v, i| v.* = 0.008 + 0.0005 * @as(f32, @floatFromInt(i % 19));
+        for (up_w_i8) |*v| v.* = @intCast(@as(i32, @intCast(xs32(&rng) % 181)) - 90);
+        for (up_w_sc, 0..) |*v, i| v.* = 0.007 + 0.0004 * @as(f32, @floatFromInt(i % 23));
+
+        const s_hat_elems = c.M * c.HC * c.h_full;
+        const s_hat_h: []u16 = if (c.variant != .k64x128_i8_shat8) try allocator.alloc(u16, s_hat_elems) else &.{};
+        defer if (s_hat_h.len > 0) allocator.free(s_hat_h);
+        const s_hat_i8: []i8 = if (c.variant == .k64x128_i8_shat8) try allocator.alloc(i8, s_hat_elems) else &.{};
+        defer if (s_hat_i8.len > 0) allocator.free(s_hat_i8);
+        const s_hat_sc: []f32 = if (c.variant == .k64x128_i8_shat8) try allocator.alloc(f32, c.M) else &.{};
+        defer if (s_hat_sc.len > 0) allocator.free(s_hat_sc);
+
+        if (c.variant == .k64x128_i8_shat8) {
+            for (s_hat_i8) |*v| v.* = @intCast(@as(i32, @intCast(xs32(&rng) % 199)) - 99);
+            for (s_hat_sc, 0..) |*v, i| v.* = 0.011 + 0.0006 * @as(f32, @floatFromInt(i % 17));
+        } else {
+            fillDetF16(s_hat_h, 0x3301 +% @as(u32, @intCast(c.M * 17 + c.H)), 0.015);
+        }
+
+        const hc_u_i8_d = try arena.allocUpload(device, std.mem.sliceAsBytes(hc_u_i8), 256);
+        const hc_u_sc_d = try arena.allocUpload(device, std.mem.sliceAsBytes(hc_u_sc), 256);
+        const up_w_i8_d = try arena.allocUpload(device, std.mem.sliceAsBytes(up_w_i8), 256);
+        const up_w_sc_d = try arena.allocUpload(device, std.mem.sliceAsBytes(up_w_sc), 256);
+        const s_hat_d = if (c.variant == .k64x128_i8_shat8)
+            try arena.allocUpload(device, std.mem.sliceAsBytes(s_hat_i8), 256)
+        else
+            try arena.allocUpload(device, std.mem.sliceAsBytes(s_hat_h), 256);
+        const s_hat_sc_d: arena_mod.VramSlice = if (c.variant == .k64x128_i8_shat8)
+            try arena.allocUpload(device, std.mem.sliceAsBytes(s_hat_sc), 256)
+        else
+            .{ .offset = 0, .va = 0, .size = 0 };
+        const out_d = try arena.alloc(c.M * c.H * @sizeOf(u16), 256);
+
+        const bn_u: u32 = if (c.variant == .k64x64_i8) 64 else 128;
+        const kern = switch (c.variant) {
+            .k64x64_i8 => k.hc_up_gate_mix_64x64_i8,
+            .k64x128_i8 => k.hc_up_gate_mix_64x128_i8,
+            .k64x128_i8_shat8 => k.hc_up_gate_mix_64x128_i8_shat8,
+        };
+        const ugm_i8 = abi.Hix2Qwen4HcUpGateMixI8Args{
+            .s_hat_va = s_hat_d.va,
+            .hc_u_i8_va = hc_u_i8_d.va,
+            .hc_u_sc_va = hc_u_sc_d.va,
+            .up_w_i8_va = up_w_i8_d.va,
+            .up_w_sc_va = up_w_sc_d.va,
+            .out_va = out_d.va,
+            .s_hat_sc_va = s_hat_sc_d.va,
+            .m_tokens = @intCast(c.M),
+            .hidden_size = @intCast(c.H),
+            .hc_count = @intCast(c.HC),
+            .r_hc = @intCast(c.R_hc),
+            .inv_hc = inv_hc,
+            .pad = pad_u,
+        };
+        try device.submitKernel(
+            q,
+            kern,
+            .{ (@as(u32, @intCast(c.M)) + 63) / 64, (@as(u32, @intCast(c.H)) + bn_u - 1) / bn_u, 1 },
+            .{ 256, 1, 1 },
+            0,
+            std.mem.asBytes(&ugm_i8),
+            sig,
+        );
+        try device.waitSignal(q, sig, 5_000_000_000);
+
+        const got_h = try allocator.alloc(u16, c.M * c.H);
+        defer allocator.free(got_h);
+        try arena.copyOut(device, std.mem.sliceAsBytes(got_h), out_d);
+
+        // Standalone FP64 CPU oracle across exact i8/f16 inputs
+        const ref_f64 = try allocator.alloc(f64, c.M * c.H);
+        defer allocator.free(ref_f64);
+        const inv_hc_f64: f64 = @floatCast(inv_hc);
+        for (0..c.M) |t| {
+            const xm: f64 = @floatCast(hc_u_sc[t]);
+            const u_row = hc_u_i8[t * c.R_hc ..][0..c.R_hc];
+            const ssc: f64 = if (c.variant == .k64x128_i8_shat8) @floatCast(s_hat_sc[t]) else 0.0;
+            for (0..c.H) |col| {
+                const h_col = c.h_off + col;
+                var acc: f64 = 0.0;
+                for (0..c.HC) |hc| {
+                    const w_row = up_w_i8[(hc * up_H + h_col) * c.R_hc ..][0..c.R_hc];
+                    var dot_i32: i32 = 0;
+                    for (0..c.R_hc) |r| {
+                        dot_i32 += @as(i32, u_row[r]) * @as(i32, w_row[r]);
+                    }
+                    const ws: f64 = @floatCast(up_w_sc[hc * up_H + h_col]);
+                    const g: f64 = @as(f64, @floatFromInt(dot_i32)) * (xm * ws);
+                    const gate: f64 = 1.0 / (1.0 + @exp(-g));
+                    const sh_idx = (t * c.HC + hc) * c.h_full + h_col;
+                    const sh_v: f64 = if (c.variant == .k64x128_i8_shat8)
+                        @as(f64, @floatFromInt(s_hat_i8[sh_idx])) * ssc
+                    else
+                        util.common.f16BitsToF64(s_hat_h[sh_idx]);
+                    acc += gate * sh_v;
+                }
+                ref_f64[t * c.H + col] = roundF16F64(acc * inv_hc_f64);
+            }
+        }
+
+        const st = compareF16VsF64(got_h, ref_f64);
+        if (st.exceedsRel(2.0e-3)) {
+            try out.print("[FAIL] qwen4_hc_i8_oracle ({s} M={d},H={d},R={d}): rel_l2={e:.3} max_abs={e:.3}\n", .{
+                c.label, c.M, c.H, c.R_hc, st.rel_l2, st.max_abs,
+            });
+            return error.VerificationFailed;
+        }
+        try out.print("[PASS] qwen4_hc_i8_oracle ({s} M={d},H={d},R={d}): rel_l2={e:.3} max_abs={e:.3}\n", .{
+            c.label, c.M, c.H, c.R_hc, st.rel_l2, st.max_abs,
+        });
+    }
+}
+
+// ---------------------------------------------------------------------------
 // 2. PLE + NGram + Dilated Causal Conv1d (dilation=3, K=4, state_len=9)
 // ---------------------------------------------------------------------------
 fn testPleSuite(
@@ -3463,6 +3637,7 @@ pub fn runTestQwen4(
 
     try testHcSuite(allocator, device, q, sig, &k, &arena, 1, out);
     try testHcSuite(allocator, device, q, sig, &k, &arena, 4, out);
+    try testHcUpGateMixI8Oracle(allocator, device, q, sig, &k, &arena, out);
     try testPleSuite(allocator, device, q, sig, &k, &arena, out);
     try testGdnCase(allocator, device, q, sig, &k, &arena, .sigmoid, "sigmoid", out);
     try testGdnCase(allocator, device, q, sig, &k, &arena, .silu, "silu", out);

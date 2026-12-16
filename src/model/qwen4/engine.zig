@@ -1291,7 +1291,8 @@ pub const Qwen4Engine = struct {
             if (r == 0) self.mega_worker = mw else self.peer_mega_workers[r - 1] = mw;
 
             const primary_m8 = (self.dflash2 != null);
-            const dual_m8 = (!primary_m8) and (self.mtp != null) and is_v6 and (self.cfg.max_chunk >= abi.HIX2_QWEN4_VERIFY_MAX_M);
+            const dual_m8 = (!primary_m8) and is_v6 and (self.cfg.max_chunk >= abi.HIX2_QWEN4_VERIFY_MAX_M) and
+                if (self.mtp) |*mt| (mt.max_draft_cap > 5) else false;
             const req_verify_m: usize = if (primary_m8) abi.HIX2_QWEN4_VERIFY_MAX_M else 6;
             const has_verify_spec = (self.mtp != null) or (self.dflash2 != null);
             if (has_verify_spec and self.cfg.max_chunk >= req_verify_m and (!primary_m8 or is_v6)) {

@@ -892,9 +892,9 @@ pub const MtpRuntime = struct {
             MAX_MTP_DRAFT
         else
             5;
-        var max_draft_eff: u32 = max_supported_draft;
+        var max_draft_eff: u32 = @min(@as(u32, 5), max_supported_draft);
         if (std.c.getenv("HIX2_MTP_MAX_DRAFT")) |raw_md| {
-            const parsed = std.fmt.parseInt(u32, std.mem.sliceTo(raw_md, 0), 10) catch max_supported_draft;
+            const parsed = std.fmt.parseInt(u32, std.mem.sliceTo(raw_md, 0), 10) catch max_draft_eff;
             max_draft_eff = @min(max_supported_draft, @max(@as(u32, 1), parsed));
         }
         var batch_spec_enabled = true;

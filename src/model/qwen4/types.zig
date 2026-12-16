@@ -371,6 +371,17 @@ pub fn loadQwen4KernelsForDev(
     hsaco_dir: []const u8,
     dev_idx: u32,
 ) !Qwen4Kernels {
+    return loadQwen4KernelsForDevEx(allocator, io, device, hsaco_dir, dev_idx, false);
+}
+
+pub fn loadQwen4KernelsForDevEx(
+    allocator: std.mem.Allocator,
+    io: std.Io,
+    device: hal.DeviceHAL,
+    hsaco_dir: []const u8,
+    dev_idx: u32,
+    load_steer: bool,
+) !Qwen4Kernels {
     const hc_mod = try device.loadHsacoFile(allocator, io, dev_idx, hsaco_dir, "qwen4_hc.hsaco");
     const ple_mod = try device.loadHsacoFile(allocator, io, dev_idx, hsaco_dir, "qwen4_ple.hsaco");
     const gdn_mod = try device.loadHsacoFile(allocator, io, dev_idx, hsaco_dir, "qwen4_gdn.hsaco");
@@ -409,7 +420,10 @@ pub fn loadQwen4KernelsForDev(
     const verify_lm_slice_v6_tp_prof = device.getKernel(verify_mega_mod, "hix2_qwen4_verify_lm_slice_v6_tp_prof") catch zero_kern;
     const verify_moe_layer_v6_prof = device.getKernel(verify_moe_mod, "hix2_qwen4_verify_moe_layer_v6_prof") catch verify_moe_layer_v6;
     const verify_moe_layer_v6_tp_prof = device.getKernel(verify_moe_mod, "hix2_qwen4_verify_moe_layer_v6_tp_prof") catch verify_moe_layer_v6_tp;
-    const steer_mod = try device.loadHsacoFile(allocator, io, dev_idx, hsaco_dir, "qwen4_steer.hsaco");
+    const steer_mod: ?hal.ModuleHandle = if (load_steer)
+        try device.loadHsacoFile(allocator, io, dev_idx, hsaco_dir, "qwen4_steer.hsaco")
+    else
+        null;
 
     return .{
         .hc_expand = try device.getKernel(hc_mod, "hix2_qwen4_hc_expand_f16"),
@@ -607,10 +621,10 @@ pub fn loadQwen4KernelsForDev(
             .score_edges = try device.getKernel(df2_mod, "hix2_dflash2_score_edges_f32"),
             .selector_walk = try device.getKernel(df2_mod, "hix2_dflash2_selector_walk"),
         },
-        .steer_add_f16 = try device.getKernel(steer_mod, "hix2_qwen4_steer_add_f16"),
-        .steer_add_f32 = try device.getKernel(steer_mod, "hix2_qwen4_steer_add_f32"),
-        .steer_project_f16 = try device.getKernel(steer_mod, "hix2_qwen4_steer_project_f16"),
-        .steer_project_f32 = try device.getKernel(steer_mod, "hix2_qwen4_steer_project_f32"),
+        .steer_add_f16 = if (steer_mod) |sm| try device.getKernel(sm, "hix2_qwen4_steer_add_f16") else zero_kern,
+        .steer_add_f32 = if (steer_mod) |sm| try device.getKernel(sm, "hix2_qwen4_steer_add_f32") else zero_kern,
+        .steer_project_f16 = if (steer_mod) |sm| try device.getKernel(sm, "hix2_qwen4_steer_project_f16") else zero_kern,
+        .steer_project_f32 = if (steer_mod) |sm| try device.getKernel(sm, "hix2_qwen4_steer_project_f32") else zero_kern,
     };
 }
 

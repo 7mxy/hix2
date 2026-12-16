@@ -444,7 +444,8 @@ pub const Qwen4Engine = struct {
         }
         errdefer if (shared_mmap) |mp| hix2pack.Hix2PackStream.munmapReadOnly(mp);
 
-        const kernels = try types.loadQwen4KernelsForDev(allocator, io, device, hsaco_dir, 0);
+        const load_steer = (eff_cfg.steer_file != null);
+        const kernels = try types.loadQwen4KernelsForDevEx(allocator, io, device, hsaco_dir, 0, load_steer);
         const drain_sig = try device.allocSignal(0);
         errdefer device.freeSignal(0, drain_sig);
 
@@ -475,7 +476,7 @@ pub const Qwen4Engine = struct {
                 errdefer device.freeSignal(dev_idx, rsig);
                 const rdrain = try device.allocSignal(dev_idx);
                 errdefer device.freeSignal(dev_idx, rdrain);
-                const rk = try types.loadQwen4KernelsForDev(allocator, io, device, hsaco_dir, dev_idx);
+                const rk = try types.loadQwen4KernelsForDevEx(allocator, io, device, hsaco_dir, dev_idx, load_steer);
                 peer_dev_init[r] = .{ .q = rq, .sig = rsig, .drain_sig = rdrain, .k = rk, .inited = true };
             }
         }

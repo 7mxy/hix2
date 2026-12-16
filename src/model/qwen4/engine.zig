@@ -2317,8 +2317,28 @@ pub const Qwen4Engine = struct {
         return false;
     }
 
+    fn canonicalSteerAlphaBits(v: f32) u32 {
+        return if (v == 0.0) 0 else @bitCast(v);
+    }
+
+    fn effectiveSteerAlphaBits(self: *const Qwen4Engine, req_alpha: ?f32) u32 {
+        const st = if (self.steer) |*s| s else return 0;
+        return canonicalSteerAlphaBits(req_alpha orelse st.default_alpha);
+    }
+
+    fn steerAlphaMatchesSnap(self: *const Qwen4Engine, snap_slot_opt: ?u32, req_alpha: ?f32) bool {
+        const ss = snap_slot_opt orelse return false;
+        if (ss >= self.snaps.len or !self.snaps[ss].used) return false;
+        if (self.steer == null) return true;
+        return self.snaps[ss].steer_alpha_bits == self.effectiveSteerAlphaBits(req_alpha);
+    }
+
     pub fn captureRadixPrefix(self: *Qwen4Engine, sl: *types.Qwen4SeqSlot) !void {
         if (sl.vis_emb.len > 0 or sl.mrope_pos.len > 0 or sl.rope_delta != 0) return;
+        if (self.steer) |*st| {
+            const sl_bits = canonicalSteerAlphaBits(sl.sampling.steer_alpha orelse st.default_alpha);
+            if (sl_bits != canonicalSteerAlphaBits(st.default_alpha)) return;
+        }
         if (sl.processed_pos <= sl.cached_prefix_len) return;
         if (sl.processed_pos % RadixMod.BLOCK_SIZE != 0) return;
         if (sl.history.items.len < sl.processed_pos) return;
@@ -2363,6 +2383,7 @@ pub const Qwen4Engine = struct {
         self.snaps[ss].used = true;
         self.snaps[ss].in_vram = use_vram;
         self.snaps[ss].comp_bytes = comp_bytes;
+        self.snaps[ss].steer_alpha_bits = self.effectiveSteerAlphaBits(sl.sampling.steer_alpha);
         self.snap_lru_clock += 1;
         self.snaps[ss].last_used_seq = self.snap_lru_clock;
         errdefer self.freeSnapSlot(ss);
@@ -2446,7 +2467,7 @@ pub const Qwen4Engine = struct {
                     if (self.waiting.items[0].vis_emb.len == 0 and self.waiting.items[0].mrope_pos.len == 0 and peek_tok.len > 1) {
                         if (self.radix) |*rt| {
                             const probe = rt.matchPrefix(peek_tok[0 .. peek_tok.len - 1]);
-                            if (probe.snapshot_slot != null) {
+                            if (self.steerAlphaMatchesSnap(probe.snapshot_slot, self.waiting.items[0].sampling.steer_alpha)) {
                                 reusable_blks = probe.vram_snapshot_blocks;
                             }
                         }
@@ -2533,7 +2554,7 @@ pub const Qwen4Engine = struct {
                         if (wr.prompt_tokens.len > 1) {
                             const probe_len = wr.prompt_tokens.len - 1;
                             const probe = rt.matchPrefix(wr.prompt_tokens[0..probe_len]);
-                            if (probe.snapshot_slot != null and probe.snapshot_tokens > 0 and probe.snapshot_tokens <= probe_len) {
+                            if (self.steerAlphaMatchesSnap(probe.snapshot_slot, wr.sampling.steer_alpha) and probe.snapshot_tokens > 0 and probe.snapshot_tokens <= probe_len) {
                                 const max_blks = probe.snapshot_tokens / RadixMod.BLOCK_SIZE;
                                 const promo_blks = max_blks -| probe.vram_snapshot_blocks;
                                 const m_res = if (self.kv_offload) |*kvo| blk: {

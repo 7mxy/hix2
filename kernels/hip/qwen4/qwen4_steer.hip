@@ -59,23 +59,29 @@ template <bool IS_F32>
 __device__ __forceinline__ void qwen4_steer_project_impl(const Hix2Qwen4SteerArgs& args) {
     __shared__ float s_red[8];
     __shared__ float s_coeff[64];
-    const uint32_t row = static_cast<uint32_t>(blockIdx.x);
+    const uint32_t tok = static_cast<uint32_t>(blockIdx.x);
     const uint32_t tid = static_cast<uint32_t>(threadIdx.x);
     const uint32_t rank = args.rank;
     const uint32_t H = args.hidden_size;
-    if (row >= args.m_rows || rank == 0u || rank > 64u || H == 0u) return;
+    const uint32_t hc = (args.hc_stride > 1u) ? args.hc_stride : 1u;
+    const uint64_t row0 = static_cast<uint64_t>(tok) * hc;
+    if (row0 + hc > args.m_rows || rank == 0u || rank > 64u || H == 0u) return;
 
-    const float alpha_r = qwen4_steer_row_alpha(args, row);
-    if (alpha_r == 0.0f) return;
+    const float alpha_t = (args.tok_alphas_va == 0ull)
+                              ? args.alpha
+                              : reinterpret_cast<G_CPTR(float)>(args.tok_alphas_va)[tok];
+    if (alpha_t == 0.0f) return;
 
     G_CPTR(float) dirs = reinterpret_cast<G_CPTR(float)>(args.dirs_va);
     G_CPTR(float) scales = reinterpret_cast<G_CPTR(float)>(args.scales_va);
 
-    const uint64_t row_off = static_cast<uint64_t>(row) * H;
-    const uint64_t x_va = args.x_io_va + row_off * (IS_F32 ? 4ull : 2ull);
+    const uint64_t elem_bytes = IS_F32 ? 4ull : 2ull;
+    const uint64_t x_base_va = args.x_io_va + row0 * H * elem_bytes;
+    const uint64_t row_bytes = static_cast<uint64_t>(H) * elem_bytes;
     const bool can_vec4 = ((H & 3u) == 0u) &&
-                          ((x_va & (IS_F32 ? 15ull : 7ull)) == 0ull) &&
+                          ((x_base_va & (IS_F32 ? 15ull : 7ull)) == 0ull) &&
                           ((args.dirs_va & 15ull) == 0ull);
+    const float inv_hc = 1.0f / static_cast<float>(hc);
 
     for (uint32_t j = 0u; j < rank; ++j) {
         const float sc = scales[j];
@@ -89,39 +95,61 @@ __device__ __forceinline__ void qwen4_steer_project_impl(const Hix2Qwen4SteerArg
             const uint32_t nv4 = H >> 2;
             G_CPTR(float4) u4 = reinterpret_cast<G_CPTR(float4)>(u_j);
             if constexpr (IS_F32) {
-                G_CPTR(float4) x4 = reinterpret_cast<G_CPTR(float4)>(x_va);
                 for (uint32_t i = tid; i < nv4; i += 256u) {
-                    const float4 xv = x4[i];
+                    float m0 = 0.0f, m1 = 0.0f, m2 = 0.0f, m3 = 0.0f;
+                    for (uint32_t c = 0u; c < hc; ++c) {
+                        G_CPTR(float4) x4 = reinterpret_cast<G_CPTR(float4)>(x_base_va + static_cast<uint64_t>(c) * row_bytes);
+                        const float4 xv = x4[i];
+                        m0 += xv.x;
+                        m1 += xv.y;
+                        m2 += xv.z;
+                        m3 += xv.w;
+                    }
                     const float4 uv = u4[i];
-                    dot += xv.x * uv.x + xv.y * uv.y + xv.z * uv.z + xv.w * uv.w;
+                    dot += inv_hc * (m0 * uv.x + m1 * uv.y + m2 * uv.z + m3 * uv.w);
                 }
             } else {
-                G_CPTR(uint2) x2 = reinterpret_cast<G_CPTR(uint2)>(x_va);
                 for (uint32_t i = tid; i < nv4; i += 256u) {
-                    const uint2 xv = x2[i];
+                    float m0 = 0.0f, m1 = 0.0f, m2 = 0.0f, m3 = 0.0f;
+                    for (uint32_t c = 0u; c < hc; ++c) {
+                        G_CPTR(uint2) x2 = reinterpret_cast<G_CPTR(uint2)>(x_base_va + static_cast<uint64_t>(c) * row_bytes);
+                        const uint2 xv = x2[i];
+                        float x0, x1, x2f, x3;
+                        hix2_unpack_h2_word(xv.x, x0, x1);
+                        hix2_unpack_h2_word(xv.y, x2f, x3);
+                        m0 += x0;
+                        m1 += x1;
+                        m2 += x2f;
+                        m3 += x3;
+                    }
                     const float4 uv = u4[i];
-                    float x0, x1, x2f, x3;
-                    hix2_unpack_h2_word(xv.x, x0, x1);
-                    hix2_unpack_h2_word(xv.y, x2f, x3);
-                    dot += x0 * uv.x + x1 * uv.y + x2f * uv.z + x3 * uv.w;
+                    dot += inv_hc * (m0 * uv.x + m1 * uv.y + m2 * uv.z + m3 * uv.w);
                 }
             }
         } else {
             if constexpr (IS_F32) {
-                G_CPTR(float) x_f = reinterpret_cast<G_CPTR(float)>(x_va);
                 for (uint32_t i = tid; i < H; i += 256u) {
-                    dot += x_f[i] * u_j[i];
+                    float ms = 0.0f;
+                    for (uint32_t c = 0u; c < hc; ++c) {
+                        G_CPTR(float) x_f = reinterpret_cast<G_CPTR(float)>(x_base_va + static_cast<uint64_t>(c) * row_bytes);
+                        ms += x_f[i];
+                    }
+                    dot += (inv_hc * ms) * u_j[i];
                 }
             } else {
-                G_CPTR(uint16_t) x_h = reinterpret_cast<G_CPTR(uint16_t)>(x_va);
                 for (uint32_t i = tid; i < H; i += 256u) {
-                    dot += hix2_h_bits2f(x_h[i]) * u_j[i];
+                    float ms = 0.0f;
+                    for (uint32_t c = 0u; c < hc; ++c) {
+                        G_CPTR(uint16_t) x_h = reinterpret_cast<G_CPTR(uint16_t)>(x_base_va + static_cast<uint64_t>(c) * row_bytes);
+                        ms += hix2_h_bits2f(x_h[i]);
+                    }
+                    dot += (inv_hc * ms) * u_j[i];
                 }
             }
         }
         const float total_dot = hix2_block_sum_256_f32(dot, s_red);
         if (tid == 0u) {
-            s_coeff[j] = alpha_r * sc * total_dot;
+            s_coeff[j] = alpha_t * sc * total_dot;
         }
     }
     __syncthreads();
@@ -129,69 +157,77 @@ __device__ __forceinline__ void qwen4_steer_project_impl(const Hix2Qwen4SteerArg
     if (can_vec4) {
         const uint32_t nv4 = H >> 2;
         if constexpr (IS_F32) {
-            G_PTR(float4) x4 = reinterpret_cast<G_PTR(float4)>(x_va);
             for (uint32_t i = tid; i < nv4; i += 256u) {
-                const float4 xv = x4[i];
                 float s0 = 0.0f, s1 = 0.0f, s2 = 0.0f, s3 = 0.0f;
                 for (uint32_t j = 0u; j < rank; ++j) {
-                    const float c = s_coeff[j];
-                    if (c != 0.0f) {
+                    const float coeff = s_coeff[j];
+                    if (coeff != 0.0f) {
                         const float4 uv = reinterpret_cast<G_CPTR(float4)>(dirs + static_cast<uint64_t>(j) * H)[i];
-                        s0 += c * uv.x;
-                        s1 += c * uv.y;
-                        s2 += c * uv.z;
-                        s3 += c * uv.w;
+                        s0 += coeff * uv.x;
+                        s1 += coeff * uv.y;
+                        s2 += coeff * uv.z;
+                        s3 += coeff * uv.w;
                     }
                 }
-                x4[i] = make_float4(xv.x - s0, xv.y - s1, xv.z - s2, xv.w - s3);
+                for (uint32_t c = 0u; c < hc; ++c) {
+                    G_PTR(float4) x4 = reinterpret_cast<G_PTR(float4)>(x_base_va + static_cast<uint64_t>(c) * row_bytes);
+                    const float4 xv = x4[i];
+                    x4[i] = make_float4(xv.x - s0, xv.y - s1, xv.z - s2, xv.w - s3);
+                }
             }
         } else {
-            G_PTR(uint2) x2 = reinterpret_cast<G_PTR(uint2)>(x_va);
             for (uint32_t i = tid; i < nv4; i += 256u) {
-                const uint2 xv = x2[i];
-                float x0, x1, x2f, x3;
-                hix2_unpack_h2_word(xv.x, x0, x1);
-                hix2_unpack_h2_word(xv.y, x2f, x3);
                 float s0 = 0.0f, s1 = 0.0f, s2 = 0.0f, s3 = 0.0f;
                 for (uint32_t j = 0u; j < rank; ++j) {
-                    const float c = s_coeff[j];
-                    if (c != 0.0f) {
+                    const float coeff = s_coeff[j];
+                    if (coeff != 0.0f) {
                         const float4 uv = reinterpret_cast<G_CPTR(float4)>(dirs + static_cast<uint64_t>(j) * H)[i];
-                        s0 += c * uv.x;
-                        s1 += c * uv.y;
-                        s2 += c * uv.z;
-                        s3 += c * uv.w;
+                        s0 += coeff * uv.x;
+                        s1 += coeff * uv.y;
+                        s2 += coeff * uv.z;
+                        s3 += coeff * uv.w;
                     }
                 }
-                x2[i] = make_uint2(
-                    hix2_pack_h2_bits(x0 - s0, x1 - s1),
-                    hix2_pack_h2_bits(x2f - s2, x3 - s3));
+                for (uint32_t c = 0u; c < hc; ++c) {
+                    G_PTR(uint2) x2 = reinterpret_cast<G_PTR(uint2)>(x_base_va + static_cast<uint64_t>(c) * row_bytes);
+                    const uint2 xv = x2[i];
+                    float x0, x1, x2f, x3;
+                    hix2_unpack_h2_word(xv.x, x0, x1);
+                    hix2_unpack_h2_word(xv.y, x2f, x3);
+                    x2[i] = make_uint2(
+                        hix2_pack_h2_bits(x0 - s0, x1 - s1),
+                        hix2_pack_h2_bits(x2f - s2, x3 - s3));
+                }
             }
         }
     } else {
         if constexpr (IS_F32) {
-            G_PTR(float) x_f = reinterpret_cast<G_PTR(float)>(x_va);
             for (uint32_t i = tid; i < H; i += 256u) {
                 float sub = 0.0f;
                 for (uint32_t j = 0u; j < rank; ++j) {
-                    const float c = s_coeff[j];
-                    if (c != 0.0f) {
-                        sub += c * dirs[static_cast<uint64_t>(j) * H + i];
+                    const float coeff = s_coeff[j];
+                    if (coeff != 0.0f) {
+                        sub += coeff * dirs[static_cast<uint64_t>(j) * H + i];
                     }
                 }
-                x_f[i] -= sub;
+                for (uint32_t c = 0u; c < hc; ++c) {
+                    G_PTR(float) x_f = reinterpret_cast<G_PTR(float)>(x_base_va + static_cast<uint64_t>(c) * row_bytes);
+                    x_f[i] -= sub;
+                }
             }
         } else {
-            G_PTR(uint16_t) x_h = reinterpret_cast<G_PTR(uint16_t)>(x_va);
             for (uint32_t i = tid; i < H; i += 256u) {
                 float sub = 0.0f;
                 for (uint32_t j = 0u; j < rank; ++j) {
-                    const float c = s_coeff[j];
-                    if (c != 0.0f) {
-                        sub += c * dirs[static_cast<uint64_t>(j) * H + i];
+                    const float coeff = s_coeff[j];
+                    if (coeff != 0.0f) {
+                        sub += coeff * dirs[static_cast<uint64_t>(j) * H + i];
                     }
                 }
-                x_h[i] = hix2_f2h_bits(hix2_h_bits2f(x_h[i]) - sub);
+                for (uint32_t c = 0u; c < hc; ++c) {
+                    G_PTR(uint16_t) x_h = reinterpret_cast<G_PTR(uint16_t)>(x_base_va + static_cast<uint64_t>(c) * row_bytes);
+                    x_h[i] = hix2_f2h_bits(hix2_h_bits2f(x_h[i]) - sub);
+                }
             }
         }
     }

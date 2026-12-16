@@ -631,7 +631,7 @@ pub fn loadQwen4KernelsForDevEx(
 pub const RankSteerBufs = struct {
     dirs_buf: hal.GpuBuf = undefined,
     scales_buf: hal.GpuBuf = undefined,
-    tok_alphas_buf: hal.GpuBuf = undefined,
+    tok_alphas_bufs: [2]hal.GpuBuf = undefined,
     allocated: bool = false,
 };
 
@@ -661,20 +661,22 @@ pub const Qwen4SteerRuntime = struct {
         defer if (filter_opt) |lf| allocator.free(lf);
 
         const is_hc = (mc.hc_count > 1);
+        var owned_by_rt = false;
         var plan = try glp.loadFromFile(allocator, io, steer_path, .{
             .num_layers = mc.num_hidden_layers,
             .hidden_size = mc.hidden_size,
+            .hc_count = mc.hc_count,
             .is_hc_model = is_hc,
             .allow_hook_mismatch = cfg.steer_allow_hook_mismatch,
             .expected_hook_point = if (is_hc) .hc_fold_pre_engram else .residual_stream_post_layer,
             .layer_filter = filter_opt,
         });
-        errdefer plan.deinit();
+        errdefer if (!owned_by_rt) plan.deinit();
 
         const default_alpha: f32 = cfg.steer_alpha orelse plan.alpha_default;
         const max_m: usize = @max(@as(usize, @intCast(cfg.max_chunk)), 1);
         const host_tok_alphas = try allocator.alloc(f32, max_m);
-        errdefer allocator.free(host_tok_alphas);
+        errdefer if (!owned_by_rt) allocator.free(host_tok_alphas);
         @memset(host_tok_alphas, default_alpha);
 
         var rt = Qwen4SteerRuntime{
@@ -684,6 +686,7 @@ pub const Qwen4SteerRuntime = struct {
             .host_tok_alphas = host_tok_alphas,
             .tp_world = tp_world,
         };
+        owned_by_rt = true;
         errdefer rt.deinit(device, true);
 
         const dirs_bytes = std.mem.sliceAsBytes(rt.plan.dirs_f32);
@@ -700,11 +703,13 @@ pub const Qwen4SteerRuntime = struct {
             errdefer device.freeMem(scales_buf);
             try writeHostBuf(device, scales_buf, scales_bytes);
 
-            const tok_alphas_buf = try device.allocMem(dev_idx, @max(alphas_bytes, 64), .host_pinned);
+            const tok_alphas_buf0 = try device.allocMem(dev_idx, @max(alphas_bytes, 64), .host_pinned);
+            errdefer device.freeMem(tok_alphas_buf0);
+            const tok_alphas_buf1 = try device.allocMem(dev_idx, @max(alphas_bytes, 64), .host_pinned);
             rt.ranks[r] = .{
                 .dirs_buf = dirs_buf,
                 .scales_buf = scales_buf,
-                .tok_alphas_buf = tok_alphas_buf,
+                .tok_alphas_bufs = .{ tok_alphas_buf0, tok_alphas_buf1 },
                 .allocated = true,
             };
         }
@@ -718,7 +723,8 @@ pub const Qwen4SteerRuntime = struct {
                 if (self.ranks[r].allocated) {
                     device.freeMem(self.ranks[r].dirs_buf);
                     device.freeMem(self.ranks[r].scales_buf);
-                    device.freeMem(self.ranks[r].tok_alphas_buf);
+                    device.freeMem(self.ranks[r].tok_alphas_bufs[0]);
+                    device.freeMem(self.ranks[r].tok_alphas_bufs[1]);
                     self.ranks[r].allocated = false;
                 }
             }

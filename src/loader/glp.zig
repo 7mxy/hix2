@@ -40,6 +40,7 @@ pub const HookPoint = enum {
 pub const LoadOptions = struct {
     num_layers: u32,
     hidden_size: u32,
+    hc_count: u32 = 1,
     is_hc_model: bool = false,
     allow_hook_mismatch: bool = false,
     expected_hook_point: ?HookPoint = null,
@@ -142,9 +143,20 @@ const Reader = struct {
         return try self.readBytes(@intCast(len_u64));
     }
 
-    fn skipType(self: *Reader, vt: GgufValType) !void {
+    fn readBool(self: *Reader) !bool {
+        const b = try self.readInt(u8);
+        return switch (b) {
+            0 => false,
+            1 => true,
+            else => error.InvalidGgufBool,
+        };
+    }
+
+    fn skipType(self: *Reader, vt: GgufValType, depth: usize) !void {
+        if (depth >= 32) return error.GgufNestingTooDeep;
         switch (vt) {
-            .u8_t, .i8_t, .bool_t => _ = try self.readBytes(1),
+            .u8_t, .i8_t => _ = try self.readBytes(1),
+            .bool_t => _ = try self.readBool(),
             .u16_t, .i16_t => _ = try self.readBytes(2),
             .u32_t, .i32_t, .f32_t => _ = try self.readBytes(4),
             .u64_t, .i64_t, .f64_t => _ = try self.readBytes(8),
@@ -156,7 +168,7 @@ const Reader = struct {
                 if (count > 64 * 1024 * 1024) return error.GgufArrayTooLarge;
                 var i: u64 = 0;
                 while (i < count) : (i += 1) {
-                    try self.skipType(elem_vt);
+                    try self.skipType(elem_vt, depth + 1);
                 }
             },
         }
@@ -344,7 +356,7 @@ pub fn parseAndValidate(
             hook_opt = try rd.readStr();
         } else if (std.mem.eql(u8, key, "glp.derived_at")) {
             if (vt != .string_t) {
-                try rd.skipType(vt);
+                try rd.skipType(vt, 0);
             } else {
                 derived_at_opt = try rd.readStr();
             }
@@ -372,7 +384,7 @@ pub fn parseAndValidate(
         } else if (std.mem.eql(u8, key, "glp.orthonormal")) {
             if (vt != .bool_t) return error.GlpInvalidOrthonormalFlag;
             orthonormal_seen = true;
-            orthonormal_val = (try rd.readInt(u8)) != 0;
+            orthonormal_val = rd.readBool() catch return error.GlpInvalidOrthonormalFlag;
         } else if (std.mem.eql(u8, key, "glp.dir_scales")) {
             if (vt != .string_t) return error.GlpInvalidDirScales;
             dir_scales_opt = try rd.readStr();
@@ -381,7 +393,7 @@ pub fn parseAndValidate(
             layer_scales_opt = try rd.readStr();
         } else {
             // Optional provenance and informational keys (glp.dose_cos, glp.resid_norm_median, etc.)
-            try rd.skipType(vt);
+            try rd.skipType(vt, 0);
         }
     }
 
@@ -394,6 +406,9 @@ pub fn parseAndValidate(
 
     // Rule 7-9: spec_version validation
     if (spec_version == 0 or spec_version > 3) return error.GlpUnsupportedSpecVersion;
+    if (spec_version == 1 and (rank > 1 or dir_scales_opt != null or layer_scales_opt != null)) {
+        return error.GlpFeatureRequiresSpecV2;
+    }
 
     // Rule 3 & 8: hook_point validation
     const hook_point: HookPoint = if (hook_opt) |hs| try HookPoint.fromStr(hs) else .residual_stream_post_layer;
@@ -425,6 +440,7 @@ pub fn parseAndValidate(
                 "glp.derived_at ({s}) differs from glp.hook_point ({s})",
                 .{ da, hook_point.asStr() },
             );
+            errdefer allocator.free(msg);
             try warnings_list.append(allocator, msg);
         }
     }
@@ -433,17 +449,24 @@ pub fn parseAndValidate(
     const entries = try allocator.alloc(TensorEntry, tensor_count);
     defer allocator.free(entries);
 
+    var plan_hidden_size: u32 = opts.hidden_size;
     var t_i: usize = 0;
     while (t_i < tensor_count) : (t_i += 1) {
         const name = try rd.readStr();
         const n_dims = try rd.readInt(u32);
         if (n_dims != 1) return error.GlpInvalidTensorRank;
         const d0 = try rd.readInt(u64);
-        if (d0 != opts.hidden_size) return error.GlpHiddenSizeMismatch;
+        if (t_i == 0 and hook_point == .residual_stream_post_layer and opts.is_hc_model and opts.hc_count > 1 and
+            d0 == @as(u64, opts.hidden_size) * @as(u64, opts.hc_count))
+        {
+            plan_hidden_size = @intCast(d0);
+        }
+        if (d0 != plan_hidden_size) return error.GlpHiddenSizeMismatch;
 
         const ggml_type = try rd.readInt(u32);
         if (ggml_type != 0) return error.GlpUnsupportedTensorDtype; // 0 == GGML_TYPE_F32
         const off = try rd.readInt(u64);
+        if ((off % alignment) != 0) return error.GlpMisalignedTensorOffset;
 
         const parsed = try parseDirectionName(name);
         if (parsed.layer >= opts.num_layers) return error.GlpLayerOutOfRange;
@@ -458,6 +481,7 @@ pub fn parseAndValidate(
                 "direction.0 allowed via --steer-allow-hook-mismatch for hook_point ({s})",
                 .{hook_point.asStr()},
             );
+            errdefer allocator.free(msg);
             try warnings_list.append(allocator, msg);
         }
 
@@ -472,11 +496,40 @@ pub fn parseAndValidate(
     if (data_start > bytes.len) return error.UnexpectedEof;
     const tensor_data = bytes[data_start..];
 
+    const n_l: usize = @intCast(opts.num_layers);
+    const n_r: usize = @intCast(rank);
+    const n_h: usize = @intCast(plan_hidden_size);
+
+    const present = try allocator.alloc(bool, n_l * n_r);
+    defer allocator.free(present);
+    @memset(present, false);
+
+    const slot_offsets = try allocator.alloc(u64, n_l * n_r);
+    defer allocator.free(slot_offsets);
+    @memset(slot_offsets, 0);
+
+    const tensor_byte_len = n_h * @sizeOf(f32);
+    for (entries) |ent| {
+        if (ent.offset > tensor_data.len or tensor_byte_len > tensor_data.len - ent.offset) {
+            return error.UnexpectedEof;
+        }
+        const slot = @as(usize, ent.layer) * n_r + @as(usize, ent.comp);
+        if (present[slot]) return error.GlpDuplicateTensor;
+        present[slot] = true;
+        slot_offsets[slot] = ent.offset;
+    }
+
     var sha_out: ?[64]u8 = null;
     if (sha_opt) |sha_str| {
         if (sha_str.len != 64) return error.GlpInvalidContentSha256;
+        var hasher = std.crypto.hash.sha2.Sha256.init(.{});
+        for (0..n_l * n_r) |slot| {
+            if (!present[slot]) continue;
+            const off: usize = @intCast(slot_offsets[slot]);
+            hasher.update(tensor_data[off .. off + tensor_byte_len]);
+        }
         var digest: [32]u8 = undefined;
-        std.crypto.hash.sha2.Sha256.hash(tensor_data, &digest, .{});
+        hasher.final(&digest);
         const hex_digest = std.fmt.bytesToHex(digest, .lower);
         var lower_expected: [64]u8 = undefined;
         for (sha_str, 0..) |c, ci| {
@@ -488,26 +541,14 @@ pub fn parseAndValidate(
         sha_out = hex_digest;
     }
 
-    const n_l: usize = @intCast(opts.num_layers);
-    const n_r: usize = @intCast(rank);
-    const n_h: usize = @intCast(opts.hidden_size);
-
     const dirs_f32 = try allocator.alloc(f32, n_l * n_r * n_h);
     errdefer allocator.free(dirs_f32);
     @memset(dirs_f32, 0.0);
 
-    const present = try allocator.alloc(bool, n_l * n_r);
-    defer allocator.free(present);
-    @memset(present, false);
-
-    const tensor_byte_len = n_h * @sizeOf(f32);
-    for (entries) |ent| {
-        if (ent.offset + tensor_byte_len > tensor_data.len) return error.UnexpectedEof;
-        const slot = @as(usize, ent.layer) * n_r + @as(usize, ent.comp);
-        if (present[slot]) return error.GlpDuplicateTensor;
-        present[slot] = true;
-
-        const src = tensor_data[@intCast(ent.offset) .. @intCast(ent.offset + tensor_byte_len)];
+    for (0..n_l * n_r) |slot| {
+        if (!present[slot]) continue;
+        const off: usize = @intCast(slot_offsets[slot]);
+        const src = tensor_data[off .. off + tensor_byte_len];
         const dst = dirs_f32[slot * n_h .. (slot + 1) * n_h];
         for (0..n_h) |hi| {
             const bits = std.mem.readInt(u32, src[hi * 4 ..][0..4], .little);
@@ -529,8 +570,8 @@ pub fn parseAndValidate(
         if (count_present == 0) continue;
         if (count_present != n_r) return error.GlpMissingRankComponent;
 
-        // Rule 9: validate orthonormality on rank > 1 in f64
-        if (n_r > 1) {
+        // Rule 9: validate orthonormality on rank > 1 and unit norm on rank-1 project in f64
+        if (n_r > 1 or mode == .project) {
             for (0..n_r) |i| {
                 const di = dirs_f32[(l * n_r + i) * n_h .. (l * n_r + i + 1) * n_h];
                 for (i..n_r) |j| {
@@ -570,7 +611,13 @@ pub fn parseAndValidate(
     for (0..n_l) |l| {
         const active_l = layer_active[l];
         for (0..n_r) |j| {
-            dir_layer_scales[l * n_r + j] = if (active_l) dir_scales[j] * layer_mult[l] else 0.0;
+            if (active_l) {
+                const combined = dir_scales[j] * layer_mult[l];
+                if (!std.math.isFinite(combined)) return error.GlpNonFiniteScale;
+                dir_layer_scales[l * n_r + j] = combined;
+            } else {
+                dir_layer_scales[l * n_r + j] = 0.0;
+            }
         }
         if (!active_l) {
             @memset(dirs_f32[l * n_r * n_h .. (l + 1) * n_r * n_h], 0.0);
@@ -594,7 +641,7 @@ pub fn parseAndValidate(
         .rank = rank,
         .orthonormal = orthonormal_val,
         .num_layers = opts.num_layers,
-        .hidden_size = opts.hidden_size,
+        .hidden_size = plan_hidden_size,
         .dirs_f32 = dirs_f32,
         .dir_layer_scales = dir_layer_scales,
         .layer_active = layer_active,
@@ -705,8 +752,33 @@ fn buildTestGguf(
 
     var sha_hex: [64]u8 = undefined;
     if (add_valid_sha256) {
+        const CanonItem = struct {
+            layer: u32,
+            comp: u32,
+            data: []const f32,
+        };
+        const items = try alloc.alloc(CanonItem, tensors.len);
+        defer alloc.free(items);
+        for (tensors, 0..) |t, ti| {
+            const p = try parseDirectionName(t.name);
+            items[ti] = .{ .layer = p.layer, .comp = p.comp, .data = t.data };
+        }
+        std.mem.sort(CanonItem, items, {}, struct {
+            fn lessThan(_: void, a: CanonItem, b: CanonItem) bool {
+                if (a.layer != b.layer) return a.layer < b.layer;
+                return a.comp < b.comp;
+            }
+        }.lessThan);
+        var hasher = std.crypto.hash.sha2.Sha256.init(.{});
+        for (items) |it| {
+            for (it.data) |f| {
+                var fbuf: [4]u8 = undefined;
+                std.mem.writeInt(u32, &fbuf, @bitCast(f), .little);
+                hasher.update(&fbuf);
+            }
+        }
         var digest: [32]u8 = undefined;
-        std.crypto.hash.sha2.Sha256.hash(data_blob.items, &digest, .{});
+        hasher.final(&digest);
         sha_hex = std.fmt.bytesToHex(digest, .lower);
     }
 
@@ -1011,4 +1083,150 @@ test "GLP parseLayerFilter, allow_hook_mismatch, and alpha == 0 no-op parity" {
     try std.testing.expectApproxEqAbs(@as(f32, 0.0), v_one[1], 1e-5);
     try std.testing.expectApproxEqAbs(@as(f32, -1.5), v_one[2], 1e-5);
     try std.testing.expectApproxEqAbs(@as(f32, 2.25), v_one[3], 1e-5);
+}
+
+test "GLP conformance: rank-1 unit norm, unpadded canonical SHA256, v1 gate, concat width, alignment, bool & scale overflow" {
+    const alloc = std.testing.allocator;
+    const unit4 = [_]f32{ 1.0, 0.0, 0.0, 0.0 };
+    const nonunit4 = [_]f32{ 2.0, 0.0, 0.0, 0.0 };
+
+    // 1. Rank-1 project rejects non-unit direction
+    {
+        const kvs = [_]TestKvEntry{
+            .{ .key = "glp.spec_version", .val = .{ .u32_v = 2 } },
+            .{ .key = "glp.mode", .val = .{ .str = "project" } },
+        };
+        const tensors = [_]TestTensor{.{ .name = "direction.1", .data = &nonunit4 }};
+        const raw = try buildTestGguf(alloc, &kvs, &tensors, false);
+        defer alloc.free(raw);
+        try std.testing.expectError(error.GlpNonOrthonormalBasis, parseAndValidate(alloc, raw, .{
+            .num_layers = 2,
+            .hidden_size = 4,
+            .is_hc_model = false,
+        }));
+    }
+
+    // 2. Canonical SHA-256 passes even when tensor table entries are out of layer order and filtered
+    {
+        const d1 = [_]f32{ 0.0, 1.0, 0.0, 0.0 };
+        const d2 = [_]f32{ 1.0, 0.0, 0.0, 0.0 };
+        const kvs = [_]TestKvEntry{
+            .{ .key = "glp.spec_version", .val = .{ .u32_v = 2 } },
+            .{ .key = "glp.mode", .val = .{ .str = "project" } },
+        };
+        const tensors = [_]TestTensor{
+            .{ .name = "direction.2", .data = &d2 },
+            .{ .name = "direction.1", .data = &d1 },
+        };
+        const raw = try buildTestGguf(alloc, &kvs, &tensors, true);
+        defer alloc.free(raw);
+        const filter = [_]bool{ false, true, false, false };
+        var plan = try parseAndValidate(alloc, raw, .{
+            .num_layers = 4,
+            .hidden_size = 4,
+            .is_hc_model = false,
+            .layer_filter = &filter,
+        });
+        defer plan.deinit();
+        try std.testing.expect(plan.layer_active[1]);
+        try std.testing.expect(!plan.layer_active[2]);
+    }
+
+    // 3. v1 rejects v2 scaling / rank features
+    {
+        const kvs = [_]TestKvEntry{
+            .{ .key = "glp.spec_version", .val = .{ .u32_v = 1 } },
+            .{ .key = "glp.dir_scales", .val = .{ .str = "1.0" } },
+        };
+        const tensors = [_]TestTensor{.{ .name = "direction.1", .data = &unit4 }};
+        const raw = try buildTestGguf(alloc, &kvs, &tensors, false);
+        defer alloc.free(raw);
+        try std.testing.expectError(error.GlpFeatureRequiresSpecV2, parseAndValidate(alloc, raw, .{
+            .num_layers = 2,
+            .hidden_size = 4,
+        }));
+    }
+
+    // 4. Non-finite combined scale rejected
+    {
+        const kvs = [_]TestKvEntry{
+            .{ .key = "glp.spec_version", .val = .{ .u32_v = 2 } },
+            .{ .key = "glp.mode", .val = .{ .str = "add" } },
+            .{ .key = "glp.dir_scales", .val = .{ .str = "1e20" } },
+            .{ .key = "glp.layer_scales", .val = .{ .str = "1:1e20" } },
+        };
+        const tensors = [_]TestTensor{.{ .name = "direction.1", .data = &unit4 }};
+        const raw = try buildTestGguf(alloc, &kvs, &tensors, false);
+        defer alloc.free(raw);
+        try std.testing.expectError(error.GlpNonFiniteScale, parseAndValidate(alloc, raw, .{
+            .num_layers = 2,
+            .hidden_size = 4,
+        }));
+    }
+
+    // 5. HC concat width (hc_count * hidden_size) accepted for residual_stream_post_layer
+    {
+        const concat8 = [_]f32{ 1.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0 };
+        const kvs = [_]TestKvEntry{
+            .{ .key = "glp.spec_version", .val = .{ .u32_v = 2 } },
+            .{ .key = "glp.mode", .val = .{ .str = "project" } },
+            .{ .key = "glp.hook_point", .val = .{ .str = "residual_stream_post_layer" } },
+        };
+        const tensors = [_]TestTensor{.{ .name = "direction.1", .data = &concat8 }};
+        const raw = try buildTestGguf(alloc, &kvs, &tensors, true);
+        defer alloc.free(raw);
+        var plan = try parseAndValidate(alloc, raw, .{
+            .num_layers = 2,
+            .hidden_size = 2,
+            .hc_count = 4,
+            .is_hc_model = true,
+            .allow_hook_mismatch = true,
+        });
+        defer plan.deinit();
+        try std.testing.expectEqual(@as(u32, 8), plan.hidden_size);
+    }
+
+    // 6. Invalid GGUF BOOL byte (2) rejected
+    {
+        var raw_list: std.ArrayListUnmanaged(u8) = .empty;
+        defer raw_list.deinit(alloc);
+        try raw_list.appendSlice(alloc, "GGUF");
+        try appendInt(&raw_list, alloc, u32, 3);
+        try appendInt(&raw_list, alloc, u64, 0);
+        try appendInt(&raw_list, alloc, u64, 1);
+        try appendGgufStr(&raw_list, alloc, "glp.orthonormal");
+        try appendInt(&raw_list, alloc, u32, @intFromEnum(GgufValType.bool_t));
+        try raw_list.append(alloc, 2);
+        try std.testing.expectError(error.GlpInvalidOrthonormalFlag, parseAndValidate(alloc, raw_list.items, .{
+            .num_layers = 2,
+            .hidden_size = 4,
+        }));
+    }
+
+    // 7. Nested array depth > 32 rejected cleanly without stack overflow
+    {
+        var raw_list: std.ArrayListUnmanaged(u8) = .empty;
+        defer raw_list.deinit(alloc);
+        try raw_list.appendSlice(alloc, "GGUF");
+        try appendInt(&raw_list, alloc, u32, 3);
+        try appendInt(&raw_list, alloc, u64, 0);
+        try appendInt(&raw_list, alloc, u64, 1);
+        try appendGgufStr(&raw_list, alloc, "custom.nested");
+        try appendInt(&raw_list, alloc, u32, @intFromEnum(GgufValType.array_t));
+        var d: usize = 0;
+        while (d < 35) : (d += 1) {
+            if (d + 1 < 35) {
+                try appendInt(&raw_list, alloc, u32, @intFromEnum(GgufValType.array_t));
+                try appendInt(&raw_list, alloc, u64, 1);
+            } else {
+                try appendInt(&raw_list, alloc, u32, @intFromEnum(GgufValType.u32_t));
+                try appendInt(&raw_list, alloc, u64, 1);
+                try appendInt(&raw_list, alloc, u32, 42);
+            }
+        }
+        try std.testing.expectError(error.GgufNestingTooDeep, parseAndValidate(alloc, raw_list.items, .{
+            .num_layers = 2,
+            .hidden_size = 4,
+        }));
+    }
 }

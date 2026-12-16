@@ -17,7 +17,7 @@ term. It does **not** materialize FP16 weights for quantized linears.
 cd hix2-wt-quantizer/tools/quantizer
 zig build -Doptimize=ReleaseFast
 ./zig-out/bin/hi2-zig quantize-model <src_hf_dir> <dst_dir> \
-  --format hi4 --shard-bytes 1073741824
+  --format hi4 --qad=1 --shard-bytes 1073741824
 ./zig-out/bin/hi2-zig verify-hi4 <dst_dir> --source <src_hf_dir>
 ../../zig-out/bin/hix2 pack <dst_dir> <out.hix2pack>
 ```

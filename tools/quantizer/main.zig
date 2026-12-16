@@ -1863,6 +1863,18 @@ fn verifyHi4Checkpoint(
         else => return error.InvalidHi4Config,
     };
     if (!std.mem.eql(u8, quant_method, "hi4")) return error.NotHi4Checkpoint;
+    const qad_val = qobj.get("qad") orelse return error.Hi4ProductionRequiresQad;
+    const qad = switch (qad_val) {
+        .bool => |b| b,
+        else => return error.InvalidHi4Config,
+    };
+    if (!qad) return error.Hi4ProductionRequiresQad;
+    const activation_qad_val = qobj.get("activation_qad") orelse return error.Hi4ProductionRequiresQad;
+    const activation_qad = switch (activation_qad_val) {
+        .bool => |b| b,
+        else => return error.InvalidHi4Config,
+    };
+    if (!activation_qad) return error.Hi4ProductionRequiresQad;
     var group_size: usize = 32;
     if (qobj.get("group_size")) |gv| {
         group_size = switch (gv) {
@@ -2026,7 +2038,7 @@ fn verifyHi4Checkpoint(
 
     const bpw = hi4.actualBpw(qbytes, weights);
     std.debug.print(
-        "[PASS] verify-hi4: path={s} shards={d} quantized_layers={d} copied_tensors={d} native_fields={d} weights={d} qbytes={d} bpw={d:.4} dequantized_rows={d} zero_rows={d} nan_rows={d}\n",
+        "[PASS] verify-hi4: path={s} shards={d} quantized_layers={d} copied_tensors={d} native_fields={d} weights={d} qbytes={d} bpw={d:.4} dequantized_rows={d} zero_rows={d} nan_rows={d} qad=true activation_qad=true\n",
         .{
             path,
             loaded.shard_count,

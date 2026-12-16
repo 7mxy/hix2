@@ -173,13 +173,17 @@ fn requireA8Available(available: bool, out: *std.Io.Writer) !void {
     }
 }
 
-/// Sets `HIX2_A8_SIM=1` for the runner and restores the previous value on deinit.
+/// Sets or clears `HIX2_A8_SIM` for the runner and restores the previous value on deinit.
 pub const A8SimEnvGuard = struct {
     allocator: std.mem.Allocator = std.heap.page_allocator,
     prev: ?[:0]u8 = null,
     active: bool = false,
 
     pub fn activate(self: *A8SimEnvGuard, allocator: std.mem.Allocator) !void {
+        return self.activateMode(allocator, true);
+    }
+
+    pub fn activateMode(self: *A8SimEnvGuard, allocator: std.mem.Allocator, enabled: bool) !void {
         self.allocator = allocator;
         if (envGet(a8_sim_env)) |value| {
             self.prev = try allocator.dupeSentinel(u8, value, 0);
@@ -188,7 +192,11 @@ pub const A8SimEnvGuard = struct {
             allocator.free(p);
             self.prev = null;
         };
-        if (setenv(a8_sim_env, "1", 1) != 0) return error.EnvSetFailed;
+        if (enabled) {
+            if (setenv(a8_sim_env, "1", 1) != 0) return error.EnvSetFailed;
+        } else {
+            if (unsetenv(a8_sim_env) != 0) return error.EnvSetFailed;
+        }
         self.active = true;
     }
 
@@ -646,8 +654,8 @@ pub fn evaluateWithOptions(
     var a8_guard: A8SimEnvGuard = .{};
     if (a8_simulation) {
         try requireA8Available(a8SimAvailable(), out);
-        try a8_guard.activate(allocator);
     }
+    try a8_guard.activateMode(allocator, a8_simulation);
     defer a8_guard.deinit();
 
     const max_m: u32 = @intCast(@min(ids.len, @as(usize, forward_chunk_max)));
@@ -1015,6 +1023,11 @@ test "A8 sim env guard sets HIX2_A8_SIM=1 and restores previous value" {
 
     var guard = A8SimEnvGuard{};
     try guard.activate(allocator);
+    try std.testing.expectEqualStrings("1", envGet(a8_sim_env).?);
+    var clear_guard = A8SimEnvGuard{};
+    try clear_guard.activateMode(allocator, false);
+    try std.testing.expect(envGet(a8_sim_env) == null);
+    clear_guard.deinit();
     try std.testing.expectEqualStrings("1", envGet(a8_sim_env).?);
     guard.deinit();
     if (before) |v| {

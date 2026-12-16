@@ -3538,8 +3538,22 @@ test "mcp server resolves tools, plans, submits idempotent jobs, and cancels" {
     var log_json = try pipeline.parseJson(alloc, log_text);
     defer log_json.deinit(alloc);
     try std.testing.expect(log_json.get("available") == null);
-    try std.testing.expectEqualStrings("", log_json.getString("data").?);
+    const log_b64 = log_json.getString("data").?;
+    const log_dec_len = try std.base64.standard.Decoder.calcSizeForSlice(log_b64);
+    const log_decoded = try alloc.alloc(u8, log_dec_len);
+    defer alloc.free(log_decoded);
+    try std.base64.standard.Decoder.decode(log_decoded, log_b64);
+    try std.testing.expect(std.mem.indexOf(u8, log_decoded, "worker started operation=quantize") != null);
+    try std.testing.expect(std.mem.indexOf(u8, log_decoded, "worker finished state=succeeded returncode=0") != null);
     try std.testing.expect(log_json.getBool("eof").?);
+
+    const queued_log_uri = try jobResourceUri(alloc, first_job, "log");
+    defer alloc.free(queued_log_uri);
+    const queued_log_text = try server.readResource(alloc, queued_log_uri);
+    defer alloc.free(queued_log_text);
+    var queued_log_json = try pipeline.parseJson(alloc, queued_log_text);
+    defer queued_log_json.deinit(alloc);
+    try std.testing.expectEqualStrings("", queued_log_json.getString("data").?);
 
     const manifest_path = try pipeline.pathJoin(alloc, artifact_dir, "hi2_run.json");
     defer alloc.free(manifest_path);

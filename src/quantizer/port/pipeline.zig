@@ -9477,6 +9477,46 @@ fn quantizeManifestSucceeded(
     return std.mem.eql(u8, state, "succeeded");
 }
 
+const MAX_WORKER_LOG_BYTES: usize = 64 * 1024;
+
+fn appendWorkerLogBounded(
+    store: *JobStore,
+    allocator: std.mem.Allocator,
+    job_id: []const u8,
+    line: []const u8,
+) void {
+    const dir = store.jobDir(allocator, job_id) catch return;
+    defer allocator.free(dir);
+    const worker_log = pathJoin(allocator, dir, "worker.log") catch return;
+    defer allocator.free(worker_log);
+    const existing = readFileAlloc(store.io, allocator, worker_log, MAX_WORKER_LOG_BYTES * 2) catch |err| switch (err) {
+        error.FileNotFound => allocator.dupe(u8, "") catch return,
+        else => allocator.dupe(u8, "") catch return,
+    };
+    defer allocator.free(existing);
+
+    const needs_nl = existing.len > 0 and existing[existing.len - 1] != '\n';
+    const combined_len = existing.len + (if (needs_nl) @as(usize, 1) else 0) + line.len + 1;
+    var combined = allocator.alloc(u8, combined_len) catch return;
+    defer allocator.free(combined);
+    var pos: usize = 0;
+    @memcpy(combined[pos .. pos + existing.len], existing);
+    pos += existing.len;
+    if (needs_nl) {
+        combined[pos] = '\n';
+        pos += 1;
+    }
+    @memcpy(combined[pos .. pos + line.len], line);
+    pos += line.len;
+    combined[pos] = '\n';
+
+    const tail = if (combined.len > MAX_WORKER_LOG_BYTES)
+        combined[combined.len - MAX_WORKER_LOG_BYTES ..]
+    else
+        combined;
+    atomicWriteFile(store.io, worker_log, tail) catch {};
+}
+
 fn publishJobExit(
     store: *JobStore,
     allocator: std.mem.Allocator,
@@ -9598,6 +9638,10 @@ fn runWorkerLifecycle(
     {
         const pid: i64 = @intCast(std.c.getpid());
         jsonObjectPut(allocator, &started, "pid", .{ .integer = pid }) catch {};
+        if (std.fmt.allocPrint(allocator, "worker started operation={s} pid={d}", .{ operation, pid })) |line| {
+            defer allocator.free(line);
+            appendWorkerLogBounded(store, allocator, job_id, line);
+        } else |_| {}
     }
     {
         var started_item = progress.event(allocator, "worker", "started", &started) catch null;
@@ -9651,6 +9695,24 @@ fn runWorkerLifecycle(
         }
     }
 
+    if (error_value) |*errv| {
+        if (std.fmt.allocPrint(allocator, "worker finished state={s} returncode={d} error={s}: {s}", .{
+            receipt_state,
+            return_code,
+            errv.getString("type") orelse "Error",
+            errv.getString("message") orelse "",
+        })) |line| {
+            defer allocator.free(line);
+            appendWorkerLogBounded(store, allocator, job_id, line);
+        } else |_| {}
+    } else if (std.fmt.allocPrint(allocator, "worker finished state={s} returncode={d}", .{
+        receipt_state,
+        return_code,
+    })) |line| {
+        defer allocator.free(line);
+        appendWorkerLogBounded(store, allocator, job_id, line);
+    } else |_| {}
+
     const dir = try store.jobDir(allocator, job_id);
     defer allocator.free(dir);
     const receipt_path = try pathJoin(allocator, dir, "receipt.json");
@@ -9693,6 +9755,7 @@ pub fn superviseJob(
         const row = jobFindRow(&reg.value, job_id) orelse return error.UnknownJob;
         if (JobStore.rowIsTerminal(row)) return 0;
     }
+
     const dir = try store.jobDir(allocator, job_id);
     defer allocator.free(dir);
     try ensureJobLogFiles(store, allocator, dir);
@@ -10267,6 +10330,16 @@ test "job store persists state transitions cancellation leases and recovery" {
         if (std.mem.eql(u8, phase, "job") and std.mem.eql(u8, status, "succeeded")) saw_succeeded = true;
     }
     try std.testing.expect(saw_running and saw_worker_started and saw_succeeded);
+    {
+        const done_dir = try store.jobDir(alloc, job_id);
+        defer alloc.free(done_dir);
+        const done_log_path = try pathJoin(alloc, done_dir, "worker.log");
+        defer alloc.free(done_log_path);
+        const done_log = try readFileAlloc(io, alloc, done_log_path, MAX_WORKER_LOG_BYTES);
+        defer alloc.free(done_log);
+        try std.testing.expect(std.mem.indexOf(u8, done_log, "worker started operation=validate") != null);
+        try std.testing.expect(std.mem.indexOf(u8, done_log, "worker finished state=succeeded returncode=0") != null);
+    }
     var cancel_done = try store.cancel(alloc, job_id);
     defer cancel_done.deinit(alloc);
     try std.testing.expectEqualStrings("already_finished", cancel_done.getString("cancellation").?);
@@ -10302,6 +10375,15 @@ test "job store persists state transitions cancellation leases and recovery" {
     defer failed.deinit(alloc);
     try std.testing.expectEqualStrings("failed", failed.getString("state").?);
     try std.testing.expectEqualStrings("TestFailure", failed.get("error").?.getString("type").?);
+    {
+        const fail_dir = try store.jobDir(alloc, f_id);
+        defer alloc.free(fail_dir);
+        const fail_log_path = try pathJoin(alloc, fail_dir, "worker.log");
+        defer alloc.free(fail_log_path);
+        const fail_log = try readFileAlloc(io, alloc, fail_log_path, MAX_WORKER_LOG_BYTES);
+        defer alloc.free(fail_log);
+        try std.testing.expect(std.mem.indexOf(u8, fail_log, "worker finished state=failed returncode=1 error=TestFailure") != null);
+    }
 
     // Conflicting path jobs queue until the holder releases its lease.
     const ConflictCtx = struct {

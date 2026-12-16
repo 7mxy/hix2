@@ -48,9 +48,9 @@ pub const CODEBOOK_GAUSS_LM_I8: []const u8 = "gauss_lm_i8";
 
 /// Normative signed `int8` `gauss_lm_i8` levels from `hi2/format_v5.py`,
 /// shared with the `hi2_v5` loader and `codebooks` module.
-pub const GAUSS_LM_I8_2 = hi2v5.GAUSS_LM_I8_2;
-pub const GAUSS_LM_I8_3 = hi2v5.GAUSS_LM_I8_3;
-pub const GAUSS_LM_I8_4 = hi2v5.GAUSS_LM_I8_4;
+pub const GAUSS_LM_I8_2 = hi2v5.FORMAT_V5_GAUSS_LM_I8_2;
+pub const GAUSS_LM_I8_3 = hi2v5.FORMAT_V5_GAUSS_LM_I8_3;
+pub const GAUSS_LM_I8_4 = hi2v5.FORMAT_V5_GAUSS_LM_I8_4;
 
 pub const GAUSS_LM_MAX_ABS_2: f32 = 1.510742;
 pub const GAUSS_LM_MAX_ABS_3: f32 = 2.152344;

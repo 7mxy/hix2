@@ -180,9 +180,9 @@ struct Hix2BatchedHi2MoeArgs {
 #define HIX2_ACT_SWIGLU_SOFTCAPPED  1u
 #define HIX2_ACT_SWIGLU_PLAIN       2u /* standard silu(gate) * up (Qwen4) */
 
-#define HIX2_V5_CB2_I8_DEFAULT      0x7F26DA81u
-#define HIX2_V5_CB3_I8_POS_DEFAULT  0x7F4F2D0Eu
-#define HIX2_V5_CB3_I8_NEG_DEFAULT  0x81B1D3F2u
+#define HIX2_V5_CB2_I8_DEFAULT      0x7F30D081u
+#define HIX2_V5_CB3_I8_POS_DEFAULT  0x7F4F2E0Fu
+#define HIX2_V5_CB3_I8_NEG_DEFAULT  0x81B1D2F1u
 
 struct Hix2Hi2V5Desc {
     uint64_t codes_va;         /* K-first block-transposed words: block g at block_off[g], layout [wr, 64] */
@@ -190,9 +190,9 @@ struct Hix2Hi2V5Desc {
     uint64_t block_nbits_va;   /* uint8_t[G_R] bit-width in {2, 3, 4, 8} per 64-row block */
     uint64_t row_scale_va;     /* float[r_total] pre-folded scale */
     uint64_t inv_col_scale_va; /* optional uint16_t[k_cols] fp16 (0 if absent; mandatory 0 on MoE w13) */
-    uint32_t cb2_i8;           /* 4x int8 LE: default 0x7F26DA81 */
-    uint32_t cb3_i8_pos;       /* 4x int8 [cb3[4], cb3[5], cb3[6], cb3[7]]: default 0x7F4F2D0E */
-    uint32_t cb3_i8_neg;       /* 4x int8 [cb3[3], cb3[2], cb3[1], cb3[0]]: default 0x81B1D3F2 */
+    uint32_t cb2_i8;           /* 4x int8 LE: default 0x7F30D081 */
+    uint32_t cb3_i8_pos;       /* 4x int8 [cb3[4], cb3[5], cb3[6], cb3[7]]: default 0x7F4F2E0F */
+    uint32_t cb3_i8_neg;       /* 4x int8 [cb3[3], cb3[2], cb3[1], cb3[0]]: default 0x81B1D2F1 */
     uint32_t cb4_i8[4];        /* 16x int8 LE: ascending levels */
     uint32_t r_total;          /* logical output rows R */
     uint32_t k_cols;           /* logical input cols K (multiple of rot_in) */

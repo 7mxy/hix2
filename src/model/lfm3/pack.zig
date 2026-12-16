@@ -201,7 +201,7 @@ pub fn packLfm3CheckpointAtomic(
     const cfg_bytes = cfgs.cfg_json.?;
     const gen_bytes = cfgs.gen_json;
     const mc = cfgs.mc;
-    if (mc.arch != .lfm3_omni) return error.UnsupportedModelArchitecture;
+    if (mc.arch != .lfm3_omni and mc.arch != .lfm3) return error.UnsupportedModelArchitecture;
     try mc.validateKernelSupport();
 
     var main_dir = try st_dir.SafetensorsDir.open(arena, model_dir);

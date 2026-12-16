@@ -21,7 +21,7 @@ Zero-runtime, zero-Mathlib Lean 4 (`v4.36.0`) formal verification suite for `hix
 - `Hix2Formal.KirLdsProof`: XOR LDS swizzle injectivity, `frag_off`/`store_off` consistency,
   32-bank conflict freedom across all row-groups, and `NBUF=2` double-buffer `kir_run_k_loop`
   race freedom (`hix2_kir_sched.h`, `hix2_kir_gemm.h`)
-- `Hix2Formal.KirGgmlProof`: Unified GGML K-first `ROW_GROUP=64` plane bijection & 6-kind layout
+- `Hix2Formal.KirGgmlProof`: Unified GGML K-first `ROW_GROUP=64` plane bounds/injectivity & 6-kind layout
   validity, GDN V-head un-tiling bijection, unsigned-offset `x_sum` dot-product equivalence,
   `x_lds[32][12]` staging alignment & `cta_sk4` split-K coverage (`hix2_kir_ggml.h`,
   `src/loader/ggml_quant.zig`, `src/model/qwen4/pack_gguf.zig`)

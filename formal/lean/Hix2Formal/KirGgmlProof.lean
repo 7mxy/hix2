@@ -4,7 +4,7 @@
 Formalizes and proves the core memory-layout, algebraic, and kernel-scheduling invariants of the
 unified HIX2-KIR GGML pipeline (`abi/common/hix2_quant_abi.h`, `src/loader/ggml_quant.zig`,
 `src/model/qwen4/pack_gguf.zig`, `kernels/hip/common/hix2_kir_ggml.h`):
-1. K-first `ROW_GROUP=64` plane layout (`[rg][kb][w][64]`): strict bounds, full bijection, and
+1. K-first `ROW_GROUP=64` plane layout (`[rg][kb][w][64]`): strict bounds, coordinate injectivity, and
    inter-row-group disjointness, plus 6-kind (`IQ4_NL`, `IQ4_XS`, `Q4_K`, `Q5_K`, `Q6_K`, `Q8_0`)
    block geometry & alignment invariants.
 2. GDN V-head un-tiling bijection (`tileVHead` ↔ `untileVHead`) preserving bijective head order
@@ -17,7 +17,7 @@ unified HIX2-KIR GGML pipeline (`abi/common/hix2_quant_abi.h`, `src/loader/ggml_
 
 namespace Hix2Formal.KirGgml
 
-/-! ## 1. K-First `ROW_GROUP=64` Plane Bijection & 6-Kind Geometry -/
+/-! ## 1. K-First `ROW_GROUP=64` Plane Injectivity & 6-Kind Geometry -/
 
 /-- Element offset inside a K-first `[gR][nKblks][wpb][64]` GGML weight plane. -/
 def ggmlPlaneIdx (nKblks wpb rg kb w lane : Nat) : Nat :=

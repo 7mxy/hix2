@@ -57,6 +57,12 @@ fn canOpenPack(allocator: std.mem.Allocator, pack_path: []const u8) bool {
     return true;
 }
 
+fn canOpenHfPack(allocator: std.mem.Allocator, pack_path: []const u8) bool {
+    var s = hix2pack.Hix2PackStream.open(allocator, pack_path, false, false) catch return false;
+    defer s.deinit();
+    return (s.header.meta.flags & hix2pack.PACK_FLAG_GGML) == 0;
+}
+
 fn loadConfigFromPackPath(allocator: std.mem.Allocator, pack_path: []const u8) ?model_config.ModelConfig {
     var s = hix2pack.Hix2PackStream.open(allocator, pack_path, false, false) catch return null;
     defer s.deinit();
@@ -131,7 +137,7 @@ pub fn pruneSafetensorsInDir(
     dir_path: []const u8,
     verify_pack_path: []const u8,
 ) !PruneStats {
-    if (!canOpenPack(allocator, verify_pack_path)) return error.CannotPruneWithoutValidPack;
+    if (!canOpenHfPack(allocator, verify_pack_path)) return error.CannotPruneWithoutValidPack;
 
     var dir = try std.Io.Dir.cwd().openDir(io, dir_path, .{ .iterate = true });
     defer dir.close(io);
@@ -163,7 +169,7 @@ pub fn pruneSafetensorsInDir(
     return stats;
 }
 
-fn defaultGgufPackPath(allocator: std.mem.Allocator, gguf_path: []const u8) ![]u8 {
+pub fn defaultGgufPackPath(allocator: std.mem.Allocator, gguf_path: []const u8) ![]u8 {
     const dir_path = std.fs.path.dirname(gguf_path) orelse ".";
     const base = std.fs.path.basename(gguf_path);
     const no_ext = if (std.mem.endsWith(u8, base, ".gguf")) base[0 .. base.len - ".gguf".len] else base;
@@ -178,7 +184,7 @@ fn defaultGgufPackPath(allocator: std.mem.Allocator, gguf_path: []const u8) ![]u
         break :blk before_of[0..dash_pos];
     } else no_ext;
     const safe_stem = if (stem.len > 0) stem else "model";
-    return std.fmt.allocPrint(allocator, "{s}/{s}.hix2pack", .{ std.mem.trimEnd(u8, dir_path, "/"), safe_stem });
+    return std.fmt.allocPrint(allocator, "{s}/{s}.gguf.hix2pack", .{ std.mem.trimEnd(u8, dir_path, "/"), safe_stem });
 }
 
 fn hasHfCheckpointInDir(allocator: std.mem.Allocator, io: std.Io, dir_path: []const u8) !bool {
@@ -233,7 +239,7 @@ fn prepareDirPack(
     const cache_hit = if (is_gguf_source)
         cachedGgufPackMatchesSource(allocator, pack_path, dir_path)
     else
-        canOpenPack(allocator, pack_path);
+        canOpenHfPack(allocator, pack_path);
 
     var cfg_info = if (is_gguf_source and cache_hit)
         (loadConfigFromPackPath(allocator, pack_path) orelse try readConfigMetadataInDirOrPack(allocator, io, effective_dir, pack_path))
@@ -754,14 +760,17 @@ test "defaultGgufPackPath separates distinct GGUF models and groups split shards
     defer alloc.free(p1);
     const p2 = try defaultGgufPackPath(alloc, "/models/Qwen4-Q5_K_M.gguf");
     defer alloc.free(p2);
-    try std.testing.expectEqualStrings("/models/Qwen4-IQ4_NL.hix2pack", p1);
-    try std.testing.expectEqualStrings("/models/Qwen4-Q5_K_M.hix2pack", p2);
+    const p3 = try defaultGgufPackPath(alloc, "/models/model.gguf");
+    defer alloc.free(p3);
+    try std.testing.expectEqualStrings("/models/Qwen4-IQ4_NL.gguf.hix2pack", p1);
+    try std.testing.expectEqualStrings("/models/Qwen4-Q5_K_M.gguf.hix2pack", p2);
+    try std.testing.expectEqualStrings("/models/model.gguf.hix2pack", p3);
     try std.testing.expect(!std.mem.eql(u8, p1, p2));
 
     const s1 = try defaultGgufPackPath(alloc, "/models/Qwen4-UD-00001-of-00002.gguf");
     defer alloc.free(s1);
     const s2 = try defaultGgufPackPath(alloc, "/models/Qwen4-UD-00002-of-00002.gguf");
     defer alloc.free(s2);
-    try std.testing.expectEqualStrings("/models/Qwen4-UD.hix2pack", s1);
+    try std.testing.expectEqualStrings("/models/Qwen4-UD.gguf.hix2pack", s1);
     try std.testing.expectEqualStrings(s1, s2);
 }

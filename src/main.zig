@@ -242,7 +242,10 @@ pub fn main(init: std.process.Init) !void {
 
     if (cli.pack_model_dir) |pmd| {
         const owned_pack_out: ?[]u8 = if (cli.pack_out_path == null)
-            try std.fmt.allocPrint(allocator, "{s}/model.hix2pack", .{std.mem.trimEnd(u8, pmd, "/")})
+            (if (std.mem.endsWith(u8, pmd, ".gguf"))
+                try model_resolver.defaultGgufPackPath(allocator, pmd)
+            else
+                try std.fmt.allocPrint(allocator, "{s}/model.hix2pack", .{std.mem.trimEnd(u8, pmd, "/")}))
         else
             null;
         defer if (owned_pack_out) |p| allocator.free(p);
@@ -252,8 +255,12 @@ pub fn main(init: std.process.Init) !void {
             pmd, pout, hdr.num_entries, hdr.payload_bytes, hdr.meta.flags,
         });
         if (cli.prune_safetensors) {
-            const st = try model_resolver.pruneSafetensorsInDir(allocator, io, pmd, pout);
-            try out.print("[prune] removed {d} safetensors file(s), freed {d} MiB\n", .{ st.files_removed, st.bytes_freed / (1024 * 1024) });
+            if ((hdr.meta.flags & hix2pack.PACK_FLAG_GGML) == 0) {
+                const st = try model_resolver.pruneSafetensorsInDir(allocator, io, pmd, pout);
+                try out.print("[prune] removed {d} safetensors file(s), freed {d} MiB\n", .{ st.files_removed, st.bytes_freed / (1024 * 1024) });
+            } else {
+                try out.print("[prune] skipped safetensors prune for GGML/GGUF pack\n", .{});
+            }
         }
         try out.flush();
         return;

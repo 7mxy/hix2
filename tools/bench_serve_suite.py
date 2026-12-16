@@ -248,6 +248,7 @@ def run_suite(args: argparse.Namespace) -> Dict[str, Any]:
             ("16k", 16384, 256, False),
             ("64k", 65536, 256, False),
             ("128k_needle", 130400, 32, True),
+            ("256k_needle", 261000, 32, True),
         ]:
             if target_p > args.max_ctx:
                 continue

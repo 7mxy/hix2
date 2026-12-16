@@ -289,14 +289,17 @@ pub fn discoverGgufShards(allocator: std.mem.Allocator, path: []const u8) ![][]u
             }
             var matched = std.ArrayList([]u8).empty;
             errdefer freePathList(allocator, &matched);
+            var found_requested = false;
             for (all_in_dir) |cand| {
                 const cbase = std.fs.path.basename(cand);
                 if (parseSplitShardFilename(cbase)) |ctag| {
                     if (ctag.total == tag.total and std.mem.eql(u8, ctag.prefix, tag.prefix)) {
+                        if (std.mem.eql(u8, cbase, base)) found_requested = true;
                         try matched.append(allocator, try allocator.dupe(u8, cand));
                     }
                 }
             }
+            if (!found_requested) return error.FileNotFound;
             const out = try matched.toOwnedSlice(allocator);
             errdefer {
                 for (out) |p| allocator.free(p);
@@ -1403,6 +1406,13 @@ fn packQwen4GgufInternal(
             const ptab = try gd.getTensorReq("per_layer_token_embd.weight");
             const ptab_rows = try tensorRowCount(ptab.info);
             if (try tensorColCount(ptab.info) != ple_ng_e_hd) return error.ShapeMismatch;
+            for (ple_no_vals.?, ple_nv_vals.?) |ho, hv| {
+                if (ho < 0 or hv <= 0) return error.ShapeMismatch;
+                const ho_u: u64 = @intCast(ho);
+                const hv_u: u64 = @intCast(hv);
+                const h_end = std.math.add(u64, ho_u, hv_u) catch return error.ShapeMismatch;
+                if (h_end > ptab_rows) return error.ShapeMismatch;
+            }
             ple_table_loc = ptab;
             ple_gguf_rows = ptab_rows;
 
@@ -2701,6 +2711,7 @@ fn cleanupTestTmpDir(allocator: std.mem.Allocator, dir_path: []const u8) void {
         "model-00002-of-00002.gguf",
         "model.hix2pack",
         "model.hix2pack.lock",
+        "model.tokenizer.json",
         "tokenizer.json",
     };
     for (names) |nm| {

@@ -180,6 +180,15 @@ __device__ __forceinline__ float ggml_accum_sub32(
     }
 }
 
+__device__ __forceinline__ uint2 ggml_load_h4_bits(G_CPTR(uint16_t) p) {
+    if ((reinterpret_cast<uintptr_t>(p) & 7ull) == 0ull) {
+        return *reinterpret_cast<G_CPTR(uint2)>(p);
+    }
+    const uint32_t lo = static_cast<uint32_t>(p[0]) | (static_cast<uint32_t>(p[1]) << 16);
+    const uint32_t hi = static_cast<uint32_t>(p[2]) | (static_cast<uint32_t>(p[3]) << 16);
+    return make_uint2(lo, hi);
+}
+
 __device__ __forceinline__ void ggml_quant_a8_impl(const Hix2GgmlQuantA8Args& args) {
     const uint32_t tid = static_cast<uint32_t>(threadIdx.x);
     const uint32_t col_base = (static_cast<uint32_t>(blockIdx.x) * static_cast<uint32_t>(blockDim.x) + tid) * 4u;
@@ -190,15 +199,15 @@ __device__ __forceinline__ void ggml_quant_a8_impl(const Hix2GgmlQuantA8Args& ar
     if (args.swiglu_mode == HIX2_ACT_SWIGLU_NONE) {
         const uint32_t stride = (args.x_stride != 0u) ? args.x_stride : args.k_cols;
         G_CPTR(uint16_t) xp = reinterpret_cast<G_CPTR(uint16_t)>(args.x_va) + static_cast<uint64_t>(row) * stride + col_base;
-        const uint2 xv = *reinterpret_cast<G_CPTR(uint2)>(xp);
+        const uint2 xv = ggml_load_h4_bits(xp);
         hix2_unpack_h2_word(xv.x, v0, v1);
         hix2_unpack_h2_word(xv.y, v2, v3);
     } else {
         const uint32_t stride = (args.x_stride != 0u) ? args.x_stride : (2u * args.k_cols);
         G_CPTR(uint16_t) gp = reinterpret_cast<G_CPTR(uint16_t)>(args.x_va) + static_cast<uint64_t>(row) * stride + col_base;
         G_CPTR(uint16_t) up = gp + args.k_cols;
-        const uint2 gv = *reinterpret_cast<G_CPTR(uint2)>(gp);
-        const uint2 uv = *reinterpret_cast<G_CPTR(uint2)>(up);
+        const uint2 gv = ggml_load_h4_bits(gp);
+        const uint2 uv = ggml_load_h4_bits(up);
         float g[4], u[4];
         hix2_unpack_h2_word(gv.x, g[0], g[1]);
         hix2_unpack_h2_word(gv.y, g[2], g[3]);

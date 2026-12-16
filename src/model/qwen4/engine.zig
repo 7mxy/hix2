@@ -592,6 +592,12 @@ pub const Qwen4Engine = struct {
             for (0..tp_world) |r| {
                 if (rank_outs[r].err) |e| return e;
             }
+            if (rank_outs[0].w.?.mc.quant_format.isGgml()) {
+                if (!kernels.ggml.loaded) return error.MissingKernelModule;
+                for (1..tp_world) |r| {
+                    if (!peer_dev_init[r].k.ggml.loaded) return error.MissingKernelModule;
+                }
+            }
             w_r0 = rank_outs[0].w.?;
             r0 = rank_outs[0].rr.?;
             rank_outs[0].w = null;
@@ -608,14 +614,12 @@ pub const Qwen4Engine = struct {
                 0,
                 .{},
             );
-        }
-        errdefer w_r0.deinit();
-        if (w_r0.mc.quant_format.isGgml()) {
-            if (!kernels.ggml.loaded) return error.MissingKernelModule;
-            for (1..tp_world) |r| {
-                if (!peer_dev_init[r].k.ggml.loaded) return error.MissingKernelModule;
+            if (w_r0.mc.quant_format.isGgml() and !kernels.ggml.loaded) {
+                w_r0.deinit();
+                return error.MissingKernelModule;
             }
         }
+        errdefer w_r0.deinit();
         const cfg_r0 = rank_cfgs[0];
 
         var disk_ple_reader: ?ngram.DiskPleReader = null;

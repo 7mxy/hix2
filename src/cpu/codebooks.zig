@@ -23,3 +23,9 @@ pub const GAUSS_LM_I8_4 = [16]i8{
     -127, -99, -77, -60, -45, -32, -19, -6,
     6,    19,  32,  45,  60,  77,  99,  127,
 };
+
+/// Canonical GGML IQ4_NL / IQ4_XS 4-bit non-linear int8 codebook (`kvalues_iq4nl`).
+pub const KVALUES_IQ4NL = [16]i8{
+    -127, -104, -83, -65, -49, -35, -22, -10,
+    1,    13,   25,  38,  53,  69,  89,  113,
+};

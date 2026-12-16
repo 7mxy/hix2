@@ -50,6 +50,8 @@ pub const QuantFormat = enum {
     hi2_v6_0,
     hi2_v6_1,
     hi4_v0,
+    iq4_nl,
+    iq4_xs,
 
     pub fn isHi2V6(self: QuantFormat) bool {
         return self == .hi2_v6_0 or self == .hi2_v6_1;
@@ -57,6 +59,10 @@ pub const QuantFormat = enum {
 
     pub fn isHi4(self: QuantFormat) bool {
         return self == .hi4_v0;
+    }
+
+    pub fn isIq4(self: QuantFormat) bool {
+        return self == .iq4_nl or self == .iq4_xs;
     }
 };
 

@@ -45,7 +45,9 @@ const kfd_encoder = if (build_options.kfd_available) @import("kfd_encoder") else
     }
 };
 const KfdBatchRuntime = kfd_encoder.KfdBatchRuntime;
-test { _ = hq; }
+test {
+    _ = hq;
+}
 
 extern fn kir_metal_encode_batch_codec(
     msl_path: [*:0]const u8,
@@ -2092,7 +2094,7 @@ pub fn main(init: std.process.Init) !void {
         _ = std.c.clock_gettime(std.c.CLOCK.MONOTONIC, &ts1);
         const dt_ns: f64 = @floatFromInt((ts1.sec - ts0.sec) * 1_000_000_000 + (ts1.nsec - ts0.nsec));
         std.debug.print("{d} tiles in {d:.3} s ({d:.3} ms/tile, {d:.1} tiles/s)\n", .{
-            n, dt_ns / 1e9, dt_ns / (1e6 * @as(f64, @floatFromInt(n))),
+            n,                                          dt_ns / 1e9, dt_ns / (1e6 * @as(f64, @floatFromInt(n))),
             @as(f64, @floatFromInt(n)) / (dt_ns / 1e9),
         });
         return;
@@ -2371,9 +2373,15 @@ pub fn main(init: std.process.Init) !void {
             encoded.deinit(alloc);
         }
         var owned_names = std.ArrayList([]u8).empty;
-        defer { for (owned_names.items) |n| alloc.free(n); owned_names.deinit(alloc); }
+        defer {
+            for (owned_names.items) |n| alloc.free(n);
+            owned_names.deinit(alloc);
+        }
         var shape_ptrs = std.ArrayList(*[3]usize).empty;
-        defer { for (shape_ptrs.items) |p3| alloc.destroy(p3); shape_ptrs.deinit(alloc); }
+        defer {
+            for (shape_ptrs.items) |p3| alloc.destroy(p3);
+            shape_ptrs.deinit(alloc);
+        }
 
         var nq: usize = 0;
         var ncopy: usize = 0;
@@ -2511,8 +2519,6 @@ pub fn main(init: std.process.Init) !void {
         return;
     }
     if (std.mem.eql(u8, cmd, "encode-row")) {
-
-
         const path = args.next() orelse return error.MissingPath;
         const tensor_name = args.next() orelse return error.MissingTensor;
         const row_s = args.next() orelse "0";
@@ -2548,7 +2554,10 @@ pub fn main(init: std.process.Init) !void {
         const spec = try v6.codeSpec(2);
         try q.encodeTriTile(alloc, 2, &target, &qv, words[0..spec.n_words]);
         var err: f64 = 0;
-        for (target, qv) |a, b| { const d = @as(f64, a) - @as(f64, @floatFromInt(b)); err += d * d; }
+        for (target, qv) |a, b| {
+            const d = @as(f64, a) - @as(f64, @floatFromInt(b));
+            err += d * d;
+        }
         std.debug.print("{s} row {d} col {d} scale {d:.6} mse {d:.6}\n", .{
             tensor_name, row, col, sc, err / 256.0,
         });

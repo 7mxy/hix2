@@ -1926,7 +1926,7 @@ const RegexParser = struct {
             ']' => return error.InvalidRegex,
             ')' => return error.InvalidRegex,
             '|' => return error.InvalidRegex,
-            '*' , '+', '?' => return error.InvalidRegex,
+            '*', '+', '?' => return error.InvalidRegex,
             '.' => {
                 self.pos += 1;
                 return try self.node(.any);
@@ -3538,7 +3538,7 @@ test "safetensors loading dtype conversion and model helpers" {
         .{ .name = "model.embed_tokens.weight", .dtype = .f32, .shape = &.{ 2, 4 }, .values = &.{ 1, 2, 3, 4, 5, 6, 7, 8 } },
         .{ .name = "model.layers.0.mlp.experts.w13_weight", .dtype = .f16, .shape = &.{ 1, 4 }, .values = &.{ 0.5, 1.0, 1.5, 2.0 } },
         .{ .name = "scale.weight", .dtype = .i8, .shape = &.{ 2, 2 }, .values = &.{ 1, 2, 3, 4 } },
-        .{ .name = "scale.weight_scale_inv", .dtype = .f32, .shape = &.{ 2 }, .values = &.{ 0.5, 2.0 } },
+        .{ .name = "scale.weight_scale_inv", .dtype = .f32, .shape = &.{2}, .values = &.{ 0.5, 2.0 } },
     });
     defer alloc.free(bytes);
     var sf = try SafetensorsFile.openBytes(alloc, io, bytes);
@@ -3569,7 +3569,7 @@ test "safetensors loading dtype conversion and model helpers" {
         .weight_name = try alloc.dupe(u8, "scale.weight"),
     };
     defer table.deinit();
-    var gathered = try table.gather(alloc, &.{ 1, 0 }, &.{ 2 });
+    var gathered = try table.gather(alloc, &.{ 1, 0 }, &.{2});
     defer gathered.deinit();
     try std.testing.expectEqual(@as(f32, 6.0), gathered.asF32().?[0]);
     try std.testing.expectEqual(@as(f32, 0.5), gathered.asF32().?[2]);
@@ -3811,21 +3811,17 @@ pub const RunConfig = struct {
 
 fn isAllowedConfigField(key: []const u8) bool {
     const allowed = [_][]const u8{
-        "src", "dst", "workdir", "cache_dir", "format_version", "mode", "model_dtype",
-        "trust_remote_code", "dense_dtype", "hardlink_untouched", "engram_quant",
-        "moe_layout", "expert_min_tokens", "max_shard_mb", "shard_bytes", "target_bpw", "bpw_map",
-        "codebook", "bits", "smooth", "damp", "act_order", "refine_passes",
-        "post_gptq_col_scale", "use_sensitivity", "calib", "calib_seqs", "seq_len",
-        "allow_short_calib", "allow_nonproduction", "qad", "qad_mode", "qad_layers",
-        "qad_cleanup_encoded", "qad_steps", "qad_batch", "qad_val", "qad_lr_w",
-        "qad_lr_p", "qad_lr_cb", "qad_train_norms", "qad_kl_layers", "qad_surrogate",
-        "qad_rfs_amp", "qad_rfs_norm", "final_kl", "final_batch", "final_lr_p",
-        "final_lr_cb", "final_lr_cs", "final_lr_norm", "warmup", "devices", "verify",
-        "eval_path", "eval_seqs", "include", "exclude", "rot_in", "rot_out",
-        "v6_profile", "v62_candidates", "encode_devices", "qad_seq_len",
-        "plain6_include", "tier6_include", "plain8_include", "row_table_quant",
-        "row_table_include", "row_table_bits", "qad_manifest", "blk_k", "moe_down_bpw",
-        "expert_protect_frac", "expert_protect_bpw",
+        "src",               "dst",                 "workdir",             "cache_dir",           "format_version",     "mode",                "model_dtype",
+        "trust_remote_code", "dense_dtype",         "hardlink_untouched",  "engram_quant",        "moe_layout",         "expert_min_tokens",   "max_shard_mb",
+        "shard_bytes",       "target_bpw",          "bpw_map",             "codebook",            "bits",               "smooth",              "damp",
+        "act_order",         "refine_passes",       "post_gptq_col_scale", "use_sensitivity",     "calib",              "calib_seqs",          "seq_len",
+        "allow_short_calib", "allow_nonproduction", "qad",                 "qad_mode",            "qad_layers",         "qad_cleanup_encoded", "qad_steps",
+        "qad_batch",         "qad_val",             "qad_lr_w",            "qad_lr_p",            "qad_lr_cb",          "qad_train_norms",     "qad_kl_layers",
+        "qad_surrogate",     "qad_rfs_amp",         "qad_rfs_norm",        "final_kl",            "final_batch",        "final_lr_p",          "final_lr_cb",
+        "final_lr_cs",       "final_lr_norm",       "warmup",              "devices",             "verify",             "eval_path",           "eval_seqs",
+        "include",           "exclude",             "rot_in",              "rot_out",             "v6_profile",         "v62_candidates",      "encode_devices",
+        "qad_seq_len",       "plain6_include",      "tier6_include",       "plain8_include",      "row_table_quant",    "row_table_include",   "row_table_bits",
+        "qad_manifest",      "blk_k",               "moe_down_bpw",        "expert_protect_frac", "expert_protect_bpw",
     };
     for (allowed) |field| {
         if (std.mem.eql(u8, key, field)) return true;
@@ -4206,8 +4202,7 @@ pub fn configDict(rc: *const RunConfig, allocator: std.mem.Allocator) !JsonValue
 
 test "run config recipe parsing serialization and invalid settings" {
     const alloc = std.testing.allocator;
-    var doc = try parseJson(alloc,
-        "{\"schema_version\":1,\"config\":{\"src\":\"model\",\"dst\":\"out\",\"target_bpw\":3.25,\"bits\":[3,4],\"devices\":[\"cpu\"],\"qad\":true}}");
+    var doc = try parseJson(alloc, "{\"schema_version\":1,\"config\":{\"src\":\"model\",\"dst\":\"out\",\"target_bpw\":3.25,\"bits\":[3,4],\"devices\":[\"cpu\"],\"qad\":true}}");
     defer doc.deinit(alloc);
     var rc = try configFromDict(alloc, &doc, null);
     defer rc.deinit();
@@ -5704,9 +5699,9 @@ pub fn resolveConfig(
     if (cfg.calib_seqs <= 0 or cfg.seq_len <= 0 or cfg.qad_batch <= 0 or cfg.final_batch <= 0 or cfg.eval_seqs <= 0) return error.InvalidConfig;
     if (cfg.refine_passes < 0 or cfg.qad_steps < 0 or cfg.qad_val < 0 or cfg.qad_kl_layers < 0 or cfg.final_kl < 0) return error.InvalidConfig;
     const zero_float_fields = [_]f64{
-        cfg.smooth,       cfg.damp,       cfg.qad_lr_w,    cfg.qad_lr_p,
-        cfg.qad_lr_cb,    cfg.qad_rfs_amp, cfg.final_lr_p, cfg.final_lr_cb,
-        cfg.final_lr_cs,  cfg.final_lr_norm, cfg.warmup,
+        cfg.smooth,      cfg.damp,          cfg.qad_lr_w,   cfg.qad_lr_p,
+        cfg.qad_lr_cb,   cfg.qad_rfs_amp,   cfg.final_lr_p, cfg.final_lr_cb,
+        cfg.final_lr_cs, cfg.final_lr_norm, cfg.warmup,
     };
     for (zero_float_fields) |v| try requirePositive(v, true);
     if (!std.mem.eql(u8, cfg.qad_surrogate, "ste") and !std.mem.eql(u8, cfg.qad_surrogate, "rfs")) return error.InvalidConfig;
@@ -7245,10 +7240,10 @@ pub fn executeRun(
 const WS_PICKLE_SUFFIXES = [_][]const u8{ ".pt", ".pth", ".pkl", ".pickle", ".bin" };
 const WS_KINDS = [_][]const u8{ "model", "calibration", "output", "artifact" };
 const WS_FORBIDDEN = [_][]const u8{
-    "token", "secret", "secrets", "password", "passwd", "credential", "credentials",
-    "auth", "authorization", "apikey", "accesskey", "privatekey", "remotecode",
-    "trustremotecode", "shell", "command", "commands", "function", "functions",
-    "script", "code", "exec", "eval", "argv", "env", "environment",
+    "token", "secret",        "secrets",  "password",  "passwd",      "credential", "credentials",
+    "auth",  "authorization", "apikey",   "accesskey", "privatekey",  "remotecode", "trustremotecode",
+    "shell", "command",       "commands", "function",  "functions",   "script",     "code",
+    "exec",  "eval",          "argv",     "env",       "environment",
 };
 
 pub fn workspaceErrorCode(err: anyerror) ?[]const u8 {
@@ -7376,7 +7371,7 @@ pub const WorkspacePolicy = struct {
     output_roots: [][]u8,
     state_root: []u8,
 
-    fn initRoots(allocator: std.mem.Allocator, io: std.Io, values: []const []const u8) ![][ ]u8 {
+    fn initRoots(allocator: std.mem.Allocator, io: std.Io, values: []const []const u8) ![][]u8 {
         var result = std.ArrayList([]u8).empty;
         errdefer {
             for (result.items) |p| allocator.free(p);
@@ -7753,7 +7748,7 @@ pub const WorkspacePolicy = struct {
                 var components = std.ArrayList([]const u8).empty;
                 defer components.deinit(self.allocator);
                 while (it.next()) |comp| try components.append(self.allocator, comp);
-                for (components.items[0 .. components.items.len]) |comp| {
+                for (components.items[0..components.items.len]) |comp| {
                     if (prefix.items.len > 0 and prefix.items[prefix.items.len - 1] != '/') {
                         try prefix.append(self.allocator, '/');
                     }
@@ -8479,7 +8474,6 @@ fn jobRemoveLeases(allocator: std.mem.Allocator, reg: *JsonValue, job_id: []cons
     leases_ptr.* = .{ .object = new_leases };
 }
 
-
 pub const JobStore = struct {
     allocator: std.mem.Allocator,
     io: std.Io,
@@ -8630,8 +8624,8 @@ pub const JobStore = struct {
         var value = parseJson(allocator, bytes) catch return null;
         var keep = false;
         defer if (!keep) value.deinit(allocator);
-    if (value != .object) return null;
-    const sv = value.getInteger("schema_version") orelse return null;
+        if (value != .object) return null;
+        const sv = value.getInteger("schema_version") orelse return null;
         if (sv != SCHEMA_VERSION) return null;
         const rid = value.getString("job_id") orelse return null;
         if (!std.mem.eql(u8, rid, job_id)) return null;
@@ -10290,9 +10284,7 @@ test "workspace policy path layout registrations and recipe validation" {
         bad_state,
     ));
 
-    const doc_str = try std.fmt.allocPrint(alloc,
-        "{{\"schema_version\":1,\"config\":{{\"src\":\"{s}\",\"dst\":\"{s}/run1\",\"calib\":[\"{s}\"],\"allow_nonproduction\":true}}}}",
-        .{ model_dir, out_root, calib_file });
+    const doc_str = try std.fmt.allocPrint(alloc, "{{\"schema_version\":1,\"config\":{{\"src\":\"{s}\",\"dst\":\"{s}/run1\",\"calib\":[\"{s}\"],\"allow_nonproduction\":true}}}}", .{ model_dir, out_root, calib_file });
     defer alloc.free(doc_str);
     var doc = try parseJson(alloc, doc_str);
     defer doc.deinit(alloc);
@@ -10334,9 +10326,7 @@ test "workspace policy path layout registrations and recipe validation" {
     var bad_doc = try parseJson(alloc, "{\"schema_version\":1,\"config\":{\"src\":\"/x\",\"dst\":\"/y\",\"trust_remote_code\":true}}");
     defer bad_doc.deinit(alloc);
     try std.testing.expectError(error.ForbiddenField, policy.validateRecipe(alloc, &bad_doc));
-    const bad_type_str = try std.fmt.allocPrint(alloc,
-        "{{\"schema_version\":1,\"config\":{{\"src\":\"{s}\",\"dst\":\"{s}/run_bad\",\"calib\":[\"{s}\"],\"seq_len\":\"bad\"}}}}",
-        .{ model_dir, out_root, calib_file });
+    const bad_type_str = try std.fmt.allocPrint(alloc, "{{\"schema_version\":1,\"config\":{{\"src\":\"{s}\",\"dst\":\"{s}/run_bad\",\"calib\":[\"{s}\"],\"seq_len\":\"bad\"}}}}", .{ model_dir, out_root, calib_file });
     defer alloc.free(bad_type_str);
     var bad_type = try parseJson(alloc, bad_type_str);
     defer bad_type.deinit(alloc);

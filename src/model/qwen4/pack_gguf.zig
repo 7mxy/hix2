@@ -1425,6 +1425,10 @@ fn packQwen4GgufInternal(
             );
             ple_spec = spec;
             if (ptab_rows < spec.total_vocab) return error.ShapeMismatch;
+            for (ple_no_vals.?, ple_nv_vals.?) |ho, hv| {
+                const h_end = std.math.add(u64, @intCast(ho), @intCast(hv)) catch return error.ShapeMismatch;
+                if (h_end > spec.total_vocab) return error.ShapeMismatch;
+            }
 
             for (0..n_parts) |s| {
                 const start_r = s * spec.shard_rows;

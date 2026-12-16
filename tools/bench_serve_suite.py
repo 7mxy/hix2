@@ -251,6 +251,12 @@ def run_suite(args: argparse.Namespace) -> Dict[str, Any]:
             ("256k_needle", 261000, 32, True),
         ]:
             if target_p > args.max_ctx:
+                results["long_ctx"][name] = {
+                    "skipped": True,
+                    "reason": "exceeds_max_ctx",
+                    "target_tokens": target_p,
+                    "max_ctx": args.max_ctx,
+                }
                 continue
             passkey = f"{random.randint(100000, 999999)}" if use_needle else None
             eff_target = target_p

@@ -238,6 +238,8 @@ fn prepareDirPack(
 
     const cache_hit = if (is_gguf_source)
         cachedGgufPackMatchesSource(allocator, pack_path, dir_path)
+    else if (!has_hf)
+        canOpenPack(allocator, pack_path)
     else
         canOpenHfPack(allocator, pack_path);
 

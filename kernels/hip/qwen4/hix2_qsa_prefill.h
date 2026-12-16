@@ -4421,29 +4421,29 @@ __device__ __forceinline__ void hix2_qsa_prefill_bm16_rdna2_p1(
     while (true) {
         uint32_t tile_n = 0u;
         if (pm.use_sparse == 0u) {
-            if (dense_tile < dense_hi) {
-                const uint32_t p_first = pm.pos_start + pm.t0;
-                const uint32_t hi_all = (p_first + ntok < pm.seq_len_total) ? (p_first + ntok) : pm.seq_len_total;
-                const uint16_t full_mask = static_cast<uint16_t>((1u << ntok) - 1u);
-                const uint32_t n0 = dense_tile * kBC;
-                const uint32_t rem = hi_all - n0;
-                tile_n = (rem < kBC) ? rem : kBC;
-                if (tid < tile_n) {
-                    const uint32_t kp = n0 + tid;
-                    s_kp[tid] = hix2_qsa_resolve_rec_idx(pm, kp);
-                    uint16_t m_kp = 0u;
-                    if (n0 + kBC - 1u <= p_first && n0 + kBC <= pm.seq_len_total) {
-                        m_kp = full_mask;
-                    } else {
-                        for (uint32_t tq = 0u; tq < ntok; ++tq) {
-                            const uint32_t p_tq = pm.pos_start + pm.t0 + tq;
-                            if (kp <= p_tq && kp < pm.seq_len_total) m_kp |= static_cast<uint16_t>(1u << tq);
-                        }
+            if (dense_tile >= dense_hi) break;
+            const uint32_t p_first = pm.pos_start + pm.t0;
+            const uint32_t hi_all = (p_first + ntok < pm.seq_len_total) ? (p_first + ntok) : pm.seq_len_total;
+            const uint16_t full_mask = static_cast<uint16_t>((1u << ntok) - 1u);
+            const uint32_t n0 = dense_tile * kBC;
+            const uint32_t rem = hi_all - n0;
+            tile_n = (rem < kBC) ? rem : kBC;
+            if (tid < tile_n) {
+                const uint32_t kp = n0 + tid;
+                s_kp[tid] = hix2_qsa_resolve_rec_idx(pm, kp);
+                uint16_t m_kp = 0u;
+                if (n0 + kBC - 1u <= p_first && n0 + kBC <= pm.seq_len_total) {
+                    m_kp = full_mask;
+                } else {
+                    for (uint32_t tq = 0u; tq < ntok; ++tq) {
+                        const uint32_t p_tq = pm.pos_start + pm.t0 + tq;
+                        if (kp <= p_tq && kp < pm.seq_len_total) m_kp |= static_cast<uint16_t>(1u << tq);
                     }
-                    s_km[tid] = m_kp;
                 }
-                ++dense_tile;
+                s_km[tid] = m_kp;
             }
+            ++dense_tile;
+            hix2_lds_barrier();
         } else {
             tile_n = hix2_qsa_next_sparse_tile<
                 IsSplit,
@@ -4453,12 +4453,11 @@ __device__ __forceinline__ void hix2_qsa_prefill_bm16_rdna2_p1(
                 LdsT::kWinBlks,
                 LdsT::kStepBlks,
                 LdsT::kWaves,
-                false>(
+                true>(
                 pm, s_lds.sp_st, s_lds.s_blk_mask_u32, s_lds.s_comp_blk, s_kp, s_km,
                 s_lds.s_wave_scan, s_lds.s_tail_sel_u32, tid, chunk_br);
+            if (tile_n == 0u) break;
         }
-        if (tile_n == 0u) break;
-        if (pm.use_sparse == 0u) hix2_lds_barrier();
 
         // 2 & 3. QK^T -> register sv0..sv3 (half16==0 holds p=0, half16==1 holds p=1)
         float sv0 = 0.f, sv1 = 0.f, sv2 = 0.f, sv3 = 0.f;
@@ -4577,16 +4576,15 @@ __device__ __forceinline__ void hix2_qsa_prefill_bm16_rdna2_p1(
                 G_CPTR(uint4) k4 = reinterpret_cast<G_CPTR(uint4)>(k_rec + seg * 32u);
                 const uint4 km0 = k4[0];
                 const uint4 km1 = k4[1];
-                const uint32_t k_meta = *reinterpret_cast<G_CPTR(uint32_t)>(k_rec + 256u + seg * 4u);
-                reinterpret_cast<uint4*>(&sKV.sK_i8[key * QsaPrefillBm16Lds::kKI8StrideU32 + seg * 8u])[0] = km0;
-                reinterpret_cast<uint4*>(&sKV.sK_i8[key * QsaPrefillBm16Lds::kKI8StrideU32 + seg * 8u])[1] = km1;
-                sKV.s_k_meta_i8[seg][key] = k_meta;
-                __builtin_amdgcn_sched_barrier(0);
+                const uint32_t k_meta_w = *reinterpret_cast<G_CPTR(uint32_t)>(k_rec + 256u + seg * 4u);
                 G_CPTR(uint8_t) v_rec = k_rec + pool_recs * 288ull;
                 G_CPTR(uint4) v4 = reinterpret_cast<G_CPTR(uint4)>(v_rec + seg * 32u);
                 v_my0_pref = v4[0];
                 v_my1_pref = v4[1];
                 v_meta_pref = *reinterpret_cast<G_CPTR(uint32_t)>(v_rec + 256u + seg * 4u);
+                reinterpret_cast<uint4*>(&sKV.sK_i8[key * QsaPrefillBm16Lds::kKI8StrideU32 + seg * 8u])[0] = km0;
+                reinterpret_cast<uint4*>(&sKV.sK_i8[key * QsaPrefillBm16Lds::kKI8StrideU32 + seg * 8u])[1] = km1;
+                sKV.s_k_meta_i8[seg][key] = k_meta_w;
             } else {
                 reinterpret_cast<uint4*>(&sKV.sK_i8[key * QsaPrefillBm16Lds::kKI8StrideU32 + seg * 8u])[0] = make_uint4(0u, 0u, 0u, 0u);
                 reinterpret_cast<uint4*>(&sKV.sK_i8[key * QsaPrefillBm16Lds::kKI8StrideU32 + seg * 8u])[1] = make_uint4(0u, 0u, 0u, 0u);
@@ -4598,6 +4596,8 @@ __device__ __forceinline__ void hix2_qsa_prefill_bm16_rdna2_p1(
                 #pragma nounroll
                 for (uint32_t kb = 0u; kb < 4u; ++kb) {
                     float d[8];
+                    const uint4 km_v0 = *reinterpret_cast<const uint4*>(&sKV.s_k_meta_i8[grp_q][kb * 8u + 0u]);
+                    const uint4 km_v1 = *reinterpret_cast<const uint4*>(&sKV.s_k_meta_i8[grp_q][kb * 8u + 4u]);
                     uint4 kv_cur = reinterpret_cast<const uint4*>(
                         &sKV.sK_i8[(kb * 8u) * LdsT::kKI8StrideU32 + grp_q * 8u])[half16_q];
                     #pragma unroll
@@ -4619,7 +4619,10 @@ __device__ __forceinline__ void hix2_qsa_prefill_bm16_rdna2_p1(
                         const int32_t oth_id = (half16_q == 0u) ? idot1 : idot0;
                         const int32_t idot_grp = my_id + hix2_qsa_dpp_row_xor_i32<1>(oth_id);
                         float k_sc = 0.0f, k_zp = 0.0f;
-                        hix2_unpack_h2_word(sKV.s_k_meta_i8[grp_q][kb * 8u + j], k_sc, k_zp);
+                        const uint32_t k_meta_w = (j < 4u)
+                            ? ((j == 0u) ? km_v0.x : ((j == 1u) ? km_v0.y : ((j == 2u) ? km_v0.z : km_v0.w)))
+                            : ((j == 4u) ? km_v1.x : ((j == 5u) ? km_v1.y : ((j == 6u) ? km_v1.z : km_v1.w)));
+                        hix2_unpack_h2_word(k_meta_w, k_sc, k_zp);
                         d[j] = fmaf(static_cast<float>(idot_grp) * q_sc_mine, k_sc, q_sum_mine * k_zp);
                         kv_cur = kv_next;
                         if ((j & 1u) == 1u) __builtin_amdgcn_sched_barrier(0);

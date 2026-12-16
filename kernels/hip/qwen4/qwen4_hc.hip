@@ -2432,8 +2432,8 @@ __device__ __forceinline__ void qwen4_hc_up_gate_mix_i8_run(
             hix2_unpack_h2_word(mix_pk[mi_idx][p_idx], cur0, cur1);
             const float g0 = static_cast<float>(acc0) * (xm * ws0);
             const float g1 = static_cast<float>(acc1) * (xm * ws1);
-            const float s0 = 1.0f / (1.0f + hw_exp2_f32(-g0 * HIX2_LOG2E));
-            const float s1 = 1.0f / (1.0f + hw_exp2_f32(-g1 * HIX2_LOG2E));
+            const float s0 = __builtin_amdgcn_rcpf(1.0f + hw_exp2_f32(-g0 * HIX2_LOG2E));
+            const float s1 = __builtin_amdgcn_rcpf(1.0f + hw_exp2_f32(-g1 * HIX2_LOG2E));
             mix_pk[mi_idx][p_idx] = hix2_pack_h2_bits(cur0 + s0 * sh0, cur1 + s1 * sh1);
         };
         auto accum_half2 = [&](int mi_idx, int p_idx, uint32_t sh_word, int acc0, int acc1, float xm, float ws0, float ws1) __attribute__((always_inline)) {
@@ -2448,32 +2448,61 @@ __device__ __forceinline__ void qwen4_hc_up_gate_mix_i8_run(
                 if constexpr (SHAT_I8) {
                     G_CPTR(int8_t) sh_i8_p = reinterpret_cast<G_CPTR(int8_t)>(args.s_hat_va) + h_off + col_base;
                     #pragma unroll
-                    for (int mi = 0; mi < 4; ++mi) {
-                        const int row = m0 + m_wave_base + mi;
-                        if (row < M) {
-                            const float xm = sh_xsc[m_wave_base + mi];
-                            const float ssc = sh_shat_sc[m_wave_base + mi];
-                            const uint64_t sh_row_off = (static_cast<uint64_t>(row) * HC + hc) * h_full;
-                            const uint32_t sv4 = *reinterpret_cast<G_CPTR(uint32_t)>(sh_i8_p + sh_row_off);
-                            const float sh0 = static_cast<float>(static_cast<int8_t>(sv4 & 0xFFu)) * ssc;
-                            const float sh1 = static_cast<float>(static_cast<int8_t>((sv4 >> 8) & 0xFFu)) * ssc;
-                            accum_half2_f(mi, pk_off + 0, sh0, sh1, acc[mi][acc_off + 0], acc[mi][acc_off + 1], xm, ws.x, ws.y);
-                            const float sh2 = static_cast<float>(static_cast<int8_t>((sv4 >> 16) & 0xFFu)) * ssc;
-                            const float sh3 = static_cast<float>(static_cast<int8_t>((sv4 >> 24) & 0xFFu)) * ssc;
-                            accum_half2_f(mi, pk_off + 1, sh2, sh3, acc[mi][acc_off + 2], acc[mi][acc_off + 3], xm, ws.z, ws.w);
+                    for (int mb = 0; mb < 4; mb += 2) {
+                        const int row0 = m0 + m_wave_base + mb + 0;
+                        const int row1 = m0 + m_wave_base + mb + 1;
+                        uint32_t sv4_0 = 0u;
+                        uint32_t sv4_1 = 0u;
+                        if (row0 < M) {
+                            sv4_0 = *reinterpret_cast<G_CPTR(uint32_t)>(sh_i8_p + (static_cast<uint64_t>(row0) * HC + hc) * h_full);
+                        }
+                        if (row1 < M) {
+                            sv4_1 = *reinterpret_cast<G_CPTR(uint32_t)>(sh_i8_p + (static_cast<uint64_t>(row1) * HC + hc) * h_full);
+                        }
+                        if (row0 < M) {
+                            const float xm = sh_xsc[m_wave_base + mb + 0];
+                            const float ssc = sh_shat_sc[m_wave_base + mb + 0];
+                            const float sh0 = static_cast<float>(static_cast<int8_t>(sv4_0 & 0xFFu)) * ssc;
+                            const float sh1 = static_cast<float>(static_cast<int8_t>((sv4_0 >> 8) & 0xFFu)) * ssc;
+                            accum_half2_f(mb + 0, pk_off + 0, sh0, sh1, acc[mb + 0][acc_off + 0], acc[mb + 0][acc_off + 1], xm, ws.x, ws.y);
+                            const float sh2 = static_cast<float>(static_cast<int8_t>((sv4_0 >> 16) & 0xFFu)) * ssc;
+                            const float sh3 = static_cast<float>(static_cast<int8_t>((sv4_0 >> 24) & 0xFFu)) * ssc;
+                            accum_half2_f(mb + 0, pk_off + 1, sh2, sh3, acc[mb + 0][acc_off + 2], acc[mb + 0][acc_off + 3], xm, ws.z, ws.w);
+                        }
+                        if (row1 < M) {
+                            const float xm = sh_xsc[m_wave_base + mb + 1];
+                            const float ssc = sh_shat_sc[m_wave_base + mb + 1];
+                            const float sh0 = static_cast<float>(static_cast<int8_t>(sv4_1 & 0xFFu)) * ssc;
+                            const float sh1 = static_cast<float>(static_cast<int8_t>((sv4_1 >> 8) & 0xFFu)) * ssc;
+                            accum_half2_f(mb + 1, pk_off + 0, sh0, sh1, acc[mb + 1][acc_off + 0], acc[mb + 1][acc_off + 1], xm, ws.x, ws.y);
+                            const float sh2 = static_cast<float>(static_cast<int8_t>((sv4_1 >> 16) & 0xFFu)) * ssc;
+                            const float sh3 = static_cast<float>(static_cast<int8_t>((sv4_1 >> 24) & 0xFFu)) * ssc;
+                            accum_half2_f(mb + 1, pk_off + 1, sh2, sh3, acc[mb + 1][acc_off + 2], acc[mb + 1][acc_off + 3], xm, ws.z, ws.w);
                         }
                     }
                 } else {
                     G_CPTR(uint16_t) sh_f16_p = reinterpret_cast<G_CPTR(uint16_t)>(args.s_hat_va) + h_off + col_base;
                     #pragma unroll
-                    for (int mi = 0; mi < 4; ++mi) {
-                        const int row = m0 + m_wave_base + mi;
-                        if (row < M) {
-                            const float xm = sh_xsc[m_wave_base + mi];
-                            const uint64_t sh_row_off = (static_cast<uint64_t>(row) * HC + hc) * h_full;
-                            const uint2 sv = *reinterpret_cast<G_CPTR(uint2)>(sh_f16_p + sh_row_off);
-                            accum_half2(mi, pk_off + 0, sv.x, acc[mi][acc_off + 0], acc[mi][acc_off + 1], xm, ws.x, ws.y);
-                            accum_half2(mi, pk_off + 1, sv.y, acc[mi][acc_off + 2], acc[mi][acc_off + 3], xm, ws.z, ws.w);
+                    for (int mb = 0; mb < 4; mb += 2) {
+                        const int row0 = m0 + m_wave_base + mb + 0;
+                        const int row1 = m0 + m_wave_base + mb + 1;
+                        uint2 sv0 = make_uint2(0u, 0u);
+                        uint2 sv1 = make_uint2(0u, 0u);
+                        if (row0 < M) {
+                            sv0 = *reinterpret_cast<G_CPTR(uint2)>(sh_f16_p + (static_cast<uint64_t>(row0) * HC + hc) * h_full);
+                        }
+                        if (row1 < M) {
+                            sv1 = *reinterpret_cast<G_CPTR(uint2)>(sh_f16_p + (static_cast<uint64_t>(row1) * HC + hc) * h_full);
+                        }
+                        if (row0 < M) {
+                            const float xm0 = sh_xsc[m_wave_base + mb + 0];
+                            accum_half2(mb + 0, pk_off + 0, sv0.x, acc[mb + 0][acc_off + 0], acc[mb + 0][acc_off + 1], xm0, ws.x, ws.y);
+                            accum_half2(mb + 0, pk_off + 1, sv0.y, acc[mb + 0][acc_off + 2], acc[mb + 0][acc_off + 3], xm0, ws.z, ws.w);
+                        }
+                        if (row1 < M) {
+                            const float xm1 = sh_xsc[m_wave_base + mb + 1];
+                            accum_half2(mb + 1, pk_off + 0, sv1.x, acc[mb + 1][acc_off + 0], acc[mb + 1][acc_off + 1], xm1, ws.x, ws.y);
+                            accum_half2(mb + 1, pk_off + 1, sv1.y, acc[mb + 1][acc_off + 2], acc[mb + 1][acc_off + 3], xm1, ws.z, ws.w);
                         }
                     }
                 }
@@ -2497,7 +2526,7 @@ __device__ __forceinline__ void qwen4_hc_up_gate_mix_i8_run(
                         for (int j = 0; j < 4; ++j) {
                             if (col_base + j < H) {
                                 const float g = static_cast<float>(acc[mi][acc_off + j]) * (xm * ws[j]);
-                                const float sig = 1.0f / (1.0f + hw_exp2_f32(-g * HIX2_LOG2E));
+                                const float sig = __builtin_amdgcn_rcpf(1.0f + hw_exp2_f32(-g * HIX2_LOG2E));
                                 float shv;
                                 if constexpr (SHAT_I8) {
                                     G_CPTR(int8_t) sh_i8_p = reinterpret_cast<G_CPTR(int8_t)>(args.s_hat_va) + h_off;

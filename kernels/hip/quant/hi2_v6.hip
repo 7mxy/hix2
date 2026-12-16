@@ -2266,6 +2266,85 @@ __device__ __forceinline__ void v6_gemm_a8_bm64_bn128_impl(Hix2V5GemmA8Args args
             }
         };
 
+        auto decode_w_mixed_slow = [&](const V6Pre20_18& pre_ns, int n_tiles_load, int chunk_off,
+                                       uint32_t fast_sub, uint32_t is20_mask, uint32_t toff32, uint32_t tcid32) __attribute__((always_inline)) {
+            if (!w_live) {
+                zero_lds_w_tail_8(n_tiles_load);
+                return;
+            }
+            if (fast_sub != 0u) {
+                uint32_t tw0 = 0u, tw1 = 0u, tw2 = 0u, tw3 = 0u;
+                uint32_t tw4 = 0u, tw5 = 0u, tw6 = 0u, tw7 = 0u;
+                {
+                    uint32_t ln_w = lane;
+                    asm volatile("" : "+v"(ln_w));
+                    const uint32_t idx26 = (ln_w < 26u) ? ln_w : 0u;
+                    const uint32_t idx30 = (ln_w < 30u) ? ln_w : 0u;
+                    const uint32_t is20_sub = hix2_readfirst_u32((is20_mask >> chunk_off) & 0xFFu);
+                    #pragma unroll
+                    for (int k = 0; k < 8; ++k) {
+                        if (k < n_tiles_load && ((fast_sub >> k) & 1u) != 0u) {
+                            const size_t to_k = static_cast<size_t>(hix2_readfirst_u32(static_cast<uint32_t>(
+                                __builtin_amdgcn_ds_bpermute(static_cast<int>((chunk_off + k) << 2), static_cast<int>(toff32)))));
+                            const uint32_t idx = (((is20_sub >> k) & 1u) != 0u) ? idx26 : idx30;
+                            const uint32_t w_k = (codes + to_k)[idx];
+                            if (k == 0) tw0 = w_k;
+                            else if (k == 1) tw1 = w_k;
+                            else if (k == 2) tw2 = w_k;
+                            else if (k == 3) tw3 = w_k;
+                            else if (k == 4) tw4 = w_k;
+                            else if (k == 5) tw5 = w_k;
+                            else if (k == 6) tw6 = w_k;
+                            else tw7 = w_k;
+                        }
+                    }
+                }
+                uint32_t ln_d = lane;
+                asm volatile("" : "+v"(ln_d));
+                const int dec_row_base = wave * 16 + static_cast<int>(ln_d >> 1);
+                const int dec_kw_lane = static_cast<int>((ln_d & 1u) * 2u);
+                const bool dec_h = (ln_d & 1u) != 0u;
+                const uint32_t dec_k0 = dec_h ? 0xBE79B1u : 0x9C08B7u;
+                const uint32_t dec_k1 = dec_h ? 0x93FDEDu : 0x21C301u;
+                const uint32_t is20_sub = hix2_readfirst_u32((is20_mask >> chunk_off) & 0xFFu);
+                const uint32_t l1 = kHix2V6Cid20Lut[1];
+                const uint32_t l3 = kHix2V6Cid20Lut[3];
+                const uint32_t l5 = kHix2V6Cid20Lut[5];
+                const uint32_t l7 = kHix2V6Cid20Lut[7];
+                const uint32_t a1 = kHix2V6Cid18Lut[1];
+                const uint32_t b1 = kHix2V6Cid18Lut[3];
+                #pragma nounroll
+                for (int k = 0; k < n_tiles_load; ++k) {
+                    if (((fast_sub >> k) & 1u) != 0u) {
+                        const uint32_t wl = (k == 0) ? tw0 : ((k == 1) ? tw1 : ((k == 2) ? tw2 : ((k == 3) ? tw3 :
+                                            ((k == 4) ? tw4 : ((k == 5) ? tw5 : ((k == 6) ? tw6 : tw7))))));
+                        const bool f = ((is20_sub >> k) & 1u) != 0u;
+                        uint32_t wa, wb, fr, q0, q1;
+                        pre_ns.shfl_single(f, wl, wa, wb, fr);
+                        pre_ns.decode_from_shfl_luts(f, wa, wb, fr, dec_k0, dec_k1, l1, l3, l5, l7, a1, b1, q0, q1);
+                        const int kw0 = k * 4 + dec_kw_lane;
+                        lds_w[kw0 + 0][dec_row_base] = q0;
+                        lds_w[kw0 + 1][dec_row_base] = q1;
+                    }
+                }
+            }
+            #pragma nounroll
+            for (int k = 0; k < n_tiles_load; ++k) {
+                if (((fast_sub >> k) & 1u) == 0u) {
+                    const uint32_t to_k = hix2_readfirst_u32(static_cast<uint32_t>(
+                        __builtin_amdgcn_ds_bpermute(static_cast<int>((chunk_off + k) << 2), static_cast<int>(toff32))));
+                    const int cid_k = static_cast<int>(hix2_readfirst_u32(static_cast<uint32_t>(
+                        __builtin_amdgcn_ds_bpermute(static_cast<int>((chunk_off + k) << 2), static_cast<int>(tcid32)))));
+                    uint32_t q0 = 0u, q1 = 0u;
+                    v6_gemm_decode_coop(desc, codes + to_k, cid_k, has_cb3, lane, q0, q1);
+                    const int row = wave * 16 + static_cast<int>(lane >> 1);
+                    const int kw0 = k * 4 + static_cast<int>((lane & 1u) * 2u);
+                    lds_w[kw0 + 0][row] = q0;
+                    lds_w[kw0 + 1][row] = q1;
+                }
+            }
+        };
+
         if (n_kt > 0) {
             if (cta_all_a && cta_all_w && bs_full_tile && cta_all_fast && (!has_blk_scale || tiles_per_blk >= 8)) {
                 const int full_kt = (n_kt / 8) * 8;
@@ -2420,13 +2499,14 @@ __device__ __forceinline__ void v6_gemm_a8_bm64_bn128_impl(Hix2V5GemmA8Args args
                     }
                     const int chunk = kt_base & 31;
                     const uint32_t need_m = (1u << cur_n) - 1u;
-                    if (w_live && (((fast32 >> chunk) & need_m) == need_m)) {
+                    const uint32_t fast_sub = hix2_readfirst_u32((fast32 >> chunk) & need_m);
+                    if (w_live && fast_sub == need_m) {
                         uint32_t tw0 = 0u, tw1 = 0u, tw2 = 0u, tw3 = 0u;
                         uint32_t tw4 = 0u, tw5 = 0u, tw6 = 0u, tw7 = 0u;
                         load_w_8(chunk, cur_n, toff32, is20_32, tw0, tw1, tw2, tw3, tw4, tw5, tw6, tw7);
                         decode_w_fast_8_loop(pre_slow, cur_n, chunk, is20_32, tw0, tw1, tw2, tw3, tw4, tw5, tw6, tw7);
                     } else {
-                        decode_w_generic_8(cur_n, chunk, toff32, tcid32);
+                        decode_w_mixed_slow(pre_slow, cur_n, chunk, fast_sub, is20_32, toff32, tcid32);
                     }
                     store_a_regs_8(av0, av1);
                     v6_lds_barrier();

@@ -698,6 +698,17 @@ fn benchHi2Group(
     try out.print("\n--- [1/5] HI2 v6.1 Kernels (blk_k=128) ---\n", .{});
     const is_rdna3 = device.gfxTarget(0) >= 110000;
     const mixed_cids = [_]u8{ 20, 18, 20, 18 };
+    // Flash-Next 3.9bpw non-SoA mix: ~56.7% cid18, ~36.4% cid20, ~2.85% cid23 (plain8),
+    // ~2.71% cid25 (u24_p4sum_f3), ~1.34% cid10 (u24_tri_f2_k4p25_d2). Prime period 101 avoids kt alignment.
+    var mixed_39bpw_cids: [101]u8 = undefined;
+    for (&mixed_39bpw_cids, 0..) |*dst, idx| {
+        dst.* = switch (idx) {
+            17, 51, 85 => 23,
+            29, 63, 97 => 25,
+            41 => 10,
+            else => if (((idx * 37) % 94) < 37) 20 else 18,
+        };
+    }
     const plain8_cids = [_]u8{hi2_v6.PLAIN8_CODE_ID};
     const cid9_cids = [_]u8{9};
 
@@ -718,6 +729,7 @@ fn benchHi2Group(
         .{ .label = "hi2v6_bm64_bn128_cid9_w2", .m = 768, .n = 2048, .k = 512, .cids = &cid9_cids, .kind = .bm64_bn128_cid9, .iters = iters_heavy },
         .{ .label = "hi2v6_bm32_bn128_cid9_m32", .m = 32, .n = 1024, .k = 2048, .cids = &cid9_cids, .kind = .bm32_bn128_cid9, .iters = iters_light },
         .{ .label = "hi2v6_bm64_bn128_non_soa", .m = FlashNextTp4.m_prefill, .n = FlashNextTp4.hi2_non_soa_n, .k = FlashNextTp4.h, .cids = &mixed_cids, .kind = .bm64_bn128, .iters = iters_heavy },
+        .{ .label = "hi2v6_bm64_bn128_39bpw", .m = FlashNextTp4.m_prefill, .n = FlashNextTp4.hi2_non_soa_n, .k = FlashNextTp4.h, .cids = &mixed_39bpw_cids, .kind = .bm64_bn128, .iters = iters_heavy },
         .{ .label = "hi2v6_bm64_bn128_cid20", .m = FlashNextTp4.m_prefill, .n = FlashNextTp4.hi2_non_soa_n, .k = FlashNextTp4.h, .cids = &mixed_cids, .chunk_maj = 20, .chunk_min = 18, .kind = .bm64_bn128, .iters = iters_heavy },
         .{ .label = "hi2v6_bm64_bn128_cid18", .m = FlashNextTp4.m_prefill, .n = FlashNextTp4.hi2_non_soa_n, .k = FlashNextTp4.h, .cids = &mixed_cids, .chunk_maj = 18, .chunk_min = 20, .kind = .bm64_bn128, .iters = iters_heavy },
         .{ .label = "hi2v6_bm16_plain8", .m = FlashNextTp4.m_c4, .n = FlashNextTp4.h, .k = FlashNextTp4.h, .cids = &plain8_cids, .kind = .bm16, .iters = iters_light },
@@ -841,6 +853,24 @@ fn benchHi2Group(
         };
 
         const st = try benchKernelList(device, q, sig, pool, sys_freq, c.iters, &.{disp});
+        if (std.mem.eql(u8, c.label, "hi2v6_bm64_bn128_non_soa") or std.mem.eql(u8, c.label, "hi2v6_bm64_bn128_39bpw")) {
+            const got_h = try allocator.alloc(u16, @as(usize, c.m) * c.n);
+            defer allocator.free(got_h);
+            try arena.copyOut(device, std.mem.sliceAsBytes(got_h), out_dev);
+            const ref_disp = KernelDispatch{
+                .kern = bk.v6_gemm_bm16,
+                .grid = .{ (c.m + 15) / 16, (c.n + 63) / 64, 1 },
+                .block = .{ if (is_rdna3) 128 else 64, 1, 1 },
+                .args_bytes = std.mem.asBytes(&gemm_args),
+            };
+            _ = try benchKernelList(device, q, sig, pool, sys_freq, 1, &.{ref_disp});
+            const ref_h = try allocator.alloc(u16, @as(usize, c.m) * c.n);
+            defer allocator.free(ref_h);
+            try arena.copyOut(device, std.mem.sliceAsBytes(ref_h), out_dev);
+            const rel = try checkF16SliceParity(ref_h, got_h);
+            try out.print("  [PARITY] {s} vs bm16: rel_l2={e:.3}\n", .{ c.label, rel });
+            if (rel >= 5.0e-4) return error.VerificationFailed;
+        }
         if (c.kind == .gemv_m6) {
             const gbps = @as(f64, @floatFromInt(synth.weight_scale_bytes)) / (st.avg_us * 1.0e3);
             const best_gbps = @as(f64, @floatFromInt(synth.weight_scale_bytes)) / (st.best_us * 1.0e3);

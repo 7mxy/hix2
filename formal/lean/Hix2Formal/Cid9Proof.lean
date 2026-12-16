@@ -16,14 +16,17 @@ Qwen4-35B-A3B HI2 v6 (`u24_tri_f2_k4_d2`, `cid=9`) and `plain8` (`cid=23`):
    - 32-bank LDS conflict freedom across all 32 lanes of every wave write in both `bm64_bn128_cid9`
      (`XOR_HALF_BANK = true` shifts upper half-wave banks by `+16 mod 32`) and `bm32_bn128_cid9`.
 2. `v6_gemv_a8_multi_dot_soa_fast` (`kernels/hip/quant/hi2_v6.hip`):
-   - `cid=9` (`row_words = 32`, `cw` rows `0..15`, `fw` rows `16..31`) and `cid=23` (`row_words = 64`)
-     global word indices stay strictly inside their tile bounds and are injective across `(rt, wave, r_sub, kt)`.
+   - `cid=9` (`row_words = 32`, `cw` rows `0..15`, `fw` rows `16..31`) global word indices stay
+     strictly inside tile bounds and disjoint (`cw ≠ fw`), `cid=9` `cw` indices are injective across
+     `(rt, wave, r_sub, kt)`, and `blk_scale` word indices stay strictly in bounds.
    - `prev` row wraparound (`wave = 0 ? 15 : wave * 4 - 1`) stays strictly inside `cw` rows `[0..15]`.
 3. Grouped Small-M Packing & Qwen4 Routed MoE Dispatch (`hi2_v6_gemm_emit.hip`, `src/model/qwen4/forward.zig`):
    - 32-bit packed `xr_lo`/`xr_hi` and `op_lo`/`op_hi` byte extraction recovers exact per-token indices
-     for `m < 8` (covering `hix2_v6_gemv_a8_grouped` `m_cnt ≤ 6` and `m8`).
+     across all 8 packed byte slots (`Fin 8` capacity of `Hix2MoeUniqueGroup`; `hix2_v6_gemv_a8_grouped`
+     caps `m_cnt ≤ 6`, whereas dense `m8` uses linear `m_base + m`).
    - Exact `selectV6Bn128Kernel` `bn=128` grid tiling (`((r_total + 127) / 128) * 128 = r_total`) and
-     exhaustive, mutually exclusive Qwen4 routed MoE tiering (`grouped` / `bm16` / `bm32` / `bm64`).
+     exhaustive, mutually exclusive Qwen4 RDNA2 routed MoE dispatch (`GEMV` outer branch split into
+     ungrouped `m=1` vs grouped `2..16`, plus `bm16` / `bm32` / `bm64`).
 -/
 
 namespace Hix2Formal.Cid9
@@ -183,13 +186,7 @@ theorem cid9Bm32_write_bank_conflict_free (wave : Fin 4) (t s : Fin 4) (l1 l2 : 
   have hl : l1.val ≠ l2.val := fun h => hNe (Fin.ext h)
   omega
 
-/-! ## 2. `v6_gemv_a8_multi_dot_soa_fast` (`cid9` vs `cid23`) Addressing & `prev` Bounds -/
-
-def soaRowWords (isCid9 : Bool) : Nat :=
-  if isCid9 then 32 else 64
-
-def soaRowOff (isCid9 : Bool) (wave : Nat) : Nat :=
-  if isCid9 then wave * 4 else wave * 16
+/-! ## 2. `v6_gemv_a8_multi_dot_soa_fast` (`cid=9`) Addressing & `prev` Bounds -/
 
 def cid9PrevRow (wave : Nat) : Nat :=
   if wave = 0 then 15 else wave * 4 - 1
@@ -311,16 +308,30 @@ theorem selectV6Bn128_exact_grid (rTotal : Nat)
   omega
 
 /--
-Models Qwen4 RDNA2 routed HI2 v6 MoE dispatch in `submitRoutedMoe` (`src/model/qwen4/forward.zig`):
-- `0`: `v6_gemv_a8_grouped` (`(mTokens ≤ 8 ∨ (2 ≤ mTokens ∧ pairs ≤ 128 ∧ scratchOk))`)
+Models Qwen4 RDNA2 non-EP routed HI2 v6 MoE outer GEMV admission (`submitRoutedMoe`
+`src/model/qwen4/forward.zig`): `m_tokens <= 8 or use_v6_grouped`.
+-/
+def qwen4Rdna2MoeOuterGemv (mTokens topK : Nat) (scratchOk : Bool) : Bool :=
+  (mTokens ≤ 8) || (2 ≤ mTokens && mTokens * topK ≤ 128 && scratchOk)
+
+/--
+Models inner `use_v6_grouped` check (`m_tokens >= 2 and pairs <= 128 and scratchOk`
+for non-EP v6 MoE): `mTokens = 1` selects ungrouped `v6_gemv_a8*`, while
+`2 ≤ mTokens ≤ 16` (`pairs ≤ 128` for `topK = 8`) selects `v6_gemv_a8_grouped`.
+-/
+def qwen4Rdna2MoeInnerGrouped (mTokens topK : Nat) (scratchOk : Bool) : Bool :=
+  2 ≤ mTokens && mTokens * topK ≤ 128 && scratchOk
+
+/--
+Models Qwen4 RDNA2 non-EP routed HI2 v6 MoE tile tier in `submitRoutedMoe` (`forward.zig`):
+- `0`: GEMV dispatch branch (inner-split between ungrouped and `v6_gemv_a8_grouped`)
 - `1`: `tile_bm = 16` (`v6_gemm_a8_bm16`)
 - `2`: `tile_bm = 32` (`v6_gemm_a8_bm32_bn128_cid9`)
 - `3`: `tile_bm = 64` (`v6_gemm_a8_bm64_bn128_cid9`)
 -/
 def qwen4Rdna2MoeTier (mTokens nExp topK : Nat) (scratchOk : Bool) : Nat :=
   let pairs := mTokens * topK
-  let useGrouped := (mTokens ≤ 8) || (2 ≤ mTokens && pairs ≤ 128 && scratchOk)
-  if useGrouped then 0
+  if qwen4Rdna2MoeOuterGemv mTokens topK scratchOk then 0
   else if pairs ≤ nExp * 2 then 1
   else if pairs ≤ nExp * 12 then 2
   else 3
@@ -335,12 +346,32 @@ theorem qwen4Rdna2MoeTier_in_range (mTokens nExp topK : Nat) (scratchOk : Bool) 
     · decide
     · split <;> decide
 
+theorem qwen4Rdna2Moe_gemv_split (mTokens : Nat) (scratchOk : Bool) :
+    (qwen4Rdna2MoeTier 1 256 8 scratchOk = 0 ∧ qwen4Rdna2MoeInnerGrouped 1 8 scratchOk = false) ∧
+    (2 ≤ mTokens → mTokens ≤ 16 → scratchOk = true →
+      qwen4Rdna2MoeTier mTokens 256 8 scratchOk = 0 ∧ qwen4Rdna2MoeInnerGrouped mTokens 8 scratchOk = true) := by
+  unfold qwen4Rdna2MoeTier qwen4Rdna2MoeOuterGemv qwen4Rdna2MoeInnerGrouped
+  refine ⟨⟨?_, ?_⟩, ?_⟩
+  · cases scratchOk <;> decide
+  · cases scratchOk <;> decide
+  · intro hGe hLe hScr
+    subst hScr
+    have hGrp : (2 ≤ mTokens && mTokens * 8 ≤ 128 && true) = true := by
+      simp [Bool.and_eq_true]
+      omega
+    refine ⟨?_, hGrp⟩
+    split
+    · rfl
+    · exfalso
+      rename_i hNot
+      simp [hGrp] at hNot
+
 theorem qwen4Rdna2MoeTier_qwen4_cases (mTokens : Nat) (scratchOk : Bool) :
     (1 ≤ mTokens → mTokens ≤ 16 → scratchOk = true → qwen4Rdna2MoeTier mTokens 256 8 scratchOk = 0) ∧
     (17 ≤ mTokens → mTokens ≤ 64 → qwen4Rdna2MoeTier mTokens 256 8 scratchOk = 1) ∧
     (65 ≤ mTokens → mTokens ≤ 384 → qwen4Rdna2MoeTier mTokens 256 8 scratchOk = 2) ∧
     (385 ≤ mTokens → qwen4Rdna2MoeTier mTokens 256 8 scratchOk = 3) := by
-  unfold qwen4Rdna2MoeTier
+  unfold qwen4Rdna2MoeTier qwen4Rdna2MoeOuterGemv
   dsimp only
   refine ⟨?_, ?_, ?_, ?_⟩
   · intro hGe hLe hScr

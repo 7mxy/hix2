@@ -119,6 +119,7 @@ jobs:
           #print axioms Hix2Formal.Cid9.extractBytePair_roundtrip
           #print axioms Hix2Formal.Cid9.selectV6Bn128_exact_grid
           #print axioms Hix2Formal.Cid9.qwen4Rdna2MoeTier_in_range
+          #print axioms Hix2Formal.Cid9.qwen4Rdna2Moe_gemv_split
           #print axioms Hix2Formal.Cid9.qwen4Rdna2MoeTier_qwen4_cases
           EOF
           python3 - <<'PY'

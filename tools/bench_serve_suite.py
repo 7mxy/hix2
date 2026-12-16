@@ -84,6 +84,7 @@ def stream_chat(
     first_tok_t: Optional[float] = None
     prev_tok_t: Optional[float] = None
     itls_ms: List[float] = []
+    itl_events: List[Tuple[float, float, float]] = []
     chunks: List[str] = []
     usage: Dict[str, Any] = {}
     with urllib.request.urlopen(req, timeout=timeout) as resp:
@@ -107,7 +108,9 @@ def stream_chat(
                         first_tok_t = now
                         prev_tok_t = now
                     else:
-                        itls_ms.append((now - prev_tok_t) * 1000.0)
+                        dt_ms = (now - prev_tok_t) * 1000.0
+                        itls_ms.append(dt_ms)
+                        itl_events.append((prev_tok_t, now, dt_ms))
                         prev_tok_t = now
                     chunks.append(piece)
     t_end = time.perf_counter()
@@ -130,6 +133,7 @@ def stream_chat(
         "e2e_tps": (ct / (t_end - t0)) if (t_end - t0) > 0 else 0.0,
         "pp_eff_tps": ((pt - cached) / ttft_s) if ttft_s > 0 else 0.0,
         "itls_ms": itls_ms,
+        "itl_events": itl_events,
         "t0": t0,
         "first_tok_t": first_tok_t or t_end,
         "t_end": t_end,
@@ -305,8 +309,16 @@ def run_suite(args: argparse.Namespace) -> Dict[str, Any]:
             r_mix_dec = fut_dec.result()
             r_mix_pf = fut_pf.result()
         mix_itls = r_mix_dec["itls_ms"]
+        pf_t0 = r_mix_pf["t0"]
+        pf_t1 = r_mix_pf["first_tok_t"]
+        during_pf_itls = [
+            ms for (t_a, t_b, ms) in r_mix_dec["itl_events"]
+            if t_b >= pf_t0 and t_a <= pf_t1
+        ]
         p50 = pct(mix_itls, 0.50)
         stalls = sum(1 for x in mix_itls if x > max(100.0, p50 * 2.5))
+        during_pf_p50 = pct(during_pf_itls, 0.50)
+        during_pf_stalls = sum(1 for x in during_pf_itls if x > max(100.0, during_pf_p50 * 2.5))
         results["mixed_1dec4k_1cold16k"] = {
             "pf_tokens": r_mix_pf["prompt_tokens"],
             "pf_eff_tps": round(r_mix_pf["pp_eff_tps"], 2),
@@ -316,14 +328,22 @@ def run_suite(args: argparse.Namespace) -> Dict[str, Any]:
             "dec_itl_p95_ms": round(pct(mix_itls, 0.95), 2),
             "dec_itl_max_ms": round(max(mix_itls), 2) if mix_itls else 0.0,
             "stalls": stalls,
+            "during_pf_samples": len(during_pf_itls),
+            "during_pf_itl_p50_ms": round(during_pf_p50, 2),
+            "during_pf_itl_p95_ms": round(pct(during_pf_itls, 0.95), 2),
+            "during_pf_itl_max_ms": round(max(during_pf_itls), 2) if during_pf_itls else 0.0,
+            "during_pf_stalls": during_pf_stalls,
         }
 
     m_end = parse_metrics(base)
-    results["kfd_evicted_ms_start"] = m_start.get("hix2_kfd_evicted_ms", 0.0)
-    results["kfd_evicted_ms_end"] = m_end.get("hix2_kfd_evicted_ms", 0.0)
-    results["kfd_evicted_ms_delta"] = results["kfd_evicted_ms_end"] - results["kfd_evicted_ms_start"]
-    results["spec_accept_rate"] = m_end.get("hix2_spec_accept_rate", 0.0)
-    results["spec_tokens_per_step"] = m_end.get("hix2_spec_tokens_per_step", 0.0)
+    kfd_s = m_start.get("hix2_kfd_evicted_ms")
+    kfd_e = m_end.get("hix2_kfd_evicted_ms")
+    results["kfd_evicted_ms_start"] = kfd_s
+    results["kfd_evicted_ms_end"] = kfd_e
+    results["kfd_evicted_ms_delta"] = (kfd_e - kfd_s) if (kfd_s is not None and kfd_e is not None) else None
+    results["kfd_gate_valid"] = (kfd_s is not None and kfd_e is not None)
+    results["spec_accept_rate"] = m_end.get("hix2_spec_accept_rate")
+    results["spec_tokens_per_step"] = m_end.get("hix2_spec_tokens_per_step")
     return results
 
 

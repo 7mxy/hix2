@@ -301,6 +301,7 @@ __device__ __forceinline__ void ggml_gemv_a8_single_body(
         }
     }
 
+    const uint32_t col = rt * HIX2_GGML_R_GROUP + r64;
     if constexpr (CtaSk > 1u) {
         __shared__ float lds_red[2][32];
         if (sk_part == 1u) {
@@ -309,12 +310,16 @@ __device__ __forceinline__ void ggml_gemv_a8_single_body(
         __syncthreads();
         if (sk_part == 0u) {
             const float tot = acc + lds_red[half][lane];
-            const uint64_t out_off = static_cast<uint64_t>(pid) * args.out_stride + static_cast<uint64_t>(rt) * HIX2_GGML_R_GROUP + r64;
-            ggml_store_elem(args.out_va, out_off, args.out_f32, tot);
+            if (col < args.out_stride) {
+                const uint64_t out_off = static_cast<uint64_t>(pid) * args.out_stride + col;
+                ggml_store_elem(args.out_va, out_off, args.out_f32, tot);
+            }
         }
     } else {
-        const uint64_t out_off = static_cast<uint64_t>(pid) * args.out_stride + static_cast<uint64_t>(rt) * HIX2_GGML_R_GROUP + r64;
-        ggml_store_elem(args.out_va, out_off, args.out_f32, acc);
+        if (col < args.out_stride) {
+            const uint64_t out_off = static_cast<uint64_t>(pid) * args.out_stride + col;
+            ggml_store_elem(args.out_va, out_off, args.out_f32, acc);
+        }
     }
 }
 
@@ -423,7 +428,7 @@ __device__ __forceinline__ void ggml_gemv_a8_grouped_body(
             }
         }
         __syncthreads();
-        if (sk_part == 0u) {
+        if (sk_part == 0u && col < args.out_stride) {
             #pragma unroll
             for (uint32_t m = 0u; m < 8u; ++m) {
                 if (m < m_cnt) {
@@ -433,7 +438,7 @@ __device__ __forceinline__ void ggml_gemv_a8_grouped_body(
                 }
             }
         }
-    } else {
+    } else if (col < args.out_stride) {
         #pragma unroll
         for (uint32_t m = 0u; m < 8u; ++m) {
             if (m < m_cnt) {
@@ -687,25 +692,29 @@ __device__ __forceinline__ void ggml_gemm_a8_impl(const Hix2GgmlGemmA8Args& args
 #if defined(HIX2_RDNA3)
     const uint32_t col_lo = rt * HIX2_GGML_R_GROUP + wn * 32u + static_cast<uint32_t>(hix2_wmma_col(static_cast<int>(lane)));
     const uint32_t col_hi = col_lo + 16u;
+    const bool store_lo = SplitK || (col_lo < args.out_stride);
+    const bool store_hi = SplitK || (col_hi < args.out_stride);
     #pragma unroll
     for (int i = 0; i < 8; ++i) {
         const uint32_t m_loc = m_wave_off + static_cast<uint32_t>(hix2_wmma_row(static_cast<int>(lane), i));
         if (m_loc < count) {
             const uint32_t op = out_pid_lds[m_loc];
             const uint64_t row_off = plane_off + static_cast<uint64_t>(op) * args.out_stride;
-            ggml_store_elem(args.out_va, row_off + col_lo, eff_f32, f_lo[i]);
-            ggml_store_elem(args.out_va, row_off + col_hi, eff_f32, f_hi[i]);
+            if (store_lo) ggml_store_elem(args.out_va, row_off + col_lo, eff_f32, f_lo[i]);
+            if (store_hi) ggml_store_elem(args.out_va, row_off + col_hi, eff_f32, f_hi[i]);
         }
     }
 #else
     const uint32_t col = rt * HIX2_GGML_R_GROUP + r64;
-    #pragma unroll
-    for (int tm = 0; tm < 16; ++tm) {
-        const uint32_t m_loc = m_wave_off + static_cast<uint32_t>(tm);
-        if (m_loc < count) {
-            const uint32_t op = out_pid_lds[m_loc];
-            const uint64_t out_off = plane_off + static_cast<uint64_t>(op) * args.out_stride + col;
-            ggml_store_elem(args.out_va, out_off, eff_f32, acc[tm]);
+    if (SplitK || col < args.out_stride) {
+        #pragma unroll
+        for (int tm = 0; tm < 16; ++tm) {
+            const uint32_t m_loc = m_wave_off + static_cast<uint32_t>(tm);
+            if (m_loc < count) {
+                const uint32_t op = out_pid_lds[m_loc];
+                const uint64_t out_off = plane_off + static_cast<uint64_t>(op) * args.out_stride + col;
+                ggml_store_elem(args.out_va, out_off, eff_f32, acc[tm]);
+            }
         }
     }
 #endif

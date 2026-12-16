@@ -610,6 +610,12 @@ pub const Qwen4Engine = struct {
             );
         }
         errdefer w_r0.deinit();
+        if (w_r0.mc.quant_format.isGgml()) {
+            if (!kernels.ggml.loaded) return error.MissingKernelModule;
+            for (1..tp_world) |r| {
+                if (!peer_dev_init[r].k.ggml.loaded) return error.MissingKernelModule;
+            }
+        }
         const cfg_r0 = rank_cfgs[0];
 
         var disk_ple_reader: ?ngram.DiskPleReader = null;

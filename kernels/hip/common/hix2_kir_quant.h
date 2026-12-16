@@ -318,11 +318,14 @@ __device__ __forceinline__ void kir_hi4_esc_rows_gemm_run(const Hix2Hi4EscRowsGe
 // Split-K partial reduction shared by HI2 v5 (int32 partials, mandatory scales)
 // and HI2 v6 (float partials, optional null scales). Both share the same
 // `Hix2V5SplitKReduceArgs` layout.
-template <typename ArgsT, bool Int32Partial, bool NullSafeScales>
+template <typename ArgsT, bool Int32Partial, bool NullSafeScales, bool BoundOut = false>
 __device__ __forceinline__ void kir_splitk_reduce_impl(const ArgsT& args) {
     const uint32_t row = static_cast<uint32_t>(blockIdx.x) * 256u + static_cast<uint32_t>(threadIdx.x);
     const uint32_t m = static_cast<uint32_t>(blockIdx.y);
     if (row >= args.r_total || m >= args.m_tokens) return;
+    if constexpr (BoundOut) {
+        if (row >= args.out_stride) return;
+    }
     const uint64_t plane_stride = static_cast<uint64_t>(args.m_tokens) * args.r_total;
     const uint64_t elem_off = static_cast<uint64_t>(m) * args.r_total + row;
 

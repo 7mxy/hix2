@@ -300,4 +300,12 @@ theorem ggmlTpKShard_aligned_all_kinds (k : GgmlKind) (kLo kSlice : Nat)
     kLo % blkElems k = 0 ∧ kSlice % blkElems k = 0 := by
   cases k <;> simp [blkElems] <;> omega
 
+/-- Guarded GGML final stores (`col < outStride`) never alias across rows `pid1 ≠ pid2`. -/
+theorem ggmlStoreGuard_disjoint (pid1 col1 pid2 col2 outStride : Nat)
+    (h1 : col1 < outStride)
+    (h2 : col2 < outStride)
+    (hEq : pid1 * outStride + col1 = pid2 * outStride + col2) :
+    pid1 = pid2 ∧ col1 = col2 :=
+  prod_add_inj h1 h2 hEq
+
 end Hix2Formal.KirGgml

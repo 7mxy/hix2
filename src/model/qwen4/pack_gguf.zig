@@ -270,6 +270,8 @@ fn validateShardGroup(paths: []const []u8) !void {
                 return error.MissingGgufShard;
             }
         }
+    } else if (paths.len > 1) {
+        return error.AmbiguousGgufDirectory;
     }
 }
 
@@ -343,7 +345,7 @@ pub fn detectGgufArchitecture(allocator: std.mem.Allocator, path: []const u8) ![
 
 fn computeGgufSourceId(gd: *const GgufDir) [32]u8 {
     var hasher = std.crypto.hash.sha2.Sha256.init(.{});
-    hasher.update("hix2-gguf-src-v1:");
+    hasher.update("hix2-gguf-src-v2:");
     for (gd.shard_paths, gd.shards) |sp, *sh| {
         hasher.update(std.fs.path.basename(sp));
         var len_buf: [8]u8 = undefined;
@@ -353,10 +355,31 @@ fn computeGgufSourceId(gd: *const GgufDir) [32]u8 {
         hasher.update(&len_buf);
         const head_n = @min(@as(usize, 4096), sh.raw_slice.len);
         hasher.update(sh.raw_slice[0..head_n]);
+        if (sh.raw_slice.len > 4096) {
+            const mid_start = (sh.raw_slice.len - @min(@as(usize, 4096), sh.raw_slice.len)) / 2;
+            const mid_n = @min(@as(usize, 4096), sh.raw_slice.len - mid_start);
+            hasher.update(sh.raw_slice[mid_start .. mid_start + mid_n]);
+            const tail_n = @min(@as(usize, 4096), sh.raw_slice.len);
+            hasher.update(sh.raw_slice[sh.raw_slice.len - tail_n ..]);
+        }
+        for (sh.tensors) |t| {
+            hasher.update(t.name);
+            var t_u32: [4]u8 = undefined;
+            std.mem.writeInt(u32, &t_u32, @intFromEnum(t.ggml_type), .little);
+            hasher.update(&t_u32);
+            std.mem.writeInt(u64, &len_buf, t.offset, .little);
+            hasher.update(&len_buf);
+        }
     }
     var out: [32]u8 = undefined;
     hasher.final(&out);
     return out;
+}
+
+pub fn computeSourceIdForPath(allocator: std.mem.Allocator, path: []const u8) ![32]u8 {
+    var gd = try GgufDir.open(allocator, path);
+    defer gd.deinit();
+    return computeGgufSourceId(&gd);
 }
 
 fn appendJsonStringEscaped(w: anytype, s: []const u8) !void {
@@ -470,6 +493,7 @@ pub fn synthesizeConfigJson(allocator: std.mem.Allocator, gd: *const GgufDir) ![
             }
         }
     }
+    if (ple_ids_1based.items.len > 1) return error.UnsupportedModelDimensions;
 
     const ngram_size = gd.getU32("qwen4exp.ple.ngram_size") orelse 0;
     const heads_per_ngram = gd.getU32("qwen4exp.ple.heads_per_ngram") orelse 0;
@@ -1163,9 +1187,16 @@ fn writeAtomicFile(allocator: std.mem.Allocator, out_path: []const u8, bytes: []
     try model_pack.renameTmpOver(allocator, tmp_path_z, out_path);
 }
 
+pub fn siblingTokenizerPath(allocator: std.mem.Allocator, out_pack_path: []const u8) ![]u8 {
+    const stem = if (std.mem.endsWith(u8, out_pack_path, ".hix2pack"))
+        out_pack_path[0 .. out_pack_path.len - ".hix2pack".len]
+    else
+        out_pack_path;
+    return std.fmt.allocPrint(allocator, "{s}.tokenizer.json", .{stem});
+}
+
 fn writeSiblingTokenizerJson(allocator: std.mem.Allocator, out_pack_path: []const u8, tok_json_bytes: []const u8) !void {
-    const dir = std.fs.path.dirname(out_pack_path) orelse ".";
-    const tok_out = try std.fmt.allocPrint(allocator, "{s}/tokenizer.json", .{std.mem.trimEnd(u8, dir, "/")});
+    const tok_out = try siblingTokenizerPath(allocator, out_pack_path);
     defer allocator.free(tok_out);
     try writeAtomicFile(allocator, tok_out, tok_json_bytes);
 }
@@ -1334,6 +1365,7 @@ fn packQwen4GgufInternal(
             ple_ng_h = @as(usize, @intCast(mc.ngram_size - 1)) * @as(usize, @intCast(mc.heads_per_ngram));
             if (mc.ple_embed_dim == 0 or (mc.ple_embed_dim % @as(u32, @intCast(ple_ng_h))) != 0) return error.UnsupportedModelDimensions;
             ple_ng_e_hd = @intCast(mc.ple_embed_dim / @as(u32, @intCast(ple_ng_h)));
+            const ple_dim: usize = @intCast(mc.ple_embed_dim);
 
             const pk = try gd.getTensorReq(try std.fmt.bufPrint(&kbuf, "blk.{d}.ple_key.weight", .{l}));
             const pv = try gd.getTensorReq(try std.fmt.bufPrint(&kbuf, "blk.{d}.ple_value.weight", .{l}));
@@ -1341,8 +1373,8 @@ fn packQwen4GgufInternal(
             const pnq = try gd.getTensorReq(try std.fmt.bufPrint(&kbuf, "blk.{d}.ple_norm_query.weight", .{l}));
             const pnc = try gd.getTensorReq(try std.fmt.bufPrint(&kbuf, "blk.{d}.ple_norm_conv.weight", .{l}));
             const pc = try gd.getTensorReq(try std.fmt.bufPrint(&kbuf, "blk.{d}.ple_conv1d.weight", .{l}));
-            try checkDims2D(pk.info, HCH, H);
-            try checkDims2D(pv.info, H, H);
+            try checkDims2D(pk.info, HCH, ple_dim);
+            try checkDims2D(pv.info, H, ple_dim);
             if ((try tensorRowCount(pnk.info)) * (try tensorColCount(pnk.info)) != HCH) return error.ShapeMismatch;
             if ((try tensorRowCount(pnq.info)) * (try tensorColCount(pnq.info)) != HCH) return error.ShapeMismatch;
             if ((try tensorRowCount(pnc.info)) * (try tensorColCount(pnc.info)) != HCH) return error.ShapeMismatch;
@@ -1353,8 +1385,8 @@ fn packQwen4GgufInternal(
             };
             if (pc_elems != HCH * @as(usize, @intCast(mc.ple_conv_kernel_size))) return error.ShapeMismatch;
 
-            try addPlan(allocator, &specs, try std.fmt.bufPrint(&nbuf, "L{d}.ple.key_proj", .{l}), .f16, &.{ HCH, H });
-            try addPlan(allocator, &specs, try std.fmt.bufPrint(&nbuf, "L{d}.ple.value_proj", .{l}), .f16, &.{ H, H });
+            try addPlan(allocator, &specs, try std.fmt.bufPrint(&nbuf, "L{d}.ple.key_proj", .{l}), .f16, &.{ HCH, ple_dim });
+            try addPlan(allocator, &specs, try std.fmt.bufPrint(&nbuf, "L{d}.ple.value_proj", .{l}), .f16, &.{ H, ple_dim });
             try addPlan(allocator, &specs, try std.fmt.bufPrint(&nbuf, "L{d}.ple.norm_key", .{l}), .f16, &.{HCH});
             try addPlan(allocator, &specs, try std.fmt.bufPrint(&nbuf, "L{d}.ple.norm_query", .{l}), .f16, &.{HCH});
             try addPlan(allocator, &specs, try std.fmt.bufPrint(&nbuf, "L{d}.ple.norm_conv", .{l}), .f16, &.{HCH});
@@ -1553,6 +1585,7 @@ fn packQwen4GgufInternal(
     // Stream 2: Per-layer weights
     for (0..num_layers) |l| {
         if (mc.isPleLayer(@intCast(l))) {
+            const ple_dim: usize = @intCast(mc.ple_embed_dim);
             const pk = try gd.getTensorReq(try std.fmt.bufPrint(&kbuf, "blk.{d}.ple_key.weight", .{l}));
             const pv = try gd.getTensorReq(try std.fmt.bufPrint(&kbuf, "blk.{d}.ple_value.weight", .{l}));
             const pnk = try gd.getTensorReq(try std.fmt.bufPrint(&kbuf, "blk.{d}.ple_norm_key.weight", .{l}));
@@ -1560,10 +1593,10 @@ fn packQwen4GgufInternal(
             const pnc = try gd.getTensorReq(try std.fmt.bufPrint(&kbuf, "blk.{d}.ple_norm_conv.weight", .{l}));
             const pc = try gd.getTensorReq(try std.fmt.bufPrint(&kbuf, "blk.{d}.ple_conv1d.weight", .{l}));
 
-            const pk_b = try convertTensorToF16Bytes(allocator, pk, HCH, H, false);
+            const pk_b = try convertTensorToF16Bytes(allocator, pk, HCH, ple_dim, false);
             defer allocator.free(pk_b);
             try sw.writeNextEntry(try std.fmt.bufPrint(&nbuf, "L{d}.ple.key_proj", .{l}), pk_b);
-            const pv_b = try convertTensorToF16Bytes(allocator, pv, H, H, false);
+            const pv_b = try convertTensorToF16Bytes(allocator, pv, H, ple_dim, false);
             defer allocator.free(pv_b);
             try sw.writeNextEntry(try std.fmt.bufPrint(&nbuf, "L{d}.ple.value_proj", .{l}), pv_b);
             const pnk_b = try convertTensorToF16Bytes(allocator, pnk, 1, HCH, true);
@@ -2402,6 +2435,7 @@ fn buildSyntheticQwen4GgufTestShards(
     const ple_ng_size: usize = 3;
     const ple_hpn: usize = 2;
     const ple_row_dim: usize = 32;
+    const ple_dim: usize = ple_row_dim * (ple_ng_size - 1) * ple_hpn;
     const ple_total_rows: usize = 512; // 128 shards * 4 rows
 
     var kvs1 = [_]TestKvSpec{
@@ -2495,8 +2529,8 @@ fn buildSyntheticQwen4GgufTestShards(
     try addQ8(aa, &s1_tensors, "output.weight", &.{ H, vocab_size }, -0.2);
 
     // Layer 0 (PLE + GDN + MoE)
-    try addF16(aa, &s1_tensors, "blk.0.ple_key.weight", &.{ H, HCH }, 0.1, false);
-    try addF16(aa, &s1_tensors, "blk.0.ple_value.weight", &.{ H, H }, 0.2, false);
+    try addF16(aa, &s1_tensors, "blk.0.ple_key.weight", &.{ ple_dim, HCH }, 0.1, false);
+    try addF16(aa, &s1_tensors, "blk.0.ple_value.weight", &.{ ple_dim, H }, 0.2, false);
     try addF16(aa, &s1_tensors, "blk.0.ple_norm_key.weight", &.{HCH}, 0.3, true);
     try addF16(aa, &s1_tensors, "blk.0.ple_norm_query.weight", &.{HCH}, 0.4, true);
     try addF16(aa, &s1_tensors, "blk.0.ple_norm_conv.weight", &.{HCH}, 0.5, true);
@@ -2760,4 +2794,21 @@ test "packQwen4GgufCheckpointAtomicOpts packs multi-shard GGUF and verifies stre
         for (shp) |d| elems *= d;
         try std.testing.expectEqual(elems * 2, mb.len);
     }
+
+    const expected_tok = try siblingTokenizerPath(std.testing.allocator, pack_path);
+    defer std.testing.allocator.free(expected_tok);
+    try std.testing.expect(std.mem.endsWith(u8, expected_tok, "model.tokenizer.json"));
+    std.Io.Dir.cwd().access(std.Io.Threaded.global_single_threaded.io(), expected_tok, .{}) catch return error.MissingTokenizerFile;
+}
+
+test "validateShardGroup rejects ambiguous directory with multiple standalone gguf files" {
+    const alloc = std.testing.allocator;
+    const p0 = try alloc.dupe(u8, "/tmp/model-a.gguf");
+    const p1 = try alloc.dupe(u8, "/tmp/model-b.gguf");
+    defer {
+        alloc.free(p0);
+        alloc.free(p1);
+    }
+    const paths = [_][]u8{ p0, p1 };
+    try std.testing.expectError(error.AmbiguousGgufDirectory, validateShardGroup(&paths));
 }

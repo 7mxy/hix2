@@ -141,6 +141,20 @@ pub fn allocPlanItems(allocator: std.mem.Allocator, specs: []const PlanSpec) ![]
     return items;
 }
 
+fn hasHfSafetensorsCheckpoint(dir_path: []const u8) bool {
+    const cfg_ok = hasFile(dir_path, "config.json");
+    if (!cfg_ok) return false;
+    return hasFile(dir_path, "model.safetensors") or hasFile(dir_path, "model.safetensors.index.json");
+}
+
+fn hasFile(dir_path: []const u8, name: []const u8) bool {
+    const trimmed = std.mem.trimEnd(u8, dir_path, "/");
+    var buf: [4096]u8 = undefined;
+    const p = std.fmt.bufPrint(&buf, "{s}/{s}", .{ trimmed, name }) catch return false;
+    std.Io.Dir.cwd().access(std.Io.Threaded.global_single_threaded.io(), p, .{}) catch return false;
+    return true;
+}
+
 /// Detects GGUF vs safetensors (`<model_dir>/config.json`) checkpoints and streams
 /// an aligned, SHA256-verified `.hix2pack` atomically via architecture-specific dispatch.
 pub fn packCheckpointAtomic(
@@ -149,7 +163,9 @@ pub fn packCheckpointAtomic(
     out_pack_path: []const u8,
     out: anytype,
 ) !hix2pack.Hix2PackHeader {
-    if (qwen4_pack_gguf.isGgufSourcePath(allocator, model_dir)) {
+    const explicit_gguf_file = std.mem.endsWith(u8, model_dir, ".gguf");
+    const use_gguf = explicit_gguf_file or (!hasHfSafetensorsCheckpoint(model_dir) and qwen4_pack_gguf.isGgufSourcePath(allocator, model_dir));
+    if (use_gguf) {
         const gguf_arch = try qwen4_pack_gguf.detectGgufArchitecture(allocator, model_dir);
         defer allocator.free(gguf_arch);
         if (std.mem.eql(u8, gguf_arch, "qwen4exp")) {

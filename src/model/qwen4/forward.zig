@@ -377,6 +377,7 @@ pub fn submitGgmlQuantA8(
     opts: hal.DispatchOpts,
 ) !void {
     if (n_rows == 0 or k_cols == 0) return;
+    if (!rk.k.ggml.loaded) return error.MissingKernelModule;
     const args = abi.Hix2GgmlQuantA8Args{
         .x_va = x_va,
         .out_i8_va = out_i8_va,
@@ -604,6 +605,7 @@ pub fn submitV5DenseMatmulGroup(
         const g_r = (d0.r_total + 63) / 64;
         const opts = if (i == 0) first_opts else q_par;
         if (op.vh.isGgml()) {
+            if (!rk.k.ggml.loaded) return error.MissingKernelModule;
             const gd0 = op.vh.ggml_desc0;
             const kk = rk.k.ggml.forKind(op.vh.ggml_kind);
             if (m_tokens <= 4) {
@@ -3394,7 +3396,7 @@ pub fn submitLayerGdn(
                         .num_banks = vb.num_banks,
                         .pad = 0,
                     };
-                    try self.device.submitKernelEx(rk.q, rk.k.gdn_conv_silu_banked, .{ c_gdn / 256, 1, 1 }, .{ 256, 1, 1 }, 0, std.mem.asBytes(&gca_b), null, gca0_opts);
+                    try self.device.submitKernelEx(rk.q, rk.k.gdn_conv_silu_banked, .{ (c_gdn + 255) / 256, 1, 1 }, .{ 256, 1, 1 }, 0, std.mem.asBytes(&gca_b), null, gca0_opts);
                     if (graph_cap) |gc| try gc.graph.recordPatch(0, @offsetOf(abi.Hix2Qwen4GdnConvSiluBankedArgs, "base_bank"), .base_bank_u32);
                 } else {
                     for (items, 0..) |it, bi| {
@@ -3407,7 +3409,7 @@ pub fn submitLayerGdn(
                             .kernel_size = mc.linear_conv_kernel_dim,
                             .update_state = 1,
                         };
-                        try self.device.submitKernelEx(rk.q, rk.k.gdn_conv_silu, .{ c_gdn / 256, 1, 1 }, .{ 256, 1, 1 }, 0, std.mem.asBytes(&gca), null, if (bi == 0) gca0_opts else q_par);
+                        try self.device.submitKernelEx(rk.q, rk.k.gdn_conv_silu, .{ (c_gdn + 255) / 256, 1, 1 }, .{ 256, 1, 1 }, 0, std.mem.asBytes(&gca), null, if (bi == 0) gca0_opts else q_par);
                     }
                 }
             } else {
@@ -3421,7 +3423,7 @@ pub fn submitLayerGdn(
                         .kernel_size = mc.linear_conv_kernel_dim,
                         .update_state = 1,
                     };
-                    try self.device.submitKernelEx(rk.q, rk.k.gdn_conv_silu, .{ c_gdn / 256, 1, 1 }, .{ 256, 1, 1 }, 0, std.mem.asBytes(&gca), null, if (bi == 0) gca0_opts else q_par);
+                    try self.device.submitKernelEx(rk.q, rk.k.gdn_conv_silu, .{ (c_gdn + 255) / 256, 1, 1 }, .{ 256, 1, 1 }, 0, std.mem.asBytes(&gca), null, if (bi == 0) gca0_opts else q_par);
                 }
             }
         }

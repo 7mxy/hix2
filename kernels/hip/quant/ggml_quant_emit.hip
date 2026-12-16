@@ -11,7 +11,7 @@ void hix2_ggml_quant_a8(Hix2GgmlQuantA8Args args) {
 
 extern "C" __global__ __launch_bounds__(256, 4)
 void hix2_ggml_splitk_reduce(Hix2V5SplitKReduceArgs args) {
-    hix2_kir::kir_splitk_reduce_impl<Hix2V5SplitKReduceArgs, false, true>(args);
+    hix2_kir::kir_splitk_reduce_impl<Hix2V5SplitKReduceArgs, false, true, true>(args);
 }
 
 extern "C" __global__ __launch_bounds__(64, 8)

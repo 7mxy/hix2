@@ -1242,6 +1242,80 @@ fn writeFileBytes(io: std.Io, path: []const u8, bytes: []const u8) !void {
     try file.writeStreamingAll(io, bytes);
 }
 
+fn isDirectoryPath(io: std.Io, path: []const u8) bool {
+    const st = std.Io.Dir.cwd().statFile(io, path, .{ .follow_symlinks = true }) catch return false;
+    return st.kind == .directory;
+}
+
+fn isIgnoredAuxiliaryName(name: []const u8) bool {
+    return std.mem.eql(u8, name, "__pycache__") or
+        std.mem.eql(u8, name, ".DS_Store") or
+        std.mem.startsWith(u8, name, ".git") or
+        std.mem.endsWith(u8, name, ".pyc") or
+        std.mem.endsWith(u8, name, ".pyo");
+}
+
+fn copyAuxiliaryEntries(
+    allocator: std.mem.Allocator,
+    io: std.Io,
+    src_dir_path: []const u8,
+    dst_dir_path: []const u8,
+    top_level: bool,
+) !usize {
+    var dir = if (std.fs.path.isAbsolute(src_dir_path))
+        try std.Io.Dir.openDirAbsolute(io, src_dir_path, .{ .iterate = true })
+    else
+        try std.Io.Dir.cwd().openDir(io, src_dir_path, .{ .iterate = true });
+    defer dir.close(io);
+
+    var copied: usize = 0;
+    var it = dir.iterate();
+    while (try it.next(io)) |entry| {
+        if (isIgnoredAuxiliaryName(entry.name)) continue;
+        if (top_level) {
+            if (std.mem.eql(u8, entry.name, "config.json") or
+                std.mem.eql(u8, entry.name, "model.safetensors.index.json") or
+                std.mem.startsWith(u8, entry.name, ".") or
+                std.mem.endsWith(u8, entry.name, ".safetensors"))
+            {
+                continue;
+            }
+        }
+        const src_path = try std.fs.path.join(allocator, &.{ src_dir_path, entry.name });
+        defer allocator.free(src_path);
+        const dst_path = try std.fs.path.join(allocator, &.{ dst_dir_path, entry.name });
+        defer allocator.free(dst_path);
+        const st = try std.Io.Dir.cwd().statFile(io, src_path, .{ .follow_symlinks = true });
+        switch (st.kind) {
+            .directory => {
+                try std.Io.Dir.cwd().createDirPath(io, dst_path);
+                copied += try copyAuxiliaryEntries(allocator, io, src_path, dst_path, false);
+            },
+            .file => {
+                try std.Io.Dir.cwd().copyFile(
+                    src_path,
+                    std.Io.Dir.cwd(),
+                    dst_path,
+                    io,
+                    .{ .replace = true, .make_path = true },
+                );
+                copied += 1;
+            },
+            else => {},
+        }
+    }
+    return copied;
+}
+
+fn copyAuxiliaryModelFiles(
+    allocator: std.mem.Allocator,
+    io: std.Io,
+    src_dir_path: []const u8,
+    dst_dir_path: []const u8,
+) !usize {
+    return copyAuxiliaryEntries(allocator, io, src_dir_path, dst_dir_path, true);
+}
+
 const McpUsage =
     \\usage: hi2-zig mcp [options]
     \\  --model-root DIR        Add a readable model root (repeatable; default: cwd)
@@ -1478,6 +1552,13 @@ fn quantizeModelHi4(
     const start_ns = std.Io.Clock.awake.now(io).nanoseconds;
     var sf = try sfp.SafetensorsFile.open(allocator, io, src_st);
     defer sf.deinit();
+    var has_language_model_namespace = false;
+    for (sf.tensors) |*tm| {
+        if (std.mem.startsWith(u8, tm.name, "model.language_model.")) {
+            has_language_model_namespace = true;
+            break;
+        }
+    }
     const hess_bytes: ?RawF32Bytes = if (opts.hessian) |hp|
         try readRawF32Bytes(allocator, io, hp, 1 << 34)
     else
@@ -1526,7 +1607,8 @@ fn quantizeModelHi4(
         };
         const skip = std.mem.indexOf(u8, meta.name, "embed_tokens") != null or
             std.mem.indexOf(u8, meta.name, "lm_head") != null or
-            std.mem.indexOf(u8, meta.name, "norm") != null;
+            std.mem.indexOf(u8, meta.name, "norm") != null or
+            (has_language_model_namespace and !std.mem.startsWith(u8, meta.name, "model.language_model."));
         if (skip or !hi4.isEligibleHi4Tensor(hi4_meta, null, null)) {
             const dtype = try hi4.FieldDType.fromSafetensorsName(meta.dtype.name());
             try all_fields.append(allocator, .{
@@ -1608,6 +1690,7 @@ fn quantizeModelHi4(
         nq += 1;
         std.debug.print("quantized {s} [{d},{d}] (hi4)\n", .{ meta.name, rows, cols });
     }
+    if (nq == 0) return error.NoEligibleWeights;
 
     const metadata = [_]hi4.SafetensorsMetadataEntry{
         .{ .key = "format", .value = "pt" },
@@ -1660,6 +1743,302 @@ fn quantizeModelHi4(
             out_st, out_cfg, report_path, nq, ncopy,
         });
     }
+}
+
+fn quantizeModelDirHi4(
+    allocator: std.mem.Allocator,
+    io: std.Io,
+    src_dir: []const u8,
+    out_dir: []const u8,
+    opts: *const QuantOptions,
+) !void {
+    var arena_state = std.heap.ArenaAllocator.init(allocator);
+    defer arena_state.deinit();
+    const aa = arena_state.allocator();
+
+    const src_st = try std.fs.path.join(aa, &.{ src_dir, "model.safetensors" });
+    const src_cfg = try std.fs.path.join(aa, &.{ src_dir, "config.json" });
+    const out_cfg = try std.fs.path.join(aa, &.{ out_dir, "config.json" });
+    const out_st = if (opts.shard_bytes != null)
+        try aa.dupe(u8, out_dir)
+    else
+        try std.fs.path.join(aa, &.{ out_dir, "model.safetensors" });
+
+    try std.Io.Dir.cwd().createDirPath(io, out_dir);
+    const aux_copied = try copyAuxiliaryModelFiles(allocator, io, src_dir, out_dir);
+    try quantizeModelHi4(allocator, io, src_st, src_cfg, out_st, out_cfg, opts);
+    std.debug.print("copied {d} auxiliary files from {s} to {s}\n", .{ aux_copied, src_dir, out_dir });
+}
+
+fn findTensorField(fields: []const hi4.TensorField, name: []const u8) ?*const hi4.TensorField {
+    for (fields) |*f| {
+        if (std.mem.eql(u8, f.name, name)) return f;
+    }
+    return null;
+}
+
+fn shapesEqual(a: []const usize, b: []const usize) bool {
+    if (a.len != b.len) return false;
+    for (a, b) |x, y| {
+        if (x != y) return false;
+    }
+    return true;
+}
+
+const Hi4VerifyFields = struct {
+    single: ?LoadedTestFields = null,
+    sharded: ?LoadedShardedFields = null,
+    fields: []const hi4.TensorField,
+    shard_count: usize,
+
+    fn deinit(self: *Hi4VerifyFields) void {
+        if (self.sharded) |*s| s.deinit();
+        if (self.single) |*s| s.deinit();
+    }
+};
+
+fn loadHi4VerifyFields(
+    allocator: std.mem.Allocator,
+    io: std.Io,
+    path: []const u8,
+) !Hi4VerifyFields {
+    if (isDirectoryPath(io, path)) {
+        const idx_path = try std.fs.path.join(allocator, &.{ path, shards.INDEX_FILE_NAME });
+        defer allocator.free(idx_path);
+        const has_index = blk: {
+            const st = std.Io.Dir.cwd().statFile(io, idx_path, .{ .follow_symlinks = true }) catch break :blk false;
+            break :blk st.kind == .file;
+        };
+        if (has_index) {
+            const s = try readShardedSafetensorsFields(allocator, io, path);
+            const out_fields = s.fields;
+            const count = s.shard_count;
+            return .{ .sharded = s, .fields = out_fields, .shard_count = count };
+        }
+        const st_path = try std.fs.path.join(allocator, &.{ path, "model.safetensors" });
+        defer allocator.free(st_path);
+        const s = try readSafetensorsFields(allocator, io, st_path);
+        const out_fields = s.fields;
+        return .{ .single = s, .fields = out_fields, .shard_count = 1 };
+    }
+    const s = try readSafetensorsFields(allocator, io, path);
+    const out_fields = s.fields;
+    return .{ .single = s, .fields = out_fields, .shard_count = 1 };
+}
+
+fn verifyHi4Checkpoint(
+    allocator: std.mem.Allocator,
+    io: std.Io,
+    path: []const u8,
+    config_path: ?[]const u8,
+    source_path: ?[]const u8,
+) !void {
+    var arena_state = std.heap.ArenaAllocator.init(allocator);
+    defer arena_state.deinit();
+    const aa = arena_state.allocator();
+
+    const cfg_path = if (config_path) |p| p else blk: {
+        if (!isDirectoryPath(io, path)) return error.MissingConfigForVerifyHi4;
+        break :blk try std.fs.path.join(aa, &.{ path, "config.json" });
+    };
+    const cfg_bytes = try std.Io.Dir.cwd().readFileAlloc(io, cfg_path, allocator, .limited(4 * 1024 * 1024));
+    defer allocator.free(cfg_bytes);
+
+    var parsed = try std.json.parseFromSlice(std.json.Value, aa, cfg_bytes, .{});
+    defer parsed.deinit();
+    const root = switch (parsed.value) {
+        .object => |obj| obj,
+        else => return error.InvalidHi4Config,
+    };
+    const qval = root.get("quantization_config") orelse return error.InvalidHi4Config;
+    const qobj = switch (qval) {
+        .object => |o| o,
+        else => return error.InvalidHi4Config,
+    };
+    const quant_method_val = qobj.get("quant_method") orelse return error.InvalidHi4Config;
+    const quant_method = switch (quant_method_val) {
+        .string => |s| s,
+        else => return error.InvalidHi4Config,
+    };
+    if (!std.mem.eql(u8, quant_method, "hi4")) return error.NotHi4Checkpoint;
+    var group_size: usize = 32;
+    if (qobj.get("group_size")) |gv| {
+        group_size = switch (gv) {
+            .integer => |iv| if (iv == 16 or iv == 32) @intCast(iv) else return error.UnsupportedHi4GroupSize,
+            else => return error.InvalidHi4Config,
+        };
+    }
+
+    var loaded = try loadHi4VerifyFields(allocator, io, path);
+    defer loaded.deinit();
+    if (loaded.fields.len == 0) return error.EmptyHi4Checkpoint;
+
+    var state = try hi4.loadDequantizedHi4(allocator, cfg_bytes, loaded.fields);
+    defer state.deinit();
+
+    var bases = std.StringHashMap(void).init(allocator);
+    defer bases.deinit();
+    var quantized_layers: usize = 0;
+    var copied_fields: usize = 0;
+    var native_fields: usize = 0;
+    var weights: u64 = 0;
+    var qbytes: u64 = 0;
+    var bad_scale: usize = 0;
+    var bad_sign: usize = 0;
+
+    for (loaded.fields) |*f| {
+        if (std.mem.lastIndexOf(u8, f.name, ".hi4_")) |pos| {
+            native_fields += 1;
+            const base = f.name[0..pos];
+            const suffix = f.name[pos + ".hi4_".len ..];
+            try bases.put(base, {});
+            qbytes += f.data.len;
+            if (std.mem.eql(u8, suffix, "weight")) {
+                if (f.dtype != .i32 or f.shape.len != 2) return error.InvalidHi4WeightField;
+                const rows = f.shape[0];
+                const cols = try std.math.mul(usize, f.shape[1], 8);
+                weights = try std.math.add(
+                    u64,
+                    weights,
+                    try std.math.mul(u64, @intCast(rows), @intCast(cols)),
+                );
+                quantized_layers += 1;
+            } else if (std.mem.eql(u8, suffix, "row_scale")) {
+                if (f.dtype != .f16 or f.shape.len != 1) return error.InvalidHi4RowScaleField;
+                var i: usize = 0;
+                while (i + 2 <= f.data.len) : (i += 2) {
+                    const bits = std.mem.readInt(u16, f.data[i..][0..2], .little);
+                    const v: f16 = @bitCast(bits);
+                    const vf: f32 = @floatCast(v);
+                    if (!std.math.isFinite(vf) or vf <= 0) bad_scale += 1;
+                }
+            } else if (std.mem.eql(u8, suffix, "group_scale")) {
+                if (f.dtype != .f8_e4m3 or f.shape.len != 2) return error.InvalidHi4GroupScaleField;
+                for (f.data) |b| {
+                    if (b == 0x7F or b == 0xFF) bad_scale += 1;
+                }
+                const wname = try std.fmt.allocPrint(aa, "{s}.hi4_weight", .{base});
+                const wf = findTensorField(loaded.fields, wname) orelse return error.MissingHi4WeightField;
+                if (wf.shape.len != 2 or wf.shape[0] != f.shape[0]) return error.InvalidHi4GroupScaleShape;
+                const cols = try std.math.mul(usize, wf.shape[1], 8);
+                if (cols % group_size != 0 or f.shape[1] != cols / group_size) {
+                    return error.InvalidHi4GroupScaleShape;
+                }
+            } else if (std.mem.eql(u8, suffix, "rot_signs")) {
+                if (f.dtype != .i8) return error.InvalidHi4RotationSignsField;
+                for (f.data) |b| {
+                    const v: i8 = @bitCast(b);
+                    if (v != 1 and v != -1) bad_sign += 1;
+                }
+            }
+        } else {
+            copied_fields += 1;
+        }
+    }
+    if (bad_scale != 0) return error.InvalidHi4Scale;
+    if (bad_sign != 0) return error.InvalidHi4RotationSigns;
+    if (quantized_layers == 0) return error.NoHi4QuantizedTensors;
+
+    var rows_checked: u64 = 0;
+    var zero_rows: u64 = 0;
+    var nan_rows: u64 = 0;
+    var dequantized_layers: usize = 0;
+    for (state.tensors) |*t| {
+        if (!std.mem.endsWith(u8, t.name, ".weight")) continue;
+        const base = t.name[0 .. t.name.len - ".weight".len];
+        if (!bases.contains(base)) continue;
+        dequantized_layers += 1;
+        const vals_opt = try state.getF32(t.name);
+        const vals = vals_opt orelse return error.MissingDequantizedHi4Weight;
+        if (t.shape.len != 2) return error.InvalidHi4Shape;
+        const rows = t.shape[0];
+        const cols = t.shape[1];
+        if (vals.len != try std.math.mul(usize, rows, cols)) return error.InvalidHi4Shape;
+        for (0..rows) |r| {
+            rows_checked += 1;
+            const row = vals[r * cols ..][0..cols];
+            var has_nan = false;
+            var has_nonzero = false;
+            for (row) |v| {
+                if (!std.math.isFinite(v)) {
+                    has_nan = true;
+                    break;
+                }
+                if (v != 0.0) has_nonzero = true;
+            }
+            if (has_nan) {
+                nan_rows += 1;
+            } else if (!has_nonzero) {
+                zero_rows += 1;
+            }
+        }
+    }
+    if (dequantized_layers != quantized_layers) return error.InvalidHi4DequantizedCount;
+    if (nan_rows != 0) return error.NonFiniteHi4Weight;
+    if (zero_rows != 0) return error.ZeroHi4WeightRow;
+
+    if (source_path) |sp| {
+        const src_file_path = if (isDirectoryPath(io, sp))
+            try std.fs.path.join(aa, &.{ sp, "model.safetensors" })
+        else
+            sp;
+        var sf = try sfp.SafetensorsFile.open(allocator, io, src_file_path);
+        defer sf.deinit();
+        var src_names = std.StringHashMap(void).init(allocator);
+        defer src_names.deinit();
+        var source_copied: usize = 0;
+        var source_quantized: usize = 0;
+        for (sf.tensors) |*tm| {
+            try src_names.put(tm.name, {});
+            if (findTensorField(loaded.fields, tm.name)) |out_f| {
+                const src_dt = try hi4.FieldDType.fromSafetensorsName(tm.dtype.name());
+                if (out_f.dtype != src_dt) return error.CopiedTensorDTypeMismatch;
+                if (!shapesEqual(out_f.shape, tm.shapeSlice())) return error.CopiedTensorShapeMismatch;
+                source_copied += 1;
+            } else if (std.mem.endsWith(u8, tm.name, ".weight")) {
+                const base = tm.name[0 .. tm.name.len - ".weight".len];
+                const wname = try std.fmt.allocPrint(aa, "{s}.hi4_weight", .{base});
+                const wf = findTensorField(loaded.fields, wname) orelse return error.MissingSourceTensor;
+                if (tm.ndim != 2 or wf.shape.len != 2 or wf.shape[0] != tm.shape[0]) {
+                    return error.Hi4WeightShapeMismatch;
+                }
+                const wcols = try std.math.mul(usize, wf.shape[1], 8);
+                if (wcols != tm.shape[1]) return error.Hi4WeightShapeMismatch;
+                source_quantized += 1;
+            } else {
+                return error.MissingSourceTensor;
+            }
+        }
+        for (loaded.fields) |*f| {
+            if (std.mem.lastIndexOf(u8, f.name, ".hi4_")) |pos| {
+                const base = f.name[0..pos];
+                const src_w = try std.fmt.allocPrint(aa, "{s}.weight", .{base});
+                if (!src_names.contains(src_w)) return error.ExtraHi4BaseTensor;
+            } else if (!src_names.contains(f.name)) {
+                return error.ExtraOutputTensor;
+            }
+        }
+        if (source_copied != copied_fields) return error.SourceCopiedCountMismatch;
+        if (source_quantized != quantized_layers) return error.SourceQuantizedCountMismatch;
+    }
+
+    const bpw = hi4.actualBpw(qbytes, weights);
+    std.debug.print(
+        "[PASS] verify-hi4: path={s} shards={d} quantized_layers={d} copied_tensors={d} native_fields={d} weights={d} qbytes={d} bpw={d:.4} dequantized_rows={d} zero_rows={d} nan_rows={d}\n",
+        .{
+            path,
+            loaded.shard_count,
+            quantized_layers,
+            copied_fields,
+            native_fields,
+            weights,
+            qbytes,
+            bpw,
+            rows_checked,
+            zero_rows,
+            nan_rows,
+        },
+    );
 }
 
 fn computeHessianInverseFromSamples(
@@ -1736,6 +2115,37 @@ pub fn main(init: std.process.Init) !void {
         const src_path = args.next() orelse return error.MissingPath;
         const quant_path = args.next() orelse return error.MissingQuantPath;
         try verify.run(alloc, init.io, src_path, quant_path);
+        return;
+    }
+    if (std.mem.eql(u8, cmd, "verify-hi4")) {
+        const usage = "usage: hi2-zig verify-hi4 <model_dir|model.safetensors> [--config <config.json>] [--source <src_dir|src.safetensors>]\n";
+        var verify_path: ?[]const u8 = null;
+        var config_opt: ?[]const u8 = null;
+        var source_opt: ?[]const u8 = null;
+        while (args.next()) |a| {
+            if (std.mem.eql(u8, a, "-h") or std.mem.eql(u8, a, "--help")) {
+                std.debug.print("{s}", .{usage});
+                return;
+            } else if (std.mem.eql(u8, a, "--config")) {
+                config_opt = args.next() orelse return error.MissingValueForConfigOption;
+            } else if (std.mem.startsWith(u8, a, "--config=")) {
+                config_opt = a["--config=".len..];
+            } else if (std.mem.eql(u8, a, "--source")) {
+                source_opt = args.next() orelse return error.MissingValueForSourceOption;
+            } else if (std.mem.startsWith(u8, a, "--source=")) {
+                source_opt = a["--source=".len..];
+            } else if (verify_path == null) {
+                verify_path = a;
+            } else {
+                std.debug.print("verify-hi4 error: unexpected extra argument '{s}'\n{s}", .{ a, usage });
+                return error.TooManyArgumentsForVerifyHi4;
+            }
+        }
+        const vp = verify_path orelse {
+            std.debug.print("verify-hi4 error: missing model path\n{s}", .{usage});
+            return error.MissingPath;
+        };
+        try verifyHi4Checkpoint(alloc, init.io, vp, config_opt, source_opt);
         return;
     }
     if (std.mem.eql(u8, cmd, "dequant-model")) {
@@ -1901,7 +2311,17 @@ pub fn main(init: std.process.Init) !void {
         var cli = try parseQuantCli(alloc, raw_args.items);
         defer cli.deinit(alloc);
         if (cli.positional.items.len < 1) return error.MissingPath;
-        const src_st = cli.positional.items[0];
+        const first_pos = cli.positional.items[0];
+        if (isDirectoryPath(init.io, first_pos)) {
+            if (cli.positional.items.len < 2) return error.MissingOutput;
+            const out_dir = cli.positional.items[1];
+            const opts = try resolveQuantOptions(&cli, 2);
+            try enforceProductionPolicy(&opts);
+            if (opts.format != .hi4) return error.DirectoryInputRequiresHi4Format;
+            try quantizeModelDirHi4(alloc, init.io, first_pos, out_dir, &opts);
+            return;
+        }
+        const src_st = first_pos;
         if (cli.positional.items.len < 2) return error.MissingConfig;
         const src_cfg = cli.positional.items[1];
         if (cli.positional.items.len < 3) return error.MissingOutput;
@@ -2162,7 +2582,7 @@ pub fn main(init: std.process.Init) !void {
         return;
     }
     std.debug.print(
-        "usage: hi2-zig <selftest|bench|inspect|verify-model|dequant-model|hessian-accumulate|quantize-tensor|quantize-model|encode-row|mcp> ...\n",
+        "usage: hi2-zig <selftest|bench|inspect|verify-model|verify-hi4|dequant-model|hessian-accumulate|quantize-tensor|quantize-model|encode-row|mcp> ...\n",
         .{},
     );
 }
@@ -2506,7 +2926,7 @@ fn readSafetensorsFields(
     io: std.Io,
     path: []const u8,
 ) !LoadedTestFields {
-    const bytes = try std.Io.Dir.cwd().readFileAlloc(io, path, allocator, .limited(1 << 30));
+    const bytes = try std.Io.Dir.cwd().readFileAlloc(io, path, allocator, .limited(1 << 34));
     errdefer allocator.free(bytes);
     if (bytes.len < 8) return error.InvalidSafetensors;
     const header_len_u64 = std.mem.readInt(u64, bytes[0..8], .little);

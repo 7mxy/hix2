@@ -1423,6 +1423,45 @@ pub fn quantizeMatrixHi4(
         }
     }
 
+    // Rows whose source values are tiny can underflow every E4M3 group scale
+    // to zero and dequantize to an all-zero row. Lift one active group to the
+    // smallest positive E4M3 subnormal (2^-9) so non-zero source rows stay
+    // non-zero without changing the HI4 weight/scale semantics.
+    for (0..r) |ri| {
+        const src_row = w.row(ri);
+        var src_nonzero = false;
+        for (src_row) |v| {
+            if (v != 0.0) {
+                src_nonzero = true;
+                break;
+            }
+        }
+        if (!src_nonzero) continue;
+        var any_scale = false;
+        for (0..ng) |g| {
+            if (e4m3FromF32(gs[ri * ng + g]) != 0) {
+                any_scale = true;
+                break;
+            }
+        }
+        if (any_scale) continue;
+        var sel_g: ?usize = null;
+        for (0..ng) |g| {
+            for (0..group) |j| {
+                if (q[ri * k + g * group + j] != 0) {
+                    sel_g = g;
+                    break;
+                }
+            }
+            if (sel_g != null) break;
+        }
+        const lift_g = sel_g orelse blk: {
+            q[ri * k] = 1;
+            break :blk 0;
+        };
+        gs[ri * ng + lift_g] = 0.001953125;
+    }
+
     const weight_out = try allocator.alloc(u32, try mulSize(r, k / 8));
     errdefer allocator.free(weight_out);
     const q_view = try I8View.init(q, r, k);

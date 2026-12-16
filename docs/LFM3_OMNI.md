@@ -11,6 +11,27 @@ checkpoint and stores the native fields (`hi4_weight`, `hi4_row_scale`,
 `hi4_group_scale`, `hi4_rot_signs`) plus a pack-derived `hi4_sumq` zero-point
 term. It does **not** materialize FP16 weights for quantized linears.
 
+### Production export
+
+```bash
+cd hix2-wt-quantizer/tools/quantizer
+zig build -Doptimize=ReleaseFast
+./zig-out/bin/hi2-zig quantize-model <src_hf_dir> <dst_dir> \
+  --format hi4 --shard-bytes 1073741824
+./zig-out/bin/hi2-zig verify-hi4 <dst_dir> --source <src_hf_dir>
+../../zig-out/bin/hix2 pack <dst_dir> <out.hix2pack>
+```
+
+The source is the full HF snapshot directory, including `audio_tokenizer/`;
+the output gets merged `config.json` (`quantization_config.quant_method: hi4`,
+`version: hi4-v0`, `group_size: 32`, `activation_quant: per_token_asym_int4`,
+`rotation: had`), sharded `model-*.safetensors` + `model.safetensors.index.json`
+when `--shard-bytes` is set, `hi4_report.json`, and all auxiliary files
+(`audio_tokenizer/model.safetensors` is copied unchanged). Only the
+runtime-wired `model.language_model.*` linear weights are quantized;
+embeddings, norms, vision/audio towers, projectors, depthformer and the audio
+codec are copied through (pack converts BF16 to FP16).
+
 - Covered: HI4 v0 int4 weight + FP16 row scale + E4M3 group scale (g16/g32),
   FWHT-128 rotation/signs, A8 row escapes and A8 column escapes.
 - LFM3 dispatch:

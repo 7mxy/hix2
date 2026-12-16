@@ -4585,6 +4585,16 @@ pub fn checkInputs(allocator: std.mem.Allocator, io: std.Io, rc: *const RunConfi
     var fused_expert_tensors: u64 = 0;
     var fused_logical_tensors: u64 = 0;
     var total_weights: u64 = 0;
+    var has_language_model_namespace = false;
+    {
+        var kit = cp.weight_map.keyIterator();
+        while (kit.next()) |k| {
+            if (std.mem.startsWith(u8, k.*, "model.language_model.")) {
+                has_language_model_namespace = true;
+                break;
+            }
+        }
+    }
 
     const shard_names = try cp.shardNames(allocator);
     defer {
@@ -4600,7 +4610,9 @@ pub fn checkInputs(allocator: std.mem.Allocator, io: std.Io, rc: *const RunConfi
             const shape = meta.shape;
             const floating = meta.dtype.isModelFloatEligible();
             if (is_hi4) {
-                if (isEligibleHi4(name, shape, floating, inc_ptr, &exclude_re)) {
+                const namespace_ok = !has_language_model_namespace or
+                    std.mem.startsWith(u8, name, "model.language_model.");
+                if (namespace_ok and isEligibleHi4(name, shape, floating, inc_ptr, &exclude_re)) {
                     eligible += 1;
                     total_weights += std.math.mul(u64, @intCast(shape[0]), @intCast(shape[1])) catch return error.ShapeOverflow;
                 }
@@ -6489,6 +6501,74 @@ fn quantEncodeTensor(
     return stats;
 }
 
+fn isIgnoredHi4AuxName(name: []const u8) bool {
+    return std.mem.eql(u8, name, "__pycache__") or
+        std.mem.eql(u8, name, ".DS_Store") or
+        std.mem.startsWith(u8, name, ".git") or
+        std.mem.endsWith(u8, name, ".pyc") or
+        std.mem.endsWith(u8, name, ".pyo");
+}
+
+fn copyHi4AuxEntries(
+    allocator: std.mem.Allocator,
+    io: std.Io,
+    src_dir: []const u8,
+    dst_dir: []const u8,
+    top_level: bool,
+) !usize {
+    var dir = if (std.fs.path.isAbsolute(src_dir))
+        try std.Io.Dir.openDirAbsolute(io, src_dir, .{ .iterate = true })
+    else
+        try std.Io.Dir.cwd().openDir(io, src_dir, .{ .iterate = true });
+    defer dir.close(io);
+    var copied: usize = 0;
+    var it = dir.iterate();
+    while (try it.next(io)) |entry| {
+        if (isIgnoredHi4AuxName(entry.name)) continue;
+        if (top_level) {
+            if (std.mem.eql(u8, entry.name, "config.json") or
+                std.mem.eql(u8, entry.name, "model.safetensors.index.json") or
+                std.mem.startsWith(u8, entry.name, ".") or
+                std.mem.endsWith(u8, entry.name, ".safetensors"))
+            {
+                continue;
+            }
+        }
+        const src_path = try pathJoin(allocator, src_dir, entry.name);
+        defer allocator.free(src_path);
+        const dst_path = try pathJoin(allocator, dst_dir, entry.name);
+        defer allocator.free(dst_path);
+        const st = try std.Io.Dir.cwd().statFile(io, src_path, .{ .follow_symlinks = true });
+        switch (st.kind) {
+            .directory => {
+                try std.Io.Dir.cwd().createDirPath(io, dst_path);
+                copied += try copyHi4AuxEntries(allocator, io, src_path, dst_path, false);
+            },
+            .file => {
+                try std.Io.Dir.cwd().copyFile(
+                    src_path,
+                    std.Io.Dir.cwd(),
+                    dst_path,
+                    io,
+                    .{ .replace = true, .make_path = true },
+                );
+                copied += 1;
+            },
+            else => {},
+        }
+    }
+    return copied;
+}
+
+fn copyHi4AuxFiles(
+    allocator: std.mem.Allocator,
+    io: std.Io,
+    src_dir: []const u8,
+    dst_dir: []const u8,
+) !usize {
+    return copyHi4AuxEntries(allocator, io, src_dir, dst_dir, true);
+}
+
 fn hi4ExportOptionsForConfig(cfg: *const RunConfig) hi4.ExportOptions {
     return .{
         .group = hi4.HI4_GROUP,
@@ -6547,6 +6627,13 @@ fn quantizeRunBackendHi4(
     }.lt);
 
     const export_opts = hi4ExportOptionsForConfig(cfg);
+    var has_language_model_namespace = false;
+    for (names) |name| {
+        if (std.mem.startsWith(u8, name, "model.language_model.")) {
+            has_language_model_namespace = true;
+            break;
+        }
+    }
     var quantized_layers: usize = 0;
     var copied_tensors: usize = 0;
     var weights: u64 = 0;
@@ -6558,7 +6645,9 @@ fn quantizeRunBackendHi4(
         const meta = sf.entries.get(name) orelse return error.TensorNotFound;
         const shape = meta.shape;
         const floating = meta.dtype.isModelFloatEligible();
-        if (!isEligibleHi4(name, shape, floating, inc_ptr, &exclude_re)) {
+        const namespace_ok = !has_language_model_namespace or
+            std.mem.startsWith(u8, name, "model.language_model.");
+        if (!namespace_ok or !isEligibleHi4(name, shape, floating, inc_ptr, &exclude_re)) {
             const field_dtype = try hi4.FieldDType.fromSafetensorsName(meta.dtype.name());
             const header_len_u64 = std.mem.readInt(u64, sf.bytes[0..8], .little);
             const data_base = 8 + @as(usize, @intCast(header_len_u64));
@@ -6628,6 +6717,8 @@ fn quantizeRunBackendHi4(
         .{ .key = "hi4_version", .value = hi4.HI4_VERSION },
     };
     const dst = cfg.dst;
+    try std.Io.Dir.cwd().createDirPath(io, dst);
+    _ = try copyHi4AuxFiles(allocator, io, cfg.src, dst);
     const shard_budget: usize = if (cfg.shard_bytes) |sb| sb else blk: {
         const mb = std.math.cast(usize, cfg.max_shard_mb) orelse return error.InvalidConfig;
         const bytes = std.math.mul(usize, mb, 1024 * 1024) catch return error.InvalidConfig;

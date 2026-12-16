@@ -31,7 +31,8 @@ Core modules live in the runtime tree, not in this tool:
   The output loads through `hi2.format_v6.from_tensors_v6` and decodes finite.
 - Optional `--blk 128` emits v6.1 `hi2v6_blk_scale` and `blk_k` in the config.
 - `hi2_hessian.zig`: full `sum x x^T` accumulator, damped inverse factor, and
-  the GPTQ remaining-column error update. Core only; not yet wired to calibration.
+  the GPTQ remaining-column error update; HI4 now wires calibration through
+  `--hessian-dir`.
 - Closed-form QAD row-scale polish after encoding (`QAD=1`, default).
 - GPTQ block error propagation via `encodeMatrixGptq` and the CLI Hessian slot.
   The Hessian file is raw row-major F32 `[K,K]` in the already-rotated input
@@ -56,6 +57,30 @@ zig build test
 `encode-row` uses RMS normalization, not the Python quantizer's
 `inner_scale`/`rel_blk` policy; it is an encoder/format bring-up path, not a
 quality-equivalent checkpoint producer yet.
+
+## HI4 calibrated export (LFM3-Omni)
+
+`calibrate_hi4_hessian.py` is the calibration-only Hugging Face helper that
+captures every eligible language-model linear input and writes rotated
+`H_rot = sum_t x_rot x_rot^T` files (`<tensor_name>.hi4_hessian.f32`, raw
+row-major little-endian f32 `[K, K]`, exact `kir.rot1dSeed` basis: FWHT-128 +
+column signs, seed `0x12345678`, `col_off=0`) plus a provenance manifest.
+
+```bash
+python3 calibrate_hi4_hessian.py --model <snapshot> --corpus <calib.txt> \
+  --tokens 131072 --seq-len 512 --out-dir <calib>/hessians --manifest <calib>/manifest.json
+./zig-out/bin/hi2-zig quantize-model <src_hf_dir> <dst_dir> \
+  --format hi4 --qad=1 --group 32 --hessian-dir <calib>/hessians --shard-bytes 1073741824
+# --group 16 is supported when the extra 0.25 bpw buys enough quality.
+./zig-out/bin/hi2-zig verify-hi4 <dst_dir> --source <src_hf_dir>
+```
+
+`--hessian-dir` is strict: every eligible linear needs one Hessian, extra
+files or shape mismatches fail, and RTN fallback is never silent. Production
+HI4 export refuses missing calibration unless `--allow-nonproduction` is
+given. `gptq=true` and `act_order_gptq=true` are emitted only when all
+Hessians are used, and `verify-hi4` enforces `qad`, `activation_qad`, `gptq`
+and `act_order_gptq`.
 
 ## Not ported yet
 

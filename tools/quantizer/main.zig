@@ -474,11 +474,13 @@ const QuantCli = struct {
     allow_nonproduction: bool = false,
     qad_set: bool = false,
     qad: bool = true,
+    group: u32 = 32,
     blk_set: bool = false,
     blk_auto: bool = false,
     blk_k: u32 = 0,
     hessian_set: bool = false,
     hessian: ?[]const u8 = null,
+    hessian_dir: ?[]const u8 = null,
     hessian_accumulate: bool = false,
     target_bpw_set: bool = false,
     target_bpw: f64 = 2.5,
@@ -498,7 +500,9 @@ const QuantOptions = struct {
     blk_k_auto: bool = true,
     blk_k: u32 = 0,
     qad: bool = true,
+    group: u32 = 32,
     hessian: ?[]const u8 = null,
+    hessian_dir: ?[]const u8 = null,
     hessian_accumulate: bool = false,
     target_bpw: f64 = 2.5,
     target_bpw_text: []const u8 = "2.5",
@@ -548,6 +552,14 @@ fn parseQuantCli(allocator: std.mem.Allocator, raw: []const []const u8) !QuantCl
             std.mem.eql(u8, a, "--allow_nonproduction"))
         {
             cli.allow_nonproduction = true;
+        } else if (std.mem.eql(u8, a, "--group") or
+            std.mem.eql(u8, a, "--group-size"))
+        {
+            if (i + 1 >= raw.len) return error.MissingValueForGroupOption;
+            i += 1;
+            const g = std.fmt.parseInt(u32, raw[i], 10) catch return error.InvalidValueForGroupOption;
+            if (g != 16 and g != 32) return error.InvalidValueForGroupOption;
+            cli.group = g;
         } else if (std.mem.eql(u8, a, "--hessian") or
             std.mem.eql(u8, a, "--hess") or
             std.mem.eql(u8, a, "--hessian-file"))
@@ -572,6 +584,20 @@ fn parseQuantCli(allocator: std.mem.Allocator, raw: []const []const u8) !QuantCl
             } else {
                 cli.hessian = v;
             }
+        } else if (std.mem.eql(u8, a, "--hessian-dir") or
+            std.mem.eql(u8, a, "--hessian_dir"))
+        {
+            if (i + 1 >= raw.len) return error.MissingValueForHessianDirOption;
+            i += 1;
+            if (raw[i].len == 0) return error.InvalidValueForHessianDirOption;
+            cli.hessian_dir = raw[i];
+        } else if (std.mem.startsWith(u8, a, "--hessian-dir=") or
+            std.mem.startsWith(u8, a, "--hessian_dir="))
+        {
+            const eq = std.mem.indexOfScalar(u8, a, '=').?;
+            const v = a[eq + 1 ..];
+            if (v.len == 0) return error.InvalidValueForHessianDirOption;
+            cli.hessian_dir = v;
         } else if (std.mem.eql(u8, a, "--hessian-accumulate") or
             std.mem.eql(u8, a, "--hessian_accumulate"))
         {
@@ -685,8 +711,11 @@ fn resolveQuantOptions(cli: *const QuantCli, required: usize) !QuantOptions {
     if (optional.len > 4) return error.TooManyPositionalArgumentsForQuantizerCli;
     var opts = QuantOptions{
         .allow_nonproduction = cli.allow_nonproduction,
+        .qad = cli.qad,
+        .group = cli.group,
         .shard_bytes = cli.shard_bytes,
         .kfd_hsaco = cli.kfd_hsaco,
+        .hessian_dir = cli.hessian_dir,
         .hessian_accumulate = cli.hessian_accumulate,
         .format = cli.format,
     };
@@ -713,6 +742,10 @@ fn resolveQuantOptions(cli: *const QuantCli, required: usize) !QuantOptions {
     }
     if (cli.qad_set) opts.qad = cli.qad;
     if (cli.hessian_set) opts.hessian = cli.hessian;
+    if (opts.hessian_dir != null) {
+        if (opts.hessian_accumulate) return error.HessianDirIncompatibleWithHessianAccumulate;
+        if (opts.hessian != null) return error.HessianDirConflictsWithHessianFileOption;
+    }
     if (opts.hessian_accumulate and opts.hessian == null)
         return error.HessianAccumulateRequiresHessianOption;
     if (cli.target_bpw_set) {
@@ -731,6 +764,17 @@ fn enforceProductionPolicy(opts: *const QuantOptions) !void {
     if (!opts.qad and !opts.allow_nonproduction) {
         std.debug.print("production policy error: qad=0 requires --allow-nonproduction\n", .{});
         return error.ProductionQadOptionRequiresAllowNonproduction;
+    }
+}
+
+fn enforceHi4ProductionPolicy(opts: *const QuantOptions) !void {
+    if (opts.allow_nonproduction) return;
+    if (opts.hessian == null and opts.hessian_dir == null) {
+        std.debug.print(
+            "production policy error: hi4 production export requires calibrated GPTQ/act-order Hessians (--hessian-dir <dir> or --hessian <file>) or --allow-nonproduction\n",
+            .{},
+        );
+        return error.ProductionHi4RequiresCalibratedHessians;
     }
 }
 
@@ -1229,9 +1273,15 @@ fn computeHi4HessianFromSamples(
         return error.InvalidHessianShape;
     const h_count = std.math.mul(usize, cols, cols) catch return error.InvalidHessianShape;
     const x: []const f32 = std.mem.bytesAsSlice(f32, sample_bytes);
+    const x_rot = try allocator.alloc(f32, x.len);
+    defer allocator.free(x_rot);
+    @memcpy(x_rot, x);
+    for (0..m) |ri| {
+        try q.rot1d(x_rot[ri * cols ..][0..cols], 0);
+    }
     const h = try allocator.alloc(f32, h_count);
     errdefer allocator.free(h);
-    _ = try accumulateHessian(allocator, io, x, h, m, cols);
+    _ = try accumulateHessian(allocator, io, x_rot, h, m, cols);
     return h;
 }
 
@@ -1464,9 +1514,9 @@ fn runMcpStdio(
     }
 }
 
-fn hi4ExportOptions(qad: bool, calibrated: bool) hi4.ExportOptions {
+fn hi4ExportOptions(qad: bool, calibrated: bool, group: u32) hi4.ExportOptions {
     return .{
-        .group = hi4.HI4_GROUP,
+        .group = @intCast(group),
         .gptq = true,
         .qad = qad,
         .act_order = true,
@@ -1477,6 +1527,159 @@ fn hi4ExportOptions(qad: bool, calibrated: bool) hi4.ExportOptions {
         .damp = 0.01,
         .verify = true,
     };
+}
+
+const HI4_HESSIAN_FILE_SUFFIX: []const u8 = ".hi4_hessian.f32";
+
+fn hi4TensorShouldQuantize(meta: *const sfp.TensorMeta, has_language_model_namespace: bool) bool {
+    const floating = meta.dtype == .f32 or meta.dtype == .f16 or meta.dtype == .bf16;
+    const hi4_meta = hi4.TensorMeta{
+        .name = meta.name,
+        .rank = meta.ndim,
+        .rows = if (meta.ndim >= 1) meta.shape[0] else 0,
+        .cols = if (meta.ndim >= 2) meta.shape[1] else 0,
+        .is_floating = floating,
+    };
+    const skip = std.mem.indexOf(u8, meta.name, "embed_tokens") != null or
+        std.mem.indexOf(u8, meta.name, "lm_head") != null or
+        std.mem.indexOf(u8, meta.name, "norm") != null or
+        (has_language_model_namespace and !std.mem.startsWith(u8, meta.name, "model.language_model."));
+    return !skip and hi4.isEligibleHi4Tensor(hi4_meta, null, null);
+}
+
+const Hi4HessianDir = struct {
+    allocator: std.mem.Allocator,
+    by_tensor: std.StringHashMap([]u8),
+
+    fn deinit(self: *Hi4HessianDir) void {
+        var it = self.by_tensor.iterator();
+        while (it.next()) |entry| {
+            self.allocator.free(entry.key_ptr.*);
+            self.allocator.free(entry.value_ptr.*);
+        }
+        self.by_tensor.deinit();
+        self.* = undefined;
+    }
+};
+
+fn loadHi4HessianDir(
+    allocator: std.mem.Allocator,
+    io: std.Io,
+    dir_path: []const u8,
+) !Hi4HessianDir {
+    var dir = if (std.fs.path.isAbsolute(dir_path))
+        try std.Io.Dir.openDirAbsolute(io, dir_path, .{ .iterate = true })
+    else
+        try std.Io.Dir.cwd().openDir(io, dir_path, .{ .iterate = true });
+    defer dir.close(io);
+
+    var by_tensor = std.StringHashMap([]u8).init(allocator);
+    errdefer {
+        var it = by_tensor.iterator();
+        while (it.next()) |entry| {
+            allocator.free(entry.key_ptr.*);
+            allocator.free(entry.value_ptr.*);
+        }
+        by_tensor.deinit();
+    }
+
+    var count: usize = 0;
+    var it = dir.iterate();
+    while (try it.next(io)) |entry| {
+        if (entry.kind != .file) {
+            std.debug.print("hessian-dir error: unexpected non-file entry '{s}' in {s}\n", .{ entry.name, dir_path });
+            return error.InvalidHi4HessianDirectoryEntry;
+        }
+        if (!std.mem.endsWith(u8, entry.name, HI4_HESSIAN_FILE_SUFFIX)) {
+            std.debug.print(
+                "hessian-dir error: unexpected file '{s}' (expected <tensor>.hi4_hessian.f32)\n",
+                .{entry.name},
+            );
+            return error.ExtraHi4HessianFile;
+        }
+        const key_len = entry.name.len - HI4_HESSIAN_FILE_SUFFIX.len;
+        if (key_len == 0) {
+            std.debug.print("hessian-dir error: empty tensor name in '{s}'\n", .{entry.name});
+            return error.InvalidHi4HessianFilename;
+        }
+        const key = try allocator.dupe(u8, entry.name[0..key_len]);
+        const path = std.fs.path.join(allocator, &.{ dir_path, entry.name }) catch |err| {
+            allocator.free(key);
+            return err;
+        };
+        by_tensor.put(key, path) catch |err| {
+            allocator.free(key);
+            allocator.free(path);
+            return err;
+        };
+        count += 1;
+    }
+    if (count == 0) {
+        std.debug.print("hessian-dir error: no {s} files in {s}\n", .{ HI4_HESSIAN_FILE_SUFFIX, dir_path });
+        return error.NoHi4HessianFiles;
+    }
+    return .{ .allocator = allocator, .by_tensor = by_tensor };
+}
+
+fn validateHi4HessianDir(
+    allocator: std.mem.Allocator,
+    io: std.Io,
+    sf: *const sfp.SafetensorsFile,
+    has_language_model_namespace: bool,
+    map: *const Hi4HessianDir,
+) !void {
+    var used = std.StringHashMap(void).init(allocator);
+    defer used.deinit();
+    var eligible_count: usize = 0;
+    for (sf.tensors) |*meta| {
+        if (!hi4TensorShouldQuantize(meta, has_language_model_namespace)) continue;
+        eligible_count += 1;
+        const path = map.by_tensor.get(meta.name) orelse {
+            std.debug.print("hessian-dir error: missing Hessian for eligible tensor {s}\n", .{meta.name});
+            return error.MissingHi4HessianForTensor;
+        };
+        const cols = meta.shape[1];
+        const elems = std.math.mul(usize, cols, cols) catch return error.InvalidHi4HessianShape;
+        const expected_bytes = std.math.mul(usize, elems, 4) catch return error.InvalidHi4HessianShape;
+        const st = std.Io.Dir.cwd().statFile(io, path, .{ .follow_symlinks = true }) catch |err| {
+            std.debug.print("hessian-dir error: cannot stat Hessian {s}: {s}\n", .{ path, @errorName(err) });
+            return err;
+        };
+        if (st.kind != .file) {
+            std.debug.print("hessian-dir error: Hessian {s} is not a regular file\n", .{path});
+            return error.InvalidHi4HessianDirectoryEntry;
+        }
+        if (st.size != @as(u64, @intCast(expected_bytes))) {
+            std.debug.print(
+                "hessian-dir error: Hessian {s} has {d} bytes for {d}x{d} (expected {d})\n",
+                .{ path, st.size, cols, cols, expected_bytes },
+            );
+            return error.InvalidHi4HessianShape;
+        }
+        try used.put(meta.name, {});
+    }
+    if (eligible_count == 0) return error.NoEligibleWeights;
+    var it = map.by_tensor.iterator();
+    while (it.next()) |entry| {
+        if (!used.contains(entry.key_ptr.*)) {
+            std.debug.print(
+                "hessian-dir error: extra Hessian file for non-eligible tensor {s} ({s})\n",
+                .{ entry.key_ptr.*, entry.value_ptr.* },
+            );
+            return error.ExtraHi4HessianFile;
+        }
+    }
+}
+
+fn validateHi4HessianValues(h: []const f32, cols: usize) !void {
+    const expected = std.math.mul(usize, cols, cols) catch return error.InvalidHi4HessianShape;
+    if (h.len != expected) return error.InvalidHi4HessianShape;
+    for (h) |v| {
+        if (!std.math.isFinite(v)) return error.NonFiniteHi4Hessian;
+    }
+    for (0..cols) |i| {
+        if (!(h[i * cols + i] > 0.0)) return error.InvalidHi4Hessian;
+    }
 }
 
 fn quantizeTensorHi4(
@@ -1504,6 +1707,7 @@ fn quantizeTensorHi4(
     var hess_raw: ?RawF32Bytes = null;
     defer if (hess_raw) |h| allocator.free(h);
     var h_view: ?hi4.DenseMatrix = null;
+    if (opts.hessian_dir != null) return error.HessianDirOptionOnlySupportedForQuantizeModel;
     if (opts.hessian) |hp| {
         if (opts.hessian_accumulate) {
             const xb = try readRawF32Bytes(allocator, io, hp, 1 << 34);
@@ -1515,11 +1719,12 @@ fn quantizeTensorHi4(
             const hb = hess_raw.?;
             if (hb.len != cols * cols * 4) return error.InvalidHessianShape;
             const hslice: []const f32 = std.mem.bytesAsSlice(f32, hb);
+            try validateHi4HessianValues(hslice, cols);
             h_view = .{ .f32 = try hi4.F32View.init(hslice, cols, cols) };
         }
     }
     const has_hessian = opts.hessian != null;
-    const export_opts = hi4ExportOptions(opts.qad, has_hessian);
+    const export_opts = hi4ExportOptions(opts.qad, has_hessian, opts.group);
     const qopts = try hi4.quantizeOptionsForExport(export_opts, has_hessian, rows, cols);
     var tensor = try hi4.quantizeMatrixHi4(
         allocator,
@@ -1561,11 +1766,25 @@ fn quantizeModelHi4(
             break;
         }
     }
+    if (opts.hessian != null and opts.hessian_dir != null)
+        return error.HessianDirConflictsWithHessianFileOption;
     const hess_bytes: ?RawF32Bytes = if (opts.hessian) |hp|
         try readRawF32Bytes(allocator, io, hp, 1 << 34)
     else
         null;
     defer if (hess_bytes) |hb| allocator.free(hb);
+    var hessian_dir_map: ?Hi4HessianDir = null;
+    defer if (hessian_dir_map) |*m| m.deinit();
+    if (opts.hessian_dir) |hd| {
+        hessian_dir_map = try loadHi4HessianDir(allocator, io, hd);
+        try validateHi4HessianDir(
+            allocator,
+            io,
+            &sf,
+            has_language_model_namespace,
+            &hessian_dir_map.?,
+        );
+    }
 
     const HessCacheEntry = struct {
         cols: usize,
@@ -1591,27 +1810,16 @@ fn quantizeModelHi4(
     var sqnr_samples = std.ArrayList(hi4.SqnrSample).empty;
     defer sqnr_samples.deinit(allocator);
 
-    const has_hessian = opts.hessian != null;
-    const export_opts = hi4ExportOptions(opts.qad, has_hessian);
+    const has_hessian = opts.hessian != null or opts.hessian_dir != null;
+    const export_opts = hi4ExportOptions(opts.qad, has_hessian, opts.group);
     var nq: usize = 0;
     var ncopy: usize = 0;
     var weights: u64 = 0;
     var qbytes: u64 = 0;
+    var hessian_used: usize = 0;
 
     for (sf.tensors) |*meta| {
-        const floating = meta.dtype == .f32 or meta.dtype == .f16 or meta.dtype == .bf16;
-        const hi4_meta = hi4.TensorMeta{
-            .name = meta.name,
-            .rank = meta.ndim,
-            .rows = if (meta.ndim >= 1) meta.shape[0] else 0,
-            .cols = if (meta.ndim >= 2) meta.shape[1] else 0,
-            .is_floating = floating,
-        };
-        const skip = std.mem.indexOf(u8, meta.name, "embed_tokens") != null or
-            std.mem.indexOf(u8, meta.name, "lm_head") != null or
-            std.mem.indexOf(u8, meta.name, "norm") != null or
-            (has_language_model_namespace and !std.mem.startsWith(u8, meta.name, "model.language_model."));
-        if (skip or !hi4.isEligibleHi4Tensor(hi4_meta, null, null)) {
+        if (!hi4TensorShouldQuantize(meta, has_language_model_namespace)) {
             const dtype = try hi4.FieldDType.fromSafetensorsName(meta.dtype.name());
             try all_fields.append(allocator, .{
                 .name = meta.name,
@@ -1629,7 +1837,19 @@ fn quantizeModelHi4(
         defer allocator.free(data);
 
         var h_view: ?hi4.DenseMatrix = null;
-        if (has_hessian) {
+        var hess_file_bytes: ?RawF32Bytes = null;
+        defer if (hess_file_bytes) |hb| allocator.free(hb);
+        if (hessian_dir_map) |*map| {
+            const hpath = map.by_tensor.get(meta.name) orelse return error.MissingHi4HessianForTensor;
+            const hb = try readRawF32Bytes(allocator, io, hpath, 1 << 34);
+            hess_file_bytes = hb;
+            const expected = std.math.mul(usize, try std.math.mul(usize, cols, cols), 4) catch
+                return error.InvalidHi4HessianShape;
+            if (hb.len != expected) return error.InvalidHi4HessianShape;
+            const hslice: []const f32 = std.mem.bytesAsSlice(f32, hb);
+            try validateHi4HessianValues(hslice, cols);
+            h_view = .{ .f32 = try hi4.F32View.init(hslice, cols, cols) };
+        } else if (has_hessian) {
             if (opts.hessian_accumulate) {
                 var h_data: ?[]f32 = null;
                 for (hess_cache.items) |entry| {
@@ -1651,6 +1871,7 @@ fn quantizeModelHi4(
                 const hb = hess_bytes.?;
                 if (hb.len != cols * cols * 4) return error.InvalidModelHessianShapeForHessianOption;
                 const hslice: []const f32 = std.mem.bytesAsSlice(f32, hb);
+                try validateHi4HessianValues(hslice, cols);
                 h_view = .{ .f32 = try hi4.F32View.init(hslice, cols, cols) };
             }
         }
@@ -1661,6 +1882,10 @@ fn quantizeModelHi4(
             h_view,
             qopts,
         );
+        if (has_hessian) {
+            if (h_view == null) return error.Hi4HessianNotUsedForTensor;
+            hessian_used += 1;
+        }
         tensors.append(allocator, tensor) catch |err| {
             tensor.deinit(allocator);
             return err;
@@ -1693,6 +1918,7 @@ fn quantizeModelHi4(
         std.debug.print("quantized {s} [{d},{d}] (hi4)\n", .{ meta.name, rows, cols });
     }
     if (nq == 0) return error.NoEligibleWeights;
+    if (has_hessian and hessian_used != nq) return error.Hi4HessianNotUsedForAllTensors;
 
     const metadata = [_]hi4.SafetensorsMetadataEntry{
         .{ .key = "format", .value = "pt" },
@@ -1719,7 +1945,9 @@ fn quantizeModelHi4(
     }
 
     const actual_bpw = hi4.actualBpw(qbytes, weights);
-    const qcfg = try hi4.buildQuantizationConfig(export_opts, actual_bpw);
+    const calibrated = has_hessian and hessian_used == nq and nq > 0;
+    const config_opts = hi4ExportOptions(opts.qad, calibrated, opts.group);
+    const qcfg = try hi4.buildQuantizationConfig(config_opts, actual_bpw);
     const cfg_data = try std.Io.Dir.cwd().readFileAlloc(io, src_cfg, allocator, .limited(4 * 1024 * 1024));
     defer allocator.free(cfg_data);
     const merged_cfg = try hi4.applyQuantizationConfigToConfigJson(allocator, cfg_data, qcfg);
@@ -1875,6 +2103,18 @@ fn verifyHi4Checkpoint(
         else => return error.InvalidHi4Config,
     };
     if (!activation_qad) return error.Hi4ProductionRequiresQad;
+    const gptq_val = qobj.get("gptq") orelse return error.Hi4ProductionRequiresGptq;
+    const gptq = switch (gptq_val) {
+        .bool => |b| b,
+        else => return error.InvalidHi4Config,
+    };
+    if (!gptq) return error.Hi4ProductionRequiresGptq;
+    const act_order_val = qobj.get("act_order_gptq") orelse return error.Hi4ProductionRequiresActOrderGptq;
+    const act_order_gptq = switch (act_order_val) {
+        .bool => |b| b,
+        else => return error.InvalidHi4Config,
+    };
+    if (!act_order_gptq) return error.Hi4ProductionRequiresActOrderGptq;
     var group_size: usize = 32;
     if (qobj.get("group_size")) |gv| {
         group_size = switch (gv) {
@@ -2038,7 +2278,7 @@ fn verifyHi4Checkpoint(
 
     const bpw = hi4.actualBpw(qbytes, weights);
     std.debug.print(
-        "[PASS] verify-hi4: path={s} shards={d} quantized_layers={d} copied_tensors={d} native_fields={d} weights={d} qbytes={d} bpw={d:.4} dequantized_rows={d} zero_rows={d} nan_rows={d} qad=true activation_qad=true\n",
+        "[PASS] verify-hi4: path={s} shards={d} quantized_layers={d} copied_tensors={d} native_fields={d} weights={d} qbytes={d} bpw={d:.4} dequantized_rows={d} zero_rows={d} nan_rows={d} qad=true activation_qad=true gptq=true act_order_gptq=true\n",
         .{
             path,
             loaded.shard_count,
@@ -2232,6 +2472,7 @@ pub fn main(init: std.process.Init) !void {
         const out_path = cli.positional.items[2];
         const opts = try resolveQuantOptions(&cli, 3);
         try enforceProductionPolicy(&opts);
+        if (opts.hessian_dir != null) return error.HessianDirOptionOnlySupportedForQuantizeModel;
         if (opts.shard_bytes != null) return error.ShardBytesOptionOnlySupportedForQuantizeModel;
         _ = try profiles.requireWritableVersion(OUTPUT_FORMAT_VERSION);
         if (opts.format == .hi4) {
@@ -2331,7 +2572,11 @@ pub fn main(init: std.process.Init) !void {
             const out_dir = cli.positional.items[1];
             const opts = try resolveQuantOptions(&cli, 2);
             try enforceProductionPolicy(&opts);
-            if (opts.format != .hi4) return error.DirectoryInputRequiresHi4Format;
+            if (opts.format != .hi4) {
+                if (opts.hessian_dir != null) return error.HessianDirOptionRequiresHi4Format;
+                return error.DirectoryInputRequiresHi4Format;
+            }
+            try enforceHi4ProductionPolicy(&opts);
             try quantizeModelDirHi4(alloc, init.io, first_pos, out_dir, &opts);
             return;
         }
@@ -2345,9 +2590,11 @@ pub fn main(init: std.process.Init) !void {
         const opts = try resolveQuantOptions(&cli, 4);
         try enforceProductionPolicy(&opts);
         if (opts.format == .hi4) {
+            try enforceHi4ProductionPolicy(&opts);
             try quantizeModelHi4(alloc, init.io, src_st, src_cfg, out_st, out_cfg, &opts);
             return;
         }
+        if (opts.hessian_dir != null) return error.HessianDirOptionRequiresHi4Format;
         const out_profile = try profiles.requireWritableVersion(OUTPUT_FORMAT_VERSION);
         const cid = opts.codec_id;
         const blk_k = opts.blk_k;
@@ -3480,6 +3727,292 @@ test "quantize-model hi4 sharded round-trip matches single file" {
             try std.testing.expectEqual(a, b);
         }
     }
+}
+
+test "hi4 calibrated synthetic model changes GPTQ bytes and gates config" {
+    const allocator = std.testing.allocator;
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    var path_buf: [std.fs.max_path_bytes]u8 = undefined;
+    const dir_len = try tmp.dir.realPath(std.testing.io, &path_buf);
+    const dir_path = path_buf[0..dir_len];
+    const src_st = try std.fmt.allocPrint(allocator, "{s}/src.safetensors", .{dir_path});
+    defer allocator.free(src_st);
+    const src_cfg = try std.fmt.allocPrint(allocator, "{s}/config.json", .{dir_path});
+    defer allocator.free(src_cfg);
+    const out_calib_st = try std.fmt.allocPrint(allocator, "{s}/calib.safetensors", .{dir_path});
+    defer allocator.free(out_calib_st);
+    const out_calib_cfg = try std.fmt.allocPrint(allocator, "{s}/calib.json", .{dir_path});
+    defer allocator.free(out_calib_cfg);
+    const out_rtn_st = try std.fmt.allocPrint(allocator, "{s}/rtn.safetensors", .{dir_path});
+    defer allocator.free(out_rtn_st);
+    const out_rtn_cfg = try std.fmt.allocPrint(allocator, "{s}/rtn.json", .{dir_path});
+    defer allocator.free(out_rtn_cfg);
+    const hess_dir = try std.fmt.allocPrint(allocator, "{s}/hess", .{dir_path});
+    defer allocator.free(hess_dir);
+    try std.Io.Dir.cwd().createDirPath(std.testing.io, hess_dir);
+
+    const rows: usize = 16;
+    const cols: usize = 128;
+    const tensor_name = "model.language_model.layers.0.self_attn.q_proj.weight";
+    var linear: [rows * cols]f32 = undefined;
+    for (&linear, 0..) |*x, i| {
+        const raw: i32 = @intCast((i * 19 + 3) % 31);
+        x.* = @as(f32, @floatFromInt(raw - 15)) / 6.0;
+    }
+    var norm: [cols]f32 = undefined;
+    for (&norm, 0..) |*x, i| x.* = @as(f32, @floatFromInt(@as(i32, @intCast(i)) - 64)) / 32.0;
+    var embed: [rows * cols]f32 = undefined;
+    for (&embed, 0..) |*x, i| x.* = @as(f32, @floatFromInt(i % 7)) * 0.125;
+    const linear_shape = [_]usize{ rows, cols };
+    const norm_shape = [_]usize{cols};
+    const embed_shape = [_]usize{ rows, cols };
+    try sw.write(allocator, std.testing.io, src_st, &.{
+        .{ .name = tensor_name, .dtype = "F32", .shape = &linear_shape, .data = std.mem.sliceAsBytes(&linear) },
+        .{ .name = "model.norm.weight", .dtype = "F32", .shape = &norm_shape, .data = std.mem.sliceAsBytes(&norm) },
+        .{ .name = "model.embed_tokens.weight", .dtype = "F32", .shape = &embed_shape, .data = std.mem.sliceAsBytes(&embed) },
+    });
+    try writeFileBytes(std.testing.io, src_cfg, "{\"model_type\":\"toy\",\"hidden_size\":128}");
+
+    const n_samples: usize = 192;
+    const h = try allocator.alloc(f32, cols * cols);
+    defer allocator.free(h);
+    @memset(h, 0.0);
+    var x_rot = try allocator.alloc(f32, cols);
+    defer allocator.free(x_rot);
+    for (0..n_samples) |t| {
+        const common: f32 = @as(f32, @floatFromInt(@as(i32, @intCast((t * 11) % 17)) - 8)) / 8.0;
+        for (0..cols) |c| {
+            const noise: f32 = @as(f32, @floatFromInt(@as(i32, @intCast((t * 37 + c * 13) % 29)) - 14)) / 14.0;
+            x_rot[c] = common * 0.75 + noise * 0.62;
+        }
+        try q.rot1d(x_rot, 0);
+        for (0..cols) |i| {
+            const xi = x_rot[i];
+            for (0..cols) |j| h[i * cols + j] += xi * x_rot[j];
+        }
+    }
+    const hess_name = try std.fmt.allocPrint(allocator, "{s}/{s}{s}", .{
+        hess_dir, tensor_name, HI4_HESSIAN_FILE_SUFFIX,
+    });
+    defer allocator.free(hess_name);
+    try writeFileBytes(std.testing.io, hess_name, std.mem.sliceAsBytes(h));
+
+    const rtn_opts = QuantOptions{ .format = .hi4, .allow_nonproduction = true, .qad = true };
+    try quantizeModelHi4(allocator, std.testing.io, src_st, src_cfg, out_rtn_st, out_rtn_cfg, &rtn_opts);
+    const calib_opts = QuantOptions{ .format = .hi4, .hessian_dir = hess_dir, .qad = true };
+    try quantizeModelHi4(allocator, std.testing.io, src_st, src_cfg, out_calib_st, out_calib_cfg, &calib_opts);
+
+    const calib_cfg_bytes = try std.Io.Dir.cwd().readFileAlloc(
+        std.testing.io,
+        out_calib_cfg,
+        allocator,
+        .limited(1 << 20),
+    );
+    defer allocator.free(calib_cfg_bytes);
+    var calib_cfg_json = try std.json.parseFromSlice(std.json.Value, allocator, calib_cfg_bytes, .{});
+    defer calib_cfg_json.deinit();
+    const calib_qc = calib_cfg_json.value.object.get("quantization_config").?.object;
+    try std.testing.expectEqualStrings("hi4", calib_qc.get("quant_method").?.string);
+    try std.testing.expect(calib_qc.get("qad").?.bool);
+    try std.testing.expect(calib_qc.get("activation_qad").?.bool);
+    try std.testing.expect(calib_qc.get("gptq").?.bool);
+    try std.testing.expect(calib_qc.get("act_order_gptq").?.bool);
+
+    const rtn_cfg_bytes = try std.Io.Dir.cwd().readFileAlloc(
+        std.testing.io,
+        out_rtn_cfg,
+        allocator,
+        .limited(1 << 20),
+    );
+    defer allocator.free(rtn_cfg_bytes);
+    var rtn_cfg_json = try std.json.parseFromSlice(std.json.Value, allocator, rtn_cfg_bytes, .{});
+    defer rtn_cfg_json.deinit();
+    const rtn_qc = rtn_cfg_json.value.object.get("quantization_config").?.object;
+    try std.testing.expect(!rtn_qc.get("gptq").?.bool);
+    try std.testing.expect(!rtn_qc.get("act_order_gptq").?.bool);
+    try std.testing.expect(rtn_qc.get("qad").?.bool);
+    try std.testing.expect(rtn_qc.get("activation_qad").?.bool);
+
+    var calib_fields = try readSafetensorsFields(allocator, std.testing.io, out_calib_st);
+    defer calib_fields.deinit();
+    var rtn_fields = try readSafetensorsFields(allocator, std.testing.io, out_rtn_st);
+    defer rtn_fields.deinit();
+    const weight_field_name = try std.fmt.allocPrint(allocator, "{s}.hi4_weight", .{
+        tensor_name[0 .. tensor_name.len - ".weight".len],
+    });
+    defer allocator.free(weight_field_name);
+    const calib_w = calib_fields.field(weight_field_name) orelse return error.MissingCalibWeightField;
+    const rtn_w = rtn_fields.field(weight_field_name) orelse return error.MissingRtnWeightField;
+    try std.testing.expect(!std.mem.eql(u8, calib_w.data, rtn_w.data));
+
+    try verifyHi4Checkpoint(allocator, std.testing.io, out_calib_st, out_calib_cfg, src_st);
+
+    const bad_gptq_cfg = try std.fmt.allocPrint(
+        allocator,
+        "{{\"quantization_config\":{{\"quant_method\":\"hi4\",\"version\":\"hi4-v0\",\"group_size\":32,\"activation_group_size\":32,\"activation_quant\":\"per_token_asym_int4\",\"activation_qad\":true,\"rotation\":\"had\",\"gptq\":false,\"qad\":true,\"act_order_gptq\":true,\"escapes\":{{\"row_frac\":0.0,\"col_frac\":0.0}},\"bpw\":4.0}}}}",
+        .{},
+    );
+    defer allocator.free(bad_gptq_cfg);
+    const bad_gptq_path = try std.fmt.allocPrint(allocator, "{s}/bad_gptq.json", .{dir_path});
+    defer allocator.free(bad_gptq_path);
+    try writeFileBytes(std.testing.io, bad_gptq_path, bad_gptq_cfg);
+    try std.testing.expectError(
+        error.Hi4ProductionRequiresGptq,
+        verifyHi4Checkpoint(allocator, std.testing.io, out_calib_st, bad_gptq_path, null),
+    );
+
+    const bad_act_cfg = try std.fmt.allocPrint(
+        allocator,
+        "{{\"quantization_config\":{{\"quant_method\":\"hi4\",\"version\":\"hi4-v0\",\"group_size\":32,\"activation_group_size\":32,\"activation_quant\":\"per_token_asym_int4\",\"activation_qad\":true,\"rotation\":\"had\",\"gptq\":true,\"qad\":true,\"act_order_gptq\":false,\"escapes\":{{\"row_frac\":0.0,\"col_frac\":0.0}},\"bpw\":4.0}}}}",
+        .{},
+    );
+    defer allocator.free(bad_act_cfg);
+    const bad_act_path = try std.fmt.allocPrint(allocator, "{s}/bad_act.json", .{dir_path});
+    defer allocator.free(bad_act_path);
+    try writeFileBytes(std.testing.io, bad_act_path, bad_act_cfg);
+    try std.testing.expectError(
+        error.Hi4ProductionRequiresActOrderGptq,
+        verifyHi4Checkpoint(allocator, std.testing.io, out_calib_st, bad_act_path, null),
+    );
+
+    const uncalibrated = QuantOptions{ .format = .hi4 };
+    try std.testing.expectError(
+        error.ProductionHi4RequiresCalibratedHessians,
+        enforceHi4ProductionPolicy(&uncalibrated),
+    );
+    const allowed = QuantOptions{ .format = .hi4, .allow_nonproduction = true };
+    try enforceHi4ProductionPolicy(&allowed);
+}
+
+test "quantize-model hi4 hessian-dir rejects missing extra and mismatched Hessians" {
+    const allocator = std.testing.allocator;
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    var path_buf: [std.fs.max_path_bytes]u8 = undefined;
+    const dir_len = try tmp.dir.realPath(std.testing.io, &path_buf);
+    const dir_path = path_buf[0..dir_len];
+    const src_st = try std.fmt.allocPrint(allocator, "{s}/src.safetensors", .{dir_path});
+    defer allocator.free(src_st);
+    const src_cfg = try std.fmt.allocPrint(allocator, "{s}/config.json", .{dir_path});
+    defer allocator.free(src_cfg);
+    const out_st = try std.fmt.allocPrint(allocator, "{s}/out.safetensors", .{dir_path});
+    defer allocator.free(out_st);
+    const out_cfg = try std.fmt.allocPrint(allocator, "{s}/out.json", .{dir_path});
+    defer allocator.free(out_cfg);
+    const missing_dir = try std.fmt.allocPrint(allocator, "{s}/hess_missing", .{dir_path});
+    defer allocator.free(missing_dir);
+    const extra_dir = try std.fmt.allocPrint(allocator, "{s}/hess_extra", .{dir_path});
+    defer allocator.free(extra_dir);
+    const bad_shape_dir = try std.fmt.allocPrint(allocator, "{s}/hess_shape", .{dir_path});
+    defer allocator.free(bad_shape_dir);
+    try std.Io.Dir.cwd().createDirPath(std.testing.io, missing_dir);
+    try std.Io.Dir.cwd().createDirPath(std.testing.io, extra_dir);
+    try std.Io.Dir.cwd().createDirPath(std.testing.io, bad_shape_dir);
+
+    const rows: usize = 16;
+    const cols0: usize = 128;
+    const cols1: usize = 256;
+    const name0 = "model.language_model.layers.0.self_attn.q_proj.weight";
+    const name1 = "model.language_model.layers.0.self_attn.k_proj.weight";
+    var w0: [rows * cols0]f32 = undefined;
+    for (&w0, 0..) |*x, i| x.* = @as(f32, @floatFromInt(@as(i32, @intCast((i * 7) % 23)) - 11)) / 5.0;
+    var w1: [rows * cols1]f32 = undefined;
+    for (&w1, 0..) |*x, i| x.* = @as(f32, @floatFromInt(@as(i32, @intCast((i * 11) % 29)) - 14)) / 6.0;
+    const shape0 = [_]usize{ rows, cols0 };
+    const shape1 = [_]usize{ rows, cols1 };
+    try sw.write(allocator, std.testing.io, src_st, &.{
+        .{ .name = name0, .dtype = "F32", .shape = &shape0, .data = std.mem.sliceAsBytes(&w0) },
+        .{ .name = name1, .dtype = "F32", .shape = &shape1, .data = std.mem.sliceAsBytes(&w1) },
+    });
+    try writeFileBytes(std.testing.io, src_cfg, "{\"model_type\":\"toy\",\"hidden_size\":128}");
+
+    const h0 = try allocator.alloc(f32, cols0 * cols0);
+    defer allocator.free(h0);
+    for (h0, 0..) |*v, i| v.* = if (i / cols0 == i % cols0) 1.0 else 0.01;
+    const h1 = try allocator.alloc(f32, cols1 * cols1);
+    defer allocator.free(h1);
+    for (h1, 0..) |*v, i| v.* = if (i / cols1 == i % cols1) 1.0 else 0.01;
+
+    const p0 = try std.fmt.allocPrint(allocator, "{s}/{s}{s}", .{ missing_dir, name0, HI4_HESSIAN_FILE_SUFFIX });
+    defer allocator.free(p0);
+    try writeFileBytes(std.testing.io, p0, std.mem.sliceAsBytes(h0));
+    const opts_missing = QuantOptions{ .format = .hi4, .hessian_dir = missing_dir };
+    try std.testing.expectError(
+        error.MissingHi4HessianForTensor,
+        quantizeModelHi4(allocator, std.testing.io, src_st, src_cfg, out_st, out_cfg, &opts_missing),
+    );
+
+    const e0 = try std.fmt.allocPrint(allocator, "{s}/{s}{s}", .{ extra_dir, name0, HI4_HESSIAN_FILE_SUFFIX });
+    defer allocator.free(e0);
+    const e1 = try std.fmt.allocPrint(allocator, "{s}/{s}{s}", .{ extra_dir, name1, HI4_HESSIAN_FILE_SUFFIX });
+    defer allocator.free(e1);
+    const eextra = try std.fmt.allocPrint(allocator, "{s}/model.language_model.layers.9.extra.weight{s}", .{
+        extra_dir, HI4_HESSIAN_FILE_SUFFIX,
+    });
+    defer allocator.free(eextra);
+    try writeFileBytes(std.testing.io, e0, std.mem.sliceAsBytes(h0));
+    try writeFileBytes(std.testing.io, e1, std.mem.sliceAsBytes(h1));
+    try writeFileBytes(std.testing.io, eextra, "extra");
+    const opts_extra = QuantOptions{ .format = .hi4, .hessian_dir = extra_dir };
+    try std.testing.expectError(
+        error.ExtraHi4HessianFile,
+        quantizeModelHi4(allocator, std.testing.io, src_st, src_cfg, out_st, out_cfg, &opts_extra),
+    );
+
+    const b0 = try std.fmt.allocPrint(allocator, "{s}/{s}{s}", .{ bad_shape_dir, name0, HI4_HESSIAN_FILE_SUFFIX });
+    defer allocator.free(b0);
+    const b1 = try std.fmt.allocPrint(allocator, "{s}/{s}{s}", .{ bad_shape_dir, name1, HI4_HESSIAN_FILE_SUFFIX });
+    defer allocator.free(b1);
+    try writeFileBytes(std.testing.io, b0, std.mem.sliceAsBytes(h0));
+    try writeFileBytes(std.testing.io, b1, std.mem.sliceAsBytes(h0));
+    const opts_bad_shape = QuantOptions{ .format = .hi4, .hessian_dir = bad_shape_dir };
+    try std.testing.expectError(
+        error.InvalidHi4HessianShape,
+        quantizeModelHi4(allocator, std.testing.io, src_st, src_cfg, out_st, out_cfg, &opts_bad_shape),
+    );
+}
+
+test "parseQuantCli accepts hessian-dir and rejects conflicting Hessian options" {
+    const allocator = std.testing.allocator;
+    var cli = try parseQuantCli(allocator, &.{
+        "src.safetensors", "config.json", "out.safetensors", "out.json",
+        "--format",        "hi4",         "--hessian-dir",   "/calib/hessians",
+    });
+    defer cli.deinit(allocator);
+    const opts = try resolveQuantOptions(&cli, 4);
+    try std.testing.expectEqualStrings("/calib/hessians", opts.hessian_dir.?);
+    try std.testing.expect(opts.hessian == null);
+
+    var cli_eq = try parseQuantCli(allocator, &.{
+        "src.safetensors", "config.json",                   "out.safetensors", "out.json",
+        "--format=hi4",    "--hessian-dir=/calib/hessians",
+    });
+    defer cli_eq.deinit(allocator);
+    const opts_eq = try resolveQuantOptions(&cli_eq, 4);
+    try std.testing.expectEqualStrings("/calib/hessians", opts_eq.hessian_dir.?);
+
+    var cli_conflict = try parseQuantCli(allocator, &.{
+        "src.safetensors", "config.json", "out.safetensors", "out.json",
+        "--format",        "hi4",         "--hessian-dir",   "/calib/hessians",
+        "--hessian",       "/x.f32",
+    });
+    defer cli_conflict.deinit(allocator);
+    try std.testing.expectError(
+        error.HessianDirConflictsWithHessianFileOption,
+        resolveQuantOptions(&cli_conflict, 4),
+    );
+
+    var cli_accum = try parseQuantCli(allocator, &.{
+        "src.safetensors",      "config.json", "out.safetensors", "out.json",
+        "--format",             "hi4",         "--hessian-dir",   "/calib/hessians",
+        "--hessian-accumulate",
+    });
+    defer cli_accum.deinit(allocator);
+    try std.testing.expectError(
+        error.HessianDirIncompatibleWithHessianAccumulate,
+        resolveQuantOptions(&cli_accum, 4),
+    );
 }
 
 test "cli extra codec 9 encodes decodable tile words and verifies with finite SQNR" {

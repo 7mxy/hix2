@@ -810,13 +810,11 @@ pub fn searchScaleRow(
             var cost: f64 = 0.0;
             if (hgg) |h| {
                 for (0..n) |g| {
-                    var inner: f64 = 0.0;
-                    for (0..n) |j| inner += h[g * n + j] * err_buf[j];
-                    he_buf[g] = inner;
+                    he_buf[g] = hi4DotSlice(h[g * n ..][0..n], err_buf[0..n]);
                 }
-                for (0..n) |g| cost += err_buf[g] * he_buf[g];
+                cost = hi4DotSlice(err_buf[0..n], he_buf[0..n]);
             } else {
-                for (0..n) |i| cost += err_buf[i] * err_buf[i];
+                cost = hi4DotSlice(err_buf[0..n], err_buf[0..n]);
             }
             if (cost < best_cost) {
                 best_cost = cost;
@@ -887,9 +885,510 @@ fn choleskyUpperInPlace(a: []f64, k: usize) bool {
     return true;
 }
 
+const HI4_PARALLEL_MAX_THREADS: usize = 32;
+const HI4_CHOL_BLOCK: usize = 32;
+const HI4_INV_ROW_BLOCK: usize = 8;
+
+fn hi4ParallelThreads() usize {
+    const cpus = std.Thread.getCpuCount() catch return 1;
+    if (cpus <= 1) return 1;
+    return @min(cpus, HI4_PARALLEL_MAX_THREADS);
+}
+
+const Hi4Pool = struct {
+    allocator: std.mem.Allocator,
+    io: std.Io,
+    workers: []std.Thread = &.{},
+    mutex: std.Io.Mutex = .init,
+    cv_work: std.Io.Condition = .init,
+    cv_done: std.Io.Condition = .init,
+    generation: std.atomic.Value(u64) = .init(0),
+    stop: std.atomic.Value(bool) = .init(false),
+    task_fn: ?*const fn (*anyopaque) void = null,
+    task_ctx: *anyopaque = undefined,
+    remaining: std.atomic.Value(usize) = .init(0),
+
+    fn workerMain(self: *Hi4Pool) void {
+        const io = self.io;
+        var seen: u64 = 0;
+        while (true) {
+            self.mutex.lockUncancelable(io);
+            while (self.generation.load(.acquire) == seen and !self.stop.load(.acquire)) {
+                self.cv_work.waitUncancelable(io, &self.mutex);
+            }
+            self.mutex.unlock(io);
+            if (self.stop.load(.acquire)) return;
+            const gen = self.generation.load(.acquire);
+            if (gen == seen) continue;
+            seen = gen;
+            const fn_ptr = self.task_fn.?;
+            const ctx = self.task_ctx;
+            fn_ptr(ctx);
+            if (self.remaining.fetchSub(1, .acq_rel) == 1) {
+                self.mutex.lockUncancelable(io);
+                self.cv_done.signal(io);
+                self.mutex.unlock(io);
+            }
+        }
+    }
+
+    fn dispatch(self: *Hi4Pool, fn_ptr: *const fn (*anyopaque) void, ctx: *anyopaque) void {
+        const io = self.io;
+        self.mutex.lockUncancelable(io);
+        self.task_fn = fn_ptr;
+        self.task_ctx = ctx;
+        self.remaining.store(self.workers.len, .release);
+        _ = self.generation.fetchAdd(1, .release);
+        self.cv_work.broadcast(io);
+        self.mutex.unlock(io);
+
+        fn_ptr(ctx);
+
+        self.mutex.lockUncancelable(io);
+        while (self.remaining.load(.acquire) > 0) {
+            self.cv_done.waitUncancelable(io, &self.mutex);
+        }
+        self.mutex.unlock(io);
+    }
+};
+
+var hi4_global_pool: ?*Hi4Pool = null;
+
+fn getHi4Pool() ?*Hi4Pool {
+    if (hi4_global_pool) |p| return p;
+    const allocator = std.heap.page_allocator;
+    const pool = allocator.create(Hi4Pool) catch return null;
+    const n_workers = hi4ParallelThreads() - 1;
+    const workers = allocator.alloc(std.Thread, n_workers) catch {
+        allocator.destroy(pool);
+        return null;
+    };
+    pool.* = .{
+        .allocator = allocator,
+        .io = std.Io.Threaded.global_single_threaded.io(),
+        .workers = workers,
+    };
+    var spawned: usize = 0;
+    for (0..n_workers) |i| {
+        workers[i] = std.Thread.spawn(.{}, Hi4Pool.workerMain, .{pool}) catch break;
+        spawned += 1;
+    }
+    pool.workers = workers[0..spawned];
+    hi4_global_pool = pool;
+    return pool;
+}
+
+fn runParallel(comptime worker: anytype, ctx: anytype, threads: usize) void {
+    if (threads <= 1) {
+        worker(ctx);
+        return;
+    }
+    const pool = getHi4Pool() orelse {
+        worker(ctx);
+        return;
+    };
+    if (pool.workers.len == 0) {
+        worker(ctx);
+        return;
+    }
+    const Ctx = @TypeOf(ctx.*);
+    const Wrap = struct {
+        fn call(p: *anyopaque) void {
+            const c: *Ctx = @ptrCast(@alignCast(p));
+            worker(c);
+        }
+    };
+    pool.dispatch(Wrap.call, @ptrCast(ctx));
+}
+
+const Hi4V4 = @Vector(4, f64);
+
+inline fn hi4LoadV4(p: [*]const f64) Hi4V4 {
+    return @as(*align(1) const Hi4V4, @ptrCast(p)).*;
+}
+
+inline fn hi4StoreV4(p: [*]f64, v: Hi4V4) void {
+    @as(*align(1) Hi4V4, @ptrCast(p)).* = v;
+}
+
+inline fn hi4DotRange(a: []const f64, b: []const f64, start: usize, end: usize) f64 {
+    var acc: Hi4V4 = @splat(0.0);
+    var i = start;
+    while (i + 4 <= end) : (i += 4) {
+        acc = @mulAdd(Hi4V4, hi4LoadV4(a.ptr + i), hi4LoadV4(b.ptr + i), acc);
+    }
+    var sum: f64 = @reduce(.Add, acc);
+    while (i < end) : (i += 1) sum += a[i] * b[i];
+    return sum;
+}
+
+inline fn hi4DotSlice(a: []const f64, b: []const f64) f64 {
+    return hi4DotRange(a, b, 0, a.len);
+}
+
+inline fn hi4AxpySlice(dst: []f64, src: []const f64, coef: f64) void {
+    const vc: Hi4V4 = @splat(coef);
+    var i: usize = 0;
+    while (i + 4 <= dst.len) : (i += 4) {
+        const vd = hi4LoadV4(dst.ptr + i);
+        const vs = hi4LoadV4(src.ptr + i);
+        hi4StoreV4(dst.ptr + i, @mulAdd(Hi4V4, vc, vs, vd));
+    }
+    while (i < dst.len) : (i += 1) dst[i] += coef * src[i];
+}
+
+inline fn hi4SubSlice(dst: []f64, src: []const f64) void {
+    var i: usize = 0;
+    while (i + 4 <= dst.len) : (i += 4) {
+        const vd = hi4LoadV4(dst.ptr + i);
+        const vs = hi4LoadV4(src.ptr + i);
+        hi4StoreV4(dst.ptr + i, vd - vs);
+    }
+    while (i < dst.len) : (i += 1) dst[i] -= src[i];
+}
+
+const Hi4SearchRowsCtx = struct {
+    r: usize,
+    k: usize,
+    group: usize,
+    ng: usize,
+    g0: usize,
+    g1: usize,
+    og: usize,
+    work: []const f64,
+    hgg: ?[]const f64,
+    clips: []const f64,
+    qad: bool,
+    col_perm: []const usize,
+    perm_esc: []const bool,
+    q: []i8,
+    gs: []f32,
+    e_mat: []f64,
+    need_e: bool,
+    next_row: std.atomic.Value(usize),
+    failed: std.atomic.Value(bool),
+
+    fn run(ctx: *Hi4SearchRowsCtx) void {
+        while (true) {
+            const ri = ctx.next_row.fetchAdd(1, .monotonic);
+            if (ri >= ctx.r) return;
+            var blk_row: [HI4_MAX_GROUP]f64 = undefined;
+            var qrow: [HI4_MAX_GROUP]i8 = undefined;
+            for (0..ctx.group) |j| {
+                const p = ctx.g0 + j;
+                var v = ctx.work[ri * ctx.k + p];
+                if (ctx.perm_esc.len > 0 and ctx.perm_esc[p]) v = 0.0;
+                blk_row[j] = v;
+            }
+            const s_candidate = searchScaleRow(
+                blk_row[0..ctx.group],
+                ctx.hgg,
+                -8,
+                7,
+                ctx.clips,
+                ctx.qad,
+                qrow[0..ctx.group],
+            ) catch {
+                _ = ctx.failed.store(true, .monotonic);
+                return;
+            };
+            for (0..ctx.group) |j| {
+                const p = ctx.g0 + j;
+                if (ctx.perm_esc.len > 0 and ctx.perm_esc[p]) qrow[j] = 0;
+                ctx.q[ri * ctx.k + ctx.col_perm[p]] = qrow[j];
+            }
+            ctx.gs[ri * ctx.ng + ctx.og] = s_candidate;
+            if (ctx.need_e) {
+                const s64: f64 = @floatCast(s_candidate);
+                for (0..ctx.group) |j| {
+                    ctx.e_mat[ri * ctx.group + j] =
+                        blk_row[j] - @as(f64, @floatFromInt(qrow[j])) * s64;
+                }
+            }
+        }
+    }
+};
+
+const Hi4PropagateRowsCtx = struct {
+    r: usize,
+    k: usize,
+    g1: usize,
+    width: usize,
+    group: usize,
+    e_mat: []const f64,
+    p_cols: []const f64,
+    work: []f64,
+    next_row: std.atomic.Value(usize),
+
+    fn run(ctx: *Hi4PropagateRowsCtx) void {
+        while (true) {
+            const ri = ctx.next_row.fetchAdd(1, .monotonic);
+            if (ri >= ctx.r) return;
+            const eptr = ctx.e_mat[ri * ctx.group ..][0..ctx.group];
+            const wrow = ctx.work[ri * ctx.k ..][0..ctx.k];
+            for (0..ctx.width) |ci| {
+                const pptr = ctx.p_cols[ci * ctx.group ..][0..ctx.group];
+                wrow[ctx.g1 + ci] -= hi4DotSlice(eptr, pptr);
+            }
+        }
+    }
+};
+
+const Hi4PColsCtx = struct {
+    width: usize,
+    g0: usize,
+    g1: usize,
+    k: usize,
+    group: usize,
+    u_hinv: []const f64,
+    p_cols: []f64,
+    next_ci: std.atomic.Value(usize),
+    failed: std.atomic.Value(bool),
+
+    fn run(ctx: *Hi4PColsCtx) void {
+        var x: [HI4_MAX_GROUP]f64 = undefined;
+        while (true) {
+            const ci = ctx.next_ci.fetchAdd(1, .monotonic);
+            if (ci >= ctx.width) return;
+            const col = ctx.g1 + ci;
+            var ii: usize = ctx.group;
+            while (ii > 0) {
+                ii -= 1;
+                var sum = ctx.u_hinv[(ctx.g0 + ii) * ctx.k + col];
+                var jj = ii + 1;
+                while (jj < ctx.group) : (jj += 1) {
+                    sum -= ctx.u_hinv[(ctx.g0 + ii) * ctx.k + (ctx.g0 + jj)] * x[jj];
+                }
+                const diag = ctx.u_hinv[(ctx.g0 + ii) * ctx.k + (ctx.g0 + ii)];
+                if (diag == 0.0) {
+                    _ = ctx.failed.store(true, .monotonic);
+                    return;
+                }
+                x[ii] = sum / diag;
+            }
+            for (0..ctx.group) |i| ctx.p_cols[ci * ctx.group + i] = x[i];
+        }
+    }
+};
+
+fn inverseLowerTransposeUpper(lower: []const f64, c_upper: []f64, k: usize) void {
+    // C = L^{-T} (upper), row-major.  C[i,j] for i <= j is computed row-wise
+    // with contiguous dot products against rows of L.
+    for (0..k) |j| {
+        const diag = lower[j * k + j];
+        const crow = c_upper[j * k ..][0..k];
+        crow[j] = 1.0 / diag;
+        for (j + 1..k) |i| {
+            const lrow = lower[i * k ..][0..k];
+            var s: f64 = 0.0;
+            for (j..i) |p| s += lrow[p] * crow[p];
+            crow[i] = -s / lrow[i];
+        }
+    }
+}
+
+fn inverseRowBlock(
+    lower: []const f64,
+    c_upper: []f64,
+    k: usize,
+    jb: usize,
+    jc: usize,
+) void {
+    const j_end = jb + jc;
+    for (jb..j_end) |j| {
+        c_upper[j * k + j] = 1.0 / lower[j * k + j];
+    }
+    if (jb + 1 >= k) return;
+    for (jb + 1..k) |i| {
+        const lrow = lower[i * k ..][0..k];
+        const diag = lrow[i];
+        const inv_diag = 1.0 / diag;
+        const jmax: usize = @min(i, j_end);
+        for (jb..jmax) |j| {
+            const crow = c_upper[j * k ..][0..k];
+            const s = hi4DotRange(lrow, crow, j, i);
+            crow[i] = -s * inv_diag;
+        }
+    }
+}
+
+const InverseCtx = struct {
+    lower: []const f64,
+    c_upper: []f64,
+    k: usize,
+    n_blocks: usize,
+    threads: usize,
+    next_block: std.atomic.Value(usize),
+
+    fn run(ctx: *InverseCtx) void {
+        while (true) {
+            const blk = ctx.next_block.fetchAdd(1, .monotonic);
+            if (blk >= ctx.n_blocks) return;
+            const jb = blk * HI4_INV_ROW_BLOCK;
+            const jc: usize = @min(HI4_INV_ROW_BLOCK, ctx.k - jb);
+            inverseRowBlock(ctx.lower, ctx.c_upper, ctx.k, jb, jc);
+        }
+    }
+};
+
+fn inverseLowerTransposeUpperParallel(
+    lower: []const f64,
+    c_upper: []f64,
+    k: usize,
+    threads: usize,
+) void {
+    const n_blocks = (k + HI4_INV_ROW_BLOCK - 1) / HI4_INV_ROW_BLOCK;
+    var ctx = InverseCtx{
+        .lower = lower,
+        .c_upper = c_upper,
+        .k = k,
+        .n_blocks = n_blocks,
+        .threads = threads,
+        .next_block = std.atomic.Value(usize).init(0),
+    };
+    runParallel(InverseCtx.run, &ctx, @min(threads, n_blocks));
+}
+
+fn reverseTransposeToUpper(src: []const f64, dst: []f64, k: usize) void {
+    // dst = J C^T J where C is the upper triangular source; J reverses
+    // both axes.  Tiled to keep both sides cache-resident.
+    const T = 32;
+    var tile: [T * T]f64 = undefined;
+    var ib: usize = 0;
+    while (ib < k) : (ib += T) {
+        const ih: usize = @min(T, k - ib);
+        var jb: usize = 0;
+        while (jb < k) : (jb += T) {
+            const jw: usize = @min(T, k - jb);
+            for (0..jw) |jj| {
+                const cr = k - 1 - (jb + jj);
+                const srow = src[cr * k ..][0..k];
+                for (0..ih) |ii| {
+                    const cc = k - 1 - (ib + ii);
+                    tile[jj * ih + ii] = srow[cc];
+                }
+            }
+            for (0..ih) |ii| {
+                const drow = dst[(ib + ii) * k ..][0..k];
+                for (0..jw) |jj| drow[jb + jj] = tile[jj * ih + ii];
+            }
+        }
+    }
+}
+
+const HI4_TRAILING_ROWS: usize = 8;
+const HI4_TRAILING_COLS: usize = 32;
+
+const TrailingCtx = struct {
+    a: []f64,
+    k: usize,
+    j0: usize,
+    m0: usize,
+    m: usize,
+    panel_t: []const f64,
+    b: usize,
+    next_tile: std.atomic.Value(usize),
+
+    fn run(ctx: *TrailingCtx) void {
+        const n_tiles = (ctx.m + HI4_TRAILING_ROWS - 1) / HI4_TRAILING_ROWS;
+        var acc: [HI4_TRAILING_ROWS * HI4_TRAILING_COLS]f64 = undefined;
+        while (true) {
+            const tile = ctx.next_tile.fetchAdd(1, .monotonic);
+            if (tile >= n_tiles) return;
+            const row0 = tile * HI4_TRAILING_ROWS;
+            const rnum: usize = @min(HI4_TRAILING_ROWS, ctx.m - row0);
+            const jmax_global = row0 + rnum;
+            var jt: usize = 0;
+            while (jt < jmax_global) : (jt += HI4_TRAILING_COLS) {
+                const jw: usize = @min(HI4_TRAILING_COLS, jmax_global - jt);
+                @memset(acc[0 .. rnum * HI4_TRAILING_COLS], 0.0);
+                for (0..ctx.b) |p| {
+                    const brow = ctx.panel_t[p * ctx.m + jt ..][0..jw];
+                    for (0..rnum) |rr| {
+                        const coef = ctx.a[(ctx.m0 + row0 + rr) * ctx.k + ctx.j0 + p];
+                        if (coef == 0.0) continue;
+                        const ar = acc[rr * HI4_TRAILING_COLS ..][0..jw];
+                        hi4AxpySlice(ar, brow, coef);
+                    }
+                }
+                for (0..rnum) |rr| {
+                    const ii = row0 + rr;
+                    if (jt > ii) continue;
+                    const lim: usize = @min(jw, ii - jt + 1);
+                    const row = ctx.a[(ctx.m0 + ii) * ctx.k + ctx.m0 + jt ..][0..lim];
+                    const ar = acc[rr * HI4_TRAILING_COLS ..][0..lim];
+                    hi4SubSlice(row, ar);
+                }
+            }
+        }
+    }
+};
+
+fn choleskyLowerBlockedInPlace(
+    a: []f64,
+    k: usize,
+    panel_t: []f64,
+    threads: usize,
+) bool {
+    var tile: [HI4_CHOL_BLOCK * HI4_CHOL_BLOCK]f64 = undefined;
+    var j0: usize = 0;
+    while (j0 < k) : (j0 += HI4_CHOL_BLOCK) {
+        const b: usize = @min(HI4_CHOL_BLOCK, k - j0);
+        for (0..b) |rr| {
+            for (0..rr + 1) |cc| {
+                tile[rr * b + cc] = a[(j0 + rr) * k + j0 + cc];
+            }
+        }
+        if (!choleskyLowerInPlace(tile[0 .. b * b], b)) return false;
+        for (0..b) |rr| {
+            for (0..rr + 1) |cc| {
+                a[(j0 + rr) * k + j0 + cc] = tile[rr * b + cc];
+            }
+        }
+        const start = j0 + b;
+        if (start >= k) break;
+        const m = k - start;
+        // Panel solve: A21 * L11^{-T} in place.
+        for (0..m) |rr| {
+            const prow = a[(start + rr) * k + j0 ..][0..b];
+            for (0..b) |c| {
+                const trow = tile[c * b ..][0..b];
+                var s = prow[c];
+                for (0..c) |q| s -= trow[q] * prow[q];
+                prow[c] = s / tile[c * b + c];
+            }
+        }
+        // Transpose panel for contiguous trailing GEMM rows.
+        for (0..m) |rr| {
+            const prow = a[(start + rr) * k + j0 ..][0..b];
+            for (0..b) |p| panel_t[p * m + rr] = prow[p];
+        }
+        // Trailing lower update: A22 -= L21 * L21^T.
+        var trail_ctx = TrailingCtx{
+            .a = a,
+            .k = k,
+            .j0 = j0,
+            .m0 = start,
+            .m = m,
+            .panel_t = panel_t[0 .. b * m],
+            .b = b,
+            .next_tile = std.atomic.Value(usize).init(0),
+        };
+        const n_tiles = (m + HI4_TRAILING_ROWS - 1) / HI4_TRAILING_ROWS;
+        const trail_threads: usize = if (threads > 1 and m >= 128) @min(threads, n_tiles) else 1;
+        runParallel(TrailingCtx.run, &trail_ctx, trail_threads);
+    }
+    return true;
+}
+
 /// Port of `encode_v6.prepare_hessian_inv_v6`: symmetrize, try the damping
 /// ladder `(1,2,5,10,50,200)*damp_frac*mean_diag`, and return the upper
 /// Cholesky factor `U` of the damped inverse (`U^T U = H_damped^-1`).
+///
+/// Computes U from one Cholesky factor in reversed coordinates:
+/// A_rev = J A J = L L^T, C = L^{-T} (upper), U = J C^T J, so
+/// U^T U = J C C^T J = A^{-1}.  This avoids the strided full-inverse solve
+/// and second Cholesky factorization of the direct formula.
 pub fn prepareHessianInvV6(
     allocator: std.mem.Allocator,
     hess: F64View,
@@ -908,41 +1407,44 @@ pub fn prepareHessianInvV6(
     var diag_sum: f64 = 0.0;
     for (0..k) |i| diag_sum += h64[i * k + i];
     var diag_mean: f64 = diag_sum / @as(f64, @floatFromInt(k));
-    if (diag_mean < 1e-6) diag_mean = 1e-6;
+    if (!(diag_mean > 0.0) or !std.math.isFinite(diag_mean)) diag_mean = 1.0e-6;
 
     const reg = try allocator.alloc(f64, kk);
     defer allocator.free(reg);
+    const c_upper = try allocator.alloc(f64, kk);
+    defer allocator.free(c_upper);
+    @memset(c_upper, 0.0);
     const inv = try allocator.alloc(f64, kk);
     errdefer allocator.free(inv);
 
-    for (HESSIAN_DAMP_MULTS) |mult| {
-        @memcpy(reg, h64);
-        const shift = damp_frac * mult * diag_mean;
-        for (0..k) |i| reg[i * k + i] += shift;
-        if (!choleskyLowerInPlace(reg, k)) continue;
+    const use_parallel = k >= 512;
+    const threads: usize = if (use_parallel) hi4ParallelThreads() else 1;
+    const panel_t: []f64 = if (use_parallel)
+        try allocator.alloc(f64, k * HI4_CHOL_BLOCK)
+    else
+        &.{};
+    defer if (panel_t.len != 0) allocator.free(panel_t);
 
-        // Invert h_reg = L L^T through forward/back substitution into columns.
-        for (0..k) |c| {
-            for (0..k) |i| {
-                var s: f64 = if (i == c) 1.0 else 0.0;
-                for (0..i) |j| s -= reg[i * k + j] * inv[j * k + c];
-                inv[i * k + c] = s / reg[i * k + i];
-            }
-            for (0..k) |ii| {
-                const i = k - 1 - ii;
-                var s = inv[i * k + c];
-                for (i + 1..k) |j| s -= reg[j * k + i] * inv[j * k + c];
-                inv[i * k + c] = s / reg[i * k + i];
-            }
-        }
+    for (HESSIAN_DAMP_MULTS) |mult| {
+        const shift = damp_frac * mult * diag_mean;
         for (0..k) |i| {
-            for (i + 1..k) |j| {
-                const avg = 0.5 * (inv[i * k + j] + inv[j * k + i]);
-                inv[i * k + j] = avg;
-                inv[j * k + i] = avg;
+            const ri = k - 1 - i;
+            for (0..i + 1) |j| {
+                const rj = k - 1 - j;
+                var v = h64[ri * k + rj];
+                if (i == j) v += shift;
+                reg[i * k + j] = v;
             }
         }
-        if (choleskyUpperInPlace(inv, k)) return inv;
+        if (use_parallel) {
+            if (!choleskyLowerBlockedInPlace(reg, k, panel_t, threads)) continue;
+            inverseLowerTransposeUpperParallel(reg, c_upper, k, threads);
+        } else {
+            if (!choleskyLowerInPlace(reg, k)) continue;
+            inverseLowerTransposeUpper(reg, c_upper, k);
+        }
+        reverseTransposeToUpper(c_upper, inv, k);
+        return inv;
     }
     return error.CholeskyFailed;
 }
@@ -1243,6 +1745,9 @@ pub fn quantizeMatrixHi4(
         &.{};
     defer if (p_cols.len != 0) allocator.free(p_cols);
 
+    const row_threads: usize = if (@as(u64, r) * @as(u64, k) >= 1 << 18) hi4ParallelThreads() else 1;
+    const search_threads: usize = if (row_threads > 1 and r >= 128) row_threads else 1;
+
     for (0..ng) |g| {
         const og = bperm[g];
         const g0 = g * group;
@@ -1252,65 +1757,63 @@ pub fn quantizeMatrixHi4(
         else
             null;
 
-        for (0..r) |ri| {
-            for (0..group) |j| {
-                const p = g0 + j;
-                var v = work[ri * k + p];
-                if (n_ec > 0 and perm_esc[p]) v = 0.0;
-                blk_row[j] = v;
-            }
-            const s_candidate = try searchScaleRow(
-                blk_row[0..group],
-                hgg,
-                -8,
-                7,
-                clips,
-                options.qad,
-                qrow[0..group],
-            );
-            for (0..group) |j| {
-                const p = g0 + j;
-                if (n_ec > 0 and perm_esc[p]) qrow[j] = 0;
-                q[ri * k + col_perm[p]] = qrow[j];
-            }
-            gs[ri * ng + og] = s_candidate;
-            if (u_hinv.len != 0 and g1 < k) {
-                const s64: f64 = @floatCast(s_candidate);
-                for (0..group) |j| {
-                    e_mat[ri * group + j] = blk_row[j] - @as(f64, @floatFromInt(qrow[j])) * s64;
-                }
-            }
-        }
+        var search_ctx = Hi4SearchRowsCtx{
+            .r = r,
+            .k = k,
+            .group = group,
+            .ng = ng,
+            .g0 = g0,
+            .g1 = g1,
+            .og = og,
+            .work = work,
+            .hgg = hgg,
+            .clips = clips,
+            .qad = options.qad,
+            .col_perm = col_perm,
+            .perm_esc = perm_esc,
+            .q = q,
+            .gs = gs,
+            .e_mat = e_mat,
+            .need_e = u_hinv.len != 0 and g1 < k,
+            .next_row = std.atomic.Value(usize).init(0),
+            .failed = std.atomic.Value(bool).init(false),
+        };
+        runParallel(Hi4SearchRowsCtx.run, &search_ctx, search_threads);
+        if (search_ctx.failed.load(.monotonic)) return error.InvalidHi4Quantization;
 
         if (u_hinv.len != 0 and g1 < k) {
             const width = k - g1;
-            var x: [HI4_MAX_GROUP]f64 = undefined;
-            for (0..width) |ci| {
-                const col = g1 + ci;
-                var ii: usize = group;
-                while (ii > 0) {
-                    ii -= 1;
-                    var sum = u_hinv[(g0 + ii) * k + col];
-                    var jj = ii + 1;
-                    while (jj < group) : (jj += 1) {
-                        sum -= u_hinv[(g0 + ii) * k + (g0 + jj)] * x[jj];
-                    }
-                    const diag = u_hinv[(g0 + ii) * k + (g0 + ii)];
-                    if (diag == 0.0) return error.CholeskyFailed;
-                    x[ii] = sum / diag;
-                }
-                for (0..group) |i| p_cols[ci * group + i] = x[i];
-            }
-            for (0..r) |ri| {
-                const eptr = e_mat[ri * group ..][0..group];
-                const wrow = work[ri * k ..][0..k];
-                for (0..width) |ci| {
-                    const pptr = p_cols[ci * group ..][0..group];
-                    var delta: f64 = 0.0;
-                    for (0..group) |i| delta += eptr[i] * pptr[i];
-                    wrow[g1 + ci] -= delta;
-                }
-            }
+            const pcols_threads: usize = if (row_threads > 1 and width >= 64) row_threads else 1;
+            var pcols_ctx = Hi4PColsCtx{
+                .width = width,
+                .g0 = g0,
+                .g1 = g1,
+                .k = k,
+                .group = group,
+                .u_hinv = u_hinv,
+                .p_cols = p_cols,
+                .next_ci = std.atomic.Value(usize).init(0),
+                .failed = std.atomic.Value(bool).init(false),
+            };
+            runParallel(Hi4PColsCtx.run, &pcols_ctx, pcols_threads);
+            if (pcols_ctx.failed.load(.monotonic)) return error.CholeskyFailed;
+            const prop_threads: usize = if (row_threads > 1 and
+                @as(u64, r) * @as(u64, width) * @as(u64, group) >= 4_000_000)
+                row_threads
+            else
+                1;
+            var prop_ctx = Hi4PropagateRowsCtx{
+                .r = r,
+                .k = k,
+                .g1 = g1,
+                .width = width,
+                .group = group,
+                .e_mat = e_mat,
+                .p_cols = p_cols,
+                .work = work,
+                .next_row = std.atomic.Value(usize).init(0),
+            };
+            runParallel(Hi4PropagateRowsCtx.run, &prop_ctx, prop_threads);
         }
     }
 
@@ -3762,6 +4265,48 @@ test "prepareHessianInvV6 yields upper factor of the damped inverse" {
             const expected: f64 = if (i == j) 1.0 else 0.0;
             try std.testing.expectApproxEqAbs(expected, product[i * k + j], 1e-10);
         }
+    }
+}
+
+test "blocked parallel Hessian inverse solves tridiagonal system" {
+    const allocator = std.testing.allocator;
+    const k = 512;
+    const h = try allocator.alloc(f64, k * k);
+    defer allocator.free(h);
+    @memset(h, 0.0);
+    for (0..k) |i| {
+        h[i * k + i] = 4.0;
+        if (i > 0) {
+            h[i * k + i - 1] = -1.0;
+            h[(i - 1) * k + i] = -1.0;
+        }
+    }
+    const u = try prepareHessianInvV6(allocator, try F64View.init(h, k, k), 0.0);
+    defer allocator.free(u);
+    const x = try allocator.alloc(f64, k);
+    defer allocator.free(x);
+    const y = try allocator.alloc(f64, k);
+    defer allocator.free(y);
+    const z = try allocator.alloc(f64, k);
+    defer allocator.free(z);
+    for (0..k) |i| {
+        x[i] = @as(f64, @floatFromInt((i * 37 + 11) % 101)) - 50.0;
+    }
+    for (0..k) |i| {
+        var acc: f64 = 0.0;
+        for (i..k) |j| acc += u[i * k + j] * x[j];
+        y[i] = acc;
+    }
+    for (0..k) |i| {
+        var acc: f64 = 0.0;
+        for (0..i + 1) |j| acc += u[j * k + i] * y[j];
+        z[i] = acc;
+    }
+    for (0..k) |i| {
+        var wz = 4.0 * z[i];
+        if (i > 0) wz -= z[i - 1];
+        if (i + 1 < k) wz -= z[i + 1];
+        try std.testing.expectApproxEqAbs(x[i], wz, 1e-7);
     }
 }
 

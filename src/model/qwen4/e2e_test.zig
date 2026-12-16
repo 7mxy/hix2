@@ -1,5 +1,6 @@
 const std = @import("std");
 const linux = std.os.linux;
+const abi = @import("abi");
 const util = @import("util");
 const hal = @import("../../hal/hal.zig");
 const pack_qwen4 = @import("pack.zig");

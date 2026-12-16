@@ -2385,7 +2385,7 @@ fn buildSyntheticQwen4GgufTestShards(
     const inter: usize = 64;
     const sh_inter: usize = 64;
     const h_k: usize = 2;
-    const d_k: usize = 16;
+    const d_k: usize = 32;
     const h_v: usize = 4;
     const d_v: usize = 32;
     const c_gdn: usize = 2 * h_k * d_k + h_v * d_v; // 64 + 128 = 192

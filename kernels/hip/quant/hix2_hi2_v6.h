@@ -483,6 +483,42 @@ __device__ __forceinline__ void hix2_v6_visit_cid9_slice(
     }
 }
 
+template <int LDS_ROWS, int LDS_STRIDE, bool XOR_HALF_BANK = false>
+__device__ __forceinline__ void hix2_v6_decode_store_cid9_4kt(
+    uint4 cw4,
+    uint4 fw4,
+    uint32_t lane,
+    int kw_base,
+    int lds_row,
+    uint32_t (&lds_w)[LDS_ROWS][LDS_STRIDE]) {
+    const uint32_t prev_lane = (lane & 16u) | ((lane - 1u) & 15u);
+    const bool flip2 = XOR_HALF_BANK && ((lane & 16u) != 0u);
+    auto step_one = [&](int kw_off, uint32_t cw, uint32_t fw) __attribute__((always_inline)) {
+        const uint32_t prev = __shfl(cw, prev_lane);
+        const uint32_t s0 = hix2_v_perm_u32(prev, cw, 0x06050403u);
+        const uint32_t s1 = hix2_v_perm_u32(prev, cw, 0x05040302u);
+        const uint32_t q0 = hix2_v6_decode_cid9_step<0>(s0, fw);
+        const uint32_t q1 = hix2_v6_decode_cid9_step<1>(s1, fw);
+        const uint32_t q2 = hix2_v6_decode_cid9_step<2>(cw >> 8, fw);
+        const uint32_t q3 = hix2_v6_decode_cid9_step<3>(cw, fw);
+        if constexpr (XOR_HALF_BANK) {
+            lds_w[kw_off + (flip2 ? 2 : 0)][lds_row] = flip2 ? q2 : q0;
+            lds_w[kw_off + (flip2 ? 3 : 1)][lds_row] = flip2 ? q3 : q1;
+            lds_w[kw_off + (flip2 ? 0 : 2)][lds_row] = flip2 ? q0 : q2;
+            lds_w[kw_off + (flip2 ? 1 : 3)][lds_row] = flip2 ? q1 : q3;
+        } else {
+            lds_w[kw_off + 0][lds_row] = q0;
+            lds_w[kw_off + 1][lds_row] = q1;
+            lds_w[kw_off + 2][lds_row] = q2;
+            lds_w[kw_off + 3][lds_row] = q3;
+        }
+    };
+    step_one(kw_base + 0, cw4.x, fw4.x);
+    step_one(kw_base + 4, cw4.y, fw4.y);
+    step_one(kw_base + 8, cw4.z, fw4.z);
+    step_one(kw_base + 12, cw4.w, fw4.w);
+}
+
 template <int ROWS, bool USE_SLC, typename Fn>
 __device__ __forceinline__ void hix2_v6_visit_cid18_slice(
     G_CPTR(uint32_t) tile_ptr,

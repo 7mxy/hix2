@@ -607,69 +607,15 @@ void hix2_qwen4_router_select_batch_f32(Hix2Qwen4RouterSelectArgs args) {
     if (ne <= 256u) {
         const uint32_t n_chunks = (ne + 31u) >> 5;
         float p_reg[8];
-        float max_v = -1.0e30f;
         #pragma unroll
         for (uint32_t j = 0u; j < 8u; ++j) {
             const uint32_t e = j * 32u + lane;
-            const float v = (j < n_chunks && e < ne) ? src[e] : -1.0e30f;
-            p_reg[j] = v;
-            max_v = fmaxf(max_v, v);
+            p_reg[j] = (j < n_chunks && e < ne) ? src[e] : -1.0e30f;
         }
-        max_v = hix2_wave_max_f32(max_v);
-
-        float sum_exp = 0.0f;
-        #pragma unroll
-        for (uint32_t j = 0u; j < 8u; ++j) {
-            const uint32_t e = j * 32u + lane;
-            const float ex = (j < n_chunks && e < ne) ? expf(p_reg[j] - max_v) : 0.0f;
-            p_reg[j] = ex;
-            sum_exp += ex;
-        }
-        sum_exp = hix2_wave_sum_f32(sum_exp);
-        const float inv_exp = (sum_exp > 0.0f) ? (1.0f / sum_exp) : 0.0f;
-        #pragma unroll
-        for (uint32_t j = 0u; j < 8u; ++j) {
-            p_reg[j] *= inv_exp;
-        }
-
-        G_PTR(uint32_t) out_ids = reinterpret_cast<G_PTR(uint32_t)>(out_ids_va);
-        G_PTR(float) out_wts = reinterpret_cast<G_PTR(float)>(out_wts_va);
-        uint32_t used_mask = 0u;
-        float sum_w = 0.0f;
-        for (uint32_t k = 0u; k < args.top_k; ++k) {
-            float bv = -1.0e30f;
-            uint32_t be = 0xFFFFFFFFu;
-            #pragma unroll
-            for (uint32_t j = 0u; j < 8u; ++j) {
-                const uint32_t e = j * 32u + lane;
-                if (j < n_chunks && e < ne && ((used_mask >> j) & 1u) == 0u) {
-                    const float p = p_reg[j];
-                    if (p > bv || (p == bv && e < be)) {
-                        bv = p;
-                        be = e;
-                    }
-                }
-            }
-            hix2_argmax_step<16>(bv, be);
-            hix2_argmax_step<8>(bv, be);
-            hix2_argmax_step<4>(bv, be);
-            hix2_argmax_step<2>(bv, be);
-            hix2_argmax_step<1>(bv, be);
-            if ((be & 31u) == lane && (be >> 5) < 16u) {
-                used_mask |= (1u << (be >> 5));
-            }
-            if (lane == 0u) {
-                out_ids[k] = be;
-                out_wts[k] = bv;
-                sum_w += bv;
-            }
-        }
-        if (lane == 0u && args.norm_topk_prob != 0u) {
-            const float inv = (sum_w > 0.0f) ? (1.0f / sum_w) : 0.0f;
-            for (uint32_t k = 0u; k < args.top_k; ++k) {
-                out_wts[k] *= inv;
-            }
-        }
+        hix2_qwen4_router_select_reg_w32(
+            reinterpret_cast<G_PTR(uint32_t)>(out_ids_va),
+            reinterpret_cast<G_PTR(float)>(out_wts_va),
+            ne, args.top_k, args.norm_topk_prob, lane, p_reg);
         return;
     }
 

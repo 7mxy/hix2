@@ -385,7 +385,7 @@ pub fn computeQwen4MoeOffloadBudget(
     const target_bytes = (moe_bytes * resident_pct) / 100;
     const n_layers: u64 = @max(@as(u64, 1), mc.num_hidden_layers);
     const n_exp: u64 = @max(@as(u64, 1), mc.n_routed_experts);
-    const top_k: u64 = @max(@as(u64, 1), @min(n_exp, mc.num_experts_per_tok));
+    const top_k: u64 = @max(@as(u64, 1), @min(n_exp, mc.allocMoeTopk()));
     const per_exp_bytes = (moe_bytes + (n_layers * n_exp - 1)) / (n_layers * n_exp);
     const min_pool_bytes = if (measured_min_pool_bytes > 0)
         measured_min_pool_bytes
@@ -432,6 +432,17 @@ pub fn resolveAutoOffload(
     fixed_overhead_bytes: u64,
     ram_budget_mb: usize,
 ) AutoOffloadPlan {
+    return resolveAutoOffloadEx(avail_vram_bytes, full_weights_bytes, offloaded_weights_bytes, fixed_overhead_bytes, ram_budget_mb, 512 * 1024 * 1024);
+}
+
+pub fn resolveAutoOffloadEx(
+    avail_vram_bytes: u64,
+    full_weights_bytes: u64,
+    offloaded_weights_bytes: u64,
+    fixed_overhead_bytes: u64,
+    ram_budget_mb: usize,
+    min_moe_pool_floor_bytes: u64,
+) AutoOffloadPlan {
     if (full_weights_bytes +| fixed_overhead_bytes <= avail_vram_bytes) {
         return .{
             .can_fit = true,
@@ -440,7 +451,7 @@ pub fn resolveAutoOffload(
             .kv_offload_ram_mb = ram_budget_mb,
         };
     }
-    const min_moe_pool: u64 = 512 * 1024 * 1024;
+    const min_moe_pool: u64 = @max(@as(u64, 512 * 1024 * 1024), min_moe_pool_floor_bytes);
     if (offloaded_weights_bytes < full_weights_bytes and
         offloaded_weights_bytes +| fixed_overhead_bytes +| min_moe_pool <= avail_vram_bytes)
     {
@@ -557,6 +568,9 @@ pub const CommonServeOpts = struct {
     steer_alpha: ?f32 = null,
     steer_layers: ?[]const u8 = null,
     steer_allow_hook_mismatch: bool = false,
+    moe_topk: ?u32 = null,
+    moe_token_alpha: model_config.MoeTokenAlphaMode = .auto,
+    moe_token_alpha_explicit: bool = false,
 };
 
 pub const AutotuneCliOpts = cli_args.AutotuneCliOpts;
@@ -1008,7 +1022,16 @@ pub fn runQwen4ServeOrLoopback(opts: Qwen4ServeOpts, out: anytype) !void {
     const want_q4_solospec: bool = (c.speculator_mode == .solospec) or (c.speculator_mode == .auto and c.solospec_adapter_spec != null);
     const want_q4_df2: bool = (c.speculator_mode == .dflash2);
     const df2_spec_path: ?[]const u8 = c.dflash2_model_spec orelse c.mtp_model_spec;
-    const pack_info = try qwen4_runner.weights.readPackVramInfo(c.allocator, pfp, c.tp_world);
+    var pack_info = try qwen4_runner.weights.readPackVramInfo(c.allocator, pfp, c.tp_world);
+    pack_info.mc.moe_topk_override = c.moe_topk;
+    pack_info.mc.moe_token_alpha = c.moe_token_alpha;
+    pack_info.mc.validateMoeTopkOverride() catch {
+        try out.print(
+            "Error: --moe-topk={d} is unsupported for this model (expected 1..{d}, n_routed_experts={d})\n",
+            .{ pack_info.mc.activeMoeTopk(), model_config.MAX_MOE_TOPK_SUPPORTED, pack_info.mc.n_routed_experts },
+        );
+        return error.InvalidArgs;
+    };
     const want_q4_mtp: bool = (!want_q4_solospec and !want_q4_df2) and (c.speculator_mode == .auto or c.speculator_mode == .mtp) and
         (c.mtp_model_spec != null or pack_info.has_mtp);
     if (c.speculator_mode == .solospec and c.solospec_adapter_spec == null) {
@@ -1042,8 +1065,9 @@ pub fn runQwen4ServeOrLoopback(opts: Qwen4ServeOpts, out: anytype) !void {
     if (want_q4_solospec) {
         try qwen4_runner.weights.addSoloSpecVramEstimate(c.allocator, c.io, &df2_extra, &pack_info.mc, c.tp_world, c.solospec_adapter_spec);
     }
+    const min_moe_pool_bytes = pack_info.minMoePoolBytes();
     const explicit_moe_mb: ?usize = if (c.moe_offload_pct) |pct|
-        computeQwen4MoeOffloadBudget(&pack_info.mc, pack_info.full_weights_bytes, pack_info.offloaded_weights_bytes, pct, pack_info.min_moe_pool_bytes)
+        computeQwen4MoeOffloadBudget(&pack_info.mc, pack_info.full_weights_bytes, pack_info.offloaded_weights_bytes, pct, min_moe_pool_bytes)
     else
         null;
     const eff_base_weights: u64 = if (explicit_moe_mb) |mb|
@@ -1068,7 +1092,7 @@ pub fn runQwen4ServeOrLoopback(opts: Qwen4ServeOpts, out: anytype) !void {
             (min_est.weights_bytes -| eff_base_weights) +|
             df2_extra.weights_bytes;
         const min_wait = if (explicit_moe_mb == null and pack_info.offloaded_weights_bytes < pack_info.full_weights_bytes)
-            @min(min_full, min_off_w +| min_fixed +| (512 * 1024 * 1024))
+            @min(min_full, min_off_w +| min_fixed +| @max(@as(u64, 512 * 1024 * 1024), min_moe_pool_bytes))
         else
             min_full;
         break :blk_pa computeMinAvailVram(c.io, c.allocator, c.topo, @intCast(c.tp_world), c.gpu_mem_util, min_wait);
@@ -1162,7 +1186,7 @@ pub fn runQwen4ServeOrLoopback(opts: Qwen4ServeOpts, out: anytype) !void {
     const q4_non_kv_est: u64 = q4_est_full.per_slot_bytes -| q4_full_kv_est;
     const fixed_overflow_state: u64 = if (q4_stream_sizing) |ss| ss.vram_bytes +| q4_non_kv_est else q4_est_full.per_slot_bytes;
     const fixed_overhead = q4_est_full.scratch_bytes +| fixed_overflow_state;
-    const min_moe_pool: u64 = 512 * 1024 * 1024;
+    const min_moe_pool: u64 = @max(@as(u64, 512 * 1024 * 1024), min_moe_pool_bytes);
     const full_threshold = q4_est_full.weights_bytes +| fixed_overhead;
     const moe_threshold = off_weights +| fixed_overhead +| min_moe_pool;
     const wait_target = if (explicit_moe_mb) |mb|
@@ -1176,7 +1200,7 @@ pub fn runQwen4ServeOrLoopback(opts: Qwen4ServeOpts, out: anytype) !void {
     const offload_plan = if (explicit_moe_mb) |mb|
         resolveExplicitMoeOffload(q4_avail_vram, q4_est_full.weights_bytes, off_weights, fixed_overhead, per_rank_ram_mb, mb)
     else
-        resolveAutoOffload(q4_avail_vram, q4_est_full.weights_bytes, off_weights, fixed_overhead, per_rank_ram_mb);
+        resolveAutoOffloadEx(q4_avail_vram, q4_est_full.weights_bytes, off_weights, fixed_overhead, per_rank_ram_mb, min_moe_pool);
     if (!offload_plan.can_fit) {
         try out.print(
             "Error: insufficient VRAM for Qwen4 context={d} tp={d} (need >= {d} MiB/GPU, budget={d} MiB at util={d:.2}); pass --max-seq-len <n>\n",
@@ -1312,6 +1336,8 @@ pub fn runQwen4ServeOrLoopback(opts: Qwen4ServeOpts, out: anytype) !void {
         .steer_alpha = c.steer_alpha,
         .steer_layers = c.steer_layers,
         .steer_allow_hook_mismatch = c.steer_allow_hook_mismatch,
+        .moe_topk_override = c.moe_topk,
+        .moe_token_alpha = c.moe_token_alpha,
     }, c.tp_world, c.topo, c.gpu_ids, null);
     defer q4_eng.deinit();
     if (q4_eng.vision != null) {
@@ -1331,8 +1357,16 @@ pub fn runQwen4ServeOrLoopback(opts: Qwen4ServeOpts, out: anytype) !void {
                 const vram_snaps_cnt: usize = if (eng_ptr.vram_snap) |vs| vs.num_slots else 0;
                 const mtp_max_draft: u32 = if (eng_ptr.mtp) |*mt| mt.max_draft_cap else 0;
                 const steer_mode_s: []const u8 = if (eng_ptr.steer) |*st| @tagName(st.plan.mode) else "off";
+                const active_topk = eng_ptr.w.mc.activeMoeTopk();
+                const trained_topk = eng_ptr.w.mc.num_experts_per_tok;
+                const alpha_active = eng_ptr.w.mc.isMoeTokenAlphaActive() and (active_topk != trained_topk);
+                const alpha_str: []const u8 = switch (eng_ptr.w.mc.moe_token_alpha) {
+                    .auto => if (alpha_active) "auto(on)" else "auto(off)",
+                    .on => if (active_topk == trained_topk) "on(1.0)" else "on",
+                    .off => "off",
+                };
                 try w.print(
-                    "[hix2-serve] arch=qwen4_moe model={s} tp={d} layers={d} max_seq_len={d} chunk={d} max_seqs={d} vram_snaps={d} kv={s} ple_storage={s} moe_offload_vram_mb={d} megakernel={} verify_mega={} steer={s} speculator={s} mtp_max_draft={d} memlock_unlimited={} compact_unevictable={} evicted_ms={d}",
+                    "[hix2-serve] arch=qwen4_moe model={s} tp={d} layers={d} max_seq_len={d} chunk={d} max_seqs={d} vram_snaps={d} kv={s} ple_storage={s} moe_offload_vram_mb={d} megakernel={} verify_mega={} steer={s} speculator={s} mtp_max_draft={d} moe_topk={d}/{d} moe_token_alpha={s} memlock_unlimited={} compact_unevictable={} evicted_ms={d}",
                     .{
                         cmn.served_model_name,
                         cmn.tp_world,
@@ -1349,6 +1383,9 @@ pub fn runQwen4ServeOrLoopback(opts: Qwen4ServeOpts, out: anytype) !void {
                         steer_mode_s,
                         if (eng_ptr.solospec != null) "solospec" else if (eng_ptr.dflash2 != null) "dflash2" else if (eng_ptr.mtp != null) "mtp" else "none",
                         mtp_max_draft,
+                        active_topk,
+                        trained_topk,
+                        alpha_str,
                         integ.memlock_unlimited,
                         integ.compact_unevictable_allowed,
                         vm_t.evicted_ms,
@@ -1383,6 +1420,10 @@ pub fn runLfm3Serve(opts: Lfm3ServeOpts, out: anytype) !void {
     }
     if (c.steer_file != null) {
         try out.print("Error: --steer-file GLP steering is currently supported on qwen4_moe only\n", .{});
+        return error.InvalidArgs;
+    }
+    if (c.moe_topk != null or c.moe_token_alpha_explicit) {
+        try out.print("Error: --moe-topk and --moe-token-alpha are currently supported on qwen4_moe only\n", .{});
         return error.InvalidArgs;
     }
     const lfm3_max_seq: u32 = @intCast(c.max_seq_len_opt orelse @min(@as(usize, 32768), c.active_model_cfg.max_position_embeddings));
@@ -1461,6 +1502,10 @@ pub fn runInkling2ServeOrLoopback(opts: Inkling2ServeOpts, out: anytype) !void {
     const c = opts.common;
     if (c.steer_file != null) {
         try out.print("Error: --steer-file GLP steering is currently supported on qwen4_moe only\n", .{});
+        return error.InvalidArgs;
+    }
+    if (c.moe_topk != null or c.moe_token_alpha_explicit) {
+        try out.print("Error: --moe-topk and --moe-token-alpha are currently supported on qwen4_moe only\n", .{});
         return error.InvalidArgs;
     }
     var pack_payload_bytes: u64 = 0;
@@ -1946,6 +1991,25 @@ test "Qwen4ServeOpts defaults kv_cache_mode to fp16 and resolveAutoOffload adapt
     const exp20 = resolveExplicitMoeOffload(22 * giB, 18 * giB, 3 * giB, 2 * giB, 4096, mb20);
     try std.testing.expect(exp20.can_fit);
     try std.testing.expectEqual(mb20, exp20.moe_offload_vram_mb);
+
+    // Expanding --moe-topk scales minimum offload pool budget for allocMoeTopk()
+    var mc_exp = mc_q4;
+    mc_exp.moe_topk_override = 16;
+    const mb100_base = computeQwen4MoeOffloadBudget(&mc_q4, 18 * giB, 3 * giB, 100, 0);
+    const mb100_exp = computeQwen4MoeOffloadBudget(&mc_exp, 18 * giB, 3 * giB, 100, 0);
+    try std.testing.expect(mb100_exp > mb100_base);
+
+    var pinfo = qwen4_runner.weights.PackVramInfo{
+        .mc = mc_q4,
+        .full_weights_bytes = 18 * giB,
+        .offloaded_weights_bytes = 3 * giB,
+        .min_moe_pool_bytes = 8 * 100 * 1024 * 1024,
+        .min_moe_pool_per_slot_bytes = 100 * 1024 * 1024,
+        .has_mtp = false,
+    };
+    try std.testing.expectEqual(@as(u64, 800 * 1024 * 1024), pinfo.minMoePoolBytes());
+    pinfo.mc.moe_topk_override = 16;
+    try std.testing.expectEqual(@as(u64, 1600 * 1024 * 1024), pinfo.minMoePoolBytes());
 }
 
 test "serve review fixes: perRankRamBudgetMb, runtime headroom SWA scaling, legacy offloaded weight, private spill dir" {

@@ -12,6 +12,15 @@ extern "C" {
 #define HIX2_QWEN4_OUTPUT_GATE_SILU  1u
 #define HIX2_QWEN4_GDN_MAX_BATCH     4u
 
+/* Bit-packing for `norm_topk_prob` across Qwen4 router args & megakernel states:
+ *   bit  0     : HIX2_QWEN4_ROUTER_NORM_BIT (renormalize selected top-r weights)
+ *   bits 8..23 : k_trained for Ebing & Glavas (arXiv:2612.13386, EMNLP 2026 Eq. 4)
+ *                token-alpha norm rescaling (0 = disabled / baseline alpha=1.0)
+ */
+#define HIX2_QWEN4_ROUTER_NORM_BIT      (1u << 0)
+#define HIX2_QWEN4_ROUTER_ALPHA_K_SHIFT 8u
+#define HIX2_QWEN4_ROUTER_ALPHA_K_MASK  0x00FFFF00u
+
 #define HIX2_QWEN4_VIT_EPI_F16            0u
 #define HIX2_QWEN4_VIT_EPI_F16_BIAS       1u
 #define HIX2_QWEN4_VIT_EPI_F16_GELU_TANH  2u

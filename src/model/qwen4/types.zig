@@ -16,6 +16,9 @@ const dense_gemm = @import("../dense_gemm.zig");
 const spec = @import("../../spec/spec.zig");
 const glp = @import("../../loader/glp.zig");
 const ngram = @import("ngram.zig");
+const moe_routing = @import("moe_routing.zig");
+
+pub const packQwen4RouterNormFlags = moe_routing.packRouterNormFlags;
 
 comptime {
     if (@sizeOf(abi.Hix2Qwen4MtpGemmaNormArgs) != 40) @compileError("Hix2Qwen4MtpGemmaNormArgs size mismatch");
@@ -161,6 +164,9 @@ pub const Qwen4EngineConfig = struct {
     steer_alpha: ?f32 = null,
     steer_layers: ?[]const u8 = null,
     steer_allow_hook_mismatch: bool = false,
+    // Test-time MoE Top-k Scaling + Token-Alpha Norm Rescaling (Ebing & Glavas, arXiv:2612.13386)
+    moe_topk_override: ?u32 = null,
+    moe_token_alpha: model_config.MoeTokenAlphaMode = .auto,
 
     pub fn moeOffloadEnabled(self: Qwen4EngineConfig) bool {
         return self.moe_offload_vram_mb > 0 or self.moe_offload_vram_slots_per_layer > 0;
@@ -1952,7 +1958,9 @@ pub fn computeScratchSizesTp(
     const i_h: usize = @intCast(mc.indexer_n_heads);
     const i_d: usize = @intCast(mc.indexer_head_dim);
     const i_comp: usize = @max(@as(usize, 1), @as(usize, @intCast(mc.indexer_compress_ratio)));
-    const top_k: usize = @intCast(mc.num_experts_per_tok);
+    // Size scratch buffers for max(r, k_trained) so test-time expansion (e.g. 8 -> 16)
+    // cannot overflow and reduction (e.g. 8 -> 4) keeps scratch-reuse assumptions intact.
+    const top_k: usize = @intCast(mc.allocMoeTopk());
     const n_exp: usize = @intCast(mc.n_routed_experts);
     const inter: usize = @intCast(sh.max_inter_local);
     const sh_inter: usize = @intCast(sh.max_sh_inter_local);
@@ -2337,6 +2345,50 @@ test "Qwen4ShardingPlan enforces 256-element K-block alignment for GGML TP>1" {
     try std.testing.expectEqual(@as(u32, 256), plan.inter_local);
     try std.testing.expectEqual(@as(u32, 768), plan.moe_w2_k_lo);
     try std.testing.expectEqual(@as(u32, 256), plan.sh_inter_local);
+}
+
+test "computeScratchSizesTp sizes MoE buffers for max(r, k_trained)" {
+    var mc_base = model_config.ModelConfig{
+        .arch = .qwen4_moe,
+        .quant_format = .hi2_v6_1,
+        .hidden_size = 2048,
+        .intermediate_size = 512,
+        .shared_expert_intermediate_size = 512,
+        .n_routed_experts = 256,
+        .num_experts_per_tok = 8,
+        .hc_count = 4,
+        .hc_lowrank = 256,
+        .num_attention_heads = 16,
+        .num_key_value_heads = 2,
+        .head_dim = 256,
+        .indexer_n_heads = 4,
+        .indexer_head_dim = 128,
+        .indexer_compress_ratio = 4,
+        .indexer_budget = 2048,
+        .linear_num_key_heads = 16,
+        .linear_key_head_dim = 128,
+        .linear_num_value_heads = 32,
+        .linear_value_head_dim = 128,
+    };
+    const base_sz = computeScratchSizesTp(&mc_base, 8192, 64, 4, 1);
+
+    // Reduction (8 -> 4): keeps k_trained=8 allocation floor.
+    var mc_red = mc_base;
+    mc_red.moe_topk_override = 4;
+    const red_sz = computeScratchSizesTp(&mc_red, 8192, 64, 4, 1);
+    try std.testing.expectEqualSlices(usize, &base_sz, &red_sz);
+
+    // Expansion (8 -> 16): scales rids/rwts/gu/r_out/x_i8/x_sc for 16 active experts.
+    var mc_exp = mc_base;
+    mc_exp.moe_topk_override = 16;
+    const exp_sz = computeScratchSizesTp(&mc_exp, 8192, 64, 4, 1);
+    const exp_total = computeScratchVramBytesTp(&mc_exp, 8192, 64, 4, 1);
+    const base_total = computeScratchVramBytesTp(&mc_base, 8192, 64, 4, 1);
+    try std.testing.expect(exp_total > base_total);
+    const rids_idx = comptime std.meta.fieldIndex(Qwen4Scratch, "rids").?;
+    const rwts_idx = comptime std.meta.fieldIndex(Qwen4Scratch, "rwts").?;
+    try std.testing.expectEqual(@as(usize, 64 * 16 * 4), exp_sz[rids_idx]); // rids
+    try std.testing.expectEqual(@as(usize, 64 * 16 * 4), exp_sz[rwts_idx]); // rwts
 }
 
 test {

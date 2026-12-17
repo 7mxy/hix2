@@ -1503,7 +1503,7 @@ pub fn submitRoutedMoe(
 ) !void {
     const mc = &rk.w.mc;
     const H: u32 = mc.hidden_size;
-    const top_k: u32 = mc.num_experts_per_tok;
+    const top_k: u32 = mc.activeMoeTopk();
     const n_exp: u32 = mc.n_routed_experts;
     const inter: u32 = lw.moe.inter_local;
     const gr13: u32 = (2 * inter + 63) / 64;
@@ -5022,7 +5022,8 @@ fn submitLayerMoePreRouter(
 ) !MoePreRouterState {
     const mc = &self.w.mc;
     const H: u32 = mc.hidden_size;
-    const top_k: u32 = mc.num_experts_per_tok;
+    const top_k: u32 = mc.activeMoeTopk();
+    const router_norm_flags: u32 = types.packQwen4RouterNormFlags(mc.norm_topk_prob, mc.moeRouterAlphaTrainedTopk());
     const n_exp: u32 = mc.n_routed_experts;
     const num_layers = self.w.layers.len;
 
@@ -5088,7 +5089,7 @@ fn submitLayerMoePreRouter(
                 .hidden_size = H,
                 .num_experts = n_exp,
                 .top_k = top_k,
-                .norm_topk_prob = if (mc.norm_topk_prob) 1 else 0,
+                .norm_topk_prob = router_norm_flags,
                 .pad = 0,
             };
             try self.device.submitKernelEx(rk.q, rk.k.router_topk8, .{ m_tot, 1, 1 }, .{ 256, 1, 1 }, 0, std.mem.asBytes(&ra), null, chainOpts(q_pipe, rk.k.router_topk8_chain, m_tot));
@@ -5102,7 +5103,7 @@ fn submitLayerMoePreRouter(
                     .hidden_size = H,
                     .num_experts = n_exp,
                     .top_k = top_k,
-                    .norm_topk_prob = if (mc.norm_topk_prob) 1 else 0,
+                    .norm_topk_prob = router_norm_flags,
                     .pad = 0,
                 };
                 try self.device.submitKernelEx(rk.q, rk.k.router_topk8, .{ 1, 1, 1 }, .{ 256, 1, 1 }, 0, std.mem.asBytes(&pra), null, chainOpts(q_par, rk.k.router_topk8_chain, 1));
@@ -5169,7 +5170,7 @@ fn submitLayerMoePreRouter(
                 .m_tokens = m_tot,
                 .num_experts = n_exp,
                 .top_k = top_k,
-                .norm_topk_prob = if (mc.norm_topk_prob) 1 else 0,
+                .norm_topk_prob = router_norm_flags,
                 .pad = 0,
                 .pad2 = 0,
             };
@@ -5189,7 +5190,7 @@ fn submitLayerMoePreRouter(
                 .hidden_size = H,
                 .num_experts = n_exp,
                 .top_k = top_k,
-                .norm_topk_prob = if (mc.norm_topk_prob) 1 else 0,
+                .norm_topk_prob = router_norm_flags,
                 .pad = 0,
             };
             try self.device.submitKernelEx(rk.q, rk.k.router_topk8, .{ m_tot, 1, 1 }, .{ 256, 1, 1 }, 0, std.mem.asBytes(&ra), null, chainOpts(q_pipe, rk.k.router_topk8_chain, m_tot));
@@ -5224,7 +5225,7 @@ fn preparePagedLayerExperts(
 ) !PagedExpertsResult {
     const mc = &self.w.mc;
     const H: u32 = mc.hidden_size;
-    const top_k: u32 = mc.num_experts_per_tok;
+    const top_k: u32 = mc.activeMoeTopk();
     const pairs: u32 = m_tot * top_k;
     const num_layers = self.w.layers.len;
     const want_lookahead = self.cfg.moe_lookahead and (m_tot == 1) and (l + 1 < num_layers);
@@ -5379,7 +5380,7 @@ fn finishLayerMoePostRouter(
     const H: u32 = mc.hidden_size;
     const HC: u32 = mc.hc_count;
     const inv_hc: f32 = 1.0 / @as(f32, @floatFromInt(HC));
-    const top_k: u32 = mc.num_experts_per_tok;
+    const top_k: u32 = mc.activeMoeTopk();
     const n_exp: u32 = mc.n_routed_experts;
     const num_layers = self.w.layers.len;
     const pairs: u32 = m_tot * top_k;

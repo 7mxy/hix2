@@ -726,7 +726,7 @@ pub const SoloSpecRuntime = struct {
         const mc = &engine.w.mc;
         var block_w: usize = @min(cfg_block, @min(max_room, @as(usize, engine.cfg.max_chunk)));
         if (engine.w.expert_pager) |*ep0| {
-            const top_k_moe: usize = @max(@as(usize, 1), @as(usize, mc.num_experts_per_tok));
+            const top_k_moe: usize = @max(@as(usize, 1), @as(usize, mc.activeMoeTopk()));
             var min_nv: usize = std.math.maxInt(usize);
             for (0..engine.w.layers.len) |l| {
                 min_nv = @min(min_nv, ep0.layerVramSlots(l));

@@ -88,6 +88,23 @@ pub const OutputGateKind = enum(u32) {
     silu = 1,
 };
 
+pub const MAX_MOE_TOPK_SUPPORTED: u32 = 16;
+
+/// Test-time MoE token-alpha norm rescaling mode (Ebing & Glavas, arXiv:2612.13386,
+/// EMNLP 2026 Eq. 4). `auto` enables rescaling iff active `r != num_experts_per_tok`.
+pub const MoeTokenAlphaMode = enum {
+    auto,
+    on,
+    off,
+};
+
+pub fn parseMoeTokenAlphaMode(s: []const u8) ?MoeTokenAlphaMode {
+    if (std.mem.eql(u8, s, "auto")) return .auto;
+    if (std.mem.eql(u8, s, "on")) return .on;
+    if (std.mem.eql(u8, s, "off")) return .off;
+    return null;
+}
+
 pub const ModelConfig = struct {
     // Architecture & quantization dispatch
     arch: ModelArch = .inkling2_loop,
@@ -161,6 +178,8 @@ pub const ModelConfig = struct {
     make_ngram_vocab_size_divisible_by: u32 = 512,
     output_gate_type: OutputGateKind = .sigmoid,
     norm_topk_prob: bool = true,
+    moe_topk_override: ?u32 = null,
+    moe_token_alpha: MoeTokenAlphaMode = .auto,
     rope_theta: f32 = 10_000_000.0,
     partial_rotary_factor: f32 = 1.0,
     mrope_interleaved: bool = false,
@@ -381,6 +400,37 @@ pub const ModelConfig = struct {
                     return error.UnsupportedModelDimensions;
                 }
             },
+        }
+    }
+
+    pub fn activeMoeTopk(self: *const ModelConfig) u32 {
+        return self.moe_topk_override orelse self.num_experts_per_tok;
+    }
+
+    pub fn allocMoeTopk(self: *const ModelConfig) u32 {
+        return @max(self.num_experts_per_tok, self.activeMoeTopk());
+    }
+
+    pub fn isMoeTokenAlphaActive(self: *const ModelConfig) bool {
+        const r = self.activeMoeTopk();
+        return switch (self.moe_token_alpha) {
+            .auto => r != self.num_experts_per_tok,
+            .on => true,
+            .off => false,
+        };
+    }
+
+    pub fn moeRouterAlphaTrainedTopk(self: *const ModelConfig) ?u32 {
+        if (!self.isMoeTokenAlphaActive()) return null;
+        const r = self.activeMoeTopk();
+        if (r == self.num_experts_per_tok) return null;
+        return self.num_experts_per_tok;
+    }
+
+    pub fn validateMoeTopkOverride(self: *const ModelConfig) !void {
+        const r = self.activeMoeTopk();
+        if (r == 0 or r > MAX_MOE_TOPK_SUPPORTED or r > self.n_routed_experts) {
+            return error.UnsupportedMoeTopk;
         }
     }
 
@@ -1577,4 +1627,50 @@ test "parseConfigJson accepts FITQ quant_method" {
     try std.testing.expectEqual(QuantFormat.fitq, mc.quant_format);
     try std.testing.expect(mc.quant_format.isFitq());
     try std.testing.expectEqual(@as(u32, 1), mc.quant_version);
+}
+
+test "ModelConfig MoE top-k scaling and token-alpha resolution" {
+    var mc = ModelConfig{
+        .arch = .qwen4_moe,
+        .n_routed_experts = 256,
+        .num_experts_per_tok = 8,
+    };
+    try std.testing.expectEqual(@as(u32, 8), mc.activeMoeTopk());
+    try std.testing.expectEqual(@as(u32, 8), mc.allocMoeTopk());
+    try std.testing.expect(!mc.isMoeTokenAlphaActive());
+    try std.testing.expectEqual(@as(?u32, null), mc.moeRouterAlphaTrainedTopk());
+
+    // Expansion 8 -> 16 with auto
+    mc.moe_topk_override = 16;
+    try mc.validateMoeTopkOverride();
+    try std.testing.expectEqual(@as(u32, 16), mc.activeMoeTopk());
+    try std.testing.expectEqual(@as(u32, 16), mc.allocMoeTopk());
+    try std.testing.expect(mc.isMoeTokenAlphaActive());
+    try std.testing.expectEqual(@as(?u32, 8), mc.moeRouterAlphaTrainedTopk());
+
+    // Reduction 8 -> 4 with auto, then explicit off
+    mc.moe_topk_override = 4;
+    try mc.validateMoeTopkOverride();
+    try std.testing.expectEqual(@as(u32, 4), mc.activeMoeTopk());
+    try std.testing.expectEqual(@as(u32, 8), mc.allocMoeTopk());
+    try std.testing.expect(mc.isMoeTokenAlphaActive());
+    try std.testing.expectEqual(@as(?u32, 8), mc.moeRouterAlphaTrainedTopk());
+    mc.moe_token_alpha = .off;
+    try std.testing.expect(!mc.isMoeTokenAlphaActive());
+    try std.testing.expectEqual(@as(?u32, null), mc.moeRouterAlphaTrainedTopk());
+
+    // Baseline r == k_trained with explicit on keeps fast path alpha=1.0
+    mc.moe_topk_override = 8;
+    mc.moe_token_alpha = .on;
+    try std.testing.expect(mc.isMoeTokenAlphaActive());
+    try std.testing.expectEqual(@as(?u32, null), mc.moeRouterAlphaTrainedTopk());
+
+    // Bounds validation
+    mc.moe_topk_override = 0;
+    try std.testing.expectError(error.UnsupportedMoeTopk, mc.validateMoeTopkOverride());
+    mc.moe_topk_override = 17;
+    try std.testing.expectError(error.UnsupportedMoeTopk, mc.validateMoeTopkOverride());
+    mc.n_routed_experts = 12;
+    mc.moe_topk_override = 16;
+    try std.testing.expectError(error.UnsupportedMoeTopk, mc.validateMoeTopkOverride());
 }

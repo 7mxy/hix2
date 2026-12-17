@@ -661,13 +661,34 @@ pub fn formatHealthJson(allocator: std.mem.Allocator) ![]u8 {
 }
 
 pub fn formatModelsJson(allocator: std.mem.Allocator, model_id: []const u8, max_model_len: usize) ![]u8 {
+    return formatModelsJsonWithMoe(allocator, model_id, max_model_len, 0, 0, false);
+}
+
+pub fn formatModelsJsonWithMoe(
+    allocator: std.mem.Allocator,
+    model_id: []const u8,
+    max_model_len: usize,
+    moe_topk_active: u32,
+    moe_topk_trained: u32,
+    moe_token_alpha_active: bool,
+) ![]u8 {
     var out = std.ArrayList(u8).empty;
     errdefer out.deinit(allocator);
     try out.appendSlice(allocator, "{\"object\":\"list\",\"data\":[{\"id\":");
     try appendJsonEscaped(allocator, &out, model_id);
-    const suffix = try std.fmt.allocPrint(allocator, ",\"object\":\"model\",\"owned_by\":\"hix2\",\"max_model_len\":{d}}}]}}\n", .{max_model_len});
-    defer allocator.free(suffix);
-    try out.appendSlice(allocator, suffix);
+    if (moe_topk_active > 0 and (moe_topk_active != moe_topk_trained or moe_token_alpha_active)) {
+        const suffix = try std.fmt.allocPrint(
+            allocator,
+            ",\"object\":\"model\",\"owned_by\":\"hix2\",\"max_model_len\":{d},\"moe_topk\":{d},\"moe_topk_trained\":{d},\"moe_token_alpha\":\"{s}\"}}]}}\n",
+            .{ max_model_len, moe_topk_active, moe_topk_trained, if (moe_token_alpha_active) "on" else "off" },
+        );
+        defer allocator.free(suffix);
+        try out.appendSlice(allocator, suffix);
+    } else {
+        const suffix = try std.fmt.allocPrint(allocator, ",\"object\":\"model\",\"owned_by\":\"hix2\",\"max_model_len\":{d}}}]}}\n", .{max_model_len});
+        defer allocator.free(suffix);
+        try out.appendSlice(allocator, suffix);
+    }
     return try out.toOwnedSlice(allocator);
 }
 
@@ -1460,6 +1481,12 @@ test "formatModelsJson escapes custom served model ids and parseApiRequestWithDe
     var req = try parseApiRequestWithDefault(allocator, "POST", "/v1/completions", no_model, "custom/model-1");
     defer req.deinit();
     try std.testing.expectEqualStrings("custom/model-1", req.model_name);
+
+    const j_moe = try formatModelsJsonWithMoe(allocator, "Qwen/Qwen4-35B-A3B", 131_072, 16, 8, true);
+    defer allocator.free(j_moe);
+    try std.testing.expect(std.mem.indexOf(u8, j_moe, "\"moe_topk\":16,\"moe_topk_trained\":8,\"moe_token_alpha\":\"on\"") != null);
+    const parsed_moe = try std.json.parseFromSlice(std.json.Value, allocator, j_moe, .{});
+    defer parsed_moe.deinit();
 }
 
 test "parseApiRequestWithTemplate formats ChatML for OpenAI and Anthropic routes" {

@@ -878,6 +878,9 @@ pub fn initFromFitqShardedEx(
     mc.quant_format = .fitq;
     mc.quant_version = 1;
     try weights.validateQwen4LoadInvariants(&mc);
+    mc.moe_topk_override = cfg.moe_topk_override;
+    mc.moe_token_alpha = cfg.moe_token_alpha;
+    try mc.validateMoeTopkOverride();
 
     if (cfg.moeOffloadEnabled()) return error.UnsupportedQuantMethod;
     if (cfg.ple_storage == .disk) return error.UnsupportedQuantMethod;

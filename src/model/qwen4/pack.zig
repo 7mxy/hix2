@@ -42,11 +42,13 @@ fn computePackSourceId(
     allocator: std.mem.Allocator,
     dir: *const st_dir.SafetensorsDir,
     validate_prod_dims: bool,
+    lm_is_vocab: bool,
     cfg_json_bytes: []const u8,
     gen_json_bytes: ?[]const u8,
 ) ![32]u8 {
     var h = std.crypto.hash.sha2.Sha256.init(.{});
     h.update(if (validate_prod_dims) "qwen4v3:prod1:" else "qwen4v3:prod0:");
+    if (lm_is_vocab) h.update("lm_vocab_vhb1:");
     h.update(dir.dir_path);
     h.update("\x00");
     h.update(cfg_json_bytes);
@@ -318,6 +320,24 @@ pub fn packQwen4CheckpointAtomic(
     return packQwen4CheckpointAtomicOpts(allocator, model_dir, out_pack_path, true, out);
 }
 
+fn isVocabLmHeadRotSupported(rot_in: u16) bool {
+    return rot_in == 0 or rot_in == 128;
+}
+
+fn isVocabLmHeadEligible(
+    allocator: std.mem.Allocator,
+    mc: *const model_config.ModelConfig,
+    cfg_json_bytes: []const u8,
+    dir: *st_dir.SafetensorsDir,
+) !bool {
+    if (!mc.quant_format.isHi2V6()) return false;
+    var overrides = try parseLayerOverrides(allocator, cfg_json_bytes, mc.hi2_rot_in, mc.hi2_rot_out);
+    defer deinitLayerOverrides(allocator, &overrides);
+    const lm_rot = rotForPrefix(&overrides, "lm_head", mc);
+    if (!isVocabLmHeadRotSupported(lm_rot.rot_in)) return false;
+    return try hi2_blob.hasVocabHeadInDir(dir, "lm_head");
+}
+
 pub fn packQwen4CheckpointAtomicOpts(
     allocator: std.mem.Allocator,
     model_dir: []const u8,
@@ -336,7 +356,8 @@ pub fn packQwen4CheckpointAtomicOpts(
     var dir = try st_dir.SafetensorsDir.open(allocator, model_dir);
     defer dir.deinit();
 
-    const src_id = try computePackSourceId(allocator, &dir, validate_prod_dims, cfg_json_bytes, gen_json_bytes);
+    const lm_is_vocab = try isVocabLmHeadEligible(allocator, &mc_peek, cfg_json_bytes, &dir);
+    const src_id = try computePackSourceId(allocator, &dir, validate_prod_dims, lm_is_vocab, cfg_json_bytes, gen_json_bytes);
     if (checkWriteFileAlreadyOk(allocator, out_pack_path, quant_flag, &src_id)) |hdr| {
         return hdr;
     }
@@ -453,7 +474,25 @@ fn packQwen4CheckpointInternal(
     try addPlan(allocator, &specs, "final_hc.norm", .f16, &.{HCH});
     try addPlan(allocator, &specs, "final_hc.down", .f16, &.{ R_hc, HCH });
     try addPlan(allocator, &specs, "final_hc.up", .f16, &.{ HCH, R_hc });
-    try addPlan(allocator, &specs, try std.fmt.bufPrint(&nbuf, "lm_head.{s}", .{blob_ext}), .u8, &.{@intCast(try measureSingleBlob(dir, "lm_head", &mc, &overrides))});
+    const lm_rot = rotForPrefix(&overrides, "lm_head", &mc);
+    const lm_is_vocab = mc.quant_format.isHi2V6() and
+        isVocabLmHeadRotSupported(lm_rot.rot_in) and
+        try hi2_blob.hasVocabHeadInDir(dir, "lm_head");
+    if (lm_is_vocab) {
+        const lm_bytes = try hi2_blob.measureSingleVocabHeadBlobBytes(
+            allocator,
+            dir,
+            "lm_head",
+            lm_rot.rot_in,
+            lm_rot.rot_out,
+            mc.hi2_col_seed,
+            mc.hi2_row_seed,
+            mc.hi2_blk_k,
+        );
+        try addPlan(allocator, &specs, "lm_head.vocab_v6blob", .u8, &.{@intCast(lm_bytes)});
+    } else {
+        try addPlan(allocator, &specs, try std.fmt.bufPrint(&nbuf, "lm_head.{s}", .{blob_ext}), .u8, &.{@intCast(try measureSingleBlob(dir, "lm_head", &mc, &overrides))});
+    }
 
     // 2. Per-layer plans
     for (0..num_layers) |l| {
@@ -627,7 +666,22 @@ fn packQwen4CheckpointInternal(
     try writeConv(allocator, &sw, dir, "model.language_model.hyper_connection_mixer.hc_norm.weight", "final_hc.norm", .f16, &.{HCH});
     try writeConv(allocator, &sw, dir, "model.language_model.hyper_connection_mixer.input_mix_weight_down.weight", "final_hc.down", .f16, &.{ R_hc, HCH });
     try writeConv(allocator, &sw, dir, "model.language_model.hyper_connection_mixer.input_mix_weight_up.weight", "final_hc.up", .f16, &.{ HCH, R_hc });
-    try writeSingleBlob(allocator, &sw, dir, "lm_head", try std.fmt.bufPrint(&nbuf, "lm_head.{s}", .{blob_ext}), &mc, &overrides);
+    if (lm_is_vocab) {
+        const lm_blob = try hi2_blob.packSingleVocabHeadBlobFromDir(
+            allocator,
+            dir,
+            "lm_head",
+            lm_rot.rot_in,
+            lm_rot.rot_out,
+            mc.hi2_col_seed,
+            mc.hi2_row_seed,
+            mc.hi2_blk_k,
+        );
+        defer allocator.free(lm_blob);
+        try sw.writeNextEntry("lm_head.vocab_v6blob", lm_blob);
+    } else {
+        try writeSingleBlob(allocator, &sw, dir, "lm_head", try std.fmt.bufPrint(&nbuf, "lm_head.{s}", .{blob_ext}), &mc, &overrides);
+    }
 
     for (0..num_layers) |l| {
         if (mc.isPleLayer(@intCast(l))) {

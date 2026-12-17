@@ -704,6 +704,75 @@ struct Hix2FitqGemmA8Args {
     uint32_t split_k;
 };
 
+/* -------------------------------------------------------------------------- */
+/* Vocab-weighted variable-bitwidth LM head (HIX2-KIR)                        */
+/* Vocabulary rows are partitioned by token frequency into variable-bitwidth  */
+/* HI2v6 class runs (widest class first, ascending vocab_id inside each class)*/
+/* with a 16-bit hi+lo int8 activation two-pass GEMM and stage/scatter output. */
+/* -------------------------------------------------------------------------- */
+
+#define HIX2_VOCAB_HEAD_MAX_CLASSES   8u
+#define HIX2_VOCAB_HEAD_STAGE_MAX_M   32u
+#define HIX2_VOCAB_HEAD_PASS_MAX_M    64u
+#define HIX2_VOCAB_HEAD_ROW_SENTINEL  0xFFFFFFFFu
+#define HIX2_VOCAB_HEAD_FLAG_ROT_IN   (1u << 0) /* apply Rademacher + FWHT-128 input rotation */
+
+struct Hix2VocabHeadClassDesc {
+    uint64_t codes_va;       /* uint32_t non-SoA HI2v6 tiles [n_rt, n_kt, n_words] */
+    uint64_t scales_va;      /* float (FP32) [n_rows_padded] per-row scale */
+    uint64_t blk_scale_va;   /* 0 if v6.0; else uint16_t (FP16) [n_rows_padded, k_cols / blk_k] */
+    uint32_t stage_off;      /* starting row offset in packed class/stage ordering */
+    uint32_t n_rows_valid;   /* unpadded row count in this class for this rank */
+    uint32_t n_rows_padded;  /* padded row count in this class (multiple of 16) */
+    uint32_t n_words;        /* uint32_t words per 16x16 tile */
+    uint32_t code_id;        /* HI2v6 code_id (0..32) */
+    uint32_t blk_k;          /* 0 if v6.0; else block K size (positive multiple of 128) */
+    uint32_t row_off;        /* global row offset (diagnostic / row_seed) */
+    uint32_t _pad;
+};
+
+struct Hix2VocabHeadQuantArgs {
+    uint64_t x_in_va;        /* f16 [m_tokens, x_stride] */
+    uint64_t x_hi_va;        /* int8 [m_tokens, k_cols] */
+    uint64_t x_lo_va;        /* int8 [m_tokens, k_cols] */
+    uint64_t x_scale_va;     /* float [m_tokens, k_cols / 128] */
+    uint32_t m_tokens;       /* active tokens in this pass (<= 64) */
+    uint32_t k_cols;         /* hidden size (multiple of 128) */
+    uint32_t x_stride;       /* f16 row stride of x_in_va (>= k_cols) */
+    uint32_t flags;          /* bit 0: HIX2_VOCAB_HEAD_FLAG_ROT_IN */
+    uint32_t col_off;        /* K shard offset for HIX2_SEED_COL */
+    uint32_t col_seed;       /* column sign-flip PRNG seed (default HIX2_SEED_COL) */
+};
+
+struct Hix2VocabHeadGemmArgs {
+    uint64_t x_hi_va;        /* int8 [m_tokens, k_cols] */
+    uint64_t x_lo_va;        /* int8 [m_tokens, k_cols] */
+    uint64_t x_scale_va;     /* float [m_tokens, k_cols / 128] */
+    uint64_t classes_va;     /* Hix2VocabHeadClassDesc[n_classes] */
+    uint64_t row_map_va;     /* uint32_t[total_padded] -> local vocab row or SENTINEL */
+    uint64_t out_va;         /* STAGE=1: float stage[total_padded, out_stride]; STAGE=0: out */
+    uint32_t m_tokens;       /* STAGE=1: <= 32; STAGE=0: <= 64 */
+    uint32_t k_cols;         /* hidden size (multiple of 128) */
+    uint32_t n_classes;      /* 1..HIX2_VOCAB_HEAD_MAX_CLASSES */
+    uint32_t total_padded;   /* sum of n_rows_padded across classes */
+    uint32_t out_stride;     /* STAGE=1: stage row stride; STAGE=0: out row stride */
+    uint32_t out_f32;        /* STAGE=0: 1 -> f32, 0 -> f16; ignored when STAGE=1 */
+    uint32_t row_gate_valid; /* STAGE=0: local vocab_valid bound */
+    uint32_t _pad;
+};
+
+struct Hix2VocabHeadGatherArgs {
+    uint64_t stage_va;       /* float [total_padded, stage_stride] */
+    uint64_t vrow_to_stage_va; /* uint32_t [vocab_valid] -> packed stage row */
+    uint64_t out_va;         /* f16 or f32 [m_tokens, out_stride] */
+    uint32_t m_tokens;       /* <= HIX2_VOCAB_HEAD_STAGE_MAX_M */
+    uint32_t vocab_valid;    /* local vocab size for this rank */
+    uint32_t stage_stride;   /* stride of stage_va rows */
+    uint32_t out_stride;     /* stride of out_va rows */
+    uint32_t out_f32;        /* 1 -> f32, 0 -> f16 */
+    uint32_t src_row_major;  /* 0: stage[st * stage_stride + t], 1: stage[t * stage_stride + st] */
+};
+
 #ifdef __cplusplus
 }
 
@@ -733,6 +802,10 @@ static_assert(sizeof(struct Hix2FitqMoeUnrotReduceArgs) == 88, "Hix2FitqMoeUnrot
 static_assert(sizeof(struct Hix2FitqGemvA8Args) == 72, "Hix2FitqGemvA8Args size");
 static_assert(sizeof(struct Hix2FitqGemvA8GroupedArgs) == 72, "Hix2FitqGemvA8GroupedArgs size");
 static_assert(sizeof(struct Hix2FitqGemmA8Args) == 88, "Hix2FitqGemmA8Args size");
+static_assert(sizeof(struct Hix2VocabHeadClassDesc) == 56, "Hix2VocabHeadClassDesc size");
+static_assert(sizeof(struct Hix2VocabHeadQuantArgs) == 56, "Hix2VocabHeadQuantArgs size");
+static_assert(sizeof(struct Hix2VocabHeadGemmArgs) == 80, "Hix2VocabHeadGemmArgs size");
+static_assert(sizeof(struct Hix2VocabHeadGatherArgs) == 48, "Hix2VocabHeadGatherArgs size");
 #endif
 
 #endif /* HIX2_QUANT_ABI_H */

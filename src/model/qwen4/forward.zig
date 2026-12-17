@@ -4,6 +4,7 @@ const util = @import("util");
 const hal = @import("../../hal/hal.zig");
 const aql_graph = @import("../../hal/aql_graph.zig");
 const hi2_v5 = @import("../../loader/hi2_v5.zig");
+const vocab_head = @import("../../loader/vocab_head.zig");
 const ggml_quant = @import("../../loader/ggml_quant.zig");
 const qwen4_cfg = @import("config.zig");
 const ngram = @import("ngram.zig");
@@ -1413,6 +1414,199 @@ pub fn submitV5Dense(
     try submitV5FwhtQuant(self, rk, x_va, vh, rk.scratch.x_i8.va, rk.scratch.x_sc.va, m_tokens, q_pipe);
     try submitV5DenseMatmul(self, rk, rk.scratch.x_i8.va, rk.scratch.x_sc.va, vh, out_va, m_tokens, out_stride, out_f32, q_pipe);
     try submitV5Unrot(self, rk, vh, out_va, m_tokens, out_stride, out_f32, q_pipe);
+}
+
+pub fn submitLmHead(
+    self: anytype,
+    rk: Qwen4RankView,
+    x_va: u64,
+    out_va: u64,
+    m_tokens: u32,
+    out_stride: u32,
+    out_f32: bool,
+) !void {
+    if (m_tokens == 0) return;
+    const vh_opt = rk.w.vocab_lm_head;
+    if (vh_opt == null) {
+        try submitV5Dense(self, rk, x_va, rk.w.lm_head, out_va, m_tokens, out_stride, out_f32);
+        return;
+    }
+    const vh = vh_opt.?;
+    const out_elem_bytes: u64 = if (out_f32) 4 else 2;
+
+    if (rk.w.useVocabHead(rk.k)) {
+        const n_kb: u32 = vh.k_cols >> 7;
+        const n_rt_total: u32 = vh.total_padded >> 4;
+        const gemm_gx: u32 = (n_rt_total + 3) / 4;
+        const gather_gx: u32 = (vh.vocab_local + 255) / 256;
+        const q_gx: u32 = (n_kb + 3) / 4;
+        const quant_flags: u32 = if (vh.rot_in != 0) abi.HIX2_VOCAB_HEAD_FLAG_ROT_IN else 0;
+
+        var tok_off: u32 = 0;
+        while (tok_off < m_tokens) {
+            const m_pass: u32 = @min(m_tokens - tok_off, vocab_head.PASS_MAX_M);
+            const x_chunk_va = x_va + @as(u64, tok_off) * @as(u64, vh.k_cols) * 2;
+            const out_chunk_va = out_va + @as(u64, tok_off) * @as(u64, out_stride) * out_elem_bytes;
+
+            const q_args = abi.Hix2VocabHeadQuantArgs{
+                .x_in_va = x_chunk_va,
+                .x_hi_va = vh.x_hi.va,
+                .x_lo_va = vh.x_lo.va,
+                .x_scale_va = vh.x_scale.va,
+                .m_tokens = m_pass,
+                .k_cols = vh.k_cols,
+                .x_stride = vh.k_cols,
+                .flags = quant_flags,
+                .col_off = vh.col_off,
+                .col_seed = vh.col_seed,
+            };
+            try self.device.submitKernelEx(
+                rk.q,
+                rk.k.vocab_head.quant_a16,
+                .{ q_gx, m_pass, 1 },
+                .{ 128, 1, 1 },
+                0,
+                std.mem.asBytes(&q_args),
+                null,
+                q_pipe,
+            );
+
+            if (m_pass <= vocab_head.STAGE_MAX_M) {
+                const gemm_k = if (m_pass <= 16) rk.k.vocab_head.nt1_stage else rk.k.vocab_head.nt2_stage;
+                const gm_args = abi.Hix2VocabHeadGemmArgs{
+                    .x_hi_va = vh.x_hi.va,
+                    .x_lo_va = vh.x_lo.va,
+                    .x_scale_va = vh.x_scale.va,
+                    .classes_va = vh.classes_desc.va,
+                    .row_map_va = vh.row_map.va,
+                    .out_va = vh.stage.va,
+                    .m_tokens = m_pass,
+                    .k_cols = vh.k_cols,
+                    .n_classes = vh.n_classes,
+                    .total_padded = vh.total_padded,
+                    .out_stride = vocab_head.STAGE_MAX_M,
+                    .out_f32 = 1,
+                    .row_gate_valid = vh.vocab_local,
+                    ._pad = 0,
+                };
+                try self.device.submitKernelEx(
+                    rk.q,
+                    gemm_k,
+                    .{ gemm_gx, 1, 1 },
+                    .{ 128, 1, 1 },
+                    0,
+                    std.mem.asBytes(&gm_args),
+                    null,
+                    q_pipe,
+                );
+
+                const ga_args = abi.Hix2VocabHeadGatherArgs{
+                    .stage_va = vh.stage.va,
+                    .vrow_to_stage_va = vh.vrow_to_stage.va,
+                    .out_va = out_chunk_va,
+                    .m_tokens = m_pass,
+                    .vocab_valid = vh.vocab_local,
+                    .stage_stride = vocab_head.STAGE_MAX_M,
+                    .out_stride = out_stride,
+                    .out_f32 = if (out_f32) 1 else 0,
+                    .src_row_major = 0,
+                };
+                try self.device.submitKernelEx(
+                    rk.q,
+                    rk.k.vocab_head.gather,
+                    .{ gather_gx, 1, 1 },
+                    .{ 256, 1, 1 },
+                    0,
+                    std.mem.asBytes(&ga_args),
+                    null,
+                    q_pipe,
+                );
+            } else {
+                const gemm_k = if (m_pass <= 48) rk.k.vocab_head.nt3_scatter else rk.k.vocab_head.nt4_scatter;
+                const gm_args = abi.Hix2VocabHeadGemmArgs{
+                    .x_hi_va = vh.x_hi.va,
+                    .x_lo_va = vh.x_lo.va,
+                    .x_scale_va = vh.x_scale.va,
+                    .classes_va = vh.classes_desc.va,
+                    .row_map_va = vh.row_map.va,
+                    .out_va = out_chunk_va,
+                    .m_tokens = m_pass,
+                    .k_cols = vh.k_cols,
+                    .n_classes = vh.n_classes,
+                    .total_padded = vh.total_padded,
+                    .out_stride = out_stride,
+                    .out_f32 = if (out_f32) 1 else 0,
+                    .row_gate_valid = vh.vocab_local,
+                    ._pad = 0,
+                };
+                try self.device.submitKernelEx(
+                    rk.q,
+                    gemm_k,
+                    .{ gemm_gx, 1, 1 },
+                    .{ 128, 1, 1 },
+                    0,
+                    std.mem.asBytes(&gm_args),
+                    null,
+                    q_pipe,
+                );
+            }
+
+            tok_off += m_pass;
+        }
+        return;
+    }
+
+    // HIX2_VOCAB_HEAD=0 fallback: use dense lm_head if present in pack,
+    // else run per-class 8-bit HI2v6 dense GEMV/GEMM into stage + gather.
+    if (vh.has_dense_fallback) {
+        try submitV5Dense(self, rk, x_va, rk.w.lm_head, out_va, m_tokens, out_stride, out_f32);
+        return;
+    }
+    if (!rk.k.vocab_head.loaded) return error.MissingVocabHeadKernel;
+    const gather_gx: u32 = (vh.vocab_local + 255) / 256;
+    var tok_off: u32 = 0;
+    while (tok_off < m_tokens) {
+        const m_pass: u32 = @min(m_tokens - tok_off, vocab_head.STAGE_MAX_M);
+        const x_chunk_va = x_va + @as(u64, tok_off) * @as(u64, vh.k_cols) * 2;
+        const out_chunk_va = out_va + @as(u64, tok_off) * @as(u64, out_stride) * out_elem_bytes;
+        try submitV5FwhtQuant(self, rk, x_chunk_va, vh.fallback_v6[0].?, rk.scratch.x_i8.va, rk.scratch.x_sc.va, m_pass, q_pipe);
+        for (0..vh.n_classes) |ci| {
+            try submitV5DenseMatmul(
+                self,
+                rk,
+                rk.scratch.x_i8.va,
+                rk.scratch.x_sc.va,
+                vh.fallback_v6[ci].?,
+                vh.stage.va + @as(u64, vh.fallback_stage_offs[ci]) * 4,
+                m_pass,
+                vh.total_padded,
+                true,
+                if (ci == 0) q_pipe else q_par,
+            );
+        }
+        const ga_args = abi.Hix2VocabHeadGatherArgs{
+            .stage_va = vh.stage.va,
+            .vrow_to_stage_va = vh.vrow_to_stage.va,
+            .out_va = out_chunk_va,
+            .m_tokens = m_pass,
+            .vocab_valid = vh.vocab_local,
+            .stage_stride = vh.total_padded,
+            .out_stride = out_stride,
+            .out_f32 = if (out_f32) 1 else 0,
+            .src_row_major = 1,
+        };
+        try self.device.submitKernelEx(
+            rk.q,
+            rk.k.vocab_head.gather,
+            .{ gather_gx, 1, 1 },
+            .{ 256, 1, 1 },
+            0,
+            std.mem.asBytes(&ga_args),
+            null,
+            q_pipe,
+        );
+        tok_off += m_pass;
+    }
 }
 
 pub fn advanceSharedExpert(
@@ -6146,7 +6340,7 @@ fn submitFinalLmHeadAndSample(
     for (0..w) |r| {
         const rk = self.rankAt(r);
         const v_loc: u32 = rk.w.sh.vocab_local;
-        try submitV5Dense(self, rk, rk.scratch.final_h.va, rk.w.lm_head, rk.scratch.logits.va, n_sample, v_loc, true);
+        try submitLmHead(self, rk, rk.scratch.final_h.va, rk.scratch.logits.va, n_sample, v_loc, true);
     }
 
     if (w == 1) {
@@ -6659,7 +6853,7 @@ fn submitVerifyHeadAndFinish(
     for (0..w) |r| {
         const rk = self.rankAt(r);
         const v_loc: u32 = rk.w.sh.vocab_local;
-        try submitV5Dense(self, rk, verify.final_h_vas[r], rk.w.lm_head, verify.logits_vas[r], m_tot, v_loc, true);
+        try submitLmHead(self, rk, verify.final_h_vas[r], verify.logits_vas[r], m_tot, v_loc, true);
     }
 
     if (verify.need_full_logits) {

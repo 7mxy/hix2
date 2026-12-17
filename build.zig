@@ -603,6 +603,42 @@ fn buildAllHipModulesForArch(
             .forbid_insns = &.{"flat_load_|flat_store_"},
         },
     });
+    _ = buildHipHsacoModule(b, kir_exe, llvm_bin, rocm_path, gpu_arch, multi_arch, "kernels/hip/quant/vocab_head.hip", "vocab_head", isa_audit_step, &.{
+        .{
+            .name = "hix2_kir_vocab_lm_head_quant_a16",
+            .max_vgprs = "48",
+            .forbid_insns = &.{"flat_load_|flat_store_"},
+        },
+        .{
+            .name = "hix2_kir_vocab_lm_head_nt1_stage",
+            .max_vgprs = if (is_rdna3) "96" else "80",
+            .require_insns = &.{DOT4_I8},
+            .forbid_insns = &.{"flat_load_|flat_store_"},
+        },
+        .{
+            .name = "hix2_kir_vocab_lm_head_nt2_stage",
+            .max_vgprs = if (is_rdna3) "96" else "80",
+            .require_insns = &.{DOT4_I8},
+            .forbid_insns = &.{"flat_load_|flat_store_"},
+        },
+        .{
+            .name = "hix2_kir_vocab_lm_head_nt3_scatter",
+            .max_vgprs = if (is_rdna3) "160" else "128",
+            .require_insns = &.{DOT4_I8},
+            .forbid_insns = &.{"flat_load_|flat_store_"},
+        },
+        .{
+            .name = "hix2_kir_vocab_lm_head_nt4_scatter",
+            .max_vgprs = if (is_rdna3) "160" else "128",
+            .require_insns = &.{DOT4_I8},
+            .forbid_insns = &.{"flat_load_|flat_store_"},
+        },
+        .{
+            .name = "hix2_kir_vocab_lm_head_gather",
+            .max_vgprs = "32",
+            .forbid_insns = &.{"flat_load_|flat_store_"},
+        },
+    });
 
     // Qwen4-35B-A3B Kernel Modules
     _ = buildHipHsacoModule(b, kir_exe, llvm_bin, rocm_path, gpu_arch, multi_arch, "kernels/hip/qwen4/qwen4_hc.hip", "qwen4_hc", isa_audit_step, &.{
@@ -1765,6 +1801,13 @@ pub fn build(b: *std.Build) void {
             .optimize = optimize,
         }),
     });
+    const vocab_head_tests = b.addTest(.{
+        .root_module = b.createModule(.{
+            .root_source_file = b.path("src/loader/vocab_head.zig"),
+            .target = target,
+            .optimize = optimize,
+        }),
+    });
     const model_config_tests = b.addTest(.{
         .root_module = b.createModule(.{
             .root_source_file = b.path("src/loader/model_config.zig"),
@@ -1876,6 +1919,7 @@ pub fn build(b: *std.Build) void {
     test_step.dependOn(&b.addRunArtifact(hi2_v5_tests).step);
     test_step.dependOn(&b.addRunArtifact(hi2_v6_tests).step);
     test_step.dependOn(&b.addRunArtifact(hi2_v6_twopass_tests).step);
+    test_step.dependOn(&b.addRunArtifact(vocab_head_tests).step);
     test_step.dependOn(&b.addRunArtifact(gguf_tests).step);
     test_step.dependOn(&b.addRunArtifact(ggml_quant_tests).step);
     test_step.dependOn(&b.addRunArtifact(iq4_tests).step);

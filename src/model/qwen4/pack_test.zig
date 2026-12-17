@@ -5,6 +5,7 @@ const util = @import("util");
 const hix2pack = @import("../../loader/hix2pack.zig");
 const hi2_v5 = @import("../../loader/hi2_v5.zig");
 const hi2_v6 = @import("../../loader/hi2_v6.zig");
+const vocab_head = @import("../../loader/vocab_head.zig");
 const hi2_blob = @import("../../loader/hi2_blob.zig");
 const st = @import("../../loader/safetensors.zig");
 const qwen4_ngram = @import("ngram.zig");
@@ -88,6 +89,8 @@ pub const SynthQuantVer = enum { v5, v6, v6_1 };
 pub const SynthSafetensorsOpts = struct {
     top_k: usize = 8,
     prod_codebooks: bool = false,
+    vocab_lm_head: bool = false,
+    vocab_lm_head_cb3: bool = false,
 };
 
 fn writeSyntheticQwen4Safetensors(
@@ -494,7 +497,55 @@ pub fn writeSyntheticQwen4SafetensorsWithOpts(
     try pushF16(allocator, &specs, "model.language_model.hyper_connection_mixer.hc_norm.weight", &.{HCH}, 0x9002, 0.0, 0.002);
     try pushF16(allocator, &specs, "model.language_model.hyper_connection_mixer.input_mix_weight_down.weight", &.{ R_hc, HCH }, 0x9003, 0.0, 0.001);
     try pushF16(allocator, &specs, "model.language_model.hyper_connection_mixer.input_mix_weight_up.weight", &.{ HCH, R_hc }, 0x9004, 0.0, 0.002);
-    try pushSingleV5(allocator, &specs, "lm_head", vocab, H, 8, false, 0x9005, is_v6, is_v61);
+    if (opts.vocab_lm_head and is_v6) {
+        const vocab_cids = [_]u8{ 6, 9, 22, 23 };
+        const n_rt = vocab / hi2_v6.TILE_H_V6;
+        const n_kt = H / hi2_v6.TILE_W_V6;
+        const n_tiles = n_rt * n_kt;
+        var total_words: usize = 0;
+        const cids_b = try allocator.alloc(u8, n_tiles);
+        const to_b = try allocator.alloc(u8, (n_tiles + 1) * 4);
+        const rs_b = try allocator.alloc(u8, vocab * 4);
+        const ids_b = try allocator.alloc(u8, vocab * 4);
+        for (0..n_rt) |rt| {
+            const cid = vocab_cids[rt % vocab_cids.len];
+            const nw = (try hi2_v6.codeSpec(cid)).n_words;
+            for (0..n_kt) |kt| {
+                const ti = rt * n_kt + kt;
+                cids_b[ti] = cid;
+                std.mem.writeInt(i32, to_b[ti * 4 ..][0..4], @intCast(total_words), .little);
+                total_words += nw;
+            }
+        }
+        std.mem.writeInt(i32, to_b[n_tiles * 4 ..][0..4], @intCast(total_words), .little);
+        const codes_b = try allocator.alloc(u8, total_words * 4);
+        var sv: u32 = 0x9005;
+        for (0..total_words) |wi| {
+            std.mem.writeInt(u32, codes_b[wi * 4 ..][0..4], xs32(&sv) & 0xFFFFFF, .little);
+        }
+        for (0..vocab) |ri| {
+            const rsf: f32 = @floatCast(0.001 + 0.0001 * @as(f64, @floatFromInt(ri % 9)));
+            std.mem.writeInt(u32, rs_b[ri * 4 ..][0..4], @bitCast(rsf), .little);
+            // Reverse-sorted vocab permutation within the mixed-codec array.
+            const vid: i32 = @intCast(vocab - 1 - ri);
+            std.mem.writeInt(i32, ids_b[ri * 4 ..][0..4], vid, .little);
+        }
+        try specs.append(allocator, .{ .name = try allocator.dupe(u8, "lm_head.hi2v6_codes"), .dtype_str = "I32", .shape = .{ total_words, 0, 0, 0 }, .ndim = 1, .data = codes_b });
+        try specs.append(allocator, .{ .name = try allocator.dupe(u8, "lm_head.hi2v6_tile_off"), .dtype_str = "I32", .shape = .{ n_tiles + 1, 0, 0, 0 }, .ndim = 1, .data = to_b });
+        try specs.append(allocator, .{ .name = try allocator.dupe(u8, "lm_head.hi2v6_tile_code_id"), .dtype_str = "U8", .shape = .{ n_tiles, 0, 0, 0 }, .ndim = 1, .data = cids_b });
+        try specs.append(allocator, .{ .name = try allocator.dupe(u8, "lm_head.hi2v6_row_scale"), .dtype_str = "F32", .shape = .{ vocab, 0, 0, 0 }, .ndim = 1, .data = rs_b });
+        try specs.append(allocator, .{ .name = try allocator.dupe(u8, "lm_head.hi2v6_row_ids"), .dtype_str = "I32", .shape = .{ vocab, 0, 0, 0 }, .ndim = 1, .data = ids_b });
+        if (is_v61) {
+            try appendBlkScale(allocator, &specs, "lm_head", vocab, H, 128, 0x9005 ^ 0x4242);
+        }
+        if (opts.vocab_lm_head_cb3) {
+            const cb3 = try allocator.alloc(u8, 8);
+            @memcpy(cb3, &[_]u8{ 0xD3, 0xE8, 0xF4, 0xFC, 4, 12, 24, 45 });
+            try specs.append(allocator, .{ .name = try allocator.dupe(u8, "lm_head.hi2v6_cb3_a"), .dtype_str = "I8", .shape = .{ 8, 0, 0, 0 }, .ndim = 1, .data = cb3 });
+        }
+    } else {
+        try pushSingleV5(allocator, &specs, "lm_head", vocab, H, 8, false, 0x9005, is_v6, is_v61);
+    }
 
     var nbuf: [256]u8 = undefined;
     for (0..n_layers) |l| {
@@ -986,4 +1037,102 @@ test "pack_qwen4 packs and updates companion mtp.safetensors (BF16->F16)" {
     const new_id = try stream2.readEntryAlloc(allocator, "meta.source_id");
     defer allocator.free(new_id);
     try std.testing.expect(!std.mem.eql(u8, old_id, new_id));
+}
+
+test "pack_qwen4 packs frequency-bucketed lm_head.vocab_v6blob when lm_head.hi2v6_row_ids present" {
+    const allocator = std.testing.allocator;
+    const tmp_dir = try util.common.createPrivateTmpDir(allocator, "/tmp/hix2_q4vocab_pack_test");
+    defer {
+        inline for (.{ "config.json", "model.safetensors", "model.hix2pack" }) |fname| {
+            if (std.fmt.allocPrintSentinel(allocator, "{s}/{s}", .{ tmp_dir, fname }, 0)) |p| {
+                defer allocator.free(p);
+                _ = linux.unlink(p.ptr);
+            } else |_| {}
+        }
+        if (allocator.allocSentinel(u8, tmp_dir.len, 0)) |dz| {
+            defer allocator.free(dz);
+            @memcpy(dz, tmp_dir);
+            _ = linux.rmdir(dz.ptr);
+        } else |_| {}
+        allocator.free(tmp_dir);
+    }
+    const pack_path = try std.fmt.allocPrint(allocator, "{s}/model.hix2pack", .{tmp_dir});
+    defer allocator.free(pack_path);
+
+    try writeSyntheticQwen4SafetensorsWithOpts(allocator, tmp_dir, 128, 256, 16, 4, .v6_1, 2048, 256, 16, 32, .{
+        .vocab_lm_head = true,
+    });
+
+    var discard_buf: [256]u8 = undefined;
+    var disc = std.Io.Writer.Discarding.init(&discard_buf);
+    _ = try pack_qwen4.packQwen4CheckpointAtomicOpts(allocator, tmp_dir, pack_path, false, &disc.writer);
+
+    var stream = try hix2pack.Hix2PackStream.open(allocator, pack_path, false, true);
+    defer stream.deinit();
+
+    try std.testing.expect(stream.getEntry("lm_head.vocab_v6blob") != null);
+    try std.testing.expect(stream.getEntry("lm_head.hi2v6blob") == null);
+
+    const vblob = try stream.readEntryAlloc(allocator, "lm_head.vocab_v6blob");
+    defer allocator.free(vblob);
+
+    const parsed = try vocab_head.parseVocabHeadHeader(vblob);
+    try std.testing.expectEqual(@as(u32, 128), parsed.header.vocab_total);
+    try std.testing.expectEqual(@as(u32, 4), parsed.header.n_classes);
+    // Widest bpw first: 23 (plain8) -> 22 (plain6) -> 9 (u24_tri_k4) -> 6 (u24_tri_k3)
+    try std.testing.expectEqual(@as(u32, 23), parsed.classes[0].code_id);
+    try std.testing.expectEqual(@as(u32, 22), parsed.classes[1].code_id);
+    try std.testing.expectEqual(@as(u32, 9), parsed.classes[2].code_id);
+    try std.testing.expectEqual(@as(u32, 6), parsed.classes[3].code_id);
+    try std.testing.expectEqual(@as(u32, 128), parsed.classes[0].blk_k);
+
+    // Verify TP=2 rank slicing succeeds cleanly.
+    var s0 = try vocab_head.sliceVocabHeadBlobRowRange(allocator, vblob, 0, 64);
+    defer s0.deinit();
+    var s1 = try vocab_head.sliceVocabHeadBlobRowRange(allocator, vblob, 64, 64);
+    defer s1.deinit();
+    try std.testing.expectEqual(@as(usize, 64), s0.vrow_to_stage.len);
+    try std.testing.expectEqual(@as(usize, 64), s1.vrow_to_stage.len);
+
+    // Verify unsupported rot_out > 1 is rejected instead of silently dropped.
+    const st_dir = @import("../../loader/safetensors_dir.zig");
+    var sdir = try st_dir.SafetensorsDir.open(allocator, tmp_dir);
+    defer sdir.deinit();
+    try std.testing.expectError(
+        error.UnsupportedHi2Rotation,
+        hi2_blob.packSingleVocabHeadBlobFromDir(allocator, &sdir, "lm_head", 128, 128, hi2_v6.SEED_COL, hi2_v6.SEED_ROW_V6, 128),
+    );
+}
+
+test "pack_qwen4 rejects custom CB3 tables on vocab-weighted lm_head" {
+    const allocator = std.testing.allocator;
+    const tmp_dir = try util.common.createPrivateTmpDir(allocator, "/tmp/hix2_q4vocab_cb3_test");
+    defer {
+        inline for (.{ "config.json", "model.safetensors", "model.hix2pack" }) |fname| {
+            if (std.fmt.allocPrintSentinel(allocator, "{s}/{s}", .{ tmp_dir, fname }, 0)) |p| {
+                defer allocator.free(p);
+                _ = linux.unlink(p.ptr);
+            } else |_| {}
+        }
+        if (allocator.allocSentinel(u8, tmp_dir.len, 0)) |dz| {
+            defer allocator.free(dz);
+            @memcpy(dz, tmp_dir);
+            _ = linux.rmdir(dz.ptr);
+        } else |_| {}
+        allocator.free(tmp_dir);
+    }
+    const pack_path = try std.fmt.allocPrint(allocator, "{s}/model.hix2pack", .{tmp_dir});
+    defer allocator.free(pack_path);
+
+    try writeSyntheticQwen4SafetensorsWithOpts(allocator, tmp_dir, 128, 256, 16, 4, .v6_1, 2048, 256, 16, 32, .{
+        .vocab_lm_head = true,
+        .vocab_lm_head_cb3 = true,
+    });
+
+    var discard_buf: [256]u8 = undefined;
+    var disc = std.Io.Writer.Discarding.init(&discard_buf);
+    try std.testing.expectError(
+        error.UnsupportedHi2Config,
+        pack_qwen4.packQwen4CheckpointAtomicOpts(allocator, tmp_dir, pack_path, false, &disc.writer),
+    );
 }

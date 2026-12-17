@@ -1155,7 +1155,7 @@ pub const DFlash2Runtime = struct {
         if (w == 1) {
             const v_loc: u32 = rk0.w.sh.vocab_local;
             const eff_vocab: u32 = @min(cfg.vocab_size, v_loc);
-            try forward.submitV5Dense(engine, rk0, q_h_masks_va, rk0.w.lm_head, rr0.draft_logits_f32.va, K, v_loc, true);
+            try forward.submitLmHead(engine, rk0, q_h_masks_va, rr0.draft_logits_f32.va, K, v_loc, true);
             const num_parts: u32 = @min(@as(u32, 256), @max(@as(u32, 1), (eff_vocab + 1023) / 1024));
             const tk_args = abi.Hix2Dflash2TopkArgs{
                 .logits_va = rr0.draft_logits_f32.va,
@@ -1187,7 +1187,7 @@ pub const DFlash2Runtime = struct {
                 .pad = 0,
             };
             try engine.device.submitKernelEx(rk0.q, rk0.k.dflash2.tp_bcast, .{ 1, 1, 1 }, .{ 256, 1, 1 }, 0, std.mem.asBytes(&bc0_args), null, q_pipe);
-            try forward.submitV5Dense(engine, rk0, q_h_masks_va, rk0.w.lm_head, rr0.draft_logits_f32.va, K, rk0.w.sh.vocab_local, true);
+            try forward.submitLmHead(engine, rk0, q_h_masks_va, rr0.draft_logits_f32.va, K, rk0.w.sh.vocab_local, true);
             const tk0_args = abi.Hix2Dflash2TopkArgs{
                 .logits_va = rr0.draft_logits_f32.va,
                 .part_val_va = rr0.topk_part_val.va,
@@ -1237,7 +1237,7 @@ pub const DFlash2Runtime = struct {
                 };
                 try engine.device.submitKernelEx(rk.q, rk.k.dflash2.tp_bcast, .{ 1, 1, 1 }, .{ 256, 1, 1 }, 0, std.mem.asBytes(&bc_args), null, q_pipe);
                 const v_loc: u32 = rk.w.sh.vocab_local;
-                try forward.submitV5Dense(engine, rk, rr.draft_h_masks.va, rk.w.lm_head, rr.draft_logits_f32.va, K, v_loc, true);
+                try forward.submitLmHead(engine, rk, rr.draft_h_masks.va, rr.draft_logits_f32.va, K, v_loc, true);
                 const num_parts: u32 = @min(@as(u32, 256), @max(@as(u32, 1), (v_loc + 1023) / 1024));
                 const tk_args = abi.Hix2Dflash2TopkArgs{
                     .logits_va = rr.draft_logits_f32.va,

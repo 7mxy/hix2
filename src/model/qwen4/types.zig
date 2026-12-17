@@ -8,6 +8,7 @@ const KvOffloadMod = @import("../../mem/kv_offload.zig");
 const hix2pack = @import("../../loader/hix2pack.zig");
 const hi2_v5 = @import("../../loader/hi2_v5.zig");
 const hi2_v6 = @import("../../loader/hi2_v6.zig");
+const vocab_head = @import("../../loader/vocab_head.zig");
 const ggml_quant = @import("../../loader/ggml_quant.zig");
 const model_config = @import("../../loader/model_config.zig");
 const backend_mod = @import("../backend.zig");
@@ -46,6 +47,10 @@ comptime {
     if (@sizeOf(abi.Hix2Dflash2TopkArgs) != 64) @compileError("Hix2Dflash2TopkArgs size mismatch");
     if (@sizeOf(abi.Hix2Dflash2ScoreEdgesArgs) != 88) @compileError("Hix2Dflash2ScoreEdgesArgs size mismatch");
     if (@sizeOf(abi.Hix2Dflash2SelectorWalkArgs) != 48) @compileError("Hix2Dflash2SelectorWalkArgs size mismatch");
+    if (@sizeOf(abi.Hix2VocabHeadClassDesc) != 56) @compileError("Hix2VocabHeadClassDesc size mismatch");
+    if (@sizeOf(abi.Hix2VocabHeadQuantArgs) != 56) @compileError("Hix2VocabHeadQuantArgs size mismatch");
+    if (@sizeOf(abi.Hix2VocabHeadGemmArgs) != 80) @compileError("Hix2VocabHeadGemmArgs size mismatch");
+    if (@sizeOf(abi.Hix2VocabHeadGatherArgs) != 48) @compileError("Hix2VocabHeadGatherArgs size mismatch");
     if (@sizeOf(abi.Hix2Qwen4QsaPrepArgs) != 152) @compileError("Hix2Qwen4QsaPrepArgs size mismatch");
     if (@sizeOf(abi.Hix2Qwen4QsaIdxPrepArgs) != 96) @compileError("Hix2Qwen4QsaIdxPrepArgs size mismatch");
     if (@sizeOf(abi.Hix2Qwen4VitGemmArgs) != 64) @compileError("Hix2Qwen4VitGemmArgs size mismatch");
@@ -420,6 +425,8 @@ pub const Qwen4Kernels = struct {
     ggml: GgmlKernels,
     // Native FITQ quantized kernels (fitq_quant.hsaco)
     fitq: FitqKernels,
+    // Vocab-weighted variable-bitwidth LM head kernels (vocab_head.hsaco)
+    vocab_head: VocabHeadKernels,
 };
 
 pub const FitqCodeKernels = struct {
@@ -474,6 +481,36 @@ pub const FitqKernels = struct {
         }
         return fk;
     }
+};
+
+pub const VocabHeadKernels = struct {
+    loaded: bool = false,
+    quant_a16: hal.KernelDesc = std.mem.zeroes(hal.KernelDesc),
+    nt1_stage: hal.KernelDesc = std.mem.zeroes(hal.KernelDesc),
+    nt2_stage: hal.KernelDesc = std.mem.zeroes(hal.KernelDesc),
+    nt3_scatter: hal.KernelDesc = std.mem.zeroes(hal.KernelDesc),
+    nt4_scatter: hal.KernelDesc = std.mem.zeroes(hal.KernelDesc),
+    gather: hal.KernelDesc = std.mem.zeroes(hal.KernelDesc),
+};
+
+pub const VocabHeadWeight = struct {
+    n_classes: u32,
+    total_padded: u32,
+    vocab_local: u32,
+    k_cols: u32,
+    rot_in: u16,
+    col_seed: u32,
+    col_off: u32,
+    classes_desc: arena_mod.VramSlice,
+    row_map: arena_mod.VramSlice,
+    vrow_to_stage: arena_mod.VramSlice,
+    x_hi: arena_mod.VramSlice,
+    x_lo: arena_mod.VramSlice,
+    x_scale: arena_mod.VramSlice,
+    stage: arena_mod.VramSlice,
+    fallback_v6: [vocab_head.MAX_CLASSES]?V5WeightHandle = @splat(null),
+    fallback_stage_offs: [vocab_head.MAX_CLASSES]u32 = @splat(0),
+    has_dense_fallback: bool = false,
 };
 
 pub const GgmlKindKernels = struct {
@@ -643,6 +680,15 @@ pub fn loadQwen4KernelsForDevEx(
             };
         }
         break :blk gk;
+    } else |_| .{};
+    const vocab_head_kernels: VocabHeadKernels = if (device.loadHsacoFile(allocator, io, dev_idx, hsaco_dir, "vocab_head.hsaco")) |vh_mod| .{
+        .loaded = true,
+        .quant_a16 = try device.getKernel(vh_mod, "hix2_kir_vocab_lm_head_quant_a16"),
+        .nt1_stage = try device.getKernel(vh_mod, "hix2_kir_vocab_lm_head_nt1_stage"),
+        .nt2_stage = try device.getKernel(vh_mod, "hix2_kir_vocab_lm_head_nt2_stage"),
+        .nt3_scatter = try device.getKernel(vh_mod, "hix2_kir_vocab_lm_head_nt3_scatter"),
+        .nt4_scatter = try device.getKernel(vh_mod, "hix2_kir_vocab_lm_head_nt4_scatter"),
+        .gather = try device.getKernel(vh_mod, "hix2_kir_vocab_lm_head_gather"),
     } else |_| .{};
 
     const fitq_kernels: FitqKernels = FitqKernels.load(allocator, io, device, dev_idx, hsaco_dir) catch .{};
@@ -913,6 +959,7 @@ pub fn loadQwen4KernelsForDevEx(
         .steer_project_f32 = if (steer_mod) |sm| try device.getKernel(sm, "hix2_qwen4_steer_project_f32") else zero_kern,
         .ggml = ggml_kernels,
         .fitq = fitq_kernels,
+        .vocab_head = vocab_head_kernels,
     };
 }
 
@@ -1744,12 +1791,12 @@ pub const Qwen4ShardingPlan = struct {
 };
 
 fn endsWithQuantBlob(name: []const u8) bool {
-    return std.mem.endsWith(u8, name, ".hi2v5blob") or std.mem.endsWith(u8, name, ".hi2v6blob") or std.mem.endsWith(u8, name, ".ggmlblob");
+    return std.mem.endsWith(u8, name, ".hi2v5blob") or std.mem.endsWith(u8, name, ".hi2v6blob") or std.mem.endsWith(u8, name, ".vocab_v6blob") or std.mem.endsWith(u8, name, ".ggmlblob");
 }
 
 fn matchQuantBlobName(name: []const u8, stem: []const u8) bool {
     if (!std.mem.startsWith(u8, name, stem)) return false;
-    return std.mem.eql(u8, name[stem.len..], ".hi2v5blob") or std.mem.eql(u8, name[stem.len..], ".hi2v6blob") or std.mem.eql(u8, name[stem.len..], ".ggmlblob");
+    return std.mem.eql(u8, name[stem.len..], ".hi2v5blob") or std.mem.eql(u8, name[stem.len..], ".hi2v6blob") or std.mem.eql(u8, name[stem.len..], ".vocab_v6blob") or std.mem.eql(u8, name[stem.len..], ".ggmlblob");
 }
 
 fn endsWithQuantBlobSub(name: []const u8, sub: []const u8) bool {
@@ -1847,19 +1894,31 @@ pub fn computeWeightVramBytesTpEx(
                     base_shard / 16
                 else
                     0;
+                if (std.mem.endsWith(u8, ent.name, ".vocab_v6blob")) {
+                    // Uneven frequency-bucketed class density across TP shards can place
+                    // high-bpw classes disproportionately in one rank; reserve worst-case.
+                    break :blk raw_len + shard_overhead;
+                }
                 break :blk base_shard + v6_margin + shard_overhead;
             } else raw_len;
             vram_bytes += std.mem.alignForward(usize, @max(eff_len, 64), 128) + 256;
         }
         if (endsWithQuantBlob(ent.name)) {
-            const desc_sz: usize = if (std.mem.endsWith(u8, ent.name, ".hi2v6blob"))
-                @sizeOf(abi.Hix2Hi2V6Desc)
-            else if (std.mem.endsWith(u8, ent.name, ".ggmlblob"))
-                @sizeOf(abi.Hix2GgmlDesc)
-            else
-                @sizeOf(abi.Hix2Hi2V5Desc);
-            const desc_bytes = @as(usize, n_routed_experts) * desc_sz;
-            vram_bytes += std.mem.alignForward(usize, @max(desc_bytes, 64), 128) + 256;
+            if (std.mem.endsWith(u8, ent.name, ".vocab_v6blob")) {
+                const desc_stage_bytes = vocab_head.MAX_CLASSES * @sizeOf(abi.Hix2VocabHeadClassDesc) +
+                    vocab_head.MAX_CLASSES * @sizeOf(abi.Hix2Hi2V6Desc) +
+                    (32 * 1024 * 1024) / w + 1024 * 1024;
+                vram_bytes += std.mem.alignForward(usize, desc_stage_bytes, 128) + 256;
+            } else {
+                const desc_sz: usize = if (std.mem.endsWith(u8, ent.name, ".hi2v6blob"))
+                    @sizeOf(abi.Hix2Hi2V6Desc)
+                else if (std.mem.endsWith(u8, ent.name, ".ggmlblob"))
+                    @sizeOf(abi.Hix2GgmlDesc)
+                else
+                    @sizeOf(abi.Hix2Hi2V5Desc);
+                const desc_bytes = @as(usize, n_routed_experts) * desc_sz;
+                vram_bytes += std.mem.alignForward(usize, @max(desc_bytes, 64), 128) + 256;
+            }
         }
     }
     return vram_bytes;
@@ -2314,6 +2373,14 @@ test "computeWeightVramBytesTp reserves per-expert metadata for TP MoE shards" {
     try std.testing.expect(tp2_v6 >= naive_tp2_v6 + 256 * (16384 + 2048));
     try std.testing.expect(isEntryShardedForTp(&w2_v6, false));
     try std.testing.expect(isEntryShardedForTp("lm_head.hi2v6blob", false));
+    try std.testing.expect(isEntryShardedForTp("lm_head.vocab_v6blob", false));
+
+    var vh_name = "lm_head.vocab_v6blob".*;
+    const vh_entries = [_]hix2pack.Hix2PackEntry{
+        .{ .name = &vh_name, .dtype = .u8, .ndim = 1, .shape = @splat(0), .data_offset = 0, .byte_len = 300 * 1024 * 1024 },
+    };
+    const vh_tp4 = computeWeightVramBytesTp(&vh_entries, 256, false, 4, false);
+    try std.testing.expect(vh_tp4 >= 300 * 1024 * 1024);
     try std.testing.expect(isEntryShardedForTp("final_hc.down", false));
     try std.testing.expect(isEntryShardedForTp("L0.attn_hc.up", false));
     try std.testing.expect(isEntryShardedForTp("L47.mlp_hc.down", false));

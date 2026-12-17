@@ -114,6 +114,7 @@ pub const Qwen4Engine = struct {
     total_requests_completed: u64 = 0,
     total_requests_cancelled: u64 = 0,
     graph_cache: types.Qwen4GraphCache = .{},
+    split_graph_cache: types.Qwen4SplitGraphCache = .{},
     graph_hits: u64 = 0,
     graph_captures: u64 = 0,
     mixed_policy: chunk_policy.MixedBatchPolicy,
@@ -183,6 +184,12 @@ pub const Qwen4Engine = struct {
         return self.mega_worker != null and self.supportsMegakernelModel();
     }
 
+    pub fn slotVerifyMegaEligible(sl: *const types.Qwen4SeqSlot, compress_ratio: u32) bool {
+        return sl.processed_pos >= forward.mropeTableEndPos(sl.mrope_pos.len, compress_ratio) and
+            sl.processed_pos >= sl.prompt_len and
+            sl.rope_delta == 0;
+    }
+
     pub fn supportsVerifyMegakernelForSlot(self: *const Qwen4Engine, sl: *const types.Qwen4SeqSlot, m_tokens: usize) bool {
         const max_m: usize = if (self.dflash2 != null or (self.mtp != null and self.w.mc.quant_format.isHi2V6())) abi.HIX2_QWEN4_VERIFY_MAX_M else 6;
         const uniq_aux_layers = blk_df: {
@@ -212,9 +219,7 @@ pub const Qwen4Engine = struct {
             verify_m8_ok and
             uniq_aux_layers and
             (@as(usize, self.w.mc.num_experts_per_tok) * m_tokens <= abi.HIX2_QWEN4_VERIFY_MAX_UNIQ_EXPERTS) and
-            sl.mrope_pos.len == 0 and
-            sl.vis_emb.len == 0 and
-            sl.rope_delta == 0;
+            slotVerifyMegaEligible(sl, self.w.mc.indexer_compress_ratio);
     }
 
     pub fn stepTokIdsVa(self: *const Qwen4Engine, r: usize, io_slot: u8, rk: weights.Qwen4RankView) u64 {
@@ -254,6 +259,10 @@ pub const Qwen4Engine = struct {
 
     pub fn rankGraphCache(self: *Qwen4Engine, r: usize) *types.Qwen4GraphCache {
         return if (r == 0) &self.graph_cache else &self.peer_ranks[r - 1].graph_cache;
+    }
+
+    pub fn rankSplitGraphCache(self: *Qwen4Engine, r: usize) *types.Qwen4SplitGraphCache {
+        return if (r == 0) &self.split_graph_cache else &self.peer_ranks[r - 1].split_graph_cache;
     }
 
     pub fn rankAt(self: *Qwen4Engine, r: usize) weights.Qwen4RankView {
@@ -1794,6 +1803,7 @@ pub const Qwen4Engine = struct {
             if (pr.kv_pager) |*kp| kp.deinit();
             if (gpu_idle) {
                 pr.graph_cache.deinit();
+                pr.split_graph_cache.deinit(self.allocator);
                 if (pr.tp_logits_stage) |b| self.device.freeMem(b);
                 if (pr.vram_snap) |*vs| vs.deinit(self.device);
                 self.device.freeMem(pr.zero_descs_buf);
@@ -1836,6 +1846,7 @@ pub const Qwen4Engine = struct {
             if (self.vcn_ctx) |*vc| vc.deinit();
             if (self.vision) |*v| v.deinit();
             self.graph_cache.deinit();
+            self.split_graph_cache.deinit(self.allocator);
             if (self.tp_logits_stage) |b| self.device.freeMem(b);
             if (self.moe_hybrid_host_buf) |hb| {
                 self.device.freeMem(hb);
@@ -3113,13 +3124,13 @@ pub const Qwen4Engine = struct {
             .vram_weights_bytes = self.w.weights_arena.offset,
             .vram_state_bytes = self.state_arena.offset,
             .vram_scratch_bytes = self.scratch_arena.offset,
-            .vram_aql_graph_bytes = self.graph_cache.totalVramBytes(),
+            .vram_aql_graph_bytes = self.graph_cache.totalVramBytes() + self.split_graph_cache.totalVramBytes(),
         };
         for (self.peer_ranks) |*pr| {
             m.vram_weights_bytes += pr.w.weights_arena.offset;
             m.vram_state_bytes += pr.state_arena.offset;
             m.vram_scratch_bytes += pr.scratch_arena.offset;
-            m.vram_aql_graph_bytes += pr.graph_cache.totalVramBytes();
+            m.vram_aql_graph_bytes += pr.graph_cache.totalVramBytes() + pr.split_graph_cache.totalVramBytes();
         }
         var active_blks: usize = 0;
         for (self.slots) |sl| {
@@ -3388,4 +3399,34 @@ test "Qwen4Engine capability gates respect comptime TP and HI2 v6 ABI flags" {
 
     try std.testing.expect(Qwen4Engine.supportsQuantForMegakernel(&mc_v5));
     try std.testing.expectEqual(Qwen4Engine.MEGA_SUPPORTS_HI2_V6, Qwen4Engine.supportsQuantForMegakernel(&mc_v6));
+}
+
+test "Qwen4Engine.slotVerifyMegaEligible gates multimodal mRoPE table and rope_delta" {
+    var mrope_tbl: [12]u32 = @splat(0); // 4 tokens
+    var sl = types.Qwen4SeqSlot{
+        .prompt_len = 4,
+        .processed_pos = 4,
+        .rope_delta = 0,
+        .mrope_pos = &mrope_tbl,
+        .ple_conv_state = &.{},
+        .gdn_conv_state = &.{},
+        .gdn_rec_state = &.{},
+        .qsa_idx_k_ring = &.{},
+        .qsa_idx_k_comp = &.{},
+    };
+    try std.testing.expect(Qwen4Engine.slotVerifyMegaEligible(&sl, 4));
+
+    sl.rope_delta = 1;
+    try std.testing.expect(!Qwen4Engine.slotVerifyMegaEligible(&sl, 4));
+
+    sl.rope_delta = 0;
+    sl.processed_pos = 3;
+    try std.testing.expect(!Qwen4Engine.slotVerifyMegaEligible(&sl, 4));
+
+    var mrope_unaligned: [15]u32 = @splat(0); // 5 tokens -> aligned block end = 8
+    sl.mrope_pos = &mrope_unaligned;
+    sl.processed_pos = 7;
+    try std.testing.expect(!Qwen4Engine.slotVerifyMegaEligible(&sl, 4));
+    sl.processed_pos = 8;
+    try std.testing.expect(Qwen4Engine.slotVerifyMegaEligible(&sl, 4));
 }

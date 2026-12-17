@@ -524,13 +524,24 @@ pub const CpuHal = struct {
     }
 
     fn submitCopyAsync(
-        _: *anyopaque,
-        _: hal.QueueHandle,
+        ctx: *anyopaque,
+        q: hal.QueueHandle,
         dst_va: u64,
         src_va: u64,
         nbytes: usize,
         signal: ?*hal.Signal,
     ) hal.Error!void {
+        const self = fromCtx(ctx);
+        if (q.idx < self.queues.items.len) {
+            if (self.queues.items[q.idx].capture_graph) |g| {
+                g.fallback_ops.append(g.allocator, .{ .copy = .{
+                    .dst_va = dst_va,
+                    .src_va = src_va,
+                    .nbytes = nbytes,
+                } }) catch return error.OutOfMemory;
+                return;
+            }
+        }
         if (nbytes > 0) {
             const dst = ptrFromVa([*]u8, dst_va)[0..nbytes];
             const src = ptrFromVa([*]const u8, src_va)[0..nbytes];
@@ -635,6 +646,7 @@ pub const CpuHal = struct {
             switch (op) {
                 .kernel => |ko| try submitKernelEx(ctx, q, ko.k, ko.grid, ko.block, ko.lds_bytes, hp[ko.ka_off..][0..ko.ka_len], sig, ko.opts),
                 .barrier => |bo| try submitBarrier(ctx, q, bo.deps[0..bo.dep_count], sig),
+                .copy => |co| try submitCopyAsync(ctx, q, co.dst_va, co.src_va, co.nbytes, sig),
             }
         }
     }
@@ -3761,4 +3773,45 @@ test "CpuHal sampling, argmax, blit, and audio/vision smoke" {
     var px_out: [4 * 1536]u16 = undefined;
     try dev.copyD2H(std.mem.sliceAsBytes(&px_out), px_b, 0);
     try std.testing.expectApproxEqAbs(@as(f32, 1.0), f16ToF32(px_out[0]), 2e-3);
+}
+
+test "cpu_hal graph capture records submitCopyAsync and replays updated source bytes" {
+    const cpu_hal = try CpuHal.create(std.testing.allocator, .scalar, 1);
+    const dev = cpu_hal.halHandle();
+    defer dev.deinit();
+    _ = try dev.initDevices(&.{0});
+    const q = try dev.createQueue(0, .normal);
+    defer dev.destroyQueue(q);
+    var sig = try dev.allocSignal(0);
+    defer dev.freeSignal(0, sig);
+
+    const src_b = try dev.allocMem(0, 64, .host_pinned);
+    defer dev.freeMem(src_b);
+    const dst_b = try dev.allocMem(0, 64, .host_pinned);
+    defer dev.freeMem(dst_b);
+
+    const src_words: [*]u32 = @ptrCast(@alignCast(src_b.host_ptr.?));
+    const dst_words: [*]u32 = @ptrCast(@alignCast(dst_b.host_ptr.?));
+    src_words[0] = 0x11223344;
+    dst_words[0] = 0;
+
+    var g = try hal.AqlGraph.init(std.testing.allocator, dev, 0, 4096);
+    defer g.deinit();
+
+    try dev.beginGraphCapture(q, &g);
+    try dev.submitCopyAsync(q, dst_b.va, src_b.va, 4, null);
+    try dev.endGraphCapture(q);
+
+    // Must not have executed during capture.
+    try std.testing.expectEqual(@as(u32, 0), dst_words[0]);
+
+    try dev.replayGraph(q, &g, &sig);
+    try dev.waitSignal(q, &sig, 1_000_000);
+    try std.testing.expectEqual(@as(u32, 0x11223344), dst_words[0]);
+
+    // Updated source bytes are observed on every replay.
+    src_words[0] = 0xAABBCCDD;
+    try dev.replayGraph(q, &g, &sig);
+    try dev.waitSignal(q, &sig, 1_000_000);
+    try std.testing.expectEqual(@as(u32, 0xAABBCCDD), dst_words[0]);
 }

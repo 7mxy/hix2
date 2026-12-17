@@ -1618,6 +1618,13 @@ pub fn build(b: *std.Build) void {
             .optimize = optimize,
         }),
     });
+    const aql_graph_tests = b.addTest(.{
+        .root_module = b.createModule(.{
+            .root_source_file = b.path("src/hal/aql_graph.zig"),
+            .target = target,
+            .optimize = optimize,
+        }),
+    });
     const st_tests = b.addTest(.{
         .root_module = b.createModule(.{
             .root_source_file = b.path("src/loader/safetensors.zig"),
@@ -1741,6 +1748,7 @@ pub fn build(b: *std.Build) void {
     test_step.dependOn(&b.addRunArtifact(kir_tests).step);
     test_step.dependOn(&b.addRunArtifact(main_tests).step);
     test_step.dependOn(&b.addRunArtifact(elf_tests).step);
+    test_step.dependOn(&b.addRunArtifact(aql_graph_tests).step);
     test_step.dependOn(&b.addRunArtifact(st_tests).step);
     test_step.dependOn(&b.addRunArtifact(hi2_tests).step);
     test_step.dependOn(&b.addRunArtifact(hi2_v5_tests).step);

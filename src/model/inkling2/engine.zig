@@ -3066,7 +3066,7 @@ pub const ContinuousBatchEngine = struct {
         for (self.m.pager.kv.kv_pool_slices) |s| kv_b += s.size;
         var w_arena_b: u64 = self.m.arena.offset;
         var scr_b: u64 = self.p_ws.arena.offset + self.b_ws.arena.offset;
-        var aql_b: u64 = self.b_ws.graph_cache.totalVramBytes();
+        var aql_b: u64 = self.b_ws.graph_cache.totalVramBytes() + self.b_ws.split_graph_cache.totalVramBytes();
         var moe_off_b: u64 = 0;
         if (self.m.expert_pager) |*ep| {
             for (ep.core.layers) |lp| {
@@ -3084,7 +3084,7 @@ pub const ContinuousBatchEngine = struct {
             for (1..w) |r| {
                 w_arena_b += tp.models[r].arena.offset;
                 scr_b += tp.workspaces[r].arena.offset + tp.b_workspaces[r].arena.offset;
-                aql_b += tp.b_workspaces[r].graph_cache.totalVramBytes();
+                aql_b += tp.b_workspaces[r].graph_cache.totalVramBytes() + tp.b_workspaces[r].split_graph_cache.totalVramBytes();
                 for (tp.models[r].pager.kv.kv_pool_slices) |s| kv_b += s.size;
                 if (tp.models[r].expert_pager) |*ep| {
                     for (ep.core.layers) |lp| {

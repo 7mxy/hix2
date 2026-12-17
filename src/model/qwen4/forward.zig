@@ -2083,6 +2083,49 @@ pub fn submitQsaAttnReduce(
     try self.device.submitKernelEx(rk.q, rk.k.qsa_attn_reduce, .{ m_tokens, h_q, 1 }, .{ 128, 1, 1 }, 0, std.mem.asBytes(&qsa_red), null, opts);
 }
 
+/// Minimum token position at which all QSA indexer compression blocks
+/// overlapping `mrope_pos` are complete and no kernel reads the mRoPE table.
+pub fn mropeTableEndPos(mrope_pos_len: usize, compress_ratio: u32) usize {
+    const mrope_len = mrope_pos_len / 3;
+    if (mrope_len == 0) return 0;
+    const r: usize = @max(@as(usize, 1), @as(usize, compress_ratio));
+    return ((mrope_len + r - 1) / r) * r;
+}
+
+pub fn itemUsesMropeTable(it: types.BatchSeqItem, compress_ratio: u32) bool {
+    return it.pos_start < mropeTableEndPos(it.sl.mrope_pos.len, compress_ratio);
+}
+
+pub fn itemHasVisInject(it: types.BatchSeqItem) bool {
+    if (it.sl.vis_dst_pos.len == 0 or it.tokens.len == 0) return false;
+    const lo = it.pos_start;
+    const hi = it.pos_start + @as(u32, @intCast(it.tokens.len));
+    for (it.sl.vis_dst_pos) |dp| {
+        if (dp >= lo and dp < hi) return true;
+    }
+    return false;
+}
+
+pub fn canUseForwardGraph(
+    enable_graphs: bool,
+    has_qsa_ws: bool,
+    qsa_stage_active: bool,
+    items: []const types.BatchSeqItem,
+    verify_opt: ?VerifyBatchOpts,
+    compress_ratio: u32,
+) bool {
+    if (!enable_graphs or has_qsa_ws or qsa_stage_active) return false;
+    if (items.len == 0 or items.len > types.GRAPH_MAX_BATCH) return false;
+    if (verify_opt) |vo| {
+        if (items.len > 1 and vo.num_banks != 0) return false;
+    }
+    for (items) |it| {
+        if (it.tokens.len < 1 or it.tokens.len > 8 or it.sl.slot_idx >= 256) return false;
+        if (itemUsesMropeTable(it, compress_ratio) or itemHasVisInject(it)) return false;
+    }
+    return true;
+}
+
 pub fn computeQsaNumSplits(
     device: hal.DeviceHAL,
     dev_idx: u32,
@@ -3363,7 +3406,7 @@ pub fn submitLayerPle(
     ple_buf_used: u8,
     ple_e_stride: usize,
     active_capture: bool,
-    graph_cap: ?*types.Qwen4GraphEntry,
+    graph_cap: ?*aql_graph.AqlGraph,
     verify_opt: ?VerifyBatchOpts,
     ple_pre_staged: bool,
 ) !void {
@@ -3418,7 +3461,7 @@ pub fn submitLayerPle(
         };
         try self.device.submitKernelEx(rk.q, rk.k.copy_bytes_u32, .{ copy_blocks, 1, 1 }, .{ 256, 1, 1 }, 0, std.mem.asBytes(&copy_args), null, q_pipe);
         if (graph_cap) |gc| {
-            try gc.graph.recordPatch(@intCast(lw.ple_idx), @offsetOf(abi.Hix2CopyBytesU32Args, "src_va"), .ple_e_va_u64);
+            try gc.recordPatch(@intCast(lw.ple_idx), @offsetOf(abi.Hix2CopyBytesU32Args, "src_va"), .ple_e_va_u64);
         }
         break :blk stage_vram_va;
     } else ple_stage_va;
@@ -3439,7 +3482,7 @@ pub fn submitLayerPle(
         try self.device.submitKernelEx(rk.q, rk.k.ple_kv_proj, .{ ple_grid_x, 1, 1 }, .{ 256, 1, 1 }, 0, std.mem.asBytes(&pkva), null, q_pipe);
         if (graph_cap) |gc| {
             if (ple_async_active and !staged_to_vram and m_tot <= 32) {
-                try gc.graph.recordPatch(@intCast(lw.ple_idx), @offsetOf(abi.Hix2Qwen4PleKvProjArgs, "x_va"), .ple_e_va_u64);
+                try gc.recordPatch(@intCast(lw.ple_idx), @offsetOf(abi.Hix2Qwen4PleKvProjArgs, "x_va"), .ple_e_va_u64);
             }
         }
     } else if (use_fused_gemm) {
@@ -3472,11 +3515,11 @@ pub fn submitLayerPle(
         const need_gemv_patch = (graph_cap != null and ple_async_active and !staged_to_vram and m_tot <= 32);
         try submitDenseExWithMode(self, rk, ple_e_va, pw.key_proj.va, rk.scratch.ple_key.va, m_tot, HCH, ple_dim, !need_gemv_patch, key_opts);
         if (need_gemv_patch) {
-            try graph_cap.?.graph.recordPatch(@intCast(lw.ple_idx), @offsetOf(abi.Hix2DenseGemvArgs, "x_va"), .ple_e_va_u64);
+            try graph_cap.?.recordPatch(@intCast(lw.ple_idx), @offsetOf(abi.Hix2DenseGemvArgs, "x_va"), .ple_e_va_u64);
         }
         try submitDenseExWithMode(self, rk, ple_e_va, pw.value_proj.va, rk.scratch.ple_val.va, m_tot, H, ple_dim, !need_gemv_patch, val_opts);
         if (need_gemv_patch) {
-            try graph_cap.?.graph.recordPatch(@intCast(lw.ple_idx), @offsetOf(abi.Hix2DenseGemvArgs, "x_va"), .ple_e_va_u64);
+            try graph_cap.?.recordPatch(@intCast(lw.ple_idx), @offsetOf(abi.Hix2DenseGemvArgs, "x_va"), .ple_e_va_u64);
         }
     }
 
@@ -3524,7 +3567,7 @@ pub fn submitLayerPle(
                     .num_banks = vb.num_banks,
                 };
                 try self.device.submitKernelEx(rk.q, rk.k.ple_conv_add_banked, .{ conv_gx, 1, 1 }, .{ 256, 1, 1 }, 0, std.mem.asBytes(&pca_b), null, q_pipe);
-                if (graph_cap) |gc| try gc.graph.recordPatch(0, @offsetOf(abi.Hix2Qwen4PleConvAddBankedArgs, "base_bank"), .base_bank_u32);
+                if (graph_cap) |gc| try gc.recordPatch(0, @offsetOf(abi.Hix2Qwen4PleConvAddBankedArgs, "base_bank"), .base_bank_u32);
                 continue;
             }
         }
@@ -3557,7 +3600,7 @@ pub fn submitLayerGdn(
     gw: *const types.LayerGdnWeights,
     items: []const types.BatchSeqItem,
     m_tot: u32,
-    graph_cap: ?*types.Qwen4GraphEntry,
+    graph_cap: ?*aql_graph.AqlGraph,
     verify_opt: ?VerifyBatchOpts,
 ) !void {
     const mc = &self.w.mc;
@@ -3702,10 +3745,10 @@ pub fn submitLayerGdn(
         if (z_sk) {
             try submitV5DenseMatmul(self, rk, z_i8_va, z_sc_va, gw.z, rk.scratch.gdn_z.va, m_tot, vdim, false, q_pipe);
             try self.device.submitKernelEx(rk.q, conv_kern, .{ g_r_qkv, 1, 1 }, .{ 256, 1, 1 }, 0, std.mem.asBytes(&qkv_conv_args), null, q_par);
-            if (conv_vb) |vb| if (graph_cap) |gc| try gc.graph.recordBankVaPatch(@offsetOf(abi.Hix2V5GemvA8ConvSiluArgs, "conv_state_vas"), @intCast(m_tot), vb.num_banks, conv_bank_vas);
+            if (conv_vb) |vb| if (graph_cap) |gc| try gc.recordBankVaPatch(@offsetOf(abi.Hix2V5GemvA8ConvSiluArgs, "conv_state_vas"), @intCast(m_tot), vb.num_banks, conv_bank_vas);
         } else {
             try self.device.submitKernelEx(rk.q, conv_kern, .{ g_r_qkv, 1, 1 }, .{ 256, 1, 1 }, 0, std.mem.asBytes(&qkv_conv_args), null, q_pipe);
-            if (conv_vb) |vb| if (graph_cap) |gc| try gc.graph.recordBankVaPatch(@offsetOf(abi.Hix2V5GemvA8ConvSiluArgs, "conv_state_vas"), @intCast(m_tot), vb.num_banks, conv_bank_vas);
+            if (conv_vb) |vb| if (graph_cap) |gc| try gc.recordBankVaPatch(@offsetOf(abi.Hix2V5GemvA8ConvSiluArgs, "conv_state_vas"), @intCast(m_tot), vb.num_banks, conv_bank_vas);
             try submitV5DenseMatmul(self, rk, z_i8_va, z_sc_va, gw.z, rk.scratch.gdn_z.va, m_tot, vdim, false, q_par);
         }
         if (gw.z.desc0.rot_out > 1) {
@@ -3761,7 +3804,7 @@ pub fn submitLayerGdn(
                         .pad = 0,
                     };
                     try self.device.submitKernelEx(rk.q, rk.k.gdn_conv_silu_banked, .{ (c_gdn + 255) / 256, 1, 1 }, .{ 256, 1, 1 }, 0, std.mem.asBytes(&gca_b), null, gca0_opts);
-                    if (graph_cap) |gc| try gc.graph.recordPatch(0, @offsetOf(abi.Hix2Qwen4GdnConvSiluBankedArgs, "base_bank"), .base_bank_u32);
+                    if (graph_cap) |gc| try gc.recordPatch(0, @offsetOf(abi.Hix2Qwen4GdnConvSiluBankedArgs, "base_bank"), .base_bank_u32);
                 } else {
                     for (items, 0..) |it, bi| {
                         const gca = abi.Hix2Qwen4GdnConvSiluArgs{
@@ -3826,7 +3869,7 @@ pub fn submitLayerGdn(
                     .pad = 0,
                 };
                 try self.device.submitKernelEx(rk.q, rk.k.gdn_rec_norm_gate_fwht_banked, .{ h_v, 4, 1 }, .{ 256, 1, 1 }, 0, std.mem.asBytes(&rfwa_b), null, q_pipe);
-                if (graph_cap) |gc| try gc.graph.recordPatch(0, @offsetOf(abi.Hix2Qwen4GdnRecNormGateFwhtBankedArgs, "base_bank"), .base_bank_u32);
+                if (graph_cap) |gc| try gc.recordPatch(0, @offsetOf(abi.Hix2Qwen4GdnRecNormGateFwhtBankedArgs, "base_bank"), .base_bank_u32);
                 try submitV5DenseMatmul(self, rk, rk.scratch.x_i8.va, rk.scratch.x_sc.va, gw.out, rk.scratch.sub_out.va, m_tot, H, false, q_pipe);
                 try submitV5Unrot(self, rk, gw.out, rk.scratch.sub_out.va, m_tot, H, false, q_pipe);
                 return;
@@ -4062,7 +4105,7 @@ pub fn submitLayerGdn(
                     .q_scale = q_scale_gdn,
                 };
                 try self.device.submitKernelEx(rk.q, rk.k.gdn_recurrence_banked, .{ h_v, rec_y, 1 }, .{ 128, 1, 1 }, 0, std.mem.asBytes(&gra_b), null, q_pipe);
-                if (graph_cap) |gc| try gc.graph.recordPatch(0, @offsetOf(abi.Hix2Qwen4GdnRecurrenceBankedArgs, "base_bank"), .base_bank_u32);
+                if (graph_cap) |gc| try gc.recordPatch(0, @offsetOf(abi.Hix2Qwen4GdnRecurrenceBankedArgs, "base_bank"), .base_bank_u32);
             } else {
                 const gra = abi.Hix2Qwen4GdnRecurrenceArgs{
                     .qkv_va = rk.scratch.gdn_qkv.va + toff * @as(u64, c_gdn) * 2,
@@ -4151,7 +4194,7 @@ pub fn submitLayerQsa(
     items: []const types.BatchSeqItem,
     m_tot: u32,
     r: usize,
-    graph_cap: ?*types.Qwen4GraphEntry,
+    graph_cap: ?*aql_graph.AqlGraph,
     verify_opt: ?VerifyBatchOpts,
     qsa_stage_counts: ?qsa_kvstream_mod.QsaKvStream.StageCounts,
 ) !void {
@@ -4226,6 +4269,7 @@ pub fn submitLayerQsa(
         const len_i: u32 = @intCast(it.tokens.len);
         const r_sl = &rk.slots[it.sl.slot_idx];
         const ring_read_va = if (qsa_ring_vb) |vb| qsa_ring_banks[vb.base_bank] else r_sl.qsa_idx_k_ring[lw.sub_idx].va;
+        const use_mrope_tbl = itemUsesMropeTable(it, i_comp);
         const ipa = abi.Hix2Qwen4QsaIdxPrepArgs{
             .qk_idx_va = rk.scratch.qsa_idx_qk.va + toff * @as(u64, (i_h + 1) * i_d) * 2,
             .q_ln_w_va = qw.idx_q_ln.va,
@@ -4241,8 +4285,8 @@ pub fn submitLayerQsa(
             .rotary_dim = rot_dim,
             .rope_theta = mc.rope_theta,
             .eps = mc.rms_norm_eps,
-            .mrope_pos_va = if (it.sl.mrope_pos.len > 0) rk.scratch.mrope_pos.va else 0,
-            .mrope_len = @intCast(it.sl.mrope_pos.len / 3),
+            .mrope_pos_va = if (use_mrope_tbl) rk.scratch.mrope_pos.va else 0,
+            .mrope_len = if (use_mrope_tbl) @intCast(it.sl.mrope_pos.len / 3) else 0,
             .rope_delta = it.sl.rope_delta,
         };
         if (len_i > 4 and graph_cap == null and i_h == 4 and i_d == 128) {
@@ -4250,9 +4294,10 @@ pub fn submitLayerQsa(
         } else {
             try self.device.submitKernelEx(rk.q, rk.k.qsa_idx_prep, .{ len_i, i_h + 1, 1 }, .{ 128, 1, 1 }, 0, std.mem.asBytes(&ipa), null, q_par);
             if (graph_cap) |gc| {
-                try gc.graph.recordPatch(@intCast(bi), @offsetOf(abi.Hix2Qwen4QsaIdxPrepArgs, "pos_start"), .pos_u32);
+                try gc.recordPatch(@intCast(bi), @offsetOf(abi.Hix2Qwen4QsaIdxPrepArgs, "pos_start"), .pos_u32);
+                try gc.recordPatch(@intCast(bi), @offsetOf(abi.Hix2Qwen4QsaIdxPrepArgs, "rope_delta"), .rope_delta_i32);
                 if (qsa_ring_vb) |vb| {
-                    try gc.graph.recordBankVaPatch(@offsetOf(abi.Hix2Qwen4QsaIdxPrepArgs, "k_raw_ring_va"), 1, vb.num_banks, qsa_ring_banks);
+                    try gc.recordBankVaPatch(@offsetOf(abi.Hix2Qwen4QsaIdxPrepArgs, "k_raw_ring_va"), 1, vb.num_banks, qsa_ring_banks);
                 }
             }
         }
@@ -4292,14 +4337,15 @@ pub fn submitLayerQsa(
             try self.device.submitKernelEx(rk.q, rk.k.qsa_idx_ring_commit_banked, .{ 1, 1, 1 }, .{ 128, 1, 1 }, 0, std.mem.asBytes(&rc_b), null, if (q3_first and first_rc) q_pipe else q_par);
             first_rc = false;
             if (graph_cap) |gc| {
-                try gc.graph.recordPatch(@intCast(bi), @offsetOf(abi.Hix2Qwen4QsaIdxRingCommitBankedArgs, "pos_start"), .pos_u32);
-                try gc.graph.recordPatch(0, @offsetOf(abi.Hix2Qwen4QsaIdxRingCommitBankedArgs, "base_bank"), .base_bank_u32);
+                try gc.recordPatch(@intCast(bi), @offsetOf(abi.Hix2Qwen4QsaIdxRingCommitBankedArgs, "pos_start"), .pos_u32);
+                try gc.recordPatch(0, @offsetOf(abi.Hix2Qwen4QsaIdxRingCommitBankedArgs, "base_bank"), .base_bank_u32);
             }
             continue;
         }
         if (len_i > 4 and graph_cap == null and ((it.pos_start + len_i) % i_comp) == 0) {
             continue;
         }
+        const use_mrope_tbl_rc = itemUsesMropeTable(it, i_comp);
         const rc_ipa = abi.Hix2Qwen4QsaIdxPrepArgs{
             .qk_idx_va = rk.scratch.qsa_idx_qk.va + toff * @as(u64, (i_h + 1) * i_d) * 2,
             .q_ln_w_va = qw.idx_q_ln.va,
@@ -4315,13 +4361,16 @@ pub fn submitLayerQsa(
             .rotary_dim = rot_dim,
             .rope_theta = mc.rope_theta,
             .eps = mc.rms_norm_eps,
-            .mrope_pos_va = if (it.sl.mrope_pos.len > 0) rk.scratch.mrope_pos.va else 0,
-            .mrope_len = @intCast(it.sl.mrope_pos.len / 3),
+            .mrope_pos_va = if (use_mrope_tbl_rc) rk.scratch.mrope_pos.va else 0,
+            .mrope_len = if (use_mrope_tbl_rc) @intCast(it.sl.mrope_pos.len / 3) else 0,
             .rope_delta = it.sl.rope_delta,
         };
         try self.device.submitKernelEx(rk.q, rk.k.qsa_idx_ring_commit, .{ 1, 1, 1 }, .{ 128, 1, 1 }, 0, std.mem.asBytes(&rc_ipa), null, if (q3_first and first_rc) q_pipe else q_par);
         first_rc = false;
-        if (graph_cap) |gc| try gc.graph.recordPatch(@intCast(bi), @offsetOf(abi.Hix2Qwen4QsaIdxPrepArgs, "pos_start"), .pos_u32);
+        if (graph_cap) |gc| {
+            try gc.recordPatch(@intCast(bi), @offsetOf(abi.Hix2Qwen4QsaIdxPrepArgs, "pos_start"), .pos_u32);
+            try gc.recordPatch(@intCast(bi), @offsetOf(abi.Hix2Qwen4QsaIdxPrepArgs, "rope_delta"), .rope_delta_i32);
+        }
     }
 
     if (r == 0 and self.qsa_ws != null) {
@@ -4365,6 +4414,7 @@ pub fn submitLayerQsa(
             const r_sl = &rk.slots[it.sl.slot_idx];
             const qsa_bt_va = kp.block_table_slices[lw.sub_idx].va +
                 @as(u64, it.sl.slot_idx) * max_blks_per_seq * 4;
+            const use_mrope_tbl_q = itemUsesMropeTable(it, i_comp);
             const qpa = abi.Hix2Qwen4QsaPrepArgs{
                 .q_gate_va = rk.scratch.qsa_q_gate.va + toff * @as(u64, h_q * 2 * D) * 2,
                 .k_va = rk.scratch.qsa_k.va + toff * @as(u64, h_kv * D) * 2,
@@ -4385,8 +4435,8 @@ pub fn submitLayerQsa(
                 .rope_theta = mc.rope_theta,
                 .eps = mc.rms_norm_eps,
                 .kv_mode = @backingInt(self.cfg.kv_mode),
-                .mrope_pos_va = if (it.sl.mrope_pos.len > 0) rk.scratch.mrope_pos.va else 0,
-                .mrope_len = @intCast(it.sl.mrope_pos.len / 3),
+                .mrope_pos_va = if (use_mrope_tbl_q) rk.scratch.mrope_pos.va else 0,
+                .mrope_len = if (use_mrope_tbl_q) @intCast(it.sl.mrope_pos.len / 3) else 0,
                 .rope_delta = it.sl.rope_delta,
                 .kv_host_pool_va = qsa_host_kv_va,
                 .kv_res_va = qsa_kv_res_va,
@@ -4394,7 +4444,10 @@ pub fn submitLayerQsa(
                 .kv_stream_slots = qsa_stream_slots,
             };
             try self.device.submitKernelEx(rk.q, rk.k.qsa_prep, .{ len_i, h_q + h_kv, 1 }, .{ 128, 1, 1 }, 0, std.mem.asBytes(&qpa), null, if (bi == 0) q_pipe else q_par);
-            if (graph_cap) |gc| try gc.graph.recordPatch(@intCast(bi), @offsetOf(abi.Hix2Qwen4QsaPrepArgs, "pos_start"), .pos_u32);
+            if (graph_cap) |gc| {
+                try gc.recordPatch(@intCast(bi), @offsetOf(abi.Hix2Qwen4QsaPrepArgs, "pos_start"), .pos_u32);
+                try gc.recordPatch(@intCast(bi), @offsetOf(abi.Hix2Qwen4QsaPrepArgs, "rope_delta"), .rope_delta_i32);
+            }
 
             const seq_len_total_i: u32 = it.pos_start + len_i;
             if (seq_len_total_i > eff_budget) {
@@ -4433,8 +4486,8 @@ pub fn submitLayerQsa(
                 } else {
                     try self.device.submitKernelEx(rk.q, rk.k.qsa_idx_topk, .{ len_i, 1, 1 }, .{ 256, 1, 1 }, 0, std.mem.asBytes(&tka), null, q_par);
                     if (graph_cap) |gc| {
-                        try gc.graph.recordPatch(@intCast(bi), @offsetOf(abi.Hix2Qwen4QsaIdxTopkArgs, "pos_start"), .pos_u32);
-                        try gc.graph.recordPatch(@intCast(bi), @offsetOf(abi.Hix2Qwen4QsaIdxTopkArgs, "seq_len_total"), .seq_len_u32);
+                        try gc.recordPatch(@intCast(bi), @offsetOf(abi.Hix2Qwen4QsaIdxTopkArgs, "pos_start"), .pos_u32);
+                        try gc.recordPatch(@intCast(bi), @offsetOf(abi.Hix2Qwen4QsaIdxTopkArgs, "seq_len_total"), .seq_len_u32);
                     }
                 }
             }
@@ -4713,7 +4766,7 @@ pub fn submitLayerQsa(
                 false,
                 split_tok_cursor,
                 if (first_attn) q_pipe else q_par,
-                if (graph_cap) |gc| &gc.graph else null,
+                graph_cap,
                 bi,
                 @intCast(items.len),
             );
@@ -4804,7 +4857,7 @@ fn markRank0Phase(
     self: anytype,
     phase: prof_mod.PhaseId,
     emit_phase: bool,
-    graph_entry0: ?*types.Qwen4GraphEntry,
+    graph0: ?*aql_graph.AqlGraph,
 ) !void {
     if (emit_phase) {
         if (self.prof) |p| {
@@ -4812,8 +4865,8 @@ fn markRank0Phase(
                 try self.device.submitBarrierEx(self.rankAt(0).q, &.{}, ps, .{ .barrier = false, .acquire = .none, .release = .agent, .suppress_doorbell = true });
             }
         }
-    } else if (graph_entry0) |ge| {
-        try ge.graph.markPhase(@intFromEnum(phase));
+    } else if (graph0) |g| {
+        try g.markPhase(@intFromEnum(phase));
     }
 }
 
@@ -4875,32 +4928,70 @@ fn submitSteerSite(
     }
 }
 
-pub fn submitLayerMoe(
+const MoePreRouterState = struct {
+    sh_states: [abi.HIX2_TP_MAX_WORLD]SharedStage = @splat(.fwht_in),
+    early_fwht_w13: [abi.HIX2_TP_MAX_WORLD]bool = @splat(false),
+};
+
+fn computeLayerMoeNextHcReady(
     self: anytype,
     l: usize,
     m_tot: u32,
     w: usize,
-    sub_out_vas: *const [abi.HIX2_TP_MAX_WORLD]u64,
     is_last_layer: bool,
     next_has_ple: bool,
     next_attn_norm_va: u64,
-    emit_phase: bool,
-    graph_entry0: ?*types.Qwen4GraphEntry,
     steer_ctx: SteerStepCtx,
-    io_slot: u8,
-) !NextHcReady {
+) NextHcReady {
     _ = is_last_layer;
+    const num_layers = self.w.layers.len;
+    const steer_ffn_here = steer_ctx.active and self.steer.?.plan.hook_point == .ffn_out_pre_residual and self.steer.?.plan.layer_active[l];
+    if (w == 1 and !steer_ffn_here) {
+        const next_norm: u64 = if (!next_has_ple) next_attn_norm_va else 0;
+        return .{ .s_hat = (next_norm != 0) };
+    }
+    const use_hc_sharded = (w > 1) and (self.w.sh.hc_sharded or (self.hc_hybrid_enabled and self.w.sh.hc_hybrid and ((m_tot > 32) or (m_tot >= 12 and self.cfg.max_chunk > 32))));
+    const use_hc_shard_up = use_hc_sharded and (self.w.sh.hc_sharded or self.hc_up_shard_enabled);
+    const fuse_next_norm = if (w == 1)
+        (!next_has_ple and next_attn_norm_va != 0)
+    else
+        ((l + 1 < num_layers) and !next_has_ple and (next_attn_norm_va != 0));
+    var next_prequant = fuse_next_norm and (l + 1 < num_layers);
+    var next_skip_shat_f16 = next_prequant;
+    if (next_prequant) {
+        for (0..w) |r| {
+            const rk = self.rankAt(r);
+            const next_hc = rk.w.layers[l + 1].attn_hc;
+            if (!canUseFusedHcCombineNormQuantInj(rk, m_tot, next_hc, use_hc_sharded)) {
+                next_prequant = false;
+                next_skip_shat_f16 = false;
+                break;
+            }
+            if (!canUseHcUpShatI8(rk, m_tot, next_hc, use_hc_sharded, use_hc_shard_up)) {
+                next_skip_shat_f16 = false;
+            }
+        }
+    }
+    const next_precomp_inj = next_prequant and (self.rankAt(0).w.layers[l + 1].attn_hc.inj.va != 0);
+    return .{ .s_hat = fuse_next_norm, .s_hat_i8 = next_prequant, .inj = next_precomp_inj, .s_hat_skip_f16 = next_skip_shat_f16 };
+}
+
+fn submitLayerMoePreRouter(
+    self: anytype,
+    l: usize,
+    m_tot: u32,
+    w: usize,
+    emit_phase: bool,
+    graph0: ?*aql_graph.AqlGraph,
+    defer_shared_and_drain: bool,
+) !MoePreRouterState {
     const mc = &self.w.mc;
     const H: u32 = mc.hidden_size;
-    const HC: u32 = mc.hc_count;
-    const inv_hc: f32 = 1.0 / @as(f32, @floatFromInt(HC));
     const top_k: u32 = mc.num_experts_per_tok;
     const n_exp: u32 = mc.n_routed_experts;
     const num_layers = self.w.layers.len;
 
-    var sh_states: [abi.HIX2_TP_MAX_WORLD]SharedStage = @splat(.fwht_in);
-    var early_fwht_w13: [abi.HIX2_TP_MAX_WORLD]bool = @splat(false);
-    const pairs: u32 = m_tot * top_k;
+    var state = MoePreRouterState{};
     const want_lookahead = self.cfg.moe_lookahead and (m_tot == 1) and (l + 1 < num_layers);
     var mlp_s_hat_vas: [abi.HIX2_TP_MAX_WORLD]u64 = @splat(0);
     var mlp_down_vas: [abi.HIX2_TP_MAX_WORLD]u64 = @splat(0);
@@ -4947,7 +5038,7 @@ pub fn submitLayerMoe(
         }
     }
     try submitHcDownUpAllRanksOpt(self, w, m_tot, mlp_s_hat_vas[0..w], mlp_down_vas[0..w], mlp_down_i8_vas[0..w], mlp_down_sc_vas[0..w], mlp_inj_vas[0..w], mlp_up_vas[0..w], mlp_up_i8_vas[0..w], mlp_up_sc_vas[0..w], mlp_out_vas[0..w], mlp_prequant, mlp_precomp_inj, mlp_skip_shat_f16);
-    try markRank0Phase(self, .hc_in, emit_phase, graph_entry0);
+    try markRank0Phase(self, .hc_in, emit_phase, graph0);
     for (0..w) |r| {
         const rk = self.rankAt(r);
         const lw = &rk.w.layers[l];
@@ -4981,22 +5072,24 @@ pub fn submitLayerMoe(
                 };
                 try self.device.submitKernelEx(rk.q, rk.k.router_topk8, .{ 1, 1, 1 }, .{ 256, 1, 1 }, 0, std.mem.asBytes(&pra), null, q_par);
             }
-            try advanceSharedExpert(self, rk, &sh_states[r], lw.moe, m_tot, q_par);
-            if (!lw.moe.w13.needs_pair_quant) {
-                if (lw.moe.w13.isFitq()) {
-                    try submitFitqQuantA8(self, rk, rk.scratch.blk_in.va, lw.moe.w13, rk.scratch.x_i8.va, rk.scratch.x_sc.va, rk.scratch.x_sum.va, m_tot, H, H, q_par);
-                } else if (lw.moe.w13.isGgml()) {
-                    try submitGgmlQuantA8(self, rk, rk.scratch.blk_in.va, rk.scratch.x_i8.va, rk.scratch.x_sc.va, rk.scratch.x_sum.va, m_tot, H, abi.HIX2_ACT_SWIGLU_NONE, H, q_par);
-                } else {
-                    try submitV5FwhtQuant(self, rk, rk.scratch.blk_in.va, lw.moe.w13, rk.scratch.x_i8.va, rk.scratch.x_sc.va, m_tot, q_par);
+            if (!defer_shared_and_drain) {
+                try advanceSharedExpert(self, rk, &state.sh_states[r], lw.moe, m_tot, q_par);
+                if (!lw.moe.w13.needs_pair_quant) {
+                    if (lw.moe.w13.isFitq()) {
+                        try submitFitqQuantA8(self, rk, rk.scratch.blk_in.va, lw.moe.w13, rk.scratch.x_i8.va, rk.scratch.x_sc.va, rk.scratch.x_sum.va, m_tot, H, H, q_par);
+                    } else if (lw.moe.w13.isGgml()) {
+                        try submitGgmlQuantA8(self, rk, rk.scratch.blk_in.va, rk.scratch.x_i8.va, rk.scratch.x_sc.va, rk.scratch.x_sum.va, m_tot, H, abi.HIX2_ACT_SWIGLU_NONE, H, q_par);
+                    } else {
+                        try submitV5FwhtQuant(self, rk, rk.scratch.blk_in.va, lw.moe.w13, rk.scratch.x_i8.va, rk.scratch.x_sc.va, m_tot, q_par);
+                    }
+                    state.early_fwht_w13[r] = true;
                 }
-                early_fwht_w13[r] = true;
+                try self.device.submitBarrier(rk.q, &.{}, rk.drain_sig);
+                while (state.sh_states[r] != .done) {
+                    try advanceSharedExpert(self, rk, &state.sh_states[r], lw.moe, m_tot, q_pipe);
+                }
+                self.device.flushQueue(rk.q);
             }
-            try self.device.submitBarrier(rk.q, &.{}, rk.drain_sig);
-            while (sh_states[r] != .done) {
-                try advanceSharedExpert(self, rk, &sh_states[r], lw.moe, m_tot, q_pipe);
-            }
-            self.device.flushQueue(rk.q);
         } else if (n_exp <= 512 and @as(u64, m_tot) * n_exp * 4 <= rk.scratch.r_out.size and (m_tot <= 16 or (H & 7) == 0)) {
             if (m_tot <= 32 or (H & 7) != 0) {
                 const rl = abi.Hix2Qwen4RouterLogitsArgs{
@@ -5023,7 +5116,7 @@ pub fn submitLayerMoe(
                 }};
                 _ = try submitDenseExSplitK(self, rk, m_tot, H, &rtr_seg, null, q_pipe);
             }
-            try advanceSharedExpert(self, rk, &sh_states[r], lw.moe, m_tot, q_par);
+            try advanceSharedExpert(self, rk, &state.sh_states[r], lw.moe, m_tot, q_par);
             if (!lw.moe.w13.needs_pair_quant) {
                 if (lw.moe.w13.isFitq()) {
                     try submitFitqQuantA8(self, rk, rk.scratch.blk_in.va, lw.moe.w13, rk.scratch.x_i8.va, rk.scratch.x_sc.va, rk.scratch.x_sum.va, m_tot, H, H, q_par);
@@ -5032,7 +5125,7 @@ pub fn submitLayerMoe(
                 } else {
                     try submitV5FwhtQuant(self, rk, rk.scratch.blk_in.va, lw.moe.w13, rk.scratch.x_i8.va, rk.scratch.x_sc.va, m_tot, q_par);
                 }
-                early_fwht_w13[r] = true;
+                state.early_fwht_w13[r] = true;
             }
             const rs = abi.Hix2Qwen4RouterSelectArgs{
                 .logits_va = rk.scratch.r_out.va,
@@ -5050,7 +5143,7 @@ pub fn submitLayerMoe(
             } else {
                 try self.device.submitKernelEx(rk.q, rk.k.router_select, .{ m_tot, 1, 1 }, .{ 32, 1, 1 }, 0, std.mem.asBytes(&rs), null, q_pipe);
             }
-            try advanceSharedExpert(self, rk, &sh_states[r], lw.moe, m_tot, q_par);
+            try advanceSharedExpert(self, rk, &state.sh_states[r], lw.moe, m_tot, q_par);
         } else {
             const ra = abi.Hix2Qwen4RouterTopk8Args{
                 .x_va = rk.scratch.blk_in.va,
@@ -5065,7 +5158,7 @@ pub fn submitLayerMoe(
                 .pad = 0,
             };
             try self.device.submitKernelEx(rk.q, rk.k.router_topk8, .{ m_tot, 1, 1 }, .{ 256, 1, 1 }, 0, std.mem.asBytes(&ra), null, q_pipe);
-            try advanceSharedExpert(self, rk, &sh_states[r], lw.moe, m_tot, q_par);
+            try advanceSharedExpert(self, rk, &state.sh_states[r], lw.moe, m_tot, q_par);
             if (!lw.moe.w13.needs_pair_quant) {
                 if (lw.moe.w13.isFitq()) {
                     try submitFitqQuantA8(self, rk, rk.scratch.blk_in.va, lw.moe.w13, rk.scratch.x_i8.va, rk.scratch.x_sc.va, rk.scratch.x_sum.va, m_tot, H, H, q_par);
@@ -5074,152 +5167,195 @@ pub fn submitLayerMoe(
                 } else {
                     try submitV5FwhtQuant(self, rk, rk.scratch.blk_in.va, lw.moe.w13, rk.scratch.x_i8.va, rk.scratch.x_sc.va, m_tot, q_par);
                 }
-                early_fwht_w13[r] = true;
+                state.early_fwht_w13[r] = true;
             }
         }
     }
+    return state;
+}
 
-    var need_sub_batches = false;
-    var hybrid_handled = false;
-    if (self.w.expert_pager) |*ep0| {
+const PagedExpertsResult = enum {
+    all_resident,
+    need_sub_batches,
+    hybrid_handled,
+};
+
+fn preparePagedLayerExperts(
+    self: anytype,
+    l: usize,
+    m_tot: u32,
+    w: usize,
+    state: *MoePreRouterState,
+) !PagedExpertsResult {
+    const mc = &self.w.mc;
+    const H: u32 = mc.hidden_size;
+    const top_k: u32 = mc.num_experts_per_tok;
+    const pairs: u32 = m_tot * top_k;
+    const num_layers = self.w.layers.len;
+    const want_lookahead = self.cfg.moe_lookahead and (m_tot == 1) and (l + 1 < num_layers);
+    const ep0 = &(self.w.expert_pager.?);
+    for (0..w) |r| {
+        const rk = self.rankAt(r);
+        try self.device.waitSignal(rk.q, rk.drain_sig, 10_000_000_000);
+    }
+    try self.device.copyD2H(std.mem.sliceAsBytes(self.host_rids[0..pairs]), self.scratch_arena.buf, self.scratch.rids.offset);
+    if (want_lookahead) {
+        try self.device.copyD2H(std.mem.sliceAsBytes(self.host_pred_rids[0..top_k]), self.scratch_arena.buf, self.scratch.pred_rids.offset);
+    }
+
+    const try_hybrid = (w == 1) and (m_tot == 1) and (top_k <= 16) and
+        (self.moe_cpu_pool != null) and (self.moe_cpu_vt != null) and
+        (self.moe_cold_ws != null) and (self.moe_hybrid_host_buf != null) and
+        (!self.rankAt(0).w.layers[l].moe.w13.isV6()) and (!self.rankAt(0).w.layers[l].moe.w13.isGgml()) and (!self.rankAt(0).w.layers[l].moe.w13.isFitq());
+
+    if (try_hybrid) {
+        const rk = self.rankAt(0);
+        const lw = &rk.w.layers[l];
+        ep0.pollLayerCompletions(l);
+
+        const route = ep0.partitionHybridRoute(l, self.host_rids[0..top_k]);
+        const n_gpu = route.n_gpu;
+        const n_cold = route.n_cold;
+
+        // Disk staging for GPU misses can reclaim clean unpinned RAM slabs, so use the
+        // ordinary batched GPU path whenever any routed expert needs disk staging.
+        if (n_cold > 0 and !route.has_disk_miss) {
+            const hyb_buf = self.moe_hybrid_host_buf.?;
+            const hp = hyb_buf.host_ptr.?;
+            const h_bytes: usize = @as(usize, H) * 2;
+            const blk_host_bytes = hp[0..h_bytes];
+            const cold_out_off = std.mem.alignForward(usize, h_bytes + 64, 64);
+            const cold_out_u16: [*]u16 = @ptrCast(@alignCast(hp + cold_out_off));
+
+            var orig_rwts: [16]f32 = undefined;
+            try self.device.copyD2H(blk_host_bytes, rk.scratch_arena.buf, rk.scratch.blk_in.offset);
+            try self.device.copyD2H(std.mem.sliceAsBytes(orig_rwts[0..top_k]), rk.scratch_arena.buf, rk.scratch.rwts.offset);
+
+            if (n_gpu > 0) {
+                const gpu_uniq_n = types.dedupU32Into(route.gpu_eids[0..n_gpu], self.host_uniq_eids);
+                try ep0.prepareLayerExpertsEx(l, self.host_uniq_eids[0..gpu_uniq_n], rk.q, false);
+
+                var re_rids: [16]u32 = undefined;
+                var re_rwts: [16]f32 = undefined;
+                for (0..n_gpu) |gi| {
+                    re_rids[gi] = route.gpu_eids[gi];
+                    re_rwts[gi] = orig_rwts[route.gpu_orig_k[gi]];
+                }
+                for (0..n_cold) |ci| {
+                    re_rids[n_gpu + ci] = route.cold_eids[ci];
+                    re_rwts[n_gpu + ci] = orig_rwts[route.cold_orig_k[ci]];
+                }
+                try self.device.copyH2D(rk.scratch_arena.buf, rk.scratch.rids.offset, std.mem.sliceAsBytes(re_rids[0..top_k]));
+                try self.device.copyH2D(rk.scratch_arena.buf, rk.scratch.rwts.offset, std.mem.sliceAsBytes(re_rwts[0..top_k]));
+                try submitRoutedMoe(
+                    self,
+                    rk,
+                    lw,
+                    rk.scratch.blk_in.va,
+                    rk.scratch.rids.va,
+                    rk.scratch.r_out.va,
+                    1,
+                    @intCast(n_gpu),
+                    &state.sh_states[0],
+                    state.early_fwht_w13[0],
+                    false,
+                );
+                self.device.flushQueue(rk.q);
+            } else {
+                ep0.unpinLayer(l);
+                var re_rwts: [16]f32 = undefined;
+                for (0..n_cold) |ci| {
+                    re_rwts[ci] = orig_rwts[route.cold_orig_k[ci]];
+                }
+                try self.device.copyH2D(rk.scratch_arena.buf, rk.scratch.rwts.offset, std.mem.sliceAsBytes(re_rwts[0..top_k]));
+                while (state.sh_states[0] != .done) {
+                    try advanceSharedExpert(self, rk, &state.sh_states[0], lw.moe, 1, q_pipe);
+                }
+                self.device.flushQueue(rk.q);
+            }
+
+            if (want_lookahead) {
+                try ep0.prefetchLayerExperts(l + 1, self.host_pred_rids[0..top_k]);
+            }
+
+            var specs: [16]cpu_moe.ColdKFirstExpertSpec = undefined;
+            for (0..n_cold) |ci| {
+                const meta = ep0.getExpertMeta(l, route.cold_eids[ci]);
+                const slab_va: u64 = @intFromPtr(route.cold_slabs[ci].ptr);
+                specs[ci] = .{
+                    .d13 = meta.makeDescW13(slab_va),
+                    .d2 = meta.makeDescW2(slab_va),
+                };
+            }
+            const blk_host_u16: [*]const u16 = @ptrCast(@alignCast(hp));
+            cpu_moe.computeColdExpertsHi2V5KFirst(
+                self.moe_cpu_pool.?,
+                self.moe_cpu_vt.?,
+                blk_host_u16,
+                specs[0..n_cold],
+                &(self.moe_cold_ws.?),
+                cold_out_u16,
+            );
+
+            const cold_bytes = @as(usize, n_cold) * h_bytes;
+            const r_out_off = rk.scratch.r_out.offset + @as(usize, n_gpu) * h_bytes;
+            try self.device.copyH2D(rk.scratch_arena.buf, r_out_off, hp[cold_out_off .. cold_out_off + cold_bytes]);
+
+            for (0..n_cold) |ci| {
+                _ = try ep0.recordColdMissAndMaybePromote(l, route.cold_eids[ci], self.cfg.moe_cpu_promote_hits);
+            }
+            return .hybrid_handled;
+        }
+    }
+
+    const uniq_n = types.dedupU32Into(self.host_rids[0..pairs], self.host_uniq_eids);
+    if (uniq_n <= ep0.layerVramSlots(l)) {
+        const is_scan = (m_tot > 4);
         for (0..w) |r| {
             const rk = self.rankAt(r);
-            try self.device.waitSignal(rk.q, rk.drain_sig, 10_000_000_000);
-        }
-        try self.device.copyD2H(std.mem.sliceAsBytes(self.host_rids[0..pairs]), self.scratch_arena.buf, self.scratch.rids.offset);
-        if (want_lookahead) {
-            try self.device.copyD2H(std.mem.sliceAsBytes(self.host_pred_rids[0..top_k]), self.scratch_arena.buf, self.scratch.pred_rids.offset);
-        }
-
-        const try_hybrid = (w == 1) and (m_tot == 1) and (top_k <= 16) and
-            (self.moe_cpu_pool != null) and (self.moe_cpu_vt != null) and
-            (self.moe_cold_ws != null) and (self.moe_hybrid_host_buf != null) and
-            (!self.rankAt(0).w.layers[l].moe.w13.isV6()) and (!self.rankAt(0).w.layers[l].moe.w13.isGgml()) and (!self.rankAt(0).w.layers[l].moe.w13.isFitq());
-
-        var used_hybrid = false;
-        if (try_hybrid) {
-            const rk = self.rankAt(0);
-            const lw = &rk.w.layers[l];
-            ep0.pollLayerCompletions(l);
-
-            const route = ep0.partitionHybridRoute(l, self.host_rids[0..top_k]);
-            const n_gpu = route.n_gpu;
-            const n_cold = route.n_cold;
-
-            // Disk staging for GPU misses can reclaim clean unpinned RAM slabs, so use the
-            // ordinary batched GPU path whenever any routed expert needs disk staging.
-            if (n_cold > 0 and !route.has_disk_miss) {
-                used_hybrid = true;
-                hybrid_handled = true;
-
-                const hyb_buf = self.moe_hybrid_host_buf.?;
-                const hp = hyb_buf.host_ptr.?;
-                const h_bytes: usize = @as(usize, H) * 2;
-                const blk_host_bytes = hp[0..h_bytes];
-                const cold_out_off = std.mem.alignForward(usize, h_bytes + 64, 64);
-                const cold_out_u16: [*]u16 = @ptrCast(@alignCast(hp + cold_out_off));
-
-                var orig_rwts: [16]f32 = undefined;
-                try self.device.copyD2H(blk_host_bytes, rk.scratch_arena.buf, rk.scratch.blk_in.offset);
-                try self.device.copyD2H(std.mem.sliceAsBytes(orig_rwts[0..top_k]), rk.scratch_arena.buf, rk.scratch.rwts.offset);
-
-                if (n_gpu > 0) {
-                    const gpu_uniq_n = types.dedupU32Into(route.gpu_eids[0..n_gpu], self.host_uniq_eids);
-                    try ep0.prepareLayerExpertsEx(l, self.host_uniq_eids[0..gpu_uniq_n], rk.q, false);
-
-                    var re_rids: [16]u32 = undefined;
-                    var re_rwts: [16]f32 = undefined;
-                    for (0..n_gpu) |gi| {
-                        re_rids[gi] = route.gpu_eids[gi];
-                        re_rwts[gi] = orig_rwts[route.gpu_orig_k[gi]];
-                    }
-                    for (0..n_cold) |ci| {
-                        re_rids[n_gpu + ci] = route.cold_eids[ci];
-                        re_rwts[n_gpu + ci] = orig_rwts[route.cold_orig_k[ci]];
-                    }
-                    try self.device.copyH2D(rk.scratch_arena.buf, rk.scratch.rids.offset, std.mem.sliceAsBytes(re_rids[0..top_k]));
-                    try self.device.copyH2D(rk.scratch_arena.buf, rk.scratch.rwts.offset, std.mem.sliceAsBytes(re_rwts[0..top_k]));
-                    try submitRoutedMoe(
-                        self,
-                        rk,
-                        lw,
-                        rk.scratch.blk_in.va,
-                        rk.scratch.rids.va,
-                        rk.scratch.r_out.va,
-                        1,
-                        @intCast(n_gpu),
-                        &sh_states[0],
-                        early_fwht_w13[0],
-                        false,
-                    );
-                    self.device.flushQueue(rk.q);
-                } else {
-                    ep0.unpinLayer(l);
-                    var re_rwts: [16]f32 = undefined;
-                    for (0..n_cold) |ci| {
-                        re_rwts[ci] = orig_rwts[route.cold_orig_k[ci]];
-                    }
-                    try self.device.copyH2D(rk.scratch_arena.buf, rk.scratch.rwts.offset, std.mem.sliceAsBytes(re_rwts[0..top_k]));
-                    while (sh_states[0] != .done) {
-                        try advanceSharedExpert(self, rk, &sh_states[0], lw.moe, 1, q_pipe);
-                    }
-                    self.device.flushQueue(rk.q);
-                }
-
-                if (want_lookahead) {
-                    try ep0.prefetchLayerExperts(l + 1, self.host_pred_rids[0..top_k]);
-                }
-
-                var specs: [16]cpu_moe.ColdKFirstExpertSpec = undefined;
-                for (0..n_cold) |ci| {
-                    const meta = ep0.getExpertMeta(l, route.cold_eids[ci]);
-                    const slab_va: u64 = @intFromPtr(route.cold_slabs[ci].ptr);
-                    specs[ci] = .{
-                        .d13 = meta.makeDescW13(slab_va),
-                        .d2 = meta.makeDescW2(slab_va),
-                    };
-                }
-                const blk_host_u16: [*]const u16 = @ptrCast(@alignCast(hp));
-                cpu_moe.computeColdExpertsHi2V5KFirst(
-                    self.moe_cpu_pool.?,
-                    self.moe_cpu_vt.?,
-                    blk_host_u16,
-                    specs[0..n_cold],
-                    &(self.moe_cold_ws.?),
-                    cold_out_u16,
-                );
-
-                const cold_bytes = @as(usize, n_cold) * h_bytes;
-                const r_out_off = rk.scratch.r_out.offset + @as(usize, n_gpu) * h_bytes;
-                try self.device.copyH2D(rk.scratch_arena.buf, r_out_off, hp[cold_out_off .. cold_out_off + cold_bytes]);
-
-                for (0..n_cold) |ci| {
-                    _ = try ep0.recordColdMissAndMaybePromote(l, route.cold_eids[ci], self.cfg.moe_cpu_promote_hits);
-                }
+            var ep_r = &(rk.w.expert_pager.?);
+            try ep_r.prepareLayerExpertsEx(l, self.host_uniq_eids[0..uniq_n], rk.q, is_scan);
+            if (want_lookahead) {
+                try ep_r.prefetchLayerExperts(l + 1, self.host_pred_rids[0..top_k]);
             }
         }
-
-        if (!used_hybrid) {
-            const uniq_n = types.dedupU32Into(self.host_rids[0..pairs], self.host_uniq_eids);
-            if (uniq_n <= ep0.layerVramSlots(l)) {
-                const is_scan = (m_tot > 4);
-                for (0..w) |r| {
-                    const rk = self.rankAt(r);
-                    var ep_r = &(rk.w.expert_pager.?);
-                    try ep_r.prepareLayerExpertsEx(l, self.host_uniq_eids[0..uniq_n], rk.q, is_scan);
-                    if (want_lookahead) {
-                        try ep_r.prefetchLayerExperts(l + 1, self.host_pred_rids[0..top_k]);
-                    }
-                }
-            } else {
-                need_sub_batches = true;
-            }
-        }
+        return .all_resident;
     }
+    return .need_sub_batches;
+}
 
-    if (hybrid_handled) {
-        // Hybrid step already launched GPU resident experts and staged CPU cold outputs into r_out.
-    } else if (need_sub_batches) {
+fn finishLayerMoePostRouter(
+    self: anytype,
+    l: usize,
+    m_tot: u32,
+    w: usize,
+    sub_out_vas: *const [abi.HIX2_TP_MAX_WORLD]u64,
+    is_last_layer: bool,
+    next_has_ple: bool,
+    next_attn_norm_va: u64,
+    emit_phase: bool,
+    graph0: ?*aql_graph.AqlGraph,
+    steer_ctx: SteerStepCtx,
+    io_slot: u8,
+    state: *MoePreRouterState,
+    paged_res: PagedExpertsResult,
+) !NextHcReady {
+    const mc = &self.w.mc;
+    const H: u32 = mc.hidden_size;
+    const HC: u32 = mc.hc_count;
+    const inv_hc: f32 = 1.0 / @as(f32, @floatFromInt(HC));
+    const top_k: u32 = mc.num_experts_per_tok;
+    const n_exp: u32 = mc.n_routed_experts;
+    const num_layers = self.w.layers.len;
+    const pairs: u32 = m_tot * top_k;
+    const use_hc_sharded = (w > 1) and (self.w.sh.hc_sharded or (self.hc_hybrid_enabled and self.w.sh.hc_hybrid and ((m_tot > 32) or (m_tot >= 12 and self.cfg.max_chunk > 32))));
+    const use_hc_shard_up = use_hc_sharded and (self.w.sh.hc_sharded or self.hc_up_shard_enabled);
+
+    switch (paged_res) {
+        .hybrid_handled => {
+            // Hybrid step already launched GPU resident experts and staged CPU cold outputs into r_out.
+        },
+        .need_sub_batches => {
         const slot_budget = self.w.expert_pager.?.layerVramSlots(l);
         var seen_bits: [16]u64 = @splat(0);
         var t_start: usize = 0;
@@ -5262,17 +5398,19 @@ pub fn submitLayerMoe(
         for (0..w) |r| {
             const rk = self.rankAt(r);
             const lw = &rk.w.layers[l];
-            while (sh_states[r] != .done) {
-                try advanceSharedExpert(self, rk, &sh_states[r], lw.moe, m_tot, q_pipe);
+            while (state.sh_states[r] != .done) {
+                try advanceSharedExpert(self, rk, &state.sh_states[r], lw.moe, m_tot, q_pipe);
             }
         }
-    } else {
-        for (0..w) |r| {
-            const rk = self.rankAt(r);
-            const lw = &rk.w.layers[l];
-            const defer_w2_unrot = canDeferW2Unrot(w, false, rk, lw, H, top_k);
-            try submitRoutedMoe(self, rk, lw, rk.scratch.blk_in.va, rk.scratch.rids.va, rk.scratch.r_out.va, m_tot, pairs, &sh_states[r], early_fwht_w13[r], defer_w2_unrot);
-        }
+        },
+        .all_resident => {
+            for (0..w) |r| {
+                const rk = self.rankAt(r);
+                const lw = &rk.w.layers[l];
+                const defer_w2_unrot = canDeferW2Unrot(w, false, rk, lw, H, top_k);
+                try submitRoutedMoe(self, rk, lw, rk.scratch.blk_in.va, rk.scratch.rids.va, rk.scratch.r_out.va, m_tot, pairs, &state.sh_states[r], state.early_fwht_w13[r], defer_w2_unrot);
+            }
+        },
     }
 
     const steer_ffn_here = steer_ctx.active and self.steer.?.plan.hook_point == .ffn_out_pre_residual and self.steer.?.plan.layer_active[l];
@@ -5310,13 +5448,13 @@ pub fn submitLayerMoe(
         } else {
             try self.device.submitKernelEx(rk.q, rk.k.moe_hc_combine_norm, .{ m_tot, HC, 1 }, .{ 256, 1, 1 }, 0, std.mem.asBytes(&mhcna), null, q_pipe);
         }
-        return .{ .s_hat = (next_norm != 0) };
+        return computeLayerMoeNextHcReady(self, l, m_tot, w, is_last_layer, next_has_ple, next_attn_norm_va, steer_ctx);
     } else {
         for (0..w) |r| {
             const rk = self.rankAt(r);
             const lw = &rk.w.layers[l];
             if (rk.w.sh.moe_ep) {
-                if (canDeferW2Unrot(w, need_sub_batches, rk, lw, H, top_k)) {
+                if (canDeferW2Unrot(w, paged_res == .need_sub_batches, rk, lw, H, top_k)) {
                     const mcu_ep = abi.Hix2Qwen4MoeUnrotCombineEpArgs{
                         .x_va = rk.scratch.blk_in.va,
                         .routed_outs_va = rk.scratch.r_out.va,
@@ -5368,10 +5506,10 @@ pub fn submitLayerMoe(
                 try self.device.submitKernelEx(rk.q, rk.k.moe_combine, .{ m_tot, 1, 1 }, .{ 256, 1, 1 }, 0, std.mem.asBytes(&mca), null, q_pipe);
             }
         }
-        try markRank0Phase(self, .moe, emit_phase, graph_entry0);
+        try markRank0Phase(self, .moe, emit_phase, graph0);
         if (w > 1) {
             try self.tp_group.?.allReduceF16Async(sub_out_vas[0..w], sub_out_vas[0..w], @as(usize, m_tot) * @as(usize, H), self.tp_queues[0..w]);
-            try markRank0Phase(self, .all_reduce, emit_phase, graph_entry0);
+            try markRank0Phase(self, .all_reduce, emit_phase, graph0);
         }
         if (steer_ffn_here) {
             try submitSteerSite(self, steer_ctx, l, m_tot, w, true, io_slot);
@@ -5413,6 +5551,28 @@ pub fn submitLayerMoe(
     }
 }
 
+pub fn submitLayerMoe(
+    self: anytype,
+    l: usize,
+    m_tot: u32,
+    w: usize,
+    sub_out_vas: *const [abi.HIX2_TP_MAX_WORLD]u64,
+    is_last_layer: bool,
+    next_has_ple: bool,
+    next_attn_norm_va: u64,
+    emit_phase: bool,
+    graph0: ?*aql_graph.AqlGraph,
+    steer_ctx: SteerStepCtx,
+    io_slot: u8,
+) !NextHcReady {
+    var state = try submitLayerMoePreRouter(self, l, m_tot, w, emit_phase, graph0, false);
+    const paged_res: PagedExpertsResult = if (self.w.expert_pager != null)
+        try preparePagedLayerExperts(self, l, m_tot, w, &state)
+    else
+        .all_resident;
+    return finishLayerMoePostRouter(self, l, m_tot, w, sub_out_vas, is_last_layer, next_has_ple, next_attn_norm_va, emit_phase, graph0, steer_ctx, io_slot, &state, paged_res);
+}
+
 pub fn waitPleTimed(self: anytype, ple_async_active: *bool) !u64 {
     if (!ple_async_active.*) return 0;
     ple_async_active.* = false;
@@ -5446,16 +5606,218 @@ fn finishProfBatchStep(
     p.recordStepEx(prof_mod.nowMonotonicNs() -| t0_ns, gpu_dt, n_dec, n_pf, pf_toks, false, graph_replayed, false, ple_ns);
 }
 
+const ReplaySigMode = enum { none, step_sig, drain_sig };
+
+pub const CapturePatchData = struct {
+    pos: []const u32,
+    tok_len: []const u32,
+    rand: []const f32,
+    temp: []const f32,
+    top_p: []const f32,
+    top_k: []const u32,
+    rope_delta: []const i32,
+    ple_async_active: bool,
+    ple_buf_used: u8,
+    ple_e_stride: usize,
+    base_bank: u32 = 0,
+};
+
+fn buildRankPatchCtx(self: anytype, r: usize, pd: CapturePatchData) aql_graph.PatchContext {
+    const ple_base: u64 = if (pd.ple_async_active) self.ple_worker.ple_stage_vas[r][pd.ple_buf_used] else 0;
+    return .{
+        .pos_per_seq = pd.pos,
+        .tok_len_per_seq = pd.tok_len,
+        .rand_per_seq = pd.rand,
+        .temp_per_seq = pd.temp,
+        .top_p_per_seq = pd.top_p,
+        .top_k_per_seq = pd.top_k,
+        .rope_delta_per_seq = pd.rope_delta,
+        .ple_base_va = ple_base,
+        .ple_stride_bytes = pd.ple_e_stride,
+        .base_bank = pd.base_bank,
+    };
+}
+
+fn finishCapturedGraphs(
+    self: anytype,
+    w: usize,
+    active_capture: *bool,
+    tp_capturing: *[abi.HIX2_TP_MAX_WORLD]bool,
+    submitted_work: *[abi.HIX2_TP_MAX_WORLD]bool,
+    active_graphs: *const [abi.HIX2_TP_MAX_WORLD]?*aql_graph.AqlGraph,
+    pd: CapturePatchData,
+    sig_mode: ReplaySigMode,
+    count_capture: bool,
+) !void {
+    for (0..w) |r| {
+        const rk = self.rankAt(r);
+        try self.device.endGraphCapture(rk.q);
+        tp_capturing[r] = false;
+        const g = active_graphs[r].?;
+        g.applyPatchContext(buildRankPatchCtx(self, r, pd));
+        const sig_r: ?*hal.Signal = switch (sig_mode) {
+            .none => null,
+            .step_sig => rk.sig,
+            .drain_sig => rk.drain_sig,
+        };
+        submitted_work[r] = true;
+        try replayGraphRank(self, r, rk.q, g, sig_r, count_capture);
+    }
+    active_capture.* = false;
+    if (count_capture) self.graph_captures += 1;
+}
+
+fn allSplitHavePackets(
+    w: usize,
+    split_plans: *const [abi.HIX2_TP_MAX_WORLD]?*types.Qwen4SplitGraphCache.Plan,
+    seg_idx: usize,
+) bool {
+    for (0..w) |r| {
+        const p = split_plans[r] orelse return false;
+        if (!p.hasPackets(seg_idx)) return false;
+    }
+    return true;
+}
+
+fn beginSplitSegmentCapture(
+    self: anytype,
+    w: usize,
+    split_plans: *const [abi.HIX2_TP_MAX_WORLD]?*types.Qwen4SplitGraphCache.Plan,
+    seg_idx: usize,
+    active_capture: *bool,
+    tp_capturing: *[abi.HIX2_TP_MAX_WORLD]bool,
+    active_graphs: *[abi.HIX2_TP_MAX_WORLD]?*aql_graph.AqlGraph,
+) !void {
+    active_capture.* = true;
+    for (0..w) |r| {
+        const rk = self.rankAt(r);
+        const g = try types.Qwen4SplitGraphCache.ensureSegGraph(split_plans[r].?, seg_idx, self.allocator, self.device);
+        try self.device.beginGraphCapture(rk.q, g);
+        tp_capturing[r] = true;
+        active_graphs[r] = g;
+    }
+}
+
+fn replaySplitSegment(
+    self: anytype,
+    w: usize,
+    split_plans: *const [abi.HIX2_TP_MAX_WORLD]?*types.Qwen4SplitGraphCache.Plan,
+    seg_idx: usize,
+    pd: CapturePatchData,
+    sig_mode: ReplaySigMode,
+    submitted_work: *[abi.HIX2_TP_MAX_WORLD]bool,
+) !void {
+    for (0..w) |r| {
+        const rk = self.rankAt(r);
+        const g = split_plans[r].?.segGraph(seg_idx).?;
+        g.applyPatchContext(buildRankPatchCtx(self, r, pd));
+        const sig_r: ?*hal.Signal = switch (sig_mode) {
+            .none => null,
+            .step_sig => rk.sig,
+            .drain_sig => rk.drain_sig,
+        };
+        submitted_work[r] = true;
+        try replayGraphRank(self, r, rk.q, g, sig_r, false);
+    }
+}
+
+fn writeAllQsaLayerResolveItems(
+    self: anytype,
+    w: usize,
+    n_items: usize,
+    eff_budget: u32,
+    max_sel: u32,
+    slot_step: []const usize,
+    pos_step: []const u32,
+    len_step: []const u32,
+) void {
+    for (0..w) |r| {
+        const rk = self.rankAt(r);
+        if (rk.qsa_kvstream.*) |*qs| {
+            const kp_r = &(rk.kv_pager.*.?);
+            for (0..qs.cfg.num_qsa_layers) |ql| {
+                writeQsaLayerResolveItems(
+                    qs,
+                    kp_r,
+                    ql,
+                    rk.scratch,
+                    self.batch_tok_offs[0..n_items],
+                    eff_budget,
+                    max_sel,
+                    slot_step,
+                    pos_step,
+                    len_step,
+                );
+            }
+        }
+    }
+}
+
+fn allTpLogitsStaged(self: anytype, w: usize, n_sample: u32) bool {
+    for (0..w) |r| {
+        const rk = self.rankAt(r);
+        const v_loc: usize = rk.w.sh.vocab_local;
+        const stage_bytes = @as(usize, n_sample) * v_loc * 4;
+        const stage = rk.tp_logits_stage orelse return false;
+        if (stage.host_ptr == null or stage_bytes > stage.size) return false;
+    }
+    return true;
+}
+
+fn submitLayerPostMoeHooks(
+    self: anytype,
+    l: usize,
+    m_tot: u32,
+    w: usize,
+    is_last_layer: bool,
+    emit_phase: bool,
+    graph0: ?*aql_graph.AqlGraph,
+    steer_ctx: SteerStepCtx,
+    io_slot: u8,
+) !void {
+    const mc = &self.w.mc;
+    const H: u32 = mc.hidden_size;
+    const HC: u32 = mc.hc_count;
+    if (steer_ctx.active and (self.steer.?.plan.hook_point == .residual_stream_post_layer or
+        (is_last_layer and self.steer.?.plan.hook_point == .hc_fold_pre_engram)))
+    {
+        try submitSteerSite(self, steer_ctx, l, m_tot, w, false, io_slot);
+    }
+    if (self.dflash2_capture_active) {
+        for (0..self.dflash2_num_aux) |ai| {
+            if (l == self.dflash2_target_layers[ai]) {
+                for (0..w) |r| {
+                    const rk = self.rankAt(r);
+                    const hm_args = abi.Hix2Dflash2HcMeanArgs{
+                        .s_va = rk.scratch.s.va,
+                        .out_va = self.dflash2_aux_vas[r],
+                        .m_tokens = m_tot,
+                        .hidden_size = H,
+                        .hc_count = HC,
+                        .num_aux = self.dflash2_num_aux,
+                        .aux_slot = @intCast(ai),
+                        .pad = 0,
+                    };
+                    try self.device.submitKernelEx(rk.q, rk.k.dflash2.hc_mean, .{ m_tot, 1, 1 }, .{ 256, 1, 1 }, 0, std.mem.asBytes(&hm_args), null, q_pipe);
+                }
+            }
+        }
+    }
+    const end_moe_phase: prof_mod.PhaseId = if (w > 1) .hc_in else .moe;
+    try markRank0Phase(self, end_moe_phase, emit_phase, graph0);
+}
+
 fn replayGraphRank(
     self: anytype,
     r: usize,
     q: hal.QueueHandle,
     graph: *const hal.AqlGraph,
     sig: ?*hal.Signal,
+    reset_trace: bool,
 ) hal.Error!void {
     if (r == 0) {
         if (self.prof) |p| {
-            p.beginKernelTraceStep();
+            if (reset_trace) p.beginKernelTraceStep();
             var patch_buf: [prof_mod.MAX_PHASE_SIGNALS]hal.PhaseSignalPatch = undefined;
             const patches = p.buildGraphPhasePatches(graph.phase_marks.items, &patch_buf);
             if (patches.len > 0) {
@@ -5474,18 +5836,34 @@ fn submitFinalLmHeadAndSample(
     any_stochastic: bool,
     active_capture: *bool,
     tp_capturing: *[abi.HIX2_TP_MAX_WORLD]bool,
-    tp_entries: *[abi.HIX2_TP_MAX_WORLD]*types.Qwen4GraphEntry,
-    pos_arr: *const [types.GRAPH_MAX_BATCH]u32,
-    rand_arr: *const [types.GRAPH_MAX_BATCH]f32,
-    ple_async_active: bool,
-    ple_buf_used: u8,
-    ple_e_stride: usize,
+    submitted_work: *[abi.HIX2_TP_MAX_WORLD]bool,
+    active_graphs: *[abi.HIX2_TP_MAX_WORLD]?*aql_graph.AqlGraph,
+    split_plans: *const [abi.HIX2_TP_MAX_WORLD]?*types.Qwen4SplitGraphCache.Plan,
+    patch_data: CapturePatchData,
+    split_any_hit: *bool,
+    split_any_cap: *bool,
 ) !void {
     const mc = &self.w.mc;
     const H: u32 = mc.hidden_size;
     const HC: u32 = mc.hc_count;
     const HCH: u32 = HC * H;
     const vocab_size: u32 = mc.vocab_size;
+    const use_split_head = (split_plans[0] != null);
+    const all_staged = if (w > 1 and any_stochastic) allTpLogitsStaged(self, w, n_sample) else false;
+    if (use_split_head) {
+        const seg_head = 2 * self.w.layers.len;
+        if (allSplitHavePackets(w, split_plans, seg_head)) {
+            const sig_mode: ReplaySigMode = if (w > 1 and any_stochastic and !all_staged) .none else .step_sig;
+            try replaySplitSegment(self, w, split_plans, seg_head, patch_data, sig_mode, submitted_work);
+            split_any_hit.* = true;
+            return;
+        }
+        try beginSplitSegmentCapture(self, w, split_plans, seg_head, active_capture, tp_capturing, active_graphs);
+        split_any_cap.* = true;
+    }
+    if (!active_capture.*) {
+        for (0..w) |r| submitted_work[r] = true;
+    }
 
     var f_s_hat_vas: [abi.HIX2_TP_MAX_WORLD]u64 = @splat(0);
     var f_down_vas: [abi.HIX2_TP_MAX_WORLD]u64 = @splat(0);
@@ -5549,7 +5927,12 @@ fn submitFinalLmHeadAndSample(
                     .rand_u01 = util.sampling.randU01FromSeed(it.sampling.seed, it.sl.generated_count),
                 };
                 try self.device.submitKernelEx(rk.q, rk.k.sample_logits, .{ 1, 1, 1 }, .{ 256, 1, 1 }, 0, std.mem.asBytes(&sm_args), null, s1_opts);
-                if (active_capture.*) try tp_entries[0].graph.recordPatch(@intCast(bi), @offsetOf(abi.Hix2SampleLogitsArgs, "rand_u01"), .rand_f32);
+                if (active_capture.*) {
+                    try active_graphs[0].?.recordPatch(@intCast(bi), @offsetOf(abi.Hix2SampleLogitsArgs, "rand_u01"), .rand_f32);
+                    try active_graphs[0].?.recordPatch(@intCast(bi), @offsetOf(abi.Hix2SampleLogitsArgs, "temperature"), .temp_f32);
+                    try active_graphs[0].?.recordPatch(@intCast(bi), @offsetOf(abi.Hix2SampleLogitsArgs, "top_p"), .top_p_f32);
+                    try active_graphs[0].?.recordPatch(@intCast(bi), @offsetOf(abi.Hix2SampleLogitsArgs, "top_k"), .top_k_u32);
+                }
             } else if (use_two_stage) {
                 any_two_stage = true;
                 const p_args = abi.Hix2SoftcapArgmaxPartArgs{
@@ -5589,13 +5972,7 @@ fn submitFinalLmHeadAndSample(
             }
         }
         if (active_capture.*) {
-            try self.device.endGraphCapture(rk.q);
-            tp_capturing[0] = false;
-            active_capture.* = false;
-            const ple_base: u64 = if (ple_async_active) self.ple_worker.ple_stage_vas[0][ple_buf_used] else 0;
-            tp_entries[0].graph.applyPatchesEx(pos_arr[0..items.len], rand_arr[0..items.len], ple_base, ple_e_stride);
-            try replayGraphRank(self, 0, rk.q, &tp_entries[0].graph, rk.sig);
-            self.graph_captures += 1;
+            try finishCapturedGraphs(self, 1, active_capture, tp_capturing, submitted_work, active_graphs, patch_data, .step_sig, !use_split_head);
         } else {
             try self.device.submitBarrier(rk.q, &.{}, rk.sig);
         }
@@ -5650,32 +6027,25 @@ fn submitFinalLmHeadAndSample(
         }
         if (active_capture.*) {
             try self.tp_group.?.argmaxF32Async(val_vas[0..w], idx_vas[0..w], out_tok_vas[0..w], vocab_offs[0..w], n_sample, self.tp_queues[0..w], null);
-            for (0..w) |r| {
-                const rk = self.rankAt(r);
-                try self.device.endGraphCapture(rk.q);
-                tp_capturing[r] = false;
-                const ple_base: u64 = if (ple_async_active) self.ple_worker.ple_stage_vas[r][ple_buf_used] else 0;
-                tp_entries[r].graph.applyPatchesEx(pos_arr[0..items.len], rand_arr[0..items.len], ple_base, ple_e_stride);
-                try replayGraphRank(self, r, rk.q, &tp_entries[r].graph, rk.sig);
-            }
-            active_capture.* = false;
-            self.graph_captures += 1;
+            try finishCapturedGraphs(self, w, active_capture, tp_capturing, submitted_work, active_graphs, patch_data, .step_sig, !use_split_head);
         } else {
             var tp_sigs_val: [abi.HIX2_TP_MAX_WORLD]hal.Signal = undefined;
             for (0..w) |r| tp_sigs_val[r] = self.rankAt(r).sig.*;
             try self.tp_group.?.argmaxF32Async(val_vas[0..w], idx_vas[0..w], out_tok_vas[0..w], vocab_offs[0..w], n_sample, self.tp_queues[0..w], tp_sigs_val[0..w]);
         }
-    } else if (active_capture.*) {
-        for (0..w) |r| {
-            const rk = self.rankAt(r);
-            try self.device.endGraphCapture(rk.q);
-            tp_capturing[r] = false;
-            const ple_base: u64 = if (ple_async_active) self.ple_worker.ple_stage_vas[r][ple_buf_used] else 0;
-            tp_entries[r].graph.applyPatchesEx(pos_arr[0..items.len], rand_arr[0..items.len], ple_base, ple_e_stride);
-            try replayGraphRank(self, r, rk.q, &tp_entries[r].graph, null);
+    } else {
+        if (all_staged) {
+            for (0..w) |r| {
+                const rk = self.rankAt(r);
+                const v_loc: usize = rk.w.sh.vocab_local;
+                const stage_bytes = @as(usize, n_sample) * v_loc * 4;
+                const stage = rk.tp_logits_stage.?;
+                try self.device.submitCopyAsync(rk.q, stage.va, rk.scratch.logits.va, stage_bytes, if (active_capture.*) null else rk.sig);
+            }
         }
-        active_capture.* = false;
-        self.graph_captures += 1;
+        if (active_capture.*) {
+            try finishCapturedGraphs(self, w, active_capture, tp_capturing, submitted_work, active_graphs, patch_data, if (all_staged) .step_sig else .none, !use_split_head);
+        }
     }
 }
 
@@ -5687,12 +6057,14 @@ pub fn waitAndReadBatchTokens(
     w: usize,
     any_stochastic: bool,
     ple_async_active: *bool,
+    submitted_work: *[abi.HIX2_TP_MAX_WORLD]bool,
 ) !void {
     const mc = &self.w.mc;
     const vocab_size: u32 = mc.vocab_size;
     if (w == 1) {
         const rk = self.rankAt(0);
         try self.device.waitSignal(rk.q, rk.sig, 10_000_000_000);
+        submitted_work[0] = false;
         self.chunk_inflight = .{ false, false };
         if (rk.w.expert_pager) |*ep| {
             ep.unpinAllLayers();
@@ -5727,6 +6099,7 @@ pub fn waitAndReadBatchTokens(
         for (0..w) |r| {
             const rk = self.rankAt(r);
             try self.device.waitSignal(rk.q, rk.sig, 65_000_000_000);
+            submitted_work[r] = false;
             if (rk.w.expert_pager) |*ep| {
                 ep.unpinAllLayers();
                 try ep.maybeRebalance();
@@ -5760,25 +6133,19 @@ pub fn waitAndReadBatchTokens(
             out_tokens[self.batch_sample_idx[s_idx]] = self.host_batch_out_toks[s_idx];
         }
     } else {
-        // Stage all rank logit shards asynchronously into `host_pinned` BEFORE waiting,
-        // avoiding blocking CPU PCIe BAR reads after waitSignal.
-        var all_staged = true;
-        for (0..w) |r| {
-            const rk = self.rankAt(r);
-            const v_loc: usize = rk.w.sh.vocab_local;
-            const stage_bytes = @as(usize, n_sample) * v_loc * 4;
-            if (rk.tp_logits_stage) |stage| {
-                if (stage.host_ptr != null and stage_bytes <= stage.size) {
-                    try self.device.submitCopyAsync(rk.q, stage.va, rk.scratch.logits.va, stage_bytes, rk.sig);
-                    continue;
-                }
+        // `tp_logits_stage` copies (when staged) are already queued on `rk.q`
+        // inside `submitFinalLmHeadAndSample` or replayed inside the AQL graph.
+        const all_staged = allTpLogitsStaged(self, w, n_sample);
+        if (!all_staged) {
+            for (0..w) |r| {
+                const rk = self.rankAt(r);
+                try self.device.submitBarrier(rk.q, &.{}, rk.sig);
             }
-            all_staged = false;
-            try self.device.submitBarrier(rk.q, &.{}, rk.sig);
         }
         for (0..w) |r| {
             const rk = self.rankAt(r);
             try self.device.waitSignal(rk.q, rk.sig, 65_000_000_000);
+            submitted_work[r] = false;
             if (rk.w.expert_pager) |*ep| {
                 ep.unpinAllLayers();
                 try ep.maybeRebalance();
@@ -5977,24 +6344,36 @@ pub fn forwardBatchVerify(
 fn submitVerifyHeadAndFinish(
     self: anytype,
     m_tot: u32,
-    n_items: usize,
     w: usize,
     s_hat_ready: bool,
     verify: VerifyBatchOpts,
     active_capture: *bool,
     tp_capturing: *[abi.HIX2_TP_MAX_WORLD]bool,
-    tp_entries: *[abi.HIX2_TP_MAX_WORLD]*types.Qwen4GraphEntry,
-    pos_arr: *const [types.GRAPH_MAX_BATCH]u32,
-    tok_len_arr: *const [types.GRAPH_MAX_BATCH]u32,
-    rand_arr: *const [types.GRAPH_MAX_BATCH]f32,
-    ple_async_active: *bool,
-    ple_buf_used: u8,
-    ple_e_stride: usize,
+    submitted_work: *[abi.HIX2_TP_MAX_WORLD]bool,
+    active_graphs: *[abi.HIX2_TP_MAX_WORLD]?*aql_graph.AqlGraph,
+    split_plans: *const [abi.HIX2_TP_MAX_WORLD]?*types.Qwen4SplitGraphCache.Plan,
+    patch_data: CapturePatchData,
+    split_any_hit: *bool,
+    split_any_cap: *bool,
 ) !void {
     const mc = &self.w.mc;
     const H: u32 = mc.hidden_size;
     const HC: u32 = mc.hc_count;
     const vocab_size: u32 = mc.vocab_size;
+    const use_split_head = (split_plans[0] != null);
+    if (use_split_head) {
+        const seg_head = 2 * self.w.layers.len;
+        if (allSplitHavePackets(w, split_plans, seg_head)) {
+            try replaySplitSegment(self, w, split_plans, seg_head, patch_data, .step_sig, submitted_work);
+            split_any_hit.* = true;
+            return;
+        }
+        try beginSplitSegmentCapture(self, w, split_plans, seg_head, active_capture, tp_capturing, active_graphs);
+        split_any_cap.* = true;
+    }
+    if (!active_capture.*) {
+        for (0..w) |r| submitted_work[r] = true;
+    }
 
     var v_s_hat_vas: [abi.HIX2_TP_MAX_WORLD]u64 = @splat(0);
     var v_down_vas: [abi.HIX2_TP_MAX_WORLD]u64 = @splat(0);
@@ -6026,9 +6405,13 @@ fn submitVerifyHeadAndFinish(
     }
 
     if (verify.need_full_logits) {
-        for (0..w) |r| {
-            const rk = self.rankAt(r);
-            try self.device.submitBarrier(rk.q, &.{}, rk.sig);
+        if (active_capture.*) {
+            try finishCapturedGraphs(self, w, active_capture, tp_capturing, submitted_work, active_graphs, patch_data, .step_sig, !use_split_head);
+        } else {
+            for (0..w) |r| {
+                const rk = self.rankAt(r);
+                try self.device.submitBarrier(rk.q, &.{}, rk.sig);
+            }
         }
     } else if (w == 1) {
         const rk = self.rankAt(0);
@@ -6070,13 +6453,7 @@ fn submitVerifyHeadAndFinish(
             }
         }
         if (active_capture.*) {
-            try self.device.endGraphCapture(rk.q);
-            tp_capturing[0] = false;
-            active_capture.* = false;
-            const ple_base: u64 = if (ple_async_active.*) self.ple_worker.ple_stage_vas[0][ple_buf_used] else 0;
-            tp_entries[0].graph.applyPatchesExWithLenAndBank(pos_arr[0..n_items], tok_len_arr[0..n_items], rand_arr[0..n_items], ple_base, ple_e_stride, verify.base_bank);
-            try replayGraphRank(self, 0, rk.q, &tp_entries[0].graph, rk.sig);
-            self.graph_captures += 1;
+            try finishCapturedGraphs(self, 1, active_capture, tp_capturing, submitted_work, active_graphs, patch_data, .step_sig, !use_split_head);
         } else {
             try self.device.submitBarrier(rk.q, &.{}, rk.sig);
         }
@@ -6132,16 +6509,7 @@ fn submitVerifyHeadAndFinish(
         }
         if (active_capture.*) {
             try self.tp_group.?.argmaxF32Async(val_vas[0..w], idx_vas[0..w], out_tok_vas[0..w], vocab_offs[0..w], m_tot, self.tp_queues[0..w], null);
-            for (0..w) |r| {
-                const rk = self.rankAt(r);
-                try self.device.endGraphCapture(rk.q);
-                tp_capturing[r] = false;
-                const ple_base: u64 = if (ple_async_active.*) self.ple_worker.ple_stage_vas[r][ple_buf_used] else 0;
-                tp_entries[r].graph.applyPatchesExWithLenAndBank(pos_arr[0..n_items], tok_len_arr[0..n_items], rand_arr[0..n_items], ple_base, ple_e_stride, verify.base_bank);
-                try replayGraphRank(self, r, rk.q, &tp_entries[r].graph, rk.sig);
-            }
-            active_capture.* = false;
-            self.graph_captures += 1;
+            try finishCapturedGraphs(self, w, active_capture, tp_capturing, submitted_work, active_graphs, patch_data, .step_sig, !use_split_head);
         } else {
             try self.tp_group.?.argmaxF32Async(val_vas[0..w], idx_vas[0..w], out_tok_vas[0..w], vocab_offs[0..w], m_tot, self.tp_queues[0..w], tp_sigs_val[0..w]);
         }
@@ -6246,33 +6614,14 @@ fn forwardBatchImpl(
             if (all_equal) {
                 const bits: u32 = @bitCast(first_alpha);
                 steer_ctx.sig = (@as(u64, bits) << 1) | 1;
+            } else {
+                steer_ctx.sig = 2;
             }
         }
     }
 
-    const can_use_graph = self.cfg.enable_graphs and steer_ctx.uniform and self.w.expert_pager == null and self.qsa_ws == null and !qsa_stage_active and
-        ((verify_opt == null and items.len > 0 and items.len <= types.GRAPH_MAX_BATCH and n_sample == items.len and
-        blk: {
-            for (items) |it| {
-                if (it.tokens.len != 1 or it.sl.slot_idx >= 256 or it.sl.rope_delta != 0 or it.sl.mrope_pos.len > 0) break :blk false;
-            }
-            break :blk true;
-        }) or
-        (verify_opt == null and n_sample == 0 and (self.dflash2_capture_active or self.mtp_capture_sync) and !any_stochastic and items.len > 0 and items.len <= types.GRAPH_MAX_BATCH and
-        blk: {
-            for (items) |it| {
-                if (it.tokens.len < 1 or it.tokens.len > 8 or it.sl.slot_idx >= 256 or it.sl.rope_delta != 0 or it.sl.mrope_pos.len > 0) break :blk false;
-            }
-            break :blk true;
-        }) or
-        (verify_opt != null and !verify_opt.?.need_full_logits and items.len > 0 and items.len <= types.GRAPH_MAX_BATCH and
-        (items.len == 1 or verify_opt.?.num_banks == 0) and
-        blk: {
-            for (items) |it| {
-                if (it.tokens.len < 2 or it.tokens.len > 8 or it.sl.slot_idx >= 256 or it.sl.rope_delta != 0 or it.sl.mrope_pos.len > 0) break :blk false;
-            }
-            break :blk true;
-        }));
+    const can_use_graph = canUseForwardGraph(self.cfg.enable_graphs, self.qsa_ws != null, qsa_stage_active, items, verify_opt, mc.indexer_compress_ratio);
+    const use_split_graph = can_use_graph and (self.w.expert_pager != null);
     const io_slot: u8 = if (can_use_graph) 0 else self.step_io_slot;
     if (!can_use_graph) self.step_io_slot ^= 1;
     if (self.chunk_inflight[io_slot]) {
@@ -6436,23 +6785,74 @@ fn forwardBatchImpl(
     var pos_arr: [types.GRAPH_MAX_BATCH]u32 = @splat(0);
     var tok_len_arr: [types.GRAPH_MAX_BATCH]u32 = @splat(1);
     var rand_arr: [types.GRAPH_MAX_BATCH]f32 = @splat(0);
+    var temp_arr: [types.GRAPH_MAX_BATCH]f32 = @splat(1.0);
+    var top_p_arr: [types.GRAPH_MAX_BATCH]f32 = @splat(1.0);
+    var top_k_arr: [types.GRAPH_MAX_BATCH]u32 = @splat(0);
+    var rope_delta_arr: [types.GRAPH_MAX_BATCH]i32 = @splat(0);
     var graph_replayed = false;
     var active_capture = false;
+    var active_graphs: [abi.HIX2_TP_MAX_WORLD]?*aql_graph.AqlGraph = @splat(null);
     var tp_entries: [abi.HIX2_TP_MAX_WORLD]*types.Qwen4GraphEntry = undefined;
     var tp_capturing: [abi.HIX2_TP_MAX_WORLD]bool = @splat(false);
-    errdefer if (active_capture) {
+    var submitted_work: [abi.HIX2_TP_MAX_WORLD]bool = @splat(false);
+    var drain_ok: bool = true;
+    var split_plans: [abi.HIX2_TP_MAX_WORLD]?*types.Qwen4SplitGraphCache.Plan = @splat(null);
+    var split_any_hit = false;
+    var split_any_cap = false;
+    errdefer {
         for (0..w) |r| {
             if (tp_capturing[r]) {
-                self.device.endGraphCapture(self.rankAt(r).q) catch {};
-                self.rankGraphCache(r).invalidate(tp_entries[r]);
+                self.device.endGraphCapture(self.rankAt(r).q) catch {
+                    drain_ok = false;
+                };
+                tp_capturing[r] = false;
             }
         }
+        for (0..w) |r| {
+            if (submitted_work[r]) {
+                const rk = self.rankAt(r);
+                const barrier_ok = blk_b: {
+                    self.device.submitBarrier(rk.q, &.{}, rk.sig) catch break :blk_b false;
+                    self.device.waitSignal(rk.q, rk.sig, 10_000_000_000) catch break :blk_b false;
+                    submitted_work[r] = false;
+                    break :blk_b true;
+                };
+                if (!barrier_ok) drain_ok = false;
+            }
+        }
+        if (drain_ok) {
+            for (0..w) |r| {
+                if (use_split_graph) {
+                    if (split_any_cap or active_capture) {
+                        if (split_plans[r]) |sp| self.rankSplitGraphCache(r).invalidate(sp);
+                    }
+                } else if (active_capture) {
+                    self.rankGraphCache(r).invalidate(tp_entries[r]);
+                }
+                if (self.rankAt(r).w.expert_pager) |*ep| ep.unpinAllLayers();
+            }
+        }
+    }
+
+    const patch_len: usize = if (can_use_graph) items.len else 0;
+    const patch_data = CapturePatchData{
+        .pos = pos_arr[0..patch_len],
+        .tok_len = tok_len_arr[0..patch_len],
+        .rand = rand_arr[0..patch_len],
+        .temp = temp_arr[0..patch_len],
+        .top_p = top_p_arr[0..patch_len],
+        .top_k = top_k_arr[0..patch_len],
+        .rope_delta = rope_delta_arr[0..patch_len],
+        .ple_async_active = ple_async_active,
+        .ple_buf_used = ple_buf_used,
+        .ple_e_stride = ple_e_stride,
+        .base_bank = if (verify_opt) |vo| vo.base_bank else 0,
     };
 
     if (can_use_graph) {
         var g_key: types.Qwen4GraphKey = .{
             .n_seqs = @intCast(items.len),
-            .m_tokens = if (verify_opt != null or n_sample == 0) @intCast(items[0].tokens.len) else 1,
+            .m_tokens = @intCast(m_tot),
             .is_verify = if (verify_opt != null)
                 (if (self.dflash2_capture_active) @as(u8, 2) else @as(u8, 1))
             else if (self.dflash2_capture_active)
@@ -6460,6 +6860,8 @@ fn forwardBatchImpl(
             else
                 0,
             .ple_mode = ple_mode,
+            .need_full_logits = if (verify_opt != null and verify_opt.?.need_full_logits) 1 else 0,
+            .verify_num_banks = if (verify_opt) |vo| vo.num_banks else 0,
             .steer_sig = steer_ctx.sig,
         };
         const rk0_g = self.rankAt(0);
@@ -6469,19 +6871,22 @@ fn forwardBatchImpl(
         for (items, 0..) |it, bi| {
             pos_arr[bi] = it.pos_start;
             tok_len_arr[bi] = @intCast(it.tokens.len);
+            rope_delta_arr[bi] = it.sl.rope_delta;
             g_key.slots[bi] = @intCast(it.sl.slot_idx);
             g_key.tok_lens[bi] = @intCast(it.tokens.len);
-            if (verify_opt == null and it.sampling.temperature > 0.0) {
-                g_key.sampling_mask |= @as(u16, 1) << @intCast(bi);
-                rand_arr[bi] = util.sampling.randU01FromSeed(it.sampling.seed, it.sl.generated_count);
-                const mix = (@as(u64, @as(u32, @bitCast(it.sampling.temperature))) << 32) ^
-                    (@as(u64, @as(u32, @bitCast(it.sampling.top_p))) << 16) ^
-                    @as(u64, it.sampling.top_k);
-                g_key.sampling_sig = g_key.sampling_sig *% 0x9e3779b97f4a7c15 +% (mix ^ @as(u64, bi));
+            if (verify_opt == null and it.do_sample) {
+                g_key.sample_mask |= @as(u32, 1) << @intCast(bi);
+                if (it.sampling.temperature > 0.0) {
+                    g_key.sampling_mask |= @as(u32, 1) << @intCast(bi);
+                    rand_arr[bi] = util.sampling.randU01FromSeed(it.sampling.seed, it.sl.generated_count);
+                    temp_arr[bi] = it.sampling.temperature;
+                    top_p_arr[bi] = it.sampling.top_p;
+                    top_k_arr[bi] = it.sampling.top_k;
+                }
             }
             const seq_len_total_i: u32 = it.pos_start + @as(u32, @intCast(it.tokens.len));
             const use_sparse_i = (seq_len_total_i > eff_budget);
-            if (use_sparse_i) g_key.sparse_mask |= @as(u16, 1) << @intCast(bi);
+            if (use_sparse_i) g_key.sparse_mask |= @as(u32, 1) << @intCast(bi);
             const span_i: u32 = if (use_sparse_i) @min(seq_len_total_i, eff_budget) else seq_len_total_i;
             const tok_len_i: u32 = @intCast(it.tokens.len);
             if (tok_len_i <= 4 and span_i >= 128 and split_tok_cursor_g + tok_len_i <= self.max_split_toks) {
@@ -6489,61 +6894,51 @@ fn forwardBatchImpl(
                 split_tok_cursor_g += tok_len_i;
             }
         }
-        var all_hit = true;
-        for (0..w) |r| {
-            if (self.rankGraphCache(r).find(g_key)) |entry| {
-                tp_entries[r] = entry;
-            } else {
-                all_hit = false;
-            }
-        }
-        if (all_hit) {
-            if (prof_opt) |p| {
-                p.resetStepPhaseMarks();
-                if (!p.wantPhases() or tp_entries[0].graph.phase_marks.items.len == 0) {
-                    if (p.allocPhaseSignal(.step_total)) |ssig| {
-                        try self.device.submitBarrierEx(self.rankAt(0).q, &.{}, ssig, .{ .barrier = false, .acquire = .none, .release = .agent, .suppress_doorbell = true });
-                    }
-                }
-            }
-            const cur_base_bank: u32 = if (verify_opt) |vo| vo.base_bank else 0;
-            const max_sel_replay: u32 = @max(@as(u32, 1), eff_budget / @max(@as(u32, 1), mc.indexer_compress_ratio));
+        if (use_split_graph) {
+            const num_segs = 2 * self.w.layers.len + 1;
             for (0..w) |r| {
                 const rk = self.rankAt(r);
-                if (rk.qsa_kvstream.*) |*qs| {
-                    const kp_r = &(rk.kv_pager.*.?);
-                    for (0..qs.cfg.num_qsa_layers) |ql| {
-                        writeQsaLayerResolveItems(
-                            qs,
-                            kp_r,
-                            ql,
-                            rk.scratch,
-                            self.batch_tok_offs[0..items.len],
-                            eff_budget,
-                            max_sel_replay,
-                            slot_step_arr[0..items.len],
-                            pos_step_arr[0..items.len],
-                            len_step_arr[0..items.len],
-                        );
-                    }
-                }
-                const ple_base: u64 = if (ple_async_active) self.ple_worker.ple_stage_vas[r][ple_buf_used] else 0;
-                tp_entries[r].graph.applyPatchesExWithLenAndBank(pos_arr[0..items.len], tok_len_arr[0..items.len], rand_arr[0..items.len], ple_base, ple_e_stride, cur_base_bank);
-                try replayGraphRank(self, r, rk.q, &tp_entries[r].graph, if (w > 1 and any_stochastic) null else rk.sig);
+                var hit_sp = false;
+                split_plans[r] = try self.rankSplitGraphCache(r).acquirePlan(self.allocator, rk.dev_idx, g_key, num_segs, &hit_sp);
             }
-            self.graph_hits += 1;
-            graph_replayed = true;
+            const max_sel_sp: u32 = @max(@as(u32, 1), eff_budget / @max(@as(u32, 1), mc.indexer_compress_ratio));
+            writeAllQsaLayerResolveItems(self, w, items.len, eff_budget, max_sel_sp, slot_step_arr[0..items.len], pos_step_arr[0..items.len], len_step_arr[0..items.len]);
         } else {
+            var caches_g: [abi.HIX2_TP_MAX_WORLD]*types.Qwen4GraphCache = undefined;
+            var dev_idxs_g: [abi.HIX2_TP_MAX_WORLD]u32 = undefined;
             for (0..w) |r| {
-                const rk = self.rankAt(r);
-                const gc = self.rankGraphCache(r);
-                if (gc.find(g_key)) |stale| gc.invalidate(stale);
-                var hit_r = false;
-                tp_entries[r] = try gc.acquire(self.allocator, self.device, rk.dev_idx, g_key, &hit_r);
-                try self.device.beginGraphCapture(rk.q, &tp_entries[r].graph);
-                tp_capturing[r] = true;
+                caches_g[r] = self.rankGraphCache(r);
+                dev_idxs_g[r] = self.rankAt(r).dev_idx;
             }
-            active_capture = true;
+            var mrc: aql_graph.MultiRankCapture(abi.HIX2_TP_MAX_WORLD, types.Qwen4GraphCache) = .{};
+            if (try mrc.prepare(self.allocator, self.device, caches_g[0..w], self.tp_queues[0..w], dev_idxs_g[0..w], g_key)) {
+                if (prof_opt) |p| {
+                    p.resetStepPhaseMarks();
+                    if (!p.wantPhases() or mrc.entries[0].graph.phase_marks.items.len == 0) {
+                        if (p.allocPhaseSignal(.step_total)) |ssig| {
+                            try self.device.submitBarrierEx(self.rankAt(0).q, &.{}, ssig, .{ .barrier = false, .acquire = .none, .release = .agent, .suppress_doorbell = true });
+                        }
+                    }
+                }
+                const max_sel_replay: u32 = @max(@as(u32, 1), eff_budget / @max(@as(u32, 1), mc.indexer_compress_ratio));
+                writeAllQsaLayerResolveItems(self, w, items.len, eff_budget, max_sel_replay, slot_step_arr[0..items.len], pos_step_arr[0..items.len], len_step_arr[0..items.len]);
+                const need_sig = !(verify_opt == null and n_sample > 0 and w > 1 and any_stochastic and !allTpLogitsStaged(self, w, n_sample));
+                for (0..w) |r| {
+                    const rk = self.rankAt(r);
+                    mrc.entries[r].graph.applyPatchContext(buildRankPatchCtx(self, r, patch_data));
+                    submitted_work[r] = true;
+                    try replayGraphRank(self, r, rk.q, &mrc.entries[r].graph, if (need_sig) rk.sig else null, true);
+                }
+                self.graph_hits += 1;
+                graph_replayed = true;
+            } else {
+                for (0..w) |r| {
+                    tp_entries[r] = mrc.entries[r];
+                    active_graphs[r] = &tp_entries[r].graph;
+                    tp_capturing[r] = true;
+                }
+                active_capture = true;
+            }
         }
     }
 
@@ -6551,7 +6946,7 @@ fn forwardBatchImpl(
         var mrope_src: ?[]const u32 = null;
         var vis_cnt: usize = 0;
         for (items) |it| {
-            if (it.sl.mrope_pos.len > 0) mrope_src = it.sl.mrope_pos;
+            if (itemUsesMropeTable(it, mc.indexer_compress_ratio)) mrope_src = it.sl.mrope_pos;
             if (it.sl.vis_dst_pos.len > 0 and it.tokens.len > 0) {
                 const lo = it.pos_start;
                 const hi = it.pos_start + @as(u32, @intCast(it.tokens.len));
@@ -6594,47 +6989,55 @@ fn forwardBatchImpl(
                 }
             }
         }
-        for (0..w) |r| {
-            const rk = self.rankAt(r);
-            if (mrope_src) |mp| {
-                const bytes = std.mem.sliceAsBytes(mp);
-                if (bytes.len > rk.scratch.mrope_pos.size) return error.InvalidPromptLength;
-                try rk.scratch_arena.copyIn(self.device, rk.scratch.mrope_pos, bytes);
-            }
-            const em_args = abi.Hix2Qwen4EmbedInt8Args{
-                .tok_ids_va = self.stepTokIdsVa(r, io_slot, rk),
-                .row_i8_va = rk.w.embed_row_i8.va,
-                .row_scale_va = rk.w.embed_row_scale.va,
-                .out_f16_va = rk.scratch.x.va,
-                .m_tokens = m_tot,
-                .hidden_size = H,
-                .vocab_size = vocab_size,
-                .pad = 0,
-            };
-            try self.device.submitKernelEx(rk.q, rk.k.embed_int8, .{ m_tot, H / 256, 1 }, .{ 256, 1, 1 }, 0, std.mem.asBytes(&em_args), null, q_pipe);
-
-            if (vis_cnt > 0) {
-                try rk.scratch_arena.copyIn(self.device, rk.scratch.vis_emb, std.mem.sliceAsBytes(vis_emb_tmp));
-                try rk.scratch_arena.copyIn(self.device, rk.scratch.vis_dst_pos, std.mem.sliceAsBytes(vis_dst_tmp));
-                const inj_args = abi.Hix2Qwen4EmbedInjectArgs{
-                    .x_io_va = rk.scratch.x.va,
-                    .vis_emb_va = rk.scratch.vis_emb.va,
-                    .dst_pos_va = rk.scratch.vis_dst_pos.va,
-                    .n_vis = @intCast(vis_cnt),
+        const seg0_split_hit = use_split_graph and allSplitHavePackets(w, &split_plans, 0);
+        if (use_split_graph and !seg0_split_hit) {
+            try beginSplitSegmentCapture(self, w, &split_plans, 0, &active_capture, &tp_capturing, &active_graphs);
+            split_any_cap = true;
+        }
+        if (!seg0_split_hit) {
+            for (0..w) |r| {
+                if (!tp_capturing[r]) submitted_work[r] = true;
+                const rk = self.rankAt(r);
+                if (mrope_src) |mp| {
+                    const bytes = std.mem.sliceAsBytes(mp);
+                    if (bytes.len > rk.scratch.mrope_pos.size) return error.InvalidPromptLength;
+                    try rk.scratch_arena.copyIn(self.device, rk.scratch.mrope_pos, bytes);
+                }
+                const em_args = abi.Hix2Qwen4EmbedInt8Args{
+                    .tok_ids_va = self.stepTokIdsVa(r, io_slot, rk),
+                    .row_i8_va = rk.w.embed_row_i8.va,
+                    .row_scale_va = rk.w.embed_row_scale.va,
+                    .out_f16_va = rk.scratch.x.va,
+                    .m_tokens = m_tot,
                     .hidden_size = H,
+                    .vocab_size = vocab_size,
+                    .pad = 0,
                 };
-                try self.device.submitKernelEx(rk.q, rk.k.embed_inject, .{ @intCast(vis_cnt), 1, 1 }, .{ 256, 1, 1 }, 0, std.mem.asBytes(&inj_args), null, q_pipe);
-            }
+                try self.device.submitKernelEx(rk.q, rk.k.embed_int8, .{ m_tot, H / 256, 1 }, .{ 256, 1, 1 }, 0, std.mem.asBytes(&em_args), null, q_pipe);
 
-            const exp_args = abi.Hix2Qwen4HcExpandArgs{
-                .x_va = rk.scratch.x.va,
-                .out_va = rk.scratch.s.va,
-                .m_tokens = m_tot,
-                .hidden_size = H,
-                .hc_count = HC,
-                .pad = 0,
-            };
-            try self.device.submitKernelEx(rk.q, rk.k.hc_expand, .{ m_tot, HC, 1 }, .{ 256, 1, 1 }, 0, std.mem.asBytes(&exp_args), null, q_pipe);
+                if (vis_cnt > 0) {
+                    try rk.scratch_arena.copyIn(self.device, rk.scratch.vis_emb, std.mem.sliceAsBytes(vis_emb_tmp));
+                    try rk.scratch_arena.copyIn(self.device, rk.scratch.vis_dst_pos, std.mem.sliceAsBytes(vis_dst_tmp));
+                    const inj_args = abi.Hix2Qwen4EmbedInjectArgs{
+                        .x_io_va = rk.scratch.x.va,
+                        .vis_emb_va = rk.scratch.vis_emb.va,
+                        .dst_pos_va = rk.scratch.vis_dst_pos.va,
+                        .n_vis = @intCast(vis_cnt),
+                        .hidden_size = H,
+                    };
+                    try self.device.submitKernelEx(rk.q, rk.k.embed_inject, .{ @intCast(vis_cnt), 1, 1 }, .{ 256, 1, 1 }, 0, std.mem.asBytes(&inj_args), null, q_pipe);
+                }
+
+                const exp_args = abi.Hix2Qwen4HcExpandArgs{
+                    .x_va = rk.scratch.x.va,
+                    .out_va = rk.scratch.s.va,
+                    .m_tokens = m_tot,
+                    .hidden_size = H,
+                    .hc_count = HC,
+                    .pad = 0,
+                };
+                try self.device.submitKernelEx(rk.q, rk.k.hc_expand, .{ m_tot, HC, 1 }, .{ 256, 1, 1 }, 0, std.mem.asBytes(&exp_args), null, q_pipe);
+            }
         }
 
         var sub_out_vas: [abi.HIX2_TP_MAX_WORLD]u64 = @splat(0);
@@ -6643,141 +7046,156 @@ fn forwardBatchImpl(
         }
 
         var next_hc_ready: NextHcReady = .{};
-        const emit_phase = (prof_opt != null and prof_opt.?.wantPhases() and !active_capture);
-        if (emit_phase) {
-            if (prof_opt.?.allocPhaseSignal(.embed_hc)) |ps| {
-                try self.device.submitBarrierEx(self.rankAt(0).q, &.{}, ps, .{ .barrier = false, .acquire = .none, .release = .agent, .suppress_doorbell = true });
+        const emit_phase = (prof_opt != null and prof_opt.?.wantPhases() and !active_capture and !use_split_graph);
+        if (!seg0_split_hit) {
+            if (emit_phase) {
+                if (prof_opt.?.allocPhaseSignal(.embed_hc)) |ps| {
+                    try self.device.submitBarrierEx(self.rankAt(0).q, &.{}, ps, .{ .barrier = false, .acquire = .none, .release = .agent, .suppress_doorbell = true });
+                }
+            } else if (active_capture) {
+                try active_graphs[0].?.markPhase(@intFromEnum(prof_mod.PhaseId.embed_hc));
             }
-        } else if (active_capture) {
-            try tp_entries[0].graph.markPhase(@intFromEnum(prof_mod.PhaseId.embed_hc));
         }
         const num_layers = self.w.layers.len;
         for (0..num_layers) |l| {
-            if (l > 0 and steer_ctx.active and self.steer.?.plan.hook_point == .hc_fold_pre_engram) {
-                try submitSteerSite(self, steer_ctx, l - 1, m_tot, w, false, io_slot);
-            }
-            const no_ple = (self.w.layers[l].ple == null);
-            const cur_s_hat_ready = next_hc_ready.s_hat and no_ple;
-            const cur_s_hat_i8 = next_hc_ready.s_hat_i8 and no_ple;
-            const cur_inj_ready = next_hc_ready.inj and no_ple;
-            const cur_s_hat_skip_f16 = next_hc_ready.s_hat_skip_f16 and no_ple;
-            var attn_s_hat_vas: [abi.HIX2_TP_MAX_WORLD]u64 = @splat(0);
-            var attn_down_vas: [abi.HIX2_TP_MAX_WORLD]u64 = @splat(0);
-            var attn_down_i8_vas: [abi.HIX2_TP_MAX_WORLD]u64 = @splat(0);
-            var attn_down_sc_vas: [abi.HIX2_TP_MAX_WORLD]u64 = @splat(0);
-            var attn_inj_vas: [abi.HIX2_TP_MAX_WORLD]u64 = @splat(0);
-            var attn_up_vas: [abi.HIX2_TP_MAX_WORLD]u64 = @splat(0);
-            var attn_up_i8_vas: [abi.HIX2_TP_MAX_WORLD]u64 = @splat(0);
-            var attn_up_sc_vas: [abi.HIX2_TP_MAX_WORLD]u64 = @splat(0);
-            var attn_out_vas: [abi.HIX2_TP_MAX_WORLD]u64 = @splat(0);
-            // For large TP prefill chunks, avoid w× redundant GPU PCIe reads of host-pinned
-            // ple_stage_bufs: each rank pulls only its 1/w slice into scratch.ple_key and
-            // exchanges via P2P allGatherF16Async into scratch.ple_e (bit-exact, zero aliasing).
-            const ple_pre_staged: bool = blk_ple_ag: {
-                if (no_ple or w <= 1 or !ple_async_active or active_capture or m_tot < 64) break :blk_ple_ag false;
-                const HCH_loc: u32 = HC * H;
-                if (HCH_loc < 64 or H < 64 or (ple_dim & 7) != 0) break :blk_ple_ag false;
-                const ple_elems: usize = @as(usize, m_tot) * ple_dim;
-                if ((ple_elems % w) != 0) break :blk_ple_ag false;
-                const slice_elems: usize = ple_elems / w;
-                if ((slice_elems & 7) != 0) break :blk_ple_ag false;
-                const slice_bytes: usize = slice_elems * 2;
-                if (slice_bytes > self.rankAt(0).scratch.ple_key.size) break :blk_ple_ag false;
-                if (self.tp_group == null) break :blk_ple_ag false;
-                const ple_idx = self.w.layers[l].ple_idx;
-                var ag_in_vas: [abi.HIX2_TP_MAX_WORLD]u64 = @splat(0);
-                var ag_out_vas: [abi.HIX2_TP_MAX_WORLD]u64 = @splat(0);
-                const count_u32: u32 = @intCast(slice_bytes / 4);
-                const n_vec: u32 = count_u32 >> 2;
-                const copy_blocks: u32 = @min(@max((n_vec + 255) / 256, 1), 1024);
+            const skip_pre = use_split_graph and ((l == 0 and seg0_split_hit) or (l > 0 and allSplitHavePackets(w, &split_plans, 2 * l)));
+            if (skip_pre) {
+                try replaySplitSegment(self, w, &split_plans, 2 * l, patch_data, .drain_sig, &submitted_work);
+                split_any_hit = true;
+            } else {
+                if (use_split_graph and l > 0) {
+                    try beginSplitSegmentCapture(self, w, &split_plans, 2 * l, &active_capture, &tp_capturing, &active_graphs);
+                    split_any_cap = true;
+                }
+                if (!active_capture) {
+                    for (0..w) |r| submitted_work[r] = true;
+                }
+                if (l > 0 and steer_ctx.active and self.steer.?.plan.hook_point == .hc_fold_pre_engram) {
+                    try submitSteerSite(self, steer_ctx, l - 1, m_tot, w, false, io_slot);
+                }
+                const no_ple = (self.w.layers[l].ple == null);
+                const cur_s_hat_ready = next_hc_ready.s_hat and no_ple;
+                const cur_s_hat_i8 = next_hc_ready.s_hat_i8 and no_ple;
+                const cur_inj_ready = next_hc_ready.inj and no_ple;
+                const cur_s_hat_skip_f16 = next_hc_ready.s_hat_skip_f16 and no_ple;
+                var attn_s_hat_vas: [abi.HIX2_TP_MAX_WORLD]u64 = @splat(0);
+                var attn_down_vas: [abi.HIX2_TP_MAX_WORLD]u64 = @splat(0);
+                var attn_down_i8_vas: [abi.HIX2_TP_MAX_WORLD]u64 = @splat(0);
+                var attn_down_sc_vas: [abi.HIX2_TP_MAX_WORLD]u64 = @splat(0);
+                var attn_inj_vas: [abi.HIX2_TP_MAX_WORLD]u64 = @splat(0);
+                var attn_up_vas: [abi.HIX2_TP_MAX_WORLD]u64 = @splat(0);
+                var attn_up_i8_vas: [abi.HIX2_TP_MAX_WORLD]u64 = @splat(0);
+                var attn_up_sc_vas: [abi.HIX2_TP_MAX_WORLD]u64 = @splat(0);
+                var attn_out_vas: [abi.HIX2_TP_MAX_WORLD]u64 = @splat(0);
+                // For large TP prefill chunks, avoid w× redundant GPU PCIe reads of host-pinned
+                // ple_stage_bufs: each rank pulls only its 1/w slice into scratch.ple_key and
+                // exchanges via P2P allGatherF16Async into scratch.ple_e (bit-exact, zero aliasing).
+                const ple_pre_staged: bool = blk_ple_ag: {
+                    if (no_ple or w <= 1 or !ple_async_active or active_capture or m_tot < 64) break :blk_ple_ag false;
+                    const HCH_loc: u32 = HC * H;
+                    if (HCH_loc < 64 or H < 64 or (ple_dim & 7) != 0) break :blk_ple_ag false;
+                    const ple_elems: usize = @as(usize, m_tot) * ple_dim;
+                    if ((ple_elems % w) != 0) break :blk_ple_ag false;
+                    const slice_elems: usize = ple_elems / w;
+                    if ((slice_elems & 7) != 0) break :blk_ple_ag false;
+                    const slice_bytes: usize = slice_elems * 2;
+                    if (slice_bytes > self.rankAt(0).scratch.ple_key.size) break :blk_ple_ag false;
+                    if (self.tp_group == null) break :blk_ple_ag false;
+                    const ple_idx = self.w.layers[l].ple_idx;
+                    var ag_in_vas: [abi.HIX2_TP_MAX_WORLD]u64 = @splat(0);
+                    var ag_out_vas: [abi.HIX2_TP_MAX_WORLD]u64 = @splat(0);
+                    const count_u32: u32 = @intCast(slice_bytes / 4);
+                    const n_vec: u32 = count_u32 >> 2;
+                    const copy_blocks: u32 = @min(@max((n_vec + 255) / 256, 1), 1024);
+                    for (0..w) |r| {
+                        const rk = self.rankAt(r);
+                        const sig_p = self.ple_worker.pleSig(r, ple_idx);
+                        const ready_val = @atomicLoad(i64, @as(*const i64, @ptrCast(@volatileCast(sig_p.host_ptr.?))), .acquire);
+                        if (ready_val != 0) {
+                            try self.device.submitBarrierEx(rk.q, &.{sig_p}, null, .{
+                                .barrier = false,
+                                .acquire = .none,
+                                .release = .none,
+                                .flush_doorbell = false,
+                            });
+                        }
+                        const src_va = self.ple_worker.ple_stage_vas[r][ple_buf_used] + @as(u64, ple_idx) * @as(u64, ple_e_stride) + @as(u64, r) * @as(u64, slice_bytes);
+                        const dst_va = rk.scratch.ple_key.va;
+                        const copy_args = abi.Hix2CopyBytesU32Args{
+                            .src_va = src_va,
+                            .dst_va = dst_va,
+                            .count_u32 = count_u32,
+                            .pad = 0,
+                        };
+                        try self.device.submitKernelEx(rk.q, rk.k.copy_bytes_u32, .{ copy_blocks, 1, 1 }, .{ 256, 1, 1 }, 0, std.mem.asBytes(&copy_args), null, q_pipe);
+                        ag_in_vas[r] = dst_va;
+                        ag_out_vas[r] = rk.scratch.ple_e.va + @as(u64, ple_idx) * @as(u64, ple_e_stride);
+                    }
+                    try self.tp_group.?.allGatherF16Async(ag_in_vas[0..w], ag_out_vas[0..w], slice_elems, self.tp_queues[0..w]);
+                    break :blk_ple_ag true;
+                };
                 for (0..w) |r| {
                     const rk = self.rankAt(r);
-                    const sig_p = self.ple_worker.pleSig(r, ple_idx);
-                    const ready_val = @atomicLoad(i64, @as(*const i64, @ptrCast(@volatileCast(sig_p.host_ptr.?))), .acquire);
-                    if (ready_val != 0) {
-                        try self.device.submitBarrierEx(rk.q, &.{sig_p}, null, .{
-                            .barrier = false,
-                            .acquire = .none,
-                            .release = .none,
-                            .flush_doorbell = false,
-                        });
+                    const lw = &rk.w.layers[l];
+                    attn_s_hat_vas[r] = rk.scratch.s_hat.va;
+                    attn_down_vas[r] = lw.attn_hc.down.va;
+                    attn_down_i8_vas[r] = lw.attn_hc.down_i8.va;
+                    attn_down_sc_vas[r] = lw.attn_hc.down_sc.va;
+                    attn_inj_vas[r] = lw.attn_hc.inj.va;
+                    attn_up_vas[r] = lw.attn_hc.up.va;
+                    attn_up_i8_vas[r] = lw.attn_hc.up_i8.va;
+                    attn_up_sc_vas[r] = lw.attn_hc.up_sc.va;
+                    attn_out_vas[r] = rk.scratch.blk_in.va;
+                    try submitLayerPle(self, rk, lw, items, m_tot, ple_async_active, ple_buf_used, ple_e_stride, active_capture, if (active_capture) active_graphs[r] else null, verify_opt, ple_pre_staged);
+                    if (!cur_s_hat_ready) {
+                        const na = abi.Hix2Qwen4HcNormArgs{
+                            .x_va = rk.scratch.s.va,
+                            .weight_va = lw.attn_hc.norm.va,
+                            .out_va = rk.scratch.s_hat.va,
+                            .m_tokens = m_tot,
+                            .hidden_size = H,
+                            .hc_count = HC,
+                            .eps = mc.rms_norm_eps,
+                        };
+                        try self.device.submitKernelEx(rk.q, rk.k.hc_norm, .{ m_tot, HC, 1 }, .{ 256, 1, 1 }, 0, std.mem.asBytes(&na), null, q_pipe);
                     }
-                    const src_va = self.ple_worker.ple_stage_vas[r][ple_buf_used] + @as(u64, ple_idx) * @as(u64, ple_e_stride) + @as(u64, r) * @as(u64, slice_bytes);
-                    const dst_va = rk.scratch.ple_key.va;
-                    const copy_args = abi.Hix2CopyBytesU32Args{
-                        .src_va = src_va,
-                        .dst_va = dst_va,
-                        .count_u32 = count_u32,
-                        .pad = 0,
-                    };
-                    try self.device.submitKernelEx(rk.q, rk.k.copy_bytes_u32, .{ copy_blocks, 1, 1 }, .{ 256, 1, 1 }, 0, std.mem.asBytes(&copy_args), null, q_pipe);
-                    ag_in_vas[r] = dst_va;
-                    ag_out_vas[r] = rk.scratch.ple_e.va + @as(u64, ple_idx) * @as(u64, ple_e_stride);
                 }
-                try self.tp_group.?.allGatherF16Async(ag_in_vas[0..w], ag_out_vas[0..w], slice_elems, self.tp_queues[0..w]);
-                break :blk_ple_ag true;
-            };
-            for (0..w) |r| {
-                const rk = self.rankAt(r);
-                const lw = &rk.w.layers[l];
-                attn_s_hat_vas[r] = rk.scratch.s_hat.va;
-                attn_down_vas[r] = lw.attn_hc.down.va;
-                attn_down_i8_vas[r] = lw.attn_hc.down_i8.va;
-                attn_down_sc_vas[r] = lw.attn_hc.down_sc.va;
-                attn_inj_vas[r] = lw.attn_hc.inj.va;
-                attn_up_vas[r] = lw.attn_hc.up.va;
-                attn_up_i8_vas[r] = lw.attn_hc.up_i8.va;
-                attn_up_sc_vas[r] = lw.attn_hc.up_sc.va;
-                attn_out_vas[r] = rk.scratch.blk_in.va;
-                try submitLayerPle(self, rk, lw, items, m_tot, ple_async_active, ple_buf_used, ple_e_stride, active_capture, if (active_capture) tp_entries[r] else null, verify_opt, ple_pre_staged);
-                if (!cur_s_hat_ready) {
-                    const na = abi.Hix2Qwen4HcNormArgs{
-                        .x_va = rk.scratch.s.va,
-                        .weight_va = lw.attn_hc.norm.va,
-                        .out_va = rk.scratch.s_hat.va,
-                        .m_tokens = m_tot,
-                        .hidden_size = H,
-                        .hc_count = HC,
-                        .eps = mc.rms_norm_eps,
-                    };
-                    try self.device.submitKernelEx(rk.q, rk.k.hc_norm, .{ m_tot, HC, 1 }, .{ 256, 1, 1 }, 0, std.mem.asBytes(&na), null, q_pipe);
-                }
-            }
-            try submitHcDownUpAllRanksOpt(self, w, m_tot, attn_s_hat_vas[0..w], attn_down_vas[0..w], attn_down_i8_vas[0..w], attn_down_sc_vas[0..w], attn_inj_vas[0..w], attn_up_vas[0..w], attn_up_i8_vas[0..w], attn_up_sc_vas[0..w], attn_out_vas[0..w], cur_s_hat_i8, cur_inj_ready, cur_s_hat_skip_f16);
-            for (0..w) |r| {
-                const rk = self.rankAt(r);
-                const lw = &rk.w.layers[l];
-                if (r == 0) {
-                    if (emit_phase) {
-                        if (prof_opt.?.allocPhaseSignal(.hc_in)) |ps| {
-                            try self.device.submitBarrierEx(rk.q, &.{}, ps, .{ .barrier = false, .acquire = .none, .release = .agent, .suppress_doorbell = true });
+                try submitHcDownUpAllRanksOpt(self, w, m_tot, attn_s_hat_vas[0..w], attn_down_vas[0..w], attn_down_i8_vas[0..w], attn_down_sc_vas[0..w], attn_inj_vas[0..w], attn_up_vas[0..w], attn_up_i8_vas[0..w], attn_up_sc_vas[0..w], attn_out_vas[0..w], cur_s_hat_i8, cur_inj_ready, cur_s_hat_skip_f16);
+                for (0..w) |r| {
+                    const rk = self.rankAt(r);
+                    const lw = &rk.w.layers[l];
+                    if (r == 0) {
+                        if (emit_phase) {
+                            if (prof_opt.?.allocPhaseSignal(.hc_in)) |ps| {
+                                try self.device.submitBarrierEx(rk.q, &.{}, ps, .{ .barrier = false, .acquire = .none, .release = .agent, .suppress_doorbell = true });
+                            }
+                        } else if (active_capture) {
+                            try active_graphs[0].?.markPhase(@intFromEnum(prof_mod.PhaseId.hc_in));
                         }
-                    } else if (active_capture) {
-                        try tp_entries[0].graph.markPhase(@intFromEnum(prof_mod.PhaseId.hc_in));
                     }
-                }
-                switch (lw.attn) {
-                    .gdn => |*gw| try submitLayerGdn(self, rk, lw, gw, items, m_tot, if (active_capture) tp_entries[r] else null, verify_opt),
-                    .qsa => |*qw| try submitLayerQsa(self, rk, lw, qw, items, m_tot, r, if (active_capture) tp_entries[r] else null, verify_opt, rank_stage_counts[r]),
-                }
-                if (r == 0) {
-                    const p_id: prof_mod.PhaseId = if (lw.attn == .gdn) .gdn else .qsa;
-                    if (emit_phase) {
-                        if (prof_opt.?.allocPhaseSignal(p_id)) |ps| {
-                            try self.device.submitBarrierEx(rk.q, &.{}, ps, .{ .barrier = false, .acquire = .none, .release = .agent, .suppress_doorbell = true });
+                    switch (lw.attn) {
+                        .gdn => |*gw| try submitLayerGdn(self, rk, lw, gw, items, m_tot, if (active_capture) active_graphs[r] else null, verify_opt),
+                        .qsa => |*qw| try submitLayerQsa(self, rk, lw, qw, items, m_tot, r, if (active_capture) active_graphs[r] else null, verify_opt, rank_stage_counts[r]),
+                    }
+                    if (r == 0) {
+                        const p_id: prof_mod.PhaseId = if (lw.attn == .gdn) .gdn else .qsa;
+                        if (emit_phase) {
+                            if (prof_opt.?.allocPhaseSignal(p_id)) |ps| {
+                                try self.device.submitBarrierEx(rk.q, &.{}, ps, .{ .barrier = false, .acquire = .none, .release = .agent, .suppress_doorbell = true });
+                            }
+                        } else if (active_capture) {
+                            try active_graphs[0].?.markPhase(@intFromEnum(p_id));
                         }
-                    } else if (active_capture) {
-                        try tp_entries[0].graph.markPhase(@intFromEnum(p_id));
                     }
                 }
-            }
 
-            if (w > 1) {
-                try self.tp_group.?.allReduceF16Async(sub_out_vas[0..w], sub_out_vas[0..w], @as(usize, m_tot) * @as(usize, H), self.tp_queues[0..w]);
-                try markRank0Phase(self, .all_reduce, emit_phase, if (active_capture) tp_entries[0] else null);
-            }
-            if (steer_ctx.active and (self.steer.?.plan.hook_point == .hc_fold_pre_engram or self.steer.?.plan.hook_point == .attn_out_pre_residual)) {
-                try submitSteerSite(self, steer_ctx, l, m_tot, w, true, io_slot);
+                if (w > 1) {
+                    try self.tp_group.?.allReduceF16Async(sub_out_vas[0..w], sub_out_vas[0..w], @as(usize, m_tot) * @as(usize, H), self.tp_queues[0..w]);
+                    try markRank0Phase(self, .all_reduce, emit_phase, if (active_capture) active_graphs[0] else null);
+                }
+                if (steer_ctx.active and (self.steer.?.plan.hook_point == .hc_fold_pre_engram or self.steer.?.plan.hook_point == .attn_out_pre_residual)) {
+                    try submitSteerSite(self, steer_ctx, l, m_tot, w, true, io_slot);
+                }
             }
 
             const is_last_layer = (l + 1 == num_layers);
@@ -6797,53 +7215,50 @@ fn forwardBatchImpl(
                 self.rankAt(0).w.final_hc_norm.va
             else
                 0;
-            next_hc_ready = try submitLayerMoe(self, l, m_tot, w, &sub_out_vas, is_last_layer, next_has_ple, next_attn_norm_va, emit_phase, if (active_capture) tp_entries[0] else null, steer_ctx, io_slot);
-            if (steer_ctx.active and (self.steer.?.plan.hook_point == .residual_stream_post_layer or
-                (is_last_layer and self.steer.?.plan.hook_point == .hc_fold_pre_engram)))
-            {
-                try submitSteerSite(self, steer_ctx, l, m_tot, w, false, io_slot);
-            }
-            if (self.dflash2_capture_active) {
-                for (0..self.dflash2_num_aux) |ai| {
-                    if (l == self.dflash2_target_layers[ai]) {
-                        for (0..w) |r| {
-                            const rk = self.rankAt(r);
-                            const hm_args = abi.Hix2Dflash2HcMeanArgs{
-                                .s_va = rk.scratch.s.va,
-                                .out_va = self.dflash2_aux_vas[r],
-                                .m_tokens = m_tot,
-                                .hidden_size = H,
-                                .hc_count = HC,
-                                .num_aux = self.dflash2_num_aux,
-                                .aux_slot = @intCast(ai),
-                                .pad = 0,
-                            };
-                            try self.device.submitKernelEx(rk.q, rk.k.dflash2.hc_mean, .{ m_tot, 1, 1 }, .{ 256, 1, 1 }, 0, std.mem.asBytes(&hm_args), null, q_pipe);
-                        }
-                    }
+            if (use_split_graph) {
+                if (!skip_pre) {
+                    _ = try submitLayerMoePreRouter(self, l, m_tot, w, false, active_graphs[0], true);
+                    try finishCapturedGraphs(self, w, &active_capture, &tp_capturing, &submitted_work, &active_graphs, patch_data, .drain_sig, false);
                 }
+                var post_state = MoePreRouterState{};
+                const paged_res = try preparePagedLayerExperts(self, l, m_tot, w, &post_state);
+                const seg_post = 2 * l + 1;
+                if (paged_res == .all_resident and allSplitHavePackets(w, &split_plans, seg_post)) {
+                    try replaySplitSegment(self, w, &split_plans, seg_post, patch_data, .none, &submitted_work);
+                    split_any_hit = true;
+                    next_hc_ready = computeLayerMoeNextHcReady(self, l, m_tot, w, is_last_layer, next_has_ple, next_attn_norm_va, steer_ctx);
+                } else if (paged_res == .all_resident) {
+                    try beginSplitSegmentCapture(self, w, &split_plans, seg_post, &active_capture, &tp_capturing, &active_graphs);
+                    split_any_cap = true;
+                    next_hc_ready = try finishLayerMoePostRouter(self, l, m_tot, w, &sub_out_vas, is_last_layer, next_has_ple, next_attn_norm_va, false, active_graphs[0], steer_ctx, io_slot, &post_state, .all_resident);
+                    try submitLayerPostMoeHooks(self, l, m_tot, w, is_last_layer, false, active_graphs[0], steer_ctx, io_slot);
+                    try finishCapturedGraphs(self, w, &active_capture, &tp_capturing, &submitted_work, &active_graphs, patch_data, .none, false);
+                } else {
+                    for (0..w) |r| submitted_work[r] = true;
+                    next_hc_ready = try finishLayerMoePostRouter(self, l, m_tot, w, &sub_out_vas, is_last_layer, next_has_ple, next_attn_norm_va, false, null, steer_ctx, io_slot, &post_state, paged_res);
+                    try submitLayerPostMoeHooks(self, l, m_tot, w, is_last_layer, false, null, steer_ctx, io_slot);
+                }
+            } else {
+                next_hc_ready = try submitLayerMoe(self, l, m_tot, w, &sub_out_vas, is_last_layer, next_has_ple, next_attn_norm_va, emit_phase, if (active_capture) active_graphs[0] else null, steer_ctx, io_slot);
+                try submitLayerPostMoeHooks(self, l, m_tot, w, is_last_layer, emit_phase, if (active_capture) active_graphs[0] else null, steer_ctx, io_slot);
             }
-            const end_moe_phase: prof_mod.PhaseId = if (w > 1) .hc_in else .moe;
-            try markRank0Phase(self, end_moe_phase, emit_phase, if (active_capture) tp_entries[0] else null);
         }
 
         if (verify_opt) |vo| {
             try submitVerifyHeadAndFinish(
                 self,
                 m_tot,
-                items.len,
                 w,
                 next_hc_ready.s_hat,
                 vo,
                 &active_capture,
                 &tp_capturing,
-                &tp_entries,
-                &pos_arr,
-                &tok_len_arr,
-                &rand_arr,
-                &ple_async_active,
-                ple_buf_used,
-                ple_e_stride,
+                &submitted_work,
+                &active_graphs,
+                &split_plans,
+                patch_data,
+                &split_any_hit,
+                &split_any_cap,
             );
         } else if (n_sample == 0) {
             const can_defer_wait = (!active_capture) and (!self.mtp_capture_sync or self.prefill_mtp_handoff) and (!self.dflash2_capture_active) and
@@ -6866,19 +7281,10 @@ fn forwardBatchImpl(
                 return;
             }
             if (active_capture) {
-                const cur_base_bank: u32 = if (verify_opt) |vo| vo.base_bank else 0;
-                for (0..w) |r| {
-                    const rk = self.rankAt(r);
-                    try self.device.endGraphCapture(rk.q);
-                    tp_capturing[r] = false;
-                    const ple_base: u64 = if (ple_async_active) self.ple_worker.ple_stage_vas[r][ple_buf_used] else 0;
-                    tp_entries[r].graph.applyPatchesExWithLenAndBank(pos_arr[0..items.len], tok_len_arr[0..items.len], rand_arr[0..items.len], ple_base, ple_e_stride, cur_base_bank);
-                    try replayGraphRank(self, r, rk.q, &tp_entries[r].graph, rk.sig);
-                }
-                active_capture = false;
-                self.graph_captures += 1;
+                try finishCapturedGraphs(self, w, &active_capture, &tp_capturing, &submitted_work, &active_graphs, patch_data, .step_sig, true);
             } else {
                 for (0..w) |r| {
+                    submitted_work[r] = true;
                     const rk = self.rankAt(r);
                     try self.device.submitBarrier(rk.q, &.{}, rk.sig);
                 }
@@ -6886,6 +7292,7 @@ fn forwardBatchImpl(
             for (0..w) |r| {
                 const rk = self.rankAt(r);
                 try self.device.waitSignal(rk.q, rk.sig, 10_000_000_000);
+                submitted_work[r] = false;
                 if (rk.w.expert_pager) |*ep| {
                     ep.unpinAllLayers();
                     try ep.maybeRebalance();
@@ -6893,6 +7300,14 @@ fn forwardBatchImpl(
             }
             self.chunk_inflight = .{ false, false };
             const ple_ns_chunk = try waitPleTimed(self, &ple_async_active);
+            if (use_split_graph) {
+                if (split_any_cap) {
+                    self.graph_captures += 1;
+                } else if (split_any_hit) {
+                    self.graph_hits += 1;
+                    graph_replayed = true;
+                }
+            }
             if (prof_opt) |p| {
                 const sig_ts = self.device.readSignalTs(self.rankAt(0).sig);
                 const step_end_ts = if (sig_ts.end_ts != 0) sig_ts.end_ts else sig_ts.start_ts;
@@ -6902,7 +7317,15 @@ fn forwardBatchImpl(
             }
             return;
         } else {
-            try submitFinalLmHeadAndSample(self, items, n_sample, w, any_stochastic, &active_capture, &tp_capturing, &tp_entries, &pos_arr, &rand_arr, ple_async_active, ple_buf_used, ple_e_stride);
+            try submitFinalLmHeadAndSample(self, items, n_sample, w, any_stochastic, &active_capture, &tp_capturing, &submitted_work, &active_graphs, &split_plans, patch_data, &split_any_hit, &split_any_cap);
+        }
+        if (use_split_graph) {
+            if (split_any_cap) {
+                self.graph_captures += 1;
+            } else if (split_any_hit) {
+                self.graph_hits += 1;
+                graph_replayed = true;
+            }
         }
     }
 
@@ -6910,6 +7333,7 @@ fn forwardBatchImpl(
         for (0..w) |r| {
             const rk = self.rankAt(r);
             try self.device.waitSignal(rk.q, rk.sig, 65_000_000_000);
+            submitted_work[r] = false;
         }
         self.chunk_inflight = .{ false, false };
         if (ple_async_active) {
@@ -6928,7 +7352,7 @@ fn forwardBatchImpl(
         return;
     }
 
-    try waitAndReadBatchTokens(self, items, out_tokens, n_sample, w, any_stochastic, &ple_async_active);
+    try waitAndReadBatchTokens(self, items, out_tokens, n_sample, w, any_stochastic, &ple_async_active, &submitted_work);
     prof_mod.usdtProbe2("hix2", "step_batch", items.len, m_tot);
     if (prof_opt) |p| {
         const sig_ts = self.device.readSignalTs(self.rankAt(0).sig);
@@ -6956,4 +7380,112 @@ fn forwardBatchImpl(
 
 test {
     _ = prefill_heuristics;
+}
+
+test "canUseForwardGraph allows stochastic, c>=2, k=0 verify, mixed decode, and multimodal decode" {
+    var mrope_buf: [12]u32 = @splat(1); // 4 tokens worth of mRoPE positions (len/3 = 4)
+    var vis_dst_buf = [_]u32{ 1, 2 };
+    const sl_text = types.Qwen4SeqSlot{
+        .slot_idx = 0,
+        .ple_conv_state = &.{},
+        .gdn_conv_state = &.{},
+        .gdn_rec_state = &.{},
+        .qsa_idx_k_ring = &.{},
+        .qsa_idx_k_comp = &.{},
+    };
+    const sl_mm = types.Qwen4SeqSlot{
+        .slot_idx = 1,
+        .prompt_len = 4,
+        .processed_pos = 4,
+        .rope_delta = -3,
+        .mrope_pos = &mrope_buf,
+        .vis_dst_pos = &vis_dst_buf,
+        .ple_conv_state = &.{},
+        .gdn_conv_state = &.{},
+        .gdn_rec_state = &.{},
+        .qsa_idx_k_ring = &.{},
+        .qsa_idx_k_comp = &.{},
+    };
+
+    const tok1 = [_]u32{42};
+    const tok3 = [_]u32{ 42, 43, 44 };
+    const tok9 = [_]u32{ 1, 2, 3, 4, 5, 6, 7, 8, 9 };
+
+    // Batched c=2 mixed stochastic decode + cooldown/sync item (len=3, do_sample=false)
+    const mixed_items = [_]types.BatchSeqItem{
+        .{ .sl = &sl_text, .tokens = &tok1, .pos_start = 10, .do_sample = true, .sampling = .{ .temperature = 0.7 } },
+        .{ .sl = &sl_mm, .tokens = &tok3, .pos_start = 4, .do_sample = false },
+    };
+    try std.testing.expect(canUseForwardGraph(true, false, false, &mixed_items, null, 4));
+    try std.testing.expect(!itemUsesMropeTable(mixed_items[1], 4));
+    try std.testing.expect(!itemHasVisInject(mixed_items[1]));
+
+    // Multimodal prompt position inside mrope table/vis inject falls back cleanly
+    const mm_prefill = [_]types.BatchSeqItem{
+        .{ .sl = &sl_mm, .tokens = &tok1, .pos_start = 2, .do_sample = false },
+    };
+    try std.testing.expect(itemUsesMropeTable(mm_prefill[0], 4));
+    try std.testing.expect(itemHasVisInject(mm_prefill[0]));
+    try std.testing.expect(!canUseForwardGraph(true, false, false, &mm_prefill, null, 4));
+
+    // Overlapping QSA compression block (mrope_len=5, compress_ratio=4) keeps table until pos=8
+    var mrope_unaligned: [15]u32 = @splat(1); // 5 tokens -> aligned block end = 8
+    var sl_mm_unaligned = sl_mm;
+    sl_mm_unaligned.mrope_pos = &mrope_unaligned;
+    const mm_overlap5 = [_]types.BatchSeqItem{.{ .sl = &sl_mm_unaligned, .tokens = &tok1, .pos_start = 5, .do_sample = false }};
+    const mm_overlap7 = [_]types.BatchSeqItem{.{ .sl = &sl_mm_unaligned, .tokens = &tok1, .pos_start = 7, .do_sample = false }};
+    const mm_past8 = [_]types.BatchSeqItem{.{ .sl = &sl_mm_unaligned, .tokens = &tok1, .pos_start = 8, .do_sample = false }};
+    try std.testing.expect(itemUsesMropeTable(mm_overlap5[0], 4));
+    try std.testing.expect(!canUseForwardGraph(true, false, false, &mm_overlap5, null, 4));
+    try std.testing.expect(itemUsesMropeTable(mm_overlap7[0], 4));
+    try std.testing.expect(!canUseForwardGraph(true, false, false, &mm_overlap7, null, 4));
+    try std.testing.expect(!itemUsesMropeTable(mm_past8[0], 4));
+    try std.testing.expect(canUseForwardGraph(true, false, false, &mm_past8, null, 4));
+
+    // Verify k=0 (len=1) and need_full_logits=true (T>0) both remain graphable
+    const k0_verify = [_]types.BatchSeqItem{
+        .{ .sl = &sl_mm, .tokens = &tok1, .pos_start = 4, .do_sample = false },
+    };
+    const vo_full = VerifyBatchOpts{
+        .final_h_vas = @splat(0),
+        .logits_vas = @splat(0),
+        .preds_vas = @splat(0),
+        .argmax_part_val_vas = @splat(0),
+        .argmax_part_idx_vas = @splat(0),
+        .tp_val_vas = @splat(0),
+        .tp_idx_vas = @splat(0),
+        .need_full_logits = true,
+        .base_bank = 2,
+        .num_banks = 8,
+    };
+    try std.testing.expect(canUseForwardGraph(true, false, false, &k0_verify, vo_full, 4));
+
+    // Banked verify only graphs for c=1, unbanked verify graphs for c>=2
+    const c2_verify = [_]types.BatchSeqItem{
+        .{ .sl = &sl_text, .tokens = &tok3, .pos_start = 10, .do_sample = false },
+        .{ .sl = &sl_mm, .tokens = &tok3, .pos_start = 4, .do_sample = false },
+    };
+    try std.testing.expect(!canUseForwardGraph(true, false, false, &c2_verify, vo_full, 4));
+    var vo_unbanked = vo_full;
+    vo_unbanked.num_banks = 0;
+    try std.testing.expect(canUseForwardGraph(true, false, false, &c2_verify, vo_unbanked, 4));
+
+    // Chunk >8 tokens, qsa_ws, qsa_stage_active, or enable_graphs=false stay ungraphed
+    const big_chunk = [_]types.BatchSeqItem{.{ .sl = &sl_text, .tokens = &tok9, .pos_start = 0, .do_sample = false }};
+    try std.testing.expect(!canUseForwardGraph(true, false, false, &big_chunk, null, 4));
+    try std.testing.expect(!canUseForwardGraph(false, false, false, &mixed_items, null, 4));
+    try std.testing.expect(!canUseForwardGraph(true, true, false, &mixed_items, null, 4));
+    try std.testing.expect(!canUseForwardGraph(true, false, true, &mixed_items, null, 4));
+
+    // Verify GRAPH_MAX_BATCH=32 key distinguishes high-bit sample/sampling/sparse masks, need_full_logits, and verify_num_banks
+    const k_a = types.Qwen4GraphKey{ .n_seqs = 20, .need_full_logits = 0, .sample_mask = @as(u32, 1) << 19 };
+    var k_b = k_a;
+    k_b.need_full_logits = 1;
+    try std.testing.expect(!std.meta.eql(k_a, k_b));
+
+    var k_c = k_a;
+    k_c.is_verify = 1;
+    var k_d = k_c;
+    k_d.verify_num_banks = 8;
+    try std.testing.expect(!std.meta.eql(k_c, k_d));
 }

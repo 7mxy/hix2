@@ -93,18 +93,22 @@ pub const q_pipe = hal.DispatchOpts{ .barrier = true, .flush_doorbell = false };
 pub const q_par = hal.DispatchOpts{ .barrier = false, .flush_doorbell = false };
 pub const q_sys = hal.DispatchOpts{ .barrier = true, .acquire = .system, .release = .system, .flush_doorbell = false };
 
-pub const GRAPH_MAX_BATCH: usize = 16;
+pub const GRAPH_MAX_BATCH: usize = 32;
 pub const GRAPH_CACHE_CAP: usize = 32;
 pub const GRAPH_KA_CAPACITY: usize = 2 * 1024 * 1024;
+pub const SPLIT_GRAPH_CACHE_CAP: usize = 4;
+pub const SPLIT_GRAPH_KA_CAP: usize = 96 * 1024;
 
 pub const Qwen4GraphKey = struct {
     n_seqs: u16 = 0,
-    m_tokens: u8 = 1,
+    m_tokens: u16 = 1,
     is_verify: u8 = 0,
     ple_mode: u8 = 0, // 0=none, 1=async (ple_e_va patched), 3=sync
-    sampling_mask: u16 = 0,
-    sparse_mask: u16 = 0,
-    sampling_sig: u64 = 0,
+    need_full_logits: u8 = 0,
+    verify_num_banks: u8 = 0,
+    sample_mask: u32 = 0,
+    sampling_mask: u32 = 0,
+    sparse_mask: u32 = 0,
     steer_sig: u64 = 0,
     slots: [GRAPH_MAX_BATCH]u8 = @splat(0xFF),
     tok_lens: [GRAPH_MAX_BATCH]u8 = @splat(0),
@@ -113,6 +117,7 @@ pub const Qwen4GraphKey = struct {
 
 pub const Qwen4GraphCache = aql_graph.AqlGraphCache(Qwen4GraphKey, GRAPH_CACHE_CAP, GRAPH_KA_CAPACITY);
 pub const Qwen4GraphEntry = Qwen4GraphCache.Entry;
+pub const Qwen4SplitGraphCache = aql_graph.SplitGraphCache(Qwen4GraphKey, SPLIT_GRAPH_CACHE_CAP, SPLIT_GRAPH_KA_CAP);
 
 pub const PleStorageMode = ngram.PleStorageMode;
 

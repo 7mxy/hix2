@@ -412,6 +412,7 @@ pub const HipThin = struct {
             switch (op) {
                 .kernel => |ko| try submitKernelEx(ctx, q, ko.k, ko.grid, ko.block, ko.lds_bytes, hp[ko.ka_off..][0..ko.ka_len], sig, ko.opts),
                 .barrier => |bo| try submitBarrier(ctx, q, bo.deps[0..bo.dep_count], sig),
+                .copy => |co| try submitCopyAsync(ctx, q, co.dst_va, co.src_va, co.nbytes, sig),
             }
         }
     }
@@ -564,6 +565,16 @@ pub const HipThin = struct {
     ) hal.Error!void {
         const self = fromCtx(ctx);
         if (q.idx >= self.streams.items.len) return error.HipError;
+        if (q.idx < self.capture_graphs.items.len) {
+            if (self.capture_graphs.items[q.idx]) |g| {
+                g.fallback_ops.append(g.allocator, .{ .copy = .{
+                    .dst_va = dst_va,
+                    .src_va = src_va,
+                    .nbytes = nbytes,
+                } }) catch return error.OutOfMemory;
+                return;
+            }
+        }
         if (self.api.hipSetDevice(self.devs[q.dev_idx]) != hipSuccess) return error.HipError;
         const st = self.streams.items[q.idx];
         if (nbytes > 0) {

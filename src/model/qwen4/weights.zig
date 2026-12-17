@@ -3598,6 +3598,7 @@ pub const Qwen4PeerRank = struct {
     slots: []types.Qwen4SeqSlot,
     zero_descs_buf: hal.GpuBuf,
     graph_cache: types.Qwen4GraphCache = .{},
+    split_graph_cache: types.Qwen4SplitGraphCache = .{},
 };
 
 pub const Qwen4RankView = struct {

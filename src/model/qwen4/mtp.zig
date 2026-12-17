@@ -34,13 +34,17 @@ const MTP_GRAPH_CAP: usize = 32;
 const MTP_GRAPH_KA_CAP: usize = 256 * 1024;
 
 pub const MtpGraphKey = struct {
-    slot_idx: u8,
-    m_tokens: u8,
-    src_mode: u8,
-    do_sample_last: u8,
-    use_sparse: u8,
-    split_cnt: u8,
+    n_seqs: u8 = 1,
+    m_tokens: u16 = 0,
+    src_mode: u8 = 0, // 0=last_s_mtp, 1=target_s_stage, 2=scratch.s, 3=cooldown_s, 4=batched_stage_contig, 5=batched_scratch_contig, 6=batched_gather
+    sample_mask: u32 = 0,
+    sparse_mask: u32 = 0,
+    need_full_logits: u8 = 0,
     tail_only: u8 = 0,
+    all_q4_lm: u8 = 0,
+    slots: [types.GRAPH_MAX_BATCH]u8 = @splat(0xFF),
+    tok_lens: [types.GRAPH_MAX_BATCH]u8 = @splat(0),
+    split_cnts: [types.GRAPH_MAX_BATCH]u8 = @splat(0),
 };
 
 pub const MtpGraphCache = aql_graph.AqlGraphCache(MtpGraphKey, MTP_GRAPH_CAP, MTP_GRAPH_KA_CAP);
@@ -1287,6 +1291,59 @@ pub const MtpRuntime = struct {
         try engine.device.submitKernelEx(rk.q, rk.k.mtp_broadcast_add, .{ (ba_elems + 255) / 256, 1, 1 }, .{ 256, 1, 1 }, 0, std.mem.asBytes(&ba), null, q_pipe);
     }
 
+    pub fn canUseMtpGraph(
+        enable_graphs: bool,
+        mtp_stage_active: bool,
+        src_is_graphable: bool,
+        items: []const MtpBatchItem,
+        m_tot: u32,
+        max_chunk: u32,
+    ) bool {
+        if (!enable_graphs or mtp_stage_active or !src_is_graphable) return false;
+        if (items.len == 0 or items.len > types.GRAPH_MAX_BATCH) return false;
+        if (m_tot == 0 or m_tot > @min(@as(u32, 64), max_chunk)) return false;
+        for (items) |it| {
+            if (it.sl_idx >= 256 or it.tokens.len == 0 or it.tokens.len > 255) return false;
+        }
+        return true;
+    }
+
+    fn finishMtpCapturedGraphs(
+        engine: anytype,
+        w: usize,
+        active_capture: *bool,
+        tp_capturing: *[abi.HIX2_TP_MAX_WORLD]bool,
+        tp_entries: *[abi.HIX2_TP_MAX_WORLD]*MtpGraphCache.Entry,
+        pos_arr: []const u32,
+        len_arr: []const u32,
+        pass_rk_sig: bool,
+    ) !void {
+        const ctx = aql_graph.PatchContext{
+            .pos_per_seq = pos_arr,
+            .tok_len_per_seq = len_arr,
+            .rand_per_seq = &.{},
+        };
+        for (0..w) |r| {
+            const rk = engine.rankAt(r);
+            try engine.device.endGraphCapture(rk.q);
+            tp_capturing[r] = false;
+            tp_entries[r].graph.applyPatchContext(ctx);
+            try engine.device.replayGraph(rk.q, &tp_entries[r].graph, if (pass_rk_sig) rk.sig else null);
+        }
+        active_capture.* = false;
+    }
+
+    fn allMtpLogitsStaged(engine: anytype, w: usize, n_sample: usize) bool {
+        if (n_sample == 0) return false;
+        for (0..w) |r| {
+            const rk = engine.rankAt(r);
+            const stage_bytes = n_sample * @as(usize, rk.w.sh.vocab_local) * 4;
+            const stage = rk.tp_logits_stage orelse return false;
+            if (stage.host_ptr == null or stage_bytes > stage.size) return false;
+        }
+        return true;
+    }
+
     fn submitMtpQsaPrepTopk(
         engine: anytype,
         rk: anytype,
@@ -1714,7 +1771,7 @@ pub const MtpRuntime = struct {
         }
         var need_sfence = false;
         var src_mode: u8 = if (items[0].target_s_vas == null) 0 else 1;
-        var src_is_graphable = (items.len == 1);
+        var src_is_graphable = true;
         const tail_sample_only = (items.len == 1) and (m_tot > 1) and items[0].do_sample and all_have_target_s and ((HC & 1) == 0);
         var rank_hid_src_vas: [abi.HIX2_TP_MAX_WORLD]u64 = @splat(0);
         var rank_needs_gather: [abi.HIX2_TP_MAX_WORLD]bool = @splat(false);
@@ -1786,6 +1843,8 @@ pub const MtpRuntime = struct {
                         1
                     else if (vas[r] == rk.scratch.s.va)
                         2
+                    else if (items[0].sl_idx < rr.cooldown_s.len and vas[r] == rr.cooldown_s[items[0].sl_idx].va)
+                        3
                     else
                         255;
                     if (r == 0) {
@@ -1817,9 +1876,25 @@ pub const MtpRuntime = struct {
                 }
                 if (contig_vas) {
                     rank_hid_src_vas[r] = items[0].target_s_vas.?[r];
+                    const mode_r: u8 = if (items[0].target_s_vas.?[r] == rr.target_s_stage.va)
+                        4
+                    else if (items[0].target_s_vas.?[r] == rk.scratch.s.va)
+                        5
+                    else
+                        255;
+                    if (r == 0) {
+                        src_mode = mode_r;
+                    } else if (mode_r != src_mode) {
+                        src_mode = 255;
+                    }
                 } else {
                     rank_needs_gather[r] = true;
                     rank_hid_src_vas[r] = rr.target_s_stage.va;
+                    if (r == 0) {
+                        src_mode = 6;
+                    } else if (src_mode != 6) {
+                        src_mode = 255;
+                    }
                     for (items, 0..) |it, bi| {
                         const src_va_i = if (it.target_s_vas) |vas| vas[r] else rr.last_s_mtp.va + @as(u64, it.sl_idx) * @as(u64, HCH) * 2;
                         const dst_va_i = rr.target_s_stage.va + @as(u64, engine.batch_tok_offs[bi]) * @as(u64, HCH) * 2;
@@ -1865,13 +1940,18 @@ pub const MtpRuntime = struct {
             }
         }
 
-        const can_use_graph = engine.cfg.enable_graphs and !mtp_stage_active and
-            (items.len == 1) and
-            (m_tot <= MAX_VERIFY_ROWS) and
-            (!any_stoch) and
-            (out_logits_rows == null) and
-            src_is_graphable and
-            (n_sample <= 1);
+        const need_logits = any_stoch or (out_logits_rows != null);
+        const all_mtp_staged = if (need_logits) allMtpLogitsStaged(engine, w, n_sample) else false;
+        var all_q4_lm = (!need_logits) and (n_sample == 1);
+        if (all_q4_lm) {
+            for (0..w) |r| {
+                if (engine.rankAt(r).w.mtp.?.lm_head_q4 == null) {
+                    all_q4_lm = false;
+                    break;
+                }
+            }
+        }
+        const can_use_graph = canUseMtpGraph(engine.cfg.enable_graphs, mtp_stage_active, src_is_graphable, items, m_tot, engine.cfg.max_chunk);
         const defer_mtp_sig = (n_sample == 0) and self.prefill_async_sigs_inited and
             (engine.prof == null or !engine.prof.?.wantPhases());
         const kv_only_prefill = (n_sample == 0) and all_have_target_s and !can_use_graph;
@@ -1891,42 +1971,57 @@ pub const MtpRuntime = struct {
 
         if (can_use_graph) {
             const rk0_g = engine.rankAt(0);
-            const it0 = items[0];
-            const seq_len_total_g: u32 = it0.pos_start + m_tot;
-            const use_sparse_g: u32 = if (seq_len_total_g > eff_budget) 1 else 0;
-            const span_g: u32 = if (use_sparse_g != 0) @min(seq_len_total_g, eff_budget) else seq_len_total_g;
-            const attn_len_g: u32 = if (tail_sample_only) 1 else m_tot;
-            const can_split_g = (attn_len_g <= engine.max_split_toks) and (span_g >= 128);
-            const split_cnt_g: u8 = if (can_split_g)
-                @intCast(forward.computeQsaNumSplits(engine.device, @intCast(rk0_g.dev_idx), rk0_g.w.sh.h_kv_local, attn_len_g, span_g, 1))
-            else
-                0;
-            const g_key: MtpGraphKey = .{
-                .slot_idx = @intCast(it0.sl_idx),
+            const h_kv0_g: u32 = rk0_g.w.sh.h_kv_local;
+            const cu_cnt_g: u32 = prefill_heuristics.cuCount(engine.device, @intCast(rk0_g.dev_idx));
+            var g_key: MtpGraphKey = .{
+                .n_seqs = @intCast(items.len),
                 .m_tokens = @intCast(m_tot),
                 .src_mode = src_mode,
-                .do_sample_last = if (n_sample > 0) 1 else 0,
-                .use_sparse = @intCast(use_sparse_g),
-                .split_cnt = split_cnt_g,
+                .need_full_logits = if (need_logits) 1 else 0,
                 .tail_only = if (tail_sample_only) 1 else 0,
+                .all_q4_lm = if (all_q4_lm) 1 else 0,
             };
-            var all_hit = true;
-            for (0..w) |r| {
-                if (self.ranks[r].graph_cache.find(g_key)) |entry| {
-                    tp_entries[r] = entry;
-                } else {
-                    all_hit = false;
+            for (items, 0..) |it, bi| {
+                g_key.slots[bi] = @intCast(it.sl_idx);
+                g_key.tok_lens[bi] = @intCast(it.tokens.len);
+                if (it.do_sample) g_key.sample_mask |= @as(u32, 1) << @intCast(bi);
+                const len_i: u32 = @intCast(it.tokens.len);
+                const seq_len_total_i: u32 = it.pos_start + len_i;
+                const use_sparse_i: u32 = if (seq_len_total_i > eff_budget) 1 else 0;
+                if (use_sparse_i != 0) g_key.sparse_mask |= @as(u32, 1) << @intCast(bi);
+                const span_i: u32 = if (use_sparse_i != 0) @min(seq_len_total_i, eff_budget) else seq_len_total_i;
+                const attn_len_i: u32 = if (tail_sample_only) 1 else len_i;
+                const can_split_i = (attn_len_i <= engine.max_split_toks) and
+                    ((attn_len_i <= MAX_VERIFY_ROWS and span_i >= 128) or
+                        (attn_len_i > MAX_VERIFY_ROWS and prefill_heuristics.computeAttnSplits(cu_cnt_g, attn_len_i, 1, h_kv0_g, span_i, 16, 4, @intCast(types.qsa_max_splits)) > 1));
+                if (can_split_i) {
+                    const ns = forward.computeQsaNumSplits(engine.device, @intCast(rk0_g.dev_idx), h_kv0_g, attn_len_i, span_i, @intCast(items.len));
+                    g_key.split_cnts[bi] = @intCast(ns);
                 }
             }
-            if (all_hit) {
+            var caches_g: [abi.HIX2_TP_MAX_WORLD]*MtpGraphCache = undefined;
+            var dev_idxs_g: [abi.HIX2_TP_MAX_WORLD]u32 = undefined;
+            for (0..w) |r| {
+                caches_g[r] = &self.ranks[r].graph_cache;
+                dev_idxs_g[r] = engine.rankAt(r).dev_idx;
+            }
+            var mrc: aql_graph.MultiRankCapture(abi.HIX2_TP_MAX_WORLD, MtpGraphCache) = .{};
+            if (try mrc.prepare(self.allocator, engine.device, caches_g[0..w], engine.tp_queues[0..w], dev_idxs_g[0..w], g_key)) {
+                const patch_ctx = aql_graph.PatchContext{
+                    .pos_per_seq = pos_step_arr[0..items.len],
+                    .tok_len_per_seq = len_step_arr[0..items.len],
+                    .rand_per_seq = &.{},
+                };
+                const need_sig = (!need_logits) or all_mtp_staged;
                 for (0..w) |r| {
+                    tp_entries[r] = mrc.entries[r];
                     const rk = engine.rankAt(r);
                     const rr = &self.ranks[r];
                     if (rr.qsa_kvstream) |*mqs| {
                         if (tail_sample_only) {
                             const tail_offs = [_]u32{m_tot - 1};
-                            const tail_slots = [_]usize{it0.sl_idx};
-                            const tail_pos = [_]u32{it0.pos_start + m_tot - 1};
+                            const tail_slots = [_]usize{items[0].sl_idx};
+                            const tail_pos = [_]u32{items[0].pos_start + m_tot - 1};
                             const tail_lens = [_]u32{1};
                             forward.writeQsaLayerResolveItems(
                                 mqs,
@@ -1955,19 +2050,14 @@ pub const MtpRuntime = struct {
                             );
                         }
                     }
-                    tp_entries[r].graph.applyPatchesExWithLen(&.{it0.pos_start}, &.{m_tot}, &.{0.0}, 0, 0);
-                    const done_sig: *hal.Signal = if (defer_mtp_sig) &self.prefill_async_sigs[r] else rk.sig;
+                    tp_entries[r].graph.applyPatchContext(patch_ctx);
+                    const done_sig: ?*hal.Signal = if (!need_sig) null else if (defer_mtp_sig) &self.prefill_async_sigs[r] else rk.sig;
                     try engine.device.replayGraph(rk.q, &tp_entries[r].graph, done_sig);
                 }
                 graph_replayed = true;
             } else {
                 for (0..w) |r| {
-                    const rk = engine.rankAt(r);
-                    const gc = &self.ranks[r].graph_cache;
-                    if (gc.find(g_key)) |stale| gc.invalidate(stale);
-                    var hit_r = false;
-                    tp_entries[r] = try gc.acquire(self.allocator, engine.device, rk.dev_idx, g_key, &hit_r);
-                    try engine.device.beginGraphCapture(rk.q, &tp_entries[r].graph);
+                    tp_entries[r] = mrc.entries[r];
                     tp_capturing[r] = true;
                 }
                 active_capture = true;
@@ -2185,16 +2275,6 @@ pub const MtpRuntime = struct {
             if (!kv_only_prefill) {
                 try self.submitMtpMoePhases(engine, m_eff, sub_out_vas[0..w], tail_sample_only);
 
-                var all_q4_lm = (!any_stoch) and (n_sample == 1);
-                if (all_q4_lm) {
-                    for (0..w) |r| {
-                        if (engine.rankAt(r).w.mtp.?.lm_head_q4 == null) {
-                            all_q4_lm = false;
-                            break;
-                        }
-                    }
-                }
-
                 // Save last token's multi_hidden for chained speculative steps & optionally compute logits.
                 for (0..w) |r| {
                     const rk = engine.rankAt(r);
@@ -2236,15 +2316,7 @@ pub const MtpRuntime = struct {
 
                 if (n_sample == 0) {
                     if (active_capture) {
-                        const it0 = items[0];
-                        for (0..w) |r| {
-                            const rk = engine.rankAt(r);
-                            try engine.device.endGraphCapture(rk.q);
-                            tp_capturing[r] = false;
-                            tp_entries[r].graph.applyPatchesExWithLen(&.{it0.pos_start}, &.{m_tot}, &.{0.0}, 0, 0);
-                            try engine.device.replayGraph(rk.q, &tp_entries[r].graph, rk.sig);
-                        }
-                        active_capture = false;
+                        try finishMtpCapturedGraphs(engine, w, &active_capture, &tp_capturing, &tp_entries, pos_step_arr[0..items.len], len_step_arr[0..items.len], true);
                     }
                 } else if (all_q4_lm) {
                     if (w == 1) {
@@ -2253,11 +2325,7 @@ pub const MtpRuntime = struct {
                         const out_tok_va = if (rr.out_tok_host.host_ptr != null) rr.out_tok_host.va else engine.stepOutTokVa(0, rk);
                         try submitMtpQ4LmArgmax(engine, rk, rr, out_tok_va, 0);
                         if (active_capture) {
-                            try engine.device.endGraphCapture(rk.q);
-                            tp_capturing[0] = false;
-                            active_capture = false;
-                            tp_entries[0].graph.applyPatchesExWithLen(&.{items[0].pos_start}, &.{m_tot}, &.{0.0}, 0, 0);
-                            try engine.device.replayGraph(rk.q, &tp_entries[0].graph, rk.sig);
+                            try finishMtpCapturedGraphs(engine, 1, &active_capture, &tp_capturing, &tp_entries, pos_step_arr[0..items.len], len_step_arr[0..items.len], true);
                         } else {
                             try engine.device.submitBarrier(rk.q, &.{}, rk.sig);
                         }
@@ -2279,19 +2347,12 @@ pub const MtpRuntime = struct {
                         }
                         if (active_capture) {
                             try engine.tp_group.?.argmaxF32Async(val_vas[0..w], idx_vas[0..w], out_tok_vas[0..w], vocab_offs[0..w], 1, engine.tp_queues[0..w], null);
-                            for (0..w) |r| {
-                                const rk = engine.rankAt(r);
-                                try engine.device.endGraphCapture(rk.q);
-                                tp_capturing[r] = false;
-                                tp_entries[r].graph.applyPatchesExWithLen(&.{items[0].pos_start}, &.{m_tot}, &.{0.0}, 0, 0);
-                                try engine.device.replayGraph(rk.q, &tp_entries[r].graph, rk.sig);
-                            }
-                            active_capture = false;
+                            try finishMtpCapturedGraphs(engine, w, &active_capture, &tp_capturing, &tp_entries, pos_step_arr[0..items.len], len_step_arr[0..items.len], true);
                         } else {
                             try engine.tp_group.?.argmaxF32Async(val_vas[0..w], idx_vas[0..w], out_tok_vas[0..w], vocab_offs[0..w], 1, engine.tp_queues[0..w], tp_sigs_val[0..w]);
                         }
                     }
-                } else if (!any_stoch) {
+                } else if (!need_logits) {
                     const use_pinned_out = (self.ranks[0].out_tok_host.host_ptr != null and n_sample <= self.max_verify_rows_cap);
                     if (w == 1) {
                         const rk = engine.rankAt(0);
@@ -2299,11 +2360,7 @@ pub const MtpRuntime = struct {
                         const out_tok_base_va = if (use_pinned_out) rr.out_tok_host.va else engine.stepOutTokVa(0, rk);
                         try submitMtpSoftcapArgmax(engine, rk, rk.scratch.logits.va, rk.scratch.argmax_part_val.va, rk.scratch.argmax_part_idx.va, out_tok_base_va, null, vocab_size, mc.final_logit_softcapping, n_sample, q_pipe, q_par);
                         if (active_capture) {
-                            try engine.device.endGraphCapture(rk.q);
-                            tp_capturing[0] = false;
-                            active_capture = false;
-                            tp_entries[0].graph.applyPatchesExWithLen(&.{items[0].pos_start}, &.{m_tot}, &.{0.0}, 0, 0);
-                            try engine.device.replayGraph(rk.q, &tp_entries[0].graph, rk.sig);
+                            try finishMtpCapturedGraphs(engine, 1, &active_capture, &tp_capturing, &tp_entries, pos_step_arr[0..items.len], len_step_arr[0..items.len], true);
                         } else {
                             try engine.device.submitBarrier(rk.q, &.{}, rk.sig);
                         }
@@ -2326,17 +2383,22 @@ pub const MtpRuntime = struct {
                         }
                         if (active_capture) {
                             try engine.tp_group.?.argmaxF32Async(val_vas[0..w], idx_vas[0..w], out_tok_vas[0..w], vocab_offs[0..w], @intCast(n_sample), engine.tp_queues[0..w], null);
-                            for (0..w) |r| {
-                                const rk = engine.rankAt(r);
-                                try engine.device.endGraphCapture(rk.q);
-                                tp_capturing[r] = false;
-                                tp_entries[r].graph.applyPatchesExWithLen(&.{items[0].pos_start}, &.{m_tot}, &.{0.0}, 0, 0);
-                                try engine.device.replayGraph(rk.q, &tp_entries[r].graph, rk.sig);
-                            }
-                            active_capture = false;
+                            try finishMtpCapturedGraphs(engine, w, &active_capture, &tp_capturing, &tp_entries, pos_step_arr[0..items.len], len_step_arr[0..items.len], true);
                         } else {
                             try engine.tp_group.?.argmaxF32Async(val_vas[0..w], idx_vas[0..w], out_tok_vas[0..w], vocab_offs[0..w], @intCast(n_sample), engine.tp_queues[0..w], tp_sigs_val[0..w]);
                         }
+                    }
+                } else {
+                    if (all_mtp_staged) {
+                        for (0..w) |r| {
+                            const rk = engine.rankAt(r);
+                            const stage_bytes = n_sample * @as(usize, rk.w.sh.vocab_local) * 4;
+                            const stage = rk.tp_logits_stage.?;
+                            try engine.device.submitCopyAsync(rk.q, stage.va, rk.scratch.logits.va, stage_bytes, if (active_capture) null else rk.sig);
+                        }
+                    }
+                    if (active_capture) {
+                        try finishMtpCapturedGraphs(engine, w, &active_capture, &tp_capturing, &tp_entries, pos_step_arr[0..items.len], len_step_arr[0..items.len], all_mtp_staged);
                     }
                 }
             }
@@ -2354,7 +2416,7 @@ pub const MtpRuntime = struct {
             return;
         }
 
-        if (!any_stoch) {
+        if (!need_logits) {
             for (0..w) |r| {
                 const rk = engine.rankAt(r);
                 try engine.device.waitSignal(rk.q, rk.sig, 10_000_000_000);
@@ -2383,14 +2445,19 @@ pub const MtpRuntime = struct {
             return;
         }
 
-        // Stochastic draft sampling: read full draft logits so verifyStochasticF32WithScratch is 100% exact.
-        for (0..w) |r| {
-            const rk = engine.rankAt(r);
-            try engine.device.submitBarrier(rk.q, &.{}, rk.sig);
+        // Stochastic / full-logits readback: stage via AQL copy when available, else fallback D2H.
+        if (!all_mtp_staged) {
+            for (0..w) |r| {
+                const rk = engine.rankAt(r);
+                try engine.device.submitBarrier(rk.q, &.{}, rk.sig);
+            }
         }
         for (0..w) |r| {
             const rk = engine.rankAt(r);
             try engine.device.waitSignal(rk.q, rk.sig, 10_000_000_000);
+        }
+        if (all_mtp_staged) {
+            asm volatile ("lfence" ::: .{ .memory = true });
         }
         const lg_rows = out_logits_rows orelse blk_fallback: {
             try self.ensureStochasticHostBuffers(vocab_size, n_sample, n_sample);
@@ -2401,7 +2468,17 @@ pub const MtpRuntime = struct {
         for (items) |it| {
             if (!it.do_sample) continue;
             const row = lg_rows[s_out_idx * vocab_size ..][0..vocab_size];
-            try engine.copyOutFullLogits(row, s_out_idx);
+            if (all_mtp_staged) {
+                for (0..w) |r| {
+                    const rk = engine.rankAt(r);
+                    const v_start: usize = rk.w.sh.vocab_start;
+                    const v_loc: usize = rk.w.sh.vocab_local;
+                    const src_ptr: [*]const f32 = @ptrCast(@alignCast(rk.tp_logits_stage.?.host_ptr.? + s_out_idx * v_loc * 4));
+                    @memcpy(row[v_start .. v_start + v_loc], src_ptr[0..v_loc]);
+                }
+            } else {
+                try engine.copyOutFullLogits(row, s_out_idx);
+            }
             if (it.sampling.temperature > 0.0) {
                 const rand_u = util.sampling.nextPrngU01(&self.prng_state, 0);
                 const sp_u = util.sampling.SamplingParams{
@@ -2780,11 +2857,9 @@ pub const MtpRuntime = struct {
 
     fn slotSupportsBankedVerify(engine: anytype, sl: *const types.Qwen4SeqSlot) bool {
         const mc = &engine.w.mc;
-        return engine.w.expert_pager == null and
-            engine.qsa_ws == null and
-            sl.mrope_pos.len == 0 and
-            sl.vis_emb.len == 0 and
-            sl.rope_delta == 0 and
+        return engine.qsa_ws == null and
+            sl.processed_pos >= forward.mropeTableEndPos(sl.mrope_pos.len, mc.indexer_compress_ratio) and
+            sl.processed_pos >= sl.prompt_len and
             (engine.w.num_ple_layers == 0 or (mc.ple_conv_kernel_size -| 1) * @max(@as(u32, 1), mc.ngram_size) <= 16) and
             mc.indexer_compress_ratio <= 16;
     }
@@ -3387,44 +3462,29 @@ pub const MtpRuntime = struct {
             asm volatile ("sfence" ::: .{ .memory = true });
         }
 
-        var tp_entries: [abi.HIX2_TP_MAX_WORLD]*MtpChainGraphCache.Entry = undefined;
-        var all_hit = true;
+        var caches_g: [abi.HIX2_TP_MAX_WORLD]*MtpChainGraphCache = undefined;
+        var dev_idxs_g: [abi.HIX2_TP_MAX_WORLD]u32 = undefined;
         for (0..w) |r| {
-            if (self.ranks[r].chain_graph_cache.find(chain_key)) |entry| {
-                tp_entries[r] = entry;
-            } else {
-                all_hit = false;
-            }
+            caches_g[r] = &self.ranks[r].chain_graph_cache;
+            dev_idxs_g[r] = engine.rankAt(r).dev_idx;
         }
+        const chain_patch_ctx = aql_graph.PatchContext{
+            .pos_per_seq = pos_arr[0..n_steps],
+            .tok_len_per_seq = len_arr[0..n_steps],
+            .rand_per_seq = rand_arr[0..n_steps],
+        };
+        var chain_ctxs: [abi.HIX2_TP_MAX_WORLD]aql_graph.PatchContext = undefined;
+        for (0..w) |r| chain_ctxs[r] = chain_patch_ctx;
 
-        if (all_hit) {
+        var mrc: aql_graph.MultiRankCapture(abi.HIX2_TP_MAX_WORLD, MtpChainGraphCache) = .{};
+        if (try mrc.prepare(self.allocator, engine.device, caches_g[0..w], engine.tp_queues[0..w], dev_idxs_g[0..w], chain_key)) {
             for (0..w) |r| {
                 const rk = engine.rankAt(r);
-                tp_entries[r].graph.applyPatchesExWithLen(pos_arr[0..n_steps], len_arr[0..n_steps], rand_arr[0..n_steps], 0, 0);
-                try engine.device.replayGraph(rk.q, &tp_entries[r].graph, rk.sig);
+                mrc.entries[r].graph.applyPatchContext(chain_patch_ctx);
+                try engine.device.replayGraph(rk.q, &mrc.entries[r].graph, rk.sig);
             }
         } else {
-            var active_capture = false;
-            var tp_capturing: [abi.HIX2_TP_MAX_WORLD]bool = @splat(false);
-            errdefer if (active_capture) {
-                for (0..w) |r| {
-                    if (tp_capturing[r]) {
-                        const rk = engine.rankAt(r);
-                        engine.device.endGraphCapture(rk.q) catch {};
-                        self.ranks[r].chain_graph_cache.invalidate(tp_entries[r]);
-                    }
-                }
-            };
-            for (0..w) |r| {
-                const rk = engine.rankAt(r);
-                const gc = &self.ranks[r].chain_graph_cache;
-                if (gc.find(chain_key)) |stale| gc.invalidate(stale);
-                var hit_r = false;
-                tp_entries[r] = try gc.acquire(self.allocator, engine.device, rk.dev_idx, chain_key, &hit_r);
-                try engine.device.beginGraphCapture(rk.q, &tp_entries[r].graph);
-                tp_capturing[r] = true;
-            }
-            active_capture = true;
+            errdefer mrc.abort(engine.device, engine.tp_queues[0..w], caches_g[0..w]);
 
             // Graph preamble: save MTP indexer ring state (slot 3).
             for (0..w) |r| {
@@ -3485,7 +3545,7 @@ pub const MtpRuntime = struct {
                         qsa_bt_va,
                         false,
                         false,
-                        &tp_entries[r].graph,
+                        &mrc.entries[r].graph,
                         @intCast(s),
                         0,
                     );
@@ -3511,7 +3571,7 @@ pub const MtpRuntime = struct {
                         can_split,
                         0,
                         q_pipe,
-                        &tp_entries[r].graph,
+                        &mrc.entries[r].graph,
                         @intCast(s),
                         1,
                     );
@@ -3589,14 +3649,11 @@ pub const MtpRuntime = struct {
                 }
             }
 
+            try mrc.endAndPatchAll(engine.device, engine.tp_queues[0..w], chain_ctxs[0..w]);
             for (0..w) |r| {
                 const rk = engine.rankAt(r);
-                try engine.device.endGraphCapture(rk.q);
-                tp_capturing[r] = false;
-                tp_entries[r].graph.applyPatchesExWithLen(pos_arr[0..n_steps], len_arr[0..n_steps], rand_arr[0..n_steps], 0, 0);
-                try engine.device.replayGraph(rk.q, &tp_entries[r].graph, rk.sig);
+                try engine.device.replayGraph(rk.q, &mrc.entries[r].graph, rk.sig);
             }
-            active_capture = false;
         }
 
         for (0..w) |r| {
@@ -3696,27 +3753,41 @@ pub const MtpRuntime = struct {
                 try engine.recordGeneratedToken(sl, next_tok);
                 if (sl.in_use and sl.req_id == ms.last_req_id) {
                     const HCH: usize = @as(usize, engine.w.mc.hc_count) * @as(usize, engine.w.mc.hidden_size);
-                    const rk0 = engine.rankAt(0);
-                    const rr0 = &self.ranks[0];
                     const pend_idx: usize = ms.cooldown_pending;
-                    const copy_q = rr0.cd_q orelse blk_cq: {
-                        engine.stopMegaWorker();
-                        break :blk_cq rk0.q;
-                    };
-                    try rr0.submitD2DCopy(
-                        engine.device,
-                        copy_q,
-                        rk0.k.batch_copy_u32,
-                        2,
-                        rk0.scratch.s.va,
-                        rr0.cooldown_s[sl.slot_idx].va + pend_idx * HCH * 2,
-                        HCH * 2,
-                        q_pipe,
-                    );
-                    if (rr0.cd_q != null) {
-                        if (rr0.cd_sig) |*cs| {
-                            try engine.device.submitBarrier(copy_q, &.{}, cs);
-                            try engine.device.waitSignal(copy_q, cs, 10_000_000_000);
+                    var need_stop = false;
+                    for (0..w) |r| {
+                        if (self.ranks[r].cd_q == null) {
+                            need_stop = true;
+                            break;
+                        }
+                    }
+                    if (need_stop) engine.stopMegaWorker();
+                    for (0..w) |r| {
+                        const rk = engine.rankAt(r);
+                        const rr = &self.ranks[r];
+                        const copy_q = rr.cd_q orelse rk.q;
+                        try rr.submitD2DCopy(
+                            engine.device,
+                            copy_q,
+                            rk.k.batch_copy_u32,
+                            2,
+                            rk.scratch.s.va,
+                            rr.cooldown_s[sl.slot_idx].va + pend_idx * HCH * 2,
+                            HCH * 2,
+                            q_pipe,
+                        );
+                        if (rr.cd_q != null) {
+                            if (rr.cd_sig) |*cs| {
+                                try engine.device.submitBarrier(copy_q, &.{}, cs);
+                            }
+                        }
+                    }
+                    for (0..w) |r| {
+                        const rr = &self.ranks[r];
+                        if (rr.cd_q) |cq| {
+                            if (rr.cd_sig) |*cs| {
+                                try engine.device.waitSignal(cq, cs, 10_000_000_000);
+                            }
                         }
                     }
                     ms.cooldown_pending += 1;
@@ -3726,11 +3797,13 @@ pub const MtpRuntime = struct {
                         const n_pend: usize = ms.cooldown_pending;
                         const tok_slice = sl.history.items[ms.synced_pos + 1 .. ms.synced_pos + 1 + n_pend];
                         const out_lg: ?[]f32 = if (is_stoch) self.draft_logits_host[0..vocab_size] else null;
+                        var cd_vas: [abi.HIX2_TP_MAX_WORLD]u64 = @splat(0);
+                        for (0..w) |r| cd_vas[r] = self.ranks[r].cooldown_s[sl.slot_idx].va;
                         const d0 = try self.mtpForwardTokens(
                             engine,
                             sl.slot_idx,
                             tok_slice,
-                            &[_]u64{rr0.cooldown_s[sl.slot_idx].va},
+                            cd_vas[0..w],
                             @intCast(ms.synced_pos - ms.pos_offset),
                             true,
                             sl.sampling,
@@ -5007,4 +5080,58 @@ test "mtp slot state pos_offset reset and cooldown invariants" {
     try std.testing.expectEqual(@as(usize, 0), ms.prefetched_draft_pos);
     try std.testing.expectEqual(@as(u64, 0), ms.prefetched_draft_req_id);
     try std.testing.expect(!ms.next_draft_valid);
+}
+
+test "canUseMtpGraph and MtpGraphKey handle c>=2, stochastic/full logits, and cooldown mode" {
+    const tok1 = [_]u32{11};
+    const tok4 = [_]u32{ 11, 12, 13, 14 };
+    var items_c2 = [_]MtpBatchItem{
+        .{ .sl_idx = 0, .tokens = &tok1, .pos_start = 20, .do_sample = true, .sampling = .{ .temperature = 0.8 } },
+        .{ .sl_idx = 18, .tokens = &tok4, .pos_start = 32, .do_sample = false },
+    };
+    try std.testing.expect(MtpRuntime.canUseMtpGraph(true, false, true, &items_c2, 5, 64));
+    try std.testing.expect(!MtpRuntime.canUseMtpGraph(true, true, true, &items_c2, 5, 64));
+    try std.testing.expect(!MtpRuntime.canUseMtpGraph(true, false, false, &items_c2, 5, 64));
+    try std.testing.expect(!MtpRuntime.canUseMtpGraph(true, false, true, &items_c2, 65, 256));
+
+    // Cooldown (src_mode=3) and need_full_logits key discrimination across c=32
+    const key_cd = MtpGraphKey{
+        .n_seqs = 2,
+        .m_tokens = 5,
+        .src_mode = 3,
+        .sample_mask = @as(u32, 1) << 18,
+        .sparse_mask = 1,
+        .need_full_logits = 1,
+    };
+    var key_stage = key_cd;
+    key_stage.src_mode = 1;
+    try std.testing.expect(!std.meta.eql(key_cd, key_stage));
+}
+
+test "MTP slotSupportsBankedVerify permits multimodal decode and expert_pager past mrope table" {
+    var mrope_tbl: [9]u32 = @splat(1); // 3 tokens
+    const mock_engine = struct {
+        w: struct {
+            mc: model_config.ModelConfig = .{ .ple_conv_kernel_size = 4, .ngram_size = 2, .indexer_compress_ratio = 16 },
+            num_ple_layers: usize = 0,
+            expert_pager: ?u8 = 1,
+        } = .{},
+        qsa_ws: ?u8 = null,
+    }{};
+    var sl = types.Qwen4SeqSlot{
+        .prompt_len = 3,
+        .processed_pos = 16,
+        .rope_delta = -2,
+        .mrope_pos = &mrope_tbl,
+        .ple_conv_state = &.{},
+        .gdn_conv_state = &.{},
+        .gdn_rec_state = &.{},
+        .qsa_idx_k_ring = &.{},
+        .qsa_idx_k_comp = &.{},
+    };
+    try std.testing.expect(MtpRuntime.slotSupportsBankedVerify(&mock_engine, &sl));
+    sl.processed_pos = 15;
+    try std.testing.expect(!MtpRuntime.slotSupportsBankedVerify(&mock_engine, &sl));
+    sl.processed_pos = 3;
+    try std.testing.expect(!MtpRuntime.slotSupportsBankedVerify(&mock_engine, &sl));
 }

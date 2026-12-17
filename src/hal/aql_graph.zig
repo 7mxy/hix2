@@ -10,6 +10,25 @@ pub const PatchKind = enum(u8) {
     rand_f32,
     ple_e_va_u64,
     base_bank_u32,
+    rope_delta_i32,
+    tok_u32,
+    temp_f32,
+    top_p_f32,
+    top_k_u32,
+};
+
+pub const PatchContext = struct {
+    pos_per_seq: []const u32 = &.{},
+    tok_len_per_seq: ?[]const u32 = null,
+    rand_per_seq: []const f32 = &.{},
+    rope_delta_per_seq: ?[]const i32 = null,
+    tok_per_seq: ?[]const u32 = null,
+    temp_per_seq: ?[]const f32 = null,
+    top_p_per_seq: ?[]const f32 = null,
+    top_k_per_seq: ?[]const u32 = null,
+    ple_base_va: u64 = 0,
+    ple_stride_bytes: u64 = 0,
+    base_bank: u32 = 0,
 };
 
 pub const PatchSlot = struct {
@@ -38,6 +57,11 @@ pub const FallbackOp = union(enum) {
     barrier: struct {
         dep_count: u8,
         deps: [5]hal.Signal,
+    },
+    copy: struct {
+        dst_va: u64,
+        src_va: u64,
+        nbytes: usize,
     },
 };
 
@@ -159,8 +183,16 @@ pub const AqlGraph = struct {
         }) catch return error.OutOfMemory;
     }
 
+    pub fn applyPatchContext(self: *const AqlGraph, ctx: PatchContext) void {
+        const hp = self.kernarg_buf.host_ptr orelse return;
+        applyPatchesToSliceWithContext(hp, self.patches.items, self.bank_va_patches.items, ctx);
+    }
+
     pub fn applyPatches(self: *const AqlGraph, pos_per_seq: []const u32, rand_per_seq: []const f32) void {
-        self.applyPatchesEx(pos_per_seq, rand_per_seq, 0, 0);
+        self.applyPatchContext(.{
+            .pos_per_seq = pos_per_seq,
+            .rand_per_seq = rand_per_seq,
+        });
     }
 
     pub fn applyPatchesEx(
@@ -170,7 +202,12 @@ pub const AqlGraph = struct {
         ple_base_va: u64,
         ple_stride_bytes: u64,
     ) void {
-        self.applyPatchesExWithLenAndBank(pos_per_seq, null, rand_per_seq, ple_base_va, ple_stride_bytes, 0);
+        self.applyPatchContext(.{
+            .pos_per_seq = pos_per_seq,
+            .rand_per_seq = rand_per_seq,
+            .ple_base_va = ple_base_va,
+            .ple_stride_bytes = ple_stride_bytes,
+        });
     }
 
     pub fn applyPatchesExWithLen(
@@ -181,7 +218,13 @@ pub const AqlGraph = struct {
         ple_base_va: u64,
         ple_stride_bytes: u64,
     ) void {
-        self.applyPatchesExWithLenAndBank(pos_per_seq, tok_len_per_seq, rand_per_seq, ple_base_va, ple_stride_bytes, 0);
+        self.applyPatchContext(.{
+            .pos_per_seq = pos_per_seq,
+            .tok_len_per_seq = tok_len_per_seq,
+            .rand_per_seq = rand_per_seq,
+            .ple_base_va = ple_base_va,
+            .ple_stride_bytes = ple_stride_bytes,
+        });
     }
 
     pub fn applyPatchesExWithLenAndBank(
@@ -193,8 +236,14 @@ pub const AqlGraph = struct {
         ple_stride_bytes: u64,
         base_bank: u32,
     ) void {
-        const hp = self.kernarg_buf.host_ptr orelse return;
-        applyPatchesToSliceExWithLenAndBank(hp, self.patches.items, self.bank_va_patches.items, pos_per_seq, tok_len_per_seq, rand_per_seq, ple_base_va, ple_stride_bytes, base_bank);
+        self.applyPatchContext(.{
+            .pos_per_seq = pos_per_seq,
+            .tok_len_per_seq = tok_len_per_seq,
+            .rand_per_seq = rand_per_seq,
+            .ple_base_va = ple_base_va,
+            .ple_stride_bytes = ple_stride_bytes,
+            .base_bank = base_bank,
+        });
     }
 };
 
@@ -308,13 +357,294 @@ pub fn AqlGraphCache(comptime Key: type, comptime cap: usize, comptime ka_cap: u
     };
 }
 
+/// Coordinates multi-rank lookup, capture, abort-cleanup, and end+patch across
+/// `0..world` `AqlGraphCache` instances so callers avoid duplicating TP boilerplate.
+pub fn MultiRankCapture(comptime max_world: usize, comptime CacheType: type) type {
+    return struct {
+        const Self = @This();
+        pub const Entry = CacheType.Entry;
+
+        entries: [max_world]*Entry = undefined,
+        capturing: [max_world]bool = @splat(false),
+        active: bool = false,
+        world: usize = 0,
+
+        pub fn prepare(
+            self: *Self,
+            allocator: std.mem.Allocator,
+            device: hal.DeviceHAL,
+            caches: []const *CacheType,
+            queues: []const hal.QueueHandle,
+            dev_idxs: []const u32,
+            key: anytype,
+        ) !bool {
+            const w = caches.len;
+            std.debug.assert(w > 0 and w <= max_world and queues.len >= w and dev_idxs.len >= w);
+            self.world = w;
+            var all_hit = true;
+            for (0..w) |r| {
+                if (caches[r].find(key)) |entry| {
+                    self.entries[r] = entry;
+                } else {
+                    all_hit = false;
+                }
+            }
+            if (all_hit) return true;
+
+            self.active = true;
+            errdefer self.abort(device, queues, caches);
+            for (0..w) |r| {
+                const gc = caches[r];
+                if (gc.find(key)) |stale| gc.invalidate(stale);
+                var hit_r = false;
+                self.entries[r] = try gc.acquire(allocator, device, dev_idxs[r], key, &hit_r);
+                try device.beginGraphCapture(queues[r], &self.entries[r].graph);
+                self.capturing[r] = true;
+            }
+            return false;
+        }
+
+        pub fn abort(
+            self: *Self,
+            device: hal.DeviceHAL,
+            queues: []const hal.QueueHandle,
+            caches: []const *CacheType,
+        ) void {
+            if (!self.active) return;
+            for (0..self.world) |r| {
+                if (self.capturing[r]) {
+                    device.endGraphCapture(queues[r]) catch {};
+                    caches[r].invalidate(self.entries[r]);
+                    self.capturing[r] = false;
+                }
+            }
+            self.active = false;
+        }
+
+        pub fn endAndPatchAll(
+            self: *Self,
+            device: hal.DeviceHAL,
+            queues: []const hal.QueueHandle,
+            rank_ctxs: []const PatchContext,
+        ) hal.Error!void {
+            std.debug.assert(self.active and rank_ctxs.len >= self.world);
+            for (0..self.world) |r| {
+                try device.endGraphCapture(queues[r]);
+                self.capturing[r] = false;
+                self.entries[r].graph.applyPatchContext(rank_ctxs[r]);
+            }
+            self.active = false;
+        }
+    };
+}
+
+/// Fixed-capacity LRU cache of segmented `AqlGraph` plans (used when a forward
+/// step must pause mid-model for host work such as `expert_pager` staging).
+/// Allocates segment BOs lazily per segment and zero-allocates when unused.
+pub fn SplitGraphCache(comptime Key: type, comptime max_plans: usize, comptime seg_ka_cap: usize) type {
+    return struct {
+        const Self = @This();
+
+        pub const Plan = struct {
+            valid: bool = false,
+            key: Key = undefined,
+            last_used: u64 = 0,
+            dev_idx: u32 = 0,
+            segs: []?AqlGraph = &.{},
+
+            pub fn hasPackets(self: *const Plan, seg_idx: usize) bool {
+                if (seg_idx >= self.segs.len) return false;
+                if (self.segs[seg_idx]) |*g| return g.packets.items.len > 0 or g.fallback_ops.items.len > 0;
+                return false;
+            }
+
+            pub fn segGraph(self: *Plan, seg_idx: usize) ?*AqlGraph {
+                if (seg_idx >= self.segs.len) return null;
+                if (self.segs[seg_idx]) |*g| return g;
+                return null;
+            }
+        };
+
+        plans: [max_plans]Plan = @splat(.{}),
+        clock: u64 = 0,
+
+        fn deinitPlanSegs(allocator: std.mem.Allocator, p: *Plan) void {
+            for (p.segs) |*sg| {
+                if (sg.*) |*g| {
+                    g.deinit();
+                    sg.* = null;
+                }
+            }
+            if (p.segs.len > 0) {
+                allocator.free(p.segs);
+                p.segs = &.{};
+            }
+        }
+
+        pub fn deinit(self: *Self, allocator: std.mem.Allocator) void {
+            for (&self.plans) |*p| {
+                deinitPlanSegs(allocator, p);
+                p.valid = false;
+            }
+        }
+
+        pub fn invalidate(self: *Self, target: *const Plan) void {
+            for (&self.plans) |*p| {
+                if (@intFromPtr(p) == @intFromPtr(target)) {
+                    for (p.segs) |*sg| {
+                        if (sg.*) |*g| g.reset();
+                    }
+                    p.valid = false;
+                    return;
+                }
+            }
+        }
+
+        pub fn totalVramBytes(self: *const Self) u64 {
+            var total: u64 = 0;
+            for (&self.plans) |*p| {
+                for (p.segs) |*sg| {
+                    if (sg.*) |*g| total += g.vramBytes();
+                }
+            }
+            return total;
+        }
+
+        pub fn acquirePlan(
+            self: *Self,
+            allocator: std.mem.Allocator,
+            dev_idx: u32,
+            key: Key,
+            num_segs: usize,
+            is_hit: *bool,
+        ) !*Plan {
+            self.clock += 1;
+            var empty_reuse: ?*Plan = null;
+            var empty_uninit: ?*Plan = null;
+            var oldest: ?*Plan = null;
+
+            for (&self.plans) |*p| {
+                if (p.valid) {
+                    if (std.meta.eql(p.key, key) and p.segs.len == num_segs and p.dev_idx == dev_idx) {
+                        p.last_used = self.clock;
+                        is_hit.* = true;
+                        return p;
+                    }
+                    if (oldest == null or p.last_used < oldest.?.last_used) {
+                        oldest = p;
+                    }
+                } else if (p.segs.len == num_segs and p.dev_idx == dev_idx) {
+                    if (empty_reuse == null) empty_reuse = p;
+                } else if (empty_uninit == null) {
+                    empty_uninit = p;
+                }
+            }
+
+            const dst = empty_reuse orelse empty_uninit orelse oldest.?;
+            if (dst.segs.len == num_segs and dst.dev_idx == dev_idx) {
+                for (dst.segs) |*sg| {
+                    if (sg.*) |*g| g.reset();
+                }
+            } else {
+                deinitPlanSegs(allocator, dst);
+                dst.segs = try allocator.alloc(?AqlGraph, num_segs);
+                @memset(dst.segs, null);
+                dst.dev_idx = dev_idx;
+            }
+            dst.key = key;
+            dst.last_used = self.clock;
+            dst.valid = true;
+            is_hit.* = false;
+            return dst;
+        }
+
+        pub fn ensureSegGraph(
+            plan: *Plan,
+            seg_idx: usize,
+            allocator: std.mem.Allocator,
+            device: hal.DeviceHAL,
+        ) hal.Error!*AqlGraph {
+            std.debug.assert(seg_idx < plan.segs.len);
+            if (plan.segs[seg_idx]) |*g| {
+                g.reset();
+                return g;
+            }
+            plan.segs[seg_idx] = try AqlGraph.init(allocator, device, plan.dev_idx, seg_ka_cap);
+            return &(plan.segs[seg_idx].?);
+        }
+    };
+}
+
+pub fn applyPatchesToSliceWithContext(
+    hp: [*]u8,
+    patches: []const PatchSlot,
+    bank_patches: []const BankVaPatch,
+    ctx: PatchContext,
+) void {
+    if (patches.len == 0 and bank_patches.len == 0) return;
+    for (patches) |slot| {
+        const si: usize = slot.seq_idx;
+        switch (slot.kind) {
+            .pos_u32 => std.mem.writeInt(u32, hp[slot.kernarg_off..][0..4], ctx.pos_per_seq[si], .little),
+            .seq_len_u32 => {
+                const len_i: u32 = if (ctx.tok_len_per_seq) |tl| tl[si] else 1;
+                std.mem.writeInt(u32, hp[slot.kernarg_off..][0..4], ctx.pos_per_seq[si] + len_i, .little);
+            },
+            .last_pos_u32 => {
+                const len_i: u32 = if (ctx.tok_len_per_seq) |tl| tl[si] else 1;
+                std.mem.writeInt(u32, hp[slot.kernarg_off..][0..4], ctx.pos_per_seq[si] + len_i - 1, .little);
+            },
+            .rand_f32 => std.mem.writeInt(u32, hp[slot.kernarg_off..][0..4], @bitCast(ctx.rand_per_seq[si]), .little),
+            .ple_e_va_u64 => std.mem.writeInt(u64, hp[slot.kernarg_off..][0..8], ctx.ple_base_va + @as(u64, si) * ctx.ple_stride_bytes, .little),
+            .base_bank_u32 => std.mem.writeInt(u32, hp[slot.kernarg_off..][0..4], ctx.base_bank, .little),
+            .rope_delta_i32 => {
+                const d_i: i32 = if (ctx.rope_delta_per_seq) |rd| rd[si] else 0;
+                std.mem.writeInt(u32, hp[slot.kernarg_off..][0..4], @bitCast(d_i), .little);
+            },
+            .tok_u32 => {
+                const t_i: u32 = if (ctx.tok_per_seq) |tp| tp[si] else 0;
+                std.mem.writeInt(u32, hp[slot.kernarg_off..][0..4], t_i, .little);
+            },
+            .temp_f32 => {
+                const v: f32 = if (ctx.temp_per_seq) |s| s[si] else 1.0;
+                std.mem.writeInt(u32, hp[slot.kernarg_off..][0..4], @bitCast(v), .little);
+            },
+            .top_p_f32 => {
+                const v: f32 = if (ctx.top_p_per_seq) |s| s[si] else 1.0;
+                std.mem.writeInt(u32, hp[slot.kernarg_off..][0..4], @bitCast(v), .little);
+            },
+            .top_k_u32 => {
+                const v: u32 = if (ctx.top_k_per_seq) |s| s[si] else 0;
+                std.mem.writeInt(u32, hp[slot.kernarg_off..][0..4], v, .little);
+            },
+        }
+    }
+    for (bank_patches) |bp| {
+        if (bp.num_banks == 0) continue;
+        const nb: usize = bp.num_banks;
+        const cnt: usize = bp.count;
+        for (0..cnt) |ti| {
+            const bi = (@as(usize, ctx.base_bank) + ti) % nb;
+            std.mem.writeInt(u64, hp[bp.kernarg_off + ti * 8 ..][0..8], bp.vas[bi], .little);
+        }
+    }
+    if (@import("builtin").cpu.arch == .x86_64) {
+        asm volatile ("sfence" ::: .{ .memory = true });
+    } else {
+        asm volatile ("" ::: .{ .memory = true });
+    }
+}
+
 pub fn applyPatchesToSlice(
     hp: [*]u8,
     patches: []const PatchSlot,
     pos_per_seq: []const u32,
     rand_per_seq: []const f32,
 ) void {
-    applyPatchesToSliceEx(hp, patches, pos_per_seq, rand_per_seq, 0, 0);
+    applyPatchesToSliceWithContext(hp, patches, &.{}, .{
+        .pos_per_seq = pos_per_seq,
+        .rand_per_seq = rand_per_seq,
+    });
 }
 
 pub fn applyPatchesToSliceEx(
@@ -325,7 +655,12 @@ pub fn applyPatchesToSliceEx(
     ple_base_va: u64,
     ple_stride_bytes: u64,
 ) void {
-    applyPatchesToSliceExWithLen(hp, patches, pos_per_seq, null, rand_per_seq, ple_base_va, ple_stride_bytes);
+    applyPatchesToSliceWithContext(hp, patches, &.{}, .{
+        .pos_per_seq = pos_per_seq,
+        .rand_per_seq = rand_per_seq,
+        .ple_base_va = ple_base_va,
+        .ple_stride_bytes = ple_stride_bytes,
+    });
 }
 
 pub fn applyPatchesToSliceExWithLen(
@@ -337,7 +672,13 @@ pub fn applyPatchesToSliceExWithLen(
     ple_base_va: u64,
     ple_stride_bytes: u64,
 ) void {
-    applyPatchesToSliceExWithLenAndBank(hp, patches, &.{}, pos_per_seq, tok_len_per_seq, rand_per_seq, ple_base_va, ple_stride_bytes, 0);
+    applyPatchesToSliceWithContext(hp, patches, &.{}, .{
+        .pos_per_seq = pos_per_seq,
+        .tok_len_per_seq = tok_len_per_seq,
+        .rand_per_seq = rand_per_seq,
+        .ple_base_va = ple_base_va,
+        .ple_stride_bytes = ple_stride_bytes,
+    });
 }
 
 pub fn applyPatchesToSliceExWithLenAndBank(
@@ -351,38 +692,14 @@ pub fn applyPatchesToSliceExWithLenAndBank(
     ple_stride_bytes: u64,
     base_bank: u32,
 ) void {
-    if (patches.len == 0 and bank_patches.len == 0) return;
-    for (patches) |slot| {
-        const si: usize = slot.seq_idx;
-        switch (slot.kind) {
-            .pos_u32 => std.mem.writeInt(u32, hp[slot.kernarg_off..][0..4], pos_per_seq[si], .little),
-            .seq_len_u32 => {
-                const len_i: u32 = if (tok_len_per_seq) |tl| tl[si] else 1;
-                std.mem.writeInt(u32, hp[slot.kernarg_off..][0..4], pos_per_seq[si] + len_i, .little);
-            },
-            .last_pos_u32 => {
-                const len_i: u32 = if (tok_len_per_seq) |tl| tl[si] else 1;
-                std.mem.writeInt(u32, hp[slot.kernarg_off..][0..4], pos_per_seq[si] + len_i - 1, .little);
-            },
-            .rand_f32 => std.mem.writeInt(u32, hp[slot.kernarg_off..][0..4], @bitCast(rand_per_seq[si]), .little),
-            .ple_e_va_u64 => std.mem.writeInt(u64, hp[slot.kernarg_off..][0..8], ple_base_va + @as(u64, si) * ple_stride_bytes, .little),
-            .base_bank_u32 => std.mem.writeInt(u32, hp[slot.kernarg_off..][0..4], base_bank, .little),
-        }
-    }
-    for (bank_patches) |bp| {
-        if (bp.num_banks == 0) continue;
-        const nb: usize = bp.num_banks;
-        const cnt: usize = bp.count;
-        for (0..cnt) |ti| {
-            const bi = (@as(usize, base_bank) + ti) % nb;
-            std.mem.writeInt(u64, hp[bp.kernarg_off + ti * 8 ..][0..8], bp.vas[bi], .little);
-        }
-    }
-    if (@import("builtin").cpu.arch == .x86_64) {
-        asm volatile ("sfence" ::: .{ .memory = true });
-    } else {
-        asm volatile ("" ::: .{ .memory = true });
-    }
+    applyPatchesToSliceWithContext(hp, patches, bank_patches, .{
+        .pos_per_seq = pos_per_seq,
+        .tok_len_per_seq = tok_len_per_seq,
+        .rand_per_seq = rand_per_seq,
+        .ple_base_va = ple_base_va,
+        .ple_stride_bytes = ple_stride_bytes,
+        .base_bank = base_bank,
+    });
 }
 
 test "aql_graph kernarg allocation, patching, and reset" {
@@ -627,5 +944,292 @@ test "AqlGraphCache reuses graph.reset on LRU eviction and invalidation" {
 
         pent.graph.reset();
         try std.testing.expectEqual(@as(usize, 0), pent.graph.phase_marks.items.len);
+    }
+}
+
+test "applyPatchesToSliceWithContext handles rope_delta_i32, tok_u32, seq_len_u32, last_pos_u32, and bank_patches" {
+    var ka: [128]u8 = @splat(0);
+    const patches = [_]PatchSlot{
+        .{ .seq_idx = 0, .kernarg_off = 0, .kind = .pos_u32 },
+        .{ .seq_idx = 1, .kernarg_off = 4, .kind = .seq_len_u32 },
+        .{ .seq_idx = 1, .kernarg_off = 8, .kind = .last_pos_u32 },
+        .{ .seq_idx = 0, .kernarg_off = 12, .kind = .rope_delta_i32 },
+        .{ .seq_idx = 1, .kernarg_off = 16, .kind = .rope_delta_i32 },
+        .{ .seq_idx = 0, .kernarg_off = 20, .kind = .tok_u32 },
+        .{ .seq_idx = 1, .kernarg_off = 24, .kind = .ple_e_va_u64 },
+        .{ .seq_idx = 0, .kernarg_off = 32, .kind = .base_bank_u32 },
+    };
+    const bank_patches = [_]BankVaPatch{
+        .{
+            .kernarg_off = 40,
+            .count = 3,
+            .num_banks = 4,
+            .vas = .{ 0x1000, 0x2000, 0x3000, 0x4000, 0, 0, 0, 0 },
+        },
+    };
+    const pos = [_]u32{ 128, 255 };
+    const tok_lens = [_]u32{ 1, 4 };
+    const deltas = [_]i32{ -17, 42 };
+    const toks = [_]u32{998877};
+    applyPatchesToSliceWithContext(&ka, &patches, &bank_patches, .{
+        .pos_per_seq = &pos,
+        .tok_len_per_seq = &tok_lens,
+        .rand_per_seq = &.{ 0.1, 0.2 },
+        .rope_delta_per_seq = &deltas,
+        .tok_per_seq = &toks,
+        .ple_base_va = 0x500000,
+        .ple_stride_bytes = 0x1000,
+        .base_bank = 3,
+    });
+    try std.testing.expectEqual(@as(u32, 128), std.mem.readInt(u32, ka[0..4], .little));
+    try std.testing.expectEqual(@as(u32, 259), std.mem.readInt(u32, ka[4..8], .little));
+    try std.testing.expectEqual(@as(u32, 258), std.mem.readInt(u32, ka[8..12], .little));
+    try std.testing.expectEqual(@as(i32, -17), @as(i32, @bitCast(std.mem.readInt(u32, ka[12..16], .little))));
+    try std.testing.expectEqual(@as(i32, 42), @as(i32, @bitCast(std.mem.readInt(u32, ka[16..20], .little))));
+    try std.testing.expectEqual(@as(u32, 998877), std.mem.readInt(u32, ka[20..24], .little));
+    try std.testing.expectEqual(@as(u64, 0x501000), std.mem.readInt(u64, ka[24..32], .little));
+    try std.testing.expectEqual(@as(u32, 3), std.mem.readInt(u32, ka[32..36], .little));
+    // base_bank=3 modulo 4: banks [3, 0, 1]
+    try std.testing.expectEqual(@as(u64, 0x4000), std.mem.readInt(u64, ka[40..48], .little));
+    try std.testing.expectEqual(@as(u64, 0x1000), std.mem.readInt(u64, ka[48..56], .little));
+    try std.testing.expectEqual(@as(u64, 0x2000), std.mem.readInt(u64, ka[56..64], .little));
+}
+
+test "MultiRankCapture and SplitGraphCache manage capture, patch, eviction, and cleanup" {
+    const MockHal = struct {
+        allocator: std.mem.Allocator,
+        allocs: std.ArrayList([]align(64) u8) = .empty,
+        begin_calls: usize = 0,
+        end_calls: usize = 0,
+
+        fn allocMem(ctx: *anyopaque, dev: u32, size: usize, kind: hal.MemKind) hal.Error!hal.GpuBuf {
+            const self: *@This() = @ptrCast(@alignCast(ctx));
+            const mem = self.allocator.alignedAlloc(u8, .fromByteUnits(64), size) catch return error.OutOfMemory;
+            @memset(mem, 0);
+            try self.allocs.append(self.allocator, mem);
+            return .{ .handle = @intFromPtr(mem.ptr), .va = @intFromPtr(mem.ptr), .size = size, .host_ptr = mem.ptr, .kind = kind, .dev_idx = dev };
+        }
+        fn freeMem(ctx: *anyopaque, buf: hal.GpuBuf) void {
+            const self: *@This() = @ptrCast(@alignCast(ctx));
+            for (self.allocs.items, 0..) |m, idx| {
+                if (@intFromPtr(m.ptr) == buf.handle) {
+                    self.allocator.free(m);
+                    _ = self.allocs.swapRemove(idx);
+                    return;
+                }
+            }
+        }
+        fn beginCap(ctx: *anyopaque, _: hal.QueueHandle, _: *AqlGraph) hal.Error!void {
+            const self: *@This() = @ptrCast(@alignCast(ctx));
+            self.begin_calls += 1;
+        }
+        fn endCap(ctx: *anyopaque, _: hal.QueueHandle) hal.Error!void {
+            const self: *@This() = @ptrCast(@alignCast(ctx));
+            self.end_calls += 1;
+        }
+        fn unimplInit(_: *anyopaque, _: []const u32) hal.Error!hal.TopologyInfo {
+            unreachable;
+        }
+        fn unimplDeinit(_: *anyopaque) void {}
+        fn unimplImport(_: *anyopaque, _: u32, _: i32, _: usize) hal.Error!hal.GpuBuf {
+            unreachable;
+        }
+        fn unimplPeer(_: *anyopaque, _: u32, _: u32, _: hal.GpuBuf) hal.Error!u64 {
+            return 0;
+        }
+        fn unimplLoad(_: *anyopaque, _: u32, _: []const u8) hal.Error!hal.ModuleHandle {
+            unreachable;
+        }
+        fn unimplKernel(_: *anyopaque, _: hal.ModuleHandle, _: [:0]const u8) hal.Error!hal.KernelDesc {
+            unreachable;
+        }
+        fn unimplCreateQ(_: *anyopaque, _: u32, _: hal.QueuePriority) hal.Error!hal.QueueHandle {
+            unreachable;
+        }
+        fn unimplDestroyQ(_: *anyopaque, _: hal.QueueHandle) void {}
+        fn unimplSubmit(_: *anyopaque, _: hal.QueueHandle, _: hal.KernelDesc, _: [3]u32, _: [3]u32, _: u32, _: []const u8, _: ?*hal.Signal) hal.Error!void {}
+        fn unimplSubmitEx(_: *anyopaque, _: hal.QueueHandle, _: hal.KernelDesc, _: [3]u32, _: [3]u32, _: u32, _: []const u8, _: ?*hal.Signal, _: hal.DispatchOpts) hal.Error!void {}
+        fn unimplFlush(_: *anyopaque, _: hal.QueueHandle) void {}
+        fn unimplBarrier(_: *anyopaque, _: hal.QueueHandle, _: []const hal.Signal, _: ?*hal.Signal) hal.Error!void {}
+        fn unimplWait(_: *anyopaque, _: hal.QueueHandle, _: *hal.Signal, _: u64) hal.Error!void {}
+        fn unimplPoll(_: *anyopaque, _: *const hal.Signal) bool {
+            return true;
+        }
+        fn unimplCopyA(_: *anyopaque, _: hal.QueueHandle, _: u64, _: u64, _: usize, _: ?*hal.Signal) hal.Error!void {}
+        fn unimplCopyBA(_: *anyopaque, _: hal.QueueHandle, _: u64, _: u64, _: u32, _: ?*hal.Signal) hal.Error!void {}
+        fn unimplCopyH2D(_: *anyopaque, _: hal.GpuBuf, _: usize, _: []const u8) hal.Error!void {}
+        fn unimplCopyD2H(_: *anyopaque, _: []u8, _: hal.GpuBuf, _: usize) hal.Error!void {}
+        fn unimplAllocSig(_: *anyopaque, _: u32) hal.Error!hal.Signal {
+            unreachable;
+        }
+        fn unimplFreeSig(_: *anyopaque, _: u32, _: hal.Signal) void {}
+        fn unimplSimd(_: *anyopaque, _: u32) u32 {
+            return 64;
+        }
+        fn unimplGfx(_: *anyopaque, _: u32) u32 {
+            return 100300;
+        }
+        fn unimplReplay(_: *anyopaque, _: hal.QueueHandle, _: *const AqlGraph, _: ?*hal.Signal) hal.Error!void {}
+    };
+
+    var mock = MockHal{ .allocator = std.testing.allocator };
+    defer {
+        for (mock.allocs.items) |m| std.testing.allocator.free(m);
+        mock.allocs.deinit(std.testing.allocator);
+    }
+    const vt = hal.DeviceHAL.VTable{
+        .initDevices = MockHal.unimplInit,
+        .deinit = MockHal.unimplDeinit,
+        .allocMem = MockHal.allocMem,
+        .importDmabuf = MockHal.unimplImport,
+        .freeMem = MockHal.freeMem,
+        .enablePeerAccess = MockHal.unimplPeer,
+        .loadHsaco = MockHal.unimplLoad,
+        .getKernel = MockHal.unimplKernel,
+        .createQueue = MockHal.unimplCreateQ,
+        .destroyQueue = MockHal.unimplDestroyQ,
+        .submitKernel = MockHal.unimplSubmit,
+        .submitKernelEx = MockHal.unimplSubmitEx,
+        .flushQueue = MockHal.unimplFlush,
+        .submitBarrier = MockHal.unimplBarrier,
+        .waitSignal = MockHal.unimplWait,
+        .pollSignal = MockHal.unimplPoll,
+        .submitCopyAsync = MockHal.unimplCopyA,
+        .submitCopyBatchAsync = MockHal.unimplCopyBA,
+        .copyH2D = MockHal.unimplCopyH2D,
+        .copyD2H = MockHal.unimplCopyD2H,
+        .allocSignal = MockHal.unimplAllocSig,
+        .freeSignal = MockHal.unimplFreeSig,
+        .simdCount = MockHal.unimplSimd,
+        .gfxTarget = MockHal.unimplGfx,
+        .beginGraphCapture = MockHal.beginCap,
+        .endGraphCapture = MockHal.endCap,
+        .replayGraph = MockHal.unimplReplay,
+    };
+    const dev = hal.DeviceHAL{ .ctx = &mock, .vtable = &vt };
+
+    // MultiRankCapture test (TP=2)
+    {
+        const Cache = AqlGraphCache(u32, 4, 1024);
+        var c0: Cache = .{};
+        var c1: Cache = .{};
+        defer c0.deinit();
+        defer c1.deinit();
+        const caches = [_]*Cache{ &c0, &c1 };
+        const queues = [_]hal.QueueHandle{ .{ .dev_idx = 0, .idx = 0 }, .{ .dev_idx = 1, .idx = 0 } };
+        const devs = [_]u32{ 0, 1 };
+
+        var mrc: MultiRankCapture(2, Cache) = .{};
+        try std.testing.expect(!try mrc.prepare(std.testing.allocator, dev, &caches, &queues, &devs, 42));
+        try std.testing.expect(mrc.active);
+        try std.testing.expectEqual(@as(usize, 2), mock.begin_calls);
+
+        for (0..2) |r| {
+            _ = try mrc.entries[r].graph.allocKernarg(16);
+            try mrc.entries[r].graph.recordPatch(0, 0, .rope_delta_i32);
+        }
+        const ctx0 = PatchContext{ .pos_per_seq = &.{0}, .rope_delta_per_seq = &.{-5} };
+        const ctx1 = PatchContext{ .pos_per_seq = &.{0}, .rope_delta_per_seq = &.{-5} };
+        try mrc.endAndPatchAll(dev, &queues, &.{ ctx0, ctx1 });
+        try std.testing.expect(!mrc.active);
+        try std.testing.expectEqual(@as(usize, 2), mock.end_calls);
+        for (0..2) |r| {
+            const hp = mrc.entries[r].graph.kernarg_buf.host_ptr.?;
+            try std.testing.expectEqual(@as(i32, -5), @as(i32, @bitCast(std.mem.readInt(u32, hp[0..4], .little))));
+        }
+
+        // Second prepare is all-hit
+        try std.testing.expect(try mrc.prepare(std.testing.allocator, dev, &caches, &queues, &devs, 42));
+        try std.testing.expectEqual(@as(usize, 2), mock.begin_calls);
+
+        // Miss + abort invalidates cleanly
+        try std.testing.expect(!try mrc.prepare(std.testing.allocator, dev, &caches, &queues, &devs, 99));
+        mrc.abort(dev, &queues, &caches);
+        try std.testing.expect(!mrc.active);
+        try std.testing.expect(c0.find(99) == null);
+        try std.testing.expect(c1.find(99) == null);
+    }
+
+    // SplitGraphCache test
+    {
+        const Split = SplitGraphCache(u32, 2, 1024);
+        var sc: Split = .{};
+        defer sc.deinit(std.testing.allocator);
+
+        var hit = false;
+        const p1 = try sc.acquirePlan(std.testing.allocator, 0, 1, 3, &hit);
+        try std.testing.expect(!hit);
+        try std.testing.expectEqual(@as(u64, 0), sc.totalVramBytes());
+        try std.testing.expect(!p1.hasPackets(0));
+
+        const g0 = try Split.ensureSegGraph(p1, 0, std.testing.allocator, dev);
+        try g0.packets.append(std.testing.allocator, @splat(0));
+        try std.testing.expect(p1.hasPackets(0));
+        try std.testing.expect(!p1.hasPackets(1));
+        try std.testing.expectEqual(@as(u64, 4096), sc.totalVramBytes());
+
+        const p1_hit = try sc.acquirePlan(std.testing.allocator, 0, 1, 3, &hit);
+        try std.testing.expect(hit);
+        try std.testing.expectEqual(p1, p1_hit);
+
+        const p2 = try sc.acquirePlan(std.testing.allocator, 0, 2, 3, &hit);
+        try std.testing.expect(!hit);
+        _ = p2;
+        // Touch p1 again so p2 becomes LRU
+        _ = try sc.acquirePlan(std.testing.allocator, 0, 1, 3, &hit);
+        try std.testing.expect(hit);
+
+        // Acquire key 3 -> evicts p2 and keeps p1 packets intact
+        const p3 = try sc.acquirePlan(std.testing.allocator, 0, 3, 3, &hit);
+        try std.testing.expect(!hit);
+        try std.testing.expect(p1.hasPackets(0));
+        try std.testing.expect(!p3.hasPackets(0));
+
+        sc.invalidate(p1);
+        try std.testing.expect(!p1.hasPackets(0));
+
+        // Segment with fallback_ops only (HIP / CPU HAL) must also report hasPackets == true.
+        const g1 = try Split.ensureSegGraph(p1, 1, std.testing.allocator, dev);
+        try g1.fallback_ops.append(std.testing.allocator, .{ .copy = .{ .dst_va = 0, .src_va = 0, .nbytes = 0 } });
+        try std.testing.expect(p1.hasPackets(1));
+        sc.invalidate(p1);
+        try std.testing.expect(!p1.hasPackets(1));
+    }
+
+    // Sampling patch kinds (.temp_f32, .top_p_f32, .top_k_u32) update kernarg bytes accurately.
+    {
+        var ka: [32]u8 = @splat(0);
+        const patches = [_]PatchSlot{
+            .{ .seq_idx = 0, .kernarg_off = 0, .kind = .rand_f32 },
+            .{ .seq_idx = 0, .kernarg_off = 4, .kind = .temp_f32 },
+            .{ .seq_idx = 0, .kernarg_off = 8, .kind = .top_p_f32 },
+            .{ .seq_idx = 0, .kernarg_off = 12, .kind = .top_k_u32 },
+        };
+        applyPatchesToSliceWithContext(&ka, &patches, &.{}, .{
+            .rand_per_seq = &.{0.375},
+            .temp_per_seq = &.{0.85},
+            .top_p_per_seq = &.{0.92},
+            .top_k_per_seq = &.{40},
+        });
+        try std.testing.expectEqual(@as(f32, 0.375), @as(f32, @bitCast(std.mem.readInt(u32, ka[0..4], .little))));
+        try std.testing.expectEqual(@as(f32, 0.85), @as(f32, @bitCast(std.mem.readInt(u32, ka[4..8], .little))));
+        try std.testing.expectEqual(@as(f32, 0.92), @as(f32, @bitCast(std.mem.readInt(u32, ka[8..12], .little))));
+        try std.testing.expectEqual(@as(u32, 40), std.mem.readInt(u32, ka[12..16], .little));
+    }
+
+    // 32-item QSA worst-case split segment capacity check (96 KiB arena supports 240 dispatches x 256B = 61,440B).
+    {
+        const Split32 = SplitGraphCache(u32, 4, 96 * 1024);
+        var sc32: Split32 = .{};
+        defer sc32.deinit(std.testing.allocator);
+
+        var hit = false;
+        const plan = try sc32.acquirePlan(std.testing.allocator, 0, 123, 3, &hit);
+        try std.testing.expect(!hit);
+        const seg_qsa = try Split32.ensureSegGraph(plan, 0, std.testing.allocator, dev);
+        for (0..240) |_| {
+            _ = try seg_qsa.allocKernarg(256);
+        }
+        try std.testing.expectEqual(@as(usize, 240 * 256), seg_qsa.kernarg_pos);
     }
 }

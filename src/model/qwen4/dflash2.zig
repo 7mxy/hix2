@@ -32,9 +32,6 @@ pub const DFlash2SlotState = struct {
     draft_graph_world: u32 = 0,
     draft_graph_m: u32 = 0,
     draft_graph_is_stoch: bool = false,
-    pos_patch_offs: [16]u32 = @splat(0),
-    n_pos_patches: u8 = 0,
-    anchor_patch_off: u32 = 0,
     sched: spec.AdaptiveSpecSchedule = .{
         .max_draft = MAX_DFLASH2_DRAFT,
         .ema_accept = 0.78,
@@ -67,8 +64,6 @@ pub const DFlash2SlotState = struct {
         }
         self.draft_graph_world = 0;
         self.draft_graph_m = 0;
-        self.n_pos_patches = 0;
-        self.anchor_patch_off = 0;
     }
 };
 
@@ -892,13 +887,10 @@ pub const DFlash2Runtime = struct {
             const peer_ready = (w == 1) or (ds.peer_draft_graphs[0] != null);
             if (ds.draft_graph) |*g| {
                 if (ds.draft_graph_world == @as(u32, @intCast(w)) and ds.draft_graph_m == M and ds.draft_graph_is_stoch == is_stoch and peer_ready) {
-                    if (g.kernarg_buf.host_ptr) |hp| {
-                        for (ds.pos_patch_offs[0..ds.n_pos_patches]) |off| {
-                            std.mem.writeInt(u32, hp[off..][0..4], pos_start, .little);
-                        }
-                        std.mem.writeInt(u32, hp[ds.anchor_patch_off..][0..4], anchor_tok, .little);
-                        asm volatile ("sfence" ::: .{ .memory = true });
-                    }
+                    g.applyPatchContext(.{
+                        .pos_per_seq = &.{pos_start},
+                        .tok_per_seq = &.{anchor_tok},
+                    });
                     try engine.device.replayGraph(rk0.q, g, rk0.sig);
                     if (w > 1) {
                         for (1..w) |r| {
@@ -923,8 +915,6 @@ pub const DFlash2Runtime = struct {
                 ds.draft_graph_world = @intCast(w);
                 ds.draft_graph_m = M;
                 ds.draft_graph_is_stoch = is_stoch;
-                ds.n_pos_patches = 0;
-                ds.anchor_patch_off = 0;
                 try engine.device.beginGraphCapture(rk0.q, &(ds.draft_graph.?));
                 capturing_graph = true;
             }
@@ -1012,10 +1002,7 @@ pub const DFlash2Runtime = struct {
             );
             if (capturing_graph) {
                 if (ds.draft_graph) |*g| {
-                    if (ds.n_pos_patches < ds.pos_patch_offs.len) {
-                        ds.pos_patch_offs[ds.n_pos_patches] = @intCast(@as(usize, g.last_ka_off) + @offsetOf(abi.Hix2Dflash2QkPrepArgs, "pos_start"));
-                        ds.n_pos_patches += 1;
-                    }
+                    try g.recordPatch(0, @offsetOf(abi.Hix2Dflash2QkPrepArgs, "pos_start"), .pos_u32);
                 }
             }
 
@@ -1039,10 +1026,7 @@ pub const DFlash2Runtime = struct {
             try engine.device.submitKernelEx(rk0.q, rk0.k.dflash2.attn, .{ M, cfg.num_attention_heads, 1 }, .{ 256, 1, 1 }, 0, std.mem.asBytes(&attn_args), null, q_pipe);
             if (capturing_graph) {
                 if (ds.draft_graph) |*g| {
-                    if (ds.n_pos_patches < ds.pos_patch_offs.len) {
-                        ds.pos_patch_offs[ds.n_pos_patches] = @intCast(@as(usize, g.last_ka_off) + @offsetOf(abi.Hix2Dflash2AttnArgs, "pos_start"));
-                        ds.n_pos_patches += 1;
-                    }
+                    try g.recordPatch(0, @offsetOf(abi.Hix2Dflash2AttnArgs, "pos_start"), .pos_u32);
                 }
             }
 
@@ -1297,7 +1281,7 @@ pub const DFlash2Runtime = struct {
         try engine.device.submitKernelEx(rk0.q, rk0.k.dflash2.score_edges, .{ K, 1, 1 }, .{ 256, 1, 1 }, 0, std.mem.asBytes(&se_args), null, q_pipe);
         if (capturing_graph) {
             if (ds.draft_graph) |*g| {
-                ds.anchor_patch_off = @intCast(@as(usize, g.last_ka_off) + @offsetOf(abi.Hix2Dflash2ScoreEdgesArgs, "anchor_tok"));
+                try g.recordPatch(0, @offsetOf(abi.Hix2Dflash2ScoreEdgesArgs, "anchor_tok"), .tok_u32);
             }
         }
 
@@ -1661,11 +1645,9 @@ pub const DFlash2Runtime = struct {
             t_after_replay = if (self.prof_dflash2) util.common.nowNs() else 0;
         } else {
             const use_banked_verify: bool = (ver_n <= NUM_VERIFY_BANKS and
-                engine.w.expert_pager == null and
                 engine.qsa_ws == null and
-                sl.mrope_pos.len == 0 and
-                sl.vis_emb.len == 0 and
-                sl.rope_delta == 0 and
+                sl.processed_pos >= forward.mropeTableEndPos(sl.mrope_pos.len, mc.indexer_compress_ratio) and
+                sl.processed_pos >= sl.prompt_len and
                 (engine.w.num_ple_layers == 0 or (mc.ple_conv_kernel_size -| 1) * @max(@as(u32, 1), mc.ngram_size) <= 16) and
                 mc.indexer_compress_ratio <= 16);
 

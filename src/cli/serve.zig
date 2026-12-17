@@ -1269,6 +1269,9 @@ pub fn runQwen4ServeOrLoopback(opts: Qwen4ServeOpts, out: anytype) !void {
         .kv_offload_disk_path = if (eff_kv_offload_ram_mb > 0) spill.kv_path else null,
         .kv_resident_tokens = c.kv_resident_tokens,
         .kv_host_tokens = c.kv_host_tokens,
+        // Legacy qsa_ws is retired in serve; QSA KV offload uses qsa_kvstream.
+        .qsa_ws_vram_slots = 0,
+        .qsa_ws_indexer_budget_override = 0,
         .moe_offload_vram_mb = offload_plan.moe_offload_vram_mb,
         .moe_offload_ram_mb = offload_plan.moe_offload_ram_mb,
         .moe_offload_disk_path = if (offload_plan.moe_offload_vram_mb > 0) spill.moe_path else null,
@@ -2160,6 +2163,12 @@ test "writeAutotuneBannerInfo and resolveServeSkuKey handle off vs active autotu
     var w_ban = std.Io.Writer.fixed(&buf_ban);
     try writeAutotuneBannerInfo(&at_ban, &w_ban);
     try std.testing.expectEqualStrings(" autotune=bandit l2_kb=6144 l3_kb=98304 power_cap_w=180", w_ban.buffered());
+}
+
+test "Qwen4EngineConfig defaults keep legacy qsa_ws retired in serve" {
+    const q4_cfg = @import("../model/qwen4/types.zig").Qwen4EngineConfig{};
+    try std.testing.expectEqual(@as(u32, 0), q4_cfg.qsa_ws_vram_slots);
+    try std.testing.expectEqual(@as(u32, 0), q4_cfg.qsa_ws_indexer_budget_override);
 }
 
 test {

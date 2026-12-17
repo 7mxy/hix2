@@ -5203,7 +5203,7 @@ fn preparePagedLayerExperts(
         try self.device.copyD2H(std.mem.sliceAsBytes(self.host_pred_rids[0..top_k]), self.scratch_arena.buf, self.scratch.pred_rids.offset);
     }
 
-    const try_hybrid = (w == 1) and (m_tot == 1) and (top_k <= 16) and
+    const try_hybrid = (!self.cfg.enforce_zero_eager_decode) and (w == 1) and (m_tot == 1) and (top_k <= 16) and
         (self.moe_cpu_pool != null) and (self.moe_cpu_vt != null) and
         (self.moe_cold_ws != null) and (self.moe_hybrid_host_buf != null) and
         (!self.rankAt(0).w.layers[l].moe.w13.isV6()) and (!self.rankAt(0).w.layers[l].moe.w13.isGgml()) and (!self.rankAt(0).w.layers[l].moe.w13.isFitq());
@@ -5653,6 +5653,15 @@ fn finishCapturedGraphs(
         const rk = self.rankAt(r);
         try self.device.endGraphCapture(rk.q);
         tp_capturing[r] = false;
+    }
+    active_capture.* = false;
+    if (self.cfg.enforce_zero_eager_decode) {
+        for (0..w) |r| {
+            if (active_graphs[r].?.packets.items.len == 0) return error.EagerDecodeForbidden;
+        }
+    }
+    for (0..w) |r| {
+        const rk = self.rankAt(r);
         const g = active_graphs[r].?;
         g.applyPatchContext(buildRankPatchCtx(self, r, pd));
         const sig_r: ?*hal.Signal = switch (sig_mode) {
@@ -5663,7 +5672,6 @@ fn finishCapturedGraphs(
         submitted_work[r] = true;
         try replayGraphRank(self, r, rk.q, g, sig_r, count_capture);
     }
-    active_capture.* = false;
     if (count_capture) self.graph_captures += 1;
 }
 
@@ -5707,6 +5715,12 @@ fn replaySplitSegment(
     sig_mode: ReplaySigMode,
     submitted_work: *[abi.HIX2_TP_MAX_WORLD]bool,
 ) !void {
+    if (self.cfg.enforce_zero_eager_decode) {
+        for (0..w) |r| {
+            const g = split_plans[r].?.segGraph(seg_idx).?;
+            if (g.packets.items.len == 0) return error.EagerDecodeForbidden;
+        }
+    }
     for (0..w) |r| {
         const rk = self.rankAt(r);
         const g = split_plans[r].?.segGraph(seg_idx).?;
@@ -5815,6 +5829,9 @@ fn replayGraphRank(
     sig: ?*hal.Signal,
     reset_trace: bool,
 ) hal.Error!void {
+    if (self.cfg.enforce_zero_eager_decode and graph.packets.items.len == 0) {
+        return error.EagerDecodeForbidden;
+    }
     if (r == 0) {
         if (self.prof) |p| {
             if (reset_trace) p.beginKernelTraceStep();
@@ -6537,6 +6554,10 @@ fn forwardBatchImpl(
         items[0].tokens.len == 1 and
         items[0].do_sample)
     {
+        if (self.cfg.enforce_zero_eager_decode) {
+            const mega_sink = aql_graph.GraphCaptureSink.forMegakernel(.strict_zero_eager);
+            _ = try mega_sink.resolveServeDecodePath(0, 1);
+        }
         try self.drainInflightPrefill();
         try forwardMegakernelStep(self, items[0], &out_tokens[0]);
         return;
@@ -6622,6 +6643,22 @@ fn forwardBatchImpl(
 
     const can_use_graph = canUseForwardGraph(self.cfg.enable_graphs, self.qsa_ws != null, qsa_stage_active, items, verify_opt, mc.indexer_compress_ratio);
     const use_split_graph = can_use_graph and (self.w.expert_pager != null);
+    var has_decode_item = false;
+    for (items) |it| {
+        if (it.is_decode) {
+            has_decode_item = true;
+            break;
+        }
+    }
+    const graph_eligible = canUseForwardGraph(true, self.qsa_ws != null, qsa_stage_active, items, verify_opt, mc.indexer_compress_ratio) or has_decode_item or (verify_opt != null);
+    const sink_mode: aql_graph.GraphCaptureMode = if (self.cfg.enforce_zero_eager_decode)
+        .strict_zero_eager
+    else
+        .allow_eager_fallback;
+    var graph_sink_opt: ?aql_graph.GraphCaptureSink = if (graph_eligible)
+        try aql_graph.GraphCaptureSink.init(sink_mode, can_use_graph)
+    else
+        null;
     const io_slot: u8 = if (can_use_graph) 0 else self.step_io_slot;
     if (!can_use_graph) self.step_io_slot ^= 1;
     if (self.chunk_inflight[io_slot]) {
@@ -6792,6 +6829,7 @@ fn forwardBatchImpl(
     var graph_replayed = false;
     var active_capture = false;
     var active_graphs: [abi.HIX2_TP_MAX_WORLD]?*aql_graph.AqlGraph = @splat(null);
+    var captured_this_call = false;
     var tp_entries: [abi.HIX2_TP_MAX_WORLD]*types.Qwen4GraphEntry = undefined;
     var tp_capturing: [abi.HIX2_TP_MAX_WORLD]bool = @splat(false);
     var submitted_work: [abi.HIX2_TP_MAX_WORLD]bool = @splat(false);
@@ -6923,6 +6961,9 @@ fn forwardBatchImpl(
                 const max_sel_replay: u32 = @max(@as(u32, 1), eff_budget / @max(@as(u32, 1), mc.indexer_compress_ratio));
                 writeAllQsaLayerResolveItems(self, w, items.len, eff_budget, max_sel_replay, slot_step_arr[0..items.len], pos_step_arr[0..items.len], len_step_arr[0..items.len]);
                 const need_sig = !(verify_opt == null and n_sample > 0 and w > 1 and any_stochastic and !allTpLogitsStaged(self, w, n_sample));
+                if (graph_sink_opt) |*gs| {
+                    for (0..w) |r| try gs.validateBeforeReplay(&mrc.entries[r].graph);
+                }
                 for (0..w) |r| {
                     const rk = self.rankAt(r);
                     mrc.entries[r].graph.applyPatchContext(buildRankPatchCtx(self, r, patch_data));
@@ -6931,13 +6972,16 @@ fn forwardBatchImpl(
                 }
                 self.graph_hits += 1;
                 graph_replayed = true;
+                if (graph_sink_opt) |*gs| _ = try gs.markReplayed(&mrc.entries[0].graph, false);
             } else {
                 for (0..w) |r| {
                     tp_entries[r] = mrc.entries[r];
                     active_graphs[r] = &tp_entries[r].graph;
                     tp_capturing[r] = true;
                 }
+                if (graph_sink_opt) |*gs| gs.markCaptureStart(&tp_entries[0].graph);
                 active_capture = true;
+                captured_this_call = true;
             }
         }
     }
@@ -7234,6 +7278,7 @@ fn forwardBatchImpl(
                     try submitLayerPostMoeHooks(self, l, m_tot, w, is_last_layer, false, active_graphs[0], steer_ctx, io_slot);
                     try finishCapturedGraphs(self, w, &active_capture, &tp_capturing, &submitted_work, &active_graphs, patch_data, .none, false);
                 } else {
+                    if (sink_mode == .strict_zero_eager) return error.EagerDecodeForbidden;
                     for (0..w) |r| submitted_work[r] = true;
                     next_hc_ready = try finishLayerMoePostRouter(self, l, m_tot, w, &sub_out_vas, is_last_layer, next_has_ple, next_attn_norm_va, false, null, steer_ctx, io_slot, &post_state, paged_res);
                     try submitLayerPostMoeHooks(self, l, m_tot, w, is_last_layer, false, null, steer_ctx, io_slot);
@@ -7282,6 +7327,7 @@ fn forwardBatchImpl(
             }
             if (active_capture) {
                 try finishCapturedGraphs(self, w, &active_capture, &tp_capturing, &submitted_work, &active_graphs, patch_data, .step_sig, true);
+                if (graph_sink_opt) |*gs| _ = try gs.markReplayed(&tp_entries[0].graph, true);
             } else {
                 for (0..w) |r| {
                     submitted_work[r] = true;
@@ -7307,6 +7353,14 @@ fn forwardBatchImpl(
                     self.graph_hits += 1;
                     graph_replayed = true;
                 }
+                if (graph_sink_opt) |*gs| {
+                    const rep_g = if (split_plans[0]) |sp| sp.firstPopulatedGraph() else null;
+                    if (rep_g) |g| {
+                        _ = try gs.markReplayed(g, split_any_cap);
+                    } else if (gs.mode == .strict_zero_eager) {
+                        return error.EagerDecodeForbidden;
+                    }
+                }
             }
             if (prof_opt) |p| {
                 const sig_ts = self.device.readSignalTs(self.rankAt(0).sig);
@@ -7326,6 +7380,16 @@ fn forwardBatchImpl(
                 self.graph_hits += 1;
                 graph_replayed = true;
             }
+            if (graph_sink_opt) |*gs| {
+                const rep_g = if (split_plans[0]) |sp| sp.firstPopulatedGraph() else null;
+                if (rep_g) |g| {
+                    _ = try gs.markReplayed(g, split_any_cap);
+                } else if (gs.mode == .strict_zero_eager) {
+                    return error.EagerDecodeForbidden;
+                }
+            }
+        } else if (captured_this_call and !active_capture) {
+            if (graph_sink_opt) |*gs| _ = try gs.markReplayed(&tp_entries[0].graph, true);
         }
     }
 

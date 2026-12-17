@@ -70,6 +70,12 @@ jobs:
           docker run --rm -u "$(id -u):$(id -g)" -v "$PWD:/src" -w /src "${{ env.ROCM_BUILDER_IMAGE }}" \
             python3 kernels/test_check_isa.py --llvm-bin /opt/rocm/llvm/bin --rocm-path /opt/rocm
 
+      - name: Verify HIX2-KIR zero-eager graph contract
+        run: |
+          mkdir -p "$HOME/.cache/zig" .zig-cache
+          docker run --rm -u "$(id -u):$(id -g)" -e HOME=/tmp -e ZIG_GLOBAL_CACHE_DIR=/tmp/zig-cache -v "$HOME/.cache/zig:/tmp/zig-cache" -v "$PWD:/src" -w /src "${{ env.ROCM_BUILDER_IMAGE }}" \
+            zig build verify-graph --summary all
+
       - name: Run Zig host unit tests
         run: |
           mkdir -p "$HOME/.cache/zig" .zig-cache

@@ -4,6 +4,19 @@
 
 namespace hix2_kir {
 
+struct VcnSpec {
+    int vcn_major;
+    int vcn_minor;
+    int vcn_instances;
+    int jpeg_rings;
+    bool unified_queue;
+    bool has_hw_jpeg;
+    bool direct_packetj_0x4000;
+    int y_pitch_align_bytes;
+    int height_align_px;
+    int max_surface_dim;
+};
+
 struct ArchSpec {
     int wave_size;
     int simds_per_cu;
@@ -27,16 +40,17 @@ struct ArchSpec {
     int wmma_m;
     int wmma_n;
     int wmma_k;
+    VcnSpec vcn;
 };
 
-inline constexpr ArchSpec kArch_gfx1030 = {32, 2, 1024, 16, 16, 65536, 32, 16, 128, 4, 128, 128, true, true, true, false, false, false, false, 0, 0, 0};
-inline constexpr ArchSpec kArch_gfx1031 = {32, 2, 1024, 16, 16, 65536, 32, 16, 128, 3, 96, 128, true, true, true, false, false, false, false, 0, 0, 0};
-inline constexpr ArchSpec kArch_gfx1100 = {32, 2, 1536, 24, 16, 65536, 32, 32, 256, 6, 96, 128, true, false, true, true, true, true, true, 16, 16, 16};
-inline constexpr ArchSpec kArch_gfx1101 = {32, 2, 1536, 24, 16, 65536, 32, 32, 256, 4, 64, 128, true, false, true, true, true, true, true, 16, 16, 16};
-inline constexpr ArchSpec kArch_gfx1150 = {32, 2, 1024, 16, 16, 65536, 32, 32, 256, 2, 0, 128, true, false, true, true, true, true, true, 16, 16, 16};
-inline constexpr ArchSpec kArch_gfx1151 = {32, 2, 1536, 24, 16, 65536, 32, 32, 256, 4, 32, 128, true, false, true, true, true, true, true, 16, 16, 16};
-inline constexpr ArchSpec kArch_gfx1200 = {32, 2, 1536, 24, 16, 65536, 32, 32, 256, 4, 32, 128, true, false, true, true, true, true, true, 16, 16, 16};
-inline constexpr ArchSpec kArch_gfx1201 = {32, 2, 1536, 24, 16, 65536, 32, 32, 256, 8, 64, 128, true, false, true, true, true, true, true, 16, 16, 16};
+inline constexpr ArchSpec kArch_gfx1030 = {32, 2, 1024, 16, 16, 65536, 32, 16, 128, 4, 128, 128, true, true, true, false, false, false, false, 0, 0, 0, {3, 0, 2, 2, false, true, true, 256, 16, 16384}};
+inline constexpr ArchSpec kArch_gfx1031 = {32, 2, 1024, 16, 16, 65536, 32, 16, 128, 3, 96, 128, true, true, true, false, false, false, false, 0, 0, 0, {3, 0, 1, 1, false, true, true, 256, 16, 16384}};
+inline constexpr ArchSpec kArch_gfx1100 = {32, 2, 1536, 24, 16, 65536, 32, 32, 256, 6, 96, 128, true, false, true, true, true, true, true, 16, 16, 16, {4, 0, 2, 2, true, true, true, 256, 16, 16384}};
+inline constexpr ArchSpec kArch_gfx1101 = {32, 2, 1536, 24, 16, 65536, 32, 32, 256, 4, 64, 128, true, false, true, true, true, true, true, 16, 16, 16, {4, 0, 1, 1, true, true, true, 256, 16, 16384}};
+inline constexpr ArchSpec kArch_gfx1150 = {32, 2, 1024, 16, 16, 65536, 32, 32, 256, 2, 0, 128, true, false, true, true, true, true, true, 16, 16, 16, {4, 0, 1, 1, true, true, true, 256, 16, 16384}};
+inline constexpr ArchSpec kArch_gfx1151 = {32, 2, 1536, 24, 16, 65536, 32, 32, 256, 4, 32, 128, true, false, true, true, true, true, true, 16, 16, 16, {4, 0, 2, 2, true, true, true, 256, 16, 16384}};
+inline constexpr ArchSpec kArch_gfx1200 = {32, 2, 1536, 24, 16, 65536, 32, 32, 256, 4, 32, 128, true, false, true, true, true, true, true, 16, 16, 16, {5, 0, 1, 1, true, true, false, 256, 16, 16384}};
+inline constexpr ArchSpec kArch_gfx1201 = {32, 2, 1536, 24, 16, 65536, 32, 32, 256, 8, 64, 128, true, false, true, true, true, true, true, 16, 16, 16, {5, 0, 1, 1, true, true, false, 256, 16, 16384}};
 
 #if defined(__HIPCC__) && (defined(__gfx1030__) || defined(__gfx1032__) || defined(__gfx1033__) || defined(__gfx1034__) || defined(__gfx1035__) || defined(__gfx1036__))
 inline constexpr ArchSpec kTargetArch = kArch_gfx1030;

@@ -1433,10 +1433,16 @@ pub fn build(b: *std.Build) void {
     const build_options_mod = options.createModule();
 
     const kir_exe = buildHostKirTool(b);
+    const verify_graph_step = b.step("verify-graph", "Verify HIX2-KIR structural zero-eager decode and VCN vision graph contracts");
+    const kir_verify_graph = b.addRunArtifact(kir_exe);
+    kir_verify_graph.addArgs(&.{ "verify-graph", "--root", "." });
+    verify_graph_step.dependOn(&kir_verify_graph.step);
+
     const isa_audit_step = b.step("isa-audit", "Run ISA/VGPR/scratch audit gates on compiled .hsaco objects");
     const kir_emit_check = b.addRunArtifact(kir_exe);
     kir_emit_check.addArgs(&.{ "emit", "--check" });
     isa_audit_step.dependOn(&kir_emit_check.step);
+    isa_audit_step.dependOn(&kir_verify_graph.step);
 
     var blit_rdna2: ?std.Build.LazyPath = null;
     var blit_rdna3: ?std.Build.LazyPath = null;
@@ -1745,6 +1751,7 @@ pub fn build(b: *std.Build) void {
     });
     const check_isa_tests = b.addSystemCommand(&.{ "python3", "kernels/test_check_isa.py" });
     test_step.dependOn(&check_isa_tests.step);
+    test_step.dependOn(&kir_verify_graph.step);
     test_step.dependOn(&b.addRunArtifact(kir_tests).step);
     test_step.dependOn(&b.addRunArtifact(main_tests).step);
     test_step.dependOn(&b.addRunArtifact(elf_tests).step);

@@ -4,6 +4,7 @@
 const std = @import("std");
 const abi = @import("abi");
 const hal = @import("../../hal/hal.zig");
+const aql_graph = @import("../../hal/aql_graph.zig");
 const arena_mod = @import("../../mem/arena.zig");
 const hix2pack = @import("../../loader/hix2pack.zig");
 const runner = @import("runner.zig");
@@ -71,13 +72,29 @@ pub const Observer = struct {
     on_layer: *const fn (ctx: *anyopaque, layer: u32, h_va: u64, n: u32) anyerror!void,
 };
 
+pub const Lfm3VitGraphKey = struct {
+    width: u32,
+    height: u32,
+    y_pitch: u32,
+    uv_pitch: u32,
+    is_gray: u8,
+    grid_h: u32,
+    grid_w: u32,
+    frames: u32,
+};
+
+const Lfm3VitGraphCache = aql_graph.AqlGraphCache(Lfm3VitGraphKey, 16, 128 * 1024);
+
 pub const Vision = struct {
+    allocator: std.mem.Allocator,
     device: hal.DeviceHAL,
     q: hal.QueueHandle,
     sig: *hal.Signal,
     ops: BlockOps,
     k: Kernels,
     arena_buf: hal.GpuBuf,
+    vit_graph_cache: Lfm3VitGraphCache = .{},
+    active_capture: ?*aql_graph.AqlGraph = null,
     max_patches: u32,
     patchifier: u64,
     embed_norm: u64,
@@ -127,12 +144,15 @@ pub const Vision = struct {
         max_patches: u32,
     ) !Vision {
         var v: Vision = undefined;
+        v.allocator = allocator;
         v.device = device;
         v.q = q;
         v.sig = sig;
         v.ops = try BlockOps.load(allocator, io, device, q, sig, hsaco_dir);
         v.k = try Kernels.load(allocator, io, device, hsaco_dir);
         v.arena_buf = arena.buf;
+        v.vit_graph_cache = .{};
+        v.active_capture = null;
         v.max_patches = max_patches;
         const H: usize = hidden;
         const up = struct {
@@ -193,6 +213,11 @@ pub const Vision = struct {
         return v;
     }
 
+    pub fn deinit(self: *Vision) void {
+        const drained = if (self.ops.sync()) |_| true else |_| false;
+        if (drained) self.vit_graph_cache.deinit();
+    }
+
     /// Embeddings [frames * grid_h * grid_w / 4, 2048] f16 for `pixels` ([frames * grid_h * grid_w, 1536] f16, merge-block
     /// order). Returns the device VA of the result (valid until the next call).
     pub fn encode(self: *Vision, pixels: []const u16, grid_h: u32, grid_w: u32, frames: u32, obs: ?Observer) !u64 {
@@ -214,6 +239,10 @@ pub const Vision = struct {
     /// GPU preprocessing of one frame (NV12/RGB -> antialiased bicubic resize -> normalise -> patchify into `px`) into
     /// temporal slot(s) `t_mode` (0 both, 1 first, 2 second). Waits for the GPU so the caller may reuse its source surface.
     fn stageFrame(self: *Vision, f: Frame, grid: image_prep.Size, t_mode: u32) !void {
+        return self.stageFrameForSlot(f, grid, t_mode, 0);
+    }
+
+    fn stageFrameForSlot(self: *Vision, f: Frame, grid: image_prep.Size, t_mode: u32, seq_idx: u16) !void {
         const out_w = grid.w;
         const out_h = grid.h;
         const width = f.width;
@@ -225,6 +254,10 @@ pub const Vision = struct {
             .nv12 => |n| {
                 const a = abi.Hix2Lfm3Nv12ToRgbArgs{ .y_va = n.y_va, .uv_va = n.uv_va, .rgb_va = self.rgb, .width = width, .height = height, .y_pitch = n.y_pitch, .uv_pitch = n.uv_pitch, .is_gray = @intFromBool(n.is_gray), .pad = 0 };
                 try self.device.submitKernel(self.q, self.k.nv12, .{ (width * height + 255) / 256, 1, 1 }, .{ 256, 1, 1 }, 0, std.mem.asBytes(&a), null);
+                if (self.active_capture) |g| {
+                    try g.recordPatch(seq_idx, @offsetOf(abi.Hix2Lfm3Nv12ToRgbArgs, "y_va"), .y_va_u64);
+                    try g.recordPatch(seq_idx, @offsetOf(abi.Hix2Lfm3Nv12ToRgbArgs, "uv_va"), .uv_va_u64);
+                }
             },
         }
         const h = abi.Hix2Lfm3ResizeArgs{ .src_va = self.rgb, .dst_va = self.mid, .in_w = width, .in_h = height, .out_w = out_w, .out_h = out_h, .t_mode = 0, .pad = 0 };
@@ -234,16 +267,79 @@ pub const Vision = struct {
         try self.device.submitKernel(self.q, self.k.resize_v, .{ (out_w * out_h + 127) / 128, 1, 1 }, .{ 128, 1, 1 }, 0, std.mem.asBytes(&vv), null);
     }
 
+    fn encodeNv12ImageImpl(self: *Vision, src: Source, width: u32, height: u32, grid: image_prep.Size, sync_end: bool, done_sig: ?*hal.Signal) !u64 {
+        const nv = src.nv12;
+        const grid_h = grid.h / patch;
+        const grid_w = grid.w / patch;
+        if (@as(usize, width) * height > max_src_pixels or @as(usize, grid.w) * height > max_src_pixels) return error.ImageTooLarge;
+        if (grid_h * grid_w > self.max_patches) return error.ImageTooLarge;
+        const key = Lfm3VitGraphKey{
+            .width = width,
+            .height = height,
+            .y_pitch = nv.y_pitch,
+            .uv_pitch = nv.uv_pitch,
+            .is_gray = @intFromBool(nv.is_gray),
+            .grid_h = grid_h,
+            .grid_w = grid_w,
+            .frames = 1,
+        };
+        var hit = false;
+        const ent = try self.vit_graph_cache.acquire(self.allocator, self.device, self.q.dev_idx, key, &hit);
+        if (hit) {
+            ent.graph.applyVisionPatches(&.{.{ .y_va = nv.y_va, .uv_va = nv.uv_va }});
+            try self.device.replayGraph(self.q, &ent.graph, done_sig);
+            if (sync_end) try self.ops.sync();
+            return self.out;
+        }
+        var capture_started = false;
+        var capture_finished = false;
+        errdefer {
+            self.active_capture = null;
+            if (capture_started) self.device.endGraphCapture(self.q) catch {};
+            if (!capture_finished) self.vit_graph_cache.invalidate(ent);
+        }
+        try self.device.beginGraphCapture(self.q, &ent.graph);
+        capture_started = true;
+        self.active_capture = &ent.graph;
+        try self.stageFrameForSlot(.{ .src = src, .width = width, .height = height }, grid, 0, 0);
+        _ = try self.encodeStagedImpl(grid_h, grid_w, 1, null, false);
+        self.active_capture = null;
+        try self.device.endGraphCapture(self.q);
+        capture_started = false;
+        capture_finished = true;
+        ent.graph.applyVisionPatches(&.{.{ .y_va = nv.y_va, .uv_va = nv.uv_va }});
+        try self.device.replayGraph(self.q, &ent.graph, done_sig);
+        if (sync_end) try self.ops.sync();
+        return self.out;
+    }
+
     /// One image: the frame fills both temporal slots.
     pub fn encodeImage(self: *Vision, src: Source, width: u32, height: u32, grid: image_prep.Size) !u64 {
-        try self.stageFrame(.{ .src = src, .width = width, .height = height }, grid, 0);
-        return self.encodeStagedImpl(grid.h / patch, grid.w / patch, 1, null, true);
+        switch (src) {
+            .nv12 => return self.encodeNv12ImageImpl(src, width, height, grid, true, null),
+            .rgb => {
+                try self.stageFrame(.{ .src = src, .width = width, .height = height }, grid, 0);
+                return self.encodeStagedImpl(grid.h / patch, grid.w / patch, 1, null, true);
+            },
+        }
     }
 
     /// Async image encode on the shared AQL queue (caller continues queueing on `self.q`).
     pub fn encodeImageAsync(self: *Vision, src: Source, width: u32, height: u32, grid: image_prep.Size) !u64 {
-        try self.stageFrame(.{ .src = src, .width = width, .height = height }, grid, 0);
-        return self.encodeStagedImpl(grid.h / patch, grid.w / patch, 1, null, false);
+        return self.encodeImageAsyncWithSig(src, width, height, grid, null);
+    }
+
+    /// Async image encode that optionally attaches a hardware completion signal directly to replay/queue end.
+    pub fn encodeImageAsyncWithSig(self: *Vision, src: Source, width: u32, height: u32, grid: image_prep.Size, done_sig: ?*hal.Signal) !u64 {
+        switch (src) {
+            .nv12 => return self.encodeNv12ImageImpl(src, width, height, grid, false, done_sig),
+            .rgb => {
+                try self.stageFrame(.{ .src = src, .width = width, .height = height }, grid, 0);
+                const out_va = try self.encodeStagedImpl(grid.h / patch, grid.w / patch, 1, null, false);
+                if (done_sig) |sig| try self.device.submitBarrier(self.q, &.{}, sig);
+                return out_va;
+            },
+        }
     }
 
     /// One video frame group: `a` and `b` (any source size) fill temporal slot 0 and 1 of a single `grid`.

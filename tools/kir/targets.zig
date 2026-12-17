@@ -34,6 +34,19 @@ pub const WmmaMnk = struct {
     k: u16,
 };
 
+pub const VcnSpec = struct {
+    vcn_major: u8,
+    vcn_minor: u8,
+    vcn_instances: u8,
+    jpeg_rings: u8,
+    unified_queue: bool,
+    has_hw_jpeg: bool,
+    direct_packetj_0x4000: bool,
+    y_pitch_align_bytes: u32,
+    height_align_px: u32,
+    max_surface_dim: u32,
+};
+
 pub const TargetSpec = struct {
     id: ArchId,
     family: ArchFamily,
@@ -58,6 +71,7 @@ pub const TargetSpec = struct {
     has_wmma_i8: bool,
     has_wmma_i4: bool,
     wmma_mnk: WmmaMnk,
+    vcn: VcnSpec,
 
     pub fn name(self: TargetSpec) []const u8 {
         return self.id.name();
@@ -111,6 +125,18 @@ pub const ALL_TARGETS = [_]TargetSpec{
         .has_wmma_i8 = false,
         .has_wmma_i4 = false,
         .wmma_mnk = .{ .m = 0, .n = 0, .k = 0 },
+        .vcn = .{
+            .vcn_major = 3,
+            .vcn_minor = 0,
+            .vcn_instances = 2,
+            .jpeg_rings = 2,
+            .unified_queue = false,
+            .has_hw_jpeg = true,
+            .direct_packetj_0x4000 = true,
+            .y_pitch_align_bytes = 256,
+            .height_align_px = 16,
+            .max_surface_dim = 16384,
+        },
     },
     .{
         .id = .gfx1031,
@@ -136,6 +162,18 @@ pub const ALL_TARGETS = [_]TargetSpec{
         .has_wmma_i8 = false,
         .has_wmma_i4 = false,
         .wmma_mnk = .{ .m = 0, .n = 0, .k = 0 },
+        .vcn = .{
+            .vcn_major = 3,
+            .vcn_minor = 0,
+            .vcn_instances = 1,
+            .jpeg_rings = 1,
+            .unified_queue = false,
+            .has_hw_jpeg = true,
+            .direct_packetj_0x4000 = true,
+            .y_pitch_align_bytes = 256,
+            .height_align_px = 16,
+            .max_surface_dim = 16384,
+        },
     },
     .{
         .id = .gfx1100,
@@ -161,6 +199,18 @@ pub const ALL_TARGETS = [_]TargetSpec{
         .has_wmma_i8 = true,
         .has_wmma_i4 = true,
         .wmma_mnk = .{ .m = 16, .n = 16, .k = 16 },
+        .vcn = .{
+            .vcn_major = 4,
+            .vcn_minor = 0,
+            .vcn_instances = 2,
+            .jpeg_rings = 2,
+            .unified_queue = true,
+            .has_hw_jpeg = true,
+            .direct_packetj_0x4000 = true,
+            .y_pitch_align_bytes = 256,
+            .height_align_px = 16,
+            .max_surface_dim = 16384,
+        },
     },
     .{
         .id = .gfx1101,
@@ -186,6 +236,18 @@ pub const ALL_TARGETS = [_]TargetSpec{
         .has_wmma_i8 = true,
         .has_wmma_i4 = true,
         .wmma_mnk = .{ .m = 16, .n = 16, .k = 16 },
+        .vcn = .{
+            .vcn_major = 4,
+            .vcn_minor = 0,
+            .vcn_instances = 1,
+            .jpeg_rings = 1,
+            .unified_queue = true,
+            .has_hw_jpeg = true,
+            .direct_packetj_0x4000 = true,
+            .y_pitch_align_bytes = 256,
+            .height_align_px = 16,
+            .max_surface_dim = 16384,
+        },
     },
     .{
         .id = .gfx1150,
@@ -211,6 +273,18 @@ pub const ALL_TARGETS = [_]TargetSpec{
         .has_wmma_i8 = true,
         .has_wmma_i4 = true,
         .wmma_mnk = .{ .m = 16, .n = 16, .k = 16 },
+        .vcn = .{
+            .vcn_major = 4,
+            .vcn_minor = 0,
+            .vcn_instances = 1,
+            .jpeg_rings = 1,
+            .unified_queue = true,
+            .has_hw_jpeg = true,
+            .direct_packetj_0x4000 = true,
+            .y_pitch_align_bytes = 256,
+            .height_align_px = 16,
+            .max_surface_dim = 16384,
+        },
     },
     .{
         .id = .gfx1151,
@@ -236,6 +310,18 @@ pub const ALL_TARGETS = [_]TargetSpec{
         .has_wmma_i8 = true,
         .has_wmma_i4 = true,
         .wmma_mnk = .{ .m = 16, .n = 16, .k = 16 },
+        .vcn = .{
+            .vcn_major = 4,
+            .vcn_minor = 0,
+            .vcn_instances = 2,
+            .jpeg_rings = 2,
+            .unified_queue = true,
+            .has_hw_jpeg = true,
+            .direct_packetj_0x4000 = true,
+            .y_pitch_align_bytes = 256,
+            .height_align_px = 16,
+            .max_surface_dim = 16384,
+        },
     },
     .{
         .id = .gfx1200,
@@ -261,6 +347,18 @@ pub const ALL_TARGETS = [_]TargetSpec{
         .has_wmma_i8 = true,
         .has_wmma_i4 = true,
         .wmma_mnk = .{ .m = 16, .n = 16, .k = 16 },
+        .vcn = .{
+            .vcn_major = 5,
+            .vcn_minor = 0,
+            .vcn_instances = 1,
+            .jpeg_rings = 1,
+            .unified_queue = true,
+            .has_hw_jpeg = true,
+            .direct_packetj_0x4000 = false,
+            .y_pitch_align_bytes = 256,
+            .height_align_px = 16,
+            .max_surface_dim = 16384,
+        },
     },
     .{
         .id = .gfx1201,
@@ -286,6 +384,18 @@ pub const ALL_TARGETS = [_]TargetSpec{
         .has_wmma_i8 = true,
         .has_wmma_i4 = true,
         .wmma_mnk = .{ .m = 16, .n = 16, .k = 16 },
+        .vcn = .{
+            .vcn_major = 5,
+            .vcn_minor = 0,
+            .vcn_instances = 1,
+            .jpeg_rings = 1,
+            .unified_queue = true,
+            .has_hw_jpeg = true,
+            .direct_packetj_0x4000 = false,
+            .y_pitch_align_bytes = 256,
+            .height_align_px = 16,
+            .max_surface_dim = 16384,
+        },
     },
 };
 

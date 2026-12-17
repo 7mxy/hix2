@@ -3,6 +3,7 @@ const linux = std.os.linux;
 const abi = @import("abi");
 const util = @import("util");
 const hal = @import("../../hal/hal.zig");
+const aql_graph = @import("../../hal/aql_graph.zig");
 const vcn = @import("../../hal/vcn.zig");
 const cfg = @import("config.zig").Inkling2Config;
 const decode = @import("decode.zig");
@@ -61,6 +62,7 @@ pub const EngineConfig = struct {
     vcn_mode: VcnMode = .auto,
     enable_megakernel: bool = true,
     enable_graphs: bool = true,
+    enforce_zero_eager_decode: bool = false,
     max_active_seqs: usize = DEFAULT_MAX_ACTIVE_SEQS,
     max_snapshots: usize = DEFAULT_MAX_SNAPSHOTS,
     prefill_chunk: usize = 256,
@@ -92,6 +94,7 @@ pub fn validateEngineConfig(c: EngineConfig) !EngineConfig {
     if (c.spec_k_r == 0 or c.spec_k_r > 7) return error.InvalidArgs;
     if (c.max_seq_len < 128 or c.max_seq_len > MAX_SEQ_LEN_LIMIT) return error.InvalidArgs;
     if (c.blocks_per_visit < 16) return error.InvalidArgs;
+    if (c.enforce_zero_eager_decode and !c.enable_graphs) return error.EagerDecodeForbidden;
     if (c.vision_max_cells) |vc| {
         if (vc < 16 or vc > 16384) return error.InvalidArgs;
     }
@@ -428,6 +431,7 @@ pub const ContinuousBatchEngine = struct {
 
         var b_ws = try batched_decode.BatchedDecodeWorkspace.initWithMaxBatch(device, mem_kind, &m, ec.max_active_seqs);
         b_ws.enable_graphs = ec.enable_graphs;
+        b_ws.enforce_zero_eager_decode = ec.enforce_zero_eager_decode;
         errdefer b_ws.deinit(device);
 
         return initRuntimeTail(
@@ -675,6 +679,7 @@ pub const ContinuousBatchEngine = struct {
 
         var b_ws = try batched_decode.BatchedDecodeWorkspace.initWithMaxBatch(device, mem_kind, &m, ec.max_active_seqs);
         b_ws.enable_graphs = ec.enable_graphs;
+        b_ws.enforce_zero_eager_decode = ec.enforce_zero_eager_decode;
         errdefer b_ws.deinit(device);
 
         return initRuntimeTail(
@@ -751,6 +756,7 @@ pub const ContinuousBatchEngine = struct {
 
         var b_ws0 = try batched_decode.BatchedDecodeWorkspace.initWithMaxBatch(device, mem_kind, &m0, ec.max_active_seqs);
         b_ws0.enable_graphs = ec.enable_graphs;
+        b_ws0.enforce_zero_eager_decode = ec.enforce_zero_eager_decode;
         errdefer b_ws0.deinit(device);
 
         var tp = TpRuntime{
@@ -803,6 +809,7 @@ pub const ContinuousBatchEngine = struct {
 
             tp.b_workspaces[r] = try batched_decode.BatchedDecodeWorkspace.initWithMaxBatch(device, mem_kind, &tp.models[r], ec.max_active_seqs);
             tp.b_workspaces[r].enable_graphs = ec.enable_graphs;
+            tp.b_workspaces[r].enforce_zero_eager_decode = ec.enforce_zero_eager_decode;
             bws_init = r + 1;
 
             tp.radices[r] = RadixMod.RadixTree.initWithLayers(allocator, &PagerMod.FULL_VISIT_INDICES);
@@ -892,17 +899,20 @@ pub const ContinuousBatchEngine = struct {
             kvo.deinit();
             self.kv_offload = null;
         }
-        self.waitPendingVision() catch {};
+        var vis_drained = if (self.waitPendingVision()) |_| true else |_| false;
         if (self.dm) |*d| d.deinit();
-        if (self.vis_pool_arena) |*va| {
-            va.deinit(self.device);
-            self.vis_pool_arena = null;
-        }
         if (self.vcn_pool) |*vp| {
+            if (self.q1) |q1| {
+                if (vp.waitPending(q1)) |_| {} else |_| vis_drained = false;
+            }
             vp.deinit(if (self.vcn_ctx) |*vc| vc else null, self.q1);
             self.vcn_pool = null;
         }
-        if (self.vm) |*v| v.deinit();
+        if (self.vis_pool_arena) |*va| {
+            if (vis_drained) va.deinit(self.device);
+            self.vis_pool_arena = null;
+        }
+        if (self.vm) |*v| v.deinitEx(vis_drained);
         if (self.vcn_ctx) |*vc| vc.deinit();
         if (self.q1_sig) |qs| self.device.freeSignal(0, qs);
         if (self.q1) |qh| self.device.destroyQueue(qh);
@@ -1812,11 +1822,19 @@ pub const ContinuousBatchEngine = struct {
         self.stopAllPersistentWorkers();
         try self.waitPendingVision();
         if (vk.rgb_to_cells != null and vk.nv12_to_cells != null) {
-            try vm.uploadPlanTables(&plan);
             var pool = &(self.vcn_pool orelse return error.Unsupported);
             const vctx_ptr: ?*vcn.VcnContext = if (self.vcn_ctx) |*vc| vc else null;
-            self.total_vcn_decodes += try pool.ingestImagesAsync(vctx_ptr, vm, q1, vk, all_imgs.items, grids);
-            try vm.encodeDeviceAsync(q1, vk, &plan, null);
+            if (all_imgs.items.len == 1 and all_imgs.items[0].jpeg_bytes != null and hw_vcn_ok) {
+                const job = try pool.base.submitJpeg(vctx_ptr, q1, 0, all_imgs.items[0].jpeg_bytes.?);
+                const frame = try pool.base.finishJpeg(vctx_ptr, job);
+                try vm.encodeNv12GraphAsync(q1, vk, frame, &plan, pool.base.slotDoneSignal(0));
+                pool.base.noteSlotGpuSubmitted(0);
+                self.total_vcn_decodes += 1;
+            } else {
+                try vm.uploadPlanTables(&plan);
+                self.total_vcn_decodes += try pool.ingestImagesAsync(vctx_ptr, vm, q1, vk, all_imgs.items, grids);
+                try vm.encodeDeviceAsync(q1, vk, &plan, null);
+            }
         } else {
             var prep = try mm.preprocessImages(self.allocator, all_imgs.items);
             defer prep.deinit();
@@ -2537,7 +2555,7 @@ pub const ContinuousBatchEngine = struct {
 
         // Ragged prefill + decode fusion when both active decode slots and a waiting prefill chunk coexist.
         const max_p = @min(self.p_ws.max_chunk -| n_dec, self.mixed_policy.prefillBudget(n_dec));
-        const can_ragged = (n_dec > 0) and (pref_si_opt != null) and
+        const can_ragged = !self.b_ws.enforce_zero_eager_decode and (n_dec > 0) and (pref_si_opt != null) and
             (max_p > 0) and (n_dec <= self.b_ws.max_batch) and
             (self.bk.sconv_res_f32 != null) and
             (self.p3_k.moe_weighted_sum_f32 != null) and
@@ -2667,7 +2685,7 @@ pub const ContinuousBatchEngine = struct {
             try self.syncAllPagerTables();
             var h = try self.gatherExecHandles(false);
 
-            var all_can_spec = self.enable_dspark and
+            var all_can_spec = self.enable_dspark and !self.b_ws.enforce_zero_eager_decode and
                 (n_dec <= 3) and (self.dm != null) and (self.dk != null) and
                 (self.p3_k.batch_copy_u32 != null);
             if (all_can_spec and n_dec == 1) {
@@ -2724,6 +2742,10 @@ pub const ContinuousBatchEngine = struct {
                     try self.runDsparkForSlot(&h, dec_slots[di], k_spec_cfg);
                 }
             } else if (self.tp != null and n_dec == 1 and self.enable_megakernel and (self.m.is_real_weights or !need_logits or self.slots[dec_slots[0]].sampling.temperature > 0.0)) {
+                if (self.b_ws.enforce_zero_eager_decode) {
+                    const mega_sink = aql_graph.GraphCaptureSink.forMegakernel(.strict_zero_eager);
+                    _ = try mega_sink.resolveServeDecodePath(0, 1);
+                }
                 const tp = &(self.tp.?);
                 const solo_si = dec_slots[0];
                 const solo_sl = &self.slots[solo_si];
@@ -2762,6 +2784,10 @@ pub const ContinuousBatchEngine = struct {
                     try self.recordCompletedRequest(solo_si, final_tok);
                 }
             } else if (self.tp == null and n_dec == 1 and self.enable_megakernel and (self.m.is_real_weights or !need_logits or self.slots[dec_slots[0]].sampling.temperature > 0.0)) {
+                if (self.b_ws.enforce_zero_eager_decode) {
+                    const mega_sink = aql_graph.GraphCaptureSink.forMegakernel(.strict_zero_eager);
+                    _ = try mega_sink.resolveServeDecodePath(0, 1);
+                }
                 const solo_si = dec_slots[0];
                 const solo_sl = &self.slots[solo_si];
                 try self.m.bindPersistentSeq(solo_si);
@@ -2795,82 +2821,97 @@ pub const ContinuousBatchEngine = struct {
             } else if (n_dec > 0) {
                 self.stopAllPersistentWorkers();
                 var samp_arr: [MAX_ACTIVE_SEQS_LIMIT]api.SamplingParams = undefined;
-                if (need_logits) {
-                    for (0..n_dec) |di| {
-                        samp_arr[di] = self.slots[dec_slots[di]].sampling;
-                    }
-                }
-                const l3_prefix: u32 = self.computeVerifiedSharedPrefix(dec_slots[0..n_dec], min_shared);
                 var dec_ts0: linux.timespec = undefined;
                 _ = linux.clock_gettime(.MONOTONIC, &dec_ts0);
-                if (self.tp) |*tp| {
-                    _ = self.hazards.recordWrite(self.b_ws.logits_s.va, @intCast(n_dec * @as(usize, self.m.vocab_local) * 4));
-                    try batched_decode.runBatchedDecodeStepTp(
-                        h.m_ptrs[0..h.w],
-                        h.b_ws_ptrs[0..h.w],
-                        h.queues[0..h.w],
-                        h.sigs[0..h.w],
-                        h.b_kernels[0..h.w],
-                        &tp.group,
-                        self.kv_mode,
-                        self.dense_mode,
-                        dec_tokens[0..n_dec],
-                        dec_pos[0..n_dec],
-                        dec_seq_ids[0..n_dec],
-                        l3_prefix,
-                        if (need_logits) samp_arr[0..n_dec] else null,
-                        dec_out[0..n_dec],
-                        null,
-                    );
-                    self.hazards.flushBarrier();
-                    try self.commitExecSignals(&h);
-                    for (0..n_dec) |di| {
-                        const si = dec_slots[di];
-                        if (self.slots[si].in_use) {
-                            self.slots[si].seq_pos += 1;
-                            self.slots[si].last_tok = dec_out[di];
-                            try self.recordCompletedRequest(si, dec_out[di]);
+                var dec_off: usize = 0;
+                while (dec_off < n_dec) {
+                    const chunk_n: usize = if (self.b_ws.enforce_zero_eager_decode)
+                        @min(@as(usize, 32), n_dec - dec_off)
+                    else
+                        (n_dec - dec_off);
+                    const chunk_slots = dec_slots[dec_off .. dec_off + chunk_n];
+                    const chunk_toks = dec_tokens[dec_off .. dec_off + chunk_n];
+                    const chunk_pos = dec_pos[dec_off .. dec_off + chunk_n];
+                    const chunk_seq_ids = dec_seq_ids[dec_off .. dec_off + chunk_n];
+                    const chunk_out = dec_out[dec_off .. dec_off + chunk_n];
+                    var chunk_need_logits = false;
+                    var chunk_min_shared: u32 = std.math.maxInt(u32);
+                    for (chunk_slots, 0..) |si, di| {
+                        const csl = &self.slots[si];
+                        samp_arr[di] = csl.sampling;
+                        if (csl.sampling.temperature > 0.0) chunk_need_logits = true;
+                        chunk_min_shared = @min(chunk_min_shared, @as(u32, @intCast(csl.shared_prefix_len)));
+                    }
+                    if (chunk_min_shared == std.math.maxInt(u32)) chunk_min_shared = 0;
+                    const l3_prefix: u32 = self.computeVerifiedSharedPrefix(chunk_slots, chunk_min_shared);
+                    if (self.tp) |*tp| {
+                        _ = self.hazards.recordWrite(self.b_ws.logits_s.va, @intCast(chunk_n * @as(usize, self.m.vocab_local) * 4));
+                        try batched_decode.runBatchedDecodeStepTp(
+                            h.m_ptrs[0..h.w],
+                            h.b_ws_ptrs[0..h.w],
+                            h.queues[0..h.w],
+                            h.sigs[0..h.w],
+                            h.b_kernels[0..h.w],
+                            &tp.group,
+                            self.kv_mode,
+                            self.dense_mode,
+                            chunk_toks,
+                            chunk_pos,
+                            chunk_seq_ids,
+                            l3_prefix,
+                            if (chunk_need_logits) samp_arr[0..chunk_n] else null,
+                            chunk_out,
+                            null,
+                        );
+                        self.hazards.flushBarrier();
+                        try self.commitExecSignals(&h);
+                        for (chunk_slots, 0..) |si, di| {
+                            if (self.slots[si].in_use) {
+                                self.slots[si].seq_pos += 1;
+                                self.slots[si].last_tok = chunk_out[di];
+                                try self.recordCompletedRequest(si, chunk_out[di]);
+                            }
+                        }
+                    } else {
+                        const use_gpu_sampling = chunk_need_logits and self.bk.sample_logits != null;
+                        const logits_need = chunk_n * @as(usize, self.m.vocab_size);
+                        if (chunk_need_logits and !use_gpu_sampling and self.dec_host_logits_f32.len < logits_need) {
+                            self.dec_host_logits_f32 = try self.allocator.realloc(self.dec_host_logits_f32, logits_need);
+                        }
+                        const logits_buf: ?[]f32 = if (chunk_need_logits and !use_gpu_sampling) self.dec_host_logits_f32[0..logits_need] else null;
+
+                        _ = self.hazards.recordWrite(self.b_ws.logits_s.va, @intCast(chunk_n * @as(usize, self.m.vocab_size) * 4));
+                        try batched_decode.runBatchedDecodeStepWithSampling(
+                            &self.m,
+                            &self.b_ws,
+                            self.q,
+                            &self.sig,
+                            self.bk,
+                            self.kv_mode,
+                            self.dense_mode,
+                            chunk_toks,
+                            chunk_pos,
+                            chunk_seq_ids,
+                            l3_prefix,
+                            if (use_gpu_sampling) samp_arr[0..chunk_n] else null,
+                            chunk_out,
+                            logits_buf,
+                        );
+                        self.hazards.flushBarrier();
+
+                        for (chunk_slots, 0..) |si, di| {
+                            const tok = if (logits_buf) |lb|
+                                self.sampleFromLogits(lb[di * @as(usize, self.m.vocab_size) ..][0..self.m.vocab_size], self.slots[si].sampling, false)
+                            else
+                                chunk_out[di];
+                            if (self.slots[si].in_use) {
+                                self.slots[si].seq_pos += 1;
+                                self.slots[si].last_tok = tok;
+                                try self.recordCompletedRequest(si, tok);
+                            }
                         }
                     }
-                } else {
-                    const use_gpu_sampling = need_logits and self.bk.sample_logits != null;
-                    const logits_need = n_dec * @as(usize, self.m.vocab_size);
-                    if (need_logits and !use_gpu_sampling and self.dec_host_logits_f32.len < logits_need) {
-                        self.dec_host_logits_f32 = try self.allocator.realloc(self.dec_host_logits_f32, logits_need);
-                    }
-                    const logits_buf: ?[]f32 = if (need_logits and !use_gpu_sampling) self.dec_host_logits_f32[0..logits_need] else null;
-
-                    _ = self.hazards.recordWrite(self.b_ws.logits_s.va, @intCast(n_dec * @as(usize, self.m.vocab_size) * 4));
-                    try batched_decode.runBatchedDecodeStepWithSampling(
-                        &self.m,
-                        &self.b_ws,
-                        self.q,
-                        &self.sig,
-                        self.bk,
-                        self.kv_mode,
-                        self.dense_mode,
-                        dec_tokens[0..n_dec],
-                        dec_pos[0..n_dec],
-                        dec_seq_ids[0..n_dec],
-                        l3_prefix,
-                        if (use_gpu_sampling) samp_arr[0..n_dec] else null,
-                        dec_out[0..n_dec],
-                        logits_buf,
-                    );
-                    self.hazards.flushBarrier();
-
-                    for (0..n_dec) |di| {
-                        const si = dec_slots[di];
-                        const tok = if (logits_buf) |lb|
-                            self.sampleFromLogits(lb[di * @as(usize, self.m.vocab_size) ..][0..self.m.vocab_size], self.slots[si].sampling, false)
-                        else
-                            dec_out[di];
-                        if (self.slots[si].in_use) {
-                            self.slots[si].seq_pos += 1;
-                            self.slots[si].last_tok = tok;
-                            try self.recordCompletedRequest(si, tok);
-                        }
-                    }
+                    dec_off += chunk_n;
                 }
                 var dec_ts1: linux.timespec = undefined;
                 _ = linux.clock_gettime(.MONOTONIC, &dec_ts1);

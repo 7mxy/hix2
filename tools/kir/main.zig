@@ -2,6 +2,7 @@
 //!   kir emit [--check] [--root <dir>] [--hip-dir <dir>] [--common-dir <dir>] [--quant-dir <dir>] [--zig-dir <dir>]
 //!   kir check-isa --hsaco <path> --kernel <name> --max-vgprs <n> [options]
 //!   kir verify-isa (--asm <path> | --hsaco <path>) [--kernel <name>] [--mcpu <arch>] [--check-p2p] [--json]
+//!   kir verify-graph [--root <dir>] [--json]
 //!   kir pareto [--arch <arch>] [--op dense_gemm|hi2_v5|hi2_v6|hi4] [--m <n>] [--n <n>] [--k <n>] [--num-cus <n>] [--top-k <n>] [--json]
 
 const std = @import("std");
@@ -9,6 +10,7 @@ pub const targets = @import("targets.zig");
 pub const planner = @import("planner.zig");
 pub const emit = @import("emit.zig");
 pub const verify_isa = @import("verify_isa.zig");
+pub const graph_contract = @import("graph_contract.zig");
 
 fn writeJsonStr(w: anytype, s: []const u8) !void {
     try w.writeByte('"');
@@ -36,10 +38,11 @@ fn printUsage(w: anytype) !void {
         \\Usage: kir <subcommand> [options]
         \\
         \\Subcommands:
-        \\  emit        Emit or --check generated KIR artifacts (arch specs, dense/quant wrapper .hip files)
-        \\  check-isa   Audit .hsaco ELF64 metadata, .kd VGPRs, occupancy cliffs, and required/forbidden ISA patterns
-        \\  verify-isa  Run Tier-1 static AMDGCN CFG / divergent barrier / LDS / P2P happens-before verifier
-        \\  pareto      Solve and rank Pareto-optimal dense_gemm or quant-family schedules for a target RDNA architecture
+        \\  emit          Emit or --check generated KIR artifacts (arch specs, dense/quant wrapper .hip files)
+        \\  check-isa     Audit .hsaco ELF64 metadata, .kd VGPRs, occupancy cliffs, and required/forbidden ISA patterns
+        \\  verify-isa    Run Tier-1 static AMDGCN CFG / divergent barrier / LDS / P2P happens-before verifier
+        \\  verify-graph  Verify structural zero-eager decode & VCN vision AQL graph contracts across HIX2-KIR and serve
+        \\  pareto        Solve and rank Pareto-optimal dense_gemm or quant-family schedules for a target RDNA architecture
         \\
     );
 }
@@ -600,6 +603,66 @@ fn cmdPareto(
     return 0;
 }
 
+fn cmdVerifyGraph(
+    allocator: std.mem.Allocator,
+    io: std.Io,
+    it: *std.process.Args.Iterator,
+    out: anytype,
+    err_w: anytype,
+) !u8 {
+    var root: []const u8 = ".";
+    var json_mode = false;
+    while (it.next()) |arg| {
+        if (std.mem.eql(u8, arg, "--root")) {
+            root = try nextArgVal(it, arg, err_w);
+        } else if (std.mem.eql(u8, arg, "--json")) {
+            json_mode = true;
+        } else if (std.mem.eql(u8, arg, "--help") or std.mem.eql(u8, arg, "-h")) {
+            try out.writeAll("Usage: kir verify-graph [--root <dir>] [--json]\n");
+            return 0;
+        } else {
+            try err_w.print("Unknown verify-graph flag: {s}\n", .{arg});
+            return 2;
+        }
+    }
+
+    var report = try graph_contract.verifyRepo(allocator, io, root);
+    defer report.deinit(allocator);
+
+    if (json_mode) {
+        try out.print("{{\"passed\":{s},\"checks\":[", .{if (report.passed) "true" else "false"});
+        for (report.checks, 0..) |c, idx| {
+            if (idx > 0) try out.writeByte(',');
+            try out.writeAll("{\"name\":");
+            try writeJsonStr(out, c.name);
+            try out.writeAll(",\"path\":");
+            try writeJsonStr(out, c.path);
+            try out.print(",\"passed\":{s},\"detail\":", .{if (c.passed) "true" else "false"});
+            try writeJsonStr(out, c.detail);
+            try out.writeByte('}');
+        }
+        try out.writeAll("]}\n");
+    } else {
+        for (report.checks) |c| {
+            if (!c.passed) {
+                try err_w.print("[FAIL] {s} ({s}): {s}\n", .{ c.name, c.path, c.detail });
+            }
+        }
+        try out.print("kir verify-graph: {d}/{d} checks passed ({s})\n", .{
+            blk: {
+                var n_ok: usize = 0;
+                for (report.checks) |c| {
+                    if (c.passed) n_ok += 1;
+                }
+                break :blk n_ok;
+            },
+            report.checks.len,
+            if (report.passed) "PASS" else "FAIL",
+        });
+    }
+    return if (report.passed) 0 else 1;
+}
+
 pub fn main(init: std.process.Init) !u8 {
     const allocator = init.gpa;
     const io = init.io;
@@ -631,6 +694,8 @@ pub fn main(init: std.process.Init) !u8 {
         return cmdCheckIsa(allocator, io, &arg_it, out, err_w);
     } else if (std.mem.eql(u8, sub, "verify-isa")) {
         return cmdVerifyIsa(allocator, io, &arg_it, out, err_w);
+    } else if (std.mem.eql(u8, sub, "verify-graph")) {
+        return cmdVerifyGraph(allocator, io, &arg_it, out, err_w);
     } else if (std.mem.eql(u8, sub, "pareto")) {
         return cmdPareto(allocator, &arg_it, out, err_w);
     } else {
@@ -652,6 +717,10 @@ test "all 8 canonical RDNA targets and vgprFileSpec aliases" {
         try std.testing.expectEqual(@as(u32, 32), t.lds_banks);
         try std.testing.expectEqual(@as(u32, 65536), t.lds_per_cu_bytes);
         try std.testing.expect(t.has_dot2_f16 and t.has_dot4_i8);
+        try std.testing.expect(t.vcn.has_hw_jpeg);
+        try std.testing.expectEqual(@as(u32, 256), t.vcn.y_pitch_align_bytes);
+        try std.testing.expectEqual(@as(u32, 16), t.vcn.height_align_px);
+        try std.testing.expectEqual(@as(u32, 16384), t.vcn.max_surface_dim);
     }
     try std.testing.expectEqual(targets.ArchId.gfx1030, targets.parseArchName("gfx1032:xnack-").?);
     try std.testing.expectEqual(targets.ArchId.gfx1101, targets.parseArchName("gfx1102").?);
@@ -1077,4 +1146,8 @@ test "Tier-1 AMDGCN CFG verifier: double-buffered GEMM, divergent EXEC barrier, 
     try std.testing.expect(r_obj.passed);
     try std.testing.expectEqual(@as(usize, 1), r_obj.kernels[0].stats.ds_writes);
     try std.testing.expectEqual(@as(usize, 1), r_obj.kernels[0].stats.ds_reads);
+}
+
+test {
+    _ = graph_contract;
 }

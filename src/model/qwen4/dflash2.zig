@@ -2,6 +2,7 @@ const std = @import("std");
 const abi = @import("abi");
 const util = @import("util");
 const hal = @import("../../hal/hal.zig");
+const aql_graph = @import("../../hal/aql_graph.zig");
 const arena_mod = @import("../../mem/arena.zig");
 const KvPagerMod = @import("../../mem/kv_pager.zig");
 const RadixMod = @import("../../mem/radix_tree.zig");
@@ -734,6 +735,9 @@ pub const DFlash2Runtime = struct {
         return (@as(usize, pos_start) + chunk_len) > win_start;
     }
 
+    /// Populates context KV cache for verified/prefilled suffix tokens (prefill/post-verify
+    /// KV maintenance runs outside the strict decode/draft AQL graph contract, analogous
+    /// to KV pager table sync and prefill chunk ingestion).
     pub fn precomputeContextKv(
         self: *DFlash2Runtime,
         engine: anytype,
@@ -868,6 +872,11 @@ pub const DFlash2Runtime = struct {
         const w: usize = @intCast(engine.tp_world);
         const ds = &self.slots[sl_idx];
         const use_graph = engine.cfg.enable_graphs and (w == 1 or engine.tp_group != null);
+        const sink_mode: aql_graph.GraphCaptureMode = if (engine.cfg.enforce_zero_eager_decode)
+            .strict_zero_eager
+        else
+            .allow_eager_fallback;
+        var graph_sink = try aql_graph.GraphCaptureSink.init(sink_mode, use_graph);
         var capturing_graph = false;
         var capturing_peer_graphs: [abi.HIX2_TP_MAX_WORLD - 1]bool = @splat(false);
         var replayed_graph = false;
@@ -891,6 +900,12 @@ pub const DFlash2Runtime = struct {
                         .pos_per_seq = &.{pos_start},
                         .tok_per_seq = &.{anchor_tok},
                     });
+                    try graph_sink.validateBeforeReplay(g);
+                    if (w > 1) {
+                        for (1..w) |r| {
+                            try graph_sink.validateBeforeReplay(&(ds.peer_draft_graphs[r - 1].?));
+                        }
+                    }
                     try engine.device.replayGraph(rk0.q, g, rk0.sig);
                     if (w > 1) {
                         for (1..w) |r| {
@@ -906,6 +921,7 @@ pub const DFlash2Runtime = struct {
                         if (engine.tp_group) |*tg| try tg.checkAbort();
                     }
                     replayed_graph = true;
+                    _ = try graph_sink.markReplayed(g, false);
                 } else {
                     ds.deinitGraph();
                 }
@@ -916,6 +932,7 @@ pub const DFlash2Runtime = struct {
                 ds.draft_graph_m = M;
                 ds.draft_graph_is_stoch = is_stoch;
                 try engine.device.beginGraphCapture(rk0.q, &(ds.draft_graph.?));
+                graph_sink.markCaptureStart(&(ds.draft_graph.?));
                 capturing_graph = true;
             }
         }
@@ -1302,7 +1319,14 @@ pub const DFlash2Runtime = struct {
         if (capturing_graph) {
             try engine.device.endGraphCapture(rk0.q);
             capturing_graph = false;
+            try graph_sink.validateBeforeReplay(&(ds.draft_graph.?));
+            if (w > 1) {
+                for (1..w) |r| {
+                    try graph_sink.validateBeforeReplay(&(ds.peer_draft_graphs[r - 1].?));
+                }
+            }
             try engine.device.replayGraph(rk0.q, &(ds.draft_graph.?), rk0.sig);
+            _ = try graph_sink.markReplayed(&(ds.draft_graph.?), true);
             if (w > 1) {
                 for (1..w) |r| {
                     const rk = engine.rankAt(r);

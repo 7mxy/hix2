@@ -11,6 +11,7 @@ const std = @import("std");
 const abi = @import("abi");
 const util = @import("util");
 const hal = @import("../../hal/hal.zig");
+const aql_graph = @import("../../hal/aql_graph.zig");
 const arena_mod = @import("../../mem/arena.zig");
 const model_config = @import("../../loader/model_config.zig");
 const hix2pack = @import("../../loader/hix2pack.zig");
@@ -135,6 +136,20 @@ pub const Source = union(enum) {
     nv12_va: struct { y: u64, uv: u64, y_pitch: u32, uv_pitch: u32, is_gray: bool = false },
 };
 
+pub const Qwen4VitGraphKey = struct {
+    width: u32,
+    height: u32,
+    y_pitch: u32,
+    uv_pitch: u32,
+    is_gray: u8,
+    grid_h: u32,
+    grid_w: u32,
+    raw_va: u64,
+    mid_va: u64,
+};
+
+const Qwen4VitGraphCache = aql_graph.AqlGraphCache(Qwen4VitGraphKey, 16, 128 * 1024);
+
 pub const Qwen4Vision = struct {
     allocator: std.mem.Allocator,
     device: hal.DeviceHAL,
@@ -172,6 +187,8 @@ pub const Qwen4Vision = struct {
     // Lazy growable staging buffers for raw RGB & intermediate resized RGB
     raw_buf: ?hal.GpuBuf = null,
     mid_buf: ?hal.GpuBuf = null,
+    vit_graph_cache: Qwen4VitGraphCache = .{},
+    active_capture: ?*aql_graph.AqlGraph = null,
 
     pub fn weightBytes(cfg: Qwen4VisionConfig) usize {
         const d: usize = cfg.hidden_size;
@@ -545,10 +562,14 @@ pub const Qwen4Vision = struct {
     }
 
     pub fn deinit(self: *Qwen4Vision) void {
-        if (self.raw_buf) |b| self.device.freeMem(b);
-        if (self.mid_buf) |b| self.device.freeMem(b);
+        const drained = if (self.sync()) |_| true else |_| false;
+        if (drained) {
+            self.vit_graph_cache.deinit();
+            if (self.raw_buf) |b| self.device.freeMem(b);
+            if (self.mid_buf) |b| self.device.freeMem(b);
+        }
         self.allocator.free(self.blocks);
-        self.arena.deinit(self.device);
+        if (drained) self.arena.deinit(self.device);
     }
 
     fn ensureBuf(self: *Qwen4Vision, buf_opt: *?hal.GpuBuf, need_bytes: usize) !u64 {
@@ -640,6 +661,10 @@ pub const Qwen4Vision = struct {
                     .pad = 0,
                 };
                 try self.device.submitKernelEx(self.q, self.k.nv12, .{ (width * height + 255) / 256, 1, 1 }, .{ 256, 1, 1 }, 0, std.mem.asBytes(&args), null, pipe);
+                if (self.active_capture) |g| {
+                    try g.recordPatch(0, @offsetOf(abi.Hix2Lfm3Nv12ToRgbArgs, "y_va"), .y_va_u64);
+                    try g.recordPatch(0, @offsetOf(abi.Hix2Lfm3Nv12ToRgbArgs, "uv_va"), .uv_va_u64);
+                }
             },
         }
 
@@ -765,8 +790,64 @@ pub const Qwen4Vision = struct {
     }
 
     pub fn encodeImageAsync(self: *Qwen4Vision, src: Source, width: u32, height: u32, grid: image_prep.Size) !u64 {
-        try self.stageImage(src, width, height, grid);
-        return self.encodePatchesAsync(null, grid.h / self.cfg.patch_size, grid.w / self.cfg.patch_size, .{});
+        switch (src) {
+            .nv12_va => |nv| {
+                const grid_h = grid.h / self.cfg.patch_size;
+                const grid_w = grid.w / self.cfg.patch_size;
+                const n_patches = grid_h * grid_w;
+                if (n_patches == 0 or n_patches > self.max_patches) return error.TooManyVisionPatches;
+                const merge = self.cfg.spatial_merge_size;
+                const unit = merge * merge;
+                if ((grid_h % merge) != 0 or (grid_w % merge) != 0 or (n_patches % unit) != 0) {
+                    return error.InvalidVisionGrid;
+                }
+                const raw_bytes = @as(usize, width) * height * 3;
+                const mid_bytes = @as(usize, grid.w) * height * 3;
+                const raw_va = try self.ensureBuf(&self.raw_buf, raw_bytes);
+                const mid_va = try self.ensureBuf(&self.mid_buf, mid_bytes);
+                const key = Qwen4VitGraphKey{
+                    .width = width,
+                    .height = height,
+                    .y_pitch = nv.y_pitch,
+                    .uv_pitch = nv.uv_pitch,
+                    .is_gray = @intFromBool(nv.is_gray),
+                    .grid_h = grid_h,
+                    .grid_w = grid_w,
+                    .raw_va = raw_va,
+                    .mid_va = mid_va,
+                };
+                var hit = false;
+                const ent = try self.vit_graph_cache.acquire(self.allocator, self.device, self.dev_idx, key, &hit);
+                if (hit) {
+                    ent.graph.applyVisionPatches(&.{.{ .y_va = nv.y, .uv_va = nv.uv }});
+                    try self.device.replayGraph(self.q, &ent.graph, null);
+                    return self.out_emb;
+                }
+                var capture_started = false;
+                var capture_finished = false;
+                errdefer {
+                    self.active_capture = null;
+                    if (capture_started) self.device.endGraphCapture(self.q) catch {};
+                    if (!capture_finished) self.vit_graph_cache.invalidate(ent);
+                }
+                try self.device.beginGraphCapture(self.q, &ent.graph);
+                capture_started = true;
+                self.active_capture = &ent.graph;
+                try self.stageImage(src, width, height, grid);
+                _ = try self.encodePatchesAsync(null, grid_h, grid_w, .{});
+                self.active_capture = null;
+                try self.device.endGraphCapture(self.q);
+                capture_started = false;
+                capture_finished = true;
+                ent.graph.applyVisionPatches(&.{.{ .y_va = nv.y, .uv_va = nv.uv }});
+                try self.device.replayGraph(self.q, &ent.graph, null);
+                return self.out_emb;
+            },
+            .rgb_u8 => {
+                try self.stageImage(src, width, height, grid);
+                return self.encodePatchesAsync(null, grid.h / self.cfg.patch_size, grid.w / self.cfg.patch_size, .{});
+            },
+        }
     }
 
     pub fn encodeImage(self: *Qwen4Vision, src: Source, width: u32, height: u32, grid: image_prep.Size) !u64 {

@@ -49,6 +49,7 @@ pub const EngineConfig = struct {
     audio: bool = true,
     /// Load the speech decoder (depthformer + LiquidCodec) when the pack has one.
     speech: bool = true,
+    enforce_zero_eager_decode: bool = false,
 };
 
 pub const image_token_id: u32 = 125030;
@@ -210,6 +211,7 @@ pub const Lfm3Engine = struct {
             defer pack.deinit();
             const w = try runner.loadWeights(allocator, device, &eng.arena, &pack);
             eng.rn = try runner.Runner.init(allocator, device, q, sig, k, w, &eng.arena, cfg.max_chunk, @intCast(cfg.max_active_seqs));
+            eng.rn.enforce_zero_eager_decode = cfg.enforce_zero_eager_decode;
         }
         eng.vision = null;
         eng.audio = null;
@@ -263,6 +265,7 @@ pub const Lfm3Engine = struct {
             self.prof = null;
         }
         self.rn.deinit();
+        if (self.vision) |*v| v.deinit();
         if (self.audio) |*a| a.deinit();
         for (self.waiting.items) |wr| {
             self.allocator.free(wr.prompt_tokens);
@@ -363,8 +366,9 @@ pub const Lfm3Engine = struct {
         } else if (img.jpeg_bytes) |jb| blk: {
             const j = try self.submitVcn(0, jb);
             const fa = try self.finishVcn(j);
-            const va = try vis.encodeImageAsync(fa.src, fa.width, fa.height, grid);
-            try self.markVcnSlotGpuBusy(0);
+            const slot_sig = self.vcn_pool.?.slotDoneSignal(0);
+            const va = try vis.encodeImageAsyncWithSig(fa.src, fa.width, fa.height, grid, slot_sig);
+            self.vcn_pool.?.noteSlotGpuSubmitted(0);
             break :blk va;
         } else try vis.encodeImageAsync(.{ .rgb = img.rgb }, img.width, img.height, grid);
         try self.copyBytes(sl.img_emb.va + @as(u64, run.emb_off) * vision_mod.out_dim * 2, out_va, @as(usize, run.len) * vision_mod.out_dim * 2);
@@ -648,7 +652,7 @@ pub const Lfm3Engine = struct {
         const m: u32 = @intCast(toks.len);
         try self.rn.embed(&self.arena, toks, self.h.va);
         if (sl.runs.len > 0) try self.spliceImages(sl, start_pos, m, self.h.va);
-        const ref = [_]runner.SeqRef{.{ .st = &sl.state, .start_pos = start_pos, .rows = m }};
+        const ref = [_]runner.SeqRef{.{ .st = &sl.state, .start_pos = start_pos, .rows = m, .is_decode = false }};
         if (!want_tok) {
             try self.rn.forwardBatch(&ref, self.h.va, null);
             return 0;
@@ -733,6 +737,69 @@ pub const Lfm3Engine = struct {
                 }
             }
             try self.rn.decodeMegaStep(refs[0..n], self.h.va, self.ids_scratch[0..n], embed_mask, sps[0..n], us[0..n], out[0..n]);
+        } else if (self.rn.enforce_zero_eager_decode and pf_opt != null and n > 0) {
+            const pf = pf_opt.?;
+            const avail: usize = self.mixed_policy.prefillBudget(n);
+            pf_chunk = computePrefillChunkLen(pf, avail);
+            pf_is_last = pf.processed_pos + pf_chunk == pf.prompt_len;
+            pf_want_tok = pf_is_last and pf.sampling.max_tokens > 0;
+            const pf_toks = pf.history.items[pf.processed_pos..][0..pf_chunk];
+            refs[n] = .{ .st = &pf.state, .start_pos = @intCast(pf.processed_pos), .rows = @intCast(pf_chunk), .is_decode = false };
+            const pf_h_va = self.h.va + @as(u64, n) * C.hidden * 2;
+            const pf_sample_cpu = pf_want_tok and !slotIsSpeaking(pf);
+
+            if (!all_speaking and self.rn.mega_enabled and n <= 16) {
+                var embed_mask: u32 = 0;
+                for (batch, 0..) |sl, i| {
+                    if (sl.fb_pending) {
+                        try self.copyBytes(self.h.va + @as(u64, i) * C.hidden * 2, sl.fb.va, C.hidden * 2);
+                        sl.fb_pending = false;
+                    } else {
+                        embed_mask |= (@as(u32, 1) << @intCast(i));
+                    }
+                }
+                try self.rn.decodeMegaStep(refs[0..n], self.h.va, self.ids_scratch[0..n], embed_mask, sps[0..n], us[0..n], out[0..n]);
+                try self.rn.embed(&self.arena, pf_toks, pf_h_va);
+                if (pf.runs.len > 0) {
+                    try self.spliceImages(pf, @intCast(pf.processed_pos), @intCast(pf_chunk), pf_h_va);
+                }
+                try self.rn.forwardBatchAsync(refs[n .. n + 1], pf_h_va, null);
+                if (pf_sample_cpu) {
+                    var pf_out: [1]u32 = undefined;
+                    const pf_last_va = pf_h_va + @as(u64, pf_chunk - 1) * C.hidden * 2;
+                    try self.rn.sampleRows(pf_last_va, &.{pf.sampling}, &.{uniform(pf)}, &pf_out);
+                    pf_tok = pf_out[0];
+                } else if (need_sync_after) {
+                    try self.rn.sync();
+                }
+            } else {
+                @memcpy(self.ids_scratch[n .. n + pf_chunk], pf_toks);
+                total_rows += pf_chunk;
+                try self.rn.embed(&self.arena, self.ids_scratch[0..total_rows], self.h.va);
+                for (batch, 0..) |sl, i| {
+                    if (!sl.fb_pending) continue;
+                    try self.copyBytes(self.h.va + @as(u64, i) * C.hidden * 2, sl.fb.va, C.hidden * 2);
+                    sl.fb_pending = false;
+                }
+                if (pf.runs.len > 0) {
+                    try self.spliceImages(pf, @intCast(pf.processed_pos), @intCast(pf_chunk), pf_h_va);
+                }
+                try self.rn.forwardBatchAsync(refs[0..n], self.h.va, null);
+                if (!all_speaking) {
+                    try self.rn.sampleDecodeRows(self.h.va, sps[0..n], us[0..n], out[0..n]);
+                } else {
+                    try self.rn.sync();
+                }
+                try self.rn.forwardBatchAsync(refs[n .. n + 1], pf_h_va, null);
+                if (pf_sample_cpu) {
+                    var pf_out: [1]u32 = undefined;
+                    const pf_last_va = pf_h_va + @as(u64, pf_chunk - 1) * C.hidden * 2;
+                    try self.rn.sampleRows(pf_last_va, &.{pf.sampling}, &.{uniform(pf)}, &pf_out);
+                    pf_tok = pf_out[0];
+                } else if (need_sync_after) {
+                    try self.rn.sync();
+                }
+            }
         } else {
             if (pf_opt) |pf| {
                 const avail: usize = self.mixed_policy.prefillBudget(n);
@@ -741,7 +808,7 @@ pub const Lfm3Engine = struct {
                 pf_want_tok = pf_is_last and pf.sampling.max_tokens > 0;
                 const pf_toks = pf.history.items[pf.processed_pos..][0..pf_chunk];
                 @memcpy(self.ids_scratch[n .. n + pf_chunk], pf_toks);
-                refs[n] = .{ .st = &pf.state, .start_pos = @intCast(pf.processed_pos), .rows = @intCast(pf_chunk) };
+                refs[n] = .{ .st = &pf.state, .start_pos = @intCast(pf.processed_pos), .rows = @intCast(pf_chunk), .is_decode = false };
                 sps[n] = pf.sampling;
                 us[n] = uniform(pf);
                 total_rows += pf_chunk;
@@ -769,6 +836,9 @@ pub const Lfm3Engine = struct {
                 if (fuse_pf_sample) {
                     try self.rn.sampleRows(self.h.va, sps[0 .. n + 1], us[0 .. n + 1], out[0 .. n + 1]);
                     pf_tok = out[n];
+                    synced = true;
+                } else if (pf_opt == null) {
+                    try self.rn.sampleDecodeRows(self.h.va, sps[0..n], us[0..n], out[0..n]);
                     synced = true;
                 } else {
                     try self.rn.sampleRows(self.h.va, sps[0..n], us[0..n], out[0..n]);

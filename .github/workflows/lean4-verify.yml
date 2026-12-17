@@ -10,6 +10,8 @@ on:
       - 'kernels/hip/common/hix2_mega_sync.h'
       - 'kernels/hip/common/hix2_kir_*.h'
       - 'kernels/hip/common/p2p_allreduce.hip'
+      - 'src/hal/aql_graph.zig'
+      - 'src/hal/vcn.zig'
       - '.github/workflows/lean4-verify.yml'
   push:
     branches:
@@ -20,6 +22,8 @@ on:
       - 'kernels/hip/common/hix2_mega_sync.h'
       - 'kernels/hip/common/hix2_kir_*.h'
       - 'kernels/hip/common/p2p_allreduce.hip'
+      - 'src/hal/aql_graph.zig'
+      - 'src/hal/vcn.zig'
       - '.github/workflows/lean4-verify.yml'
   workflow_dispatch:
 
@@ -140,6 +144,23 @@ jobs:
           #print axioms Hix2Formal.KirGgml.sk4_partition_disjoint
           #print axioms Hix2Formal.KirGgml.ggmlTpKShard_aligned_all_kinds
           #print axioms Hix2Formal.KirGgml.ggmlStoreGuard_disjoint
+          #print axioms Hix2Formal.GraphExec.serve_decode_never_eager
+          #print axioms Hix2Formal.GraphExec.strict_sink_rejects_ungoverned_eager
+          #print axioms Hix2Formal.GraphExec.strict_sink_rejects_empty_capture
+          #print axioms Hix2Formal.GraphExec.strict_resolve_requires_megakernel_or_replay
+          #print axioms Hix2Formal.GraphExec.kernarg_alloc_aligned_and_in_bounds
+          #print axioms Hix2Formal.GraphExec.patch_slot_in_bounds
+          #print axioms Hix2Formal.GraphExec.replay_system_acquire_when_patched
+          #print axioms Hix2Formal.GraphExec.ring_wrap_write_no_overwrite
+          #print axioms Hix2Formal.VcnVision.vcn_surface_y_pitch_aligned_and_covers
+          #print axioms Hix2Formal.VcnVision.vcn_surface_planes_disjoint_and_in_bounds
+          #print axioms Hix2Formal.VcnVision.vcn_nv12_pixel_addr_in_bounds
+          #print axioms Hix2Formal.VcnVision.mergeBlock_roundtrip_yx
+          #print axioms Hix2Formal.VcnVision.mergeBlock_roundtrip_tok
+          #print axioms Hix2Formal.VcnVision.mergeBlock_bijective
+          #print axioms Hix2Formal.VcnVision.cellWordOff_injective
+          #print axioms Hix2Formal.VcnVision.cellWordOff_in_bounds
+          #print axioms Hix2Formal.VcnVision.vcn_pingpong_slot_disjoint
           EOF
           python3 - <<'PY'
           import re, sys

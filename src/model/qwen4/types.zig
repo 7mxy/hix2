@@ -149,6 +149,7 @@ pub const Qwen4EngineConfig = struct {
     qsa_ws_indexer_budget_override: u32 = 0,
     decode_snapshot_interval: usize = 512,
     enable_graphs: bool = true,
+    enforce_zero_eager_decode: bool = false,
     mixed_prefill_chunk: u32 = 0, // 0=auto (64 on simd>=160, else 32)
     speculator_mode: spec.SpeculatorMode = .auto,
     mtp_model_path: ?[]const u8 = null,
@@ -2113,6 +2114,7 @@ pub const BatchSeqItem = struct {
     tokens: []const u32,
     pos_start: u32,
     do_sample: bool,
+    is_decode: bool = false,
     sampling: api.SamplingParams = .{},
 };
 

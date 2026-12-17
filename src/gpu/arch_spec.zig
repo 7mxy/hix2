@@ -8,6 +8,19 @@ pub const ArchFamily = enum { rdna2, rdna3, rdna4 };
 
 pub const WmmaMnk = struct { m: u16, n: u16, k: u16 };
 
+pub const VcnSpec = struct {
+    vcn_major: u8,
+    vcn_minor: u8,
+    vcn_instances: u8,
+    jpeg_rings: u8,
+    unified_queue: bool,
+    has_hw_jpeg: bool,
+    direct_packetj_0x4000: bool,
+    y_pitch_align_bytes: u32,
+    height_align_px: u32,
+    max_surface_dim: u32,
+};
+
 pub const ArchSpec = struct {
     id: ArchId,
     family: ArchFamily,
@@ -32,6 +45,7 @@ pub const ArchSpec = struct {
     has_wmma_i8: bool,
     has_wmma_i4: bool,
     wmma_mnk: WmmaMnk,
+    vcn: VcnSpec,
 
     pub fn l1Bytes(self: ArchSpec) u64 { return @as(u64, self.l1_kb) * 1024; }
     pub fn l2Bytes(self: ArchSpec) u64 { return @as(u64, self.l2_mb) * 1024 * 1024; }
@@ -40,14 +54,14 @@ pub const ArchSpec = struct {
 
 pub fn specFor(id: ArchId) ArchSpec {
     return switch (id) {
-        .gfx1030 => .{ .id = .gfx1030, .family = .rdna2, .default_cus = 72, .wave_size = 32, .simds_per_cu = 2, .vgprs_per_simd = 1024, .vgpr_granule = 16, .max_waves_per_simd = 16, .lds_per_cu_bytes = 65536, .lds_banks = 32, .l0_kb = 16, .l1_kb = 128, .l2_mb = 4, .l3_infinity_cache_mb = 128, .cache_line_bytes = 128, .has_dot4_i8 = true, .has_dot8_i4 = true, .has_dot2_f16 = true, .has_wmma_f16 = false, .has_wmma_bf16 = false, .has_wmma_i8 = false, .has_wmma_i4 = false, .wmma_mnk = .{ .m = 0, .n = 0, .k = 0 } },
-        .gfx1031 => .{ .id = .gfx1031, .family = .rdna2, .default_cus = 40, .wave_size = 32, .simds_per_cu = 2, .vgprs_per_simd = 1024, .vgpr_granule = 16, .max_waves_per_simd = 16, .lds_per_cu_bytes = 65536, .lds_banks = 32, .l0_kb = 16, .l1_kb = 128, .l2_mb = 3, .l3_infinity_cache_mb = 96, .cache_line_bytes = 128, .has_dot4_i8 = true, .has_dot8_i4 = true, .has_dot2_f16 = true, .has_wmma_f16 = false, .has_wmma_bf16 = false, .has_wmma_i8 = false, .has_wmma_i4 = false, .wmma_mnk = .{ .m = 0, .n = 0, .k = 0 } },
-        .gfx1100 => .{ .id = .gfx1100, .family = .rdna3, .default_cus = 96, .wave_size = 32, .simds_per_cu = 2, .vgprs_per_simd = 1536, .vgpr_granule = 24, .max_waves_per_simd = 16, .lds_per_cu_bytes = 65536, .lds_banks = 32, .l0_kb = 32, .l1_kb = 256, .l2_mb = 6, .l3_infinity_cache_mb = 96, .cache_line_bytes = 128, .has_dot4_i8 = true, .has_dot8_i4 = false, .has_dot2_f16 = true, .has_wmma_f16 = true, .has_wmma_bf16 = true, .has_wmma_i8 = true, .has_wmma_i4 = true, .wmma_mnk = .{ .m = 16, .n = 16, .k = 16 } },
-        .gfx1101 => .{ .id = .gfx1101, .family = .rdna3, .default_cus = 60, .wave_size = 32, .simds_per_cu = 2, .vgprs_per_simd = 1536, .vgpr_granule = 24, .max_waves_per_simd = 16, .lds_per_cu_bytes = 65536, .lds_banks = 32, .l0_kb = 32, .l1_kb = 256, .l2_mb = 4, .l3_infinity_cache_mb = 64, .cache_line_bytes = 128, .has_dot4_i8 = true, .has_dot8_i4 = false, .has_dot2_f16 = true, .has_wmma_f16 = true, .has_wmma_bf16 = true, .has_wmma_i8 = true, .has_wmma_i4 = true, .wmma_mnk = .{ .m = 16, .n = 16, .k = 16 } },
-        .gfx1150 => .{ .id = .gfx1150, .family = .rdna3, .default_cus = 16, .wave_size = 32, .simds_per_cu = 2, .vgprs_per_simd = 1024, .vgpr_granule = 16, .max_waves_per_simd = 16, .lds_per_cu_bytes = 65536, .lds_banks = 32, .l0_kb = 32, .l1_kb = 256, .l2_mb = 2, .l3_infinity_cache_mb = 0, .cache_line_bytes = 128, .has_dot4_i8 = true, .has_dot8_i4 = false, .has_dot2_f16 = true, .has_wmma_f16 = true, .has_wmma_bf16 = true, .has_wmma_i8 = true, .has_wmma_i4 = true, .wmma_mnk = .{ .m = 16, .n = 16, .k = 16 } },
-        .gfx1151 => .{ .id = .gfx1151, .family = .rdna3, .default_cus = 40, .wave_size = 32, .simds_per_cu = 2, .vgprs_per_simd = 1536, .vgpr_granule = 24, .max_waves_per_simd = 16, .lds_per_cu_bytes = 65536, .lds_banks = 32, .l0_kb = 32, .l1_kb = 256, .l2_mb = 4, .l3_infinity_cache_mb = 32, .cache_line_bytes = 128, .has_dot4_i8 = true, .has_dot8_i4 = false, .has_dot2_f16 = true, .has_wmma_f16 = true, .has_wmma_bf16 = true, .has_wmma_i8 = true, .has_wmma_i4 = true, .wmma_mnk = .{ .m = 16, .n = 16, .k = 16 } },
-        .gfx1200 => .{ .id = .gfx1200, .family = .rdna4, .default_cus = 32, .wave_size = 32, .simds_per_cu = 2, .vgprs_per_simd = 1536, .vgpr_granule = 24, .max_waves_per_simd = 16, .lds_per_cu_bytes = 65536, .lds_banks = 32, .l0_kb = 32, .l1_kb = 256, .l2_mb = 4, .l3_infinity_cache_mb = 32, .cache_line_bytes = 128, .has_dot4_i8 = true, .has_dot8_i4 = false, .has_dot2_f16 = true, .has_wmma_f16 = true, .has_wmma_bf16 = true, .has_wmma_i8 = true, .has_wmma_i4 = true, .wmma_mnk = .{ .m = 16, .n = 16, .k = 16 } },
-        .gfx1201 => .{ .id = .gfx1201, .family = .rdna4, .default_cus = 64, .wave_size = 32, .simds_per_cu = 2, .vgprs_per_simd = 1536, .vgpr_granule = 24, .max_waves_per_simd = 16, .lds_per_cu_bytes = 65536, .lds_banks = 32, .l0_kb = 32, .l1_kb = 256, .l2_mb = 8, .l3_infinity_cache_mb = 64, .cache_line_bytes = 128, .has_dot4_i8 = true, .has_dot8_i4 = false, .has_dot2_f16 = true, .has_wmma_f16 = true, .has_wmma_bf16 = true, .has_wmma_i8 = true, .has_wmma_i4 = true, .wmma_mnk = .{ .m = 16, .n = 16, .k = 16 } },
+        .gfx1030 => .{ .id = .gfx1030, .family = .rdna2, .default_cus = 72, .wave_size = 32, .simds_per_cu = 2, .vgprs_per_simd = 1024, .vgpr_granule = 16, .max_waves_per_simd = 16, .lds_per_cu_bytes = 65536, .lds_banks = 32, .l0_kb = 16, .l1_kb = 128, .l2_mb = 4, .l3_infinity_cache_mb = 128, .cache_line_bytes = 128, .has_dot4_i8 = true, .has_dot8_i4 = true, .has_dot2_f16 = true, .has_wmma_f16 = false, .has_wmma_bf16 = false, .has_wmma_i8 = false, .has_wmma_i4 = false, .wmma_mnk = .{ .m = 0, .n = 0, .k = 0 }, .vcn = .{ .vcn_major = 3, .vcn_minor = 0, .vcn_instances = 2, .jpeg_rings = 2, .unified_queue = false, .has_hw_jpeg = true, .direct_packetj_0x4000 = true, .y_pitch_align_bytes = 256, .height_align_px = 16, .max_surface_dim = 16384 } },
+        .gfx1031 => .{ .id = .gfx1031, .family = .rdna2, .default_cus = 40, .wave_size = 32, .simds_per_cu = 2, .vgprs_per_simd = 1024, .vgpr_granule = 16, .max_waves_per_simd = 16, .lds_per_cu_bytes = 65536, .lds_banks = 32, .l0_kb = 16, .l1_kb = 128, .l2_mb = 3, .l3_infinity_cache_mb = 96, .cache_line_bytes = 128, .has_dot4_i8 = true, .has_dot8_i4 = true, .has_dot2_f16 = true, .has_wmma_f16 = false, .has_wmma_bf16 = false, .has_wmma_i8 = false, .has_wmma_i4 = false, .wmma_mnk = .{ .m = 0, .n = 0, .k = 0 }, .vcn = .{ .vcn_major = 3, .vcn_minor = 0, .vcn_instances = 1, .jpeg_rings = 1, .unified_queue = false, .has_hw_jpeg = true, .direct_packetj_0x4000 = true, .y_pitch_align_bytes = 256, .height_align_px = 16, .max_surface_dim = 16384 } },
+        .gfx1100 => .{ .id = .gfx1100, .family = .rdna3, .default_cus = 96, .wave_size = 32, .simds_per_cu = 2, .vgprs_per_simd = 1536, .vgpr_granule = 24, .max_waves_per_simd = 16, .lds_per_cu_bytes = 65536, .lds_banks = 32, .l0_kb = 32, .l1_kb = 256, .l2_mb = 6, .l3_infinity_cache_mb = 96, .cache_line_bytes = 128, .has_dot4_i8 = true, .has_dot8_i4 = false, .has_dot2_f16 = true, .has_wmma_f16 = true, .has_wmma_bf16 = true, .has_wmma_i8 = true, .has_wmma_i4 = true, .wmma_mnk = .{ .m = 16, .n = 16, .k = 16 }, .vcn = .{ .vcn_major = 4, .vcn_minor = 0, .vcn_instances = 2, .jpeg_rings = 2, .unified_queue = true, .has_hw_jpeg = true, .direct_packetj_0x4000 = true, .y_pitch_align_bytes = 256, .height_align_px = 16, .max_surface_dim = 16384 } },
+        .gfx1101 => .{ .id = .gfx1101, .family = .rdna3, .default_cus = 60, .wave_size = 32, .simds_per_cu = 2, .vgprs_per_simd = 1536, .vgpr_granule = 24, .max_waves_per_simd = 16, .lds_per_cu_bytes = 65536, .lds_banks = 32, .l0_kb = 32, .l1_kb = 256, .l2_mb = 4, .l3_infinity_cache_mb = 64, .cache_line_bytes = 128, .has_dot4_i8 = true, .has_dot8_i4 = false, .has_dot2_f16 = true, .has_wmma_f16 = true, .has_wmma_bf16 = true, .has_wmma_i8 = true, .has_wmma_i4 = true, .wmma_mnk = .{ .m = 16, .n = 16, .k = 16 }, .vcn = .{ .vcn_major = 4, .vcn_minor = 0, .vcn_instances = 1, .jpeg_rings = 1, .unified_queue = true, .has_hw_jpeg = true, .direct_packetj_0x4000 = true, .y_pitch_align_bytes = 256, .height_align_px = 16, .max_surface_dim = 16384 } },
+        .gfx1150 => .{ .id = .gfx1150, .family = .rdna3, .default_cus = 16, .wave_size = 32, .simds_per_cu = 2, .vgprs_per_simd = 1024, .vgpr_granule = 16, .max_waves_per_simd = 16, .lds_per_cu_bytes = 65536, .lds_banks = 32, .l0_kb = 32, .l1_kb = 256, .l2_mb = 2, .l3_infinity_cache_mb = 0, .cache_line_bytes = 128, .has_dot4_i8 = true, .has_dot8_i4 = false, .has_dot2_f16 = true, .has_wmma_f16 = true, .has_wmma_bf16 = true, .has_wmma_i8 = true, .has_wmma_i4 = true, .wmma_mnk = .{ .m = 16, .n = 16, .k = 16 }, .vcn = .{ .vcn_major = 4, .vcn_minor = 0, .vcn_instances = 1, .jpeg_rings = 1, .unified_queue = true, .has_hw_jpeg = true, .direct_packetj_0x4000 = true, .y_pitch_align_bytes = 256, .height_align_px = 16, .max_surface_dim = 16384 } },
+        .gfx1151 => .{ .id = .gfx1151, .family = .rdna3, .default_cus = 40, .wave_size = 32, .simds_per_cu = 2, .vgprs_per_simd = 1536, .vgpr_granule = 24, .max_waves_per_simd = 16, .lds_per_cu_bytes = 65536, .lds_banks = 32, .l0_kb = 32, .l1_kb = 256, .l2_mb = 4, .l3_infinity_cache_mb = 32, .cache_line_bytes = 128, .has_dot4_i8 = true, .has_dot8_i4 = false, .has_dot2_f16 = true, .has_wmma_f16 = true, .has_wmma_bf16 = true, .has_wmma_i8 = true, .has_wmma_i4 = true, .wmma_mnk = .{ .m = 16, .n = 16, .k = 16 }, .vcn = .{ .vcn_major = 4, .vcn_minor = 0, .vcn_instances = 2, .jpeg_rings = 2, .unified_queue = true, .has_hw_jpeg = true, .direct_packetj_0x4000 = true, .y_pitch_align_bytes = 256, .height_align_px = 16, .max_surface_dim = 16384 } },
+        .gfx1200 => .{ .id = .gfx1200, .family = .rdna4, .default_cus = 32, .wave_size = 32, .simds_per_cu = 2, .vgprs_per_simd = 1536, .vgpr_granule = 24, .max_waves_per_simd = 16, .lds_per_cu_bytes = 65536, .lds_banks = 32, .l0_kb = 32, .l1_kb = 256, .l2_mb = 4, .l3_infinity_cache_mb = 32, .cache_line_bytes = 128, .has_dot4_i8 = true, .has_dot8_i4 = false, .has_dot2_f16 = true, .has_wmma_f16 = true, .has_wmma_bf16 = true, .has_wmma_i8 = true, .has_wmma_i4 = true, .wmma_mnk = .{ .m = 16, .n = 16, .k = 16 }, .vcn = .{ .vcn_major = 5, .vcn_minor = 0, .vcn_instances = 1, .jpeg_rings = 1, .unified_queue = true, .has_hw_jpeg = true, .direct_packetj_0x4000 = false, .y_pitch_align_bytes = 256, .height_align_px = 16, .max_surface_dim = 16384 } },
+        .gfx1201 => .{ .id = .gfx1201, .family = .rdna4, .default_cus = 64, .wave_size = 32, .simds_per_cu = 2, .vgprs_per_simd = 1536, .vgpr_granule = 24, .max_waves_per_simd = 16, .lds_per_cu_bytes = 65536, .lds_banks = 32, .l0_kb = 32, .l1_kb = 256, .l2_mb = 8, .l3_infinity_cache_mb = 64, .cache_line_bytes = 128, .has_dot4_i8 = true, .has_dot8_i4 = false, .has_dot2_f16 = true, .has_wmma_f16 = true, .has_wmma_bf16 = true, .has_wmma_i8 = true, .has_wmma_i4 = true, .wmma_mnk = .{ .m = 16, .n = 16, .k = 16 }, .vcn = .{ .vcn_major = 5, .vcn_minor = 0, .vcn_instances = 1, .jpeg_rings = 1, .unified_queue = true, .has_hw_jpeg = true, .direct_packetj_0x4000 = false, .y_pitch_align_bytes = 256, .height_align_px = 16, .max_surface_dim = 16384 } },
     };
 }
 
@@ -177,6 +191,10 @@ test "all 8 RDNA targets decode with expected wave/cache/mma attributes" {
     try std.testing.expectEqual(@as(u32, 128), s1030.l3_infinity_cache_mb);
     try std.testing.expect(!s1030.has_wmma_f16);
     try std.testing.expect(s1030.has_dot2_f16 and s1030.has_dot4_i8);
+    try std.testing.expectEqual(@as(u8, 3), s1030.vcn.vcn_major);
+    try std.testing.expect(!s1030.vcn.unified_queue);
+    try std.testing.expect(s1030.vcn.has_hw_jpeg and s1030.vcn.direct_packetj_0x4000);
+    try std.testing.expectEqual(@as(u32, 256), s1030.vcn.y_pitch_align_bytes);
 
     const s1100 = specFor(.gfx1100);
     try std.testing.expectEqual(@as(u32, 1536), s1100.vgprs_per_simd);
@@ -184,6 +202,9 @@ test "all 8 RDNA targets decode with expected wave/cache/mma attributes" {
     try std.testing.expectEqual(@as(u32, 96), s1100.l3_infinity_cache_mb);
     try std.testing.expect(s1100.has_wmma_f16 and s1100.has_wmma_bf16);
     try std.testing.expectEqual(@as(u16, 16), s1100.wmma_mnk.m);
+    try std.testing.expectEqual(@as(u8, 4), s1100.vcn.vcn_major);
+    try std.testing.expect(s1100.vcn.unified_queue);
+    try std.testing.expect(s1100.vcn.direct_packetj_0x4000);
 
     const s1150 = specFor(.gfx1150);
     try std.testing.expectEqual(@as(u32, 0), s1150.l3_infinity_cache_mb);
@@ -193,6 +214,8 @@ test "all 8 RDNA targets decode with expected wave/cache/mma attributes" {
     try std.testing.expectEqual(ArchFamily.rdna4, s1201.family);
     try std.testing.expect(s1201.has_wmma_i4);
     try std.testing.expectEqual(ArchId.gfx1151, parseArchName("gfx1151").?);
+    try std.testing.expectEqual(@as(u8, 5), s1201.vcn.vcn_major);
+    try std.testing.expect(s1201.vcn.unified_queue);
 }
 
 test "runtime planner scales split_k, persistent_ctas, rast_m, and use_slc from live CU count and cache" {

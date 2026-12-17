@@ -1278,6 +1278,7 @@ pub fn runQwen4ServeOrLoopback(opts: Qwen4ServeOpts, out: anytype) !void {
         .moe_lookahead = true,
         .moe_cpu_cold = if (std.c.getenv("HIX2_MOE_CPU_COLD")) |raw| !std.mem.eql(u8, std.mem.sliceTo(raw, 0), "0") else true,
         .enable_graphs = true,
+        .enforce_zero_eager_decode = true,
         .enable_megakernel = true,
         .speculator_mode = c.speculator_mode,
         .mtp_model_path = c.mtp_model_spec,
@@ -1369,6 +1370,7 @@ pub fn runLfm3Serve(opts: Lfm3ServeOpts, out: anytype) !void {
         .max_chunk = 256,
         .max_active_seqs = std.math.clamp(c.max_active_seqs, 1, lfm3_engine.max_batch_slots),
         .served_model_name = c.served_model_name,
+        .enforce_zero_eager_decode = true,
     };
     const budget: u64 = @intFromFloat(@as(f64, @floatFromInt(c.topo.gpus[0].vram_bytes)) * c.gpu_mem_util);
     while (ecfg.max_active_seqs > 1 and lfm3_engine.estimateVramBytes(ecfg) > budget) ecfg.max_active_seqs -= 1;
@@ -1593,6 +1595,7 @@ pub fn runInkling2ServeOrLoopback(opts: Inkling2ServeOpts, out: anytype) !void {
         .vcn_mode = .auto,
         .enable_megakernel = true,
         .enable_graphs = true,
+        .enforce_zero_eager_decode = true,
         .max_active_seqs = c.max_active_seqs,
         .prefill_chunk = ink_prefill_chunk,
         .blocks_per_visit = sizing.blocks_per_visit,

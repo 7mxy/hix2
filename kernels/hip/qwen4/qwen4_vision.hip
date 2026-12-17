@@ -1,5 +1,6 @@
 #include "hix2_abi.h"
 #include "hix2_common.h"
+#include "hix2_kir_vision.h"
 #include "hix2_wmma.h"
 #include "hix2_dense_gemm.h"
 
@@ -54,20 +55,7 @@ struct Qwen4VitEpilogue {
 };
 
 __device__ __forceinline__ void q4v_yx(uint32_t t, uint32_t grid_w, uint32_t merge, uint32_t& y, uint32_t& x) {
-    if (merge == 2u) {
-        const uint32_t blk = t >> 2;
-        const uint32_t r = t & 3u;
-        const uint32_t bw = grid_w >> 1;
-        y = ((blk / bw) << 1) + (r >> 1);
-        x = ((blk % bw) << 1) + (r & 1u);
-        return;
-    }
-    const uint32_t unit = merge * merge;
-    const uint32_t blk = t / unit;
-    const uint32_t r = t - blk * unit;
-    const uint32_t bw = grid_w / merge;
-    y = (blk / bw) * merge + (r / merge);
-    x = (blk % bw) * merge + (r % merge);
+    hix2_kir_vision::merge_block_yx(t, grid_w, merge, y, x);
 }
 
 } // namespace

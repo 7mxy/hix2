@@ -139,6 +139,14 @@ pub const VcnVisionPool = struct {
         };
     }
 
+    pub fn slotDoneSignal(self: *VcnVisionPool, slot_idx: usize) *hal.Signal {
+        return &self.q1_sigs[slot_idx];
+    }
+
+    pub fn noteSlotGpuSubmitted(self: *VcnVisionPool, slot_idx: usize) void {
+        self.q1_pending[slot_idx] = true;
+    }
+
     pub fn markSlotGpuBusy(self: *VcnVisionPool, q: hal.QueueHandle, slot_idx: usize) !void {
         try self.device.submitBarrier(q, &.{}, &self.q1_sigs[slot_idx]);
         self.q1_pending[slot_idx] = true;

@@ -15,6 +15,8 @@ pub const PatchKind = enum(u8) {
     temp_f32,
     top_p_f32,
     top_k_u32,
+    y_va_u64,
+    uv_va_u64,
 };
 
 pub const PatchContext = struct {
@@ -29,6 +31,120 @@ pub const PatchContext = struct {
     ple_base_va: u64 = 0,
     ple_stride_bytes: u64 = 0,
     base_bank: u32 = 0,
+};
+
+pub const VisionPlaneVas = struct {
+    y_va: u64,
+    uv_va: u64,
+};
+
+pub const DecodeDispatchMode = enum {
+    persistent_megakernel,
+    aql_graph_replay,
+    eager_allowed,
+};
+
+pub const GraphCaptureMode = enum {
+    strict_zero_eager,
+    allow_eager_fallback,
+};
+
+/// Compile-time zero-eager decode proof token for `serve`:
+/// only `.persistent_megakernel` and `.aql_graph_replay` exist; there is no
+/// eager per-kernel decode variant in this union.
+pub const ServeDecodePath = union(enum) {
+    persistent_megakernel: struct {
+        worker_id: u32 = 0,
+        max_batch: u32 = 1,
+    },
+    aql_graph_replay: struct {
+        graph: *const AqlGraph,
+        captured_new: bool = false,
+    },
+
+    pub fn isZeroEager(self: ServeDecodePath) bool {
+        return switch (self) {
+            .persistent_megakernel, .aql_graph_replay => true,
+        };
+    }
+
+    pub fn dispatchMode(self: ServeDecodePath) DecodeDispatchMode {
+        return switch (self) {
+            .persistent_megakernel => .persistent_megakernel,
+            .aql_graph_replay => .aql_graph_replay,
+        };
+    }
+};
+
+/// Structural capture-or-replay gate for decode and vision AQL graphs.
+/// In `.strict_zero_eager` mode, any attempt to proceed without either an
+/// active persistent megakernel or an AQL graph capture/replay fails closed
+/// with `error.EagerDecodeForbidden`.
+pub const GraphCaptureSink = struct {
+    mode: GraphCaptureMode = .strict_zero_eager,
+    can_use_graph: bool = false,
+    capturing: bool = false,
+    replayed: bool = false,
+    used_megakernel: bool = false,
+    graph: ?*const AqlGraph = null,
+
+    pub fn init(mode: GraphCaptureMode, can_use_graph: bool) hal.Error!GraphCaptureSink {
+        if (mode == .strict_zero_eager and !can_use_graph) {
+            return error.EagerDecodeForbidden;
+        }
+        return .{
+            .mode = mode,
+            .can_use_graph = can_use_graph,
+        };
+    }
+
+    pub fn forMegakernel(mode: GraphCaptureMode) GraphCaptureSink {
+        return .{
+            .mode = mode,
+            .can_use_graph = false,
+            .used_megakernel = true,
+        };
+    }
+
+    pub fn markCaptureStart(self: *GraphCaptureSink, g: *const AqlGraph) void {
+        self.capturing = true;
+        self.graph = g;
+    }
+
+    pub fn validateBeforeReplay(self: *const GraphCaptureSink, g: *const AqlGraph) hal.Error!void {
+        if (self.mode == .strict_zero_eager and g.packets.items.len == 0) {
+            return error.EagerDecodeForbidden;
+        }
+    }
+
+    pub fn markReplayed(self: *GraphCaptureSink, g: *const AqlGraph, captured_new: bool) hal.Error!ServeDecodePath {
+        try self.validateBeforeReplay(g);
+        self.capturing = false;
+        self.replayed = true;
+        self.graph = g;
+        return .{ .aql_graph_replay = .{
+            .graph = g,
+            .captured_new = captured_new,
+        } };
+    }
+
+    pub fn resolveServeDecodePath(self: *const GraphCaptureSink, worker_id: u32, max_batch: u32) hal.Error!ServeDecodePath {
+        if (self.used_megakernel) {
+            return .{ .persistent_megakernel = .{
+                .worker_id = worker_id,
+                .max_batch = max_batch,
+            } };
+        }
+        if (self.replayed) {
+            if (self.graph) |g| {
+                return .{ .aql_graph_replay = .{
+                    .graph = g,
+                    .captured_new = false,
+                } };
+            }
+        }
+        return error.EagerDecodeForbidden;
+    }
 };
 
 pub const PatchSlot = struct {
@@ -157,7 +273,10 @@ pub const AqlGraph = struct {
 
     pub fn recordPatch(self: *AqlGraph, seq_idx: u16, field_byte_offset: usize, kind: PatchKind) hal.Error!void {
         const off = @as(usize, self.last_ka_off) + field_byte_offset;
-        const sz: usize = if (kind == .ple_e_va_u64) 8 else 4;
+        const sz: usize = switch (kind) {
+            .ple_e_va_u64, .y_va_u64, .uv_va_u64 => 8,
+            else => 4,
+        };
         if (off + sz > self.kernarg_cap) return error.OutOfMemory;
         self.patches.append(self.allocator, .{
             .kernarg_off = @intCast(off),
@@ -244,6 +363,11 @@ pub const AqlGraph = struct {
             .ple_stride_bytes = ple_stride_bytes,
             .base_bank = base_bank,
         });
+    }
+
+    pub fn applyVisionPatches(self: *const AqlGraph, planes: []const VisionPlaneVas) void {
+        const hp = self.kernarg_buf.host_ptr orelse return;
+        applyVisionPatchesToSlice(hp, self.patches.items, planes);
     }
 };
 
@@ -463,6 +587,15 @@ pub fn SplitGraphCache(comptime Key: type, comptime max_plans: usize, comptime s
                 if (self.segs[seg_idx]) |*g| return g;
                 return null;
             }
+
+            pub fn firstPopulatedGraph(self: *const Plan) ?*const AqlGraph {
+                for (self.segs) |*sg| {
+                    if (sg.*) |*g| {
+                        if (g.packets.items.len > 0 or g.fallback_ops.items.len > 0) return g;
+                    }
+                }
+                return null;
+            }
         };
 
         plans: [max_plans]Plan = @splat(.{}),
@@ -617,6 +750,7 @@ pub fn applyPatchesToSliceWithContext(
                 const v: u32 = if (ctx.top_k_per_seq) |s| s[si] else 0;
                 std.mem.writeInt(u32, hp[slot.kernarg_off..][0..4], v, .little);
             },
+            .y_va_u64, .uv_va_u64 => {},
         }
     }
     for (bank_patches) |bp| {
@@ -700,6 +834,28 @@ pub fn applyPatchesToSliceExWithLenAndBank(
         .ple_stride_bytes = ple_stride_bytes,
         .base_bank = base_bank,
     });
+}
+
+pub fn applyVisionPatchesToSlice(
+    hp: [*]u8,
+    patches: []const PatchSlot,
+    planes: []const VisionPlaneVas,
+) void {
+    if (patches.len == 0) return;
+    for (patches) |slot| {
+        const si: usize = slot.seq_idx;
+        if (si >= planes.len) continue;
+        switch (slot.kind) {
+            .y_va_u64 => std.mem.writeInt(u64, hp[slot.kernarg_off..][0..8], planes[si].y_va, .little),
+            .uv_va_u64 => std.mem.writeInt(u64, hp[slot.kernarg_off..][0..8], planes[si].uv_va, .little),
+            else => {},
+        }
+    }
+    if (@import("builtin").cpu.arch == .x86_64) {
+        asm volatile ("sfence" ::: .{ .memory = true });
+    } else {
+        asm volatile ("" ::: .{ .memory = true });
+    }
 }
 
 test "aql_graph kernarg allocation, patching, and reset" {
@@ -1161,10 +1317,12 @@ test "MultiRankCapture and SplitGraphCache manage capture, patch, eviction, and 
         try std.testing.expect(!hit);
         try std.testing.expectEqual(@as(u64, 0), sc.totalVramBytes());
         try std.testing.expect(!p1.hasPackets(0));
+        try std.testing.expect(p1.firstPopulatedGraph() == null);
 
         const g0 = try Split.ensureSegGraph(p1, 0, std.testing.allocator, dev);
         try g0.packets.append(std.testing.allocator, @splat(0));
         try std.testing.expect(p1.hasPackets(0));
+        try std.testing.expect(p1.firstPopulatedGraph() != null);
         try std.testing.expect(!p1.hasPackets(1));
         try std.testing.expectEqual(@as(u64, 4096), sc.totalVramBytes());
 
@@ -1187,13 +1345,16 @@ test "MultiRankCapture and SplitGraphCache manage capture, patch, eviction, and 
 
         sc.invalidate(p1);
         try std.testing.expect(!p1.hasPackets(0));
+        try std.testing.expect(p1.firstPopulatedGraph() == null);
 
         // Segment with fallback_ops only (HIP / CPU HAL) must also report hasPackets == true.
         const g1 = try Split.ensureSegGraph(p1, 1, std.testing.allocator, dev);
         try g1.fallback_ops.append(std.testing.allocator, .{ .copy = .{ .dst_va = 0, .src_va = 0, .nbytes = 0 } });
         try std.testing.expect(p1.hasPackets(1));
+        try std.testing.expect(p1.firstPopulatedGraph() != null);
         sc.invalidate(p1);
         try std.testing.expect(!p1.hasPackets(1));
+        try std.testing.expect(p1.firstPopulatedGraph() == null);
     }
 
     // Sampling patch kinds (.temp_f32, .top_p_f32, .top_k_u32) update kernarg bytes accurately.
@@ -1232,4 +1393,59 @@ test "MultiRankCapture and SplitGraphCache manage capture, patch, eviction, and 
         }
         try std.testing.expectEqual(@as(usize, 240 * 256), seg_qsa.kernarg_pos);
     }
+}
+
+test "GraphCaptureSink zero-eager enforcement, ServeDecodePath, and vision y_va/uv_va patching" {
+    try std.testing.expectError(error.EagerDecodeForbidden, GraphCaptureSink.init(.strict_zero_eager, false));
+
+    const allow = try GraphCaptureSink.init(.allow_eager_fallback, false);
+    try std.testing.expect(!allow.can_use_graph);
+
+    const mega = GraphCaptureSink.forMegakernel(.strict_zero_eager);
+    const mega_path = try mega.resolveServeDecodePath(0, 1);
+    try std.testing.expect(mega_path.isZeroEager());
+    try std.testing.expectEqual(DecodeDispatchMode.persistent_megakernel, mega_path.dispatchMode());
+
+    var backing: [256]u8 align(64) = @splat(0);
+    const v_patches = [_]PatchSlot{
+        .{ .kernarg_off = 0, .seq_idx = 0, .kind = .y_va_u64 },
+        .{ .kernarg_off = 8, .seq_idx = 0, .kind = .uv_va_u64 },
+        .{ .kernarg_off = 64, .seq_idx = 1, .kind = .y_va_u64 },
+        .{ .kernarg_off = 72, .seq_idx = 1, .kind = .uv_va_u64 },
+    };
+    const planes = [_]VisionPlaneVas{
+        .{ .y_va = 0xCAFE_0000_1000, .uv_va = 0xCAFE_0000_9000 },
+        .{ .y_va = 0xBEEF_0000_2000, .uv_va = 0xBEEF_0000_A000 },
+    };
+    applyVisionPatchesToSlice(&backing, &v_patches, &planes);
+    try std.testing.expectEqual(@as(u64, 0xCAFE_0000_1000), std.mem.readInt(u64, backing[0..8], .little));
+    try std.testing.expectEqual(@as(u64, 0xCAFE_0000_9000), std.mem.readInt(u64, backing[8..16], .little));
+    try std.testing.expectEqual(@as(u64, 0xBEEF_0000_2000), std.mem.readInt(u64, backing[64..72], .little));
+    try std.testing.expectEqual(@as(u64, 0xBEEF_0000_A000), std.mem.readInt(u64, backing[72..80], .little));
+
+    var empty_graph = AqlGraph{
+        .allocator = std.testing.allocator,
+        .device = undefined,
+        .dev_idx = 0,
+        .kernarg_buf = .{ .va = 0, .size = 0, .handle = 0, .host_ptr = null, .kind = .host_pinned, .dev_idx = 0 },
+        .kernarg_cap = 0,
+    };
+    defer {
+        empty_graph.packets.deinit(std.testing.allocator);
+        empty_graph.fallback_ops.deinit(std.testing.allocator);
+    }
+    try empty_graph.fallback_ops.append(std.testing.allocator, .{ .copy = .{ .dst_va = 0, .src_va = 0, .nbytes = 0 } });
+    var strict_sink = try GraphCaptureSink.init(.strict_zero_eager, true);
+    try std.testing.expectError(error.EagerDecodeForbidden, strict_sink.validateBeforeReplay(&empty_graph));
+    try std.testing.expectError(error.EagerDecodeForbidden, strict_sink.markReplayed(&empty_graph, true));
+    var allow_replay_sink = try GraphCaptureSink.init(.allow_eager_fallback, true);
+    try allow_replay_sink.validateBeforeReplay(&empty_graph);
+    _ = try allow_replay_sink.markReplayed(&empty_graph, true);
+
+    const zero_pkt: RawAqlPacket = @splat(0);
+    try empty_graph.packets.append(std.testing.allocator, zero_pkt);
+    try strict_sink.validateBeforeReplay(&empty_graph);
+    const replay_path = try strict_sink.markReplayed(&empty_graph, false);
+    try std.testing.expect(replay_path.isZeroEager());
+    try std.testing.expectEqual(DecodeDispatchMode.aql_graph_replay, replay_path.dispatchMode());
 }

@@ -5,6 +5,11 @@ pub const PatchKind = aql_graph.PatchKind;
 pub const PatchSlot = aql_graph.PatchSlot;
 pub const FallbackOp = aql_graph.FallbackOp;
 pub const RawAqlPacket = aql_graph.RawAqlPacket;
+pub const VisionPlaneVas = aql_graph.VisionPlaneVas;
+pub const DecodeDispatchMode = aql_graph.DecodeDispatchMode;
+pub const GraphCaptureMode = aql_graph.GraphCaptureMode;
+pub const ServeDecodePath = aql_graph.ServeDecodePath;
+pub const GraphCaptureSink = aql_graph.GraphCaptureSink;
 
 pub const DEFAULT_WAIT_TIMEOUT_NS: u64 = 10_000_000_000;
 
@@ -148,6 +153,7 @@ pub const Error = error{
     Timeout,
     Unsupported,
     OccupancyExceeded,
+    EagerDecodeForbidden,
 };
 
 pub const DeviceHAL = struct {

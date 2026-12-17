@@ -1,6 +1,7 @@
 // LFM3-VL vision tower kernels (token layout = 2x2 merge blocks, raster over blocks, raster inside a block).
 #include "hix2_abi.h"
 #include "hix2_common.h"
+#include "hix2_kir_vision.h"
 #include "hix2_wmma.h"
 
 namespace {
@@ -9,13 +10,11 @@ typedef uint32_t lfm3v_u32x4 __attribute__((ext_vector_type(4)));
 
 // (y, x) of token `t` of a grid_h x grid_w frame in merge-block order.
 __device__ __forceinline__ void lfm3v_yx(uint32_t t, uint32_t grid_w, uint32_t& y, uint32_t& x) {
-    const uint32_t blk = t >> 2, r = t & 3u, bw = grid_w >> 1;
-    y = ((blk / bw) << 1) + (r >> 1);
-    x = ((blk % bw) << 1) + (r & 1u);
+    hix2_kir_vision::merge_block_yx_2x2(t, grid_w, y, x);
 }
 
 __device__ __forceinline__ uint32_t lfm3v_token(uint32_t y, uint32_t x, uint32_t grid_w) {
-    return ((((y >> 1) * (grid_w >> 1)) + (x >> 1)) << 2) + ((y & 1u) << 1) + (x & 1u);
+    return hix2_kir_vision::merge_block_token_2x2(y, x, grid_w);
 }
 
 } // namespace
@@ -462,32 +461,17 @@ __device__ __forceinline__ void lfm3p_taps(uint32_t i, uint32_t in_n, uint32_t o
 }
 
 __device__ __forceinline__ uint32_t lfm3p_clamp_u8(float v) {
-    return static_cast<uint32_t>(fminf(fmaxf(rintf(v), 0.0f), 255.0f));
+    return hix2_kir_vision::clamp_u8_f32(v);
 }
 __device__ __forceinline__ uint32_t lfm3p_clamp_u8(double v) {
-    return static_cast<uint32_t>(fmin(fmax(rint(v), 0.0), 255.0));
+    return hix2_kir_vision::clamp_u8_f64(v);
 }
 
 } // namespace
 
 extern "C" __global__ __launch_bounds__(256)
 void hix2_lfm3_nv12_to_rgb(Hix2Lfm3Nv12ToRgbArgs a) {
-    const uint32_t i = blockIdx.x * 256u + threadIdx.x;
-    if (i >= a.width * a.height) return;
-    const uint32_t y = i / a.width, x = i - y * a.width;
-    G_CPTR(uint8_t) yp = reinterpret_cast<G_CPTR(uint8_t)>(a.y_va);
-    G_PTR(uint8_t) out = reinterpret_cast<G_PTR(uint8_t)>(a.rgb_va) + static_cast<size_t>(i) * 3u;
-    const float yy = static_cast<float>(yp[static_cast<size_t>(y) * a.y_pitch + x]);
-    if (a.is_gray != 0u) {
-        const uint32_t g = lfm3p_clamp_u8(yy);
-        out[0] = out[1] = out[2] = static_cast<uint8_t>(g);
-        return;
-    }
-    G_CPTR(uint8_t) uvp = reinterpret_cast<G_CPTR(uint8_t)>(a.uv_va) + static_cast<size_t>(y >> 1) * a.uv_pitch + (x & ~1u);
-    const float cb = static_cast<float>(uvp[0]) - 128.0f, cr = static_cast<float>(uvp[1]) - 128.0f;
-    out[0] = static_cast<uint8_t>(lfm3p_clamp_u8(yy + 1.402f * cr));
-    out[1] = static_cast<uint8_t>(lfm3p_clamp_u8(yy - 0.344136f * cb - 0.714136f * cr));
-    out[2] = static_cast<uint8_t>(lfm3p_clamp_u8(yy + 1.772f * cb));
+    hix2_kir_vision::nv12_to_rgb_u8_run(a.y_va, a.uv_va, a.rgb_va, a.width, a.height, a.y_pitch, a.uv_pitch, a.is_gray);
 }
 
 // grid = ceil(out_w * in_h / 128); one thread per (row, output column).

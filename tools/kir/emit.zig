@@ -42,6 +42,19 @@ pub fn emitArchSpecH(allocator: std.mem.Allocator) ![]u8 {
         \\
         \\namespace hix2_kir {
         \\
+        \\struct VcnSpec {
+        \\    int vcn_major;
+        \\    int vcn_minor;
+        \\    int vcn_instances;
+        \\    int jpeg_rings;
+        \\    bool unified_queue;
+        \\    bool has_hw_jpeg;
+        \\    bool direct_packetj_0x4000;
+        \\    int y_pitch_align_bytes;
+        \\    int height_align_px;
+        \\    int max_surface_dim;
+        \\};
+        \\
         \\struct ArchSpec {
         \\    int wave_size;
         \\    int simds_per_cu;
@@ -65,6 +78,7 @@ pub fn emitArchSpecH(allocator: std.mem.Allocator) ![]u8 {
         \\    int wmma_m;
         \\    int wmma_n;
         \\    int wmma_k;
+        \\    VcnSpec vcn;
         \\};
         \\
         \\
@@ -74,7 +88,7 @@ pub fn emitArchSpecH(allocator: std.mem.Allocator) ![]u8 {
         try appendFmt(
             &buf,
             allocator,
-            "inline constexpr ArchSpec kArch_{s} = {{{d}, {d}, {d}, {d}, {d}, {d}, {d}, {d}, {d}, {d}, {d}, {d}, {s}, {s}, {s}, {s}, {s}, {s}, {s}, {d}, {d}, {d}}};\n",
+            "inline constexpr ArchSpec kArch_{s} = {{{d}, {d}, {d}, {d}, {d}, {d}, {d}, {d}, {d}, {d}, {d}, {d}, {s}, {s}, {s}, {s}, {s}, {s}, {s}, {d}, {d}, {d}, ",
             .{
                 t.name(),
                 t.wave_size,
@@ -99,6 +113,23 @@ pub fn emitArchSpecH(allocator: std.mem.Allocator) ![]u8 {
                 t.wmma_mnk.m,
                 t.wmma_mnk.n,
                 t.wmma_mnk.k,
+            },
+        );
+        try appendFmt(
+            &buf,
+            allocator,
+            "{{{d}, {d}, {d}, {d}, {s}, {s}, {s}, {d}, {d}, {d}}}}};\n",
+            .{
+                t.vcn.vcn_major,
+                t.vcn.vcn_minor,
+                t.vcn.vcn_instances,
+                t.vcn.jpeg_rings,
+                boolStr(t.vcn.unified_queue),
+                boolStr(t.vcn.has_hw_jpeg),
+                boolStr(t.vcn.direct_packetj_0x4000),
+                t.vcn.y_pitch_align_bytes,
+                t.vcn.height_align_px,
+                t.vcn.max_surface_dim,
             },
         );
     }
@@ -150,6 +181,19 @@ pub fn emitArchSpecZig(allocator: std.mem.Allocator) ![]u8 {
         \\
         \\pub const WmmaMnk = struct { m: u16, n: u16, k: u16 };
         \\
+        \\pub const VcnSpec = struct {
+        \\    vcn_major: u8,
+        \\    vcn_minor: u8,
+        \\    vcn_instances: u8,
+        \\    jpeg_rings: u8,
+        \\    unified_queue: bool,
+        \\    has_hw_jpeg: bool,
+        \\    direct_packetj_0x4000: bool,
+        \\    y_pitch_align_bytes: u32,
+        \\    height_align_px: u32,
+        \\    max_surface_dim: u32,
+        \\};
+        \\
         \\pub const ArchSpec = struct {
         \\    id: ArchId,
         \\    family: ArchFamily,
@@ -174,6 +218,7 @@ pub fn emitArchSpecZig(allocator: std.mem.Allocator) ![]u8 {
         \\    has_wmma_i8: bool,
         \\    has_wmma_i4: bool,
         \\    wmma_mnk: WmmaMnk,
+        \\    vcn: VcnSpec,
         \\
         \\    pub fn l1Bytes(self: ArchSpec) u64 { return @as(u64, self.l1_kb) * 1024; }
         \\    pub fn l2Bytes(self: ArchSpec) u64 { return @as(u64, self.l2_mb) * 1024 * 1024; }
@@ -189,7 +234,7 @@ pub fn emitArchSpecZig(allocator: std.mem.Allocator) ![]u8 {
         try appendFmt(
             &buf,
             allocator,
-            "        .{s} => .{{ .id = .{s}, .family = .{s}, .default_cus = {d}, .wave_size = {d}, .simds_per_cu = {d}, .vgprs_per_simd = {d}, .vgpr_granule = {d}, .max_waves_per_simd = {d}, .lds_per_cu_bytes = {d}, .lds_banks = {d}, .l0_kb = {d}, .l1_kb = {d}, .l2_mb = {d}, .l3_infinity_cache_mb = {d}, .cache_line_bytes = {d}, .has_dot4_i8 = {s}, .has_dot8_i4 = {s}, .has_dot2_f16 = {s}, .has_wmma_f16 = {s}, .has_wmma_bf16 = {s}, .has_wmma_i8 = {s}, .has_wmma_i4 = {s}, .wmma_mnk = .{{ .m = {d}, .n = {d}, .k = {d} }} }},\n",
+            "        .{s} => .{{ .id = .{s}, .family = .{s}, .default_cus = {d}, .wave_size = {d}, .simds_per_cu = {d}, .vgprs_per_simd = {d}, .vgpr_granule = {d}, .max_waves_per_simd = {d}, .lds_per_cu_bytes = {d}, .lds_banks = {d}, .l0_kb = {d}, .l1_kb = {d}, .l2_mb = {d}, .l3_infinity_cache_mb = {d}, .cache_line_bytes = {d}, .has_dot4_i8 = {s}, .has_dot8_i4 = {s}, .has_dot2_f16 = {s}, .has_wmma_f16 = {s}, .has_wmma_bf16 = {s}, .has_wmma_i8 = {s}, .has_wmma_i4 = {s}, .wmma_mnk = .{{ .m = {d}, .n = {d}, .k = {d} }}, ",
             .{
                 t.name(),
                 t.name(),
@@ -217,6 +262,23 @@ pub fn emitArchSpecZig(allocator: std.mem.Allocator) ![]u8 {
                 t.wmma_mnk.m,
                 t.wmma_mnk.n,
                 t.wmma_mnk.k,
+            },
+        );
+        try appendFmt(
+            &buf,
+            allocator,
+            ".vcn = .{{ .vcn_major = {d}, .vcn_minor = {d}, .vcn_instances = {d}, .jpeg_rings = {d}, .unified_queue = {s}, .has_hw_jpeg = {s}, .direct_packetj_0x4000 = {s}, .y_pitch_align_bytes = {d}, .height_align_px = {d}, .max_surface_dim = {d} }} }},\n",
+            .{
+                t.vcn.vcn_major,
+                t.vcn.vcn_minor,
+                t.vcn.vcn_instances,
+                t.vcn.jpeg_rings,
+                boolStr(t.vcn.unified_queue),
+                boolStr(t.vcn.has_hw_jpeg),
+                boolStr(t.vcn.direct_packetj_0x4000),
+                t.vcn.y_pitch_align_bytes,
+                t.vcn.height_align_px,
+                t.vcn.max_surface_dim,
             },
         );
     }
@@ -351,6 +413,10 @@ pub fn emitArchSpecZig(allocator: std.mem.Allocator) ![]u8 {
         \\    try std.testing.expectEqual(@as(u32, 128), s1030.l3_infinity_cache_mb);
         \\    try std.testing.expect(!s1030.has_wmma_f16);
         \\    try std.testing.expect(s1030.has_dot2_f16 and s1030.has_dot4_i8);
+        \\    try std.testing.expectEqual(@as(u8, 3), s1030.vcn.vcn_major);
+        \\    try std.testing.expect(!s1030.vcn.unified_queue);
+        \\    try std.testing.expect(s1030.vcn.has_hw_jpeg and s1030.vcn.direct_packetj_0x4000);
+        \\    try std.testing.expectEqual(@as(u32, 256), s1030.vcn.y_pitch_align_bytes);
         \\
         \\    const s1100 = specFor(.gfx1100);
         \\    try std.testing.expectEqual(@as(u32, 1536), s1100.vgprs_per_simd);
@@ -358,6 +424,9 @@ pub fn emitArchSpecZig(allocator: std.mem.Allocator) ![]u8 {
         \\    try std.testing.expectEqual(@as(u32, 96), s1100.l3_infinity_cache_mb);
         \\    try std.testing.expect(s1100.has_wmma_f16 and s1100.has_wmma_bf16);
         \\    try std.testing.expectEqual(@as(u16, 16), s1100.wmma_mnk.m);
+        \\    try std.testing.expectEqual(@as(u8, 4), s1100.vcn.vcn_major);
+        \\    try std.testing.expect(s1100.vcn.unified_queue);
+        \\    try std.testing.expect(s1100.vcn.direct_packetj_0x4000);
         \\
         \\    const s1150 = specFor(.gfx1150);
         \\    try std.testing.expectEqual(@as(u32, 0), s1150.l3_infinity_cache_mb);
@@ -367,6 +436,8 @@ pub fn emitArchSpecZig(allocator: std.mem.Allocator) ![]u8 {
         \\    try std.testing.expectEqual(ArchFamily.rdna4, s1201.family);
         \\    try std.testing.expect(s1201.has_wmma_i4);
         \\    try std.testing.expectEqual(ArchId.gfx1151, parseArchName("gfx1151").?);
+        \\    try std.testing.expectEqual(@as(u8, 5), s1201.vcn.vcn_major);
+        \\    try std.testing.expect(s1201.vcn.unified_queue);
         \\}
         \\
         \\test "runtime planner scales split_k, persistent_ctas, rast_m, and use_slc from live CU count and cache" {

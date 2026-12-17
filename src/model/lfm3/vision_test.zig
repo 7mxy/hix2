@@ -104,6 +104,7 @@ pub fn runVisionGolden(
     var pack = try hix2pack.Hix2PackStream.open(allocator, pack_path, false, false);
     defer pack.deinit();
     var v = try vision.Vision.init(allocator, io, device, q, sig, hsaco_dir, &arena, &pack, N);
+    defer v.deinit();
     try out.print("[lfm3-vision] grid {d}x{d} ({d} patches), arena {d:.2} GiB\n", .{ gh, gw, N, @as(f64, @floatFromInt(arena.usedBytes())) / (1024.0 * 1024.0 * 1024.0) });
     var ctx = Ctx{ .allocator = allocator, .device = device, .base = arena.buf, .dir = dir, .io = io, .out = out };
     const out_va = try v.encode(px16, gh, gw, 1, .{ .ctx = &ctx, .on_layer = onLayer });
@@ -185,6 +186,7 @@ pub fn runVideoGolden(
     var pack = try hix2pack.Hix2PackStream.open(allocator, pack_path, false, false);
     defer pack.deinit();
     var v = try vision.Vision.init(allocator, io, device, q, sig, hsaco_dir, &arena, &pack, N);
+    defer v.deinit();
     var ctx = Ctx{ .allocator = allocator, .device = device, .base = arena.buf, .dir = dir, .io = io, .out = out };
     var worst_a: f64 = 0;
     var worst_b: f64 = 0;

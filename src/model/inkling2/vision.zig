@@ -3,6 +3,7 @@ const linux = std.os.linux;
 const abi = @import("abi");
 const util = @import("util");
 const hal = @import("../../hal/hal.zig");
+const aql_graph = @import("../../hal/aql_graph.zig");
 const vcn = @import("../../hal/vcn.zig");
 const vcn_pool = @import("../vcn_vision_pool.zig");
 const ArenaMod = @import("../../mem/arena.zig");
@@ -148,11 +149,25 @@ const VitLayerDevice = struct {
     ls2_gamma: u64,
 };
 
+pub const VitNv12GraphKey = struct {
+    width: u32,
+    height: u32,
+    y_pitch: u32,
+    uv_pitch: u32,
+    is_gray: u8,
+    rows: u32,
+    cols: u32,
+};
+
+const VitNv12GraphCache = aql_graph.AqlGraphCache(VitNv12GraphKey, 16, 256 * 1024);
+
 pub const VisionModel = struct {
     allocator: std.mem.Allocator,
     device: hal.DeviceHAL,
+    dev_idx: u32 = 0,
     cfg: VisionConfig,
     arena: ArenaMod.VramArena,
+    nv12_graph_cache: VitNv12GraphCache = .{},
     layers_host: []VitLayerHost,
     layers_dev: []VitLayerDevice,
 
@@ -539,6 +554,11 @@ pub const VisionModel = struct {
     }
 
     pub fn deinit(self: *VisionModel) void {
+        self.deinitEx(true);
+    }
+
+    pub fn deinitEx(self: *VisionModel, gpu_drained: bool) void {
+        if (gpu_drained) self.nv12_graph_cache.deinit();
         for (self.layers_host) |lh| {
             self.allocator.free(lh.ln1_w);
             self.allocator.free(lh.ln1_b);
@@ -564,7 +584,7 @@ pub const VisionModel = struct {
         if (self.ln_pre_b_host.len > 0) self.allocator.free(self.ln_pre_b_host);
         if (self.proj_in_w_host.len > 0) self.allocator.free(self.proj_in_w_host);
         if (self.proj_out_w_host.len > 0) self.allocator.free(self.proj_out_w_host);
-        self.arena.deinit(self.device);
+        if (gpu_drained) self.arena.deinit(self.device);
     }
 
     pub fn uploadSliceAt(self: *const VisionModel, va: u64, bytes: []const u8) !void {
@@ -853,6 +873,66 @@ pub const VisionModel = struct {
     ) !void {
         try self.uploadInputs(pixels_f16, plan);
         try self.encodeDeviceAsync(vit_q, k, plan, done_sig);
+    }
+
+    pub fn encodeNv12GraphAsync(
+        self: *VisionModel,
+        vit_q: hal.QueueHandle,
+        k: VisionKernels,
+        frame: vcn_pool.Nv12Frame,
+        plan: *const VisionPlan,
+        done_sig: ?*hal.Signal,
+    ) !void {
+        const rows: u32 = (frame.height + abi.HIX2_VIT_CELL - 1) / abi.HIX2_VIT_CELL;
+        const cols: u32 = (frame.width + abi.HIX2_VIT_CELL - 1) / abi.HIX2_VIT_CELL;
+        try self.uploadPlanTables(plan);
+        const key = VitNv12GraphKey{
+            .width = frame.width,
+            .height = frame.height,
+            .y_pitch = frame.y_pitch,
+            .uv_pitch = frame.uv_pitch,
+            .is_gray = @intFromBool(frame.is_gray),
+            .rows = rows,
+            .cols = cols,
+        };
+        var hit = false;
+        const ent = try self.nv12_graph_cache.acquire(self.allocator, self.device, self.dev_idx, key, &hit);
+        if (hit) {
+            ent.graph.applyVisionPatches(&.{.{ .y_va = frame.y_va, .uv_va = frame.uv_va }});
+            try self.device.replayGraph(vit_q, &ent.graph, done_sig);
+            return;
+        }
+        var capture_started = false;
+        var capture_finished = false;
+        errdefer {
+            if (capture_started) self.device.endGraphCapture(vit_q) catch {};
+            if (!capture_finished) self.nv12_graph_cache.invalidate(ent);
+        }
+        try self.device.beginGraphCapture(vit_q, &ent.graph);
+        capture_started = true;
+        try self.packNv12ToCellsAsync(
+            vit_q,
+            k,
+            frame.y_va,
+            frame.uv_va,
+            frame.width,
+            frame.height,
+            frame.y_pitch,
+            frame.uv_pitch,
+            frame.is_gray,
+            0,
+            rows,
+            cols,
+            null,
+        );
+        try ent.graph.recordPatch(0, @offsetOf(abi.Hix2VitNv12ToCellsArgs, "y_va"), .y_va_u64);
+        try ent.graph.recordPatch(0, @offsetOf(abi.Hix2VitNv12ToCellsArgs, "uv_va"), .uv_va_u64);
+        try self.encodeDeviceAsync(vit_q, k, plan, null);
+        try self.device.endGraphCapture(vit_q);
+        capture_started = false;
+        capture_finished = true;
+        ent.graph.applyVisionPatches(&.{.{ .y_va = frame.y_va, .uv_va = frame.uv_va }});
+        try self.device.replayGraph(vit_q, &ent.graph, done_sig);
     }
 };
 

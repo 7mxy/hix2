@@ -6,6 +6,8 @@ import Hix2Formal.Qwen4Invariants
 import Hix2Formal.Cid9Proof
 import Hix2Formal.KirGgmlProof
 import Hix2Formal.DFlash2VerifyProof
+import Hix2Formal.GraphExecProof
+import Hix2Formal.VcnVisionProof
 
 /-!
 # HIX2 Formal Verification Suite (`Hix2Formal`)

@@ -144,6 +144,8 @@ pub const Qwen4Engine = struct {
     prof_mem_sync_countdown: u32 = 0,
     hc_hybrid_enabled: bool = true,
     hc_up_shard_enabled: bool = false,
+    strict_prefer_prefill_next: bool = false,
+    strict_decode_cursor: usize = 0,
 
     pub const MEGA_SUPPORTS_TP: bool =
         @hasDecl(megakernel, "SUPPORTS_TP") or
@@ -438,8 +440,12 @@ pub const Qwen4Engine = struct {
         }
         if (std.c.getenv("HIX2_QWEN4_NO_GRAPHS")) |raw| {
             if (std.mem.eql(u8, std.mem.sliceTo(raw, 0), "1")) {
+                if (eff_cfg.enforce_zero_eager_decode) return error.EagerDecodeForbidden;
                 eff_cfg.enable_graphs = false;
             }
+        }
+        if (eff_cfg.enforce_zero_eager_decode and !eff_cfg.enable_graphs) {
+            return error.EagerDecodeForbidden;
         }
         if (eff_cfg.steer_file != null and eff_cfg.enable_megakernel) {
             eff_cfg.enable_megakernel = false;
@@ -2860,8 +2866,17 @@ pub const Qwen4Engine = struct {
         var budget: usize = @intCast(self.cfg.max_chunk);
         var n_cand: usize = 0;
 
-        for (self.slots) |*sl| {
+        const n_slots = self.slots.len;
+        const start_cursor = if (self.cfg.enforce_zero_eager_decode and n_slots > 0)
+            self.strict_decode_cursor % n_slots
+        else
+            0;
+        var last_dec_slot: usize = 0;
+        for (0..n_slots) |off| {
+            const scan_idx = if (n_slots > 0) (start_cursor + off) % n_slots else 0;
+            const sl = &self.slots[scan_idx];
             if (!sl.in_use or sl.processed_pos < sl.prompt_len) continue;
+            if (self.cfg.enforce_zero_eager_decode and n_cand >= types.GRAPH_MAX_BATCH) break;
             if (budget < 1) break;
             self.batch_cands[n_cand] = .{
                 .slot_idx = sl.slot_idx,
@@ -2873,16 +2888,17 @@ pub const Qwen4Engine = struct {
                 .do_sample = true,
                 .sampling = sl.sampling,
             };
+            last_dec_slot = scan_idx;
             n_cand += 1;
             budget -= 1;
         }
-        const n_decode = n_cand;
+        var n_decode = n_cand;
         if (n_decode > 0) {
             const prefill_cap: usize = if (self.mixed_prefill_override > 0)
                 @as(usize, self.mixed_prefill_override)
             else
                 self.mixed_policy.prefillBudget(n_decode);
-            budget = @min(budget, prefill_cap);
+            budget = @min(budget, if (self.cfg.enforce_zero_eager_decode) @min(prefill_cap, @as(usize, 16)) else prefill_cap);
         }
 
         var has_mm_prefill = false;
@@ -2927,6 +2943,26 @@ pub const Qwen4Engine = struct {
         }
 
         if (n_cand == 0) return false;
+
+        const strict_bg_dec: usize = n_decode;
+        if (self.cfg.enforce_zero_eager_decode and n_decode > 0 and pf_toks_this_step > 0) {
+            if (!self.strict_prefer_prefill_next) {
+                n_cand = n_decode;
+                pf_toks_this_step = 0;
+                self.strict_prefer_prefill_next = true;
+            } else {
+                const pf_cands = n_cand - n_decode;
+                std.mem.copyForwards(types.StepCandidate, self.batch_cands[0..pf_cands], self.batch_cands[n_decode..n_cand]);
+                n_cand = pf_cands;
+                n_decode = 0;
+                self.strict_prefer_prefill_next = false;
+            }
+        } else {
+            self.strict_prefer_prefill_next = false;
+        }
+        if (self.cfg.enforce_zero_eager_decode and n_decode > 0 and n_slots > 0) {
+            self.strict_decode_cursor = (last_dec_slot + 1) % n_slots;
+        }
 
         if (self.dflash2) |*df| {
             if (n_decode == 1 and pf_toks_this_step == 0) {
@@ -2983,6 +3019,7 @@ pub const Qwen4Engine = struct {
                 .tokens = toks,
                 .pos_start = c.pos_start,
                 .do_sample = c.do_sample,
+                .is_decode = c.is_decode,
                 .sampling = c.sampling,
             };
             self.batch_cands[n_batch] = c;
@@ -3006,7 +3043,7 @@ pub const Qwen4Engine = struct {
             }
             break :blk false;
         } else false;
-        const pure_prefill_mid = (n_decode == 0 and pf_toks_this_step > 0 and need_mtp_sync and self.dflash2 == null and blk: {
+        const pure_prefill_mid = (strict_bg_dec == 0 and pf_toks_this_step > 0 and need_mtp_sync and self.dflash2 == null and blk: {
             for (self.batch_cands[0..n_batch]) |c| {
                 if (c.is_last or c.do_sample) break :blk false;
             }
@@ -3024,13 +3061,6 @@ pub const Qwen4Engine = struct {
         self.dflash2_capture_active = false;
         if (n_decode > 0 and pf_toks_this_step > 0) {
             self.total_ragged_steps += 1;
-        }
-        var ts1: std.os.linux.timespec = undefined;
-        _ = std.os.linux.clock_gettime(.MONOTONIC, &ts1);
-        const step_ns: i128 = (@as(i128, ts1.sec) - @as(i128, ts0.sec)) * 1_000_000_000 +
-            (@as(i128, ts1.nsec) - @as(i128, ts0.nsec));
-        if (step_ns > 0 and !(n_decode > 0 and had_inflight_prefill)) {
-            self.mixed_policy.observeStep(n_decode, pf_toks_this_step, @as(f64, @floatFromInt(step_ns)) / 1.0e6);
         }
 
         for (self.batch_cands[0..n_batch], 0..) |c, bi| {
@@ -3085,6 +3115,13 @@ pub const Qwen4Engine = struct {
             if (self.mtp) |*mt| {
                 try mt.syncBatchStep(self, self.batch_cands[0..n_batch]);
             }
+        }
+        var ts1: std.os.linux.timespec = undefined;
+        _ = std.os.linux.clock_gettime(.MONOTONIC, &ts1);
+        const step_ns: i128 = (@as(i128, ts1.sec) - @as(i128, ts0.sec)) * 1_000_000_000 +
+            (@as(i128, ts1.nsec) - @as(i128, ts0.nsec));
+        if (step_ns > 0 and !(n_decode > 0 and had_inflight_prefill)) {
+            self.mixed_policy.observeStep(strict_bg_dec, pf_toks_this_step, @as(f64, @floatFromInt(step_ns)) / 1.0e6);
         }
         self.finishStepTelemetry();
         return true;

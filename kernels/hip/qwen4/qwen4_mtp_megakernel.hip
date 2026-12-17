@@ -1476,32 +1476,56 @@ __device__ __forceinline__ void mtp_phase_q4_lm_part(
         const uint32_t n_pairs = k_u2 >> 1;
         G_CPTR(mtp_u32x4) w4_base = reinterpret_cast<G_CPTR(mtp_u32x4)>(w_base);
         if (n_pairs == 80u) {
-            #pragma nounroll
-            for (uint32_t row = global_wave; row < vocab_loc; row += total_waves) {
-                G_CPTR(mtp_u32x4) w4_r = w4_base + static_cast<uint64_t>(row) * 80u;
-                G_CPTR(uint16_t) sc_r = sc_base + static_cast<uint64_t>(row) * 20u;
-                const uint32_t sc_lane = (lane < 20u) ? static_cast<uint32_t>(sc_r[lane]) : 0u;
-                // All 3 __shfl calls execute with full wave active before any lane < 16u branch.
-                const float gs0 = hix2_h_bits2f(static_cast<uint16_t>(__shfl(static_cast<int>(sc_lane), static_cast<int>(lane >> 2), 32)));
-                const float gs1 = hix2_h_bits2f(static_cast<uint16_t>(__shfl(static_cast<int>(sc_lane), static_cast<int>(8u + (lane >> 2)), 32)));
-                const float gs2 = hix2_h_bits2f(static_cast<uint16_t>(__shfl(static_cast<int>(sc_lane), static_cast<int>(16u + (lane >> 2)), 32)));
-                const mtp_u32x4 wv0 = __builtin_nontemporal_load(w4_r + lane);
-                const mtp_u32x4 wv1 = __builtin_nontemporal_load(w4_r + 32u + lane);
-                mtp_u32x4 wv2 = {};
-                if (lane < 16u) wv2 = __builtin_nontemporal_load(w4_r + 64u + lane);
-                float row_acc = 0.0f;
-                const uint32_t idx0 = lane * 8u;
-                accum_group(wv0[0], wv0[1], *reinterpret_cast<const uint4*>(&s_u.lm.s_x_u32[idx0]), gs0, row_acc);
-                accum_group(wv0[2], wv0[3], *reinterpret_cast<const uint4*>(&s_u.lm.s_x_u32[idx0 + 4u]), gs0, row_acc);
-                const uint32_t idx1 = (32u + lane) * 8u;
-                accum_group(wv1[0], wv1[1], *reinterpret_cast<const uint4*>(&s_u.lm.s_x_u32[idx1]), gs1, row_acc);
-                accum_group(wv1[2], wv1[3], *reinterpret_cast<const uint4*>(&s_u.lm.s_x_u32[idx1 + 4u]), gs1, row_acc);
-                if (lane < 16u) {
-                    const uint32_t idx2 = (64u + lane) * 8u;
-                    accum_group(wv2[0], wv2[1], *reinterpret_cast<const uint4*>(&s_u.lm.s_x_u32[idx2]), gs2, row_acc);
-                    accum_group(wv2[2], wv2[3], *reinterpret_cast<const uint4*>(&s_u.lm.s_x_u32[idx2 + 4u]), gs2, row_acc);
+            if (global_wave < vocab_loc) {
+                G_CPTR(mtp_u32x4) w4_c = w4_base + static_cast<uint64_t>(global_wave) * 80u;
+                G_CPTR(uint16_t) sc_c = sc_base + static_cast<uint64_t>(global_wave) * 20u;
+                uint32_t sc_cur = (lane < 20u) ? static_cast<uint32_t>(sc_c[lane]) : 0u;
+                mtp_u32x4 wv0_cur = __builtin_nontemporal_load(w4_c + lane);
+                mtp_u32x4 wv1_cur = __builtin_nontemporal_load(w4_c + 32u + lane);
+                mtp_u32x4 wv2_cur = {};
+                if (lane < 16u) wv2_cur = __builtin_nontemporal_load(w4_c + 64u + lane);
+
+                #pragma nounroll
+                for (uint32_t row = global_wave; row < vocab_loc; row += total_waves) {
+                    const uint32_t row_nxt = row + total_waves;
+                    const bool has_nxt = (row_nxt < vocab_loc);
+                    uint32_t sc_nxt = 0u;
+                    mtp_u32x4 wv0_nxt = {};
+                    mtp_u32x4 wv1_nxt = {};
+                    if (has_nxt) {
+                        G_CPTR(mtp_u32x4) w4_n = w4_base + static_cast<uint64_t>(row_nxt) * 80u;
+                        G_CPTR(uint16_t) sc_n = sc_base + static_cast<uint64_t>(row_nxt) * 20u;
+                        if (lane < 20u) sc_nxt = static_cast<uint32_t>(sc_n[lane]);
+                        wv0_nxt = __builtin_nontemporal_load(w4_n + lane);
+                        wv1_nxt = __builtin_nontemporal_load(w4_n + 32u + lane);
+                    }
+                    // All 3 __shfl calls execute with full wave active before any lane < 16u branch.
+                    const float gs0 = hix2_h_bits2f(static_cast<uint16_t>(__shfl(static_cast<int>(sc_cur), static_cast<int>(lane >> 2), 32)));
+                    const float gs1 = hix2_h_bits2f(static_cast<uint16_t>(__shfl(static_cast<int>(sc_cur), static_cast<int>(8u + (lane >> 2)), 32)));
+                    const float gs2 = hix2_h_bits2f(static_cast<uint16_t>(__shfl(static_cast<int>(sc_cur), static_cast<int>(16u + (lane >> 2)), 32)));
+                    float row_acc = 0.0f;
+                    const uint32_t idx0 = lane * 8u;
+                    accum_group(wv0_cur[0], wv0_cur[1], *reinterpret_cast<const uint4*>(&s_u.lm.s_x_u32[idx0]), gs0, row_acc);
+                    accum_group(wv0_cur[2], wv0_cur[3], *reinterpret_cast<const uint4*>(&s_u.lm.s_x_u32[idx0 + 4u]), gs0, row_acc);
+                    const uint32_t idx1 = (32u + lane) * 8u;
+                    accum_group(wv1_cur[0], wv1_cur[1], *reinterpret_cast<const uint4*>(&s_u.lm.s_x_u32[idx1]), gs1, row_acc);
+                    accum_group(wv1_cur[2], wv1_cur[3], *reinterpret_cast<const uint4*>(&s_u.lm.s_x_u32[idx1 + 4u]), gs1, row_acc);
+                    mtp_u32x4 wv2_nxt = {};
+                    if (has_nxt && lane < 16u) {
+                        G_CPTR(mtp_u32x4) w4_n = w4_base + static_cast<uint64_t>(row_nxt) * 80u;
+                        wv2_nxt = __builtin_nontemporal_load(w4_n + 64u + lane);
+                    }
+                    if (lane < 16u) {
+                        const uint32_t idx2 = (64u + lane) * 8u;
+                        accum_group(wv2_cur[0], wv2_cur[1], *reinterpret_cast<const uint4*>(&s_u.lm.s_x_u32[idx2]), gs2, row_acc);
+                        accum_group(wv2_cur[2], wv2_cur[3], *reinterpret_cast<const uint4*>(&s_u.lm.s_x_u32[idx2 + 4u]), gs2, row_acc);
+                    }
+                    finish_row(row, row_acc);
+                    sc_cur = sc_nxt;
+                    wv0_cur = wv0_nxt;
+                    wv1_cur = wv1_nxt;
+                    wv2_cur = wv2_nxt;
                 }
-                finish_row(row, row_acc);
             }
         } else {
             #pragma nounroll

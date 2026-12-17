@@ -9058,8 +9058,9 @@ __device__ __forceinline__ void qwen4_megakernel_body(
                     const uint32_t ab0 = hix2_load_u32_glc(reinterpret_cast<G_CPTR(uint32_t)>(reg0_gen + HIX2_MEGA_ABORT_BYTE_OFF));
                     const uint32_t ab_moe = hix2_load_u32_glc(reinterpret_cast<G_CPTR(uint32_t)>(reg0_gen + kHix2Qwen4VerifyMoeBarrierOff + HIX2_MEGA_ABORT_BYTE_OFF));
                     const uint32_t ab_qsa = hix2_load_u32_glc(reinterpret_cast<G_CPTR(uint32_t)>(reg0_gen + 3072ull + HIX2_MEGA_ABORT_BYTE_OFF));
+                    const uint32_t ab_lm = hix2_load_u32_glc(reinterpret_cast<G_CPTR(uint32_t)>(st->barrier_gen_va + HIX2_MEGA_ABORT_BYTE_OFF));
                     const uint32_t prev_st = __hip_atomic_load(&pkt_p->status, __ATOMIC_ACQUIRE, __HIP_MEMORY_SCOPE_SYSTEM);
-                    return ((ab0 | ab_moe | ab_qsa) != 0u) || (prev_st != HIX2_QWEN4_STEP_STATUS_OK);
+                    return ((ab0 | ab_moe | ab_qsa | ab_lm) != 0u) || (prev_st != HIX2_QWEN4_STEP_STATUS_OK);
                 }
             };
             if (!need_full) {

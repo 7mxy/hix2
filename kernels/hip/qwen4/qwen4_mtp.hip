@@ -52,12 +52,12 @@ __device__ __forceinline__ void mtp_moe_gate_up_swiglu_impl(
             for (; kw + 32u < n_v4_w; kw += 64u) {
                 const uint4 gv0 = hix2_kir_w8::load_u4_slc(wg4 + kw);
                 const uint4 uv0 = hix2_kir_w8::load_u4_slc(wu4 + kw);
-                const uint4 gv1 = hix2_kir_w8::load_u4_slc(wg4 + kw + 32u);
-                const uint4 uv1 = hix2_kir_w8::load_u4_slc(wu4 + kw + 32u);
                 const uint4 xa0 = x4[kw * 2u + 0u];
                 const uint4 xb0 = x4[kw * 2u + 1u];
                 acc_g = hix2_kir_w8::dot_w8_u4_x2(gv0, xa0, xb0, acc_g);
                 acc_u = hix2_kir_w8::dot_w8_u4_x2(uv0, xa0, xb0, acc_u);
+                const uint4 gv1 = hix2_kir_w8::load_u4_slc(wg4 + kw + 32u);
+                const uint4 uv1 = hix2_kir_w8::load_u4_slc(wu4 + kw + 32u);
                 const uint4 xa1 = x4[(kw + 32u) * 2u + 0u];
                 const uint4 xb1 = x4[(kw + 32u) * 2u + 1u];
                 acc_g = hix2_kir_w8::dot_w8_u4_x2(gv1, xa1, xb1, acc_g);

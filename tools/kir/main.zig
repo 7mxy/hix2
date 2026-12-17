@@ -3,7 +3,7 @@
 //!   kir check-isa --hsaco <path> --kernel <name> --max-vgprs <n> [options]
 //!   kir verify-isa (--asm <path> | --hsaco <path>) [--kernel <name>] [--mcpu <arch>] [--check-p2p] [--json]
 //!   kir verify-graph [--root <dir>] [--json]
-//!   kir pareto [--arch <arch>] [--op dense_gemm|hi2_v5|hi2_v6|hi4] [--m <n>] [--n <n>] [--k <n>] [--num-cus <n>] [--top-k <n>] [--json]
+//!   kir pareto [--arch <arch>] [--op dense_gemm|hi2_v4|hi2_v5|hi2_v6|hi4] [--m <n>] [--n <n>] [--k <n>] [--num-cus <n>] [--top-k <n>] [--json]
 
 const std = @import("std");
 pub const targets = @import("targets.zig");
@@ -494,7 +494,7 @@ fn cmdPareto(
         } else if (std.mem.eql(u8, arg, "--json")) {
             json_mode = true;
         } else if (std.mem.eql(u8, arg, "--help") or std.mem.eql(u8, arg, "-h")) {
-            try out.writeAll("Usage: kir pareto [--arch <gfx1030|gfx1100|...>] [--op dense_gemm|hi2_v5|hi2_v6|hi4] [--m <n>] [--n <n>] [--k <n>] [--num-cus <n>] [--top-k <n>] [--json]\n");
+            try out.writeAll("Usage: kir pareto [--arch <gfx1030|gfx1100|...>] [--op dense_gemm|hi2_v4|hi2_v5|hi2_v6|hi4] [--m <n>] [--n <n>] [--k <n>] [--num-cus <n>] [--top-k <n>] [--json]\n");
             return 0;
         } else {
             try err_w.print("Unknown pareto flag: {s}\n", .{arg});
@@ -507,7 +507,7 @@ fn cmdPareto(
         return 2;
     };
     const op = planner.parseQuantOp(op_str) orelse {
-        try err_w.print("Unsupported --op: {s} (expected dense_gemm, hi2_v5, hi2_v6, or hi4)\n", .{op_str});
+        try err_w.print("Unsupported --op: {s} (expected dense_gemm, hi2_v4, hi2_v5, hi2_v6, or hi4)\n", .{op_str});
         return 2;
     };
     const target = targets.specFor(arch_id);
@@ -839,6 +839,7 @@ test "emit matches repo hix2_arch_spec.h, src/gpu/arch_spec.zig, and dense_gemm.
 
 test "quant-family pareto enumeration and scoring across gfx1030, gfx1100, and gfx1201" {
     try std.testing.expectEqual(planner.QuantOp.dense_gemm, planner.parseQuantOp("dense_gemm").?);
+    try std.testing.expectEqual(planner.QuantOp.hi2_v4, planner.parseQuantOp("hi2_v4").?);
     try std.testing.expectEqual(planner.QuantOp.hi2_v5, planner.parseQuantOp("hi2_v5").?);
     try std.testing.expectEqual(planner.QuantOp.hi2_v6, planner.parseQuantOp("hi2_v6").?);
     try std.testing.expectEqual(planner.QuantOp.fitq, planner.parseQuantOp("fitq").?);
@@ -849,13 +850,14 @@ test "quant-family pareto enumeration and scoring across gfx1030, gfx1100, and g
     var gfx1100_top_score: f64 = 0.0;
     for ([_]targets.ArchId{ .gfx1030, .gfx1100, .gfx1201 }) |aid| {
         const tgt = targets.specFor(aid);
-        for ([_]planner.QuantOp{ .hi2_v5, .hi2_v6, .fitq }) |op| {
+        for ([_]planner.QuantOp{ .hi2_v4, .hi2_v5, .hi2_v6, .fitq }) |op| {
             var pool = try planner.enumerateQuantCandidates(std.testing.allocator, tgt, op, 512, 4096, 4096, tgt.default_cus);
             defer pool.deinit(std.testing.allocator);
             try std.testing.expect(pool.schedules.len > 0);
             try std.testing.expectEqual(pool.schedules.len, pool.enumerated);
             for (pool.schedules) |sc| {
                 const expected_scheme: planner.QuantScheme = switch (op) {
+                    .hi2_v4 => .hi2_v4,
                     .hi2_v5 => .hi2_v5,
                     .hi2_v6 => .hi2_v6,
                     .fitq => .fitq,
@@ -865,6 +867,10 @@ test "quant-family pareto enumeration and scoring across gfx1030, gfx1100, and g
                 try std.testing.expect(sc.vgpr_estimate > sc.quant.extraVgprs());
                 if (op == .fitq and sc.problem.bm >= 32) {
                     const expected_mma: planner.MmaOp = if (tgt.has_wmma_i8) .wmma_i8 else .dot4_i8;
+                    try std.testing.expectEqual(expected_mma, sc.mma_op);
+                }
+                if (op == .hi2_v4 and !sc.quant.use_sdot4) {
+                    const expected_mma: planner.MmaOp = if (sc.problem.bm >= 32 and tgt.has_wmma_f16) .wmma_f16 else .dot2_f16;
                     try std.testing.expectEqual(expected_mma, sc.mma_op);
                 }
             }

@@ -75,6 +75,7 @@ pub const TileProblem = struct {
 
 pub const QuantScheme = enum {
     none,
+    hi2_v4,
     hi2_v5,
     hi2_v6,
     fitq,
@@ -84,6 +85,7 @@ pub const QuantScheme = enum {
 
 pub const QuantOp = enum {
     dense_gemm,
+    hi2_v4,
     hi2_v5,
     hi2_v6,
     fitq,
@@ -96,6 +98,7 @@ pub const QuantOp = enum {
 
 pub fn parseQuantOp(raw: []const u8) ?QuantOp {
     if (std.mem.eql(u8, raw, "dense_gemm")) return .dense_gemm;
+    if (std.mem.eql(u8, raw, "hi2_v4")) return .hi2_v4;
     if (std.mem.eql(u8, raw, "hi2_v5")) return .hi2_v5;
     if (std.mem.eql(u8, raw, "hi2_v6")) return .hi2_v6;
     if (std.mem.eql(u8, raw, "fitq")) return .fitq;
@@ -942,6 +945,31 @@ const QuantKernelDef = struct {
     srp_override: u32 = 0,
 };
 
+const V4_A8_DECODER = QuantDecoderSpec{
+    .scheme = .hi2_v4,
+    .bits = 3,
+    .group_size = 0,
+    .hadamard_len = 128,
+    .use_sdot4 = true,
+    .use_lut = true,
+};
+
+const V4_A16_DECODER = QuantDecoderSpec{
+    .scheme = .hi2_v4,
+    .bits = 3,
+    .group_size = 0,
+    .hadamard_len = 128,
+    .use_sdot4 = false,
+    .use_lut = true,
+};
+
+const HI2_V4_KERNELS = [_]QuantKernelDef{
+    .{ .name = "hix2_hi2_gemv_f16", .kind = .gemv, .threads = 64, .bm = 4, .bn = 64, .bk = 128, .tm = 1, .tn = 4, .lds_bytes = 2048, .base_vgprs = 56, .decoder = V4_A16_DECODER },
+    .{ .name = "hix2_moe_prefill_a8_v8", .kind = .gemm, .threads = 128, .bm = 32, .bn = 512, .bk = 128, .tm = 4, .tn = 32, .lds_bytes = 9472, .base_vgprs = 200, .decoder = V4_A8_DECODER },
+    .{ .name = "hix2_moe_prefill_a8_bm16", .kind = .gemm, .threads = 128, .bm = 16, .bn = 512, .bk = 128, .tm = 2, .tn = 32, .lds_bytes = 5248, .base_vgprs = 112, .decoder = V4_A8_DECODER },
+    .{ .name = "hix2_moe_prefill_a16", .kind = .gemm, .threads = 128, .bm = 32, .bn = 256, .bk = 128, .tm = 4, .tn = 16, .nbuf = 1, .lds_bytes = 10880, .base_vgprs = 112, .decoder = V4_A16_DECODER },
+};
+
 const V5_DECODER = QuantDecoderSpec{
     .scheme = .hi2_v5,
     .bits = 8,
@@ -1096,6 +1124,7 @@ pub fn enumerateQuantCandidates(
     num_cus: ?u32,
 ) !EnumeratedPool {
     const defs: []const QuantKernelDef = switch (op) {
+        .hi2_v4 => &HI2_V4_KERNELS,
         .hi2_v5 => &HI2_V5_KERNELS,
         .hi2_v6 => &HI2_V6_KERNELS,
         .fitq => &FITQ_KERNELS,
@@ -1113,7 +1142,12 @@ pub fn enumerateQuantCandidates(
 
         const threads = if (target.family != .rdna2 and def.threads_rdna3 != 0) def.threads_rdna3 else def.threads;
         const lds_bytes = if (target.family != .rdna2 and def.lds_rdna3_bytes != 0) def.lds_rdna3_bytes else def.lds_bytes;
-        const dtype: Dtype = if (def.decoder.scheme == .i4) .i4 else .i8;
+        const dtype: Dtype = if (def.decoder.scheme == .i4)
+            .i4
+        else if (def.decoder.scheme == .hi2_v4 and !def.decoder.use_sdot4)
+            .f16
+        else
+            .i8;
         const prob = TileProblem{
             .name = def.name,
             .bm = def.bm,
@@ -1139,8 +1173,11 @@ pub fn enumerateQuantCandidates(
         const occ = calcWave32Occupancy(target, vgpr_estimate);
         const waves = @max(@as(u32, 1), threads / target.wave_size);
         const mma_op: MmaOp = switch (def.kind) {
-            .gemv => .dot4_i8,
-            .gemm => if (target.has_wmma_i8 and prob.bm >= 32 and prob.bn >= 32 and prob.bk >= 16) .wmma_i8 else .dot4_i8,
+            .gemv => if (dtype == .f16) .dot2_f16 else .dot4_i8,
+            .gemm => if (dtype == .i4)
+                (if (target.has_wmma_i8 and prob.bm >= 32 and prob.bn >= 32 and prob.bk >= 16) .wmma_i8 else .dot4_i8)
+            else
+                selectMmaOp(prob, target) catch .dot4_i8,
         };
 
         const waves_per_cu_cap = occ.waves_per_simd * target.simds_per_cu;

@@ -167,7 +167,9 @@ __device__ __forceinline__ void hix2_qwen4_hc_down_f16(
                     G_CPTR(uint4) w4 = reinterpret_cast<G_CPTR(uint4)>(
                         w_base_va + static_cast<uint64_t>(wr) * HCH * 2ull);
                     for (uint32_t p = lane; p < nv4; p += 32u) {
-                        const uint4 xv = kLds ? lds_x4[p] : sh4[p];
+                        uint4 xv;
+                        if constexpr (kLds) xv = lds_x4[p];
+                        else xv = sh4[p];
                         const uint4 wv = hix2_load_u4_slc(&w4[p]);
                         acc = hix2_dot2_u32(xv.x, wv.x, acc);
                         acc = hix2_dot2_u32(xv.y, wv.y, acc);

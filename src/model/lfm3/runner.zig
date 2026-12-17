@@ -27,88 +27,10 @@ fn a8SimEnabled() bool {
     return a8_sim.enabled();
 }
 
-// HI4 v0 kernel argument layouts (kernels/hip/common/hix2_kir_quant.h).
-const Hi4GemmArgs = extern struct {
-    wq_va: u64,
-    s1_va: u64,
-    s2_va: u64,
-    sumq_va: u64,
-    aq_va: u64,
-    sa_va: u64,
-    zp_va: u64,
-    out_va: u64,
-    esc_x_va: u64,
-    esc_w8_va: u64,
-    esc_scale_va: u64,
-    m_tokens: u32,
-    n_rows: u32,
-    k_cols: u32,
-    ldo: u32,
-    out_f32: u32,
-    group: u32,
-    n_esc_cols: u32,
-    pad: u32,
-};
-const Hi4ActQuantArgs = extern struct {
-    x_va: u64,
-    signs_va: u64,
-    aq_va: u64,
-    sa_va: u64,
-    zp_va: u64,
-    m_tokens: u32,
-    k_cols: u32,
-    n_blocks: u32,
-    group: u32,
-    qad: u32,
-    n_esc_cols: u32,
-    pad0: u32,
-    pad1: u32,
-    esc_cols_va: u64,
-    esc_x_va: u64,
-};
-const Hi4GemvArgs = extern struct {
-    wq_va: u64,
-    s1_va: u64,
-    s2_va: u64,
-    sumq_va: u64,
-    aq_va: u64,
-    sa_va: u64,
-    zp_va: u64,
-    out_va: u64,
-    m_tokens: u32,
-    n_rows: u32,
-    k_cols: u32,
-    ldo: u32,
-    group: u32,
-    out_f32: u32,
-    pad0: u32,
-    pad1: u32,
-};
-
-const Hi4EscRowsGemmArgs = extern struct {
-    esc_rows_va: u64,
-    esc_w8_va: u64,
-    esc_sumq_va: u64,
-    s1_va: u64,
-    s2_va: u64,
-    aq_va: u64,
-    sa_va: u64,
-    zp_va: u64,
-    out_va: u64,
-    m_tokens: u32,
-    n_esc_rows: u32,
-    n_rows: u32,
-    k_cols: u32,
-    ldo: u32,
-    out_f32: u32,
-    group: u32,
-    pad: u32,
-};
-comptime {
-    if (@sizeOf(Hi4GemmArgs) != 120) @compileError("Hi4GemmArgs size");
-    if (@sizeOf(Hi4ActQuantArgs) != 88) @compileError("Hi4ActQuantArgs size");
-    if (@sizeOf(Hi4EscRowsGemmArgs) != 104) @compileError("Hi4EscRowsGemmArgs size");
-}
+const Hi4GemmArgs = abi.Hix2Hi4GemmArgs;
+const Hi4ActQuantArgs = abi.Hix2Hi4ActQuantArgs;
+const Hi4GemvArgs = abi.Hix2Hi4GemvArgs;
+const Hi4EscRowsGemmArgs = abi.Hix2Hi4EscRowsGemmArgs;
 
 pub const Hi4Mat = struct {
     wq: u64,
@@ -968,8 +890,8 @@ pub const Runner = struct {
             .group = h.group,
             .qad = 0,
             .n_esc_cols = h.n_esc_cols,
-            .pad0 = 0,
-            .pad1 = 0,
+            ._pad0 = 0,
+            ._pad1 = 0,
             .esc_cols_va = h.esc_cols,
             .esc_x_va = esc_x,
         };
@@ -1006,8 +928,8 @@ pub const Runner = struct {
             .ldo = n_rows,
             .group = h.group,
             .out_f32 = 0,
-            .pad0 = 0,
-            .pad1 = 0,
+            ._pad0 = 0,
+            ._pad1 = 0,
         };
         try self.submit(kern, .{ (n_rows + 127) / 128, (m + 63) / 64, 1 }, .{ 256, 1, 1 }, &args);
     }
@@ -1030,8 +952,8 @@ pub const Runner = struct {
             .ldo = n_rows,
             .group = h.group,
             .out_f32 = 0,
-            .pad0 = 0,
-            .pad1 = 0,
+            ._pad0 = 0,
+            ._pad1 = 0,
         };
         try self.submit(kern, .{ (n_rows + 7) / 8, (m + 31) / 32, 1 }, .{ 256, 1, 1 }, &args);
     }
@@ -1054,8 +976,8 @@ pub const Runner = struct {
             .ldo = n_rows,
             .group = h.group,
             .out_f32 = 0,
-            .pad0 = 0,
-            .pad1 = 0,
+            ._pad0 = 0,
+            ._pad1 = 0,
         };
         try self.submit(kern, .{ (n_rows + 7) / 8, 1, 1 }, .{ 256, 1, 1 }, &args);
     }
@@ -1082,7 +1004,7 @@ pub const Runner = struct {
             .out_f32 = 0,
             .group = h.group,
             .n_esc_cols = h.n_esc_cols,
-            .pad = 0,
+            ._pad = 0,
         };
         try self.submit(kern, .{ (n_rows + 31) / 32, (m + 31) / 32, 1 }, .{ 256, 1, 1 }, &args);
     }
@@ -1106,7 +1028,7 @@ pub const Runner = struct {
             .ldo = n_rows,
             .out_f32 = 0,
             .group = h.group,
-            .pad = 0,
+            ._pad = 0,
         };
         try self.submit(kern, .{ (h.n_esc_rows + 31) / 32, (m + 31) / 32, 1 }, .{ 256, 1, 1 }, &args);
     }

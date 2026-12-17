@@ -390,6 +390,25 @@ struct Hix2Hi4GemmArgs {
     uint32_t _pad;
 };
 
+struct Hix2Hi4GemvArgs {
+    uint64_t wq_va;
+    uint64_t s1_va;
+    uint64_t s2_va;
+    uint64_t sumq_va;
+    uint64_t aq_va;
+    uint64_t sa_va;
+    uint64_t zp_va;
+    uint64_t out_va;
+    uint32_t m_tokens;
+    uint32_t n_rows;
+    uint32_t k_cols;
+    uint32_t ldo;
+    uint32_t group;
+    uint32_t out_f32;
+    uint32_t _pad0;
+    uint32_t _pad1;
+};
+
 struct Hix2Hi4PrepSumsArgs {
     uint64_t wq_va;    /* int32 [n_rows, k_cols/8] */
     uint64_t sumq_va;  /* int32 [n_rows, k_cols/group] out */
@@ -683,6 +702,7 @@ static_assert(sizeof(struct Hix2Hi2V6Desc) == 104, "Hix2Hi2V6Desc size");
 static_assert(sizeof(struct Hix2V6MulRowScaleArgs) == 32, "Hix2V6MulRowScaleArgs size");
 static_assert(sizeof(struct Hix2V6MulRowScaleMoeArgs) == 40, "Hix2V6MulRowScaleMoeArgs size");
 static_assert(sizeof(struct Hix2Hi4GemmArgs) == 120, "Hix2Hi4GemmArgs size");
+static_assert(sizeof(struct Hix2Hi4GemvArgs) == 96, "Hix2Hi4GemvArgs size");
 static_assert(sizeof(struct Hix2Hi4PrepSumsArgs) == 32, "Hix2Hi4PrepSumsArgs size");
 static_assert(sizeof(struct Hix2Hi4ActQuantArgs) == 88, "Hix2Hi4ActQuantArgs size");
 static_assert(sizeof(struct Hix2Hi4EscRowsGemmArgs) == 104, "Hix2Hi4EscRowsGemmArgs size");

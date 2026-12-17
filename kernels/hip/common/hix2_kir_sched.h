@@ -153,6 +153,69 @@ __device__ __forceinline__ void kir_load_tile_ab(
     }
 }
 
+template <class P, int AuxA = 0, int AuxB1 = 0, int AuxB2 = 0, bool KTailed = true>
+__device__ __forceinline__ void kir_load_tile_abb(
+    const __amdgpu_buffer_rsrc_t& rsa,
+    const __amdgpu_buffer_rsrc_t& rsb1,
+    const __amdgpu_buffer_rsrc_t& rsb2,
+    const uint32_t (&aoff)[P::A_PER_T],
+    const uint32_t (&boff)[P::B_PER_T],
+    u32x4 (&ra)[P::A_PER_T],
+    u32x4 (&rb1)[P::B_PER_T],
+    u32x4 (&rb2)[P::B_PER_T],
+    int tid,
+    int kt,
+    int K,
+    bool k_tail) {
+    const uint32_t kb = static_cast<uint32_t>(kt * P::BK * 2);
+    #pragma unroll
+    for (int v = 0; v < P::A_PER_T; ++v) {
+        if (P::A_PER_T * P::T == P::A_CHUNKS || tid + v * P::T < P::A_CHUNKS) {
+            const int kc = ((tid + v * P::T) % P::CPR) * P::CH;
+            const bool ok = !KTailed || !k_tail || (kt * P::BK + kc < K);
+            ra[v] = kir_buffer_load_b128<AuxA>(rsa, aoff[v], kb, ok);
+        }
+    }
+    #pragma unroll
+    for (int v = 0; v < P::B_PER_T; ++v) {
+        if (P::B_PER_T * P::T == P::B_CHUNKS || tid + v * P::T < P::B_CHUNKS) {
+            const int kc = ((tid + v * P::T) % P::CPR) * P::CH;
+            const bool ok = !KTailed || !k_tail || (kt * P::BK + kc < K);
+            rb1[v] = kir_buffer_load_b128<AuxB1>(rsb1, boff[v], kb, ok);
+            rb2[v] = kir_buffer_load_b128<AuxB2>(rsb2, boff[v], kb, ok);
+        }
+    }
+}
+
+template <class P>
+__device__ __forceinline__ void kir_store_tile_a_lds(
+    char* as,
+    const u32x4 (&ra)[P::A_PER_T],
+    int tid) {
+    #pragma unroll
+    for (int v = 0; v < P::A_PER_T; ++v) {
+        const int c = tid + v * P::T;
+        if (P::A_PER_T * P::T == P::A_CHUNKS || c < P::A_CHUNKS) {
+            *reinterpret_cast<u32x4*>(as + P::store_off(c / P::CPR, c % P::CPR)) = ra[v];
+        }
+    }
+}
+
+template <class P>
+__device__ __forceinline__ void kir_store_b_chunk_lds(
+    char* dst,
+    const u32x4& q) {
+#if defined(HIX2_RDNA3)
+    *reinterpret_cast<u32x4*>(dst) = q;
+#else
+    if constexpr (P::BROT == 0) {
+        *reinterpret_cast<u32x4*>(dst) = q;
+    } else {
+        *reinterpret_cast<u32x4*>(dst) = u32x4{q[1], q[0], q[3], q[2]};
+    }
+#endif
+}
+
 template <class P>
 __device__ __forceinline__ void kir_store_tile_ab_lds(
     char* lds_base,
@@ -162,28 +225,36 @@ __device__ __forceinline__ void kir_store_tile_ab_lds(
     int tid) {
     char* as = lds_base + buf * P::STAGE * 2;
     char* bs = as + P::A_LDS * 2;
-    #pragma unroll
-    for (int v = 0; v < P::A_PER_T; ++v) {
-        const int c = tid + v * P::T;
-        if (P::A_PER_T * P::T == P::A_CHUNKS || c < P::A_CHUNKS) {
-            *reinterpret_cast<u32x4*>(as + P::store_off(c / P::CPR, c % P::CPR)) = ra[v];
-        }
-    }
+    kir_store_tile_a_lds<P>(as, ra, tid);
     #pragma unroll
     for (int v = 0; v < P::B_PER_T; ++v) {
         const int c = tid + v * P::T;
         if (P::B_PER_T * P::T == P::B_CHUNKS || c < P::B_CHUNKS) {
-            char* dst = bs + P::store_off(c / P::CPR, c % P::CPR);
-#if defined(HIX2_RDNA3)
-            *reinterpret_cast<u32x4*>(dst) = rb[v];
-#else
-            if constexpr (P::BROT == 0) {
-                *reinterpret_cast<u32x4*>(dst) = rb[v];
-            } else {
-                const u32x4 q = rb[v];
-                *reinterpret_cast<u32x4*>(dst) = u32x4{q[1], q[0], q[3], q[2]};
-            }
-#endif
+            kir_store_b_chunk_lds<P>(bs + P::store_off(c / P::CPR, c % P::CPR), rb[v]);
+        }
+    }
+}
+
+template <class P>
+__device__ __forceinline__ void kir_store_tile_abb_lds(
+    char* lds_base,
+    int buf,
+    const u32x4 (&ra)[P::A_PER_T],
+    const u32x4 (&rb1)[P::B_PER_T],
+    const u32x4 (&rb2)[P::B_PER_T],
+    int tid) {
+    constexpr int kStageAbb = P::A_LDS + 2 * P::B_LDS;
+    char* as = lds_base + buf * kStageAbb * 2;
+    char* b1s = as + P::A_LDS * 2;
+    char* b2s = b1s + P::B_LDS * 2;
+    kir_store_tile_a_lds<P>(as, ra, tid);
+    #pragma unroll
+    for (int v = 0; v < P::B_PER_T; ++v) {
+        const int c = tid + v * P::T;
+        if (P::B_PER_T * P::T == P::B_CHUNKS || c < P::B_CHUNKS) {
+            const int off = P::store_off(c / P::CPR, c % P::CPR);
+            kir_store_b_chunk_lds<P>(b1s + off, rb1[v]);
+            kir_store_b_chunk_lds<P>(b2s + off, rb2[v]);
         }
     }
 }

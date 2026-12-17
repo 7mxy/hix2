@@ -13,7 +13,6 @@ const hix2pack = @import("../../loader/hix2pack.zig");
 const qwen4_test = @import("test_ops.zig");
 const prefill_heuristics = @import("../prefill_heuristics.zig");
 const p2p_tp = @import("../../sched/p2p_tp.zig");
-const dense_gemm = @import("../dense_gemm.zig");
 const pack_qwen4 = @import("pack.zig");
 const pack_qwen4_test = @import("pack_test.zig");
 const types = @import("types.zig");
@@ -63,136 +62,7 @@ const FlashNextTp4 = struct {
     const p2p_ag_cols_large: usize = 640; // 5.24 MB/rank
 };
 
-const BenchKernels = struct {
-    fwht_quant_i8: hal.KernelDesc,
-    v6_gemm_bm64_bn128_plain8: hal.KernelDesc,
-    v6_gemm_bm64_bn128_cid9: hal.KernelDesc,
-    v6_gemm_bm64_bn128: hal.KernelDesc,
-    v6_gemm_bm32_bn128_cid9: hal.KernelDesc,
-    v6_gemm_bm32_bn128: hal.KernelDesc,
-    v6_gemm_bm16: hal.KernelDesc,
-    v6_gemv_m6: hal.KernelDesc,
-    v6_unrot_out_128_moe: hal.KernelDesc,
-    moe_sort_hist: hal.KernelDesc,
-    moe_sort_scatter: hal.KernelDesc,
-    moe_unrot_swiglu_fwht_v6_i8: hal.KernelDesc,
-    moe_combine_ep: hal.KernelDesc,
-    moe_unrot_combine_ep: hal.KernelDesc,
-    hc_up_gate_mix_64x64: hal.KernelDesc,
-    hc_quant_rows_i8: hal.KernelDesc,
-    hc_up_gate_mix_64x64_i8: hal.KernelDesc,
-    hc_up_gate_mix_64x128_i8: hal.KernelDesc,
-    hc_up_gate_mix_64x128_i8_shat8: hal.KernelDesc,
-    hc_down_silu_inj: hal.KernelDesc,
-    hc_up_gate_mix: hal.KernelDesc,
-    hc_combine_norm: hal.KernelDesc,
-    hc_combine_norm_quant_inj: hal.KernelDesc,
-    hc_silu_div: hal.KernelDesc,
-    hc_inj: hal.KernelDesc,
-    hc_down_silu_inj_64x64_i8: hal.KernelDesc,
-    hc_down_silu_inj_64x32_i8: hal.KernelDesc,
-    hc_down_silu_inj_64x64_4w_i8: hal.KernelDesc,
-    hc_down_silu_inj_32x64_i8: hal.KernelDesc,
-    hc_down_silu_inj_64x128_i8: hal.KernelDesc,
-    hc_down_splitk_64x64_i8: hal.KernelDesc,
-    hc_down_splitk_64x80_i8: hal.KernelDesc,
-    hc_down_splitk_64x128_i8: hal.KernelDesc,
-    hc_down_splitk_reduce_f16: hal.KernelDesc,
-    hc_inj_i8: hal.KernelDesc,
-    copy_bytes_u32: hal.KernelDesc,
-    dense_gemm: dense_gemm.Kernels,
-    gdn_recurrence: hal.KernelDesc,
-    gdn_chunk_prep_32: hal.KernelDesc,
-    gdn_chunk_scan_32: hal.KernelDesc,
-    qsa_attn_prefill_bm16: hal.KernelDesc,
-    qsa_attn_prefill_bm16_p1: hal.KernelDesc,
-    qsa_attn_prefill_bm16_p1_split: hal.KernelDesc,
-    qsa_attn_reduce: hal.KernelDesc,
-    qsa_idx_score_gemm: hal.KernelDesc,
-    qsa_idx_topk_select: hal.KernelDesc,
-    mtp_dense_w8a16: hal.KernelDesc,
-    mtp_dense_gate_up_swiglu_w8a16: hal.KernelDesc,
-    mtp_embed_gemma_norm: hal.KernelDesc,
-    mtp_gemma_rmsnorm: hal.KernelDesc,
-    embed_int8: hal.KernelDesc,
-    mtp_moe_gate_up_w8a16: hal.KernelDesc,
-    mtp_moe_down_w8a16: hal.KernelDesc,
-    moe_combine: hal.KernelDesc,
-    mtp_q4_lm_argmax_part: hal.KernelDesc,
-    mtp_swiglu: hal.KernelDesc,
-    qsa_idx_topk: hal.KernelDesc,
-
-    fn load(allocator: std.mem.Allocator, io: std.Io, device: hal.DeviceHAL, hsaco_dir: []const u8) !BenchKernels {
-        const v5_mod = try device.loadHsacoFile(allocator, io, 0, hsaco_dir, "hi2_v5.hsaco");
-        const v6_mod = try device.loadHsacoFile(allocator, io, 0, hsaco_dir, "hi2_v6.hsaco");
-        const hc_mod = try device.loadHsacoFile(allocator, io, 0, hsaco_dir, "qwen4_hc.hsaco");
-        const gdn_mod = try device.loadHsacoFile(allocator, io, 0, hsaco_dir, "qwen4_gdn.hsaco");
-        const qsa_mod = try device.loadHsacoFile(allocator, io, 0, hsaco_dir, "qwen4_qsa.hsaco");
-        const dgemm_mod = try device.loadHsacoFile(allocator, io, 0, hsaco_dir, "dense_gemm.hsaco");
-        const moe_mod = try device.loadHsacoFile(allocator, io, 0, hsaco_dir, "qwen4_moe.hsaco");
-        const mtp_mod = try device.loadHsacoFile(allocator, io, 0, hsaco_dir, "qwen4_mtp.hsaco");
-        const common_mod = try device.loadHsacoFile(allocator, io, 0, hsaco_dir, "common_ops.hsaco");
-        return .{
-            .fwht_quant_i8 = try device.getKernel(v5_mod, "hix2_v5_fwht_quant_i8"),
-            .v6_gemm_bm64_bn128_plain8 = try device.getKernel(v6_mod, "hix2_v6_gemm_a8_bm64_bn128_plain8"),
-            .v6_gemm_bm64_bn128_cid9 = try device.getKernel(v6_mod, "hix2_v6_gemm_a8_bm64_bn128_cid9"),
-            .v6_gemm_bm64_bn128 = try device.getKernel(v6_mod, "hix2_v6_gemm_a8_bm64_bn128"),
-            .v6_gemm_bm32_bn128_cid9 = try device.getKernel(v6_mod, "hix2_v6_gemm_a8_bm32_bn128_cid9"),
-            .v6_gemm_bm32_bn128 = try device.getKernel(v6_mod, "hix2_v6_gemm_a8_bm32_bn128"),
-            .v6_gemm_bm16 = try device.getKernel(v6_mod, "hix2_v6_gemm_a8_bm16"),
-            .v6_gemv_m6 = try device.getKernel(v6_mod, "hix2_v6_gemv_a8_m6"),
-            .v6_unrot_out_128_moe = try device.getKernel(v6_mod, "hix2_v6_unrot_out_128_moe"),
-            .moe_sort_hist = try device.getKernel(moe_mod, "hix2_qwen4_moe_sort_hist"),
-            .moe_sort_scatter = try device.getKernel(moe_mod, "hix2_qwen4_moe_sort_scatter"),
-            .moe_unrot_swiglu_fwht_v6_i8 = try device.getKernel(moe_mod, "hix2_qwen4_moe_unrot_swiglu_fwht_v6_i8"),
-            .moe_combine_ep = try device.getKernel(moe_mod, "hix2_qwen4_moe_combine_ep_f16"),
-            .moe_unrot_combine_ep = try device.getKernel(moe_mod, "hix2_qwen4_moe_unrot_combine_ep_f16"),
-            .hc_up_gate_mix_64x64 = try device.getKernel(hc_mod, "hix2_qwen4_hc_up_gate_mix_64x64_f16"),
-            .hc_quant_rows_i8 = try device.getKernel(hc_mod, "hix2_qwen4_hc_quant_rows_i8"),
-            .hc_up_gate_mix_64x64_i8 = try device.getKernel(hc_mod, "hix2_qwen4_hc_up_gate_mix_64x64_i8"),
-            .hc_up_gate_mix_64x128_i8 = try device.getKernel(hc_mod, "hix2_qwen4_hc_up_gate_mix_64x128_i8"),
-            .hc_up_gate_mix_64x128_i8_shat8 = try device.getKernel(hc_mod, "hix2_qwen4_hc_up_gate_mix_64x128_i8_shat8"),
-            .hc_down_silu_inj = try device.getKernel(hc_mod, "hix2_qwen4_hc_down_silu_inj_f16"),
-            .hc_up_gate_mix = try device.getKernel(hc_mod, "hix2_qwen4_hc_up_gate_mix_f16"),
-            .hc_combine_norm = try device.getKernel(hc_mod, "hix2_qwen4_hc_combine_norm_f16"),
-            .hc_combine_norm_quant_inj = try device.getKernel(hc_mod, "hix2_qwen4_hc_combine_norm_quant_inj_f16"),
-            .hc_silu_div = try device.getKernel(hc_mod, "hix2_qwen4_hc_silu_div_f16"),
-            .hc_inj = try device.getKernel(hc_mod, "hix2_qwen4_hc_inj_f16"),
-            .hc_down_silu_inj_64x64_i8 = try device.getKernel(hc_mod, "hix2_qwen4_hc_down_silu_inj_64x64_i8"),
-            .hc_down_silu_inj_64x32_i8 = try device.getKernel(hc_mod, "hix2_qwen4_hc_down_silu_inj_64x32_i8"),
-            .hc_down_silu_inj_64x64_4w_i8 = try device.getKernel(hc_mod, "hix2_qwen4_hc_down_silu_inj_64x64_4w_i8"),
-            .hc_down_silu_inj_32x64_i8 = try device.getKernel(hc_mod, "hix2_qwen4_hc_down_silu_inj_32x64_i8"),
-            .hc_down_silu_inj_64x128_i8 = try device.getKernel(hc_mod, "hix2_qwen4_hc_down_silu_inj_64x128_i8"),
-            .hc_down_splitk_64x64_i8 = try device.getKernel(hc_mod, "hix2_qwen4_hc_down_splitk_64x64_i8"),
-            .hc_down_splitk_64x80_i8 = try device.getKernel(hc_mod, "hix2_qwen4_hc_down_splitk_64x80_i8"),
-            .hc_down_splitk_64x128_i8 = try device.getKernel(hc_mod, "hix2_qwen4_hc_down_splitk_64x128_i8"),
-            .hc_down_splitk_reduce_f16 = try device.getKernel(hc_mod, "hix2_qwen4_hc_down_splitk_reduce_f16"),
-            .hc_inj_i8 = try device.getKernel(hc_mod, "hix2_qwen4_hc_inj_i8"),
-            .copy_bytes_u32 = try device.getKernel(common_mod, "hix2_copy_bytes_u32"),
-            .dense_gemm = try dense_gemm.Kernels.load(device, dgemm_mod),
-            .gdn_recurrence = try device.getKernel(gdn_mod, "hix2_qwen4_gdn_recurrence_f32"),
-            .gdn_chunk_prep_32 = try device.getKernel(gdn_mod, "hix2_qwen4_gdn_chunk_prep_32_f32"),
-            .gdn_chunk_scan_32 = try device.getKernel(gdn_mod, "hix2_qwen4_gdn_chunk_scan_32_f32"),
-            .qsa_attn_prefill_bm16 = try device.getKernel(qsa_mod, "hix2_qwen4_qsa_attn_prefill_bm16_f16"),
-            .qsa_attn_prefill_bm16_p1 = try device.getKernel(qsa_mod, "hix2_qwen4_qsa_attn_prefill_bm16_p1_f16"),
-            .qsa_attn_prefill_bm16_p1_split = try device.getKernel(qsa_mod, "hix2_qwen4_qsa_attn_prefill_bm16_p1_split_f16"),
-            .qsa_attn_reduce = try device.getKernel(qsa_mod, "hix2_qwen4_qsa_attn_reduce_f16"),
-            .qsa_idx_score_gemm = try device.getKernel(qsa_mod, "hix2_qwen4_qsa_idx_score_gemm"),
-            .qsa_idx_topk_select = try device.getKernel(qsa_mod, "hix2_qwen4_qsa_idx_topk_select"),
-            .mtp_dense_w8a16 = try device.getKernel(mtp_mod, "hix2_qwen4_mtp_dense_w8a16"),
-            .mtp_dense_gate_up_swiglu_w8a16 = try device.getKernel(mtp_mod, "hix2_qwen4_mtp_dense_gate_up_swiglu_w8a16"),
-            .mtp_embed_gemma_norm = try device.getKernel(mtp_mod, "hix2_qwen4_mtp_embed_gemma_norm_f16"),
-            .mtp_gemma_rmsnorm = try device.getKernel(mtp_mod, "hix2_qwen4_mtp_gemma_rmsnorm_f16"),
-            .embed_int8 = try device.getKernel(moe_mod, "hix2_qwen4_embed_int8_f16"),
-            .mtp_moe_gate_up_w8a16 = try device.getKernel(mtp_mod, "hix2_qwen4_mtp_moe_gate_up_swiglu_w8a16"),
-            .mtp_moe_down_w8a16 = try device.getKernel(mtp_mod, "hix2_qwen4_mtp_moe_down_w8a16"),
-            .moe_combine = try device.getKernel(moe_mod, "hix2_qwen4_moe_combine_f16"),
-            .mtp_q4_lm_argmax_part = try device.getKernel(mtp_mod, "hix2_qwen4_mtp_q4_lm_argmax_part"),
-            .mtp_swiglu = try device.getKernel(mtp_mod, "hix2_qwen4_mtp_swiglu_f16"),
-            .qsa_idx_topk = try device.getKernel(qsa_mod, "hix2_qwen4_qsa_idx_topk"),
-        };
-    }
-};
+const BenchKernels = types.Qwen4Kernels;
 
 const BenchStats = struct {
     avg_us: f64,
@@ -781,7 +651,7 @@ fn benchHi2Group(
             .col_off = 0,
             .seed = hi2_v6.SEED_COL,
         };
-        try device.submitKernel(q, bk.fwht_quant_i8, .{ c.m, 1, 1 }, .{ 256, 1, 1 }, 0, std.mem.asBytes(&fq_args), sig);
+        try device.submitKernel(q, bk.v5_fwht_quant, .{ c.m, 1, 1 }, .{ 256, 1, 1 }, 0, std.mem.asBytes(&fq_args), sig);
         try device.waitSignal(q, sig, 10_000_000_000);
 
         const gemm_args = abi.Hix2V5GemmA8Args{
@@ -815,37 +685,37 @@ fn benchHi2Group(
 
         const disp: KernelDispatch = switch (c.kind) {
             .bm64_bn128_plain8 => .{
-                .kern = bk.v6_gemm_bm64_bn128_plain8,
+                .kern = bk.v6_gemm_a8_bm64_bn128_plain8,
                 .grid = .{ (c.n + 127) / 128, (c.m + 63) / 64, 1 },
                 .block = .{ 256, 1, 1 },
                 .args_bytes = std.mem.asBytes(&gemm_args),
             },
             .bm64_bn128_cid9 => .{
-                .kern = bk.v6_gemm_bm64_bn128_cid9,
+                .kern = bk.v6_gemm_a8_bm64_bn128_cid9,
                 .grid = .{ (c.n + 127) / 128, (c.m + 63) / 64, 1 },
                 .block = .{ 256, 1, 1 },
                 .args_bytes = std.mem.asBytes(&gemm_args),
             },
             .bm64_bn128 => .{
-                .kern = bk.v6_gemm_bm64_bn128,
+                .kern = bk.v6_gemm_a8_bm64_bn128,
                 .grid = .{ (c.n + 127) / 128, (c.m + 63) / 64, 1 },
                 .block = .{ 256, 1, 1 },
                 .args_bytes = std.mem.asBytes(&gemm_args),
             },
             .bm32_bn128_cid9 => .{
-                .kern = bk.v6_gemm_bm32_bn128_cid9,
+                .kern = bk.v6_gemm_a8_bm32_bn128_cid9,
                 .grid = .{ (c.n + 127) / 128, (c.m + 31) / 32, 1 },
                 .block = .{ 128, 1, 1 },
                 .args_bytes = std.mem.asBytes(&gemm_args),
             },
             .bm16 => .{
-                .kern = bk.v6_gemm_bm16,
+                .kern = bk.v6_gemm_a8_bm16,
                 .grid = .{ (c.m + 15) / 16, (c.n + 63) / 64, 1 },
                 .block = .{ if (is_rdna3) 128 else 64, 1, 1 },
                 .args_bytes = std.mem.asBytes(&gemm_args),
             },
             .gemv_m6 => .{
-                .kern = bk.v6_gemv_m6,
+                .kern = bk.v6_gemv_a8_m6,
                 .grid = .{ (c.n + 15) / 16, (c.m + 5) / 6, 1 },
                 .block = .{ if (std.mem.eql(u8, c.label, "hi2v6_gemv_a8_m6_non_soa")) 256 else 128, 1, 1 },
                 .args_bytes = std.mem.asBytes(&gemv_args),
@@ -858,7 +728,7 @@ fn benchHi2Group(
             defer allocator.free(got_h);
             try arena.copyOut(device, std.mem.sliceAsBytes(got_h), out_dev);
             const ref_disp = KernelDispatch{
-                .kern = bk.v6_gemm_bm16,
+                .kern = bk.v6_gemm_a8_bm16,
                 .grid = .{ (c.m + 15) / 16, (c.n + 63) / 64, 1 },
                 .block = .{ if (is_rdna3) 128 else 64, 1, 1 },
                 .args_bytes = std.mem.asBytes(&gemm_args),
@@ -1080,7 +950,7 @@ fn benchMoePrefillGroup(
 
     const dist_names = [_][]const u8{ "uniform", "zipfian" };
     for (dist_names, 0..) |dname, di| {
-        try device.submitKernel(q, bk.fwht_quant_i8, .{ m_tokens, 1, 1 }, .{ 256, 1, 1 }, 0, std.mem.asBytes(&fq_args), sig);
+        try device.submitKernel(q, bk.v5_fwht_quant, .{ m_tokens, 1, 1 }, .{ 256, 1, 1 }, 0, std.mem.asBytes(&fq_args), sig);
         try device.waitSignal(q, sig, 10_000_000_000);
         var rng: u32 = 0x5150_0001 + @as(u32, @intCast(di));
         for (0..m_tokens) |t| {
@@ -1139,7 +1009,7 @@ fn benchMoePrefillGroup(
         const grid_m32 = types.moeMaxCtas(pairs, n_exp_loc, 32);
         try arena.copyIn(device, gu_dev, std.mem.sliceAsBytes(zero_f16[0 .. @as(usize, pairs) * 2 * inter]));
         const st_w13_64 = try benchKernelList(device, q, sig, pool, sys_freq, iters_heavy, &.{
-            .{ .kern = bk.v6_gemm_bm64_bn128, .grid = .{ gx1, grid_m64, 1 }, .block = .{ 256, 1, 1 }, .args_bytes = std.mem.asBytes(&mm1_args) },
+            .{ .kern = bk.v6_gemm_a8_bm64_bn128, .grid = .{ gx1, grid_m64, 1 }, .block = .{ 256, 1, 1 }, .args_bytes = std.mem.asBytes(&mm1_args) },
         });
         const ref_gu_h = try allocator.alloc(u16, @as(usize, pairs) * 2 * inter);
         defer allocator.free(ref_gu_h);
@@ -1151,7 +1021,7 @@ fn benchMoePrefillGroup(
         });
         try arena.copyIn(device, gu_dev, std.mem.sliceAsBytes(zero_f16[0 .. @as(usize, pairs) * 2 * inter]));
         const st_w13_32 = try benchKernelList(device, q, sig, pool, sys_freq, iters_heavy, &.{
-            .{ .kern = bk.v6_gemm_bm32_bn128, .grid = .{ gx1, grid_m32, 1 }, .block = .{ 128, 1, 1 }, .args_bytes = std.mem.asBytes(&mm1_args) },
+            .{ .kern = bk.v6_gemm_a8_bm32_bn128, .grid = .{ gx1, grid_m32, 1 }, .block = .{ 128, 1, 1 }, .args_bytes = std.mem.asBytes(&mm1_args) },
         });
         const got_gu_h = try allocator.alloc(u16, @as(usize, pairs) * 2 * inter);
         defer allocator.free(got_gu_h);
@@ -1263,7 +1133,7 @@ fn benchMoePrefillGroup(
         const gx2: u32 = (H + 127) / 128;
         try arena.copyIn(device, rout_dev, std.mem.sliceAsBytes(zero_f16[0 .. @as(usize, pairs) * H]));
         const st_w2_64 = try benchKernelList(device, q, sig, pool, sys_freq, iters_heavy, &.{
-            .{ .kern = bk.v6_gemm_bm64_bn128, .grid = .{ gx2, grid_m64, 1 }, .block = .{ 256, 1, 1 }, .args_bytes = std.mem.asBytes(&mm2_args) },
+            .{ .kern = bk.v6_gemm_a8_bm64_bn128, .grid = .{ gx2, grid_m64, 1 }, .block = .{ 256, 1, 1 }, .args_bytes = std.mem.asBytes(&mm2_args) },
         });
         const ref_w2_h = try allocator.alloc(u16, @as(usize, pairs) * H);
         defer allocator.free(ref_w2_h);
@@ -1275,7 +1145,7 @@ fn benchMoePrefillGroup(
         });
         try arena.copyIn(device, rout_dev, std.mem.sliceAsBytes(zero_f16[0 .. @as(usize, pairs) * H]));
         const st_w2_32 = try benchKernelList(device, q, sig, pool, sys_freq, iters_heavy, &.{
-            .{ .kern = bk.v6_gemm_bm32_bn128, .grid = .{ gx2, grid_m32, 1 }, .block = .{ 128, 1, 1 }, .args_bytes = std.mem.asBytes(&mm2_args) },
+            .{ .kern = bk.v6_gemm_a8_bm32_bn128, .grid = .{ gx2, grid_m32, 1 }, .block = .{ 128, 1, 1 }, .args_bytes = std.mem.asBytes(&mm2_args) },
         });
         const got_w2_h = try allocator.alloc(u16, @as(usize, pairs) * H);
         defer allocator.free(got_w2_h);
@@ -3920,7 +3790,7 @@ pub fn runBenchQwen4Kernels(
         .{ arch_str, topo.num_gpus, cu_count, gpu_tick_hz, iters_heavy, iters_light, cli_iters },
     );
 
-    const bk = try BenchKernels.load(allocator, io, device, hsaco_dir);
+    const bk = try types.loadQwen4KernelsForDev(allocator, io, device, hsaco_dir, 0);
     device.setQueueProfiling(q, true);
     defer device.setQueueProfiling(q, false);
 

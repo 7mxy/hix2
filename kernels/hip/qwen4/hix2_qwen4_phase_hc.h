@@ -108,6 +108,178 @@ __device__ __forceinline__ void hix2_qwen4_prof_mark(
     }
 }
 
+template <bool V>
+struct Hix2PhaseBoolTag {
+    static constexpr bool value = V;
+};
+
+template <typename StateT, bool UniformFields = false, bool SingleToken = true, uint32_t LdsU4Cap = 640u>
+__device__ __forceinline__ void hix2_qwen4_hc_down_f16(
+    G_CPTR(StateT) st,
+    uint64_t down_va,
+    uint64_t inj_va,
+    uint32_t m_tokens,
+    uint32_t cta,
+    uint32_t mega_ctas,
+    uint32_t tid,
+    uint4* lds_x4) {
+    const uint32_t wave = tid >> 5;
+    const uint32_t lane = tid & 31u;
+    const uint32_t g_wave = cta * 8u + wave;
+    const uint32_t g_waves = mega_ctas * 8u;
+    const uint32_t H = hix2_qwen4_phase_u32<UniformFields>(st->hidden_size);
+    const uint32_t HC = hix2_qwen4_phase_u32<UniformFields>(st->hc_count);
+    const uint32_t HCH = HC * H;
+    const uint32_t R_hc = hix2_qwen4_phase_u32<UniformFields>(st->hc_lowrank);
+    const float inv_hc = st->inv_hc;
+    const uint32_t inj_rows = (inj_va != 0ull) ? HC : 0u;
+    const uint32_t tot_rows = R_hc + inj_rows;
+    const uint32_t nv4 = HCH >> 3;
+    const bool can_v4 = ((HCH & 7u) == 0u) && (((st->s_hat_va | down_va) & 15ull) == 0ull) &&
+                        (inj_va == 0ull || (inj_va & 15ull) == 0ull);
+    const bool use_lds = can_v4 && (nv4 <= LdsU4Cap);
+    const uint32_t n_tok = SingleToken ? 1u : m_tokens;
+
+    for (uint32_t t = 0u; t < n_tok; ++t) {
+        if constexpr (!SingleToken) {
+            if (t > 0u) __syncthreads();
+        }
+        const uint64_t s_hat_off = SingleToken ? 0ull : (static_cast<uint64_t>(t) * HCH);
+        const uint64_t u_off = SingleToken ? 0ull : (static_cast<uint64_t>(t) * R_hc);
+        const uint64_t inj_off = SingleToken ? 0ull : (static_cast<uint64_t>(t) * HC);
+        G_PTR(uint16_t) u_out = reinterpret_cast<G_PTR(uint16_t)>(st->hc_u_va) + u_off;
+        G_PTR(uint16_t) inj_out = reinterpret_cast<G_PTR(uint16_t)>(st->hc_inj_va) + inj_off;
+        G_CPTR(uint16_t) x_p = reinterpret_cast<G_CPTR(uint16_t)>(st->s_hat_va) + s_hat_off;
+        G_CPTR(uint4) sh4 = reinterpret_cast<G_CPTR(uint4)>(x_p);
+        if (use_lds) {
+            for (uint32_t i = tid; i < nv4; i += 256u) lds_x4[i] = sh4[i];
+            __syncthreads();
+        }
+        auto run_rows = [&](auto v4_tag, auto lds_tag) __attribute__((always_inline)) {
+            constexpr bool kCanV4 = decltype(v4_tag)::value;
+            constexpr bool kLds = decltype(lds_tag)::value;
+            for (uint32_t r = g_wave; r < tot_rows; r += g_waves) {
+                const bool is_inj = (r >= R_hc);
+                const uint32_t wr = is_inj ? (r - R_hc) : r;
+                const uint64_t w_base_va = is_inj ? inj_va : down_va;
+                float acc = 0.0f;
+                if constexpr (kCanV4) {
+                    G_CPTR(uint4) w4 = reinterpret_cast<G_CPTR(uint4)>(
+                        w_base_va + static_cast<uint64_t>(wr) * HCH * 2ull);
+                    for (uint32_t p = lane; p < nv4; p += 32u) {
+                        const uint4 xv = kLds ? lds_x4[p] : sh4[p];
+                        const uint4 wv = hix2_load_u4_slc(&w4[p]);
+                        acc = hix2_dot2_u32(xv.x, wv.x, acc);
+                        acc = hix2_dot2_u32(xv.y, wv.y, acc);
+                        acc = hix2_dot2_u32(xv.z, wv.z, acc);
+                        acc = hix2_dot2_u32(xv.w, wv.w, acc);
+                    }
+                } else {
+                    G_CPTR(uint16_t) w_p = reinterpret_cast<G_CPTR(uint16_t)>(w_base_va) +
+                                           static_cast<uint64_t>(wr) * HCH;
+                    for (uint32_t k = lane; k < HCH; k += 32u) {
+                        acc += hix2_h_bits2f(x_p[k]) * hix2_h_bits2f(w_p[k]);
+                    }
+                }
+                acc = hix2_wave_sum_f32(acc);
+                if (lane == 0u) {
+                    const float g_f16 = hix2_round_f16_f(acc);
+                    if (is_inj) {
+                        inj_out[wr] = hix2_f2h_bits(g_f16);
+                    } else {
+                        const float y = g_f16 * inv_hc;
+                        u_out[wr] = hix2_f2h_bits(y / (1.0f + hw_exp2_f32(-y * HIX2_LOG2E)));
+                    }
+                }
+            }
+        };
+        if (use_lds) {
+            run_rows(Hix2PhaseBoolTag<true>{}, Hix2PhaseBoolTag<true>{});
+        } else if (can_v4) {
+            run_rows(Hix2PhaseBoolTag<true>{}, Hix2PhaseBoolTag<false>{});
+        } else {
+            run_rows(Hix2PhaseBoolTag<false>{}, Hix2PhaseBoolTag<false>{});
+        }
+    }
+}
+
+template <typename StateT, bool UniformFields = false, bool SingleToken = true, uint32_t LdsU4Cap = 640u>
+__device__ __forceinline__ void hix2_qwen4_hc_up_f16(
+    G_CPTR(StateT) st,
+    uint64_t up_va,
+    uint64_t out_va,
+    uint32_t m_tokens,
+    uint32_t cta,
+    uint32_t mega_ctas,
+    uint32_t tid,
+    uint4* lds_x4) {
+    const uint32_t wave = tid >> 5;
+    const uint32_t lane = tid & 31u;
+    const uint32_t g_wave = cta * 8u + wave;
+    const uint32_t g_waves = mega_ctas * 8u;
+    const uint32_t H = hix2_qwen4_phase_u32<UniformFields>(st->hidden_size);
+    const uint32_t HC = hix2_qwen4_phase_u32<UniformFields>(st->hc_count);
+    const uint32_t R_hc = hix2_qwen4_phase_u32<UniformFields>(st->hc_lowrank);
+    const float inv_hc = st->inv_hc;
+    const uint32_t rv4 = R_hc >> 3;
+    const bool can_v4 = ((R_hc & 7u) == 0u) && (((st->hc_u_va | up_va) & 15ull) == 0ull);
+    const bool use_lds = can_v4 && (rv4 <= LdsU4Cap);
+    const uint32_t n_tok = SingleToken ? 1u : m_tokens;
+
+    for (uint32_t t = 0u; t < n_tok; ++t) {
+        if constexpr (!SingleToken) {
+            if (t > 0u) __syncthreads();
+        }
+        const uint64_t s_hat_off = SingleToken ? 0ull : (static_cast<uint64_t>(t) * HC * H);
+        const uint64_t u_off = SingleToken ? 0ull : (static_cast<uint64_t>(t) * R_hc);
+        const uint64_t dst_off = SingleToken ? 0ull : (static_cast<uint64_t>(t) * H);
+        G_CPTR(uint16_t) s_hat = reinterpret_cast<G_CPTR(uint16_t)>(st->s_hat_va) + s_hat_off;
+        G_PTR(uint16_t) dst = reinterpret_cast<G_PTR(uint16_t)>(out_va) + dst_off;
+        G_CPTR(uint16_t) u_p = reinterpret_cast<G_CPTR(uint16_t)>(st->hc_u_va) + u_off;
+        if (use_lds) {
+            G_CPTR(uint4) u4 = reinterpret_cast<G_CPTR(uint4)>(u_p);
+            for (uint32_t i = tid; i < rv4; i += 256u) lds_x4[i] = u4[i];
+            __syncthreads();
+        }
+        auto run_rows = [&](auto lds_tag) __attribute__((always_inline)) {
+            constexpr bool kLds = decltype(lds_tag)::value;
+            for (uint32_t row = g_wave; row < H; row += g_waves) {
+                float mix_acc = 0.0f;
+                for (uint32_t c = 0u; c < HC; ++c) {
+                    float dg = 0.0f;
+                    if constexpr (kLds) {
+                        G_CPTR(uint4) w4 = reinterpret_cast<G_CPTR(uint4)>(
+                            up_va + (static_cast<uint64_t>(c) * H + row) * R_hc * 2ull);
+                        for (uint32_t p = lane; p < rv4; p += 32u) {
+                            const uint4 xv = lds_x4[p];
+                            const uint4 wv = hix2_load_u4_slc(&w4[p]);
+                            dg = hix2_dot2_u32(xv.x, wv.x, dg);
+                            dg = hix2_dot2_u32(xv.y, wv.y, dg);
+                            dg = hix2_dot2_u32(xv.z, wv.z, dg);
+                            dg = hix2_dot2_u32(xv.w, wv.w, dg);
+                        }
+                    } else {
+                        G_CPTR(uint16_t) w_p = reinterpret_cast<G_CPTR(uint16_t)>(up_va) +
+                                               (static_cast<uint64_t>(c) * H + row) * R_hc;
+                        for (uint32_t k = lane; k < R_hc; k += 32u) {
+                            dg += hix2_h_bits2f(u_p[k]) * hix2_h_bits2f(w_p[k]);
+                        }
+                    }
+                    dg = hix2_wave_sum_f32(dg);
+                    if (lane == 0u) {
+                        const float gl = hix2_round_f16_f(dg);
+                        const float sig = 1.0f / (1.0f + hw_exp2_f32(-gl * HIX2_LOG2E));
+                        mix_acc += sig * hix2_h_bits2f(s_hat[static_cast<uint64_t>(c) * H + row]);
+                    }
+                }
+                if (lane == 0u) dst[row] = hix2_f2h_bits(mix_acc * inv_hc);
+            }
+        };
+        if (use_lds) run_rows(Hix2PhaseBoolTag<true>{});
+        else run_rows(Hix2PhaseBoolTag<false>{});
+    }
+}
+
 template <typename StateT, bool UniformFields = false, bool SingleToken = false>
 __device__ __forceinline__ void hix2_qwen4_hc_norm_f16(
     G_CPTR(StateT) st,

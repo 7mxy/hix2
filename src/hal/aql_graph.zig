@@ -562,6 +562,69 @@ pub fn MultiRankCapture(comptime max_world: usize, comptime CacheType: type) typ
     };
 }
 
+pub const RankCaptureTarget = struct {
+    allocator: std.mem.Allocator,
+    device: hal.DeviceHAL,
+    queue: hal.QueueHandle,
+};
+
+fn unwrapGraphPtr(g: anytype) *const AqlGraph {
+    return switch (@typeInfo(@TypeOf(g))) {
+        .optional => g.?,
+        .pointer => g,
+        else => @compileError("expected *AqlGraph, *const AqlGraph, or ?*AqlGraph"),
+    };
+}
+
+pub fn endMultiRankCapture(
+    targets: []const RankCaptureTarget,
+    capturing: []bool,
+) hal.Error!void {
+    std.debug.assert(capturing.len >= targets.len);
+    for (targets, 0..) |t, r| {
+        try t.device.endGraphCapture(t.queue);
+        capturing[r] = false;
+    }
+}
+
+pub fn validateMultiRankGraphsNonEmpty(
+    graphs: anytype,
+    strict_zero_eager: bool,
+) hal.Error!void {
+    if (!strict_zero_eager) return;
+    for (graphs) |g| {
+        if (unwrapGraphPtr(g).packets.items.len == 0) return error.EagerDecodeForbidden;
+    }
+}
+
+pub fn replayMultiRankGraphs(
+    targets: []const RankCaptureTarget,
+    graphs: anytype,
+    sigs: ?[]hal.Signal,
+    submitted_work: []bool,
+    strict_zero_eager: bool,
+) hal.Error!void {
+    std.debug.assert(graphs.len >= targets.len and submitted_work.len >= targets.len);
+    if (sigs) |s| std.debug.assert(s.len >= targets.len);
+    try validateMultiRankGraphsNonEmpty(graphs[0..targets.len], strict_zero_eager);
+    for (targets, 0..) |t, r| {
+        submitted_work[r] = true;
+        try t.device.replayGraph(t.queue, unwrapGraphPtr(graphs[r]), if (sigs) |s| &s[r] else null);
+    }
+}
+
+pub fn endAndReplayMultiRankGraphs(
+    targets: []const RankCaptureTarget,
+    capturing: []bool,
+    graphs: anytype,
+    sigs: ?[]hal.Signal,
+    submitted_work: []bool,
+    strict_zero_eager: bool,
+) hal.Error!void {
+    try endMultiRankCapture(targets, capturing);
+    try replayMultiRankGraphs(targets, graphs, sigs, submitted_work, strict_zero_eager);
+}
+
 /// Fixed-capacity LRU cache of segmented `AqlGraph` plans (used when a forward
 /// step must pause mid-model for host work such as `expert_pager` staging).
 /// Allocates segment BOs lazily per segment and zero-allocates when unused.
@@ -704,6 +767,46 @@ pub fn SplitGraphCache(comptime Key: type, comptime max_plans: usize, comptime s
             }
             plan.segs[seg_idx] = try AqlGraph.init(allocator, device, plan.dev_idx, seg_ka_cap);
             return &(plan.segs[seg_idx].?);
+        }
+
+        pub fn allHavePackets(plans: []const ?*Plan, seg_idx: usize) bool {
+            for (plans) |p_opt| {
+                const p = p_opt orelse return false;
+                if (!p.hasPackets(seg_idx)) return false;
+            }
+            return true;
+        }
+
+        pub fn beginSegmentCapture(
+            plans: []const ?*Plan,
+            seg_idx: usize,
+            targets: []const RankCaptureTarget,
+            capturing: []bool,
+            out_graphs: anytype,
+        ) hal.Error!void {
+            std.debug.assert(targets.len >= plans.len and capturing.len >= plans.len and out_graphs.len >= plans.len);
+            for (plans, 0..) |p_opt, r| {
+                const t = targets[r];
+                const g = try ensureSegGraph(p_opt.?, seg_idx, t.allocator, t.device);
+                try t.device.beginGraphCapture(t.queue, g);
+                capturing[r] = true;
+                out_graphs[r] = g;
+            }
+        }
+
+        pub fn finishStepSink(
+            rep_plan: ?*const Plan,
+            graph_sink_opt: *?GraphCaptureSink,
+            split_any_cap: bool,
+        ) hal.Error!void {
+            if (graph_sink_opt.*) |*gs| {
+                const rep_g = if (rep_plan) |sp| sp.firstPopulatedGraph() else null;
+                if (rep_g) |g| {
+                    _ = try gs.markReplayed(g, split_any_cap);
+                } else if (gs.mode == .strict_zero_eager) {
+                    return error.EagerDecodeForbidden;
+                }
+            }
         }
     };
 }
@@ -1392,6 +1495,57 @@ test "MultiRankCapture and SplitGraphCache manage capture, patch, eviction, and 
             _ = try seg_qsa.allocKernarg(256);
         }
         try std.testing.expectEqual(@as(usize, 240 * 256), seg_qsa.kernarg_pos);
+    }
+
+    // Multi-rank split-graph helper checks (capture, strict zero-eager validation, replay, sink finish)
+    {
+        const zero_pkt: RawAqlPacket = @splat(0);
+        const Split = SplitGraphCache(u32, 2, 1024);
+        var sc0: Split = .{};
+        defer sc0.deinit(std.testing.allocator);
+        var sc1: Split = .{};
+        defer sc1.deinit(std.testing.allocator);
+
+        var hit = false;
+        var plans = [_]?*Split.Plan{
+            try sc0.acquirePlan(std.testing.allocator, 0, 7, 2, &hit),
+            try sc1.acquirePlan(std.testing.allocator, 1, 7, 2, &hit),
+        };
+        try std.testing.expect(!Split.allHavePackets(&plans, 0));
+
+        const targets = [_]RankCaptureTarget{
+            .{ .allocator = std.testing.allocator, .device = dev, .queue = .{ .dev_idx = 0, .idx = 0 } },
+            .{ .allocator = std.testing.allocator, .device = dev, .queue = .{ .dev_idx = 1, .idx = 0 } },
+        };
+        var capturing = [_]bool{ false, false };
+        var graphs = [_]?*AqlGraph{ null, null };
+        try Split.beginSegmentCapture(&plans, 0, &targets, &capturing, &graphs);
+        try std.testing.expect(capturing[0] and capturing[1]);
+        try std.testing.expect(graphs[0] != null and graphs[1] != null);
+
+        try endMultiRankCapture(&targets, &capturing);
+        try std.testing.expect(!capturing[0] and !capturing[1]);
+
+        var submitted = [_]bool{ false, false };
+        try std.testing.expectError(
+            error.EagerDecodeForbidden,
+            replayMultiRankGraphs(&targets, &graphs, null, &submitted, true),
+        );
+        try std.testing.expect(!submitted[0] and !submitted[1]);
+
+        var sink_empty: ?GraphCaptureSink = try GraphCaptureSink.init(.strict_zero_eager, true);
+        try std.testing.expectError(error.EagerDecodeForbidden, Split.finishStepSink(plans[0], &sink_empty, false));
+
+        try graphs[0].?.packets.append(std.testing.allocator, zero_pkt);
+        try graphs[1].?.packets.append(std.testing.allocator, zero_pkt);
+        try std.testing.expect(Split.allHavePackets(&plans, 0));
+
+        try replayMultiRankGraphs(&targets, &graphs, null, &submitted, true);
+        try std.testing.expect(submitted[0] and submitted[1]);
+
+        var sink_ok: ?GraphCaptureSink = try GraphCaptureSink.init(.strict_zero_eager, true);
+        try Split.finishStepSink(plans[0], &sink_ok, true);
+        try std.testing.expect(sink_ok.?.replayed);
     }
 }
 

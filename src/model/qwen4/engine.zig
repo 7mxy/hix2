@@ -149,6 +149,8 @@ pub const Qwen4Engine = struct {
     hc_up_shard_enabled: bool = false,
     strict_prefer_prefill_next: bool = false,
     strict_decode_cursor: usize = 0,
+    twopass_pf_enabled: bool = true,
+    twopass_pf_min_m: u32 = 128,
 
     pub const MEGA_SUPPORTS_TP: bool =
         @hasDecl(megakernel, "SUPPORTS_TP") or
@@ -1087,6 +1089,9 @@ pub const Qwen4Engine = struct {
             std.mem.eql(u8, std.mem.sliceTo(raw, 0), "1")
         else
             false;
+        const env = @import("util").env;
+        eng.twopass_pf_enabled = env.isTwoPassPfEnabled();
+        eng.twopass_pf_min_m = env.getTwoPassPfMinM(128);
         if (eng.w.is_real_weights or std.c.getenv("HIX2_LOAD_PROF") != null) {
             const wall_dt = util.nowNs() - t_tp_load0;
             const wall_ms = @as(f64, @floatFromInt(if (wall_dt > 0) wall_dt else 0)) / 1_000_000.0;

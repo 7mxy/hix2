@@ -547,6 +547,42 @@ fn buildAllHipModulesForArch(
             .forbid_insns = &.{"flat_load_|flat_store_"},
         },
         .{
+            .name = "hix2_v6_decode_to_i8_nosoa",
+            .max_vgprs = "128",
+            .require_insns = &.{"v_perm_b32"},
+            .forbid_insns = &.{"flat_load_|flat_store_"},
+        },
+        .{
+            .name = "hix2_v6_decode_to_i8_soa",
+            .max_vgprs = "128",
+            .require_insns = &.{"v_perm_b32"},
+            .forbid_insns = &.{"flat_load_|flat_store_"},
+        },
+        .{
+            .name = "hix2_v6_pf_dot4_64x128x64",
+            .max_vgprs = "96",
+            .require_insns = if (is_rdna3) &.{WMMA_IU8} else &.{DOT4_I8},
+            .forbid_insns = &.{"flat_load_|flat_store_"},
+        },
+        .{
+            .name = "hix2_v6_pf_dot4_64x128x64_splitk",
+            .max_vgprs = "96",
+            .require_insns = if (is_rdna3) &.{WMMA_IU8} else &.{DOT4_I8},
+            .forbid_insns = &.{"flat_load_|flat_store_"},
+        },
+        .{
+            .name = "hix2_v6_pf_dot4_64x128x64_blk",
+            .max_vgprs = "128",
+            .require_insns = if (is_rdna3) &.{WMMA_IU8} else &.{DOT4_I8},
+            .forbid_insns = &.{"flat_load_|flat_store_"},
+        },
+        .{
+            .name = "hix2_v6_pf_dot4_64x128x64_blk_splitk",
+            .max_vgprs = "128",
+            .require_insns = if (is_rdna3) &.{WMMA_IU8} else &.{DOT4_I8},
+            .forbid_insns = &.{"flat_load_|flat_store_"},
+        },
+        .{
             .name = "hix2_v6_mul_row_scale",
             .max_vgprs = "32",
             .forbid_insns = &.{"flat_load_|flat_store_"},
@@ -1818,6 +1854,13 @@ pub fn build(b: *std.Build) void {
             .optimize = optimize,
         }),
     });
+    const hi2_v6_twopass_tests = b.addTest(.{
+        .root_module = b.createModule(.{
+            .root_source_file = b.path("src/model/hi2_v6_twopass.zig"),
+            .target = target,
+            .optimize = optimize,
+        }),
+    });
     const check_isa_tests = b.addSystemCommand(&.{ "python3", "kernels/test_check_isa.py" });
     test_step.dependOn(&check_isa_tests.step);
     test_step.dependOn(&kir_verify_graph.step);
@@ -1832,6 +1875,7 @@ pub fn build(b: *std.Build) void {
     test_step.dependOn(&b.addRunArtifact(hi2_tests).step);
     test_step.dependOn(&b.addRunArtifact(hi2_v5_tests).step);
     test_step.dependOn(&b.addRunArtifact(hi2_v6_tests).step);
+    test_step.dependOn(&b.addRunArtifact(hi2_v6_twopass_tests).step);
     test_step.dependOn(&b.addRunArtifact(gguf_tests).step);
     test_step.dependOn(&b.addRunArtifact(ggml_quant_tests).step);
     test_step.dependOn(&b.addRunArtifact(iq4_tests).step);

@@ -13,6 +13,7 @@ const KvPagerMod = @import("../../mem/kv_pager.zig");
 const qsa_kvstream_mod = @import("qsa_kvstream.zig");
 const qsa_ws = @import("qsa_ws.zig");
 const dense_gemm = @import("../dense_gemm.zig");
+const hi2_v6_twopass = @import("../hi2_v6_twopass.zig");
 const prefill_heuristics = @import("../prefill_heuristics.zig");
 const prof_mod = @import("../../sched/prof.zig");
 const cpu_moe = @import("../../cpu/moe_expert.zig");
@@ -746,6 +747,106 @@ fn makeV5SplitKReduceArgs(
     };
 }
 
+fn submitTwoPassDecodeChunk(
+    self: anytype,
+    rk: Qwen4RankView,
+    op: V5DenseMatmulOp,
+    plan: hi2_v6_twopass.TwoPassPlan,
+    slot_va: u64,
+    r0: u32,
+    opts: hal.DispatchOpts,
+) !void {
+    const ns = hi2_v6_twopass.chunkRowCount(plan, r0);
+    const dec_args: abi.Hix2V6DecodeToI8Args = .{
+        .desc_va = op.vh.descs.va,
+        .out_i8_va = slot_va,
+        .r0 = r0,
+        .ns = ns,
+        .n_kt = plan.n_kt,
+        ._pad = 0,
+    };
+    const dec_kern = if (plan.is_soa_decode) rk.k.v6_decode_to_i8_soa else rk.k.v6_decode_to_i8_nosoa;
+    const gx = hi2_v6_twopass.decodeGridX(ns, plan.n_kt, plan.is_soa_decode);
+    try self.device.submitKernelEx(rk.q, dec_kern, .{ gx, 1, 1 }, .{ 256, 1, 1 }, 0, std.mem.asBytes(&dec_args), null, opts);
+}
+
+fn submitTwoPassGemmChunk(
+    self: anytype,
+    rk: Qwen4RankView,
+    op: V5DenseMatmulOp,
+    plan: hi2_v6_twopass.TwoPassPlan,
+    slot_va: u64,
+    m_tokens: u32,
+    r0: u32,
+    opts: hal.DispatchOpts,
+) !void {
+    const ns = hi2_v6_twopass.chunkRowCount(plan, r0);
+    const d6 = op.vh.v6_desc0;
+    const split_k = plan.split_k;
+    const out_va = if (split_k > 1)
+        slot_va + plan.partial_off_bytes
+    else
+        hi2_v6_twopass.outVaOffset(op.out_va, r0, op.out_f32);
+    const flags: u32 = (if (plan.apply_rs) abi.HIX2_V6_PF_FLAG_APPLY_RS else 0) |
+        (if (op.out_f32) abi.HIX2_V6_PF_FLAG_OUT_F32 else 0);
+    const pf_args: abi.Hix2V6PfDot4Args = .{
+        .x_q_va = op.x_i8_va,
+        .x_sc_va = op.x_sc_va,
+        .w_i8_va = slot_va,
+        .blk_scale_va = hi2_v6_twopass.blkScaleVa(d6.blk_scale_va, r0, plan.n_blk, plan.has_blk_scale),
+        .row_scale_va = hi2_v6_twopass.rowScaleVa(d6.row_scale_va, r0, plan.apply_rs),
+        .out_va = out_va,
+        .M = m_tokens,
+        .ns = ns,
+        .K = plan.k_total,
+        .out_stride = if (split_k > 1) ns else op.out_stride,
+        .blk_k = plan.blk_k,
+        .n_blk = plan.n_blk,
+        .flags = flags,
+        .split_k = split_k,
+    };
+    const pf_kern = if (plan.has_blk_scale)
+        (if (split_k > 1) rk.k.v6_pf_dot4_64x128x64_blk_splitk else rk.k.v6_pf_dot4_64x128x64_blk)
+    else
+        (if (split_k > 1) rk.k.v6_pf_dot4_64x128x64_splitk else rk.k.v6_pf_dot4_64x128x64);
+    const gx = hi2_v6_twopass.gemmGridX(m_tokens, ns);
+    try self.device.submitKernelEx(rk.q, pf_kern, .{ gx, 1, split_k }, .{ 256, 1, 1 }, 0, std.mem.asBytes(&pf_args), null, opts);
+}
+
+fn submitTwoPassReduceChunk(
+    self: anytype,
+    rk: Qwen4RankView,
+    op: V5DenseMatmulOp,
+    plan: hi2_v6_twopass.TwoPassPlan,
+    slot_va: u64,
+    m_tokens: u32,
+    r0: u32,
+    opts: hal.DispatchOpts,
+) !void {
+    const ns = hi2_v6_twopass.chunkRowCount(plan, r0);
+    const red_args = makeV5SplitKReduceArgs(
+        slot_va + plan.partial_off_bytes,
+        hi2_v6_twopass.rowScaleVa(op.vh.v6_desc0.row_scale_va, r0, plan.apply_rs),
+        op.x_sc_va,
+        hi2_v6_twopass.outVaOffset(op.out_va, r0, op.out_f32),
+        m_tokens,
+        ns,
+        op.out_stride,
+        plan.split_k,
+        op.out_f32,
+    );
+    try self.device.submitKernelEx(
+        rk.q,
+        rk.k.v6_splitk_reduce,
+        .{ (ns + 255) / 256, m_tokens, 1 },
+        .{ 256, 1, 1 },
+        0,
+        std.mem.asBytes(&red_args),
+        null,
+        opts,
+    );
+}
+
 pub fn submitV5DenseMatmulGroup(
     self: anytype,
     rk: Qwen4RankView,
@@ -759,7 +860,40 @@ pub fn submitV5DenseMatmulGroup(
     var sk_is_ggml: [types.v5_splitk_slots]bool = @splat(false);
     var sk_is_fitq: [types.v5_splitk_slots]bool = @splat(false);
     var any_splitk = false;
+    var tp_plans: [types.v5_splitk_slots]?hi2_v6_twopass.TwoPassPlan = @splat(null);
+    var any_twopass = false;
     const cu_count = deviceCuCount(self.device, rk.dev_idx);
+    const SelfT = std.meta.Child(@TypeOf(self));
+    const tp_enabled = if (@hasField(SelfT, "twopass_pf_enabled")) self.twopass_pf_enabled else false;
+    const tp_min_m: u32 = if (@hasField(SelfT, "twopass_pf_min_m")) self.twopass_pf_min_m else hi2_v6_twopass.DEFAULT_MIN_M;
+
+    if (tp_enabled and m_tokens >= tp_min_m) {
+        for (ops, 0..) |op, i| {
+            if (op.vh.isV6() and op.vh.num_slices == 1) {
+                const d6 = op.vh.v6_desc0;
+                const n_kt = d6.k_cols / 16;
+                const n_blk: u32 = if (d6.blk_k > 0) d6.k_cols / d6.blk_k else 0;
+                const ucid: u8 = if (d6.uniform_cid >= 0 and d6.uniform_cid <= 255) @intCast(d6.uniform_cid) else 0xFF;
+                tp_plans[i] = hi2_v6_twopass.planTwoPass(.{
+                    .enabled = tp_enabled,
+                    .min_m = tp_min_m,
+                    .m_tokens = m_tokens,
+                    .r_total = d6.r_total,
+                    .k_total = d6.k_cols,
+                    .n_kt = n_kt,
+                    .is_soa = (d6.flags & abi.HIX2_HI2V6_FLAG_SOA) != 0,
+                    .apply_rs = (d6.flags & abi.HIX2_HI2V6_FLAG_APPLY_RS) != 0,
+                    .uniform_cid = ucid,
+                    .blk_k = d6.blk_k,
+                    .n_blk = n_blk,
+                    .blk_scale_va = d6.blk_scale_va,
+                    .row_scale_va = d6.row_scale_va,
+                    .scratch_bytes = rk.scratch.v5_splitk_partials[i].size,
+                });
+                if (tp_plans[i] != null) any_twopass = true;
+            }
+        }
+    }
 
     for (ops, 0..) |op, i| {
         const d0 = op.vh.desc0;
@@ -896,6 +1030,10 @@ pub fn submitV5DenseMatmulGroup(
             continue;
         }
         if (op.vh.isV6()) {
+            if (tp_plans[i]) |plan| {
+                try submitTwoPassDecodeChunk(self, rk, op, plan, rk.scratch.v5_splitk_partials[i].va, 0, opts);
+                continue;
+            }
             if (m_tokens <= 8) {
                 const n_rt: u32 = (d0.r_total + 15) / 16;
                 const n_kt: u32 = d0.k_cols / 16;
@@ -1011,6 +1149,34 @@ pub fn submitV5DenseMatmulGroup(
                 else => if (sk > 1) rk.k.v5_gemm_a8_splitk else rk.k.v5_gemm_a8,
             };
             try self.device.submitKernelEx(rk.q, kern, .{ gx, gy, sk }, .{ 128, 1, 1 }, 0, std.mem.asBytes(&mm_args), null, opts);
+        }
+    }
+
+    if (any_twopass) {
+        var any_tp_sk = false;
+        for (ops, 0..) |op, i| {
+            const plan = tp_plans[i] orelse continue;
+            if (plan.split_k > 1) any_tp_sk = true;
+            try submitTwoPassGemmChunk(self, rk, op, plan, rk.scratch.v5_splitk_partials[i].va, m_tokens, 0, q_pipe);
+        }
+        if (any_tp_sk) {
+            for (ops, 0..) |op, i| {
+                const plan = tp_plans[i] orelse continue;
+                if (plan.split_k <= 1) continue;
+                try submitTwoPassReduceChunk(self, rk, op, plan, rk.scratch.v5_splitk_partials[i].va, m_tokens, 0, q_pipe);
+            }
+        }
+        for (ops, 0..) |op, i| {
+            const plan = tp_plans[i] orelse continue;
+            var r0: u32 = plan.n_chunk;
+            while (r0 < plan.r_total) : (r0 += plan.n_chunk) {
+                const slot_va = rk.scratch.v5_splitk_partials[i].va;
+                try submitTwoPassDecodeChunk(self, rk, op, plan, slot_va, r0, q_pipe);
+                try submitTwoPassGemmChunk(self, rk, op, plan, slot_va, m_tokens, r0, q_pipe);
+                if (plan.split_k > 1) {
+                    try submitTwoPassReduceChunk(self, rk, op, plan, slot_va, m_tokens, r0, q_pipe);
+                }
+            }
         }
     }
 

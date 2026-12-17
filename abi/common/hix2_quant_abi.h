@@ -365,6 +365,37 @@ struct Hix2V6MulRowScaleMoeArgs {
     uint32_t _pad;
 };
 
+/* Two-pass HI2v6 prefill GEMM Pass 1: decode non-plain8 trellis weights [r0..r0+ns, K] -> int8[ns, K]. */
+struct Hix2V6DecodeToI8Args {
+    uint64_t desc_va;        /* const Hix2Hi2V6Desc* */
+    uint64_t out_i8_va;      /* int8_t[ns, K] destination */
+    uint32_t r0;             /* start row in matrix (must be 16-aligned) */
+    uint32_t ns;             /* row count in this chunk (must be 16-aligned or tail) */
+    uint32_t n_kt;           /* K / 16 (cached from desc->n_kt) */
+    uint32_t _pad;
+};
+
+/* Two-pass HI2v6 prefill GEMM Pass 2: 64x128x64 pure int8 GEMM over decoded W_i8[ns, K]. */
+#define HIX2_V6_PF_FLAG_APPLY_RS  (1u << 0)
+#define HIX2_V6_PF_FLAG_OUT_F32   (1u << 1)
+
+struct Hix2V6PfDot4Args {
+    uint64_t x_q_va;         /* const int8_t[M, K] */
+    uint64_t x_sc_va;        /* const float[M] (or 0) */
+    uint64_t w_i8_va;        /* const int8_t[ns, K] from Pass 1 */
+    uint64_t blk_scale_va;   /* const __half* (base at desc->blk_scale_va + (r0 * n_blk + 0) * 2, or 0) */
+    uint64_t row_scale_va;   /* const float* (base at desc->row_scale_va + r0 * 4, or 0) */
+    uint64_t out_va;         /* half/float[M, out_stride] + r0 * elem_bytes, or float[split_k, M, ns] */
+    uint32_t M;
+    uint32_t ns;             /* rows in this chunk */
+    uint32_t K;
+    uint32_t out_stride;     /* full output N stride (>= ns when chunked) */
+    uint32_t blk_k;          /* sub-row block size in K (0 or multiple of 64) */
+    uint32_t n_blk;          /* K / blk_k when blk_k > 0 */
+    uint32_t flags;          /* bit0: APPLY_RS, bit1: OUT_F32 */
+    uint32_t split_k;        /* >= 1 */
+};
+
 /* HI4 v0: W4A4 uniform int4, stage-2 E4M3 groups of g in {16,32},          */
 /* per-row fp16 stage-1, asymmetric per-token int4 activations,             */
 /* signed-Hadamard-128 rotation. Decoded by v_dot8_i32_i4 (gfx103x only).   */
@@ -682,6 +713,8 @@ static_assert(sizeof(struct Hix2V5GemvA8GroupedArgs) == 64, "Hix2V5GemvA8Grouped
 static_assert(sizeof(struct Hix2Hi2V6Desc) == 104, "Hix2Hi2V6Desc size");
 static_assert(sizeof(struct Hix2V6MulRowScaleArgs) == 32, "Hix2V6MulRowScaleArgs size");
 static_assert(sizeof(struct Hix2V6MulRowScaleMoeArgs) == 40, "Hix2V6MulRowScaleMoeArgs size");
+static_assert(sizeof(struct Hix2V6DecodeToI8Args) == 32, "Hix2V6DecodeToI8Args size");
+static_assert(sizeof(struct Hix2V6PfDot4Args) == 80, "Hix2V6PfDot4Args size");
 static_assert(sizeof(struct Hix2Hi4GemmArgs) == 120, "Hix2Hi4GemmArgs size");
 static_assert(sizeof(struct Hix2Hi4PrepSumsArgs) == 32, "Hix2Hi4PrepSumsArgs size");
 static_assert(sizeof(struct Hix2Hi4ActQuantArgs) == 88, "Hix2Hi4ActQuantArgs size");

@@ -3,6 +3,7 @@
 #include "hix2_hi2_v6.h"
 #include "hix2_wmma.h"
 #include "hix2_kir_quant.h"
+#include "hix2_kir_v6_twopass.h"
 
 struct Hix2V6UnrotOut128Args {
     uint64_t in_va;

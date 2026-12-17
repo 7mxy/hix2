@@ -351,6 +351,44 @@ def run_suite(args: argparse.Namespace) -> Dict[str, Any]:
     results["kfd_gate_valid"] = (kfd_s is not None and kfd_e is not None)
     results["spec_accept_rate"] = m_end.get("hix2_spec_accept_rate")
     results["spec_tokens_per_step"] = m_end.get("hix2_spec_tokens_per_step")
+    def counter_delta(key: str) -> Optional[float]:
+        s_val = m_start.get(key)
+        e_val = m_end.get(key)
+        if s_val is None or e_val is None:
+            return None
+        return e_val - s_val
+
+    moe_hits = counter_delta("hix2_moe_offload_hits_total")
+    moe_demand_misses = counter_delta("hix2_moe_offload_demand_misses_total")
+    moe_h2d_transfers = counter_delta("hix2_moe_offload_misses_total")
+    moe_la_pref = counter_delta("hix2_moe_offload_lookahead_prefetches_total")
+    moe_la_hits = counter_delta("hix2_moe_offload_lookahead_hits_total")
+    moe_cpu_cold = counter_delta("hix2_moe_offload_cpu_cold_evals_total")
+    moe_rebal = counter_delta("hix2_moe_offload_rebalances_total")
+    if moe_hits is not None and moe_demand_misses is not None and moe_cpu_cold is not None:
+        moe_tot = moe_hits + moe_demand_misses + moe_cpu_cold
+        vram_hit_pct = round((moe_hits / moe_tot) * 100.0, 2) if moe_tot > 0 else None
+    else:
+        vram_hit_pct = None
+    la_hit_pct = (
+        round((moe_la_hits / moe_la_pref) * 100.0, 2)
+        if (moe_la_hits is not None and moe_la_pref is not None and moe_la_pref > 0)
+        else None
+    )
+    results["kv_blocks_total"] = m_end.get("hix2_kv_blocks_total")
+    results["moe_offload"] = {
+        "vram_mb": m_end.get("hix2_moe_offload_vram_mb"),
+        "hits": moe_hits,
+        "demand_misses": moe_demand_misses,
+        "h2d_transfers": moe_h2d_transfers,
+        "misses_h2d": moe_h2d_transfers,
+        "cpu_cold_evals": moe_cpu_cold,
+        "vram_hit_pct": vram_hit_pct,
+        "lookahead_prefetches": moe_la_pref,
+        "lookahead_hits": moe_la_hits,
+        "lookahead_hit_pct": la_hit_pct,
+        "rebalances": moe_rebal,
+    }
     return results
 
 

@@ -64,6 +64,7 @@ pub const PackVramInfo = struct {
     mc: model_config.ModelConfig,
     full_weights_bytes: u64,
     offloaded_weights_bytes: u64,
+    min_moe_pool_bytes: u64 = 0,
     has_mtp: bool,
 };
 
@@ -82,10 +83,28 @@ pub fn readPackVramInfo(
     const sh = try types.Qwen4ShardingPlan.init(&mc, w, 0);
     const vis_bytes = visionVramBytes(&mc, stream.getEntry("vis.patch_w") != null);
     const hc_i8_bytes = computeHcI8Overhead(&mc, sh);
+    const min_moe_pool_bytes: u64 = if (w == 1 and mc.quant_format == .hi2_v5_0 and mc.n_routed_experts > 0) blk_min: {
+        if (try Qwen4Weights.measureStreamedV5PageBytesFromStream(
+            allocator,
+            &stream,
+            null,
+            @intCast(mc.num_hidden_layers),
+            @intCast(mc.n_routed_experts),
+            "hi2v5blob",
+        )) |pb_per_layer| {
+            defer allocator.free(pb_per_layer);
+            const top_k: u64 = @max(@as(u64, 1), @min(@as(u64, @intCast(mc.n_routed_experts)), @as(u64, @intCast(mc.num_experts_per_tok))));
+            var max_pb: u64 = 0;
+            for (pb_per_layer) |pb| max_pb = @max(max_pb, pb);
+            break :blk_min @as(u64, pb_per_layer.len) * top_k * max_pb;
+        }
+        break :blk_min 0;
+    } else 0;
     return .{
         .mc = mc,
         .full_weights_bytes = types.computeWeightVramBytesTpEx(stream.entries, mc.n_routed_experts, false, w, sh.shard_qsa_kv, false) + vis_bytes + hc_i8_bytes,
         .offloaded_weights_bytes = types.computeWeightVramBytesTpEx(stream.entries, mc.n_routed_experts, true, w, sh.shard_qsa_kv, false) + vis_bytes + hc_i8_bytes,
+        .min_moe_pool_bytes = min_moe_pool_bytes,
         .has_mtp = stream.getEntry("mtp.fc_embedding") != null,
     };
 }
@@ -382,6 +401,53 @@ test "computeMtpVramExtra scales per_slot_bytes with context length" {
     const vis_b = visionVramBytes(&mc40, true);
     try std.testing.expect(vis_b > 800 * 1024 * 1024 and vis_b < 1100 * 1024 * 1024);
     try std.testing.expectEqual(@as(u64, 0), visionVramBytes(&mc40, false));
+}
+
+test "measureStreamedV5PageBytesFromStream frees on null and bounds-checks truncated mmap" {
+    const allocator = std.testing.allocator;
+    const min_tbl_len = @sizeOf(hi2_v5.Hi2V5BlobHeader) + @sizeOf(hi2_v5.Hi2V5BlobRecord);
+    const names_buf = [_][]u8{
+        @constCast("L0.moe.w13.hi2v5blob"),
+        @constCast("L0.moe.w2.hi2v5blob"),
+    };
+    var entries = [_]hix2pack.Hix2PackEntry{
+        .{ .name = names_buf[0], .dtype = .u8, .ndim = 1, .shape = .{ min_tbl_len, 0, 0, 0, 0, 0, 0, 0 }, .data_offset = 0, .byte_len = min_tbl_len },
+        .{ .name = names_buf[1], .dtype = .u8, .ndim = 1, .shape = .{ min_tbl_len, 0, 0, 0, 0, 0, 0, 0 }, .data_offset = 128, .byte_len = min_tbl_len },
+    };
+    var name_map = std.StringHashMap(usize).init(allocator);
+    defer name_map.deinit();
+    try name_map.put(names_buf[0], 0);
+    try name_map.put(names_buf[1], 1);
+
+    const stream = hix2pack.Hix2PackStream{
+        .allocator = allocator,
+        .fd = -1,
+        .header = .{
+            .magic = hix2pack.PACK_MAGIC,
+            .version = hix2pack.PACK_VERSION,
+            .meta = .{},
+            .num_entries = 2,
+            .toc_offset = 0,
+            .payload_offset = 64,
+            .payload_bytes = 512,
+            .sha256 = @splat(0),
+        },
+        .entries = &entries,
+        .name_map = name_map,
+        .use_io_uring = false,
+    };
+
+    // Truncated mmap slice smaller than payload_offset + tbl_len -> returns InvalidPackLayout cleanly with zero leak.
+    const trunc_mm: [16]u8 = @splat(0);
+    try std.testing.expectError(
+        error.InvalidPackLayout,
+        Qwen4Weights.measureStreamedV5PageBytesFromStream(allocator, &stream, &trunc_mm, 1, 1, "hi2v5blob"),
+    );
+
+    // Invalid blob header at layer 0 triggers null early return -> frees pb_per_layer with zero leak.
+    const bad_hdr_mm: [64 + min_tbl_len]u8 = @splat(0);
+    const got = try Qwen4Weights.measureStreamedV5PageBytesFromStream(allocator, &stream, &bad_hdr_mm, 2, 1, "hi2v5blob");
+    try std.testing.expect(got == null);
 }
 
 pub const LoadProfile = struct {
@@ -1685,7 +1751,12 @@ pub const Qwen4Weights = struct {
         return self.fillV5OrV6BlobDescs(sliced, true);
     }
 
-    fn uploadV5DescsOnly(self: *Qwen4Weights, name: []const u8, shard_kind: enum { none, w13, w2 }, shard_off: u32, shard_len: u32) !struct { handle: types.V5WeightHandle, blob_bytes: []align(64) u8 } {
+    const V5DescsOnlyRes = struct {
+        handle: types.V5WeightHandle,
+        blob_bytes: []align(64) u8,
+    };
+
+    fn uploadV5DescsOnly(self: *Qwen4Weights, name: []const u8, shard_kind: enum { none, w13, w2 }, shard_off: u32, shard_len: u32) !V5DescsOnlyRes {
         const blob_bytes: []align(64) u8 = if (self.tp_world == 1 or shard_kind == .none)
             try self.readPackEntry(name)
         else blk: {
@@ -1724,6 +1795,72 @@ pub const Qwen4Weights = struct {
         errdefer self.allocator.free(blob_bytes);
         const handle = try self.fillV5OrV6BlobDescs(blob_bytes, false);
         return .{ .handle = handle, .blob_bytes = blob_bytes };
+    }
+
+    fn measureStreamedV5PageBytesFromStream(
+        allocator: std.mem.Allocator,
+        sref: *const hix2pack.Hix2PackStream,
+        mm_opt: ?[]const u8,
+        num_layers: usize,
+        n_exp: usize,
+        blob_ext: []const u8,
+    ) !?[]usize {
+        const hdr_len = @sizeOf(hi2_v5.Hi2V5BlobHeader);
+        const rec_len = @sizeOf(hi2_v5.Hi2V5BlobRecord);
+        const tbl_len = hdr_len + n_exp * rec_len;
+        const tbl_buf = try allocator.alignedAlloc(u8, .@"8", tbl_len);
+        defer allocator.free(tbl_buf);
+
+        const pb_per_layer = try allocator.alloc(usize, num_layers);
+        var keep_pb = false;
+        defer if (!keep_pb) allocator.free(pb_per_layer);
+
+        var nbuf: [256]u8 = undefined;
+        for (0..num_layers) |l| {
+            const e13 = sref.getEntry(try std.fmt.bufPrint(&nbuf, "L{d}.moe.w13.{s}", .{ l, blob_ext })) orelse return null;
+            const e2 = sref.getEntry(try std.fmt.bufPrint(&nbuf, "L{d}.moe.w2.{s}", .{ l, blob_ext })) orelse return null;
+            if (e13.byte_len < tbl_len or e2.byte_len < tbl_len) return null;
+
+            const loadPrefix = struct {
+                fn run(st: *const hix2pack.Hix2PackStream, mm: ?[]const u8, ent: *const hix2pack.Hix2PackEntry, dst: []u8) !void {
+                    if (mm) |m_bytes| {
+                        const total_off = std.math.add(u64, st.header.payload_offset, ent.data_offset) catch return error.InvalidPackLayout;
+                        const off = std.math.cast(usize, total_off) orelse return error.InvalidPackLayout;
+                        if (off > m_bytes.len or dst.len > m_bytes.len - off) return error.InvalidPackLayout;
+                        @memcpy(dst, m_bytes[off .. off + dst.len]);
+                    } else {
+                        try st.readEntryRange(ent, 0, dst);
+                    }
+                }
+            }.run;
+
+            var max_slab_l: usize = 256;
+            // Read w13 table then w2 table, tracking per-expert slice span on monotonic packs.
+            try loadPrefix(sref, mm_opt, e13, tbl_buf);
+            const h13: *const hi2_v5.Hi2V5BlobHeader = @ptrCast(@alignCast(tbl_buf.ptr));
+            if (!std.mem.eql(u8, &h13.magic, &hi2_v5.HI2_V5_BLOB_MAGIC) or h13.num_experts != n_exp) return null;
+            const recs13 = try allocator.alloc(hi2_v5.Hi2V5BlobRecord, n_exp);
+            defer allocator.free(recs13);
+            @memcpy(recs13, @as([*]const hi2_v5.Hi2V5BlobRecord, @ptrCast(@alignCast(tbl_buf.ptr + hdr_len)))[0..n_exp]);
+
+            try loadPrefix(sref, mm_opt, e2, tbl_buf);
+            const h2: *const hi2_v5.Hi2V5BlobHeader = @ptrCast(@alignCast(tbl_buf.ptr));
+            if (!std.mem.eql(u8, &h2.magic, &hi2_v5.HI2_V5_BLOB_MAGIC) or h2.num_experts != n_exp) return null;
+            const recs2: [*]const hi2_v5.Hi2V5BlobRecord = @ptrCast(@alignCast(tbl_buf.ptr + hdr_len));
+
+            for (0..n_exp) |e| {
+                const next13: u64 = if (e + 1 < n_exp) recs13[e + 1].codes_off else e13.byte_len;
+                const next2: u64 = if (e + 1 < n_exp) recs2[e + 1].codes_off else e2.byte_len;
+                if (next13 <= recs13[e].codes_off or next2 <= recs2[e].codes_off) return null;
+                const sz13: u64 = next13 - recs13[e].codes_off;
+                const sz2: u64 = next2 - recs2[e].codes_off;
+                const w2_base = std.mem.alignForward(u64, sz13, 64);
+                max_slab_l = @max(max_slab_l, @as(usize, @intCast(w2_base + sz2)));
+            }
+            pb_per_layer[l] = std.mem.alignForward(usize, max_slab_l, 256);
+        }
+        keep_pb = true;
+        return pb_per_layer;
     }
 
     fn readI64Array(self: *const Qwen4Weights, name: []const u8) ![]i64 {
@@ -1864,13 +2001,68 @@ pub const Qwen4Weights = struct {
             );
         }
 
+        const num_layers: usize = @intCast(mc.num_hidden_layers);
+        const stream_moe = offload_moe and tp_world == 1 and mc.quant_format == .hi2_v5_0;
+        const streamed_pb_per_layer: ?[]usize = if (stream_moe)
+            (try measureStreamedV5PageBytesFromStream(
+                allocator,
+                &stream,
+                mapped_pack,
+                num_layers,
+                @intCast(mc.n_routed_experts),
+                blob_ext,
+            )) orelse return error.InvalidBlob
+        else
+            null;
+        defer if (streamed_pb_per_layer) |pb| allocator.free(pb);
+
+        const pager_cfg_plan = expert_pager.MoeOffloadConfig{
+            .dev_idx = dev_idx,
+            .vram_kind = mem_kind,
+            .vram_budget_mb = cfg.moe_offload_vram_mb,
+            .ram_budget_mb = cfg.moe_offload_ram_mb,
+            .vram_slots_per_layer = cfg.moe_offload_vram_slots_per_layer,
+            .ram_slots_per_layer = cfg.moe_offload_ram_slots_per_layer,
+            .disk_path = cfg.moe_offload_disk_path,
+            .min_slots_per_layer = @max(@as(usize, 1), @as(usize, @intCast(mc.num_experts_per_tok))),
+            .lookahead_stage_disk = false,
+        };
+        const moe_planned_ram_bytes: u64 = if (!offload_moe)
+            0
+        else if (streamed_pb_per_layer) |pb|
+            try expert_pager.MoeExpertPager.computePlannedRamBytes(
+                allocator,
+                num_layers,
+                @intCast(mc.n_routed_experts),
+                pb,
+                pager_cfg_plan,
+            )
+        else blk_mram: {
+            const full_w = types.computeWeightVramBytesTpEx(stream.entries, mc.n_routed_experts, false, tp_world, sh.shard_qsa_kv, sh.hc_sharded);
+            const off_w = types.computeWeightVramBytesTpEx(stream.entries, mc.n_routed_experts, true, tp_world, sh.shard_qsa_kv, sh.hc_sharded);
+            const tot_exp = full_w -| off_w;
+            if (cfg.moe_offload_ram_slots_per_layer > 0 and mc.n_routed_experts > 0) {
+                const frac = @min(@as(u64, cfg.moe_offload_ram_slots_per_layer), @as(u64, @intCast(mc.n_routed_experts)));
+                break :blk_mram (tot_exp * frac) / @as(u64, @intCast(mc.n_routed_experts));
+            }
+            if (cfg.moe_offload_ram_mb > 0) {
+                const req = @as(u64, cfg.moe_offload_ram_mb) * 1024 * 1024;
+                break :blk_mram @min(tot_exp, @max(req, @as(u64, cfg.moe_offload_vram_mb) * 1024 * 1024));
+            }
+            break :blk_mram tot_exp;
+        };
+
         var ple_total_bytes: u64 = 0;
         for (stream.entries) |ent| {
             if (std.mem.indexOf(u8, ent.name, ".ple.ngram.") != null) {
                 ple_total_bytes += ent.byte_len;
             }
         }
-        const ple_mode = ngram.resolvePleStorageMode(cfg.ple_storage, ple_total_bytes);
+        const ple_reserved_ram_bytes: u64 =
+            moe_planned_ram_bytes +
+            @as(u64, cfg.kv_offload_ram_mb) * 1024 * 1024 +
+            (if (offload_moe and cfg.moe_offload_disk_path != null) @as(u64, 4) * 1024 * 1024 * 1024 else 0);
+        const ple_mode = ngram.resolvePleStorageModeEx(cfg.ple_storage, ple_total_bytes, ple_reserved_ram_bytes);
 
         const has_mtp_pack = (stream.getEntry("mtp.fc_embedding") != null);
         if (cfg.speculator_mode == .mtp and cfg.mtp_model_path == null and !has_mtp_pack) {
@@ -1886,17 +2078,16 @@ pub const Qwen4Weights = struct {
         var weights_arena = try arena_mod.VramArena.init(device, dev_idx, vram_bytes, mem_kind);
         errdefer weights_arena.deinit(device);
 
-        const num_layers: usize = @intCast(mc.num_hidden_layers);
         const layers = try allocator.alloc(types.LayerWeights, num_layers);
         errdefer allocator.free(layers);
 
-        const moe_w13_blobs: ?[][]u8 = if (offload_moe) try allocator.alloc([]u8, num_layers) else null;
+        const moe_w13_blobs: ?[][]u8 = if (offload_moe and !stream_moe) try allocator.alloc([]u8, num_layers) else null;
         if (moe_w13_blobs) |b| @memset(b, &.{});
         defer if (moe_w13_blobs) |b| {
             for (b) |sl| if (sl.len > 0) allocator.free(@as([]align(64) u8, @alignCast(sl)));
             allocator.free(b);
         };
-        const moe_w2_blobs: ?[][]u8 = if (offload_moe) try allocator.alloc([]u8, num_layers) else null;
+        const moe_w2_blobs: ?[][]u8 = if (offload_moe and !stream_moe) try allocator.alloc([]u8, num_layers) else null;
         if (moe_w2_blobs) |b| @memset(b, &.{});
         defer if (moe_w2_blobs) |b| {
             for (b) |sl| if (sl.len > 0) allocator.free(@as([]align(64) u8, @alignCast(sl)));
@@ -1933,8 +2124,32 @@ pub const Qwen4Weights = struct {
         owned_mmap_local = null;
         errdefer if (self.stream) |*s| s.deinit();
         errdefer if (self.owned_mmap) |mm| hix2pack.Hix2PackStream.munmapReadOnly(mm);
+        errdefer {
+            if (self.expert_pager) |*ep| {
+                ep.deinit();
+                self.expert_pager = null;
+            }
+            if (self.q_copy) |qc| {
+                device.destroyQueue(qc);
+                self.q_copy = null;
+            }
+        }
         self.profile.open_mmap_ns = elapsedNsSince(t_open0);
         self.has_vision = (self.stream.?.getEntry("vis.patch_w") != null);
+
+        if (streamed_pb_per_layer) |pb_per_layer| {
+            const qc = try device.createQueue(dev_idx, .normal);
+            self.q_copy = qc;
+            self.expert_pager = try expert_pager.MoeExpertPager.initStaged(
+                allocator,
+                device,
+                qc,
+                num_layers,
+                @intCast(mc.n_routed_experts),
+                pb_per_layer,
+                pager_cfg_plan,
+            );
+        }
 
         const emb_i8_ent = self.stream.?.getEntry("embed.row_i8") orelse return error.MissingPackEntry;
         if (emb_i8_ent.ndim != 2 or
@@ -2239,41 +2454,64 @@ pub const Qwen4Weights = struct {
             const moe_sh = sh.moeShardForLayer(&mc, l);
             const sh_sh = sh.shShardForLayer(&mc, l);
 
-            const w13_res = if (offload_moe) blk: {
+            const w13_res: V5DescsOnlyRes = if (self.expert_pager != null)
+                try self.uploadV5DescsOnly(try std.fmt.bufPrint(&nbuf, "L{d}.moe.w13.{s}", .{ l, blob_ext }), .w13, moe_sh.off, moe_sh.len)
+            else if (offload_moe) blk: {
                 const r = try self.uploadV5DescsOnly(try std.fmt.bufPrint(&nbuf, "L{d}.moe.w13.{s}", .{ l, blob_ext }), .w13, moe_sh.off, moe_sh.len);
                 moe_w13_blobs.?[l] = r.blob_bytes;
-                break :blk r.handle;
-            } else if (sh.moe_ep)
-                try self.sliceQuantBlob(
-                    try std.fmt.bufPrint(&nbuf, "L{d}.moe.w13.{s}", .{ l, blob_ext }),
-                    .{ .expert_shard = .{ .ep_world = sh.moe_ep_world, .ep_rank = sh.moe_ep_rank } },
-                )
-            else
-                try self.sliceQuantBlob(
-                    try std.fmt.bufPrint(&nbuf, "L{d}.moe.w13.{s}", .{ l, blob_ext }),
-                    .{ .split_half_row_shard = .{ .half_rows = mc.intermediate_size, .part_off = moe_sh.off, .part_len = moe_sh.len } },
-                );
+                break :blk r;
+            } else .{
+                .handle = if (sh.moe_ep)
+                    try self.sliceQuantBlob(
+                        try std.fmt.bufPrint(&nbuf, "L{d}.moe.w13.{s}", .{ l, blob_ext }),
+                        .{ .expert_shard = .{ .ep_world = sh.moe_ep_world, .ep_rank = sh.moe_ep_rank } },
+                    )
+                else
+                    try self.sliceQuantBlob(
+                        try std.fmt.bufPrint(&nbuf, "L{d}.moe.w13.{s}", .{ l, blob_ext }),
+                        .{ .split_half_row_shard = .{ .half_rows = mc.intermediate_size, .part_off = moe_sh.off, .part_len = moe_sh.len } },
+                    ),
+                .blob_bytes = &.{},
+            };
+            defer if (moe_w13_blobs == null and w13_res.blob_bytes.len > 0) allocator.free(w13_res.blob_bytes);
 
-            const w2_res = if (offload_moe) blk: {
+            const w2_res: V5DescsOnlyRes = if (self.expert_pager != null)
+                try self.uploadV5DescsOnly(try std.fmt.bufPrint(&nbuf, "L{d}.moe.w2.{s}", .{ l, blob_ext }), .w2, moe_sh.off, moe_sh.len)
+            else if (offload_moe) blk: {
                 const r = try self.uploadV5DescsOnly(try std.fmt.bufPrint(&nbuf, "L{d}.moe.w2.{s}", .{ l, blob_ext }), .w2, moe_sh.off, moe_sh.len);
                 moe_w2_blobs.?[l] = r.blob_bytes;
-                break :blk r.handle;
-            } else if (sh.moe_ep)
-                try self.sliceQuantBlob(
-                    try std.fmt.bufPrint(&nbuf, "L{d}.moe.w2.{s}", .{ l, blob_ext }),
-                    .{ .expert_shard = .{ .ep_world = sh.moe_ep_world, .ep_rank = sh.moe_ep_rank } },
-                )
-            else
-                try self.sliceQuantBlob(
-                    try std.fmt.bufPrint(&nbuf, "L{d}.moe.w2.{s}", .{ l, blob_ext }),
-                    .{ .k_shard = .{ .k_lo = moe_sh.off, .k_slice = moe_sh.len } },
+                break :blk r;
+            } else .{
+                .handle = if (sh.moe_ep)
+                    try self.sliceQuantBlob(
+                        try std.fmt.bufPrint(&nbuf, "L{d}.moe.w2.{s}", .{ l, blob_ext }),
+                        .{ .expert_shard = .{ .ep_world = sh.moe_ep_world, .ep_rank = sh.moe_ep_rank } },
+                    )
+                else
+                    try self.sliceQuantBlob(
+                        try std.fmt.bufPrint(&nbuf, "L{d}.moe.w2.{s}", .{ l, blob_ext }),
+                        .{ .k_shard = .{ .k_lo = moe_sh.off, .k_slice = moe_sh.len } },
+                    ),
+                .blob_bytes = &.{},
+            };
+            defer if (moe_w2_blobs == null and w2_res.blob_bytes.len > 0) allocator.free(w2_res.blob_bytes);
+
+            if (self.expert_pager) |*ep| {
+                try ep.stageLayer(l, w13_res.blob_bytes, w2_res.blob_bytes);
+                ep.attachLayerDescTables(
+                    l,
+                    self.weights_arena.buf,
+                    w13_res.handle.descs.offset,
+                    self.weights_arena.buf,
+                    w2_res.handle.descs.offset,
                 );
+            }
 
             lw.moe = .{
                 .gate = try self.uploadEntry(try std.fmt.bufPrint(&nbuf, "L{d}.moe.gate", .{l})),
                 .sh_gate_w = try self.uploadEntry(try std.fmt.bufPrint(&nbuf, "L{d}.moe.sh_gate_w", .{l})),
-                .w13 = w13_res,
-                .w2 = w2_res,
+                .w13 = w13_res.handle,
+                .w2 = w2_res.handle,
                 .sh_gate = try self.sliceQuantBlob(
                     try std.fmt.bufPrint(&nbuf, "L{d}.moe.sh_gate.{s}", .{ l, blob_ext }),
                     .{ .row_shard = .{ .row_lo = sh_sh.off, .row_count = sh_sh.len } },
@@ -2362,7 +2600,7 @@ pub const Qwen4Weights = struct {
             };
         }
 
-        if (offload_moe) {
+        if (offload_moe and self.expert_pager == null) {
             const qc = try device.createQueue(dev_idx, .normal);
             self.q_copy = qc;
             errdefer {
@@ -2384,6 +2622,7 @@ pub const Qwen4Weights = struct {
                     .ram_slots_per_layer = cfg.moe_offload_ram_slots_per_layer,
                     .disk_path = cfg.moe_offload_disk_path,
                     .min_slots_per_layer = @max(@as(usize, 1), @as(usize, @intCast(mc.num_experts_per_tok))),
+                    .lookahead_stage_disk = false,
                 },
             );
             errdefer ep.deinit();

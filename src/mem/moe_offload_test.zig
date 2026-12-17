@@ -94,8 +94,10 @@ fn verifyParity(
     label: []const u8,
     base: *const MoeScenarioResult,
     cand: *const MoeScenarioResult,
+    dec_max_abs_tol: f64,
+    dec_rel_l2_tol: f64,
     out: anytype,
-) !struct { rel_l2: f64, dec_max_abs: f64 } {
+) !struct { rel_l2: f64, dec_max_abs: f64, dec_rel_l2: f64 } {
     for (0..base.tokens.len) |i| {
         if (cand.tokens[i] != base.tokens[i]) {
             try out.print(
@@ -124,20 +126,29 @@ fn verifyParity(
     }
 
     var dec_max_abs: f64 = 0.0;
+    var dec_num: f64 = 0.0;
+    var dec_den: f64 = 0.0;
     for (base.decode_logits, cand.decode_logits) |a, b| {
         if (!std.math.isFinite(a) or !std.math.isFinite(b)) {
             try out.print("[FAIL] {s}_decode: non-finite logit observed\n", .{label});
             return error.VerificationFailed;
         }
-        const ad = @abs(@as(f64, a) - @as(f64, b));
+        const da = @as(f64, a) - @as(f64, b);
+        const ad = @abs(da);
         if (ad > dec_max_abs) dec_max_abs = ad;
+        dec_num += da * da;
+        dec_den += @as(f64, a) * @as(f64, a);
     }
-    if (dec_max_abs != 0.0) {
-        try out.print("[FAIL] {s}_decode_max_abs: max_abs={e:.3} (expected 0.0)\n", .{ label, dec_max_abs });
+    const dec_rel_l2: f64 = if (dec_den > 0.0) @sqrt(dec_num / dec_den) else @sqrt(dec_num);
+    if (dec_max_abs > dec_max_abs_tol or dec_rel_l2 > dec_rel_l2_tol) {
+        try out.print(
+            "[FAIL] {s}_decode_parity: max_abs={e:.3} (tol {e:.3}) rel_l2={e:.3} (tol {e:.3})\n",
+            .{ label, dec_max_abs, dec_max_abs_tol, dec_rel_l2, dec_rel_l2_tol },
+        );
         return error.VerificationFailed;
     }
 
-    return .{ .rel_l2 = rel_l2, .dec_max_abs = dec_max_abs };
+    return .{ .rel_l2 = rel_l2, .dec_max_abs = dec_max_abs, .dec_rel_l2 = dec_rel_l2 };
 }
 
 pub fn runTestMoeOffload(
@@ -188,7 +199,7 @@ pub fn runTestMoeOffload(
     }, false);
     defer base.deinit(allocator);
 
-    // 2. 2-Tier Offload (10 VRAM slots/layer) + k_dma=1 Direct-Router Lookahead
+    // 2. 2-Tier Offload (10 VRAM slots/layer) + k_dma=1 Direct-Router Lookahead (GPU exact parity)
     var two_tier = try runMoeScenario(allocator, io, device, q, sig, hsaco_dir, mem_kind, pack_path, &prompt, .{
         .max_seq_len = 64,
         .max_chunk = 8,
@@ -197,10 +208,11 @@ pub fn runTestMoeOffload(
         .ple_storage = .ram,
         .moe_offload_vram_slots_per_layer = 10,
         .moe_lookahead = true,
+        .moe_cpu_cold = false,
     }, true);
     defer two_tier.deinit(allocator);
 
-    const m2 = try verifyParity("moe_offload_2tier", &base, &two_tier, out);
+    const m2 = try verifyParity("moe_offload_2tier", &base, &two_tier, 0.0, 0.0, out);
     const s2 = two_tier.stats.?;
     if (s2.evictions_dirty_d2h != 0 or s2.misses_h2d == 0 or s2.evictions_clean == 0 or s2.bytes_h2d == 0 or two_tier.lookahead_prefetches == 0) {
         try out.print(
@@ -214,6 +226,41 @@ pub fn runTestMoeOffload(
         .{ m2.rel_l2, m2.dec_max_abs, s2.hits_vram, s2.misses_h2d, two_tier.lookahead_prefetches, s2.lookahead_hits, s2.evictions_clean, s2.bytes_h2d },
     );
 
+    // 2b. 2-Tier Hybrid CPU+GPU Offload (cold experts evaluated on AVX2/CPU, exact greedy token match)
+    const env_cpu_cold = if (std.c.getenv("HIX2_MOE_CPU_COLD")) |raw|
+        !std.mem.eql(u8, std.mem.sliceTo(raw, 0), "0")
+    else
+        true;
+    if (env_cpu_cold) {
+        var two_tier_hyb = try runMoeScenario(allocator, io, device, q, sig, hsaco_dir, mem_kind, pack_path, &prompt, .{
+            .max_seq_len = 64,
+            .max_chunk = 8,
+            .max_active_seqs = 1,
+            .served_model_name = "qwen4-moe-2tier-hybrid",
+            .ple_storage = .ram,
+            .moe_offload_vram_slots_per_layer = 10,
+            .moe_lookahead = true,
+            .moe_cpu_cold = true,
+        }, true);
+        defer two_tier_hyb.deinit(allocator);
+
+        const m2h = try verifyParity("moe_offload_2tier_hybrid", &base, &two_tier_hyb, 1.0e-1, 2.5e-2, out);
+        const s2h = two_tier_hyb.stats.?;
+        if (s2h.evictions_dirty_d2h != 0 or s2h.cpu_cold_evals == 0 or s2h.evictions_clean == 0 or two_tier_hyb.lookahead_prefetches == 0) {
+            try out.print(
+                "[FAIL] moe_offload_2tier_hybrid_stats: dirty_d2h={d} cpu_cold_evals={d} evict_clean={d} lookahead_prefetches={d}\n",
+                .{ s2h.evictions_dirty_d2h, s2h.cpu_cold_evals, s2h.evictions_clean, two_tier_hyb.lookahead_prefetches },
+            );
+            return error.VerificationFailed;
+        }
+        try out.print(
+            "[PASS] moe_offload_2tier_hybrid (prefill_rel_l2={e:.2}, dec_rel_l2={e:.2}, dec_max_abs={e:.2}, hits={d}, cpu_cold={d}, misses_h2d={d}, lookahead_pref={d}, lookahead_hits={d}, rebal={d})\n",
+            .{ m2h.rel_l2, m2h.dec_rel_l2, m2h.dec_max_abs, s2h.hits_vram, s2h.cpu_cold_evals, s2h.misses_h2d, two_tier_hyb.lookahead_prefetches, s2h.lookahead_hits, s2h.rebalances },
+        );
+    } else {
+        try out.print("[SKIP] moe_offload_2tier_hybrid (disabled via HIX2_MOE_CPU_COLD=0)\n", .{});
+    }
+
     // 3. 3-Tier Disk Offload (10 VRAM / 12 RAM slots/layer + disk spill)
     var three_tier = try runMoeScenario(allocator, io, device, q, sig, hsaco_dir, mem_kind, pack_path, &prompt, .{
         .max_seq_len = 64,
@@ -225,10 +272,11 @@ pub fn runTestMoeOffload(
         .moe_offload_ram_slots_per_layer = 12,
         .moe_offload_disk_path = disk_path,
         .moe_lookahead = true,
+        .moe_cpu_cold = false,
     }, true);
     defer three_tier.deinit(allocator);
 
-    const m3 = try verifyParity("moe_offload_3tier", &base, &three_tier, out);
+    const m3 = try verifyParity("moe_offload_3tier", &base, &three_tier, 0.0, 0.0, out);
     const s3 = three_tier.stats.?;
     if (s3.evictions_dirty_d2h != 0 or s3.misses_h2d == 0 or s3.evictions_clean == 0 or s3.bytes_disk_read == 0 or three_tier.lookahead_prefetches == 0) {
         try out.print(

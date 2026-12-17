@@ -368,6 +368,59 @@ pub const AutoOffloadPlan = struct {
     kv_offload_ram_mb: usize = 0,
 };
 
+pub fn computeQwen4MoeOffloadBudget(
+    mc: *const model_config.ModelConfig,
+    full_weights_bytes: u64,
+    offloaded_weights_bytes: u64,
+    moe_offload_pct: u8,
+    measured_min_pool_bytes: u64,
+) usize {
+    if (moe_offload_pct == 0 or offloaded_weights_bytes >= full_weights_bytes) return 0;
+    const moe_bytes = full_weights_bytes - offloaded_weights_bytes;
+    const resident_pct: u64 = 100 - @min(@as(u64, moe_offload_pct), 100);
+    const target_bytes = (moe_bytes * resident_pct) / 100;
+    const n_layers: u64 = @max(@as(u64, 1), mc.num_hidden_layers);
+    const n_exp: u64 = @max(@as(u64, 1), mc.n_routed_experts);
+    const top_k: u64 = @max(@as(u64, 1), @min(n_exp, mc.num_experts_per_tok));
+    const per_exp_bytes = (moe_bytes + (n_layers * n_exp - 1)) / (n_layers * n_exp);
+    const min_pool_bytes = if (measured_min_pool_bytes > 0)
+        measured_min_pool_bytes
+    else
+        @min(moe_bytes, @max(@as(u64, 64 * 1024 * 1024), n_layers * top_k * per_exp_bytes));
+    const clamped_bytes = @max(target_bytes, min_pool_bytes);
+    const mib: u64 = 1024 * 1024;
+    return @intCast(@max(@as(u64, 1), (clamped_bytes + mib - 1) / mib));
+}
+
+pub fn resolveExplicitMoeOffload(
+    avail_vram_bytes: u64,
+    full_weights_bytes: u64,
+    offloaded_weights_bytes: u64,
+    fixed_overhead_bytes: u64,
+    ram_budget_mb: usize,
+    explicit_vram_mb: usize,
+) AutoOffloadPlan {
+    if (explicit_vram_mb == 0) {
+        return .{
+            .can_fit = (full_weights_bytes +| fixed_overhead_bytes <= avail_vram_bytes),
+            .moe_offload_vram_mb = 0,
+            .moe_offload_ram_mb = 0,
+            .kv_offload_ram_mb = ram_budget_mb,
+        };
+    }
+    const pool_bytes = @as(u64, explicit_vram_mb) * 1024 * 1024;
+    if (offloaded_weights_bytes +| fixed_overhead_bytes +| pool_bytes > avail_vram_bytes) {
+        return .{ .can_fit = false };
+    }
+    const moe_ram: usize = if (ram_budget_mb > 0) @max(@as(usize, 1), (ram_budget_mb * 3) / 4) else 0;
+    return .{
+        .can_fit = true,
+        .moe_offload_vram_mb = explicit_vram_mb,
+        .moe_offload_ram_mb = moe_ram,
+        .kv_offload_ram_mb = ram_budget_mb -| moe_ram,
+    };
+}
+
 pub fn resolveAutoOffload(
     avail_vram_bytes: u64,
     full_weights_bytes: u64,
@@ -482,6 +535,7 @@ pub const CommonServeOpts = struct {
     max_seq_len_opt: ?usize,
     max_active_seqs: usize,
     ram_budget_mb: usize = 0,
+    moe_offload_pct: ?u8 = null,
     kv_resident_tokens: u32 = 0,
     kv_host_tokens: usize = 0,
     spill_dir: ?[]const u8 = null,
@@ -966,12 +1020,20 @@ pub fn runQwen4ServeOrLoopback(opts: Qwen4ServeOpts, out: anytype) !void {
     if (want_q4_df2) {
         try qwen4_runner.weights.addDFlash2VramEstimate(c.allocator, &df2_extra, pfp, 4096, q4_target_chunk, c.tp_world, df2_spec_path);
     }
+    const explicit_moe_mb: ?usize = if (c.moe_offload_pct) |pct|
+        computeQwen4MoeOffloadBudget(&pack_info.mc, pack_info.full_weights_bytes, pack_info.offloaded_weights_bytes, pct, pack_info.min_moe_pool_bytes)
+    else
+        null;
+    const eff_base_weights: u64 = if (explicit_moe_mb) |mb|
+        (if (mb > 0) pack_info.offloaded_weights_bytes +| @as(u64, mb) * 1024 * 1024 else pack_info.full_weights_bytes)
+    else
+        pack_info.full_weights_bytes;
     const need_pre_avail = opts.auto_kv_mode or (c.max_seq_len_opt == null);
     const pre_avail: u64 = if (need_pre_avail) blk_pa: {
         const probe_kv: kv_conv_pager.KvCacheMode = if (opts.auto_kv_mode) .int8_per32 else opts.kv_cache_mode;
         const min_est = try qwen4_runner.weights.estimateServingVramFromConfig(
             &pack_info.mc,
-            pack_info.full_weights_bytes,
+            eff_base_weights,
             4096,
             q4_probe_chunk,
             probe_kv,
@@ -981,9 +1043,9 @@ pub fn runQwen4ServeOrLoopback(opts: Qwen4ServeOpts, out: anytype) !void {
         const min_fixed = min_est.scratch_bytes +| df2_extra.scratch_bytes +| min_est.per_slot_bytes +| df2_extra.per_slot_bytes;
         const min_full = min_est.weights_bytes +| df2_extra.weights_bytes +| min_fixed;
         const min_off_w = pack_info.offloaded_weights_bytes +|
-            (min_est.weights_bytes -| pack_info.full_weights_bytes) +|
+            (min_est.weights_bytes -| eff_base_weights) +|
             df2_extra.weights_bytes;
-        const min_wait = if (pack_info.offloaded_weights_bytes < pack_info.full_weights_bytes)
+        const min_wait = if (explicit_moe_mb == null and pack_info.offloaded_weights_bytes < pack_info.full_weights_bytes)
             @min(min_full, min_off_w +| min_fixed +| (512 * 1024 * 1024))
         else
             min_full;
@@ -992,7 +1054,7 @@ pub fn runQwen4ServeOrLoopback(opts: Qwen4ServeOpts, out: anytype) !void {
     const eff_kv_mode: kv_conv_pager.KvCacheMode = if (opts.auto_kv_mode)
         resolveQwen4AutoKvMode(
             &pack_info.mc,
-            pack_info.full_weights_bytes,
+            eff_base_weights,
             pre_avail,
             q4_target_chunk,
             c.max_active_seqs,
@@ -1011,7 +1073,7 @@ pub fn runQwen4ServeOrLoopback(opts: Qwen4ServeOpts, out: anytype) !void {
     else
         resolveQwen4AutoMaxSeq(
             &pack_info.mc,
-            pack_info.full_weights_bytes,
+            eff_base_weights,
             pre_avail,
             q4_target_chunk,
             c.max_active_seqs,
@@ -1076,13 +1138,18 @@ pub fn runQwen4ServeOrLoopback(opts: Qwen4ServeOpts, out: anytype) !void {
     const min_moe_pool: u64 = 512 * 1024 * 1024;
     const full_threshold = q4_est_full.weights_bytes +| fixed_overhead;
     const moe_threshold = off_weights +| fixed_overhead +| min_moe_pool;
-    const wait_target = if (off_weights < q4_est_full.weights_bytes)
+    const wait_target = if (explicit_moe_mb) |mb|
+        (if (mb > 0) off_weights +| fixed_overhead +| (@as(u64, mb) * 1024 * 1024) else full_threshold)
+    else if (off_weights < q4_est_full.weights_bytes)
         @min(full_threshold, moe_threshold)
     else
         full_threshold;
     const q4_avail_vram = computeMinAvailVram(c.io, c.allocator, c.topo, @intCast(c.tp_world), c.gpu_mem_util, wait_target);
     const per_rank_ram_mb = perRankRamBudgetMb(c.ram_budget_mb, c.tp_world);
-    const offload_plan = resolveAutoOffload(q4_avail_vram, q4_est_full.weights_bytes, off_weights, fixed_overhead, per_rank_ram_mb);
+    const offload_plan = if (explicit_moe_mb) |mb|
+        resolveExplicitMoeOffload(q4_avail_vram, q4_est_full.weights_bytes, off_weights, fixed_overhead, per_rank_ram_mb, mb)
+    else
+        resolveAutoOffload(q4_avail_vram, q4_est_full.weights_bytes, off_weights, fixed_overhead, per_rank_ram_mb);
     if (!offload_plan.can_fit) {
         try out.print(
             "Error: insufficient VRAM for Qwen4 context={d} tp={d} (need >= {d} MiB/GPU, budget={d} MiB at util={d:.2}); pass --max-seq-len <n>\n",
@@ -1202,6 +1269,7 @@ pub fn runQwen4ServeOrLoopback(opts: Qwen4ServeOpts, out: anytype) !void {
         .moe_offload_ram_mb = offload_plan.moe_offload_ram_mb,
         .moe_offload_disk_path = if (offload_plan.moe_offload_vram_mb > 0) spill.moe_path else null,
         .moe_lookahead = true,
+        .moe_cpu_cold = if (std.c.getenv("HIX2_MOE_CPU_COLD")) |raw| !std.mem.eql(u8, std.mem.sliceTo(raw, 0), "0") else true,
         .enable_graphs = true,
         .enable_megakernel = true,
         .speculator_mode = c.speculator_mode,
@@ -1831,6 +1899,18 @@ test "Qwen4ServeOpts defaults kv_cache_mode to fp16 and resolveAutoOffload adapt
     // Insufficient even with MoE offloaded -> cannot fit
     const oom = resolveAutoOffload(5 * giB, 18 * giB, 4 * giB, 2 * giB, 0);
     try std.testing.expect(!oom.can_fit);
+
+    // Explicit --moe-offload-pct conversion and headroom sizing
+    try std.testing.expectEqual(@as(usize, 0), computeQwen4MoeOffloadBudget(&mc_q4, 18 * giB, 3 * giB, 0, 0));
+    const mb20 = computeQwen4MoeOffloadBudget(&mc_q4, 18 * giB, 3 * giB, 20, 0);
+    try std.testing.expectEqual(@as(usize, 12288), mb20);
+    const mb40 = computeQwen4MoeOffloadBudget(&mc_q4, 18 * giB, 3 * giB, 40, 0);
+    try std.testing.expectEqual(@as(usize, 9216), mb40);
+    const mb100_measured = computeQwen4MoeOffloadBudget(&mc_q4, 18 * giB, 3 * giB, 100, 900 * 1024 * 1024 + 512);
+    try std.testing.expectEqual(@as(usize, 901), mb100_measured);
+    const exp20 = resolveExplicitMoeOffload(22 * giB, 18 * giB, 3 * giB, 2 * giB, 4096, mb20);
+    try std.testing.expect(exp20.can_fit);
+    try std.testing.expectEqual(mb20, exp20.moe_offload_vram_mb);
 }
 
 test "serve review fixes: perRankRamBudgetMb, runtime headroom SWA scaling, legacy offloaded weight, private spill dir" {

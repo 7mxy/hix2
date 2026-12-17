@@ -39,6 +39,10 @@ pub fn readHostMemAvailableBytes() ?u64 {
 }
 
 pub fn resolvePleStorageMode(requested: PleStorageMode, total_ple_bytes: u64) PleStorageMode {
+    return resolvePleStorageModeEx(requested, total_ple_bytes, 0);
+}
+
+pub fn resolvePleStorageModeEx(requested: PleStorageMode, total_ple_bytes: u64, reserved_extra_bytes: u64) PleStorageMode {
     switch (requested) {
         .ram => return .ram,
         .disk => return .disk,
@@ -46,7 +50,7 @@ pub fn resolvePleStorageMode(requested: PleStorageMode, total_ple_bytes: u64) Pl
             if (total_ple_bytes <= 64 * 1024 * 1024) return .ram;
             if (readHostMemAvailableBytes()) |avail| {
                 const headroom: u64 = 4 * 1024 * 1024 * 1024;
-                if (avail >= total_ple_bytes +| headroom) return .ram;
+                if (avail >= total_ple_bytes +| headroom +| reserved_extra_bytes) return .ram;
             }
             return .disk;
         },

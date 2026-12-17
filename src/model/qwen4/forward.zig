@@ -15,6 +15,7 @@ const qsa_ws = @import("qsa_ws.zig");
 const dense_gemm = @import("../dense_gemm.zig");
 const prefill_heuristics = @import("../prefill_heuristics.zig");
 const prof_mod = @import("../../sched/prof.zig");
+const cpu_moe = @import("../../cpu/moe_expert.zig");
 
 const q_pipe = types.q_pipe;
 const q_par = types.q_par;
@@ -4610,6 +4611,14 @@ pub fn submitLayerMoe(
                 try self.device.submitKernelEx(rk.q, rk.k.router_topk8, .{ 1, 1, 1 }, .{ 256, 1, 1 }, 0, std.mem.asBytes(&pra), null, q_par);
             }
             try advanceSharedExpert(self, rk, &sh_states[r], lw.moe, m_tot, q_par);
+            if (!lw.moe.w13.needs_pair_quant) {
+                if (lw.moe.w13.isGgml()) {
+                    try submitGgmlQuantA8(self, rk, rk.scratch.blk_in.va, rk.scratch.x_i8.va, rk.scratch.x_sc.va, rk.scratch.x_sum.va, m_tot, H, abi.HIX2_ACT_SWIGLU_NONE, H, q_par);
+                } else {
+                    try submitV5FwhtQuant(self, rk, rk.scratch.blk_in.va, lw.moe.w13, rk.scratch.x_i8.va, rk.scratch.x_sc.va, m_tot, q_par);
+                }
+                early_fwht_w13[r] = true;
+            }
             try self.device.submitBarrier(rk.q, &.{}, rk.drain_sig);
             while (sh_states[r] != .done) {
                 try advanceSharedExpert(self, rk, &sh_states[r], lw.moe, m_tot, q_pipe);
@@ -4694,6 +4703,7 @@ pub fn submitLayerMoe(
     }
 
     var need_sub_batches = false;
+    var hybrid_handled = false;
     if (self.w.expert_pager) |*ep0| {
         for (0..w) |r| {
             const rk = self.rankAt(r);
@@ -4703,22 +4713,136 @@ pub fn submitLayerMoe(
         if (want_lookahead) {
             try self.device.copyD2H(std.mem.sliceAsBytes(self.host_pred_rids[0..top_k]), self.scratch_arena.buf, self.scratch.pred_rids.offset);
         }
-        const uniq_n = types.dedupU32Into(self.host_rids[0..pairs], self.host_uniq_eids);
-        if (uniq_n <= ep0.layerVramSlots(l)) {
-            for (0..w) |r| {
-                const rk = self.rankAt(r);
-                var ep_r = &(rk.w.expert_pager.?);
-                try ep_r.prepareLayerExperts(l, self.host_uniq_eids[0..uniq_n], rk.q);
+
+        const try_hybrid = (w == 1) and (m_tot == 1) and (top_k <= 16) and
+            (self.moe_cpu_pool != null) and (self.moe_cpu_vt != null) and
+            (self.moe_cold_ws != null) and (self.moe_hybrid_host_buf != null) and
+            (!self.rankAt(0).w.layers[l].moe.w13.isV6()) and (!self.rankAt(0).w.layers[l].moe.w13.isGgml());
+
+        var used_hybrid = false;
+        if (try_hybrid) {
+            const rk = self.rankAt(0);
+            const lw = &rk.w.layers[l];
+            ep0.pollLayerCompletions(l);
+
+            const route = ep0.partitionHybridRoute(l, self.host_rids[0..top_k]);
+            const n_gpu = route.n_gpu;
+            const n_cold = route.n_cold;
+
+            // Disk staging for GPU misses can reclaim clean unpinned RAM slabs, so use the
+            // ordinary batched GPU path whenever any routed expert needs disk staging.
+            if (n_cold > 0 and !route.has_disk_miss) {
+                used_hybrid = true;
+                hybrid_handled = true;
+
+                const hyb_buf = self.moe_hybrid_host_buf.?;
+                const hp = hyb_buf.host_ptr.?;
+                const h_bytes: usize = @as(usize, H) * 2;
+                const blk_host_bytes = hp[0..h_bytes];
+                const cold_out_off = std.mem.alignForward(usize, h_bytes + 64, 64);
+                const cold_out_u16: [*]u16 = @ptrCast(@alignCast(hp + cold_out_off));
+
+                var orig_rwts: [16]f32 = undefined;
+                try self.device.copyD2H(blk_host_bytes, rk.scratch_arena.buf, rk.scratch.blk_in.offset);
+                try self.device.copyD2H(std.mem.sliceAsBytes(orig_rwts[0..top_k]), rk.scratch_arena.buf, rk.scratch.rwts.offset);
+
+                if (n_gpu > 0) {
+                    const gpu_uniq_n = types.dedupU32Into(route.gpu_eids[0..n_gpu], self.host_uniq_eids);
+                    try ep0.prepareLayerExpertsEx(l, self.host_uniq_eids[0..gpu_uniq_n], rk.q, false);
+
+                    var re_rids: [16]u32 = undefined;
+                    var re_rwts: [16]f32 = undefined;
+                    for (0..n_gpu) |gi| {
+                        re_rids[gi] = route.gpu_eids[gi];
+                        re_rwts[gi] = orig_rwts[route.gpu_orig_k[gi]];
+                    }
+                    for (0..n_cold) |ci| {
+                        re_rids[n_gpu + ci] = route.cold_eids[ci];
+                        re_rwts[n_gpu + ci] = orig_rwts[route.cold_orig_k[ci]];
+                    }
+                    try self.device.copyH2D(rk.scratch_arena.buf, rk.scratch.rids.offset, std.mem.sliceAsBytes(re_rids[0..top_k]));
+                    try self.device.copyH2D(rk.scratch_arena.buf, rk.scratch.rwts.offset, std.mem.sliceAsBytes(re_rwts[0..top_k]));
+                    try submitRoutedMoe(
+                        self,
+                        rk,
+                        lw,
+                        rk.scratch.blk_in.va,
+                        rk.scratch.rids.va,
+                        rk.scratch.r_out.va,
+                        1,
+                        @intCast(n_gpu),
+                        &sh_states[0],
+                        early_fwht_w13[0],
+                        false,
+                    );
+                    self.device.flushQueue(rk.q);
+                } else {
+                    ep0.unpinLayer(l);
+                    var re_rwts: [16]f32 = undefined;
+                    for (0..n_cold) |ci| {
+                        re_rwts[ci] = orig_rwts[route.cold_orig_k[ci]];
+                    }
+                    try self.device.copyH2D(rk.scratch_arena.buf, rk.scratch.rwts.offset, std.mem.sliceAsBytes(re_rwts[0..top_k]));
+                    while (sh_states[0] != .done) {
+                        try advanceSharedExpert(self, rk, &sh_states[0], lw.moe, 1, q_pipe);
+                    }
+                    self.device.flushQueue(rk.q);
+                }
+
                 if (want_lookahead) {
-                    try ep_r.prefetchLayerExperts(l + 1, self.host_pred_rids[0..top_k]);
+                    try ep0.prefetchLayerExperts(l + 1, self.host_pred_rids[0..top_k]);
+                }
+
+                var specs: [16]cpu_moe.ColdKFirstExpertSpec = undefined;
+                for (0..n_cold) |ci| {
+                    const meta = ep0.getExpertMeta(l, route.cold_eids[ci]);
+                    const slab_va: u64 = @intFromPtr(route.cold_slabs[ci].ptr);
+                    specs[ci] = .{
+                        .d13 = meta.makeDescW13(slab_va),
+                        .d2 = meta.makeDescW2(slab_va),
+                    };
+                }
+                const blk_host_u16: [*]const u16 = @ptrCast(@alignCast(hp));
+                cpu_moe.computeColdExpertsHi2V5KFirst(
+                    self.moe_cpu_pool.?,
+                    self.moe_cpu_vt.?,
+                    blk_host_u16,
+                    specs[0..n_cold],
+                    &(self.moe_cold_ws.?),
+                    cold_out_u16,
+                );
+
+                const cold_bytes = @as(usize, n_cold) * h_bytes;
+                const r_out_off = rk.scratch.r_out.offset + @as(usize, n_gpu) * h_bytes;
+                try self.device.copyH2D(rk.scratch_arena.buf, r_out_off, hp[cold_out_off .. cold_out_off + cold_bytes]);
+
+                for (0..n_cold) |ci| {
+                    _ = try ep0.recordColdMissAndMaybePromote(l, route.cold_eids[ci], self.cfg.moe_cpu_promote_hits);
                 }
             }
-        } else {
-            need_sub_batches = true;
+        }
+
+        if (!used_hybrid) {
+            const uniq_n = types.dedupU32Into(self.host_rids[0..pairs], self.host_uniq_eids);
+            if (uniq_n <= ep0.layerVramSlots(l)) {
+                const is_scan = (m_tot > 4);
+                for (0..w) |r| {
+                    const rk = self.rankAt(r);
+                    var ep_r = &(rk.w.expert_pager.?);
+                    try ep_r.prepareLayerExpertsEx(l, self.host_uniq_eids[0..uniq_n], rk.q, is_scan);
+                    if (want_lookahead) {
+                        try ep_r.prefetchLayerExperts(l + 1, self.host_pred_rids[0..top_k]);
+                    }
+                }
+            } else {
+                need_sub_batches = true;
+            }
         }
     }
 
-    if (need_sub_batches) {
+    if (hybrid_handled) {
+        // Hybrid step already launched GPU resident experts and staged CPU cold outputs into r_out.
+    } else if (need_sub_batches) {
         const slot_budget = self.w.expert_pager.?.layerVramSlots(l);
         var seen_bits: [16]u64 = @splat(0);
         var t_start: usize = 0;
@@ -4743,7 +4867,7 @@ pub fn submitLayerMoe(
                 const rk = self.rankAt(r);
                 const lw = &rk.w.layers[l];
                 var ep_r = &(rk.w.expert_pager.?);
-                try ep_r.prepareLayerExperts(l, self.host_uniq_eids[0..sub_uniq], rk.q);
+                try ep_r.prepareLayerExpertsEx(l, self.host_uniq_eids[0..sub_uniq], rk.q, true);
                 const blk_sub_va = rk.scratch.blk_in.va + @as(u64, t_start) * H * 2;
                 const rids_sub_va = rk.scratch.rids.va + @as(u64, t_start) * top_k * 4;
                 const rout_sub_va = rk.scratch.r_out.va + @as(u64, t_start) * top_k * H * 2;
@@ -5193,7 +5317,10 @@ pub fn waitAndReadBatchTokens(
         const rk = self.rankAt(0);
         try self.device.waitSignal(rk.q, rk.sig, 10_000_000_000);
         self.chunk_inflight = .{ false, false };
-        if (rk.w.expert_pager) |*ep| ep.unpinAllLayers();
+        if (rk.w.expert_pager) |*ep| {
+            ep.unpinAllLayers();
+            try ep.maybeRebalance();
+        }
         if (ple_async_active.*) {
             ple_async_active.* = false;
             self.ple_job_pending = false;
@@ -5223,7 +5350,10 @@ pub fn waitAndReadBatchTokens(
         for (0..w) |r| {
             const rk = self.rankAt(r);
             try self.device.waitSignal(rk.q, rk.sig, 65_000_000_000);
-            if (rk.w.expert_pager) |*ep| ep.unpinAllLayers();
+            if (rk.w.expert_pager) |*ep| {
+                ep.unpinAllLayers();
+                try ep.maybeRebalance();
+            }
         }
         self.chunk_inflight = .{ false, false };
         try self.tp_group.?.checkAbort();
@@ -5272,7 +5402,10 @@ pub fn waitAndReadBatchTokens(
         for (0..w) |r| {
             const rk = self.rankAt(r);
             try self.device.waitSignal(rk.q, rk.sig, 65_000_000_000);
-            if (rk.w.expert_pager) |*ep| ep.unpinAllLayers();
+            if (rk.w.expert_pager) |*ep| {
+                ep.unpinAllLayers();
+                try ep.maybeRebalance();
+            }
         }
         self.chunk_inflight = .{ false, false };
         if (ple_async_active.*) {
@@ -6376,7 +6509,10 @@ fn forwardBatchImpl(
             for (0..w) |r| {
                 const rk = self.rankAt(r);
                 try self.device.waitSignal(rk.q, rk.sig, 10_000_000_000);
-                if (rk.w.expert_pager) |*ep| ep.unpinAllLayers();
+                if (rk.w.expert_pager) |*ep| {
+                    ep.unpinAllLayers();
+                    try ep.maybeRebalance();
+                }
             }
             self.chunk_inflight = .{ false, false };
             const ple_ns_chunk = try waitPleTimed(self, &ple_async_active);

@@ -153,6 +153,7 @@ fn makeCommonServeOpts(
         .max_seq_len_opt = cli.max_seq_len_opt,
         .max_active_seqs = cli.max_active_seqs,
         .ram_budget_mb = cli.ram_budget_mb,
+        .moe_offload_pct = cli.moe_offload_pct,
         .kv_resident_tokens = cli.kv_resident_tokens,
         .kv_host_tokens = cli.kv_host_tokens,
         .spill_dir = cli.spill_dir,

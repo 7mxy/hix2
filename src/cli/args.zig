@@ -68,6 +68,7 @@ pub const CliConfig = struct {
     moe_prefill_act: ?continuous_batch.MoePrefillAct = null,
     gpu_mem_util: f64 = 0.90,
     ram_budget_mb: usize = 0,
+    moe_offload_pct: ?u8 = null,
     kv_resident_tokens: u32 = 0,
     kv_host_tokens: usize = 0,
     spill_dir: ?[]const u8 = null,
@@ -260,7 +261,7 @@ fn isKnownOption(s: []const u8) bool {
         "--port",             "--served-model-name",         "--max-seq-len",
         "--max-active-seqs",  "--kv-cache",                  "--moe-act",
         "--kv-resident",      "--kv-host-tokens",            "--gpu-memory-utilization",
-        "--ram-budget-mb",    "--spill-dir",                 "--speculator",
+        "--ram-budget-mb",    "--moe-offload-pct",           "--spill-dir",                 "--speculator",
         "--mtp-model",        "--dflash2-model",             "--prune-safetensors",
         "--iters",            "--ref",                       "--prefill-len",
         "--prefill-chunk",    "--golden-dir",                "--vision-golden-dir",
@@ -519,6 +520,8 @@ fn parseServeOption(c: *CliConfig, arg: []const u8, arg_it: anytype, out: anytyp
     } else if (std.mem.eql(u8, sp.flag, "--ram-budget-mb")) {
         const raw_ram = try takeOptionValue(sp.flag, sp.eq_val, arg_it, out);
         c.ram_budget_mb = std.fmt.parseInt(usize, raw_ram, 10) catch return error.InvalidArgs;
+    } else if (std.mem.eql(u8, sp.flag, "--moe-offload-pct")) {
+        c.moe_offload_pct = try parseIntRange(u8, try takeOptionValue(sp.flag, sp.eq_val, arg_it, out), 0, 100);
     } else if (std.mem.eql(u8, sp.flag, "--spill-dir")) {
         c.spill_dir = try takeOptionValue(sp.flag, sp.eq_val, arg_it, out);
     } else if (std.mem.eql(u8, sp.flag, "--speculator")) {
@@ -880,6 +883,7 @@ pub fn printUsage(cmd: Command, out: anytype) !void {
             \\  --moe-act <a8|a16>                MoE prefill activation precision for Inkling2 (default: a8)
             \\  --gpu-memory-utilization <f>      Fraction of GPU VRAM for auto-sizing (default: 0.90)
             \\  --ram-budget-mb <n>               Host RAM offload MiB (Inkling2/Qwen4; required >0 with --spill-dir for KV disk spill, default: 0)
+            \\  --moe-offload-pct <0..100>        Percentage of routed MoE experts to offload from VRAM (default: auto)
             \\  --kv-resident <tokens>            Qwen4 QSA VRAM KV ring tokens/layer (0=off, host-authoritative streaming when >0)
             \\  --kv-host-tokens <tokens>         Qwen4 QSA host pinned KV mirror token capacity (0=auto, default: 0)
             \\  --spill-dir <dir>                 Disk spill directory (Inkling2/Qwen4; unsupported on lfm3_omni)
@@ -1036,6 +1040,7 @@ test "applyArgs parses subcommands, positional args, and rejects removed flags" 
             "--port",            "9000",
             "--kv-cache",        "auto",
             "--ram-budget-mb",   "4096",
+            "--moe-offload-pct", "20",
             "--kv-resident",     "16384",
             "--kv-host-tokens",  "1048576",
             "--spill-dir",       "/tmp/hix2-spill",
@@ -1050,6 +1055,7 @@ test "applyArgs parses subcommands, positional args, and rejects removed flags" 
         try std.testing.expectEqual(@as(u16, 9000), c.serve_port);
         try std.testing.expect(c.kv_cache_mode_opt == null);
         try std.testing.expectEqual(@as(usize, 4096), c.ram_budget_mb);
+        try std.testing.expectEqual(@as(?u8, 20), c.moe_offload_pct);
         try std.testing.expectEqual(@as(u32, 16384), c.kv_resident_tokens);
         try std.testing.expectEqual(@as(usize, 1048576), c.kv_host_tokens);
         try std.testing.expectEqualStrings("/tmp/hix2-spill", c.spill_dir.?);

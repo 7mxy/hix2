@@ -2,6 +2,9 @@ const std = @import("std");
 const abi = @import("abi");
 const util = @import("util").common;
 const hal = @import("../../hal/hal.zig");
+const cpu_isa = @import("../../cpu/isa.zig");
+const cpu_pool = @import("../../cpu/pool.zig");
+const cpu_moe = @import("../../cpu/moe_expert.zig");
 const arena_mod = @import("../../mem/arena.zig");
 const KvPagerMod = @import("../../mem/kv_pager.zig");
 const KvOffloadMod = @import("../../mem/kv_offload.zig");
@@ -133,6 +136,10 @@ pub const Qwen4Engine = struct {
     dflash2_aux_vas: [abi.HIX2_TP_MAX_WORLD]u64 = @splat(0),
     steer: ?types.Qwen4SteerRuntime = null,
     prof: ?*prof_mod.ProfSession = null,
+    moe_cpu_pool: ?*cpu_pool.ThreadPool = null,
+    moe_cpu_vt: ?*const cpu_isa.KernelVTable = null,
+    moe_cold_ws: ?cpu_moe.ColdKFirstWorkspace = null,
+    moe_hybrid_host_buf: ?hal.GpuBuf = null,
     prof_mem_sync_countdown: u32 = 0,
     hc_hybrid_enabled: bool = true,
     hc_up_shard_enabled: bool = false,
@@ -881,6 +888,35 @@ pub const Qwen4Engine = struct {
             sigs_alloced = 0;
         }
 
+        var moe_cpu_pool: ?*cpu_pool.ThreadPool = null;
+        var moe_cpu_vt: ?*const cpu_isa.KernelVTable = null;
+        var moe_cold_ws: ?cpu_moe.ColdKFirstWorkspace = null;
+        var moe_hybrid_host_buf: ?hal.GpuBuf = null;
+        errdefer {
+            if (moe_hybrid_host_buf) |hb| device.freeMem(hb);
+            if (moe_cold_ws) |*ws| ws.deinit();
+            if (moe_cpu_pool) |cp| cp.deinit();
+        }
+        const env_cpu_cold = if (std.c.getenv("HIX2_MOE_CPU_COLD")) |raw|
+            !std.mem.eql(u8, std.mem.sliceTo(raw, 0), "0")
+        else
+            true;
+        if (w_r0.expert_pager != null and tp_world == 1 and eff_cfg.moe_cpu_cold and env_cpu_cold and
+            mc.n_routed_experts > 0 and !mc.quant_format.isHi2V6() and !mc.quant_format.isGgml())
+        {
+            const resolved_isa = cpu_isa.resolveIsa(null) catch .scalar;
+            const n_cpu = std.Thread.getCpuCount() catch 1;
+            const n_thr = @max(@as(usize, 1), @min(n_cpu, 16));
+            moe_cpu_pool = try cpu_pool.ThreadPool.init(allocator, n_thr);
+            moe_cpu_vt = cpu_isa.vtableFor(resolved_isa);
+            const top_k_sz: usize = @intCast(mc.num_experts_per_tok);
+            const h_sz: usize = @intCast(H);
+            const inter_sz: usize = @intCast(w_r0.layers[0].moe.inter_local);
+            moe_cold_ws = try cpu_moe.ColdKFirstWorkspace.init(allocator, top_k_sz, h_sz, inter_sz);
+            const hyb_bytes = std.mem.alignForward(usize, (1 + top_k_sz) * h_sz * 2 + 256, 4096);
+            moe_hybrid_host_buf = try device.allocMem(0, hyb_bytes, .host_pinned);
+        }
+
         eng.* = .{
             .allocator = allocator,
             .locked_alloc = .{ .child = allocator },
@@ -892,6 +928,10 @@ pub const Qwen4Engine = struct {
             .cfg = eff_cfg,
             .mixed_policy = mixed_policy,
             .mixed_prefill_override = mixed_override,
+            .moe_cpu_pool = moe_cpu_pool,
+            .moe_cpu_vt = moe_cpu_vt,
+            .moe_cold_ws = moe_cold_ws,
+            .moe_hybrid_host_buf = moe_hybrid_host_buf,
             .step_io_bufs = step_io_bufs,
             .step_io_tok_stride = step_io_tok_stride,
             .step_io_out_off = step_io_out_off,
@@ -1787,6 +1827,10 @@ pub const Qwen4Engine = struct {
             if (self.vision) |*v| v.deinit();
             self.graph_cache.deinit();
             if (self.tp_logits_stage) |b| self.device.freeMem(b);
+            if (self.moe_hybrid_host_buf) |hb| {
+                self.device.freeMem(hb);
+                self.moe_hybrid_host_buf = null;
+            }
             if (self.vram_snap) |*vs| vs.deinit(self.device);
             for (&self.step_io_bufs) |*ob| {
                 if (ob.*) |b| {
@@ -1812,6 +1856,14 @@ pub const Qwen4Engine = struct {
             self.device.freeSignal(0, self.drain_sig);
         } else {
             std.debug.print("[ERROR] Qwen4Engine.deinit: GPU queue failed to drain; retaining VRAM arenas to avoid UAF\n", .{});
+        }
+        if (self.moe_cold_ws) |*ws| {
+            ws.deinit();
+            self.moe_cold_ws = null;
+        }
+        if (self.moe_cpu_pool) |cp| {
+            cp.deinit();
+            self.moe_cpu_pool = null;
         }
         if (self.steer) |*st| {
             st.deinit(self.device, gpu_idle);
@@ -3205,6 +3257,26 @@ pub const Qwen4Engine = struct {
         for (self.slots) |sl| {
             if (sl.in_use) active += 1;
         }
+        var moe_hits: u64 = 0;
+        var moe_demand_misses: u64 = 0;
+        var moe_misses: u64 = 0;
+        var moe_la_pref: u64 = 0;
+        var moe_la_hits: u64 = 0;
+        var moe_cpu_cold: u64 = 0;
+        var moe_rebal: u64 = 0;
+        for (0..self.tp_world) |r| {
+            const w_ptr = if (r == 0) &self.w else &self.peer_ranks[r - 1].w;
+            if (w_ptr.expert_pager) |*ep| {
+                const st = ep.snapshotStats();
+                moe_hits += st.hits_vram;
+                moe_demand_misses += st.demand_misses;
+                moe_misses += st.misses_h2d;
+                moe_la_pref += st.lookahead_prefetches;
+                moe_la_hits += st.lookahead_hits;
+                moe_cpu_cold += st.cpu_cold_evals;
+                moe_rebal += st.rebalances;
+            }
+        }
         return .{
             .active_requests = active,
             .waiting_requests = self.waiting.items.len,
@@ -3225,6 +3297,14 @@ pub const Qwen4Engine = struct {
             .total_ragged_steps = self.total_ragged_steps,
             .total_requests_completed = self.total_requests_completed,
             .total_requests_cancelled = self.total_requests_cancelled,
+            .moe_offload_vram_mb = self.cfg.moe_offload_vram_mb,
+            .moe_offload_hits = moe_hits,
+            .moe_offload_demand_misses = moe_demand_misses,
+            .moe_offload_misses_h2d = moe_misses,
+            .moe_offload_lookahead_prefetches = moe_la_pref,
+            .moe_offload_lookahead_hits = moe_la_hits,
+            .moe_offload_cpu_cold_evals = moe_cpu_cold,
+            .moe_offload_rebalances = moe_rebal,
         };
     }
 

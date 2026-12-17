@@ -794,6 +794,12 @@ pub const Hix2PackStream = struct {
         try preadExactFd(self.fd, dst, abs_off);
     }
 
+    pub fn readEntryRange(self: *const Hix2PackStream, e: *const Hix2PackEntry, rel_off: u64, dst: []u8) !void {
+        if (rel_off > e.byte_len or dst.len > e.byte_len - rel_off) return error.OutOfBounds;
+        if (dst.len == 0) return;
+        try preadExactFd(self.fd, dst, self.header.payload_offset + e.data_offset + rel_off);
+    }
+
     pub fn readEntryAlloc(self: *const Hix2PackStream, allocator: std.mem.Allocator, name: []const u8) ![]align(64) u8 {
         const e = self.getEntry(name) orelse return error.MissingEntry;
         const len: usize = @intCast(e.byte_len);

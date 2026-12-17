@@ -43,6 +43,14 @@ pub const EngineMetricsSnapshot = struct {
     total_ragged_steps: u64 = 0,
     total_requests_completed: u64 = 0,
     total_requests_cancelled: u64 = 0,
+    moe_offload_vram_mb: usize = 0,
+    moe_offload_hits: u64 = 0,
+    moe_offload_demand_misses: u64 = 0,
+    moe_offload_misses_h2d: u64 = 0,
+    moe_offload_lookahead_prefetches: u64 = 0,
+    moe_offload_lookahead_hits: u64 = 0,
+    moe_offload_cpu_cold_evals: u64 = 0,
+    moe_offload_rebalances: u64 = 0,
 };
 
 pub const ServerMetricsSnapshot = struct {
@@ -861,6 +869,39 @@ pub fn formatPrometheusMetrics(allocator: std.mem.Allocator, m: ServerMetricsSna
     } else "";
     defer if (m.gpu_telemetry != null) allocator.free(gpu_suffix);
 
+    const moe_suffix = try std.fmt.allocPrint(
+        allocator,
+        \\# TYPE hix2_moe_offload_vram_mb gauge
+        \\hix2_moe_offload_vram_mb {d}
+        \\# TYPE hix2_moe_offload_hits_total counter
+        \\hix2_moe_offload_hits_total {d}
+        \\# TYPE hix2_moe_offload_demand_misses_total counter
+        \\hix2_moe_offload_demand_misses_total {d}
+        \\# TYPE hix2_moe_offload_misses_total counter
+        \\hix2_moe_offload_misses_total {d}
+        \\# TYPE hix2_moe_offload_lookahead_prefetches_total counter
+        \\hix2_moe_offload_lookahead_prefetches_total {d}
+        \\# TYPE hix2_moe_offload_lookahead_hits_total counter
+        \\hix2_moe_offload_lookahead_hits_total {d}
+        \\# TYPE hix2_moe_offload_cpu_cold_evals_total counter
+        \\hix2_moe_offload_cpu_cold_evals_total {d}
+        \\# TYPE hix2_moe_offload_rebalances_total counter
+        \\hix2_moe_offload_rebalances_total {d}
+        \\
+    ,
+        .{
+            e.moe_offload_vram_mb,
+            e.moe_offload_hits,
+            e.moe_offload_demand_misses,
+            e.moe_offload_misses_h2d,
+            e.moe_offload_lookahead_prefetches,
+            e.moe_offload_lookahead_hits,
+            e.moe_offload_cpu_cold_evals,
+            e.moe_offload_rebalances,
+        },
+    );
+    defer allocator.free(moe_suffix);
+
     return try std.fmt.allocPrint(
         allocator,
         \\# TYPE hix2_requests_active gauge
@@ -914,7 +955,7 @@ pub fn formatPrometheusMetrics(allocator: std.mem.Allocator, m: ServerMetricsSna
         \\hix2_radix_blocks_evicted_total {d}
         \\# TYPE hix2_ragged_steps_total counter
         \\hix2_ragged_steps_total {d}
-        \\{s}{s}
+        \\{s}{s}{s}
     ,
         .{
             e.active_requests,
@@ -944,6 +985,7 @@ pub fn formatPrometheusMetrics(allocator: std.mem.Allocator, m: ServerMetricsSna
             e.total_preemptions,
             e.total_radix_evictions,
             e.total_ragged_steps,
+            moe_suffix,
             vllm_compat,
             gpu_suffix,
         },

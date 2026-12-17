@@ -74,6 +74,24 @@ pub const KernelVTable = struct {
         row_start: usize,
         row_end: usize,
     ) callconv(.c) void,
+    hi2_v5_kfirst_gemv_i8_rows: *const fn (
+        x_i8: [*]const i8,
+        x_scale: f32,
+        codes: [*]const u32,
+        block_off: [*]const u32,
+        block_nbits: [*]const u8,
+        row_scale: [*]const f32,
+        cb4_i8: *const [4]u32,
+        cb3_pos: u32,
+        cb3_neg: u32,
+        cb2_i8: u32,
+        out_f32: ?[*]f32,
+        out_f16: ?[*]u16,
+        r_total: usize,
+        k_cols: usize,
+        blk_begin: usize,
+        blk_end: usize,
+    ) callconv(.c) void,
 };
 
 pub const GAUSS_LM_2 = codebooks.GAUSS_LM_2;
@@ -1207,6 +1225,246 @@ pub fn Impl(comptime W: comptime_int) type {
                 v5GemvNRows(1, x_i8, x_scales, packed_w, w_scales, out_f32, k, row);
             }
         }
+
+        inline fn lookupByteLut(lut: u32, idx: u32) i8 {
+            return @as(i8, @bitCast(@as(u8, @truncate((lut >> @intCast((idx & 3) * 8)) & 0xFF))));
+        }
+
+        inline fn dotU32I8(w_i8: u32, x_p: [*]const i8) i32 {
+            var s: i32 = 0;
+            inline for (0..4) |b| {
+                const wb: i8 = @bitCast(@as(u8, @truncate((w_i8 >> @intCast(b * 8)) & 0xFF)));
+                s += @as(i32, wb) * @as(i32, x_p[b]);
+            }
+            return s;
+        }
+
+        fn unpackI3Dot8(w0: u32, w1: u32, w2: u32, cb3_pos: u32, cb3_neg: u32, x_p: [*]const i8) i32 {
+            const s = [8]u32{
+                w0 & 0x07070707,
+                (w0 >> 3) & 0x07070707,
+                ((w0 >> 6) & 0x03030303) | ((w1 & 0x01010101) << 2),
+                (w1 >> 1) & 0x07070707,
+                (w1 >> 4) & 0x07070707,
+                ((w1 >> 7) & 0x01010101) | ((w2 & 0x03030303) << 1),
+                (w2 >> 2) & 0x07070707,
+                (w2 >> 5) & 0x07070707,
+            };
+            var total: i32 = 0;
+            inline for (0..8) |qi| {
+                inline for (0..4) |b| {
+                    const code = (s[qi] >> @intCast(b * 8)) & 7;
+                    // Sign-magnitude sm3 codes: 0..3 index cb3_pos, 4..7 index reversed cb3_neg[code - 4].
+                    const wb = if (code < 4) lookupByteLut(cb3_pos, code) else lookupByteLut(cb3_neg, code - 4);
+                    total += @as(i32, wb) * @as(i32, x_p[qi * 4 + b]);
+                }
+            }
+            return total;
+        }
+
+        inline fn accumBlock4Scalar(
+            nw: usize,
+            r_count: usize,
+            w_blk: [*]const u32,
+            x_i8: [*]const i8,
+            cb4_bytes: *const [16]i8,
+            acc_arr: *[64]i32,
+        ) void {
+            for (0..nw) |wi| {
+                const x_ptr = x_i8 + wi * 8;
+                const row_p = w_blk + wi * 64;
+                for (0..r_count) |r| {
+                    const w = row_p[r];
+                    var s: i32 = 0;
+                    inline for (0..4) |b| {
+                        const byte_v = (w >> @intCast(b * 8)) & 0xFF;
+                        s += @as(i32, cb4_bytes[byte_v & 0xF]) * @as(i32, x_ptr[b]);
+                        s += @as(i32, cb4_bytes[(byte_v >> 4) & 0xF]) * @as(i32, x_ptr[4 + b]);
+                    }
+                    acc_arr[r] += s;
+                }
+            }
+        }
+
+        pub fn hi2_v5_kfirst_gemv_i8_rows(
+            x_i8: [*]const i8,
+            x_scale: f32,
+            codes: [*]const u32,
+            block_off: [*]const u32,
+            block_nbits: [*]const u8,
+            row_scale: [*]const f32,
+            cb4_i8: *const [4]u32,
+            cb3_pos: u32,
+            cb3_neg: u32,
+            cb2_i8: u32,
+            out_f32: ?[*]f32,
+            out_f16: ?[*]u16,
+            r_total: usize,
+            k_cols: usize,
+            blk_begin: usize,
+            blk_end: usize,
+        ) callconv(.c) void {
+            if (blk_begin >= blk_end) return;
+            const cb4_bytes: *const [16]i8 = @ptrCast(cb4_i8);
+            const has_avx2 = comptime (W >= 8 and has_avx2_asm);
+            const has_avx512 = comptime (W == 16 and has_avx512_vnni_asm);
+            const cb4_has_min_i8 = blk_cb: {
+                var has_min = false;
+                inline for (0..16) |ci| {
+                    if (cb4_bytes[ci] == -128) has_min = true;
+                }
+                break :blk_cb has_min;
+            };
+
+            var g: usize = blk_begin;
+            while (g < blk_end) : (g += 1) {
+                const r_base = g * 64;
+                if (r_base >= r_total) break;
+                const r_count = @min(@as(usize, 64), r_total - r_base);
+                const nb = block_nbits[g];
+                const w_blk = codes + block_off[g];
+                var acc_arr: [64]i32 = @splat(0);
+
+                if (nb == 4 and r_count == 64) {
+                    const nw = k_cols >> 3;
+                    if (comptime has_avx512) {
+                        var cb_u8: [16]u8 = undefined;
+                        inline for (0..16) |ci| {
+                            cb_u8[ci] = @as(u8, @bitCast(cb4_bytes[ci])) ^ 0x80;
+                        }
+                        const lut64: @Vector(64, u8) = repeat16Vec(u8, 4, cb_u8);
+                        const mask_lo: @Vector(64, u8) = @splat(0x0F);
+                        const sh_hi: @Vector(64, u8) = @splat(4);
+                        var acc_v: [4]@Vector(16, i32) = @splat(@splat(0));
+                        var x_sum: i32 = 0;
+
+                        for (0..nw) |wi| {
+                            const x_ptr = x_i8 + wi * 8;
+                            inline for (0..8) |xi| x_sum += @as(i32, x_ptr[xi]);
+                            const xm0 = std.mem.readInt(i32, @ptrCast(x_ptr), .little);
+                            const xm1 = std.mem.readInt(i32, @ptrCast(x_ptr + 4), .little);
+                            const xv0: @Vector(64, i8) = @bitCast(@as(@Vector(16, i32), @splat(xm0)));
+                            const xv1: @Vector(64, i8) = @bitCast(@as(@Vector(16, i32), @splat(xm1)));
+                            const row_p = w_blk + wi * 64;
+                            inline for (0..4) |ci| {
+                                const wv = @as(*align(1) const @Vector(64, u8), @ptrCast(row_p + ci * 16)).*;
+                                const w_lo = avx512Vpshufb(lut64, wv & mask_lo);
+                                const w_hi = avx512Vpshufb(lut64, (wv >> sh_hi) & mask_lo);
+                                acc_v[ci] = avx512Vpdpbusd(acc_v[ci], w_lo, xv0);
+                                acc_v[ci] = avx512Vpdpbusd(acc_v[ci], w_hi, xv1);
+                            }
+                        }
+                        const bias: @Vector(16, i32) = @splat(x_sum * 128);
+                        inline for (0..4) |ci| {
+                            const sub = acc_v[ci] - bias;
+                            acc_arr[ci * 16 ..][0..16].* = sub;
+                        }
+                    } else if (comptime has_avx2) {
+                        // vpsignb(-128, x < 0) keeps -128 in i8; fall back to scalar if codebook contains -128.
+                        if (cb4_has_min_i8) {
+                            accumBlock4Scalar(nw, 64, w_blk, x_i8, cb4_bytes, &acc_arr);
+                        } else {
+                            const lut32: @Vector(32, i8) = repeat16Vec(i8, 2, cb4_bytes.*);
+                            const ones16: @Vector(16, i16) = @splat(1);
+                            const mask_lo: @Vector(32, u8) = @splat(0x0F);
+                            const sh_hi: @Vector(32, u8) = @splat(4);
+                            var acc_v: [8]@Vector(8, i32) = @splat(@splat(0));
+
+                            for (0..nw) |wi| {
+                                const x_ptr = x_i8 + wi * 8;
+                                const xm0 = std.mem.readInt(i32, @ptrCast(x_ptr), .little);
+                                const xm1 = std.mem.readInt(i32, @ptrCast(x_ptr + 4), .little);
+                                const xv0: @Vector(32, i8) = @bitCast(@as(@Vector(8, i32), @splat(xm0)));
+                                const xv1: @Vector(32, i8) = @bitCast(@as(@Vector(8, i32), @splat(xm1)));
+                                const ax0 = avx2Vpabsb(xv0);
+                                const ax1 = avx2Vpabsb(xv1);
+                                const row_p = w_blk + wi * 64;
+                                inline for (0..8) |ci| {
+                                    const wv = @as(*align(1) const @Vector(32, u8), @ptrCast(row_p + ci * 8)).*;
+                                    const w_lo = avx2Vpshufb(lut32, wv & mask_lo);
+                                    const w_hi = avx2Vpshufb(lut32, (wv >> sh_hi) & mask_lo);
+                                    acc_v[ci] += avx2Vpmaddwd(avx2Vpmaddubsw(ax0, avx2Vpsignb(w_lo, xv0)), ones16);
+                                    acc_v[ci] += avx2Vpmaddwd(avx2Vpmaddubsw(ax1, avx2Vpsignb(w_hi, xv1)), ones16);
+                                }
+                            }
+                            inline for (0..8) |ci| {
+                                acc_arr[ci * 8 ..][0..8].* = acc_v[ci];
+                            }
+                        }
+                    } else {
+                        accumBlock4Scalar(nw, 64, w_blk, x_i8, cb4_bytes, &acc_arr);
+                    }
+                } else if (nb == 4) {
+                    const nw = k_cols >> 3;
+                    accumBlock4Scalar(nw, r_count, w_blk, x_i8, cb4_bytes, &acc_arr);
+                } else if (nb == 8) {
+                    const nw = k_cols >> 2;
+                    for (0..nw) |wi| {
+                        const x_ptr = x_i8 + wi * 4;
+                        const row_p = w_blk + wi * 64;
+                        for (0..r_count) |r| {
+                            acc_arr[r] += dotU32I8(row_p[r], x_ptr);
+                        }
+                    }
+                } else if (nb == 3) {
+                    const ng = k_cols >> 5;
+                    for (0..ng) |gi| {
+                        const x_ptr = x_i8 + gi * 32;
+                        const row_p0 = w_blk + (gi * 3) * 64;
+                        const row_p1 = w_blk + (gi * 3 + 1) * 64;
+                        const row_p2 = w_blk + (gi * 3 + 2) * 64;
+                        for (0..r_count) |r| {
+                            acc_arr[r] += unpackI3Dot8(row_p0[r], row_p1[r], row_p2[r], cb3_pos, cb3_neg, x_ptr);
+                        }
+                    }
+                } else {
+                    const nw = k_cols >> 4;
+                    for (0..nw) |wi| {
+                        const x_ptr = x_i8 + wi * 16;
+                        const row_p = w_blk + wi * 64;
+                        for (0..r_count) |r| {
+                            const w = row_p[r];
+                            var s: i32 = 0;
+                            inline for (0..4) |qi| {
+                                const shift = qi * 2;
+                                inline for (0..4) |b| {
+                                    const code = ((w >> @intCast(shift)) >> @intCast(b * 8)) & 3;
+                                    s += @as(i32, lookupByteLut(cb2_i8, code)) * @as(i32, x_ptr[qi * 4 + b]);
+                                }
+                            }
+                            acc_arr[r] += s;
+                        }
+                    }
+                }
+
+                // Store scaled outputs.
+                const rs_p = row_scale + r_base;
+                if (out_f32) |o32| {
+                    var r: usize = 0;
+                    while (r + W <= r_count) : (r += W) {
+                        const va: VecF32 = @floatFromInt(@as(@Vector(W, i32), acc_arr[r..][0..W].*));
+                        const vrs = loadF32(rs_p + r);
+                        const vsc: VecF32 = @splat(x_scale);
+                        storeF32(o32 + r_base + r, va * (vrs * vsc));
+                    }
+                    while (r < r_count) : (r += 1) {
+                        o32[r_base + r] = @as(f32, @floatFromInt(acc_arr[r])) * (rs_p[r] * x_scale);
+                    }
+                }
+                if (out_f16) |o16| {
+                    var r: usize = 0;
+                    while (r + W <= r_count) : (r += W) {
+                        const va: VecF32 = @floatFromInt(@as(@Vector(W, i32), acc_arr[r..][0..W].*));
+                        const vrs = loadF32(rs_p + r);
+                        const vsc: VecF32 = @splat(x_scale);
+                        storeF32AsF16(o16 + r_base + r, va * (vrs * vsc));
+                    }
+                    while (r < r_count) : (r += 1) {
+                        o16[r_base + r] = f32ToF16Bits(@as(f32, @floatFromInt(acc_arr[r])) * (rs_p[r] * x_scale));
+                    }
+                }
+            }
+        }
     };
 }
 
@@ -1232,6 +1490,7 @@ pub fn makeVtable(comptime W: comptime_int) KernelVTable {
         .fwht128_f32 = I.fwht128_f32,
         .hi2_v4_gemv_rows = I.hi2_v4_gemv_rows,
         .hi2_v5_gemv_i8_rows = I.hi2_v5_gemv_i8_rows,
+        .hi2_v5_kfirst_gemv_i8_rows = I.hi2_v5_kfirst_gemv_i8_rows,
     };
 }
 

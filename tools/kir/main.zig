@@ -1164,3 +1164,67 @@ test "Tier-1 AMDGCN CFG verifier: double-buffered GEMM, divergent EXEC barrier, 
 test {
     _ = graph_contract;
 }
+
+test "kir planner: aql chain window occupancy and M<=64 safety guards" {
+    const gfx1030 = targets.specFor(.gfx1030);
+    // Single-CTA/block 128 threads (4 waves) at 64 VGPRs: 16 waves/SIMD => 4 blocks/CU?
+    // Check exact cap returned for 40-CU V620/60-CU Navi21 default_cus.
+    const cap = planner.maxResidentCtasForStage(gfx1030, 40, 128, 0, 64);
+    try std.testing.expect(cap >= 160);
+
+    // Disabled returns use_chain=false and resets window.
+    const d_off = planner.planAqlChainWindowStep(gfx1030, 40, false, 0, false, .{
+        .grid_ctas = 32,
+        .block_threads = 128,
+        .m_tokens = 4,
+    });
+    try std.testing.expect(!d_off.use_chain);
+    try std.testing.expect(!d_off.clear_barrier);
+
+    // M > 64 keeps standard AQL barriers.
+    const d_big_m = planner.planAqlChainWindowStep(gfx1030, 40, true, 0, false, .{
+        .grid_ctas = 32,
+        .block_threads = 128,
+        .m_tokens = planner.MAX_AQL_CHAIN_M + 1,
+    });
+    try std.testing.expect(!d_big_m.use_chain);
+    try std.testing.expectEqualStrings("m_out_of_range", d_big_m.reason);
+
+    // Grid > resident_ctas_cap keeps standard AQL barriers (deadlock-proof guard).
+    const d_over_cap = planner.planAqlChainWindowStep(gfx1030, 40, true, 0, false, .{
+        .grid_ctas = cap + 1,
+        .block_threads = 128,
+        .m_tokens = 4,
+    });
+    try std.testing.expect(!d_over_cap.use_chain);
+    try std.testing.expectEqualStrings("grid_exceeds_resident_cap", d_over_cap.reason);
+
+    // Head stage opens window with hardware barrier; consecutive stage fitting 100% clears barrier.
+    const half_grid = cap / 2;
+    const d_head = planner.planAqlChainWindowStep(gfx1030, 40, true, 0, false, .{
+        .grid_ctas = half_grid,
+        .block_threads = 128,
+        .m_tokens = 4,
+    });
+    try std.testing.expect(d_head.use_chain);
+    try std.testing.expect(!d_head.clear_barrier);
+
+    const d_chain = planner.planAqlChainWindowStep(gfx1030, 40, true, d_head.window_load_bp, true, .{
+        .grid_ctas = half_grid,
+        .block_threads = 128,
+        .m_tokens = 4,
+    });
+    try std.testing.expect(d_chain.use_chain);
+    try std.testing.expect(d_chain.clear_barrier);
+    try std.testing.expectEqualStrings("chained_in_window", d_chain.reason);
+
+    // Stage overflowing 10,000 bp forces barrier split rather than risking co-resident deadlock.
+    const d_split = planner.planAqlChainWindowStep(gfx1030, 40, true, d_chain.window_load_bp, true, .{
+        .grid_ctas = 1,
+        .block_threads = 128,
+        .m_tokens = 4,
+    });
+    try std.testing.expect(d_split.use_chain);
+    try std.testing.expect(!d_split.clear_barrier);
+    try std.testing.expectEqualStrings("window_overflow_barrier_split", d_split.reason);
+}

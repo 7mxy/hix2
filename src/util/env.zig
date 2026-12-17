@@ -66,6 +66,7 @@ pub const Names = struct {
     pub const mtp_max_draft: [:0]const u8 = "HIX2_MTP_MAX_DRAFT";
     pub const mtp_batch_spec: [:0]const u8 = "HIX2_MTP_BATCH_SPEC";
     pub const dflash2_prof: [:0]const u8 = "HIX2_DFLASH2_PROF";
+    pub const aql_chain: [:0]const u8 = "HIX2_AQL_CHAIN";
 
     // Standard HuggingFace & POSIX vars read alongside HIX2_*
     pub const hf_hub_offline: [:0]const u8 = "HF_HUB_OFFLINE";
@@ -107,6 +108,7 @@ pub const HIX2_ENV_DOCS = [_]EnvVarDoc{
     .{ .name = Names.mtp_max_draft, .subsystem = .speculator, .values = "<1..MAX_MTP_DRAFT>", .default_value = "MAX_MTP_DRAFT", .description = "Cap Qwen4 MTP speculative draft length" },
     .{ .name = Names.mtp_batch_spec, .subsystem = .speculator, .values = "0|false|1|true", .default_value = "1", .description = "Set to 0 or false to disable batched MTP speculation" },
     .{ .name = Names.dflash2_prof, .subsystem = .speculator, .values = "<any>", .default_value = "unset", .description = "Enable DFlash2 speculative drafting profiler when set" },
+    .{ .name = Names.aql_chain, .subsystem = .gpu, .values = "0|1", .default_value = "0", .description = "Set to 1 to enable barrier-free HIX2-KIR AQL kernel chaining for M<=64 graphs" },
 };
 
 // ---------------------------------------------------------------------------
@@ -306,6 +308,11 @@ pub fn isDFlash2ProfEnabled() bool {
     return isPresent(Names.dflash2_prof);
 }
 
+pub fn getAqlChainEnabled() bool {
+    const raw = getSlice(Names.aql_chain) orelse return false;
+    return parseOptionalOneZero(raw) orelse false;
+}
+
 // ---------------------------------------------------------------------------
 // Tests
 // ---------------------------------------------------------------------------
@@ -363,4 +370,10 @@ test "map-backed CLI env accessors parse values and reject invalid port" {
 
     try env_map.put(Names.port, "70000");
     try std.testing.expectError(error.InvalidArgs, getPort(env_map));
+}
+
+test "aql_chain env descriptor and default off" {
+    try std.testing.expectEqualStrings("HIX2_AQL_CHAIN", Names.aql_chain);
+    try std.testing.expectEqual(@as(?bool, true), parseOptionalOneZero("1"));
+    try std.testing.expectEqual(@as(?bool, false), parseOptionalOneZero("0"));
 }

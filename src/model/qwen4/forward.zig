@@ -5091,7 +5091,7 @@ fn submitLayerMoePreRouter(
                 .norm_topk_prob = if (mc.norm_topk_prob) 1 else 0,
                 .pad = 0,
             };
-            try self.device.submitKernelEx(rk.q, rk.k.router_topk8, .{ m_tot, 1, 1 }, .{ 256, 1, 1 }, 0, std.mem.asBytes(&ra), null, q_pipe);
+            try self.device.submitKernelEx(rk.q, rk.k.router_topk8, .{ m_tot, 1, 1 }, .{ 256, 1, 1 }, 0, std.mem.asBytes(&ra), null, chainOpts(q_pipe, rk.k.router_topk8_chain, m_tot));
             if (want_lookahead) {
                 const pra = abi.Hix2Qwen4RouterTopk8Args{
                     .x_va = rk.scratch.blk_in.va,
@@ -5105,7 +5105,7 @@ fn submitLayerMoePreRouter(
                     .norm_topk_prob = if (mc.norm_topk_prob) 1 else 0,
                     .pad = 0,
                 };
-                try self.device.submitKernelEx(rk.q, rk.k.router_topk8, .{ 1, 1, 1 }, .{ 256, 1, 1 }, 0, std.mem.asBytes(&pra), null, q_par);
+                try self.device.submitKernelEx(rk.q, rk.k.router_topk8, .{ 1, 1, 1 }, .{ 256, 1, 1 }, 0, std.mem.asBytes(&pra), null, chainOpts(q_par, rk.k.router_topk8_chain, 1));
             }
             if (!defer_shared_and_drain) {
                 try advanceSharedExpert(self, rk, &state.sh_states[r], lw.moe, m_tot, q_par);
@@ -5192,7 +5192,7 @@ fn submitLayerMoePreRouter(
                 .norm_topk_prob = if (mc.norm_topk_prob) 1 else 0,
                 .pad = 0,
             };
-            try self.device.submitKernelEx(rk.q, rk.k.router_topk8, .{ m_tot, 1, 1 }, .{ 256, 1, 1 }, 0, std.mem.asBytes(&ra), null, q_pipe);
+            try self.device.submitKernelEx(rk.q, rk.k.router_topk8, .{ m_tot, 1, 1 }, .{ 256, 1, 1 }, 0, std.mem.asBytes(&ra), null, chainOpts(q_pipe, rk.k.router_topk8_chain, m_tot));
             try advanceSharedExpert(self, rk, &state.sh_states[r], lw.moe, m_tot, q_par);
             if (!lw.moe.w13.needs_pair_quant) {
                 if (lw.moe.w13.isFitq()) {
@@ -5523,7 +5523,7 @@ fn finishLayerMoePostRouter(
                         .ep_world = rk.w.sh.moe_ep_world,
                         .ep_rank = rk.w.sh.moe_ep_rank,
                     };
-                    try self.device.submitKernelEx(rk.q, rk.k.moe_combine_ep, .{ m_tot, 1, 1 }, .{ 256, 1, 1 }, 0, std.mem.asBytes(&mca_ep), null, q_pipe);
+                    try self.device.submitKernelEx(rk.q, rk.k.moe_combine_ep, .{ m_tot, 1, 1 }, .{ 256, 1, 1 }, 0, std.mem.asBytes(&mca_ep), null, chainOpts(q_pipe, rk.k.moe_combine_ep_chain, m_tot));
                 }
             } else {
                 const mca = abi.Hix2Qwen4MoeCombineArgs{
@@ -5538,7 +5538,7 @@ fn finishLayerMoePostRouter(
                     .top_k = top_k,
                     .pad = 0,
                 };
-                try self.device.submitKernelEx(rk.q, rk.k.moe_combine, .{ m_tot, 1, 1 }, .{ 256, 1, 1 }, 0, std.mem.asBytes(&mca), null, q_pipe);
+                try self.device.submitKernelEx(rk.q, rk.k.moe_combine, .{ m_tot, 1, 1 }, .{ 256, 1, 1 }, 0, std.mem.asBytes(&mca), null, chainOpts(q_pipe, rk.k.moe_combine_chain, m_tot));
             }
         }
         try markRank0Phase(self, .moe, emit_phase, graph0);
@@ -5856,17 +5856,24 @@ fn submitLayerPostMoeHooks(
     try markRank0Phase(self, end_moe_phase, emit_phase, graph0);
 }
 
+fn chainOpts(base: hal.DispatchOpts, chain_k: ?hal.KernelDesc, m_tokens: u32) hal.DispatchOpts {
+    var out = base;
+    out.aql_chain = .{ .chain_kernel = chain_k, .m_tokens = m_tokens };
+    return out;
+}
+
 fn replayGraphRank(
     self: anytype,
     r: usize,
     q: hal.QueueHandle,
-    graph: *const hal.AqlGraph,
+    graph: *hal.AqlGraph,
     sig: ?*hal.Signal,
     reset_trace: bool,
 ) hal.Error!void {
     if (self.cfg.enforce_zero_eager_decode and graph.packets.items.len == 0) {
         return error.EagerDecodeForbidden;
     }
+    graph.prepareChainReplay();
     if (r == 0) {
         if (self.prof) |p| {
             if (reset_trace) p.beginKernelTraceStep();
@@ -5943,7 +5950,7 @@ fn submitFinalLmHeadAndSample(
                 .hc_count = HC,
                 .eps = mc.rms_norm_eps,
             };
-            try self.device.submitKernelEx(rk.q, rk.k.hc_norm, .{ 1, HC, 1 }, .{ 256, 1, 1 }, 0, std.mem.asBytes(&f_na), null, if (s_idx == 0) q_pipe else q_par);
+            try self.device.submitKernelEx(rk.q, rk.k.hc_norm, .{ 1, HC, 1 }, .{ 256, 1, 1 }, 0, std.mem.asBytes(&f_na), null, chainOpts(if (s_idx == 0) q_pipe else q_par, rk.k.hc_norm_chain, n_sample));
         }
     }
     try submitHcDownUpAllRanks(self, w, n_sample, f_s_hat_vas[0..w], f_down_vas[0..w], f_inj_vas[0..w], f_up_vas[0..w], f_out_vas[0..w]);
@@ -5978,7 +5985,7 @@ fn submitFinalLmHeadAndSample(
                     .top_p = it.sampling.top_p,
                     .rand_u01 = util.sampling.randU01FromSeed(it.sampling.seed, it.sl.generated_count),
                 };
-                try self.device.submitKernelEx(rk.q, rk.k.sample_logits, .{ 1, 1, 1 }, .{ 256, 1, 1 }, 0, std.mem.asBytes(&sm_args), null, s1_opts);
+                try self.device.submitKernelEx(rk.q, rk.k.sample_logits, .{ 1, 1, 1 }, .{ 256, 1, 1 }, 0, std.mem.asBytes(&sm_args), null, chainOpts(s1_opts, rk.k.sample_logits_chain, n_sample));
                 if (active_capture.*) {
                     try active_graphs[0].?.recordPatch(@intCast(bi), @offsetOf(abi.Hix2SampleLogitsArgs, "rand_u01"), .rand_f32);
                     try active_graphs[0].?.recordPatch(@intCast(bi), @offsetOf(abi.Hix2SampleLogitsArgs, "temperature"), .temp_f32);
@@ -5994,7 +6001,7 @@ fn submitFinalLmHeadAndSample(
                     .vocab_size = vocab_size,
                     .softcap = mc.final_logit_softcapping,
                 };
-                try self.device.submitKernelEx(rk.q, rk.k.softcap_argmax_part, .{ n_parts, 1, 1 }, .{ 256, 1, 1 }, 0, std.mem.asBytes(&p_args), null, s1_opts);
+                try self.device.submitKernelEx(rk.q, rk.k.softcap_argmax_part, .{ n_parts, 1, 1 }, .{ 256, 1, 1 }, 0, std.mem.asBytes(&p_args), null, chainOpts(s1_opts, rk.k.softcap_argmax_part_chain, n_sample));
             } else {
                 const am_args = abi.Hix2SoftcapArgmaxArgs{
                     .logits_va = logits_va_i,
@@ -6002,7 +6009,7 @@ fn submitFinalLmHeadAndSample(
                     .vocab_size = vocab_size,
                     .softcap = mc.final_logit_softcapping,
                 };
-                try self.device.submitKernelEx(rk.q, rk.k.softcap_argmax, .{ 1, 1, 1 }, .{ 256, 1, 1 }, 0, std.mem.asBytes(&am_args), null, s1_opts);
+                try self.device.submitKernelEx(rk.q, rk.k.softcap_argmax, .{ 1, 1, 1 }, .{ 256, 1, 1 }, 0, std.mem.asBytes(&am_args), null, chainOpts(s1_opts, rk.k.softcap_argmax_chain, n_sample));
             }
         }
         if (any_two_stage) {
@@ -6019,7 +6026,7 @@ fn submitFinalLmHeadAndSample(
                     .num_parts = n_parts,
                     .pad = 0,
                 };
-                try self.device.submitKernelEx(rk.q, rk.k.softcap_argmax_final, .{ 1, 1, 1 }, .{ 256, 1, 1 }, 0, std.mem.asBytes(&f_args), null, if (first_s2) q_pipe else q_par);
+                try self.device.submitKernelEx(rk.q, rk.k.softcap_argmax_final, .{ 1, 1, 1 }, .{ 256, 1, 1 }, 0, std.mem.asBytes(&f_args), null, chainOpts(if (first_s2) q_pipe else q_par, rk.k.softcap_argmax_final_chain, n_sample));
                 first_s2 = false;
             }
         }
@@ -6051,7 +6058,7 @@ fn submitFinalLmHeadAndSample(
                         .vocab_size = v_loc,
                         .softcap = mc.final_logit_softcapping,
                     };
-                    try self.device.submitKernelEx(rk.q, rk.k.softcap_argmax_part, .{ n_parts_tp, 1, 1 }, .{ 256, 1, 1 }, 0, std.mem.asBytes(&p_args), null, if (s_idx == 0) q_pipe else q_par);
+                    try self.device.submitKernelEx(rk.q, rk.k.softcap_argmax_part, .{ n_parts_tp, 1, 1 }, .{ 256, 1, 1 }, 0, std.mem.asBytes(&p_args), null, chainOpts(if (s_idx == 0) q_pipe else q_par, rk.k.softcap_argmax_part_chain, n_sample));
                 }
                 for (0..n_sample) |s_idx| {
                     const f_args = abi.Hix2SoftcapArgmaxFinalArgs{
@@ -6062,7 +6069,7 @@ fn submitFinalLmHeadAndSample(
                         .num_parts = n_parts_tp,
                         .pad = 0,
                     };
-                    try self.device.submitKernelEx(rk.q, rk.k.softcap_argmax_final, .{ 1, 1, 1 }, .{ 256, 1, 1 }, 0, std.mem.asBytes(&f_args), null, if (s_idx == 0) q_pipe else q_par);
+                    try self.device.submitKernelEx(rk.q, rk.k.softcap_argmax_final, .{ 1, 1, 1 }, .{ 256, 1, 1 }, 0, std.mem.asBytes(&f_args), null, chainOpts(if (s_idx == 0) q_pipe else q_par, rk.k.softcap_argmax_final_chain, n_sample));
                 }
             } else {
                 for (0..n_sample) |s_idx| {
@@ -6456,7 +6463,7 @@ fn submitVerifyHeadAndFinish(
                 .hc_count = HC,
                 .eps = mc.rms_norm_eps,
             };
-            try self.device.submitKernelEx(rk.q, rk.k.hc_norm, .{ m_tot, HC, 1 }, .{ 256, 1, 1 }, 0, std.mem.asBytes(&f_na), null, q_pipe);
+            try self.device.submitKernelEx(rk.q, rk.k.hc_norm, .{ m_tot, HC, 1 }, .{ 256, 1, 1 }, 0, std.mem.asBytes(&f_na), null, chainOpts(q_pipe, rk.k.hc_norm_chain, m_tot));
         }
     }
     try submitHcDownUpAllRanks(self, w, m_tot, v_s_hat_vas[0..w], v_down_vas[0..w], v_inj_vas[0..w], v_up_vas[0..w], verify.final_h_vas[0..w]);
@@ -6544,7 +6551,7 @@ fn submitVerifyHeadAndFinish(
                     .vocab_size = vocab_size,
                     .softcap = mc.final_logit_softcapping,
                 };
-                try self.device.submitKernelEx(rk.q, rk.k.softcap_argmax_part, .{ n_parts, 1, 1 }, .{ 256, 1, 1 }, 0, std.mem.asBytes(&p_args), null, opts);
+                try self.device.submitKernelEx(rk.q, rk.k.softcap_argmax_part, .{ n_parts, 1, 1 }, .{ 256, 1, 1 }, 0, std.mem.asBytes(&p_args), null, chainOpts(opts, rk.k.softcap_argmax_part_chain, m_tot));
             } else {
                 const am_args = abi.Hix2SoftcapArgmaxArgs{
                     .logits_va = lg_va,
@@ -6552,7 +6559,7 @@ fn submitVerifyHeadAndFinish(
                     .vocab_size = vocab_size,
                     .softcap = mc.final_logit_softcapping,
                 };
-                try self.device.submitKernelEx(rk.q, rk.k.softcap_argmax, .{ 1, 1, 1 }, .{ 256, 1, 1 }, 0, std.mem.asBytes(&am_args), null, opts);
+                try self.device.submitKernelEx(rk.q, rk.k.softcap_argmax, .{ 1, 1, 1 }, .{ 256, 1, 1 }, 0, std.mem.asBytes(&am_args), null, chainOpts(opts, rk.k.softcap_argmax_chain, m_tot));
             }
         }
         if (use_two_stage) {
@@ -6565,7 +6572,7 @@ fn submitVerifyHeadAndFinish(
                     .num_parts = n_parts,
                     .pad = 0,
                 };
-                try self.device.submitKernelEx(rk.q, rk.k.softcap_argmax_final, .{ 1, 1, 1 }, .{ 256, 1, 1 }, 0, std.mem.asBytes(&f_args), null, if (row == 0) q_pipe else q_par);
+                try self.device.submitKernelEx(rk.q, rk.k.softcap_argmax_final, .{ 1, 1, 1 }, .{ 256, 1, 1 }, 0, std.mem.asBytes(&f_args), null, chainOpts(if (row == 0) q_pipe else q_par, rk.k.softcap_argmax_final_chain, m_tot));
             }
         }
         if (active_capture.*) {
@@ -7083,10 +7090,15 @@ fn forwardBatchImpl(
                 graph_replayed = true;
                 if (graph_sink_opt) |*gs| _ = try gs.markReplayed(&mrc.entries[0].graph, false);
             } else {
+                const use_chain_for_m = util.env.getAqlChainEnabled() and m_tot >= 1 and m_tot <= hal.MAX_AQL_CHAIN_M;
                 for (0..w) |r| {
                     tp_entries[r] = mrc.entries[r];
                     active_graphs[r] = &tp_entries[r].graph;
                     tp_capturing[r] = true;
+                    if (use_chain_for_m) {
+                        const rk = self.rankAt(r);
+                        try tp_entries[r].graph.enableChain(self.device.gpuInfo(rk.dev_idx));
+                    }
                 }
                 if (graph_sink_opt) |*gs| gs.markCaptureStart(&tp_entries[0].graph);
                 active_capture = true;
@@ -7208,7 +7220,7 @@ fn forwardBatchImpl(
                     .hc_count = HC,
                     .pad = 0,
                 };
-                try self.device.submitKernelEx(rk.q, rk.k.hc_expand, .{ m_tot, HC, 1 }, .{ 256, 1, 1 }, 0, std.mem.asBytes(&exp_args), null, q_pipe);
+                try self.device.submitKernelEx(rk.q, rk.k.hc_expand, .{ m_tot, HC, 1 }, .{ 256, 1, 1 }, 0, std.mem.asBytes(&exp_args), null, chainOpts(q_pipe, rk.k.hc_expand_chain, m_tot));
             }
         }
 
@@ -7329,7 +7341,7 @@ fn forwardBatchImpl(
                             .hc_count = HC,
                             .eps = mc.rms_norm_eps,
                         };
-                        try self.device.submitKernelEx(rk.q, rk.k.hc_norm, .{ m_tot, HC, 1 }, .{ 256, 1, 1 }, 0, std.mem.asBytes(&na), null, q_pipe);
+                        try self.device.submitKernelEx(rk.q, rk.k.hc_norm, .{ m_tot, HC, 1 }, .{ 256, 1, 1 }, 0, std.mem.asBytes(&na), null, chainOpts(q_pipe, rk.k.hc_norm_chain, m_tot));
                     }
                 }
                 try submitHcDownUpAllRanksOpt(self, w, m_tot, attn_s_hat_vas[0..w], attn_down_vas[0..w], attn_down_i8_vas[0..w], attn_down_sc_vas[0..w], attn_inj_vas[0..w], attn_up_vas[0..w], attn_up_i8_vas[0..w], attn_up_sc_vas[0..w], attn_out_vas[0..w], cur_s_hat_i8, cur_inj_ready, cur_s_hat_skip_f16);

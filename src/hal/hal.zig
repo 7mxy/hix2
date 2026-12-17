@@ -40,12 +40,38 @@ pub const FenceScope = enum(u2) {
     system = 2,
 };
 
+pub const MAX_AQL_CHAIN_M: u32 = 64;
+
+pub const AQL_CHAIN_FLAG_NONE: u32 = 0;
+pub const AQL_CHAIN_FLAG_WAIT: u32 = 1 << 0;
+pub const AQL_CHAIN_FLAG_DONE: u32 = 1 << 1;
+
+pub const AqlChainTicket = extern struct {
+    counter_va: u64 = 0,
+    wait_target: u64 = 0,
+    flags: u32 = AQL_CHAIN_FLAG_NONE,
+    pad: u32 = 0,
+};
+
+comptime {
+    if (@sizeOf(AqlChainTicket) != 24) @compileError("AqlChainTicket must be 24 bytes");
+}
+
+pub const AqlChainDispatch = struct {
+    /// Chain-wrapped `<kernel>_chain` accepting trailing `AqlChainTicket`
+    /// after the kernel's normal `args` struct.
+    chain_kernel: ?KernelDesc = null,
+    /// Active token batch `M` for this dispatch (1..MAX_AQL_CHAIN_M to chain).
+    m_tokens: u32 = 0,
+};
+
 pub const DispatchOpts = struct {
     barrier: bool = true,
     acquire: ?FenceScope = null,
     release: ?FenceScope = null,
     flush_doorbell: bool = false,
     suppress_doorbell: bool = false,
+    aql_chain: ?AqlChainDispatch = null,
 };
 
 pub const ClockCounters = struct {

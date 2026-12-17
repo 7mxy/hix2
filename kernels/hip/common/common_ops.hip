@@ -1,5 +1,6 @@
 #include "hix2_abi.h"
 #include "hix2_common.h"
+#include "hix2_kir_chain.h"
 #include "hix2_mega_sample.h"
 
 namespace {
@@ -962,8 +963,7 @@ void hix2_batch_copy_u32(Hix2BatchCopyArgs args) {
 // ---------------------------------------------------------------------------
 // 6. Softcap + Deterministic Argmax & Seeded Top-K/Top-P Logit Samplers
 // ---------------------------------------------------------------------------
-extern "C" __global__ __launch_bounds__(256)
-void hix2_softcap_argmax_f32(Hix2SoftcapArgmaxArgs args) {
+static __device__ __forceinline__ void hix2_softcap_argmax_f32_body(Hix2SoftcapArgmaxArgs args) {
     softcap_argmax_impl(
         reinterpret_cast<G_PTR(float)>(args.logits_va),
         args.vocab_size,
@@ -971,6 +971,7 @@ void hix2_softcap_argmax_f32(Hix2SoftcapArgmaxArgs args) {
         nullptr,
         reinterpret_cast<G_PTR(uint32_t)>(args.out_tok_va));
 }
+HIX2_KIR_CHAIN_KERNEL(hix2_softcap_argmax_f32, 256, Hix2SoftcapArgmaxArgs, hix2_softcap_argmax_f32_body)
 
 extern "C" __global__ __launch_bounds__(256)
 void hix2_softcap_argmax_val_f32(
@@ -987,17 +988,17 @@ void hix2_softcap_argmax_val_f32(
         reinterpret_cast<G_PTR(uint32_t)>(out_idx_va));
 }
 
-extern "C" __global__ __launch_bounds__(256)
-void hix2_batched_softcap_argmax(Hix2BatchedSoftcapArgmaxArgs args) {
+static __device__ __forceinline__ void hix2_batched_softcap_argmax_body(Hix2BatchedSoftcapArgmaxArgs args) {
     const uint32_t b = static_cast<uint32_t>(blockIdx.x);
-    if (b >= args.m_batch) return;
-    G_PTR(float) logits = reinterpret_cast<G_PTR(float)>(args.logits_va) + static_cast<uint64_t>(b) * args.vocab_size;
-    G_PTR(uint32_t) out_tok = reinterpret_cast<G_PTR(uint32_t)>(args.out_tok_va) + b;
-    softcap_argmax_impl(logits, args.vocab_size, args.softcap, nullptr, out_tok);
+    if (b < args.m_batch) {
+        G_PTR(float) logits = reinterpret_cast<G_PTR(float)>(args.logits_va) + static_cast<uint64_t>(b) * args.vocab_size;
+        G_PTR(uint32_t) out_tok = reinterpret_cast<G_PTR(uint32_t)>(args.out_tok_va) + b;
+        softcap_argmax_impl(logits, args.vocab_size, args.softcap, nullptr, out_tok);
+    }
 }
+HIX2_KIR_CHAIN_KERNEL(hix2_batched_softcap_argmax, 256, Hix2BatchedSoftcapArgmaxArgs, hix2_batched_softcap_argmax_body)
 
-extern "C" __global__ __launch_bounds__(256)
-void hix2_softcap_argmax_part_f32(Hix2SoftcapArgmaxPartArgs args) {
+static __device__ __forceinline__ void hix2_softcap_argmax_part_f32_body(Hix2SoftcapArgmaxPartArgs args) {
     __shared__ float s_val[8];
     __shared__ uint32_t s_idx[8];
 
@@ -1026,9 +1027,9 @@ void hix2_softcap_argmax_part_f32(Hix2SoftcapArgmaxPartArgs args) {
         reinterpret_cast<G_PTR(uint32_t)>(args.part_idx_va)[bid] = s_idx[0];
     }
 }
+HIX2_KIR_CHAIN_KERNEL(hix2_softcap_argmax_part_f32, 256, Hix2SoftcapArgmaxPartArgs, hix2_softcap_argmax_part_f32_body)
 
-extern "C" __global__ __launch_bounds__(256)
-void hix2_softcap_argmax_final_f32(Hix2SoftcapArgmaxFinalArgs args) {
+static __device__ __forceinline__ void hix2_softcap_argmax_final_f32_body(Hix2SoftcapArgmaxFinalArgs args) {
     __shared__ float s_val[8];
     __shared__ uint32_t s_idx[8];
 
@@ -1055,15 +1056,17 @@ void hix2_softcap_argmax_final_f32(Hix2SoftcapArgmaxFinalArgs args) {
         }
     }
 }
+HIX2_KIR_CHAIN_KERNEL(hix2_softcap_argmax_final_f32, 256, Hix2SoftcapArgmaxFinalArgs, hix2_softcap_argmax_final_f32_body)
 
-extern "C" __global__ __launch_bounds__(256)
-void hix2_sample_logits_f32(Hix2SampleLogitsArgs args) {
+static __device__ __forceinline__ void hix2_sample_logits_f32_body(Hix2SampleLogitsArgs args) {
     __shared__ Hix2SampleSmem sm;
     const uint32_t tid = static_cast<uint32_t>(threadIdx.x);
-    if (args.vocab_size == 0u) return;
-    const uint32_t tok = hix2_sample_logits_block256<true>(
-        reinterpret_cast<G_PTR(float)>(args.logits_va),
-        args.vocab_size, args.softcap, args.temperature, args.top_p,
-        args.top_k, args.rand_u01, tid, &sm);
-    if (tid == 0u) *reinterpret_cast<G_PTR(uint32_t)>(args.out_tok_va) = tok;
+    if (args.vocab_size != 0u) {
+        const uint32_t tok = hix2_sample_logits_block256<true>(
+            reinterpret_cast<G_PTR(float)>(args.logits_va),
+            args.vocab_size, args.softcap, args.temperature, args.top_p,
+            args.top_k, args.rand_u01, tid, &sm);
+        if (tid == 0u) *reinterpret_cast<G_PTR(uint32_t)>(args.out_tok_va) = tok;
+    }
 }
+HIX2_KIR_CHAIN_KERNEL(hix2_sample_logits_f32, 256, Hix2SampleLogitsArgs, hix2_sample_logits_f32_body)

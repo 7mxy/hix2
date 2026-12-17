@@ -1244,3 +1244,128 @@ pub fn paretoPrune(allocator: std.mem.Allocator, candidates: []const ParetoCandi
     }
     return frontier.toOwnedSlice(allocator);
 }
+
+pub const MAX_AQL_CHAIN_M: u32 = 64;
+pub const AQL_CHAIN_MAX_WINDOW_BP: u32 = 10_000;
+
+pub const AqlChainStageSpec = struct {
+    grid_ctas: u32,
+    block_threads: u32,
+    lds_bytes: u32 = 0,
+    vgprs: u32 = 64,
+    m_tokens: u32 = 1,
+    has_chain_variant: bool = true,
+    is_parallel: bool = false,
+};
+
+pub const AqlChainStepDecision = struct {
+    use_chain: bool,
+    clear_barrier: bool,
+    resident_ctas_cap: u32,
+    stage_load_bp: u32,
+    window_load_bp: u32,
+    reason: []const u8,
+};
+
+/// Maximum simultaneously resident CTAs across all CUs of `target`.
+/// Mirrors `hal.maxResidentCtasForKernel` for compile-time KIR occupancy proofs.
+pub fn maxResidentCtasForStage(
+    target: TargetSpec,
+    cu_count_opt: ?u32,
+    block_threads: u32,
+    lds_bytes: u32,
+    vgprs: u32,
+) u32 {
+    if (block_threads == 0) return 0;
+    const cus = cu_count_opt orelse target.default_cus;
+    if (cus == 0) return 0;
+    const wave_sz = @max(@as(u32, 1), target.wave_size);
+    const block_waves = (block_threads + wave_sz - 1) / wave_sz;
+    const occ = calcWave32Occupancy(target, vgprs);
+    const waves_per_cu = occ.waves_per_simd * target.simds_per_cu;
+    const ctas_by_waves = waves_per_cu / @max(@as(u32, 1), block_waves);
+    const ctas_by_lds = if (lds_bytes == 0)
+        ctas_by_waves
+    else
+        target.lds_per_cu_bytes / lds_bytes;
+    const ctas_per_cu = @min(ctas_by_waves, ctas_by_lds);
+    return ctas_per_cu * cus;
+}
+
+/// Evaluates whether a kernel dispatch can participate in barrier-free AQL
+/// chaining (`hix2_aql_chain`) without risking CU residency deadlock.
+pub fn planAqlChainWindowStep(
+    target: TargetSpec,
+    cu_count_opt: ?u32,
+    enabled: bool,
+    cur_window_load_bp: u32,
+    has_open_window: bool,
+    stage: AqlChainStageSpec,
+) AqlChainStepDecision {
+    const cap = maxResidentCtasForStage(
+        target,
+        cu_count_opt,
+        stage.block_threads,
+        stage.lds_bytes,
+        stage.vgprs,
+    );
+    if (!enabled) {
+        return .{
+            .use_chain = false,
+            .clear_barrier = stage.is_parallel,
+            .resident_ctas_cap = cap,
+            .stage_load_bp = 0,
+            .window_load_bp = 0,
+            .reason = "disabled",
+        };
+    }
+    if (!stage.has_chain_variant) {
+        return .{
+            .use_chain = false,
+            .clear_barrier = stage.is_parallel,
+            .resident_ctas_cap = cap,
+            .stage_load_bp = 0,
+            .window_load_bp = 0,
+            .reason = "no_chain_variant",
+        };
+    }
+    if (stage.m_tokens == 0 or stage.m_tokens > MAX_AQL_CHAIN_M) {
+        return .{
+            .use_chain = false,
+            .clear_barrier = stage.is_parallel,
+            .resident_ctas_cap = cap,
+            .stage_load_bp = 0,
+            .window_load_bp = 0,
+            .reason = "m_out_of_range",
+        };
+    }
+    if (stage.grid_ctas == 0 or cap == 0 or stage.grid_ctas > cap) {
+        return .{
+            .use_chain = false,
+            .clear_barrier = stage.is_parallel,
+            .resident_ctas_cap = cap,
+            .stage_load_bp = 0,
+            .window_load_bp = 0,
+            .reason = "grid_exceeds_resident_cap",
+        };
+    }
+    const stage_bp = ((stage.grid_ctas * AQL_CHAIN_MAX_WINDOW_BP) + cap - 1) / cap;
+    if (has_open_window and (cur_window_load_bp + stage_bp <= AQL_CHAIN_MAX_WINDOW_BP)) {
+        return .{
+            .use_chain = true,
+            .clear_barrier = true,
+            .resident_ctas_cap = cap,
+            .stage_load_bp = stage_bp,
+            .window_load_bp = cur_window_load_bp + stage_bp,
+            .reason = "chained_in_window",
+        };
+    }
+    return .{
+        .use_chain = true,
+        .clear_barrier = false,
+        .resident_ctas_cap = cap,
+        .stage_load_bp = stage_bp,
+        .window_load_bp = stage_bp,
+        .reason = if (has_open_window) "window_overflow_barrier_split" else "window_head_barrier",
+    };
+}

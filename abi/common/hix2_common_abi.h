@@ -275,10 +275,25 @@ typedef struct {
     uint32_t pad;
 } Hix2BlitBatchArgs; /* 24 bytes */
 
+enum {
+    HIX2_AQL_CHAIN_MAX_M = 64u,
+    HIX2_AQL_CHAIN_FLAG_NONE = 0u,
+    HIX2_AQL_CHAIN_FLAG_WAIT = 1u << 0,
+    HIX2_AQL_CHAIN_FLAG_DONE = 1u << 1,
+};
+
+struct Hix2AqlChainTicket {
+    uint64_t counter_va;
+    uint64_t wait_target;
+    uint32_t flags;
+    uint32_t pad;
+};
+
 #ifdef __cplusplus
 }
 
 static_assert(sizeof(Hix2BlitDesc) == 32, "Hix2BlitDesc size");
+static_assert(sizeof(Hix2AqlChainTicket) == 24, "Hix2AqlChainTicket size");
 #endif
 
 #endif /* HIX2_COMMON_ABI_H */

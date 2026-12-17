@@ -667,6 +667,12 @@ pub const DFlash2Runtime = struct {
         }
     }
 
+    fn chainOpts(base: hal.DispatchOpts, chain_k: ?hal.KernelDesc, m_tokens: u32) hal.DispatchOpts {
+        var out = base;
+        out.aql_chain = .{ .chain_kernel = chain_k, .m_tokens = m_tokens };
+        return out;
+    }
+
     fn submitMatrix(
         engine: anytype,
         rk: anytype,
@@ -693,7 +699,7 @@ pub const DFlash2Runtime = struct {
                     .ldo = mat.rows,
                     .out_is_f32 = if (out_is_f32) 1 else 0,
                 };
-                try engine.device.submitKernelEx(rk.q, rk.k.dflash2.w8_gemm, .{ gx, gy, 1 }, .{ 128, 1, 1 }, 0, std.mem.asBytes(&args), null, opts);
+                try engine.device.submitKernelEx(rk.q, rk.k.dflash2.w8_gemm, .{ gx, gy, 1 }, .{ 128, 1, 1 }, 0, std.mem.asBytes(&args), null, chainOpts(opts, rk.k.dflash2.w8_gemm_chain, m_tokens));
             },
             .f16 => |w16| {
                 const args = abi.Hix2Dflash2F16GemmArgs{
@@ -708,7 +714,7 @@ pub const DFlash2Runtime = struct {
                     .out_is_f32 = if (out_is_f32) 1 else 0,
                     .pad = 0,
                 };
-                try engine.device.submitKernelEx(rk.q, rk.k.dflash2.f16_gemm, .{ gx, gy, 1 }, .{ 128, 1, 1 }, 0, std.mem.asBytes(&args), null, opts);
+                try engine.device.submitKernelEx(rk.q, rk.k.dflash2.f16_gemm, .{ gx, gy, 1 }, .{ 128, 1, 1 }, 0, std.mem.asBytes(&args), null, chainOpts(opts, rk.k.dflash2.f16_gemm_chain, m_tokens));
             },
         }
     }
@@ -906,11 +912,14 @@ pub const DFlash2Runtime = struct {
                             try graph_sink.validateBeforeReplay(&(ds.peer_draft_graphs[r - 1].?));
                         }
                     }
+                    g.prepareChainReplay();
                     try engine.device.replayGraph(rk0.q, g, rk0.sig);
                     if (w > 1) {
                         for (1..w) |r| {
                             const rk = engine.rankAt(r);
-                            try engine.device.replayGraph(rk.q, &(ds.peer_draft_graphs[r - 1].?), rk.sig);
+                            const pg = &(ds.peer_draft_graphs[r - 1].?);
+                            pg.prepareChainReplay();
+                            try engine.device.replayGraph(rk.q, pg, rk.sig);
                         }
                     }
                     for (0..w) |r| {
@@ -926,14 +935,16 @@ pub const DFlash2Runtime = struct {
                     ds.deinitGraph();
                 }
             }
+            const chain_on = util.env.getAqlChainEnabled() and (M <= hal.MAX_AQL_CHAIN_M);
             if (!replayed_graph) {
                 ds.draft_graph = try hal.AqlGraph.init(self.allocator, engine.device, rk0.dev_idx, 32 * 1024);
                 ds.draft_graph_world = @intCast(w);
                 ds.draft_graph_m = M;
                 ds.draft_graph_is_stoch = is_stoch;
                 try engine.device.beginGraphCapture(rk0.q, &(ds.draft_graph.?));
-                graph_sink.markCaptureStart(&(ds.draft_graph.?));
                 capturing_graph = true;
+                if (chain_on) try ds.draft_graph.?.enableChain(engine.device.gpuInfo(rk0.dev_idx));
+                graph_sink.markCaptureStart(&(ds.draft_graph.?));
             }
         }
 
@@ -948,7 +959,7 @@ pub const DFlash2Runtime = struct {
             .vocab_size = engine.w.mc.vocab_size,
             .pad = 0,
         };
-        try engine.device.submitKernelEx(rk0.q, rk0.k.embed_int8, .{ M, H / 256, 1 }, .{ 256, 1, 1 }, 0, std.mem.asBytes(&em_args), null, q_pipe);
+        try engine.device.submitKernelEx(rk0.q, rk0.k.embed_int8, .{ M, H / 256, 1 }, .{ 256, 1, 1 }, 0, std.mem.asBytes(&em_args), null, chainOpts(q_pipe, rk0.k.embed_int8_chain, M));
 
         const er_args = abi.Hix2Dflash2EmbedRmsNormArgs{
             .embed_va = rr0.q_embed.va,
@@ -960,7 +971,7 @@ pub const DFlash2Runtime = struct {
             .eps = cfg.rms_norm_eps,
             .scale = cfg.input_embedding_scale,
         };
-        try engine.device.submitKernelEx(rk0.q, rk0.k.dflash2.embed_rmsnorm, .{ M, 1, 1 }, .{ 256, 1, 1 }, 0, std.mem.asBytes(&er_args), null, q_pipe);
+        try engine.device.submitKernelEx(rk0.q, rk0.k.dflash2.embed_rmsnorm, .{ M, 1, 1 }, .{ 256, 1, 1 }, 0, std.mem.asBytes(&er_args), null, chainOpts(q_pipe, rk0.k.dflash2.embed_rmsnorm_chain, M));
 
         const attn_scale: f32 = @floatCast(1.0 / @sqrt(@as(f64, @floatFromInt(cfg.head_dim))));
         for (self.weights.layers, 0..) |lw, l| {
@@ -980,7 +991,7 @@ pub const DFlash2Runtime = struct {
                 .out_is_f32 = 0,
                 .pad = 0,
             };
-            try engine.device.submitKernelEx(rk0.q, rk0.k.dflash2.grouped_conv, .{ M, 1, 1 }, .{ 256, 1, 1 }, 0, std.mem.asBytes(&ac_prep), null, q_pipe);
+            try engine.device.submitKernelEx(rk0.q, rk0.k.dflash2.grouped_conv, .{ M, 1, 1 }, .{ 256, 1, 1 }, 0, std.mem.asBytes(&ac_prep), null, chainOpts(q_pipe, rk0.k.dflash2.grouped_conv_chain, M));
 
             // QKV projections + norm + RoPE + KV write
             try submitMatrix(engine, rk0, lw.q_proj, rr0.q_conv_in.va, rr0.q_q.va, M, false, q_pipe);
@@ -1015,7 +1026,7 @@ pub const DFlash2Runtime = struct {
                 0,
                 std.mem.asBytes(&qkp),
                 null,
-                q_pipe,
+                chainOpts(q_pipe, rk0.k.dflash2.qk_prep_chain, M),
             );
             if (capturing_graph) {
                 if (ds.draft_graph) |*g| {
@@ -1040,7 +1051,7 @@ pub const DFlash2Runtime = struct {
                 .attn_scale = attn_scale,
                 .pad = 0,
             };
-            try engine.device.submitKernelEx(rk0.q, rk0.k.dflash2.attn, .{ M, cfg.num_attention_heads, 1 }, .{ 256, 1, 1 }, 0, std.mem.asBytes(&attn_args), null, q_pipe);
+            try engine.device.submitKernelEx(rk0.q, rk0.k.dflash2.attn, .{ M, cfg.num_attention_heads, 1 }, .{ 256, 1, 1 }, 0, std.mem.asBytes(&attn_args), null, chainOpts(q_pipe, rk0.k.dflash2.attn_chain, M));
             if (capturing_graph) {
                 if (ds.draft_graph) |*g| {
                     try g.recordPatch(0, @offsetOf(abi.Hix2Dflash2AttnArgs, "pos_start"), .pos_u32);
@@ -1063,7 +1074,7 @@ pub const DFlash2Runtime = struct {
                 .out_is_f32 = 1,
                 .pad = 0,
             };
-            try engine.device.submitKernelEx(rk0.q, rk0.k.dflash2.grouped_conv, .{ M, 1, 1 }, .{ 256, 1, 1 }, 0, std.mem.asBytes(&ac_fin), null, q_pipe);
+            try engine.device.submitKernelEx(rk0.q, rk0.k.dflash2.grouped_conv, .{ M, 1, 1 }, .{ 256, 1, 1 }, 0, std.mem.asBytes(&ac_fin), null, chainOpts(q_pipe, rk0.k.dflash2.grouped_conv_chain, M));
 
             const pan_args = abi.Hix2Dflash2AddRmsNormArgs{
                 .delta_f32_va = rr0.q_conv_out_f32.va,
@@ -1075,7 +1086,7 @@ pub const DFlash2Runtime = struct {
                 .eps = cfg.rms_norm_eps,
                 .pad = 0,
             };
-            try engine.device.submitKernelEx(rk0.q, rk0.k.dflash2.add_rmsnorm, .{ M, 1, 1 }, .{ 256, 1, 1 }, 0, std.mem.asBytes(&pan_args), null, q_pipe);
+            try engine.device.submitKernelEx(rk0.q, rk0.k.dflash2.add_rmsnorm, .{ M, 1, 1 }, .{ 256, 1, 1 }, 0, std.mem.asBytes(&pan_args), null, chainOpts(q_pipe, rk0.k.dflash2.add_rmsnorm_chain, M));
 
             // MLP conv prepare
             try submitMatrix(engine, rk0, lw.mlp_conv_proj, rr0.q_h.va, rr0.q_conv_delta.va, M, false, q_pipe);
@@ -1093,7 +1104,7 @@ pub const DFlash2Runtime = struct {
                 .out_is_f32 = 0,
                 .pad = 0,
             };
-            try engine.device.submitKernelEx(rk0.q, rk0.k.dflash2.grouped_conv, .{ M, 1, 1 }, .{ 256, 1, 1 }, 0, std.mem.asBytes(&mc_prep), null, q_pipe);
+            try engine.device.submitKernelEx(rk0.q, rk0.k.dflash2.grouped_conv, .{ M, 1, 1 }, .{ 256, 1, 1 }, 0, std.mem.asBytes(&mc_prep), null, chainOpts(q_pipe, rk0.k.dflash2.grouped_conv_chain, M));
 
             // SwiGLU MLP
             try submitMatrix(engine, rk0, lw.gate_proj, rr0.q_conv_in.va, rr0.q_gate.va, M, false, q_pipe);
@@ -1105,7 +1116,7 @@ pub const DFlash2Runtime = struct {
                 .n_elems = M * I,
                 .pad = 0,
             };
-            try engine.device.submitKernelEx(rk0.q, rk0.k.dflash2.swiglu, .{ (M * I + 255) / 256, 1, 1 }, .{ 256, 1, 1 }, 0, std.mem.asBytes(&sw_args), null, q_pipe);
+            try engine.device.submitKernelEx(rk0.q, rk0.k.dflash2.swiglu, .{ (M * I + 255) / 256, 1, 1 }, .{ 256, 1, 1 }, 0, std.mem.asBytes(&sw_args), null, chainOpts(q_pipe, rk0.k.dflash2.swiglu_chain, M));
             try submitMatrix(engine, rk0, lw.down_proj, rr0.q_swiglu.va, rr0.q_proj_out.va, M, false, q_pipe);
 
             // MLP conv finish + fused FP32 add & next layer input_layernorm (or final norm)
@@ -1123,7 +1134,7 @@ pub const DFlash2Runtime = struct {
                 .out_is_f32 = 1,
                 .pad = 0,
             };
-            try engine.device.submitKernelEx(rk0.q, rk0.k.dflash2.grouped_conv, .{ M, 1, 1 }, .{ 256, 1, 1 }, 0, std.mem.asBytes(&mc_fin), null, q_pipe);
+            try engine.device.submitKernelEx(rk0.q, rk0.k.dflash2.grouped_conv, .{ M, 1, 1 }, .{ 256, 1, 1 }, 0, std.mem.asBytes(&mc_fin), null, chainOpts(q_pipe, rk0.k.dflash2.grouped_conv_chain, M));
 
             const next_nw_va: u64 = if (l + 1 < L) self.weights.layers[l + 1].input_layernorm.va else self.weights.norm.va;
             const nxt_args = abi.Hix2Dflash2AddRmsNormArgs{
@@ -1136,7 +1147,7 @@ pub const DFlash2Runtime = struct {
                 .eps = cfg.rms_norm_eps,
                 .pad = 0,
             };
-            try engine.device.submitKernelEx(rk0.q, rk0.k.dflash2.add_rmsnorm, .{ M, 1, 1 }, .{ 256, 1, 1 }, 0, std.mem.asBytes(&nxt_args), null, q_pipe);
+            try engine.device.submitKernelEx(rk0.q, rk0.k.dflash2.add_rmsnorm, .{ M, 1, 1 }, .{ 256, 1, 1 }, 0, std.mem.asBytes(&nxt_args), null, chainOpts(q_pipe, rk0.k.dflash2.add_rmsnorm_chain, M));
         }
 
         // Mask slot hidden states: rows 1..M-1 (`K` tokens)
@@ -1159,8 +1170,8 @@ pub const DFlash2Runtime = struct {
                 .output_multiplier = cfg.output_multiplier,
                 .softcap = cfg.final_logit_softcapping,
             };
-            try engine.device.submitKernelEx(rk0.q, rk0.k.dflash2.topk16_part, .{ num_parts, K, 1 }, .{ 256, 1, 1 }, 0, std.mem.asBytes(&tk_args), null, q_pipe);
-            try engine.device.submitKernelEx(rk0.q, rk0.k.dflash2.topk16_final, .{ 1, K, 1 }, .{ 256, 1, 1 }, 0, std.mem.asBytes(&tk_args), null, q_pipe);
+            try engine.device.submitKernelEx(rk0.q, rk0.k.dflash2.topk16_part, .{ num_parts, K, 1 }, .{ 256, 1, 1 }, 0, std.mem.asBytes(&tk_args), null, chainOpts(q_pipe, rk0.k.dflash2.topk16_part_chain, K));
+            try engine.device.submitKernelEx(rk0.q, rk0.k.dflash2.topk16_final, .{ 1, K, 1 }, .{ 256, 1, 1 }, 0, std.mem.asBytes(&tk_args), null, chainOpts(q_pipe, rk0.k.dflash2.topk16_final_chain, K));
         } else {
             // TP > 1: P2P-broadcast mask hidden states on GPU, compute local top-16 per rank, P2P-push & merge on rank 0.
             const tg = &(engine.tp_group.?);
@@ -1190,8 +1201,8 @@ pub const DFlash2Runtime = struct {
                 .output_multiplier = cfg.output_multiplier,
                 .softcap = cfg.final_logit_softcapping,
             };
-            try engine.device.submitKernelEx(rk0.q, rk0.k.dflash2.topk16_part, .{ n_parts_0, K, 1 }, .{ 256, 1, 1 }, 0, std.mem.asBytes(&tk0_args), null, q_pipe);
-            try engine.device.submitKernelEx(rk0.q, rk0.k.dflash2.topk16_final, .{ 1, K, 1 }, .{ 256, 1, 1 }, 0, std.mem.asBytes(&tk0_args), null, q_pipe);
+            try engine.device.submitKernelEx(rk0.q, rk0.k.dflash2.topk16_part, .{ n_parts_0, K, 1 }, .{ 256, 1, 1 }, 0, std.mem.asBytes(&tk0_args), null, chainOpts(q_pipe, rk0.k.dflash2.topk16_part_chain, K));
+            try engine.device.submitKernelEx(rk0.q, rk0.k.dflash2.topk16_final, .{ 1, K, 1 }, .{ 256, 1, 1 }, 0, std.mem.asBytes(&tk0_args), null, chainOpts(q_pipe, rk0.k.dflash2.topk16_final_chain, K));
             const mg0_args = abi.Hix2Dflash2TpTopkMergeArgs{
                 .p2p_state_va = tg.state_vas[0],
                 .in_ids_va = rr0.cand_ids.va,
@@ -1213,6 +1224,9 @@ pub const DFlash2Runtime = struct {
                     ds.peer_draft_graphs[r - 1] = try hal.AqlGraph.init(self.allocator, engine.device, rk.dev_idx, 16 * 1024);
                     try engine.device.beginGraphCapture(rk.q, &(ds.peer_draft_graphs[r - 1].?));
                     capturing_peer_graphs[r - 1] = true;
+                    if (util.env.getAqlChainEnabled() and (M <= hal.MAX_AQL_CHAIN_M)) {
+                        try ds.peer_draft_graphs[r - 1].?.enableChain(engine.device.gpuInfo(rk.dev_idx));
+                    }
                 }
                 const bc_args = abi.Hix2Dflash2TpBcastArgs{
                     .p2p_state_va = tg.state_vas[r],
@@ -1238,8 +1252,8 @@ pub const DFlash2Runtime = struct {
                     .output_multiplier = cfg.output_multiplier,
                     .softcap = cfg.final_logit_softcapping,
                 };
-                try engine.device.submitKernelEx(rk.q, rk.k.dflash2.topk16_part, .{ num_parts, K, 1 }, .{ 256, 1, 1 }, 0, std.mem.asBytes(&tk_args), null, q_pipe);
-                try engine.device.submitKernelEx(rk.q, rk.k.dflash2.topk16_final, .{ 1, K, 1 }, .{ 256, 1, 1 }, 0, std.mem.asBytes(&tk_args), null, q_pipe);
+                try engine.device.submitKernelEx(rk.q, rk.k.dflash2.topk16_part, .{ num_parts, K, 1 }, .{ 256, 1, 1 }, 0, std.mem.asBytes(&tk_args), null, chainOpts(q_pipe, rk.k.dflash2.topk16_part_chain, K));
+                try engine.device.submitKernelEx(rk.q, rk.k.dflash2.topk16_final, .{ 1, K, 1 }, .{ 256, 1, 1 }, 0, std.mem.asBytes(&tk_args), null, chainOpts(q_pipe, rk.k.dflash2.topk16_final_chain, K));
                 const mg_args = abi.Hix2Dflash2TpTopkMergeArgs{
                     .p2p_state_va = tg.state_vas[r],
                     .in_ids_va = rr.cand_ids.va,
@@ -1295,7 +1309,7 @@ pub const DFlash2Runtime = struct {
             .anchor_tok = anchor_tok,
             .pad = 0,
         };
-        try engine.device.submitKernelEx(rk0.q, rk0.k.dflash2.score_edges, .{ K, 1, 1 }, .{ 256, 1, 1 }, 0, std.mem.asBytes(&se_args), null, q_pipe);
+        try engine.device.submitKernelEx(rk0.q, rk0.k.dflash2.score_edges, .{ K, 1, 1 }, .{ 256, 1, 1 }, 0, std.mem.asBytes(&se_args), null, chainOpts(q_pipe, rk0.k.dflash2.score_edges_chain, K));
         if (capturing_graph) {
             if (ds.draft_graph) |*g| {
                 try g.recordPatch(0, @offsetOf(abi.Hix2Dflash2ScoreEdgesArgs, "anchor_tok"), .tok_u32);
@@ -1314,23 +1328,27 @@ pub const DFlash2Runtime = struct {
                 .pad0 = 0,
                 .pad1 = 0,
             };
-            try engine.device.submitKernelEx(rk0.q, rk0.k.dflash2.selector_walk, .{ 1, 1, 1 }, .{ 32, 1, 1 }, 0, std.mem.asBytes(&sw_args), null, q_pipe);
+            try engine.device.submitKernelEx(rk0.q, rk0.k.dflash2.selector_walk, .{ 1, 1, 1 }, .{ 32, 1, 1 }, 0, std.mem.asBytes(&sw_args), null, chainOpts(q_pipe, rk0.k.dflash2.selector_walk_chain, K));
         }
         if (capturing_graph) {
             try engine.device.endGraphCapture(rk0.q);
             capturing_graph = false;
-            try graph_sink.validateBeforeReplay(&(ds.draft_graph.?));
+            const dg = &(ds.draft_graph.?);
+            try graph_sink.validateBeforeReplay(dg);
             if (w > 1) {
                 for (1..w) |r| {
                     try graph_sink.validateBeforeReplay(&(ds.peer_draft_graphs[r - 1].?));
                 }
             }
-            try engine.device.replayGraph(rk0.q, &(ds.draft_graph.?), rk0.sig);
-            _ = try graph_sink.markReplayed(&(ds.draft_graph.?), true);
+            dg.prepareChainReplay();
+            try engine.device.replayGraph(rk0.q, dg, rk0.sig);
+            _ = try graph_sink.markReplayed(dg, true);
             if (w > 1) {
                 for (1..w) |r| {
                     const rk = engine.rankAt(r);
-                    try engine.device.replayGraph(rk.q, &(ds.peer_draft_graphs[r - 1].?), rk.sig);
+                    const pg = &(ds.peer_draft_graphs[r - 1].?);
+                    pg.prepareChainReplay();
+                    try engine.device.replayGraph(rk.q, pg, rk.sig);
                 }
             }
             for (0..w) |r| {

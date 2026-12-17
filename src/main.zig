@@ -5,6 +5,7 @@ const util_mod = @import("util");
 pub const hix2_has_cpu_simd_objs = true;
 const cpu_isa = @import("cpu/isa.zig");
 const cpu_pool = @import("cpu/pool.zig");
+const cpu_tail = @import("cpu/cpu_tail.zig");
 const moe_expert = @import("cpu/moe_expert.zig");
 const hal = @import("hal/hal.zig");
 const kfd_aql = @import("hal/kfd_aql.zig");
@@ -886,6 +887,7 @@ pub fn main(init: std.process.Init) !void {
 test {
     _ = cpu_isa;
     _ = cpu_pool;
+    _ = cpu_tail;
     _ = moe_expert;
     _ = cpu_hal;
     _ = vektor1_config;

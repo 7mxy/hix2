@@ -194,7 +194,8 @@ __device__ __forceinline__ void hix2_moe_sort_tiles_1cta_impl(Hix2MoeSortTilesAr
     if (pairs <= 256u) {
         const uint32_t p_chunk = wave * 32u;
         const uint32_t p = p_chunk + lane;
-        const uint32_t eid = (p < pairs) ? (rids[p] % emod) : emod;
+        const uint32_t raw_rid = (p < pairs) ? rids[p] : emod;
+        const uint32_t eid = (p < pairs && raw_rid != HIX2_MOE_SKIP_EID) ? (raw_rid % emod) : emod;
         const uint32_t key = hix2_moe_bitonic_sort32((eid << 5) | lane, lane);
         uint32_t my_eid, run_start, rank_in_run, run_len;
         bool is_head, is_tail;
@@ -219,7 +220,8 @@ __device__ __forceinline__ void hix2_moe_sort_tiles_1cta_impl(Hix2MoeSortTilesAr
 
     for (uint32_t p_base = p_lo; p_base < p_hi; p_base += 32u) {
         const uint32_t p = p_base + lane;
-        const uint32_t eid = (p < p_hi) ? (rids[p] % emod) : emod;
+        const uint32_t raw_rid = (p < p_hi) ? rids[p] : emod;
+        const uint32_t eid = (p < p_hi && raw_rid != HIX2_MOE_SKIP_EID) ? (raw_rid % emod) : emod;
         const uint32_t key = hix2_moe_bitonic_sort32((eid << 5) | lane, lane);
         uint32_t my_eid, run_start, rank_in_run, run_len;
         bool is_head, is_tail;
@@ -234,7 +236,8 @@ __device__ __forceinline__ void hix2_moe_sort_tiles_1cta_impl(Hix2MoeSortTilesAr
 
     for (uint32_t p_base = p_lo; p_base < p_hi; p_base += 32u) {
         const uint32_t p = p_base + lane;
-        const uint32_t eid = (p < p_hi) ? (rids[p] % emod) : emod;
+        const uint32_t raw_rid = (p < p_hi) ? rids[p] : emod;
+        const uint32_t eid = (p < p_hi && raw_rid != HIX2_MOE_SKIP_EID) ? (raw_rid % emod) : emod;
         const uint32_t key = hix2_moe_bitonic_sort32((eid << 5) | lane, lane);
         uint32_t my_eid, run_start, rank_in_run, run_len;
         bool is_head, is_tail;

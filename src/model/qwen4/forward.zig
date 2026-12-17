@@ -17,6 +17,7 @@ const hi2_v6_twopass = @import("../hi2_v6_twopass.zig");
 const prefill_heuristics = @import("../prefill_heuristics.zig");
 const prof_mod = @import("../../sched/prof.zig");
 const cpu_moe = @import("../../cpu/moe_expert.zig");
+const cpu_tail = @import("../../cpu/cpu_tail.zig");
 
 const q_pipe = types.q_pipe;
 const q_par = types.q_par;
@@ -1689,6 +1690,23 @@ pub fn submitRoutedMoe(
     early_fwht_w13: bool,
     defer_w2_unrot: bool,
 ) !void {
+    return submitRoutedMoeEx(self, rk, lw, blk_in_va, rids_va, r_out_va, m_tokens, pairs, sh_state, early_fwht_w13, defer_w2_unrot, false);
+}
+
+pub fn submitRoutedMoeEx(
+    self: anytype,
+    rk: Qwen4RankView,
+    lw: *const types.LayerWeights,
+    blk_in_va: u64,
+    rids_va: u64,
+    r_out_va: u64,
+    m_tokens: u32,
+    pairs: u32,
+    sh_state: ?*SharedStage,
+    early_fwht_w13: bool,
+    defer_w2_unrot: bool,
+    force_grouped: bool,
+) !void {
     const mc = &rk.w.mc;
     const H: u32 = mc.hidden_size;
     const top_k: u32 = mc.activeMoeTopk();
@@ -1889,15 +1907,15 @@ pub fn submitRoutedMoe(
     else
         0;
     const n_exp_local: u32 = if (is_ep) rk.w.sh.n_routed_experts_local else n_exp;
-    const use_v6_grouped = ((m_tokens >= 2 or is_ep) and is_v6_moe and pairs > 0 and pairs <= 128 and
+    const use_v6_grouped = ((m_tokens >= 2 or is_ep or force_grouped) and is_v6_moe and pairs > 0 and pairs <= 128 and
         rk.scratch.cta.size >= pairs * @sizeOf(abi.Hix2MoeUniqueGroup));
-    if ((m_tokens <= 8 or use_v6_grouped) and (!is_ep or use_v6_grouped)) {
+    const use_v5_grouped = ((m_tokens >= 5 or force_grouped) and !is_v6_moe and pairs > 0 and pairs <= 128 and
+        rk.scratch.cta.size >= pairs * @sizeOf(abi.Hix2MoeUniqueGroup));
+    const use_forced_grouped = force_grouped and (use_v6_grouped or use_v5_grouped);
+    if ((m_tokens <= 8 or use_v6_grouped or use_forced_grouped) and (!is_ep or use_v6_grouped or use_forced_grouped)) {
         if (!early_fwht_w13) {
             try maybeAdvanceShared(self, rk, sh_state, lw.moe, m_tokens);
         }
-
-        const use_v5_grouped = (m_tokens >= 5 and !is_v6_moe and pairs > 0 and pairs <= 64 and
-            rk.scratch.cta.size >= pairs * @sizeOf(abi.Hix2MoeUniqueGroup));
 
         if (use_v6_grouped or use_v5_grouped) {
             const grp_args = abi.Hix2Qwen4MoeGroupSmallMArgs{
@@ -5156,6 +5174,467 @@ const MoePreRouterState = struct {
     early_fwht_w13: [abi.HIX2_TP_MAX_WORLD]bool = @splat(false),
 };
 
+fn dedupActiveLocalEids(
+    src: []const u32,
+    expert_mod: u32,
+    ep_world: u32,
+    ep_rank: u32,
+    dst: []u32,
+) usize {
+    var bits: [16]u64 = @splat(0);
+    var n: usize = 0;
+    for (src) |raw| {
+        if (raw == abi.HIX2_MOE_SKIP_EID) continue;
+        const geid = raw % expert_mod;
+        if (ep_world > 1 and (geid % ep_world) != ep_rank) continue;
+        const eid = if (ep_world > 1) (geid / ep_world) else geid;
+        if (n >= dst.len) break;
+        if (eid < 1024) {
+            const w = eid >> 6;
+            const mask = @as(u64, 1) << @as(u6, @intCast(eid & 63));
+            if ((bits[w] & mask) != 0) continue;
+            bits[w] |= mask;
+        } else {
+            var seen = false;
+            for (dst[0..n]) |ex| {
+                if (ex == eid) {
+                    seen = true;
+                    break;
+                }
+            }
+            if (seen) continue;
+        }
+        dst[n] = eid;
+        n += 1;
+    }
+    return n;
+}
+
+fn trySubmitHybridCpuTailLayer(
+    self: anytype,
+    l: usize,
+    m_tot: u32,
+    pairs: u32,
+    want_lookahead: bool,
+    sh_states: []SharedStage,
+    early_fwht_w13: *[abi.HIX2_TP_MAX_WORLD]bool,
+) !bool {
+    const ct = if (self.cpu_tail) |*ct| ct else return false;
+    const w: usize = @intCast(self.tp_world);
+    for (0..w) |r| {
+        _ = ct.watchdog.observeRankMailbox(r, &ct.mailboxes[r]);
+    }
+    if (ct.watchdog.isDisabled() or ct.pool.isBusy()) return false;
+    const mc = &self.w.mc;
+    const H: u32 = mc.hidden_size;
+    const top_k: u32 = mc.activeMoeTopk();
+    const n_exp: u32 = mc.n_routed_experts;
+
+    if (m_tot == 0 or m_tot > ct.config.max_m or pairs == 0 or pairs > 128 or pairs > ct.max_pairs) return false;
+    if (self.w.layers[l].moe.w13.isGgml() or self.w.layers[l].moe.w2.isGgml() or
+        self.w.layers[l].moe.w13.isFitq() or self.w.layers[l].moe.w2.isFitq()) return false;
+
+    const is_ep = self.w.sh.moe_ep;
+    const ep_w: u32 = if (is_ep) self.w.sh.moe_ep_world else 1;
+    const is_v6_moe = self.w.layers[l].moe.w13.isV6() or self.w.layers[l].moe.w2.isV6();
+
+    const PagerProbe = struct {
+        ep: *@TypeOf(self.w.expert_pager.?),
+        layer_idx: usize,
+        fn inVram(p: @This(), eid: u32) bool {
+            return p.ep.isExpertResidentInVram(p.layer_idx, eid);
+        }
+        fn inHost(p: @This(), eid: u32) bool {
+            return p.ep.hasExpertHostRamSlab(p.layer_idx, eid);
+        }
+    };
+
+    // Dry-run partition across all TP ranks before acquiring any ring slots or submitting async work.
+    var probe_gpu_rids: [256]u32 = undefined;
+    var probe_cold_rids: [256]u32 = undefined;
+    var probe_cold_items: [256]cpu_tail.PartitionItem = undefined;
+    for (0..w) |r| {
+        const rk = self.rankAt(r);
+        if (rk.scratch.cta.size < pairs * @sizeOf(abi.Hix2MoeUniqueGroup)) return false;
+        var ep_r = &(rk.w.expert_pager.?);
+        ep_r.pollLayerCompletions(l);
+        const ep_rank: u32 = if (is_ep) rk.w.sh.moe_ep_rank else 0;
+        const part = cpu_tail.partitionMoEPairs(
+            self.host_rids[0..pairs],
+            top_k,
+            n_exp,
+            ep_w,
+            ep_rank,
+            PagerProbe{ .ep = ep_r, .layer_idx = l },
+            PagerProbe.inVram,
+            PagerProbe.inHost,
+            probe_gpu_rids[0..pairs],
+            probe_cold_rids[0..pairs],
+            probe_cold_items[0..pairs],
+        );
+        if (part.need_paging_fallback) return false;
+        const uniq_vram = dedupActiveLocalEids(probe_gpu_rids[0..pairs], n_exp, ep_w, ep_rank, self.host_uniq_eids);
+        if (uniq_vram > ep_r.layerVramSlots(l)) return false;
+    }
+
+    for (0..w) |r| {
+        const rk = self.rankAt(r);
+        const lw = &rk.w.layers[l];
+        const inter: u32 = lw.moe.inter_local;
+        var ep_r = &(rk.w.expert_pager.?);
+        const ep_rank: u32 = if (is_ep) rk.w.sh.moe_ep_rank else 0;
+
+        // Ensure ring slot has finished any prior GPU merge/fallback before reuse.
+        const peek_slot_idx = ct.mailboxes[r].next_seq % cpu_tail.RING_SLOTS;
+        if (ct.ring_armed[r][peek_slot_idx]) {
+            try self.device.waitSignal(rk.q, &ct.ring_sigs[r][peek_slot_idx], 10_000_000_000);
+            ct.ring_armed[r][peek_slot_idx] = false;
+            _ = ct.watchdog.observeRankMailbox(r, &ct.mailboxes[r]);
+        }
+
+        const acq = ct.mailboxes[r].acquireNextSlot();
+        const slot_idx = acq.seq % cpu_tail.RING_SLOTS;
+        const slot_gpu_rids = ct.gpu_rids_host[r][slot_idx * ct.max_pairs ..][0..pairs];
+        const slot_gpu_rids_va = ct.gpu_rids_mem[r].va + @as(u64, slot_idx * ct.max_pairs * @sizeOf(u32));
+
+        const part = cpu_tail.partitionMoEPairs(
+            self.host_rids[0..pairs],
+            top_k,
+            n_exp,
+            ep_w,
+            ep_rank,
+            PagerProbe{ .ep = ep_r, .layer_idx = l },
+            PagerProbe.inVram,
+            PagerProbe.inHost,
+            slot_gpu_rids,
+            acq.slot.cold_rids[0..pairs],
+            ct.host_cold_items[0..pairs],
+        );
+
+        const row_off_gate: u32 = if (w == 1) lw.moe.w13.desc0.row_off else lw.moe.w13_part_off;
+        const row_off_up: u32 = if (w == 1)
+            (lw.moe.w13.desc0.row_off + inter)
+        else
+            (mc.intermediate_size + lw.moe.w13_part_off);
+
+        if (part.cold_pairs > 0) {
+            try self.device.copyD2H(
+                std.mem.sliceAsBytes(acq.slot.x_f16[0 .. @as(usize, m_tot) * H]),
+                rk.scratch_arena.buf,
+                rk.scratch.blk_in.offset,
+            );
+            acq.slot.hdr.is_v6 = if (is_v6_moe) 1 else 0;
+            acq.slot.hdr.top_k = top_k;
+            acq.slot.hdr.expert_mod = n_exp;
+
+            const cold_n = part.cold_pairs;
+            if (is_v6_moe) {
+                const d6_stride = @sizeOf(abi.Hix2Hi2V6Desc);
+                for (ct.host_cold_items[0..cold_n], 0..) |item, c| {
+                    acq.slot.cold_pids[c] = item.orig_pid;
+                    const slab = ep_r.getExpertRamSlabSlice(l, item.eid) orelse return error.InvalidArgs;
+                    const ram_va = ep_r.getExpertRamSlabGpuVa(l, item.eid);
+                    const meta = ep_r.getExpertMeta(l, item.eid);
+                    const d13 = meta.makeDescV6W13(ram_va);
+                    const d2 = meta.makeDescV6W2(ram_va);
+                    @memcpy(acq.slot.descs_w13_bytes[c * d6_stride ..][0..d6_stride], std.mem.asBytes(&d13));
+                    @memcpy(acq.slot.descs_w2_bytes[c * d6_stride ..][0..d6_stride], std.mem.asBytes(&d2));
+
+                    const m13 = &meta.w13;
+                    const m2 = &meta.w2;
+                    ct.v6_jobs_scratch[c] = .{
+                        .w13_codes = @ptrCast(@alignCast(slab.ptr + m13.codes_rel)),
+                        .w13_tile_off = if (m13.block_off_copy_len > 0) @ptrCast(@alignCast(slab.ptr + m13.block_off_rel)) else null,
+                        .w13_tile_cid = if (m13.block_nbits_copy_len > 0) slab.ptr + m13.block_nbits_rel else null,
+                        .w13_row_scale = @ptrCast(@alignCast(slab.ptr + m13.row_scale_rel)),
+                        .w13_blk_scale = if (m13.blk_scale_copy_len > 0) @ptrCast(@alignCast(slab.ptr + m13.blk_scale_rel)) else null,
+                        .w13_cb3_a_words = .{ m13.cb4_i8[0], m13.cb4_i8[1] },
+                        .w13_cb3_b_words = .{ m13.cb4_i8[2], m13.cb4_i8[3] },
+                        .w13_uniform_cid = m13.uniform_cid,
+                        .w13_n_words = m13.n_words,
+                        .w13_rot_in = m13.rot_in,
+                        .w13_rot_out = m13.rot_out,
+                        .w13_flags = m13.flags,
+                        .w13_col_off = m13.col_off,
+                        .w13_row_off = m13.row_off,
+                        .w13_col_seed = m13.col_seed,
+                        .w13_row_seed = m13.row_seed,
+                        .w13_blk_k = m13.blk_k,
+                        .w2_codes = @ptrCast(@alignCast(slab.ptr + m2.codes_rel)),
+                        .w2_tile_off = if (m2.block_off_copy_len > 0) @ptrCast(@alignCast(slab.ptr + m2.block_off_rel)) else null,
+                        .w2_tile_cid = if (m2.block_nbits_copy_len > 0) slab.ptr + m2.block_nbits_rel else null,
+                        .w2_row_scale = @ptrCast(@alignCast(slab.ptr + m2.row_scale_rel)),
+                        .w2_blk_scale = if (m2.blk_scale_copy_len > 0) @ptrCast(@alignCast(slab.ptr + m2.blk_scale_rel)) else null,
+                        .w2_cb3_a_words = .{ m2.cb4_i8[0], m2.cb4_i8[1] },
+                        .w2_cb3_b_words = .{ m2.cb4_i8[2], m2.cb4_i8[3] },
+                        .w2_uniform_cid = m2.uniform_cid,
+                        .w2_n_words = m2.n_words,
+                        .w2_rot_in = m2.rot_in,
+                        .w2_rot_out = m2.rot_out,
+                        .w2_flags = m2.flags,
+                        .w2_col_off = m2.col_off,
+                        .w2_row_off = m2.row_off,
+                        .w2_col_seed = m2.col_seed,
+                        .w2_row_seed = m2.row_seed,
+                        .w2_blk_k = m2.blk_k,
+                        .row_off_gate = row_off_gate,
+                        .row_off_up = row_off_up,
+                        .token_idx = item.token_idx,
+                    };
+                }
+                if (!ct.pool.trySubmitAsync(.{
+                    .slot = acq.slot,
+                    .seq = acq.seq,
+                    .layer_idx = @intCast(l),
+                    .m_tokens = m_tot,
+                    .cold_pairs = @intCast(cold_n),
+                    .hidden = H,
+                    .inter = inter,
+                    .kind = .{ .v6 = ct.v6_jobs_scratch[0..cold_n] },
+                })) return error.InvalidState;
+            } else {
+                const d5_stride = @sizeOf(abi.Hix2Hi2V5Desc);
+                for (ct.host_cold_items[0..cold_n], 0..) |item, c| {
+                    acq.slot.cold_pids[c] = item.orig_pid;
+                    const slab = ep_r.getExpertRamSlabSlice(l, item.eid) orelse return error.InvalidArgs;
+                    const ram_va = ep_r.getExpertRamSlabGpuVa(l, item.eid);
+                    const meta = ep_r.getExpertMeta(l, item.eid);
+                    const d13 = meta.makeDescW13(ram_va);
+                    const d2 = meta.makeDescW2(ram_va);
+                    @memcpy(acq.slot.descs_w13_bytes[c * d5_stride ..][0..d5_stride], std.mem.asBytes(&d13));
+                    @memcpy(acq.slot.descs_w2_bytes[c * d5_stride ..][0..d5_stride], std.mem.asBytes(&d2));
+
+                    const m13 = &meta.w13;
+                    const m2 = &meta.w2;
+                    ct.v5_jobs_scratch[c] = .{
+                        .w13_codes = @ptrCast(@alignCast(slab.ptr + m13.codes_rel)),
+                        .w13_block_off = @ptrCast(@alignCast(slab.ptr + m13.block_off_rel)),
+                        .w13_block_nbits = slab.ptr + m13.block_nbits_rel,
+                        .w13_row_scale = @ptrCast(@alignCast(slab.ptr + m13.row_scale_rel)),
+                        .w13_inv_col_scale = if (m13.has_inv_col_scale) @ptrCast(@alignCast(slab.ptr + m13.inv_col_scale_rel)) else null,
+                        .w13_cb2_i8 = m13.cb2_i8,
+                        .w13_cb3_pos_i8 = m13.cb3_i8_pos,
+                        .w13_cb3_neg_i8 = m13.cb3_i8_neg,
+                        .w13_cb4_i8 = m13.cb4_i8,
+                        .w13_rot_in = m13.rot_in,
+                        .w13_rot_out = m13.rot_out,
+                        .w13_col_off = m13.col_off,
+                        .w13_row_off = m13.row_off,
+                        .w2_codes = @ptrCast(@alignCast(slab.ptr + m2.codes_rel)),
+                        .w2_block_off = @ptrCast(@alignCast(slab.ptr + m2.block_off_rel)),
+                        .w2_block_nbits = slab.ptr + m2.block_nbits_rel,
+                        .w2_row_scale = @ptrCast(@alignCast(slab.ptr + m2.row_scale_rel)),
+                        .w2_inv_col_scale = if (m2.has_inv_col_scale) @ptrCast(@alignCast(slab.ptr + m2.inv_col_scale_rel)) else null,
+                        .w2_cb2_i8 = m2.cb2_i8,
+                        .w2_cb3_pos_i8 = m2.cb3_i8_pos,
+                        .w2_cb3_neg_i8 = m2.cb3_i8_neg,
+                        .w2_cb4_i8 = m2.cb4_i8,
+                        .w2_rot_in = m2.rot_in,
+                        .w2_rot_out = m2.rot_out,
+                        .w2_col_off = m2.col_off,
+                        .w2_row_off = m2.row_off,
+                        .row_off_gate = row_off_gate,
+                        .row_off_up = row_off_up,
+                        .token_idx = item.token_idx,
+                    };
+                }
+                if (!ct.pool.trySubmitAsync(.{
+                    .slot = acq.slot,
+                    .seq = acq.seq,
+                    .layer_idx = @intCast(l),
+                    .m_tokens = m_tot,
+                    .cold_pairs = @intCast(cold_n),
+                    .hidden = H,
+                    .inter = inter,
+                    .kind = .{ .v5_kfirst = ct.v5_jobs_scratch[0..cold_n] },
+                })) return error.InvalidState;
+            }
+        }
+
+        const uniq_vram = dedupActiveLocalEids(slot_gpu_rids, n_exp, ep_w, ep_rank, self.host_uniq_eids);
+        try ep_r.prepareLayerExpertsEx(l, self.host_uniq_eids[0..uniq_vram], rk.q, m_tot > 4);
+        if (want_lookahead) {
+            try ep_r.prefetchLayerExperts(l + 1, self.host_pred_rids[0..top_k]);
+        }
+
+        // Ensure host_pinned routing IDs, cold descriptors, and mailbox header writes are flushed
+        // and visible to GPU L2 (system acquire) even when resident expert descriptors were cached.
+        if (comptime @import("builtin").cpu.arch == .x86_64) {
+            asm volatile ("sfence" ::: .{ .memory = true });
+        } else {
+            std.atomic.fence(.seq_cst);
+        }
+        try self.device.submitBarrierEx(rk.q, &.{}, null, .{
+            .barrier = false,
+            .acquire = .system,
+            .release = .none,
+            .suppress_doorbell = true,
+        });
+
+        try submitRoutedMoeEx(
+            self,
+            rk,
+            lw,
+            rk.scratch.blk_in.va,
+            slot_gpu_rids_va,
+            rk.scratch.r_out.va,
+            m_tot,
+            pairs,
+            &sh_states[r],
+            early_fwht_w13[r],
+            false,
+            true,
+        );
+
+        if (part.cold_pairs > 0) {
+            const cold_n: u32 = @intCast(part.cold_pairs);
+            const wd_ticks: u64 = @as(u64, ct.config.watchdog_ms) * 100_000;
+            const has_fallback = (ct.config.watchdog_ms > 0);
+            const pair_quant_13 = !is_v6_moe and lw.moe.w13.needs_pair_quant;
+
+            const m_args = abi.Hix2Qwen4CpuTailMergeArgs{
+                .slot_hdr_va = acq.slot.hdr_va,
+                .r_out_va = rk.scratch.r_out.va,
+                .groups_va = if (has_fallback) rk.scratch.cta.va else 0,
+                .num_uniq_va = if (has_fallback) rk.scratch.ncta.va else 0,
+                .expected_seq = acq.seq,
+                .watchdog_ticks = wd_ticks,
+                .cold_pairs = cold_n,
+                .hidden_size = H,
+                .total_pairs = pairs,
+                .top_k = top_k,
+            };
+            try self.device.submitKernelEx(rk.q, rk.k.cpu_tail_merge, .{ 1, 1, 1 }, .{ 256, 1, 1 }, 0, std.mem.asBytes(&m_args), null, q_pipe);
+
+            if (has_fallback) {
+                const fq_args = abi.Hix2Qwen4CpuTailFallbackQuantArgs{
+                    .slot_hdr_va = acq.slot.hdr_va,
+                    .num_uniq_va = rk.scratch.ncta.va,
+                    .x_i8_va = rk.scratch.x_i8.va,
+                    .x_sc_va = rk.scratch.x_sc.va,
+                    .m_tokens = m_tot,
+                    .hidden_size = H,
+                    .rot_in = lw.moe.w13.desc0.rot_in,
+                    .col_off = lw.moe.w13.desc0.col_off,
+                    .col_seed = if (is_v6_moe) lw.moe.w13.v6_desc0.col_seed else abi.HIX2_SEED_COL,
+                    .is_v6 = if (is_v6_moe) 1 else 0,
+                    .quant_block_size = 128,
+                    .pair_quant = if (pair_quant_13) 1 else 0,
+                };
+                try self.device.submitKernelEx(
+                    rk.q,
+                    rk.k.cpu_tail_fallback_quant,
+                    .{ if (pair_quant_13) cold_n else m_tot, 1, 1 },
+                    .{ 256, 1, 1 },
+                    0,
+                    std.mem.asBytes(&fq_args),
+                    null,
+                    q_pipe,
+                );
+
+                const g13_args = abi.Hix2V5GemvA8GroupedArgs{
+                    .x_i8_va = rk.scratch.x_i8.va,
+                    .x_sc_va = rk.scratch.x_sc.va,
+                    .desc_va = acq.slot.descs_w13_va,
+                    .groups_va = rk.scratch.cta.va,
+                    .num_uniq_va = rk.scratch.ncta.va,
+                    .out_va = rk.scratch.gu.va,
+                    .out_stride = 2 * inter,
+                    .out_f32 = 0,
+                    .use_slc = if (is_v6_moe) 0 else 1,
+                    .x_is_pid = if (pair_quant_13) 1 else 0,
+                };
+                if (is_v6_moe) {
+                    const w13_soa = (lw.moe.w13.v6_desc0.flags & abi.HIX2_HI2V6_FLAG_SOA) != 0;
+                    const w13_blk: u32 = if (w13_soa) 128 else 256;
+                    try self.device.submitKernelEx(rk.q, rk.k.v6_gemv_a8_grouped, .{ (2 * inter + 15) / 16, cold_n, 1 }, .{ w13_blk, 1, 1 }, 0, std.mem.asBytes(&g13_args), null, q_pipe);
+                } else {
+                    const gr13: u32 = (2 * inter + 63) / 64;
+                    const use_sk4_13 = (lw.moe.w13.desc0.k_cols >= 512);
+                    try self.device.submitKernelEx(
+                        rk.q,
+                        if (use_sk4_13) rk.k.v5_gemv_a8_cta_sk4_grouped else rk.k.v5_gemv_a8_grouped,
+                        .{ gr13, cold_n, 1 },
+                        .{ if (use_sk4_13) @as(u32, 256) else 64, 1, 1 },
+                        0,
+                        std.mem.asBytes(&g13_args),
+                        null,
+                        q_pipe,
+                    );
+                }
+
+                const fsw_args = abi.Hix2Qwen4CpuTailFallbackSwigluArgs{
+                    .slot_hdr_va = acq.slot.hdr_va,
+                    .num_uniq_va = rk.scratch.ncta.va,
+                    .gu_va = rk.scratch.gu.va,
+                    .out_i8_va = rk.scratch.x_i8.va,
+                    .out_sc_va = rk.scratch.x_sc.va,
+                    .k_cols = inter,
+                    .row_off_gate = row_off_gate,
+                    .row_off_up = row_off_up,
+                    .col_off = lw.moe.w2.desc0.col_off,
+                    .rot_in = lw.moe.w2.desc0.rot_in,
+                    .rot_out = lw.moe.w13.desc0.rot_out,
+                    .col_seed = if (is_v6_moe) lw.moe.w2.v6_desc0.col_seed else abi.HIX2_SEED_COL,
+                    .row_seed = if (is_v6_moe) lw.moe.w13.v6_desc0.row_seed else abi.HIX2_SEED_ROW,
+                };
+                try self.device.submitKernelEx(rk.q, rk.k.cpu_tail_fallback_swiglu, .{ cold_n, 1, 1 }, .{ 256, 1, 1 }, 0, std.mem.asBytes(&fsw_args), null, q_pipe);
+
+                const g2_args = abi.Hix2V5GemvA8GroupedArgs{
+                    .x_i8_va = rk.scratch.x_i8.va,
+                    .x_sc_va = rk.scratch.x_sc.va,
+                    .desc_va = acq.slot.descs_w2_va,
+                    .groups_va = rk.scratch.cta.va,
+                    .num_uniq_va = rk.scratch.ncta.va,
+                    .out_va = rk.scratch.r_out.va,
+                    .out_stride = H,
+                    .out_f32 = 0,
+                    .use_slc = if (is_v6_moe) 0 else 1,
+                    .x_is_pid = 1,
+                };
+                if (is_v6_moe) {
+                    const w2_soa = (lw.moe.w2.v6_desc0.flags & abi.HIX2_HI2V6_FLAG_SOA) != 0;
+                    const w2_blk: u32 = if (w2_soa) 128 else 256;
+                    try self.device.submitKernelEx(rk.q, rk.k.v6_gemv_a8_grouped, .{ (H + 15) / 16, cold_n, 1 }, .{ w2_blk, 1, 1 }, 0, std.mem.asBytes(&g2_args), null, q_pipe);
+                } else {
+                    const gr2: u32 = (H + 63) / 64;
+                    const use_sk4_2 = (lw.moe.w2.desc0.k_cols >= 1024);
+                    const use_sk2_2 = (!use_sk4_2 and lw.moe.w2.desc0.k_cols >= 512);
+                    try self.device.submitKernelEx(
+                        rk.q,
+                        if (use_sk4_2) rk.k.v5_gemv_a8_cta_sk4_grouped else if (use_sk2_2) rk.k.v5_gemv_a8_cta_sk2_grouped else rk.k.v5_gemv_a8_grouped,
+                        .{ gr2, cold_n, 1 },
+                        .{ if (use_sk4_2) @as(u32, 256) else if (use_sk2_2) @as(u32, 128) else 64, 1, 1 },
+                        0,
+                        std.mem.asBytes(&g2_args),
+                        null,
+                        q_pipe,
+                    );
+                }
+
+                const need_w2_unrot = (lw.moe.w2.desc0.rot_out > 1);
+                const need_w2_rs = is_v6_moe and ((lw.moe.w2.v6_desc0.flags & abi.HIX2_HI2V6_FLAG_APPLY_RS) == 0);
+                if (need_w2_unrot or need_w2_rs) {
+                    const fp_args = abi.Hix2Qwen4CpuTailFallbackPostArgs{
+                        .slot_hdr_va = acq.slot.hdr_va,
+                        .num_uniq_va = rk.scratch.ncta.va,
+                        .r_out_va = rk.scratch.r_out.va,
+                        .hidden_size = H,
+                        .rot_out = lw.moe.w2.desc0.rot_out,
+                        .row_off = lw.moe.w2.desc0.row_off,
+                        .flags = (if (need_w2_unrot) @as(u32, 1) else 0) | (if (need_w2_rs) @as(u32, 2) else 0),
+                    };
+                    try self.device.submitKernelEx(rk.q, rk.k.cpu_tail_fallback_post, .{ H / 128, cold_n, 1 }, .{ 32, 1, 1 }, 0, std.mem.asBytes(&fp_args), null, q_pipe);
+                }
+            }
+
+            try self.device.submitBarrier(rk.q, &.{}, &ct.ring_sigs[r][slot_idx]);
+            ct.ring_armed[r][slot_idx] = true;
+        }
+    }
+    return true;
+}
+
 fn computeLayerMoeNextHcReady(
     self: anytype,
     l: usize,
@@ -5427,7 +5906,13 @@ fn preparePagedLayerExperts(
         try self.device.copyD2H(std.mem.sliceAsBytes(self.host_pred_rids[0..top_k]), self.scratch_arena.buf, self.scratch.pred_rids.offset);
     }
 
-    const try_hybrid = (!self.cfg.enforce_zero_eager_decode) and (w == 1) and (m_tot == 1) and (top_k <= 16) and
+    if (!self.cfg.enforce_zero_eager_decode) {
+        if (try trySubmitHybridCpuTailLayer(self, l, m_tot, pairs, want_lookahead, state.sh_states[0..w], &state.early_fwht_w13)) {
+            return .hybrid_handled;
+        }
+    }
+
+    const try_hybrid = (!self.cfg.enforce_zero_eager_decode) and (self.cpu_tail == null) and (w == 1) and (m_tot == 1) and (top_k <= 16) and
         (self.moe_cpu_pool != null) and (self.moe_cpu_vt != null) and
         (self.moe_cold_ws != null) and (self.moe_hybrid_host_buf != null) and
         (!self.rankAt(0).w.layers[l].moe.w13.isV6()) and (!self.rankAt(0).w.layers[l].moe.w13.isGgml()) and (!self.rankAt(0).w.layers[l].moe.w13.isFitq());

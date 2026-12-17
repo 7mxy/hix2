@@ -32,6 +32,119 @@ const mtp_mod = @import("mtp.zig");
 const dflash2_mod = @import("dflash2.zig");
 const solospec_mod = @import("solospec.zig");
 const vision_mod = @import("vision.zig");
+const cpu_tail = @import("../../cpu/cpu_tail.zig");
+
+/// Runtime state for concurrent host CPU cold-expert MoE tail execution across TP ranks.
+pub const Qwen4CpuTailRuntime = struct {
+    allocator: std.mem.Allocator,
+    config: cpu_tail.Hix2CpuTailConfig,
+    watchdog: cpu_tail.Hix2CpuTailWatchdog,
+    pool: *cpu_tail.Hix2CpuTailPool,
+    tp_world: usize,
+    max_pairs: usize,
+    mailbox_mem: [abi.HIX2_TP_MAX_WORLD]hal.GpuBuf = undefined,
+    gpu_rids_mem: [abi.HIX2_TP_MAX_WORLD]hal.GpuBuf = undefined,
+    mailboxes: [abi.HIX2_TP_MAX_WORLD]cpu_tail.Hix2CpuTailMailbox = undefined,
+    gpu_rids_host: [abi.HIX2_TP_MAX_WORLD][]u32 = undefined,
+    ring_sigs: [abi.HIX2_TP_MAX_WORLD][cpu_tail.RING_SLOTS]hal.Signal = undefined,
+    ring_armed: [abi.HIX2_TP_MAX_WORLD][cpu_tail.RING_SLOTS]bool = @splat(@splat(false)),
+    host_cold_items: []cpu_tail.PartitionItem,
+    v5_jobs_scratch: []cpu_moe.Hi2V5KFirstExpertJob,
+    v6_jobs_scratch: []cpu_moe.Hi2V6ExpertJob,
+    logged_watchdog_trip: bool = false,
+
+    pub fn init(
+        allocator: std.mem.Allocator,
+        device: hal.DeviceHAL,
+        tp_world: usize,
+        raw_cfg: cpu_tail.Hix2CpuTailConfig,
+        hidden: u32,
+        inter_local: u32,
+        top_k: u32,
+    ) !Qwen4CpuTailRuntime {
+        var cfg = raw_cfg;
+        const cap_m = @max(@as(u32, 1), 255 / @max(@as(u32, 1), top_k));
+        if (cfg.max_m > cap_m) cfg.max_m = cap_m;
+        const max_pairs: usize = @as(usize, cfg.max_m) * @as(usize, @max(@as(u32, 1), top_k));
+
+        const pool = try cpu_tail.Hix2CpuTailPool.init(allocator, cfg, max_pairs, hidden, inter_local);
+        errdefer pool.deinit();
+
+        const host_cold_items = try allocator.alloc(cpu_tail.PartitionItem, max_pairs);
+        errdefer allocator.free(host_cold_items);
+        const v5_jobs_scratch = try allocator.alloc(cpu_moe.Hi2V5KFirstExpertJob, max_pairs);
+        errdefer allocator.free(v5_jobs_scratch);
+        const v6_jobs_scratch = try allocator.alloc(cpu_moe.Hi2V6ExpertJob, max_pairs);
+        errdefer allocator.free(v6_jobs_scratch);
+
+        var rt = Qwen4CpuTailRuntime{
+            .allocator = allocator,
+            .config = cfg,
+            .watchdog = cpu_tail.Hix2CpuTailWatchdog.init(cfg.max_timeouts),
+            .pool = pool,
+            .tp_world = tp_world,
+            .max_pairs = max_pairs,
+            .host_cold_items = host_cold_items,
+            .v5_jobs_scratch = v5_jobs_scratch,
+            .v6_jobs_scratch = v6_jobs_scratch,
+        };
+
+        const mbox_bytes = cpu_tail.Hix2CpuTailMailbox.requiredBytes(cfg.max_m, max_pairs, hidden);
+        const rids_bytes = cpu_tail.RING_SLOTS * max_pairs * @sizeOf(u32);
+        var inited_ranks: usize = 0;
+        errdefer for (0..inited_ranks) |ri| {
+            for (0..cpu_tail.RING_SLOTS) |si| device.freeSignal(@intCast(ri), rt.ring_sigs[ri][si]);
+            device.freeMem(rt.gpu_rids_mem[ri]);
+            device.freeMem(rt.mailbox_mem[ri]);
+        };
+
+        for (0..tp_world) |r| {
+            const dev_idx: u32 = @intCast(r);
+            const mb_buf = try device.allocMem(dev_idx, mbox_bytes, .host_pinned);
+            errdefer device.freeMem(mb_buf);
+            const mb_hp = mb_buf.host_ptr orelse return error.Unsupported;
+
+            const rid_buf = try device.allocMem(dev_idx, rids_bytes, .host_pinned);
+            errdefer device.freeMem(rid_buf);
+            const rid_hp = rid_buf.host_ptr orelse return error.Unsupported;
+
+            rt.mailbox_mem[r] = mb_buf;
+            rt.gpu_rids_mem[r] = rid_buf;
+            rt.mailboxes[r] = try cpu_tail.Hix2CpuTailMailbox.initFromBuffer(mb_hp[0..mbox_bytes], mb_buf.va, cfg.max_m, max_pairs, hidden);
+            rt.gpu_rids_host[r] = @as([*]u32, @ptrCast(@alignCast(rid_hp)))[0 .. cpu_tail.RING_SLOTS * max_pairs];
+
+            var sigs_inited: usize = 0;
+            errdefer for (0..sigs_inited) |si| device.freeSignal(dev_idx, rt.ring_sigs[r][si]);
+            for (0..cpu_tail.RING_SLOTS) |s| {
+                rt.ring_sigs[r][s] = try device.allocSignal(dev_idx);
+                sigs_inited = s + 1;
+            }
+            inited_ranks = r + 1;
+        }
+
+        std.log.info(
+            "[hix2-cpu-tail] enabled isa={s} workers={d} max_m={d} watchdog_ms={d} max_timeouts={d}",
+            .{ @tagName(pool.active_isa), pool.core_plan.worker_count, cfg.max_m, cfg.watchdog_ms, cfg.max_timeouts },
+        );
+        return rt;
+    }
+
+    pub fn deinit(self: *Qwen4CpuTailRuntime, device: hal.DeviceHAL) void {
+        self.pool.deinit();
+        for (0..self.tp_world) |r| {
+            const dev_idx: u32 = @intCast(r);
+            for (0..cpu_tail.RING_SLOTS) |s| {
+                device.freeSignal(dev_idx, self.ring_sigs[r][s]);
+            }
+            device.freeMem(self.gpu_rids_mem[r]);
+            device.freeMem(self.mailbox_mem[r]);
+        }
+        self.allocator.free(self.host_cold_items);
+        self.allocator.free(self.v5_jobs_scratch);
+        self.allocator.free(self.v6_jobs_scratch);
+        self.* = undefined;
+    }
+};
 
 pub const Qwen4Engine = struct {
     allocator: std.mem.Allocator,
@@ -136,6 +249,7 @@ pub const Qwen4Engine = struct {
     dflash2_capture_active: bool = false,
     solospec: ?solospec_mod.SoloSpecRuntime = null,
     solospec_draft_active: bool = false,
+    cpu_tail: ?Qwen4CpuTailRuntime = null,
     dflash2_num_aux: u32 = 0,
     dflash2_target_layers: [16]u32 = @splat(0),
     dflash2_aux_vas: [abi.HIX2_TP_MAX_WORLD]u64 = @splat(0),
@@ -374,6 +488,21 @@ pub const Qwen4Engine = struct {
                         mqs.ring_dirty = true;
                     }
                 }
+            }
+        }
+    }
+
+    pub fn syncCpuTailWatchdog(self: *Qwen4Engine) void {
+        if (self.cpu_tail) |*ct| {
+            for (0..self.tp_world) |r| {
+                _ = ct.watchdog.observeRankMailbox(r, &ct.mailboxes[r]);
+            }
+            if (ct.watchdog.isDisabled() and !ct.logged_watchdog_trip) {
+                ct.logged_watchdog_trip = true;
+                std.log.warn(
+                    "[hix2-cpu-tail] auto-disabled for remainder of run after {d} GPU watchdog timeouts",
+                    .{ct.watchdog.seen_timeout_events},
+                );
             }
         }
     }
@@ -929,11 +1058,12 @@ pub const Qwen4Engine = struct {
             if (moe_cold_ws) |*ws| ws.deinit();
             if (moe_cpu_pool) |cp| cp.deinit();
         }
+        const ct_cfg = cpu_tail.Hix2CpuTailConfig.fromEnv(w_r0.sh.moe_ep_world);
         const env_cpu_cold = if (std.c.getenv("HIX2_MOE_CPU_COLD")) |raw|
             !std.mem.eql(u8, std.mem.sliceTo(raw, 0), "0")
         else
             true;
-        if (w_r0.expert_pager != null and tp_world == 1 and eff_cfg.moe_cpu_cold and env_cpu_cold and
+        if (w_r0.expert_pager != null and !ct_cfg.enabled and tp_world == 1 and eff_cfg.moe_cpu_cold and env_cpu_cold and
             mc.n_routed_experts > 0 and !mc.quant_format.isHi2V6() and !mc.quant_format.isGgml() and !mc.quant_format.isFitq())
         {
             const resolved_isa = cpu_isa.resolveIsa(null) catch .scalar;
@@ -1070,6 +1200,23 @@ pub const Qwen4Engine = struct {
         errdefer if (eng.steer) |*st| {
             st.deinit(eng.device, true);
             eng.steer = null;
+        };
+        if (eng.w.expert_pager != null and !mc.quant_format.isGgml() and !mc.quant_format.isFitq() and eng.w.layers.len > 0) {
+            if (ct_cfg.enabled) {
+                eng.cpu_tail = try Qwen4CpuTailRuntime.init(
+                    allocator,
+                    device,
+                    tp_world,
+                    ct_cfg,
+                    mc.hidden_size,
+                    eng.w.layers[0].moe.inter_local,
+                    mc.activeMoeTopk(),
+                );
+            }
+        }
+        errdefer if (eng.cpu_tail) |*ct| {
+            ct.deinit(eng.device);
+            eng.cpu_tail = null;
         };
         if (eng.supportsMegakernelModel()) {
             errdefer eng.deinitMegaWorkers(true);
@@ -1751,6 +1898,10 @@ pub const Qwen4Engine = struct {
                     gpu_idle = false;
                 };
             }
+        }
+        if (self.cpu_tail) |*ct| {
+            ct.deinit(self.device);
+            self.cpu_tail = null;
         }
         for (0..self.tp_world) |r| {
             const rk = self.rankAt(r);
@@ -3116,6 +3267,7 @@ pub const Qwen4Engine = struct {
                         sl.cached_prompt_tokens = 0;
                         self.total_requests_completed += 1;
                         self.syncQsaStreamStatsAndCheckOverflow();
+                        self.syncCpuTailWatchdog();
                     } else {
                         try self.recordGeneratedToken(sl, self.host_batch_out_toks[bi]);
                     }
@@ -3324,6 +3476,7 @@ pub const Qwen4Engine = struct {
             sl.cached_prompt_tokens = 0;
             self.total_requests_completed += 1;
             self.syncQsaStreamStatsAndCheckOverflow();
+            self.syncCpuTailWatchdog();
         }
     }
 

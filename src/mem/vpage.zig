@@ -566,6 +566,32 @@ pub const VirtualPagePool = struct {
         return @as([*]u8, @ptrFromInt(va))[0..self.cfg.page_bytes];
     }
 
+    pub fn isResidentInVram(self: *const VirtualPagePool, page_id: PageId) bool {
+        if (page_id >= self.cfg.num_pages) return false;
+        const e = self.entries[page_id];
+        return e.tier == .vram and e.transfer == .idle;
+    }
+
+    pub fn hasHostRamSlab(self: *const VirtualPagePool, page_id: PageId) bool {
+        if (page_id >= self.cfg.num_pages) return false;
+        const e = self.entries[page_id];
+        return e.ram_slot != NONE and e.transfer == .idle;
+    }
+
+    pub fn ramSlabSliceForPage(self: *VirtualPagePool, page_id: PageId) ?[]u8 {
+        if (page_id >= self.cfg.num_pages) return null;
+        const e = self.entries[page_id];
+        if (e.ram_slot == NONE or e.transfer != .idle) return null;
+        return self.ramSlotSlice(e.ram_slot);
+    }
+
+    pub fn ramSlabVaForPage(self: *const VirtualPagePool, page_id: PageId) u64 {
+        if (page_id >= self.cfg.num_pages) return 0;
+        const e = self.entries[page_id];
+        if (e.ram_slot == NONE or e.transfer != .idle) return 0;
+        return self.ramSlotVa(e.ram_slot);
+    }
+
     pub fn allocRamSlot(self: *VirtualPagePool) !u32 {
         if (self.ram_free_len == 0) return error.OutOfMemory;
         self.ram_free_len -= 1;

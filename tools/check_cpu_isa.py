@@ -28,6 +28,9 @@ EXPECTED_KERNELS = (
     "fwht128_f32",
     "hi2_v4_gemv_rows",
     "hi2_v5_gemv_i8_rows",
+    "hi2_v5_kfirst_gemv_i8_rows",
+    "hi2_v5_kfirst_row_gemv_i8_rows",
+    "hi2_v6_gemv_i8_rows",
 )
 
 FMA_KERNELS = {
@@ -44,6 +47,8 @@ FMA_KERNELS = {
     "fwht128_f32",
     "hi2_v4_gemv_rows",
     "hi2_v5_gemv_i8_rows",
+    "hi2_v5_kfirst_row_gemv_i8_rows",
+    "hi2_v6_gemv_i8_rows",
 }
 
 RE_YMM = re.compile(r"\bymm\d+\b")

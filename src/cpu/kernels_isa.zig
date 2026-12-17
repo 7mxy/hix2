@@ -1,6 +1,6 @@
 const std = @import("std");
 const builtin = @import("builtin");
-const codebooks = @import("codebooks");
+pub const codebooks = @import("codebooks");
 
 /// C-ABI vtable of CPU SIMD kernels parameterized by vector width `W` (4=scalar, 8=AVX2, 16=AVX-512).
 pub const KernelVTable = struct {
@@ -91,6 +91,16 @@ pub const KernelVTable = struct {
         k_cols: usize,
         blk_begin: usize,
         blk_end: usize,
+    ) callconv(.c) void,
+    hi2_v5_kfirst_row_gemv_i8_rows: *const fn (
+        args: *const codebooks.Hi2V5KFirstGemvArgs,
+        row_start: usize,
+        row_end: usize,
+    ) callconv(.c) void,
+    hi2_v6_gemv_i8_rows: *const fn (
+        args: *const codebooks.Hi2V6GemvArgs,
+        row_start: usize,
+        row_end: usize,
     ) callconv(.c) void,
 };
 
@@ -1286,6 +1296,314 @@ pub fn Impl(comptime W: comptime_int) type {
             }
         }
 
+        // --- HI2 v5.0 K-first [wr, 64] & HI2 v6.0/v6.1 SIMD GEMV kernels ---
+
+        inline fn broadcastX4x16(x_ptr: [*]const i8) @Vector(64, i8) {
+            const xw = std.mem.readInt(u32, @as(*align(1) const [4]u8, @ptrCast(x_ptr)), .little);
+            const v: @Vector(16, u32) = @splat(xw);
+            return @bitCast(v);
+        }
+
+        inline fn broadcastX4x8(x_ptr: [*]const i8) @Vector(32, i8) {
+            const xw = std.mem.readInt(u32, @as(*align(1) const [4]u8, @ptrCast(x_ptr)), .little);
+            const v: @Vector(8, u32) = @splat(xw);
+            return @bitCast(v);
+        }
+
+        inline fn sum4I8(x_ptr: [*]const i8) i32 {
+            return @as(i32, x_ptr[0]) + @as(i32, x_ptr[1]) + @as(i32, x_ptr[2]) + @as(i32, x_ptr[3]);
+        }
+
+        inline fn lut16From4Bytes(u32_word: u32, bias_u8: u8) @Vector(16, u8) {
+            var arr: [16]u8 = @splat(0);
+            inline for (0..4) |i| {
+                arr[i] = @as(u8, @truncate(u32_word >> @intCast(i * 8))) ^ bias_u8;
+            }
+            return arr;
+        }
+
+        inline fn lut16From8Bytes(pos_w: u32, neg_w: u32, bias_u8: u8) @Vector(16, u8) {
+            var arr: [16]u8 = @splat(0);
+            inline for (0..4) |i| {
+                arr[i] = @as(u8, @truncate(pos_w >> @intCast(i * 8))) ^ bias_u8;
+                arr[4 + i] = @as(u8, @truncate(neg_w >> @intCast(i * 8))) ^ bias_u8;
+            }
+            return arr;
+        }
+
+        inline fn lut16FromCb4(cb4: [4]u32, bias_u8: u8) @Vector(16, u8) {
+            var arr: [16]u8 = undefined;
+            inline for (0..4) |w| {
+                inline for (0..4) |b| {
+                    arr[w * 4 + b] = @as(u8, @truncate(cb4[w] >> @intCast(b * 8))) ^ bias_u8;
+                }
+            }
+            return arr;
+        }
+
+        inline fn rep16To32(lane16: @Vector(16, u8)) @Vector(32, i8) {
+            const a: [16]u8 = lane16;
+            var out: [32]u8 = undefined;
+            out[0..16].* = a;
+            out[16..32].* = a;
+            return @bitCast(out);
+        }
+
+        inline fn rep16To64(lane16: @Vector(16, u8)) @Vector(64, u8) {
+            const a: [16]u8 = lane16;
+            var out: [64]u8 = undefined;
+            out[0..16].* = a;
+            out[16..32].* = a;
+            out[32..48].* = a;
+            out[48..64].* = a;
+            return out;
+        }
+
+        inline fn avx512DotPackedW(
+            acc: @Vector(16, i32),
+            w_u8: @Vector(64, u8),
+            x_ptr: [*]const i8,
+            sum_x_bias: *i32,
+        ) @Vector(16, i32) {
+            sum_x_bias.* += sum4I8(x_ptr) * 128;
+            return avx512Vpdpbusd(acc, w_u8, broadcastX4x16(x_ptr));
+        }
+
+        inline fn avx2DotSignedW(
+            acc: @Vector(8, i32),
+            w_i8: @Vector(32, i8),
+            x_ptr: [*]const i8,
+        ) @Vector(8, i32) {
+            const vx = broadcastX4x8(x_ptr);
+            const x_abs = avx2Vpabsb(vx);
+            const w_s = avx2Vpsignb(w_i8, vx);
+            const prod16 = avx2Vpmaddubsw(x_abs, w_s);
+            return acc +% avx2Vpmaddwd(prod16, @splat(1));
+        }
+
+        inline fn scalarDotWord(w_word: u32, x_ptr: [*]const i8) i32 {
+            var s: i32 = 0;
+            inline for (0..4) |b| {
+                const wv: i8 = @bitCast(@as(u8, @truncate(w_word >> @intCast(b * 8))));
+                s += @as(i32, wv) * @as(i32, x_ptr[b]);
+            }
+            return s;
+        }
+
+        inline fn v5ScalarUnpack2(w: u32, cb2: u32, x_ptr: [*]const i8) i32 {
+            var sum: i32 = 0;
+            inline for (0..4) |q| {
+                const sh: u5 = @intCast(q * 2);
+                const sub = (w >> sh) & 0x03030303;
+                inline for (0..4) |b| {
+                    const code: u5 = @intCast(((sub >> @intCast(b * 8)) & 3) * 8);
+                    const wv: i8 = @bitCast(@as(u8, @truncate(cb2 >> code)));
+                    sum += @as(i32, wv) * @as(i32, x_ptr[q * 4 + b]);
+                }
+            }
+            return sum;
+        }
+
+        inline fn v5ScalarUnpack3(w0: u32, w1: u32, w2: u32, cb3_pos: u32, cb3_neg: u32, x_ptr: [*]const i8) i32 {
+            const idxs = [8]u32{
+                w0 & 0x07070707,
+                (w0 >> 3) & 0x07070707,
+                ((w0 >> 6) & 0x03030303) | ((w1 & 0x01010101) << 2),
+                (w1 >> 1) & 0x07070707,
+                (w1 >> 4) & 0x07070707,
+                ((w1 >> 7) & 0x01010101) | ((w2 & 0x03030303) << 1),
+                (w2 >> 2) & 0x07070707,
+                (w2 >> 5) & 0x07070707,
+            };
+            var sum: i32 = 0;
+            inline for (0..8) |q| {
+                inline for (0..4) |b| {
+                    const code = (idxs[q] >> @intCast(b * 8)) & 7;
+                    const src_w = if ((code & 4) != 0) cb3_neg else cb3_pos;
+                    const wv: i8 = @bitCast(@as(u8, @truncate(src_w >> @intCast((code & 3) * 8))));
+                    sum += @as(i32, wv) * @as(i32, x_ptr[q * 4 + b]);
+                }
+            }
+            return sum;
+        }
+
+        inline fn v5ScalarUnpack4(w: u32, cb4: [4]u32, x_ptr: [*]const i8) i32 {
+            var sum: i32 = 0;
+            inline for (0..4) |b| {
+                const bv = (w >> @intCast(b * 8)) & 0xFF;
+                const lo = bv & 0xF;
+                const hi = bv >> 4;
+                const w_lo: i8 = @bitCast(@as(u8, @truncate(cb4[lo >> 2] >> @intCast((lo & 3) * 8))));
+                const w_hi: i8 = @bitCast(@as(u8, @truncate(cb4[hi >> 2] >> @intCast((hi & 3) * 8))));
+                sum += @as(i32, w_lo) * @as(i32, x_ptr[b]) + @as(i32, w_hi) * @as(i32, x_ptr[4 + b]);
+            }
+            return sum;
+        }
+
+        fn v5KfirstGrpChunk(
+            args: *const codebooks.Hi2V5KFirstGemvArgs,
+            grp_codes: [*]const u32,
+            nb: u8,
+            g_base: usize,
+            r_in_grp: usize,
+        ) VecI32 {
+            const k: usize = args.k_cols;
+            const x_i8 = args.x_i8;
+            if (comptime (W == 16 and has_avx512_vnni_asm)) {
+                var acc: @Vector(16, i32) = @splat(0);
+                var sum_x_bias: i32 = 0;
+                switch (nb) {
+                    2 => {
+                        const lut = rep16To64(lut16From4Bytes(args.cb2_i8, 0x80));
+                        const nw = k / 16;
+                        for (0..nw) |wi| {
+                            const w: @Vector(16, u32) = @as(*align(1) const @Vector(16, u32), @ptrCast(grp_codes + wi * 64 + r_in_grp)).*;
+                            const m: @Vector(16, u32) = @splat(0x03030303);
+                            acc = avx512DotPackedW(acc, avx512Vpshufb(lut, @bitCast(w & m)), x_i8 + wi * 16 + 0, &sum_x_bias);
+                            acc = avx512DotPackedW(acc, avx512Vpshufb(lut, @bitCast((w >> @as(@Vector(16, u5), @splat(2))) & m)), x_i8 + wi * 16 + 4, &sum_x_bias);
+                            acc = avx512DotPackedW(acc, avx512Vpshufb(lut, @bitCast((w >> @as(@Vector(16, u5), @splat(4))) & m)), x_i8 + wi * 16 + 8, &sum_x_bias);
+                            acc = avx512DotPackedW(acc, avx512Vpshufb(lut, @bitCast((w >> @as(@Vector(16, u5), @splat(6))) & m)), x_i8 + wi * 16 + 12, &sum_x_bias);
+                        }
+                    },
+                    3 => {
+                        const lut = rep16To64(lut16From8Bytes(args.cb3_pos_i8, args.cb3_neg_i8, 0x80));
+                        const ng = k / 32;
+                        const m7: @Vector(16, u32) = @splat(0x07070707);
+                        const m3: @Vector(16, u32) = @splat(0x03030303);
+                        const m1: @Vector(16, u32) = @splat(0x01010101);
+                        for (0..ng) |gi| {
+                            const base_w = gi * 3;
+                            const w0: @Vector(16, u32) = @as(*align(1) const @Vector(16, u32), @ptrCast(grp_codes + (base_w + 0) * 64 + r_in_grp)).*;
+                            const w1: @Vector(16, u32) = @as(*align(1) const @Vector(16, u32), @ptrCast(grp_codes + (base_w + 1) * 64 + r_in_grp)).*;
+                            const w2: @Vector(16, u32) = @as(*align(1) const @Vector(16, u32), @ptrCast(grp_codes + (base_w + 2) * 64 + r_in_grp)).*;
+                            const s0 = w0 & m7;
+                            const s1 = (w0 >> @as(@Vector(16, u5), @splat(3))) & m7;
+                            const s2 = ((w0 >> @as(@Vector(16, u5), @splat(6))) & m3) | ((w1 & m1) << @as(@Vector(16, u5), @splat(2)));
+                            const s3 = (w1 >> @as(@Vector(16, u5), @splat(1))) & m7;
+                            const s4 = (w1 >> @as(@Vector(16, u5), @splat(4))) & m7;
+                            const s5 = ((w1 >> @as(@Vector(16, u5), @splat(7))) & m1) | ((w2 & m3) << @as(@Vector(16, u5), @splat(1)));
+                            const s6 = (w2 >> @as(@Vector(16, u5), @splat(2))) & m7;
+                            const s7 = (w2 >> @as(@Vector(16, u5), @splat(5))) & m7;
+                            const idxs = [8]@Vector(16, u32){ s0, s1, s2, s3, s4, s5, s6, s7 };
+                            inline for (0..8) |q| {
+                                acc = avx512DotPackedW(acc, avx512Vpshufb(lut, @bitCast(idxs[q])), x_i8 + gi * 32 + q * 4, &sum_x_bias);
+                            }
+                        }
+                    },
+                    4 => {
+                        const lut = rep16To64(lut16FromCb4(args.cb4_i8, 0x80));
+                        const nw = k / 8;
+                        const m: @Vector(16, u32) = @splat(0x0F0F0F0F);
+                        for (0..nw) |wi| {
+                            const w: @Vector(16, u32) = @as(*align(1) const @Vector(16, u32), @ptrCast(grp_codes + wi * 64 + r_in_grp)).*;
+                            acc = avx512DotPackedW(acc, avx512Vpshufb(lut, @bitCast(w & m)), x_i8 + wi * 8 + 0, &sum_x_bias);
+                            acc = avx512DotPackedW(acc, avx512Vpshufb(lut, @bitCast((w >> @as(@Vector(16, u5), @splat(4))) & m)), x_i8 + wi * 8 + 4, &sum_x_bias);
+                        }
+                    },
+                    8 => {
+                        const nw = k / 4;
+                        const bias: @Vector(64, u8) = @splat(0x80);
+                        for (0..nw) |wi| {
+                            const w: @Vector(64, u8) = @bitCast(@as(*align(1) const @Vector(16, u32), @ptrCast(grp_codes + wi * 64 + r_in_grp)).*);
+                            acc = avx512DotPackedW(acc, w ^ bias, x_i8 + wi * 4, &sum_x_bias);
+                        }
+                    },
+                    else => {},
+                }
+                _ = g_base;
+                return acc -% @as(@Vector(16, i32), @splat(sum_x_bias));
+            } else if (comptime (W == 8 and has_avx2_asm)) {
+                var acc: @Vector(8, i32) = @splat(0);
+                switch (nb) {
+                    2 => {
+                        const lut = rep16To32(lut16From4Bytes(args.cb2_i8, 0));
+                        const nw = k / 16;
+                        const m: @Vector(8, u32) = @splat(0x03030303);
+                        for (0..nw) |wi| {
+                            const w: @Vector(8, u32) = @as(*align(1) const @Vector(8, u32), @ptrCast(grp_codes + wi * 64 + r_in_grp)).*;
+                            acc = avx2DotSignedW(acc, avx2Vpshufb(lut, @bitCast(w & m)), x_i8 + wi * 16 + 0);
+                            acc = avx2DotSignedW(acc, avx2Vpshufb(lut, @bitCast((w >> @as(@Vector(8, u5), @splat(2))) & m)), x_i8 + wi * 16 + 4);
+                            acc = avx2DotSignedW(acc, avx2Vpshufb(lut, @bitCast((w >> @as(@Vector(8, u5), @splat(4))) & m)), x_i8 + wi * 16 + 8);
+                            acc = avx2DotSignedW(acc, avx2Vpshufb(lut, @bitCast((w >> @as(@Vector(8, u5), @splat(6))) & m)), x_i8 + wi * 16 + 12);
+                        }
+                    },
+                    3 => {
+                        const lut = rep16To32(lut16From8Bytes(args.cb3_pos_i8, args.cb3_neg_i8, 0));
+                        const ng = k / 32;
+                        const m7: @Vector(8, u32) = @splat(0x07070707);
+                        const m3: @Vector(8, u32) = @splat(0x03030303);
+                        const m1: @Vector(8, u32) = @splat(0x01010101);
+                        for (0..ng) |gi| {
+                            const base_w = gi * 3;
+                            const w0: @Vector(8, u32) = @as(*align(1) const @Vector(8, u32), @ptrCast(grp_codes + (base_w + 0) * 64 + r_in_grp)).*;
+                            const w1: @Vector(8, u32) = @as(*align(1) const @Vector(8, u32), @ptrCast(grp_codes + (base_w + 1) * 64 + r_in_grp)).*;
+                            const w2: @Vector(8, u32) = @as(*align(1) const @Vector(8, u32), @ptrCast(grp_codes + (base_w + 2) * 64 + r_in_grp)).*;
+                            const s0 = w0 & m7;
+                            const s1 = (w0 >> @as(@Vector(8, u5), @splat(3))) & m7;
+                            const s2 = ((w0 >> @as(@Vector(8, u5), @splat(6))) & m3) | ((w1 & m1) << @as(@Vector(8, u5), @splat(2)));
+                            const s3 = (w1 >> @as(@Vector(8, u5), @splat(1))) & m7;
+                            const s4 = (w1 >> @as(@Vector(8, u5), @splat(4))) & m7;
+                            const s5 = ((w1 >> @as(@Vector(8, u5), @splat(7))) & m1) | ((w2 & m3) << @as(@Vector(8, u5), @splat(1)));
+                            const s6 = (w2 >> @as(@Vector(8, u5), @splat(2))) & m7;
+                            const s7 = (w2 >> @as(@Vector(8, u5), @splat(5))) & m7;
+                            const idxs = [8]@Vector(8, u32){ s0, s1, s2, s3, s4, s5, s6, s7 };
+                            inline for (0..8) |q| {
+                                acc = avx2DotSignedW(acc, avx2Vpshufb(lut, @bitCast(idxs[q])), x_i8 + gi * 32 + q * 4);
+                            }
+                        }
+                    },
+                    4 => {
+                        const lut = rep16To32(lut16FromCb4(args.cb4_i8, 0));
+                        const nw = k / 8;
+                        const m: @Vector(8, u32) = @splat(0x0F0F0F0F);
+                        for (0..nw) |wi| {
+                            const w: @Vector(8, u32) = @as(*align(1) const @Vector(8, u32), @ptrCast(grp_codes + wi * 64 + r_in_grp)).*;
+                            acc = avx2DotSignedW(acc, avx2Vpshufb(lut, @bitCast(w & m)), x_i8 + wi * 8 + 0);
+                            acc = avx2DotSignedW(acc, avx2Vpshufb(lut, @bitCast((w >> @as(@Vector(8, u5), @splat(4))) & m)), x_i8 + wi * 8 + 4);
+                        }
+                    },
+                    8 => {
+                        const nw = k / 4;
+                        for (0..nw) |wi| {
+                            const w: @Vector(32, i8) = @bitCast(@as(*align(1) const @Vector(8, u32), @ptrCast(grp_codes + wi * 64 + r_in_grp)).*);
+                            acc = avx2DotSignedW(acc, w, x_i8 + wi * 4);
+                        }
+                    },
+                    else => {},
+                }
+                return acc;
+            } else {
+                var acc_arr: [W]i32 = @splat(0);
+                for (0..W) |lane| {
+                    const rr = r_in_grp + lane;
+                    switch (nb) {
+                        2 => for (0..(k / 16)) |wi| {
+                            acc_arr[lane] += v5ScalarUnpack2(grp_codes[wi * 64 + rr], args.cb2_i8, x_i8 + wi * 16);
+                        },
+                        3 => for (0..(k / 32)) |gi| {
+                            const b = gi * 3;
+                            acc_arr[lane] += v5ScalarUnpack3(
+                                grp_codes[(b + 0) * 64 + rr],
+                                grp_codes[(b + 1) * 64 + rr],
+                                grp_codes[(b + 2) * 64 + rr],
+                                args.cb3_pos_i8,
+                                args.cb3_neg_i8,
+                                x_i8 + gi * 32,
+                            );
+                        },
+                        4 => for (0..(k / 8)) |wi| {
+                            acc_arr[lane] += v5ScalarUnpack4(grp_codes[wi * 64 + rr], args.cb4_i8, x_i8 + wi * 8);
+                        },
+                        8 => for (0..(k / 4)) |wi| {
+                            acc_arr[lane] += scalarDotWord(grp_codes[wi * 64 + rr], x_i8 + wi * 4);
+                        },
+                        else => {},
+                    }
+                }
+                return acc_arr;
+            }
+        }
+
         pub fn hi2_v5_kfirst_gemv_i8_rows(
             x_i8: [*]const i8,
             x_scale: f32,
@@ -1465,6 +1783,194 @@ pub fn Impl(comptime W: comptime_int) type {
                 }
             }
         }
+
+        pub fn hi2_v5_kfirst_row_gemv_i8_rows(
+            args: *const codebooks.Hi2V5KFirstGemvArgs,
+            row_start: usize,
+            row_end: usize,
+        ) callconv(.c) void {
+            if (row_start >= row_end or row_start >= args.r_total) return;
+            const r_end = @min(row_end, @as(usize, args.r_total));
+            const g_start = row_start / 64;
+            const g_end = (r_end + 63) / 64;
+            const vx_scale: VecF32 = @splat(args.x_scale);
+
+            for (g_start..g_end) |g| {
+                const g_base = g * 64;
+                const grp_lo = @max(row_start, g_base) - g_base;
+                const grp_hi = @min(r_end, g_base + 64) - g_base;
+                const grp_codes = args.codes + args.block_off[g];
+                const nb = args.block_nbits[g];
+
+                var r = grp_lo;
+                while (r + W <= grp_hi) : (r += W) {
+                    const acc = v5KfirstGrpChunk(args, grp_codes, nb, g_base, r);
+                    const acc_f: VecF32 = @floatFromInt(acc);
+                    const rs_v = loadF32(args.row_scale + g_base + r);
+                    const scaled = @mulAdd(VecF32, acc_f, rs_v * vx_scale, @as(VecF32, @splat(0.0)));
+                    storeF32(args.out_f32 + g_base + r, scaled);
+                }
+                if (r < grp_hi) {
+                    var tmp_out: [W]f32 = undefined;
+                    const acc = v5KfirstGrpChunk(args, grp_codes, nb, g_base, r);
+                    const acc_f: VecF32 = @floatFromInt(acc);
+                    const zero_v: VecF32 = @splat(0.0);
+                    const scaled = @mulAdd(VecF32, acc_f, vx_scale, zero_v);
+                    tmp_out = scaled;
+                    for (r..grp_hi) |rr| {
+                        const lane = rr - r;
+                        args.out_f32[g_base + rr] = tmp_out[lane] * args.row_scale[g_base + rr];
+                    }
+                }
+            }
+        }
+
+        fn unpackCb3Slice(words: [2]u32) [8]i8 {
+            var out: [8]i8 = undefined;
+            inline for (0..4) |i| {
+                out[i] = @bitCast(@as(u8, @truncate(words[0] >> @intCast(i * 8))));
+                out[4 + i] = @bitCast(@as(u8, @truncate(words[1] >> @intCast(i * 8))));
+            }
+            return out;
+        }
+
+        /// Transposes a 16x16 i8 tile [row][col] into 4 chunks of [16_rows]u32 along K (col 0..3, 4..7, 8..11, 12..15).
+        inline fn transpose16x16K4(tile: *const [256]i8) [4][16]u32 {
+            var cols: [4][16]u32 = undefined;
+            inline for (0..16) |r| {
+                const row_ptr: [*]const u32 = @ptrCast(@alignCast(&tile[r * 16]));
+                cols[0][r] = row_ptr[0];
+                cols[1][r] = row_ptr[1];
+                cols[2][r] = row_ptr[2];
+                cols[3][r] = row_ptr[3];
+            }
+            return cols;
+        }
+
+        pub fn hi2_v6_gemv_i8_rows(
+            args: *const codebooks.Hi2V6GemvArgs,
+            row_start: usize,
+            row_end: usize,
+        ) callconv(.c) void {
+            if (row_start >= row_end or row_start >= args.r_total) return;
+            const r_end = @min(row_end, @as(usize, args.r_total));
+            const n_rt: usize = args.r_total / 16;
+            const n_kt: usize = args.k_cols / 16;
+            const rt_start: usize = row_start / 16;
+            const rt_end: usize = @min(n_rt, (r_end + 15) / 16);
+
+            const has_cb3 = (args.flags & 2) != 0;
+            const apply_rs = (args.flags & 8) != 0;
+            const has_blk_scale = (args.flags & 16) != 0 and args.blk_scale != null and args.blk_k > 0;
+            const blk_kt_n: usize = if (has_blk_scale) @as(usize, args.blk_k) / 16 else n_kt;
+            const n_blks: usize = if (has_blk_scale) (n_kt / blk_kt_n) else 1;
+            const cb3_a: ?[8]i8 = if (has_cb3) unpackCb3Slice(args.cb3_a_words) else null;
+            const cb3_b: ?[8]i8 = if (has_cb3) unpackCb3Slice(args.cb3_b_words) else null;
+
+            const is_soa = (args.flags & 1) != 0 and args.uniform_cid >= 0;
+            const vx_scale: VecF32 = @splat(args.x_scale);
+
+            for (rt_start..rt_end) |rt| {
+                const r_base = rt * 16;
+                var row_acc: [16 / W]VecF32 = @splat(@splat(0.0));
+
+                for (0..n_blks) |blk_idx| {
+                    var blk_i32: [16]i32 = @splat(0);
+                    var sum_x_bias: i32 = 0;
+
+                    for (0..blk_kt_n) |bk| {
+                        const kt = blk_idx * blk_kt_n + bk;
+                        const tile_idx = rt * n_kt + kt;
+                        const cid: u8 = if (is_soa) @intCast(args.uniform_cid) else args.tile_cid.?[tile_idx];
+                        const spec = codebooks.CODES_V6[cid];
+                        var tile_words: [64]u32 = undefined;
+                        if (is_soa) {
+                            const nw: usize = args.n_words;
+                            for (0..nw) |wi| {
+                                tile_words[wi] = args.codes[(rt * nw + wi) * n_kt + kt];
+                            }
+                        } else {
+                            const off = args.tile_off.?[tile_idx];
+                            const end_off = args.tile_off.?[tile_idx + 1];
+                            const nw: usize = @min(@as(usize, spec.n_words), end_off - off);
+                            for (0..nw) |wi| {
+                                tile_words[wi] = args.codes[off + wi];
+                            }
+                        }
+
+                        var tile_i8: [256]i8 align(16) = undefined;
+                        codebooks.decodeTileV6Core(cid, tile_words[0..spec.n_words], cb3_a, cb3_b, false, &tile_i8) catch unreachable;
+                        const x_tile = args.x_i8 + kt * 16;
+
+                        if (comptime (W == 16 and has_avx512_vnni_asm)) {
+                            const k4 = transpose16x16K4(&tile_i8);
+                            var acc16: @Vector(16, i32) = blk_i32;
+                            const bias: @Vector(64, u8) = @splat(0x80);
+                            inline for (0..4) |kc| {
+                                const w_bytes: @Vector(64, u8) = @bitCast(@as(@Vector(16, u32), k4[kc]));
+                                acc16 = avx512DotPackedW(acc16, w_bytes ^ bias, x_tile + kc * 4, &sum_x_bias);
+                            }
+                            blk_i32 = acc16;
+                        } else if (comptime (W >= 8 and has_avx2_asm)) {
+                            const k4 = transpose16x16K4(&tile_i8);
+                            var acc_lo: @Vector(8, i32) = blk_i32[0..8].*;
+                            var acc_hi: @Vector(8, i32) = blk_i32[8..16].*;
+                            inline for (0..4) |kc| {
+                                const w_lo: @Vector(32, i8) = @bitCast(@as(@Vector(8, u32), k4[kc][0..8].*));
+                                const w_hi: @Vector(32, i8) = @bitCast(@as(@Vector(8, u32), k4[kc][8..16].*));
+                                acc_lo = avx2DotSignedW(acc_lo, w_lo, x_tile + kc * 4);
+                                acc_hi = avx2DotSignedW(acc_hi, w_hi, x_tile + kc * 4);
+                            }
+                            blk_i32[0..8].* = acc_lo;
+                            blk_i32[8..16].* = acc_hi;
+                        } else {
+                            for (0..16) |r| {
+                                const rp: [*]const u32 = @ptrCast(@alignCast(&tile_i8[r * 16]));
+                                inline for (0..4) |kc| {
+                                    blk_i32[r] += scalarDotWord(rp[kc], x_tile + kc * 4);
+                                }
+                            }
+                        }
+                    }
+
+                    if (comptime (W == 16 and has_avx512_vnni_asm)) {
+                        var v16: @Vector(16, i32) = blk_i32;
+                        v16 -%= @as(@Vector(16, i32), @splat(sum_x_bias));
+                        blk_i32 = v16;
+                    }
+
+                    inline for (0..(16 / W)) |c| {
+                        const vi: @Vector(W, i32) = blk_i32[c * W ..][0..W].*;
+                        const vf: VecF32 = @floatFromInt(vi);
+                        var bsc: VecF32 = @splat(1.0);
+                        if (has_blk_scale) {
+                            var bs_arr: [W]f32 = undefined;
+                            inline for (0..W) |lane| {
+                                bs_arr[lane] = f16BitsToF32(args.blk_scale.?[(r_base + c * W + lane) * n_blks + blk_idx]);
+                            }
+                            bsc = bs_arr;
+                        }
+                        row_acc[c] = @mulAdd(VecF32, vf, bsc, row_acc[c]);
+                    }
+                }
+
+                inline for (0..(16 / W)) |c| {
+                    var out_v = row_acc[c] * vx_scale;
+                    if (apply_rs) {
+                        out_v *= loadF32(args.row_scale + r_base + c * W);
+                    }
+                    if (r_base + c * W >= row_start and r_base + (c + 1) * W <= r_end) {
+                        storeF32(args.out_f32 + r_base + c * W, out_v);
+                    } else {
+                        const tmp: [W]f32 = out_v;
+                        for (0..W) |lane| {
+                            const rr = r_base + c * W + lane;
+                            if (rr >= row_start and rr < r_end) args.out_f32[rr] = tmp[lane];
+                        }
+                    }
+                }
+            }
+        }
     };
 }
 
@@ -1491,6 +1997,8 @@ pub fn makeVtable(comptime W: comptime_int) KernelVTable {
         .hi2_v4_gemv_rows = I.hi2_v4_gemv_rows,
         .hi2_v5_gemv_i8_rows = I.hi2_v5_gemv_i8_rows,
         .hi2_v5_kfirst_gemv_i8_rows = I.hi2_v5_kfirst_gemv_i8_rows,
+        .hi2_v5_kfirst_row_gemv_i8_rows = I.hi2_v5_kfirst_row_gemv_i8_rows,
+        .hi2_v6_gemv_i8_rows = I.hi2_v6_gemv_i8_rows,
     };
 }
 

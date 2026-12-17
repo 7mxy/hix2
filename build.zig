@@ -775,6 +775,25 @@ fn buildAllHipModulesForArch(
             .require_insns = &.{"ds_bpermute_b32|v_permlanex16_b32|ds_swizzle_b32"},
             .forbid_insns = &.{"flat_load_|flat_store_"},
         },
+        .{ .name = "hix2_qwen4_cpu_tail_merge_f16", .max_vgprs = "48", .forbid_insns = &.{"flat_load_|flat_store_"} },
+        .{
+            .name = "hix2_qwen4_cpu_tail_fallback_quant",
+            .max_vgprs = "64",
+            .require_insns = &.{"ds_bpermute_b32|v_permlanex16_b32|ds_swizzle_b32"},
+            .forbid_insns = &.{"flat_load_|flat_store_"},
+        },
+        .{
+            .name = "hix2_qwen4_cpu_tail_fallback_swiglu",
+            .max_vgprs = "64",
+            .require_insns = &.{"ds_bpermute_b32|v_permlanex16_b32|ds_swizzle_b32"},
+            .forbid_insns = &.{"flat_load_|flat_store_"},
+        },
+        .{
+            .name = "hix2_qwen4_cpu_tail_fallback_post",
+            .max_vgprs = "48",
+            .require_insns = &.{"ds_bpermute_b32|v_permlanex16_b32|ds_swizzle_b32"},
+            .forbid_insns = &.{"flat_load_|flat_store_"},
+        },
     });
 
     _ = buildHipHsacoModule(b, kir_exe, llvm_bin, rocm_path, gpu_arch, multi_arch, "kernels/hip/qwen4/qwen4_mtp.hip", "qwen4_mtp", isa_audit_step, &.{

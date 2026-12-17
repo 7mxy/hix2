@@ -77,6 +77,11 @@ comptime {
     if (@sizeOf(abi.Hix2Qwen4QsaIdxRingCommitBankedArgs) != 104) @compileError("Hix2Qwen4QsaIdxRingCommitBankedArgs size mismatch");
     if (@sizeOf(abi.Hix2Qwen4MoeGroupSmallMArgs) != 40) @compileError("Hix2Qwen4MoeGroupSmallMArgs size mismatch");
     if (@sizeOf(abi.Hix2Qwen4SteerArgs) != 56) @compileError("Hix2Qwen4SteerArgs size mismatch");
+    if (@sizeOf(abi.Hix2CpuTailSlotHdr) != 128) @compileError("Hix2CpuTailSlotHdr size mismatch");
+    if (@sizeOf(abi.Hix2Qwen4CpuTailMergeArgs) != 64) @compileError("Hix2Qwen4CpuTailMergeArgs size mismatch");
+    if (@sizeOf(abi.Hix2Qwen4CpuTailFallbackQuantArgs) != 64) @compileError("Hix2Qwen4CpuTailFallbackQuantArgs size mismatch");
+    if (@sizeOf(abi.Hix2Qwen4CpuTailFallbackSwigluArgs) != 72) @compileError("Hix2Qwen4CpuTailFallbackSwigluArgs size mismatch");
+    if (@sizeOf(abi.Hix2Qwen4CpuTailFallbackPostArgs) != 40) @compileError("Hix2Qwen4CpuTailFallbackPostArgs size mismatch");
     if (@sizeOf(abi.Hix2GgmlDesc) != 64) @compileError("Hix2GgmlDesc size mismatch");
     if (@sizeOf(abi.Hix2GgmlQuantA8Args) != 48) @compileError("Hix2GgmlQuantA8Args size mismatch");
     if (@sizeOf(abi.Hix2GgmlGemvA8Args) != 72) @compileError("Hix2GgmlGemvA8Args size mismatch");
@@ -392,6 +397,10 @@ pub const Qwen4Kernels = struct {
     v5_gemm_a8_bm64_splitk: hal.KernelDesc,
     moe_unrot_swiglu_fwht_i8: hal.KernelDesc,
     moe_unrot_swiglu_fwht_v6_i8: hal.KernelDesc,
+    cpu_tail_merge: hal.KernelDesc,
+    cpu_tail_fallback_quant: hal.KernelDesc,
+    cpu_tail_fallback_swiglu: hal.KernelDesc,
+    cpu_tail_fallback_post: hal.KernelDesc,
     // MTP speculative drafter kernels
     mtp_gemma_rmsnorm: hal.KernelDesc,
     mtp_broadcast_add: hal.KernelDesc,
@@ -852,6 +861,10 @@ pub fn loadQwen4KernelsForDevEx(
         .v5_gemm_a8_bm64_splitk = try device.getKernel(v5_mod, "hix2_v5_gemm_a8_bm64_splitk"),
         .moe_unrot_swiglu_fwht_i8 = try device.getKernel(moe_mod, "hix2_qwen4_moe_unrot_swiglu_fwht_i8"),
         .moe_unrot_swiglu_fwht_v6_i8 = try device.getKernel(moe_mod, "hix2_qwen4_moe_unrot_swiglu_fwht_v6_i8"),
+        .cpu_tail_merge = try device.getKernel(moe_mod, "hix2_qwen4_cpu_tail_merge_f16"),
+        .cpu_tail_fallback_quant = try device.getKernel(moe_mod, "hix2_qwen4_cpu_tail_fallback_quant"),
+        .cpu_tail_fallback_swiglu = try device.getKernel(moe_mod, "hix2_qwen4_cpu_tail_fallback_swiglu"),
+        .cpu_tail_fallback_post = try device.getKernel(moe_mod, "hix2_qwen4_cpu_tail_fallback_post"),
         .mtp_gemma_rmsnorm = try device.getKernel(mtp_mod, "hix2_qwen4_mtp_gemma_rmsnorm_f16"),
         .mtp_broadcast_add = try device.getKernel(mtp_mod, "hix2_qwen4_mtp_broadcast_add_f16"),
         .mtp_swiglu = try device.getKernel(mtp_mod, "hix2_qwen4_mtp_swiglu_f16"),

@@ -77,6 +77,7 @@ pub const QuantScheme = enum {
     none,
     hi2_v5,
     hi2_v6,
+    fitq,
     i8,
     i4,
 };
@@ -85,6 +86,7 @@ pub const QuantOp = enum {
     dense_gemm,
     hi2_v5,
     hi2_v6,
+    fitq,
     hi4,
 
     pub fn name(self: QuantOp) []const u8 {
@@ -96,6 +98,7 @@ pub fn parseQuantOp(raw: []const u8) ?QuantOp {
     if (std.mem.eql(u8, raw, "dense_gemm")) return .dense_gemm;
     if (std.mem.eql(u8, raw, "hi2_v5")) return .hi2_v5;
     if (std.mem.eql(u8, raw, "hi2_v6")) return .hi2_v6;
+    if (std.mem.eql(u8, raw, "fitq")) return .fitq;
     if (std.mem.eql(u8, raw, "hi4")) return .hi4;
     return null;
 }
@@ -1050,6 +1053,39 @@ const HI4_KERNELS = [_]QuantKernelDef{
     .{ .name = "hix2_hi4_esc_rows_gemm", .kind = .gemm, .threads = 256, .bm = 32, .bn = 32, .bk = 128, .tm = 2, .tn = 2, .base_vgprs = 116, .decoder = HI4_DECODER },
 };
 
+const FITQ_KERNELS = blk: {
+    const codecs = [_]struct { name: []const u8, bits: u32, cid: u32 }{
+        .{ .name = "t2", .bits = 2, .cid = 0 },
+        .{ .name = "t2p5", .bits = 3, .cid = 1 },
+        .{ .name = "t3", .bits = 3, .cid = 2 },
+        .{ .name = "t3p5", .bits = 4, .cid = 3 },
+        .{ .name = "t4", .bits = 4, .cid = 4 },
+        .{ .name = "t5", .bits = 5, .cid = 5 },
+        .{ .name = "t6", .bits = 6, .cid = 6 },
+        .{ .name = "plain8", .bits = 8, .cid = 7 },
+    };
+    var defs: [codecs.len * 6]QuantKernelDef = undefined;
+    for (codecs, 0..) |c, i| {
+        const dec = QuantDecoderSpec{
+            .scheme = .fitq,
+            .bits = c.bits,
+            .group_size = 0,
+            .hadamard_len = 128,
+            .use_sdot4 = true,
+            .use_lut = false,
+            .uniform_cid = c.cid,
+        };
+        const base = i * 6;
+        defs[base + 0] = .{ .name = "hix2_fitq_" ++ c.name ++ "_gemv_a8", .kind = .gemv, .threads = 64, .bm = 1, .bn = 64, .bk = 16, .tm = 1, .tn = 1, .base_vgprs = 56, .decoder = dec };
+        defs[base + 1] = .{ .name = "hix2_fitq_" ++ c.name ++ "_gemv_a8_cta_sk4", .kind = .gemv, .threads = 128, .bm = 1, .bn = 64, .bk = 16, .tm = 1, .tn = 1, .lds_bytes = 256, .base_vgprs = 56, .decoder = dec };
+        defs[base + 2] = .{ .name = "hix2_fitq_" ++ c.name ++ "_gemv_a8_grouped", .kind = .gemv, .threads = 64, .bm = 8, .bn = 64, .bk = 16, .tm = 1, .tn = 8, .base_vgprs = 72, .decoder = dec };
+        defs[base + 3] = .{ .name = "hix2_fitq_" ++ c.name ++ "_gemv_a8_cta_sk4_grouped", .kind = .gemv, .threads = 128, .bm = 8, .bn = 64, .bk = 16, .tm = 1, .tn = 8, .lds_bytes = 2048, .base_vgprs = 72, .decoder = dec };
+        defs[base + 4] = .{ .name = "hix2_fitq_" ++ c.name ++ "_gemm_a8", .kind = .gemm, .threads = 128, .bm = 32, .bn = 64, .bk = 64, .tm = 2, .tn = 16, .lds_bytes = 3072, .base_vgprs = 64, .decoder = dec };
+        defs[base + 5] = .{ .name = "hix2_fitq_" ++ c.name ++ "_gemm_a8_splitk", .kind = .gemm, .threads = 128, .bm = 32, .bn = 64, .bk = 64, .tm = 2, .tn = 16, .split_k = true, .lds_bytes = 3072, .base_vgprs = 64, .decoder = dec };
+    }
+    break :blk defs;
+};
+
 pub fn enumerateQuantCandidates(
     allocator: std.mem.Allocator,
     target: TargetSpec,
@@ -1062,6 +1098,7 @@ pub fn enumerateQuantCandidates(
     const defs: []const QuantKernelDef = switch (op) {
         .hi2_v5 => &HI2_V5_KERNELS,
         .hi2_v6 => &HI2_V6_KERNELS,
+        .fitq => &FITQ_KERNELS,
         .hi4 => &HI4_KERNELS,
         .dense_gemm => return error.InvalidQuantOp,
     };

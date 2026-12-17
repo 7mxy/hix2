@@ -54,6 +54,18 @@ pub const RepoMeta = struct {
         }
         return null;
     }
+
+    /// Returns single top-level `*.fitq` file in the repo if present; errors if >1 (FITQ §3).
+    pub fn findUniqueFitq(self: *const RepoMeta) error{MultipleFitqFiles}!?*const RepoFileInfo {
+        var found: ?*const RepoFileInfo = null;
+        for (self.files) |*f| {
+            if (std.mem.indexOfScalar(u8, f.rfilename, '/') != null) continue;
+            if (!std.mem.endsWith(u8, f.rfilename, ".fitq")) continue;
+            if (found != null) return error.MultipleFitqFiles;
+            found = f;
+        }
+        return found;
+    }
 };
 
 fn isValidRepoSegment(seg: []const u8) bool {

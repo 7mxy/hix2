@@ -759,6 +759,7 @@ test "quant-family pareto enumeration and scoring across gfx1030, gfx1100, and g
     try std.testing.expectEqual(planner.QuantOp.dense_gemm, planner.parseQuantOp("dense_gemm").?);
     try std.testing.expectEqual(planner.QuantOp.hi2_v5, planner.parseQuantOp("hi2_v5").?);
     try std.testing.expectEqual(planner.QuantOp.hi2_v6, planner.parseQuantOp("hi2_v6").?);
+    try std.testing.expectEqual(planner.QuantOp.fitq, planner.parseQuantOp("fitq").?);
     try std.testing.expectEqual(planner.QuantOp.hi4, planner.parseQuantOp("hi4").?);
     try std.testing.expect(planner.parseQuantOp("bogus") == null);
 
@@ -766,15 +767,24 @@ test "quant-family pareto enumeration and scoring across gfx1030, gfx1100, and g
     var gfx1100_top_score: f64 = 0.0;
     for ([_]targets.ArchId{ .gfx1030, .gfx1100, .gfx1201 }) |aid| {
         const tgt = targets.specFor(aid);
-        for ([_]planner.QuantOp{ .hi2_v5, .hi2_v6 }) |op| {
+        for ([_]planner.QuantOp{ .hi2_v5, .hi2_v6, .fitq }) |op| {
             var pool = try planner.enumerateQuantCandidates(std.testing.allocator, tgt, op, 512, 4096, 4096, tgt.default_cus);
             defer pool.deinit(std.testing.allocator);
             try std.testing.expect(pool.schedules.len > 0);
             try std.testing.expectEqual(pool.schedules.len, pool.enumerated);
             for (pool.schedules) |sc| {
-                const expected_scheme: planner.QuantScheme = if (op == .hi2_v5) .hi2_v5 else .hi2_v6;
+                const expected_scheme: planner.QuantScheme = switch (op) {
+                    .hi2_v5 => .hi2_v5,
+                    .hi2_v6 => .hi2_v6,
+                    .fitq => .fitq,
+                    else => unreachable,
+                };
                 try std.testing.expectEqual(expected_scheme, sc.quant.scheme);
                 try std.testing.expect(sc.vgpr_estimate > sc.quant.extraVgprs());
+                if (op == .fitq and sc.problem.bm >= 32) {
+                    const expected_mma: planner.MmaOp = if (tgt.has_wmma_i8) .wmma_i8 else .dot4_i8;
+                    try std.testing.expectEqual(expected_mma, sc.mma_op);
+                }
             }
             var cands = try std.testing.allocator.alloc(planner.ParetoCandidate, pool.schedules.len);
             defer std.testing.allocator.free(cands);

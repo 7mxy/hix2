@@ -36,6 +36,7 @@ const backend_mod = @import("model/backend.zig");
 const layer0 = @import("model/inkling2/layer0.zig");
 const hi2_v5_test = @import("model/hi2_v5_test.zig");
 const iq4_test = @import("model/iq4_test.zig");
+const fitq_test = @import("model/fitq_test.zig");
 const qwen4_test = @import("model/qwen4/test_ops.zig");
 const qwen4_runner = @import("model/qwen4/runner.zig");
 const qwen4_e2e_test = @import("model/qwen4/e2e_test.zig");
@@ -763,6 +764,9 @@ pub fn main(init: std.process.Init) !void {
     }
     if (cli.run_test_iq4) {
         try iq4_test.runTestIq4(allocator, io, device, q, &sig, hsaco_dir, mem_kind, cli.iters, out);
+    }
+    if (cli.run_test_fitq) {
+        try fitq_test.runTestFitq(allocator, io, device, q, &sig, hsaco_dir, mem_kind, out);
     }
     if (cli.run_test_vpage) {
         try vpage_test.runTestVPage(allocator, io, device, q, &sig, hsaco_dir, mem_kind, out);

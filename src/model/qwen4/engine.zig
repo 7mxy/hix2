@@ -467,7 +467,7 @@ pub const Qwen4Engine = struct {
         const ts_alloc = eng.locked_alloc.allocator();
 
         var shared_mmap: ?[]align(4096) const u8 = null;
-        if (tp_world > 1) {
+        if (tp_world > 1 and !std.mem.endsWith(u8, pack_path, ".fitq")) {
             var probe = try hix2pack.Hix2PackStream.open(allocator, pack_path, false, false);
             defer probe.deinit();
             if (weights.shouldUsePackMmap(&probe)) {
@@ -630,6 +630,12 @@ pub const Qwen4Engine = struct {
                     if (!peer_dev_init[r].k.ggml.loaded) return error.MissingKernelModule;
                 }
             }
+            if (rank_outs[0].w.?.mc.quant_format.isFitq()) {
+                if (!kernels.fitq.loaded) return error.MissingKernelModule;
+                for (1..tp_world) |r| {
+                    if (!peer_dev_init[r].k.fitq.loaded) return error.MissingKernelModule;
+                }
+            }
             w_r0 = rank_outs[0].w.?;
             r0 = rank_outs[0].rr.?;
             rank_outs[0].w = null;
@@ -647,6 +653,10 @@ pub const Qwen4Engine = struct {
                 .{},
             );
             if (w_r0.mc.quant_format.isGgml() and !kernels.ggml.loaded) {
+                w_r0.deinit();
+                return error.MissingKernelModule;
+            }
+            if (w_r0.mc.quant_format.isFitq() and !kernels.fitq.loaded) {
                 w_r0.deinit();
                 return error.MissingKernelModule;
             }
@@ -902,7 +912,7 @@ pub const Qwen4Engine = struct {
         else
             true;
         if (w_r0.expert_pager != null and tp_world == 1 and eff_cfg.moe_cpu_cold and env_cpu_cold and
-            mc.n_routed_experts > 0 and !mc.quant_format.isHi2V6() and !mc.quant_format.isGgml())
+            mc.n_routed_experts > 0 and !mc.quant_format.isHi2V6() and !mc.quant_format.isGgml() and !mc.quant_format.isFitq())
         {
             const resolved_isa = cpu_isa.resolveIsa(null) catch .scalar;
             const n_cpu = std.Thread.getCpuCount() catch 1;
@@ -980,7 +990,7 @@ pub const Qwen4Engine = struct {
         };
         eng.ple_worker.w = &eng.w;
         eng.ple_worker.disk_reader = if (eng.disk_ple_reader) |*dr| dr else null;
-        if (eng.w.has_vision) {
+        if (eng.w.has_vision and !std.mem.endsWith(u8, pack_path, ".fitq")) {
             var vis_stream = try hix2pack.Hix2PackStream.open(allocator, pack_path, false, false);
             defer vis_stream.deinit();
             eng.vision = try vision_mod.Qwen4Vision.initFromPack(

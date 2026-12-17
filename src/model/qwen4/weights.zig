@@ -16,6 +16,7 @@ const hi2_v6 = @import("../../loader/hi2_v6.zig");
 const hi2_blob = @import("../../loader/hi2_blob.zig");
 const ggml_quant = @import("../../loader/ggml_quant.zig");
 const model_config = @import("../../loader/model_config.zig");
+const fitq_loader = @import("fitq_loader.zig");
 const pack_qwen4 = @import("pack.zig");
 const api = @import("../../server/openai_anthropic.zig");
 const ngram = @import("ngram.zig");
@@ -24,8 +25,8 @@ const qsa_kvstream_mod = @import("qsa_kvstream.zig");
 const vision_mod = @import("vision.zig");
 const cpu_pool = @import("../../cpu/pool.zig");
 
-fn validateQwen4LoadInvariants(mc: *const model_config.ModelConfig) !void {
-    if (!mc.quant_format.isGgml()) {
+pub fn validateQwen4LoadInvariants(mc: *const model_config.ModelConfig) !void {
+    if (!mc.quant_format.isGgml() and !mc.quant_format.isFitq()) {
         return pack_qwen4.validateQwen4KernelInvariants(mc);
     }
     if (mc.arch != .qwen4_moe) return error.UnsupportedModelArchitecture;
@@ -73,6 +74,9 @@ pub fn readPackVramInfo(
     pack_path: []const u8,
     tp_world: u32,
 ) !PackVramInfo {
+    if (std.mem.endsWith(u8, pack_path, ".fitq")) {
+        return try fitq_loader.readFitqVramInfo(allocator, pack_path, tp_world);
+    }
     var stream = try hix2pack.Hix2PackStream.open(allocator, pack_path, false, false);
     defer stream.deinit();
     const cfg_bytes = try stream.readEntryAlloc(allocator, "meta.config_json");
@@ -188,6 +192,17 @@ pub fn estimateServingVramFromPackTp(
     kv_mode: KvPagerMod.KvCacheMode,
     tp_world: u32,
 ) !types.Qwen4VramEstimate {
+    if (std.mem.endsWith(u8, pack_path, ".fitq")) {
+        return try fitq_loader.estimateServingVramFromFitqTp(
+            allocator,
+            pack_path,
+            max_seq,
+            max_chunk,
+            moe_offload_vram_mb,
+            kv_mode,
+            tp_world,
+        );
+    }
     var stream = try hix2pack.Hix2PackStream.open(allocator, pack_path, false, false);
     defer stream.deinit();
     const cfg_bytes = try stream.readEntryAlloc(allocator, "meta.config_json");
@@ -207,6 +222,7 @@ pub fn estimateServingVramFromPackTp(
 }
 
 pub fn packHasMtp(allocator: std.mem.Allocator, pack_path: []const u8) !bool {
+    if (std.mem.endsWith(u8, pack_path, ".fitq")) return false;
     var stream = try hix2pack.Hix2PackStream.open(allocator, pack_path, false, false);
     defer stream.deinit();
     return stream.getEntry("mtp.fc_embedding") != null;
@@ -290,7 +306,7 @@ pub fn estimateServingVramFromPackTpWithSpec(
     want_mtp: bool,
 ) !types.Qwen4VramEstimate {
     var est = try estimateServingVramFromPackTp(allocator, pack_path, max_seq, max_chunk, moe_offload_vram_mb, kv_mode, tp_world);
-    if (want_mtp) {
+    if (want_mtp and !std.mem.endsWith(u8, pack_path, ".fitq")) {
         var stream = try hix2pack.Hix2PackStream.open(allocator, pack_path, false, false);
         defer stream.deinit();
         const cfg_bytes = try stream.readEntryAlloc(allocator, "meta.config_json");
@@ -1935,6 +1951,9 @@ pub const Qwen4Weights = struct {
         tp_rank: u32,
         opts: SharedPackOptions,
     ) !Qwen4Weights {
+        if (std.mem.endsWith(u8, pack_path, ".fitq")) {
+            return try fitq_loader.initFromFitqShardedEx(allocator, device, dev_idx, mem_kind, pack_path, cfg, tp_world, tp_rank);
+        }
         const t_total0 = util.nowNs();
         const t_open0 = util.nowNs();
         var stream = try hix2pack.Hix2PackStream.open(allocator, pack_path, false, false);
@@ -3862,6 +3881,7 @@ pub fn initRankResources(
     const qsa_score_stride = max_seq / i_comp + 1;
     const x_i8_max_cols = @max(H, @max(c_gdn, @max(h_q * 2 * D, @max(h_q * D, @max(inter, sh_inter)))));
     const is_ggml = mc.quant_format.isGgml();
+    const is_fitq = mc.quant_format.isFitq();
     const x_sc_cols: usize = if (is_ggml) @max(@as(usize, 1), x_i8_max_cols / 32) else 1;
     const h_sc_cols: usize = if (is_ggml) @max(@as(usize, 1), H / 32) else 1;
     const sh_sc_cols: usize = if (is_ggml) @max(@as(usize, 1), @max(H, sh_inter) / 32) else 1;
@@ -3940,16 +3960,16 @@ pub fn initRankResources(
         .ncta = try scratch_arena.alloc(64, 256),
         .x_i8 = try scratch_arena.alloc(max_pairs * x_i8_max_cols, 256),
         .x_sc = try scratch_arena.alloc(max_pairs * x_sc_cols * 4, 256),
-        .x_sum = try scratch_arena.alloc(if (is_ggml) max_pairs * x_sc_cols * 4 else 64, 256),
+        .x_sum = try scratch_arena.alloc(if (is_ggml) max_pairs * x_sc_cols * 4 else if (is_fitq) max_pairs * 4 else 64, 256),
         .aux_x_i8_0 = try scratch_arena.alloc(max_m * H, 256),
         .aux_x_i8_1 = try scratch_arena.alloc(max_m * H, 256),
         .aux_x_sc_0 = try scratch_arena.alloc(max_m * h_sc_cols * 4, 256),
         .aux_x_sc_1 = try scratch_arena.alloc(max_m * h_sc_cols * 4, 256),
-        .aux_x_sum_0 = try scratch_arena.alloc(if (is_ggml) max_m * h_sc_cols * 4 else 64, 256),
-        .aux_x_sum_1 = try scratch_arena.alloc(if (is_ggml) max_m * h_sc_cols * 4 else 64, 256),
+        .aux_x_sum_0 = try scratch_arena.alloc(if (is_ggml) max_m * h_sc_cols * 4 else if (is_fitq) max_m * 4 else 64, 256),
+        .aux_x_sum_1 = try scratch_arena.alloc(if (is_ggml) max_m * h_sc_cols * 4 else if (is_fitq) max_m * 4 else 64, 256),
         .sh_x_i8 = try scratch_arena.alloc(max_m * @max(H, sh_inter), 256),
         .sh_x_sc = try scratch_arena.alloc(max_m * sh_sc_cols * 4, 256),
-        .sh_x_sum = try scratch_arena.alloc(if (is_ggml) max_m * sh_sc_cols * 4 else 64, 256),
+        .sh_x_sum = try scratch_arena.alloc(if (is_ggml) max_m * sh_sc_cols * 4 else if (is_fitq) max_m * 4 else 64, 256),
         .gu = try scratch_arena.alloc(max_pairs * 2 * inter * 2, 256),
         .r_out = try scratch_arena.alloc(max_pairs * H * 2, 256),
         .sh_gu = try scratch_arena.alloc(max_m * 2 * sh_inter * 2, 256),

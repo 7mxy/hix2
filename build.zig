@@ -1249,6 +1249,78 @@ fn buildAllHipModulesForArch(
     }
     _ = buildHipHsacoModule(b, kir_exe, llvm_bin, rocm_path, gpu_arch, multi_arch, "kernels/hip/quant/ggml_quant.hip", "ggml_quant", isa_audit_step, &ggml_audit_specs);
 
+    var fitq_audit_specs: [5 + 8 * 6]KernelAuditSpec = undefined;
+    fitq_audit_specs[0] = .{
+        .name = "hix2_fitq_quant_a8",
+        .max_vgprs = "64",
+        .require_insns = &.{DOT4_I8},
+        .forbid_insns = &.{ "flat_load_|flat_store_", "v_movrel" },
+    };
+    fitq_audit_specs[1] = .{
+        .name = "hix2_fitq_swiglu_quant_a8",
+        .max_vgprs = "80",
+        .require_insns = &.{DOT4_I8},
+        .forbid_insns = &.{ "flat_load_|flat_store_", "v_movrel" },
+    };
+    fitq_audit_specs[2] = .{
+        .name = "hix2_fitq_unrot_out",
+        .max_vgprs = "48",
+        .forbid_insns = &.{ "ds_write|ds_read", "flat_load_|flat_store_", "v_movrel" },
+    };
+    fitq_audit_specs[3] = .{
+        .name = "hix2_fitq_moe_unrot_reduce",
+        .max_vgprs = "64",
+        .forbid_insns = &.{ "ds_write|ds_read", "flat_load_|flat_store_", "v_movrel" },
+    };
+    fitq_audit_specs[4] = .{
+        .name = "hix2_fitq_splitk_reduce",
+        .max_vgprs = "48",
+        .forbid_insns = &.{ "ds_write|ds_read", "flat_load_|flat_store_" },
+    };
+    const fitq_codecs = [_][]const u8{ "t2", "t2p5", "t3", "t3p5", "t4", "t5", "t6", "plain8" };
+    inline for (fitq_codecs, 0..) |fc, fi| {
+        const base = 5 + fi * 6;
+        const req_dot: []const []const u8 = if (is_rdna3) &.{ DOT4_I8, "global_load_.*slc" } else &.{DOT4_I8};
+        const req_gemm: []const []const u8 = if (is_rdna3) &.{WMMA_IU8} else &.{DOT4_I8};
+        fitq_audit_specs[base + 0] = .{
+            .name = comptime std.fmt.comptimePrint("hix2_fitq_{s}_gemv_a8", .{fc}),
+            .max_vgprs = "80",
+            .require_insns = req_dot,
+            .forbid_insns = &.{ "ds_write|ds_read", "flat_load_|flat_store_", "v_movrel" },
+        };
+        fitq_audit_specs[base + 1] = .{
+            .name = comptime std.fmt.comptimePrint("hix2_fitq_{s}_gemv_a8_cta_sk4", .{fc}),
+            .max_vgprs = "80",
+            .require_insns = req_dot,
+            .forbid_insns = &.{ "flat_load_|flat_store_", "v_movrel" },
+        };
+        fitq_audit_specs[base + 2] = .{
+            .name = comptime std.fmt.comptimePrint("hix2_fitq_{s}_gemv_a8_grouped", .{fc}),
+            .max_vgprs = "96",
+            .require_insns = req_dot,
+            .forbid_insns = &.{ "ds_write|ds_read", "flat_load_|flat_store_", "v_movrel" },
+        };
+        fitq_audit_specs[base + 3] = .{
+            .name = comptime std.fmt.comptimePrint("hix2_fitq_{s}_gemv_a8_cta_sk4_grouped", .{fc}),
+            .max_vgprs = "96",
+            .require_insns = req_dot,
+            .forbid_insns = &.{ "flat_load_|flat_store_", "v_movrel" },
+        };
+        fitq_audit_specs[base + 4] = .{
+            .name = comptime std.fmt.comptimePrint("hix2_fitq_{s}_gemm_a8", .{fc}),
+            .max_vgprs = "128",
+            .require_insns = req_gemm,
+            .forbid_insns = &.{ "flat_load_|flat_store_", "v_movrel" },
+        };
+        fitq_audit_specs[base + 5] = .{
+            .name = comptime std.fmt.comptimePrint("hix2_fitq_{s}_gemm_a8_splitk", .{fc}),
+            .max_vgprs = "128",
+            .require_insns = req_gemm,
+            .forbid_insns = &.{ "flat_load_|flat_store_", "v_movrel" },
+        };
+    }
+    _ = buildHipHsacoModule(b, kir_exe, llvm_bin, rocm_path, gpu_arch, multi_arch, "kernels/hip/quant/fitq_quant.hip", "fitq_quant", isa_audit_step, &fitq_audit_specs);
+
     _ = buildHipHsacoModule(b, kir_exe, llvm_bin, rocm_path, gpu_arch, multi_arch, "kernels/hip/quant/hi2_prefill_a16.hip", "hi2_prefill_a16", isa_audit_step, &.{
         .{ .name = "hix2_moe_prefill_a16", .max_vgprs = if (is_rdna3) "256" else "128", .require_insns = if (is_rdna3) &.{ WMMA_F16, "v_perm_b32" } else &.{ DOT2_F16, "v_perm_b32" }, .forbid_insns = &.{"flat_load_|flat_store_"} },
     });
@@ -1656,6 +1728,14 @@ pub fn build(b: *std.Build) void {
             },
         }),
     });
+    const fitq_tests = b.addTest(.{
+        .root_module = b.createModule(.{
+            .root_source_file = b.path("src/loader/fitq.zig"),
+            .target = target,
+            .optimize = optimize,
+            .link_libc = true,
+        }),
+    });
     const check_isa_tests = b.addSystemCommand(&.{ "python3", "kernels/test_check_isa.py" });
     test_step.dependOn(&check_isa_tests.step);
     test_step.dependOn(&b.addRunArtifact(kir_tests).step);
@@ -1668,6 +1748,7 @@ pub fn build(b: *std.Build) void {
     test_step.dependOn(&b.addRunArtifact(gguf_tests).step);
     test_step.dependOn(&b.addRunArtifact(ggml_quant_tests).step);
     test_step.dependOn(&b.addRunArtifact(iq4_tests).step);
+    test_step.dependOn(&b.addRunArtifact(fitq_tests).step);
     test_step.dependOn(&b.addRunArtifact(model_config_tests).step);
     test_step.dependOn(&b.addRunArtifact(glp_tests).step);
     test_step.dependOn(&b.addRunArtifact(util_tests).step);

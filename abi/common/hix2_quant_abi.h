@@ -535,6 +535,144 @@ struct Hix2GgmlGemmA8Args {
     uint32_t split_k;
 };
 
+/* -------------------------------------------------------------------------
+ * FITQ (Fewest-Instruction Trellis Quantization) ABI
+ * Specification: Morrowmake FITQ v1 (https://github.com/Morrowmake/fitq,
+ * FORMAT.md CC-BY-4.0; codebooks/reference Apache-2.0).
+ * Native codecs t2..t6 (16x16 row-major tiles) and plain8 (row-major u8).
+ * ------------------------------------------------------------------------- */
+#define HIX2_FITQ_TILE_H      16u
+#define HIX2_FITQ_TILE_W      16u
+
+#define HIX2_FITQ_CODE_T2     0u
+#define HIX2_FITQ_CODE_T2P5   1u
+#define HIX2_FITQ_CODE_T3     2u
+#define HIX2_FITQ_CODE_T3P5   3u
+#define HIX2_FITQ_CODE_T4     4u
+#define HIX2_FITQ_CODE_T5     5u
+#define HIX2_FITQ_CODE_T6     6u
+#define HIX2_FITQ_CODE_PLAIN8 7u
+
+#define HIX2_FITQ_FLAG_OUT_ROT (1u << 0)
+
+struct Hix2FitqDesc {
+    uint64_t qdata_va;     /* packed: u32[r_tiles, k_tiles, W]; plain8: u8[r_total, k_cols] */
+    uint64_t eff_scale_va; /* float[r_total] = unit * f16_to_f32(s_row[r]) */
+    uint64_t sign_in_va;   /* uint32_t[k_cols/32] LSB-first sign bits, or 0 if rot_in == 1 */
+    uint64_t out_signs_va; /* uint32_t[ceil(r_total/32)] LSB-first sign bits, or 0 if rot_out == 1 */
+    uint32_t r_total;
+    uint32_t k_cols;
+    uint32_t code;         /* HIX2_FITQ_CODE_* */
+    uint32_t rot_in;       /* power of 2 in [1..4096] */
+    uint32_t rot_out;      /* power of 2 in [1..128] */
+    uint32_t flags;        /* HIX2_FITQ_FLAG_* */
+    uint32_t pad[2];
+};
+
+struct Hix2FitqQuantA8Args {
+    uint64_t x_va;         /* uint16_t[n_rows, x_stride] */
+    uint64_t sign_in_va;   /* uint32_t[k_cols/32], or 0 if rot_in == 1 */
+    uint64_t out_i8_va;    /* int8_t[n_rows, k_cols] */
+    uint64_t out_sc_va;    /* float[n_rows] */
+    uint64_t out_sum_va;   /* int32_t[n_rows] */
+    uint32_t n_rows;
+    uint32_t k_cols;
+    uint32_t rot_in;       /* power of 2 in [1..4096] */
+    uint32_t x_stride;     /* 0 => k_cols */
+};
+
+struct Hix2FitqSwigluQuantA8Args {
+    uint64_t gate_up_va;   /* uint16_t[n_pairs, gate_up_stride] */
+    uint64_t w13_descs_va; /* Hix2FitqDesc* for w13 output unrot (optional, 0 if already unrotated) */
+    uint64_t w2_descs_va;  /* Hix2FitqDesc* for w2 input rotation (optional, 0 if rot_in == 1) */
+    uint64_t sorted_ids_va;/* int32_t[n_pairs] expert id, or 0 for dense */
+    uint64_t out_i8_va;    /* int8_t[n_pairs, k_cols] */
+    uint64_t out_sc_va;    /* float[n_pairs] */
+    uint64_t out_sum_va;   /* int32_t[n_pairs] */
+    uint32_t n_pairs;
+    uint32_t k_cols;       /* inter_size */
+    uint32_t expert_mod;
+    uint32_t gate_up_stride; /* 0 => 2 * k_cols */
+};
+
+struct Hix2FitqUnrotOutArgs {
+    uint64_t y_va;         /* uint16_t or float [n_rows, out_stride] (in-place) */
+    uint64_t out_signs_va; /* uint32_t[ceil(n_cols/32)], or 0 (dense path) */
+    uint64_t descs_va;     /* Hix2FitqDesc* (if eids_va != 0), else 0 */
+    uint64_t eids_va;      /* int32_t[n_rows] (e.g. router_ids), or 0 */
+    uint32_t n_rows;
+    uint32_t n_cols;
+    uint32_t rot_out;      /* power of 2 in [1..128]; ignored when descs_va!=0 */
+    uint32_t out_stride;   /* 0 => n_cols */
+    uint32_t expert_mod;
+    uint32_t is_f32;
+};
+
+struct Hix2FitqMoeUnrotReduceArgs {
+    uint64_t y_pairs_va;   /* float or u16 [n_pairs, y_stride] */
+    uint64_t descs_va;     /* Hix2FitqDesc[expert_mod] */
+    uint64_t sorted_ids_va;/* int32_t[n_tokens, top_k] pair indices (<0 skipped) */
+    uint64_t eids_va;      /* int32_t[n_tokens, top_k] expert ids */
+    uint64_t weights_va;   /* float[n_tokens, top_k] */
+    uint64_t out_va;       /* uint16_t or float [n_tokens, out_stride] */
+    uint32_t n_tokens;
+    uint32_t top_k;
+    uint32_t n_cols;
+    uint32_t y_stride;     /* 0 => n_cols */
+    uint32_t out_stride;   /* 0 => n_cols */
+    uint32_t expert_mod;
+    uint32_t y_f32;        /* 1 if y_pairs_va is float, 0 if u16 */
+    uint32_t out_f32;      /* 1 if out_va is float, 0 if u16 */
+    uint32_t accum;        /* 0 = overwrite, 1 = add */
+    uint32_t _pad;
+};
+
+struct Hix2FitqGemvA8Args {
+    uint64_t x_i8_va;       /* int8_t[m, k_cols] */
+    uint64_t x_sc_va;       /* float[m] */
+    uint64_t x_sum_va;      /* int32_t[m] */
+    uint64_t desc_va;       /* Hix2FitqDesc* (single or [expert_mod]) */
+    uint64_t router_ids_va; /* int32_t[m_tokens], or 0 for dense */
+    uint64_t out_va;        /* uint16_t or float [m_tokens, out_stride] */
+    uint32_t m_tokens;
+    uint32_t out_stride;
+    uint32_t expert_mod;
+    uint32_t x_src_div;
+    uint32_t out_f32;
+    uint32_t use_slc;
+};
+
+struct Hix2FitqGemvA8GroupedArgs {
+    uint64_t x_i8_va;
+    uint64_t x_sc_va;
+    uint64_t x_sum_va;
+    uint64_t desc_va;
+    uint64_t groups_va;   /* Hix2MoeUniqueGroup[pairs] */
+    uint64_t num_uniq_va; /* uint32_t[1] */
+    uint64_t out_va;
+    uint32_t out_stride;
+    uint32_t out_f32;
+    uint32_t use_slc;
+    uint32_t x_is_pid;
+};
+
+struct Hix2FitqGemmA8Args {
+    uint64_t x_i8_va;
+    uint64_t x_sc_va;
+    uint64_t x_sum_va;
+    uint64_t sorted_ids_va;
+    uint64_t cta_info_va;
+    uint64_t num_ctas_va;
+    uint64_t descs_va;
+    uint64_t out_va;      /* out_f16/out_f32 or float partial[split_k, pairs, r_total] */
+    uint32_t pairs;
+    uint32_t x_src_div;
+    uint32_t out_stride;
+    uint32_t expert_mod;
+    uint32_t out_f32;
+    uint32_t split_k;
+};
+
 #ifdef __cplusplus
 }
 
@@ -554,6 +692,14 @@ static_assert(sizeof(struct Hix2GgmlQuantA8Args) == 48, "Hix2GgmlQuantA8Args siz
 static_assert(sizeof(struct Hix2GgmlGemvA8Args) == 72, "Hix2GgmlGemvA8Args size");
 static_assert(sizeof(struct Hix2GgmlGemvA8GroupedArgs) == 72, "Hix2GgmlGemvA8GroupedArgs size");
 static_assert(sizeof(struct Hix2GgmlGemmA8Args) == 88, "Hix2GgmlGemmA8Args size");
+static_assert(sizeof(struct Hix2FitqDesc) == 64, "Hix2FitqDesc size");
+static_assert(sizeof(struct Hix2FitqQuantA8Args) == 56, "Hix2FitqQuantA8Args size");
+static_assert(sizeof(struct Hix2FitqSwigluQuantA8Args) == 72, "Hix2FitqSwigluQuantA8Args size");
+static_assert(sizeof(struct Hix2FitqUnrotOutArgs) == 56, "Hix2FitqUnrotOutArgs size");
+static_assert(sizeof(struct Hix2FitqMoeUnrotReduceArgs) == 88, "Hix2FitqMoeUnrotReduceArgs size");
+static_assert(sizeof(struct Hix2FitqGemvA8Args) == 72, "Hix2FitqGemvA8Args size");
+static_assert(sizeof(struct Hix2FitqGemvA8GroupedArgs) == 72, "Hix2FitqGemvA8GroupedArgs size");
+static_assert(sizeof(struct Hix2FitqGemmA8Args) == 88, "Hix2FitqGemmA8Args size");
 #endif
 
 #endif /* HIX2_QUANT_ABI_H */

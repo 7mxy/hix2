@@ -256,7 +256,7 @@ fn serveHttpWithModel(
 ) !void {
     var owned_tok: ?tokenizer.BpeTokenizer = if (tok_override == null and c.tokenizer_path != null)
         try tokenizer.BpeTokenizer.loadFromFile(c.allocator, c.tokenizer_path.?)
-    else if (tok_override == null and c.tokenizer_path == null and c.pack_file_path != null) blk: {
+    else if (tok_override == null and c.tokenizer_path == null and c.pack_file_path != null and !std.mem.endsWith(u8, c.pack_file_path.?, ".fitq")) blk: {
         var pack_s = try hix2pack.Hix2PackStream.open(c.allocator, c.pack_file_path.?, false, false);
         defer pack_s.deinit();
         if (try pack_s.readEntryOptAlloc(c.allocator, "meta.tokenizer_json")) |tok_bytes| {
@@ -267,6 +267,10 @@ fn serveHttpWithModel(
     } else null;
     defer if (owned_tok) |*t| t.deinit();
     const tok_ptr: ?*const tokenizer.BpeTokenizer = tok_override orelse (if (owned_tok) |*t| t else null);
+    if (tok_ptr == null and c.pack_file_path != null and std.mem.endsWith(u8, c.pack_file_path.?, ".fitq")) {
+        std.log.err("FITQ serving requires tokenizer.json alongside the .fitq checkpoint or via --tokenizer", .{});
+        return error.MissingTokenizer;
+    }
 
     applyEosTokens(eng, &c.active_model_cfg, tok_ptr, c.default_eos_id);
     const at_opts = resolveAutotuneOptsWithEnv(c);

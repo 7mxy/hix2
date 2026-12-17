@@ -54,6 +54,7 @@ pub const QuantFormat = enum {
     iq4_nl,
     iq4_xs,
     ggml,
+    fitq,
 
     pub fn isHi2V6(self: QuantFormat) bool {
         return self == .hi2_v6_0 or self == .hi2_v6_1;
@@ -69,6 +70,10 @@ pub const QuantFormat = enum {
 
     pub fn isGgml(self: QuantFormat) bool {
         return self == .ggml or self.isIq4();
+    }
+
+    pub fn isFitq(self: QuantFormat) bool {
+        return self == .fitq;
     }
 };
 
@@ -604,6 +609,9 @@ pub fn parseConfigJson(allocator: std.mem.Allocator, json_bytes: []const u8) !Mo
                     quant_version = hv.ver;
                 } else if (std.mem.eql(u8, qm.string, "ggml")) {
                     quant_format = .ggml;
+                    quant_version = 1;
+                } else if (std.mem.eql(u8, qm.string, "fitq")) {
+                    quant_format = .fitq;
                     quant_version = 1;
                 } else if (std.mem.eql(u8, qm.string, "hi4")) {
                     quant_format = .hi4_v0;
@@ -1557,4 +1565,16 @@ test "parseConfigJson accepts HI4 v0 and rejects unknown HI4 versions" {
     try std.testing.expectError(error.UnsupportedHi4Version, parseConfigJson(std.testing.allocator, bad_ver));
     const bad_group = "{\"model_type\":\"qwen4_moe\",\"quantization_config\":{\"quant_method\":\"hi4\",\"group_size\":24}}";
     try std.testing.expectError(error.UnsupportedHi4Config, parseConfigJson(std.testing.allocator, bad_group));
+}
+
+test "parseConfigJson accepts FITQ quant_method" {
+    const fitq_sample =
+        \\{"architectures":["Qwen4ExpForConditionalGeneration"],"model_type":"qwen4_exp",
+        \\ "quantization_config":{"quant_method":"fitq"},
+        \\ "text_config":{"hidden_size":2560,"num_hidden_layers":48}}
+    ;
+    const mc = try parseConfigJson(std.testing.allocator, fitq_sample);
+    try std.testing.expectEqual(QuantFormat.fitq, mc.quant_format);
+    try std.testing.expect(mc.quant_format.isFitq());
+    try std.testing.expectEqual(@as(u32, 1), mc.quant_version);
 }

@@ -8,6 +8,7 @@ pub const SpeculatorMode = enum {
     mtp,
     dflash2,
     dspark,
+    solospec,
 };
 
 pub fn parseSpeculatorMode(raw: []const u8) !SpeculatorMode {
@@ -16,6 +17,7 @@ pub fn parseSpeculatorMode(raw: []const u8) !SpeculatorMode {
     if (std.mem.eql(u8, raw, "mtp")) return .mtp;
     if (std.mem.eql(u8, raw, "dflash2")) return .dflash2;
     if (std.mem.eql(u8, raw, "dspark")) return .dspark;
+    if (std.mem.eql(u8, raw, "solospec")) return .solospec;
     return error.InvalidArgument;
 }
 
@@ -26,6 +28,7 @@ pub fn speculatorModeName(mode: SpeculatorMode) []const u8 {
         .mtp => "mtp",
         .dflash2 => "dflash2",
         .dspark => "dspark",
+        .solospec => "solospec",
     };
 }
 
@@ -66,6 +69,11 @@ pub fn softmaxTempF64(logits: []const f32, temp: f64, probs: []f64) void {
         if (fv > mx) mx = fv;
     }
     var sum: f64 = 0.0;
+    if (!std.math.isFinite(mx)) {
+        @memset(probs, 0.0);
+        if (probs.len > 0) probs[0] = 1.0;
+        return;
+    }
     for (logits, 0..) |v, i| {
         const fv: f64 = if (std.math.isNan(v)) -1.0e30 else @as(f64, v) / temp;
         const e = @exp(fv - mx);
@@ -394,9 +402,28 @@ pub fn verifyStochasticSparseTopKWithScratch(
     return .{ .n_accepted = k, .bonus_or_fix_tok = sampleCategorical(p, rng_state) };
 }
 
+pub fn prepareProbRowFromLogits(
+    raw_logits: []const f32,
+    work_row: []f32,
+    out_probs: []f64,
+    tmp_idx: []usize,
+    softcap: f32,
+    temp: f64,
+    top_k: u32,
+    top_p: f64,
+    mask_token_id_opt: ?u32,
+) void {
+    fillSoftcappedRow(raw_logits, work_row, softcap);
+    if (mask_token_id_opt) |mid| {
+        if (mid < work_row.len) work_row[mid] = -std.math.inf(f32);
+    }
+    softmaxTempF64(work_row, temp, out_probs);
+    applyTopKTopP(out_probs, top_k, top_p, tmp_idx);
+}
+
 /// Lossless stochastic speculative verification when draft logits are full-vocab f32
-/// (e.g. Qwen4 MTP sharing the target f32 LM head).
-pub fn verifyStochasticF32WithScratch(
+/// (e.g. Qwen4 MTP sharing the target f32 LM head), optionally suppressing a draft mask token after softcapping.
+pub fn verifyStochasticF32WithMaskAndScratch(
     allocator: std.mem.Allocator,
     vs: *VerifyScratch,
     draft_tokens: []const u32,
@@ -407,6 +434,7 @@ pub fn verifyStochasticF32WithScratch(
     temp: f64,
     top_k: u32,
     top_p: f64,
+    draft_mask_token_id: ?u32,
     rng_state: *u64,
 ) !VerifyResult {
     const k = draft_tokens.len;
@@ -421,13 +449,8 @@ pub fn verifyStochasticF32WithScratch(
     const tmp_idx = vs.tmp_idx[0..vocab_size];
 
     for (0..k) |i| {
-        fillSoftcappedRow(target_logits_f32[i * vocab_size ..][0..vocab_size], t_row, softcap);
-        softmaxTempF64(t_row, temp, p);
-        applyTopKTopP(p, top_k, top_p, tmp_idx);
-
-        fillSoftcappedRow(draft_logits_f32[i * vocab_size ..][0..vocab_size], d_row, softcap);
-        softmaxTempF64(d_row, temp, q);
-        applyTopKTopP(q, top_k, top_p, tmp_idx);
+        prepareProbRowFromLogits(target_logits_f32[i * vocab_size ..][0..vocab_size], t_row, p, tmp_idx, softcap, temp, top_k, top_p, null);
+        prepareProbRowFromLogits(draft_logits_f32[i * vocab_size ..][0..vocab_size], d_row, q, tmp_idx, softcap, temp, top_k, top_p, draft_mask_token_id);
 
         const dt = draft_tokens[i];
         const pv = p[dt];
@@ -443,16 +466,43 @@ pub fn verifyStochasticF32WithScratch(
             for (0..vocab_size) |v| p[v] = @max(0.0, p[v] - q[v]) / res_sum;
             return .{ .n_accepted = i, .bonus_or_fix_tok = sampleCategorical(p, rng_state) };
         }
-        fillSoftcappedRow(target_logits_f32[i * vocab_size ..][0..vocab_size], t_row, softcap);
-        softmaxTempF64(t_row, temp, p);
-        applyTopKTopP(p, top_k, top_p, tmp_idx);
+        prepareProbRowFromLogits(target_logits_f32[i * vocab_size ..][0..vocab_size], t_row, p, tmp_idx, softcap, temp, top_k, top_p, null);
         return .{ .n_accepted = i, .bonus_or_fix_tok = sampleCategorical(p, rng_state) };
     }
 
-    fillSoftcappedRow(target_logits_f32[k * vocab_size ..][0..vocab_size], t_row, softcap);
-    softmaxTempF64(t_row, temp, p);
-    applyTopKTopP(p, top_k, top_p, tmp_idx);
+    prepareProbRowFromLogits(target_logits_f32[k * vocab_size ..][0..vocab_size], t_row, p, tmp_idx, softcap, temp, top_k, top_p, null);
     return .{ .n_accepted = k, .bonus_or_fix_tok = sampleCategorical(p, rng_state) };
+}
+
+/// Lossless stochastic speculative verification when draft logits are full-vocab f32
+/// (e.g. Qwen4 MTP sharing the target f32 LM head).
+pub fn verifyStochasticF32WithScratch(
+    allocator: std.mem.Allocator,
+    vs: *VerifyScratch,
+    draft_tokens: []const u32,
+    draft_logits_f32: []const f32,
+    target_logits_f32: []const f32,
+    vocab_size: usize,
+    softcap: f32,
+    temp: f64,
+    top_k: u32,
+    top_p: f64,
+    rng_state: *u64,
+) !VerifyResult {
+    return verifyStochasticF32WithMaskAndScratch(
+        allocator,
+        vs,
+        draft_tokens,
+        draft_logits_f32,
+        target_logits_f32,
+        vocab_size,
+        softcap,
+        temp,
+        top_k,
+        top_p,
+        null,
+        rng_state,
+    );
 }
 
 /// Adaptive speculative draft-length controller with per-request reset and
@@ -670,4 +720,7 @@ test "spec verifyGreedy and verifyStochasticF32WithScratch preserve target distr
         sp_tvd += 0.5 * @abs(emp - p_exact[v]);
     }
     try std.testing.expect(sp_tvd < 0.015);
+
+    try std.testing.expectEqual(SpeculatorMode.solospec, try parseSpeculatorMode("solospec"));
+    try std.testing.expectEqualStrings("solospec", speculatorModeName(.solospec));
 }

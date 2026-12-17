@@ -822,6 +822,19 @@ test "emit matches repo hix2_arch_spec.h, src/gpu/arch_spec.zig, and dense_gemm.
         std.testing.allocator.free(drifts);
     }
     try std.testing.expectEqual(@as(usize, 0), drifts.len);
+
+    const ss_src = try emit.emitSoloSpecHip(std.testing.allocator);
+    defer std.testing.allocator.free(ss_src);
+    for ([_][]const u8{
+        "NVlabs/SoloSpec",
+        "hix2_solospec_soft_embed_f16",
+        "hix2_solospec_lora_down_f16",
+        "hix2_solospec_lora_up_add_f16",
+        "hix2_solospec_carry_part_f32",
+        "hix2_solospec_carry_final_f32",
+    }) |sym| {
+        try std.testing.expect(std.mem.indexOf(u8, ss_src, sym) != null);
+    }
 }
 
 test "quant-family pareto enumeration and scoring across gfx1030, gfx1100, and gfx1201" {

@@ -154,6 +154,8 @@ pub const Qwen4EngineConfig = struct {
     speculator_mode: spec.SpeculatorMode = .auto,
     mtp_model_path: ?[]const u8 = null,
     dflash2_model_path: ?[]const u8 = null,
+    solospec_adapter_path: ?[]const u8 = null,
+    solospec_mask_token_id: ?u32 = null,
     // weightle.ss GLP (spec_version = 3) steering configuration
     steer_file: ?[]const u8 = null,
     steer_alpha: ?f32 = null,
@@ -385,6 +387,8 @@ pub const Qwen4Kernels = struct {
     mtp_draft_mega_tp: hal.KernelDesc,
     // DFlash2 speculative drafter kernels
     dflash2: DFlash2Kernels,
+    // NVIDIA SoloSpec speculative decoding kernels (HIX2-KIR)
+    solospec: SoloSpecKernels,
     // weightle.ss GLP activation steering kernels
     steer_add_f16: hal.KernelDesc,
     steer_add_f32: hal.KernelDesc,
@@ -490,6 +494,14 @@ pub const DFlash2Kernels = struct {
     tp_topk16_merge: hal.KernelDesc,
 };
 
+pub const SoloSpecKernels = struct {
+    soft_embed: hal.KernelDesc,
+    lora_down: hal.KernelDesc,
+    lora_up_add: hal.KernelDesc,
+    carry_part: hal.KernelDesc,
+    carry_final: hal.KernelDesc,
+};
+
 pub fn loadQwen4KernelsForDev(
     allocator: std.mem.Allocator,
     io: std.Io,
@@ -497,7 +509,7 @@ pub fn loadQwen4KernelsForDev(
     hsaco_dir: []const u8,
     dev_idx: u32,
 ) !Qwen4Kernels {
-    return loadQwen4KernelsForDevEx(allocator, io, device, hsaco_dir, dev_idx, false);
+    return loadQwen4KernelsForDevEx(allocator, io, device, hsaco_dir, dev_idx, false, false);
 }
 
 pub fn loadQwen4KernelsForDevEx(
@@ -507,6 +519,7 @@ pub fn loadQwen4KernelsForDevEx(
     hsaco_dir: []const u8,
     dev_idx: u32,
     load_steer: bool,
+    load_solospec: bool,
 ) !Qwen4Kernels {
     const hc_mod = try device.loadHsacoFile(allocator, io, dev_idx, hsaco_dir, "qwen4_hc.hsaco");
     const ple_mod = try device.loadHsacoFile(allocator, io, dev_idx, hsaco_dir, "qwen4_ple.hsaco");
@@ -569,6 +582,10 @@ pub fn loadQwen4KernelsForDevEx(
     const verify_moe_layer_v6_tp_prof_m8 = device.getKernel(verify_moe_mod, "hix2_qwen4_verify_moe_layer_v6_tp_prof_m8") catch verify_moe_layer_v6_tp_m8;
     const steer_mod: ?hal.ModuleHandle = if (load_steer)
         try device.loadHsacoFile(allocator, io, dev_idx, hsaco_dir, "qwen4_steer.hsaco")
+    else
+        null;
+    const solospec_mod: ?hal.ModuleHandle = if (load_solospec)
+        try device.loadHsacoFile(allocator, io, dev_idx, hsaco_dir, "solospec_kir.hsaco")
     else
         null;
     const ggml_kernels: GgmlKernels = if (device.loadHsacoFile(allocator, io, dev_idx, hsaco_dir, "ggml_quant.hsaco")) |ggml_mod| blk: {
@@ -814,6 +831,13 @@ pub fn loadQwen4KernelsForDevEx(
             .selector_walk = try device.getKernel(df2_mod, "hix2_dflash2_selector_walk"),
             .tp_bcast = try device.getKernel(df2_mod, "hix2_dflash2_tp_bcast_f16"),
             .tp_topk16_merge = try device.getKernel(df2_mod, "hix2_dflash2_tp_topk16_merge_f32"),
+        },
+        .solospec = .{
+            .soft_embed = if (solospec_mod) |sm| try device.getKernel(sm, "hix2_solospec_soft_embed_f16") else zero_kern,
+            .lora_down = if (solospec_mod) |sm| try device.getKernel(sm, "hix2_solospec_lora_down_f16") else zero_kern,
+            .lora_up_add = if (solospec_mod) |sm| try device.getKernel(sm, "hix2_solospec_lora_up_add_f16") else zero_kern,
+            .carry_part = if (solospec_mod) |sm| try device.getKernel(sm, "hix2_solospec_carry_part_f32") else zero_kern,
+            .carry_final = if (solospec_mod) |sm| try device.getKernel(sm, "hix2_solospec_carry_final_f32") else zero_kern,
         },
         .steer_add_f16 = if (steer_mod) |sm| try device.getKernel(sm, "hix2_qwen4_steer_add_f16") else zero_kern,
         .steer_add_f32 = if (steer_mod) |sm| try device.getKernel(sm, "hix2_qwen4_steer_add_f32") else zero_kern,

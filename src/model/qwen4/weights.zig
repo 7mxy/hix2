@@ -11,6 +11,7 @@ const RadixMod = @import("../../mem/radix_tree.zig");
 const hix2pack = @import("../../loader/hix2pack.zig");
 const st_dir = @import("../../loader/safetensors_dir.zig");
 const df_weights = @import("../../loader/dflash2_weights.zig");
+const solospec_adapter = @import("../../loader/solospec_adapter.zig");
 const hi2_v5 = @import("../../loader/hi2_v5.zig");
 const hi2_v6 = @import("../../loader/hi2_v6.zig");
 const hi2_blob = @import("../../loader/hi2_blob.zig");
@@ -374,6 +375,122 @@ pub fn addDFlash2VramEstimate(
     est.scratch_bytes += aux_bytes + verify_logits_bytes + draft_logits_bytes + snap_and_scratch_bytes;
 }
 
+pub fn addSoloSpecVramEstimate(
+    allocator: std.mem.Allocator,
+    io: std.Io,
+    est: *types.Qwen4VramEstimate,
+    mc: *const model_config.ModelConfig,
+    tp_world: u32,
+    adapter_spec: ?[]const u8,
+) !void {
+    const w: u32 = @max(@as(u32, 1), tp_world);
+    const sh = try types.Qwen4ShardingPlan.init(mc, w, 0);
+    const counts = countLayerKinds(mc);
+    const H: u32 = mc.hidden_size;
+    const D: u32 = mc.head_dim;
+    const HCH: usize = @as(usize, mc.hc_count) * @as(usize, H);
+    const c_gdn: usize = @intCast(sh.c_gdn_local);
+    const h_v: usize = @intCast(sh.h_v_local);
+    const d_k: usize = @intCast(sh.d_k);
+    const d_v: usize = @intCast(sh.d_v);
+    const i_comp: usize = @max(@as(usize, 1), @as(usize, @intCast(mc.indexer_compress_ratio)));
+    const i_d: usize = @intCast(mc.indexer_head_dim);
+    const ple_k_m1_dil: usize = @max(@as(usize, 1), @as(usize, @intCast(mc.ple_conv_kernel_size)) -| 1) * @as(usize, @intCast(@max(@as(u32, 1), mc.ngram_size)));
+    const gdn_k_m1: usize = @max(@as(usize, 1), @as(usize, @intCast(mc.linear_conv_kernel_dim)) -| 1);
+
+    const ple_st_sz = HCH * ple_k_m1_dil * 2;
+    const gdn_cst_sz = c_gdn * gdn_k_m1 * 2;
+    const gdn_rec_sz = h_v * d_v * d_k * 4;
+    const ring_sz = i_comp * i_d * 2;
+
+    const fixed_snap_stride =
+        counts.ple * std.mem.alignForward(usize, ple_st_sz, 256) +
+        counts.gdn * (std.mem.alignForward(usize, gdn_cst_sz, 256) + std.mem.alignForward(usize, gdn_rec_sz, 256)) +
+        counts.qsa * std.mem.alignForward(usize, ring_sz, 256);
+
+    const snap_chunk: usize = 256 * 1024;
+    const max_snap_descs: usize =
+        counts.ple * ((ple_st_sz + snap_chunk - 1) / snap_chunk) +
+        counts.gdn * (((gdn_cst_sz + snap_chunk - 1) / snap_chunk) + ((gdn_rec_sz + snap_chunk - 1) / snap_chunk)) +
+        counts.qsa * ((ring_sz + snap_chunk - 1) / snap_chunk);
+    const desc_alloc_bytes = @max(@as(usize, 256), max_snap_descs * @sizeOf(abi.Hix2BatchCopyDesc));
+
+    var r_est: u32 = 16;
+    var lora_vram: usize = 4096;
+    var used_meta = false;
+    if (adapter_spec) |dir| {
+        if (solospec_adapter.loadAdapterMetaSummary(allocator, io, dir)) |meta_val| {
+            var meta = meta_val;
+            defer meta.deinit();
+            r_est = meta.cfg.r;
+            const num_layers: u32 = mc.num_hidden_layers;
+            for (meta.pairs) |p| {
+                if (p.layer_idx >= num_layers) continue;
+                const dims = solospec_adapter.slicedLoraDims(p.proj, p.in_features, p.out_features, H, D, sh) catch continue;
+                lora_vram += std.mem.alignForward(usize, @as(usize, p.r) * dims.in_dim * 2, 256) + 256;
+                lora_vram += std.mem.alignForward(usize, @as(usize, dims.out_dim) * p.r * 2, 256) + 256;
+            }
+            used_meta = true;
+        } else |_| {}
+    }
+    if (!used_meta) {
+        // Conservative fallback when adapter directory metadata cannot be inspected ahead of load.
+        const pair_bytes = struct {
+            fn add(r: u32, in_d: u32, out_d: u32) usize {
+                return std.mem.alignForward(usize, @as(usize, r) * in_d * 2, 256) + 256 +
+                    std.mem.alignForward(usize, @as(usize, out_d) * r * 2, 256) + 256;
+            }
+        };
+        const qsa_lora =
+            pair_bytes.add(r_est, H, sh.qsa_q_rows_local) +
+            pair_bytes.add(r_est, H, sh.qsa_kv_rows_local) * 2 +
+            pair_bytes.add(r_est, sh.qsa_o_k_slice, H);
+        const gdn_lora =
+            pair_bytes.add(r_est, H, sh.c_gdn_local) +
+            pair_bytes.add(r_est, H, sh.v_dim_local) +
+            pair_bytes.add(r_est, H, sh.h_v_local) * 2 +
+            pair_bytes.add(r_est, sh.v_dim_local, H);
+        lora_vram += counts.qsa * qsa_lora + counts.gdn * gdn_lora;
+    }
+
+    const runtime_scratch = solospec_adapter.computeSoloSpecRuntimeScratchBytes(
+        r_est,
+        H,
+        @intCast(sh.vocab_local),
+        fixed_snap_stride,
+        abi.HIX2_QWEN4_VERIFY_BANKS,
+    );
+    est.weights_bytes += @intCast(lora_vram);
+    est.scratch_bytes += @intCast(runtime_scratch + desc_alloc_bytes);
+}
+
+pub fn resolveSoloSpecMaskTokenId(
+    allocator: std.mem.Allocator,
+    io: std.Io,
+    pack_path: []const u8,
+    tokenizer_path: ?[]const u8,
+) ?u32 {
+    if (tokenizer_path) |tp| {
+        if (std.Io.Dir.cwd().readFileAlloc(io, tp, allocator, .limited(32 * 1024 * 1024))) |tok_bytes| {
+            defer allocator.free(tok_bytes);
+            if (solospec_adapter.resolveMaskTokenIdFromTokenizerJson(allocator, tok_bytes)) |id| return id;
+        } else |_| {}
+    }
+    if (!std.mem.endsWith(u8, pack_path, ".fitq")) {
+        if (hix2pack.Hix2PackStream.open(allocator, pack_path, false, false)) |stream_val| {
+            var stream = stream_val;
+            defer stream.deinit();
+            if (stream.readEntryOptAlloc(allocator, "meta.tokenizer_json")) |tok_bytes_opt| {
+                if (tok_bytes_opt) |tok_bytes| {
+                    defer allocator.free(tok_bytes);
+                    if (solospec_adapter.resolveMaskTokenIdFromTokenizerJson(allocator, tok_bytes)) |id| return id;
+                }
+            } else |_| {}
+        } else |_| {}
+    }
+    return null;
+}
+
 test "computeMtpVramExtra scales per_slot_bytes with context length" {
     const mc = model_config.ModelConfig{
         .hidden_size = 2048,
@@ -408,6 +525,13 @@ test "computeMtpVramExtra scales per_slot_bytes with context length" {
     const est_with_mtp = try estimateServingVramFromConfig(&mc40, 19_000_000_000, 131072, 768, .int8_per32, 1, true);
     try std.testing.expect(est_no_mtp.snapshot_slot_bytes > 80 * 1024 * 1024);
     try std.testing.expectEqual(est_no_mtp.snapshot_slot_bytes, est_with_mtp.snapshot_slot_bytes);
+
+    var est_ss = try estimateServingVramFromConfig(&mc40, 19_000_000_000, 131072, 768, .int8_per32, 1, false);
+    const w_before = est_ss.weights_bytes;
+    const s_before = est_ss.scratch_bytes;
+    try addSoloSpecVramEstimate(std.testing.allocator, std.testing.io, &est_ss, &mc40, 1, null);
+    try std.testing.expect(est_ss.weights_bytes > w_before);
+    try std.testing.expect(est_ss.scratch_bytes > s_before + 64 * 1024 * 1024);
     // Optional snapshots must not be folded into required scratch_bytes
     try std.testing.expect(est_no_mtp.scratch_bytes < 700 * 1024 * 1024);
     // MTP 3 rollback banks (~185 MiB) must be reflected above non-MTP scratch

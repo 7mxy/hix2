@@ -2425,6 +2425,10 @@ pub fn submitQsaAttnExResPatched(
     const i_comp: u32 = mc.indexer_compress_ratio;
     const attn_scale_qsa: f32 = @floatCast(1.0 / @sqrt(@as(f64, @floatFromInt(D))));
 
+    const is_bidir: bool = if (comptime @hasField(@TypeOf(self.*), "solospec_draft_active")) self.solospec_draft_active else false;
+    const use_sparse_eff: u32 = (use_sparse_i & abi.HIX2_QSA_ATTN_SPARSE_BIT) |
+        (if (is_bidir) abi.HIX2_QSA_ATTN_BIDIR_BIT else 0);
+
     if (use_split) {
         const n_splits: u32 = computeQsaNumSplits(self.device, @intCast(rk.dev_idx), h_kv, m_tokens, span_i, batch_n);
         const split_ml_tok_bytes: u64 = @as(u64, h_q) * types.qsa_max_splits * 2 * 4;
@@ -2446,7 +2450,7 @@ pub fn submitQsaAttnExResPatched(
             .block_size = 16,
             .compress_ratio = i_comp,
             .max_sel_blocks = max_sel,
-            .use_sparse = use_sparse_i,
+            .use_sparse = use_sparse_eff,
             .num_splits = n_splits,
             .attn_scale = attn_scale_qsa,
             .kv_mode = @backingInt(self.cfg.kv_mode),
@@ -2481,7 +2485,7 @@ pub fn submitQsaAttnExResPatched(
         .block_size = 16,
         .compress_ratio = i_comp,
         .max_sel_blocks = max_sel,
-        .use_sparse = use_sparse_i,
+        .use_sparse = use_sparse_eff,
         .attn_scale = attn_scale_qsa,
         .kv_mode = @backingInt(self.cfg.kv_mode),
         .kv_res_va = kv_res_va,
@@ -3596,6 +3600,7 @@ pub fn submitLayerPle(
 pub fn submitLayerGdn(
     self: anytype,
     rk: Qwen4RankView,
+    layer_idx: usize,
     lw: *const types.LayerWeights,
     gw: *const types.LayerGdnWeights,
     items: []const types.BatchSeqItem,
@@ -3666,10 +3671,16 @@ pub fn submitLayerGdn(
         try submitDenseEx(self, rk, rk.scratch.blk_in.va, gw.in_proj_b.va, rk.scratch.gdn_b.va, m_tot, h_v, H, q_par);
     }
 
+    const lora_active = self.solospec_draft_active and self.solospec != null;
+    const ss_opt: ?*const @import("solospec.zig").SoloSpecRuntime = if (lora_active) &(self.solospec.?) else null;
+    const lora_qkv = if (ss_opt) |ss| ss.layerHasLoraProj(layer_idx, .in_proj_qkv) else false;
+    const lora_out = if (ss_opt) |ss| ss.layerHasLoraProj(layer_idx, .out_proj) else false;
+
     const cu_count: u32 = prefill_heuristics.cuCount(self.device, @intCast(rk.dev_idx));
     const qkv_sk = v5DenseUsesSplitK(self.device, rk.dev_idx, gw.qkv, m_tot);
     const z_sk = v5DenseUsesSplitK(self.device, rk.dev_idx, gw.z, m_tot);
     const can_fuse_qkv_conv = !qkv_sk and
+        !lora_qkv and
         !gw.qkv.isV6() and
         !gw.qkv.isGgml() and
         !gw.qkv.isFitq() and
@@ -3754,6 +3765,11 @@ pub fn submitLayerGdn(
         if (gw.z.desc0.rot_out > 1) {
             try submitV5Unrot(self, rk, gw.z, rk.scratch.gdn_z.va, m_tot, vdim, false, q_pipe);
         }
+        if (ss_opt) |ss| {
+            _ = try ss.submitLoraForProj(rk, rk.rank, layer_idx, .in_proj_a, rk.scratch.blk_in.va, H, rk.scratch.gdn_a.va, h_v, m_tot, self.device, q_pipe);
+            _ = try ss.submitLoraForProj(rk, rk.rank, layer_idx, .in_proj_b, rk.scratch.blk_in.va, H, rk.scratch.gdn_b.va, h_v, m_tot, self.device, q_pipe);
+            _ = try ss.submitLoraForProj(rk, rk.rank, layer_idx, .in_proj_z, rk.scratch.blk_in.va, H, rk.scratch.gdn_z.va, vdim, m_tot, self.device, q_pipe);
+        }
     } else {
         try submitV5DenseMatmulGroup(self, rk, m_tot, &.{
             .{ .x_i8_va = rk.scratch.x_i8.va, .x_sc_va = rk.scratch.x_sc.va, .x_sum_va = rk.scratch.x_sum.va, .vh = gw.qkv, .out_va = qkv_proj_va, .out_stride = c_gdn },
@@ -3768,7 +3784,13 @@ pub fn submitLayerGdn(
         } else if (z_rot) {
             try submitV5Unrot(self, rk, gw.z, rk.scratch.gdn_z.va, m_tot, vdim, false, q_pipe);
         }
-        const gca0_opts = if (!qkv_rot and z_rot) q_par else q_pipe;
+        if (ss_opt) |ss| {
+            _ = try ss.submitLoraForProj(rk, rk.rank, layer_idx, .in_proj_a, rk.scratch.blk_in.va, H, rk.scratch.gdn_a.va, h_v, m_tot, self.device, q_pipe);
+            _ = try ss.submitLoraForProj(rk, rk.rank, layer_idx, .in_proj_b, rk.scratch.blk_in.va, H, rk.scratch.gdn_b.va, h_v, m_tot, self.device, q_pipe);
+            _ = try ss.submitLoraForProj(rk, rk.rank, layer_idx, .in_proj_qkv, rk.scratch.blk_in.va, H, qkv_proj_va, c_gdn, m_tot, self.device, q_pipe);
+            _ = try ss.submitLoraForProj(rk, rk.rank, layer_idx, .in_proj_z, rk.scratch.blk_in.va, H, rk.scratch.gdn_z.va, vdim, m_tot, self.device, q_pipe);
+        }
+        const gca0_opts = if (!qkv_rot and z_rot and !lora_active) q_par else q_pipe;
         if (use_conv2d) {
             const conv_gx: u32 = @max(@as(u32, 1), (c_gdn + 511) / 512);
             for (items, 0..) |it, bi| {
@@ -3836,7 +3858,7 @@ pub fn submitLayerGdn(
         }
     }
 
-    const can_fwht_out = (!gw.out.isFitq() and gw.out.desc0.rot_in == 128 and vdim <= 4096 and d_v == 128 and gw.out.desc0.k_cols == vdim);
+    const can_fwht_out = (!gw.out.isFitq() and !lora_out and gw.out.desc0.rot_in == 128 and vdim <= 4096 and d_v == 128 and gw.out.desc0.k_cols == vdim);
     if (can_fwht_out and items.len <= abi.HIX2_QWEN4_GDN_MAX_BATCH and m_tot <= 8 and h_v <= 32) {
         var rec_bank_vas: [8]u64 = @splat(0);
         if (items.len == 1) {
@@ -4183,12 +4205,16 @@ pub fn submitLayerGdn(
         };
         try self.device.submitKernelEx(rk.q, rk.k.gdn_norm_gate, .{ h_v, m_tot, 1 }, .{ 128, 1, 1 }, 0, std.mem.asBytes(&gna), null, q_pipe);
         try submitV5Dense(self, rk, rk.scratch.gdn_out.va, gw.out, rk.scratch.sub_out.va, m_tot, H, false);
+        if (ss_opt) |ss| {
+            _ = try ss.submitLoraForProj(rk, rk.rank, layer_idx, .out_proj, rk.scratch.gdn_out.va, vdim, rk.scratch.sub_out.va, H, m_tot, self.device, q_pipe);
+        }
     }
 }
 
 pub fn submitLayerQsa(
     self: anytype,
     rk: Qwen4RankView,
+    layer_idx: usize,
     lw: *const types.LayerWeights,
     qw: *const types.LayerQsaWeights,
     items: []const types.BatchSeqItem,
@@ -4304,6 +4330,7 @@ pub fn submitLayerQsa(
     }
 
     var q3_first = true;
+    const solospec_lora_qsa: ?*const @import("solospec.zig").SoloSpecRuntime = if (self.solospec_draft_active and self.solospec != null) &(self.solospec.?) else null;
     if (qw.q.desc0.rot_out > 1) {
         try submitV5Unrot(self, rk, qw.q, rk.scratch.qsa_q_gate.va, m_tot, h_q * 2 * D, false, q_pipe);
         q3_first = false;
@@ -4315,6 +4342,11 @@ pub fn submitLayerQsa(
     if (qw.v.desc0.rot_out > 1) {
         try submitV5Unrot(self, rk, qw.v, rk.scratch.qsa_v.va, m_tot, h_kv * D, false, if (q3_first) q_pipe else q_par);
         q3_first = false;
+    }
+    if (solospec_lora_qsa) |ss| {
+        if (try ss.submitLoraForProj(rk, rk.rank, layer_idx, .q_proj, rk.scratch.blk_in.va, H, rk.scratch.qsa_q_gate.va, h_q * 2 * D, m_tot, self.device, if (q3_first) q_pipe else q_par)) q3_first = false;
+        if (try ss.submitLoraForProj(rk, rk.rank, layer_idx, .k_proj, rk.scratch.blk_in.va, H, rk.scratch.qsa_k.va, h_kv * D, m_tot, self.device, if (q3_first) q_pipe else q_par)) q3_first = false;
+        if (try ss.submitLoraForProj(rk, rk.rank, layer_idx, .v_proj, rk.scratch.blk_in.va, H, rk.scratch.qsa_v.va, h_kv * D, m_tot, self.device, if (q3_first) q_pipe else q_par)) q3_first = false;
     }
     var first_rc = true;
     for (items, 0..) |it, bi| {
@@ -4463,10 +4495,10 @@ pub fn submitLayerQsa(
                     .idx_n_heads = i_h,
                     .idx_head_dim = i_d,
                     .compress_ratio = i_comp,
-                    .max_sel_blocks = max_sel,
+                    .max_sel_blocks = if (self.solospec_draft_active) (max_sel | abi.HIX2_QSA_IDX_TOPK_BIDIR_BIT) else max_sel,
                     .idx_scale = idx_scale_qsa,
                 };
-                if (len_i > 4 and graph_cap == null and i_d == 128 and i_h <= 8) {
+                if (!self.solospec_draft_active and len_i > 4 and graph_cap == null and i_d == 128 and i_h <= 8) {
                     const n_vis_max: u32 = @min(seq_len_total_i / i_comp, (it.pos_start + len_i) / i_comp);
                     if (n_vis_max > max_sel) {
                         const idx_rdna2 = self.device.gfxTarget(@intCast(rk.dev_idx)) < 110000;
@@ -4493,7 +4525,7 @@ pub fn submitLayerQsa(
             }
         }
 
-        if (graph_cap == null and i_d == 128 and i_h <= 8) {
+        if (!self.solospec_draft_active and graph_cap == null and i_d == 128 and i_h <= 8) {
             var first_topk_sel = true;
             for (items, 0..) |it, bi| {
                 const toff: u64 = self.batch_tok_offs[bi];
@@ -4817,6 +4849,9 @@ pub fn submitLayerQsa(
         }
     }
     try submitV5Dense(self, rk, rk.scratch.qsa_attn_out.va, qw.o, rk.scratch.sub_out.va, m_tot, H, false);
+    if (solospec_lora_qsa) |ss| {
+        _ = try ss.submitLoraForProj(rk, rk.rank, layer_idx, .o_proj, rk.scratch.qsa_attn_out.va, h_q * D, rk.scratch.sub_out.va, H, m_tot, self.device, q_pipe);
+    }
 }
 
 fn tryAddTokenExperts(
@@ -6286,6 +6321,9 @@ pub fn forwardMegakernelStep(self: anytype, it: types.BatchSeqItem, out_tok: *u3
     if (self.dflash2) |*df| {
         try df.syncSlotBankToLive(self, it.sl.slot_idx);
     }
+    if (self.solospec) |*ss| {
+        try ss.syncSlotBankToLive(self, it.sl.slot_idx);
+    }
     for (0..w) |r| {
         const mw = self.megaWorkerAt(r);
         if (!mw.worker_active) {
@@ -6340,6 +6378,13 @@ pub const VerifyBatchOpts = struct {
     base_bank: u8 = 0,
     num_banks: u8 = 0,
     snap_pool_vas: [abi.HIX2_TP_MAX_WORLD][7]u64 = @splat(@splat(0)),
+    solospec_bidir: bool = false,
+    solospec_mask_token_id: u32 = std.math.maxInt(u32),
+    solospec_carry_topk: u32 = 8,
+    solospec_carry_part_vals_vas: [abi.HIX2_TP_MAX_WORLD]u64 = @splat(0),
+    solospec_carry_part_ids_vas: [abi.HIX2_TP_MAX_WORLD]u64 = @splat(0),
+    solospec_carry_ids_vas: [abi.HIX2_TP_MAX_WORLD]u64 = @splat(0),
+    solospec_carry_wts_vas: [abi.HIX2_TP_MAX_WORLD]u64 = @splat(0),
 };
 
 pub fn forwardBatch(
@@ -6430,7 +6475,61 @@ fn submitVerifyHeadAndFinish(
                 try self.device.submitBarrier(rk.q, &.{}, rk.sig);
             }
         }
-    } else if (w == 1) {
+        return;
+    }
+
+    if (verify.solospec_carry_part_vals_vas[0] != 0) {
+        const n_parts: u32 = abi.HIX2_SOLOSPEC_CARRY_PARTS;
+        for (0..w) |r| {
+            const rk = self.rankAt(r);
+            const v_loc: u32 = rk.w.sh.vocab_local;
+            const local_mask_tok: u32 = if (verify.solospec_mask_token_id >= rk.w.sh.vocab_start and
+                verify.solospec_mask_token_id < rk.w.sh.vocab_start + v_loc)
+                verify.solospec_mask_token_id - rk.w.sh.vocab_start
+            else
+                std.math.maxInt(u32);
+            const cp_args = abi.Hix2SoloSpecCarryPartArgs{
+                .logits_va = verify.logits_vas[r],
+                .part_vals_va = verify.solospec_carry_part_vals_vas[r],
+                .part_ids_va = verify.solospec_carry_part_ids_vas[r],
+                .m_tokens = m_tot,
+                .vocab_size = v_loc,
+                .num_parts = n_parts,
+                .topk = verify.solospec_carry_topk,
+                .mask_token_id = local_mask_tok,
+                .softcap = mc.final_logit_softcapping,
+            };
+            try self.device.submitKernelEx(rk.q, rk.k.solospec.carry_part, .{ n_parts, m_tot, 1 }, .{ 256, 1, 1 }, 0, std.mem.asBytes(&cp_args), null, q_pipe);
+        }
+        if (w == 1) {
+            const rk0 = self.rankAt(0);
+            const cf_args = abi.Hix2SoloSpecCarryFinalArgs{
+                .part_vals_va = verify.solospec_carry_part_vals_vas[0],
+                .part_ids_va = verify.solospec_carry_part_ids_vas[0],
+                .out_argmax_va = if (self.solospec_draft_active) verify.preds_vas[0] else 0,
+                .out_ids_va = verify.solospec_carry_ids_vas[0],
+                .out_wts_va = verify.solospec_carry_wts_vas[0],
+                .m_tokens = m_tot,
+                .num_parts = n_parts,
+                .topk = verify.solospec_carry_topk,
+                .pad = 0,
+            };
+            try self.device.submitKernelEx(rk0.q, rk0.k.solospec.carry_final, .{ m_tot, 1, 1 }, .{ 256, 1, 1 }, 0, std.mem.asBytes(&cf_args), null, q_pipe);
+        }
+        if (self.solospec_draft_active) {
+            if (active_capture.*) {
+                try finishCapturedGraphs(self, w, active_capture, tp_capturing, submitted_work, active_graphs, patch_data, .step_sig, !use_split_head);
+            } else {
+                for (0..w) |r| {
+                    const rk = self.rankAt(r);
+                    try self.device.submitBarrier(rk.q, &.{}, rk.sig);
+                }
+            }
+            return;
+        }
+    }
+
+    if (w == 1) {
         const rk = self.rankAt(0);
         const use_two_stage = (vocab_size >= 4096);
         const n_parts: u32 = if (use_two_stage) @min(@as(u32, 64), (vocab_size + 1023) / 1024) else 0;
@@ -6570,6 +6669,9 @@ fn forwardBatchImpl(
         }
         if (self.dflash2) |*df| {
             try df.syncAllDirtyBankToLive(self);
+        }
+        if (self.solospec) |*ss| {
+            try ss.syncAllDirtyBankToLive(self);
         }
     }
 
@@ -6892,7 +6994,14 @@ fn forwardBatchImpl(
             .n_seqs = @intCast(items.len),
             .m_tokens = @intCast(m_tot),
             .is_verify = if (verify_opt != null)
-                (if (self.dflash2_capture_active) @as(u8, 2) else @as(u8, 1))
+                (if (self.solospec_draft_active)
+                    @as(u8, 5)
+                else if (verify_opt.?.solospec_carry_part_vals_vas[0] != 0)
+                    @as(u8, 6)
+                else if (self.dflash2_capture_active)
+                    @as(u8, 2)
+                else
+                    @as(u8, 1))
             else if (self.dflash2_capture_active)
                 (if (n_sample == 0) @as(u8, 3) else @as(u8, 4))
             else
@@ -7047,17 +7156,36 @@ fn forwardBatchImpl(
                     if (bytes.len > rk.scratch.mrope_pos.size) return error.InvalidPromptLength;
                     try rk.scratch_arena.copyIn(self.device, rk.scratch.mrope_pos, bytes);
                 }
-                const em_args = abi.Hix2Qwen4EmbedInt8Args{
-                    .tok_ids_va = self.stepTokIdsVa(r, io_slot, rk),
-                    .row_i8_va = rk.w.embed_row_i8.va,
-                    .row_scale_va = rk.w.embed_row_scale.va,
-                    .out_f16_va = rk.scratch.x.va,
-                    .m_tokens = m_tot,
-                    .hidden_size = H,
-                    .vocab_size = vocab_size,
-                    .pad = 0,
-                };
-                try self.device.submitKernelEx(rk.q, rk.k.embed_int8, .{ m_tot, H / 256, 1 }, .{ 256, 1, 1 }, 0, std.mem.asBytes(&em_args), null, q_pipe);
+                if (self.solospec_draft_active and self.solospec != null) {
+                    const ss = &(self.solospec.?);
+                    const ss_rr = &ss.ranks[r];
+                    const se_args = abi.Hix2SoloSpecSoftEmbedArgs{
+                        .ids_va = ss_rr.draft_in_ids_dev.va,
+                        .wts_va = ss_rr.draft_in_wts_dev.va,
+                        .row_data_va = rk.w.embed_row_i8.va,
+                        .row_scale_va = rk.w.embed_row_scale.va,
+                        .out_f16_va = rk.scratch.x.va,
+                        .m_tokens = m_tot,
+                        .hidden_size = H,
+                        .vocab_size = vocab_size,
+                        .topk = ss.cfg.carry_topk,
+                        .embed_is_f16 = 0,
+                        .pad = 0,
+                    };
+                    try self.device.submitKernelEx(rk.q, rk.k.solospec.soft_embed, .{ m_tot, (H + 255) / 256, 1 }, .{ 256, 1, 1 }, 0, std.mem.asBytes(&se_args), null, q_pipe);
+                } else {
+                    const em_args = abi.Hix2Qwen4EmbedInt8Args{
+                        .tok_ids_va = self.stepTokIdsVa(r, io_slot, rk),
+                        .row_i8_va = rk.w.embed_row_i8.va,
+                        .row_scale_va = rk.w.embed_row_scale.va,
+                        .out_f16_va = rk.scratch.x.va,
+                        .m_tokens = m_tot,
+                        .hidden_size = H,
+                        .vocab_size = vocab_size,
+                        .pad = 0,
+                    };
+                    try self.device.submitKernelEx(rk.q, rk.k.embed_int8, .{ m_tot, H / 256, 1 }, .{ 256, 1, 1 }, 0, std.mem.asBytes(&em_args), null, q_pipe);
+                }
 
                 if (vis_cnt > 0) {
                     try rk.scratch_arena.copyIn(self.device, rk.scratch.vis_emb, std.mem.sliceAsBytes(vis_emb_tmp));
@@ -7218,8 +7346,8 @@ fn forwardBatchImpl(
                         }
                     }
                     switch (lw.attn) {
-                        .gdn => |*gw| try submitLayerGdn(self, rk, lw, gw, items, m_tot, if (active_capture) active_graphs[r] else null, verify_opt),
-                        .qsa => |*qw| try submitLayerQsa(self, rk, lw, qw, items, m_tot, r, if (active_capture) active_graphs[r] else null, verify_opt, rank_stage_counts[r]),
+                        .gdn => |*gw| try submitLayerGdn(self, rk, l, lw, gw, items, m_tot, if (active_capture) active_graphs[r] else null, verify_opt),
+                        .qsa => |*qw| try submitLayerQsa(self, rk, l, lw, qw, items, m_tot, r, if (active_capture) active_graphs[r] else null, verify_opt, rank_stage_counts[r]),
                     }
                     if (r == 0) {
                         const p_id: prof_mod.PhaseId = if (lw.attn == .gdn) .gdn else .qsa;

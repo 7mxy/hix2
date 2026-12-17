@@ -227,14 +227,15 @@ fn runSingleTokenGpuMissPlan(
     kv_pool_va: u64,
     tok_idx: u64,
     p_t: u32,
+    tail_p: u32,
     seq_len_total_i: u32,
     i_comp: u32,
     max_sel: u32,
     cpl: u32,
     eff_budget: u32,
 ) !void {
-    const tail_start: u32 = ((p_t + 1) / i_comp) * i_comp;
-    const causal_end: u32 = @min(p_t + 1, seq_len_total_i);
+    const tail_start: u32 = ((tail_p + 1) / i_comp) * i_comp;
+    const causal_end: u32 = @min(tail_p + 1, seq_len_total_i);
     var n_tail_pinned: u32 = 0;
 
     if (tail_start < causal_end) {
@@ -369,6 +370,8 @@ pub fn runQsaLayerWorkingSet(
     const kv_pool_va = ws.pool.vramPoolVa();
     const max_blks_per_wave: u32 = ws.pool.cfg.num_vram_slots;
     const rk0 = self.rankAt(0);
+
+    const is_bidir = if (comptime @hasField(@TypeOf(self.*), "solospec_draft_active")) self.solospec_draft_active else false;
 
     try self.syncComputeQueue();
 
@@ -519,10 +522,10 @@ pub fn runQsaLayerWorkingSet(
             .idx_n_heads = i_h,
             .idx_head_dim = i_d,
             .compress_ratio = i_comp,
-            .max_sel_blocks = max_sel,
+            .max_sel_blocks = if (is_bidir) (max_sel | abi.HIX2_QSA_IDX_TOPK_BIDIR_BIT) else max_sel,
             .idx_scale = idx_scale_qsa,
         };
-        if (len_i > 4 and i_d == 128 and i_h <= 8) {
+        if (!is_bidir and len_i > 4 and i_d == 128 and i_h <= 8) {
             const n_vis_max: u32 = @min(seq_len_total_i / i_comp, (it.pos_start + len_i) / i_comp);
             if (n_vis_max > max_sel) {
                 const idx_rdna2 = self.device.gfxTarget(@intCast(rk0.dev_idx)) < 110000;
@@ -545,6 +548,7 @@ pub fn runQsaLayerWorkingSet(
             try self.device.submitKernelEx(self.q, self.k.qsa_idx_topk, .{ len_i, 1, 1 }, .{ 256, 1, 1 }, 0, std.mem.asBytes(&tka), null, types.q_sys);
         }
 
+        const tail_pos_end: u32 = if (is_bidir and seq_len_total_i > 0) (seq_len_total_i - 1) else it.pos_start;
         if (len_i == 1) {
             try runSingleTokenGpuMissPlan(
                 self,
@@ -556,6 +560,7 @@ pub fn runQsaLayerWorkingSet(
                 kv_pool_va,
                 toff,
                 it.pos_start,
+                tail_pos_end,
                 seq_len_total_i,
                 i_comp,
                 max_sel,
@@ -592,13 +597,14 @@ pub fn runQsaLayerWorkingSet(
                         @intCast(tok_idx * @as(u64, max_sel) * 4),
                     );
                 }
+                const wave_tail_p = if (is_bidir and seq_len_total_i > 0) (seq_len_total_i - 1) else (it.pos_start + t_end);
                 const added = ws.tryAddTokenBlocksToWave(
                     epoch,
                     wave_n_blks,
                     cap_blks,
                     ws.host_sel_blocks[0..sel_cnt],
                     cpl,
-                    it.pos_start + t_end,
+                    wave_tail_p,
                     seq_len_total_i,
                     i_comp,
                 ) orelse break;
@@ -608,6 +614,7 @@ pub fn runQsaLayerWorkingSet(
 
             if (t_end == t_start) {
                 // Single token's block set exceeded `max_blks_per_wave`; handle via GPU miss plan.
+                const single_tail_p = if (is_bidir and seq_len_total_i > 0) (seq_len_total_i - 1) else (it.pos_start + t_start);
                 try runSingleTokenGpuMissPlan(
                     self,
                     ws,
@@ -618,6 +625,7 @@ pub fn runQsaLayerWorkingSet(
                     kv_pool_va,
                     toff + t_start,
                     it.pos_start + t_start,
+                    single_tail_p,
                     seq_len_total_i,
                     i_comp,
                     max_sel,
@@ -645,7 +653,7 @@ pub fn runQsaLayerWorkingSet(
             }
 
             const wave_tok_off = toff + t_start;
-            const span_w: u32 = @min(it.pos_start + t_end, eff_budget);
+            const span_w: u32 = if (is_bidir) @min(seq_len_total_i, eff_budget) else @min(it.pos_start + t_end, eff_budget);
             if (wave_m > 8 and h_kv > 0 and (h_q % h_kv) == 0 and (h_q / h_kv) <= 8 and D == 256) {
                 const prefill_threads: u32 = if (self.device.gfxTarget(@intCast(rk0.dev_idx)) >= 110000) 128 else 256;
                 try forward.submitQsaAttnPrefillRes(
@@ -709,7 +717,7 @@ pub fn runQsaLayerWorkingSet(
         }
         const tail_begin: u32 = len_i - @min(len_i, 512);
         const t_warm_start: u32 = @max(t_first_sparse, tail_begin);
-        if (t_warm_start < len_i) {
+        if (!is_bidir and t_warm_start < len_i) {
             const scratch_stride: u32 = seq_len_total_i / i_comp + 1;
             const warm_comp_blks: u32 = @min((it.pos_start + t_warm_start + 1) / i_comp, seq_len_total_i / i_comp);
             if (warm_comp_blks > 0) {

@@ -243,6 +243,10 @@ struct Hix2Qwen4QsaIdxPrepArgs {
     int32_t rope_delta;
 };
 
+#define HIX2_QSA_IDX_TOPK_BIDIR_BIT (1u << 31)
+#define HIX2_QSA_ATTN_SPARSE_BIT    (1u << 0)
+#define HIX2_QSA_ATTN_BIDIR_BIT     (1u << 1)
+
 struct Hix2Qwen4QsaIdxTopkArgs {
     uint64_t q_idx_va;
     uint64_t k_comp_va;

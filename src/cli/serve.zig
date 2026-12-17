@@ -546,6 +546,7 @@ pub const CommonServeOpts = struct {
     speculator_mode: spec.SpeculatorMode = .auto,
     mtp_model_spec: ?[]const u8 = null,
     dflash2_model_spec: ?[]const u8 = null,
+    solospec_adapter_spec: ?[]const u8 = null,
     serve_host: []const u8,
     serve_port: u16,
     run_test_server: bool,
@@ -931,6 +932,8 @@ pub fn resolveQwen4TestKvMode(
     want_mtp: bool,
     want_df2: bool,
     df2_spec_path: ?[]const u8,
+    want_solospec: bool,
+    solospec_adapter_spec: ?[]const u8,
 ) !kv_conv_pager.KvCacheMode {
     const pack_info = try qwen4_runner.weights.readPackVramInfo(allocator, pack_path, tp_world);
     var df2_extra = qwen4_runner.Qwen4VramEstimate{
@@ -940,6 +943,9 @@ pub fn resolveQwen4TestKvMode(
     };
     if (want_df2) {
         try qwen4_runner.weights.addDFlash2VramEstimate(allocator, &df2_extra, pack_path, max_seq, target_chunk, tp_world, df2_spec_path);
+    }
+    if (want_solospec) {
+        try qwen4_runner.weights.addSoloSpecVramEstimate(allocator, io, &df2_extra, &pack_info.mc, tp_world, solospec_adapter_spec);
     }
     const min_est = try qwen4_runner.weights.estimateServingVramFromConfig(
         &pack_info.mc,
@@ -999,23 +1005,32 @@ pub fn runQwen4ServeOrLoopback(opts: Qwen4ServeOpts, out: anytype) !void {
     else
         72;
     const q4_target_chunk: u32 = selectQwen4PrefillChunk(q4_cu_count, c.tp_world, 0, 0, 0);
+    const want_q4_solospec: bool = (c.speculator_mode == .solospec) or (c.speculator_mode == .auto and c.solospec_adapter_spec != null);
     const want_q4_df2: bool = (c.speculator_mode == .dflash2);
     const df2_spec_path: ?[]const u8 = c.dflash2_model_spec orelse c.mtp_model_spec;
     const pack_info = try qwen4_runner.weights.readPackVramInfo(c.allocator, pfp, c.tp_world);
-    const want_q4_mtp: bool = (c.speculator_mode == .auto or c.speculator_mode == .mtp) and
+    const want_q4_mtp: bool = (!want_q4_solospec and !want_q4_df2) and (c.speculator_mode == .auto or c.speculator_mode == .mtp) and
         (c.mtp_model_spec != null or pack_info.has_mtp);
+    if (c.speculator_mode == .solospec and c.solospec_adapter_spec == null) {
+        try out.print("Error: --speculator solospec requires --solospec-adapter <dir>\n", .{});
+        return error.MissingSoloSpecAdapter;
+    }
     if (want_q4_df2 and df2_spec_path == null) {
         try out.print("Error: --speculator dflash2 requires --dflash2-model <dir|file>\n", .{});
         return error.MissingDFlash2Weights;
     }
     if (c.speculator_mode == .dspark) {
-        try out.print("Error: --speculator dspark is only supported on Inkling-2-Mini (use auto, mtp, dflash2, or none on qwen4_moe)\n", .{});
+        try out.print("Error: --speculator dspark is only supported on Inkling-2-Mini (use auto, mtp, dflash2, solospec, or none on qwen4_moe)\n", .{});
         return error.UnsupportedSpeculator;
     }
     if (c.speculator_mode == .mtp and !want_q4_mtp) {
         try out.print("Error: --speculator mtp requested but pack has no mtp.* entries and --mtp-model was not supplied\n", .{});
         return error.MissingMtpWeights;
     }
+    const solospec_mask_tok: ?u32 = if (want_q4_solospec)
+        qwen4_runner.weights.resolveSoloSpecMaskTokenId(c.allocator, c.io, pfp, c.tokenizer_path)
+    else
+        null;
     var df2_extra = qwen4_runner.Qwen4VramEstimate{
         .weights_bytes = 0,
         .per_slot_bytes = 0,
@@ -1023,6 +1038,9 @@ pub fn runQwen4ServeOrLoopback(opts: Qwen4ServeOpts, out: anytype) !void {
     };
     if (want_q4_df2) {
         try qwen4_runner.weights.addDFlash2VramEstimate(c.allocator, &df2_extra, pfp, 4096, q4_target_chunk, c.tp_world, df2_spec_path);
+    }
+    if (want_q4_solospec) {
+        try qwen4_runner.weights.addSoloSpecVramEstimate(c.allocator, c.io, &df2_extra, &pack_info.mc, c.tp_world, c.solospec_adapter_spec);
     }
     const explicit_moe_mb: ?usize = if (c.moe_offload_pct) |pct|
         computeQwen4MoeOffloadBudget(&pack_info.mc, pack_info.full_weights_bytes, pack_info.offloaded_weights_bytes, pct, pack_info.min_moe_pool_bytes)
@@ -1119,6 +1137,11 @@ pub fn runQwen4ServeOrLoopback(opts: Qwen4ServeOpts, out: anytype) !void {
         try qwen4_runner.weights.addDFlash2VramEstimate(c.allocator, &q4_est_full, pfp, q4_max_seq, q4_probe_chunk, c.tp_world, df2_spec_path);
         try qwen4_runner.weights.addDFlash2VramEstimate(c.allocator, &q4_est_512, pfp, q4_max_seq, 512, c.tp_world, df2_spec_path);
         try qwen4_runner.weights.addDFlash2VramEstimate(c.allocator, &q4_est_off, pfp, q4_max_seq, q4_probe_chunk, c.tp_world, df2_spec_path);
+    }
+    if (want_q4_solospec) {
+        try qwen4_runner.weights.addSoloSpecVramEstimate(c.allocator, c.io, &q4_est_full, &pack_info.mc, c.tp_world, c.solospec_adapter_spec);
+        try qwen4_runner.weights.addSoloSpecVramEstimate(c.allocator, c.io, &q4_est_512, &pack_info.mc, c.tp_world, c.solospec_adapter_spec);
+        try qwen4_runner.weights.addSoloSpecVramEstimate(c.allocator, c.io, &q4_est_off, &pack_info.mc, c.tp_world, c.solospec_adapter_spec);
     }
     const q4_per_tok_scratch: u64 = (q4_est_512.scratch_bytes -| q4_est_full.scratch_bytes) / 256;
     const q4_base_scratch: u64 = q4_est_full.scratch_bytes -| (256 * q4_per_tok_scratch);
@@ -1283,6 +1306,8 @@ pub fn runQwen4ServeOrLoopback(opts: Qwen4ServeOpts, out: anytype) !void {
         .speculator_mode = c.speculator_mode,
         .mtp_model_path = c.mtp_model_spec,
         .dflash2_model_path = df2_spec_path,
+        .solospec_adapter_path = c.solospec_adapter_spec,
+        .solospec_mask_token_id = solospec_mask_tok,
         .steer_file = c.steer_file,
         .steer_alpha = c.steer_alpha,
         .steer_layers = c.steer_layers,
@@ -1322,7 +1347,7 @@ pub fn runQwen4ServeOrLoopback(opts: Qwen4ServeOpts, out: anytype) !void {
                         eng_ptr.mega_worker != null,
                         eng_ptr.verify_mega_worker != null,
                         steer_mode_s,
-                        if (eng_ptr.dflash2 != null) "dflash2" else if (eng_ptr.mtp != null) "mtp" else "none",
+                        if (eng_ptr.solospec != null) "solospec" else if (eng_ptr.dflash2 != null) "dflash2" else if (eng_ptr.mtp != null) "mtp" else "none",
                         mtp_max_draft,
                         integ.memlock_unlimited,
                         integ.compact_unevictable_allowed,

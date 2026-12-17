@@ -254,11 +254,12 @@ void hix2_qwen4_qsa_idx_topk(Hix2Qwen4QsaIdxTopkArgs args) {
     if (t >= args.m_tokens || args.idx_head_dim != 128u) return;
 
     const uint32_t tid = static_cast<uint32_t>(threadIdx.x);
-    const uint32_t p = args.pos_start + t;
+    const bool bidir = (args.max_sel_blocks & HIX2_QSA_IDX_TOPK_BIDIR_BIT) != 0u;
+    const uint32_t max_sel = args.max_sel_blocks & ~HIX2_QSA_IDX_TOPK_BIDIR_BIT;
+    const uint32_t p = (bidir && args.seq_len_total > 0u) ? (args.seq_len_total - 1u) : (args.pos_start + t);
     const uint32_t n_vis_q = (p + 1u) / args.compress_ratio;
     const uint32_t n_vis_tot = args.seq_len_total / args.compress_ratio;
     const uint32_t n_vis = (n_vis_q < n_vis_tot) ? n_vis_q : n_vis_tot;
-    const uint32_t max_sel = args.max_sel_blocks;
 
     G_PTR(uint32_t) sel_blocks = reinterpret_cast<G_PTR(uint32_t)>(args.sel_blocks_va) + static_cast<uint64_t>(t) * max_sel;
     G_PTR(uint32_t) sel_counts = reinterpret_cast<G_PTR(uint32_t)>(args.sel_counts_va);

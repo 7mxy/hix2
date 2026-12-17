@@ -75,6 +75,7 @@ pub const CliConfig = struct {
     speculator_mode: spec.SpeculatorMode = .auto,
     mtp_model_spec: ?[]const u8 = null,
     dflash2_model_spec: ?[]const u8 = null,
+    solospec_adapter_spec: ?[]const u8 = null,
     prof_mode: prof_mod.ProfMode = .off,
     // Opt-in default (.off) guarantees zero allocation, disk I/O, or probe overhead
     // unless enabled via --autotune <calibrate|bandit> or HIX2_AUTOTUNE.
@@ -263,7 +264,7 @@ fn isKnownOption(s: []const u8) bool {
         "--max-active-seqs",  "--kv-cache",                  "--moe-act",
         "--kv-resident",      "--kv-host-tokens",            "--gpu-memory-utilization",
         "--ram-budget-mb",    "--moe-offload-pct",           "--spill-dir",                 "--speculator",
-        "--mtp-model",        "--dflash2-model",             "--prune-safetensors",
+        "--mtp-model",        "--dflash2-model",             "--solospec-adapter",          "--prune-safetensors",
         "--iters",            "--ref",                       "--prefill-len",
         "--prefill-chunk",    "--golden-dir",                "--vision-golden-dir",
         "--video-golden-dir", "--audio-golden-dir",          "--speech-golden-dir",
@@ -530,13 +531,15 @@ fn parseServeOption(c: *CliConfig, arg: []const u8, arg_it: anytype, out: anytyp
     } else if (std.mem.eql(u8, sp.flag, "--speculator")) {
         const sm_s = try takeOptionValue(sp.flag, sp.eq_val, arg_it, out);
         c.speculator_mode = spec.parseSpeculatorMode(sm_s) catch {
-            try out.print("Error: unknown --speculator '{s}' (expected auto, mtp, dflash2, dspark, or none)\n", .{sm_s});
+            try out.print("Error: unknown --speculator '{s}' (expected auto, mtp, dflash2, dspark, solospec, or none)\n", .{sm_s});
             return error.InvalidArgs;
         };
     } else if (std.mem.eql(u8, sp.flag, "--mtp-model")) {
         c.mtp_model_spec = try takeOptionValue(sp.flag, sp.eq_val, arg_it, out);
     } else if (std.mem.eql(u8, sp.flag, "--dflash2-model")) {
         c.dflash2_model_spec = try takeOptionValue(sp.flag, sp.eq_val, arg_it, out);
+    } else if (std.mem.eql(u8, sp.flag, "--solospec-adapter")) {
+        c.solospec_adapter_spec = try takeOptionValue(sp.flag, sp.eq_val, arg_it, out);
     } else if (std.mem.eql(u8, sp.flag, "--profile")) {
         const pm_s = try takeOptionValue(sp.flag, sp.eq_val, arg_it, out);
         c.prof_mode = prof_mod.parseProfModeStr(pm_s) orelse {
@@ -890,10 +893,11 @@ pub fn printUsage(cmd: Command, out: anytype) !void {
             \\  --kv-resident <tokens>            Qwen4 QSA VRAM KV ring tokens/layer (0=off, host-authoritative streaming when >0)
             \\  --kv-host-tokens <tokens>         Qwen4 QSA host pinned KV mirror token capacity (0=auto, default: 0)
             \\  --spill-dir <dir>                 Disk spill directory (Inkling2/Qwen4; unsupported on lfm3_omni)
-            \\  --speculator <auto|mtp|dflash2|dspark|none>
+            \\  --speculator <auto|mtp|dflash2|dspark|solospec|none>
             \\                                    Speculative decoding mode (default: auto)
             \\  --mtp-model <dir|file>            Override/companion MTP weights (safetensors file or dir)
             \\  --dflash2-model <dir|file>        Companion DFlash2 draft model (safetensors file or dir)
+            \\  --solospec-adapter <dir>          NVIDIA SoloSpec LoRA adapter bundle dir (NVlabs/SoloSpec)
             \\  --profile <off|step|phase|full>   Opt-in eBPF/AQL profiler + /debug/profile (default: off)
         ++ "\n" ++ AUTOTUNE_HELP_LINES ++
             \\
@@ -1553,6 +1557,14 @@ test "applyArgs supports --speculator and --mtp-model and rejects invalid values
         try applyArgs(&c, &it, &disc.writer);
         try std.testing.expectEqual(spec.SpeculatorMode.mtp, c.speculator_mode);
         try std.testing.expectEqualStrings("/tmp/mtp.safetensors", c.mtp_model_spec.?);
+    }
+    {
+        var c = CliConfig{};
+        const argv = [_][]const u8{ "serve", "/tmp/q4.hix2pack", "--speculator=solospec", "--solospec-adapter", "/tmp/solospec_dir" };
+        var it = SliceArgIter{ .items = &argv };
+        try applyArgs(&c, &it, &disc.writer);
+        try std.testing.expectEqual(spec.SpeculatorMode.solospec, c.speculator_mode);
+        try std.testing.expectEqualStrings("/tmp/solospec_dir", c.solospec_adapter_spec.?);
     }
     {
         var c = CliConfig{};

@@ -29,6 +29,7 @@ const qsa_kvstream_mod = @import("qsa_kvstream.zig");
 const forward = @import("forward.zig");
 const mtp_mod = @import("mtp.zig");
 const dflash2_mod = @import("dflash2.zig");
+const solospec_mod = @import("solospec.zig");
 const vision_mod = @import("vision.zig");
 
 pub const Qwen4Engine = struct {
@@ -132,6 +133,8 @@ pub const Qwen4Engine = struct {
     prefill_mtp_handoff: bool = false,
     dflash2: ?dflash2_mod.DFlash2Runtime = null,
     dflash2_capture_active: bool = false,
+    solospec: ?solospec_mod.SoloSpecRuntime = null,
+    solospec_draft_active: bool = false,
     dflash2_num_aux: u32 = 0,
     dflash2_target_layers: [16]u32 = @splat(0),
     dflash2_aux_vas: [abi.HIX2_TP_MAX_WORLD]u64 = @splat(0),
@@ -492,7 +495,8 @@ pub const Qwen4Engine = struct {
         errdefer if (shared_mmap) |mp| hix2pack.Hix2PackStream.munmapReadOnly(mp);
 
         const load_steer = (eff_cfg.steer_file != null);
-        const kernels = try types.loadQwen4KernelsForDevEx(allocator, io, device, hsaco_dir, 0, load_steer);
+        const load_solospec = (eff_cfg.speculator_mode == .solospec) or (eff_cfg.speculator_mode == .auto and eff_cfg.solospec_adapter_path != null);
+        const kernels = try types.loadQwen4KernelsForDevEx(allocator, io, device, hsaco_dir, 0, load_steer, load_solospec);
         const drain_sig = try device.allocSignal(0);
         errdefer device.freeSignal(0, drain_sig);
 
@@ -523,7 +527,7 @@ pub const Qwen4Engine = struct {
                 errdefer device.freeSignal(dev_idx, rsig);
                 const rdrain = try device.allocSignal(dev_idx);
                 errdefer device.freeSignal(dev_idx, rdrain);
-                const rk = try types.loadQwen4KernelsForDevEx(allocator, io, device, hsaco_dir, dev_idx, load_steer);
+                const rk = try types.loadQwen4KernelsForDevEx(allocator, io, device, hsaco_dir, dev_idx, load_steer, load_solospec);
                 peer_dev_init[r] = .{ .q = rq, .sig = rsig, .drain_sig = rdrain, .k = rk, .inited = true };
             }
         }
@@ -1024,12 +1028,16 @@ pub const Qwen4Engine = struct {
         }
         errdefer if (eng.vision) |*v| v.deinit();
         eng.setEosTokens(mc.eosTokenSlice());
-        if (eff_cfg.speculator_mode == .dflash2) {
+        if (load_solospec) {
+            const ss_path = eff_cfg.solospec_adapter_path orelse return error.MissingSoloSpecAdapter;
+            eng.solospec = try solospec_mod.SoloSpecRuntime.init(allocator, io, eng, ss_path, eff_cfg.solospec_mask_token_id);
+        } else if (eff_cfg.speculator_mode == .dflash2) {
             const df_path = eff_cfg.dflash2_model_path orelse eff_cfg.mtp_model_path orelse return error.MissingDFlash2Weights;
             eng.dflash2 = try dflash2_mod.DFlash2Runtime.init(allocator, eng, df_path);
         } else if (eng.w.mtp != null) {
             eng.mtp = try mtp_mod.MtpRuntime.init(allocator, eng);
         }
+        errdefer if (eng.solospec) |*ss| ss.deinit(eng.device);
         errdefer if (eng.dflash2) |*df| df.deinit(eng.device);
         errdefer if (eng.mtp) |*mt| mt.deinit(eng.device);
         if (eff_cfg.steer_file != null) {
@@ -1840,6 +1848,10 @@ pub const Qwen4Engine = struct {
             self.qsa_ws = null;
         }
         if (gpu_idle) {
+            if (self.solospec) |*ss| {
+                ss.deinit(self.device);
+                self.solospec = null;
+            }
             if (self.dflash2) |*df| {
                 df.deinit(self.device);
                 self.dflash2 = null;
@@ -2158,6 +2170,7 @@ pub const Qwen4Engine = struct {
 
     fn freeSequenceAllRanks(self: *Qwen4Engine, slot_idx: usize) void {
         self.slots[slot_idx].freeVisionHostState(self.allocator);
+        if (self.solospec) |*ss| ss.resetSlot(slot_idx);
         if (self.dflash2) |*df| df.resetSlot(slot_idx);
         if (self.mtp) |*mt| mt.resetSlot(slot_idx);
         if (self.qsa_ws) |*ws| _ = ws.pool.releaseSeq(@intCast(slot_idx));
@@ -2569,6 +2582,7 @@ pub const Qwen4Engine = struct {
         if (sl.history.items.len < sl.processed_pos) return;
         const rt = if (self.radix) |*r| r else return;
         const kp = if (self.kv_pager) |*k| k else return;
+        if (self.solospec) |*ss| try ss.syncSlotBankToLive(self, sl.slot_idx);
         if (self.dflash2) |*df| try df.syncSlotBankToLive(self, sl.slot_idx);
 
         const prefix_toks = sl.history.items[0..sl.processed_pos];
@@ -2964,7 +2978,15 @@ pub const Qwen4Engine = struct {
             self.strict_decode_cursor = (last_dec_slot + 1) % n_slots;
         }
 
-        if (self.dflash2) |*df| {
+        if (self.solospec) |*ss| {
+            if (n_decode == 1 and pf_toks_this_step == 0) {
+                const dec_sl = &self.slots[self.batch_cands[0].slot_idx];
+                if (try ss.runDecodeSpecStep(self, dec_sl)) {
+                    self.finishStepTelemetry();
+                    return true;
+                }
+            }
+        } else if (self.dflash2) |*df| {
             if (n_decode == 1 and pf_toks_this_step == 0) {
                 const dec_sl = &self.slots[self.batch_cands[0].slot_idx];
                 if (try df.runDecodeSpecStep(self, dec_sl)) {
@@ -3234,7 +3256,11 @@ pub const Qwen4Engine = struct {
                 }
             }
         }
-        if (self.dflash2) |*df| {
+        if (self.solospec) |*ss| {
+            for (ss.ranks) |*rr| {
+                m.vram_state_bytes += rr.arena.offset;
+            }
+        } else if (self.dflash2) |*df| {
             m.vram_weights_bytes += df.weights.arena.offset;
             for (df.ranks) |*rr| {
                 m.vram_state_bytes += rr.arena.offset;

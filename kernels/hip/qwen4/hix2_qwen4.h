@@ -284,7 +284,8 @@ __device__ __forceinline__ void hix2_qwen4_qsa_attn_core_impl(
     const uint32_t tid = static_cast<uint32_t>(threadIdx.x);
     const uint32_t wave = hix2_readfirst_u32(tid >> 5);
     const int lane = static_cast<int>(tid & 31u);
-    const uint32_t p = pos_start + t;
+    const bool is_bidir = (use_sparse & HIX2_QSA_ATTN_BIDIR_BIT) != 0u;
+    const uint32_t p = (is_bidir && seq_len_total > 0u) ? (seq_len_total - 1u) : (pos_start + t);
     const uint32_t gqa_ratio = num_q_heads / num_kv_heads;
     const uint64_t pool_recs = static_cast<uint64_t>(num_kv_heads) * block_size;
     const bool blk16 = (block_size == 16u);
@@ -296,7 +297,7 @@ __device__ __forceinline__ void hix2_qwen4_qsa_attn_core_impl(
     const uint32_t R = compress_ratio;
     const bool r_pow2 = (R != 0u) && ((R & (R - 1u)) == 0u);
     const uint32_t r_shift = r_pow2 ? static_cast<uint32_t>(__builtin_ctz(R)) : 0u;
-    const bool is_sp = (use_sparse != 0u);
+    const bool is_sp = ((use_sparse & HIX2_QSA_ATTN_SPARSE_BIT) != 0u);
     const uint32_t n_sel = is_sp ? reinterpret_cast<G_CPTR(uint32_t)>(sel_counts_va)[t] : 0u;
     G_CPTR(uint32_t) sb = is_sp
         ? (reinterpret_cast<G_CPTR(uint32_t)>(sel_blocks_va) + static_cast<uint64_t>(t) * max_sel_blocks)

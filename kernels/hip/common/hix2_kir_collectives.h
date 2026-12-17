@@ -199,7 +199,7 @@ __device__ __forceinline__ void kir_p2p_twoshot_exact_body(const Hix2P2pAllReduc
         const uint32_t seq_bail = s_seq_base + 1u;
         if (b == 0u && t == 0u) {
             __atomic_store_n(seq_p, seq_bail, __ATOMIC_RELEASE);
-            p2p_announce_fast(ps, rank, world, seq_bail);
+            hix2_p2p_announce_fast<false>(ps, rank, world, seq_bail);
         }
         for (uint32_t i = gid; i < n; i += gstride) out_p[i] = in_p[i];
         return;
@@ -475,7 +475,7 @@ __device__ __forceinline__ void kir_p2p_coded_u4_body(const Hix2P2pAllReducePipe
         const uint32_t seq_bail = s_seq_base + 1u;
         if (b == 0u && t == 0u) {
             __atomic_store_n(seq_p, seq_bail, __ATOMIC_RELEASE);
-            p2p_announce_fast(ps, rank, world, seq_bail);
+            hix2_p2p_announce_fast<false>(ps, rank, world, seq_bail);
         }
         for (uint32_t i = gid; i < n; i += gstride) out_p[i] = in_p[i];
         return;
@@ -744,7 +744,7 @@ __device__ __forceinline__ void kir_p2p_wht6_body(const Hix2P2pAllReducePipeArgs
     if (s_abort != 0u) {
         if (b == 0u && t == 0u) {
             __atomic_store_n(seq_p, seq1, __ATOMIC_RELEASE);
-            p2p_announce_fast(ps, rank, world, seq1);
+            hix2_p2p_announce_fast<false>(ps, rank, world, seq1);
         }
         for (uint32_t i = gid; i < n; i += gstride) out_p[i] = in_p[i];
         return;

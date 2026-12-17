@@ -1,6 +1,7 @@
 #pragma once
 
 #include "hix2_common.h"
+#include "hix2_kir_moe_router.h"
 #include "hix2_wmma.h"
 
 __device__ __forceinline__ void hix2_apply_partial_neox_rope_128(
@@ -660,99 +661,6 @@ __device__ __forceinline__ void hix2_qwen4_idx_score_blocks_256(
     __syncthreads();
 }
 
-template <typename IdPtr, typename WtPtr>
-__device__ __forceinline__ void hix2_qwen4_router_select_reg_w32(
-    IdPtr out_ids,
-    WtPtr out_wts,
-    uint32_t ne,
-    uint32_t top_k,
-    uint32_t norm_flags,
-    uint32_t lane,
-    float (&p_reg)[8]) {
-    const uint32_t n_chunks = (ne + 31u) >> 5;
-    float max_v = -1.0e30f;
-    #pragma unroll
-    for (uint32_t j = 0u; j < 8u; ++j) {
-        const uint32_t e = j * 32u + lane;
-        const float v = (j < n_chunks && e < ne) ? p_reg[j] : -1.0e30f;
-        p_reg[j] = v;
-        max_v = fmaxf(max_v, v);
-    }
-    max_v = hix2_wave_max_f32(max_v);
-
-    float sum_exp = 0.0f;
-    #pragma unroll
-    for (uint32_t j = 0u; j < 8u; ++j) {
-        const uint32_t e = j * 32u + lane;
-        const float ex = (j < n_chunks && e < ne) ? expf(p_reg[j] - max_v) : 0.0f;
-        p_reg[j] = ex;
-        sum_exp += ex;
-    }
-    sum_exp = hix2_wave_sum_f32(sum_exp);
-    const float inv_exp = (sum_exp > 0.0f) ? (1.0f / sum_exp) : 0.0f;
-    #pragma unroll
-    for (uint32_t j = 0u; j < 8u; ++j) {
-        p_reg[j] *= inv_exp;
-    }
-
-    const bool norm_topk = (norm_flags & HIX2_QWEN4_ROUTER_NORM_BIT) != 0u;
-    const uint32_t alpha_k_raw =
-        (norm_flags & HIX2_QWEN4_ROUTER_ALPHA_K_MASK) >> HIX2_QWEN4_ROUTER_ALPHA_K_SHIFT;
-    const uint32_t alpha_k = (alpha_k_raw > ne) ? ne : alpha_k_raw;
-    const uint32_t sel_k = (alpha_k > top_k) ? alpha_k : top_k;
-
-    uint32_t used_mask = 0u;
-    float sum_r = 0.0f;
-    float sum_k = 0.0f;
-    for (uint32_t k = 0u; k < sel_k; ++k) {
-        float bv = -1.0e30f;
-        uint32_t be = 0xFFFFFFFFu;
-        #pragma unroll
-        for (uint32_t j = 0u; j < 8u; ++j) {
-            const uint32_t e = j * 32u + lane;
-            if (j < n_chunks && e < ne && ((used_mask >> j) & 1u) == 0u) {
-                const float p = p_reg[j];
-                if (p > bv || (p == bv && e < be)) {
-                    bv = p;
-                    be = e;
-                }
-            }
-        }
-        hix2_argmax_step<16>(bv, be);
-        hix2_argmax_step<8>(bv, be);
-        hix2_argmax_step<4>(bv, be);
-        hix2_argmax_step<2>(bv, be);
-        hix2_argmax_step<1>(bv, be);
-        if ((be & 31u) == lane && (be >> 5) < 16u) {
-            used_mask |= (1u << (be >> 5));
-        }
-        if (lane == 0u) {
-            if (k < top_k) {
-                out_ids[k] = be;
-                out_wts[k] = bv;
-                sum_r += bv;
-            }
-            if (k < alpha_k) {
-                sum_k += bv;
-            }
-        }
-    }
-    if (lane == 0u) {
-        if (norm_topk) {
-            const float denom = (alpha_k > 0u) ? sum_k : sum_r;
-            const float inv = (denom > 0.0f) ? (1.0f / denom) : 0.0f;
-            for (uint32_t k = 0u; k < top_k; ++k) {
-                out_wts[k] *= inv;
-            }
-        } else if (alpha_k > 0u) {
-            const float alpha = (sum_k > 0.0f) ? (sum_r / sum_k) : 1.0f;
-            for (uint32_t k = 0u; k < top_k; ++k) {
-                out_wts[k] *= alpha;
-            }
-        }
-    }
-}
-
 template <bool UseRegFastPath = true, typename IdPtr, typename WtPtr>
 __device__ __forceinline__ void hix2_qwen4_router_select_wave0_ptrs(
     IdPtr out_ids,
@@ -762,101 +670,8 @@ __device__ __forceinline__ void hix2_qwen4_router_select_wave0_ptrs(
     uint32_t norm_topk_prob,
     uint32_t lane,
     float* s_logits) {
-    if constexpr (UseRegFastPath) {
-        if (ne <= 256u) {
-            const uint32_t n_chunks = (ne + 31u) >> 5;
-            float p_reg[8];
-            #pragma unroll
-            for (uint32_t j = 0u; j < 8u; ++j) {
-                const uint32_t e = j * 32u + lane;
-                p_reg[j] = (j < n_chunks && e < ne) ? s_logits[e] : -1.0e30f;
-            }
-            hix2_qwen4_router_select_reg_w32(
-                out_ids, out_wts, ne, top_k, norm_topk_prob, lane, p_reg);
-            return;
-        }
-    }
-
-    const uint32_t n_chunks = (ne + 31u) >> 5;
-    float max_v = -1.0e30f;
-    for (uint32_t j = 0u; j < n_chunks; ++j) {
-        const uint32_t e = j * 32u + lane;
-        if (e < ne) max_v = fmaxf(max_v, s_logits[e]);
-    }
-    max_v = hix2_wave_max_f32(max_v);
-
-    float sum_exp = 0.0f;
-    for (uint32_t j = 0u; j < n_chunks; ++j) {
-        const uint32_t e = j * 32u + lane;
-        if (e < ne) {
-            const float ex = expf(s_logits[e] - max_v);
-            s_logits[e] = ex;
-            sum_exp += ex;
-        }
-    }
-    sum_exp = hix2_wave_sum_f32(sum_exp);
-    const float inv_exp = (sum_exp > 0.0f) ? (1.0f / sum_exp) : 0.0f;
-    for (uint32_t j = 0u; j < n_chunks; ++j) {
-        const uint32_t e = j * 32u + lane;
-        if (e < ne) s_logits[e] *= inv_exp;
-    }
-
-    const bool norm_topk = (norm_topk_prob & HIX2_QWEN4_ROUTER_NORM_BIT) != 0u;
-    const uint32_t alpha_k_raw =
-        (norm_topk_prob & HIX2_QWEN4_ROUTER_ALPHA_K_MASK) >> HIX2_QWEN4_ROUTER_ALPHA_K_SHIFT;
-    const uint32_t alpha_k = (alpha_k_raw > ne) ? ne : alpha_k_raw;
-    const uint32_t sel_k = (alpha_k > top_k) ? alpha_k : top_k;
-
-    uint32_t used_mask = 0u;
-    float sum_r = 0.0f;
-    float sum_k = 0.0f;
-    for (uint32_t k = 0u; k < sel_k; ++k) {
-        float bv = -1.0e30f;
-        uint32_t be = 0xFFFFFFFFu;
-        for (uint32_t j = 0u; j < n_chunks; ++j) {
-            const uint32_t e = j * 32u + lane;
-            if (e < ne && ((used_mask >> j) & 1u) == 0u) {
-                const float p = s_logits[e];
-                if (p > bv || (p == bv && e < be)) {
-                    bv = p;
-                    be = e;
-                }
-            }
-        }
-        hix2_argmax_step<16>(bv, be);
-        hix2_argmax_step<8>(bv, be);
-        hix2_argmax_step<4>(bv, be);
-        hix2_argmax_step<2>(bv, be);
-        hix2_argmax_step<1>(bv, be);
-        if ((be & 31u) == lane && (be >> 5) < 16u) {
-            used_mask |= (1u << (be >> 5));
-        }
-        if (lane == 0u) {
-            const float w_sel = s_logits[be];
-            if (k < top_k) {
-                out_ids[k] = be;
-                out_wts[k] = w_sel;
-                sum_r += w_sel;
-            }
-            if (k < alpha_k) {
-                sum_k += w_sel;
-            }
-        }
-    }
-    if (lane == 0u) {
-        if (norm_topk) {
-            const float denom = (alpha_k > 0u) ? sum_k : sum_r;
-            const float inv = (denom > 0.0f) ? (1.0f / denom) : 0.0f;
-            for (uint32_t k = 0u; k < top_k; ++k) {
-                out_wts[k] *= inv;
-            }
-        } else if (alpha_k > 0u) {
-            const float alpha = (sum_k > 0.0f) ? (sum_r / sum_k) : 1.0f;
-            for (uint32_t k = 0u; k < top_k; ++k) {
-                out_wts[k] *= alpha;
-            }
-        }
-    }
+    hix2_kir_moe_router::softmax_topk_lds_wave32<UseRegFastPath>(
+        s_logits, out_ids, out_wts, ne, top_k, norm_topk_prob, lane);
 }
 
 template <bool UseRegFastPath = true>

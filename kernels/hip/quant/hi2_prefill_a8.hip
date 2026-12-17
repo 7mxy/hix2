@@ -1,5 +1,6 @@
 #include "hix2_abi.h"
 #include "hix2_fwht.h"
+#include "hix2_kir_moe_router.h"
 #include "hix2_moe_sort.h"
 #include "hix2_wmma.h"
 
@@ -34,45 +35,8 @@ __device__ __forceinline__ void hix2_router_topk_select_row(
     uint32_t tk,
     uint32_t lane,
     float route_scale) {
-    uint32_t used_mask = 0u;
-    float sum_w = 0.0f;
-    const uint32_t n_chunks = (ne + 31u) >> 5;
-    for (uint32_t k = 0u; k < tk; ++k) {
-        float bv = -1.0e30f;
-        uint32_t be = 0xFFFFFFFFu;
-        for (uint32_t j = 0u; j < n_chunks; ++j) {
-            const uint32_t e = j * 32u + lane;
-            if (e < ne && ((used_mask >> j) & 1u) == 0u) {
-                const float sb = s_sc[e] + bias[e];
-                if (sb > bv || (sb == bv && e < be)) {
-                    bv = sb;
-                    be = e;
-                }
-            }
-        }
-        #pragma unroll
-        for (int mask = 16; mask >= 1; mask >>= 1) {
-            const float ob = (mask == 16) ? shfl_xor_f32<16>(bv) : ((mask == 8) ? shfl_xor_f32<8>(bv) : ((mask == 4) ? shfl_xor_f32<4>(bv) : ((mask == 2) ? shfl_xor_f32<2>(bv) : shfl_xor_f32<1>(bv))));
-            const uint32_t oe = (mask == 16) ? shfl_xor_u32<16>(be) : ((mask == 8) ? shfl_xor_u32<8>(be) : ((mask == 4) ? shfl_xor_u32<4>(be) : ((mask == 2) ? shfl_xor_u32<2>(be) : shfl_xor_u32<1>(be))));
-            if (ob > bv || (ob == bv && oe < be)) {
-                bv = ob;
-                be = oe;
-            }
-        }
-        if ((be & 31u) == lane && (be >> 5) < 16u) {
-            used_mask |= (1u << (be >> 5));
-        }
-        if (lane == 0u) {
-            out_ids[k] = be;
-            const float csc = s_sc[be];
-            out_wts[k] = csc;
-            sum_w += csc;
-        }
-    }
-    if (lane == 0u) {
-        const float inv_s = route_scale / (sum_w + 1.0e-20f);
-        for (uint32_t k = 0u; k < tk; ++k) out_wts[k] *= inv_s;
-    }
+    hix2_kir_moe_router::topk_select_lds_wave32<true, true>(
+        s_sc, bias, out_ids, out_wts, ne, tk, lane, 0u, route_scale);
 }
 // ---------------------------------------------------------------------------
 // 1. Batched Router TopK-8 Prefill: grid=(m_tokens, 1, 1), block=(128, 1, 1)
@@ -103,28 +67,8 @@ void hix2_moe_router_topk8_prefill(Hix2RouterPrefillArgs args) {
     }
     __syncthreads();
 
-    const bool can_w4 = ((H & 3u) == 0u) && ((args.w_router_va & 15ull) == 0ull);
-    for (uint32_t e = wave; e < ne; e += 4u) {
-        G_CPTR(float4) w_row = reinterpret_cast<G_CPTR(float4)>(
-            reinterpret_cast<G_CPTR(float)>(args.w_router_va) + static_cast<uint64_t>(e) * H);
-        float dot = 0.0f;
-        if (can_w4) {
-            const uint2* sx2 = reinterpret_cast<const uint2*>(sx);
-            for (uint32_t h4 = lane; h4 < (H >> 2); h4 += kWave) {
-                const float4 w4 = w_row[h4];
-                const uint2 xv = sx2[h4];
-                float x0, x1, x2, x3;
-                hix2_unpack_h2_word(xv.x, x0, x1);
-                hix2_unpack_h2_word(xv.y, x2, x3);
-                dot += x0 * w4.x + x1 * w4.y + x2 * w4.z + x3 * w4.w;
-            }
-        } else {
-            G_CPTR(float) wr = reinterpret_cast<G_CPTR(float)>(args.w_router_va) + static_cast<uint64_t>(e) * H;
-            for (uint32_t h = lane; h < H; h += kWave) dot += h_bits2f(sx[h]) * wr[h];
-        }
-        dot = wave_sum(dot);
-        if (lane == 0u) s_sc[e] = 1.0f / (1.0f + expf(-dot));
-    }
+    hix2_kir_moe_router::sigmoid_router_scores_wave<true>(
+        sx, args.w_router_va, s_sc, H, ne, wave, 4u, lane);
     __syncthreads();
 
     if (wave == 0u) {

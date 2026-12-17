@@ -2,6 +2,7 @@
 // Replaces ~140 AQL dispatches + ~100 full-GPU drains + P2P sync launches per
 // k=5 draft chain with a single persistent monokernel launch (up to 144 CTAs).
 
+#include "hix2_kir_w8.h"
 #include "hix2_qwen4_verify_helpers.h"
 #include "hix2_qwen4_phase_hc.h"
 
@@ -106,27 +107,7 @@ __device__ __forceinline__ bool mtp_grid_sync(uint64_t state_va) {
 }
 
 __device__ __forceinline__ float mtp_silu_f32(float x) {
-    return x / (1.0f + hw_exp2_f32(-x * HIX2_LOG2E));
-}
-
-__device__ __forceinline__ uint32_t mtp_dec_u8_pair_f16(uint32_t w_u8_4, uint32_t sel) {
-    constexpr uint32_t neg1152 = 0xE480E480u;
-    const __half2 h = __hadd2(
-        __builtin_bit_cast(__half2, hix2_v_perm_u32(0x64646464u, w_u8_4, sel)),
-        __builtin_bit_cast(__half2, neg1152));
-    return __builtin_bit_cast(uint32_t, h);
-}
-
-__device__ __forceinline__ float mtp_dot_w8_u4_x2(uint4 w4, uint4 xa, uint4 xb, float acc) {
-    acc = hix2_dot2_u32(xa.x, mtp_dec_u8_pair_f16(w4.x, 0x04010400u), acc);
-    acc = hix2_dot2_u32(xa.y, mtp_dec_u8_pair_f16(w4.x, 0x04030402u), acc);
-    acc = hix2_dot2_u32(xa.z, mtp_dec_u8_pair_f16(w4.y, 0x04010400u), acc);
-    acc = hix2_dot2_u32(xa.w, mtp_dec_u8_pair_f16(w4.y, 0x04030402u), acc);
-    acc = hix2_dot2_u32(xb.x, mtp_dec_u8_pair_f16(w4.z, 0x04010400u), acc);
-    acc = hix2_dot2_u32(xb.y, mtp_dec_u8_pair_f16(w4.z, 0x04030402u), acc);
-    acc = hix2_dot2_u32(xb.z, mtp_dec_u8_pair_f16(w4.w, 0x04010400u), acc);
-    acc = hix2_dot2_u32(xb.w, mtp_dec_u8_pair_f16(w4.w, 0x04030402u), acc);
-    return acc;
+    return hix2_kir_w8::silu_f32(x);
 }
 
 __device__ __forceinline__ float mtp_block_sum_256(float v, float* lds_red) {
@@ -318,7 +299,7 @@ __device__ __forceinline__ void mtp_phase_fc_fuse(
                 G_CPTR(uint4) wh4 = reinterpret_cast<G_CPTR(uint4)>(st->fc_hid_u8_va + static_cast<uint64_t>(row) * H);
                 float acc_e = 0.0f;
                 for (uint32_t kw = lane; kw < nw4_h; kw += 32u) {
-                    acc_e = mtp_dot_w8_u4_x2(
+                    acc_e = hix2_kir_w8::dot_w8_u4_x2(
                         hix2_load_u4_slc(we4 + kw),
                         s_u.fc.x4[kw * 2u + 0u],
                         s_u.fc.x4[kw * 2u + 1u],
@@ -340,7 +321,7 @@ __device__ __forceinline__ void mtp_phase_fc_fuse(
                                 xha = hid4[c * nv4_h + kw * 2u + 0u];
                                 xhb = hid4[c * nv4_h + kw * 2u + 1u];
                             }
-                            acc_h[c] = mtp_dot_w8_u4_x2(wvh, xha, xhb, acc_h[c]);
+                            acc_h[c] = hix2_kir_w8::dot_w8_u4_x2(wvh, xha, xhb, acc_h[c]);
                         }
                     }
                 }
@@ -555,52 +536,6 @@ __device__ __forceinline__ void mtp_phase_hc_up(
     }
 }
 
-__device__ __forceinline__ void mtp_dense_w8_stage_and_gemv(
-    uint64_t x_va,
-    uint32_t k_cols,
-    uint64_t w_u8_va,
-    uint64_t w_sc_va,
-    uint64_t out_va,
-    uint32_t n_rows,
-    uint32_t g_wave,
-    uint32_t g_waves,
-    uint32_t tid,
-    uint32_t lane) {
-    const uint32_t xv4 = k_cols >> 3;
-    const uint32_t kw4 = k_cols >> 4;
-    const bool use_lds = ((k_cols & 15u) == 0u) && (((x_va | w_u8_va) & 15ull) == 0ull) && (xv4 <= kMtpFcLdsU4Cap);
-    if (use_lds) {
-        G_CPTR(uint4) x4 = reinterpret_cast<G_CPTR(uint4)>(x_va);
-        for (uint32_t i = tid; i < xv4; i += 256u) s_u.fc.x4[i] = x4[i];
-        __syncthreads();
-        G_CPTR(float) sc_p = reinterpret_cast<G_CPTR(float)>(w_sc_va);
-        G_PTR(uint16_t) out_p = reinterpret_cast<G_PTR(uint16_t)>(out_va);
-        for (uint32_t r = g_wave; r < n_rows; r += g_waves) {
-            G_CPTR(uint4) w4 = reinterpret_cast<G_CPTR(uint4)>(w_u8_va + static_cast<uint64_t>(r) * k_cols);
-            float acc = 0.0f;
-            for (uint32_t kw = lane; kw < kw4; kw += 32u) {
-                acc = mtp_dot_w8_u4_x2(hix2_load_u4_slc(w4 + kw), s_u.fc.x4[kw * 2u + 0u], s_u.fc.x4[kw * 2u + 1u], acc);
-            }
-            acc = hix2_wave_sum_f32(acc) * sc_p[r];
-            if (lane == 0u) out_p[r] = hix2_f2h_bits(acc);
-        }
-        return;
-    }
-    G_CPTR(uint16_t) xp = reinterpret_cast<G_CPTR(uint16_t)>(x_va);
-    G_CPTR(uint8_t) wp = reinterpret_cast<G_CPTR(uint8_t)>(w_u8_va);
-    G_CPTR(float) scp = reinterpret_cast<G_CPTR(float)>(w_sc_va);
-    G_PTR(uint16_t) op = reinterpret_cast<G_PTR(uint16_t)>(out_va);
-    for (uint32_t r = g_wave; r < n_rows; r += g_waves) {
-        G_CPTR(uint8_t) wr = wp + static_cast<uint64_t>(r) * k_cols;
-        float acc = 0.0f;
-        for (uint32_t k = lane; k < k_cols; k += 32u) {
-            acc += hix2_h_bits2f(xp[k]) * static_cast<float>(static_cast<int32_t>(wr[k]) - 128);
-        }
-        acc = hix2_wave_sum_f32(acc) * scp[r];
-        if (lane == 0u) op[r] = hix2_f2h_bits(acc);
-    }
-}
-
 __device__ __forceinline__ void mtp_phase_qkv_idx_proj(
     G_CPTR(Hix2Qwen4MtpMegaState) st,
     uint32_t cta,
@@ -647,7 +582,7 @@ __device__ __forceinline__ void mtp_phase_qkv_idx_proj(
         if (use_lds) {
             G_CPTR(uint4) w4 = reinterpret_cast<G_CPTR(uint4)>(wu8 + static_cast<uint64_t>(lr) * H);
             for (uint32_t kw = lane; kw < kw4; kw += 32u) {
-                acc = mtp_dot_w8_u4_x2(hix2_load_u4_slc(w4 + kw), s_u.fc.x4[kw * 2u], s_u.fc.x4[kw * 2u + 1u], acc);
+                acc = hix2_kir_w8::dot_w8_u4_x2(hix2_load_u4_slc(w4 + kw), s_u.fc.x4[kw * 2u], s_u.fc.x4[kw * 2u + 1u], acc);
             }
         } else {
             G_CPTR(uint16_t) xp = reinterpret_cast<G_CPTR(uint16_t)>(st->blk_in_va);
@@ -1185,8 +1120,8 @@ __device__ __forceinline__ void mtp_phase_router_and_sh_gu(
             for (uint32_t kw = lane; kw < kw4; kw += 32u) {
                 const uint4 xa = s_u.fc.x4[kw * 2u + 0u];
                 const uint4 xb = s_u.fc.x4[kw * 2u + 1u];
-                acc_g = mtp_dot_w8_u4_x2(hix2_load_u4_slc(wg4 + kw), xa, xb, acc_g);
-                acc_u = mtp_dot_w8_u4_x2(hix2_load_u4_slc(wu4 + kw), xa, xb, acc_u);
+                acc_g = hix2_kir_w8::dot_w8_u4_x2(hix2_load_u4_slc(wg4 + kw), xa, xb, acc_g);
+                acc_u = hix2_kir_w8::dot_w8_u4_x2(hix2_load_u4_slc(wu4 + kw), xa, xb, acc_u);
             }
         } else {
             G_CPTR(uint16_t) xp = reinterpret_cast<G_CPTR(uint16_t)>(st->blk_in_va);
@@ -1255,8 +1190,8 @@ __device__ __forceinline__ void mtp_phase_moe_gu_and_sh_down(
                 for (uint32_t kw = lane; kw < kw4_h; kw += 32u) {
                     const uint4 xa = s_u.fc.x4[kw * 2u + 0u];
                     const uint4 xb = s_u.fc.x4[kw * 2u + 1u];
-                    acc_g = mtp_dot_w8_u4_x2(hix2_load_u4_slc(wg4 + kw), xa, xb, acc_g);
-                    acc_u = mtp_dot_w8_u4_x2(hix2_load_u4_slc(wu4 + kw), xa, xb, acc_u);
+                    acc_g = hix2_kir_w8::dot_w8_u4_x2(hix2_load_u4_slc(wg4 + kw), xa, xb, acc_g);
+                    acc_u = hix2_kir_w8::dot_w8_u4_x2(hix2_load_u4_slc(wu4 + kw), xa, xb, acc_u);
                 }
             } else {
                 G_CPTR(uint16_t) xp = reinterpret_cast<G_CPTR(uint16_t)>(st->blk_in_va);
@@ -1276,7 +1211,7 @@ __device__ __forceinline__ void mtp_phase_moe_gu_and_sh_down(
             if (can_lds) {
                 G_CPTR(uint4) w4 = reinterpret_cast<G_CPTR(uint4)>(st->sh_down_u8_va + static_cast<uint64_t>(r) * sh_inter);
                 for (uint32_t kw = lane; kw < kw4_sh; kw += 32u) {
-                    acc = mtp_dot_w8_u4_x2(
+                    acc = hix2_kir_w8::dot_w8_u4_x2(
                         hix2_load_u4_slc(w4 + kw),
                         s_u.fc.x4[xv4 + kw * 2u + 0u],
                         s_u.fc.x4[xv4 + kw * 2u + 1u],
@@ -1360,7 +1295,7 @@ __device__ __forceinline__ void mtp_phase_moe_down_combine(
                     st->exp_w2_u8_va + (static_cast<uint64_t>(eid) * H + row) * inter);
                 const uint32_t base_v4 = k * inter_v4;
                 for (uint32_t kw = lane; kw < kw4_i; kw += 32u) {
-                    acc = mtp_dot_w8_u4_x2(
+                    acc = hix2_kir_w8::dot_w8_u4_x2(
                         hix2_load_u4_slc(w4 + kw),
                         s_u.moe_dn.gu4[base_v4 + kw * 2u + 0u],
                         s_u.moe_dn.gu4[base_v4 + kw * 2u + 1u],
@@ -1864,10 +1799,11 @@ __device__ __forceinline__ void mtp_draft_mega_body(Hix2Qwen4MtpMegaStepArgs arg
             MTP_PHASE_CTA_TID;
             const uint32_t wave = tid >> 5;
             const uint32_t lane = tid & 31u;
-            mtp_dense_w8_stage_and_gemv(
+            hix2_kir_w8::dense_w8_stage_and_gemv(
                 st->qsa_attn_out_va, st->num_q_heads * st->head_dim,
                 st->o_u8_va, st->o_sc_va, st->sub_out_va, st->hidden_size,
-                cta * 8u + wave, mega_ctas * 8u, tid, lane);
+                cta * 8u + wave, mega_ctas * 8u, tid, lane,
+                s_u.fc.x4, kMtpFcLdsU4Cap);
             if constexpr (IS_TP) {
                 if (tid == 0u) s_meta.ar_ret_ph = 12u;
                 next_ph = 23u;

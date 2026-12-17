@@ -25,11 +25,11 @@ __device__ __forceinline__ void mtp_moe_gate_up_swiglu_impl(
     const uint32_t tid = static_cast<uint32_t>(threadIdx.x);
     const uint32_t wave = tid >> 5;
     const uint32_t lane = tid & 31u;
-    const uint32_t row = static_cast<uint32_t>(blockIdx.x) * 2u + wave;
+    const uint32_t row = hix2_readfirst_u32(static_cast<uint32_t>(blockIdx.x) * 2u + wave);
     if (row >= inter_size) return;
 
     const uint32_t tok = pair / top_k;
-    const uint32_t eid = reinterpret_cast<G_CPTR(uint32_t)>(router_ids_va)[pair];
+    const uint32_t eid = hix2_readfirst_u32(reinterpret_cast<G_CPTR(uint32_t)>(router_ids_va)[pair]);
     const uint64_t H = hidden_size;
     const uint64_t inter = inter_size;
     G_CPTR(uint16_t) x_row = reinterpret_cast<G_CPTR(uint16_t)>(x_va) + static_cast<uint64_t>(tok) * H;
@@ -56,6 +56,7 @@ __device__ __forceinline__ void mtp_moe_gate_up_swiglu_impl(
                 const uint4 xb0 = x4[kw * 2u + 1u];
                 acc_g = hix2_kir_w8::dot_w8_u4_x2(gv0, xa0, xb0, acc_g);
                 acc_u = hix2_kir_w8::dot_w8_u4_x2(uv0, xa0, xb0, acc_u);
+                __builtin_amdgcn_sched_barrier(0);
                 const uint4 gv1 = hix2_kir_w8::load_u4_slc(wg4 + kw + 32u);
                 const uint4 uv1 = hix2_kir_w8::load_u4_slc(wu4 + kw + 32u);
                 const uint4 xa1 = x4[(kw + 32u) * 2u + 0u];

@@ -188,10 +188,21 @@ pub const Qwen4Engine = struct {
             }
             break :blk_df true;
         };
+        const verify_m8_ok: bool = if (m_tokens <= 6) true else blk_m8: {
+            const w0 = &(self.verify_mega_worker orelse break :blk_m8 false);
+            if (!w0.supportsVerifyM8()) break :blk_m8 false;
+            const n_peers: usize = @as(usize, @intCast(@max(@as(u32, 1), self.tp_world))) - 1;
+            for (0..n_peers) |pi| {
+                const wp = &(self.peer_verify_mega_workers[pi] orelse break :blk_m8 false);
+                if (!wp.supportsVerifyM8()) break :blk_m8 false;
+            }
+            break :blk_m8 true;
+        };
         return self.verify_mega_worker != null and
             self.supportsMegakernelModel() and
             self.cfg.max_chunk >= m_tokens and
             m_tokens <= max_m and
+            verify_m8_ok and
             uniq_aux_layers and
             (@as(usize, self.w.mc.num_experts_per_tok) * m_tokens <= abi.HIX2_QWEN4_VERIFY_MAX_UNIQ_EXPERTS) and
             sl.mrope_pos.len == 0 and
@@ -1490,6 +1501,7 @@ pub const Qwen4Engine = struct {
                         .moe_layer_m8_k = if (dual_m8) moe_layer_m8_k else zero_k,
                         .moe_layer_prof_m8_k = if (dual_m8) moe_layer_prof_m8_k else zero_k,
                         .split_moe_eligible = split_moe_eligible,
+                        .primary_m8 = primary_m8,
                     },
                 );
                 if (r == 0) self.verify_mega_worker = vmw else self.peer_verify_mega_workers[r - 1] = vmw;

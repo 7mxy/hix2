@@ -892,7 +892,7 @@ pub const MtpRuntime = struct {
             MAX_MTP_DRAFT
         else
             5;
-        var max_draft_eff: u32 = @min(@as(u32, 5), max_supported_draft);
+        var max_draft_eff: u32 = max_supported_draft;
         if (std.c.getenv("HIX2_MTP_MAX_DRAFT")) |raw_md| {
             const parsed = std.fmt.parseInt(u32, std.mem.sliceTo(raw_md, 0), 10) catch max_draft_eff;
             max_draft_eff = @min(max_supported_draft, @max(@as(u32, 1), parsed));
@@ -3639,7 +3639,7 @@ pub const MtpRuntime = struct {
         const can_k0_verify_tail = (!k0_verify and
             max_room == 1 and
             engine.supportsVerifyMegakernelForSlot(sl, 1));
-        if (max_room == 0 or (!k0_verify and max_room <= 1 and !can_k0_verify_tail) or sl.processed_pos + MAX_VERIFY_ROWS + 2 >= engine.cfg.max_seq_len) return false;
+        if (max_room == 0 or (!k0_verify and max_room <= 1 and !can_k0_verify_tail) or sl.processed_pos + (@as(usize, self.max_draft_cap) + 1) + 2 >= engine.cfg.max_seq_len) return false;
 
         const zero_replay = engine.supportsVerifyMegakernelForSlot(sl, self.max_draft_cap + 1) or slotSupportsBankedVerify(engine, sl);
         const k_draft: usize = if (k0_verify or max_room <= 1)
@@ -3831,6 +3831,19 @@ pub const MtpRuntime = struct {
 
         const local_pos_before: usize = if (k0_verify) pos_before else pos_before - ms.pos_offset;
 
+        // Ensure target KV capacity for `ver_n = k_draft + 1` tokens before mutating draft state/ring.
+        const ver_n: usize = k_draft + 1;
+        if (engine.kv_pager) |_| {
+            const cur_blks = (pos_before + RadixMod.BLOCK_SIZE - 1) / RadixMod.BLOCK_SIZE;
+            const end_blks = (pos_before + ver_n + RadixMod.BLOCK_SIZE - 1) / RadixMod.BLOCK_SIZE;
+            const need = end_blks -| cur_blks;
+            if (need > 0) {
+                const ok = try engine.ensureKvBudgetForSlot(need, sl.slot_idx);
+                if (!ok) return false;
+                try engine.ensureRangeAllRanks(sl.slot_idx, pos_before, ver_n);
+            }
+        }
+
         const use_chain_graph = (k_draft > 1) and engine.cfg.enable_graphs and !is_stoch and
             (self.ranks[0].qsa_kvstream == null) and (k_draft - 1 <= MAX_MTP_DRAFT);
 
@@ -3907,19 +3920,6 @@ pub const MtpRuntime = struct {
         }
 
         const t_after_draft = if (prof_mtp) util.common.nowNs() else 0;
-
-        // 3. Ensure target KV capacity for `ver_n = k_draft + 1` tokens at `pos_before`.
-        const ver_n: usize = k_draft + 1;
-        if (engine.kv_pager) |_| {
-            const cur_blks = (pos_before + RadixMod.BLOCK_SIZE - 1) / RadixMod.BLOCK_SIZE;
-            const end_blks = (pos_before + ver_n + RadixMod.BLOCK_SIZE - 1) / RadixMod.BLOCK_SIZE;
-            const need = end_blks -| cur_blks;
-            if (need > 0) {
-                const ok = try engine.ensureKvBudgetForSlot(need, sl.slot_idx);
-                if (!ok) return false;
-                try engine.ensureRangeAllRanks(sl.slot_idx, pos_before, ver_n);
-            }
-        }
 
         const use_verify_mega: bool = engine.supportsVerifyMegakernelForSlot(sl, ver_n) and
             ver_n >= (if (k0_verify or can_k0_verify_tail) @as(usize, 1) else @as(usize, 2));
@@ -4326,7 +4326,7 @@ pub const MtpRuntime = struct {
                 const next_rem_seq: usize = engine.cfg.max_seq_len -| (sl.history.items.len + 1);
                 const next_max_room: usize = @min(next_rem_toks, next_rem_seq);
                 const next_zero_replay = engine.supportsVerifyMegakernelForSlot(sl, self.max_draft_cap + 1) or slotSupportsBankedVerify(engine, sl);
-                const next_k: usize = if (next_max_room <= 1 or sl.processed_pos + MAX_VERIFY_ROWS + 2 >= engine.cfg.max_seq_len)
+                const next_k: usize = if (next_max_room <= 1 or sl.processed_pos + (@as(usize, self.max_draft_cap) + 1) + 2 >= engine.cfg.max_seq_len)
                     0
                 else
                     @intCast(ms.selectAdaptiveK(1, self.max_draft_cap, next_zero_replay, next_max_room));
@@ -4457,7 +4457,7 @@ pub const MtpRuntime = struct {
             const rem_toks: usize = sl.sampling.max_tokens -| sl.generated_count;
             const rem_seq: usize = engine.cfg.max_seq_len -| (sl.history.items.len + 1);
             const max_room: usize = @min(rem_toks, rem_seq);
-            if (max_room <= 1 or sl.processed_pos + MAX_VERIFY_ROWS + 2 >= engine.cfg.max_seq_len) return false;
+            if (max_room <= 1 or sl.processed_pos + (@as(usize, self.max_draft_cap) + 1) + 2 >= engine.cfg.max_seq_len) return false;
         }
 
         try self.syncAllDirtyBankToLive(engine);

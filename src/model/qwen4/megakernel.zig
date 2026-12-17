@@ -385,6 +385,7 @@ pub const VerifyBuildConfig = struct {
     moe_layer_m8_k: hal.KernelDesc = std.mem.zeroes(hal.KernelDesc),
     moe_layer_prof_m8_k: hal.KernelDesc = std.mem.zeroes(hal.KernelDesc),
     split_moe_eligible: bool = true,
+    primary_m8: bool = false,
 };
 
 pub const VerifyStepOut = struct {
@@ -820,6 +821,24 @@ pub const Qwen4MegaWorker = struct {
         self.worker_active = true;
     }
 
+    fn submitVerifyKernel(
+        self: *Qwen4VerifyMegaWorker,
+        kernel: hal.KernelDesc,
+        ctas: u32,
+        state_va: u64,
+    ) !void {
+        const launch_args = abi.Hix2Qwen4VerifyLaunchArgs{ .state_va = state_va };
+        try self.device.submitKernel(
+            self.q,
+            kernel,
+            .{ ctas, 1, 1 },
+            .{ 256, 1, 1 },
+            0,
+            std.mem.asBytes(&launch_args),
+            &self.worker_sig,
+        );
+    }
+
     pub fn submitStep(
         self: *Qwen4MegaWorker,
         token_id: u32,
@@ -1133,11 +1152,16 @@ pub const Qwen4VerifyMegaWorker = struct {
     worker_active: bool = false,
     profile_enabled: bool = false,
     specialized: bool = false,
+    primary_m8: bool = false,
     next_seq: u64 = 1,
     steps_executed: u64 = 0,
     session_steps_executed: u64 = 0,
     last_launched_m: u32 = 0,
     max_m_executed: u32 = 0,
+
+    pub fn supportsVerifyM8(self: *const Qwen4VerifyMegaWorker) bool {
+        return self.primary_m8 or self.split_graph_m8 != null or self.verify_m8_k.symbol_ptr != 0;
+    }
 
     pub fn init(
         allocator: std.mem.Allocator,
@@ -1483,6 +1507,7 @@ pub const Qwen4VerifyMegaWorker = struct {
             .state_slice = state_slice,
             .profile_enabled = profile_enabled,
             .specialized = specialized,
+            .primary_m8 = cfg.primary_m8,
         };
     }
 
@@ -1524,6 +1549,7 @@ pub const Qwen4VerifyMegaWorker = struct {
         tokens: [abi.HIX2_QWEN4_VERIFY_MAX_M]u32,
     ) void {
         std.debug.assert(m_tokens >= 1 and m_tokens <= abi.HIX2_QWEN4_VERIFY_MAX_M);
+        pkt.status = abi.HIX2_QWEN4_STEP_STATUS_OK;
         pkt.m_tokens = @intCast(m_tokens);
         pkt.slot_idx = slot_idx;
         pkt.pos_start = pos_start;
@@ -1538,6 +1564,24 @@ pub const Qwen4VerifyMegaWorker = struct {
         for (0..abi.HIX2_QWEN4_VERIFY_MAX_M) |ti| {
             pkt.tokens[ti] = tokens[ti];
         }
+    }
+
+    fn submitVerifyKernel(
+        self: *Qwen4VerifyMegaWorker,
+        kernel: hal.KernelDesc,
+        ctas: u32,
+        state_va: u64,
+    ) !void {
+        const launch_args = abi.Hix2Qwen4VerifyLaunchArgs{ .state_va = state_va };
+        try self.device.submitKernel(
+            self.q,
+            kernel,
+            .{ ctas, 1, 1 },
+            .{ 256, 1, 1 },
+            0,
+            std.mem.asBytes(&launch_args),
+            &self.worker_sig,
+        );
     }
 
     pub fn submitStep(
@@ -1595,46 +1639,23 @@ pub const Qwen4VerifyMegaWorker = struct {
         @atomicStore(u64, @as(*u64, @ptrCast(@volatileCast(&pkt.seq))), seq, .release);
 
         if (m_tokens > 6) {
-            if (self.split_graph_m8) |*sg8| {
+            if (self.primary_m8) {
+                if (self.split_graph) |*sg| {
+                    try self.device.replayGraph(self.q, sg, &self.worker_sig);
+                } else {
+                    try self.submitVerifyKernel(self.verify_k, self.mega_ctas, self.state_slice.va);
+                }
+            } else if (self.split_graph_m8) |*sg8| {
                 try self.device.replayGraph(self.q, sg8, &self.worker_sig);
-            } else if (self.split_graph) |*sg| {
-                try self.device.replayGraph(self.q, sg, &self.worker_sig);
             } else if (self.verify_m8_k.symbol_ptr != 0) {
-                const launch_args = abi.Hix2Qwen4VerifyLaunchArgs{ .state_va = self.state_m8_va };
-                try self.device.submitKernel(
-                    self.q,
-                    self.verify_m8_k,
-                    .{ self.mega_ctas_m8, 1, 1 },
-                    .{ 256, 1, 1 },
-                    0,
-                    std.mem.asBytes(&launch_args),
-                    &self.worker_sig,
-                );
+                try self.submitVerifyKernel(self.verify_m8_k, self.mega_ctas_m8, self.state_m8_va);
             } else {
-                const launch_args = abi.Hix2Qwen4VerifyLaunchArgs{ .state_va = self.state_slice.va };
-                try self.device.submitKernel(
-                    self.q,
-                    self.verify_k,
-                    .{ self.mega_ctas, 1, 1 },
-                    .{ 256, 1, 1 },
-                    0,
-                    std.mem.asBytes(&launch_args),
-                    &self.worker_sig,
-                );
+                return error.VerifyM8Unavailable;
             }
         } else if (self.split_graph) |*sg| {
             try self.device.replayGraph(self.q, sg, &self.worker_sig);
         } else {
-            const launch_args = abi.Hix2Qwen4VerifyLaunchArgs{ .state_va = self.state_slice.va };
-            try self.device.submitKernel(
-                self.q,
-                self.verify_k,
-                .{ self.mega_ctas, 1, 1 },
-                .{ 256, 1, 1 },
-                0,
-                std.mem.asBytes(&launch_args),
-                &self.worker_sig,
-            );
+            try self.submitVerifyKernel(self.verify_k, self.mega_ctas, self.state_slice.va);
         }
         return seq;
     }
@@ -1679,7 +1700,7 @@ pub const Qwen4VerifyMegaWorker = struct {
 
     pub fn readBarrierAbort(self: *const Qwen4VerifyMegaWorker) bool {
         var buf: [abi.HIX2_MEGA_SYNC_BYTES]u8 = @splat(0);
-        const regions: [6]usize = .{ 0, 3072, 6144, 9216, 12288, 15360 };
+        const regions: [8]usize = .{ 0, 1024, 3072, 6144, 9216, 10240, 12288, 15360 };
         for (regions) |reg_off| {
             if (self.barrier_gen_slice.size < reg_off + buf.len) continue;
             self.mega_arena.copyOut(self.device, &buf, .{

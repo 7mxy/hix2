@@ -51,6 +51,9 @@ comptime {
     if (@sizeOf(abi.Hix2VocabHeadQuantArgs) != 56) @compileError("Hix2VocabHeadQuantArgs size mismatch");
     if (@sizeOf(abi.Hix2VocabHeadGemmArgs) != 80) @compileError("Hix2VocabHeadGemmArgs size mismatch");
     if (@sizeOf(abi.Hix2VocabHeadGatherArgs) != 48) @compileError("Hix2VocabHeadGatherArgs size mismatch");
+    if (@sizeOf(abi.Hix2Dflash2ConvAddRmsNormArgs) != 80) @compileError("Hix2Dflash2ConvAddRmsNormArgs size mismatch");
+    if (@sizeOf(abi.Hix2Dflash2ConvW8GemmArgs) != 88) @compileError("Hix2Dflash2ConvW8GemmArgs size mismatch");
+    if (@sizeOf(abi.Hix2Dflash2ConvF16GemmArgs) != 88) @compileError("Hix2Dflash2ConvF16GemmArgs size mismatch");
     if (@sizeOf(abi.Hix2Qwen4QsaPrepArgs) != 152) @compileError("Hix2Qwen4QsaPrepArgs size mismatch");
     if (@sizeOf(abi.Hix2Qwen4QsaIdxPrepArgs) != 96) @compileError("Hix2Qwen4QsaIdxPrepArgs size mismatch");
     if (@sizeOf(abi.Hix2Qwen4VitGemmArgs) != 64) @compileError("Hix2Qwen4VitGemmArgs size mismatch");
@@ -59,6 +62,8 @@ comptime {
     if (@sizeOf(abi.Hix2Qwen4VitAttnArgs) != 48) @compileError("Hix2Qwen4VitAttnArgs size mismatch");
     if (@sizeOf(abi.Hix2Qwen4EmbedInjectArgs) != 32) @compileError("Hix2Qwen4EmbedInjectArgs size mismatch");
     if (@sizeOf(abi.Hix2Qwen4QsaIdxTopkArgs) != 72) @compileError("Hix2Qwen4QsaIdxTopkArgs size mismatch");
+    if (@sizeOf(abi.Hix2Qwen4RouterTopk8Args) != 56) @compileError("Hix2Qwen4RouterTopk8Args size mismatch");
+    if (@sizeOf(abi.Hix2Qwen4MoeCombineArgs) != 64) @compileError("Hix2Qwen4MoeCombineArgs size mismatch");
     if (@sizeOf(abi.Hix2Qwen4QsaAttnArgs) != 112) @compileError("Hix2Qwen4QsaAttnArgs size mismatch");
     if (@sizeOf(abi.Hix2Qwen4QsaAttnSplitArgs) != 120) @compileError("Hix2Qwen4QsaAttnSplitArgs size mismatch");
     if (@sizeOf(abi.Hix2Qwen4QsaAttnReduceArgs) != 48) @compileError("Hix2Qwen4QsaAttnReduceArgs size mismatch");
@@ -220,16 +225,23 @@ pub const Qwen4Kernels = struct {
     gdn_conv_state_commit: hal.KernelDesc,
     gdn_step: hal.KernelDesc,
     gdn_recurrence: hal.KernelDesc,
+    gdn_recurrence_nt: hal.KernelDesc,
     gdn_recurrence_batched: hal.KernelDesc,
+    gdn_recurrence_batched_nt: hal.KernelDesc,
     gdn_recurrence_banked: hal.KernelDesc,
+    gdn_recurrence_banked_nt: hal.KernelDesc,
     gdn_norm_gate: hal.KernelDesc,
     gdn_norm_gate_fwht: hal.KernelDesc,
     gdn_rec_norm_gate_fwht: hal.KernelDesc,
+    gdn_rec_norm_gate_fwht_nt: hal.KernelDesc,
     gdn_rec_norm_gate_fwht_banked: hal.KernelDesc,
+    gdn_rec_norm_gate_fwht_banked_nt: hal.KernelDesc,
     gdn_chunk_prep_16: hal.KernelDesc,
     gdn_chunk_prep_32: hal.KernelDesc,
     gdn_chunk_scan_16: hal.KernelDesc,
+    gdn_chunk_scan_16_nt: hal.KernelDesc,
     gdn_chunk_scan_32: hal.KernelDesc,
+    gdn_chunk_scan_32_nt: hal.KernelDesc,
     // QSA
     qsa_prep: hal.KernelDesc,
     qsa_idx_prep: hal.KernelDesc,
@@ -541,6 +553,9 @@ pub const DFlash2Kernels = struct {
     w8_gemm: hal.KernelDesc,
     f16_gemm: hal.KernelDesc,
     grouped_conv: hal.KernelDesc,
+    conv_add_rmsnorm: hal.KernelDesc,
+    conv_w8_gemm: hal.KernelDesc,
+    conv_f16_gemm: hal.KernelDesc,
     ctx_kv_prep: hal.KernelDesc,
     qk_prep: hal.KernelDesc,
     attn: hal.KernelDesc,
@@ -728,16 +743,23 @@ pub fn loadQwen4KernelsForDevEx(
         .gdn_conv_state_commit = try device.getKernel(gdn_mod, "hix2_qwen4_gdn_conv_state_commit_f16"),
         .gdn_step = try device.getKernel(gdn_mod, "hix2_qwen4_gdn_step_f32"),
         .gdn_recurrence = try device.getKernel(gdn_mod, "hix2_qwen4_gdn_recurrence_f32"),
+        .gdn_recurrence_nt = try device.getKernel(gdn_mod, "hix2_qwen4_gdn_recurrence_nt_f32"),
         .gdn_recurrence_batched = try device.getKernel(gdn_mod, "hix2_qwen4_gdn_recurrence_batched_f32"),
+        .gdn_recurrence_batched_nt = try device.getKernel(gdn_mod, "hix2_qwen4_gdn_recurrence_batched_nt_f32"),
         .gdn_recurrence_banked = try device.getKernel(gdn_mod, "hix2_qwen4_gdn_recurrence_banked_f32"),
+        .gdn_recurrence_banked_nt = try device.getKernel(gdn_mod, "hix2_qwen4_gdn_recurrence_banked_nt_f32"),
         .gdn_norm_gate = try device.getKernel(gdn_mod, "hix2_qwen4_gdn_norm_gate_f16"),
         .gdn_norm_gate_fwht = try device.getKernel(gdn_mod, "hix2_qwen4_gdn_norm_gate_fwht_i8"),
         .gdn_rec_norm_gate_fwht = try device.getKernel(gdn_mod, "hix2_qwen4_gdn_rec_norm_gate_fwht_i8"),
+        .gdn_rec_norm_gate_fwht_nt = try device.getKernel(gdn_mod, "hix2_qwen4_gdn_rec_norm_gate_fwht_nt_i8"),
         .gdn_rec_norm_gate_fwht_banked = try device.getKernel(gdn_mod, "hix2_qwen4_gdn_rec_norm_gate_fwht_banked_i8"),
+        .gdn_rec_norm_gate_fwht_banked_nt = try device.getKernel(gdn_mod, "hix2_qwen4_gdn_rec_norm_gate_fwht_banked_nt_i8"),
         .gdn_chunk_prep_16 = try device.getKernel(gdn_mod, "hix2_qwen4_gdn_chunk_prep_16_f32"),
         .gdn_chunk_prep_32 = try device.getKernel(gdn_mod, "hix2_qwen4_gdn_chunk_prep_32_f32"),
         .gdn_chunk_scan_16 = try device.getKernel(gdn_mod, "hix2_qwen4_gdn_chunk_scan_16_f32"),
+        .gdn_chunk_scan_16_nt = try device.getKernel(gdn_mod, "hix2_qwen4_gdn_chunk_scan_16_nt_f32"),
         .gdn_chunk_scan_32 = try device.getKernel(gdn_mod, "hix2_qwen4_gdn_chunk_scan_32_f32"),
+        .gdn_chunk_scan_32_nt = try device.getKernel(gdn_mod, "hix2_qwen4_gdn_chunk_scan_32_nt_f32"),
         .qsa_prep = try device.getKernel(qsa_mod, "hix2_qwen4_qsa_prep_f16"),
         .qsa_idx_prep = try device.getKernel(qsa_mod, "hix2_qwen4_qsa_idx_prep_f16"),
         .qsa_idx_prep_prefill = try device.getKernel(qsa_mod, "hix2_qwen4_qsa_idx_prep_prefill_f16"),
@@ -920,6 +942,9 @@ pub fn loadQwen4KernelsForDevEx(
             .w8_gemm = try device.getKernel(df2_mod, "hix2_dflash2_w8_gemm"),
             .f16_gemm = try device.getKernel(df2_mod, "hix2_dflash2_f16_gemm"),
             .grouped_conv = try device.getKernel(df2_mod, "hix2_dflash2_grouped_conv_f16"),
+            .conv_add_rmsnorm = try device.getKernel(df2_mod, "hix2_dflash2_conv_add_rmsnorm_f32_to_f16"),
+            .conv_w8_gemm = try device.getKernel(df2_mod, "hix2_dflash2_conv_w8_gemm"),
+            .conv_f16_gemm = try device.getKernel(df2_mod, "hix2_dflash2_conv_f16_gemm"),
             .ctx_kv_prep = try device.getKernel(df2_mod, "hix2_dflash2_ctx_kv_prep_f16"),
             .qk_prep = try device.getKernel(df2_mod, "hix2_dflash2_qk_prep_f16"),
             .attn = try device.getKernel(df2_mod, "hix2_dflash2_attn_f16"),

@@ -523,6 +523,10 @@ struct Hix2Qwen4RouterSelectArgs {
     uint32_t pad2;
 };
 
+#define HIX2_QWEN4_GDN_UPDATE_BIT    (1u << 0)
+#define HIX2_QWEN4_GDN_NT_STATE_BIT  (1u << 1)
+#define HIX2_QWEN4_GDN_BANK_NT_BIT   (1u << 16)
+
 struct Hix2Qwen4GdnRecurrenceArgs {
     uint64_t qkv_va;
     uint64_t a_va;
@@ -1854,6 +1858,62 @@ struct Hix2Dflash2TpTopkMergeArgs {
     uint32_t top_k;
 };
 
+struct Hix2Dflash2ConvAddRmsNormArgs {
+    uint64_t x_va;
+    uint64_t delta_va;
+    uint64_t base_va;
+    uint64_t resid_f32_va;
+    uint64_t norm_w_va;
+    uint64_t out_f16_va;
+    uint32_t m_tokens;
+    uint32_t hidden_size;
+    uint32_t block_size;
+    uint32_t group_size;
+    uint32_t delta_stride;
+    uint32_t delta_side_off;
+    float eps;
+    uint32_t pad;
+};
+
+struct Hix2Dflash2ConvW8GemmArgs {
+    uint64_t x_va;
+    uint64_t delta_va;
+    uint64_t base_va;
+    uint64_t w_u8_va;
+    uint64_t w_scale_va;
+    uint64_t out_va;
+    uint32_t m_tokens;
+    uint32_t n_rows;
+    uint32_t k_cols;
+    uint32_t ldx;
+    uint32_t ldo;
+    uint32_t block_size;
+    uint32_t group_size;
+    uint32_t delta_stride;
+    uint32_t delta_side_off;
+    uint32_t out_is_f32;
+};
+
+struct Hix2Dflash2ConvF16GemmArgs {
+    uint64_t x_va;
+    uint64_t delta_va;
+    uint64_t base_va;
+    uint64_t w_va;
+    uint64_t out_va;
+    uint32_t m_tokens;
+    uint32_t n_rows;
+    uint32_t k_cols;
+    uint32_t ldx;
+    uint32_t ldo;
+    uint32_t block_size;
+    uint32_t group_size;
+    uint32_t delta_stride;
+    uint32_t delta_side_off;
+    uint32_t out_is_f32;
+    uint32_t pad0;
+    uint32_t pad1;
+};
+
 /* weightle.ss GLP (spec_version = 3) activation steering kernel arguments.
  * Attribution: GLP specification & weightle.ss reference design by Matt Suiche (@msuiche)
  * — https://github.com/msuiche/weightless
@@ -1977,6 +2037,9 @@ static_assert(sizeof(struct Hix2Dflash2ScoreEdgesArgs) == 88, "Hix2Dflash2ScoreE
 static_assert(sizeof(struct Hix2Dflash2SelectorWalkArgs) == 48, "Hix2Dflash2SelectorWalkArgs size");
 static_assert(sizeof(struct Hix2Dflash2TpBcastArgs) == 32, "Hix2Dflash2TpBcastArgs size");
 static_assert(sizeof(struct Hix2Dflash2TpTopkMergeArgs) == 56, "Hix2Dflash2TpTopkMergeArgs size");
+static_assert(sizeof(struct Hix2Dflash2ConvAddRmsNormArgs) == 80, "Hix2Dflash2ConvAddRmsNormArgs size");
+static_assert(sizeof(struct Hix2Dflash2ConvW8GemmArgs) == 88, "Hix2Dflash2ConvW8GemmArgs size");
+static_assert(sizeof(struct Hix2Dflash2ConvF16GemmArgs) == 88, "Hix2Dflash2ConvF16GemmArgs size");
 static_assert(sizeof(struct Hix2Qwen4SteerArgs) == 56, "Hix2Qwen4SteerArgs size");
 #endif
 

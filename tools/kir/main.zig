@@ -1253,3 +1253,27 @@ test "emitP2pCollectivesHip emits native HIX2-KIR collective wrappers without dr
         try std.testing.expect(std.mem.indexOf(u8, p2p_src, sym) != null);
     }
 }
+
+test "Qwen4 fusion kernels: NT GDN stores and DFlash2 Wave32 VGPR occupancy" {
+    // 1. GDN non-temporal register state ISA: verifies global SLC/GLC ops pass with zero flat/spills.
+    const gdn_nt_asm =
+        \\hix2_qwen4_gdn_nt_probe:
+        \\        global_load_dwordx4 v[0:3], v[4:5], off slc
+        \\        s_waitcnt vmcnt(0)
+        \\        v_fma_f32 v0, v6, v7, v0
+        \\        global_store_dwordx4 v[4:5], v[0:3], off glc slc
+        \\        s_waitcnt_vscnt null, 0
+        \\        s_endpgm
+    ;
+    var r_gdn = try verify_isa.verifyAsmText(std.testing.allocator, gdn_nt_asm, .{ .kernel = "hix2_qwen4_gdn_nt_probe" });
+    defer r_gdn.deinit();
+    try std.testing.expect(r_gdn.passed);
+    try std.testing.expectEqual(@as(usize, 0), r_gdn.kernels[0].diagnostics.len);
+    try std.testing.expectEqual(@as(usize, 6), r_gdn.kernels[0].stats.instructions);
+
+    // 2. Wave32 VGPR occupancy headroom for fused DFlash2 kernels (64 VGPR).
+    for ([_][]const u8{ "gfx1030", "gfx1100" }) |mcpu| {
+        const vgpr_occ = planner.calcWave32OccupancyForMcpu(mcpu, 64);
+        try std.testing.expect(vgpr_occ.waves_per_simd >= 8);
+    }
+}

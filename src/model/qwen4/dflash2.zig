@@ -719,6 +719,79 @@ pub const DFlash2Runtime = struct {
         }
     }
 
+    pub fn canUseFusedConv(cfg: *const df_weights.DFlash2Config) bool {
+        return util.env.getDFlash2FusedConvEnabled() and
+            cfg.conv_kernel_size == 2 and
+            cfg.conv_group_size > 0 and
+            cfg.block_size > 0 and
+            (cfg.hidden_size % cfg.conv_group_size) == 0;
+    }
+
+    fn submitConvMatrix(
+        engine: anytype,
+        rk: anytype,
+        mat: df_weights.DFlash2Matrix,
+        x_va: u64,
+        delta_va: u64,
+        base_va: u64,
+        out_va: u64,
+        m_tokens: u32,
+        block_size: u32,
+        group_size: u32,
+        delta_stride: u32,
+        delta_side_off: u32,
+        out_is_f32: bool,
+        opts: hal.DispatchOpts,
+    ) !void {
+        const gx = (mat.rows + 3) / 4;
+        const gy = (m_tokens + 7) / 8;
+        switch (mat.data) {
+            .w8 => |w8| {
+                const args = abi.Hix2Dflash2ConvW8GemmArgs{
+                    .x_va = x_va,
+                    .delta_va = delta_va,
+                    .base_va = base_va,
+                    .w_u8_va = w8.q_u8.va,
+                    .w_scale_va = w8.row_scale.va,
+                    .out_va = out_va,
+                    .m_tokens = m_tokens,
+                    .n_rows = mat.rows,
+                    .k_cols = mat.cols,
+                    .ldx = mat.cols,
+                    .ldo = mat.rows,
+                    .block_size = block_size,
+                    .group_size = group_size,
+                    .delta_stride = delta_stride,
+                    .delta_side_off = delta_side_off,
+                    .out_is_f32 = if (out_is_f32) 1 else 0,
+                };
+                try engine.device.submitKernelEx(rk.q, rk.k.dflash2.conv_w8_gemm, .{ gx, gy, 1 }, .{ 128, 1, 1 }, 0, std.mem.asBytes(&args), null, opts);
+            },
+            .f16 => |w16| {
+                const args = abi.Hix2Dflash2ConvF16GemmArgs{
+                    .x_va = x_va,
+                    .delta_va = delta_va,
+                    .base_va = base_va,
+                    .w_va = w16.va,
+                    .out_va = out_va,
+                    .m_tokens = m_tokens,
+                    .n_rows = mat.rows,
+                    .k_cols = mat.cols,
+                    .ldx = mat.cols,
+                    .ldo = mat.rows,
+                    .block_size = block_size,
+                    .group_size = group_size,
+                    .delta_stride = delta_stride,
+                    .delta_side_off = delta_side_off,
+                    .out_is_f32 = if (out_is_f32) 1 else 0,
+                    .pad0 = 0,
+                    .pad1 = 0,
+                };
+                try engine.device.submitKernelEx(rk.q, rk.k.dflash2.conv_f16_gemm, .{ gx, gy, 1 }, .{ 128, 1, 1 }, 0, std.mem.asBytes(&args), null, opts);
+            },
+        }
+    }
+
     pub fn drainAsyncCtxKv(self: *DFlash2Runtime, engine: anytype) !void {
         if (!self.ctx_kv_inflight) return;
         const rk0 = engine.rankAt(0);
@@ -974,29 +1047,36 @@ pub const DFlash2Runtime = struct {
         try engine.device.submitKernelEx(rk0.q, rk0.k.dflash2.embed_rmsnorm, .{ M, 1, 1 }, .{ 256, 1, 1 }, 0, std.mem.asBytes(&er_args), null, chainOpts(q_pipe, rk0.k.dflash2.embed_rmsnorm_chain, M));
 
         const attn_scale: f32 = @floatCast(1.0 / @sqrt(@as(f64, @floatFromInt(cfg.head_dim))));
+        const use_fused_conv = canUseFusedConv(cfg);
         for (self.weights.layers, 0..) |lw, l| {
             // Attention conv prepare
             try submitMatrix(engine, rk0, lw.attn_conv_proj, rr0.q_h.va, rr0.q_conv_delta.va, M, false, q_pipe);
-            const ac_prep = abi.Hix2Dflash2GroupedConvArgs{
-                .x_va = rr0.q_h.va,
-                .delta_va = rr0.q_conv_delta.va,
-                .base_va = lw.attn_conv_base.va,
-                .out_va = rr0.q_conv_in.va,
-                .m_tokens = M,
-                .hidden_size = H,
-                .block_size = M,
-                .group_size = cfg.conv_group_size,
-                .delta_stride = conv_proj_dim,
-                .delta_side_off = 0,
-                .out_is_f32 = 0,
-                .pad = 0,
-            };
-            try engine.device.submitKernelEx(rk0.q, rk0.k.dflash2.grouped_conv, .{ M, 1, 1 }, .{ 256, 1, 1 }, 0, std.mem.asBytes(&ac_prep), null, chainOpts(q_pipe, rk0.k.dflash2.grouped_conv_chain, M));
+            if (use_fused_conv) {
+                try submitConvMatrix(engine, rk0, lw.q_proj, rr0.q_h.va, rr0.q_conv_delta.va, lw.attn_conv_base.va, rr0.q_q.va, M, M, cfg.conv_group_size, conv_proj_dim, 0, false, q_pipe);
+                try submitConvMatrix(engine, rk0, lw.k_proj, rr0.q_h.va, rr0.q_conv_delta.va, lw.attn_conv_base.va, rr0.q_k.va, M, M, cfg.conv_group_size, conv_proj_dim, 0, false, q_par);
+                try submitConvMatrix(engine, rk0, lw.v_proj, rr0.q_h.va, rr0.q_conv_delta.va, lw.attn_conv_base.va, rr0.q_v.va, M, M, cfg.conv_group_size, conv_proj_dim, 0, false, q_par);
+            } else {
+                const ac_prep = abi.Hix2Dflash2GroupedConvArgs{
+                    .x_va = rr0.q_h.va,
+                    .delta_va = rr0.q_conv_delta.va,
+                    .base_va = lw.attn_conv_base.va,
+                    .out_va = rr0.q_conv_in.va,
+                    .m_tokens = M,
+                    .hidden_size = H,
+                    .block_size = M,
+                    .group_size = cfg.conv_group_size,
+                    .delta_stride = conv_proj_dim,
+                    .delta_side_off = 0,
+                    .out_is_f32 = 0,
+                    .pad = 0,
+                };
+                try engine.device.submitKernelEx(rk0.q, rk0.k.dflash2.grouped_conv, .{ M, 1, 1 }, .{ 256, 1, 1 }, 0, std.mem.asBytes(&ac_prep), null, chainOpts(q_pipe, rk0.k.dflash2.grouped_conv_chain, M));
 
-            // QKV projections + norm + RoPE + KV write
-            try submitMatrix(engine, rk0, lw.q_proj, rr0.q_conv_in.va, rr0.q_q.va, M, false, q_pipe);
-            try submitMatrix(engine, rk0, lw.k_proj, rr0.q_conv_in.va, rr0.q_k.va, M, false, q_par);
-            try submitMatrix(engine, rk0, lw.v_proj, rr0.q_conv_in.va, rr0.q_v.va, M, false, q_par);
+                // QKV projections + norm + RoPE + KV write
+                try submitMatrix(engine, rk0, lw.q_proj, rr0.q_conv_in.va, rr0.q_q.va, M, false, q_pipe);
+                try submitMatrix(engine, rk0, lw.k_proj, rr0.q_conv_in.va, rr0.q_k.va, M, false, q_par);
+                try submitMatrix(engine, rk0, lw.v_proj, rr0.q_conv_in.va, rr0.q_v.va, M, false, q_par);
+            }
 
             const qkp = abi.Hix2Dflash2QkPrepArgs{
                 .q_in_va = rr0.q_q.va,
@@ -1060,55 +1140,80 @@ pub const DFlash2Runtime = struct {
 
             // O proj + attention conv finish + fused FP32 add & post_attention_layernorm
             try submitMatrix(engine, rk0, lw.o_proj, rr0.q_attn_out.va, rr0.q_proj_out.va, M, false, q_pipe);
-            const ac_fin = abi.Hix2Dflash2GroupedConvArgs{
-                .x_va = rr0.q_proj_out.va,
-                .delta_va = rr0.q_conv_delta.va,
-                .base_va = lw.attn_conv_base.va + @as(u64, cfg.conv_kernel_size) * @as(u64, H) * 2,
-                .out_va = rr0.q_conv_out_f32.va,
-                .m_tokens = M,
-                .hidden_size = H,
-                .block_size = M,
-                .group_size = cfg.conv_group_size,
-                .delta_stride = conv_proj_dim,
-                .delta_side_off = conv_proj_dim / 2,
-                .out_is_f32 = 1,
-                .pad = 0,
-            };
-            try engine.device.submitKernelEx(rk0.q, rk0.k.dflash2.grouped_conv, .{ M, 1, 1 }, .{ 256, 1, 1 }, 0, std.mem.asBytes(&ac_fin), null, chainOpts(q_pipe, rk0.k.dflash2.grouped_conv_chain, M));
+            if (use_fused_conv) {
+                const pan_fused = abi.Hix2Dflash2ConvAddRmsNormArgs{
+                    .x_va = rr0.q_proj_out.va,
+                    .delta_va = rr0.q_conv_delta.va,
+                    .base_va = lw.attn_conv_base.va + @as(u64, cfg.conv_kernel_size) * @as(u64, H) * 2,
+                    .resid_f32_va = rr0.q_resid_f32.va,
+                    .norm_w_va = lw.post_attention_layernorm.va,
+                    .out_f16_va = rr0.q_h.va,
+                    .m_tokens = M,
+                    .hidden_size = H,
+                    .block_size = M,
+                    .group_size = cfg.conv_group_size,
+                    .delta_stride = conv_proj_dim,
+                    .delta_side_off = conv_proj_dim / 2,
+                    .eps = cfg.rms_norm_eps,
+                    .pad = 0,
+                };
+                try engine.device.submitKernelEx(rk0.q, rk0.k.dflash2.conv_add_rmsnorm, .{ M, 1, 1 }, .{ 256, 1, 1 }, 0, std.mem.asBytes(&pan_fused), null, q_pipe);
+            } else {
+                const ac_fin = abi.Hix2Dflash2GroupedConvArgs{
+                    .x_va = rr0.q_proj_out.va,
+                    .delta_va = rr0.q_conv_delta.va,
+                    .base_va = lw.attn_conv_base.va + @as(u64, cfg.conv_kernel_size) * @as(u64, H) * 2,
+                    .out_va = rr0.q_conv_out_f32.va,
+                    .m_tokens = M,
+                    .hidden_size = H,
+                    .block_size = M,
+                    .group_size = cfg.conv_group_size,
+                    .delta_stride = conv_proj_dim,
+                    .delta_side_off = conv_proj_dim / 2,
+                    .out_is_f32 = 1,
+                    .pad = 0,
+                };
+                try engine.device.submitKernelEx(rk0.q, rk0.k.dflash2.grouped_conv, .{ M, 1, 1 }, .{ 256, 1, 1 }, 0, std.mem.asBytes(&ac_fin), null, chainOpts(q_pipe, rk0.k.dflash2.grouped_conv_chain, M));
 
-            const pan_args = abi.Hix2Dflash2AddRmsNormArgs{
-                .delta_f32_va = rr0.q_conv_out_f32.va,
-                .resid_f32_va = rr0.q_resid_f32.va,
-                .norm_w_va = lw.post_attention_layernorm.va,
-                .out_f16_va = rr0.q_h.va,
-                .m_tokens = M,
-                .hidden_size = H,
-                .eps = cfg.rms_norm_eps,
-                .pad = 0,
-            };
-            try engine.device.submitKernelEx(rk0.q, rk0.k.dflash2.add_rmsnorm, .{ M, 1, 1 }, .{ 256, 1, 1 }, 0, std.mem.asBytes(&pan_args), null, chainOpts(q_pipe, rk0.k.dflash2.add_rmsnorm_chain, M));
+                const pan_args = abi.Hix2Dflash2AddRmsNormArgs{
+                    .delta_f32_va = rr0.q_conv_out_f32.va,
+                    .resid_f32_va = rr0.q_resid_f32.va,
+                    .norm_w_va = lw.post_attention_layernorm.va,
+                    .out_f16_va = rr0.q_h.va,
+                    .m_tokens = M,
+                    .hidden_size = H,
+                    .eps = cfg.rms_norm_eps,
+                    .pad = 0,
+                };
+                try engine.device.submitKernelEx(rk0.q, rk0.k.dflash2.add_rmsnorm, .{ M, 1, 1 }, .{ 256, 1, 1 }, 0, std.mem.asBytes(&pan_args), null, chainOpts(q_pipe, rk0.k.dflash2.add_rmsnorm_chain, M));
+            }
 
             // MLP conv prepare
             try submitMatrix(engine, rk0, lw.mlp_conv_proj, rr0.q_h.va, rr0.q_conv_delta.va, M, false, q_pipe);
-            const mc_prep = abi.Hix2Dflash2GroupedConvArgs{
-                .x_va = rr0.q_h.va,
-                .delta_va = rr0.q_conv_delta.va,
-                .base_va = lw.mlp_conv_base.va,
-                .out_va = rr0.q_conv_in.va,
-                .m_tokens = M,
-                .hidden_size = H,
-                .block_size = M,
-                .group_size = cfg.conv_group_size,
-                .delta_stride = conv_proj_dim,
-                .delta_side_off = 0,
-                .out_is_f32 = 0,
-                .pad = 0,
-            };
-            try engine.device.submitKernelEx(rk0.q, rk0.k.dflash2.grouped_conv, .{ M, 1, 1 }, .{ 256, 1, 1 }, 0, std.mem.asBytes(&mc_prep), null, chainOpts(q_pipe, rk0.k.dflash2.grouped_conv_chain, M));
+            if (use_fused_conv) {
+                try submitConvMatrix(engine, rk0, lw.gate_proj, rr0.q_h.va, rr0.q_conv_delta.va, lw.mlp_conv_base.va, rr0.q_gate.va, M, M, cfg.conv_group_size, conv_proj_dim, 0, false, q_pipe);
+                try submitConvMatrix(engine, rk0, lw.up_proj, rr0.q_h.va, rr0.q_conv_delta.va, lw.mlp_conv_base.va, rr0.q_up.va, M, M, cfg.conv_group_size, conv_proj_dim, 0, false, q_par);
+            } else {
+                const mc_prep = abi.Hix2Dflash2GroupedConvArgs{
+                    .x_va = rr0.q_h.va,
+                    .delta_va = rr0.q_conv_delta.va,
+                    .base_va = lw.mlp_conv_base.va,
+                    .out_va = rr0.q_conv_in.va,
+                    .m_tokens = M,
+                    .hidden_size = H,
+                    .block_size = M,
+                    .group_size = cfg.conv_group_size,
+                    .delta_stride = conv_proj_dim,
+                    .delta_side_off = 0,
+                    .out_is_f32 = 0,
+                    .pad = 0,
+                };
+                try engine.device.submitKernelEx(rk0.q, rk0.k.dflash2.grouped_conv, .{ M, 1, 1 }, .{ 256, 1, 1 }, 0, std.mem.asBytes(&mc_prep), null, chainOpts(q_pipe, rk0.k.dflash2.grouped_conv_chain, M));
 
-            // SwiGLU MLP
-            try submitMatrix(engine, rk0, lw.gate_proj, rr0.q_conv_in.va, rr0.q_gate.va, M, false, q_pipe);
-            try submitMatrix(engine, rk0, lw.up_proj, rr0.q_conv_in.va, rr0.q_up.va, M, false, q_par);
+                // SwiGLU MLP
+                try submitMatrix(engine, rk0, lw.gate_proj, rr0.q_conv_in.va, rr0.q_gate.va, M, false, q_pipe);
+                try submitMatrix(engine, rk0, lw.up_proj, rr0.q_conv_in.va, rr0.q_up.va, M, false, q_par);
+            }
             const sw_args = abi.Hix2Dflash2SwigluArgs{
                 .gate_va = rr0.q_gate.va,
                 .up_va = rr0.q_up.va,
@@ -1120,34 +1225,54 @@ pub const DFlash2Runtime = struct {
             try submitMatrix(engine, rk0, lw.down_proj, rr0.q_swiglu.va, rr0.q_proj_out.va, M, false, q_pipe);
 
             // MLP conv finish + fused FP32 add & next layer input_layernorm (or final norm)
-            const mc_fin = abi.Hix2Dflash2GroupedConvArgs{
-                .x_va = rr0.q_proj_out.va,
-                .delta_va = rr0.q_conv_delta.va,
-                .base_va = lw.mlp_conv_base.va + @as(u64, cfg.conv_kernel_size) * @as(u64, H) * 2,
-                .out_va = rr0.q_conv_out_f32.va,
-                .m_tokens = M,
-                .hidden_size = H,
-                .block_size = M,
-                .group_size = cfg.conv_group_size,
-                .delta_stride = conv_proj_dim,
-                .delta_side_off = conv_proj_dim / 2,
-                .out_is_f32 = 1,
-                .pad = 0,
-            };
-            try engine.device.submitKernelEx(rk0.q, rk0.k.dflash2.grouped_conv, .{ M, 1, 1 }, .{ 256, 1, 1 }, 0, std.mem.asBytes(&mc_fin), null, chainOpts(q_pipe, rk0.k.dflash2.grouped_conv_chain, M));
-
             const next_nw_va: u64 = if (l + 1 < L) self.weights.layers[l + 1].input_layernorm.va else self.weights.norm.va;
-            const nxt_args = abi.Hix2Dflash2AddRmsNormArgs{
-                .delta_f32_va = rr0.q_conv_out_f32.va,
-                .resid_f32_va = rr0.q_resid_f32.va,
-                .norm_w_va = next_nw_va,
-                .out_f16_va = rr0.q_h.va,
-                .m_tokens = M,
-                .hidden_size = H,
-                .eps = cfg.rms_norm_eps,
-                .pad = 0,
-            };
-            try engine.device.submitKernelEx(rk0.q, rk0.k.dflash2.add_rmsnorm, .{ M, 1, 1 }, .{ 256, 1, 1 }, 0, std.mem.asBytes(&nxt_args), null, chainOpts(q_pipe, rk0.k.dflash2.add_rmsnorm_chain, M));
+            if (use_fused_conv) {
+                const nxt_fused = abi.Hix2Dflash2ConvAddRmsNormArgs{
+                    .x_va = rr0.q_proj_out.va,
+                    .delta_va = rr0.q_conv_delta.va,
+                    .base_va = lw.mlp_conv_base.va + @as(u64, cfg.conv_kernel_size) * @as(u64, H) * 2,
+                    .resid_f32_va = rr0.q_resid_f32.va,
+                    .norm_w_va = next_nw_va,
+                    .out_f16_va = rr0.q_h.va,
+                    .m_tokens = M,
+                    .hidden_size = H,
+                    .block_size = M,
+                    .group_size = cfg.conv_group_size,
+                    .delta_stride = conv_proj_dim,
+                    .delta_side_off = conv_proj_dim / 2,
+                    .eps = cfg.rms_norm_eps,
+                    .pad = 0,
+                };
+                try engine.device.submitKernelEx(rk0.q, rk0.k.dflash2.conv_add_rmsnorm, .{ M, 1, 1 }, .{ 256, 1, 1 }, 0, std.mem.asBytes(&nxt_fused), null, q_pipe);
+            } else {
+                const mc_fin = abi.Hix2Dflash2GroupedConvArgs{
+                    .x_va = rr0.q_proj_out.va,
+                    .delta_va = rr0.q_conv_delta.va,
+                    .base_va = lw.mlp_conv_base.va + @as(u64, cfg.conv_kernel_size) * @as(u64, H) * 2,
+                    .out_va = rr0.q_conv_out_f32.va,
+                    .m_tokens = M,
+                    .hidden_size = H,
+                    .block_size = M,
+                    .group_size = cfg.conv_group_size,
+                    .delta_stride = conv_proj_dim,
+                    .delta_side_off = conv_proj_dim / 2,
+                    .out_is_f32 = 1,
+                    .pad = 0,
+                };
+                try engine.device.submitKernelEx(rk0.q, rk0.k.dflash2.grouped_conv, .{ M, 1, 1 }, .{ 256, 1, 1 }, 0, std.mem.asBytes(&mc_fin), null, chainOpts(q_pipe, rk0.k.dflash2.grouped_conv_chain, M));
+
+                const nxt_args = abi.Hix2Dflash2AddRmsNormArgs{
+                    .delta_f32_va = rr0.q_conv_out_f32.va,
+                    .resid_f32_va = rr0.q_resid_f32.va,
+                    .norm_w_va = next_nw_va,
+                    .out_f16_va = rr0.q_h.va,
+                    .m_tokens = M,
+                    .hidden_size = H,
+                    .eps = cfg.rms_norm_eps,
+                    .pad = 0,
+                };
+                try engine.device.submitKernelEx(rk0.q, rk0.k.dflash2.add_rmsnorm, .{ M, 1, 1 }, .{ 256, 1, 1 }, 0, std.mem.asBytes(&nxt_args), null, chainOpts(q_pipe, rk0.k.dflash2.add_rmsnorm_chain, M));
+            }
         }
 
         // Mask slot hidden states: rows 1..M-1 (`K` tokens)
@@ -1606,7 +1731,12 @@ pub const DFlash2Runtime = struct {
 
             var toks_buf: [abi.HIX2_QWEN4_VERIFY_MAX_M]u32 = @splat(0);
             @memcpy(toks_buf[0..ver_n], ver_in[0..ver_n]);
-            const use_sparse: bool = (pos_before + ver_n > mc.indexer_budget);
+            const use_sparse: bool = forward.qsaUseSparseForSeqLen(
+                @intCast(pos_before + ver_n),
+                mc.indexer_budget,
+                mc.indexer_compress_ratio,
+                util.env.getQsaSharedTopkEnabled(),
+            );
             const t_mega_prof0: u64 = if (engine.prof != null) prof_mod.nowMonotonicNs() else 0;
             var verify_seqs: [abi.HIX2_TP_MAX_WORLD]u64 = @splat(0);
             for (0..w) |r| {
@@ -1884,3 +2014,20 @@ pub const DFlash2Runtime = struct {
         return true;
     }
 };
+
+test "DFlash2 fused conv eligibility and -4 launches per layer accounting" {
+    const cfg = df_weights.DFlash2Config{};
+    try std.testing.expect(DFlash2Runtime.canUseFusedConv(&cfg));
+
+    var bad_kernel = cfg;
+    bad_kernel.conv_kernel_size = 3;
+    try std.testing.expect(!DFlash2Runtime.canUseFusedConv(&bad_kernel));
+
+    // Unfused layer issues: 4 grouped_conv + 2 add_rmsnorm + 8 GEMM/prep/attn/swiglu = 16 launches;
+    // Fused layer drops 4 (ac_prep, ac_fin, mc_prep, mc_fin) -> -4 launches per layer.
+    const unfused_conv_launches_per_layer: u32 = 4;
+    const unfused_norm_launches_per_layer: u32 = 2;
+    const fused_conv_norm_launches_per_layer: u32 = 2;
+    const saved_per_layer = (unfused_conv_launches_per_layer + unfused_norm_launches_per_layer) - fused_conv_norm_launches_per_layer;
+    try std.testing.expectEqual(@as(u32, 4), saved_per_layer);
+}

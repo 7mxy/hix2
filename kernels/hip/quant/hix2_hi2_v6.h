@@ -101,7 +101,25 @@ static __constant__ const uint32_t kHix2V6Cid20Lut[8] = {
 };
 
 __device__ __forceinline__ uint32_t hix2_v6_umul24(uint32_t x, uint32_t k) {
+#if defined(__HIP_DEVICE_COMPILE__) && defined(__has_builtin)
+#if __has_builtin(__builtin_amdgcn_umul24)
+    return __builtin_amdgcn_umul24(x, k);
+#else
     return (x & 0xFFFFFFu) * (k & 0xFFFFFFu);
+#endif
+#else
+    return (x & 0xFFFFFFu) * (k & 0xFFFFFFu);
+#endif
+}
+
+__device__ __forceinline__ uint32_t hix2_v6_mad_u24(uint32_t x, uint32_t k, uint32_t c) {
+    return hix2_v6_umul24(x, k) + c;
+}
+
+// Bit-exact SWAR bias subtraction when each unsigned lane byte is < 128 and bias <= 0x80.
+// Avoids redundant `| 0x80808080u` (bit 7 is already 0, and u_i + (128 - bias_i) < 256).
+__device__ __forceinline__ uint32_t hix2_v6_swar_sub_bias_lt128(uint32_t u, uint32_t bias) {
+    return (u + (0x80808080u - bias)) ^ 0x80808080u;
 }
 
 __device__ __forceinline__ int32_t hix2_v6_sdot4(uint32_t w, uint32_t x, int32_t acc) {
@@ -296,7 +314,7 @@ __device__ __forceinline__ uint32_t hix2_v6_decode_u24_step_generic(
     if (meta.fam == 2) {
         const uint32_t c = (a & 0x0F0F0F0Fu) + ((a >> 4) & 0x0F0F0F0Fu);
         const uint32_t r = c + (fw << 2);
-        return (((r | 0x80808080u) - 0x15151515u) ^ 0x80808080u);
+        return hix2_v6_swar_sub_bias_lt128(r, 0x15151515u);
     }
 
     uint32_t va_pk = 0u, vb_pk = 0u;
@@ -629,10 +647,10 @@ __device__ __forceinline__ void hix2_v6_visit_slice_generic_g(
             const uint32_t u2 = ((w1 >> 4) & 0x0F0F0F0Fu) | ((w2 & 0x03030303u) << 4);
             const uint32_t u3 = (w2 >> 2) & 0x3F3F3F3Fu;
             fn(r_sub,
-               (((u0 | 0x80808080u) - 0x20202020u) ^ 0x80808080u),
-               (((u1 | 0x80808080u) - 0x20202020u) ^ 0x80808080u),
-               (((u2 | 0x80808080u) - 0x20202020u) ^ 0x80808080u),
-               (((u3 | 0x80808080u) - 0x20202020u) ^ 0x80808080u));
+               hix2_v6_swar_sub_bias_lt128(u0, 0x20202020u),
+               hix2_v6_swar_sub_bias_lt128(u1, 0x20202020u),
+               hix2_v6_swar_sub_bias_lt128(u2, 0x20202020u),
+               hix2_v6_swar_sub_bias_lt128(u3, 0x20202020u));
         }
         return;
     }
@@ -654,19 +672,19 @@ __device__ __forceinline__ void hix2_v6_visit_slice_generic_g(
             const uint32_t u2 = ((w1 >> 6) & 0x03030303u) | ((w2 & 0x1F1F1F1Fu) << 2);
             const uint32_t u3 = ((w2 >> 5) & 0x07070707u) | ((w3 & 0x0F0F0F0Fu) << 3);
             fn(2 * g + 0,
-               (((u0 | 0x80808080u) - 0x40404040u) ^ 0x80808080u),
-               (((u1 | 0x80808080u) - 0x40404040u) ^ 0x80808080u),
-               (((u2 | 0x80808080u) - 0x40404040u) ^ 0x80808080u),
-               (((u3 | 0x80808080u) - 0x40404040u) ^ 0x80808080u));
+               hix2_v6_swar_sub_bias_lt128(u0, 0x40404040u),
+               hix2_v6_swar_sub_bias_lt128(u1, 0x40404040u),
+               hix2_v6_swar_sub_bias_lt128(u2, 0x40404040u),
+               hix2_v6_swar_sub_bias_lt128(u3, 0x40404040u));
             const uint32_t u4 = ((w3 >> 4) & 0x0F0F0F0Fu) | ((w4 & 0x07070707u) << 4);
             const uint32_t u5 = ((w4 >> 3) & 0x1F1F1F1Fu) | ((w5 & 0x03030303u) << 5);
             const uint32_t u6 = ((w5 >> 2) & 0x3F3F3F3Fu) | ((w6 & 0x01010101u) << 6);
             const uint32_t u7 = (w6 >> 1) & 0x7F7F7F7Fu;
             fn(2 * g + 1,
-               (((u4 | 0x80808080u) - 0x40404040u) ^ 0x80808080u),
-               (((u5 | 0x80808080u) - 0x40404040u) ^ 0x80808080u),
-               (((u6 | 0x80808080u) - 0x40404040u) ^ 0x80808080u),
-               (((u7 | 0x80808080u) - 0x40404040u) ^ 0x80808080u));
+               hix2_v6_swar_sub_bias_lt128(u4, 0x40404040u),
+               hix2_v6_swar_sub_bias_lt128(u5, 0x40404040u),
+               hix2_v6_swar_sub_bias_lt128(u6, 0x40404040u),
+               hix2_v6_swar_sub_bias_lt128(u7, 0x40404040u));
         }
         return;
     }
@@ -1048,8 +1066,8 @@ __device__ __forceinline__ void hix2_v6_decode_tile_coop_w32_fn(
         const uint32_t u1 = h
             ? ((wb >> 2) & 0x3F3F3F3Fu)
             : (((wa >> 6) & 0x03030303u) | ((wb & 0x0F0F0F0Fu) << 2));
-        q0_out = (((u0 | 0x80808080u) - 0x20202020u) ^ 0x80808080u);
-        q1_out = (((u1 | 0x80808080u) - 0x20202020u) ^ 0x80808080u);
+        q0_out = hix2_v6_swar_sub_bias_lt128(u0, 0x20202020u);
+        q1_out = hix2_v6_swar_sub_bias_lt128(u1, 0x20202020u);
         return;
     }
     if (meta.fam == 7) {
@@ -1074,8 +1092,8 @@ __device__ __forceinline__ void hix2_v6_decode_tile_coop_w32_fn(
             u0 = ((wa >> 2) & 0x3F3F3F3Fu) | ((wb & 0x01010101u) << 6);
             u1 = (wb >> 1) & 0x7F7F7F7Fu;
         }
-        q0_out = (((u0 | 0x80808080u) - 0x40404040u) ^ 0x80808080u);
-        q1_out = (((u1 | 0x80808080u) - 0x40404040u) ^ 0x80808080u);
+        q0_out = hix2_v6_swar_sub_bias_lt128(u0, 0x40404040u);
+        q1_out = hix2_v6_swar_sub_bias_lt128(u1, 0x40404040u);
         return;
     }
 

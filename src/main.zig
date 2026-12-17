@@ -966,6 +966,10 @@ test {
     _ = @import("media/mp4.zig");
     _ = @import("server/video_container.zig");
     _ = @import("server/video_group.zig");
+    _ = @import("quant/mxfp.zig");
+    _ = @import("mem/engram_prefetch.zig");
+    _ = @import("model/deepseek41/config.zig");
+    _ = @import("model/deepseek41/loader.zig");
     _ = cli_args;
     _ = cli_suites;
     _ = cli_serve;

@@ -1432,6 +1432,25 @@ fn buildAllHipModulesForArch(
         .{ .name = "hix2_moe_prefill_a16", .max_vgprs = if (is_rdna3) "256" else "128", .require_insns = if (is_rdna3) &.{ WMMA_F16, "v_perm_b32" } else &.{ DOT2_F16, "v_perm_b32" }, .forbid_insns = &.{"flat_load_|flat_store_"} },
     });
 
+    _ = buildHipHsacoModule(b, kir_exe, llvm_bin, rocm_path, gpu_arch, multi_arch, "kernels/hip/quant/mxfp_gemm.hip", "mxfp_gemm", isa_audit_step, &.{
+        .{ .name = "hix2_mxfp4_quant_act_i8", .max_vgprs = "48", .forbid_insns = &.{"flat_load_|flat_store_"} },
+        .{ .name = "hix2_mxfp4_gemv_f16", .max_vgprs = "64", .require_insns = &.{ DOT2_F16, "global_load_.*slc" }, .forbid_insns = &.{"flat_load_|flat_store_"} },
+        .{ .name = "hix2_mxfp4_gemv_cta_sk4_f16", .max_vgprs = if (is_rdna3) "80" else "64", .require_insns = &.{ DOT2_F16, "global_load_.*slc" }, .forbid_insns = &.{"flat_load_|flat_store_"} },
+        .{ .name = "hix2_mxfp4_w4a8_gemv", .max_vgprs = if (is_rdna3) "80" else "64", .require_insns = &.{ "v_perm_b32", DOT4_I8, "global_load_.*slc" }, .forbid_insns = &.{"flat_load_|flat_store_"} },
+        .{ .name = "hix2_mxfp4_gemm_f16", .max_vgprs = if (is_rdna3) "144" else "128", .require_insns = if (is_rdna3) &.{ WMMA_F16, "global_load_.*slc" } else &.{ DOT2_F16, "global_load_.*slc" }, .forbid_insns = &.{"flat_load_|flat_store_"} },
+        .{ .name = "hix2_mxfp4_w4a8_gemm", .max_vgprs = if (is_rdna3) "144" else "128", .require_insns = if (is_rdna3) &.{ "v_perm_b32", WMMA_IU8, "global_load_.*slc" } else &.{ "v_perm_b32", DOT4_I8, "global_load_.*slc" }, .forbid_insns = &.{"flat_load_|flat_store_"} },
+        .{ .name = "hix2_mxfp4_moe_gemv_f16", .max_vgprs = if (is_rdna3) "96" else "80", .require_insns = &.{ DOT2_F16, "global_load_.*slc" }, .forbid_insns = &.{"flat_load_|flat_store_"} },
+        .{ .name = "hix2_mxfp4_moe_w4a8_gemv", .max_vgprs = if (is_rdna3) "96" else "80", .require_insns = &.{ "v_perm_b32", DOT4_I8, "global_load_.*slc" }, .forbid_insns = &.{"flat_load_|flat_store_"} },
+        .{ .name = "hix2_mxfp4_moe_gemm_f16", .max_vgprs = if (is_rdna3) "144" else "128", .require_insns = if (is_rdna3) &.{ WMMA_F16, "global_load_.*slc" } else &.{ DOT2_F16, "global_load_.*slc" }, .forbid_insns = &.{"flat_load_|flat_store_"} },
+        .{ .name = "hix2_mxfp8_w8a16_gemv", .max_vgprs = if (is_rdna3) "80" else "64", .require_insns = &.{ DOT2_F16, "global_load_.*slc" }, .forbid_insns = &.{"flat_load_|flat_store_"} },
+        .{ .name = "hix2_mxfp8_w8a8_gemv", .max_vgprs = if (is_rdna3) "96" else "80", .require_insns = &.{ DOT2_F16, "global_load_.*slc" }, .forbid_insns = &.{"flat_load_|flat_store_"} },
+        .{ .name = "hix2_mxfp8_w8a16_gemm", .max_vgprs = if (is_rdna3) "144" else "128", .require_insns = if (is_rdna3) &.{ WMMA_F16, "global_load_.*slc" } else &.{ DOT2_F16, "global_load_.*slc" }, .forbid_insns = &.{"flat_load_|flat_store_"} },
+        .{ .name = "hix2_mxfp8_w8a8_gemm", .max_vgprs = if (is_rdna3) "144" else "128", .require_insns = if (is_rdna3) &.{ WMMA_F16, "global_load_.*slc" } else &.{ DOT2_F16, "global_load_.*slc" }, .forbid_insns = &.{"flat_load_|flat_store_"} },
+        .{ .name = "hix2_mxfp8_moe_w8a16_gemv", .max_vgprs = if (is_rdna3) "96" else "80", .require_insns = &.{ DOT2_F16, "global_load_.*slc" }, .forbid_insns = &.{"flat_load_|flat_store_"} },
+        .{ .name = "hix2_mxfp8_moe_w8a8_gemv", .max_vgprs = if (is_rdna3) "112" else "96", .require_insns = &.{ DOT2_F16, "global_load_.*slc" }, .forbid_insns = &.{"flat_load_|flat_store_"} },
+        .{ .name = "hix2_mxfp8_moe_w8a16_gemm", .max_vgprs = if (is_rdna3) "144" else "128", .require_insns = if (is_rdna3) &.{ WMMA_F16, "global_load_.*slc" } else &.{ DOT2_F16, "global_load_.*slc" }, .forbid_insns = &.{"flat_load_|flat_store_"} },
+    });
+
     _ = buildHipHsacoModule(b, kir_exe, llvm_bin, rocm_path, gpu_arch, multi_arch, "kernels/hip/inkling2/inkling2_prefill_attn.hip", "inkling2_prefill_attn", isa_audit_step, &.{
         .{ .name = "hix2_prefill_kv_prep_paged", .max_vgprs = "64" },
         .{ .name = "hix2_prefill_kv_state_commit", .max_vgprs = "32" },
@@ -1851,6 +1870,20 @@ pub fn build(b: *std.Build) void {
             .optimize = optimize,
         }),
     });
+    const mxfp_tests = b.addTest(.{
+        .root_module = b.createModule(.{
+            .root_source_file = b.path("src/quant/mxfp.zig"),
+            .target = target,
+            .optimize = optimize,
+        }),
+    });
+    const engram_prefetch_tests = b.addTest(.{
+        .root_module = b.createModule(.{
+            .root_source_file = b.path("src/mem/engram_prefetch.zig"),
+            .target = target,
+            .optimize = optimize,
+        }),
+    });
     const gguf_tests = b.addTest(.{
         .root_module = b.createModule(.{
             .root_source_file = b.path("src/loader/gguf.zig"),
@@ -1929,5 +1962,7 @@ pub fn build(b: *std.Build) void {
     test_step.dependOn(&b.addRunArtifact(model_config_tests).step);
     test_step.dependOn(&b.addRunArtifact(glp_tests).step);
     test_step.dependOn(&b.addRunArtifact(util_tests).step);
+    test_step.dependOn(&b.addRunArtifact(mxfp_tests).step);
+    test_step.dependOn(&b.addRunArtifact(engram_prefetch_tests).step);
     test_step.dependOn(&b.addRunArtifact(qwen4_ngram_tests).step);
 }

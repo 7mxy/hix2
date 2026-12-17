@@ -1,0 +1,159 @@
+//! DeepSeek-V4.1-Flash-1214 defaults, sparse MLA compression schedule,
+//! KV / Indexer block quantization selection, and Engram table geometry.
+
+const std = @import("std");
+const model_config = @import("../../loader/model_config.zig");
+const mxfp = @import("../../quant/mxfp.zig");
+
+pub const DeepSeek41Defaults = struct {
+    pub const vocab_size: u32 = 129_280;
+    pub const max_position_embeddings: usize = 262_144;
+    pub const hidden_size: u32 = 6144;
+    pub const num_hidden_layers: u32 = 50;
+    pub const num_attention_heads: u32 = 64;
+
+    // Sparse MLA + grouped O projection geometry
+    pub const q_lora_rank: u32 = 1536;
+    pub const kv_lora_rank: u32 = 512;
+    pub const o_groups: u32 = 32;
+    pub const o_lora_rank: u32 = 1024;
+    pub const qk_nope_head_dim: u32 = 128;
+    pub const qk_rope_head_dim: u32 = 64;
+    pub const v_head_dim: u32 = 128;
+
+    // Multi-level compression & sparse indexer
+    pub const compress_ratios = [4]u32{ 1, 4, 16, 64 };
+    pub const kv_source_layer_ids = [4]i32{ -1, -1, 0, 1 };
+    pub const index_source_layer_ids = [4]i32{ -1, -1, 0, 1 };
+    pub const candidate_source_layer_id: i32 = 1;
+    pub const candidate_topk_blocks: u32 = 32;
+    pub const candidate_block_size: u32 = 64;
+    pub const index_n_heads: u32 = 32;
+    pub const index_head_dim: u32 = 128;
+    pub const index_topk: u32 = 2048;
+
+    // MoE & Hyper-Connections (HC)
+    pub const n_routed_experts: u32 = 128;
+    pub const num_experts_per_tok: u32 = 6;
+    pub const moe_intermediate_size: u32 = 1536;
+    pub const shared_expert_intermediate_size: u32 = 1536;
+    pub const hc_count: u32 = 4;
+    pub const hc_sinkhorn_iters: u32 = 20;
+    pub const hc_eps: f32 = 1.0e-6;
+    pub const swiglu_limit: f32 = 7.0;
+    pub const routed_scaling_factor: f32 = 1.0;
+
+    // Engram conditional memory (resident at layers 1 and 14 by default)
+    pub const engram_layer_mask: u64 = (@as(u64, 1) << 1) | (@as(u64, 1) << 14);
+    pub const engram_max_ngram_size: u32 = 3;
+    pub const engram_n_heads: u32 = 8;
+    pub const engram_head_dim: u32 = 256;
+    pub const engram_pad_token_id: u32 = 2;
+
+    pub const rms_norm_eps: f32 = 1.0e-6;
+    pub const mxfp_group_size: u32 = 32;
+};
+
+pub const LayerSchedule = struct {
+    layer_idx: u32,
+    has_engram: bool,
+    kv_format: mxfp.KvBlockFormat,
+    index_key_format: mxfp.KvBlockFormat,
+    num_compress_levels: u8,
+    compress_ratios: [8]u32,
+    kv_source_layers: [8]i32,
+    index_source_layers: [8]i32,
+};
+
+pub fn kvFormatFromConfig(f: model_config.KvLatentFormat) mxfp.KvBlockFormat {
+    return switch (f) {
+        .bf16 => .bf16,
+        .e4m3_e4m3_16 => .e4m3_e4m3_16,
+        .e4m3_ue8m0_32 => .e4m3_ue8m0_32,
+    };
+}
+
+pub fn defaultModelConfig() model_config.ModelConfig {
+    var mc = model_config.defaultsForArch(.deepseek41);
+    mc.quant_format = .mxfp4_mxfp8;
+    mc.quant_version = 1;
+    mc.vocab_size = DeepSeek41Defaults.vocab_size;
+    mc.padded_vocab_size = DeepSeek41Defaults.vocab_size;
+    mc.max_position_embeddings = DeepSeek41Defaults.max_position_embeddings;
+    mc.hidden_size = DeepSeek41Defaults.hidden_size;
+    mc.num_hidden_layers = DeepSeek41Defaults.num_hidden_layers;
+    mc.intermediate_size = DeepSeek41Defaults.moe_intermediate_size;
+    mc.shared_expert_intermediate_size = DeepSeek41Defaults.shared_expert_intermediate_size;
+    mc.n_routed_experts = DeepSeek41Defaults.n_routed_experts;
+    mc.num_experts_per_tok = DeepSeek41Defaults.num_experts_per_tok;
+    mc.num_attention_heads = DeepSeek41Defaults.num_attention_heads;
+    mc.num_key_value_heads = DeepSeek41Defaults.num_attention_heads;
+    mc.head_dim = DeepSeek41Defaults.qk_nope_head_dim + DeepSeek41Defaults.qk_rope_head_dim;
+    mc.q_lora_rank = DeepSeek41Defaults.q_lora_rank;
+    mc.kv_lora_rank = DeepSeek41Defaults.kv_lora_rank;
+    mc.o_groups = DeepSeek41Defaults.o_groups;
+    mc.o_lora_rank = DeepSeek41Defaults.o_lora_rank;
+    mc.qk_nope_head_dim = DeepSeek41Defaults.qk_nope_head_dim;
+    mc.qk_rope_head_dim = DeepSeek41Defaults.qk_rope_head_dim;
+    mc.v_head_dim = DeepSeek41Defaults.v_head_dim;
+    mc.hc_count = DeepSeek41Defaults.hc_count;
+    mc.hc_sinkhorn_iters = DeepSeek41Defaults.hc_sinkhorn_iters;
+    mc.hc_eps = DeepSeek41Defaults.hc_eps;
+    mc.swiglu_limit = DeepSeek41Defaults.swiglu_limit;
+    mc.routed_scaling_factor = DeepSeek41Defaults.routed_scaling_factor;
+    mc.indexer_n_heads = DeepSeek41Defaults.index_n_heads;
+    mc.indexer_head_dim = DeepSeek41Defaults.index_head_dim;
+    mc.indexer_budget = DeepSeek41Defaults.index_topk;
+    mc.candidate_source_layer_id = DeepSeek41Defaults.candidate_source_layer_id;
+    mc.candidate_topk_blocks = DeepSeek41Defaults.candidate_topk_blocks;
+    mc.candidate_block_size = DeepSeek41Defaults.candidate_block_size;
+    mc.compress_ratios_len = 4;
+    for (DeepSeek41Defaults.compress_ratios, 0..) |r, i| mc.compress_ratios[i] = r;
+    for (DeepSeek41Defaults.kv_source_layer_ids, 0..) |s, i| mc.kv_source_layer_ids[i] = s;
+    for (DeepSeek41Defaults.index_source_layer_ids, 0..) |s, i| mc.index_source_layer_ids[i] = s;
+    mc.engram_layer_mask = DeepSeek41Defaults.engram_layer_mask;
+    mc.engram_max_ngram_size = DeepSeek41Defaults.engram_max_ngram_size;
+    mc.engram_n_heads = DeepSeek41Defaults.engram_n_heads;
+    mc.engram_head_dim = DeepSeek41Defaults.engram_head_dim;
+    mc.engram_pad_token_id = DeepSeek41Defaults.engram_pad_token_id;
+    mc.mxfp_group_size = DeepSeek41Defaults.mxfp_group_size;
+    mc.kv_latent_format = .e4m3_ue8m0_32;
+    mc.index_key_format = .e4m3_e4m3_16;
+    return mc;
+}
+
+pub fn hasEngramAtLayer(mc: *const model_config.ModelConfig, layer_idx: u32) bool {
+    if (layer_idx >= 64) return false;
+    return (mc.engram_layer_mask & (@as(u64, 1) << @intCast(layer_idx))) != 0;
+}
+
+pub fn layerSchedule(mc: *const model_config.ModelConfig, layer_idx: u32) LayerSchedule {
+    return .{
+        .layer_idx = layer_idx,
+        .has_engram = hasEngramAtLayer(mc, layer_idx),
+        .kv_format = kvFormatFromConfig(mc.kv_latent_format),
+        .index_key_format = kvFormatFromConfig(mc.index_key_format),
+        .num_compress_levels = mc.compress_ratios_len,
+        .compress_ratios = mc.compress_ratios,
+        .kv_source_layers = mc.kv_source_layer_ids,
+        .index_source_layers = mc.index_source_layer_ids,
+    };
+}
+
+test "DeepSeek-V4.1 defaultModelConfig validates cleanly and computes Engram/KV schedule" {
+    const mc = defaultModelConfig();
+    try mc.validateKernelSupport();
+    try std.testing.expectEqual(model_config.ModelArch.deepseek41, mc.arch);
+    try std.testing.expectEqual(model_config.QuantFormat.mxfp4_mxfp8, mc.quant_format);
+
+    const s0 = layerSchedule(&mc, 0);
+    try std.testing.expect(!s0.has_engram);
+    try std.testing.expectEqual(mxfp.KvBlockFormat.e4m3_ue8m0_32, s0.kv_format);
+    try std.testing.expectEqual(mxfp.KvBlockFormat.e4m3_e4m3_16, s0.index_key_format);
+
+    const s1 = layerSchedule(&mc, 1);
+    const s14 = layerSchedule(&mc, 14);
+    try std.testing.expect(s1.has_engram);
+    try std.testing.expect(s14.has_engram);
+    try std.testing.expect(!hasEngramAtLayer(&mc, 2));
+}

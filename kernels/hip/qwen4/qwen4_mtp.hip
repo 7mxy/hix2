@@ -37,13 +37,6 @@ __device__ __forceinline__ void mtp_moe_gate_up_swiglu_impl(
     constexpr uint64_t kElemBytes = IsW8 ? 1ull : 2ull;
     const uint64_t wg_va = w13_va + (exp_base + static_cast<uint64_t>(row) * H) * kElemBytes;
     const uint64_t wu_va = w13_va + (exp_base + static_cast<uint64_t>(inter + row) * H) * kElemBytes;
-    float sc_g = 1.0f;
-    float sc_u = 1.0f;
-    if constexpr (IsW8) {
-        G_CPTR(float) sc_base = reinterpret_cast<G_CPTR(float)>(w13_scale_va) + static_cast<uint64_t>(eid) * (2ull * inter);
-        sc_g = sc_base[row];
-        sc_u = sc_base[inter + row];
-    }
 
     float acc_g = 0.0f;
     float acc_u = 0.0f;
@@ -57,16 +50,16 @@ __device__ __forceinline__ void mtp_moe_gate_up_swiglu_impl(
             const uint32_t n_v4_w = hidden_size >> 4;
             uint32_t kw = lane;
             for (; kw + 32u < n_v4_w; kw += 64u) {
-                const uint4 xa0 = x4[kw * 2u + 0u];
-                const uint4 xb0 = x4[kw * 2u + 1u];
                 const uint4 gv0 = hix2_kir_w8::load_u4_slc(wg4 + kw);
                 const uint4 uv0 = hix2_kir_w8::load_u4_slc(wu4 + kw);
-                const uint4 xa1 = x4[(kw + 32u) * 2u + 0u];
-                const uint4 xb1 = x4[(kw + 32u) * 2u + 1u];
                 const uint4 gv1 = hix2_kir_w8::load_u4_slc(wg4 + kw + 32u);
                 const uint4 uv1 = hix2_kir_w8::load_u4_slc(wu4 + kw + 32u);
+                const uint4 xa0 = x4[kw * 2u + 0u];
+                const uint4 xb0 = x4[kw * 2u + 1u];
                 acc_g = hix2_kir_w8::dot_w8_u4_x2(gv0, xa0, xb0, acc_g);
                 acc_u = hix2_kir_w8::dot_w8_u4_x2(uv0, xa0, xb0, acc_u);
+                const uint4 xa1 = x4[(kw + 32u) * 2u + 0u];
+                const uint4 xb1 = x4[(kw + 32u) * 2u + 1u];
                 acc_g = hix2_kir_w8::dot_w8_u4_x2(gv1, xa1, xb1, acc_g);
                 acc_u = hix2_kir_w8::dot_w8_u4_x2(uv1, xa1, xb1, acc_u);
             }
@@ -89,16 +82,19 @@ __device__ __forceinline__ void mtp_moe_gate_up_swiglu_impl(
             }
         }
     } else {
-        for (uint32_t k = lane; k < hidden_size; k += 32u) {
-            const float xv = hix2_h_bits2f(x_row[k]);
-            if constexpr (IsW8) {
-                G_CPTR(uint8_t) wg_u8 = reinterpret_cast<G_CPTR(uint8_t)>(wg_va);
-                G_CPTR(uint8_t) wu_u8 = reinterpret_cast<G_CPTR(uint8_t)>(wu_va);
+        if constexpr (IsW8) {
+            G_CPTR(uint8_t) wg_u8 = reinterpret_cast<G_CPTR(uint8_t)>(wg_va);
+            G_CPTR(uint8_t) wu_u8 = reinterpret_cast<G_CPTR(uint8_t)>(wu_va);
+            for (uint32_t k = lane; k < hidden_size; k += 32u) {
+                const float xv = hix2_h_bits2f(x_row[k]);
                 acc_g += xv * static_cast<float>(static_cast<int32_t>(wg_u8[k]) - 128);
                 acc_u += xv * static_cast<float>(static_cast<int32_t>(wu_u8[k]) - 128);
-            } else {
-                G_CPTR(uint16_t) wg_f16 = reinterpret_cast<G_CPTR(uint16_t)>(wg_va);
-                G_CPTR(uint16_t) wu_f16 = reinterpret_cast<G_CPTR(uint16_t)>(wu_va);
+            }
+        } else {
+            G_CPTR(uint16_t) wg_f16 = reinterpret_cast<G_CPTR(uint16_t)>(wg_va);
+            G_CPTR(uint16_t) wu_f16 = reinterpret_cast<G_CPTR(uint16_t)>(wu_va);
+            for (uint32_t k = lane; k < hidden_size; k += 32u) {
+                const float xv = hix2_h_bits2f(x_row[k]);
                 acc_g += xv * hix2_h_bits2f(wg_f16[k]);
                 acc_u += xv * hix2_h_bits2f(wu_f16[k]);
             }
@@ -107,6 +103,13 @@ __device__ __forceinline__ void mtp_moe_gate_up_swiglu_impl(
 
     hix2_wave_sum2_f32(acc_g, acc_u);
     if (lane == 0u) {
+        float sc_g = 1.0f;
+        float sc_u = 1.0f;
+        if constexpr (IsW8) {
+            G_CPTR(float) sc_base = reinterpret_cast<G_CPTR(float)>(w13_scale_va) + static_cast<uint64_t>(eid) * (2ull * inter);
+            sc_g = sc_base[row];
+            sc_u = sc_base[inter + row];
+        }
         const float g = IsW8 ? (acc_g * sc_g) : acc_g;
         const float u = IsW8 ? (acc_u * sc_u) : acc_u;
         reinterpret_cast<G_PTR(uint16_t)>(out_va)[static_cast<uint64_t>(pair) * inter + row] =

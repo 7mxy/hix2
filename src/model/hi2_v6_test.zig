@@ -4,6 +4,7 @@ const hal = @import("../hal/hal.zig");
 const arena_mod = @import("../mem/arena.zig");
 const hi2_v5_test = @import("hi2_v5_test.zig");
 const hi2_v6 = @import("../loader/hi2_v6.zig");
+const hi2_v6_twopass = @import("hi2_v6_twopass.zig");
 const hi2_blob = @import("../loader/hi2_blob.zig");
 const util = @import("util");
 
@@ -49,6 +50,12 @@ pub const Hi2V6Kernels = struct {
     gemm_a8_bm16_splitk: hal.KernelDesc,
     gemm_a8_bm64_splitk: hal.KernelDesc,
     splitk_reduce: hal.KernelDesc,
+    decode_to_i8_nosoa: hal.KernelDesc,
+    decode_to_i8_soa: hal.KernelDesc,
+    pf_dot4_64x128x64: hal.KernelDesc,
+    pf_dot4_64x128x64_blk: hal.KernelDesc,
+    pf_dot4_64x128x64_splitk: hal.KernelDesc,
+    pf_dot4_64x128x64_blk_splitk: hal.KernelDesc,
     mul_row_scale: hal.KernelDesc,
     unrot_out_128: hal.KernelDesc,
     unrot_out_128_moe: hal.KernelDesc,
@@ -86,6 +93,12 @@ pub fn loadHi2V6Kernels(
         .gemm_a8_bm16_splitk = try device.getKernel(v6_mod, "hix2_v6_gemm_a8_bm16_splitk"),
         .gemm_a8_bm64_splitk = try device.getKernel(v6_mod, "hix2_v6_gemm_a8_bm64_splitk"),
         .splitk_reduce = try device.getKernel(v6_mod, "hix2_v6_splitk_reduce"),
+        .decode_to_i8_nosoa = try device.getKernel(v6_mod, "hix2_v6_decode_to_i8_nosoa"),
+        .decode_to_i8_soa = try device.getKernel(v6_mod, "hix2_v6_decode_to_i8_soa"),
+        .pf_dot4_64x128x64 = try device.getKernel(v6_mod, "hix2_v6_pf_dot4_64x128x64"),
+        .pf_dot4_64x128x64_blk = try device.getKernel(v6_mod, "hix2_v6_pf_dot4_64x128x64_blk"),
+        .pf_dot4_64x128x64_splitk = try device.getKernel(v6_mod, "hix2_v6_pf_dot4_64x128x64_splitk"),
+        .pf_dot4_64x128x64_blk_splitk = try device.getKernel(v6_mod, "hix2_v6_pf_dot4_64x128x64_blk_splitk"),
         .mul_row_scale = try device.getKernel(v6_mod, "hix2_v6_mul_row_scale"),
         .unrot_out_128 = try device.getKernel(v6_mod, "hix2_v6_unrot_out_128"),
         .unrot_out_128_moe = try device.getKernel(v6_mod, "hix2_v6_unrot_out_128_moe"),
@@ -287,7 +300,7 @@ fn runV6DenseCase(
     outer_svh: bool,
     custom_cb3: bool,
     blk_k: u32,
-    mode: enum { gemv, gemv_cta_sk4, gemv_smallk, gemv_m4, gemv_m6, gemv_m8, gemm16, gemm32, gemm32_bn128, gemm64, gemm64_bn128, gemm16_sk, gemm32_sk, gemm64_sk },
+    mode: enum { gemv, gemv_cta_sk4, gemv_smallk, gemv_m4, gemv_m6, gemv_m8, gemm16, gemm32, gemm32_bn128, gemm64, gemm64_bn128, gemm16_sk, gemm32_sk, gemm64_sk, twopass, twopass_sk },
     out_f32: bool,
     out: *std.Io.Writer,
 ) !void {
@@ -487,6 +500,72 @@ fn runV6DenseCase(
                 const red_args = abi.Hix2V5SplitKReduceArgs{
                     .partial_va = part_dev.va,
                     .row_scale_va = if (apply_rs and outer_svh) desc_host[0].row_scale_va else 0,
+                    .x_sc_va = x_sc_dev.va,
+                    .out_va = out_dev.va,
+                    .m_tokens = m_tokens,
+                    .r_total = r_total,
+                    .out_stride = r_total,
+                    .split_k = sk,
+                    .out_f32 = if (out_f32) 1 else 0,
+                    .pad = 0,
+                };
+                try device.submitKernel(q, k6.splitk_reduce, .{ (r_total + 255) / 256, m_tokens, 1 }, .{ 256, 1, 1 }, 0, std.mem.asBytes(&red_args), sig);
+                try device.waitSignal(q, sig, 5_000_000_000);
+            }
+        },
+        .twopass, .twopass_sk => {
+            const d6 = desc_host[0];
+            const is_soa_d = (d6.flags & abi.HIX2_HI2V6_FLAG_SOA) != 0;
+            const apply_rs_d = (d6.flags & abi.HIX2_HI2V6_FLAG_APPLY_RS) != 0;
+            const has_blk = d6.blk_scale_va != 0;
+            const n_kt_d = d6.k_cols / 16;
+            const n_blk_d: u32 = if (d6.blk_k > 0) d6.k_cols / d6.blk_k else 0;
+            const sk: u32 = if (mode == .twopass_sk) 4 else 1;
+            const w_i8_bytes = hi2_v6_twopass.alignUp256(@as(u64, r_total) * k_cols);
+            const part_bytes: u64 = if (sk > 1) @as(u64, sk) * m_tokens * r_total * 4 else 0;
+            const scratch_dev = try arena.alloc(@intCast(w_i8_bytes + part_bytes), 256);
+
+            const dec_args = abi.Hix2V6DecodeToI8Args{
+                .desc_va = desc_dev.va,
+                .out_i8_va = scratch_dev.va,
+                .r0 = 0,
+                .ns = r_total,
+                .n_kt = n_kt_d,
+                ._pad = 0,
+            };
+            const dec_kern = if (is_soa_d) k6.decode_to_i8_soa else k6.decode_to_i8_nosoa;
+            try device.submitKernel(q, dec_kern, .{ hi2_v6_twopass.decodeGridX(r_total, n_kt_d, is_soa_d), 1, 1 }, .{ 256, 1, 1 }, 0, std.mem.asBytes(&dec_args), sig);
+            try device.waitSignal(q, sig, 5_000_000_000);
+
+            const pf_flags: u32 = (if (apply_rs_d) abi.HIX2_V6_PF_FLAG_APPLY_RS else 0) |
+                (if (out_f32) abi.HIX2_V6_PF_FLAG_OUT_F32 else 0);
+            const pf_args = abi.Hix2V6PfDot4Args{
+                .x_q_va = x_i8_dev.va,
+                .x_sc_va = x_sc_dev.va,
+                .w_i8_va = scratch_dev.va,
+                .blk_scale_va = d6.blk_scale_va,
+                .row_scale_va = d6.row_scale_va,
+                .out_va = if (sk > 1) scratch_dev.va + w_i8_bytes else out_dev.va,
+                .M = m_tokens,
+                .ns = r_total,
+                .K = k_cols,
+                .out_stride = r_total,
+                .blk_k = d6.blk_k,
+                .n_blk = n_blk_d,
+                .flags = pf_flags,
+                .split_k = sk,
+            };
+            const pf_kern = if (has_blk)
+                (if (sk > 1) k6.pf_dot4_64x128x64_blk_splitk else k6.pf_dot4_64x128x64_blk)
+            else
+                (if (sk > 1) k6.pf_dot4_64x128x64_splitk else k6.pf_dot4_64x128x64);
+            try device.submitKernel(q, pf_kern, .{ hi2_v6_twopass.gemmGridX(m_tokens, r_total), 1, sk }, .{ 256, 1, 1 }, 0, std.mem.asBytes(&pf_args), sig);
+            try device.waitSignal(q, sig, 5_000_000_000);
+
+            if (sk > 1) {
+                const red_args = abi.Hix2V5SplitKReduceArgs{
+                    .partial_va = scratch_dev.va + w_i8_bytes,
+                    .row_scale_va = if (apply_rs_d) d6.row_scale_va else 0,
                     .x_sc_va = x_sc_dev.va,
                     .out_va = out_dev.va,
                     .m_tokens = m_tokens,
@@ -1218,6 +1297,10 @@ pub fn runTestHi2V6Suite(
     try runV6DenseCase(allocator, device, q, sig, k5, k6, arena, "v61_gemm64_bn128_cid9_m80_tail_k640_n192", 80, 192, 640, &.{9}, 1, true, false, 128, .gemm64_bn128, true, out);
     try runV6DenseCase(allocator, device, q, sig, k5, k6, arena, "v6_gemm32_bn128_cid9_m32_noblk", 32, 256, 512, &.{9}, 128, true, false, 0, .gemm32_bn128, false, out);
     try runV6DenseCase(allocator, device, q, sig, k5, k6, arena, "v61_gemm32_bn128_plain8_m24_blk128", 24, 256, 512, &.{23}, 1, true, false, 128, .gemm32_bn128, true, out);
+    try runV6DenseCase(allocator, device, q, sig, k5, k6, arena, "v6_twopass_cid9_m160_svh_rot128", 160, 256, 512, &.{9}, 128, true, false, 0, .twopass, false, out);
+    try runV6DenseCase(allocator, device, q, sig, k5, k6, arena, "v61_twopass_cid20_m192_blk128_f32", 192, 256, 512, &.{20}, 1, true, false, 128, .twopass, true, out);
+    try runV6DenseCase(allocator, device, q, sig, k5, k6, arena, "v61_twopass_mixed_cb3_m144_blk128_sk", 144, 256, 512, &.{ 9, 23, 12, 16, 22, 32 }, 128, true, true, 128, .twopass_sk, false, out);
+    try runV6DenseCase(allocator, device, q, sig, k5, k6, arena, "v61_twopass_cid18_m128_tail_n192_k640_sk", 128, 192, 640, &.{18}, 1, true, false, 0, .twopass_sk, true, out);
     try runV6MoeCase(allocator, device, q, sig, k5, k6, arena, "v6_moe_cid9_gemm64_bn128_soa_noblk", 8, 48, 2, 256, 512, 2, 9, 0, 128, true, 0, .gemm64_bn128_soa, out);
     try runV6MoeCase(allocator, device, q, sig, k5, k6, arena, "v61_moe_cid9_gemm32_bn128_soa_blk128", 8, 24, 2, 256, 512, 2, 9, 128, 128, true, 0, .gemm32_bn128_soa, out);
 

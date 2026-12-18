@@ -1043,6 +1043,8 @@ const HI2_V6_KERNELS = [_]QuantKernelDef{
     .{ .name = "hix2_v6_gemm_a8_bm32_bn128_cid20", .kind = .gemm, .threads = 128, .bm = 32, .bn = 128, .bk = 64, .tm = 4, .tn = 8, .lds_bytes = 12288, .base_vgprs = 114, .decoder = V6_CID20_DECODER },
     .{ .name = "hix2_v6_gemm_a8_bm32_bn128_cid18", .kind = .gemm, .threads = 128, .bm = 32, .bn = 128, .bk = 64, .tm = 4, .tn = 8, .lds_bytes = 12288, .base_vgprs = 114, .decoder = V6_CID18_DECODER },
     .{ .name = "hix2_v6_gemm_a8_bm32_bn128_plain8", .kind = .gemm, .threads = 128, .bm = 32, .bn = 128, .bk = 64, .tm = 4, .tn = 8, .lds_bytes = 12288, .base_vgprs = 120, .decoder = V6_PLAIN8_DECODER },
+    .{ .name = "hix2_v6_pf_dot4_64x128x64", .kind = .gemm, .threads = 256, .bm = 64, .bn = 128, .bk = 64, .tm = 4, .tn = 8, .lds_bytes = 12288, .base_vgprs = 88, .decoder = V6_PLAIN8_DECODER },
+    .{ .name = "hix2_v6_pf_dot4_64x128x64_blk", .kind = .gemm, .threads = 256, .bm = 64, .bn = 128, .bk = 64, .tm = 4, .tn = 8, .lds_bytes = 12288, .base_vgprs = 112, .decoder = V6_PLAIN8_DECODER },
 };
 
 const HI4_KERNELS = [_]QuantKernelDef{

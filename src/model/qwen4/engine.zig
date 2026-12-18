@@ -23,6 +23,7 @@ const p2p_tp = @import("../../sched/p2p_tp.zig");
 const chunk_policy = @import("../../sched/chunk_policy.zig");
 const prof_mod = @import("../../sched/prof.zig");
 const types = @import("types.zig");
+const hi2_v6_twopass = @import("../hi2_v6_twopass.zig");
 const weights = @import("weights.zig");
 const qsa_ws = @import("qsa_ws.zig");
 const qsa_kvstream_mod = @import("qsa_kvstream.zig");
@@ -149,6 +150,8 @@ pub const Qwen4Engine = struct {
     hc_up_shard_enabled: bool = false,
     strict_prefer_prefill_next: bool = false,
     strict_decode_cursor: usize = 0,
+    twopass_pf_enabled: bool = false,
+    twopass_pf_min_m: u32 = hi2_v6_twopass.DEFAULT_MIN_M,
 
     pub const MEGA_SUPPORTS_TP: bool =
         @hasDecl(megakernel, "SUPPORTS_TP") or
@@ -1087,6 +1090,9 @@ pub const Qwen4Engine = struct {
             std.mem.eql(u8, std.mem.sliceTo(raw, 0), "1")
         else
             false;
+        const env = @import("util").env;
+        eng.twopass_pf_enabled = env.isTwoPassPfEnabled();
+        eng.twopass_pf_min_m = env.getTwoPassPfMinM(hi2_v6_twopass.DEFAULT_MIN_M);
         if (eng.w.is_real_weights or std.c.getenv("HIX2_LOAD_PROF") != null) {
             const wall_dt = util.nowNs() - t_tp_load0;
             const wall_ms = @as(f64, @floatFromInt(if (wall_dt > 0) wall_dt else 0)) / 1_000_000.0;

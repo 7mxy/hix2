@@ -532,8 +532,7 @@ pub const EngramPrefetchWorker = struct {
                 break;
             }
             local_runs.clearRetainingCapacity();
-            local_runs.appendSlice(self.allocator, self.pending_runs.items) catch {};
-            self.pending_runs.clearRetainingCapacity();
+            std.mem.swap(std.ArrayList(PageRun), &local_runs, &self.pending_runs);
             self.sync.unlock(self.io);
 
             if (local_runs.items.len > 0) {

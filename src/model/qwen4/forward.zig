@@ -1154,16 +1154,38 @@ pub fn submitV5DenseMatmulGroup(
 
     if (any_twopass) {
         var any_tp_sk = false;
+        var first_gemm = true;
         for (ops, 0..) |op, i| {
             const plan = tp_plans[i] orelse continue;
             if (plan.split_k > 1) any_tp_sk = true;
-            try submitTwoPassGemmChunk(self, rk, op, plan, rk.scratch.v5_splitk_partials[i].va, m_tokens, 0, q_pipe);
+            try submitTwoPassGemmChunk(
+                self,
+                rk,
+                op,
+                plan,
+                rk.scratch.v5_splitk_partials[i].va,
+                m_tokens,
+                0,
+                if (first_gemm) q_pipe else q_par,
+            );
+            first_gemm = false;
         }
         if (any_tp_sk) {
+            var first_tp_red = true;
             for (ops, 0..) |op, i| {
                 const plan = tp_plans[i] orelse continue;
                 if (plan.split_k <= 1) continue;
-                try submitTwoPassReduceChunk(self, rk, op, plan, rk.scratch.v5_splitk_partials[i].va, m_tokens, 0, q_pipe);
+                try submitTwoPassReduceChunk(
+                    self,
+                    rk,
+                    op,
+                    plan,
+                    rk.scratch.v5_splitk_partials[i].va,
+                    m_tokens,
+                    0,
+                    if (first_tp_red) q_pipe else q_par,
+                );
+                first_tp_red = false;
             }
         }
         for (ops, 0..) |op, i| {

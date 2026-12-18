@@ -247,9 +247,6 @@ __device__ __forceinline__ void kir_v6_pf_dot4_64x128x64_impl(Hix2V6PfDot4Args a
         }
 
         if (has_next) {
-            if constexpr (HAS_BLK_SCALE) {
-                prefetch_k64(kt64 + 1, a_pref, w_pref0, w_pref1);
-            }
             __syncthreads();
             store_lds(a_pref, w_pref0, w_pref1);
             __syncthreads();
@@ -358,47 +355,37 @@ __device__ __forceinline__ void kir_v6_pf_dot4_64x128x64_impl(Hix2V6PfDot4Args a
 
     for (int kt64 = kt0; kt64 < kt1; ++kt64) {
         const bool has_next = (kt64 + 1 < kt1);
-        if constexpr (!HAS_BLK_SCALE) {
-            if (has_next) {
-                prefetch_k64(kt64 + 1, a_pref, w_pref0, w_pref1);
-            }
+        if (has_next) {
+            prefetch_k64(kt64 + 1, a_pref, w_pref0, w_pref1);
         }
 
-        // 2-stage LDS -> VGPR software pipeline without double-buffering wr0/wr1 to stay within VGPR budget.
-        uint4 ar_cur = *reinterpret_cast<const uint4*>(&sA[0][swz_idx(0, m_lds)]);
-        uint4 wr0 = *reinterpret_cast<const uint4*>(&sW[0][swz_idx(0, n_lds0)]);
-        uint4 wr1 = *reinterpret_cast<const uint4*>(&sW[0][swz_idx(0, n_lds1)]);
-
-        #pragma nounroll
+        // Stream LDS slices through single ar/wr temporaries so prefetch_k64 overlaps kt64+1 within VGPR budget.
+        #pragma unroll 4
         for (int kk = 0; kk < 16; ++kk) {
-            uint4 ar_nxt = make_uint4(0u, 0u, 0u, 0u);
-            if (kk + 1 < 16) {
-                ar_nxt = *reinterpret_cast<const uint4*>(&sA[kk + 1][swz_idx(kk + 1, m_lds)]);
-            }
+            const uint4 ar_cur = *reinterpret_cast<const uint4*>(&sA[kk][swz_idx(kk, m_lds)]);
             const int av[4] = {
                 static_cast<int>(ar_cur.x), static_cast<int>(ar_cur.y),
                 static_cast<int>(ar_cur.z), static_cast<int>(ar_cur.w),
             };
-            #pragma unroll
-            for (int r = 0; r < 4; ++r) {
-                tmp[r][0] = sdot4_i8(static_cast<int>(wr0.x), av[r], tmp[r][0]);
-                tmp[r][1] = sdot4_i8(static_cast<int>(wr0.y), av[r], tmp[r][1]);
-                tmp[r][2] = sdot4_i8(static_cast<int>(wr0.z), av[r], tmp[r][2]);
-                tmp[r][3] = sdot4_i8(static_cast<int>(wr0.w), av[r], tmp[r][3]);
+            {
+                const uint4 wr = *reinterpret_cast<const uint4*>(&sW[kk][swz_idx(kk, n_lds0)]);
+                #pragma unroll
+                for (int r = 0; r < 4; ++r) {
+                    tmp[r][0] = sdot4_i8(static_cast<int>(wr.x), av[r], tmp[r][0]);
+                    tmp[r][1] = sdot4_i8(static_cast<int>(wr.y), av[r], tmp[r][1]);
+                    tmp[r][2] = sdot4_i8(static_cast<int>(wr.z), av[r], tmp[r][2]);
+                    tmp[r][3] = sdot4_i8(static_cast<int>(wr.w), av[r], tmp[r][3]);
+                }
             }
-            if (kk + 1 < 16) {
-                wr0 = *reinterpret_cast<const uint4*>(&sW[kk + 1][swz_idx(kk + 1, n_lds0)]);
-            }
-            #pragma unroll
-            for (int r = 0; r < 4; ++r) {
-                tmp[r][4] = sdot4_i8(static_cast<int>(wr1.x), av[r], tmp[r][4]);
-                tmp[r][5] = sdot4_i8(static_cast<int>(wr1.y), av[r], tmp[r][5]);
-                tmp[r][6] = sdot4_i8(static_cast<int>(wr1.z), av[r], tmp[r][6]);
-                tmp[r][7] = sdot4_i8(static_cast<int>(wr1.w), av[r], tmp[r][7]);
-            }
-            if (kk + 1 < 16) {
-                wr1 = *reinterpret_cast<const uint4*>(&sW[kk + 1][swz_idx(kk + 1, n_lds1)]);
-                ar_cur = ar_nxt;
+            {
+                const uint4 wr = *reinterpret_cast<const uint4*>(&sW[kk][swz_idx(kk, n_lds1)]);
+                #pragma unroll
+                for (int r = 0; r < 4; ++r) {
+                    tmp[r][4] = sdot4_i8(static_cast<int>(wr.x), av[r], tmp[r][4]);
+                    tmp[r][5] = sdot4_i8(static_cast<int>(wr.y), av[r], tmp[r][5]);
+                    tmp[r][6] = sdot4_i8(static_cast<int>(wr.z), av[r], tmp[r][6]);
+                    tmp[r][7] = sdot4_i8(static_cast<int>(wr.w), av[r], tmp[r][7]);
+                }
             }
         }
 
@@ -422,9 +409,6 @@ __device__ __forceinline__ void kir_v6_pf_dot4_64x128x64_impl(Hix2V6PfDot4Args a
         }
 
         if (has_next) {
-            if constexpr (HAS_BLK_SCALE) {
-                prefetch_k64(kt64 + 1, a_pref, w_pref0, w_pref1);
-            }
             __syncthreads();
             store_lds(a_pref, w_pref0, w_pref1);
             __syncthreads();

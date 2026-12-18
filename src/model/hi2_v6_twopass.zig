@@ -1,6 +1,6 @@
 const std = @import("std");
 
-pub const DEFAULT_MIN_M: u32 = 128;
+pub const DEFAULT_MIN_M: u32 = 1024;
 pub const MAX_SPLIT_K: u32 = 8;
 pub const TARGET_MIN_CTAS: u32 = 48;
 pub const PLAIN8_CID: u8 = 23;
@@ -156,7 +156,7 @@ test "crossover guard respects enable toggle, min_m, and plain8 skip" {
     const base = PlanInput{
         .enabled = true,
         .min_m = DEFAULT_MIN_M,
-        .m_tokens = 128,
+        .m_tokens = 1024,
         .r_total = 2560,
         .k_total = 2560,
         .n_kt = 160,
@@ -173,7 +173,7 @@ test "crossover guard respects enable toggle, min_m, and plain8 skip" {
     try std.testing.expect(planTwoPass(base) != null);
 
     var below = base;
-    below.m_tokens = 127;
+    below.m_tokens = 1023;
     try std.testing.expect(planTwoPass(below) == null);
 
     var disabled = base;
@@ -197,7 +197,7 @@ test "scratch sizing fits single chunk for 2560x2560 and chunks safely for 12288
     const scratch_8m: u64 = 8 * 1024 * 1024;
 
     const p_small = planTwoPass(.{
-        .m_tokens = 256,
+        .m_tokens = 1024,
         .r_total = 2560,
         .k_total = 2560,
         .n_kt = 160,
@@ -215,7 +215,7 @@ test "scratch sizing fits single chunk for 2560x2560 and chunks safely for 12288
     try std.testing.expect(p_small.total_scratch_bytes <= scratch_8m);
 
     const p_large = planTwoPass(.{
-        .m_tokens = 256,
+        .m_tokens = 1024,
         .r_total = 12288,
         .k_total = 2560,
         .n_kt = 160,
@@ -233,8 +233,9 @@ test "scratch sizing fits single chunk for 2560x2560 and chunks safely for 12288
     try std.testing.expect(p_large.total_scratch_bytes <= scratch_8m);
     try std.testing.expect(!p_large.apply_rs);
 
-    // Narrow matrix (512x2560) at M=128 gets split_k > 1 while remaining inside 8 MiB scratch.
+    // Narrow matrix (512x2560) at explicit min_m=128 gets split_k > 1 while remaining inside 8 MiB scratch.
     const p_narrow = planTwoPass(.{
+        .min_m = 128,
         .m_tokens = 128,
         .r_total = 512,
         .k_total = 2560,
@@ -259,7 +260,7 @@ test "blk_k invariant and scale/output offset helpers" {
 
     // Invalid blk_k (not positive multiple of 64) falls back safely.
     try std.testing.expect(planTwoPass(.{
-        .m_tokens = 256,
+        .m_tokens = 1024,
         .r_total = 1024,
         .k_total = 1024,
         .n_kt = 64,
@@ -275,7 +276,7 @@ test "blk_k invariant and scale/output offset helpers" {
 
     // Scratch too small for even 128 rows falls back safely.
     try std.testing.expect(planTwoPass(.{
-        .m_tokens = 256,
+        .m_tokens = 1024,
         .r_total = 1024,
         .k_total = 8192,
         .n_kt = 512,

@@ -1234,15 +1234,18 @@ __device__ __forceinline__ void mtp_phase_q4_lm_part(
         // 2x-p unroll issues two 16B nontemporal loads per iteration while keeping VGPRs <= 90.
         const uint32_t n_pairs = k_u2 >> 1;
         G_CPTR(mtp_u32x4) w4_base = reinterpret_cast<G_CPTR(mtp_u32x4)>(w_base);
-        if (n_pairs == 80u) {
+        if (n_pairs == 64u || n_pairs == 80u) {
+            const bool has_tail = (n_pairs == 80u);
+            const uint32_t k_pairs = has_tail ? 80u : 64u;
+            const uint32_t k_groups = has_tail ? 20u : 16u;
             if (global_wave < vocab_loc) {
-                G_CPTR(mtp_u32x4) w4_c = w4_base + static_cast<uint64_t>(global_wave) * 80u;
-                G_CPTR(uint16_t) sc_c = sc_base + static_cast<uint64_t>(global_wave) * 20u;
-                uint32_t sc_cur = (lane < 20u) ? static_cast<uint32_t>(sc_c[lane]) : 0u;
+                G_CPTR(mtp_u32x4) w4_c = w4_base + static_cast<uint64_t>(global_wave) * k_pairs;
+                G_CPTR(uint16_t) sc_c = sc_base + static_cast<uint64_t>(global_wave) * k_groups;
+                uint32_t sc_cur = (lane < k_groups) ? static_cast<uint32_t>(sc_c[lane]) : 0u;
                 mtp_u32x4 wv0_cur = __builtin_nontemporal_load(w4_c + lane);
                 mtp_u32x4 wv1_cur = __builtin_nontemporal_load(w4_c + 32u + lane);
                 mtp_u32x4 wv2_cur = {};
-                if (lane < 16u) wv2_cur = __builtin_nontemporal_load(w4_c + 64u + lane);
+                if (has_tail && lane < 16u) wv2_cur = __builtin_nontemporal_load(w4_c + 64u + lane);
 
                 #pragma nounroll
                 for (uint32_t row = global_wave; row < vocab_loc; row += total_waves) {
@@ -1252,16 +1255,18 @@ __device__ __forceinline__ void mtp_phase_q4_lm_part(
                     mtp_u32x4 wv0_nxt = {};
                     mtp_u32x4 wv1_nxt = {};
                     if (has_nxt) {
-                        G_CPTR(mtp_u32x4) w4_n = w4_base + static_cast<uint64_t>(row_nxt) * 80u;
-                        G_CPTR(uint16_t) sc_n = sc_base + static_cast<uint64_t>(row_nxt) * 20u;
-                        if (lane < 20u) sc_nxt = static_cast<uint32_t>(sc_n[lane]);
+                        G_CPTR(mtp_u32x4) w4_n = w4_base + static_cast<uint64_t>(row_nxt) * k_pairs;
+                        G_CPTR(uint16_t) sc_n = sc_base + static_cast<uint64_t>(row_nxt) * k_groups;
+                        if (lane < k_groups) sc_nxt = static_cast<uint32_t>(sc_n[lane]);
                         wv0_nxt = __builtin_nontemporal_load(w4_n + lane);
                         wv1_nxt = __builtin_nontemporal_load(w4_n + 32u + lane);
                     }
-                    // All 3 __shfl calls execute with full wave active before any lane < 16u branch.
+                    // All __shfl calls execute with full wave active before any lane < 16u branch.
                     const float gs0 = hix2_h_bits2f(static_cast<uint16_t>(__shfl(static_cast<int>(sc_cur), static_cast<int>(lane >> 2), 32)));
                     const float gs1 = hix2_h_bits2f(static_cast<uint16_t>(__shfl(static_cast<int>(sc_cur), static_cast<int>(8u + (lane >> 2)), 32)));
-                    const float gs2 = hix2_h_bits2f(static_cast<uint16_t>(__shfl(static_cast<int>(sc_cur), static_cast<int>(16u + (lane >> 2)), 32)));
+                    const float gs2 = has_tail
+                        ? hix2_h_bits2f(static_cast<uint16_t>(__shfl(static_cast<int>(sc_cur), static_cast<int>(16u + (lane >> 2)), 32)))
+                        : 0.0f;
                     float row_acc = 0.0f;
                     const uint32_t idx0 = lane * 8u;
                     accum_group(wv0_cur[0], wv0_cur[1], *reinterpret_cast<const uint4*>(&s_u.lm.s_x_u32[idx0]), gs0, row_acc);
@@ -1270,11 +1275,11 @@ __device__ __forceinline__ void mtp_phase_q4_lm_part(
                     accum_group(wv1_cur[0], wv1_cur[1], *reinterpret_cast<const uint4*>(&s_u.lm.s_x_u32[idx1]), gs1, row_acc);
                     accum_group(wv1_cur[2], wv1_cur[3], *reinterpret_cast<const uint4*>(&s_u.lm.s_x_u32[idx1 + 4u]), gs1, row_acc);
                     mtp_u32x4 wv2_nxt = {};
-                    if (has_nxt && lane < 16u) {
-                        G_CPTR(mtp_u32x4) w4_n = w4_base + static_cast<uint64_t>(row_nxt) * 80u;
+                    if (has_tail && has_nxt && lane < 16u) {
+                        G_CPTR(mtp_u32x4) w4_n = w4_base + static_cast<uint64_t>(row_nxt) * k_pairs;
                         wv2_nxt = __builtin_nontemporal_load(w4_n + 64u + lane);
                     }
-                    if (lane < 16u) {
+                    if (has_tail && lane < 16u) {
                         const uint32_t idx2 = (64u + lane) * 8u;
                         accum_group(wv2_cur[0], wv2_cur[1], *reinterpret_cast<const uint4*>(&s_u.lm.s_x_u32[idx2]), gs2, row_acc);
                         accum_group(wv2_cur[2], wv2_cur[3], *reinterpret_cast<const uint4*>(&s_u.lm.s_x_u32[idx2 + 4u]), gs2, row_acc);

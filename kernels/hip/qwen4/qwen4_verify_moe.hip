@@ -385,8 +385,8 @@ __device__ __forceinline__ void moe_verify_non_soa_gemv(
                         const size_t to1 = static_cast<size_t>(hix2_readfirst_u32(b_t1));
                         const uint32_t idx0 = (((is20_mask >> kb_s) & 1u) != 0u) ? lane26 : lane30;
                         const uint32_t idx1 = (((is20_mask >> (kb_s + 1)) & 1u) != 0u) ? lane26 : lane30;
-                        o0 = (codes + to0)[idx0];
-                        o1 = (codes + to1)[idx1];
+                        o0 = hix2_v6_load_u32<true>(codes + to0 + idx0);
+                        o1 = hix2_v6_load_u32<true>(codes + to1 + idx1);
                     };
 
                     uint32_t pw0 = 0u, pw1 = 0u;
@@ -420,7 +420,7 @@ __device__ __forceinline__ void moe_verify_non_soa_gemv(
                                 uint32_t wa0, wb0, fr0, wa1, wb1, fr1;
                                 pre.shfl_pair(is20_0, pw0, is20_1, pw1, wa0, wb0, fr0, wa1, wb1, fr1);
                                 uint32_t q00, q01, q10, q11;
-                                moe_decode_pair_20_18<false>(pre, lane, is20_0, is20_1, wa0, wb0, fr0, wa1, wb1, fr1, q00, q01, q10, q11);
+                                moe_decode_pair_20_18<true>(pre, lane, is20_0, is20_1, wa0, wb0, fr0, wa1, wb1, fr1, q00, q01, q10, q11);
                                 if (kb + 2 < w_cnt) {
                                     load_b2_20_18(kb + 2, pw0, pw1);
                                 }
@@ -437,7 +437,7 @@ __device__ __forceinline__ void moe_verify_non_soa_gemv(
                                 const uint32_t toff = hix2_readfirst_u32(hix2_v6_shfl_u32(toff_lane, static_cast<uint32_t>(kb)));
                                 const int cid_t = static_cast<int>(hix2_readfirst_u32(hix2_v6_shfl_u32(tcid_lane, static_cast<uint32_t>(kb))));
                                 uint32_t q0 = 0u, q1 = 0u;
-                                hix2_v6_decode_tile_coop_w32_fn<false>(
+                                hix2_v6_decode_tile_coop_w32_fn<true>(
                                     [&]() __attribute__((always_inline)) { return desc; },
                                     has_cb3, codes + toff, cid_t, lane, q0, q1);
                                 const uint32_t x_off = x_w_base + static_cast<uint32_t>(kb) * 4u;

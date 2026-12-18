@@ -310,6 +310,7 @@ fn buildAllHipModulesForArch(
             .name = "hix2_hi2_gemv_f16",
             .max_vgprs = if (is_rdna3) "96" else "64",
             .require_insns = &.{ "v_perm_b32", DOT2_F16, "global_load_.*slc" },
+            .forbid_insns = &.{"flat_load_|flat_store_"},
         },
     });
 
@@ -1245,9 +1246,9 @@ fn buildAllHipModulesForArch(
         .{ .name = "hix2_moe_router_logits_bm64_prefill", .max_vgprs = "48" },
         .{ .name = "hix2_moe_router_select_prefill", .max_vgprs = "48" },
         .{ .name = "hix2_moe_sort_tiles_prefill", .max_vgprs = "64" },
-        .{ .name = "hix2_moe_fwht_i8_prefill", .max_vgprs = "64" },
-        .{ .name = "hix2_moe_prefill_a8_v8", .max_vgprs = "256", .require_insns = if (is_rdna3) &.{ WMMA_IU8, "v_perm_b32" } else &.{ DOT4_I8, "v_perm_b32" } },
-        .{ .name = "hix2_moe_prefill_a8_bm16", .max_vgprs = "128", .require_insns = if (is_rdna3) &.{ WMMA_IU8, "v_perm_b32" } else &.{ DOT4_I8, "v_perm_b32" } },
+        .{ .name = "hix2_moe_fwht_i8_prefill", .max_vgprs = "64", .forbid_insns = &.{"flat_load_|flat_store_"} },
+        .{ .name = "hix2_moe_prefill_a8_v8", .max_vgprs = "256", .require_insns = if (is_rdna3) &.{ WMMA_IU8, "v_perm_b32" } else &.{ DOT4_I8, "v_perm_b32" }, .forbid_insns = &.{"flat_load_|flat_store_"} },
+        .{ .name = "hix2_moe_prefill_a8_bm16", .max_vgprs = "128", .require_insns = if (is_rdna3) &.{ WMMA_IU8, "v_perm_b32" } else &.{ DOT4_I8, "v_perm_b32" }, .forbid_insns = &.{"flat_load_|flat_store_"} },
     });
 
     var ggml_audit_specs: [2 + 6 * 6]KernelAuditSpec = undefined;

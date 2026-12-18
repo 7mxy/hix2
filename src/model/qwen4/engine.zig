@@ -22,6 +22,8 @@ const megakernel = @import("megakernel.zig");
 const p2p_tp = @import("../../sched/p2p_tp.zig");
 const chunk_policy = @import("../../sched/chunk_policy.zig");
 const prof_mod = @import("../../sched/prof.zig");
+const step_pipeline_mod = @import("../../sched/step_pipeline.zig");
+const wait_queue = @import("../../sched/wait_queue.zig");
 const types = @import("types.zig");
 const hi2_v6_twopass = @import("../hi2_v6_twopass.zig");
 const weights = @import("weights.zig");
@@ -236,8 +238,11 @@ pub const Qwen4Engine = struct {
     mixed_prefill_override: u32 = 0,
     step_io_bufs: [abi.HIX2_TP_MAX_WORLD]?hal.GpuBuf = @splat(null),
     step_io_tok_stride: usize = 0,
+    step_io_out_stride: usize = 0,
     step_io_out_off: usize = 0,
     step_io_slot: u8 = 0,
+    step_pipeline: step_pipeline_mod.StepPipelineState = .{},
+    next_arrival_seq: u64 = 1,
     chunk_sigs: [abi.HIX2_TP_MAX_WORLD][2]hal.Signal = undefined,
     chunk_sigs_inited: bool = false,
     chunk_inflight: [2]bool = .{ false, false },
@@ -354,11 +359,15 @@ pub const Qwen4Engine = struct {
         return rk.scratch.tok_ids.va;
     }
 
-    pub fn stepOutTokVa(self: *const Qwen4Engine, r: usize, rk: weights.Qwen4RankView) u64 {
+    pub fn stepOutTokVaForSlot(self: *const Qwen4Engine, r: usize, io_slot: u8, rk: weights.Qwen4RankView) u64 {
         if (self.step_io_bufs[r]) |b| {
-            if (b.host_ptr != null) return b.va + self.step_io_out_off;
+            if (b.host_ptr != null) return b.va + self.step_io_out_off + @as(u64, io_slot) * self.step_io_out_stride;
         }
         return rk.scratch.out_tok.va;
+    }
+
+    pub fn stepOutTokVa(self: *const Qwen4Engine, r: usize, rk: weights.Qwen4RankView) u64 {
+        return self.stepOutTokVaForSlot(r, 0, rk);
     }
 
     pub fn drainChunkSlot(self: *Qwen4Engine, io_slot: u8) !void {
@@ -1018,8 +1027,9 @@ pub const Qwen4Engine = struct {
         }
 
         const step_io_tok_stride = std.mem.alignForward(usize, @max(max_m, 1) * 4, 256);
+        const step_io_out_stride = std.mem.alignForward(usize, @max(max_s * 4, 64), 256);
         const step_io_out_off = 2 * step_io_tok_stride;
-        const step_io_total = step_io_out_off + std.mem.alignForward(usize, @max(max_s * 4, 64), 256);
+        const step_io_total = step_io_out_off + 2 * step_io_out_stride;
         var step_io_bufs: [abi.HIX2_TP_MAX_WORLD]?hal.GpuBuf = @splat(null);
         errdefer for (&step_io_bufs) |*ob| {
             if (ob.*) |b| device.freeMem(b);
@@ -1099,7 +1109,9 @@ pub const Qwen4Engine = struct {
             .moe_hybrid_host_buf = moe_hybrid_host_buf,
             .step_io_bufs = step_io_bufs,
             .step_io_tok_stride = step_io_tok_stride,
+            .step_io_out_stride = step_io_out_stride,
             .step_io_out_off = step_io_out_off,
+            .step_pipeline = step_pipeline_mod.StepPipelineState.init(@import("util").env.isStepPipelineEnabled()),
             .chunk_sigs = chunk_sigs,
             .chunk_sigs_inited = chunk_sigs_inited,
             .k = kernels,
@@ -1856,7 +1868,8 @@ pub const Qwen4Engine = struct {
     }
 
     pub fn clearRadixCache(self: *Qwen4Engine) void {
-        self.drainInflightPrefill() catch {};
+        if (!self.drainStepPipeline()) return;
+        self.drainInflightPrefill() catch return;
         for (0..self.tp_world) |r| {
             const rk = self.rankAt(r);
             if (rk.kv_offload.*) |*kvo| kvo.drainAll() catch {};
@@ -1882,11 +1895,13 @@ pub const Qwen4Engine = struct {
     }
 
     pub fn deinit(self: *Qwen4Engine) void {
+        var gpu_idle = self.drainStepPipeline();
         self.stopMegaWorker();
         self.stopVerifyMegaWorker();
-        self.drainInflightPrefill() catch {};
+        self.drainInflightPrefill() catch {
+            gpu_idle = false;
+        };
         self.ple_worker.stopAndJoin();
-        var gpu_idle = true;
         for (0..self.tp_world) |r| {
             const rk = self.rankAt(r);
             self.device.submitBarrier(rk.q, &.{}, rk.drain_sig) catch {
@@ -1912,6 +1927,12 @@ pub const Qwen4Engine = struct {
         }
 
         self.clearRadixCache();
+        for (self.snaps) |*ss| {
+            if (ss.used) {
+                ss.snap.deinit(self.allocator);
+                ss.used = false;
+            }
+        }
         for (0..self.tp_world) |r| {
             const rk = self.rankAt(r);
             if (rk.radix.*) |*rt| rt.deinit();
@@ -2128,7 +2149,10 @@ pub const Qwen4Engine = struct {
         return self.w.mc.indexer_budget;
     }
 
-    pub fn syncComputeQueue(self: *Qwen4Engine) !void {
+    pub fn syncComputeQueue(self: *Qwen4Engine) anyerror!void {
+        if (self.step_pipeline.hasInflight()) {
+            _ = try self.retireInflightStep();
+        }
         try self.drainInflightPrefill();
         for (0..self.tp_world) |r| {
             const rk = self.rankAt(r);
@@ -2304,6 +2328,8 @@ pub const Qwen4Engine = struct {
 
         const req_id = self.next_req_id;
         self.next_req_id += 1;
+        const arr_seq = self.next_arrival_seq;
+        self.next_arrival_seq += 1;
         try self.waiting.append(self.allocator, .{
             .req_id = req_id,
             .prompt_tokens = prompt_copy,
@@ -2313,6 +2339,8 @@ pub const Qwen4Engine = struct {
             .rope_delta = rope_delta,
             .sampling = sampling,
             .eos_token_id = eos_token_id,
+            .arrival_seq = arr_seq,
+            .enqueued_ns = @intCast(@max(@as(i128, 0), util.nowNs())),
         });
         for (images) |*im| im.deinit();
         prof_mod.usdtProbe2("hix2", "req_enqueue", req_id, prompt_copy.len);
@@ -2329,10 +2357,22 @@ pub const Qwen4Engine = struct {
     }
 
     fn freeSequenceAllRanks(self: *Qwen4Engine, slot_idx: usize) void {
+        self.freeSequenceAllRanksEx(slot_idx, false);
+    }
+
+    fn retireSequenceAllRanks(self: *Qwen4Engine, slot_idx: usize) void {
+        self.freeSequenceAllRanksEx(slot_idx, true);
+    }
+
+    fn freeSequenceAllRanksEx(self: *Qwen4Engine, slot_idx: usize, record_prior: bool) void {
         self.slots[slot_idx].freeVisionHostState(self.allocator);
         if (self.solospec) |*ss| ss.resetSlot(slot_idx);
-        if (self.dflash2) |*df| df.resetSlot(slot_idx);
-        if (self.mtp) |*mt| mt.resetSlot(slot_idx);
+        if (self.dflash2) |*df| {
+            if (record_prior) df.retireSlot(slot_idx) else df.resetSlot(slot_idx);
+        }
+        if (self.mtp) |*mt| {
+            if (record_prior) mt.retireSlot(slot_idx) else mt.resetSlot(slot_idx);
+        }
         if (self.qsa_ws) |*ws| _ = ws.pool.releaseSeq(@intCast(slot_idx));
         for (0..self.tp_world) |r| {
             const rk = self.rankAt(r);
@@ -2597,6 +2637,8 @@ pub const Qwen4Engine = struct {
                 .prompt_tokens = empty_prompt,
                 .sampling = sl.sampling,
                 .eos_token_id = sl.eos_token_id,
+                .arrival_seq = sl.arrival_seq,
+                .enqueued_ns = sl.enqueued_ns,
                 .swapped = sw,
             });
             if (self.prof) |p| p.onPreempt(sl.req_id);
@@ -2631,6 +2673,8 @@ pub const Qwen4Engine = struct {
             .sampling = next_samp,
             .eos_token_id = sl.eos_token_id,
             .preserved_cached_prompt_tokens = sl.cached_prompt_tokens,
+            .arrival_seq = sl.arrival_seq,
+            .enqueued_ns = sl.enqueued_ns,
         });
         sl.vis_emb = &.{};
         sl.vis_dst_pos = &.{};
@@ -2665,6 +2709,7 @@ pub const Qwen4Engine = struct {
             while (i > 0) {
                 i -= 1;
                 if (exclude_slot != null and exclude_slot.? == i) continue;
+                if (self.step_pipeline.isSlotPinned(i)) continue;
                 const sl = &self.slots[i];
                 if (!sl.in_use) continue;
                 if (sl.processed_pos >= sl.prompt_len) {
@@ -2674,6 +2719,7 @@ pub const Qwen4Engine = struct {
                 if (victim == null) victim = i;
             }
             const v_idx = victim orelse return false;
+            try self.drainInflightPrefill();
             try self.preemptSlot(v_idx);
             _ = self.evictRadixLru(min_free_blocks -| kp.freeBlocksRemaining(0));
             free_now = kp.freeBlocksRemaining(0);
@@ -2731,7 +2777,7 @@ pub const Qwen4Engine = struct {
         return self.snaps[ss].steer_alpha_bits == self.effectiveSteerAlphaBits(req_alpha);
     }
 
-    pub fn captureRadixPrefix(self: *Qwen4Engine, sl: *types.Qwen4SeqSlot) !void {
+    pub fn captureRadixPrefix(self: *Qwen4Engine, sl: *types.Qwen4SeqSlot) anyerror!void {
         if (sl.vis_emb.len > 0 or sl.mrope_pos.len > 0 or sl.rope_delta != 0) return;
         if (self.steer) |*st| {
             const sl_bits = canonicalSteerAlphaBits(sl.sampling.steer_alpha orelse st.default_alpha);
@@ -2807,6 +2853,30 @@ pub const Qwen4Engine = struct {
         sl.cached_prefix_len = sl.processed_pos;
     }
 
+    fn finalizeCancelledSlot(self: *Qwen4Engine, sl: *types.Qwen4SeqSlot) void {
+        const req_id = sl.req_id;
+        self.deltas.append(self.allocator, .{
+            .req_id = req_id,
+            .token_id = 0,
+            .finished = true,
+            .finish_reason = "cancelled",
+            .prompt_tokens = sl.prompt_len,
+            .completion_tokens = sl.generated_count,
+            .cached_prompt_tokens = sl.cached_prompt_tokens,
+        }) catch {};
+        self.retireSequenceAllRanks(sl.slot_idx);
+        sl.in_use = false;
+        sl.pending_cancel = false;
+        sl.prompt_len = 0;
+        sl.processed_pos = 0;
+        sl.generated_count = 0;
+        sl.cached_prefix_len = 0;
+        sl.cached_prompt_tokens = 0;
+        self.total_requests_cancelled += 1;
+        prof_mod.usdtProbe2("hix2", "req_cancel", req_id, 0);
+        if (self.prof) |p| p.onCancel(req_id);
+    }
+
     pub fn cancelRequest(self: *Qwen4Engine, req_id: u64) bool {
         for (self.waiting.items, 0..) |*wr, i| {
             if (wr.req_id == req_id) {
@@ -2820,69 +2890,103 @@ pub const Qwen4Engine = struct {
         }
         for (self.slots) |*sl| {
             if (sl.in_use and sl.req_id == req_id) {
+                if (self.step_pipeline.requestDeferredCancel(sl.slot_idx, req_id)) {
+                    sl.pending_cancel = true;
+                    return true;
+                }
                 self.drainInflightPrefill() catch {};
-                self.deltas.append(self.allocator, .{
-                    .req_id = req_id,
-                    .token_id = 0,
-                    .finished = true,
-                    .finish_reason = "cancelled",
-                    .prompt_tokens = sl.prompt_len,
-                    .completion_tokens = sl.generated_count,
-                    .cached_prompt_tokens = sl.cached_prompt_tokens,
-                }) catch {};
-                self.freeSequenceAllRanks(sl.slot_idx);
-                sl.in_use = false;
-                sl.prompt_len = 0;
-                sl.processed_pos = 0;
-                sl.generated_count = 0;
-                sl.cached_prefix_len = 0;
-                sl.cached_prompt_tokens = 0;
-                self.total_requests_cancelled += 1;
-                prof_mod.usdtProbe2("hix2", "req_cancel", req_id, 0);
-                if (self.prof) |p| p.onCancel(req_id);
+                self.finalizeCancelledSlot(sl);
                 return true;
             }
         }
         return false;
     }
 
+    const WaitingPick = struct {
+        index: usize,
+        need_blocks: usize,
+    };
+
+    fn selectWaitingCandidate(self: *Qwen4Engine, free_budget: ?usize) ?WaitingPick {
+        if (self.waiting.items.len == 0) return null;
+        const now_ns: u64 = @intCast(@max(@as(i128, 0), util.nowNs()));
+        var best: ?wait_queue.WaitCandidate = null;
+        for (self.waiting.items, 0..) |*wr, i| {
+            var hit_toks: usize = 0;
+            var restore_toks: usize = 0;
+            var prompt_len: usize = wr.prompt_tokens.len;
+            var need_blks: usize = 0;
+            if (wr.swapped) |*sw| {
+                prompt_len = sw.prompt_len;
+                hit_toks = sw.processed_pos;
+                restore_toks = sw.num_blocks * RadixMod.BLOCK_SIZE;
+                need_blks = sw.num_blocks + 1;
+            } else {
+                var reusable_blks: usize = 0;
+                if (wr.vis_emb.len == 0 and wr.mrope_pos.len == 0 and wr.prompt_tokens.len > 1) {
+                    if (self.radix) |*rt| {
+                        const probe = rt.matchPrefix(wr.prompt_tokens[0 .. wr.prompt_tokens.len - 1]);
+                        if (self.steerAlphaMatchesSnap(probe.snapshot_slot, wr.sampling.steer_alpha)) {
+                            hit_toks = probe.snapshot_tokens;
+                            reusable_blks = probe.vram_snapshot_blocks;
+                            const total_blks = probe.snapshot_tokens / RadixMod.BLOCK_SIZE;
+                            const promo_blks = total_blks -| probe.vram_snapshot_blocks;
+                            restore_toks = promo_blks * RadixMod.BLOCK_SIZE;
+                        }
+                    }
+                }
+                const full_blks = (wr.prompt_tokens.len + RadixMod.BLOCK_SIZE - 1) / RadixMod.BLOCK_SIZE;
+                need_blks = @max(@as(usize, 1), full_blks -| reusable_blks);
+            }
+            if (free_budget) |fb| {
+                if (need_blks > fb) continue;
+            }
+            const cand = wait_queue.WaitCandidate{
+                .index = i,
+                .arrival_seq = wr.arrival_seq,
+                .enqueued_ns = wr.enqueued_ns,
+                .is_preempted = (wr.swapped != null or wr.preserved_cached_prompt_tokens != null),
+                .prompt_len = prompt_len,
+                .prefix_hit_tokens = hit_toks,
+                .restore_tokens = restore_toks,
+                .need_blocks = need_blks,
+            };
+            if (best == null or wait_queue.isAhead(cand, best.?, now_ns, wait_queue.DEFAULT_MAX_WAIT_NS)) {
+                best = cand;
+            }
+        }
+        const chosen = best orelse return null;
+        return .{ .index = chosen.index, .need_blocks = chosen.need_blocks };
+    }
+
     fn admitWaiting(self: *Qwen4Engine) !void {
+        if (self.step_pipeline.inflight) |inf| {
+            if (inf.mode == .megakernel) return;
+        }
         while (self.waiting.items.len > 0) {
             var free_slot: ?*types.Qwen4SeqSlot = null;
             for (self.slots) |*sl| {
-                if (!sl.in_use) {
+                if (!sl.in_use and !self.step_pipeline.isSlotPinned(sl.slot_idx)) {
                     free_slot = sl;
                     break;
                 }
             }
             const sl = free_slot orelse break;
 
+            var pick = self.selectWaitingCandidate(null) orelse break;
             if (self.kv_pager) |*kp| {
-                const need_blks: usize = if (self.waiting.items[0].swapped) |*sw|
-                    sw.num_blocks + 1
-                else blk: {
-                    const peek_tok = self.waiting.items[0].prompt_tokens;
-                    var reusable_blks: usize = 0;
-                    if (self.waiting.items[0].vis_emb.len == 0 and self.waiting.items[0].mrope_pos.len == 0 and peek_tok.len > 1) {
-                        if (self.radix) |*rt| {
-                            const probe = rt.matchPrefix(peek_tok[0 .. peek_tok.len - 1]);
-                            if (self.steerAlphaMatchesSnap(probe.snapshot_slot, self.waiting.items[0].sampling.steer_alpha)) {
-                                reusable_blks = probe.vram_snapshot_blocks;
-                            }
-                        }
-                    }
-                    const full_blks = (peek_tok.len + RadixMod.BLOCK_SIZE - 1) / RadixMod.BLOCK_SIZE;
-                    break :blk @max(@as(usize, 1), full_blks -| reusable_blks);
-                };
                 var free_now = kp.freeBlocksRemaining(0);
-                if (free_now < need_blks) {
-                    _ = self.evictRadixLru(need_blks - free_now);
+                if (free_now < pick.need_blocks) {
+                    _ = self.evictRadixLru(pick.need_blocks - free_now);
                     free_now = kp.freeBlocksRemaining(0);
                 }
-                if (free_now < need_blks and self.activeSlotCount() > 0) break;
+                if (free_now < pick.need_blocks and self.activeSlotCount() > 0) {
+                    pick = self.selectWaitingCandidate(free_now) orelse break;
+                }
             }
+            const pick_idx = pick.index;
 
-            var wr = self.waiting.orderedRemove(0);
+            var wr = self.waiting.orderedRemove(pick_idx);
             defer self.allocator.free(wr.prompt_tokens);
             errdefer wr.freeVisionHostState(self.allocator);
             self.stopMegaWorker();
@@ -2934,7 +3038,10 @@ pub const Qwen4Engine = struct {
                 sw.vis_dst_pos = &.{};
                 sw.rope_delta = 0;
                 sl.in_use = true;
+                sl.pending_cancel = false;
                 sl.req_id = wr.req_id;
+                sl.arrival_seq = wr.arrival_seq;
+                sl.enqueued_ns = wr.enqueued_ns;
                 sl.sampling = wr.sampling;
                 sl.eos_token_id = wr.eos_token_id;
                 sl.prompt_len = sw.prompt_len;
@@ -3013,7 +3120,10 @@ pub const Qwen4Engine = struct {
             sl.history.clearRetainingCapacity();
             try sl.history.appendSlice(self.allocator, wr.prompt_tokens);
             sl.in_use = true;
+            sl.pending_cancel = false;
             sl.req_id = wr.req_id;
+            sl.arrival_seq = wr.arrival_seq;
+            sl.enqueued_ns = wr.enqueued_ns;
             sl.sampling = wr.sampling;
             sl.eos_token_id = wr.eos_token_id;
             sl.prompt_len = wr.prompt_tokens.len;
@@ -3034,7 +3144,267 @@ pub const Qwen4Engine = struct {
         }
     }
 
+    fn monotonicNsNow() i128 {
+        var ts: std.os.linux.timespec = undefined;
+        _ = std.os.linux.clock_gettime(.MONOTONIC, &ts);
+        return @as(i128, ts.sec) * 1_000_000_000 + @as(i128, ts.nsec);
+    }
+
+    fn buildInflightStepMeta(
+        self: *const Qwen4Engine,
+        cands: []const types.StepCandidate,
+        n_decode: usize,
+        strict_bg_dec: usize,
+        pf_toks_this_step: usize,
+        had_inflight_prefill: bool,
+        need_mtp_sync: bool,
+        need_df2_prefill_sync: bool,
+        ts_submit_ns: i128,
+        sub: forward.BatchSubmitOut,
+    ) step_pipeline_mod.InflightStep {
+        std.debug.assert(cands.len <= step_pipeline_mod.MAX_PIPELINE_CANDS);
+        var inf = step_pipeline_mod.InflightStep{
+            .mode = sub.mode,
+            .io_slot = sub.io_slot,
+            .ple_async_active = sub.ple_async_active,
+            .n_cands = cands.len,
+            .n_sample = 0,
+            .any_stochastic = sub.any_stochastic,
+            .all_logits_staged = sub.all_logits_staged,
+            .n_decode = n_decode,
+            .strict_bg_dec = strict_bg_dec,
+            .pf_toks_this_step = pf_toks_this_step,
+            .had_inflight_prefill = had_inflight_prefill,
+            .need_mtp_sync = need_mtp_sync,
+            .need_df2_prefill_sync = need_df2_prefill_sync,
+            .graph_replayed = sub.graph_replayed,
+            .m_tot = sub.m_tot,
+            .t0_ns = sub.t0_ns,
+            .ts_submit_ns = ts_submit_ns,
+        };
+        const w_copy = @min(inf.mega_seqs.len, sub.mega_seqs.len);
+        @memcpy(inf.mega_seqs[0..w_copy], sub.mega_seqs[0..w_copy]);
+        var n_sample: u32 = 0;
+        for (cands, 0..) |c, bi| {
+            const sl = &self.slots[c.slot_idx];
+            inf.cands[bi] = .{
+                .slot_idx = c.slot_idx,
+                .req_id = c.req_id,
+                .pos_start = c.pos_start,
+                .len = c.len,
+                .is_decode = c.is_decode,
+                .is_last = c.is_last,
+                .do_sample = c.do_sample,
+                .tok_off = self.batch_tok_offs[bi],
+                .sampling = .{
+                    .max_tokens = c.sampling.max_tokens,
+                    .temperature = c.sampling.temperature,
+                    .top_p = c.sampling.top_p,
+                    .top_k = c.sampling.top_k,
+                    .seed = c.sampling.seed,
+                    .generated_count = sl.generated_count,
+                },
+            };
+            if (c.do_sample) {
+                inf.sample_idx[n_sample] = @intCast(bi);
+                n_sample += 1;
+            }
+        }
+        inf.n_sample = n_sample;
+        return inf;
+    }
+
+    fn commitRetiredBatch(
+        self: *Qwen4Engine,
+        inf: *const step_pipeline_mod.InflightStep,
+        out_tokens: []const u32,
+        step_ns: i128,
+    ) !void {
+        if (inf.n_decode > 0 and inf.pf_toks_this_step > 0) {
+            self.total_ragged_steps += 1;
+        }
+        if (step_ns > 0 and !(inf.n_decode > 0 and inf.had_inflight_prefill)) {
+            self.mixed_policy.observeStep(inf.strict_bg_dec, inf.pf_toks_this_step, @as(f64, @floatFromInt(step_ns)) / 1.0e6);
+        }
+
+        for (inf.candsSlice(), 0..) |c, bi| {
+            const sl = &self.slots[c.slot_idx];
+            if (self.step_pipeline.takePendingCancel(c.slot_idx, c.req_id) or (sl.pending_cancel and sl.req_id == c.req_id)) {
+                if (sl.in_use and sl.req_id == c.req_id) {
+                    self.finalizeCancelledSlot(sl);
+                }
+                continue;
+            }
+            if (!sl.in_use or sl.req_id != c.req_id) continue;
+            sl.processed_pos += c.len;
+            if (!c.is_decode) {
+                self.total_prefill_tokens_computed += c.len;
+                if (self.shouldCapturePrefillCheckpoint(sl, c.is_last)) {
+                    try self.captureRadixPrefix(sl);
+                }
+                if (c.is_last) {
+                    if (sl.sampling.max_tokens == 0) {
+                        self.drainInflightPrefill() catch {};
+                        try self.deltas.append(self.allocator, .{
+                            .req_id = sl.req_id,
+                            .token_id = 0,
+                            .finished = true,
+                            .finish_reason = "length",
+                            .prompt_tokens = sl.prompt_len,
+                            .completion_tokens = 0,
+                            .cached_prompt_tokens = sl.cached_prompt_tokens,
+                        });
+                        self.retireSequenceAllRanks(sl.slot_idx);
+                        sl.in_use = false;
+                        sl.pending_cancel = false;
+                        sl.cached_prefix_len = 0;
+                        sl.cached_prompt_tokens = 0;
+                        self.total_requests_completed += 1;
+                        self.syncQsaStreamStatsAndCheckOverflow();
+                        self.syncCpuTailWatchdog();
+                    } else {
+                        try self.recordGeneratedToken(sl, out_tokens[bi]);
+                    }
+                }
+            } else {
+                self.total_decode_steps += 1;
+                if (self.cfg.decode_snapshot_interval > 0 and sl.processed_pos % self.cfg.decode_snapshot_interval == 0) {
+                    try self.captureRadixPrefix(sl);
+                }
+                try self.recordGeneratedToken(sl, out_tokens[bi]);
+            }
+        }
+        if (inf.pf_toks_this_step > 0) {
+            if (self.dflash2) |*df| {
+                for (inf.candsSlice()) |c| {
+                    if (c.is_decode) continue;
+                    const sl = &self.slots[c.slot_idx];
+                    if (sl.in_use and sl.req_id == c.req_id) {
+                        try df.syncPrefillChunk(self, sl, c.tok_off, c.pos_start, c.len);
+                    }
+                }
+            }
+        }
+        if (inf.need_mtp_sync) {
+            if (self.mtp) |*mt| {
+                var mtp_cands: [step_pipeline_mod.MAX_PIPELINE_CANDS]types.StepCandidate = undefined;
+                for (inf.candsSlice(), 0..) |c, bi| {
+                    const sl = &self.slots[c.slot_idx];
+                    mtp_cands[bi] = .{
+                        .slot_idx = c.slot_idx,
+                        .req_id = c.req_id,
+                        .pos_start = c.pos_start,
+                        .len = c.len,
+                        .is_decode = c.is_decode,
+                        .is_last = c.is_last,
+                        .do_sample = c.do_sample,
+                        .sampling = sl.sampling,
+                    };
+                }
+                try mt.syncBatchStep(self, mtp_cands[0..inf.n_cands]);
+            }
+        }
+        self.finishStepTelemetry();
+    }
+
+    fn cancelInflightSlotsOnError(self: *Qwen4Engine, inf: *const step_pipeline_mod.InflightStep) void {
+        for (inf.candsSlice()) |c| {
+            _ = self.step_pipeline.takePendingCancel(c.slot_idx, c.req_id);
+            const sl = &self.slots[c.slot_idx];
+            if (sl.in_use and sl.req_id == c.req_id) {
+                self.finalizeCancelledSlot(sl);
+            }
+        }
+    }
+
+    pub fn retireInflightStep(self: *Qwen4Engine) anyerror!bool {
+        const inf = self.step_pipeline.inflight orelse return false;
+        // Keep `step_pipeline.inflight` and slot pins intact until the GPU wait
+        // completes so `drainStepPipeline()` can still issue a fallback wait on error.
+        try forward.waitAndRetireBatchAsync(self, &inf, self.host_batch_out_toks[0..inf.n_cands]);
+        _ = self.step_pipeline.finishInflight();
+        errdefer {
+            if (inf.mode != .megakernel) self.chunk_inflight[inf.io_slot] = false;
+            self.cancelInflightSlotsOnError(&inf);
+            self.step_pipeline.clearOnError();
+        }
+        const step_ns = monotonicNsNow() - inf.ts_submit_ns;
+        try self.commitRetiredBatch(&inf, self.host_batch_out_toks[0..inf.n_cands], step_ns);
+        return true;
+    }
+
+    pub fn drainStepPipeline(self: *Qwen4Engine) bool {
+        if (!self.step_pipeline.hasInflight()) return true;
+        if (self.retireInflightStep()) |_| {
+            return true;
+        } else |_| {
+            const w: usize = @intCast(self.tp_world);
+            if (self.step_pipeline.inflight) |inf| {
+                var wait_ok = true;
+                if (inf.mode == .megakernel) {
+                    for (0..w) |r| {
+                        _ = self.megaWorkerAt(r).waitStep(inf.mega_seqs[r]) catch {
+                            wait_ok = false;
+                        };
+                    }
+                } else {
+                    var gpu_ok = true;
+                    for (0..w) |r| {
+                        const rk = self.rankAt(r);
+                        self.device.waitSignal(rk.q, &self.chunk_sigs[r][inf.io_slot], 5_000_000_000) catch {
+                            gpu_ok = false;
+                            wait_ok = false;
+                        };
+                    }
+                    if (gpu_ok) self.chunk_inflight[inf.io_slot] = false;
+                }
+                if (inf.ple_async_active) {
+                    var ple_ok = true;
+                    self.ple_worker.waitDone() catch {
+                        ple_ok = false;
+                        wait_ok = false;
+                    };
+                    if (ple_ok) self.ple_job_pending = false;
+                }
+                if (!wait_ok) return false;
+
+                // GPU/PLE fallback waits confirmed completion: retry retirement so host
+                // token/position state stays synchronized, or cancel affected slots on error.
+                if (self.retireInflightStep()) |_| {
+                    return true;
+                } else |_| {
+                    self.cancelInflightSlotsOnError(&inf);
+                    self.step_pipeline.clearOnError();
+                    return true;
+                }
+            }
+            // `waitAndRetireBatchAsync` succeeded and `commitRetiredBatch` errdefer already
+            // cancelled partial slots and cleared `step_pipeline`.
+            return true;
+        }
+    }
+
     pub fn step(self: *Qwen4Engine) !bool {
+        var retired_any = false;
+        if (self.step_pipeline.hasInflight()) {
+            const inf = self.step_pipeline.inflight.?;
+            if (inf.mode != .megakernel and self.waiting.items.len > 0) {
+                try self.admitWaiting();
+            }
+            if (inf.mode == .megakernel or
+                inf.n_decode > 0 or
+                self.tp_world > 1 or
+                inf.need_mtp_sync or
+                inf.need_df2_prefill_sync or
+                inf.any_stochastic or
+                self.mtp != null or
+                self.dflash2 != null or
+                self.solospec != null)
+            {
+                retired_any = try self.retireInflightStep();
+            }
+        }
+
         try self.admitWaiting();
 
         var budget: usize = @intCast(self.cfg.max_chunk);
@@ -3049,7 +3419,7 @@ pub const Qwen4Engine = struct {
         for (0..n_slots) |off| {
             const scan_idx = if (n_slots > 0) (start_cursor + off) % n_slots else 0;
             const sl = &self.slots[scan_idx];
-            if (!sl.in_use or sl.processed_pos < sl.prompt_len) continue;
+            if (!sl.in_use or sl.pending_cancel or self.step_pipeline.isSlotPinned(sl.slot_idx) or sl.processed_pos < sl.prompt_len) continue;
             if (self.cfg.enforce_zero_eager_decode and n_cand >= types.GRAPH_MAX_BATCH) break;
             if (budget < 1) break;
             self.batch_cands[n_cand] = .{
@@ -3080,7 +3450,7 @@ pub const Qwen4Engine = struct {
         var pf_blks_est: usize = 0;
         const stream_stage_cap: usize = if (self.qsa_kvstream) |*qs| qs.cfg.stage_cap_blocks else std.math.maxInt(usize);
         for (self.slots) |*sl| {
-            if (!sl.in_use or sl.processed_pos >= sl.prompt_len) continue;
+            if (!sl.in_use or sl.pending_cancel or self.step_pipeline.isSlotPinned(sl.slot_idx) or sl.processed_pos >= sl.prompt_len) continue;
             if (sl.mrope_pos.len > 0 and has_mm_prefill) continue;
             if (budget == 0) break;
             if (sl.mrope_pos.len > 0) has_mm_prefill = true;
@@ -3116,7 +3486,12 @@ pub const Qwen4Engine = struct {
             pf_toks_this_step += chunk_len;
         }
 
-        if (n_cand == 0) return false;
+        if (n_cand == 0) {
+            if (self.step_pipeline.hasInflight()) {
+                return try self.retireInflightStep();
+            }
+            return retired_any;
+        }
 
         const strict_bg_dec: usize = n_decode;
         if (self.cfg.enforce_zero_eager_decode and n_decode > 0 and pf_toks_this_step > 0) {
@@ -3138,8 +3513,19 @@ pub const Qwen4Engine = struct {
             self.strict_decode_cursor = (last_dec_slot + 1) % n_slots;
         }
 
+        const will_run_sync_spec = (pf_toks_this_step == 0) and
+            ((self.solospec != null and n_decode == 1) or
+            (self.dflash2 != null and n_decode == 1) or
+            (self.mtp != null and n_decode >= 1));
+        if (retired_any and self.deltas.items.len > 0 and will_run_sync_spec) {
+            return true;
+        }
+
         if (self.solospec) |*ss| {
             if (n_decode == 1 and pf_toks_this_step == 0) {
+                if (self.step_pipeline.hasInflight()) {
+                    _ = try self.retireInflightStep();
+                }
                 const dec_sl = &self.slots[self.batch_cands[0].slot_idx];
                 if (try ss.runDecodeSpecStep(self, dec_sl)) {
                     self.finishStepTelemetry();
@@ -3148,6 +3534,9 @@ pub const Qwen4Engine = struct {
             }
         } else if (self.dflash2) |*df| {
             if (n_decode == 1 and pf_toks_this_step == 0) {
+                if (self.step_pipeline.hasInflight()) {
+                    _ = try self.retireInflightStep();
+                }
                 const dec_sl = &self.slots[self.batch_cands[0].slot_idx];
                 if (try df.runDecodeSpecStep(self, dec_sl)) {
                     self.finishStepTelemetry();
@@ -3156,6 +3545,9 @@ pub const Qwen4Engine = struct {
             }
         } else if (self.mtp) |*mt| {
             if (pf_toks_this_step == 0) {
+                if (self.step_pipeline.hasInflight()) {
+                    _ = try self.retireInflightStep();
+                }
                 const spec_ok = if (n_decode == 1)
                     try mt.runDecodeSpecStep(self, &self.slots[self.batch_cands[0].slot_idx])
                 else if (n_decode >= 2)
@@ -3172,7 +3564,7 @@ pub const Qwen4Engine = struct {
         var kv_ok_count: usize = 0;
         for (self.batch_cands[0..n_cand]) |c| {
             const sl = &self.slots[c.slot_idx];
-            if (!sl.in_use or sl.req_id != c.req_id) continue;
+            if (!sl.in_use or sl.pending_cancel or sl.req_id != c.req_id) continue;
             if (self.kv_pager) |_| {
                 const cur_blks = (sl.processed_pos + RadixMod.BLOCK_SIZE - 1) / RadixMod.BLOCK_SIZE;
                 const end_blks = (sl.processed_pos + c.len + RadixMod.BLOCK_SIZE - 1) / RadixMod.BLOCK_SIZE;
@@ -3180,7 +3572,7 @@ pub const Qwen4Engine = struct {
                 if (need > 0) {
                     const ok = try self.ensureKvBudgetForSlot(need, sl.slot_idx);
                     if (!ok) continue;
-                    if (!sl.in_use or sl.req_id != c.req_id) continue;
+                    if (!sl.in_use or sl.pending_cancel or sl.req_id != c.req_id) continue;
                     try self.ensureRangeAllRanks(sl.slot_idx, sl.processed_pos, c.len);
                 }
             }
@@ -3191,7 +3583,7 @@ pub const Qwen4Engine = struct {
         var n_batch: usize = 0;
         for (self.batch_cands[0..kv_ok_count]) |c| {
             const sl = &self.slots[c.slot_idx];
-            if (!sl.in_use or sl.req_id != c.req_id) continue;
+            if (!sl.in_use or sl.pending_cancel or sl.req_id != c.req_id) continue;
             const toks = if (c.is_decode)
                 sl.history.items[sl.history.items.len - 1 .. sl.history.items.len]
             else
@@ -3208,13 +3600,13 @@ pub const Qwen4Engine = struct {
             n_batch += 1;
         }
         if (n_batch == 0) {
+            if (self.step_pipeline.hasInflight()) {
+                return try self.retireInflightStep();
+            }
             self.stopMegaWorker();
-            return false;
+            return retired_any;
         }
 
-        const had_inflight_prefill = self.chunk_inflight[0] or self.chunk_inflight[1];
-        var ts0: std.os.linux.timespec = undefined;
-        _ = std.os.linux.clock_gettime(.MONOTONIC, &ts0);
         const need_mtp_sync = if (self.mtp) |*mt| (!mt.force_k0_verify or pf_toks_this_step > 0) else false;
         const need_df2_prefill_sync = if (self.dflash2) |*df| blk: {
             if (pf_toks_this_step == 0) break :blk false;
@@ -3231,82 +3623,84 @@ pub const Qwen4Engine = struct {
             }
             break :blk true;
         });
+
+        // Disjoint pure-prefill batches on TP=1 can enqueue into the alternate double-buffered
+        // I/O slot before waiting for the prior in-flight prefill step.
+        if (self.step_pipeline.hasInflight()) {
+            var cand_metas: [step_pipeline_mod.MAX_PIPELINE_CANDS]step_pipeline_mod.StepCandidateMeta = undefined;
+            for (self.batch_cands[0..n_batch], 0..) |c, bi| {
+                cand_metas[bi] = .{
+                    .slot_idx = c.slot_idx,
+                    .req_id = c.req_id,
+                    .pos_start = c.pos_start,
+                    .len = c.len,
+                    .is_decode = c.is_decode,
+                    .is_last = c.is_last,
+                    .do_sample = c.do_sample,
+                };
+            }
+            const next_needs_scratch = need_df2_prefill_sync or (need_mtp_sync and !pure_prefill_mid);
+            if (!self.step_pipeline.canOverlapDisjointBatch(cand_metas[0..n_batch], self.tp_world, next_needs_scratch)) {
+                _ = try self.retireInflightStep();
+            }
+        }
+
+        const had_inflight_prefill = self.chunk_inflight[0] or self.chunk_inflight[1];
+        const ts0_ns = monotonicNsNow();
         self.mtp_capture_sync = need_mtp_sync;
         self.prefill_mtp_handoff = pure_prefill_mid;
         self.dflash2_capture_active = need_df2_prefill_sync;
         defer self.mtp_capture_sync = false;
         defer self.prefill_mtp_handoff = false;
         defer self.dflash2_capture_active = false;
+
+        if (self.step_pipeline.shouldPipelineBatch(n_decode, pf_toks_this_step)) {
+            const sub = try forward.forwardBatchSubmitAsync(self, self.batch_items[0..n_batch], self.host_batch_out_toks[0..n_batch]);
+            self.mtp_capture_sync = false;
+            self.prefill_mtp_handoff = false;
+            self.dflash2_capture_active = false;
+
+            const inf_meta = self.buildInflightStepMeta(
+                self.batch_cands[0..n_batch],
+                n_decode,
+                strict_bg_dec,
+                pf_toks_this_step,
+                had_inflight_prefill,
+                need_mtp_sync,
+                need_df2_prefill_sync,
+                ts0_ns,
+                sub,
+            );
+            if (sub.mode != .none) {
+                if (self.step_pipeline.hasInflight()) {
+                    self.step_pipeline.total_overlapped_launches += 1;
+                    _ = try self.retireInflightStep();
+                }
+                self.step_pipeline.beginInflight(inf_meta);
+                return true;
+            }
+            const step_ns = monotonicNsNow() - ts0_ns;
+            try self.commitRetiredBatch(&inf_meta, self.host_batch_out_toks[0..n_batch], step_ns);
+            return true;
+        }
+
         try self.forwardBatch(self.batch_items[0..n_batch], self.host_batch_out_toks[0..n_batch]);
         self.mtp_capture_sync = false;
         self.prefill_mtp_handoff = false;
         self.dflash2_capture_active = false;
-        if (n_decode > 0 and pf_toks_this_step > 0) {
-            self.total_ragged_steps += 1;
-        }
-
-        for (self.batch_cands[0..n_batch], 0..) |c, bi| {
-            const sl = &self.slots[c.slot_idx];
-            sl.processed_pos += c.len;
-            if (!c.is_decode) {
-                self.total_prefill_tokens_computed += c.len;
-                if (self.shouldCapturePrefillCheckpoint(sl, c.is_last)) {
-                    try self.captureRadixPrefix(sl);
-                }
-                if (c.is_last) {
-                    if (sl.sampling.max_tokens == 0) {
-                        try self.deltas.append(self.allocator, .{
-                            .req_id = sl.req_id,
-                            .token_id = 0,
-                            .finished = true,
-                            .finish_reason = "length",
-                            .prompt_tokens = sl.prompt_len,
-                            .completion_tokens = 0,
-                            .cached_prompt_tokens = sl.cached_prompt_tokens,
-                        });
-                        self.freeSequenceAllRanks(sl.slot_idx);
-                        sl.in_use = false;
-                        sl.cached_prefix_len = 0;
-                        sl.cached_prompt_tokens = 0;
-                        self.total_requests_completed += 1;
-                        self.syncQsaStreamStatsAndCheckOverflow();
-                        self.syncCpuTailWatchdog();
-                    } else {
-                        try self.recordGeneratedToken(sl, self.host_batch_out_toks[bi]);
-                    }
-                }
-            } else {
-                self.total_decode_steps += 1;
-                if (self.cfg.decode_snapshot_interval > 0 and sl.processed_pos % self.cfg.decode_snapshot_interval == 0) {
-                    try self.captureRadixPrefix(sl);
-                }
-                try self.recordGeneratedToken(sl, self.host_batch_out_toks[bi]);
-            }
-        }
-        if (pf_toks_this_step > 0) {
-            if (self.dflash2) |*df| {
-                for (self.batch_cands[0..n_batch], 0..) |c, bi| {
-                    if (c.is_decode) continue;
-                    const sl = &self.slots[c.slot_idx];
-                    if (sl.in_use and sl.req_id == c.req_id) {
-                        try df.syncPrefillChunk(self, sl, self.batch_tok_offs[bi], c.pos_start, c.len);
-                    }
-                }
-            }
-        }
-        if (need_mtp_sync) {
-            if (self.mtp) |*mt| {
-                try mt.syncBatchStep(self, self.batch_cands[0..n_batch]);
-            }
-        }
-        var ts1: std.os.linux.timespec = undefined;
-        _ = std.os.linux.clock_gettime(.MONOTONIC, &ts1);
-        const step_ns: i128 = (@as(i128, ts1.sec) - @as(i128, ts0.sec)) * 1_000_000_000 +
-            (@as(i128, ts1.nsec) - @as(i128, ts0.nsec));
-        if (step_ns > 0 and !(n_decode > 0 and had_inflight_prefill)) {
-            self.mixed_policy.observeStep(strict_bg_dec, pf_toks_this_step, @as(f64, @floatFromInt(step_ns)) / 1.0e6);
-        }
-        self.finishStepTelemetry();
+        const step_ns = monotonicNsNow() - ts0_ns;
+        const sync_meta = self.buildInflightStepMeta(
+            self.batch_cands[0..n_batch],
+            n_decode,
+            strict_bg_dec,
+            pf_toks_this_step,
+            had_inflight_prefill,
+            need_mtp_sync,
+            need_df2_prefill_sync,
+            ts0_ns,
+            .{},
+        );
+        try self.commitRetiredBatch(&sync_meta, self.host_batch_out_toks[0..n_batch], step_ns);
         return true;
     }
 
@@ -3473,7 +3867,7 @@ pub const Qwen4Engine = struct {
             if (sl.processed_pos % RadixMod.BLOCK_SIZE == 0 and sl.processed_pos > sl.cached_prefix_len) {
                 self.captureRadixPrefix(sl) catch {};
             }
-            self.freeSequenceAllRanks(sl.slot_idx);
+            self.retireSequenceAllRanks(sl.slot_idx);
             sl.in_use = false;
             sl.cached_prefix_len = 0;
             sl.cached_prompt_tokens = 0;
@@ -3491,6 +3885,7 @@ pub const Qwen4Engine = struct {
     }
 
     pub fn hasActiveWork(self: *const Qwen4Engine) bool {
+        if (self.step_pipeline.hasInflight()) return true;
         if (self.waiting.items.len > 0 or self.deltas.items.len > 0) return true;
         for (self.slots) |sl| {
             if (sl.in_use) return true;

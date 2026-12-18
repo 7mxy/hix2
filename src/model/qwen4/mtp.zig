@@ -106,6 +106,11 @@ pub const MtpSlotState = struct {
     alpha_cooldown_interval: u32 = 24,
     alpha_cooldown_steps: u32 = 0,
     probe_k: u32 = 2,
+    verify_steps: u32 = 0,
+    depth0_bypass: bool = false,
+    alpha_backoff_shift: u5 = 0,
+    alpha_backoff_max: u5 = 1,
+    max_probe_interval: u32 = 512,
     sched: spec.AdaptiveSpecSchedule = .{
         .max_draft = MAX_MTP_DRAFT,
         .ema_accept = 0.72,
@@ -114,6 +119,7 @@ pub const MtpSlotState = struct {
         .min_ema = 0.30,
         .cooldown_interval = 24,
         .probe_k = 2,
+        .probe_backoff_max = 3,
         .k7_ema = 0.88,
         .k5_ema = 0.76,
         .k4_ema = 0.62,
@@ -122,6 +128,10 @@ pub const MtpSlotState = struct {
     },
 
     pub fn reset(self: *MtpSlotState) void {
+        self.resetWithPrior(self.initial_alpha);
+    }
+
+    pub fn resetWithPrior(self: *MtpSlotState, prior_alpha: f64) void {
         self.synced_pos = 0;
         self.pos_offset = 0;
         self.next_draft_valid = false;
@@ -131,9 +141,21 @@ pub const MtpSlotState = struct {
         self.prefetched_draft_req_id = 0;
         self.prefetched_draft_toks = @splat(0);
         self.cooldown_pending = 0;
-        self.token_alpha_ema = self.initial_alpha;
+        self.token_alpha_ema = prior_alpha;
         self.alpha_cooldown_steps = 0;
-        self.sched.resetForRequest();
+        self.verify_steps = 0;
+        self.depth0_bypass = false;
+        self.alpha_backoff_shift = 0;
+        self.sched.resetWithPrior(prior_alpha);
+    }
+
+    pub fn effectiveProbeInterval(self: *const MtpSlotState) u32 {
+        if (self.alpha_cooldown_interval == 0) return 0;
+        if (self.alpha_backoff_max == 0 or self.alpha_backoff_shift == 0) {
+            return self.alpha_cooldown_interval;
+        }
+        const shifted: u64 = @as(u64, self.alpha_cooldown_interval) << self.alpha_backoff_shift;
+        return @intCast(@min(shifted, @as(u64, @max(self.alpha_cooldown_interval, self.max_probe_interval))));
     }
 
     /// Updates per-token conditional acceptance EMA using the exact renewal identity
@@ -147,14 +169,19 @@ pub const MtpSlotState = struct {
         if (was_disabled and step_alpha >= self.min_alpha) {
             self.token_alpha_ema = @max(self.token_alpha_ema, self.min_alpha);
         }
+        self.verify_steps +|= 1;
         self.alpha_cooldown_steps = 0;
+        if (self.token_alpha_ema >= self.min_alpha) {
+            self.depth0_bypass = false;
+            self.alpha_backoff_shift = 0;
+        }
         self.sched.observe(accepted, drafted);
     }
 
-    /// Selects adaptive MTP draft length (targeting 3-7 at solo / zero-replay and
-    /// concurrency-scaled depth at c=2..8) based on acceptance history and batch regime.
-    pub fn selectAdaptiveK(
-        self: *MtpSlotState,
+    /// Non-mutating adaptive draft length query (used for post-step prefetch planning
+    /// so cooldown counters advance strictly once per decode step).
+    pub fn peekAdaptiveK(
+        self: *const MtpSlotState,
         batch_size: u32,
         max_draft_cap: u32,
         zero_replay_verify: bool,
@@ -202,17 +229,55 @@ pub const MtpSlotState = struct {
                 if (a >= 0.74) k = 3 else if (a >= 0.62) k = 2;
             }
         }
+        return if (k > 0) @min(cap, k) else 0;
+    }
 
+    /// Selects adaptive MTP draft length (targeting 3-7 at solo / zero-replay and
+    /// concurrency-scaled depth at c=2..8) based on acceptance history and batch regime,
+    /// entering depth-0 bypass with exponential probe backoff when below threshold.
+    pub fn selectAdaptiveK(
+        self: *MtpSlotState,
+        batch_size: u32,
+        max_draft_cap: u32,
+        zero_replay_verify: bool,
+        max_room: usize,
+    ) u32 {
+        const k = self.peekAdaptiveK(batch_size, max_draft_cap, zero_replay_verify, max_room);
         if (k > 0) {
             self.alpha_cooldown_steps = 0;
-            return @min(cap, k);
+            self.depth0_bypass = false;
+            self.alpha_backoff_shift = 0;
+            return k;
         }
+        if (batch_size == 0 or max_room <= 1) return 0;
+        const cap: u32 = @min(
+            max_draft_cap,
+            @min(@as(u32, MAX_MTP_DRAFT), @as(u32, @intCast(@min(max_room - 1, MAX_MTP_DRAFT)))),
+        );
+        if (cap == 0) return 0;
 
-        if (self.alpha_cooldown_interval > 0) {
-            self.alpha_cooldown_steps +%= 1;
-            if (self.alpha_cooldown_steps >= self.alpha_cooldown_interval) {
-                self.alpha_cooldown_steps = 0;
-                return @min(cap, @max(@as(u32, 1), self.probe_k));
+        if (self.token_alpha_ema < self.min_alpha) {
+            self.depth0_bypass = true;
+            const eff_interval = self.effectiveProbeInterval();
+            if (eff_interval > 0) {
+                self.alpha_cooldown_steps +%= 1;
+                if (self.alpha_cooldown_steps >= eff_interval) {
+                    self.alpha_cooldown_steps = 0;
+                    if (self.alpha_backoff_shift < self.alpha_backoff_max) {
+                        self.alpha_backoff_shift += 1;
+                    }
+                    return @min(cap, @max(@as(u32, 1), self.probe_k));
+                }
+            }
+        } else {
+            self.depth0_bypass = false;
+            self.alpha_backoff_shift = 0;
+            if (self.alpha_cooldown_interval > 0) {
+                self.alpha_cooldown_steps +%= 1;
+                if (self.alpha_cooldown_steps >= self.alpha_cooldown_interval) {
+                    self.alpha_cooldown_steps = 0;
+                    return @min(cap, @max(@as(u32, 1), self.probe_k));
+                }
             }
         }
         return 0;
@@ -866,6 +931,12 @@ pub const MtpRuntime = struct {
     max_verify_rows_cap: usize = MAX_VERIFY_ROWS,
     active_bank_slot: ?usize = null,
     active_bank: u8 = 0,
+    prior: spec.SpecPriorTracker = .{
+        .default_prior = 0.72,
+        .ema_prior = 0.72,
+        .min_prior = 0.72,
+        .max_prior = 0.92,
+    },
     prefill_async_sigs: [abi.HIX2_TP_MAX_WORLD]hal.Signal = undefined,
     prefill_async_sigs_inited: bool = false,
     prefill_async_inflight: bool = false,
@@ -977,6 +1048,14 @@ pub const MtpRuntime = struct {
     }
 
     pub fn resetSlot(self: *MtpRuntime, sl_idx: usize) void {
+        self.resetSlotEx(sl_idx, false);
+    }
+
+    pub fn retireSlot(self: *MtpRuntime, sl_idx: usize) void {
+        self.resetSlotEx(sl_idx, true);
+    }
+
+    fn resetSlotEx(self: *MtpRuntime, sl_idx: usize, record_prior: bool) void {
         if (self.active_bank_slot) |abs| {
             if (abs == sl_idx) {
                 self.active_bank_slot = null;
@@ -984,7 +1063,12 @@ pub const MtpRuntime = struct {
             }
         }
         if (sl_idx < self.slots.len) {
-            self.slots[sl_idx].reset();
+            const ms = &self.slots[sl_idx];
+            if (record_prior and ms.last_req_id != 0 and ms.verify_steps > 0) {
+                self.prior.observeRetire(ms.token_alpha_ema, ms.verify_steps);
+            }
+            ms.last_req_id = 0;
+            ms.reset();
         }
         for (self.ranks) |*rr| {
             if (sl_idx < self.slots.len) {
@@ -2724,8 +2808,7 @@ pub const MtpRuntime = struct {
         const ms = &self.slots[sl.slot_idx];
         if (ms.last_req_id != sl.req_id) {
             ms.last_req_id = sl.req_id;
-            ms.sched.resetForRequest();
-            ms.reset();
+            ms.resetWithPrior(self.prior.seedNewRequest());
             // Anchor MTP locally at the first uncached token position so radix prefix hits
             // (`pos_start > 0`) start cleanly at local MTP position 0 with shift-invariant RoPE.
             ms.pos_offset = pos_start;
@@ -4507,7 +4590,7 @@ pub const MtpRuntime = struct {
                 const next_k: usize = if (next_max_room <= 1 or sl.processed_pos + (@as(usize, self.max_draft_cap) + 1) + 2 >= engine.cfg.max_seq_len)
                     0
                 else
-                    @intCast(ms.selectAdaptiveK(1, self.max_draft_cap, next_zero_replay, next_max_room));
+                    @intCast(ms.peekAdaptiveK(1, self.max_draft_cap, next_zero_replay, next_max_room));
                 if (!is_stoch and next_k > 1 and engine.cfg.enable_graphs and self.ranks[0].qsa_kvstream == null) {
                     if (try self.mtpAdvanceAndDraftMega(
                         engine,
@@ -5239,4 +5322,80 @@ test "MTP slotSupportsBankedVerify permits multimodal decode and expert_pager pa
     try std.testing.expect(!MtpRuntime.slotSupportsBankedVerify(&mock_engine, &sl));
     sl.processed_pos = 3;
     try std.testing.expect(!MtpRuntime.slotSupportsBankedVerify(&mock_engine, &sl));
+}
+
+test "mtp depth-0 bypass exponential backoff, peek non-mutation, and prior carry-over" {
+    var ms = MtpSlotState{
+        .alpha_cooldown_interval = 4,
+        .probe_k = 2,
+    };
+    try std.testing.expectEqual(@as(u5, 1), ms.alpha_backoff_max);
+    for (0..15) |_| ms.observeTokenAlpha(0, 3);
+    try std.testing.expect(ms.token_alpha_ema < ms.min_alpha);
+    try std.testing.expectEqual(@as(u32, 0), ms.peekAdaptiveK(1, MAX_MTP_DRAFT, true, 128));
+    try std.testing.expectEqual(@as(u32, 0), ms.alpha_cooldown_steps);
+
+    for (0..3) |_| try std.testing.expectEqual(@as(u32, 0), ms.selectAdaptiveK(1, MAX_MTP_DRAFT, true, 128));
+    try std.testing.expect(ms.depth0_bypass);
+    try std.testing.expectEqual(@as(u32, 2), ms.selectAdaptiveK(1, MAX_MTP_DRAFT, true, 128));
+    ms.observeTokenAlpha(0, 2); // failed probe doubles interval 4 -> 8
+    try std.testing.expectEqual(@as(u32, 8), ms.effectiveProbeInterval());
+
+    // Second failed probe stays capped at 2x (`8`) when `alpha_backoff_max == 1`.
+    for (0..7) |_| try std.testing.expectEqual(@as(u32, 0), ms.selectAdaptiveK(1, MAX_MTP_DRAFT, true, 128));
+    try std.testing.expectEqual(@as(u32, 2), ms.selectAdaptiveK(1, MAX_MTP_DRAFT, true, 128));
+    ms.observeTokenAlpha(0, 2);
+    try std.testing.expectEqual(@as(u32, 8), ms.effectiveProbeInterval());
+
+    ms.observeTokenAlpha(2, 2); // successful recovery resets backoff
+    try std.testing.expect(!ms.depth0_bypass);
+    try std.testing.expectEqual(@as(u5, 0), ms.alpha_backoff_shift);
+    try std.testing.expect(ms.selectAdaptiveK(1, MAX_MTP_DRAFT, true, 128) >= 2);
+
+    // Batched concurrency threshold miss (token_alpha_ema >= min_alpha, batch_size >= 4)
+    // keeps depth0_bypass/backoff clear while still probing every alpha_cooldown_interval steps.
+    var batched = MtpSlotState{
+        .token_alpha_ema = 0.48,
+        .alpha_cooldown_interval = 4,
+        .probe_k = 2,
+    };
+    for (0..2) |_| {
+        for (0..3) |_| {
+            try std.testing.expectEqual(@as(u32, 0), batched.selectAdaptiveK(4, MAX_MTP_DRAFT, false, 128));
+            try std.testing.expect(!batched.depth0_bypass);
+            try std.testing.expectEqual(@as(u5, 0), batched.alpha_backoff_shift);
+        }
+        try std.testing.expectEqual(@as(u32, 2), batched.selectAdaptiveK(4, MAX_MTP_DRAFT, false, 128));
+        try std.testing.expect(!batched.depth0_bypass);
+        try std.testing.expectEqual(@as(u32, 0), batched.alpha_cooldown_steps);
+        try std.testing.expectEqual(@as(u5, 0), batched.alpha_backoff_shift);
+    }
+    try std.testing.expectEqual(@as(u32, 3), batched.selectAdaptiveK(1, MAX_MTP_DRAFT, true, 128));
+
+    // MtpRuntime.prior floor (0.72 == initial_alpha) prevents low-alpha math/code/long-ctx
+    // runs from dragging fresh c=4 requests down below initial_alpha.
+    var rt_stub = MtpRuntime{ .allocator = std.testing.allocator, .ranks = &.{}, .slots = &.{} };
+    try std.testing.expectApproxEqAbs(@as(f64, 0.72), rt_stub.prior.min_prior, 1e-9);
+    for (0..16) |_| rt_stub.prior.observeRetire(0.10, 24);
+    try std.testing.expect(rt_stub.prior.seedNewRequest() >= 0.72);
+    ms.resetWithPrior(rt_stub.prior.seedNewRequest());
+    try std.testing.expect(ms.selectAdaptiveK(4, MAX_MTP_DRAFT, false, 128) >= 3);
+
+    var prior = spec.SpecPriorTracker{ .default_prior = 0.72, .ema_prior = 0.72, .min_prior = 0.72, .max_prior = 0.92 };
+    for (0..4) |_| prior.observeRetire(0.89, 12);
+    ms.resetWithPrior(prior.seedNewRequest());
+    try std.testing.expect(ms.token_alpha_ema > 0.85);
+    try std.testing.expectEqual(@as(u32, 0), ms.verify_steps);
+
+    // Preemption/non-terminal resetSlot must NOT update retired prior; only retireSlot does.
+    var slots_arr = [_]MtpSlotState{.{ .last_req_id = 17, .verify_steps = 20, .token_alpha_ema = 0.15 }};
+    var rt_preempt = MtpRuntime{ .allocator = std.testing.allocator, .ranks = &.{}, .slots = &slots_arr };
+    rt_preempt.resetSlot(0);
+    try std.testing.expectEqual(@as(u64, 0), rt_preempt.prior.retired_count);
+    try std.testing.expectEqual(@as(u64, 0), slots_arr[0].last_req_id);
+
+    slots_arr[0] = .{ .last_req_id = 17, .verify_steps = 20, .token_alpha_ema = 0.90 };
+    rt_preempt.retireSlot(0);
+    try std.testing.expectEqual(@as(u64, 1), rt_preempt.prior.retired_count);
+    try std.testing.expectEqual(@as(u64, 0), slots_arr[0].last_req_id);
 }

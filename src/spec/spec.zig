@@ -505,9 +505,48 @@ pub fn verifyStochasticF32WithScratch(
     );
 }
 
-/// Adaptive speculative draft-length controller with per-request reset and
-/// periodic cooldown re-probe so low-acceptance warmups do not permanently
-/// latch speculation off for the remainder of server lifetime.
+/// Cross-request acceptance prior tracker for speculative decoding.
+/// Aggregates final acceptance EMAs from retired requests that had enough
+/// verify steps (`min_observations`) using a running mean before settling into an
+/// exponential moving average (`half_life_seqs`), so new requests inherit
+/// workload-calibrated starting priors across prose/code/math shifts.
+pub const SpecPriorTracker = struct {
+    default_prior: f64 = 0.72,
+    ema_prior: f64 = 0.72,
+    half_life_seqs: f64 = 32.0,
+    min_retired_seqs: u32 = 4,
+    min_observations: u32 = 8,
+    min_prior: f64 = 0.25,
+    max_prior: f64 = 0.95,
+    retired_count: u64 = 0,
+
+    pub fn observeRetire(self: *SpecPriorTracker, final_ema: f64, verify_steps: u32) void {
+        if (verify_steps < self.min_observations or !std.math.isFinite(final_ema)) return;
+        const clamped = std.math.clamp(final_ema, self.min_prior, self.max_prior);
+        const settle_floor = 1.0 - std.math.exp2(-1.0 / @max(1.0, self.half_life_seqs));
+        const n_f: f64 = @floatFromInt(self.retired_count + 1);
+        const w = @max(settle_floor, 1.0 / n_f);
+        self.ema_prior = if (self.retired_count == 0)
+            clamped
+        else
+            self.ema_prior + w * (clamped - self.ema_prior);
+        self.retired_count += 1;
+    }
+
+    pub fn seedNewRequest(self: *const SpecPriorTracker) f64 {
+        if (self.retired_count < self.min_retired_seqs) return self.default_prior;
+        return std.math.clamp(self.ema_prior, self.min_prior, self.max_prior);
+    }
+
+    pub fn reset(self: *SpecPriorTracker) void {
+        self.ema_prior = self.default_prior;
+        self.retired_count = 0;
+    }
+};
+
+/// Adaptive speculative draft-length controller with dynamic depth-0 bypass,
+/// exponential cooldown probe backoff, and cross-request prior carry-over so
+/// low-acceptance stretches avoid wasted draft passes while still recovering.
 pub const AdaptiveSpecSchedule = struct {
     max_draft: u32 = 7,
     ema_accept: f64 = 0.72,
@@ -517,11 +556,25 @@ pub const AdaptiveSpecSchedule = struct {
     cooldown_interval: u32 = 64,
     cooldown_steps: u32 = 0,
     probe_k: u32 = 1,
+    verify_steps: u32 = 0,
+    depth0_bypass: bool = false,
+    probe_backoff_shift: u5 = 0,
+    probe_backoff_max: u5 = 0,
+    max_probe_interval: u32 = 512,
     k7_ema: f64 = 0.82,
     k5_ema: f64 = 0.68,
     k4_ema: f64 = 0.52,
     k3_ema: f64 = 2.0,
     k2_ema: f64 = 0.35,
+
+    pub fn effectiveProbeInterval(self: *const AdaptiveSpecSchedule) u32 {
+        if (self.cooldown_interval == 0) return 0;
+        if (self.probe_backoff_max == 0 or self.probe_backoff_shift == 0) {
+            return self.cooldown_interval;
+        }
+        const shifted: u64 = @as(u64, self.cooldown_interval) << self.probe_backoff_shift;
+        return @intCast(@min(shifted, @as(u64, @max(self.cooldown_interval, self.max_probe_interval))));
+    }
 
     pub fn selectK(self: *const AdaptiveSpecSchedule, batch_size: u32) u32 {
         if (batch_size == 0 or batch_size >= 4) return 0;
@@ -541,19 +594,29 @@ pub const AdaptiveSpecSchedule = struct {
     }
 
     /// Select draft count for a decode step; if below `min_ema` at small batch,
-    /// periodically emits a small re-probe (`probe_k`) after `cooldown_interval`
-    /// non-speculative steps so speculation can recover mid-request or across tasks.
+    /// enters depth-0 bypass and periodically emits a small re-probe (`probe_k`)
+    /// after `effectiveProbeInterval()` non-speculative steps (with optional
+    /// exponential backoff on repeated low-acceptance probes).
     pub fn stepSelectK(self: *AdaptiveSpecSchedule, batch_size: u32) u32 {
         const k = self.selectK(batch_size);
         if (k > 0) {
             self.cooldown_steps = 0;
+            self.depth0_bypass = false;
+            self.probe_backoff_shift = 0;
             return k;
         }
-        if (self.cooldown_interval > 0 and batch_size > 0 and batch_size <= 2 and self.max_draft > 0) {
-            self.cooldown_steps +%= 1;
-            if (self.cooldown_steps >= self.cooldown_interval) {
-                self.cooldown_steps = 0;
-                return @min(self.max_draft, @max(@as(u32, 1), self.probe_k));
+        if (batch_size > 0 and batch_size <= 2 and self.max_draft > 0) {
+            self.depth0_bypass = true;
+            const interval = self.effectiveProbeInterval();
+            if (interval > 0) {
+                self.cooldown_steps +%= 1;
+                if (self.cooldown_steps >= interval) {
+                    self.cooldown_steps = 0;
+                    if (self.probe_backoff_shift < self.probe_backoff_max) {
+                        self.probe_backoff_shift += 1;
+                    }
+                    return @min(self.max_draft, @max(@as(u32, 1), self.probe_k));
+                }
             }
         }
         return 0;
@@ -567,12 +630,32 @@ pub const AdaptiveSpecSchedule = struct {
         if (was_disabled and rate >= self.min_ema) {
             self.ema_accept = @max(self.ema_accept, self.min_ema);
         }
+        self.verify_steps +|= 1;
         self.cooldown_steps = 0;
+        if (self.ema_accept >= self.min_ema) {
+            self.depth0_bypass = false;
+            self.probe_backoff_shift = 0;
+        }
     }
 
     pub fn resetForRequest(self: *AdaptiveSpecSchedule) void {
-        self.ema_accept = self.initial_ema;
+        self.resetWithPrior(self.initial_ema);
+    }
+
+    pub fn resetWithPrior(self: *AdaptiveSpecSchedule, prior_ema: f64) void {
+        self.ema_accept = prior_ema;
         self.cooldown_steps = 0;
+        self.verify_steps = 0;
+        self.depth0_bypass = false;
+        self.probe_backoff_shift = 0;
+    }
+
+    pub fn observeRetire(self: *const AdaptiveSpecSchedule, prior: *SpecPriorTracker) void {
+        prior.observeRetire(self.ema_accept, self.verify_steps);
+    }
+
+    pub fn seedFromPrior(self: *AdaptiveSpecSchedule, prior: *const SpecPriorTracker) void {
+        self.resetWithPrior(prior.seedNewRequest());
     }
 };
 
@@ -633,6 +716,76 @@ test "spec AdaptiveSpecSchedule recovers via cooldown and request reset" {
     try std.testing.expectEqual(@as(u32, 3), q4_sched.selectK(1));
     for (0..10) |_| q4_sched.observe(0, 3);
     try std.testing.expectEqual(@as(u32, 0), q4_sched.selectK(1));
+}
+
+test "spec depth-0 bypass exponential probe backoff and cross-request prior carry-over" {
+    var prior = SpecPriorTracker{
+        .default_prior = 0.72,
+        .ema_prior = 0.72,
+        .min_retired_seqs = 4,
+        .min_observations = 8,
+        .min_prior = 0.25,
+        .max_prior = 0.92,
+    };
+
+    var sched = AdaptiveSpecSchedule{
+        .max_draft = 5,
+        .ema_accept = 0.72,
+        .initial_ema = 0.72,
+        .min_ema = 0.35,
+        .cooldown_interval = 4,
+        .probe_k = 1,
+        .probe_backoff_max = 2,
+        .max_probe_interval = 64,
+    };
+
+    // Collapse EMA below min_ema -> enters depth-0 bypass and backs off 4 -> 8 -> 16 on failed probes.
+    for (0..25) |_| sched.observe(0, 4);
+    try std.testing.expectEqual(@as(u32, 0), sched.selectK(1));
+    try std.testing.expectEqual(@as(u32, 4), sched.effectiveProbeInterval());
+    for (0..3) |_| try std.testing.expectEqual(@as(u32, 0), sched.stepSelectK(1));
+    try std.testing.expect(sched.depth0_bypass);
+    try std.testing.expectEqual(@as(u32, 1), sched.stepSelectK(1)); // 1st probe at 4
+    sched.observe(0, 1); // failed probe
+    try std.testing.expectEqual(@as(u32, 8), sched.effectiveProbeInterval());
+    for (0..7) |_| try std.testing.expectEqual(@as(u32, 0), sched.stepSelectK(1));
+    try std.testing.expectEqual(@as(u32, 1), sched.stepSelectK(1)); // 2nd probe at 8
+    sched.observe(0, 1); // failed probe
+    try std.testing.expectEqual(@as(u32, 16), sched.effectiveProbeInterval());
+
+    // Successful probe clears depth-0 bypass and resets backoff shift to 0.
+    sched.observe(1, 1);
+    try std.testing.expect(!sched.depth0_bypass);
+    try std.testing.expectEqual(@as(u5, 0), sched.probe_backoff_shift);
+    try std.testing.expect(sched.stepSelectK(1) >= 2);
+
+    // Short request (< min_observations) must not skew prior.
+    var short_sched = AdaptiveSpecSchedule{ .ema_accept = 0.10, .verify_steps = 3 };
+    short_sched.observeRetire(&prior);
+    try std.testing.expectEqual(@as(u64, 0), prior.retired_count);
+    try std.testing.expectApproxEqAbs(@as(f64, 0.72), prior.seedNewRequest(), 1e-6);
+
+    // Four high-acceptance retired requests shift prior upward cleanly.
+    for (0..4) |_| {
+        var r = AdaptiveSpecSchedule{ .ema_accept = 0.90, .verify_steps = 16 };
+        r.observeRetire(&prior);
+    }
+    try std.testing.expectEqual(@as(u64, 4), prior.retired_count);
+    try std.testing.expect(prior.seedNewRequest() > 0.85);
+
+    var seeded = AdaptiveSpecSchedule{};
+    seeded.seedFromPrior(&prior);
+    try std.testing.expect(seeded.ema_accept > 0.85);
+    try std.testing.expectEqual(@as(u32, 0), seeded.verify_steps);
+    try std.testing.expect(!seeded.depth0_bypass);
+
+    // Low-acceptance workload shifts prior down smoothly, clamped at min_prior.
+    for (0..32) |_| {
+        var low_r = AdaptiveSpecSchedule{ .ema_accept = 0.05, .verify_steps = 16 };
+        low_r.observeRetire(&prior);
+    }
+    try std.testing.expect(prior.seedNewRequest() >= prior.min_prior);
+    try std.testing.expect(prior.seedNewRequest() < 0.45);
 }
 
 test "spec verifyGreedy and verifyStochasticF32WithScratch preserve target distribution" {

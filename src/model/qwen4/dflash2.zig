@@ -41,6 +41,7 @@ pub const DFlash2SlotState = struct {
         .min_ema = 0.12,
         .cooldown_interval = 12,
         .probe_k = 5,
+        .probe_backoff_max = 3,
         .k7_ema = 0.40,
         .k5_ema = 0.28,
         .k4_ema = 0.20,
@@ -493,6 +494,12 @@ pub const DFlash2Runtime = struct {
     force_k0_ref: bool = false,
     active_bank_slot: ?usize = null,
     active_bank: u8 = 0,
+    prior: spec.SpecPriorTracker = .{
+        .default_prior = 0.78,
+        .ema_prior = 0.78,
+        .min_prior = 0.14,
+        .max_prior = 0.92,
+    },
     ctx_kv_sig: ?hal.Signal = null,
     ctx_kv_q: hal.QueueHandle = undefined,
     ctx_kv_dev: u32 = 0,
@@ -585,6 +592,14 @@ pub const DFlash2Runtime = struct {
     }
 
     pub fn resetSlot(self: *DFlash2Runtime, sl_idx: usize) void {
+        self.resetSlotEx(sl_idx, false);
+    }
+
+    pub fn retireSlot(self: *DFlash2Runtime, sl_idx: usize) void {
+        self.resetSlotEx(sl_idx, true);
+    }
+
+    fn resetSlotEx(self: *DFlash2Runtime, sl_idx: usize, record_prior: bool) void {
         if (self.active_bank_slot) |abs| {
             if (abs == sl_idx) {
                 self.active_bank_slot = null;
@@ -592,7 +607,13 @@ pub const DFlash2Runtime = struct {
             }
         }
         if (sl_idx < self.slots.len) {
-            self.slots[sl_idx].reset();
+            const ds = &self.slots[sl_idx];
+            if (record_prior and ds.last_req_id != 0 and ds.sched.verify_steps > 0) {
+                ds.sched.observeRetire(&self.prior);
+            }
+            ds.last_req_id = 0;
+            ds.sched.resetForRequest();
+            ds.reset();
             if (self.ranks[0].kv_pager) |*kp| kp.freeSequence(sl_idx);
         }
     }
@@ -899,7 +920,7 @@ pub const DFlash2Runtime = struct {
                 }
             }
             ds.last_req_id = sl.req_id;
-            ds.sched.resetForRequest();
+            ds.sched.seedFromPrior(&self.prior);
             ds.reset();
             if (self.ranks[0].kv_pager) |*kp| kp.freeSequence(sl.slot_idx);
         }
@@ -2030,4 +2051,25 @@ test "DFlash2 fused conv eligibility and -4 launches per layer accounting" {
     const fused_conv_norm_launches_per_layer: u32 = 2;
     const saved_per_layer = (unfused_conv_launches_per_layer + unfused_norm_launches_per_layer) - fused_conv_norm_launches_per_layer;
     try std.testing.expectEqual(@as(u32, 4), saved_per_layer);
+}
+
+test "dflash2 slot schedule depth-0 bypass backoff and prior carry-over" {
+    var ds = DFlash2SlotState{};
+    var prior = spec.SpecPriorTracker{ .default_prior = 0.78, .ema_prior = 0.78, .min_prior = 0.14, .max_prior = 0.92 };
+
+    for (0..20) |_| ds.sched.observe(0, 5);
+    try std.testing.expectEqual(@as(u32, 0), ds.sched.selectK(1));
+    for (0..11) |_| try std.testing.expectEqual(@as(u32, 0), ds.sched.stepSelectK(1));
+    try std.testing.expect(ds.sched.depth0_bypass);
+    try std.testing.expectEqual(@as(u32, 5), ds.sched.stepSelectK(1));
+    ds.sched.observe(0, 5);
+    try std.testing.expectEqual(@as(u32, 24), ds.sched.effectiveProbeInterval());
+
+    ds.sched.observe(4, 5);
+    ds.sched.observe(4, 5);
+    ds.sched.observe(4, 5);
+    try std.testing.expect(!ds.sched.depth0_bypass);
+    for (0..4) |_| prior.observeRetire(0.86, 16);
+    ds.sched.seedFromPrior(&prior);
+    try std.testing.expect(ds.sched.ema_accept > 0.84);
 }

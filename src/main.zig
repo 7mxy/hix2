@@ -952,6 +952,12 @@ test {
     _ = @import("model/qwen4/pack.zig");
     _ = @import("model/qwen4/pack_test.zig");
     _ = @import("model/qwen4/ngram.zig");
+    _ = @import("model/qwen4/engine.zig");
+    _ = @import("model/qwen4/mtp.zig");
+    _ = @import("model/qwen4/dflash2.zig");
+    _ = @import("sched/step_pipeline.zig");
+    _ = @import("sched/wait_queue.zig");
+    _ = @import("spec/spec.zig");
     _ = lfm3_test;
     _ = lfm3_golden;
     _ = lfm3_vision_test;

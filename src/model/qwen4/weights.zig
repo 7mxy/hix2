@@ -3399,6 +3399,8 @@ pub const Qwen4WaitingReq = struct {
     sampling: api.SamplingParams,
     eos_token_id: ?u32,
     preserved_cached_prompt_tokens: ?usize = null,
+    arrival_seq: u64 = 0,
+    enqueued_ns: u64 = 0,
     swapped: ?Qwen4SwappedState = null,
 
     pub fn freeVisionHostState(self: *Qwen4WaitingReq, allocator: std.mem.Allocator) void {
@@ -4167,8 +4169,9 @@ pub fn initRankResources(
     var scratch_arena = try arena_mod.VramArena.init(device, dev_idx, scratch_bytes, mem_kind);
     errdefer scratch_arena.deinit(device);
 
+    const tp_logits_stage_stride = std.mem.alignForward(usize, @max(max_s * vocab_local * 4, 64), 256);
     const tp_logits_stage: ?hal.GpuBuf = if (tp_world > 1)
-        device.allocMem(dev_idx, max_s * vocab_local * 4, .host_pinned) catch null
+        device.allocMem(dev_idx, 2 * tp_logits_stage_stride, .host_pinned) catch null
     else
         null;
     errdefer if (tp_logits_stage) |b| device.freeMem(b);

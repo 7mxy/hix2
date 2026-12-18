@@ -1967,6 +1967,31 @@ pub fn build(b: *std.Build) void {
             .optimize = optimize,
         }),
     });
+    const step_pipeline_tests = b.addTest(.{
+        .root_module = b.createModule(.{
+            .root_source_file = b.path("src/sched/step_pipeline.zig"),
+            .target = target,
+            .optimize = optimize,
+        }),
+    });
+    const wait_queue_tests = b.addTest(.{
+        .root_module = b.createModule(.{
+            .root_source_file = b.path("src/sched/wait_queue.zig"),
+            .target = target,
+            .optimize = optimize,
+        }),
+    });
+    const spec_tests = b.addTest(.{
+        .root_module = b.createModule(.{
+            .root_source_file = b.path("src/spec/spec.zig"),
+            .target = target,
+            .optimize = optimize,
+            .link_libc = true,
+            .imports = &.{
+                .{ .name = "util", .module = util_mod },
+            },
+        }),
+    });
     const check_isa_tests = b.addSystemCommand(&.{ "python3", "kernels/test_check_isa.py" });
     test_step.dependOn(&check_isa_tests.step);
     test_step.dependOn(&kir_verify_graph.step);
@@ -1994,4 +2019,7 @@ pub fn build(b: *std.Build) void {
     test_step.dependOn(&b.addRunArtifact(mxfp_tests).step);
     test_step.dependOn(&b.addRunArtifact(engram_prefetch_tests).step);
     test_step.dependOn(&b.addRunArtifact(qwen4_ngram_tests).step);
+    test_step.dependOn(&b.addRunArtifact(step_pipeline_tests).step);
+    test_step.dependOn(&b.addRunArtifact(wait_queue_tests).step);
+    test_step.dependOn(&b.addRunArtifact(spec_tests).step);
 }

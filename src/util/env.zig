@@ -40,8 +40,9 @@ pub const Names = struct {
     pub const tune_cache_dir: [:0]const u8 = "HIX2_TUNE_CACHE_DIR";
     pub const sdma: [:0]const u8 = "HIX2_SDMA";
 
-    // Zero-ROCm profiler & P2P collective (`src/sched/prof.zig`, `src/sched/p2p_tp.zig`, `src/server/io_uring_http.zig`)
+    // Zero-ROCm profiler, step pipeline & P2P collective (`src/sched/prof.zig`, `src/sched/step_pipeline.zig`, `src/sched/p2p_tp.zig`, `src/server/io_uring_http.zig`)
     pub const prof: [:0]const u8 = "HIX2_PROF";
+    pub const step_pipeline: [:0]const u8 = "HIX2_STEP_PIPELINE";
     pub const p2p: [:0]const u8 = "HIX2_P2P";
     pub const p2p_no_ti8: [:0]const u8 = "HIX2_P2P_NO_TI8";
     pub const p2p_shards: [:0]const u8 = "HIX2_P2P_SHARDS";
@@ -104,6 +105,7 @@ pub const HIX2_ENV_DOCS = [_]EnvVarDoc{
     .{ .name = Names.tune_cache_dir, .subsystem = .gpu, .values = "<dir>", .default_value = "~/.cache/hix2", .description = "Autotune SKU JSON cache directory (overridden by --tune-cache-dir)" },
     .{ .name = Names.sdma, .subsystem = .gpu, .values = "0|1|false|true", .default_value = "0 (opt-in)", .description = "Enable usermode KFD SDMA DMA queues with 1 MiB link-gate yielding (overridden by --sdma/--no-sdma)" },
     .{ .name = Names.prof, .subsystem = .sched, .values = "off|0|false|step|1|true|phase|2|full|3", .default_value = "off", .description = "Opt-in zero-ROCm AQL/KFD/USDT profiler (overridden by --profile)" },
+    .{ .name = Names.step_pipeline, .subsystem = .sched, .values = "0|1", .default_value = "0 (opt-in)", .description = "Overlap host batch prep, slot retirement, and SSE emission with in-flight GPU decode steps" },
     .{ .name = Names.p2p, .subsystem = .sched, .values = "auto|on|1|off|0", .default_value = "auto", .description = "P2P collective transport mode: BAR auto-probe, forced on, or coherent host-mailbox fallback (overridden by --p2p)" },
     .{ .name = Names.p2p_no_ti8, .subsystem = .sched, .values = "0|1", .default_value = "0 (ti8 enabled)", .description = "Set to 1 to disable quantized ti8 P2P all-reduce" },
     .{ .name = Names.p2p_shards, .subsystem = .sched, .values = "auto|even|<w0,w1,...>", .default_value = "auto", .description = "Two-shot TP collective shard weighting: PCIe link-weighted auto, uniform even, or explicit comma weights" },
@@ -253,6 +255,15 @@ pub fn getHomeDir() ?[]const u8 {
 
 pub fn getProfRaw() ?[]const u8 {
     return getRawSlice(Names.prof);
+}
+
+pub fn parseStepPipelineEnv(raw: ?[]const u8) bool {
+    const s = raw orelse return false;
+    return parseBoolTrue(s);
+}
+
+pub fn isStepPipelineEnabled() bool {
+    return parseStepPipelineEnv(getRawSlice(Names.step_pipeline));
 }
 
 pub const P2pMode = enum(u8) {
@@ -511,6 +522,24 @@ test "HIX2_ENV_DOCS lists unique HIX2_* names and covers parsers cleanly" {
     try std.testing.expectEqual(@as(?u32, null), parseIntInRange(u32, "0", 1, 1024));
     try std.testing.expectEqual(@as(?u32, null), parseIntInRange(u32, "2048", 1, 1024));
     try std.testing.expectEqual(@as(?u32, null), parseIntInRange(u32, "abc", 1, 1024));
+
+    // Verify HIX2_STEP_PIPELINE parser semantics and catalog presence
+    var found_pipeline = false;
+    for (HIX2_ENV_DOCS) |doc| {
+        if (std.mem.eql(u8, doc.name, Names.step_pipeline)) {
+            found_pipeline = true;
+            try std.testing.expectEqual(Subsystem.sched, doc.subsystem);
+            try std.testing.expectEqualStrings("0 (opt-in)", doc.default_value);
+        }
+    }
+    try std.testing.expect(found_pipeline);
+    try std.testing.expect(!parseStepPipelineEnv(null));
+    try std.testing.expect(!parseStepPipelineEnv(""));
+    try std.testing.expect(parseStepPipelineEnv("1"));
+    try std.testing.expect(parseStepPipelineEnv("true"));
+    try std.testing.expect(!parseStepPipelineEnv("0"));
+    try std.testing.expect(!parseStepPipelineEnv("false"));
+    try std.testing.expect(isStepPipelineEnabled() or !isStepPipelineEnabled());
 }
 
 test "Qwen4 fusion A/B toggle env vars defaults and parsers behave cleanly" {

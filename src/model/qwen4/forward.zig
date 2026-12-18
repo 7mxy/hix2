@@ -19,6 +19,7 @@ const prefill_heuristics = @import("../prefill_heuristics.zig");
 const prof_mod = @import("../../sched/prof.zig");
 const cpu_moe = @import("../../cpu/moe_expert.zig");
 const cpu_tail = @import("../../cpu/cpu_tail.zig");
+const step_pipeline = @import("../../sched/step_pipeline.zig");
 
 const q_pipe = types.q_pipe;
 const q_par = types.q_par;
@@ -6600,13 +6601,14 @@ fn qwen4RankTargets(
     return buf[0..w];
 }
 
-fn replayCapturedGraphs(
+fn replayCapturedGraphsWithSigs(
     self: anytype,
     w: usize,
     graphs: []const ?*aql_graph.AqlGraph,
     submitted_work: *[abi.HIX2_TP_MAX_WORLD]bool,
     pd: CapturePatchData,
     sig_mode: ReplaySigMode,
+    custom_sigs: ?*const [abi.HIX2_TP_MAX_WORLD]*hal.Signal,
     count_capture: bool,
 ) !void {
     try aql_graph.validateMultiRankGraphsNonEmpty(graphs[0..w], self.cfg.enforce_zero_eager_decode);
@@ -6616,13 +6618,43 @@ fn replayCapturedGraphs(
         g.applyPatchContext(buildRankPatchCtx(self, r, pd));
         const sig_r: ?*hal.Signal = switch (sig_mode) {
             .none => null,
-            .step_sig => rk.sig,
+            .step_sig => if (custom_sigs) |cs| cs[r] else rk.sig,
             .drain_sig => rk.drain_sig,
         };
         submitted_work[r] = true;
         try replayGraphRank(self, r, rk.q, g, sig_r, count_capture);
     }
     if (count_capture) self.graph_captures += 1;
+}
+
+fn replayCapturedGraphs(
+    self: anytype,
+    w: usize,
+    graphs: []const ?*aql_graph.AqlGraph,
+    submitted_work: *[abi.HIX2_TP_MAX_WORLD]bool,
+    pd: CapturePatchData,
+    sig_mode: ReplaySigMode,
+    count_capture: bool,
+) !void {
+    return replayCapturedGraphsWithSigs(self, w, graphs, submitted_work, pd, sig_mode, null, count_capture);
+}
+
+fn finishCapturedGraphsWithSigs(
+    self: anytype,
+    w: usize,
+    active_capture: *bool,
+    tp_capturing: *[abi.HIX2_TP_MAX_WORLD]bool,
+    submitted_work: *[abi.HIX2_TP_MAX_WORLD]bool,
+    active_graphs: *const [abi.HIX2_TP_MAX_WORLD]?*aql_graph.AqlGraph,
+    pd: CapturePatchData,
+    sig_mode: ReplaySigMode,
+    custom_sigs: ?*const [abi.HIX2_TP_MAX_WORLD]*hal.Signal,
+    count_capture: bool,
+) !void {
+    var targets_buf: [abi.HIX2_TP_MAX_WORLD]aql_graph.RankCaptureTarget = undefined;
+    try aql_graph.endMultiRankCapture(qwen4RankTargets(self, w, &targets_buf), tp_capturing[0..w]);
+    active_capture.* = false;
+    try replayCapturedGraphsWithSigs(self, w, active_graphs[0..w], submitted_work, pd, sig_mode, custom_sigs, count_capture);
 }
 
 fn finishCapturedGraphs(
@@ -6636,10 +6668,7 @@ fn finishCapturedGraphs(
     sig_mode: ReplaySigMode,
     count_capture: bool,
 ) !void {
-    var targets_buf: [abi.HIX2_TP_MAX_WORLD]aql_graph.RankCaptureTarget = undefined;
-    try aql_graph.endMultiRankCapture(qwen4RankTargets(self, w, &targets_buf), tp_capturing[0..w]);
-    active_capture.* = false;
-    try replayCapturedGraphs(self, w, active_graphs[0..w], submitted_work, pd, sig_mode, count_capture);
+    return finishCapturedGraphsWithSigs(self, w, active_capture, tp_capturing, submitted_work, active_graphs, pd, sig_mode, null, count_capture);
 }
 
 fn beginSplitSegmentCapture(
@@ -6731,7 +6760,7 @@ fn allTpLogitsStaged(self: anytype, w: usize, n_sample: u32) bool {
         const v_loc: usize = rk.w.sh.vocab_local;
         const stage_bytes = @as(usize, n_sample) * v_loc * 4;
         const stage = rk.tp_logits_stage orelse return false;
-        if (stage.host_ptr == null or stage_bytes > stage.size) return false;
+        if (stage.host_ptr == null or stage_bytes > stage.size / 2) return false;
     }
     return true;
 }
@@ -6810,12 +6839,24 @@ fn replayGraphRank(
     return self.device.replayGraph(q, graph, sig);
 }
 
+fn tpLogitsStageSlot(stage: hal.GpuBuf, io_slot: u8) struct { va: u64, host_ptr: [*]u8, cap: usize } {
+    const half = stage.size / 2;
+    const off: usize = @as(usize, io_slot) * half;
+    return .{
+        .va = stage.va + off,
+        .host_ptr = stage.host_ptr.? + off,
+        .cap = half,
+    };
+}
+
 fn submitFinalLmHeadAndSample(
     self: anytype,
     items: []const types.BatchSeqItem,
     n_sample: u32,
     w: usize,
     any_stochastic: bool,
+    io_slot: u8,
+    sig_arr: *const [abi.HIX2_TP_MAX_WORLD]*hal.Signal,
     active_capture: *bool,
     tp_capturing: *[abi.HIX2_TP_MAX_WORLD]bool,
     submitted_work: *[abi.HIX2_TP_MAX_WORLD]bool,
@@ -6888,7 +6929,7 @@ fn submitFinalLmHeadAndSample(
         const use_two_stage = (vocab_size >= 4096);
         const n_parts: u32 = if (use_two_stage) @min(@as(u32, 64), (vocab_size + 1023) / 1024) else 0;
         var any_two_stage = false;
-        const out_tok_base_va = self.stepOutTokVa(0, rk);
+        const out_tok_base_va = self.stepOutTokVaForSlot(0, io_slot, rk);
 
         for (0..n_sample) |s_idx| {
             const bi = self.batch_sample_idx[s_idx];
@@ -6954,9 +6995,9 @@ fn submitFinalLmHeadAndSample(
             }
         }
         if (active_capture.*) {
-            try finishCapturedGraphs(self, 1, active_capture, tp_capturing, submitted_work, active_graphs, patch_data, .step_sig, !use_split_head);
+            try finishCapturedGraphsWithSigs(self, 1, active_capture, tp_capturing, submitted_work, active_graphs, patch_data, .step_sig, sig_arr, !use_split_head);
         } else {
-            try self.device.submitBarrier(rk.q, &.{}, rk.sig);
+            try self.device.submitBarrier(rk.q, &.{}, sig_arr[0]);
         }
     } else if (!any_stochastic) {
         var val_vas: [abi.HIX2_TP_MAX_WORLD]u64 = @splat(0);
@@ -6969,7 +7010,7 @@ fn submitFinalLmHeadAndSample(
             const v_loc: u32 = rk.w.sh.vocab_local;
             val_vas[r] = rk.scratch.argmax_tp_val.va;
             idx_vas[r] = rk.scratch.argmax_tp_idx.va;
-            out_tok_vas[r] = self.stepOutTokVa(r, rk);
+            out_tok_vas[r] = self.stepOutTokVaForSlot(r, io_slot, rk);
             vocab_offs[r] = rk.w.sh.vocab_start;
             if (v_loc >= 4096) {
                 const n_parts_tp: u32 = @min(@as(u32, 64), (v_loc + 1023) / 1024);
@@ -7009,10 +7050,10 @@ fn submitFinalLmHeadAndSample(
         }
         if (active_capture.*) {
             try self.tp_group.?.argmaxF32Async(val_vas[0..w], idx_vas[0..w], out_tok_vas[0..w], vocab_offs[0..w], n_sample, self.tp_queues[0..w], null);
-            try finishCapturedGraphs(self, w, active_capture, tp_capturing, submitted_work, active_graphs, patch_data, .step_sig, !use_split_head);
+            try finishCapturedGraphsWithSigs(self, w, active_capture, tp_capturing, submitted_work, active_graphs, patch_data, .step_sig, sig_arr, !use_split_head);
         } else {
             var tp_sigs_val: [abi.HIX2_TP_MAX_WORLD]hal.Signal = undefined;
-            for (0..w) |r| tp_sigs_val[r] = self.rankAt(r).sig.*;
+            for (0..w) |r| tp_sigs_val[r] = sig_arr[r].*;
             try self.tp_group.?.argmaxF32Async(val_vas[0..w], idx_vas[0..w], out_tok_vas[0..w], vocab_offs[0..w], n_sample, self.tp_queues[0..w], tp_sigs_val[0..w]);
         }
     } else {
@@ -7022,12 +7063,108 @@ fn submitFinalLmHeadAndSample(
                 const v_loc: usize = rk.w.sh.vocab_local;
                 const stage_bytes = @as(usize, n_sample) * v_loc * 4;
                 const stage = rk.tp_logits_stage.?;
-                try self.device.submitCopyAsync(rk.q, stage.va, rk.scratch.logits.va, stage_bytes, if (active_capture.*) null else rk.sig);
+                const slot = tpLogitsStageSlot(stage, io_slot);
+                try self.device.submitCopyAsync(rk.q, slot.va, rk.scratch.logits.va, stage_bytes, if (active_capture.*) null else sig_arr[r]);
             }
         }
         if (active_capture.*) {
-            try finishCapturedGraphs(self, w, active_capture, tp_capturing, submitted_work, active_graphs, patch_data, if (all_staged) .step_sig else .none, !use_split_head);
+            try finishCapturedGraphsWithSigs(self, w, active_capture, tp_capturing, submitted_work, active_graphs, patch_data, if (all_staged) .step_sig else .none, sig_arr, !use_split_head);
         }
+    }
+}
+
+fn ensureTpStochasticLogitsSignaledAsync(
+    self: anytype,
+    n_sample: u32,
+    w: usize,
+    sig_arr: *const [abi.HIX2_TP_MAX_WORLD]*hal.Signal,
+) !bool {
+    const all_staged = allTpLogitsStaged(self, w, n_sample);
+    if (!all_staged) {
+        for (0..w) |r| {
+            const rk = self.rankAt(r);
+            try self.device.submitBarrier(rk.q, &.{}, sig_arr[r]);
+        }
+    }
+    return all_staged;
+}
+
+fn readBatchTokensPostWait(
+    self: anytype,
+    items: []const types.BatchSeqItem,
+    cands_meta: ?[]const step_pipeline.StepCandidateMeta,
+    sample_idx_slice: []const u32,
+    out_tokens: []u32,
+    n_sample: u32,
+    w: usize,
+    io_slot: u8,
+    any_stochastic: bool,
+    all_staged: bool,
+) !void {
+    const mc = &self.w.mc;
+    const vocab_size: u32 = mc.vocab_size;
+    if (n_sample == 0) return;
+
+    if (w == 1 or !any_stochastic) {
+        if (self.step_io_bufs[0]) |io_buf| {
+            if (io_buf.host_ptr) |hp| {
+                asm volatile ("lfence" ::: .{ .memory = true });
+                const out_ptr: [*]const u32 = @ptrCast(@alignCast(hp + self.step_io_out_off + @as(usize, io_slot) * self.step_io_out_stride));
+                for (0..n_sample) |s_idx| {
+                    out_tokens[sample_idx_slice[s_idx]] = out_ptr[s_idx];
+                }
+                return;
+            }
+        }
+        const rk0 = self.rankAt(0);
+        try self.device.copyD2H(
+            std.mem.sliceAsBytes(self.host_batch_out_toks[0..n_sample]),
+            rk0.scratch_arena.buf,
+            rk0.scratch.out_tok.offset,
+        );
+        for (0..n_sample) |s_idx| {
+            out_tokens[sample_idx_slice[s_idx]] = self.host_batch_out_toks[s_idx];
+        }
+        return;
+    }
+
+    if (all_staged) {
+        asm volatile ("lfence" ::: .{ .memory = true });
+    }
+    for (0..n_sample) |s_idx| {
+        const bi = sample_idx_slice[s_idx];
+        const sp = if (cands_meta) |cm| cm[bi].sampling else blk_it: {
+            const it = items[bi];
+            break :blk_it step_pipeline.StepSamplingMeta{
+                .max_tokens = it.sampling.max_tokens,
+                .temperature = it.sampling.temperature,
+                .top_p = it.sampling.top_p,
+                .top_k = it.sampling.top_k,
+                .seed = it.sampling.seed,
+                .generated_count = it.sl.generated_count,
+            };
+        };
+        if (all_staged) {
+            for (0..w) |r| {
+                const rk = self.rankAt(r);
+                const v_start: usize = rk.w.sh.vocab_start;
+                const v_loc: usize = rk.w.sh.vocab_local;
+                const slot = tpLogitsStageSlot(rk.tp_logits_stage.?, io_slot);
+                const src_ptr: [*]const f32 = @ptrCast(@alignCast(slot.host_ptr + s_idx * v_loc * 4));
+                @memcpy(self.host_tp_logits[v_start .. v_start + v_loc], src_ptr[0..v_loc]);
+            }
+        } else {
+            try self.copyOutFullLogits(self.host_tp_logits, s_idx);
+        }
+        const sp_u = util.sampling.SamplingParams{
+            .max_tokens = sp.max_tokens,
+            .temperature = sp.temperature,
+            .top_p = sp.top_p,
+            .top_k = sp.top_k,
+            .seed = sp.seed,
+        };
+        const rand_u: f64 = util.sampling.randU01FromSeed(sp.seed, sp.generated_count);
+        out_tokens[bi] = util.sampling.sampleFromLogits(self.host_tp_logits[0..vocab_size], sp_u, mc.final_logit_softcapping, rand_u);
     }
 }
 
@@ -7037,139 +7174,47 @@ pub fn waitAndReadBatchTokens(
     out_tokens: []u32,
     n_sample: u32,
     w: usize,
+    io_slot: u8,
     any_stochastic: bool,
     ple_async_active: *bool,
     submitted_work: *[abi.HIX2_TP_MAX_WORLD]bool,
 ) !void {
-    const mc = &self.w.mc;
-    const vocab_size: u32 = mc.vocab_size;
-    if (w == 1) {
-        const rk = self.rankAt(0);
-        try self.device.waitSignal(rk.q, rk.sig, 10_000_000_000);
-        submitted_work[0] = false;
-        self.chunk_inflight = .{ false, false };
+    var sig_arr: [abi.HIX2_TP_MAX_WORLD]*hal.Signal = undefined;
+    for (0..w) |r| sig_arr[r] = self.rankAt(r).sig;
+    const all_staged = if (w > 1 and any_stochastic)
+        try ensureTpStochasticLogitsSignaledAsync(self, n_sample, w, &sig_arr)
+    else
+        false;
+    const timeout_ns: u64 = if (w == 1) 10_000_000_000 else 65_000_000_000;
+    for (0..w) |r| {
+        const rk = self.rankAt(r);
+        try self.device.waitSignal(rk.q, sig_arr[r], timeout_ns);
+        submitted_work[r] = false;
         if (rk.w.expert_pager) |*ep| {
             ep.unpinAllLayers();
             try ep.maybeRebalance();
         }
-        if (ple_async_active.*) {
-            ple_async_active.* = false;
-            self.ple_job_pending = false;
-            try self.ple_worker.waitDone();
-        }
-        if (n_sample == 0) return;
-
-        if (self.step_io_bufs[0]) |io_buf| {
-            if (io_buf.host_ptr) |hp| {
-                asm volatile ("lfence" ::: .{ .memory = true });
-                const out_ptr: [*]const u32 = @ptrCast(@alignCast(hp + self.step_io_out_off));
-                for (0..n_sample) |s_idx| {
-                    out_tokens[self.batch_sample_idx[s_idx]] = out_ptr[s_idx];
-                }
-                return;
-            }
-        }
-        try self.device.copyD2H(
-            std.mem.sliceAsBytes(self.host_batch_out_toks[0..n_sample]),
-            rk.scratch_arena.buf,
-            rk.scratch.out_tok.offset,
-        );
-        for (0..n_sample) |s_idx| {
-            out_tokens[self.batch_sample_idx[s_idx]] = self.host_batch_out_toks[s_idx];
-        }
-    } else if (!any_stochastic) {
-        for (0..w) |r| {
-            const rk = self.rankAt(r);
-            try self.device.waitSignal(rk.q, rk.sig, 65_000_000_000);
-            submitted_work[r] = false;
-            if (rk.w.expert_pager) |*ep| {
-                ep.unpinAllLayers();
-                try ep.maybeRebalance();
-            }
-        }
-        self.chunk_inflight = .{ false, false };
-        try self.tp_group.?.checkAbort();
-        if (ple_async_active.*) {
-            ple_async_active.* = false;
-            self.ple_job_pending = false;
-            try self.ple_worker.waitDone();
-        }
-        if (n_sample == 0) return;
-
-        if (self.step_io_bufs[0]) |io_buf| {
-            if (io_buf.host_ptr) |hp| {
-                asm volatile ("lfence" ::: .{ .memory = true });
-                const out_ptr: [*]const u32 = @ptrCast(@alignCast(hp + self.step_io_out_off));
-                for (0..n_sample) |s_idx| {
-                    out_tokens[self.batch_sample_idx[s_idx]] = out_ptr[s_idx];
-                }
-                return;
-            }
-        }
-        try self.device.copyD2H(
-            std.mem.sliceAsBytes(self.host_batch_out_toks[0..n_sample]),
-            self.scratch_arena.buf,
-            self.scratch.out_tok.offset,
-        );
-        for (0..n_sample) |s_idx| {
-            out_tokens[self.batch_sample_idx[s_idx]] = self.host_batch_out_toks[s_idx];
-        }
-    } else {
-        // `tp_logits_stage` copies (when staged) are already queued on `rk.q`
-        // inside `submitFinalLmHeadAndSample` or replayed inside the AQL graph.
-        const all_staged = allTpLogitsStaged(self, w, n_sample);
-        if (!all_staged) {
-            for (0..w) |r| {
-                const rk = self.rankAt(r);
-                try self.device.submitBarrier(rk.q, &.{}, rk.sig);
-            }
-        }
-        for (0..w) |r| {
-            const rk = self.rankAt(r);
-            try self.device.waitSignal(rk.q, rk.sig, 65_000_000_000);
-            submitted_work[r] = false;
-            if (rk.w.expert_pager) |*ep| {
-                ep.unpinAllLayers();
-                try ep.maybeRebalance();
-            }
-        }
-        self.chunk_inflight = .{ false, false };
-        if (ple_async_active.*) {
-            ple_async_active.* = false;
-            self.ple_job_pending = false;
-            try self.ple_worker.waitDone();
-        }
-        if (all_staged) {
-            asm volatile ("lfence" ::: .{ .memory = true });
-        }
-        for (0..n_sample) |s_idx| {
-            const bi = self.batch_sample_idx[s_idx];
-            const it = items[bi];
-            if (all_staged) {
-                for (0..w) |r| {
-                    const rk = self.rankAt(r);
-                    const v_start: usize = rk.w.sh.vocab_start;
-                    const v_loc: usize = rk.w.sh.vocab_local;
-                    const src_ptr: [*]const f32 = @ptrCast(@alignCast(rk.tp_logits_stage.?.host_ptr.? + s_idx * v_loc * 4));
-                    @memcpy(self.host_tp_logits[v_start .. v_start + v_loc], src_ptr[0..v_loc]);
-                }
-            } else {
-                try self.copyOutFullLogits(self.host_tp_logits, s_idx);
-            }
-            const sp_u = util.sampling.SamplingParams{
-                .max_tokens = it.sampling.max_tokens,
-                .temperature = it.sampling.temperature,
-                .top_p = it.sampling.top_p,
-                .top_k = it.sampling.top_k,
-                .seed = it.sampling.seed,
-            };
-            const rand_u: f64 = util.sampling.randU01FromSeed(it.sampling.seed, it.sl.generated_count);
-            out_tokens[bi] = util.sampling.sampleFromLogits(self.host_tp_logits[0..vocab_size], sp_u, mc.final_logit_softcapping, rand_u);
-        }
     }
+    self.chunk_inflight = .{ false, false };
+    if (w > 1 and !any_stochastic) {
+        try self.tp_group.?.checkAbort();
+    }
+    if (ple_async_active.*) {
+        ple_async_active.* = false;
+        self.ple_job_pending = false;
+        try self.ple_worker.waitDone();
+    }
+    try readBatchTokensPostWait(self, items, null, self.batch_sample_idx[0..n_sample], out_tokens, n_sample, w, io_slot, any_stochastic, all_staged);
 }
 
-pub fn forwardMegakernelStep(self: anytype, it: types.BatchSeqItem, out_tok: *u32) !void {
+pub const MegaSubmitOut = struct {
+    ple_async_active: bool = false,
+    mega_seqs: [abi.HIX2_TP_MAX_WORLD]u64 = @splat(0),
+    t0_ns: u64 = 0,
+    pos_start: u32 = 0,
+};
+
+pub fn forwardMegakernelSubmitAsync(self: anytype, it: types.BatchSeqItem) !MegaSubmitOut {
     const prof_opt = self.prof;
     errdefer if (prof_opt) |p| p.endKernelTraceStep(0, false);
     const t0_ns: u64 = if (prof_opt != null) prof_mod.nowMonotonicNs() else 0;
@@ -7188,12 +7233,17 @@ pub fn forwardMegakernelStep(self: anytype, it: types.BatchSeqItem, out_tok: *u3
     const ple_e_stride: usize = types.pleEStrideBytes(1, ple_dim);
     var ple_buf_idx: u32 = 0;
     var ple_async_active = false;
-    defer if (ple_async_active) {
+    errdefer if (ple_async_active) {
         self.ple_worker.waitDone() catch {};
+        self.ple_job_pending = false;
     };
 
     if (self.w.num_ple_layers > 0) {
         if (self.ple_worker.use_async) {
+            if (self.ple_job_pending) {
+                self.ple_job_pending = false;
+                try self.ple_worker.waitDone();
+            }
             const buf_idx = self.ple_buf_idx;
             self.ple_buf_idx ^= 1;
             ple_buf_idx = buf_idx;
@@ -7282,17 +7332,123 @@ pub fn forwardMegakernelStep(self: anytype, it: types.BatchSeqItem, out_tok: *u3
             rand_u01,
         );
     }
+    self.ple_job_pending = ple_async_active;
+    return .{
+        .ple_async_active = ple_async_active,
+        .mega_seqs = step_seqs,
+        .t0_ns = t0_ns,
+        .pos_start = it.pos_start,
+    };
+}
+
+pub fn waitMegakernelStepAsync(self: anytype, sub: MegaSubmitOut, out_tok: *u32) !void {
+    const prof_opt = self.prof;
+    errdefer if (prof_opt) |p| p.endKernelTraceStep(0, false);
+    var ple_async = sub.ple_async_active;
+    defer if (ple_async) {
+        self.ple_worker.waitDone() catch {};
+        self.ple_job_pending = false;
+    };
+    const w: usize = @intCast(self.tp_world);
     var res: @import("megakernel.zig").StepOut = undefined;
     for (0..w) |r| {
-        const r_out = try self.megaWorkerAt(r).waitStep(step_seqs[r]);
+        const r_out = try self.megaWorkerAt(r).waitStep(sub.mega_seqs[r]);
         if (r == 0) res = r_out;
     }
-    const ple_wait_ns = try waitPleTimed(self, &ple_async_active);
+    const ple_wait_ns = try waitPleTimed(self, &ple_async);
     out_tok.* = res.token_id;
     self.total_megakernel_steps += 1;
-    prof_mod.usdtProbe2("hix2", "step_mega", it.pos_start, res.cycles);
+    prof_mod.usdtProbe2("hix2", "step_mega", sub.pos_start, res.cycles);
     if (prof_opt) |p| {
-        p.recordStep(prof_mod.nowMonotonicNs() -| t0_ns, res.cycles, 1, 0, true, false, ple_wait_ns);
+        p.recordStep(prof_mod.nowMonotonicNs() -| sub.t0_ns, res.cycles, 1, 0, true, false, ple_wait_ns);
+    }
+}
+
+pub fn forwardMegakernelStep(self: anytype, it: types.BatchSeqItem, out_tok: *u32) !void {
+    const sub = try forwardMegakernelSubmitAsync(self, it);
+    try waitMegakernelStepAsync(self, sub, out_tok);
+}
+
+pub const BatchSubmitOut = struct {
+    mode: step_pipeline.PipelineMode = .none,
+    io_slot: u8 = 0,
+    ple_async_active: bool = false,
+    n_sample: u32 = 0,
+    any_stochastic: bool = false,
+    all_logits_staged: bool = false,
+    graph_replayed: bool = false,
+    m_tot: u32 = 0,
+    t0_ns: u64 = 0,
+    mega_seqs: [abi.HIX2_TP_MAX_WORLD]u64 = @splat(0),
+};
+
+pub fn forwardBatchSubmitAsync(
+    self: anytype,
+    items: []const types.BatchSeqItem,
+    out_tokens: []u32,
+) !BatchSubmitOut {
+    var out = BatchSubmitOut{};
+    try forwardBatchImpl(self, items, out_tokens, null, &out);
+    return out;
+}
+
+pub fn waitAndRetireBatchAsync(
+    self: anytype,
+    inf: *const step_pipeline.InflightStep,
+    out_tokens: []u32,
+) !void {
+    if (inf.mode == .megakernel) {
+        var mega_seqs: [abi.HIX2_TP_MAX_WORLD]u64 = @splat(0);
+        const w_copy = @min(mega_seqs.len, inf.mega_seqs.len);
+        @memcpy(mega_seqs[0..w_copy], inf.mega_seqs[0..w_copy]);
+        try waitMegakernelStepAsync(self, .{
+            .ple_async_active = inf.ple_async_active,
+            .mega_seqs = mega_seqs,
+            .t0_ns = inf.t0_ns,
+            .pos_start = if (inf.n_cands > 0) inf.cands[0].pos_start else 0,
+        }, &out_tokens[0]);
+        return;
+    }
+
+    const prof_opt = self.prof;
+    errdefer if (prof_opt) |p| p.endKernelTraceStep(0, false);
+    const w: usize = @intCast(self.tp_world);
+    const timeout_ns: u64 = if (w == 1) 10_000_000_000 else 65_000_000_000;
+    var ple_async = inf.ple_async_active;
+    defer if (ple_async) {
+        self.ple_worker.waitDone() catch {};
+        self.ple_job_pending = false;
+    };
+
+    for (0..w) |r| {
+        const rk = self.rankAt(r);
+        try self.device.waitSignal(rk.q, &self.chunk_sigs[r][inf.io_slot], timeout_ns);
+        if (rk.w.expert_pager) |*ep| ep.unpinAllLayers();
+    }
+    self.chunk_inflight[inf.io_slot] = false;
+    if (w > 1 and !inf.any_stochastic) {
+        try self.tp_group.?.checkAbort();
+    }
+    const ple_ns = try waitPleTimed(self, &ple_async);
+    try readBatchTokensPostWait(
+        self,
+        &.{},
+        inf.candsSlice(),
+        inf.sampleIdxSlice(),
+        out_tokens,
+        inf.n_sample,
+        w,
+        inf.io_slot,
+        inf.any_stochastic,
+        inf.all_logits_staged,
+    );
+    prof_mod.usdtProbe2("hix2", "step_batch", inf.n_cands, inf.m_tot);
+    if (prof_opt) |p| {
+        const sig_ts = self.device.readSignalTs(&self.chunk_sigs[0][inf.io_slot]);
+        const step_end_ts = if (sig_ts.end_ts != 0) sig_ts.end_ts else sig_ts.start_ts;
+        const gpu_dt = p.harvestPhaseSignals(step_end_ts);
+        p.endKernelTraceStep(0, true);
+        p.recordStepEx(prof_mod.nowMonotonicNs() -| inf.t0_ns, gpu_dt, inf.n_decode, if (inf.pf_toks_this_step > 0) 1 else 0, inf.pf_toks_this_step, false, inf.graph_replayed, false, ple_ns);
     }
 }
 
@@ -7322,7 +7478,7 @@ pub fn forwardBatch(
     items: []const types.BatchSeqItem,
     out_tokens: []u32,
 ) !void {
-    return forwardBatchImpl(self, items, out_tokens, null);
+    return forwardBatchImpl(self, items, out_tokens, null, null);
 }
 
 pub fn forwardBatchVerify(
@@ -7330,7 +7486,7 @@ pub fn forwardBatchVerify(
     items: []const types.BatchSeqItem,
     verify: VerifyBatchOpts,
 ) !void {
-    return forwardBatchImpl(self, items, &.{}, verify);
+    return forwardBatchImpl(self, items, &.{}, verify, null);
 }
 
 fn submitVerifyHeadAndFinish(
@@ -7567,12 +7723,21 @@ fn forwardBatchImpl(
     items: []const types.BatchSeqItem,
     out_tokens: []u32,
     verify_opt: ?VerifyBatchOpts,
+    pipeline_out: ?*BatchSubmitOut,
 ) !void {
     if (items.len == 0 or items.len > self.cfg.max_active_seqs or (verify_opt == null and out_tokens.len < items.len)) {
         return error.InvalidBatchSize;
     }
     if (verify_opt == null) {
         @memset(out_tokens[0..items.len], 0);
+    }
+
+    var is_pure_decode_batch = (items.len > 0);
+    for (items) |it| {
+        if (!it.is_decode) {
+            is_pure_decode_batch = false;
+            break;
+        }
     }
 
     if (verify_opt == null and
@@ -7588,6 +7753,22 @@ fn forwardBatchImpl(
             _ = try mega_sink.resolveServeDecodePath(0, 1);
         }
         try self.drainInflightPrefill();
+        if (is_pure_decode_batch) {
+            if (pipeline_out) |pout| {
+                const sub = try forwardMegakernelSubmitAsync(self, items[0]);
+                var seqs: [abi.HIX2_TP_MAX_WORLD]u64 = @splat(0);
+                @memcpy(seqs[0..sub.mega_seqs.len], &sub.mega_seqs);
+                pout.* = .{
+                    .mode = .megakernel,
+                    .ple_async_active = sub.ple_async_active,
+                    .n_sample = 1,
+                    .m_tot = 1,
+                    .t0_ns = sub.t0_ns,
+                    .mega_seqs = seqs,
+                };
+                return;
+            }
+        }
         try forwardMegakernelStep(self, items[0], &out_tokens[0]);
         return;
     }
@@ -7609,6 +7790,16 @@ fn forwardBatchImpl(
     errdefer if (prof_opt) |p| p.endKernelTraceStep(0, false);
     const t0_ns: u64 = if (prof_opt != null) prof_mod.nowMonotonicNs() else 0;
     const w: usize = @intCast(self.tp_world);
+    const want_async_submit: bool = (pipeline_out != null) and
+        (verify_opt == null) and
+        is_pure_decode_batch and
+        self.step_pipeline.enabled and
+        self.chunk_sigs_inited and
+        (self.step_io_bufs[0] != null) and
+        (self.w.expert_pager == null) and
+        (self.cpu_tail == null) and
+        (self.w.num_ple_layers == 0 or self.ple_worker.use_async) and
+        (prof_opt == null or !prof_opt.?.wantPhases());
     const mc = &self.w.mc;
     var m_tot: u32 = 0;
     var n_sample: u32 = 0;
@@ -7691,10 +7882,13 @@ fn forwardBatchImpl(
         try aql_graph.GraphCaptureSink.init(sink_mode, can_use_graph)
     else
         null;
-    const io_slot: u8 = if (can_use_graph) 0 else self.step_io_slot;
-    if (!can_use_graph) self.step_io_slot ^= 1;
+    const io_slot: u8 = if (want_async_submit or !can_use_graph) self.step_pipeline.acquireIoSlot() else 0;
     if (self.chunk_inflight[io_slot]) {
         try self.drainChunkSlot(io_slot);
+    }
+    var async_sig_arr: [abi.HIX2_TP_MAX_WORLD]*hal.Signal = undefined;
+    for (0..w) |r| {
+        async_sig_arr[r] = if (want_async_submit) &self.chunk_sigs[r][io_slot] else self.rankAt(r).sig;
     }
 
     const H: u32 = mc.hidden_size;
@@ -7939,6 +8133,7 @@ fn forwardBatchImpl(
             .ple_mode = ple_mode,
             .need_full_logits = if (verify_opt != null and verify_opt.?.need_full_logits) 1 else 0,
             .verify_num_banks = if (verify_opt) |vo| vo.num_banks else 0,
+            .io_slot = if (want_async_submit) io_slot else 0,
             .steer_sig = steer_ctx.sig,
         };
         const rk0_g = self.rankAt(0);
@@ -8007,7 +8202,8 @@ fn forwardBatchImpl(
                     const rk = self.rankAt(r);
                     mrc.entries[r].graph.applyPatchContext(buildRankPatchCtx(self, r, patch_data));
                     submitted_work[r] = true;
-                    try replayGraphRank(self, r, rk.q, &mrc.entries[r].graph, if (need_sig) rk.sig else null, true);
+                    const step_sig_r: ?*hal.Signal = if (need_sig) (if (want_async_submit) async_sig_arr[r] else rk.sig) else null;
+                    try replayGraphRank(self, r, rk.q, &mrc.entries[r].graph, step_sig_r, true);
                 }
                 self.graph_hits += 1;
                 graph_replayed = true;
@@ -8030,6 +8226,7 @@ fn forwardBatchImpl(
         }
     }
 
+    var can_async_commit = want_async_submit;
     if (!graph_replayed) {
         var mrope_src: ?[]const u32 = null;
         var vis_cnt: usize = 0;
@@ -8042,6 +8239,9 @@ fn forwardBatchImpl(
                     if (dp >= lo and dp < hi) vis_cnt += 1;
                 }
             }
+        }
+        if (vis_cnt > 0 or mrope_src != null) {
+            can_async_commit = false;
         }
         var vis_emb_tmp: []u16 = &.{};
         var vis_dst_tmp: []u32 = &.{};
@@ -8372,6 +8572,7 @@ fn forwardBatchImpl(
             const can_defer_wait = (!active_capture) and (!self.mtp_capture_sync or self.prefill_mtp_handoff) and (!self.dflash2_capture_active) and
                 (prof_opt == null or !prof_opt.?.wantPhases()) and
                 (self.w.expert_pager == null) and
+                (self.cpu_tail == null) and
                 (vis_cnt == 0) and
                 (mrope_src == null) and
                 (self.w.num_ple_layers == 0 or self.ple_worker.use_async) and
@@ -8421,7 +8622,10 @@ fn forwardBatchImpl(
             }
             return;
         } else {
-            try submitFinalLmHeadAndSample(self, items, n_sample, w, any_stochastic, &active_capture, &tp_capturing, &submitted_work, &active_graphs, &split_plans, patch_data, &split_any_hit, &split_any_cap);
+            var sync_sig_arr: [abi.HIX2_TP_MAX_WORLD]*hal.Signal = undefined;
+            for (0..w) |r| sync_sig_arr[r] = self.rankAt(r).sig;
+            const head_sigs = if (can_async_commit) &async_sig_arr else &sync_sig_arr;
+            try submitFinalLmHeadAndSample(self, items, n_sample, w, any_stochastic, io_slot, head_sigs, &active_capture, &tp_capturing, &submitted_work, &active_graphs, &split_plans, patch_data, &split_any_hit, &split_any_cap);
         }
         if (use_split_graph) {
             try finishSplitGraphStep(self, split_plans[0], &graph_sink_opt, split_any_cap, split_any_hit, &graph_replayed);
@@ -8453,7 +8657,29 @@ fn forwardBatchImpl(
         return;
     }
 
-    try waitAndReadBatchTokens(self, items, out_tokens, n_sample, w, any_stochastic, &ple_async_active, &submitted_work);
+    if (can_async_commit) {
+        const all_staged = if (w > 1 and any_stochastic)
+            try ensureTpStochasticLogitsSignaledAsync(self, n_sample, w, &async_sig_arr)
+        else
+            false;
+        self.chunk_inflight[io_slot] = true;
+        self.ple_job_pending = ple_async_active;
+        ple_async_active = false;
+        pipeline_out.?.* = .{
+            .mode = if (can_use_graph) .batch_graph else .batch_eager,
+            .io_slot = io_slot,
+            .ple_async_active = self.ple_job_pending,
+            .n_sample = n_sample,
+            .any_stochastic = any_stochastic,
+            .all_logits_staged = all_staged,
+            .graph_replayed = graph_replayed,
+            .m_tot = m_tot,
+            .t0_ns = t0_ns,
+        };
+        return;
+    }
+
+    try waitAndReadBatchTokens(self, items, out_tokens, n_sample, w, io_slot, any_stochastic, &ple_async_active, &submitted_work);
     prof_mod.usdtProbe2("hix2", "step_batch", items.len, m_tot);
     if (prof_opt) |p| {
         const sig_ts = self.device.readSignalTs(self.rankAt(0).sig);

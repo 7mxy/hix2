@@ -1026,6 +1026,11 @@ void hix2_qwen4_moe_unrot_swiglu_fwht_i8(Hix2Qwen4MoeSwigluFwhtArgs args) {
         args.rot_out, HIX2_SEED_ROW, col_seed, true, 1u, 0u, s_am);
 }
 
+template <bool V>
+struct Qwen4MoeBoolTag {
+    static constexpr bool value = V;
+};
+
 extern "C" __global__ __launch_bounds__(256)
 void hix2_qwen4_moe_unrot_swiglu_fwht_v6_i8(Hix2Qwen4MoeSwigluFwhtV6Args args) {
     __shared__ union {
@@ -1130,59 +1135,35 @@ void hix2_qwen4_moe_unrot_swiglu_fwht_v6_i8(Hix2Qwen4MoeSwigluFwhtV6Args args) {
 
     G_PTR(int8_t) row_out = reinterpret_cast<G_PTR(int8_t)>(args.out_i8_va) + static_cast<uint64_t>(pid) * args.k_cols;
     G_PTR(float) sc_out = reinterpret_cast<G_PTR(float)>(args.out_sc_va);
-
-    float am = 0.0f;
-    if (tiles <= 32u) {
-        float regs[4][4];
-        #pragma unroll
-        for (uint32_t slot = 0u; slot < 4u; ++slot) {
-            if (slot * 8u < tiles) {
-                const uint32_t t = slot * 8u + wave;
-                qwen4_moe_swiglu_fwht_tile_regs(
-                    args.gu_va, w13_rs, ics, pid, t, tiles, wave, lane, args.k_cols,
-                    rot_in, args.rot_out, args.row_off_gate, args.row_off_up,
-                    col_off, row_seed, col_seed, &s_buf.fwht[0][0], regs[slot]);
-                if (t < tiles) {
-                    #pragma unroll
-                    for (int i = 0; i < 4; ++i) {
-                        am = fmaxf(am, fabsf(regs[slot][i]));
+    auto run_tile = [&](uint32_t t, float (&dst)[4]) __attribute__((always_inline)) {
+        qwen4_moe_swiglu_fwht_tile_regs(
+            args.gu_va, w13_rs, ics, pid, t, tiles, wave, lane, args.k_cols,
+            rot_in, args.rot_out, args.row_off_gate, args.row_off_up,
+            col_off, row_seed, col_seed, &s_buf.fwht[0][0], dst);
+    };
+    auto finish_v6 = [&](auto cache_tag) __attribute__((always_inline)) {
+        constexpr bool kCache = decltype(cache_tag)::value;
+        float regs[kCache ? 4 : 1][4];
+        float am = 0.0f;
+        if constexpr (kCache) {
+            #pragma unroll
+            for (uint32_t slot = 0u; slot < 4u; ++slot) {
+                if (slot * 8u < tiles) {
+                    const uint32_t t = slot * 8u + wave;
+                    run_tile(t, regs[slot]);
+                    if (t < tiles) {
+                        #pragma unroll
+                        for (int i = 0; i < 4; ++i) am = fmaxf(am, fabsf(regs[slot][i]));
                     }
                 }
             }
-        }
-        am = hix2_wave_max_f32(am);
-        if (lane == 0u) s_am[wave] = am;
-        __syncthreads();
-
-        float tok_am = s_am[0];
-        #pragma unroll
-        for (int i = 1; i < 8; ++i) tok_am = fmaxf(tok_am, s_am[i]);
-        const float inv = (tok_am > 0.0f) ? (127.0f / tok_am) : 0.0f;
-
-        #pragma unroll
-        for (uint32_t slot = 0u; slot < 4u; ++slot) {
-            if (slot * 8u < tiles) {
-                const uint32_t t = slot * 8u + wave;
+        } else {
+            for (uint32_t t_base = 0u; t_base < tiles; t_base += 8u) {
+                const uint32_t t = t_base + wave;
+                run_tile(t, regs[0]);
                 if (t < tiles) {
-                    const uint32_t base_c = t * 128u + lane * 4u;
-                    *reinterpret_cast<G_PTR(uint32_t)>(row_out + base_c) =
-                        hix2_pack_i8x4_from_f(regs[slot][0], regs[slot][1], regs[slot][2], regs[slot][3], inv);
-                }
-            }
-        }
-        if (tid == 0u) sc_out[pid] = tok_am * (1.0f / 127.0f);
-    } else {
-        for (uint32_t t_base = 0u; t_base < tiles; t_base += 8u) {
-            const uint32_t t = t_base + wave;
-            float tmp[4];
-            qwen4_moe_swiglu_fwht_tile_regs(
-                args.gu_va, w13_rs, ics, pid, t, tiles, wave, lane, args.k_cols,
-                rot_in, args.rot_out, args.row_off_gate, args.row_off_up,
-                col_off, row_seed, col_seed, &s_buf.fwht[0][0], tmp);
-            if (t < tiles) {
-                #pragma unroll
-                for (int i = 0; i < 4; ++i) {
-                    am = fmaxf(am, fabsf(tmp[i]));
+                    #pragma unroll
+                    for (int i = 0; i < 4; ++i) am = fmaxf(am, fabsf(regs[0][i]));
                 }
             }
         }
@@ -1195,19 +1176,31 @@ void hix2_qwen4_moe_unrot_swiglu_fwht_v6_i8(Hix2Qwen4MoeSwigluFwhtV6Args args) {
         for (int i = 1; i < 8; ++i) tok_am = fmaxf(tok_am, s_am[i]);
         const float inv = (tok_am > 0.0f) ? (127.0f / tok_am) : 0.0f;
 
-        for (uint32_t t_base = 0u; t_base < tiles; t_base += 8u) {
-            const uint32_t t = t_base + wave;
-            float tmp[4];
-            qwen4_moe_swiglu_fwht_tile_regs(
-                args.gu_va, w13_rs, ics, pid, t, tiles, wave, lane, args.k_cols,
-                rot_in, args.rot_out, args.row_off_gate, args.row_off_up,
-                col_off, row_seed, col_seed, &s_buf.fwht[0][0], tmp);
+        auto store_tile = [&](uint32_t t, const float (&vals)[4]) __attribute__((always_inline)) {
             if (t < tiles) {
                 const uint32_t base_c = t * 128u + lane * 4u;
                 *reinterpret_cast<G_PTR(uint32_t)>(row_out + base_c) =
-                    hix2_pack_i8x4_from_f(tmp[0], tmp[1], tmp[2], tmp[3], inv);
+                    hix2_pack_i8x4_from_f(vals[0], vals[1], vals[2], vals[3], inv);
+            }
+        };
+        if constexpr (kCache) {
+            #pragma unroll
+            for (uint32_t slot = 0u; slot < 4u; ++slot) {
+                if (slot * 8u < tiles) store_tile(slot * 8u + wave, regs[slot]);
+            }
+        } else {
+            for (uint32_t t_base = 0u; t_base < tiles; t_base += 8u) {
+                const uint32_t t = t_base + wave;
+                run_tile(t, regs[0]);
+                store_tile(t, regs[0]);
             }
         }
         if (tid == 0u) sc_out[pid] = tok_am * (1.0f / 127.0f);
+    };
+
+    if (tiles <= 32u) {
+        finish_v6(Qwen4MoeBoolTag<true>{});
+    } else {
+        finish_v6(Qwen4MoeBoolTag<false>{});
     }
 }

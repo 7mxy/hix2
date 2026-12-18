@@ -5862,31 +5862,34 @@ fn buildRankPatchCtx(self: anytype, r: usize, pd: CapturePatchData) aql_graph.Pa
     };
 }
 
-fn finishCapturedGraphs(
+fn qwen4RankTargets(
     self: anytype,
     w: usize,
-    active_capture: *bool,
-    tp_capturing: *[abi.HIX2_TP_MAX_WORLD]bool,
+    buf: *[abi.HIX2_TP_MAX_WORLD]aql_graph.RankCaptureTarget,
+) []const aql_graph.RankCaptureTarget {
+    for (0..w) |r| {
+        buf[r] = .{
+            .allocator = self.allocator,
+            .device = self.device,
+            .queue = self.rankAt(r).q,
+        };
+    }
+    return buf[0..w];
+}
+
+fn replayCapturedGraphs(
+    self: anytype,
+    w: usize,
+    graphs: []const ?*aql_graph.AqlGraph,
     submitted_work: *[abi.HIX2_TP_MAX_WORLD]bool,
-    active_graphs: *const [abi.HIX2_TP_MAX_WORLD]?*aql_graph.AqlGraph,
     pd: CapturePatchData,
     sig_mode: ReplaySigMode,
     count_capture: bool,
 ) !void {
+    try aql_graph.validateMultiRankGraphsNonEmpty(graphs[0..w], self.cfg.enforce_zero_eager_decode);
     for (0..w) |r| {
         const rk = self.rankAt(r);
-        try self.device.endGraphCapture(rk.q);
-        tp_capturing[r] = false;
-    }
-    active_capture.* = false;
-    if (self.cfg.enforce_zero_eager_decode) {
-        for (0..w) |r| {
-            if (active_graphs[r].?.packets.items.len == 0) return error.EagerDecodeForbidden;
-        }
-    }
-    for (0..w) |r| {
-        const rk = self.rankAt(r);
-        const g = active_graphs[r].?;
+        const g = graphs[r].?;
         g.applyPatchContext(buildRankPatchCtx(self, r, pd));
         const sig_r: ?*hal.Signal = switch (sig_mode) {
             .none => null,
@@ -5899,16 +5902,21 @@ fn finishCapturedGraphs(
     if (count_capture) self.graph_captures += 1;
 }
 
-fn allSplitHavePackets(
+fn finishCapturedGraphs(
+    self: anytype,
     w: usize,
-    split_plans: *const [abi.HIX2_TP_MAX_WORLD]?*types.Qwen4SplitGraphCache.Plan,
-    seg_idx: usize,
-) bool {
-    for (0..w) |r| {
-        const p = split_plans[r] orelse return false;
-        if (!p.hasPackets(seg_idx)) return false;
-    }
-    return true;
+    active_capture: *bool,
+    tp_capturing: *[abi.HIX2_TP_MAX_WORLD]bool,
+    submitted_work: *[abi.HIX2_TP_MAX_WORLD]bool,
+    active_graphs: *const [abi.HIX2_TP_MAX_WORLD]?*aql_graph.AqlGraph,
+    pd: CapturePatchData,
+    sig_mode: ReplaySigMode,
+    count_capture: bool,
+) !void {
+    var targets_buf: [abi.HIX2_TP_MAX_WORLD]aql_graph.RankCaptureTarget = undefined;
+    try aql_graph.endMultiRankCapture(qwen4RankTargets(self, w, &targets_buf), tp_capturing[0..w]);
+    active_capture.* = false;
+    try replayCapturedGraphs(self, w, active_graphs[0..w], submitted_work, pd, sig_mode, count_capture);
 }
 
 fn beginSplitSegmentCapture(
@@ -5920,14 +5928,15 @@ fn beginSplitSegmentCapture(
     tp_capturing: *[abi.HIX2_TP_MAX_WORLD]bool,
     active_graphs: *[abi.HIX2_TP_MAX_WORLD]?*aql_graph.AqlGraph,
 ) !void {
+    var targets_buf: [abi.HIX2_TP_MAX_WORLD]aql_graph.RankCaptureTarget = undefined;
     active_capture.* = true;
-    for (0..w) |r| {
-        const rk = self.rankAt(r);
-        const g = try types.Qwen4SplitGraphCache.ensureSegGraph(split_plans[r].?, seg_idx, self.allocator, self.device);
-        try self.device.beginGraphCapture(rk.q, g);
-        tp_capturing[r] = true;
-        active_graphs[r] = g;
-    }
+    try types.Qwen4SplitGraphCache.beginSegmentCapture(
+        split_plans[0..w],
+        seg_idx,
+        qwen4RankTargets(self, w, &targets_buf),
+        tp_capturing[0..w],
+        active_graphs[0..w],
+    );
 }
 
 fn replaySplitSegment(
@@ -5939,24 +5948,26 @@ fn replaySplitSegment(
     sig_mode: ReplaySigMode,
     submitted_work: *[abi.HIX2_TP_MAX_WORLD]bool,
 ) !void {
-    if (self.cfg.enforce_zero_eager_decode) {
-        for (0..w) |r| {
-            const g = split_plans[r].?.segGraph(seg_idx).?;
-            if (g.packets.items.len == 0) return error.EagerDecodeForbidden;
-        }
+    var graphs: [abi.HIX2_TP_MAX_WORLD]?*aql_graph.AqlGraph = undefined;
+    for (0..w) |r| graphs[r] = split_plans[r].?.segGraph(seg_idx).?;
+    try replayCapturedGraphs(self, w, graphs[0..w], submitted_work, pd, sig_mode, false);
+}
+
+fn finishSplitGraphStep(
+    self: anytype,
+    rep_plan: ?*const types.Qwen4SplitGraphCache.Plan,
+    graph_sink_opt: *?aql_graph.GraphCaptureSink,
+    split_any_cap: bool,
+    split_any_hit: bool,
+    graph_replayed: *bool,
+) !void {
+    if (split_any_cap) {
+        self.graph_captures += 1;
+    } else if (split_any_hit) {
+        self.graph_hits += 1;
+        graph_replayed.* = true;
     }
-    for (0..w) |r| {
-        const rk = self.rankAt(r);
-        const g = split_plans[r].?.segGraph(seg_idx).?;
-        g.applyPatchContext(buildRankPatchCtx(self, r, pd));
-        const sig_r: ?*hal.Signal = switch (sig_mode) {
-            .none => null,
-            .step_sig => rk.sig,
-            .drain_sig => rk.drain_sig,
-        };
-        submitted_work[r] = true;
-        try replayGraphRank(self, r, rk.q, g, sig_r, false);
-    }
+    try types.Qwen4SplitGraphCache.finishStepSink(rep_plan, graph_sink_opt, split_any_cap);
 }
 
 fn writeAllQsaLayerResolveItems(
@@ -6100,7 +6111,7 @@ fn submitFinalLmHeadAndSample(
     const all_staged = if (w > 1 and any_stochastic) allTpLogitsStaged(self, w, n_sample) else false;
     if (use_split_head) {
         const seg_head = 2 * self.w.layers.len;
-        if (allSplitHavePackets(w, split_plans, seg_head)) {
+        if (types.Qwen4SplitGraphCache.allHavePackets(split_plans[0..w], seg_head)) {
             const sig_mode: ReplaySigMode = if (w > 1 and any_stochastic and !all_staged) .none else .step_sig;
             try replaySplitSegment(self, w, split_plans, seg_head, patch_data, sig_mode, submitted_work);
             split_any_hit.* = true;
@@ -6621,7 +6632,7 @@ fn submitVerifyHeadAndFinish(
     const use_split_head = (split_plans[0] != null);
     if (use_split_head) {
         const seg_head = 2 * self.w.layers.len;
-        if (allSplitHavePackets(w, split_plans, seg_head)) {
+        if (types.Qwen4SplitGraphCache.allHavePackets(split_plans[0..w], seg_head)) {
             try replaySplitSegment(self, w, split_plans, seg_head, patch_data, .step_sig, submitted_work);
             split_any_hit.* = true;
             return;
@@ -7343,7 +7354,7 @@ fn forwardBatchImpl(
                 }
             }
         }
-        const seg0_split_hit = use_split_graph and allSplitHavePackets(w, &split_plans, 0);
+        const seg0_split_hit = use_split_graph and types.Qwen4SplitGraphCache.allHavePackets(split_plans[0..w], 0);
         if (use_split_graph and !seg0_split_hit) {
             try beginSplitSegmentCapture(self, w, &split_plans, 0, &active_capture, &tp_capturing, &active_graphs);
             split_any_cap = true;
@@ -7431,7 +7442,7 @@ fn forwardBatchImpl(
         }
         const num_layers = self.w.layers.len;
         for (0..num_layers) |l| {
-            const skip_pre = use_split_graph and ((l == 0 and seg0_split_hit) or (l > 0 and allSplitHavePackets(w, &split_plans, 2 * l)));
+            const skip_pre = use_split_graph and ((l == 0 and seg0_split_hit) or (l > 0 and types.Qwen4SplitGraphCache.allHavePackets(split_plans[0..w], 2 * l)));
             if (skip_pre) {
                 try replaySplitSegment(self, w, &split_plans, 2 * l, patch_data, .drain_sig, &submitted_work);
                 split_any_hit = true;
@@ -7596,7 +7607,7 @@ fn forwardBatchImpl(
                 var post_state = MoePreRouterState{};
                 const paged_res = try preparePagedLayerExperts(self, l, m_tot, w, &post_state);
                 const seg_post = 2 * l + 1;
-                if (paged_res == .all_resident and allSplitHavePackets(w, &split_plans, seg_post)) {
+                if (paged_res == .all_resident and types.Qwen4SplitGraphCache.allHavePackets(split_plans[0..w], seg_post)) {
                     try replaySplitSegment(self, w, &split_plans, seg_post, patch_data, .none, &submitted_work);
                     split_any_hit = true;
                     next_hc_ready = computeLayerMoeNextHcReady(self, l, m_tot, w, is_last_layer, next_has_ple, next_attn_norm_va, steer_ctx);
@@ -7676,20 +7687,7 @@ fn forwardBatchImpl(
             self.chunk_inflight = .{ false, false };
             const ple_ns_chunk = try waitPleTimed(self, &ple_async_active);
             if (use_split_graph) {
-                if (split_any_cap) {
-                    self.graph_captures += 1;
-                } else if (split_any_hit) {
-                    self.graph_hits += 1;
-                    graph_replayed = true;
-                }
-                if (graph_sink_opt) |*gs| {
-                    const rep_g = if (split_plans[0]) |sp| sp.firstPopulatedGraph() else null;
-                    if (rep_g) |g| {
-                        _ = try gs.markReplayed(g, split_any_cap);
-                    } else if (gs.mode == .strict_zero_eager) {
-                        return error.EagerDecodeForbidden;
-                    }
-                }
+                try finishSplitGraphStep(self, split_plans[0], &graph_sink_opt, split_any_cap, split_any_hit, &graph_replayed);
             }
             if (prof_opt) |p| {
                 const sig_ts = self.device.readSignalTs(self.rankAt(0).sig);
@@ -7703,20 +7701,7 @@ fn forwardBatchImpl(
             try submitFinalLmHeadAndSample(self, items, n_sample, w, any_stochastic, &active_capture, &tp_capturing, &submitted_work, &active_graphs, &split_plans, patch_data, &split_any_hit, &split_any_cap);
         }
         if (use_split_graph) {
-            if (split_any_cap) {
-                self.graph_captures += 1;
-            } else if (split_any_hit) {
-                self.graph_hits += 1;
-                graph_replayed = true;
-            }
-            if (graph_sink_opt) |*gs| {
-                const rep_g = if (split_plans[0]) |sp| sp.firstPopulatedGraph() else null;
-                if (rep_g) |g| {
-                    _ = try gs.markReplayed(g, split_any_cap);
-                } else if (gs.mode == .strict_zero_eager) {
-                    return error.EagerDecodeForbidden;
-                }
-            }
+            try finishSplitGraphStep(self, split_plans[0], &graph_sink_opt, split_any_cap, split_any_hit, &graph_replayed);
         } else if (captured_this_call and !active_capture) {
             if (graph_sink_opt) |*gs| _ = try gs.markReplayed(&tp_entries[0].graph, true);
         }

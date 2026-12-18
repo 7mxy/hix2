@@ -1071,16 +1071,20 @@ fn uploadMetaH2D(
     }
 }
 
-fn allBatchedSplitHavePackets(
+fn batchedRankTargets(
     w: usize,
-    plans: *const [8]?*BatchedSplitGraphCache.Plan,
-    seg_idx: usize,
-) bool {
+    models: []const *decode.MegaModel,
+    queues: []const hal.QueueHandle,
+    buf: *[8]aql_graph.RankCaptureTarget,
+) []const aql_graph.RankCaptureTarget {
     for (0..w) |r| {
-        const p = plans[r] orelse return false;
-        if (!p.hasPackets(seg_idx)) return false;
+        buf[r] = .{
+            .allocator = models[r].allocator,
+            .device = models[r].device,
+            .queue = queues[r],
+        };
     }
-    return true;
+    return buf[0..w];
 }
 
 fn beginBatchedSplitCap(
@@ -1092,12 +1096,14 @@ fn beginBatchedSplitCap(
     tp_capturing: *[8]bool,
     active_graphs: *[8]*aql_graph.AqlGraph,
 ) !void {
-    for (0..w) |r| {
-        const g = try BatchedSplitGraphCache.ensureSegGraph(plans[r].?, seg_idx, models[r].allocator, models[r].device);
-        try models[r].device.beginGraphCapture(queues[r], g);
-        tp_capturing[r] = true;
-        active_graphs[r] = g;
-    }
+    var targets_buf: [8]aql_graph.RankCaptureTarget = undefined;
+    try BatchedSplitGraphCache.beginSegmentCapture(
+        plans[0..w],
+        seg_idx,
+        batchedRankTargets(w, models, queues, &targets_buf),
+        tp_capturing[0..w],
+        active_graphs[0..w],
+    );
 }
 
 fn endAndReplayBatchedSplitSeg(
@@ -1110,19 +1116,15 @@ fn endAndReplayBatchedSplitSeg(
     sigs: ?[]hal.Signal,
     strict_zero_eager: bool,
 ) !void {
-    for (0..w) |r| {
-        try models[r].device.endGraphCapture(queues[r]);
-        tp_capturing[r] = false;
-    }
-    if (strict_zero_eager) {
-        for (0..w) |r| {
-            if (active_graphs[r].packets.items.len == 0) return error.EagerDecodeForbidden;
-        }
-    }
-    for (0..w) |r| {
-        submitted_work[r] = true;
-        try models[r].device.replayGraph(queues[r], active_graphs[r], if (sigs) |s| &s[r] else null);
-    }
+    var targets_buf: [8]aql_graph.RankCaptureTarget = undefined;
+    try aql_graph.endAndReplayMultiRankGraphs(
+        batchedRankTargets(w, models, queues, &targets_buf),
+        tp_capturing[0..w],
+        active_graphs[0..w],
+        sigs,
+        submitted_work[0..w],
+        strict_zero_eager,
+    );
 }
 
 fn replayBatchedSplitSeg(
@@ -1135,17 +1137,16 @@ fn replayBatchedSplitSeg(
     sigs: ?[]hal.Signal,
     strict_zero_eager: bool,
 ) !void {
-    if (strict_zero_eager) {
-        for (0..w) |r| {
-            const g = plans[r].?.segGraph(seg_idx).?;
-            if (g.packets.items.len == 0) return error.EagerDecodeForbidden;
-        }
-    }
-    for (0..w) |r| {
-        const g = plans[r].?.segGraph(seg_idx).?;
-        submitted_work[r] = true;
-        try models[r].device.replayGraph(queues[r], g, if (sigs) |s| &s[r] else null);
-    }
+    var targets_buf: [8]aql_graph.RankCaptureTarget = undefined;
+    var graphs: [8]*aql_graph.AqlGraph = undefined;
+    for (0..w) |r| graphs[r] = plans[r].?.segGraph(seg_idx).?;
+    try aql_graph.replayMultiRankGraphs(
+        batchedRankTargets(w, models, queues, &targets_buf),
+        graphs[0..w],
+        sigs,
+        submitted_work[0..w],
+        strict_zero_eager,
+    );
 }
 
 fn advanceVisitPreCounters(
@@ -1433,7 +1434,7 @@ fn runBatchedDecodeStepCore(
     }
 
     if (!use_mono_graphs or !tp_all_hit) {
-        const seg0_hit = use_split_graphs and allBatchedSplitHavePackets(w, &split_plans, 0);
+        const seg0_hit = use_split_graphs and BatchedSplitGraphCache.allHavePackets(split_plans[0..w], 0);
         if (use_split_graphs and !seg0_hit) {
             try beginBatchedSplitCap(w, models, queues, &split_plans, 0, &tp_capturing, &active_split_graphs);
             split_any_cap = true;
@@ -1462,7 +1463,7 @@ fn runBatchedDecodeStepCore(
             if (use_split_graphs) {
                 const seg_pre = 2 * v;
                 const seg_post = 2 * v + 1;
-                const pre_hit = (v == 0 and seg0_hit) or (v > 0 and allBatchedSplitHavePackets(w, &split_plans, seg_pre));
+                const pre_hit = (v == 0 and seg0_hit) or (v > 0 and BatchedSplitGraphCache.allHavePackets(split_plans[0..w], seg_pre));
                 if (pre_hit) {
                     for (0..w) |r| {
                         advanceVisitPreCounters(v, models[r].layer_descs[ve.layer_idx].is_boundary, &n_blocks[r], &n_pre[r], &n_prev[r]);
@@ -1542,7 +1543,7 @@ fn runBatchedDecodeStepCore(
                             ep_r.prefetchLayerExperts(next_lay_idx, models[0].host_pred_uniq[0..pred_uniq_n]) catch {};
                         }
                     }
-                    if (allBatchedSplitHavePackets(w, &split_plans, seg_post)) {
+                    if (BatchedSplitGraphCache.allHavePackets(split_plans[0..w], seg_post)) {
                         try replayBatchedSplitSeg(w, models, queues, &submitted_work, &split_plans, seg_post, null, sink_mode == .strict_zero_eager);
                         split_any_hit = true;
                     } else {
@@ -1866,7 +1867,7 @@ fn runBatchedDecodeStepCore(
         var head_hit = false;
         var cap = (use_mono_graphs and !tp_all_hit);
         if (use_split_graphs) {
-            if (allBatchedSplitHavePackets(w, &split_plans, seg_head)) {
+            if (BatchedSplitGraphCache.allHavePackets(split_plans[0..w], seg_head)) {
                 head_hit = true;
                 split_any_hit = true;
                 for (0..w) |r| head_graphs[r] = split_plans[r].?.segGraph(seg_head).?;

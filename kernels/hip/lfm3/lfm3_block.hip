@@ -946,335 +946,97 @@ using Lfm3MlpP = hix2_gemm_detail::GemmDesign<64, 64, 32, 8, 4, 2, 0, 8, true, 0
 extern "C" __global__ __launch_bounds__(Lfm3MlpP::T)
 void hix2_lfm3_mlp_swiglu_gemm_64x64(Hix2Lfm3MlpSwigluGemmArgs p) {
     using P = Lfm3MlpP;
-    using u32x4 = hix2_gemm_detail::u32x4;
-    constexpr int BM = P::BM;
-    constexpr int BN = P::BN;
-    constexpr int BK = P::BK;
-    constexpr int TM = P::TM;
-    constexpr int TN = P::TN;
-    constexpr int TX = P::TX;
-    constexpr int TY = P::TY;
-    constexpr int T = P::T;
-    constexpr int LD = P::LD;
-    constexpr int CH = P::CH;
-    constexpr int CPR = P::CPR;
-    constexpr int A_PER_T = P::A_PER_T;
-    constexpr int B_PER_T = P::B_PER_T;
-    constexpr int STAGE_HALVES = P::A_LDS + 2 * P::B_LDS;
+    using u32x4 = hix2_kir::u32x4;
+    constexpr int kStageAbb = P::A_LDS + 2 * P::B_LDS;
 
     const int M = static_cast<int>(p.m_tokens);
     const int N = static_cast<int>(p.n_rows);
     const int K = static_cast<int>(p.k_cols);
     if (M <= 0 || N <= 0 || K <= 0) return;
 
-    const int ntm = (M + BM - 1) / BM;
-    const int ntn = (N + BN - 1) / BN;
+    const int ntm = (M + P::BM - 1) / P::BM;
+    const int ntn = (N + P::BN - 1) / P::BN;
     const int lb = static_cast<int>(blockIdx.x);
     if (lb >= ntm * ntn) return;
 
-    constexpr int GM = P::RAST;
-    const int per_group = GM * ntn;
-    const int group = lb / per_group;
-    const int first_m = group * GM;
-    const int gsz = (ntm - first_m < GM) ? (ntm - first_m) : GM;
-    const int tm = first_m + (lb % per_group) % gsz;
-    const int tn = (lb % per_group) / gsz;
-    const int m0 = tm * BM;
-    const int n0 = tn * BN;
+    int tm = 0, tn = 0;
+    hix2_kir::kir_rasterize_tile<P::RAST>(lb, ntm, ntn, tm, tn);
+    const int m0 = tm * P::BM;
+    const int n0 = tn * P::BN;
 
-    __shared__ __attribute__((aligned(16))) char lds[2 * STAGE_HALVES * 2];
+    __shared__ __attribute__((aligned(16))) char lds[P::NBUF * kStageAbb * 2];
 
     const int tid = static_cast<int>(threadIdx.x);
-    const int tx = tid % TX;
-    const int ty = tid / TX;
-    const int swa = (ty / P::SRP) & (CPR - 1);
-    const int swb = (tx / P::SRP) & (CPR - 1);
-
-    auto store_off = [](int r, int kcc) -> int {
-        return r * LD * 2 + ((kcc ^ ((r / P::SRP) & (CPR - 1))) << 4);
-    };
-    auto frag_off = [](int kk, int sw) -> int {
-        return (((kk >> 3) ^ sw) << 4) + ((kk & 7) << 1);
-    };
-
-    const int nk = (K + BK - 1) / BK;
-    const bool k_tail = (K & (BK - 1)) != 0;
-
-    const int w0 = __builtin_amdgcn_readfirstlane(tid) & ~31;
-#if defined(HIX2_RDNA3)
+    const int tx = tid % P::TX;
+    const int ty = tid / P::TX;
+    const int swa = P::SWZ ? ((ty / P::SRP) & (P::CPR - 1)) : 0;
+    const int swb = P::SWZ ? ((tx / P::SRP) & (P::CPR - 1)) : 0;
     const int wave = tid >> 5;
     const int lane = tid & 31;
     const int l16 = lane & 15;
     const int wm = wave / P::NWAVES;
     const int wn = wave % P::NWAVES;
-    constexpr int WM = P::WM;
-    constexpr int WN = P::WN;
-    const bool wave_live = (m0 + wm * (BM / P::MWAVES) < M) && (n0 + wn * (BN / P::NWAVES) < N);
-    (void)w0; (void)swa; (void)swb; (void)frag_off;
-#else
-    const bool wave_live = (m0 + w0 / TX < M) && (n0 + ((TX >= 32) ? (w0 % TX) : 0) < N);
-#endif
-
-    uint32_t aoff[A_PER_T], boff[B_PER_T];
-#pragma unroll
-    for (int v = 0; v < A_PER_T; ++v) {
-        const int c = tid + v * T;
-        const int row = ((c / CPR) < (BM - 1)) ? (c / CPR) : (BM - 1);
-        const int kc = (c % CPR) * CH;
-        const int grow = ((m0 + row) < (M - 1)) ? (m0 + row) : (M - 1);
-        aoff[v] = static_cast<uint32_t>((grow * K + kc) * 2);
-    }
-#pragma unroll
-    for (int v = 0; v < B_PER_T; ++v) {
-        const int c = tid + v * T;
-        const int row = ((c / CPR) < (BN - 1)) ? (c / CPR) : (BN - 1);
-        const int kc = (c % CPR) * CH;
-        const int grow = ((n0 + row) < (N - 1)) ? (n0 + row) : (N - 1);
-        boff[v] = static_cast<uint32_t>((grow * K + kc) * 2);
-    }
-
-    const __amdgpu_buffer_rsrc_t rsa = __builtin_amdgcn_make_buffer_rsrc(
-        const_cast<void*>(reinterpret_cast<const void*>(p.x_va)),
-        static_cast<short>(0),
-        static_cast<int>(static_cast<uint32_t>(M) * static_cast<uint32_t>(K) * 2u),
-        0x31014000);
-    const __amdgpu_buffer_rsrc_t rsw1 = __builtin_amdgcn_make_buffer_rsrc(
-        const_cast<void*>(reinterpret_cast<const void*>(p.w1_va)),
-        static_cast<short>(0),
-        static_cast<int>(static_cast<uint32_t>(N) * static_cast<uint32_t>(K) * 2u),
-        0x31014000);
-    const __amdgpu_buffer_rsrc_t rsw3 = __builtin_amdgcn_make_buffer_rsrc(
-        const_cast<void*>(reinterpret_cast<const void*>(p.w3_va)),
-        static_cast<short>(0),
-        static_cast<int>(static_cast<uint32_t>(N) * static_cast<uint32_t>(K) * 2u),
-        0x31014000);
-
-    u32x4 ra[A_PER_T], rb1[B_PER_T], rb3[B_PER_T];
-    auto gload = [&](int kt) {
-        const uint32_t kb = static_cast<uint32_t>(kt * BK * 2);
-#pragma unroll
-        for (int v = 0; v < A_PER_T; ++v) {
-            if (A_PER_T * T == P::A_CHUNKS || tid + v * T < P::A_CHUNKS) {
-                const u32x4 q = __builtin_amdgcn_raw_buffer_load_b128(rsa, aoff[v], kb, 0);
-                if (k_tail) {
-                    const int kc = ((tid + v * T) % CPR) * CH;
-                    ra[v] = (kt * BK + kc < K) ? q : u32x4{0u, 0u, 0u, 0u};
-                } else {
-                    ra[v] = q;
-                }
-            }
-        }
-#pragma unroll
-        for (int v = 0; v < B_PER_T; ++v) {
-            if (B_PER_T * T == P::B_CHUNKS || tid + v * T < P::B_CHUNKS) {
-                const u32x4 q1 = __builtin_amdgcn_raw_buffer_load_b128(rsw1, boff[v], kb, 0);
-                const u32x4 q3 = __builtin_amdgcn_raw_buffer_load_b128(rsw3, boff[v], kb, 0);
-                if (k_tail) {
-                    const int kc = ((tid + v * T) % CPR) * CH;
-                    const bool ok = (kt * BK + kc < K);
-                    rb1[v] = ok ? q1 : u32x4{0u, 0u, 0u, 0u};
-                    rb3[v] = ok ? q3 : u32x4{0u, 0u, 0u, 0u};
-                } else {
-                    rb1[v] = q1;
-                    rb3[v] = q3;
-                }
-            }
-        }
-    };
-
-    auto lstore = [&](int buf) {
-        char* as = lds + buf * STAGE_HALVES * 2;
-        char* b1s = as + P::A_LDS * 2;
-        char* b3s = b1s + P::B_LDS * 2;
-#pragma unroll
-        for (int v = 0; v < A_PER_T; ++v) {
-            const int c = tid + v * T;
-            if (A_PER_T * T == P::A_CHUNKS || c < P::A_CHUNKS) {
-                *reinterpret_cast<u32x4*>(as + store_off(c / CPR, c % CPR)) = ra[v];
-            }
-        }
-#pragma unroll
-        for (int v = 0; v < B_PER_T; ++v) {
-            const int c = tid + v * T;
-            if (B_PER_T * T == P::B_CHUNKS || c < P::B_CHUNKS) {
-                const int off = store_off(c / CPR, c % CPR);
-                *reinterpret_cast<u32x4*>(b1s + off) = rb1[v];
-                *reinterpret_cast<u32x4*>(b3s + off) = rb3[v];
-            }
-        }
-    };
-
 #if defined(HIX2_RDNA3)
-    hix2_f32x8 acc1[WM][WN];
-    hix2_f32x8 acc3[WM][WN];
-#pragma unroll
-    for (int mi = 0; mi < WM; ++mi) {
-#pragma unroll
-        for (int ni = 0; ni < WN; ++ni) {
-            acc1[mi][ni] = hix2_f32x8{0, 0, 0, 0, 0, 0, 0, 0};
-            acc3[mi][ni] = hix2_f32x8{0, 0, 0, 0, 0, 0, 0, 0};
-        }
-    }
-    auto compute = [&](int buf) {
-        const char* as = lds + buf * STAGE_HALVES * 2;
-        const char* b1s = as + P::A_LDS * 2;
-        const char* b3s = b1s + P::B_LDS * 2;
-        const int m_base = wm * (BM / P::MWAVES) + l16;
-        const int n_base = wn * (BN / P::NWAVES) + l16;
-#pragma unroll 1
-        for (int kk = 0; kk < BK; kk += 16) {
-            const int kcc = kk >> 3;
-            hix2_f16x16 af[WM];
-#pragma unroll
-            for (int mi = 0; mi < WM; ++mi) {
-                const int r = m_base + mi * 16;
-                af[mi] = hix2_wmma_pack_f16x16(
-                    *reinterpret_cast<const v4u32*>(as + store_off(r, kcc)),
-                    *reinterpret_cast<const v4u32*>(as + store_off(r, kcc + 1)));
-            }
-#pragma unroll
-            for (int ni = 0; ni < WN; ++ni) {
-                const int r = n_base + ni * 16;
-                const hix2_f16x16 bf1 = hix2_wmma_pack_f16x16(
-                    *reinterpret_cast<const v4u32*>(b1s + store_off(r, kcc)),
-                    *reinterpret_cast<const v4u32*>(b1s + store_off(r, kcc + 1)));
-#pragma unroll
-                for (int mi = 0; mi < WM; ++mi) acc1[mi][ni] = hix2_wmma_f32_f16(af[mi], bf1, acc1[mi][ni]);
-                const hix2_f16x16 bf3 = hix2_wmma_pack_f16x16(
-                    *reinterpret_cast<const v4u32*>(b3s + store_off(r, kcc)),
-                    *reinterpret_cast<const v4u32*>(b3s + store_off(r, kcc + 1)));
-#pragma unroll
-                for (int mi = 0; mi < WM; ++mi) acc3[mi][ni] = hix2_wmma_f32_f16(af[mi], bf3, acc3[mi][ni]);
-            }
-        }
-    };
+    const bool wave_live = (m0 + wm * (P::BM / P::MWAVES) < M) && (n0 + wn * (P::BN / P::NWAVES) < N);
 #else
-    using Frag = uint32_t __attribute__((ext_vector_type(P::ND)));
-    float acc1[TM][TN];
-    float acc3[TM][TN];
-#pragma unroll
-    for (int i = 0; i < TM; ++i) {
-#pragma unroll
-        for (int j = 0; j < TN; ++j) {
-            acc1[i][j] = 0.0f;
-            acc3[i][j] = 0.0f;
-        }
-    }
-    auto compute = [&](int buf) {
-        const char* as = lds + buf * STAGE_HALVES * 2;
-        const char* b1s = as + P::A_LDS * 2;
-        const char* b3s = b1s + P::B_LDS * 2;
-#pragma unroll 1
-        for (int kk = 0; kk < BK; kk += P::KSTEP) {
-            Frag af[TM], bf[TN];
-#pragma unroll
-            for (int i = 0; i < TM; ++i) {
-                af[i] = *reinterpret_cast<const Frag*>(as + (ty + TY * i) * LD * 2 + frag_off(kk, swa));
-            }
-#pragma unroll
-            for (int j = 0; j < TN; ++j) {
-                bf[j] = *reinterpret_cast<const Frag*>(b1s + (tx + TX * j) * LD * 2 + frag_off(kk, swb));
-            }
-#pragma unroll
-            for (int i = 0; i < TM; ++i) {
-#pragma unroll
-                for (int j = 0; j < TN; ++j) {
-#pragma unroll
-                    for (int t = 0; t < P::ND; ++t) {
-                        acc1[i][j] = hix2_dot2_u32(af[i][t], bf[j][t], acc1[i][j]);
-                    }
-                }
-            }
-#pragma unroll
-            for (int j = 0; j < TN; ++j) {
-                bf[j] = *reinterpret_cast<const Frag*>(b3s + (tx + TX * j) * LD * 2 + frag_off(kk, swb));
-            }
-#pragma unroll
-            for (int i = 0; i < TM; ++i) {
-#pragma unroll
-                for (int j = 0; j < TN; ++j) {
-#pragma unroll
-                    for (int t = 0; t < P::ND; ++t) {
-                        acc3[i][j] = hix2_dot2_u32(af[i][t], bf[j][t], acc3[i][j]);
-                    }
-                }
-            }
-        }
-    };
+    const int w0 = __builtin_amdgcn_readfirstlane(tid) & ~31;
+    const bool wave_live = (m0 + w0 / P::TX < M) && (n0 + ((P::TX >= 32) ? (w0 % P::TX) : 0) < N);
 #endif
 
-    auto run = [&](int buf) {
-        if (!wave_live) return;
-        compute(buf);
-    };
+    const int nk = (K + P::BK - 1) / P::BK;
+    const bool k_tail = (K & (P::BK - 1)) != 0;
 
-    if (nk > 0) {
-        gload(0);
-        lstore(0);
-        __syncthreads();
-        int kt = 0;
-        for (; kt + 2 < nk; kt += 2) {
-            gload(kt + 1);
-            run(0);
-            lstore(1);
-            __syncthreads();
-            gload(kt + 2);
-            run(1);
-            lstore(0);
-            __syncthreads();
-        }
-        if (kt + 1 < nk) {
-            gload(kt + 1);
-            run(0);
-            lstore(1);
-            __syncthreads();
-            run(1);
-        } else {
-            run(0);
-        }
+    uint32_t aoff[P::A_PER_T], boff[P::B_PER_T];
+#pragma unroll
+    for (int v = 0; v < P::A_PER_T; ++v) {
+        const int c = tid + v * P::T;
+        const int row = ((c / P::CPR) < (P::BM - 1)) ? (c / P::CPR) : (P::BM - 1);
+        const int grow = ((m0 + row) < (M - 1)) ? (m0 + row) : (M - 1);
+        aoff[v] = static_cast<uint32_t>((grow * K + (c % P::CPR) * P::CH) * 2);
     }
+#pragma unroll
+    for (int v = 0; v < P::B_PER_T; ++v) {
+        const int c = tid + v * P::T;
+        const int row = ((c / P::CPR) < (P::BN - 1)) ? (c / P::CPR) : (P::BN - 1);
+        const int grow = ((n0 + row) < (N - 1)) ? (n0 + row) : (N - 1);
+        boff[v] = static_cast<uint32_t>((grow * K + (c % P::CPR) * P::CH) * 2);
+    }
+
+    const auto rsa = hix2_kir::kir_make_buffer_rsrc(p.x_va, static_cast<uint32_t>(M) * static_cast<uint32_t>(K) * 2u);
+    const auto rsw1 = hix2_kir::kir_make_buffer_rsrc(p.w1_va, static_cast<uint32_t>(N) * static_cast<uint32_t>(K) * 2u);
+    const auto rsw3 = hix2_kir::kir_make_buffer_rsrc(p.w3_va, static_cast<uint32_t>(N) * static_cast<uint32_t>(K) * 2u);
+
+    u32x4 ra[P::A_PER_T], rb1[P::B_PER_T], rb3[P::B_PER_T];
+    hix2_kir::KirMmaTile<P, true> acc1;
+    hix2_kir::KirMmaTile<P, true> acc3;
+    acc1.zero();
+    acc3.zero();
+
+    hix2_kir::kir_run_k_loop<P::BM, P::NBUF>(
+        0,
+        nk,
+        [&](int kt) {
+            hix2_kir::kir_load_tile_abb<P, 0, 0, 0, true>(rsa, rsw1, rsw3, aoff, boff, ra, rb1, rb3, tid, kt, K, k_tail);
+        },
+        [&](int buf) { hix2_kir::kir_store_tile_abb_lds<P>(lds, buf, ra, rb1, rb3, tid); },
+        [&](int buf) {
+            if (!wave_live) return;
+            const char* as = lds + buf * kStageAbb * 2;
+            const char* b1s = as + P::A_LDS * 2;
+            const char* b3s = b1s + P::B_LDS * 2;
+            acc1.compute_stage(as, b1s, wm, wn, l16, ty, tx, swa, swb);
+            acc3.compute_stage(as, b3s, wm, wn, l16, ty, tx, swa, swb);
+        });
 
     G_PTR(uint16_t) out_p = reinterpret_cast<G_PTR(uint16_t)>(p.out_va);
-#if defined(HIX2_RDNA3)
-    const int c_row_base = m0 + wm * (BM / P::MWAVES);
-    const int c_col_base = n0 + wn * (BN / P::NWAVES) + hix2_wmma_col(lane);
-#pragma unroll
-    for (int ni = 0; ni < WN; ++ni) {
-        const int col = c_col_base + ni * 16;
-        if (col < N) {
-#pragma unroll
-            for (int mi = 0; mi < WM; ++mi) {
-#pragma unroll
-                for (int i = 0; i < 8; ++i) {
-                    const int row = c_row_base + mi * 16 + hix2_wmma_row(lane, i);
-                    if (row < M) {
-                        const float a = hix2_round_f16_f(acc1[mi][ni][i]);
-                        const float b = hix2_round_f16_f(acc3[mi][ni][i]);
-                        const float v = (a / (1.0f + hw_exp2_f32(-a * HIX2_LOG2E))) * b;
-                        out_p[static_cast<size_t>(row) * N + col] = hix2_f2h_bits(v);
-                    }
-                }
-            }
-        }
-    }
-#else
-#pragma unroll
-    for (int i = 0; i < TM; ++i) {
-        const int row = m0 + ty + TY * i;
-        if (row < M) {
-#pragma unroll
-            for (int j = 0; j < TN; ++j) {
-                const int col = n0 + tx + TX * j;
-                if (col < N) {
-                    const float a = hix2_round_f16_f(acc1[i][j]);
-                    const float b = hix2_round_f16_f(acc3[i][j]);
-                    const float v = (a / (1.0f + hw_exp2_f32(-a * HIX2_LOG2E))) * b;
-                    out_p[static_cast<size_t>(row) * N + col] = hix2_f2h_bits(v);
-                }
-            }
-        }
-    }
-#endif
+    acc1.for_each_with(acc3, M, N, m0, n0, wm, wn, lane, tx, ty,
+        [&](int row, int col, float g1, float g3) -> float {
+            const float a = hix2_round_f16_f(g1);
+            const float b = hix2_round_f16_f(g3);
+            const float v = (a / (1.0f + hw_exp2_f32(-a * HIX2_LOG2E))) * b;
+            out_p[static_cast<size_t>(row) * N + col] = hix2_f2h_bits(v);
+            return g3;
+        });
 }
 
 // ---------------------------------------------------------------------------

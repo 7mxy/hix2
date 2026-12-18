@@ -289,7 +289,7 @@ pub fn dequantMxfp8Block(
 ) void {
     std.debug.assert(q_bytes.len == out.len);
     const sc: f32 = switch (mode) {
-        .ue8m0_32 => ue8m0KvToF32(@truncate(scale_raw)),
+        .ue8m0_32 => ue8m0OcpToF32(@truncate(scale_raw)),
         .e4m3_16 => fp8E4m3ToF32(@truncate(scale_raw)),
         .f16_grp => f16BitsToF32(scale_raw),
     };
@@ -484,4 +484,10 @@ test "DeepSeek-V4.1 sparse KV e4m3_e4m3_16 & e4m3_ue8m0_32 exact bit-parity code
     var dq_z: [16]f32 = undefined;
     dequantMxfp8Block(&qz, sz, .e4m3_16, &dq_z);
     for (dq_z) |v| try std.testing.expectEqual(@as(f32, 0.0), v);
+
+    // MXFP8 weight/GEMM UE8M0 scale_raw=0 uses OCP 2^-127 semantics (not KV 0.0 sentinel).
+    const q_one: [32]u8 = @splat(f32ToFp8E4m3(1.0));
+    var dq_ocp: [32]f32 = undefined;
+    dequantMxfp8Block(&q_one, 0, .ue8m0_32, &dq_ocp);
+    for (dq_ocp) |v| try std.testing.expect(@abs(v - 5.87747175e-39) < 1e-44);
 }

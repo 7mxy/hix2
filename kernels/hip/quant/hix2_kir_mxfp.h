@@ -172,7 +172,7 @@ template <bool FoldFp8_256>
 __device__ __forceinline__ float mxfp_scale_to_f32(uint32_t scale_mode, uint32_t raw) {
     float s = 1.0f;
     if (scale_mode == HIX2_MXFP_SCALE_UE8M0_32) {
-        s = mxfp_ue8m0_to_f32<true>(static_cast<uint8_t>(raw & 0xFFu));
+        s = mxfp_ue8m0_to_f32<false>(static_cast<uint8_t>(raw & 0xFFu));
     } else if (scale_mode == HIX2_MXFP_SCALE_E4M3_16) {
         s = mxfp_e4m3_to_f32(static_cast<uint8_t>(raw & 0xFFu));
     } else {

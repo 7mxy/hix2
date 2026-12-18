@@ -315,9 +315,9 @@ pub const EngramPrefetchWorker = struct {
         if (runs.len == 0) return false;
 
         self.sync.lock(self.io);
+        defer self.sync.unlock(self.io);
         if (self.inflight.load(.acquire) != 0) {
             self.stats.batches_dropped_busy += 1;
-            self.sync.unlock(self.io);
             return false;
         }
         self.pending_runs.clearRetainingCapacity();
@@ -325,7 +325,6 @@ pub const EngramPrefetchWorker = struct {
         self.stats.batches_submitted += 1;
         self.inflight.store(1, .release);
         self.sync.signal(self.io);
-        self.sync.unlock(self.io);
         return true;
     }
 
@@ -769,4 +768,34 @@ test "EngramPrefetchWorker prefetches full mapped and scratch runs larger than s
         try std.testing.expectEqual(@as(u64, table_bytes), st.bytes_prefetched);
         try std.testing.expect(st.pread_ops >= 2);
     }
+}
+
+test "EngramPrefetchWorker submitAsync unlocks sync on OutOfMemory" {
+    var fa = std.testing.FailingAllocator.init(std.testing.allocator, .{});
+    const alloc = fa.allocator();
+    const w = try EngramPrefetchWorker.init(alloc, std.testing.io, .{
+        .enabled = true,
+        .use_io_uring = false,
+        .page_size = 4096,
+        .tp_rank = 0,
+        .tp_world = 1,
+    });
+    defer w.deinit();
+
+    const tbl = try w.registerTable(.{
+        .fd = 0,
+        .total_rows = 64,
+        .row_bytes = 2048,
+    });
+    try w.start();
+
+    const rows = [_]u64{ 0, 8, 16 };
+    // Arm failure on the appendSlice allocation inside submitAsync (after planPageRuns allocs).
+    fa.fail_index = fa.alloc_index + 2;
+    try std.testing.expectError(error.OutOfMemory, w.submitAsync(tbl, &rows));
+
+    // Restore budget; worker, stats, and teardown must not deadlock on sync.
+    fa.fail_index = std.math.maxInt(usize);
+    const st = w.snapshotStats();
+    try std.testing.expectEqual(@as(u64, 0), st.batches_submitted);
 }

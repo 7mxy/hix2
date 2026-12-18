@@ -75,10 +75,23 @@ __device__ __forceinline__ uint4 mxfp4_load_group_w(
     return mxfp_load_u128(b_q4 + static_cast<uint64_t>(n) * groups + g, use_slc);
 }
 
-__device__ __forceinline__ uint32_t mxfp8_load_k4_u32(
+template <bool USE_SLC>
+__device__ __forceinline__ uint32_t mxfp8_load_k4_u32_t(
     G_CPTR(uint8_t) b_q8, uint64_t k_base, uint32_t n, uint32_t N
 ) {
     uint64_t idx = k_base * N + n;
+#if defined(HIX2_RDNA)
+    if constexpr (USE_SLC) {
+        uint32_t w = static_cast<uint32_t>(__builtin_nontemporal_load(b_q8 + idx));
+        idx += N;
+        w |= static_cast<uint32_t>(__builtin_nontemporal_load(b_q8 + idx)) << 8;
+        idx += N;
+        w |= static_cast<uint32_t>(__builtin_nontemporal_load(b_q8 + idx)) << 16;
+        idx += N;
+        w |= static_cast<uint32_t>(__builtin_nontemporal_load(b_q8 + idx)) << 24;
+        return w;
+    }
+#endif
     uint32_t w = static_cast<uint32_t>(b_q8[idx]);
     idx += N;
     w |= static_cast<uint32_t>(b_q8[idx]) << 8;
@@ -87,6 +100,21 @@ __device__ __forceinline__ uint32_t mxfp8_load_k4_u32(
     idx += N;
     w |= static_cast<uint32_t>(b_q8[idx]) << 24;
     return w;
+}
+
+__device__ __forceinline__ uint32_t mxfp8_load_k4_u32(
+    G_CPTR(uint8_t) b_q8, uint64_t k_base, uint32_t n, uint32_t N, uint32_t use_slc
+) {
+#if defined(HIX2_RDNA)
+    if (use_slc != 0u) {
+        G_CPTR(uint8_t) p_nt = b_q8;
+        asm("" : "+s"(p_nt));
+        return mxfp8_load_k4_u32_t<true>(p_nt, k_base, n, N);
+    }
+#else
+    (void)use_slc;
+#endif
+    return mxfp8_load_k4_u32_t<false>(b_q8, k_base, n, N);
 }
 
 __device__ __forceinline__ uint4 mxfp8_load_chunk16_w(
@@ -102,10 +130,10 @@ __device__ __forceinline__ uint4 mxfp8_load_chunk16_w(
         G_CPTR(uint8_t) b_q8 = reinterpret_cast<G_CPTR(uint8_t)>(b_q_va);
         const uint64_t k0 = static_cast<uint64_t>(c) << 4;
         return make_uint4(
-            mxfp8_load_k4_u32(b_q8, k0 + 0u, n, N),
-            mxfp8_load_k4_u32(b_q8, k0 + 4u, n, N),
-            mxfp8_load_k4_u32(b_q8, k0 + 8u, n, N),
-            mxfp8_load_k4_u32(b_q8, k0 + 12u, n, N));
+            mxfp8_load_k4_u32(b_q8, k0 + 0u, n, N, use_slc),
+            mxfp8_load_k4_u32(b_q8, k0 + 4u, n, N, use_slc),
+            mxfp8_load_k4_u32(b_q8, k0 + 8u, n, N, use_slc),
+            mxfp8_load_k4_u32(b_q8, k0 + 12u, n, N, use_slc));
     }
     G_CPTR(uint4) b_q4 = reinterpret_cast<G_CPTR(uint4)>(b_q_va);
     return mxfp_load_u128(b_q4 + static_cast<uint64_t>(n) * chunks + c, use_slc);
@@ -1130,7 +1158,7 @@ __device__ __forceinline__ void kir_mxfp4_moe_gemm_impl(Hix2Mxfp4MoeArgs args) {
 // ---------------------------------------------------------------------------
 // N-major layout: b_q [N, K] uint8 E4M3, b_scale [N, K/gs] u8/u16.
 // Grid: (ceil(N/2), ceil(M/4), 1), Block: (64) -> 2 waves, 1 wave per row.
-template <bool K_MAJOR, int M_TILE, bool W8A8>
+template <bool K_MAJOR, bool K_USE_SLC, int M_TILE, bool W8A8>
 __device__ __forceinline__ void kir_mxfp8_gemv_loop(
     Hix2Mxfp8GemmArgs args,
     uint32_t n,
@@ -1173,10 +1201,10 @@ __device__ __forceinline__ void kir_mxfp8_gemv_loop(
             const float w_scale = mxfp_scale_to_f32<!W8A8>(args.scale_mode, b_raw);
 
             const uint32_t w0 = K_MAJOR
-                                    ? mxfp8_load_k4_u32(b_q8, k_pos + 0u, n, args.n_rows)
+                                    ? mxfp8_load_k4_u32_t<K_USE_SLC>(b_q8, k_pos + 0u, n, args.n_rows)
                                     : bwords[p * 2 + 0];
             const uint32_t w1 = K_MAJOR
-                                    ? mxfp8_load_k4_u32(b_q8, k_pos + 4u, n, args.n_rows)
+                                    ? mxfp8_load_k4_u32_t<K_USE_SLC>(b_q8, k_pos + 4u, n, args.n_rows)
                                     : bwords[p * 2 + 1];
 
             uint32_t bh[4];
@@ -1260,9 +1288,13 @@ __device__ __forceinline__ void kir_mxfp8_gemv_impl(Hix2Mxfp8GemmArgs args) {
     for (int m = 0; m < M_TILE; ++m) acc[m] = 0.0f;
 
     if (args.layout_flags == HIX2_MXFP_LAYOUT_K_MAJOR) {
-        kir_mxfp8_gemv_loop<true, M_TILE, W8A8>(args, n, m_base, lane, K, gs, a_gs, groups, chunks, use_slc, acc);
+        if (use_slc != 0u) {
+            kir_mxfp8_gemv_loop<true, true, M_TILE, W8A8>(args, n, m_base, lane, K, gs, a_gs, groups, chunks, use_slc, acc);
+        } else {
+            kir_mxfp8_gemv_loop<true, false, M_TILE, W8A8>(args, n, m_base, lane, K, gs, a_gs, groups, chunks, use_slc, acc);
+        }
     } else {
-        kir_mxfp8_gemv_loop<false, M_TILE, W8A8>(args, n, m_base, lane, K, gs, a_gs, groups, chunks, use_slc, acc);
+        kir_mxfp8_gemv_loop<false, false, M_TILE, W8A8>(args, n, m_base, lane, K, gs, a_gs, groups, chunks, use_slc, acc);
     }
 
     #pragma unroll

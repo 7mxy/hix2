@@ -155,13 +155,14 @@ pub fn classifyLayerMatrixKind(
     mc: *const model_config.ModelConfig,
     tensor_name: []const u8,
 ) MatrixQuantKind {
-    const is_moe = std.mem.indexOf(u8, tensor_name, ".experts.") != null or
-        std.mem.indexOf(u8, tensor_name, "gate_up_proj") != null or
-        std.mem.indexOf(u8, tensor_name, "down_proj") != null and std.mem.indexOf(u8, tensor_name, "mlp") != null;
+    const is_shared = std.mem.indexOf(u8, tensor_name, "shared_expert") != null;
+    const is_routed_moe = !is_shared and
+        (std.mem.indexOf(u8, tensor_name, ".experts.") != null or
+            std.mem.indexOf(u8, tensor_name, "routed_experts") != null);
     return switch (mc.quant_format) {
         .mxfp4 => .mxfp4_ue8m0_32,
         .mxfp8 => .mxfp8_ue8m0_32,
-        .mxfp4_mxfp8 => if (is_moe) .mxfp4_ue8m0_32 else .mxfp8_ue8m0_32,
+        .mxfp4_mxfp8 => if (is_routed_moe) .mxfp4_ue8m0_32 else .mxfp8_ue8m0_32,
         else => .unquantized,
     };
 }
@@ -193,6 +194,14 @@ test "DeepSeek-V4.1 tensor classification, scale resolution, and shape validatio
     try std.testing.expectEqual(
         MatrixQuantKind.mxfp4_ue8m0_32,
         classifyLayerMatrixKind(&mc, "model.layers.3.mlp.experts.7.down_proj.blocks"),
+    );
+    try std.testing.expectEqual(
+        MatrixQuantKind.mxfp8_ue8m0_32,
+        classifyLayerMatrixKind(&mc, "model.layers.3.mlp.shared_expert.down_proj.weight"),
+    );
+    try std.testing.expectEqual(
+        MatrixQuantKind.mxfp8_ue8m0_32,
+        classifyLayerMatrixKind(&mc, "model.layers.0.mlp.down_proj.weight"),
     );
     try std.testing.expectEqual(
         MatrixQuantKind.mxfp8_ue8m0_32,

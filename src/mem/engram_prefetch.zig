@@ -409,10 +409,20 @@ pub const EngramPrefetchWorker = struct {
         executed_runs: *u64,
     ) bool {
         if (comptime builtin.os.tag != .linux) return false;
+        for (runs) |run| {
+            const shard = &(self.shards[run.table_idx] orelse continue);
+            if (shard.desc.mapped_ptr == null) {
+                const sb = shard.desc.staging_buf orelse return false;
+                if (run.local_offset + run.byte_len > sb.len) return false;
+            }
+        }
         const qd: u16 = @intCast(@min(@as(usize, 64), runs.len));
         var ring = linux.IoUring.init(@max(@as(u16, 4), qd), 0) catch return false;
         defer ring.deinit();
 
+        var local_bytes: u64 = 0;
+        var local_skipped: u64 = 0;
+        var local_executed: u64 = 0;
         var i: usize = 0;
         while (i < runs.len) {
             var inflight_sqes: u32 = 0;
@@ -422,21 +432,20 @@ pub const EngramPrefetchWorker = struct {
                 if (shard.desc.mapped_ptr) |base| {
                     const ptr = base + run.local_offset;
                     if (checkPagesResidentLinux(ptr, run.byte_len, self.cfg.page_size)) {
-                        skipped_pages.* += (run.byte_len + self.cfg.page_size - 1) / self.cfg.page_size;
+                        local_skipped += (run.byte_len + self.cfg.page_size - 1) / self.cfg.page_size;
                         continue;
                     }
                     // Queue asynchronous read into scratch or MADV_WILLNEED via pread fallback.
                     const dst = self.scratch[0..@min(self.scratch.len, run.byte_len)];
                     _ = ring.read(@intCast(i), shard.desc.fd, .{ .buffer = dst }, shard.local_file_offset + run.local_offset) catch return false;
-                    batch_bytes.* += dst.len;
-                    executed_runs.* += 1;
+                    local_bytes += dst.len;
+                    local_executed += 1;
                     inflight_sqes += 1;
                 } else if (shard.desc.staging_buf) |sb| {
-                    if (run.local_offset + run.byte_len > sb.len) continue;
                     const dst = sb[run.local_offset .. run.local_offset + run.byte_len];
                     _ = ring.read(@intCast(i), shard.desc.fd, .{ .buffer = dst }, shard.local_file_offset + run.local_offset) catch return false;
-                    batch_bytes.* += dst.len;
-                    executed_runs.* += 1;
+                    local_bytes += dst.len;
+                    local_executed += 1;
                     inflight_sqes += 1;
                 }
             }
@@ -450,6 +459,9 @@ pub const EngramPrefetchWorker = struct {
                 }
             }
         }
+        batch_bytes.* += local_bytes;
+        skipped_pages.* += local_skipped;
+        executed_runs.* += local_executed;
         return true;
     }
 
@@ -582,4 +594,52 @@ test "EngramPrefetchWorker asynchronously prefetches rank-sharded NVMe file rows
     try std.testing.expectEqualSlices(u8, tmp_buf[20 * 2048 ..][0..2048], staging[4 * 2048 ..][0..2048]);
     // Unrequested row in middle should remain untouched zero.
     try std.testing.expectEqual(@as(u8, 0), staging[2 * 2048]);
+}
+
+test "EngramPrefetchWorker falls back to pread scratch when mapped_ptr and staging_buf are null" {
+    var tmp_buf: [65536]u8 = undefined;
+    for (&tmp_buf, 0..) |*b, i| {
+        b.* = @truncate((i * 73 + 5) & 0xFF);
+    }
+
+    const tmp_path = "/tmp/hix2_engram_prefetch_scratch_test.bin";
+    {
+        var f = try std.Io.Dir.cwd().createFile(std.testing.io, tmp_path, .{ .truncate = true });
+        defer f.close(std.testing.io);
+        try f.writeStreamingAll(std.testing.io, &tmp_buf);
+    }
+    defer std.Io.Dir.cwd().deleteFile(std.testing.io, tmp_path) catch {};
+
+    var rf = try std.Io.Dir.cwd().openFile(std.testing.io, tmp_path, .{ .mode = .read_only });
+    defer rf.close(std.testing.io);
+
+    const w = try EngramPrefetchWorker.init(std.testing.allocator, std.testing.io, .{
+        .enabled = true,
+        .use_io_uring = true,
+        .page_size = 4096,
+        .tp_rank = 0,
+        .tp_world = 1,
+    });
+    defer w.deinit();
+
+    const tbl = try w.registerTable(.{
+        .fd = rf.handle,
+        .total_rows = 32,
+        .row_bytes = 2048,
+        .mapped_ptr = null,
+        .staging_buf = null,
+    });
+    try w.start();
+
+    const lookup_rows = [_]u64{ 0, 12 };
+    const queued = try w.submitAsync(tbl, &lookup_rows);
+    try std.testing.expect(queued);
+
+    w.waitIdle();
+    const st = w.snapshotStats();
+    try std.testing.expectEqual(@as(u64, 1), st.batches_submitted);
+    try std.testing.expectEqual(@as(u64, 1), st.batches_completed);
+    try std.testing.expect(st.runs_executed >= 2);
+    try std.testing.expect(st.pread_ops >= 2);
+    try std.testing.expect(st.bytes_prefetched >= 8192);
 }

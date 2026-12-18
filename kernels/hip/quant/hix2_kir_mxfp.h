@@ -148,6 +148,46 @@ __device__ __forceinline__ void mxfp_store_out(
     }
 }
 
+__device__ __forceinline__ void mxfp_atomic_add_f32(G_PTR(float) addr, float val) {
+#if defined(HIX2_RDNA3)
+    __builtin_amdgcn_global_atomic_fadd_f32(addr, val);
+#elif defined(HIX2_RDNA2)
+    G_PTR(uint32_t) uaddr = reinterpret_cast<G_PTR(uint32_t)>(addr);
+    uint32_t expected = __atomic_load_n(uaddr, __ATOMIC_RELAXED);
+    while (true) {
+        const float sum = __uint_as_float(expected) + val;
+        const uint32_t desired = __float_as_uint(sum);
+        if (__atomic_compare_exchange_n(
+                uaddr, &expected, desired, true, __ATOMIC_RELAXED, __ATOMIC_RELAXED)) {
+            break;
+        }
+    }
+#else
+    *addr += val;
+#endif
+}
+
+__device__ __forceinline__ void mxfp_store_moe_out(
+    uint64_t out_va,
+    int32_t tok_row,
+    int32_t tok_id,
+    uint32_t N,
+    uint32_t col,
+    float val,
+    uint32_t out_f32,
+    uint32_t output_topk
+) {
+    if (output_topk != 0u) {
+        if (out_f32 != 0u) {
+            const uint64_t idx = static_cast<uint64_t>(tok_row) * N + col;
+            mxfp_atomic_add_f32(reinterpret_cast<G_PTR(float)>(out_va) + idx, val);
+        }
+        return;
+    }
+    const uint64_t idx = static_cast<uint64_t>(tok_id) * N + col;
+    mxfp_store_out(out_va, idx, val, out_f32);
+}
+
 // ---------------------------------------------------------------------------
 // OCP MXFP4 (E2M1) & UE8M0 / E4M3 Primitives
 // ---------------------------------------------------------------------------
@@ -851,6 +891,7 @@ __device__ __forceinline__ void kir_mxfp4_moe_gemv_impl(Hix2Mxfp4MoeArgs args) {
     if (static_cast<int32_t>(token_block * BLOCK_SIZE_M) >= num_pad) return;
     const int32_t eid = reinterpret_cast<G_CPTR(int32_t)>(args.expert_ids_va)[token_block];
     if (eid < 0 || n >= args.size_n) return;
+    if (args.output_topk != 0u && args.out_f32 == 0u) return;
 
     const uint32_t K = args.size_k;
     const uint32_t groups = K >> 5;
@@ -955,8 +996,8 @@ __device__ __forceinline__ void kir_mxfp4_moe_gemv_impl(Hix2Mxfp4MoeArgs args) {
             if (args.mul_topk_weight != 0u && args.topk_weights_va != 0ull) {
                 sum *= topk_w[tok_ids[m]];
             }
-            const uint64_t out_idx = static_cast<uint64_t>(tok_ids[m]) * args.size_n + n;
-            mxfp_store_out(args.c_va, out_idx, sum, args.out_f32);
+            mxfp_store_moe_out(
+                args.c_va, tok_rows[m], tok_ids[m], args.size_n, n, sum, args.out_f32, args.output_topk);
         }
     }
 }
@@ -981,6 +1022,7 @@ __device__ __forceinline__ void kir_mxfp4_moe_gemm_impl(Hix2Mxfp4MoeArgs args) {
     if (static_cast<int32_t>(token_block * BM) >= num_pad) return;
     const int32_t eid = reinterpret_cast<G_CPTR(int32_t)>(args.expert_ids_va)[token_block];
     if (eid < 0 || n0 >= args.size_n) return;
+    if (args.output_topk != 0u && args.out_f32 == 0u) return;
 
     const uint32_t N = args.size_n;
     const uint32_t K = args.size_k;
@@ -1123,12 +1165,12 @@ __device__ __forceinline__ void kir_mxfp4_moe_gemm_impl(Hix2Mxfp4MoeArgs args) {
             const int32_t tid_tok = s_tok_ids[mr];
             const float tw = (args.mul_topk_weight != 0u && args.topk_weights_va != 0ull) ? topk_w[tid_tok] : 1.0f;
             if (c0 < N) {
-                const uint64_t idx0 = static_cast<uint64_t>(tid_tok) * N + c0;
-                mxfp_store_out(args.c_va, idx0, acc_f[0][i] * tw, args.out_f32);
+                mxfp_store_moe_out(
+                    args.c_va, tr, tid_tok, N, c0, acc_f[0][i] * tw, args.out_f32, args.output_topk);
             }
             if (c1 < N) {
-                const uint64_t idx1 = static_cast<uint64_t>(tid_tok) * N + c1;
-                mxfp_store_out(args.c_va, idx1, acc_f[1][i] * tw, args.out_f32);
+                mxfp_store_moe_out(
+                    args.c_va, tr, tid_tok, N, c1, acc_f[1][i] * tw, args.out_f32, args.output_topk);
             }
         }
     }
@@ -1144,8 +1186,8 @@ __device__ __forceinline__ void kir_mxfp4_moe_gemm_impl(Hix2Mxfp4MoeArgs args) {
             for (int j = 0; j < 4; ++j) {
                 const uint32_t c = n0 + tx * 4u + j;
                 if (c < N) {
-                    const uint64_t idx = static_cast<uint64_t>(tid_tok) * N + c;
-                    mxfp_store_out(args.c_va, idx, acc_r[i][j] * tw, args.out_f32);
+                    mxfp_store_moe_out(
+                        args.c_va, tr, tid_tok, N, c, acc_r[i][j] * tw, args.out_f32, args.output_topk);
                 }
             }
         }
@@ -1628,6 +1670,7 @@ __device__ __forceinline__ void kir_mxfp8_moe_gemv_impl(Hix2Mxfp8MoeArgs args) {
     if (static_cast<int32_t>(token_block * BLOCK_SIZE_M) >= num_pad) return;
     const int32_t eid = reinterpret_cast<G_CPTR(int32_t)>(args.expert_ids_va)[token_block];
     if (eid < 0 || n >= args.size_n) return;
+    if (args.output_topk != 0u && args.out_f32 == 0u) return;
 
     const uint32_t K = args.size_k;
     const uint32_t gs = (args.group_size > 0u) ? args.group_size : K;
@@ -1739,8 +1782,8 @@ __device__ __forceinline__ void kir_mxfp8_moe_gemv_impl(Hix2Mxfp8MoeArgs args) {
             if (args.mul_topk_weight != 0u && args.topk_weights_va != 0ull) {
                 sum *= topk_w[tok_ids[m]];
             }
-            const uint64_t out_idx = static_cast<uint64_t>(tok_ids[m]) * args.size_n + n;
-            mxfp_store_out(args.c_va, out_idx, sum, args.out_f32);
+            mxfp_store_moe_out(
+                args.c_va, tok_rows[m], tok_ids[m], args.size_n, n, sum, args.out_f32, args.output_topk);
         }
     }
 }
@@ -1763,6 +1806,7 @@ __device__ __forceinline__ void kir_mxfp8_moe_gemm_impl(Hix2Mxfp8MoeArgs args) {
     if (static_cast<int32_t>(token_block * BM) >= num_pad) return;
     const int32_t eid = reinterpret_cast<G_CPTR(int32_t)>(args.expert_ids_va)[token_block];
     if (eid < 0 || n0 >= args.size_n) return;
+    if (args.output_topk != 0u && args.out_f32 == 0u) return;
 
     const uint32_t N = args.size_n;
     const uint32_t K = args.size_k;
@@ -1984,12 +2028,12 @@ __device__ __forceinline__ void kir_mxfp8_moe_gemm_impl(Hix2Mxfp8MoeArgs args) {
             const int32_t tid_tok = s_tok_ids[mr];
             const float tw = (args.mul_topk_weight != 0u && args.topk_weights_va != 0ull) ? topk_w[tid_tok] : 1.0f;
             if (c0 < N) {
-                const uint64_t idx0 = static_cast<uint64_t>(tid_tok) * N + c0;
-                mxfp_store_out(args.c_va, idx0, acc_f[0][i] * tw, args.out_f32);
+                mxfp_store_moe_out(
+                    args.c_va, tr, tid_tok, N, c0, acc_f[0][i] * tw, args.out_f32, args.output_topk);
             }
             if (c1 < N) {
-                const uint64_t idx1 = static_cast<uint64_t>(tid_tok) * N + c1;
-                mxfp_store_out(args.c_va, idx1, acc_f[1][i] * tw, args.out_f32);
+                mxfp_store_moe_out(
+                    args.c_va, tr, tid_tok, N, c1, acc_f[1][i] * tw, args.out_f32, args.output_topk);
             }
         }
     }
@@ -2005,8 +2049,8 @@ __device__ __forceinline__ void kir_mxfp8_moe_gemm_impl(Hix2Mxfp8MoeArgs args) {
             for (int j = 0; j < 4; ++j) {
                 const uint32_t c = n0 + tx * 4u + j;
                 if (c < N) {
-                    const uint64_t idx = static_cast<uint64_t>(tid_tok) * N + c;
-                    mxfp_store_out(args.c_va, idx, acc_r[i][j] * tw, args.out_f32);
+                    mxfp_store_moe_out(
+                        args.c_va, tr, tid_tok, N, c, acc_r[i][j] * tw, args.out_f32, args.output_topk);
                 }
             }
         }

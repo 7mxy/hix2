@@ -843,7 +843,7 @@ struct Hix2Mxfp4MoeArgs {
     uint32_t expert_weight_stride;
     uint32_t expert_scales_stride;
     uint32_t mul_topk_weight;
-    uint32_t output_topk;
+    uint32_t output_topk; /* 0 = [size_m * top_k, size_n] route rows; != 0 = [size_m, size_n] token atomic sum (requires out_f32 != 0 and zeroed c_va) */
     uint32_t use_slc;
     uint32_t out_f32;
 };
@@ -885,7 +885,7 @@ struct Hix2Mxfp8MoeArgs {
     uint32_t expert_weight_stride;
     uint32_t expert_scales_stride;
     uint32_t mul_topk_weight;
-    uint32_t output_topk;
+    uint32_t output_topk; /* 0 = [size_m * top_k, size_n] route rows; != 0 = [size_m, size_n] token atomic sum (requires out_f32 != 0 and zeroed c_va) */
     uint32_t use_slc;
     uint32_t a_scale_k_groups;
     uint32_t out_f32;

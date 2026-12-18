@@ -125,6 +125,60 @@ pub fn readPackVramInfo(
     };
 }
 
+/// Reads per-layer streamed MoE expert page sizes directly from the pack header
+/// tables for any paged Qwen4 format (`hi2_v5_0`, `hi2_v6_0`, `hi2_v6_1`) and
+/// `tp_world >= 1`; returns `null` for non-paged formats (`.fitq`, `.ggml`, dense).
+pub fn readPackPageBytesPerLayer(
+    allocator: std.mem.Allocator,
+    pack_path: []const u8,
+    mc: *const model_config.ModelConfig,
+    tp_world: u32,
+    tp_rank: u32,
+) !?[]usize {
+    if (mc.n_routed_experts == 0 or mc.quant_format.isGgml()) return null;
+    if (std.mem.endsWith(u8, pack_path, ".fitq")) return null;
+    var stream = try hix2pack.Hix2PackStream.open(allocator, pack_path, false, false);
+    defer stream.deinit();
+    return try Qwen4Weights.measureStreamedPageBytesForConfig(allocator, &stream, null, mc, tp_world, tp_rank);
+}
+
+/// Computes the worst-case (maximum across TP ranks) cold host RAM needed to
+/// avoid disk spill for a paged Qwen4 pack using `ExpertPager.computeColdRamNoSpillBytes`.
+pub fn computePackColdRamNoSpillBytes(
+    allocator: std.mem.Allocator,
+    pack_path: []const u8,
+    mc: *const model_config.ModelConfig,
+    tp_world: u32,
+    moe_offload_vram_mb: usize,
+    min_slots_per_layer: usize,
+    non_inclusive: bool,
+) !?u64 {
+    if (mc.n_routed_experts == 0 or mc.quant_format.isGgml()) return null;
+    if (std.mem.endsWith(u8, pack_path, ".fitq")) return null;
+    const w: u32 = @max(@as(u32, 1), tp_world);
+    var stream = try hix2pack.Hix2PackStream.open(allocator, pack_path, false, false);
+    defer stream.deinit();
+
+    var max_cold_bytes: ?u64 = null;
+    for (0..w) |r| {
+        const pb_per_layer = try Qwen4Weights.measureStreamedPageBytesForConfig(allocator, &stream, null, mc, w, @intCast(r)) orelse return null;
+        defer allocator.free(pb_per_layer);
+        const rank_cold = try expert_pager.MoeExpertPager.computeColdRamNoSpillBytes(
+            allocator,
+            pb_per_layer.len,
+            @intCast(mc.n_routed_experts),
+            pb_per_layer,
+            .{
+                .vram_budget_mb = moe_offload_vram_mb,
+                .min_slots_per_layer = @max(@as(usize, 1), min_slots_per_layer),
+                .non_inclusive = non_inclusive,
+            },
+        );
+        max_cold_bytes = if (max_cold_bytes) |cur| @max(cur, rank_cold) else rank_cold;
+    }
+    return max_cold_bytes;
+}
+
 fn computeHcI8Overhead(mc: *const model_config.ModelConfig, sh: types.Qwen4ShardingPlan) usize {
     const H_loc: usize = if (sh.hc_sharded) @intCast(sh.hc_h_local) else @intCast(mc.hidden_size);
     const H: usize = @intCast(mc.hidden_size);
@@ -599,6 +653,285 @@ test "measureStreamedV5PageBytesFromStream frees on null and bounds-checks trunc
     const bad_hdr_mm: [64 + min_tbl_len]u8 = @splat(0);
     const got = try Qwen4Weights.measureStreamedV5PageBytesFromStream(allocator, &stream, &bad_hdr_mm, 2, 1, "hi2v5blob");
     try std.testing.expect(got == null);
+}
+
+test "measureStreamedPageBytesForConfig matches pager slab sizes for hi2v5 and hi2v6 across TP=1 and TP=4" {
+    const allocator = std.testing.allocator;
+    const inter: u32 = 512;
+    const hidden: u32 = 512;
+    const n_exp: usize = 2;
+
+    var mc = model_config.ModelConfig{
+        .num_hidden_layers = 1,
+        .n_routed_experts = n_exp,
+        .vocab_size = 4096,
+        .hidden_size = hidden,
+        .intermediate_size = inter,
+        .shared_expert_intermediate_size = inter,
+        .num_attention_heads = 4,
+        .num_key_value_heads = 4,
+        .head_dim = 128,
+        .linear_num_key_heads = 4,
+        .linear_key_head_dim = 128,
+        .linear_num_value_heads = 8,
+        .linear_value_head_dim = 128,
+        .hi2_rot_in = 128,
+        .hi2_rot_out = 1,
+        .hi2_blk_k = 0,
+        .quant_format = .hi2_v5_0,
+    };
+
+    const buildV5Slice = struct {
+        fn make(alloc: std.mem.Allocator, rows: u32, cols: u32, b0: u8, b1: u8) !hi2_v5.RepackedV5Slice {
+            const g_r: usize = rows / hi2_v5.ROW_GROUP;
+            const bnb = try alloc.alloc(u8, g_r);
+            errdefer alloc.free(bnb);
+            for (0..g_r) |g| bnb[g] = if (g < g_r / 2) b0 else b1;
+
+            const bo = try alloc.alloc(u32, g_r + 1);
+            errdefer alloc.free(bo);
+            bo[0] = 0;
+            var tot_w: u32 = 0;
+            for (0..g_r) |g| {
+                const wr = try hi2_v5.rowWordsV5(cols, bnb[g]);
+                tot_w += wr * hi2_v5.ROW_GROUP;
+                bo[g + 1] = tot_w;
+            }
+            const codes = try alloc.alloc(u32, tot_w);
+            errdefer alloc.free(codes);
+            @memset(codes, 0x11223344);
+            const rs = try alloc.alloc(f32, rows);
+            errdefer alloc.free(rs);
+            @memset(rs, 1.0);
+            return .{
+                .allocator = alloc,
+                .r_total = rows,
+                .k_cols = cols,
+                .rot_in = 128,
+                .rot_out = 1,
+                .flags = 0,
+                .col_off = 0,
+                .row_off = 0,
+                .cb2_i8 = 0,
+                .cb3_i8_pos = 0,
+                .cb3_i8_neg = 0,
+                .cb4_i8 = @splat(0),
+                .kfirst_codes = codes,
+                .kfirst_block_off = bo,
+                .block_nbits = bnb,
+                .row_scale = rs,
+                .inv_col_scale = null,
+            };
+        }
+    }.make;
+
+    var s13 = [_]hi2_v5.RepackedV5Slice{
+        try buildV5Slice(allocator, 2 * inter, hidden, 2, 4),
+        try buildV5Slice(allocator, 2 * inter, hidden, 4, 8),
+    };
+    defer for (&s13) |*s| s.deinit();
+    var s2 = [_]hi2_v5.RepackedV5Slice{
+        try buildV5Slice(allocator, hidden, inter, 2, 2),
+        try buildV5Slice(allocator, hidden, inter, 4, 8),
+    };
+    defer for (&s2) |*s| s.deinit();
+
+    const v5_w13 = try hi2_v5.packHi2V5BlobFromSlices(allocator, &s13);
+    defer allocator.free(v5_w13);
+    const v5_w2 = try hi2_v5.packHi2V5BlobFromSlices(allocator, &s2);
+    defer allocator.free(v5_w2);
+
+    const makeMockStream = struct {
+        fn run(alloc: std.mem.Allocator, ext: []const u8, b13: []const u8, b2: []const u8) !struct {
+            stream: hix2pack.Hix2PackStream,
+            buf: []u8,
+            entries: [2]hix2pack.Hix2PackEntry,
+            names: [2][]u8,
+        } {
+            const n0 = try std.fmt.allocPrint(alloc, "L0.moe.w13.{s}", .{ext});
+            errdefer alloc.free(n0);
+            const n1 = try std.fmt.allocPrint(alloc, "L0.moe.w2.{s}", .{ext});
+            errdefer alloc.free(n1);
+            const buf = try alloc.alloc(u8, b13.len + b2.len);
+            errdefer alloc.free(buf);
+            @memcpy(buf[0..b13.len], b13);
+            @memcpy(buf[b13.len..][0..b2.len], b2);
+            var nm = std.StringHashMap(usize).init(alloc);
+            errdefer nm.deinit();
+            try nm.put(n0, 0);
+            try nm.put(n1, 1);
+            return .{
+                .buf = buf,
+                .names = .{ n0, n1 },
+                .entries = .{
+                    .{ .name = n0, .dtype = .u8, .ndim = 1, .shape = .{ b13.len, 0, 0, 0, 0, 0, 0, 0 }, .data_offset = 0, .byte_len = b13.len },
+                    .{ .name = n1, .dtype = .u8, .ndim = 1, .shape = .{ b2.len, 0, 0, 0, 0, 0, 0, 0 }, .data_offset = b13.len, .byte_len = b2.len },
+                },
+                .stream = .{
+                    .allocator = alloc,
+                    .fd = -1,
+                    .header = .{
+                        .magic = hix2pack.PACK_MAGIC,
+                        .version = hix2pack.PACK_VERSION,
+                        .meta = .{},
+                        .num_entries = 2,
+                        .toc_offset = 0,
+                        .payload_offset = 0,
+                        .payload_bytes = buf.len,
+                        .sha256 = @splat(0),
+                    },
+                    .entries = &.{},
+                    .name_map = nm,
+                    .use_io_uring = false,
+                },
+            };
+        }
+    }.run;
+
+    var st_v5 = try makeMockStream(allocator, "hi2v5blob", v5_w13, v5_w2);
+    st_v5.stream.entries = &st_v5.entries;
+    defer {
+        st_v5.stream.name_map.deinit();
+        allocator.free(st_v5.names[0]);
+        allocator.free(st_v5.names[1]);
+        allocator.free(st_v5.buf);
+    }
+
+    for ([_]u32{ 1, 4 }) |tp_w| {
+        for (0..tp_w) |rk_u| {
+            const rk: u32 = @intCast(rk_u);
+            const got_pb = (try Qwen4Weights.measureStreamedPageBytesForConfig(allocator, &st_v5.stream, st_v5.buf, &mc, tp_w, rk)).?;
+            defer allocator.free(got_pb);
+
+            const sh = try types.Qwen4ShardingPlan.initWithOptions(&mc, tp_w, rk, .{ .allow_hc_shard = false, .allow_moe_ep = false });
+            const moe_sh = sh.moeShardForLayer(&mc, 0);
+            const shard_w13 = if (tp_w == 1) try allocator.dupe(u8, v5_w13) else try hi2_v5.sliceSplitHalfRowShardedV5Blob(
+                allocator,
+                v5_w13,
+                inter,
+                moe_sh.off / hi2_v5.ROW_GROUP,
+                (moe_sh.off + moe_sh.len + hi2_v5.ROW_GROUP - 1) / hi2_v5.ROW_GROUP,
+                moe_sh.len,
+            );
+            defer allocator.free(shard_w13);
+            const shard_w2 = if (tp_w == 1) try allocator.dupe(u8, v5_w2) else try hi2_v5.sliceKShardedV5Blob(allocator, v5_w2, moe_sh.off, moe_sh.len);
+            defer allocator.free(shard_w2);
+
+            var pager = try expert_pager.MoeExpertPager.initFromBlobs(allocator, null, null, &.{shard_w13}, &.{shard_w2}, .{
+                .vram_slots_per_layer = 1,
+                .min_slots_per_layer = 1,
+                .non_inclusive = true,
+            });
+            defer pager.deinit();
+            try std.testing.expectEqual(pager.core.layers[0].pool.cfg.page_bytes, got_pb[0]);
+        }
+    }
+
+    // HI2 v6 mixed non-SoA parity across TP=1 and TP=4
+    const buildV6Mixed = struct {
+        fn make(alloc: std.mem.Allocator, rows: u32, cols: u32) ![]align(64) u8 {
+            const n_rt = rows / hi2_v6.TILE_H_V6;
+            const n_kt = cols / hi2_v6.TILE_W_V6;
+            const tps = n_rt * n_kt;
+            const tile_cid = try alloc.alloc(u8, n_exp * tps);
+            defer alloc.free(tile_cid);
+            const tile_off = try alloc.alloc(u32, n_exp * tps + 1);
+            defer alloc.free(tile_off);
+            const nw_lo = (try hi2_v6.codeSpec(1)).n_words;
+            const nw_hi = (try hi2_v6.codeSpec(20)).n_words;
+            var cur_w: u32 = 0;
+            for (0..n_exp) |e| {
+                for (0..tps) |t| {
+                    const idx = e * tps + t;
+                    const cid: u8 = if (e == 0) 1 else 20;
+                    tile_cid[idx] = cid;
+                    tile_off[idx] = cur_w;
+                    cur_w += if (cid == 1) nw_lo else nw_hi;
+                }
+            }
+            tile_off[n_exp * tps] = cur_w;
+            const codes = try alloc.alloc(u32, cur_w);
+            defer alloc.free(codes);
+            @memset(codes, 0x55AA33CC);
+            const rs = try alloc.alloc(f32, n_exp * rows);
+            defer alloc.free(rs);
+            @memset(rs, 1.0);
+            return try hi2_v6.buildHi2V6Blob(alloc, .{
+                .num_slices = n_exp,
+                .r_slice = rows,
+                .k_pad = cols,
+                .codes = codes,
+                .tile_off = tile_off,
+                .tile_code_id = tile_cid,
+                .row_scale = rs,
+                .rot_in = 128,
+                .rot_out = 1,
+                .outer_svh = true,
+            });
+        }
+    }.make;
+
+    const v6_w13 = try buildV6Mixed(allocator, 2 * inter, hidden);
+    defer allocator.free(v6_w13);
+    const v6_w2 = try buildV6Mixed(allocator, hidden, inter);
+    defer allocator.free(v6_w2);
+
+    var st_v6 = try makeMockStream(allocator, "hi2v6blob", v6_w13, v6_w2);
+    st_v6.stream.entries = &st_v6.entries;
+    defer {
+        st_v6.stream.name_map.deinit();
+        allocator.free(st_v6.names[0]);
+        allocator.free(st_v6.names[1]);
+        allocator.free(st_v6.buf);
+    }
+
+    mc.quant_format = .hi2_v6_0;
+    for ([_]u32{ 1, 4 }) |tp_w| {
+        for (0..tp_w) |rk_u| {
+            const rk: u32 = @intCast(rk_u);
+            const got_pb = (try Qwen4Weights.measureStreamedPageBytesForConfig(allocator, &st_v6.stream, st_v6.buf, &mc, tp_w, rk)).?;
+            defer allocator.free(got_pb);
+
+            const sh = try types.Qwen4ShardingPlan.initWithOptions(&mc, tp_w, rk, .{ .allow_hc_shard = false, .allow_moe_ep = false });
+            const moe_sh = sh.moeShardForLayer(&mc, 0);
+            const shard_w13_owned: ?[]align(64) u8 = if (tp_w == 1) null else try hi2_v6.sliceHi2V6BlobSplitHalfRowSharded(allocator, v6_w13, inter, moe_sh.off, moe_sh.len);
+            defer if (shard_w13_owned) |b| allocator.free(b);
+            const shard_w13: []const u8 = shard_w13_owned orelse v6_w13;
+            const shard_w2_owned: ?[]align(64) u8 = if (tp_w == 1) null else try hi2_v6.sliceHi2V6BlobKShard(allocator, v6_w2, moe_sh.off, moe_sh.len);
+            defer if (shard_w2_owned) |b| allocator.free(b);
+            const shard_w2: []const u8 = shard_w2_owned orelse v6_w2;
+
+            var pager = try expert_pager.MoeExpertPager.initFromBlobs(allocator, null, null, &.{shard_w13}, &.{shard_w2}, .{
+                .vram_slots_per_layer = 1,
+                .min_slots_per_layer = 1,
+                .non_inclusive = true,
+            });
+            defer pager.deinit();
+            try std.testing.expectEqual(pager.core.layers[0].pool.cfg.page_bytes, got_pb[0]);
+
+            // Also verify computePlannedMoeRamBytesForRank uses measured per-layer sizes
+            // (not the serialized-bytes fallback) when stream_moe is false (e.g. hi2_v6 / TP>1).
+            const plan_cfg = expert_pager.MoeOffloadConfig{
+                .vram_slots_per_layer = 1,
+                .min_slots_per_layer = 1,
+                .non_inclusive = true,
+            };
+            const planned_ram = try Qwen4Weights.computePlannedMoeRamBytesForRank(
+                allocator,
+                &st_v6.stream,
+                st_v6.buf,
+                &mc,
+                tp_w,
+                rk,
+                null,
+                plan_cfg,
+                sh,
+                0,
+            );
+            const expected_ram = try expert_pager.MoeExpertPager.computePlannedRamBytes(allocator, 1, n_exp, got_pb, plan_cfg);
+            try std.testing.expectEqual(expected_ram, planned_ram);
+        }
+    }
 }
 
 pub const LoadProfile = struct {
@@ -2070,19 +2403,244 @@ pub const Qwen4Weights = struct {
         return .{ .handle = handle, .blob_bytes = blob_bytes };
     }
 
-    fn measureStreamedV5PageBytesFromStream(
+    fn loadStreamRange(
+        st: *const hix2pack.Hix2PackStream,
+        mm: ?[]const u8,
+        ent: *const hix2pack.Hix2PackEntry,
+        rel_off: u64,
+        dst: []u8,
+    ) !void {
+        if (mm) |m_bytes| {
+            const total_off = std.math.add(u64, st.header.payload_offset, std.math.add(u64, ent.data_offset, rel_off) catch return error.InvalidPackLayout) catch return error.InvalidPackLayout;
+            const off = std.math.cast(usize, total_off) orelse return error.InvalidPackLayout;
+            if (off > m_bytes.len or dst.len > m_bytes.len - off) return error.InvalidPackLayout;
+            @memcpy(dst, m_bytes[off .. off + dst.len]);
+        } else {
+            try st.readEntryRange(ent, rel_off, dst);
+        }
+    }
+
+    fn measureV5EntryExpertSlabs(
+        allocator: std.mem.Allocator,
+        sref: *const hix2pack.Hix2PackStream,
+        mm_opt: ?[]const u8,
+        ent: *const hix2pack.Hix2PackEntry,
+        n_exp: usize,
+        is_w13: bool,
+        half_rows: u32,
+        shard_off: u32,
+        shard_len: u32,
+        tp_world: u32,
+        out_sizes: []u64,
+    ) !bool {
+        const hdr_len = @sizeOf(hi2_v5.Hi2V5BlobHeader);
+        const rec_len = @sizeOf(hi2_v5.Hi2V5BlobRecord);
+        const tbl_len = hdr_len + n_exp * rec_len;
+        if (ent.byte_len < tbl_len) return false;
+        const tbl_buf = try allocator.alignedAlloc(u8, .@"8", tbl_len);
+        defer allocator.free(tbl_buf);
+        try loadStreamRange(sref, mm_opt, ent, 0, tbl_buf);
+
+        const hdr: *const hi2_v5.Hi2V5BlobHeader = @ptrCast(@alignCast(tbl_buf.ptr));
+        if (!std.mem.eql(u8, &hdr.magic, &hi2_v5.HI2_V5_BLOB_MAGIC) or hdr.num_experts != n_exp) return false;
+        const recs: [*]const hi2_v5.Hi2V5BlobRecord = @ptrCast(@alignCast(tbl_buf.ptr + hdr_len));
+
+        if (tp_world > 1 and is_w13) {
+            if (half_rows == 0 or (half_rows % hi2_v5.ROW_GROUP) != 0) return false;
+        }
+        const half_blocks: usize = half_rows / hi2_v5.ROW_GROUP;
+        const part_block_lo: usize = shard_off / hi2_v5.ROW_GROUP;
+        const part_block_hi: usize = (shard_off + shard_len + hi2_v5.ROW_GROUP - 1) / hi2_v5.ROW_GROUP;
+
+        var bo_scratch: std.ArrayList(u8) = .empty;
+        defer bo_scratch.deinit(allocator);
+        var bnb_scratch: std.ArrayList(u8) = .empty;
+        defer bnb_scratch.deinit(allocator);
+
+        for (0..n_exp) |e| {
+            const rec = recs[e];
+            const g_r: usize = (rec.r_total + hi2_v5.ROW_GROUP - 1) / hi2_v5.ROW_GROUP;
+            if (rec.block_off_off + @as(u64, g_r + 1) * 4 > ent.byte_len) return false;
+
+            var codes_len: u64 = 0;
+            var g_new: usize = g_r;
+            var r_new: u64 = rec.r_total;
+            var k_new: u64 = rec.k_cols;
+
+            if (tp_world == 1) {
+                var end_word_buf: [4]u8 align(4) = undefined;
+                try loadStreamRange(sref, mm_opt, ent, rec.block_off_off + @as(u64, g_r) * 4, &end_word_buf);
+                codes_len = @as(u64, std.mem.readInt(u32, &end_word_buf, .little)) * 4;
+            } else if (is_w13) {
+                if (half_blocks + part_block_hi > g_r) return false;
+                const bo_bytes = (g_r + 1) * 4;
+                try bo_scratch.resize(allocator, bo_bytes);
+                try loadStreamRange(sref, mm_opt, ent, rec.block_off_off, bo_scratch.items);
+                const src_bo: [*]const u32 = @ptrCast(@alignCast(bo_scratch.items.ptr));
+                const seg1 = src_bo[part_block_hi] -| src_bo[part_block_lo];
+                const seg2 = src_bo[half_blocks + part_block_hi] -| src_bo[half_blocks + part_block_lo];
+                codes_len = (@as(u64, seg1) + @as(u64, seg2)) * 4;
+                g_new = 2 * (part_block_hi - part_block_lo);
+                r_new = 2 * @as(u64, shard_len);
+            } else {
+                if (rec.block_nbits_off + @as(u64, g_r) > ent.byte_len) return false;
+                try bnb_scratch.resize(allocator, g_r);
+                try loadStreamRange(sref, mm_opt, ent, rec.block_nbits_off, bnb_scratch.items);
+                var total_w: u64 = 0;
+                for (bnb_scratch.items) |nb| {
+                    const wr = hi2_v5.rowWordsV5(shard_len, nb) catch return false;
+                    total_w += @as(u64, wr) * hi2_v5.ROW_GROUP;
+                }
+                codes_len = total_w * 4;
+                k_new = shard_len;
+            }
+
+            const bo_len: u64 = @as(u64, g_new + 1) * 4;
+            const bnb_len: u64 = @as(u64, g_new);
+            const rs_len: u64 = r_new * 4;
+            const ics_len: u64 = if (rec.inv_col_scale_off != 0) k_new * 2 else 0;
+            out_sizes[e] = std.mem.alignForward(u64, codes_len, 64) +
+                std.mem.alignForward(u64, bo_len, 64) +
+                std.mem.alignForward(u64, bnb_len, 64) +
+                std.mem.alignForward(u64, rs_len, 64) +
+                std.mem.alignForward(u64, ics_len, 64);
+        }
+        return true;
+    }
+
+    fn measureV6EntryExpertSlabs(
+        allocator: std.mem.Allocator,
+        sref: *const hix2pack.Hix2PackStream,
+        mm_opt: ?[]const u8,
+        ent: *const hix2pack.Hix2PackEntry,
+        n_exp: usize,
+        is_w13: bool,
+        half_rows: u32,
+        shard_off: u32,
+        shard_len: u32,
+        tp_world: u32,
+        out_sizes: []u64,
+    ) !bool {
+        const hdr_len = @sizeOf(hi2_v6.Hi2V6BlobHeader);
+        if (ent.byte_len < hdr_len) return false;
+        var hdr_bytes: [hdr_len]u8 align(@alignOf(hi2_v6.Hi2V6BlobHeader)) = undefined;
+        try loadStreamRange(sref, mm_opt, ent, 0, &hdr_bytes);
+        const hdr: *const hi2_v6.Hi2V6BlobHeader = @ptrCast(&hdr_bytes);
+        if (!std.mem.eql(u8, &hdr.magic, &hi2_v6.HI2_V6_BLOB_MAGIC) or
+            hdr.num_slices == 0 or
+            hdr.num_slices != n_exp or
+            hdr.r_slice == 0 or
+            hdr.k_pad == 0)
+        {
+            return false;
+        }
+
+        const is_soa = (hdr.flags & hi2_v6.BLOB_FLAG_SOA) != 0;
+        const has_blk_scale = (hdr.flags & hi2_v6.BLOB_FLAG_HAS_BLK_SCALE) != 0;
+        const r_new: u64 = if (tp_world == 1) hdr.r_slice else if (is_w13) 2 * @as(u64, shard_len) else hdr.r_slice;
+        const k_new: u64 = if (tp_world == 1) hdr.k_pad else if (is_w13) hdr.k_pad else shard_len;
+        if ((r_new % hi2_v6.TILE_H_V6) != 0 or (k_new % hi2_v6.TILE_W_V6) != 0) return false;
+
+        const n_rt_new: usize = @intCast(r_new / hi2_v6.TILE_H_V6);
+        const n_kt_new: usize = @intCast(k_new / hi2_v6.TILE_W_V6);
+        const tiles_new: usize = n_rt_new * n_kt_new;
+        const to_len: u64 = if (is_soa) 0 else @as(u64, tiles_new + 1) * 4;
+        const tc_len: u64 = if (is_soa) 0 else @as(u64, tiles_new);
+        const rs_len: u64 = r_new * 4;
+        const bs_len: u64 = if (has_blk_scale and hdr.blk_k > 0) r_new * (k_new / hdr.blk_k) * 2 else 0;
+        const fixed_tail = std.mem.alignForward(u64, to_len, 64) +
+            std.mem.alignForward(u64, tc_len, 64) +
+            std.mem.alignForward(u64, rs_len, 64) +
+            std.mem.alignForward(u64, bs_len, 64);
+
+        if (is_soa) {
+            const codes_len = @as(u64, tiles_new) * hdr.n_words * 4;
+            const total = std.mem.alignForward(u64, codes_len, 64) + fixed_tail;
+            @memset(out_sizes, total);
+            return true;
+        }
+
+        const n_rt_src: usize = hdr.r_slice / hi2_v6.TILE_H_V6;
+        const n_kt_src: usize = hdr.k_pad / hi2_v6.TILE_W_V6;
+        const tiles_src: usize = n_rt_src * n_kt_src;
+        const to_tbl_bytes: usize = n_exp * (tiles_src + 1) * 4;
+        if (hdr.tile_off_off + to_tbl_bytes > ent.byte_len) return false;
+        const to_buf = try allocator.alignedAlloc(u8, .@"4", to_tbl_bytes);
+        defer allocator.free(to_buf);
+        try loadStreamRange(sref, mm_opt, ent, hdr.tile_off_off, to_buf);
+        const to_all: [*]const u32 = @ptrCast(@alignCast(to_buf.ptr));
+
+        for (0..n_exp) |e| {
+            const s_to = to_all + e * (tiles_src + 1);
+            var words: u64 = 0;
+            if (tp_world == 1) {
+                words = s_to[tiles_src];
+            } else if (is_w13) {
+                const t0_lo: usize = (shard_off / hi2_v6.TILE_H_V6) * n_kt_src;
+                const t1_lo: usize = ((shard_off + shard_len) / hi2_v6.TILE_H_V6) * n_kt_src;
+                const t0_hi: usize = ((half_rows + shard_off) / hi2_v6.TILE_H_V6) * n_kt_src;
+                const t1_hi: usize = ((half_rows + shard_off + shard_len) / hi2_v6.TILE_H_V6) * n_kt_src;
+                words = @as(u64, s_to[t1_lo] -| s_to[t0_lo]) + @as(u64, s_to[t1_hi] -| s_to[t0_hi]);
+            } else {
+                const kt0: usize = shard_off / hi2_v6.TILE_W_V6;
+                for (0..n_rt_src) |rt| {
+                    const row_base = rt * n_kt_src;
+                    words += s_to[row_base + kt0 + n_kt_new] -| s_to[row_base + kt0];
+                }
+            }
+            out_sizes[e] = std.mem.alignForward(u64, words * 4, 64) + fixed_tail;
+        }
+        return true;
+    }
+
+    pub fn measureStreamedPageBytesForConfig(
+        allocator: std.mem.Allocator,
+        sref: *const hix2pack.Hix2PackStream,
+        mm_opt: ?[]const u8,
+        mc: *const model_config.ModelConfig,
+        tp_world: u32,
+        tp_rank: u32,
+    ) !?[]usize {
+        if (mc.n_routed_experts == 0 or mc.quant_format.isGgml()) return null;
+        const w: u32 = @max(@as(u32, 1), tp_world);
+        if (tp_rank >= w) return error.InvalidTpRank;
+        const is_v6 = mc.quant_format.isHi2V6();
+        const blob_ext: []const u8 = if (is_v6) "hi2v6blob" else "hi2v5blob";
+        const sh = try types.Qwen4ShardingPlan.initWithOptions(mc, w, tp_rank, .{
+            .allow_hc_shard = false,
+            .allow_moe_ep = false,
+        });
+        return try measureStreamedPageBytesImpl(
+            allocator,
+            sref,
+            mm_opt,
+            @intCast(mc.num_hidden_layers),
+            @intCast(mc.n_routed_experts),
+            mc,
+            sh,
+            w,
+            blob_ext,
+            is_v6,
+        );
+    }
+
+    fn measureStreamedPageBytesImpl(
         allocator: std.mem.Allocator,
         sref: *const hix2pack.Hix2PackStream,
         mm_opt: ?[]const u8,
         num_layers: usize,
         n_exp: usize,
+        mc_opt: ?*const model_config.ModelConfig,
+        sh_opt: ?types.Qwen4ShardingPlan,
+        tp_world: u32,
         blob_ext: []const u8,
+        is_v6: bool,
     ) !?[]usize {
-        const hdr_len = @sizeOf(hi2_v5.Hi2V5BlobHeader);
-        const rec_len = @sizeOf(hi2_v5.Hi2V5BlobRecord);
-        const tbl_len = hdr_len + n_exp * rec_len;
-        const tbl_buf = try allocator.alignedAlloc(u8, .@"8", tbl_len);
-        defer allocator.free(tbl_buf);
+        if (num_layers == 0 or n_exp == 0) return null;
+        const m13_sizes = try allocator.alloc(u64, n_exp);
+        defer allocator.free(m13_sizes);
+        const m2_sizes = try allocator.alloc(u64, n_exp);
+        defer allocator.free(m2_sizes);
 
         const pb_per_layer = try allocator.alloc(usize, num_layers);
         var keep_pb = false;
@@ -2092,48 +2650,94 @@ pub const Qwen4Weights = struct {
         for (0..num_layers) |l| {
             const e13 = sref.getEntry(try std.fmt.bufPrint(&nbuf, "L{d}.moe.w13.{s}", .{ l, blob_ext })) orelse return null;
             const e2 = sref.getEntry(try std.fmt.bufPrint(&nbuf, "L{d}.moe.w2.{s}", .{ l, blob_ext })) orelse return null;
-            if (e13.byte_len < tbl_len or e2.byte_len < tbl_len) return null;
 
-            const loadPrefix = struct {
-                fn run(st: *const hix2pack.Hix2PackStream, mm: ?[]const u8, ent: *const hix2pack.Hix2PackEntry, dst: []u8) !void {
-                    if (mm) |m_bytes| {
-                        const total_off = std.math.add(u64, st.header.payload_offset, ent.data_offset) catch return error.InvalidPackLayout;
-                        const off = std.math.cast(usize, total_off) orelse return error.InvalidPackLayout;
-                        if (off > m_bytes.len or dst.len > m_bytes.len - off) return error.InvalidPackLayout;
-                        @memcpy(dst, m_bytes[off .. off + dst.len]);
-                    } else {
-                        try st.readEntryRange(ent, 0, dst);
-                    }
-                }
-            }.run;
+            const moe_sh = if (tp_world > 1)
+                sh_opt.?.moeShardForLayer(mc_opt.?, l)
+            else
+                types.Qwen4ShardingPlan.InterShard{ .off = 0, .len = if (mc_opt) |mc| mc.intermediate_size else 0 };
+            const half_rows: u32 = if (mc_opt) |mc| mc.intermediate_size else 0;
+
+            const ok13 = if (is_v6)
+                try measureV6EntryExpertSlabs(allocator, sref, mm_opt, e13, n_exp, true, half_rows, moe_sh.off, moe_sh.len, tp_world, m13_sizes)
+            else
+                try measureV5EntryExpertSlabs(allocator, sref, mm_opt, e13, n_exp, true, half_rows, moe_sh.off, moe_sh.len, tp_world, m13_sizes);
+            if (!ok13) return null;
+
+            const ok2 = if (is_v6)
+                try measureV6EntryExpertSlabs(allocator, sref, mm_opt, e2, n_exp, false, half_rows, moe_sh.off, moe_sh.len, tp_world, m2_sizes)
+            else
+                try measureV5EntryExpertSlabs(allocator, sref, mm_opt, e2, n_exp, false, half_rows, moe_sh.off, moe_sh.len, tp_world, m2_sizes);
+            if (!ok2) return null;
 
             var max_slab_l: usize = 256;
-            // Read w13 table then w2 table, tracking per-expert slice span on monotonic packs.
-            try loadPrefix(sref, mm_opt, e13, tbl_buf);
-            const h13: *const hi2_v5.Hi2V5BlobHeader = @ptrCast(@alignCast(tbl_buf.ptr));
-            if (!std.mem.eql(u8, &h13.magic, &hi2_v5.HI2_V5_BLOB_MAGIC) or h13.num_experts != n_exp) return null;
-            const recs13 = try allocator.alloc(hi2_v5.Hi2V5BlobRecord, n_exp);
-            defer allocator.free(recs13);
-            @memcpy(recs13, @as([*]const hi2_v5.Hi2V5BlobRecord, @ptrCast(@alignCast(tbl_buf.ptr + hdr_len)))[0..n_exp]);
-
-            try loadPrefix(sref, mm_opt, e2, tbl_buf);
-            const h2: *const hi2_v5.Hi2V5BlobHeader = @ptrCast(@alignCast(tbl_buf.ptr));
-            if (!std.mem.eql(u8, &h2.magic, &hi2_v5.HI2_V5_BLOB_MAGIC) or h2.num_experts != n_exp) return null;
-            const recs2: [*]const hi2_v5.Hi2V5BlobRecord = @ptrCast(@alignCast(tbl_buf.ptr + hdr_len));
-
             for (0..n_exp) |e| {
-                const next13: u64 = if (e + 1 < n_exp) recs13[e + 1].codes_off else e13.byte_len;
-                const next2: u64 = if (e + 1 < n_exp) recs2[e + 1].codes_off else e2.byte_len;
-                if (next13 <= recs13[e].codes_off or next2 <= recs2[e].codes_off) return null;
-                const sz13: u64 = next13 - recs13[e].codes_off;
-                const sz2: u64 = next2 - recs2[e].codes_off;
-                const w2_base = std.mem.alignForward(u64, sz13, 64);
-                max_slab_l = @max(max_slab_l, @as(usize, @intCast(w2_base + sz2)));
+                const w2_base = std.mem.alignForward(u64, m13_sizes[e], 64);
+                max_slab_l = @max(max_slab_l, @as(usize, @intCast(w2_base + m2_sizes[e])));
             }
             pb_per_layer[l] = std.mem.alignForward(usize, max_slab_l, 256);
         }
         keep_pb = true;
         return pb_per_layer;
+    }
+
+    fn computePlannedMoeRamBytesForRank(
+        allocator: std.mem.Allocator,
+        sref: *const hix2pack.Hix2PackStream,
+        mm_opt: ?[]const u8,
+        mc: *const model_config.ModelConfig,
+        tp_world: u32,
+        tp_rank: u32,
+        streamed_pb_opt: ?[]const usize,
+        pager_cfg_plan: expert_pager.MoeOffloadConfig,
+        sh: types.Qwen4ShardingPlan,
+        moe_offload_ram_slots_per_layer: usize,
+    ) !u64 {
+        const num_layers: usize = @intCast(mc.num_hidden_layers);
+        if (streamed_pb_opt) |pb| {
+            return try expert_pager.MoeExpertPager.computePlannedRamBytes(
+                allocator,
+                num_layers,
+                @intCast(mc.n_routed_experts),
+                pb,
+                pager_cfg_plan,
+            );
+        }
+        if (try measureStreamedPageBytesForConfig(allocator, sref, mm_opt, mc, tp_world, tp_rank)) |measured_pb| {
+            defer allocator.free(measured_pb);
+            return try expert_pager.MoeExpertPager.computePlannedRamBytes(
+                allocator,
+                num_layers,
+                @intCast(mc.n_routed_experts),
+                measured_pb,
+                pager_cfg_plan,
+            );
+        }
+        const full_w = types.computeWeightVramBytesTpEx(sref.entries, mc.n_routed_experts, false, tp_world, sh.shard_qsa_kv, sh.hc_sharded);
+        const off_w = types.computeWeightVramBytesTpEx(sref.entries, mc.n_routed_experts, true, tp_world, sh.shard_qsa_kv, sh.hc_sharded);
+        const tot_exp = full_w -| off_w;
+        const non_inc = pager_cfg_plan.resolveNonInclusive();
+        const vram_cap_bytes = @as(u64, pager_cfg_plan.vram_budget_mb) * 1024 * 1024;
+        if (moe_offload_ram_slots_per_layer > 0 and mc.n_routed_experts > 0) {
+            const frac = @min(@as(u64, moe_offload_ram_slots_per_layer), @as(u64, @intCast(mc.n_routed_experts)));
+            return (tot_exp * frac) / @as(u64, @intCast(mc.n_routed_experts));
+        }
+        if (pager_cfg_plan.ram_budget_mb > 0) {
+            const req = @as(u64, pager_cfg_plan.ram_budget_mb) * 1024 * 1024;
+            if (non_inc) return @min(tot_exp -| vram_cap_bytes, req);
+            return @min(tot_exp, @max(req, vram_cap_bytes));
+        }
+        return if (non_inc) (tot_exp -| vram_cap_bytes) else tot_exp;
+    }
+
+    fn measureStreamedV5PageBytesFromStream(
+        allocator: std.mem.Allocator,
+        sref: *const hix2pack.Hix2PackStream,
+        mm_opt: ?[]const u8,
+        num_layers: usize,
+        n_exp: usize,
+        blob_ext: []const u8,
+    ) !?[]usize {
+        return try measureStreamedPageBytesImpl(allocator, sref, mm_opt, num_layers, n_exp, null, null, 1, blob_ext, false);
     }
 
     fn readI64Array(self: *const Qwen4Weights, name: []const u8) ![]i64 {
@@ -2308,28 +2912,19 @@ pub const Qwen4Weights = struct {
         };
         const moe_planned_ram_bytes: u64 = if (!offload_moe)
             0
-        else if (streamed_pb_per_layer) |pb|
-            try expert_pager.MoeExpertPager.computePlannedRamBytes(
+        else
+            try computePlannedMoeRamBytesForRank(
                 allocator,
-                num_layers,
-                @intCast(mc.n_routed_experts),
-                pb,
+                &stream,
+                mapped_pack,
+                &mc,
+                tp_world,
+                tp_rank,
+                streamed_pb_per_layer,
                 pager_cfg_plan,
-            )
-        else blk_mram: {
-            const full_w = types.computeWeightVramBytesTpEx(stream.entries, mc.n_routed_experts, false, tp_world, sh.shard_qsa_kv, sh.hc_sharded);
-            const off_w = types.computeWeightVramBytesTpEx(stream.entries, mc.n_routed_experts, true, tp_world, sh.shard_qsa_kv, sh.hc_sharded);
-            const tot_exp = full_w -| off_w;
-            if (cfg.moe_offload_ram_slots_per_layer > 0 and mc.n_routed_experts > 0) {
-                const frac = @min(@as(u64, cfg.moe_offload_ram_slots_per_layer), @as(u64, @intCast(mc.n_routed_experts)));
-                break :blk_mram (tot_exp * frac) / @as(u64, @intCast(mc.n_routed_experts));
-            }
-            if (cfg.moe_offload_ram_mb > 0) {
-                const req = @as(u64, cfg.moe_offload_ram_mb) * 1024 * 1024;
-                break :blk_mram @min(tot_exp, @max(req, @as(u64, cfg.moe_offload_vram_mb) * 1024 * 1024));
-            }
-            break :blk_mram tot_exp;
-        };
+                sh,
+                cfg.moe_offload_ram_slots_per_layer,
+            );
 
         var ple_total_bytes: u64 = 0;
         for (stream.entries) |ent| {

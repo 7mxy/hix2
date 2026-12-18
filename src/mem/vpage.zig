@@ -57,12 +57,14 @@ pub const Stats = struct {
     prefetches_issued: u64 = 0,
     evictions_clean: u64 = 0,
     evictions_dirty_d2h: u64 = 0,
+    evictions_demote_d2h: u64 = 0,
     evictions_disk: u64 = 0,
     bytes_h2d: u64 = 0,
     bytes_d2h: u64 = 0,
     bytes_disk_read: u64 = 0,
     bytes_disk_write: u64 = 0,
     sdma_transfers: u64 = 0,
+    ram_slabs_released: u64 = 0,
 };
 
 pub const PoolConfig = struct {
@@ -80,6 +82,7 @@ pub const PoolConfig = struct {
     external_vram: bool = false,
     initial_slot_vas: ?[]const u64 = null,
     sdma_lane: hal.SdmaLane = .bulk,
+    non_inclusive: bool = false,
 };
 
 pub const DISK_ALIGN: usize = 4096;
@@ -326,6 +329,13 @@ pub const VirtualPagePool = struct {
         seq: u64,
     };
 
+    const PendingSwap = struct {
+        promote_pid: PageId,
+        victim_pid: PageId,
+        rslot: u32,
+        was_dirty: bool,
+    };
+
     allocator: std.mem.Allocator,
     device: ?hal.DeviceHAL,
     q_copy: ?hal.QueueHandle,
@@ -341,6 +351,10 @@ pub const VirtualPagePool = struct {
     io_ring: ?DirectIoRing = null,
     host_vram_emu: ?[]u8 = null,
     host_ram_emu: ?[]align(DISK_ALIGN) u8 = null,
+    swap_buf: ?hal.GpuBuf = null,
+    swap_emu: ?[]u8 = null,
+    swap_sig: ?hal.Signal = null,
+    swap_pending: ?PendingSwap = null,
 
     entries: []PageEntry,
     vram_slots: []VramSlotMeta,
@@ -490,6 +504,21 @@ pub const VirtualPagePool = struct {
 
     pub fn deinit(self: *VirtualPagePool) void {
         self.drainAll() catch {};
+        if (self.device) |dev| {
+            if (self.swap_sig) |sig| {
+                dev.freeSignal(self.cfg.dev_idx, sig);
+                self.swap_sig = null;
+            }
+            for (self.inflight_pages.items) |pid| {
+                if (self.entries[pid].inflight_sig) |sig| {
+                    dev.freeSignal(self.cfg.dev_idx, sig);
+                    self.entries[pid].inflight_sig = null;
+                }
+            }
+            for (self.inflight_batches.items) |b| {
+                dev.freeSignal(self.cfg.dev_idx, b.sig);
+            }
+        }
         if (self.io_ring) |*ir| ir.deinit();
         self.inflight_pages.deinit(self.allocator);
         self.inflight_batches.deinit(self.allocator);
@@ -501,10 +530,12 @@ pub const VirtualPagePool = struct {
         self.scratch_wait_sigs.deinit(self.allocator);
         self.scratch_sdma_segs.deinit(self.allocator);
         if (self.device) |dev| {
+            if (self.swap_buf) |sb| dev.freeMem(sb);
             if (self.blit_desc_buf) |db| dev.freeMem(db);
             if (self.ram_buf) |rb| dev.freeMem(rb);
             if (self.vram_buf) |vb| dev.freeMem(vb);
         } else {
+            if (self.swap_emu) |se| self.allocator.free(se);
             if (self.host_ram_emu) |hr| self.allocator.free(hr);
             if (self.host_vram_emu) |hv| self.allocator.free(hv);
         }
@@ -590,6 +621,34 @@ pub const VirtualPagePool = struct {
         const e = self.entries[page_id];
         if (e.ram_slot == NONE or e.transfer != .idle) return 0;
         return self.ramSlotVa(e.ram_slot);
+    }
+
+    pub fn allocFreeVramSlot(self: *VirtualPagePool) !u32 {
+        if (self.vram_free_len == 0) return error.OutOfMemory;
+        self.vram_free_len -= 1;
+        return self.vram_free[self.vram_free_len];
+    }
+
+    pub fn freeVramSlotRaw(self: *VirtualPagePool, slot: u32) void {
+        if (slot == NONE or slot >= self.max_vram_slots) return;
+        self.slruUnlink(slot);
+        self.vram_slots[slot] = .{};
+        std.debug.assert(self.vram_free_len < self.max_vram_slots);
+        self.vram_free[self.vram_free_len] = slot;
+        self.vram_free_len += 1;
+    }
+
+    pub fn bindVramPage(self: *VirtualPagePool, page_id: PageId, vram_slot: u32) void {
+        std.debug.assert(page_id < self.cfg.num_pages and vram_slot < self.max_vram_slots);
+        const e = &self.entries[page_id];
+        e.tier = .vram;
+        e.transfer = .idle;
+        e.dirty = false;
+        e.vram_slot = vram_slot;
+        self.vram_slots[vram_slot].page_id = page_id;
+        if (self.vram_slots[vram_slot].seg == .none) {
+            self.slruInsertProbHead(vram_slot);
+        }
     }
 
     pub fn allocRamSlot(self: *VirtualPagePool) !u32 {
@@ -752,6 +811,48 @@ pub const VirtualPagePool = struct {
     // Async Transfer Tracking & Completion
     // -----------------------------------------------------------------------
 
+    fn releaseRamSlabOnPromote(self: *VirtualPagePool, e: *PageEntry) void {
+        if (!self.cfg.non_inclusive or e.ram_slot == NONE) return;
+        self.freeRamSlot(e.ram_slot);
+        e.ram_slot = NONE;
+        self.stats.ram_slabs_released += 1;
+    }
+
+    fn finishH2dPage(self: *VirtualPagePool, page_id: PageId) void {
+        const e = &self.entries[page_id];
+        e.transfer = .idle;
+        e.tier = .vram;
+        if (e.vram_slot != NONE and self.vram_slots[e.vram_slot].seg == .none) {
+            self.slruInsertProbHead(e.vram_slot);
+        }
+        if (self.swap_pending) |sp| {
+            if (sp.promote_pid == page_id) {
+                const sb_slice = self.swap_buf.?.host_ptr.?[0..self.cfg.page_bytes];
+                @memcpy(self.ramSlotSlice(sp.rslot).?, sb_slice);
+                e.ram_slot = NONE;
+                const ve = &self.entries[sp.victim_pid];
+                ve.vram_slot = NONE;
+                ve.ram_slot = sp.rslot;
+                ve.tier = .ram;
+                ve.transfer = .idle;
+                ve.dirty = false;
+                if (sp.was_dirty) {
+                    self.stats.evictions_dirty_d2h += 1;
+                } else {
+                    self.stats.evictions_clean += 1;
+                    self.stats.evictions_demote_d2h += 1;
+                }
+                self.stats.bytes_d2h += self.cfg.page_bytes;
+                self.stats.misses_h2d += 1;
+                self.stats.bytes_h2d += self.cfg.page_bytes;
+                self.stats.ram_slabs_released += 1;
+                self.swap_pending = null;
+                return;
+            }
+        }
+        self.releaseRamSlabOnPromote(e);
+    }
+
     fn completeTransfer(self: *VirtualPagePool, page_id: PageId) void {
         const e = &self.entries[page_id];
         if (e.inflight_sig) |sig| {
@@ -759,13 +860,7 @@ pub const VirtualPagePool = struct {
             e.inflight_sig = null;
         }
         switch (e.transfer) {
-            .h2d => {
-                e.transfer = .idle;
-                e.tier = .vram;
-                if (e.vram_slot != NONE and self.vram_slots[e.vram_slot].seg == .none) {
-                    self.slruInsertProbHead(e.vram_slot);
-                }
-            },
+            .h2d => self.finishH2dPage(page_id),
             .d2h => {
                 e.transfer = .idle;
                 const slot = e.vram_slot;
@@ -791,11 +886,7 @@ pub const VirtualPagePool = struct {
             e.inflight_sig = null;
             e.inflight_batch_id = NONE;
             if (e.transfer == .h2d) {
-                e.transfer = .idle;
-                e.tier = .vram;
-                if (e.vram_slot != NONE and self.vram_slots[e.vram_slot].seg == .none) {
-                    self.slruInsertProbHead(e.vram_slot);
-                }
+                self.finishH2dPage(pid);
             }
         }
         if (b.page_count > 0) {
@@ -835,7 +926,7 @@ pub const VirtualPagePool = struct {
         return .{ .dev_idx = self.cfg.dev_idx, .idx = std.math.maxInt(usize) };
     }
 
-    fn waitBatchTransfer(self: *VirtualPagePool, batch_idx: usize) !void {
+    fn waitBatchTransfer(self: *VirtualPagePool, batch_idx: usize) hal.Error!void {
         if (self.device) |dev| {
             const q = self.waitQueueHandle(dev);
             var sig = self.inflight_batches.items[batch_idx].sig;
@@ -861,6 +952,12 @@ pub const VirtualPagePool = struct {
     /// Reaps any finished async H2D/D2H transfers without blocking.
     pub fn pollCompletions(self: *VirtualPagePool) void {
         const dev = self.device orelse return;
+        if (self.swap_sig) |*sig| {
+            if (dev.pollSignal(sig)) {
+                dev.freeSignal(self.cfg.dev_idx, sig.*);
+                self.swap_sig = null;
+            }
+        }
         var i: usize = 0;
         while (i < self.inflight_pages.items.len) {
             const pid = self.inflight_pages.items[i];
@@ -888,7 +985,16 @@ pub const VirtualPagePool = struct {
         }
     }
 
-    fn waitPageTransfer(self: *VirtualPagePool, page_id: PageId) !void {
+    fn flushPendingSwapIfVictim(self: *VirtualPagePool, pid: PageId) hal.Error!void {
+        if (self.swap_pending) |sp| {
+            if (sp.victim_pid == pid) {
+                try self.waitPageTransfer(sp.promote_pid);
+            }
+        }
+    }
+
+    fn waitPageTransfer(self: *VirtualPagePool, page_id: PageId) hal.Error!void {
+        try self.flushPendingSwapIfVictim(page_id);
         const e = &self.entries[page_id];
         if (e.transfer == .idle) return;
         if (e.inflight_sig == null and e.inflight_batch_id != NONE) {
@@ -911,6 +1017,14 @@ pub const VirtualPagePool = struct {
     }
 
     pub fn drainAll(self: *VirtualPagePool) !void {
+        if (self.swap_sig) |*sig| {
+            if (self.device) |dev| {
+                const q = self.waitQueueHandle(dev);
+                try dev.waitSignal(q, sig, 30_000_000_000);
+                dev.freeSignal(self.cfg.dev_idx, sig.*);
+            }
+            self.swap_sig = null;
+        }
         while (self.inflight_pages.items.len > 0) {
             const pid = self.inflight_pages.items[self.inflight_pages.items.len - 1];
             try self.waitPageTransfer(pid);
@@ -982,6 +1096,26 @@ pub const VirtualPagePool = struct {
         return null;
     }
 
+    fn waitOneInflightH2d(self: *VirtualPagePool) !bool {
+        for (self.inflight_pages.items) |pid| {
+            if (self.entries[pid].transfer == .h2d) {
+                try self.waitPageTransfer(pid);
+                return true;
+            }
+        }
+        if (self.inflight_batches.items.len > 0) {
+            try self.waitBatchTransfer(0);
+            return true;
+        }
+        return false;
+    }
+
+    fn canReclaimSlotInNonInclusive(self: *const VirtualPagePool, e: PageEntry) bool {
+        if (e.ram_slot != NONE) return true;
+        if (e.has_disk and self.cfg.disk_fd != null) return true;
+        return self.cfg.non_inclusive and (self.ram_free_len > 0 or self.cfg.disk_fd != null);
+    }
+
     /// Reclaims one clean unpinned VRAM slot VA so a shared slab allocator can transfer
     /// capacity to a hotter layer. Returns `null` if reclaiming would breach pins/dirty/min floor.
     pub fn reclaimOneCleanSlot(self: *VirtualPagePool) !?u64 {
@@ -1000,7 +1134,7 @@ pub const VirtualPagePool = struct {
                     const pid = m.page_id;
                     if (pid != NONE) {
                         const e = self.entries[pid];
-                        if (e.pin_count == 0 and e.transfer == .idle and !e.dirty and (e.ram_slot != NONE or (e.has_disk and self.cfg.disk_fd != null))) {
+                        if (e.pin_count == 0 and e.transfer == .idle and !e.dirty and self.canReclaimSlotInNonInclusive(e)) {
                             probed += 1;
                             if (cand == null or e.freq < best_freq) {
                                 cand = cur;
@@ -1015,7 +1149,11 @@ pub const VirtualPagePool = struct {
             }
             const cslot = cand orelse return null;
             const victim_pid = self.vram_slots[cslot].page_id;
-            try self.evictSpecificPageToLowerTier(victim_pid, false);
+            const need_sync = self.cfg.non_inclusive and self.entries[victim_pid].ram_slot == NONE;
+            self.evictSpecificPageToLowerTierEx(victim_pid, need_sync, &.{}) catch |err| {
+                if (err == error.OutOfMemory) return null;
+                return err;
+            };
             if (self.vram_free_len == 0) return null;
         }
 
@@ -1046,24 +1184,8 @@ pub const VirtualPagePool = struct {
         self.recomputeProtCap();
     }
 
-    pub fn evictOneVramSlot(self: *VirtualPagePool) !u32 {
-        self.pollCompletions();
-
-        // Wait on an in-flight D2H if one is about to free a slot before evicting another page.
-        if (self.vram_free_len == 0) {
-            for (self.inflight_pages.items) |pid| {
-                if (self.entries[pid].transfer == .d2h) {
-                    try self.waitPageTransfer(pid);
-                    break;
-                }
-            }
-        }
-        if (self.vram_free_len > 0) {
-            self.vram_free_len -= 1;
-            return self.vram_free[self.vram_free_len];
-        }
-
-        const cand = self.findEvictCandidateInSeg(self.prob_tail) orelse
+    fn findOrDrainEvictCandidate(self: *VirtualPagePool) !u32 {
+        return self.findEvictCandidateInSeg(self.prob_tail) orelse
             self.findEvictCandidateInSeg(self.prot_tail) orelse blk: {
             // Drain an idle-able in-flight H2D transfer if all remaining pages are busy/pinned.
             var waited = false;
@@ -1081,12 +1203,235 @@ pub const VirtualPagePool = struct {
                 self.findEvictCandidateInSeg(self.prot_tail) orelse
                 return error.AllSlotsPinned;
         };
+    }
 
+    pub fn evictOneVramSlot(self: *VirtualPagePool) !u32 {
+        return self.evictOneVramSlotExcluding(&.{});
+    }
+
+    fn evictOneVramSlotExcluding(self: *VirtualPagePool, exclude_pids: []const PageId) !u32 {
+        self.pollCompletions();
+
+        // Wait on an in-flight D2H if one is about to free a slot before evicting another page.
+        if (self.vram_free_len == 0) {
+            for (self.inflight_pages.items) |pid| {
+                if (self.entries[pid].transfer == .d2h) {
+                    try self.waitPageTransfer(pid);
+                    break;
+                }
+            }
+        }
+        if (self.vram_free_len > 0) {
+            self.vram_free_len -= 1;
+            return self.vram_free[self.vram_free_len];
+        }
+
+        const cand = try self.findOrDrainEvictCandidate();
         const victim_pid = self.vram_slots[cand].page_id;
-        try self.evictSpecificPageToLowerTier(victim_pid, true);
+        try self.evictSpecificPageToLowerTierEx(victim_pid, true, exclude_pids);
         if (self.vram_free_len == 0) return error.OutOfMemory;
         self.vram_free_len -= 1;
         return self.vram_free[self.vram_free_len];
+    }
+
+    const AllocOrSwapResult = struct {
+        vslot: u32,
+        swapped: bool,
+    };
+
+    fn submitSingleCopy(self: *VirtualPagePool, dev: hal.DeviceHAL, dst_va: u64, src_va: u64, sig: *hal.Signal) !void {
+        var sent_sdma = false;
+        if (dev.sdmaSupported(self.cfg.dev_idx, self.cfg.sdma_lane)) {
+            if (dev.submitSdmaCopy(
+                self.cfg.dev_idx,
+                dst_va,
+                src_va,
+                self.cfg.page_bytes,
+                &.{},
+                sig,
+                .{ .lane = self.cfg.sdma_lane, .yield_on_gate = true },
+            )) {
+                sent_sdma = true;
+                self.stats.sdma_transfers += 1;
+            } else |err| {
+                if (err != error.Unsupported) return err;
+            }
+        }
+        if (!sent_sdma) {
+            const q = self.q_copy orelse return error.InvalidGpu;
+            try dev.submitCopyAsync(q, dst_va, src_va, self.cfg.page_bytes, sig);
+        }
+    }
+
+    fn ensureSwapBounce(self: *VirtualPagePool) !void {
+        if (self.device) |dev| {
+            if (self.swap_sig) |*sig| {
+                const q = self.waitQueueHandle(dev);
+                try dev.waitSignal(q, sig, 30_000_000_000);
+                dev.freeSignal(self.cfg.dev_idx, sig.*);
+                self.swap_sig = null;
+            }
+            if (self.swap_pending) |sp| {
+                try self.waitPageTransfer(sp.promote_pid);
+            }
+            if (self.swap_buf == null) {
+                self.swap_buf = try dev.allocMem(self.cfg.dev_idx, self.cfg.page_bytes, .host_pinned);
+            }
+        } else {
+            if (self.swap_emu == null) {
+                self.swap_emu = try self.allocator.alloc(u8, self.cfg.page_bytes);
+            }
+        }
+    }
+
+    /// Exact-fit non-inclusive swap when `ram_free_len == 0` and `disk_fd == null`:
+    /// exchanges `promote_pid` (in `rslot`) with `victim_vslot` via a 1-page bounce slab
+    /// without allocating any extra persistent RAM slots.
+    fn swapPromoteWithEvict(self: *VirtualPagePool, promote_pid: PageId, victim_vslot: u32) !void {
+        try self.ensureSwapBounce();
+
+        const victim_pid = self.vram_slots[victim_vslot].page_id;
+        std.debug.assert(victim_pid != NONE and victim_pid != promote_pid);
+        const ve = &self.entries[victim_pid];
+        const pe = &self.entries[promote_pid];
+        std.debug.assert(ve.pin_count == 0 and ve.transfer == .idle);
+        std.debug.assert(pe.ram_slot != NONE and pe.transfer == .idle);
+        const rslot = pe.ram_slot;
+
+        if (self.device) |dev| {
+            const sb = self.swap_buf.?;
+            _ = sb.host_ptr orelse return error.Unsupported;
+            const q_wait = self.waitQueueHandle(dev);
+            try self.inflight_pages.ensureUnusedCapacity(self.allocator, 1);
+
+            // Copy 1 only reads `victim_vslot` into the bounce slab, so leave SLRU and
+            // page metadata intact until Copy 2 begins; if waitSignal fails after submit,
+            // keep `swap_sig` tracked on `self` instead of freeing an in-flight signal.
+            var sig = try dev.allocSignal(self.cfg.dev_idx);
+            self.submitSingleCopy(dev, sb.va, self.vramSlotVa(victim_vslot), &sig) catch |err| {
+                dev.freeSignal(self.cfg.dev_idx, sig);
+                return err;
+            };
+            self.swap_sig = sig;
+            try dev.waitSignal(q_wait, &self.swap_sig.?, 30_000_000_000);
+            dev.freeSignal(self.cfg.dev_idx, self.swap_sig.?);
+            self.swap_sig = null;
+
+            // Copy 2 overwrites `victim_vslot` from `rslot`. Track it as an in-flight H2D
+            // on `promote_pid` with `swap_pending` so a wait failure neither leaks `sig2`
+            // nor exposes stale victim metadata in `victim_vslot`.
+            var sig2 = try dev.allocSignal(self.cfg.dev_idx);
+            self.submitSingleCopy(dev, self.vramSlotVa(victim_vslot), self.ramSlotVa(rslot), &sig2) catch |err| {
+                dev.freeSignal(self.cfg.dev_idx, sig2);
+                return err;
+            };
+
+            const was_dirty = ve.dirty;
+            self.slruUnlink(victim_vslot);
+            ve.vram_slot = NONE;
+            ve.tier = if (ve.has_disk) .disk else .none;
+            ve.transfer = .idle;
+
+            pe.vram_slot = victim_vslot;
+            pe.transfer = .h2d;
+            pe.inflight_sig = sig2;
+            self.vram_slots[victim_vslot] = .{ .page_id = promote_pid };
+            self.inflight_pages.appendAssumeCapacity(promote_pid);
+            self.swap_pending = .{
+                .promote_pid = promote_pid,
+                .victim_pid = victim_pid,
+                .rslot = rslot,
+                .was_dirty = was_dirty,
+            };
+
+            try self.waitPageTransfer(promote_pid);
+        } else {
+            self.slruUnlink(victim_vslot);
+            const se = self.swap_emu.?;
+            @memcpy(se, self.vramSlotEmuSlice(victim_vslot).?);
+            @memcpy(self.vramSlotEmuSlice(victim_vslot).?, self.ramSlotSlice(rslot).?);
+            @memcpy(self.ramSlotSlice(rslot).?, se);
+
+            const was_dirty = ve.dirty;
+            ve.vram_slot = NONE;
+            ve.ram_slot = rslot;
+            ve.tier = .ram;
+            ve.transfer = .idle;
+            ve.dirty = false;
+
+            pe.ram_slot = NONE;
+            pe.vram_slot = victim_vslot;
+            pe.tier = .vram;
+            pe.transfer = .idle;
+
+            self.vram_slots[victim_vslot] = .{ .page_id = promote_pid };
+            self.slruInsertProbHead(victim_vslot);
+
+            if (was_dirty) {
+                self.stats.evictions_dirty_d2h += 1;
+            } else {
+                self.stats.evictions_clean += 1;
+                self.stats.evictions_demote_d2h += 1;
+            }
+            self.stats.bytes_d2h += self.cfg.page_bytes;
+            self.stats.misses_h2d += 1;
+            self.stats.bytes_h2d += self.cfg.page_bytes;
+            self.stats.ram_slabs_released += 1;
+        }
+    }
+
+    fn allocOrSwapVramSlotForPage(
+        self: *VirtualPagePool,
+        promote_pid: PageId,
+        exclude_pids: []const PageId,
+    ) !AllocOrSwapResult {
+        if (self.vram_free_len > 0) {
+            self.vram_free_len -= 1;
+            return .{ .vslot = self.vram_free[self.vram_free_len], .swapped = false };
+        }
+        self.pollCompletions();
+        if (self.vram_free_len == 0) {
+            for (self.inflight_pages.items) |pid| {
+                if (self.entries[pid].transfer == .d2h) {
+                    try self.waitPageTransfer(pid);
+                    break;
+                }
+            }
+        }
+        if (self.vram_free_len > 0) {
+            self.vram_free_len -= 1;
+            return .{ .vslot = self.vram_free[self.vram_free_len], .swapped = false };
+        }
+
+        if (self.cfg.non_inclusive and self.ram_free_len == 0) {
+            _ = try self.waitOneInflightH2d();
+            if (self.vram_free_len > 0) {
+                self.vram_free_len -= 1;
+                return .{ .vslot = self.vram_free[self.vram_free_len], .swapped = false };
+            }
+        }
+
+        const cand = try self.findOrDrainEvictCandidate();
+        const victim_pid = self.vram_slots[cand].page_id;
+        const ve = &self.entries[victim_pid];
+
+        if (self.cfg.non_inclusive and self.ram_free_len == 0) {
+            if (self.cfg.disk_fd != null) {
+                try self.reclaimCleanRamSlotExcluding(exclude_pids);
+            }
+            if (self.ram_free_len == 0 and ve.ram_slot == NONE and !(ve.has_disk and self.cfg.disk_fd != null)) {
+                const pe = &self.entries[promote_pid];
+                if (pe.ram_slot != NONE and pe.transfer == .idle) {
+                    try self.swapPromoteWithEvict(promote_pid, cand);
+                    return .{ .vslot = cand, .swapped = true };
+                }
+            }
+        }
+
+        try self.evictSpecificPageToLowerTierEx(victim_pid, true, exclude_pids);
+        if (self.vram_free_len == 0) return error.OutOfMemory;
+        self.vram_free_len -= 1;
+        return .{ .vslot = self.vram_free[self.vram_free_len], .swapped = false };
     }
 
     fn allocOrEvictVramSlot(self: *VirtualPagePool) !u32 {
@@ -1097,69 +1442,66 @@ pub const VirtualPagePool = struct {
         return self.evictOneVramSlot();
     }
 
-    fn evictSpecificPageToLowerTier(self: *VirtualPagePool, page_id: PageId, sync_wait: bool) !void {
+    fn dropCleanVramToLowerTier(self: *VirtualPagePool, page_id: PageId, vslot: u32, next_tier: Tier) void {
         const e = &self.entries[page_id];
-        if (e.pin_count > 0) return error.PagePinned;
-        if (e.transfer != .idle) try self.waitPageTransfer(page_id);
-        if (e.tier != .vram or e.vram_slot == NONE) return;
+        self.slruUnlink(vslot);
+        self.vram_slots[vslot] = .{};
+        self.vram_free[self.vram_free_len] = vslot;
+        self.vram_free_len += 1;
+        e.vram_slot = NONE;
+        e.tier = next_tier;
+        self.stats.evictions_clean += 1;
+    }
 
-        const vslot = e.vram_slot;
-        if (!e.dirty and e.ram_slot != NONE) {
-            self.slruUnlink(vslot);
-            self.vram_slots[vslot] = .{};
-            self.vram_free[self.vram_free_len] = vslot;
-            self.vram_free_len += 1;
-            e.vram_slot = NONE;
-            e.tier = .ram;
-            self.stats.evictions_clean += 1;
-            return;
-        }
-        if (!e.dirty and e.has_disk and self.cfg.disk_fd != null) {
-            self.slruUnlink(vslot);
-            self.vram_slots[vslot] = .{};
-            self.vram_free[self.vram_free_len] = vslot;
-            self.vram_free_len += 1;
-            e.vram_slot = NONE;
-            e.tier = .disk;
-            self.stats.evictions_clean += 1;
-            return;
-        }
-
-        const rslot = if (e.ram_slot != NONE) e.ram_slot else try self.allocRamSlot();
-        e.ram_slot = rslot;
-        e.dirty = false;
-        self.stats.evictions_dirty_d2h += 1;
-        self.stats.bytes_d2h += self.cfg.page_bytes;
+    fn startD2hDemote(
+        self: *VirtualPagePool,
+        page_id: PageId,
+        vslot: u32,
+        rslot: u32,
+        owns_new_rslot: bool,
+        sync_wait: bool,
+        is_dirty_evict: bool,
+    ) !void {
+        const e = &self.entries[page_id];
 
         if (self.device) |dev| {
+            var committed = false;
+            errdefer if (!committed and owns_new_rslot) self.freeRamSlot(rslot);
+
             var sig = try dev.allocSignal(self.cfg.dev_idx);
-            errdefer dev.freeSignal(self.cfg.dev_idx, sig);
-            var sent_sdma = false;
-            if (dev.sdmaSupported(self.cfg.dev_idx, self.cfg.sdma_lane)) {
-                if (dev.submitSdmaCopy(
-                    self.cfg.dev_idx,
-                    self.ramSlotVa(rslot),
-                    self.vramSlotVa(vslot),
-                    self.cfg.page_bytes,
-                    &.{},
-                    &sig,
-                    .{ .lane = self.cfg.sdma_lane, .yield_on_gate = true },
-                )) {
-                    sent_sdma = true;
-                    self.stats.sdma_transfers += 1;
-                } else |err| {
-                    if (err != error.Unsupported) return err;
-                }
-            }
-            if (!sent_sdma) {
-                const q = self.q_copy orelse return error.InvalidGpu;
-                try dev.submitCopyAsync(q, self.ramSlotVa(rslot), self.vramSlotVa(vslot), self.cfg.page_bytes, &sig);
-            }
+            errdefer if (!committed) dev.freeSignal(self.cfg.dev_idx, sig);
+
+            try self.inflight_pages.ensureUnusedCapacity(self.allocator, 1);
+            try self.submitSingleCopy(dev, self.ramSlotVa(rslot), self.vramSlotVa(vslot), &sig);
+
+            // Once submitSingleCopy succeeds the D2H write into `rslot` is in
+            // flight; keep `rslot` and `sig` attached to `e` even if a later
+            // wait fails so deinit/drain can clean up without UAF.
+            committed = true;
+            e.ram_slot = rslot;
+            e.dirty = false;
             e.transfer = .d2h;
             e.inflight_sig = sig;
-            try self.inflight_pages.append(self.allocator, page_id);
+            self.inflight_pages.appendAssumeCapacity(page_id);
+            if (is_dirty_evict) {
+                self.stats.evictions_dirty_d2h += 1;
+            } else {
+                self.stats.evictions_clean += 1;
+                self.stats.evictions_demote_d2h += 1;
+            }
+            self.stats.bytes_d2h += self.cfg.page_bytes;
             if (sync_wait) try self.waitPageTransfer(page_id);
         } else {
+            e.ram_slot = rslot;
+            e.dirty = false;
+            if (is_dirty_evict) {
+                self.stats.evictions_dirty_d2h += 1;
+            } else {
+                self.stats.evictions_clean += 1;
+                self.stats.evictions_demote_d2h += 1;
+            }
+            self.stats.bytes_d2h += self.cfg.page_bytes;
+
             const src = self.vramSlotEmuSlice(vslot).?;
             const dst = self.ramSlotSlice(rslot).?;
             @memcpy(dst, src);
@@ -1172,6 +1514,60 @@ pub const VirtualPagePool = struct {
         }
     }
 
+    fn evictSpecificPageToLowerTier(self: *VirtualPagePool, page_id: PageId, sync_wait: bool) !void {
+        return self.evictSpecificPageToLowerTierEx(page_id, sync_wait, &.{});
+    }
+
+    fn evictSpecificPageToLowerTierEx(
+        self: *VirtualPagePool,
+        page_id: PageId,
+        sync_wait: bool,
+        exclude_pids: []const PageId,
+    ) !void {
+        try self.flushPendingSwapIfVictim(page_id);
+        const e = &self.entries[page_id];
+        if (e.pin_count > 0) return error.PagePinned;
+        if (e.transfer != .idle) try self.waitPageTransfer(page_id);
+        if (e.tier != .vram or e.vram_slot == NONE) return;
+
+        const vslot = e.vram_slot;
+        if (!e.dirty and e.ram_slot != NONE) {
+            self.dropCleanVramToLowerTier(page_id, vslot, .ram);
+            return;
+        }
+
+        if (self.cfg.non_inclusive) {
+            if (self.ram_free_len == 0) {
+                self.pollCompletions();
+                if (self.ram_free_len == 0 and self.cfg.disk_fd != null) {
+                    try self.reclaimCleanRamSlotExcluding(exclude_pids);
+                }
+                if (self.ram_free_len == 0) {
+                    _ = try self.waitOneInflightH2d();
+                }
+            }
+            if (self.ram_free_len > 0) {
+                const rslot = try self.allocRamSlot();
+                try self.startD2hDemote(page_id, vslot, rslot, true, sync_wait, e.dirty);
+                return;
+            }
+            if (!e.dirty and e.has_disk and self.cfg.disk_fd != null) {
+                self.dropCleanVramToLowerTier(page_id, vslot, .disk);
+                return;
+            }
+            return error.OutOfMemory;
+        }
+
+        if (!e.dirty and e.has_disk and self.cfg.disk_fd != null) {
+            self.dropCleanVramToLowerTier(page_id, vslot, .disk);
+            return;
+        }
+
+        const owns_new_rslot = (e.ram_slot == NONE);
+        const rslot = if (!owns_new_rslot) e.ram_slot else try self.allocRamSlot();
+        try self.startD2hDemote(page_id, vslot, rslot, owns_new_rslot, sync_wait, true);
+    }
+
     pub fn demoteToRam(self: *VirtualPagePool, page_id: PageId) !void {
         std.debug.assert(page_id < self.cfg.num_pages);
         try self.evictSpecificPageToLowerTier(page_id, false);
@@ -1180,6 +1576,7 @@ pub const VirtualPagePool = struct {
     pub fn demoteRamToDisk(self: *VirtualPagePool, page_id: PageId, disk_offset: ?u64) !void {
         std.debug.assert(page_id < self.cfg.num_pages);
         const fd = self.cfg.disk_fd orelse return error.Unsupported;
+        try self.flushPendingSwapIfVictim(page_id);
         const e = &self.entries[page_id];
         if (e.transfer != .idle) try self.waitPageTransfer(page_id);
         if (e.ram_slot == NONE) return error.InvalidArgs;
@@ -1271,6 +1668,7 @@ pub const VirtualPagePool = struct {
     pub fn prefetchH2D(self: *VirtualPagePool, page_id: PageId) !bool {
         std.debug.assert(page_id < self.cfg.num_pages);
         self.pollCompletions();
+        try self.flushPendingSwapIfVictim(page_id);
         const e = &self.entries[page_id];
         if (e.tier == .vram and e.transfer == .idle) return false;
         if (e.transfer == .h2d) return false;
@@ -1281,7 +1679,12 @@ pub const VirtualPagePool = struct {
             try self.stageDiskToRam(page_id);
         }
 
-        const vslot = try self.allocOrEvictVramSlot();
+        const alloc_res = try self.allocOrSwapVramSlotForPage(page_id, &.{page_id});
+        if (alloc_res.swapped) {
+            self.stats.prefetches_issued += 1;
+            return true;
+        }
+        const vslot = alloc_res.vslot;
         errdefer {
             self.vram_slots[vslot] = .{};
             self.vram_free[self.vram_free_len] = vslot;
@@ -1297,35 +1700,13 @@ pub const VirtualPagePool = struct {
         if (self.device) |dev| {
             var sig = try dev.allocSignal(self.cfg.dev_idx);
             errdefer dev.freeSignal(self.cfg.dev_idx, sig);
-            var sent_sdma = false;
-            if (dev.sdmaSupported(self.cfg.dev_idx, self.cfg.sdma_lane)) {
-                if (dev.submitSdmaCopy(
-                    self.cfg.dev_idx,
-                    self.vramSlotVa(vslot),
-                    self.ramSlotVa(e.ram_slot),
-                    self.cfg.page_bytes,
-                    &.{},
-                    &sig,
-                    .{ .lane = self.cfg.sdma_lane, .yield_on_gate = true },
-                )) {
-                    sent_sdma = true;
-                    self.stats.sdma_transfers += 1;
-                } else |err| {
-                    if (err != error.Unsupported) return err;
-                }
-            }
-            if (!sent_sdma) {
-                const q = self.q_copy orelse return error.InvalidGpu;
-                try dev.submitCopyAsync(q, self.vramSlotVa(vslot), self.ramSlotVa(e.ram_slot), self.cfg.page_bytes, &sig);
-            }
+            try self.submitSingleCopy(dev, self.vramSlotVa(vslot), self.ramSlotVa(e.ram_slot), &sig);
             e.transfer = .h2d;
             e.inflight_sig = sig;
             try self.inflight_pages.append(self.allocator, page_id);
         } else {
             @memcpy(self.vramSlotEmuSlice(vslot).?, self.ramSlotSlice(e.ram_slot).?);
-            e.tier = .vram;
-            e.transfer = .idle;
-            self.slruInsertProbHead(vslot);
+            self.finishH2dPage(page_id);
         }
         return true;
     }
@@ -1335,6 +1716,7 @@ pub const VirtualPagePool = struct {
     pub fn ensureResident(self: *VirtualPagePool, page_id: PageId, q_compute: ?hal.QueueHandle) !u64 {
         std.debug.assert(page_id < self.cfg.num_pages);
         self.pollCompletions();
+        try self.flushPendingSwapIfVictim(page_id);
         const e = &self.entries[page_id];
 
         if (e.transfer == .d2h) {
@@ -1586,6 +1968,7 @@ pub const VirtualPagePool = struct {
             self.pollCompletions();
             for (page_ids) |pid| {
                 std.debug.assert(pid < self.cfg.num_pages);
+                try self.flushPendingSwapIfVictim(pid);
                 if (self.entries[pid].transfer == .d2h) {
                     try self.waitPageTransfer(pid);
                 }
@@ -1660,6 +2043,7 @@ pub const VirtualPagePool = struct {
         self.pollCompletions();
         for (page_ids) |pid| {
             std.debug.assert(pid < self.cfg.num_pages);
+            try self.flushPendingSwapIfVictim(pid);
             if (self.entries[pid].transfer == .d2h) {
                 try self.waitPageTransfer(pid);
             }
@@ -1699,7 +2083,16 @@ pub const VirtualPagePool = struct {
             }
             if (e.ram_slot == NONE) return error.InvalidArgs;
 
-            const vslot = try self.allocOrEvictVramSlot();
+            const alloc_res = try self.allocOrSwapVramSlotForPage(pid, page_ids);
+            if (alloc_res.swapped) {
+                if (!is_scan) {
+                    self.bumpFrequency(pid);
+                }
+                self.stats.demand_misses += 1;
+                out_vas[i] = self.vramSlotVa(alloc_res.vslot);
+                continue;
+            }
+            const vslot = alloc_res.vslot;
             if (self.device != null) {
                 errdefer {
                     self.vram_slots[vslot] = .{};
@@ -1714,14 +2107,14 @@ pub const VirtualPagePool = struct {
                     .nbytes = self.cfg.page_bytes,
                     .flags = 0,
                 });
+                e.vram_slot = vslot;
+                self.vram_slots[vslot].page_id = pid;
             } else {
                 @memcpy(self.vramSlotEmuSlice(vslot).?, self.ramSlotSlice(e.ram_slot).?);
-                e.tier = .vram;
-                e.transfer = .idle;
-                self.slruInsertProbHead(vslot);
+                e.vram_slot = vslot;
+                self.vram_slots[vslot].page_id = pid;
+                self.finishH2dPage(pid);
             }
-            e.vram_slot = vslot;
-            self.vram_slots[vslot].page_id = pid;
             if (!is_scan) {
                 self.bumpFrequency(pid);
             }
@@ -1778,6 +2171,7 @@ pub const VirtualPagePool = struct {
 
         for (page_ids) |pid| {
             std.debug.assert(pid < self.cfg.num_pages);
+            try self.flushPendingSwapIfVictim(pid);
             if (self.entries[pid].transfer == .d2h) {
                 try self.waitPageTransfer(pid);
             }
@@ -1789,6 +2183,7 @@ pub const VirtualPagePool = struct {
         self.scratch_miss_pids.clearRetainingCapacity();
         self.scratch_miss_descs.clearRetainingCapacity();
         errdefer self.rollbackPendingH2dSlots(self.scratch_miss_pids.items);
+        var direct_started: usize = 0;
 
         for (page_ids) |pid| {
             const e = &self.entries[pid];
@@ -1797,7 +2192,13 @@ pub const VirtualPagePool = struct {
             if (e.vram_slot != NONE) continue;
             if (e.ram_slot == NONE) continue;
 
-            const vslot = try self.allocOrEvictVramSlot();
+            const alloc_res = try self.allocOrSwapVramSlotForPage(pid, page_ids);
+            if (alloc_res.swapped) {
+                self.stats.prefetches_issued += 1;
+                direct_started += 1;
+                continue;
+            }
+            const vslot = alloc_res.vslot;
             if (self.device != null) {
                 errdefer {
                     self.vram_slots[vslot] = .{};
@@ -1812,14 +2213,14 @@ pub const VirtualPagePool = struct {
                     .nbytes = self.cfg.page_bytes,
                     .flags = 0,
                 });
+                e.vram_slot = vslot;
+                self.vram_slots[vslot].page_id = pid;
             } else {
                 @memcpy(self.vramSlotEmuSlice(vslot).?, self.ramSlotSlice(e.ram_slot).?);
-                e.tier = .vram;
-                e.transfer = .idle;
-                self.slruInsertProbHead(vslot);
+                e.vram_slot = vslot;
+                self.vram_slots[vslot].page_id = pid;
+                self.finishH2dPage(pid);
             }
-            e.vram_slot = vslot;
-            self.vram_slots[vslot].page_id = pid;
             self.stats.misses_h2d += 1;
             self.stats.prefetches_issued += 1;
             self.stats.bytes_h2d += self.cfg.page_bytes;
@@ -1834,7 +2235,7 @@ pub const VirtualPagePool = struct {
                 }
             }
         }
-        return self.scratch_miss_pids.items.len;
+        return self.scratch_miss_pids.items.len + direct_started;
     }
 };
 
@@ -2424,4 +2825,442 @@ test "VirtualPagePool ensureManyResidentEx loads RAM-only pages before disk-stag
         const bytes: [*]const u8 = @ptrFromInt(out_vas[i]);
         try std.testing.expectEqual(@as(u8, @intCast(pid + 1)), bytes[0]);
     }
+}
+
+test "VirtualPagePool non-inclusive exact-fit swap conserves slots and byte integrity" {
+    const allocator = std.testing.allocator;
+    var pool = try VirtualPagePool.init(allocator, null, null, .{
+        .page_bytes = 256,
+        .num_pages = 8,
+        .num_vram_slots = 3,
+        .num_ram_slots = 5,
+        .non_inclusive = true,
+    });
+    defer pool.deinit();
+
+    for (0..3) |pid| {
+        const vs = try pool.allocFreeVramSlot();
+        @memset(pool.vramSlotEmuSlice(vs).?, @as(u8, @intCast(0xA0 + pid)));
+        pool.bindVramPage(@intCast(pid), vs);
+    }
+    for (3..8) |pid| {
+        const rs = try pool.allocRamSlot();
+        @memset(pool.ramSlotSlice(rs).?, @as(u8, @intCast(0xA0 + pid)));
+        pool.bindRamPage(@intCast(pid), rs, false);
+    }
+    try std.testing.expectEqual(@as(usize, 0), pool.vram_free_len);
+    try std.testing.expectEqual(@as(usize, 0), pool.ram_free_len);
+
+    const batches = [_][3]PageId{
+        .{ 3, 4, 5 },
+        .{ 6, 7, 0 },
+        .{ 1, 2, 4 },
+    };
+    var out_vas: [3]u64 = undefined;
+    for (batches) |b| {
+        for (b) |pid| pool.pin(pid);
+        try pool.ensureManyResident(&b, null, &out_vas);
+        for (b, 0..) |pid, i| {
+            try std.testing.expectEqual(Tier.vram, pool.entries[pid].tier);
+            try std.testing.expectEqual(NONE, pool.entries[pid].ram_slot);
+            try std.testing.expectEqual(@as(u8, @intCast(0xA0 + pid)), @as([*]const u8, @ptrFromInt(out_vas[i]))[0]);
+            pool.unpin(pid);
+        }
+        try std.testing.expectEqual(@as(usize, 0), pool.vram_free_len);
+        try std.testing.expectEqual(@as(usize, 0), pool.ram_free_len);
+    }
+    try std.testing.expectEqual(@as(u64, 0), pool.stats.evictions_dirty_d2h);
+    try std.testing.expect(pool.stats.evictions_demote_d2h >= 9);
+    try std.testing.expect(pool.stats.ram_slabs_released >= 9);
+}
+
+test "VirtualPagePool D2H demote failure rolls back pre-submit and keeps post-submit slot" {
+    const allocator = std.testing.allocator;
+
+    const MockHal = struct {
+        alloc_ctx: std.mem.Allocator,
+        fail_alloc_sig: bool = false,
+        fail_copy: bool = false,
+        fail_wait: bool = false,
+        sigs_allocated: usize = 0,
+        sigs_freed: usize = 0,
+        sig_vals: [16]i64 = @splat(0),
+
+        fn initDevices(_: *anyopaque, _: []const u32) hal.Error!hal.TopologyInfo {
+            unreachable;
+        }
+        fn deinitFn(_: *anyopaque) void {}
+        fn allocMem(ctx: *anyopaque, dev: u32, bytes: usize, kind: hal.MemKind) hal.Error!hal.GpuBuf {
+            const st: *@This() = @ptrCast(@alignCast(ctx));
+            const buf = st.alloc_ctx.alloc(u8, bytes) catch return error.OutOfMemory;
+            return .{
+                .va = @intFromPtr(buf.ptr),
+                .size = bytes,
+                .handle = bytes,
+                .host_ptr = buf.ptr,
+                .kind = kind,
+                .dev_idx = dev,
+            };
+        }
+        fn importDmabuf(_: *anyopaque, _: u32, _: i32, _: usize) hal.Error!hal.GpuBuf {
+            unreachable;
+        }
+        fn freeMem(ctx: *anyopaque, buf: hal.GpuBuf) void {
+            const st: *@This() = @ptrCast(@alignCast(ctx));
+            if (buf.host_ptr) |p| st.alloc_ctx.free(p[0..@intCast(buf.size)]);
+        }
+        fn enablePeer(_: *anyopaque, _: u32, _: u32, _: hal.GpuBuf) hal.Error!u64 {
+            unreachable;
+        }
+        fn loadHsaco(_: *anyopaque, _: u32, _: []const u8) hal.Error!hal.ModuleHandle {
+            unreachable;
+        }
+        fn getKernel(_: *anyopaque, _: hal.ModuleHandle, _: [:0]const u8) hal.Error!hal.KernelDesc {
+            unreachable;
+        }
+        fn createQueue(_: *anyopaque, dev: u32, _: hal.QueuePriority) hal.Error!hal.QueueHandle {
+            return .{ .dev_idx = dev, .idx = 0 };
+        }
+        fn destroyQueue(_: *anyopaque, _: hal.QueueHandle) void {}
+        fn submitKernel(_: *anyopaque, _: hal.QueueHandle, _: hal.KernelDesc, _: [3]u32, _: [3]u32, _: u32, _: []const u8, _: ?*hal.Signal) hal.Error!void {}
+        fn submitKernelEx(_: *anyopaque, _: hal.QueueHandle, _: hal.KernelDesc, _: [3]u32, _: [3]u32, _: u32, _: []const u8, _: ?*hal.Signal, _: hal.DispatchOpts) hal.Error!void {}
+        fn flushQueue(_: *anyopaque, _: hal.QueueHandle) void {}
+        fn submitBarrier(_: *anyopaque, _: hal.QueueHandle, _: []const hal.Signal, _: ?*hal.Signal) hal.Error!void {}
+        fn waitSignal(ctx: *anyopaque, _: hal.QueueHandle, _: *hal.Signal, _: u64) hal.Error!void {
+            const st: *@This() = @ptrCast(@alignCast(ctx));
+            if (st.fail_wait) return error.Timeout;
+        }
+        fn pollSignal(_: *anyopaque, _: *const hal.Signal) bool {
+            return true;
+        }
+        fn submitCopyAsync(ctx: *anyopaque, _: hal.QueueHandle, dst: u64, src: u64, nbytes: usize, sig: ?*hal.Signal) hal.Error!void {
+            const st: *@This() = @ptrCast(@alignCast(ctx));
+            if (st.fail_copy) return error.HipError;
+            @memcpy(@as([*]u8, @ptrFromInt(dst))[0..nbytes], @as([*]const u8, @ptrFromInt(src))[0..nbytes]);
+            if (sig) |s| {
+                if (s.host_ptr) |hp| hp.* = 0;
+            }
+        }
+        fn submitCopyBatchAsync(_: *anyopaque, _: hal.QueueHandle, _: u64, _: u64, _: u32, _: ?*hal.Signal) hal.Error!void {}
+        fn copyH2D(_: *anyopaque, _: hal.GpuBuf, _: usize, _: []const u8) hal.Error!void {}
+        fn copyD2H(_: *anyopaque, _: []u8, _: hal.GpuBuf, _: usize) hal.Error!void {}
+        fn allocSignal(ctx: *anyopaque, _: u32) hal.Error!hal.Signal {
+            const st: *@This() = @ptrCast(@alignCast(ctx));
+            if (st.fail_alloc_sig) return error.OutOfMemory;
+            const slot = st.sigs_allocated % st.sig_vals.len;
+            st.sigs_allocated += 1;
+            st.sig_vals[slot] = 1;
+            return .{ .handle_va = 0, .host_ptr = @ptrCast(&st.sig_vals[slot]) };
+        }
+        fn freeSignal(ctx: *anyopaque, _: u32, _: hal.Signal) void {
+            const st: *@This() = @ptrCast(@alignCast(ctx));
+            st.sigs_freed += 1;
+        }
+        fn simdCount(_: *anyopaque, _: u32) u32 {
+            return 144;
+        }
+        fn gfxTarget(_: *anyopaque, _: u32) u32 {
+            return 100300;
+        }
+        fn beginGraphCapture(_: *anyopaque, _: hal.QueueHandle, _: *hal.AqlGraph) hal.Error!void {}
+        fn endGraphCapture(_: *anyopaque, _: hal.QueueHandle) hal.Error!void {}
+        fn replayGraph(_: *anyopaque, _: hal.QueueHandle, _: *const hal.AqlGraph, _: ?*hal.Signal) hal.Error!void {}
+
+        const vt = hal.DeviceHAL.VTable{
+            .initDevices = initDevices,
+            .deinit = deinitFn,
+            .allocMem = allocMem,
+            .importDmabuf = importDmabuf,
+            .freeMem = freeMem,
+            .enablePeerAccess = enablePeer,
+            .loadHsaco = loadHsaco,
+            .getKernel = getKernel,
+            .createQueue = createQueue,
+            .destroyQueue = destroyQueue,
+            .submitKernel = submitKernel,
+            .submitKernelEx = submitKernelEx,
+            .flushQueue = flushQueue,
+            .submitBarrier = submitBarrier,
+            .waitSignal = waitSignal,
+            .pollSignal = pollSignal,
+            .submitCopyAsync = submitCopyAsync,
+            .submitCopyBatchAsync = submitCopyBatchAsync,
+            .copyH2D = copyH2D,
+            .copyD2H = copyD2H,
+            .allocSignal = allocSignal,
+            .freeSignal = freeSignal,
+            .simdCount = simdCount,
+            .gfxTarget = gfxTarget,
+            .beginGraphCapture = beginGraphCapture,
+            .endGraphCapture = endGraphCapture,
+            .replayGraph = replayGraph,
+        };
+    };
+
+    var mock = MockHal{ .alloc_ctx = allocator };
+    const dev = hal.DeviceHAL{ .ctx = &mock, .vtable = &MockHal.vt };
+    var pool = try VirtualPagePool.init(allocator, dev, .{ .dev_idx = 0, .idx = 0 }, .{
+        .page_bytes = 256,
+        .num_pages = 2,
+        .num_vram_slots = 1,
+        .num_ram_slots = 1,
+        .non_inclusive = true,
+    });
+    defer {
+        mock.fail_wait = false;
+        mock.fail_copy = false;
+        pool.deinit();
+    }
+
+    const vs = try pool.allocFreeVramSlot();
+    @memset(@as([*]u8, @ptrFromInt(pool.vramSlotVa(vs)))[0..256], 0x5A);
+    pool.bindVramPage(0, vs);
+
+    // 1. Pre-submit failure on allocSignal restores rslot and keeps dirty=false untouched.
+    mock.fail_alloc_sig = true;
+    try std.testing.expectError(error.OutOfMemory, pool.evictSpecificPageToLowerTier(0, false));
+    try std.testing.expectEqual(NONE, pool.entries[0].ram_slot);
+    try std.testing.expectEqual(Tier.vram, pool.entries[0].tier);
+    try std.testing.expect(!pool.entries[0].dirty);
+    try std.testing.expectEqual(TransferKind.idle, pool.entries[0].transfer);
+    try std.testing.expectEqual(@as(usize, 1), pool.ram_free_len);
+    try std.testing.expectEqual(@as(u64, 0), pool.stats.evictions_demote_d2h);
+    try std.testing.expectEqual(@as(u64, 0), pool.stats.bytes_d2h);
+    mock.fail_alloc_sig = false;
+
+    // 2. Pre-submit failure on submitCopyAsync frees signal and rslot, preserving dirty=true.
+    pool.entries[0].dirty = true;
+    mock.fail_copy = true;
+    try std.testing.expectError(error.HipError, pool.evictSpecificPageToLowerTier(0, true));
+    try std.testing.expectEqual(NONE, pool.entries[0].ram_slot);
+    try std.testing.expectEqual(Tier.vram, pool.entries[0].tier);
+    try std.testing.expect(pool.entries[0].dirty);
+    try std.testing.expectEqual(TransferKind.idle, pool.entries[0].transfer);
+    try std.testing.expectEqual(@as(usize, 1), pool.ram_free_len);
+    try std.testing.expectEqual(@as(usize, 1), mock.sigs_allocated);
+    try std.testing.expectEqual(@as(usize, 1), mock.sigs_freed);
+    try std.testing.expectEqual(@as(u64, 0), pool.stats.evictions_dirty_d2h);
+    try std.testing.expectEqual(@as(u64, 0), pool.stats.bytes_d2h);
+    mock.fail_copy = false;
+
+    // 3. Post-submit wait failure keeps rslot attached so in-flight DMA never UAFs.
+    mock.fail_wait = true;
+    try std.testing.expectError(error.Timeout, pool.evictSpecificPageToLowerTier(0, true));
+    try std.testing.expect(pool.entries[0].ram_slot != NONE);
+    try std.testing.expectEqual(TransferKind.d2h, pool.entries[0].transfer);
+    try std.testing.expectEqual(@as(usize, 0), pool.ram_free_len);
+    try std.testing.expectEqual(@as(usize, 1), pool.inflight_pages.items.len);
+    try std.testing.expectEqual(@as(u64, 1), pool.stats.evictions_dirty_d2h);
+
+    // Clearing fail_wait completes the in-flight D2H cleanly.
+    mock.fail_wait = false;
+    try pool.waitPageTransfer(0);
+    try std.testing.expectEqual(Tier.ram, pool.entries[0].tier);
+    try std.testing.expectEqual(NONE, pool.entries[0].vram_slot);
+    try std.testing.expect(pool.entries[0].ram_slot != NONE);
+    try std.testing.expectEqual(@as(u8, 0x5A), pool.ramSlotSlice(pool.entries[0].ram_slot).?[0]);
+}
+
+test "VirtualPagePool swapPromoteWithEvict tracks in-flight signals on waitSignal failure" {
+    const allocator = std.testing.allocator;
+
+    const SwapMockHal = struct {
+        alloc_ctx: std.mem.Allocator,
+        fail_copy_at: usize = 0, // 1-based copy index to fail
+        fail_wait_at: usize = 0, // 1-based wait index to fail
+        copy_calls: usize = 0,
+        wait_calls: usize = 0,
+        sigs_allocated: usize = 0,
+        sigs_freed: usize = 0,
+        sig_vals: [16]i64 = @splat(0),
+
+        fn initDevices(_: *anyopaque, _: []const u32) hal.Error!hal.TopologyInfo {
+            unreachable;
+        }
+        fn deinitFn(_: *anyopaque) void {}
+        fn allocMem(ctx: *anyopaque, dev: u32, bytes: usize, kind: hal.MemKind) hal.Error!hal.GpuBuf {
+            const st: *@This() = @ptrCast(@alignCast(ctx));
+            const buf = st.alloc_ctx.alloc(u8, bytes) catch return error.OutOfMemory;
+            return .{
+                .va = @intFromPtr(buf.ptr),
+                .size = bytes,
+                .handle = bytes,
+                .host_ptr = buf.ptr,
+                .kind = kind,
+                .dev_idx = dev,
+            };
+        }
+        fn importDmabuf(_: *anyopaque, _: u32, _: i32, _: usize) hal.Error!hal.GpuBuf {
+            unreachable;
+        }
+        fn freeMem(ctx: *anyopaque, buf: hal.GpuBuf) void {
+            const st: *@This() = @ptrCast(@alignCast(ctx));
+            if (buf.host_ptr) |p| st.alloc_ctx.free(p[0..@intCast(buf.size)]);
+        }
+        fn enablePeer(_: *anyopaque, _: u32, _: u32, _: hal.GpuBuf) hal.Error!u64 {
+            unreachable;
+        }
+        fn loadHsaco(_: *anyopaque, _: u32, _: []const u8) hal.Error!hal.ModuleHandle {
+            unreachable;
+        }
+        fn getKernel(_: *anyopaque, _: hal.ModuleHandle, _: [:0]const u8) hal.Error!hal.KernelDesc {
+            unreachable;
+        }
+        fn createQueue(_: *anyopaque, dev: u32, _: hal.QueuePriority) hal.Error!hal.QueueHandle {
+            return .{ .dev_idx = dev, .idx = 0 };
+        }
+        fn destroyQueue(_: *anyopaque, _: hal.QueueHandle) void {}
+        fn submitKernel(_: *anyopaque, _: hal.QueueHandle, _: hal.KernelDesc, _: [3]u32, _: [3]u32, _: u32, _: []const u8, _: ?*hal.Signal) hal.Error!void {}
+        fn submitKernelEx(_: *anyopaque, _: hal.QueueHandle, _: hal.KernelDesc, _: [3]u32, _: [3]u32, _: u32, _: []const u8, _: ?*hal.Signal, _: hal.DispatchOpts) hal.Error!void {}
+        fn flushQueue(_: *anyopaque, _: hal.QueueHandle) void {}
+        fn submitBarrier(_: *anyopaque, _: hal.QueueHandle, _: []const hal.Signal, _: ?*hal.Signal) hal.Error!void {}
+        fn waitSignal(ctx: *anyopaque, _: hal.QueueHandle, _: *hal.Signal, _: u64) hal.Error!void {
+            const st: *@This() = @ptrCast(@alignCast(ctx));
+            st.wait_calls += 1;
+            if (st.fail_wait_at == st.wait_calls) return error.Timeout;
+        }
+        fn pollSignal(_: *anyopaque, _: *const hal.Signal) bool {
+            return true;
+        }
+        fn submitCopyAsync(ctx: *anyopaque, _: hal.QueueHandle, dst: u64, src: u64, nbytes: usize, sig: ?*hal.Signal) hal.Error!void {
+            const st: *@This() = @ptrCast(@alignCast(ctx));
+            st.copy_calls += 1;
+            if (st.fail_copy_at == st.copy_calls) return error.HipError;
+            @memcpy(@as([*]u8, @ptrFromInt(dst))[0..nbytes], @as([*]const u8, @ptrFromInt(src))[0..nbytes]);
+            if (sig) |s| {
+                if (s.host_ptr) |hp| hp.* = 0;
+            }
+        }
+        fn submitCopyBatchAsync(_: *anyopaque, _: hal.QueueHandle, _: u64, _: u64, _: u32, _: ?*hal.Signal) hal.Error!void {}
+        fn copyH2D(_: *anyopaque, _: hal.GpuBuf, _: usize, _: []const u8) hal.Error!void {}
+        fn copyD2H(_: *anyopaque, _: []u8, _: hal.GpuBuf, _: usize) hal.Error!void {}
+        fn allocSignal(ctx: *anyopaque, _: u32) hal.Error!hal.Signal {
+            const st: *@This() = @ptrCast(@alignCast(ctx));
+            const slot = st.sigs_allocated % st.sig_vals.len;
+            st.sigs_allocated += 1;
+            st.sig_vals[slot] = 1;
+            return .{ .handle_va = 0, .host_ptr = @ptrCast(&st.sig_vals[slot]) };
+        }
+        fn freeSignal(ctx: *anyopaque, _: u32, _: hal.Signal) void {
+            const st: *@This() = @ptrCast(@alignCast(ctx));
+            st.sigs_freed += 1;
+        }
+        fn simdCount(_: *anyopaque, _: u32) u32 {
+            return 144;
+        }
+        fn gfxTarget(_: *anyopaque, _: u32) u32 {
+            return 100300;
+        }
+        fn beginGraphCapture(_: *anyopaque, _: hal.QueueHandle, _: *hal.AqlGraph) hal.Error!void {}
+        fn endGraphCapture(_: *anyopaque, _: hal.QueueHandle) hal.Error!void {}
+        fn replayGraph(_: *anyopaque, _: hal.QueueHandle, _: *const hal.AqlGraph, _: ?*hal.Signal) hal.Error!void {}
+
+        const vt = hal.DeviceHAL.VTable{
+            .initDevices = initDevices,
+            .deinit = deinitFn,
+            .allocMem = allocMem,
+            .importDmabuf = importDmabuf,
+            .freeMem = freeMem,
+            .enablePeerAccess = enablePeer,
+            .loadHsaco = loadHsaco,
+            .getKernel = getKernel,
+            .createQueue = createQueue,
+            .destroyQueue = destroyQueue,
+            .submitKernel = submitKernel,
+            .submitKernelEx = submitKernelEx,
+            .flushQueue = flushQueue,
+            .submitBarrier = submitBarrier,
+            .waitSignal = waitSignal,
+            .pollSignal = pollSignal,
+            .submitCopyAsync = submitCopyAsync,
+            .submitCopyBatchAsync = submitCopyBatchAsync,
+            .copyH2D = copyH2D,
+            .copyD2H = copyD2H,
+            .allocSignal = allocSignal,
+            .freeSignal = freeSignal,
+            .simdCount = simdCount,
+            .gfxTarget = gfxTarget,
+            .beginGraphCapture = beginGraphCapture,
+            .endGraphCapture = endGraphCapture,
+            .replayGraph = replayGraph,
+        };
+    };
+
+    var mock = SwapMockHal{ .alloc_ctx = allocator };
+    const dev = hal.DeviceHAL{ .ctx = &mock, .vtable = &SwapMockHal.vt };
+    var pool = try VirtualPagePool.init(allocator, dev, .{ .dev_idx = 0, .idx = 0 }, .{
+        .page_bytes = 256,
+        .num_pages = 2,
+        .num_vram_slots = 1,
+        .num_ram_slots = 1,
+        .non_inclusive = true,
+    });
+    defer {
+        mock.fail_copy_at = 0;
+        mock.fail_wait_at = 0;
+        pool.deinit();
+    }
+
+    const vs = try pool.allocFreeVramSlot();
+    @memset(@as([*]u8, @ptrFromInt(pool.vramSlotVa(vs)))[0..256], 0xAA);
+    pool.bindVramPage(0, vs);
+
+    const rs = try pool.allocRamSlot();
+    @memset(pool.ramSlotSlice(rs).?, 0xBB);
+    pool.bindRamPage(1, rs, false);
+
+    // 1. Copy 1 waitSignal timeout retains swap_sig and leaves SLRU/victim untouched.
+    mock.fail_wait_at = 1;
+    try std.testing.expectError(error.Timeout, pool.swapPromoteWithEvict(1, vs));
+    try std.testing.expect(pool.swap_sig != null);
+    try std.testing.expect(pool.swap_pending == null);
+    try std.testing.expectEqual(@as(usize, 1), mock.sigs_allocated);
+    try std.testing.expectEqual(@as(usize, 0), mock.sigs_freed);
+    try std.testing.expectEqual(Tier.vram, pool.entries[0].tier);
+    try std.testing.expectEqual(vs, pool.entries[0].vram_slot);
+    try std.testing.expectEqual(Tier.ram, pool.entries[1].tier);
+    try std.testing.expectEqual(rs, pool.entries[1].ram_slot);
+    try std.testing.expect(pool.vram_slots[vs].seg != .none);
+
+    // 2. Copy 2 pre-submit copy failure frees its signal (and reaps prior swap_sig via ensureSwapBounce) cleanly.
+    mock.fail_wait_at = 0;
+    mock.fail_copy_at = 3;
+    try std.testing.expectError(error.HipError, pool.swapPromoteWithEvict(1, vs));
+    try std.testing.expect(pool.swap_sig == null);
+    try std.testing.expect(pool.swap_pending == null);
+    try std.testing.expectEqual(@as(usize, 3), mock.sigs_allocated);
+    try std.testing.expectEqual(@as(usize, 3), mock.sigs_freed);
+    try std.testing.expectEqual(@as(PageId, 0), pool.vram_slots[vs].page_id);
+    try std.testing.expect(pool.vram_slots[vs].seg != .none);
+
+    // 3. Copy 2 post-submit waitSignal timeout tracks pending swap on `promote_pid` without freeing `sig2`
+    //    or leaving `victim_pid` pointing at `vs`.
+    mock.fail_copy_at = 0;
+    mock.wait_calls = 0;
+    mock.fail_wait_at = 2;
+    try std.testing.expectError(error.Timeout, pool.swapPromoteWithEvict(1, vs));
+    try std.testing.expect(pool.swap_pending != null);
+    try std.testing.expectEqual(@as(PageId, 1), pool.vram_slots[vs].page_id);
+    try std.testing.expectEqual(NONE, pool.entries[0].vram_slot);
+    try std.testing.expectEqual(NONE, pool.entries[0].ram_slot);
+    try std.testing.expectEqual(TransferKind.h2d, pool.entries[1].transfer);
+    try std.testing.expect(pool.entries[1].inflight_sig != null);
+    try std.testing.expectEqual(@as(usize, 1), pool.inflight_pages.items.len);
+    try std.testing.expectEqual(@as(usize, 5), mock.sigs_allocated);
+    try std.testing.expectEqual(@as(usize, 4), mock.sigs_freed);
+
+    // 4. Demanding the evicted victim (`page 0`) waits on Copy 2 completion, moves victim data (`0xAA`)
+    //    into `rslot`, puts victim in `.ram`, and frees `sig2` with zero leaks.
+    mock.fail_wait_at = 0;
+    try pool.waitPageTransfer(0);
+    try std.testing.expect(pool.swap_pending == null);
+    try std.testing.expectEqual(@as(usize, 0), pool.inflight_pages.items.len);
+    try std.testing.expectEqual(Tier.ram, pool.entries[0].tier);
+    try std.testing.expectEqual(rs, pool.entries[0].ram_slot);
+    try std.testing.expectEqual(@as(u8, 0xAA), pool.ramSlotSlice(rs).?[0]);
+    try std.testing.expectEqual(Tier.vram, pool.entries[1].tier);
+    try std.testing.expectEqual(vs, pool.entries[1].vram_slot);
+    try std.testing.expectEqual(NONE, pool.entries[1].ram_slot);
+    try std.testing.expectEqual(@as(u8, 0xBB), @as([*]const u8, @ptrFromInt(pool.vramSlotVa(vs)))[0]);
+    try std.testing.expectEqual(mock.sigs_allocated, mock.sigs_freed);
 }

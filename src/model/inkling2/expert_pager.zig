@@ -3,6 +3,7 @@ const abi = @import("abi");
 const hal = @import("../../hal/hal.zig");
 const hi2 = @import("../../loader/hi2_repack.zig");
 const hi2_blob = @import("../../loader/hi2_blob.zig");
+const hix2pack = @import("../../loader/hix2pack.zig");
 const expert_pager = @import("../../mem/expert_pager.zig");
 
 pub const Inkling2OffloadConfig = expert_pager.MoeOffloadConfig;
@@ -390,6 +391,238 @@ pub const Inkling2ExpertPager = struct {
         return self.core.layerVramSlots(layer_idx);
     }
 
+    pub fn computeColdRamNoSpillBytes(
+        allocator: std.mem.Allocator,
+        n_layers: usize,
+        n_exp: usize,
+        page_bytes_per_layer: []const usize,
+        cfg: Inkling2OffloadConfig,
+    ) !u64 {
+        return expert_pager.ExpertPager(Inkling2Format).computeColdRamNoSpillBytes(allocator, n_layers, n_exp, page_bytes_per_layer, cfg);
+    }
+
+    fn loadStreamRange(
+        sref: *const hix2pack.Hix2PackStream,
+        mm_opt: ?[]const u8,
+        ent: *const hix2pack.Hix2PackEntry,
+        rel_off: u64,
+        dst: []u8,
+    ) !void {
+        if (mm_opt) |m_bytes| {
+            const total_off = std.math.add(u64, sref.header.payload_offset, std.math.add(u64, ent.data_offset, rel_off) catch return error.InvalidBlob) catch return error.InvalidBlob;
+            const off = std.math.cast(usize, total_off) orelse return error.InvalidBlob;
+            if (off > m_bytes.len or dst.len > m_bytes.len - off) return error.InvalidBlob;
+            @memcpy(dst, m_bytes[off .. off + dst.len]);
+        } else {
+            try sref.readEntryRange(ent, rel_off, dst);
+        }
+    }
+
+    fn measureRowShardedBlobSlabs(
+        allocator: std.mem.Allocator,
+        sref: *const hix2pack.Hix2PackStream,
+        mm_opt: ?[]const u8,
+        ent: *const hix2pack.Hix2PackEntry,
+        n_exp: usize,
+        tp_world: u32,
+        src_row_lo: u16,
+        src_row_hi: u16,
+        out_sizes: []u64,
+    ) !void {
+        const hdr_len = @sizeOf(hi2_blob.Hi2BlobHeader);
+        const rec_len = @sizeOf(hi2_blob.Hi2BlobExpertRecord);
+        const tbl_len = hdr_len + n_exp * rec_len;
+        if (ent.byte_len < tbl_len) return error.InvalidBlob;
+        const tbl_buf = try allocator.alignedAlloc(u8, .@"8", tbl_len);
+        defer allocator.free(tbl_buf);
+        try loadStreamRange(sref, mm_opt, ent, 0, tbl_buf);
+        _ = try Inkling2Format.validateBlobHeader(tbl_buf);
+        const recs: [*]const hi2_blob.Hi2BlobExpertRecord = @ptrCast(@alignCast(tbl_buf.ptr + hdr_len));
+
+        var rid_scratch: std.ArrayList(u8) = .empty;
+        defer rid_scratch.deinit(allocator);
+
+        for (0..n_exp) |e| {
+            const sr = recs[e];
+            if (tp_world <= 1) {
+                out_sizes[e] = sr.fieldSizes().alignedPayloadBytes();
+                continue;
+            }
+            const rid_bytes: usize = @as(usize, sr.r_total) * @sizeOf(u16);
+            if (sr.row_id_off == 0 or sr.row_id_off + rid_bytes > ent.byte_len) return error.InvalidBlob;
+            try rid_scratch.resize(allocator, std.mem.alignForward(usize, rid_bytes, 2));
+            try loadStreamRange(sref, mm_opt, ent, sr.row_id_off, rid_scratch.items[0..rid_bytes]);
+            const src_rid: [*]const u16 = @ptrCast(@alignCast(rid_scratch.items.ptr));
+            var dc3: u32 = 0;
+            var dc4: u32 = 0;
+            var dc2: u32 = 0;
+            for (0..sr.c3) |j| {
+                const rid = src_rid[j];
+                if (rid >= src_row_lo and rid < src_row_hi) dc3 += 1;
+            }
+            for (0..sr.c4) |j| {
+                const rid = src_rid[sr.c3 + j];
+                if (rid >= src_row_lo and rid < src_row_hi) dc4 += 1;
+            }
+            for (0..sr.c2) |j| {
+                const rid = src_rid[sr.c3 + sr.c4 + j];
+                if (rid >= src_row_lo and rid < src_row_hi) dc2 += 1;
+            }
+            out_sizes[e] = hi2_blob.Hi2BlobExpertRecord.FieldSizes.fromCounts(dc3 + dc4 + dc2, dc3, dc4, dc2, sr.k_pad, .{
+                .has_inv_col_scale = sr.has_inv_col_scale != 0 and sr.inv_col_scale_off != 0,
+                .has_row_scale_i8 = sr.row_scale_i8_off != 0,
+            }).alignedPayloadBytes();
+        }
+    }
+
+    /// Reads per-layer aligned MoE slab sizes from an open Inkling2 pack stream
+    /// (stripped of `row_scale_i8` as done during offload loading) for `tp_world >= 1`.
+    pub fn measureStreamedPageBytesFromStream(
+        allocator: std.mem.Allocator,
+        sref: *const hix2pack.Hix2PackStream,
+        mm_opt: ?[]const u8,
+        num_layers: usize,
+        n_exp: usize,
+        inter_glob: u32,
+        tp_world: u32,
+        tp_rank: u32,
+    ) !?[]usize {
+        if (num_layers == 0 or n_exp == 0) return null;
+        const w: u32 = @max(@as(u32, 1), tp_world);
+        if (tp_rank >= w) return error.InvalidTpGeometry;
+        const is_split = sref.getEntry("L0.w1.hi2blob") != null;
+        if (w > 1 and (!is_split or inter_glob == 0 or (inter_glob % w) != 0)) return null;
+
+        const inter: u32 = if (w > 1) inter_glob / w else inter_glob;
+        const w2_k_pad: u32 = if (w > 1) (try hi2.computeTpSliceParams(inter_glob, w, tp_rank)).k_pad else 0;
+
+        const hdr_len = @sizeOf(hi2_blob.Hi2BlobHeader);
+        const rec_len = @sizeOf(hi2_blob.Hi2BlobExpertRecord);
+        const tbl_len = hdr_len + n_exp * rec_len;
+        const tbl_buf = try allocator.alignedAlloc(u8, .@"8", tbl_len);
+        defer allocator.free(tbl_buf);
+
+        const m1_sizes = try allocator.alloc(u64, n_exp);
+        defer allocator.free(m1_sizes);
+        const m3_sizes = try allocator.alloc(u64, n_exp);
+        defer allocator.free(m3_sizes);
+
+        const pb_per_layer = try allocator.alloc(usize, num_layers);
+        var keep_pb = false;
+        defer if (!keep_pb) allocator.free(pb_per_layer);
+
+        var nbuf: [256]u8 = undefined;
+        for (0..num_layers) |l| {
+            const e13_name = if (is_split)
+                try std.fmt.bufPrint(&nbuf, "L{d}.w1.hi2blob", .{l})
+            else
+                try std.fmt.bufPrint(&nbuf, "L{d}.w13.hi2blob", .{l});
+            const e13 = sref.getEntry(e13_name) orelse return null;
+            try measureRowShardedBlobSlabs(
+                allocator,
+                sref,
+                mm_opt,
+                e13,
+                n_exp,
+                w,
+                @intCast(tp_rank * inter),
+                @intCast((tp_rank + 1) * inter),
+                m1_sizes,
+            );
+
+            var has_w3 = false;
+            if (is_split) {
+                if (sref.getEntry(try std.fmt.bufPrint(&nbuf, "L{d}.w3.hi2blob", .{l}))) |e3| {
+                    try measureRowShardedBlobSlabs(
+                        allocator,
+                        sref,
+                        mm_opt,
+                        e3,
+                        n_exp,
+                        w,
+                        @intCast(inter_glob + tp_rank * inter),
+                        @intCast(inter_glob + (tp_rank + 1) * inter),
+                        m3_sizes,
+                    );
+                    has_w3 = true;
+                }
+            }
+
+            const e2 = sref.getEntry(try std.fmt.bufPrint(&nbuf, "L{d}.w2.hi2blob", .{l})) orelse return null;
+            if (e2.byte_len < tbl_len) return null;
+            try loadStreamRange(sref, mm_opt, e2, 0, tbl_buf);
+            _ = try Inkling2Format.validateBlobHeader(tbl_buf);
+            const recs2: [*]const hi2_blob.Hi2BlobExpertRecord = @ptrCast(@alignCast(tbl_buf.ptr + hdr_len));
+
+            var max_slab_l: usize = 256;
+            for (0..n_exp) |e| {
+                var cursor: u64 = std.mem.alignForward(u64, m1_sizes[e], 64);
+                if (has_w3) {
+                    cursor = std.mem.alignForward(u64, cursor + m3_sizes[e], 64);
+                }
+                const sr2 = recs2[e];
+                const m2_total = if (w <= 1)
+                    sr2.fieldSizes().alignedPayloadBytes()
+                else
+                    hi2_blob.Hi2BlobExpertRecord.FieldSizes.fromCounts(sr2.r_total, sr2.c3, sr2.c4, sr2.c2, w2_k_pad, .{
+                        .has_w3 = sr2.w_i3_off != 0,
+                        .has_w4 = sr2.w_i4_off != 0,
+                        .has_w2 = sr2.w_i2_off != 0,
+                        .has_inv_col_scale = sr2.has_inv_col_scale != 0 and sr2.inv_col_scale_off != 0,
+                        .has_row_scale_i8 = sr2.row_scale_i8_off != 0,
+                    }).alignedPayloadBytes();
+                max_slab_l = @max(max_slab_l, @as(usize, @intCast(cursor + m2_total)));
+            }
+            pb_per_layer[l] = std.mem.alignForward(usize, max_slab_l, 256);
+        }
+        keep_pb = true;
+        return pb_per_layer;
+    }
+
+    /// Computes worst-case (maximum across TP ranks) cold host RAM needed to avoid
+    /// disk spill for an Inkling2 pack stream under `planStagedLayout`.
+    pub fn computeColdRamNoSpillBytesFromStream(
+        allocator: std.mem.Allocator,
+        sref: *const hix2pack.Hix2PackStream,
+        mm_opt: ?[]const u8,
+        num_layers: usize,
+        n_exp: usize,
+        inter_glob: u32,
+        tp_world: u32,
+        moe_offload_vram_mb: usize,
+        min_slots_per_layer: usize,
+        non_inclusive: bool,
+    ) !?u64 {
+        const w: u32 = @max(@as(u32, 1), tp_world);
+        var max_cold_bytes: ?u64 = null;
+        for (0..w) |r| {
+            const pb_per_layer = try measureStreamedPageBytesFromStream(
+                allocator,
+                sref,
+                mm_opt,
+                num_layers,
+                n_exp,
+                inter_glob,
+                w,
+                @intCast(r),
+            ) orelse return null;
+            defer allocator.free(pb_per_layer);
+            const rank_cold = try computeColdRamNoSpillBytes(
+                allocator,
+                pb_per_layer.len,
+                n_exp,
+                pb_per_layer,
+                .{
+                    .vram_budget_mb = moe_offload_vram_mb,
+                    .min_slots_per_layer = @max(@as(usize, 1), min_slots_per_layer),
+                    .non_inclusive = non_inclusive,
+                },
+            );
+            max_cold_bytes = if (max_cold_bytes) |cur| @max(cur, rank_cold) else rank_cold;
+        }
+        return max_cold_bytes;
+    }
+
     pub fn unpinLayer(self: *Inkling2ExpertPager, layer_idx: usize) void {
         self.core.unpinLayer(layer_idx);
     }
@@ -580,6 +813,7 @@ test "Inkling2ExpertPager 4-layer HI2BLOB1 knapsack slots + split w1/w3/w2 descr
         .vram_budget_mb = 0,
         .min_slots_per_layer = 4,
         .layer_weights = &layer_wts,
+        .non_inclusive = false,
     });
     defer pager.deinit();
 
@@ -670,8 +904,96 @@ test "Inkling2ExpertPager 3-tier oversubscribed RAM + disk reload + lookahead hi
 
     const st = pager.snapshotStats();
     try std.testing.expectEqual(@as(u64, 4), st.lookahead_hits);
-    try std.testing.expectEqual(@as(u64, 8), st.hits_vram); // 4 from lookahead prefetch + 4 from repeated layer-0 touch
+    try std.testing.expectEqual(@as(u64, 12), st.hits_vram); // 4 from lookahead prefetch + 8 from pre-resident layer-0 touches
     try std.testing.expectEqual(@as(u64, 0), st.evictions_dirty_d2h);
     try std.testing.expect(st.bytes_disk_read > 0);
     pager.unpinAllLayers();
+}
+
+test "Inkling2ExpertPager measureStreamedPageBytesFromStream matches TP=1 and TP=2 sharded slabs" {
+    const allocator = std.testing.allocator;
+    const n_exp: usize = 4;
+    const inter_glob: u32 = 256;
+    const hidden: u32 = 256;
+    const tp_world: u32 = 2;
+    const inter: u32 = inter_glob / tp_world;
+
+    const w1_raw = try buildTestHi2Blob(allocator, n_exp, inter_glob, hidden, 0x100, true);
+    defer allocator.free(w1_raw);
+    // Offset w3 row_ids by inter_glob to match pack.zig's split gate/up row_id convention.
+    const w3_tmp = try buildTestHi2Blob(allocator, n_exp, inter_glob, hidden, 0x200, true);
+    defer allocator.free(w3_tmp);
+    const w3_raw = try hi2_blob.sliceRowShardedHi2Blob(allocator, w3_tmp, 0, @intCast(inter_glob), @intCast(inter_glob));
+    defer allocator.free(w3_raw);
+    const w2_raw = try buildTestHi2Blob(allocator, n_exp, hidden, inter_glob, 0x300, true);
+    defer allocator.free(w2_raw);
+
+    const names = [_][]u8{
+        @constCast("L0.w1.hi2blob"),
+        @constCast("L0.w3.hi2blob"),
+        @constCast("L0.w2.hi2blob"),
+    };
+    const buf = try allocator.alloc(u8, w1_raw.len + w3_raw.len + w2_raw.len);
+    defer allocator.free(buf);
+    @memcpy(buf[0..w1_raw.len], w1_raw);
+    @memcpy(buf[w1_raw.len..][0..w3_raw.len], w3_raw);
+    @memcpy(buf[w1_raw.len + w3_raw.len ..][0..w2_raw.len], w2_raw);
+
+    var entries = [_]hix2pack.Hix2PackEntry{
+        .{ .name = names[0], .dtype = .u8, .ndim = 1, .shape = .{ w1_raw.len, 0, 0, 0, 0, 0, 0, 0 }, .data_offset = 0, .byte_len = w1_raw.len },
+        .{ .name = names[1], .dtype = .u8, .ndim = 1, .shape = .{ w3_raw.len, 0, 0, 0, 0, 0, 0, 0 }, .data_offset = w1_raw.len, .byte_len = w3_raw.len },
+        .{ .name = names[2], .dtype = .u8, .ndim = 1, .shape = .{ w2_raw.len, 0, 0, 0, 0, 0, 0, 0 }, .data_offset = w1_raw.len + w3_raw.len, .byte_len = w2_raw.len },
+    };
+    var nm = std.StringHashMap(usize).init(allocator);
+    defer nm.deinit();
+    for (names, 0..) |nm_str, idx| try nm.put(nm_str, idx);
+
+    const stream = hix2pack.Hix2PackStream{
+        .allocator = allocator,
+        .fd = -1,
+        .header = .{
+            .magic = hix2pack.PACK_MAGIC,
+            .version = hix2pack.PACK_VERSION,
+            .meta = .{},
+            .num_entries = 3,
+            .toc_offset = 0,
+            .payload_offset = 0,
+            .payload_bytes = buf.len,
+            .sha256 = @splat(0),
+        },
+        .entries = &entries,
+        .name_map = nm,
+        .use_io_uring = false,
+    };
+
+    for ([_]u32{ 1, tp_world }) |w| {
+        for (0..w) |r_u| {
+            const r: u32 = @intCast(r_u);
+            const got_pb = (try Inkling2ExpertPager.measureStreamedPageBytesFromStream(allocator, &stream, buf, 1, n_exp, inter_glob, w, r)).?;
+            defer allocator.free(got_pb);
+
+            const b1_sh: ?[]align(64) u8 = if (w == 1) null else try hi2_blob.sliceRowShardedHi2Blob(allocator, w1_raw, @intCast(r * inter), @intCast((r + 1) * inter), 0);
+            defer if (b1_sh) |b| allocator.free(b);
+            const b1_st = try hi2_blob.stripI8FromHi2Blob(allocator, b1_sh orelse w1_raw);
+            defer allocator.free(b1_st);
+
+            const b3_sh: ?[]align(64) u8 = if (w == 1) null else try hi2_blob.sliceRowShardedHi2Blob(allocator, w3_raw, @intCast(inter_glob + r * inter), @intCast(inter_glob + (r + 1) * inter), @intCast(inter));
+            defer if (b3_sh) |b| allocator.free(b);
+            const b3_st = try hi2_blob.stripI8FromHi2Blob(allocator, b3_sh orelse w3_raw);
+            defer allocator.free(b3_st);
+
+            const b2_sh: ?[]align(64) u8 = if (w == 1) null else try hi2_blob.sliceKShardedHi2Blob(allocator, w2_raw, inter_glob, w, r);
+            defer if (b2_sh) |b| allocator.free(b);
+            const b2_st = try hi2_blob.stripI8FromHi2Blob(allocator, b2_sh orelse w2_raw);
+            defer allocator.free(b2_st);
+
+            var pager = try Inkling2ExpertPager.initFromBlobs(allocator, null, null, &.{b1_st}, &.{b3_st}, &.{b2_st}, .{
+                .vram_slots_per_layer = 2,
+                .min_slots_per_layer = 2,
+                .non_inclusive = true,
+            });
+            defer pager.deinit();
+            try std.testing.expectEqual(pager.core.layers[0].pool.cfg.page_bytes, got_pb[0]);
+        }
+    }
 }

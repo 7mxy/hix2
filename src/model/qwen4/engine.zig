@@ -3781,8 +3781,10 @@ pub const Qwen4Engine = struct {
             }
         }
         if (self.w.expert_pager) |*ep| {
+            if (ep.core.shared_vram_buf) |sb| m.vram_moe_offload_bytes += sb.size;
             for (ep.core.layers) |lp| {
                 if (lp.pool.vram_buf) |vb| m.vram_moe_offload_bytes += vb.size;
+                if (lp.pool.ram_buf) |rb| m.ram_moe_offload_bytes += rb.size;
             }
         }
         if (self.ple_worker.use_async) {

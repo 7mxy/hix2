@@ -71,6 +71,7 @@ pub const Names = struct {
     pub const twopass_pf: [:0]const u8 = "HIX2_TWOPASS_PF";
     pub const twopass_pf_min_m: [:0]const u8 = "HIX2_TWOPASS_PF_MIN_M";
     pub const vocab_head: [:0]const u8 = "HIX2_VOCAB_HEAD";
+    pub const moe_non_inclusive: [:0]const u8 = "HIX2_MOE_NON_INCLUSIVE";
 
     // Speculative decoding (`src/model/qwen4/mtp.zig`, `src/model/qwen4/dflash2.zig`, `src/model/qwen4/megakernel.zig`)
     pub const mtp_prof: [:0]const u8 = "HIX2_MTP_PROF";
@@ -130,6 +131,7 @@ pub const HIX2_ENV_DOCS = [_]EnvVarDoc{
     .{ .name = Names.twopass_pf, .subsystem = .model_qwen4, .values = "0|false|1|true", .default_value = "0", .description = "Set to 1 or true to enable two-pass HI2v6 decode-to-int8 prefill GEMM (opt-in for heavy-trellis / large-M)" },
     .{ .name = Names.twopass_pf_min_m, .subsystem = .model_qwen4, .values = "<u32 >= 1>", .default_value = "1024", .description = "Minimum M tokens for two-pass HI2v6 decode-to-int8 prefill GEMM" },
     .{ .name = Names.vocab_head, .subsystem = .model_qwen4, .values = "0|false|1|true", .default_value = "1", .description = "Set to 0 or false to disable HIX2-KIR vocab-weighted LM head dispatch (A/B fallback)" },
+    .{ .name = Names.moe_non_inclusive, .subsystem = .model_qwen4, .values = "0|false|1|true", .default_value = "1", .description = "Set to 0 or false to disable non-inclusive MoE expert paging (keep duplicate host RAM slabs for VRAM-resident experts)" },
     .{ .name = Names.mtp_prof, .subsystem = .speculator, .values = "<any>", .default_value = "unset", .description = "Enable Qwen4 MTP & verify-megakernel profiling when set" },
     .{ .name = Names.mtp_no_mega, .subsystem = .speculator, .values = "0|1", .default_value = "0", .description = "Set to 1 to disable Qwen4 MTP draft persistent monokernel" },
     .{ .name = Names.mtp_max_draft, .subsystem = .speculator, .values = "<1..MAX_MTP_DRAFT>", .default_value = "MAX_MTP_DRAFT", .description = "Cap Qwen4 MTP speculative draft length" },
@@ -443,6 +445,11 @@ pub fn getVocabHeadEnabled() bool {
     return parseBoolZeroFalse(s);
 }
 
+pub fn isMoeNonInclusiveEnabled() bool {
+    const s = getRawSlice(Names.moe_non_inclusive) orelse return true;
+    return parseBoolZeroFalse(s);
+}
+
 pub fn isMtpProfEnabled() bool {
     return isPresent(Names.mtp_prof);
 }
@@ -669,5 +676,23 @@ test "twopass_pf env descriptor defaults to off" {
     try std.testing.expect(parseBoolTrue("true"));
     if (std.c.getenv(Names.twopass_pf) == null) {
         try std.testing.expect(!isTwoPassPfEnabled());
+    }
+}
+
+test "moe_non_inclusive env descriptor defaults to on" {
+    var found = false;
+    for (HIX2_ENV_DOCS) |desc| {
+        if (std.mem.eql(u8, desc.name, Names.moe_non_inclusive)) {
+            found = true;
+            try std.testing.expectEqualStrings("1", desc.default_value);
+        }
+    }
+    try std.testing.expect(found);
+    try std.testing.expect(parseBoolZeroFalse("1"));
+    try std.testing.expect(parseBoolZeroFalse("true"));
+    try std.testing.expect(!parseBoolZeroFalse("0"));
+    try std.testing.expect(!parseBoolZeroFalse("false"));
+    if (std.c.getenv(Names.moe_non_inclusive) == null) {
+        try std.testing.expect(isMoeNonInclusiveEnabled());
     }
 }

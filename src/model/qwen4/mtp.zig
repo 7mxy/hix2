@@ -2369,7 +2369,7 @@ pub const MtpRuntime = struct {
                             s_idx += 1;
                         }
                         if (!all_q4_lm) {
-                            try forward.submitV5Dense(engine, rk, rk.scratch.final_h.va, rk.w.lm_head, rk.scratch.logits.va, @intCast(n_sample), rk.w.sh.vocab_local, true);
+                            try forward.submitLmHead(engine, rk, rk.scratch.final_h.va, rk.scratch.logits.va, @intCast(n_sample), rk.w.sh.vocab_local, true);
                         }
                     } else if (!active_capture) {
                         const done_sig: *hal.Signal = if (defer_mtp_sig) &self.prefill_async_sigs[r] else rk.sig;
@@ -3686,7 +3686,7 @@ pub const MtpRuntime = struct {
                     const mw = &(rk.w.mtp.?);
                     try forward.submitHcDownUpFrom(engine, rk, rk.scratch.s_hat.va, mw.final_hc.down.va, 0, mw.final_hc.up.va, rk.scratch.final_h.va, 1);
                     if (!all_q4_lm) {
-                        try forward.submitV5Dense(engine, rk, rk.scratch.final_h.va, rk.w.lm_head, rk.scratch.logits.va, 1, rk.w.sh.vocab_local, true);
+                        try forward.submitLmHead(engine, rk, rk.scratch.final_h.va, rk.scratch.logits.va, 1, rk.w.sh.vocab_local, true);
                     }
                 }
 

@@ -4,6 +4,7 @@ const util = @import("util");
 const hi2 = @import("hi2_repack.zig");
 const hi2_v5 = @import("hi2_v5.zig");
 const hi2_v6 = @import("hi2_v6.zig");
+const vocab_head = @import("vocab_head.zig");
 const st_dir = @import("safetensors_dir.zig");
 
 const SafetensorsDir = st_dir.SafetensorsDir;
@@ -1791,6 +1792,105 @@ pub fn packSingleHi2V6BlobFromDir(
         .blk_scale = owned.blk_scale_opt,
         .blk_k = owned.blk_k,
     });
+}
+
+pub fn hasVocabHeadInDir(dir: *SafetensorsDir, prefix: []const u8) !bool {
+    var name_buf: [256]u8 = undefined;
+    const key = try std.fmt.bufPrint(&name_buf, "{s}.hi2v6_row_ids", .{prefix});
+    return (try dir.getTensor(key)) != null;
+}
+
+fn readVocabRowIdsAlloc(allocator: std.mem.Allocator, res: SafetensorsDir.LookupResult, r_total: u32) ![]u32 {
+    if (res.meta.numel() != r_total) return error.LengthMismatch;
+    const out = try allocator.alloc(u32, r_total);
+    errdefer allocator.free(out);
+    switch (res.meta.dtype) {
+        .u32 => {
+            for (0..r_total) |i| {
+                out[i] = std.mem.readInt(u32, res.bytes[i * 4 ..][0..4], .little);
+            }
+        },
+        .i32 => {
+            for (0..r_total) |i| {
+                const v = std.mem.readInt(i32, res.bytes[i * 4 ..][0..4], .little);
+                out[i] = if (v < 0) vocab_head.ROW_SENTINEL else @intCast(v);
+            }
+        },
+        .i64 => {
+            for (0..r_total) |i| {
+                const v = std.mem.readInt(i64, res.bytes[i * 8 ..][0..8], .little);
+                out[i] = if (v < 0) vocab_head.ROW_SENTINEL else @intCast(v);
+            }
+        },
+        else => return error.UnsupportedDType,
+    }
+    return out;
+}
+
+pub fn measureSingleVocabHeadBlobBytes(
+    allocator: std.mem.Allocator,
+    dir: *SafetensorsDir,
+    prefix: []const u8,
+    rot_in: u16,
+    rot_out: u16,
+    col_seed: u32,
+    row_seed: u32,
+    expected_blk_k: u32,
+) !u64 {
+    const blob = try packSingleVocabHeadBlobFromDir(
+        allocator,
+        dir,
+        prefix,
+        rot_in,
+        rot_out,
+        col_seed,
+        row_seed,
+        expected_blk_k,
+    );
+    defer allocator.free(blob);
+    return @intCast(blob.len);
+}
+
+pub fn packSingleVocabHeadBlobFromDir(
+    allocator: std.mem.Allocator,
+    dir: *SafetensorsDir,
+    prefix: []const u8,
+    rot_in: u16,
+    rot_out: u16,
+    col_seed: u32,
+    row_seed: u32,
+    expected_blk_k: u32,
+) ![]align(64) u8 {
+    if (rot_out > 1) return error.UnsupportedHi2Rotation;
+
+    var owned = try readSingleHi2V6FromDir(allocator, dir, prefix, rot_in, expected_blk_k);
+    defer owned.deinit();
+
+    if (owned.cb3_a_opt != null or owned.cb3_b_opt != null) {
+        return error.UnsupportedHi2Config;
+    }
+
+    var name_buf: [256]u8 = undefined;
+    const ids_res = (try dir.getTensor(try std.fmt.bufPrint(&name_buf, "{s}.hi2v6_row_ids", .{prefix}))) orelse
+        return error.MissingHi2Tensor;
+    const row_ids = try readVocabRowIdsAlloc(allocator, ids_res, owned.r_total);
+    defer allocator.free(row_ids);
+
+    return try vocab_head.packVocabHeadFromHi2V6WithSeeds(
+        allocator,
+        owned.r_total,
+        owned.k_cols,
+        owned.codes,
+        if (owned.tile_off.len > 0) owned.tile_off else null,
+        owned.tile_code_id,
+        owned.row_scale,
+        owned.blk_scale_opt,
+        owned.blk_k,
+        row_ids,
+        rot_in,
+        col_seed,
+        row_seed,
+    );
 }
 
 /// Dequantizes a single HI2 v6.0 / v6.1 linear matrix (`<prefix>.hi2v6_*`) to `[r_total, k_cols]` FP16 (`u16`).

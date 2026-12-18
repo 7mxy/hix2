@@ -14,6 +14,7 @@ const df_weights = @import("../../loader/dflash2_weights.zig");
 const solospec_adapter = @import("../../loader/solospec_adapter.zig");
 const hi2_v5 = @import("../../loader/hi2_v5.zig");
 const hi2_v6 = @import("../../loader/hi2_v6.zig");
+const vocab_head = @import("../../loader/vocab_head.zig");
 const hi2_blob = @import("../../loader/hi2_blob.zig");
 const ggml_quant = @import("../../loader/ggml_quant.zig");
 const model_config = @import("../../loader/model_config.zig");
@@ -759,6 +760,7 @@ pub const Qwen4Weights = struct {
     final_hc_down: arena_mod.VramSlice,
     final_hc_up: arena_mod.VramSlice,
     lm_head: types.V5WeightHandle,
+    vocab_lm_head: ?types.VocabHeadWeight = null,
 
     layers: []types.LayerWeights,
     num_ple_layers: usize,
@@ -766,6 +768,10 @@ pub const Qwen4Weights = struct {
     num_qsa_layers: usize,
     q_copy: ?hal.QueueHandle = null,
     expert_pager: ?expert_pager.MoeExpertPager = null,
+
+    pub fn useVocabHead(self: *const Qwen4Weights, k: *const types.Qwen4Kernels) bool {
+        return self.vocab_lm_head != null and k.vocab_head.loaded and @import("util").env.getVocabHeadEnabled();
+    }
 
     fn readPackEntry(self: *const Qwen4Weights, name: []const u8) ![]align(64) u8 {
         const s = &(self.stream.?);
@@ -810,6 +816,122 @@ pub const Qwen4Weights = struct {
         self.profile.upload_ns += elapsedNsSince(t0);
         self.profile.upload_bytes += bytes.len;
         return sl;
+    }
+
+    fn uploadVocabHead(self: *Qwen4Weights, sh: types.Qwen4ShardingPlan) !types.VocabHeadWeight {
+        const v = try self.readPackView("lm_head.vocab_v6blob");
+        defer v.deinit(self.allocator);
+
+        const row_lo: u32 = sh.lm_block_lo * hi2_v5.ROW_GROUP;
+        var shard = try vocab_head.sliceVocabHeadBlobRowRange(
+            self.allocator,
+            v.bytes,
+            row_lo,
+            sh.vocab_local,
+        );
+        defer shard.deinit();
+
+        const parsed = try vocab_head.parseVocabHeadHeader(shard.blob);
+        const hdr = parsed.header;
+        if (hdr.rot_out > 1) return error.UnsupportedHi2Rotation;
+        const n_classes: usize = parsed.classes.len;
+
+        var descs_host = try self.allocator.alloc(abi.Hix2VocabHeadClassDesc, n_classes);
+        defer self.allocator.free(descs_host);
+
+        var fallback_v6: [vocab_head.MAX_CLASSES]?types.V5WeightHandle = @splat(null);
+        var fallback_stage_offs: [vocab_head.MAX_CLASSES]u32 = @splat(0);
+
+        for (parsed.classes, 0..) |ch, ci| {
+            const codes_slice = try self.uploadSlice(std.mem.sliceAsBytes(parsed.classCodes(ci)), 128);
+            const scales_slice = try self.uploadSlice(std.mem.sliceAsBytes(parsed.classScales(ci)), 128);
+            var blk_va: u64 = 0;
+            if (parsed.classBlkScales(ci)) |bs| {
+                const blk_slice = try self.uploadSlice(std.mem.sliceAsBytes(bs), 128);
+                blk_va = blk_slice.va;
+            }
+            descs_host[ci] = .{
+                .codes_va = codes_slice.va,
+                .scales_va = scales_slice.va,
+                .blk_scale_va = blk_va,
+                .stage_off = ch.stage_off,
+                .n_rows_valid = ch.n_rows_valid,
+                .n_rows_padded = ch.n_rows_padded,
+                .n_words = ch.n_words,
+                .code_id = ch.code_id,
+                .blk_k = ch.blk_k,
+                .row_off = row_lo,
+                ._pad = 0,
+            };
+
+            const flags: u32 = abi.HIX2_HI2V6_FLAG_APPLY_RS |
+                (if (blk_va != 0) abi.HIX2_HI2V6_FLAG_HAS_BLK_SCALE else 0);
+            const d6 = abi.Hix2Hi2V6Desc{
+                .codes_va = codes_slice.va,
+                .tile_off_va = 0,
+                .tile_cid_va = 0,
+                .row_scale_va = scales_slice.va,
+                .cb3_a_words = .{ 0, 0 },
+                .cb3_b_words = .{ 0, 0 },
+                .r_total = ch.n_rows_padded,
+                .k_cols = hdr.k_cols,
+                .uniform_cid = @intCast(ch.code_id),
+                .n_words = ch.n_words,
+                .rot_in = hdr.rot_in,
+                .rot_out = 1,
+                .flags = flags,
+                .col_off = 0,
+                .row_off = 0,
+                .col_seed = hdr.col_seed,
+                .row_seed = hdr.row_seed,
+                .blk_scale_va = blk_va,
+                .blk_k = ch.blk_k,
+                ._pad = 0,
+            };
+            const d6_slice = try self.uploadSlice(std.mem.asBytes(&d6), 128);
+            fallback_v6[ci] = .{
+                .version = .v6,
+                .blob = codes_slice,
+                .descs = d6_slice,
+                .desc0 = v5MirrorFromV6Desc(d6),
+                .v6_desc0 = d6,
+                .num_slices = 1,
+                .needs_pair_quant = false,
+            };
+            fallback_stage_offs[ci] = ch.stage_off;
+        }
+
+        const classes_desc = try self.uploadSlice(std.mem.sliceAsBytes(descs_host), 128);
+        const row_map = try self.uploadSlice(std.mem.sliceAsBytes(parsed.row_ids), 128);
+        const vrow_to_stage = try self.uploadSlice(std.mem.sliceAsBytes(shard.vrow_to_stage), 128);
+
+        const H: usize = hdr.k_cols;
+        const pass_m: usize = vocab_head.PASS_MAX_M;
+        const stage_m: usize = vocab_head.STAGE_MAX_M;
+        const x_hi = try self.weights_arena.alloc(pass_m * H, 128);
+        const x_lo = try self.weights_arena.alloc(pass_m * H, 128);
+        const x_scale = try self.weights_arena.alloc(pass_m * (H / vocab_head.K_BLOCK) * @sizeOf(f32), 128);
+        const stage = try self.weights_arena.alloc(@as(usize, hdr.total_padded) * stage_m * @sizeOf(f32), 128);
+
+        return .{
+            .n_classes = @intCast(n_classes),
+            .total_padded = hdr.total_padded,
+            .vocab_local = sh.vocab_local,
+            .k_cols = hdr.k_cols,
+            .rot_in = hdr.rot_in,
+            .col_seed = hdr.col_seed,
+            .col_off = 0,
+            .classes_desc = classes_desc,
+            .row_map = row_map,
+            .vrow_to_stage = vrow_to_stage,
+            .x_hi = x_hi,
+            .x_lo = x_lo,
+            .x_scale = x_scale,
+            .stage = stage,
+            .fallback_v6 = fallback_v6,
+            .fallback_stage_offs = fallback_stage_offs,
+            .has_dense_fallback = false,
+        };
     }
 
     fn uploadEntry(self: *Qwen4Weights, name: []const u8) !arena_mod.VramSlice {
@@ -1063,6 +1185,7 @@ pub const Qwen4Weights = struct {
     fn buildQ4ShadowLmHeadV6(self: *Qwen4Weights) !?types.MtpQ4Weight {
         const H: usize = @intCast(self.mc.hidden_size);
         if (H == 0 or H > 4096 or (H & 127) != 0) return null;
+        if (self.stream.?.getEntry("lm_head.hi2v6blob") == null) return null;
         const v = try self.readPackView("lm_head.hi2v6blob");
         defer v.deinit(self.allocator);
         const raw = v.bytes;
@@ -2326,10 +2449,26 @@ pub const Qwen4Weights = struct {
         self.final_hc_down = (try self.uploadHcProjectionWithI8(.down, "final_hc.down", false)).f16_slice;
         self.final_hc_up = (try self.uploadHcProjectionWithI8(.up, "final_hc.up", false)).f16_slice;
         var nbuf: [256]u8 = undefined;
-        self.lm_head = try self.sliceQuantBlob(
-            try std.fmt.bufPrint(&nbuf, "lm_head.{s}", .{blob_ext}),
-            .{ .row_shard = .{ .row_lo = sh.lm_block_lo * hi2_v5.ROW_GROUP, .row_count = sh.vocab_local } },
-        );
+        if (self.stream.?.getEntry("lm_head.vocab_v6blob") != null) {
+            var vhw = try self.uploadVocabHead(sh);
+            const dense_name = try std.fmt.bufPrint(&nbuf, "lm_head.{s}", .{blob_ext});
+            if (self.stream.?.getEntry(dense_name) != null) {
+                self.lm_head = try self.sliceQuantBlob(
+                    dense_name,
+                    .{ .row_shard = .{ .row_lo = sh.lm_block_lo * hi2_v5.ROW_GROUP, .row_count = sh.vocab_local } },
+                );
+                vhw.has_dense_fallback = true;
+            } else {
+                self.lm_head = std.mem.zeroes(types.V5WeightHandle);
+            }
+            self.vocab_lm_head = vhw;
+        } else {
+            self.lm_head = try self.sliceQuantBlob(
+                try std.fmt.bufPrint(&nbuf, "lm_head.{s}", .{blob_ext}),
+                .{ .row_shard = .{ .row_lo = sh.lm_block_lo * hi2_v5.ROW_GROUP, .row_count = sh.vocab_local } },
+            );
+            self.vocab_lm_head = null;
+        }
         self.profile.embed_lm_ns = elapsedNsSince(t_emb0);
 
         var loaded_layers: usize = 0;

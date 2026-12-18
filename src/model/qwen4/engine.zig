@@ -178,7 +178,10 @@ pub const Qwen4Engine = struct {
 
     pub fn supportsMegakernelModel(self: *const Qwen4Engine) bool {
         const top_k_cap: u32 = if (MEGA_SUPPORTS_HI2_V6) 16 else 8;
+        const lm_head_mega_ok = !self.w.useVocabHead(&self.k) and
+            (self.w.vocab_lm_head == null or self.w.vocab_lm_head.?.has_dense_fallback);
         return self.cfg.enable_megakernel and
+            lm_head_mega_ok and
             (self.tp_world == 1 or (MEGA_SUPPORTS_TP and self.tp_group != null)) and
             supportsQuantForMegakernel(&self.w.mc) and
             self.w.mc.activeMoeTopk() <= top_k_cap and
@@ -3480,6 +3483,7 @@ test "Qwen4Engine capability gates respect comptime TP and HI2 v6 ABI flags" {
     eng.w = undefined;
     eng.w.mc = mc_v6;
     eng.w.mc.moe_topk_override = 16;
+    eng.w.vocab_lm_head = null;
     eng.w.expert_pager = null;
     eng.qsa_ws = null;
     eng.steer = null;

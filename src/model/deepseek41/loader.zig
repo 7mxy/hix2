@@ -20,7 +20,7 @@ pub const MatrixQuantKind = enum {
             .unquantized => 1,
             .mxfp4_ue8m0_32, .mxfp8_ue8m0_32 => 32,
             .mxfp8_e4m3_16 => 16,
-            .mxfp8_f16_grp => @max(@as(u32, 8), cfg_gs),
+            .mxfp8_f16_grp => if (cfg_gs == 0) 32 else cfg_gs,
         };
     }
 
@@ -82,6 +82,7 @@ pub const MatrixTensorSpec = struct {
             },
             .mxfp8_f16_grp => {
                 const gs = self.kind.groupSize(cfg_gs);
+                if (gs < 8 or (gs % 8) != 0) return error.UnsupportedQuantGroupSize;
                 if ((self.k_cols % gs) != 0) return error.UnalignedQuantK;
                 if (q_dtype != .f8_e4m3 and q_dtype != .u8) return error.InvalidWeightDType;
                 if (q_bytes != self.n_rows * self.k_cols) return error.InvalidWeightShape;
@@ -227,6 +228,23 @@ test "DeepSeek-V4.1 tensor classification, scale resolution, and shape validatio
         .k_cols = 128,
     };
     try spec_fp8_16.validateShapes(.f8_e4m3, 64 * 128, .f8_e4m3, 64 * 8, 16);
+
+    const spec_fp8_f16_8: MatrixTensorSpec = .{
+        .q_name = "f.weight",
+        .scale_name = "f.scale",
+        .kind = .mxfp8_f16_grp,
+        .n_rows = 64,
+        .k_cols = 128,
+    };
+    try spec_fp8_f16_8.validateShapes(.f8_e4m3, 64 * 128, .f16, 64 * 16 * 2, 8);
+    try std.testing.expectError(
+        error.UnsupportedQuantGroupSize,
+        spec_fp8_f16_8.validateShapes(.f8_e4m3, 64 * 128, .f16, 64 * 16 * 2, 4),
+    );
+    try std.testing.expectError(
+        error.UnsupportedQuantGroupSize,
+        spec_fp8_f16_8.validateShapes(.f8_e4m3, 64 * 128, .f16, 64 * 10 * 2, 12),
+    );
 }
 
 test "DeepSeek-V4.1 rank-sharded Engram slices partition rows disjointly without overlap" {

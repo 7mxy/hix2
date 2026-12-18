@@ -858,7 +858,7 @@ struct Hix2Mxfp8GemmArgs {
     uint32_t n_rows;
     uint32_t k_cols;
     uint32_t ldc;
-    uint32_t group_size;       /* 16 (e4m3_e4m3_16), 32 (e4m3_ue8m0_32), or >= 8 */
+    uint32_t group_size;       /* 16 (e4m3_e4m3_16), 32 (e4m3_ue8m0_32), or >= 8 (multiple of 8) */
     uint32_t scale_mode;       /* HIX2_MXFP_SCALE_* */
     uint32_t a_scale_k_groups; /* 0 = per-row, >0 = [M, a_scale_k_groups] */
     uint32_t out_f32;

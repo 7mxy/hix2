@@ -211,6 +211,7 @@ pub const DeviceHAL = struct {
         importDmabuf: *const fn (ctx: *anyopaque, dev: u32, dmabuf_fd: i32, size: usize) Error!GpuBuf,
         freeMem: *const fn (ctx: *anyopaque, buf: GpuBuf) void,
         enablePeerAccess: *const fn (ctx: *anyopaque, src_dev: u32, dst_dev: u32, buf: GpuBuf) Error!u64,
+        canAccessPeer: ?*const fn (ctx: *anyopaque, src_dev: u32, dst_dev: u32) bool = null,
         loadHsaco: *const fn (ctx: *anyopaque, dev: u32, elf_bytes: []const u8) Error!ModuleHandle,
         getKernel: *const fn (ctx: *anyopaque, mod: ModuleHandle, symbol: [:0]const u8) Error!KernelDesc,
         createQueue: *const fn (ctx: *anyopaque, dev: u32, priority: QueuePriority) Error!QueueHandle,
@@ -266,6 +267,7 @@ pub const DeviceHAL = struct {
         gpuInfo: ?*const fn (ctx: *anyopaque, dev: u32) GpuInfo = null,
         beginGraphCapture: *const fn (ctx: *anyopaque, q: QueueHandle, graph: *AqlGraph) Error!void,
         endGraphCapture: *const fn (ctx: *anyopaque, q: QueueHandle) Error!void,
+        isCapturingQueue: ?*const fn (ctx: *anyopaque, q: QueueHandle) bool = null,
         replayGraph: *const fn (ctx: *anyopaque, q: QueueHandle, graph: *const AqlGraph, signal: ?*Signal) Error!void,
         replayGraphPhases: ?*const fn (ctx: *anyopaque, q: QueueHandle, graph: *const AqlGraph, signal: ?*Signal, phase_patches: []const PhaseSignalPatch) Error!void = null,
         setQueueProfiling: ?*const fn (ctx: *anyopaque, q: QueueHandle, enable: bool) void = null,
@@ -304,6 +306,10 @@ pub const DeviceHAL = struct {
     }
     pub fn enablePeerAccess(self: DeviceHAL, src_dev: u32, dst_dev: u32, buf: GpuBuf) Error!u64 {
         return self.vtable.enablePeerAccess(self.ctx, src_dev, dst_dev, buf);
+    }
+    pub fn canAccessPeer(self: DeviceHAL, src_dev: u32, dst_dev: u32) bool {
+        if (self.vtable.canAccessPeer) |f| return f(self.ctx, src_dev, dst_dev);
+        return true;
     }
     pub fn loadHsaco(self: DeviceHAL, dev: u32, elf_bytes: []const u8) Error!ModuleHandle {
         return self.vtable.loadHsaco(self.ctx, dev, elf_bytes);
@@ -482,6 +488,10 @@ pub const DeviceHAL = struct {
     }
     pub fn endGraphCapture(self: DeviceHAL, q: QueueHandle) Error!void {
         return self.vtable.endGraphCapture(self.ctx, q);
+    }
+    pub fn isCapturingQueue(self: DeviceHAL, q: QueueHandle) bool {
+        if (self.vtable.isCapturingQueue) |f| return f(self.ctx, q);
+        return false;
     }
     pub fn replayGraph(self: DeviceHAL, q: QueueHandle, graph: *const AqlGraph, signal: ?*Signal) Error!void {
         return self.vtable.replayGraph(self.ctx, q, graph, signal);

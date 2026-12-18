@@ -33,6 +33,7 @@ pub const CliConfig = struct {
     tp_world: u32 = 1,
     hsaco_dir_opt: ?[]const u8 = null,
     sdma_enabled: bool = false,
+    p2p_mode_opt: ?util_mod.env.P2pMode = null,
 
     // Unified model & HF Hub
     model_spec: ?[]const u8 = null,
@@ -261,7 +262,7 @@ fn isKnownOption(s: []const u8) bool {
         "--offline",          "--tokenizer",                 "--gpus",
         "--arch",             "--backend",                   "--cpu-isa",
         "--cpu-threads",      "--hsaco-dir",                 "--sdma",
-        "--no-sdma",          "--host",
+        "--no-sdma",          "--p2p",                       "--host",
         "--port",             "--served-model-name",         "--max-seq-len",
         "--max-active-seqs",  "--kv-cache",                  "--moe-act",
         "--kv-resident",      "--kv-host-tokens",            "--gpu-memory-utilization",
@@ -501,6 +502,12 @@ fn parseCommonOption(c: *CliConfig, arg: []const u8, arg_it: anytype, cli_model_
     } else if (std.mem.eql(u8, sp.flag, "--no-sdma")) {
         if (sp.eq_val != null) return error.InvalidArgs;
         c.sdma_enabled = false;
+    } else if (std.mem.eql(u8, sp.flag, "--p2p")) {
+        const raw_p2p = try takeOptionValue(sp.flag, sp.eq_val, arg_it, out);
+        c.p2p_mode_opt = util_mod.env.parseP2pMode(raw_p2p) orelse {
+            try out.print("Error: unknown --p2p '{s}' (expected auto, on, or off)\n", .{raw_p2p});
+            return error.InvalidArgs;
+        };
     } else {
         return false;
     }
@@ -901,6 +908,7 @@ pub fn printUsage(cmd: Command, out: anytype) !void {
             \\  --cpu-threads <n>                 CPU worker threads, 0=auto (default: 0)
             \\  --hsaco-dir <dir>                 Override .hsaco directory (env: HIX2_HSACO_DIR)
             \\  --sdma | --no-sdma                Enable/disable KFD SDMA DMA queues (env: HIX2_SDMA=1|0, default: off)
+            \\  --p2p <auto|on|off>               P2P transport or host-mailbox fallback (env: HIX2_P2P, default: auto)
             \\
             \\Memory & Capacity (all optimization paths auto-selected):
             \\  --max-seq-len <n>                 Max KV context (default: model max auto-fit to VRAM)
@@ -1704,6 +1712,27 @@ test "applyArgs parses --steer-* GLP options and rejects invalid values" {
         try std.testing.expect(std.mem.indexOf(u8, help_s, "@msuiche") != null);
         try std.testing.expect(std.mem.indexOf(u8, help_s, "github.com/msuiche/weightless") != null);
         try std.testing.expect(std.mem.indexOf(u8, help_s, "spec_version = 3") != null);
+    }
+    // --p2p flag parses auto|on|off across serve and test commands and rejects invalid values
+    {
+        var c = CliConfig{};
+        const argv = [_][]const u8{ "serve", "/tmp/q4.hix2pack", "--p2p", "off" };
+        var it = SliceArgIter{ .items = &argv };
+        try applyArgs(&c, &it, &disc.writer);
+        try std.testing.expectEqual(@as(?util_mod.env.P2pMode, .off), c.p2p_mode_opt);
+    }
+    {
+        var c = CliConfig{};
+        const argv = [_][]const u8{ "test", "p2p", "--gpus", "0,1", "--p2p=on" };
+        var it = SliceArgIter{ .items = &argv };
+        try applyArgs(&c, &it, &disc.writer);
+        try std.testing.expectEqual(@as(?util_mod.env.P2pMode, .on), c.p2p_mode_opt);
+    }
+    {
+        var c = CliConfig{};
+        const argv = [_][]const u8{ "serve", "/tmp/q4.hix2pack", "--p2p", "bogus" };
+        var it = SliceArgIter{ .items = &argv };
+        try std.testing.expectError(error.InvalidArgs, applyArgs(&c, &it, &disc.writer));
     }
 }
 

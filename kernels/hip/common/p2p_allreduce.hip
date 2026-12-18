@@ -253,9 +253,44 @@ __device__ __forceinline__ bool p2p_exchange_barrier(
     }
 
     // 1. Staggered XOR-ring push of local payload into each peer's uncached staging slot for `rank`
+    //    (or single NUMA-local write to own slot when coherent host-mailbox transport is active).
     const uint64_t slot_off_elems = (static_cast<uint64_t>(p) * world + rank) * max_elems;
     const bool pow2_world = (world & (world - 1u)) == 0u;
-    if (pace == 0u && kVec > 1u && world > 1u) {
+    const bool host_mb = (ps->pad & HIX2_P2P_FLAG_HOST_MAILBOX) != 0u;
+    if (host_mb) {
+        G_PTR(T) self_dst = reinterpret_cast<G_PTR(T)>(ps->peer_stage_va[rank]) + slot_off_elems;
+        if (pace == 0u && kVec > 1u) {
+            if constexpr (LoadFn::kCanVec4) {
+                if (load.canVec4()) {
+                    G_PTR(v4u32) d4 = reinterpret_cast<G_PTR(v4u32)>(self_dst);
+                    for (uint32_t vi = gid; vi < n_vec; vi += gstride) {
+                        const uint4 v = load.loadVec4(vi);
+                        __builtin_nontemporal_store(v4u32{v.x, v.y, v.z, v.w}, d4 + vi);
+                    }
+                } else {
+                    for (uint32_t vi = gid; vi < n_vec; vi += gstride) {
+                        const uint4 pack = preload_vec ? pre_pack : p2p_pack_vec4<T>(load, vi);
+                        __builtin_nontemporal_store(v4u32{pack.x, pack.y, pack.z, pack.w}, reinterpret_cast<G_PTR(v4u32)>(self_dst) + vi);
+                    }
+                }
+            } else {
+                for (uint32_t vi = gid; vi < n_vec; vi += gstride) {
+                    const uint4 pack = preload_vec ? pre_pack : p2p_pack_vec4<T>(load, vi);
+                    __builtin_nontemporal_store(v4u32{pack.x, pack.y, pack.z, pack.w}, reinterpret_cast<G_PTR(v4u32)>(self_dst) + vi);
+                }
+            }
+            for (uint32_t i = n_vec * kVec + gid; i < n_elems; i += gstride) {
+                self_dst[i] = load(i);
+            }
+        } else {
+            for (uint32_t i = gid; i < n_elems; i += gstride) {
+                self_dst[i] = load(i);
+                for (uint32_t q = 0u; q < pace; ++q) {
+                    __builtin_amdgcn_s_sleep(1);
+                }
+            }
+        }
+    } else if (pace == 0u && kVec > 1u && world > 1u) {
         bool did_step_xor = false;
         if constexpr (LoadFn::kCanVec4) {
             if (load.canVec4() && n_vec >= 4096u) {
@@ -364,22 +399,31 @@ template <typename T, int W>
 __device__ __forceinline__ void p2p_sum_vec(
     G_CPTR(T) in_p,
     G_PTR(T) out_p,
-    G_CPTR(T) mine_base,
+    G_CPTR(Hix2P2pState) ps,
+    uint32_t parity,
     uint32_t rank,
     uint64_t max_elems,
     uint32_t n_vec,
     uint32_t gid,
     uint32_t gstride) {
     constexpr uint32_t kVec = static_cast<uint32_t>(16u / sizeof(T));
+    const bool host_mb = (ps->pad & HIX2_P2P_FLAG_HOST_MAILBOX) != 0u;
+    G_CPTR(T) mine_base = reinterpret_cast<G_CPTR(T)>(ps->peer_stage_va[rank]) +
+                           (static_cast<uint64_t>(parity) * W) * max_elems;
     G_CPTR(uint4) in4 = reinterpret_cast<G_CPTR(uint4)>(in_p);
     G_PTR(uint4) out4 = reinterpret_cast<G_PTR(uint4)>(out_p);
 
     G_CPTR(uint4) srcs[W];
     #pragma unroll
     for (int j = 0; j < W; ++j) {
-        srcs[j] = (static_cast<uint32_t>(j) == rank)
-            ? in4
-            : reinterpret_cast<G_CPTR(uint4)>(mine_base + static_cast<uint64_t>(j) * max_elems);
+        if (static_cast<uint32_t>(j) == rank) {
+            srcs[j] = in4;
+        } else if (host_mb) {
+            const uint64_t peer_off = (static_cast<uint64_t>(parity) * W + static_cast<uint32_t>(j)) * max_elems;
+            srcs[j] = reinterpret_cast<G_CPTR(uint4)>(reinterpret_cast<G_CPTR(T)>(ps->peer_stage_va[j]) + peer_off);
+        } else {
+            srcs[j] = reinterpret_cast<G_CPTR(uint4)>(mine_base + static_cast<uint64_t>(j) * max_elems);
+        }
     }
     for (uint32_t vi = gid; vi < n_vec; vi += gstride) {
         uint4 x[W];
@@ -422,6 +466,7 @@ __device__ __forceinline__ void p2p_rs_ag_phase2_vec(
     G_PTR(T) out_p,
     G_CPTR(T) mine_p1,
     G_CPTR(Hix2P2pState) ps,
+    uint32_t p1,
     uint64_t p2_slot_off,
     uint32_t my_start,
     uint32_t my_vec,
@@ -430,15 +475,22 @@ __device__ __forceinline__ void p2p_rs_ag_phase2_vec(
     uint32_t gid,
     uint32_t gstride) {
     constexpr uint32_t kVec = static_cast<uint32_t>(16u / sizeof(T));
+    const bool host_mb = (ps->pad & HIX2_P2P_FLAG_HOST_MAILBOX) != 0u;
     G_CPTR(uint4) in4 = reinterpret_cast<G_CPTR(uint4)>(in_p + my_start);
     G_PTR(uint4) out4 = reinterpret_cast<G_PTR(uint4)>(out_p + my_start);
     for (uint32_t vi = gid; vi < my_vec; vi += gstride) {
         uint4 x[W];
         #pragma unroll
         for (int j = 0; j < W; ++j) {
-            G_CPTR(uint4) src4 = (static_cast<uint32_t>(j) == rank)
-                ? in4
-                : reinterpret_cast<G_CPTR(uint4)>(mine_p1 + static_cast<uint64_t>(j) * max_elems);
+            G_CPTR(uint4) src4;
+            if (static_cast<uint32_t>(j) == rank) {
+                src4 = in4;
+            } else if (host_mb) {
+                const uint64_t peer_p1_off = (static_cast<uint64_t>(p1) * static_cast<uint32_t>(W) + rank) * max_elems;
+                src4 = reinterpret_cast<G_CPTR(uint4)>(reinterpret_cast<G_CPTR(T)>(ps->peer_stage_va[j]) + peer_p1_off);
+            } else {
+                src4 = reinterpret_cast<G_CPTR(uint4)>(mine_p1 + static_cast<uint64_t>(j) * max_elems);
+            }
             x[j] = src4[vi];
         }
         float acc[kVec];
@@ -467,14 +519,20 @@ __device__ __forceinline__ void p2p_rs_ag_phase2_vec(
             }
         }
         out4[vi] = res;
-        #pragma unroll
-        for (int k = 1; k < W; ++k) {
-            const uint32_t j = (rank + static_cast<uint32_t>(k) < static_cast<uint32_t>(W))
-                ? (rank + static_cast<uint32_t>(k))
-                : (rank + static_cast<uint32_t>(k) - static_cast<uint32_t>(W));
+        if (host_mb) {
             G_PTR(uint4) dst4 = reinterpret_cast<G_PTR(uint4)>(
-                reinterpret_cast<G_PTR(T)>(ps->peer_stage_va[j]) + p2_slot_off);
+                reinterpret_cast<G_PTR(T)>(ps->peer_stage_va[rank]) + p2_slot_off);
             dst4[vi] = res;
+        } else {
+            #pragma unroll
+            for (int k = 1; k < W; ++k) {
+                const uint32_t j = (rank + static_cast<uint32_t>(k) < static_cast<uint32_t>(W))
+                    ? (rank + static_cast<uint32_t>(k))
+                    : (rank + static_cast<uint32_t>(k) - static_cast<uint32_t>(W));
+                G_PTR(uint4) dst4 = reinterpret_cast<G_PTR(uint4)>(
+                    reinterpret_cast<G_PTR(T)>(ps->peer_stage_va[j]) + p2_slot_off);
+                dst4[vi] = res;
+            }
         }
     }
 }
@@ -522,6 +580,7 @@ __device__ __forceinline__ void p2p_allreduce_rs_ag_impl(Hix2P2pAllReduceArgs ar
     const uint32_t chunk_vecs = (n_vec_ceil + world - 1u) / world;
     const uint32_t chunk_elems = chunk_vecs * kVec;
     const bool aligned_io = ((args.in_va | args.out_va) & 15ull) == 0ull;
+    const bool host_mb = (ps->pad & HIX2_P2P_FLAG_HOST_MAILBOX) != 0u;
 
     // Phase 1: Reduce-Scatter push — each rank pushes only peer j's slice (1/(world) of payload).
     const uint64_t p1_slot_off = (static_cast<uint64_t>(p1) * world + rank) * max_elems;
@@ -530,7 +589,9 @@ __device__ __forceinline__ void p2p_allreduce_rs_ag_impl(Hix2P2pAllReduceArgs ar
         const uint32_t j_start = (j * chunk_elems < n) ? (j * chunk_elems) : n;
         const uint32_t j_end = ((j + 1u) * chunk_elems < n) ? ((j + 1u) * chunk_elems) : n;
         const uint32_t j_len = j_end - j_start;
-        G_PTR(T) dst = reinterpret_cast<G_PTR(T)>(ps->peer_stage_va[j]) + p1_slot_off;
+        G_PTR(T) dst = host_mb
+            ? (reinterpret_cast<G_PTR(T)>(ps->peer_stage_va[rank]) + (static_cast<uint64_t>(p1) * world + j) * max_elems)
+            : (reinterpret_cast<G_PTR(T)>(ps->peer_stage_va[j]) + p1_slot_off);
         uint32_t done = 0u;
         if (aligned_io && j_len >= kVec) {
             const uint32_t j_vec = j_len / kVec;
@@ -568,11 +629,11 @@ __device__ __forceinline__ void p2p_allreduce_rs_ag_impl(Hix2P2pAllReduceArgs ar
     if (aligned_io && my_len >= kVec) {
         const uint32_t my_vec = my_len / kVec;
         if (world == 2u) {
-            p2p_rs_ag_phase2_vec<T, 2>(in_p, out_p, mine_p1, ps, p2_slot_off, my_start, my_vec, max_elems, rank, gid, gstride);
+            p2p_rs_ag_phase2_vec<T, 2>(in_p, out_p, mine_p1, ps, p1, p2_slot_off, my_start, my_vec, max_elems, rank, gid, gstride);
         } else if (world == 4u) {
-            p2p_rs_ag_phase2_vec<T, 4>(in_p, out_p, mine_p1, ps, p2_slot_off, my_start, my_vec, max_elems, rank, gid, gstride);
+            p2p_rs_ag_phase2_vec<T, 4>(in_p, out_p, mine_p1, ps, p1, p2_slot_off, my_start, my_vec, max_elems, rank, gid, gstride);
         } else if (world == 8u) {
-            p2p_rs_ag_phase2_vec<T, 8>(in_p, out_p, mine_p1, ps, p2_slot_off, my_start, my_vec, max_elems, rank, gid, gstride);
+            p2p_rs_ag_phase2_vec<T, 8>(in_p, out_p, mine_p1, ps, p1, p2_slot_off, my_start, my_vec, max_elems, rank, gid, gstride);
         } else {
             G_CPTR(uint4) in4 = reinterpret_cast<G_CPTR(uint4)>(in_p + my_start);
             G_PTR(uint4) out4 = reinterpret_cast<G_PTR(uint4)>(out_p + my_start);
@@ -581,9 +642,15 @@ __device__ __forceinline__ void p2p_allreduce_rs_ag_impl(Hix2P2pAllReduceArgs ar
                 #pragma unroll
                 for (uint32_t q = 0u; q < kVec; ++q) acc[q] = 0.0f;
                 for (uint32_t j = 0u; j < world; ++j) {
-                    G_CPTR(uint4) src4 = (j == rank)
-                        ? in4
-                        : reinterpret_cast<G_CPTR(uint4)>(mine_p1 + static_cast<uint64_t>(j) * max_elems);
+                    G_CPTR(uint4) src4;
+                    if (j == rank) {
+                        src4 = in4;
+                    } else if (host_mb) {
+                        src4 = reinterpret_cast<G_CPTR(uint4)>(
+                            reinterpret_cast<G_CPTR(T)>(ps->peer_stage_va[j]) + (static_cast<uint64_t>(p1) * world + rank) * max_elems);
+                    } else {
+                        src4 = reinterpret_cast<G_CPTR(uint4)>(mine_p1 + static_cast<uint64_t>(j) * max_elems);
+                    }
                     const uint4 xj = src4[vi];
                     const T* ep = reinterpret_cast<const T*>(&xj);
                     #pragma unroll
@@ -606,11 +673,17 @@ __device__ __forceinline__ void p2p_allreduce_rs_ag_impl(Hix2P2pAllReduceArgs ar
                     }
                 }
                 out4[vi] = res;
-                for (uint32_t k = 1u; k < world; ++k) {
-                    const uint32_t j = (rank + k < world) ? (rank + k) : (rank + k - world);
+                if (host_mb) {
                     G_PTR(uint4) dst4 = reinterpret_cast<G_PTR(uint4)>(
-                        reinterpret_cast<G_PTR(T)>(ps->peer_stage_va[j]) + p2_slot_off);
+                        reinterpret_cast<G_PTR(T)>(ps->peer_stage_va[rank]) + p2_slot_off);
                     dst4[vi] = res;
+                } else {
+                    for (uint32_t k = 1u; k < world; ++k) {
+                        const uint32_t j = (rank + k < world) ? (rank + k) : (rank + k - world);
+                        G_PTR(uint4) dst4 = reinterpret_cast<G_PTR(uint4)>(
+                            reinterpret_cast<G_PTR(T)>(ps->peer_stage_va[j]) + p2_slot_off);
+                        dst4[vi] = res;
+                    }
                 }
             }
         }
@@ -621,7 +694,9 @@ __device__ __forceinline__ void p2p_allreduce_rs_ag_impl(Hix2P2pAllReduceArgs ar
         for (uint32_t j = 0u; j < world; ++j) {
             const T val = (j == rank)
                 ? in_p[my_start + i]
-                : mine_p1[static_cast<uint64_t>(j) * max_elems + i];
+                : (host_mb
+                    ? reinterpret_cast<G_CPTR(T)>(ps->peer_stage_va[j])[(static_cast<uint64_t>(p1) * world + rank) * max_elems + i]
+                    : mine_p1[static_cast<uint64_t>(j) * max_elems + i]);
             if constexpr (sizeof(T) == 2u) {
                 sum += hix2_h_bits2f(val);
             } else {
@@ -635,10 +710,15 @@ __device__ __forceinline__ void p2p_allreduce_rs_ag_impl(Hix2P2pAllReduceArgs ar
             res_val = sum;
         }
         out_p[my_start + i] = res_val;
-        for (uint32_t k = 1u; k < world; ++k) {
-            const uint32_t j = (rank + k < world) ? (rank + k) : (rank + k - world);
-            G_PTR(T) dst = reinterpret_cast<G_PTR(T)>(ps->peer_stage_va[j]) + p2_slot_off;
+        if (host_mb) {
+            G_PTR(T) dst = reinterpret_cast<G_PTR(T)>(ps->peer_stage_va[rank]) + p2_slot_off;
             dst[i] = res_val;
+        } else {
+            for (uint32_t k = 1u; k < world; ++k) {
+                const uint32_t j = (rank + k < world) ? (rank + k) : (rank + k - world);
+                G_PTR(T) dst = reinterpret_cast<G_PTR(T)>(ps->peer_stage_va[j]) + p2_slot_off;
+                dst[i] = res_val;
+            }
         }
     }
     asm volatile("s_waitcnt_vscnt null, 0" ::: "memory");
@@ -649,7 +729,7 @@ __device__ __forceinline__ void p2p_allreduce_rs_ag_impl(Hix2P2pAllReduceArgs ar
         return;
     }
 
-    // Phase 3: Local All-Gather — copy reduced remote slices from local phase-2 stage to out_p.
+    // Phase 3: Local All-Gather — copy reduced remote slices from staging to out_p.
     G_CPTR(T) mine_p2 = reinterpret_cast<G_CPTR(T)>(ps->peer_stage_va[rank]) +
                          (static_cast<uint64_t>(p2) * world) * max_elems;
     for (uint32_t k = 1u; k < world; ++k) {
@@ -657,7 +737,9 @@ __device__ __forceinline__ void p2p_allreduce_rs_ag_impl(Hix2P2pAllReduceArgs ar
         const uint32_t j_start = (j * chunk_elems < n) ? (j * chunk_elems) : n;
         const uint32_t j_end = ((j + 1u) * chunk_elems < n) ? ((j + 1u) * chunk_elems) : n;
         const uint32_t j_len = j_end - j_start;
-        G_CPTR(T) src = mine_p2 + static_cast<uint64_t>(j) * max_elems;
+        G_CPTR(T) src = host_mb
+            ? (reinterpret_cast<G_CPTR(T)>(ps->peer_stage_va[j]) + (static_cast<uint64_t>(p2) * world + j) * max_elems)
+            : (mine_p2 + static_cast<uint64_t>(j) * max_elems);
         uint32_t done = 0u;
         if (((args.out_va & 15ull) == 0ull) && j_len >= kVec) {
             const uint32_t j_vec = j_len / kVec;
@@ -702,18 +784,19 @@ __device__ __forceinline__ void p2p_allreduce_impl(Hix2P2pAllReduceArgs args) {
 
     G_CPTR(T) mine = reinterpret_cast<G_CPTR(T)>(ps->peer_stage_va[rank]) +
                       (static_cast<uint64_t>(p) * world) * max_elems;
+    const bool host_mb = (ps->pad & HIX2_P2P_FLAG_HOST_MAILBOX) != 0u;
     constexpr uint32_t kVec = static_cast<uint32_t>(16u / sizeof(T));
     uint32_t done = 0u;
     if ((((args.in_va | args.out_va) & 15ull) == 0ull) && n >= kVec) {
         const uint32_t n_vec = n / kVec;
         if (world == 2u) {
-            p2p_sum_vec<T, 2>(in_p, out_p, mine, rank, max_elems, n_vec, gid, gstride);
+            p2p_sum_vec<T, 2>(in_p, out_p, ps, p, rank, max_elems, n_vec, gid, gstride);
             done = n_vec * kVec;
         } else if (world == 4u) {
-            p2p_sum_vec<T, 4>(in_p, out_p, mine, rank, max_elems, n_vec, gid, gstride);
+            p2p_sum_vec<T, 4>(in_p, out_p, ps, p, rank, max_elems, n_vec, gid, gstride);
             done = n_vec * kVec;
         } else if (world == 8u) {
-            p2p_sum_vec<T, 8>(in_p, out_p, mine, rank, max_elems, n_vec, gid, gstride);
+            p2p_sum_vec<T, 8>(in_p, out_p, ps, p, rank, max_elems, n_vec, gid, gstride);
             done = n_vec * kVec;
         }
     }
@@ -721,7 +804,11 @@ __device__ __forceinline__ void p2p_allreduce_impl(Hix2P2pAllReduceArgs args) {
         for (uint32_t i = done + gid; i < n; i += gstride) {
             float sum = 0.0f;
             for (uint32_t j = 0u; j < world; ++j) {
-                const T val = (j == rank) ? in_p[i] : mine[static_cast<uint64_t>(j) * max_elems + i];
+                const T val = (j == rank)
+                    ? in_p[i]
+                    : (host_mb
+                        ? reinterpret_cast<G_CPTR(T)>(ps->peer_stage_va[j])[(static_cast<uint64_t>(p) * world + j) * max_elems + i]
+                        : mine[static_cast<uint64_t>(j) * max_elems + i]);
                 if constexpr (sizeof(T) == 2u) {
                     sum += hix2_h_bits2f(val);
                 } else {
@@ -1579,7 +1666,8 @@ void hix2_p2p_allreduce_ti8_f16(Hix2P2pAllReduceArgs args) {
     const uint32_t n = args.n_elems;
     const uint32_t world = ps->world;
     const bool aligned_io = ((args.in_va | args.out_va) & 15ull) == 0ull;
-    if (world > 2u && n >= 32768u && ps->pace == 0u && aligned_io && (n / kTi8Group) >= world) {
+    const bool host_mb = (ps->pad & HIX2_P2P_FLAG_HOST_MAILBOX) != 0u;
+    if (!host_mb && world > 2u && n >= 32768u && ps->pace == 0u && aligned_io && (n / kTi8Group) >= world) {
         p2p_allreduce_rs_ag_ti8_impl(args);
         return;
     }
@@ -1659,8 +1747,11 @@ void hix2_p2p_allgather_f16(Hix2P2pAllReduceArgs args) {
         const uint32_t row_shift = pow2_row ? static_cast<uint32_t>(__builtin_ctz(row_v4)) : 0u;
         const uint32_t row_mask = row_v4 - 1u;
 
-        // Phase 1: Single-load broadcast to 3 peers via NT stores overlapped with rank's local out4 write.
+        const bool host_mb4 = (ps->pad & HIX2_P2P_FLAG_HOST_MAILBOX) != 0u;
+
+        // Phase 1: Single-load broadcast to 3 peers (or single write to self host-mailbox) overlapped with rank's local out4 write.
         if (vA < vB) {
+            G_PTR(v4u32) d_self = reinterpret_cast<G_PTR(v4u32)>(ps->peer_stage_va[rank]) + slot_off_u4;
             G_PTR(v4u32) d1 = reinterpret_cast<G_PTR(v4u32)>(ps->peer_stage_va[rank ^ 1u]) + slot_off_u4;
             G_PTR(v4u32) d2 = reinterpret_cast<G_PTR(v4u32)>(ps->peer_stage_va[rank ^ 2u]) + slot_off_u4;
             G_PTR(v4u32) d3 = reinterpret_cast<G_PTR(v4u32)>(ps->peer_stage_va[rank ^ 3u]) + slot_off_u4;
@@ -1674,9 +1765,13 @@ void hix2_p2p_allgather_f16(Hix2P2pAllReduceArgs args) {
                 for (; vi < vB; vi += kP2pThreads) {
                     const uint4 x0 = in4[vi];
                     const v4u32 v0{x0.x, x0.y, x0.z, x0.w};
-                    __builtin_nontemporal_store(v0, d1 + vi);
-                    __builtin_nontemporal_store(v0, d2 + vi);
-                    __builtin_nontemporal_store(v0, d3 + vi);
+                    if (host_mb4) {
+                        __builtin_nontemporal_store(v0, d_self + vi);
+                    } else {
+                        __builtin_nontemporal_store(v0, d1 + vi);
+                        __builtin_nontemporal_store(v0, d2 + vi);
+                        __builtin_nontemporal_store(v0, d3 + vi);
+                    }
                     const uint64_t out_idx = flat_1d
                         ? (static_cast<uint64_t>(rank) * stride_v4 + vi)
                         : ((static_cast<uint64_t>(t_row) * 4ull + rank) * stride_v4 + c4);
@@ -1696,16 +1791,22 @@ void hix2_p2p_allgather_f16(Hix2P2pAllReduceArgs args) {
             return;
         }
 
-        // Phase 2: Copy 3 remote peer shards from local staging into out4 (hoisted pointers, zero LDS spill).
+        // Phase 2: Copy 3 remote peer shards from local staging (or peer host mailboxes) into out4.
         if (vA < vB) {
             const uint32_t p0 = (rank == 0u) ? 1u : 0u;
             const uint32_t p1_r = (rank <= 1u) ? 2u : 1u;
             const uint32_t p2_r = (rank <= 2u) ? 3u : 2u;
             G_CPTR(uint4) mine4 = reinterpret_cast<G_CPTR(uint4)>(ps->peer_stage_va[rank]) +
                                   (static_cast<uint64_t>(p) * 4ull) * max_u4;
-            G_CPTR(uint4) s0 = mine4 + static_cast<uint64_t>(p0) * max_u4;
-            G_CPTR(uint4) s1 = mine4 + static_cast<uint64_t>(p1_r) * max_u4;
-            G_CPTR(uint4) s2 = mine4 + static_cast<uint64_t>(p2_r) * max_u4;
+            G_CPTR(uint4) s0 = host_mb4
+                ? (reinterpret_cast<G_CPTR(uint4)>(ps->peer_stage_va[p0]) + (static_cast<uint64_t>(p) * 4ull + p0) * max_u4)
+                : (mine4 + static_cast<uint64_t>(p0) * max_u4);
+            G_CPTR(uint4) s1 = host_mb4
+                ? (reinterpret_cast<G_CPTR(uint4)>(ps->peer_stage_va[p1_r]) + (static_cast<uint64_t>(p) * 4ull + p1_r) * max_u4)
+                : (mine4 + static_cast<uint64_t>(p1_r) * max_u4);
+            G_CPTR(uint4) s2 = host_mb4
+                ? (reinterpret_cast<G_CPTR(uint4)>(ps->peer_stage_va[p2_r]) + (static_cast<uint64_t>(p) * 4ull + p2_r) * max_u4)
+                : (mine4 + static_cast<uint64_t>(p2_r) * max_u4);
 
             uint32_t vi = vA + tid;
             if (vi < vB) {
@@ -1740,6 +1841,7 @@ void hix2_p2p_allgather_f16(Hix2P2pAllReduceArgs args) {
         return;
     }
 
+    const bool host_mb = (ps->pad & HIX2_P2P_FLAG_HOST_MAILBOX) != 0u;
     G_CPTR(uint16_t) mine = reinterpret_cast<G_CPTR(uint16_t)>(ps->peer_stage_va[rank]) +
                              (static_cast<uint64_t>(p) * world) * max_elems;
     uint32_t done = 0u;
@@ -1773,7 +1875,11 @@ void hix2_p2p_allgather_f16(Hix2P2pAllReduceArgs args) {
                         const uint32_t j = pow2_world
                             ? (rank ^ step)
                             : ((rank + step < world) ? (rank + step) : (rank + step - world));
-                        G_CPTR(uint4) sj = (j == rank) ? in4 : (mine4 + static_cast<uint64_t>(j) * max_u4);
+                        G_CPTR(uint4) sj = (j == rank)
+                            ? in4
+                            : (host_mb
+                                ? (reinterpret_cast<G_CPTR(uint4)>(ps->peer_stage_va[j]) + (static_cast<uint64_t>(p) * world + j) * max_u4)
+                                : (mine4 + static_cast<uint64_t>(j) * max_u4));
                         out4[row_base + static_cast<uint64_t>(j) * stride_v4] = sj[vi];
                     }
                     if (!flat_1d) {
@@ -1792,7 +1898,11 @@ void hix2_p2p_allgather_f16(Hix2P2pAllReduceArgs args) {
 
     if (done < n) {
         for (uint32_t j = 0u; j < world; ++j) {
-            G_CPTR(uint16_t) src = (j == rank) ? in_p : (mine + static_cast<uint64_t>(j) * max_elems);
+            G_CPTR(uint16_t) src = (j == rank)
+                ? in_p
+                : (host_mb
+                    ? (reinterpret_cast<G_CPTR(uint16_t)>(ps->peer_stage_va[j]) + (static_cast<uint64_t>(p) * world + j) * max_elems)
+                    : (mine + static_cast<uint64_t>(j) * max_elems));
             for (uint32_t i = done + gid; i < n; i += gstride) {
                 const uint32_t t = flat_1d ? 0u : (i / row_elems);
                 const uint32_t c = flat_1d ? i : (i - t * row_elems);
@@ -1840,13 +1950,18 @@ void hix2_p2p_argmax_f32(Hix2P2pArgmaxArgs args) {
         return;
     }
 
+    const bool host_mb = (ps->pad & HIX2_P2P_FLAG_HOST_MAILBOX) != 0u;
     G_CPTR(P2pValIdxPair) mine = reinterpret_cast<G_CPTR(P2pValIdxPair)>(ps->peer_stage_va[rank]) +
                                   (static_cast<uint64_t>(p) * world) * max_elems;
     for (uint32_t i = gid; i < n; i += gstride) {
-        const P2pValIdxPair m0 = mine[i];
+        const P2pValIdxPair m0 = host_mb
+            ? reinterpret_cast<G_CPTR(P2pValIdxPair)>(ps->peer_stage_va[0])[(static_cast<uint64_t>(p) * world) * max_elems + i]
+            : mine[i];
         P2pValIdxPair best = (rank == 0u) ? loader(i) : m0;
         for (uint32_t j = 1u; j < world; ++j) {
-            const P2pValIdxPair mj = mine[static_cast<uint64_t>(j) * max_elems + i];
+            const P2pValIdxPair mj = host_mb
+                ? reinterpret_cast<G_CPTR(P2pValIdxPair)>(ps->peer_stage_va[j])[(static_cast<uint64_t>(p) * world + j) * max_elems + i]
+                : mine[static_cast<uint64_t>(j) * max_elems + i];
             const P2pValIdxPair cand = (j == rank) ? loader(i) : mj;
             if (cand.v > best.v || (cand.v == best.v && cand.idx < best.idx)) {
                 best = cand;
@@ -1865,3 +1980,6 @@ void hix2_p2p_zero_u32(uint64_t va, uint32_t n_words) {
         dst[i] = 0u;
     }
 }
+
+#include "hix2_kir_collectives.h"
+#include "p2p_allreduce_emit.hip"

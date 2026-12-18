@@ -1228,3 +1228,22 @@ test "kir planner: aql chain window occupancy and M<=64 safety guards" {
     try std.testing.expect(!d_split.clear_barrier);
     try std.testing.expectEqualStrings("window_overflow_barrier_split", d_split.reason);
 }
+
+test "emitP2pCollectivesHip emits native HIX2-KIR collective wrappers without drift" {
+    const p2p_src = try emit.emitP2pCollectivesHip(std.testing.allocator);
+    defer std.testing.allocator.free(p2p_src);
+
+    const expected = [_][]const u8{
+        "hix2_p2p_allreduce_pipe_f16",
+        "hix2_p2p_allreduce_pipe_f32",
+        "hix2_p2p_allreduce_pipe_bf16",
+        "hix2_p2p_allreduce_coded_u4_f16",
+        "hix2_p2p_allreduce_coded_u4_bf16",
+        "hix2_p2p_allreduce_wht6_f16",
+        "hix2_p2p_allreduce_wht6_bf16",
+        "HIX2_P2P_FLAG_HOST_MAILBOX",
+    };
+    for (expected) |sym| {
+        try std.testing.expect(std.mem.indexOf(u8, p2p_src, sym) != null);
+    }
+}

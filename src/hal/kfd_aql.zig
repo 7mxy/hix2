@@ -755,6 +755,7 @@ pub const KfdAql = struct {
         .importDmabuf = importDmabuf,
         .freeMem = freeMem,
         .enablePeerAccess = enablePeerAccess,
+        .canAccessPeer = canAccessPeer,
         .loadHsaco = loadHsaco,
         .getKernel = getKernel,
         .createQueue = createQueue,
@@ -777,6 +778,7 @@ pub const KfdAql = struct {
         .gpuInfo = gpuInfo,
         .beginGraphCapture = beginGraphCapture,
         .endGraphCapture = endGraphCapture,
+        .isCapturingQueue = isCapturingQueue,
         .replayGraph = replayGraph,
         .replayGraphPhases = replayGraphPhases,
         .setQueueProfiling = setQueueProfiling,
@@ -1379,6 +1381,15 @@ pub const KfdAql = struct {
         freeKfdHandle(self.kfd_fd, buf.handle, self.devs[buf.dev_idx].topo.gpu_id, true);
     }
 
+    fn canAccessPeer(ctx: *anyopaque, src_dev: u32, dst_dev: u32) bool {
+        const self = fromCtx(ctx);
+        self.mu.lock();
+        defer self.mu.unlock();
+        if (src_dev >= self.num_devs or dst_dev >= self.num_devs) return false;
+        if (src_dev == dst_dev) return true;
+        return !self.devs[src_dev].small_bar and !self.devs[dst_dev].small_bar;
+    }
+
     fn enablePeerAccess(ctx: *anyopaque, src_dev: u32, dst_dev: u32, buf: hal.GpuBuf) hal.Error!u64 {
         const self = fromCtx(ctx);
         self.mu.lock();
@@ -1735,6 +1746,13 @@ pub const KfdAql = struct {
             if (q.capture_graph) |g| g.reset();
         }
         q.capture_graph = null;
+    }
+
+    fn isCapturingQueue(ctx: *anyopaque, q_handle: hal.QueueHandle) bool {
+        const self = fromCtx(ctx);
+        if (q_handle.idx >= self.queues.items.len) return false;
+        const q = self.queues.items[q_handle.idx] orelse return false;
+        return q.capture_graph != null;
     }
 
     fn replayGraph(

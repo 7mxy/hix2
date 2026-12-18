@@ -3,12 +3,15 @@ const linux = std.os.linux;
 const abi = @import("abi");
 const util = @import("util");
 const hal = @import("../hal/hal.zig");
+pub const policy = @import("tp_policy.zig");
 
 const nowNs = util.common.nowNs;
+const HANDOFF_RING_LEN: usize = 32;
 
 comptime {
     if (@sizeOf(abi.Hix2P2pState) != 200) @compileError("Hix2P2pState size mismatch");
     if (@sizeOf(abi.Hix2P2pAllReduceArgs) != 40) @compileError("Hix2P2pAllReduceArgs size mismatch");
+    if (@sizeOf(abi.Hix2P2pAllReducePipeArgs) != 88) @compileError("Hix2P2pAllReducePipeArgs size mismatch");
     if (@sizeOf(abi.Hix2P2pArgmaxArgs) != 48) @compileError("Hix2P2pArgmaxArgs size mismatch");
 }
 
@@ -27,6 +30,39 @@ pub fn pickArgmaxBlocks(rows: usize) u32 {
     return 16;
 }
 
+pub const TpInitOpts = struct {
+    p2p_mode: ?policy.P2pMode = null,
+    shards_raw: ?[]const u8 = null,
+    piecewise_mode: ?policy.PiecewiseMode = null,
+    coded_mode: ?policy.CodedMode = null,
+    prio_queue: ?bool = null,
+    log_config: bool = true,
+};
+
+fn toPolicyP2pMode(m: util.env.P2pMode) policy.P2pMode {
+    return switch (m) {
+        .auto => .auto,
+        .on => .on,
+        .off => .off,
+    };
+}
+
+fn toPolicyPiecewiseMode(m: util.env.PiecewiseMode) policy.PiecewiseMode {
+    return switch (m) {
+        .auto => .auto,
+        .off => .off,
+        .on => .on,
+    };
+}
+
+fn toPolicyCodedMode(m: util.env.CodedMode) policy.CodedMode {
+    return switch (m) {
+        .auto => .auto,
+        .off => .off,
+        .u4 => .u4,
+    };
+}
+
 pub const TpGroup = struct {
     allocator: std.mem.Allocator,
     device: hal.DeviceHAL,
@@ -39,7 +75,24 @@ pub const TpGroup = struct {
     ar_f16: [abi.HIX2_TP_MAX_WORLD]hal.KernelDesc,
     ar_ti8_f16: [abi.HIX2_TP_MAX_WORLD]hal.KernelDesc,
     ar_f32: [abi.HIX2_TP_MAX_WORLD]hal.KernelDesc,
+    ar_pipe_f16: [abi.HIX2_TP_MAX_WORLD]hal.KernelDesc,
+    ar_pipe_f32: [abi.HIX2_TP_MAX_WORLD]hal.KernelDesc,
+    ar_pipe_bf16: [abi.HIX2_TP_MAX_WORLD]hal.KernelDesc,
+    ar_coded_u4_f16: [abi.HIX2_TP_MAX_WORLD]hal.KernelDesc,
+    ar_coded_u4_bf16: [abi.HIX2_TP_MAX_WORLD]hal.KernelDesc,
+    ar_wht6_f16: [abi.HIX2_TP_MAX_WORLD]hal.KernelDesc,
+    ar_wht6_bf16: [abi.HIX2_TP_MAX_WORLD]hal.KernelDesc,
     use_ti8: bool,
+    host_mailbox: bool,
+    p2p_mode: policy.P2pMode,
+    piecewise_mode: policy.PiecewiseMode,
+    coded_mode: policy.CodedMode,
+    prio_queue: bool,
+    prio_queue_handoff: bool,
+    has_asymmetric_shards: bool,
+    shard_weights: [abi.HIX2_TP_MAX_WORLD]f64,
+    pcie_rates_gbs: [abi.HIX2_TP_MAX_WORLD]f64,
+    numa_nodes: [abi.HIX2_TP_MAX_WORLD]i32,
     ag_f16: [abi.HIX2_TP_MAX_WORLD]hal.KernelDesc,
     argmax_f32: [abi.HIX2_TP_MAX_WORLD]hal.KernelDesc,
     zero_u32: [abi.HIX2_TP_MAX_WORLD]hal.KernelDesc,
@@ -50,6 +103,10 @@ pub const TpGroup = struct {
     report_bufs: [abi.HIX2_TP_MAX_WORLD]hal.GpuBuf,
     state_bufs: [abi.HIX2_TP_MAX_WORLD]hal.GpuBuf,
     state_vas: [abi.HIX2_TP_MAX_WORLD]u64,
+    handoff_ring: ?[][HANDOFF_RING_LEN]hal.Signal = null,
+    done_ring: ?[][HANDOFF_RING_LEN]hal.Signal = null,
+    done_armed: [abi.HIX2_TP_MAX_WORLD][HANDOFF_RING_LEN]bool = @splat(@splat(false)),
+    handoff_seq: usize = 0,
 
     pub fn init(
         allocator: std.mem.Allocator,
@@ -61,12 +118,59 @@ pub const TpGroup = struct {
         gpu_list: []const u32,
         max_bytes_in: usize,
     ) !TpGroup {
+        return initWithOpts(allocator, io, device, hsaco_dir, topo, mem_kind, gpu_list, max_bytes_in, .{});
+    }
+
+    fn allocAndMapStage(
+        device: hal.DeviceHAL,
+        w: u32,
+        total_stage_bytes: usize,
+        stage_kind: hal.MemKind,
+        stage_bufs: *[abi.HIX2_TP_MAX_WORLD]hal.GpuBuf,
+    ) !void {
+        var alloc_count: usize = 0;
+        errdefer for (0..alloc_count) |i| {
+            device.freeMem(stage_bufs[i]);
+        };
+        for (0..w) |r| {
+            stage_bufs[r] = try device.allocMem(@intCast(r), total_stage_bytes, stage_kind);
+            alloc_count += 1;
+        }
+        if (w > 1) {
+            for (0..w) |src| {
+                for (0..w) |dst| {
+                    if (src == dst) continue;
+                    const va = try device.enablePeerAccess(@intCast(src), @intCast(dst), stage_bufs[src]);
+                    if (va != stage_bufs[src].va) return error.InvalidGpu;
+                }
+            }
+        }
+    }
+
+    pub fn initWithOpts(
+        allocator: std.mem.Allocator,
+        io: std.Io,
+        device: hal.DeviceHAL,
+        hsaco_dir: []const u8,
+        topo: hal.TopologyInfo,
+        mem_kind: hal.MemKind,
+        gpu_list: []const u32,
+        max_bytes_in: usize,
+        init_opts: TpInitOpts,
+    ) !TpGroup {
         const w: u32 = @intCast(gpu_list.len);
         if (w == 0 or w > abi.HIX2_TP_MAX_WORLD) return error.InvalidGpu;
         if (topo.num_gpus != w) return error.InvalidGpu;
         const max_bytes = (@max(max_bytes_in, 4096) + 255) & ~@as(usize, 255);
 
         const use_ti8 = util.env.getP2pUseTi8();
+        const p2p_mode = init_opts.p2p_mode orelse toPolicyP2pMode(util.env.getP2pMode());
+        const shards_raw = init_opts.shards_raw orelse util.env.getP2pShardsRaw();
+        const piecewise_mode = init_opts.piecewise_mode orelse toPolicyPiecewiseMode(util.env.getP2pPiecewiseMode());
+        const coded_mode = init_opts.coded_mode orelse toPolicyCodedMode(util.env.getP2pCodedMode());
+        const prio_mode = init_opts.prio_queue orelse util.env.getTpPrioQueueMode();
+        const prio_queue = prio_mode orelse true;
+        const prio_queue_handoff = (prio_mode == true);
 
         var self = TpGroup{
             .allocator = allocator,
@@ -80,7 +184,24 @@ pub const TpGroup = struct {
             .ar_f16 = undefined,
             .ar_ti8_f16 = undefined,
             .ar_f32 = undefined,
+            .ar_pipe_f16 = undefined,
+            .ar_pipe_f32 = undefined,
+            .ar_pipe_bf16 = undefined,
+            .ar_coded_u4_f16 = undefined,
+            .ar_coded_u4_bf16 = undefined,
+            .ar_wht6_f16 = undefined,
+            .ar_wht6_bf16 = undefined,
             .use_ti8 = use_ti8,
+            .host_mailbox = (p2p_mode == .off),
+            .p2p_mode = p2p_mode,
+            .piecewise_mode = piecewise_mode,
+            .coded_mode = coded_mode,
+            .prio_queue = prio_queue,
+            .prio_queue_handoff = prio_queue_handoff,
+            .has_asymmetric_shards = false,
+            .shard_weights = @splat(0.0),
+            .pcie_rates_gbs = @splat(0.0),
+            .numa_nodes = @splat(-1),
             .ag_f16 = undefined,
             .argmax_f32 = undefined,
             .zero_u32 = undefined,
@@ -94,52 +215,104 @@ pub const TpGroup = struct {
         };
         for (gpu_list, 0..) |gi, r| {
             self.gpu_indices[r] = gi;
+            const info = device.gpuInfo(@intCast(r));
+            if (info.drm_render_minor > 0) {
+                const probed = policy.probeSysfsGpuInfo(allocator, io, info.drm_render_minor);
+                self.pcie_rates_gbs[r] = probed.bw_gbs;
+                self.numa_nodes[r] = probed.numa_node;
+            }
         }
 
-        const uncached_kind: hal.MemKind = if (topo.backend == .kfd_aql) .device_uncached else .device_cached;
-        const stage_bytes = 2 * @as(usize, w) * max_bytes;
-        const total_stage_bytes = stage_bytes + abi.HIX2_AR_FLAG_PAGE;
+        self.has_asymmetric_shards = policy.resolveShardWeights(
+            shards_raw,
+            self.pcie_rates_gbs[0..w],
+            w,
+            &self.shard_weights,
+        ) catch |err| {
+            std.debug.print("[P2P] invalid HIX2_P2P_SHARDS '{s}': {s}\n", .{ shards_raw orelse "", @errorName(err) });
+            return err;
+        };
 
-        var peer_stage_vas: [abi.HIX2_TP_MAX_WORLD]u64 = @splat(0);
-        var peer_flags_vas: [abi.HIX2_TP_MAX_WORLD]u64 = @splat(0);
+        if (w > 1 and p2p_mode == .auto) {
+            for (0..w) |src| {
+                for (0..w) |dst| {
+                    if (src == dst) continue;
+                    if (!device.canAccessPeer(@intCast(src), @intCast(dst))) {
+                        self.host_mailbox = true;
+                        break;
+                    }
+                }
+                if (self.host_mailbox) break;
+            }
+        }
 
+        const q_prio: hal.QueuePriority = if (prio_queue) .high else .normal;
         for (0..w) |r| {
             const dev: u32 = @intCast(r);
-            self.queues[r] = try device.createQueue(dev, .high);
+            self.queues[r] = try device.createQueue(dev, q_prio);
             self.sigs[r] = try device.allocSignal(dev);
             const mod = try device.loadHsacoFile(allocator, io, dev, hsaco_dir, "p2p_allreduce.hsaco");
             self.ar_f16[r] = try device.getKernel(mod, "hix2_p2p_allreduce_f16");
             self.ar_ti8_f16[r] = try device.getKernel(mod, "hix2_p2p_allreduce_ti8_f16");
             self.ar_f32[r] = try device.getKernel(mod, "hix2_p2p_allreduce_f32");
+            self.ar_pipe_f16[r] = try device.getKernel(mod, "hix2_p2p_allreduce_pipe_f16");
+            self.ar_pipe_f32[r] = try device.getKernel(mod, "hix2_p2p_allreduce_pipe_f32");
+            self.ar_pipe_bf16[r] = try device.getKernel(mod, "hix2_p2p_allreduce_pipe_bf16");
+            self.ar_coded_u4_f16[r] = try device.getKernel(mod, "hix2_p2p_allreduce_coded_u4_f16");
+            self.ar_coded_u4_bf16[r] = try device.getKernel(mod, "hix2_p2p_allreduce_coded_u4_bf16");
+            self.ar_wht6_f16[r] = try device.getKernel(mod, "hix2_p2p_allreduce_wht6_f16");
+            self.ar_wht6_bf16[r] = try device.getKernel(mod, "hix2_p2p_allreduce_wht6_bf16");
             self.ag_f16[r] = try device.getKernel(mod, "hix2_p2p_allgather_f16");
             self.argmax_f32[r] = try device.getKernel(mod, "hix2_p2p_argmax_f32");
             self.zero_u32[r] = try device.getKernel(mod, "hix2_p2p_zero_u32");
 
-            self.stage_bufs[r] = try device.allocMem(dev, total_stage_bytes, uncached_kind);
             self.arrive_bufs[r] = try device.allocMem(dev, 4096, mem_kind);
             self.seq_bufs[r] = try device.allocMem(dev, 4096, mem_kind);
             self.timeout_bufs[r] = try device.allocMem(dev, 4096, mem_kind);
             self.report_bufs[r] = try device.allocMem(dev, 4096, .host_pinned);
             self.state_bufs[r] = try device.allocMem(dev, 4096, mem_kind);
             self.state_vas[r] = if (w > 1) self.state_bufs[r].va else 0;
+        }
 
+        const p2p_kind: hal.MemKind = if (topo.backend == .kfd_aql) .device_uncached else .device_cached;
+        const stage_bytes = 2 * @as(usize, w) * max_bytes;
+        const total_stage_bytes = stage_bytes + abi.HIX2_AR_FLAG_PAGE;
+
+        if (!self.host_mailbox) {
+            allocAndMapStage(device, w, total_stage_bytes, p2p_kind, &self.stage_bufs) catch |err| {
+                if (p2p_mode != .auto) return err;
+                self.host_mailbox = true;
+                try allocAndMapStage(device, w, total_stage_bytes, .host_pinned, &self.stage_bufs);
+            };
+        } else {
+            try allocAndMapStage(device, w, total_stage_bytes, .host_pinned, &self.stage_bufs);
+        }
+
+        if (prio_queue_handoff and w > 1) {
+            const h_ring = try allocator.alloc([HANDOFF_RING_LEN]hal.Signal, w);
+            errdefer allocator.free(h_ring);
+            const d_ring = try allocator.alloc([HANDOFF_RING_LEN]hal.Signal, w);
+            errdefer allocator.free(d_ring);
+            for (0..w) |r| {
+                for (0..HANDOFF_RING_LEN) |s| {
+                    h_ring[r][s] = try device.allocSignal(@intCast(r));
+                    d_ring[r][s] = try device.allocSignal(@intCast(r));
+                }
+            }
+            self.handoff_ring = h_ring;
+            self.done_ring = d_ring;
+        }
+
+        var peer_stage_vas: [abi.HIX2_TP_MAX_WORLD]u64 = @splat(0);
+        var peer_flags_vas: [abi.HIX2_TP_MAX_WORLD]u64 = @splat(0);
+        for (0..w) |r| {
             peer_stage_vas[r] = self.stage_bufs[r].va;
             peer_flags_vas[r] = self.stage_bufs[r].va + stage_bytes;
         }
 
-        // Cross-map every rank's uncached stage+flags buffer onto every peer rank.
-        if (w > 1) {
-            for (0..w) |src| {
-                for (0..w) |dst| {
-                    if (src == dst) continue;
-                    const va = try device.enablePeerAccess(@intCast(src), @intCast(dst), self.stage_bufs[src]);
-                    if (va != self.stage_bufs[src].va) return error.InvalidGpu;
-                }
-            }
-        }
-
         // Initialize Hix2P2pState + zero all control & flag pages on each rank.
         const zeros: [4096]u8 = @splat(0);
+        const state_flags: u32 = if (self.host_mailbox) abi.HIX2_P2P_FLAG_HOST_MAILBOX else 0;
         for (0..w) |r| {
             try device.copyH2D(self.arrive_bufs[r], 0, &zeros);
             try device.copyH2D(self.seq_bufs[r], 0, &zeros);
@@ -159,7 +332,7 @@ pub const TpGroup = struct {
                 .rank = @intCast(r),
                 .world = w,
                 .pace = 0,
-                .pad = 0,
+                .pad = state_flags,
             };
             try device.copyH2D(self.state_bufs[r], 0, std.mem.asBytes(&st));
 
@@ -173,10 +346,36 @@ pub const TpGroup = struct {
         for (0..w) |r| {
             try device.waitSignal(self.queues[r], &self.sigs[r], 5_000_000_000);
         }
+        if (init_opts.log_config and w > 1) {
+            std.debug.print("[P2P] world={d} transport={s} asym_shards={} coded={s} piecewise={s} prio_handoff={}\n", .{
+                w,
+                if (self.host_mailbox) "host_mailbox" else "p2p_bar",
+                self.has_asymmetric_shards,
+                @tagName(coded_mode),
+                @tagName(piecewise_mode),
+                prio_queue_handoff,
+            });
+        }
         return self;
     }
 
     pub fn deinit(self: *TpGroup) void {
+        if (self.handoff_ring) |h_ring| {
+            for (0..self.world) |r| {
+                for (0..HANDOFF_RING_LEN) |s| {
+                    self.device.freeSignal(@intCast(r), h_ring[r][s]);
+                }
+            }
+            self.allocator.free(h_ring);
+        }
+        if (self.done_ring) |d_ring| {
+            for (0..self.world) |r| {
+                for (0..HANDOFF_RING_LEN) |s| {
+                    self.device.freeSignal(@intCast(r), d_ring[r][s]);
+                }
+            }
+            self.allocator.free(d_ring);
+        }
         for (0..self.world) |r| {
             self.device.destroyQueue(self.queues[r]);
             self.device.freeSignal(@intCast(r), self.sigs[r]);
@@ -231,19 +430,113 @@ pub const TpGroup = struct {
         if (first_err) |err| return err;
     }
 
-    /// Submits FP16/FP32 P2P all-reduce on all `W` queues BEFORE waiting on any rank!
+    fn dispatchCollectiveKernel(
+        self: *TpGroup,
+        r: usize,
+        kern: hal.KernelDesc,
+        nblocks: u32,
+        arg_bytes: []const u8,
+        ext_queues: ?[]const hal.QueueHandle,
+        ext_sigs: ?[]hal.Signal,
+        sync_host: bool,
+        slot_idx: usize,
+    ) !hal.QueueHandle {
+        const direct_q = if (ext_queues) |qs| qs[r] else self.queues[r];
+        const need_sys_rel = sync_host or (ext_sigs != null);
+        const opts: hal.DispatchOpts = .{
+            .acquire = if (sync_host) .system else .agent,
+            .release = if (need_sys_rel) .system else .agent,
+            .flush_doorbell = true,
+        };
+        const ext_sig: ?*hal.Signal = if (ext_sigs) |ss| &ss[r] else null;
+        const sig: ?*hal.Signal = ext_sig orelse if (sync_host) &self.sigs[r] else null;
+        const use_handoff = self.prio_queue_handoff and
+            ext_queues != null and
+            !self.device.isCapturingQueue(direct_q);
+
+        if (!use_handoff) {
+            try self.device.submitKernelEx(direct_q, kern, .{ nblocks, 1, 1 }, .{ 256, 1, 1 }, 0, arg_bytes, sig, opts);
+            return direct_q;
+        }
+
+        const h_ring = self.handoff_ring.?;
+        const d_ring = self.done_ring.?;
+        if (self.done_armed[r][slot_idx]) {
+            if (!self.device.pollSignal(&d_ring[r][slot_idx])) {
+                try self.device.waitSignal(self.queues[r], &d_ring[r][slot_idx], 65_000_000_000);
+            }
+            self.done_armed[r][slot_idx] = false;
+        }
+        try self.device.submitBarrierEx(direct_q, &.{}, &h_ring[r][slot_idx], .{
+            .barrier = true,
+            .acquire = .agent,
+            .release = .agent,
+            .flush_doorbell = true,
+        });
+        try self.device.submitBarrierEx(self.queues[r], &.{h_ring[r][slot_idx]}, null, .{
+            .barrier = true,
+            .acquire = .agent,
+            .release = .agent,
+            .flush_doorbell = false,
+        });
+        if (sync_host) {
+            try self.device.submitKernelEx(self.queues[r], kern, .{ nblocks, 1, 1 }, .{ 256, 1, 1 }, 0, arg_bytes, sig, opts);
+            return self.queues[r];
+        }
+        try self.device.submitKernelEx(self.queues[r], kern, .{ nblocks, 1, 1 }, .{ 256, 1, 1 }, 0, arg_bytes, &d_ring[r][slot_idx], .{
+            .acquire = .agent,
+            .release = .agent,
+            .flush_doorbell = true,
+        });
+        self.done_armed[r][slot_idx] = true;
+        try self.device.submitBarrierEx(direct_q, &.{d_ring[r][slot_idx]}, ext_sig, .{
+            .barrier = true,
+            .acquire = .agent,
+            .release = if (ext_sig != null) .system else .agent,
+            .flush_doorbell = true,
+        });
+        return direct_q;
+    }
+
+    fn selectLegacyAllReduceKernel(self: *const TpGroup, r: usize, dtype: policy.Dtype, use_ti8_kern: bool) hal.KernelDesc {
+        return switch (dtype) {
+            .f16 => if (use_ti8_kern) self.ar_ti8_f16[r] else self.ar_f16[r],
+            .f32 => self.ar_f32[r],
+            .bf16 => self.ar_pipe_bf16[r],
+        };
+    }
+
+    fn selectPipeKernel(self: *const TpGroup, r: usize, dtype: policy.Dtype, kind: policy.ArKernelKind) hal.KernelDesc {
+        return switch (kind) {
+            .pipe_exact => switch (dtype) {
+                .f16 => self.ar_pipe_f16[r],
+                .f32 => self.ar_pipe_f32[r],
+                .bf16 => self.ar_pipe_bf16[r],
+            },
+            .coded_u4 => switch (dtype) {
+                .f16 => self.ar_coded_u4_f16[r],
+                .bf16 => self.ar_coded_u4_bf16[r],
+                .f32 => self.ar_pipe_f32[r],
+            },
+            .legacy_ti8 => self.ar_ti8_f16[r],
+            .legacy_one_or_two_shot => self.selectLegacyAllReduceKernel(r, dtype, false),
+        };
+    }
+
+    /// Submits FP16/FP32/BF16 P2P/host-mailbox all-reduce on all `W` queues BEFORE waiting on any rank!
     fn submitAllReduceTyped(
         self: *TpGroup,
         in_vas: []const u64,
         out_vas: []const u64,
         n_elems: usize,
-        elem_bytes: usize,
+        dtype: policy.Dtype,
         ext_queues: ?[]const hal.QueueHandle,
         ext_sigs: ?[]hal.Signal,
         sync_host: bool,
     ) !void {
-        if (self.world <= 1) return;
+        if (self.world <= 1 or n_elems == 0) return;
         if (in_vas.len < self.world or out_vas.len < self.world) return error.InvalidArgs;
+        const elem_bytes = dtype.elemBytes();
         const max_chunk_elems = self.max_bytes / elem_bytes;
         var off: usize = 0;
         while (off < n_elems) {
@@ -252,40 +545,117 @@ pub const TpGroup = struct {
             const held_n = try self.holdAllLinks(ext_queues);
             var released = false;
             errdefer if (!released) self.releaseAllLinks(ext_queues, held_n) catch {};
+            const plan = policy.selectAllReduceStrategy(
+                dtype,
+                @intCast(chunk),
+                self.world,
+                self.max_bytes,
+                sync_host,
+                self.use_ti8,
+                self.has_asymmetric_shards,
+                self.piecewise_mode,
+                self.coded_mode,
+                self.host_mailbox,
+                self.shard_weights[0..self.world],
+            );
+
+            const slot_idx = self.handoff_seq % HANDOFF_RING_LEN;
+            self.handoff_seq +%= 1;
+
+            var wait_qs: [abi.HIX2_TP_MAX_WORLD]hal.QueueHandle = undefined;
             for (0..self.world) |r| {
-                const q = if (ext_queues) |qs| qs[r] else self.queues[r];
-                const sig: ?*hal.Signal = if (sync_host) (if (ext_sigs) |ss| &ss[r] else &self.sigs[r]) else null;
-                const kern = if (elem_bytes == 2)
-                    (if (!sync_host and self.use_ti8 and self.world > 2 and chunk >= 32768) self.ar_ti8_f16[r] else self.ar_f16[r])
-                else
-                    self.ar_f32[r];
-                const args = abi.Hix2P2pAllReduceArgs{
-                    .p2p_state_va = self.state_vas[r],
-                    .in_va = in_vas[r] + off * elem_bytes,
-                    .out_va = out_vas[r] + off * elem_bytes,
-                    .n_elems = @intCast(chunk),
-                    .n_blocks = nblocks,
-                    .dtype = if (elem_bytes == 2) 0 else 1,
-                    .pad = 0,
-                };
-                const need_sys_rel = sync_host or (ext_sigs != null);
-                const opts: hal.DispatchOpts = .{
-                    .acquire = if (sync_host) .system else .agent,
-                    .release = if (need_sys_rel) .system else .agent,
-                    .flush_doorbell = true,
-                };
-                try self.device.submitKernelEx(q, kern, .{ nblocks, 1, 1 }, .{ 256, 1, 1 }, 0, std.mem.asBytes(&args), sig, opts);
+                switch (plan.kernel) {
+                    .legacy_one_or_two_shot, .legacy_ti8 => {
+                        const kern = self.selectLegacyAllReduceKernel(r, dtype, plan.kernel == .legacy_ti8);
+                        const args = abi.Hix2P2pAllReduceArgs{
+                            .p2p_state_va = self.state_vas[r],
+                            .in_va = in_vas[r] + off * elem_bytes,
+                            .out_va = out_vas[r] + off * elem_bytes,
+                            .n_elems = @intCast(chunk),
+                            .n_blocks = nblocks,
+                            .dtype = @intFromEnum(dtype),
+                            .pad = 0,
+                        };
+                        wait_qs[r] = try self.dispatchCollectiveKernel(r, kern, nblocks, std.mem.asBytes(&args), ext_queues, ext_sigs, sync_host, slot_idx);
+                    },
+                    .pipe_exact, .coded_u4 => {
+                        const kern = self.selectPipeKernel(r, dtype, plan.kernel);
+                        const args = abi.Hix2P2pAllReducePipeArgs{
+                            .p2p_state_va = self.state_vas[r],
+                            .in_va = in_vas[r] + off * elem_bytes,
+                            .out_va = out_vas[r] + off * elem_bytes,
+                            .n_elems = @intCast(chunk),
+                            .n_blocks = nblocks,
+                            .dtype = @intFromEnum(dtype),
+                            .n_pieces = plan.n_pieces,
+                            .shard_off = plan.shards.shard_off,
+                            .sh_max = plan.shards.sh_max,
+                            .flags = plan.flags,
+                            .pad = 0,
+                        };
+                        wait_qs[r] = try self.dispatchCollectiveKernel(r, kern, nblocks, std.mem.asBytes(&args), ext_queues, ext_sigs, sync_host, slot_idx);
+                    },
+                }
             }
-            released = true;
-            try self.releaseAllLinks(ext_queues, held_n);
             if (sync_host) {
                 for (0..self.world) |r| {
-                    const q = if (ext_queues) |qs| qs[r] else self.queues[r];
                     const sig = if (ext_sigs) |ss| &ss[r] else &self.sigs[r];
-                    try self.device.waitSignal(q, sig, 65_000_000_000);
+                    try self.device.waitSignal(wait_qs[r], sig, 65_000_000_000);
                 }
                 try self.checkAbort();
             }
+            released = true;
+            try self.releaseAllLinks(ext_queues, held_n);
+            off += chunk;
+        }
+    }
+
+    /// Lossy WHT6 rotated 6-bit collective helper strictly for explicit kernel self-testing.
+    /// Excluded from `selectAllReduceStrategy` and all exact TP model reductions.
+    pub fn allReduceWht6ExperimentalF16(
+        self: *TpGroup,
+        in_vas: []const u64,
+        out_vas: []const u64,
+        n_elems: usize,
+    ) !void {
+        if (self.world <= 1 or n_elems == 0) return;
+        if (in_vas.len < self.world or out_vas.len < self.world) return error.InvalidArgs;
+        const max_chunk_elems = self.max_bytes / 2;
+        var off: usize = 0;
+        while (off < n_elems) {
+            const chunk = @min(max_chunk_elems, n_elems - off);
+            if (!policy.wht6FitsSlot(@intCast(chunk), self.max_bytes)) return error.InvalidChunkSize;
+            const nblocks = pickBlocks(chunk * 2, self.world);
+            const held_n = try self.holdAllLinks(null);
+            var released = false;
+            errdefer if (!released) self.releaseAllLinks(null, held_n) catch {};
+            const shards = policy.computeShardTable(@intCast(chunk), self.world, policy.CODED_U4_TILE_ELEMS, self.shard_weights[0..self.world]);
+            const slot_idx = self.handoff_seq % HANDOFF_RING_LEN;
+            self.handoff_seq +%= 1;
+
+            var wait_qs: [abi.HIX2_TP_MAX_WORLD]hal.QueueHandle = undefined;
+            for (0..self.world) |r| {
+                const args = abi.Hix2P2pAllReducePipeArgs{
+                    .p2p_state_va = self.state_vas[r],
+                    .in_va = in_vas[r] + off * 2,
+                    .out_va = out_vas[r] + off * 2,
+                    .n_elems = @intCast(chunk),
+                    .n_blocks = nblocks,
+                    .dtype = @intFromEnum(policy.Dtype.f16),
+                    .n_pieces = 1,
+                    .shard_off = shards.shard_off,
+                    .sh_max = shards.sh_max,
+                    .flags = if (self.host_mailbox) 1 else 0,
+                    .pad = 0,
+                };
+                wait_qs[r] = try self.dispatchCollectiveKernel(r, self.ar_wht6_f16[r], nblocks, std.mem.asBytes(&args), null, null, true, slot_idx);
+            }
+            for (0..self.world) |r| {
+                try self.device.waitSignal(wait_qs[r], &self.sigs[r], 65_000_000_000);
+            }
+            try self.checkAbort();
+            released = true;
+            try self.releaseAllLinks(null, held_n);
             off += chunk;
         }
     }
@@ -298,7 +668,18 @@ pub const TpGroup = struct {
         ext_queues: ?[]const hal.QueueHandle,
         ext_sigs: ?[]hal.Signal,
     ) !void {
-        try self.submitAllReduceTyped(in_vas, out_vas, n_elems, 2, ext_queues, ext_sigs, true);
+        try self.submitAllReduceTyped(in_vas, out_vas, n_elems, .f16, ext_queues, ext_sigs, true);
+    }
+
+    pub fn allReduceBF16(
+        self: *TpGroup,
+        in_vas: []const u64,
+        out_vas: []const u64,
+        n_elems: usize,
+        ext_queues: ?[]const hal.QueueHandle,
+        ext_sigs: ?[]hal.Signal,
+    ) !void {
+        try self.submitAllReduceTyped(in_vas, out_vas, n_elems, .bf16, ext_queues, ext_sigs, true);
     }
 
     pub fn allReduceF32(
@@ -309,7 +690,7 @@ pub const TpGroup = struct {
         ext_queues: ?[]const hal.QueueHandle,
         ext_sigs: ?[]hal.Signal,
     ) !void {
-        try self.submitAllReduceTyped(in_vas, out_vas, n_elems, 4, ext_queues, ext_sigs, true);
+        try self.submitAllReduceTyped(in_vas, out_vas, n_elems, .f32, ext_queues, ext_sigs, true);
     }
 
     pub fn allReduceF16Async(
@@ -319,7 +700,17 @@ pub const TpGroup = struct {
         n_elems: usize,
         ext_queues: ?[]const hal.QueueHandle,
     ) !void {
-        try self.submitAllReduceTyped(in_vas, out_vas, n_elems, 2, ext_queues, null, false);
+        try self.submitAllReduceTyped(in_vas, out_vas, n_elems, .f16, ext_queues, null, false);
+    }
+
+    pub fn allReduceBF16Async(
+        self: *TpGroup,
+        in_vas: []const u64,
+        out_vas: []const u64,
+        n_elems: usize,
+        ext_queues: ?[]const hal.QueueHandle,
+    ) !void {
+        try self.submitAllReduceTyped(in_vas, out_vas, n_elems, .bf16, ext_queues, null, false);
     }
 
     pub fn allReduceF32Async(
@@ -329,7 +720,7 @@ pub const TpGroup = struct {
         n_elems: usize,
         ext_queues: ?[]const hal.QueueHandle,
     ) !void {
-        try self.submitAllReduceTyped(in_vas, out_vas, n_elems, 4, ext_queues, null, false);
+        try self.submitAllReduceTyped(in_vas, out_vas, n_elems, .f32, ext_queues, null, false);
     }
 
     fn dispatchAllGatherChunk(
@@ -349,9 +740,11 @@ pub const TpGroup = struct {
         const held_n = try self.holdAllLinks(ext_queues);
         var released = false;
         errdefer if (!released) self.releaseAllLinks(ext_queues, held_n) catch {};
+        const slot_idx = self.handoff_seq % HANDOFF_RING_LEN;
+        self.handoff_seq +%= 1;
+
+        var wait_qs: [abi.HIX2_TP_MAX_WORLD]hal.QueueHandle = undefined;
         for (0..self.world) |r| {
-            const q = if (ext_queues) |qs| qs[r] else self.queues[r];
-            const sig: ?*hal.Signal = if (sync_host) (if (ext_sigs) |ss| &ss[r] else &self.sigs[r]) else null;
             const args = abi.Hix2P2pAllReduceArgs{
                 .p2p_state_va = self.state_vas[r],
                 .in_va = in_vas[r] + in_byte_off,
@@ -361,24 +754,17 @@ pub const TpGroup = struct {
                 .dtype = row_arg,
                 .pad = stride_arg,
             };
-            const need_sys_rel = sync_host or (ext_sigs != null);
-            const opts: hal.DispatchOpts = .{
-                .acquire = if (sync_host) .system else .agent,
-                .release = if (need_sys_rel) .system else .agent,
-                .flush_doorbell = true,
-            };
-            try self.device.submitKernelEx(q, self.ag_f16[r], .{ nblocks, 1, 1 }, .{ 256, 1, 1 }, 0, std.mem.asBytes(&args), sig, opts);
+            wait_qs[r] = try self.dispatchCollectiveKernel(r, self.ag_f16[r], nblocks, std.mem.asBytes(&args), ext_queues, ext_sigs, sync_host, slot_idx);
         }
-        released = true;
-        try self.releaseAllLinks(ext_queues, held_n);
         if (sync_host) {
             for (0..self.world) |r| {
-                const q = if (ext_queues) |qs| qs[r] else self.queues[r];
                 const sig = if (ext_sigs) |ss| &ss[r] else &self.sigs[r];
-                try self.device.waitSignal(q, sig, 65_000_000_000);
+                try self.device.waitSignal(wait_qs[r], sig, 65_000_000_000);
             }
             try self.checkAbort();
         }
+        released = true;
+        try self.releaseAllLinks(ext_queues, held_n);
     }
 
     /// Submits FP16 P2P all-gather on all `W` queues BEFORE waiting on any rank.
@@ -504,9 +890,11 @@ pub const TpGroup = struct {
         const held_n = try self.holdAllLinks(ext_queues);
         var released = false;
         errdefer if (!released) self.releaseAllLinks(ext_queues, held_n) catch {};
+        const slot_idx = self.handoff_seq % HANDOFF_RING_LEN;
+        self.handoff_seq +%= 1;
+
+        var wait_qs: [abi.HIX2_TP_MAX_WORLD]hal.QueueHandle = undefined;
         for (0..self.world) |r| {
-            const q = if (ext_queues) |qs| qs[r] else self.queues[r];
-            const sig: ?*hal.Signal = if (ext_sigs) |ss| &ss[r] else if (sync_host) &self.sigs[r] else null;
             const args = abi.Hix2P2pArgmaxArgs{
                 .p2p_state_va = self.state_vas[r],
                 .in_val_va = in_val_vas[r],
@@ -517,24 +905,17 @@ pub const TpGroup = struct {
                 .vocab_offset = vocab_offsets[r],
                 .pad = 0,
             };
-            const need_sys_rel = sync_host or (ext_sigs != null);
-            const opts: hal.DispatchOpts = .{
-                .acquire = if (sync_host) .system else .agent,
-                .release = if (need_sys_rel) .system else .agent,
-                .flush_doorbell = true,
-            };
-            try self.device.submitKernelEx(q, self.argmax_f32[r], .{ nblocks, 1, 1 }, .{ 256, 1, 1 }, 0, std.mem.asBytes(&args), sig, opts);
+            wait_qs[r] = try self.dispatchCollectiveKernel(r, self.argmax_f32[r], nblocks, std.mem.asBytes(&args), ext_queues, ext_sigs, sync_host, slot_idx);
         }
-        released = true;
-        try self.releaseAllLinks(ext_queues, held_n);
         if (sync_host) {
             for (0..self.world) |r| {
-                const q = if (ext_queues) |qs| qs[r] else self.queues[r];
                 const sig = if (ext_sigs) |ss| &ss[r] else &self.sigs[r];
-                try self.device.waitSignal(q, sig, 65_000_000_000);
+                try self.device.waitSignal(wait_qs[r], sig, 65_000_000_000);
             }
             try self.checkAbort();
         }
+        released = true;
+        try self.releaseAllLinks(ext_queues, held_n);
     }
 
     pub fn argmaxF32(
@@ -567,6 +948,21 @@ pub const TpGroup = struct {
 fn detPatternF64(rank: usize, elem: usize) f64 {
     const x: f64 = @floatFromInt(((rank + 1) * 131 +% elem * 17) & 255);
     return (x - 128.0) * 0.015625;
+}
+
+fn f32ToBf16Bits(v: f32) u16 {
+    var bits: u32 = @bitCast(v);
+    if ((bits & 0x7FFF_FFFF) > 0x7F80_0000) {
+        return @truncate((bits >> 16) | 0x0040);
+    }
+    const lsb: u32 = (bits >> 16) & 1;
+    bits +%= 0x7FFF +% lsb;
+    return @truncate(bits >> 16);
+}
+
+fn bf16BitsToF32(b: u16) f32 {
+    const bits: u32 = @as(u32, b) << 16;
+    return @bitCast(bits);
 }
 
 pub fn runP2pSelfTest(
@@ -664,10 +1060,10 @@ pub fn runP2pSelfTest(
                 return error.VerificationFailed;
             }
         }
+        if (max_abs > 1.0e-2) return error.VerificationFailed;
         try out.print("[PASS] p2p_ar_f16 (W={d}, bytes={d}, n={d}): max_abs={e:.3} rank_diff_bytes=0\n", .{
             w, sz, n_f16, max_abs,
         });
-        if (max_abs > 1.0e-2) return error.VerificationFailed;
     }
 
     // FP16 TI8 async RS+AG tests (W > 2, aligned + unaligned tail elements, cross-rank bit-exactness)
@@ -713,10 +1109,10 @@ pub fn runP2pSelfTest(
                     return error.VerificationFailed;
                 }
             }
+            if (max_abs > 0.25) return error.VerificationFailed;
             try out.print("[PASS] p2p_ar_ti8_f16 (W={d}, bytes={d}, n={d}): max_abs={e:.3} rank_diff_bytes=0\n", .{
                 w, sz, n_f16, max_abs,
             });
-            if (max_abs > 0.25) return error.VerificationFailed;
         }
     }
 
@@ -749,6 +1145,161 @@ pub fn runP2pSelfTest(
             w, sz, n_f32, max_abs,
         });
         if (max_abs > 1.0e-5) return error.VerificationFailed;
+    }
+
+    // 1a-kir. Asymmetric piecewise exact, lossless coded_u4 (FP16 & BF16), and WHT6 parity
+    {
+        const asym_str: []const u8 = if (w == 4) "4,4,1,1" else if (w == 2) "3,1" else "auto";
+        var pipe_grp = try TpGroup.initWithOpts(allocator, io, device, hsaco_dir, topo, mem_kind, gpu_list, 8 * 1024 * 1024, .{
+            .shards_raw = asym_str,
+            .piecewise_mode = .on,
+            .coded_mode = .off,
+            .log_config = false,
+        });
+        defer pipe_grp.deinit();
+
+        const test_n: usize = 131072 + 19;
+        const sz = test_n * 2;
+        const h16 = std.mem.bytesAsSlice(u16, host_in[0..sz]);
+        for (0..w) |r| {
+            for (0..test_n) |i| {
+                h16[i] = @bitCast(@as(f16, @floatCast(detPatternF64(r, i))));
+            }
+            try device.copyH2D(in_bufs[r], 0, host_in[0..sz]);
+        }
+        try pipe_grp.allReduceF16(in_vas[0..w], out_vas[0..w], test_n, null, null);
+        try device.copyD2H(host_out0[0..sz], out_bufs[0], 0);
+        const got0 = std.mem.bytesAsSlice(u16, host_out0[0..sz]);
+        var max_abs: f64 = 0.0;
+        for (0..test_n) |i| {
+            var ref_sum: f64 = 0.0;
+            for (0..w) |r| {
+                const hf: f16 = @floatCast(detPatternF64(r, i));
+                ref_sum += @as(f64, @floatCast(hf));
+            }
+            const ref_h: f16 = @floatCast(ref_sum);
+            max_abs = @max(max_abs, @abs(@as(f64, @floatCast(@as(f16, @bitCast(got0[i])))) - @as(f64, @floatCast(ref_h))));
+        }
+        for (1..w) |r| {
+            try device.copyD2H(host_out_r[0..sz], out_bufs[r], 0);
+            if (!std.mem.eql(u8, host_out0[0..sz], host_out_r[0..sz])) return error.VerificationFailed;
+        }
+        try out.print("[PASS] p2p_ar_pipe_f16 (W={d}, n={d}, asym={s}): max_abs={e:.3} rank_diff_bytes=0\n", .{ w, test_n, asym_str, max_abs });
+        if (max_abs > 1.0e-2) return error.VerificationFailed;
+
+        // Lossless coded_u4 BF16 + FP16 exactness
+        var u4_grp = try TpGroup.initWithOpts(allocator, io, device, hsaco_dir, topo, mem_kind, gpu_list, 8 * 1024 * 1024, .{
+            .shards_raw = asym_str,
+            .piecewise_mode = .auto,
+            .coded_mode = .u4,
+            .log_config = false,
+        });
+        defer u4_grp.deinit();
+
+        try u4_grp.allReduceF16(in_vas[0..w], out_vas[0..w], test_n, null, null);
+        try device.copyD2H(host_out0[0..sz], out_bufs[0], 0);
+        max_abs = 0.0;
+        for (0..test_n) |i| {
+            var ref_sum: f64 = 0.0;
+            for (0..w) |r| {
+                const hf: f16 = @floatCast(detPatternF64(r, i));
+                ref_sum += @as(f64, @floatCast(hf));
+            }
+            const ref_h: f16 = @floatCast(ref_sum);
+            max_abs = @max(max_abs, @abs(@as(f64, @floatCast(@as(f16, @bitCast(got0[i])))) - @as(f64, @floatCast(ref_h))));
+        }
+        for (1..w) |r| {
+            try device.copyD2H(host_out_r[0..sz], out_bufs[r], 0);
+            if (!std.mem.eql(u8, host_out0[0..sz], host_out_r[0..sz])) return error.VerificationFailed;
+        }
+        try out.print("[PASS] p2p_ar_coded_u4_f16 (W={d}, n={d}): max_abs={e:.3} rank_diff_bytes=0\n", .{ w, test_n, max_abs });
+        if (max_abs > 1.0e-2) return error.VerificationFailed;
+
+        // BF16 coded_u4 lossless test
+        for (0..w) |r| {
+            for (0..test_n) |i| {
+                h16[i] = f32ToBf16Bits(@floatCast(detPatternF64(r, i)));
+            }
+            try device.copyH2D(in_bufs[r], 0, host_in[0..sz]);
+        }
+        try u4_grp.allReduceBF16(in_vas[0..w], out_vas[0..w], test_n, null, null);
+        try device.copyD2H(host_out0[0..sz], out_bufs[0], 0);
+        max_abs = 0.0;
+        for (0..test_n) |i| {
+            var ref_sum: f32 = 0.0;
+            for (0..w) |r| {
+                ref_sum += bf16BitsToF32(f32ToBf16Bits(@floatCast(detPatternF64(r, i))));
+            }
+            const ref_bf = bf16BitsToF32(f32ToBf16Bits(ref_sum));
+            max_abs = @max(max_abs, @abs(@as(f64, bf16BitsToF32(got0[i])) - @as(f64, ref_bf)));
+        }
+        for (1..w) |r| {
+            try device.copyD2H(host_out_r[0..sz], out_bufs[r], 0);
+            if (!std.mem.eql(u8, host_out0[0..sz], host_out_r[0..sz])) return error.VerificationFailed;
+        }
+        try out.print("[PASS] p2p_ar_coded_u4_bf16 (W={d}, n={d}): max_abs={e:.3} rank_diff_bytes=0\n", .{ w, test_n, max_abs });
+        if (max_abs > 2.0e-2) return error.VerificationFailed;
+
+        // Experimental WHT6 rotated 6-bit collective parity + rank bit-exactness (test-only helper)
+        const wht_n: usize = 32768 + 11;
+        const wht_sz = wht_n * 2;
+        const w16 = std.mem.bytesAsSlice(u16, host_in[0..wht_sz]);
+        for (0..w) |r| {
+            for (0..wht_n) |i| {
+                w16[i] = @bitCast(@as(f16, @floatCast(detPatternF64(r, i))));
+            }
+            try device.copyH2D(in_bufs[r], 0, host_in[0..wht_sz]);
+        }
+        try grp.allReduceWht6ExperimentalF16(in_vas[0..w], out_vas[0..w], wht_n);
+        try device.copyD2H(host_out0[0..wht_sz], out_bufs[0], 0);
+        const wgot0 = std.mem.bytesAsSlice(u16, host_out0[0..wht_sz]);
+        var wht_max_abs: f64 = 0.0;
+        for (0..wht_n) |i| {
+            var ref_sum: f64 = 0.0;
+            for (0..w) |r| ref_sum += @as(f64, @floatCast(@as(f16, @floatCast(detPatternF64(r, i)))));
+            wht_max_abs = @max(wht_max_abs, @abs(@as(f64, @floatCast(@as(f16, @bitCast(wgot0[i])))) - ref_sum));
+        }
+        for (1..w) |r| {
+            try device.copyD2H(host_out_r[0..wht_sz], out_bufs[r], 0);
+            if (!std.mem.eql(u8, host_out0[0..wht_sz], host_out_r[0..wht_sz])) return error.VerificationFailed;
+        }
+        if (wht_max_abs > 0.75) return error.VerificationFailed;
+        try out.print("[PASS] p2p_ar_wht6_f16 (W={d}, n={d}): max_abs={e:.3} rank_diff_bytes=0\n", .{ w, wht_n, wht_max_abs });
+
+        // Explicit coherent host-mailbox fallback check when primary group used P2P BAR
+        if (!grp.host_mailbox) {
+            var mb_grp = try TpGroup.initWithOpts(allocator, io, device, hsaco_dir, topo, mem_kind, gpu_list, 8 * 1024 * 1024, .{
+                .p2p_mode = .off,
+                .coded_mode = .auto,
+                .log_config = false,
+            });
+            defer mb_grp.deinit();
+            if (!mb_grp.host_mailbox) return error.VerificationFailed;
+
+            const mb_n: usize = 65536 + 7;
+            const mb_sz = mb_n * 2;
+            const mb16 = std.mem.bytesAsSlice(u16, host_in[0..mb_sz]);
+            for (0..w) |r| {
+                for (0..mb_n) |i| mb16[i] = @bitCast(@as(f16, @floatCast(detPatternF64(r, i))));
+                try device.copyH2D(in_bufs[r], 0, host_in[0..mb_sz]);
+            }
+            try mb_grp.allReduceF16(in_vas[0..w], out_vas[0..w], mb_n, null, null);
+            try device.copyD2H(host_out0[0..mb_sz], out_bufs[0], 0);
+            const mbgot0 = std.mem.bytesAsSlice(u16, host_out0[0..mb_sz]);
+            var mb_max_abs: f64 = 0.0;
+            for (0..mb_n) |i| {
+                var ref_sum: f64 = 0.0;
+                for (0..w) |r| ref_sum += @as(f64, @floatCast(@as(f16, @floatCast(detPatternF64(r, i)))));
+                const ref_h: f16 = @floatCast(ref_sum);
+                mb_max_abs = @max(mb_max_abs, @abs(@as(f64, @floatCast(@as(f16, @bitCast(mbgot0[i])))) - @as(f64, @floatCast(ref_h))));
+            }
+            for (1..w) |r| {
+                try device.copyD2H(host_out_r[0..mb_sz], out_bufs[r], 0);
+                if (!std.mem.eql(u8, host_out0[0..mb_sz], host_out_r[0..mb_sz])) return error.VerificationFailed;
+            }
+            if (mb_max_abs > 1.0e-2) return error.VerificationFailed;
+            try out.print("[PASS] p2p_host_mailbox_f16 (W={d}, n={d}): max_abs={e:.3} rank_diff_bytes=0\n", .{ w, mb_n, mb_max_abs });
+        }
     }
 
     // 1b. FP16 AllGather (1D flat & 2D row-strided) + rank bit-exactness
@@ -896,4 +1447,23 @@ test "pickBlocks covers small 4-CTA and large 64-CTA ranges" {
     try std.testing.expectEqual(@as(u32, 16), pickBlocks(262144, 4));
     try std.testing.expectEqual(@as(u32, 32), pickBlocks(524288, 4));
     try std.testing.expectEqual(@as(u32, 72), pickBlocks(20 * 1024 * 1024, 4));
+}
+
+test "Hix2P2pAllReducePipeArgs ABI offsets and BF16/shard policy integration" {
+    try std.testing.expectEqual(@as(usize, 88), @sizeOf(abi.Hix2P2pAllReducePipeArgs));
+    try std.testing.expectEqual(@as(usize, 0), @offsetOf(abi.Hix2P2pAllReducePipeArgs, "p2p_state_va"));
+    try std.testing.expectEqual(@as(usize, 40), @offsetOf(abi.Hix2P2pAllReducePipeArgs, "shard_off"));
+    try std.testing.expectEqual(@as(usize, 76), @offsetOf(abi.Hix2P2pAllReducePipeArgs, "sh_max"));
+    try std.testing.expectEqual(@as(usize, 80), @offsetOf(abi.Hix2P2pAllReducePipeArgs, "flags"));
+
+    // Reference all policy unit tests so main_tests executes them too.
+    _ = policy;
+    try std.testing.expectEqual(policy.P2pMode.off, toPolicyP2pMode(.off));
+    try std.testing.expectEqual(policy.PiecewiseMode.on, toPolicyPiecewiseMode(.on));
+    try std.testing.expectEqual(policy.CodedMode.off, toPolicyCodedMode(.off));
+    try std.testing.expectEqual(policy.CodedMode.u4, toPolicyCodedMode(.u4));
+
+    // BF16 round-trip consistency check
+    const raw_bf = f32ToBf16Bits(1.75);
+    try std.testing.expectApproxEqAbs(@as(f32, 1.75), bf16BitsToF32(raw_bf), 1e-6);
 }

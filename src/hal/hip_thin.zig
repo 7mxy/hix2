@@ -60,6 +60,7 @@ const FnHipMemcpyAsync = *const fn (dst: ?*anyopaque, src: ?*const anyopaque, si
 const FnHipEventQuery = *const fn (event: HipEvent) callconv(.c) hipError_t;
 const FnHipStreamWaitEvent = *const fn (stream: HipStream, event: HipEvent, flags: c_uint) callconv(.c) hipError_t;
 const FnHipDeviceEnablePeerAccess = *const fn (peerDevice: c_int, flags: c_uint) callconv(.c) hipError_t;
+const FnHipDeviceCanAccessPeer = *const fn (canAccessPeer: *c_int, device: c_int, peerDevice: c_int) callconv(.c) hipError_t;
 const FnHipDeviceGetAttribute = *const fn (pi: *c_int, attr: c_int, deviceId: c_int) callconv(.c) hipError_t;
 const hipDeviceAttributeMaxThreadsPerMultiProcessor: c_int = 57;
 const hipDeviceAttributeMultiprocessorCount: c_int = 63;
@@ -106,6 +107,7 @@ const HipApi = struct {
     hipEventQuery: ?FnHipEventQuery,
     hipStreamWaitEvent: ?FnHipStreamWaitEvent,
     hipDeviceEnablePeerAccess: FnHipDeviceEnablePeerAccess,
+    hipDeviceCanAccessPeer: ?FnHipDeviceCanAccessPeer,
     hipDeviceGetAttribute: ?FnHipDeviceGetAttribute,
 };
 
@@ -165,6 +167,7 @@ pub const HipThin = struct {
             .hipEventQuery = lib.lookup(FnHipEventQuery, "hipEventQuery"),
             .hipStreamWaitEvent = lib.lookup(FnHipStreamWaitEvent, "hipStreamWaitEvent"),
             .hipDeviceEnablePeerAccess = try loadSym(FnHipDeviceEnablePeerAccess, &lib, "hipDeviceEnablePeerAccess"),
+            .hipDeviceCanAccessPeer = lib.lookup(FnHipDeviceCanAccessPeer, "hipDeviceCanAccessPeer"),
             .hipDeviceGetAttribute = lib.lookup(FnHipDeviceGetAttribute, "hipDeviceGetAttribute"),
         };
 
@@ -188,6 +191,7 @@ pub const HipThin = struct {
         .importDmabuf = importDmabuf,
         .freeMem = freeMem,
         .enablePeerAccess = enablePeerAccess,
+        .canAccessPeer = canAccessPeer,
         .loadHsaco = loadHsaco,
         .getKernel = getKernel,
         .createQueue = createQueue,
@@ -208,6 +212,7 @@ pub const HipThin = struct {
         .gfxTarget = gfxTarget,
         .beginGraphCapture = beginGraphCapture,
         .endGraphCapture = endGraphCapture,
+        .isCapturingQueue = isCapturingQueue,
         .replayGraph = replayGraph,
     };
 
@@ -321,12 +326,29 @@ pub const HipThin = struct {
         }
     }
 
+    fn canAccessPeer(ctx: *anyopaque, src_dev: u32, dst_dev: u32) bool {
+        const self = fromCtx(ctx);
+        if (src_dev >= self.num_devs or dst_dev >= self.num_devs) return false;
+        if (src_dev == dst_dev) return true;
+        if (self.api.hipDeviceCanAccessPeer) |canFn| {
+            var can: c_int = 0;
+            if (canFn(&can, self.devs[dst_dev], self.devs[src_dev]) != hipSuccess) return false;
+            if (can == 0) return false;
+            var can_rev: c_int = 0;
+            if (canFn(&can_rev, self.devs[src_dev], self.devs[dst_dev]) != hipSuccess) return false;
+            return can_rev != 0;
+        }
+        return true;
+    }
+
     fn enablePeerAccess(ctx: *anyopaque, src_dev: u32, dst_dev: u32, buf: hal.GpuBuf) hal.Error!u64 {
         const self = fromCtx(ctx);
         if (src_dev >= self.num_devs or dst_dev >= self.num_devs) return error.InvalidGpu;
+        if (buf.kind == .host_pinned or buf.kind == .host_gpu_cached) return buf.va;
         if (src_dev != dst_dev) {
             if (self.api.hipSetDevice(self.devs[dst_dev]) != hipSuccess) return error.HipError;
-            _ = self.api.hipDeviceEnablePeerAccess(self.devs[src_dev], 0);
+            const rc = self.api.hipDeviceEnablePeerAccess(self.devs[src_dev], 0);
+            if (rc != hipSuccess and rc != 704) return error.Unsupported;
         }
         return buf.va;
     }
@@ -398,6 +420,12 @@ pub const HipThin = struct {
         const self = fromCtx(ctx);
         if (q.idx >= self.capture_graphs.items.len) return error.InvalidGpu;
         self.capture_graphs.items[q.idx] = null;
+    }
+
+    fn isCapturingQueue(ctx: *anyopaque, q: hal.QueueHandle) bool {
+        const self = fromCtx(ctx);
+        if (q.idx >= self.capture_graphs.items.len) return false;
+        return self.capture_graphs.items[q.idx] != null;
     }
 
     fn replayGraph(ctx: *anyopaque, q: hal.QueueHandle, graph: *const hal.AqlGraph, signal: ?*hal.Signal) hal.Error!void {

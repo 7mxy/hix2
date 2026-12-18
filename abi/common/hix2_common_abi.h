@@ -203,6 +203,7 @@ enum {
     HIX2_AR_FLAG_PAGE = 4096u,
     HIX2_AR_REC_LIVE  = 2u,
     HIX2_AR_REC_SEEN  = 4u,
+    HIX2_P2P_FLAG_HOST_MAILBOX = 1u << 0,
 };
 
 #define HIX2_AR_SLOW_MS  2000ull
@@ -233,6 +234,20 @@ struct Hix2P2pAllReduceArgs {
     uint32_t n_elems;
     uint32_t n_blocks;
     uint32_t dtype; /* 0 = fp16, 1 = fp32 */
+    uint32_t pad;
+};
+
+struct Hix2P2pAllReducePipeArgs {
+    uint64_t p2p_state_va;
+    uint64_t in_va;
+    uint64_t out_va;
+    uint32_t n_elems;
+    uint32_t n_blocks;
+    uint32_t dtype;    /* 0 = fp16, 1 = fp32, 2 = bf16 */
+    uint32_t n_pieces; /* >= 1 */
+    uint32_t shard_off[HIX2_TP_MAX_WORLD + 1];
+    uint32_t sh_max;
+    uint32_t flags;    /* bit 0 = host_mailbox */
     uint32_t pad;
 };
 
@@ -294,6 +309,7 @@ struct Hix2AqlChainTicket {
 
 static_assert(sizeof(Hix2BlitDesc) == 32, "Hix2BlitDesc size");
 static_assert(sizeof(Hix2AqlChainTicket) == 24, "Hix2AqlChainTicket size");
+static_assert(sizeof(Hix2P2pAllReducePipeArgs) == 88, "Hix2P2pAllReducePipeArgs size");
 #endif
 
 #endif /* HIX2_COMMON_ABI_H */

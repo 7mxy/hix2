@@ -286,6 +286,7 @@ pub const CpuHal = struct {
         vt.importDmabuf = importDmabuf;
         vt.freeMem = freeMem;
         vt.enablePeerAccess = enablePeerAccess;
+        vt.canAccessPeer = null;
         vt.loadHsaco = loadHsaco;
         vt.getKernel = getKernel;
         vt.createQueue = createQueue;
@@ -294,6 +295,7 @@ pub const CpuHal = struct {
         vt.submitKernelEx = submitKernelEx;
         vt.flushQueue = flushQueue;
         vt.submitBarrier = submitBarrier;
+        vt.submitBarrierEx = null;
         vt.waitSignal = waitSignal;
         vt.pollSignal = pollSignal;
         vt.submitCopyAsync = submitCopyAsync;
@@ -309,7 +311,15 @@ pub const CpuHal = struct {
         vt.gpuInfo = null;
         vt.beginGraphCapture = beginGraphCapture;
         vt.endGraphCapture = endGraphCapture;
+        vt.isCapturingQueue = null;
         vt.replayGraph = replayGraph;
+        vt.replayGraphPhases = null;
+        vt.setQueueProfiling = null;
+        vt.setQueueKernelTrace = null;
+        vt.resolveKernelName = null;
+        vt.getClockCounters = null;
+        vt.readSignalTs = null;
+        vt.openSmiEvents = null;
         break :blk vt;
     };
 

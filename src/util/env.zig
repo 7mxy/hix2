@@ -40,7 +40,12 @@ pub const Names = struct {
 
     // Zero-ROCm profiler & P2P collective (`src/sched/prof.zig`, `src/sched/p2p_tp.zig`, `src/server/io_uring_http.zig`)
     pub const prof: [:0]const u8 = "HIX2_PROF";
+    pub const p2p: [:0]const u8 = "HIX2_P2P";
     pub const p2p_no_ti8: [:0]const u8 = "HIX2_P2P_NO_TI8";
+    pub const p2p_shards: [:0]const u8 = "HIX2_P2P_SHARDS";
+    pub const p2p_piecewise: [:0]const u8 = "HIX2_P2P_PIECEWISE";
+    pub const p2p_coded: [:0]const u8 = "HIX2_P2P_CODED";
+    pub const tp_prio_queue: [:0]const u8 = "HIX2_TP_PRIO_QUEUE";
 
     // Checkpoint & speculative weight loaders (`src/loader/hix2pack.zig`, `src/loader/dflash2_weights.zig`)
     pub const drop_page_cache: [:0]const u8 = "HIX2_DROP_PAGE_CACHE";
@@ -89,7 +94,12 @@ pub const HIX2_ENV_DOCS = [_]EnvVarDoc{
     .{ .name = Names.tune_cache_dir, .subsystem = .gpu, .values = "<dir>", .default_value = "~/.cache/hix2", .description = "Autotune SKU JSON cache directory (overridden by --tune-cache-dir)" },
     .{ .name = Names.sdma, .subsystem = .gpu, .values = "0|1|false|true", .default_value = "0 (opt-in)", .description = "Enable usermode KFD SDMA DMA queues with 1 MiB link-gate yielding (overridden by --sdma/--no-sdma)" },
     .{ .name = Names.prof, .subsystem = .sched, .values = "off|0|false|step|1|true|phase|2|full|3", .default_value = "off", .description = "Opt-in zero-ROCm AQL/KFD/USDT profiler (overridden by --profile)" },
+    .{ .name = Names.p2p, .subsystem = .sched, .values = "auto|on|1|off|0", .default_value = "auto", .description = "P2P collective transport mode: BAR auto-probe, forced on, or coherent host-mailbox fallback (overridden by --p2p)" },
     .{ .name = Names.p2p_no_ti8, .subsystem = .sched, .values = "0|1", .default_value = "0 (ti8 enabled)", .description = "Set to 1 to disable quantized ti8 P2P all-reduce" },
+    .{ .name = Names.p2p_shards, .subsystem = .sched, .values = "auto|even|<w0,w1,...>", .default_value = "auto", .description = "Two-shot TP collective shard weighting: PCIe link-weighted auto, uniform even, or explicit comma weights" },
+    .{ .name = Names.p2p_piecewise, .subsystem = .sched, .values = "auto|on|1|off|0", .default_value = "auto", .description = "Piecewise pipelined two-shot TP collective mode" },
+    .{ .name = Names.p2p_coded, .subsystem = .sched, .values = "auto|off|u4", .default_value = "auto", .description = "Lossless coded (u4) TP collective transport selection" },
+    .{ .name = Names.tp_prio_queue, .subsystem = .sched, .values = "0|1|auto", .default_value = "auto", .description = "High-priority TP collective AQL queue dispatch & non-capturing queue handoff (1=enable, 0=normal priority)" },
     .{ .name = Names.drop_page_cache, .subsystem = .loader, .values = "0|1", .default_value = "auto", .description = "Override .hix2pack POSIX_FADV_DONTNEED page-cache eviction" },
     .{ .name = Names.dflash2_fp16, .subsystem = .loader, .values = "1|true|0|false", .default_value = "0 (w8a16)", .description = "Load DFlash2 drafter weights in FP16 instead of W8A16" },
     .{ .name = Names.pack_mmap, .subsystem = .model_qwen4, .values = "0|1", .default_value = "auto (!drop_page_cache)", .description = "Force enable (1) or disable (0) zero-copy mmap for Qwen4 pack" },
@@ -218,9 +228,92 @@ pub fn getProfRaw() ?[]const u8 {
     return getRawSlice(Names.prof);
 }
 
+pub const P2pMode = enum(u8) {
+    auto = 1,
+    on = 2,
+    off = 3,
+};
+
+pub const PiecewiseMode = enum(u8) {
+    auto = 0,
+    off = 1,
+    on = 2,
+};
+
+pub const CodedMode = enum(u8) {
+    auto = 0,
+    off = 1,
+    u4 = 2,
+};
+
+var cli_p2p_mode_override: std.atomic.Value(u8) = std.atomic.Value(u8).init(0);
+
+pub fn setP2pModeOverride(mode: ?P2pMode) void {
+    cli_p2p_mode_override.store(if (mode) |m| @intFromEnum(m) else 0, .release);
+}
+
+pub fn parseP2pMode(s: []const u8) ?P2pMode {
+    if (std.ascii.eqlIgnoreCase(s, "auto")) return .auto;
+    if (std.ascii.eqlIgnoreCase(s, "on") or parseBoolTrue(s)) return .on;
+    if (std.ascii.eqlIgnoreCase(s, "off") or !parseBoolZeroFalse(s)) return .off;
+    return null;
+}
+
+pub fn getP2pMode() P2pMode {
+    const ov = cli_p2p_mode_override.load(.acquire);
+    switch (ov) {
+        1 => return .auto,
+        2 => return .on,
+        3 => return .off,
+        else => {},
+    }
+    const s = getSlice(Names.p2p) orelse return .auto;
+    return parseP2pMode(s) orelse .auto;
+}
+
 pub fn getP2pUseTi8() bool {
     const s = getRawSlice(Names.p2p_no_ti8) orelse return true;
     return !std.mem.eql(u8, s, "1");
+}
+
+pub fn getP2pShardsRaw() ?[]const u8 {
+    return getSlice(Names.p2p_shards);
+}
+
+pub fn parsePiecewiseMode(s: []const u8) ?PiecewiseMode {
+    if (std.ascii.eqlIgnoreCase(s, "auto")) return .auto;
+    if (std.ascii.eqlIgnoreCase(s, "on") or parseBoolTrue(s)) return .on;
+    if (std.ascii.eqlIgnoreCase(s, "off") or !parseBoolZeroFalse(s)) return .off;
+    return null;
+}
+
+pub fn getP2pPiecewiseMode() PiecewiseMode {
+    const s = getSlice(Names.p2p_piecewise) orelse return .auto;
+    return parsePiecewiseMode(s) orelse .auto;
+}
+
+pub fn parseCodedMode(s: []const u8) ?CodedMode {
+    if (std.ascii.eqlIgnoreCase(s, "auto")) return .auto;
+    if (std.ascii.eqlIgnoreCase(s, "off") or !parseBoolZeroFalse(s)) return .off;
+    if (std.ascii.eqlIgnoreCase(s, "u4") or std.ascii.eqlIgnoreCase(s, "coded_u4") or parseBoolTrue(s)) return .u4;
+    return null;
+}
+
+pub fn getP2pCodedMode() CodedMode {
+    const s = getSlice(Names.p2p_coded) orelse return .auto;
+    return parseCodedMode(s) orelse .auto;
+}
+
+pub fn parseTpPrioQueueMode(s: []const u8) ?bool {
+    if (std.ascii.eqlIgnoreCase(s, "on") or parseBoolTrue(s)) return true;
+    if (std.ascii.eqlIgnoreCase(s, "off") or !parseBoolZeroFalse(s)) return false;
+    if (std.ascii.eqlIgnoreCase(s, "auto")) return null;
+    return null;
+}
+
+pub fn getTpPrioQueueMode() ?bool {
+    const s = getSlice(Names.tp_prio_queue) orelse return null;
+    return parseTpPrioQueueMode(s);
 }
 
 pub fn getDropPageCacheOverride() ?bool {
@@ -401,4 +494,36 @@ test "aql_chain env descriptor and default off" {
     try std.testing.expectEqualStrings("HIX2_AQL_CHAIN", Names.aql_chain);
     try std.testing.expectEqual(@as(?bool, true), parseOptionalOneZero("1"));
     try std.testing.expectEqual(@as(?bool, false), parseOptionalOneZero("0"));
+}
+
+test "P2P collective env parsers and CLI override behave consistently" {
+    try std.testing.expectEqual(@as(?P2pMode, .auto), parseP2pMode("auto"));
+    try std.testing.expectEqual(@as(?P2pMode, .on), parseP2pMode("on"));
+    try std.testing.expectEqual(@as(?P2pMode, .on), parseP2pMode("1"));
+    try std.testing.expectEqual(@as(?P2pMode, .off), parseP2pMode("off"));
+    try std.testing.expectEqual(@as(?P2pMode, .off), parseP2pMode("0"));
+    try std.testing.expectEqual(@as(?P2pMode, null), parseP2pMode("bogus"));
+
+    try std.testing.expectEqual(@as(?PiecewiseMode, .auto), parsePiecewiseMode("auto"));
+    try std.testing.expectEqual(@as(?PiecewiseMode, .on), parsePiecewiseMode("1"));
+    try std.testing.expectEqual(@as(?PiecewiseMode, .off), parsePiecewiseMode("off"));
+    try std.testing.expectEqual(@as(?PiecewiseMode, null), parsePiecewiseMode("weird"));
+
+    try std.testing.expectEqual(@as(?CodedMode, .auto), parseCodedMode("auto"));
+    try std.testing.expectEqual(@as(?CodedMode, .off), parseCodedMode("0"));
+    try std.testing.expectEqual(@as(?CodedMode, .u4), parseCodedMode("u4"));
+    try std.testing.expectEqual(@as(?CodedMode, .u4), parseCodedMode("coded_u4"));
+    try std.testing.expectEqual(@as(?CodedMode, null), parseCodedMode("wht6"));
+    try std.testing.expectEqual(@as(?CodedMode, null), parseCodedMode("fp8"));
+
+    try std.testing.expectEqual(@as(?bool, true), parseTpPrioQueueMode("1"));
+    try std.testing.expectEqual(@as(?bool, false), parseTpPrioQueueMode("0"));
+    try std.testing.expectEqual(@as(?bool, null), parseTpPrioQueueMode("auto"));
+
+    setP2pModeOverride(.off);
+    defer setP2pModeOverride(null);
+    try std.testing.expectEqual(P2pMode.off, getP2pMode());
+    setP2pModeOverride(.on);
+    try std.testing.expectEqual(P2pMode.on, getP2pMode());
+    setP2pModeOverride(null);
 }

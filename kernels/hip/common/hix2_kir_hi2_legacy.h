@@ -573,7 +573,9 @@ __device__ __forceinline__ void hi2_v5_fwht_quant_row(
 
     G_CPTR(uint16_t) ics = reinterpret_cast<G_CPTR(uint16_t)>(inv_col_scale_va);
     if (experts_desc_va != 0ull) {
-        const uint32_t eid = reinterpret_cast<G_CPTR(uint32_t)>(router_ids_va)[pid] % expert_mod;
+        const uint32_t raw_eid = reinterpret_cast<G_CPTR(uint32_t)>(router_ids_va)[pid];
+        if (raw_eid == HIX2_MOE_SKIP_EID) return;
+        const uint32_t eid = raw_eid % expert_mod;
         G_CPTR(Hix2Hi2V5Desc) desc = &reinterpret_cast<G_CPTR(Hix2Hi2V5Desc)>(experts_desc_va)[eid];
         ics = reinterpret_cast<G_CPTR(uint16_t)>(desc->inv_col_scale_va);
         col_off = desc->col_off;
@@ -944,8 +946,10 @@ __device__ __forceinline__ void kir_hi2_v5_fwht_quant_i8_run(const Hix2FwhtQuant
     uint32_t col_off = args.col_off;
     uint32_t rot_in = args.rot_in;
     if (args.experts_desc_va != 0ull) {
-        const uint32_t eid = hix2_readfirst_u32(
-            reinterpret_cast<G_CPTR(uint32_t)>(args.router_ids_va)[pid]) % args.expert_mod;
+        const uint32_t raw_eid = hix2_readfirst_u32(
+            reinterpret_cast<G_CPTR(uint32_t)>(args.router_ids_va)[pid]);
+        if (raw_eid == HIX2_MOE_SKIP_EID) return;
+        const uint32_t eid = raw_eid % args.expert_mod;
         G_CPTR(Hix2Hi2V5Desc) desc = &reinterpret_cast<G_CPTR(Hix2Hi2V5Desc)>(args.experts_desc_va)[eid];
         ics = reinterpret_cast<G_CPTR(uint16_t)>(desc->inv_col_scale_va);
         col_off = desc->col_off;
@@ -997,7 +1001,12 @@ __device__ __forceinline__ void kir_hi2_v5_fwht_quant_i8_multirow_run(const Hix2
         t = wave - local_row * 3u;
     }
     const uint32_t pid = hix2_readfirst_u32(row_base + local_row);
-    const bool active = (local_row < rows_per_cta) && (pid < args.n_rows);
+    bool active = (local_row < rows_per_cta) && (pid < args.n_rows);
+    if (active && args.experts_desc_va != 0ull) {
+        const uint32_t raw_eid = hix2_readfirst_u32(
+            reinterpret_cast<G_CPTR(uint32_t)>(args.router_ids_va)[pid]);
+        if (raw_eid == HIX2_MOE_SKIP_EID) active = false;
+    }
     if (tiles == 1u && !active) return;
 
     __shared__ __attribute__((aligned(16))) float lds_fwht[2][8][128];
@@ -1994,7 +2003,9 @@ __device__ __forceinline__ void kir_hi2_v5_gemv_single_run(const ArgsT& args) {
         if (is_routed) {
             pid = static_cast<uint32_t>(blockIdx.y);
             if (pid >= args.m_tokens) return;
-            const uint32_t eid = reinterpret_cast<G_CPTR(uint32_t)>(args.router_ids_va)[pid] % args.expert_mod;
+            const uint32_t raw_eid = reinterpret_cast<G_CPTR(uint32_t)>(args.router_ids_va)[pid];
+            if (raw_eid == HIX2_MOE_SKIP_EID) return;
+            const uint32_t eid = raw_eid % args.expert_mod;
             desc = &desc[eid];
             m_base = (args.x_src_div > 1u) ? (pid / args.x_src_div) : pid;
             n_m = 1u;

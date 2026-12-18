@@ -4810,7 +4810,9 @@ void hix2_v6_unrot_out_128_moe(Hix2V6MulRowScaleMoeArgs args) {
     const uint64_t off = static_cast<uint64_t>(p) * args.n_cols + tile_col;
     const uint32_t ep_w = (args._pad >> 8) & 0xFFu;
     const uint32_t ep_r = (args._pad >> 16) & 0xFFu;
-    const uint32_t geid = hix2_readfirst_u32(reinterpret_cast<G_CPTR(uint32_t)>(args.router_ids_va)[p]) % args.expert_mod;
+    const uint32_t raw_eid = hix2_readfirst_u32(reinterpret_cast<G_CPTR(uint32_t)>(args.router_ids_va)[p]);
+    if (raw_eid == HIX2_MOE_SKIP_EID) return;
+    const uint32_t geid = raw_eid % args.expert_mod;
     if (ep_w > 1u && ((geid % ep_w) != ep_r)) return;
     const uint32_t eid = (ep_w > 1u) ? (geid / ep_w) : geid;
     const Hix2Hi2V6Desc& d = reinterpret_cast<G_CPTR(Hix2Hi2V6Desc)>(args.descs_va)[eid];
@@ -4844,7 +4846,9 @@ void hix2_v6_mul_row_scale_moe(Hix2V6MulRowScaleMoeArgs args) {
     if (p >= args.pairs || c >= args.n_cols) return;
     const uint32_t ep_w = (args._pad >> 8) & 0xFFu;
     const uint32_t ep_r = (args._pad >> 16) & 0xFFu;
-    const uint32_t geid = static_cast<uint32_t>(reinterpret_cast<G_CPTR(int32_t)>(args.router_ids_va)[p]) % args.expert_mod;
+    const uint32_t raw_eid = static_cast<uint32_t>(reinterpret_cast<G_CPTR(int32_t)>(args.router_ids_va)[p]);
+    if (raw_eid == HIX2_MOE_SKIP_EID) return;
+    const uint32_t geid = raw_eid % args.expert_mod;
     if (ep_w > 1u && ((geid % ep_w) != ep_r)) return;
     const uint32_t eid = (ep_w > 1u) ? (geid / ep_w) : geid;
     const Hix2Hi2V6Desc& d = reinterpret_cast<G_CPTR(Hix2Hi2V6Desc)>(args.descs_va)[eid];

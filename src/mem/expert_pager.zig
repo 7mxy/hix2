@@ -582,6 +582,30 @@ pub fn ExpertPager(comptime Format: type) type {
             for (0..self.num_layers) |l| self.unpinLayer(l);
         }
 
+        pub fn pollLayerCompletions(self: *Self, layer_idx: usize) void {
+            self.layers[layer_idx].pool.pollCompletions();
+        }
+
+        pub fn isExpertResidentInVram(self: *const Self, layer_idx: usize, eid: u32) bool {
+            return self.layers[layer_idx].pool.isResidentInVram(eid);
+        }
+
+        pub fn hasExpertHostRamSlab(self: *const Self, layer_idx: usize, eid: u32) bool {
+            return self.layers[layer_idx].pool.hasHostRamSlab(eid);
+        }
+
+        pub fn getExpertRamSlabSlice(self: *Self, layer_idx: usize, eid: u32) ?[]u8 {
+            return self.layers[layer_idx].pool.ramSlabSliceForPage(eid);
+        }
+
+        pub fn getExpertRamSlabGpuVa(self: *const Self, layer_idx: usize, eid: u32) u64 {
+            return self.layers[layer_idx].pool.ramSlabVaForPage(eid);
+        }
+
+        pub fn getExpertMeta(self: *const Self, layer_idx: usize, eid: u32) *const ExpertRelMeta {
+            return &self.layers[layer_idx].metas[eid];
+        }
+
         pub fn prepareLayerExperts(
             self: *Self,
             layer_idx: usize,
@@ -748,7 +772,7 @@ pub fn ExpertPager(comptime Format: type) type {
     };
 }
 
-const SliceRelMeta = struct {
+pub const SliceRelMeta = struct {
     codes_copy_len: usize,
     block_off_copy_len: usize,
     block_nbits_copy_len: usize,
@@ -1034,6 +1058,18 @@ pub const ExpertRelMeta = struct {
             (self.w13.rot_in == 128 or self.w13.rot_in == 256 or self.w13.rot_in == 512) and
             (self.w2.rot_in == 128 or self.w2.rot_in == 256 or self.w2.rot_in == 512);
     }
+
+    pub fn makeDescV6W13(self: *const ExpertRelMeta, slot_va: u64) abi.Hix2Hi2V6Desc {
+        return self.w13.toDescV6(slot_va);
+    }
+
+    pub fn makeDescV6W2(self: *const ExpertRelMeta, slot_va: u64) abi.Hix2Hi2V6Desc {
+        return self.w2.toDescV6(slot_va);
+    }
+
+    pub fn isV6(self: *const ExpertRelMeta) bool {
+        return self.w13.is_v6 or self.w2.is_v6;
+    }
 };
 
 pub const HybridRoutePartition = struct {
@@ -1263,6 +1299,30 @@ pub const MoeExpertPager = struct {
         self.core.unpinAllLayers();
     }
 
+    pub fn pollLayerCompletions(self: *MoeExpertPager, layer_idx: usize) void {
+        self.core.pollLayerCompletions(layer_idx);
+    }
+
+    pub fn isExpertResidentInVram(self: *const MoeExpertPager, layer_idx: usize, eid: u32) bool {
+        return self.core.isExpertResidentInVram(layer_idx, eid);
+    }
+
+    pub fn hasExpertHostRamSlab(self: *const MoeExpertPager, layer_idx: usize, eid: u32) bool {
+        return self.core.hasExpertHostRamSlab(layer_idx, eid);
+    }
+
+    pub fn getExpertRamSlabSlice(self: *MoeExpertPager, layer_idx: usize, eid: u32) ?[]u8 {
+        return self.core.getExpertRamSlabSlice(layer_idx, eid);
+    }
+
+    pub fn getExpertRamSlabGpuVa(self: *const MoeExpertPager, layer_idx: usize, eid: u32) u64 {
+        return self.core.getExpertRamSlabGpuVa(layer_idx, eid);
+    }
+
+    pub fn getExpertMeta(self: *const MoeExpertPager, layer_idx: usize, eid: u32) *const ExpertRelMeta {
+        return self.core.getExpertMeta(layer_idx, eid);
+    }
+
     pub fn prepareLayerExperts(self: *MoeExpertPager, layer_idx: usize, expert_ids: []const u32, q_compute: ?hal.QueueHandle) !void {
         return self.core.prepareLayerExperts(layer_idx, expert_ids, q_compute);
     }
@@ -1283,28 +1343,12 @@ pub const MoeExpertPager = struct {
         return self.core.maybeRebalance();
     }
 
-    /// Evaluates whether `eid` in `layer_idx` is already resident in VRAM (`idle`) or
-    /// available in host RAM for hybrid CPU evaluation while avoiding a GPU PCIe stall.
-    pub fn pollLayerCompletions(self: *MoeExpertPager, layer_idx: usize) void {
-        self.core.layers[layer_idx].pool.pollCompletions();
-    }
-
-    pub fn isExpertResidentInVram(self: *const MoeExpertPager, layer_idx: usize, eid: u32) bool {
-        if (layer_idx >= self.core.num_layers or eid >= self.core.num_experts) return false;
-        const e = self.core.layers[layer_idx].pool.entries[eid];
-        return e.tier == .vram and e.transfer == .idle;
-    }
-
     pub fn getExpertRamSlab(self: *MoeExpertPager, layer_idx: usize, eid: u32) ?[]const u8 {
         if (layer_idx >= self.core.num_layers or eid >= self.core.num_experts) return null;
         const lp = &self.core.layers[layer_idx];
         const e = lp.pool.entries[eid];
         if (e.ram_slot == vpage.NONE or lp.metas[eid].w13.is_v6) return null;
         return lp.pool.ramSlotSlice(e.ram_slot);
-    }
-
-    pub fn getExpertMeta(self: *const MoeExpertPager, layer_idx: usize, eid: u32) *const ExpertRelMeta {
-        return &self.core.layers[layer_idx].metas[eid];
     }
 
     pub fn partitionHybridRoute(self: *MoeExpertPager, layer_idx: usize, rids: []const u32) HybridRoutePartition {

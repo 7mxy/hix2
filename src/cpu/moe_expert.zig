@@ -2,12 +2,16 @@ const std = @import("std");
 const abi = @import("abi");
 const isa = @import("isa.zig");
 const kernels_isa = @import("kernels_isa.zig");
+const codebooks = kernels_isa.codebooks;
 const pool_mod = @import("pool.zig");
 const kir = @import("../quantizer/kir_compute.zig");
 const hi2_v5 = @import("../loader/hi2_v5.zig");
 
 pub const ThreadPool = pool_mod.ThreadPool;
 pub const KernelVTable = isa.KernelVTable;
+pub const HASH_MUL: u32 = 2654435761;
+pub const SEED_COL: u32 = 0x12345678;
+pub const SEED_ROW: u32 = 0x9E3779B9;
 
 const ROW_GRAIN: usize = 32;
 const FWHT_PARALLEL_THRESH_ELEMS: usize = 32768;
@@ -703,6 +707,819 @@ fn packV5I4CodesToBytes(codes: []const u8, out_bytes: []u8) void {
             w |= byte_val << @intCast(b * 8);
         }
         std.mem.writeInt(u32, out_bytes[g * 4 ..][0..4], w, .little);
+    }
+}
+
+/// Rademacher sign PRNG matching `hix2_rademacher_sign(seed, idx)` in HIP kernels.
+pub inline fn colSign(seed: u32, idx: u32) f32 {
+    const h = (seed ^ idx) *% HASH_MUL;
+    return if ((h >> 31) != 0) -1.0 else 1.0;
+}
+
+/// Applies normalized FWHT of width `rot_n in {128, 256, 512}` in-place on `buf`.
+pub fn fwhtBlockInplace(vt: *const KernelVTable, buf: [*]f32, n: usize, rot_n: u16) void {
+    std.debug.assert(rot_n == 128 or rot_n == 256 or rot_n == 512);
+    std.debug.assert((n % rot_n) == 0);
+    if (rot_n == 128) {
+        var off: usize = 0;
+        while (off < n) : (off += 128) {
+            // `fwht128_f32` multiplies by `scale * (1 / sqrt(128))`.
+            vt.fwht128_f32(buf + off, 1.0);
+        }
+        return;
+    }
+    const outer_scale: f32 = if (rot_n == 256) @as(f32, 0.7071067811865475) else @as(f32, 0.5);
+    var off: usize = 0;
+    while (off < n) : (off += rot_n) {
+        var sub: usize = 0;
+        while (sub < rot_n) : (sub += 128) {
+            vt.fwht128_f32(buf + off + sub, 1.0);
+        }
+        for (0..128) |j| {
+            const a = buf[off + j];
+            const b = buf[off + 128 + j];
+            buf[off + j] = a + b;
+            buf[off + 128 + j] = a - b;
+        }
+        if (rot_n == 512) {
+            for (0..128) |j| {
+                const a = buf[off + 256 + j];
+                const b = buf[off + 384 + j];
+                buf[off + 256 + j] = a + b;
+                buf[off + 384 + j] = a - b;
+            }
+            for (0..256) |j| {
+                const a = buf[off + j];
+                const b = buf[off + 256 + j];
+                buf[off + j] = (a + b) * outer_scale;
+                buf[off + 256 + j] = (a - b) * outer_scale;
+            }
+        } else {
+            for (0..256) |j| buf[off + j] *= outer_scale;
+        }
+    }
+}
+
+/// Sign-flips, rotates (`rot_in in {128, 256, 512}`), and quantizes `buf` into global-scaled `dst_i8`.
+pub fn fwhtRotInBufferQuantI8(
+    vt: *const KernelVTable,
+    buf: []f32,
+    inv_col_scale: ?[*]const u16,
+    col_seed: u32,
+    col_off: u32,
+    rot_in: u16,
+    dst_i8: [*]i8,
+) f32 {
+    const k = buf.len;
+    for (0..k) |c| {
+        var v = buf[c];
+        if (inv_col_scale) |ics| v *= f16BitsToF32(ics[c]);
+        buf[c] = v * colSign(col_seed, col_off + @as(u32, @intCast(c)));
+    }
+    fwhtBlockInplace(vt, buf.ptr, k, rot_in);
+    var amax: f32 = 0.0;
+    for (buf) |v| amax = @max(amax, @abs(v));
+    const sc = amax / 127.0;
+    const inv: f32 = if (amax > 0.0) (127.0 / amax) else 0.0;
+    for (buf, 0..) |v, c| {
+        dst_i8[c] = @intFromFloat(std.math.clamp(@round(v * inv), -127.0, 127.0));
+    }
+    return sc;
+}
+
+/// Converts f16 input row `[k]`, rotates with `(col_seed, col_off, rot_in)` and quantizes to `dst_i8`.
+pub fn rotFwhtQuantF16ToI8Global(
+    vt: *const KernelVTable,
+    src_f16: [*]const u16,
+    tmp_f32: []f32,
+    inv_col_scale: ?[*]const u16,
+    col_seed: u32,
+    col_off: u32,
+    rot_in: u16,
+    dst_i8: [*]i8,
+) f32 {
+    for (0..tmp_f32.len) |c| tmp_f32[c] = f16BitsToF32(src_f16[c]);
+    return fwhtRotInBufferQuantI8(vt, tmp_f32, inv_col_scale, col_seed, col_off, rot_in, dst_i8);
+}
+
+/// Unrotates (`rot_out == 128` + `row_seed`), optionally applies `row_scale`, and writes f16/f32.
+pub fn unrotOutAndScale(
+    vt: *const KernelVTable,
+    buf_f32: []f32,
+    row_scale: ?[*]const f32,
+    row_seed: u32,
+    row_off: u32,
+    rot_out: u16,
+    apply_rs: bool,
+    out_f16: ?[*]u16,
+) void {
+    const n = buf_f32.len;
+    if (rot_out > 1) {
+        fwhtBlockInplace(vt, buf_f32.ptr, n, rot_out);
+        for (0..n) |c| {
+            buf_f32[c] *= colSign(row_seed, row_off + @as(u32, @intCast(c)));
+        }
+    }
+    if (!apply_rs) {
+        if (row_scale) |rs| {
+            for (0..n) |c| buf_f32[c] *= rs[c];
+        }
+    }
+    if (out_f16) |dst| {
+        for (0..n) |c| dst[c] = f32ToF16Bits(buf_f32[c]);
+    }
+}
+
+pub const Hi2V5KFirstExpertJob = struct {
+    w13_codes: [*]const u32,
+    w13_block_off: [*]const u32,
+    w13_block_nbits: [*]const u8,
+    w13_row_scale: [*]const f32,
+    w13_inv_col_scale: ?[*]const u16,
+    w13_cb2_i8: u32,
+    w13_cb3_pos_i8: u32,
+    w13_cb3_neg_i8: u32,
+    w13_cb4_i8: [4]u32,
+    w13_rot_in: u16,
+    w13_rot_out: u16,
+    w13_col_off: u32,
+    w13_row_off: u32,
+    w13_col_seed: u32 = SEED_COL,
+    w13_row_seed: u32 = SEED_ROW,
+
+    w2_codes: [*]const u32,
+    w2_block_off: [*]const u32,
+    w2_block_nbits: [*]const u8,
+    w2_row_scale: [*]const f32,
+    w2_inv_col_scale: ?[*]const u16,
+    w2_cb2_i8: u32,
+    w2_cb3_pos_i8: u32,
+    w2_cb3_neg_i8: u32,
+    w2_cb4_i8: [4]u32,
+    w2_rot_in: u16,
+    w2_rot_out: u16,
+    w2_col_off: u32,
+    w2_row_off: u32,
+    w2_col_seed: u32 = SEED_COL,
+    w2_row_seed: u32 = SEED_ROW,
+
+    row_off_gate: u32,
+    row_off_up: u32,
+    token_idx: u32 = 0,
+};
+
+pub const Hi2V6ExpertJob = struct {
+    w13_codes: [*]const u32,
+    w13_tile_off: ?[*]const u32,
+    w13_tile_cid: ?[*]const u8,
+    w13_row_scale: [*]const f32,
+    w13_blk_scale: ?[*]const u16,
+    w13_cb3_a_words: [2]u32,
+    w13_cb3_b_words: [2]u32,
+    w13_uniform_cid: i32,
+    w13_n_words: u32,
+    w13_rot_in: u16,
+    w13_rot_out: u16,
+    w13_flags: u32,
+    w13_col_off: u32,
+    w13_row_off: u32,
+    w13_col_seed: u32,
+    w13_row_seed: u32,
+    w13_blk_k: u32,
+
+    w2_codes: [*]const u32,
+    w2_tile_off: ?[*]const u32,
+    w2_tile_cid: ?[*]const u8,
+    w2_row_scale: [*]const f32,
+    w2_blk_scale: ?[*]const u16,
+    w2_cb3_a_words: [2]u32,
+    w2_cb3_b_words: [2]u32,
+    w2_uniform_cid: i32,
+    w2_n_words: u32,
+    w2_rot_in: u16,
+    w2_rot_out: u16,
+    w2_flags: u32,
+    w2_col_off: u32,
+    w2_row_off: u32,
+    w2_col_seed: u32,
+    w2_row_seed: u32,
+    w2_blk_k: u32,
+
+    row_off_gate: u32,
+    row_off_up: u32,
+    token_idx: u32 = 0,
+};
+
+pub const Hi2V4ExpertJob = struct {
+    w13_packed: [*]const u8,
+    w13_scales: [*]const u16,
+    w2_packed: [*]const u8,
+    w2_scales: [*]const u16,
+    bpw13: u32 = 4,
+    bpw2: u32 = 4,
+    gate_cap: f32 = 0.0,
+    up_cap: f32 = 0.0,
+    token_idx: u32 = 0,
+};
+
+/// Pre-allocated scratch buffers shared across layers so hot-path cold expert evaluation never allocates.
+pub const CpuTailWorkspace = struct {
+    allocator: std.mem.Allocator,
+    max_pairs: usize,
+    hidden: usize,
+    inter: usize,
+    x_i8: []i8,
+    x_sc: []f32,
+    gu_f32: []f32,
+    act_i8: []i8,
+    act_sc: []f32,
+    out_f32: []f32,
+    tmp_f32: []f32,
+
+    pub fn init(allocator: std.mem.Allocator, max_m: usize, max_pairs: usize, hidden: usize, inter: usize) !CpuTailWorkspace {
+        const eff_slots = @max(max_m, max_pairs);
+        const x_i8 = try allocator.alloc(i8, eff_slots * hidden);
+        errdefer allocator.free(x_i8);
+        const x_sc = try allocator.alloc(f32, eff_slots);
+        errdefer allocator.free(x_sc);
+        const gu_f32 = try allocator.alloc(f32, max_pairs * 2 * inter);
+        errdefer allocator.free(gu_f32);
+        const act_i8 = try allocator.alloc(i8, max_pairs * inter);
+        errdefer allocator.free(act_i8);
+        const act_sc = try allocator.alloc(f32, max_pairs);
+        errdefer allocator.free(act_sc);
+        const out_f32 = try allocator.alloc(f32, max_pairs * hidden);
+        errdefer allocator.free(out_f32);
+        const tmp_f32 = try allocator.alloc(f32, eff_slots * @max(hidden, inter));
+        return .{
+            .allocator = allocator,
+            .max_pairs = max_pairs,
+            .hidden = hidden,
+            .inter = inter,
+            .x_i8 = x_i8,
+            .x_sc = x_sc,
+            .gu_f32 = gu_f32,
+            .act_i8 = act_i8,
+            .act_sc = act_sc,
+            .out_f32 = out_f32,
+            .tmp_f32 = tmp_f32,
+        };
+    }
+
+    pub fn deinit(self: *CpuTailWorkspace) void {
+        self.allocator.free(self.x_i8);
+        self.allocator.free(self.x_sc);
+        self.allocator.free(self.gu_f32);
+        self.allocator.free(self.act_i8);
+        self.allocator.free(self.act_sc);
+        self.allocator.free(self.out_f32);
+        self.allocator.free(self.tmp_f32);
+        self.* = undefined;
+    }
+};
+
+fn computeSwigluActTile(
+    vt: *const KernelVTable,
+    gu_row: []f32,
+    w13_rs: ?[*]const f32,
+    w13_rot_out: u16,
+    w13_apply_rs: bool,
+    w13_row_seed: u32,
+    row_off_gate: u32,
+    row_off_up: u32,
+    w2_ics: ?[*]const u16,
+    w2_col_seed: u32,
+    w2_col_off: u32,
+    w2_rot_in: u16,
+    inter: usize,
+    tmp_act: []f32,
+    dst_i8: [*]i8,
+) f32 {
+    const gate = gu_row[0..inter];
+    const up = gu_row[inter .. 2 * inter];
+    if (w13_rot_out > 1) {
+        fwhtBlockInplace(vt, gate.ptr, inter, w13_rot_out);
+        fwhtBlockInplace(vt, up.ptr, inter, w13_rot_out);
+        for (0..inter) |c| {
+            gate[c] *= colSign(w13_row_seed, row_off_gate + @as(u32, @intCast(c)));
+            up[c] *= colSign(w13_row_seed, row_off_up + @as(u32, @intCast(c)));
+        }
+    }
+    if (!w13_apply_rs) {
+        if (w13_rs) |rs| {
+            for (0..inter) |c| {
+                gate[c] *= rs[c];
+                up[c] *= rs[inter + c];
+            }
+        }
+    }
+    for (0..inter) |c| {
+        const gf = f16BitsToF32(f32ToF16Bits(gate[c]));
+        const uf = f16BitsToF32(f32ToF16Bits(up[c]));
+        const sig = 1.0 / (1.0 + @exp(-gf));
+        tmp_act[c] = f16BitsToF32(f32ToF16Bits((gf * sig) * uf));
+    }
+    return fwhtRotInBufferQuantI8(vt, tmp_act[0..inter], w2_ics, w2_col_seed, w2_col_off, w2_rot_in, dst_i8);
+}
+
+/// Evaluates a batch of HI2 v5.0 K-first cold experts concurrently across `pool` workers.
+pub fn computeColdExpertsHi2V5KFirstBatch(
+    pool: *ThreadPool,
+    vt: *const KernelVTable,
+    ws: *CpuTailWorkspace,
+    x_f16: [*]const u16,
+    x_stride: usize,
+    jobs: []const Hi2V5KFirstExpertJob,
+    out_f16: [*]u16,
+    out_stride: usize,
+    hidden: usize,
+    inter: usize,
+) void {
+    const n_jobs = jobs.len;
+    if (n_jobs == 0) return;
+    std.debug.assert(n_jobs <= ws.max_pairs and hidden <= ws.hidden and inter <= ws.inter);
+
+    const PrepCtx = struct {
+        vt: *const KernelVTable,
+        x_f16: [*]const u16,
+        x_stride: usize,
+        jobs: []const Hi2V5KFirstExpertJob,
+        ws: *CpuTailWorkspace,
+        hidden: usize,
+    };
+    pool.parallelFor(n_jobs, 1, PrepCtx{
+        .vt = vt,
+        .x_f16 = x_f16,
+        .x_stride = x_stride,
+        .jobs = jobs,
+        .ws = ws,
+        .hidden = hidden,
+    }, struct {
+        fn run(ctx: PrepCtx, lo: usize, hi: usize) void {
+            for (lo..hi) |p| {
+                const j = ctx.jobs[p];
+                const tmp = ctx.ws.tmp_f32[p * ctx.hidden ..][0..ctx.hidden];
+                ctx.ws.x_sc[p] = rotFwhtQuantF16ToI8Global(
+                    ctx.vt,
+                    ctx.x_f16 + @as(usize, j.token_idx) * ctx.x_stride,
+                    tmp,
+                    j.w13_inv_col_scale,
+                    j.w13_col_seed,
+                    j.w13_col_off,
+                    j.w13_rot_in,
+                    ctx.ws.x_i8.ptr + p * ctx.hidden,
+                );
+            }
+        }
+    }.run);
+
+    const w13_rows = 2 * inter;
+    const w13_grps = (w13_rows + 63) / 64;
+    const W13Ctx = struct {
+        vt: *const KernelVTable,
+        jobs: []const Hi2V5KFirstExpertJob,
+        ws: *CpuTailWorkspace,
+        hidden: usize,
+        w13_rows: usize,
+        w13_grps: usize,
+    };
+    pool.parallelFor(n_jobs * w13_grps, 1, W13Ctx{
+        .vt = vt,
+        .jobs = jobs,
+        .ws = ws,
+        .hidden = hidden,
+        .w13_rows = w13_rows,
+        .w13_grps = w13_grps,
+    }, struct {
+        fn run(ctx: W13Ctx, lo: usize, hi: usize) void {
+            for (lo..hi) |item| {
+                const p = item / ctx.w13_grps;
+                const g = item - p * ctx.w13_grps;
+                const j = ctx.jobs[p];
+                const r0 = g * 64;
+                const r1 = @min(ctx.w13_rows, r0 + 64);
+                const gargs = codebooks.Hi2V5KFirstGemvArgs{
+                    .x_i8 = ctx.ws.x_i8.ptr + p * ctx.hidden,
+                    .x_scale = ctx.ws.x_sc[p],
+                    .cb2_i8 = j.w13_cb2_i8,
+                    .cb3_pos_i8 = j.w13_cb3_pos_i8,
+                    .cb3_neg_i8 = j.w13_cb3_neg_i8,
+                    .cb4_i8 = j.w13_cb4_i8,
+                    .codes = j.w13_codes,
+                    .block_off = j.w13_block_off,
+                    .block_nbits = j.w13_block_nbits,
+                    .row_scale = j.w13_row_scale,
+                    .out_f32 = ctx.ws.gu_f32.ptr + p * ctx.w13_rows,
+                    .r_total = @intCast(ctx.w13_rows),
+                    .k_cols = @intCast(ctx.hidden),
+                };
+                ctx.vt.hi2_v5_kfirst_row_gemv_i8_rows(&gargs, r0, r1);
+            }
+        }
+    }.run);
+
+    const SwiCtx = struct {
+        vt: *const KernelVTable,
+        jobs: []const Hi2V5KFirstExpertJob,
+        ws: *CpuTailWorkspace,
+        inter: usize,
+        w13_rows: usize,
+    };
+    pool.parallelFor(n_jobs, 1, SwiCtx{
+        .vt = vt,
+        .jobs = jobs,
+        .ws = ws,
+        .inter = inter,
+        .w13_rows = w13_rows,
+    }, struct {
+        fn run(ctx: SwiCtx, lo: usize, hi: usize) void {
+            for (lo..hi) |p| {
+                const j = ctx.jobs[p];
+                ctx.ws.act_sc[p] = computeSwigluActTile(
+                    ctx.vt,
+                    ctx.ws.gu_f32[p * ctx.w13_rows ..][0..ctx.w13_rows],
+                    null,
+                    j.w13_rot_out,
+                    true,
+                    j.w13_row_seed,
+                    j.row_off_gate,
+                    j.row_off_up,
+                    j.w2_inv_col_scale,
+                    j.w2_col_seed,
+                    j.w2_col_off,
+                    j.w2_rot_in,
+                    ctx.inter,
+                    ctx.ws.tmp_f32[p * ctx.inter ..][0..ctx.inter],
+                    ctx.ws.act_i8.ptr + p * ctx.inter,
+                );
+            }
+        }
+    }.run);
+
+    const w2_grps = (hidden + 63) / 64;
+    const W2Ctx = struct {
+        vt: *const KernelVTable,
+        jobs: []const Hi2V5KFirstExpertJob,
+        ws: *CpuTailWorkspace,
+        hidden: usize,
+        inter: usize,
+        w2_grps: usize,
+    };
+    pool.parallelFor(n_jobs * w2_grps, 1, W2Ctx{
+        .vt = vt,
+        .jobs = jobs,
+        .ws = ws,
+        .hidden = hidden,
+        .inter = inter,
+        .w2_grps = w2_grps,
+    }, struct {
+        fn run(ctx: W2Ctx, lo: usize, hi: usize) void {
+            for (lo..hi) |item| {
+                const p = item / ctx.w2_grps;
+                const g = item - p * ctx.w2_grps;
+                const j = ctx.jobs[p];
+                const r0 = g * 64;
+                const r1 = @min(ctx.hidden, r0 + 64);
+                const gargs = codebooks.Hi2V5KFirstGemvArgs{
+                    .x_i8 = ctx.ws.act_i8.ptr + p * ctx.inter,
+                    .x_scale = ctx.ws.act_sc[p],
+                    .cb2_i8 = j.w2_cb2_i8,
+                    .cb3_pos_i8 = j.w2_cb3_pos_i8,
+                    .cb3_neg_i8 = j.w2_cb3_neg_i8,
+                    .cb4_i8 = j.w2_cb4_i8,
+                    .codes = j.w2_codes,
+                    .block_off = j.w2_block_off,
+                    .block_nbits = j.w2_block_nbits,
+                    .row_scale = j.w2_row_scale,
+                    .out_f32 = ctx.ws.out_f32.ptr + p * ctx.hidden,
+                    .r_total = @intCast(ctx.hidden),
+                    .k_cols = @intCast(ctx.inter),
+                };
+                ctx.vt.hi2_v5_kfirst_row_gemv_i8_rows(&gargs, r0, r1);
+            }
+        }
+    }.run);
+
+    const PostCtx = struct {
+        vt: *const KernelVTable,
+        jobs: []const Hi2V5KFirstExpertJob,
+        ws: *CpuTailWorkspace,
+        out_f16: [*]u16,
+        out_stride: usize,
+        hidden: usize,
+    };
+    pool.parallelFor(n_jobs, 1, PostCtx{
+        .vt = vt,
+        .jobs = jobs,
+        .ws = ws,
+        .out_f16 = out_f16,
+        .out_stride = out_stride,
+        .hidden = hidden,
+    }, struct {
+        fn run(ctx: PostCtx, lo: usize, hi: usize) void {
+            for (lo..hi) |p| {
+                const j = ctx.jobs[p];
+                unrotOutAndScale(
+                    ctx.vt,
+                    ctx.ws.out_f32[p * ctx.hidden ..][0..ctx.hidden],
+                    null,
+                    j.w2_row_seed,
+                    j.w2_row_off,
+                    j.w2_rot_out,
+                    true,
+                    ctx.out_f16 + p * ctx.out_stride,
+                );
+            }
+        }
+    }.run);
+}
+
+/// Convenience wrapper for evaluating a single HI2 v5.0 K-first cold expert into `out_f16`.
+pub fn computeColdExpertHi2V5KFirst(
+    pool: *ThreadPool,
+    vt: *const KernelVTable,
+    ws: *CpuTailWorkspace,
+    x_f16: [*]const u16,
+    job: Hi2V5KFirstExpertJob,
+    out_f16: [*]u16,
+    hidden: usize,
+    inter: usize,
+) void {
+    var single = [1]Hi2V5KFirstExpertJob{job};
+    computeColdExpertsHi2V5KFirstBatch(pool, vt, ws, x_f16, hidden, &single, out_f16, hidden, hidden, inter);
+}
+
+/// Evaluates a batch of HI2 v6.0/v6.1 cold experts concurrently across `pool` workers.
+pub fn computeColdExpertsHi2V6Batch(
+    pool: *ThreadPool,
+    vt: *const KernelVTable,
+    ws: *CpuTailWorkspace,
+    x_f16: [*]const u16,
+    x_stride: usize,
+    jobs: []const Hi2V6ExpertJob,
+    out_f16: [*]u16,
+    out_stride: usize,
+    hidden: usize,
+    inter: usize,
+) void {
+    const n_jobs = jobs.len;
+    if (n_jobs == 0) return;
+    std.debug.assert(n_jobs <= ws.max_pairs and hidden <= ws.hidden and inter <= ws.inter);
+
+    const PrepCtx = struct {
+        vt: *const KernelVTable,
+        x_f16: [*]const u16,
+        x_stride: usize,
+        jobs: []const Hi2V6ExpertJob,
+        ws: *CpuTailWorkspace,
+        hidden: usize,
+    };
+    pool.parallelFor(n_jobs, 1, PrepCtx{
+        .vt = vt,
+        .x_f16 = x_f16,
+        .x_stride = x_stride,
+        .jobs = jobs,
+        .ws = ws,
+        .hidden = hidden,
+    }, struct {
+        fn run(ctx: PrepCtx, lo: usize, hi: usize) void {
+            for (lo..hi) |p| {
+                const j = ctx.jobs[p];
+                const tmp = ctx.ws.tmp_f32[p * ctx.hidden ..][0..ctx.hidden];
+                ctx.ws.x_sc[p] = rotFwhtQuantF16ToI8Global(
+                    ctx.vt,
+                    ctx.x_f16 + @as(usize, j.token_idx) * ctx.x_stride,
+                    tmp,
+                    null,
+                    j.w13_col_seed,
+                    j.w13_col_off,
+                    j.w13_rot_in,
+                    ctx.ws.x_i8.ptr + p * ctx.hidden,
+                );
+            }
+        }
+    }.run);
+
+    const w13_rows = 2 * inter;
+    const w13_grps = (w13_rows + 31) / 32;
+    const W13Ctx = struct {
+        vt: *const KernelVTable,
+        jobs: []const Hi2V6ExpertJob,
+        ws: *CpuTailWorkspace,
+        hidden: usize,
+        w13_rows: usize,
+        w13_grps: usize,
+    };
+    pool.parallelFor(n_jobs * w13_grps, 1, W13Ctx{
+        .vt = vt,
+        .jobs = jobs,
+        .ws = ws,
+        .hidden = hidden,
+        .w13_rows = w13_rows,
+        .w13_grps = w13_grps,
+    }, struct {
+        fn run(ctx: W13Ctx, lo: usize, hi: usize) void {
+            for (lo..hi) |item| {
+                const p = item / ctx.w13_grps;
+                const g = item - p * ctx.w13_grps;
+                const j = ctx.jobs[p];
+                const r0 = g * 32;
+                const r1 = @min(ctx.w13_rows, r0 + 32);
+                const gargs = codebooks.Hi2V6GemvArgs{
+                    .x_i8 = ctx.ws.x_i8.ptr + p * ctx.hidden,
+                    .x_scale = ctx.ws.x_sc[p],
+                    .codes = j.w13_codes,
+                    .tile_off = j.w13_tile_off,
+                    .tile_cid = j.w13_tile_cid,
+                    .row_scale = j.w13_row_scale,
+                    .blk_scale = j.w13_blk_scale,
+                    .out_f32 = ctx.ws.gu_f32.ptr + p * ctx.w13_rows,
+                    .cb3_a_words = j.w13_cb3_a_words,
+                    .cb3_b_words = j.w13_cb3_b_words,
+                    .r_total = @intCast(ctx.w13_rows),
+                    .k_cols = @intCast(ctx.hidden),
+                    .uniform_cid = j.w13_uniform_cid,
+                    .n_words = j.w13_n_words,
+                    .blk_k = j.w13_blk_k,
+                    .flags = j.w13_flags,
+                };
+                ctx.vt.hi2_v6_gemv_i8_rows(&gargs, r0, r1);
+            }
+        }
+    }.run);
+
+    const SwiCtx = struct {
+        vt: *const KernelVTable,
+        jobs: []const Hi2V6ExpertJob,
+        ws: *CpuTailWorkspace,
+        inter: usize,
+        w13_rows: usize,
+    };
+    pool.parallelFor(n_jobs, 1, SwiCtx{
+        .vt = vt,
+        .jobs = jobs,
+        .ws = ws,
+        .inter = inter,
+        .w13_rows = w13_rows,
+    }, struct {
+        fn run(ctx: SwiCtx, lo: usize, hi: usize) void {
+            for (lo..hi) |p| {
+                const j = ctx.jobs[p];
+                const apply_rs = (j.w13_flags & 8) != 0;
+                ctx.ws.act_sc[p] = computeSwigluActTile(
+                    ctx.vt,
+                    ctx.ws.gu_f32[p * ctx.w13_rows ..][0..ctx.w13_rows],
+                    j.w13_row_scale,
+                    j.w13_rot_out,
+                    apply_rs,
+                    j.w13_row_seed,
+                    j.row_off_gate,
+                    j.row_off_up,
+                    null,
+                    j.w2_col_seed,
+                    j.w2_col_off,
+                    j.w2_rot_in,
+                    ctx.inter,
+                    ctx.ws.tmp_f32[p * ctx.inter ..][0..ctx.inter],
+                    ctx.ws.act_i8.ptr + p * ctx.inter,
+                );
+            }
+        }
+    }.run);
+
+    const w2_grps = (hidden + 31) / 32;
+    const W2Ctx = struct {
+        vt: *const KernelVTable,
+        jobs: []const Hi2V6ExpertJob,
+        ws: *CpuTailWorkspace,
+        hidden: usize,
+        inter: usize,
+        w2_grps: usize,
+    };
+    pool.parallelFor(n_jobs * w2_grps, 1, W2Ctx{
+        .vt = vt,
+        .jobs = jobs,
+        .ws = ws,
+        .hidden = hidden,
+        .inter = inter,
+        .w2_grps = w2_grps,
+    }, struct {
+        fn run(ctx: W2Ctx, lo: usize, hi: usize) void {
+            for (lo..hi) |item| {
+                const p = item / ctx.w2_grps;
+                const g = item - p * ctx.w2_grps;
+                const j = ctx.jobs[p];
+                const r0 = g * 32;
+                const r1 = @min(ctx.hidden, r0 + 32);
+                const gargs = codebooks.Hi2V6GemvArgs{
+                    .x_i8 = ctx.ws.act_i8.ptr + p * ctx.inter,
+                    .x_scale = ctx.ws.act_sc[p],
+                    .codes = j.w2_codes,
+                    .tile_off = j.w2_tile_off,
+                    .tile_cid = j.w2_tile_cid,
+                    .row_scale = j.w2_row_scale,
+                    .blk_scale = j.w2_blk_scale,
+                    .out_f32 = ctx.ws.out_f32.ptr + p * ctx.hidden,
+                    .cb3_a_words = j.w2_cb3_a_words,
+                    .cb3_b_words = j.w2_cb3_b_words,
+                    .r_total = @intCast(ctx.hidden),
+                    .k_cols = @intCast(ctx.inter),
+                    .uniform_cid = j.w2_uniform_cid,
+                    .n_words = j.w2_n_words,
+                    .blk_k = j.w2_blk_k,
+                    .flags = j.w2_flags,
+                };
+                ctx.vt.hi2_v6_gemv_i8_rows(&gargs, r0, r1);
+            }
+        }
+    }.run);
+
+    const PostCtx = struct {
+        vt: *const KernelVTable,
+        jobs: []const Hi2V6ExpertJob,
+        ws: *CpuTailWorkspace,
+        out_f16: [*]u16,
+        out_stride: usize,
+        hidden: usize,
+    };
+    pool.parallelFor(n_jobs, 1, PostCtx{
+        .vt = vt,
+        .jobs = jobs,
+        .ws = ws,
+        .out_f16 = out_f16,
+        .out_stride = out_stride,
+        .hidden = hidden,
+    }, struct {
+        fn run(ctx: PostCtx, lo: usize, hi: usize) void {
+            for (lo..hi) |p| {
+                const j = ctx.jobs[p];
+                const apply_rs = (j.w2_flags & 8) != 0;
+                unrotOutAndScale(
+                    ctx.vt,
+                    ctx.ws.out_f32[p * ctx.hidden ..][0..ctx.hidden],
+                    j.w2_row_scale,
+                    j.w2_row_seed,
+                    j.w2_row_off,
+                    j.w2_rot_out,
+                    apply_rs,
+                    ctx.out_f16 + p * ctx.out_stride,
+                );
+            }
+        }
+    }.run);
+}
+
+/// Convenience wrapper for evaluating a single HI2 v6.0/v6.1 cold expert into `out_f16`.
+pub fn computeColdExpertHi2V6(
+    pool: *ThreadPool,
+    vt: *const KernelVTable,
+    ws: *CpuTailWorkspace,
+    x_f16: [*]const u16,
+    job: Hi2V6ExpertJob,
+    out_f16: [*]u16,
+    hidden: usize,
+    inter: usize,
+) void {
+    var single = [1]Hi2V6ExpertJob{job};
+    computeColdExpertsHi2V6Batch(pool, vt, ws, x_f16, hidden, &single, out_f16, hidden, hidden, inter);
+}
+
+/// Evaluates a batch of HI2 v4.1 cold experts concurrently across `pool` workers into `out_f16`.
+pub fn computeColdExpertsHi2V4Batch(
+    pool: *ThreadPool,
+    vt: *const KernelVTable,
+    ws: *CpuTailWorkspace,
+    x_f16: [*]const u16,
+    x_stride: usize,
+    jobs: []const Hi2V4ExpertJob,
+    out_f16: [*]u16,
+    out_stride: usize,
+    hidden: usize,
+    inter: usize,
+) void {
+    const scratch_f16: []u16 = @as([*]u16, @ptrCast(ws.tmp_f32.ptr))[0..@max(hidden, inter)];
+    for (jobs, 0..) |j, p| {
+        const dst_f32 = ws.out_f32[p * hidden ..][0..hidden];
+        computeColdExpertHi2V4(
+            pool,
+            vt,
+            x_f16 + @as(usize, j.token_idx) * x_stride,
+            j.w13_packed,
+            j.w13_scales,
+            j.bpw13,
+            j.w2_packed,
+            j.w2_scales,
+            j.bpw2,
+            hidden,
+            inter,
+            j.gate_cap,
+            j.up_cap,
+            dst_f32.ptr,
+            scratch_f16,
+            ws.gu_f32[0 .. 2 * inter],
+        );
+        const dst_f16 = out_f16 + p * out_stride;
+        for (0..hidden) |c| dst_f16[c] = f32ToF16Bits(dst_f32[c]);
     }
 }
 
@@ -1694,5 +2511,383 @@ test "hi2_v5_kfirst_gemv_i8_rows decodes 3-bit cb3_neg and cb3_pos against packC
         for (0..r_total) |r| {
             try std.testing.expectEqual(expected[r], out_f32[r]);
         }
+    }
+}
+
+fn testPackV5KFirst4b(
+    allocator: std.mem.Allocator,
+    codes_rm: []const u8,
+    rows: usize,
+    cols: usize,
+) !struct { codes: []u32, block_off: []u32, block_nbits: []u8 } {
+    const gr = (rows + 63) / 64;
+    const wr = cols / 8;
+    const codes = try allocator.alloc(u32, gr * wr * 64);
+    @memset(codes, 0);
+    const block_off = try allocator.alloc(u32, gr + 1);
+    const block_nbits = try allocator.alloc(u8, gr);
+    for (0..gr) |g| {
+        block_off[g] = @intCast(g * wr * 64);
+        block_nbits[g] = 4;
+        for (0..64) |r_in_g| {
+            const r = g * 64 + r_in_g;
+            if (r >= rows) continue;
+            for (0..wr) |wi| {
+                const base = wi * 8;
+                var w: u32 = 0;
+                for (0..4) |b| {
+                    const c0: u32 = codes_rm[r * cols + base + b];
+                    const c1: u32 = codes_rm[r * cols + base + 4 + b];
+                    w |= ((c0 | (c1 << 4)) << @intCast(b * 8));
+                }
+                codes[block_off[g] + wi * 64 + r_in_g] = w;
+            }
+        }
+    }
+    block_off[gr] = @intCast(gr * wr * 64);
+    return .{ .codes = codes, .block_off = block_off, .block_nbits = block_nbits };
+}
+
+fn testQuantF64Global(
+    allocator: std.mem.Allocator,
+    src: []const f64,
+    col_seed: u32,
+    col_off: u32,
+    rot_in: u16,
+    dst_i8: []i8,
+) !f64 {
+    const buf = try allocator.alloc(f64, src.len);
+    defer allocator.free(buf);
+    for (src, 0..) |v, c| buf[c] = v * @as(f64, colSign(col_seed, col_off + @as(u32, @intCast(c))));
+    const inv_s = 1.0 / @sqrt(@as(f64, @floatFromInt(rot_in)));
+    var off: usize = 0;
+    while (off < src.len) : (off += rot_in) {
+        var step: usize = 1;
+        while (step < rot_in) : (step *= 2) {
+            var i: usize = 0;
+            while (i < rot_in) : (i += 2 * step) {
+                for (0..step) |j| {
+                    const a = buf[off + i + j];
+                    const b = buf[off + i + step + j];
+                    buf[off + i + j] = a + b;
+                    buf[off + i + step + j] = a - b;
+                }
+            }
+        }
+        for (0..rot_in) |j| buf[off + j] *= inv_s;
+    }
+    var amax: f64 = 0.0;
+    for (buf) |v| amax = @max(amax, @abs(v));
+    const sc = amax / 127.0;
+    const inv = if (amax > 0.0) (127.0 / amax) else 0.0;
+    for (buf, 0..) |v, c| {
+        dst_i8[c] = @intFromFloat(std.math.clamp(@round(v * inv), -127.0, 127.0));
+    }
+    return sc;
+}
+
+test "computeColdExpertHi2V5KFirst parity vs FP64 oracle across W=4,8,16" {
+    const allocator = std.testing.allocator;
+    const hidden: usize = 256;
+    const inter: usize = 128;
+
+    var prng = std.Random.DefaultPrng.init(0x55AA1234);
+    const rng = prng.random();
+
+    const x_f16 = try allocator.alloc(u16, hidden);
+    defer allocator.free(x_f16);
+    for (x_f16) |*p| p.* = f32ToF16Bits((rng.float(f32) - 0.5) * 2.0);
+
+    const gu_codes = try allocator.alloc(u8, 2 * inter * hidden);
+    defer allocator.free(gu_codes);
+    for (gu_codes) |*p| p.* = rng.intRangeLessThan(u8, 0, 16);
+
+    const dn_codes = try allocator.alloc(u8, hidden * inter);
+    defer allocator.free(dn_codes);
+    for (dn_codes) |*p| p.* = rng.intRangeLessThan(u8, 0, 16);
+
+    const gu_rs = try allocator.alloc(f32, 2 * inter);
+    defer allocator.free(gu_rs);
+    for (gu_rs) |*p| p.* = 0.01 + rng.float(f32) * 0.04;
+
+    const dn_rs = try allocator.alloc(f32, hidden);
+    defer allocator.free(dn_rs);
+    for (dn_rs) |*p| p.* = 0.01 + rng.float(f32) * 0.04;
+
+    const pk13 = try testPackV5KFirst4b(allocator, gu_codes, 2 * inter, hidden);
+    defer allocator.free(pk13.codes);
+    defer allocator.free(pk13.block_off);
+    defer allocator.free(pk13.block_nbits);
+
+    const pk2 = try testPackV5KFirst4b(allocator, dn_codes, hidden, inter);
+    defer allocator.free(pk2.codes);
+    defer allocator.free(pk2.block_off);
+    defer allocator.free(pk2.block_nbits);
+
+    const x_f64 = try allocator.alloc(f64, hidden);
+    defer allocator.free(x_f64);
+    for (x_f16, 0..) |h, i| x_f64[i] = f16BitsToF64(h);
+    const x_i8 = try allocator.alloc(i8, hidden);
+    defer allocator.free(x_i8);
+    const x_sc = try testQuantF64Global(allocator, x_f64, SEED_COL, 0, 256, x_i8);
+
+    const gu_ref = try allocator.alloc(f64, 2 * inter);
+    defer allocator.free(gu_ref);
+    for (0..(2 * inter)) |r| {
+        var acc: i64 = 0;
+        for (0..hidden) |c| {
+            acc += @as(i64, x_i8[c]) * @as(i64, kernels_isa.GAUSS_LM_I8_4[gu_codes[r * hidden + c]]);
+        }
+        gu_ref[r] = @as(f64, @floatFromInt(acc)) * x_sc * @as(f64, gu_rs[r]);
+    }
+
+    const swi_ref = try allocator.alloc(f64, inter);
+    defer allocator.free(swi_ref);
+    for (0..inter) |c| {
+        const g = f16BitsToF64(f64ToF16Bits(gu_ref[c]));
+        const u = f16BitsToF64(f64ToF16Bits(gu_ref[inter + c]));
+        const s = 1.0 / (1.0 + @exp(-g));
+        swi_ref[c] = f16BitsToF64(f64ToF16Bits((g * s) * u));
+    }
+    const act_i8 = try allocator.alloc(i8, inter);
+    defer allocator.free(act_i8);
+    const act_sc = try testQuantF64Global(allocator, swi_ref, SEED_COL, 64, 128, act_i8);
+
+    const out_ref = try allocator.alloc(f64, hidden);
+    defer allocator.free(out_ref);
+    for (0..hidden) |r| {
+        var acc: i64 = 0;
+        for (0..inter) |c| {
+            acc += @as(i64, act_i8[c]) * @as(i64, kernels_isa.GAUSS_LM_I8_4[dn_codes[r * inter + c]]);
+        }
+        out_ref[r] = @as(f64, @floatFromInt(acc)) * act_sc * @as(f64, dn_rs[r]);
+    }
+
+    var ws = try CpuTailWorkspace.init(allocator, 2, 2, hidden, inter);
+    defer ws.deinit();
+    const out_f16 = try allocator.alloc(u16, hidden);
+    defer allocator.free(out_f16);
+    const out_f32 = try allocator.alloc(f32, hidden);
+    defer allocator.free(out_f32);
+
+    var cb4: [4]u32 = @splat(0);
+    for (0..4) |wi| {
+        for (0..4) |bi| {
+            const b: u8 = @bitCast(kernels_isa.GAUSS_LM_I8_4[wi * 4 + bi]);
+            cb4[wi] |= @as(u32, b) << @intCast(bi * 8);
+        }
+    }
+
+    const pool = try ThreadPool.init(allocator, 4);
+    defer pool.deinit();
+
+    const job = Hi2V5KFirstExpertJob{
+        .w13_codes = pk13.codes.ptr,
+        .w13_block_off = pk13.block_off.ptr,
+        .w13_block_nbits = pk13.block_nbits.ptr,
+        .w13_row_scale = gu_rs.ptr,
+        .w13_inv_col_scale = null,
+        .w13_cb2_i8 = 0,
+        .w13_cb3_pos_i8 = 0,
+        .w13_cb3_neg_i8 = 0,
+        .w13_cb4_i8 = cb4,
+        .w13_rot_in = 256,
+        .w13_rot_out = 1,
+        .w13_col_off = 0,
+        .w13_row_off = 0,
+        .w2_codes = pk2.codes.ptr,
+        .w2_block_off = pk2.block_off.ptr,
+        .w2_block_nbits = pk2.block_nbits.ptr,
+        .w2_row_scale = dn_rs.ptr,
+        .w2_inv_col_scale = null,
+        .w2_cb2_i8 = 0,
+        .w2_cb3_pos_i8 = 0,
+        .w2_cb3_neg_i8 = 0,
+        .w2_cb4_i8 = cb4,
+        .w2_rot_in = 128,
+        .w2_rot_out = 1,
+        .w2_col_off = 64,
+        .w2_row_off = 0,
+        .row_off_gate = 0,
+        .row_off_up = inter,
+        .token_idx = 0,
+    };
+
+    inline for ([_]comptime_int{ 4, 8, 16 }) |W| {
+        const vt = kernels_isa.makeVtable(W);
+        computeColdExpertHi2V5KFirst(pool, &vt, &ws, x_f16.ptr, job, out_f16.ptr, hidden, inter);
+        for (0..hidden) |i| out_f32[i] = f16BitsToF32(out_f16[i]);
+        try std.testing.expect(relL2(out_f32, out_ref) < 2e-3);
+    }
+}
+
+test "computeColdExpertsHi2V6Batch parity vs FP64 oracle (SoA plain8 + outer_svh rot_out)" {
+    const allocator = std.testing.allocator;
+    const hidden: usize = 128;
+    const inter: usize = 128;
+    const cid: u8 = codebooks.PLAIN8_CODE_ID;
+
+    var prng = std.Random.DefaultPrng.init(0xC0DED006);
+    const rng = prng.random();
+
+    const x_f16 = try allocator.alloc(u16, 2 * hidden);
+    defer allocator.free(x_f16);
+    for (x_f16) |*p| p.* = f32ToF16Bits((rng.float(f32) - 0.5) * 2.0);
+
+    const w13_n_rt = (2 * inter) / 16;
+    const w13_n_kt = hidden / 16;
+    const w13_i8 = try allocator.alloc(i8, 2 * inter * hidden);
+    defer allocator.free(w13_i8);
+    for (w13_i8) |*p| p.* = @intCast(rng.intRangeAtMost(i32, -64, 64));
+
+    const w13_soa = try allocator.alloc(u32, w13_n_rt * 64 * w13_n_kt);
+    defer allocator.free(w13_soa);
+    for (0..w13_n_rt) |rt| {
+        for (0..w13_n_kt) |kt| {
+            for (0..64) |wi| {
+                const tr = wi / 4;
+                const tc = (wi % 4) * 4;
+                const row = rt * 16 + tr;
+                const col = kt * 16 + tc;
+                var w: u32 = 0;
+                for (0..4) |b| {
+                    const byte: u8 = @bitCast(w13_i8[row * hidden + col + b]);
+                    w |= @as(u32, byte) << @intCast(b * 8);
+                }
+                w13_soa[(rt * 64 + wi) * w13_n_kt + kt] = w;
+            }
+        }
+    }
+
+    const w13_rs = try allocator.alloc(f32, 2 * inter);
+    defer allocator.free(w13_rs);
+    for (w13_rs) |*p| p.* = 0.02 + rng.float(f32) * 0.03;
+
+    const w2_n_rt = hidden / 16;
+    const w2_n_kt = inter / 16;
+    const w2_i8 = try allocator.alloc(i8, hidden * inter);
+    defer allocator.free(w2_i8);
+    for (w2_i8) |*p| p.* = @intCast(rng.intRangeAtMost(i32, -64, 64));
+
+    const w2_soa = try allocator.alloc(u32, w2_n_rt * 64 * w2_n_kt);
+    defer allocator.free(w2_soa);
+    for (0..w2_n_rt) |rt| {
+        for (0..w2_n_kt) |kt| {
+            for (0..64) |wi| {
+                const tr = wi / 4;
+                const tc = (wi % 4) * 4;
+                const row = rt * 16 + tr;
+                const col = kt * 16 + tc;
+                var w: u32 = 0;
+                for (0..4) |b| {
+                    const byte: u8 = @bitCast(w2_i8[row * inter + col + b]);
+                    w |= @as(u32, byte) << @intCast(b * 8);
+                }
+                w2_soa[(rt * 64 + wi) * w2_n_kt + kt] = w;
+            }
+        }
+    }
+
+    const w2_rs = try allocator.alloc(f32, hidden);
+    defer allocator.free(w2_rs);
+    for (w2_rs) |*p| p.* = 0.02 + rng.float(f32) * 0.03;
+
+    const x1_f64 = try allocator.alloc(f64, hidden);
+    defer allocator.free(x1_f64);
+    for (0..hidden) |i| x1_f64[i] = f16BitsToF64(x_f16[hidden + i]);
+    const x1_i8 = try allocator.alloc(i8, hidden);
+    defer allocator.free(x1_i8);
+    const x1_sc = try testQuantF64Global(allocator, x1_f64, SEED_COL, 16, 128, x1_i8);
+
+    const gu_ref = try allocator.alloc(f64, 2 * inter);
+    defer allocator.free(gu_ref);
+    for (0..(2 * inter)) |r| {
+        var acc: i64 = 0;
+        for (0..hidden) |c| acc += @as(i64, x1_i8[c]) * @as(i64, w13_i8[r * hidden + c]);
+        gu_ref[r] = @as(f64, @floatFromInt(acc)) * x1_sc * @as(f64, w13_rs[r]);
+    }
+    const swi_ref = try allocator.alloc(f64, inter);
+    defer allocator.free(swi_ref);
+    for (0..inter) |c| {
+        const g = f16BitsToF64(f64ToF16Bits(gu_ref[c]));
+        const u = f16BitsToF64(f64ToF16Bits(gu_ref[inter + c]));
+        swi_ref[c] = f16BitsToF64(f64ToF16Bits((g / (1.0 + @exp(-g))) * u));
+    }
+    const act_i8 = try allocator.alloc(i8, inter);
+    defer allocator.free(act_i8);
+    const act_sc = try testQuantF64Global(allocator, swi_ref, SEED_COL, 32, 128, act_i8);
+
+    const out_pre = try allocator.alloc(f64, hidden);
+    defer allocator.free(out_pre);
+    for (0..hidden) |r| {
+        var acc: i64 = 0;
+        for (0..inter) |c| acc += @as(i64, act_i8[c]) * @as(i64, w2_i8[r * inter + c]);
+        out_pre[r] = @as(f64, @floatFromInt(acc)) * act_sc;
+    }
+    fwht128InplaceF64(out_pre[0..128]);
+    const out_ref = try allocator.alloc(f64, hidden);
+    defer allocator.free(out_ref);
+    for (0..hidden) |r| {
+        out_ref[r] = out_pre[r] * @as(f64, colSign(SEED_ROW, @intCast(r))) * @as(f64, w2_rs[r]);
+    }
+
+    var ws = try CpuTailWorkspace.init(allocator, 2, 4, hidden, inter);
+    defer ws.deinit();
+    const out_f16 = try allocator.alloc(u16, 2 * hidden);
+    defer allocator.free(out_f16);
+    const out_f32 = try allocator.alloc(f32, hidden);
+    defer allocator.free(out_f32);
+
+    const pool = try ThreadPool.init(allocator, 4);
+    defer pool.deinit();
+
+    const base_job = Hi2V6ExpertJob{
+        .w13_codes = w13_soa.ptr,
+        .w13_tile_off = null,
+        .w13_tile_cid = null,
+        .w13_row_scale = w13_rs.ptr,
+        .w13_blk_scale = null,
+        .w13_cb3_a_words = .{ 0, 0 },
+        .w13_cb3_b_words = .{ 0, 0 },
+        .w13_uniform_cid = cid,
+        .w13_n_words = 64,
+        .w13_rot_in = 128,
+        .w13_rot_out = 1,
+        .w13_flags = 1 | 8,
+        .w13_col_off = 16,
+        .w13_row_off = 0,
+        .w13_col_seed = SEED_COL,
+        .w13_row_seed = SEED_ROW,
+        .w13_blk_k = 0,
+        .w2_codes = w2_soa.ptr,
+        .w2_tile_off = null,
+        .w2_tile_cid = null,
+        .w2_row_scale = w2_rs.ptr,
+        .w2_blk_scale = null,
+        .w2_cb3_a_words = .{ 0, 0 },
+        .w2_cb3_b_words = .{ 0, 0 },
+        .w2_uniform_cid = cid,
+        .w2_n_words = 64,
+        .w2_rot_in = 128,
+        .w2_rot_out = 128,
+        .w2_flags = 1 | 4,
+        .w2_col_off = 32,
+        .w2_row_off = 0,
+        .w2_col_seed = SEED_COL,
+        .w2_row_seed = SEED_ROW,
+        .w2_blk_k = 0,
+        .row_off_gate = 0,
+        .row_off_up = inter,
+        .token_idx = 0,
+    };
+    var job1 = base_job;
+    job1.token_idx = 1;
+    const jobs = [_]Hi2V6ExpertJob{ base_job, job1 };
+
+    inline for ([_]comptime_int{ 4, 8, 16 }) |W| {
+        const vt = kernels_isa.makeVtable(W);
+        computeColdExpertsHi2V6Batch(pool, &vt, &ws, x_f16.ptr, hidden, &jobs, out_f16.ptr, hidden, hidden, inter);
+        for (0..hidden) |i| out_f32[i] = f16BitsToF32(out_f16[hidden + i]);
+        try std.testing.expect(relL2(out_f32, out_ref) < 2e-3);
     }
 }

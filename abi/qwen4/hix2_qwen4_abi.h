@@ -1871,6 +1871,94 @@ struct Hix2Qwen4SteerArgs {
     uint32_t pad;
 };
 
+#define HIX2_MOE_SKIP_EID 0xFFFFFFFFu
+
+enum Hix2CpuTailStatus {
+    HIX2_CPU_TAIL_STATUS_IDLE = 0,
+    HIX2_CPU_TAIL_STATUS_PENDING = 1,
+    HIX2_CPU_TAIL_STATUS_DONE = 2,
+    HIX2_CPU_TAIL_STATUS_TIMEOUT = 3
+};
+
+struct Hix2CpuTailSlotHdr {
+    uint64_t x_va;            /* [m_tokens, hidden_size] f16 in pinned coherent RAM */
+    uint64_t out_va;          /* [cold_pairs, hidden_size] f16 CPU output */
+    uint64_t cold_pids_va;    /* uint32_t[cold_pairs] -> orig_pid */
+    uint64_t descs_w13_va;    /* Hix2Hi2V5Desc[cold_pairs] or Hix2Hi2V6Desc[cold_pairs] */
+    uint64_t descs_w2_va;     /* Hix2Hi2V5Desc[cold_pairs] or Hix2Hi2V6Desc[cold_pairs] */
+    uint64_t cold_rids_va;    /* uint32_t[total_pairs] -> c or HIX2_MOE_SKIP_EID */
+    uint32_t cold_pairs;
+    uint32_t hidden_size;
+    uint32_t moe_inter_size;
+    uint32_t is_v6;           /* 0 = v5, 1 = v6 */
+    /* Cacheline 1 (offset 64): atomic synchronization & watchdog telemetry */
+    uint64_t seq;
+    uint64_t done_seq;
+    uint32_t status;
+    uint32_t timeout_events;
+    uint64_t last_wait_ticks;
+    uint32_t layer_idx;
+    uint32_t m_tokens;
+    uint32_t top_k;
+    uint32_t expert_mod;
+    uint64_t reserved0;
+    uint64_t reserved1;
+};
+
+struct Hix2Qwen4CpuTailMergeArgs {
+    uint64_t slot_hdr_va;
+    uint64_t r_out_va;        /* [total_pairs, hidden_size] f16 GPU output */
+    uint64_t groups_va;       /* Hix2MoeUniqueGroup* populated on timeout (or 0) */
+    uint64_t num_uniq_va;     /* uint32_t* set to 0 on DONE, cold_pairs on TIMEOUT */
+    uint64_t expected_seq;
+    uint64_t watchdog_ticks;  /* max GPU wall-clock ticks before timeout (0 = infinite) */
+    uint32_t cold_pairs;
+    uint32_t hidden_size;
+    uint32_t total_pairs;
+    uint32_t top_k;
+};
+
+struct Hix2Qwen4CpuTailFallbackQuantArgs {
+    uint64_t slot_hdr_va;
+    uint64_t num_uniq_va;
+    uint64_t x_i8_va;
+    uint64_t x_sc_va;
+    uint32_t m_tokens;
+    uint32_t hidden_size;
+    uint32_t rot_in;
+    uint32_t col_off;
+    uint32_t col_seed;
+    uint32_t is_v6;
+    uint32_t quant_block_size;
+    uint32_t pair_quant;
+};
+
+struct Hix2Qwen4CpuTailFallbackSwigluArgs {
+    uint64_t slot_hdr_va;
+    uint64_t num_uniq_va;
+    uint64_t gu_va;
+    uint64_t out_i8_va;
+    uint64_t out_sc_va;
+    uint32_t k_cols;
+    uint32_t row_off_gate;
+    uint32_t row_off_up;
+    uint32_t col_off;
+    uint32_t rot_in;
+    uint32_t rot_out;
+    uint32_t col_seed;
+    uint32_t row_seed;
+};
+
+struct Hix2Qwen4CpuTailFallbackPostArgs {
+    uint64_t slot_hdr_va;
+    uint64_t num_uniq_va;
+    uint64_t r_out_va;
+    uint32_t hidden_size;
+    uint32_t rot_out;
+    uint32_t row_off;
+    uint32_t flags;           /* bit 0 = do_unrot, bit 1 = do_row_scale */
+};
+
 #ifdef __cplusplus
 }
 
@@ -1978,6 +2066,12 @@ static_assert(sizeof(struct Hix2Dflash2SelectorWalkArgs) == 48, "Hix2Dflash2Sele
 static_assert(sizeof(struct Hix2Dflash2TpBcastArgs) == 32, "Hix2Dflash2TpBcastArgs size");
 static_assert(sizeof(struct Hix2Dflash2TpTopkMergeArgs) == 56, "Hix2Dflash2TpTopkMergeArgs size");
 static_assert(sizeof(struct Hix2Qwen4SteerArgs) == 56, "Hix2Qwen4SteerArgs size");
+static_assert(sizeof(struct Hix2CpuTailSlotHdr) == 128, "Hix2CpuTailSlotHdr size");
+static_assert(__builtin_offsetof(struct Hix2CpuTailSlotHdr, seq) == 64, "Hix2CpuTailSlotHdr cacheline split");
+static_assert(sizeof(struct Hix2Qwen4CpuTailMergeArgs) == 64, "Hix2Qwen4CpuTailMergeArgs size");
+static_assert(sizeof(struct Hix2Qwen4CpuTailFallbackQuantArgs) == 64, "Hix2Qwen4CpuTailFallbackQuantArgs size");
+static_assert(sizeof(struct Hix2Qwen4CpuTailFallbackSwigluArgs) == 72, "Hix2Qwen4CpuTailFallbackSwigluArgs size");
+static_assert(sizeof(struct Hix2Qwen4CpuTailFallbackPostArgs) == 40, "Hix2Qwen4CpuTailFallbackPostArgs size");
 #endif
 
 #endif /* HIX2_QWEN4_ABI_H */

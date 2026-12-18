@@ -4,6 +4,7 @@
 #include "hix2_mega_sync.h"
 #include "hix2_mega_sample.h"
 #include "hix2_p2p_common.h"
+#include "hix2_kir_w8.h"
 
 static constexpr int kWave = 32;
 static constexpr int kMegaThreads = 256;
@@ -259,15 +260,7 @@ __device__ __forceinline__ void dot2_f16_lds_r4_rsrc(
     out3 = acc3;
 }
 
-__device__ __forceinline__ float dot4_u8_f16_pair(
-    uint32_t w_u8_4, uint32_t x_h2_lo, uint32_t x_h2_hi, float acc) {
-    const __half2 neg1152 = __builtin_bit_cast(__half2, 0xE480E480u);
-    const __half2 w01 = __hadd2(__builtin_bit_cast(__half2, v_perm_u32(0x64646464u, w_u8_4, 0x04010400u)), neg1152);
-    const __half2 w23 = __hadd2(__builtin_bit_cast(__half2, v_perm_u32(0x64646464u, w_u8_4, 0x04030402u)), neg1152);
-    acc = __builtin_amdgcn_fdot2(as_v2h(x_h2_lo), __builtin_bit_cast(v2h, w01), acc, false);
-    acc = __builtin_amdgcn_fdot2(as_v2h(x_h2_hi), __builtin_bit_cast(v2h, w23), acc, false);
-    return acc;
-}
+// Centered-U8 W8A16 dot primitives moved to hix2_kir_w8.h.
 
 template <int Aux>
 __device__ __forceinline__ void dot2_w8a16_lds_r4_rsrc(
@@ -303,24 +296,12 @@ __device__ __forceinline__ void dot2_w8a16_lds_r4_rsrc(
             const uint4 xa = xs4_f16[p * 2u + 0u];
             const uint4 xb = xs4_f16[p * 2u + 1u];
             const uint32_t next_voff = voff + vstep;
-            acc0 = dot4_u8_f16_pair(w0[0], xa.x, xa.y, acc0);
-            acc0 = dot4_u8_f16_pair(w0[1], xa.z, xa.w, acc0);
-            acc0 = dot4_u8_f16_pair(w0[2], xb.x, xb.y, acc0);
-            acc0 = dot4_u8_f16_pair(w0[3], xb.z, xb.w, acc0);
-            acc1 = dot4_u8_f16_pair(w1[0], xa.x, xa.y, acc1);
-            acc1 = dot4_u8_f16_pair(w1[1], xa.z, xa.w, acc1);
-            acc1 = dot4_u8_f16_pair(w1[2], xb.x, xb.y, acc1);
-            acc1 = dot4_u8_f16_pair(w1[3], xb.z, xb.w, acc1);
+            acc0 = hix2_kir_w8::dot_w8_v4_x2(w0, xa, xb, acc0);
+            acc1 = hix2_kir_w8::dot_w8_v4_x2(w1, xa, xb, acc1);
             w0 = __builtin_amdgcn_raw_buffer_load_b128(rsrc, next_voff, s0, Aux);
             w1 = __builtin_amdgcn_raw_buffer_load_b128(rsrc, next_voff, s1, Aux);
-            acc2 = dot4_u8_f16_pair(w2[0], xa.x, xa.y, acc2);
-            acc2 = dot4_u8_f16_pair(w2[1], xa.z, xa.w, acc2);
-            acc2 = dot4_u8_f16_pair(w2[2], xb.x, xb.y, acc2);
-            acc2 = dot4_u8_f16_pair(w2[3], xb.z, xb.w, acc2);
-            acc3 = dot4_u8_f16_pair(w3[0], xa.x, xa.y, acc3);
-            acc3 = dot4_u8_f16_pair(w3[1], xa.z, xa.w, acc3);
-            acc3 = dot4_u8_f16_pair(w3[2], xb.x, xb.y, acc3);
-            acc3 = dot4_u8_f16_pair(w3[3], xb.z, xb.w, acc3);
+            acc2 = hix2_kir_w8::dot_w8_v4_x2(w2, xa, xb, acc2);
+            acc3 = hix2_kir_w8::dot_w8_v4_x2(w3, xa, xb, acc3);
             w2 = __builtin_amdgcn_raw_buffer_load_b128(rsrc, next_voff, s2, Aux);
             w3 = __builtin_amdgcn_raw_buffer_load_b128(rsrc, next_voff, s3, Aux);
             voff = next_voff;
@@ -328,22 +309,10 @@ __device__ __forceinline__ void dot2_w8a16_lds_r4_rsrc(
         {
             const uint4 xa = xs4_f16[p * 2u + 0u];
             const uint4 xb = xs4_f16[p * 2u + 1u];
-            acc0 = dot4_u8_f16_pair(w0[0], xa.x, xa.y, acc0);
-            acc0 = dot4_u8_f16_pair(w0[1], xa.z, xa.w, acc0);
-            acc0 = dot4_u8_f16_pair(w0[2], xb.x, xb.y, acc0);
-            acc0 = dot4_u8_f16_pair(w0[3], xb.z, xb.w, acc0);
-            acc1 = dot4_u8_f16_pair(w1[0], xa.x, xa.y, acc1);
-            acc1 = dot4_u8_f16_pair(w1[1], xa.z, xa.w, acc1);
-            acc1 = dot4_u8_f16_pair(w1[2], xb.x, xb.y, acc1);
-            acc1 = dot4_u8_f16_pair(w1[3], xb.z, xb.w, acc1);
-            acc2 = dot4_u8_f16_pair(w2[0], xa.x, xa.y, acc2);
-            acc2 = dot4_u8_f16_pair(w2[1], xa.z, xa.w, acc2);
-            acc2 = dot4_u8_f16_pair(w2[2], xb.x, xb.y, acc2);
-            acc2 = dot4_u8_f16_pair(w2[3], xb.z, xb.w, acc2);
-            acc3 = dot4_u8_f16_pair(w3[0], xa.x, xa.y, acc3);
-            acc3 = dot4_u8_f16_pair(w3[1], xa.z, xa.w, acc3);
-            acc3 = dot4_u8_f16_pair(w3[2], xb.x, xb.y, acc3);
-            acc3 = dot4_u8_f16_pair(w3[3], xb.z, xb.w, acc3);
+            acc0 = hix2_kir_w8::dot_w8_v4_x2(w0, xa, xb, acc0);
+            acc1 = hix2_kir_w8::dot_w8_v4_x2(w1, xa, xb, acc1);
+            acc2 = hix2_kir_w8::dot_w8_v4_x2(w2, xa, xb, acc2);
+            acc3 = hix2_kir_w8::dot_w8_v4_x2(w3, xa, xb, acc3);
         }
     }
     wave_sum4(acc0, acc1, acc2, acc3);
@@ -502,10 +471,7 @@ __device__ __forceinline__ float dot2_w8a16_lds_r1_splitk(
                 voff += vstep;
                 nw = __builtin_amdgcn_raw_buffer_load_b128(rsrc, voff, 0u, Aux);
             }
-            acc = dot4_u8_f16_pair(w[0], xa.x, xa.y, acc);
-            acc = dot4_u8_f16_pair(w[1], xa.z, xa.w, acc);
-            acc = dot4_u8_f16_pair(w[2], xb.x, xb.y, acc);
-            acc = dot4_u8_f16_pair(w[3], xb.z, xb.w, acc);
+            acc = hix2_kir_w8::dot_w8_v4_x2(w, xa, xb, acc);
             if (has_next) w = nw;
         }
     }
@@ -605,7 +571,7 @@ __device__ __forceinline__ void mega_p2p_sync_and_wait(
         hix2_p2p_announce(ps, rank, world, seq);
         asm volatile("s_waitcnt_vscnt null, 0" ::: "memory");
         if (!aborted) {
-            (void)hix2_p2p_wait_peers(ps, rank, world, seq, false, timeout_p, report_p);
+            (void)hix2_p2p_wait_peers<false>(ps, rank, world, seq, timeout_p, report_p);
         }
     }
 
@@ -666,7 +632,7 @@ __device__ __forceinline__ void mega_p2p_argmax_cta0(
     hix2_p2p_announce(ps, rank, world, seq);
     uint32_t final_idx = g_idx_in;
     if (!aborted) {
-        const bool timed_out = hix2_p2p_wait_peers(ps, rank, world, seq, false, timeout_p, report_p);
+        const bool timed_out = hix2_p2p_wait_peers<false>(ps, rank, world, seq, timeout_p, report_p);
         if (!timed_out) {
             G_CPTR(Hix2P2pValIdxPair) m = reinterpret_cast<G_CPTR(Hix2P2pValIdxPair)>(ps->peer_stage_va[rank]) +
                                              (static_cast<uint64_t>(p) * world) * max_pairs;
@@ -1605,14 +1571,8 @@ void hix2_decode_megakernel(uint64_t state_va) {
                                         const v4u32 wg = __builtin_amdgcn_raw_buffer_load_b128(rsrc_g, voff, s_off, 2);
                                         const uint4 xa = gl_f16_s[sl * 2u + 0u];
                                         const uint4 xb = gl_f16_s[sl * 2u + 1u];
-                                        df = dot4_u8_f16_pair(wf[0], xa.x, xa.y, df);
-                                        df = dot4_u8_f16_pair(wf[1], xa.z, xa.w, df);
-                                        df = dot4_u8_f16_pair(wf[2], xb.x, xb.y, df);
-                                        df = dot4_u8_f16_pair(wf[3], xb.z, xb.w, df);
-                                        dm = dot4_u8_f16_pair(wg[0], xa.x, xa.y, dm);
-                                        dm = dot4_u8_f16_pair(wg[1], xa.z, xa.w, dm);
-                                        dm = dot4_u8_f16_pair(wg[2], xb.x, xb.y, dm);
-                                        dm = dot4_u8_f16_pair(wg[3], xb.z, xb.w, dm);
+                                        df = hix2_kir_w8::dot_w8_v4_x2(wf, xa, xb, df);
+                                        dm = hix2_kir_w8::dot_w8_v4_x2(wg, xa, xb, dm);
                                     }
                                     float tf, tm;
                                     tf = shfl_xor_f32<8>(df); tm = shfl_xor_f32<8>(dm); df += tf; dm += tm;
@@ -2297,14 +2257,8 @@ void hix2_decode_megakernel(uint64_t state_va) {
                                     const v4u32 wg = __builtin_amdgcn_raw_buffer_load_b128(rsrc_g, voff, s_off, 2);
                                     const uint4 xa = smem.msg.glow_f16[sl * 2u + 0u];
                                     const uint4 xb = smem.msg.glow_f16[sl * 2u + 1u];
-                                    df = dot4_u8_f16_pair(wf[0], xa.x, xa.y, df);
-                                    df = dot4_u8_f16_pair(wf[1], xa.z, xa.w, df);
-                                    df = dot4_u8_f16_pair(wf[2], xb.x, xb.y, df);
-                                    df = dot4_u8_f16_pair(wf[3], xb.z, xb.w, df);
-                                    dm = dot4_u8_f16_pair(wg[0], xa.x, xa.y, dm);
-                                    dm = dot4_u8_f16_pair(wg[1], xa.z, xa.w, dm);
-                                    dm = dot4_u8_f16_pair(wg[2], xb.x, xb.y, dm);
-                                    dm = dot4_u8_f16_pair(wg[3], xb.z, xb.w, dm);
+                                    df = hix2_kir_w8::dot_w8_v4_x2(wf, xa, xb, df);
+                                    dm = hix2_kir_w8::dot_w8_v4_x2(wg, xa, xb, dm);
                                 }
                                 float tf, tm;
                                 tf = shfl_xor_f32<8>(df); tm = shfl_xor_f32<8>(dm); df += tf; dm += tm;

@@ -57,17 +57,54 @@ __device__ __forceinline__ bool hix2_p2p_before(uint32_t flag, uint32_t seq) {
     return static_cast<int32_t>(flag - seq) < 0;
 }
 
+template <bool PeerRelease = true, bool SelfRelease = true>
+__device__ __forceinline__ void hix2_p2p_announce_impl(
+    G_CPTR(Hix2P2pState) ps,
+    uint32_t rank,
+    uint32_t world,
+    uint32_t seq) {
+    const bool pow2_world = (world & (world - 1u)) == 0u;
+    for (uint32_t k = 1u; k < world; ++k) {
+        const uint32_t j = pow2_world
+            ? (rank ^ k)
+            : ((rank + k < world) ? (rank + k) : (rank + k - world));
+        G_PTR(uint32_t) dst_flags = reinterpret_cast<G_PTR(uint32_t)>(ps->peer_flags_va[j]);
+        if constexpr (PeerRelease) {
+            hix2_g_atomic_store_sys_u32(&dst_flags[rank], seq);
+        } else {
+            __hip_atomic_store(&dst_flags[rank], seq, __ATOMIC_RELAXED, __HIP_MEMORY_SCOPE_SYSTEM);
+        }
+    }
+    if constexpr (!PeerRelease) {
+        asm volatile("s_waitcnt_vscnt null, 0" ::: "memory");
+    }
+    G_PTR(uint32_t) self_flags = reinterpret_cast<G_PTR(uint32_t)>(ps->peer_flags_va[rank]);
+    if constexpr (PeerRelease) {
+        hix2_g_atomic_store_sys_u32(&self_flags[rank], seq);
+    } else {
+        __hip_atomic_store(
+            &self_flags[rank],
+            seq,
+            SelfRelease ? __ATOMIC_RELEASE : __ATOMIC_RELAXED,
+            __HIP_MEMORY_SCOPE_SYSTEM);
+    }
+}
+
 __device__ __forceinline__ void hix2_p2p_announce(
     G_CPTR(Hix2P2pState) ps,
     uint32_t rank,
     uint32_t world,
     uint32_t seq) {
-    // Write to peers first, own slot LAST so peer probe checks accurately see all prior stores flushed.
-    for (uint32_t k = 1u; k <= world; ++k) {
-        const uint32_t j = (rank + k) % world;
-        G_PTR(uint32_t) dst_flags = reinterpret_cast<G_PTR(uint32_t)>(ps->peer_flags_va[j]);
-        hix2_g_atomic_store_sys_u32(&dst_flags[rank], seq);
-    }
+    hix2_p2p_announce_impl<true, true>(ps, rank, world, seq);
+}
+
+template <bool SelfRelease = true>
+__device__ __forceinline__ void hix2_p2p_announce_fast(
+    G_CPTR(Hix2P2pState) ps,
+    uint32_t rank,
+    uint32_t world,
+    uint32_t seq) {
+    hix2_p2p_announce_impl<false, SelfRelease>(ps, rank, world, seq);
 }
 
 __device__ __forceinline__ bool hix2_p2p_peer_announced(
@@ -79,12 +116,12 @@ __device__ __forceinline__ bool hix2_p2p_peer_announced(
     return !hix2_p2p_before(v, seq);
 }
 
+template <bool TrackLive = false>
 __device__ __forceinline__ bool hix2_p2p_wait_peers(
     G_CPTR(Hix2P2pState) ps,
     uint32_t rank,
     uint32_t world,
     uint32_t seq,
-    bool track_live,
     G_PTR(uint32_t) timeout_p,
     G_PTR(uint64_t) report_p) {
     G_CPTR(uint32_t) myflags = reinterpret_cast<G_CPTR(uint32_t)>(ps->peer_flags_va[rank]);
@@ -122,14 +159,73 @@ __device__ __forceinline__ bool hix2_p2p_wait_peers(
                 hix2_p2p_abort_ms(timeout_p, report_p, 2u, j, seq, hix2_p2p_ticks_to_ms(dt, ticks_per_ms), bits);
                 return true;
             }
-            if (track_live) {
+            if constexpr (TrackLive) {
                 hix2_g_atomic_store_sys_u64(&report_p[1], hix2_p2p_ms_code(2u, j, seq, hix2_p2p_ticks_to_ms(dt, ticks_per_ms), HIX2_AR_REC_LIVE | bits));
                 live = true;
             }
         }
-        if (track_live && (live || dt > slow_ticks)) {
-            hix2_g_atomic_store_sys_u64(&report_p[1], hix2_p2p_ms_code(2u, j, seq, hix2_p2p_ticks_to_ms(dt, ticks_per_ms), bits));
+        if constexpr (TrackLive) {
+            if (live || dt > slow_ticks) {
+                hix2_g_atomic_store_sys_u64(&report_p[1], hix2_p2p_ms_code(2u, j, seq, hix2_p2p_ticks_to_ms(dt, ticks_per_ms), bits));
+            }
         }
+    }
+    return false;
+}
+
+template <bool AcquireFence = false>
+__device__ __forceinline__ bool hix2_p2p_wait_peers_fast(
+    G_CPTR(Hix2P2pState) ps,
+    uint32_t rank,
+    uint32_t world,
+    uint32_t seq) {
+    G_CPTR(uint32_t) myflags = reinterpret_cast<G_CPTR(uint32_t)>(ps->peer_flags_va[rank]);
+
+    for (uint32_t j = 0u; j < world; ++j) {
+        if (j == rank) continue;
+        uint32_t poll_iter = 0u;
+        uint64_t t0 = 0ull;
+        uint64_t next_probe = 0ull;
+        int64_t seen_dt = -1;
+        // System-relaxed load emits uncached global_load glc/slc without per-poll buffer_gl1_inv.
+        while (hix2_p2p_before(
+            __hip_atomic_load(const_cast<G_PTR(uint32_t)>(&myflags[j]), __ATOMIC_RELAXED, __HIP_MEMORY_SCOPE_SYSTEM),
+            seq)) {
+            __builtin_amdgcn_s_sleep(1);
+            if ((++poll_iter & 255u) != 0u) continue;
+            const uint64_t now = gpu_wall_clock64();
+            const uint64_t wait_ticks = ps->wait_ticks;
+            const uint64_t ticks_per_ms = (ps->ticks_per_ms != 0ull) ? ps->ticks_per_ms : 100000ull;
+            const uint64_t slow_ticks = HIX2_AR_SLOW_MS * ticks_per_ms;
+            if (t0 == 0ull) {
+                t0 = now;
+                next_probe = slow_ticks;
+            }
+            const uint64_t dt = now - t0;
+            G_PTR(uint32_t) tp = reinterpret_cast<G_PTR(uint32_t)>(ps->timeout_va);
+            if (__atomic_load_n(tp, __ATOMIC_RELAXED) != 0u) {
+                G_PTR(uint64_t) rp = reinterpret_cast<G_PTR(uint64_t)>(ps->report_va);
+                const uint32_t live_bit = (seen_dt >= 0) ? 4u : 0u;
+                hix2_p2p_abort_ms(tp, rp, 2u, j, seq, hix2_p2p_ticks_to_ms(dt, ticks_per_ms), live_bit | 2u);
+                return true;
+            }
+            if (dt >= next_probe) {
+                next_probe += slow_ticks;
+                if (hix2_p2p_peer_announced(ps, j, seq) && seen_dt < 0) {
+                    seen_dt = static_cast<int64_t>(dt);
+                }
+            }
+            if (dt > wait_ticks) {
+                if (seen_dt >= 0 && (dt - static_cast<uint64_t>(seen_dt)) < wait_ticks) continue;
+                G_PTR(uint64_t) rp = reinterpret_cast<G_PTR(uint64_t)>(ps->report_va);
+                const uint32_t live_bit = (seen_dt >= 0) ? 4u : 0u;
+                hix2_p2p_abort_ms(tp, rp, 2u, j, seq, hix2_p2p_ticks_to_ms(dt, ticks_per_ms), live_bit);
+                return true;
+            }
+        }
+    }
+    if constexpr (AcquireFence) {
+        __atomic_thread_fence(__ATOMIC_ACQUIRE);
     }
     return false;
 }
@@ -229,7 +325,7 @@ __device__ __forceinline__ bool hix2_p2p_cta0_sync_seq(
         __ATOMIC_RELAXED,
         __HIP_MEMORY_SCOPE_AGENT);
     hix2_p2p_announce(ps, rank, world, seq);
-    return hix2_p2p_wait_peers(ps, rank, world, seq, false, timeout_p, report_p);
+    return hix2_p2p_wait_peers<false>(ps, rank, world, seq, timeout_p, report_p);
 }
 
 __device__ __forceinline__ void hix2_p2p_push_f16(

@@ -187,76 +187,6 @@ __device__ __forceinline__ bool qdesc_v6_is_plain8_soa(uint64_t desc_va) {
     return ((d->flags & HIX2_HI2V6_FLAG_SOA) != 0u) && (d->uniform_cid == 23);
 }
 
-__device__ __forceinline__ void mega_p2p_announce_fast(
-    G_CPTR(Hix2P2pState) ps,
-    uint32_t rank,
-    uint32_t world,
-    uint32_t seq) {
-    const bool pow2_world = (world & (world - 1u)) == 0u;
-    for (uint32_t k = 1u; k < world; ++k) {
-        const uint32_t j = pow2_world
-            ? (rank ^ k)
-            : ((rank + k < world) ? (rank + k) : (rank + k - world));
-        G_PTR(uint32_t) dst_flags = reinterpret_cast<G_PTR(uint32_t)>(ps->peer_flags_va[j]);
-        __hip_atomic_store(&dst_flags[rank], seq, __ATOMIC_RELAXED, __HIP_MEMORY_SCOPE_SYSTEM);
-    }
-    asm volatile("s_waitcnt_vscnt null, 0" ::: "memory");
-    G_PTR(uint32_t) self_flags = reinterpret_cast<G_PTR(uint32_t)>(ps->peer_flags_va[rank]);
-    __hip_atomic_store(&self_flags[rank], seq, __ATOMIC_RELEASE, __HIP_MEMORY_SCOPE_SYSTEM);
-}
-
-__device__ __forceinline__ bool mega_p2p_wait_peers_fast(
-    G_CPTR(Hix2P2pState) ps,
-    uint32_t rank,
-    uint32_t world,
-    uint32_t seq) {
-    G_CPTR(uint32_t) myflags = reinterpret_cast<G_CPTR(uint32_t)>(ps->peer_flags_va[rank]);
-
-    for (uint32_t j = 0u; j < world; ++j) {
-        if (j == rank) continue;
-        uint32_t poll_iter = 0u;
-        uint64_t t0 = 0ull;
-        uint64_t next_probe = 0ull;
-        int64_t seen_dt = -1;
-        uint32_t bits = 0u;
-        bool live = false;
-        while (hix2_p2p_before(
-            __hip_atomic_load(const_cast<G_PTR(uint32_t)>(&myflags[j]), __ATOMIC_RELAXED, __HIP_MEMORY_SCOPE_SYSTEM),
-            seq)) {
-            __builtin_amdgcn_s_sleep(1);
-            if ((++poll_iter & 255u) != 0u) continue;
-            const uint64_t now = gpu_wall_clock64();
-            if (t0 == 0ull) t0 = now;
-            const uint64_t dt = now - t0;
-            const uint64_t wait_ticks = ps->wait_ticks;
-            const uint64_t ticks_per_ms = (ps->ticks_per_ms != 0ull) ? ps->ticks_per_ms : 100000ull;
-            const uint64_t slow_ticks = HIX2_AR_SLOW_MS * ticks_per_ms;
-            if (next_probe == 0ull) next_probe = slow_ticks;
-            G_PTR(uint32_t) timeout_p = reinterpret_cast<G_PTR(uint32_t)>(ps->timeout_va);
-            G_PTR(uint64_t) report_p = reinterpret_cast<G_PTR(uint64_t)>(ps->report_va);
-            if (__atomic_load_n(timeout_p, __ATOMIC_RELAXED) != 0u) {
-                hix2_p2p_abort_ms(timeout_p, report_p, 2u, j, seq, hix2_p2p_ticks_to_ms(dt, ticks_per_ms), bits | 2u);
-                return true;
-            }
-            if (dt >= next_probe) {
-                next_probe += slow_ticks;
-                if (hix2_p2p_peer_announced(ps, j, seq)) {
-                    live = true;
-                    bits |= 4u;
-                    if (seen_dt < 0) seen_dt = static_cast<int64_t>(dt);
-                }
-            }
-            if (dt > wait_ticks) {
-                if (live && seen_dt >= 0 && (dt - static_cast<uint64_t>(seen_dt)) < wait_ticks) continue;
-                hix2_p2p_abort_ms(timeout_p, report_p, 2u, j, seq, hix2_p2p_ticks_to_ms(dt, ticks_per_ms), bits | (live ? 4u : 0u));
-                return true;
-            }
-        }
-    }
-    __atomic_thread_fence(__ATOMIC_ACQUIRE);
-    return false;
-}
-
 __device__ __forceinline__ bool mega_p2p_sync_fused(
     G_PTR(uint32_t) ctr,
     G_PTR(uint32_t) gen,
@@ -284,8 +214,8 @@ __device__ __forceinline__ bool mega_p2p_sync_fused(
                 seq,
                 __ATOMIC_RELEASE,
                 __HIP_MEMORY_SCOPE_SYSTEM);
-            mega_p2p_announce_fast(ps, rank, world, seq);
-            if (mega_p2p_wait_peers_fast(ps, rank, world, seq)) {
+            hix2_p2p_announce_fast<true>(ps, rank, world, seq);
+            if (hix2_p2p_wait_peers_fast<true>(ps, rank, world, seq)) {
                 hix2_store_u32_glc(gen + HIX2_MEGA_ABORT_WORD_OFF, 1u);
                 next_lds = next_gen | kHix2MegaAbortBit;
             }

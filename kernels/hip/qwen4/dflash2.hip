@@ -1,41 +1,14 @@
 #include "hix2_abi.h"
 #include "hix2_common.h"
 #include "hix2_kir_chain.h"
+#include "hix2_kir_w8.h"
 #include "hix2_p2p_common.h"
 #include "hix2_qwen4.h"
 
 namespace {
 
-__device__ __forceinline__ uint32_t dflash2_dec_u8_pair_f16(uint32_t w_u8_4, uint32_t sel) {
-    constexpr uint32_t neg1152 = 0xE480E480u;
-    const __half2 h = __hadd2(
-        __builtin_bit_cast(__half2, hix2_v_perm_u32(0x64646464u, w_u8_4, sel)),
-        __builtin_bit_cast(__half2, neg1152));
-    return __builtin_bit_cast(uint32_t, h);
-}
-
-__device__ __forceinline__ float dflash2_dot_w8_u4_x2(uint4 w4, uint4 xa, uint4 xb, float acc) {
-    acc = hix2_dot2_u32(xa.x, dflash2_dec_u8_pair_f16(w4.x, 0x04010400u), acc);
-    acc = hix2_dot2_u32(xa.y, dflash2_dec_u8_pair_f16(w4.x, 0x04030402u), acc);
-    acc = hix2_dot2_u32(xa.z, dflash2_dec_u8_pair_f16(w4.y, 0x04010400u), acc);
-    acc = hix2_dot2_u32(xa.w, dflash2_dec_u8_pair_f16(w4.y, 0x04030402u), acc);
-    acc = hix2_dot2_u32(xb.x, dflash2_dec_u8_pair_f16(w4.z, 0x04010400u), acc);
-    acc = hix2_dot2_u32(xb.y, dflash2_dec_u8_pair_f16(w4.z, 0x04030402u), acc);
-    acc = hix2_dot2_u32(xb.z, dflash2_dec_u8_pair_f16(w4.w, 0x04010400u), acc);
-    acc = hix2_dot2_u32(xb.w, dflash2_dec_u8_pair_f16(w4.w, 0x04030402u), acc);
-    return acc;
-}
-
-__device__ __forceinline__ float dflash2_dot_f16_u4(uint4 w4, uint4 x4, float acc) {
-    acc = hix2_dot2_u32(x4.x, w4.x, acc);
-    acc = hix2_dot2_u32(x4.y, w4.y, acc);
-    acc = hix2_dot2_u32(x4.z, w4.z, acc);
-    acc = hix2_dot2_u32(x4.w, w4.w, acc);
-    return acc;
-}
-
 __device__ __forceinline__ float dflash2_silu_f32(float x) {
-    return x / (1.0f + hw_exp2_f32(-x * HIX2_LOG2E));
+    return hix2_kir_w8::silu_f32(x);
 }
 
 __device__ __forceinline__ float dflash2_tanh_f32(float x) {
@@ -248,7 +221,7 @@ static __device__ __forceinline__ void hix2_dflash2_w8_gemm_body(
                 for (uint32_t m = 0u; m < 8u; ++m) {
                     if (m < m_cnt) {
                         G_CPTR(uint4) x4 = reinterpret_cast<G_CPTR(uint4)>(x_ptr + static_cast<uint64_t>(m) * args.ldx + col);
-                        acc[m] = dflash2_dot_w8_u4_x2(w4_cur, x4[0], x4[1], acc[m]);
+                        acc[m] = hix2_kir_w8::dot_w8_u4_x2(w4_cur, x4[0], x4[1], acc[m]);
                     }
                 }
                 w4_cur = w4_nxt;
@@ -310,7 +283,7 @@ static __device__ __forceinline__ void hix2_dflash2_f16_gemm_body(
                 for (uint32_t m = 0u; m < 8u; ++m) {
                     if (m < m_cnt) {
                         const uint4 x4 = *reinterpret_cast<G_CPTR(uint4)>(x_ptr + static_cast<uint64_t>(m) * args.ldx + col);
-                        acc[m] = dflash2_dot_f16_u4(w4, x4, acc[m]);
+                        acc[m] = hix2_kir_w8::dot_f16_u4(w4, x4, acc[m]);
                     }
                 }
             } else if (col < args.k_cols) {

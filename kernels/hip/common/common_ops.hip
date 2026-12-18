@@ -1,6 +1,7 @@
 #include "hix2_abi.h"
 #include "hix2_common.h"
 #include "hix2_kir_chain.h"
+#include "hix2_kir_w8.h"
 #include "hix2_mega_sample.h"
 
 namespace {
@@ -396,37 +397,15 @@ __device__ __forceinline__ void hix2_batched_w8_loop(
         const bool active_k = row_valid && (gv4_w < n_v4_w);
         if (active_k) {
             const uint4 w4 = hix2_gload_u4<UseSlc>(w_row + gv4_w);
-            const uint32_t neg1152 = 0xE480E480u;
-            auto dec_pair = [&](uint32_t w_u8_4, uint32_t sel) -> uint32_t {
-                const __half2 h = __hadd2(
-                    __builtin_bit_cast(__half2, hix2_v_perm_u32(0x64646464u, w_u8_4, sel)),
-                    __builtin_bit_cast(__half2, neg1152));
-                return __builtin_bit_cast(uint32_t, h);
-            };
-            const uint32_t d0 = dec_pair(w4.x, 0x04010400u);
-            const uint32_t d1 = dec_pair(w4.x, 0x04030402u);
-            const uint32_t d2 = dec_pair(w4.y, 0x04010400u);
-            const uint32_t d3 = dec_pair(w4.y, 0x04030402u);
-            const uint32_t d4 = dec_pair(w4.z, 0x04010400u);
-            const uint32_t d5 = dec_pair(w4.z, 0x04030402u);
-            const uint32_t d6 = dec_pair(w4.w, 0x04010400u);
-            const uint32_t d7 = dec_pair(w4.w, 0x04030402u);
+            uint32_t d[8];
+            hix2_kir_w8::dec_u8_u4_f16x8(w4, d);
 
             #pragma unroll
             for (uint32_t b = 0u; b < HIX2_MAX_BATCH_DECODE; ++b) {
                 if (b < B) {
                     const uint4 xa = x_lds[b][lane * 2u + 0u];
                     const uint4 xb = x_lds[b][lane * 2u + 1u];
-                    float s = acc[b];
-                    s = hix2_dot2_u32(xa.x, d0, s);
-                    s = hix2_dot2_u32(xa.y, d1, s);
-                    s = hix2_dot2_u32(xa.z, d2, s);
-                    s = hix2_dot2_u32(xa.w, d3, s);
-                    s = hix2_dot2_u32(xb.x, d4, s);
-                    s = hix2_dot2_u32(xb.y, d5, s);
-                    s = hix2_dot2_u32(xb.z, d6, s);
-                    s = hix2_dot2_u32(xb.w, d7, s);
-                    acc[b] = s;
+                    acc[b] = hix2_kir_w8::dot_f16x8_u4_x2(d, xa, xb, acc[b]);
                 }
             }
         }

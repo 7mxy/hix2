@@ -198,6 +198,21 @@ __device__ __forceinline__ float hix2_block_sum_256_f32(float v, float* lds_red)
     return acc;
 }
 
+__device__ __forceinline__ float hix2_block_sum_64_f32(
+    float v,
+    int wave,
+    int lane,
+    float* s_red) {
+    v = hix2_wave_sum_f32(v);
+    if (lane == 0) {
+        s_red[wave] = v;
+    }
+    __syncthreads();
+    const float sum = s_red[0] + s_red[1];
+    __syncthreads();
+    return sum;
+}
+
 __device__ __forceinline__ float hix2_block_sum_128_f32(
     float v,
     int wave,

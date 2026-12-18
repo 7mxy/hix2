@@ -10,6 +10,7 @@ const KvPagerMod = @import("../../mem/kv_pager.zig");
 const hi2_v6 = @import("../../loader/hi2_v6.zig");
 const hi2_blob = @import("../../loader/hi2_blob.zig");
 const hix2pack = @import("../../loader/hix2pack.zig");
+const dense_gemm = @import("../dense_gemm.zig");
 const qwen4_test = @import("test_ops.zig");
 const prefill_heuristics = @import("../prefill_heuristics.zig");
 const p2p_tp = @import("../../sched/p2p_tp.zig");
@@ -654,34 +655,8 @@ fn benchHi2Group(
         try device.submitKernel(q, bk.v5_fwht_quant, .{ c.m, 1, 1 }, .{ 256, 1, 1 }, 0, std.mem.asBytes(&fq_args), sig);
         try device.waitSignal(q, sig, 10_000_000_000);
 
-        const gemm_args = abi.Hix2V5GemmA8Args{
-            .x_i8_va = x_i8_dev.va,
-            .x_sc_va = x_sc_dev.va,
-            .sorted_ids_va = 0,
-            .cta_info_va = 0,
-            .num_ctas_va = 0,
-            .descs_va = desc_dev.va,
-            .out_va = out_dev.va,
-            .pairs = c.m,
-            .x_src_div = 1,
-            .out_stride = c.n,
-            .expert_mod = 1,
-            .out_f32 = 0,
-            .split_k = 1,
-        };
-        const gemv_args = abi.Hix2V5GemvA8Args{
-            .x_i8_va = x_i8_dev.va,
-            .x_sc_va = x_sc_dev.va,
-            .desc_va = desc_dev.va,
-            .router_ids_va = 0,
-            .out_va = out_dev.va,
-            .m_tokens = c.m,
-            .out_stride = c.n,
-            .expert_mod = 1,
-            .x_src_div = 1,
-            .out_f32 = 0,
-            .use_slc = 0,
-        };
+        const gemm_args = dense_gemm.makeV5GemmArgs(x_i8_dev.va, x_sc_dev.va, 0, 0, 0, desc_dev.va, out_dev.va, c.m, 1, c.n, 1, false, 1);
+        const gemv_args = dense_gemm.makeV5GemvArgs(x_i8_dev.va, x_sc_dev.va, desc_dev.va, 0, out_dev.va, c.m, c.n, 1, 1, false, 0);
 
         const disp: KernelDispatch = switch (c.kind) {
             .bm64_bn128_plain8 => .{
@@ -989,21 +964,7 @@ fn benchMoePrefillGroup(
             .{ .kern = bk.moe_sort_hist, .grid = .{ g_sort, 1, 1 }, .block = .{ 256, 1, 1 }, .args_bytes = std.mem.asBytes(&spa64) },
             .{ .kern = bk.moe_sort_scatter, .grid = .{ g_sort, 1, 1 }, .block = .{ 256, 1, 1 }, .args_bytes = std.mem.asBytes(&spa64) },
         });
-        const mm1_args = abi.Hix2V5GemmA8Args{
-            .x_i8_va = x_i8_dev.va,
-            .x_sc_va = x_sc_dev.va,
-            .sorted_ids_va = srt_dev.va,
-            .cta_info_va = cta_dev.va,
-            .num_ctas_va = ncta_dev.va,
-            .descs_va = w13_desc_dev.va,
-            .out_va = gu_dev.va,
-            .pairs = pairs,
-            .x_src_div = top_k,
-            .out_stride = 2 * inter,
-            .expert_mod = n_exp_loc,
-            .out_f32 = 0,
-            .split_k = 0,
-        };
+        const mm1_args = dense_gemm.makeV5GemmArgs(x_i8_dev.va, x_sc_dev.va, srt_dev.va, cta_dev.va, ncta_dev.va, w13_desc_dev.va, gu_dev.va, pairs, top_k, 2 * inter, n_exp_loc, false, 0);
         const gx1: u32 = (2 * inter + 127) / 128;
         const grid_m64 = types.moeMaxCtas(pairs, n_exp_loc, 64);
         const grid_m32 = types.moeMaxCtas(pairs, n_exp_loc, 32);
@@ -1115,21 +1076,7 @@ fn benchMoePrefillGroup(
             .{ .kern = bk.moe_sort_hist, .grid = .{ g_sort, 1, 1 }, .block = .{ 256, 1, 1 }, .args_bytes = std.mem.asBytes(&spa64) },
             .{ .kern = bk.moe_sort_scatter, .grid = .{ g_sort, 1, 1 }, .block = .{ 256, 1, 1 }, .args_bytes = std.mem.asBytes(&spa64) },
         });
-        const mm2_args = abi.Hix2V5GemmA8Args{
-            .x_i8_va = x_i8_dev.va,
-            .x_sc_va = x_sc_dev.va,
-            .sorted_ids_va = srt_dev.va,
-            .cta_info_va = cta_dev.va,
-            .num_ctas_va = ncta_dev.va,
-            .descs_va = w2_desc_dev.va,
-            .out_va = rout_dev.va,
-            .pairs = pairs,
-            .x_src_div = 1,
-            .out_stride = H,
-            .expert_mod = n_exp_loc,
-            .out_f32 = 0,
-            .split_k = 0,
-        };
+        const mm2_args = dense_gemm.makeV5GemmArgs(x_i8_dev.va, x_sc_dev.va, srt_dev.va, cta_dev.va, ncta_dev.va, w2_desc_dev.va, rout_dev.va, pairs, 1, H, n_exp_loc, false, 0);
         const gx2: u32 = (H + 127) / 128;
         try arena.copyIn(device, rout_dev, std.mem.sliceAsBytes(zero_f16[0 .. @as(usize, pairs) * H]));
         const st_w2_64 = try benchKernelList(device, q, sig, pool, sys_freq, iters_heavy, &.{

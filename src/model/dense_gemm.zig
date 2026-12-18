@@ -333,6 +333,127 @@ pub fn submitExWithSplitK(
     return .{ .used_split_k = 1, .applied_silu_scale = false };
 }
 
+pub fn submitBatchedMultiEx(
+    device: hal.DeviceHAL,
+    q: hal.QueueHandle,
+    dense_multi_k: hal.KernelDesc,
+    gemv_f16_multi_opt: ?hal.KernelDesc,
+    m_batch: u32,
+    k_cols: u32,
+    use_slc: u32,
+    segs_in: []const abi.Hix2BatchedDenseSeg,
+    sig: ?*hal.Signal,
+    opts: hal.DispatchOpts,
+) !void {
+    if (segs_in.len == 0 or segs_in.len > abi.HIX2_BATCHED_DENSE_MAX_SEGS) return error.InvalidArgs;
+    var args: abi.Hix2BatchedDenseMultiArgs = std.mem.zeroes(abi.Hix2BatchedDenseMultiArgs);
+    args.num_segs = @intCast(segs_in.len);
+    args.m_batch = m_batch;
+    args.k_cols = k_cols;
+    args.use_slc = use_slc;
+    var total_tiles: u32 = 0;
+    var fp16_only = true;
+    for (segs_in, 0..) |sg, i| {
+        args.segs[i] = sg;
+        total_tiles += (sg.n_rows + 3) / 4;
+        if (sg.w_scale_va != 0) fp16_only = false;
+    }
+    if (total_tiles == 0) return;
+    if (m_batch == 1 and fp16_only) {
+        if (gemv_f16_multi_opt) |fk| {
+            try device.submitKernelEx(q, fk, .{ total_tiles, 1, 1 }, .{ 128, 1, 1 }, 0, std.mem.asBytes(&args), sig, opts);
+            return;
+        }
+    }
+    const batch_tiles = (m_batch + abi.HIX2_MAX_BATCH_DECODE - 1) / abi.HIX2_MAX_BATCH_DECODE;
+    try device.submitKernelEx(q, dense_multi_k, .{ total_tiles, batch_tiles, 1 }, .{ 128, 1, 1 }, 0, std.mem.asBytes(&args), sig, opts);
+}
+
+pub fn makeV5GemvArgs(
+    x_i8_va: u64,
+    x_sc_va: u64,
+    desc_va: u64,
+    router_ids_va: u64,
+    out_va: u64,
+    m_tokens: u32,
+    out_stride: u32,
+    expert_mod: u32,
+    x_src_div: u32,
+    out_f32: bool,
+    use_slc: u32,
+) abi.Hix2V5GemvA8Args {
+    return .{
+        .x_i8_va = x_i8_va,
+        .x_sc_va = x_sc_va,
+        .desc_va = desc_va,
+        .router_ids_va = router_ids_va,
+        .out_va = out_va,
+        .m_tokens = m_tokens,
+        .out_stride = out_stride,
+        .expert_mod = expert_mod,
+        .x_src_div = x_src_div,
+        .out_f32 = if (out_f32) 1 else 0,
+        .use_slc = use_slc,
+    };
+}
+
+pub fn makeV5GemmArgs(
+    x_i8_va: u64,
+    x_sc_va: u64,
+    sorted_ids_va: u64,
+    cta_info_va: u64,
+    num_ctas_va: u64,
+    descs_va: u64,
+    out_va: u64,
+    pairs: u32,
+    x_src_div: u32,
+    out_stride: u32,
+    expert_mod: u32,
+    out_f32: bool,
+    split_k: u32,
+) abi.Hix2V5GemmA8Args {
+    return .{
+        .x_i8_va = x_i8_va,
+        .x_sc_va = x_sc_va,
+        .sorted_ids_va = sorted_ids_va,
+        .cta_info_va = cta_info_va,
+        .num_ctas_va = num_ctas_va,
+        .descs_va = descs_va,
+        .out_va = out_va,
+        .pairs = pairs,
+        .x_src_div = x_src_div,
+        .out_stride = out_stride,
+        .expert_mod = expert_mod,
+        .out_f32 = if (out_f32) 1 else 0,
+        .split_k = split_k,
+    };
+}
+
+pub fn makeV5SplitKReduceArgs(
+    partial_va: u64,
+    row_scale_va: u64,
+    x_sc_va: u64,
+    out_va: u64,
+    m_tokens: u32,
+    r_total: u32,
+    out_stride: u32,
+    split_k: u32,
+    out_f32: bool,
+) abi.Hix2V5SplitKReduceArgs {
+    return .{
+        .partial_va = partial_va,
+        .row_scale_va = row_scale_va,
+        .x_sc_va = x_sc_va,
+        .out_va = out_va,
+        .m_tokens = m_tokens,
+        .r_total = r_total,
+        .out_stride = out_stride,
+        .split_k = split_k,
+        .out_f32 = if (out_f32) 1 else 0,
+        .pad = 0,
+    };
+}
+
 test "selectConfig dynamically adapts tile and split_k across CU counts and shapes" {
     const dummy_k = std.mem.zeroes(hal.KernelDesc);
     const full_k = Kernels{
@@ -396,4 +517,14 @@ test "selectConfig dynamically adapts tile and split_k across CU counts and shap
     const c_leg = selectConfig(72, 256, 8192, &mkSeg(256), legacy_k, partial_sz, false);
     try std.testing.expectEqual(@as(u32, 1), c_leg.split_k);
     try std.testing.expect(c_leg.tile == .t64x128);
+
+    const gv = makeV5GemvArgs(0x100, 0x200, 0x300, 0x400, 0x500, 3, 256, 16, 4, true, 1);
+    try std.testing.expectEqual(@as(u32, 1), gv.out_f32);
+    try std.testing.expectEqual(@as(u32, 16), gv.expert_mod);
+    const gm = makeV5GemmArgs(0x100, 0x200, 0x10, 0x20, 0x30, 0x300, 0x500, 8, 2, 512, 32, false, 4);
+    try std.testing.expectEqual(@as(u32, 0), gm.out_f32);
+    try std.testing.expectEqual(@as(u32, 4), gm.split_k);
+    const sr = makeV5SplitKReduceArgs(0x10, 0x20, 0x30, 0x40, 2, 128, 128, 4, true);
+    try std.testing.expectEqual(@as(u32, 1), sr.out_f32);
+    try std.testing.expectEqual(@as(u32, 0), sr.pad);
 }

@@ -1240,6 +1240,59 @@ fn dirExists(io: std.Io, path: []const u8) bool {
     return true;
 }
 
+const QuantCodecSpec = struct { suffix: []const u8, sym: []const u8 };
+
+fn appendQuantCodecWrappers(
+    buf: *std.ArrayList(u8),
+    allocator: std.mem.Allocator,
+    prefix: []const u8,
+    arg_prefix: []const u8,
+    codecs: []const QuantCodecSpec,
+) !void {
+    for (codecs) |c| {
+        try appendFmt(buf, allocator,
+            \\extern "C" __global__ __launch_bounds__(64, 8)
+            \\void hix2_{s}_{s}_gemv_a8(Hix2{s}GemvA8Args args) {{
+            \\    hix2_kir::{s}_gemv_a8_impl<{s}, 1u>(args);
+            \\}}
+            \\
+            \\extern "C" __global__ __launch_bounds__(128, 4)
+            \\void hix2_{s}_{s}_gemv_a8_cta_sk4(Hix2{s}GemvA8Args args) {{
+            \\    hix2_kir::{s}_gemv_a8_impl<{s}, 2u>(args);
+            \\}}
+            \\
+            \\extern "C" __global__ __launch_bounds__(64, 4)
+            \\void hix2_{s}_{s}_gemv_a8_grouped(Hix2{s}GemvA8GroupedArgs args) {{
+            \\    hix2_kir::{s}_gemv_a8_grouped_impl<{s}, 1u>(args);
+            \\}}
+            \\
+            \\extern "C" __global__ __launch_bounds__(128, 4)
+            \\void hix2_{s}_{s}_gemv_a8_cta_sk4_grouped(Hix2{s}GemvA8GroupedArgs args) {{
+            \\    hix2_kir::{s}_gemv_a8_grouped_impl<{s}, 2u>(args);
+            \\}}
+            \\
+            \\extern "C" __global__ __launch_bounds__(128, 2)
+            \\void hix2_{s}_{s}_gemm_a8(Hix2{s}GemmA8Args args) {{
+            \\    hix2_kir::{s}_gemm_a8_impl<{s}, false>(args);
+            \\}}
+            \\
+            \\extern "C" __global__ __launch_bounds__(128, 2)
+            \\void hix2_{s}_{s}_gemm_a8_splitk(Hix2{s}GemmA8Args args) {{
+            \\    hix2_kir::{s}_gemm_a8_impl<{s}, true>(args);
+            \\}}
+            \\
+            \\
+        , .{
+            prefix, c.suffix, arg_prefix, prefix, c.sym,
+            prefix, c.suffix, arg_prefix, prefix, c.sym,
+            prefix, c.suffix, arg_prefix, prefix, c.sym,
+            prefix, c.suffix, arg_prefix, prefix, c.sym,
+            prefix, c.suffix, arg_prefix, prefix, c.sym,
+            prefix, c.suffix, arg_prefix, prefix, c.sym,
+        });
+    }
+}
+
 pub fn emitGgmlQuantHip(allocator: std.mem.Allocator) ![]u8 {
     var buf: std.ArrayList(u8) = .empty;
     errdefer buf.deinit(allocator);
@@ -1264,7 +1317,7 @@ pub fn emitGgmlQuantHip(allocator: std.mem.Allocator) ![]u8 {
         \\
     );
 
-    const kinds = [_]struct { suffix: []const u8, sym: []const u8 }{
+    const kinds = [_]QuantCodecSpec{
         .{ .suffix = "iq4_nl", .sym = "HIX2_GGML_KIND_IQ4_NL" },
         .{ .suffix = "iq4_xs", .sym = "HIX2_GGML_KIND_IQ4_XS" },
         .{ .suffix = "q4_k", .sym = "HIX2_GGML_KIND_Q4_K" },
@@ -1272,50 +1325,7 @@ pub fn emitGgmlQuantHip(allocator: std.mem.Allocator) ![]u8 {
         .{ .suffix = "q6_k", .sym = "HIX2_GGML_KIND_Q6_K" },
         .{ .suffix = "q8_0", .sym = "HIX2_GGML_KIND_Q8_0" },
     };
-
-    for (kinds) |k| {
-        try appendFmt(&buf, allocator,
-            \\extern "C" __global__ __launch_bounds__(64, 8)
-            \\void hix2_ggml_{s}_gemv_a8(Hix2GgmlGemvA8Args args) {{
-            \\    hix2_kir::ggml_gemv_a8_impl<{s}, 1u>(args);
-            \\}}
-            \\
-            \\extern "C" __global__ __launch_bounds__(128, 4)
-            \\void hix2_ggml_{s}_gemv_a8_cta_sk4(Hix2GgmlGemvA8Args args) {{
-            \\    hix2_kir::ggml_gemv_a8_impl<{s}, 2u>(args);
-            \\}}
-            \\
-            \\extern "C" __global__ __launch_bounds__(64, 4)
-            \\void hix2_ggml_{s}_gemv_a8_grouped(Hix2GgmlGemvA8GroupedArgs args) {{
-            \\    hix2_kir::ggml_gemv_a8_grouped_impl<{s}, 1u>(args);
-            \\}}
-            \\
-            \\extern "C" __global__ __launch_bounds__(128, 4)
-            \\void hix2_ggml_{s}_gemv_a8_cta_sk4_grouped(Hix2GgmlGemvA8GroupedArgs args) {{
-            \\    hix2_kir::ggml_gemv_a8_grouped_impl<{s}, 2u>(args);
-            \\}}
-            \\
-            \\extern "C" __global__ __launch_bounds__(128, 2)
-            \\void hix2_ggml_{s}_gemm_a8(Hix2GgmlGemmA8Args args) {{
-            \\    hix2_kir::ggml_gemm_a8_impl<{s}, false>(args);
-            \\}}
-            \\
-            \\extern "C" __global__ __launch_bounds__(128, 2)
-            \\void hix2_ggml_{s}_gemm_a8_splitk(Hix2GgmlGemmA8Args args) {{
-            \\    hix2_kir::ggml_gemm_a8_impl<{s}, true>(args);
-            \\}}
-            \\
-            \\
-        , .{
-            k.suffix, k.sym,
-            k.suffix, k.sym,
-            k.suffix, k.sym,
-            k.suffix, k.sym,
-            k.suffix, k.sym,
-            k.suffix, k.sym,
-        });
-    }
-
+    try appendQuantCodecWrappers(&buf, allocator, "ggml", "Ggml", &kinds);
     return buf.toOwnedSlice(allocator);
 }
 
@@ -1358,7 +1368,7 @@ pub fn emitFitqQuantHip(allocator: std.mem.Allocator) ![]u8 {
         \\
     );
 
-    const codecs = [_]struct { suffix: []const u8, sym: []const u8 }{
+    const codecs = [_]QuantCodecSpec{
         .{ .suffix = "t2", .sym = "HIX2_FITQ_CODE_T2" },
         .{ .suffix = "t2p5", .sym = "HIX2_FITQ_CODE_T2P5" },
         .{ .suffix = "t3", .sym = "HIX2_FITQ_CODE_T3" },
@@ -1368,50 +1378,7 @@ pub fn emitFitqQuantHip(allocator: std.mem.Allocator) ![]u8 {
         .{ .suffix = "t6", .sym = "HIX2_FITQ_CODE_T6" },
         .{ .suffix = "plain8", .sym = "HIX2_FITQ_CODE_PLAIN8" },
     };
-
-    for (codecs) |c| {
-        try appendFmt(&buf, allocator,
-            \\extern "C" __global__ __launch_bounds__(64, 8)
-            \\void hix2_fitq_{s}_gemv_a8(Hix2FitqGemvA8Args args) {{
-            \\    hix2_kir::fitq_gemv_a8_impl<{s}, 1u>(args);
-            \\}}
-            \\
-            \\extern "C" __global__ __launch_bounds__(128, 4)
-            \\void hix2_fitq_{s}_gemv_a8_cta_sk4(Hix2FitqGemvA8Args args) {{
-            \\    hix2_kir::fitq_gemv_a8_impl<{s}, 2u>(args);
-            \\}}
-            \\
-            \\extern "C" __global__ __launch_bounds__(64, 4)
-            \\void hix2_fitq_{s}_gemv_a8_grouped(Hix2FitqGemvA8GroupedArgs args) {{
-            \\    hix2_kir::fitq_gemv_a8_grouped_impl<{s}, 1u>(args);
-            \\}}
-            \\
-            \\extern "C" __global__ __launch_bounds__(128, 4)
-            \\void hix2_fitq_{s}_gemv_a8_cta_sk4_grouped(Hix2FitqGemvA8GroupedArgs args) {{
-            \\    hix2_kir::fitq_gemv_a8_grouped_impl<{s}, 2u>(args);
-            \\}}
-            \\
-            \\extern "C" __global__ __launch_bounds__(128, 2)
-            \\void hix2_fitq_{s}_gemm_a8(Hix2FitqGemmA8Args args) {{
-            \\    hix2_kir::fitq_gemm_a8_impl<{s}, false>(args);
-            \\}}
-            \\
-            \\extern "C" __global__ __launch_bounds__(128, 2)
-            \\void hix2_fitq_{s}_gemm_a8_splitk(Hix2FitqGemmA8Args args) {{
-            \\    hix2_kir::fitq_gemm_a8_impl<{s}, true>(args);
-            \\}}
-            \\
-            \\
-        , .{
-            c.suffix, c.sym,
-            c.suffix, c.sym,
-            c.suffix, c.sym,
-            c.suffix, c.sym,
-            c.suffix, c.sym,
-            c.suffix, c.sym,
-        });
-    }
-
+    try appendQuantCodecWrappers(&buf, allocator, "fitq", "Fitq", &codecs);
     return buf.toOwnedSlice(allocator);
 }
 

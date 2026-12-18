@@ -5,6 +5,7 @@
 
 #include "hix2_abi.h"
 #include "hix2_common.h"
+#include "hix2_kir_norm.h"
 #include "hix2_mega_sync.h"
 
 // Kernel wrapper attributes. Keep each exported kernel's launch bounds and
@@ -300,8 +301,6 @@ __device__ __forceinline__ void hix2_qwen4_hc_norm_f16(
     } else {
         tot_tc = hix2_qwen4_phase_u32<UniformFields>(m_tokens * HC);
     }
-    const uint32_t nv4 = H >> 3;
-    const bool can_v4 = ((H & 7u) == 0u) && (((st->s_va | norm_va | st->s_hat_va) & 15ull) == 0ull);
     G_CPTR(uint16_t) nw = reinterpret_cast<G_CPTR(uint16_t)>(norm_va);
 
     for (uint32_t tc = cta; tc < tot_tc; tc += mega_ctas) {
@@ -320,48 +319,11 @@ __device__ __forceinline__ void hix2_qwen4_hc_norm_f16(
             s_off = (static_cast<uint64_t>(t) * HC + c) * H;
             n_off = static_cast<uint64_t>(c) * H;
         }
-        G_CPTR(uint16_t) x_p = reinterpret_cast<G_CPTR(uint16_t)>(st->s_va) + s_off;
-        G_PTR(uint16_t) out_p = reinterpret_cast<G_PTR(uint16_t)>(st->s_hat_va) + s_off;
-        G_CPTR(uint16_t) w_p = nw + n_off;
-        if (can_v4 && nv4 <= 256u) {
-            uint4 xv = make_uint4(0u, 0u, 0u, 0u);
-            float sq = 0.0f;
-            if (tid < nv4) {
-                xv = reinterpret_cast<G_CPTR(uint4)>(x_p)[tid];
-                const uint32_t words[4] = { xv.x, xv.y, xv.z, xv.w };
-                #pragma unroll
-                for (int k = 0; k < 4; ++k) {
-                    float a, b;
-                    hix2_unpack_h2_word(words[k], a, b);
-                    sq += a * a + b * b;
-                }
-            }
-            const float inv_rms = rsqrtf(hix2_block_sum_256_f32(sq, lds_red) / static_cast<float>(H) + eps);
-            if (tid < nv4) {
-                const uint4 wv = reinterpret_cast<G_CPTR(uint4)>(w_p)[tid];
-                const uint32_t xw[4] = { xv.x, xv.y, xv.z, xv.w };
-                const uint32_t ww[4] = { wv.x, wv.y, wv.z, wv.w };
-                uint32_t ow[4];
-                #pragma unroll
-                for (int k = 0; k < 4; ++k) {
-                    float x0, x1, w0, w1;
-                    hix2_unpack_h2_word(xw[k], x0, x1);
-                    hix2_unpack_h2_word(ww[k], w0, w1);
-                    ow[k] = hix2_pack_h2_bits((x0 * inv_rms) * (1.0f + w0), (x1 * inv_rms) * (1.0f + w1));
-                }
-                reinterpret_cast<G_PTR(uint4)>(out_p)[tid] = make_uint4(ow[0], ow[1], ow[2], ow[3]);
-            }
-        } else {
-            float sq = 0.0f;
-            for (uint32_t i = tid; i < H; i += 256u) {
-                const float x = hix2_h_bits2f(x_p[i]);
-                sq += x * x;
-            }
-            const float inv_rms = rsqrtf(hix2_block_sum_256_f32(sq, lds_red) / static_cast<float>(H) + eps);
-            for (uint32_t i = tid; i < H; i += 256u) {
-                out_p[i] = hix2_f2h_bits((hix2_h_bits2f(x_p[i]) * inv_rms) * (1.0f + hix2_h_bits2f(w_p[i])));
-            }
-        }
+        hix2_kir::kir_gemma_rmsnorm_f16_256<1>(
+            reinterpret_cast<G_CPTR(uint16_t)>(st->s_va) + s_off,
+            nw + n_off,
+            reinterpret_cast<G_PTR(uint16_t)>(st->s_hat_va) + s_off,
+            H, eps, tid, lds_red);
         if (tc + mega_ctas < tot_tc) __syncthreads();
     }
 }

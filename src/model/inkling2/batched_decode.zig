@@ -9,6 +9,7 @@ const decode = @import("decode.zig");
 const prefill = @import("prefill.zig");
 const p2p_tp = @import("../../sched/p2p_tp.zig");
 const aql_graph = @import("../../hal/aql_graph.zig");
+const dense_gemm = @import("../dense_gemm.zig");
 const visit_ops = @import("visit_ops.zig");
 
 const VOCAB_SIZE: usize = decode.VOCAB_SIZE;
@@ -480,20 +481,7 @@ fn submitBatchedDenseMultiEx(
     sig: ?*hal.Signal,
     opts: hal.DispatchOpts,
 ) !void {
-    if (segs_in.len == 0 or segs_in.len > abi.HIX2_BATCHED_DENSE_MAX_SEGS) return error.InvalidArgs;
-    var args: abi.Hix2BatchedDenseMultiArgs = std.mem.zeroes(abi.Hix2BatchedDenseMultiArgs);
-    args.num_segs = @intCast(segs_in.len);
-    args.m_batch = m_batch;
-    args.k_cols = k_cols;
-    args.use_slc = use_slc;
-    var total_tiles: u32 = 0;
-    for (segs_in, 0..) |sg, i| {
-        args.segs[i] = sg;
-        total_tiles += (sg.n_rows + 3) / 4;
-    }
-    if (total_tiles == 0) return;
-    const batch_tiles = (m_batch + abi.HIX2_MAX_BATCH_DECODE - 1) / abi.HIX2_MAX_BATCH_DECODE;
-    try device.submitKernelEx(q, k.dense_multi, .{ total_tiles, batch_tiles, 1 }, .{ 128, 1, 1 }, 0, std.mem.asBytes(&args), sig, opts);
+    return dense_gemm.submitBatchedMultiEx(device, q, k.dense_multi, null, m_batch, k_cols, use_slc, segs_in, sig, opts);
 }
 
 pub fn runBatchedDecodeStep(

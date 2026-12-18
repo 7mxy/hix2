@@ -683,19 +683,7 @@ fn makeV5GemvArgs(
     out_f32: bool,
     use_slc: u32,
 ) abi.Hix2V5GemvA8Args {
-    return .{
-        .x_i8_va = x_i8_va,
-        .x_sc_va = x_sc_va,
-        .desc_va = vh.descs.va,
-        .router_ids_va = 0,
-        .out_va = out_va,
-        .m_tokens = m_tokens,
-        .out_stride = out_stride,
-        .expert_mod = 1,
-        .x_src_div = 1,
-        .out_f32 = if (out_f32) @as(u32, 1) else 0,
-        .use_slc = use_slc,
-    };
+    return dense_gemm.makeV5GemvArgs(x_i8_va, x_sc_va, vh.descs.va, 0, out_va, m_tokens, out_stride, 1, 1, out_f32, use_slc);
 }
 
 fn makeV5GemmArgs(
@@ -708,21 +696,7 @@ fn makeV5GemmArgs(
     out_f32: bool,
     split_k: u32,
 ) abi.Hix2V5GemmA8Args {
-    return .{
-        .x_i8_va = x_i8_va,
-        .x_sc_va = x_sc_va,
-        .sorted_ids_va = 0,
-        .cta_info_va = 0,
-        .num_ctas_va = 0,
-        .descs_va = vh.descs.va,
-        .out_va = out_va,
-        .pairs = m_tokens,
-        .x_src_div = 1,
-        .out_stride = out_stride,
-        .expert_mod = 1,
-        .out_f32 = if (out_f32) 1 else 0,
-        .split_k = split_k,
-    };
+    return dense_gemm.makeV5GemmArgs(x_i8_va, x_sc_va, 0, 0, 0, vh.descs.va, out_va, m_tokens, 1, out_stride, 1, out_f32, split_k);
 }
 
 fn makeV5SplitKReduceArgs(
@@ -736,18 +710,7 @@ fn makeV5SplitKReduceArgs(
     split_k: u32,
     out_f32: bool,
 ) abi.Hix2V5SplitKReduceArgs {
-    return .{
-        .partial_va = partial_va,
-        .row_scale_va = row_scale_va,
-        .x_sc_va = x_sc_va,
-        .out_va = out_va,
-        .m_tokens = m_tokens,
-        .r_total = r_total,
-        .out_stride = out_stride,
-        .split_k = split_k,
-        .out_f32 = if (out_f32) 1 else 0,
-        .pad = 0,
-    };
+    return dense_gemm.makeV5SplitKReduceArgs(partial_va, row_scale_va, x_sc_va, out_va, m_tokens, r_total, out_stride, split_k, out_f32);
 }
 
 fn submitTwoPassDecodeChunk(

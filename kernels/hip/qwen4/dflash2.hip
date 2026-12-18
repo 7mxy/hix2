@@ -1,6 +1,7 @@
 #include "hix2_abi.h"
 #include "hix2_common.h"
 #include "hix2_kir_chain.h"
+#include "hix2_kir_norm.h"
 #include "hix2_kir_w8.h"
 #include "hix2_p2p_common.h"
 #include "hix2_qwen4.h"
@@ -17,13 +18,52 @@ __device__ __forceinline__ float dflash2_tanh_f32(float x) {
     return 1.0f - 2.0f / (hw_exp2_f32((2.0f * HIX2_LOG2E) * x) + 1.0f);
 }
 
-__device__ __forceinline__ float dflash2_block_sum_64_f32(float v, int wave, int lane, float* s_red) {
-    v = hix2_wave_sum_f32(v);
-    if (lane == 0) s_red[wave] = v;
-    __syncthreads();
-    const float tot = s_red[0] + s_red[1];
-    __syncthreads();
-    return tot;
+__device__ __forceinline__ void dflash2_kv_prep_head_w64(
+    uint64_t k_in_va,
+    uint64_t v_in_va,
+    uint64_t k_norm_w_va,
+    uint64_t block_table_va,
+    uint64_t kv_pool_va,
+    uint32_t t,
+    uint32_t kh,
+    uint32_t pos,
+    uint32_t num_kv_heads,
+    uint32_t block_size,
+    uint32_t window_size,
+    float rope_theta,
+    float eps,
+    uint32_t tid,
+    int wave,
+    int lane,
+    float* s_red) {
+    const uint32_t idx0 = tid;
+    const uint32_t idx1 = tid + 64u;
+    const uint64_t kv_in_off = (static_cast<uint64_t>(t) * num_kv_heads + kh) * 128u;
+    G_CPTR(uint16_t) k_ptr = reinterpret_cast<G_CPTR(uint16_t)>(k_in_va) + kv_in_off;
+    G_CPTR(uint16_t) v_ptr = reinterpret_cast<G_CPTR(uint16_t)>(v_in_va) + kv_in_off;
+    G_CPTR(uint16_t) nw = reinterpret_cast<G_CPTR(uint16_t)>(k_norm_w_va);
+    G_CPTR(uint32_t) blk_tbl = reinterpret_cast<G_CPTR(uint32_t)>(block_table_va);
+
+    const float x0 = hix2_h_bits2f(k_ptr[idx0]);
+    const float x1 = hix2_h_bits2f(k_ptr[idx1]);
+    const float inv_rms = rsqrtf(hix2_block_sum_64_f32(x0 * x0 + x1 * x1, wave, lane, s_red) / 128.0f + eps);
+    float r0 = hix2_round_f16_f((x0 * inv_rms) * hix2_h_bits2f(nw[idx0]));
+    float r1 = hix2_round_f16_f((x1 * inv_rms) * hix2_h_bits2f(nw[idx1]));
+    hix2_apply_partial_neox_rope_128(tid, pos, 128u, rope_theta, r0, r1);
+
+    const uint32_t eff_pos = (window_size > 0u) ? (pos & (window_size - 1u)) : pos;
+    const uint32_t blk = blk_tbl[eff_pos / block_size];
+    const uint32_t slot = eff_pos % block_size;
+    const uint64_t pool_stride = static_cast<uint64_t>(num_kv_heads) * block_size * 128u;
+    const uint64_t dst_off = static_cast<uint64_t>(blk) * 2u * pool_stride +
+                             (static_cast<uint64_t>(kh) * block_size + slot) * 128u;
+    G_PTR(uint16_t) k_dst = reinterpret_cast<G_PTR(uint16_t)>(kv_pool_va) + dst_off;
+    G_PTR(uint16_t) v_dst = k_dst + pool_stride;
+
+    k_dst[idx0] = hix2_f2h_sat_bits(r0);
+    k_dst[idx1] = hix2_f2h_sat_bits(r1);
+    v_dst[idx0] = v_ptr[idx0];
+    v_dst[idx1] = v_ptr[idx1];
 }
 
 }  // namespace
@@ -105,11 +145,7 @@ static __device__ __forceinline__ void hix2_dflash2_embed_rmsnorm_f16_body(
             resid[i] = r;
             sq += r * r;
         }
-        const float inv_rms = rsqrtf(hix2_block_sum_256_f32(sq, lds_red) / static_cast<float>(H) + args.eps);
-        for (uint32_t i = tid; i < H; i += 256u) {
-            const float r = resid[i];
-            out[i] = hix2_f2h_sat_bits((r * inv_rms) * hix2_h_bits2f(nw[i]));
-        }
+        hix2_kir::kir_rmsnorm_f32_store_f16_sat_256(resid, nw, out, sq, H, args.eps, tid, lds_red);
     }
 }
 HIX2_KIR_CHAIN_KERNEL(hix2_dflash2_embed_rmsnorm_f16, 256, Hix2Dflash2EmbedRmsNormArgs, hix2_dflash2_embed_rmsnorm_f16_body)
@@ -135,10 +171,7 @@ static __device__ __forceinline__ void hix2_dflash2_rmsnorm_f16_body(
                 const float v = xf[i];
                 sq += v * v;
             }
-            const float inv_rms = rsqrtf(hix2_block_sum_256_f32(sq, lds_red) / static_cast<float>(H) + args.eps);
-            for (uint32_t i = tid; i < H; i += 256u) {
-                out[i] = hix2_f2h_sat_bits((xf[i] * inv_rms) * hix2_h_bits2f(nw[i]));
-            }
+            hix2_kir::kir_rmsnorm_f32_store_f16_sat_256(xf, nw, out, sq, H, args.eps, tid, lds_red);
         } else {
             G_CPTR(uint16_t) xh = reinterpret_cast<G_CPTR(uint16_t)>(args.x_va) + static_cast<uint64_t>(t) * H;
             for (uint32_t i = tid; i < H; i += 256u) {
@@ -176,11 +209,7 @@ static __device__ __forceinline__ void hix2_dflash2_add_rmsnorm_f32_to_f16_body(
             resid[i] = r;
             sq += r * r;
         }
-        const float inv_rms = rsqrtf(hix2_block_sum_256_f32(sq, lds_red) / static_cast<float>(H) + args.eps);
-        for (uint32_t i = tid; i < H; i += 256u) {
-            const float r = resid[i];
-            out[i] = hix2_f2h_sat_bits((r * inv_rms) * hix2_h_bits2f(nw[i]));
-        }
+        hix2_kir::kir_rmsnorm_f32_store_f16_sat_256(resid, nw, out, sq, H, args.eps, tid, lds_red);
     }
 }
 HIX2_KIR_CHAIN_KERNEL(hix2_dflash2_add_rmsnorm_f32_to_f16, 256, Hix2Dflash2AddRmsNormArgs, hix2_dflash2_add_rmsnorm_f32_to_f16_body)
@@ -540,10 +569,7 @@ void hix2_dflash2_conv_add_rmsnorm_f32_to_f16(Hix2Dflash2ConvAddRmsNormArgs args
         sq += r * r;
     }
 
-    const float inv_rms = rsqrtf(hix2_block_sum_256_f32(sq, lds_red) / static_cast<float>(H) + args.eps);
-    for (uint32_t ch = tid; ch < H; ch += 256u) {
-        out[ch] = hix2_f2h_sat_bits((resid[ch] * inv_rms) * hix2_h_bits2f(nw[ch]));
-    }
+    hix2_kir::kir_rmsnorm_f32_store_f16_sat_256(resid, nw, out, sq, H, args.eps, tid, lds_red);
 }
 
 // ---------------------------------------------------------------------------
@@ -751,35 +777,10 @@ static __device__ __forceinline__ void hix2_dflash2_ctx_kv_prep_f16_body(
         const int wave = static_cast<int>(tid >> 5);
         const int lane = static_cast<int>(tid & 31u);
         const uint32_t pos = args.pos_start + t;
-        const uint32_t idx0 = tid;
-        const uint32_t idx1 = tid + 64u;
-
-        const uint64_t kv_in_off = (static_cast<uint64_t>(t) * args.num_kv_heads + kh) * 128u;
-        G_CPTR(uint16_t) k_ptr = reinterpret_cast<G_CPTR(uint16_t)>(args.k_in_va) + kv_in_off;
-        G_CPTR(uint16_t) v_ptr = reinterpret_cast<G_CPTR(uint16_t)>(args.v_in_va) + kv_in_off;
-        G_CPTR(uint16_t) nw = reinterpret_cast<G_CPTR(uint16_t)>(args.k_norm_w_va);
-        G_CPTR(uint32_t) blk_tbl = reinterpret_cast<G_CPTR(uint32_t)>(args.block_table_va);
-
-        const float x0 = hix2_h_bits2f(k_ptr[idx0]);
-        const float x1 = hix2_h_bits2f(k_ptr[idx1]);
-        const float inv_rms = rsqrtf(dflash2_block_sum_64_f32(x0 * x0 + x1 * x1, wave, lane, s_red) / 128.0f + args.eps);
-        float r0 = hix2_round_f16_f((x0 * inv_rms) * hix2_h_bits2f(nw[idx0]));
-        float r1 = hix2_round_f16_f((x1 * inv_rms) * hix2_h_bits2f(nw[idx1]));
-        hix2_apply_partial_neox_rope_128(tid, pos, 128u, args.rope_theta, r0, r1);
-
-        const uint32_t eff_pos = (args.window_size > 0u) ? (pos & (args.window_size - 1u)) : pos;
-        const uint32_t blk = blk_tbl[eff_pos / args.block_size];
-        const uint32_t slot = eff_pos % args.block_size;
-        const uint64_t pool_stride = static_cast<uint64_t>(args.num_kv_heads) * args.block_size * 128u;
-        const uint64_t dst_off = static_cast<uint64_t>(blk) * 2u * pool_stride +
-                                 (static_cast<uint64_t>(kh) * args.block_size + slot) * 128u;
-        G_PTR(uint16_t) k_dst = reinterpret_cast<G_PTR(uint16_t)>(args.kv_pool_va) + dst_off;
-        G_PTR(uint16_t) v_dst = k_dst + pool_stride;
-
-        k_dst[idx0] = hix2_f2h_sat_bits(r0);
-        k_dst[idx1] = hix2_f2h_sat_bits(r1);
-        v_dst[idx0] = v_ptr[idx0];
-        v_dst[idx1] = v_ptr[idx1];
+        dflash2_kv_prep_head_w64(
+            args.k_in_va, args.v_in_va, args.k_norm_w_va, args.block_table_va, args.kv_pool_va,
+            t, kh, pos, args.num_kv_heads, args.block_size, args.window_size, args.rope_theta,
+            args.eps, tid, wave, lane, s_red);
     }
 }
 HIX2_KIR_CHAIN_KERNEL(hix2_dflash2_ctx_kv_prep_f16, 64, Hix2Dflash2CtxKvPrepArgs, hix2_dflash2_ctx_kv_prep_f16_body)
@@ -810,40 +811,17 @@ static __device__ __forceinline__ void hix2_dflash2_qk_prep_f16_body(
 
             const float x0 = hix2_h_bits2f(q_ptr[idx0]);
             const float x1 = hix2_h_bits2f(q_ptr[idx1]);
-            const float inv_rms = rsqrtf(dflash2_block_sum_64_f32(x0 * x0 + x1 * x1, wave, lane, s_red) / 128.0f + args.eps);
+            const float inv_rms = rsqrtf(hix2_block_sum_64_f32(x0 * x0 + x1 * x1, wave, lane, s_red) / 128.0f + args.eps);
             float r0 = hix2_round_f16_f((x0 * inv_rms) * hix2_h_bits2f(nw[idx0]));
             float r1 = hix2_round_f16_f((x1 * inv_rms) * hix2_h_bits2f(nw[idx1]));
             hix2_apply_partial_neox_rope_128(tid, pos, 128u, args.rope_theta, r0, r1);
             q_out[idx0] = hix2_f2h_sat_bits(r0);
             q_out[idx1] = hix2_f2h_sat_bits(r1);
         } else {
-            const uint32_t kh = by - args.num_q_heads;
-            const uint64_t kv_in_off = (static_cast<uint64_t>(t) * args.num_kv_heads + kh) * 128u;
-            G_CPTR(uint16_t) k_ptr = reinterpret_cast<G_CPTR(uint16_t)>(args.k_in_va) + kv_in_off;
-            G_CPTR(uint16_t) v_ptr = reinterpret_cast<G_CPTR(uint16_t)>(args.v_in_va) + kv_in_off;
-            G_CPTR(uint16_t) nw = reinterpret_cast<G_CPTR(uint16_t)>(args.k_norm_w_va);
-            G_CPTR(uint32_t) blk_tbl = reinterpret_cast<G_CPTR(uint32_t)>(args.block_table_va);
-
-            const float x0 = hix2_h_bits2f(k_ptr[idx0]);
-            const float x1 = hix2_h_bits2f(k_ptr[idx1]);
-            const float inv_rms = rsqrtf(dflash2_block_sum_64_f32(x0 * x0 + x1 * x1, wave, lane, s_red) / 128.0f + args.eps);
-            float r0 = hix2_round_f16_f((x0 * inv_rms) * hix2_h_bits2f(nw[idx0]));
-            float r1 = hix2_round_f16_f((x1 * inv_rms) * hix2_h_bits2f(nw[idx1]));
-            hix2_apply_partial_neox_rope_128(tid, pos, 128u, args.rope_theta, r0, r1);
-
-            const uint32_t eff_pos = (args.window_size > 0u) ? (pos & (args.window_size - 1u)) : pos;
-            const uint32_t blk = blk_tbl[eff_pos / args.block_size];
-            const uint32_t slot = eff_pos % args.block_size;
-            const uint64_t pool_stride = static_cast<uint64_t>(args.num_kv_heads) * args.block_size * 128u;
-            const uint64_t dst_off = static_cast<uint64_t>(blk) * 2u * pool_stride +
-                                     (static_cast<uint64_t>(kh) * args.block_size + slot) * 128u;
-            G_PTR(uint16_t) k_dst = reinterpret_cast<G_PTR(uint16_t)>(args.kv_pool_va) + dst_off;
-            G_PTR(uint16_t) v_dst = k_dst + pool_stride;
-
-            k_dst[idx0] = hix2_f2h_sat_bits(r0);
-            k_dst[idx1] = hix2_f2h_sat_bits(r1);
-            v_dst[idx0] = v_ptr[idx0];
-            v_dst[idx1] = v_ptr[idx1];
+            dflash2_kv_prep_head_w64(
+                args.k_in_va, args.v_in_va, args.k_norm_w_va, args.block_table_va, args.kv_pool_va,
+                t, by - args.num_q_heads, pos, args.num_kv_heads, args.block_size, args.window_size,
+                args.rope_theta, args.eps, tid, wave, lane, s_red);
         }
     }
 }

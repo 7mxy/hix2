@@ -6,6 +6,21 @@
 
 #define block_sum_128 hix2_block_sum_128_f32
 
+namespace {
+
+__device__ __forceinline__ uint16_t gdn_conv4_silu_step(
+    float w0, float w1, float w2, float w3,
+    uint16_t& h0, uint16_t& h1, uint16_t& h2, uint16_t x_b) {
+    const float y = w0 * hix2_h_bits2f(h0) + w1 * hix2_h_bits2f(h1) +
+                    w2 * hix2_h_bits2f(h2) + w3 * hix2_h_bits2f(x_b);
+    h0 = h1;
+    h1 = h2;
+    h2 = x_b;
+    return hix2_f2h_bits(y / (1.0f + expf(-y)));
+}
+
+}  // namespace
+
 extern "C" __global__ __launch_bounds__(256)
 void hix2_qwen4_gdn_conv_silu_f16(Hix2Qwen4GdnConvSiluArgs args) {
     const uint32_t c = static_cast<uint32_t>(blockIdx.x) * 256u + static_cast<uint32_t>(threadIdx.x);
@@ -28,14 +43,7 @@ void hix2_qwen4_gdn_conv_silu_f16(Hix2Qwen4GdnConvSiluArgs args) {
 
     for (uint32_t t = 0u; t < M; ++t) {
         const uint64_t idx = static_cast<uint64_t>(t) * C + c;
-        const uint16_t x_b = qkv[idx];
-        const float y = w0 * hix2_h_bits2f(h0) + w1 * hix2_h_bits2f(h1) +
-                        w2 * hix2_h_bits2f(h2) + w3 * hix2_h_bits2f(x_b);
-        h0 = h1;
-        h1 = h2;
-        h2 = x_b;
-        const float act = y / (1.0f + expf(-y));
-        qkv[idx] = hix2_f2h_bits(act);
+        qkv[idx] = gdn_conv4_silu_step(w0, w1, w2, w3, h0, h1, h2, qkv[idx]);
     }
 
     if (args.update_state != 0u) {
@@ -68,14 +76,7 @@ void hix2_qwen4_gdn_conv_silu_banked_f16(Hix2Qwen4GdnConvSiluBankedArgs args) {
 
     for (uint32_t t = 0u; t < M; ++t) {
         const uint64_t idx = static_cast<uint64_t>(t) * C + c;
-        const uint16_t x_b = qkv[idx];
-        const float y = w0 * hix2_h_bits2f(h0) + w1 * hix2_h_bits2f(h1) +
-                        w2 * hix2_h_bits2f(h2) + w3 * hix2_h_bits2f(x_b);
-        h0 = h1;
-        h1 = h2;
-        h2 = x_b;
-        const float act = y / (1.0f + expf(-y));
-        qkv[idx] = hix2_f2h_bits(act);
+        qkv[idx] = gdn_conv4_silu_step(w0, w1, w2, w3, h0, h1, h2, qkv[idx]);
         const uint32_t dst_bank = (args.base_bank + t) % args.num_banks;
         G_PTR(uint16_t) st_dst = reinterpret_cast<G_PTR(uint16_t)>(args.conv_state_bank_vas[dst_bank]) +
                                  static_cast<uint64_t>(c) * 3u;
@@ -172,12 +173,9 @@ void hix2_qwen4_gdn_step_f32(Hix2Qwen4GdnStepArgs args) {
 
         const float yv = s_y[tid];
         const float inv_rms_y = rsqrtf(block_sum_128(yv * yv, wave, lane, s_yred) / 128.0f + args.eps);
-        // CRITICAL: GDN RMSNormGated uses plain weight (NO +1), gated by output_gate_type.
-        const float normed = (yv * inv_rms_y) * nw;
         const float zv = hix2_h_bits2f(z_base[static_cast<uint64_t>(t) * z_stride + hv * 128u + tid]);
-        const float sig_z = 1.0f / (1.0f + expf(-zv));
-        const float gate = (args.output_gate_type == HIX2_QWEN4_OUTPUT_GATE_SILU) ? (zv * sig_z) : sig_z;
-        out_base[static_cast<uint64_t>(t) * z_stride + hv * 128u + tid] = hix2_f2h_bits(normed * gate);
+        out_base[static_cast<uint64_t>(t) * z_stride + hv * 128u + tid] =
+            hix2_qwen4_gdn_norm_gate_elem(yv, inv_rms_y, nw, zv, args.output_gate_type);
     }
 }
 

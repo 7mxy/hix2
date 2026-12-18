@@ -1034,24 +1034,18 @@ pub const Runner = struct {
     }
 
     fn multi(self: *Runner, m: u32, k_cols: u32, segs: []const abi.Hix2BatchedDenseSeg) !void {
-        var args: abi.Hix2BatchedDenseMultiArgs = std.mem.zeroes(abi.Hix2BatchedDenseMultiArgs);
-        args.num_segs = @intCast(segs.len);
-        args.m_batch = m;
-        args.k_cols = k_cols;
-        args.use_slc = 1;
-        var tiles: u32 = 0;
-        var fp16_only = true;
-        for (segs, 0..) |sg, i| {
-            args.segs[i] = sg;
-            tiles += (sg.n_rows + 3) / 4;
-            if (sg.w_scale_va != 0) fp16_only = false;
-        }
-        if (m == 1 and fp16_only) {
-            try self.submit(self.k.gemv_f16_multi, .{ tiles, 1, 1 }, .{ 128, 1, 1 }, &args);
-            return;
-        }
-        const batch_tiles = (m + abi.HIX2_MAX_BATCH_DECODE - 1) / abi.HIX2_MAX_BATCH_DECODE;
-        try self.submit(self.k.dense_multi, .{ tiles, batch_tiles, 1 }, .{ 128, 1, 1 }, &args);
+        try dense_gemm.submitBatchedMultiEx(
+            self.device,
+            self.q,
+            self.k.dense_multi,
+            self.k.gemv_f16_multi,
+            m,
+            k_cols,
+            1,
+            segs,
+            null,
+            lfm3_pipe,
+        );
     }
 
     /// out = (resid ? resid : 0) + rmsnorm(x) * w ; resid may equal out.

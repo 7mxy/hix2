@@ -1,6 +1,7 @@
 // LFM3-VL vision tower kernels (token layout = 2x2 merge blocks, raster over blocks, raster inside a block).
 #include "hix2_abi.h"
 #include "hix2_common.h"
+#include "hix2_kir_norm.h"
 #include "hix2_kir_vision.h"
 #include "hix2_wmma.h"
 
@@ -84,11 +85,7 @@ void hix2_lfm3_vqk_prep_f16(Hix2Lfm3VQkPrepArgs a) {
     uint32_t y, x;
     lfm3v_yx(tok % a.tokens_per_frame, a.grid_w, y, x);
     const float pos = static_cast<float>(lane < 16u ? y : x);
-    const float inv_freq = 1.0f / powf(a.rope_theta, static_cast<float>(2u * (lane & 15u)) / 32.0f);
-    float sn, cs;
-    sincosf(pos * inv_freq, &sn, &cs);
-    p[lane] = hix2_f2h_bits(n0 * cs - n1 * sn);
-    p[lane + 32u] = hix2_f2h_bits(n1 * cs + n0 * sn);
+    hix2_kir::kir_axial_2d_rope_f16<true>(p, lane, 32u, pos, a.rope_theta, n0, n1);
 }
 
 // Bidirectional GQA attention inside each frame, head_dim == 64. grid=(ceil(T/128), n_q, frames), block=(128):

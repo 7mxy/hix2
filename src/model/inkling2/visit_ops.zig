@@ -117,14 +117,9 @@ pub fn submitDenseSegs(
         .batched => {
             _ = w8;
             if (segs.len == 0 or segs.len > abi.HIX2_BATCHED_DENSE_MAX_SEGS) return error.InvalidArgs;
-            var args: abi.Hix2BatchedDenseMultiArgs = std.mem.zeroes(abi.Hix2BatchedDenseMultiArgs);
-            args.num_segs = @intCast(segs.len);
-            args.m_batch = m_tokens;
-            args.k_cols = k_cols;
-            args.use_slc = if (opts.barrier) 1 else 0;
-            var total_tiles: u32 = 0;
+            var b_segs: [abi.HIX2_BATCHED_DENSE_MAX_SEGS]abi.Hix2BatchedDenseSeg = undefined;
             for (segs, 0..) |sg, si| {
-                args.segs[si] = .{
+                b_segs[si] = .{
                     .x_va = sg.x_va,
                     .w_va = sg.w_va,
                     .w_scale_va = sg.w_scale_va,
@@ -134,12 +129,20 @@ pub fn submitDenseSegs(
                     .ldo = sg.ldo,
                     .out_f32 = sg.out_f32,
                 };
-                total_tiles += (sg.n_rows + 3) / 4;
             }
-            if (total_tiles == 0) return;
-            const batch_tiles = (m_tokens + abi.HIX2_MAX_BATCH_DECODE - 1) / abi.HIX2_MAX_BATCH_DECODE;
             const dk = ops.batched_dense_multi orelse return error.KernelNotLoaded;
-            try device.submitKernelEx(q, dk, .{ total_tiles, batch_tiles, 1 }, .{ 128, 1, 1 }, 0, std.mem.asBytes(&args), null, opts);
+            try dense_gemm.submitBatchedMultiEx(
+                device,
+                q,
+                dk,
+                null,
+                m_tokens,
+                k_cols,
+                if (opts.barrier) 1 else 0,
+                b_segs[0..segs.len],
+                null,
+                opts,
+            );
         },
     }
 }

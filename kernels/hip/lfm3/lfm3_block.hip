@@ -2,25 +2,10 @@
 // depthformer, vision tower, codec decoder). FP16 activations, FP32 accumulation.
 #include "hix2_abi.h"
 #include "hix2_common.h"
+#include "hix2_kir_norm.h"
 #include "hix2_wmma.h"
 #include "hix2_dense_gemm.h"
 #include "hix2_mega_sync.h"
-
-namespace {
-
-__device__ __forceinline__ float lfm3_block_sum_256(float v, float* s_red) {
-    v = hix2_wave_sum_f32(v);
-    const uint32_t wave = threadIdx.x >> 5;
-    if ((threadIdx.x & 31u) == 0u) s_red[wave] = v;
-    __syncthreads();
-    float sum = 0.0f;
-#pragma unroll
-    for (int i = 0; i < 8; ++i) sum += s_red[i];
-    __syncthreads();
-    return sum;
-}
-
-} // namespace
 
 // out[t,:] = embed[ids[t],:]      grid=(M), block=(256); hidden even.
 extern "C" __global__ __launch_bounds__(256)
@@ -59,43 +44,8 @@ void hix2_lfm3_rmsnorm_f16(Hix2Lfm3RmsNormArgs a) {
 
     if (hidden <= 2048u && (hidden & 7u) == 0u &&
         ((a.x_va | a.w_va | a.out_va | a.resid_va) & 15u) == 0u) {
-        const uint32_t nv4 = hidden >> 3;
-        const bool active = threadIdx.x < nv4;
-        float xv[8];
-        float sq = 0.0f;
-        if (active) {
-            const uint4 x4 = reinterpret_cast<G_CPTR(uint4)>(x + off)[threadIdx.x];
-            const uint32_t words[4] = { x4.x, x4.y, x4.z, x4.w };
-#pragma unroll
-            for (int k = 0; k < 4; ++k) {
-                hix2_unpack_h2_word(words[k], xv[2 * k], xv[2 * k + 1]);
-                sq += xv[2 * k] * xv[2 * k] + xv[2 * k + 1] * xv[2 * k + 1];
-            }
-        }
-        const float inv = rsqrtf(lfm3_block_sum_256(sq, s_red) / static_cast<float>(hidden) + eps);
-        if (active) {
-            const uint4 w4 = reinterpret_cast<G_CPTR(uint4)>(w)[threadIdx.x];
-            const uint32_t ww[4] = { w4.x, w4.y, w4.z, w4.w };
-            uint4 r4 = make_uint4(0u, 0u, 0u, 0u);
-            if (resid != nullptr) r4 = reinterpret_cast<G_CPTR(uint4)>(resid + off)[threadIdx.x];
-            const uint32_t rw[4] = { r4.x, r4.y, r4.z, r4.w };
-            uint32_t ow[4];
-#pragma unroll
-            for (int k = 0; k < 4; ++k) {
-                float w0, w1;
-                hix2_unpack_h2_word(ww[k], w0, w1);
-                float y0 = hix2_round_f16_f(xv[2 * k] * inv) * w0;
-                float y1 = hix2_round_f16_f(xv[2 * k + 1] * inv) * w1;
-                if (resid != nullptr) {
-                    float r0, r1;
-                    hix2_unpack_h2_word(rw[k], r0, r1);
-                    y0 = hix2_round_f16_f(y0) + r0;
-                    y1 = hix2_round_f16_f(y1) + r1;
-                }
-                ow[k] = hix2_pack_h2_bits(y0, y1);
-            }
-            reinterpret_cast<G_PTR(uint4)>(out + off)[threadIdx.x] = make_uint4(ow[0], ow[1], ow[2], ow[3]);
-        }
+        const G_CPTR(uint16_t) resid_row = (resid != nullptr) ? (resid + off) : static_cast<G_CPTR(uint16_t)>(nullptr);
+        hix2_kir::kir_lfm3_rmsnorm_vec_256(x + off, w, resid_row, out + off, hidden, eps, threadIdx.x, s_red);
         return;
     }
 
@@ -104,7 +54,7 @@ void hix2_lfm3_rmsnorm_f16(Hix2Lfm3RmsNormArgs a) {
         const float v = hix2_h_bits2f(x[off + h]);
         sq += v * v;
     }
-    const float inv = rsqrtf(lfm3_block_sum_256(sq, s_red) / static_cast<float>(hidden) + eps);
+    const float inv = rsqrtf(hix2_kir::kir_block_sum_256_f32(sq, s_red) / static_cast<float>(hidden) + eps);
     for (uint32_t h = threadIdx.x; h < hidden; h += 256u) {
         // HF Lfm RMSNorm: normalize in fp32, round to fp16, then scale by weight.
         float y = hix2_round_f16_f(hix2_h_bits2f(x[off + h]) * inv) * hix2_h_bits2f(w[h]);
@@ -129,55 +79,8 @@ void hix2_lfm3_post_add_rmsnorm_f16(Hix2Lfm3PostAddRmsNormArgs a) {
 
     if (hidden <= 2048u && (hidden & 7u) == 0u &&
         ((a.x_va | a.w_post_va | a.resid_va | a.w_next_va | a.out_next_va) & 15u) == 0u) {
-        const uint32_t nv4 = hidden >> 3;
-        const bool active = threadIdx.x < nv4;
-        float xv[8];
-        float sq1 = 0.0f;
-        if (active) {
-            const uint4 x4 = reinterpret_cast<G_CPTR(uint4)>(x + off)[threadIdx.x];
-            const uint32_t words[4] = { x4.x, x4.y, x4.z, x4.w };
-#pragma unroll
-            for (int k = 0; k < 4; ++k) {
-                hix2_unpack_h2_word(words[k], xv[2 * k], xv[2 * k + 1]);
-                sq1 += xv[2 * k] * xv[2 * k] + xv[2 * k + 1] * xv[2 * k + 1];
-            }
-        }
-        const float inv1 = rsqrtf(lfm3_block_sum_256(sq1, s_red) / static_cast<float>(hidden) + eps);
-        float sq2 = 0.0f;
-        if (active) {
-            const uint4 wp4 = reinterpret_cast<G_CPTR(uint4)>(wp)[threadIdx.x];
-            const uint4 r4 = reinterpret_cast<G_CPTR(uint4)>(resid + off)[threadIdx.x];
-            const uint32_t wpw[4] = { wp4.x, wp4.y, wp4.z, wp4.w };
-            const uint32_t rw[4] = { r4.x, r4.y, r4.z, r4.w };
-            uint32_t hw[4];
-#pragma unroll
-            for (int k = 0; k < 4; ++k) {
-                float w0, w1, r0, r1;
-                hix2_unpack_h2_word(wpw[k], w0, w1);
-                hix2_unpack_h2_word(rw[k], r0, r1);
-                const float y0 = hix2_round_f16_f(hix2_round_f16_f(xv[2 * k] * inv1) * w0) + r0;
-                const float y1 = hix2_round_f16_f(hix2_round_f16_f(xv[2 * k + 1] * inv1) * w1) + r1;
-                hw[k] = hix2_pack_h2_bits(y0, y1);
-                hix2_unpack_h2_word(hw[k], xv[2 * k], xv[2 * k + 1]);
-                sq2 += xv[2 * k] * xv[2 * k] + xv[2 * k + 1] * xv[2 * k + 1];
-            }
-            reinterpret_cast<G_PTR(uint4)>(resid + off)[threadIdx.x] = make_uint4(hw[0], hw[1], hw[2], hw[3]);
-        }
-        const float inv2 = rsqrtf(lfm3_block_sum_256(sq2, s_red) / static_cast<float>(hidden) + eps);
-        if (active) {
-            const uint4 wn4 = reinterpret_cast<G_CPTR(uint4)>(wn)[threadIdx.x];
-            const uint32_t wnw[4] = { wn4.x, wn4.y, wn4.z, wn4.w };
-            uint32_t ow[4];
-#pragma unroll
-            for (int k = 0; k < 4; ++k) {
-                float w0, w1;
-                hix2_unpack_h2_word(wnw[k], w0, w1);
-                const float n0 = hix2_round_f16_f(xv[2 * k] * inv2) * w0;
-                const float n1 = hix2_round_f16_f(xv[2 * k + 1] * inv2) * w1;
-                ow[k] = hix2_pack_h2_bits(n0, n1);
-            }
-            reinterpret_cast<G_PTR(uint4)>(out_next + off)[threadIdx.x] = make_uint4(ow[0], ow[1], ow[2], ow[3]);
-        }
+        hix2_kir::kir_lfm3_post_add_rmsnorm_vec_256(
+            x + off, wp, resid + off, resid + off, wn, out_next + off, nullptr, hidden, eps, threadIdx.x, s_red);
         return;
     }
 
@@ -186,7 +89,7 @@ void hix2_lfm3_post_add_rmsnorm_f16(Hix2Lfm3PostAddRmsNormArgs a) {
         const float v = hix2_h_bits2f(x[off + h]);
         sq1 += v * v;
     }
-    const float inv1 = rsqrtf(lfm3_block_sum_256(sq1, s_red) / static_cast<float>(hidden) + eps);
+    const float inv1 = rsqrtf(hix2_kir::kir_block_sum_256_f32(sq1, s_red) / static_cast<float>(hidden) + eps);
     float sq2 = 0.0f;
     for (uint32_t h = threadIdx.x; h < hidden; h += 256u) {
         const float y = hix2_round_f16_f(hix2_round_f16_f(hix2_h_bits2f(x[off + h]) * inv1) * hix2_h_bits2f(wp[h])) + hix2_h_bits2f(resid[off + h]);
@@ -195,7 +98,7 @@ void hix2_lfm3_post_add_rmsnorm_f16(Hix2Lfm3PostAddRmsNormArgs a) {
         const float hf = hix2_h_bits2f(hb);
         sq2 += hf * hf;
     }
-    const float inv2 = rsqrtf(lfm3_block_sum_256(sq2, s_red) / static_cast<float>(hidden) + eps);
+    const float inv2 = rsqrtf(hix2_kir::kir_block_sum_256_f32(sq2, s_red) / static_cast<float>(hidden) + eps);
     for (uint32_t h = threadIdx.x; h < hidden; h += 256u) {
         const float n = hix2_round_f16_f(hix2_h_bits2f(resid[off + h]) * inv2) * hix2_h_bits2f(wn[h]);
         out_next[off + h] = hix2_f2h_bits(n);
@@ -240,7 +143,7 @@ void hix2_lfm3_layernorm_f16(Hix2Lfm3LayerNormArgs a) {
             }
         }
         const float inv_w = 1.0f / static_cast<float>(width);
-        const float mean = lfm3_block_sum_256(sum, s_red) * inv_w;
+        const float mean = hix2_kir::kir_block_sum_256_f32(sum, s_red) * inv_w;
         float sq = 0.0f;
         if (active) {
 #pragma unroll
@@ -250,7 +153,7 @@ void hix2_lfm3_layernorm_f16(Hix2Lfm3LayerNormArgs a) {
                 sq += d * d;
             }
         }
-        const float inv = rsqrtf(lfm3_block_sum_256(sq, s_red) * inv_w + a.eps);
+        const float inv = rsqrtf(hix2_kir::kir_block_sum_256_f32(sq, s_red) * inv_w + a.eps);
         if (active) {
             const uint4 w4 = reinterpret_cast<G_CPTR(uint4)>(w)[threadIdx.x];
             const uint4 b4 = reinterpret_cast<G_CPTR(uint4)>(b)[threadIdx.x];
@@ -273,13 +176,13 @@ void hix2_lfm3_layernorm_f16(Hix2Lfm3LayerNormArgs a) {
 
     float sum = 0.0f;
     for (uint32_t h = threadIdx.x; h < width; h += 256u) sum += hix2_h_bits2f(x[off + h]);
-    const float mean = lfm3_block_sum_256(sum, s_red) / static_cast<float>(width);
+    const float mean = hix2_kir::kir_block_sum_256_f32(sum, s_red) / static_cast<float>(width);
     float sq = 0.0f;
     for (uint32_t h = threadIdx.x; h < width; h += 256u) {
         const float d = hix2_h_bits2f(x[off + h]) - mean;
         sq += d * d;
     }
-    const float inv = rsqrtf(lfm3_block_sum_256(sq, s_red) / static_cast<float>(width) + a.eps);
+    const float inv = rsqrtf(hix2_kir::kir_block_sum_256_f32(sq, s_red) / static_cast<float>(width) + a.eps);
     for (uint32_t h = threadIdx.x; h < width; h += 256u) {
         out[off + h] = hix2_f2h_bits((hix2_h_bits2f(x[off + h]) - mean) * inv * hix2_h_bits2f(w[h]) + hix2_h_bits2f(b[h]));
     }
@@ -437,58 +340,9 @@ void hix2_lfm3_qk_prep_f16(Hix2Lfm3QkPrepArgs a) {
     const uint32_t h = blockIdx.y;
     const uint32_t lane = threadIdx.x;
     const uint32_t pos = bd ? start_pos : start_pos + t; // batched: token t is sequence t, at its own position
-    const uint32_t kind = h < n_q ? 0u : (h < n_q + n_kv ? 1u : 2u);
-    const uint32_t hh = kind == 0u ? h : (kind == 1u ? h - n_q : h - n_q - n_kv);
-    G_CPTR(uint16_t) src = (kind == 0u ? q : (kind == 1u ? k : v)) +
-        (static_cast<uint64_t>(t) * (kind == 0u ? n_q : n_kv) + hh) * head_dim;
-    const uint64_t slot = static_cast<uint64_t>(lfm3_slot(block_table, pos, page_size)) * n_kv * head_dim + static_cast<uint64_t>(hh) * head_dim;
-
-    if (kind == 2u) {
-        if ((head_dim & 7u) == 0u && ((reinterpret_cast<uint64_t>(src) | reinterpret_cast<uint64_t>(v_cache + slot)) & 15ull) == 0ull) {
-            const uint32_t nv4 = head_dim >> 3;
-            for (uint32_t c = lane; c < nv4; c += 32u) {
-                reinterpret_cast<G_PTR(lfm3_u32x4)>(v_cache + slot)[c] = reinterpret_cast<G_CPTR(lfm3_u32x4)>(src)[c];
-            }
-            return;
-        }
-        for (uint32_t d = lane; d < head_dim; d += 32u) v_cache[slot + d] = src[d];
-        return;
-    }
-    G_CPTR(uint16_t) nw = kind == 0u ? q_norm_w : k_norm_w;
-    const uint32_t half = head_dim / 2u;
-    float a0[2] = {0.0f, 0.0f};
-    float a1[2] = {0.0f, 0.0f};
-    float sq = 0.0f;
-#pragma unroll
-    for (uint32_t j = 0; j < 2u; ++j) {
-        const uint32_t i = lane + 32u * j;
-        if (i < half) {
-            a0[j] = hix2_h_bits2f(src[i]);
-            a1[j] = hix2_h_bits2f(src[i + half]);
-            sq += a0[j] * a0[j] + a1[j] * a1[j];
-        }
-    }
-    const float inv = rsqrtf(hix2_wave_sum_f32(sq) / static_cast<float>(head_dim) + eps);
-    const float neg2_log2_theta_over_hd = (-2.0f / static_cast<float>(head_dim)) * log2f(rope_theta);
-    G_PTR(uint16_t) dst = kind == 0u ? (q_out + (static_cast<uint64_t>(t) * n_q + hh) * head_dim) : (k_cache + slot);
-#pragma unroll
-    for (uint32_t j = 0; j < 2u; ++j) {
-        const uint32_t i = lane + 32u * j;
-        if (i < half) {
-            const float x0 = hix2_round_f16_f(hix2_round_f16_f(a0[j] * inv) * hix2_h_bits2f(nw[i]));
-            const float x1 = hix2_round_f16_f(hix2_round_f16_f(a1[j] * inv) * hix2_h_bits2f(nw[i + half]));
-            float cs = 1.0f, sn = 0.0f;
-            if (i < rope_angles) {
-                const float freq = exp2f(static_cast<float>(i) * neg2_log2_theta_over_hd);
-                const float ang = static_cast<float>(pos) * freq;
-                sincosf(ang, &sn, &cs);
-                cs = hix2_round_f16_f(cs);
-                sn = hix2_round_f16_f(sn);
-            }
-            dst[i] = hix2_f2h_bits(x0 * cs - x1 * sn);
-            dst[i + half] = hix2_f2h_bits(x1 * cs + x0 * sn);
-        }
-    }
+    hix2_kir::kir_lfm3_qk_prep_head_w32<true>(
+        q, k, v, q_norm_w, k_norm_w, q_out, k_cache, v_cache, block_table,
+        page_size, pos, t, h, lane, n_q, n_kv, head_dim, rope_angles, rope_theta, eps);
 }
 
 // Decode / small-batch attention, split over the key axis. Pass 1: grid=(n_splits, n_kv, M), block=(32*G),
@@ -1081,43 +935,7 @@ __device__ __forceinline__ void lfm3_mega_rmsnorm_row(
     float eps,
     uint32_t tid,
     float* s_red) {
-    const uint32_t nv4 = hidden >> 3;
-    const bool active = tid < nv4;
-    float xv[8];
-    float sq = 0.0f;
-    if (active) {
-        const uint4 x4 = reinterpret_cast<G_CPTR(uint4)>(x)[tid];
-        const uint32_t words[4] = { x4.x, x4.y, x4.z, x4.w };
-#pragma unroll
-        for (int k = 0; k < 4; ++k) {
-            hix2_unpack_h2_word(words[k], xv[2 * k], xv[2 * k + 1]);
-            sq += xv[2 * k] * xv[2 * k] + xv[2 * k + 1] * xv[2 * k + 1];
-        }
-    }
-    const float inv = rsqrtf(lfm3_block_sum_256(sq, s_red) / static_cast<float>(hidden) + eps);
-    if (active) {
-        const uint4 w4 = reinterpret_cast<G_CPTR(uint4)>(w)[tid];
-        const uint32_t ww[4] = { w4.x, w4.y, w4.z, w4.w };
-        uint4 r4 = make_uint4(0u, 0u, 0u, 0u);
-        if (resid != nullptr) r4 = reinterpret_cast<G_CPTR(uint4)>(resid)[tid];
-        const uint32_t rw[4] = { r4.x, r4.y, r4.z, r4.w };
-        uint32_t ow[4];
-#pragma unroll
-        for (int k = 0; k < 4; ++k) {
-            float w0, w1;
-            hix2_unpack_h2_word(ww[k], w0, w1);
-            float y0 = hix2_round_f16_f(xv[2 * k] * inv) * w0;
-            float y1 = hix2_round_f16_f(xv[2 * k + 1] * inv) * w1;
-            if (resid != nullptr) {
-                float r0, r1;
-                hix2_unpack_h2_word(rw[k], r0, r1);
-                y0 = hix2_round_f16_f(y0) + r0;
-                y1 = hix2_round_f16_f(y1) + r1;
-            }
-            ow[k] = hix2_pack_h2_bits(y0, y1);
-        }
-        reinterpret_cast<G_PTR(uint4)>(out)[tid] = make_uint4(ow[0], ow[1], ow[2], ow[3]);
-    }
+    hix2_kir::kir_lfm3_rmsnorm_vec_256(x, w, resid, out, hidden, eps, tid, s_red);
 }
 
 __device__ __forceinline__ void lfm3_mega_embed_rmsnorm_row(
@@ -1143,7 +961,7 @@ __device__ __forceinline__ void lfm3_mega_embed_rmsnorm_row(
             sq += xv[2 * k] * xv[2 * k] + xv[2 * k + 1] * xv[2 * k + 1];
         }
     }
-    const float inv = rsqrtf(lfm3_block_sum_256(sq, s_red) / static_cast<float>(hidden) + eps);
+    const float inv = rsqrtf(hix2_kir::kir_block_sum_256_f32(sq, s_red) / static_cast<float>(hidden) + eps);
     if (active) {
         const uint4 w4 = reinterpret_cast<G_CPTR(uint4)>(w)[tid];
         const uint32_t ww[4] = { w4.x, w4.y, w4.z, w4.w };
@@ -1170,58 +988,8 @@ __device__ __forceinline__ void lfm3_mega_post_add_rmsnorm_impl(
     float eps,
     uint32_t tid,
     float* s_red) {
-    const uint32_t nv4 = hidden >> 3;
-    const bool active = tid < nv4;
-    float xv[8];
-    float sq1 = 0.0f;
-    if (active) {
-        const uint4 x4 = reinterpret_cast<G_CPTR(uint4)>(x)[tid];
-        const uint32_t words[4] = { x4.x, x4.y, x4.z, x4.w };
-#pragma unroll
-        for (int k = 0; k < 4; ++k) {
-            hix2_unpack_h2_word(words[k], xv[2 * k], xv[2 * k + 1]);
-            sq1 += xv[2 * k] * xv[2 * k] + xv[2 * k + 1] * xv[2 * k + 1];
-        }
-    }
-    const float inv1 = rsqrtf(lfm3_block_sum_256(sq1, s_red) / static_cast<float>(hidden) + eps);
-    float sq2 = 0.0f;
-    if (active) {
-        const uint4 wp4 = reinterpret_cast<G_CPTR(uint4)>(wp)[tid];
-        const uint4 r4 = reinterpret_cast<G_CPTR(uint4)>(resid_in)[tid];
-        const uint32_t wpw[4] = { wp4.x, wp4.y, wp4.z, wp4.w };
-        const uint32_t rw[4] = { r4.x, r4.y, r4.z, r4.w };
-        uint32_t hw[4];
-#pragma unroll
-        for (int k = 0; k < 4; ++k) {
-            float w0, w1, r0, r1;
-            hix2_unpack_h2_word(wpw[k], w0, w1);
-            hix2_unpack_h2_word(rw[k], r0, r1);
-            const float y0 = hix2_round_f16_f(hix2_round_f16_f(xv[2 * k] * inv1) * w0) + r0;
-            const float y1 = hix2_round_f16_f(hix2_round_f16_f(xv[2 * k + 1] * inv1) * w1) + r1;
-            hw[k] = hix2_pack_h2_bits(y0, y1);
-            hix2_unpack_h2_word(hw[k], xv[2 * k], xv[2 * k + 1]);
-            sq2 += xv[2 * k] * xv[2 * k] + xv[2 * k + 1] * xv[2 * k + 1];
-        }
-        if (resid_out != nullptr) {
-            reinterpret_cast<G_PTR(uint4)>(resid_out)[tid] = make_uint4(hw[0], hw[1], hw[2], hw[3]);
-        }
-    }
-    const float inv2 = rsqrtf(lfm3_block_sum_256(sq2, s_red) / static_cast<float>(hidden) + eps);
-    if (active) {
-        const uint4 wn4 = reinterpret_cast<G_CPTR(uint4)>(wn)[tid];
-        const uint32_t wnw[4] = { wn4.x, wn4.y, wn4.z, wn4.w };
-        uint32_t ow[4];
-#pragma unroll
-        for (int k = 0; k < 4; ++k) {
-            float w0, w1;
-            hix2_unpack_h2_word(wnw[k], w0, w1);
-            ow[k] = hix2_pack_h2_bits(hix2_round_f16_f(xv[2 * k] * inv2) * w0, hix2_round_f16_f(xv[2 * k + 1] * inv2) * w1);
-        }
-        const uint4 res = make_uint4(ow[0], ow[1], ow[2], ow[3]);
-        if (s_out != nullptr) s_out[tid] = res;
-        if (g_out != nullptr) reinterpret_cast<G_PTR(uint4)>(g_out)[tid] = res;
-    }
-    if (s_out != nullptr) __syncthreads();
+    hix2_kir::kir_lfm3_post_add_rmsnorm_vec_256(
+        x, wp, resid_in, resid_out, wn, g_out, s_out, hidden, eps, tid, s_red);
 }
 
 __device__ __forceinline__ void lfm3_mega_post_add_rmsnorm_row(
@@ -1272,54 +1040,9 @@ __device__ __forceinline__ void lfm3_mega_qk_prep_head(
     uint32_t rope_angles,
     float rope_theta,
     float eps) {
-    const uint32_t kind = h < n_q ? 0u : (h < n_q + n_kv ? 1u : 2u);
-    const uint32_t hh = kind == 0u ? h : (kind == 1u ? h - n_q : h - n_q - n_kv);
-    G_CPTR(uint16_t) src = (kind == 0u ? q : (kind == 1u ? k : v)) +
-        (static_cast<uint64_t>(sq) * (kind == 0u ? n_q : n_kv) + hh) * head_dim;
-    const uint64_t slot = static_cast<uint64_t>(lfm3_slot(block_table, pos, page_size)) * n_kv * head_dim + static_cast<uint64_t>(hh) * head_dim;
-
-    if (kind == 2u) {
-        const uint32_t nv4 = head_dim >> 3;
-        if (lane < nv4) {
-            reinterpret_cast<G_PTR(uint4)>(v_cache + slot)[lane] = reinterpret_cast<G_CPTR(uint4)>(src)[lane];
-        }
-        return;
-    }
-    G_CPTR(uint16_t) nw = kind == 0u ? q_norm_w : k_norm_w;
-    const uint32_t half = head_dim / 2u;
-    float a0[2] = {0.0f, 0.0f};
-    float a1[2] = {0.0f, 0.0f};
-    float sqv = 0.0f;
-#pragma unroll
-    for (uint32_t j = 0; j < 2u; ++j) {
-        const uint32_t i = lane + 32u * j;
-        if (i < half) {
-            a0[j] = hix2_h_bits2f(src[i]);
-            a1[j] = hix2_h_bits2f(src[i + half]);
-            sqv += a0[j] * a0[j] + a1[j] * a1[j];
-        }
-    }
-    const float inv = rsqrtf(hix2_wave_sum_f32(sqv) / static_cast<float>(head_dim) + eps);
-    const float neg2_log2_theta_over_hd = (-2.0f / static_cast<float>(head_dim)) * log2f(rope_theta);
-    G_PTR(uint16_t) dst = kind == 0u ? (q_out + (static_cast<uint64_t>(sq) * n_q + hh) * head_dim) : (k_cache + slot);
-#pragma unroll
-    for (uint32_t j = 0; j < 2u; ++j) {
-        const uint32_t i = lane + 32u * j;
-        if (i < half) {
-            const float x0 = hix2_round_f16_f(hix2_round_f16_f(a0[j] * inv) * hix2_h_bits2f(nw[i]));
-            const float x1 = hix2_round_f16_f(hix2_round_f16_f(a1[j] * inv) * hix2_h_bits2f(nw[i + half]));
-            float cs = 1.0f, sn = 0.0f;
-            if (i < rope_angles) {
-                const float freq = exp2f(static_cast<float>(i) * neg2_log2_theta_over_hd);
-                const float ang = static_cast<float>(pos) * freq;
-                sincosf(ang, &sn, &cs);
-                cs = hix2_round_f16_f(cs);
-                sn = hix2_round_f16_f(sn);
-            }
-            dst[i] = hix2_f2h_bits(x0 * cs - x1 * sn);
-            dst[i + half] = hix2_f2h_bits(x1 * cs + x0 * sn);
-        }
-    }
+    hix2_kir::kir_lfm3_qk_prep_head_w32<false>(
+        q, k, v, q_norm_w, k_norm_w, q_out, k_cache, v_cache, block_table,
+        page_size, pos, sq, h, lane, n_q, n_kv, head_dim, rope_angles, rope_theta, eps);
 }
 
 // Streaming register-based GQA split over keys: each lane holds 4 dims (hd=128 = 32*4).

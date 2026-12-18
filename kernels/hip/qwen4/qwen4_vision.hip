@@ -1,5 +1,6 @@
 #include "hix2_abi.h"
 #include "hix2_common.h"
+#include "hix2_kir_norm.h"
 #include "hix2_kir_vision.h"
 #include "hix2_wmma.h"
 #include "hix2_dense_gemm.h"
@@ -159,15 +160,9 @@ void hix2_qwen4_vit_qkv_rope_f16(Hix2Qwen4VitQkvRopeArgs a) {
 
     const uint32_t qtr = half >> 1;
     const float pos = static_cast<float>((tid < qtr) ? y : x);
-    const uint32_t k = (tid < qtr) ? tid : (tid - qtr);
-    const float inv_freq = exp2f((-2.0f * static_cast<float>(k) / static_cast<float>(half)) * log2f(a.rope_theta));
-    float sn = 0.0f, cs = 0.0f;
-    sincosf(pos * inv_freq, &sn, &cs);
-
     const float v0 = hix2_h_bits2f(p[tid]);
     const float v1 = hix2_h_bits2f(p[tid + half]);
-    p[tid] = hix2_f2h_bits(v0 * cs - v1 * sn);
-    p[tid + half] = hix2_f2h_bits(v1 * cs + v0 * sn);
+    hix2_kir::kir_axial_2d_rope_f16<false>(p, tid, half, pos, a.rope_theta, v0, v1);
 }
 
 // Bidirectional segmented ViT attention for head_dim == 72 on interleaved QKV [N, 3, num_heads, 72].

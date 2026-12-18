@@ -150,7 +150,7 @@ pub const Qwen4Engine = struct {
     hc_up_shard_enabled: bool = false,
     strict_prefer_prefill_next: bool = false,
     strict_decode_cursor: usize = 0,
-    twopass_pf_enabled: bool = true,
+    twopass_pf_enabled: bool = false,
     twopass_pf_min_m: u32 = hi2_v6_twopass.DEFAULT_MIN_M,
 
     pub const MEGA_SUPPORTS_TP: bool =

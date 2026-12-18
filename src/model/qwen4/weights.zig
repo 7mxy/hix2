@@ -2744,7 +2744,7 @@ pub const Qwen4Weights = struct {
         }
 
         if (offload_moe and self.expert_pager == null) {
-            const qc = try device.createQueue(dev_idx, .normal);
+            const qc: hal.QueueHandle = try device.createQueue(dev_idx, .normal);
             self.q_copy = qc;
             errdefer {
                 device.destroyQueue(qc);

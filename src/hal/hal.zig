@@ -34,6 +34,24 @@ pub const QueuePriority = enum {
     high,
 };
 
+pub const SdmaLane = enum(u32) {
+    /// Engine 0: bulk KV streaming, host<->VRAM staging & paging.
+    bulk = 0,
+    /// Engine 1: MoE expert weight prefetch / staging.
+    prefetch = 1,
+};
+
+pub const SdmaCopySeg = struct {
+    dst_va: u64,
+    src_va: u64,
+    nbytes: u64,
+};
+
+pub const SdmaCopyOpts = struct {
+    lane: SdmaLane = .bulk,
+    yield_on_gate: bool = true,
+};
+
 pub const FenceScope = enum(u2) {
     none = 0,
     agent = 1,
@@ -256,6 +274,17 @@ pub const DeviceHAL = struct {
         getClockCounters: ?*const fn (ctx: *anyopaque, dev: u32) Error!ClockCounters = null,
         readSignalTs: ?*const fn (ctx: *anyopaque, sig: *const Signal) SignalTimestamps = null,
         openSmiEvents: ?*const fn (ctx: *anyopaque, dev: u32, mask: u64) Error!i32 = null,
+        sdmaSupported: ?*const fn (ctx: *anyopaque, dev: u32, lane: SdmaLane) bool = null,
+        submitSdmaCopyList: ?*const fn (
+            ctx: *anyopaque,
+            dev: u32,
+            segs: []const SdmaCopySeg,
+            wait_sigs: []const Signal,
+            done_sig: ?*Signal,
+            opts: SdmaCopyOpts,
+        ) Error!void = null,
+        linkHold: ?*const fn (ctx: *anyopaque, q: QueueHandle, hold: bool) Error!void = null,
+        linkGateSignal: ?*const fn (ctx: *anyopaque, dev: u32) ?Signal = null,
     };
 
     pub fn initDevices(self: DeviceHAL, gpu_indices: []const u32) Error!TopologyInfo {
@@ -493,6 +522,43 @@ pub const DeviceHAL = struct {
         if (self.vtable.openSmiEvents) |f| return f(self.ctx, dev, mask);
         return error.Unsupported;
     }
+    pub fn sdmaSupported(self: DeviceHAL, dev: u32, lane: SdmaLane) bool {
+        if (self.vtable.sdmaSupported) |f| return f(self.ctx, dev, lane);
+        return false;
+    }
+    pub fn submitSdmaCopyList(
+        self: DeviceHAL,
+        dev: u32,
+        segs: []const SdmaCopySeg,
+        wait_sigs: []const Signal,
+        done_sig: ?*Signal,
+        opts: SdmaCopyOpts,
+    ) Error!void {
+        if (self.vtable.submitSdmaCopyList) |f| {
+            return f(self.ctx, dev, segs, wait_sigs, done_sig, opts);
+        }
+        return error.Unsupported;
+    }
+    pub fn submitSdmaCopy(
+        self: DeviceHAL,
+        dev: u32,
+        dst_va: u64,
+        src_va: u64,
+        nbytes: u64,
+        wait_sigs: []const Signal,
+        done_sig: ?*Signal,
+        opts: SdmaCopyOpts,
+    ) Error!void {
+        const seg = [_]SdmaCopySeg{.{ .dst_va = dst_va, .src_va = src_va, .nbytes = nbytes }};
+        return self.submitSdmaCopyList(dev, &seg, wait_sigs, done_sig, opts);
+    }
+    pub fn linkHold(self: DeviceHAL, q: QueueHandle, hold: bool) Error!void {
+        if (self.vtable.linkHold) |f| return f(self.ctx, q, hold);
+    }
+    pub fn linkGateSignal(self: DeviceHAL, dev: u32) ?Signal {
+        if (self.vtable.linkGateSignal) |f| return f(self.ctx, dev);
+        return null;
+    }
 };
 
 pub fn drmIoc(comptime dir: u32, comptime nr: u8, comptime T: type) u32 {
@@ -695,4 +761,145 @@ test "megakernel residency dynamic bounds" {
     var r3_k = qwen_k;
     r3_k.vgpr_count = 144;
     try std.testing.expectEqual(@as(u32, 192), maxResidentCtasForKernel(xtx, 256, 0, r3_k));
+}
+
+test "DeviceHAL SDMA and link-gate vtable dispatch and defaults" {
+    const Dummy = struct {
+        fn uninit(_: *anyopaque, _: []const u32) Error!TopologyInfo {
+            unreachable;
+        }
+        fn noop(_: *anyopaque) void {}
+        fn allocMem(_: *anyopaque, _: u32, _: usize, _: MemKind) Error!GpuBuf {
+            unreachable;
+        }
+        fn imp(_: *anyopaque, _: u32, _: i32, _: usize) Error!GpuBuf {
+            unreachable;
+        }
+        fn freeMem(_: *anyopaque, _: GpuBuf) void {}
+        fn peer(_: *anyopaque, _: u32, _: u32, _: GpuBuf) Error!u64 {
+            unreachable;
+        }
+        fn load(_: *anyopaque, _: u32, _: []const u8) Error!ModuleHandle {
+            unreachable;
+        }
+        fn kern(_: *anyopaque, _: ModuleHandle, _: [:0]const u8) Error!KernelDesc {
+            unreachable;
+        }
+        fn cq(_: *anyopaque, _: u32, _: QueuePriority) Error!QueueHandle {
+            unreachable;
+        }
+        fn dq(_: *anyopaque, _: QueueHandle) void {}
+        fn sk(_: *anyopaque, _: QueueHandle, _: KernelDesc, _: [3]u32, _: [3]u32, _: u32, _: []const u8, _: ?*Signal) Error!void {}
+        fn ske(_: *anyopaque, _: QueueHandle, _: KernelDesc, _: [3]u32, _: [3]u32, _: u32, _: []const u8, _: ?*Signal, _: DispatchOpts) Error!void {}
+        fn fq(_: *anyopaque, _: QueueHandle) void {}
+        fn sb(_: *anyopaque, _: QueueHandle, _: []const Signal, _: ?*Signal) Error!void {}
+        fn ws(_: *anyopaque, _: QueueHandle, _: *Signal, _: u64) Error!void {}
+        fn ps(_: *anyopaque, _: *const Signal) bool {
+            return true;
+        }
+        fn sca(_: *anyopaque, _: QueueHandle, _: u64, _: u64, _: usize, _: ?*Signal) Error!void {}
+        fn scba(_: *anyopaque, _: QueueHandle, _: u64, _: u64, _: u32, _: ?*Signal) Error!void {}
+        fn h2d(_: *anyopaque, _: GpuBuf, _: usize, _: []const u8) Error!void {}
+        fn d2h(_: *anyopaque, _: []u8, _: GpuBuf, _: usize) Error!void {}
+        fn asig(_: *anyopaque, _: u32) Error!Signal {
+            unreachable;
+        }
+        fn fsig(_: *anyopaque, _: u32, _: Signal) void {}
+        fn simd(_: *anyopaque, _: u32) u32 {
+            return 144;
+        }
+        fn gfx(_: *anyopaque, _: u32) u32 {
+            return 100300;
+        }
+        fn bg(_: *anyopaque, _: QueueHandle, _: *AqlGraph) Error!void {}
+        fn eg(_: *anyopaque, _: QueueHandle) Error!void {}
+        fn rg(_: *anyopaque, _: QueueHandle, _: *const AqlGraph, _: ?*Signal) Error!void {}
+    };
+
+    const default_vt = DeviceHAL.VTable{
+        .initDevices = Dummy.uninit,
+        .deinit = Dummy.noop,
+        .allocMem = Dummy.allocMem,
+        .importDmabuf = Dummy.imp,
+        .freeMem = Dummy.freeMem,
+        .enablePeerAccess = Dummy.peer,
+        .loadHsaco = Dummy.load,
+        .getKernel = Dummy.kern,
+        .createQueue = Dummy.cq,
+        .destroyQueue = Dummy.dq,
+        .submitKernel = Dummy.sk,
+        .submitKernelEx = Dummy.ske,
+        .flushQueue = Dummy.fq,
+        .submitBarrier = Dummy.sb,
+        .waitSignal = Dummy.ws,
+        .pollSignal = Dummy.ps,
+        .submitCopyAsync = Dummy.sca,
+        .submitCopyBatchAsync = Dummy.scba,
+        .copyH2D = Dummy.h2d,
+        .copyD2H = Dummy.d2h,
+        .allocSignal = Dummy.asig,
+        .freeSignal = Dummy.fsig,
+        .simdCount = Dummy.simd,
+        .gfxTarget = Dummy.gfx,
+        .beginGraphCapture = Dummy.bg,
+        .endGraphCapture = Dummy.eg,
+        .replayGraph = Dummy.rg,
+    };
+    var dummy_ctx: u8 = 0;
+    const dev_default = DeviceHAL{ .ctx = &dummy_ctx, .vtable = &default_vt };
+    try std.testing.expect(!dev_default.sdmaSupported(0, .bulk));
+    try std.testing.expectEqual(@as(?Signal, null), dev_default.linkGateSignal(0));
+    try dev_default.linkHold(.{ .dev_idx = 0, .idx = 0 }, true);
+    try std.testing.expectError(
+        error.Unsupported,
+        dev_default.submitSdmaCopy(0, 0x2000, 0x1000, 64, &.{}, null, .{}),
+    );
+
+    const MockState = struct {
+        gate_val: i64 = 1 << 62,
+        last_lane: SdmaLane = .bulk,
+        last_nbytes: u64 = 0,
+        hold_count: usize = 0,
+
+        fn sdmaSupported(_: *anyopaque, _: u32, lane: SdmaLane) bool {
+            return lane == .bulk or lane == .prefetch;
+        }
+        fn submitSdmaCopyList(ctx: *anyopaque, _: u32, segs: []const SdmaCopySeg, _: []const Signal, _: ?*Signal, opts: SdmaCopyOpts) Error!void {
+            const st: *@This() = @ptrCast(@alignCast(ctx));
+            st.last_lane = opts.lane;
+            st.last_nbytes = if (segs.len > 0) segs[0].nbytes else 0;
+        }
+        fn linkHold(ctx: *anyopaque, _: QueueHandle, hold: bool) Error!void {
+            const st: *@This() = @ptrCast(@alignCast(ctx));
+            if (hold) {
+                st.hold_count += 1;
+                st.gate_val -= 1;
+            } else {
+                st.gate_val -= 1;
+            }
+        }
+        fn linkGateSignal(ctx: *anyopaque, _: u32) ?Signal {
+            const st: *@This() = @ptrCast(@alignCast(ctx));
+            return .{ .handle_va = 0x5000, .host_ptr = @ptrCast(&st.gate_val) };
+        }
+    };
+    var mock = MockState{};
+    var sdma_vt = default_vt;
+    sdma_vt.sdmaSupported = MockState.sdmaSupported;
+    sdma_vt.submitSdmaCopyList = MockState.submitSdmaCopyList;
+    sdma_vt.linkHold = MockState.linkHold;
+    sdma_vt.linkGateSignal = MockState.linkGateSignal;
+
+    const dev_sdma = DeviceHAL{ .ctx = &mock, .vtable = &sdma_vt };
+    try std.testing.expect(dev_sdma.sdmaSupported(0, .prefetch));
+    try dev_sdma.submitSdmaCopy(0, 0x3000, 0x1000, 8192, &.{}, null, .{ .lane = .prefetch });
+    try std.testing.expectEqual(SdmaLane.prefetch, mock.last_lane);
+    try std.testing.expectEqual(@as(u64, 8192), mock.last_nbytes);
+
+    try dev_sdma.linkHold(.{ .dev_idx = 0, .idx = 0 }, true);
+    try std.testing.expectEqual(@as(i64, (1 << 62) - 1), mock.gate_val);
+    try std.testing.expectEqual(@as(usize, 1), mock.hold_count);
+    try dev_sdma.linkHold(.{ .dev_idx = 0, .idx = 0 }, false);
+    try std.testing.expectEqual(@as(i64, (1 << 62) - 2), mock.gate_val);
+    try std.testing.expectEqual(@as(u64, 0x5008), dev_sdma.linkGateSignal(0).?.valueVa());
 }

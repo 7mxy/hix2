@@ -260,4 +260,53 @@ pub fn runTestVPage(
     if (!std.mem.eql(u8, host_check, exp_tail)) return error.VerificationFailed;
 
     try out.print("[PASS] vpage_async_overlap (16 MiB H2D q_copy || fwht128 q_compute -> cross-queue barrier): exact=true\n", .{});
+
+    // 4. Verify hardware link-gate parity transition (even -> odd on hold -> even on release) when SDMA is enabled.
+    if (device.sdmaSupported(0, .bulk)) {
+        try device.linkHold(q_compute, true);
+        try device.submitBarrier(q_compute, &.{}, sig);
+        try device.waitSignal(q_compute, sig, 5_000_000_000);
+        const gs = device.linkGateSignal(0) orelse return error.VerificationFailed;
+        const hp = gs.host_ptr orelse return error.VerificationFailed;
+        const v_held = @atomicLoad(i64, @as(*const i64, @ptrCast(@volatileCast(hp))), .acquire);
+        try device.linkHold(q_compute, false);
+        try device.submitBarrier(q_compute, &.{}, sig);
+        try device.waitSignal(q_compute, sig, 5_000_000_000);
+        const v_rel = @atomicLoad(i64, @as(*const i64, @ptrCast(@volatileCast(hp))), .acquire);
+        if ((v_held & 1) != 1 or (v_rel & 1) != 0 or v_rel != v_held - 1) {
+            try out.print("[FAIL] vpage_link_gate_parity (held=0x{x} released=0x{x})\n", .{ v_held, v_rel });
+            return error.VerificationFailed;
+        }
+        try out.print("[PASS] vpage_link_gate_parity (held=0x{x} released=0x{x}): odd_then_even=true\n", .{ v_held, v_rel });
+
+        // Also verify AQL-captured hold+release brackets replay cleanly with delta = -2 (even -> even).
+        var gate_g = try hal.AqlGraph.init(allocator, device, 0, 4096);
+        defer gate_g.deinit();
+        try device.beginGraphCapture(q_compute, &gate_g);
+        try device.linkHold(q_compute, true);
+        try device.linkHold(q_compute, false);
+        try device.endGraphCapture(q_compute);
+        if (!gate_g.has_link_gate or gate_g.last_is_barrier_safe or gate_g.packets.items.len != 2) {
+            try out.print("[FAIL] vpage_link_gate_graph_replay capture state (has={} safe={} pkts={d})\n", .{
+                gate_g.has_link_gate,
+                gate_g.last_is_barrier_safe,
+                gate_g.packets.items.len,
+            });
+            return error.VerificationFailed;
+        }
+        const v_before = @atomicLoad(i64, @as(*const i64, @ptrCast(@volatileCast(hp))), .acquire);
+        var phase_sig = try device.allocSignal(0);
+        defer device.freeSignal(0, phase_sig);
+        const phase_patches = [_]hal.PhaseSignalPatch{.{ .pkt_idx = 1, .signal = &phase_sig }};
+        try device.replayGraphPhases(q_compute, &gate_g, sig, &phase_patches);
+        try device.waitSignal(q_compute, &phase_sig, 5_000_000_000);
+        try device.waitSignal(q_compute, sig, 5_000_000_000);
+        const v_after = @atomicLoad(i64, @as(*const i64, @ptrCast(@volatileCast(hp))), .acquire);
+        const phase_val = @atomicLoad(i64, @as(*const i64, @ptrCast(@volatileCast(phase_sig.host_ptr.?))), .acquire);
+        if ((v_after & 1) != 0 or v_after != v_before - 2 or phase_val != 0) {
+            try out.print("[FAIL] vpage_link_gate_graph_replay (before=0x{x} after=0x{x} phase={d})\n", .{ v_before, v_after, phase_val });
+            return error.VerificationFailed;
+        }
+        try out.print("[PASS] vpage_link_gate_graph_replay (before=0x{x} after=0x{x} phase_sig=0): delta_m2=true\n", .{ v_before, v_after });
+    }
 }

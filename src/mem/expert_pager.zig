@@ -308,7 +308,9 @@ pub fn ExpertPager(comptime Format: type) type {
             page_bytes_per_layer: []const usize,
             cfg: MoeOffloadConfig,
         ) !Self {
-            if (device != null and q_copy == null) return error.InvalidGpu;
+            if (device) |dev| {
+                if (q_copy == null and !dev.sdmaSupported(cfg.dev_idx, .prefetch)) return error.InvalidGpu;
+            }
             const plan = try planStagedLayout(allocator, n_layers, n_exp, page_bytes_per_layer, cfg);
             defer plan.deinit(allocator);
 
@@ -409,6 +411,7 @@ pub fn ExpertPager(comptime Format: type) type {
                     .vram_kind = cfg.vram_kind,
                     .external_vram = use_shared,
                     .initial_slot_vas = if (use_shared) shared_vas[va_cursor .. va_cursor + n_v] else null,
+                    .sdma_lane = .prefetch,
                 });
                 va_cursor += n_v;
                 errdefer pool.deinit();
@@ -1707,4 +1710,195 @@ test "MoeExpertPager partitionHybridRoute routes unsupported rot_out=128 cold ex
     try std.testing.expectEqual(@as(usize, 0), only_rot.n_cold);
     try std.testing.expectEqual(@as(usize, 2), only_rot.n_gpu);
     try std.testing.expectEqualSlices(u32, &.{ 2, 3 }, only_rot.gpu_eids[0..2]);
+}
+
+test "MoeExpertPager routes expert prefetch & staging via SDMA lane 1 and falls back cleanly" {
+    const allocator = std.testing.allocator;
+
+    const MockEpHal = struct {
+        allocator: std.mem.Allocator,
+        sdma_ok: bool = true,
+        sdma_calls: usize = 0,
+        blit_batch_calls: usize = 0,
+        barrier_calls: usize = 0,
+        last_lane: hal.SdmaLane = .bulk,
+        sig_vals: [128]i64 = @splat(0),
+        next_sig: usize = 0,
+        allocs: std.ArrayList([]align(4096) u8) = .empty,
+
+        fn deinit(self: *@This()) void {
+            for (self.allocs.items) |buf| self.allocator.free(buf);
+            self.allocs.deinit(self.allocator);
+        }
+
+        fn initDevices(_: *anyopaque, _: []const u32) hal.Error!hal.TopologyInfo {
+            unreachable;
+        }
+        fn deinitFn(_: *anyopaque) void {}
+        fn allocMem(ctx: *anyopaque, dev: u32, bytes: usize, kind: hal.MemKind) hal.Error!hal.GpuBuf {
+            const self: *@This() = @ptrCast(@alignCast(ctx));
+            const buf = self.allocator.alignedAlloc(u8, .fromByteUnits(4096), @max(bytes, 4096)) catch return error.OutOfMemory;
+            @memset(buf, 0);
+            self.allocs.append(self.allocator, buf) catch return error.OutOfMemory;
+            return .{
+                .va = @intFromPtr(buf.ptr),
+                .size = buf.len,
+                .handle = self.allocs.items.len,
+                .host_ptr = if (kind == .host_pinned or kind == .host_gpu_cached) buf.ptr else null,
+                .kind = kind,
+                .dev_idx = dev,
+            };
+        }
+        fn importDmabuf(_: *anyopaque, _: u32, _: i32, _: usize) hal.Error!hal.GpuBuf {
+            return error.Unsupported;
+        }
+        fn freeMem(_: *anyopaque, _: hal.GpuBuf) void {}
+        fn enablePeer(_: *anyopaque, _: u32, _: u32, buf: hal.GpuBuf) hal.Error!u64 {
+            return buf.va;
+        }
+        fn loadHsaco(_: *anyopaque, _: u32, _: []const u8) hal.Error!hal.ModuleHandle {
+            return error.Unsupported;
+        }
+        fn getKernel(_: *anyopaque, _: hal.ModuleHandle, _: [:0]const u8) hal.Error!hal.KernelDesc {
+            return error.Unsupported;
+        }
+        fn createQueue(_: *anyopaque, dev: u32, _: hal.QueuePriority) hal.Error!hal.QueueHandle {
+            return .{ .dev_idx = dev, .idx = 0 };
+        }
+        fn destroyQueue(_: *anyopaque, _: hal.QueueHandle) void {}
+        fn submitKernel(_: *anyopaque, _: hal.QueueHandle, _: hal.KernelDesc, _: [3]u32, _: [3]u32, _: u32, _: []const u8, _: ?*hal.Signal) hal.Error!void {}
+        fn submitKernelEx(_: *anyopaque, _: hal.QueueHandle, _: hal.KernelDesc, _: [3]u32, _: [3]u32, _: u32, _: []const u8, _: ?*hal.Signal, _: hal.DispatchOpts) hal.Error!void {}
+        fn flushQueue(_: *anyopaque, _: hal.QueueHandle) void {}
+        fn submitBarrier(ctx: *anyopaque, _: hal.QueueHandle, _: []const hal.Signal, sig: ?*hal.Signal) hal.Error!void {
+            const self: *@This() = @ptrCast(@alignCast(ctx));
+            self.barrier_calls += 1;
+            if (sig) |s| s.host_ptr.?.* = 0;
+        }
+        fn waitSignal(_: *anyopaque, _: hal.QueueHandle, _: *hal.Signal, _: u64) hal.Error!void {}
+        fn pollSignal(_: *anyopaque, _: *const hal.Signal) bool {
+            return true;
+        }
+        fn submitCopyAsync(_: *anyopaque, _: hal.QueueHandle, _: u64, _: u64, _: usize, sig: ?*hal.Signal) hal.Error!void {
+            if (sig) |s| s.host_ptr.?.* = 0;
+        }
+        fn submitCopyBatchAsync(ctx: *anyopaque, _: hal.QueueHandle, _: u64, _: u64, _: u32, sig: ?*hal.Signal) hal.Error!void {
+            const self: *@This() = @ptrCast(@alignCast(ctx));
+            self.blit_batch_calls += 1;
+            if (sig) |s| s.host_ptr.?.* = 0;
+        }
+        fn copyH2D(_: *anyopaque, buf: hal.GpuBuf, off: usize, src: []const u8) hal.Error!void {
+            const dst: [*]u8 = @ptrFromInt(buf.va);
+            @memcpy(dst[off .. off + src.len], src);
+        }
+        fn copyD2H(_: *anyopaque, dst: []u8, buf: hal.GpuBuf, off: usize) hal.Error!void {
+            const src: [*]const u8 = @ptrFromInt(buf.va);
+            @memcpy(dst, src[off .. off + dst.len]);
+        }
+        fn allocSignal(ctx: *anyopaque, _: u32) hal.Error!hal.Signal {
+            const self: *@This() = @ptrCast(@alignCast(ctx));
+            const idx = self.next_sig % self.sig_vals.len;
+            self.next_sig += 1;
+            self.sig_vals[idx] = 1;
+            return .{
+                .handle_va = @intFromPtr(&self.sig_vals[idx]) - 8,
+                .host_ptr = @ptrCast(&self.sig_vals[idx]),
+            };
+        }
+        fn freeSignal(_: *anyopaque, _: u32, _: hal.Signal) void {}
+        fn simdCount(_: *anyopaque, _: u32) u32 {
+            return 144;
+        }
+        fn gfxTarget(_: *anyopaque, _: u32) u32 {
+            return 100300;
+        }
+        fn beginGraph(_: *anyopaque, _: hal.QueueHandle, _: *hal.AqlGraph) hal.Error!void {}
+        fn endGraph(_: *anyopaque, _: hal.QueueHandle) hal.Error!void {}
+        fn replayGraph(_: *anyopaque, _: hal.QueueHandle, _: *const hal.AqlGraph, _: ?*hal.Signal) hal.Error!void {}
+        fn sdmaSupported(ctx: *anyopaque, _: u32, lane: hal.SdmaLane) bool {
+            const self: *@This() = @ptrCast(@alignCast(ctx));
+            return self.sdma_ok and (lane == .prefetch or lane == .bulk);
+        }
+        fn submitSdmaCopyList(ctx: *anyopaque, _: u32, segs: []const hal.SdmaCopySeg, _: []const hal.Signal, done_sig: ?*hal.Signal, opts: hal.SdmaCopyOpts) hal.Error!void {
+            const self: *@This() = @ptrCast(@alignCast(ctx));
+            self.sdma_calls += 1;
+            self.last_lane = opts.lane;
+            for (segs) |sg| {
+                const dst: [*]u8 = @ptrFromInt(sg.dst_va);
+                const src: [*]const u8 = @ptrFromInt(sg.src_va);
+                @memcpy(dst[0..@intCast(sg.nbytes)], src[0..@intCast(sg.nbytes)]);
+            }
+            if (done_sig) |ds| ds.host_ptr.?.* = 0;
+        }
+
+        const vtable = hal.DeviceHAL.VTable{
+            .initDevices = initDevices,
+            .deinit = deinitFn,
+            .allocMem = allocMem,
+            .importDmabuf = importDmabuf,
+            .freeMem = freeMem,
+            .enablePeerAccess = enablePeer,
+            .loadHsaco = loadHsaco,
+            .getKernel = getKernel,
+            .createQueue = createQueue,
+            .destroyQueue = destroyQueue,
+            .submitKernel = submitKernel,
+            .submitKernelEx = submitKernelEx,
+            .flushQueue = flushQueue,
+            .submitBarrier = submitBarrier,
+            .waitSignal = waitSignal,
+            .pollSignal = pollSignal,
+            .submitCopyAsync = submitCopyAsync,
+            .submitCopyBatchAsync = submitCopyBatchAsync,
+            .copyH2D = copyH2D,
+            .copyD2H = copyD2H,
+            .allocSignal = allocSignal,
+            .freeSignal = freeSignal,
+            .simdCount = simdCount,
+            .gfxTarget = gfxTarget,
+            .beginGraphCapture = beginGraph,
+            .endGraphCapture = endGraph,
+            .replayGraph = replayGraph,
+            .sdmaSupported = sdmaSupported,
+            .submitSdmaCopyList = submitSdmaCopyList,
+        };
+    };
+
+    var w13_blobs: [1][]u8 = .{try buildTestBlob(allocator, 8, 128, 128, 0x222)};
+    var w2_blobs: [1][]u8 = .{try buildTestBlob(allocator, 8, 128, 128, 0x444)};
+    defer {
+        allocator.free(w13_blobs[0]);
+        allocator.free(w2_blobs[0]);
+    }
+
+    var mock = MockEpHal{ .allocator = allocator };
+    defer mock.deinit();
+    const dev = hal.DeviceHAL{ .ctx = &mock, .vtable = &MockEpHal.vtable };
+    const q_compute = hal.QueueHandle{ .dev_idx = 0, .idx = 9 };
+
+    // SDMA enabled: q_copy=null allowed, uses SdmaLane.prefetch
+    var pager = try MoeExpertPager.initFromBlobs(allocator, dev, null, &w13_blobs, &w2_blobs, .{
+        .vram_slots_per_layer = 4,
+        .min_slots_per_layer = 4,
+    });
+    defer pager.deinit();
+
+    try pager.prefetchLayerExperts(0, &.{ 0, 1 });
+    try std.testing.expectEqual(@as(usize, 1), mock.sdma_calls);
+    try std.testing.expectEqual(@as(usize, 0), mock.blit_batch_calls);
+    try std.testing.expectEqual(hal.SdmaLane.prefetch, mock.last_lane);
+    try std.testing.expectEqual(@as(u64, 1), pager.core.layers[0].pool.stats.sdma_transfers);
+
+    try pager.prepareLayerExperts(0, &.{ 0, 1, 2 }, q_compute);
+    try std.testing.expectEqual(@as(usize, 2), mock.sdma_calls);
+    try std.testing.expectEqual(@as(usize, 0), mock.blit_batch_calls);
+
+    // Fallback when SDMA is disabled
+    mock.sdma_ok = false;
+    var fb_pager = try MoeExpertPager.initFromBlobs(allocator, dev, .{ .dev_idx = 0, .idx = 1 }, &w13_blobs, &w2_blobs, .{
+        .vram_slots_per_layer = 4,
+        .min_slots_per_layer = 4,
+    });
+    defer fb_pager.deinit();
+    try fb_pager.prefetchLayerExperts(0, &.{ 3, 4 });
+    try std.testing.expectEqual(@as(usize, 1), mock.blit_batch_calls);
 }

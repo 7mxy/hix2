@@ -347,7 +347,11 @@ pub fn main(init: std.process.Init) !void {
 
     var cpu_dev_opt: ?*cpu_hal.CpuHal = null;
     const device = switch (cli.backend_kind) {
-        .kfd_aql => (try kfd_aql.KfdAql.createWithArch(allocator, cli.gpu_arch_opt)).halHandle(),
+        .kfd_aql => blk_kfd: {
+            const kd = try kfd_aql.KfdAql.createWithArch(allocator, cli.gpu_arch_opt);
+            kd.setSdmaEnabled(cli.sdma_enabled);
+            break :blk_kfd kd.halHandle();
+        },
         .hip_thin => (try hip_thin.HipThin.createWithArch(allocator, cli.gpu_arch_opt)).halHandle(),
         .cpu => blk_cpu: {
             const cd = try cpu_hal.CpuHal.create(allocator, cli.cpu_isa_opt, cli.cpu_threads);

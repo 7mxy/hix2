@@ -202,6 +202,7 @@ pub const AqlGraph = struct {
     fallback_ops: std.ArrayList(FallbackOp) = .empty,
     phase_marks: std.ArrayList(PhaseMark) = .empty,
     last_is_barrier_safe: bool = true,
+    has_link_gate: bool = false,
     last_ka_off: u32 = 0,
     // Barrier-free low-M kernel chaining state (HIX2_AQL_CHAIN=1).
     chain_enabled: bool = false,
@@ -290,6 +291,7 @@ pub const AqlGraph = struct {
         self.fallback_ops.clearRetainingCapacity();
         self.phase_marks.clearRetainingCapacity();
         self.last_is_barrier_safe = true;
+        self.has_link_gate = false;
         self.last_ka_off = 0;
         self.chain_enabled = false;
         self.chain_has_open_window = false;

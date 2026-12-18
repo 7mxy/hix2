@@ -4,6 +4,7 @@ const linux = std.os.linux;
 const abi = @import("abi");
 const util = @import("util");
 const hal = @import("../hal/hal.zig");
+const sdma = @import("../hal/sdma.zig");
 const vpage = @import("vpage.zig");
 const KvPagerMod = @import("kv_pager.zig");
 
@@ -36,6 +37,7 @@ pub const KvOffloadStats = struct {
     bytes_h2d: u64 = 0,
     bytes_disk_write: u64 = 0,
     bytes_disk_read: u64 = 0,
+    sdma_batches: u64 = 0,
 };
 
 pub const BatchKind = enum(u8) {
@@ -78,6 +80,7 @@ pub const KvOffloadStore = struct {
     blit_desc_pos: usize = 0,
     pending_promote_descs: std.ArrayList(abi.Hix2BlitDesc) = .empty,
     pending_demote_descs: std.ArrayList(abi.Hix2BlitDesc) = .empty,
+    scratch_sdma_segs: std.ArrayList(hal.SdmaCopySeg) = .empty,
 
     disk_fd: ?linux.fd_t = null,
     disk_direct: bool = false,
@@ -105,7 +108,9 @@ pub const KvOffloadStore = struct {
     ) !KvOffloadStore {
         if (cfg.block_bytes == 0 or (cfg.block_bytes & 15) != 0) return error.InvalidAlignment;
         if (cfg.num_tracked_layers == 0 or cfg.num_ram_slots == 0) return error.InvalidArgs;
-        if (device != null and q_copy == null) return error.InvalidGpu;
+        if (device) |dev| {
+            if (q_copy == null and !dev.sdmaSupported(cfg.dev_idx, .bulk)) return error.InvalidGpu;
+        }
 
         const slot_bytes = vpage.alignDiskSize(cfg.num_tracked_layers * cfg.block_bytes);
         var fd_opt: ?linux.fd_t = cfg.disk_fd;
@@ -217,6 +222,7 @@ pub const KvOffloadStore = struct {
         self.drainAll() catch {};
         self.pending_promote_descs.deinit(self.allocator);
         self.pending_demote_descs.deinit(self.allocator);
+        self.scratch_sdma_segs.deinit(self.allocator);
         self.pending_batches.deinit(self.allocator);
         self.pending_slots.deinit(self.allocator);
         self.io_ring.deinit();
@@ -321,9 +327,14 @@ pub const KvOffloadStore = struct {
         }
     }
 
+    fn waitQueueHandle(self: *const KvOffloadStore, _: hal.DeviceHAL) hal.QueueHandle {
+        if (self.q_copy) |q| return q;
+        return .{ .dev_idx = self.dev_idx, .idx = std.math.maxInt(usize) };
+    }
+
     pub fn drainAll(self: *KvOffloadStore) !void {
         const dev = self.device orelse return;
-        const q = self.q_copy orelse return error.InvalidGpu;
+        const q = self.waitQueueHandle(dev);
         while (self.hasPendingBatches()) {
             try dev.waitSignal(q, &self.pending_batches.items[self.pending_batches_head].sig, 30_000_000_000);
             self.reclaimFrontBatch(dev);
@@ -334,7 +345,7 @@ pub const KvOffloadStore = struct {
         if (ram_slot >= self.num_ram_slots or self.ram_d2h_inflight[ram_slot] == 0) return;
         self.pollCompletions();
         const dev = self.device orelse return;
-        const q = self.q_copy orelse return error.InvalidGpu;
+        const q = self.waitQueueHandle(dev);
         while (self.ram_d2h_inflight[ram_slot] > 0 and self.hasPendingBatches()) {
             try dev.waitSignal(q, &self.pending_batches.items[self.pending_batches_head].sig, 30_000_000_000);
             self.reclaimFrontBatch(dev);
@@ -345,7 +356,7 @@ pub const KvOffloadStore = struct {
         self.pollCompletions();
         while (self.ram_free_len == 0 and self.hasPendingBatches()) {
             const dev = self.device orelse break;
-            const q = self.q_copy orelse return error.InvalidGpu;
+            const q = self.waitQueueHandle(dev);
             try dev.waitSignal(q, &self.pending_batches.items[self.pending_batches_head].sig, 30_000_000_000);
             self.reclaimFrontBatch(dev);
         }
@@ -379,15 +390,33 @@ pub const KvOffloadStore = struct {
         descs: []const abi.Hix2BlitDesc,
         final_signal: ?*hal.Signal,
     ) !void {
+        const dev = self.device orelse return error.InvalidGpu;
+        if (dev.sdmaSupported(self.dev_idx, .bulk)) {
+            self.scratch_sdma_segs.clearRetainingCapacity();
+            for (descs) |d| {
+                try sdma.appendCoalescedSeg(&self.scratch_sdma_segs, self.allocator, d.dst_va, d.src_va, d.nbytes);
+            }
+            if (dev.submitSdmaCopyList(
+                self.dev_idx,
+                self.scratch_sdma_segs.items,
+                &.{},
+                final_signal,
+                .{ .lane = .bulk, .yield_on_gate = true },
+            )) {
+                self.stats.sdma_batches += 1;
+                return;
+            } else |err| {
+                if (err != error.Unsupported) return err;
+                // Fall back to compute blit batch if q_copy is available.
+            }
+        }
         if (descs.len == 0) {
             if (final_signal) |sig| {
-                const dev = self.device orelse return error.InvalidGpu;
                 const q = self.q_copy orelse return error.InvalidGpu;
                 try dev.submitBarrier(q, &.{}, sig);
             }
             return;
         }
-        const dev = self.device orelse return error.InvalidGpu;
         const q = self.q_copy orelse return error.InvalidGpu;
         const desc_buf = self.blit_desc_buf orelse return error.OutOfMemory;
         const hp = desc_buf.host_ptr orelse return error.Unsupported;
@@ -647,7 +676,7 @@ pub const KvOffloadStore = struct {
     fn flushStagedD2hAndWait(self: *KvOffloadStore, descs: *std.ArrayList(abi.Hix2BlitDesc)) !void {
         if (descs.items.len == 0) return;
         if (self.device) |dev| {
-            const q = self.q_copy orelse return error.InvalidGpu;
+            const q = self.waitQueueHandle(dev);
             var sig = try dev.allocSignal(self.dev_idx);
             defer dev.freeSignal(self.dev_idx, sig);
             try self.submitDescsBatch(descs.items, &sig);
@@ -1300,4 +1329,209 @@ test "KvOffloadStore ABI struct sizes, 4KiB alignment, and wave-pipelined disk r
         }
     }
     pager.freeSequence(0);
+}
+
+test "KvOffloadStore promotes and demotes KV blocks via SDMA lane 0 and falls back when disabled" {
+    const allocator = std.testing.allocator;
+
+    const MockKvHal = struct {
+        allocator: std.mem.Allocator,
+        sdma_ok: bool = true,
+        sdma_calls: usize = 0,
+        blit_batch_calls: usize = 0,
+        barrier_calls: usize = 0,
+        last_lane: hal.SdmaLane = .prefetch,
+        sig_vals: [64]i64 = @splat(0),
+        next_sig: usize = 0,
+        allocs: std.ArrayList([]align(4096) u8) = .empty,
+
+        fn deinit(self: *@This()) void {
+            for (self.allocs.items) |buf| self.allocator.free(buf);
+            self.allocs.deinit(self.allocator);
+        }
+        fn initDevices(_: *anyopaque, _: []const u32) hal.Error!hal.TopologyInfo {
+            unreachable;
+        }
+        fn deinitFn(_: *anyopaque) void {}
+        fn allocMem(ctx: *anyopaque, dev: u32, bytes: usize, kind: hal.MemKind) hal.Error!hal.GpuBuf {
+            const self: *@This() = @ptrCast(@alignCast(ctx));
+            const buf = self.allocator.alignedAlloc(u8, .fromByteUnits(4096), @max(bytes, 4096)) catch return error.OutOfMemory;
+            @memset(buf, 0);
+            self.allocs.append(self.allocator, buf) catch return error.OutOfMemory;
+            return .{
+                .va = @intFromPtr(buf.ptr),
+                .size = buf.len,
+                .handle = self.allocs.items.len,
+                .host_ptr = if (kind == .host_pinned or kind == .host_gpu_cached) buf.ptr else null,
+                .kind = kind,
+                .dev_idx = dev,
+            };
+        }
+        fn importDmabuf(_: *anyopaque, _: u32, _: i32, _: usize) hal.Error!hal.GpuBuf {
+            return error.Unsupported;
+        }
+        fn freeMem(_: *anyopaque, _: hal.GpuBuf) void {}
+        fn enablePeer(_: *anyopaque, _: u32, _: u32, buf: hal.GpuBuf) hal.Error!u64 {
+            return buf.va;
+        }
+        fn loadHsaco(_: *anyopaque, _: u32, _: []const u8) hal.Error!hal.ModuleHandle {
+            return error.Unsupported;
+        }
+        fn getKernel(_: *anyopaque, _: hal.ModuleHandle, _: [:0]const u8) hal.Error!hal.KernelDesc {
+            return error.Unsupported;
+        }
+        fn createQueue(_: *anyopaque, dev: u32, _: hal.QueuePriority) hal.Error!hal.QueueHandle {
+            return .{ .dev_idx = dev, .idx = 0 };
+        }
+        fn destroyQueue(_: *anyopaque, _: hal.QueueHandle) void {}
+        fn submitKernel(_: *anyopaque, _: hal.QueueHandle, _: hal.KernelDesc, _: [3]u32, _: [3]u32, _: u32, _: []const u8, _: ?*hal.Signal) hal.Error!void {}
+        fn submitKernelEx(_: *anyopaque, _: hal.QueueHandle, _: hal.KernelDesc, _: [3]u32, _: [3]u32, _: u32, _: []const u8, _: ?*hal.Signal, _: hal.DispatchOpts) hal.Error!void {}
+        fn flushQueue(_: *anyopaque, _: hal.QueueHandle) void {}
+        fn submitBarrier(ctx: *anyopaque, _: hal.QueueHandle, _: []const hal.Signal, sig: ?*hal.Signal) hal.Error!void {
+            const self: *@This() = @ptrCast(@alignCast(ctx));
+            self.barrier_calls += 1;
+            if (sig) |s| s.host_ptr.?.* = 0;
+        }
+        fn waitSignal(_: *anyopaque, _: hal.QueueHandle, _: *hal.Signal, _: u64) hal.Error!void {}
+        fn pollSignal(_: *anyopaque, _: *const hal.Signal) bool {
+            return true;
+        }
+        fn submitCopyAsync(_: *anyopaque, _: hal.QueueHandle, _: u64, _: u64, _: usize, sig: ?*hal.Signal) hal.Error!void {
+            if (sig) |s| s.host_ptr.?.* = 0;
+        }
+        fn submitCopyBatchAsync(ctx: *anyopaque, _: hal.QueueHandle, _: u64, _: u64, _: u32, sig: ?*hal.Signal) hal.Error!void {
+            const self: *@This() = @ptrCast(@alignCast(ctx));
+            self.blit_batch_calls += 1;
+            if (sig) |s| s.host_ptr.?.* = 0;
+        }
+        fn copyH2D(_: *anyopaque, buf: hal.GpuBuf, off: usize, src: []const u8) hal.Error!void {
+            const dst: [*]u8 = @ptrFromInt(buf.va);
+            @memcpy(dst[off .. off + src.len], src);
+        }
+        fn copyD2H(_: *anyopaque, dst: []u8, buf: hal.GpuBuf, off: usize) hal.Error!void {
+            const src: [*]const u8 = @ptrFromInt(buf.va);
+            @memcpy(dst, src[off .. off + dst.len]);
+        }
+        fn allocSignal(ctx: *anyopaque, _: u32) hal.Error!hal.Signal {
+            const self: *@This() = @ptrCast(@alignCast(ctx));
+            const idx = self.next_sig % self.sig_vals.len;
+            self.next_sig += 1;
+            self.sig_vals[idx] = 1;
+            return .{
+                .handle_va = @intFromPtr(&self.sig_vals[idx]) - 8,
+                .host_ptr = @ptrCast(&self.sig_vals[idx]),
+            };
+        }
+        fn freeSignal(_: *anyopaque, _: u32, _: hal.Signal) void {}
+        fn simdCount(_: *anyopaque, _: u32) u32 {
+            return 144;
+        }
+        fn gfxTarget(_: *anyopaque, _: u32) u32 {
+            return 100300;
+        }
+        fn beginGraph(_: *anyopaque, _: hal.QueueHandle, _: *hal.AqlGraph) hal.Error!void {}
+        fn endGraph(_: *anyopaque, _: hal.QueueHandle) hal.Error!void {}
+        fn replayGraph(_: *anyopaque, _: hal.QueueHandle, _: *const hal.AqlGraph, _: ?*hal.Signal) hal.Error!void {}
+        fn sdmaSupported(ctx: *anyopaque, _: u32, lane: hal.SdmaLane) bool {
+            const self: *@This() = @ptrCast(@alignCast(ctx));
+            return self.sdma_ok and lane == .bulk;
+        }
+        fn submitSdmaCopyList(ctx: *anyopaque, _: u32, segs: []const hal.SdmaCopySeg, _: []const hal.Signal, done_sig: ?*hal.Signal, opts: hal.SdmaCopyOpts) hal.Error!void {
+            const self: *@This() = @ptrCast(@alignCast(ctx));
+            self.sdma_calls += 1;
+            self.last_lane = opts.lane;
+            for (segs) |sg| {
+                const dst: [*]u8 = @ptrFromInt(sg.dst_va);
+                const src: [*]const u8 = @ptrFromInt(sg.src_va);
+                @memcpy(dst[0..@intCast(sg.nbytes)], src[0..@intCast(sg.nbytes)]);
+            }
+            if (done_sig) |ds| ds.host_ptr.?.* = 0;
+        }
+
+        const vtable = hal.DeviceHAL.VTable{
+            .initDevices = initDevices,
+            .deinit = deinitFn,
+            .allocMem = allocMem,
+            .importDmabuf = importDmabuf,
+            .freeMem = freeMem,
+            .enablePeerAccess = enablePeer,
+            .loadHsaco = loadHsaco,
+            .getKernel = getKernel,
+            .createQueue = createQueue,
+            .destroyQueue = destroyQueue,
+            .submitKernel = submitKernel,
+            .submitKernelEx = submitKernelEx,
+            .flushQueue = flushQueue,
+            .submitBarrier = submitBarrier,
+            .waitSignal = waitSignal,
+            .pollSignal = pollSignal,
+            .submitCopyAsync = submitCopyAsync,
+            .submitCopyBatchAsync = submitCopyBatchAsync,
+            .copyH2D = copyH2D,
+            .copyD2H = copyD2H,
+            .allocSignal = allocSignal,
+            .freeSignal = freeSignal,
+            .simdCount = simdCount,
+            .gfxTarget = gfxTarget,
+            .beginGraphCapture = beginGraph,
+            .endGraphCapture = endGraph,
+            .replayGraph = replayGraph,
+            .sdmaSupported = sdmaSupported,
+            .submitSdmaCopyList = submitSdmaCopyList,
+        };
+    };
+
+    var mock = MockKvHal{ .allocator = allocator };
+    defer mock.deinit();
+    const dev = hal.DeviceHAL{ .ctx = &mock, .vtable = &MockKvHal.vtable };
+
+    const blk_bytes: usize = 256;
+    const specs: [2]KvPagerMod.KvLayerSpec = @splat(.{ .window = 0 });
+    var pager = try KvPagerMod.KvPager.init(allocator, null, null, .int8_per32, &specs, 2, 4, 64, 1, 16);
+    defer pager.deinit();
+    pager.block_bytes = blk_bytes;
+
+    // Give KvPager real backed slices in mock memory
+    const l0_buf = try dev.allocMem(0, 4 * blk_bytes, .device_cached);
+    const l1_buf = try dev.allocMem(0, 4 * blk_bytes, .device_cached);
+    pager.kv_pool_slices[0] = .{ .va = l0_buf.va, .offset = 0, .size = 4 * blk_bytes };
+    pager.kv_pool_slices[1] = .{ .va = l1_buf.va, .offset = 0, .size = 4 * blk_bytes };
+
+    var store = try KvOffloadStore.init(allocator, dev, null, .{
+        .block_bytes = blk_bytes,
+        .num_tracked_layers = 2,
+        .num_ram_slots = 4,
+    });
+    defer store.deinit();
+
+    const layers = [_]usize{ 0, 1 };
+    const pbs = [_]u32{ 0, 0 };
+    testFillBlock(@as([*]u8, @ptrFromInt(l0_buf.va))[0..blk_bytes], 0, 0, 0xCAFE);
+    testFillBlock(@as([*]u8, @ptrFromInt(l1_buf.va))[0..blk_bytes], 1, 0, 0xCAFE);
+
+    const rslot = try store.offloadBlockSet(&pager, &layers, &pbs);
+    try std.testing.expectEqual(@as(usize, 1), mock.sdma_calls);
+    try std.testing.expectEqual(@as(usize, 0), mock.blit_batch_calls);
+    try std.testing.expectEqual(hal.SdmaLane.bulk, mock.last_lane);
+    try std.testing.expectEqual(@as(u64, 1), store.stats.sdma_batches);
+
+    @memset(@as([*]u8, @ptrFromInt(l0_buf.va))[0..blk_bytes], 0);
+    @memset(@as([*]u8, @ptrFromInt(l1_buf.va))[0..blk_bytes], 0);
+    try store.enqueuePromoteBlockSet(&pager, &layers, &pbs, rslot);
+    try store.finishPromoteBatch(.{ .dev_idx = 0, .idx = 9 }, &.{rslot});
+    try std.testing.expectEqual(@as(usize, 2), mock.sdma_calls);
+    try std.testing.expectEqual(@as(usize, 1), mock.barrier_calls);
+    try testExpectBlock(@as([*]const u8, @ptrFromInt(l0_buf.va))[0..blk_bytes], 0, 0, 0xCAFE);
+    try testExpectBlock(@as([*]const u8, @ptrFromInt(l1_buf.va))[0..blk_bytes], 1, 0, 0xCAFE);
+
+    // Fallback path when SDMA is disabled
+    mock.sdma_ok = false;
+    var fb_store = try KvOffloadStore.init(allocator, dev, .{ .dev_idx = 0, .idx = 1 }, .{
+        .block_bytes = blk_bytes,
+        .num_tracked_layers = 2,
+        .num_ram_slots = 2,
+    });
+    defer fb_store.deinit();
+    _ = try fb_store.offloadBlockSet(&pager, &layers, &pbs);
+    try std.testing.expectEqual(@as(usize, 1), mock.blit_batch_calls);
 }

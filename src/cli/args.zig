@@ -32,6 +32,7 @@ pub const CliConfig = struct {
     gpu_idx: u32 = 0,
     tp_world: u32 = 1,
     hsaco_dir_opt: ?[]const u8 = null,
+    sdma_enabled: bool = false,
 
     // Unified model & HF Hub
     model_spec: ?[]const u8 = null,
@@ -259,7 +260,8 @@ fn isKnownOption(s: []const u8) bool {
         "--revision",         "--cache-dir",                 "--hf-token",
         "--offline",          "--tokenizer",                 "--gpus",
         "--arch",             "--backend",                   "--cpu-isa",
-        "--cpu-threads",      "--hsaco-dir",                 "--host",
+        "--cpu-threads",      "--hsaco-dir",                 "--sdma",
+        "--no-sdma",          "--host",
         "--port",             "--served-model-name",         "--max-seq-len",
         "--max-active-seqs",  "--kv-cache",                  "--moe-act",
         "--kv-resident",      "--kv-host-tokens",            "--gpu-memory-utilization",
@@ -335,6 +337,7 @@ pub fn applyEnv(c: *CliConfig, em: anytype) !void {
     if (util_mod.env.getGpus(em)) |v| c.gpus_csv = v;
     if (util_mod.env.getHsacoDir(em)) |v| c.hsaco_dir_opt = v;
     if (util_mod.env.isHfHubOffline(em)) c.offline_mode = true;
+    c.sdma_enabled = util_mod.env.isSdmaEnabledFromMap(em);
 }
 
 fn isTestSuiteName(s: []const u8) bool {
@@ -482,6 +485,22 @@ fn parseCommonOption(c: *CliConfig, arg: []const u8, arg_it: anytype, cli_model_
         c.cpu_threads = std.fmt.parseInt(usize, raw_thr, 10) catch return error.InvalidArgs;
     } else if (std.mem.eql(u8, sp.flag, "--hsaco-dir")) {
         c.hsaco_dir_opt = try takeOptionValue(sp.flag, sp.eq_val, arg_it, out);
+    } else if (std.mem.eql(u8, sp.flag, "--sdma")) {
+        if (sp.eq_val) |v| {
+            if (std.mem.eql(u8, v, "0") or std.ascii.eqlIgnoreCase(v, "false") or std.ascii.eqlIgnoreCase(v, "off") or std.ascii.eqlIgnoreCase(v, "no")) {
+                c.sdma_enabled = false;
+            } else if (std.mem.eql(u8, v, "1") or std.ascii.eqlIgnoreCase(v, "true") or std.ascii.eqlIgnoreCase(v, "on") or std.ascii.eqlIgnoreCase(v, "yes")) {
+                c.sdma_enabled = true;
+            } else {
+                try out.print("Error: invalid --sdma value '{s}' (expected 0|1|true|false)\n", .{v});
+                return error.InvalidArgs;
+            }
+        } else {
+            c.sdma_enabled = true;
+        }
+    } else if (std.mem.eql(u8, sp.flag, "--no-sdma")) {
+        if (sp.eq_val != null) return error.InvalidArgs;
+        c.sdma_enabled = false;
     } else {
         return false;
     }
@@ -881,6 +900,7 @@ pub fn printUsage(cmd: Command, out: anytype) !void {
             \\  --cpu-isa <auto|scalar|avx2|avx512> CPU SIMD ISA (default: auto)
             \\  --cpu-threads <n>                 CPU worker threads, 0=auto (default: 0)
             \\  --hsaco-dir <dir>                 Override .hsaco directory (env: HIX2_HSACO_DIR)
+            \\  --sdma | --no-sdma                Enable/disable KFD SDMA DMA queues (env: HIX2_SDMA=1|0, default: off)
             \\
             \\Memory & Capacity (all optimization paths auto-selected):
             \\  --max-seq-len <n>                 Max KV context (default: model max auto-fit to VRAM)
@@ -975,6 +995,7 @@ pub fn printUsage(cmd: Command, out: anytype) !void {
             \\  --min-tokens <n>                  Minimum scored corpus tokens required before scoring (default: 50000)
             \\  --out <report.json>               Write JSON quality report to path
             \\  --hsaco-dir <dir>                 Override .hsaco directory (env: HIX2_HSACO_DIR)
+            \\  --sdma | --no-sdma                Enable/disable KFD SDMA DMA queues (env: HIX2_SDMA=1|0, default: off)
             \\  --arch <gfx...>                   Restrict runtime GPU arch selection
             \\  --backend <kfd|hip|cpu>           HAL backend (default: kfd)
             \\  --cpu-isa <auto|scalar|avx2|avx512> CPU SIMD ISA (default: auto)
@@ -1193,6 +1214,27 @@ test "applyEnv reads only minimal HIX2_* and HF_HUB_OFFLINE, and resolveGpuList 
     try std.testing.expectEqualSlices(u32, &.{ 4, 6 }, gpus);
     try std.testing.expectEqual(@as(u32, 2), c.tp_world);
     try std.testing.expectEqual(@as(u32, 4), c.gpu_idx);
+    try std.testing.expect(!c.sdma_enabled);
+
+    try env_map.put("HIX2_SDMA", "1");
+    var c_sdma = CliConfig{};
+    try applyEnv(&c_sdma, env_map);
+    try std.testing.expect(c_sdma.sdma_enabled);
+
+    try env_map.put("HIX2_SDMA", "0");
+    var c_no_sdma = CliConfig{};
+    try applyEnv(&c_no_sdma, env_map);
+    try std.testing.expect(!c_no_sdma.sdma_enabled);
+
+    const sdma_cli = [_][]const u8{ "serve", "org/repo", "--sdma=1" };
+    var sdma_it = SliceArgIter{ .items = &sdma_cli };
+    try applyArgs(&c_no_sdma, &sdma_it, &dw);
+    try std.testing.expect(c_no_sdma.sdma_enabled);
+
+    const no_sdma_cli = [_][]const u8{ "serve", "org/repo", "--no-sdma" };
+    var no_sdma_it = SliceArgIter{ .items = &no_sdma_cli };
+    try applyArgs(&c_no_sdma, &no_sdma_it, &dw);
+    try std.testing.expect(!c_no_sdma.sdma_enabled);
 }
 
 test "applyArgs review hardening: nan utilization, missing operand, HIX2_MODEL override, explicit TP gpus" {

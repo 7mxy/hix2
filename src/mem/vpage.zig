@@ -4,6 +4,7 @@ const linux = std.os.linux;
 const abi = @import("abi");
 const util = @import("util");
 const hal = @import("../hal/hal.zig");
+const sdma = @import("../hal/sdma.zig");
 
 pub const PageId = u32;
 pub const NONE: u32 = std.math.maxInt(u32);
@@ -61,6 +62,7 @@ pub const Stats = struct {
     bytes_d2h: u64 = 0,
     bytes_disk_read: u64 = 0,
     bytes_disk_write: u64 = 0,
+    sdma_transfers: u64 = 0,
 };
 
 pub const PoolConfig = struct {
@@ -77,6 +79,7 @@ pub const PoolConfig = struct {
     vram_kind: hal.MemKind = .device_cached,
     external_vram: bool = false,
     initial_slot_vas: ?[]const u64 = null,
+    sdma_lane: hal.SdmaLane = .bulk,
 };
 
 pub const DISK_ALIGN: usize = 4096;
@@ -358,6 +361,7 @@ pub const VirtualPagePool = struct {
     scratch_miss_pids: std.ArrayList(PageId) = .empty,
     scratch_miss_descs: std.ArrayList(abi.Hix2BlitDesc) = .empty,
     scratch_wait_sigs: std.ArrayList(hal.Signal) = .empty,
+    scratch_sdma_segs: std.ArrayList(hal.SdmaCopySeg) = .empty,
 
     prob_head: u32 = NONE,
     prob_tail: u32 = NONE,
@@ -495,6 +499,7 @@ pub const VirtualPagePool = struct {
         self.scratch_miss_pids.deinit(self.allocator);
         self.scratch_miss_descs.deinit(self.allocator);
         self.scratch_wait_sigs.deinit(self.allocator);
+        self.scratch_sdma_segs.deinit(self.allocator);
         if (self.device) |dev| {
             if (self.blit_desc_buf) |db| dev.freeMem(db);
             if (self.ram_buf) |rb| dev.freeMem(rb);
@@ -799,9 +804,14 @@ pub const VirtualPagePool = struct {
         }
     }
 
+    fn waitQueueHandle(self: *const VirtualPagePool, _: hal.DeviceHAL) hal.QueueHandle {
+        if (self.q_copy) |q| return q;
+        return .{ .dev_idx = self.cfg.dev_idx, .idx = std.math.maxInt(usize) };
+    }
+
     fn waitBatchTransfer(self: *VirtualPagePool, batch_idx: usize) !void {
         if (self.device) |dev| {
-            const q = self.q_copy orelse return error.InvalidGpu;
+            const q = self.waitQueueHandle(dev);
             var sig = self.inflight_batches.items[batch_idx].sig;
             try dev.waitSignal(q, &sig, 30_000_000_000);
         }
@@ -861,7 +871,7 @@ pub const VirtualPagePool = struct {
         }
         if (self.device) |dev| {
             if (e.inflight_sig) |*sig| {
-                const q = self.q_copy orelse return error.InvalidGpu;
+                const q = self.waitQueueHandle(dev);
                 try dev.waitSignal(q, sig, 30_000_000_000);
             }
         }
@@ -1096,10 +1106,29 @@ pub const VirtualPagePool = struct {
         self.stats.bytes_d2h += self.cfg.page_bytes;
 
         if (self.device) |dev| {
-            const q = self.q_copy orelse return error.InvalidGpu;
             var sig = try dev.allocSignal(self.cfg.dev_idx);
             errdefer dev.freeSignal(self.cfg.dev_idx, sig);
-            try dev.submitCopyAsync(q, self.ramSlotVa(rslot), self.vramSlotVa(vslot), self.cfg.page_bytes, &sig);
+            var sent_sdma = false;
+            if (dev.sdmaSupported(self.cfg.dev_idx, self.cfg.sdma_lane)) {
+                if (dev.submitSdmaCopy(
+                    self.cfg.dev_idx,
+                    self.ramSlotVa(rslot),
+                    self.vramSlotVa(vslot),
+                    self.cfg.page_bytes,
+                    &.{},
+                    &sig,
+                    .{ .lane = self.cfg.sdma_lane, .yield_on_gate = true },
+                )) {
+                    sent_sdma = true;
+                    self.stats.sdma_transfers += 1;
+                } else |err| {
+                    if (err != error.Unsupported) return err;
+                }
+            }
+            if (!sent_sdma) {
+                const q = self.q_copy orelse return error.InvalidGpu;
+                try dev.submitCopyAsync(q, self.ramSlotVa(rslot), self.vramSlotVa(vslot), self.cfg.page_bytes, &sig);
+            }
             e.transfer = .d2h;
             e.inflight_sig = sig;
             try self.inflight_pages.append(self.allocator, page_id);
@@ -1240,10 +1269,29 @@ pub const VirtualPagePool = struct {
         self.stats.bytes_h2d += self.cfg.page_bytes;
 
         if (self.device) |dev| {
-            const q = self.q_copy orelse return error.InvalidGpu;
             var sig = try dev.allocSignal(self.cfg.dev_idx);
             errdefer dev.freeSignal(self.cfg.dev_idx, sig);
-            try dev.submitCopyAsync(q, self.vramSlotVa(vslot), self.ramSlotVa(e.ram_slot), self.cfg.page_bytes, &sig);
+            var sent_sdma = false;
+            if (dev.sdmaSupported(self.cfg.dev_idx, self.cfg.sdma_lane)) {
+                if (dev.submitSdmaCopy(
+                    self.cfg.dev_idx,
+                    self.vramSlotVa(vslot),
+                    self.ramSlotVa(e.ram_slot),
+                    self.cfg.page_bytes,
+                    &.{},
+                    &sig,
+                    .{ .lane = self.cfg.sdma_lane, .yield_on_gate = true },
+                )) {
+                    sent_sdma = true;
+                    self.stats.sdma_transfers += 1;
+                } else |err| {
+                    if (err != error.Unsupported) return err;
+                }
+            }
+            if (!sent_sdma) {
+                const q = self.q_copy orelse return error.InvalidGpu;
+                try dev.submitCopyAsync(q, self.vramSlotVa(vslot), self.ramSlotVa(e.ram_slot), self.cfg.page_bytes, &sig);
+            }
             e.transfer = .h2d;
             e.inflight_sig = sig;
             try self.inflight_pages.append(self.allocator, page_id);
@@ -1351,6 +1399,20 @@ pub const VirtualPagePool = struct {
         self.stats.bytes_disk_read += self.scratch_ops.items.len * self.cfg.page_bytes;
     }
 
+    fn rollbackPendingH2dSlots(self: *VirtualPagePool, pids: []const PageId) void {
+        for (pids) |pid| {
+            const e = &self.entries[pid];
+            if (e.vram_slot != NONE and e.tier != .vram and e.transfer == .idle) {
+                const vslot = e.vram_slot;
+                self.slruUnlink(vslot);
+                self.vram_slots[vslot] = .{};
+                self.vram_free[self.vram_free_len] = vslot;
+                self.vram_free_len += 1;
+                e.vram_slot = NONE;
+            }
+        }
+    }
+
     fn submitBatchedH2dDescs(
         self: *VirtualPagePool,
         pids: []const PageId,
@@ -1359,6 +1421,56 @@ pub const VirtualPagePool = struct {
     ) !void {
         if (descs.len == 0) return;
         const dev = self.device orelse return;
+
+        if (dev.sdmaSupported(self.cfg.dev_idx, self.cfg.sdma_lane)) {
+            self.scratch_sdma_segs.clearRetainingCapacity();
+            for (descs) |d| {
+                try sdma.appendCoalescedSeg(&self.scratch_sdma_segs, self.allocator, d.dst_va, d.src_va, d.nbytes);
+            }
+            var sig = try dev.allocSignal(self.cfg.dev_idx);
+            var sig_owned = true;
+            errdefer if (sig_owned) dev.freeSignal(self.cfg.dev_idx, sig);
+
+            if (dev.submitSdmaCopyList(
+                self.cfg.dev_idx,
+                self.scratch_sdma_segs.items,
+                &.{},
+                &sig,
+                .{ .lane = self.cfg.sdma_lane, .yield_on_gate = true },
+            )) {
+                const b_start = self.inflight_batch_pages.items.len;
+                try self.inflight_batch_pages.appendSlice(self.allocator, pids);
+                errdefer self.inflight_batch_pages.shrinkRetainingCapacity(b_start);
+                const batch_idx = self.inflight_batches.items.len;
+                const seq = self.next_batch_seq;
+                self.next_batch_seq += 1;
+                try self.inflight_batches.append(self.allocator, .{
+                    .sig = sig,
+                    .page_start = b_start,
+                    .page_count = pids.len,
+                    .desc_start = 0,
+                    .desc_count = 0,
+                    .seq = seq,
+                });
+                sig_owned = false;
+                for (pids) |pid| {
+                    const e = &self.entries[pid];
+                    e.transfer = .h2d;
+                    e.inflight_sig = null;
+                    e.inflight_batch_id = @intCast(batch_idx);
+                }
+                if (out_sigs) |ws| {
+                    try ws.append(self.allocator, sig);
+                }
+                self.stats.sdma_transfers += 1;
+                return;
+            } else |err| {
+                dev.freeSignal(self.cfg.dev_idx, sig);
+                sig_owned = false;
+                if (err != error.Unsupported) return err;
+            }
+        }
+
         const q = self.q_copy orelse return error.InvalidGpu;
         const desc_buf = self.blit_desc_buf orelse return error.OutOfMemory;
         const hp = desc_buf.host_ptr orelse return error.Unsupported;
@@ -1532,6 +1644,7 @@ pub const VirtualPagePool = struct {
         self.scratch_miss_pids.clearRetainingCapacity();
         self.scratch_miss_descs.clearRetainingCapacity();
         self.scratch_wait_sigs.clearRetainingCapacity();
+        errdefer self.rollbackPendingH2dSlots(self.scratch_miss_pids.items);
 
         for (page_ids, 0..) |pid, i| {
             const e = &self.entries[pid];
@@ -1561,18 +1674,15 @@ pub const VirtualPagePool = struct {
             if (e.ram_slot == NONE) return error.InvalidArgs;
 
             const vslot = try self.allocOrEvictVramSlot();
-            e.vram_slot = vslot;
-            self.vram_slots[vslot].page_id = pid;
-            if (!is_scan) {
-                self.bumpFrequency(pid);
-            }
-            self.stats.demand_misses += 1;
-            self.stats.misses_h2d += 1;
-            self.stats.bytes_h2d += self.cfg.page_bytes;
-
             if (self.device != null) {
+                errdefer {
+                    self.vram_slots[vslot] = .{};
+                    self.vram_free[self.vram_free_len] = vslot;
+                    self.vram_free_len += 1;
+                }
+                try self.scratch_miss_descs.ensureUnusedCapacity(self.allocator, 1);
                 try self.scratch_miss_pids.append(self.allocator, pid);
-                try self.scratch_miss_descs.append(self.allocator, .{
+                self.scratch_miss_descs.appendAssumeCapacity(.{
                     .dst_va = self.vramSlotVa(vslot),
                     .src_va = self.ramSlotVa(e.ram_slot),
                     .nbytes = self.cfg.page_bytes,
@@ -1584,6 +1694,14 @@ pub const VirtualPagePool = struct {
                 e.transfer = .idle;
                 self.slruInsertProbHead(vslot);
             }
+            e.vram_slot = vslot;
+            self.vram_slots[vslot].page_id = pid;
+            if (!is_scan) {
+                self.bumpFrequency(pid);
+            }
+            self.stats.demand_misses += 1;
+            self.stats.misses_h2d += 1;
+            self.stats.bytes_h2d += self.cfg.page_bytes;
             out_vas[i] = self.vramSlotVa(vslot);
         }
 
@@ -1644,6 +1762,7 @@ pub const VirtualPagePool = struct {
 
         self.scratch_miss_pids.clearRetainingCapacity();
         self.scratch_miss_descs.clearRetainingCapacity();
+        errdefer self.rollbackPendingH2dSlots(self.scratch_miss_pids.items);
 
         for (page_ids) |pid| {
             const e = &self.entries[pid];
@@ -1653,15 +1772,15 @@ pub const VirtualPagePool = struct {
             if (e.ram_slot == NONE) continue;
 
             const vslot = try self.allocOrEvictVramSlot();
-            e.vram_slot = vslot;
-            self.vram_slots[vslot].page_id = pid;
-            self.stats.misses_h2d += 1;
-            self.stats.prefetches_issued += 1;
-            self.stats.bytes_h2d += self.cfg.page_bytes;
-
             if (self.device != null) {
+                errdefer {
+                    self.vram_slots[vslot] = .{};
+                    self.vram_free[self.vram_free_len] = vslot;
+                    self.vram_free_len += 1;
+                }
+                try self.scratch_miss_descs.ensureUnusedCapacity(self.allocator, 1);
                 try self.scratch_miss_pids.append(self.allocator, pid);
-                try self.scratch_miss_descs.append(self.allocator, .{
+                self.scratch_miss_descs.appendAssumeCapacity(.{
                     .dst_va = self.vramSlotVa(vslot),
                     .src_va = self.ramSlotVa(e.ram_slot),
                     .nbytes = self.cfg.page_bytes,
@@ -1673,6 +1792,11 @@ pub const VirtualPagePool = struct {
                 e.transfer = .idle;
                 self.slruInsertProbHead(vslot);
             }
+            e.vram_slot = vslot;
+            self.vram_slots[vslot].page_id = pid;
+            self.stats.misses_h2d += 1;
+            self.stats.prefetches_issued += 1;
+            self.stats.bytes_h2d += self.cfg.page_bytes;
         }
 
         if (self.scratch_miss_descs.items.len > 0) {

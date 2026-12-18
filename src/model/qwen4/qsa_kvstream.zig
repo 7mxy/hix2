@@ -1,6 +1,7 @@
 const std = @import("std");
 const abi = @import("abi");
 const hal = @import("../../hal/hal.zig");
+const sdma = @import("../../hal/sdma.zig");
 const KvPagerMod = @import("../../mem/kv_pager.zig");
 
 comptime {
@@ -49,6 +50,7 @@ pub const Stats = struct {
     stage_steps: u64 = 0,
     stage_blocks_copied: u64 = 0,
     ring_resets: u64 = 0,
+    sdma_stage_copies: u64 = 0,
 };
 
 pub fn pow2Ceil(n: usize) usize {
@@ -278,6 +280,7 @@ pub const QsaKvStream = struct {
     owns_q_copy: bool = false,
     stage_done_sigs: []hal.Signal = &.{},
     attn_done_sigs: []hal.Signal = &.{},
+    scratch_sdma_segs: std.ArrayList(hal.SdmaCopySeg) = .empty,
 
     // Host emulation buffers when `device == null`.
     emu_host_mirror: ?[]u8 = null,
@@ -534,6 +537,7 @@ pub const QsaKvStream = struct {
         self.allocator.free(self.host_stage_seen);
         self.allocator.free(self.host_stage_map);
         self.allocator.free(self.layer_offs);
+        self.scratch_sdma_segs.deinit(self.allocator);
     }
 
     pub fn hostMirrorBytes(self: *const QsaKvStream) u64 {
@@ -966,6 +970,38 @@ pub const QsaKvStream = struct {
         wait_sigs: []const hal.Signal,
         done_sig: *hal.Signal,
     ) !void {
+        if (device.sdmaSupported(self.cfg.dev_idx, .bulk)) {
+            self.scratch_sdma_segs.clearRetainingCapacity();
+            const n_copy: usize = @intCast(num_active);
+            if (n_copy > 0) {
+                const host_base = self.hostLayerVa(layer_idx);
+                const stage_base = self.stageVa();
+                const blk_bytes: u64 = @intCast(self.cfg.block_bytes);
+                for (0..n_copy) |idx| {
+                    const src_b: u64 = self.host_stage_active[idx];
+                    try sdma.appendCoalescedSeg(
+                        &self.scratch_sdma_segs,
+                        self.allocator,
+                        stage_base + @as(u64, idx) * blk_bytes,
+                        host_base + src_b * blk_bytes,
+                        blk_bytes,
+                    );
+                }
+            }
+            if (device.submitSdmaCopyList(
+                self.cfg.dev_idx,
+                self.scratch_sdma_segs.items,
+                wait_sigs,
+                done_sig,
+                .{ .lane = .bulk, .yield_on_gate = true },
+            )) {
+                self.stats.sdma_stage_copies += 1;
+                return;
+            } else |err| {
+                if (err != error.Unsupported) return err;
+                // Fall back to compute stage_copy below if SDMA is unsupported/disabled.
+            }
+        }
         const cq = self.q_copy orelse return error.InvalidGpu;
         if (wait_sigs.len > 0) {
             try device.submitBarrier(cq, wait_sigs, null);
@@ -1370,4 +1406,229 @@ test "QsaKvStream host-emulated init, compacted stage builder, and CLOCK oracle"
     try resolveSerialRef(alloc, &.{ 30, 31, 32, 33, 34, 35, 36, 37, 38 }, res, sb, ss, &ctl, mb, ms);
     try std.testing.expectEqual(@as(i32, 1), ctl[3]);
     for (res) |rv| try std.testing.expect(rv != -2);
+}
+
+test "QsaKvStream.submitLayerStageCopy routes coalesced host-mirror copies via SDMA and falls back cleanly" {
+    const alloc = std.testing.allocator;
+
+    const MockSdmaHal = struct {
+        allocator: std.mem.Allocator,
+        sdma_ok: bool = true,
+        sdma_calls: usize = 0,
+        kernel_calls: usize = 0,
+        create_q_calls: usize = 0,
+        last_lane: hal.SdmaLane = .prefetch,
+        last_wait_len: usize = 0,
+        last_segs: [8]hal.SdmaCopySeg = undefined,
+        last_segs_len: usize = 0,
+        sig_vals: [64]i64 = @splat(0),
+        next_sig: usize = 0,
+        allocs: std.ArrayList([]align(4096) u8) = .empty,
+
+        fn deinit(self: *@This()) void {
+            for (self.allocs.items) |buf| self.allocator.free(buf);
+            self.allocs.deinit(self.allocator);
+        }
+
+        fn initDevices(_: *anyopaque, _: []const u32) hal.Error!hal.TopologyInfo {
+            unreachable;
+        }
+        fn deinitFn(_: *anyopaque) void {}
+        fn allocMem(ctx: *anyopaque, dev: u32, bytes: usize, kind: hal.MemKind) hal.Error!hal.GpuBuf {
+            const self: *@This() = @ptrCast(@alignCast(ctx));
+            const buf = self.allocator.alignedAlloc(u8, .fromByteUnits(4096), @max(bytes, 4096)) catch return error.OutOfMemory;
+            @memset(buf, 0);
+            self.allocs.append(self.allocator, buf) catch return error.OutOfMemory;
+            return .{
+                .va = @intFromPtr(buf.ptr),
+                .size = buf.len,
+                .handle = self.allocs.items.len,
+                .host_ptr = if (kind == .host_pinned or kind == .host_gpu_cached) buf.ptr else null,
+                .kind = kind,
+                .dev_idx = dev,
+            };
+        }
+        fn importDmabuf(_: *anyopaque, _: u32, _: i32, _: usize) hal.Error!hal.GpuBuf {
+            return error.Unsupported;
+        }
+        fn freeMem(_: *anyopaque, _: hal.GpuBuf) void {}
+        fn enablePeer(_: *anyopaque, _: u32, _: u32, buf: hal.GpuBuf) hal.Error!u64 {
+            return buf.va;
+        }
+        fn loadHsaco(_: *anyopaque, _: u32, _: []const u8) hal.Error!hal.ModuleHandle {
+            return error.Unsupported;
+        }
+        fn getKernel(_: *anyopaque, _: hal.ModuleHandle, _: [:0]const u8) hal.Error!hal.KernelDesc {
+            return error.Unsupported;
+        }
+        fn createQueue(ctx: *anyopaque, dev: u32, _: hal.QueuePriority) hal.Error!hal.QueueHandle {
+            const self: *@This() = @ptrCast(@alignCast(ctx));
+            self.create_q_calls += 1;
+            return .{ .dev_idx = dev, .idx = self.create_q_calls };
+        }
+        fn destroyQueue(_: *anyopaque, _: hal.QueueHandle) void {}
+        fn submitKernel(_: *anyopaque, _: hal.QueueHandle, _: hal.KernelDesc, _: [3]u32, _: [3]u32, _: u32, _: []const u8, _: ?*hal.Signal) hal.Error!void {}
+        fn submitKernelEx(ctx: *anyopaque, _: hal.QueueHandle, _: hal.KernelDesc, _: [3]u32, _: [3]u32, _: u32, _: []const u8, sig: ?*hal.Signal, _: hal.DispatchOpts) hal.Error!void {
+            const self: *@This() = @ptrCast(@alignCast(ctx));
+            self.kernel_calls += 1;
+            if (sig) |s| s.host_ptr.?.* = 0;
+        }
+        fn flushQueue(_: *anyopaque, _: hal.QueueHandle) void {}
+        fn submitBarrier(_: *anyopaque, _: hal.QueueHandle, _: []const hal.Signal, sig: ?*hal.Signal) hal.Error!void {
+            if (sig) |s| s.host_ptr.?.* = 0;
+        }
+        fn waitSignal(_: *anyopaque, _: hal.QueueHandle, _: *hal.Signal, _: u64) hal.Error!void {}
+        fn pollSignal(_: *anyopaque, _: *const hal.Signal) bool {
+            return true;
+        }
+        fn submitCopyAsync(_: *anyopaque, _: hal.QueueHandle, _: u64, _: u64, _: usize, _: ?*hal.Signal) hal.Error!void {}
+        fn submitCopyBatchAsync(_: *anyopaque, _: hal.QueueHandle, _: u64, _: u64, _: u32, _: ?*hal.Signal) hal.Error!void {}
+        fn copyH2D(_: *anyopaque, buf: hal.GpuBuf, off: usize, src: []const u8) hal.Error!void {
+            const dst: [*]u8 = @ptrFromInt(buf.va);
+            @memcpy(dst[off .. off + src.len], src);
+        }
+        fn copyD2H(_: *anyopaque, dst: []u8, buf: hal.GpuBuf, off: usize) hal.Error!void {
+            const src: [*]const u8 = @ptrFromInt(buf.va);
+            @memcpy(dst, src[off .. off + dst.len]);
+        }
+        fn allocSignal(ctx: *anyopaque, _: u32) hal.Error!hal.Signal {
+            const self: *@This() = @ptrCast(@alignCast(ctx));
+            const idx = self.next_sig;
+            self.next_sig += 1;
+            self.sig_vals[idx] = 1;
+            return .{
+                .handle_va = @intFromPtr(&self.sig_vals[idx]) - 8,
+                .host_ptr = @ptrCast(&self.sig_vals[idx]),
+            };
+        }
+        fn freeSignal(_: *anyopaque, _: u32, _: hal.Signal) void {}
+        fn simdCount(_: *anyopaque, _: u32) u32 {
+            return 144;
+        }
+        fn gfxTarget(_: *anyopaque, _: u32) u32 {
+            return 100300;
+        }
+        fn beginGraph(_: *anyopaque, _: hal.QueueHandle, _: *hal.AqlGraph) hal.Error!void {}
+        fn endGraph(_: *anyopaque, _: hal.QueueHandle) hal.Error!void {}
+        fn replayGraph(_: *anyopaque, _: hal.QueueHandle, _: *const hal.AqlGraph, _: ?*hal.Signal) hal.Error!void {}
+        fn sdmaSupported(ctx: *anyopaque, _: u32, lane: hal.SdmaLane) bool {
+            const self: *@This() = @ptrCast(@alignCast(ctx));
+            return self.sdma_ok and lane == .bulk;
+        }
+        fn submitSdmaCopyList(ctx: *anyopaque, _: u32, segs: []const hal.SdmaCopySeg, wait_sigs: []const hal.Signal, done_sig: ?*hal.Signal, opts: hal.SdmaCopyOpts) hal.Error!void {
+            const self: *@This() = @ptrCast(@alignCast(ctx));
+            self.sdma_calls += 1;
+            self.last_lane = opts.lane;
+            self.last_wait_len = wait_sigs.len;
+            self.last_segs_len = @min(segs.len, self.last_segs.len);
+            for (segs[0..self.last_segs_len], 0..) |sg, i| {
+                self.last_segs[i] = sg;
+                const dst: [*]u8 = @ptrFromInt(sg.dst_va);
+                const src: [*]const u8 = @ptrFromInt(sg.src_va);
+                @memcpy(dst[0..@intCast(sg.nbytes)], src[0..@intCast(sg.nbytes)]);
+            }
+            if (done_sig) |ds| ds.host_ptr.?.* = 0;
+        }
+
+        const vtable = hal.DeviceHAL.VTable{
+            .initDevices = initDevices,
+            .deinit = deinitFn,
+            .allocMem = allocMem,
+            .importDmabuf = importDmabuf,
+            .freeMem = freeMem,
+            .enablePeerAccess = enablePeer,
+            .loadHsaco = loadHsaco,
+            .getKernel = getKernel,
+            .createQueue = createQueue,
+            .destroyQueue = destroyQueue,
+            .submitKernel = submitKernel,
+            .submitKernelEx = submitKernelEx,
+            .flushQueue = flushQueue,
+            .submitBarrier = submitBarrier,
+            .waitSignal = waitSignal,
+            .pollSignal = pollSignal,
+            .submitCopyAsync = submitCopyAsync,
+            .submitCopyBatchAsync = submitCopyBatchAsync,
+            .copyH2D = copyH2D,
+            .copyD2H = copyD2H,
+            .allocSignal = allocSignal,
+            .freeSignal = freeSignal,
+            .simdCount = simdCount,
+            .gfxTarget = gfxTarget,
+            .beginGraphCapture = beginGraph,
+            .endGraphCapture = endGraph,
+            .replayGraph = replayGraph,
+            .sdmaSupported = sdmaSupported,
+            .submitSdmaCopyList = submitSdmaCopyList,
+        };
+    };
+
+    var mock = MockSdmaHal{ .allocator = alloc };
+    defer mock.deinit();
+    const dev = hal.DeviceHAL{ .ctx = &mock, .vtable = &MockSdmaHal.vtable };
+
+    var stream = try QsaKvStream.init(alloc, dev, null, .{
+        .num_qsa_layers = 2,
+        .n_host_blocks = 16,
+        .n_ring_slots = 8,
+        .stage_cap_blocks = 16,
+        .block_bytes = 256,
+        .max_items = 4,
+        .skip_mem_available_check = true,
+    });
+    defer stream.deinit();
+    // Compute fallback q_copy is retained even when SDMA is supported.
+    try std.testing.expectEqual(@as(usize, 1), mock.create_q_calls);
+
+    // Seed host blocks {0, 1, 5} with distinct payloads; {0,1} must coalesce into 1 segment, {5} into a 2nd segment.
+    const host_l0: [*]u8 = @ptrFromInt(stream.hostLayerVa(0));
+    @memset(host_l0[0..256], 0x11);
+    @memset(host_l0[256..512], 0x22);
+    @memset(host_l0[5 * 256 .. 6 * 256], 0x55);
+    stream.host_stage_active[0] = 0;
+    stream.host_stage_active[1] = 1;
+    stream.host_stage_active[2] = 5;
+
+    const dummy_kern = hal.KernelDesc{
+        .module_idx = 0,
+        .symbol_ptr = 0,
+        .kernarg_size = 0,
+        .group_segment_size = 0,
+        .private_segment_size = 0,
+        .hidden_offset = null,
+    };
+    try stream.submitLayerStageCopy(dev, dummy_kern, 0, 3, &.{stream.attn_done_sigs[0]}, &stream.stage_done_sigs[0]);
+    try std.testing.expectEqual(@as(usize, 1), mock.sdma_calls);
+    try std.testing.expectEqual(@as(usize, 0), mock.kernel_calls);
+    try std.testing.expectEqual(hal.SdmaLane.bulk, mock.last_lane);
+    try std.testing.expectEqual(@as(usize, 1), mock.last_wait_len);
+    try std.testing.expectEqual(@as(usize, 2), mock.last_segs_len);
+    try std.testing.expectEqual(@as(u64, 512), mock.last_segs[0].nbytes);
+    try std.testing.expectEqual(@as(u64, 256), mock.last_segs[1].nbytes);
+    try std.testing.expectEqual(@as(u64, 1), stream.stats.sdma_stage_copies);
+
+    const stage_p: [*]const u8 = @ptrFromInt(stream.stageVa());
+    try std.testing.expectEqual(@as(u8, 0x11), stage_p[0]);
+    try std.testing.expectEqual(@as(u8, 0x22), stage_p[256]);
+    try std.testing.expectEqual(@as(u8, 0x55), stage_p[512]);
+
+    // Existing SDMA stream falls back cleanly to its retained compute queue once SDMA becomes unavailable.
+    mock.sdma_ok = false;
+    try stream.submitLayerStageCopy(dev, dummy_kern, 0, 2, &.{}, &stream.stage_done_sigs[0]);
+    try std.testing.expectEqual(@as(usize, 1), mock.kernel_calls);
+
+    // Fallback when SDMA is disabled/unavailable at init time.
+    var fb_stream = try QsaKvStream.init(alloc, dev, null, .{
+        .num_qsa_layers = 2,
+        .n_host_blocks = 16,
+        .n_ring_slots = 8,
+        .stage_cap_blocks = 16,
+        .block_bytes = 256,
+        .max_items = 4,
+        .skip_mem_available_check = true,
+    });
+    defer fb_stream.deinit();
+    try std.testing.expectEqual(@as(usize, 2), mock.create_q_calls);
+    try fb_stream.submitLayerStageCopy(dev, dummy_kern, 0, 2, &.{}, &fb_stream.stage_done_sigs[0]);
+    try std.testing.expectEqual(@as(usize, 2), mock.kernel_calls);
 }

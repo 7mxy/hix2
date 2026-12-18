@@ -538,3 +538,122 @@ test "KvPager high_water bound tracks slot ownership across bind/truncate/free" 
         }
     }
 }
+
+test "KvPager.syncTablesToDevice uploads dirty block tables on non-ReBAR HAL" {
+    const MockCopyHal = struct {
+        buf_mem: [4096]u8 = @splat(0),
+        h2d_calls: usize = 0,
+        last_bytes: usize = 0,
+
+        fn uninit(_: *anyopaque, _: []const u32) hal.Error!hal.TopologyInfo {
+            unreachable;
+        }
+        fn noop(_: *anyopaque) void {}
+        fn allocMem(ctx: *anyopaque, dev: u32, bytes: usize, kind: hal.MemKind) hal.Error!hal.GpuBuf {
+            const self: *@This() = @ptrCast(@alignCast(ctx));
+            return .{
+                .va = @intFromPtr(&self.buf_mem),
+                .size = @min(bytes, self.buf_mem.len),
+                .handle = 1,
+                .host_ptr = null, // non-ReBAR -> copyH2D (SDMA in KfdAql)
+                .kind = kind,
+                .dev_idx = dev,
+            };
+        }
+        fn imp(_: *anyopaque, _: u32, _: i32, _: usize) hal.Error!hal.GpuBuf {
+            unreachable;
+        }
+        fn freeMem(_: *anyopaque, _: hal.GpuBuf) void {}
+        fn peer(_: *anyopaque, _: u32, _: u32, _: hal.GpuBuf) hal.Error!u64 {
+            unreachable;
+        }
+        fn load(_: *anyopaque, _: u32, _: []const u8) hal.Error!hal.ModuleHandle {
+            unreachable;
+        }
+        fn kern(_: *anyopaque, _: hal.ModuleHandle, _: [:0]const u8) hal.Error!hal.KernelDesc {
+            unreachable;
+        }
+        fn cq(_: *anyopaque, _: u32, _: hal.QueuePriority) hal.Error!hal.QueueHandle {
+            unreachable;
+        }
+        fn dq(_: *anyopaque, _: hal.QueueHandle) void {}
+        fn sk(_: *anyopaque, _: hal.QueueHandle, _: hal.KernelDesc, _: [3]u32, _: [3]u32, _: u32, _: []const u8, _: ?*hal.Signal) hal.Error!void {}
+        fn ske(_: *anyopaque, _: hal.QueueHandle, _: hal.KernelDesc, _: [3]u32, _: [3]u32, _: u32, _: []const u8, _: ?*hal.Signal, _: hal.DispatchOpts) hal.Error!void {}
+        fn fq(_: *anyopaque, _: hal.QueueHandle) void {}
+        fn sb(_: *anyopaque, _: hal.QueueHandle, _: []const hal.Signal, _: ?*hal.Signal) hal.Error!void {}
+        fn ws(_: *anyopaque, _: hal.QueueHandle, _: *hal.Signal, _: u64) hal.Error!void {}
+        fn ps(_: *anyopaque, _: *const hal.Signal) bool {
+            return true;
+        }
+        fn sca(_: *anyopaque, _: hal.QueueHandle, _: u64, _: u64, _: usize, _: ?*hal.Signal) hal.Error!void {}
+        fn scba(_: *anyopaque, _: hal.QueueHandle, _: u64, _: u64, _: u32, _: ?*hal.Signal) hal.Error!void {}
+        fn h2d(ctx: *anyopaque, buf: hal.GpuBuf, off: usize, src: []const u8) hal.Error!void {
+            const self: *@This() = @ptrCast(@alignCast(ctx));
+            self.h2d_calls += 1;
+            self.last_bytes = src.len;
+            const dst: [*]u8 = @ptrFromInt(buf.va);
+            @memcpy(dst[off .. off + src.len], src);
+        }
+        fn d2h(_: *anyopaque, _: []u8, _: hal.GpuBuf, _: usize) hal.Error!void {}
+        fn asig(_: *anyopaque, _: u32) hal.Error!hal.Signal {
+            unreachable;
+        }
+        fn fsig(_: *anyopaque, _: u32, _: hal.Signal) void {}
+        fn simd(_: *anyopaque, _: u32) u32 {
+            return 144;
+        }
+        fn gfx(_: *anyopaque, _: u32) u32 {
+            return 100300;
+        }
+        fn bg(_: *anyopaque, _: hal.QueueHandle, _: *hal.AqlGraph) hal.Error!void {}
+        fn eg(_: *anyopaque, _: hal.QueueHandle) hal.Error!void {}
+        fn rg(_: *anyopaque, _: hal.QueueHandle, _: *const hal.AqlGraph, _: ?*hal.Signal) hal.Error!void {}
+
+        const vtable = hal.DeviceHAL.VTable{
+            .initDevices = uninit,
+            .deinit = noop,
+            .allocMem = allocMem,
+            .importDmabuf = imp,
+            .freeMem = freeMem,
+            .enablePeerAccess = peer,
+            .loadHsaco = load,
+            .getKernel = kern,
+            .createQueue = cq,
+            .destroyQueue = dq,
+            .submitKernel = sk,
+            .submitKernelEx = ske,
+            .flushQueue = fq,
+            .submitBarrier = sb,
+            .waitSignal = ws,
+            .pollSignal = ps,
+            .submitCopyAsync = sca,
+            .submitCopyBatchAsync = scba,
+            .copyH2D = h2d,
+            .copyD2H = d2h,
+            .allocSignal = asig,
+            .freeSignal = fsig,
+            .simdCount = simd,
+            .gfxTarget = gfx,
+            .beginGraphCapture = bg,
+            .endGraphCapture = eg,
+            .replayGraph = rg,
+        };
+    };
+
+    var mock = MockCopyHal{};
+    const dev = hal.DeviceHAL{ .ctx = &mock, .vtable = &MockCopyHal.vtable };
+    var arena = try ArenaMod.VramArena.init(dev, 0, 4096, .device_cached);
+    defer arena.deinit(dev);
+
+    const specs = [_]KvLayerSpec{.{ .window = 0 }};
+    var pager = try KvPager.initEx(std.testing.allocator, dev, &arena, .int8_per32, &specs, 1, 8, 64, 1, 32, false);
+    defer pager.deinit();
+
+    const h2d_before = mock.h2d_calls;
+    const phys = try pager.ensureSlot(0, 0, 0);
+    try pager.syncTablesToDevice(dev, &arena);
+    try std.testing.expectEqual(h2d_before + 1, mock.h2d_calls);
+    const bt_slice = pager.block_table_slices[0];
+    const uploaded_word = std.mem.readInt(u32, mock.buf_mem[bt_slice.offset..][0..4], .little);
+    try std.testing.expectEqual(phys, uploaded_word);
+}

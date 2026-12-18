@@ -314,6 +314,36 @@ pub const Qwen4Engine = struct {
         return self.mega_worker != null and self.supportsMegakernelModel();
     }
 
+    pub fn resolveMixedPrefillBudget(
+        enforce_zero_eager_decode: bool,
+        mixed_prefill_override: u32,
+        policy: *const chunk_policy.MixedBatchPolicy,
+        n_decode: usize,
+        max_chunk: u32,
+        cur_budget: usize,
+    ) usize {
+        if (mixed_prefill_override > 0) {
+            const ovr = @as(usize, mixed_prefill_override);
+            return if (enforce_zero_eager_decode) @min(ovr, @as(usize, max_chunk)) else @min(cur_budget, ovr);
+        }
+        if (enforce_zero_eager_decode) {
+            // Under enforce_zero_eager_decode, decode and prefill run in alternating isolated
+            // steps; chunks > 16 push combined decode+prefill cycle latency past 100ms and
+            // cause ITL stalls, so clamp alternating prefill budget to <= 16 unless overridden.
+            return @min(@min(cur_budget, policy.prefillBudget(n_decode)), @as(usize, 16));
+        }
+        return @min(cur_budget, policy.prefillBudget(n_decode));
+    }
+
+    pub fn sortStepCandsBySlot(cands: []types.StepCandidate) void {
+        if (cands.len <= 1) return;
+        std.mem.sortUnstable(types.StepCandidate, cands, {}, struct {
+            fn lessThan(_: void, a: types.StepCandidate, b: types.StepCandidate) bool {
+                return a.slot_idx < b.slot_idx;
+            }
+        }.lessThan);
+    }
+
     pub fn slotVerifyMegaEligible(sl: *const types.Qwen4SeqSlot, compress_ratio: u32) bool {
         return sl.processed_pos >= forward.mropeTableEndPos(sl.mrope_pos.len, compress_ratio) and
             sl.processed_pos >= sl.prompt_len and
@@ -3438,11 +3468,14 @@ pub const Qwen4Engine = struct {
         }
         var n_decode = n_cand;
         if (n_decode > 0) {
-            const prefill_cap: usize = if (self.mixed_prefill_override > 0)
-                @as(usize, self.mixed_prefill_override)
-            else
-                self.mixed_policy.prefillBudget(n_decode);
-            budget = @min(budget, if (self.cfg.enforce_zero_eager_decode) @min(prefill_cap, @as(usize, 16)) else prefill_cap);
+            budget = resolveMixedPrefillBudget(
+                self.cfg.enforce_zero_eager_decode,
+                self.mixed_prefill_override,
+                &self.mixed_policy,
+                n_decode,
+                self.cfg.max_chunk,
+                budget,
+            );
         }
 
         var has_mm_prefill = false;
@@ -3512,11 +3545,14 @@ pub const Qwen4Engine = struct {
         if (self.cfg.enforce_zero_eager_decode and n_decode > 0 and n_slots > 0) {
             self.strict_decode_cursor = (last_dec_slot + 1) % n_slots;
         }
+        if (n_decode > 1) {
+            sortStepCandsBySlot(self.batch_cands[0..n_decode]);
+        }
 
         const will_run_sync_spec = (pf_toks_this_step == 0) and
             ((self.solospec != null and n_decode == 1) or
-            (self.dflash2 != null and n_decode == 1) or
-            (self.mtp != null and n_decode >= 1));
+                (self.dflash2 != null and n_decode == 1) or
+                (self.mtp != null and n_decode >= 1));
         if (retired_any and self.deltas.items.len > 0 and will_run_sync_spec) {
             return true;
         }
@@ -4096,4 +4132,47 @@ test "Qwen4Engine.slotVerifyMegaEligible gates multimodal mRoPE table and rope_d
     try std.testing.expect(!Qwen4Engine.slotVerifyMegaEligible(&sl, 4));
     sl.processed_pos = 8;
     try std.testing.expect(Qwen4Engine.slotVerifyMegaEligible(&sl, 4));
+}
+
+test "mixed prefill budget clamps strict alternating prefill <=16 while keeping override and eager paths larger" {
+    var policy = chunk_policy.MixedBatchPolicy.init(.{
+        .cu_count = 72,
+        .tp_world = 4,
+        .tile_bm = 32,
+        .min_fast_m = 64,
+        .init_fast_m = 128,
+        .fast_path_max_m = 256,
+        .max_chunk = 512,
+        .target_mixed_itl_ms = 55.0,
+    });
+
+    // Under enforce_zero_eager_decode=true with no explicit override, alternating prefill
+    // steps clamp to <= 16 tokens to avoid >100ms ITL stalls during mixed prefill/decode.
+    const cap_c4 = Qwen4Engine.resolveMixedPrefillBudget(true, 0, &policy, 4, 512, 508);
+    try std.testing.expectEqual(@as(usize, 16), cap_c4);
+
+    // Explicit override (HIX2_QWEN4_MIXED_PREFILL_CHUNK / --mixed-prefill-chunk) bypasses <=16 clamp.
+    const cap_ovr = Qwen4Engine.resolveMixedPrefillBudget(true, 64, &policy, 4, 512, 508);
+    try std.testing.expectEqual(@as(usize, 64), cap_ovr);
+
+    // Eager mixed mode uses policy.prefillBudget(n_decode) without the <=16 alternating clamp.
+    const cap_eager = Qwen4Engine.resolveMixedPrefillBudget(false, 0, &policy, 4, 512, 508);
+    try std.testing.expectEqual(policy.prefillBudget(4), cap_eager);
+    try std.testing.expect(cap_eager + 4 == policy.mixedTotalCap(4));
+
+    // Strict serve config check: pure decode steps still require zero-eager.
+    const strict_cfg = types.Qwen4EngineConfig{ .enable_graphs = true, .enforce_zero_eager_decode = true };
+    try std.testing.expect(strict_cfg.enforce_zero_eager_decode);
+    try std.testing.expect(strict_cfg.enable_graphs);
+
+    // Slot sorting keeps decode batch ordering invariant across cursor rotations.
+    var cands = [_]types.StepCandidate{
+        .{ .slot_idx = 3, .req_id = 30, .pos_start = 10, .len = 1, .is_decode = true, .is_last = false, .do_sample = true, .sampling = .{} },
+        .{ .slot_idx = 0, .req_id = 10, .pos_start = 20, .len = 1, .is_decode = true, .is_last = false, .do_sample = true, .sampling = .{} },
+        .{ .slot_idx = 2, .req_id = 20, .pos_start = 30, .len = 1, .is_decode = true, .is_last = false, .do_sample = true, .sampling = .{} },
+    };
+    Qwen4Engine.sortStepCandsBySlot(&cands);
+    try std.testing.expectEqual(@as(usize, 0), cands[0].slot_idx);
+    try std.testing.expectEqual(@as(usize, 2), cands[1].slot_idx);
+    try std.testing.expectEqual(@as(usize, 3), cands[2].slot_idx);
 }

@@ -363,7 +363,17 @@ extern "C" __global__ __launch_bounds__(256)
 void hix2_qwen4_qsa_attn_f16(Hix2Qwen4QsaAttnArgs args) {
     const uint32_t t = static_cast<uint32_t>(blockIdx.x);
     const uint32_t kh = static_cast<uint32_t>(blockIdx.y);
-    if (t >= args.m_tokens || kh >= args.num_kv_heads || args.head_dim != 256u || args.num_kv_heads == 0u) return;
+    if (kh >= args.num_kv_heads || args.head_dim != 256u || args.num_kv_heads == 0u) return;
+    if (t >= args.m_tokens) {
+        const uint32_t gqa = args.num_q_heads / args.num_kv_heads;
+        const uint32_t tid = static_cast<uint32_t>(threadIdx.x);
+        G_PTR(uint16_t) out_t = reinterpret_cast<G_PTR(uint16_t)>(args.out_va) +
+            (static_cast<uint64_t>(t) * args.num_q_heads + static_cast<uint64_t>(kh) * gqa) * 256u;
+        for (uint32_t qh = 0u; qh < gqa; ++qh) {
+            out_t[static_cast<uint64_t>(qh) * 256u + tid] = 0u;
+        }
+        return;
+    }
 
     hix2_qwen4_qsa_attn_core<false>(
         t, kh, 0u, 1u,
@@ -394,7 +404,12 @@ extern "C" __global__ __launch_bounds__(128)
 void hix2_qwen4_qsa_attn_reduce_f16(Hix2Qwen4QsaAttnReduceArgs args) {
     const uint32_t t = static_cast<uint32_t>(blockIdx.x);
     const uint32_t h = static_cast<uint32_t>(blockIdx.y);
-    if (t >= args.m_tokens || h >= args.num_q_heads || args.head_dim != 256u) return;
+    if (h >= args.num_q_heads || args.head_dim != 256u) return;
+    if (t >= args.m_tokens) {
+        const uint64_t q_off = (static_cast<uint64_t>(t) * args.num_q_heads + h) * 256u;
+        reinterpret_cast<G_PTR(uint32_t)>(args.out_va + q_off * 2ull)[static_cast<uint32_t>(threadIdx.x)] = 0u;
+        return;
+    }
 
     const uint32_t tid = static_cast<uint32_t>(threadIdx.x);
     const uint32_t S = args.num_splits;

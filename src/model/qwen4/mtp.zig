@@ -62,6 +62,7 @@ pub const MtpChainGraphCache = aql_graph.AqlGraphCache(MtpChainGraphKey, 16, MTP
 pub const MtpBatchItem = struct {
     sl_idx: usize,
     tokens: []const u32,
+    active_len: u32 = 0,
     target_s_vas: ?[abi.HIX2_TP_MAX_WORLD]u64 = null,
     pos_start: u32,
     do_sample: bool = true,
@@ -347,7 +348,7 @@ pub const MtpRankRuntime = struct {
         const i_comp: usize = @max(@as(usize, 1), @as(usize, @intCast(mc.indexer_compress_ratio)));
         const i_d: usize = @intCast(mc.indexer_head_dim);
         const max_slots: usize = @max(@as(usize, 1), cfg.max_active_seqs);
-        const max_verify_rows_cap: usize = @max(MAX_VERIFY_ROWS, @min(@as(usize, 32), max_slots * MAX_VERIFY_ROWS));
+        const max_verify_rows_cap: usize = @max(MAX_VERIFY_ROWS, @min(@as(usize, 64), max_slots * MAX_VERIFY_ROWS));
         const max_chunk: usize = @max(max_verify_rows_cap, @as(usize, cfg.max_chunk));
         const max_seq: usize = @intCast(cfg.max_seq_len);
         const num_blks_per_seq: usize = (max_seq + RadixMod.BLOCK_SIZE - 1) / RadixMod.BLOCK_SIZE + 2;
@@ -413,10 +414,12 @@ pub const MtpRankRuntime = struct {
             }
         }
 
-        const total_snap_pools: usize = @max(
+        const min_snap_pools: usize = @max(
             @max(NUM_BANK_POOLS, max_slots),
             if (cfg.enable_megakernel and abi.HIX2_QWEN4_VERIFY_BANKS > 1) abi.HIX2_QWEN4_VERIFY_BANKS - 1 else 0,
         );
+        const batched_bank_pools: usize = @min(max_slots, forward.MAX_BANKED_VERIFY_BATCH) * 4;
+        var total_snap_pools: usize = @max(min_snap_pools, batched_bank_pools);
         const sz_norm_emb = max_chunk * H * 2;
         const sz_norm_hid = max_chunk * HCH * 2;
         const sz_fc_emb = max_chunk * H * 2;
@@ -432,8 +435,8 @@ pub const MtpRankRuntime = struct {
         const sz_q4_part = 256 * 4;
         const cooldown_s_sz = COOLDOWN_S_CAP * HCH * 2;
 
-        var arena_bytes: usize = 64 * 1024 + kv_arena_bytes +
-            total_snap_pools * (std.mem.alignForward(usize, @max(fixed_snap_stride, 64), 256) + 256);
+        const pool_stride_bytes: usize = std.mem.alignForward(usize, @max(fixed_snap_stride, 64), 256) + 256;
+        var base_arena_bytes: usize = 64 * 1024 + kv_arena_bytes;
         const slices_sz = [_]usize{
             sz_norm_emb,
             sz_norm_hid,
@@ -453,12 +456,18 @@ pub const MtpRankRuntime = struct {
             sz_q4_part,
             sz_q4_part,
         };
-        for (slices_sz) |sz| arena_bytes += std.mem.alignForward(usize, @max(sz, 64), 256) + 256;
-        arena_bytes += max_slots * (std.mem.alignForward(usize, ring_sz, 256) * 2 +
+        for (slices_sz) |sz| base_arena_bytes += std.mem.alignForward(usize, @max(sz, 64), 256) + 256;
+        base_arena_bytes += max_slots * (std.mem.alignForward(usize, ring_sz, 256) * 2 +
             std.mem.alignForward(usize, comp_sz, 256) +
             std.mem.alignForward(usize, cooldown_s_sz, 256) + 1280);
 
-        var arena = try arena_mod.VramArena.init(device, dev_idx, arena_bytes, mem_kind);
+        var arena = arena_mod.VramArena.init(device, dev_idx, base_arena_bytes + total_snap_pools * pool_stride_bytes, mem_kind) catch |err| blk_arena: {
+            if (err == error.OutOfMemory and total_snap_pools > min_snap_pools) {
+                total_snap_pools = min_snap_pools;
+                break :blk_arena try arena_mod.VramArena.init(device, dev_idx, base_arena_bytes + total_snap_pools * pool_stride_bytes, mem_kind);
+            }
+            return err;
+        };
         errdefer arena.deinit(device);
 
         const norm_emb = try arena.alloc(@max(sz_norm_emb, 64), 256);
@@ -547,7 +556,7 @@ pub const MtpRankRuntime = struct {
         const snap_descs_host = try allocator.alloc(abi.Hix2BatchCopyDesc, snap_desc_region_cap);
         errdefer allocator.free(snap_descs_host);
 
-        const aux_descs_cap = AUX_DESC_SLOTS + 2 * max_slots;
+        const aux_descs_cap = AUX_DESC_SLOTS + 3 * max_slots;
         const aux_descs_buf = try device.allocMem(dev_idx, aux_descs_cap * @sizeOf(abi.Hix2BatchCopyDesc), .host_pinned);
         errdefer device.freeMem(aux_descs_buf);
 
@@ -631,6 +640,29 @@ pub const MtpRankRuntime = struct {
         if (self.qsa_kvstream) |*mqs| mqs.deinit();
         self.kv_pager.deinit();
         self.arena.deinit(device);
+    }
+
+    pub fn prepareZeroCopyDescEx(
+        self: *MtpRankRuntime,
+        device: hal.DeviceHAL,
+        slot_idx: usize,
+        addr_va: u64,
+        do_sfence: bool,
+    ) !void {
+        std.debug.assert(slot_idx < self.aux_descs_cap);
+        const desc = abi.Hix2BatchCopyDesc{
+            .src_va = addr_va,
+            .dst_va = addr_va,
+            .count_u32 = 0,
+            .pad = 0,
+        };
+        const off = slot_idx * @sizeOf(abi.Hix2BatchCopyDesc);
+        if (self.aux_descs_buf.host_ptr) |hp| {
+            @memcpy(hp[off .. off + @sizeOf(abi.Hix2BatchCopyDesc)], std.mem.asBytes(&desc));
+            if (do_sfence) asm volatile ("sfence" ::: .{ .memory = true });
+        } else {
+            try device.copyH2D(self.aux_descs_buf, off, std.mem.asBytes(&desc));
+        }
     }
 
     pub fn prepareD2DCopyDescEx(
@@ -1448,6 +1480,7 @@ pub const MtpRuntime = struct {
         sl_idx: usize,
         toff: u64,
         len_i: u32,
+        pad_len_i: u32,
         pos_start: u32,
         m_tot: u32,
         qsa_kv_va: u64,
@@ -1461,6 +1494,7 @@ pub const MtpRuntime = struct {
         graph: ?*aql_graph.AqlGraph,
         patch_idx: u16,
         opts_idx: u32,
+        record_tok_len_patch: bool,
     ) !void {
         const mc = &engine.w.mc;
         const mw = &(rk.w.mtp.?);
@@ -1501,12 +1535,22 @@ pub const MtpRuntime = struct {
         if (len_i > 4 and !capturing and i_h == 4 and i_d == 128) {
             try engine.device.submitKernelEx(rk.q, rk.k.qsa_idx_prep_prefill, .{ len_i, 1, 1 }, .{ 128, 1, 1 }, 0, std.mem.asBytes(&ipa), null, prep_opts);
         } else {
-            try engine.device.submitKernelEx(rk.q, rk.k.qsa_idx_prep, .{ len_i, i_h + 1, 1 }, .{ 128, 1, 1 }, 0, std.mem.asBytes(&ipa), null, prep_opts);
-            if (graph) |gc| try gc.recordPatch(patch_idx, @offsetOf(abi.Hix2Qwen4QsaIdxPrepArgs, "pos_start"), .pos_u32);
+            try engine.device.submitKernelEx(rk.q, rk.k.qsa_idx_prep, .{ pad_len_i, i_h + 1, 1 }, .{ 128, 1, 1 }, 0, std.mem.asBytes(&ipa), null, prep_opts);
+            if (graph) |gc| {
+                try gc.recordPatch(patch_idx, @offsetOf(abi.Hix2Qwen4QsaIdxPrepArgs, "pos_start"), .pos_u32);
+                if (record_tok_len_patch) {
+                    try gc.recordPatch(patch_idx, @offsetOf(abi.Hix2Qwen4QsaIdxPrepArgs, "m_tokens"), .tok_len_u32);
+                }
+            }
         }
         if (!(len_i > 4 and !capturing and ((pos_start + len_i) % i_comp) == 0)) {
             try engine.device.submitKernelEx(rk.q, rk.k.qsa_idx_ring_commit, .{ 1, 1, 1 }, .{ 128, 1, 1 }, 0, std.mem.asBytes(&ipa), null, q_par);
-            if (graph) |gc| try gc.recordPatch(patch_idx, @offsetOf(abi.Hix2Qwen4QsaIdxPrepArgs, "pos_start"), .pos_u32);
+            if (graph) |gc| {
+                try gc.recordPatch(patch_idx, @offsetOf(abi.Hix2Qwen4QsaIdxPrepArgs, "pos_start"), .pos_u32);
+                if (record_tok_len_patch) {
+                    try gc.recordPatch(patch_idx, @offsetOf(abi.Hix2Qwen4QsaIdxPrepArgs, "m_tokens"), .tok_len_u32);
+                }
+            }
         }
 
         const qpa = abi.Hix2Qwen4QsaPrepArgs{
@@ -1537,14 +1581,20 @@ pub const MtpRuntime = struct {
             .kv_stream_blocks = qsa_stream_blocks,
             .kv_stream_slots = qsa_stream_slots,
         };
-        try engine.device.submitKernelEx(rk.q, rk.k.qsa_prep, .{ len_i, h_q + h_kv, 1 }, .{ 128, 1, 1 }, 0, std.mem.asBytes(&qpa), null, q_par);
-        if (graph) |gc| try gc.recordPatch(patch_idx, @offsetOf(abi.Hix2Qwen4QsaPrepArgs, "pos_start"), .pos_u32);
+        try engine.device.submitKernelEx(rk.q, rk.k.qsa_prep, .{ pad_len_i, h_q + h_kv, 1 }, .{ 128, 1, 1 }, 0, std.mem.asBytes(&qpa), null, q_par);
+        if (graph) |gc| {
+            try gc.recordPatch(patch_idx, @offsetOf(abi.Hix2Qwen4QsaPrepArgs, "pos_start"), .pos_u32);
+            if (record_tok_len_patch) {
+                try gc.recordPatch(patch_idx, @offsetOf(abi.Hix2Qwen4QsaPrepArgs, "m_tokens"), .tok_len_u32);
+            }
+        }
 
         const seq_len_total: u32 = pos_start + len_i;
         if (!kv_only_prefill and forward.qsaUseSparseForSeqLen(seq_len_total, eff_budget, i_comp, util.env.getQsaSharedTopkEnabled())) {
             const topk_toff: u64 = if (tail_sample_only) @as(u64, m_tot - 1) else toff;
             const topk_pos: u32 = if (tail_sample_only) (pos_start + m_tot - 1) else pos_start;
             const topk_len: u32 = if (tail_sample_only) 1 else len_i;
+            const topk_grid_len: u32 = if (tail_sample_only) 1 else pad_len_i;
             const tka = abi.Hix2Qwen4QsaIdxTopkArgs{
                 .q_idx_va = rk.scratch.qsa_idx_q.va + topk_toff * @as(u64, i_h * i_d) * 2,
                 .k_comp_va = rr.idx_k_comp[sl_idx].va,
@@ -1571,10 +1621,13 @@ pub const MtpRuntime = struct {
                 }
                 try engine.device.submitKernelEx(rk.q, rk.k.qsa_idx_topk_select, .{ topk_len, 1, 1 }, .{ 256, 1, 1 }, 0, std.mem.asBytes(&tka), null, if (n_vis_max > max_sel) q_pipe else q_par);
             } else {
-                try engine.device.submitKernelEx(rk.q, rk.k.qsa_idx_topk, .{ topk_len, 1, 1 }, .{ 256, 1, 1 }, 0, std.mem.asBytes(&tka), null, prep_opts);
+                try engine.device.submitKernelEx(rk.q, rk.k.qsa_idx_topk, .{ topk_grid_len, 1, 1 }, .{ 256, 1, 1 }, 0, std.mem.asBytes(&tka), null, prep_opts);
                 if (graph) |gc| {
                     try gc.recordPatch(patch_idx, @offsetOf(abi.Hix2Qwen4QsaIdxTopkArgs, "pos_start"), if (tail_sample_only) .last_pos_u32 else .pos_u32);
                     try gc.recordPatch(patch_idx, @offsetOf(abi.Hix2Qwen4QsaIdxTopkArgs, "seq_len_total"), .seq_len_u32);
+                    if (record_tok_len_patch and !tail_sample_only) {
+                        try gc.recordPatch(patch_idx, @offsetOf(abi.Hix2Qwen4QsaIdxTopkArgs, "m_tokens"), .tok_len_u32);
+                    }
                 }
             }
         }
@@ -1832,12 +1885,14 @@ pub const MtpRuntime = struct {
         var end_step_arr: [256]usize = undefined;
         std.debug.assert(items.len <= pos_step_arr.len);
         for (items, 0..) |it, bi| {
+            const pad_len_i: u32 = @intCast(it.tokens.len);
+            const active_len_i: u32 = if (it.active_len > 0) @min(it.active_len, pad_len_i) else pad_len_i;
             engine.batch_tok_offs[bi] = m_tot;
-            m_tot += @intCast(it.tokens.len);
+            m_tot += pad_len_i;
             pos_step_arr[bi] = it.pos_start;
-            len_step_arr[bi] = @intCast(it.tokens.len);
+            len_step_arr[bi] = active_len_i;
             slot_step_arr[bi] = it.sl_idx;
-            end_step_arr[bi] = it.pos_start + @as(u32, @intCast(it.tokens.len));
+            end_step_arr[bi] = it.pos_start + active_len_i;
             if (it.do_sample) {
                 n_sample += 1;
                 if (it.sampling.temperature > 0.0) any_stoch = true;
@@ -1878,8 +1933,8 @@ pub const MtpRuntime = struct {
             const rk = engine.rankAt(r);
             const rr = &self.ranks[r];
             if (!skip_kv_sync) {
-                for (items) |it| {
-                    try rr.kv_pager.ensureRangeAllLayers(it.sl_idx, it.pos_start, it.tokens.len);
+                for (items, 0..) |it, bi| {
+                    try rr.kv_pager.ensureRangeAllLayers(it.sl_idx, it.pos_start, len_step_arr[bi]);
                 }
                 try rr.kv_pager.syncTablesToDevice(engine.device, &rr.arena);
             }
@@ -2026,13 +2081,13 @@ pub const MtpRuntime = struct {
                             AUX_DESC_SLOTS + items.len + bi,
                             src_va_i,
                             dst_va_i,
-                            it.tokens.len * HCH * 2,
+                            @as(usize, len_step_arr[bi]) * HCH * 2,
                             false,
                         );
                     }
                 }
                 for (items, 0..) |it, bi| {
-                    const last_off_i: u64 = (@as(u64, engine.batch_tok_offs[bi]) + @as(u64, it.tokens.len) - 1) * @as(u64, HCH) * 2;
+                    const last_off_i: u64 = (@as(u64, engine.batch_tok_offs[bi]) + @as(u64, len_step_arr[bi]) - 1) * @as(u64, HCH) * 2;
                     try rr.prepareD2DCopyDescEx(
                         engine.device,
                         AUX_DESC_SLOTS + bi,
@@ -2041,6 +2096,24 @@ pub const MtpRuntime = struct {
                         HCH * 2,
                         false,
                     );
+                    const pad_last_off_i: u64 = (@as(u64, engine.batch_tok_offs[bi]) + @as(u64, it.tokens.len) - 1) * @as(u64, HCH) * 2;
+                    if (len_step_arr[bi] < it.tokens.len) {
+                        try rr.prepareD2DCopyDescEx(
+                            engine.device,
+                            AUX_DESC_SLOTS + 2 * items.len + bi,
+                            rk.scratch.s_hat.va + last_off_i,
+                            rk.scratch.s_hat.va + pad_last_off_i,
+                            HCH * 2,
+                            false,
+                        );
+                    } else {
+                        try rr.prepareZeroCopyDescEx(
+                            engine.device,
+                            AUX_DESC_SLOTS + 2 * items.len + bi,
+                            rk.scratch.s_hat.va,
+                            false,
+                        );
+                    }
                 }
                 if (rr.aux_descs_buf.host_ptr != null) need_sfence = true;
             }
@@ -2124,12 +2197,13 @@ pub const MtpRuntime = struct {
                 g_key.slots[bi] = @intCast(it.sl_idx);
                 g_key.tok_lens[bi] = @intCast(it.tokens.len);
                 if (it.do_sample) g_key.sample_mask |= @as(u32, 1) << @intCast(bi);
-                const len_i: u32 = @intCast(it.tokens.len);
+                const pad_len_i: u32 = @intCast(it.tokens.len);
+                const len_i: u32 = len_step_arr[bi];
                 const seq_len_total_i: u32 = it.pos_start + len_i;
                 const use_sparse_i: u32 = if (forward.qsaUseSparseForSeqLen(seq_len_total_i, eff_budget, i_comp, util.env.getQsaSharedTopkEnabled())) 1 else 0;
                 if (use_sparse_i != 0) g_key.sparse_mask |= @as(u32, 1) << @intCast(bi);
                 const span_i: u32 = if (use_sparse_i != 0) @min(seq_len_total_i, eff_budget) else seq_len_total_i;
-                const attn_len_i: u32 = if (tail_sample_only) 1 else len_i;
+                const attn_len_i: u32 = if (tail_sample_only) 1 else pad_len_i;
                 const can_split_i = (attn_len_i <= engine.max_split_toks) and
                     ((attn_len_i <= MAX_VERIFY_ROWS and span_i >= 128) or
                         (attn_len_i > MAX_VERIFY_ROWS and prefill_heuristics.computeAttnSplits(cu_cnt_g, attn_len_i, 1, h_kv0_g, span_i, 16, 4, @intCast(types.qsa_max_splits)) > 1));
@@ -2272,7 +2346,8 @@ pub const MtpRuntime = struct {
 
                 for (items, 0..) |it, bi| {
                     const toff: u64 = engine.batch_tok_offs[bi];
-                    const len_i: u32 = @intCast(it.tokens.len);
+                    const pad_len_i: u32 = @intCast(it.tokens.len);
+                    const len_i: u32 = len_step_arr[bi];
                     const qsa_bt_va = rr.kv_pager.block_table_slices[0].va + @as(u64, it.sl_idx) * max_blks_per_seq * 4;
                     try submitMtpQsaPrepTopk(
                         engine,
@@ -2281,6 +2356,7 @@ pub const MtpRuntime = struct {
                         it.sl_idx,
                         toff,
                         len_i,
+                        pad_len_i,
                         it.pos_start,
                         m_tot,
                         qsa_kv_va,
@@ -2294,6 +2370,7 @@ pub const MtpRuntime = struct {
                         if (active_capture) &tp_entries[r].graph else null,
                         @intCast(bi),
                         @intCast(bi),
+                        items.len > 1,
                     );
                 }
 
@@ -2341,10 +2418,12 @@ pub const MtpRuntime = struct {
 
                 for (items, 0..) |it, bi| {
                     const toff: u64 = engine.batch_tok_offs[bi];
-                    const len_i: u32 = @intCast(it.tokens.len);
+                    const pad_len_i: u32 = @intCast(it.tokens.len);
+                    const len_i: u32 = len_step_arr[bi];
                     const attn_toff: u64 = if (tail_sample_only) @as(u64, m_tot - 1) else toff;
                     const attn_pos: u32 = if (tail_sample_only) (it.pos_start + m_tot - 1) else it.pos_start;
                     const attn_len: u32 = if (tail_sample_only) 1 else len_i;
+                    const attn_grid_len: u32 = if (tail_sample_only) 1 else pad_len_i;
                     const qsa_bt_va = rr.kv_pager.block_table_slices[0].va + @as(u64, it.sl_idx) * max_blks_per_seq * 4;
                     const attn_bt_va: u64 = if (m_is_stage) rr.qsa_kvstream.?.stageBtVa(0, bi) else qsa_bt_va;
                     const attn_res_va: u64 = if (m_is_stage) 0 else qsa_kv_res_va;
@@ -2382,10 +2461,10 @@ pub const MtpRuntime = struct {
                             try forward.submitQsaAttnReduce(engine, rk, attn_toff, attn_len, 0, n_splits_i, q_pipe);
                         }
                     } else {
-                        const can_split = (attn_len <= engine.max_split_toks) and
-                            ((attn_len <= MAX_VERIFY_ROWS and span >= 128) or
-                                (attn_len > MAX_VERIFY_ROWS and prefill_heuristics.computeAttnSplits(cu_count, attn_len, 1, h_kv, span, 16, 4, @intCast(types.qsa_max_splits)) > 1));
-                        _ = try forward.submitQsaAttnExResPatched(
+                        const can_split = (attn_grid_len <= engine.max_split_toks) and
+                            ((attn_grid_len <= MAX_VERIFY_ROWS and span >= 128) or
+                                (attn_grid_len > MAX_VERIFY_ROWS and prefill_heuristics.computeAttnSplits(cu_count, attn_grid_len, 1, h_kv, span, 16, 4, @intCast(types.qsa_max_splits)) > 1));
+                        _ = try forward.submitQsaAttnExResGridPatched(
                             engine,
                             rk,
                             qsa_kv_va,
@@ -2395,6 +2474,7 @@ pub const MtpRuntime = struct {
                             sel_cnts_va,
                             attn_toff,
                             attn_len,
+                            attn_grid_len,
                             attn_pos,
                             seq_len_total,
                             use_sparse,
@@ -2408,6 +2488,7 @@ pub const MtpRuntime = struct {
                             @intCast(bi),
                             @intCast(items.len),
                             if (tail_sample_only) .last_pos_u32 else .pos_u32,
+                            !tail_sample_only and items.len > 1,
                         );
                     }
                 }
@@ -2431,6 +2512,7 @@ pub const MtpRuntime = struct {
                         try rr.launchD2DCopySlot(engine.device, rk.q, rk.k.batch_copy_u32, 0, HCH * 2, q_pipe);
                     } else {
                         try rr.launchAuxBatchCopy(engine.device, rk.q, rk.k.batch_copy_u32, AUX_DESC_SLOTS, items.len, q_pipe);
+                        try rr.launchAuxBatchCopy(engine.device, rk.q, rk.k.batch_copy_u32, AUX_DESC_SLOTS + 2 * items.len, items.len, q_par);
                     }
                     if (n_sample > 0) {
                         var s_idx: usize = 0;
@@ -3718,6 +3800,7 @@ pub const MtpRuntime = struct {
                         sl_idx,
                         0,
                         1,
+                        1,
                         pos_s,
                         1,
                         qsa_kv_va,
@@ -3731,6 +3814,7 @@ pub const MtpRuntime = struct {
                         &mrc.entries[r].graph,
                         @intCast(s),
                         0,
+                        false,
                     );
 
                     const sel_blks_va = if (use_sparse != 0) rk.scratch.qsa_sel_blocks.va else 0;
@@ -4682,9 +4766,30 @@ pub const MtpRuntime = struct {
     }
 
     /// Runs one batched MTP speculative decode step for `cands.len >= 2` decode slots.
+    pub fn canUseBatchedBankedVerify(
+        enable_graphs: bool,
+        has_qsa_ws: bool,
+        n_slots: usize,
+        max_ver_n: usize,
+        snap_pools_len: usize,
+        all_slots_banked_ok: bool,
+    ) bool {
+        if (!enable_graphs or has_qsa_ws or !all_slots_banked_ok) return false;
+        if (n_slots < 2 or n_slots > forward.MAX_BANKED_VERIFY_BATCH) return false;
+        const bucket = types.verifyBucketLen(max_ver_n);
+        if (bucket <= 1) return false;
+        return snap_pools_len >= n_slots * (bucket - 1);
+    }
+
+    pub fn batchVerifySnapPoolIndex(batch_idx: usize, bucket_ver_n: usize, bank_idx: usize) usize {
+        std.debug.assert(bucket_ver_n > 1);
+        std.debug.assert(bank_idx >= 1 and bank_idx < bucket_ver_n);
+        return batch_idx * (bucket_ver_n - 1) + (bank_idx - 1);
+    }
+
     /// Executes batched chained drafting (`mtpForwardBatch`), batched target verify
-    /// (`forwardBatchVerify`), mismatch-only batched replay (`forwardBatch`), and
-    /// post-commit batched MTP state sync in `1 + (max_k - 1) + (0 or 1) + 1` passes.
+    /// (`forwardBatchVerify`), zero-replay banked state commit (or mismatch-only batched
+    /// replay fallback), and post-commit batched MTP state sync.
     pub fn runBatchDecodeSpecStep(
         self: *MtpRuntime,
         engine: anytype,
@@ -4759,18 +4864,58 @@ pub const MtpRuntime = struct {
             }
         }
 
+        var sorted_cands: [MAX_BATCH_SPEC]types.StepCandidate = undefined;
+        @memcpy(sorted_cands[0..B], cands);
+        std.mem.sortUnstable(types.StepCandidate, sorted_cands[0..B], {}, struct {
+            fn lessThan(_: void, a: types.StepCandidate, b: types.StepCandidate) bool {
+                return a.slot_idx < b.slot_idx;
+            }
+        }.lessThan);
+
         const work = self.batch_work[0..B];
         var m_verify_tot: usize = 0;
         var max_k: usize = 0;
         var any_stoch = false;
-        for (cands, 0..) |c, bi| {
+        var all_slots_banked_ok = engine.cfg.enable_graphs and (engine.qsa_ws == null) and (B <= forward.MAX_BANKED_VERIFY_BATCH);
+        if (all_slots_banked_ok) {
+            for (sorted_cands[0..B]) |c| {
+                if (!slotSupportsBankedVerify(engine, &engine.slots[c.slot_idx])) {
+                    all_slots_banked_ok = false;
+                    break;
+                }
+            }
+        }
+        var min_rank_snap_pools: usize = std.math.maxInt(usize);
+        for (0..w) |r| {
+            min_rank_snap_pools = @min(min_rank_snap_pools, self.ranks[r].snap_pools.len);
+        }
+        if (w == 0) min_rank_snap_pools = 0;
+        const banked_ver_cap: usize = if (all_slots_banked_ok) blk_bv: {
+            const pool_ver_max: usize = 1 + (min_rank_snap_pools / B);
+            var best: usize = 1;
+            for ([_]usize{ 8, 5, 4 }) |cand_b| {
+                if (cand_b <= pool_ver_max and
+                    cand_b <= per_slot_ver_cap and
+                    B * cand_b <= self.max_verify_rows_cap and
+                    B * cand_b <= engine.cfg.max_chunk and
+                    cand_b <= MAX_VERIFY_ROWS)
+                {
+                    best = cand_b;
+                    break;
+                }
+            }
+            break :blk_bv best;
+        } else per_slot_ver_cap;
+        const use_banked_policy: bool = all_slots_banked_ok and (banked_ver_cap >= 4);
+        const eff_slot_ver_cap: usize = if (use_banked_policy) banked_ver_cap else per_slot_ver_cap;
+        for (sorted_cands[0..B], 0..) |c, bi| {
             const sl = &engine.slots[c.slot_idx];
             const ms = &self.slots[c.slot_idx];
             const rem_toks: usize = sl.sampling.max_tokens -| sl.generated_count;
             const rem_seq: usize = engine.cfg.max_seq_len -| (sl.history.items.len + 1);
             const max_room: usize = @min(rem_toks, rem_seq);
-            const raw_k = ms.selectAdaptiveK(@intCast(B), self.max_draft_cap, false, max_room);
-            var k_i: usize = @min(@as(usize, raw_k), per_slot_ver_cap - 1);
+            const raw_k = ms.selectAdaptiveK(@intCast(B), self.max_draft_cap, use_banked_policy, max_room);
+            var k_i: usize = @min(@as(usize, raw_k), eff_slot_ver_cap - 1);
             var ver_n: usize = k_i + 1;
 
             if (engine.kv_pager) |_| {
@@ -4811,6 +4956,30 @@ pub const MtpRuntime = struct {
         }
         if (m_verify_tot == 0 or m_verify_tot > self.max_verify_rows_cap or m_verify_tot > engine.cfg.max_chunk) {
             return false;
+        }
+
+        const raw_max_ver_n: usize = max_k + 1;
+        const raw_bucket_ver_n: usize = types.verifyBucketLen(raw_max_ver_n);
+        const fits_bucket_cap: bool = (B * raw_bucket_ver_n <= self.max_verify_rows_cap) and
+            (B * raw_bucket_ver_n <= engine.cfg.max_chunk) and
+            (raw_bucket_ver_n <= MAX_VERIFY_ROWS);
+        const use_banked_batch: bool = fits_bucket_cap and canUseBatchedBankedVerify(
+            engine.cfg.enable_graphs,
+            engine.qsa_ws != null,
+            B,
+            raw_max_ver_n,
+            min_rank_snap_pools,
+            all_slots_banked_ok,
+        );
+        const bucket_ver_n: usize = if (use_banked_batch or (fits_bucket_cap and engine.cfg.enable_graphs and raw_max_ver_n == 1))
+            raw_bucket_ver_n
+        else
+            0;
+        if (bucket_ver_n > 0) {
+            for (work, 0..) |*bw, bi| {
+                bw.verify_tok_off = bi * bucket_ver_n;
+            }
+            m_verify_tot = B * bucket_ver_n;
         }
 
         if (any_stoch) {
@@ -4857,7 +5026,7 @@ pub const MtpRuntime = struct {
                 if (bw.k_draft <= 1) continue;
                 prep_items[n_prep] = .{
                     .sl_idx = bw.sl.slot_idx,
-                    .tokens = prep_dummy_toks[0 .. bw.k_draft - 1],
+                    .tokens = prep_dummy_toks[0 .. max_k - 1],
                     .pos_start = @intCast(bw.pos_before - self.slots[bw.sl.slot_idx].pos_offset),
                     .do_sample = false,
                     .sampling = bw.sl.sampling,
@@ -4877,10 +5046,11 @@ pub const MtpRuntime = struct {
             for (1..max_k) |di| {
                 var n_active: usize = 0;
                 for (work, 0..) |*bw, bi| {
-                    if (di >= bw.k_draft) continue;
+                    if (bw.k_draft <= 1) continue;
+                    const src_di: usize = @min(di - 1, bw.k_draft - 1);
                     draft_items[n_active] = .{
                         .sl_idx = bw.sl.slot_idx,
-                        .tokens = bw.draft_toks[di - 1 .. di],
+                        .tokens = bw.draft_toks[src_di .. src_di + 1],
                         .pos_start = @intCast(bw.pos_before - self.slots[bw.sl.slot_idx].pos_offset + di - 1),
                         .do_sample = true,
                         .sampling = bw.sl.sampling,
@@ -4898,6 +5068,7 @@ pub const MtpRuntime = struct {
                 );
                 for (0..n_active) |ai| {
                     const bi = draft_work_idx[ai];
+                    if (di >= work[bi].k_draft) continue;
                     work[bi].draft_toks[di] = step_out_toks[ai];
                     if (any_stoch and work[bi].sl.sampling.temperature > 0.0) {
                         const src = scratch_step_lg.?[ai * vocab_size ..][0..vocab_size];
@@ -4908,40 +5079,64 @@ pub const MtpRuntime = struct {
             }
         }
 
-        // 2. Snapshot target non-KV state for slots with `k_draft > 0` using snap pools `[0..B)`.
-        for (0..w) |r| {
-            const rk = engine.rankAt(r);
-            const rr = &self.ranks[r];
-            var n_descs: usize = 0;
-            for (work, 0..) |*bw, bi| {
-                if (bw.k_draft == 0) continue;
-                rr.appendSlotPoolCopyDescs(&rk.slots[bw.sl.slot_idx], rr.snap_pools[bi].va, true, &n_descs);
+        // 2. Snapshot target non-KV state for slots with `k_draft > 0` using snap pools `[0..B)`
+        //    (only needed when unbanked fallback is active).
+        if (!use_banked_batch) {
+            for (0..w) |r| {
+                const rk = engine.rankAt(r);
+                const rr = &self.ranks[r];
+                var n_descs: usize = 0;
+                for (work, 0..) |*bw, bi| {
+                    if (bw.k_draft == 0) continue;
+                    rr.appendSlotPoolCopyDescs(&rk.slots[bw.sl.slot_idx], rr.snap_pools[bi].va, true, &n_descs);
+                }
+                try rr.flushSnapDescsRegion(engine.device, rk.q, rk.k.batch_copy_u32, 0, n_descs, q_pipe);
             }
-            try rr.flushSnapDescsRegion(engine.device, rk.q, rk.k.batch_copy_u32, 0, n_descs, q_pipe);
         }
 
-        // 3. Build batched verify items and run `forwardBatchVerify` (`num_banks = 0`).
+        // 3. Build batched verify items (bucket-padded when graphable) and run `forwardBatchVerify`.
         var hist_pushed = false;
         errdefer if (hist_pushed) {
             for (work) |*bw| bw.sl.history.items.len = bw.orig_hist_len;
         };
         for (work) |*bw| {
+            const row_ver_n: usize = if (bucket_ver_n > 0) bucket_ver_n else bw.ver_n;
             bw.ver_in[0] = bw.sl.history.items[bw.orig_hist_len - 1];
             if (bw.k_draft > 0) {
                 @memcpy(bw.ver_in[1..bw.ver_n], bw.draft_toks[0..bw.k_draft]);
                 try bw.sl.history.appendSlice(engine.allocator, bw.draft_toks[0..bw.k_draft]);
             }
+            if (row_ver_n > bw.ver_n) {
+                const pad_tok = bw.ver_in[bw.ver_n - 1];
+                for (bw.ver_n..row_ver_n) |pi| bw.ver_in[pi] = pad_tok;
+                try bw.sl.history.appendNTimes(engine.allocator, pad_tok, row_ver_n - bw.ver_n);
+            }
         }
         hist_pushed = true;
 
+        var verify_item_pools: [abi.HIX2_TP_MAX_WORLD][forward.MAX_BANKED_VERIFY_BATCH][7]u64 = @splat(@splat(@splat(0)));
+        var verify_active_lens: [forward.MAX_BANKED_VERIFY_BATCH]u32 = @splat(0);
         for (work, 0..) |*bw, bi| {
+            const row_ver_n: usize = if (bucket_ver_n > 0) bucket_ver_n else bw.ver_n;
             engine.batch_items[bi] = .{
                 .sl = bw.sl,
-                .tokens = bw.ver_in[0..bw.ver_n],
+                .tokens = bw.ver_in[0..row_ver_n],
                 .pos_start = @intCast(bw.pos_before),
                 .do_sample = false,
                 .sampling = bw.sl.sampling,
             };
+            if (bi < forward.MAX_BANKED_VERIFY_BATCH) {
+                verify_active_lens[bi] = @intCast(bw.ver_n);
+                if (use_banked_batch) {
+                    for (0..w) |r| {
+                        const rr = &self.ranks[r];
+                        for (1..bucket_ver_n) |bank_i| {
+                            const pool_idx = batchVerifySnapPoolIndex(bi, bucket_ver_n, bank_i);
+                            verify_item_pools[r][bi][bank_i - 1] = rr.snap_pools[pool_idx].va;
+                        }
+                    }
+                }
+            }
         }
 
         var v_preds_vas: [abi.HIX2_TP_MAX_WORLD]u64 = @splat(0);
@@ -4974,12 +5169,14 @@ pub const MtpRuntime = struct {
             .tp_val_vas = v_tp_val_vas,
             .tp_idx_vas = v_tp_idx_vas,
             .base_bank = 0,
-            .num_banks = 0,
+            .num_banks = if (use_banked_batch) @intCast(bucket_ver_n) else 0,
             .snap_pool_vas = @splat(@splat(0)),
+            .item_snap_pool_vas = verify_item_pools,
+            .item_active_lens = verify_active_lens,
         });
 
         // 4. Verify each slot in the batch and collect acceptance + replay set.
-        var all_preds: [32]u32 = @splat(0);
+        var all_preds: [MAX_BATCH_SPEC * MAX_VERIFY_ROWS]u32 = @splat(0);
         if (!any_stoch) {
             const rr0 = &self.ranks[0];
             if (rr0.verify_preds_host.host_ptr) |hp| {
@@ -5065,8 +5262,26 @@ pub const MtpRuntime = struct {
         // 5. Stage committed causal target S rows BEFORE any replay overwrites `rk.scratch.s`.
         try self.stageBatchTargetS(engine, work);
 
-        // 6. Replay ONLY mismatched slots in a single batched `forwardBatch` call.
-        if (n_mismatch > 0) {
+        // 6. Commit accepted state: zero-replay banked D2D copy + KV truncate when banked;
+        //    otherwise replay ONLY mismatched slots in a single batched `forwardBatch` call.
+        if (use_banked_batch) {
+            for (0..w) |r| {
+                const rk = engine.rankAt(r);
+                const rr = &self.ranks[r];
+                var n_descs: usize = 0;
+                for (work, 0..) |*bw, bi| {
+                    if (bw.n_accepted == 0) continue;
+                    const pool_idx = batchVerifySnapPoolIndex(bi, bucket_ver_n, bw.n_accepted);
+                    rr.appendSlotPoolCopyDescs(&rk.slots[bw.sl.slot_idx], rr.snap_pools[pool_idx].va, false, &n_descs);
+                }
+                try rr.flushSnapDescsRegion(engine.device, rk.q, rk.k.batch_copy_u32, 1, n_descs, q_pipe);
+            }
+            for (work) |*bw| {
+                if (bw.commit_n < bw.ver_n) {
+                    engine.truncateSequenceAllRanks(bw.sl.slot_idx, bw.pos_before + bw.commit_n);
+                }
+            }
+        } else if (n_mismatch > 0) {
             for (0..w) |r| {
                 const rk = engine.rankAt(r);
                 const rr = &self.ranks[r];
@@ -5146,7 +5361,9 @@ pub const MtpRuntime = struct {
 
         var surv_items: [MAX_BATCH_SPEC]MtpBatchItem = undefined;
         var surv_work_idx: [MAX_BATCH_SPEC]usize = undefined;
+        var surv_pad_toks: [MAX_BATCH_SPEC][MAX_VERIFY_ROWS]u32 = @splat(@splat(0));
         var n_surv: usize = 0;
+        var max_surv_commit: usize = 0;
         var surv_stoch = false;
         for (work, 0..) |*bw, bi| {
             const ms = &self.slots[bw.sl.slot_idx];
@@ -5156,6 +5373,7 @@ pub const MtpRuntime = struct {
                     vas[r] = self.ranks[r].target_s_stage.va + @as(u64, bw.target_s_off) * @as(u64, HCH) * 2;
                 }
                 if (bw.sl.sampling.temperature > 0.0) surv_stoch = true;
+                if (bw.commit_n > max_surv_commit) max_surv_commit = bw.commit_n;
                 surv_items[n_surv] = .{
                     .sl_idx = bw.sl.slot_idx,
                     .tokens = bw.emit_toks[0..bw.commit_n],
@@ -5172,6 +5390,21 @@ pub const MtpRuntime = struct {
         }
 
         if (n_surv > 0) {
+            if (n_surv >= 2 and engine.cfg.enable_graphs and max_surv_commit <= MAX_VERIFY_ROWS) {
+                const bucket_commit_n = types.verifyBucketLen(max_surv_commit);
+                if (n_surv * bucket_commit_n <= @min(@as(usize, 64), engine.cfg.max_chunk)) {
+                    for (0..n_surv) |si| {
+                        const bw = &work[surv_work_idx[si]];
+                        @memcpy(surv_pad_toks[si][0..bw.commit_n], bw.emit_toks[0..bw.commit_n]);
+                        if (bucket_commit_n > bw.commit_n) {
+                            const pad_tok = bw.emit_toks[bw.commit_n - 1];
+                            for (bw.commit_n..bucket_commit_n) |pi| surv_pad_toks[si][pi] = pad_tok;
+                        }
+                        surv_items[si].tokens = surv_pad_toks[si][0..bucket_commit_n];
+                        surv_items[si].active_len = @intCast(bw.commit_n);
+                    }
+                }
+            }
             var d0_out: [MAX_BATCH_SPEC]u32 = @splat(0);
             const out_lg_rows: ?[]f32 = if (surv_stoch) blk_lg: {
                 try self.ensureStochasticHostBuffers(vocab_size, B * MAX_MTP_DRAFT + B, m_verify_tot);
@@ -5398,4 +5631,71 @@ test "mtp depth-0 bypass exponential backoff, peek non-mutation, and prior carry
     rt_preempt.retireSlot(0);
     try std.testing.expectEqual(@as(u64, 1), rt_preempt.prior.retired_count);
     try std.testing.expectEqual(@as(u64, 0), slots_arr[0].last_req_id);
+}
+
+test "batched banked verify gating, disjoint pool mapping, and MtpGraphKey stability" {
+    // k=0 everywhere (max_ver_n=1) runs unbanked on bank 0 (no snap pools needed).
+    try std.testing.expect(!MtpRuntime.canUseBatchedBankedVerify(true, false, 4, 1, 32, true));
+    // c=4 with max_ver_n=5 uses bucket 5 -> requires 4 * 4 = 16 pools.
+    try std.testing.expect(MtpRuntime.canUseBatchedBankedVerify(true, false, 4, 5, 16, true));
+    try std.testing.expect(!MtpRuntime.canUseBatchedBankedVerify(true, false, 4, 5, 15, true));
+    // c=8 with max_ver_n=4 uses bucket 4 -> requires 8 * 3 = 24 pools.
+    try std.testing.expect(MtpRuntime.canUseBatchedBankedVerify(true, false, 8, 4, 24, true));
+    try std.testing.expect(!MtpRuntime.canUseBatchedBankedVerify(true, false, 8, 4, 23, true));
+    // Rejects >8 batch, disabled graphs, QSA workspace, or unsupported slot.
+    try std.testing.expect(!MtpRuntime.canUseBatchedBankedVerify(true, false, 9, 4, 64, true));
+    try std.testing.expect(!MtpRuntime.canUseBatchedBankedVerify(false, false, 4, 4, 16, true));
+    try std.testing.expect(!MtpRuntime.canUseBatchedBankedVerify(true, true, 4, 4, 16, true));
+    try std.testing.expect(!MtpRuntime.canUseBatchedBankedVerify(true, false, 4, 4, 16, false));
+
+    // Verify disjoint pool indices across all slots and accepted depths 1..bucket_ver_n-1.
+    var seen_pools: [32]bool = @splat(false);
+    for (0..8) |bi| {
+        for (1..5) |bank_i| {
+            const idx = MtpRuntime.batchVerifySnapPoolIndex(bi, 5, bank_i);
+            try std.testing.expect(idx < 32);
+            try std.testing.expect(!seen_pools[idx]);
+            seen_pools[idx] = true;
+        }
+    }
+
+    // Padding surviving commit batches to (n_surv, verifyBucketLen(max_commit_n)) keeps MtpGraphKey <= 4.
+    var unique_keys: [8]MtpGraphKey = undefined;
+    var n_unique: usize = 0;
+    for ([_]usize{ 1, 2, 3, 4, 5 }) |c0| {
+        for ([_]usize{ 1, 2, 3, 4, 5 }) |c1| {
+            const bucket: u8 = @intCast(types.verifyBucketLen(@max(c0, c1)));
+            var k = MtpGraphKey{
+                .n_seqs = 4,
+                .m_tokens = @as(u16, bucket) * 4,
+                .src_mode = 6,
+                .sample_mask = 0xF,
+            };
+            for (0..4) |bi| {
+                k.slots[bi] = @intCast(bi);
+                k.tok_lens[bi] = bucket;
+                k.split_cnts[bi] = 1;
+            }
+            var seen = false;
+            for (unique_keys[0..n_unique]) |prev| {
+                if (std.meta.eql(prev, k)) {
+                    seen = true;
+                    break;
+                }
+            }
+            if (!seen) {
+                unique_keys[n_unique] = k;
+                n_unique += 1;
+            }
+        }
+    }
+    try std.testing.expect(n_unique <= 4);
+
+    // Banked-verify adaptive depth policy selects k=4 at c=4 (ema >= 0.74) and k=3 at c=8 (ema >= 0.68).
+    var ms_c4 = MtpSlotState{ .token_alpha_ema = 0.75 };
+    try std.testing.expectEqual(@as(u32, 4), ms_c4.selectAdaptiveK(4, MAX_MTP_DRAFT, true, 128));
+    try std.testing.expectEqual(@as(u32, 3), ms_c4.selectAdaptiveK(4, MAX_MTP_DRAFT, false, 128));
+    var ms_c8 = MtpSlotState{ .token_alpha_ema = 0.69 };
+    try std.testing.expectEqual(@as(u32, 3), ms_c8.selectAdaptiveK(8, MAX_MTP_DRAFT, true, 128));
+    try std.testing.expectEqual(@as(u32, 2), ms_c8.selectAdaptiveK(8, MAX_MTP_DRAFT, false, 128));
 }

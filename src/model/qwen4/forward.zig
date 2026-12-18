@@ -2430,6 +2430,22 @@ pub fn submitQsaAttnReduce(
     n_splits: u32,
     opts: hal.DispatchOpts,
 ) !void {
+    return submitQsaAttnReducePatched(self, rk, tok_off, m_tokens, m_tokens, split_off, n_splits, opts, null, 0, false);
+}
+
+pub fn submitQsaAttnReducePatched(
+    self: anytype,
+    rk: Qwen4RankView,
+    tok_off: u64,
+    m_tokens: u32,
+    grid_m_tokens: u32,
+    split_off: u32,
+    n_splits: u32,
+    opts: hal.DispatchOpts,
+    graph_cap: ?*aql_graph.AqlGraph,
+    batch_item_idx: usize,
+    record_tok_len_patch: bool,
+) !void {
     const h_q: u32 = rk.w.sh.h_q_local;
     const D: u32 = rk.w.mc.head_dim;
     const split_ml_tok_bytes: u64 = @as(u64, h_q) * types.qsa_max_splits * 2 * 4;
@@ -2444,7 +2460,12 @@ pub fn submitQsaAttnReduce(
         .head_dim = D,
         .num_splits = n_splits,
     };
-    try self.device.submitKernelEx(rk.q, rk.k.qsa_attn_reduce, .{ m_tokens, h_q, 1 }, .{ 128, 1, 1 }, 0, std.mem.asBytes(&qsa_red), null, opts);
+    try self.device.submitKernelEx(rk.q, rk.k.qsa_attn_reduce, .{ grid_m_tokens, h_q, 1 }, .{ 128, 1, 1 }, 0, std.mem.asBytes(&qsa_red), null, opts);
+    if (graph_cap) |gc| {
+        if (record_tok_len_patch) {
+            try gc.recordPatch(@intCast(batch_item_idx), @offsetOf(abi.Hix2Qwen4QsaAttnReduceArgs, "m_tokens"), .tok_len_u32);
+        }
+    }
 }
 
 /// Minimum token position at which all QSA indexer compression blocks
@@ -2481,7 +2502,7 @@ pub fn canUseForwardGraph(
     if (!enable_graphs or has_qsa_ws or qsa_stage_active) return false;
     if (items.len == 0 or items.len > types.GRAPH_MAX_BATCH) return false;
     if (verify_opt) |vo| {
-        if (items.len > 1 and vo.num_banks != 0) return false;
+        if (items.len > MAX_BANKED_VERIFY_BATCH and vo.num_banks != 0) return false;
     }
     for (items) |it| {
         if (it.tokens.len < 1 or it.tokens.len > 8 or it.sl.slot_idx >= 256) return false;
@@ -2817,6 +2838,60 @@ pub fn submitQsaAttnExResPatched(
     batch_n: u32,
     pos_patch_kind: aql_graph.PatchKind,
 ) !u32 {
+    return submitQsaAttnExResGridPatched(
+        self,
+        rk,
+        kv_pool_va,
+        kv_res_va,
+        block_table_va,
+        sel_blocks_va,
+        sel_counts_va,
+        tok_off,
+        m_tokens,
+        m_tokens,
+        pos_start,
+        seq_len_total,
+        use_sparse_i,
+        max_sel,
+        span_i,
+        use_split,
+        reduce_inline,
+        split_off,
+        opts,
+        graph_cap,
+        batch_item_idx,
+        batch_n,
+        pos_patch_kind,
+        false,
+    );
+}
+
+pub fn submitQsaAttnExResGridPatched(
+    self: anytype,
+    rk: Qwen4RankView,
+    kv_pool_va: u64,
+    kv_res_va: u64,
+    block_table_va: u64,
+    sel_blocks_va: u64,
+    sel_counts_va: u64,
+    tok_off: u64,
+    m_tokens: u32,
+    grid_m_tokens: u32,
+    pos_start: u32,
+    seq_len_total: u32,
+    use_sparse_i: u32,
+    max_sel: u32,
+    span_i: u32,
+    use_split: bool,
+    reduce_inline: bool,
+    split_off: u32,
+    opts: hal.DispatchOpts,
+    graph_cap: ?*aql_graph.AqlGraph,
+    batch_item_idx: usize,
+    batch_n: u32,
+    pos_patch_kind: aql_graph.PatchKind,
+    record_tok_len_patch: bool,
+) !u32 {
     const mc = &rk.w.mc;
     const sh = rk.w.sh;
     const h_q: u32 = sh.h_q_local;
@@ -2830,7 +2905,7 @@ pub fn submitQsaAttnExResPatched(
         (if (is_bidir) abi.HIX2_QSA_ATTN_BIDIR_BIT else 0);
 
     if (use_split) {
-        const n_splits: u32 = computeQsaNumSplits(self.device, @intCast(rk.dev_idx), h_kv, m_tokens, span_i, batch_n);
+        const n_splits: u32 = computeQsaNumSplits(self.device, @intCast(rk.dev_idx), h_kv, grid_m_tokens, span_i, batch_n);
         const split_ml_tok_bytes: u64 = @as(u64, h_q) * types.qsa_max_splits * 2 * 4;
         const split_acc_tok_bytes: u64 = @as(u64, h_q) * types.qsa_max_splits * @as(u64, D) * 4;
         const qsa_split = abi.Hix2Qwen4QsaAttnSplitArgs{
@@ -2857,13 +2932,16 @@ pub fn submitQsaAttnExResPatched(
             .pad = 0,
             .kv_res_va = kv_res_va,
         };
-        try self.device.submitKernelEx(rk.q, rk.k.qsa_attn_split, .{ m_tokens, h_kv, n_splits }, .{ 256, 1, 1 }, 0, std.mem.asBytes(&qsa_split), null, opts);
+        try self.device.submitKernelEx(rk.q, rk.k.qsa_attn_split, .{ grid_m_tokens, h_kv, n_splits }, .{ 256, 1, 1 }, 0, std.mem.asBytes(&qsa_split), null, opts);
         if (graph_cap) |gc| {
             try gc.recordPatch(@intCast(batch_item_idx), @offsetOf(abi.Hix2Qwen4QsaAttnSplitArgs, "pos_start"), pos_patch_kind);
             try gc.recordPatch(@intCast(batch_item_idx), @offsetOf(abi.Hix2Qwen4QsaAttnSplitArgs, "seq_len_total"), .seq_len_u32);
+            if (record_tok_len_patch) {
+                try gc.recordPatch(@intCast(batch_item_idx), @offsetOf(abi.Hix2Qwen4QsaAttnSplitArgs, "m_tokens"), .tok_len_u32);
+            }
         }
         if (reduce_inline) {
-            try submitQsaAttnReduce(self, rk, tok_off, m_tokens, split_off, n_splits, q_pipe);
+            try submitQsaAttnReducePatched(self, rk, tok_off, m_tokens, grid_m_tokens, split_off, n_splits, q_pipe, graph_cap, batch_item_idx, record_tok_len_patch);
         }
         return n_splits;
     }
@@ -2890,10 +2968,13 @@ pub fn submitQsaAttnExResPatched(
         .kv_mode = @backingInt(self.cfg.kv_mode),
         .kv_res_va = kv_res_va,
     };
-    try self.device.submitKernelEx(rk.q, rk.k.qsa_attn, .{ m_tokens, h_kv, 1 }, .{ 256, 1, 1 }, 0, std.mem.asBytes(&qaa), null, opts);
+    try self.device.submitKernelEx(rk.q, rk.k.qsa_attn, .{ grid_m_tokens, h_kv, 1 }, .{ 256, 1, 1 }, 0, std.mem.asBytes(&qaa), null, opts);
     if (graph_cap) |gc| {
         try gc.recordPatch(@intCast(batch_item_idx), @offsetOf(abi.Hix2Qwen4QsaAttnArgs, "pos_start"), pos_patch_kind);
         try gc.recordPatch(@intCast(batch_item_idx), @offsetOf(abi.Hix2Qwen4QsaAttnArgs, "seq_len_total"), .seq_len_u32);
+        if (record_tok_len_patch) {
+            try gc.recordPatch(@intCast(batch_item_idx), @offsetOf(abi.Hix2Qwen4QsaAttnArgs, "m_tokens"), .tok_len_u32);
+        }
     }
     return 0;
 }
@@ -3752,10 +3833,21 @@ const VerifyBankInfo = struct {
     num_banks: u8,
 };
 
+fn verifyItemActiveLen(verify_opt: ?VerifyBatchOpts, bi: usize, fallback_len: u32) u32 {
+    if (verify_opt) |vo| {
+        if (bi < MAX_BANKED_VERIFY_BATCH and vo.item_active_lens[bi] > 0) {
+            return @min(vo.item_active_lens[bi], fallback_len);
+        }
+    }
+    return fallback_len;
+}
+
 fn resolveVerifyBankVas(
     rk: Qwen4RankView,
     slot_idx: usize,
     verify_opt: ?VerifyBatchOpts,
+    batch_idx: usize,
+    n_items: usize,
     group: BankStateGroup,
     idx: usize,
     out_vas: *[8]u64,
@@ -3763,7 +3855,9 @@ fn resolveVerifyBankVas(
     out_vas.* = @splat(0);
     const vo = verify_opt orelse return null;
     if (vo.num_banks < 2 or vo.num_banks > 8) return null;
-    if (vo.base_bank >= vo.num_banks) return null;
+    if (n_items == 0 or n_items > MAX_BANKED_VERIFY_BATCH or batch_idx >= n_items) return null;
+    const eff_base: u8 = if (n_items > 1) 0 else vo.base_bank;
+    if (eff_base >= vo.num_banks) return null;
     const sl = &rk.slots[slot_idx];
     const ref_sl = &rk.slots[0];
 
@@ -3793,11 +3887,14 @@ fn resolveVerifyBankVas(
     for (group_slices[0..idx]) |s| off += std.mem.alignForward(usize, s.size, 256);
 
     for (1..vo.num_banks) |bi| {
-        const pool_va = vo.snap_pool_vas[rk.rank][bi - 1];
+        const pool_va = if (n_items > 1)
+            vo.item_snap_pool_vas[rk.rank][batch_idx][bi - 1]
+        else
+            vo.snap_pool_vas[rk.rank][bi - 1];
         if (pool_va == 0) return null;
         out_vas[bi] = pool_va + off;
     }
-    return .{ .base_bank = vo.base_bank, .num_banks = vo.num_banks };
+    return .{ .base_bank = eff_base, .num_banks = vo.num_banks };
 }
 
 pub fn submitLayerPle(
@@ -3950,13 +4047,14 @@ pub fn submitLayerPle(
     const conv_dil: u32 = @max(@as(u32, 1), mc.ngram_size);
     const state_len: u32 = (mc.ple_conv_kernel_size -| 1) * conv_dil;
     for (items, 0..) |it, bi| {
-        const m_i: u32 = @intCast(it.tokens.len);
+        const m_pad: u32 = @intCast(it.tokens.len);
+        const m_i: u32 = verifyItemActiveLen(verify_opt, bi, m_pad);
         const max_gy: u32 = @max(@as(u32, 1), (m_i + min_tokens_per_cta - 1) / min_tokens_per_cta);
         const conv_gy: u32 = if (m_i > 16 and m_i > state_len) @min(target_gy, max_gy) else 1;
         const row_off: u64 = @as(u64, self.batch_tok_offs[bi]) * @as(u64, HCH) * 2;
         var ple_bank_vas: [8]u64 = @splat(0);
-        if (items.len == 1 and conv_gy == 1 and state_len <= 16) {
-            if (resolveVerifyBankVas(rk, it.sl.slot_idx, verify_opt, .ple_conv, lw.ple_idx, &ple_bank_vas)) |vb| {
+        if (items.len <= MAX_BANKED_VERIFY_BATCH and conv_gy == 1 and state_len <= 16) {
+            if (resolveVerifyBankVas(rk, it.sl.slot_idx, verify_opt, bi, items.len, .ple_conv, lw.ple_idx, &ple_bank_vas)) |vb| {
                 const pca_b = abi.Hix2Qwen4PleConvAddBankedArgs{
                     .h_io_va = rk.scratch.s.va + row_off,
                     .gated_va = rk.scratch.ple_gated.va + row_off,
@@ -3970,8 +4068,13 @@ pub fn submitLayerPle(
                     .base_bank = vb.base_bank,
                     .num_banks = vb.num_banks,
                 };
-                try self.device.submitKernelEx(rk.q, rk.k.ple_conv_add_banked, .{ conv_gx, 1, 1 }, .{ 256, 1, 1 }, 0, std.mem.asBytes(&pca_b), null, q_pipe);
-                if (graph_cap) |gc| try gc.recordPatch(0, @offsetOf(abi.Hix2Qwen4PleConvAddBankedArgs, "base_bank"), .base_bank_u32);
+                try self.device.submitKernelEx(rk.q, rk.k.ple_conv_add_banked, .{ conv_gx, 1, 1 }, .{ 256, 1, 1 }, 0, std.mem.asBytes(&pca_b), null, if (bi == 0) q_pipe else q_par);
+                if (graph_cap) |gc| {
+                    if (items.len == 1) {
+                        try gc.recordPatch(0, @offsetOf(abi.Hix2Qwen4PleConvAddBankedArgs, "base_bank"), .base_bank_u32);
+                    }
+                    try gc.recordPatch(@intCast(bi), @offsetOf(abi.Hix2Qwen4PleConvAddBankedArgs, "m_tokens"), .tok_len_u32);
+                }
                 continue;
             }
         }
@@ -4117,7 +4220,7 @@ pub fn submitLayerGdn(
     if (can_fuse_qkv_conv) {
         var conv_bank_vas: [8]u64 = @splat(0);
         const conv_vb = if (items.len == 1 and m_tot <= 4)
-            resolveVerifyBankVas(rk, items[0].sl.slot_idx, verify_opt, .gdn_conv, lw.sub_idx, &conv_bank_vas)
+            resolveVerifyBankVas(rk, items[0].sl.slot_idx, verify_opt, 0, 1, .gdn_conv, lw.sub_idx, &conv_bank_vas)
         else
             null;
         var conv_vas: [4]u64 = @splat(0);
@@ -4211,34 +4314,35 @@ pub fn submitLayerGdn(
                 try self.device.submitKernelEx(rk.q, rk.k.gdn_conv_silu_2d, .{ conv_gx, conv_gy, 1 }, .{ 256, 1, 1 }, 0, std.mem.asBytes(&gca2d), null, if (bi == 0) gca0_opts else q_par);
             }
         } else {
-            var gca_bank_vas: [8]u64 = @splat(0);
-            if (items.len == 1) {
-                if (resolveVerifyBankVas(rk, items[0].sl.slot_idx, verify_opt, .gdn_conv, lw.sub_idx, &gca_bank_vas)) |vb| {
+            var conv_bank_ok = (items.len <= MAX_BANKED_VERIFY_BATCH);
+            if (conv_bank_ok) {
+                var probe_vas: [8]u64 = @splat(0);
+                conv_bank_ok = resolveVerifyBankVas(rk, items[0].sl.slot_idx, verify_opt, 0, items.len, .gdn_conv, lw.sub_idx, &probe_vas) != null;
+            }
+            if (conv_bank_ok) {
+                for (items, 0..) |it, bi| {
+                    var gca_bank_vas: [8]u64 = @splat(0);
+                    const vb = resolveVerifyBankVas(rk, it.sl.slot_idx, verify_opt, bi, items.len, .gdn_conv, lw.sub_idx, &gca_bank_vas).?;
+                    const m_i: u32 = verifyItemActiveLen(verify_opt, bi, @intCast(it.tokens.len));
                     const gca_b = abi.Hix2Qwen4GdnConvSiluBankedArgs{
-                        .qkv_io_va = rk.scratch.gdn_qkv.va,
+                        .qkv_io_va = rk.scratch.gdn_qkv.va + @as(u64, self.batch_tok_offs[bi]) * @as(u64, c_gdn) * 2,
                         .conv_w_va = gw.conv1d.va,
                         .conv_state_bank_vas = gca_bank_vas,
-                        .m_tokens = m_tot,
+                        .m_tokens = m_i,
                         .channels = c_gdn,
                         .kernel_size = mc.linear_conv_kernel_dim,
                         .base_bank = vb.base_bank,
                         .num_banks = vb.num_banks,
                         .pad = 0,
                     };
-                    try self.device.submitKernelEx(rk.q, rk.k.gdn_conv_silu_banked, .{ (c_gdn + 255) / 256, 1, 1 }, .{ 256, 1, 1 }, 0, std.mem.asBytes(&gca_b), null, gca0_opts);
-                    if (graph_cap) |gc| try gc.recordPatch(0, @offsetOf(abi.Hix2Qwen4GdnConvSiluBankedArgs, "base_bank"), .base_bank_u32);
-                } else {
-                    for (items, 0..) |it, bi| {
-                        const gca = abi.Hix2Qwen4GdnConvSiluArgs{
-                            .qkv_io_va = rk.scratch.gdn_qkv.va + @as(u64, self.batch_tok_offs[bi]) * @as(u64, c_gdn) * 2,
-                            .conv_w_va = gw.conv1d.va,
-                            .conv_state_io_va = rk.slots[it.sl.slot_idx].gdn_conv_state[lw.sub_idx].va,
-                            .m_tokens = @intCast(it.tokens.len),
-                            .channels = c_gdn,
-                            .kernel_size = mc.linear_conv_kernel_dim,
-                            .update_state = 1,
-                        };
-                        try self.device.submitKernelEx(rk.q, rk.k.gdn_conv_silu, .{ (c_gdn + 255) / 256, 1, 1 }, .{ 256, 1, 1 }, 0, std.mem.asBytes(&gca), null, if (bi == 0) gca0_opts else q_par);
+                    try self.device.submitKernelEx(rk.q, rk.k.gdn_conv_silu_banked, .{ (c_gdn + 255) / 256, 1, 1 }, .{ 256, 1, 1 }, 0, std.mem.asBytes(&gca_b), null, if (bi == 0) gca0_opts else q_par);
+                    if (graph_cap) |gc| {
+                        if (items.len == 1) {
+                            try gc.recordPatch(0, @offsetOf(abi.Hix2Qwen4GdnConvSiluBankedArgs, "base_bank"), .base_bank_u32);
+                        }
+                        if (verify_opt != null) {
+                            try gc.recordPatch(@intCast(bi), @offsetOf(abi.Hix2Qwen4GdnConvSiluBankedArgs, "m_tokens"), .tok_len_u32);
+                        }
                     }
                 }
             } else {
@@ -4264,24 +4368,33 @@ pub fn submitLayerGdn(
     const gdn_pad_flag: u32 = if (gdn_nt_state) 1 else 0;
     const can_fwht_out = (!gw.out.isFitq() and !lora_out and gw.out.desc0.rot_in == 128 and vdim <= 4096 and d_v == 128 and gw.out.desc0.k_cols == vdim);
     if (can_fwht_out and items.len <= abi.HIX2_QWEN4_GDN_MAX_BATCH and m_tot <= 8 and h_v <= 32) {
-        var rec_bank_vas: [8]u64 = @splat(0);
-        if (items.len == 1) {
-            if (resolveVerifyBankVas(rk, items[0].sl.slot_idx, verify_opt, .gdn_rec, lw.sub_idx, &rec_bank_vas)) |vb| {
+        var fwht_bank_ok = (items.len <= MAX_BANKED_VERIFY_BATCH);
+        if (fwht_bank_ok) {
+            var probe_vas: [8]u64 = @splat(0);
+            fwht_bank_ok = resolveVerifyBankVas(rk, items[0].sl.slot_idx, verify_opt, 0, items.len, .gdn_rec, lw.sub_idx, &probe_vas) != null;
+        }
+        if (fwht_bank_ok) {
+            for (items, 0..) |it, bi| {
+                var rec_bank_vas: [8]u64 = @splat(0);
+                const vb = resolveVerifyBankVas(rk, it.sl.slot_idx, verify_opt, bi, items.len, .gdn_rec, lw.sub_idx, &rec_bank_vas).?;
+                const toff: u64 = self.batch_tok_offs[bi];
+                const pad_m: u32 = @intCast(it.tokens.len);
+                const m_i: u32 = verifyItemActiveLen(verify_opt, bi, pad_m);
                 const rfwa_b = abi.Hix2Qwen4GdnRecNormGateFwhtBankedArgs{
-                    .qkv_va = rk.scratch.gdn_qkv.va,
-                    .a_va = rk.scratch.gdn_a.va,
-                    .b_va = rk.scratch.gdn_b.va,
+                    .qkv_va = rk.scratch.gdn_qkv.va + toff * @as(u64, c_gdn) * 2,
+                    .a_va = rk.scratch.gdn_a.va + toff * @as(u64, h_v) * 2,
+                    .b_va = rk.scratch.gdn_b.va + toff * @as(u64, h_v) * 2,
                     .a_log_va = gw.a_log.va,
                     .dt_bias_va = gw.dt_bias.va,
-                    .y_raw_va = rk.scratch.gdn_y_raw.va,
-                    .z_va = rk.scratch.gdn_z.va,
+                    .y_raw_va = rk.scratch.gdn_y_raw.va + toff * @as(u64, vdim) * 4,
+                    .z_va = rk.scratch.gdn_z.va + toff * @as(u64, vdim) * 2,
                     .norm_w_va = gw.norm.va,
                     .inv_col_scale_va = gw.out.desc0.inv_col_scale_va,
-                    .out_i8_va = rk.scratch.x_i8.va,
-                    .out_sc_va = rk.scratch.x_sc.va,
-                    .arrive_ctr_va = rk.scratch.gdn_arrive_ctr.va,
+                    .out_i8_va = rk.scratch.x_i8.va + toff * @as(u64, vdim),
+                    .out_sc_va = rk.scratch.x_sc.va + toff * 4,
+                    .arrive_ctr_va = rk.scratch.gdn_arrive_ctr.va + @as(u64, bi) * 4,
                     .state_bank_vas = rec_bank_vas,
-                    .m_tokens = m_tot,
+                    .m_tokens = m_i,
                     .base_bank = vb.base_bank,
                     .num_banks = vb.num_banks,
                     .num_k_heads = h_k,
@@ -4292,14 +4405,21 @@ pub fn submitLayerGdn(
                     .seed = if (gw.out.isV6()) gw.out.v6_desc0.col_seed else abi.HIX2_SEED_COL,
                     .eps = mc.rms_norm_eps,
                     .q_scale = q_scale_gdn,
-                    .pad = gdn_pad_flag,
+                    .pad = if (verify_opt != null) pad_m else gdn_pad_flag,
                 };
-                try self.device.submitKernelEx(rk.q, if (gdn_nt_state) rk.k.gdn_rec_norm_gate_fwht_banked_nt else rk.k.gdn_rec_norm_gate_fwht_banked, .{ h_v, 4, 1 }, .{ 256, 1, 1 }, 0, std.mem.asBytes(&rfwa_b), null, q_pipe);
-                if (graph_cap) |gc| try gc.recordPatch(0, @offsetOf(abi.Hix2Qwen4GdnRecNormGateFwhtBankedArgs, "base_bank"), .base_bank_u32);
-                try submitV5DenseMatmul(self, rk, rk.scratch.x_i8.va, rk.scratch.x_sc.va, gw.out, rk.scratch.sub_out.va, m_tot, H, false, q_pipe);
-                try submitV5Unrot(self, rk, gw.out, rk.scratch.sub_out.va, m_tot, H, false, q_pipe);
-                return;
+                try self.device.submitKernelEx(rk.q, if (gdn_nt_state) rk.k.gdn_rec_norm_gate_fwht_banked_nt else rk.k.gdn_rec_norm_gate_fwht_banked, .{ h_v, 4, 1 }, .{ 256, 1, 1 }, 0, std.mem.asBytes(&rfwa_b), null, if (bi == 0) q_pipe else q_par);
+                if (graph_cap) |gc| {
+                    if (items.len == 1) {
+                        try gc.recordPatch(0, @offsetOf(abi.Hix2Qwen4GdnRecNormGateFwhtBankedArgs, "base_bank"), .base_bank_u32);
+                    }
+                    if (verify_opt != null) {
+                        try gc.recordPatch(@intCast(bi), @offsetOf(abi.Hix2Qwen4GdnRecNormGateFwhtBankedArgs, "m_tokens"), .tok_len_u32);
+                    }
+                }
             }
+            try submitV5DenseMatmul(self, rk, rk.scratch.x_i8.va, rk.scratch.x_sc.va, gw.out, rk.scratch.sub_out.va, m_tot, H, false, q_pipe);
+            try submitV5Unrot(self, rk, gw.out, rk.scratch.sub_out.va, m_tot, H, false, q_pipe);
+            return;
         }
         var state_vas: [abi.HIX2_QWEN4_GDN_MAX_BATCH]u64 = @splat(0);
         var tok_offs: [abi.HIX2_QWEN4_GDN_MAX_BATCH]u32 = @splat(0);
@@ -4469,41 +4589,80 @@ pub fn submitLayerGdn(
         if (use_conv2d) {
             try submitGdnConvStateCommits(self, rk, lw.sub_idx, items, qkv_proj_va, c_gdn, mc.linear_conv_kernel_dim, &phase1_first);
         }
-        var b_start: usize = 0;
-        while (b_start < items.len) {
-            const b_end = @min(b_start + abi.HIX2_QWEN4_GDN_MAX_BATCH, items.len);
-            const b_cnt = b_end - b_start;
-            var state_vas: [abi.HIX2_QWEN4_GDN_MAX_BATCH]u64 = @splat(0);
-            var tok_offs: [abi.HIX2_QWEN4_GDN_MAX_BATCH]u32 = @splat(0);
-            var m_toks: [abi.HIX2_QWEN4_GDN_MAX_BATCH]u32 = @splat(0);
-            for (items[b_start..b_end], 0..) |it, local_bi| {
-                state_vas[local_bi] = rk.slots[it.sl.slot_idx].gdn_rec_state[lw.sub_idx].va;
-                tok_offs[local_bi] = self.batch_tok_offs[b_start + local_bi];
-                m_toks[local_bi] = @intCast(it.tokens.len);
+        var banked_rec_ok = (!use_conv2d and items.len <= MAX_BANKED_VERIFY_BATCH);
+        if (banked_rec_ok) {
+            var probe_vas: [8]u64 = @splat(0);
+            banked_rec_ok = resolveVerifyBankVas(rk, items[0].sl.slot_idx, verify_opt, 0, items.len, .gdn_rec, lw.sub_idx, &probe_vas) != null;
+        }
+        if (banked_rec_ok) {
+            const rec_y: u32 = if (cu_count > 0 and (h_v * 12) % cu_count == 0 and (h_v * 8) % cu_count != 0) 12 else 8;
+            for (items, 0..) |it, bi| {
+                var rec_bank_vas: [8]u64 = @splat(0);
+                const vb = resolveVerifyBankVas(rk, it.sl.slot_idx, verify_opt, bi, items.len, .gdn_rec, lw.sub_idx, &rec_bank_vas).?;
+                const toff: u64 = self.batch_tok_offs[bi];
+                const pad_m: u32 = @intCast(it.tokens.len);
+                const active_m: u32 = verifyItemActiveLen(verify_opt, bi, pad_m);
+                const bank_flags: u32 = (@as(u32, vb.num_banks) | (@as(u32, pad_m & 0xFF) << 8)) |
+                    (if (gdn_nt_state) abi.HIX2_QWEN4_GDN_BANK_NT_BIT else 0);
+                const gra_b = abi.Hix2Qwen4GdnRecurrenceBankedArgs{
+                    .qkv_va = rk.scratch.gdn_qkv.va + toff * @as(u64, c_gdn) * 2,
+                    .a_va = rk.scratch.gdn_a.va + toff * @as(u64, h_v) * 2,
+                    .b_va = rk.scratch.gdn_b.va + toff * @as(u64, h_v) * 2,
+                    .a_log_va = gw.a_log.va,
+                    .dt_bias_va = gw.dt_bias.va,
+                    .y_raw_va = rk.scratch.gdn_y_raw.va + toff * @as(u64, vdim) * 4,
+                    .state_bank_vas = rec_bank_vas,
+                    .m_tokens = active_m,
+                    .base_bank = vb.base_bank,
+                    .num_banks = bank_flags,
+                    .num_k_heads = h_k,
+                    .num_v_heads = h_v,
+                    .head_dim = d_v,
+                    .eps = mc.rms_norm_eps,
+                    .q_scale = q_scale_gdn,
+                };
+                try self.device.submitKernelEx(rk.q, if (gdn_nt_state) rk.k.gdn_recurrence_banked_nt else rk.k.gdn_recurrence_banked, .{ h_v, rec_y, 1 }, .{ 128, 1, 1 }, 0, std.mem.asBytes(&gra_b), null, if (bi == 0) q_pipe else q_par);
+                if (graph_cap) |gc| {
+                    try gc.recordPatch(@intCast(bi), @offsetOf(abi.Hix2Qwen4GdnRecurrenceBankedArgs, "m_tokens"), .tok_len_u32);
+                }
             }
-            const grba = abi.Hix2Qwen4GdnRecurrenceBatchedArgs{
-                .qkv_va = rk.scratch.gdn_qkv.va,
-                .a_va = rk.scratch.gdn_a.va,
-                .b_va = rk.scratch.gdn_b.va,
-                .a_log_va = gw.a_log.va,
-                .dt_bias_va = gw.dt_bias.va,
-                .y_raw_va = rk.scratch.gdn_y_raw.va,
-                .state_io_vas = state_vas,
-                .tok_offs = tok_offs,
-                .m_tokens = m_toks,
-                .batch_count = @intCast(b_cnt),
-                .num_k_heads = h_k,
-                .num_v_heads = h_v,
-                .head_dim = d_v,
-                .update_state = gdn_update_flags,
-                .eps = mc.rms_norm_eps,
-                .q_scale = q_scale_gdn,
-                .pad = gdn_pad_flag,
-            };
-            const rec_b_y: u32 = if (cu_count > 0 and (h_v * @as(u32, @intCast(b_cnt)) * 12) % cu_count == 0 and (h_v * @as(u32, @intCast(b_cnt)) * 8) % cu_count != 0) 12 else 8;
-            try self.device.submitKernelEx(rk.q, if (gdn_nt_state) rk.k.gdn_recurrence_batched_nt else rk.k.gdn_recurrence_batched, .{ h_v, rec_b_y, @intCast(b_cnt) }, .{ 128, 1, 1 }, 0, std.mem.asBytes(&grba), null, if (phase1_first) q_pipe else q_par);
-            phase1_first = false;
-            b_start = b_end;
+        } else {
+            var b_start: usize = 0;
+            while (b_start < items.len) {
+                const b_end = @min(b_start + abi.HIX2_QWEN4_GDN_MAX_BATCH, items.len);
+                const b_cnt = b_end - b_start;
+                var state_vas: [abi.HIX2_QWEN4_GDN_MAX_BATCH]u64 = @splat(0);
+                var tok_offs: [abi.HIX2_QWEN4_GDN_MAX_BATCH]u32 = @splat(0);
+                var m_toks: [abi.HIX2_QWEN4_GDN_MAX_BATCH]u32 = @splat(0);
+                for (items[b_start..b_end], 0..) |it, local_bi| {
+                    state_vas[local_bi] = rk.slots[it.sl.slot_idx].gdn_rec_state[lw.sub_idx].va;
+                    tok_offs[local_bi] = self.batch_tok_offs[b_start + local_bi];
+                    m_toks[local_bi] = @intCast(it.tokens.len);
+                }
+                const grba = abi.Hix2Qwen4GdnRecurrenceBatchedArgs{
+                    .qkv_va = rk.scratch.gdn_qkv.va,
+                    .a_va = rk.scratch.gdn_a.va,
+                    .b_va = rk.scratch.gdn_b.va,
+                    .a_log_va = gw.a_log.va,
+                    .dt_bias_va = gw.dt_bias.va,
+                    .y_raw_va = rk.scratch.gdn_y_raw.va,
+                    .state_io_vas = state_vas,
+                    .tok_offs = tok_offs,
+                    .m_tokens = m_toks,
+                    .batch_count = @intCast(b_cnt),
+                    .num_k_heads = h_k,
+                    .num_v_heads = h_v,
+                    .head_dim = d_v,
+                    .update_state = gdn_update_flags,
+                    .eps = mc.rms_norm_eps,
+                    .q_scale = q_scale_gdn,
+                    .pad = gdn_pad_flag,
+                };
+                const rec_b_y: u32 = if (cu_count > 0 and (h_v * @as(u32, @intCast(b_cnt)) * 12) % cu_count == 0 and (h_v * @as(u32, @intCast(b_cnt)) * 8) % cu_count != 0) 12 else 8;
+                try self.device.submitKernelEx(rk.q, if (gdn_nt_state) rk.k.gdn_recurrence_batched_nt else rk.k.gdn_recurrence_batched, .{ h_v, rec_b_y, @intCast(b_cnt) }, .{ 128, 1, 1 }, 0, std.mem.asBytes(&grba), null, if (phase1_first) q_pipe else q_par);
+                phase1_first = false;
+                b_start = b_end;
+            }
         }
     } else {
         const it = items[0];
@@ -4515,7 +4674,11 @@ pub fn submitLayerGdn(
         const rec_y: u32 = if (cu_count > 0 and (h_v * 12) % cu_count == 0 and (h_v * 8) % cu_count != 0) 12 else 8;
         var rec_bank_vas: [8]u64 = @splat(0);
         if (!use_conv2d) {
-            if (resolveVerifyBankVas(rk, it.sl.slot_idx, verify_opt, .gdn_rec, lw.sub_idx, &rec_bank_vas)) |vb| {
+            if (resolveVerifyBankVas(rk, it.sl.slot_idx, verify_opt, 0, 1, .gdn_rec, lw.sub_idx, &rec_bank_vas)) |vb| {
+                const pad_m: u32 = @intCast(it.tokens.len);
+                const active_m: u32 = verifyItemActiveLen(verify_opt, 0, pad_m);
+                const bank_flags: u32 = (@as(u32, vb.num_banks) | (@as(u32, pad_m & 0xFF) << 8)) |
+                    (if (gdn_nt_state) abi.HIX2_QWEN4_GDN_BANK_NT_BIT else 0);
                 const gra_b = abi.Hix2Qwen4GdnRecurrenceBankedArgs{
                     .qkv_va = rk.scratch.gdn_qkv.va + toff * @as(u64, c_gdn) * 2,
                     .a_va = rk.scratch.gdn_a.va + toff * @as(u64, h_v) * 2,
@@ -4524,9 +4687,9 @@ pub fn submitLayerGdn(
                     .dt_bias_va = gw.dt_bias.va,
                     .y_raw_va = rk.scratch.gdn_y_raw.va + toff * @as(u64, vdim) * 4,
                     .state_bank_vas = rec_bank_vas,
-                    .m_tokens = @intCast(it.tokens.len),
+                    .m_tokens = active_m,
                     .base_bank = vb.base_bank,
-                    .num_banks = vb.num_banks | (if (gdn_nt_state) abi.HIX2_QWEN4_GDN_BANK_NT_BIT else 0),
+                    .num_banks = bank_flags,
                     .num_k_heads = h_k,
                     .num_v_heads = h_v,
                     .head_dim = d_v,
@@ -4692,16 +4855,18 @@ pub fn submitLayerQsa(
         .{ .x_i8_va = v_i8_va, .x_sc_va = v_sc_va, .x_sum_va = v_sum_va, .vh = qw.v, .out_va = rk.scratch.qsa_v.va, .out_stride = h_kv * D },
     }, q_pipe);
 
-    var qsa_ring_banks: [8]u64 = @splat(0);
-    const qsa_ring_vb = if (items.len == 1 and i_comp <= 16)
-        resolveVerifyBankVas(rk, items[0].sl.slot_idx, verify_opt, .qsa_ring, lw.sub_idx, &qsa_ring_banks)
-    else
-        null;
+    const can_qsa_ring_banked = (items.len <= MAX_BANKED_VERIFY_BATCH and i_comp <= 16);
 
     for (items, 0..) |it, bi| {
         const toff: u64 = self.batch_tok_offs[bi];
-        const len_i: u32 = @intCast(it.tokens.len);
+        const pad_len_i: u32 = @intCast(it.tokens.len);
+        const len_i: u32 = verifyItemActiveLen(verify_opt, bi, pad_len_i);
         const r_sl = &rk.slots[it.sl.slot_idx];
+        var qsa_ring_banks: [8]u64 = @splat(0);
+        const qsa_ring_vb = if (can_qsa_ring_banked)
+            resolveVerifyBankVas(rk, it.sl.slot_idx, verify_opt, bi, items.len, .qsa_ring, lw.sub_idx, &qsa_ring_banks)
+        else
+            null;
         const ring_read_va = if (qsa_ring_vb) |vb| qsa_ring_banks[vb.base_bank] else r_sl.qsa_idx_k_ring[lw.sub_idx].va;
         const use_mrope_tbl = itemUsesMropeTable(it, i_comp);
         const ipa = abi.Hix2Qwen4QsaIdxPrepArgs{
@@ -4726,12 +4891,17 @@ pub fn submitLayerQsa(
         if (len_i > 4 and graph_cap == null and i_h == 4 and i_d == 128) {
             try self.device.submitKernelEx(rk.q, rk.k.qsa_idx_prep_prefill, .{ len_i, 1, 1 }, .{ 128, 1, 1 }, 0, std.mem.asBytes(&ipa), null, q_par);
         } else {
-            try self.device.submitKernelEx(rk.q, rk.k.qsa_idx_prep, .{ len_i, i_h + 1, 1 }, .{ 128, 1, 1 }, 0, std.mem.asBytes(&ipa), null, q_par);
+            try self.device.submitKernelEx(rk.q, rk.k.qsa_idx_prep, .{ pad_len_i, i_h + 1, 1 }, .{ 128, 1, 1 }, 0, std.mem.asBytes(&ipa), null, q_par);
             if (graph_cap) |gc| {
                 try gc.recordPatch(@intCast(bi), @offsetOf(abi.Hix2Qwen4QsaIdxPrepArgs, "pos_start"), .pos_u32);
                 try gc.recordPatch(@intCast(bi), @offsetOf(abi.Hix2Qwen4QsaIdxPrepArgs, "rope_delta"), .rope_delta_i32);
+                if (verify_opt != null) {
+                    try gc.recordPatch(@intCast(bi), @offsetOf(abi.Hix2Qwen4QsaIdxPrepArgs, "m_tokens"), .tok_len_u32);
+                }
                 if (qsa_ring_vb) |vb| {
-                    try gc.recordBankVaPatch(@offsetOf(abi.Hix2Qwen4QsaIdxPrepArgs, "k_raw_ring_va"), 1, vb.num_banks, qsa_ring_banks);
+                    if (items.len == 1) {
+                        try gc.recordBankVaPatch(@offsetOf(abi.Hix2Qwen4QsaIdxPrepArgs, "k_raw_ring_va"), 1, vb.num_banks, qsa_ring_banks);
+                    }
                 }
             }
         }
@@ -4759,8 +4929,14 @@ pub fn submitLayerQsa(
     var first_rc = true;
     for (items, 0..) |it, bi| {
         const toff: u64 = self.batch_tok_offs[bi];
-        const len_i: u32 = @intCast(it.tokens.len);
+        const pad_len_i: u32 = @intCast(it.tokens.len);
+        const len_i: u32 = verifyItemActiveLen(verify_opt, bi, pad_len_i);
         const r_sl = &rk.slots[it.sl.slot_idx];
+        var qsa_ring_banks: [8]u64 = @splat(0);
+        const qsa_ring_vb = if (can_qsa_ring_banked)
+            resolveVerifyBankVas(rk, it.sl.slot_idx, verify_opt, bi, items.len, .qsa_ring, lw.sub_idx, &qsa_ring_banks)
+        else
+            null;
         if (qsa_ring_vb) |vb| {
             const rc_b = abi.Hix2Qwen4QsaIdxRingCommitBankedArgs{
                 .qk_idx_va = rk.scratch.qsa_idx_qk.va + toff * @as(u64, (i_h + 1) * i_d) * 2,
@@ -4778,7 +4954,12 @@ pub fn submitLayerQsa(
             first_rc = false;
             if (graph_cap) |gc| {
                 try gc.recordPatch(@intCast(bi), @offsetOf(abi.Hix2Qwen4QsaIdxRingCommitBankedArgs, "pos_start"), .pos_u32);
-                try gc.recordPatch(0, @offsetOf(abi.Hix2Qwen4QsaIdxRingCommitBankedArgs, "base_bank"), .base_bank_u32);
+                if (items.len == 1) {
+                    try gc.recordPatch(0, @offsetOf(abi.Hix2Qwen4QsaIdxRingCommitBankedArgs, "base_bank"), .base_bank_u32);
+                }
+                if (verify_opt != null) {
+                    try gc.recordPatch(@intCast(bi), @offsetOf(abi.Hix2Qwen4QsaIdxRingCommitBankedArgs, "m_tokens"), .tok_len_u32);
+                }
             }
             continue;
         }
@@ -4810,6 +4991,9 @@ pub fn submitLayerQsa(
         if (graph_cap) |gc| {
             try gc.recordPatch(@intCast(bi), @offsetOf(abi.Hix2Qwen4QsaIdxPrepArgs, "pos_start"), .pos_u32);
             try gc.recordPatch(@intCast(bi), @offsetOf(abi.Hix2Qwen4QsaIdxPrepArgs, "rope_delta"), .rope_delta_i32);
+            if (verify_opt != null) {
+                try gc.recordPatch(@intCast(bi), @offsetOf(abi.Hix2Qwen4QsaIdxPrepArgs, "m_tokens"), .tok_len_u32);
+            }
         }
     }
 
@@ -4842,7 +5026,7 @@ pub fn submitLayerQsa(
             const qs = &(rk.qsa_kvstream.*.?);
             try self.device.submitBarrierEx(
                 rk.q,
-                &.{ qs.stage_done_sigs[lw.sub_idx] },
+                &.{qs.stage_done_sigs[lw.sub_idx]},
                 null,
                 .{ .barrier = true, .acquire = .system, .release = .agent },
             );
@@ -4850,7 +5034,8 @@ pub fn submitLayerQsa(
 
         for (items, 0..) |it, bi| {
             const toff: u64 = self.batch_tok_offs[bi];
-            const len_i: u32 = @intCast(it.tokens.len);
+            const pad_len_i: u32 = @intCast(it.tokens.len);
+            const len_i: u32 = verifyItemActiveLen(verify_opt, bi, pad_len_i);
             const r_sl = &rk.slots[it.sl.slot_idx];
             const qsa_bt_va = kp.block_table_slices[lw.sub_idx].va +
                 @as(u64, it.sl.slot_idx) * max_blks_per_seq * 4;
@@ -4883,10 +5068,13 @@ pub fn submitLayerQsa(
                 .kv_stream_blocks = qsa_stream_blocks,
                 .kv_stream_slots = qsa_stream_slots,
             };
-            try self.device.submitKernelEx(rk.q, rk.k.qsa_prep, .{ len_i, h_q + h_kv, 1 }, .{ 128, 1, 1 }, 0, std.mem.asBytes(&qpa), null, if (bi == 0) q_pipe else q_par);
+            try self.device.submitKernelEx(rk.q, rk.k.qsa_prep, .{ pad_len_i, h_q + h_kv, 1 }, .{ 128, 1, 1 }, 0, std.mem.asBytes(&qpa), null, if (bi == 0) q_pipe else q_par);
             if (graph_cap) |gc| {
                 try gc.recordPatch(@intCast(bi), @offsetOf(abi.Hix2Qwen4QsaPrepArgs, "pos_start"), .pos_u32);
                 try gc.recordPatch(@intCast(bi), @offsetOf(abi.Hix2Qwen4QsaPrepArgs, "rope_delta"), .rope_delta_i32);
+                if (verify_opt != null) {
+                    try gc.recordPatch(@intCast(bi), @offsetOf(abi.Hix2Qwen4QsaPrepArgs, "m_tokens"), .tok_len_u32);
+                }
             }
 
             const seq_len_total_i: u32 = it.pos_start + len_i;
@@ -4924,10 +5112,13 @@ pub fn submitLayerQsa(
                         );
                     }
                 } else {
-                    try self.device.submitKernelEx(rk.q, rk.k.qsa_idx_topk, .{ len_i, 1, 1 }, .{ 256, 1, 1 }, 0, std.mem.asBytes(&tka), null, q_par);
+                    try self.device.submitKernelEx(rk.q, rk.k.qsa_idx_topk, .{ pad_len_i, 1, 1 }, .{ 256, 1, 1 }, 0, std.mem.asBytes(&tka), null, q_par);
                     if (graph_cap) |gc| {
                         try gc.recordPatch(@intCast(bi), @offsetOf(abi.Hix2Qwen4QsaIdxTopkArgs, "pos_start"), .pos_u32);
                         try gc.recordPatch(@intCast(bi), @offsetOf(abi.Hix2Qwen4QsaIdxTopkArgs, "seq_len_total"), .seq_len_u32);
+                        if (verify_opt != null) {
+                            try gc.recordPatch(@intCast(bi), @offsetOf(abi.Hix2Qwen4QsaIdxTopkArgs, "m_tokens"), .tok_len_u32);
+                        }
                     }
                 }
             }
@@ -5004,7 +5195,8 @@ pub fn submitLayerQsa(
 
         for (items, 0..) |it, bi| {
             const toff: u64 = self.batch_tok_offs[bi];
-            const len_i: u32 = @intCast(it.tokens.len);
+            const pad_len_i: u32 = @intCast(it.tokens.len);
+            const len_i: u32 = verifyItemActiveLen(verify_opt, bi, pad_len_i);
             const seq_len_total_i: u32 = it.pos_start + len_i;
             const use_sparse_i: u32 = if (qsaUseSparseForSeqLen(seq_len_total_i, eff_budget, i_comp, qsa_shared_topk)) 1 else 0;
             const qsa_bt_va = kp.block_table_slices[lw.sub_idx].va +
@@ -5175,19 +5367,19 @@ pub fn submitLayerQsa(
                 continue;
             }
 
-            const can_split = (bi < split_offs.len and split_tok_cursor + len_i <= self.max_split_toks) and
-                ((len_i <= 4 and span_i >= 128) or
-                (len_i > 4 and graph_cap == null and prefill_heuristics.computeAttnSplits(
-                    cu_count,
-                    len_i,
-                    1,
-                    h_kv,
-                    span_i,
-                    16,
-                    4,
-                    @intCast(types.qsa_max_splits),
-                ) > 1));
-            const n_splits = try submitQsaAttnExRes(
+            const can_split = (bi < split_offs.len and split_tok_cursor + pad_len_i <= self.max_split_toks) and
+                ((pad_len_i <= 4 and span_i >= 128) or
+                    (len_i > 4 and graph_cap == null and prefill_heuristics.computeAttnSplits(
+                        cu_count,
+                        len_i,
+                        1,
+                        h_kv,
+                        span_i,
+                        16,
+                        4,
+                        @intCast(types.qsa_max_splits),
+                    ) > 1));
+            const n_splits = try submitQsaAttnExResGridPatched(
                 self,
                 rk,
                 qsa_kv_va,
@@ -5197,6 +5389,7 @@ pub fn submitLayerQsa(
                 if (use_sparse_i != 0) rk.scratch.qsa_sel_counts.va + toff * 4 else 0,
                 toff,
                 len_i,
+                pad_len_i,
                 it.pos_start,
                 seq_len_total_i,
                 use_sparse_i,
@@ -5209,12 +5402,14 @@ pub fn submitLayerQsa(
                 graph_cap,
                 bi,
                 @intCast(items.len),
+                .pos_u32,
+                verify_opt != null,
             );
             first_attn = false;
             if (can_split) {
                 split_offs[bi] = split_tok_cursor;
                 split_cnts[bi] = n_splits;
-                split_tok_cursor += len_i;
+                split_tok_cursor += pad_len_i;
                 any_split = true;
             } else if (bi < split_cnts.len) {
                 split_cnts[bi] = 0;
@@ -5224,14 +5419,20 @@ pub fn submitLayerQsa(
             var first_red = true;
             for (items, 0..) |it, bi| {
                 if (bi >= split_cnts.len or split_cnts[bi] == 0) continue;
-                try submitQsaAttnReduce(
+                const pad_len_i: u32 = @intCast(it.tokens.len);
+                const len_i: u32 = verifyItemActiveLen(verify_opt, bi, pad_len_i);
+                try submitQsaAttnReducePatched(
                     self,
                     rk,
                     self.batch_tok_offs[bi],
-                    @intCast(it.tokens.len),
+                    len_i,
+                    pad_len_i,
                     split_offs[bi],
                     split_cnts[bi],
                     if (first_red) q_pipe else q_par,
+                    graph_cap,
+                    bi,
+                    verify_opt != null,
                 );
                 first_red = false;
             }
@@ -5250,7 +5451,7 @@ pub fn submitLayerQsa(
                     rk.k.qsa_kv_stage_copy,
                     lw.sub_idx + 1,
                     stage_n_copy,
-                    &.{ qs.attn_done_sigs[lw.sub_idx] },
+                    &.{qs.attn_done_sigs[lw.sub_idx]},
                     &qs.stage_done_sigs[lw.sub_idx + 1],
                 );
             }
@@ -5309,7 +5510,7 @@ fn markRank0Phase(
             }
         }
     } else if (graph0) |g| {
-        try g.markPhase(@intFromEnum(phase));
+        try g.markPhase(@backingInt(phase));
     }
 }
 
@@ -6267,52 +6468,52 @@ fn finishLayerMoePostRouter(
             // Hybrid step already launched GPU resident experts and staged CPU cold outputs into r_out.
         },
         .need_sub_batches => {
-        const slot_budget = self.w.expert_pager.?.layerVramSlots(l);
-        var seen_bits: [16]u64 = @splat(0);
-        var t_start: usize = 0;
-        while (t_start < m_tot) {
-            @memset(&seen_bits, 0);
-            var sub_uniq: usize = 0;
-            var t_end: usize = t_start;
-            while (t_end < m_tot) {
-                const tok_rids = self.host_rids[t_end * top_k ..][0..top_k];
-                if (!tryAddTokenExperts(tok_rids, slot_budget, &seen_bits, self.host_uniq_eids, &sub_uniq)) break;
-                t_end += 1;
-            }
-            if (t_end == t_start) {
-                // Should never happen because min_slots_per_layer >= top_k.
-                return error.OutOfMemory;
-            }
+            const slot_budget = self.w.expert_pager.?.layerVramSlots(l);
+            var seen_bits: [16]u64 = @splat(0);
+            var t_start: usize = 0;
+            while (t_start < m_tot) {
+                @memset(&seen_bits, 0);
+                var sub_uniq: usize = 0;
+                var t_end: usize = t_start;
+                while (t_end < m_tot) {
+                    const tok_rids = self.host_rids[t_end * top_k ..][0..top_k];
+                    if (!tryAddTokenExperts(tok_rids, slot_budget, &seen_bits, self.host_uniq_eids, &sub_uniq)) break;
+                    t_end += 1;
+                }
+                if (t_end == t_start) {
+                    // Should never happen because min_slots_per_layer >= top_k.
+                    return error.OutOfMemory;
+                }
 
-            const sub_m: u32 = @intCast(t_end - t_start);
-            const sub_pairs: u32 = sub_m * top_k;
-            const more_batches = (t_end < m_tot);
+                const sub_m: u32 = @intCast(t_end - t_start);
+                const sub_pairs: u32 = sub_m * top_k;
+                const more_batches = (t_end < m_tot);
+                for (0..w) |r| {
+                    const rk = self.rankAt(r);
+                    const lw = &rk.w.layers[l];
+                    var ep_r = &(rk.w.expert_pager.?);
+                    try ep_r.prepareLayerExpertsEx(l, self.host_uniq_eids[0..sub_uniq], rk.q, true);
+                    const blk_sub_va = rk.scratch.blk_in.va + @as(u64, t_start) * H * 2;
+                    const rids_sub_va = rk.scratch.rids.va + @as(u64, t_start) * top_k * 4;
+                    const rout_sub_va = rk.scratch.r_out.va + @as(u64, t_start) * top_k * H * 2;
+                    try submitRoutedMoe(self, rk, lw, blk_sub_va, rids_sub_va, rout_sub_va, sub_m, sub_pairs, null, false, false);
+                    if (more_batches) try self.device.submitBarrier(rk.q, &.{}, rk.sig);
+                }
+                if (more_batches) {
+                    for (0..w) |r| {
+                        const rk = self.rankAt(r);
+                        try self.device.waitSignal(rk.q, rk.sig, 10_000_000_000);
+                    }
+                }
+                t_start = t_end;
+            }
             for (0..w) |r| {
                 const rk = self.rankAt(r);
                 const lw = &rk.w.layers[l];
-                var ep_r = &(rk.w.expert_pager.?);
-                try ep_r.prepareLayerExpertsEx(l, self.host_uniq_eids[0..sub_uniq], rk.q, true);
-                const blk_sub_va = rk.scratch.blk_in.va + @as(u64, t_start) * H * 2;
-                const rids_sub_va = rk.scratch.rids.va + @as(u64, t_start) * top_k * 4;
-                const rout_sub_va = rk.scratch.r_out.va + @as(u64, t_start) * top_k * H * 2;
-                try submitRoutedMoe(self, rk, lw, blk_sub_va, rids_sub_va, rout_sub_va, sub_m, sub_pairs, null, false, false);
-                if (more_batches) try self.device.submitBarrier(rk.q, &.{}, rk.sig);
-            }
-            if (more_batches) {
-                for (0..w) |r| {
-                    const rk = self.rankAt(r);
-                    try self.device.waitSignal(rk.q, rk.sig, 10_000_000_000);
+                while (state.sh_states[r] != .done) {
+                    try advanceSharedExpert(self, rk, &state.sh_states[r], lw.moe, m_tot, q_pipe);
                 }
             }
-            t_start = t_end;
-        }
-        for (0..w) |r| {
-            const rk = self.rankAt(r);
-            const lw = &rk.w.layers[l];
-            while (state.sh_states[r] != .done) {
-                try advanceSharedExpert(self, rk, &state.sh_states[r], lw.moe, m_tot, q_pipe);
-            }
-        }
         },
         .all_resident => {
             for (0..w) |r| {
@@ -7415,6 +7616,8 @@ pub fn waitAndRetireBatchAsync(
     }
 }
 
+pub const MAX_BANKED_VERIFY_BATCH: usize = 8;
+
 pub const VerifyBatchOpts = struct {
     final_h_vas: [abi.HIX2_TP_MAX_WORLD]u64,
     logits_vas: [abi.HIX2_TP_MAX_WORLD]u64,
@@ -7427,6 +7630,8 @@ pub const VerifyBatchOpts = struct {
     base_bank: u8 = 0,
     num_banks: u8 = 0,
     snap_pool_vas: [abi.HIX2_TP_MAX_WORLD][7]u64 = @splat(@splat(0)),
+    item_snap_pool_vas: [abi.HIX2_TP_MAX_WORLD][MAX_BANKED_VERIFY_BATCH][7]u64 = @splat(@splat(@splat(0))),
+    item_active_lens: [MAX_BANKED_VERIFY_BATCH]u32 = @splat(0),
     solospec_bidir: bool = false,
     solospec_mask_token_id: u32 = std.math.maxInt(u32),
     solospec_carry_topk: u32 = 8,
@@ -7774,14 +7979,15 @@ fn forwardBatchImpl(
     std.debug.assert(items.len <= pos_step_arr.len);
     for (items, 0..) |it, bi| {
         const len_i: u32 = @intCast(it.tokens.len);
+        const active_len_i: u32 = verifyItemActiveLen(verify_opt, bi, len_i);
         if (len_i == 0 or m_tot + len_i > self.cfg.max_chunk) return error.InvalidChunkSize;
         self.batch_tok_offs[bi] = m_tot;
         @memcpy(self.host_batch_toks[m_tot .. m_tot + len_i], it.tokens);
         m_tot += len_i;
         pos_step_arr[bi] = it.pos_start;
-        len_step_arr[bi] = len_i;
+        len_step_arr[bi] = active_len_i;
         slot_step_arr[bi] = it.sl.slot_idx;
-        end_step_arr[bi] = it.pos_start + len_i;
+        end_step_arr[bi] = it.pos_start + active_len_i;
         if (verify_opt == null and it.do_sample) {
             self.batch_sample_idx[n_sample] = @intCast(bi);
             n_sample += 1;
@@ -7879,8 +8085,8 @@ fn forwardBatchImpl(
     for (0..w) |r| {
         const rk = self.rankAt(r);
         if (rk.kv_pager.*) |*kp| {
-            for (items) |it| {
-                try kp.ensureRangeAllLayers(it.sl.slot_idx, it.pos_start, it.tokens.len);
+            for (items, 0..) |it, bi| {
+                try kp.ensureRangeAllLayers(it.sl.slot_idx, it.pos_start, len_step_arr[bi]);
             }
             try kp.syncTablesToDevice(self.device, rk.state_arena);
         }
@@ -8104,11 +8310,13 @@ fn forwardBatchImpl(
         const batch_n_g: u32 = @intCast(items.len);
         var split_tok_cursor_g: u32 = 0;
         for (items, 0..) |it, bi| {
+            const active_len_i: u32 = len_step_arr[bi];
+            const pad_len_i: u32 = @intCast(it.tokens.len);
             pos_arr[bi] = it.pos_start;
-            tok_len_arr[bi] = @intCast(it.tokens.len);
+            tok_len_arr[bi] = active_len_i;
             rope_delta_arr[bi] = it.sl.rope_delta;
             g_key.slots[bi] = @intCast(it.sl.slot_idx);
-            g_key.tok_lens[bi] = @intCast(it.tokens.len);
+            g_key.tok_lens[bi] = @intCast(pad_len_i);
             if (verify_opt == null and it.do_sample) {
                 g_key.sample_mask |= @as(u32, 1) << @intCast(bi);
                 if (it.sampling.temperature > 0.0) {
@@ -8119,14 +8327,13 @@ fn forwardBatchImpl(
                     top_k_arr[bi] = it.sampling.top_k;
                 }
             }
-            const seq_len_total_i: u32 = it.pos_start + @as(u32, @intCast(it.tokens.len));
+            const seq_len_total_i: u32 = it.pos_start + active_len_i;
             const use_sparse_i = qsaUseSparseForSeqLen(seq_len_total_i, eff_budget, mc.indexer_compress_ratio, util.env.getQsaSharedTopkEnabled());
             if (use_sparse_i) g_key.sparse_mask |= @as(u32, 1) << @intCast(bi);
             const span_i: u32 = if (use_sparse_i) @min(seq_len_total_i, eff_budget) else seq_len_total_i;
-            const tok_len_i: u32 = @intCast(it.tokens.len);
-            if (tok_len_i <= 4 and span_i >= 128 and split_tok_cursor_g + tok_len_i <= self.max_split_toks) {
-                g_key.split_cnts[bi] = @intCast(computeQsaNumSplits(self.device, @intCast(rk0_g.dev_idx), h_kv0_g, tok_len_i, span_i, batch_n_g));
-                split_tok_cursor_g += tok_len_i;
+            if (pad_len_i <= 4 and span_i >= 128 and split_tok_cursor_g + pad_len_i <= self.max_split_toks) {
+                g_key.split_cnts[bi] = @intCast(computeQsaNumSplits(self.device, @intCast(rk0_g.dev_idx), h_kv0_g, pad_len_i, span_i, batch_n_g));
+                split_tok_cursor_g += pad_len_i;
             }
         }
         if (use_split_graph) {
@@ -8323,7 +8530,7 @@ fn forwardBatchImpl(
                     try self.device.submitBarrierEx(self.rankAt(0).q, &.{}, ps, .{ .barrier = false, .acquire = .none, .release = .agent, .suppress_doorbell = true });
                 }
             } else if (active_capture) {
-                try active_graphs[0].?.markPhase(@intFromEnum(prof_mod.PhaseId.embed_hc));
+                try active_graphs[0].?.markPhase(@backingInt(prof_mod.PhaseId.embed_hc));
             }
         }
         const num_layers = self.w.layers.len;
@@ -8440,7 +8647,7 @@ fn forwardBatchImpl(
                                 try self.device.submitBarrierEx(rk.q, &.{}, ps, .{ .barrier = false, .acquire = .none, .release = .agent, .suppress_doorbell = true });
                             }
                         } else if (active_capture) {
-                            try active_graphs[0].?.markPhase(@intFromEnum(prof_mod.PhaseId.hc_in));
+                            try active_graphs[0].?.markPhase(@backingInt(prof_mod.PhaseId.hc_in));
                         }
                     }
                     switch (lw.attn) {
@@ -8454,7 +8661,7 @@ fn forwardBatchImpl(
                                 try self.device.submitBarrierEx(rk.q, &.{}, ps, .{ .barrier = false, .acquire = .none, .release = .agent, .suppress_doorbell = true });
                             }
                         } else if (active_capture) {
-                            try active_graphs[0].?.markPhase(@intFromEnum(p_id));
+                            try active_graphs[0].?.markPhase(@backingInt(p_id));
                         }
                     }
                 }
@@ -8750,15 +8957,26 @@ test "canUseForwardGraph allows stochastic, c>=2, k=0 verify, mixed decode, and 
     };
     try std.testing.expect(canUseForwardGraph(true, false, false, &k0_verify, vo_full, 4));
 
-    // Banked verify only graphs for c=1, unbanked verify graphs for c>=2
+    // Banked verify graphs for c <= MAX_BANKED_VERIFY_BATCH (8), rejects c > 8 unless unbanked
     const c2_verify = [_]types.BatchSeqItem{
         .{ .sl = &sl_text, .tokens = &tok3, .pos_start = 10, .do_sample = false },
         .{ .sl = &sl_mm, .tokens = &tok3, .pos_start = 4, .do_sample = false },
     };
-    try std.testing.expect(!canUseForwardGraph(true, false, false, &c2_verify, vo_full, 4));
+    try std.testing.expect(canUseForwardGraph(true, false, false, &c2_verify, vo_full, 4));
+    var c8_verify: [8]types.BatchSeqItem = undefined;
+    for (0..8) |i| {
+        c8_verify[i] = .{ .sl = if ((i & 1) == 0) &sl_text else &sl_mm, .tokens = &tok3, .pos_start = 10 + @as(u32, @intCast(i)), .do_sample = false };
+    }
+    try std.testing.expect(canUseForwardGraph(true, false, false, &c8_verify, vo_full, 4));
+    var c9_verify: [9]types.BatchSeqItem = undefined;
+    for (0..9) |i| {
+        c9_verify[i] = .{ .sl = if ((i & 1) == 0) &sl_text else &sl_mm, .tokens = &tok3, .pos_start = 10 + @as(u32, @intCast(i)), .do_sample = false };
+    }
+    try std.testing.expect(!canUseForwardGraph(true, false, false, &c9_verify, vo_full, 4));
     var vo_unbanked = vo_full;
     vo_unbanked.num_banks = 0;
     try std.testing.expect(canUseForwardGraph(true, false, false, &c2_verify, vo_unbanked, 4));
+    try std.testing.expect(canUseForwardGraph(true, false, false, &c9_verify, vo_unbanked, 4));
 
     // Chunk >8 tokens, qsa_ws, qsa_stage_active, or enable_graphs=false stay ungraphed
     const big_chunk = [_]types.BatchSeqItem{.{ .sl = &sl_text, .tokens = &tok9, .pos_start = 0, .do_sample = false }};

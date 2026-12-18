@@ -138,6 +138,16 @@ pub const Qwen4GraphCache = aql_graph.AqlGraphCache(Qwen4GraphKey, GRAPH_CACHE_C
 pub const Qwen4GraphEntry = Qwen4GraphCache.Entry;
 pub const Qwen4SplitGraphCache = aql_graph.SplitGraphCache(Qwen4GraphKey, SPLIT_GRAPH_CACHE_CAP, SPLIT_GRAPH_KA_CAP);
 
+/// Maps a maximum per-batch verify/commit sequence length (1..8) to a small
+/// fixed bucket schedule (`1, 4, 5, 8`) so batched verify & draft graphs stay
+/// within <= 4 graph keys instead of thrashing GRAPH_CACHE_CAP = 32.
+pub fn verifyBucketLen(max_ver_n: usize) usize {
+    if (max_ver_n <= 1) return 1;
+    if (max_ver_n <= 4) return 4;
+    if (max_ver_n == 5) return 5;
+    return 8;
+}
+
 pub const PleStorageMode = ngram.PleStorageMode;
 
 pub const Qwen4EngineConfig = struct {
@@ -551,7 +561,7 @@ pub const GgmlKernels = struct {
     by_kind: [6]GgmlKindKernels = std.mem.zeroes([6]GgmlKindKernels),
 
     pub fn forKind(self: *const GgmlKernels, kind: ggml_quant.GgmlKind) GgmlKindKernels {
-        return self.by_kind[@intFromEnum(kind)];
+        return self.by_kind[@backingInt(kind)];
     }
 };
 
@@ -735,8 +745,8 @@ pub fn loadQwen4KernelsForDevEx(
         .hc_up_gate_mix_64x64 = try device.getKernel(hc_mod, "hix2_qwen4_hc_up_gate_mix_64x64_f16"),
         .hc_quant_rows_i8 = try device.getKernel(hc_mod, "hix2_qwen4_hc_quant_rows_i8"),
         .hc_up_gate_mix_64x64_i8 = try device.getKernel(hc_mod, "hix2_qwen4_hc_up_gate_mix_64x64_i8"),
-            .hc_up_gate_mix_64x128_i8 = try device.getKernel(hc_mod, "hix2_qwen4_hc_up_gate_mix_64x128_i8"),
-            .hc_up_gate_mix_64x128_i8_shat8 = try device.getKernel(hc_mod, "hix2_qwen4_hc_up_gate_mix_64x128_i8_shat8"),
+        .hc_up_gate_mix_64x128_i8 = try device.getKernel(hc_mod, "hix2_qwen4_hc_up_gate_mix_64x128_i8"),
+        .hc_up_gate_mix_64x128_i8_shat8 = try device.getKernel(hc_mod, "hix2_qwen4_hc_up_gate_mix_64x128_i8_shat8"),
         .hc_down_silu_inj_64x64_4w_i8 = try device.getKernel(hc_mod, "hix2_qwen4_hc_down_silu_inj_64x64_4w_i8"),
         .hc_down_splitk_64x128_i8 = try device.getKernel(hc_mod, "hix2_qwen4_hc_down_splitk_64x128_i8"),
         .hc_down_splitk_64x80_i8 = try device.getKernel(hc_mod, "hix2_qwen4_hc_down_splitk_64x80_i8"),
@@ -2510,6 +2520,52 @@ test "computeScratchSizesTp sizes MoE buffers for max(r, k_trained)" {
     const rwts_idx = comptime std.meta.fieldIndex(Qwen4Scratch, "rwts").?;
     try std.testing.expectEqual(@as(usize, 64 * 16 * 4), exp_sz[rids_idx]); // rids
     try std.testing.expectEqual(@as(usize, 64 * 16 * 4), exp_sz[rwts_idx]); // rwts
+}
+
+test "verifyBucketLen uses <= 4 buckets and keeps Qwen4GraphKey bounded" {
+    try std.testing.expectEqual(@as(usize, 1), verifyBucketLen(0));
+    try std.testing.expectEqual(@as(usize, 1), verifyBucketLen(1));
+    try std.testing.expectEqual(@as(usize, 4), verifyBucketLen(2));
+    try std.testing.expectEqual(@as(usize, 4), verifyBucketLen(3));
+    try std.testing.expectEqual(@as(usize, 4), verifyBucketLen(4));
+    try std.testing.expectEqual(@as(usize, 5), verifyBucketLen(5));
+    try std.testing.expectEqual(@as(usize, 8), verifyBucketLen(6));
+    try std.testing.expectEqual(@as(usize, 8), verifyBucketLen(7));
+    try std.testing.expectEqual(@as(usize, 8), verifyBucketLen(8));
+
+    // Across arbitrary per-slot k_i in 0..4 (ver_n in 1..5) on a fixed c=4 cohort,
+    // padding every slot to verifyBucketLen(max_ver_n) produces at most 3 distinct keys (<= 4).
+    var unique_keys: [8]Qwen4GraphKey = undefined;
+    var n_unique: usize = 0;
+    for ([_]usize{ 1, 2, 3, 4, 5 }) |ver_a| {
+        for ([_]usize{ 1, 2, 3, 4, 5 }) |ver_b| {
+            const max_ver = @max(ver_a, ver_b);
+            const bucket: u8 = @intCast(verifyBucketLen(max_ver));
+            var k = Qwen4GraphKey{
+                .n_seqs = 4,
+                .m_tokens = @as(u16, bucket) * 4,
+                .is_verify = 1,
+                .verify_num_banks = if (bucket > 1) bucket else 0,
+            };
+            for (0..4) |bi| {
+                k.slots[bi] = @intCast(bi);
+                k.tok_lens[bi] = bucket;
+                k.split_cnts[bi] = 1;
+            }
+            var seen = false;
+            for (unique_keys[0..n_unique]) |prev| {
+                if (std.meta.eql(prev, k)) {
+                    seen = true;
+                    break;
+                }
+            }
+            if (!seen) {
+                unique_keys[n_unique] = k;
+                n_unique += 1;
+            }
+        }
+    }
+    try std.testing.expect(n_unique <= 4);
 }
 
 test {

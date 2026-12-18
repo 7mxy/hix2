@@ -584,7 +584,7 @@ __device__ __forceinline__ void hix2_qwen4_gdn_recurrence_banked_launch(Hix2Qwen
     const uint32_t hv = static_cast<uint32_t>(blockIdx.x);
     const uint32_t tile = static_cast<uint32_t>(blockIdx.y);
     const uint32_t num_tiles = static_cast<uint32_t>(gridDim.y);
-    const uint32_t eff_banks = args.num_banks & 0xFFFFu;
+    const uint32_t eff_banks = args.num_banks & 0xFFu;
     if (hv >= args.num_v_heads || (num_tiles != 8u && num_tiles != 12u) ||
         tile >= num_tiles || args.head_dim != 128u ||
         args.m_tokens == 0u || eff_banks == 0u) return;
@@ -603,6 +603,18 @@ __device__ __forceinline__ void hix2_qwen4_gdn_recurrence_banked_launch(Hix2Qwen
         args.state_bank_vas, args.base_bank, eff_banks,
         reinterpret_cast<G_PTR(float)>(args.y_raw_va),
         smem);
+
+    const uint32_t padded_m = (args.num_banks >> 8) & 0xFFu;
+    if (padded_m > args.m_tokens && tile == 0u) {
+        const uint32_t tid_z = static_cast<uint32_t>(threadIdx.x);
+        const uint64_t y_stride = static_cast<uint64_t>(args.num_v_heads) * 128u;
+        G_PTR(float) y_pad = reinterpret_cast<G_PTR(float)>(args.y_raw_va) +
+            (static_cast<uint64_t>(args.m_tokens) * args.num_v_heads + hv) * 128u + tid_z;
+        for (uint32_t tp = args.m_tokens; tp < padded_m; ++tp) {
+            *y_pad = 0.0f;
+            y_pad += y_stride;
+        }
+    }
 }
 
 extern "C" __global__ __launch_bounds__(128, 16)
@@ -758,7 +770,8 @@ __device__ __forceinline__ void hix2_qwen4_gdn_rec_norm_gate_fwht_impl(
     uint32_t col_off,
     uint32_t seed,
     float eps,
-    float q_scale) {
+    float q_scale,
+    uint32_t padded_m = 0u) {
     const uint32_t tid = static_cast<uint32_t>(threadIdx.x);
     const uint32_t half = tid >> 7;
     const uint32_t htid = tid & 127u;
@@ -903,6 +916,15 @@ __device__ __forceinline__ void hix2_qwen4_gdn_rec_norm_gate_fwht_impl(
             out_i8_va, out_sc_va, smem.fwht.lds_tiles, smem.fwht.s_am);
         if (ti + 1u < m_b) __syncthreads();
     }
+    if constexpr (Banked) {
+        for (uint32_t ti = m_b; ti < padded_m; ++ti) {
+            const uint64_t tok_off = static_cast<uint64_t>(ti) * num_v_heads * 128u;
+            for (uint32_t h = tid >> 5; h < num_v_heads; h += 8u) {
+                *reinterpret_cast<G_PTR(uint32_t)>(out_i8_va + tok_off + static_cast<uint64_t>(h) * 128u + static_cast<uint64_t>(tid & 31u) * 4u) = 0u;
+            }
+            if (tid == 0u) reinterpret_cast<G_PTR(float)>(out_sc_va)[ti] = 0.0f;
+        }
+    }
 }
 
 template <bool NtState>
@@ -945,6 +967,7 @@ __device__ __forceinline__ void hix2_qwen4_gdn_rec_norm_gate_fwht_banked_launch(
         args.num_banks == 0u || args.head_dim != 128u ||
         args.num_v_heads == 0u || args.num_v_heads > 32u) return;
 
+    const uint32_t padded_m = (args.pad > args.m_tokens) ? args.pad : args.m_tokens;
     hix2_qwen4_gdn_rec_norm_gate_fwht_impl<true, NtState>(
         hv, by, 0u, args.m_tokens, 0ull,
         args.base_bank, args.num_banks, args.state_bank_vas,
@@ -952,7 +975,7 @@ __device__ __forceinline__ void hix2_qwen4_gdn_rec_norm_gate_fwht_banked_launch(
         args.y_raw_va, args.z_va, args.norm_w_va, args.inv_col_scale_va,
         args.out_i8_va, args.out_sc_va, args.arrive_ctr_va,
         args.num_k_heads, args.num_v_heads, HIX2_QWEN4_GDN_UPDATE_BIT, args.output_gate_type,
-        args.col_off, args.seed, args.eps, args.q_scale);
+        args.col_off, args.seed, args.eps, args.q_scale, padded_m);
 }
 
 extern "C" __global__ __launch_bounds__(256)

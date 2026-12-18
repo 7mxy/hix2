@@ -5,6 +5,7 @@ pub const RawAqlPacket = [64]u8;
 
 pub const PatchKind = enum(u8) {
     pos_u32,
+    tok_len_u32,
     seq_len_u32,
     last_pos_u32,
     rand_f32,
@@ -1095,6 +1096,10 @@ pub fn applyPatchesToSliceWithContext(
         const si: usize = slot.seq_idx;
         switch (slot.kind) {
             .pos_u32 => std.mem.writeInt(u32, hp[slot.kernarg_off..][0..4], ctx.pos_per_seq[si], .little),
+            .tok_len_u32 => {
+                const len_i: u32 = if (ctx.tok_len_per_seq) |tl| tl[si] else 1;
+                std.mem.writeInt(u32, hp[slot.kernarg_off..][0..4], len_i, .little);
+            },
             .seq_len_u32 => {
                 const len_i: u32 = if (ctx.tok_len_per_seq) |tl| tl[si] else 1;
                 std.mem.writeInt(u32, hp[slot.kernarg_off..][0..4], ctx.pos_per_seq[si] + len_i, .little);
@@ -2228,4 +2233,27 @@ test "AqlGraph propagates counter reset copyH2D failure on enableChain" {
     try std.testing.expect(g.chain_enabled);
     try std.testing.expect(!g.chain_ctr_dirty);
     try std.testing.expectEqual(@as(u64, 0), std.mem.readInt(u64, g.chain_ctr_buf.?.host_ptr.?[0..8], .little));
+}
+
+test "applyPatchesToSliceWithContext patches tok_len_u32 and seq_len_u32 per seq" {
+    var ka: [32]u8 = @splat(0);
+    const patches = [_]PatchSlot{
+        .{ .kernarg_off = 0, .seq_idx = 0, .kind = .pos_u32 },
+        .{ .kernarg_off = 4, .seq_idx = 0, .kind = .tok_len_u32 },
+        .{ .kernarg_off = 8, .seq_idx = 0, .kind = .seq_len_u32 },
+        .{ .kernarg_off = 12, .seq_idx = 1, .kind = .tok_len_u32 },
+        .{ .kernarg_off = 16, .seq_idx = 1, .kind = .seq_len_u32 },
+    };
+    const pos = [_]u32{ 100, 250 };
+    const lens = [_]u32{ 4, 2 };
+    applyPatchesToSliceWithContext(&ka, &patches, &.{}, .{
+        .pos_per_seq = &pos,
+        .tok_len_per_seq = &lens,
+        .rand_per_seq = &.{},
+    });
+    try std.testing.expectEqual(@as(u32, 100), std.mem.readInt(u32, ka[0..4], .little));
+    try std.testing.expectEqual(@as(u32, 4), std.mem.readInt(u32, ka[4..8], .little));
+    try std.testing.expectEqual(@as(u32, 104), std.mem.readInt(u32, ka[8..12], .little));
+    try std.testing.expectEqual(@as(u32, 2), std.mem.readInt(u32, ka[12..16], .little));
+    try std.testing.expectEqual(@as(u32, 252), std.mem.readInt(u32, ka[16..20], .little));
 }

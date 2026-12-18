@@ -78,6 +78,9 @@ pub const Names = struct {
     pub const mtp_batch_spec: [:0]const u8 = "HIX2_MTP_BATCH_SPEC";
     pub const dflash2_prof: [:0]const u8 = "HIX2_DFLASH2_PROF";
     pub const aql_chain: [:0]const u8 = "HIX2_AQL_CHAIN";
+    pub const dflash2_fused_conv: [:0]const u8 = "HIX2_DFLASH2_FUSED_CONV";
+    pub const gdn_nt_state: [:0]const u8 = "HIX2_GDN_NT_STATE";
+    pub const qsa_shared_topk: [:0]const u8 = "HIX2_QSA_SHARED_TOPK";
 
     // Standard HuggingFace & POSIX vars read alongside HIX2_*
     pub const hf_hub_offline: [:0]const u8 = "HF_HUB_OFFLINE";
@@ -131,6 +134,9 @@ pub const HIX2_ENV_DOCS = [_]EnvVarDoc{
     .{ .name = Names.mtp_batch_spec, .subsystem = .speculator, .values = "0|false|1|true", .default_value = "1", .description = "Set to 0 or false to disable batched MTP speculation" },
     .{ .name = Names.dflash2_prof, .subsystem = .speculator, .values = "<any>", .default_value = "unset", .description = "Enable DFlash2 speculative drafting profiler when set" },
     .{ .name = Names.aql_chain, .subsystem = .gpu, .values = "0|1", .default_value = "0", .description = "Set to 1 to enable barrier-free HIX2-KIR AQL kernel chaining for M<=64 graphs" },
+    .{ .name = Names.dflash2_fused_conv, .subsystem = .speculator, .values = "0|1", .default_value = "1", .description = "Enable fused grouped-conv kernels in DFlash2 layers (A/B toggle)" },
+    .{ .name = Names.gdn_nt_state, .subsystem = .model_qwen4, .values = "0|false|1|true", .default_value = "0", .description = "Set to 1 or true to enable non-temporal global stores and register state path for Qwen4 GDN recurrence (opt-in; A/B toggle)" },
+    .{ .name = Names.qsa_shared_topk, .subsystem = .model_qwen4, .values = "0|1", .default_value = "1", .description = "Use exact QSA dense limit budget+(compress_ratio-1) and verified shared top-k index reuse across QSA layers (A/B toggle)" },
 };
 
 // ---------------------------------------------------------------------------
@@ -455,6 +461,21 @@ pub fn getAqlChainEnabled() bool {
     return parseOptionalOneZero(raw) orelse false;
 }
 
+pub fn getDFlash2FusedConvEnabled() bool {
+    const s = getRawSlice(Names.dflash2_fused_conv) orelse return true;
+    return parseBoolZeroFalse(s);
+}
+
+pub fn getGdnNtStateEnabled() bool {
+    const s = getRawSlice(Names.gdn_nt_state) orelse return false;
+    return parseBoolTrue(s);
+}
+
+pub fn getQsaSharedTopkEnabled() bool {
+    const s = getRawSlice(Names.qsa_shared_topk) orelse return true;
+    return parseBoolZeroFalse(s);
+}
+
 // ---------------------------------------------------------------------------
 // Tests
 // ---------------------------------------------------------------------------
@@ -490,6 +511,38 @@ test "HIX2_ENV_DOCS lists unique HIX2_* names and covers parsers cleanly" {
     try std.testing.expectEqual(@as(?u32, null), parseIntInRange(u32, "0", 1, 1024));
     try std.testing.expectEqual(@as(?u32, null), parseIntInRange(u32, "2048", 1, 1024));
     try std.testing.expectEqual(@as(?u32, null), parseIntInRange(u32, "abc", 1, 1024));
+}
+
+test "Qwen4 fusion A/B toggle env vars defaults and parsers behave cleanly" {
+    if (std.c.getenv(Names.dflash2_fused_conv) == null) {
+        try std.testing.expect(getDFlash2FusedConvEnabled());
+    }
+    if (std.c.getenv(Names.gdn_nt_state) == null) {
+        try std.testing.expect(!getGdnNtStateEnabled());
+    }
+    if (std.c.getenv(Names.qsa_shared_topk) == null) {
+        try std.testing.expect(getQsaSharedTopkEnabled());
+    }
+
+    var found_gdn_nt = false;
+    for (HIX2_ENV_DOCS) |desc| {
+        if (std.mem.eql(u8, desc.name, Names.gdn_nt_state)) {
+            found_gdn_nt = true;
+            try std.testing.expectEqualStrings("0", desc.default_value);
+        }
+    }
+    try std.testing.expect(found_gdn_nt);
+
+    try std.testing.expect(parseBoolZeroFalse("1"));
+    try std.testing.expect(parseBoolZeroFalse("true"));
+    try std.testing.expect(!parseBoolZeroFalse("0"));
+    try std.testing.expect(!parseBoolZeroFalse("false"));
+    try std.testing.expect(!parseBoolZeroFalse("FALSE"));
+    try std.testing.expect(parseBoolTrue("1"));
+    try std.testing.expect(parseBoolTrue("true"));
+    try std.testing.expect(parseBoolTrue("TRUE"));
+    try std.testing.expect(!parseBoolTrue("0"));
+    try std.testing.expect(!parseBoolTrue("false"));
 }
 
 test "map-backed CLI env accessors parse values and reject invalid port" {

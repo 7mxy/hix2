@@ -1457,7 +1457,7 @@ pub const MtpRuntime = struct {
         if (graph) |gc| try gc.recordPatch(patch_idx, @offsetOf(abi.Hix2Qwen4QsaPrepArgs, "pos_start"), .pos_u32);
 
         const seq_len_total: u32 = pos_start + len_i;
-        if (!kv_only_prefill and seq_len_total > eff_budget) {
+        if (!kv_only_prefill and forward.qsaUseSparseForSeqLen(seq_len_total, eff_budget, i_comp, util.env.getQsaSharedTopkEnabled())) {
             const topk_toff: u64 = if (tail_sample_only) @as(u64, m_tot - 1) else toff;
             const topk_pos: u32 = if (tail_sample_only) (pos_start + m_tot - 1) else pos_start;
             const topk_len: u32 = if (tail_sample_only) 1 else len_i;
@@ -2042,7 +2042,7 @@ pub const MtpRuntime = struct {
                 if (it.do_sample) g_key.sample_mask |= @as(u32, 1) << @intCast(bi);
                 const len_i: u32 = @intCast(it.tokens.len);
                 const seq_len_total_i: u32 = it.pos_start + len_i;
-                const use_sparse_i: u32 = if (seq_len_total_i > eff_budget) 1 else 0;
+                const use_sparse_i: u32 = if (forward.qsaUseSparseForSeqLen(seq_len_total_i, eff_budget, i_comp, util.env.getQsaSharedTopkEnabled())) 1 else 0;
                 if (use_sparse_i != 0) g_key.sparse_mask |= @as(u32, 1) << @intCast(bi);
                 const span_i: u32 = if (use_sparse_i != 0) @min(seq_len_total_i, eff_budget) else seq_len_total_i;
                 const attn_len_i: u32 = if (tail_sample_only) 1 else len_i;
@@ -2265,7 +2265,7 @@ pub const MtpRuntime = struct {
                     const attn_bt_va: u64 = if (m_is_stage) rr.qsa_kvstream.?.stageBtVa(0, bi) else qsa_bt_va;
                     const attn_res_va: u64 = if (m_is_stage) 0 else qsa_kv_res_va;
                     const seq_len_total: u32 = it.pos_start + len_i;
-                    const use_sparse: u32 = if (seq_len_total > eff_budget) 1 else 0;
+                    const use_sparse: u32 = if (forward.qsaUseSparseForSeqLen(seq_len_total, eff_budget, i_comp, util.env.getQsaSharedTopkEnabled())) 1 else 0;
                     const span: u32 = if (use_sparse != 0) @min(seq_len_total, eff_budget) else seq_len_total;
                     const sel_blks_va = if (use_sparse != 0) rk.scratch.qsa_sel_blocks.va + attn_toff * @as(u64, max_sel) * 4 else 0;
                     const sel_cnts_va = if (use_sparse != 0) rk.scratch.qsa_sel_counts.va + attn_toff * 4 else 0;
@@ -3492,7 +3492,7 @@ pub const MtpRuntime = struct {
         for (0..n_steps) |s| {
             const pos_s: u32 = local_pos_before + @as(u32, @intCast(s));
             const seq_len_s: u32 = pos_s + 1;
-            const use_sparse_s = (seq_len_s > eff_budget);
+            const use_sparse_s = forward.qsaUseSparseForSeqLen(seq_len_s, eff_budget, i_comp, util.env.getQsaSharedTopkEnabled());
             pos_arr[s] = pos_s;
             if (use_sparse_s) chain_key.use_sparse_mask |= (@as(u8, 1) << @as(u3, @intCast(s)));
             const span_s: u32 = if (use_sparse_s) @min(seq_len_s, eff_budget) else seq_len_s;
@@ -3596,7 +3596,7 @@ pub const MtpRuntime = struct {
             for (0..n_steps) |s| {
                 const pos_s: u32 = pos_arr[s];
                 const seq_len_s: u32 = pos_s + 1;
-                const use_sparse: u32 = if (seq_len_s > eff_budget) 1 else 0;
+                const use_sparse: u32 = if (forward.qsaUseSparseForSeqLen(seq_len_s, eff_budget, i_comp, util.env.getQsaSharedTopkEnabled())) 1 else 0;
                 const span_s: u32 = if (use_sparse != 0) @min(seq_len_s, eff_budget) else seq_len_s;
                 const can_split: bool = (1 <= engine.max_split_toks) and (span_s >= 128);
                 var sub_out_vas: [abi.HIX2_TP_MAX_WORLD]u64 = @splat(0);
@@ -4208,7 +4208,7 @@ pub const MtpRuntime = struct {
 
             var toks_buf: [abi.HIX2_QWEN4_VERIFY_MAX_M]u32 = @splat(0);
             @memcpy(toks_buf[0..ver_n], ver_in[0..ver_n]);
-            const use_sparse: bool = (pos_before + ver_n > mc.indexer_budget);
+            const use_sparse: bool = forward.qsaUseSparseForSeqLen(@intCast(pos_before + ver_n), mc.indexer_budget, mc.indexer_compress_ratio, util.env.getQsaSharedTopkEnabled());
             const t_mega_prof0: u64 = if (engine.prof != null) prof_mod.nowMonotonicNs() else 0;
             var verify_seqs: [abi.HIX2_TP_MAX_WORLD]u64 = @splat(0);
             for (0..w) |r| {

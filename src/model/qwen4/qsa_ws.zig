@@ -465,7 +465,10 @@ pub fn runQsaLayerWorkingSet(
             sub_off += sub_len;
         }
 
-        const use_sparse = (seq_len_total_i > eff_budget);
+        const ws_num_blks: u32 = (seq_len_total_i + 15) / 16;
+        const use_sparse = forward.qsaUseSparseFromEnv(seq_len_total_i, eff_budget, i_comp) or
+            (ws_num_blks > ws.pool.cfg.num_vram_slots) or
+            (ws_num_blks > ws.host_all_lbs.len);
         if (!use_sparse) {
             // Phase B1 (dense): stage all logical blocks into VRAM working set, run attention, unpin.
             const num_blks: u32 = (seq_len_total_i + 15) / 16;

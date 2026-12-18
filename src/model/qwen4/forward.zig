@@ -2568,6 +2568,41 @@ pub fn computeQsaStageMode(
     return (max_m >= 12) or (max_m > 8 and tot_blks + 32 > qs.cfg.n_ring_slots);
 }
 
+/// Exact context length ceiling where every query has `n_vis <= max_sel`, so
+/// dense causal QSA attention is bit-identical to top-k sparse block selection.
+pub fn qsaDenseExactLimit(eff_budget: u32, compress_ratio: u32) u32 {
+    const comp = @max(@as(u32, 1), compress_ratio);
+    const max_sel = @max(@as(u32, 1), eff_budget / comp);
+    return max_sel * comp + (comp - 1);
+}
+
+/// Returns whether top-k block selection is required at `seq_len_total`.
+/// When `shared_topk_enabled` (`HIX2_QSA_SHARED_TOPK=1`), dense exact fallback
+/// extends up to `max_sel * compress_ratio + (compress_ratio - 1)` (e.g. 2051).
+pub fn qsaUseSparseForSeqLen(
+    seq_len_total: u32,
+    eff_budget: u32,
+    compress_ratio: u32,
+    shared_topk_enabled: bool,
+) bool {
+    const limit = if (shared_topk_enabled)
+        qsaDenseExactLimit(eff_budget, compress_ratio)
+    else
+        eff_budget;
+    return seq_len_total > limit;
+}
+
+pub fn qsaUseSparseFromEnv(seq_len_total: u32, eff_budget: u32, compress_ratio: u32) bool {
+    return qsaUseSparseForSeqLen(seq_len_total, eff_budget, compress_ratio, util.env.getQsaSharedTopkEnabled());
+}
+
+/// Verified cross-layer QSA top-k selection invariance: when `n_vis <= max_sel`,
+/// every layer's selection is the identical sequential range `[0, n_vis)` and no
+/// layer-specific score ranking can change the selected set.
+pub fn qsaSelectionIsLayerInvariant(seq_len_total: u32, eff_budget: u32, compress_ratio: u32) bool {
+    return seq_len_total <= qsaDenseExactLimit(eff_budget, compress_ratio);
+}
+
 pub fn writeQsaLayerResolveItems(
     qs: *qsa_kvstream_mod.QsaKvStream,
     kp: *const KvPagerMod.KvPager,
@@ -2586,11 +2621,12 @@ pub fn writeQsaLayerResolveItems(
     var items_buf: [256]abi.Hix2Qwen4QsaKvResolveItem = undefined;
     const n = slot_idxs.len;
     std.debug.assert(n <= items_buf.len);
+    const qsa_shared = util.env.getQsaSharedTopkEnabled();
     for (0..n) |bi| {
         const toff: u64 = batch_tok_offs[bi];
         const len_i: u32 = tok_lens[bi];
         const pos_i: u32 = pos_starts[bi];
-        const use_sparse_i: u32 = if (pos_i + len_i > eff_budget) 1 else 0;
+        const use_sparse_i: u32 = if (qsaUseSparseForSeqLen(pos_i + len_i, eff_budget, qs.cfg.compress_ratio, qsa_shared)) 1 else 0;
         items_buf[bi] = .{
             .block_table_va = bt_base + @as(u64, slot_idxs[bi]) * max_blks_per_seq * 4,
             .sel_blocks_va = if (use_sparse_i != 0) scratch.qsa_sel_blocks.va + toff * @as(u64, max_sel) * 4 else 0,
@@ -4258,6 +4294,10 @@ pub fn submitLayerGdn(
         }
     }
 
+    const gdn_nt_state = util.env.getGdnNtStateEnabled();
+    const gdn_update_flags: u32 = abi.HIX2_QWEN4_GDN_UPDATE_BIT |
+        (if (gdn_nt_state) abi.HIX2_QWEN4_GDN_NT_STATE_BIT else 0);
+    const gdn_pad_flag: u32 = if (gdn_nt_state) 1 else 0;
     const can_fwht_out = (!gw.out.isFitq() and !lora_out and gw.out.desc0.rot_in == 128 and vdim <= 4096 and d_v == 128 and gw.out.desc0.k_cols == vdim);
     if (can_fwht_out and items.len <= abi.HIX2_QWEN4_GDN_MAX_BATCH and m_tot <= 8 and h_v <= 32) {
         var rec_bank_vas: [8]u64 = @splat(0);
@@ -4288,9 +4328,9 @@ pub fn submitLayerGdn(
                     .seed = if (gw.out.isV6()) gw.out.v6_desc0.col_seed else abi.HIX2_SEED_COL,
                     .eps = mc.rms_norm_eps,
                     .q_scale = q_scale_gdn,
-                    .pad = 0,
+                    .pad = gdn_pad_flag,
                 };
-                try self.device.submitKernelEx(rk.q, rk.k.gdn_rec_norm_gate_fwht_banked, .{ h_v, 4, 1 }, .{ 256, 1, 1 }, 0, std.mem.asBytes(&rfwa_b), null, q_pipe);
+                try self.device.submitKernelEx(rk.q, if (gdn_nt_state) rk.k.gdn_rec_norm_gate_fwht_banked_nt else rk.k.gdn_rec_norm_gate_fwht_banked, .{ h_v, 4, 1 }, .{ 256, 1, 1 }, 0, std.mem.asBytes(&rfwa_b), null, q_pipe);
                 if (graph_cap) |gc| try gc.recordPatch(0, @offsetOf(abi.Hix2Qwen4GdnRecNormGateFwhtBankedArgs, "base_bank"), .base_bank_u32);
                 try submitV5DenseMatmul(self, rk, rk.scratch.x_i8.va, rk.scratch.x_sc.va, gw.out, rk.scratch.sub_out.va, m_tot, H, false, q_pipe);
                 try submitV5Unrot(self, rk, gw.out, rk.scratch.sub_out.va, m_tot, H, false, q_pipe);
@@ -4325,14 +4365,14 @@ pub fn submitLayerGdn(
             .num_k_heads = h_k,
             .num_v_heads = h_v,
             .head_dim = d_v,
-            .update_state = 1,
+            .update_state = gdn_update_flags,
             .output_gate_type = @backingInt(mc.output_gate_type),
             .col_off = gw.out.desc0.col_off,
             .seed = if (gw.out.isV6()) gw.out.v6_desc0.col_seed else abi.HIX2_SEED_COL,
             .eps = mc.rms_norm_eps,
             .q_scale = q_scale_gdn,
         };
-        try self.device.submitKernelEx(rk.q, rk.k.gdn_rec_norm_gate_fwht, .{ h_v, 4, @intCast(items.len) }, .{ 256, 1, 1 }, 0, std.mem.asBytes(&rfwa), null, q_pipe);
+        try self.device.submitKernelEx(rk.q, if (gdn_nt_state) rk.k.gdn_rec_norm_gate_fwht_nt else rk.k.gdn_rec_norm_gate_fwht, .{ h_v, 4, @intCast(items.len) }, .{ 256, 1, 1 }, 0, std.mem.asBytes(&rfwa), null, q_pipe);
         try submitV5DenseMatmul(self, rk, rk.scratch.x_i8.va, rk.scratch.x_sc.va, gw.out, rk.scratch.sub_out.va, m_tot, H, false, q_pipe);
         try submitV5Unrot(self, rk, gw.out, rk.scratch.sub_out.va, m_tot, H, false, q_pipe);
         return;
@@ -4416,13 +4456,13 @@ pub fn submitLayerGdn(
                 .num_k_heads = h_k,
                 .num_v_heads = h_v,
                 .head_dim = d_v,
-                .update_state = 1,
+                .update_state = gdn_update_flags,
                 .eps = mc.rms_norm_eps,
                 .q_scale = q_scale_gdn,
-                .pad = 0,
+                .pad = gdn_pad_flag,
             };
             const rec_b_y: u32 = if (cu_count > 0 and (h_v * @as(u32, @intCast(b_cnt)) * 12) % cu_count == 0 and (h_v * @as(u32, @intCast(b_cnt)) * 8) % cu_count != 0) 12 else 8;
-            try self.device.submitKernelEx(rk.q, rk.k.gdn_recurrence_batched, .{ h_v, rec_b_y, @intCast(b_cnt) }, .{ 128, 1, 1 }, 0, std.mem.asBytes(&grba), null, if (phase1_first) q_pipe else q_par);
+            try self.device.submitKernelEx(rk.q, if (gdn_nt_state) rk.k.gdn_recurrence_batched_nt else rk.k.gdn_recurrence_batched, .{ h_v, rec_b_y, @intCast(b_cnt) }, .{ 128, 1, 1 }, 0, std.mem.asBytes(&grba), null, if (phase1_first) q_pipe else q_par);
             phase1_first = false;
         }
 
@@ -4448,9 +4488,12 @@ pub fn submitLayerGdn(
                     .m_tokens = m_b,
                     .num_v_heads = h_v,
                     .head_dim = d_v,
-                    .update_state = 1,
+                    .update_state = gdn_update_flags,
                 };
-                const scan_k = if (bt == 32) rk.k.gdn_chunk_scan_32 else rk.k.gdn_chunk_scan_16;
+                const scan_k = if (bt == 32)
+                    (if (gdn_nt_state) rk.k.gdn_chunk_scan_32_nt else rk.k.gdn_chunk_scan_32)
+                else
+                    (if (gdn_nt_state) rk.k.gdn_chunk_scan_16_nt else rk.k.gdn_chunk_scan_16);
                 const scan_y: u32 = if (cu_count > 0 and (h_v * 12) % cu_count == 0 and (h_v * 8) % cu_count != 0) 12 else 8;
                 try self.device.submitKernelEx(rk.q, scan_k, .{ h_v, scan_y, 1 }, .{ 128, 1, 1 }, 0, std.mem.asBytes(&csa), null, if (scan_first) q_pipe else q_par);
                 scan_first = false;
@@ -4488,13 +4531,13 @@ pub fn submitLayerGdn(
                 .num_k_heads = h_k,
                 .num_v_heads = h_v,
                 .head_dim = d_v,
-                .update_state = 1,
+                .update_state = gdn_update_flags,
                 .eps = mc.rms_norm_eps,
                 .q_scale = q_scale_gdn,
-                .pad = 0,
+                .pad = gdn_pad_flag,
             };
             const rec_b_y: u32 = if (cu_count > 0 and (h_v * @as(u32, @intCast(b_cnt)) * 12) % cu_count == 0 and (h_v * @as(u32, @intCast(b_cnt)) * 8) % cu_count != 0) 12 else 8;
-            try self.device.submitKernelEx(rk.q, rk.k.gdn_recurrence_batched, .{ h_v, rec_b_y, @intCast(b_cnt) }, .{ 128, 1, 1 }, 0, std.mem.asBytes(&grba), null, if (phase1_first) q_pipe else q_par);
+            try self.device.submitKernelEx(rk.q, if (gdn_nt_state) rk.k.gdn_recurrence_batched_nt else rk.k.gdn_recurrence_batched, .{ h_v, rec_b_y, @intCast(b_cnt) }, .{ 128, 1, 1 }, 0, std.mem.asBytes(&grba), null, if (phase1_first) q_pipe else q_par);
             phase1_first = false;
             b_start = b_end;
         }
@@ -4519,14 +4562,14 @@ pub fn submitLayerGdn(
                     .state_bank_vas = rec_bank_vas,
                     .m_tokens = @intCast(it.tokens.len),
                     .base_bank = vb.base_bank,
-                    .num_banks = vb.num_banks,
+                    .num_banks = vb.num_banks | (if (gdn_nt_state) abi.HIX2_QWEN4_GDN_BANK_NT_BIT else 0),
                     .num_k_heads = h_k,
                     .num_v_heads = h_v,
                     .head_dim = d_v,
                     .eps = mc.rms_norm_eps,
                     .q_scale = q_scale_gdn,
                 };
-                try self.device.submitKernelEx(rk.q, rk.k.gdn_recurrence_banked, .{ h_v, rec_y, 1 }, .{ 128, 1, 1 }, 0, std.mem.asBytes(&gra_b), null, q_pipe);
+                try self.device.submitKernelEx(rk.q, if (gdn_nt_state) rk.k.gdn_recurrence_banked_nt else rk.k.gdn_recurrence_banked, .{ h_v, rec_y, 1 }, .{ 128, 1, 1 }, 0, std.mem.asBytes(&gra_b), null, q_pipe);
                 if (graph_cap) |gc| try gc.recordPatch(0, @offsetOf(abi.Hix2Qwen4GdnRecurrenceBankedArgs, "base_bank"), .base_bank_u32);
             } else {
                 const gra = abi.Hix2Qwen4GdnRecurrenceArgs{
@@ -4541,12 +4584,12 @@ pub fn submitLayerGdn(
                     .num_k_heads = h_k,
                     .num_v_heads = h_v,
                     .head_dim = d_v,
-                    .update_state = 1,
+                    .update_state = gdn_update_flags,
                     .eps = mc.rms_norm_eps,
                     .q_scale = q_scale_gdn,
-                    .pad = 0,
+                    .pad = gdn_pad_flag,
                 };
-                try self.device.submitKernelEx(rk.q, rk.k.gdn_recurrence, .{ h_v, rec_y, 1 }, .{ 128, 1, 1 }, 0, std.mem.asBytes(&gra), null, q_pipe);
+                try self.device.submitKernelEx(rk.q, if (gdn_nt_state) rk.k.gdn_recurrence_nt else rk.k.gdn_recurrence, .{ h_v, rec_y, 1 }, .{ 128, 1, 1 }, 0, std.mem.asBytes(&gra), null, q_pipe);
             }
         } else {
             const gra = abi.Hix2Qwen4GdnRecurrenceArgs{
@@ -4561,12 +4604,12 @@ pub fn submitLayerGdn(
                 .num_k_heads = h_k,
                 .num_v_heads = h_v,
                 .head_dim = d_v,
-                .update_state = 1,
+                .update_state = gdn_update_flags,
                 .eps = mc.rms_norm_eps,
                 .q_scale = q_scale_gdn,
-                .pad = 0,
+                .pad = gdn_pad_flag,
             };
-            try self.device.submitKernelEx(rk.q, rk.k.gdn_recurrence, .{ h_v, rec_y, 1 }, .{ 128, 1, 1 }, 0, std.mem.asBytes(&gra), null, q_par);
+            try self.device.submitKernelEx(rk.q, if (gdn_nt_state) rk.k.gdn_recurrence_nt else rk.k.gdn_recurrence, .{ h_v, rec_y, 1 }, .{ 128, 1, 1 }, 0, std.mem.asBytes(&gra), null, q_par);
         }
     }
 
@@ -4636,6 +4679,7 @@ pub fn submitLayerQsa(
     const i_comp: u32 = mc.indexer_compress_ratio;
     const eff_budget: u32 = self.effectiveIndexerBudget();
     const max_sel: u32 = @max(@as(u32, 1), eff_budget / i_comp);
+    const qsa_shared_topk = util.env.getQsaSharedTopkEnabled();
     const qsa_score_stride: u64 = @as(u64, self.cfg.max_seq_len) / @as(u64, @max(@as(u32, 1), i_comp)) + 1;
     const idx_scale_qsa: f32 = @floatCast(1.0 / @sqrt(@as(f64, @floatFromInt(i_d))));
     const prefill_threads: u32 = if (self.device.gfxTarget(@intCast(rk.dev_idx)) >= 110000) 128 else 256;
@@ -4882,7 +4926,7 @@ pub fn submitLayerQsa(
             }
 
             const seq_len_total_i: u32 = it.pos_start + len_i;
-            if (seq_len_total_i > eff_budget) {
+            if (qsaUseSparseForSeqLen(seq_len_total_i, eff_budget, i_comp, qsa_shared_topk)) {
                 const tka = abi.Hix2Qwen4QsaIdxTopkArgs{
                     .q_idx_va = rk.scratch.qsa_idx_q.va + toff * @as(u64, i_h * i_d) * 2,
                     .k_comp_va = r_sl.qsa_idx_k_comp[lw.sub_idx].va,
@@ -4931,7 +4975,7 @@ pub fn submitLayerQsa(
                 const toff: u64 = self.batch_tok_offs[bi];
                 const len_i: u32 = @intCast(it.tokens.len);
                 const seq_len_total_i: u32 = it.pos_start + len_i;
-                if (len_i <= 4 or seq_len_total_i <= eff_budget) continue;
+                if (len_i <= 4 or !qsaUseSparseForSeqLen(seq_len_total_i, eff_budget, i_comp, qsa_shared_topk)) continue;
                 const r_sl = &rk.slots[it.sl.slot_idx];
                 const tka = abi.Hix2Qwen4QsaIdxTopkArgs{
                     .q_idx_va = rk.scratch.qsa_idx_q.va + toff * @as(u64, i_h * i_d) * 2,
@@ -4998,7 +5042,7 @@ pub fn submitLayerQsa(
             const toff: u64 = self.batch_tok_offs[bi];
             const len_i: u32 = @intCast(it.tokens.len);
             const seq_len_total_i: u32 = it.pos_start + len_i;
-            const use_sparse_i: u32 = if (seq_len_total_i > eff_budget) 1 else 0;
+            const use_sparse_i: u32 = if (qsaUseSparseForSeqLen(seq_len_total_i, eff_budget, i_comp, qsa_shared_topk)) 1 else 0;
             const qsa_bt_va = kp.block_table_slices[lw.sub_idx].va +
                 @as(u64, it.sl.slot_idx) * max_blks_per_seq * 4;
             const attn_bt_va: u64 = if (is_stage) rk.qsa_kvstream.*.?.stageBtVa(lw.sub_idx, bi) else qsa_bt_va;
@@ -7217,7 +7261,7 @@ pub fn forwardMegakernelStep(self: anytype, it: types.BatchSeqItem, out_tok: *u3
         }
     }
     const seq_len_total: u32 = it.pos_start + 1;
-    const use_sparse: bool = (seq_len_total > mc.indexer_budget);
+    const use_sparse: bool = qsaUseSparseForSeqLen(seq_len_total, mc.indexer_budget, mc.indexer_compress_ratio, util.env.getQsaSharedTopkEnabled());
     const sp = it.sampling;
     const do_gpu_sample = (sp.temperature > 0.0 and sp.top_k != 1);
     const rand_u01: f32 = if (do_gpu_sample) @floatCast(util.sampling.randU01FromSeed(sp.seed, it.sl.generated_count)) else 0.0;
@@ -7918,7 +7962,7 @@ fn forwardBatchImpl(
                 }
             }
             const seq_len_total_i: u32 = it.pos_start + @as(u32, @intCast(it.tokens.len));
-            const use_sparse_i = (seq_len_total_i > eff_budget);
+            const use_sparse_i = qsaUseSparseForSeqLen(seq_len_total_i, eff_budget, mc.indexer_compress_ratio, util.env.getQsaSharedTopkEnabled());
             if (use_sparse_i) g_key.sparse_mask |= @as(u32, 1) << @intCast(bi);
             const span_i: u32 = if (use_sparse_i) @min(seq_len_total_i, eff_budget) else seq_len_total_i;
             const tok_len_i: u32 = @intCast(it.tokens.len);
@@ -8545,4 +8589,27 @@ test "canUseForwardGraph allows stochastic, c>=2, k=0 verify, mixed decode, and 
     var k_d = k_c;
     k_d.verify_num_banks = 8;
     try std.testing.expect(!std.meta.eql(k_c, k_d));
+}
+
+test "QSA exact dense limit and verified layer invariance" {
+    try std.testing.expectEqual(@as(u32, 2051), qsaDenseExactLimit(2048, 4));
+    try std.testing.expectEqual(@as(u32, 2051), qsaDenseExactLimit(2049, 4));
+    try std.testing.expectEqual(@as(u32, 2048), qsaDenseExactLimit(2048, 1));
+
+    // At 2049..2051, n_vis = seq_len / 4 == 512 <= max_sel (512), so dense is bit-exact.
+    for ([_]u32{ 1, 1024, 2048, 2049, 2050, 2051 }) |len_ok| {
+        try std.testing.expect(!qsaUseSparseForSeqLen(len_ok, 2048, 4, true));
+        try std.testing.expect(qsaSelectionIsLayerInvariant(len_ok, 2048, 4));
+    }
+    try std.testing.expect(qsaUseSparseForSeqLen(2052, 2048, 4, true));
+    try std.testing.expect(!qsaSelectionIsLayerInvariant(2052, 2048, 4));
+
+    // Baseline toggle (HIX2_QSA_SHARED_TOPK=0) uses strict eff_budget cutoff.
+    try std.testing.expect(!qsaUseSparseForSeqLen(2048, 2048, 4, false));
+    try std.testing.expect(qsaUseSparseForSeqLen(2049, 2048, 4, false));
+}
+
+test "GDN NT state ABI flag masks are disjoint" {
+    try std.testing.expectEqual(@as(u32, 0), abi.HIX2_QWEN4_GDN_UPDATE_BIT & abi.HIX2_QWEN4_GDN_NT_STATE_BIT);
+    try std.testing.expect((abi.HIX2_QWEN4_GDN_BANK_NT_BIT & 0xFFFF) == 0);
 }

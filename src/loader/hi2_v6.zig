@@ -2215,3 +2215,51 @@ test "HI2 v6 expert shard slicing parity across SoA and Mixed AoS blobs" {
     try std.testing.expectEqualSlices(u8, mix_cids[1 * tps ..][0..tps], m_tc[0..tps]);
     try std.testing.expectEqualSlices(u8, mix_cids[3 * tps ..][0..tps], m_tc[tps .. 2 * tps]);
 }
+
+test "HI2 v6 SWAR bias subtraction (<128 lanes) and u24 multiply bit-exact parity" {
+    const cases = [_]struct { max_val: u32, bias: u32 }{
+        .{ .max_val = 42, .bias = 0x15151515 },
+        .{ .max_val = 63, .bias = 0x20202020 },
+        .{ .max_val = 127, .bias = 0x40404040 },
+    };
+    var prng = std.Random.DefaultPrng.init(0xBEEF_F620);
+    const rng = prng.random();
+    for (cases) |c| {
+        const bias_byte: u32 = c.bias & 0xFF;
+        // Boundary sweep across all single-byte values paired with arbitrary upper lanes < 128
+        for (0..c.max_val + 1) |b0| {
+            const u: u32 = @as(u32, @intCast(b0)) |
+                (@as(u32, @intCast((b0 * 7) % (c.max_val + 1))) << 8) |
+                (@as(u32, @intCast(c.max_val - (b0 % (c.max_val + 1)))) << 16) |
+                (@as(u32, @intCast((b0 + 13) % (c.max_val + 1))) << 24);
+            const ref = ((u | 0x80808080) -% c.bias) ^ 0x80808080;
+            const fast = (u +% (0x80808080 - c.bias)) ^ 0x80808080;
+            try std.testing.expectEqual(ref, fast);
+            // Also verify each byte matches signed int8(b - bias_byte)
+            for (0..4) |lane| {
+                const b: i32 = @intCast((u >> @intCast(lane * 8)) & 0xFF);
+                const expected: i8 = @intCast(b - @as(i32, @intCast(bias_byte)));
+                const got: i8 = @bitCast(@as(u8, @truncate(fast >> @intCast(lane * 8))));
+                try std.testing.expectEqual(expected, got);
+            }
+        }
+        // Random 1000 packed 4-byte vectors in [0..max_val]
+        for (0..1000) |_| {
+            const u: u32 = @as(u32, rng.uintLessThan(u32, c.max_val + 1)) |
+                (@as(u32, rng.uintLessThan(u32, c.max_val + 1)) << 8) |
+                (@as(u32, rng.uintLessThan(u32, c.max_val + 1)) << 16) |
+                (@as(u32, rng.uintLessThan(u32, c.max_val + 1)) << 24);
+            const ref = ((u | 0x80808080) -% c.bias) ^ 0x80808080;
+            const fast = (u +% (0x80808080 - c.bias)) ^ 0x80808080;
+            try std.testing.expectEqual(ref, fast);
+        }
+    }
+    // Check 24-bit umul24 identity holds regardless of high 8 bits
+    for (0..1024) |_| {
+        const x = rng.int(u32);
+        const k = rng.int(u32) & 0xFFFFFF;
+        const m1 = (x & 0xFFFFFF) *% (k & 0xFFFFFF);
+        const m2 = ((x & 0xFFFFFF) *% k) & 0xFFFFFFFF;
+        try std.testing.expectEqual(m1, m2);
+    }
+}

@@ -32,6 +32,8 @@ pub const Names = struct {
     pub const port: [:0]const u8 = "HIX2_PORT";
     pub const gpus: [:0]const u8 = "HIX2_GPUS";
     pub const hsaco_dir: [:0]const u8 = "HIX2_HSACO_DIR";
+    pub const moe_topk: [:0]const u8 = "HIX2_MOE_TOPK";
+    pub const moe_token_alpha: [:0]const u8 = "HIX2_MOE_TOKEN_ALPHA";
 
     // Live autotuner & cache (`src/cli/serve.zig`, `src/gpu/live_autotune.zig`)
     pub const autotune: [:0]const u8 = "HIX2_AUTOTUNE";
@@ -92,6 +94,8 @@ pub const HIX2_ENV_DOCS = [_]EnvVarDoc{
     .{ .name = Names.port, .subsystem = .cli, .values = "<0..65535>", .default_value = "8000", .description = "HTTP server listen port (overridden by --port)" },
     .{ .name = Names.gpus, .subsystem = .cli, .values = "<id|id,id,...>", .default_value = "0", .description = "GPU index or comma-separated TP GPU list (overridden by --gpus)" },
     .{ .name = Names.hsaco_dir, .subsystem = .cli, .values = "<dir>", .default_value = "auto", .description = "Override .hsaco kernel directory (overridden by --hsaco-dir)" },
+    .{ .name = Names.moe_topk, .subsystem = .cli, .values = "<1..16>", .default_value = "unset (model trained k)", .description = "Override active MoE routed experts per token (overridden by --moe-topk)" },
+    .{ .name = Names.moe_token_alpha, .subsystem = .cli, .values = "auto|on|off", .default_value = "auto", .description = "Ebing & Glavas token-alpha norm rescaling mode (overridden by --moe-token-alpha)" },
     .{ .name = Names.autotune, .subsystem = .gpu, .values = "off|calibrate|bandit", .default_value = "off", .description = "Opt-in SKU kernel autotuner mode (overridden by --autotune)" },
     .{ .name = Names.tune_cache_dir, .subsystem = .gpu, .values = "<dir>", .default_value = "~/.cache/hix2", .description = "Autotune SKU JSON cache directory (overridden by --tune-cache-dir)" },
     .{ .name = Names.sdma, .subsystem = .gpu, .values = "0|1|false|true", .default_value = "0 (opt-in)", .description = "Enable usermode KFD SDMA DMA queues with 1 MiB link-gate yielding (overridden by --sdma/--no-sdma)" },
@@ -204,6 +208,17 @@ pub fn isHfHubOffline(em: anytype) bool {
 pub fn isSdmaEnabledFromMap(em: anytype) bool {
     const v = getNonEmptyFromMap(em, Names.sdma) orelse return false;
     return parseBoolTrue(v) or std.ascii.eqlIgnoreCase(v, "on") or std.ascii.eqlIgnoreCase(v, "yes");
+}
+
+pub fn getMoeTopk(em: anytype) !?u32 {
+    const raw = getNonEmptyFromMap(em, Names.moe_topk) orelse return null;
+    const parsed = std.fmt.parseInt(u32, raw, 10) catch return error.InvalidArgs;
+    if (parsed < 1 or parsed > 16) return error.InvalidArgs;
+    return parsed;
+}
+
+pub fn getMoeTokenAlphaRaw(em: anytype) ?[]const u8 {
+    return getNonEmptyFromMap(em, Names.moe_token_alpha);
 }
 
 // ---------------------------------------------------------------------------
@@ -502,6 +517,15 @@ test "map-backed CLI env accessors parse values and reject invalid port" {
     try std.testing.expect(isSdmaEnabledFromMap(env_map));
     try env_map.put(Names.sdma, "true");
     try std.testing.expect(isSdmaEnabledFromMap(env_map));
+
+    try env_map.put(Names.moe_topk, "16");
+    try std.testing.expectEqual(@as(?u32, 16), try getMoeTopk(env_map));
+    try env_map.put(Names.moe_topk, "0");
+    try std.testing.expectError(error.InvalidArgs, getMoeTopk(env_map));
+    try env_map.put(Names.moe_topk, "17");
+    try std.testing.expectError(error.InvalidArgs, getMoeTopk(env_map));
+    try env_map.put(Names.moe_token_alpha, "on");
+    try std.testing.expectEqualStrings("on", getMoeTokenAlphaRaw(env_map).?);
 }
 
 test "aql_chain env descriptor and default off" {

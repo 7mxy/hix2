@@ -1508,7 +1508,8 @@ pub const MtpRuntime = struct {
         const H: u32 = mc.hidden_size;
         const HC: u32 = mc.hc_count;
         const n_exp: u32 = mc.n_routed_experts;
-        const top_k: u32 = mc.num_experts_per_tok;
+        const top_k: u32 = mc.activeMoeTopk();
+        const router_norm_flags: u32 = types.packQwen4RouterNormFlags(mc.norm_topk_prob, mc.moeRouterAlphaTrainedTopk());
         const inv_hc: f32 = 1.0 / @as(f32, @floatFromInt(HC));
         if (w > 1) {
             try engine.tp_group.?.allReduceF16Async(sub_out_vas[0..w], sub_out_vas[0..w], @as(usize, m_eff) * @as(usize, H), engine.tp_queues[0..w]);
@@ -1544,7 +1545,7 @@ pub const MtpRuntime = struct {
                     .hidden_size = H,
                     .num_experts = n_exp,
                     .top_k = top_k,
-                    .norm_topk_prob = if (mc.norm_topk_prob) 1 else 0,
+                    .norm_topk_prob = router_norm_flags,
                     .pad = 0,
                 };
                 try engine.device.submitKernelEx(rk.q, rk.k.router_topk8, .{ m_eff, 1, 1 }, .{ 256, 1, 1 }, 0, std.mem.asBytes(&ra), null, q_pipe);
@@ -1580,7 +1581,7 @@ pub const MtpRuntime = struct {
                     .m_tokens = m_eff,
                     .num_experts = n_exp,
                     .top_k = top_k,
-                    .norm_topk_prob = if (mc.norm_topk_prob) 1 else 0,
+                    .norm_topk_prob = router_norm_flags,
                     .pad = 0,
                     .pad2 = 0,
                 };
@@ -2994,7 +2995,7 @@ pub const MtpRuntime = struct {
         if (mc.head_dim != 256 or mc.indexer_head_dim != 128 or
             mc.hidden_size == 0 or mc.hidden_size > 4096 or (mc.hidden_size & 127) != 0 or
             mc.n_routed_experts == 0 or mc.n_routed_experts > 512 or
-            mc.num_experts_per_tok == 0 or mc.num_experts_per_tok > 16 or
+            mc.activeMoeTopk() == 0 or mc.activeMoeTopk() > 16 or
             mc.indexer_n_heads == 0 or mc.indexer_n_heads > 4 or
             mc.hc_count == 0 or mc.hc_count > 8 or
             mc.hc_lowrank == 0 or mc.hc_lowrank > 2048)
@@ -3148,7 +3149,7 @@ pub const MtpRuntime = struct {
                 .idx_head_dim = mc.indexer_head_dim,
                 .idx_compress_ratio = @max(@as(u32, 1), mc.indexer_compress_ratio),
                 .n_routed_experts = mc.n_routed_experts,
-                .top_k = mc.num_experts_per_tok,
+                .top_k = mc.activeMoeTopk(),
                 .inter_local = sh.tp_inter_local,
                 .sh_inter_local = sh.sh_inter_local,
                 .vocab_size = mc.vocab_size,
@@ -3158,7 +3159,7 @@ pub const MtpRuntime = struct {
                 .q4_rot_in = q4.rot_in,
                 .block_size = 16,
                 .kv_mode = @backingInt(engine.cfg.kv_mode),
-                .norm_topk_prob = if (mc.norm_topk_prob) 1 else 0,
+                .norm_topk_prob = types.packQwen4RouterNormFlags(mc.norm_topk_prob, mc.moeRouterAlphaTrainedTopk()),
                 .mega_ctas = min_ctas,
                 .rank = @intCast(r),
                 .rms_eps = mc.rms_norm_eps,

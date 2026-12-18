@@ -26,6 +26,9 @@ pub const ModelInfo = struct {
     audio_token_id: u32 = 0,
     vision_start_id: u32 = 0,
     vision_end_id: u32 = 0,
+    moe_topk_active: u32 = 0,
+    moe_topk_trained: u32 = 0,
+    moe_token_alpha_active: bool = false,
 };
 
 pub const TokenDelta = struct {

@@ -837,7 +837,14 @@ pub const IoUringHttpServer = struct {
                 try self.armSend(idx);
             },
             .models => {
-                const body = try api.formatModelsJson(self.allocator, self.served_model_name, self.model_info.max_seq_len);
+                const body = try api.formatModelsJsonWithMoe(
+                    self.allocator,
+                    self.served_model_name,
+                    self.model_info.max_seq_len,
+                    self.model_info.moe_topk_active,
+                    self.model_info.moe_topk_trained,
+                    self.model_info.moe_token_alpha_active,
+                );
                 defer self.allocator.free(body);
                 const resp = try formatHttpJsonResponse(self.allocator, "200 OK", body, parsed.keep_alive);
                 defer self.allocator.free(resp);

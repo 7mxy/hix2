@@ -4,6 +4,7 @@ const util = @import("util");
 const hal = @import("../../hal/hal.zig");
 const arena_mod = @import("../../mem/arena.zig");
 const model_config = @import("../../loader/model_config.zig");
+const moe_routing = @import("moe_routing.zig");
 
 const nowNs = util.common.nowNs;
 
@@ -629,10 +630,10 @@ pub fn buildMegaState(
         .max_seq_len = cfg.max_seq_len,
         .block_size = 16,
         .n_routed_experts = mc.n_routed_experts,
-        .top_k = mc.num_experts_per_tok,
+        .top_k = mc.activeMoeTopk(),
         .intermediate_size = resolveOr(cfg.local_intermediate_size, mc.intermediate_size),
         .shared_expert_intermediate_size = resolveOr(cfg.local_shared_intermediate_size, mc.shared_expert_intermediate_size),
-        .norm_topk_prob = if (mc.norm_topk_prob) 1 else 0,
+        .norm_topk_prob = moe_routing.packRouterNormFlags(mc.norm_topk_prob, mc.moeRouterAlphaTrainedTopk()),
         .vocab_size = resolveOr(cfg.local_vocab_size, mc.vocab_size),
         .max_active_seqs = cfg.max_active_seqs,
         .mega_ctas = mega_ctas,
@@ -1083,10 +1084,10 @@ pub fn buildVerifyState(
         .qsa_score_stride = qsa_score_stride,
         .block_size = 16,
         .n_routed_experts = mc.n_routed_experts,
-        .top_k = mc.num_experts_per_tok,
+        .top_k = mc.activeMoeTopk(),
         .intermediate_size = resolveOr(cfg.local_intermediate_size, mc.intermediate_size),
         .shared_expert_intermediate_size = resolveOr(cfg.local_shared_intermediate_size, mc.shared_expert_intermediate_size),
-        .norm_topk_prob = if (mc.norm_topk_prob) 1 else 0,
+        .norm_topk_prob = moe_routing.packRouterNormFlags(mc.norm_topk_prob, mc.moeRouterAlphaTrainedTopk()),
         .vocab_size = resolveOr(cfg.local_vocab_size, mc.vocab_size),
         .max_active_seqs = cfg.max_active_seqs,
         .mega_ctas = mega_ctas,

@@ -34,9 +34,11 @@ pub const VramQwen4PrefixSnapshot = weights.VramQwen4PrefixSnapshot;
 
 pub const Qwen4Engine = engine.Qwen4Engine;
 pub const qsa_kvstream = @import("qsa_kvstream.zig");
+pub const moe_routing = @import("moe_routing.zig");
 
 comptime {
     _ = qsa_kvstream;
+    _ = moe_routing;
 }
 
 test "Qwen4 QSA ABI struct sizes and int8_per32 KV sizing" {

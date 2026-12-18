@@ -2,6 +2,7 @@ const std = @import("std");
 const util_mod = @import("util");
 const hal = @import("../hal/hal.zig");
 const cpu_isa = @import("../cpu/isa.zig");
+const model_config = @import("../loader/model_config.zig");
 const kv_conv_pager = @import("../model/inkling2/kv_conv_pager.zig");
 const continuous_batch = @import("../model/inkling2/engine.zig");
 const spec = @import("../spec/spec.zig");
@@ -88,6 +89,10 @@ pub const CliConfig = struct {
     steer_alpha: ?f32 = null,
     steer_layers: ?[]const u8 = null,
     steer_allow_hook_mismatch: bool = false,
+    // Test-time MoE Top-k Scaling + Token-Alpha Norm Rescaling (Ebing & Glavas, arXiv:2612.13386)
+    moe_topk: ?u32 = null,
+    moe_token_alpha: model_config.MoeTokenAlphaMode = .auto,
+    moe_token_alpha_explicit: bool = false,
 
     // Test & bench suites
     run_smoke: bool = false,
@@ -276,7 +281,8 @@ fn isKnownOption(s: []const u8) bool {
         "--max-tokens",       "--out",                       "--target-bpw",
         "--activation",       "--gate-tier",                 "--bootstrap",
         "--min-tokens",       "--steer-file",                "--steer-alpha",
-        "--steer-layers",     "--steer-allow-hook-mismatch",
+        "--steer-layers",     "--steer-allow-hook-mismatch", "--moe-topk",
+        "--moe-token-alpha",
     };
     for (known) |opt| {
         if (std.mem.eql(u8, sp.flag, opt)) return true;
@@ -339,6 +345,11 @@ pub fn applyEnv(c: *CliConfig, em: anytype) !void {
     if (util_mod.env.getHsacoDir(em)) |v| c.hsaco_dir_opt = v;
     if (util_mod.env.isHfHubOffline(em)) c.offline_mode = true;
     c.sdma_enabled = util_mod.env.isSdmaEnabledFromMap(em);
+    if (try util_mod.env.getMoeTopk(em)) |v| c.moe_topk = v;
+    if (util_mod.env.getMoeTokenAlphaRaw(em)) |raw| {
+        c.moe_token_alpha = model_config.parseMoeTokenAlphaMode(raw) orelse return error.InvalidArgs;
+        c.moe_token_alpha_explicit = true;
+    }
 }
 
 fn isTestSuiteName(s: []const u8) bool {
@@ -603,6 +614,19 @@ fn parseServeOption(c: *CliConfig, arg: []const u8, arg_it: anytype, out: anytyp
     } else if (std.mem.eql(u8, sp.flag, "--steer-allow-hook-mismatch")) {
         if (sp.eq_val != null) return error.InvalidArgs;
         c.steer_allow_hook_mismatch = true;
+    } else if (std.mem.eql(u8, sp.flag, "--moe-topk")) {
+        const raw_mt = try takeOptionValue(sp.flag, sp.eq_val, arg_it, out);
+        c.moe_topk = parseIntRange(u32, raw_mt, 1, model_config.MAX_MOE_TOPK_SUPPORTED) catch {
+            try out.print("Error: invalid --moe-topk '{s}' (expected integer 1..{d})\n", .{ raw_mt, model_config.MAX_MOE_TOPK_SUPPORTED });
+            return error.InvalidArgs;
+        };
+    } else if (std.mem.eql(u8, sp.flag, "--moe-token-alpha")) {
+        const raw_ta = try takeOptionValue(sp.flag, sp.eq_val, arg_it, out);
+        c.moe_token_alpha = model_config.parseMoeTokenAlphaMode(raw_ta) orelse {
+            try out.print("Error: unknown --moe-token-alpha '{s}' (expected auto, on, or off)\n", .{raw_ta});
+            return error.InvalidArgs;
+        };
+        c.moe_token_alpha_explicit = true;
     } else {
         var at_opts = AutotuneCliOpts{
             .autotune_mode = c.autotune_mode,
@@ -934,6 +958,10 @@ pub fn printUsage(cmd: Command, out: anytype) !void {
             \\  --steer-alpha <f32>               Override GLP alpha_default (0.0 = no-op; default: file metadata or 1.0)
             \\  --steer-layers <spec>             Filter active layers (e.g. 12-24 or 10,12,14)
             \\  --steer-allow-hook-mismatch       Opt-in to override glp.hook_point / direction.0 checks
+            \\
+            \\Test-Time MoE Top-k Scaling (Ebing & Glavas, arXiv:2612.13386, EMNLP 2026 Eq. 4):
+            \\  --moe-topk <1..16>                Override active routed experts/token on qwen4_moe (env: HIX2_MOE_TOPK)
+            \\  --moe-token-alpha <auto|on|off>   Token-alpha norm rescaling: auto enables when r != k_trained (env: HIX2_MOE_TOKEN_ALPHA, default: auto)
             \\  -h, --help                        Show this help message
             \\
         , .{}),
@@ -1705,13 +1733,52 @@ test "applyArgs parses --steer-* GLP options and rejects invalid values" {
     }
     // Help text includes mandatory Matt Suiche / weightle.ss attribution
     {
-        var hbuf: [4096]u8 = undefined;
+        var hbuf: [8192]u8 = undefined;
         var hw = std.Io.Writer.fixed(&hbuf);
         try printUsage(.serve, &hw);
         const help_s = hbuf[0..hw.end];
         try std.testing.expect(std.mem.indexOf(u8, help_s, "@msuiche") != null);
         try std.testing.expect(std.mem.indexOf(u8, help_s, "github.com/msuiche/weightless") != null);
         try std.testing.expect(std.mem.indexOf(u8, help_s, "spec_version = 3") != null);
+        try std.testing.expect(std.mem.indexOf(u8, help_s, "--moe-topk") != null);
+        try std.testing.expect(std.mem.indexOf(u8, help_s, "--moe-token-alpha") != null);
+        try std.testing.expect(std.mem.indexOf(u8, help_s, "2612.13386") != null);
+    }
+}
+
+test "applyArgs and applyEnv parse --moe-topk and --moe-token-alpha with CLI override" {
+    var discard_buf: [512]u8 = undefined;
+    var disc = std.Io.Writer.Discarding.init(&discard_buf);
+
+    {
+        var env_map = std.StringHashMap([]const u8).init(std.testing.allocator);
+        defer env_map.deinit();
+        try env_map.put("HIX2_MOE_TOPK", "4");
+        try env_map.put("HIX2_MOE_TOKEN_ALPHA", "off");
+
+        var c = CliConfig{};
+        try applyEnv(&c, env_map);
+        try std.testing.expectEqual(@as(?u32, 4), c.moe_topk);
+        try std.testing.expectEqual(model_config.MoeTokenAlphaMode.off, c.moe_token_alpha);
+        try std.testing.expect(c.moe_token_alpha_explicit);
+
+        const argv = [_][]const u8{ "serve", "/tmp/q4.hix2pack", "--moe-topk=16", "--moe-token-alpha", "on" };
+        var it = SliceArgIter{ .items = &argv };
+        try applyArgs(&c, &it, &disc.writer);
+        try std.testing.expectEqual(@as(?u32, 16), c.moe_topk);
+        try std.testing.expectEqual(model_config.MoeTokenAlphaMode.on, c.moe_token_alpha);
+    }
+    for ([_][]const u8{ "0", "17", "abc" }) |bad_k| {
+        var c = CliConfig{};
+        const argv = [_][]const u8{ "serve", "/tmp/q4.hix2pack", "--moe-topk", bad_k };
+        var it = SliceArgIter{ .items = &argv };
+        try std.testing.expectError(error.InvalidArgs, applyArgs(&c, &it, &disc.writer));
+    }
+    {
+        var c = CliConfig{};
+        const argv = [_][]const u8{ "serve", "/tmp/q4.hix2pack", "--moe-token-alpha", "bogus" };
+        var it = SliceArgIter{ .items = &argv };
+        try std.testing.expectError(error.InvalidArgs, applyArgs(&c, &it, &disc.writer));
     }
     // --p2p flag parses auto|on|off across serve and test commands and rejects invalid values
     {

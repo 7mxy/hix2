@@ -67,7 +67,15 @@ pub const PackVramInfo = struct {
     full_weights_bytes: u64,
     offloaded_weights_bytes: u64,
     min_moe_pool_bytes: u64 = 0,
+    min_moe_pool_per_slot_bytes: u64 = 0,
     has_mtp: bool,
+
+    pub fn minMoePoolBytes(self: PackVramInfo) u64 {
+        if (self.min_moe_pool_per_slot_bytes == 0) return self.min_moe_pool_bytes;
+        const n_exp: u64 = @max(@as(u64, 1), @as(u64, @intCast(self.mc.n_routed_experts)));
+        const top_k: u64 = @max(@as(u64, 1), @min(n_exp, @as(u64, @intCast(self.mc.allocMoeTopk()))));
+        return self.min_moe_pool_per_slot_bytes * top_k;
+    }
 };
 
 pub fn readPackVramInfo(
@@ -88,7 +96,7 @@ pub fn readPackVramInfo(
     const sh = try types.Qwen4ShardingPlan.init(&mc, w, 0);
     const vis_bytes = visionVramBytes(&mc, stream.getEntry("vis.patch_w") != null);
     const hc_i8_bytes = computeHcI8Overhead(&mc, sh);
-    const min_moe_pool_bytes: u64 = if (w == 1 and mc.quant_format == .hi2_v5_0 and mc.n_routed_experts > 0) blk_min: {
+    const min_moe_pool_per_slot_bytes: u64 = if (w == 1 and mc.quant_format == .hi2_v5_0 and mc.n_routed_experts > 0) blk_min: {
         if (try Qwen4Weights.measureStreamedV5PageBytesFromStream(
             allocator,
             &stream,
@@ -98,18 +106,20 @@ pub fn readPackVramInfo(
             "hi2v5blob",
         )) |pb_per_layer| {
             defer allocator.free(pb_per_layer);
-            const top_k: u64 = @max(@as(u64, 1), @min(@as(u64, @intCast(mc.n_routed_experts)), @as(u64, @intCast(mc.num_experts_per_tok))));
             var max_pb: u64 = 0;
             for (pb_per_layer) |pb| max_pb = @max(max_pb, pb);
-            break :blk_min @as(u64, pb_per_layer.len) * top_k * max_pb;
+            break :blk_min @as(u64, pb_per_layer.len) * max_pb;
         }
         break :blk_min 0;
     } else 0;
+    const min_moe_top_k: u64 = @max(@as(u64, 1), @min(@as(u64, @intCast(@max(mc.n_routed_experts, 1))), @as(u64, @intCast(mc.allocMoeTopk()))));
+    const min_moe_pool_bytes: u64 = min_moe_pool_per_slot_bytes * min_moe_top_k;
     return .{
         .mc = mc,
         .full_weights_bytes = types.computeWeightVramBytesTpEx(stream.entries, mc.n_routed_experts, false, w, sh.shard_qsa_kv, false) + vis_bytes + hc_i8_bytes,
         .offloaded_weights_bytes = types.computeWeightVramBytesTpEx(stream.entries, mc.n_routed_experts, true, w, sh.shard_qsa_kv, false) + vis_bytes + hc_i8_bytes,
         .min_moe_pool_bytes = min_moe_pool_bytes,
+        .min_moe_pool_per_slot_bytes = min_moe_pool_per_slot_bytes,
         .has_mtp = stream.getEntry("mtp.fc_embedding") != null,
     };
 }
@@ -2110,6 +2120,9 @@ pub const Qwen4Weights = struct {
             mc.applyGenerationConfigJson(allocator, gb);
         }
         try validateQwen4LoadInvariants(&mc);
+        mc.moe_topk_override = cfg.moe_topk_override;
+        mc.moe_token_alpha = cfg.moe_token_alpha;
+        try mc.validateMoeTopkOverride();
         if ((mc.quant_format == .hi2_v6_1 and (!has_v6_flag or !has_v6_1_flag)) or
             (mc.quant_format == .hi2_v6_0 and !has_v6_flag) or
             (mc.quant_format == .hi2_v5_0 and !has_v5_flag) or
@@ -2167,7 +2180,7 @@ pub const Qwen4Weights = struct {
             .vram_slots_per_layer = cfg.moe_offload_vram_slots_per_layer,
             .ram_slots_per_layer = cfg.moe_offload_ram_slots_per_layer,
             .disk_path = cfg.moe_offload_disk_path,
-            .min_slots_per_layer = @max(@as(usize, 1), @as(usize, @intCast(mc.num_experts_per_tok))),
+            .min_slots_per_layer = @max(@as(usize, 1), @as(usize, @intCast(mc.allocMoeTopk()))),
             .lookahead_stage_disk = false,
         };
         const moe_planned_ram_bytes: u64 = if (!offload_moe)
@@ -2764,7 +2777,7 @@ pub const Qwen4Weights = struct {
                     .vram_slots_per_layer = cfg.moe_offload_vram_slots_per_layer,
                     .ram_slots_per_layer = cfg.moe_offload_ram_slots_per_layer,
                     .disk_path = cfg.moe_offload_disk_path,
-                    .min_slots_per_layer = @max(@as(usize, 1), @as(usize, @intCast(mc.num_experts_per_tok))),
+                    .min_slots_per_layer = @max(@as(usize, 1), @as(usize, @intCast(mc.allocMoeTopk()))),
                     .lookahead_stage_disk = false,
                 },
             );
@@ -3817,7 +3830,7 @@ pub fn initRankResources(
     const i_h: usize = @intCast(mc.indexer_n_heads);
     const i_d: usize = @intCast(mc.indexer_head_dim);
     const i_comp: usize = @max(@as(usize, 1), @as(usize, @intCast(mc.indexer_compress_ratio)));
-    const top_k: usize = @intCast(mc.num_experts_per_tok);
+    const top_k: usize = @intCast(mc.allocMoeTopk());
     const n_exp: usize = @intCast(mc.n_routed_experts);
     const inter: usize = @intCast(sh.max_inter_local);
     const sh_inter: usize = @intCast(sh.max_sh_inter_local);

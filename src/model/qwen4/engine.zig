@@ -181,7 +181,7 @@ pub const Qwen4Engine = struct {
         return self.cfg.enable_megakernel and
             (self.tp_world == 1 or (MEGA_SUPPORTS_TP and self.tp_group != null)) and
             supportsQuantForMegakernel(&self.w.mc) and
-            self.w.mc.num_experts_per_tok <= top_k_cap and
+            self.w.mc.activeMoeTopk() <= top_k_cap and
             self.w.expert_pager == null and
             self.qsa_ws == null and
             self.steer == null and
@@ -226,7 +226,7 @@ pub const Qwen4Engine = struct {
             m_tokens <= max_m and
             verify_m8_ok and
             uniq_aux_layers and
-            (@as(usize, self.w.mc.num_experts_per_tok) * m_tokens <= abi.HIX2_QWEN4_VERIFY_MAX_UNIQ_EXPERTS) and
+            (@as(usize, self.w.mc.activeMoeTopk()) * m_tokens <= abi.HIX2_QWEN4_VERIFY_MAX_UNIQ_EXPERTS) and
             slotVerifyMegaEligible(sl, self.w.mc.indexer_compress_ratio);
     }
 
@@ -701,7 +701,7 @@ pub const Qwen4Engine = struct {
         const mc = &w_r0.mc;
         const max_m: usize = @intCast(cfg.max_chunk);
         const H: usize = @intCast(mc.hidden_size);
-        const top_k: usize = @intCast(mc.num_experts_per_tok);
+        const top_k: usize = @intCast(mc.allocMoeTopk());
         const max_pairs: usize = max_m * top_k;
         const max_ngram_heads: usize = @as(usize, @intCast(mc.ngram_size)) * @as(usize, @intCast(mc.heads_per_ngram));
         const num_ple_slices: usize = @max(@as(usize, 1), w_r0.num_ple_layers);
@@ -941,7 +941,7 @@ pub const Qwen4Engine = struct {
             const n_thr = @max(@as(usize, 1), @min(n_cpu, 16));
             moe_cpu_pool = try cpu_pool.ThreadPool.init(allocator, n_thr);
             moe_cpu_vt = cpu_isa.vtableFor(resolved_isa);
-            const top_k_sz: usize = @intCast(mc.num_experts_per_tok);
+            const top_k_sz: usize = @intCast(mc.allocMoeTopk());
             const h_sz: usize = @intCast(H);
             const inter_sz: usize = @intCast(w_r0.layers[0].moe.inter_local);
             moe_cold_ws = try cpu_moe.ColdKFirstWorkspace.init(allocator, top_k_sz, h_sz, inter_sz);
@@ -3416,6 +3416,9 @@ pub const Qwen4Engine = struct {
             .image_token_count = if (self.vision != null) vision_mod.imageTokenCountStatic else null,
             .vision_start_id = self.w.mc.vision_start_token_id orelse 248_053,
             .vision_end_id = self.w.mc.vision_end_token_id orelse 248_054,
+            .moe_topk_active = self.w.mc.activeMoeTopk(),
+            .moe_topk_trained = self.w.mc.num_experts_per_tok,
+            .moe_token_alpha_active = self.w.mc.isMoeTokenAlphaActive(),
         };
     }
 
@@ -3468,6 +3471,47 @@ test "Qwen4Engine capability gates respect comptime TP and HI2 v6 ABI flags" {
 
     try std.testing.expect(Qwen4Engine.supportsQuantForMegakernel(&mc_v5));
     try std.testing.expectEqual(Qwen4Engine.MEGA_SUPPORTS_HI2_V6, Qwen4Engine.supportsQuantForMegakernel(&mc_v6));
+
+    // Verify-megakernel unique-expert guard checks activeMoeTopk() * m_tokens <= 96
+    var eng: Qwen4Engine = undefined;
+    eng.cfg = .{ .enable_megakernel = true, .max_chunk = 256, .qsa_ws_indexer_budget_override = 0 };
+    eng.tp_world = 1;
+    eng.tp_group = null;
+    eng.w = undefined;
+    eng.w.mc = mc_v6;
+    eng.w.mc.moe_topk_override = 16;
+    eng.w.expert_pager = null;
+    eng.qsa_ws = null;
+    eng.steer = null;
+    eng.dflash2 = null;
+    eng.mtp = null;
+    eng.verify_mega_worker = @import("megakernel.zig").Qwen4VerifyMegaWorker{
+        .allocator = std.testing.allocator,
+        .device = undefined,
+        .q = undefined,
+        .worker_sig = undefined,
+        .verify_k = std.mem.zeroes(@import("../../hal/hal.zig").KernelDesc),
+        .mega_ctas = 1,
+        .pkt_buf = undefined,
+        .mega_arena = undefined,
+        .barrier_ctr_slice = undefined,
+        .barrier_gen_slice = undefined,
+        .state_slice = undefined,
+    };
+    const sl_ok: types.Qwen4SeqSlot = .{
+        .slot_idx = 0,
+        .in_use = true,
+        .prompt_len = 1,
+        .processed_pos = 1,
+        .ple_conv_state = &.{},
+        .gdn_conv_state = &.{},
+        .gdn_rec_state = &.{},
+        .qsa_idx_k_ring = &.{},
+        .qsa_idx_k_comp = &.{},
+    };
+    try std.testing.expect(eng.supportsMegakernelModel());
+    try std.testing.expect(eng.supportsVerifyMegakernelForSlot(&sl_ok, 6)); // 16 * 6 == 96 <= 96
+    try std.testing.expect(!eng.supportsVerifyMegakernelForSlot(&sl_ok, 7)); // 16 * 7 == 112 > 96
 }
 
 test "Qwen4Engine.slotVerifyMegaEligible gates multimodal mRoPE table and rope_delta" {

@@ -142,6 +142,9 @@ void hix2_v6_gemv_a8_grouped(Hix2V5GemvA8GroupedArgs args) {
     const uint32_t g_idx = static_cast<uint32_t>(blockIdx.y);
     const uint32_t n_uniq = hix2_readfirst_u32(*reinterpret_cast<G_CPTR(uint32_t)>(args.num_uniq_va));
     if (g_idx >= n_uniq) return;
+    const uint32_t tid = static_cast<uint32_t>(threadIdx.x);
+    const uint32_t wave = tid >> 5;
+    const uint32_t lane = tid & 31u;
 
     G_CPTR(Hix2MoeUniqueGroup) grp = reinterpret_cast<G_CPTR(Hix2MoeUniqueGroup)>(args.groups_va) + g_idx;
     const uint32_t eid = hix2_readfirst_u32(grp->eid);
@@ -153,9 +156,6 @@ void hix2_v6_gemv_a8_grouped(Hix2V5GemvA8GroupedArgs args) {
     const uint32_t n_rt = desc->r_total / HIX2_HI2V6_TILE_H;
     if (rt >= n_rt) return;
 
-    const uint32_t tid = static_cast<uint32_t>(threadIdx.x);
-    const uint32_t wave = tid >> 5;
-    const uint32_t lane = tid & 31u;
     const uint32_t xr_lo_raw = hix2_readfirst_u32(*reinterpret_cast<G_CPTR(uint32_t)>(&grp->xrow[0]));
     const uint32_t xr_hi_raw = hix2_readfirst_u32(*reinterpret_cast<G_CPTR(uint32_t)>(&grp->xrow[4]));
     const uint32_t op_lo = hix2_readfirst_u32(*reinterpret_cast<G_CPTR(uint32_t)>(&grp->out_pid[0]));
@@ -167,14 +167,11 @@ void hix2_v6_gemv_a8_grouped(Hix2V5GemvA8GroupedArgs args) {
         v6_gemv_a8_multi_coop_non_soa<6, true>(
             desc, rt, wave, lane, m_cnt, 0u, xr_lo, xr_hi, op_lo, op_hi,
             args.x_i8_va, args.x_sc_va, args.out_va, args.out_stride, args.out_f32);
-        return;
+    } else if (wave < 4u) {
+        v6_gemv_a8_multi_soa_exec<6, true>(
+            desc, rt, wave, lane, m_cnt, 0u, xr_lo, xr_hi, op_lo, op_hi,
+            args.x_i8_va, args.x_sc_va, args.out_va, args.out_stride, args.out_f32);
     }
-
-    if (wave >= 4u) return;
-
-    v6_gemv_a8_multi_soa_exec<6, true>(
-        desc, rt, wave, lane, m_cnt, 0u, xr_lo, xr_hi, op_lo, op_hi,
-        args.x_i8_va, args.x_sc_va, args.out_va, args.out_stride, args.out_f32);
 }
 
 #if defined(HIX2_RDNA3)

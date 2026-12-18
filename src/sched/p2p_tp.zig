@@ -408,7 +408,38 @@ pub const TpGroup = struct {
         }
     }
 
-    fn holdAllLinks(self: *TpGroup, ext_queues: ?[]const hal.QueueHandle) hal.Error!usize {
+    fn needsLinkHold(self: *const TpGroup, ext_queues: ?[]const hal.QueueHandle, sync_host: bool) bool {
+        if (self.device.vtable.linkHold == null) return false;
+        // Preserve the SDMA link gate whenever SDMA lanes are active: external compute queues
+        // order compute packets, not KFD's independent SDMA copy queues.
+        if (self.device.vtable.sdmaSupported != null) {
+            for (0..self.world) |r| {
+                const dev: u32 = @intCast(r);
+                if (self.device.sdmaSupported(dev, .bulk) or self.device.sdmaSupported(dev, .prefetch)) {
+                    return true;
+                }
+            }
+            return false;
+        }
+        // Without active SDMA (no sdmaSupported probe), non-capturing async prefill collectives
+        // on ext_queues when prio_queue_handoff=false are serialized on ext_queues; skip
+        // redundant per-collective linkHold barriers there.
+        if (!self.prio_queue_handoff and !sync_host and ext_queues != null) {
+            const qs = ext_queues.?;
+            var capturing = false;
+            for (0..self.world) |r| {
+                if (self.device.isCapturingQueue(qs[r])) {
+                    capturing = true;
+                    break;
+                }
+            }
+            if (!capturing) return false;
+        }
+        return true;
+    }
+
+    fn holdAllLinks(self: *TpGroup, ext_queues: ?[]const hal.QueueHandle, sync_host: bool) hal.Error!usize {
+        if (!self.needsLinkHold(ext_queues, sync_host)) return 0;
         var held: usize = 0;
         errdefer self.releaseAllLinks(ext_queues, held) catch {};
         for (0..self.world) |r| {
@@ -420,6 +451,7 @@ pub const TpGroup = struct {
     }
 
     fn releaseAllLinks(self: *TpGroup, ext_queues: ?[]const hal.QueueHandle, count: usize) hal.Error!void {
+        if (count == 0) return;
         var first_err: ?hal.Error = null;
         for (0..count) |r| {
             const q = if (ext_queues) |qs| qs[r] else self.queues[r];
@@ -538,13 +570,13 @@ pub const TpGroup = struct {
         if (in_vas.len < self.world or out_vas.len < self.world) return error.InvalidArgs;
         const elem_bytes = dtype.elemBytes();
         const max_chunk_elems = self.max_bytes / elem_bytes;
+        const held_n = try self.holdAllLinks(ext_queues, sync_host);
+        var released = false;
+        errdefer if (!released) self.releaseAllLinks(ext_queues, held_n) catch {};
         var off: usize = 0;
         while (off < n_elems) {
             const chunk = @min(max_chunk_elems, n_elems - off);
             const nblocks = pickBlocks(chunk * elem_bytes, self.world);
-            const held_n = try self.holdAllLinks(ext_queues);
-            var released = false;
-            errdefer if (!released) self.releaseAllLinks(ext_queues, held_n) catch {};
             const plan = policy.selectAllReduceStrategy(
                 dtype,
                 @intCast(chunk),
@@ -604,10 +636,10 @@ pub const TpGroup = struct {
                 }
                 try self.checkAbort();
             }
-            released = true;
-            try self.releaseAllLinks(ext_queues, held_n);
             off += chunk;
         }
+        released = true;
+        try self.releaseAllLinks(ext_queues, held_n);
     }
 
     /// Lossy WHT6 rotated 6-bit collective helper strictly for explicit kernel self-testing.
@@ -621,14 +653,15 @@ pub const TpGroup = struct {
         if (self.world <= 1 or n_elems == 0) return;
         if (in_vas.len < self.world or out_vas.len < self.world) return error.InvalidArgs;
         const max_chunk_elems = self.max_bytes / 2;
+        if (!policy.wht6FitsSlot(@intCast(@min(max_chunk_elems, n_elems)), self.max_bytes)) return error.InvalidChunkSize;
+        const held_n = try self.holdAllLinks(null, true);
+        var released = false;
+        errdefer if (!released) self.releaseAllLinks(null, held_n) catch {};
         var off: usize = 0;
         while (off < n_elems) {
             const chunk = @min(max_chunk_elems, n_elems - off);
             if (!policy.wht6FitsSlot(@intCast(chunk), self.max_bytes)) return error.InvalidChunkSize;
             const nblocks = pickBlocks(chunk * 2, self.world);
-            const held_n = try self.holdAllLinks(null);
-            var released = false;
-            errdefer if (!released) self.releaseAllLinks(null, held_n) catch {};
             const shards = policy.computeShardTable(@intCast(chunk), self.world, policy.CODED_U4_TILE_ELEMS, self.shard_weights[0..self.world]);
             const slot_idx = self.handoff_seq % HANDOFF_RING_LEN;
             self.handoff_seq +%= 1;
@@ -654,10 +687,10 @@ pub const TpGroup = struct {
                 try self.device.waitSignal(wait_qs[r], &self.sigs[r], 65_000_000_000);
             }
             try self.checkAbort();
-            released = true;
-            try self.releaseAllLinks(null, held_n);
             off += chunk;
         }
+        released = true;
+        try self.releaseAllLinks(null, held_n);
     }
 
     pub fn allReduceF16(
@@ -737,9 +770,6 @@ pub const TpGroup = struct {
         sync_host: bool,
     ) !void {
         const nblocks = pickBlocks(chunk_elems * 2, self.world);
-        const held_n = try self.holdAllLinks(ext_queues);
-        var released = false;
-        errdefer if (!released) self.releaseAllLinks(ext_queues, held_n) catch {};
         const slot_idx = self.handoff_seq % HANDOFF_RING_LEN;
         self.handoff_seq +%= 1;
 
@@ -763,8 +793,6 @@ pub const TpGroup = struct {
             }
             try self.checkAbort();
         }
-        released = true;
-        try self.releaseAllLinks(ext_queues, held_n);
     }
 
     /// Submits FP16 P2P all-gather on all `W` queues BEFORE waiting on any rank.
@@ -783,6 +811,10 @@ pub const TpGroup = struct {
         if (self.world <= 1) return;
         if (in_vas.len < self.world or out_vas.len < self.world) return error.InvalidArgs;
         if (m_rows == 0 or row_elems_per_rank == 0) return;
+
+        const held_n = try self.holdAllLinks(ext_queues, sync_host);
+        var released = false;
+        errdefer if (!released) self.releaseAllLinks(ext_queues, held_n) catch {};
 
         const max_chunk_elems = self.max_bytes / 2;
         if (row_elems_per_rank <= max_chunk_elems) {
@@ -806,6 +838,8 @@ pub const TpGroup = struct {
                 );
                 row_off += chunk_rows;
             }
+            released = true;
+            try self.releaseAllLinks(ext_queues, held_n);
             return;
         }
 
@@ -828,6 +862,8 @@ pub const TpGroup = struct {
                 col_off += chunk;
             }
         }
+        released = true;
+        try self.releaseAllLinks(ext_queues, held_n);
     }
 
     pub fn allGatherF16(
@@ -887,7 +923,7 @@ pub const TpGroup = struct {
     ) !void {
         if (self.world <= 1) return;
         const nblocks = pickArgmaxBlocks(n_rows);
-        const held_n = try self.holdAllLinks(ext_queues);
+        const held_n = try self.holdAllLinks(ext_queues, sync_host);
         var released = false;
         errdefer if (!released) self.releaseAllLinks(ext_queues, held_n) catch {};
         const slot_idx = self.handoff_seq % HANDOFF_RING_LEN;
@@ -1466,4 +1502,194 @@ test "Hix2P2pAllReducePipeArgs ABI offsets and BF16/shard policy integration" {
     // BF16 round-trip consistency check
     const raw_bf = f32ToBf16Bits(1.75);
     try std.testing.expectApproxEqAbs(@as(f32, 1.75), bf16BitsToF32(raw_bf), 1e-6);
+}
+
+test "TpGroup skips async prefill linkHold/handoff barriers when prio_handoff=false and hoists per-chunk holds" {
+    const MockCtx = struct {
+        sdma_ok: bool = true,
+        capturing: bool = false,
+        link_holds: usize = 0,
+        link_releases: usize = 0,
+        barriers: usize = 0,
+        kernels: usize = 0,
+
+        fn uninit(_: *anyopaque, _: []const u32) hal.Error!hal.TopologyInfo { unreachable; }
+        fn noop(_: *anyopaque) void {}
+        fn allocMem(_: *anyopaque, _: u32, _: usize, _: hal.MemKind) hal.Error!hal.GpuBuf { unreachable; }
+        fn imp(_: *anyopaque, _: u32, _: i32, _: usize) hal.Error!hal.GpuBuf { unreachable; }
+        fn freeMem(_: *anyopaque, _: hal.GpuBuf) void {}
+        fn peer(_: *anyopaque, _: u32, _: u32, _: hal.GpuBuf) hal.Error!u64 { unreachable; }
+        fn load(_: *anyopaque, _: u32, _: []const u8) hal.Error!hal.ModuleHandle { unreachable; }
+        fn kern(_: *anyopaque, _: hal.ModuleHandle, _: [:0]const u8) hal.Error!hal.KernelDesc { unreachable; }
+        fn cq(_: *anyopaque, _: u32, _: hal.QueuePriority) hal.Error!hal.QueueHandle { unreachable; }
+        fn dq(_: *anyopaque, _: hal.QueueHandle) void {}
+        fn sk(_: *anyopaque, _: hal.QueueHandle, _: hal.KernelDesc, _: [3]u32, _: [3]u32, _: u32, _: []const u8, _: ?*hal.Signal) hal.Error!void {}
+        fn fq(_: *anyopaque, _: hal.QueueHandle) void {}
+        fn sb(_: *anyopaque, _: hal.QueueHandle, _: []const hal.Signal, _: ?*hal.Signal) hal.Error!void {}
+        fn sca(_: *anyopaque, _: hal.QueueHandle, _: u64, _: u64, _: usize, _: ?*hal.Signal) hal.Error!void {}
+        fn scba(_: *anyopaque, _: hal.QueueHandle, _: u64, _: u64, _: u32, _: ?*hal.Signal) hal.Error!void {}
+        fn h2d(_: *anyopaque, _: hal.GpuBuf, _: usize, _: []const u8) hal.Error!void {}
+        fn d2h(_: *anyopaque, _: []u8, _: hal.GpuBuf, _: usize) hal.Error!void {}
+        fn asig(_: *anyopaque, _: u32) hal.Error!hal.Signal { unreachable; }
+        fn fsig(_: *anyopaque, _: u32, _: hal.Signal) void {}
+        fn simd(_: *anyopaque, _: u32) u32 { return 144; }
+        fn gfx(_: *anyopaque, _: u32) u32 { return 100300; }
+        fn bg(_: *anyopaque, _: hal.QueueHandle, _: *hal.AqlGraph) hal.Error!void {}
+        fn eg(_: *anyopaque, _: hal.QueueHandle) hal.Error!void {}
+        fn rg(_: *anyopaque, _: hal.QueueHandle, _: *const hal.AqlGraph, _: ?*hal.Signal) hal.Error!void {}
+        fn getSelf(ctx: *anyopaque) *@This() {
+            return @ptrCast(@alignCast(ctx));
+        }
+        fn sdmaSupported(ctx: *anyopaque, _: u32, _: hal.SdmaLane) bool {
+            return getSelf(ctx).sdma_ok;
+        }
+        fn linkHold(ctx: *anyopaque, _: hal.QueueHandle, hold: bool) hal.Error!void {
+            const s = getSelf(ctx);
+            if (hold) s.link_holds += 1 else s.link_releases += 1;
+        }
+        fn isCapturingQueue(ctx: *anyopaque, _: hal.QueueHandle) bool {
+            return getSelf(ctx).capturing;
+        }
+        fn submitKernelEx(ctx: *anyopaque, _: hal.QueueHandle, _: hal.KernelDesc, _: [3]u32, _: [3]u32, _: u32, _: []const u8, _: ?*hal.Signal, _: hal.DispatchOpts) hal.Error!void {
+            getSelf(ctx).kernels += 1;
+        }
+        fn submitBarrierEx(ctx: *anyopaque, _: hal.QueueHandle, _: []const hal.Signal, _: ?*hal.Signal, _: hal.DispatchOpts) hal.Error!void {
+            getSelf(ctx).barriers += 1;
+        }
+        fn waitSignal(_: *anyopaque, _: hal.QueueHandle, _: *hal.Signal, _: u64) hal.Error!void {}
+        fn pollSignal(_: *anyopaque, _: *const hal.Signal) bool { return true; }
+    };
+
+    var mock = MockCtx{};
+    const vt = hal.DeviceHAL.VTable{
+        .initDevices = MockCtx.uninit,
+        .deinit = MockCtx.noop,
+        .allocMem = MockCtx.allocMem,
+        .importDmabuf = MockCtx.imp,
+        .freeMem = MockCtx.freeMem,
+        .enablePeerAccess = MockCtx.peer,
+        .loadHsaco = MockCtx.load,
+        .getKernel = MockCtx.kern,
+        .createQueue = MockCtx.cq,
+        .destroyQueue = MockCtx.dq,
+        .submitKernel = MockCtx.sk,
+        .submitKernelEx = MockCtx.submitKernelEx,
+        .flushQueue = MockCtx.fq,
+        .submitBarrier = MockCtx.sb,
+        .submitBarrierEx = MockCtx.submitBarrierEx,
+        .waitSignal = MockCtx.waitSignal,
+        .pollSignal = MockCtx.pollSignal,
+        .submitCopyAsync = MockCtx.sca,
+        .submitCopyBatchAsync = MockCtx.scba,
+        .copyH2D = MockCtx.h2d,
+        .copyD2H = MockCtx.d2h,
+        .allocSignal = MockCtx.asig,
+        .freeSignal = MockCtx.fsig,
+        .simdCount = MockCtx.simd,
+        .gfxTarget = MockCtx.gfx,
+        .beginGraphCapture = MockCtx.bg,
+        .endGraphCapture = MockCtx.eg,
+        .isCapturingQueue = MockCtx.isCapturingQueue,
+        .replayGraph = MockCtx.rg,
+        .sdmaSupported = MockCtx.sdmaSupported,
+        .linkHold = MockCtx.linkHold,
+    };
+
+    const dummy_k = hal.KernelDesc{
+        .module_idx = 0,
+        .symbol_ptr = 1,
+        .kernarg_size = 0,
+        .group_segment_size = 0,
+        .private_segment_size = 0,
+        .hidden_offset = null,
+    };
+    var grp: TpGroup = undefined;
+    grp.allocator = std.testing.allocator;
+    grp.device = .{ .ctx = &mock, .vtable = &vt };
+    grp.world = 4;
+    grp.max_bytes = 4096;
+    grp.mem_kind = .device_uncached;
+    grp.gpu_indices = .{ 0, 1, 2, 3, 0, 0, 0, 0 };
+    grp.queues = @splat(.{ .dev_idx = 0, .idx = 0 });
+    grp.sigs = @splat(.{ .handle_va = 0, .host_ptr = null });
+    grp.ar_f16 = @splat(dummy_k);
+    grp.ar_ti8_f16 = @splat(dummy_k);
+    grp.ar_f32 = @splat(dummy_k);
+    grp.ar_pipe_f16 = @splat(dummy_k);
+    grp.ar_pipe_f32 = @splat(dummy_k);
+    grp.ar_pipe_bf16 = @splat(dummy_k);
+    grp.ar_coded_u4_f16 = @splat(dummy_k);
+    grp.ar_coded_u4_bf16 = @splat(dummy_k);
+    grp.ar_wht6_f16 = @splat(dummy_k);
+    grp.ar_wht6_bf16 = @splat(dummy_k);
+    grp.use_ti8 = false;
+    grp.host_mailbox = false;
+    grp.p2p_mode = .on;
+    grp.piecewise_mode = .off;
+    grp.coded_mode = .off;
+    grp.prio_queue = true;
+    grp.prio_queue_handoff = false;
+    grp.has_asymmetric_shards = false;
+    grp.shard_weights = @splat(0.25);
+    grp.pcie_rates_gbs = @splat(0.0);
+    grp.numa_nodes = @splat(-1);
+    grp.ag_f16 = @splat(dummy_k);
+    grp.argmax_f32 = @splat(dummy_k);
+    grp.zero_u32 = @splat(dummy_k);
+    grp.state_vas = @splat(0x1000);
+    grp.handoff_ring = null;
+    grp.done_ring = null;
+    grp.done_armed = @splat(@splat(false));
+    grp.handoff_seq = 0;
+
+    // Dummy zeroed report buffer host pointers for checkAbort() when sync_host=true
+    var zero_rep: [64]u8 = @splat(0);
+    for (0..4) |r| {
+        grp.report_bufs[r] = .{ .va = 0, .size = 64, .handle = 0, .host_ptr = &zero_rep, .kind = .host_pinned, .dev_idx = @intCast(r) };
+    }
+
+    const in_vas = [_]u64{ 0x10000, 0x20000, 0x30000, 0x40000 };
+    const out_vas = [_]u64{ 0x50000, 0x60000, 0x70000, 0x80000 };
+    const ext_qs = [_]hal.QueueHandle{
+        .{ .dev_idx = 0, .idx = 10 },
+        .{ .dev_idx = 1, .idx = 11 },
+        .{ .dev_idx = 2, .idx = 12 },
+        .{ .dev_idx = 3, .idx = 13 },
+    };
+
+    // 1. Async prefill collective with prio_handoff=false and SDMA active: preserves SDMA link gate, 0 handoff barriers.
+    try grp.allReduceF16Async(&in_vas, &out_vas, 4096, &ext_qs);
+    try grp.allGatherF16Async(&in_vas, &out_vas, 4096, &ext_qs);
+    try std.testing.expectEqual(@as(usize, 8), mock.link_holds);
+    try std.testing.expectEqual(@as(usize, 8), mock.link_releases);
+    try std.testing.expectEqual(@as(usize, 0), mock.barriers);
+    try std.testing.expect(mock.kernels > 0);
+
+    // 2. Sync multi-chunk collective (3 chunks of 4096B = 6144 f16 elems): linkHold hoisted to 1 hold + 1 release per collective.
+    mock.link_holds = 0;
+    mock.link_releases = 0;
+    try grp.allReduceF16(&in_vas, &out_vas, 6144, &ext_qs, null);
+    try std.testing.expectEqual(@as(usize, 4), mock.link_holds);
+    try std.testing.expectEqual(@as(usize, 4), mock.link_releases);
+
+    // 3. When SDMA is unsupported, both async and sync collectives skip linkHold.
+    mock.sdma_ok = false;
+    mock.link_holds = 0;
+    mock.link_releases = 0;
+    try grp.allReduceF16Async(&in_vas, &out_vas, 4096, &ext_qs);
+    try grp.allReduceF16(&in_vas, &out_vas, 6144, &ext_qs, null);
+    try std.testing.expectEqual(@as(usize, 0), mock.link_holds);
+    try std.testing.expectEqual(@as(usize, 0), mock.link_releases);
+
+    // 4. Without sdmaSupported probe, async non-capturing ext_queues with prio_handoff=false skips linkHold, while sync holds.
+    var vt_no_sdma = vt;
+    vt_no_sdma.sdmaSupported = null;
+    grp.device = .{ .ctx = &mock, .vtable = &vt_no_sdma };
+    mock.link_holds = 0;
+    mock.link_releases = 0;
+    try grp.allReduceF16Async(&in_vas, &out_vas, 4096, &ext_qs);
+    try std.testing.expectEqual(@as(usize, 0), mock.link_holds);
+    try grp.allReduceF16(&in_vas, &out_vas, 6144, &ext_qs, null);
+    try std.testing.expectEqual(@as(usize, 4), mock.link_holds);
+    try std.testing.expectEqual(@as(usize, 4), mock.link_releases);
 }

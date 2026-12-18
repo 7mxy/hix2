@@ -20,6 +20,7 @@ const prof_mod = @import("../../sched/prof.zig");
 const cpu_moe = @import("../../cpu/moe_expert.zig");
 const cpu_tail = @import("../../cpu/cpu_tail.zig");
 const step_pipeline = @import("../../sched/step_pipeline.zig");
+const arch_spec = @import("../../gpu/arch_spec.zig");
 
 const q_pipe = types.q_pipe;
 const q_par = types.q_par;
@@ -87,6 +88,35 @@ const DenseGemmCfg = struct {
     bm: u32,
     sk: u32,
 };
+
+fn archIdFromGfxTarget(gfx_target: u32) arch_spec.ArchId {
+    if (gfx_target != 0 and gfx_target != hal.CPU_GFX_TARGET) {
+        var arch_buf: [16]u8 = undefined;
+        if (arch_spec.parseArchName(hal.formatGfxArch(gfx_target, &arch_buf))) |id| {
+            return id;
+        }
+    }
+    return if (gfx_target >= 110000) .gfx1100 else .gfx1030;
+}
+
+fn computeV6GemvUseSlc(gfx_target: u32, cu_count: u32, m_tokens: u32, r_total: u32, k_cols: u32) u32 {
+    const gemv_plan = arch_spec.planGemmSchedule(
+        arch_spec.specFor(archIdFromGfxTarget(gfx_target)),
+        cu_count,
+        m_tokens,
+        r_total,
+        k_cols,
+        16,
+        16,
+        16,
+        1,
+        8192,
+        4,
+        96,
+        0,
+    );
+    return if (gemv_plan.use_slc or (m_tokens == 1 and r_total > 16384)) 1 else 0;
+}
 
 fn chooseDenseSplitKForBm(
     kind: DenseGemmKind,
@@ -1003,7 +1033,7 @@ pub fn submitV5DenseMatmulGroup(
             if (m_tokens <= 8) {
                 const n_rt: u32 = (d0.r_total + 15) / 16;
                 const n_kt: u32 = d0.k_cols / 16;
-                const use_slc_v6: u32 = if (m_tokens == 1 and d0.r_total > 16384) 1 else 0;
+                const use_slc_v6: u32 = computeV6GemvUseSlc(self.device.gfxTarget(@intCast(rk.dev_idx)), cu_count, m_tokens, d0.r_total, d0.k_cols);
                 const dv_args = makeV5GemvArgs(op.x_i8_va, op.x_sc_va, op.vh, op.out_va, m_tokens, op.out_stride, op.out_f32, use_slc_v6);
                 if (m_tokens >= 2) {
                     const v6_soa = (op.vh.v6_desc0.flags & abi.HIX2_HI2V6_FLAG_SOA) != 0;
@@ -1933,7 +1963,7 @@ pub fn submitRoutedMoeEx(
                     .expert_mod = n_exp,
                     .pad = ep_bits_q,
                 };
-                try self.device.submitKernelEx(rk.q, rk.k.moe_group_small_m, .{ 1, 1, 1 }, .{ 64, 1, 1 }, 0, std.mem.asBytes(&grp_args), null, q_pipe);
+                try self.device.submitKernelEx(rk.q, rk.k.moe_group_small_m, .{ 1, 1, 1 }, .{ 32, 1, 1 }, 0, std.mem.asBytes(&grp_args), null, q_pipe);
             }
             if (is_fitq_moe) {
                 try submitFitqMoeMatmul(self, rk, lw.moe.w13, mode, rk.scratch.x_i8.va, rk.scratch.x_sc.va, rk.scratch.x_sum.va, rids_va, rk.scratch.gu.va, pairs, top_k, 2 * inter, n_exp_local_q, 0, q_pipe);
@@ -2089,7 +2119,7 @@ pub fn submitRoutedMoeEx(
                 rk.q,
                 rk.k.moe_group_small_m,
                 .{ 1, 1, 1 },
-                .{ 64, 1, 1 },
+                .{ 32, 1, 1 },
                 0,
                 std.mem.asBytes(&grp_args),
                 null,
@@ -2105,7 +2135,7 @@ pub fn submitRoutedMoeEx(
                 .out_va = rk.scratch.gu.va,
                 .out_stride = 2 * inter,
                 .out_f32 = 0,
-                .use_slc = if (use_v6_grouped) @as(u32, 0) else 1,
+                .use_slc = if (use_v6_grouped) 0 else 1,
                 .x_is_pid = if (w13_x_src_div == 1) 1 else 0,
             };
             if (use_v6_grouped) {
@@ -2147,7 +2177,7 @@ pub fn submitRoutedMoeEx(
                 .out_va = r_out_va,
                 .out_stride = H,
                 .out_f32 = 0,
-                .use_slc = if (use_v6_grouped) @as(u32, 0) else 1,
+                .use_slc = if (use_v6_grouped) 0 else 1,
                 .x_is_pid = 1,
             };
             if (use_v6_grouped) {
@@ -2278,7 +2308,7 @@ pub fn submitRoutedMoeEx(
         const bm16_max_pairs: u32 = n_exp * (if (is_v6_moe and is_rdna2) @as(u32, 2) else 12);
         const tile_bm: u32 = if (pairs <= bm16_max_pairs)
             16
-        else if (is_v6_moe and pairs > n_exp * 12)
+        else if (is_v6_moe and (pairs > n_exp * 12 or (n_exp == 512 and m_tokens >= 256 and pairs >= n_exp * 8)))
             64
         else
             32;
@@ -9019,4 +9049,11 @@ test "QSA exact dense limit and verified layer invariance" {
 test "GDN NT state ABI flag masks are disjoint" {
     try std.testing.expectEqual(@as(u32, 0), abi.HIX2_QWEN4_GDN_UPDATE_BIT & abi.HIX2_QWEN4_GDN_NT_STATE_BIT);
     try std.testing.expect((abi.HIX2_QWEN4_GDN_BANK_NT_BIT & 0xFFFF) == 0);
+}
+
+test "computeV6GemvUseSlc streams cold >96 MiB weights and preserves L3-resident m=2..8" {
+    const gfx1030_target = hal.parseGfxTarget("gfx1030");
+    try std.testing.expectEqual(@as(u32, 0), computeV6GemvUseSlc(gfx1030_target, 72, 4, 4096, 4096));
+    try std.testing.expectEqual(@as(u32, 1), computeV6GemvUseSlc(gfx1030_target, 72, 4, 248320, 4096));
+    try std.testing.expectEqual(@as(u32, 1), computeV6GemvUseSlc(gfx1030_target, 72, 1, 24576, 4096));
 }

@@ -2139,9 +2139,10 @@ fn benchQsaGroup(
     const comp_ratio = FlashNextTp4.qsa_compress_ratio;
     const gqa = h_q / h_kv;
     const is_rdna3 = device.gfxTarget(0) >= 110000;
-    const tile_q: u32 = if (is_rdna3) 16 else (if (gqa <= 4) 8 else 32 / gqa);
+    const tile_q_p1: u32 = if (is_rdna3) 16 else (if (gqa <= 4) 8 else 32 / gqa);
+    const tile_q_bm16: u32 = if (is_rdna3) 16 else 8;
     const qsa_threads: u32 = if (is_rdna3) 512 else 256;
-    const gx: u32 = (M + tile_q - 1) / tile_q;
+    const gx_p1: u32 = (M + tile_q_p1 - 1) / tile_q_p1;
 
     try out.print("\n--- [4/5] QSA Sparse Prefill (M={d}, seq={d}, h_q={d}, h_kv={d}, D={d}, max_sel={d}, int8_per32) ---\n", .{
         M, seq_total, h_q, h_kv, D, max_sel,
@@ -2220,13 +2221,14 @@ fn benchQsaGroup(
         .kv_res_va = 0,
     };
 
-    const qsa_cases = [_]struct { label: []const u8, kern: hal.KernelDesc }{
-        .{ .label = "qsa_attn_prefill_bm16_p1_f16", .kern = bk.qsa_attn_prefill_bm16_p1 },
-        .{ .label = "qsa_attn_prefill_bm16_f16", .kern = bk.qsa_attn_prefill_bm16 },
+    const qsa_cases = [_]struct { label: []const u8, kern: hal.KernelDesc, tq: u32 }{
+        .{ .label = "qsa_attn_prefill_bm16_p1_f16", .kern = bk.qsa_attn_prefill_bm16_p1, .tq = tile_q_p1 },
+        .{ .label = "qsa_attn_prefill_bm16_f16", .kern = bk.qsa_attn_prefill_bm16, .tq = tile_q_bm16 },
     };
     const sel_kv_tokens = @as(f64, @floatFromInt(max_sel)) * @as(f64, @floatFromInt(comp_ratio));
     const flops = 4.0 * @as(f64, @floatFromInt(M)) * sel_kv_tokens * @as(f64, @floatFromInt(h_q)) * @as(f64, @floatFromInt(D));
     for (qsa_cases) |qc| {
+        const gx: u32 = (M + qc.tq - 1) / qc.tq;
         const st = try benchKernelList(device, q, sig, pool, sys_freq, iters_heavy, &.{.{
             .kern = qc.kern,
             .grid = .{ gx, h_kv, 1 },
@@ -2261,12 +2263,12 @@ fn benchQsaGroup(
         qaa_fp16.kv_mode = @backingInt(KvPagerMod.KvCacheMode.fp16);
         const st_fp16 = try benchKernelList(device, q, sig, pool, sys_freq, iters_heavy, &.{.{
             .kern = bk.qsa_attn_prefill_bm16_p1,
-            .grid = .{ gx, h_kv, 1 },
+            .grid = .{ gx_p1, h_kv, 1 },
             .block = .{ qsa_threads, 1, 1 },
             .args_bytes = std.mem.asBytes(&qaa_fp16),
         }});
         try out.print("  {s:<28} M={d:4} grid=({d},{d},1) it={d:3} | avg={d:8.2} us  best={d:8.2} us | {d:6.2} TFLOP/s\n", .{
-            "qsa_prefill_bm16_p1_fp16", M, gx, h_kv, iters_heavy, st_fp16.avg_us, st_fp16.best_us, flops / (st_fp16.avg_us * 1.0e6),
+            "qsa_prefill_bm16_p1_fp16", M, gx_p1, h_kv, iters_heavy, st_fp16.avg_us, st_fp16.best_us, flops / (st_fp16.avg_us * 1.0e6),
         });
     }
 
@@ -2277,7 +2279,7 @@ fn benchQsaGroup(
         const l3_blk_bytes = KvPagerMod.bytesPerBlock(.fp16, h_kv, D, blk_sz);
         const l3_pool_bytes = l3_blocks * l3_blk_bytes;
         const l3_splits: u32 = 4;
-        const l3_gx: u32 = (l3_m + tile_q - 1) / tile_q;
+        const l3_gx: u32 = (l3_m + tile_q_p1 - 1) / tile_q_p1;
         const iters_l3: u32 = @max(@as(u32, 1), @min(iters_heavy, if (l3_seq >= 262144) @as(u32, 3) else @as(u32, 6)));
 
         const l3_saved = arena.mark();

@@ -748,59 +748,127 @@ void hix2_qwen4_moe_sort_tiles_1cta(Hix2MoeSortTilesArgs args) {
 extern "C" __global__ __launch_bounds__(64)
 void hix2_qwen4_moe_group_small_m(Hix2Qwen4MoeGroupSmallMArgs args) {
     __shared__ Hix2MoeUniqueGroup s_groups[128];
+    __shared__ uint32_t s_keys[128];
     __shared__ uint32_t s_n_uniq;
-    const uint32_t tid = static_cast<uint32_t>(threadIdx.x);
     if (blockIdx.x != 0u) return;
 
-    if (tid == 0u) {
-        const uint32_t pairs = (args.pairs <= 128u) ? args.pairs : 128u;
-        const uint32_t top_k = args.top_k;
-        const uint32_t emod = args.expert_mod;
-        const uint32_t mode = args.pad & 0xFFu;
-        const uint32_t ep_w = (args.pad >> 8) & 0xFFu;
-        const uint32_t ep_r = (args.pad >> 16) & 0xFFu;
-        const bool is_ep = (ep_w > 1u);
-        const uint32_t max_cnt = (mode == 1u) ? 4u : ((mode == 2u) ? 6u : 8u);
+    const uint32_t tid = static_cast<uint32_t>(threadIdx.x);
+    const uint32_t lane = tid & 31u;
+    const uint32_t pairs = (args.pairs <= 128u) ? args.pairs : 128u;
+    const uint32_t top_k = args.top_k;
+    const uint32_t emod = args.expert_mod;
+    const uint32_t mode = args.pad & 0xFFu;
+    const uint32_t ep_w = (args.pad >> 8) & 0xFFu;
+    const uint32_t ep_r = (args.pad >> 16) & 0xFFu;
+    const bool is_ep = (ep_w > 1u);
+    const uint32_t max_cnt = (mode == 1u) ? 4u : ((mode == 2u) ? 6u : 8u);
+
+    if (tid < 32u) {
         G_CPTR(uint32_t) rids = reinterpret_cast<G_CPTR(uint32_t)>(args.router_ids_va);
-        uint32_t n_uniq = 0u;
-        for (uint32_t p = 0u; p < pairs; ++p) {
+        const uint32_t n_padded = (pairs <= 32u) ? 32u : ((pairs <= 64u) ? 64u : 128u);
+        auto load_key = [&](uint32_t p) __attribute__((always_inline)) -> uint32_t {
+            if (p >= pairs) return 0xFFFFFFFFu;
             const uint32_t raw_rid = rids[p];
-            if (raw_rid == HIX2_MOE_SKIP_EID) continue;
+            if (raw_rid == HIX2_MOE_SKIP_EID) return 0xFFFFFFFFu;
             const uint32_t geid = raw_rid % emod;
-            if (is_ep && ((geid % ep_w) != ep_r)) continue;
+            if (is_ep && ((geid % ep_w) != ep_r)) return 0xFFFFFFFFu;
             const uint32_t eid = is_ep ? (geid / ep_w) : geid;
-            const uint8_t xr = static_cast<uint8_t>((top_k > 1u) ? (p / top_k) : p);
-            const uint8_t op = static_cast<uint8_t>(p);
-            uint32_t found = n_uniq;
-            for (uint32_t g = 0u; g < n_uniq; ++g) {
-                if (s_groups[g].eid == eid && s_groups[g].count < max_cnt) {
-                    found = g;
-                    break;
-                }
+            return (eid << 8) | p;
+        };
+
+        if (n_padded == 32u) {
+            s_keys[lane] = hix2_moe_bitonic_sort32(load_key(lane), lane);
+        } else {
+            const uint32_t n_blks = n_padded >> 5;
+            for (uint32_t b = 0u; b < n_blks; ++b) {
+                const uint32_t kb = hix2_moe_bitonic_sort32(load_key(b * 32u + lane), lane);
+                const uint32_t dst_l = ((b & 1u) != 0u) ? (31u - lane) : lane;
+                s_keys[b * 32u + dst_l] = kb;
             }
-            if (found == n_uniq) {
-                s_groups[n_uniq].eid = eid;
-                s_groups[n_uniq].count = 1u;
-                s_groups[n_uniq].xrow[0] = xr;
-                s_groups[n_uniq].out_pid[0] = op;
-                for (uint32_t z = 1u; z < 8u; ++z) {
-                    s_groups[n_uniq].xrow[z] = 0u;
-                    s_groups[n_uniq].out_pid[z] = 0u;
+            asm volatile("s_waitcnt lgkmcnt(0)" ::: "memory");
+            for (uint32_t size = 64u; size <= n_padded; size <<= 1) {
+                for (uint32_t stride = size >> 1; stride > 0u; stride >>= 1) {
+                    for (uint32_t idx_base = 0u; idx_base < (n_padded >> 1); idx_base += 32u) {
+                        const uint32_t j = idx_base + lane;
+                        const uint32_t lo = j & (stride - 1u);
+                        const uint32_t i = ((j - lo) << 1) | lo;
+                        const uint32_t ixj = i | stride;
+                        const bool asc = ((i & size) == 0u);
+                        const uint32_t a = s_keys[i];
+                        const uint32_t b = s_keys[ixj];
+                        if ((a > b) == asc) {
+                            s_keys[i] = b;
+                            s_keys[ixj] = a;
+                        }
+                    }
+                    asm volatile("s_waitcnt lgkmcnt(0)" ::: "memory");
                 }
-                n_uniq += 1u;
-            } else {
-                const uint32_t c = s_groups[found].count;
-                s_groups[found].xrow[c] = xr;
-                s_groups[found].out_pid[c] = op;
-                s_groups[found].count = c + 1u;
             }
         }
-        s_n_uniq = n_uniq;
-        *reinterpret_cast<G_PTR(uint32_t)>(args.num_uniq_va) = n_uniq;
+        asm volatile("s_waitcnt lgkmcnt(0)" ::: "memory");
+
+        uint32_t n_uniq = 0u;
+        uint32_t prev_tail_eid = 0xFFFFFFu;
+        uint32_t prev_tail_run = 0u;
+        for (uint32_t base = 0u; base < n_padded; base += 32u) {
+            const uint32_t k = s_keys[base + lane];
+            if (hix2_readfirst_u32(k) == 0xFFFFFFFFu) break;
+            const bool valid = (k != 0xFFFFFFFFu);
+            const uint32_t my_eid = k >> 8;
+            const uint32_t prev_lane = (lane - 1u) & 31u;
+            const uint32_t prev_eid_sh = static_cast<uint32_t>(
+                __builtin_amdgcn_ds_bpermute(static_cast<int>(prev_lane << 2), static_cast<int>(my_eid)));
+            const bool is_head = (lane == 0u) || (my_eid != prev_eid_sh);
+            const uint32_t head_mask = static_cast<uint32_t>(__ballot(is_head ? 1 : 0));
+            const uint32_t incl = 0xFFFFFFFFu >> (31u - lane);
+            const uint32_t heads_le = head_mask & incl;
+            const uint32_t run_start = 31u - static_cast<uint32_t>(__clz(heads_le));
+            const uint32_t rank_in_run = lane - run_start;
+            const bool same_as_prev = valid && (my_eid == prev_tail_eid) && (prev_tail_eid != 0xFFFFFFu) && (run_start == 0u);
+            const uint32_t global_rank = same_as_prev ? (prev_tail_run + rank_in_run) : rank_in_run;
+            const uint32_t sub_grp = (mode == 1u) ? (global_rank >> 2) : ((mode == 2u) ? (global_rank / 6u) : (global_rank >> 3));
+            const uint32_t sub_pos = global_rank - sub_grp * max_cnt;
+            const bool starts_new_group = valid && (sub_pos == 0u);
+            const uint32_t start_mask = static_cast<uint32_t>(__ballot(starts_new_group ? 1 : 0));
+            const uint32_t g_idx = ((start_mask & incl) != 0u)
+                ? (n_uniq + static_cast<uint32_t>(__popc(start_mask & incl)) - 1u)
+                : (n_uniq - 1u);
+            const int next_starts_i = __shfl_down(starts_new_group ? 1 : 0, 1, 32);
+            const int next_valid_i = __shfl_down(valid ? 1 : 0, 1, 32);
+            const bool is_grp_end = valid && ((lane == 31u) || (next_valid_i == 0) || (next_starts_i != 0));
+
+            if (starts_new_group) {
+                s_groups[g_idx] = Hix2MoeUniqueGroup{};
+                s_groups[g_idx].eid = my_eid;
+            }
+            asm volatile("s_waitcnt lgkmcnt(0)" ::: "memory");
+            if (valid) {
+                const uint32_t p = k & 0xFFu;
+                const uint8_t xr = static_cast<uint8_t>((top_k > 1u) ? (p / top_k) : p);
+                s_groups[g_idx].xrow[sub_pos] = xr;
+                s_groups[g_idx].out_pid[sub_pos] = static_cast<uint8_t>(p);
+            }
+            if (is_grp_end) {
+                s_groups[g_idx].count = sub_pos + 1u;
+            }
+            asm volatile("s_waitcnt lgkmcnt(0)" ::: "memory");
+
+            n_uniq += static_cast<uint32_t>(__popc(start_mask));
+            const uint32_t tail_valid = static_cast<uint32_t>(__shfl(valid ? 1 : 0, 31, 32));
+            if (tail_valid == 0u) break;
+            prev_tail_eid = static_cast<uint32_t>(__shfl(static_cast<int>(my_eid), 31, 32));
+            prev_tail_run = static_cast<uint32_t>(__shfl(static_cast<int>(global_rank + 1u), 31, 32));
+        }
+
+        if (lane == 0u) {
+            s_n_uniq = n_uniq;
+            *reinterpret_cast<G_PTR(uint32_t)>(args.num_uniq_va) = n_uniq;
+        }
     }
     __syncthreads();
     const uint32_t nu = s_n_uniq;
-    for (uint32_t g = tid; g < nu; g += 64u) {
+    const uint32_t step = static_cast<uint32_t>(blockDim.x);
+    for (uint32_t g = tid; g < nu; g += step) {
         reinterpret_cast<G_PTR(Hix2MoeUniqueGroup)>(args.groups_va)[g] = s_groups[g];
     }
 }

@@ -376,16 +376,26 @@ pub const EngramPrefetchWorker = struct {
                     executed_runs += 1;
                 } else {
                     const file_off = shard.local_file_offset + run.local_offset;
-                    const dst = if (shard.desc.staging_buf) |sb| blk: {
+                    if (shard.desc.staging_buf) |sb| {
                         if (run.local_offset + run.byte_len <= sb.len) {
-                            break :blk sb[run.local_offset .. run.local_offset + run.byte_len];
+                            const dst = sb[run.local_offset .. run.local_offset + run.byte_len];
+                            const got = preadAllCompat(shard.desc.fd, dst, file_off);
+                            batch_bytes += got;
+                            pread_count += 1;
+                            executed_runs += 1;
+                            continue;
                         }
-                        break :blk self.scratch[0..@min(self.scratch.len, run.byte_len)];
-                    } else self.scratch[0..@min(self.scratch.len, run.byte_len)];
-
-                    const got = preadAllCompat(shard.desc.fd, dst, file_off);
-                    batch_bytes += got;
-                    pread_count += 1;
+                    }
+                    var off: usize = 0;
+                    while (off < run.byte_len) {
+                        const chunk_len = @min(self.scratch.len, run.byte_len - off);
+                        const dst = self.scratch[0..chunk_len];
+                        const got = preadAllCompat(shard.desc.fd, dst, file_off + off);
+                        batch_bytes += got;
+                        pread_count += 1;
+                        if (got < chunk_len) break;
+                        off += got;
+                    }
                     executed_runs += 1;
                 }
             }
@@ -401,6 +411,30 @@ pub const EngramPrefetchWorker = struct {
         self.sync.unlock(self.io);
     }
 
+    fn flushIoUringSqesLinux(
+        ring: *linux.IoUring,
+        inflight_sqes: *u32,
+        local_bytes: *u64,
+    ) bool {
+        if (comptime builtin.os.tag != .linux) return false;
+        if (inflight_sqes.* == 0) return true;
+        const target = inflight_sqes.*;
+        _ = ring.submit_and_wait(target) catch return false;
+        var cqes: [64]linux.io_uring_cqe = undefined;
+        var reaped: u32 = 0;
+        while (reaped < target) {
+            const want = @min(@as(usize, 64), target - reaped);
+            const got = ring.copy_cqes(cqes[0..want], 1) catch return false;
+            for (cqes[0..got]) |cqe| {
+                if (cqe.res < 0) return false;
+                local_bytes.* += @intCast(cqe.res);
+            }
+            reaped += got;
+        }
+        inflight_sqes.* = 0;
+        return true;
+    }
+
     fn tryIoUringBatchLinux(
         self: *EngramPrefetchWorker,
         runs: []const PageRun,
@@ -409,6 +443,7 @@ pub const EngramPrefetchWorker = struct {
         executed_runs: *u64,
     ) bool {
         if (comptime builtin.os.tag != .linux) return false;
+        if (self.scratch.len == 0) return false;
         for (runs) |run| {
             const shard = &(self.shards[run.table_idx] orelse continue);
             if (shard.desc.mapped_ptr == null) {
@@ -416,49 +451,62 @@ pub const EngramPrefetchWorker = struct {
                 if (run.local_offset + run.byte_len > sb.len) return false;
             }
         }
-        const qd: u16 = @intCast(@min(@as(usize, 64), runs.len));
-        var ring = linux.IoUring.init(@max(@as(u16, 4), qd), 0) catch return false;
+        const qd: u16 = 64;
+        var ring = linux.IoUring.init(qd, 0) catch return false;
         defer ring.deinit();
 
         var local_bytes: u64 = 0;
         var local_skipped: u64 = 0;
         var local_executed: u64 = 0;
-        var i: usize = 0;
-        while (i < runs.len) {
-            var inflight_sqes: u32 = 0;
-            while (i < runs.len and inflight_sqes < qd) : (i += 1) {
-                const run = runs[i];
-                const shard = &(self.shards[run.table_idx] orelse continue);
-                if (shard.desc.mapped_ptr) |base| {
-                    const ptr = base + run.local_offset;
-                    if (checkPagesResidentLinux(ptr, run.byte_len, self.cfg.page_size)) {
-                        local_skipped += (run.byte_len + self.cfg.page_size - 1) / self.cfg.page_size;
-                        continue;
+        var inflight_sqes: u32 = 0;
+        var scratch_cursor: usize = 0;
+
+        for (runs, 0..) |run, run_idx| {
+            const shard = &(self.shards[run.table_idx] orelse continue);
+            if (run.byte_len == 0) continue;
+            if (shard.desc.mapped_ptr) |base| {
+                const ptr = base + run.local_offset;
+                if (checkPagesResidentLinux(ptr, run.byte_len, self.cfg.page_size)) {
+                    local_skipped += (run.byte_len + self.cfg.page_size - 1) / self.cfg.page_size;
+                    continue;
+                }
+                var off: usize = 0;
+                while (off < run.byte_len) {
+                    if (inflight_sqes >= qd or scratch_cursor >= self.scratch.len) {
+                        if (!flushIoUringSqesLinux(&ring, &inflight_sqes, &local_bytes)) return false;
+                        scratch_cursor = 0;
                     }
-                    // Queue asynchronous read into scratch or MADV_WILLNEED via pread fallback.
-                    const dst = self.scratch[0..@min(self.scratch.len, run.byte_len)];
-                    _ = ring.read(@intCast(i), shard.desc.fd, .{ .buffer = dst }, shard.local_file_offset + run.local_offset) catch return false;
-                    local_bytes += dst.len;
-                    local_executed += 1;
+                    const avail = self.scratch.len - scratch_cursor;
+                    const chunk_len = @min(avail, run.byte_len - off);
+                    const dst = self.scratch[scratch_cursor .. scratch_cursor + chunk_len];
+                    _ = ring.read(
+                        @intCast(run_idx),
+                        shard.desc.fd,
+                        .{ .buffer = dst },
+                        shard.local_file_offset + run.local_offset + off,
+                    ) catch return false;
+                    scratch_cursor += chunk_len;
                     inflight_sqes += 1;
-                } else if (shard.desc.staging_buf) |sb| {
-                    const dst = sb[run.local_offset .. run.local_offset + run.byte_len];
-                    _ = ring.read(@intCast(i), shard.desc.fd, .{ .buffer = dst }, shard.local_file_offset + run.local_offset) catch return false;
-                    local_bytes += dst.len;
-                    local_executed += 1;
-                    inflight_sqes += 1;
+                    off += chunk_len;
                 }
-            }
-            if (inflight_sqes > 0) {
-                _ = ring.submit_and_wait(inflight_sqes) catch return false;
-                var cqes: [64]linux.io_uring_cqe = undefined;
-                var reaped: u32 = 0;
-                while (reaped < inflight_sqes) {
-                    const got = ring.copy_cqes(cqes[0..@min(@as(usize, 64), inflight_sqes - reaped)], 1) catch return false;
-                    reaped += got;
+                local_executed += 1;
+            } else if (shard.desc.staging_buf) |sb| {
+                if (inflight_sqes >= qd) {
+                    if (!flushIoUringSqesLinux(&ring, &inflight_sqes, &local_bytes)) return false;
+                    scratch_cursor = 0;
                 }
+                const dst = sb[run.local_offset .. run.local_offset + run.byte_len];
+                _ = ring.read(
+                    @intCast(run_idx),
+                    shard.desc.fd,
+                    .{ .buffer = dst },
+                    shard.local_file_offset + run.local_offset,
+                ) catch return false;
+                inflight_sqes += 1;
+                local_executed += 1;
             }
         }
+        if (!flushIoUringSqesLinux(&ring, &inflight_sqes, &local_bytes)) return false;
         batch_bytes.* += local_bytes;
         skipped_pages.* += local_skipped;
         executed_runs.* += local_executed;
@@ -642,4 +690,83 @@ test "EngramPrefetchWorker falls back to pread scratch when mapped_ptr and stagi
     try std.testing.expect(st.runs_executed >= 2);
     try std.testing.expect(st.pread_ops >= 2);
     try std.testing.expect(st.bytes_prefetched >= 8192);
+}
+
+test "EngramPrefetchWorker prefetches full mapped and scratch runs larger than scratch buffer" {
+    const table_bytes = 131072; // 128 KiB > 64 KiB default scratch.len
+    const tmp_buf = try std.testing.allocator.alloc(u8, table_bytes);
+    defer std.testing.allocator.free(tmp_buf);
+    for (tmp_buf, 0..) |*b, i| {
+        b.* = @truncate((i * 19 + 3) & 0xFF);
+    }
+
+    const tmp_path = "/tmp/hix2_engram_prefetch_large_test.bin";
+    {
+        var f = try std.Io.Dir.cwd().createFile(std.testing.io, tmp_path, .{ .truncate = true });
+        defer f.close(std.testing.io);
+        try f.writeStreamingAll(std.testing.io, tmp_buf);
+    }
+    defer std.Io.Dir.cwd().deleteFile(std.testing.io, tmp_path) catch {};
+
+    var rf = try std.Io.Dir.cwd().openFile(std.testing.io, tmp_path, .{ .mode = .read_only });
+    defer rf.close(std.testing.io);
+
+    // 64 rows x 2048 bytes = 128 KiB; requesting rows 0..63 coalesces into a single 128 KiB PageRun.
+    var lookup_rows: [64]u64 = undefined;
+    for (&lookup_rows, 0..) |*r, idx| r.* = @intCast(idx);
+
+    // Case 1: mapped_ptr != null (unaligned base so mincore treats it as non-resident -> full 128 KiB prefetched).
+    const dummy_map = try std.testing.allocator.alloc(u8, table_bytes + 64);
+    defer std.testing.allocator.free(dummy_map);
+    {
+        const w = try EngramPrefetchWorker.init(std.testing.allocator, std.testing.io, .{
+            .enabled = true,
+            .use_io_uring = true,
+            .page_size = 4096,
+            .tp_rank = 0,
+            .tp_world = 1,
+        });
+        defer w.deinit();
+
+        const tbl = try w.registerTable(.{
+            .fd = rf.handle,
+            .total_rows = 64,
+            .row_bytes = 2048,
+            .mapped_ptr = dummy_map.ptr + 1,
+            .staging_buf = null,
+        });
+        try w.start();
+        try std.testing.expect(try w.submitAsync(tbl, &lookup_rows));
+        w.waitIdle();
+        const st = w.snapshotStats();
+        try std.testing.expectEqual(@as(u64, 1), st.runs_executed);
+        try std.testing.expectEqual(@as(u64, table_bytes), st.bytes_prefetched);
+    }
+
+    // Case 2: mapped_ptr == null, staging_buf == null -> pread scratch chunked across full 128 KiB.
+    {
+        const w = try EngramPrefetchWorker.init(std.testing.allocator, std.testing.io, .{
+            .enabled = true,
+            .use_io_uring = true,
+            .page_size = 4096,
+            .tp_rank = 0,
+            .tp_world = 1,
+        });
+        defer w.deinit();
+
+        const tbl = try w.registerTable(.{
+            .fd = rf.handle,
+            .total_rows = 64,
+            .row_bytes = 2048,
+            .mapped_ptr = null,
+            .staging_buf = null,
+        });
+        try w.start();
+        try std.testing.expect(try w.submitAsync(tbl, &lookup_rows));
+        w.waitIdle();
+        const st = w.snapshotStats();
+        try std.testing.expectEqual(@as(u64, 1), st.runs_executed);
+        try std.testing.expectEqual(@as(u64, table_bytes), st.bytes_prefetched);
+        try std.testing.expect(st.pread_ops >= 2);
+    }
 }

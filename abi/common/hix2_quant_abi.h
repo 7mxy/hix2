@@ -856,7 +856,7 @@ struct Hix2Mxfp8GemmArgs {
     uint64_t c_va;       /* uint16_t or float [M, ldc] */
     uint32_t m_tokens;
     uint32_t n_rows;
-    uint32_t k_cols;
+    uint32_t k_cols;           /* must be divisible by 16 and group_size */
     uint32_t ldc;
     uint32_t group_size;       /* 16 (e4m3_e4m3_16), 32 (e4m3_ue8m0_32), or >= 8 (multiple of 8) */
     uint32_t scale_mode;       /* HIX2_MXFP_SCALE_* */

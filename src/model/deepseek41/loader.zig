@@ -83,7 +83,7 @@ pub const MatrixTensorSpec = struct {
             .mxfp8_f16_grp => {
                 const gs = self.kind.groupSize(cfg_gs);
                 if (gs < 8 or (gs % 8) != 0) return error.UnsupportedQuantGroupSize;
-                if ((self.k_cols % gs) != 0) return error.UnalignedQuantK;
+                if ((self.k_cols % 16) != 0 or (self.k_cols % gs) != 0) return error.UnalignedQuantK;
                 if (q_dtype != .f8_e4m3 and q_dtype != .u8) return error.InvalidWeightDType;
                 if (q_bytes != self.n_rows * self.k_cols) return error.InvalidWeightShape;
                 const sdt = scale_dtype orelse return error.MissingQuantScale;
@@ -253,6 +253,21 @@ test "DeepSeek-V4.1 tensor classification, scale resolution, and shape validatio
     try std.testing.expectError(
         error.UnsupportedQuantGroupSize,
         spec_fp8_f16_8.validateShapes(.f8_e4m3, 64 * 128, .f16, 64 * 10 * 2, 12),
+    );
+    const spec_fp8_k24: MatrixTensorSpec = .{
+        .q_name = "f24.weight",
+        .scale_name = "f24.scale",
+        .kind = .mxfp8_f16_grp,
+        .n_rows = 16,
+        .k_cols = 24,
+    };
+    try std.testing.expectError(
+        error.UnalignedQuantK,
+        spec_fp8_k24.validateShapes(.f8_e4m3, 16 * 24, .f16, 16 * 3 * 2, 8),
+    );
+    try std.testing.expectError(
+        error.UnalignedQuantK,
+        spec_fp8_k24.validateShapes(.f8_e4m3, 16 * 24, .f16, 16 * 1 * 2, 24),
     );
 }
 

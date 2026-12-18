@@ -177,14 +177,17 @@ Pinned to **`leanprover/lean4:v4.36.0`** with **zero Mathlib**, zero `sorry`/`ad
 | `Hix2Formal.MegaSyncProof` | Generation/abort bit encoding (`nextGen32_not_aborted`, `withAbortBit_preserves_gen`), flat ticket uniqueness (`flat_unique_last_cta`), 8-group striped tree barrier conservation & deadlock freedom (`stripeGrpSz_sum_eq_nCtas`, `striped_barrier_no_premature_release`, `striped_barrier_progress`), cache invalidation (`mega_sync_cache_invalidation`), and bounded abort (`mega_abort_bounded_observation`) | `hix2_mega_sync.h` |
 | `Hix2Formal.KirLdsProof` | XOR LDS swizzle injectivity & alignment (`storeOffSwz_bijective`, `storeOffSwz_bounds_and_aligned`), producer/consumer offset agreement (`fragOff_matches_storeOff`), 32-bank conflict freedom (`storeOff_row_bank_conflict_free`, `storeOff_col_bank_conflict_free`), and `NBUF=2` double-buffer race freedom (`pingPongBase_disjoint`, `kirRunKLoop_nbuf2_race_free`) | `hix2_kir_sched.h`, `hix2_kir_gemm.h` |
 | `Hix2Formal.Qwen4Invariants` *(landing in PR #103)* | Qwen3.8-Flash-Next HC TP-sharding partition bounds/disjointness/coverage (`hcShard_in_bounds`, `hcShard_disjoint`, `hcShard_covers`), HI2 v6.1 `cid=18`/`cid=20` bitstream wraparound bounds (`bitStreamStep_lt_bc`, `bitStreamWi_lt_wc`, `cid18_cid20_all_slices_valid`), and 262K pooled-KV VRAM budget invariants | `qwen4_megakernel.hip`, `hix2_hi2_v6.h`, `src/cli/serve.zig` |
+| `Hix2Formal.GraphExecProof` | Strict zero-eager decode gate (`serve_decode_never_eager`, `strict_sink_rejects_ungoverned_eager`, `strict_sink_rejects_empty_capture`), 64B-aligned kernarg slab / `PatchSlot` bounds, and AQL replay ring non-overwrite | `src/hal/aql_graph.zig`, `src/cli/serve.zig`, `tools/kir/graph_contract.zig` |
+| `Hix2Formal.VcnVisionProof` | VCN NV12 surface alignment (`256B` `y_pitch`, `16px` `aligned_h`, `yBytes + uvBytes <= surfaceBytes`), 2x2 merge-block bijection (`merge_block_yx_2x2` ↔ `merge_block_token_2x2`), and `cellWordOff` / 2-slot ping-pong non-aliasing | `src/hal/vcn.zig`, `src/model/vcn_vision_pool.zig`, `kernels/hip/common/hix2_kir_vision.h` |
 
 ---
 
 ## 7. Quick Verification Commands
 
 ```bash
-# 1. Check generated KIR artifacts for drift and run host KIR tests
+# 1. Check generated KIR artifacts for drift, structural zero-eager graph contract, and host KIR tests
 zig build && ./zig-out/bin/kir emit --check
+zig build verify-graph
 zig build test
 
 # 2. Build all Wave32 .hsaco kernels & run ISA audit (0v/0s spills, scratch=0B, HB checks)

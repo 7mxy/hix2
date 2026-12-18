@@ -65,7 +65,7 @@ If the default exceeds available VRAM, `hix2` reports the shortfall and prompts 
 | Model Family | Serving GPUs (`--gpus`) | CPU SIMD (`--backend cpu`) | Modalities | Memory Offload (`--ram-budget-mb`, `--spill-dir`) | Default `--kv-cache auto` |
 |---|---|---|---|---|---|
 | **Inkling-2-Mini** (`inkling2_loop`) | 1–8 GPUs | No | Text, Image, MJPEG | Yes (KV + MoE) | `int8` |
-| **Qwen4** (`qwen4_moe`) | 1, 2, or 4 GPUs | No | Text, Image, MJPEG | Yes (KV + MoE) | `fp16` |
+| **Qwen4** (`qwen4_moe`) | 1, 2, or 4 GPUs | No | Text, Image, MJPEG | Yes (KV + MoE) | dynamic (`fp16` / `int8` by VRAM & ctx fit) |
 | **LFM3-Omni** (`lfm3_omni`) | 1 GPU | `test` / `bench` only | Text, Image, Video, Audio, Speech | No (rejected) | `fp16` |
 | **Vektor-1** (`vektor1`) | No (`test` only) | `test vektor1` only | Text self-test | No | — |
 
@@ -84,17 +84,20 @@ Repack a local checkpoint into a `128 B`-aligned, SHA-256-verified `.hix2pack` a
 ./zig-out/bin/hix2 pack /path/to/checkpoint /tmp/model.hix2pack --prune-safetensors
 ```
 
-### Memory and Offload Tiers
+### Strict Zero-Eager AQL Decode & Memory Offload Tiers
 
 ```mermaid
 flowchart TD
-  VRAM["VRAM Weights & KV"] -->|"--ram-budget-mb > 0"| RAM["Host RAM Offload"]
-  VRAM -.->|"Auto MoE (budget = 0)"| RAM
+  VRAM["VRAM Weights & KV"] -->|"--ram-budget-mb > 0"| RAM["Host RAM Offload (Graph-Preserved)"]
+  VRAM -.->|"Auto MoE / --moe-offload-pct"| RAM
   RAM -->|"--spill-dir (budget > 0)"| Disk["Private Disk Spill"]
 ```
 
+- **Strict zero-eager decode graphs (`Hix2Formal.GraphExecProof` + `zig build verify-graph`):** Serving decode never falls back silently to eager submission. Both persistent decode megakernels and `AqlGraph` replay preserve full AQL graph capture/replay when `--ram-budget-mb > 0`, `expert_pager` (`--moe-offload-pct`), `qsa_kvstream` (`--kv-resident`), or vision/mRoPE are active.
+- **Non-inclusive MoE paging & CPU cold tail:** By default (`HIX2_MOE_NON_INCLUSIVE=1`), VRAM-resident experts do not duplicate host RAM slabs, and FITQ checkpoints support dynamic MoE expert paging and AVX2/AVX-VNNI host evaluation of cold/missed experts.
 - **KV disk spill** requires **both** `--ram-budget-mb > 0` and `--spill-dir` (setting `--ram-budget-mb 0` disables KV disk spill).
-- **Auto MoE offload** (Inkling-2-Mini and Qwen4 when VRAM is exceeded with `--ram-budget-mb 0`) holds the full expert set in host RAM; adding `--spill-dir` writes a disk copy without reducing that host RAM requirement.
+- **Auto MoE offload** (Inkling-2-Mini and Qwen4 when VRAM is exceeded with `--ram-budget-mb 0`) holds the offloaded expert set in host RAM; adding `--spill-dir` writes a disk copy without reducing that host RAM requirement.
+- **Recommended Qwen4 serving command (`--kv-cache int8`):** `--kv-cache auto` dynamically picks `int8_per32` when it expands context capacity or avoids VRAM tightness and `fp16` when the requested `--max-seq-len` already fits in `fp16` (`resolveQwen4AutoKvMode`); pass `--kv-cache int8` explicitly to lock `int8_per32` at fixed context lengths (e.g. `128K`) for maximum concurrency headroom and Flash-Next prefill throughput (`--gpus 0,1,2,3 --kv-cache int8`).
 
 ```bash
 ./zig-out/bin/hix2 serve BlivionIaG/Qwen3.5-35B-A3B \
@@ -167,7 +170,13 @@ Tagged `v*` releases auto-publish the distroless image to `ghcr.io/blivioniag/hi
 | `--moe-act <mode>` | — | `a8` | `a8` \| `a16` | MoE prefill activation precision (Inkling-2-Mini only) |
 | `--gpu-memory-utilization <f>` | — | `0.90` | `0.10..0.98` | Fraction of GPU VRAM used for sizing |
 | `--ram-budget-mb <n>` | — | `0` | `0` or `>= TP world` (MiB) | Host RAM offload budget (Inkling-2-Mini / Qwen4 only; required `> 0` for KV disk spill) |
+| `--moe-offload-pct <0..100>` | — | `auto` | `0..100` | Percentage of routed MoE experts to offload from VRAM (preserves AQL graphs) |
 | `--spill-dir <dir>` | — | `null` | directory path | Parent directory for private disk spill (Inkling-2-Mini / Qwen4 only; KV spill requires `--ram-budget-mb > 0`, auto MoE offload may still spill experts at `0`) |
+| `--speculator <mode>` | — | `auto` | `auto` \| `mtp` \| `dflash2` \| `dspark` \| `solospec` \| `none` | Speculative decoding mode |
+| `--solospec-adapter <dir>` | — | `null` | directory path | NVIDIA SoloSpec LoRA adapter bundle dir (`NVlabs/SoloSpec`) |
+| `--sdma` / `--no-sdma` | `HIX2_SDMA` | `off` | `0` \| `1` | Enable/disable usermode KFD SDMA DMA queues with 1 MiB hardware link-gate yielding (opt-in) |
+| `--moe-topk <1..16>` | `HIX2_MOE_TOPK` | trained `k` | `1..16` | Override active routed MoE experts per token on `qwen4_moe` |
+| `--moe-token-alpha <mode>` | `HIX2_MOE_TOKEN_ALPHA` | `auto` | `auto` \| `on` \| `off` | Ebing & Glavaš (EMNLP 2026 Eq. 4) token-alpha norm rescaling (`auto` enables when `r != k_trained`) |
 | `--profile <mode>` | `HIX2_PROF` | `off` | `off` \| `step` \| `phase` \| `full` | Opt-in zero-ROCm AQL/KFD/USDT profiler & `/debug/profile` (`0.00%` overhead when `off`) |
 | `--steer-file <path.gguf>` | — | `null` | GGUF v3 file | Load weightle.ss GLP (`spec_version = 3` by Matt Suiche `@msuiche`, `github.com/msuiche/weightless`) steering directions (`qwen4_moe` only; auto-disables megakernels; zero overhead when unset) |
 | `--steer-alpha <f32>` | — | `null` | finite float | Override GLP `glp.alpha_default` (`0.0` = no-op; default: file metadata or `1.0`) |
@@ -193,9 +202,19 @@ Repacks a safetensors directory into a `.hix2pack` archive (defaults to `<model-
 - `POST /v1/chat/completions`: OpenAI chat completions (`stream: false | true` SSE, multimodal text, image, video, and audio). Accepts optional `"steer_alpha": <float|null>`.
 - `POST /v1/messages`: Anthropic Messages API (`system`, text, base64 `image` blocks, `stream: false | true` SSE). Accepts optional `"steer_alpha": <float|null>`.
 
-### Activation Steering (weightle.ss GLP `spec_version = 3`)
+### Attribution (GLP, FITQ, MoE Token-Alpha)
 
-Attribution: GLP (`spec_version = 3`, GGUF Layer Projection) steering specification, format conventions, and [`weightle.ss`](https://weightless.msuiche.com) reference design by **Matthieu Suiche (`@msuiche`, Matt Suiche)** — [github.com/msuiche/weightless](https://github.com/msuiche/weightless) ([write-up](https://www.msuiche.com/posts/autoresearch-abliteration-without-redistributing-the-model/)), with acknowledgments to the `weightle.ss` contributors (`@mgdowd`, `@Thireus`, `@robertelee78`, `@othexmr`, `@mrexodia`, `@TysAIs`, `@loanengine99-jpg`).
+- **Activation Steering (`weightle.ss` GLP `spec_version = 3`):** Specification, format conventions, and [`weightle.ss`](https://weightless.msuiche.com) reference design by **Matthieu Suiche (`@msuiche`, Matt Suiche)** — [github.com/msuiche/weightless](https://github.com/msuiche/weightless) ([write-up](https://www.msuiche.com/posts/autoresearch-abliteration-without-redistributing-the-model/)), with acknowledgments to the `weightle.ss` contributors (`@mgdowd`, `@Thireus`, `@robertelee78`, `@othexmr`, `@mrexodia`, `@TysAIs`, `@loanengine99-jpg`).
+- **FITQ (`Fewest-Instruction Trellis Quantization`):** Binary container specification (`FORMAT.md`, `CC-BY-4.0`) and codebooks/reference decoder (`Apache-2.0`) by **Morrowmake** ([github.com/Morrowmake/fitq](https://github.com/Morrowmake/fitq)) and contributors (`mattbelli`).
+- **Test-Time MoE Top-k Scaling & Token-Alpha Rescaling:** Ebing & Glavaš — *"Watch Your Norms: On Test-Time Expert Reduction in Multilingual MoEs"* (EMNLP 2026, Eq. 4, [`arXiv:2612.13386`](https://arxiv.org/abs/2612.13386)).
+
+### Opt-In Runtime Flags (`HIX2_*`)
+
+Quiet `BENCHMARKING.md` A/B sweeps on `par1-cs25` (`e1b5be5`) verified all opt-in runtime flags pass with canonical SHAs and `kfd_evicted_ms_delta = 0 ms`; they remain opt-in (`0` by default) to avoid non-target overhead:
+- `HIX2_AQL_CHAIN=1`: Barrier-free AQL kernel chaining for `M <= 64` graphs (+0.2% TP=4 decode; within run variance).
+- `HIX2_STEP_PIPELINE=1`: Overlaps host batch prep and SSE emission with in-flight GPU decode steps (+0.1% TP=4 decode).
+- `HIX2_SDMA=1` (`--sdma`): Usermode KFD SDMA queues with 1 MiB hardware link-gate yielding (target for PCIe offload/KV-stream overlap; -0.3% when idle in resident mode).
+- `HIX2_TWOPASS_PF=1`: Two-pass `HI2 v6` trellis-to-`int8` prefill GEMM (`HIX2_TWOPASS_PF_MIN_M=1024`, opt-in for ultra-large `M` / heavy trellis workloads).
 
 When `--steer-file <path.gguf>` is omitted, zero steering kernels or AQL graph packets are emitted. When enabled on `qwen4_moe`, `hix2` validates the GGUF v3 header, tensor SHA-256, hook point (`hc_fold_pre_engram` dual-site primary residual + companion attention `sub_out`, plus `residual_stream_post_layer`, `attn_out_pre_residual`, and `ffn_out_pre_residual`), and rank-`k` `f64` orthonormality, auto-disables decode/verify megakernels, and runs per-layer steering through the AQL graph/forward path (preserving TP=1/2/4 replication and per-request `"steer_alpha"` overrides).
 
@@ -210,7 +229,7 @@ flowchart LR
   Host --> ViT
 ```
 
-- **Images:** Baseline 8-bit JPEG (VCN 3.0/4.0 zero-copy when `/dev/dri/renderD*` is available under `--backend kfd`, with host fallback), 8-bit PNG (alpha composited over an 8x8 checkerboard), uncompressed 24/32-bit BMP, and binary PPM (`P6`).
+- **Images:** Baseline 8-bit JPEG (VCN 3.0/4.0 zero-copy when `/dev/dri/renderD*` is available under `--backend kfd`, processed end-to-end inside `HIX2-KIR` via `hix2_kir_vision.h` / `Hix2Formal.VcnVisionProof` NV12/2x2-merge/40x40-cell kernels with zero host-side pixel repack on VCN hit, plus host fallback), 8-bit PNG (alpha composited over an 8x8 checkerboard), uncompressed 24/32-bit BMP, and binary PPM (`P6`).
 - **Video (`POST /v1/chat/completions`):** MJPEG data URIs (`data:video/x-motion-jpeg`, `data:video/mjpeg`), `frames` arrays of image data URIs, and non-fragmented MP4/MOV (`data:video/mp4`, `data:video/quicktime`, `data:video/x-m4v` on LFM3-Omni with MJPEG or progressive H.264 video plus AAC-LC audio; HE-AAC decodes the AAC-LC core only; fragmented MP4s and interlaced H.264 return HTTP `422`).
 - **Audio (`POST /v1/chat/completions` on LFM3-Omni):**
   - **Input:** WAV (`input_audio`, `audio_url`), resampled to 16 kHz mono.

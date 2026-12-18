@@ -23,7 +23,7 @@ The full component map, including the eBPF watchdog, weight loader, prefix and K
 | Model | Modalities | GPU Serve | CPU Diagnostics |
 |---|---|---|---|
 | **Inkling-2-Mini** (`HI2 v4.1` + DSpark) | Text, Image, MJPEG | 1–8 GPUs (`TP=1, 2, 4` P2P) | — |
-| **Qwen4** (`HI2 v5` / `v6.0` / `v6.1` + MTP / DFlash2 + GLP v3 + Vision) | Text, Image, MJPEG | 1, 2, or 4 GPUs | — |
+| **Qwen4** (`HI2 v5` / `v6.0` / `v6.1` + `FITQ` + MTP / DFlash2 / SoloSpec + GLP v3 + VCN Vision + `--moe-topk`) | Text, Image, MJPEG | 1, 2, or 4 GPUs | — |
 | **Qwen4** (`GGUF IQ4`) | Text | 1 GPU | — |
 | **LFM3-Omni** | Text, Image, Video, Audio, Speech | 1 GPU | `test` / `bench` |
 | **Vektor-1** | Text self-test | — | `test vektor1` |
@@ -66,11 +66,18 @@ zig build test --summary all
 ### Serve & Query
 
 ```bash
+# Serve Qwen3.8-Flash-Next (TP=4 HI2 v6.1, int8 KV, zero-eager AQL graphs + MTP)
+./zig-out/bin/hix2 serve /path/to/Qwen3.8-Flash-Next-HI2-3.9bpw --gpus 0,1,2,3 --kv-cache int8
+
+# Serve Qwen4-35B-A3B (TP=1 HI2 v6, int8 KV, zero-eager AQL graphs + MTP)
+./zig-out/bin/hix2 serve /path/to/Qwen4-35B-A3B-hi2-v6-4bpw --gpus 0 --kv-cache int8
+
 # Direct from HuggingFace Hub (auto-packs .hix2pack)
 ./zig-out/bin/hix2 serve BlivionIaG/Inkling-2-Mini-HI2-3.5bpw --prune-safetensors --gpus 0
 
-# Direct from GGUF IQ4 checkpoint (auto-packs .gguf.hix2pack)
+# Direct from GGUF IQ4 (auto-packs .gguf.hix2pack) or FITQ (.fitq served directly)
 ./zig-out/bin/hix2 serve /path/to/Qwen4-35B-A3B-UD-IQ4_NL.gguf --gpus 0 --kv-cache int8
+./zig-out/bin/hix2 serve /path/to/Qwen4-35B-A3B.fitq --gpus 0 --kv-cache int8
 
 # Or pre-pack locally
 ./zig-out/bin/hix2 pack /path/to/checkpoint /tmp/model.hix2pack --prune-safetensors
@@ -92,9 +99,9 @@ Verified with `0B` register scratch, `0 ms` KFD evictions, and no ROCm libraries
 
 | Workload | V620 (`gfx1030`) | RX 7900 XTX (`gfx1100`) | Notes |
 |---|---:|---:|---|
-| **Qwen3.8-Flash-Next (`HI2 v6.1 3.9bpw`, `TP=4`)** cold prefill `64K / 128K / 256K` | **`5,003 / 4,870 / 4,592 tok/s`** GPU (`4,772 / 4,668 / 4,421` wall `0,1,2,3`; `4,947 / 4,805 / 4,533` GPU `0,2,6,7`) | — | `PRs #119–#135`, 4× V620, `int8` KV, exact `64K`/`128K`/`256K` needle, `evicted=0 ms` |
-| **Qwen3.8-Flash-Next (`HI2 v6.1 3.9bpw`, `TP=4`)** decode `c=1 / c=4 / c=8` (`T=0`) | **`153.35–185.36`** pure dec `c=1` (`144.46–170.52` e2e `0,1,2,3`; `184.41` `math256` `0,2,6,7`) / **`146.24`** `c=4` agg (`p95 89.41 ms`) / **`219.6 tok/s`** `c=8` agg | — | `PRs #121–#147`, persistent verify+MTP mega (`144`-CTA GDN/QSA/MoE/LM slices, `LDS<=16 KiB` MTP `pad=2` post+draft fusion, `M6->M7` fused P2P, CTA-0 VRAM PLE staging), `evicted=0 ms` |
-| **Qwen4-35B-A3B (`HI2 v6`, `TP=1`)** `BENCHMARKING.md` suite | **`3,353 / 3,378 / 3,289 tok/s`** cold pf `16K/64K/128K` / **`54.77`** `c=4 4K` agg (`p95 75.48 ms`) | — | `PR #150` (`cid=9` `bn128` + grouped GEMV, `int8` KV, `64K`/`128K` needles pass, mixed `887.35` pf / `71.09 ms` ITL p50), `evicted=0 ms` |
+| **Qwen3.8-Flash-Next (`HI2 v6.1 3.9bpw`, `TP=4`)** `BENCHMARKING.md` (`int8` KV, MTP) | **`186.42 / 128.70 tok/s`** `math512/code512` · **`4,992 / 4,870 / 4,696 tok/s`** cold pf `16K/64K/128K` · **`67.31`** `c4_4k` agg (`51.36` per-req, `p95 120.85 ms`) | — | `PRs #174–#179` (`e1b5be5`), 4× V620 (`4,5,6,7`), `--kv-cache int8` (`kv=int8_per32`), `verify_mega=true`, mixed `1,297.63 PP / 55.57 dec` (`p95 86.84 ms`, `stalls=0`, `evicted=0 ms`) |
+| **Qwen4-35B-A3B (`HI2 v6 4bpw`, `TP=1`)** `BENCHMARKING.md` (`int8` KV, MTP) | **`107.83 / 84.80 tok/s`** `math512/code512` · **`3,344 / 3,258 / 3,167 tok/s`** cold pf `16K/64K/128K` · **`51.50`** `c4_4k` agg (`50.24` per-req, `p95 88.32 ms`) | — | `PRs #174–#179` (`e1b5be5`), V620 (`--gpus 4 --kv-cache int8`), `16K/64K/128K dec=86.49/75.91/100.33`, mixed `865.20 PP / 35.94 dec` (`p95 71.70 ms`, `stalls=0`, `evicted=0 ms`) |
+| **Qwen4-35B-A3B (`HI2 v6 4bpw`, `TP=1`, `--speculator none`)** | **`65.49 / 65.38 tok/s`** `math512/code512` · **`3,403 / 3,306 / 3,232 tok/s`** cold pf `16K/64K/128K` · **`26.17`** `c4_4k` agg (`29.72` per-req, `p95 57.36 ms`) | — | `PRs #174–#179` (`e1b5be5`), same V620 without spec decode (`mixed 526.92 PP / 18.38 dec`, `p95 55.64 ms`, `stalls=0`, `evicted=0 ms`) |
 | **Qwen4-35B-A3B (`GGUF UD-IQ4_NL`, `TP=1`)** `BENCHMARKING.md` suite | **`115.72 / 78.29`** `math512/code512` (`63.66/65.38` MTP off) / **`1,711 / 1,687 / 1,669 tok/s`** cold pf `16K/64K/128K` | — | `PR #149` (unified `IQ4` HIX2-KIR, `int8` KV, vs `llama.cpp` `59.37` dec & `1,384/952/669` pf, `128K` needle pass), `evicted=0 ms` |
 | **Qwen4-35B-A3B (`HI2 v5 4bpw`)** decode `c=1` (`T=0`) | **`87.9 tok/s`** (`11.38 ms/tok`; `14.18 ms/tok` `NO_MEGA`) | **`160.4 tok/s`** (`6.23 ms/tok`; `8.51 ms/tok` `NO_MEGA`) | `PR #95` ABBA, `0/34` diffs, `evicted=0 ms` |
 | **Qwen4-35B-A3B** MTP Spec Decode (`v5` / `v6.0`) | **`113.18 tok/s`** `K=2` (`8.84 ms/tok`, `1.31x`) / **`74.92 tok/s`** `v6.0` | **`212.58 tok/s`** `K=3` (`4.70 ms/tok`, `1.30x`; `K=2` `211.7`) | `PR #90` (`7265c5d`), `64/64` exact greedy, `0 ms` evict |
@@ -124,6 +131,12 @@ Full receipts and methodology: [docs/BENCHMARKS.md](docs/BENCHMARKS.md).
 - [docs/LFM3_OMNI.md](docs/LFM3_OMNI.md) — LFM3-Omni multimodal and speech pipeline
 - [docs/RDNA1_ISA_QUICKREF.md](docs/RDNA1_ISA_QUICKREF.md) · [RDNA2](docs/RDNA2_ISA_QUICKREF.md) · [RDNA3](docs/RDNA3_ISA_QUICKREF.md) · [RDNA3.5](docs/RDNA35_ISA_QUICKREF.md) — ISA quick references
 - [CONTRIBUTING.md](CONTRIBUTING.md) · [AGENTS.md](AGENTS.md)
+
+## Credits
+
+- **GLP (`spec_version = 3`) Activation Steering:** Matthieu Suiche (`@msuiche`) — [`weightle.ss`](https://github.com/msuiche/weightless) format specification and reference design.
+- **FITQ (`Fewest-Instruction Trellis Quantization`):** Morrowmake (`github.com/Morrowmake/fitq`) and contributors (`mattbelli`) — FITQ v1 container specification (`CC-BY-4.0`) and codebooks (`Apache-2.0`).
+- **MoE Token-Alpha Norm Rescaling:** Ebing & Glavaš — *"Watch Your Norms: On Test-Time Expert Reduction in Multilingual MoEs"* (EMNLP 2026, Eq. 4, `arXiv:2612.13386`).
 
 ## License
 

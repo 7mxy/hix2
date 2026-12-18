@@ -1240,7 +1240,6 @@ pub fn enumerateQuantCandidates(
         const occ = calcWave32Occupancy(target, vgpr_estimate);
         const waves = @max(@as(u32, 1), threads / target.wave_size);
         const mma_op: MmaOp = switch (def.kind) {
-        const mma_op: MmaOp = switch (def.kind) {
             .gemv => if (dtype == .f16 or (def.decoder.scheme == .mxfp4 and !def.decoder.use_sdot4)) .dot2_f16 else .dot4_i8,
             .gemm => if (dtype == .i4)
                 (if (def.decoder.scheme == .mxfp4 and !def.decoder.use_sdot4)
@@ -1249,7 +1248,6 @@ pub fn enumerateQuantCandidates(
                     (if (target.has_wmma_i8 and prob.bm >= 32 and prob.bn >= 32 and prob.bk >= 16) .wmma_i8 else .dot4_i8))
             else
                 selectMmaOp(prob, target) catch .dot4_i8,
-        };
         };
 
         const waves_per_cu_cap = occ.waves_per_simd * target.simds_per_cu;

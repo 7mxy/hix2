@@ -52,6 +52,65 @@ __device__ __forceinline__ uint4 mxfp_load_u128(G_CPTR(uint4) p, uint32_t use_sl
     return hix2_load_uint4_slc(p, use_slc);
 }
 
+__device__ __forceinline__ uint4 mxfp4_load_group_w(
+    uint64_t b_q_va,
+    uint32_t g,
+    uint32_t n,
+    uint32_t N,
+    uint32_t groups,
+    uint32_t use_slc,
+    bool k_major
+) {
+    if (k_major) {
+        G_CPTR(uint32_t) b_q32 = reinterpret_cast<G_CPTR(uint32_t)>(b_q_va);
+        const uint64_t qb = static_cast<uint64_t>(g) * 4u * N + n;
+        uint4 bw;
+        bw.x = mxfp_load_u32(b_q32 + qb + 0ull * N, use_slc);
+        bw.y = mxfp_load_u32(b_q32 + qb + 1ull * N, use_slc);
+        bw.z = mxfp_load_u32(b_q32 + qb + 2ull * N, use_slc);
+        bw.w = mxfp_load_u32(b_q32 + qb + 3ull * N, use_slc);
+        return bw;
+    }
+    G_CPTR(uint4) b_q4 = reinterpret_cast<G_CPTR(uint4)>(b_q_va);
+    return mxfp_load_u128(b_q4 + static_cast<uint64_t>(n) * groups + g, use_slc);
+}
+
+__device__ __forceinline__ uint32_t mxfp8_load_k4_u32(
+    G_CPTR(uint8_t) b_q8, uint64_t k_base, uint32_t n, uint32_t N
+) {
+    uint64_t idx = k_base * N + n;
+    uint32_t w = static_cast<uint32_t>(b_q8[idx]);
+    idx += N;
+    w |= static_cast<uint32_t>(b_q8[idx]) << 8;
+    idx += N;
+    w |= static_cast<uint32_t>(b_q8[idx]) << 16;
+    idx += N;
+    w |= static_cast<uint32_t>(b_q8[idx]) << 24;
+    return w;
+}
+
+__device__ __forceinline__ uint4 mxfp8_load_chunk16_w(
+    uint64_t b_q_va,
+    uint32_t c,
+    uint32_t chunks,
+    uint32_t n,
+    uint32_t N,
+    uint32_t use_slc,
+    bool k_major
+) {
+    if (k_major) {
+        G_CPTR(uint8_t) b_q8 = reinterpret_cast<G_CPTR(uint8_t)>(b_q_va);
+        const uint64_t k0 = static_cast<uint64_t>(c) << 4;
+        return make_uint4(
+            mxfp8_load_k4_u32(b_q8, k0 + 0u, n, N),
+            mxfp8_load_k4_u32(b_q8, k0 + 4u, n, N),
+            mxfp8_load_k4_u32(b_q8, k0 + 8u, n, N),
+            mxfp8_load_k4_u32(b_q8, k0 + 12u, n, N));
+    }
+    G_CPTR(uint4) b_q4 = reinterpret_cast<G_CPTR(uint4)>(b_q_va);
+    return mxfp_load_u128(b_q4 + static_cast<uint64_t>(n) * chunks + c, use_slc);
+}
+
 __device__ __forceinline__ void mxfp_store_out(
     uint64_t out_va, uint64_t idx, float val, uint32_t out_f32) {
     if (out_f32 != 0u) {
@@ -419,22 +478,23 @@ __device__ __forceinline__ void kir_mxfp4_w4a8_gemv_impl(Hix2Mxfp4GemmArgs args)
     const uint32_t n = static_cast<uint32_t>(blockIdx.x) * 8u + wave;
     const uint32_t m_base = static_cast<uint32_t>(blockIdx.y) * M_TILE;
     if (n >= args.n_rows || m_base >= args.m_tokens) return;
+    if (args.layout_flags > HIX2_MXFP_LAYOUT_N_MAJOR) return;
 
     const uint32_t K = args.k_cols;
     const uint32_t groups = K >> 5;
     const uint32_t use_slc = hix2_readfirst_u32(args.use_slc);
+    const bool k_major = (args.layout_flags == HIX2_MXFP_LAYOUT_K_MAJOR);
 
     G_CPTR(uint32_t) a_q32 = reinterpret_cast<G_CPTR(uint32_t)>(args.a_va);
     G_CPTR(float) a_s = reinterpret_cast<G_CPTR(float)>(args.a_scale_va);
-    G_CPTR(uint4) b_q4 = reinterpret_cast<G_CPTR(uint4)>(args.b_q_va) + static_cast<uint64_t>(n) * groups;
-    G_CPTR(uint8_t) s_row = reinterpret_cast<G_CPTR(uint8_t)>(args.b_scale_va) + static_cast<uint64_t>(n) * groups;
+    G_CPTR(uint8_t) b_sc = reinterpret_cast<G_CPTR(uint8_t)>(args.b_scale_va);
 
     float acc[M_TILE];
     #pragma unroll
     for (int m = 0; m < M_TILE; ++m) acc[m] = 0.0f;
 
     for (uint32_t g = lane; g < groups; g += 32u) {
-        const uint4 bw = mxfp_load_u128(b_q4 + g, use_slc);
+        const uint4 bw = mxfp4_load_group_w(args.b_q_va, g, n, args.n_rows, groups, use_slc, k_major);
         int32_t isum[M_TILE];
         #pragma unroll
         for (int m = 0; m < M_TILE; ++m) isum[m] = 0;
@@ -458,7 +518,10 @@ __device__ __forceinline__ void kir_mxfp4_w4a8_gemv_impl(Hix2Mxfp4GemmArgs args)
             }
         }
 
-        const float w_scale = mxfp_ue8m0_to_f32<false>(s_row[g]) * 0.5f;
+        const uint64_t b_sc_idx = k_major
+                                      ? (static_cast<uint64_t>(g) * args.n_rows + n)
+                                      : (static_cast<uint64_t>(n) * groups + g);
+        const float w_scale = mxfp_ue8m0_to_f32<false>(b_sc[b_sc_idx]) * 0.5f;
         #pragma unroll
         for (int m = 0; m < M_TILE; ++m) {
             if (m_base + static_cast<uint32_t>(m) < args.m_tokens) {
@@ -500,9 +563,11 @@ __device__ __forceinline__ void kir_mxfp4_gemm_impl(Hix2Mxfp4GemmArgs args) {
     const uint32_t N = args.n_rows;
     const uint32_t K = args.k_cols;
     if (m0 >= M || n0 >= N) return;
+    if (args.layout_flags > HIX2_MXFP_LAYOUT_N_MAJOR) return;
 
     const uint32_t groups = K >> 5;
     const uint32_t use_slc = hix2_readfirst_u32(args.use_slc);
+    const bool k_major = (args.layout_flags == HIX2_MXFP_LAYOUT_K_MAJOR);
 
     // LDS staging: union avoids allocating both f16 and i8 buffers simultaneously.
     __shared__ __attribute__((aligned(16))) union {
@@ -547,7 +612,6 @@ __device__ __forceinline__ void kir_mxfp4_gemm_impl(Hix2Mxfp4GemmArgs args) {
     G_CPTR(uint16_t) a16_g = reinterpret_cast<G_CPTR(uint16_t)>(args.a_va);
     G_CPTR(int8_t) a8_g = reinterpret_cast<G_CPTR(int8_t)>(args.a_va);
     G_CPTR(float) asc_g = reinterpret_cast<G_CPTR(float)>(args.a_scale_va);
-    G_CPTR(uint4) bq_n_g = reinterpret_cast<G_CPTR(uint4)>(args.b_q_va);
     G_CPTR(uint8_t) bsc_g = reinterpret_cast<G_CPTR(uint8_t)>(args.b_scale_va);
 
     for (uint32_t g = 0u; g < groups; ++g) {
@@ -574,9 +638,11 @@ __device__ __forceinline__ void kir_mxfp4_gemm_impl(Hix2Mxfp4GemmArgs args) {
         if (tid < BN) {
             const uint32_t gn = n0 + tid;
             if (gn < N) {
-                const uint4 bw = mxfp_load_u128(
-                    bq_n_g + static_cast<uint64_t>(gn) * groups + g, use_slc);
-                s_bsc[tid] = mxfp_ue8m0_to_f32<false>(bsc_g[static_cast<uint64_t>(gn) * groups + g]) *
+                const uint4 bw = mxfp4_load_group_w(args.b_q_va, g, gn, N, groups, use_slc, k_major);
+                const uint64_t b_sc_idx = k_major
+                                              ? (static_cast<uint64_t>(g) * N + gn)
+                                              : (static_cast<uint64_t>(gn) * groups + g);
+                s_bsc[tid] = mxfp_ue8m0_to_f32<false>(bsc_g[b_sc_idx]) *
                              (W4A8 ? 0.5f : 1.0f);
                 if constexpr (W4A8) {
                     int32_t w8[8];
@@ -1064,63 +1130,58 @@ __device__ __forceinline__ void kir_mxfp4_moe_gemm_impl(Hix2Mxfp4MoeArgs args) {
 // ---------------------------------------------------------------------------
 // N-major layout: b_q [N, K] uint8 E4M3, b_scale [N, K/gs] u8/u16.
 // Grid: (ceil(N/2), ceil(M/4), 1), Block: (64) -> 2 waves, 1 wave per row.
-template <int M_TILE, bool W8A8>
-__device__ __forceinline__ void kir_mxfp8_gemv_impl(Hix2Mxfp8GemmArgs args) {
-    const uint32_t tid = static_cast<uint32_t>(threadIdx.x);
-    const uint32_t wave = tid >> 5;
-    const uint32_t lane = tid & 31u;
-    const uint32_t n = static_cast<uint32_t>(blockIdx.x) * 2u + wave;
-    const uint32_t m_base = static_cast<uint32_t>(blockIdx.y) * M_TILE;
-    if (n >= args.n_rows || m_base >= args.m_tokens) return;
-
-    const uint32_t K = args.k_cols;
-    const uint32_t gs = (args.group_size > 0u) ? args.group_size : K;
-    if (gs < 8u || (gs & 7u) != 0u || (K & 15u) != 0u || (K % gs) != 0u) return;
-    const uint32_t a_gs =
-        (W8A8 && args.a_scale_va != 0ull && args.a_scale_k_groups > 1u)
-            ? (K / args.a_scale_k_groups)
-            : K;
-    if (W8A8 && args.a_scale_va != 0ull && args.a_scale_k_groups > 1u) {
-        if (a_gs < 8u || (a_gs & 7u) != 0u || (K % a_gs) != 0u) return;
-    }
-    const uint32_t groups = K / gs;
-    const uint32_t use_slc = hix2_readfirst_u32(args.use_slc);
-
-    // Step in 16-element chunks (one uint4 load of E4M3 = 16 bytes), while applying
-    // per-8-element half-chunk scales so F16_GRP with group_size=8 (or any
-    // multiple of 8) uses the exact scale for every group boundary.
-    const uint32_t chunks = K >> 4;
+template <bool K_MAJOR, int M_TILE, bool W8A8>
+__device__ __forceinline__ void kir_mxfp8_gemv_loop(
+    Hix2Mxfp8GemmArgs args,
+    uint32_t n,
+    uint32_t m_base,
+    uint32_t lane,
+    uint32_t K,
+    uint32_t gs,
+    uint32_t a_gs,
+    uint32_t groups,
+    uint32_t chunks,
+    uint32_t use_slc,
+    float (&acc)[M_TILE]
+) {
     G_CPTR(uint4) b_q4 = reinterpret_cast<G_CPTR(uint4)>(args.b_q_va) +
                         static_cast<uint64_t>(n) * chunks;
+    G_CPTR(uint8_t) b_q8 = reinterpret_cast<G_CPTR(uint8_t)>(args.b_q_va);
     G_CPTR(uint8_t) b_sc8 = reinterpret_cast<G_CPTR(uint8_t)>(args.b_scale_va) +
-                            static_cast<uint64_t>(n) * groups;
+                            (K_MAJOR ? 0ull : static_cast<uint64_t>(n) * groups);
     G_CPTR(uint16_t) b_sc16 = reinterpret_cast<G_CPTR(uint16_t)>(args.b_scale_va) +
-                              static_cast<uint64_t>(n) * groups;
+                              (K_MAJOR ? 0ull : static_cast<uint64_t>(n) * groups);
     G_CPTR(uint4) a_u4 = reinterpret_cast<G_CPTR(uint4)>(args.a_va);
     G_CPTR(uint8_t) a_sc8 = reinterpret_cast<G_CPTR(uint8_t)>(args.a_scale_va);
     G_CPTR(uint16_t) a_sc16 = reinterpret_cast<G_CPTR(uint16_t)>(args.a_scale_va);
 
-    float acc[M_TILE];
-    #pragma unroll
-    for (int m = 0; m < M_TILE; ++m) acc[m] = 0.0f;
-
     for (uint32_t c = lane; c < chunks; c += 32u) {
-        const uint4 bw = mxfp_load_u128(b_q4 + c, use_slc);
-        const uint32_t bwords[4] = {bw.x, bw.y, bw.z, bw.w};
+        const uint4 bw_n = K_MAJOR ? make_uint4(0u, 0u, 0u, 0u) : mxfp_load_u128(b_q4 + c, use_slc);
+        const uint32_t bwords[4] = {bw_n.x, bw_n.y, bw_n.z, bw_n.w};
         #pragma unroll
         for (int p = 0; p < 2; ++p) {
             const uint32_t k_pos = (c << 4) + static_cast<uint32_t>(p) * 8u;
             const uint32_t g = k_pos / gs;
+            const uint64_t b_sc_idx = K_MAJOR
+                                          ? (static_cast<uint64_t>(g) * args.n_rows + n)
+                                          : static_cast<uint64_t>(g);
             const uint32_t b_raw = (args.scale_mode == HIX2_MXFP_SCALE_F16_GRP)
-                                       ? static_cast<uint32_t>(b_sc16[g])
-                                       : static_cast<uint32_t>(b_sc8[g]);
+                                       ? static_cast<uint32_t>(b_sc16[b_sc_idx])
+                                       : static_cast<uint32_t>(b_sc8[b_sc_idx]);
             // For W8A16: fold 2^8 into w_scale (weights are raw * 2^-8).
             // For W8A8: both A and B are raw * 2^-8, so fold 2^16 below.
             const float w_scale = mxfp_scale_to_f32<!W8A8>(args.scale_mode, b_raw);
 
+            const uint32_t w0 = K_MAJOR
+                                    ? mxfp8_load_k4_u32(b_q8, k_pos + 0u, n, args.n_rows)
+                                    : bwords[p * 2 + 0];
+            const uint32_t w1 = K_MAJOR
+                                    ? mxfp8_load_k4_u32(b_q8, k_pos + 4u, n, args.n_rows)
+                                    : bwords[p * 2 + 1];
+
             uint32_t bh[4];
-            mxfp_e4m3x4_to_raw_h2(bwords[p * 2 + 0], bh[0], bh[1]);
-            mxfp_e4m3x4_to_raw_h2(bwords[p * 2 + 1], bh[2], bh[3]);
+            mxfp_e4m3x4_to_raw_h2(w0, bh[0], bh[1]);
+            mxfp_e4m3x4_to_raw_h2(w1, bh[2], bh[3]);
 
             #pragma unroll
             for (int m = 0; m < M_TILE; ++m) {
@@ -1168,6 +1229,41 @@ __device__ __forceinline__ void kir_mxfp8_gemv_impl(Hix2Mxfp8GemmArgs args) {
             }
         }
     }
+}
+
+template <int M_TILE, bool W8A8>
+__device__ __forceinline__ void kir_mxfp8_gemv_impl(Hix2Mxfp8GemmArgs args) {
+    const uint32_t tid = static_cast<uint32_t>(threadIdx.x);
+    const uint32_t wave = tid >> 5;
+    const uint32_t lane = tid & 31u;
+    const uint32_t n = static_cast<uint32_t>(blockIdx.x) * 2u + wave;
+    const uint32_t m_base = static_cast<uint32_t>(blockIdx.y) * M_TILE;
+    if (n >= args.n_rows || m_base >= args.m_tokens) return;
+    if (args.layout_flags > HIX2_MXFP_LAYOUT_N_MAJOR) return;
+
+    const uint32_t K = args.k_cols;
+    const uint32_t gs = (args.group_size > 0u) ? args.group_size : K;
+    if (gs < 8u || (gs & 7u) != 0u || (K & 15u) != 0u || (K % gs) != 0u) return;
+    const uint32_t a_gs =
+        (W8A8 && args.a_scale_va != 0ull && args.a_scale_k_groups > 1u)
+            ? (K / args.a_scale_k_groups)
+            : K;
+    if (W8A8 && args.a_scale_va != 0ull && args.a_scale_k_groups > 1u) {
+        if (a_gs < 8u || (a_gs & 7u) != 0u || (K % a_gs) != 0u) return;
+    }
+    const uint32_t groups = K / gs;
+    const uint32_t use_slc = hix2_readfirst_u32(args.use_slc);
+    const uint32_t chunks = K >> 4;
+
+    float acc[M_TILE];
+    #pragma unroll
+    for (int m = 0; m < M_TILE; ++m) acc[m] = 0.0f;
+
+    if (args.layout_flags == HIX2_MXFP_LAYOUT_K_MAJOR) {
+        kir_mxfp8_gemv_loop<true, M_TILE, W8A8>(args, n, m_base, lane, K, gs, a_gs, groups, chunks, use_slc, acc);
+    } else {
+        kir_mxfp8_gemv_loop<false, M_TILE, W8A8>(args, n, m_base, lane, K, gs, a_gs, groups, chunks, use_slc, acc);
+    }
 
     #pragma unroll
     for (int m = 0; m < M_TILE; ++m) {
@@ -1201,6 +1297,7 @@ __device__ __forceinline__ void kir_mxfp8_gemm_impl(Hix2Mxfp8GemmArgs args) {
     const uint32_t N = args.n_rows;
     const uint32_t K = args.k_cols;
     if (m0 >= M || n0 >= N) return;
+    if (args.layout_flags > HIX2_MXFP_LAYOUT_N_MAJOR) return;
 
     const uint32_t gs = (args.group_size > 0u) ? args.group_size : K;
     if (gs < 8u || (gs & 7u) != 0u || (K & 15u) != 0u || (K % gs) != 0u) return;
@@ -1218,6 +1315,7 @@ __device__ __forceinline__ void kir_mxfp8_gemm_impl(Hix2Mxfp8GemmArgs args) {
     const uint32_t groups = K / gs;
     const uint32_t chunks = K >> 4;
     const uint32_t use_slc = hix2_readfirst_u32(args.use_slc);
+    const bool k_major = (args.layout_flags == HIX2_MXFP_LAYOUT_K_MAJOR);
 
     __shared__ __attribute__((aligned(16))) uint16_t s_a16[BM][BK + LDS_PAD];
     __shared__ __attribute__((aligned(16))) uint16_t s_b16[BN][BK + LDS_PAD];
@@ -1245,7 +1343,6 @@ __device__ __forceinline__ void kir_mxfp8_gemm_impl(Hix2Mxfp8GemmArgs args) {
     G_CPTR(uint8_t) a8_g = reinterpret_cast<G_CPTR(uint8_t)>(args.a_va);
     G_CPTR(uint8_t) asc8_g = reinterpret_cast<G_CPTR(uint8_t)>(args.a_scale_va);
     G_CPTR(uint16_t) asc16_g = reinterpret_cast<G_CPTR(uint16_t)>(args.a_scale_va);
-    G_CPTR(uint4) bq_g = reinterpret_cast<G_CPTR(uint4)>(args.b_q_va);
     G_CPTR(uint8_t) bsc8_g = reinterpret_cast<G_CPTR(uint8_t)>(args.b_scale_va);
     G_CPTR(uint16_t) bsc16_g = reinterpret_cast<G_CPTR(uint16_t)>(args.b_scale_va);
 
@@ -1301,16 +1398,19 @@ __device__ __forceinline__ void kir_mxfp8_gemm_impl(Hix2Mxfp8GemmArgs args) {
         if (tid < BN) {
             const uint32_t gn = n0 + tid;
             if (gn < N) {
-                const uint4 bw = mxfp_load_u128(
-                    bq_g + static_cast<uint64_t>(gn) * chunks + c, use_slc);
-                const uint64_t b_sc_idx0 = static_cast<uint64_t>(gn) * groups + g0;
+                const uint4 bw = mxfp8_load_chunk16_w(args.b_q_va, c, chunks, gn, N, use_slc, k_major);
+                const uint64_t b_sc_idx0 = k_major
+                                               ? (static_cast<uint64_t>(g0) * N + gn)
+                                               : (static_cast<uint64_t>(gn) * groups + g0);
                 const uint32_t b_raw0 = (args.scale_mode == HIX2_MXFP_SCALE_F16_GRP)
                                             ? static_cast<uint32_t>(bsc16_g[b_sc_idx0])
                                             : static_cast<uint32_t>(bsc8_g[b_sc_idx0]);
                 const float bs0 = mxfp_scale_to_f32<true>(args.scale_mode, b_raw0);
                 s_bsc[0][tid] = bs0;
                 if (b_split) {
-                    const uint64_t b_sc_idx1 = static_cast<uint64_t>(gn) * groups + g1;
+                    const uint64_t b_sc_idx1 = k_major
+                                                   ? (static_cast<uint64_t>(g1) * N + gn)
+                                                   : (static_cast<uint64_t>(gn) * groups + g1);
                     const uint32_t b_raw1 = (args.scale_mode == HIX2_MXFP_SCALE_F16_GRP)
                                                 ? static_cast<uint32_t>(bsc16_g[b_sc_idx1])
                                                 : static_cast<uint32_t>(bsc8_g[b_sc_idx1]);

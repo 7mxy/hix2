@@ -792,6 +792,105 @@ struct Hix2VocabHeadGatherArgs {
     uint32_t src_row_major;  /* 0: stage[st * stage_stride + t], 1: stage[t * stage_stride + st] */
 };
 
+/* -------------------------------------------------------------------------
+ * OCP MXFP4 (E2M1 + UE8M0/32) & MXFP8 (E4M3 + UE8M0/32 or E4M3/16 or FP16)
+ * ------------------------------------------------------------------------- */
+#define HIX2_MXFP_SCALE_UE8M0_32 0u
+#define HIX2_MXFP_SCALE_E4M3_16  1u
+#define HIX2_MXFP_SCALE_F16_GRP  2u
+
+#define HIX2_MXFP_LAYOUT_K_MAJOR 0u /* [K/8, N] packed u32 (MXFP4) or [K, N] (MXFP8) */
+#define HIX2_MXFP_LAYOUT_N_MAJOR 1u /* [N, K/2] packed u8 (MXFP4) or [N, K] (MXFP8) */
+
+struct Hix2Mxfp4QuantActArgs {
+    uint64_t a_va;     /* uint16_t[m_tokens, k_cols] (fp16) */
+    uint64_t a_q_va;   /* int8_t[m_tokens, k_cols] */
+    uint64_t a_s_va;   /* float[m_tokens, k_cols / 32] */
+    uint32_t m_tokens;
+    uint32_t k_cols;
+};
+
+struct Hix2Mxfp4GemmArgs {
+    uint64_t a_va;       /* uint16_t[M, K] (fp16) or int8_t[M, K] (W4A8) */
+    uint64_t a_scale_va; /* 0 for fp16, or float[M, K/32] for W4A8 */
+    uint64_t b_q_va;     /* [N, K/2] u8 or [K/8, N] u32 E2M1 */
+    uint64_t b_scale_va; /* [N, K/32] or [K/32, N] u8 UE8M0 */
+    uint64_t c_va;       /* uint16_t or float [M, ldc] */
+    uint32_t m_tokens;
+    uint32_t n_rows;
+    uint32_t k_cols;
+    uint32_t ldc;
+    uint32_t out_f32;
+    uint32_t use_slc;
+    uint32_t layout_flags; /* HIX2_MXFP_LAYOUT_* */
+    uint32_t split_k;
+};
+
+struct Hix2Mxfp4MoeArgs {
+    uint64_t a_va;
+    uint64_t a_scale_va;
+    uint64_t c_va;
+    uint64_t b_q_va;
+    uint64_t b_scale_va;
+    uint64_t topk_weights_va;
+    uint64_t sorted_token_ids_va;
+    uint64_t expert_ids_va;
+    uint64_t num_tokens_post_padded_va;
+    uint32_t size_m;
+    uint32_t size_n;
+    uint32_t size_k;
+    uint32_t top_k;
+    uint32_t expert_weight_stride;
+    uint32_t expert_scales_stride;
+    uint32_t mul_topk_weight;
+    uint32_t output_topk; /* 0 = [size_m * top_k, size_n] route rows; != 0 = [size_m, size_n] token atomic sum (requires out_f32 != 0 and zeroed c_va) */
+    uint32_t use_slc;
+    uint32_t out_f32;
+};
+
+struct Hix2Mxfp8GemmArgs {
+    uint64_t a_va;       /* uint16_t[M, K] (W8A16) or uint8_t[M, K] E4M3 (W8A8) */
+    uint64_t a_scale_va; /* 0 (W8A16), or fp16/e4m3/ue8m0 scale for W8A8 */
+    uint64_t b_q_va;     /* uint8_t[N, K] or [K, N] E4M3 */
+    uint64_t b_scale_va; /* [N, K/gs] or [K/gs, N] u8/u16 */
+    uint64_t c_va;       /* uint16_t or float [M, ldc] */
+    uint32_t m_tokens;
+    uint32_t n_rows;
+    uint32_t k_cols;           /* must be divisible by 16 and group_size */
+    uint32_t ldc;
+    uint32_t group_size;       /* 16 (e4m3_e4m3_16), 32 (e4m3_ue8m0_32), or >= 8 (multiple of 8) */
+    uint32_t scale_mode;       /* HIX2_MXFP_SCALE_* */
+    uint32_t a_scale_k_groups; /* 0 = per-row, >0 = [M, a_scale_k_groups] */
+    uint32_t out_f32;
+    uint32_t use_slc;
+    uint32_t layout_flags;     /* HIX2_MXFP_LAYOUT_* */
+};
+
+struct Hix2Mxfp8MoeArgs {
+    uint64_t a_va;
+    uint64_t a_scale_va;
+    uint64_t c_va;
+    uint64_t b_q_va;
+    uint64_t b_scale_va;
+    uint64_t topk_weights_va;
+    uint64_t sorted_token_ids_va;
+    uint64_t expert_ids_va;
+    uint64_t num_tokens_post_padded_va;
+    uint32_t size_m;
+    uint32_t size_n;
+    uint32_t size_k;
+    uint32_t group_size;
+    uint32_t scale_mode;
+    uint32_t top_k;
+    uint32_t expert_weight_stride;
+    uint32_t expert_scales_stride;
+    uint32_t mul_topk_weight;
+    uint32_t output_topk; /* 0 = [size_m * top_k, size_n] route rows; != 0 = [size_m, size_n] token atomic sum (requires out_f32 != 0 and zeroed c_va) */
+    uint32_t use_slc;
+    uint32_t a_scale_k_groups;
+    uint32_t out_f32;
+    uint32_t pad;
+};
 #ifdef __cplusplus
 }
 
@@ -826,6 +925,11 @@ static_assert(sizeof(struct Hix2VocabHeadClassDesc) == 56, "Hix2VocabHeadClassDe
 static_assert(sizeof(struct Hix2VocabHeadQuantArgs) == 56, "Hix2VocabHeadQuantArgs size");
 static_assert(sizeof(struct Hix2VocabHeadGemmArgs) == 80, "Hix2VocabHeadGemmArgs size");
 static_assert(sizeof(struct Hix2VocabHeadGatherArgs) == 48, "Hix2VocabHeadGatherArgs size");
+static_assert(sizeof(struct Hix2Mxfp4QuantActArgs) == 32, "Hix2Mxfp4QuantActArgs size");
+static_assert(sizeof(struct Hix2Mxfp4GemmArgs) == 72, "Hix2Mxfp4GemmArgs size");
+static_assert(sizeof(struct Hix2Mxfp4MoeArgs) == 112, "Hix2Mxfp4MoeArgs size");
+static_assert(sizeof(struct Hix2Mxfp8GemmArgs) == 80, "Hix2Mxfp8GemmArgs size");
+static_assert(sizeof(struct Hix2Mxfp8MoeArgs) == 128, "Hix2Mxfp8MoeArgs size");
 #endif
 
 #endif /* HIX2_QUANT_ABI_H */

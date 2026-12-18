@@ -16,6 +16,7 @@ pub const DType = enum {
     u64,
     bool_t,
     f8_e4m3,
+    f8_e8m0,
 
     pub fn fromStr(s: []const u8) !DType {
         if (std.mem.eql(u8, s, "F16")) return .f16;
@@ -32,12 +33,13 @@ pub const DType = enum {
         if (std.mem.eql(u8, s, "U64")) return .u64;
         if (std.mem.eql(u8, s, "BOOL")) return .bool_t;
         if (std.mem.eql(u8, s, "F8_E4M3")) return .f8_e4m3;
+        if (std.mem.eql(u8, s, "F8_E8M0") or std.mem.eql(u8, s, "F8_E8M0FNU")) return .f8_e8m0;
         return error.UnsupportedDType;
     }
 
     pub fn byteSize(self: DType) usize {
         return switch (self) {
-            .i8, .u8, .bool_t, .f8_e4m3 => 1,
+            .i8, .u8, .bool_t, .f8_e4m3, .f8_e8m0 => 1,
             .f16, .bf16, .i16, .u16 => 2,
             .f32, .i32, .u32 => 4,
             .f64, .i64, .u64 => 8,
@@ -289,4 +291,7 @@ test "safetensors in-memory parse and zero-copy slice" {
 test "F8_E4M3 dtype parses for HI4 group scales" {
     try std.testing.expectEqual(DType.f8_e4m3, try DType.fromStr("F8_E4M3"));
     try std.testing.expectEqual(@as(usize, 1), DType.f8_e4m3.byteSize());
+    try std.testing.expectEqual(DType.f8_e8m0, try DType.fromStr("F8_E8M0"));
+    try std.testing.expectEqual(DType.f8_e8m0, try DType.fromStr("F8_E8M0FNU"));
+    try std.testing.expectEqual(@as(usize, 1), DType.f8_e8m0.byteSize());
 }

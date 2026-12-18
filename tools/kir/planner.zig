@@ -81,6 +81,8 @@ pub const QuantScheme = enum {
     fitq,
     i8,
     i4,
+    mxfp4,
+    mxfp8,
 };
 
 pub const QuantOp = enum {
@@ -90,6 +92,8 @@ pub const QuantOp = enum {
     hi2_v6,
     fitq,
     hi4,
+    mxfp4,
+    mxfp8,
 
     pub fn name(self: QuantOp) []const u8 {
         return @tagName(self);
@@ -103,6 +107,8 @@ pub fn parseQuantOp(raw: []const u8) ?QuantOp {
     if (std.mem.eql(u8, raw, "hi2_v6")) return .hi2_v6;
     if (std.mem.eql(u8, raw, "fitq")) return .fitq;
     if (std.mem.eql(u8, raw, "hi4")) return .hi4;
+    if (std.mem.eql(u8, raw, "mxfp4")) return .mxfp4;
+    if (std.mem.eql(u8, raw, "mxfp8")) return .mxfp8;
     return null;
 }
 
@@ -1116,6 +1122,63 @@ const FITQ_KERNELS = blk: {
     break :blk defs;
 };
 
+const MXFP4_F16_DECODER = QuantDecoderSpec{
+    .scheme = .mxfp4,
+    .bits = 4,
+    .group_size = 32,
+    .hadamard_len = 0,
+    .use_sdot4 = false,
+    .use_lut = false,
+};
+
+const MXFP4_W4A8_DECODER = QuantDecoderSpec{
+    .scheme = .mxfp4,
+    .bits = 4,
+    .group_size = 32,
+    .hadamard_len = 0,
+    .use_sdot4 = true,
+    .use_lut = false,
+};
+
+const MXFP8_DECODER = QuantDecoderSpec{
+    .scheme = .mxfp8,
+    .bits = 8,
+    .group_size = 32,
+    .hadamard_len = 0,
+    .use_sdot4 = false,
+    .use_lut = false,
+};
+
+const MXFP8_E4M3_16_DECODER = QuantDecoderSpec{
+    .scheme = .mxfp8,
+    .bits = 8,
+    .group_size = 16,
+    .hadamard_len = 0,
+    .use_sdot4 = false,
+    .use_lut = false,
+};
+
+const MXFP4_KERNELS = [_]QuantKernelDef{
+    .{ .name = "hix2_mxfp4_gemv_f16", .kind = .gemv, .threads = 64, .bm = 4, .bn = 2, .bk = 32, .tm = 1, .tn = 1, .base_vgprs = 40, .decoder = MXFP4_F16_DECODER },
+    .{ .name = "hix2_mxfp4_gemv_cta_sk4_f16", .kind = .gemv, .threads = 256, .bm = 4, .bn = 2, .bk = 32, .tm = 1, .tn = 1, .split_k = true, .lds_bytes = 128, .base_vgprs = 44, .decoder = MXFP4_F16_DECODER },
+    .{ .name = "hix2_mxfp4_w4a8_gemv", .kind = .gemv, .threads = 256, .bm = 4, .bn = 8, .bk = 32, .tm = 1, .tn = 1, .base_vgprs = 48, .decoder = MXFP4_W4A8_DECODER },
+    .{ .name = "hix2_mxfp4_gemm_f16", .kind = .gemm, .threads = 128, .bm = 32, .bn = 64, .bk = 32, .tm = 4, .tn = 4, .lds_bytes = 8064, .base_vgprs = 88, .decoder = MXFP4_F16_DECODER },
+    .{ .name = "hix2_mxfp4_w4a8_gemm", .kind = .gemm, .threads = 128, .bm = 32, .bn = 64, .bk = 32, .tm = 4, .tn = 4, .lds_bytes = 4224, .base_vgprs = 72, .decoder = MXFP4_W4A8_DECODER },
+    .{ .name = "hix2_mxfp4_moe_gemv_f16", .kind = .gemv, .threads = 64, .bm = 4, .bn = 2, .bk = 32, .tm = 1, .tn = 1, .base_vgprs = 48, .decoder = MXFP4_F16_DECODER },
+    .{ .name = "hix2_mxfp4_moe_w4a8_gemv", .kind = .gemv, .threads = 64, .bm = 4, .bn = 2, .bk = 32, .tm = 1, .tn = 1, .base_vgprs = 56, .decoder = MXFP4_W4A8_DECODER },
+    .{ .name = "hix2_mxfp4_moe_gemm_f16", .kind = .gemm, .threads = 128, .bm = 32, .bn = 64, .bk = 32, .tm = 4, .tn = 4, .lds_bytes = 8192, .base_vgprs = 96, .decoder = MXFP4_F16_DECODER },
+};
+
+const MXFP8_KERNELS = [_]QuantKernelDef{
+    .{ .name = "hix2_mxfp8_w8a16_gemv", .kind = .gemv, .threads = 64, .bm = 4, .bn = 2, .bk = 16, .tm = 1, .tn = 1, .base_vgprs = 44, .decoder = MXFP8_E4M3_16_DECODER },
+    .{ .name = "hix2_mxfp8_w8a8_gemv", .kind = .gemv, .threads = 64, .bm = 4, .bn = 2, .bk = 16, .tm = 1, .tn = 1, .base_vgprs = 52, .decoder = MXFP8_DECODER },
+    .{ .name = "hix2_mxfp8_w8a16_gemm", .kind = .gemm, .threads = 128, .bm = 32, .bn = 64, .bk = 16, .tm = 4, .tn = 4, .lds_bytes = 5056, .base_vgprs = 88, .decoder = MXFP8_E4M3_16_DECODER },
+    .{ .name = "hix2_mxfp8_w8a8_gemm", .kind = .gemm, .threads = 128, .bm = 32, .bn = 64, .bk = 16, .tm = 4, .tn = 4, .lds_bytes = 5184, .base_vgprs = 96, .decoder = MXFP8_DECODER },
+    .{ .name = "hix2_mxfp8_moe_w8a16_gemv", .kind = .gemv, .threads = 64, .bm = 4, .bn = 2, .bk = 16, .tm = 1, .tn = 1, .base_vgprs = 48, .decoder = MXFP8_E4M3_16_DECODER },
+    .{ .name = "hix2_mxfp8_moe_w8a8_gemv", .kind = .gemv, .threads = 64, .bm = 4, .bn = 2, .bk = 16, .tm = 1, .tn = 1, .base_vgprs = 56, .decoder = MXFP8_DECODER },
+    .{ .name = "hix2_mxfp8_moe_w8a16_gemm", .kind = .gemm, .threads = 128, .bm = 32, .bn = 64, .bk = 16, .tm = 4, .tn = 4, .lds_bytes = 5184, .base_vgprs = 96, .decoder = MXFP8_E4M3_16_DECODER },
+};
+
 pub fn enumerateQuantCandidates(
     allocator: std.mem.Allocator,
     target: TargetSpec,
@@ -1131,6 +1194,8 @@ pub fn enumerateQuantCandidates(
         .hi2_v6 => &HI2_V6_KERNELS,
         .fitq => &FITQ_KERNELS,
         .hi4 => &HI4_KERNELS,
+        .mxfp4 => &MXFP4_KERNELS,
+        .mxfp8 => &MXFP8_KERNELS,
         .dense_gemm => return error.InvalidQuantOp,
     };
 
@@ -1144,9 +1209,9 @@ pub fn enumerateQuantCandidates(
 
         const threads = if (target.family != .rdna2 and def.threads_rdna3 != 0) def.threads_rdna3 else def.threads;
         const lds_bytes = if (target.family != .rdna2 and def.lds_rdna3_bytes != 0) def.lds_rdna3_bytes else def.lds_bytes;
-        const dtype: Dtype = if (def.decoder.scheme == .i4)
+        const dtype: Dtype = if (def.decoder.scheme == .i4 or def.decoder.scheme == .mxfp4)
             .i4
-        else if (def.decoder.scheme == .hi2_v4 and !def.decoder.use_sdot4)
+        else if ((def.decoder.scheme == .hi2_v4 or def.decoder.scheme == .mxfp8) and !def.decoder.use_sdot4)
             .f16
         else
             .i8;
@@ -1175,9 +1240,12 @@ pub fn enumerateQuantCandidates(
         const occ = calcWave32Occupancy(target, vgpr_estimate);
         const waves = @max(@as(u32, 1), threads / target.wave_size);
         const mma_op: MmaOp = switch (def.kind) {
-            .gemv => if (dtype == .f16) .dot2_f16 else .dot4_i8,
+            .gemv => if (dtype == .f16 or (def.decoder.scheme == .mxfp4 and !def.decoder.use_sdot4)) .dot2_f16 else .dot4_i8,
             .gemm => if (dtype == .i4)
-                (if (target.has_wmma_i8 and prob.bm >= 32 and prob.bn >= 32 and prob.bk >= 16) .wmma_i8 else .dot4_i8)
+                (if (def.decoder.scheme == .mxfp4 and !def.decoder.use_sdot4)
+                    (if (target.has_wmma_f16 and prob.bm >= 32 and prob.bn >= 32 and prob.bk >= 16) .wmma_f16 else .dot2_f16)
+                else
+                    (if (target.has_wmma_i8 and prob.bm >= 32 and prob.bn >= 32 and prob.bk >= 16) .wmma_i8 else .dot4_i8))
             else
                 selectMmaOp(prob, target) catch .dot4_i8,
         };

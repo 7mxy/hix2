@@ -8,6 +8,7 @@ const inkling2_batched = @import("../model/inkling2/batched_decode.zig");
 const inkling2_engine = @import("../model/inkling2/engine.zig");
 const pack_qwen4 = @import("../model/qwen4/pack.zig");
 const pack_qwen4_test = @import("../model/qwen4/pack_test.zig");
+const fitq_loader = @import("../model/qwen4/fitq_loader.zig");
 const runner = @import("../model/qwen4/runner.zig");
 
 const Qwen4Engine = runner.Qwen4Engine;
@@ -19,6 +20,7 @@ const MoeScenarioResult = struct {
     tokens: [5]u32,
     stats: ?expert_pager.MoeOffloadStats,
     lookahead_prefetches: u64,
+    graph_hits: u64,
 
     fn deinit(self: *MoeScenarioResult, allocator: std.mem.Allocator) void {
         allocator.free(self.prefill_logits);
@@ -87,6 +89,7 @@ fn runMoeScenario(
         .tokens = tokens,
         .stats = stats,
         .lookahead_prefetches = lookahead_prefetches,
+        .graph_hits = eng.graph_hits,
     };
 }
 
@@ -291,6 +294,7 @@ pub fn runTestMoeOffload(
     );
 
     try runTestInkling2MoeOffload(allocator, io, device, q, hsaco_dir, mem_kind, tmp_dir, out);
+    try runTestQwen4FitqMoeOffload(allocator, io, device, q, sig, hsaco_dir, mem_kind, tmp_dir, out);
 }
 
 fn collectInkling2Tokens(
@@ -412,5 +416,107 @@ fn runTestInkling2MoeOffload(
     try out.print(
         "[PASS] inkling2_moe_offload_3tier (tokens={d}/{d} parity=exact, hits={d}, misses_h2d={d}, lookahead_pref={d}, lookahead_hits={d}, evict_clean={d}, bytes_disk_read={d}, kv_leaks=0)\n",
         .{ off_toks.len, base_toks.len, st.hits_vram, st.misses_h2d, st.lookahead_prefetches, st.lookahead_hits, st.evictions_clean, st.bytes_disk_read },
+    );
+}
+
+fn runTestQwen4FitqMoeOffload(
+    allocator: std.mem.Allocator,
+    io: std.Io,
+    device: hal.DeviceHAL,
+    q: hal.QueueHandle,
+    sig: *hal.Signal,
+    hsaco_dir: []const u8,
+    mem_kind: hal.MemKind,
+    tmp_dir: []const u8,
+    out: anytype,
+) !void {
+    const fitq_dir = try std.fmt.allocPrint(allocator, "{s}/fitq_chk", .{tmp_dir});
+    defer allocator.free(fitq_dir);
+    try std.Io.Dir.createDirAbsolute(io, fitq_dir, .default_dir);
+    defer {
+        inline for (.{ "config.json", "model.fitq", "fitq_experts.bin" }) |fname| {
+            if (std.fmt.allocPrint(allocator, "{s}/{s}", .{ fitq_dir, fname })) |p| {
+                defer allocator.free(p);
+                std.Io.Dir.deleteFileAbsolute(io, p) catch {};
+            } else |_| {}
+        }
+        std.Io.Dir.deleteDirAbsolute(io, fitq_dir) catch {};
+    }
+
+    try fitq_loader.writeSyntheticQwen4FitqTestDir(allocator, io, fitq_dir, 128, 256, 24, 4);
+    const fitq_path = try std.fmt.allocPrint(allocator, "{s}/model.fitq", .{fitq_dir});
+    defer allocator.free(fitq_path);
+    const fitq_disk_path = try std.fmt.allocPrint(allocator, "{s}/fitq_experts.bin", .{fitq_dir});
+    defer allocator.free(fitq_disk_path);
+
+    // >8 prompt tokens exercises chunk prefill + strict_zero_eager split-graph decode.
+    const prompt = [_]u32{ 5, 19, 42, 7, 99, 13, 27, 61, 83, 11 };
+
+    var base = try runMoeScenario(allocator, io, device, q, sig, hsaco_dir, mem_kind, fitq_path, &prompt, .{
+        .max_seq_len = 64,
+        .max_chunk = 16,
+        .max_active_seqs = 1,
+        .served_model_name = "qwen4-fitq-base",
+        .ple_storage = .ram,
+        .enable_megakernel = false,
+        .enforce_zero_eager_decode = true,
+    }, false);
+    defer base.deinit(allocator);
+
+    var two_tier = try runMoeScenario(allocator, io, device, q, sig, hsaco_dir, mem_kind, fitq_path, &prompt, .{
+        .max_seq_len = 64,
+        .max_chunk = 16,
+        .max_active_seqs = 1,
+        .served_model_name = "qwen4-fitq-2tier",
+        .ple_storage = .ram,
+        .moe_offload_vram_slots_per_layer = 10,
+        .moe_lookahead = true,
+        .moe_cpu_cold = false,
+        .enforce_zero_eager_decode = true,
+    }, true);
+    defer two_tier.deinit(allocator);
+
+    const m2 = try verifyParity("fitq_moe_offload_2tier", &base, &two_tier, 0.0, 0.0, out);
+    const s2 = two_tier.stats.?;
+    const non_inc = util.env.isMoeNonInclusiveEnabled();
+    if (s2.evictions_dirty_d2h != 0 or s2.misses_h2d == 0 or s2.evictions_clean == 0 or (non_inc and s2.evictions_demote_d2h == 0) or s2.bytes_h2d == 0 or two_tier.lookahead_prefetches == 0 or two_tier.graph_hits == 0) {
+        try out.print(
+            "[FAIL] fitq_moe_offload_2tier_stats: dirty_d2h={d} misses_h2d={d} evict_clean={d} demote_d2h={d} bytes_h2d={d} lookahead_pref={d} graph_hits={d}\n",
+            .{ s2.evictions_dirty_d2h, s2.misses_h2d, s2.evictions_clean, s2.evictions_demote_d2h, s2.bytes_h2d, two_tier.lookahead_prefetches, two_tier.graph_hits },
+        );
+        return error.VerificationFailed;
+    }
+    try out.print(
+        "[PASS] fitq_moe_offload_2tier (prefill_rel_l2={e:.2}, dec_max_abs={d:.1}, hits={d}, misses_h2d={d}, lookahead_pref={d}, lookahead_hits={d}, evict_clean={d}, demote_d2h={d}, bytes_h2d={d}, graph_hits={d})\n",
+        .{ m2.rel_l2, m2.dec_max_abs, s2.hits_vram, s2.misses_h2d, two_tier.lookahead_prefetches, s2.lookahead_hits, s2.evictions_clean, s2.evictions_demote_d2h, s2.bytes_h2d, two_tier.graph_hits },
+    );
+
+    var three_tier = try runMoeScenario(allocator, io, device, q, sig, hsaco_dir, mem_kind, fitq_path, &prompt, .{
+        .max_seq_len = 64,
+        .max_chunk = 16,
+        .max_active_seqs = 1,
+        .served_model_name = "qwen4-fitq-3tier",
+        .ple_storage = .ram,
+        .moe_offload_vram_slots_per_layer = 10,
+        .moe_offload_ram_slots_per_layer = 6,
+        .moe_offload_disk_path = fitq_disk_path,
+        .moe_lookahead = true,
+        .moe_cpu_cold = false,
+        .enforce_zero_eager_decode = true,
+    }, true);
+    defer three_tier.deinit(allocator);
+
+    const m3 = try verifyParity("fitq_moe_offload_3tier", &base, &three_tier, 0.0, 0.0, out);
+    const s3 = three_tier.stats.?;
+    if (s3.evictions_dirty_d2h != 0 or s3.misses_h2d == 0 or s3.evictions_clean == 0 or s3.bytes_disk_read == 0 or three_tier.lookahead_prefetches == 0 or three_tier.graph_hits == 0) {
+        try out.print(
+            "[FAIL] fitq_moe_offload_3tier_stats: dirty_d2h={d} misses_h2d={d} evict_clean={d} demote_d2h={d} bytes_disk_read={d} lookahead_pref={d} graph_hits={d}\n",
+            .{ s3.evictions_dirty_d2h, s3.misses_h2d, s3.evictions_clean, s3.evictions_demote_d2h, s3.bytes_disk_read, three_tier.lookahead_prefetches, three_tier.graph_hits },
+        );
+        return error.VerificationFailed;
+    }
+    try out.print(
+        "[PASS] fitq_moe_offload_3tier (prefill_rel_l2={e:.2}, dec_max_abs={d:.1}, hits={d}, misses_h2d={d}, lookahead_pref={d}, lookahead_hits={d}, evict_clean={d}, demote_d2h={d}, bytes_disk_read={d}, graph_hits={d})\n",
+        .{ m3.rel_l2, m3.dec_max_abs, s3.hits_vram, s3.misses_h2d, three_tier.lookahead_prefetches, s3.lookahead_hits, s3.evictions_clean, s3.evictions_demote_d2h, s3.bytes_disk_read, three_tier.graph_hits },
     );
 }

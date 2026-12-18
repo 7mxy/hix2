@@ -951,6 +951,7 @@ test {
     _ = pack_inkling2_test;
     _ = @import("model/qwen4/pack.zig");
     _ = @import("model/qwen4/pack_test.zig");
+    _ = @import("model/qwen4/fitq_loader.zig");
     _ = @import("model/qwen4/ngram.zig");
     _ = @import("model/qwen4/engine.zig");
     _ = @import("model/qwen4/mtp.zig");

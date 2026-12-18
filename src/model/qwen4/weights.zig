@@ -126,8 +126,8 @@ pub fn readPackVramInfo(
 }
 
 /// Reads per-layer streamed MoE expert page sizes directly from the pack header
-/// tables for any paged Qwen4 format (`hi2_v5_0`, `hi2_v6_0`, `hi2_v6_1`) and
-/// `tp_world >= 1`; returns `null` for non-paged formats (`.fitq`, `.ggml`, dense).
+/// tables for any paged Qwen4 format (`hi2_v5_0`, `hi2_v6_0`, `hi2_v6_1`, `.fitq`)
+/// and `tp_world >= 1`; returns `null` for non-paged formats (`.ggml`, dense).
 pub fn readPackPageBytesPerLayer(
     allocator: std.mem.Allocator,
     pack_path: []const u8,
@@ -136,7 +136,9 @@ pub fn readPackPageBytesPerLayer(
     tp_rank: u32,
 ) !?[]usize {
     if (mc.n_routed_experts == 0 or mc.quant_format.isGgml()) return null;
-    if (std.mem.endsWith(u8, pack_path, ".fitq")) return null;
+    if (std.mem.endsWith(u8, pack_path, ".fitq")) {
+        return try fitq_loader.readFitqPageBytesPerLayer(allocator, pack_path, mc, tp_world, tp_rank);
+    }
     var stream = try hix2pack.Hix2PackStream.open(allocator, pack_path, false, false);
     defer stream.deinit();
     return try Qwen4Weights.measureStreamedPageBytesForConfig(allocator, &stream, null, mc, tp_world, tp_rank);
@@ -154,7 +156,17 @@ pub fn computePackColdRamNoSpillBytes(
     non_inclusive: bool,
 ) !?u64 {
     if (mc.n_routed_experts == 0 or mc.quant_format.isGgml()) return null;
-    if (std.mem.endsWith(u8, pack_path, ".fitq")) return null;
+    if (std.mem.endsWith(u8, pack_path, ".fitq")) {
+        return try fitq_loader.computeFitqColdRamNoSpillBytes(
+            allocator,
+            pack_path,
+            mc,
+            tp_world,
+            moe_offload_vram_mb,
+            min_slots_per_layer,
+            non_inclusive,
+        );
+    }
     const w: u32 = @max(@as(u32, 1), tp_world);
     var stream = try hix2pack.Hix2PackStream.open(allocator, pack_path, false, false);
     defer stream.deinit();

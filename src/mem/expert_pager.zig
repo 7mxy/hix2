@@ -89,6 +89,72 @@ fn containsU32(haystack: []const u32, needle: u32) bool {
     return false;
 }
 
+pub const FitqSliceLayout = struct {
+    r_total: u32,
+    k_cols: u32,
+    code: u32,
+    rot_in: u32,
+    rot_out: u32,
+    flags: u32,
+    fixed_sign_in_va: u64 = 0,
+    qdata_len: usize,
+    eff_scale_len: usize,
+    sign_in_len: usize = 0,
+    out_signs_len: usize = 0,
+};
+
+pub const FitqExpertLayout = struct {
+    w13: FitqSliceLayout,
+    w2: FitqSliceLayout,
+};
+
+pub const FitqCopySliceFn = *const fn (
+    ctx: *const anyopaque,
+    eid: usize,
+    is_w13: bool,
+    qdata_dst: []u8,
+    eff_scale_dst: []u8,
+    sign_in_dst: []u8,
+    out_signs_dst: []u8,
+) anyerror!void;
+
+pub const FitqLayerSource = struct {
+    experts: []const FitqExpertLayout,
+    copy_ctx: *const anyopaque,
+    copy_fn: FitqCopySliceFn,
+};
+
+pub const FitqSliceSpec = struct {
+    r_total: u32,
+    k_cols: u32,
+    code: u32,
+    rot_in: u32,
+    rot_out: u32,
+    flags: u32,
+    fixed_sign_in_va: u64 = 0,
+    qdata: []const u8,
+    eff_scale: []const f32,
+    sign_in: []const u32 = &.{},
+    out_signs: []const u32 = &.{},
+};
+
+pub const FitqExpertSpec = struct {
+    w13: FitqSliceSpec,
+    w2: FitqSliceSpec,
+};
+
+pub fn computeFitqLayerPageBytes(experts: []const FitqExpertLayout) !usize {
+    if (experts.len == 0) return error.InvalidArgs;
+    var max_slab: usize = 256;
+    for (experts) |ex| {
+        const m13 = try SliceRelMeta.parseFitq(ex.w13, 0);
+        const w2_base = std.mem.alignForward(u64, m13.total_bytes, 64);
+        const m2 = try SliceRelMeta.parseFitq(ex.w2, w2_base);
+        max_slab = @max(max_slab, @as(usize, @intCast(w2_base)) + m2.total_bytes);
+    }
+    return std.mem.alignForward(usize, max_slab, 256);
+}
+
 var spill_tmp_seq: std.atomic.Value(u32) = std.atomic.Value(u32).init(0);
 
 /// Generic 3-tier MoE Expert Weight Pager (VRAM slot pool <-> Pinned Host RAM <-> Disk)
@@ -596,7 +662,7 @@ pub fn ExpertPager(comptime Format: type) type {
                     for (0..take) |bi| {
                         const eid = e + bi;
                         const sl = chunk[bi * pb ..][0..pb];
-                        Format.stageExpertSlab(&parsed.metas[eid], sl, blobs, blob_layer_idx);
+                        try Format.stageExpertSlab(&parsed.metas[eid], sl, blobs, blob_layer_idx, eid);
                         lp.pool.bindDiskPage(@intCast(eid), self.disk_next_off + @as(u64, bi) * pb);
                         if (self.non_inclusive and lp.pool.vram_free_len > 0) {
                             try self.stageExpertIntoVramSlot(lp, @intCast(eid), sl);
@@ -620,22 +686,23 @@ pub fn ExpertPager(comptime Format: type) type {
                     if (lp.pool.vram_free_len > 0) {
                         const dst = tmp_vram_stage.?;
                         @memset(dst, 0);
-                        Format.stageExpertSlab(&parsed.metas[e], dst, blobs, blob_layer_idx);
+                        try Format.stageExpertSlab(&parsed.metas[e], dst, blobs, blob_layer_idx, e);
                         try self.stageExpertIntoVramSlot(lp, @intCast(e), dst);
                     } else {
                         const rs = try lp.pool.allocRamSlot();
                         const dst = lp.pool.ramSlotSlice(rs).?;
                         @memset(dst, 0);
-                        Format.stageExpertSlab(&parsed.metas[e], dst, blobs, blob_layer_idx);
+                        try Format.stageExpertSlab(&parsed.metas[e], dst, blobs, blob_layer_idx, e);
                         lp.pool.bindRamPage(@intCast(e), rs, false);
                     }
                 }
             } else {
                 for (0..self.num_experts) |e| {
                     const rs = try lp.pool.allocRamSlot();
+                    errdefer lp.pool.freeRamSlot(rs);
                     const dst = lp.pool.ramSlotSlice(rs).?;
                     @memset(dst, 0);
-                    Format.stageExpertSlab(&parsed.metas[e], dst, blobs, blob_layer_idx);
+                    try Format.stageExpertSlab(&parsed.metas[e], dst, blobs, blob_layer_idx, e);
                     lp.pool.bindRamPage(@intCast(e), rs, false);
                 }
             }
@@ -944,6 +1011,13 @@ pub const SliceRelMeta = struct {
     blk_scale_rel: u64 = 0,
     blk_scale_src_off: usize = 0,
     blk_k: u32 = 0,
+    is_fitq: bool = false,
+    fitq_code: u32 = 0,
+    fitq_fixed_sign_in_va: u64 = 0,
+    fitq_sign_in_rel: u64 = 0,
+    fitq_sign_in_copy_len: usize = 0,
+    fitq_out_signs_rel: u64 = 0,
+    fitq_out_signs_copy_len: usize = 0,
 
     fn parse(blob_bytes: []const u8, rec: hi2_v5.Hi2V5BlobRecord, base_rel: u64) !SliceRelMeta {
         const g_r: usize = (rec.r_total + hi2_v5.ROW_GROUP - 1) / hi2_v5.ROW_GROUP;
@@ -1105,6 +1179,61 @@ pub const SliceRelMeta = struct {
         };
     }
 
+    fn parseFitq(layout: FitqSliceLayout, base_rel: u64) !SliceRelMeta {
+        if (layout.r_total == 0 or layout.k_cols == 0) return error.InvalidBlob;
+        if (layout.code > abi.HIX2_FITQ_CODE_PLAIN8) return error.InvalidBlob;
+        if (layout.eff_scale_len != @as(usize, layout.r_total) * 4) return error.InvalidBlob;
+        if ((layout.sign_in_len & 3) != 0 or (layout.out_signs_len & 3) != 0) return error.InvalidBlob;
+
+        var cur: u64 = 0;
+        const qdata_rel = base_rel + cur;
+        cur += std.mem.alignForward(u64, layout.qdata_len, 64);
+        const eff_rel = base_rel + cur;
+        cur += std.mem.alignForward(u64, layout.eff_scale_len, 64);
+        const si_rel = if (layout.sign_in_len > 0) base_rel + cur else 0;
+        cur += std.mem.alignForward(u64, layout.sign_in_len, 64);
+        const os_rel = if (layout.out_signs_len > 0) base_rel + cur else 0;
+        cur += std.mem.alignForward(u64, layout.out_signs_len, 64);
+
+        return .{
+            .codes_copy_len = layout.qdata_len,
+            .block_off_copy_len = 0,
+            .block_nbits_copy_len = 0,
+            .row_scale_copy_len = layout.eff_scale_len,
+            .inv_col_scale_copy_len = 0,
+            .codes_rel = qdata_rel,
+            .block_off_rel = 0,
+            .block_nbits_rel = 0,
+            .row_scale_rel = eff_rel,
+            .inv_col_scale_rel = 0,
+            .has_inv_col_scale = false,
+            .total_bytes = @intCast(cur),
+            .codes_src_off = 0,
+            .block_off_src_off = 0,
+            .block_nbits_src_off = 0,
+            .row_scale_src_off = 0,
+            .inv_col_scale_src_off = 0,
+            .cb2_i8 = 0,
+            .cb3_i8_pos = 0,
+            .cb3_i8_neg = 0,
+            .cb4_i8 = .{ 0, 0, 0, 0 },
+            .r_total = layout.r_total,
+            .k_cols = layout.k_cols,
+            .rot_in = @intCast(layout.rot_in),
+            .rot_out = @intCast(layout.rot_out),
+            .flags = layout.flags,
+            .col_off = 0,
+            .row_off = 0,
+            .is_fitq = true,
+            .fitq_code = layout.code,
+            .fitq_fixed_sign_in_va = layout.fixed_sign_in_va,
+            .fitq_sign_in_rel = si_rel,
+            .fitq_sign_in_copy_len = layout.sign_in_len,
+            .fitq_out_signs_rel = os_rel,
+            .fitq_out_signs_copy_len = layout.out_signs_len,
+        };
+    }
+
     fn copyIntoSlab(self: *const SliceRelMeta, dst_slab: []u8, blob_bytes: []const u8) void {
         @memcpy(dst_slab[@intCast(self.codes_rel)..][0..self.codes_copy_len], blob_bytes[self.codes_src_off..][0..self.codes_copy_len]);
         if (self.block_off_copy_len > 0) {
@@ -1120,6 +1249,53 @@ pub const SliceRelMeta = struct {
         if (self.blk_scale_copy_len > 0) {
             @memcpy(dst_slab[@intCast(self.blk_scale_rel)..][0..self.blk_scale_copy_len], blob_bytes[self.blk_scale_src_off..][0..self.blk_scale_copy_len]);
         }
+    }
+
+    fn copyIntoSlabFitq(
+        self: *const SliceRelMeta,
+        dst_slab: []u8,
+        copy_ctx: *const anyopaque,
+        copy_fn: FitqCopySliceFn,
+        eid: usize,
+        is_w13: bool,
+    ) !void {
+        const qdata_dst = dst_slab[@intCast(self.codes_rel)..][0..self.codes_copy_len];
+        const eff_dst = dst_slab[@intCast(self.row_scale_rel)..][0..self.row_scale_copy_len];
+        const si_dst: []u8 = if (self.fitq_sign_in_copy_len > 0)
+            dst_slab[@intCast(self.fitq_sign_in_rel)..][0..self.fitq_sign_in_copy_len]
+        else
+            &.{};
+        const os_dst: []u8 = if (self.fitq_out_signs_copy_len > 0)
+            dst_slab[@intCast(self.fitq_out_signs_rel)..][0..self.fitq_out_signs_copy_len]
+        else
+            &.{};
+        try copy_fn(copy_ctx, eid, is_w13, qdata_dst, eff_dst, si_dst, os_dst);
+    }
+
+    fn toDescFitq(self: *const SliceRelMeta, slot_va: u64) abi.Hix2FitqDesc {
+        const sign_in_va: u64 = if (self.fitq_fixed_sign_in_va != 0)
+            self.fitq_fixed_sign_in_va
+        else if (self.fitq_sign_in_copy_len > 0)
+            slot_va + self.fitq_sign_in_rel
+        else
+            0;
+        const out_signs_va: u64 = if (self.fitq_out_signs_copy_len > 0)
+            slot_va + self.fitq_out_signs_rel
+        else
+            0;
+        return .{
+            .qdata_va = slot_va + self.codes_rel,
+            .eff_scale_va = slot_va + self.row_scale_rel,
+            .sign_in_va = sign_in_va,
+            .out_signs_va = out_signs_va,
+            .r_total = self.r_total,
+            .k_cols = self.k_cols,
+            .code = self.fitq_code,
+            .rot_in = self.rot_in,
+            .rot_out = self.rot_out,
+            .flags = self.flags,
+            .pad = .{ 0, 0 },
+        };
     }
 
     fn toDescV6(self: *const SliceRelMeta, slot_va: u64) abi.Hix2Hi2V6Desc {
@@ -1185,6 +1361,7 @@ pub const ExpertRelMeta = struct {
     /// Returns true iff `computeColdExpertsHi2V5KFirst` supports this expert's quant/rotation layout.
     pub fn supportsCpuColdEval(self: *const ExpertRelMeta) bool {
         return !self.w13.is_v6 and !self.w2.is_v6 and
+            !self.w13.is_fitq and !self.w2.is_fitq and
             self.w13.rot_out <= 1 and self.w2.rot_out <= 1 and
             (self.w13.rot_in == 128 or self.w13.rot_in == 256 or self.w13.rot_in == 512) and
             (self.w2.rot_in == 128 or self.w2.rot_in == 256 or self.w2.rot_in == 512);
@@ -1198,8 +1375,20 @@ pub const ExpertRelMeta = struct {
         return self.w2.toDescV6(slot_va);
     }
 
+    pub fn makeDescFitqW13(self: *const ExpertRelMeta, slot_va: u64) abi.Hix2FitqDesc {
+        return self.w13.toDescFitq(slot_va);
+    }
+
+    pub fn makeDescFitqW2(self: *const ExpertRelMeta, slot_va: u64) abi.Hix2FitqDesc {
+        return self.w2.toDescFitq(slot_va);
+    }
+
     pub fn isV6(self: *const ExpertRelMeta) bool {
         return self.w13.is_v6 or self.w2.is_v6;
+    }
+
+    pub fn isFitq(self: *const ExpertRelMeta) bool {
+        return self.w13.is_fitq or self.w2.is_fitq;
     }
 };
 
@@ -1224,81 +1413,122 @@ const Qwen4Format = struct {
         descs_w2_offset: usize = 0,
         emu_descs_w13: ?[]abi.Hix2Hi2V5Desc = null,
         emu_descs_w2: ?[]abi.Hix2Hi2V5Desc = null,
+        emu_fitq_descs_w13: ?[]abi.Hix2FitqDesc = null,
+        emu_fitq_descs_w2: ?[]abi.Hix2FitqDesc = null,
     };
-    const BlobSet = struct {
-        w13_blobs: []const []const u8,
-        w2_blobs: []const []const u8,
+    const BlobSet = union(enum) {
+        pack: struct {
+            w13_blobs: []const []const u8,
+            w2_blobs: []const []const u8,
+        },
+        fitq: []const FitqLayerSource,
     };
 
     fn validateAndCount(blobs: BlobSet) !struct { n_layers: usize, n_exp: usize } {
-        if (blobs.w13_blobs.len == 0 or blobs.w13_blobs.len != blobs.w2_blobs.len) return error.InvalidArgs;
-        const b0 = blobs.w13_blobs[0];
-        if (b0.len >= @sizeOf(hi2_v6.Hi2V6BlobHeader) and std.mem.eql(u8, b0[0..8], &hi2_v6.HI2_V6_BLOB_MAGIC)) {
-            const h6: *const hi2_v6.Hi2V6BlobHeader = @ptrCast(@alignCast(b0.ptr));
-            return .{ .n_layers = blobs.w13_blobs.len, .n_exp = h6.num_slices };
+        switch (blobs) {
+            .fitq => |layers_src| {
+                if (layers_src.len == 0 or layers_src[0].experts.len == 0) return error.InvalidArgs;
+                return .{ .n_layers = layers_src.len, .n_exp = layers_src[0].experts.len };
+            },
+            .pack => |pb| {
+                if (pb.w13_blobs.len == 0 or pb.w13_blobs.len != pb.w2_blobs.len) return error.InvalidArgs;
+                const b0 = pb.w13_blobs[0];
+                if (b0.len >= @sizeOf(hi2_v6.Hi2V6BlobHeader) and std.mem.eql(u8, b0[0..8], &hi2_v6.HI2_V6_BLOB_MAGIC)) {
+                    const h6: *const hi2_v6.Hi2V6BlobHeader = @ptrCast(@alignCast(b0.ptr));
+                    return .{ .n_layers = pb.w13_blobs.len, .n_exp = h6.num_slices };
+                }
+                const first: *const hi2_v5.Hi2V5BlobHeader = if (b0.len >= @sizeOf(hi2_v5.Hi2V5BlobHeader))
+                    @ptrCast(@alignCast(b0.ptr))
+                else
+                    return error.InvalidBlob;
+                return .{ .n_layers = pb.w13_blobs.len, .n_exp = first.num_experts };
+            },
         }
-        const first: *const hi2_v5.Hi2V5BlobHeader = if (b0.len >= @sizeOf(hi2_v5.Hi2V5BlobHeader))
-            @ptrCast(@alignCast(b0.ptr))
-        else
-            return error.InvalidBlob;
-        return .{ .n_layers = blobs.w13_blobs.len, .n_exp = first.num_experts };
     }
 
     fn parseLayerMetas(allocator: std.mem.Allocator, blobs: BlobSet, l: usize, n_exp: usize) !struct { metas: []ExpertRelMeta, page_bytes: usize } {
-        const b13 = blobs.w13_blobs[l];
-        const b2 = blobs.w2_blobs[l];
-        if (b13.len >= @sizeOf(hi2_v6.Hi2V6BlobHeader) and std.mem.eql(u8, b13[0..8], &hi2_v6.HI2_V6_BLOB_MAGIC)) {
-            const h13 = try hi2_v6.parseBlobHeader(b13);
-            const h2 = try hi2_v6.parseBlobHeader(b2);
-            if (h13.num_slices == 0 or h13.num_slices != h2.num_slices) return error.InvalidBlobMagic;
-            if (h13.num_slices != n_exp) return error.LengthMismatch;
-            const metas_l = try allocator.alloc(ExpertRelMeta, n_exp);
-            errdefer allocator.free(metas_l);
-            var max_slab_l: usize = 256;
-            for (0..n_exp) |e| {
-                const m13 = try SliceRelMeta.parseV6(b13, h13, e, 0);
-                const w2_base = std.mem.alignForward(u64, m13.total_bytes, 64);
-                const m2 = try SliceRelMeta.parseV6(b2, h2, e, w2_base);
-                metas_l[e] = .{ .w13 = m13, .w2 = m2 };
-                max_slab_l = @max(max_slab_l, @as(usize, @intCast(w2_base)) + m2.total_bytes);
-            }
-            return .{ .metas = metas_l, .page_bytes = std.mem.alignForward(usize, max_slab_l, 256) };
-        }
-        if (b13.len < @sizeOf(hi2_v5.Hi2V5BlobHeader) or b2.len < @sizeOf(hi2_v5.Hi2V5BlobHeader)) return error.InvalidBlob;
-        const h13: *const hi2_v5.Hi2V5BlobHeader = @ptrCast(@alignCast(b13.ptr));
-        const h2: *const hi2_v5.Hi2V5BlobHeader = @ptrCast(@alignCast(b2.ptr));
-        if (!std.mem.eql(u8, &h13.magic, &hi2_v5.HI2_V5_BLOB_MAGIC) or
-            !std.mem.eql(u8, &h2.magic, &hi2_v5.HI2_V5_BLOB_MAGIC) or
-            h13.num_experts == 0 or h13.num_experts != h2.num_experts)
-        {
-            return error.InvalidBlobMagic;
-        }
-        if (h13.num_experts != n_exp) return error.LengthMismatch;
-        if (b13.len < @sizeOf(hi2_v5.Hi2V5BlobHeader) + n_exp * @sizeOf(hi2_v5.Hi2V5BlobRecord) or
-            b2.len < @sizeOf(hi2_v5.Hi2V5BlobHeader) + n_exp * @sizeOf(hi2_v5.Hi2V5BlobRecord))
-        {
-            return error.InvalidBlob;
-        }
+        switch (blobs) {
+            .fitq => |layers_src| {
+                const src = layers_src[l];
+                if (src.experts.len != n_exp) return error.LengthMismatch;
+                const metas_l = try allocator.alloc(ExpertRelMeta, n_exp);
+                errdefer allocator.free(metas_l);
+                var max_slab_l: usize = 256;
+                for (0..n_exp) |e| {
+                    const m13 = try SliceRelMeta.parseFitq(src.experts[e].w13, 0);
+                    const w2_base = std.mem.alignForward(u64, m13.total_bytes, 64);
+                    const m2 = try SliceRelMeta.parseFitq(src.experts[e].w2, w2_base);
+                    metas_l[e] = .{ .w13 = m13, .w2 = m2 };
+                    max_slab_l = @max(max_slab_l, @as(usize, @intCast(w2_base)) + m2.total_bytes);
+                }
+                return .{ .metas = metas_l, .page_bytes = std.mem.alignForward(usize, max_slab_l, 256) };
+            },
+            .pack => |pb| {
+                const b13 = pb.w13_blobs[l];
+                const b2 = pb.w2_blobs[l];
+                if (b13.len >= @sizeOf(hi2_v6.Hi2V6BlobHeader) and std.mem.eql(u8, b13[0..8], &hi2_v6.HI2_V6_BLOB_MAGIC)) {
+                    const h13 = try hi2_v6.parseBlobHeader(b13);
+                    const h2 = try hi2_v6.parseBlobHeader(b2);
+                    if (h13.num_slices == 0 or h13.num_slices != h2.num_slices) return error.InvalidBlobMagic;
+                    if (h13.num_slices != n_exp) return error.LengthMismatch;
+                    const metas_l = try allocator.alloc(ExpertRelMeta, n_exp);
+                    errdefer allocator.free(metas_l);
+                    var max_slab_l: usize = 256;
+                    for (0..n_exp) |e| {
+                        const m13 = try SliceRelMeta.parseV6(b13, h13, e, 0);
+                        const w2_base = std.mem.alignForward(u64, m13.total_bytes, 64);
+                        const m2 = try SliceRelMeta.parseV6(b2, h2, e, w2_base);
+                        metas_l[e] = .{ .w13 = m13, .w2 = m2 };
+                        max_slab_l = @max(max_slab_l, @as(usize, @intCast(w2_base)) + m2.total_bytes);
+                    }
+                    return .{ .metas = metas_l, .page_bytes = std.mem.alignForward(usize, max_slab_l, 256) };
+                }
+                if (b13.len < @sizeOf(hi2_v5.Hi2V5BlobHeader) or b2.len < @sizeOf(hi2_v5.Hi2V5BlobHeader)) return error.InvalidBlob;
+                const h13: *const hi2_v5.Hi2V5BlobHeader = @ptrCast(@alignCast(b13.ptr));
+                const h2: *const hi2_v5.Hi2V5BlobHeader = @ptrCast(@alignCast(b2.ptr));
+                if (!std.mem.eql(u8, &h13.magic, &hi2_v5.HI2_V5_BLOB_MAGIC) or
+                    !std.mem.eql(u8, &h2.magic, &hi2_v5.HI2_V5_BLOB_MAGIC) or
+                    h13.num_experts == 0 or h13.num_experts != h2.num_experts)
+                {
+                    return error.InvalidBlobMagic;
+                }
+                if (h13.num_experts != n_exp) return error.LengthMismatch;
+                if (b13.len < @sizeOf(hi2_v5.Hi2V5BlobHeader) + n_exp * @sizeOf(hi2_v5.Hi2V5BlobRecord) or
+                    b2.len < @sizeOf(hi2_v5.Hi2V5BlobHeader) + n_exp * @sizeOf(hi2_v5.Hi2V5BlobRecord))
+                {
+                    return error.InvalidBlob;
+                }
 
-        const recs13: [*]const hi2_v5.Hi2V5BlobRecord = @ptrCast(@alignCast(b13.ptr + @sizeOf(hi2_v5.Hi2V5BlobHeader)));
-        const recs2: [*]const hi2_v5.Hi2V5BlobRecord = @ptrCast(@alignCast(b2.ptr + @sizeOf(hi2_v5.Hi2V5BlobHeader)));
-        const metas_l = try allocator.alloc(ExpertRelMeta, n_exp);
-        errdefer allocator.free(metas_l);
+                const recs13: [*]const hi2_v5.Hi2V5BlobRecord = @ptrCast(@alignCast(b13.ptr + @sizeOf(hi2_v5.Hi2V5BlobHeader)));
+                const recs2: [*]const hi2_v5.Hi2V5BlobRecord = @ptrCast(@alignCast(b2.ptr + @sizeOf(hi2_v5.Hi2V5BlobHeader)));
+                const metas_l = try allocator.alloc(ExpertRelMeta, n_exp);
+                errdefer allocator.free(metas_l);
 
-        var max_slab_l: usize = 256;
-        for (0..n_exp) |e| {
-            const m13 = try SliceRelMeta.parse(b13, recs13[e], 0);
-            const w2_base = std.mem.alignForward(u64, m13.total_bytes, 64);
-            const m2 = try SliceRelMeta.parse(b2, recs2[e], w2_base);
-            metas_l[e] = .{ .w13 = m13, .w2 = m2 };
-            max_slab_l = @max(max_slab_l, @as(usize, @intCast(w2_base)) + m2.total_bytes);
+                var max_slab_l: usize = 256;
+                for (0..n_exp) |e| {
+                    const m13 = try SliceRelMeta.parse(b13, recs13[e], 0);
+                    const w2_base = std.mem.alignForward(u64, m13.total_bytes, 64);
+                    const m2 = try SliceRelMeta.parse(b2, recs2[e], w2_base);
+                    metas_l[e] = .{ .w13 = m13, .w2 = m2 };
+                    max_slab_l = @max(max_slab_l, @as(usize, @intCast(w2_base)) + m2.total_bytes);
+                }
+                return .{ .metas = metas_l, .page_bytes = std.mem.alignForward(usize, max_slab_l, 256) };
+            },
         }
-        return .{ .metas = metas_l, .page_bytes = std.mem.alignForward(usize, max_slab_l, 256) };
     }
 
-    fn stageExpertSlab(em: *const ExpertRelMeta, dst: []u8, blobs: BlobSet, l: usize) void {
-        em.w13.copyIntoSlab(dst, blobs.w13_blobs[l]);
-        em.w2.copyIntoSlab(dst, blobs.w2_blobs[l]);
+    fn stageExpertSlab(em: *const ExpertRelMeta, dst: []u8, blobs: BlobSet, l: usize, eid: usize) !void {
+        switch (blobs) {
+            .pack => |pb| {
+                em.w13.copyIntoSlab(dst, pb.w13_blobs[l]);
+                em.w2.copyIntoSlab(dst, pb.w2_blobs[l]);
+            },
+            .fitq => |layers_src| {
+                const src = layers_src[l];
+                try em.w13.copyIntoSlabFitq(dst, src.copy_ctx, src.copy_fn, eid, true);
+                try em.w2.copyIntoSlabFitq(dst, src.copy_ctx, src.copy_fn, eid, false);
+            },
+        }
     }
 
     fn writeExpertDescs(
@@ -1309,6 +1539,24 @@ const Qwen4Format = struct {
         slot_va: u64,
         last_write: *?LastDescWrite,
     ) !void {
+        if (em.w13.is_fitq) {
+            const d13 = em.makeDescFitqW13(slot_va);
+            const d2 = em.makeDescFitqW2(slot_va);
+            if (dev_opt) |dev| {
+                if (t.descs_w13_buf) |b13| {
+                    const off = t.descs_w13_offset + @as(usize, eid) * @sizeOf(abi.Hix2FitqDesc);
+                    try writeDescTable(dev, b13, off, std.mem.asBytes(&d13), last_write);
+                }
+                if (t.descs_w2_buf) |b2| {
+                    const off = t.descs_w2_offset + @as(usize, eid) * @sizeOf(abi.Hix2FitqDesc);
+                    try writeDescTable(dev, b2, off, std.mem.asBytes(&d2), last_write);
+                }
+            } else {
+                if (t.emu_fitq_descs_w13) |e13| e13[eid] = d13;
+                if (t.emu_fitq_descs_w2) |e2| e2[eid] = d2;
+            }
+            return;
+        }
         if (em.w13.is_v6) {
             const d13 = em.w13.toDescV6(slot_va);
             const d2 = em.w2.toDescV6(slot_va);
@@ -1342,8 +1590,56 @@ const Qwen4Format = struct {
     }
 };
 
-/// 3-tier MoE Expert Weight Pager for Qwen4 (`HI2BLOB2`), patching device
-/// `Hix2Hi2V5Desc` descriptor pointers on slot moves.
+const FitqSpecCopyCtx = struct {
+    specs: []const FitqExpertSpec,
+
+    fn sliceToLayout(sp: FitqSliceSpec) FitqSliceLayout {
+        return .{
+            .r_total = sp.r_total,
+            .k_cols = sp.k_cols,
+            .code = sp.code,
+            .rot_in = sp.rot_in,
+            .rot_out = sp.rot_out,
+            .flags = sp.flags,
+            .fixed_sign_in_va = sp.fixed_sign_in_va,
+            .qdata_len = sp.qdata.len,
+            .eff_scale_len = std.mem.sliceAsBytes(sp.eff_scale).len,
+            .sign_in_len = if (sp.fixed_sign_in_va == 0) std.mem.sliceAsBytes(sp.sign_in).len else 0,
+            .out_signs_len = std.mem.sliceAsBytes(sp.out_signs).len,
+        };
+    }
+
+    fn copy(
+        ctx_ptr: *const anyopaque,
+        eid: usize,
+        is_w13: bool,
+        qdata_dst: []u8,
+        eff_scale_dst: []u8,
+        sign_in_dst: []u8,
+        out_signs_dst: []u8,
+    ) anyerror!void {
+        const self: *const @This() = @ptrCast(@alignCast(ctx_ptr));
+        const sp = if (is_w13) self.specs[eid].w13 else self.specs[eid].w2;
+        if (sp.qdata.len != qdata_dst.len) return error.LengthMismatch;
+        const eff_bytes = std.mem.sliceAsBytes(sp.eff_scale);
+        if (eff_bytes.len != eff_scale_dst.len) return error.LengthMismatch;
+        @memcpy(qdata_dst, sp.qdata);
+        @memcpy(eff_scale_dst, eff_bytes);
+        if (sign_in_dst.len > 0) {
+            const si_bytes = std.mem.sliceAsBytes(sp.sign_in);
+            if (si_bytes.len != sign_in_dst.len) return error.LengthMismatch;
+            @memcpy(sign_in_dst, si_bytes);
+        }
+        if (out_signs_dst.len > 0) {
+            const os_bytes = std.mem.sliceAsBytes(sp.out_signs);
+            if (os_bytes.len != out_signs_dst.len) return error.LengthMismatch;
+            @memcpy(out_signs_dst, os_bytes);
+        }
+    }
+};
+
+/// 3-tier MoE Expert Weight Pager for Qwen4 (`HI2BLOB2`, `HI2V6`, and `FITQ`), patching device
+/// descriptor pointers on slot moves.
 pub const MoeExpertPager = struct {
     core: ExpertPager(Qwen4Format),
 
@@ -1356,9 +1652,46 @@ pub const MoeExpertPager = struct {
         cfg: MoeOffloadConfig,
     ) !MoeExpertPager {
         return .{ .core = try ExpertPager(Qwen4Format).init(allocator, device, q_copy, .{
-            .w13_blobs = w13_blobs,
-            .w2_blobs = w2_blobs,
+            .pack = .{
+                .w13_blobs = w13_blobs,
+                .w2_blobs = w2_blobs,
+            },
         }, cfg) };
+    }
+
+    pub fn initFromFitqSpecs(
+        allocator: std.mem.Allocator,
+        device: ?hal.DeviceHAL,
+        q_copy: ?hal.QueueHandle,
+        layers_specs: []const []const FitqExpertSpec,
+        cfg: MoeOffloadConfig,
+    ) !MoeExpertPager {
+        if (layers_specs.len == 0 or layers_specs[0].len == 0) return error.InvalidArgs;
+        const n_layers = layers_specs.len;
+        const n_exp = layers_specs[0].len;
+
+        const page_bytes_per_layer = try allocator.alloc(usize, n_layers);
+        defer allocator.free(page_bytes_per_layer);
+        const layouts_buf = try allocator.alloc(FitqExpertLayout, n_exp);
+        defer allocator.free(layouts_buf);
+
+        for (0..n_layers) |l| {
+            if (layers_specs[l].len != n_exp) return error.LengthMismatch;
+            for (0..n_exp) |e| {
+                layouts_buf[e] = .{
+                    .w13 = FitqSpecCopyCtx.sliceToLayout(layers_specs[l][e].w13),
+                    .w2 = FitqSpecCopyCtx.sliceToLayout(layers_specs[l][e].w2),
+                };
+            }
+            page_bytes_per_layer[l] = try computeFitqLayerPageBytes(layouts_buf);
+        }
+
+        var pager = try MoeExpertPager.initStaged(allocator, device, q_copy, n_layers, n_exp, page_bytes_per_layer, cfg);
+        errdefer pager.deinit();
+        for (0..n_layers) |l| {
+            try pager.stageLayerFitqSpecs(l, layers_specs[l]);
+        }
+        return pager;
     }
 
     pub fn computeColdRamNoSpillBytes(
@@ -1395,9 +1728,33 @@ pub const MoeExpertPager = struct {
 
     pub fn stageLayer(self: *MoeExpertPager, l: usize, w13_blob: []const u8, w2_blob: []const u8) !void {
         return self.core.stageLayerFromBlobSet(l, .{
-            .w13_blobs = &.{w13_blob},
-            .w2_blobs = &.{w2_blob},
+            .pack = .{
+                .w13_blobs = &.{w13_blob},
+                .w2_blobs = &.{w2_blob},
+            },
         }, 0);
+    }
+
+    pub fn stageLayerFitq(self: *MoeExpertPager, l: usize, src: FitqLayerSource) !void {
+        return self.core.stageLayerFromBlobSet(l, .{ .fitq = &.{src} }, 0);
+    }
+
+    pub fn stageLayerFitqSpecs(self: *MoeExpertPager, l: usize, specs: []const FitqExpertSpec) !void {
+        if (specs.len != self.core.num_experts) return error.LengthMismatch;
+        const layouts = try self.core.allocator.alloc(FitqExpertLayout, specs.len);
+        defer self.core.allocator.free(layouts);
+        for (specs, 0..) |sp, i| {
+            layouts[i] = .{
+                .w13 = FitqSpecCopyCtx.sliceToLayout(sp.w13),
+                .w2 = FitqSpecCopyCtx.sliceToLayout(sp.w2),
+            };
+        }
+        const ctx = FitqSpecCopyCtx{ .specs = specs };
+        return self.stageLayerFitq(l, .{
+            .experts = layouts,
+            .copy_ctx = &ctx,
+            .copy_fn = FitqSpecCopyCtx.copy,
+        });
     }
 
     pub fn deinit(self: *MoeExpertPager) void {
@@ -1426,6 +1783,16 @@ pub const MoeExpertPager = struct {
     ) void {
         self.core.layers[layer_idx].tables.emu_descs_w13 = w13_descs;
         self.core.layers[layer_idx].tables.emu_descs_w2 = w2_descs;
+    }
+
+    pub fn attachHostEmuFitqDescs(
+        self: *MoeExpertPager,
+        layer_idx: usize,
+        w13_descs: []abi.Hix2FitqDesc,
+        w2_descs: []abi.Hix2FitqDesc,
+    ) void {
+        self.core.layers[layer_idx].tables.emu_fitq_descs_w13 = w13_descs;
+        self.core.layers[layer_idx].tables.emu_fitq_descs_w2 = w2_descs;
     }
 
     pub fn layerVramSlots(self: *const MoeExpertPager, layer_idx: usize) usize {
@@ -1488,7 +1855,7 @@ pub const MoeExpertPager = struct {
         if (layer_idx >= self.core.num_layers or eid >= self.core.num_experts) return null;
         const lp = &self.core.layers[layer_idx];
         const e = lp.pool.entries[eid];
-        if (e.ram_slot == vpage.NONE or lp.metas[eid].w13.is_v6) return null;
+        if (e.ram_slot == vpage.NONE) return null;
         return lp.pool.ramSlotSlice(e.ram_slot);
     }
 
@@ -1759,7 +2126,7 @@ test "MoeExpertPager staging rollback, demand miss accounting, and planned RAM s
     const w2 = try buildTestBlob(allocator, n_exp, 128, 128, 0x622);
     defer allocator.free(w2);
 
-    const parsed = try Qwen4Format.parseLayerMetas(allocator, .{ .w13_blobs = &.{w13}, .w2_blobs = &.{w2} }, 0, n_exp);
+    const parsed = try Qwen4Format.parseLayerMetas(allocator, .{ .pack = .{ .w13_blobs = &.{w13}, .w2_blobs = &.{w2} } }, 0, n_exp);
     defer allocator.free(parsed.metas);
 
     const tmp_dir = try util.common.createPrivateTmpDir(allocator, "/tmp/hix2_ep_rollback_ut");
@@ -2124,7 +2491,7 @@ test "MoeExpertPager non-inclusive resident-only VRAM load avoids duplicate host
         allocator.free(w2_blobs[l]);
     };
 
-    const parsed = try Qwen4Format.parseLayerMetas(allocator, .{ .w13_blobs = &w13_blobs, .w2_blobs = &w2_blobs }, 0, n_exp);
+    const parsed = try Qwen4Format.parseLayerMetas(allocator, .{ .pack = .{ .w13_blobs = &w13_blobs, .w2_blobs = &w2_blobs } }, 0, n_exp);
     defer allocator.free(parsed.metas);
     const pb = parsed.page_bytes;
 
@@ -2377,4 +2744,350 @@ test "MoeExpertPager non-inclusive invariant capacity expansion under equal VRAM
     try std.testing.expectEqual(@as(usize, 40), unique_cap_inc);
     try std.testing.expectEqual(@as(usize, 64), unique_cap_ni);
     try std.testing.expect(unique_cap_ni > unique_cap_inc);
+}
+
+const TestFitqBacking = struct {
+    allocator: std.mem.Allocator,
+    layers: [][]FitqExpertSpec,
+    owned_u8: std.ArrayList([]u8) = .empty,
+    owned_f32: std.ArrayList([]f32) = .empty,
+    owned_u32: std.ArrayList([]u32) = .empty,
+
+    fn deinit(self: *@This()) void {
+        for (self.owned_u8.items) |b| self.allocator.free(b);
+        for (self.owned_f32.items) |b| self.allocator.free(b);
+        for (self.owned_u32.items) |b| self.allocator.free(b);
+        self.owned_u8.deinit(self.allocator);
+        self.owned_f32.deinit(self.allocator);
+        self.owned_u32.deinit(self.allocator);
+        for (self.layers) |ls| self.allocator.free(ls);
+        self.allocator.free(self.layers);
+    }
+
+    fn fitqCodeWordCount(code: u32) usize {
+        return switch (code) {
+            abi.HIX2_FITQ_CODE_T2 => 16,
+            abi.HIX2_FITQ_CODE_T2P5 => 20,
+            abi.HIX2_FITQ_CODE_T3 => 24,
+            abi.HIX2_FITQ_CODE_T3P5 => 28,
+            abi.HIX2_FITQ_CODE_T4 => 32,
+            abi.HIX2_FITQ_CODE_T5 => 40,
+            abi.HIX2_FITQ_CODE_T6 => 48,
+            else => 0,
+        };
+    }
+
+    fn makeSlice(
+        self: *@This(),
+        r_total: u32,
+        k_cols: u32,
+        code: u32,
+        rot_in: u32,
+        rot_out: u32,
+        fixed_sign_in_va: u64,
+        tag: u32,
+    ) !FitqSliceSpec {
+        const q_len: usize = if (code == abi.HIX2_FITQ_CODE_PLAIN8)
+            @as(usize, r_total) * k_cols
+        else
+            (@as(usize, r_total) / 16) * (@as(usize, k_cols) / 16) * fitqCodeWordCount(code) * 4;
+        const q_buf = try self.allocator.alloc(u8, q_len);
+        try self.owned_u8.append(self.allocator, q_buf);
+        for (q_buf, 0..) |*b, idx| {
+            b.* = @truncate((idx +% tag *% 17) *% 0x9E37_79B9 >> 24);
+        }
+
+        const eff = try self.allocator.alloc(f32, r_total);
+        try self.owned_f32.append(self.allocator, eff);
+        for (eff, 0..) |*v, r| {
+            v.* = @as(f32, @floatFromInt((tag % 100) + r + 1)) * 0.01;
+        }
+
+        var si_sl: []u32 = &.{};
+        if (rot_in > 1 and fixed_sign_in_va == 0) {
+            const nw = (k_cols + 31) / 32;
+            const si = try self.allocator.alloc(u32, nw);
+            try self.owned_u32.append(self.allocator, si);
+            for (si, 0..) |*w, wi| w.* = 0xA5A5_0000 ^ (tag +% @as(u32, @intCast(wi)));
+            si_sl = si;
+        }
+
+        var os_sl: []u32 = &.{};
+        if (rot_out > 1) {
+            const nw = (r_total + 31) / 32;
+            const os = try self.allocator.alloc(u32, nw);
+            try self.owned_u32.append(self.allocator, os);
+            for (os, 0..) |*w, wi| w.* = 0x5A5A_0000 ^ (tag +% @as(u32, @intCast(wi)) *% 7);
+            os_sl = os;
+        }
+
+        return .{
+            .r_total = r_total,
+            .k_cols = k_cols,
+            .code = code,
+            .rot_in = rot_in,
+            .rot_out = rot_out,
+            .flags = if (rot_out > 1) abi.HIX2_FITQ_FLAG_OUT_ROT else 0,
+            .fixed_sign_in_va = fixed_sign_in_va,
+            .qdata = q_buf,
+            .eff_scale = eff,
+            .sign_in = si_sl,
+            .out_signs = os_sl,
+        };
+    }
+
+    fn init(
+        allocator: std.mem.Allocator,
+        n_layers: usize,
+        n_exp: usize,
+        hidden: u32,
+        inter: u32,
+        fixed_w13_sign_in_va: u64,
+    ) !@This() {
+        const layers = try allocator.alloc([]FitqExpertSpec, n_layers);
+        errdefer allocator.free(layers);
+        var self = @This(){
+            .allocator = allocator,
+            .layers = layers,
+        };
+        errdefer self.deinit();
+
+        const mixed_codes = [_]u32{
+            abi.HIX2_FITQ_CODE_T2,
+            abi.HIX2_FITQ_CODE_T2P5,
+            abi.HIX2_FITQ_CODE_T3,
+            abi.HIX2_FITQ_CODE_PLAIN8,
+        };
+        for (0..n_layers) |l| {
+            layers[l] = try allocator.alloc(FitqExpertSpec, n_exp);
+            for (0..n_exp) |e| {
+                const c13 = mixed_codes[e % mixed_codes.len];
+                const c2 = mixed_codes[(e + 1) % mixed_codes.len];
+                const w13_rot_out: u32 = if ((e & 1) == 0) 128 else 1;
+                const w2_rot_in: u32 = if (c2 == abi.HIX2_FITQ_CODE_PLAIN8) 1 else 128;
+                const w2_rot_out: u32 = if ((e % 3) == 0) 128 else 1;
+                const tag13: u32 = @intCast(0x1000 + l * 100 + e);
+                const tag2: u32 = @intCast(0x2000 + l * 100 + e);
+                layers[l][e] = .{
+                    .w13 = try self.makeSlice(2 * inter, hidden, c13, 128, w13_rot_out, fixed_w13_sign_in_va, tag13),
+                    .w2 = try self.makeSlice(hidden, inter, c2, w2_rot_in, w2_rot_out, 0, tag2),
+                };
+            }
+        }
+        return self;
+    }
+};
+
+fn readF32At(va: u64, idx: usize) f32 {
+    const base: [*]const u8 = @ptrFromInt(va);
+    const bits = std.mem.readInt(u32, base[idx * 4 ..][0..4], .little);
+    return @bitCast(bits);
+}
+
+fn readU32At(va: u64, idx: usize) u32 {
+    const base: [*]const u8 = @ptrFromInt(va);
+    return std.mem.readInt(u32, base[idx * 4 ..][0..4], .little);
+}
+
+test "MoeExpertPager FITQ mixed-code (t2/t2p5/t3/plain8) staging, eviction/promotion, and VA relocalization" {
+    const allocator = std.testing.allocator;
+    const n_layers: usize = 2;
+    const n_exp: usize = 16;
+    const fixed_w13_sign_va: u64 = 0xDEAD_BEEF_0000_1000;
+
+    var backing = try TestFitqBacking.init(allocator, n_layers, n_exp, 128, 128, fixed_w13_sign_va);
+    defer backing.deinit();
+
+    var pager = try MoeExpertPager.initFromFitqSpecs(allocator, null, null, backing.layers, .{
+        .vram_slots_per_layer = 4,
+        .min_slots_per_layer = 4,
+    });
+    defer pager.deinit();
+
+    var d13_emu: [n_layers][n_exp]abi.Hix2FitqDesc = undefined;
+    var d2_emu: [n_layers][n_exp]abi.Hix2FitqDesc = undefined;
+    for (0..n_layers) |l| {
+        pager.attachHostEmuFitqDescs(l, &d13_emu[l], &d2_emu[l]);
+    }
+
+    const active0 = [_]u32{ 0, 1, 2, 3 };
+    try pager.prepareLayerExperts(0, &active0, null);
+    for (active0) |eid| {
+        const exp_va = pager.core.layers[0].pool.vramSlotVa(pager.core.layers[0].pool.entries[eid].vram_slot);
+        const sp13 = backing.layers[0][eid].w13;
+        const sp2 = backing.layers[0][eid].w2;
+        const d13 = d13_emu[0][eid];
+        const d2 = d2_emu[0][eid];
+
+        try std.testing.expectEqual(exp_va, d13.qdata_va);
+        try std.testing.expect(d13.eff_scale_va > d13.qdata_va);
+        try std.testing.expectEqual(fixed_w13_sign_va, d13.sign_in_va);
+        try std.testing.expectEqual(sp13.code, d13.code);
+        try std.testing.expectEqual(sp13.rot_in, d13.rot_in);
+        try std.testing.expectEqual(sp13.rot_out, d13.rot_out);
+        try std.testing.expectEqual(sp13.flags, d13.flags);
+        if (sp13.rot_out > 1) {
+            try std.testing.expect(d13.out_signs_va > d13.eff_scale_va);
+            try std.testing.expectEqual(sp13.out_signs[0], readU32At(d13.out_signs_va, 0));
+        } else {
+            try std.testing.expectEqual(@as(u64, 0), d13.out_signs_va);
+        }
+
+        try std.testing.expect(d2.qdata_va > d13.eff_scale_va);
+        try std.testing.expect(d2.eff_scale_va > d2.qdata_va);
+        try std.testing.expectEqual(sp2.code, d2.code);
+        if (sp2.rot_in > 1) {
+            try std.testing.expect(d2.sign_in_va > d2.eff_scale_va);
+            try std.testing.expectEqual(sp2.sign_in[0], readU32At(d2.sign_in_va, 0));
+        } else {
+            try std.testing.expectEqual(@as(u64, 0), d2.sign_in_va);
+        }
+        if (sp2.rot_out > 1) {
+            try std.testing.expect(d2.out_signs_va > d2.eff_scale_va);
+            try std.testing.expectEqual(sp2.out_signs[0], readU32At(d2.out_signs_va, 0));
+        } else {
+            try std.testing.expectEqual(@as(u64, 0), d2.out_signs_va);
+        }
+
+        const q13_ptr: [*]const u8 = @ptrFromInt(d13.qdata_va);
+        try std.testing.expectEqualSlices(u8, sp13.qdata, q13_ptr[0..sp13.qdata.len]);
+        try std.testing.expectApproxEqAbs(sp13.eff_scale[0], readF32At(d13.eff_scale_va, 0), 1e-6);
+
+        const q2_ptr: [*]const u8 = @ptrFromInt(d2.qdata_va);
+        try std.testing.expectEqualSlices(u8, sp2.qdata, q2_ptr[0..sp2.qdata.len]);
+        try std.testing.expectApproxEqAbs(sp2.eff_scale[0], readF32At(d2.eff_scale_va, 0), 1e-6);
+    }
+
+    // Evict active0 back to RAM, load other waves, then re-promote expert 0 & 2 -> VAs relocalize cleanly.
+    const old_va0 = d13_emu[0][0].qdata_va;
+    try pager.prepareLayerExperts(0, &.{ 4, 5, 6, 7 }, null);
+    try expectNonInclusiveSlotInvariants(&pager, 0);
+    try pager.prepareLayerExperts(0, &.{ 8, 9, 10, 11 }, null);
+    try expectNonInclusiveSlotInvariants(&pager, 0);
+    try pager.prepareLayerExperts(0, &.{ 0, 2, 12, 13 }, null);
+    pager.unpinLayer(0);
+    try expectNonInclusiveSlotInvariants(&pager, 0);
+    const new_va0 = d13_emu[0][0].qdata_va;
+    try std.testing.expect(new_va0 != 0);
+    _ = old_va0;
+    try std.testing.expectApproxEqAbs(backing.layers[0][0].w13.eff_scale[5], readF32At(d13_emu[0][0].eff_scale_va, 5), 1e-6);
+    try std.testing.expectEqual(fixed_w13_sign_va, d13_emu[0][0].sign_in_va);
+
+    const st = pager.snapshotStats();
+    try std.testing.expect(st.misses_h2d >= 12);
+    try std.testing.expect(st.evictions_demote_d2h >= 8);
+    try std.testing.expect(st.ram_slabs_released >= 8);
+    try std.testing.expectEqual(@as(u64, 0), st.evictions_dirty_d2h);
+    try std.testing.expectEqual(@as(u64, 0), st.bytes_disk_read);
+}
+
+test "MoeExpertPager FITQ 3-tier non-inclusive oversubscribed RAM + disk reload + lookahead + CPU-tail guard" {
+    const allocator = std.testing.allocator;
+    const n_layers: usize = 2;
+    const n_exp: usize = 16;
+    const fixed_w13_sign_va: u64 = 0xCAFE_0000_0000_2000;
+
+    var backing = try TestFitqBacking.init(allocator, n_layers, n_exp, 128, 128, fixed_w13_sign_va);
+    defer backing.deinit();
+
+    var pager = try MoeExpertPager.initFromFitqSpecs(allocator, null, null, backing.layers, .{
+        .vram_slots_per_layer = 4,
+        .ram_slots_per_layer = 6,
+        .min_slots_per_layer = 4,
+        .non_inclusive = true,
+    });
+    defer pager.deinit();
+
+    var d13_emu: [n_layers][n_exp]abi.Hix2FitqDesc = undefined;
+    var d2_emu: [n_layers][n_exp]abi.Hix2FitqDesc = undefined;
+    for (0..n_layers) |l| {
+        pager.attachHostEmuFitqDescs(l, &d13_emu[l], &d2_emu[l]);
+    }
+
+    // Verify FITQ never claims CPU cold eval support; 0..3 start in VRAM, 4..9 in RAM, 10..15 disk-only.
+    for (0..n_exp) |e| {
+        try std.testing.expect(!pager.getExpertMeta(0, @intCast(e)).supportsCpuColdEval());
+    }
+    const route = pager.partitionHybridRoute(0, &.{ 0, 1, 14, 15 });
+    try std.testing.expectEqual(@as(usize, 0), route.n_cold);
+    try std.testing.expectEqual(@as(usize, 4), route.n_gpu);
+    try std.testing.expect(route.has_disk_miss);
+
+    // Prefetch layer 1 and walk all 16 experts on layer 0 (forcing non-inclusive D2H demotes, RAM spill eviction, and disk reload).
+    try pager.prefetchLayerExperts(1, &.{ 12, 13, 14, 15 });
+    try pager.prepareLayerExperts(1, &.{ 12, 13, 14, 15 }, null);
+    try pager.prepareLayerExperts(0, &.{ 0, 1, 2, 3 }, null);
+    try pager.prepareLayerExperts(0, &.{ 4, 5, 6, 7 }, null);
+    try pager.prepareLayerExperts(0, &.{ 8, 9, 10, 11 }, null);
+    try pager.prepareLayerExperts(0, &.{ 12, 13, 14, 15 }, null);
+    pager.unpinLayer(0);
+    try expectNonInclusiveSlotInvariants(&pager, 0);
+
+    // Reloaded expert 15 must match bit-for-bit via patched FITQ descriptors.
+    const sp13 = backing.layers[0][15].w13;
+    const sp2 = backing.layers[0][15].w2;
+    const q13_ptr: [*]const u8 = @ptrFromInt(d13_emu[0][15].qdata_va);
+    try std.testing.expectEqualSlices(u8, sp13.qdata, q13_ptr[0..sp13.qdata.len]);
+    try std.testing.expectApproxEqAbs(sp13.eff_scale[3], readF32At(d13_emu[0][15].eff_scale_va, 3), 1e-6);
+    try std.testing.expectEqual(sp2.sign_in[0], readU32At(d2_emu[0][15].sign_in_va, 0));
+    try std.testing.expectEqual(sp2.out_signs[0], readU32At(d2_emu[0][15].out_signs_va, 0));
+
+    // Check RAM-resident route (demoted 8,9,10,11) has has_disk_miss == false and routes to GPU.
+    const ram_route = pager.partitionHybridRoute(0, &.{ 8, 9, 10, 11 });
+    try std.testing.expect(!ram_route.has_disk_miss);
+    try std.testing.expectEqual(@as(usize, 0), ram_route.n_cold);
+    try std.testing.expectEqual(@as(usize, 4), ram_route.n_gpu);
+
+    const st = pager.snapshotStats();
+    try std.testing.expectEqual(@as(u64, 4), st.lookahead_hits);
+    try std.testing.expectEqual(@as(u64, 0), st.evictions_dirty_d2h);
+    try std.testing.expect(st.evictions_demote_d2h > 0);
+    try std.testing.expect(st.ram_slabs_released > 0);
+    try std.testing.expect(st.bytes_disk_read > 0);
+}
+
+test "MoeExpertPager FITQ patches device descriptor tables via MockEpHal SDMA lane 1" {
+    const allocator = std.testing.allocator;
+    const n_exp: usize = 8;
+    const fixed_w13_sign_va: u64 = 0x1234_5678_9ABC_0000;
+
+    var backing = try TestFitqBacking.init(allocator, 1, n_exp, 128, 128, fixed_w13_sign_va);
+    defer backing.deinit();
+
+    var mock = TestMockEpHal{ .allocator = allocator };
+    defer mock.deinit();
+    const dev = hal.DeviceHAL{ .ctx = &mock, .vtable = &TestMockEpHal.vtable };
+    const q_compute = hal.QueueHandle{ .dev_idx = 0, .idx = 9 };
+
+    var pager = try MoeExpertPager.initFromFitqSpecs(allocator, dev, null, backing.layers, .{
+        .vram_slots_per_layer = 4,
+        .min_slots_per_layer = 4,
+        .non_inclusive = true,
+    });
+    defer pager.deinit();
+
+    const w13_desc_buf = try dev.allocMem(0, n_exp * @sizeOf(abi.Hix2FitqDesc), .device_cached);
+    const w2_desc_buf = try dev.allocMem(0, n_exp * @sizeOf(abi.Hix2FitqDesc), .device_cached);
+    pager.attachLayerDescTables(0, w13_desc_buf, 0, w2_desc_buf, 0);
+
+    // Non-inclusive stages 0..3 into VRAM initially; preparing 4..7 swaps via SDMA lane 1 and patches descriptors.
+    try pager.prepareLayerExperts(0, &.{ 4, 5, 6, 7 }, q_compute);
+    pager.pollLayerCompletions(0);
+    pager.unpinLayer(0);
+    try expectNonInclusiveSlotInvariants(&pager, 0);
+    try std.testing.expect(mock.sdma_calls >= 1);
+    try std.testing.expectEqual(hal.SdmaLane.prefetch, mock.last_lane);
+
+    var d13_read: [n_exp]abi.Hix2FitqDesc = undefined;
+    var d2_read: [n_exp]abi.Hix2FitqDesc = undefined;
+    try dev.copyD2H(std.mem.sliceAsBytes(&d13_read), w13_desc_buf, 0);
+    try dev.copyD2H(std.mem.sliceAsBytes(&d2_read), w2_desc_buf, 0);
+    for (4..8) |e| {
+        const exp_va = pager.core.layers[0].pool.vramSlotVa(pager.core.layers[0].pool.entries[e].vram_slot);
+        try std.testing.expectEqual(exp_va, d13_read[e].qdata_va);
+        try std.testing.expectEqual(fixed_w13_sign_va, d13_read[e].sign_in_va);
+        try std.testing.expectEqual(backing.layers[0][e].w13.code, d13_read[e].code);
+        try std.testing.expect(d2_read[e].qdata_va > d13_read[e].qdata_va);
+        try std.testing.expectEqual(backing.layers[0][e].w2.code, d2_read[e].code);
+    }
 }

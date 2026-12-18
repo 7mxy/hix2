@@ -289,7 +289,7 @@ const Inkling2Format = struct {
         return .{ .metas = metas_l, .page_bytes = std.mem.alignForward(usize, max_slab_l, 256) };
     }
 
-    pub fn stageExpertSlab(em: *const ExpertRelMeta, dst: []u8, blobs: BlobSet, l: usize) void {
+    pub fn stageExpertSlab(em: *const ExpertRelMeta, dst: []u8, blobs: BlobSet, l: usize, _: usize) !void {
         em.w13.copyIntoSlab(dst, blobs.w13_blobs[l]);
         if (em.w3) |*m3| m3.copyIntoSlab(dst, blobs.w3_blobs.?[l]);
         em.w2.copyIntoSlab(dst, blobs.w2_blobs[l]);

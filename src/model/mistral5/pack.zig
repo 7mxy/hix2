@@ -105,12 +105,13 @@ pub fn expectedPackFlags(mc: *const model_config.ModelConfig) !u32 {
 
 fn readTokenizerBytesOpt(allocator: std.mem.Allocator, model_dir: []const u8) !?[]u8 {
     const cands = [_][]const u8{
-        "{s}/tekken.json",
-        "{s}/tokenizer.json",
-        "{s}/tokenizer-compat/tokenizer.json",
+        "tekken.json",
+        "tokenizer.json",
+        "tokenizer-compat/tokenizer.json",
     };
-    for (cands) |fmt| {
-        const p = try std.fmt.allocPrint(allocator, fmt, .{model_dir});
+    const trimmed = std.mem.trimEnd(u8, model_dir, "/");
+    for (cands) |rel| {
+        const p = try std.fmt.allocPrint(allocator, "{s}/{s}", .{ trimmed, rel });
         defer allocator.free(p);
         if (try model_config.readSmallFilePosix(allocator, p, 96 * 1024 * 1024)) |bytes| {
             return bytes;
@@ -338,6 +339,7 @@ pub fn packMistral5ToPath(
     var specs = std.ArrayList(model_pack.PlanSpec).empty;
     defer model_pack.deinitPlanSpecs(allocator, &specs);
 
+    var lbuf: [64]u8 = undefined;
     var kb: [256]u8 = undefined;
     var nb: [256]u8 = undefined;
 
@@ -349,7 +351,7 @@ pub fn packMistral5ToPath(
     for (blocks) |b| {
         const bi = b.block_index;
         const si = b.src_layer_index;
-        const lpfx = try std.fmt.bufPrint(&kb, "layers.{d}", .{si});
+        const lpfx = try std.fmt.bufPrint(&lbuf, "layers.{d}", .{si});
 
         switch (b.attn_kind) {
             .gdp => {
@@ -510,7 +512,7 @@ pub fn packMistral5ToPath(
     for (blocks) |b| {
         const bi = b.block_index;
         const si = b.src_layer_index;
-        const lpfx = try std.fmt.bufPrint(&kb, "layers.{d}", .{si});
+        const lpfx = try std.fmt.bufPrint(&lbuf, "layers.{d}", .{si});
 
         switch (b.attn_kind) {
             .gdp => {
@@ -579,18 +581,16 @@ pub fn packMistral5ToPath(
                 try writeLinearEntry(allocator, &sw, dir, mc, try std.fmt.bufPrint(&kb, "{s}.routed_expert_up_proj", .{lpfx}), try std.fmt.bufPrint(&nb, "blk.{d}.routed_up", .{bi}), H, L_lat);
 
                 if (mc.quant_format.isHi2V6()) {
-                    const lp_copy = try std.fmt.bufPrint(&kb, "layers.{d}", .{si});
-                    const w1_blob = try hi2_blob.packPerExpertHi2V6BlobFromDir(allocator, dir, lp_copy, "w1", n_exp, @intCast(E_hid), @intCast(L_lat), mc.hi2_rot_in, mc.hi2_rot_out, mc.hi2_outer_svh, mc.hi2_col_seed, mc.hi2_row_seed, mc.hi2_blk_k);
+                    const w1_blob = try hi2_blob.packPerExpertHi2V6BlobFromDir(allocator, dir, lpfx, "w1", n_exp, @intCast(E_hid), @intCast(L_lat), mc.hi2_rot_in, mc.hi2_rot_out, mc.hi2_outer_svh, mc.hi2_col_seed, mc.hi2_row_seed, mc.hi2_blk_k);
                     defer allocator.free(w1_blob);
                     try sw.writeNextEntry(try std.fmt.bufPrint(&nb, "blk.{d}.experts.w1.hi2v6blob", .{bi}), w1_blob);
 
-                    const w2_blob = try hi2_blob.packPerExpertHi2V6BlobFromDir(allocator, dir, lp_copy, "w2", n_exp, @intCast(L_lat), @intCast(E_hid), mc.hi2_rot_in, mc.hi2_rot_out, mc.hi2_outer_svh, mc.hi2_col_seed, mc.hi2_row_seed, mc.hi2_blk_k);
+                    const w2_blob = try hi2_blob.packPerExpertHi2V6BlobFromDir(allocator, dir, lpfx, "w2", n_exp, @intCast(L_lat), @intCast(E_hid), mc.hi2_rot_in, mc.hi2_rot_out, mc.hi2_outer_svh, mc.hi2_col_seed, mc.hi2_row_seed, mc.hi2_blk_k);
                     defer allocator.free(w2_blob);
                     try sw.writeNextEntry(try std.fmt.bufPrint(&nb, "blk.{d}.experts.w2.hi2v6blob", .{bi}), w2_blob);
                 } else {
-                    const lp_copy = try std.fmt.bufPrint(&kb, "layers.{d}", .{si});
-                    try writeStackedMxfp4Experts(allocator, &sw, dir, lp_copy, "w1", try std.fmt.bufPrint(&nb, "blk.{d}.experts.w1", .{bi}), n_exp, E_hid, L_lat);
-                    try writeStackedMxfp4Experts(allocator, &sw, dir, lp_copy, "w2", try std.fmt.bufPrint(&nb, "blk.{d}.experts.w2", .{bi}), n_exp, L_lat, E_hid);
+                    try writeStackedMxfp4Experts(allocator, &sw, dir, lpfx, "w1", try std.fmt.bufPrint(&nb, "blk.{d}.experts.w1", .{bi}), n_exp, E_hid, L_lat);
+                    try writeStackedMxfp4Experts(allocator, &sw, dir, lpfx, "w2", try std.fmt.bufPrint(&nb, "blk.{d}.experts.w2", .{bi}), n_exp, L_lat, E_hid);
                 }
             },
             .none => {},

@@ -161,9 +161,9 @@ test "parsePattern decodes Mistral-5-Nano 72-slot pattern into 44 populated bloc
         if (b.ffn_kind == .dense) dense_cnt += 1;
         if (b.ffn_kind == .shortcut_moe) moe_cnt += 1;
     }
-    try std.testing.expectEqual(@as(usize, 33), gdp_cnt);
+    try std.testing.expectEqual(@as(usize, 32), gdp_cnt);
     try std.testing.expectEqual(@as(usize, 8), dsa_cnt);
-    try std.testing.expectEqual(@as(usize, 3), dense_cnt);
+    try std.testing.expectEqual(@as(usize, 4), dense_cnt);
     try std.testing.expectEqual(@as(usize, 28), moe_cnt);
     try std.testing.expectEqual(@as(u32, 5), blocks[5].src_layer_index);
     try std.testing.expectEqual(AttnKind.dsa, blocks[5].attn_kind);

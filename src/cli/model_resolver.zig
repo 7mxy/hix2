@@ -202,12 +202,12 @@ pub fn defaultGgufPackPath(allocator: std.mem.Allocator, gguf_path: []const u8) 
 fn findTokenizerInDir(allocator: std.mem.Allocator, io: std.Io, dir_path: []const u8) !?[]u8 {
     const trimmed = std.mem.trimEnd(u8, dir_path, "/");
     const candidates = [_][]const u8{
-        "{s}/tokenizer.json",
-        "{s}/tokenizer-compat/tokenizer.json",
-        "{s}/tekken.json",
+        "tokenizer.json",
+        "tokenizer-compat/tokenizer.json",
+        "tekken.json",
     };
-    for (candidates) |fmt| {
-        const cand = try std.fmt.allocPrint(allocator, fmt, .{trimmed});
+    for (candidates) |rel| {
+        const cand = try std.fmt.allocPrint(allocator, "{s}/{s}", .{ trimmed, rel });
         if (pathExists(io, cand)) return cand;
         allocator.free(cand);
     }
@@ -223,13 +223,13 @@ fn hasHfCheckpointInDir(allocator: std.mem.Allocator, io: std.Io, dir_path: []co
     if (!pathExists(io, cfg_p) and !pathExists(io, params_p)) return false;
 
     const shard_files = [_][]const u8{
-        "{s}/model.safetensors.index.json",
-        "{s}/model.safetensors",
-        "{s}/consolidated.safetensors.index.json",
-        "{s}/consolidated.safetensors",
+        "model.safetensors.index.json",
+        "model.safetensors",
+        "consolidated.safetensors.index.json",
+        "consolidated.safetensors",
     };
-    for (shard_files) |fmt| {
-        const p = try std.fmt.allocPrint(allocator, fmt, .{trimmed});
+    for (shard_files) |rel| {
+        const p = try std.fmt.allocPrint(allocator, "{s}/{s}", .{ trimmed, rel });
         defer allocator.free(p);
         if (pathExists(io, p)) return true;
     }

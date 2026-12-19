@@ -1,0 +1,1934 @@
+//! Execution runner for Mistral-5-Nano (`Mistral5ForCausalLM`):
+//! Wide Residual (3 streams) + GDP (k=4 conv, 3-step Householder) + DSA (NoPE, top-2048)
+//! + Shortcut Latent MoE (HI2 v6.2 + Native MXFP4) + MTP + TP=1/2/4 + AQL decode graphs.
+
+const std = @import("std");
+const abi = @import("abi");
+const util = @import("util");
+const hal = @import("../../hal/hal.zig");
+const aql_graph = @import("../../hal/aql_graph.zig");
+const arena_mod = @import("../../mem/arena.zig");
+const hix2pack = @import("../../loader/hix2pack.zig");
+const model_config = @import("../../loader/model_config.zig");
+const tp_group_mod = @import("../../sched/p2p_tp.zig");
+const dense_gemm = @import("../dense_gemm.zig");
+const cfgm = @import("config.zig");
+const types = @import("types.zig");
+const weights = @import("weights.zig");
+
+const Arena = arena_mod.VramArena;
+const pipe_opts: hal.DispatchOpts = .{ .flush_doorbell = false };
+const MAX_DSA_SPLITS: u32 = 16;
+const MAX_LOGIT_ROWS: u32 = 16;
+const DSA_IDX_BATCH: u32 = 32;
+
+pub const Scratch = struct {
+    tok_ids: arena_mod.VramSlice,
+    streams: arena_mod.VramSlice,
+    x_in: arena_mod.VramSlice,
+    shortcut_in: arena_mod.VramSlice,
+    ffn_h: arena_mod.VramSlice,
+    x_i8: arena_mod.VramSlice,
+    x_sc: arena_mod.VramSlice,
+
+    gdp_q: arena_mod.VramSlice,
+    gdp_k: arena_mod.VramSlice,
+    gdp_v: arena_mod.VramSlice,
+    gdp_z: arena_mod.VramSlice,
+    gdp_a: arena_mod.VramSlice,
+    gdp_b: arena_mod.VramSlice,
+    gdp_out: arena_mod.VramSlice,
+
+    dsa_q: arena_mod.VramSlice,
+    dsa_k: arena_mod.VramSlice,
+    dsa_v: arena_mod.VramSlice,
+    dsa_idx_q: arena_mod.VramSlice,
+    dsa_idx_k: arena_mod.VramSlice,
+    dsa_idx_w: arena_mod.VramSlice,
+    dsa_idx_scores: arena_mod.VramSlice,
+    dsa_topk_ids: arena_mod.VramSlice,
+    dsa_partial: arena_mod.VramSlice,
+    dsa_lse: arena_mod.VramSlice,
+    dsa_attn_out: arena_mod.VramSlice,
+
+    moe_gate_logits: arena_mod.VramSlice,
+    moe_ids: arena_mod.VramSlice,
+    moe_wts: arena_mod.VramSlice,
+    moe_slot_w1: arena_mod.VramSlice,
+    moe_slot_w2: arena_mod.VramSlice,
+    moe_latent: arena_mod.VramSlice,
+    moe_routed_out: arena_mod.VramSlice,
+    moe_shared_out: arena_mod.VramSlice,
+    moe_sorted_ids: arena_mod.VramSlice,
+    moe_expert_ids: arena_mod.VramSlice,
+    moe_n_pad: arena_mod.VramSlice,
+    moe_groups: arena_mod.VramSlice,
+    moe_num_uniq: arena_mod.VramSlice,
+    moe_cta_info: arena_mod.VramSlice,
+    moe_n_cta: arena_mod.VramSlice,
+
+    final_h: arena_mod.VramSlice,
+    logits: arena_mod.VramSlice,
+    argmax_part_val: arena_mod.VramSlice,
+    argmax_part_idx: arena_mod.VramSlice,
+    argmax_tp_val: arena_mod.VramSlice,
+    argmax_tp_idx: arena_mod.VramSlice,
+    out_tok: arena_mod.VramSlice,
+    mtp_h_scratch: arena_mod.VramSlice,
+    mtp_concat: arena_mod.VramSlice,
+    gemm_partial: arena_mod.VramSlice,
+
+    pub fn init(arena: *Arena, mc: *const model_config.ModelConfig, max_m: u32, max_seq_len: u32, tp_world: u32) !Scratch {
+        const m: usize = max_m;
+        const H: usize = mc.hidden_size;
+        const S: usize = mc.wide_residual_streams;
+        const gdp_h: usize = mc.gdp_n_v_heads / tp_world;
+        const dsa_qh: usize = mc.num_attention_heads / tp_world;
+        const hd: usize = mc.head_dim;
+        const top_k: usize = mc.num_experts_per_tok;
+        const e_hid_loc: usize = mc.intermediate_size / tp_world;
+        const d_dense_loc: usize = mc.d_rel / tp_world;
+        const l_lat: usize = mc.moe_latent_dim;
+        const n_exp: usize = mc.n_routed_experts;
+        const vocab_loc: usize = mc.vocab_size / tp_world;
+        const max_i8_k: usize = @max(H, @max(d_dense_loc, @max(dsa_qh * hd, @max(e_hid_loc, l_lat))));
+
+        return .{
+            .tok_ids = try arena.alloc(m * 4, 256),
+            .streams = try arena.alloc(m * S * H * 2, 256),
+            .x_in = try arena.alloc(m * H * 2, 256),
+            .shortcut_in = try arena.alloc(m * H * 2, 256),
+            .ffn_h = try arena.alloc(m * @max(d_dense_loc, mc.shared_expert_intermediate_size / tp_world) * 2, 256),
+            .x_i8 = try arena.alloc(m * top_k * max_i8_k, 256),
+            .x_sc = try arena.alloc(m * top_k * 4, 256),
+
+            .gdp_q = try arena.alloc(m * gdp_h * 128 * 2, 256),
+            .gdp_k = try arena.alloc(m * gdp_h * 3 * 128 * 2, 256),
+            .gdp_v = try arena.alloc(m * gdp_h * 3 * 64 * 2, 256),
+            .gdp_z = try arena.alloc(m * gdp_h * 64 * 2, 256),
+            .gdp_a = try arena.alloc(m * gdp_h * 2, 256),
+            .gdp_b = try arena.alloc(m * gdp_h * 3 * 2, 256),
+            .gdp_out = try arena.alloc(m * gdp_h * 64 * 2, 256),
+
+            .dsa_q = try arena.alloc(m * dsa_qh * hd * 2, 256),
+            .dsa_k = try arena.alloc(m * hd * 2, 256),
+            .dsa_v = try arena.alloc(m * hd * 2, 256),
+            .dsa_idx_q = try arena.alloc(m * mc.dsa_n_heads * mc.dsa_head_dim * 2, 256),
+            .dsa_idx_k = try arena.alloc(m * mc.dsa_head_dim * 2, 256),
+            .dsa_idx_w = try arena.alloc(m * mc.dsa_n_heads * 2, 256),
+            .dsa_idx_scores = try arena.alloc(@as(usize, DSA_IDX_BATCH) * max_seq_len * 4, 256),
+            .dsa_topk_ids = try arena.alloc(m * mc.dsa_topk * 4, 256),
+            .dsa_partial = try arena.alloc(m * dsa_qh * MAX_DSA_SPLITS * hd * 4, 256),
+            .dsa_lse = try arena.alloc(m * dsa_qh * MAX_DSA_SPLITS * 4, 256),
+            .dsa_attn_out = try arena.alloc(m * dsa_qh * hd * 2, 256),
+
+            .moe_gate_logits = try arena.alloc(m * n_exp * 2, 256),
+            .moe_ids = try arena.alloc(m * top_k * 4, 256),
+            .moe_wts = try arena.alloc(m * top_k * 4, 256),
+            .moe_slot_w1 = try arena.alloc(m * top_k * e_hid_loc * 2, 256),
+            .moe_slot_w2 = try arena.alloc(m * top_k * l_lat * 2, 256),
+            .moe_latent = try arena.alloc(m * l_lat * 2, 256),
+            .moe_routed_out = try arena.alloc(m * H * 2, 256),
+            .moe_shared_out = try arena.alloc(m * H * 2, 256),
+            .moe_sorted_ids = try arena.alloc((m * top_k + n_exp * 32 + 64) * 4, 256),
+            .moe_expert_ids = try arena.alloc((m * top_k + n_exp + 64) * 4, 256),
+            .moe_n_pad = try arena.alloc(16, 256),
+            .moe_groups = try arena.alloc(128 * @sizeOf(abi.Hix2MoeUniqueGroup), 256),
+            .moe_num_uniq = try arena.alloc(16, 256),
+            .moe_cta_info = try arena.alloc((m * top_k + n_exp + 64) * @sizeOf(abi.Hix2MoeCtaInfo), 256),
+            .moe_n_cta = try arena.alloc(16, 256),
+
+            .final_h = try arena.alloc(@as(usize, @max(max_m, MAX_LOGIT_ROWS)) * H * 2, 256),
+            .logits = try arena.alloc(@as(usize, MAX_LOGIT_ROWS) * vocab_loc * 4, 256),
+            .argmax_part_val = try arena.alloc(@as(usize, MAX_LOGIT_ROWS) * 64 * 4, 256),
+            .argmax_part_idx = try arena.alloc(@as(usize, MAX_LOGIT_ROWS) * 64 * 4, 256),
+            .argmax_tp_val = try arena.alloc(@as(usize, MAX_LOGIT_ROWS) * 4, 256),
+            .argmax_tp_idx = try arena.alloc(@as(usize, MAX_LOGIT_ROWS) * 4, 256),
+            .out_tok = try arena.alloc(@as(usize, MAX_LOGIT_ROWS) * 4, 256),
+            .mtp_h_scratch = try arena.alloc(@as(usize, max_m + 1) * H * 2, 256),
+            .mtp_concat = try arena.alloc(@as(usize, max_m + 1) * 2 * H * 2, 256),
+            .gemm_partial = try arena.alloc(4 * 1024 * 1024, 256),
+        };
+    }
+};
+
+pub const RankState = struct {
+    rank: u32,
+    dev_idx: u32,
+    q: hal.QueueHandle,
+    k: types.Kernels,
+    w: types.Weights,
+    arena_weights: Arena,
+    arena_scratch: Arena,
+    arena_kv: Arena,
+    scratch: Scratch,
+    is_rdna2: bool,
+    cu_count: u32,
+};
+
+const GraphKey = struct {
+    seq_key: u64,
+    n_seqs: u32,
+    m_tokens: u32,
+    sparse_idx: u8,
+    bank_key: u32,
+    banked_gdp: u8,
+    num_splits: u8,
+    idx_bucket: u32,
+};
+
+fn computeSeqAndBankKey(seqs: []const *types.SeqSlot) struct { seq_key: u64, bank_key: u32 } {
+    var h = std.hash.Wyhash.init(0x9e3779b97f4a7c15);
+    var bk: u32 = 0;
+    for (seqs, 0..) |sl, i| {
+        h.update(std.mem.asBytes(&sl.ranks[0].pos_gpu_va));
+        bk |= (@as(u32, sl.active_bank & 0x7) << @intCast((i * 3) % 27));
+    }
+    return .{ .seq_key = h.final(), .bank_key = bk };
+}
+
+const GraphEntry = struct {
+    key: GraphKey,
+    graphs: [abi.HIX2_TP_MAX_WORLD]aql_graph.AqlGraph,
+    n_ranks: u32,
+};
+
+pub fn allocSeqState(
+    allocator: std.mem.Allocator,
+    device: hal.DeviceHAL,
+    arena: *Arena,
+    w: *const types.Weights,
+    max_seq_len: u32,
+) !types.SeqState {
+    const n_gdp: usize = w.n_gdp;
+    const n_dsa: usize = w.n_dsa;
+    const n_hl: usize = w.mc.gdp_n_v_heads / w.tp_world;
+    const hd: usize = w.mc.head_dim;
+    const idx_d: usize = w.mc.dsa_head_dim;
+
+    const cq = try allocator.alignedAlloc([types.GDP_BANKS]u64, .fromByteUnits(64), n_gdp);
+    errdefer allocator.free(cq);
+    const ck = try allocator.alignedAlloc([types.GDP_BANKS]u64, .fromByteUnits(64), n_gdp);
+    errdefer allocator.free(ck);
+    const cv = try allocator.alignedAlloc([types.GDP_BANKS]u64, .fromByteUnits(64), n_gdp);
+    errdefer allocator.free(cv);
+    const gs = try allocator.alignedAlloc([types.GDP_BANKS]u64, .fromByteUnits(64), n_gdp);
+    errdefer allocator.free(gs);
+
+    const dk = try allocator.alloc(u64, n_dsa);
+    errdefer allocator.free(dk);
+    const dv = try allocator.alloc(u64, n_dsa);
+    errdefer allocator.free(dv);
+    const dik = try allocator.alloc(u64, n_dsa);
+    errdefer allocator.free(dik);
+
+    for (0..n_gdp) |gi| {
+        for (0..types.GDP_BANKS) |bi| {
+            const s_cq = try arena.alloc(n_hl * 128 * 3 * 2, 256);
+            try arena.zeroSlice(allocator, device, s_cq);
+            cq[gi][bi] = s_cq.va;
+
+            const s_ck = try arena.alloc(n_hl * 3 * 128 * 3 * 2, 256);
+            try arena.zeroSlice(allocator, device, s_ck);
+            ck[gi][bi] = s_ck.va;
+
+            const s_cv = try arena.alloc(n_hl * 3 * 64 * 3 * 2, 256);
+            try arena.zeroSlice(allocator, device, s_cv);
+            cv[gi][bi] = s_cv.va;
+
+            const s_gs = try arena.alloc(n_hl * 64 * 128 * 4, 256);
+            try arena.zeroSlice(allocator, device, s_gs);
+            gs[gi][bi] = s_gs.va;
+        }
+    }
+    for (0..n_dsa) |di| {
+        dk[di] = (try arena.alloc(@as(usize, max_seq_len) * hd * 2, 256)).va;
+        dv[di] = (try arena.alloc(@as(usize, max_seq_len) * hd * 2, 256)).va;
+        dik[di] = (try arena.alloc(@as(usize, max_seq_len) * idx_d * 2, 256)).va;
+    }
+
+    var mtp_k_va: u64 = 0;
+    var mtp_v_va: u64 = 0;
+    var mtp_ik_va: u64 = 0;
+    var mtp_ph_va: u64 = 0;
+    if (w.mtp != null) {
+        mtp_k_va = (try arena.alloc(@as(usize, max_seq_len) * hd * 2, 256)).va;
+        mtp_v_va = (try arena.alloc(@as(usize, max_seq_len) * hd * 2, 256)).va;
+        mtp_ik_va = (try arena.alloc(@as(usize, max_seq_len) * idx_d * 2, 256)).va;
+        mtp_ph_va = (try arena.alloc(@as(usize, w.mc.hidden_size) * 2, 256)).va;
+    }
+
+    const pos_sl = try arena.alloc(64, 256);
+    try arena.zeroSlice(allocator, device, pos_sl);
+    return .{
+        .max_seq_len = max_seq_len,
+        .n_gdp = w.n_gdp,
+        .n_dsa = w.n_dsa,
+        .n_heads_local = @intCast(n_hl),
+        .gdp_conv_q_banks = cq,
+        .gdp_conv_k_banks = ck,
+        .gdp_conv_v_banks = cv,
+        .gdp_state_banks = gs,
+        .dsa_k_va = dk,
+        .dsa_v_va = dv,
+        .dsa_idx_k_va = dik,
+        .mtp_k_va = mtp_k_va,
+        .mtp_v_va = mtp_v_va,
+        .mtp_idx_k_va = mtp_ik_va,
+        .mtp_pending_h_va = mtp_ph_va,
+        .pos_gpu_va = pos_sl.va,
+    };
+}
+
+pub fn allocSeqSlot(
+    allocator: std.mem.Allocator,
+    device: hal.DeviceHAL,
+    ranks: []RankState,
+    max_seq_len: u32,
+) !types.SeqSlot {
+    var slot = types.SeqSlot{ .n_ranks = @intCast(ranks.len) };
+    var cnt: usize = 0;
+    errdefer for (0..cnt) |ri| slot.ranks[ri].deinit(allocator);
+    for (ranks, 0..) |*rk, ri| {
+        slot.ranks[ri] = try allocSeqState(allocator, device, &rk.arena_kv, &rk.w, max_seq_len);
+        cnt += 1;
+    }
+    return slot;
+}
+
+pub fn resetSeqSlot(allocator: std.mem.Allocator, device: hal.DeviceHAL, ranks: []RankState, slot: *types.SeqSlot) !void {
+    slot.pos = 0;
+    slot.active_bank = 0;
+    slot.has_mtp_pending = false;
+    for (ranks, 0..) |*rk, ri| {
+        try resetSeqState(allocator, device, &rk.arena_kv, &slot.ranks[ri]);
+    }
+}
+
+pub fn resetSeqState(allocator: std.mem.Allocator, device: hal.DeviceHAL, arena: *const Arena, st: *types.SeqState) !void {
+    const n_hl: usize = st.n_heads_local;
+    const cq_bytes = n_hl * 128 * 3 * 2;
+    const ck_bytes = n_hl * 3 * 128 * 3 * 2;
+    const cv_bytes = n_hl * 3 * 64 * 3 * 2;
+    const gs_bytes = n_hl * 64 * 128 * 4;
+    for (0..st.n_gdp) |gi| {
+        for (0..types.GDP_BANKS) |bi| {
+            try arena.zeroSlice(allocator, device, .{ .va = st.gdp_conv_q_banks[gi][bi], .offset = st.gdp_conv_q_banks[gi][bi] - arena.buf.va, .size = cq_bytes });
+            try arena.zeroSlice(allocator, device, .{ .va = st.gdp_conv_k_banks[gi][bi], .offset = st.gdp_conv_k_banks[gi][bi] - arena.buf.va, .size = ck_bytes });
+            try arena.zeroSlice(allocator, device, .{ .va = st.gdp_conv_v_banks[gi][bi], .offset = st.gdp_conv_v_banks[gi][bi] - arena.buf.va, .size = cv_bytes });
+            try arena.zeroSlice(allocator, device, .{ .va = st.gdp_state_banks[gi][bi], .offset = st.gdp_state_banks[gi][bi] - arena.buf.va, .size = gs_bytes });
+        }
+    }
+    const zero: u32 = 0;
+    try device.copyH2D(arena.buf, st.pos_gpu_va - arena.buf.va, std.mem.asBytes(&zero));
+}
+
+pub const Runner = struct {
+    allocator: std.mem.Allocator,
+    device: hal.DeviceHAL,
+    ranks: []RankState,
+    tp_group: ?tp_group_mod.TpGroup = null,
+    tp_queues: [abi.HIX2_TP_MAX_WORLD]hal.QueueHandle = undefined,
+    sigs: [abi.HIX2_TP_MAX_WORLD]hal.Signal = undefined,
+    max_m: u32,
+    max_seq_len: u32,
+    enforce_zero_eager_decode: bool = false,
+    graphs: std.ArrayList(GraphEntry) = .empty,
+    host_tok_buf: [MAX_LOGIT_ROWS]u32 = @splat(0),
+
+    pub fn init(
+        allocator: std.mem.Allocator,
+        io: std.Io,
+        device: hal.DeviceHAL,
+        topo: hal.TopologyInfo,
+        dev_indices: []const u32,
+        hsaco_dir: []const u8,
+        mem_kind: hal.MemKind,
+        pack_path: []const u8,
+        max_m: u32,
+        max_seq_len: u32,
+        weights_vram_budget: usize,
+        scratch_vram_budget: usize,
+        kv_vram_budget: usize,
+    ) !Runner {
+        const tp_world: u32 = @intCast(dev_indices.len);
+        if (tp_world != 1 and tp_world != 2 and tp_world != 4) return error.UnsupportedTpWorld;
+
+        var pack = try hix2pack.Hix2PackStream.open(allocator, pack_path, false, false);
+        defer pack.deinit();
+        const cfg_bytes = (try pack.readEntryOptAlloc(allocator, "meta.config_json")) orelse return error.MissingConfigJson;
+        defer allocator.free(cfg_bytes);
+        var mc = try model_config.parseConfigJson(allocator, cfg_bytes);
+        try mc.validateKernelSupport();
+
+        const ranks = try allocator.alloc(RankState, tp_world);
+        var init_cnt: usize = 0;
+        var sig_cnt: usize = 0;
+        var res = Runner{
+            .allocator = allocator,
+            .device = device,
+            .ranks = ranks,
+            .max_m = max_m,
+            .max_seq_len = max_seq_len,
+        };
+        errdefer {
+            for (0..sig_cnt) |ri| {
+                device.freeSignal(@intCast(ri), res.sigs[ri]);
+            }
+            for (0..init_cnt) |ri| {
+                ranks[ri].w.deinit(allocator);
+                ranks[ri].arena_kv.deinit(device);
+                ranks[ri].arena_scratch.deinit(device);
+                ranks[ri].arena_weights.deinit(device);
+                device.destroyQueue(ranks[ri].q);
+            }
+            allocator.free(ranks);
+        }
+
+        for (0..tp_world) |ri| {
+            const dev_i: u32 = @intCast(ri);
+            const q = try device.createQueue(dev_i, .normal);
+            errdefer device.destroyQueue(q);
+            var aw = try Arena.init(device, dev_i, weights_vram_budget, mem_kind);
+            errdefer aw.deinit(device);
+            var as = try Arena.init(device, dev_i, scratch_vram_budget, mem_kind);
+            errdefer as.deinit(device);
+            var akv = try Arena.init(device, dev_i, kv_vram_budget, mem_kind);
+            errdefer akv.deinit(device);
+
+            const k = try types.loadKernels(allocator, io, device, dev_i, hsaco_dir);
+            const w = try weights.loadWeights(allocator, device, &aw, &pack, &mc, tp_world, @intCast(ri));
+            const sc = try Scratch.init(&as, &mc, max_m, max_seq_len, tp_world);
+
+            ranks[ri] = .{
+                .rank = @intCast(ri),
+                .dev_idx = dev_i,
+                .q = q,
+                .k = k,
+                .w = w,
+                .arena_weights = aw,
+                .arena_scratch = as,
+                .arena_kv = akv,
+                .scratch = sc,
+                .is_rdna2 = device.gfxTarget(dev_i) < 110000,
+                .cu_count = dense_gemm.cuCountForDevice(device, dev_i),
+            };
+            init_cnt += 1;
+            res.tp_queues[ri] = q;
+            res.sigs[ri] = try device.allocSignal(dev_i);
+            sig_cnt += 1;
+        }
+
+        if (tp_world > 1) {
+            const tp_bytes = @max(@as(usize, 4 * 1024 * 1024), @as(usize, max_m) * mc.hidden_size * 4);
+            res.tp_group = try tp_group_mod.TpGroup.init(allocator, io, device, hsaco_dir, topo, mem_kind, dev_indices, tp_bytes);
+        }
+        return res;
+    }
+
+    pub fn deinit(self: *Runner) void {
+        for (self.graphs.items) |*ge| {
+            for (0..ge.n_ranks) |ri| {
+                ge.graphs[ri].deinit();
+            }
+        }
+        self.graphs.deinit(self.allocator);
+        if (self.tp_group) |*tp| tp.deinit();
+        for (self.ranks, 0..) |*rk, ri| {
+            self.device.freeSignal(rk.dev_idx, self.sigs[ri]);
+            rk.w.deinit(self.allocator);
+            rk.arena_kv.deinit(self.device);
+            rk.arena_scratch.deinit(self.device);
+            rk.arena_weights.deinit(self.device);
+            self.device.destroyQueue(rk.q);
+        }
+        self.allocator.free(self.ranks);
+    }
+
+    pub fn syncAll(self: *Runner) !void {
+        for (self.ranks, 0..) |*rk, ri| {
+            try self.device.submitBarrier(rk.q, &.{}, &self.sigs[ri]);
+            self.device.flushQueue(rk.q);
+        }
+        for (self.ranks, 0..) |*rk, ri| {
+            try self.device.waitSignal(rk.q, &self.sigs[ri], 65_000_000_000);
+        }
+    }
+
+    fn submitKernel(self: *Runner, rk: *RankState, kern: hal.KernelDesc, grid: [3]u32, block: [3]u32, args: anytype) !void {
+        try self.device.submitKernelEx(rk.q, kern, grid, block, 0, std.mem.asBytes(args), null, pipe_opts);
+    }
+
+    fn submitF16Mat(self: *Runner, rk: *RankState, m: types.F16Mat, x_va: u64, out_va: u64, m_tokens: u32, out_f32: bool) !void {
+        if (m_tokens <= 8) {
+            const ga = abi.Hix2DenseGemvArgs{
+                .x_va = x_va,
+                .w_va = m.va,
+                .out_f16_va = if (out_f32) 0 else out_va,
+                .out_f32_va = if (out_f32) out_va else 0,
+                .m_tokens = m_tokens,
+                .n_rows = m.rows,
+                .k_cols = m.cols,
+                .use_slc = 1,
+            };
+            const kern = if (m_tokens <= 1) rk.k.dense_gemv else rk.k.dense_gemv_m8;
+            const gx: u32 = if (m_tokens <= 1) (m.rows + 3) / 4 else (m.rows + 15) / 16;
+            const bx: u32 = if (m_tokens <= 1) 128 else 256;
+            try self.submitKernel(rk, kern, .{ gx, 1, 1 }, .{ bx, 1, 1 }, &ga);
+            return;
+        }
+        const seg = [_]abi.Hix2DenseGemmSeg{.{
+            .x_va = x_va,
+            .w_va = m.va,
+            .out_va = out_va,
+            .g_begin = 0,
+            .g_end = 0,
+            .n_rows = m.rows,
+            .ldx = m.cols,
+            .ldo = m.rows,
+            .out_f32 = if (out_f32) 1 else 0,
+        }};
+        const pbuf = dense_gemm.PartialBuf{ .va = rk.scratch.gemm_partial.va, .bytes = rk.scratch.gemm_partial.size };
+        _ = try dense_gemm.submitExWithSplitK(self.device, rk.q, rk.dev_idx, rk.k.dense_gemm, m_tokens, m.cols, &seg, false, pbuf, null, pipe_opts);
+    }
+
+    fn quantizeInputFwht(self: *Runner, rk: *RankState, x_va: u64, m_tokens: u32, k_cols: u32, col_off: u32) !void {
+        const qa = abi.Hix2FwhtQuantI8Args{
+            .x_va = x_va,
+            .inv_col_scale_va = 0,
+            .experts_desc_va = 0,
+            .router_ids_va = 0,
+            .out_i8_va = rk.scratch.x_i8.va,
+            .out_sc_va = rk.scratch.x_sc.va,
+            .n_rows = m_tokens,
+            .x_src_div = 1,
+            .expert_mod = 0,
+            .k_cols = k_cols,
+            .rot_in = 128,
+            .swiglu_mode = 0,
+            .gate_cap = 0.0,
+            .up_cap = 0.0,
+            .col_off = col_off,
+            .seed = rk.w.hi2_col_seed,
+        };
+        if (m_tokens == 1) {
+            try self.submitKernel(rk, rk.k.v5_fwht_quant.?, .{ 1, 1, 1 }, .{ 256, 1, 1 }, &qa);
+        } else {
+            try self.submitKernel(rk, rk.k.v5_fwht_quant_multirow.?, .{ (m_tokens + 7) / 8, 1, 1 }, .{ 256, 1, 1 }, &qa);
+        }
+    }
+
+    fn submitMat(self: *Runner, rk: *RankState, mat: types.Mat, x_va: u64, out_va: u64, m_tokens: u32, col_off: u32, already_quantized: bool) !void {
+        switch (mat) {
+            .f16 => |fm| try self.submitF16Mat(rk, fm, x_va, out_va, m_tokens, false),
+            .hi2v6 => |hm| {
+                if (!already_quantized) {
+                    try self.quantizeInputFwht(rk, x_va, m_tokens, hm.cols, col_off);
+                }
+                const n_rt: u32 = (hm.rows + 15) / 16;
+                const n_kt: u32 = hm.cols / 16;
+                if (m_tokens <= 8) {
+                    const dv = abi.Hix2V5GemvA8Args{
+                        .x_i8_va = rk.scratch.x_i8.va,
+                        .x_sc_va = rk.scratch.x_sc.va,
+                        .desc_va = hm.desc_va,
+                        .router_ids_va = 0,
+                        .out_va = out_va,
+                        .m_tokens = m_tokens,
+                        .out_stride = hm.rows,
+                        .expert_mod = 1,
+                        .x_src_div = 1,
+                        .out_f32 = 0,
+                        .use_slc = 1,
+                    };
+                    if (m_tokens >= 2) {
+                        const v6_soa = (hm.desc0.flags & abi.HIX2_HI2V6_FLAG_SOA) != 0;
+                        const m_blk: u32 = if (v6_soa) 128 else 256;
+                        const kern = if (m_tokens <= 4) rk.k.v6_gemv_a8_m4.? else if (m_tokens <= 6) rk.k.v6_gemv_a8_m6.? else rk.k.v6_gemv_a8_m8.?;
+                        try self.submitKernel(rk, kern, .{ n_rt, 1, 1 }, .{ m_blk, 1, 1 }, &dv);
+                    } else if (n_kt <= 16) {
+                        const gx: u32 = if (n_kt <= 8) (n_rt + 3) / 4 else (n_rt + 1) / 2;
+                        try self.submitKernel(rk, rk.k.v6_gemv_a8_smallk.?, .{ gx, 1, 1 }, .{ 32, 1, 1 }, &dv);
+                    } else if (hm.cols >= 512 and hm.rows <= 16384) {
+                        try self.submitKernel(rk, rk.k.v6_gemv_a8_cta_sk4.?, .{ n_rt, 1, 1 }, .{ 128, 1, 1 }, &dv);
+                    } else {
+                        try self.submitKernel(rk, rk.k.v6_gemv_a8.?, .{ n_rt, 1, 1 }, .{ 64, 1, 1 }, &dv);
+                    }
+                    return;
+                }
+
+                const mm = abi.Hix2V5GemmA8Args{
+                    .x_i8_va = rk.scratch.x_i8.va,
+                    .x_sc_va = rk.scratch.x_sc.va,
+                    .sorted_ids_va = 0,
+                    .cta_info_va = 0,
+                    .num_ctas_va = 0,
+                    .descs_va = hm.desc_va,
+                    .out_va = out_va,
+                    .pairs = m_tokens,
+                    .x_src_div = 1,
+                    .out_stride = hm.rows,
+                    .expert_mod = 0,
+                    .out_f32 = 0,
+                    .split_k = 0,
+                };
+                const use_bm64 = m_tokens >= 32;
+                const is_plain8 = (hm.desc0.uniform_cid == 23);
+                if (use_bm64 and is_plain8) {
+                    try self.submitKernel(rk, rk.k.v6_gemm_a8_bm64_bn128_plain8.?, .{ (hm.rows + 127) / 128, (m_tokens + 63) / 64, 1 }, .{ 256, 1, 1 }, &mm);
+                } else if (is_plain8) {
+                    try self.submitKernel(rk, rk.k.v6_gemm_a8_bm32_bn128_plain8.?, .{ (hm.rows + 127) / 128, (m_tokens + 31) / 32, 1 }, .{ 128, 1, 1 }, &mm);
+                } else if (use_bm64) {
+                    try self.submitKernel(rk, rk.k.v6_gemm_a8_bm64.?, .{ (m_tokens + 63) / 64, n_rt, 1 }, .{ 128, 1, 1 }, &mm);
+                } else {
+                    try self.submitKernel(rk, rk.k.v6_gemm_a8_bm16.?, .{ (m_tokens + 15) / 16, n_rt, 1 }, .{ if (rk.is_rdna2) 64 else 128, 1, 1 }, &mm);
+                }
+            },
+        }
+    }
+
+    fn allReduceF16(self: *Runner, comptime getVa: fn (*RankState) u64, n_elems: usize) !void {
+        const w = self.ranks.len;
+        if (w <= 1) return;
+        var vas: [abi.HIX2_TP_MAX_WORLD]u64 = undefined;
+        for (0..w) |ri| vas[ri] = getVa(&self.ranks[ri]);
+        try self.tp_group.?.allReduceF16Async(vas[0..w], vas[0..w], n_elems, self.tp_queues[0..w]);
+    }
+
+    fn submitDsaAttention(
+        self: *Runner,
+        rk: *RankState,
+        dsa: types.DsaWeights,
+        dsa_idx: u32,
+        x_in_va: u64,
+        seqs: []const *types.SeqSlot,
+        toks_per_seq: []const []const u32,
+        m_tokens: u32,
+        is_decode: bool,
+        is_mtp: bool,
+        out_va: u64,
+    ) !void {
+        const mc = &rk.w.mc;
+        const hd = mc.head_dim;
+        const idx_hd = mc.dsa_head_dim;
+        const idx_nh = mc.dsa_n_heads;
+
+        try self.submitMat(rk, dsa.wq, x_in_va, rk.scratch.dsa_q.va, m_tokens, 0, false);
+        try self.submitMat(rk, dsa.wk, x_in_va, rk.scratch.dsa_k.va, m_tokens, 0, is_decode and rk.w.quant_mode == .hi2_v6 and !is_mtp);
+        try self.submitMat(rk, dsa.wv, x_in_va, rk.scratch.dsa_v.va, m_tokens, 0, is_decode and rk.w.quant_mode == .hi2_v6 and !is_mtp);
+
+        const q_ln = abi.Hix2Mistral5LayerNormArgs{
+            .x_va = x_in_va,
+            .w_va = dsa.idx_q_norm_w_va,
+            .b_va = dsa.idx_q_norm_b_va,
+            .out_va = rk.scratch.ffn_h.va,
+            .m_tokens = m_tokens,
+            .hidden_size = mc.hidden_size,
+            .eps = mc.dsa_norm_eps,
+            .pad = 0,
+        };
+        try self.submitKernel(rk, rk.k.layernorm, .{ m_tokens, 1, 1 }, .{ 256, 1, 1 }, &q_ln);
+        try self.submitMat(rk, dsa.idx_wq_b, rk.scratch.ffn_h.va, rk.scratch.dsa_idx_q.va, m_tokens, 0, false);
+
+        try self.submitMat(rk, dsa.idx_wk, x_in_va, rk.scratch.dsa_idx_k.va, m_tokens, 0, false);
+        const k_ln = abi.Hix2Mistral5LayerNormArgs{
+            .x_va = rk.scratch.dsa_idx_k.va,
+            .w_va = dsa.idx_k_norm_w_va,
+            .b_va = dsa.idx_k_norm_b_va,
+            .out_va = rk.scratch.dsa_idx_k.va,
+            .m_tokens = m_tokens,
+            .hidden_size = idx_hd,
+            .eps = mc.dsa_norm_eps,
+            .pad = 0,
+        };
+        try self.submitKernel(rk, rk.k.layernorm, .{ m_tokens, 1, 1 }, .{ 256, 1, 1 }, &k_ln);
+        try self.submitF16Mat(rk, dsa.idx_weights_proj, x_in_va, rk.scratch.dsa_idx_w.va, m_tokens, false);
+
+        var tok_off: u32 = 0;
+        const attn_scale: f32 = 1.0 / @sqrt(@as(f32, @floatFromInt(hd)));
+        const idx_scale: f32 = 1.0 / @sqrt(@as(f32, @floatFromInt(idx_hd * idx_nh)));
+
+        for (seqs, toks_per_seq) |sl, ts| {
+            const st = &sl.ranks[rk.rank];
+            const sm: u32 = @intCast(ts.len);
+            const kv_k_va = if (is_mtp) st.mtp_k_va else st.dsa_k_va[dsa_idx];
+            const kv_v_va = if (is_mtp) st.mtp_v_va else st.dsa_v_va[dsa_idx];
+            const kv_ik_va = if (is_mtp) st.mtp_idx_k_va else st.dsa_idx_k_va[dsa_idx];
+
+            const kvc = abi.Hix2Mistral5DsaKvCommitArgs{
+                .k_in_va = rk.scratch.dsa_k.va + @as(u64, tok_off) * hd * 2,
+                .v_in_va = rk.scratch.dsa_v.va + @as(u64, tok_off) * hd * 2,
+                .idx_k_in_va = rk.scratch.dsa_idx_k.va + @as(u64, tok_off) * idx_hd * 2,
+                .k_cache_va = kv_k_va,
+                .v_cache_va = kv_v_va,
+                .idx_k_cache_va = kv_ik_va,
+                .pos_ptr_va = st.pos_gpu_va,
+                .m_tokens = sm,
+                .head_dim = hd,
+                .idx_dim = idx_hd,
+                .max_seq_len = self.max_seq_len,
+            };
+            try self.submitKernel(rk, rk.k.dsa_kv_commit, .{ sm, (hd + 255) / 256, 1 }, .{ 256, 1, 1 }, &kvc);
+
+            const eff_end = sl.pos + sm;
+            const need_sparse = (eff_end > mc.dsa_topk);
+            const topk_va: u64 = if (need_sparse) (rk.scratch.dsa_topk_ids.va + @as(u64, tok_off) * mc.dsa_topk * 4) else 0;
+            if (need_sparse) {
+                const stride = if (is_decode) @min(self.max_seq_len, std.mem.alignForward(u32, eff_end, 4096)) else eff_end;
+                var off: u32 = 0;
+                while (off < sm) {
+                    const bm = @min(DSA_IDX_BATCH, sm - off);
+                    const sc_a = abi.Hix2Mistral5DsaIdxScoresArgs{
+                        .q_idx_va = rk.scratch.dsa_idx_q.va + @as(u64, tok_off + off) * idx_nh * idx_hd * 2,
+                        .w_proj_va = rk.scratch.dsa_idx_w.va + @as(u64, tok_off + off) * idx_nh * 2,
+                        .k_idx_cache_va = kv_ik_va,
+                        .scores_out_va = rk.scratch.dsa_idx_scores.va,
+                        .q_start_ptr_va = st.pos_gpu_va,
+                        .m_tokens = bm,
+                        .n_heads = idx_nh,
+                        .head_dim = idx_hd,
+                        .scores_stride = stride,
+                        .scale = idx_scale,
+                        .q_start_imm = sl.pos + off,
+                    };
+                    try self.submitKernel(rk, rk.k.dsa_idx_scores, .{ (stride + 3) / 4, bm, 1 }, .{ 128, 1, 1 }, &sc_a);
+
+                    const tk_a = abi.Hix2Mistral5DsaIdxTopkArgs{
+                        .scores_va = rk.scratch.dsa_idx_scores.va,
+                        .topk_ids_va = topk_va + @as(u64, off) * mc.dsa_topk * 4,
+                        .q_start_ptr_va = st.pos_gpu_va,
+                        .m_tokens = bm,
+                        .scores_stride = stride,
+                        .topk = mc.dsa_topk,
+                        .q_start_imm = sl.pos + off,
+                    };
+                    try self.submitKernel(rk, rk.k.dsa_idx_topk, .{ bm, 1, 1 }, .{ 256, 1, 1 }, &tk_a);
+                    off += bm;
+                }
+            }
+
+            if (is_decode) {
+                const splits: u32 = MAX_DSA_SPLITS;
+                const dec_a = abi.Hix2Mistral5DsaMqaDecodeArgs{
+                    .q_va = rk.scratch.dsa_q.va + @as(u64, tok_off) * dsa.n_q_local * hd * 2,
+                    .k_cache_va = kv_k_va,
+                    .v_cache_va = kv_v_va,
+                    .topk_ids_va = topk_va,
+                    .pos_ptr_va = st.pos_gpu_va,
+                    .partial_va = rk.scratch.dsa_partial.va,
+                    .lse_va = rk.scratch.dsa_lse.va,
+                    .m_tokens = sm,
+                    .n_q_heads = dsa.n_q_local,
+                    .head_dim = hd,
+                    .num_splits = splits,
+                    .topk = mc.dsa_topk,
+                    .scale = attn_scale,
+                    .pos_imm = sl.pos,
+                    .pad = 0,
+                };
+                try self.submitKernel(rk, rk.k.dsa_mqa_decode_splitk, .{ dsa.n_q_local, splits, sm }, .{ 64, 1, 1 }, &dec_a);
+                const red_a = abi.Hix2Mistral5DsaMqaReduceArgs{
+                    .partial_va = rk.scratch.dsa_partial.va,
+                    .lse_va = rk.scratch.dsa_lse.va,
+                    .out_va = rk.scratch.dsa_attn_out.va + @as(u64, tok_off) * dsa.n_q_local * hd * 2,
+                    .m_tokens = sm,
+                    .n_q_heads = dsa.n_q_local,
+                    .head_dim = hd,
+                    .num_splits = splits,
+                };
+                try self.submitKernel(rk, rk.k.dsa_mqa_reduce, .{ dsa.n_q_local, sm, 1 }, .{ 256, 1, 1 }, &red_a);
+            } else {
+                const pf_a = abi.Hix2Mistral5DsaMqaPrefillArgs{
+                    .q_va = rk.scratch.dsa_q.va + @as(u64, tok_off) * dsa.n_q_local * hd * 2,
+                    .k_cache_va = kv_k_va,
+                    .v_cache_va = kv_v_va,
+                    .topk_ids_va = topk_va,
+                    .out_va = rk.scratch.dsa_attn_out.va + @as(u64, tok_off) * dsa.n_q_local * hd * 2,
+                    .m_tokens = sm,
+                    .q_start_pos = sl.pos,
+                    .n_q_heads = dsa.n_q_local,
+                    .head_dim = hd,
+                    .topk = mc.dsa_topk,
+                    .scale = attn_scale,
+                };
+                try self.submitKernel(rk, rk.k.dsa_mqa_prefill, .{ dsa.n_q_local, sm, 1 }, .{ 64, 1, 1 }, &pf_a);
+            }
+            tok_off += sm;
+        }
+        try self.submitMat(rk, dsa.wo, rk.scratch.dsa_attn_out.va, out_va, m_tokens, dsa.wo_col_off, false);
+    }
+
+    fn submitShortcutMoe(
+        self: *Runner,
+        moe: types.ShortcutMoeWeights,
+        shortcut_in_va: []const u64,
+        ffn_in_va: []const u64,
+        m_tokens: u32,
+        shared_out_va: []const u64,
+        routed_out_va: []const u64,
+    ) !void {
+        const w = self.ranks.len;
+        const mc0 = &self.ranks[0].w.mc;
+        const n_exp = mc0.n_routed_experts;
+        const top_k = mc0.num_experts_per_tok;
+        const l_lat = mc0.moe_latent_dim;
+        const H = mc0.hidden_size;
+        const pairs = m_tokens * top_k;
+
+        for (self.ranks, 0..) |*rk, ri| {
+            // 1) Shared expert on ffn_in: w1 -> clampedReLU^2 -> w2
+            try self.submitMat(rk, moe.shared_w1, ffn_in_va[ri], rk.scratch.ffn_h.va, m_tokens, 0, false);
+            const act_sh = abi.Hix2Mistral5ActArgs{
+                .x_va = rk.scratch.ffn_h.va,
+                .out_va = rk.scratch.ffn_h.va,
+                .n_elems = m_tokens * moe.shared_inter_local,
+                .clamp_scale = mc0.squared_relu_clamp_scale,
+            };
+            try self.submitKernel(rk, rk.k.clamped_relu2, .{ (act_sh.n_elems + 255) / 256, 1, 1 }, .{ 256, 1, 1 }, &act_sh);
+            try self.submitMat(rk, moe.shared_w2, rk.scratch.ffn_h.va, shared_out_va[ri], m_tokens, moe.shared_w2_col_off, false);
+
+            // 2) Router + down_proj on shortcut_in
+            try self.submitF16Mat(rk, moe.gate, shortcut_in_va[ri], rk.scratch.moe_gate_logits.va, m_tokens, false);
+            const ra = abi.Hix2Mistral5RouterArgs{
+                .logits_va = rk.scratch.moe_gate_logits.va,
+                .biases_va = moe.router_biases_va,
+                .ids_va = rk.scratch.moe_ids.va,
+                .weights_va = rk.scratch.moe_wts.va,
+                .m_tokens = m_tokens,
+                .num_experts = n_exp,
+                .top_k = top_k,
+                .routed_scale = mc0.routed_scaling_factor,
+            };
+            try self.submitKernel(rk, rk.k.sigmoid_topk_route, .{ m_tokens, 1, 1 }, .{ 256, 1, 1 }, &ra);
+            try self.submitMat(rk, moe.routed_down, shortcut_in_va[ri], rk.scratch.moe_latent.va, m_tokens, 0, false);
+
+            // 3) Routed Experts (HI2 v6 or MXFP4)
+            switch (moe.experts) {
+                .hi2v6 => |eb| {
+                    try self.quantizeInputFwht(rk, rk.scratch.moe_latent.va, m_tokens, l_lat, 0);
+                    if (m_tokens <= 8 and pairs <= 128) {
+                        const ga = abi.Hix2Qwen4MoeGroupSmallMArgs{
+                            .router_ids_va = rk.scratch.moe_ids.va,
+                            .groups_va = rk.scratch.moe_groups.va,
+                            .num_uniq_va = rk.scratch.moe_num_uniq.va,
+                            .pairs = pairs,
+                            .top_k = top_k,
+                            .expert_mod = n_exp,
+                            .pad = 2,
+                        };
+                        try self.submitKernel(rk, rk.k.qwen4_moe_group_small_m.?, .{ 1, 1, 1 }, .{ 64, 1, 1 }, &ga);
+
+                        const g1 = abi.Hix2V5GemvA8GroupedArgs{
+                            .x_i8_va = rk.scratch.x_i8.va,
+                            .x_sc_va = rk.scratch.x_sc.va,
+                            .desc_va = eb.w1_descs_va,
+                            .groups_va = rk.scratch.moe_groups.va,
+                            .num_uniq_va = rk.scratch.moe_num_uniq.va,
+                            .out_va = rk.scratch.moe_slot_w1.va,
+                            .out_stride = eb.w1_rows_local,
+                            .out_f32 = 0,
+                            .use_slc = 1,
+                            .x_is_pid = 0,
+                        };
+                        const w1_blk: u32 = if ((eb.w1_desc0.flags & abi.HIX2_HI2V6_FLAG_SOA) != 0) 128 else 256;
+                        try self.submitKernel(rk, rk.k.v6_gemv_a8_grouped.?, .{ (eb.w1_rows_local + 15) / 16, pairs, 1 }, .{ w1_blk, 1, 1 }, &g1);
+
+                        const act_m = abi.Hix2Mistral5ActArgs{
+                            .x_va = rk.scratch.moe_slot_w1.va,
+                            .out_va = rk.scratch.moe_slot_w1.va,
+                            .n_elems = pairs * eb.w1_rows_local,
+                            .clamp_scale = mc0.squared_relu_clamp_scale,
+                        };
+                        try self.submitKernel(rk, rk.k.clamped_relu2, .{ (act_m.n_elems + 255) / 256, 1, 1 }, .{ 256, 1, 1 }, &act_m);
+                        try self.quantizeInputFwht(rk, rk.scratch.moe_slot_w1.va, pairs, eb.w2_cols_local, eb.w2_col_off);
+
+                        const g2 = abi.Hix2V5GemvA8GroupedArgs{
+                            .x_i8_va = rk.scratch.x_i8.va,
+                            .x_sc_va = rk.scratch.x_sc.va,
+                            .desc_va = eb.w2_descs_va,
+                            .groups_va = rk.scratch.moe_groups.va,
+                            .num_uniq_va = rk.scratch.moe_num_uniq.va,
+                            .out_va = rk.scratch.moe_slot_w2.va,
+                            .out_stride = eb.w2_rows,
+                            .out_f32 = 0,
+                            .use_slc = 1,
+                            .x_is_pid = 1,
+                        };
+                        const w2_blk: u32 = if ((eb.w2_desc0.flags & abi.HIX2_HI2V6_FLAG_SOA) != 0) 128 else 256;
+                        try self.submitKernel(rk, rk.k.v6_gemv_a8_grouped.?, .{ (eb.w2_rows + 15) / 16, pairs, 1 }, .{ w2_blk, 1, 1 }, &g2);
+                    } else {
+                        const tile_bm: u32 = if (m_tokens >= 32) 64 else 16;
+                        const sa = abi.Hix2MoeSortTilesArgs{
+                            .router_ids_va = rk.scratch.moe_ids.va,
+                            .sorted_ids_va = rk.scratch.moe_sorted_ids.va,
+                            .cta_info_va = rk.scratch.moe_cta_info.va,
+                            .num_ctas_va = rk.scratch.moe_n_cta.va,
+                            .m_tokens = m_tokens,
+                            .top_k = top_k,
+                            .expert_mod = n_exp,
+                            .tile_bm = tile_bm,
+                        };
+                        try self.submitKernel(rk, rk.k.qwen4_moe_sort_tiles_1cta.?, .{ 1, 1, 1 }, .{ 256, 1, 1 }, &sa);
+
+                        const max_ctas: u32 = @min(pairs, n_exp) + (pairs + tile_bm - 1) / tile_bm;
+                        const mm1 = abi.Hix2V5GemmA8Args{
+                            .x_i8_va = rk.scratch.x_i8.va,
+                            .x_sc_va = rk.scratch.x_sc.va,
+                            .sorted_ids_va = rk.scratch.moe_sorted_ids.va,
+                            .cta_info_va = rk.scratch.moe_cta_info.va,
+                            .num_ctas_va = rk.scratch.moe_n_cta.va,
+                            .descs_va = eb.w1_descs_va,
+                            .out_va = rk.scratch.moe_slot_w1.va,
+                            .pairs = pairs,
+                            .x_src_div = top_k,
+                            .out_stride = eb.w1_rows_local,
+                            .expert_mod = n_exp,
+                            .out_f32 = 0,
+                            .split_k = 0,
+                        };
+                        const gk1 = if (tile_bm == 64) rk.k.v6_gemm_a8_bm64.? else rk.k.v6_gemm_a8_bm16.?;
+                        const nt: u32 = if (tile_bm == 64 or !rk.is_rdna2) 128 else 64;
+                        try self.submitKernel(rk, gk1, .{ max_ctas, (eb.w1_rows_local + 15) / 16, 1 }, .{ nt, 1, 1 }, &mm1);
+
+                        const act_m = abi.Hix2Mistral5ActArgs{
+                            .x_va = rk.scratch.moe_slot_w1.va,
+                            .out_va = rk.scratch.moe_slot_w1.va,
+                            .n_elems = pairs * eb.w1_rows_local,
+                            .clamp_scale = mc0.squared_relu_clamp_scale,
+                        };
+                        try self.submitKernel(rk, rk.k.clamped_relu2, .{ (act_m.n_elems + 255) / 256, 1, 1 }, .{ 256, 1, 1 }, &act_m);
+                        try self.quantizeInputFwht(rk, rk.scratch.moe_slot_w1.va, pairs, eb.w2_cols_local, eb.w2_col_off);
+
+                        const mm2 = abi.Hix2V5GemmA8Args{
+                            .x_i8_va = rk.scratch.x_i8.va,
+                            .x_sc_va = rk.scratch.x_sc.va,
+                            .sorted_ids_va = rk.scratch.moe_sorted_ids.va,
+                            .cta_info_va = rk.scratch.moe_cta_info.va,
+                            .num_ctas_va = rk.scratch.moe_n_cta.va,
+                            .descs_va = eb.w2_descs_va,
+                            .out_va = rk.scratch.moe_slot_w2.va,
+                            .pairs = pairs,
+                            .x_src_div = 1,
+                            .out_stride = eb.w2_rows,
+                            .expert_mod = n_exp,
+                            .out_f32 = 0,
+                            .split_k = 0,
+                        };
+                        try self.submitKernel(rk, gk1, .{ max_ctas, (eb.w2_rows + 15) / 16, 1 }, .{ nt, 1, 1 }, &mm2);
+                    }
+                    const red = abi.Hix2Mistral5MoeReduceArgs{
+                        .slot_out_va = rk.scratch.moe_slot_w2.va,
+                        .weights_va = rk.scratch.moe_wts.va,
+                        .out_va = rk.scratch.moe_latent.va,
+                        .m_tokens = m_tokens,
+                        .top_k = top_k,
+                        .dim = l_lat,
+                        .mul_weights = 1,
+                    };
+                    try self.submitKernel(rk, rk.k.moe_weighted_reduce, .{ m_tokens, (l_lat + 255) / 256, 1 }, .{ 256, 1, 1 }, &red);
+                },
+                .mxfp4 => |eb| {
+                    const use_gemv = (m_tokens <= 8);
+                    const bm: u32 = if (use_gemv) 4 else 32;
+                    const sa = abi.Hix2Mistral5MoeSortArgs{
+                        .router_ids_va = rk.scratch.moe_ids.va,
+                        .sorted_ids_va = rk.scratch.moe_sorted_ids.va,
+                        .expert_ids_va = rk.scratch.moe_expert_ids.va,
+                        .num_tokens_post_padded_va = rk.scratch.moe_n_pad.va,
+                        .m_tokens = m_tokens,
+                        .top_k = top_k,
+                        .num_experts = n_exp,
+                        .tile_bm = bm,
+                    };
+                    try self.submitKernel(rk, rk.k.mxfp_moe_sort_1cta, .{ 1, 1, 1 }, .{ 256, 1, 1 }, &sa);
+
+                    const max_blks: u32 = @min(pairs, n_exp) + (pairs + bm - 1) / bm;
+                    const m1 = abi.Hix2Mxfp4MoeArgs{
+                        .a_va = rk.scratch.moe_latent.va,
+                        .a_scale_va = 0,
+                        .b_q_va = eb.w1_q4_va,
+                        .b_scale_va = eb.w1_sc_va,
+                        .c_va = rk.scratch.moe_slot_w1.va,
+                        .sorted_token_ids_va = rk.scratch.moe_sorted_ids.va,
+                        .expert_ids_va = rk.scratch.moe_expert_ids.va,
+                        .num_tokens_post_padded_va = rk.scratch.moe_n_pad.va,
+                        .topk_weights_va = 0,
+                        .size_m = m_tokens,
+                        .size_n = eb.w1_rows_local,
+                        .size_k = eb.w1_cols,
+                        .top_k = top_k,
+                        .num_experts = n_exp,
+                        .expert_weight_stride = eb.w1_q_stride_u32,
+                        .expert_scales_stride = eb.w1_sc_stride,
+                        .mul_topk_weight = 0,
+                        .output_topk = 0,
+                        .out_f32 = 0,
+                        .use_slc = 1,
+                    };
+                    if (use_gemv) {
+                        try self.submitKernel(rk, rk.k.mxfp4_moe_gemv_f16, .{ (eb.w1_rows_local + 1) / 2, max_blks, 1 }, .{ 64, 1, 1 }, &m1);
+                    } else {
+                        try self.submitKernel(rk, rk.k.mxfp4_moe_gemm_f16, .{ (eb.w1_rows_local + 63) / 64, max_blks, 1 }, .{ 128, 1, 1 }, &m1);
+                    }
+
+                    const act_m = abi.Hix2Mistral5ActArgs{
+                        .x_va = rk.scratch.moe_slot_w1.va,
+                        .out_va = rk.scratch.moe_slot_w1.va,
+                        .n_elems = pairs * eb.w1_rows_local,
+                        .clamp_scale = mc0.squared_relu_clamp_scale,
+                    };
+                    try self.submitKernel(rk, rk.k.clamped_relu2, .{ (act_m.n_elems + 255) / 256, 1, 1 }, .{ 256, 1, 1 }, &act_m);
+
+                    const m2 = abi.Hix2Mxfp4MoeArgs{
+                        .a_va = rk.scratch.moe_slot_w1.va,
+                        .a_scale_va = 0,
+                        .b_q_va = eb.w2_q4_va,
+                        .b_scale_va = eb.w2_sc_va,
+                        .c_va = rk.scratch.moe_slot_w2.va,
+                        .sorted_token_ids_va = rk.scratch.moe_sorted_ids.va,
+                        .expert_ids_va = rk.scratch.moe_expert_ids.va,
+                        .num_tokens_post_padded_va = rk.scratch.moe_n_pad.va,
+                        .topk_weights_va = rk.scratch.moe_wts.va,
+                        .size_m = pairs,
+                        .size_n = eb.w2_rows,
+                        .size_k = eb.w2_cols_local,
+                        .top_k = 1,
+                        .num_experts = n_exp,
+                        .expert_weight_stride = eb.w2_q_stride_u32,
+                        .expert_scales_stride = eb.w2_sc_stride,
+                        .mul_topk_weight = 1,
+                        .output_topk = 0,
+                        .out_f32 = 0,
+                        .use_slc = 1,
+                    };
+                    if (use_gemv) {
+                        try self.submitKernel(rk, rk.k.mxfp4_moe_gemv_f16, .{ (eb.w2_rows + 1) / 2, max_blks, 1 }, .{ 64, 1, 1 }, &m2);
+                    } else {
+                        try self.submitKernel(rk, rk.k.mxfp4_moe_gemm_f16, .{ (eb.w2_rows + 63) / 64, max_blks, 1 }, .{ 128, 1, 1 }, &m2);
+                    }
+
+                    const red = abi.Hix2Mistral5MoeReduceArgs{
+                        .slot_out_va = rk.scratch.moe_slot_w2.va,
+                        .weights_va = rk.scratch.moe_wts.va,
+                        .out_va = rk.scratch.moe_latent.va,
+                        .m_tokens = m_tokens,
+                        .top_k = top_k,
+                        .dim = l_lat,
+                        .mul_weights = 0,
+                    };
+                    try self.submitKernel(rk, rk.k.moe_weighted_reduce, .{ m_tokens, (l_lat + 255) / 256, 1 }, .{ 256, 1, 1 }, &red);
+                },
+            }
+        }
+
+        // AllReduce latent [M, 768] + AllReduce shared_out [M, 3072], then norm + routed_up
+        if (w > 1) {
+            try self.allReduceF16(struct {
+                fn f(rk: *RankState) u64 {
+                    return rk.scratch.moe_latent.va;
+                }
+            }.f, @as(usize, m_tokens) * l_lat);
+
+            var sh_vas: [abi.HIX2_TP_MAX_WORLD]u64 = undefined;
+            for (0..w) |ri| sh_vas[ri] = shared_out_va[ri];
+            try self.tp_group.?.allReduceF16Async(sh_vas[0..w], sh_vas[0..w], @as(usize, m_tokens) * H, self.tp_queues[0..w]);
+        }
+
+        for (self.ranks, 0..) |*rk, ri| {
+            const rn = abi.Hix2Mistral5RmsNormAddArgs{
+                .x_va = rk.scratch.moe_latent.va,
+                .add0_va = 0,
+                .add1_va = 0,
+                .norm_w_va = moe.routed_norm_va,
+                .out_res_va = 0,
+                .out_norm_va = rk.scratch.moe_latent.va,
+                .m_tokens = m_tokens,
+                .hidden_size = l_lat,
+                .eps = mc0.rms_norm_eps,
+                .pad = 0,
+            };
+            try self.submitKernel(rk, rk.k.rmsnorm_add, .{ m_tokens, 1, 1 }, .{ 256, 1, 1 }, &rn);
+            try self.submitMat(rk, moe.routed_up, rk.scratch.moe_latent.va, routed_out_va[ri], m_tokens, 0, false);
+        }
+    }
+
+    pub fn forwardTokens(
+        self: *Runner,
+        seqs: []const *types.SeqSlot,
+        toks_per_seq: []const []const u32,
+        is_decode: bool,
+        want_logits: bool,
+        capture_sink: ?*aql_graph.GraphCaptureSink,
+    ) !void {
+        const w = self.ranks.len;
+        const mc0 = &self.ranks[0].w.mc;
+        const H = mc0.hidden_size;
+        const S = mc0.wide_residual_streams;
+
+        var m_tokens: u32 = 0;
+        for (toks_per_seq) |ts| m_tokens += @intCast(ts.len);
+        if (m_tokens == 0 or m_tokens > self.max_m) return error.InvalidBatchSize;
+
+        var flat_toks: [2048]u32 = undefined;
+        var flat_heap: ?[]u32 = null;
+        defer if (flat_heap) |fh| self.allocator.free(fh);
+        const flat_slice = if (m_tokens <= flat_toks.len) flat_toks[0..m_tokens] else blk_ft: {
+            flat_heap = try self.allocator.alloc(u32, m_tokens);
+            break :blk_ft flat_heap.?;
+        };
+        var cursor: usize = 0;
+        for (toks_per_seq) |ts| {
+            @memcpy(flat_slice[cursor..][0..ts.len], ts);
+            cursor += ts.len;
+        }
+
+        // Upload tokens and pos_gpu per sequence before graph capture/replay
+        for (self.ranks) |*rk| {
+            try self.device.copyH2D(rk.arena_scratch.buf, rk.scratch.tok_ids.offset, std.mem.sliceAsBytes(flat_slice));
+            for (seqs) |sl| {
+                const st = &sl.ranks[rk.rank];
+                try self.device.copyH2D(rk.arena_kv.buf, st.pos_gpu_va - rk.arena_kv.buf.va, std.mem.asBytes(&sl.pos));
+            }
+        }
+
+        var active_graph_ent: ?*GraphEntry = null;
+        if (capture_sink != null and is_decode and seqs.len >= 1) {
+            var max_pos: u32 = 0;
+            for (seqs, toks_per_seq) |sl, ts| {
+                max_pos = @max(max_pos, sl.pos + @as(u32, @intCast(ts.len)));
+            }
+            const sparse_flag: u8 = if (max_pos > mc0.dsa_topk) 1 else 0;
+            const idx_bucket: u32 = if (sparse_flag != 0) @min(self.max_seq_len, std.mem.alignForward(u32, max_pos, 4096)) else 0;
+            const sbk = computeSeqAndBankKey(seqs);
+            const gkey = GraphKey{
+                .seq_key = sbk.seq_key,
+                .n_seqs = @intCast(seqs.len),
+                .m_tokens = m_tokens,
+                .sparse_idx = sparse_flag,
+                .bank_key = sbk.bank_key,
+                .banked_gdp = if (seqs.len == 1 and m_tokens > 1) 1 else 0,
+                .num_splits = MAX_DSA_SPLITS,
+                .idx_bucket = idx_bucket,
+            };
+            for (self.graphs.items) |*ge| {
+                if (std.meta.eql(ge.key, gkey)) {
+                    try capture_sink.?.validateBeforeReplay(&ge.graphs[0]);
+                    for (0..w) |ri| {
+                        try self.device.replayGraph(self.ranks[ri].q, &ge.graphs[ri], null);
+                    }
+                    _ = try capture_sink.?.markReplayed(&ge.graphs[0], false);
+                    return;
+                }
+            }
+            try self.graphs.append(self.allocator, .{ .key = gkey, .graphs = undefined, .n_ranks = @intCast(w) });
+            const new_ent = &self.graphs.items[self.graphs.items.len - 1];
+            active_graph_ent = new_ent;
+            for (0..w) |ri| {
+                new_ent.graphs[ri] = try hal.AqlGraph.init(self.allocator, self.device, self.ranks[ri].dev_idx, 128 * 1024);
+                try self.device.beginGraphCapture(self.ranks[ri].q, &new_ent.graphs[ri]);
+            }
+            capture_sink.?.markCaptureStart(&new_ent.graphs[0]);
+        }
+
+        // 1) Initialize wide residual streams from tok_embeddings
+        for (self.ranks) |*rk| {
+            const ea = abi.Hix2Mistral5WideEmbedArgs{
+                .tokens_va = rk.scratch.tok_ids.va,
+                .emb_va = rk.w.tok_embeddings.va,
+                .streams_va = rk.scratch.streams.va,
+                .m_tokens = m_tokens,
+                .hidden_size = H,
+                .num_streams = S,
+                .pad = 0,
+            };
+            try self.submitKernel(rk, rk.k.wide_embed_init, .{ m_tokens, (H + 255) / 256, 1 }, .{ 256, 1, 1 }, &ea);
+        }
+
+        var x_in_vas: [abi.HIX2_TP_MAX_WORLD]u64 = undefined;
+        var sc_in_vas: [abi.HIX2_TP_MAX_WORLD]u64 = undefined;
+        var sh_out_vas: [abi.HIX2_TP_MAX_WORLD]u64 = undefined;
+        var rt_out_vas: [abi.HIX2_TP_MAX_WORLD]u64 = undefined;
+        for (0..w) |ri| {
+            x_in_vas[ri] = self.ranks[ri].scratch.x_in.va;
+            sc_in_vas[ri] = self.ranks[ri].scratch.shortcut_in.va;
+            sh_out_vas[ri] = self.ranks[ri].scratch.moe_shared_out.va;
+            rt_out_vas[ri] = self.ranks[ri].scratch.moe_routed_out.va;
+        }
+
+        // 2) Execute all populated hybrid blocks
+        for (self.ranks[0].w.blocks, 0..) |_, bi| {
+            const blk0 = self.ranks[0].w.blocks[bi];
+
+            // Shortcut MoE pre-read MUST execute before attention/GDP mixer mutates streams!
+            if (blk0.moe) |moe0| {
+                for (self.ranks) |*rk| {
+                    const b_rk = &rk.w.blocks[bi];
+                    const wr_sc = abi.Hix2Mistral5WideReadNormArgs{
+                        .streams_va = rk.scratch.streams.va,
+                        .read_logit_va = b_rk.moe.?.shortcut_read_va,
+                        .norm_w_va = b_rk.moe.?.shortcut_norm_va,
+                        .out_va = rk.scratch.shortcut_in.va,
+                        .m_tokens = m_tokens,
+                        .hidden_size = H,
+                        .num_streams = S,
+                        .eps = mc0.rms_norm_eps,
+                    };
+                    try self.submitKernel(rk, rk.k.wide_read_rmsnorm, .{ m_tokens, 1, 1 }, .{ 256, 1, 1 }, &wr_sc);
+                }
+                _ = moe0;
+            }
+
+            switch (blk0.attn_kind) {
+                .gdp => {
+                    for (self.ranks) |*rk| {
+                        const g = rk.w.blocks[bi].gdp.?;
+                        const wr = abi.Hix2Mistral5WideReadNormArgs{
+                            .streams_va = rk.scratch.streams.va,
+                            .read_logit_va = g.conn_read_va,
+                            .norm_w_va = g.attn_norm_va,
+                            .out_va = rk.scratch.x_in.va,
+                            .m_tokens = m_tokens,
+                            .hidden_size = H,
+                            .num_streams = S,
+                            .eps = mc0.rms_norm_eps,
+                        };
+                        try self.submitKernel(rk, rk.k.wide_read_rmsnorm, .{ m_tokens, 1, 1 }, .{ 256, 1, 1 }, &wr);
+
+                        try self.submitMat(rk, g.wq, rk.scratch.x_in.va, rk.scratch.gdp_q.va, m_tokens, 0, false);
+                        const q_reused = (rk.w.quant_mode == .hi2_v6);
+                        try self.submitMat(rk, g.wk, rk.scratch.x_in.va, rk.scratch.gdp_k.va, m_tokens, 0, q_reused);
+                        try self.submitMat(rk, g.wv, rk.scratch.x_in.va, rk.scratch.gdp_v.va, m_tokens, 0, q_reused);
+                        try self.submitMat(rk, g.wo_gate, rk.scratch.x_in.va, rk.scratch.gdp_z.va, m_tokens, 0, q_reused);
+                        try self.submitF16Mat(rk, g.w_decay, rk.scratch.x_in.va, rk.scratch.gdp_a.va, m_tokens, false);
+                        try self.submitF16Mat(rk, g.w_beta, rk.scratch.x_in.va, rk.scratch.gdp_b.va, m_tokens, false);
+
+                        const q_ch = g.n_heads_local * 128;
+                        const k_ch = g.n_heads_local * 3 * 128;
+                        const v_ch = g.n_heads_local * 3 * 64;
+
+                        const use_banked = (seqs.len == 1 and m_tokens > 1 and is_decode);
+                        // Note: batched decode with multiple sequences runs per-slot GDP conv & recurrence
+                        var tok_off: u32 = 0;
+                        for (seqs, toks_per_seq) |sl, ts| {
+                            const st = &sl.ranks[rk.rank];
+                            const sm: u32 = @intCast(ts.len);
+                            const gi = blk0.gdp_idx;
+                            const bk = sl.active_bank;
+
+                            if (use_banked) {
+                                var cq_b = abi.Hix2Mistral5GdpConvBankedArgs{
+                                    .qkv_io_va = rk.scratch.gdp_q.va,
+                                    .conv_w_va = g.q_conv1d_va,
+                                    .conv_state_bank_vas = @splat(0),
+                                    .m_tokens = sm,
+                                    .channels = q_ch,
+                                    .base_bank = bk,
+                                    .num_banks = types.GDP_BANKS,
+                                };
+                                var ck_b = abi.Hix2Mistral5GdpConvBankedArgs{
+                                    .qkv_io_va = rk.scratch.gdp_k.va,
+                                    .conv_w_va = g.k_conv1d_va,
+                                    .conv_state_bank_vas = @splat(0),
+                                    .m_tokens = sm,
+                                    .channels = k_ch,
+                                    .base_bank = bk,
+                                    .num_banks = types.GDP_BANKS,
+                                };
+                                var cv_b = abi.Hix2Mistral5GdpConvBankedArgs{
+                                    .qkv_io_va = rk.scratch.gdp_v.va,
+                                    .conv_w_va = g.v_conv1d_va,
+                                    .conv_state_bank_vas = @splat(0),
+                                    .m_tokens = sm,
+                                    .channels = v_ch,
+                                    .base_bank = bk,
+                                    .num_banks = types.GDP_BANKS,
+                                };
+                                var gs_b = abi.Hix2Mistral5GdpStepBankedArgs{
+                                    .q_va = rk.scratch.gdp_q.va,
+                                    .k_va = rk.scratch.gdp_k.va,
+                                    .v_va = rk.scratch.gdp_v.va,
+                                    .a_va = rk.scratch.gdp_a.va,
+                                    .b_va = rk.scratch.gdp_b.va,
+                                    .a_log_va = g.a_log_va,
+                                    .dt_bias_va = g.dt_bias_va,
+                                    .z_va = rk.scratch.gdp_z.va,
+                                    .norm_w_va = g.o_norm_va,
+                                    .state_bank_vas = @splat(0),
+                                    .out_va = rk.scratch.gdp_out.va,
+                                    .m_tokens = sm,
+                                    .num_heads = g.n_heads_local,
+                                    .l2_eps = mc0.dsa_norm_eps,
+                                    .norm_eps = mc0.rms_norm_eps,
+                                    .q_scale = 1.0 / @sqrt(@as(f32, @floatFromInt(mc0.gdp_qk_head_dim))),
+                                    .base_bank = bk,
+                                    .num_banks = types.GDP_BANKS,
+                                    .pad = 0,
+                                };
+                                for (0..types.GDP_BANKS) |bi_b| {
+                                    cq_b.conv_state_bank_vas[bi_b] = st.gdp_conv_q_banks[gi][bi_b];
+                                    ck_b.conv_state_bank_vas[bi_b] = st.gdp_conv_k_banks[gi][bi_b];
+                                    cv_b.conv_state_bank_vas[bi_b] = st.gdp_conv_v_banks[gi][bi_b];
+                                    gs_b.state_bank_vas[bi_b] = st.gdp_state_banks[gi][bi_b];
+                                }
+                                try self.submitKernel(rk, rk.k.gdp_conv4_silu_banked, .{ (q_ch + 255) / 256, 1, 1 }, .{ 256, 1, 1 }, &cq_b);
+                                try self.submitKernel(rk, rk.k.gdp_conv4_silu_banked, .{ (k_ch + 255) / 256, 1, 1 }, .{ 256, 1, 1 }, &ck_b);
+                                try self.submitKernel(rk, rk.k.gdp_conv4_silu_banked, .{ (v_ch + 255) / 256, 1, 1 }, .{ 256, 1, 1 }, &cv_b);
+                                try self.submitKernel(rk, rk.k.gdp_step_banked, .{ g.n_heads_local, 1, 1 }, .{ 128, 1, 1 }, &gs_b);
+                            } else {
+                                const cq = abi.Hix2Mistral5GdpConvArgs{
+                                    .qkv_io_va = rk.scratch.gdp_q.va + @as(u64, tok_off) * q_ch * 2,
+                                    .conv_w_va = g.q_conv1d_va,
+                                    .conv_state_io_va = st.gdp_conv_q_banks[gi][bk],
+                                    .m_tokens = sm,
+                                    .channels = q_ch,
+                                    .update_state = 1,
+                                    .pad = 0,
+                                };
+                                try self.submitKernel(rk, rk.k.gdp_conv4_silu, .{ (q_ch + 255) / 256, 1, 1 }, .{ 256, 1, 1 }, &cq);
+
+                                const ck = abi.Hix2Mistral5GdpConvArgs{
+                                    .qkv_io_va = rk.scratch.gdp_k.va + @as(u64, tok_off) * k_ch * 2,
+                                    .conv_w_va = g.k_conv1d_va,
+                                    .conv_state_io_va = st.gdp_conv_k_banks[gi][bk],
+                                    .m_tokens = sm,
+                                    .channels = k_ch,
+                                    .update_state = 1,
+                                    .pad = 0,
+                                };
+                                try self.submitKernel(rk, rk.k.gdp_conv4_silu, .{ (k_ch + 255) / 256, 1, 1 }, .{ 256, 1, 1 }, &ck);
+
+                                const cv = abi.Hix2Mistral5GdpConvArgs{
+                                    .qkv_io_va = rk.scratch.gdp_v.va + @as(u64, tok_off) * v_ch * 2,
+                                    .conv_w_va = g.v_conv1d_va,
+                                    .conv_state_io_va = st.gdp_conv_v_banks[gi][bk],
+                                    .m_tokens = sm,
+                                    .channels = v_ch,
+                                    .update_state = 1,
+                                    .pad = 0,
+                                };
+                                try self.submitKernel(rk, rk.k.gdp_conv4_silu, .{ (v_ch + 255) / 256, 1, 1 }, .{ 256, 1, 1 }, &cv);
+
+                                const gs_a = abi.Hix2Mistral5GdpStepArgs{
+                                    .q_va = rk.scratch.gdp_q.va + @as(u64, tok_off) * q_ch * 2,
+                                    .k_va = rk.scratch.gdp_k.va + @as(u64, tok_off) * k_ch * 2,
+                                    .v_va = rk.scratch.gdp_v.va + @as(u64, tok_off) * v_ch * 2,
+                                    .a_va = rk.scratch.gdp_a.va + @as(u64, tok_off) * g.n_heads_local * 2,
+                                    .b_va = rk.scratch.gdp_b.va + @as(u64, tok_off) * g.n_heads_local * 3 * 2,
+                                    .a_log_va = g.a_log_va,
+                                    .dt_bias_va = g.dt_bias_va,
+                                    .z_va = rk.scratch.gdp_z.va + @as(u64, tok_off) * g.n_heads_local * 64 * 2,
+                                    .norm_w_va = g.o_norm_va,
+                                    .state_io_va = st.gdp_state_banks[gi][bk],
+                                    .out_va = rk.scratch.gdp_out.va + @as(u64, tok_off) * g.n_heads_local * 64 * 2,
+                                    .m_tokens = sm,
+                                    .num_heads = g.n_heads_local,
+                                    .l2_eps = mc0.dsa_norm_eps,
+                                    .norm_eps = mc0.rms_norm_eps,
+                                    .q_scale = 1.0 / @sqrt(@as(f32, @floatFromInt(mc0.gdp_qk_head_dim))),
+                                    .update_state = 1,
+                                };
+                                try self.submitKernel(rk, rk.k.gdp_step, .{ g.n_heads_local, 1, 1 }, .{ 128, 1, 1 }, &gs_a);
+                            }
+                            tok_off += sm;
+                        }
+                        try self.submitMat(rk, g.wo, rk.scratch.gdp_out.va, rk.scratch.moe_shared_out.va, m_tokens, g.wo_col_off, false);
+                    }
+                    try self.allReduceF16(struct {
+                        fn f(rk: *RankState) u64 {
+                            return rk.scratch.moe_shared_out.va;
+                        }
+                    }.f, @as(usize, m_tokens) * H);
+                    for (self.ranks) |*rk| {
+                        const g = rk.w.blocks[bi].gdp.?;
+                        const ww = abi.Hix2Mistral5WideWriteArgs{
+                            .streams_va = rk.scratch.streams.va,
+                            .y0_va = rk.scratch.moe_shared_out.va,
+                            .y1_va = 0,
+                            .ret_logit_va = g.conn_ret_va,
+                            .write_logit_va = g.conn_write_va,
+                            .m_tokens = m_tokens,
+                            .hidden_size = H,
+                            .num_streams = S,
+                            .max_forget = mc0.wide_residual_max_forget,
+                        };
+                        try self.submitKernel(rk, rk.k.wide_write, .{ m_tokens, (H + 255) / 256, 1 }, .{ 256, 1, 1 }, &ww);
+                    }
+                },
+                .dsa => {
+                    for (self.ranks) |*rk| {
+                        const d = rk.w.blocks[bi].dsa.?;
+                        const wr = abi.Hix2Mistral5WideReadNormArgs{
+                            .streams_va = rk.scratch.streams.va,
+                            .read_logit_va = d.conn_read_va,
+                            .norm_w_va = d.attn_norm_va,
+                            .out_va = rk.scratch.x_in.va,
+                            .m_tokens = m_tokens,
+                            .hidden_size = H,
+                            .num_streams = S,
+                            .eps = mc0.rms_norm_eps,
+                        };
+                        try self.submitKernel(rk, rk.k.wide_read_rmsnorm, .{ m_tokens, 1, 1 }, .{ 256, 1, 1 }, &wr);
+                        try self.submitDsaAttention(rk, d, blk0.dsa_idx, rk.scratch.x_in.va, seqs, toks_per_seq, m_tokens, is_decode, false, rk.scratch.moe_shared_out.va);
+                    }
+                    try self.allReduceF16(struct {
+                        fn f(rk: *RankState) u64 {
+                            return rk.scratch.moe_shared_out.va;
+                        }
+                    }.f, @as(usize, m_tokens) * H);
+                    for (self.ranks) |*rk| {
+                        const d = rk.w.blocks[bi].dsa.?;
+                        const ww = abi.Hix2Mistral5WideWriteArgs{
+                            .streams_va = rk.scratch.streams.va,
+                            .y0_va = rk.scratch.moe_shared_out.va,
+                            .y1_va = 0,
+                            .ret_logit_va = d.conn_ret_va,
+                            .write_logit_va = d.conn_write_va,
+                            .m_tokens = m_tokens,
+                            .hidden_size = H,
+                            .num_streams = S,
+                            .max_forget = mc0.wide_residual_max_forget,
+                        };
+                        try self.submitKernel(rk, rk.k.wide_write, .{ m_tokens, (H + 255) / 256, 1 }, .{ 256, 1, 1 }, &ww);
+                    }
+                },
+                .none => {},
+            }
+
+            switch (blk0.ffn_kind) {
+                .dense => {
+                    for (self.ranks) |*rk| {
+                        const dn = rk.w.blocks[bi].dense.?;
+                        const wr = abi.Hix2Mistral5WideReadNormArgs{
+                            .streams_va = rk.scratch.streams.va,
+                            .read_logit_va = dn.conn_read_va,
+                            .norm_w_va = dn.ffn_norm_va,
+                            .out_va = rk.scratch.x_in.va,
+                            .m_tokens = m_tokens,
+                            .hidden_size = H,
+                            .num_streams = S,
+                            .eps = mc0.rms_norm_eps,
+                        };
+                        try self.submitKernel(rk, rk.k.wide_read_rmsnorm, .{ m_tokens, 1, 1 }, .{ 256, 1, 1 }, &wr);
+                        try self.submitMat(rk, dn.w1, rk.scratch.x_in.va, rk.scratch.ffn_h.va, m_tokens, 0, false);
+                        const act = abi.Hix2Mistral5ActArgs{
+                            .x_va = rk.scratch.ffn_h.va,
+                            .out_va = rk.scratch.ffn_h.va,
+                            .n_elems = m_tokens * dn.inter_local,
+                            .clamp_scale = mc0.squared_relu_clamp_scale,
+                        };
+                        try self.submitKernel(rk, rk.k.clamped_relu2, .{ (act.n_elems + 255) / 256, 1, 1 }, .{ 256, 1, 1 }, &act);
+                        try self.submitMat(rk, dn.w2, rk.scratch.ffn_h.va, rk.scratch.moe_shared_out.va, m_tokens, dn.w2_col_off, false);
+                    }
+                    try self.allReduceF16(struct {
+                        fn f(rk: *RankState) u64 {
+                            return rk.scratch.moe_shared_out.va;
+                        }
+                    }.f, @as(usize, m_tokens) * H);
+                    for (self.ranks) |*rk| {
+                        const dn = rk.w.blocks[bi].dense.?;
+                        const ww = abi.Hix2Mistral5WideWriteArgs{
+                            .streams_va = rk.scratch.streams.va,
+                            .y0_va = rk.scratch.moe_shared_out.va,
+                            .y1_va = 0,
+                            .ret_logit_va = dn.conn_ret_va,
+                            .write_logit_va = dn.conn_write_va,
+                            .m_tokens = m_tokens,
+                            .hidden_size = H,
+                            .num_streams = S,
+                            .max_forget = mc0.wide_residual_max_forget,
+                        };
+                        try self.submitKernel(rk, rk.k.wide_write, .{ m_tokens, (H + 255) / 256, 1 }, .{ 256, 1, 1 }, &ww);
+                    }
+                },
+                .shortcut_moe => {
+                    for (self.ranks) |*rk| {
+                        const moe_r = rk.w.blocks[bi].moe.?;
+                        const wr = abi.Hix2Mistral5WideReadNormArgs{
+                            .streams_va = rk.scratch.streams.va,
+                            .read_logit_va = moe_r.conn_read_va,
+                            .norm_w_va = moe_r.ffn_norm_va,
+                            .out_va = rk.scratch.x_in.va,
+                            .m_tokens = m_tokens,
+                            .hidden_size = H,
+                            .num_streams = S,
+                            .eps = mc0.rms_norm_eps,
+                        };
+                        try self.submitKernel(rk, rk.k.wide_read_rmsnorm, .{ m_tokens, 1, 1 }, .{ 256, 1, 1 }, &wr);
+                    }
+                    try self.submitShortcutMoe(blk0.moe.?, sc_in_vas[0..w], x_in_vas[0..w], m_tokens, sh_out_vas[0..w], rt_out_vas[0..w]);
+                    for (self.ranks) |*rk| {
+                        const moe_r = rk.w.blocks[bi].moe.?;
+                        const ww = abi.Hix2Mistral5WideWriteArgs{
+                            .streams_va = rk.scratch.streams.va,
+                            .y0_va = rk.scratch.moe_shared_out.va,
+                            .y1_va = rk.scratch.moe_routed_out.va,
+                            .ret_logit_va = moe_r.conn_ret_va,
+                            .write_logit_va = moe_r.conn_write_va,
+                            .m_tokens = m_tokens,
+                            .hidden_size = H,
+                            .num_streams = S,
+                            .max_forget = mc0.wide_residual_max_forget,
+                        };
+                        try self.submitKernel(rk, rk.k.wide_write, .{ m_tokens, (H + 255) / 256, 1 }, .{ 256, 1, 1 }, &ww);
+                    }
+                },
+                .none => {},
+            }
+        }
+
+        // 3) Final wide_readout + final_norm + vocab-sharded output.weight logits for last token(s)
+        if (want_logits) {
+            const n_sample: u32 = if (is_decode) m_tokens else 1;
+            const src_row_off: u32 = if (is_decode) 0 else (m_tokens - 1);
+            for (self.ranks) |*rk| {
+                const wr_fin = abi.Hix2Mistral5WideReadNormArgs{
+                    .streams_va = rk.scratch.streams.va + @as(u64, src_row_off) * S * H * 2,
+                    .read_logit_va = rk.w.wide_readout_logit_va,
+                    .norm_w_va = rk.w.final_norm_va,
+                    .out_va = rk.scratch.final_h.va,
+                    .m_tokens = n_sample,
+                    .hidden_size = H,
+                    .num_streams = S,
+                    .eps = mc0.rms_norm_eps,
+                };
+                try self.submitKernel(rk, rk.k.wide_read_rmsnorm, .{ n_sample, 1, 1 }, .{ 256, 1, 1 }, &wr_fin);
+                try self.submitF16Mat(rk, rk.w.output_local, rk.scratch.final_h.va, rk.scratch.logits.va, n_sample, true);
+            }
+        }
+
+        if (active_graph_ent) |ent| {
+            for (0..w) |ri| {
+                try self.device.endGraphCapture(self.ranks[ri].q);
+            }
+            _ = try capture_sink.?.markReplayed(&ent.graphs[0], true);
+            for (0..w) |ri| {
+                try self.device.replayGraph(self.ranks[ri].q, &ent.graphs[ri], null);
+            }
+        }
+    }
+
+    /// Extracts unnormalized wide readout for `m_tokens` from `rk.scratch.streams` into `mtp_h_scratch`
+    /// and optionally copies the last row to `st.mtp_pending_h_va`.
+    pub fn captureBaseStreamsForMtp(self: *Runner, slot: *types.SeqSlot, m_tokens: u32, row_dst_off: u32, save_last_pending: bool) !void {
+        const mc0 = &self.ranks[0].w.mc;
+        const H = mc0.hidden_size;
+        const S = mc0.wide_residual_streams;
+        for (self.ranks) |*rk| {
+            const st = &slot.ranks[rk.rank];
+            const wr = abi.Hix2Mistral5WideReadNormArgs{
+                .streams_va = rk.scratch.streams.va,
+                .read_logit_va = rk.w.wide_readout_logit_va,
+                .norm_w_va = 0,
+                .out_va = rk.scratch.mtp_h_scratch.va + @as(u64, row_dst_off) * H * 2,
+                .m_tokens = m_tokens,
+                .hidden_size = H,
+                .num_streams = S,
+                .eps = mc0.rms_norm_eps,
+            };
+            try self.submitKernel(rk, rk.k.wide_read_rmsnorm, .{ m_tokens, 1, 1 }, .{ 256, 1, 1 }, &wr);
+            if (save_last_pending) {
+                try self.device.submitCopyAsync(
+                    rk.q,
+                    st.mtp_pending_h_va,
+                    rk.scratch.mtp_h_scratch.va + @as(u64, row_dst_off + m_tokens - 1) * H * 2,
+                    @as(usize, H) * 2,
+                    null,
+                );
+            }
+        }
+        if (save_last_pending) slot.has_mtp_pending = true;
+    }
+
+    /// Runs `mtp_layers.0` over `toks.len` pairs `(hidden_rows[0..m], toks[0..m])` at `mtp_pos`.
+    /// When `use_pending_h_at_0` is true, copies `slot.ranks[ri].mtp_pending_h_va` into `mtp_h_scratch[0]` first.
+    /// When `want_draft` is true, returns the greedy next-token prediction from the last row.
+    pub fn forwardMtpBatch(
+        self: *Runner,
+        slot: *types.SeqSlot,
+        toks: []const u32,
+        mtp_pos: u32,
+        use_pending_h_at_0: bool,
+        want_draft: bool,
+    ) !u32 {
+        const m_tokens: u32 = @intCast(toks.len);
+        if (m_tokens == 0) return 0;
+        const w = self.ranks.len;
+        const mc0 = &self.ranks[0].w.mc;
+        const H = mc0.hidden_size;
+        if (self.ranks[0].w.mtp == null) return error.MissingMtpWeights;
+
+        const t_slice = [_][]const u32{toks};
+        var seq_arr = [1]*types.SeqSlot{slot};
+        const saved_pos = slot.pos;
+        slot.pos = mtp_pos;
+        defer slot.pos = saved_pos;
+
+        var x_in_vas: [abi.HIX2_TP_MAX_WORLD]u64 = undefined;
+        var sc_in_vas: [abi.HIX2_TP_MAX_WORLD]u64 = undefined;
+        var sh_out_vas: [abi.HIX2_TP_MAX_WORLD]u64 = undefined;
+        var rt_out_vas: [abi.HIX2_TP_MAX_WORLD]u64 = undefined;
+
+        for (self.ranks, 0..) |*rk, ri| {
+            const mw = rk.w.mtp.?;
+            const st = &slot.ranks[ri];
+            try self.device.copyH2D(rk.arena_scratch.buf, rk.scratch.tok_ids.offset, std.mem.sliceAsBytes(toks));
+            try self.device.copyH2D(rk.arena_kv.buf, st.pos_gpu_va - rk.arena_kv.buf.va, std.mem.asBytes(&slot.pos));
+
+            if (use_pending_h_at_0) {
+                try self.device.submitCopyAsync(rk.q, rk.scratch.mtp_h_scratch.va, st.mtp_pending_h_va, @as(usize, H) * 2, null);
+            }
+
+            // Gather embed(toks) into rk.scratch.x_in[0..m*H]
+            const ge = abi.Hix2Mistral5WideEmbedArgs{
+                .tokens_va = rk.scratch.tok_ids.va,
+                .emb_va = rk.w.tok_embeddings.va,
+                .streams_va = rk.scratch.x_in.va,
+                .m_tokens = m_tokens,
+                .hidden_size = H,
+                .num_streams = 1,
+                .pad = 0,
+            };
+            try self.submitKernel(rk, rk.k.wide_embed_init, .{ m_tokens, (H + 255) / 256, 1 }, .{ 256, 1, 1 }, &ge);
+
+            const mp = abi.Hix2Mistral5MtpPrepArgs{
+                .hidden_va = rk.scratch.mtp_h_scratch.va,
+                .embed_va = rk.scratch.x_in.va,
+                .norm_h_va = mw.norm_h_va,
+                .norm_e_va = mw.norm_e_va,
+                .out_va = rk.scratch.mtp_concat.va,
+                .m_tokens = m_tokens,
+                .hidden_size = H,
+                .eps = mc0.rms_norm_eps,
+                .swap_order = if (mw.swap_order) 1 else 0,
+            };
+            try self.submitKernel(rk, rk.k.mtp_prep, .{ m_tokens, 2, 1 }, .{ 256, 1, 1 }, &mp);
+            try self.submitF16Mat(rk, mw.linear, rk.scratch.mtp_concat.va, rk.scratch.streams.va, m_tokens, false);
+
+            const sc_rn = abi.Hix2Mistral5RmsNormAddArgs{
+                .x_va = rk.scratch.streams.va,
+                .add0_va = 0,
+                .add1_va = 0,
+                .norm_w_va = mw.moe.shortcut_norm_va,
+                .out_res_va = 0,
+                .out_norm_va = rk.scratch.shortcut_in.va,
+                .m_tokens = m_tokens,
+                .hidden_size = H,
+                .eps = mc0.rms_norm_eps,
+                .pad = 0,
+            };
+            try self.submitKernel(rk, rk.k.rmsnorm_add, .{ m_tokens, 1, 1 }, .{ 256, 1, 1 }, &sc_rn);
+
+            const attn_rn = abi.Hix2Mistral5RmsNormAddArgs{
+                .x_va = rk.scratch.streams.va,
+                .add0_va = 0,
+                .add1_va = 0,
+                .norm_w_va = mw.dsa.attn_norm_va,
+                .out_res_va = 0,
+                .out_norm_va = rk.scratch.x_in.va,
+                .m_tokens = m_tokens,
+                .hidden_size = H,
+                .eps = mc0.rms_norm_eps,
+                .pad = 0,
+            };
+            try self.submitKernel(rk, rk.k.rmsnorm_add, .{ m_tokens, 1, 1 }, .{ 256, 1, 1 }, &attn_rn);
+            try self.submitDsaAttention(rk, mw.dsa, 0, rk.scratch.x_in.va, &seq_arr, &t_slice, m_tokens, m_tokens <= 4, true, rk.scratch.moe_shared_out.va);
+
+            x_in_vas[ri] = rk.scratch.x_in.va;
+            sc_in_vas[ri] = rk.scratch.shortcut_in.va;
+            sh_out_vas[ri] = rk.scratch.moe_shared_out.va;
+            rt_out_vas[ri] = rk.scratch.moe_routed_out.va;
+        }
+        try self.allReduceF16(struct {
+            fn f(rk: *RankState) u64 {
+                return rk.scratch.moe_shared_out.va;
+            }
+        }.f, @as(usize, m_tokens) * H);
+
+        for (self.ranks) |*rk| {
+            const mw = rk.w.mtp.?;
+            const ffn_rn = abi.Hix2Mistral5RmsNormAddArgs{
+                .x_va = rk.scratch.streams.va,
+                .add0_va = rk.scratch.moe_shared_out.va,
+                .add1_va = 0,
+                .norm_w_va = mw.moe.ffn_norm_va,
+                .out_res_va = rk.scratch.streams.va,
+                .out_norm_va = rk.scratch.x_in.va,
+                .m_tokens = m_tokens,
+                .hidden_size = H,
+                .eps = mc0.rms_norm_eps,
+                .pad = 0,
+            };
+            try self.submitKernel(rk, rk.k.rmsnorm_add, .{ m_tokens, 1, 1 }, .{ 256, 1, 1 }, &ffn_rn);
+        }
+        try self.submitShortcutMoe(self.ranks[0].w.mtp.?.moe, sc_in_vas[0..w], x_in_vas[0..w], m_tokens, sh_out_vas[0..w], rt_out_vas[0..w]);
+
+        if (!want_draft) return 0;
+
+        for (self.ranks) |*rk| {
+            const mw = rk.w.mtp.?;
+            const last_off = @as(u64, m_tokens - 1) * H * 2;
+            const fin_rn = abi.Hix2Mistral5RmsNormAddArgs{
+                .x_va = rk.scratch.streams.va + last_off,
+                .add0_va = rk.scratch.moe_shared_out.va + last_off,
+                .add1_va = rk.scratch.moe_routed_out.va + last_off,
+                .norm_w_va = mw.norm_va,
+                .out_res_va = rk.scratch.streams.va + last_off,
+                .out_norm_va = rk.scratch.final_h.va,
+                .m_tokens = 1,
+                .hidden_size = H,
+                .eps = mc0.rms_norm_eps,
+                .pad = 0,
+            };
+            try self.submitKernel(rk, rk.k.rmsnorm_add, .{ 1, 1, 1 }, .{ 256, 1, 1 }, &fin_rn);
+            try self.submitF16Mat(rk, rk.w.output_local, rk.scratch.final_h.va, rk.scratch.logits.va, 1, true);
+        }
+
+        var out: [1]u32 = undefined;
+        try self.argmaxStepTokens(1, &out);
+        return out[0];
+    }
+
+    pub fn forwardMtpDraftStep(
+        self: *Runner,
+        slot: *types.SeqSlot,
+        hidden_row_off: u32,
+        draft_tok: u32,
+        mtp_pos: u32,
+    ) !u32 {
+        const w = self.ranks.len;
+        const mc0 = &self.ranks[0].w.mc;
+        const H = mc0.hidden_size;
+        const S = mc0.wide_residual_streams;
+        if (self.ranks[0].w.mtp == null) return error.MissingMtpWeights;
+
+        var toks = [1]u32{draft_tok};
+        const t_slice = [_][]const u32{&toks};
+        var seq_arr = [1]*types.SeqSlot{slot};
+        const saved_pos = slot.pos;
+        slot.pos = mtp_pos;
+        defer slot.pos = saved_pos;
+
+        for (self.ranks, 0..) |*rk, ri| {
+            const mw = rk.w.mtp.?;
+            const st = &slot.ranks[ri];
+            try self.device.copyH2D(rk.arena_scratch.buf, rk.scratch.tok_ids.offset, std.mem.sliceAsBytes(&toks));
+            try self.device.copyH2D(rk.arena_kv.buf, st.pos_gpu_va - rk.arena_kv.buf.va, std.mem.asBytes(&slot.pos));
+
+            // 1) Read unnormalized wide readout of last base hidden state into x_in[0]
+            const wr_raw = abi.Hix2Mistral5WideReadNormArgs{
+                .streams_va = rk.scratch.streams.va + @as(u64, hidden_row_off) * S * H * 2,
+                .read_logit_va = rk.w.wide_readout_logit_va,
+                .norm_w_va = 0,
+                .out_va = rk.scratch.x_in.va,
+                .m_tokens = 1,
+                .hidden_size = H,
+                .num_streams = S,
+                .eps = mc0.rms_norm_eps,
+            };
+            try self.submitKernel(rk, rk.k.wide_read_rmsnorm, .{ 1, 1, 1 }, .{ 256, 1, 1 }, &wr_raw);
+
+            // 2) Gather embed(draft_tok) into final_h[0], then mtp_prep -> mtp_concat[2*H] -> linear -> x_in[0] (h_mtp)
+            const ge = abi.Hix2Mistral5WideEmbedArgs{
+                .tokens_va = rk.scratch.tok_ids.va,
+                .emb_va = rk.w.tok_embeddings.va,
+                .streams_va = rk.scratch.final_h.va,
+                .m_tokens = 1,
+                .hidden_size = H,
+                .num_streams = 1,
+                .pad = 0,
+            };
+            try self.submitKernel(rk, rk.k.wide_embed_init, .{ 1, (H + 255) / 256, 1 }, .{ 256, 1, 1 }, &ge);
+
+            const mp = abi.Hix2Mistral5MtpPrepArgs{
+                .hidden_va = rk.scratch.x_in.va,
+                .embed_va = rk.scratch.final_h.va,
+                .norm_h_va = mw.norm_h_va,
+                .norm_e_va = mw.norm_e_va,
+                .out_va = rk.scratch.mtp_concat.va,
+                .m_tokens = 1,
+                .hidden_size = H,
+                .eps = mc0.rms_norm_eps,
+                .swap_order = if (mw.swap_order) 1 else 0,
+            };
+            try self.submitKernel(rk, rk.k.mtp_prep, .{ 1, 2, 1 }, .{ 256, 1, 1 }, &mp);
+            try self.submitF16Mat(rk, mw.linear, rk.scratch.mtp_concat.va, rk.scratch.streams.va, 1, false);
+
+            // Standard residual in streams[0..H]
+            // shortcut_in = rmsNorm(h_mtp, shortcut_norm)
+            const sc_rn = abi.Hix2Mistral5RmsNormAddArgs{
+                .x_va = rk.scratch.streams.va,
+                .add0_va = 0,
+                .add1_va = 0,
+                .norm_w_va = mw.moe.shortcut_norm_va,
+                .out_res_va = 0,
+                .out_norm_va = rk.scratch.shortcut_in.va,
+                .m_tokens = 1,
+                .hidden_size = H,
+                .eps = mc0.rms_norm_eps,
+                .pad = 0,
+            };
+            try self.submitKernel(rk, rk.k.rmsnorm_add, .{ 1, 1, 1 }, .{ 256, 1, 1 }, &sc_rn);
+
+            const attn_rn = abi.Hix2Mistral5RmsNormAddArgs{
+                .x_va = rk.scratch.streams.va,
+                .add0_va = 0,
+                .add1_va = 0,
+                .norm_w_va = mw.dsa.attn_norm_va,
+                .out_res_va = 0,
+                .out_norm_va = rk.scratch.x_in.va,
+                .m_tokens = 1,
+                .hidden_size = H,
+                .eps = mc0.rms_norm_eps,
+                .pad = 0,
+            };
+            try self.submitKernel(rk, rk.k.rmsnorm_add, .{ 1, 1, 1 }, .{ 256, 1, 1 }, &attn_rn);
+            try self.submitDsaAttention(rk, mw.dsa, 0, rk.scratch.x_in.va, &seq_arr, &t_slice, 1, true, true, rk.scratch.moe_shared_out.va);
+        }
+        try self.allReduceF16(struct {
+            fn f(rk: *RankState) u64 {
+                return rk.scratch.moe_shared_out.va;
+            }
+        }.f, H);
+
+        var x_in_vas: [abi.HIX2_TP_MAX_WORLD]u64 = undefined;
+        var sc_in_vas: [abi.HIX2_TP_MAX_WORLD]u64 = undefined;
+        var sh_out_vas: [abi.HIX2_TP_MAX_WORLD]u64 = undefined;
+        var rt_out_vas: [abi.HIX2_TP_MAX_WORLD]u64 = undefined;
+        for (self.ranks, 0..) |*rk, ri| {
+            const mw = rk.w.mtp.?;
+            const ffn_rn = abi.Hix2Mistral5RmsNormAddArgs{
+                .x_va = rk.scratch.streams.va,
+                .add0_va = rk.scratch.moe_shared_out.va,
+                .add1_va = 0,
+                .norm_w_va = mw.moe.ffn_norm_va,
+                .out_res_va = rk.scratch.streams.va,
+                .out_norm_va = rk.scratch.x_in.va,
+                .m_tokens = 1,
+                .hidden_size = H,
+                .eps = mc0.rms_norm_eps,
+                .pad = 0,
+            };
+            try self.submitKernel(rk, rk.k.rmsnorm_add, .{ 1, 1, 1 }, .{ 256, 1, 1 }, &ffn_rn);
+            x_in_vas[ri] = rk.scratch.x_in.va;
+            sc_in_vas[ri] = rk.scratch.shortcut_in.va;
+            sh_out_vas[ri] = rk.scratch.moe_shared_out.va;
+            rt_out_vas[ri] = rk.scratch.moe_routed_out.va;
+        }
+        try self.submitShortcutMoe(self.ranks[0].w.mtp.?.moe, sc_in_vas[0..w], x_in_vas[0..w], 1, sh_out_vas[0..w], rt_out_vas[0..w]);
+
+        for (self.ranks) |*rk| {
+            const mw = rk.w.mtp.?;
+            const fin_rn = abi.Hix2Mistral5RmsNormAddArgs{
+                .x_va = rk.scratch.streams.va,
+                .add0_va = rk.scratch.moe_shared_out.va,
+                .add1_va = rk.scratch.moe_routed_out.va,
+                .norm_w_va = mw.norm_va,
+                .out_res_va = rk.scratch.streams.va,
+                .out_norm_va = rk.scratch.final_h.va,
+                .m_tokens = 1,
+                .hidden_size = H,
+                .eps = mc0.rms_norm_eps,
+                .pad = 0,
+            };
+            try self.submitKernel(rk, rk.k.rmsnorm_add, .{ 1, 1, 1 }, .{ 256, 1, 1 }, &fin_rn);
+            try self.submitF16Mat(rk, rk.w.output_local, rk.scratch.final_h.va, rk.scratch.logits.va, 1, true);
+        }
+
+        var out: [1]u32 = undefined;
+        try self.argmaxStepTokens(1, &out);
+        return out[0];
+    }
+
+    pub fn argmaxStepTokens(self: *Runner, n_sample: u32, out_toks: []u32) !void {
+        const w = self.ranks.len;
+        const v_loc = self.ranks[0].w.vocab_local;
+        if (w == 1) {
+            const rk = &self.ranks[0];
+            for (0..n_sample) |si| {
+                const n_parts: u32 = @min(@as(u32, 64), (v_loc + 1023) / 1024);
+                const pa = abi.Hix2SoftcapArgmaxPartArgs{
+                    .logits_va = rk.scratch.logits.va + @as(u64, si) * v_loc * 4,
+                    .part_val_va = rk.scratch.argmax_part_val.va + @as(u64, si) * 64 * 4,
+                    .part_idx_va = rk.scratch.argmax_part_idx.va + @as(u64, si) * 64 * 4,
+                    .vocab_size = v_loc,
+                    .softcap = 0.0,
+                };
+                try self.submitKernel(rk, rk.k.argmax_part, .{ n_parts, 1, 1 }, .{ 256, 1, 1 }, &pa);
+                const fa = abi.Hix2SoftcapArgmaxFinalArgs{
+                    .part_val_va = rk.scratch.argmax_part_val.va + @as(u64, si) * 64 * 4,
+                    .part_idx_va = rk.scratch.argmax_part_idx.va + @as(u64, si) * 64 * 4,
+                    .out_tok_va = rk.scratch.out_tok.va + @as(u64, si) * 4,
+                    .out_val_va = rk.scratch.argmax_tp_val.va + @as(u64, si) * 4,
+                    .num_parts = n_parts,
+                    .pad = 0,
+                };
+                try self.submitKernel(rk, rk.k.argmax_final, .{ 1, 1, 1 }, .{ 256, 1, 1 }, &fa);
+            }
+            try self.syncAll();
+            try self.device.copyD2H(std.mem.sliceAsBytes(out_toks[0..n_sample]), rk.arena_scratch.buf, rk.scratch.out_tok.offset);
+            return;
+        }
+
+        var val_vas: [abi.HIX2_TP_MAX_WORLD]u64 = undefined;
+        var idx_vas: [abi.HIX2_TP_MAX_WORLD]u64 = undefined;
+        var out_vas: [abi.HIX2_TP_MAX_WORLD]u64 = undefined;
+        var v_offs: [abi.HIX2_TP_MAX_WORLD]u32 = undefined;
+        for (self.ranks, 0..) |*rk, ri| {
+            val_vas[ri] = rk.scratch.argmax_tp_val.va;
+            idx_vas[ri] = rk.scratch.argmax_tp_idx.va;
+            out_vas[ri] = rk.scratch.out_tok.va;
+            v_offs[ri] = rk.w.vocab_start;
+
+            const n_parts: u32 = @min(@as(u32, 64), (v_loc + 1023) / 1024);
+            for (0..n_sample) |si| {
+                const pa = abi.Hix2SoftcapArgmaxPartArgs{
+                    .logits_va = rk.scratch.logits.va + @as(u64, si) * v_loc * 4,
+                    .part_val_va = rk.scratch.argmax_part_val.va + @as(u64, si) * 64 * 4,
+                    .part_idx_va = rk.scratch.argmax_part_idx.va + @as(u64, si) * 64 * 4,
+                    .vocab_size = v_loc,
+                    .softcap = 0.0,
+                };
+                try self.submitKernel(rk, rk.k.argmax_part, .{ n_parts, 1, 1 }, .{ 256, 1, 1 }, &pa);
+                const fa = abi.Hix2SoftcapArgmaxFinalArgs{
+                    .part_val_va = rk.scratch.argmax_part_val.va + @as(u64, si) * 64 * 4,
+                    .part_idx_va = rk.scratch.argmax_part_idx.va + @as(u64, si) * 64 * 4,
+                    .out_tok_va = rk.scratch.argmax_tp_idx.va + @as(u64, si) * 4,
+                    .out_val_va = rk.scratch.argmax_tp_val.va + @as(u64, si) * 4,
+                    .num_parts = n_parts,
+                    .pad = 0,
+                };
+                try self.submitKernel(rk, rk.k.argmax_final, .{ 1, 1, 1 }, .{ 256, 1, 1 }, &fa);
+            }
+        }
+        try self.tp_group.?.argmaxF32Async(val_vas[0..w], idx_vas[0..w], out_vas[0..w], v_offs[0..w], n_sample, self.tp_queues[0..w], null);
+        try self.syncAll();
+        try self.device.copyD2H(std.mem.sliceAsBytes(out_toks[0..n_sample]), self.ranks[0].arena_scratch.buf, self.ranks[0].scratch.out_tok.offset);
+    }
+
+    /// Reads TP-sharded logits `[vocab_size]` for row `row_idx` to host and samples stochastically.
+    pub fn sampleStepTokenHost(
+        self: *Runner,
+        row_idx: u32,
+        sp: util.sampling.SamplingParams,
+        rand_u01: f64,
+    ) !u32 {
+        if (sp.temperature <= 0.0 and sp.top_k != 1 and sp.top_p >= 1.0) {
+            var out: [MAX_LOGIT_ROWS]u32 = undefined;
+            if (row_idx >= MAX_LOGIT_ROWS) return error.InvalidBatchSize;
+            try self.argmaxStepTokens(row_idx + 1, out[0 .. row_idx + 1]);
+            return out[row_idx];
+        }
+        const mc0 = &self.ranks[0].w.mc;
+        const v_tot: usize = mc0.vocab_size;
+        const v_loc: usize = self.ranks[0].w.vocab_local;
+        const full_logits = try self.allocator.alloc(f32, v_tot);
+        defer self.allocator.free(full_logits);
+        try self.syncAll();
+        for (self.ranks) |*rk| {
+            const dst = full_logits[rk.w.vocab_start..][0..v_loc];
+            const byte_off = rk.scratch.logits.offset + @as(usize, row_idx) * v_loc * 4;
+            try self.device.copyD2H(std.mem.sliceAsBytes(dst), rk.arena_scratch.buf, byte_off);
+        }
+        return util.sampling.sampleFromLogits(full_logits, sp, 0.0, rand_u01);
+    }
+};

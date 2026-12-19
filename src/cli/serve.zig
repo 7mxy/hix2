@@ -16,6 +16,8 @@ const batched_decode = @import("../model/inkling2/batched_decode.zig");
 const dspark = @import("../model/inkling2/dspark.zig");
 const vision = @import("../model/inkling2/vision.zig");
 const lfm3_engine = @import("../model/lfm3/engine.zig");
+const mistral5_engine = @import("../model/mistral5/engine.zig");
+const mistral5_weights = @import("../model/mistral5/weights.zig");
 const qwen4_runner = @import("../model/qwen4/runner.zig");
 const qwen4_e2e_test = @import("../model/qwen4/e2e_test.zig");
 const backend_mod = @import("../model/backend.zig");
@@ -1562,6 +1564,108 @@ pub fn runLfm3Serve(opts: Lfm3ServeOpts, out: anytype) !void {
     );
 }
 
+pub const Mistral5ServeOpts = struct {
+    common: CommonServeOpts,
+    mtp_swap_order: bool = false,
+};
+
+pub fn runMistral5Serve(opts: Mistral5ServeOpts, out: anytype) !void {
+    const c = opts.common;
+    const pfp = c.pack_file_path orelse {
+        try out.print("Error: mistral5 serving requires --model <dir|repo|pack>\n", .{});
+        return error.InvalidArgs;
+    };
+    if (c.tp_world != 1 and c.tp_world != 2 and c.tp_world != 4) {
+        try out.print("Error: mistral5 supports TP=1, 2, or 4 via --gpus (got {d})\n", .{c.tp_world});
+        return error.InvalidArgs;
+    }
+    if (c.topo.num_gpus < c.tp_world or c.gpu_ids.len < c.tp_world) {
+        try out.print("Error: mistral5 --gpus count {d} requires {d} initialized GPUs (got topo={d}, ids={d})\n", .{
+            c.tp_world,
+            c.tp_world,
+            c.topo.num_gpus,
+            c.gpu_ids.len,
+        });
+        return error.InvalidArgs;
+    }
+    const info = try mistral5_weights.readPackVramInfo(c.allocator, pfp, c.tp_world);
+    const want_mtp: bool = (c.speculator_mode == .auto or c.speculator_mode == .mtp) and info.has_mtp;
+    if (c.speculator_mode == .mtp and !info.has_mtp) {
+        try out.print("Error: --speculator mtp requested but pack has no mtp.* entries\n", .{});
+        return error.MissingMtpWeights;
+    }
+    const m5_max_seq: u32 = @intCast(c.max_seq_len_opt orelse @min(@as(usize, 131_072), info.mc.max_position_embeddings));
+    const m5_chunk: u32 = @intCast(std.math.clamp(
+        if (c.tp_world >= 4) @as(u32, 512) else @as(u32, 256),
+        64,
+        512,
+    ));
+    var ecfg = mistral5_engine.EngineConfig{
+        .max_seq_len = m5_max_seq,
+        .max_chunk = m5_chunk,
+        .max_active_seqs = std.math.clamp(c.max_active_seqs, 1, mistral5_engine.max_batch_slots),
+        .served_model_name = c.served_model_name,
+        .use_mtp = want_mtp,
+        .mtp_swap_order = opts.mtp_swap_order,
+        .enforce_zero_eager_decode = true,
+    };
+    var min_vram: u64 = c.topo.gpus[0].vram_bytes;
+    for (0..c.tp_world) |ri| min_vram = @min(min_vram, c.topo.gpus[ri].vram_bytes);
+    const budget: u64 = @intFromFloat(@as(f64, @floatFromInt(min_vram)) * std.math.clamp(c.gpu_mem_util, 0.10, 0.98));
+    while (ecfg.max_active_seqs > 1 and mistral5_engine.estimateVramBreakdown(&info, ecfg, c.tp_world).total_bytes > budget) {
+        ecfg.max_active_seqs -= 1;
+    }
+    const br = mistral5_engine.estimateVramBreakdown(&info, ecfg, c.tp_world);
+    if (br.total_bytes > budget) {
+        try out.print("Error: insufficient VRAM per rank for mistral5 context={d} TP={d} (need {d} MiB, budget {d} MiB); pass --max-seq-len <n> or more GPUs\n", .{
+            ecfg.max_seq_len,
+            c.tp_world,
+            br.total_bytes / (1024 * 1024),
+            budget / (1024 * 1024),
+        });
+        return error.OutOfMemory;
+    }
+    const eng = try mistral5_engine.Mistral5Engine.initFromPack(
+        c.allocator,
+        c.io,
+        c.device,
+        c.topo,
+        c.gpu_ids[0..c.tp_world],
+        c.hsaco_dir,
+        c.mem_kind,
+        pfp,
+        ecfg,
+    );
+    defer eng.deinit();
+
+    try serveHttpWithModel(
+        c,
+        eng,
+        null,
+        0,
+        null,
+        struct {
+            fn log(cmn: CommonServeOpts, eng_ptr: *mistral5_engine.Mistral5Engine, at: *const live_autotune.LiveAutotuner, w: anytype) !void {
+                const mc = eng_ptr.cfg;
+                const est = mistral5_engine.estimateVramBreakdown(&eng_ptr.info, mc, cmn.tp_world);
+                try w.print("[hix2-serve] arch=mistral5 quant={s} tp={d} model={s} max_seq_len={d} chunk={d} max_seqs={d} mtp={} vram_est={d}MiB/rank", .{
+                    @tagName(eng_ptr.info.mc.quant_format),
+                    cmn.tp_world,
+                    cmn.served_model_name,
+                    mc.max_seq_len,
+                    mc.max_chunk,
+                    mc.max_active_seqs,
+                    eng_ptr.active_mtp,
+                    est.total_bytes / (1024 * 1024),
+                });
+                try writeAutotuneBannerInfo(at, w);
+                try w.writeAll("\n");
+            }
+        }.log,
+        out,
+    );
+}
+
 pub const Inkling2ServeOpts = struct {
     common: CommonServeOpts,
     kv_cache_mode: kv_conv_pager.KvCacheMode,
@@ -2408,6 +2512,7 @@ test {
     std.testing.refAllDecls(chunk_policy);
     std.testing.refAllDecls(continuous_batch);
     std.testing.refAllDecls(lfm3_engine);
+    std.testing.refAllDecls(mistral5_engine);
     std.testing.refAllDecls(qwen4_runner.Qwen4Engine);
     std.testing.refAllDecls(@import("../model/qwen4/mtp.zig"));
     std.testing.refAllDecls(live_autotune);

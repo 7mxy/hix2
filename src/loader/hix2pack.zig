@@ -18,6 +18,7 @@ pub const PACK_FLAG_GGML: u32 = 2048;
 pub const PACK_FLAG_ARCH_DEEPSEEK41: u32 = 4096;
 pub const PACK_FLAG_MXFP4: u32 = 8192;
 pub const PACK_FLAG_MXFP8: u32 = 16384;
+pub const PACK_FLAG_ARCH_MISTRAL5: u32 = 32768;
 pub const HEADER_SIZE: usize = 104;
 pub const TOC_FIXED_SIZE: usize = 88;
 pub const PAYLOAD_START_ALIGN: usize = 4096;

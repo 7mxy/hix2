@@ -379,13 +379,34 @@ fn appendChatTurn(
     images: *std.ArrayList(mm.DecodedImage),
     opts: ParseOpts,
 ) !void {
+    if (opts.template == .mistral5) {
+        if (std.mem.eql(u8, role, "system")) {
+            try prompt.appendSlice(allocator, "[SYSTEM_PROMPT]");
+            if (content_val) |cv| try appendContentValue(allocator, cv, prompt, images, opts);
+            try prompt.appendSlice(allocator, "[/SYSTEM_PROMPT]");
+        } else if (std.mem.eql(u8, role, "assistant")) {
+            if (content_val) |cv| try appendContentValue(allocator, cv, prompt, images, opts);
+            try prompt.appendSlice(allocator, "</s>");
+        } else if (std.mem.eql(u8, role, "tool")) {
+            try prompt.appendSlice(allocator, "[TOOL_RESULTS]");
+            if (content_val) |cv| try appendContentValue(allocator, cv, prompt, images, opts);
+            try prompt.appendSlice(allocator, "[/TOOL_RESULTS]");
+        } else {
+            try prompt.appendSlice(allocator, "[INST]");
+            if (content_val) |cv| try appendContentValue(allocator, cv, prompt, images, opts);
+            try prompt.appendSlice(allocator, "[/INST]");
+        }
+        return;
+    }
     const start_tag = switch (opts.template) {
         .inkling2 => "<|start|>",
         .chatml, .lfm3 => "<|im_start|>",
+        .mistral5 => unreachable,
     };
     const end_tag = switch (opts.template) {
         .inkling2 => "<|end|>\n",
         .chatml, .lfm3 => "<|im_end|>\n",
+        .mistral5 => unreachable,
     };
     try prompt.appendSlice(allocator, start_tag);
     try prompt.appendSlice(allocator, role);
@@ -402,12 +423,18 @@ fn appendChatAssistantPrefix(allocator: std.mem.Allocator, prompt: *std.ArrayLis
         .chatml => "<|im_start|>assistant\n",
         // LFM3 is non-reasoning: every assistant turn opens with an empty think block.
         .lfm3 => "<|im_start|>assistant\n<think></think>",
+        // Mistral-5 begins generation immediately after `[/INST]`.
+        .mistral5 => "",
     });
 }
 
-/// Text emitted once before the first turn (LFM3's template starts with the BOS token).
+/// Text emitted once before the first turn (LFM3/Mistral-5 templates start with their BOS token).
 fn appendChatPromptPrefix(allocator: std.mem.Allocator, prompt: *std.ArrayList(u8), template: ChatTemplate) !void {
-    if (template == .lfm3) try prompt.appendSlice(allocator, "<|startoftext|>");
+    switch (template) {
+        .lfm3 => try prompt.appendSlice(allocator, "<|startoftext|>"),
+        .mistral5 => try prompt.appendSlice(allocator, "<s>"),
+        else => {},
+    }
 }
 
 pub const ParseOpts = struct {
@@ -1505,6 +1532,12 @@ test "parseApiRequestWithTemplate formats ChatML for OpenAI and Anthropic routes
     try std.testing.expectEqualStrings(
         "<|startoftext|><|im_start|>system\nBe concise.<|im_end|>\n<|im_start|>user\nHi<|im_end|>\n<|im_start|>assistant\n<think></think>",
         lfm_req.prompt_text,
+    );
+    var m5_req = try parseApiRequestWithTemplate(allocator, "POST", "/v1/chat/completions", oai_body, "mistral5", .mistral5);
+    defer m5_req.deinit();
+    try std.testing.expectEqualStrings(
+        "<s>[SYSTEM_PROMPT]Be concise.[/SYSTEM_PROMPT][INST]Hi[/INST]",
+        m5_req.prompt_text,
     );
     var ant_req = try parseApiRequestWithTemplate(allocator, "POST", "/v1/messages", ant_body, "qwen4-35b", .chatml);
     defer ant_req.deinit();

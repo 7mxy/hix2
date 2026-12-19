@@ -66,6 +66,20 @@ pub const KirGraphContract = struct {
             .name = "serve_lfm3_enforces_zero_eager_decode",
             .rel_path = "src/cli/serve.zig",
             .section_start = "pub fn runLfm3Serve(",
+            .section_end = "pub fn runMistral5Serve(",
+            .required_tokens = &.{
+                ".enforce_zero_eager_decode = true",
+            },
+            .forbidden_tokens = &.{
+                "enable_graphs = false",
+                ".enforce_zero_eager_decode = false",
+                ".enforce_zero_eager_decode = (offload_plan.moe_offload_vram_mb == 0)",
+            },
+        },
+        .{
+            .name = "serve_mistral5_enforces_zero_eager_decode",
+            .rel_path = "src/cli/serve.zig",
+            .section_start = "pub fn runMistral5Serve(",
             .section_end = "pub fn runInkling2ServeOrLoopback(",
             .required_tokens = &.{
                 ".enforce_zero_eager_decode = true",

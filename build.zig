@@ -132,6 +132,8 @@ fn buildHipHsacoModule(
     s_cmd.addDirectoryArg(b.path("kernels/hip/inkling2"));
     s_cmd.addArg("-I");
     s_cmd.addDirectoryArg(b.path("kernels/hip/lfm3"));
+    s_cmd.addArg("-I");
+    s_cmd.addDirectoryArg(b.path("kernels/hip/mistral5"));
     s_cmd.addArg("-Xclang");
     s_cmd.addArg("-dependency-file");
     s_cmd.addArg("-Xclang");
@@ -718,6 +720,29 @@ fn buildAllHipModulesForArch(
         .{ .name = "hix2_lfm3_depth_z_f16", .max_vgprs = "32", .forbid_insns = &.{"flat_load_|flat_store_"} },
         .{ .name = "hix2_lfm3_codebook_sum_f16", .max_vgprs = "32", .forbid_insns = &.{"flat_load_|flat_store_"} },
         .{ .name = "hix2_lfm3_repeat_rows_f16", .max_vgprs = "24", .forbid_insns = &.{"flat_load_|flat_store_"} },
+    });
+
+    _ = buildHipHsacoModule(b, kir_exe, llvm_bin, rocm_path, gpu_arch, multi_arch, "kernels/hip/mistral5/mistral5_ops.hip", "mistral5_ops", isa_audit_step, &.{
+        .{ .name = "hix2_mistral5_wide_embed_init_f16", .max_vgprs = "24", .forbid_insns = &.{"flat_load_|flat_store_"} },
+        .{ .name = "hix2_mistral5_wide_read_rmsnorm_f16", .max_vgprs = "32", .forbid_insns = &.{"flat_load_|flat_store_"} },
+        .{ .name = "hix2_mistral5_wide_write_f16", .max_vgprs = "24", .forbid_insns = &.{"flat_load_|flat_store_"} },
+        .{ .name = "hix2_mistral5_clamped_relu2_f16", .max_vgprs = "24", .forbid_insns = &.{"flat_load_|flat_store_"} },
+        .{ .name = "hix2_mistral5_layernorm_f16", .max_vgprs = "32", .forbid_insns = &.{"flat_load_|flat_store_"} },
+        .{ .name = "hix2_mistral5_rmsnorm_add_f16", .max_vgprs = "32", .forbid_insns = &.{"flat_load_|flat_store_"} },
+        .{ .name = "hix2_mistral5_mtp_prep_f16", .max_vgprs = "32", .forbid_insns = &.{"flat_load_|flat_store_"} },
+        .{ .name = "hix2_mistral5_gdp_conv4_silu_f16", .max_vgprs = "48", .forbid_insns = &.{"flat_load_|flat_store_"} },
+        .{ .name = "hix2_mistral5_gdp_conv4_silu_banked_f16", .max_vgprs = "48", .forbid_insns = &.{"flat_load_|flat_store_"} },
+        .{ .name = "hix2_mistral5_gdp_step_f32", .max_vgprs = "64", .forbid_insns = &.{"flat_load_|flat_store_"} },
+        .{ .name = "hix2_mistral5_gdp_step_banked_f32", .max_vgprs = "64", .forbid_insns = &.{"flat_load_|flat_store_"} },
+        .{ .name = "hix2_mistral5_dsa_kv_commit_f16", .max_vgprs = "24", .forbid_insns = &.{"flat_load_|flat_store_"} },
+        .{ .name = "hix2_mistral5_dsa_idx_scores_f16", .max_vgprs = "48", .forbid_insns = &.{"flat_load_|flat_store_"} },
+        .{ .name = "hix2_mistral5_dsa_idx_topk_select", .max_vgprs = "32", .forbid_insns = &.{"flat_load_|flat_store_"} },
+        .{ .name = "hix2_mistral5_dsa_mqa_decode_splitk_f16", .max_vgprs = "48", .forbid_insns = &.{"flat_load_|flat_store_"} },
+        .{ .name = "hix2_mistral5_dsa_mqa_reduce_f16", .max_vgprs = "32", .forbid_insns = &.{"flat_load_|flat_store_"} },
+        .{ .name = "hix2_mistral5_dsa_mqa_prefill_f16", .max_vgprs = "48", .forbid_insns = &.{"flat_load_|flat_store_"} },
+        .{ .name = "hix2_mistral5_sigmoid_topk_route", .max_vgprs = "32", .forbid_insns = &.{"flat_load_|flat_store_"} },
+        .{ .name = "hix2_mistral5_mxfp_moe_sort_1cta", .max_vgprs = "32", .forbid_insns = &.{"flat_load_|flat_store_"} },
+        .{ .name = "hix2_mistral5_moe_weighted_reduce_f16", .max_vgprs = "32", .forbid_insns = &.{"flat_load_|flat_store_"} },
     });
 
     _ = buildHipHsacoModule(b, kir_exe, llvm_bin, rocm_path, gpu_arch, multi_arch, "kernels/hip/qwen4/qwen4_ple.hip", "qwen4_ple", isa_audit_step, &.{

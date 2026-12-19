@@ -199,17 +199,41 @@ pub fn defaultGgufPackPath(allocator: std.mem.Allocator, gguf_path: []const u8) 
     return std.fmt.allocPrint(allocator, "{s}/{s}.gguf.hix2pack", .{ std.mem.trimEnd(u8, dir_path, "/"), safe_stem });
 }
 
+fn findTokenizerInDir(allocator: std.mem.Allocator, io: std.Io, dir_path: []const u8) !?[]u8 {
+    const trimmed = std.mem.trimEnd(u8, dir_path, "/");
+    const candidates = [_][]const u8{
+        "{s}/tokenizer.json",
+        "{s}/tokenizer-compat/tokenizer.json",
+        "{s}/tekken.json",
+    };
+    for (candidates) |fmt| {
+        const cand = try std.fmt.allocPrint(allocator, fmt, .{trimmed});
+        if (pathExists(io, cand)) return cand;
+        allocator.free(cand);
+    }
+    return null;
+}
+
 fn hasHfCheckpointInDir(allocator: std.mem.Allocator, io: std.Io, dir_path: []const u8) !bool {
     const trimmed = std.mem.trimEnd(u8, dir_path, "/");
     const cfg_p = try std.fmt.allocPrint(allocator, "{s}/config.json", .{trimmed});
     defer allocator.free(cfg_p);
-    if (!pathExists(io, cfg_p)) return false;
-    const idx_p = try std.fmt.allocPrint(allocator, "{s}/model.safetensors.index.json", .{trimmed});
-    defer allocator.free(idx_p);
-    if (pathExists(io, idx_p)) return true;
-    const mono_p = try std.fmt.allocPrint(allocator, "{s}/model.safetensors", .{trimmed});
-    defer allocator.free(mono_p);
-    return pathExists(io, mono_p);
+    const params_p = try std.fmt.allocPrint(allocator, "{s}/params.json", .{trimmed});
+    defer allocator.free(params_p);
+    if (!pathExists(io, cfg_p) and !pathExists(io, params_p)) return false;
+
+    const shard_files = [_][]const u8{
+        "{s}/model.safetensors.index.json",
+        "{s}/model.safetensors",
+        "{s}/consolidated.safetensors.index.json",
+        "{s}/consolidated.safetensors",
+    };
+    for (shard_files) |fmt| {
+        const p = try std.fmt.allocPrint(allocator, fmt, .{trimmed});
+        defer allocator.free(p);
+        if (pathExists(io, p)) return true;
+    }
+    return false;
 }
 
 fn cachedGgufPackMatchesSource(allocator: std.mem.Allocator, pack_path: []const u8, src_path: []const u8) bool {
@@ -288,19 +312,7 @@ fn prepareDirPack(
         var tok_fitq: ?[]u8 = if (opts.tokenizer_override) |t| try allocator.dupe(u8, t) else null;
         errdefer if (tok_fitq) |tp| allocator.free(tp);
         if (tok_fitq == null) {
-            const trim_dir = std.mem.trimEnd(u8, effective_dir, "/");
-            const cand = try std.fmt.allocPrint(allocator, "{s}/tokenizer.json", .{trim_dir});
-            if (pathExists(io, cand)) {
-                tok_fitq = cand;
-            } else {
-                allocator.free(cand);
-                const compat = try std.fmt.allocPrint(allocator, "{s}/tokenizer-compat/tokenizer.json", .{trim_dir});
-                if (pathExists(io, compat)) {
-                    tok_fitq = compat;
-                } else {
-                    allocator.free(compat);
-                }
-            }
+            tok_fitq = try findTokenizerInDir(allocator, io, effective_dir);
         }
         const served_name = try allocator.dupe(u8, opts.served_model_name_override orelse default_served_name);
         errdefer allocator.free(served_name);
@@ -374,18 +386,7 @@ fn prepareDirPack(
             allocator.free(pack_tok);
         }
     } else {
-        const cand = try std.fmt.allocPrint(allocator, "{s}/tokenizer.json", .{std.mem.trimEnd(u8, effective_dir, "/")});
-        if (pathExists(io, cand)) {
-            tok_path = cand;
-        } else {
-            allocator.free(cand);
-            const compat = try std.fmt.allocPrint(allocator, "{s}/tokenizer-compat/tokenizer.json", .{std.mem.trimEnd(u8, effective_dir, "/")});
-            if (pathExists(io, compat)) {
-                tok_path = compat;
-            } else {
-                allocator.free(compat);
-            }
-        }
+        tok_path = try findTokenizerInDir(allocator, io, effective_dir);
     }
     errdefer if (tok_path) |tp| allocator.free(tp);
 
@@ -448,11 +449,9 @@ pub fn resolveAndPrepareModel(
             var tok_path: ?[]u8 = if (opts.tokenizer_override) |t| try allocator.dupe(u8, t) else null;
             if (tok_path == null) {
                 if (opts.model_dir_override) |md| {
-                    const c = try std.fmt.allocPrint(allocator, "{s}/tokenizer.json", .{md});
-                    if (pathExists(io, c)) tok_path = c else allocator.free(c);
+                    tok_path = try findTokenizerInDir(allocator, io, md);
                 } else if (std.fs.path.dirname(pf)) |pdir| {
-                    const c = try std.fmt.allocPrint(allocator, "{s}/tokenizer.json", .{pdir});
-                    if (pathExists(io, c)) tok_path = c else allocator.free(c);
+                    tok_path = try findTokenizerInDir(allocator, io, pdir);
                 }
             }
             return .{
@@ -489,8 +488,7 @@ pub fn resolveAndPrepareModel(
             if (std.fs.path.dirname(parsed.target)) |pdir| {
                 mc = readConfigMetadataInDirOrPack(allocator, io, pdir, parsed.target) catch .{};
                 if (tok_path == null) {
-                    const c = try std.fmt.allocPrint(allocator, "{s}/tokenizer.json", .{pdir});
-                    if (pathExists(io, c)) tok_path = c else allocator.free(c);
+                    tok_path = try findTokenizerInDir(allocator, io, pdir);
                 }
             } else if (loadConfigFromPackPath(allocator, parsed.target)) |pm| {
                 mc = pm;

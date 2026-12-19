@@ -2115,6 +2115,176 @@ pub fn packStackedHi2V6MergedPartsFromDir(
     });
 }
 
+/// Measures the exact byte size of a single `[num_experts, r_slice, k_cols]` HI2 v6 blob assembled
+/// from individual per-expert `{layer_prefix}.experts.{e}.{weight_name}.hi2v6_*` safetensors.
+pub fn measurePerExpertHi2V6BlobBytes(
+    allocator: std.mem.Allocator,
+    dir: *SafetensorsDir,
+    layer_prefix: []const u8,
+    weight_name: []const u8,
+    num_experts: usize,
+    r_slice: u32,
+    k_cols: u32,
+    rot_in: u16,
+    expected_blk_k: u32,
+) !u64 {
+    if (num_experts == 0 or (r_slice % hi2_v6.TILE_H_V6) != 0 or (k_cols % hi2_v6.TILE_W_V6) != 0) {
+        return error.InvalidHi2V6Shape;
+    }
+    const n_rt: usize = r_slice / hi2_v6.TILE_H_V6;
+    const n_kt: usize = k_cols / hi2_v6.TILE_W_V6;
+    const tiles_per_slice = n_rt * n_kt;
+    const all_cids = try allocator.alloc(u8, num_experts * tiles_per_slice);
+    defer allocator.free(all_cids);
+
+    var total_words: usize = 0;
+    var has_cb3 = false;
+    var blk_k: u32 = 0;
+    var name_buf: [256]u8 = undefined;
+    for (0..num_experts) |e| {
+        const prefix = try std.fmt.bufPrint(&name_buf, "{s}.experts.{d}.{s}", .{ layer_prefix, e, weight_name });
+        var key_buf: [256]u8 = undefined;
+        const codes_res = (try dir.getTensor(try std.fmt.bufPrint(&key_buf, "{s}.hi2v6_codes", .{prefix}))) orelse return error.MissingHi2Tensor;
+        const tc_res = (try dir.getTensor(try std.fmt.bufPrint(&key_buf, "{s}.hi2v6_tile_code_id", .{prefix}))) orelse return error.MissingHi2Tensor;
+        const to_res_opt = try dir.getTensor(try std.fmt.bufPrint(&key_buf, "{s}.hi2v6_tile_off", .{prefix}));
+        const rs_res = (try dir.getTensor(try std.fmt.bufPrint(&key_buf, "{s}.hi2v6_row_scale", .{prefix}))) orelse return error.MissingHi2Tensor;
+        if (rs_res.meta.numel() != r_slice) return error.InvalidHi2V6Shape;
+
+        if (to_res_opt != null) {
+            if (tc_res.meta.numel() != tiles_per_slice) return error.LengthMismatch;
+            @memcpy(all_cids[e * tiles_per_slice ..][0..tiles_per_slice], tc_res.bytes);
+        } else {
+            var slim = try expandSlimHi2V6Layout(allocator, tc_res.bytes, codes_res.meta.numel(), n_rt);
+            defer slim.deinit(allocator);
+            if (slim.n_kt != n_kt) return error.InvalidHi2V6Shape;
+            @memcpy(all_cids[e * tiles_per_slice ..][0..tiles_per_slice], slim.tile_code_id);
+        }
+        total_words += codes_res.meta.numel();
+        if (!has_cb3) {
+            has_cb3 = (try dir.getTensor(try std.fmt.bufPrint(&key_buf, "{s}.hi2v6_cb3_a", .{prefix}))) != null or
+                (try dir.getTensor(try std.fmt.bufPrint(&key_buf, "{s}.hi2v6_cb3_b", .{prefix}))) != null;
+        }
+        if (e == 0) {
+            if (try dir.getTensor(try std.fmt.bufPrint(&key_buf, "{s}.hi2v6_blk_scale", .{prefix}))) |bs_res| {
+                blk_k = try inferHi2V6BlkScaleShape(bs_res, r_slice, k_cols, rot_in, expected_blk_k);
+            }
+        }
+    }
+    const layout = try hi2_v6.computeV6BlobLayout(
+        @intCast(num_experts),
+        r_slice,
+        k_cols,
+        all_cids,
+        total_words,
+        has_cb3,
+        blk_k,
+    );
+    return @intCast(layout.total_bytes);
+}
+
+/// Packs individual per-expert `{layer_prefix}.experts.{e}.{weight_name}.hi2v6_*` safetensors
+/// into one stacked `[num_experts, r_slice, k_cols]` HI2 v6 blob (automatically SoA when uniform).
+pub fn packPerExpertHi2V6BlobFromDir(
+    allocator: std.mem.Allocator,
+    dir: *SafetensorsDir,
+    layer_prefix: []const u8,
+    weight_name: []const u8,
+    num_experts: usize,
+    r_slice: u32,
+    k_cols: u32,
+    rot_in: u16,
+    rot_out: u16,
+    outer_svh: bool,
+    col_seed: u32,
+    row_seed: u32,
+    expected_blk_k: u32,
+) ![]align(64) u8 {
+    if (num_experts == 0 or (r_slice % hi2_v6.TILE_H_V6) != 0 or (k_cols % hi2_v6.TILE_W_V6) != 0) {
+        return error.InvalidHi2V6Shape;
+    }
+    const n_rt: usize = r_slice / hi2_v6.TILE_H_V6;
+    const n_kt: usize = k_cols / hi2_v6.TILE_W_V6;
+    const tiles_per_slice = n_rt * n_kt;
+    const total_tiles = num_experts * tiles_per_slice;
+
+    var all_codes = std.ArrayList(u32).empty;
+    defer all_codes.deinit(allocator);
+    const tile_off = try allocator.alloc(u32, total_tiles + 1);
+    defer allocator.free(tile_off);
+    const tile_code_id = try allocator.alloc(u8, total_tiles);
+    defer allocator.free(tile_code_id);
+    const row_scale = try allocator.alloc(f32, num_experts * r_slice);
+    defer allocator.free(row_scale);
+
+    var blk_k: u32 = 0;
+    var blk_scale_buf: ?[]u16 = null;
+    defer if (blk_scale_buf) |bs| allocator.free(bs);
+    var cb3_a_buf: [8]i8 = undefined;
+    var cb3_b_buf: [8]i8 = undefined;
+    var has_cb3_a = false;
+    var has_cb3_b = false;
+
+    var word_cursor: u32 = 0;
+    var name_buf: [256]u8 = undefined;
+    for (0..num_experts) |e| {
+        const prefix = try std.fmt.bufPrint(&name_buf, "{s}.experts.{d}.{s}", .{ layer_prefix, e, weight_name });
+        var owned = try readSingleHi2V6FromDir(allocator, dir, prefix, rot_in, expected_blk_k);
+        defer owned.deinit();
+        if (owned.r_total != r_slice or owned.k_cols != k_cols) return error.InvalidHi2V6Shape;
+        if (owned.tile_code_id.len != tiles_per_slice or owned.tile_off.len != tiles_per_slice + 1) return error.LengthMismatch;
+
+        if (e == 0) {
+            blk_k = owned.blk_k;
+            if (owned.blk_scale_opt) |bs0| {
+                blk_scale_buf = try allocator.alloc(u16, num_experts * bs0.len);
+            }
+            if (owned.cb3_a_opt) |ca| {
+                @memcpy(&cb3_a_buf, ca[0..8]);
+                has_cb3_a = true;
+            }
+            if (owned.cb3_b_opt) |cb| {
+                @memcpy(&cb3_b_buf, cb[0..8]);
+                has_cb3_b = true;
+            }
+        } else if (owned.blk_k != blk_k) {
+            return error.InvalidHi2V6BlkScale;
+        }
+
+        try all_codes.appendSlice(allocator, owned.codes);
+        for (0..tiles_per_slice) |t| {
+            tile_off[e * tiles_per_slice + t] = word_cursor + owned.tile_off[t];
+        }
+        word_cursor += @intCast(owned.codes.len);
+        @memcpy(tile_code_id[e * tiles_per_slice ..][0..tiles_per_slice], owned.tile_code_id);
+        @memcpy(row_scale[e * r_slice ..][0..r_slice], owned.row_scale);
+        if (blk_scale_buf) |bs_dst| {
+            const bs_src = owned.blk_scale_opt orelse return error.InvalidHi2V6BlkScale;
+            const per_exp = bs_src.len;
+            @memcpy(bs_dst[e * per_exp ..][0..per_exp], bs_src);
+        }
+    }
+    tile_off[total_tiles] = word_cursor;
+
+    return try hi2_v6.buildHi2V6Blob(allocator, .{
+        .num_slices = @intCast(num_experts),
+        .r_slice = r_slice,
+        .k_pad = k_cols,
+        .codes = all_codes.items,
+        .tile_off = tile_off,
+        .tile_code_id = tile_code_id,
+        .row_scale = row_scale,
+        .cb3_a = if (has_cb3_a) &cb3_a_buf else null,
+        .cb3_b = if (has_cb3_b) &cb3_b_buf else null,
+        .rot_in = rot_in,
+        .rot_out = rot_out,
+        .outer_svh = outer_svh,
+        .col_seed = col_seed,
+        .row_seed = row_seed,
+        .blk_scale = blk_scale_buf,
+        .blk_k = blk_k,
+    });
+}
+
 test "expandSlimHi2V6Layout matches v6.2 slim derivation" {
     const allocator = std.testing.allocator;
     const cids = [_]u8{ 14, 2, 1 };

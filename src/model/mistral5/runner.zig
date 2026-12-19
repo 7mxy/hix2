@@ -676,12 +676,13 @@ pub const Runner = struct {
                 var off: u32 = 0;
                 while (off < sm) {
                     const bm = @min(DSA_IDX_BATCH, sm - off);
+                    const idx_q_start_ptr: u64 = if (is_decode and off == 0) st.pos_gpu_va else 0;
                     const sc_a = abi.Hix2Mistral5DsaIdxScoresArgs{
                         .q_idx_va = rk.scratch.dsa_idx_q.va + @as(u64, tok_off + off) * idx_nh * idx_hd * 2,
                         .w_proj_va = rk.scratch.dsa_idx_w.va + @as(u64, tok_off + off) * idx_nh * 2,
                         .k_idx_cache_va = kv_ik_va,
                         .scores_out_va = rk.scratch.dsa_idx_scores.va,
-                        .q_start_ptr_va = st.pos_gpu_va,
+                        .q_start_ptr_va = idx_q_start_ptr,
                         .m_tokens = bm,
                         .n_heads = idx_nh,
                         .head_dim = idx_hd,
@@ -694,7 +695,7 @@ pub const Runner = struct {
                     const tk_a = abi.Hix2Mistral5DsaIdxTopkArgs{
                         .scores_va = rk.scratch.dsa_idx_scores.va,
                         .topk_ids_va = topk_va + @as(u64, off) * mc.dsa_topk * 4,
-                        .q_start_ptr_va = st.pos_gpu_va,
+                        .q_start_ptr_va = idx_q_start_ptr,
                         .m_tokens = bm,
                         .scores_stride = stride,
                         .topk = mc.dsa_topk,

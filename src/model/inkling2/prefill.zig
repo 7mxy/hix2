@@ -395,17 +395,20 @@ pub fn computePrefillL3Splits(pos_start: u32, cur_m: u32, window: u32, nkv: u32,
     if (t1 <= 32) return .{ .num_splits = 1, .tiles_per_split = 0 };
     const cu_target: u32 = if (cu_count > 0) cu_count else 72;
     const is_rdna3 = cu_target >= 96;
+    const q_tiles: u32 = (cur_m + 15) / 16;
+    const base_ctas: u32 = @max(@as(u32, 1), q_tiles * @max(@as(u32, 1), nkv));
     const l3_min: u32 = if (is_rdna3) blk: {
         if (t1 <= 256) break :blk 4;
         if (t1 < 512) break :blk 8;
         break :blk if (kv_mode == .fp16) 16 else 12;
     } else blk: {
+        // On RDNA2 (128 MiB Infinity Cache), FP16 KV >= 64K tokens exceeds L3 capacity;
+        // forcing splits=8 when CUs are already saturated (base_ctas >= cu_target) causes L3 thrashing (-22..30%).
+        if (kv_mode == .fp16 and t1 >= 1024 and base_ctas >= cu_target) break :blk 1;
         if (t1 <= 256) break :blk if (kv_mode == .int8_per32) 2 else 4;
         if (t1 < 1024) break :blk if (kv_mode == .int8_per32) 4 else 8;
         break :blk 8;
     };
-    const q_tiles: u32 = (cur_m + 15) / 16;
-    const base_ctas: u32 = @max(@as(u32, 1), q_tiles * @max(@as(u32, 1), nkv));
     const cu_splits: u32 = (cu_target + base_ctas - 1) / base_ctas;
     const max_useful: u32 = @max(@as(u32, 1), t1 / 8);
     const arch_cap: u32 = if (!is_rdna3 and t1 < 1024) @max(@as(u32, 8), cu_splits) else abi.HIX2_PREFILL_MAX_SPLITS;
@@ -3933,4 +3936,8 @@ test "computePrefillL3Splits CU scaling" {
     try std.testing.expectEqual(@as(u32, 24), computePrefillL3Splits(131072, 16, 0, 4, 96, .fp16).num_splits);
     try std.testing.expectEqual(@as(u32, 8), computePrefillL3Splits(4096, 16, 0, 8, 96, .fp16).num_splits);
     try std.testing.expectEqual(abi.HIX2_PREFILL_MAX_SPLITS, computePrefillL3Splits(131072, 16, 0, 2, 96, .fp16).num_splits);
+    // RDNA2 saturated FP16 long-context (>=64K) keeps splits=1 instead of thrashing L3.
+    try std.testing.expectEqual(@as(u32, 1), computePrefillL3Splits(130560, 512, 0, 4, 72, .fp16).num_splits);
+    try std.testing.expectEqual(@as(u32, 1), computePrefillL3Splits(130048, 1024, 0, 4, 72, .fp16).num_splits);
+    try std.testing.expectEqual(@as(u32, 8), computePrefillL3Splits(130560, 512, 0, 4, 72, .int8_per32).num_splits);
 }

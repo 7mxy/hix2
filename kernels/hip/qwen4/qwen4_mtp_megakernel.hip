@@ -544,8 +544,9 @@ __device__ __forceinline__ void mtp_phase_qsa_prep(
                         G_PTR(uint16_t) v_dst = k_dst + pool_stride;
                         k_dst[i0_qsa] = hix2_f2h_bits(r0);
                         k_dst[i1_qsa] = hix2_f2h_bits(r1);
-                        v_dst[tid] = v_ptr[tid];
-                        v_dst[tid + 128u] = v_ptr[tid + 128u];
+                        if (tid < 32u) {
+                            reinterpret_cast<G_PTR(uint4)>(v_dst)[tid] = reinterpret_cast<G_CPTR(uint4)>(v_ptr)[tid];
+                        }
                     } else {
                         constexpr uint64_t rec_bytes = 288ull;
                         const uint64_t intra_rec = static_cast<uint64_t>(kh) * blk_sz + slot;

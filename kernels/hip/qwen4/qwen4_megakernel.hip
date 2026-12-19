@@ -6207,16 +6207,15 @@ __device__ __forceinline__ void qwen4_megakernel_body(
                                         const uint32_t intra_off = (kh * blk_sz + slot) * 256u;
                                         const uint16_t k0_bits = hix2_f2h_bits(r0);
                                         const uint16_t k1_bits = hix2_f2h_bits(r1);
-                                        const uint16_t v0_bits = v_ptr[htid];
-                                        const uint16_t v1_bits = v_ptr[htid + 128u];
+                                        uint4 v4_vec = make_uint4(0u, 0u, 0u, 0u);
+                                        if (htid < 32u) v4_vec = reinterpret_cast<G_CPTR(uint4)>(v_ptr)[htid];
                                         if (v_blk >= 0) {
                                             const uint64_t dst_off = static_cast<uint64_t>(v_blk) * 2u * pool_stride_p + intra_off;
                                             G_PTR(uint16_t) k_dst = reinterpret_cast<G_PTR(uint16_t)>(pool_va) + dst_off;
                                             G_PTR(uint16_t) v_dst = k_dst + pool_stride_p;
                                             k_dst[idx0] = k0_bits;
                                             k_dst[idx1] = k1_bits;
-                                            v_dst[htid] = v0_bits;
-                                            v_dst[htid + 128u] = v1_bits;
+                                            if (htid < 32u) reinterpret_cast<G_PTR(uint4)>(v_dst)[htid] = v4_vec;
                                         }
                                         if (has_host) {
                                             const uint64_t dst_off = static_cast<uint64_t>(blk) * 2u * pool_stride_p + intra_off;
@@ -6224,8 +6223,7 @@ __device__ __forceinline__ void qwen4_megakernel_body(
                                             G_PTR(uint16_t) v_dst_h = k_dst_h + pool_stride_p;
                                             k_dst_h[idx0] = k0_bits;
                                             k_dst_h[idx1] = k1_bits;
-                                            v_dst_h[htid] = v0_bits;
-                                            v_dst_h[htid + 128u] = v1_bits;
+                                            if (htid < 32u) reinterpret_cast<G_PTR(uint4)>(v_dst_h)[htid] = v4_vec;
                                         }
                                     } else {
                                         constexpr uint64_t rec_bytes = 288ull;

@@ -724,8 +724,7 @@ pub const Lfm3Engine = struct {
         var total_rows: usize = n;
         var n_refs: usize = n;
 
-        var ts0: std.os.linux.timespec = undefined;
-        _ = std.os.linux.clock_gettime(.MONOTONIC, &ts0);
+        const ts0 = util.common.nowNs();
         if (pf_opt == null and !all_speaking and self.rn.mega_enabled and n >= 1 and n <= 16) {
             var embed_mask: u32 = 0;
             for (batch, 0..) |sl, i| {
@@ -856,10 +855,8 @@ pub const Lfm3Engine = struct {
                 try self.rn.sync();
             }
         }
-        var ts1: std.os.linux.timespec = undefined;
-        _ = std.os.linux.clock_gettime(.MONOTONIC, &ts1);
-        const step_ns: i128 = (@as(i128, ts1.sec) - @as(i128, ts0.sec)) * 1_000_000_000 +
-            (@as(i128, ts1.nsec) - @as(i128, ts0.nsec));
+        const ts1 = util.common.nowNs();
+        const step_ns: i128 = @as(i128, ts1) - @as(i128, ts0);
         if (step_ns > 0) {
             self.mixed_policy.observeStep(n, pf_chunk, @as(f64, @floatFromInt(step_ns)) / 1.0e6);
         }

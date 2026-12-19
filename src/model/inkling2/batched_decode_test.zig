@@ -161,7 +161,7 @@ fn testBatchedSoloVsConcurrentParity(
             decode.writeRingDoorbell(pkt, db);
             try decode.pollRingComplete(pkt, db, 10_000_000_000);
             m_tok = pkt.out_token_id;
-            asm volatile ("lfence" ::: .{ .memory = true });
+            if (comptime @import("builtin").cpu.arch == .x86_64) asm volatile ("lfence" ::: .{ .memory = true }) else if (comptime @import("builtin").cpu.arch == .aarch64) asm volatile ("dmb ishld" ::: .{ .memory = true });
             @memcpy(std.mem.sliceAsBytes(mega_logits), m.out_logits_host_buf.host_ptr.?[0 .. VOCAB_SIZE * @sizeOf(f32)]);
             const cs = decode.cosineSimilarityF32(solo_logits[(0 * STEPS + st) * VOCAB_SIZE ..][0..VOCAB_SIZE], mega_logits);
             if (cs < min_cos) min_cos = cs;

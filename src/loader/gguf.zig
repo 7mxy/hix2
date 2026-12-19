@@ -3,7 +3,8 @@
 
 const std = @import("std");
 const builtin = @import("builtin");
-const linux = std.os.linux;
+const is_linux = builtin.os.tag == .linux;
+const linux = if (is_linux) std.os.linux else struct {};
 
 pub const GGUF_MAGIC: [4]u8 = "GGUF".*;
 pub const DEFAULT_ALIGNMENT: u64 = 32;
@@ -316,7 +317,7 @@ pub const GgufFile = struct {
     tensor_map: std.StringHashMap(usize),
 
     pub fn open(allocator: std.mem.Allocator, path: []const u8) !GgufFile {
-        if (builtin.os.tag != .linux) return error.UnsupportedOs;
+        if (comptime !is_linux) return error.UnsupportedOs;
         const path_z = try allocator.allocSentinel(u8, path.len, 0);
         defer allocator.free(path_z);
         @memcpy(path_z, path);

@@ -357,7 +357,7 @@ pub const SoloSpecRankRuntime = struct {
         const bytes = n_descs * @sizeOf(abi.Hix2BatchCopyDesc);
         if (self.snap_descs_buf.host_ptr) |hp| {
             @memcpy(hp[0..bytes], std.mem.sliceAsBytes(self.snap_descs_host[0..n_descs]));
-            asm volatile ("sfence" ::: .{ .memory = true });
+            if (comptime @import("builtin").cpu.arch == .x86_64) asm volatile ("sfence" ::: .{ .memory = true }) else if (comptime @import("builtin").cpu.arch == .aarch64) asm volatile ("dmb ishst" ::: .{ .memory = true });
         } else {
             try device.copyH2D(self.snap_descs_buf, 0, std.mem.sliceAsBytes(self.snap_descs_host[0..n_descs]));
         }
@@ -845,7 +845,7 @@ pub const SoloSpecRuntime = struct {
         var draft_toks: [MAX_SOLOSPEC_BLOCK]u32 = @splat(0);
         if (!is_stoch) {
             if (w == 1) {
-                asm volatile ("lfence" ::: .{ .memory = true });
+                if (comptime @import("builtin").cpu.arch == .x86_64) asm volatile ("lfence" ::: .{ .memory = true }) else if (comptime @import("builtin").cpu.arch == .aarch64) asm volatile ("dmb ishld" ::: .{ .memory = true });
                 const p_ptr: [*]const u32 = @ptrCast(@alignCast(self.ranks[0].draft_preds_host.host_ptr.?));
                 for (0..k_draft) |di| {
                     draft_toks[di] = p_ptr[1 + di];
@@ -970,7 +970,7 @@ pub const SoloSpecRuntime = struct {
         var bonus_or_fix_tok: u32 = 0;
 
         if (!is_stoch) {
-            asm volatile ("lfence" ::: .{ .memory = true });
+            if (comptime @import("builtin").cpu.arch == .x86_64) asm volatile ("lfence" ::: .{ .memory = true }) else if (comptime @import("builtin").cpu.arch == .aarch64) asm volatile ("dmb ishld" ::: .{ .memory = true });
             const p_ptr: [*]const u32 = @ptrCast(@alignCast(self.ranks[0].verify_preds_host.host_ptr.?));
             @memcpy(ver_preds[0..block_w], p_ptr[0..block_w]);
             if (w == 1) {

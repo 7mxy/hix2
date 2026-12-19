@@ -1,4 +1,5 @@
 const std = @import("std");
+const builtin = @import("builtin");
 const abi = @import("abi");
 const build_options = @import("build_options");
 const util_mod = @import("util");
@@ -353,11 +354,15 @@ pub fn main(init: std.process.Init) !void {
     var cpu_dev_opt: ?*cpu_hal.CpuHal = null;
     const device = switch (cli.backend_kind) {
         .kfd_aql => blk_kfd: {
+            if (comptime builtin.os.tag != .linux) return error.UnsupportedBackend;
             const kd = try kfd_aql.KfdAql.createWithArch(allocator, cli.gpu_arch_opt);
             kd.setSdmaEnabled(cli.sdma_enabled);
             break :blk_kfd kd.halHandle();
         },
-        .hip_thin => (try hip_thin.HipThin.createWithArch(allocator, cli.gpu_arch_opt)).halHandle(),
+        .hip_thin => blk_hip: {
+            if (comptime builtin.os.tag != .linux) return error.UnsupportedBackend;
+            break :blk_hip (try hip_thin.HipThin.createWithArch(allocator, cli.gpu_arch_opt)).halHandle();
+        },
         .cpu => blk_cpu: {
             const cd = try cpu_hal.CpuHal.create(allocator, cli.cpu_isa_opt, cli.cpu_threads);
             cpu_dev_opt = cd;

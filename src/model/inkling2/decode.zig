@@ -2227,7 +2227,7 @@ pub fn pollRingComplete(pkt: *const volatile abi.Hix2StepPacket, expected: u64, 
     while (true) {
         const cur = @atomicLoad(u64, @as(*const u64, @ptrCast(@volatileCast(&pkt.complete_seq))), .acquire);
         if (cur >= expected) {
-            asm volatile ("lfence" ::: .{ .memory = true });
+            if (comptime @import("builtin").cpu.arch == .x86_64) asm volatile ("lfence" ::: .{ .memory = true }) else if (comptime @import("builtin").cpu.arch == .aarch64) asm volatile ("dmb ishld" ::: .{ .memory = true });
             if (pkt.status == abi.HIX2_STEP_STATUS_ABORT) return error.BarrierAborted;
             if (pkt.status != abi.HIX2_STEP_STATUS_OK) return error.KernelFailed;
             return;

@@ -2653,7 +2653,7 @@ pub fn writeQsaLayerResolveItems(
         };
     }
     qs.writeLayerResolveItems(layer_idx, items_buf[0..n]);
-    asm volatile ("sfence" ::: .{ .memory = true });
+    if (comptime @import("builtin").cpu.arch == .x86_64) asm volatile ("sfence" ::: .{ .memory = true }) else if (comptime @import("builtin").cpu.arch == .aarch64) asm volatile ("dmb ishst" ::: .{ .memory = true });
 }
 
 pub fn submitQsaRingResolveAndCopy(
@@ -5894,8 +5894,10 @@ fn trySubmitHybridCpuTailLayer(
         // and visible to GPU L2 (system acquire) even when resident expert descriptors were cached.
         if (comptime @import("builtin").cpu.arch == .x86_64) {
             asm volatile ("sfence" ::: .{ .memory = true });
+        } else if (comptime @import("builtin").cpu.arch == .aarch64) {
+            asm volatile ("dmb ish" ::: .{ .memory = true });
         } else {
-            std.atomic.fence(.seq_cst);
+            asm volatile ("" ::: .{ .memory = true });
         }
         try self.device.submitBarrierEx(rk.q, &.{}, null, .{
             .barrier = false,
@@ -7302,7 +7304,7 @@ fn readBatchTokensPostWait(
     if (w == 1 or !any_stochastic) {
         if (self.step_io_bufs[0]) |io_buf| {
             if (io_buf.host_ptr) |hp| {
-                asm volatile ("lfence" ::: .{ .memory = true });
+                if (comptime @import("builtin").cpu.arch == .x86_64) asm volatile ("lfence" ::: .{ .memory = true }) else if (comptime @import("builtin").cpu.arch == .aarch64) asm volatile ("dmb ishld" ::: .{ .memory = true });
                 const out_ptr: [*]const u32 = @ptrCast(@alignCast(hp + self.step_io_out_off + @as(usize, io_slot) * self.step_io_out_stride));
                 for (0..n_sample) |s_idx| {
                     out_tokens[sample_idx_slice[s_idx]] = out_ptr[s_idx];
@@ -7323,7 +7325,7 @@ fn readBatchTokensPostWait(
     }
 
     if (all_staged) {
-        asm volatile ("lfence" ::: .{ .memory = true });
+        if (comptime @import("builtin").cpu.arch == .x86_64) asm volatile ("lfence" ::: .{ .memory = true }) else if (comptime @import("builtin").cpu.arch == .aarch64) asm volatile ("dmb ishld" ::: .{ .memory = true });
     }
     for (0..n_sample) |s_idx| {
         const bi = sample_idx_slice[s_idx];
@@ -8167,7 +8169,7 @@ fn forwardBatchImpl(
         }
     }
     if (used_pinned_tok or steer_ctx.use_tok_alphas) {
-        asm volatile ("sfence" ::: .{ .memory = true });
+        if (comptime @import("builtin").cpu.arch == .x86_64) asm volatile ("sfence" ::: .{ .memory = true }) else if (comptime @import("builtin").cpu.arch == .aarch64) asm volatile ("dmb ishst" ::: .{ .memory = true });
     }
 
     const ple_dim: usize = mc.ple_embed_dim;

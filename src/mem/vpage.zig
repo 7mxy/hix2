@@ -1,6 +1,7 @@
 const std = @import("std");
 const builtin = @import("builtin");
-const linux = std.os.linux;
+const is_linux = builtin.os.tag == .linux;
+const linux = if (is_linux) std.os.linux else struct {};
 const abi = @import("abi");
 const util = @import("util");
 const hal = @import("../hal/hal.zig");
@@ -77,7 +78,7 @@ pub const PoolConfig = struct {
     protected_ratio_pct: u8 = 25,
     promote_threshold: u8 = 2,
     aging_interval: u32 = 2048,
-    disk_fd: ?linux.fd_t = null,
+    disk_fd: ?util.common.Fd = null,
     vram_kind: hal.MemKind = .device_cached,
     external_vram: bool = false,
     initial_slot_vas: ?[]const u64 = null,
@@ -96,35 +97,47 @@ pub fn isDiskAligned(ptr: [*]const u8, len: usize, offset: u64) bool {
 }
 
 pub const OpenedDiskFile = struct {
-    fd: linux.fd_t,
+    fd: util.common.Fd,
     direct: bool,
 };
 
 pub fn openDirectOrBuffered(path_z: [*:0]const u8) !OpenedDiskFile {
-    const fd_rc = linux.open(
-        path_z,
-        .{ .ACCMODE = .RDWR, .CREAT = true, .EXCL = true, .NOFOLLOW = true, .CLOEXEC = true },
-        0o600,
-    );
-    if (linux.errno(fd_rc) != .SUCCESS) return error.OpenFailed;
-    const fd: linux.fd_t = @intCast(fd_rc);
+    if (comptime is_linux) {
+        const fd_rc = linux.open(
+            path_z,
+            .{ .ACCMODE = .RDWR, .CREAT = true, .EXCL = true, .NOFOLLOW = true, .CLOEXEC = true },
+            0o600,
+        );
+        if (linux.errno(fd_rc) != .SUCCESS) return error.OpenFailed;
+        const fd: util.common.Fd = @intCast(fd_rc);
 
-    const get_rc = linux.fcntl(fd, linux.F.GETFL, 0);
-    if (linux.errno(get_rc) == .SUCCESS) {
-        const direct_flag: u32 = @bitCast(linux.O{ .DIRECT = true });
-        const set_rc = linux.fcntl(fd, linux.F.SETFL, get_rc | @as(usize, direct_flag));
-        if (linux.errno(set_rc) == .SUCCESS) {
-            return .{ .fd = fd, .direct = true };
+        const get_rc = linux.fcntl(fd, linux.F.GETFL, 0);
+        if (linux.errno(get_rc) == .SUCCESS) {
+            const direct_flag: u32 = @bitCast(linux.O{ .DIRECT = true });
+            const set_rc = linux.fcntl(fd, linux.F.SETFL, get_rc | @as(usize, direct_flag));
+            if (linux.errno(set_rc) == .SUCCESS) {
+                return .{ .fd = fd, .direct = true };
+            }
         }
+        return .{ .fd = fd, .direct = false };
+    } else {
+        const rc = std.c.open(
+            path_z,
+            .{ .ACCMODE = .RDWR, .CREAT = true, .EXCL = true, .NOFOLLOW = true, .CLOEXEC = true },
+            @as(std.c.mode_t, 0o600),
+        );
+        if (rc < 0) return error.OpenFailed;
+        return .{ .fd = @intCast(rc), .direct = false };
     }
-    return .{ .fd = fd, .direct = false };
 }
 
-pub fn preadExactFd(fd: linux.fd_t, dst: []u8, offset: u64) !void {
+pub fn preadExactFd(fd: util.common.Fd, dst: []u8, offset: u64) !void {
     return util.common.preadExactFd(fd, dst, offset);
 }
 
 pub const pwriteExactFd = util.common.pwriteExactFd;
+
+const IoUringType = if (is_linux) linux.IoUring else void;
 
 /// Reusable `io_uring` helper (`QD=32..64`) with `IORING_REGISTER_BUFFERS` fixed-buffer support
 /// in <= 1 GiB chunks and automatic fallback to `pread`/`pwrite` if `IoUring.init` fails.
@@ -143,12 +156,15 @@ pub const DirectIoRing = struct {
     };
 
     allocator: std.mem.Allocator,
-    ring: ?linux.IoUring = null,
+    ring: ?IoUringType = null,
     reg_iovecs: []std.posix.iovec = &.{},
     buffers_registered: bool = false,
 
     pub fn init(allocator: std.mem.Allocator) DirectIoRing {
-        const ring_opt: ?linux.IoUring = linux.IoUring.init(RING_ENTRIES, 0) catch null;
+        const ring_opt: ?IoUringType = if (comptime is_linux)
+            (linux.IoUring.init(RING_ENTRIES, 0) catch null)
+        else
+            null;
         return .{
             .allocator = allocator,
             .ring = ring_opt,
@@ -156,13 +172,15 @@ pub const DirectIoRing = struct {
     }
 
     pub fn deinit(self: *DirectIoRing) void {
-        if (self.ring) |*r| {
-            if (self.buffers_registered) {
-                r.unregister_buffers() catch {};
-                self.buffers_registered = false;
+        if (comptime is_linux) {
+            if (self.ring) |*r| {
+                if (self.buffers_registered) {
+                    r.unregister_buffers() catch {};
+                    self.buffers_registered = false;
+                }
+                r.deinit();
+                self.ring = null;
             }
-            r.deinit();
-            self.ring = null;
         }
         if (self.reg_iovecs.len > 0) {
             self.allocator.free(self.reg_iovecs);
@@ -171,6 +189,7 @@ pub const DirectIoRing = struct {
     }
 
     pub fn registerBuffer(self: *DirectIoRing, base: [*]u8, total_len: usize) void {
+        if (comptime !is_linux) return;
         const r = &(self.ring orelse return);
         if (total_len == 0 or ((@intFromPtr(base) | total_len) & (DISK_ALIGN - 1)) != 0) return;
 
@@ -217,7 +236,7 @@ pub const DirectIoRing = struct {
         return null;
     }
 
-    fn execFallbackOp(fd: linux.fd_t, io_op: IoOp) !void {
+    fn execFallbackOp(fd: util.common.Fd, io_op: IoOp) !void {
         switch (io_op.op) {
             .read => try preadExactFd(fd, io_op.buf[0..io_op.len], io_op.offset),
             .write => try pwriteExactFd(fd, io_op.buf[0..io_op.len], io_op.offset),
@@ -226,34 +245,40 @@ pub const DirectIoRing = struct {
 
     /// Submits up to `RING_ENTRIES` ops asynchronously into `io_uring`.
     /// Returns the number of pending CQEs for `waitBatch` (0 when synchronous fallback ran).
-    pub fn submitBatchAsync(self: *DirectIoRing, fd: linux.fd_t, ops: []const IoOp) !usize {
+    pub fn submitBatchAsync(self: *DirectIoRing, fd: util.common.Fd, ops: []const IoOp) !usize {
         if (ops.len == 0) return 0;
-        const r = &(self.ring orelse {
+        if (comptime !is_linux) {
             for (ops) |op| try execFallbackOp(fd, op);
             return 0;
-        });
-        if (ops.len > RING_ENTRIES) return error.BatchTooLarge;
+        } else {
+            const r = &(self.ring orelse {
+                for (ops) |op| try execFallbackOp(fd, op);
+                return 0;
+            });
+            if (ops.len > RING_ENTRIES) return error.BatchTooLarge;
 
-        for (ops, 0..) |op, idx| {
-            if (self.findRegisteredChunk(op.buf, op.len)) |buf_idx| {
-                var iov = std.posix.iovec{ .base = op.buf, .len = op.len };
-                _ = switch (op.op) {
-                    .read => try r.read_fixed(@intCast(idx), fd, &iov, op.offset, buf_idx),
-                    .write => try r.write_fixed(@intCast(idx), fd, &iov, op.offset, buf_idx),
-                };
-            } else {
-                _ = switch (op.op) {
-                    .read => try r.read(@intCast(idx), fd, .{ .buffer = op.buf[0..op.len] }, op.offset),
-                    .write => try r.write(@intCast(idx), fd, op.buf[0..op.len], op.offset),
-                };
+            for (ops, 0..) |op, idx| {
+                if (self.findRegisteredChunk(op.buf, op.len)) |buf_idx| {
+                    var iov = std.posix.iovec{ .base = op.buf, .len = op.len };
+                    _ = switch (op.op) {
+                        .read => try r.read_fixed(@intCast(idx), fd, &iov, op.offset, buf_idx),
+                        .write => try r.write_fixed(@intCast(idx), fd, &iov, op.offset, buf_idx),
+                    };
+                } else {
+                    _ = switch (op.op) {
+                        .read => try r.read(@intCast(idx), fd, .{ .buffer = op.buf[0..op.len] }, op.offset),
+                        .write => try r.write(@intCast(idx), fd, op.buf[0..op.len], op.offset),
+                    };
+                }
             }
+            _ = try r.submit();
+            return ops.len;
         }
-        _ = try r.submit();
-        return ops.len;
     }
 
-    pub fn waitBatch(self: *DirectIoRing, fd: linux.fd_t, ops: []const IoOp, pending_count: usize) !void {
+    pub fn waitBatch(self: *DirectIoRing, fd: util.common.Fd, ops: []const IoOp, pending_count: usize) !void {
         if (pending_count == 0) return;
+        if (comptime !is_linux) return;
         const r = &(self.ring orelse return);
 
         var cqes: [RING_ENTRIES]linux.io_uring_cqe = undefined;
@@ -302,7 +327,7 @@ pub const DirectIoRing = struct {
         if (first_err) |err| return err;
     }
 
-    pub fn submitAndWaitBatch(self: *DirectIoRing, fd: linux.fd_t, ops: []const IoOp) !void {
+    pub fn submitAndWaitBatch(self: *DirectIoRing, fd: util.common.Fd, ops: []const IoOp) !void {
         var pos: usize = 0;
         while (pos < ops.len) {
             const take = @min(ops.len - pos, MAX_BATCH_QD);
@@ -2417,20 +2442,18 @@ test "VirtualPagePool 3-tier read-only oversubscribed RAM reclaims clean disk-ba
         const dz = allocator.allocSentinel(u8, tmp_dir.len, 0) catch null;
         if (dz) |d| {
             @memcpy(d, tmp_dir);
-            _ = linux.rmdir(d.ptr);
+            util.common.rmdirZ(d.ptr);
             allocator.free(d);
         }
         allocator.free(tmp_dir);
     }
     const disk_path = try std.fmt.allocPrintSentinel(allocator, "{s}/ro_spill.bin", .{tmp_dir}, 0);
     defer {
-        _ = linux.unlink(disk_path.ptr);
+        util.common.unlinkZ(disk_path.ptr);
         allocator.free(disk_path);
     }
-    const fd_rc = linux.open(disk_path.ptr, .{ .ACCMODE = .RDWR, .CREAT = true, .TRUNC = true, .CLOEXEC = true }, 0o600);
-    if (linux.errno(fd_rc) != .SUCCESS) return error.OpenFailed;
-    const fd: linux.fd_t = @intCast(fd_rc);
-    defer _ = linux.close(fd);
+    const fd = try util.common.openFd(disk_path.ptr, .rdwr_creat_trunc, 0o600);
+    defer util.common.closeFd(fd);
 
     const page_bytes: usize = 256;
     const num_pages: usize = 16;
@@ -2477,18 +2500,18 @@ test "DirectIoRing 4KiB O_DIRECT fallback and batched QD=32 write/read round-tri
         const dz = allocator.allocSentinel(u8, tmp_dir.len, 0) catch null;
         if (dz) |d| {
             @memcpy(d, tmp_dir);
-            _ = linux.rmdir(d.ptr);
+            util.common.rmdirZ(d.ptr);
             allocator.free(d);
         }
         allocator.free(tmp_dir);
     }
     const disk_path = try std.fmt.allocPrintSentinel(allocator, "{s}/direct_batch.bin", .{tmp_dir}, 0);
     defer {
-        _ = linux.unlink(disk_path.ptr);
+        util.common.unlinkZ(disk_path.ptr);
         allocator.free(disk_path);
     }
     const opened = try openDirectOrBuffered(disk_path.ptr);
-    defer _ = linux.close(opened.fd);
+    defer util.common.closeFd(opened.fd);
 
     const n_slots: usize = 36;
     const slot_bytes: usize = DISK_ALIGN;
@@ -2535,20 +2558,18 @@ test "vpage 3-tier batched disk staging does not steal active batch RAM slots" {
         const dz = allocator.allocSentinel(u8, tmp_dir.len, 0) catch null;
         if (dz) |d| {
             @memcpy(d, tmp_dir);
-            _ = linux.rmdir(d.ptr);
+            util.common.rmdirZ(d.ptr);
             allocator.free(d);
         }
         allocator.free(tmp_dir);
     }
     const disk_path = try std.fmt.allocPrintSentinel(allocator, "{s}/spill.bin", .{tmp_dir}, 0);
     defer {
-        _ = linux.unlink(disk_path.ptr);
+        util.common.unlinkZ(disk_path.ptr);
         allocator.free(disk_path);
     }
-    const fd_rc = linux.open(disk_path.ptr, .{ .ACCMODE = .RDWR, .CREAT = true, .TRUNC = true, .CLOEXEC = true }, 0o600);
-    if (linux.errno(fd_rc) != .SUCCESS) return error.OpenFailed;
-    const fd: linux.fd_t = @intCast(fd_rc);
-    defer _ = linux.close(fd);
+    const fd = try util.common.openFd(disk_path.ptr, .rdwr_creat_trunc, 0o600);
+    defer util.common.closeFd(fd);
 
     const page_bytes: usize = 4096;
     const num_pages: usize = 24;
@@ -2600,7 +2621,7 @@ test "openDirectOrBuffered rejects existing files and symlinks without truncatio
         const dz = allocator.allocSentinel(u8, tmp_dir.len, 0) catch null;
         if (dz) |d| {
             @memcpy(d, tmp_dir);
-            _ = linux.rmdir(d.ptr);
+            util.common.rmdirZ(d.ptr);
             allocator.free(d);
         }
         allocator.free(tmp_dir);
@@ -2608,14 +2629,12 @@ test "openDirectOrBuffered rejects existing files and symlinks without truncatio
 
     const target_path = try std.fmt.allocPrintSentinel(allocator, "{s}/target.txt", .{tmp_dir}, 0);
     defer {
-        _ = linux.unlink(target_path.ptr);
+        util.common.unlinkZ(target_path.ptr);
         allocator.free(target_path);
     }
-    const wr_rc = linux.open(target_path.ptr, .{ .ACCMODE = .RDWR, .CREAT = true, .EXCL = true, .CLOEXEC = true }, 0o600);
-    try std.testing.expectEqual(linux.E.SUCCESS, linux.errno(wr_rc));
-    const wr_fd: linux.fd_t = @intCast(wr_rc);
-    _ = linux.write(wr_fd, "keep", 4);
-    _ = linux.close(wr_fd);
+    const wr_fd = try util.common.openFd(target_path.ptr, .write_excl, 0o600);
+    try util.common.writeAllFd(wr_fd, "keep");
+    util.common.closeFd(wr_fd);
 
     // Existing regular file must be rejected
     try std.testing.expectError(error.OpenFailed, openDirectOrBuffered(target_path.ptr));
@@ -2623,20 +2642,17 @@ test "openDirectOrBuffered rejects existing files and symlinks without truncatio
     // Symlink pointing to target file must be rejected and target preserved
     const link_path = try std.fmt.allocPrintSentinel(allocator, "{s}/spill_link.bin", .{tmp_dir}, 0);
     defer {
-        _ = linux.unlink(link_path.ptr);
+        util.common.unlinkZ(link_path.ptr);
         allocator.free(link_path);
     }
-    try std.testing.expectEqual(linux.E.SUCCESS, linux.errno(linux.symlink(target_path.ptr, link_path.ptr)));
+    try std.Io.Dir.cwd().symLink(std.testing.io, target_path, link_path, .{});
     try std.testing.expectError(error.OpenFailed, openDirectOrBuffered(link_path.ptr));
 
-    var check_buf: [16]u8 = undefined;
-    const rd_rc = linux.open(target_path.ptr, .{ .ACCMODE = .RDONLY, .CLOEXEC = true }, 0);
-    try std.testing.expectEqual(linux.E.SUCCESS, linux.errno(rd_rc));
-    const rd_fd: linux.fd_t = @intCast(rd_rc);
-    defer _ = linux.close(rd_fd);
-    const n_rd = linux.read(rd_fd, &check_buf, check_buf.len);
-    try std.testing.expectEqual(@as(usize, 4), n_rd);
-    try std.testing.expectEqualStrings("keep", check_buf[0..4]);
+    var check_buf: [4]u8 = undefined;
+    const rd_fd = try util.common.openFd(target_path.ptr, .read, 0);
+    defer util.common.closeFd(rd_fd);
+    try util.common.preadExactFd(rd_fd, &check_buf, 0);
+    try std.testing.expectEqualStrings("keep", &check_buf);
 }
 
 test "VirtualPagePool frequency-aware SLRU scan guard and dynamic slot rebalance" {
@@ -2711,18 +2727,18 @@ test "VirtualPagePool ensureManyResidentEx waves disk staging when batch exceeds
         const dz = allocator.allocSentinel(u8, tmp_dir.len, 0) catch null;
         if (dz) |d| {
             @memcpy(d, tmp_dir);
-            _ = linux.rmdir(d.ptr);
+            util.common.rmdirZ(d.ptr);
             allocator.free(d);
         }
         allocator.free(tmp_dir);
     }
     const disk_path = try std.fmt.allocPrintSentinel(allocator, "{s}/spill.bin", .{tmp_dir}, 0);
     defer {
-        _ = linux.unlink(disk_path.ptr);
+        util.common.unlinkZ(disk_path.ptr);
         allocator.free(disk_path);
     }
     const opened = try openDirectOrBuffered(disk_path.ptr);
-    defer _ = linux.close(opened.fd);
+    defer util.common.closeFd(opened.fd);
 
     var pool = try VirtualPagePool.init(allocator, null, null, .{
         .page_bytes = 4096,
@@ -2762,18 +2778,18 @@ test "VirtualPagePool ensureManyResidentEx loads RAM-only pages before disk-stag
         const dz = allocator.allocSentinel(u8, tmp_dir.len, 0) catch null;
         if (dz) |d| {
             @memcpy(d, tmp_dir);
-            _ = linux.rmdir(d.ptr);
+            util.common.rmdirZ(d.ptr);
             allocator.free(d);
         }
         allocator.free(tmp_dir);
     }
     const disk_path = try std.fmt.allocPrintSentinel(allocator, "{s}/spill.bin", .{tmp_dir}, 0);
     defer {
-        _ = linux.unlink(disk_path.ptr);
+        util.common.unlinkZ(disk_path.ptr);
         allocator.free(disk_path);
     }
     const opened = try openDirectOrBuffered(disk_path.ptr);
-    defer _ = linux.close(opened.fd);
+    defer util.common.closeFd(opened.fd);
 
     const pb: usize = 4096;
     const ext_slab = try allocator.alloc(u8, 11 * pb);

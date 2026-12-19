@@ -1,5 +1,4 @@
 const std = @import("std");
-const linux = std.os.linux;
 const util = @import("util");
 const st = @import("../../loader/safetensors.zig");
 const hi2 = @import("../../loader/hi2_repack.zig");
@@ -138,7 +137,7 @@ pub fn packInkling2CheckpointAtomic(
 
     const tmp_path_z = try model_pack.allocTmpPathZ(allocator, out_pack_path);
     defer allocator.free(tmp_path_z);
-    errdefer _ = linux.unlink(tmp_path_z.ptr);
+    errdefer util.common.unlinkZ(tmp_path_z.ptr);
 
     const hdr = try packInkling2Checkpoint(allocator, model_dir, tmp_path_z, out);
     try model_pack.renameTmpOver(allocator, tmp_path_z, out_pack_path);

@@ -6,7 +6,6 @@
 //! F32. The audio codec lives in `audio_tokenizer/model.safetensors` and is stored in the same
 //! pack under the `audio_tokenizer.` prefix.
 const std = @import("std");
-const linux = std.os.linux;
 const util = @import("util");
 const st = @import("../../loader/safetensors.zig");
 const hix2pack = @import("../../loader/hix2pack.zig");
@@ -187,7 +186,7 @@ fn cstr(allocator: std.mem.Allocator, s: []const u8) ![:0]u8 {
 fn fileExists(allocator: std.mem.Allocator, path: []const u8) bool {
     const z = cstr(allocator, path) catch return false;
     defer allocator.free(z);
-    return linux.errno(linux.access(z.ptr, 0)) == .SUCCESS;
+    return util.common.accessExistsZ(z.ptr);
 }
 
 const Hi4PackStats = struct {
@@ -379,7 +378,7 @@ pub fn packLfm3CheckpointAtomic(
     var sw = try hix2pack.PackStreamWriter.beginExclusive(arena, tmp_z, meta, plan.items);
     var finished = false;
     errdefer if (!finished) {
-        _ = linux.unlink(tmp_z.ptr);
+        util.common.unlinkZ(tmp_z.ptr);
     };
     defer sw.deinit();
 

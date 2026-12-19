@@ -1,5 +1,7 @@
 const std = @import("std");
-const linux = std.os.linux;
+const builtin = @import("builtin");
+const is_linux = builtin.os.tag == .linux;
+const linux = if (is_linux) std.os.linux else struct {};
 const hi2_v6 = @import("hi2_v6.zig");
 
 pub const Inkling2Defaults = struct {
@@ -1379,6 +1381,15 @@ pub fn parseConfigJson(allocator: std.mem.Allocator, json_bytes: []const u8) !Mo
 }
 
 pub fn readSmallFilePosix(allocator: std.mem.Allocator, path: []const u8, max_bytes: usize) !?[]u8 {
+    if (comptime !is_linux) {
+        const io = std.Io.Threaded.global_single_threaded.io();
+        const data = std.Io.Dir.cwd().readFileAlloc(io, path, allocator, .limited(max_bytes)) catch |err| switch (err) {
+            error.FileNotFound => return null,
+            error.StreamTooLong => return error.FileTooLarge,
+            else => return null,
+        };
+        return data;
+    }
     const path_z = try allocator.allocSentinel(u8, path.len, 0);
     defer allocator.free(path_z);
     @memcpy(path_z, path);

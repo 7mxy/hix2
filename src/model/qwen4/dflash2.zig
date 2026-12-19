@@ -385,7 +385,7 @@ pub const DFlash2RankRuntime = struct {
         const bytes = n_descs * @sizeOf(abi.Hix2BatchCopyDesc);
         if (self.snap_descs_buf.host_ptr) |hp| {
             @memcpy(hp[0..bytes], std.mem.sliceAsBytes(self.snap_descs_host[0..n_descs]));
-            asm volatile ("sfence" ::: .{ .memory = true });
+            if (comptime @import("builtin").cpu.arch == .x86_64) asm volatile ("sfence" ::: .{ .memory = true }) else if (comptime @import("builtin").cpu.arch == .aarch64) asm volatile ("dmb ishst" ::: .{ .memory = true });
         } else {
             try device.copyH2D(self.snap_descs_buf, 0, std.mem.sliceAsBytes(self.snap_descs_host[0..n_descs]));
         }
@@ -1518,7 +1518,7 @@ pub const DFlash2Runtime = struct {
 
         if (!is_stoch) {
             if (rr0.draft_toks_host) |b| {
-                asm volatile ("lfence" ::: .{ .memory = true });
+                if (comptime @import("builtin").cpu.arch == .x86_64) asm volatile ("lfence" ::: .{ .memory = true }) else if (comptime @import("builtin").cpu.arch == .aarch64) asm volatile ("dmb ishld" ::: .{ .memory = true });
                 const ptr: [*]const u32 = @ptrCast(@alignCast(b.host_ptr.?));
                 @memcpy(out_draft_toks[0..K], ptr[0..K]);
             } else {
@@ -1913,7 +1913,7 @@ pub const DFlash2Runtime = struct {
             if (!is_stoch) {
                 const rr0 = &self.ranks[0];
                 if (rr0.verify_preds_host.host_ptr) |hp| {
-                    asm volatile ("lfence" ::: .{ .memory = true });
+                    if (comptime @import("builtin").cpu.arch == .x86_64) asm volatile ("lfence" ::: .{ .memory = true }) else if (comptime @import("builtin").cpu.arch == .aarch64) asm volatile ("dmb ishld" ::: .{ .memory = true });
                     const p_ptr: [*]const u32 = @ptrCast(@alignCast(hp));
                     @memcpy(ver_preds[0..ver_n], p_ptr[0..ver_n]);
                 } else {

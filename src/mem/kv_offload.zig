@@ -1,6 +1,5 @@
 const std = @import("std");
 const builtin = @import("builtin");
-const linux = std.os.linux;
 const abi = @import("abi");
 const util = @import("util");
 const hal = @import("../hal/hal.zig");
@@ -22,7 +21,7 @@ pub const KvOffloadConfig = struct {
     num_tracked_layers: usize,
     num_ram_slots: usize,
     disk_path: ?[]const u8 = null,
-    disk_fd: ?linux.fd_t = null,
+    disk_fd: ?util.common.Fd = null,
     max_disk_slots: usize = 0,
 };
 
@@ -82,7 +81,7 @@ pub const KvOffloadStore = struct {
     pending_demote_descs: std.ArrayList(abi.Hix2BlitDesc) = .empty,
     scratch_sdma_segs: std.ArrayList(hal.SdmaCopySeg) = .empty,
 
-    disk_fd: ?linux.fd_t = null,
+    disk_fd: ?util.common.Fd = null,
     disk_direct: bool = false,
     owns_disk_fd: bool = false,
     owned_disk_path_z: ?[:0]u8 = null,
@@ -113,16 +112,16 @@ pub const KvOffloadStore = struct {
         }
 
         const slot_bytes = vpage.alignDiskSize(cfg.num_tracked_layers * cfg.block_bytes);
-        var fd_opt: ?linux.fd_t = cfg.disk_fd;
+        var fd_opt: ?util.common.Fd = cfg.disk_fd;
         var disk_direct = false;
         var owns_fd = false;
         var path_z_opt: ?[:0]u8 = null;
         errdefer {
             if (owns_fd) {
-                if (fd_opt) |fd| _ = linux.close(fd);
+                if (fd_opt) |fd| util.common.closeFd(fd);
             }
             if (path_z_opt) |pz| {
-                _ = linux.unlink(pz.ptr);
+                util.common.unlinkZ(pz.ptr);
                 allocator.free(pz);
             }
         }
@@ -227,10 +226,10 @@ pub const KvOffloadStore = struct {
         self.pending_slots.deinit(self.allocator);
         self.io_ring.deinit();
         if (self.owns_disk_fd) {
-            if (self.disk_fd) |fd| _ = linux.close(fd);
+            if (self.disk_fd) |fd| util.common.closeFd(fd);
         }
         if (self.owned_disk_path_z) |pz| {
-            _ = linux.unlink(pz.ptr);
+            util.common.unlinkZ(pz.ptr);
             self.allocator.free(pz);
         }
         if (self.device) |dev| {
@@ -1124,7 +1123,7 @@ test "RadixTree + KvOffloadStore 3-tier VRAM->RAM->Disk->RAM->VRAM spill & reloa
         const dz = allocator.allocSentinel(u8, tmp_dir.len, 0) catch null;
         if (dz) |d| {
             @memcpy(d, tmp_dir);
-            _ = linux.rmdir(d.ptr);
+            util.common.rmdirZ(d.ptr);
             allocator.free(d);
         }
         allocator.free(tmp_dir);
@@ -1266,7 +1265,7 @@ test "KvOffloadStore ABI struct sizes, 4KiB alignment, and wave-pipelined disk r
         const dz = allocator.allocSentinel(u8, tmp_dir.len, 0) catch null;
         if (dz) |d| {
             @memcpy(d, tmp_dir);
-            _ = linux.rmdir(d.ptr);
+            util.common.rmdirZ(d.ptr);
             allocator.free(d);
         }
         allocator.free(tmp_dir);

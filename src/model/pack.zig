@@ -1,5 +1,5 @@
 const std = @import("std");
-const linux = std.os.linux;
+const util = @import("util");
 const st = @import("../loader/safetensors.zig");
 const hix2pack = @import("../loader/hix2pack.zig");
 const model_config = @import("../loader/model_config.zig");
@@ -37,39 +37,29 @@ pub fn loadModelConfigs(allocator: std.mem.Allocator, model_dir: []const u8, req
 }
 
 pub const PackLock = struct {
-    fd: linux.fd_t,
+    fd: util.common.Fd,
 
     pub fn acquire(allocator: std.mem.Allocator, out_pack_path: []const u8) !PackLock {
         const lock_path_z = try std.fmt.allocPrintSentinel(allocator, "{s}.lock", .{out_pack_path}, 0);
         defer allocator.free(lock_path_z);
 
-        const lock_rc = linux.open(lock_path_z.ptr, .{ .ACCMODE = .RDWR, .CREAT = true, .CLOEXEC = true }, 0o644);
-        if (linux.errno(lock_rc) != .SUCCESS) return error.OpenFailed;
-        const lock_fd: linux.fd_t = @intCast(lock_rc);
-        errdefer _ = linux.close(lock_fd);
+        const lock_fd = try util.common.openFd(lock_path_z.ptr, .rdwr_creat, 0o644);
+        errdefer util.common.closeFd(lock_fd);
 
-        const LOCK_EX: usize = 2;
-        while (true) {
-            const frc = linux.syscall2(.flock, @as(usize, @bitCast(@as(isize, lock_fd))), LOCK_EX);
-            const ferr = linux.errno(frc);
-            if (ferr == .SUCCESS) break;
-            if (ferr == .INTR) continue;
-            return error.LockFailed;
-        }
+        try util.common.flockEx(lock_fd);
         return .{ .fd = lock_fd };
     }
 
     pub fn release(self: PackLock) void {
-        const LOCK_UN: usize = 8;
-        _ = linux.syscall2(.flock, @as(usize, @bitCast(@as(isize, self.fd))), LOCK_UN);
-        _ = linux.close(self.fd);
+        util.common.flockUn(self.fd);
+        util.common.closeFd(self.fd);
     }
 };
 
 var tmp_seq_counter: std.atomic.Value(u32) = std.atomic.Value(u32).init(0);
 
 pub fn allocTmpPathZ(allocator: std.mem.Allocator, out_pack_path: []const u8) ![:0]u8 {
-    const pid: u32 = @intCast(linux.getpid());
+    const pid = util.common.getPid();
     const seq = tmp_seq_counter.fetchAdd(1, .monotonic);
     return std.fmt.allocPrintSentinel(allocator, "{s}.tmp.{d}.{d}", .{ out_pack_path, pid, seq }, 0);
 }
@@ -78,7 +68,7 @@ pub fn renameTmpOver(allocator: std.mem.Allocator, tmp_path_z: [:0]const u8, out
     const out_path_z = try allocator.allocSentinel(u8, out_pack_path.len, 0);
     defer allocator.free(out_path_z);
     @memcpy(out_path_z, out_pack_path);
-    if (linux.errno(linux.rename(tmp_path_z.ptr, out_path_z.ptr)) != .SUCCESS) return error.RenameFailed;
+    try util.common.renameZ(tmp_path_z.ptr, out_path_z.ptr);
 }
 
 pub fn checkExistingPack(

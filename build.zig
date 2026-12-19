@@ -1581,6 +1581,9 @@ fn buildAllHipModulesForArch(
 pub fn build(b: *std.Build) void {
     const target = b.standardTargetOptions(.{});
     const optimize = b.standardOptimizeOption(.{});
+    const is_linux_target = target.result.os.tag == .linux;
+    const build_hip = b.option(bool, "build-hip", "Compile AMD HIP .hsaco kernel modules (default: true on Linux)") orelse is_linux_target;
+    const build_ebpf = b.option(bool, "build-ebpf", "Compile Linux eBPF KFD watchdog object (default: true on Linux)") orelse is_linux_target;
 
     const rocm_path = b.option([]const u8, "rocm-path", "Path to ROCm root for HIP headers") orelse resolveDefaultRocmPath(b);
     const llvm_bin = b.option([]const u8, "llvm-bin", "Path to ROCm LLVM bin dir") orelse resolveDefaultLlvmBin(b, rocm_path);
@@ -1608,34 +1611,38 @@ pub fn build(b: *std.Build) void {
 
     var blit_rdna2: ?std.Build.LazyPath = null;
     var blit_rdna3: ?std.Build.LazyPath = null;
-    for (gpu_arches) |arch| {
-        const blit = buildAllHipModulesForArch(b, kir_exe, llvm_bin, rocm_path, arch, multi_arch, isa_audit_step);
-        if (std.mem.startsWith(u8, arch, "gfx11")) {
-            blit_rdna3 = blit;
-        } else {
-            blit_rdna2 = blit;
+    if (build_hip) {
+        for (gpu_arches) |arch| {
+            const blit = buildAllHipModulesForArch(b, kir_exe, llvm_bin, rocm_path, arch, multi_arch, isa_audit_step);
+            if (std.mem.startsWith(u8, arch, "gfx11")) {
+                blit_rdna3 = blit;
+            } else {
+                blit_rdna2 = blit;
+            }
         }
     }
 
     // Phase 4 Non-BTF eBPF Watchdog Object (ebpf/kfd_watch.bpf.c -> zig-out/ebpf/kfd_watch.bpf.o)
     const ebpf_step = b.step("ebpf", "Compile non-BTF eBPF KFD eviction/reclaim watchdog (.bpf.o)");
-    const bpf_cc = b.addSystemCommand(&.{
-        bpf_clang,
-        "-O2",
-        "-g",
-        "-target",
-        "bpf",
-        "-D__TARGET_ARCH_x86",
-        "-idirafter",
-        "/usr/include/x86_64-linux-gnu",
-        "-c",
-    });
-    bpf_cc.addFileArg(b.path("ebpf/kfd_watch.bpf.c"));
-    bpf_cc.addArg("-o");
-    const bpf_obj = bpf_cc.addOutputFileArg("kfd_watch.bpf.o");
-    const install_bpf = b.addInstallFileWithDir(bpf_obj, .{ .custom = "ebpf" }, "kfd_watch.bpf.o");
-    ebpf_step.dependOn(&install_bpf.step);
-    b.getInstallStep().dependOn(&install_bpf.step);
+    if (build_ebpf) {
+        const bpf_cc = b.addSystemCommand(&.{
+            bpf_clang,
+            "-O2",
+            "-g",
+            "-target",
+            "bpf",
+            "-D__TARGET_ARCH_x86",
+            "-idirafter",
+            "/usr/include/x86_64-linux-gnu",
+            "-c",
+        });
+        bpf_cc.addFileArg(b.path("ebpf/kfd_watch.bpf.c"));
+        bpf_cc.addArg("-o");
+        const bpf_obj = bpf_cc.addOutputFileArg("kfd_watch.bpf.o");
+        const install_bpf = b.addInstallFileWithDir(bpf_obj, .{ .custom = "ebpf" }, "kfd_watch.bpf.o");
+        ebpf_step.dependOn(&install_bpf.step);
+        b.getInstallStep().dependOn(&install_bpf.step);
+    }
 
     // -----------------------------------------------------------------------
     // 3. Shared C ABI module & Zig host executable (zero ROCm libs linked)

@@ -1,5 +1,7 @@
 const std = @import("std");
-const linux = std.os.linux;
+const builtin = @import("builtin");
+const is_linux = builtin.os.tag == .linux;
+const linux = if (is_linux) std.os.linux else struct {};
 
 pub const DType = enum {
     f16,
@@ -74,34 +76,56 @@ pub const SafetensorsFile = struct {
     tensors: []TensorMeta,
     name_map: std.StringHashMap(usize),
 
-    /// Zero-copy mmap loader using direct Linux open/lseek/mmap syscalls.
+    /// Zero-copy mmap loader using direct open/lseek/mmap syscalls.
     pub fn open(allocator: std.mem.Allocator, path: []const u8) !SafetensorsFile {
         const path_z = try allocator.allocSentinel(u8, path.len, 0);
         defer allocator.free(path_z);
         @memcpy(path_z, path);
 
-        const open_rc = linux.open(path_z.ptr, .{ .ACCMODE = .RDONLY, .CLOEXEC = true }, 0);
-        if (linux.errno(open_rc) != .SUCCESS) return error.OpenFailed;
-        const fd: i32 = @intCast(open_rc);
-        defer _ = linux.close(fd);
+        var file_size: usize = 0;
+        var mapped_slice: []align(4096) const u8 = undefined;
+        if (comptime is_linux) {
+            const open_rc = linux.open(path_z.ptr, .{ .ACCMODE = .RDONLY, .CLOEXEC = true }, 0);
+            if (linux.errno(open_rc) != .SUCCESS) return error.OpenFailed;
+            const fd: i32 = @intCast(open_rc);
+            defer _ = linux.close(fd);
 
-        const size_rc = linux.lseek(fd, 0, linux.SEEK.END);
-        if (linux.errno(size_rc) != .SUCCESS) return error.SeekFailed;
-        const file_size: usize = @intCast(size_rc);
-        if (file_size < 8) return error.InvalidSafetensors;
+            const size_rc = linux.lseek(fd, 0, linux.SEEK.END);
+            if (linux.errno(size_rc) != .SUCCESS) return error.SeekFailed;
+            file_size = @intCast(size_rc);
+            if (file_size < 8) return error.InvalidSafetensors;
 
-        const map_rc = linux.mmap(
-            null,
-            file_size,
-            .{ .READ = true },
-            .{ .TYPE = .PRIVATE },
-            fd,
-            0,
-        );
-        if (linux.errno(map_rc) != .SUCCESS) return error.MmapFailed;
-        const mapped_ptr: [*]align(4096) const u8 = @ptrFromInt(map_rc);
-        const mapped_slice = mapped_ptr[0..file_size];
-        errdefer _ = linux.munmap(@ptrFromInt(map_rc), file_size);
+            const map_rc = linux.mmap(
+                null,
+                file_size,
+                .{ .READ = true },
+                .{ .TYPE = .PRIVATE },
+                fd,
+                0,
+            );
+            if (linux.errno(map_rc) != .SUCCESS) return error.MmapFailed;
+            const mapped_ptr: [*]align(4096) const u8 = @ptrFromInt(map_rc);
+            mapped_slice = mapped_ptr[0..file_size];
+        } else {
+            const fd = std.c.open(path_z.ptr, .{ .ACCMODE = .RDONLY, .CLOEXEC = true }, @as(std.c.mode_t, 0));
+            if (fd < 0) return error.OpenFailed;
+            defer _ = std.c.close(fd);
+
+            const size_rc = std.c.lseek(fd, 0, std.c.SEEK.END);
+            if (size_rc < 0) return error.SeekFailed;
+            file_size = @intCast(size_rc);
+            if (file_size < 8) return error.InvalidSafetensors;
+
+            const res = std.c.mmap(null, file_size, .{ .READ = true }, .{ .TYPE = .PRIVATE }, fd, 0);
+            if (res == std.c.MAP_FAILED) return error.MmapFailed;
+            const mapped_ptr: [*]align(4096) const u8 = @ptrCast(@alignCast(res));
+            mapped_slice = mapped_ptr[0..file_size];
+        }
+        errdefer if (comptime is_linux) {
+            _ = linux.munmap(@ptrFromInt(@intFromPtr(mapped_slice.ptr)), file_size);
+        } else {
+            _ = std.c.munmap(@ptrCast(@alignCast(@constCast(mapped_slice.ptr))), file_size);
+        };
 
         var st = try parseSlice(allocator, mapped_slice);
         st.mapped = mapped_slice;
@@ -226,7 +250,11 @@ pub const SafetensorsFile = struct {
         for (self.tensors) |tm| self.allocator.free(tm.name);
         self.allocator.free(self.tensors);
         if (self.mapped) |m| {
-            _ = linux.munmap(@constCast(m.ptr), m.len);
+            if (comptime is_linux) {
+                _ = linux.munmap(@constCast(m.ptr), m.len);
+            } else {
+                _ = std.c.munmap(@ptrCast(@alignCast(@constCast(m.ptr))), m.len);
+            }
         }
     }
 

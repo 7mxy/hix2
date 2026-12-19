@@ -1,5 +1,5 @@
 const std = @import("std");
-const linux = std.os.linux;
+const util_mod = @import("util");
 const hf_hub = @import("../loader/hf_hub.zig");
 const fitq = @import("../loader/fitq.zig");
 const hix2pack = @import("../loader/hix2pack.zig");
@@ -730,12 +730,12 @@ test "pruneSafetensorsInDir deletes only safetensors and keeps pack, json, npy" 
     const allocator = std.testing.allocator;
     const io = std.testing.io;
     const dir_path = "/tmp/hix2_test_prune_dir";
-    _ = linux.unlink("/tmp/hix2_test_prune_dir/model.hix2pack");
-    _ = linux.unlink("/tmp/hix2_test_prune_dir/model-00001-of-00001.safetensors");
-    _ = linux.unlink("/tmp/hix2_test_prune_dir/mtp.safetensors");
-    _ = linux.unlink("/tmp/hix2_test_prune_dir/config.json");
-    _ = linux.unlink("/tmp/hix2_test_prune_dir/tokenizer.json");
-    _ = linux.unlink("/tmp/hix2_test_prune_dir/draft.npy");
+    util_mod.common.unlinkZ("/tmp/hix2_test_prune_dir/model.hix2pack");
+    util_mod.common.unlinkZ("/tmp/hix2_test_prune_dir/model-00001-of-00001.safetensors");
+    util_mod.common.unlinkZ("/tmp/hix2_test_prune_dir/mtp.safetensors");
+    util_mod.common.unlinkZ("/tmp/hix2_test_prune_dir/config.json");
+    util_mod.common.unlinkZ("/tmp/hix2_test_prune_dir/tokenizer.json");
+    util_mod.common.unlinkZ("/tmp/hix2_test_prune_dir/draft.npy");
     try hf_hub.ensureDirPath(io, dir_path);
 
     const pack_path = "/tmp/hix2_test_prune_dir/model.hix2pack";
@@ -757,11 +757,9 @@ test "pruneSafetensorsInDir deletes only safetensors and keeps pack, json, npy" 
         const pz = try allocator.allocSentinel(u8, f.p.len, 0);
         defer allocator.free(pz);
         @memcpy(pz, f.p);
-        const fd_rc = linux.open(pz.ptr, .{ .ACCMODE = .WRONLY, .CREAT = true, .TRUNC = true, .CLOEXEC = true }, 0o644);
-        if (linux.errno(fd_rc) != .SUCCESS) return error.OpenFailed;
-        const fd: linux.fd_t = @intCast(fd_rc);
-        _ = linux.write(fd, f.content.ptr, f.content.len);
-        _ = linux.close(fd);
+        const fd = try util_mod.common.openFd(pz.ptr, .write_trunc, 0o644);
+        defer util_mod.common.closeFd(fd);
+        try util_mod.common.writeAllFd(fd, f.content);
     }
 
     const st = try pruneSafetensorsInDir(allocator, io, dir_path, pack_path);
@@ -774,10 +772,10 @@ test "pruneSafetensorsInDir deletes only safetensors and keeps pack, json, npy" 
     try std.testing.expect(!pathExists(io, "/tmp/hix2_test_prune_dir/model-00001-of-00001.safetensors"));
     try std.testing.expect(!pathExists(io, "/tmp/hix2_test_prune_dir/mtp.safetensors"));
 
-    _ = linux.unlink(pack_path);
-    _ = linux.unlink("/tmp/hix2_test_prune_dir/config.json");
-    _ = linux.unlink("/tmp/hix2_test_prune_dir/tokenizer.json");
-    _ = linux.unlink("/tmp/hix2_test_prune_dir/draft.npy");
+    util_mod.common.unlinkZ(pack_path);
+    util_mod.common.unlinkZ("/tmp/hix2_test_prune_dir/config.json");
+    util_mod.common.unlinkZ("/tmp/hix2_test_prune_dir/tokenizer.json");
+    util_mod.common.unlinkZ("/tmp/hix2_test_prune_dir/draft.npy");
 }
 
 test "runHfSelfTest offline uses local cache without network and fails on cache miss" {
@@ -789,7 +787,7 @@ test "runHfSelfTest offline uses local cache without network and fails on cache 
     defer {
         if (allocator.allocSentinel(u8, tmp_cache.len, 0)) |dz| {
             @memcpy(dz, tmp_cache);
-            _ = linux.rmdir(dz.ptr);
+            util.common.rmdirZ(dz.ptr);
             allocator.free(dz);
         } else |_| {}
         allocator.free(tmp_cache);
@@ -822,26 +820,24 @@ test "runHfSelfTest offline uses local cache without network and fails on cache 
     const cfg_body =
         \\{"architectures":["Inkling2LoopForConditionalGeneration"],"model_type":"inkling2_loop","hidden_size":2304,"num_hidden_layers":24,"n_routed_experts":128,"unpadded_vocab_size":200058}
     ;
-    const rc = linux.open(cfg_path.ptr, .{ .ACCMODE = .WRONLY, .CREAT = true, .TRUNC = true, .CLOEXEC = true }, 0o600);
-    try std.testing.expectEqual(linux.E.SUCCESS, linux.errno(rc));
-    const fd: linux.fd_t = @intCast(rc);
-    _ = linux.write(fd, cfg_body.ptr, cfg_body.len);
-    _ = linux.close(fd);
+    const fd = try util.common.openFd(cfg_path.ptr, .write_trunc, 0o600);
+    try util.common.writeAllFd(fd, cfg_body);
+    util.common.closeFd(fd);
     defer {
-        _ = linux.unlink(cfg_path.ptr);
+        util.common.unlinkZ(cfg_path.ptr);
         if (std.fmt.allocPrintSentinel(allocator, "{s}/hub/models--BlivionIaG--TestOfflineRepo/refs/main", .{tmp_cache}, 0)) |rp| {
-            _ = linux.unlink(rp.ptr);
+            util.common.unlinkZ(rp.ptr);
             allocator.free(rp);
         } else |_| {}
         const snap_z = allocator.allocSentinel(u8, snap_dir.len, 0) catch null;
         if (snap_z) |sz| {
             @memcpy(sz, snap_dir);
-            _ = linux.rmdir(sz.ptr);
+            util.common.rmdirZ(sz.ptr);
             allocator.free(sz);
         }
         inline for (.{ "hub/models--BlivionIaG--TestOfflineRepo/snapshots", "hub/models--BlivionIaG--TestOfflineRepo/refs", "hub/models--BlivionIaG--TestOfflineRepo", "hub" }) |rel| {
             if (std.fmt.allocPrintSentinel(allocator, "{s}/{s}", .{ tmp_cache, rel }, 0)) |dp| {
-                _ = linux.rmdir(dp.ptr);
+                util.common.rmdirZ(dp.ptr);
                 allocator.free(dp);
             } else |_| {}
         }

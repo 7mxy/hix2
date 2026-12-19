@@ -906,7 +906,7 @@ pub const VcnContext = struct {
             emit(ib_u32, &n, 0, 0, 6, 0); // TYPE6 NOP pair
         }
         std.debug.assert(n <= 1024);
-        asm volatile ("sfence" ::: .{ .memory = true });
+        if (comptime @import("builtin").cpu.arch == .x86_64) asm volatile ("sfence" ::: .{ .memory = true }) else if (comptime @import("builtin").cpu.arch == .aarch64) asm volatile ("dmb ishst" ::: .{ .memory = true });
         return n;
     }
 
@@ -950,9 +950,8 @@ pub const VcnContext = struct {
     }
 
     fn waitJpegCs(self: *const VcnContext, fd: linux.fd_t, cs_handle: u64, ring: u32) !void {
-        var now_ts: linux.timespec = undefined;
-        _ = linux.clock_gettime(.MONOTONIC, &now_ts);
-        const now_ns: u64 = @intCast(@as(i128, now_ts.sec) * 1_000_000_000 + now_ts.nsec);
+        const now_raw = util.common.nowNs();
+        const now_ns: u64 = if (now_raw > 0) @intCast(now_raw) else 0;
         var wait_req = DrmAmdgpuWaitCs{
             .in = .{
                 .handle = cs_handle,

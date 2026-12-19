@@ -907,7 +907,7 @@ pub const Qwen4MegaWorker = struct {
             spin_i +%= 1;
             std.atomic.spinLoopHint();
         }
-        asm volatile ("lfence" ::: .{ .memory = true });
+        if (comptime @import("builtin").cpu.arch == .x86_64) asm volatile ("lfence" ::: .{ .memory = true }) else if (comptime @import("builtin").cpu.arch == .aarch64) asm volatile ("dmb ishld" ::: .{ .memory = true });
         if (pkt.status != abi.HIX2_QWEN4_STEP_STATUS_OK) {
             try checkStepPacketStatus(pkt.status, self.readBarrierAbort());
         }
@@ -930,7 +930,7 @@ pub const Qwen4MegaWorker = struct {
         self.device.waitSignal(self.q, &self.worker_sig, 5_000_000_000) catch {};
         self.worker_active = false;
         if (self.profile_enabled and self.session_steps_executed > 0) {
-            asm volatile ("lfence" ::: .{ .memory = true });
+            if (comptime @import("builtin").cpu.arch == .x86_64) asm volatile ("lfence" ::: .{ .memory = true }) else if (comptime @import("builtin").cpu.arch == .aarch64) asm volatile ("dmb ishld" ::: .{ .memory = true });
             const names = [_][]const u8{
                 "embed",     "ple",         "attn_hc_in", "gdn_g1_g2",
                 "gdn_g3_g4", "gdn_g4b_g5",  "qsa_q1_q2",  "qsa_q3_q4",
@@ -1728,7 +1728,7 @@ pub const Qwen4VerifyMegaWorker = struct {
             spin_i +%= 1;
             std.atomic.spinLoopHint();
         }
-        asm volatile ("lfence" ::: .{ .memory = true });
+        if (comptime @import("builtin").cpu.arch == .x86_64) asm volatile ("lfence" ::: .{ .memory = true }) else if (comptime @import("builtin").cpu.arch == .aarch64) asm volatile ("dmb ishld" ::: .{ .memory = true });
         if (pkt.status != abi.HIX2_QWEN4_STEP_STATUS_OK) {
             try Qwen4MegaWorker.checkStepPacketStatus(pkt.status, self.readBarrierAbort());
         }
@@ -1871,7 +1871,7 @@ pub const Qwen4VerifyMegaWorker = struct {
         self.stopWorker();
         if (self.profile_enabled and self.steps_executed > 0) {
             if (self.pkt_buf.host_ptr) |hp| {
-                asm volatile ("lfence" ::: .{ .memory = true });
+                if (comptime @import("builtin").cpu.arch == .x86_64) asm volatile ("lfence" ::: .{ .memory = true }) else if (comptime @import("builtin").cpu.arch == .aarch64) asm volatile ("dmb ishld" ::: .{ .memory = true });
                 const names = [_][]const u8{
                     "embed",     "ple",         "attn_hc_in", "gdn_g1_g2",
                     "gdn_g3_g4", "gdn_g5",      "qsa_q1_q2",  "qsa_q3_q4",

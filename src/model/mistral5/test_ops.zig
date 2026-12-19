@@ -10,6 +10,7 @@ const arena_mod = @import("../../mem/arena.zig");
 const hix2pack = @import("../../loader/hix2pack.zig");
 const hi2_v6 = @import("../../loader/hi2_v6.zig");
 const model_config = @import("../../loader/model_config.zig");
+const cfgm = @import("config.zig");
 const types = @import("types.zig");
 const runner_mod = @import("runner.zig");
 const engine_mod = @import("engine.zig");
@@ -798,23 +799,49 @@ fn fillSyntheticPlain8Blob(
     });
 }
 
-fn writeDetF16(allocator: std.mem.Allocator, sw: *hix2pack.PackStreamWriter, name: []const u8, len: usize, seed: u64, scale: f32) !void {
-    const buf = try allocator.alloc(u16, len);
-    defer allocator.free(buf);
-    util.common.fillDetF16(buf, seed, scale);
-    try sw.writeNextEntry(name, std.mem.sliceAsBytes(buf));
-}
+const SynthPackBuilder = struct {
+    allocator: std.mem.Allocator,
+    items: std.ArrayList(hix2pack.PackWriteItem) = .empty,
+    owned: std.ArrayList([]u8) = .empty,
 
-fn writeConstF32(allocator: std.mem.Allocator, sw: *hix2pack.PackStreamWriter, name: []const u8, len: usize, val: f32) !void {
-    const buf = try allocator.alloc(f32, len);
-    defer allocator.free(buf);
-    @memset(buf, val);
-    try sw.writeNextEntry(name, std.mem.sliceAsBytes(buf));
-}
+    fn deinit(self: *SynthPackBuilder) void {
+        for (self.owned.items) |buf| self.allocator.free(buf);
+        self.owned.deinit(self.allocator);
+        self.items.deinit(self.allocator);
+    }
+
+    fn addOwned(self: *SynthPackBuilder, name: []const u8, dt: @import("../../loader/safetensors.zig").DType, data: []const u8) !void {
+        const name_c = try self.allocator.dupe(u8, name);
+        errdefer self.allocator.free(name_c);
+        try self.owned.append(self.allocator, name_c);
+        const data_c = try self.allocator.dupe(u8, data);
+        errdefer self.allocator.free(data_c);
+        try self.owned.append(self.allocator, data_c);
+        try self.items.append(self.allocator, .{
+            .name = name_c,
+            .dtype = dt,
+            .shape = &.{data_c.len},
+            .data = data_c,
+        });
+    }
+
+    fn addDetF16(self: *SynthPackBuilder, name: []const u8, len: usize, seed: u64, scale: f32) !void {
+        const buf = try self.allocator.alloc(u16, len);
+        defer self.allocator.free(buf);
+        util.common.fillDetF16(buf, seed, scale);
+        try self.addOwned(name, .f16, std.mem.sliceAsBytes(buf));
+    }
+
+    fn addConstF32(self: *SynthPackBuilder, name: []const u8, len: usize, val: f32) !void {
+        const buf = try self.allocator.alloc(f32, len);
+        defer self.allocator.free(buf);
+        @memset(buf, val);
+        try self.addOwned(name, .f32, std.mem.sliceAsBytes(buf));
+    }
+};
 
 fn buildSyntheticMistral5Pack(
     allocator: std.mem.Allocator,
-    io: std.Io,
     path: []const u8,
     quant_mode: types.QuantMode,
 ) !void {
@@ -838,6 +865,10 @@ fn buildSyntheticMistral5Pack(
     const l_lat: usize = 128;
 
     const q_fmt = if (quant_mode == .hi2_v6) "hi2_v6" else "mxfp4";
+    const pat = "M-ME*E*E";
+    const blocks = try cfgm.parsePattern(allocator, pat);
+    defer allocator.free(blocks);
+
     const cfg_json = try std.fmt.allocPrint(allocator,
         \\{{
         \\  "architectures": ["Mistral5ForCausalLM"],
@@ -845,7 +876,7 @@ fn buildSyntheticMistral5Pack(
         \\  "quant_format": "{s}",
         \\  "vocab_size": 256,
         \\  "hidden_size": 256,
-        \\  "num_hidden_layers": 4,
+        \\  "num_hidden_layers": 5,
         \\  "num_attention_heads": 4,
         \\  "num_key_value_heads": 1,
         \\  "head_dim": 256,
@@ -870,7 +901,7 @@ fn buildSyntheticMistral5Pack(
         \\  "rms_norm_eps": 1e-5,
         \\  "dsa_norm_eps": 1e-6,
         \\  "max_position_embeddings": 1024,
-        \\  "hybrid_layer_pattern": ["linear_attention_with_dense", "linear_attention_with_moe", "attention_with_moe", "attention_with_moe"],
+        \\  "hybrid_layer_pattern": "M-ME*E*E",
         \\  "hi2_rot_in": 128,
         \\  "hi2_rot_out": 1,
         \\  "hi2_outer_svh": true,
@@ -882,158 +913,177 @@ fn buildSyntheticMistral5Pack(
     , .{q_fmt});
     defer allocator.free(cfg_json);
 
-    var sw = try hix2pack.PackStreamWriter.beginExclusive(allocator, io, path, hix2pack.PACK_FLAG_ARCH_MISTRAL5);
-    var finished = false;
-    errdefer if (!finished) sw.abort();
+    var pb = SynthPackBuilder{ .allocator = allocator };
+    defer pb.deinit();
 
-    try writeDetF16(allocator, &sw, "tok_embeddings.f16", V * H, 10, 0.05);
-    try writeConstF32(allocator, &sw, "wide_readout.read_logit.f32", S, 0.0);
-    try writeDetF16(allocator, &sw, "final_norm.f16", H, 11, 0.02);
-    try writeDetF16(allocator, &sw, "output.f16", V * H, 12, 0.04);
+    try pb.addDetF16("tok_embeddings.f16", V * H, 10, 0.05);
+    try pb.addConstF32("wide_readout.read_logit.f32", S, 0.0);
+    try pb.addDetF16("final_norm.f16", H, 11, 0.02);
+    try pb.addDetF16("output.f16", V * H, 12, 0.04);
 
     const writeLinear = struct {
-        fn call(alloc: std.mem.Allocator, w: *hix2pack.PackStreamWriter, qm: types.QuantMode, name: []const u8, rows: usize, cols: usize, seed: u64) !void {
+        fn call(b: *SynthPackBuilder, qm: types.QuantMode, name: []const u8, rows: usize, cols: usize, seed: u64) !void {
             var nb: [256]u8 = undefined;
             if (qm == .mxfp4) {
                 const ename = try std.fmt.bufPrint(&nb, "{s}.f16", .{name});
-                try writeDetF16(alloc, w, ename, rows * cols, seed, 0.03);
+                try b.addDetF16(ename, rows * cols, seed, 0.03);
             } else {
                 const ename = try std.fmt.bufPrint(&nb, "{s}.hi2v6blob", .{name});
-                const blob = try fillSyntheticPlain8Blob(alloc, 1, @intCast(rows), @intCast(cols), seed);
-                defer alloc.free(blob);
-                try w.writeNextEntry(ename, blob);
+                const blob = try fillSyntheticPlain8Blob(b.allocator, 1, @intCast(rows), @intCast(cols), seed);
+                defer b.allocator.free(blob);
+                try b.addOwned(ename, .u8, blob);
             }
         }
     }.call;
 
     const writeMxfpExperts = struct {
-        fn call(alloc: std.mem.Allocator, w: *hix2pack.PackStreamWriter, prefix: []const u8, seed: u64, ne: usize, eh: usize, ll: usize) !void {
+        fn call(b: *SynthPackBuilder, prefix: []const u8, seed: u64, ne: usize, eh: usize, ll: usize) !void {
             var nb: [256]u8 = undefined;
-            const w1q = try alloc.alloc(u8, ne * eh * (ll / 2));
-            defer alloc.free(w1q);
-            const w1s = try alloc.alloc(u8, ne * eh * (ll / 32));
-            defer alloc.free(w1s);
-            for (w1q, 0..) |*b, idx| b.* = @intCast((idx * 17 + seed) & 0xFF);
+            const w1q = try b.allocator.alloc(u8, ne * eh * (ll / 2));
+            defer b.allocator.free(w1q);
+            const w1s = try b.allocator.alloc(u8, ne * eh * (ll / 32));
+            defer b.allocator.free(w1s);
+            for (w1q, 0..) |*byte, idx| byte.* = @intCast((idx * 17 + seed) & 0xFF);
             @memset(w1s, 126);
-            try w.writeNextEntry(try std.fmt.bufPrint(&nb, "{s}.w1.q4", .{prefix}), w1q);
-            try w.writeNextEntry(try std.fmt.bufPrint(&nb, "{s}.w1.scale", .{prefix}), w1s);
+            try b.addOwned(try std.fmt.bufPrint(&nb, "{s}.w1.q4", .{prefix}), .u8, w1q);
+            try b.addOwned(try std.fmt.bufPrint(&nb, "{s}.w1.scale", .{prefix}), .u8, w1s);
 
-            const w2q = try alloc.alloc(u8, ne * ll * (eh / 2));
-            defer alloc.free(w2q);
-            const w2s = try alloc.alloc(u8, ne * ll * (eh / 32));
-            defer alloc.free(w2s);
-            for (w2q, 0..) |*b, idx| b.* = @intCast((idx * 31 + seed + 3) & 0xFF);
+            const w2q = try b.allocator.alloc(u8, ne * ll * (eh / 2));
+            defer b.allocator.free(w2q);
+            const w2s = try b.allocator.alloc(u8, ne * ll * (eh / 32));
+            defer b.allocator.free(w2s);
+            for (w2q, 0..) |*byte, idx| byte.* = @intCast((idx * 31 + seed + 3) & 0xFF);
             @memset(w2s, 126);
-            try w.writeNextEntry(try std.fmt.bufPrint(&nb, "{s}.w2.q4", .{prefix}), w2q);
-            try w.writeNextEntry(try std.fmt.bufPrint(&nb, "{s}.w2.scale", .{prefix}), w2s);
+            try b.addOwned(try std.fmt.bufPrint(&nb, "{s}.w2.q4", .{prefix}), .u8, w2q);
+            try b.addOwned(try std.fmt.bufPrint(&nb, "{s}.w2.scale", .{prefix}), .u8, w2s);
         }
     }.call;
 
     var nb: [256]u8 = undefined;
-    for (0..4) |bi| {
+    for (blocks) |blk| {
+        const bi = blk.block_index;
         const s: u64 = 100 + bi * 50;
-        if (bi < 2) {
-            try writeDetF16(allocator, &sw, try std.fmt.bufPrint(&nb, "blk.{d}.attn_norm.f16", .{bi}), H, s + 1, 0.02);
-            try writeConstF32(allocator, &sw, try std.fmt.bufPrint(&nb, "blk.{d}.attn_conn.read.f32", .{bi}), S, 0.0);
-            try writeConstF32(allocator, &sw, try std.fmt.bufPrint(&nb, "blk.{d}.attn_conn.ret.f32", .{bi}), S, 0.0);
-            try writeConstF32(allocator, &sw, try std.fmt.bufPrint(&nb, "blk.{d}.attn_conn.write.f32", .{bi}), S, 0.0);
-            try writeLinear(allocator, &sw, quant_mode, try std.fmt.bufPrint(&nb, "blk.{d}.attn.wq", .{bi}), n_gdp_h * dqk, H, s + 2);
-            try writeLinear(allocator, &sw, quant_mode, try std.fmt.bufPrint(&nb, "blk.{d}.attn.wk", .{bi}), n_gdp_h * nhh * dqk, H, s + 3);
-            try writeLinear(allocator, &sw, quant_mode, try std.fmt.bufPrint(&nb, "blk.{d}.attn.wv", .{bi}), n_gdp_h * nhh * dv, H, s + 4);
-            try writeLinear(allocator, &sw, quant_mode, try std.fmt.bufPrint(&nb, "blk.{d}.attn.wo_gate", .{bi}), n_gdp_h * dv, H, s + 5);
-            try writeLinear(allocator, &sw, quant_mode, try std.fmt.bufPrint(&nb, "blk.{d}.attn.wo", .{bi}), H, n_gdp_h * dv, s + 6);
-            try writeDetF16(allocator, &sw, try std.fmt.bufPrint(&nb, "blk.{d}.attn.w_decay.f16", .{bi}), n_gdp_h * H, s + 7, 0.02);
-            try writeDetF16(allocator, &sw, try std.fmt.bufPrint(&nb, "blk.{d}.attn.w_beta.f16", .{bi}), n_gdp_h * nhh * H, s + 8, 0.02);
-            try writeDetF16(allocator, &sw, try std.fmt.bufPrint(&nb, "blk.{d}.attn.q_conv1d.f16", .{bi}), n_gdp_h * dqk * conv_k, s + 9, 0.04);
-            try writeDetF16(allocator, &sw, try std.fmt.bufPrint(&nb, "blk.{d}.attn.k_conv1d.f16", .{bi}), n_gdp_h * nhh * dqk * conv_k, s + 10, 0.04);
-            try writeDetF16(allocator, &sw, try std.fmt.bufPrint(&nb, "blk.{d}.attn.v_conv1d.f16", .{bi}), n_gdp_h * nhh * dv * conv_k, s + 11, 0.04);
-            try writeConstF32(allocator, &sw, try std.fmt.bufPrint(&nb, "blk.{d}.attn.a_log.f32", .{bi}), n_gdp_h, -1.0);
-            try writeConstF32(allocator, &sw, try std.fmt.bufPrint(&nb, "blk.{d}.attn.dt_bias.f32", .{bi}), n_gdp_h, 0.0);
-            try writeDetF16(allocator, &sw, try std.fmt.bufPrint(&nb, "blk.{d}.attn.o_norm.f16", .{bi}), n_gdp_h * dv, s + 12, 0.02);
-        } else {
-            try writeDetF16(allocator, &sw, try std.fmt.bufPrint(&nb, "blk.{d}.attn_norm.f16", .{bi}), H, s + 1, 0.02);
-            try writeConstF32(allocator, &sw, try std.fmt.bufPrint(&nb, "blk.{d}.attn_conn.read.f32", .{bi}), S, 0.0);
-            try writeConstF32(allocator, &sw, try std.fmt.bufPrint(&nb, "blk.{d}.attn_conn.ret.f32", .{bi}), S, 0.0);
-            try writeConstF32(allocator, &sw, try std.fmt.bufPrint(&nb, "blk.{d}.attn_conn.write.f32", .{bi}), S, 0.0);
-            try writeLinear(allocator, &sw, quant_mode, try std.fmt.bufPrint(&nb, "blk.{d}.attn.wq", .{bi}), dsa_nq * dsa_hd, H, s + 2);
-            try writeLinear(allocator, &sw, quant_mode, try std.fmt.bufPrint(&nb, "blk.{d}.attn.wk", .{bi}), dsa_nkv * dsa_hd, H, s + 3);
-            try writeLinear(allocator, &sw, quant_mode, try std.fmt.bufPrint(&nb, "blk.{d}.attn.wv", .{bi}), dsa_nkv * dsa_hd, H, s + 4);
-            try writeLinear(allocator, &sw, quant_mode, try std.fmt.bufPrint(&nb, "blk.{d}.attn.wo", .{bi}), H, dsa_nq * dsa_hd, s + 5);
-            try writeLinear(allocator, &sw, quant_mode, try std.fmt.bufPrint(&nb, "blk.{d}.idx.wq_b", .{bi}), idx_nh * idx_hd, H, s + 6);
-            try writeLinear(allocator, &sw, quant_mode, try std.fmt.bufPrint(&nb, "blk.{d}.idx.wk", .{bi}), idx_hd, H, s + 7);
-            try writeDetF16(allocator, &sw, try std.fmt.bufPrint(&nb, "blk.{d}.idx.q_norm_w.f16", .{bi}), H, s + 8, 0.02);
-            try writeDetF16(allocator, &sw, try std.fmt.bufPrint(&nb, "blk.{d}.idx.q_norm_b.f16", .{bi}), H, s + 9, 0.01);
-            try writeDetF16(allocator, &sw, try std.fmt.bufPrint(&nb, "blk.{d}.idx.k_norm_w.f16", .{bi}), idx_hd, s + 10, 0.02);
-            try writeDetF16(allocator, &sw, try std.fmt.bufPrint(&nb, "blk.{d}.idx.k_norm_b.f16", .{bi}), idx_hd, s + 11, 0.01);
-            try writeDetF16(allocator, &sw, try std.fmt.bufPrint(&nb, "blk.{d}.idx.weights_proj.f16", .{bi}), idx_nh * H, s + 12, 0.03);
+        switch (blk.attn_kind) {
+            .gdp => {
+                try pb.addDetF16(try std.fmt.bufPrint(&nb, "blk.{d}.attn_norm.f16", .{bi}), H, s + 1, 0.02);
+                try pb.addConstF32(try std.fmt.bufPrint(&nb, "blk.{d}.attn_conn.read.f32", .{bi}), S, 0.0);
+                try pb.addConstF32(try std.fmt.bufPrint(&nb, "blk.{d}.attn_conn.ret.f32", .{bi}), S, 0.0);
+                try pb.addConstF32(try std.fmt.bufPrint(&nb, "blk.{d}.attn_conn.write.f32", .{bi}), S, 0.0);
+                try writeLinear(&pb, quant_mode, try std.fmt.bufPrint(&nb, "blk.{d}.attn.wq", .{bi}), n_gdp_h * dqk, H, s + 2);
+                try writeLinear(&pb, quant_mode, try std.fmt.bufPrint(&nb, "blk.{d}.attn.wk", .{bi}), n_gdp_h * nhh * dqk, H, s + 3);
+                try writeLinear(&pb, quant_mode, try std.fmt.bufPrint(&nb, "blk.{d}.attn.wv", .{bi}), n_gdp_h * nhh * dv, H, s + 4);
+                try writeLinear(&pb, quant_mode, try std.fmt.bufPrint(&nb, "blk.{d}.attn.wo_gate", .{bi}), n_gdp_h * dv, H, s + 5);
+                try writeLinear(&pb, quant_mode, try std.fmt.bufPrint(&nb, "blk.{d}.attn.wo", .{bi}), H, n_gdp_h * dv, s + 6);
+                try pb.addDetF16(try std.fmt.bufPrint(&nb, "blk.{d}.attn.w_decay.f16", .{bi}), n_gdp_h * H, s + 7, 0.02);
+                try pb.addDetF16(try std.fmt.bufPrint(&nb, "blk.{d}.attn.w_beta.f16", .{bi}), n_gdp_h * nhh * H, s + 8, 0.02);
+                try pb.addDetF16(try std.fmt.bufPrint(&nb, "blk.{d}.attn.q_conv1d.f16", .{bi}), n_gdp_h * dqk * conv_k, s + 9, 0.04);
+                try pb.addDetF16(try std.fmt.bufPrint(&nb, "blk.{d}.attn.k_conv1d.f16", .{bi}), n_gdp_h * nhh * dqk * conv_k, s + 10, 0.04);
+                try pb.addDetF16(try std.fmt.bufPrint(&nb, "blk.{d}.attn.v_conv1d.f16", .{bi}), n_gdp_h * nhh * dv * conv_k, s + 11, 0.04);
+                try pb.addConstF32(try std.fmt.bufPrint(&nb, "blk.{d}.attn.a_log.f32", .{bi}), n_gdp_h, -1.0);
+                try pb.addConstF32(try std.fmt.bufPrint(&nb, "blk.{d}.attn.dt_bias.f32", .{bi}), n_gdp_h, 0.0);
+                try pb.addDetF16(try std.fmt.bufPrint(&nb, "blk.{d}.attn.o_norm.f16", .{bi}), n_gdp_h * dv, s + 12, 0.02);
+            },
+            .dsa => {
+                try pb.addDetF16(try std.fmt.bufPrint(&nb, "blk.{d}.attn_norm.f16", .{bi}), H, s + 1, 0.02);
+                try pb.addConstF32(try std.fmt.bufPrint(&nb, "blk.{d}.attn_conn.read.f32", .{bi}), S, 0.0);
+                try pb.addConstF32(try std.fmt.bufPrint(&nb, "blk.{d}.attn_conn.ret.f32", .{bi}), S, 0.0);
+                try pb.addConstF32(try std.fmt.bufPrint(&nb, "blk.{d}.attn_conn.write.f32", .{bi}), S, 0.0);
+                try writeLinear(&pb, quant_mode, try std.fmt.bufPrint(&nb, "blk.{d}.attn.wq", .{bi}), dsa_nq * dsa_hd, H, s + 2);
+                try writeLinear(&pb, quant_mode, try std.fmt.bufPrint(&nb, "blk.{d}.attn.wk", .{bi}), dsa_nkv * dsa_hd, H, s + 3);
+                try writeLinear(&pb, quant_mode, try std.fmt.bufPrint(&nb, "blk.{d}.attn.wv", .{bi}), dsa_nkv * dsa_hd, H, s + 4);
+                try writeLinear(&pb, quant_mode, try std.fmt.bufPrint(&nb, "blk.{d}.attn.wo", .{bi}), H, dsa_nq * dsa_hd, s + 5);
+                try writeLinear(&pb, quant_mode, try std.fmt.bufPrint(&nb, "blk.{d}.idx.wq_b", .{bi}), idx_nh * idx_hd, H, s + 6);
+                try writeLinear(&pb, quant_mode, try std.fmt.bufPrint(&nb, "blk.{d}.idx.wk", .{bi}), idx_hd, H, s + 7);
+                try pb.addDetF16(try std.fmt.bufPrint(&nb, "blk.{d}.idx.q_norm_w.f16", .{bi}), H, s + 8, 0.02);
+                try pb.addDetF16(try std.fmt.bufPrint(&nb, "blk.{d}.idx.q_norm_b.f16", .{bi}), H, s + 9, 0.01);
+                try pb.addDetF16(try std.fmt.bufPrint(&nb, "blk.{d}.idx.k_norm_w.f16", .{bi}), idx_hd, s + 10, 0.02);
+                try pb.addDetF16(try std.fmt.bufPrint(&nb, "blk.{d}.idx.k_norm_b.f16", .{bi}), idx_hd, s + 11, 0.01);
+                try pb.addDetF16(try std.fmt.bufPrint(&nb, "blk.{d}.idx.weights_proj.f16", .{bi}), idx_nh * H, s + 12, 0.03);
+            },
+            .none => {},
         }
 
-        if (bi == 0) {
-            try writeDetF16(allocator, &sw, try std.fmt.bufPrint(&nb, "blk.{d}.ffn_norm.f16", .{bi}), H, s + 20, 0.02);
-            try writeConstF32(allocator, &sw, try std.fmt.bufPrint(&nb, "blk.{d}.ffn_conn.read.f32", .{bi}), S, 0.0);
-            try writeConstF32(allocator, &sw, try std.fmt.bufPrint(&nb, "blk.{d}.ffn_conn.ret.f32", .{bi}), S, 0.0);
-            try writeConstF32(allocator, &sw, try std.fmt.bufPrint(&nb, "blk.{d}.ffn_conn.write.f32", .{bi}), S, 0.0);
-            try writeLinear(allocator, &sw, quant_mode, try std.fmt.bufPrint(&nb, "blk.{d}.ffn.w1", .{bi}), d_dense, H, s + 21);
-            try writeLinear(allocator, &sw, quant_mode, try std.fmt.bufPrint(&nb, "blk.{d}.ffn.w2", .{bi}), H, d_dense, s + 22);
-        } else {
-            try writeDetF16(allocator, &sw, try std.fmt.bufPrint(&nb, "blk.{d}.ffn_norm.f16", .{bi}), H, s + 20, 0.02);
-            try writeConstF32(allocator, &sw, try std.fmt.bufPrint(&nb, "blk.{d}.ffn_conn.read.f32", .{bi}), S, 0.0);
-            try writeConstF32(allocator, &sw, try std.fmt.bufPrint(&nb, "blk.{d}.ffn_conn.ret.f32", .{bi}), S, 0.0);
-            try writeConstF32(allocator, &sw, try std.fmt.bufPrint(&nb, "blk.{d}.ffn_conn.write.f32", .{bi}), S, 0.0);
-            try writeConstF32(allocator, &sw, try std.fmt.bufPrint(&nb, "blk.{d}.shortcut_read.f32", .{bi}), S, 0.0);
-            try writeDetF16(allocator, &sw, try std.fmt.bufPrint(&nb, "blk.{d}.shortcut_norm.f16", .{bi}), H, s + 21, 0.02);
-            try writeDetF16(allocator, &sw, try std.fmt.bufPrint(&nb, "blk.{d}.gate.f16", .{bi}), n_exp * H, s + 22, 0.03);
-            try writeConstF32(allocator, &sw, try std.fmt.bufPrint(&nb, "blk.{d}.router_biases.f32", .{bi}), n_exp, 0.0);
-            try writeLinear(allocator, &sw, quant_mode, try std.fmt.bufPrint(&nb, "blk.{d}.shared.w1", .{bi}), e_sh, H, s + 23);
-            try writeLinear(allocator, &sw, quant_mode, try std.fmt.bufPrint(&nb, "blk.{d}.shared.w2", .{bi}), H, e_sh, s + 24);
-            try writeLinear(allocator, &sw, quant_mode, try std.fmt.bufPrint(&nb, "blk.{d}.routed_down", .{bi}), l_lat, H, s + 25);
-            try writeDetF16(allocator, &sw, try std.fmt.bufPrint(&nb, "blk.{d}.routed_norm.f16", .{bi}), l_lat, s + 26, 0.02);
-            try writeLinear(allocator, &sw, quant_mode, try std.fmt.bufPrint(&nb, "blk.{d}.routed_up", .{bi}), H, l_lat, s + 27);
-            if (quant_mode == .mxfp4) {
-                try writeMxfpExperts(allocator, &sw, try std.fmt.bufPrint(&nb, "blk.{d}.experts", .{bi}), s + 28, n_exp, e_hid, l_lat);
-            } else {
-                const b1 = try fillSyntheticPlain8Blob(allocator, n_exp, e_hid, l_lat, s + 28);
-                defer allocator.free(b1);
-                try sw.writeNextEntry(try std.fmt.bufPrint(&nb, "blk.{d}.experts.w1.hi2v6blob", .{bi}), b1);
-                const b2 = try fillSyntheticPlain8Blob(allocator, n_exp, l_lat, e_hid, s + 29);
-                defer allocator.free(b2);
-                try sw.writeNextEntry(try std.fmt.bufPrint(&nb, "blk.{d}.experts.w2.hi2v6blob", .{bi}), b2);
-            }
+        switch (blk.ffn_kind) {
+            .dense => {
+                try pb.addDetF16(try std.fmt.bufPrint(&nb, "blk.{d}.ffn_norm.f16", .{bi}), H, s + 20, 0.02);
+                try pb.addConstF32(try std.fmt.bufPrint(&nb, "blk.{d}.ffn_conn.read.f32", .{bi}), S, 0.0);
+                try pb.addConstF32(try std.fmt.bufPrint(&nb, "blk.{d}.ffn_conn.ret.f32", .{bi}), S, 0.0);
+                try pb.addConstF32(try std.fmt.bufPrint(&nb, "blk.{d}.ffn_conn.write.f32", .{bi}), S, 0.0);
+                try writeLinear(&pb, quant_mode, try std.fmt.bufPrint(&nb, "blk.{d}.ffn.w1", .{bi}), d_dense, H, s + 21);
+                try writeLinear(&pb, quant_mode, try std.fmt.bufPrint(&nb, "blk.{d}.ffn.w2", .{bi}), H, d_dense, s + 22);
+            },
+            .shortcut_moe => {
+                try pb.addDetF16(try std.fmt.bufPrint(&nb, "blk.{d}.ffn_norm.f16", .{bi}), H, s + 20, 0.02);
+                try pb.addConstF32(try std.fmt.bufPrint(&nb, "blk.{d}.ffn_conn.read.f32", .{bi}), S, 0.0);
+                try pb.addConstF32(try std.fmt.bufPrint(&nb, "blk.{d}.ffn_conn.ret.f32", .{bi}), S, 0.0);
+                try pb.addConstF32(try std.fmt.bufPrint(&nb, "blk.{d}.ffn_conn.write.f32", .{bi}), S, 0.0);
+                try pb.addConstF32(try std.fmt.bufPrint(&nb, "blk.{d}.shortcut_read.f32", .{bi}), S, 0.0);
+                try pb.addDetF16(try std.fmt.bufPrint(&nb, "blk.{d}.shortcut_norm.f16", .{bi}), H, s + 21, 0.02);
+                try pb.addDetF16(try std.fmt.bufPrint(&nb, "blk.{d}.gate.f16", .{bi}), n_exp * H, s + 22, 0.03);
+                try pb.addConstF32(try std.fmt.bufPrint(&nb, "blk.{d}.router_biases.f32", .{bi}), n_exp, 0.0);
+                try writeLinear(&pb, quant_mode, try std.fmt.bufPrint(&nb, "blk.{d}.shared.w1", .{bi}), e_sh, H, s + 23);
+                try writeLinear(&pb, quant_mode, try std.fmt.bufPrint(&nb, "blk.{d}.shared.w2", .{bi}), H, e_sh, s + 24);
+                try writeLinear(&pb, quant_mode, try std.fmt.bufPrint(&nb, "blk.{d}.routed_down", .{bi}), l_lat, H, s + 25);
+                try pb.addDetF16(try std.fmt.bufPrint(&nb, "blk.{d}.routed_norm.f16", .{bi}), l_lat, s + 26, 0.02);
+                try writeLinear(&pb, quant_mode, try std.fmt.bufPrint(&nb, "blk.{d}.routed_up", .{bi}), H, l_lat, s + 27);
+                if (quant_mode == .mxfp4) {
+                    try writeMxfpExperts(&pb, try std.fmt.bufPrint(&nb, "blk.{d}.experts", .{bi}), s + 28, n_exp, e_hid, l_lat);
+                } else {
+                    const b1 = try fillSyntheticPlain8Blob(allocator, n_exp, e_hid, l_lat, s + 28);
+                    defer allocator.free(b1);
+                    try pb.addOwned(try std.fmt.bufPrint(&nb, "blk.{d}.experts.w1.hi2v6blob", .{bi}), .u8, b1);
+                    const b2 = try fillSyntheticPlain8Blob(allocator, n_exp, l_lat, e_hid, s + 29);
+                    defer allocator.free(b2);
+                    try pb.addOwned(try std.fmt.bufPrint(&nb, "blk.{d}.experts.w2.hi2v6blob", .{bi}), .u8, b2);
+                }
+            },
+            .none => {},
         }
     }
 
     // MTP layer (MXFP4 + FP16)
-    try writeDetF16(allocator, &sw, "mtp.norm_h.f16", H, 901, 0.02);
-    try writeDetF16(allocator, &sw, "mtp.norm_e.f16", H, 902, 0.02);
-    try writeDetF16(allocator, &sw, "mtp.linear.f16", H * 2 * H, 903, 0.02);
-    try writeDetF16(allocator, &sw, "mtp.norm.f16", H, 904, 0.02);
-    try writeDetF16(allocator, &sw, "mtp.attn_norm.f16", H, 905, 0.02);
-    try writeDetF16(allocator, &sw, "mtp.attn.wq.f16", dsa_nq * dsa_hd * H, 906, 0.02);
-    try writeDetF16(allocator, &sw, "mtp.attn.wk.f16", dsa_nkv * dsa_hd * H, 907, 0.02);
-    try writeDetF16(allocator, &sw, "mtp.attn.wv.f16", dsa_nkv * dsa_hd * H, 908, 0.02);
-    try writeDetF16(allocator, &sw, "mtp.attn.wo.f16", H * dsa_nq * dsa_hd, 909, 0.02);
-    try writeDetF16(allocator, &sw, "mtp.idx.wq_b.f16", idx_nh * idx_hd * H, 910, 0.02);
-    try writeDetF16(allocator, &sw, "mtp.idx.wk.f16", idx_hd * H, 911, 0.02);
-    try writeDetF16(allocator, &sw, "mtp.idx.q_norm_w.f16", H, 912, 0.02);
-    try writeDetF16(allocator, &sw, "mtp.idx.q_norm_b.f16", H, 913, 0.01);
-    try writeDetF16(allocator, &sw, "mtp.idx.k_norm_w.f16", idx_hd, 914, 0.02);
-    try writeDetF16(allocator, &sw, "mtp.idx.k_norm_b.f16", idx_hd, 915, 0.01);
-    try writeDetF16(allocator, &sw, "mtp.idx.weights_proj.f16", idx_nh * H, 916, 0.02);
-    try writeDetF16(allocator, &sw, "mtp.ffn_norm.f16", H, 917, 0.02);
-    try writeDetF16(allocator, &sw, "mtp.shortcut_norm.f16", H, 918, 0.02);
-    try writeDetF16(allocator, &sw, "mtp.gate.f16", n_exp * H, 919, 0.03);
-    try writeConstF32(allocator, &sw, "mtp.router_biases.f32", n_exp, 0.0);
-    try writeDetF16(allocator, &sw, "mtp.shared.w1.f16", e_sh * H, 920, 0.02);
-    try writeDetF16(allocator, &sw, "mtp.shared.w2.f16", H * e_sh, 921, 0.02);
-    try writeDetF16(allocator, &sw, "mtp.routed_down.f16", l_lat * H, 922, 0.02);
-    try writeDetF16(allocator, &sw, "mtp.routed_norm.f16", l_lat, 923, 0.02);
-    try writeDetF16(allocator, &sw, "mtp.routed_up.f16", H * l_lat, 924, 0.02);
-    try writeMxfpExperts(allocator, &sw, "mtp.experts", 930, n_exp, e_hid, l_lat);
+    try pb.addDetF16("mtp.norm_h.f16", H, 901, 0.02);
+    try pb.addDetF16("mtp.norm_e.f16", H, 902, 0.02);
+    try pb.addDetF16("mtp.linear.f16", H * 2 * H, 903, 0.02);
+    try pb.addDetF16("mtp.norm.f16", H, 904, 0.02);
+    try pb.addDetF16("mtp.attn_norm.f16", H, 905, 0.02);
+    try pb.addDetF16("mtp.attn.wq.f16", dsa_nq * dsa_hd * H, 906, 0.02);
+    try pb.addDetF16("mtp.attn.wk.f16", dsa_nkv * dsa_hd * H, 907, 0.02);
+    try pb.addDetF16("mtp.attn.wv.f16", dsa_nkv * dsa_hd * H, 908, 0.02);
+    try pb.addDetF16("mtp.attn.wo.f16", H * dsa_nq * dsa_hd, 909, 0.02);
+    try pb.addDetF16("mtp.idx.wq_b.f16", idx_nh * idx_hd * H, 910, 0.02);
+    try pb.addDetF16("mtp.idx.wk.f16", idx_hd * H, 911, 0.02);
+    try pb.addDetF16("mtp.idx.q_norm_w.f16", H, 912, 0.02);
+    try pb.addDetF16("mtp.idx.q_norm_b.f16", H, 913, 0.01);
+    try pb.addDetF16("mtp.idx.k_norm_w.f16", idx_hd, 914, 0.02);
+    try pb.addDetF16("mtp.idx.k_norm_b.f16", idx_hd, 915, 0.01);
+    try pb.addDetF16("mtp.idx.weights_proj.f16", idx_nh * H, 916, 0.02);
+    try pb.addDetF16("mtp.ffn_norm.f16", H, 917, 0.02);
+    try pb.addDetF16("mtp.shortcut_norm.f16", H, 918, 0.02);
+    try pb.addDetF16("mtp.gate.f16", n_exp * H, 919, 0.03);
+    try pb.addConstF32("mtp.router_biases.f32", n_exp, 0.0);
+    try pb.addDetF16("mtp.shared.w1.f16", e_sh * H, 920, 0.02);
+    try pb.addDetF16("mtp.shared.w2.f16", H * e_sh, 921, 0.02);
+    try pb.addDetF16("mtp.routed_down.f16", l_lat * H, 922, 0.02);
+    try pb.addDetF16("mtp.routed_norm.f16", l_lat, 923, 0.02);
+    try pb.addDetF16("mtp.routed_up.f16", H * l_lat, 924, 0.02);
+    try writeMxfpExperts(&pb, "mtp.experts", 930, n_exp, e_hid, l_lat);
 
-    try sw.writeNextEntry("meta.config_json", cfg_json);
-    try sw.writeNextEntry("meta.source_id", "synthetic-mistral5-nano");
-    _ = try sw.finish();
-    finished = true;
+    try pb.addOwned("meta.config_json", .u8, cfg_json);
+    try pb.addOwned("meta.source_id", .u8, "synthetic-mistral5-nano");
+
+    const qflag: u32 = if (quant_mode == .hi2_v6) hix2pack.PACK_FLAG_HI2_V6 else hix2pack.PACK_FLAG_MXFP4;
+    const meta = hix2pack.ModelMeta{
+        .tp_world = 1,
+        .tp_rank = 0,
+        .hidden_size = H,
+        .num_layers = @intCast(blocks.len),
+        .vocab_size = V,
+        .n_experts = n_exp,
+        .intermediate_size = e_hid,
+        .flags = hix2pack.PACK_FLAG_ARCH_MISTRAL5 | qflag,
+    };
+    _ = try hix2pack.writePackFile(allocator, path, meta, pb.items.items);
 }
 
 fn runSyntheticEngineAndTpTest(
@@ -1055,7 +1105,7 @@ fn runSyntheticEngineAndTpTest(
     std.Io.Dir.cwd().createDirPath(io, ".zig-cache") catch {};
     defer std.Io.Dir.cwd().deleteFile(io, pack_path) catch {};
 
-    try buildSyntheticMistral5Pack(allocator, io, pack_path, quant_mode);
+    try buildSyntheticMistral5Pack(allocator, pack_path, quant_mode);
 
     // 1) Engine test with zero-eager AQL graph + MTP + multi-seq batching on 1 GPU
     var single_gpu = [1]u32{gpu_list[0]};

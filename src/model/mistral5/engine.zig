@@ -626,6 +626,10 @@ pub const Mistral5Engine = struct {
         _ = self;
     }
 
+    pub fn setEosTokens(self: *Mistral5Engine, ids: []const u32) void {
+        self.eos.set(ids);
+    }
+
     pub fn backend(self: *Mistral5Engine) backend_mod.EngineBackend {
         return backend_mod.EngineBackend.from(Mistral5Engine, self);
     }

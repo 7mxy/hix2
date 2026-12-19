@@ -546,14 +546,12 @@ pub const Runner = struct {
                         const m_blk: u32 = if (v6_soa) 128 else 256;
                         const kern = if (m_tokens <= 4) rk.k.v6_gemv_a8_m4.? else if (m_tokens <= 6) rk.k.v6_gemv_a8_m6.? else rk.k.v6_gemv_a8_m8.?;
                         try self.submitKernel(rk, kern, .{ n_rt, 1, 1 }, .{ m_blk, 1, 1 }, &dv);
-                    } else if (n_kt <= 16) {
-                        const gx: u32 = if (n_kt <= 8) (n_rt + 3) / 4 else (n_rt + 1) / 2;
-                        try self.submitKernel(rk, rk.k.v6_gemv_a8_smallk.?, .{ gx, 1, 1 }, .{ 32, 1, 1 }, &dv);
                     } else if (hm.cols >= 512 and hm.rows <= 16384) {
                         try self.submitKernel(rk, rk.k.v6_gemv_a8_cta_sk4.?, .{ n_rt, 1, 1 }, .{ 128, 1, 1 }, &dv);
                     } else {
                         try self.submitKernel(rk, rk.k.v6_gemv_a8.?, .{ n_rt, 1, 1 }, .{ 64, 1, 1 }, &dv);
                     }
+                    _ = n_kt;
                     return;
                 }
 
@@ -957,7 +955,6 @@ pub const Runner = struct {
                         .size_n = eb.w1_rows_local,
                         .size_k = eb.w1_cols,
                         .top_k = top_k,
-                        .num_experts = n_exp,
                         .expert_weight_stride = eb.w1_q_stride_u32,
                         .expert_scales_stride = eb.w1_sc_stride,
                         .mul_topk_weight = 0,
@@ -993,7 +990,6 @@ pub const Runner = struct {
                         .size_n = eb.w2_rows,
                         .size_k = eb.w2_cols_local,
                         .top_k = 1,
-                        .num_experts = n_exp,
                         .expert_weight_stride = eb.w2_q_stride_u32,
                         .expert_scales_stride = eb.w2_sc_stride,
                         .mul_topk_weight = 1,

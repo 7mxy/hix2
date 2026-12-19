@@ -688,7 +688,6 @@ fn testRouterAndMxfp4Moe(c: Ctx, out: anytype) !void {
         .size_n = E_hid,
         .size_k = L,
         .top_k = top_k,
-        .num_experts = E,
         .expert_weight_stride = (E_hid * (L / 2)) / 4,
         .expert_scales_stride = E_hid * (L / 32),
         .mul_topk_weight = 0,

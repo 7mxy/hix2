@@ -469,9 +469,9 @@ pub fn readPackVramInfo(allocator: std.mem.Allocator, pack_path: []const u8, tp_
             std.mem.indexOf(u8, ent.name, "shortcut_read") != null or
             std.mem.eql(u8, ent.name, "mtp.linear.f16"))
         {
-            total_weights_bytes += ent.size;
+            total_weights_bytes += ent.byte_len;
         } else {
-            total_weights_bytes += (ent.size + tp_world - 1) / tp_world;
+            total_weights_bytes += (ent.byte_len + tp_world - 1) / tp_world;
         }
     }
     // 10% alignment/descriptor headroom

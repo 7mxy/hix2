@@ -234,7 +234,7 @@ pub const Mistral5Engine = struct {
             .slots = slots,
             .active_mtp = cfg.use_mtp and (rn.ranks[0].w.mtp != null),
         };
-        if (info.mc.eos_token_id) |eid| eng.eos.add(eid);
+        if (info.mc.eos_token_id) |eid| eng.eos.set(&.{eid});
         return eng;
     }
 
@@ -254,10 +254,7 @@ pub const Mistral5Engine = struct {
     }
 
     fn isEos(self: *const Mistral5Engine, sl: *const Slot, tok: u32) bool {
-        if (sl.eos_token_id) |eid| {
-            if (tok == eid) return true;
-        }
-        return self.eos.contains(tok);
+        return self.eos.contains(sl.eos_token_id, tok);
     }
 
     fn emitToken(self: *Mistral5Engine, sl: *Slot, tok: u32) !void {

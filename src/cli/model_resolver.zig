@@ -536,14 +536,18 @@ pub fn resolveAndPrepareModel(
             defer allocator.free(snap_dir);
             try hf_hub.ensureDirPath(io, snap_dir);
 
-            if (meta.findFile("config.json") != null) {
-                _ = try ensureDownloadedRepoFile(allocator, io, &meta, snap_dir, "config.json", token, endpoint, out);
+            const meta_files = [_][]const u8{ "config.json", "params.json", "generation_config.json" };
+            for (meta_files) |mf| {
+                if (meta.findFile(mf) != null) {
+                    _ = try ensureDownloadedRepoFile(allocator, io, &meta, snap_dir, mf, token, endpoint, out);
+                }
             }
-            if (meta.findFile("generation_config.json") != null) {
-                _ = try ensureDownloadedRepoFile(allocator, io, &meta, snap_dir, "generation_config.json", token, endpoint, out);
-            }
-            if (opts.tokenizer_override == null and meta.findFile("tokenizer.json") != null) {
-                _ = try ensureDownloadedRepoFile(allocator, io, &meta, snap_dir, "tokenizer.json", token, endpoint, out);
+            if (opts.tokenizer_override == null) {
+                for ([_][]const u8{ "tokenizer.json", "tekken.json" }) |tf| {
+                    if (meta.findFile(tf) != null) {
+                        _ = try ensureDownloadedRepoFile(allocator, io, &meta, snap_dir, tf, token, endpoint, out);
+                    }
+                }
             }
 
             const pack_path = if (opts.pack_file_override) |pf|
@@ -561,9 +565,19 @@ pub fn resolveAndPrepareModel(
                     const cfg_info_pre = try readConfigMetadataInDirOrPack(allocator, io, snap_dir, null);
                     _ = cfg_info_pre;
 
-                    if (meta.findFile("model.safetensors.index.json") != null) {
-                        _ = try ensureDownloadedRepoFile(allocator, io, &meta, snap_dir, "model.safetensors.index.json", token, endpoint, out);
-                        const idx_path = try std.fmt.allocPrint(allocator, "{s}/model.safetensors.index.json", .{snap_dir});
+                    const idx_name_opt: ?[]const u8 = for ([_][]const u8{ "model.safetensors.index.json", "consolidated.safetensors.index.json" }) |cand| {
+                        if (meta.findFile(cand) != null) break cand;
+                    } else null;
+                    const single_name_opt: ?[]const u8 = if (idx_name_opt == null)
+                        for ([_][]const u8{ "model.safetensors", "consolidated.safetensors" }) |cand| {
+                            if (meta.findFile(cand) != null) break cand;
+                        } else null
+                    else
+                        null;
+
+                    if (idx_name_opt) |idx_name| {
+                        _ = try ensureDownloadedRepoFile(allocator, io, &meta, snap_dir, idx_name, token, endpoint, out);
+                        const idx_path = try std.fmt.allocPrint(allocator, "{s}/{s}", .{ snap_dir, idx_name });
                         defer allocator.free(idx_path);
                         const idx_bytes = try std.Io.Dir.cwd().readFileAlloc(io, idx_path, allocator, .limited(32 * 1024 * 1024));
                         defer allocator.free(idx_bytes);
@@ -577,17 +591,16 @@ pub fn resolveAndPrepareModel(
                                 return error.MissingRemoteShard;
                             }
                         }
-                    } else if (meta.findFile("model.safetensors") != null) {
-                        _ = try ensureDownloadedRepoFile(allocator, io, &meta, snap_dir, "model.safetensors", token, endpoint, out);
+                    } else if (single_name_opt) |single_name| {
+                        _ = try ensureDownloadedRepoFile(allocator, io, &meta, snap_dir, single_name, token, endpoint, out);
                     } else if (try meta.findUniqueFitq()) |fitq_info| {
                         try out.print("[hf] downloading FITQ checkpoint '{s}'...\n", .{fitq_info.rfilename});
                         try out.flush();
                         _ = try ensureDownloadedRepoFile(allocator, io, &meta, snap_dir, fitq_info.rfilename, token, endpoint, out);
-                        if (meta.findFile("tokenizer_config.json") != null) {
-                            _ = try ensureDownloadedRepoFile(allocator, io, &meta, snap_dir, "tokenizer_config.json", token, endpoint, out);
-                        }
-                        if (meta.findFile("tokenizer.json") != null) {
-                            _ = try ensureDownloadedRepoFile(allocator, io, &meta, snap_dir, "tokenizer.json", token, endpoint, out);
+                        for ([_][]const u8{ "tokenizer_config.json", "tokenizer.json", "tekken.json" }) |tf| {
+                            if (meta.findFile(tf) != null) {
+                                _ = try ensureDownloadedRepoFile(allocator, io, &meta, snap_dir, tf, token, endpoint, out);
+                            }
                         }
                     } else {
                         return error.MissingModelWeights;

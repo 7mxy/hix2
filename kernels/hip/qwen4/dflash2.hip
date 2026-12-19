@@ -62,8 +62,9 @@ __device__ __forceinline__ void dflash2_kv_prep_head_w64(
 
     k_dst[idx0] = hix2_f2h_sat_bits(r0);
     k_dst[idx1] = hix2_f2h_sat_bits(r1);
-    v_dst[idx0] = v_ptr[idx0];
-    v_dst[idx1] = v_ptr[idx1];
+    if (tid < 16u) {
+        reinterpret_cast<G_PTR(uint4)>(v_dst)[tid] = reinterpret_cast<G_CPTR(uint4)>(v_ptr)[tid];
+    }
 }
 
 }  // namespace

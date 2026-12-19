@@ -402,9 +402,11 @@ pub fn computePrefillL3Splits(pos_start: u32, cur_m: u32, window: u32, nkv: u32,
         if (t1 < 512) break :blk 8;
         break :blk if (kv_mode == .fp16) 16 else 12;
     } else blk: {
-        // On RDNA2 (128 MiB Infinity Cache), FP16 KV >= 64K tokens exceeds L3 capacity;
-        // forcing splits=8 when CUs are already saturated (base_ctas >= cu_target) causes L3 thrashing (-22..30%).
+        // On RDNA2 (128 MiB Infinity Cache), FP16 KV >= 64K tokens exceeds L3 capacity and
+        // >= 16K tokens with large chunks (cur_m >= 512, base_ctas >= 2*cu_target) thrashes L3;
+        // keep splits=1 so CUs stay saturated without multiplying DRAM/L3 traffic.
         if (kv_mode == .fp16 and t1 >= 1024 and base_ctas >= cu_target) break :blk 1;
+        if (kv_mode == .fp16 and cur_m >= 512 and t1 >= 256 and base_ctas >= cu_target * 2) break :blk 1;
         if (t1 <= 256) break :blk if (kv_mode == .int8_per32) 2 else 4;
         if (t1 < 1024) break :blk if (kv_mode == .int8_per32) 4 else 8;
         break :blk 8;
@@ -3925,7 +3927,7 @@ test "computePrefillL3Splits CU scaling" {
 
     try std.testing.expectEqual(@as(u32, 16), computePrefillL3Splits(32768, 512, 0, 8, 96, .fp16).num_splits);
     try std.testing.expectEqual(@as(u32, 12), computePrefillL3Splits(32768, 512, 0, 8, 96, .int8_per32).num_splits);
-    try std.testing.expectEqual(@as(u32, 8), computePrefillL3Splits(32768, 512, 0, 8, 72, .fp16).num_splits);
+    try std.testing.expectEqual(@as(u32, 1), computePrefillL3Splits(32768, 512, 0, 8, 72, .fp16).num_splits);
     try std.testing.expectEqual(@as(u32, 4), computePrefillL3Splits(32768, 512, 0, 8, 72, .int8_per32).num_splits);
 
     try std.testing.expectEqual(@as(u32, 8), computePrefillL3Splits(131072, 16, 0, 8, 60, .fp16).num_splits);

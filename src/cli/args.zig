@@ -25,7 +25,7 @@ pub const CliConfig = struct {
     show_help: bool = false,
 
     // Hardware / runtime
-    backend_kind: hal.BackendKind = .kfd_aql,
+    backend_kind: hal.BackendKind = if (@import("builtin").os.tag == .macos) .metal else .kfd_aql,
     cpu_isa_opt: ?cpu_isa.CpuIsa = null,
     cpu_threads: usize = 0,
     gpu_arch_opt: ?[]const u8 = null,
@@ -203,6 +203,7 @@ pub const CliConfig = struct {
 fn parseBackendKind(s: []const u8) !hal.BackendKind {
     if (std.mem.eql(u8, s, "kfd")) return .kfd_aql;
     if (std.mem.eql(u8, s, "hip")) return .hip_thin;
+    if (std.mem.eql(u8, s, "metal")) return .metal;
     if (std.mem.eql(u8, s, "cpu")) return .cpu;
     return error.InvalidArgs;
 }
@@ -927,7 +928,7 @@ pub fn printUsage(cmd: Command, out: anytype) !void {
             \\  --port <port>                     Listen port (env: HIX2_PORT, default: 8000)
             \\  --gpus <id|id,id,...>             GPU index or comma-separated TP GPUs (env: HIX2_GPUS, default: 0)
             \\  --arch <gfx...>                   Restrict runtime GPU arch selection
-            \\  --backend <kfd|hip|cpu>           HAL backend (default: kfd)
+            \\  --backend <kfd|hip|metal|cpu>     HAL backend (default: metal on macOS, kfd on Linux)
             \\  --cpu-isa <auto|scalar|avx2|avx512> CPU SIMD ISA (default: auto)
             \\  --cpu-threads <n>                 CPU worker threads, 0=auto (default: 0)
             \\  --hsaco-dir <dir>                 Override .hsaco directory (env: HIX2_HSACO_DIR)
@@ -1033,7 +1034,7 @@ pub fn printUsage(cmd: Command, out: anytype) !void {
             \\  --hsaco-dir <dir>                 Override .hsaco directory (env: HIX2_HSACO_DIR)
             \\  --sdma | --no-sdma                Enable/disable KFD SDMA DMA queues (env: HIX2_SDMA=1|0, default: off)
             \\  --arch <gfx...>                   Restrict runtime GPU arch selection
-            \\  --backend <kfd|hip|cpu>           HAL backend (default: kfd)
+            \\  --backend <kfd|hip|metal|cpu>     HAL backend (default: metal on macOS, kfd on Linux)
             \\  --cpu-isa <auto|scalar|avx2|avx512> CPU SIMD ISA (default: auto)
             \\  --cpu-threads <n>                 CPU worker threads, 0=auto (default: 0)
             \\  -h, --help                        Show this help message

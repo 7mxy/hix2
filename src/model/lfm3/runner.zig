@@ -105,7 +105,7 @@ pub fn loadModule(
 
 fn loadOptionalGpuKernel(device: hal.DeviceHAL, mod: hal.ModuleHandle, name: [:0]const u8) !?hal.KernelDesc {
     return device.getKernel(mod, name) catch |err| {
-        if (err == error.KernelNotFound and device.vtable.gpuInfo == null) return null;
+        if (err == error.KernelNotFound and (device.vtable.gpuInfo == null or device.gfxTarget(0) == hal.METAL_GFX_TARGET)) return null;
         return err;
     };
 }
@@ -1233,7 +1233,7 @@ pub const Runner = struct {
     fn mlp(self: *Runner, li: usize, h: u64, m: u32, normed_in: bool, next_norm: u64) !void {
         const l = &self.w.layers[li];
         if (!normed_in) try self.rms(h, l.ffn_norm, 0, self.n, m);
-        if (!self.w.has_hi4 and self.k.mlp_swiglu_gemm != null and m >= gemm_min_m and m <= 512 and !a8SimEnabled()) {
+        if (!self.w.has_hi4 and self.device.gfxTarget(self.q.dev_idx) != hal.METAL_GFX_TARGET and self.k.mlp_swiglu_gemm != null and m >= gemm_min_m and m <= 512 and !a8SimEnabled()) {
             const ntm = (m + 63) / 64;
             const ntn = (C.inter + 63) / 64;
             const ga = abi.Hix2Lfm3MlpSwigluGemmArgs{

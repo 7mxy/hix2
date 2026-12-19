@@ -577,7 +577,7 @@ fn runGrayNv12Check(c: Ctx, vk: vision_mod.Kernels, y_va: u64, uv_va: u64, width
 
 fn testLfm3VcnAndVisionPrep(c: Ctx, io: std.Io, hsaco_dir: []const u8, topo: hal.TopologyInfo, out: anytype) !void {
     const vk = try vision_mod.Kernels.load(c.allocator, io, c.device, hsaco_dir);
-    if (topo.backend == .cpu) {
+    if (topo.backend == .cpu or topo.backend == .metal) {
         const m = c.arena.mark();
         defer c.arena.reset(m);
         const w: u32 = 64;

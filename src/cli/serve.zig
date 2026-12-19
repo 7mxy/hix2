@@ -1545,7 +1545,8 @@ pub fn runLfm3Serve(opts: Lfm3ServeOpts, out: anytype) !void {
         struct {
             fn log(cmn: CommonServeOpts, eng_ptr: *lfm3_engine.Lfm3Engine, at: *const live_autotune.LiveAutotuner, w: anytype) !void {
                 const mc = eng_ptr.cfg;
-                try w.print("[hix2-serve] arch=lfm3_omni model={s} max_seq_len={d} chunk={d} max_seqs={d} vram_est={d}MiB", .{
+                try w.print("[hix2-serve] arch={s} model={s} max_seq_len={d} chunk={d} max_seqs={d} vram_est={d}MiB", .{
+                    @tagName(cmn.active_model_cfg.arch),
                     cmn.served_model_name,
                     mc.max_seq_len,
                     mc.max_chunk,

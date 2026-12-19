@@ -73,6 +73,7 @@ pub fn fwht128CpuF64(x_f16: []const u16, y_f16: []u16, num_tiles: u32, col_off: 
 }
 
 pub fn checkNoRocmLoaded(io: std.Io, allocator: std.mem.Allocator) !bool {
+    if (comptime @import("builtin").os.tag != .linux) return true;
     const maps = try std.Io.Dir.cwd().readFileAlloc(io, "/proc/self/maps", allocator, .limited(4 * 1024 * 1024));
     defer allocator.free(maps);
     const forbidden = [_][]const u8{ "libamdhip64", "libhsa-runtime64", "librocblas", "libhipblas", "librccl" };
@@ -83,6 +84,7 @@ pub fn checkNoRocmLoaded(io: std.Io, allocator: std.mem.Allocator) !bool {
 }
 
 pub fn readEvictedMs(io: std.Io, allocator: std.mem.Allocator) u64 {
+    if (comptime @import("builtin").os.tag != .linux) return 0;
     const pid = linux.getpid();
     var path_buf: [128]u8 = undefined;
     const proc_dir_path = std.fmt.bufPrint(&path_buf, "/sys/class/kfd/kfd/proc/{d}", .{pid}) catch return 0;

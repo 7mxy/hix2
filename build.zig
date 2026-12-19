@@ -1578,12 +1578,67 @@ fn buildAllHipModulesForArch(
     });
 }
 
+fn buildMetalModule(
+    b: *std.Build,
+    src_path: []const u8,
+    stem: []const u8,
+    metal_step: *std.Build.Step,
+) void {
+    const air_cmd = b.addSystemCommand(&.{
+        "xcrun",
+        "-sdk",
+        "macosx",
+        "metal",
+        "-std=metal4.0",
+        "-O2",
+        "-I",
+        "abi",
+        "-I",
+        "kernels/metal/common",
+        "-c",
+    });
+    air_cmd.addFileArg(b.path(src_path));
+    air_cmd.addArg("-o");
+    const air_file = air_cmd.addOutputFileArg(b.fmt("{s}.air", .{stem}));
+
+    const lib_cmd = b.addSystemCommand(&.{
+        "xcrun",
+        "-sdk",
+        "macosx",
+        "metallib",
+    });
+    lib_cmd.addFileArg(air_file);
+    lib_cmd.addArg("-o");
+    const lib_file = lib_cmd.addOutputFileArg(b.fmt("{s}.metallib", .{stem}));
+
+    const inst = b.addInstallFileWithDir(lib_file, .{ .custom = "metallib" }, b.fmt("{s}.metallib", .{stem}));
+    metal_step.dependOn(&inst.step);
+    b.getInstallStep().dependOn(&inst.step);
+}
+
+fn buildAllMetalModules(b: *std.Build, metal_step: *std.Build.Step) void {
+    const specs = [_]struct { src: []const u8, stem: []const u8 }{
+        .{ .src = "kernels/metal/common/doorbell_ping.metal", .stem = "doorbell_ping" },
+        .{ .src = "kernels/metal/common/blit_copy.metal", .stem = "blit_copy" },
+        .{ .src = "kernels/metal/common/common_ops.metal", .stem = "common_ops" },
+        .{ .src = "kernels/metal/common/dense_gemm.metal", .stem = "dense_gemm" },
+        .{ .src = "kernels/metal/lfm3/lfm3_block.metal", .stem = "lfm3_block" },
+        .{ .src = "kernels/metal/lfm3/lfm3_vision.metal", .stem = "lfm3_vision" },
+        .{ .src = "kernels/metal/lfm3/lfm3_audio.metal", .stem = "lfm3_audio" },
+    };
+    for (specs) |s| {
+        buildMetalModule(b, s.src, s.stem, metal_step);
+    }
+}
+
 pub fn build(b: *std.Build) void {
     const target = b.standardTargetOptions(.{});
     const optimize = b.standardOptimizeOption(.{});
     const is_linux_target = target.result.os.tag == .linux;
+    const is_macos_target = target.result.os.tag == .macos;
     const build_hip = b.option(bool, "build-hip", "Compile AMD HIP .hsaco kernel modules (default: true on Linux)") orelse is_linux_target;
     const build_ebpf = b.option(bool, "build-ebpf", "Compile Linux eBPF KFD watchdog object (default: true on Linux)") orelse is_linux_target;
+    const build_metal = b.option(bool, "build-metal", "Compile Apple Metal .metallib modules and ObjC bridge (default: true on macOS)") orelse is_macos_target;
 
     const rocm_path = b.option([]const u8, "rocm-path", "Path to ROCm root for HIP headers") orelse resolveDefaultRocmPath(b);
     const llvm_bin = b.option([]const u8, "llvm-bin", "Path to ROCm LLVM bin dir") orelse resolveDefaultLlvmBin(b, rocm_path);
@@ -1642,6 +1697,11 @@ pub fn build(b: *std.Build) void {
         const install_bpf = b.addInstallFileWithDir(bpf_obj, .{ .custom = "ebpf" }, "kfd_watch.bpf.o");
         ebpf_step.dependOn(&install_bpf.step);
         b.getInstallStep().dependOn(&install_bpf.step);
+    }
+
+    const metal_step = b.step("metal", "Compile Apple Silicon Metal .metallib kernel modules");
+    if (build_metal) {
+        buildAllMetalModules(b, metal_step);
     }
 
     // -----------------------------------------------------------------------
@@ -1713,6 +1773,19 @@ pub fn build(b: *std.Build) void {
     main_tests.use_llvm = true;
     main_tests.root_module.addAnonymousImport("blit_copy_rdna2_hsaco", .{ .root_source_file = empty_blit });
     main_tests.root_module.addAnonymousImport("blit_copy_rdna3_hsaco", .{ .root_source_file = empty_blit });
+
+    if (build_metal) {
+        const objc_flags = [_][]const u8{ "-fobjc-arc", "-O2", "-Wall", "-Wextra" };
+        exe_mod.addIncludePath(b.path("src"));
+        exe_mod.addCSourceFiles(.{ .files = &.{"src/hal/metal_bridge.m"}, .flags = &objc_flags });
+        exe_mod.linkFramework("Foundation", .{});
+        exe_mod.linkFramework("Metal", .{});
+
+        main_tests.root_module.addIncludePath(b.path("src"));
+        main_tests.root_module.addCSourceFiles(.{ .files = &.{"src/hal/metal_bridge.m"}, .flags = &objc_flags });
+        main_tests.root_module.linkFramework("Foundation", .{});
+        main_tests.root_module.linkFramework("Metal", .{});
+    }
 
     const cpu_isa_audit_step = b.step("cpu-isa-audit", "Verify x86_64 AVX2/AVX-512 SIMD object and binary ISA separation");
     if (target.result.cpu.arch == .x86_64) {

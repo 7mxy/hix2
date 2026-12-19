@@ -20,7 +20,7 @@ fn uploadSlice(device: hal.DeviceHAL, arena: *Arena, data: []const u8, alignment
     return sl.va;
 }
 
-fn loadEntryAllocReq(allocator: std.mem.Allocator, pack: *Pack, name: []const u8) ![]u8 {
+fn loadEntryAllocReq(allocator: std.mem.Allocator, pack: *Pack, name: []const u8) ![]align(64) u8 {
     return (try pack.readEntryOptAlloc(allocator, name)) orelse {
         std.log.err("mistral5/weights: missing pack entry '{s}'", .{name});
         return error.MissingPackEntry;

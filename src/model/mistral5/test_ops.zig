@@ -828,7 +828,7 @@ const SynthPackBuilder = struct {
     fn addDetF16(self: *SynthPackBuilder, name: []const u8, len: usize, seed: u64, scale: f32) !void {
         const buf = try self.allocator.alloc(u16, len);
         defer self.allocator.free(buf);
-        util.common.fillDetF16(buf, seed, scale);
+        util.common.fillDetF16(buf, @truncate(seed), scale);
         try self.addOwned(name, .f16, std.mem.sliceAsBytes(buf));
     }
 

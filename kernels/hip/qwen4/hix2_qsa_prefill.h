@@ -4756,7 +4756,9 @@ __device__ __forceinline__ void hix2_qsa_prefill_bm16_rdna2_p1(
                     for (uint32_t kb = 0u; kb < 4u; ++kb) {
                         const uint32_t k0 = kb * 8u + grp_s;
                         if constexpr (is_fp16) {
-                            sKV.sP_pair[rr_s].hi[k0] = hix2_f2h_bits(pv[kb]);
+                            const uint16_t ph = hix2_f2h_bits(pv[kb]);
+                            sKV.sP_pair[rr_s].hi[k0] = ph;
+                            sKV.sP_pair[rr_s].lo[k0] = hix2_f2h_bits(pv[kb] - hix2_h_bits2f(ph));
                         } else {
                             sKV.sP_f32[rr_s][k0] = pv[kb];
                         }
@@ -4816,13 +4818,17 @@ __device__ __forceinline__ void hix2_qsa_prefill_bm16_rdna2_p1(
                     const bool active_p = (rr_p < active_rows);
                     #pragma nounroll
                     for (uint32_t mi = 0u; mi < 8u; ++mi) {
-                        uint32_t pwh_mine = 0u;
+                        uint32_t pwh_mine = 0u, pwl_mine = 0u;
                         if (active_p) {
                             pwh_mine = *reinterpret_cast<const uint32_t*>(&sKV.sP_pair[rr_p].hi[k_half * 16u + mi * 2u]);
+                            pwl_mine = *reinterpret_cast<const uint32_t*>(&sKV.sP_pair[rr_p].lo[k_half * 16u + mi * 2u]);
                         }
                         const uint32_t pwh_oth = hix2_qsa_dpp_row_xor_u32<1>(pwh_mine);
+                        const uint32_t pwl_oth = hix2_qsa_dpp_row_xor_u32<1>(pwl_mine);
                         const uint32_t pwh0 = (half16_p == 0u) ? pwh_mine : pwh_oth;
+                        const uint32_t pwl0 = (half16_p == 0u) ? pwl_mine : pwl_oth;
                         const uint32_t pwh1 = (half16_p == 0u) ? pwh_oth : pwh_mine;
+                        const uint32_t pwl1 = (half16_p == 0u) ? pwl_oth : pwl_mine;
                         #pragma unroll
                         for (uint32_t i = 0u; i < 4u; ++i) {
                             const uint4 vw = *reinterpret_cast<const uint4*>(
@@ -4831,10 +4837,18 @@ __device__ __forceinline__ void hix2_qsa_prefill_bm16_rdna2_p1(
                             o_acc[0][i][1] = hix2_dot2_u32(pwh0, vw.y, o_acc[0][i][1]);
                             o_acc[0][i][2] = hix2_dot2_u32(pwh0, vw.z, o_acc[0][i][2]);
                             o_acc[0][i][3] = hix2_dot2_u32(pwh0, vw.w, o_acc[0][i][3]);
+                            o_acc[0][i][0] = hix2_dot2_u32(pwl0, vw.x, o_acc[0][i][0]);
+                            o_acc[0][i][1] = hix2_dot2_u32(pwl0, vw.y, o_acc[0][i][1]);
+                            o_acc[0][i][2] = hix2_dot2_u32(pwl0, vw.z, o_acc[0][i][2]);
+                            o_acc[0][i][3] = hix2_dot2_u32(pwl0, vw.w, o_acc[0][i][3]);
                             o_acc[1][i][0] = hix2_dot2_u32(pwh1, vw.x, o_acc[1][i][0]);
                             o_acc[1][i][1] = hix2_dot2_u32(pwh1, vw.y, o_acc[1][i][1]);
                             o_acc[1][i][2] = hix2_dot2_u32(pwh1, vw.z, o_acc[1][i][2]);
                             o_acc[1][i][3] = hix2_dot2_u32(pwh1, vw.w, o_acc[1][i][3]);
+                            o_acc[1][i][0] = hix2_dot2_u32(pwl1, vw.x, o_acc[1][i][0]);
+                            o_acc[1][i][1] = hix2_dot2_u32(pwl1, vw.y, o_acc[1][i][1]);
+                            o_acc[1][i][2] = hix2_dot2_u32(pwl1, vw.z, o_acc[1][i][2]);
+                            o_acc[1][i][3] = hix2_dot2_u32(pwl1, vw.w, o_acc[1][i][3]);
                             if ((i & 1u) == 1u) __builtin_amdgcn_sched_barrier(0);
                         }
                     }

@@ -46,12 +46,8 @@ void hix2_qwen4_qsa_prep_f16(Hix2Qwen4QsaPrepArgs args) {
         float r0 = hix2_round_f16_f((x0 * inv_rms) * (1.0f + hix2_h_bits2f(nw[idx0])));
         float r1 = hix2_round_f16_f((x1 * inv_rms) * (1.0f + hix2_h_bits2f(nw[idx1])));
         apply_partial_neox_mrope_128(tid, pos, args.mrope_pos_va, args.mrope_len, args.rope_delta, args.rotary_dim, args.rope_theta, r0, r1);
-        s_kv_stage[idx0] = hix2_f2h_bits(r0);
-        s_kv_stage[idx1] = hix2_f2h_bits(r1);
-        __syncthreads();
-        if (tid < 32u) {
-            reinterpret_cast<G_PTR(uint4)>(q_out)[tid] = reinterpret_cast<const uint4*>(s_kv_stage)[tid];
-        }
+        q_out[idx0] = hix2_f2h_bits(r0);
+        q_out[idx1] = hix2_f2h_bits(r1);
     } else {
         const uint32_t kh = by - args.num_q_heads;
         const uint64_t kv_in_off = (static_cast<uint64_t>(t) * args.num_kv_heads + kh) * 256u;

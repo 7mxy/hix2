@@ -190,8 +190,10 @@ void hix2_mistral5_clamped_relu2_f16(Hix2Mistral5ActArgs args) {
     if (v <= 0.0f) {
         v = 0.0f;
     } else {
-        if (v > args.clamp_scale) v = args.clamp_scale;
-        v = v * v;
+        const float z = (args.clamp_scale > 0.0f)
+            ? (args.clamp_scale * tanhf(v / args.clamp_scale))
+            : v;
+        v = z * z;
     }
     reinterpret_cast<G_PTR(uint16_t)>(args.out_va)[idx] = hix2_f2h_bits(v);
 }
@@ -258,7 +260,14 @@ void hix2_mistral5_rmsnorm_add_f16(Hix2Mistral5RmsNormAddArgs args) {
     if (out_norm == nullptr) return;
     const float inv_rms = rsqrtf(m5_block_sum_256(sq, tid, s_red) / static_cast<float>(H) + args.eps);
     for (uint32_t d = static_cast<uint32_t>(tid); d < H; d += 256u) {
-        float v = (out_res != nullptr) ? hix2_h_bits2f(out_res[d]) : hix2_h_bits2f(x_row[d]);
+        float v;
+        if (out_res != nullptr) {
+            v = hix2_h_bits2f(out_res[d]);
+        } else {
+            v = hix2_h_bits2f(x_row[d]);
+            if (a0_row != nullptr) v += hix2_h_bits2f(a0_row[d]);
+            if (a1_row != nullptr) v += hix2_h_bits2f(a1_row[d]);
+        }
         out_norm[d] = hix2_f2h_bits((v * inv_rms) * hix2_h_bits2f(nw[d]));
     }
 }

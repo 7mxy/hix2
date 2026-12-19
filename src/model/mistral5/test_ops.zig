@@ -144,11 +144,9 @@ fn testWideResidualAndNorms(c: Ctx, out: anytype) !void {
     defer c.allocator.free(got_st);
     try c.arena.copyOut(c.device, std.mem.sliceAsBytes(got_st), st_d);
 
-    // Reference
+    // Reference (3-stream Wide Residual: broadcast embed init, sigmoid read, retention/2*sigmoid write)
     var rw: [3]f64 = undefined;
-    var r_f64: [3]f64 = undefined;
-    for (0..3) |s| r_f64[s] = r_logits[s];
-    softmaxF64(&r_f64, &rw);
+    for (0..3) |s| rw[s] = sigmoidF64(r_logits[s]);
 
     const ref_xin = try c.allocator.alloc(f64, M * H);
     defer c.allocator.free(ref_xin);
@@ -161,28 +159,22 @@ fn testWideResidualAndNorms(c: Ctx, out: anytype) !void {
         for (0..H) |d| {
             const x = util.common.f16BitsToF64(emb[tid * H + d]);
             var sum_s: f64 = 0;
-            for (0..S) |s| {
-                const sv = if (s == 0) x else 0.0;
-                sum_s += rw[s] * sv;
-            }
+            for (0..S) |s| sum_s += rw[s] * x;
             sq += sum_s * sum_s;
         }
         const inv = 1.0 / @sqrt(sq / H + @as(f64, eps));
         for (0..H) |d| {
             const x = util.common.f16BitsToF64(emb[tid * H + d]);
             var sum_s: f64 = 0;
-            for (0..S) |s| {
-                const sv = if (s == 0) x else 0.0;
-                sum_s += rw[s] * sv;
-            }
+            for (0..S) |s| sum_s += rw[s] * x;
             ref_xin[t * H + d] = sum_s * inv * util.common.f16BitsToF64(nw[d]);
         }
 
         for (0..S) |s| {
-            const ret = @as(f64, 1.0 - max_forget) * sigmoidF64(ret_logits[s]);
-            const wg = sigmoidF64(w_logits[s]);
+            const ret = 1.0 - @as(f64, max_forget) * sigmoidF64(-ret_logits[s]);
+            const wg = 2.0 * sigmoidF64(w_logits[s]);
             for (0..H) |d| {
-                const sv = if (s == 0) util.common.f16BitsToF64(emb[tid * H + d]) else 0.0;
+                const sv = util.common.f16BitsToF64(emb[tid * H + d]);
                 const yv = util.common.f16BitsToF64(y0[t * H + d]);
                 ref_st[(t * S + s) * H + d] = ret * sv + wg * yv;
             }
@@ -733,7 +725,7 @@ fn testRouterAndMxfp4Moe(c: Ctx, out: anytype) !void {
                     dot += util.common.f16BitsToF64(lat[t * L + bi * 2]) * w0 +
                         util.common.f16BitsToF64(lat[t * L + bi * 2 + 1]) * w1;
                 }
-                const cl = @min(@max(dot, 0.0), 16.0);
+                const cl = if (dot > 0.0) 16.0 * std.math.tanh(dot / 16.0) else 0.0;
                 acc_r += (cl * cl) * @as(f64, got_wts[t * top_k + ki]);
             }
             ref_red[t * E_hid + n] = acc_r;

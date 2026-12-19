@@ -261,7 +261,7 @@ pub const Mistral5Engine = struct {
         try sl.history.append(self.allocator, tok);
         sl.generated_count += 1;
         const stop_eos = self.isEos(sl, tok);
-        const hit_len = (sl.generated_count >= sl.sampling.max_tokens) or (sl.history.items.len + 1 >= self.cfg.max_seq_len);
+        const hit_len = (sl.generated_count >= sl.sampling.max_tokens) or (sl.history.items.len >= self.cfg.max_seq_len);
         const finished = stop_eos or hit_len;
         const reason: []const u8 = if (stop_eos) "stop" else if (hit_len) "length" else "";
 

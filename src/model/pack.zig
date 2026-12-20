@@ -7,6 +7,7 @@ const inkling2_pack = @import("inkling2/pack.zig");
 const qwen4_pack = @import("qwen4/pack.zig");
 const qwen4_pack_gguf = @import("qwen4/pack_gguf.zig");
 const lfm3_pack = @import("lfm3/pack.zig");
+const mistral5_pack = @import("mistral5/pack.zig");
 
 pub const ModelConfigs = struct {
     cfg_json: ?[]u8,
@@ -22,7 +23,12 @@ pub const ModelConfigs = struct {
 pub fn loadModelConfigs(allocator: std.mem.Allocator, model_dir: []const u8, require_config: bool) !ModelConfigs {
     const cfg_path = try std.fmt.allocPrint(allocator, "{s}/config.json", .{model_dir});
     defer allocator.free(cfg_path);
-    const cfg_bytes = try model_config.readSmallFilePosix(allocator, cfg_path, 4 * 1024 * 1024);
+    var cfg_bytes = try model_config.readSmallFilePosix(allocator, cfg_path, 4 * 1024 * 1024);
+    if (cfg_bytes == null) {
+        const params_path = try std.fmt.allocPrint(allocator, "{s}/params.json", .{model_dir});
+        defer allocator.free(params_path);
+        cfg_bytes = try model_config.readSmallFilePosix(allocator, params_path, 4 * 1024 * 1024);
+    }
     errdefer if (cfg_bytes) |b| allocator.free(b);
     if (require_config and cfg_bytes == null) return error.MissingConfigJson;
 
@@ -142,9 +148,12 @@ pub fn allocPlanItems(allocator: std.mem.Allocator, specs: []const PlanSpec) ![]
 }
 
 fn hasHfSafetensorsCheckpoint(dir_path: []const u8) bool {
-    const cfg_ok = hasFile(dir_path, "config.json");
+    const cfg_ok = hasFile(dir_path, "config.json") or hasFile(dir_path, "params.json");
     if (!cfg_ok) return false;
-    return hasFile(dir_path, "model.safetensors") or hasFile(dir_path, "model.safetensors.index.json");
+    return hasFile(dir_path, "model.safetensors") or
+        hasFile(dir_path, "model.safetensors.index.json") or
+        hasFile(dir_path, "consolidated.safetensors") or
+        hasFile(dir_path, "consolidated.safetensors.index.json");
 }
 
 fn hasFile(dir_path: []const u8, name: []const u8) bool {
@@ -181,6 +190,7 @@ pub fn packCheckpointAtomic(
         .inkling2_loop => inkling2_pack.packInkling2CheckpointAtomic(allocator, model_dir, out_pack_path, out),
         .qwen4_moe => qwen4_pack.packQwen4CheckpointAtomic(allocator, model_dir, out_pack_path, out),
         .lfm3_omni, .lfm3 => lfm3_pack.packLfm3CheckpointAtomic(allocator, model_dir, out_pack_path, out),
+        .mistral5 => mistral5_pack.packMistral5CheckpointAtomic(allocator, model_dir, out_pack_path, out),
         .deepseek41 => error.UnsupportedModelArchitecture,
     };
 }

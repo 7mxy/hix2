@@ -16,6 +16,8 @@ const batched_decode = @import("../model/inkling2/batched_decode.zig");
 const dspark = @import("../model/inkling2/dspark.zig");
 const vision = @import("../model/inkling2/vision.zig");
 const lfm3_engine = @import("../model/lfm3/engine.zig");
+const mistral5_engine = @import("../model/mistral5/engine.zig");
+const mistral5_weights = @import("../model/mistral5/weights.zig");
 const qwen4_runner = @import("../model/qwen4/runner.zig");
 const qwen4_e2e_test = @import("../model/qwen4/e2e_test.zig");
 const backend_mod = @import("../model/backend.zig");
@@ -1492,14 +1494,7 @@ pub fn runLfm3Serve(opts: Lfm3ServeOpts, out: anytype) !void {
         try out.print("Error: lfm3_omni does not support --ram-budget-mb or --spill-dir\n", .{});
         return error.InvalidArgs;
     }
-    if (c.steer_file != null) {
-        try out.print("Error: --steer-file GLP steering is currently supported on qwen4_moe only\n", .{});
-        return error.InvalidArgs;
-    }
-    if (c.moe_topk != null or c.moe_token_alpha_explicit) {
-        try out.print("Error: --moe-topk and --moe-token-alpha are currently supported on qwen4_moe only\n", .{});
-        return error.InvalidArgs;
-    }
+    try rejectQwen4OnlyServeOpts(c.steer_file, c.moe_topk, c.moe_token_alpha_explicit, out);
     const lfm3_max_seq: u32 = @intCast(c.max_seq_len_opt orelse @min(@as(usize, 32768), c.active_model_cfg.max_position_embeddings));
     const lfm3_cu_count: u32 = if (c.topo.num_gpus > 0 and c.topo.gpus[0].simd_count > 0)
         @max(@as(u32, 1), c.topo.gpus[0].simd_count / 2)
@@ -1562,6 +1557,130 @@ pub fn runLfm3Serve(opts: Lfm3ServeOpts, out: anytype) !void {
     );
 }
 
+/// Rejects serve options that are currently wired only on the qwen4_moe runner.
+fn rejectQwen4OnlyServeOpts(
+    steer_file: ?[]const u8,
+    moe_topk: ?u32,
+    moe_token_alpha_explicit: bool,
+    out: anytype,
+) !void {
+    if (steer_file != null) {
+        try out.print("Error: --steer-file GLP steering is currently supported on qwen4_moe only\n", .{});
+        return error.InvalidArgs;
+    }
+    if (moe_topk != null or moe_token_alpha_explicit) {
+        try out.print("Error: --moe-topk and --moe-token-alpha are currently supported on qwen4_moe only\n", .{});
+        return error.InvalidArgs;
+    }
+}
+
+pub const Mistral5ServeOpts = struct {
+    common: CommonServeOpts,
+    mtp_swap_order: bool = true,
+};
+
+pub fn runMistral5Serve(opts: Mistral5ServeOpts, out: anytype) !void {
+    const c = opts.common;
+    try rejectQwen4OnlyServeOpts(c.steer_file, c.moe_topk, c.moe_token_alpha_explicit, out);
+    const pfp = c.pack_file_path orelse {
+        try out.print("Error: mistral5 serving requires --model <dir|repo|pack>\n", .{});
+        return error.InvalidArgs;
+    };
+    if (c.tp_world != 1 and c.tp_world != 2 and c.tp_world != 4) {
+        try out.print("Error: mistral5 supports TP=1, 2, or 4 via --gpus (got {d})\n", .{c.tp_world});
+        return error.InvalidArgs;
+    }
+    if (c.topo.num_gpus < c.tp_world or c.gpu_ids.len < c.tp_world) {
+        try out.print("Error: mistral5 --gpus count {d} requires {d} initialized GPUs (got topo={d}, ids={d})\n", .{
+            c.tp_world,
+            c.tp_world,
+            c.topo.num_gpus,
+            c.gpu_ids.len,
+        });
+        return error.InvalidArgs;
+    }
+    const info = try mistral5_weights.readPackVramInfo(c.allocator, pfp, c.tp_world);
+    const want_mtp: bool = (c.speculator_mode == .auto or c.speculator_mode == .mtp) and info.has_mtp;
+    if (c.speculator_mode == .mtp and !info.has_mtp) {
+        try out.print("Error: --speculator mtp requested but pack has no mtp.* entries\n", .{});
+        return error.MissingMtpWeights;
+    }
+    const m5_max_seq: u32 = @intCast(c.max_seq_len_opt orelse @min(@as(usize, 131_072), info.mc.max_position_embeddings));
+    const m5_chunk: u32 = @intCast(std.math.clamp(
+        if (c.tp_world >= 4) @as(u32, 512) else @as(u32, 256),
+        64,
+        512,
+    ));
+    const mtp_swap_order = if (std.c.getenv("HIX2_MTP_SWAP_ORDER")) |raw|
+        !std.mem.eql(u8, std.mem.sliceTo(raw, 0), "0")
+    else
+        opts.mtp_swap_order;
+    var ecfg = mistral5_engine.EngineConfig{
+        .max_seq_len = m5_max_seq,
+        .max_chunk = m5_chunk,
+        .max_active_seqs = std.math.clamp(c.max_active_seqs, 1, mistral5_engine.max_batch_slots),
+        .served_model_name = c.served_model_name,
+        .use_mtp = want_mtp,
+        .mtp_swap_order = mtp_swap_order,
+        .enforce_zero_eager_decode = true,
+    };
+    var min_vram: u64 = c.topo.gpus[0].vram_bytes;
+    for (0..c.tp_world) |ri| min_vram = @min(min_vram, c.topo.gpus[ri].vram_bytes);
+    const budget: u64 = @intFromFloat(@as(f64, @floatFromInt(min_vram)) * std.math.clamp(c.gpu_mem_util, 0.10, 0.98));
+    while (ecfg.max_active_seqs > 1 and mistral5_engine.estimateVramBreakdown(&info, ecfg, c.tp_world).total_bytes > budget) {
+        ecfg.max_active_seqs -= 1;
+    }
+    const br = mistral5_engine.estimateVramBreakdown(&info, ecfg, c.tp_world);
+    if (br.total_bytes > budget) {
+        try out.print("Error: insufficient VRAM per rank for mistral5 context={d} TP={d} (need {d} MiB, budget {d} MiB); pass --max-seq-len <n> or more GPUs\n", .{
+            ecfg.max_seq_len,
+            c.tp_world,
+            br.total_bytes / (1024 * 1024),
+            budget / (1024 * 1024),
+        });
+        return error.OutOfMemory;
+    }
+    const eng = try mistral5_engine.Mistral5Engine.initFromPack(
+        c.allocator,
+        c.io,
+        c.device,
+        c.topo,
+        c.gpu_ids[0..c.tp_world],
+        c.hsaco_dir,
+        c.mem_kind,
+        pfp,
+        ecfg,
+    );
+    defer eng.deinit();
+
+    try serveHttpWithModel(
+        c,
+        eng,
+        null,
+        0,
+        null,
+        struct {
+            fn log(cmn: CommonServeOpts, eng_ptr: *mistral5_engine.Mistral5Engine, at: *const live_autotune.LiveAutotuner, w: anytype) !void {
+                const mc = eng_ptr.cfg;
+                const est = mistral5_engine.estimateVramBreakdown(&eng_ptr.info, mc, cmn.tp_world);
+                try w.print("[hix2-serve] arch=mistral5 quant={s} tp={d} model={s} max_seq_len={d} chunk={d} max_seqs={d} mtp={} vram_est={d}MiB/rank", .{
+                    @tagName(eng_ptr.info.mc.quant_format),
+                    cmn.tp_world,
+                    cmn.served_model_name,
+                    mc.max_seq_len,
+                    mc.max_chunk,
+                    mc.max_active_seqs,
+                    eng_ptr.active_mtp,
+                    est.total_bytes / (1024 * 1024),
+                });
+                try writeAutotuneBannerInfo(at, w);
+                try w.writeAll("\n");
+            }
+        }.log,
+        out,
+    );
+}
+
 pub const Inkling2ServeOpts = struct {
     common: CommonServeOpts,
     kv_cache_mode: kv_conv_pager.KvCacheMode,
@@ -1574,14 +1693,7 @@ pub const Inkling2ServeOpts = struct {
 
 pub fn runInkling2ServeOrLoopback(opts: Inkling2ServeOpts, out: anytype) !void {
     const c = opts.common;
-    if (c.steer_file != null) {
-        try out.print("Error: --steer-file GLP steering is currently supported on qwen4_moe only\n", .{});
-        return error.InvalidArgs;
-    }
-    if (c.moe_topk != null or c.moe_token_alpha_explicit) {
-        try out.print("Error: --moe-topk and --moe-token-alpha are currently supported on qwen4_moe only\n", .{});
-        return error.InvalidArgs;
-    }
+    try rejectQwen4OnlyServeOpts(c.steer_file, c.moe_topk, c.moe_token_alpha_explicit, out);
     var pack_payload_bytes: u64 = 0;
     var pack_hi2_bytes: u64 = 0;
     var pack_dense_i8_bytes: u64 = 0;
@@ -2398,6 +2510,16 @@ test "writeAutotuneBannerInfo and resolveServeSkuKey handle off vs active autotu
     try std.testing.expectEqualStrings(" autotune=bandit l2_kb=6144 l3_kb=98304 power_cap_w=180", w_ban.buffered());
 }
 
+test "rejectQwen4OnlyServeOpts rejects steer_file and moe_topk flags" {
+    var err_buf: [256]u8 = undefined;
+    var ew = std.Io.Writer.fixed(&err_buf);
+    try rejectQwen4OnlyServeOpts(null, null, false, &ew);
+    try std.testing.expectError(error.InvalidArgs, rejectQwen4OnlyServeOpts("/tmp/fake.gguf", null, false, &ew));
+    try std.testing.expectError(error.InvalidArgs, rejectQwen4OnlyServeOpts(null, 8, false, &ew));
+    ew = std.Io.Writer.fixed(&err_buf);
+    try std.testing.expectError(error.InvalidArgs, rejectQwen4OnlyServeOpts(null, null, true, &ew));
+}
+
 test "Qwen4EngineConfig defaults keep legacy qsa_ws retired in serve" {
     const q4_cfg = @import("../model/qwen4/types.zig").Qwen4EngineConfig{};
     try std.testing.expectEqual(@as(u32, 0), q4_cfg.qsa_ws_vram_slots);
@@ -2408,6 +2530,7 @@ test {
     std.testing.refAllDecls(chunk_policy);
     std.testing.refAllDecls(continuous_batch);
     std.testing.refAllDecls(lfm3_engine);
+    std.testing.refAllDecls(mistral5_engine);
     std.testing.refAllDecls(qwen4_runner.Qwen4Engine);
     std.testing.refAllDecls(@import("../model/qwen4/mtp.zig"));
     std.testing.refAllDecls(live_autotune);

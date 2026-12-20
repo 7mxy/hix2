@@ -1,0 +1,264 @@
+#ifndef HIX2_MISTRAL5_ABI_H
+#define HIX2_MISTRAL5_ABI_H
+
+#include <stdint.h>
+
+#ifdef __cplusplus
+extern "C" {
+#endif
+
+struct Hix2Mistral5WideEmbedArgs {
+    uint64_t tokens_va;
+    uint64_t emb_va;
+    uint64_t streams_va;
+    uint32_t m_tokens;
+    uint32_t hidden_size;
+    uint32_t num_streams;
+    uint32_t pad;
+};
+
+struct Hix2Mistral5WideReadNormArgs {
+    uint64_t streams_va;
+    uint64_t read_logit_va;
+    uint64_t norm_w_va;
+    uint64_t out_va;
+    uint32_t m_tokens;
+    uint32_t hidden_size;
+    uint32_t num_streams;
+    float eps;
+};
+
+struct Hix2Mistral5WideWriteArgs {
+    uint64_t streams_va;
+    uint64_t y0_va;
+    uint64_t y1_va;
+    uint64_t ret_logit_va;
+    uint64_t write_logit_va;
+    uint32_t m_tokens;
+    uint32_t hidden_size;
+    uint32_t num_streams;
+    float max_forget;
+};
+
+struct Hix2Mistral5ActArgs {
+    uint64_t x_va;
+    uint64_t out_va;
+    uint32_t n_elems;
+    float clamp_scale;
+};
+
+struct Hix2Mistral5GdpConvArgs {
+    uint64_t qkv_io_va;
+    uint64_t conv_w_va;
+    uint64_t conv_state_io_va;
+    uint32_t m_tokens;
+    uint32_t channels;
+    uint32_t update_state;
+    uint32_t pad;
+};
+
+struct Hix2Mistral5GdpConvBankedArgs {
+    uint64_t qkv_io_va;
+    uint64_t conv_w_va;
+    uint64_t conv_state_bank_vas[16];
+    uint32_t m_tokens;
+    uint32_t channels;
+    uint32_t base_bank;
+    uint32_t num_banks;
+};
+
+struct Hix2Mistral5GdpStepArgs {
+    uint64_t q_va;
+    uint64_t k_va;
+    uint64_t v_va;
+    uint64_t a_va;
+    uint64_t b_va;
+    uint64_t a_log_va;
+    uint64_t dt_bias_va;
+    uint64_t z_va;
+    uint64_t norm_w_va;
+    uint64_t state_io_va;
+    uint64_t out_va;
+    uint32_t m_tokens;
+    uint32_t num_heads;
+    float l2_eps;
+    float norm_eps;
+    float q_scale;
+    uint32_t update_state;
+};
+
+struct Hix2Mistral5GdpStepBankedArgs {
+    uint64_t q_va;
+    uint64_t k_va;
+    uint64_t v_va;
+    uint64_t a_va;
+    uint64_t b_va;
+    uint64_t a_log_va;
+    uint64_t dt_bias_va;
+    uint64_t z_va;
+    uint64_t norm_w_va;
+    uint64_t state_bank_vas[16];
+    uint64_t out_va;
+    uint32_t m_tokens;
+    uint32_t num_heads;
+    float l2_eps;
+    float norm_eps;
+    float q_scale;
+    uint32_t base_bank;
+    uint32_t num_banks;
+    uint32_t pad;
+};
+
+struct Hix2Mistral5LayerNormArgs {
+    uint64_t x_va;
+    uint64_t w_va;
+    uint64_t b_va;
+    uint64_t out_va;
+    uint32_t m_tokens;
+    uint32_t hidden_size;
+    float eps;
+    uint32_t pad;
+};
+
+struct Hix2Mistral5DsaKvCommitArgs {
+    uint64_t k_in_va;
+    uint64_t v_in_va;
+    uint64_t idx_k_in_va;
+    uint64_t k_cache_va;
+    uint64_t v_cache_va;
+    uint64_t idx_k_cache_va;
+    uint64_t pos_ptr_va;
+    uint32_t m_tokens;
+    uint32_t head_dim;
+    uint32_t idx_dim;
+    uint32_t max_seq_len;
+};
+
+struct Hix2Mistral5DsaIdxScoresArgs {
+    uint64_t q_idx_va;
+    uint64_t w_proj_va;
+    uint64_t k_idx_cache_va;
+    uint64_t scores_out_va;
+    uint64_t q_start_ptr_va;
+    uint32_t m_tokens;
+    uint32_t n_heads;
+    uint32_t head_dim;
+    uint32_t scores_stride;
+    float scale;
+    uint32_t q_start_imm;
+};
+
+struct Hix2Mistral5DsaIdxTopkArgs {
+    uint64_t scores_va;
+    uint64_t topk_ids_va;
+    uint64_t q_start_ptr_va;
+    uint32_t m_tokens;
+    uint32_t scores_stride;
+    uint32_t topk;
+    uint32_t q_start_imm;
+};
+
+struct Hix2Mistral5DsaMqaDecodeArgs {
+    uint64_t q_va;
+    uint64_t k_cache_va;
+    uint64_t v_cache_va;
+    uint64_t topk_ids_va;
+    uint64_t pos_ptr_va;
+    uint64_t partial_va;
+    uint64_t lse_va;
+    uint32_t m_tokens;
+    uint32_t n_q_heads;
+    uint32_t head_dim;
+    uint32_t num_splits;
+    uint32_t topk;
+    float scale;
+    uint32_t pos_imm;
+    uint32_t pad;
+};
+
+struct Hix2Mistral5DsaMqaReduceArgs {
+    uint64_t partial_va;
+    uint64_t lse_va;
+    uint64_t out_va;
+    uint32_t m_tokens;
+    uint32_t n_q_heads;
+    uint32_t head_dim;
+    uint32_t num_splits;
+};
+
+struct Hix2Mistral5DsaMqaPrefillArgs {
+    uint64_t q_va;
+    uint64_t k_cache_va;
+    uint64_t v_cache_va;
+    uint64_t topk_ids_va;
+    uint64_t out_va;
+    uint32_t m_tokens;
+    uint32_t q_start_pos;
+    uint32_t n_q_heads;
+    uint32_t head_dim;
+    uint32_t topk;
+    float scale;
+};
+
+struct Hix2Mistral5RouterArgs {
+    uint64_t logits_va;
+    uint64_t biases_va;
+    uint64_t ids_va;
+    uint64_t weights_va;
+    uint32_t m_tokens;
+    uint32_t num_experts;
+    uint32_t top_k;
+    float routed_scale;
+};
+
+struct Hix2Mistral5MoeSortArgs {
+    uint64_t router_ids_va;
+    uint64_t sorted_ids_va;
+    uint64_t expert_ids_va;
+    uint64_t num_tokens_post_padded_va;
+    uint32_t m_tokens;
+    uint32_t top_k;
+    uint32_t num_experts;
+    uint32_t tile_bm;
+};
+
+struct Hix2Mistral5MoeReduceArgs {
+    uint64_t slot_out_va;
+    uint64_t weights_va;
+    uint64_t out_va;
+    uint32_t m_tokens;
+    uint32_t top_k;
+    uint32_t dim;
+    uint32_t mul_weights;
+};
+
+struct Hix2Mistral5MtpPrepArgs {
+    uint64_t hidden_va;
+    uint64_t embed_va;
+    uint64_t norm_h_va;
+    uint64_t norm_e_va;
+    uint64_t out_va;
+    uint32_t m_tokens;
+    uint32_t hidden_size;
+    float eps;
+    uint32_t swap_order;
+};
+
+struct Hix2Mistral5RmsNormAddArgs {
+    uint64_t x_va;
+    uint64_t add0_va;
+    uint64_t add1_va;
+    uint64_t norm_w_va;
+    uint64_t out_res_va;
+    uint64_t out_norm_va;
+    uint32_t m_tokens;
+    uint32_t hidden_size;
+    float eps;
+    uint32_t pad;
+};
+
+#ifdef __cplusplus
+}
+#endif
+
+#endif /* HIX2_MISTRAL5_ABI_H */

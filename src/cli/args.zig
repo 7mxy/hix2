@@ -125,6 +125,7 @@ pub const CliConfig = struct {
     run_test_qwen4_megakernel: bool = false,
     run_test_qwen4_tp: bool = false,
     run_test_lfm3: bool = false,
+    run_test_mistral5: bool = false,
     run_test_vektor1: bool = false,
 
     run_bench_attn: bool = false,
@@ -170,7 +171,7 @@ pub const CliConfig = struct {
             self.run_test_hi2v5 or self.run_test_iq4 or self.run_test_fitq or self.run_test_real_inkling2 or self.run_test_real_qwen4 or
             self.run_test_qwen4 or self.run_test_qwen4_e2e or self.run_test_qwen4_vision or
             self.run_test_qwen4_megakernel or self.run_test_qwen4_tp or
-            self.run_test_lfm3 or self.run_test_vektor1;
+            self.run_test_lfm3 or self.run_test_mistral5 or self.run_test_vektor1;
     }
 
     pub fn hasAnyBenchSuite(self: *const CliConfig) bool {
@@ -189,14 +190,14 @@ pub const CliConfig = struct {
             self.run_test_hi2v5 or self.run_test_iq4 or self.run_test_fitq or self.run_test_real_inkling2 or self.run_test_real_qwen4 or
             self.run_test_qwen4 or self.run_test_qwen4_e2e or self.run_test_qwen4_vision or
             self.run_test_qwen4_megakernel or self.run_test_qwen4_tp or
-            self.run_test_lfm3 or self.hasAnyBenchSuite();
+            self.run_test_lfm3 or self.run_test_mistral5 or self.hasAnyBenchSuite();
     }
 
     pub fn shouldResolveModel(self: *const CliConfig) bool {
         if (self.model_spec == null) return false;
         return self.command == .serve or self.run_test_server or
             self.run_test_real_inkling2 or self.run_test_real_qwen4 or
-            self.run_test_tp or self.run_test_lfm3 or self.run_bench_lfm3;
+            self.run_test_tp or self.run_test_lfm3 or self.run_test_mistral5 or self.run_bench_lfm3;
     }
 };
 
@@ -428,6 +429,8 @@ fn applyTestSuite(c: *CliConfig, name: []const u8) bool {
         c.run_test_qwen4_tp = true;
     } else if (std.mem.eql(u8, name, "lfm3")) {
         c.run_test_lfm3 = true;
+    } else if (std.mem.eql(u8, name, "mistral5")) {
+        c.run_test_mistral5 = true;
     } else if (std.mem.eql(u8, name, "vektor1")) {
         c.run_test_vektor1 = true;
     } else {

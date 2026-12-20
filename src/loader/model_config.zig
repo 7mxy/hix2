@@ -43,6 +43,7 @@ pub const ModelArch = enum {
     lfm3_omni,
     lfm3,
     deepseek41,
+    mistral5,
 };
 
 pub const QuantFormat = enum {
@@ -95,6 +96,7 @@ pub const ChatTemplateKind = enum {
     inkling2,
     chatml,
     lfm3,
+    mistral5,
 };
 
 pub const OutputGateKind = enum(u32) {
@@ -229,6 +231,25 @@ pub const ModelConfig = struct {
     kv_latent_format: KvLatentFormat = .e4m3_ue8m0_32,
     index_key_format: KvLatentFormat = .e4m3_e4m3_16,
 
+    // Mistral-5-Nano (GDP + DSA + Shortcut Latent MoE + Wide Residual)
+    wide_residual_streams: u32 = 1,
+    wide_residual_max_forget: f32 = 0.0,
+    hybrid_layer_pattern_buf: [128]u8 = @splat(0),
+    hybrid_layer_pattern_len: u8 = 0,
+    num_populated_layers: u32 = 0,
+    gdp_n_qk_heads: u32 = 24,
+    gdp_n_v_heads: u32 = 24,
+    gdp_qk_head_dim: u32 = 128,
+    gdp_v_head_dim: u32 = 64,
+    gdp_conv_kernel_size: u32 = 4,
+    gdp_num_householder: u32 = 3,
+    dsa_n_heads: u32 = 4,
+    dsa_head_dim: u32 = 128,
+    dsa_topk: u32 = 2048,
+    dsa_norm_eps: f32 = 1e-6,
+    moe_latent_dim: u32 = 0,
+    squared_relu_clamp_scale: f32 = 0.0,
+
     // Scaling & softcaps
     final_logit_softcapping: f32 = cfg.final_logit_softcapping,
     mlp_gate_softcap: f32 = cfg.mlp_gate_softcap,
@@ -282,6 +303,10 @@ pub const ModelConfig = struct {
     vision_start_token_id: ?u32 = null,
     vision_end_token_id: ?u32 = null,
     default_temperature: ?f32 = null,
+
+    pub fn hybridLayerPatternSlice(self: *const ModelConfig) []const u8 {
+        return self.hybrid_layer_pattern_buf[0..self.hybrid_layer_pattern_len];
+    }
 
     pub fn hi2Profile(self: *const ModelConfig) []const u8 {
         return self.hi2_profile_buf[0..self.hi2_profile_len];
@@ -452,6 +477,23 @@ pub const ModelConfig = struct {
                     self.num_attention_heads < 1 or
                     self.qk_rope_head_dim == 0 or
                     self.n_routed_experts > 1024)
+                {
+                    return error.UnsupportedModelDimensions;
+                }
+            },
+            .mistral5 => {
+                if (self.hidden_size < 128 or
+                    (self.hidden_size % 128) != 0 or
+                    self.num_hidden_layers < 1 or
+                    self.num_hidden_layers > 128 or
+                    self.num_attention_heads < 1 or
+                    self.head_dim == 0 or
+                    self.wide_residual_streams != 3 or
+                    self.gdp_qk_head_dim != 128 or
+                    self.gdp_v_head_dim != 64 or
+                    self.gdp_conv_kernel_size != 4 or
+                    self.gdp_num_householder != 3 or
+                    self.hybrid_layer_pattern_len == 0)
                 {
                     return error.UnsupportedModelDimensions;
                 }
@@ -661,6 +703,63 @@ pub fn defaultsForArch(arch: ModelArch) ModelConfig {
             .routed_scaling_factor = 1.0,
             .mxfp_group_size = 32,
         },
+        .mistral5 => blk_m5: {
+            var m5 = ModelConfig{
+                .arch = .mistral5,
+                .chat_template = .mistral5,
+                .vocab_size = 262_144,
+                .padded_vocab_size = 262_144,
+                .max_position_embeddings = 1_048_576,
+                .hidden_size = 3072,
+                .num_hidden_layers = 44,
+                .intermediate_size = 4096, // moe expert_hidden_dim
+                .shared_expert_intermediate_size = 4096,
+                .n_routed_experts = 512,
+                .num_experts_per_tok = 10,
+                .num_attention_heads = 16,
+                .num_key_value_heads = 1,
+                .head_dim = 256,
+                .final_logit_softcapping = 0.0,
+                .mlp_gate_softcap = 0.0,
+                .mlp_up_softcap = 0.0,
+                .rms_norm_eps = 1e-5,
+                .route_scale = 3.16,
+                .routed_scaling_factor = 3.16,
+                .norm_topk_prob = true,
+                .rope_theta = 10_000.0,
+                .loop_start = 0,
+                .loop_end = 0,
+                .loop_num_passes = 1,
+                .local_layer_mask = 0,
+                .bos_token_id = 1,
+                .eos_token_id = 2,
+                .image_token_id = 10,
+                .mtp_num_hidden_layers = 1,
+                .mtp_hidden_size = 3072,
+                .mtp_intermediate_size = 4096,
+                .wide_residual_streams = 3,
+                .wide_residual_max_forget = 0.1,
+                .num_populated_layers = 44,
+                .gdp_n_qk_heads = 24,
+                .gdp_n_v_heads = 24,
+                .gdp_qk_head_dim = 128,
+                .gdp_v_head_dim = 64,
+                .gdp_conv_kernel_size = 4,
+                .gdp_num_householder = 3,
+                .dsa_n_heads = 4,
+                .dsa_head_dim = 128,
+                .dsa_topk = 2048,
+                .dsa_norm_eps = 1e-6,
+                .moe_latent_dim = 768,
+                .squared_relu_clamp_scale = 16.0,
+                .mxfp_group_size = 32,
+            };
+            const default_pat = "M-M-M*EMEMEM*EMEMEMEM*EMEMEMEM*EMEMEMEM*EMEMEMEM*EMEMEMEM*EMEMEM*EMEM-M-";
+            @memcpy(m5.hybrid_layer_pattern_buf[0..default_pat.len], default_pat);
+            m5.hybrid_layer_pattern_len = default_pat.len;
+            m5.addEosTokenId(2);
+            break :blk_m5 m5;
+        },
     };
 }
 
@@ -686,6 +785,10 @@ pub fn parseConfigJson(allocator: std.mem.Allocator, json_bytes: []const u8) !Mo
                 std.mem.eql(u8, mt.string, "deepseek_v4"))
             {
                 detected_arch = .deepseek41;
+            } else if (std.mem.eql(u8, mt.string, "mistral5") or
+                std.mem.eql(u8, mt.string, "mistral5_nano"))
+            {
+                detected_arch = .mistral5;
             }
         }
     }
@@ -712,9 +815,17 @@ pub fn parseConfigJson(allocator: std.mem.Allocator, json_bytes: []const u8) !Mo
                     {
                         detected_arch = .deepseek41;
                         break;
+                    } else if (std.mem.eql(u8, a.string, "Mistral5ForCausalLM")) {
+                        detected_arch = .mistral5;
+                        break;
                     }
                 }
             }
+        }
+    }
+    if (detected_arch == null) {
+        if (obj.get("hybrid_layer_pattern") != null and obj.get("gdp") != null and obj.get("dsa") != null) {
+            detected_arch = .mistral5;
         }
     }
     const arch = detected_arch orelse return error.UnsupportedModelArchitecture;
@@ -1375,6 +1486,146 @@ pub fn parseConfigJson(allocator: std.mem.Allocator, json_bytes: []const u8) !Mo
         }
     }
 
+    if (arch == .mistral5) {
+        const m5_src: std.json.ObjectMap = if (obj.get("mistral5_params")) |mp| blk_mp: {
+            if (mp == .object) break :blk_mp mp.object;
+            break :blk_mp obj;
+        } else obj;
+
+        if (m5_src.get("dim")) |v| if (jsonIntU32(v)) |x| {
+            mc.hidden_size = x;
+            mc.mtp_hidden_size = x;
+        };
+        if (m5_src.get("hidden_dim")) |v| if (jsonIntU32(v)) |x| {
+            mc.d_rel = x; // Dense `-` block intermediate_size (12288)
+        };
+        if (obj.get("intermediate_size")) |v| if (jsonIntU32(v)) |x| {
+            if (x > 4096) mc.d_rel = x;
+        };
+        if (m5_src.get("n_heads")) |v| if (jsonIntU32(v)) |x| {
+            mc.num_attention_heads = x;
+        };
+        if (m5_src.get("n_kv_heads")) |v| if (jsonIntU32(v)) |x| {
+            mc.num_key_value_heads = x;
+        };
+        if (m5_src.get("norm_eps")) |v| if (jsonFloatF32(v)) |x| {
+            mc.rms_norm_eps = x;
+        };
+        if (m5_src.get("hybrid_layer_pattern")) |pv| if (pv == .string) {
+            if (pv.string.len > mc.hybrid_layer_pattern_buf.len) return error.UnsupportedModelDimensions;
+            @memcpy(mc.hybrid_layer_pattern_buf[0..pv.string.len], pv.string);
+            mc.hybrid_layer_pattern_len = @intCast(pv.string.len);
+            var pop: u32 = 0;
+            var idx: usize = 0;
+            while (idx < pv.string.len) {
+                const c = pv.string[idx];
+                if (c == '*' and idx + 1 < pv.string.len and pv.string[idx + 1] == 'E') {
+                    pop += 1;
+                    idx += 2;
+                } else if (c == 'M' and idx + 1 < pv.string.len and pv.string[idx + 1] == 'E') {
+                    pop += 1;
+                    idx += 2;
+                } else {
+                    pop += 1;
+                    idx += 1;
+                }
+            }
+            mc.num_populated_layers = pop;
+            mc.num_hidden_layers = pop;
+        };
+        if (obj.get("num_populated_layers")) |v| if (jsonIntU32(v)) |x| {
+            mc.num_populated_layers = x;
+            mc.num_hidden_layers = x;
+        };
+        if (m5_src.get("squared_relu_tanh_clamp_scale")) |v| if (jsonFloatF32(v)) |x| {
+            mc.squared_relu_clamp_scale = x;
+        };
+        if (m5_src.get("gdp")) |gv| if (gv == .object) {
+            const go = gv.object;
+            if (go.get("n_qk_heads")) |v| if (jsonIntU32(v)) |x| {
+                mc.gdp_n_qk_heads = x;
+            };
+            if (go.get("n_v_heads")) |v| if (jsonIntU32(v)) |x| {
+                mc.gdp_n_v_heads = x;
+            };
+            if (go.get("qk_head_dim")) |v| if (jsonIntU32(v)) |x| {
+                mc.gdp_qk_head_dim = x;
+            };
+            if (go.get("v_head_dim")) |v| if (jsonIntU32(v)) |x| {
+                mc.gdp_v_head_dim = x;
+            };
+            if (go.get("conv_kernel_size")) |v| if (jsonIntU32(v)) |x| {
+                mc.gdp_conv_kernel_size = x;
+            };
+            if (go.get("num_householder")) |v| if (jsonIntU32(v)) |x| {
+                mc.gdp_num_householder = x;
+            };
+        };
+        if (m5_src.get("dsa")) |dv| if (dv == .object) {
+            const do = dv.object;
+            if (do.get("topk")) |v| if (jsonIntU32(v)) |x| {
+                mc.dsa_topk = x;
+                mc.indexer_budget = x;
+            };
+            if (do.get("n_heads")) |v| if (jsonIntU32(v)) |x| {
+                mc.dsa_n_heads = x;
+                mc.indexer_n_heads = x;
+            };
+            if (do.get("head_dim")) |v| if (jsonIntU32(v)) |x| {
+                mc.dsa_head_dim = x;
+                mc.indexer_head_dim = x;
+            };
+            if (do.get("norm_eps")) |v| if (jsonFloatF32(v)) |x| {
+                mc.dsa_norm_eps = x;
+            };
+        };
+        if (m5_src.get("moe")) |mv| if (mv == .object) {
+            const mo = mv.object;
+            if (mo.get("num_experts")) |v| if (jsonIntU32(v)) |x| {
+                mc.n_routed_experts = x;
+            };
+            if (mo.get("num_experts_per_tok")) |v| if (jsonIntU32(v)) |x| {
+                mc.num_experts_per_tok = x;
+            };
+            if (mo.get("routed_scale")) |v| if (jsonFloatF32(v)) |x| {
+                mc.route_scale = x;
+                mc.routed_scaling_factor = x;
+            };
+            if (mo.get("expert_hidden_dim")) |v| if (jsonIntU32(v)) |x| {
+                mc.intermediate_size = x;
+                mc.shared_expert_intermediate_size = x;
+                mc.mtp_intermediate_size = x;
+            };
+            if (mo.get("expert_latent_dim")) |v| if (jsonIntU32(v)) |x| {
+                mc.moe_latent_dim = x;
+            };
+            if (mc.quant_format == .none) {
+                if (mo.get("experts_fake_quant")) |efq| if (efq == .string and std.mem.eql(u8, efq.string, "mxfp4")) {
+                    mc.quant_format = .mxfp4;
+                    mc.quant_version = 1;
+                };
+            }
+        };
+        if (m5_src.get("residual")) |rv| if (rv == .object) {
+            if (rv.object.get("wide_residual")) |wrv| if (wrv == .object) {
+                const wr = wrv.object;
+                if (wr.get("num_residuals")) |v| if (jsonIntU32(v)) |x| {
+                    mc.wide_residual_streams = x;
+                };
+                if (wr.get("retention")) |retv| if (retv == .object) {
+                    if (retv.object.get("max_forget")) |v| if (jsonFloatF32(v)) |x| {
+                        mc.wide_residual_max_forget = x;
+                    };
+                };
+            };
+        };
+        if (m5_src.get("mtp")) |mtpv| if (mtpv == .object) {
+            if (mtpv.object.get("n_layers")) |v| if (jsonIntU32(v)) |x| {
+                mc.mtp_num_hidden_layers = x;
+            };
+        };
+    }
+
     return mc;
 }
 
@@ -1404,7 +1655,11 @@ pub fn readSmallFilePosix(allocator: std.mem.Allocator, path: []const u8, max_by
 pub fn loadFromDir(allocator: std.mem.Allocator, io: std.Io, dir_path: []const u8) !?ModelConfig {
     const cfg_path = try std.fmt.allocPrint(allocator, "{s}/config.json", .{dir_path});
     defer allocator.free(cfg_path);
-    const cfg_bytes = std.Io.Dir.cwd().readFileAlloc(io, cfg_path, allocator, .limited(4 * 1024 * 1024)) catch return null;
+    const cfg_bytes = std.Io.Dir.cwd().readFileAlloc(io, cfg_path, allocator, .limited(4 * 1024 * 1024)) catch blk_p: {
+        const params_path = try std.fmt.allocPrint(allocator, "{s}/params.json", .{dir_path});
+        defer allocator.free(params_path);
+        break :blk_p std.Io.Dir.cwd().readFileAlloc(io, params_path, allocator, .limited(4 * 1024 * 1024)) catch return null;
+    };
     defer allocator.free(cfg_bytes);
 
     var mc = try parseConfigJson(allocator, cfg_bytes);
@@ -1415,6 +1670,7 @@ pub fn loadFromDir(allocator: std.mem.Allocator, io: std.Io, dir_path: []const u
         defer allocator.free(gen_bytes);
         mc.applyGenerationConfigJson(allocator, gen_bytes);
     } else |_| {}
+
     return mc;
 }
 
@@ -1962,4 +2218,66 @@ test "parseConfigJson extracts DeepSeek-V4.1 MXFP4/MXFP8 sparse MLA and Engram c
     try std.testing.expectEqual(@as(u32, 1_000_000), mc.engram_num_embeddings);
     try std.testing.expectEqual(KvLatentFormat.e4m3_ue8m0_32, mc.kv_latent_format);
     try std.testing.expectEqual(KvLatentFormat.e4m3_e4m3_16, mc.index_key_format);
+}
+
+test "parseConfigJson supports Mistral-5-Nano HI2 v6.2 config.json and raw MXFP4 params.json" {
+    const hi2_cfg =
+        \\{
+        \\  "architectures": ["Mistral5ForCausalLM"],
+        \\  "model_type": "mistral5_nano",
+        \\  "vocab_size": 262144,
+        \\  "hidden_size": 3072,
+        \\  "intermediate_size": 12288,
+        \\  "num_hidden_layers": 72,
+        \\  "num_populated_layers": 44,
+        \\  "num_attention_heads": 16,
+        \\  "num_key_value_heads": 1,
+        \\  "head_dim": 256,
+        \\  "rms_norm_eps": 0.00001,
+        \\  "mistral5_params": {
+        \\    "dim": 3072,
+        \\    "hidden_dim": 12288,
+        \\    "hybrid_layer_pattern": "M-M-M*EMEMEM*EMEMEMEM*EMEMEMEM*EMEMEMEM*EMEMEMEM*EMEMEMEM*EMEMEM*EMEM-M-",
+        \\    "squared_relu_tanh_clamp_scale": 16,
+        \\    "gdp": {"n_qk_heads": 24, "n_v_heads": 24, "qk_head_dim": 128, "v_head_dim": 64, "conv_kernel_size": 4, "num_householder": 3},
+        \\    "dsa": {"topk": 2048, "n_heads": 4, "head_dim": 128, "norm_eps": 0.000001},
+        \\    "moe": {"num_experts": 512, "num_experts_per_tok": 10, "routed_scale": 3.16, "expert_hidden_dim": 4096, "expert_latent_dim": 768},
+        \\    "residual": {"wide_residual": {"num_residuals": 3, "retention": {"max_forget": 0.1}}}
+        \\  },
+        \\  "quantization_config": {"quant_method": "hi2", "format_version": "6.2", "outer_svh": true, "rot_in": 128, "rot_out": 1}
+        \\}
+    ;
+    const mc_hi2 = try parseConfigJson(std.testing.allocator, hi2_cfg);
+    try mc_hi2.validateKernelSupport();
+    try std.testing.expectEqual(ModelArch.mistral5, mc_hi2.arch);
+    try std.testing.expectEqual(ChatTemplateKind.mistral5, mc_hi2.chat_template);
+    try std.testing.expectEqual(QuantFormat.hi2_v6_1, mc_hi2.quant_format);
+    try std.testing.expectEqual(@as(u32, 44), mc_hi2.num_hidden_layers);
+    try std.testing.expectEqual(@as(u32, 12288), mc_hi2.d_rel);
+    try std.testing.expectEqual(@as(u32, 4096), mc_hi2.intermediate_size);
+    try std.testing.expectEqual(@as(u32, 768), mc_hi2.moe_latent_dim);
+    try std.testing.expectEqual(@as(u32, 3), mc_hi2.wide_residual_streams);
+
+    const raw_params =
+        \\{
+        \\  "dim": 3072,
+        \\  "n_layers": 72,
+        \\  "head_dim": 256,
+        \\  "hidden_dim": 12288,
+        \\  "n_heads": 16,
+        \\  "n_kv_heads": 1,
+        \\  "vocab_size": 262144,
+        \\  "hybrid_layer_pattern": "M-M-M*E",
+        \\  "squared_relu_tanh_clamp_scale": 16.0,
+        \\  "gdp": {"n_qk_heads": 24, "n_v_heads": 24, "qk_head_dim": 128, "v_head_dim": 64, "conv_kernel_size": 4, "num_householder": 3},
+        \\  "dsa": {"topk": 2048, "n_heads": 4, "head_dim": 128, "norm_eps": 1e-6},
+        \\  "moe": {"num_experts": 512, "num_experts_per_tok": 10, "routed_scale": 3.16, "expert_hidden_dim": 4096, "expert_latent_dim": 768, "experts_fake_quant": "mxfp4"},
+        \\  "residual": {"wide_residual": {"num_residuals": 3, "retention": {"max_forget": 0.1}}}
+        \\}
+    ;
+    const mc_mx = try parseConfigJson(std.testing.allocator, raw_params);
+    try mc_mx.validateKernelSupport();
+    try std.testing.expectEqual(ModelArch.mistral5, mc_mx.arch);
+    try std.testing.expectEqual(QuantFormat.mxfp4, mc_mx.quant_format);
+    try std.testing.expectEqual(@as(u32, 6), mc_mx.num_hidden_layers);
 }

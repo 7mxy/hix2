@@ -51,6 +51,8 @@ const lfm3_audio_test = @import("model/lfm3/audio_test.zig");
 const lfm3_speech_test = @import("model/lfm3/speech_test.zig");
 const lfm3_bench = @import("model/lfm3/bench.zig");
 const lfm3_engine = @import("model/lfm3/engine.zig");
+const mistral5_test = @import("model/mistral5/test_ops.zig");
+const mistral5_engine = @import("model/mistral5/engine.zig");
 const vektor1_config = @import("model/vektor1/config.zig");
 const vektor1_runner = @import("model/vektor1/runner.zig");
 const vektor1_test = @import("model/vektor1/test_ops.zig");
@@ -321,7 +323,8 @@ pub fn main(init: std.process.Init) !void {
     const default_eos_id: ?u32 = active_model_cfg.eos_token_id;
     const is_qwen4_serve = (cli.run_test_server or cli.isServe()) and active_model_cfg.arch == .qwen4_moe;
     const is_lfm3_serve = cli.isServe() and active_model_cfg.arch == .lfm3_omni;
-    const need_inkling2_serve = (cli.run_test_server or cli.isServe()) and !is_qwen4_serve and !is_lfm3_serve;
+    const is_mistral5_serve = (cli.run_test_server or cli.isServe()) and active_model_cfg.arch == .mistral5;
+    const need_inkling2_serve = (cli.run_test_server or cli.isServe()) and !is_qwen4_serve and !is_lfm3_serve and !is_mistral5_serve;
 
     if (!has_gpu_action and cli.run_test_vektor1) {
         const zero_rocm = try cli_suites.checkNoRocmLoaded(io, allocator);
@@ -733,6 +736,16 @@ pub fn main(init: std.process.Init) !void {
         try qwen4_e2e_test.runRealQwen4SuiteTpWithSpec(allocator, io, device, q, &sig, hsaco_dir, mem_kind, pfp, tokenizer_path, q4_max_seq, q4_chunk, .auto, q4_kv_mode, cli.tp_world, topo, gpu_list, cli.speculator_mode, cli.mtp_model_spec, df2_spec_path, cli.solospec_adapter_spec, out);
     }
 
+    if (is_mistral5_serve) {
+        if (cli.moe_prefill_act != null) {
+            try out.print("Error: --moe-act is only supported on Inkling-2-Mini serving\n", .{});
+            return error.InvalidArgs;
+        }
+        try cli_serve.runMistral5Serve(.{
+            .common = makeCommonServeOpts(allocator, io, device, q, hsaco_dir, topo, mem_kind, pack_file_path, tokenizer_path, served_model_name, active_model_cfg, default_eos_id, gpu_list, cli),
+        }, out);
+    }
+
     if (is_lfm3_serve) {
         if (cli.moe_prefill_act != null) {
             try out.print("Error: --moe-act is only supported on Inkling-2-Mini serving\n", .{});
@@ -797,6 +810,9 @@ pub fn main(init: std.process.Init) !void {
     }
     if (cli.run_test_qwen4) {
         try qwen4_test.runTestQwen4(allocator, io, device, q, &sig, hsaco_dir, mem_kind, out);
+    }
+    if (cli.run_test_mistral5) {
+        try mistral5_test.runTestMistral5(allocator, io, device, q, &sig, hsaco_dir, topo, gpu_list, mem_kind, out);
     }
     if (cli.run_test_lfm3) {
         try lfm3_test.runTestLfm3Ops(allocator, io, device, q, &sig, hsaco_dir, topo, mem_kind, out);
@@ -967,6 +983,13 @@ test {
     _ = @import("model/lfm3/codec.zig");
     _ = lfm3_bench;
     _ = lfm3_engine;
+    _ = mistral5_test;
+    _ = mistral5_engine;
+    _ = @import("model/mistral5/config.zig");
+    _ = @import("model/mistral5/pack.zig");
+    _ = @import("model/mistral5/types.zig");
+    _ = @import("model/mistral5/weights.zig");
+    _ = @import("model/mistral5/runner.zig");
     _ = @import("model/lfm3/config.zig");
     _ = @import("model/lfm3/pack.zig");
     _ = @import("model/lfm3/pack_test.zig");

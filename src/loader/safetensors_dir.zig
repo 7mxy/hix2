@@ -31,65 +31,89 @@ pub const SafetensorsDir = struct {
         var shard_map = std.StringHashMap(usize).init(allocator);
         defer shard_map.deinit();
 
-        const index_path = try std.fmt.allocPrint(allocator, "{s}/model.safetensors.index.json", .{dir_path});
-        defer allocator.free(index_path);
-
-        if (util.common.readFileMalloc(allocator, index_path, 64 * 1024 * 1024)) |idx_bytes| {
-            defer allocator.free(idx_bytes);
-            const parsed = try std.json.parseFromSlice(std.json.Value, allocator, idx_bytes, .{});
-            defer parsed.deinit();
-            const root = switch (parsed.value) {
-                .object => |o| o,
-                else => return error.InvalidSafetensorsIndex,
-            };
-            const wm_val = root.get("weight_map") orelse return error.InvalidSafetensorsIndex;
-            const wm = switch (wm_val) {
-                .object => |o| o,
-                else => return error.InvalidSafetensorsIndex,
-            };
-            var it = wm.iterator();
-            while (it.next()) |entry| {
-                const shard_rel = switch (entry.value_ptr.*) {
-                    .string => |s| s,
+        const idx_candidates = [_][]const u8{
+            "model.safetensors.index.json",
+            "consolidated.safetensors.index.json",
+        };
+        var loaded_index = false;
+        for (idx_candidates) |idx_name| {
+            const index_path = try std.fmt.allocPrint(allocator, "{s}/{s}", .{ dir_path, idx_name });
+            defer allocator.free(index_path);
+            if (util.common.readFileMalloc(allocator, index_path, 64 * 1024 * 1024)) |idx_bytes| {
+                defer allocator.free(idx_bytes);
+                const parsed = try std.json.parseFromSlice(std.json.Value, allocator, idx_bytes, .{});
+                defer parsed.deinit();
+                const root = switch (parsed.value) {
+                    .object => |o| o,
                     else => return error.InvalidSafetensorsIndex,
                 };
-                const s_idx = if (shard_map.get(shard_rel)) |existing|
-                    existing
-                else blk: {
-                    const dup = try allocator.dupe(u8, shard_rel);
-                    var dup_owned = true;
-                    errdefer if (dup_owned) allocator.free(dup);
-                    const ni = self.shard_names.items.len;
-                    try self.shard_names.append(allocator, dup);
-                    dup_owned = false;
-                    try self.shard_files.append(allocator, null);
-                    try shard_map.put(dup, ni);
-                    break :blk ni;
+                const wm_val = root.get("weight_map") orelse return error.InvalidSafetensorsIndex;
+                const wm = switch (wm_val) {
+                    .object => |o| o,
+                    else => return error.InvalidSafetensorsIndex,
                 };
-                const k_dup = try allocator.dupe(u8, entry.key_ptr.*);
-                errdefer allocator.free(k_dup);
-                try self.key_to_shard.put(k_dup, s_idx);
-            }
-        } else |_| {
-            const single_name = "model.safetensors";
-            const single_path = try std.fmt.allocPrint(allocator, "{s}/{s}", .{ dir_path, single_name });
-            defer allocator.free(single_path);
-            var sf = try st.SafetensorsFile.open(allocator, single_path);
-            var sf_owned = true;
-            errdefer if (sf_owned) sf.deinit();
+                var it = wm.iterator();
+                while (it.next()) |entry| {
+                    const shard_rel = switch (entry.value_ptr.*) {
+                        .string => |s| s,
+                        else => return error.InvalidSafetensorsIndex,
+                    };
+                    const s_idx = if (shard_map.get(shard_rel)) |existing|
+                        existing
+                    else blk: {
+                        const dup = try allocator.dupe(u8, shard_rel);
+                        var dup_owned = true;
+                        errdefer if (dup_owned) allocator.free(dup);
+                        const ni = self.shard_names.items.len;
+                        try self.shard_names.append(allocator, dup);
+                        dup_owned = false;
+                        try self.shard_files.append(allocator, null);
+                        try shard_map.put(dup, ni);
+                        break :blk ni;
+                    };
+                    const k_dup = try allocator.dupe(u8, entry.key_ptr.*);
+                    errdefer allocator.free(k_dup);
+                    try self.key_to_shard.put(k_dup, s_idx);
+                }
+                loaded_index = true;
+                break;
+            } else |_| {}
+        }
 
-            const s_dup = try allocator.dupe(u8, single_name);
-            var s_owned = true;
-            errdefer if (s_owned) allocator.free(s_dup);
-            try self.shard_names.append(allocator, s_dup);
-            s_owned = false;
-            try self.shard_files.append(allocator, sf);
-            sf_owned = false;
-            for (sf.tensors) |tm| {
-                const k_dup = try allocator.dupe(u8, tm.name);
-                errdefer allocator.free(k_dup);
-                try self.key_to_shard.put(k_dup, 0);
+        if (!loaded_index) {
+            const single_candidates = [_][]const u8{
+                "model.safetensors",
+                "consolidated.safetensors",
+            };
+            var loaded_single = false;
+            var last_err: anyerror = error.FileNotFound;
+            for (single_candidates) |single_name| {
+                const single_path = try std.fmt.allocPrint(allocator, "{s}/{s}", .{ dir_path, single_name });
+                defer allocator.free(single_path);
+                if (st.SafetensorsFile.open(allocator, single_path)) |opened_sf| {
+                    var sf = opened_sf;
+                    var sf_owned = true;
+                    errdefer if (sf_owned) sf.deinit();
+
+                    const s_dup = try allocator.dupe(u8, single_name);
+                    var s_owned = true;
+                    errdefer if (s_owned) allocator.free(s_dup);
+                    try self.shard_names.append(allocator, s_dup);
+                    s_owned = false;
+                    try self.shard_files.append(allocator, sf);
+                    sf_owned = false;
+                    for (sf.tensors) |tm| {
+                        const k_dup = try allocator.dupe(u8, tm.name);
+                        errdefer allocator.free(k_dup);
+                        try self.key_to_shard.put(k_dup, 0);
+                    }
+                    loaded_single = true;
+                    break;
+                } else |err| {
+                    last_err = err;
+                }
             }
+            if (!loaded_single) return last_err;
         }
 
         const mtp_path = try std.fmt.allocPrint(allocator, "{s}/mtp.safetensors", .{dir_path});

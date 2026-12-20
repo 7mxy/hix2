@@ -7,5 +7,6 @@
 #include "inkling2/hix2_inkling2_abi.h"
 #include "qwen4/hix2_qwen4_abi.h"
 #include "lfm3/hix2_lfm3_abi.h"
+#include "mistral5/hix2_mistral5_abi.h"
 
 #endif /* HIX2_ABI_H */

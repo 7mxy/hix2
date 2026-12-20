@@ -1842,7 +1842,11 @@ void hix2_decode_megakernel(uint64_t state_va) {
                             const uint32_t d = tid;
                             const float norm_val = smem.kv.val[d] * mul;
                             if (kv_mode == HIX2_KV_MODE_FP16) {
-                                reinterpret_cast<G_PTR(uint16_t)>(kv_pool)[head_slot * D + d] = f2h_bits(norm_val);
+                                const uint32_t h16 = f2h_bits(norm_val);
+                                const uint32_t h16_hi = __shfl_xor(h16, 1, HIX2_WAVE_SIZE);
+                                if ((d & 1u) == 0u) {
+                                    reinterpret_cast<G_PTR(uint32_t)>(kv_pool)[(head_slot * D + d) >> 1] = h16 | (h16_hi << 16);
+                                }
                             } else {
                                 G_PTR(uint8_t) rec = kv_pool + head_slot * rec_bytes_i8;
                                 hix2_kv_quant_group32_write(norm_val, wave, lane, D, rec);

@@ -3980,7 +3980,6 @@ __device__ __forceinline__ void hix2_qsa_prefill_bm16_rdna2_pass(
                 const uint32_t p7 = __builtin_amdgcn_perm(vb.w, va.w, 0x07060302u);
                 *reinterpret_cast<uint4*>(&sKV.sV_half[m][d8 >> 2][(d8 & 3u) * 8u + 4u]) = make_uint4(p4, p5, p6, p7);
                 hix2_lds_barrier();
-
                 #pragma nounroll
                 for (uint32_t mi = 0u; mi < 8u; ++mi) {
                     uint32_t pwh[kMaxPasses], pwl[kMaxPasses];
@@ -4324,9 +4323,9 @@ __device__ __forceinline__ void hix2_qsa_prefill_bm16_rdna2_p1(
             const uint32_t tq = rr / gqa;
             const uint32_t g = rr - tq * gqa;
             tqg_packed |= ((tq << 3) | g) << (p * 10u);
-            #pragma unroll
-            for (int u = 0; u < 4; ++u) q_i8[p][u] = 0u;
             if constexpr (!is_fp16) {
+                #pragma unroll
+                for (int u = 0; u < 4; ++u) q_i8[p][u] = 0u;
                 float qs_16 = 0.0f;
                 float q_max_16 = 0.0f;
                 uint4 qv[2] = {make_uint4(0u, 0u, 0u, 0u), make_uint4(0u, 0u, 0u, 0u)};
@@ -4364,8 +4363,10 @@ __device__ __forceinline__ void hix2_qsa_prefill_bm16_rdna2_p1(
                 }
             }
         }
-        q_sum_mine = ((half16 == 0u) ? q_sum_tmp[0] : q_sum_tmp[1]) * attn_scale_l2;
-        q_sc_mine = ((half16 == 0u) ? q_sc_tmp[0] : q_sc_tmp[1]) * attn_scale_l2;
+        if constexpr (!is_fp16) {
+            q_sum_mine = ((half16 == 0u) ? q_sum_tmp[0] : q_sum_tmp[1]) * attn_scale_l2;
+            q_sc_mine = ((half16 == 0u) ? q_sc_tmp[0] : q_sc_tmp[1]) * attn_scale_l2;
+        }
     }
 
     float m_mine = -INFINITY;
@@ -4474,14 +4475,28 @@ __device__ __forceinline__ void hix2_qsa_prefill_bm16_rdna2_p1(
             const uint32_t half16_q = kg_q & 1u;
             const uint32_t d_off_q = kg_q * 16u;
             G_CPTR(uint8_t) kv_bytes = reinterpret_cast<G_CPTR(uint8_t)>(pm.kv_pool_va);
-            G_CPTR(uint16_t) q_ptr_base = reinterpret_cast<G_CPTR(uint16_t)>(pm.q_va);
-            const uint32_t pk0 = tqg_packed & 1023u;
-            const uint32_t pk1 = (tqg_packed >> 10) & 1023u;
-            G_CPTR(uint16_t) qp0 = q_ptr_base + (static_cast<uint64_t>(pm.t0 + (pk0 >> 3)) * pm.num_q_heads + (pm.kh * gqa + (pk0 & 7u))) * kD + d_off_q;
-            G_CPTR(uint16_t) qp1 = q_ptr_base + (static_cast<uint64_t>(pm.t0 + (pk1 >> 3)) * pm.num_q_heads + (pm.kh * gqa + (pk1 & 7u))) * kD + d_off_q;
             const bool r0_ok = (slot_q * 2u < active_rows);
             const bool r1_ok = (slot_q * 2u + 1u < active_rows);
             const uint32_t use_kv_slc = (gridDim.x <= 1u) ? 1u : 0u;
+            uint4 qf00 = make_uint4(0u, 0u, 0u, 0u);
+            uint4 qf01 = make_uint4(0u, 0u, 0u, 0u);
+            uint4 qf10 = make_uint4(0u, 0u, 0u, 0u);
+            uint4 qf11 = make_uint4(0u, 0u, 0u, 0u);
+            if (r0_ok) {
+                G_CPTR(uint16_t) q_ptr_base = reinterpret_cast<G_CPTR(uint16_t)>(pm.q_va);
+                const uint32_t pk0 = tqg_packed & 1023u;
+                G_CPTR(uint4) qp0 = reinterpret_cast<G_CPTR(uint4)>(
+                    q_ptr_base + (static_cast<uint64_t>(pm.t0 + (pk0 >> 3)) * pm.num_q_heads + (pm.kh * gqa + (pk0 & 7u))) * kD + d_off_q);
+                qf00 = qp0[0];
+                qf01 = qp0[1];
+                if (r1_ok) {
+                    const uint32_t pk1 = (tqg_packed >> 10) & 1023u;
+                    G_CPTR(uint4) qp1 = reinterpret_cast<G_CPTR(uint4)>(
+                        q_ptr_base + (static_cast<uint64_t>(pm.t0 + (pk1 >> 3)) * pm.num_q_heads + (pm.kh * gqa + (pk1 & 7u))) * kD + d_off_q);
+                    qf10 = qp1[0];
+                    qf11 = qp1[1];
+                }
+            }
 
             #pragma nounroll
             for (uint32_t k_half = 0u; k_half < 2u; ++k_half) {
@@ -4502,10 +4517,10 @@ __device__ __forceinline__ void hix2_qsa_prefill_bm16_rdna2_p1(
                     for (uint32_t kb = 0u; kb < 2u; ++kb) {
                         float d0[8] = {0.f, 0.f, 0.f, 0.f, 0.f, 0.f, 0.f, 0.f};
                         float d1[8] = {0.f, 0.f, 0.f, 0.f, 0.f, 0.f, 0.f, 0.f};
-                        #pragma nounroll
+                        #pragma unroll
                         for (uint32_t u = 0u; u < 2u; ++u) {
-                            const uint4 qv0 = static_cast<uint4>(reinterpret_cast<G_CPTR(uint4)>(qp0)[u]);
-                            const uint4 qv1 = r1_ok ? static_cast<uint4>(reinterpret_cast<G_CPTR(uint4)>(qp1)[u]) : make_uint4(0u, 0u, 0u, 0u);
+                            const uint4 qv0 = (u == 0u) ? qf00 : qf01;
+                            const uint4 qv1 = (u == 0u) ? qf10 : qf11;
                             uint4 kv_cur = *reinterpret_cast<const uint4*>(
                                 &sKV.sK_half[(kb * 8u) * kKStride + d_off_q + u * 8u]);
                             #pragma unroll
@@ -4653,6 +4668,30 @@ __device__ __forceinline__ void hix2_qsa_prefill_bm16_rdna2_p1(
             }
         }
 
+        // 3b. Prefetch V[0..15] for FP16 before softmax so DRAM latency hides behind exp2 + o_scale.
+        uint4 va_pref_f16 = make_uint4(0u, 0u, 0u, 0u);
+        uint4 vb_pref_f16 = make_uint4(0u, 0u, 0u, 0u);
+        if constexpr (is_fp16) {
+            uint32_t t_vp = tid;
+            asm("" : "+v"(t_vp));
+            const uint32_t m_vp = t_vp >> 5;
+            const uint32_t d8_vp = t_vp & 31u;
+            const uint32_t ka0 = 2u * m_vp;
+            const uint32_t kb0 = ka0 + 1u;
+            const uint32_t use_kv_slc_v = (gridDim.x <= 1u) ? 1u : 0u;
+            G_CPTR(uint8_t) kv_bytes_v = reinterpret_cast<G_CPTR(uint8_t)>(pm.kv_pool_va);
+            if (ka0 < tile_n) {
+                G_CPTR(uint4) vp0 = reinterpret_cast<G_CPTR(uint4)>(
+                    kv_bytes_v + (static_cast<uint64_t>(s_kp[ka0]) + pool_recs) * 512ull);
+                va_pref_f16 = hix2_load_uint4_slc(&vp0[d8_vp], use_kv_slc_v);
+            }
+            if (kb0 < tile_n) {
+                G_CPTR(uint4) vp1 = reinterpret_cast<G_CPTR(uint4)>(
+                    kv_bytes_v + (static_cast<uint64_t>(s_kp[kb0]) + pool_recs) * 512ull);
+                vb_pref_f16 = hix2_load_uint4_slc(&vp1[d8_vp], use_kv_slc_v);
+            }
+        }
+
         // 4. Wave-local Softmax in registers (half16==0 owns rr=slot*2+0, half16==1 owns rr=slot*2+1)
         {
             uint32_t t_sm = tid;
@@ -4741,20 +4780,11 @@ __device__ __forceinline__ void hix2_qsa_prefill_bm16_rdna2_p1(
             const uint32_t half16_p = kg_p & 1u;
             const uint32_t rr_p = slot_p * 2u + half16_p;
             G_CPTR(uint8_t) kv_bytes = reinterpret_cast<G_CPTR(uint8_t)>(pm.kv_pool_va);
+            const uint32_t use_kv_slc_v = (gridDim.x <= 1u) ? 1u : 0u;
+            uint4 va = va_pref_f16;
+            uint4 vb = vb_pref_f16;
             #pragma nounroll
             for (uint32_t k_half = 0u; k_half < 2u; ++k_half) {
-                const uint32_t ka = k_half * 16u + 2u * m;
-                const uint32_t kb = ka + 1u;
-                uint4 va = make_uint4(0u, 0u, 0u, 0u);
-                uint4 vb = make_uint4(0u, 0u, 0u, 0u);
-                if (ka < tile_n) {
-                    va = reinterpret_cast<G_CPTR(uint4)>(
-                        kv_bytes + (static_cast<uint64_t>(s_kp[ka]) + pool_recs) * 512ull)[d8];
-                }
-                if (kb < tile_n) {
-                    vb = reinterpret_cast<G_CPTR(uint4)>(
-                        kv_bytes + (static_cast<uint64_t>(s_kp[kb]) + pool_recs) * 512ull)[d8];
-                }
                 const uint32_t p0 = __builtin_amdgcn_perm(vb.x, va.x, 0x05040100u);
                 const uint32_t p1 = __builtin_amdgcn_perm(vb.x, va.x, 0x07060302u);
                 const uint32_t p2 = __builtin_amdgcn_perm(vb.y, va.y, 0x05040100u);
@@ -4766,6 +4796,23 @@ __device__ __forceinline__ void hix2_qsa_prefill_bm16_rdna2_p1(
                 const uint32_t p7 = __builtin_amdgcn_perm(vb.w, va.w, 0x07060302u);
                 *reinterpret_cast<uint4*>(&sKV.sV_half[m][d8 >> 2][(d8 & 3u) * 8u + 4u]) = make_uint4(p4, p5, p6, p7);
                 hix2_lds_barrier();
+
+                if (k_half == 0u) {
+                    const uint32_t ka_n = 16u + 2u * m;
+                    const uint32_t kb_n = ka_n + 1u;
+                    va = make_uint4(0u, 0u, 0u, 0u);
+                    vb = make_uint4(0u, 0u, 0u, 0u);
+                    if (ka_n < tile_n) {
+                        G_CPTR(uint4) vp0 = reinterpret_cast<G_CPTR(uint4)>(
+                            kv_bytes + (static_cast<uint64_t>(s_kp[ka_n]) + pool_recs) * 512ull);
+                        va = hix2_load_uint4_slc(&vp0[d8], use_kv_slc_v);
+                    }
+                    if (kb_n < tile_n) {
+                        G_CPTR(uint4) vp1 = reinterpret_cast<G_CPTR(uint4)>(
+                            kv_bytes + (static_cast<uint64_t>(s_kp[kb_n]) + pool_recs) * 512ull);
+                        vb = hix2_load_uint4_slc(&vp1[d8], use_kv_slc_v);
+                    }
+                }
 
                 if (slot_p * 2u < active_rows) {
                     const bool active_p = (rr_p < active_rows);
@@ -4802,6 +4849,7 @@ __device__ __forceinline__ void hix2_qsa_prefill_bm16_rdna2_p1(
                             o_acc[1][i][1] = hix2_dot2_u32(pwl1, vw.y, o_acc[1][i][1]);
                             o_acc[1][i][2] = hix2_dot2_u32(pwl1, vw.z, o_acc[1][i][2]);
                             o_acc[1][i][3] = hix2_dot2_u32(pwl1, vw.w, o_acc[1][i][3]);
+                            if ((i & 1u) == 1u) __builtin_amdgcn_sched_barrier(0);
                         }
                     }
                 }

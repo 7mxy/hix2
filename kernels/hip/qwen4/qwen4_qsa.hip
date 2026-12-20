@@ -24,6 +24,7 @@ void hix2_qwen4_qsa_prep_f16(Hix2Qwen4QsaPrepArgs args) {
     const uint32_t idx1 = (tid < half) ? (tid + half) : (128u + tid);
 
     __shared__ float s_red[4];
+    __shared__ __attribute__((aligned(16))) uint16_t s_kv_stage[256];
 
     if (by < args.num_q_heads) {
         const uint32_t h = by;
@@ -35,8 +36,9 @@ void hix2_qwen4_qsa_prep_f16(Hix2Qwen4QsaPrepArgs args) {
         G_PTR(uint16_t) q_out = reinterpret_cast<G_PTR(uint16_t)>(args.q_out_va) + q_out_off;
         G_PTR(uint16_t) g_out = reinterpret_cast<G_PTR(uint16_t)>(args.gate_out_va) + q_out_off;
 
-        g_out[tid] = g_ptr[tid];
-        g_out[tid + 128u] = g_ptr[tid + 128u];
+        if (tid < 32u) {
+            reinterpret_cast<G_PTR(uint4)>(g_out)[tid] = reinterpret_cast<G_CPTR(uint4)>(g_ptr)[tid];
+        }
 
         const float x0 = hix2_h_bits2f(q_ptr[idx0]);
         const float x1 = hix2_h_bits2f(q_ptr[idx1]);
@@ -79,27 +81,26 @@ void hix2_qwen4_qsa_prep_f16(Hix2Qwen4QsaPrepArgs args) {
         if (args.kv_mode == HIX2_KV_MODE_FP16) {
             const uint64_t pool_stride = pool_recs * 256u;
             const uint64_t intra_off = (static_cast<uint64_t>(kh) * args.block_size + slot) * 256u;
-            const uint16_t k0_bits = hix2_f2h_bits(r0);
-            const uint16_t k1_bits = hix2_f2h_bits(r1);
-            const uint16_t v0_bits = v_ptr[tid];
-            const uint16_t v1_bits = v_ptr[tid + 128u];
-            if (v_blk >= 0) {
-                const uint64_t dst_off = static_cast<uint64_t>(v_blk) * 2u * pool_stride + intra_off;
-                G_PTR(uint16_t) k_dst = reinterpret_cast<G_PTR(uint16_t)>(args.kv_pool_va) + dst_off;
-                G_PTR(uint16_t) v_dst = k_dst + pool_stride;
-                k_dst[idx0] = k0_bits;
-                k_dst[idx1] = k1_bits;
-                v_dst[tid] = v0_bits;
-                v_dst[tid + 128u] = v1_bits;
-            }
-            if (has_host) {
-                const uint64_t dst_off = static_cast<uint64_t>(blk) * 2u * pool_stride + intra_off;
-                G_PTR(uint16_t) k_dst_h = reinterpret_cast<G_PTR(uint16_t)>(args.kv_host_pool_va) + dst_off;
-                G_PTR(uint16_t) v_dst_h = k_dst_h + pool_stride;
-                k_dst_h[idx0] = k0_bits;
-                k_dst_h[idx1] = k1_bits;
-                v_dst_h[tid] = v0_bits;
-                v_dst_h[tid + 128u] = v1_bits;
+            s_kv_stage[idx0] = hix2_f2h_bits(r0);
+            s_kv_stage[idx1] = hix2_f2h_bits(r1);
+            __syncthreads();
+            if (tid < 32u) {
+                const uint4 k4_v = reinterpret_cast<const uint4*>(s_kv_stage)[tid];
+                const uint4 v4_v = reinterpret_cast<G_CPTR(uint4)>(v_ptr)[tid];
+                if (v_blk >= 0) {
+                    const uint64_t dst_off = static_cast<uint64_t>(v_blk) * 2u * pool_stride + intra_off;
+                    G_PTR(uint16_t) k_dst = reinterpret_cast<G_PTR(uint16_t)>(args.kv_pool_va) + dst_off;
+                    G_PTR(uint16_t) v_dst = k_dst + pool_stride;
+                    reinterpret_cast<G_PTR(uint4)>(k_dst)[tid] = k4_v;
+                    reinterpret_cast<G_PTR(uint4)>(v_dst)[tid] = v4_v;
+                }
+                if (has_host) {
+                    const uint64_t dst_off = static_cast<uint64_t>(blk) * 2u * pool_stride + intra_off;
+                    G_PTR(uint16_t) k_dst_h = reinterpret_cast<G_PTR(uint16_t)>(args.kv_host_pool_va) + dst_off;
+                    G_PTR(uint16_t) v_dst_h = k_dst_h + pool_stride;
+                    reinterpret_cast<G_PTR(uint4)>(k_dst_h)[tid] = k4_v;
+                    reinterpret_cast<G_PTR(uint4)>(v_dst_h)[tid] = v4_v;
+                }
             }
         } else {
             constexpr uint64_t rec_bytes = 288ull;

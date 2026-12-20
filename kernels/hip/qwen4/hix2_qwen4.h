@@ -183,8 +183,8 @@ __device__ __forceinline__ void hix2_qwen4_qsa_attend_pos_w32(
         G_CPTR(uint16_t) k_src = reinterpret_cast<G_CPTR(uint16_t)>(kv_pool_bytes) + rec_idx * 256u;
         G_CPTR(uint16_t) v_src = k_src + pool_recs * 256u;
         const uint4 k4 = reinterpret_cast<G_CPTR(uint4)>(k_src)[lane];
-        const float score_l2 = hix2_qwen4_qsa_qk_fp16_score_l2_w32(q4, k4, attn_scale);
         const uint4 v4 = reinterpret_cast<G_CPTR(uint4)>(v_src)[lane];
+        const float score_l2 = hix2_qwen4_qsa_qk_fp16_score_l2_w32(q4, k4, attn_scale);
         hix2_qwen4_qsa_online_accum_fp16_w32(score_l2, v4, m_i_log2, l_i, acc);
     } else {
         constexpr uint64_t rec_bytes = 288ull; // 256B int8 + 8 * half2(scale, zero)
@@ -454,9 +454,9 @@ __device__ __forceinline__ void hix2_qwen4_qsa_attn_core_impl(
                 __syncthreads();
             }
         } else {
-            for (uint32_t base = start; base < end; base += kQsaTileT) {
-                const uint32_t idx = base + wave;
-                bool tok_ok = (idx < end);
+            auto load_tile_f16 = [&](uint32_t tile_base, bool& tok_ok, uint4& k4, uint4& v4) {
+                const uint32_t idx = tile_base + wave;
+                tok_ok = (idx < end);
                 uint32_t kp = 0u;
                 if (tok_ok) {
                     if (!is_sp) {
@@ -470,7 +470,6 @@ __device__ __forceinline__ void hix2_qwen4_qsa_attn_core_impl(
                         kp = tail_start + (idx - sel_items);
                     }
                 }
-                if (lane == 0) s_valid[wave] = tok_ok ? 1u : 0u;
                 if (tok_ok) {
                     uint32_t pb = blk_tbl[blk16 ? (kp >> 4) : (kp / block_size)];
                     if (kv_res_va != 0ull) {
@@ -482,10 +481,26 @@ __device__ __forceinline__ void hix2_qwen4_qsa_attn_core_impl(
                                              static_cast<uint64_t>(kh) * block_size + ps;
                     G_CPTR(uint16_t) k_src = reinterpret_cast<G_CPTR(uint16_t)>(kv_pool_bytes) + rec_idx * 256u;
                     G_CPTR(uint16_t) v_src = k_src + pool_recs * 256u;
-                    s_kv.fp16.k[wave][lane] = reinterpret_cast<G_CPTR(uint4)>(k_src)[lane];
-                    s_kv.fp16.v[wave][lane] = reinterpret_cast<G_CPTR(uint4)>(v_src)[lane];
+                    k4 = reinterpret_cast<G_CPTR(uint4)>(k_src)[lane];
+                    v4 = reinterpret_cast<G_CPTR(uint4)>(v_src)[lane];
+                }
+            };
+            bool next_ok = false;
+            uint4 next_k = make_uint4(0u, 0u, 0u, 0u);
+            uint4 next_v = make_uint4(0u, 0u, 0u, 0u);
+            if (start < end) {
+                load_tile_f16(start, next_ok, next_k, next_v);
+            }
+            for (uint32_t base = start; base < end; base += kQsaTileT) {
+                if (lane == 0) s_valid[wave] = next_ok ? 1u : 0u;
+                if (next_ok) {
+                    s_kv.fp16.k[wave][lane] = next_k;
+                    s_kv.fp16.v[wave][lane] = next_v;
                 }
                 __syncthreads();
+                if (base + kQsaTileT < end) {
+                    load_tile_f16(base + kQsaTileT, next_ok, next_k, next_v);
+                }
 
                 const uint32_t rem = end - base;
                 const uint32_t tile_n = (rem < kQsaTileT) ? rem : kQsaTileT;

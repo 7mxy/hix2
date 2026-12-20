@@ -55,7 +55,9 @@ __device__ __forceinline__ float m5_block_sum_64(float v, int tid, float* s_red)
     const float wv = hix2_wave_sum_f32(v);
     if (lane == 0) s_red[wave] = wv;
     __syncthreads();
-    return s_red[0] + s_red[1];
+    const float tot = s_red[0] + s_red[1];
+    __syncthreads();
+    return tot;
 }
 
 __device__ __forceinline__ uint32_t m5_float_to_ord(float f) {
@@ -465,13 +467,12 @@ __device__ __forceinline__ void m5_gdp_step_impl(const ArgsT& args) {
         }
         __syncthreads();
 
-        const float yv = (tid < 64) ? s_dot[tid] : 0.0f;
-        const float y_sq = m5_block_sum_128(yv * yv, tid, s_red);
+        const float yg = (tid < 64) ? (s_dot[tid] * m5_silu_f32(hix2_h_bits2f(z_p[(static_cast<uint64_t>(t) * args.num_heads + hv) * 64u + tid]))) : 0.0f;
+        const float y_sq = m5_block_sum_128(yg * yg, tid, s_red);
         if (tid < 64) {
             const float inv_rms = rsqrtf(y_sq / 64.0f + args.norm_eps);
             const uint64_t o_idx = (static_cast<uint64_t>(t) * args.num_heads + hv) * 64u + tid;
-            const float zf = hix2_h_bits2f(z_p[o_idx]);
-            out_p[o_idx] = hix2_f2h_bits((yv * inv_rms) * nw_val * m5_silu_f32(zf));
+            out_p[o_idx] = hix2_f2h_bits((yg * inv_rms) * nw_val);
         }
         __syncthreads();
 

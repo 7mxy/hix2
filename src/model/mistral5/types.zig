@@ -171,7 +171,7 @@ pub const MtpWeights = struct {
     norm_va: u64,
     dsa: DsaWeights,
     moe: ShortcutMoeWeights,
-    swap_order: bool = false,
+    swap_order: bool = true,
 };
 
 pub const Weights = struct {
@@ -270,9 +270,9 @@ pub fn loadKernels(
     const dgemm_mod = try device.loadHsacoFile(allocator, io, dev_idx, hsaco_dir, "dense_gemm.hsaco");
     const mxfp_mod = try device.loadHsacoFile(allocator, io, dev_idx, hsaco_dir, "mxfp_gemm.hsaco");
 
-    const v5_mod = device.loadHsacoFile(allocator, io, dev_idx, hsaco_dir, "hi2_v5.hsaco") catch null;
-    const v6_mod = device.loadHsacoFile(allocator, io, dev_idx, hsaco_dir, "hi2_v6_gemm.hsaco") catch null;
-    const qmoe_mod = device.loadHsacoFile(allocator, io, dev_idx, hsaco_dir, "qwen4_moe.hsaco") catch null;
+    const v5_mod = try device.loadHsacoFile(allocator, io, dev_idx, hsaco_dir, "hi2_v5.hsaco");
+    const v6_mod = try device.loadHsacoFile(allocator, io, dev_idx, hsaco_dir, "hi2_v6.hsaco");
+    const qmoe_mod = try device.loadHsacoFile(allocator, io, dev_idx, hsaco_dir, "qwen4_moe.hsaco");
 
     var k = Kernels{
         .wide_embed_init = try device.getKernel(m5_mod, "hix2_mistral5_wide_embed_init_f16"),
@@ -308,29 +308,23 @@ pub fn loadKernels(
         .mxfp4_moe_w4a8_gemv = try device.getKernel(mxfp_mod, "hix2_mxfp4_moe_w4a8_gemv"),
         .mxfp4_moe_gemm_f16 = try device.getKernel(mxfp_mod, "hix2_mxfp4_moe_gemm_f16"),
     };
-    if (v5_mod) |vm| {
-        k.v5_fwht_quant = try device.getKernel(vm, "hix2_v5_fwht_quant_i8");
-        k.v5_fwht_quant_multirow = try device.getKernel(vm, "hix2_v5_fwht_quant_i8_multirow");
-    }
-    if (v6_mod) |vm| {
-        k.v6_gemv_a8 = try device.getKernel(vm, "hix2_v6_gemv_a8");
-        k.v6_gemv_a8_cta_sk4 = try device.getKernel(vm, "hix2_v6_gemv_a8_cta_sk4");
-        k.v6_gemv_a8_m4 = try device.getKernel(vm, "hix2_v6_gemv_a8_m4");
-        k.v6_gemv_a8_m6 = try device.getKernel(vm, "hix2_v6_gemv_a8_m6");
-        k.v6_gemv_a8_m8 = try device.getKernel(vm, "hix2_v6_gemv_a8_m8");
-        k.v6_gemv_a8_grouped = try device.getKernel(vm, "hix2_v6_gemv_a8_grouped");
-        k.v6_gemm_a8 = try device.getKernel(vm, "hix2_v6_gemm_a8");
-        k.v6_gemm_a8_bm16 = try device.getKernel(vm, "hix2_v6_gemm_a8_bm16");
-        k.v6_gemm_a8_bm64 = try device.getKernel(vm, "hix2_v6_gemm_a8_bm64");
-        k.v6_gemm_a8_bm32_bn128 = try device.getKernel(vm, "hix2_v6_gemm_a8_bm32_bn128");
-        k.v6_gemm_a8_bm32_bn128_plain8 = try device.getKernel(vm, "hix2_v6_gemm_a8_bm32_bn128_plain8");
-        k.v6_gemm_a8_bm64_bn128 = try device.getKernel(vm, "hix2_v6_gemm_a8_bm64_bn128");
-        k.v6_gemm_a8_bm64_bn128_plain8 = try device.getKernel(vm, "hix2_v6_gemm_a8_bm64_bn128_plain8");
-    }
-    if (qmoe_mod) |qm| {
-        k.qwen4_moe_sort_tiles_1cta = try device.getKernel(qm, "hix2_qwen4_moe_sort_tiles_1cta");
-        k.qwen4_moe_group_small_m = try device.getKernel(qm, "hix2_qwen4_moe_group_small_m");
-    }
+    k.v5_fwht_quant = try device.getKernel(v5_mod, "hix2_v5_fwht_quant_i8");
+    k.v5_fwht_quant_multirow = try device.getKernel(v5_mod, "hix2_v5_fwht_quant_i8_multirow");
+    k.v6_gemv_a8 = try device.getKernel(v6_mod, "hix2_v6_gemv_a8");
+    k.v6_gemv_a8_cta_sk4 = try device.getKernel(v6_mod, "hix2_v6_gemv_a8_cta_sk4");
+    k.v6_gemv_a8_m4 = try device.getKernel(v6_mod, "hix2_v6_gemv_a8_m4");
+    k.v6_gemv_a8_m6 = try device.getKernel(v6_mod, "hix2_v6_gemv_a8_m6");
+    k.v6_gemv_a8_m8 = try device.getKernel(v6_mod, "hix2_v6_gemv_a8_m8");
+    k.v6_gemv_a8_grouped = try device.getKernel(v6_mod, "hix2_v6_gemv_a8_grouped");
+    k.v6_gemm_a8 = try device.getKernel(v6_mod, "hix2_v6_gemm_a8");
+    k.v6_gemm_a8_bm16 = try device.getKernel(v6_mod, "hix2_v6_gemm_a8_bm16");
+    k.v6_gemm_a8_bm64 = try device.getKernel(v6_mod, "hix2_v6_gemm_a8_bm64");
+    k.v6_gemm_a8_bm32_bn128 = try device.getKernel(v6_mod, "hix2_v6_gemm_a8_bm32_bn128");
+    k.v6_gemm_a8_bm32_bn128_plain8 = try device.getKernel(v6_mod, "hix2_v6_gemm_a8_bm32_bn128_plain8");
+    k.v6_gemm_a8_bm64_bn128 = try device.getKernel(v6_mod, "hix2_v6_gemm_a8_bm64_bn128");
+    k.v6_gemm_a8_bm64_bn128_plain8 = try device.getKernel(v6_mod, "hix2_v6_gemm_a8_bm64_bn128_plain8");
+    k.qwen4_moe_sort_tiles_1cta = try device.getKernel(qmoe_mod, "hix2_qwen4_moe_sort_tiles_1cta");
+    k.qwen4_moe_group_small_m = try device.getKernel(qmoe_mod, "hix2_qwen4_moe_group_small_m");
     return k;
 }
 

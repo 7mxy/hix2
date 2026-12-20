@@ -527,10 +527,11 @@ pub fn loadWeights(
     var n_dsa: u32 = 0;
     var n_moe: u32 = 0;
     var nb: [256]u8 = undefined;
+    var pfx_buf: [64]u8 = undefined;
 
     for (blocks_meta, 0..) |bm, idx| {
         const bi = bm.block_index;
-        const pfx = try std.fmt.bufPrint(&nb, "blk.{d}", .{bi});
+        const pfx = try std.fmt.bufPrint(&pfx_buf, "blk.{d}", .{bi});
         var bw = types.BlockWeights{
             .block_index = bi,
             .src_layer_index = bm.src_layer_index,

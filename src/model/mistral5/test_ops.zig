@@ -393,18 +393,19 @@ fn testGdpConvAndStep(c: Ctx, out: anytype) !void {
             for (0..128) |dk| qsq += ref_q[q_off + dk] * ref_q[q_off + dk];
             const inv_q = 1.0 / @sqrt(qsq + 1e-6) * @as(f64, q_scale);
 
-            var y: [64]f64 = undefined;
+            var yg: [64]f64 = undefined;
             var ysq: f64 = 0;
             for (0..64) |r| {
                 var s: f64 = 0;
                 for (0..128) |dk| s += S_mat[r * 128 + dk] * (ref_q[q_off + dk] * inv_q);
-                y[r] = s;
-                ysq += s * s;
+                const o_idx = (t * n_h + hv) * 64 + r;
+                yg[r] = s * siluF64(util.common.f16BitsToF64(z[o_idx]));
+                ysq += yg[r] * yg[r];
             }
             const inv_y = 1.0 / @sqrt(ysq / 64.0 + 1e-5);
             for (0..64) |r| {
                 const o_idx = (t * n_h + hv) * 64 + r;
-                ref_out[o_idx] = y[r] * inv_y * util.common.f16BitsToF64(nw[hv * 64 + r]) * siluF64(util.common.f16BitsToF64(z[o_idx]));
+                ref_out[o_idx] = yg[r] * inv_y * util.common.f16BitsToF64(nw[hv * 64 + r]);
             }
         }
     }
@@ -576,7 +577,7 @@ fn testRouterAndMxfp4Moe(c: Ctx, out: anytype) !void {
     defer c.allocator.free(g_logits);
     const biases = try c.allocator.alloc(f32, E);
     defer c.allocator.free(biases);
-    util.common.fillDetF16(g_logits, 401, 0.25);
+    util.common.fillDetF16(g_logits, 401, 0.04);
     for (0..E) |e| biases[e] = @as(f32, @floatFromInt(@as(i32, @intCast(e % 17)) - 8)) * 0.03;
 
     const lat = try c.allocator.alloc(u16, M * L);
@@ -852,11 +853,15 @@ fn buildSyntheticMistral5Pack(
     const idx_hd: usize = 128;
     const d_dense: usize = 256;
     const n_exp: usize = 8;
-    const e_hid: usize = 128;
-    const e_sh: usize = 128;
+    const e_hid: usize = 256;
+    const e_sh: usize = 256;
     const l_lat: usize = 128;
 
-    const q_fmt = if (quant_mode == .hi2_v6) "hi2_v6" else "mxfp4";
+    const qc_json = if (quant_mode == .hi2_v6)
+        \\"quantization_config": {"quant_method": "hi2", "format_version": "6.2", "codebook": "u24_trellis", "rot_in": 128, "rot_out": 1, "outer_svh": true, "blk_k": 128, "col_seed": 305419896, "row_seed": 2654435769}
+    else
+        \\"quantization_config": {"quant_method": "mxfp4"}
+    ;
     const pat = "M-ME*E*E";
     const blocks = try cfgm.parsePattern(allocator, pat);
     defer allocator.free(blocks);
@@ -865,44 +870,26 @@ fn buildSyntheticMistral5Pack(
         \\{{
         \\  "architectures": ["Mistral5ForCausalLM"],
         \\  "model_type": "mistral5",
-        \\  "quant_format": "{s}",
-        \\  "vocab_size": 256,
-        \\  "hidden_size": 256,
-        \\  "num_hidden_layers": 5,
-        \\  "num_attention_heads": 4,
-        \\  "num_key_value_heads": 1,
+        \\  {s},
+        \\  "dim": 256,
+        \\  "hidden_dim": 256,
+        \\  "n_layers": 8,
+        \\  "n_heads": 4,
+        \\  "n_kv_heads": 1,
         \\  "head_dim": 256,
-        \\  "intermediate_size": 128,
-        \\  "shared_expert_intermediate_size": 128,
-        \\  "moe_latent_dim": 128,
-        \\  "n_routed_experts": 8,
-        \\  "num_experts_per_tok": 2,
-        \\  "d_rel": 256,
-        \\  "wide_residual_streams": 3,
-        \\  "wide_residual_max_forget": 0.1,
-        \\  "gdp_n_v_heads": 4,
-        \\  "gdp_qk_head_dim": 128,
-        \\  "gdp_v_head_dim": 64,
-        \\  "gdp_conv_kernel_size": 4,
-        \\  "gdp_num_householder": 3,
-        \\  "dsa_n_heads": 4,
-        \\  "dsa_head_dim": 128,
-        \\  "dsa_topk": 16,
-        \\  "routed_scaling_factor": 3.16,
-        \\  "squared_relu_clamp_scale": 16.0,
-        \\  "rms_norm_eps": 1e-5,
-        \\  "dsa_norm_eps": 1e-6,
+        \\  "vocab_size": 256,
+        \\  "norm_eps": 1e-5,
         \\  "max_position_embeddings": 1024,
         \\  "hybrid_layer_pattern": "M-ME*E*E",
-        \\  "hi2_rot_in": 128,
-        \\  "hi2_rot_out": 1,
-        \\  "hi2_outer_svh": true,
-        \\  "hi2_col_seed": 305419896,
-        \\  "hi2_row_seed": 2654435769,
-        \\  "hi2_blk_k": 128,
+        \\  "squared_relu_tanh_clamp_scale": 16.0,
+        \\  "gdp": {{"n_qk_heads": 4, "n_v_heads": 4, "qk_head_dim": 128, "v_head_dim": 64, "conv_kernel_size": 4, "num_householder": 3}},
+        \\  "dsa": {{"topk": 16, "n_heads": 4, "head_dim": 128, "norm_eps": 1e-6}},
+        \\  "moe": {{"num_experts": 8, "num_experts_per_tok": 2, "routed_scale": 3.16, "expert_hidden_dim": 256, "expert_latent_dim": 128, "num_shared_experts": 1}},
+        \\  "residual": {{"wide_residual": {{"num_residuals": 3, "wide_embedding": false, "retention": {{"max_forget": 0.1}}}}}},
+        \\  "mtp": {{"n_layers": 1}},
         \\  "eos_token_id": 2
         \\}}
-    , .{q_fmt});
+    , .{qc_json});
     defer allocator.free(cfg_json);
 
     var pb = SynthPackBuilder{ .allocator = allocator };
@@ -1196,13 +1183,166 @@ fn runSyntheticEngineAndTpTest(
         for (ds_fin) |d| if (d.req_id == r_tp2) try toks_tp2.append(allocator, d.token_id);
 
         if (toks_tp2.items.len != toks0.items.len) return error.VerificationFailed;
-        for (toks0.items, toks_tp2.items, 0..) |a, b, ti| {
-            if (a != b) {
-                try out.print("[FAIL] mistral5_tp2_{s}: token mismatch at {d}: tp1={d} vs tp2={d}\n", .{ tag, ti, a, b });
+        if (quant_mode == .mxfp4) {
+            for (toks0.items, toks_tp2.items, 0..) |a, b, ti| {
+                if (a != b) {
+                    try out.print("[FAIL] mistral5_tp2_{s}: token mismatch at {d}: tp1={d} vs tp2={d}\n", .{ tag, ti, a, b });
+                    return error.VerificationFailed;
+                }
+            }
+        } else {
+            // HI2 v6 uses per-shard INT8 activation scaling on K-sharded layers (TP=1 full-K vs TP=2 half-K).
+            if (toks0.items[0] != toks_tp2.items[0]) {
+                try out.print("[FAIL] mistral5_tp2_{s}: step-0 token mismatch: tp1={d} vs tp2={d}\n", .{ tag, toks0.items[0], toks_tp2.items[0] });
                 return error.VerificationFailed;
             }
         }
-        try out.print("[PASS] mistral5_tp2_{s}_parity: exact token match ({d} tokens)\n", .{ tag, toks_tp2.items.len });
+
+        // Verify full [vocab_size] prefill logit parity between TP=1 and TP=2.
+        const v_tot: usize = eng.info.mc.vocab_size;
+        const tp1_logits = try allocator.alloc(f32, v_tot);
+        defer allocator.free(tp1_logits);
+        const tp2_logits = try allocator.alloc(f32, v_tot);
+        defer allocator.free(tp2_logits);
+        const runners = [_]*engine_mod.Mistral5Engine{ eng, eng_tp2 };
+        const dsts = [_][]f32{ tp1_logits, tp2_logits };
+        for (runners, dsts) |e, dst| {
+            try runner_mod.resetSeqSlot(allocator, device, e.rn.ranks, &e.slots[0].seq);
+            const seqs = [_]*types.SeqSlot{&e.slots[0].seq};
+            const tok_rows = [_][]const u32{&prompt};
+            try e.rn.forwardTokens(&seqs, &tok_rows, false, true, null);
+            try e.rn.syncAll();
+            for (e.rn.ranks) |*rk| {
+                const v_loc = rk.w.vocab_local;
+                try device.copyD2H(std.mem.sliceAsBytes(dst[rk.w.vocab_start..][0..v_loc]), rk.arena_scratch.buf, rk.scratch.logits.offset);
+            }
+        }
+        var dot: f64 = 0;
+        var n1: f64 = 0;
+        var n2: f64 = 0;
+        var diff2: f64 = 0;
+        for (tp1_logits, tp2_logits) |a, b| {
+            const af: f64 = a;
+            const bf: f64 = b;
+            dot += af * bf;
+            n1 += af * af;
+            n2 += bf * bf;
+            const d = af - bf;
+            diff2 += d * d;
+        }
+        const cos = dot / (@sqrt(n1) * @sqrt(n2) + 1e-12);
+        const rel_l2 = @sqrt(diff2 / (n1 + 1e-12));
+        const max_rel: f64 = if (quant_mode == .mxfp4) 0.01 else 0.05;
+        if (cos < 0.998 or rel_l2 > max_rel) {
+            try out.print("[FAIL] mistral5_tp2_{s}: logits cos={d:.5} rel_l2={e:.3}\n", .{ tag, cos, rel_l2 });
+            return error.VerificationFailed;
+        }
+        try out.print("[PASS] mistral5_tp2_{s}_parity: logits cos={d:.6} rel_l2={e:.3} ({d} tokens)\n", .{ tag, cos, rel_l2, toks_tp2.items.len });
+        try out.flush();
+    }
+
+    // 3) Prefill m_tokens > 8 (chunk=32) vs chunk=4 (m_tokens<=4) parity on 20-token prompt
+    {
+        const prompt20 = [_]u32{ 1, 5, 19, 42, 77, 13, 8, 21, 3, 17, 29, 4, 11, 23, 30, 7, 14, 2, 9, 25 };
+        const eng_c4 = try engine_mod.Mistral5Engine.initFromPack(
+            allocator,
+            io,
+            device,
+            single_topo,
+            &single_gpu,
+            hsaco_dir,
+            mem_kind,
+            pack_path,
+            .{
+                .max_seq_len = 256,
+                .max_chunk = 4,
+                .max_active_seqs = 1,
+                .use_mtp = true,
+                .enforce_zero_eager_decode = true,
+            },
+        );
+        defer eng_c4.deinit();
+
+        const runOne = struct {
+            fn call(e: *engine_mod.Mistral5Engine, alloc: std.mem.Allocator, p: []const u32) ![]u32 {
+                const rid = try e.enqueue(p, &.{}, .{ .max_tokens = 4, .temperature = 0.0 }, null);
+                var list = std.ArrayList(u32).empty;
+                errdefer list.deinit(alloc);
+                while (try e.step()) {
+                    const ds = try e.takeDeltas(alloc);
+                    defer alloc.free(ds);
+                    for (ds) |d| if (d.req_id == rid) try list.append(alloc, d.token_id);
+                }
+                const rem = try e.takeDeltas(alloc);
+                defer alloc.free(rem);
+                for (rem) |d| if (d.req_id == rid) try list.append(alloc, d.token_id);
+                return try list.toOwnedSlice(alloc);
+            }
+        }.call;
+
+        const got_c32 = try runOne(eng, allocator, &prompt20);
+        defer allocator.free(got_c32);
+        const got_c4 = try runOne(eng_c4, allocator, &prompt20);
+        defer allocator.free(got_c4);
+        if (got_c32.len != 4 or got_c4.len != 4) return error.VerificationFailed;
+
+        // Also compare prefill(prompt20) logits between chunk32 (GEMM) and chunk4 (5x m4 GEMV).
+        const v_tot: usize = eng.info.mc.vocab_size;
+        const c32_logits = try allocator.alloc(f32, v_tot);
+        defer allocator.free(c32_logits);
+        const c4_logits = try allocator.alloc(f32, v_tot);
+        defer allocator.free(c4_logits);
+        {
+            try runner_mod.resetSeqSlot(allocator, device, eng.rn.ranks, &eng.slots[0].seq);
+            const seqs32 = [_]*types.SeqSlot{&eng.slots[0].seq};
+            const rows32 = [_][]const u32{&prompt20};
+            try eng.rn.forwardTokens(&seqs32, &rows32, false, true, null);
+            try eng.rn.syncAll();
+            try device.copyD2H(std.mem.sliceAsBytes(c32_logits), eng.rn.ranks[0].arena_scratch.buf, eng.rn.ranks[0].scratch.logits.offset);
+
+            try runner_mod.resetSeqSlot(allocator, device, eng_c4.rn.ranks, &eng_c4.slots[0].seq);
+            const seqs4 = [_]*types.SeqSlot{&eng_c4.slots[0].seq};
+            var off: usize = 0;
+            while (off < prompt20.len) : (off += 4) {
+                const sub = prompt20[off..@min(off + 4, prompt20.len)];
+                const rows4 = [_][]const u32{sub};
+                try eng_c4.rn.forwardTokens(&seqs4, &rows4, false, off + 4 >= prompt20.len, null);
+                try eng_c4.rn.syncAll();
+                eng_c4.slots[0].seq.pos += @intCast(sub.len);
+            }
+            try eng_c4.rn.syncAll();
+            try device.copyD2H(std.mem.sliceAsBytes(c4_logits), eng_c4.rn.ranks[0].arena_scratch.buf, eng_c4.rn.ranks[0].scratch.logits.offset);
+        }
+        var dot: f64 = 0;
+        var n1: f64 = 0;
+        var n2: f64 = 0;
+        var diff2: f64 = 0;
+        for (c32_logits, c4_logits) |a, b| {
+            const af: f64 = a;
+            const bf: f64 = b;
+            dot += af * bf;
+            n1 += af * af;
+            n2 += bf * bf;
+            const d = af - bf;
+            diff2 += d * d;
+        }
+        const cos = dot / (@sqrt(n1) * @sqrt(n2) + 1e-12);
+        const rel_l2 = @sqrt(diff2 / (n1 + 1e-12));
+        try out.print("[INFO] mistral5_m20_{s}: chunk32={any} chunk4={any} logits_cos={d:.6} rel_l2={e:.3}\n", .{ tag, got_c32, got_c4, cos, rel_l2 });
+        if (quant_mode == .mxfp4) {
+            for (got_c32, got_c4, 0..) |a, b, ti| {
+                if (a != b) {
+                    try out.print("[FAIL] mistral5_m20_{s}: chunk32 vs chunk4 mismatch at {d}: {d} vs {d}\n", .{ tag, ti, a, b });
+                    return error.VerificationFailed;
+                }
+            }
+        } else {
+            if (got_c32[0] != got_c4[0] or cos < 0.998 or rel_l2 > 0.05) {
+                try out.print("[FAIL] mistral5_m20_{s}: chunk32 vs chunk4 parity failure\n", .{tag});
+                return error.VerificationFailed;
+            }
+        }
+        try out.print("[PASS] mistral5_m20_{s}_chunk_parity: {any}\n", .{ tag, got_c32 });
         try out.flush();
     }
 }

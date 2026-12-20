@@ -1566,7 +1566,7 @@ pub fn runLfm3Serve(opts: Lfm3ServeOpts, out: anytype) !void {
 
 pub const Mistral5ServeOpts = struct {
     common: CommonServeOpts,
-    mtp_swap_order: bool = false,
+    mtp_swap_order: bool = true,
 };
 
 pub fn runMistral5Serve(opts: Mistral5ServeOpts, out: anytype) !void {
@@ -1600,13 +1600,17 @@ pub fn runMistral5Serve(opts: Mistral5ServeOpts, out: anytype) !void {
         64,
         512,
     ));
+    const mtp_swap_order = if (std.c.getenv("HIX2_MTP_SWAP_ORDER")) |raw|
+        !std.mem.eql(u8, std.mem.sliceTo(raw, 0), "0")
+    else
+        opts.mtp_swap_order;
     var ecfg = mistral5_engine.EngineConfig{
         .max_seq_len = m5_max_seq,
         .max_chunk = m5_chunk,
         .max_active_seqs = std.math.clamp(c.max_active_seqs, 1, mistral5_engine.max_batch_slots),
         .served_model_name = c.served_model_name,
         .use_mtp = want_mtp,
-        .mtp_swap_order = opts.mtp_swap_order,
+        .mtp_swap_order = mtp_swap_order,
         .enforce_zero_eager_decode = true,
     };
     var min_vram: u64 = c.topo.gpus[0].vram_bytes;

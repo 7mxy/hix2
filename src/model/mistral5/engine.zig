@@ -25,7 +25,7 @@ pub const EngineConfig = struct {
     max_active_seqs: usize = 4,
     served_model_name: []const u8 = "mistral5-nano",
     use_mtp: bool = true,
-    mtp_swap_order: bool = false,
+    mtp_swap_order: bool = true,
     enforce_zero_eager_decode: bool = false,
     weights_vram_budget: usize = 0,
     scratch_vram_budget: usize = 0,
@@ -595,14 +595,23 @@ pub const Mistral5Engine = struct {
 
     pub fn snapshotMetrics(self: *const Mistral5Engine) api.EngineMetricsSnapshot {
         var active: usize = 0;
-        for (self.slots) |sl| active += @intFromBool(sl.in_use);
+        var max_pos: u32 = 0;
+        for (self.slots) |sl| {
+            active += @intFromBool(sl.in_use);
+            if (sl.in_use) max_pos = @max(max_pos, sl.seq.pos);
+        }
         return .{
             .active_requests = active,
             .waiting_requests = self.waiting.items.len,
             .max_active_seqs = self.slots.len,
             .tp_world = @intCast(self.rn.ranks.len),
+            .kv_blocks_total = self.cfg.max_seq_len,
+            .kv_blocks_free = self.cfg.max_seq_len -| max_pos,
             .total_prefill_tokens_computed = self.total_prefill_tokens_computed,
             .total_decode_steps = self.total_decode_steps,
+            .total_spec_steps = self.total_mtp_drafted,
+            .total_spec_proposed = self.total_mtp_drafted,
+            .total_spec_accepted = self.total_mtp_accepted,
             .total_requests_completed = self.total_requests_completed,
             .total_requests_cancelled = self.total_requests_cancelled,
             .total_radix_hits = 0,

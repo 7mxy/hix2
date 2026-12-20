@@ -453,6 +453,7 @@ pub const Runner = struct {
         for (self.ranks, 0..) |*rk, ri| {
             try self.device.waitSignal(rk.q, &self.sigs[ri], 65_000_000_000);
         }
+        if (self.tp_group) |*tp| try tp.checkAbort();
     }
 
     fn submitKernel(self: *Runner, rk: *RankState, kern: hal.KernelDesc, grid: [3]u32, block: [3]u32, args: anytype) !void {
@@ -460,7 +461,8 @@ pub const Runner = struct {
     }
 
     fn submitF16Mat(self: *Runner, rk: *RankState, m: types.F16Mat, x_va: u64, out_va: u64, m_tokens: u32, out_f32: bool) !void {
-        if (m_tokens <= 8) {
+        const use_tiled_dense = (m_tokens > 8) and (m.rows >= 32) and ((m.cols & 7) == 0);
+        if (!use_tiled_dense) {
             const ga = abi.Hix2DenseGemvArgs{
                 .x_va = x_va,
                 .w_va = m.va,
@@ -471,10 +473,13 @@ pub const Runner = struct {
                 .k_cols = m.cols,
                 .use_slc = 1,
             };
-            const kern = if (m_tokens <= 1) rk.k.dense_gemv else rk.k.dense_gemv_m8;
-            const gx: u32 = if (m_tokens <= 1) (m.rows + 3) / 4 else (m.rows + 15) / 16;
-            const bx: u32 = if (m_tokens <= 1) 128 else 256;
-            try self.submitKernel(rk, kern, .{ gx, 1, 1 }, .{ bx, 1, 1 }, &ga);
+            if (m_tokens <= 1) {
+                try self.submitKernel(rk, rk.k.dense_gemv, .{ (m.rows + 1) / 2, 1, 1 }, .{ 64, 1, 1 }, &ga);
+            } else {
+                const gx: u32 = (m.rows + 3) / 4;
+                const gy: u32 = (m_tokens + 7) / 8;
+                try self.submitKernel(rk, rk.k.dense_gemv_m8, .{ gx, gy, 1 }, .{ 128, 1, 1 }, &ga);
+            }
             return;
         }
         const seg = [_]abi.Hix2DenseGemmSeg{.{
@@ -511,10 +516,13 @@ pub const Runner = struct {
             .col_off = col_off,
             .seed = rk.w.hi2_col_seed,
         };
-        if (m_tokens == 1) {
-            try self.submitKernel(rk, rk.k.v5_fwht_quant.?, .{ 1, 1, 1 }, .{ 256, 1, 1 }, &qa);
+        const tiles = k_cols >> 7;
+        if (m_tokens > 1 and tiles > 0 and tiles <= 4) {
+            const rows_per_cta = 8 / tiles;
+            const grid_x = (m_tokens + rows_per_cta - 1) / rows_per_cta;
+            try self.submitKernel(rk, rk.k.v5_fwht_quant_multirow.?, .{ grid_x, 1, 1 }, .{ 256, 1, 1 }, &qa);
         } else {
-            try self.submitKernel(rk, rk.k.v5_fwht_quant_multirow.?, .{ (m_tokens + 7) / 8, 1, 1 }, .{ 256, 1, 1 }, &qa);
+            try self.submitKernel(rk, rk.k.v5_fwht_quant.?, .{ m_tokens, 1, 1 }, .{ 256, 1, 1 }, &qa);
         }
     }
 
@@ -571,10 +579,11 @@ pub const Runner = struct {
                     .split_k = 0,
                 };
                 const use_bm64 = m_tokens >= 32;
-                const is_plain8 = (hm.desc0.uniform_cid == 23);
-                if (use_bm64 and is_plain8) {
+                const is_plain8_bn128 = rk.is_rdna2 and ((hm.desc0.flags & abi.HIX2_HI2V6_FLAG_SOA) != 0) and
+                    (hm.desc0.uniform_cid == 23) and hm.rows >= 128 and (hm.rows & 127) == 0;
+                if (use_bm64 and is_plain8_bn128) {
                     try self.submitKernel(rk, rk.k.v6_gemm_a8_bm64_bn128_plain8.?, .{ (hm.rows + 127) / 128, (m_tokens + 63) / 64, 1 }, .{ 256, 1, 1 }, &mm);
-                } else if (is_plain8) {
+                } else if (is_plain8_bn128) {
                     try self.submitKernel(rk, rk.k.v6_gemm_a8_bm32_bn128_plain8.?, .{ (hm.rows + 127) / 128, (m_tokens + 31) / 32, 1 }, .{ 128, 1, 1 }, &mm);
                 } else if (use_bm64) {
                     try self.submitKernel(rk, rk.k.v6_gemm_a8_bm64.?, .{ (m_tokens + 63) / 64, n_rt, 1 }, .{ 128, 1, 1 }, &mm);
@@ -759,7 +768,8 @@ pub const Runner = struct {
 
     fn submitShortcutMoe(
         self: *Runner,
-        moe: types.ShortcutMoeWeights,
+        block_idx: usize,
+        is_mtp: bool,
         shortcut_in_va: []const u64,
         ffn_in_va: []const u64,
         m_tokens: u32,
@@ -775,6 +785,7 @@ pub const Runner = struct {
         const pairs = m_tokens * top_k;
 
         for (self.ranks, 0..) |*rk, ri| {
+            const moe = if (is_mtp) rk.w.mtp.?.moe else rk.w.blocks[block_idx].moe.?;
             // 1) Shared expert on ffn_in: w1 -> clampedReLU^2 -> w2
             try self.submitMat(rk, moe.shared_w1, ffn_in_va[ri], rk.scratch.ffn_h.va, m_tokens, 0, false);
             const act_sh = abi.Hix2Mistral5ActArgs{
@@ -1032,6 +1043,7 @@ pub const Runner = struct {
         }
 
         for (self.ranks, 0..) |*rk, ri| {
+            const moe = if (is_mtp) rk.w.mtp.?.moe else rk.w.blocks[block_idx].moe.?;
             const rn = abi.Hix2Mistral5RmsNormAddArgs{
                 .x_va = rk.scratch.moe_latent.va,
                 .add0_va = 0,
@@ -1121,7 +1133,7 @@ pub const Runner = struct {
             const new_ent = &self.graphs.items[self.graphs.items.len - 1];
             active_graph_ent = new_ent;
             for (0..w) |ri| {
-                new_ent.graphs[ri] = try hal.AqlGraph.init(self.allocator, self.device, self.ranks[ri].dev_idx, 128 * 1024);
+                new_ent.graphs[ri] = try hal.AqlGraph.init(self.allocator, self.device, self.ranks[ri].dev_idx, 1024 * 1024);
                 try self.device.beginGraphCapture(self.ranks[ri].q, &new_ent.graphs[ri]);
             }
             capture_sink.?.markCaptureStart(&new_ent.graphs[0]);
@@ -1452,7 +1464,7 @@ pub const Runner = struct {
                         };
                         try self.submitKernel(rk, rk.k.wide_read_rmsnorm, .{ m_tokens, 1, 1 }, .{ 256, 1, 1 }, &wr);
                     }
-                    try self.submitShortcutMoe(blk0.moe.?, sc_in_vas[0..w], x_in_vas[0..w], m_tokens, sh_out_vas[0..w], rt_out_vas[0..w]);
+                    try self.submitShortcutMoe(bi, false, sc_in_vas[0..w], x_in_vas[0..w], m_tokens, sh_out_vas[0..w], rt_out_vas[0..w]);
                     for (self.ranks) |*rk| {
                         const moe_r = rk.w.blocks[bi].moe.?;
                         const ww = abi.Hix2Mistral5WideWriteArgs{
@@ -1657,7 +1669,7 @@ pub const Runner = struct {
             };
             try self.submitKernel(rk, rk.k.rmsnorm_add, .{ m_tokens, 1, 1 }, .{ 256, 1, 1 }, &ffn_rn);
         }
-        try self.submitShortcutMoe(self.ranks[0].w.mtp.?.moe, sc_in_vas[0..w], x_in_vas[0..w], m_tokens, sh_out_vas[0..w], rt_out_vas[0..w]);
+        try self.submitShortcutMoe(0, true, sc_in_vas[0..w], x_in_vas[0..w], m_tokens, sh_out_vas[0..w], rt_out_vas[0..w]);
 
         if (!want_draft) return 0;
 
@@ -1811,7 +1823,7 @@ pub const Runner = struct {
             sh_out_vas[ri] = rk.scratch.moe_shared_out.va;
             rt_out_vas[ri] = rk.scratch.moe_routed_out.va;
         }
-        try self.submitShortcutMoe(self.ranks[0].w.mtp.?.moe, sc_in_vas[0..w], x_in_vas[0..w], 1, sh_out_vas[0..w], rt_out_vas[0..w]);
+        try self.submitShortcutMoe(0, true, sc_in_vas[0..w], x_in_vas[0..w], 1, sh_out_vas[0..w], rt_out_vas[0..w]);
 
         for (self.ranks) |*rk| {
             const mw = rk.w.mtp.?;

@@ -14,6 +14,7 @@ const backend_mod = @import("../backend.zig");
 const api = @import("../../server/openai_anthropic.zig");
 const mm = @import("../../server/multimodal_decode.zig");
 const runner_mod = @import("runner.zig");
+const dsa_kvstream = @import("dsa_kvstream.zig");
 const types = @import("types.zig");
 const weights_mod = @import("weights.zig");
 const prof_mod = @import("../../sched/prof.zig");
@@ -27,6 +28,8 @@ pub const EngineConfig = struct {
     served_model_name: []const u8 = "mistral5-nano",
     kv_mode: types.KvCacheMode = .fp16,
     kv_pool_blocks: u32 = 0,
+    kv_resident_tokens: u32 = 0,
+    enforce_min_safe_ring: bool = true,
     use_mtp: bool = true,
     mtp_swap_order: bool = true,
     enforce_zero_eager_decode: bool = false,
@@ -40,6 +43,10 @@ pub const VramBreakdown = struct {
     scratch_bytes: u64,
     gdp_per_slot_bytes: u64,
     kv_pool_bytes: u64,
+    kv_stream_vram_bytes: u64 = 0,
+    kv_host_bytes: u64 = 0,
+    kv_ring_slots: u32 = 0,
+    kv_stream_active: bool = false,
     kv_pool_blocks: u32,
     kv_per_slot_bytes: u64,
     total_bytes: u64,
@@ -73,6 +80,16 @@ pub fn kvPoolBlockBytesTotal(
 ) u64 {
     const n_dsa_all: u64 = n_dsa + @as(u64, if (has_mtp) 1 else 0);
     return n_dsa_all * (types.kvPoolBlockBytes(kv_mode, mc.head_dim) * 2 + types.kvPoolBlockBytes(kv_mode, mc.dsa_head_dim));
+}
+
+pub fn kvIdxPoolBlockBytesTotal(
+    mc: *const model_config.ModelConfig,
+    n_dsa: u32,
+    has_mtp: bool,
+    kv_mode: types.KvCacheMode,
+) u64 {
+    const n_dsa_all: u64 = n_dsa + @as(u64, if (has_mtp) 1 else 0);
+    return n_dsa_all * types.kvPoolBlockBytes(kv_mode, mc.dsa_head_dim);
 }
 
 pub fn effectivePoolBlocks(max_seq_len: u32, max_active_seqs: usize, kv_pool_blocks: u32) u32 {
@@ -159,8 +176,26 @@ pub fn estimateVramBreakdown(
     const gdp_per = estimateGdpBytesPerSlot(&info.mc, info.n_gdp, info.has_mtp, cfg.max_seq_len, tp_world);
     const sc = estimateScratchBytes(&info.mc, cfg.max_chunk, cfg.max_seq_len, tp_world);
     const pool_blks = effectivePoolBlocks(cfg.max_seq_len, cfg.max_active_seqs, cfg.kv_pool_blocks);
-    const blk_b = kvPoolBlockBytesTotal(&info.mc, info.n_dsa, info.has_mtp, cfg.kv_mode);
-    const pool_bytes = std.mem.alignForward(u64, @as(u64, pool_blks) * blk_b + 65_536, 4096);
+    const n_dsa_all: usize = @as(usize, info.n_dsa) + @as(usize, if (info.has_mtp) 1 else 0);
+    var pool_bytes: u64 = 0;
+    var stream_vram: u64 = 0;
+    var host_bytes: u64 = 0;
+    var ring_slots: u32 = 0;
+    const stream_active = (cfg.kv_resident_tokens > 0);
+    if (!stream_active) {
+        const blk_b = kvPoolBlockBytesTotal(&info.mc, info.n_dsa, info.has_mtp, cfg.kv_mode);
+        pool_bytes = std.mem.alignForward(u64, @as(u64, pool_blks) * blk_b + 65_536, 4096);
+    } else {
+        const idx_b = kvIdxPoolBlockBytesTotal(&info.mc, info.n_dsa, info.has_mtp, cfg.kv_mode);
+        const idx_pool_bytes = std.mem.alignForward(u64, @as(u64, pool_blks) * idx_b + 65_536, 4096);
+        const min_safe = dsa_kvstream.computeMinSafeRingSlots(cfg.max_active_seqs, info.mc.dsa_topk, pool_blks);
+        const n_ring = dsa_kvstream.computeEffectiveRingSlots(cfg.kv_resident_tokens, pool_blks, min_safe, cfg.enforce_min_safe_ring);
+        const plan = dsa_kvstream.planFromParams(info.mc.head_dim, n_dsa_all, cfg.kv_mode, pool_blks, n_ring);
+        pool_bytes = idx_pool_bytes + plan.vram_total_bytes;
+        stream_vram = plan.vram_total_bytes;
+        host_bytes = plan.host_total_bytes;
+        ring_slots = @intCast(n_ring);
+    }
     const kv_tot = gdp_per * @as(u64, cfg.max_active_seqs) + pool_bytes + 8 * 1024 * 1024;
     const wb = info.weights_bytes_per_rank;
     const kv_per_equiv = gdp_per + pool_bytes / @max(@as(u64, 1), cfg.max_active_seqs);
@@ -169,6 +204,10 @@ pub fn estimateVramBreakdown(
         .scratch_bytes = sc,
         .gdp_per_slot_bytes = gdp_per,
         .kv_pool_bytes = pool_bytes,
+        .kv_stream_vram_bytes = stream_vram,
+        .kv_host_bytes = host_bytes,
+        .kv_ring_slots = ring_slots,
+        .kv_stream_active = stream_active,
         .kv_pool_blocks = pool_blks,
         .kv_per_slot_bytes = kv_per_equiv,
         .total_bytes = wb + sc + kv_tot,
@@ -187,12 +226,35 @@ pub fn computePoolBlocksForBudget(
     if (budget_bytes <= overhead) return 0;
     const rem_pool_aligned = (budget_bytes - overhead) & ~@as(u64, 4095);
     if (rem_pool_aligned <= 65_536) return 0;
-    const blk_b = kvPoolBlockBytesTotal(&info.mc, info.n_dsa, info.has_mtp, cfg.kv_mode);
-    if (blk_b == 0) return 0;
-    const fit: u64 = (rem_pool_aligned - 65_536) / blk_b;
     const min_blks: u64 = std.math.divCeil(u32, cfg.max_seq_len, types.KV_BLOCK_SIZE) catch unreachable;
     const max_useful: u64 = min_blks * @as(u64, @max(@as(usize, 1), cfg.max_active_seqs));
-    return @intCast(@min(fit, max_useful));
+    if (cfg.kv_resident_tokens == 0) {
+        const blk_b = kvPoolBlockBytesTotal(&info.mc, info.n_dsa, info.has_mtp, cfg.kv_mode);
+        if (blk_b == 0) return 0;
+        const fit: u64 = (rem_pool_aligned - 65_536) / blk_b;
+        return @intCast(@min(fit, max_useful));
+    }
+
+    const n_dsa_all: usize = @as(usize, info.n_dsa) + @as(usize, if (info.has_mtp) 1 else 0);
+    const min_safe = dsa_kvstream.computeMinSafeRingSlots(cfg.max_active_seqs, info.mc.dsa_topk, @intCast(max_useful));
+    const n_ring = dsa_kvstream.computeEffectiveRingSlots(cfg.kv_resident_tokens, @intCast(max_useful), min_safe, cfg.enforce_min_safe_ring);
+    const ring_plan = dsa_kvstream.planFromParams(info.mc.head_dim, n_dsa_all, cfg.kv_mode, 1, n_ring);
+    const stream_fixed = 65_536 + ring_plan.vram_total_bytes + 4096;
+    if (rem_pool_aligned <= stream_fixed) return 0;
+    const idx_blk_b = kvIdxPoolBlockBytesTotal(&info.mc, info.n_dsa, info.has_mtp, cfg.kv_mode);
+    const map_per_blk: u64 = @as(u64, n_dsa_all) * @sizeOf(i32);
+    const per_blk_vram = idx_blk_b + map_per_blk;
+    if (per_blk_vram == 0) return 0;
+    const vram_fit: u64 = (rem_pool_aligned - stream_fixed) / per_blk_vram;
+
+    var host_fit: u64 = max_useful;
+    if (dsa_kvstream.readLinuxMemAvailableBytes()) |avail_ram| {
+        const headroom: u64 = @min(avail_ram / 4, 16 * 1024 * 1024 * 1024);
+        const host_per_rank_budget: u64 = (avail_ram -| headroom) / @max(@as(u64, 1), tp_world);
+        const host_per_blk: u64 = @as(u64, n_dsa_all) * dsa_kvstream.blockPairBytes(info.mc.head_dim, cfg.kv_mode);
+        if (host_per_blk > 0) host_fit = host_per_rank_budget / host_per_blk;
+    }
+    return @intCast(@min(@min(vram_fit, host_fit), max_useful));
 }
 
 const Waiting = struct {
@@ -264,7 +326,7 @@ pub const Mistral5Engine = struct {
         const k_budget: usize = if (cfg.kv_vram_budget > 0)
             cfg.kv_vram_budget
         else
-            @intCast(br.gdp_per_slot_bytes * cfg.max_active_seqs + br.kv_pool_bytes + 8 * 1024 * 1024);
+            @intCast(br.gdp_per_slot_bytes * cfg.max_active_seqs + (br.kv_pool_bytes - br.kv_stream_vram_bytes) + 8 * 1024 * 1024);
 
         const eng = try allocator.create(Mistral5Engine);
         errdefer allocator.destroy(eng);
@@ -282,6 +344,9 @@ pub const Mistral5Engine = struct {
             cfg.max_seq_len,
             cfg.kv_mode,
             cfg.kv_pool_blocks,
+            cfg.kv_resident_tokens,
+            cfg.max_active_seqs,
+            cfg.enforce_min_safe_ring,
             w_budget,
             s_budget,
             k_budget,
@@ -326,6 +391,16 @@ pub const Mistral5Engine = struct {
     }
 
     pub fn deinit(self: *Mistral5Engine) void {
+        if (self.rn.ranks.len > 0) {
+            if (self.rn.ranks[0].dsa_kv_stream) |*ds| {
+                if (ds.snapshotStats()) |st| {
+                    std.debug.print(
+                        "[hix2-mistral5] dsa_kvstream rank0: slots={d}/{d} lookups={d} hits={d} misses={d} placed={d} hit_rate={d:.4} overflow={} max_ws_blocks={d}\n",
+                        .{ ds.cfg.n_ring_slots, ds.cfg.n_host_blocks, st.total_lookups, st.total_hits, st.total_misses, st.total_placed, st.hitRate(), st.any_overflow, st.max_working_set_blocks },
+                    );
+                } else |_| {}
+            }
+        }
         if (self.prof) |p| {
             p.deinit(true);
             self.prof = null;
@@ -837,6 +912,14 @@ pub const Mistral5Engine = struct {
     pub fn formatProfileJson(self: *const Mistral5Engine, allocator: std.mem.Allocator) !?[]u8 {
         const p = self.prof orelse return null;
         return try p.formatJsonAlloc(allocator);
+    }
+
+    pub fn snapshotKvStreamStats(self: *Mistral5Engine) !?dsa_kvstream.Stats {
+        if (self.rn.ranks.len == 0) return null;
+        if (self.rn.ranks[0].dsa_kv_stream) |*ds| {
+            return try ds.snapshotStats();
+        }
+        return null;
     }
 
     pub fn profSessionOpaque(self: *const Mistral5Engine) ?*anyopaque {

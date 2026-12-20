@@ -756,6 +756,8 @@ fn buildAllHipModulesForArch(
         .{ .name = "hix2_mistral5_dsa_mqa_reduce_f16", .max_vgprs = "32", .forbid_insns = &.{"flat_load_|flat_store_"} },
         .{ .name = "hix2_mistral5_dsa_mqa_prefill_f16", .max_vgprs = "48", .forbid_insns = &.{"flat_load_|flat_store_"} },
         .{ .name = "hix2_mistral5_dsa_mqa_prefill_i8", .max_vgprs = "64", .forbid_insns = &.{"flat_load_|flat_store_"} },
+        .{ .name = "hix2_mistral5_dsa_kv_resolve_meta", .max_vgprs = "64", .forbid_insns = &.{"flat_load_|flat_store_"} },
+        .{ .name = "hix2_mistral5_dsa_kv_copy_misses", .max_vgprs = "32", .forbid_insns = &.{"flat_load_|flat_store_"} },
         .{ .name = "hix2_mistral5_sigmoid_topk_route", .max_vgprs = "32", .forbid_insns = &.{"flat_load_|flat_store_"} },
         .{ .name = "hix2_mistral5_mxfp_moe_sort_1cta", .max_vgprs = "32", .forbid_insns = &.{"flat_load_|flat_store_"} },
         .{ .name = "hix2_mistral5_moe_weighted_reduce_f16", .max_vgprs = "32", .forbid_insns = &.{"flat_load_|flat_store_"} },

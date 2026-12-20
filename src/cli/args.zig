@@ -948,8 +948,8 @@ pub fn printUsage(cmd: Command, out: anytype) !void {
             \\  --gpu-memory-utilization <f>      Fraction of GPU VRAM for auto-sizing (default: 0.90)
             \\  --ram-budget-mb <n>               Host RAM offload MiB (Inkling2/Qwen4; required >0 with --spill-dir for KV disk spill, default: 0)
             \\  --moe-offload-pct <0..100>        Percentage of routed MoE experts to offload from VRAM (default: auto)
-            \\  --kv-resident <tokens>            Qwen4 QSA VRAM KV ring tokens/layer (0=off, host-authoritative streaming when >0)
-            \\  --kv-host-tokens <tokens>         Qwen4 QSA host pinned KV mirror token capacity (0=auto, default: 0)
+            \\  --kv-resident <tokens>            VRAM KV ring tokens/layer for Qwen4 QSA / Mistral-5 DSA (0=all-VRAM, host-authoritative streaming when >0)
+            \\  --kv-host-tokens <tokens>         Host pinned KV mirror token capacity for Qwen4 QSA / Mistral-5 DSA (0=auto, default: 0)
             \\  --spill-dir <dir>                 Disk spill directory (Inkling2/Qwen4; unsupported on lfm3_omni)
             \\  --speculator <auto|mtp|dflash2|dspark|solospec|none>
             \\                                    Speculative decoding mode (default: auto)

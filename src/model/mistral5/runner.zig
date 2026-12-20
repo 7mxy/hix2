@@ -13,11 +13,13 @@ const model_config = @import("../../loader/model_config.zig");
 const tp_group_mod = @import("../../sched/p2p_tp.zig");
 const dense_gemm = @import("../dense_gemm.zig");
 const cfgm = @import("config.zig");
+const dsa_kvstream = @import("dsa_kvstream.zig");
 const types = @import("types.zig");
 const weights = @import("weights.zig");
 
 const Arena = arena_mod.VramArena;
 const pipe_opts: hal.DispatchOpts = .{ .flush_doorbell = false };
+const q_sys: hal.DispatchOpts = .{ .barrier = true, .acquire = .system, .release = .system, .flush_doorbell = false };
 const MAX_DSA_SPLITS: u32 = 16;
 const MAX_LOGIT_ROWS: u32 = 16;
 const MAX_DECODE_M: u32 = 16;
@@ -240,6 +242,7 @@ pub const RankState = struct {
     kv_pool_k: []u64,
     kv_pool_v: []u64,
     kv_pool_idx_k: []u64,
+    dsa_kv_stream: ?dsa_kvstream.DsaKvStream = null,
     is_rdna2: bool,
     cu_count: u32,
 };
@@ -401,6 +404,8 @@ pub const Runner = struct {
     max_seq_len: u32,
     kv_mode: types.KvCacheMode = .fp16,
     kv_pool_blocks: u32 = 0,
+    kv_resident_tokens: u32 = 0,
+    enforce_min_safe_ring: bool = true,
     free_blocks: std.ArrayList(u32) = .empty,
     enforce_zero_eager_decode: bool = false,
     graphs: std.ArrayList(GraphEntry) = .empty,
@@ -419,6 +424,9 @@ pub const Runner = struct {
         max_seq_len: u32,
         kv_mode: types.KvCacheMode,
         kv_pool_blocks_in: u32,
+        kv_resident_tokens: u32,
+        max_active_seqs: usize,
+        enforce_min_safe_ring: bool,
         weights_vram_budget: usize,
         scratch_vram_budget: usize,
         kv_vram_budget: usize,
@@ -458,6 +466,8 @@ pub const Runner = struct {
             .max_seq_len = max_seq_len,
             .kv_mode = kv_mode,
             .kv_pool_blocks = pool_blocks,
+            .kv_resident_tokens = kv_resident_tokens,
+            .enforce_min_safe_ring = enforce_min_safe_ring,
             .free_blocks = free_blocks,
         };
         errdefer {
@@ -465,6 +475,7 @@ pub const Runner = struct {
                 device.freeSignal(@intCast(ri), res.sigs[ri]);
             }
             for (0..init_cnt) |ri| {
+                if (ranks[ri].dsa_kv_stream) |*ds| ds.deinit();
                 allocator.free(ranks[ri].kv_pool_k);
                 allocator.free(ranks[ri].kv_pool_v);
                 allocator.free(ranks[ri].kv_pool_idx_k);
@@ -476,6 +487,11 @@ pub const Runner = struct {
             }
             allocator.free(ranks);
         }
+
+        const n_ring_slots: usize = if (kv_resident_tokens > 0) blk_rs: {
+            const min_safe = dsa_kvstream.computeMinSafeRingSlots(@max(@as(usize, 1), max_active_seqs), mc.dsa_topk, pool_blocks);
+            break :blk_rs dsa_kvstream.computeEffectiveRingSlots(kv_resident_tokens, pool_blocks, min_safe, enforce_min_safe_ring);
+        } else 0;
 
         for (0..tp_world) |ri| {
             const dev_i: u32 = @intCast(ri);
@@ -502,10 +518,28 @@ pub const Runner = struct {
             const kv_blk_b = types.kvPoolBlockBytes(kv_mode, mc.head_dim);
             const idx_blk_b = types.kvPoolBlockBytes(kv_mode, mc.dsa_head_dim);
             for (0..n_dsa_all) |li| {
-                pool_k[li] = (try akv.alloc(@as(usize, pool_blocks) * kv_blk_b, 256)).va;
-                pool_v[li] = (try akv.alloc(@as(usize, pool_blocks) * kv_blk_b, 256)).va;
+                if (kv_resident_tokens == 0) {
+                    pool_k[li] = (try akv.alloc(@as(usize, pool_blocks) * kv_blk_b, 256)).va;
+                    pool_v[li] = (try akv.alloc(@as(usize, pool_blocks) * kv_blk_b, 256)).va;
+                } else {
+                    pool_k[li] = 0;
+                    pool_v[li] = 0;
+                }
                 pool_ik[li] = (try akv.alloc(@as(usize, pool_blocks) * idx_blk_b, 256)).va;
             }
+            const dsa_stream_opt: ?dsa_kvstream.DsaKvStream = if (kv_resident_tokens > 0)
+                try dsa_kvstream.DsaKvStream.init(allocator, device, .{
+                    .dev_idx = dev_i,
+                    .num_layers = n_dsa_all,
+                    .head_dim = mc.head_dim,
+                    .kv_mode = kv_mode,
+                    .n_host_blocks = pool_blocks,
+                    .n_ring_slots = n_ring_slots,
+                    .max_items = @max(@as(usize, 16), max_active_seqs),
+                    .vram_kind = mem_kind,
+                })
+            else
+                null;
 
             ranks[ri] = .{
                 .rank = @intCast(ri),
@@ -520,6 +554,7 @@ pub const Runner = struct {
                 .kv_pool_k = pool_k,
                 .kv_pool_v = pool_v,
                 .kv_pool_idx_k = pool_ik,
+                .dsa_kv_stream = dsa_stream_opt,
                 .is_rdna2 = device.gfxTarget(dev_i) < 110000,
                 .cu_count = dense_gemm.cuCountForDevice(device, dev_i),
             };
@@ -547,6 +582,7 @@ pub const Runner = struct {
         if (self.tp_group) |*tp| tp.deinit();
         for (self.ranks, 0..) |*rk, ri| {
             self.device.freeSignal(rk.dev_idx, self.sigs[ri]);
+            if (rk.dsa_kv_stream) |*ds| ds.deinit();
             self.allocator.free(rk.kv_pool_k);
             self.allocator.free(rk.kv_pool_v);
             self.allocator.free(rk.kv_pool_idx_k);
@@ -607,6 +643,43 @@ pub const Runner = struct {
 
     fn submitKernel(self: *Runner, rk: *RankState, kern: hal.KernelDesc, grid: [3]u32, block: [3]u32, args: anytype) !void {
         try self.device.submitKernelEx(rk.q, kern, grid, block, 0, std.mem.asBytes(args), null, pipe_opts);
+    }
+
+    fn submitKernelSys(self: *Runner, rk: *RankState, kern: hal.KernelDesc, grid: [3]u32, block: [3]u32, args: anytype) !void {
+        try self.device.submitKernelEx(rk.q, kern, grid, block, 0, std.mem.asBytes(args), null, q_sys);
+    }
+
+    fn writeResolveItemsForRank(
+        rk: *RankState,
+        seqs: []const *types.SeqSlot,
+        toks_per_seq: []const []const u32,
+        is_decode: bool,
+    ) !void {
+        const ds = if (rk.dsa_kv_stream) |*s| s else return;
+        const mc0 = &rk.w.mc;
+        var items_buf: [16]abi.Hix2Mistral5DsaKvResolveItem = undefined;
+        if (seqs.len > items_buf.len) return error.TooManyResolveItems;
+        var t_off: u32 = 0;
+        for (seqs, toks_per_seq, 0..) |sl, ts, si| {
+            const sm: u32 = @intCast(ts.len);
+            const eff_end = sl.pos + sm;
+            const need_sparse = (eff_end > mc0.dsa_topk);
+            const topk_va: u64 = if (need_sparse)
+                (rk.scratch.dsa_topk_ids.va + @as(u64, t_off) * mc0.dsa_topk * 4)
+            else
+                0;
+            items_buf[si] = .{
+                .block_table_va = sl.ranks[rk.rank].block_table_va,
+                .topk_ids_va = topk_va,
+                .pos_ptr_va = if (is_decode) sl.ranks[rk.rank].pos_gpu_va else 0,
+                .pos_start = sl.pos,
+                .m_tokens = sm,
+                .topk = mc0.dsa_topk,
+                .pad0 = 0,
+            };
+            t_off += sm;
+        }
+        try ds.writeResolveItems(items_buf[0..seqs.len]);
     }
 
     fn submitF16Mat(self: *Runner, rk: *RankState, m: types.F16Mat, x_va: u64, out_va: u64, m_tokens: u32, out_f32: bool) !void {
@@ -801,7 +874,6 @@ pub const Runner = struct {
         try self.submitKernel(rk, rk.k.layernorm, .{ m_tokens, 1, 1 }, .{ 256, 1, 1 }, &k_ln);
         try self.submitF16Mat(rk, dsa.idx_weights_proj, x_in_va, rk.scratch.dsa_idx_w.va, m_tokens, false);
 
-        var tok_off: u32 = 0;
         const attn_scale: f32 = 1.0 / @sqrt(@as(f32, @floatFromInt(hd)));
         const idx_scale: f32 = 1.0 / @sqrt(@as(f32, @floatFromInt(idx_hd * idx_nh)));
         const pool_idx: usize = if (is_mtp) rk.w.n_dsa else dsa_idx;
@@ -814,20 +886,37 @@ pub const Runner = struct {
         const k_scores = if (is_i8) rk.k.dsa_idx_scores_i8 else rk.k.dsa_idx_scores;
         const k_mqa_dec = if (is_i8) rk.k.dsa_mqa_decode_splitk_i8 else rk.k.dsa_mqa_decode_splitk;
         const k_mqa_pf = if (is_i8) rk.k.dsa_mqa_prefill_i8 else rk.k.dsa_mqa_prefill;
+        const ds_opt: ?*const dsa_kvstream.DsaKvStream = if (rk.dsa_kv_stream) |*ds| ds else null;
 
-        for (seqs, toks_per_seq) |sl, ts| {
-            const st = &sl.ranks[rk.rank];
+        const commit_opts: hal.DispatchOpts = if (ds_opt != null) q_sys else pipe_opts;
+        const commit_k_va = if (ds_opt) |ds| ds.hostLayerVa(pool_idx) else kv_k_va;
+        const commit_v_va = if (ds_opt != null) @as(u64, 0) else kv_v_va;
+        const commit_ring_va = if (ds_opt) |ds| ds.ringLayerVa(pool_idx) else @as(u64, 0);
+        const commit_res_va = if (ds_opt) |ds| ds.resVa(pool_idx) else @as(u64, 0);
+
+        const mqa_k_va = if (ds_opt) |ds| ds.ringLayerVa(pool_idx) else kv_k_va;
+        const mqa_v_va = if (ds_opt != null) @as(u64, 0) else kv_v_va;
+        const mqa_host_va = if (ds_opt) |ds| ds.hostLayerVa(pool_idx) else @as(u64, 0);
+        const mqa_res_va = commit_res_va;
+
+        var tok_offs: [16]u32 = undefined;
+        var tok_cursor: u32 = 0;
+        for (seqs, toks_per_seq, 0..) |sl, ts, si| {
             const sm: u32 = @intCast(ts.len);
+            if (si < tok_offs.len) tok_offs[si] = tok_cursor;
+            const st = &sl.ranks[rk.rank];
 
             const kvc = abi.Hix2Mistral5DsaKvCommitArgs{
-                .k_in_va = rk.scratch.dsa_k.va + @as(u64, tok_off) * hd * 2,
-                .v_in_va = rk.scratch.dsa_v.va + @as(u64, tok_off) * hd * 2,
-                .idx_k_in_va = rk.scratch.dsa_idx_k.va + @as(u64, tok_off) * idx_hd * 2,
-                .k_cache_va = kv_k_va,
-                .v_cache_va = kv_v_va,
+                .k_in_va = rk.scratch.dsa_k.va + @as(u64, tok_cursor) * hd * 2,
+                .v_in_va = rk.scratch.dsa_v.va + @as(u64, tok_cursor) * hd * 2,
+                .idx_k_in_va = rk.scratch.dsa_idx_k.va + @as(u64, tok_cursor) * idx_hd * 2,
+                .k_cache_va = commit_k_va,
+                .v_cache_va = commit_v_va,
                 .idx_k_cache_va = kv_ik_va,
                 .pos_ptr_va = st.pos_gpu_va,
                 .block_table_va = st.block_table_va,
+                .ring_kv_va = commit_ring_va,
+                .res_va = commit_res_va,
                 .m_tokens = sm,
                 .head_dim = hd,
                 .idx_dim = idx_hd,
@@ -835,11 +924,11 @@ pub const Runner = struct {
                 .kv_mode = kv_mode_u32,
                 .pos_imm = sl.pos,
             };
-            try self.submitKernel(rk, k_commit, .{ sm, (hd + 255) / 256, 1 }, .{ 256, 1, 1 }, &kvc);
+            try self.device.submitKernelEx(rk.q, k_commit, .{ sm, (hd + 255) / 256, 1 }, .{ 256, 1, 1 }, 0, std.mem.asBytes(&kvc), null, commit_opts);
 
             const eff_end = sl.pos + sm;
             const need_sparse = (eff_end > mc.dsa_topk);
-            const topk_va: u64 = if (need_sparse) (rk.scratch.dsa_topk_ids.va + @as(u64, tok_off) * mc.dsa_topk * 4) else 0;
+            const topk_va: u64 = if (need_sparse) (rk.scratch.dsa_topk_ids.va + @as(u64, tok_cursor) * mc.dsa_topk * 4) else 0;
             if (need_sparse) {
                 const stride = if (is_decode) @min(self.max_seq_len, std.mem.alignForward(u32, eff_end, 4096)) else eff_end;
                 var off: u32 = 0;
@@ -847,8 +936,8 @@ pub const Runner = struct {
                     const bm = @min(DSA_IDX_BATCH, sm - off);
                     const idx_q_start_ptr: u64 = if (is_decode and off == 0) st.pos_gpu_va else 0;
                     const sc_a = abi.Hix2Mistral5DsaIdxScoresArgs{
-                        .q_idx_va = rk.scratch.dsa_idx_q.va + @as(u64, tok_off + off) * idx_nh * idx_hd * 2,
-                        .w_proj_va = rk.scratch.dsa_idx_w.va + @as(u64, tok_off + off) * idx_nh * 2,
+                        .q_idx_va = rk.scratch.dsa_idx_q.va + @as(u64, tok_cursor + off) * idx_nh * idx_hd * 2,
+                        .w_proj_va = rk.scratch.dsa_idx_w.va + @as(u64, tok_cursor + off) * idx_nh * 2,
                         .k_idx_cache_va = kv_ik_va,
                         .scores_out_va = rk.scratch.dsa_idx_scores.va,
                         .q_start_ptr_va = idx_q_start_ptr,
@@ -876,18 +965,63 @@ pub const Runner = struct {
                     off += bm;
                 }
             }
+            tok_cursor += sm;
+        }
+
+        if (ds_opt) |ds| {
+            const r_a = abi.Hix2Mistral5DsaKvResolveArgs{
+                .items_va = ds.resolveItemsVa(),
+                .res_va = ds.resVa(pool_idx),
+                .slot_block_va = ds.slotBlockVa(pool_idx),
+                .slot_state_va = ds.slotStateVa(pool_idx),
+                .ctl_va = ds.ctlVa(pool_idx),
+                .miss_block_va = ds.missBlockVa(pool_idx),
+                .miss_slot_va = ds.missSlotVa(pool_idx),
+                .n_items = @intCast(seqs.len),
+                .n_blocks = @intCast(ds.cfg.n_host_blocks),
+                .n_slots = @intCast(ds.cfg.n_ring_slots),
+                .pad0 = 0,
+            };
+            try self.submitKernelSys(rk, rk.k.dsa_kv_resolve_meta, .{ 1, 1, 1 }, .{ 1024, 1, 1 }, &r_a);
+
+            const copy_ctas: u32 = @min(@as(u32, @intCast(ds.cfg.n_ring_slots)), 64);
+            const c_a = abi.Hix2Mistral5DsaKvCopyMissesArgs{
+                .ctl_va = ds.ctlVa(pool_idx),
+                .miss_block_va = ds.missBlockVa(pool_idx),
+                .miss_slot_va = ds.missSlotVa(pool_idx),
+                .host_kv_va = ds.hostLayerVa(pool_idx),
+                .ring_kv_va = ds.ringLayerVa(pool_idx),
+                .kv_block_bytes = ds.kvBlockHalfBytes(),
+                .n_blocks = @intCast(ds.cfg.n_host_blocks),
+                .n_slots = @intCast(ds.cfg.n_ring_slots),
+                .pad0 = 0,
+            };
+            try self.submitKernelSys(rk, rk.k.dsa_kv_copy_misses, .{ copy_ctas, 1, 1 }, .{ 256, 1, 1 }, &c_a);
+        }
+
+        for (seqs, toks_per_seq, 0..) |sl, ts, si| {
+            const st = &sl.ranks[rk.rank];
+            const sm: u32 = @intCast(ts.len);
+            const seq_tok_off: u32 = tok_offs[si];
+            const eff_end = sl.pos + sm;
+            const topk_va: u64 = if (eff_end > mc.dsa_topk)
+                (rk.scratch.dsa_topk_ids.va + @as(u64, seq_tok_off) * mc.dsa_topk * 4)
+            else
+                0;
 
             if (is_decode and sm <= MAX_DECODE_M) {
                 const splits: u32 = MAX_DSA_SPLITS;
                 const dec_a = abi.Hix2Mistral5DsaMqaDecodeArgs{
-                    .q_va = rk.scratch.dsa_q.va + @as(u64, tok_off) * dsa.n_q_local * hd * 2,
-                    .k_cache_va = kv_k_va,
-                    .v_cache_va = kv_v_va,
+                    .q_va = rk.scratch.dsa_q.va + @as(u64, seq_tok_off) * dsa.n_q_local * hd * 2,
+                    .k_cache_va = mqa_k_va,
+                    .v_cache_va = mqa_v_va,
                     .topk_ids_va = topk_va,
                     .pos_ptr_va = st.pos_gpu_va,
                     .partial_va = rk.scratch.dsa_partial.va,
                     .lse_va = rk.scratch.dsa_lse.va,
                     .block_table_va = st.block_table_va,
+                    .host_kv_va = mqa_host_va,
+                    .res_va = mqa_res_va,
                     .m_tokens = sm,
                     .n_q_heads = dsa.n_q_local,
                     .head_dim = hd,
@@ -897,11 +1031,11 @@ pub const Runner = struct {
                     .pos_imm = sl.pos,
                     .kv_mode = kv_mode_u32,
                 };
-                try self.submitKernel(rk, k_mqa_dec, .{ dsa.n_q_local, splits, sm }, .{ 64, 1, 1 }, &dec_a);
+                try self.device.submitKernelEx(rk.q, k_mqa_dec, .{ dsa.n_q_local, splits, sm }, .{ 64, 1, 1 }, 0, std.mem.asBytes(&dec_a), null, commit_opts);
                 const red_a = abi.Hix2Mistral5DsaMqaReduceArgs{
                     .partial_va = rk.scratch.dsa_partial.va,
                     .lse_va = rk.scratch.dsa_lse.va,
-                    .out_va = rk.scratch.dsa_attn_out.va + @as(u64, tok_off) * dsa.n_q_local * hd * 2,
+                    .out_va = rk.scratch.dsa_attn_out.va + @as(u64, seq_tok_off) * dsa.n_q_local * hd * 2,
                     .m_tokens = sm,
                     .n_q_heads = dsa.n_q_local,
                     .head_dim = hd,
@@ -910,12 +1044,14 @@ pub const Runner = struct {
                 try self.submitKernel(rk, rk.k.dsa_mqa_reduce, .{ dsa.n_q_local, sm, 1 }, .{ 256, 1, 1 }, &red_a);
             } else {
                 const pf_a = abi.Hix2Mistral5DsaMqaPrefillArgs{
-                    .q_va = rk.scratch.dsa_q.va + @as(u64, tok_off) * dsa.n_q_local * hd * 2,
-                    .k_cache_va = kv_k_va,
-                    .v_cache_va = kv_v_va,
+                    .q_va = rk.scratch.dsa_q.va + @as(u64, seq_tok_off) * dsa.n_q_local * hd * 2,
+                    .k_cache_va = mqa_k_va,
+                    .v_cache_va = mqa_v_va,
                     .topk_ids_va = topk_va,
-                    .out_va = rk.scratch.dsa_attn_out.va + @as(u64, tok_off) * dsa.n_q_local * hd * 2,
+                    .out_va = rk.scratch.dsa_attn_out.va + @as(u64, seq_tok_off) * dsa.n_q_local * hd * 2,
                     .block_table_va = st.block_table_va,
+                    .host_kv_va = mqa_host_va,
+                    .res_va = mqa_res_va,
                     .m_tokens = sm,
                     .q_start_pos = sl.pos,
                     .n_q_heads = dsa.n_q_local,
@@ -924,9 +1060,8 @@ pub const Runner = struct {
                     .scale = attn_scale,
                     .kv_mode = kv_mode_u32,
                 };
-                try self.submitKernel(rk, k_mqa_pf, .{ (dsa.n_q_local + 3) / 4, sm, 1 }, .{ 128, 1, 1 }, &pf_a);
+                try self.device.submitKernelEx(rk.q, k_mqa_pf, .{ (dsa.n_q_local + 3) / 4, sm, 1 }, .{ 128, 1, 1 }, 0, std.mem.asBytes(&pf_a), null, commit_opts);
             }
-            tok_off += sm;
         }
         try self.submitMat(rk, dsa.wo, rk.scratch.dsa_attn_out.va, out_va, m_tokens, dsa.wo_col_off, false);
     }
@@ -1353,13 +1488,14 @@ pub const Runner = struct {
             try self.ensureSeqBlocks(sl, sl.pos + @as(u32, @intCast(ts.len)));
         }
 
-        // Upload tokens and pos_gpu per sequence before graph capture/replay
+        // Upload tokens, pos_gpu, and streaming resolve items before graph capture/replay
         for (self.ranks) |*rk| {
             try self.device.copyH2D(rk.arena_scratch.buf, rk.scratch.tok_ids.offset, std.mem.sliceAsBytes(flat_slice));
             for (seqs) |sl| {
                 const st = &sl.ranks[rk.rank];
                 try self.device.copyH2D(rk.arena_kv.buf, st.pos_gpu_va - rk.arena_kv.buf.va, std.mem.asBytes(&sl.pos));
             }
+            try writeResolveItemsForRank(rk, seqs, toks_per_seq, is_decode);
         }
 
         var active_graph_ent: ?*GraphEntry = null;
@@ -2009,6 +2145,7 @@ pub const Runner = struct {
             const st = &slot.ranks[ri];
             try self.device.copyH2D(rk.arena_scratch.buf, rk.scratch.tok_ids.offset, std.mem.sliceAsBytes(toks));
             try self.device.copyH2D(rk.arena_kv.buf, st.pos_gpu_va - rk.arena_kv.buf.va, std.mem.asBytes(&slot.pos));
+            try writeResolveItemsForRank(rk, &seq_arr, &t_slice, m_tokens <= 4);
 
             if (use_pending_h_at_0) {
                 try self.device.submitCopyAsync(rk.q, rk.scratch.mtp_h_scratch.va, st.mtp_pending_h_va, @as(usize, H) * 2, null);
@@ -2167,6 +2304,7 @@ pub const Runner = struct {
             const st = &slot.ranks[ri];
             try self.device.copyH2D(rk.arena_scratch.buf, rk.scratch.tok_ids.offset, std.mem.sliceAsBytes(&toks));
             try self.device.copyH2D(rk.arena_kv.buf, st.pos_gpu_va - rk.arena_kv.buf.va, std.mem.asBytes(&slot.pos));
+            try writeResolveItemsForRank(rk, &seq_arr, &t_slice, true);
 
             // 1) Load unnormalized wide readout of last base hidden state into x_in[0]
             if (from_pending_h) {

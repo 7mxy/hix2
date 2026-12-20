@@ -7,6 +7,7 @@ const hal = @import("../../hal/hal.zig");
 const arena_mod = @import("../../mem/arena.zig");
 const hi2_v6 = @import("../../loader/hi2_v6.zig");
 const hi2_blob = @import("../../loader/hi2_blob.zig");
+const dsa_kvstream = @import("dsa_kvstream.zig");
 const types = @import("types.zig");
 
 const nowNs = util.common.nowNs;
@@ -370,6 +371,8 @@ pub fn runBenchMistral5Kernels(
                 .topk_ids_va = tk_d.va,
                 .out_va = out_d.va,
                 .block_table_va = 0,
+                .host_kv_va = 0,
+                .res_va = 0,
                 .m_tokens = m,
                 .q_start_pos = max_ctx - m,
                 .n_q_heads = M5Tp4.dsa_qh,
@@ -462,7 +465,7 @@ pub fn runBenchMistral5Kernels(
                 const fill_a = abi.Hix2Mistral5DsaKvCommitArgs{
                     .k_in_va = k_in_d.va, .v_in_va = v_in_d.va, .idx_k_in_va = ik_in_d.va,
                     .k_cache_va = md.kc, .v_cache_va = md.vc, .idx_k_cache_va = md.ikc,
-                    .pos_ptr_va = 0, .block_table_va = bt_d.va,
+                    .pos_ptr_va = 0, .block_table_va = bt_d.va, .ring_kv_va = 0, .res_va = 0,
                     .m_tokens = max_m, .head_dim = M5Tp4.dsa_hd, .idx_dim = M5Tp4.idx_hd,
                     .max_seq_len = max_ctx, .kv_mode = kv_mode_u32, .pos_imm = fill_pos,
                 };
@@ -471,7 +474,7 @@ pub fn runBenchMistral5Kernels(
             const com_a = abi.Hix2Mistral5DsaKvCommitArgs{
                 .k_in_va = k_in_d.va, .v_in_va = v_in_d.va, .idx_k_in_va = ik_in_d.va,
                 .k_cache_va = md.kc, .v_cache_va = md.vc, .idx_k_cache_va = md.ikc,
-                .pos_ptr_va = 0, .block_table_va = bt_d.va,
+                .pos_ptr_va = 0, .block_table_va = bt_d.va, .ring_kv_va = 0, .res_va = 0,
                 .m_tokens = max_m, .head_dim = M5Tp4.dsa_hd, .idx_dim = M5Tp4.idx_hd,
                 .max_seq_len = max_ctx, .kv_mode = kv_mode_u32, .pos_imm = max_ctx - max_m,
             };
@@ -490,6 +493,7 @@ pub fn runBenchMistral5Kernels(
             const dec_a = abi.Hix2Mistral5DsaMqaDecodeArgs{
                 .q_va = q_d.va, .k_cache_va = md.kc, .v_cache_va = md.vc, .topk_ids_va = tk_d.va,
                 .pos_ptr_va = 0, .partial_va = part_d.va, .lse_va = lse_d.va, .block_table_va = bt_d.va,
+                .host_kv_va = 0, .res_va = 0,
                 .m_tokens = 1, .n_q_heads = M5Tp4.dsa_qh, .head_dim = M5Tp4.dsa_hd, .num_splits = 16,
                 .topk = M5Tp4.dsa_topk, .scale = attn_scale, .pos_imm = max_ctx - 1, .kv_mode = kv_mode_u32,
             };
@@ -498,7 +502,8 @@ pub fn runBenchMistral5Kernels(
             }});
             const pf_a = abi.Hix2Mistral5DsaMqaPrefillArgs{
                 .q_va = q_d.va, .k_cache_va = md.kc, .v_cache_va = md.vc, .topk_ids_va = tk_d.va,
-                .out_va = out_d.va, .block_table_va = bt_d.va, .m_tokens = max_m, .q_start_pos = max_ctx - max_m,
+                .out_va = out_d.va, .block_table_va = bt_d.va, .host_kv_va = 0, .res_va = 0,
+                .m_tokens = max_m, .q_start_pos = max_ctx - max_m,
                 .n_q_heads = M5Tp4.dsa_qh, .head_dim = M5Tp4.dsa_hd, .topk = M5Tp4.dsa_topk,
                 .scale = attn_scale, .kv_mode = kv_mode_u32,
             };
@@ -510,6 +515,103 @@ pub fn runBenchMistral5Kernels(
             try printLine(out, try std.fmt.bufPrint(&eb, "{s} idx_score bm=32 ", .{md.name}), st_sc, "");
             try printLine(out, try std.fmt.bufPrint(&eb, "{s} mqa_dec   m=1   ", .{md.name}), st_dec, "");
             try printLine(out, try std.fmt.bufPrint(&eb, "{s} mqa_pf    m=1024", .{md.name}), st_pf, "");
+        }
+
+        // 2c) DSA KVStream (resolve_meta + copy_misses + ring MQA decode @ 100% hit vs cold miss)
+        try out.print("\n[2c. DSA KVStream Resolve + CopyMisses + Ring Decode (ctx=131072, topk=2048)]\n", .{});
+        for ([_]types.KvCacheMode{ .fp16, .int8_per32 }) |kv_m| {
+            const s_blks: usize = max_ctx / types.KV_BLOCK_SIZE;
+            var ds = try dsa_kvstream.DsaKvStream.init(allocator, device, .{
+                .dev_idx = 0,
+                .num_layers = 1,
+                .head_dim = M5Tp4.dsa_hd,
+                .kv_mode = kv_m,
+                .n_host_blocks = s_blks,
+                .n_ring_slots = 4096,
+                .max_items = 1,
+                .vram_kind = mem_kind,
+            });
+            defer ds.deinit();
+            const kv_mode_u32: u32 = if (kv_m == .int8_per32) abi.HIX2_M5_KV_MODE_INT8_PER32 else abi.HIX2_M5_KV_MODE_FP16;
+            const com_s = abi.Hix2Mistral5DsaKvCommitArgs{
+                .k_in_va = k_in_d.va, .v_in_va = v_in_d.va, .idx_k_in_va = 0,
+                .k_cache_va = ds.hostLayerVa(0), .v_cache_va = 0, .idx_k_cache_va = 0,
+                .pos_ptr_va = 0, .block_table_va = bt_d.va, .ring_kv_va = ds.ringLayerVa(0), .res_va = ds.resVa(0),
+                .m_tokens = max_m, .head_dim = M5Tp4.dsa_hd, .idx_dim = M5Tp4.idx_hd,
+                .max_seq_len = max_ctx, .kv_mode = kv_mode_u32, .pos_imm = 0,
+            };
+            const item = [_]abi.Hix2Mistral5DsaKvResolveItem{.{
+                .block_table_va = bt_d.va,
+                .topk_ids_va = tk_d.va,
+                .pos_ptr_va = 0,
+                .pos_start = max_ctx - 1,
+                .m_tokens = 1,
+                .topk = M5Tp4.dsa_topk,
+                .pad0 = 0,
+            }};
+            try ds.writeResolveItems(&item);
+            const r_a = abi.Hix2Mistral5DsaKvResolveArgs{
+                .items_va = ds.resolveItemsVa(),
+                .res_va = ds.resVa(0),
+                .slot_block_va = ds.slotBlockVa(0),
+                .slot_state_va = ds.slotStateVa(0),
+                .ctl_va = ds.ctlVa(0),
+                .miss_block_va = ds.missBlockVa(0),
+                .miss_slot_va = ds.missSlotVa(0),
+                .n_items = 1,
+                .n_blocks = @intCast(s_blks),
+                .n_slots = 4096,
+                .pad0 = 0,
+            };
+            const c_a = abi.Hix2Mistral5DsaKvCopyMissesArgs{
+                .ctl_va = ds.ctlVa(0),
+                .miss_block_va = ds.missBlockVa(0),
+                .miss_slot_va = ds.missSlotVa(0),
+                .host_kv_va = ds.hostLayerVa(0),
+                .ring_kv_va = ds.ringLayerVa(0),
+                .kv_block_bytes = ds.kvBlockHalfBytes(),
+                .n_blocks = @intCast(s_blks),
+                .n_slots = 4096,
+                .pad0 = 0,
+            };
+            const k_com = if (kv_m == .int8_per32) k.dsa_kv_commit_i8 else k.dsa_kv_commit;
+            const k_dec = if (kv_m == .int8_per32) k.dsa_mqa_decode_splitk_i8 else k.dsa_mqa_decode_splitk;
+            const dec_s = abi.Hix2Mistral5DsaMqaDecodeArgs{
+                .q_va = q_d.va, .k_cache_va = ds.ringLayerVa(0), .v_cache_va = 0, .topk_ids_va = tk_d.va,
+                .pos_ptr_va = 0, .partial_va = part_d.va, .lse_va = lse_d.va, .block_table_va = bt_d.va,
+                .host_kv_va = ds.hostLayerVa(0), .res_va = ds.resVa(0),
+                .m_tokens = 1, .n_q_heads = M5Tp4.dsa_qh, .head_dim = M5Tp4.dsa_hd, .num_splits = 16,
+                .topk = M5Tp4.dsa_topk, .scale = attn_scale, .pos_imm = max_ctx - 1, .kv_mode = kv_mode_u32,
+            };
+            // Warm ring once so steady-state decode measures 100% ring-hit latency.
+            const sys_opts = hal.DispatchOpts{ .barrier = true, .acquire = .system, .release = .system, .flush_doorbell = true };
+            try device.submitKernelEx(q, k.dsa_kv_resolve_meta, .{ 1, 1, 1 }, .{ 1024, 1, 1 }, 0, std.mem.asBytes(&r_a), null, sys_opts);
+            try device.submitKernelEx(q, k.dsa_kv_copy_misses, .{ 64, 1, 1 }, .{ 256, 1, 1 }, 0, std.mem.asBytes(&c_a), sig, sys_opts);
+            try device.waitSignal(q, sig, 10_000_000_000);
+
+            const st_com_s = try benchKernelList(device, q, sig, &pool, sys_freq, iters, &.{.{
+                .kern = k_com, .grid = .{ max_m, 1, 1 }, .block = .{ 256, 1, 1 }, .args_bytes = std.mem.asBytes(&com_s),
+            }});
+            const st_hit = try benchKernelList(device, q, sig, &pool, sys_freq, iters, &.{
+                .{ .kern = k.dsa_kv_resolve_meta, .grid = .{ 1, 1, 1 }, .block = .{ 1024, 1, 1 }, .args_bytes = std.mem.asBytes(&r_a) },
+                .{ .kern = k.dsa_kv_copy_misses, .grid = .{ 64, 1, 1 }, .block = .{ 256, 1, 1 }, .args_bytes = std.mem.asBytes(&c_a) },
+                .{ .kern = k_dec, .grid = .{ M5Tp4.dsa_qh, 16, 1 }, .block = .{ 64, 1, 1 }, .args_bytes = std.mem.asBytes(&dec_s) },
+            });
+            try ds.resetAllLayers();
+            const c_t0 = nowNs();
+            try device.submitKernelEx(q, k.dsa_kv_resolve_meta, .{ 1, 1, 1 }, .{ 1024, 1, 1 }, 0, std.mem.asBytes(&r_a), null, sys_opts);
+            try device.submitKernelEx(q, k.dsa_kv_copy_misses, .{ 64, 1, 1 }, .{ 256, 1, 1 }, 0, std.mem.asBytes(&c_a), sig, sys_opts);
+            try device.waitSignal(q, sig, 10_000_000_000);
+            const c_us: f64 = @as(f64, @floatFromInt(nowNs() - c_t0)) / 1000.0;
+            const cold_st = try ds.snapshotStats();
+
+            var eb: [64]u8 = undefined;
+            const tag = @tagName(kv_m);
+            try printLine(out, try std.fmt.bufPrint(&eb, "{s} stream_com m=1024", .{tag}), st_com_s, "");
+            try printLine(out, try std.fmt.bufPrint(&eb, "{s} stream_hit m=1   ", .{tag}), st_hit, "");
+            try out.print("  {s} cold_miss r+c   : wall={d:7.1} us (misses={d} placed={d} ov={})\n", .{
+                tag, c_us, cold_st.total_misses, cold_st.total_placed, cold_st.any_overflow,
+            });
         }
     }
 

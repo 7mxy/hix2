@@ -10,7 +10,7 @@ const dense_gemm = @import("../dense_gemm.zig");
 const cfgm = @import("config.zig");
 
 pub const MAX_TP_WORLD: usize = abi.HIX2_TP_MAX_WORLD;
-pub const GDP_BANKS: usize = 8;
+pub const GDP_BANKS: usize = 2;
 
 pub const QuantMode = enum {
     hi2_v6,
@@ -229,6 +229,8 @@ pub const Kernels = struct {
     dsa_mqa_reduce: hal.KernelDesc,
     dsa_mqa_prefill: hal.KernelDesc,
     dsa_mqa_prefill_i8: hal.KernelDesc,
+    dsa_kv_resolve_meta: hal.KernelDesc,
+    dsa_kv_copy_misses: hal.KernelDesc,
     sigmoid_topk_route: hal.KernelDesc,
     mxfp_moe_sort_1cta: hal.KernelDesc,
     moe_weighted_reduce: hal.KernelDesc,
@@ -314,6 +316,8 @@ pub fn loadKernels(
         .dsa_mqa_reduce = try device.getKernel(m5_mod, "hix2_mistral5_dsa_mqa_reduce_f16"),
         .dsa_mqa_prefill = try device.getKernel(m5_mod, "hix2_mistral5_dsa_mqa_prefill_f16"),
         .dsa_mqa_prefill_i8 = try device.getKernel(m5_mod, "hix2_mistral5_dsa_mqa_prefill_i8"),
+        .dsa_kv_resolve_meta = try device.getKernel(m5_mod, "hix2_mistral5_dsa_kv_resolve_meta"),
+        .dsa_kv_copy_misses = try device.getKernel(m5_mod, "hix2_mistral5_dsa_kv_copy_misses"),
         .sigmoid_topk_route = try device.getKernel(m5_mod, "hix2_mistral5_sigmoid_topk_route"),
         .mxfp_moe_sort_1cta = try device.getKernel(m5_mod, "hix2_mistral5_mxfp_moe_sort_1cta"),
         .moe_weighted_reduce = try device.getKernel(m5_mod, "hix2_mistral5_moe_weighted_reduce_f16"),

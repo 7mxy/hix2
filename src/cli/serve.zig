@@ -1628,12 +1628,19 @@ pub fn runMistral5Serve(opts: Mistral5ServeOpts, out: anytype) !void {
     const budget: u64 = @intFromFloat(@as(f64, @floatFromInt(min_vram)) * std.math.clamp(c.gpu_mem_util, 0.10, 0.98));
 
     var kv_mode: m5_types.KvCacheMode = opts.kv_cache_mode_opt orelse .fp16;
+    const req_host_blocks: u32 = if (c.kv_host_tokens > 0)
+        std.math.divCeil(u32, @intCast(c.kv_host_tokens), m5_types.KV_BLOCK_SIZE) catch unreachable
+    else
+        0;
+    const auto_resident_default: u32 = 65_536;
     var ecfg = mistral5_engine.EngineConfig{
         .max_seq_len = m5_max_seq,
         .max_chunk = m5_chunk,
         .max_active_seqs = std.math.clamp(c.max_active_seqs, 1, mistral5_engine.max_batch_slots),
         .served_model_name = c.served_model_name,
         .kv_mode = kv_mode,
+        .kv_pool_blocks = req_host_blocks,
+        .kv_resident_tokens = if (c.kv_resident_tokens > 0) c.kv_resident_tokens else if (c.kv_host_tokens > 0) auto_resident_default else 0,
         .use_mtp = want_mtp,
         .mtp_swap_order = mtp_swap_order,
         .enforce_zero_eager_decode = true,
@@ -1652,6 +1659,23 @@ pub fn runMistral5Serve(opts: Mistral5ServeOpts, out: anytype) !void {
                 m5_max_seq,
                 c.tp_world,
                 ecfg.max_active_seqs,
+            });
+        }
+    }
+
+    if (ecfg.kv_resident_tokens == 0 and
+        mistral5_engine.computePoolBlocksForBudget(&info, ecfg, c.tp_world, budget) < min_pool_blocks)
+    {
+        var stream_cfg = ecfg;
+        stream_cfg.kv_resident_tokens = auto_resident_default;
+        const stream_blocks = mistral5_engine.computePoolBlocksForBudget(&info, stream_cfg, c.tp_world, budget);
+        if (stream_blocks >= min_pool_blocks or opts.kv_cache_mode_opt != null) {
+            ecfg.kv_resident_tokens = auto_resident_default;
+            try out.print("[hix2-serve] mistral5 auto-enabled dsa_kvstream (resident={d}tok kv_cache={s} ctx={d} TP={d})\n", .{
+                ecfg.kv_resident_tokens,
+                @tagName(ecfg.kv_mode),
+                m5_max_seq,
+                c.tp_world,
             });
         }
     }
@@ -1675,7 +1699,7 @@ pub fn runMistral5Serve(opts: Mistral5ServeOpts, out: anytype) !void {
         var fail_cfg = ecfg;
         fail_cfg.kv_pool_blocks = min_pool_blocks;
         const br_fail = mistral5_engine.estimateVramBreakdown(&info, fail_cfg, c.tp_world);
-        try out.print("Error: insufficient VRAM per rank for mistral5 context={d} TP={d} kv_cache={s} (need {d} MiB, budget {d} MiB); pass --max-seq-len <n>, --kv-cache int8, or more GPUs\n", .{
+        try out.print("Error: insufficient VRAM per rank for mistral5 context={d} TP={d} kv_cache={s} (need {d} MiB, budget {d} MiB); pass --max-seq-len <n>, --kv-cache int8, --kv-resident <tokens>, or more GPUs\n", .{
             ecfg.max_seq_len,
             c.tp_world,
             @tagName(ecfg.kv_mode),
@@ -1684,7 +1708,7 @@ pub fn runMistral5Serve(opts: Mistral5ServeOpts, out: anytype) !void {
         });
         return error.OutOfMemory;
     }
-    ecfg.kv_pool_blocks = fit_blocks;
+    ecfg.kv_pool_blocks = if (req_host_blocks > 0) @min(fit_blocks, @max(min_pool_blocks, req_host_blocks)) else fit_blocks;
     const br = mistral5_engine.estimateVramBreakdown(&info, ecfg, c.tp_world);
     if (br.total_bytes > budget) {
         try out.print("Error: insufficient VRAM per rank for mistral5 context={d} TP={d} (need {d} MiB, budget {d} MiB); pass --max-seq-len <n> or more GPUs\n", .{
@@ -1730,6 +1754,13 @@ pub fn runMistral5Serve(opts: Mistral5ServeOpts, out: anytype) !void {
                     eng_ptr.active_mtp,
                     est.total_bytes / (1024 * 1024),
                 });
+                if (est.kv_stream_active) {
+                    try w.print(" dsa_kvstream=host({d}MiB)+ring({d}tok,{d}MiB)", .{
+                        est.kv_host_bytes / (1024 * 1024),
+                        @as(u64, est.kv_ring_slots) * @import("../model/mistral5/types.zig").KV_BLOCK_SIZE,
+                        est.kv_stream_vram_bytes / (1024 * 1024),
+                    });
+                }
                 try writeAutotuneBannerInfo(at, w);
                 try w.writeAll("\n");
             }

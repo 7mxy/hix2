@@ -12,6 +12,7 @@ const hi2_v6 = @import("../../loader/hi2_v6.zig");
 const hi2_blob = @import("../../loader/hi2_blob.zig");
 const model_config = @import("../../loader/model_config.zig");
 const cfgm = @import("config.zig");
+const dsa_kvstream = @import("dsa_kvstream.zig");
 const types = @import("types.zig");
 const runner_mod = @import("runner.zig");
 const engine_mod = @import("engine.zig");
@@ -27,6 +28,16 @@ const Ctx = struct {
 
 fn launch(c: Ctx, kd: hal.KernelDesc, grid: [3]u32, block: [3]u32, args: anytype) !void {
     try c.device.submitKernel(c.q, kd, grid, block, 0, std.mem.asBytes(&args), c.sig);
+    try c.device.waitSignal(c.q, c.sig, 10_000_000_000);
+}
+
+fn launchSys(c: Ctx, kd: hal.KernelDesc, grid: [3]u32, block: [3]u32, args: anytype) !void {
+    try c.device.submitKernelEx(c.q, kd, grid, block, 0, std.mem.asBytes(&args), c.sig, .{
+        .barrier = true,
+        .acquire = .system,
+        .release = .system,
+        .flush_doorbell = true,
+    });
     try c.device.waitSignal(c.q, c.sig, 10_000_000_000);
 }
 
@@ -555,6 +566,9 @@ fn testDsaSparseIdxAndMqa(c: Ctx, out: anytype) !void {
         .pos_ptr_va = 0,
         .partial_va = part_d.va,
         .lse_va = lse_d.va,
+        .block_table_va = 0,
+        .host_kv_va = 0,
+        .res_va = 0,
         .m_tokens = M,
         .n_q_heads = n_qh,
         .head_dim = hd,
@@ -579,6 +593,9 @@ fn testDsaSparseIdxAndMqa(c: Ctx, out: anytype) !void {
         .v_cache_va = vc_d.va,
         .topk_ids_va = tk_d.va,
         .out_va = out_pf_d.va,
+        .block_table_va = 0,
+        .host_kv_va = 0,
+        .res_va = 0,
         .m_tokens = M,
         .q_start_pos = q_start,
         .n_q_heads = n_qh,
@@ -768,6 +785,8 @@ fn testDsaSparseIdxAndMqa(c: Ctx, out: anytype) !void {
             .idx_k_cache_va = ikc_i8.va,
             .pos_ptr_va = 0,
             .block_table_va = bt_d.va,
+            .ring_kv_va = 0,
+            .res_va = 0,
             .m_tokens = N_CTX,
             .head_dim = hd,
             .idx_dim = idx_hd,
@@ -808,6 +827,8 @@ fn testDsaSparseIdxAndMqa(c: Ctx, out: anytype) !void {
             .partial_va = part_d.va,
             .lse_va = lse_d.va,
             .block_table_va = bt_d.va,
+            .host_kv_va = 0,
+            .res_va = 0,
             .m_tokens = M,
             .n_q_heads = n_qh,
             .head_dim = hd,
@@ -833,6 +854,8 @@ fn testDsaSparseIdxAndMqa(c: Ctx, out: anytype) !void {
             .topk_ids_va = tk_d.va,
             .out_va = out_pf_d.va,
             .block_table_va = bt_d.va,
+            .host_kv_va = 0,
+            .res_va = 0,
             .m_tokens = M,
             .q_start_pos = q_start,
             .n_q_heads = n_qh,
@@ -881,6 +904,188 @@ fn testDsaSparseIdxAndMqa(c: Ctx, out: anytype) !void {
         try report(out, "mistral5_dsa_mqa_decode_splitk_i8", util.common.compareF16VsF64(got_dec, ref), 2.5e-2);
         try report(out, "mistral5_dsa_mqa_prefill_i8", util.common.compareF16VsF64(got_pf, ref), 2.5e-2);
 
+        const ikc_fp16 = try c.arena.alloc(@as(usize, n_blks) * types.kvPoolBlockBytes(.fp16, idx_hd), 256);
+
+        // DSA KVStream (fp16 & int8_per32) with tight 2-slot ring forcing eviction + host fallback + write-through
+        for ([_]types.KvCacheMode{ .fp16, .int8_per32 }) |st_mode| {
+            var ds = try dsa_kvstream.DsaKvStream.init(c.allocator, c.device, .{
+                .dev_idx = 0,
+                .num_layers = 1,
+                .head_dim = hd,
+                .kv_mode = st_mode,
+                .n_host_blocks = n_blks,
+                .n_ring_slots = 2,
+                .max_items = 1,
+                .vram_kind = c.arena.buf.kind,
+            });
+            defer ds.deinit();
+            const is_i8 = (st_mode == .int8_per32);
+            const kv_u32: u32 = if (is_i8) abi.HIX2_M5_KV_MODE_INT8_PER32 else abi.HIX2_M5_KV_MODE_FP16;
+            const k_com = if (is_i8) c.k.dsa_kv_commit_i8 else c.k.dsa_kv_commit;
+            const k_dec = if (is_i8) c.k.dsa_mqa_decode_splitk_i8 else c.k.dsa_mqa_decode_splitk;
+            const k_pf = if (is_i8) c.k.dsa_mqa_prefill_i8 else c.k.dsa_mqa_prefill;
+            const ikc_va = if (is_i8) ikc_i8.va else ikc_fp16.va;
+
+            try launchSys(c, k_com, .{ N_CTX - 1, 1, 1 }, .{ 256, 1, 1 }, abi.Hix2Mistral5DsaKvCommitArgs{
+                .k_in_va = kc_d.va,
+                .v_in_va = vc_d.va,
+                .idx_k_in_va = ikc_d.va,
+                .k_cache_va = ds.hostLayerVa(0),
+                .v_cache_va = 0,
+                .idx_k_cache_va = ikc_va,
+                .pos_ptr_va = 0,
+                .block_table_va = bt_d.va,
+                .ring_kv_va = ds.ringLayerVa(0),
+                .res_va = ds.resVa(0),
+                .m_tokens = N_CTX - 1,
+                .head_dim = hd,
+                .idx_dim = idx_hd,
+                .max_seq_len = N_CTX,
+                .kv_mode = kv_u32,
+                .pos_imm = 0,
+            });
+            const item1 = [_]abi.Hix2Mistral5DsaKvResolveItem{.{
+                .block_table_va = bt_d.va,
+                .topk_ids_va = tk_d.va,
+                .pos_ptr_va = 0,
+                .pos_start = q_start,
+                .m_tokens = M,
+                .topk = topk,
+                .pad0 = 0,
+            }};
+            try ds.writeResolveItems(&item1);
+            try launchSys(c, c.k.dsa_kv_resolve_meta, .{ 1, 1, 1 }, .{ 1024, 1, 1 }, abi.Hix2Mistral5DsaKvResolveArgs{
+                .items_va = ds.resolveItemsVa(),
+                .res_va = ds.resVa(0),
+                .slot_block_va = ds.slotBlockVa(0),
+                .slot_state_va = ds.slotStateVa(0),
+                .ctl_va = ds.ctlVa(0),
+                .miss_block_va = ds.missBlockVa(0),
+                .miss_slot_va = ds.missSlotVa(0),
+                .n_items = 1,
+                .n_blocks = n_blks,
+                .n_slots = 2,
+                .pad0 = 0,
+            });
+            try launchSys(c, c.k.dsa_kv_copy_misses, .{ 2, 1, 1 }, .{ 256, 1, 1 }, abi.Hix2Mistral5DsaKvCopyMissesArgs{
+                .ctl_va = ds.ctlVa(0),
+                .miss_block_va = ds.missBlockVa(0),
+                .miss_slot_va = ds.missSlotVa(0),
+                .host_kv_va = ds.hostLayerVa(0),
+                .ring_kv_va = ds.ringLayerVa(0),
+                .kv_block_bytes = ds.kvBlockHalfBytes(),
+                .n_blocks = n_blks,
+                .n_slots = 2,
+                .pad0 = 0,
+            });
+
+            const tail_off = @as(u64, N_CTX - 1) * hd * 2;
+            const itail_off = @as(u64, N_CTX - 1) * idx_hd * 2;
+            try launchSys(c, k_com, .{ 1, 1, 1 }, .{ 256, 1, 1 }, abi.Hix2Mistral5DsaKvCommitArgs{
+                .k_in_va = kc_d.va + tail_off,
+                .v_in_va = vc_d.va + tail_off,
+                .idx_k_in_va = ikc_d.va + itail_off,
+                .k_cache_va = ds.hostLayerVa(0),
+                .v_cache_va = 0,
+                .idx_k_cache_va = ikc_va,
+                .pos_ptr_va = 0,
+                .block_table_va = bt_d.va,
+                .ring_kv_va = ds.ringLayerVa(0),
+                .res_va = ds.resVa(0),
+                .m_tokens = 1,
+                .head_dim = hd,
+                .idx_dim = idx_hd,
+                .max_seq_len = N_CTX,
+                .kv_mode = kv_u32,
+                .pos_imm = N_CTX - 1,
+            });
+            try launchSys(c, c.k.dsa_kv_resolve_meta, .{ 1, 1, 1 }, .{ 1024, 1, 1 }, abi.Hix2Mistral5DsaKvResolveArgs{
+                .items_va = ds.resolveItemsVa(),
+                .res_va = ds.resVa(0),
+                .slot_block_va = ds.slotBlockVa(0),
+                .slot_state_va = ds.slotStateVa(0),
+                .ctl_va = ds.ctlVa(0),
+                .miss_block_va = ds.missBlockVa(0),
+                .miss_slot_va = ds.missSlotVa(0),
+                .n_items = 1,
+                .n_blocks = n_blks,
+                .n_slots = 2,
+                .pad0 = 0,
+            });
+            try launchSys(c, c.k.dsa_kv_copy_misses, .{ 2, 1, 1 }, .{ 256, 1, 1 }, abi.Hix2Mistral5DsaKvCopyMissesArgs{
+                .ctl_va = ds.ctlVa(0),
+                .miss_block_va = ds.missBlockVa(0),
+                .miss_slot_va = ds.missSlotVa(0),
+                .host_kv_va = ds.hostLayerVa(0),
+                .ring_kv_va = ds.ringLayerVa(0),
+                .kv_block_bytes = ds.kvBlockHalfBytes(),
+                .n_blocks = n_blks,
+                .n_slots = 2,
+                .pad0 = 0,
+            });
+            try launchSys(c, k_dec, .{ n_qh, 8, M }, .{ 64, 1, 1 }, abi.Hix2Mistral5DsaMqaDecodeArgs{
+                .q_va = q_d.va,
+                .k_cache_va = ds.ringLayerVa(0),
+                .v_cache_va = 0,
+                .topk_ids_va = tk_d.va,
+                .pos_ptr_va = 0,
+                .partial_va = part_d.va,
+                .lse_va = lse_d.va,
+                .block_table_va = bt_d.va,
+                .host_kv_va = ds.hostLayerVa(0),
+                .res_va = ds.resVa(0),
+                .m_tokens = M,
+                .n_q_heads = n_qh,
+                .head_dim = hd,
+                .num_splits = 8,
+                .topk = topk,
+                .scale = attn_scale,
+                .pos_imm = q_start,
+                .kv_mode = kv_u32,
+            });
+            try launch(c, c.k.dsa_mqa_reduce, .{ n_qh, M, 1 }, .{ 256, 1, 1 }, abi.Hix2Mistral5DsaMqaReduceArgs{
+                .partial_va = part_d.va,
+                .lse_va = lse_d.va,
+                .out_va = out_dec_d.va,
+                .m_tokens = M,
+                .n_q_heads = n_qh,
+                .head_dim = hd,
+                .num_splits = 8,
+            });
+            try launchSys(c, k_pf, .{ (n_qh + 3) / 4, M, 1 }, .{ 128, 1, 1 }, abi.Hix2Mistral5DsaMqaPrefillArgs{
+                .q_va = q_d.va,
+                .k_cache_va = ds.ringLayerVa(0),
+                .v_cache_va = 0,
+                .topk_ids_va = tk_d.va,
+                .out_va = out_pf_d.va,
+                .block_table_va = bt_d.va,
+                .host_kv_va = ds.hostLayerVa(0),
+                .res_va = ds.resVa(0),
+                .m_tokens = M,
+                .q_start_pos = q_start,
+                .n_q_heads = n_qh,
+                .head_dim = hd,
+                .topk = topk,
+                .scale = attn_scale,
+                .kv_mode = kv_u32,
+            });
+            try c.arena.copyOut(c.device, std.mem.sliceAsBytes(got_dec), out_dec_d);
+            try c.arena.copyOut(c.device, std.mem.sliceAsBytes(got_pf), out_pf_d);
+            const tol_s: f64 = if (is_i8) 2.5e-2 else 3e-3;
+            const dname = if (is_i8) "mistral5_dsa_kvstream_dec_i8" else "mistral5_dsa_kvstream_dec_f16";
+            const pname = if (is_i8) "mistral5_dsa_kvstream_pf_i8" else "mistral5_dsa_kvstream_pf_f16";
+            try report(out, dname, util.common.compareF16VsF64(got_dec, ref), tol_s);
+            try report(out, pname, util.common.compareF16VsF64(got_pf, ref), tol_s);
+            const ks = try ds.snapshotStats();
+            if (ks.total_lookups == 0 or ks.total_hits == 0 or ks.total_misses == 0) {
+                try out.print("[FAIL] mistral5_dsa_kvstream_stats ({s}): {any}\n", .{ @tagName(st_mode), ks });
+                return error.VerificationFailed;
+            }
+            try out.print("[PASS] mistral5_dsa_kvstream_stats ({s}): lookups={d} hits={d} misses={d} overflow={}\n", .{
+                @tagName(st_mode), ks.total_lookups, ks.total_hits, ks.total_misses, ks.any_overflow,
+            });
+        }
+
         // Also test tiled BM=32 dsa_idx_scores_i8 + topk=2048 with paged block_table
         const T_M: u32 = 37;
         const T_CTX: u32 = 4200;
@@ -911,7 +1116,7 @@ fn testDsaSparseIdxAndMqa(c: Ctx, out: anytype) !void {
         try launch(c, c.k.dsa_kv_commit_i8, .{ T_CTX, 1, 1 }, .{ 256, 1, 1 }, abi.Hix2Mistral5DsaKvCommitArgs{
             .k_in_va = tkc_d.va, .v_in_va = tkc_d.va, .idx_k_in_va = tkc_d.va,
             .k_cache_va = tikc_i8.va, .v_cache_va = tikc_i8.va, .idx_k_cache_va = tikc_i8.va,
-            .pos_ptr_va = 0, .block_table_va = tbt_d.va, .m_tokens = T_CTX, .head_dim = idx_hd, .idx_dim = idx_hd,
+            .pos_ptr_va = 0, .block_table_va = tbt_d.va, .ring_kv_va = 0, .res_va = 0, .m_tokens = T_CTX, .head_dim = idx_hd, .idx_dim = idx_hd,
             .max_seq_len = T_CTX, .kv_mode = abi.HIX2_M5_KV_MODE_INT8_PER32, .pos_imm = 0,
         });
         try launch(c, c.k.dsa_idx_scores_i8, .{ (T_CTX + 63) / 64, (T_M + 31) / 32, 1 }, .{ 256, 1, 1 }, abi.Hix2Mistral5DsaIdxScoresArgs{
@@ -1750,6 +1955,58 @@ fn runSyntheticEngineAndTpTest(
             }
         }
         try out.print("[PASS] mistral5_m20_{s}_chunk_parity: {any}\n", .{ tag, got_c32 });
+        try out.flush();
+    }
+
+    // 4) DSA KVStream engine parity (AQL zero-eager + MTP + tiny 2-slot ring forcing eviction)
+    {
+        const eng_st = try engine_mod.Mistral5Engine.initFromPack(
+            allocator,
+            io,
+            device,
+            single_topo,
+            &single_gpu,
+            hsaco_dir,
+            mem_kind,
+            pack_path,
+            .{
+                .max_seq_len = 256,
+                .max_chunk = 32,
+                .max_active_seqs = 1,
+                .kv_mode = kv_mode,
+                .kv_pool_blocks = 4,
+                .kv_resident_tokens = 32, // 2 ring slots across 4 host blocks
+                .enforce_min_safe_ring = false,
+                .use_mtp = true,
+                .enforce_zero_eager_decode = true,
+            },
+        );
+        defer eng_st.deinit();
+
+        const r_st = try eng_st.enqueue(&prompt, &.{}, .{ .max_tokens = 6, .temperature = 0.0 }, null);
+        var toks_st: std.ArrayList(u32) = .empty;
+        defer toks_st.deinit(allocator);
+        while (try eng_st.step()) {
+            const ds = try eng_st.takeDeltas(allocator);
+            defer allocator.free(ds);
+            for (ds) |d| if (d.req_id == r_st) try toks_st.append(allocator, d.token_id);
+        }
+        const ds_fin = try eng_st.takeDeltas(allocator);
+        defer allocator.free(ds_fin);
+        for (ds_fin) |d| if (d.req_id == r_st) try toks_st.append(allocator, d.token_id);
+
+        if (toks_st.items.len != toks0.items.len or !std.mem.eql(u32, toks_st.items, toks0.items)) {
+            try out.print("[FAIL] mistral5_kvstream_{s}: mismatch got={any} want={any}\n", .{ tag, toks_st.items, toks0.items });
+            return error.VerificationFailed;
+        }
+        const ks = (try eng_st.snapshotKvStreamStats()) orelse return error.MissingDsaKvStreamStats;
+        if (ks.total_lookups == 0 or ks.total_misses == 0 or ks.any_overflow) {
+            try out.print("[FAIL] mistral5_kvstream_{s}_stats: {any}\n", .{ tag, ks });
+            return error.VerificationFailed;
+        }
+        try out.print("[PASS] mistral5_kvstream_{s}_engine_aql_mtp: toks={any} lookups={d} hits={d} misses={d}\n", .{
+            tag, toks_st.items, ks.total_lookups, ks.total_hits, ks.total_misses,
+        });
         try out.flush();
     }
 }

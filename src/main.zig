@@ -992,6 +992,7 @@ test {
     _ = mistral5_kernel_bench;
     _ = mistral5_engine;
     _ = @import("model/mistral5/config.zig");
+    _ = @import("model/mistral5/dsa_kvstream.zig");
     _ = @import("model/mistral5/pack.zig");
     _ = @import("model/mistral5/types.zig");
     _ = @import("model/mistral5/weights.zig");

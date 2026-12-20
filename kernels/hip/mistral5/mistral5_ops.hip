@@ -2,6 +2,7 @@
 #include "hix2_common.h"
 #include "hix2_conv2d.h"
 #include "hix2_fwht.h"
+#include "hix2_kv_ring.h"
 
 namespace {
 
@@ -900,6 +901,38 @@ __device__ __forceinline__ uint64_t m5_kv_i8_blk_stride(uint32_t dim) {
     return static_cast<uint64_t>(dim) * 17ull;
 }
 
+__device__ __forceinline__ uint64_t m5_kv_blk_bytes(uint32_t head_dim, bool int8_kv) {
+    return int8_kv ? m5_kv_i8_blk_stride(head_dim) : (static_cast<uint64_t>(head_dim) * 32ull);
+}
+
+template <bool INT8_KV>
+__device__ __forceinline__ void m5_kv_read_blk_addrs(
+    uint64_t k_cache_va,
+    uint64_t v_cache_va,
+    uint64_t host_kv_va,
+    uint64_t res_va,
+    uint32_t head_dim,
+    uint32_t blk,
+    uint64_t& k_blk_va,
+    uint64_t& v_blk_va) {
+    const uint64_t kv_blk_b = m5_kv_blk_bytes(head_dim, INT8_KV);
+    if (res_va == 0ull) {
+        const uint64_t off_b = static_cast<uint64_t>(blk) * kv_blk_b;
+        k_blk_va = k_cache_va + off_b;
+        v_blk_va = v_cache_va + off_b;
+        return;
+    }
+    const int32_t slot = __hip_atomic_load(
+        &reinterpret_cast<G_CPTR(int32_t)>(res_va)[blk],
+        __ATOMIC_RELAXED,
+        __HIP_MEMORY_SCOPE_AGENT);
+    const uint64_t base = (slot >= 0)
+        ? (k_cache_va + static_cast<uint64_t>(slot) * (kv_blk_b * 2ull))
+        : (host_kv_va + static_cast<uint64_t>(blk) * (kv_blk_b * 2ull));
+    k_blk_va = base;
+    v_blk_va = base + kv_blk_b;
+}
+
 __device__ __forceinline__ void m5_i8x4_to_h2_u32(
     uint32_t w4,
     uint16_t sc_h,
@@ -931,17 +964,42 @@ __device__ __forceinline__ void m5_dsa_kv_commit_impl(Hix2Mistral5DsaKvCommitArg
     uint32_t blk, off;
     m5_kv_blk_pos(args.block_table_va, pos, blk, off);
 
+    const uint64_t kv_blk_b = m5_kv_blk_bytes(args.head_dim, INT8_KV);
+    const bool streaming = (args.res_va != 0ull);
+    const uint64_t dst0_k_va = streaming
+        ? (args.k_cache_va + static_cast<uint64_t>(blk) * (kv_blk_b * 2ull))
+        : (args.k_cache_va + static_cast<uint64_t>(blk) * kv_blk_b);
+    const uint64_t dst0_v_va = streaming
+        ? (dst0_k_va + kv_blk_b)
+        : (args.v_cache_va + static_cast<uint64_t>(blk) * kv_blk_b);
+    int32_t ring_slot = -1;
+    if (streaming && args.ring_kv_va != 0ull) {
+        ring_slot = __hip_atomic_load(
+            &reinterpret_cast<G_CPTR(int32_t)>(args.res_va)[blk],
+            __ATOMIC_RELAXED,
+            __HIP_MEMORY_SCOPE_AGENT);
+    }
+    const bool has_ring = (ring_slot >= 0);
+    const uint64_t dst1_k_va = has_ring
+        ? (args.ring_kv_va + static_cast<uint64_t>(ring_slot) * (kv_blk_b * 2ull))
+        : 0ull;
+    const uint64_t dst1_v_va = has_ring ? (dst1_k_va + kv_blk_b) : 0ull;
+
     if (!INT8_KV) {
-        const uint64_t phys_pos = static_cast<uint64_t>(blk) * 16ull + off;
         if (d < args.head_dim) {
             const uint64_t src_off = static_cast<uint64_t>(t) * args.head_dim + d;
-            const uint64_t dst_off = phys_pos * args.head_dim + d;
-            reinterpret_cast<G_PTR(uint16_t)>(args.k_cache_va)[dst_off] =
-                reinterpret_cast<G_CPTR(uint16_t)>(args.k_in_va)[src_off];
-            reinterpret_cast<G_PTR(uint16_t)>(args.v_cache_va)[dst_off] =
-                reinterpret_cast<G_CPTR(uint16_t)>(args.v_in_va)[src_off];
+            const uint64_t dst_off = static_cast<uint64_t>(off) * args.head_dim + d;
+            const uint16_t kv_h = reinterpret_cast<G_CPTR(uint16_t)>(args.k_in_va)[src_off];
+            const uint16_t vv_h = reinterpret_cast<G_CPTR(uint16_t)>(args.v_in_va)[src_off];
+            reinterpret_cast<G_PTR(uint16_t)>(dst0_k_va)[dst_off] = kv_h;
+            reinterpret_cast<G_PTR(uint16_t)>(dst0_v_va)[dst_off] = vv_h;
+            if (has_ring) {
+                reinterpret_cast<G_PTR(uint16_t)>(dst1_k_va)[dst_off] = kv_h;
+                reinterpret_cast<G_PTR(uint16_t)>(dst1_v_va)[dst_off] = vv_h;
+            }
         }
         if (args.idx_k_cache_va != 0ull && d < args.idx_dim) {
+            const uint64_t phys_pos = static_cast<uint64_t>(blk) * 16ull + off;
             const uint64_t isrc = static_cast<uint64_t>(t) * args.idx_dim + d;
             const uint64_t idst = phys_pos * args.idx_dim + d;
             reinterpret_cast<G_PTR(uint16_t)>(args.idx_k_cache_va)[idst] =
@@ -954,9 +1012,10 @@ __device__ __forceinline__ void m5_dsa_kv_commit_impl(Hix2Mistral5DsaKvCommitArg
     const uint32_t grp = d >> 5;
     if (d < args.head_dim) {
         const uint64_t src_off = static_cast<uint64_t>(t) * args.head_dim + d;
-        const uint64_t blk_off = static_cast<uint64_t>(blk) * m5_kv_i8_blk_stride(args.head_dim);
         const uint64_t data_bytes = static_cast<uint64_t>(args.head_dim) * 16ull;
         const uint32_t groups_per_tok = args.head_dim >> 5;
+        const uint64_t tok_elem_off = static_cast<uint64_t>(off) * args.head_dim + d;
+        const uint64_t sc_elem_off = static_cast<uint64_t>(off) * groups_per_tok + grp;
 
         const float kv = hix2_h_bits2f(reinterpret_cast<G_CPTR(uint16_t)>(args.k_in_va)[src_off]);
         const float k_amax = hix2_wave_max_f32(fabsf(kv));
@@ -965,11 +1024,15 @@ __device__ __forceinline__ void m5_dsa_kv_commit_impl(Hix2Mistral5DsaKvCommitArg
         const float k_inv = (k_sc_f > 0.0f) ? (1.0f / k_sc_f) : 0.0f;
         int32_t kq = __float2int_rn(kv * k_inv);
         kq = (kq > 127) ? 127 : ((kq < -127) ? -127 : kq);
-        reinterpret_cast<G_PTR(int8_t)>(args.k_cache_va + blk_off)[static_cast<uint64_t>(off) * args.head_dim + d] =
-            static_cast<int8_t>(kq);
+        reinterpret_cast<G_PTR(int8_t)>(dst0_k_va)[tok_elem_off] = static_cast<int8_t>(kq);
         if (lane == 0u) {
-            reinterpret_cast<G_PTR(uint16_t)>(args.k_cache_va + blk_off + data_bytes)[
-                static_cast<uint64_t>(off) * groups_per_tok + grp] = k_sc_h;
+            reinterpret_cast<G_PTR(uint16_t)>(dst0_k_va + data_bytes)[sc_elem_off] = k_sc_h;
+        }
+        if (has_ring) {
+            reinterpret_cast<G_PTR(int8_t)>(dst1_k_va)[tok_elem_off] = static_cast<int8_t>(kq);
+            if (lane == 0u) {
+                reinterpret_cast<G_PTR(uint16_t)>(dst1_k_va + data_bytes)[sc_elem_off] = k_sc_h;
+            }
         }
 
         const float vv = hix2_h_bits2f(reinterpret_cast<G_CPTR(uint16_t)>(args.v_in_va)[src_off]);
@@ -979,11 +1042,15 @@ __device__ __forceinline__ void m5_dsa_kv_commit_impl(Hix2Mistral5DsaKvCommitArg
         const float v_inv = (v_sc_f > 0.0f) ? (1.0f / v_sc_f) : 0.0f;
         int32_t vq = __float2int_rn(vv * v_inv);
         vq = (vq > 127) ? 127 : ((vq < -127) ? -127 : vq);
-        reinterpret_cast<G_PTR(int8_t)>(args.v_cache_va + blk_off)[static_cast<uint64_t>(off) * args.head_dim + d] =
-            static_cast<int8_t>(vq);
+        reinterpret_cast<G_PTR(int8_t)>(dst0_v_va)[tok_elem_off] = static_cast<int8_t>(vq);
         if (lane == 0u) {
-            reinterpret_cast<G_PTR(uint16_t)>(args.v_cache_va + blk_off + data_bytes)[
-                static_cast<uint64_t>(off) * groups_per_tok + grp] = v_sc_h;
+            reinterpret_cast<G_PTR(uint16_t)>(dst0_v_va + data_bytes)[sc_elem_off] = v_sc_h;
+        }
+        if (has_ring) {
+            reinterpret_cast<G_PTR(int8_t)>(dst1_v_va)[tok_elem_off] = static_cast<int8_t>(vq);
+            if (lane == 0u) {
+                reinterpret_cast<G_PTR(uint16_t)>(dst1_v_va + data_bytes)[sc_elem_off] = v_sc_h;
+            }
         }
     }
     if (args.idx_k_cache_va != 0ull && d < args.idx_dim) {
@@ -1676,19 +1743,21 @@ __device__ __forceinline__ void m5_dsa_mqa_decode_splitk_impl(Hix2Mistral5DsaMqa
 
         uint32_t blk, off;
         m5_kv_blk_pos(args.block_table_va, static_cast<uint32_t>(kp), blk, off);
+        uint64_t k_blk_va = 0ull;
+        uint64_t v_blk_va = 0ull;
+        m5_kv_read_blk_addrs<INT8_KV>(args.k_cache_va, args.v_cache_va, args.host_kv_va, args.res_va, 256u, blk, k_blk_va, v_blk_va);
 
         float dot = 0.0f;
-        uint64_t kv_off = 0ull;
-        uint64_t blk_off = 0ull;
+        uint64_t tok_off = 0ull;
         if (!INT8_KV) {
-            kv_off = (static_cast<uint64_t>(blk) * 16ull + off) * 256u + static_cast<uint32_t>(tid) * 4u;
-            for (int i = 0; i < 4; ++i) dot += qv[i] * hix2_h_bits2f(kc[kv_off + i]);
+            tok_off = static_cast<uint64_t>(off) * 256u + static_cast<uint32_t>(tid) * 4u;
+            G_CPTR(uint16_t) kp_ptr = reinterpret_cast<G_CPTR(uint16_t)>(k_blk_va) + tok_off;
+            for (int i = 0; i < 4; ++i) dot += qv[i] * hix2_h_bits2f(kp_ptr[i]);
         } else {
-            blk_off = static_cast<uint64_t>(blk) * (256ull * 17ull);
             const uint32_t kw = reinterpret_cast<G_CPTR(uint32_t)>(
-                args.k_cache_va + blk_off + static_cast<uint64_t>(off) * 256u)[tid];
+                k_blk_va + static_cast<uint64_t>(off) * 256u)[tid];
             const float k_sc = hix2_h_bits2f(reinterpret_cast<G_CPTR(uint16_t)>(
-                args.k_cache_va + blk_off + 4096ull)[static_cast<uint64_t>(off) * 8u + grp]);
+                k_blk_va + 4096ull)[static_cast<uint64_t>(off) * 8u + grp]);
             dot = (qv[0] * static_cast<float>(static_cast<int8_t>(kw & 0xFFu)) +
                    qv[1] * static_cast<float>(static_cast<int8_t>((kw >> 8) & 0xFFu)) +
                    qv[2] * static_cast<float>(static_cast<int8_t>((kw >> 16) & 0xFFu)) +
@@ -1701,14 +1770,15 @@ __device__ __forceinline__ void m5_dsa_mqa_decode_splitk_impl(Hix2Mistral5DsaMqa
         const float w = expf(score - new_max);
         sum_exp = sum_exp * rescale + w;
         if (!INT8_KV) {
+            G_CPTR(uint16_t) vp_ptr = reinterpret_cast<G_CPTR(uint16_t)>(v_blk_va) + tok_off;
             for (int i = 0; i < 4; ++i) {
-                acc[i] = acc[i] * rescale + w * hix2_h_bits2f(vc[kv_off + i]);
+                acc[i] = acc[i] * rescale + w * hix2_h_bits2f(vp_ptr[i]);
             }
         } else {
             const uint32_t vw = reinterpret_cast<G_CPTR(uint32_t)>(
-                args.v_cache_va + blk_off + static_cast<uint64_t>(off) * 256u)[tid];
+                v_blk_va + static_cast<uint64_t>(off) * 256u)[tid];
             const float v_sc = hix2_h_bits2f(reinterpret_cast<G_CPTR(uint16_t)>(
-                args.v_cache_va + blk_off + 4096ull)[static_cast<uint64_t>(off) * 8u + grp]);
+                v_blk_va + 4096ull)[static_cast<uint64_t>(off) * 8u + grp]);
             const float w_v = w * v_sc;
             acc[0] = acc[0] * rescale + w_v * static_cast<float>(static_cast<int8_t>(vw & 0xFFu));
             acc[1] = acc[1] * rescale + w_v * static_cast<float>(static_cast<int8_t>((vw >> 8) & 0xFFu));
@@ -1823,31 +1893,37 @@ __device__ __forceinline__ void m5_dsa_mqa_prefill_impl(Hix2Mistral5DsaMqaPrefil
         if (wave == 0u && lane < 8u) s_ids[lane] = kp_self;
 
         uint32_t blk0 = 0u, off0 = 0u, blk1 = 0u, off1 = 0u;
-        if (kp0 >= 0) m5_kv_blk_pos(args.block_table_va, static_cast<uint32_t>(kp0), blk0, off0);
-        if (kp1 >= 0) m5_kv_blk_pos(args.block_table_va, static_cast<uint32_t>(kp1), blk1, off1);
+        uint64_t k0_blk_va = 0ull, v0_blk_va = 0ull;
+        uint64_t k1_blk_va = 0ull, v1_blk_va = 0ull;
+        if (kp0 >= 0) {
+            m5_kv_blk_pos(args.block_table_va, static_cast<uint32_t>(kp0), blk0, off0);
+            m5_kv_read_blk_addrs<INT8_KV>(args.k_cache_va, args.v_cache_va, args.host_kv_va, args.res_va, 256u, blk0, k0_blk_va, v0_blk_va);
+        }
+        if (kp1 >= 0) {
+            m5_kv_blk_pos(args.block_table_va, static_cast<uint32_t>(kp1), blk1, off1);
+            m5_kv_read_blk_addrs<INT8_KV>(args.k_cache_va, args.v_cache_va, args.host_kv_va, args.res_va, 256u, blk1, k1_blk_va, v1_blk_va);
+        }
 
         {
             uint4 k_r0 = make_uint4(0u, 0u, 0u, 0u);
             uint4 k_r1 = make_uint4(0u, 0u, 0u, 0u);
             if (!INT8_KV) {
-                if (kp0 >= 0) k_r0 = reinterpret_cast<G_CPTR(uint4)>(kc + (static_cast<uint64_t>(blk0) * 16ull + off0) * 256u)[lane];
-                if (kp1 >= 0) k_r1 = reinterpret_cast<G_CPTR(uint4)>(kc + (static_cast<uint64_t>(blk1) * 16ull + off1) * 256u)[lane];
+                if (kp0 >= 0) k_r0 = reinterpret_cast<G_CPTR(uint4)>(k0_blk_va + static_cast<uint64_t>(off0) * 512ull)[lane];
+                if (kp1 >= 0) k_r1 = reinterpret_cast<G_CPTR(uint4)>(k1_blk_va + static_cast<uint64_t>(off1) * 512ull)[lane];
             } else {
                 if (kp0 >= 0) {
-                    const uint64_t blk_off0 = static_cast<uint64_t>(blk0) * (256ull * 17ull);
                     const uint2 kw0 = reinterpret_cast<G_CPTR(uint2)>(
-                        args.k_cache_va + blk_off0 + static_cast<uint64_t>(off0) * 256u)[lane];
+                        k0_blk_va + static_cast<uint64_t>(off0) * 256u)[lane];
                     const uint16_t sc0 = reinterpret_cast<G_CPTR(uint16_t)>(
-                        args.k_cache_va + blk_off0 + 4096ull)[static_cast<uint64_t>(off0) * 8u + grp];
+                        k0_blk_va + 4096ull)[static_cast<uint64_t>(off0) * 8u + grp];
                     m5_i8x4_to_h2_u32(kw0.x, sc0, k_r0.x, k_r0.y);
                     m5_i8x4_to_h2_u32(kw0.y, sc0, k_r0.z, k_r0.w);
                 }
                 if (kp1 >= 0) {
-                    const uint64_t blk_off1 = static_cast<uint64_t>(blk1) * (256ull * 17ull);
                     const uint2 kw1 = reinterpret_cast<G_CPTR(uint2)>(
-                        args.k_cache_va + blk_off1 + static_cast<uint64_t>(off1) * 256u)[lane];
+                        k1_blk_va + static_cast<uint64_t>(off1) * 256u)[lane];
                     const uint16_t sc1 = reinterpret_cast<G_CPTR(uint16_t)>(
-                        args.k_cache_va + blk_off1 + 4096ull)[static_cast<uint64_t>(off1) * 8u + grp];
+                        k1_blk_va + 4096ull)[static_cast<uint64_t>(off1) * 8u + grp];
                     m5_i8x4_to_h2_u32(kw1.x, sc1, k_r1.x, k_r1.y);
                     m5_i8x4_to_h2_u32(kw1.y, sc1, k_r1.z, k_r1.w);
                 }
@@ -1859,24 +1935,22 @@ __device__ __forceinline__ void m5_dsa_mqa_prefill_impl(Hix2Mistral5DsaMqaPrefil
             uint4 v_r0 = make_uint4(0u, 0u, 0u, 0u);
             uint4 v_r1 = make_uint4(0u, 0u, 0u, 0u);
             if (!INT8_KV) {
-                if (kp0 >= 0) v_r0 = reinterpret_cast<G_CPTR(uint4)>(vc + (static_cast<uint64_t>(blk0) * 16ull + off0) * 256u)[lane];
-                if (kp1 >= 0) v_r1 = reinterpret_cast<G_CPTR(uint4)>(vc + (static_cast<uint64_t>(blk1) * 16ull + off1) * 256u)[lane];
+                if (kp0 >= 0) v_r0 = reinterpret_cast<G_CPTR(uint4)>(v0_blk_va + static_cast<uint64_t>(off0) * 512ull)[lane];
+                if (kp1 >= 0) v_r1 = reinterpret_cast<G_CPTR(uint4)>(v1_blk_va + static_cast<uint64_t>(off1) * 512ull)[lane];
             } else {
                 if (kp0 >= 0) {
-                    const uint64_t blk_off0 = static_cast<uint64_t>(blk0) * (256ull * 17ull);
                     const uint2 vw0 = reinterpret_cast<G_CPTR(uint2)>(
-                        args.v_cache_va + blk_off0 + static_cast<uint64_t>(off0) * 256u)[lane];
+                        v0_blk_va + static_cast<uint64_t>(off0) * 256u)[lane];
                     const uint16_t sc0 = reinterpret_cast<G_CPTR(uint16_t)>(
-                        args.v_cache_va + blk_off0 + 4096ull)[static_cast<uint64_t>(off0) * 8u + grp];
+                        v0_blk_va + 4096ull)[static_cast<uint64_t>(off0) * 8u + grp];
                     m5_i8x4_to_h2_u32(vw0.x, sc0, v_r0.x, v_r0.y);
                     m5_i8x4_to_h2_u32(vw0.y, sc0, v_r0.z, v_r0.w);
                 }
                 if (kp1 >= 0) {
-                    const uint64_t blk_off1 = static_cast<uint64_t>(blk1) * (256ull * 17ull);
                     const uint2 vw1 = reinterpret_cast<G_CPTR(uint2)>(
-                        args.v_cache_va + blk_off1 + static_cast<uint64_t>(off1) * 256u)[lane];
+                        v1_blk_va + static_cast<uint64_t>(off1) * 256u)[lane];
                     const uint16_t sc1 = reinterpret_cast<G_CPTR(uint16_t)>(
-                        args.v_cache_va + blk_off1 + 4096ull)[static_cast<uint64_t>(off1) * 8u + grp];
+                        v1_blk_va + 4096ull)[static_cast<uint64_t>(off1) * 8u + grp];
                     m5_i8x4_to_h2_u32(vw1.x, sc1, v_r1.x, v_r1.y);
                     m5_i8x4_to_h2_u32(vw1.y, sc1, v_r1.z, v_r1.w);
                 }
@@ -1964,6 +2038,101 @@ void hix2_mistral5_dsa_mqa_prefill_f16(Hix2Mistral5DsaMqaPrefillArgs args) {
 extern "C" __global__ __launch_bounds__(128)
 void hix2_mistral5_dsa_mqa_prefill_i8(Hix2Mistral5DsaMqaPrefillArgs args) {
     m5_dsa_mqa_prefill_impl<true>(args);
+}
+
+// Grid: (1, 1, 1), Block: (1024, 1, 1)
+extern "C" __global__ __launch_bounds__(1024)
+void hix2_mistral5_dsa_kv_resolve_meta(Hix2Mistral5DsaKvResolveArgs args) {
+    constexpr int kThreads = 1024;
+    constexpr int kClaimCap = 4096;
+    const int tid = static_cast<int>(threadIdx.x);
+    const int blocks = static_cast<int>(args.n_blocks);
+    const int slots = static_cast<int>(args.n_slots);
+    if (blocks <= 0 || slots <= 0 || args.n_items == 0u) return;
+
+    G_CPTR(Hix2Mistral5DsaKvResolveItem) items = reinterpret_cast<G_CPTR(Hix2Mistral5DsaKvResolveItem)>(args.items_va);
+    G_PTR(int32_t) res = reinterpret_cast<G_PTR(int32_t)>(args.res_va);
+    G_PTR(int32_t) slot_block = reinterpret_cast<G_PTR(int32_t)>(args.slot_block_va);
+    G_PTR(int32_t) slot_state = reinterpret_cast<G_PTR(int32_t)>(args.slot_state_va);
+    G_PTR(int32_t) ctl = reinterpret_cast<G_PTR(int32_t)>(args.ctl_va);
+    G_PTR(int32_t) miss_block = reinterpret_cast<G_PTR(int32_t)>(args.miss_block_va);
+    G_PTR(int32_t) miss_slot = reinterpret_cast<G_PTR(int32_t)>(args.miss_slot_va);
+
+    __shared__ Hix2KvResolveSmem<kThreads, kClaimCap> sm;
+    if (tid == 0) {
+        int e = ctl[0] + 1;
+        if (e <= 0) e = 1;
+        sm.s_epoch = e;
+        int h = ctl[1];
+        if (h < 0 || h >= slots) h = 0;
+        sm.s_hand = h;
+        sm.s_claims = 0;
+        sm.s_hits = 0;
+        sm.s_lookups = 0;
+        sm.s_placed = 0;
+        sm.s_overflow = 0;
+    }
+    __syncthreads();
+
+    const int epoch = sm.s_epoch;
+    int lookups = 0;
+    int hits = 0;
+
+    for (uint32_t bi = 0u; bi < args.n_items; ++bi) {
+        const Hix2Mistral5DsaKvResolveItem it = items[bi];
+        if (it.m_tokens == 0u || it.block_table_va == 0ull) continue;
+        const uint32_t pos0 = (it.pos_ptr_va != 0ull)
+            ? *reinterpret_cast<G_CPTR(uint32_t)>(it.pos_ptr_va)
+            : it.pos_start;
+        const uint32_t n_valid = pos0 + it.m_tokens;
+        if (n_valid == 0u) continue;
+        G_CPTR(uint32_t) blk_tbl = reinterpret_cast<G_CPTR(uint32_t)>(it.block_table_va);
+        const bool use_topk = (it.topk_ids_va != 0ull && n_valid > it.topk && it.topk > 0u);
+        if (use_topk) {
+            G_CPTR(int32_t) tk = reinterpret_cast<G_CPTR(int32_t)>(it.topk_ids_va);
+            const uint32_t total = it.m_tokens * it.topk;
+            for (uint32_t idx = static_cast<uint32_t>(tid); idx < total; idx += static_cast<uint32_t>(kThreads)) {
+                const int32_t kp = tk[idx];
+                if (kp >= 0 && static_cast<uint32_t>(kp) < n_valid) {
+                    const uint32_t p = static_cast<uint32_t>(kp);
+                    const int32_t b = static_cast<int32_t>(blk_tbl[p >> 4]);
+                    hix2_kv_probe_and_claim(
+                        b, blocks, slots, epoch, kClaimCap,
+                        res, slot_state, &sm.s_claims, sm.s_list, lookups, hits);
+                }
+            }
+        } else {
+            const uint32_t n_lb = (n_valid + 15u) >> 4;
+            for (uint32_t lb = static_cast<uint32_t>(tid); lb < n_lb; lb += static_cast<uint32_t>(kThreads)) {
+                const int32_t b = static_cast<int32_t>(blk_tbl[lb]);
+                hix2_kv_probe_and_claim(
+                    b, blocks, slots, epoch, kClaimCap,
+                    res, slot_state, &sm.s_claims, sm.s_list, lookups, hits);
+            }
+        }
+    }
+    __syncthreads();
+
+    hix2_kv_clock_finish_claims<kThreads, kClaimCap, false>(
+        res, slot_block, slot_state, ctl, miss_block, miss_slot,
+        blocks, slots, epoch, lookups, hits, sm);
+}
+
+// Grid: (min(n_slots, 64), 1, 1), Block: (256, 1, 1)
+extern "C" __global__ __launch_bounds__(256)
+void hix2_mistral5_dsa_kv_copy_misses(Hix2Mistral5DsaKvCopyMissesArgs args) {
+    hix2_kv_copy_misses_grid<256, 2>(
+        static_cast<uint32_t>(blockIdx.x),
+        static_cast<uint32_t>(gridDim.x),
+        static_cast<uint32_t>(threadIdx.x),
+        args.ctl_va,
+        args.miss_block_va,
+        args.miss_slot_va,
+        args.host_kv_va,
+        args.ring_kv_va,
+        args.kv_block_bytes * 2u,
+        args.n_blocks,
+        args.n_slots);
 }
 
 // ---------------------------------------------------------------------------

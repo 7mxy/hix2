@@ -135,6 +135,8 @@ struct Hix2Mistral5DsaKvCommitArgs {
     uint64_t idx_k_cache_va;
     uint64_t pos_ptr_va;
     uint64_t block_table_va;
+    uint64_t ring_kv_va;
+    uint64_t res_va;
     uint32_t m_tokens;
     uint32_t head_dim;
     uint32_t idx_dim;
@@ -179,6 +181,8 @@ struct Hix2Mistral5DsaMqaDecodeArgs {
     uint64_t partial_va;
     uint64_t lse_va;
     uint64_t block_table_va;
+    uint64_t host_kv_va;
+    uint64_t res_va;
     uint32_t m_tokens;
     uint32_t n_q_heads;
     uint32_t head_dim;
@@ -206,6 +210,8 @@ struct Hix2Mistral5DsaMqaPrefillArgs {
     uint64_t topk_ids_va;
     uint64_t out_va;
     uint64_t block_table_va;
+    uint64_t host_kv_va;
+    uint64_t res_va;
     uint32_t m_tokens;
     uint32_t q_start_pos;
     uint32_t n_q_heads;
@@ -213,6 +219,42 @@ struct Hix2Mistral5DsaMqaPrefillArgs {
     uint32_t topk;
     float scale;
     uint32_t kv_mode;
+    uint32_t pad0;
+};
+
+struct Hix2Mistral5DsaKvResolveItem {
+    uint64_t block_table_va;
+    uint64_t topk_ids_va;
+    uint64_t pos_ptr_va;
+    uint32_t pos_start;
+    uint32_t m_tokens;
+    uint32_t topk;
+    uint32_t pad0;
+};
+
+struct Hix2Mistral5DsaKvResolveArgs {
+    uint64_t items_va;
+    uint64_t res_va;
+    uint64_t slot_block_va;
+    uint64_t slot_state_va;
+    uint64_t ctl_va;
+    uint64_t miss_block_va;
+    uint64_t miss_slot_va;
+    uint32_t n_items;
+    uint32_t n_blocks;
+    uint32_t n_slots;
+    uint32_t pad0;
+};
+
+struct Hix2Mistral5DsaKvCopyMissesArgs {
+    uint64_t ctl_va;
+    uint64_t miss_block_va;
+    uint64_t miss_slot_va;
+    uint64_t host_kv_va;
+    uint64_t ring_kv_va;
+    uint32_t kv_block_bytes;
+    uint32_t n_blocks;
+    uint32_t n_slots;
     uint32_t pad0;
 };
 

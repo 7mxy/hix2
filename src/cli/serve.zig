@@ -1576,6 +1576,7 @@ fn rejectQwen4OnlyServeOpts(
 
 pub const Mistral5ServeOpts = struct {
     common: CommonServeOpts,
+    kv_cache_mode_opt: ?kv_conv_pager.KvCacheMode = null,
     mtp_swap_order: bool = true,
 };
 
@@ -1620,19 +1621,44 @@ pub fn runMistral5Serve(opts: Mistral5ServeOpts, out: anytype) !void {
         !std.mem.eql(u8, std.mem.sliceTo(raw, 0), "0")
     else
         opts.mtp_swap_order;
+    const m5_types = @import("../model/mistral5/types.zig");
+    const min_pool_blocks: u32 = std.math.divCeil(u32, m5_max_seq, m5_types.KV_BLOCK_SIZE) catch unreachable;
+    var min_vram: u64 = c.topo.gpus[0].vram_bytes;
+    for (0..c.tp_world) |ri| min_vram = @min(min_vram, c.topo.gpus[ri].vram_bytes);
+    const budget: u64 = @intFromFloat(@as(f64, @floatFromInt(min_vram)) * std.math.clamp(c.gpu_mem_util, 0.10, 0.98));
+
+    var kv_mode: m5_types.KvCacheMode = opts.kv_cache_mode_opt orelse .fp16;
     var ecfg = mistral5_engine.EngineConfig{
         .max_seq_len = m5_max_seq,
         .max_chunk = m5_chunk,
         .max_active_seqs = std.math.clamp(c.max_active_seqs, 1, mistral5_engine.max_batch_slots),
         .served_model_name = c.served_model_name,
+        .kv_mode = kv_mode,
         .use_mtp = want_mtp,
         .mtp_swap_order = mtp_swap_order,
         .enforce_zero_eager_decode = true,
     };
-    var min_vram: u64 = c.topo.gpus[0].vram_bytes;
-    for (0..c.tp_world) |ri| min_vram = @min(min_vram, c.topo.gpus[ri].vram_bytes);
-    const budget: u64 = @intFromFloat(@as(f64, @floatFromInt(min_vram)) * std.math.clamp(c.gpu_mem_util, 0.10, 0.98));
-    while (ecfg.max_active_seqs > 1 and mistral5_engine.estimateVramBreakdown(&info, ecfg, c.tp_world).total_bytes > budget) {
+
+    if (opts.kv_cache_mode_opt == null) {
+        const fp16_blocks = mistral5_engine.computePoolBlocksForBudget(&info, ecfg, c.tp_world, budget);
+        if (fp16_blocks < min_pool_blocks) {
+            kv_mode = .int8_per32;
+            ecfg.kv_mode = .int8_per32;
+            const i8_blocks = mistral5_engine.computePoolBlocksForBudget(&info, ecfg, c.tp_world, budget);
+            try out.print("[hix2-serve] mistral5 auto-selected kv_cache=int8_per32 (fp16 fit {d}/{d}, int8 fit {d} blocks for ctx={d} TP={d} max_seqs={d})\n", .{
+                fp16_blocks,
+                min_pool_blocks,
+                i8_blocks,
+                m5_max_seq,
+                c.tp_world,
+                ecfg.max_active_seqs,
+            });
+        }
+    }
+
+    while (ecfg.max_active_seqs > 1 and
+        mistral5_engine.computePoolBlocksForBudget(&info, ecfg, c.tp_world, budget) < min_pool_blocks)
+    {
         if (ecfg.max_chunk > 512 and c.tp_world >= 4 and std.c.getenv("HIX2_M5_CHUNK") == null) {
             ecfg.max_chunk /= 2;
         } else {
@@ -1640,10 +1666,25 @@ pub fn runMistral5Serve(opts: Mistral5ServeOpts, out: anytype) !void {
         }
     }
     while (ecfg.max_chunk > 512 and std.c.getenv("HIX2_M5_CHUNK") == null and
-        mistral5_engine.estimateVramBreakdown(&info, ecfg, c.tp_world).total_bytes > budget)
+        mistral5_engine.computePoolBlocksForBudget(&info, ecfg, c.tp_world, budget) < min_pool_blocks)
     {
         ecfg.max_chunk /= 2;
     }
+    const fit_blocks = mistral5_engine.computePoolBlocksForBudget(&info, ecfg, c.tp_world, budget);
+    if (fit_blocks < min_pool_blocks) {
+        var fail_cfg = ecfg;
+        fail_cfg.kv_pool_blocks = min_pool_blocks;
+        const br_fail = mistral5_engine.estimateVramBreakdown(&info, fail_cfg, c.tp_world);
+        try out.print("Error: insufficient VRAM per rank for mistral5 context={d} TP={d} kv_cache={s} (need {d} MiB, budget {d} MiB); pass --max-seq-len <n>, --kv-cache int8, or more GPUs\n", .{
+            ecfg.max_seq_len,
+            c.tp_world,
+            @tagName(ecfg.kv_mode),
+            br_fail.total_bytes / (1024 * 1024),
+            budget / (1024 * 1024),
+        });
+        return error.OutOfMemory;
+    }
+    ecfg.kv_pool_blocks = fit_blocks;
     const br = mistral5_engine.estimateVramBreakdown(&info, ecfg, c.tp_world);
     if (br.total_bytes > budget) {
         try out.print("Error: insufficient VRAM per rank for mistral5 context={d} TP={d} (need {d} MiB, budget {d} MiB); pass --max-seq-len <n> or more GPUs\n", .{
@@ -1677,13 +1718,15 @@ pub fn runMistral5Serve(opts: Mistral5ServeOpts, out: anytype) !void {
             fn log(cmn: CommonServeOpts, eng_ptr: *mistral5_engine.Mistral5Engine, at: *const live_autotune.LiveAutotuner, w: anytype) !void {
                 const mc = eng_ptr.cfg;
                 const est = mistral5_engine.estimateVramBreakdown(&eng_ptr.info, mc, cmn.tp_world);
-                try w.print("[hix2-serve] arch=mistral5 quant={s} tp={d} model={s} max_seq_len={d} chunk={d} max_seqs={d} mtp={} vram_est={d}MiB/rank", .{
+                try w.print("[hix2-serve] arch=mistral5 quant={s} tp={d} model={s} max_seq_len={d} chunk={d} max_seqs={d} kv_cache={s} kv_pool_tokens={d} mtp={} vram_est={d}MiB/rank", .{
                     @tagName(eng_ptr.info.mc.quant_format),
                     cmn.tp_world,
                     cmn.served_model_name,
                     mc.max_seq_len,
                     mc.max_chunk,
                     mc.max_active_seqs,
+                    @tagName(mc.kv_mode),
+                    @as(u64, eng_ptr.rn.kv_pool_blocks) * @import("../model/mistral5/types.zig").KV_BLOCK_SIZE,
                     eng_ptr.active_mtp,
                     est.total_bytes / (1024 * 1024),
                 });

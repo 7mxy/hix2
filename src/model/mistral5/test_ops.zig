@@ -562,7 +562,7 @@ fn testDsaSparseIdxAndMqa(c: Ctx, out: anytype) !void {
         .topk = topk,
         .scale = attn_scale,
         .pos_imm = q_start,
-        .pad = 0,
+        .kv_mode = abi.HIX2_M5_KV_MODE_FP16,
     });
     try launch(c, c.k.dsa_mqa_reduce, .{ n_qh, M, 1 }, .{ 256, 1, 1 }, abi.Hix2Mistral5DsaMqaReduceArgs{
         .partial_va = part_d.va,
@@ -743,6 +743,215 @@ fn testDsaSparseIdxAndMqa(c: Ctx, out: anytype) !void {
             }
         }
         try out.print("[PASS] mistral5_dsa_idx_tiled_topk2048: m={d} ctx={d}\n", .{ T_M, T_CTX });
+    }
+
+    // Paged INT8_PER32 DSA path: dsa_kv_commit_i8 + scrambled block_table + idx_scores_i8 + mqa_decode_splitk_i8 + mqa_prefill_i8
+    {
+        const n_blks: u32 = (N_CTX + types.KV_BLOCK_SIZE - 1) / types.KV_BLOCK_SIZE;
+        const bt_host = try c.allocator.alloc(u32, n_blks);
+        defer c.allocator.free(bt_host);
+        for (0..n_blks) |bi| bt_host[bi] = @intCast(n_blks - 1 - bi); // reversed block permutation
+
+        const pm = c.arena.mark();
+        defer c.arena.reset(pm);
+        const bt_d = try c.arena.allocUpload(c.device, std.mem.sliceAsBytes(bt_host), 128);
+        const kc_i8 = try c.arena.alloc(@as(usize, n_blks) * types.kvPoolBlockBytes(.int8_per32, hd), 256);
+        const vc_i8 = try c.arena.alloc(@as(usize, n_blks) * types.kvPoolBlockBytes(.int8_per32, hd), 256);
+        const ikc_i8 = try c.arena.alloc(@as(usize, n_blks) * types.kvPoolBlockBytes(.int8_per32, idx_hd), 256);
+
+        try launch(c, c.k.dsa_kv_commit_i8, .{ N_CTX, 1, 1 }, .{ 256, 1, 1 }, abi.Hix2Mistral5DsaKvCommitArgs{
+            .k_in_va = kc_d.va,
+            .v_in_va = vc_d.va,
+            .idx_k_in_va = ikc_d.va,
+            .k_cache_va = kc_i8.va,
+            .v_cache_va = vc_i8.va,
+            .idx_k_cache_va = ikc_i8.va,
+            .pos_ptr_va = 0,
+            .block_table_va = bt_d.va,
+            .m_tokens = N_CTX,
+            .head_dim = hd,
+            .idx_dim = idx_hd,
+            .max_seq_len = N_CTX,
+            .kv_mode = abi.HIX2_M5_KV_MODE_INT8_PER32,
+            .pos_imm = 0,
+        });
+        try launch(c, c.k.dsa_idx_scores_i8, .{ (N_CTX + 63) / 64, (M + 31) / 32, 1 }, .{ 256, 1, 1 }, abi.Hix2Mistral5DsaIdxScoresArgs{
+            .q_idx_va = iq_d.va,
+            .w_proj_va = iw_d.va,
+            .k_idx_cache_va = ikc_i8.va,
+            .scores_out_va = sc_d.va,
+            .q_start_ptr_va = 0,
+            .block_table_va = bt_d.va,
+            .m_tokens = M,
+            .n_heads = idx_nh,
+            .head_dim = idx_hd,
+            .scores_stride = N_CTX,
+            .scale = idx_scale,
+            .q_start_imm = q_start,
+            .kv_mode = abi.HIX2_M5_KV_MODE_INT8_PER32,
+        });
+        try launch(c, c.k.dsa_idx_topk, .{ M, 1, 1 }, .{ 256, 1, 1 }, abi.Hix2Mistral5DsaIdxTopkArgs{
+            .scores_va = sc_d.va,
+            .topk_ids_va = tk_d.va,
+            .q_start_ptr_va = 0,
+            .m_tokens = M,
+            .scores_stride = N_CTX,
+            .topk = topk,
+            .q_start_imm = q_start,
+        });
+        try launch(c, c.k.dsa_mqa_decode_splitk_i8, .{ n_qh, 8, M }, .{ 64, 1, 1 }, abi.Hix2Mistral5DsaMqaDecodeArgs{
+            .q_va = q_d.va,
+            .k_cache_va = kc_i8.va,
+            .v_cache_va = vc_i8.va,
+            .topk_ids_va = tk_d.va,
+            .pos_ptr_va = 0,
+            .partial_va = part_d.va,
+            .lse_va = lse_d.va,
+            .block_table_va = bt_d.va,
+            .m_tokens = M,
+            .n_q_heads = n_qh,
+            .head_dim = hd,
+            .num_splits = 8,
+            .topk = topk,
+            .scale = attn_scale,
+            .pos_imm = q_start,
+            .kv_mode = abi.HIX2_M5_KV_MODE_INT8_PER32,
+        });
+        try launch(c, c.k.dsa_mqa_reduce, .{ n_qh, M, 1 }, .{ 256, 1, 1 }, abi.Hix2Mistral5DsaMqaReduceArgs{
+            .partial_va = part_d.va,
+            .lse_va = lse_d.va,
+            .out_va = out_dec_d.va,
+            .m_tokens = M,
+            .n_q_heads = n_qh,
+            .head_dim = hd,
+            .num_splits = 8,
+        });
+        try launch(c, c.k.dsa_mqa_prefill_i8, .{ (n_qh + 3) / 4, M, 1 }, .{ 128, 1, 1 }, abi.Hix2Mistral5DsaMqaPrefillArgs{
+            .q_va = q_d.va,
+            .k_cache_va = kc_i8.va,
+            .v_cache_va = vc_i8.va,
+            .topk_ids_va = tk_d.va,
+            .out_va = out_pf_d.va,
+            .block_table_va = bt_d.va,
+            .m_tokens = M,
+            .q_start_pos = q_start,
+            .n_q_heads = n_qh,
+            .head_dim = hd,
+            .topk = topk,
+            .scale = attn_scale,
+            .kv_mode = abi.HIX2_M5_KV_MODE_INT8_PER32,
+        });
+
+        try c.arena.copyOut(c.device, std.mem.sliceAsBytes(got_dec), out_dec_d);
+        try c.arena.copyOut(c.device, std.mem.sliceAsBytes(got_pf), out_pf_d);
+        try c.arena.copyOut(c.device, std.mem.sliceAsBytes(got_tk), tk_d);
+
+        // Build ref over the i8-selected topk IDs and verify int8 quantization error <= 2.5e-2
+        for (0..M) |mi| {
+            const ids = got_tk[mi * topk ..][0..topk];
+            for (0..n_qh) |qh| {
+                const q_base = (mi * n_qh + qh) * hd;
+                var max_s: f64 = -1e30;
+                var scores = try c.allocator.alloc(f64, topk);
+                defer c.allocator.free(scores);
+                for (ids, 0..) |id, ki| {
+                    var dot: f64 = 0.0;
+                    const kb = @as(usize, @intCast(id)) * hd;
+                    for (0..hd) |d| {
+                        dot += util.common.f16BitsToF64(q_arr[q_base + d]) * util.common.f16BitsToF64(k_cache[kb + d]);
+                    }
+                    scores[ki] = dot * @as(f64, attn_scale);
+                    max_s = @max(max_s, scores[ki]);
+                }
+                var sum_e: f64 = 0.0;
+                for (scores) |*s| {
+                    s.* = @exp(s.* - max_s);
+                    sum_e += s.*;
+                }
+                for (0..hd) |d| {
+                    var acc: f64 = 0.0;
+                    for (ids, 0..) |id, ki| {
+                        const w = scores[ki] / sum_e;
+                        acc += w * util.common.f16BitsToF64(v_cache[@as(usize, @intCast(id)) * hd + d]);
+                    }
+                    ref[(mi * n_qh + qh) * hd + d] = acc;
+                }
+            }
+        }
+        try report(out, "mistral5_dsa_mqa_decode_splitk_i8", util.common.compareF16VsF64(got_dec, ref), 2.5e-2);
+        try report(out, "mistral5_dsa_mqa_prefill_i8", util.common.compareF16VsF64(got_pf, ref), 2.5e-2);
+
+        // Also test tiled BM=32 dsa_idx_scores_i8 + topk=2048 with paged block_table
+        const T_M: u32 = 37;
+        const T_CTX: u32 = 4200;
+        const T_TOPK: u32 = 2048;
+        const T_NH: u32 = 4;
+        const t_blks: u32 = (T_CTX + types.KV_BLOCK_SIZE - 1) / types.KV_BLOCK_SIZE;
+        const tbt_h = try c.allocator.alloc(u32, t_blks);
+        defer c.allocator.free(tbt_h);
+        for (0..t_blks) |bi| tbt_h[bi] = @intCast((bi * 73 + 5) % t_blks);
+        const tkc = try c.allocator.alloc(u16, T_CTX * idx_hd);
+        defer c.allocator.free(tkc);
+        const tiq = try c.allocator.alloc(u16, T_M * T_NH * idx_hd);
+        defer c.allocator.free(tiq);
+        const tiw = try c.allocator.alloc(u16, T_M * T_NH);
+        defer c.allocator.free(tiw);
+        util.common.fillDetF16(tkc, 501, 0.04);
+        util.common.fillDetF16(tiq, 502, 0.05);
+        util.common.fillDetF16(tiw, 503, 0.8);
+        const tbt_d = try c.arena.allocUpload(c.device, std.mem.sliceAsBytes(tbt_h), 128);
+        const tkc_d = try c.arena.allocUpload(c.device, std.mem.sliceAsBytes(tkc), 128);
+        const tiq_d = try c.arena.allocUpload(c.device, std.mem.sliceAsBytes(tiq), 128);
+        const tiw_d = try c.arena.allocUpload(c.device, std.mem.sliceAsBytes(tiw), 128);
+        const tikc_i8 = try c.arena.alloc(@as(usize, t_blks) * types.kvPoolBlockBytes(.int8_per32, idx_hd), 256);
+        const tsc_d = try c.arena.alloc(T_M * T_CTX * 4, 128);
+        const ttk_d = try c.arena.alloc(T_M * T_TOPK * 4, 128);
+        const tq_start: u32 = T_CTX - T_M;
+        const tidx_scale: f32 = 1.0 / @sqrt(@as(f32, @floatFromInt(T_NH * idx_hd)));
+        try launch(c, c.k.dsa_kv_commit_i8, .{ T_CTX, 1, 1 }, .{ 256, 1, 1 }, abi.Hix2Mistral5DsaKvCommitArgs{
+            .k_in_va = tkc_d.va, .v_in_va = tkc_d.va, .idx_k_in_va = tkc_d.va,
+            .k_cache_va = tikc_i8.va, .v_cache_va = tikc_i8.va, .idx_k_cache_va = tikc_i8.va,
+            .pos_ptr_va = 0, .block_table_va = tbt_d.va, .m_tokens = T_CTX, .head_dim = idx_hd, .idx_dim = idx_hd,
+            .max_seq_len = T_CTX, .kv_mode = abi.HIX2_M5_KV_MODE_INT8_PER32, .pos_imm = 0,
+        });
+        try launch(c, c.k.dsa_idx_scores_i8, .{ (T_CTX + 63) / 64, (T_M + 31) / 32, 1 }, .{ 256, 1, 1 }, abi.Hix2Mistral5DsaIdxScoresArgs{
+            .q_idx_va = tiq_d.va, .w_proj_va = tiw_d.va, .k_idx_cache_va = tikc_i8.va, .scores_out_va = tsc_d.va,
+            .q_start_ptr_va = 0, .block_table_va = tbt_d.va, .m_tokens = T_M, .n_heads = T_NH, .head_dim = idx_hd,
+            .scores_stride = T_CTX, .scale = tidx_scale, .q_start_imm = tq_start, .kv_mode = abi.HIX2_M5_KV_MODE_INT8_PER32,
+        });
+        try launch(c, c.k.dsa_idx_topk, .{ T_M, 1, 1 }, .{ 256, 1, 1 }, abi.Hix2Mistral5DsaIdxTopkArgs{
+            .scores_va = tsc_d.va, .topk_ids_va = ttk_d.va, .q_start_ptr_va = 0,
+            .m_tokens = T_M, .scores_stride = T_CTX, .topk = T_TOPK, .q_start_imm = tq_start,
+        });
+        const t_sc = try c.allocator.alloc(f32, T_M * T_CTX);
+        defer c.allocator.free(t_sc);
+        try c.arena.copyOut(c.device, std.mem.sliceAsBytes(t_sc), tsc_d);
+        var max_rel: f64 = 0.0;
+        for ([_]u32{ 0, 15, 32, 36 }) |mi| {
+            const q_abs = tq_start + mi;
+            var diff2: f64 = 0.0;
+            var ref2: f64 = 0.0;
+            for (0..q_abs + 1) |kp| {
+                var tot: f64 = 0.0;
+                for (0..T_NH) |h| {
+                    var dot: f64 = 0.0;
+                    for (0..idx_hd) |d| {
+                        dot += util.common.f16BitsToF64(tiq[(mi * T_NH + h) * idx_hd + d]) *
+                            util.common.f16BitsToF64(tkc[kp * idx_hd + d]);
+                    }
+                    if (dot > 0.0) tot += dot * (util.common.f16BitsToF64(tiw[mi * T_NH + h]) * @as(f64, tidx_scale));
+                }
+                const d = @as(f64, t_sc[mi * T_CTX + kp]) - tot;
+                diff2 += d * d;
+                ref2 += tot * tot;
+            }
+            max_rel = @max(max_rel, @sqrt(diff2 / (ref2 + 1e-12)));
+        }
+        if (!(max_rel <= 0.025)) {
+            try out.print("[FAIL] mistral5_dsa_idx_tiled_i8: rel_l2={e:.3}\n", .{max_rel});
+            return error.VerificationFailed;
+        }
+        try out.print("[PASS] mistral5_dsa_idx_tiled_i8_paged: m={d} ctx={d} rel_l2={e:.3}\n", .{ T_M, T_CTX, max_rel });
     }
 }
 
@@ -1255,9 +1464,13 @@ fn runSyntheticEngineAndTpTest(
     gpu_list: []const u32,
     mem_kind: hal.MemKind,
     quant_mode: types.QuantMode,
+    kv_mode: types.KvCacheMode,
     out: anytype,
 ) !void {
-    const tag = if (quant_mode == .hi2_v6) "hi2_v6" else "mxfp4";
+    const q_tag = if (quant_mode == .hi2_v6) "hi2_v6" else "mxfp4";
+    const kv_tag = if (kv_mode == .int8_per32) "i8" else "f16";
+    var tag_buf: [32]u8 = undefined;
+    const tag = try std.fmt.bufPrint(&tag_buf, "{s}_{s}", .{ q_tag, kv_tag });
     const pack_path = if (quant_mode == .hi2_v6)
         ".zig-cache/tmp_mistral5_synth_hi2.hix2pack"
     else
@@ -1267,10 +1480,12 @@ fn runSyntheticEngineAndTpTest(
 
     try buildSyntheticMistral5Pack(allocator, pack_path, quant_mode);
 
-    // 1) Engine test with zero-eager AQL graph + MTP + multi-seq batching on 1 GPU
+    // 1) Engine test with zero-eager AQL graph + MTP + multi-seq batching + tight pooled blocks on 1 GPU
     var single_gpu = [1]u32{gpu_list[0]};
     var single_topo = topo;
     single_topo.num_gpus = 1;
+    // Use constrained pool (4 blocks = 64 tok total) on i8 to verify tight pool accounting & block reuse across slots
+    const pool_blocks_cfg: u32 = if (kv_mode == .int8_per32) 4 else 0;
     const eng = try engine_mod.Mistral5Engine.initFromPack(
         allocator,
         io,
@@ -1284,6 +1499,8 @@ fn runSyntheticEngineAndTpTest(
             .max_seq_len = 256,
             .max_chunk = 32,
             .max_active_seqs = 2,
+            .kv_mode = kv_mode,
+            .kv_pool_blocks = pool_blocks_cfg,
             .use_mtp = true,
             .enforce_zero_eager_decode = true,
         },
@@ -1345,6 +1562,7 @@ fn runSyntheticEngineAndTpTest(
                 .max_seq_len = 256,
                 .max_chunk = 32,
                 .max_active_seqs = 1,
+                .kv_mode = kv_mode,
                 .use_mtp = true,
                 .enforce_zero_eager_decode = true,
             },
@@ -1388,6 +1606,7 @@ fn runSyntheticEngineAndTpTest(
         const runners = [_]*engine_mod.Mistral5Engine{ eng, eng_tp2 };
         const dsts = [_][]f32{ tp1_logits, tp2_logits };
         for (runners, dsts) |e, dst| {
+            try e.rn.releaseSeqBlocks(&e.slots[0].seq);
             try runner_mod.resetSeqSlot(allocator, device, e.rn.ranks, &e.slots[0].seq);
             const seqs = [_]*types.SeqSlot{&e.slots[0].seq};
             const tok_rows = [_][]const u32{&prompt};
@@ -1438,6 +1657,7 @@ fn runSyntheticEngineAndTpTest(
                 .max_seq_len = 256,
                 .max_chunk = 4,
                 .max_active_seqs = 1,
+                .kv_mode = kv_mode,
                 .use_mtp = true,
                 .enforce_zero_eager_decode = true,
             },
@@ -1474,6 +1694,7 @@ fn runSyntheticEngineAndTpTest(
         const c4_logits = try allocator.alloc(f32, v_tot);
         defer allocator.free(c4_logits);
         {
+            try eng.rn.releaseSeqBlocks(&eng.slots[0].seq);
             try runner_mod.resetSeqSlot(allocator, device, eng.rn.ranks, &eng.slots[0].seq);
             const seqs32 = [_]*types.SeqSlot{&eng.slots[0].seq};
             const rows32 = [_][]const u32{&prompt20};
@@ -1481,6 +1702,7 @@ fn runSyntheticEngineAndTpTest(
             try eng.rn.syncAll();
             try device.copyD2H(std.mem.sliceAsBytes(c32_logits), eng.rn.ranks[0].arena_scratch.buf, eng.rn.ranks[0].scratch.logits.offset);
 
+            try eng_c4.rn.releaseSeqBlocks(&eng_c4.slots[0].seq);
             try runner_mod.resetSeqSlot(allocator, device, eng_c4.rn.ranks, &eng_c4.slots[0].seq);
             const seqs4 = [_]*types.SeqSlot{&eng_c4.slots[0].seq};
             var off: usize = 0;
@@ -1755,6 +1977,7 @@ pub fn runTestMistral5(
     try testRouterAndMxfp4Moe(ctx, out);
     try testRelu2FwhtAndCid18Gemm(ctx, out);
 
-    try runSyntheticEngineAndTpTest(allocator, io, device, hsaco_dir, topo, gpu_list, mem_kind, .mxfp4, out);
-    try runSyntheticEngineAndTpTest(allocator, io, device, hsaco_dir, topo, gpu_list, mem_kind, .hi2_v6, out);
+    try runSyntheticEngineAndTpTest(allocator, io, device, hsaco_dir, topo, gpu_list, mem_kind, .mxfp4, .fp16, out);
+    try runSyntheticEngineAndTpTest(allocator, io, device, hsaco_dir, topo, gpu_list, mem_kind, .hi2_v6, .fp16, out);
+    try runSyntheticEngineAndTpTest(allocator, io, device, hsaco_dir, topo, gpu_list, mem_kind, .hi2_v6, .int8_per32, out);
 }

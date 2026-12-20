@@ -25,6 +25,8 @@ pub const EngineConfig = struct {
     max_chunk: u32 = 512,
     max_active_seqs: usize = 4,
     served_model_name: []const u8 = "mistral5-nano",
+    kv_mode: types.KvCacheMode = .fp16,
+    kv_pool_blocks: u32 = 0,
     use_mtp: bool = true,
     mtp_swap_order: bool = true,
     enforce_zero_eager_decode: bool = false,
@@ -36,14 +38,16 @@ pub const EngineConfig = struct {
 pub const VramBreakdown = struct {
     weights_bytes: u64,
     scratch_bytes: u64,
+    gdp_per_slot_bytes: u64,
+    kv_pool_bytes: u64,
+    kv_pool_blocks: u32,
     kv_per_slot_bytes: u64,
     total_bytes: u64,
 };
 
-pub fn estimateKvBytesPerSlot(
+pub fn estimateGdpBytesPerSlot(
     mc: *const model_config.ModelConfig,
     n_gdp: u32,
-    n_dsa: u32,
     has_mtp: bool,
     max_seq_len: u32,
     tp_world: u32,
@@ -55,13 +59,40 @@ pub fn estimateKvBytesPerSlot(
         h_loc * 3 * 64 * 3 * 2 +
         h_loc * 64 * 128 * 4;
     const gdp_tot: u64 = @as(u64, n_gdp) * types.GDP_BANKS * gdp_bank_bytes;
-
-    const hd: u64 = mc.head_dim;
-    const idx_d: u64 = mc.dsa_head_dim;
-    const n_dsa_all: u64 = n_dsa + @as(u64, if (has_mtp) 1 else 0);
-    const dsa_tot: u64 = n_dsa_all * max_seq_len * (hd * 2 + hd * 2 + idx_d * 2);
+    const max_blocks: u64 = std.math.divCeil(u32, max_seq_len, types.KV_BLOCK_SIZE) catch unreachable;
+    const bt_bytes: u64 = @max(@as(u64, 256), max_blocks * 4);
     const mtp_h: u64 = if (has_mtp) @as(u64, mc.hidden_size) * 2 + 256 else 0;
-    return std.mem.alignForward(u64, gdp_tot + dsa_tot + mtp_h + 4096, 4096);
+    return std.mem.alignForward(u64, gdp_tot + bt_bytes + mtp_h + 4096, 4096);
+}
+
+pub fn kvPoolBlockBytesTotal(
+    mc: *const model_config.ModelConfig,
+    n_dsa: u32,
+    has_mtp: bool,
+    kv_mode: types.KvCacheMode,
+) u64 {
+    const n_dsa_all: u64 = n_dsa + @as(u64, if (has_mtp) 1 else 0);
+    return n_dsa_all * (types.kvPoolBlockBytes(kv_mode, mc.head_dim) * 2 + types.kvPoolBlockBytes(kv_mode, mc.dsa_head_dim));
+}
+
+pub fn effectivePoolBlocks(max_seq_len: u32, max_active_seqs: usize, kv_pool_blocks: u32) u32 {
+    const min_blocks = std.math.divCeil(u32, max_seq_len, types.KV_BLOCK_SIZE) catch unreachable;
+    if (kv_pool_blocks > 0) return kv_pool_blocks;
+    return min_blocks * @as(u32, @intCast(@max(@as(usize, 1), max_active_seqs)));
+}
+
+pub fn estimateKvBytesPerSlot(
+    mc: *const model_config.ModelConfig,
+    n_gdp: u32,
+    n_dsa: u32,
+    has_mtp: bool,
+    max_seq_len: u32,
+    tp_world: u32,
+) u64 {
+    const gdp_b = estimateGdpBytesPerSlot(mc, n_gdp, has_mtp, max_seq_len, tp_world);
+    const n_dsa_all: u64 = n_dsa + @as(u64, if (has_mtp) 1 else 0);
+    const dsa_tot: u64 = n_dsa_all * max_seq_len * types.kvDsaLayerBytesPerToken(.fp16, mc.head_dim, mc.dsa_head_dim);
+    return std.mem.alignForward(u64, gdp_b + dsa_tot, 4096);
 }
 
 pub fn estimateScratchBytes(
@@ -125,21 +156,50 @@ pub fn estimateVramBreakdown(
     cfg: EngineConfig,
     tp_world: u32,
 ) VramBreakdown {
-    const kv_per = estimateKvBytesPerSlot(&info.mc, info.n_gdp, info.n_dsa, info.has_mtp, cfg.max_seq_len, tp_world);
+    const gdp_per = estimateGdpBytesPerSlot(&info.mc, info.n_gdp, info.has_mtp, cfg.max_seq_len, tp_world);
     const sc = estimateScratchBytes(&info.mc, cfg.max_chunk, cfg.max_seq_len, tp_world);
-    const kv_tot = kv_per * @as(u64, cfg.max_active_seqs) + 8 * 1024 * 1024;
+    const pool_blks = effectivePoolBlocks(cfg.max_seq_len, cfg.max_active_seqs, cfg.kv_pool_blocks);
+    const blk_b = kvPoolBlockBytesTotal(&info.mc, info.n_dsa, info.has_mtp, cfg.kv_mode);
+    const pool_bytes = std.mem.alignForward(u64, @as(u64, pool_blks) * blk_b + 65_536, 4096);
+    const kv_tot = gdp_per * @as(u64, cfg.max_active_seqs) + pool_bytes + 8 * 1024 * 1024;
     const wb = info.weights_bytes_per_rank;
+    const kv_per_equiv = gdp_per + pool_bytes / @max(@as(u64, 1), cfg.max_active_seqs);
     return .{
         .weights_bytes = wb,
         .scratch_bytes = sc,
-        .kv_per_slot_bytes = kv_per,
+        .gdp_per_slot_bytes = gdp_per,
+        .kv_pool_bytes = pool_bytes,
+        .kv_pool_blocks = pool_blks,
+        .kv_per_slot_bytes = kv_per_equiv,
         .total_bytes = wb + sc + kv_tot,
     };
+}
+
+pub fn computePoolBlocksForBudget(
+    info: *const weights_mod.PackVramInfo,
+    cfg: EngineConfig,
+    tp_world: u32,
+    budget_bytes: u64,
+) u32 {
+    const gdp_per = estimateGdpBytesPerSlot(&info.mc, info.n_gdp, info.has_mtp, cfg.max_seq_len, tp_world);
+    const sc = estimateScratchBytes(&info.mc, cfg.max_chunk, cfg.max_seq_len, tp_world);
+    const overhead = info.weights_bytes_per_rank + sc + gdp_per * @as(u64, cfg.max_active_seqs) + 8 * 1024 * 1024;
+    if (budget_bytes <= overhead) return 0;
+    const rem_pool_aligned = (budget_bytes - overhead) & ~@as(u64, 4095);
+    if (rem_pool_aligned <= 65_536) return 0;
+    const blk_b = kvPoolBlockBytesTotal(&info.mc, info.n_dsa, info.has_mtp, cfg.kv_mode);
+    if (blk_b == 0) return 0;
+    const fit: u64 = (rem_pool_aligned - 65_536) / blk_b;
+    const min_blks: u64 = std.math.divCeil(u32, cfg.max_seq_len, types.KV_BLOCK_SIZE) catch unreachable;
+    const max_useful: u64 = min_blks * @as(u64, @max(@as(usize, 1), cfg.max_active_seqs));
+    return @intCast(@min(fit, max_useful));
 }
 
 const Waiting = struct {
     req_id: u64,
     prompt_tokens: []u32,
+    orig_prompt_len: usize,
+    prior_generated: usize = 0,
     sampling: util.sampling.SamplingParams,
     eos_token_id: ?u32,
 };
@@ -151,6 +211,7 @@ const Slot = struct {
     history: std.ArrayList(u32) = .empty,
     sampling: util.sampling.SamplingParams = .{},
     eos_token_id: ?u32 = null,
+    orig_prompt_len: usize = 0,
     prompt_len: usize = 0,
     processed_pos: usize = 0,
     generated_count: usize = 0,
@@ -196,10 +257,14 @@ pub const Mistral5Engine = struct {
         const info = try weights_mod.readPackVramInfo(allocator, pack_path, tp_world);
         var cfg = cfg_in;
         cfg.max_active_seqs = std.math.clamp(cfg.max_active_seqs, 1, max_batch_slots);
+        cfg.kv_pool_blocks = effectivePoolBlocks(cfg.max_seq_len, cfg.max_active_seqs, cfg.kv_pool_blocks);
         const br = estimateVramBreakdown(&info, cfg, tp_world);
         const w_budget: usize = if (cfg.weights_vram_budget > 0) cfg.weights_vram_budget else @intCast(br.weights_bytes);
         const s_budget: usize = if (cfg.scratch_vram_budget > 0) cfg.scratch_vram_budget else @intCast(br.scratch_bytes);
-        const k_budget: usize = if (cfg.kv_vram_budget > 0) cfg.kv_vram_budget else @intCast(br.kv_per_slot_bytes * cfg.max_active_seqs + 8 * 1024 * 1024);
+        const k_budget: usize = if (cfg.kv_vram_budget > 0)
+            cfg.kv_vram_budget
+        else
+            @intCast(br.gdp_per_slot_bytes * cfg.max_active_seqs + br.kv_pool_bytes + 8 * 1024 * 1024);
 
         const eng = try allocator.create(Mistral5Engine);
         errdefer allocator.destroy(eng);
@@ -215,6 +280,8 @@ pub const Mistral5Engine = struct {
             pack_path,
             cfg.max_chunk,
             cfg.max_seq_len,
+            cfg.kv_mode,
+            cfg.kv_pool_blocks,
             w_budget,
             s_budget,
             k_budget,
@@ -295,40 +362,61 @@ pub const Mistral5Engine = struct {
             .emit_text = !stop_eos,
             .finished = finished,
             .finish_reason = reason,
-            .prompt_tokens = sl.prompt_len,
+            .prompt_tokens = sl.orig_prompt_len,
             .completion_tokens = sl.generated_count,
             .cached_prompt_tokens = 0,
         });
         if (finished) {
+            try self.rn.releaseSeqBlocks(&sl.seq);
             sl.in_use = false;
             sl.has_draft = false;
             self.total_requests_completed += 1;
         }
     }
 
+    fn extraBlocksForEndPos(seq: *const types.SeqSlot, max_seq_len: u32, end_pos: u32) u32 {
+        const clamped = @min(max_seq_len, end_pos);
+        const req_blks = std.math.divCeil(u32, clamped, types.KV_BLOCK_SIZE) catch unreachable;
+        return req_blks -| @as(u32, @intCast(seq.blocks.items.len));
+    }
+
     fn admitWaiting(self: *Mistral5Engine) !void {
         while (self.waiting.items.len > 0) {
             var free_slot: ?*Slot = null;
+            var reserved_active_blks: u32 = 0;
             for (self.slots) |*sl| {
                 if (!sl.in_use) {
-                    free_slot = sl;
-                    break;
+                    if (free_slot == null) free_slot = sl;
+                } else {
+                    const target_end: u32 = @intCast(@min(
+                        @as(usize, self.cfg.max_seq_len),
+                        @max(sl.prompt_len + 1, sl.processed_pos + 2),
+                    ));
+                    reserved_active_blks +|= extraBlocksForEndPos(&sl.seq, self.cfg.max_seq_len, target_end);
                 }
             }
             const sl = free_slot orelse break;
+            const wr0 = self.waiting.items[0];
+            const min_need: u32 = @min(self.cfg.max_seq_len, @as(u32, @intCast(wr0.prompt_tokens.len + 1)));
+            const need_blks = std.math.divCeil(u32, min_need, types.KV_BLOCK_SIZE) catch unreachable;
+            if (self.rn.freeBlocksCount() < need_blks +| reserved_active_blks) break;
+
             const wr = self.waiting.orderedRemove(0);
             defer self.allocator.free(wr.prompt_tokens);
 
+            try self.rn.releaseSeqBlocks(&sl.seq);
             try runner_mod.resetSeqSlot(self.allocator, self.device, self.rn.ranks, &sl.seq);
+            try self.rn.ensureSeqBlocks(&sl.seq, min_need);
             sl.history.clearRetainingCapacity();
             try sl.history.appendSlice(self.allocator, wr.prompt_tokens);
             sl.in_use = true;
             sl.req_id = wr.req_id;
             sl.sampling = wr.sampling;
             sl.eos_token_id = wr.eos_token_id;
+            sl.orig_prompt_len = wr.orig_prompt_len;
             sl.prompt_len = wr.prompt_tokens.len;
             sl.processed_pos = 0;
-            sl.generated_count = 0;
+            sl.generated_count = wr.prior_generated;
             sl.pending_tok = 0;
             sl.has_draft = false;
             sl.mtp_kv_valid = true;
@@ -397,13 +485,14 @@ pub const Mistral5Engine = struct {
 
         if (!is_last) return;
         if (sl.sampling.max_tokens == 0) {
+            try self.rn.releaseSeqBlocks(&sl.seq);
             try self.deltas.append(self.allocator, .{
                 .req_id = sl.req_id,
                 .token_id = 0,
                 .emit_text = false,
                 .finished = true,
                 .finish_reason = "length",
-                .prompt_tokens = sl.prompt_len,
+                .prompt_tokens = sl.orig_prompt_len,
                 .completion_tokens = 0,
                 .cached_prompt_tokens = 0,
             });
@@ -438,6 +527,10 @@ pub const Mistral5Engine = struct {
 
         var targets: [2]u32 = undefined;
         try self.rn.argmaxStepTokens(2, &targets);
+        if (self.prof) |p| {
+            p.endKernelTraceStep(self.rn.ranks[0].dev_idx, true);
+            p.recordStepEx(prof_mod.nowMonotonicNs() -| t0_ns, 0, 1, 0, 0, false, capture_sink.replayed, false, 0);
+        }
         self.total_decode_steps += 1;
         self.total_mtp_drafted += 1;
 
@@ -450,12 +543,19 @@ pub const Mistral5Engine = struct {
 
             try self.emitToken(sl, draft);
             if (sl.in_use) {
+                const t1_ns: u64 = if (self.prof != null) prof_mod.nowMonotonicNs() else 0;
+                if (self.prof) |p| p.beginKernelTraceStep();
+                errdefer if (self.prof) |p| p.endKernelTraceStep(self.rn.ranks[0].dev_idx, false);
                 const t1 = targets[1];
                 try self.rn.captureBaseStreamsForMtp(&sl.seq, 2, 0, false);
                 const pair_mtp = [2]u32{ draft, t1 };
                 sl.draft_tok = try self.rn.forwardMtpBatch(&sl.seq, &pair_mtp, base_pos, false, true);
                 sl.pending_tok = t1;
                 sl.has_draft = true;
+                if (self.prof) |p| {
+                    p.endKernelTraceStep(self.rn.ranks[0].dev_idx, true);
+                    p.recordStepEx(prof_mod.nowMonotonicNs() -| t1_ns, 0, 1, 0, 0, false, false, false, 0);
+                }
                 try self.emitToken(sl, t1);
             }
         } else {
@@ -467,14 +567,17 @@ pub const Mistral5Engine = struct {
             const t0 = targets[0];
             try self.emitToken(sl, t0);
             if (sl.in_use) {
+                const t1_ns: u64 = if (self.prof != null) prof_mod.nowMonotonicNs() else 0;
+                if (self.prof) |p| p.beginKernelTraceStep();
+                errdefer if (self.prof) |p| p.endKernelTraceStep(self.rn.ranks[0].dev_idx, false);
                 sl.draft_tok = try self.rn.forwardMtpDraftStep(&sl.seq, 0, t0, base_pos, false);
                 sl.pending_tok = t0;
                 sl.has_draft = true;
+                if (self.prof) |p| {
+                    p.endKernelTraceStep(self.rn.ranks[0].dev_idx, true);
+                    p.recordStepEx(prof_mod.nowMonotonicNs() -| t1_ns, 0, 1, 0, 0, false, false, false, 0);
+                }
             }
-        }
-        if (self.prof) |p| {
-            p.endKernelTraceStep(self.rn.ranks[0].dev_idx, true);
-            p.recordStepEx(prof_mod.nowMonotonicNs() -| t0_ns, 0, 1, 0, 0, false, capture_sink.replayed, false, 0);
         }
     }
 
@@ -546,6 +649,8 @@ pub const Mistral5Engine = struct {
     ) !u64 {
         if (images.len > 0) return error.UnsupportedMultimodal;
         if (prompt_tokens.len == 0 or prompt_tokens.len >= self.cfg.max_seq_len) return error.PromptTooLong;
+        const need_blks = std.math.divCeil(u32, @as(u32, @intCast(prompt_tokens.len + 1)), types.KV_BLOCK_SIZE) catch unreachable;
+        if (need_blks > self.rn.kv_pool_blocks) return error.PromptTooLong;
 
         const rid = self.next_req_id;
         self.next_req_id += 1;
@@ -554,6 +659,8 @@ pub const Mistral5Engine = struct {
         try self.waiting.append(self.allocator, .{
             .req_id = rid,
             .prompt_tokens = copy,
+            .orig_prompt_len = prompt_tokens.len,
+            .prior_generated = 0,
             .sampling = sampling,
             .eos_token_id = eos_token_id,
         });
@@ -571,6 +678,7 @@ pub const Mistral5Engine = struct {
         }
         for (self.slots) |*sl| {
             if (sl.in_use and sl.req_id == req_id) {
+                self.rn.releaseSeqBlocks(&sl.seq) catch {};
                 sl.in_use = false;
                 sl.has_draft = false;
                 self.total_requests_cancelled += 1;
@@ -583,23 +691,71 @@ pub const Mistral5Engine = struct {
     pub fn step(self: *Mistral5Engine) !bool {
         try self.admitWaiting();
 
+        var free_rem: u32 = self.rn.freeBlocksCount();
         var dec_slots: [max_batch_slots]*Slot = undefined;
         var n_dec: usize = 0;
         var pf_slot: ?*Slot = null;
+        var any_in_use: bool = false;
+        var newest_active: ?*Slot = null;
 
         for (self.slots) |*sl| {
             if (!sl.in_use) continue;
+            any_in_use = true;
+            if (newest_active == null or sl.req_id > newest_active.?.req_id) newest_active = sl;
             if (sl.processed_pos < sl.prompt_len) {
-                if (pf_slot == null) pf_slot = sl;
+                if (pf_slot == null) {
+                    const next_need = extraBlocksForEndPos(&sl.seq, self.cfg.max_seq_len, sl.seq.pos + 1);
+                    if (next_need <= free_rem) pf_slot = sl;
+                }
             } else {
                 if (n_dec < max_batch_slots) {
-                    dec_slots[n_dec] = sl;
-                    n_dec += 1;
+                    const dec_lookahead: u32 = if (self.active_mtp and sl.has_draft) 2 else 1;
+                    const need_b = extraBlocksForEndPos(&sl.seq, self.cfg.max_seq_len, sl.seq.pos + dec_lookahead);
+                    if (need_b <= free_rem) {
+                        free_rem -= need_b;
+                        dec_slots[n_dec] = sl;
+                        n_dec += 1;
+                    }
                 }
             }
         }
 
-        if (n_dec == 0 and pf_slot == null) return false;
+        if (n_dec == 0 and pf_slot == null) {
+            if (!any_in_use) return false;
+            // All active slots stalled on shared KV blocks: preempt newest active slot (or finish if un-readmittable).
+            if (newest_active) |victim| {
+                const re_need_len: u32 = @min(self.cfg.max_seq_len, @as(u32, @intCast(victim.history.items.len + 1)));
+                const re_need_blks = std.math.divCeil(u32, re_need_len, types.KV_BLOCK_SIZE) catch unreachable;
+                if (re_need_blks > self.rn.kv_pool_blocks) {
+                    try self.deltas.append(self.allocator, .{
+                        .req_id = victim.req_id,
+                        .token_id = 0,
+                        .emit_text = false,
+                        .finished = true,
+                        .finish_reason = "length",
+                        .prompt_tokens = victim.orig_prompt_len,
+                        .completion_tokens = victim.generated_count,
+                        .cached_prompt_tokens = 0,
+                    });
+                    self.total_requests_completed += 1;
+                } else {
+                    const full_toks = try self.allocator.dupe(u32, victim.history.items);
+                    errdefer self.allocator.free(full_toks);
+                    try self.waiting.insert(self.allocator, 0, .{
+                        .req_id = victim.req_id,
+                        .prompt_tokens = full_toks,
+                        .orig_prompt_len = victim.orig_prompt_len,
+                        .prior_generated = victim.generated_count,
+                        .sampling = victim.sampling,
+                        .eos_token_id = victim.eos_token_id,
+                    });
+                }
+                try self.rn.releaseSeqBlocks(&victim.seq);
+                victim.in_use = false;
+                victim.has_draft = false;
+            }
+            return self.hasActiveWork();
+        }
 
         if (n_dec > 0 and (pf_slot == null or !self.prefer_prefill)) {
             if (n_dec == 1 and self.active_mtp and dec_slots[0].has_draft and
@@ -612,7 +768,10 @@ pub const Mistral5Engine = struct {
             }
             self.prefer_prefill = (pf_slot != null);
         } else if (pf_slot) |pf| {
-            const chunk_cap: u32 = if (n_dec > 0) @min(self.cfg.max_chunk, 512) else self.cfg.max_chunk;
+            var chunk_cap: u32 = if (n_dec > 0) @min(self.cfg.max_chunk, 512) else self.cfg.max_chunk;
+            const avail_toks: u32 = self.rn.freeBlocksCount() *| types.KV_BLOCK_SIZE +
+                (@as(u32, @intCast(pf.seq.blocks.items.len)) *| types.KV_BLOCK_SIZE -| pf.seq.pos);
+            if (avail_toks > 0) chunk_cap = @min(chunk_cap, avail_toks);
             try self.runPrefillChunk(pf, chunk_cap);
             self.prefer_prefill = false;
         }
@@ -633,18 +792,16 @@ pub const Mistral5Engine = struct {
 
     pub fn snapshotMetrics(self: *const Mistral5Engine) api.EngineMetricsSnapshot {
         var active: usize = 0;
-        var max_pos: u32 = 0;
         for (self.slots) |sl| {
             active += @intFromBool(sl.in_use);
-            if (sl.in_use) max_pos = @max(max_pos, sl.seq.pos);
         }
         return .{
             .active_requests = active,
             .waiting_requests = self.waiting.items.len,
             .max_active_seqs = self.slots.len,
             .tp_world = @intCast(self.rn.ranks.len),
-            .kv_blocks_total = self.cfg.max_seq_len,
-            .kv_blocks_free = self.cfg.max_seq_len -| max_pos,
+            .kv_blocks_total = self.rn.kv_pool_blocks,
+            .kv_blocks_free = self.rn.freeBlocksCount(),
             .total_prefill_tokens_computed = self.total_prefill_tokens_computed,
             .total_decode_steps = self.total_decode_steps,
             .total_spec_steps = self.total_mtp_drafted,

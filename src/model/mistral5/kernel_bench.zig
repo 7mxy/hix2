@@ -369,12 +369,14 @@ pub fn runBenchMistral5Kernels(
                 .v_cache_va = vc_d.va,
                 .topk_ids_va = tk_d.va,
                 .out_va = out_d.va,
+                .block_table_va = 0,
                 .m_tokens = m,
                 .q_start_pos = max_ctx - m,
                 .n_q_heads = M5Tp4.dsa_qh,
                 .head_dim = M5Tp4.dsa_hd,
                 .topk = M5Tp4.dsa_topk,
                 .scale = attn_scale,
+                .kv_mode = abi.HIX2_M5_KV_MODE_FP16,
             };
             const st = try benchKernelList(device, q, sig, &pool, sys_freq, iters, &.{.{
                 .kern = k.dsa_mqa_prefill,
@@ -384,6 +386,130 @@ pub fn runBenchMistral5Kernels(
             }});
             var eb: [64]u8 = undefined;
             try printLine(out, try std.fmt.bufPrint(&eb, "dsa_mqa_prefill m={d} h={d}", .{ m, M5Tp4.dsa_qh }), st, "");
+        }
+    }
+
+    // -----------------------------------------------------------------------
+    // 2b) DSA KV Paged FP16 vs INT8_PER32 (ctx=131072, m=1024 prefill / m=1 decode)
+    // -----------------------------------------------------------------------
+    try out.print("\n[2b. DSA KV Paged FP16 vs INT8_PER32 (ctx=131072)]\n", .{});
+    {
+        const mark = arena.mark();
+        defer arena.reset(mark);
+
+        const max_ctx: u32 = 131072;
+        const max_m: u32 = 1024;
+        const n_blks: u32 = max_ctx / types.KV_BLOCK_SIZE;
+        const bt_d = try arena.alloc(n_blks * 4, 256);
+        {
+            const bt_h = try allocator.alloc(u32, n_blks);
+            defer allocator.free(bt_h);
+            for (0..n_blks) |bi| bt_h[bi] = @intCast((bi * 97 + 13) % n_blks);
+            try device.copyH2D(arena.buf, bt_d.offset, std.mem.sliceAsBytes(bt_h));
+        }
+
+        const k_in_d = try arena.alloc(max_m * M5Tp4.dsa_hd * 2, 256);
+        const v_in_d = try arena.alloc(max_m * M5Tp4.dsa_hd * 2, 256);
+        const ik_in_d = try arena.alloc(max_m * M5Tp4.idx_hd * 2, 256);
+        const q_d = try arena.alloc(max_m * M5Tp4.dsa_qh * M5Tp4.dsa_hd * 2, 256);
+        const iq_d = try arena.alloc(32 * M5Tp4.idx_nh * M5Tp4.idx_hd * 2, 256);
+        const iw_d = try arena.alloc(32 * M5Tp4.idx_nh * 2, 256);
+        const sc_d = try arena.alloc(@as(usize, 32) * max_ctx * 4, 256);
+        const tk_d = try arena.alloc(max_m * M5Tp4.dsa_topk * 4, 256);
+        const part_d = try arena.alloc(M5Tp4.dsa_qh * 16 * M5Tp4.dsa_hd * 4, 256);
+        const lse_d = try arena.alloc(M5Tp4.dsa_qh * 16 * 4, 256);
+        const out_d = try arena.alloc(max_m * M5Tp4.dsa_qh * M5Tp4.dsa_hd * 2, 256);
+
+        {
+            const tmp_tk = try allocator.alloc(i32, max_m * M5Tp4.dsa_topk);
+            defer allocator.free(tmp_tk);
+            for (0..max_m) |mi| {
+                for (0..M5Tp4.dsa_topk) |ki| {
+                    tmp_tk[mi * M5Tp4.dsa_topk + ki] = @intCast((ki * 61 + mi * 7) % (max_ctx - max_m));
+                }
+            }
+            try device.copyH2D(arena.buf, tk_d.offset, std.mem.sliceAsBytes(tmp_tk));
+        }
+
+        const kc_f16 = try arena.alloc(@as(usize, n_blks) * types.kvPoolBlockBytes(.fp16, M5Tp4.dsa_hd), 256);
+        const vc_f16 = try arena.alloc(@as(usize, n_blks) * types.kvPoolBlockBytes(.fp16, M5Tp4.dsa_hd), 256);
+        const ikc_f16 = try arena.alloc(@as(usize, n_blks) * types.kvPoolBlockBytes(.fp16, M5Tp4.idx_hd), 256);
+        const kc_i8 = try arena.alloc(@as(usize, n_blks) * types.kvPoolBlockBytes(.int8_per32, M5Tp4.dsa_hd), 256);
+        const vc_i8 = try arena.alloc(@as(usize, n_blks) * types.kvPoolBlockBytes(.int8_per32, M5Tp4.dsa_hd), 256);
+        const ikc_i8 = try arena.alloc(@as(usize, n_blks) * types.kvPoolBlockBytes(.int8_per32, M5Tp4.idx_hd), 256);
+
+        const attn_scale: f32 = 1.0 / @sqrt(@as(f32, @floatFromInt(M5Tp4.dsa_hd)));
+        const idx_scale: f32 = 1.0 / @sqrt(@as(f32, @floatFromInt(M5Tp4.idx_nh * M5Tp4.idx_hd)));
+        const modes = [_]struct {
+            name: []const u8,
+            mode: types.KvCacheMode,
+            kc: u64,
+            vc: u64,
+            ikc: u64,
+            k_com: hal.KernelDesc,
+            k_sc: hal.KernelDesc,
+            k_dec: hal.KernelDesc,
+            k_pf: hal.KernelDesc,
+        }{
+            .{ .name = "fp16_pg", .mode = .fp16, .kc = kc_f16.va, .vc = vc_f16.va, .ikc = ikc_f16.va, .k_com = k.dsa_kv_commit, .k_sc = k.dsa_idx_scores, .k_dec = k.dsa_mqa_decode_splitk, .k_pf = k.dsa_mqa_prefill },
+            .{ .name = "i8_pg  ", .mode = .int8_per32, .kc = kc_i8.va, .vc = vc_i8.va, .ikc = ikc_i8.va, .k_com = k.dsa_kv_commit_i8, .k_sc = k.dsa_idx_scores_i8, .k_dec = k.dsa_mqa_decode_splitk_i8, .k_pf = k.dsa_mqa_prefill_i8 },
+        };
+        for (modes) |md| {
+            const kv_mode_u32: u32 = if (md.mode == .int8_per32) abi.HIX2_M5_KV_MODE_INT8_PER32 else abi.HIX2_M5_KV_MODE_FP16;
+            // Populate all logical positions [0..max_ctx) so topk readers never touch uninitialized cache lines.
+            var fill_pos: u32 = 0;
+            while (fill_pos < max_ctx) : (fill_pos += max_m) {
+                const fill_a = abi.Hix2Mistral5DsaKvCommitArgs{
+                    .k_in_va = k_in_d.va, .v_in_va = v_in_d.va, .idx_k_in_va = ik_in_d.va,
+                    .k_cache_va = md.kc, .v_cache_va = md.vc, .idx_k_cache_va = md.ikc,
+                    .pos_ptr_va = 0, .block_table_va = bt_d.va,
+                    .m_tokens = max_m, .head_dim = M5Tp4.dsa_hd, .idx_dim = M5Tp4.idx_hd,
+                    .max_seq_len = max_ctx, .kv_mode = kv_mode_u32, .pos_imm = fill_pos,
+                };
+                try device.submitKernel(q, md.k_com, .{ max_m, 1, 1 }, .{ 256, 1, 1 }, 0, std.mem.asBytes(&fill_a), null);
+            }
+            const com_a = abi.Hix2Mistral5DsaKvCommitArgs{
+                .k_in_va = k_in_d.va, .v_in_va = v_in_d.va, .idx_k_in_va = ik_in_d.va,
+                .k_cache_va = md.kc, .v_cache_va = md.vc, .idx_k_cache_va = md.ikc,
+                .pos_ptr_va = 0, .block_table_va = bt_d.va,
+                .m_tokens = max_m, .head_dim = M5Tp4.dsa_hd, .idx_dim = M5Tp4.idx_hd,
+                .max_seq_len = max_ctx, .kv_mode = kv_mode_u32, .pos_imm = max_ctx - max_m,
+            };
+            const st_com = try benchKernelList(device, q, sig, &pool, sys_freq, iters, &.{.{
+                .kern = md.k_com, .grid = .{ max_m, 1, 1 }, .block = .{ 256, 1, 1 }, .args_bytes = std.mem.asBytes(&com_a),
+            }});
+            const sc_a = abi.Hix2Mistral5DsaIdxScoresArgs{
+                .q_idx_va = iq_d.va, .w_proj_va = iw_d.va, .k_idx_cache_va = md.ikc, .scores_out_va = sc_d.va,
+                .q_start_ptr_va = 0, .block_table_va = bt_d.va, .m_tokens = 32, .n_heads = M5Tp4.idx_nh,
+                .head_dim = M5Tp4.idx_hd, .scores_stride = max_ctx, .scale = idx_scale,
+                .q_start_imm = max_ctx - 32, .kv_mode = kv_mode_u32,
+            };
+            const st_sc = try benchKernelList(device, q, sig, &pool, sys_freq, iters, &.{.{
+                .kern = md.k_sc, .grid = .{ (max_ctx + 63) / 64, 1, 1 }, .block = .{ 256, 1, 1 }, .args_bytes = std.mem.asBytes(&sc_a),
+            }});
+            const dec_a = abi.Hix2Mistral5DsaMqaDecodeArgs{
+                .q_va = q_d.va, .k_cache_va = md.kc, .v_cache_va = md.vc, .topk_ids_va = tk_d.va,
+                .pos_ptr_va = 0, .partial_va = part_d.va, .lse_va = lse_d.va, .block_table_va = bt_d.va,
+                .m_tokens = 1, .n_q_heads = M5Tp4.dsa_qh, .head_dim = M5Tp4.dsa_hd, .num_splits = 16,
+                .topk = M5Tp4.dsa_topk, .scale = attn_scale, .pos_imm = max_ctx - 1, .kv_mode = kv_mode_u32,
+            };
+            const st_dec = try benchKernelList(device, q, sig, &pool, sys_freq, iters, &.{.{
+                .kern = md.k_dec, .grid = .{ M5Tp4.dsa_qh, 16, 1 }, .block = .{ 64, 1, 1 }, .args_bytes = std.mem.asBytes(&dec_a),
+            }});
+            const pf_a = abi.Hix2Mistral5DsaMqaPrefillArgs{
+                .q_va = q_d.va, .k_cache_va = md.kc, .v_cache_va = md.vc, .topk_ids_va = tk_d.va,
+                .out_va = out_d.va, .block_table_va = bt_d.va, .m_tokens = max_m, .q_start_pos = max_ctx - max_m,
+                .n_q_heads = M5Tp4.dsa_qh, .head_dim = M5Tp4.dsa_hd, .topk = M5Tp4.dsa_topk,
+                .scale = attn_scale, .kv_mode = kv_mode_u32,
+            };
+            const st_pf = try benchKernelList(device, q, sig, &pool, sys_freq, iters, &.{.{
+                .kern = md.k_pf, .grid = .{ (M5Tp4.dsa_qh + 3) / 4, max_m, 1 }, .block = .{ 128, 1, 1 }, .args_bytes = std.mem.asBytes(&pf_a),
+            }});
+            var eb: [64]u8 = undefined;
+            try printLine(out, try std.fmt.bufPrint(&eb, "{s} kv_commit m=1024", .{md.name}), st_com, "");
+            try printLine(out, try std.fmt.bufPrint(&eb, "{s} idx_score bm=32 ", .{md.name}), st_sc, "");
+            try printLine(out, try std.fmt.bufPrint(&eb, "{s} mqa_dec   m=1   ", .{md.name}), st_dec, "");
+            try printLine(out, try std.fmt.bufPrint(&eb, "{s} mqa_pf    m=1024", .{md.name}), st_pf, "");
         }
     }
 

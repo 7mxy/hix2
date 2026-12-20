@@ -4,6 +4,7 @@
 const std = @import("std");
 const abi = @import("abi");
 const hal = @import("../../hal/hal.zig");
+const kv_pager = @import("../../mem/kv_pager.zig");
 const model_config = @import("../../loader/model_config.zig");
 const dense_gemm = @import("../dense_gemm.zig");
 const cfgm = @import("config.zig");
@@ -219,11 +220,15 @@ pub const Kernels = struct {
     gdp_step_prefill: hal.KernelDesc,
     gdp_norm_gate: hal.KernelDesc,
     dsa_kv_commit: hal.KernelDesc,
+    dsa_kv_commit_i8: hal.KernelDesc,
     dsa_idx_scores: hal.KernelDesc,
+    dsa_idx_scores_i8: hal.KernelDesc,
     dsa_idx_topk: hal.KernelDesc,
     dsa_mqa_decode_splitk: hal.KernelDesc,
+    dsa_mqa_decode_splitk_i8: hal.KernelDesc,
     dsa_mqa_reduce: hal.KernelDesc,
     dsa_mqa_prefill: hal.KernelDesc,
+    dsa_mqa_prefill_i8: hal.KernelDesc,
     sigmoid_topk_route: hal.KernelDesc,
     mxfp_moe_sort_1cta: hal.KernelDesc,
     moe_weighted_reduce: hal.KernelDesc,
@@ -300,11 +305,15 @@ pub fn loadKernels(
         .gdp_step_prefill = try device.getKernel(m5_mod, "hix2_mistral5_gdp_step_prefill_f32"),
         .gdp_norm_gate = try device.getKernel(m5_mod, "hix2_mistral5_gdp_norm_gate_f16"),
         .dsa_kv_commit = try device.getKernel(m5_mod, "hix2_mistral5_dsa_kv_commit_f16"),
+        .dsa_kv_commit_i8 = try device.getKernel(m5_mod, "hix2_mistral5_dsa_kv_commit_i8"),
         .dsa_idx_scores = try device.getKernel(m5_mod, "hix2_mistral5_dsa_idx_scores_f16"),
+        .dsa_idx_scores_i8 = try device.getKernel(m5_mod, "hix2_mistral5_dsa_idx_scores_i8"),
         .dsa_idx_topk = try device.getKernel(m5_mod, "hix2_mistral5_dsa_idx_topk_select"),
         .dsa_mqa_decode_splitk = try device.getKernel(m5_mod, "hix2_mistral5_dsa_mqa_decode_splitk_f16"),
+        .dsa_mqa_decode_splitk_i8 = try device.getKernel(m5_mod, "hix2_mistral5_dsa_mqa_decode_splitk_i8"),
         .dsa_mqa_reduce = try device.getKernel(m5_mod, "hix2_mistral5_dsa_mqa_reduce_f16"),
         .dsa_mqa_prefill = try device.getKernel(m5_mod, "hix2_mistral5_dsa_mqa_prefill_f16"),
+        .dsa_mqa_prefill_i8 = try device.getKernel(m5_mod, "hix2_mistral5_dsa_mqa_prefill_i8"),
         .sigmoid_topk_route = try device.getKernel(m5_mod, "hix2_mistral5_sigmoid_topk_route"),
         .mxfp_moe_sort_1cta = try device.getKernel(m5_mod, "hix2_mistral5_mxfp_moe_sort_1cta"),
         .moe_weighted_reduce = try device.getKernel(m5_mod, "hix2_mistral5_moe_weighted_reduce_f16"),
@@ -342,10 +351,26 @@ pub fn loadKernels(
     return k;
 }
 
+pub const KV_BLOCK_SIZE: u32 = abi.HIX2_M5_KV_BLOCK_SIZE;
+pub const KvCacheMode = kv_pager.KvCacheMode;
+
+pub inline fn kvDsaLayerBytesPerToken(mode: KvCacheMode, head_dim: u64, idx_dim: u64) u64 {
+    return switch (mode) {
+        .fp16 => head_dim * 2 + head_dim * 2 + idx_dim * 2,
+        .int8_per32 => (head_dim + (head_dim / 32) * 2) * 2 + (idx_dim + (idx_dim / 32) * 2),
+    };
+}
+
+pub inline fn kvPoolBlockBytes(mode: KvCacheMode, dim: u64) u64 {
+    return switch (mode) {
+        .fp16 => @as(u64, KV_BLOCK_SIZE) * dim * 2,
+        .int8_per32 => @as(u64, KV_BLOCK_SIZE) * (dim + (dim / 32) * 2),
+    };
+}
+
 pub const SeqState = struct {
     max_seq_len: u32,
     n_gdp: u32,
-    n_dsa: u32,
     n_heads_local: u32,
 
     // Per-GDP-layer banked states (GDP_BANKS banks for speculative verification + zero recompute rollback)
@@ -354,15 +379,9 @@ pub const SeqState = struct {
     gdp_conv_v_banks: []align(64) [GDP_BANKS]u64,
     gdp_state_banks: []align(64) [GDP_BANKS]u64,
 
-    // Per-DSA-layer KV + indexer K cache
-    dsa_k_va: []u64,
-    dsa_v_va: []u64,
-    dsa_idx_k_va: []u64,
-
-    // Optional MTP DSA KV cache (1 layer) + pending hidden row
-    mtp_k_va: u64 = 0,
-    mtp_v_va: u64 = 0,
-    mtp_idx_k_va: u64 = 0,
+    // Paged DSA/MTP block table (`u32[ceil(max_seq_len / KV_BLOCK_SIZE)]`)
+    block_table_va: u64 = 0,
+    block_table_offset: u64 = 0,
     mtp_pending_h_va: u64 = 0,
 
     // GPU-resident pos counter (`u32`) for AQL graph decode
@@ -373,9 +392,6 @@ pub const SeqState = struct {
         allocator.free(self.gdp_conv_k_banks);
         allocator.free(self.gdp_conv_v_banks);
         allocator.free(self.gdp_state_banks);
-        allocator.free(self.dsa_k_va);
-        allocator.free(self.dsa_v_va);
-        allocator.free(self.dsa_idx_k_va);
     }
 };
 
@@ -385,8 +401,11 @@ pub const SeqSlot = struct {
     pos: u32 = 0,
     active_bank: u32 = 0,
     has_mtp_pending: bool = false,
+    blocks: std.ArrayList(u32) = .empty,
+    uploaded_blocks: u32 = 0,
 
     pub fn deinit(self: *SeqSlot, allocator: std.mem.Allocator) void {
+        self.blocks.deinit(allocator);
         for (0..self.n_ranks) |ri| {
             self.ranks[ri].deinit(allocator);
         }

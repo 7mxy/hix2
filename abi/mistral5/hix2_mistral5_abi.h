@@ -7,6 +7,10 @@
 extern "C" {
 #endif
 
+#define HIX2_M5_KV_BLOCK_SIZE      16u
+#define HIX2_M5_KV_MODE_FP16       0u
+#define HIX2_M5_KV_MODE_INT8_PER32 1u
+
 struct Hix2Mistral5WideEmbedArgs {
     uint64_t tokens_va;
     uint64_t emb_va;
@@ -130,10 +134,13 @@ struct Hix2Mistral5DsaKvCommitArgs {
     uint64_t v_cache_va;
     uint64_t idx_k_cache_va;
     uint64_t pos_ptr_va;
+    uint64_t block_table_va;
     uint32_t m_tokens;
     uint32_t head_dim;
     uint32_t idx_dim;
     uint32_t max_seq_len;
+    uint32_t kv_mode;
+    uint32_t pos_imm;
 };
 
 struct Hix2Mistral5DsaIdxScoresArgs {
@@ -142,12 +149,15 @@ struct Hix2Mistral5DsaIdxScoresArgs {
     uint64_t k_idx_cache_va;
     uint64_t scores_out_va;
     uint64_t q_start_ptr_va;
+    uint64_t block_table_va;
     uint32_t m_tokens;
     uint32_t n_heads;
     uint32_t head_dim;
     uint32_t scores_stride;
     float scale;
     uint32_t q_start_imm;
+    uint32_t kv_mode;
+    uint32_t pad0;
 };
 
 struct Hix2Mistral5DsaIdxTopkArgs {
@@ -168,6 +178,7 @@ struct Hix2Mistral5DsaMqaDecodeArgs {
     uint64_t pos_ptr_va;
     uint64_t partial_va;
     uint64_t lse_va;
+    uint64_t block_table_va;
     uint32_t m_tokens;
     uint32_t n_q_heads;
     uint32_t head_dim;
@@ -175,7 +186,7 @@ struct Hix2Mistral5DsaMqaDecodeArgs {
     uint32_t topk;
     float scale;
     uint32_t pos_imm;
-    uint32_t pad;
+    uint32_t kv_mode;
 };
 
 struct Hix2Mistral5DsaMqaReduceArgs {
@@ -194,12 +205,15 @@ struct Hix2Mistral5DsaMqaPrefillArgs {
     uint64_t v_cache_va;
     uint64_t topk_ids_va;
     uint64_t out_va;
+    uint64_t block_table_va;
     uint32_t m_tokens;
     uint32_t q_start_pos;
     uint32_t n_q_heads;
     uint32_t head_dim;
     uint32_t topk;
     float scale;
+    uint32_t kv_mode;
+    uint32_t pad0;
 };
 
 struct Hix2Mistral5RouterArgs {

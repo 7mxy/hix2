@@ -237,6 +237,9 @@ pub const RankState = struct {
     arena_scratch: Arena,
     arena_kv: Arena,
     scratch: Scratch,
+    kv_pool_k: []u64,
+    kv_pool_v: []u64,
+    kv_pool_idx_k: []u64,
     is_rdna2: bool,
     cu_count: u32,
 };
@@ -286,10 +289,7 @@ pub fn allocSeqState(
     max_seq_len: u32,
 ) !types.SeqState {
     const n_gdp: usize = w.n_gdp;
-    const n_dsa: usize = w.n_dsa;
     const n_hl: usize = w.mc.gdp_n_v_heads / w.tp_world;
-    const hd: usize = w.mc.head_dim;
-    const idx_d: usize = w.mc.dsa_head_dim;
 
     const cq = try allocator.alignedAlloc([types.GDP_BANKS]u64, .fromByteUnits(64), n_gdp);
     errdefer allocator.free(cq);
@@ -299,13 +299,6 @@ pub fn allocSeqState(
     errdefer allocator.free(cv);
     const gs = try allocator.alignedAlloc([types.GDP_BANKS]u64, .fromByteUnits(64), n_gdp);
     errdefer allocator.free(gs);
-
-    const dk = try allocator.alloc(u64, n_dsa);
-    errdefer allocator.free(dk);
-    const dv = try allocator.alloc(u64, n_dsa);
-    errdefer allocator.free(dv);
-    const dik = try allocator.alloc(u64, n_dsa);
-    errdefer allocator.free(dik);
 
     for (0..n_gdp) |gi| {
         for (0..types.GDP_BANKS) |bi| {
@@ -326,20 +319,13 @@ pub fn allocSeqState(
             gs[gi][bi] = s_gs.va;
         }
     }
-    for (0..n_dsa) |di| {
-        dk[di] = (try arena.alloc(@as(usize, max_seq_len) * hd * 2, 256)).va;
-        dv[di] = (try arena.alloc(@as(usize, max_seq_len) * hd * 2, 256)).va;
-        dik[di] = (try arena.alloc(@as(usize, max_seq_len) * idx_d * 2, 256)).va;
-    }
 
-    var mtp_k_va: u64 = 0;
-    var mtp_v_va: u64 = 0;
-    var mtp_ik_va: u64 = 0;
+    const max_blocks: usize = std.math.divCeil(u32, max_seq_len, types.KV_BLOCK_SIZE) catch unreachable;
+    const bt_sl = try arena.alloc(@max(@as(usize, 256), max_blocks * 4), 256);
+    try arena.zeroSlice(allocator, device, bt_sl);
+
     var mtp_ph_va: u64 = 0;
     if (w.mtp != null) {
-        mtp_k_va = (try arena.alloc(@as(usize, max_seq_len) * hd * 2, 256)).va;
-        mtp_v_va = (try arena.alloc(@as(usize, max_seq_len) * hd * 2, 256)).va;
-        mtp_ik_va = (try arena.alloc(@as(usize, max_seq_len) * idx_d * 2, 256)).va;
         mtp_ph_va = (try arena.alloc(@as(usize, w.mc.hidden_size) * 2, 256)).va;
     }
 
@@ -348,18 +334,13 @@ pub fn allocSeqState(
     return .{
         .max_seq_len = max_seq_len,
         .n_gdp = w.n_gdp,
-        .n_dsa = w.n_dsa,
         .n_heads_local = @intCast(n_hl),
         .gdp_conv_q_banks = cq,
         .gdp_conv_k_banks = ck,
         .gdp_conv_v_banks = cv,
         .gdp_state_banks = gs,
-        .dsa_k_va = dk,
-        .dsa_v_va = dv,
-        .dsa_idx_k_va = dik,
-        .mtp_k_va = mtp_k_va,
-        .mtp_v_va = mtp_v_va,
-        .mtp_idx_k_va = mtp_ik_va,
+        .block_table_va = bt_sl.va,
+        .block_table_offset = bt_sl.offset,
         .mtp_pending_h_va = mtp_ph_va,
         .pos_gpu_va = pos_sl.va,
     };
@@ -385,6 +366,7 @@ pub fn resetSeqSlot(allocator: std.mem.Allocator, device: hal.DeviceHAL, ranks: 
     slot.pos = 0;
     slot.active_bank = 0;
     slot.has_mtp_pending = false;
+    slot.uploaded_blocks = 0;
     for (ranks, 0..) |*rk, ri| {
         try resetSeqState(allocator, device, &rk.arena_kv, &slot.ranks[ri]);
     }
@@ -417,6 +399,9 @@ pub const Runner = struct {
     sigs: [abi.HIX2_TP_MAX_WORLD]hal.Signal = undefined,
     max_m: u32,
     max_seq_len: u32,
+    kv_mode: types.KvCacheMode = .fp16,
+    kv_pool_blocks: u32 = 0,
+    free_blocks: std.ArrayList(u32) = .empty,
     enforce_zero_eager_decode: bool = false,
     graphs: std.ArrayList(GraphEntry) = .empty,
     host_tok_buf: [MAX_LOGIT_ROWS]u32 = @splat(0),
@@ -432,6 +417,8 @@ pub const Runner = struct {
         pack_path: []const u8,
         max_m: u32,
         max_seq_len: u32,
+        kv_mode: types.KvCacheMode,
+        kv_pool_blocks_in: u32,
         weights_vram_budget: usize,
         scratch_vram_budget: usize,
         kv_vram_budget: usize,
@@ -445,6 +432,20 @@ pub const Runner = struct {
         defer allocator.free(cfg_bytes);
         var mc = try model_config.parseConfigJson(allocator, cfg_bytes);
         try mc.validateKernelSupport();
+        if (kv_mode == .int8_per32 and ((mc.head_dim % 32) != 0 or (mc.dsa_head_dim % 32) != 0)) {
+            return error.UnsupportedKvCacheDimensions;
+        }
+
+        const min_blocks = std.math.divCeil(u32, max_seq_len, types.KV_BLOCK_SIZE) catch unreachable;
+        const pool_blocks: u32 = if (kv_pool_blocks_in > 0) kv_pool_blocks_in else min_blocks;
+        var free_blocks: std.ArrayList(u32) = .empty;
+        errdefer free_blocks.deinit(allocator);
+        try free_blocks.ensureTotalCapacity(allocator, pool_blocks);
+        var bi: u32 = pool_blocks;
+        while (bi > 0) {
+            bi -= 1;
+            free_blocks.appendAssumeCapacity(bi);
+        }
 
         const ranks = try allocator.alloc(RankState, tp_world);
         var init_cnt: usize = 0;
@@ -455,12 +456,18 @@ pub const Runner = struct {
             .ranks = ranks,
             .max_m = max_m,
             .max_seq_len = max_seq_len,
+            .kv_mode = kv_mode,
+            .kv_pool_blocks = pool_blocks,
+            .free_blocks = free_blocks,
         };
         errdefer {
             for (0..sig_cnt) |ri| {
                 device.freeSignal(@intCast(ri), res.sigs[ri]);
             }
             for (0..init_cnt) |ri| {
+                allocator.free(ranks[ri].kv_pool_k);
+                allocator.free(ranks[ri].kv_pool_v);
+                allocator.free(ranks[ri].kv_pool_idx_k);
                 ranks[ri].w.deinit(allocator);
                 ranks[ri].arena_kv.deinit(device);
                 ranks[ri].arena_scratch.deinit(device);
@@ -485,6 +492,21 @@ pub const Runner = struct {
             const w = try weights.loadWeights(allocator, device, &aw, &pack, &mc, tp_world, @intCast(ri));
             const sc = try Scratch.init(&as, &mc, max_m, max_seq_len, tp_world);
 
+            const n_dsa_all: usize = @as(usize, w.n_dsa) + @as(usize, if (w.mtp != null) 1 else 0);
+            const pool_k = try allocator.alloc(u64, n_dsa_all);
+            errdefer allocator.free(pool_k);
+            const pool_v = try allocator.alloc(u64, n_dsa_all);
+            errdefer allocator.free(pool_v);
+            const pool_ik = try allocator.alloc(u64, n_dsa_all);
+            errdefer allocator.free(pool_ik);
+            const kv_blk_b = types.kvPoolBlockBytes(kv_mode, mc.head_dim);
+            const idx_blk_b = types.kvPoolBlockBytes(kv_mode, mc.dsa_head_dim);
+            for (0..n_dsa_all) |li| {
+                pool_k[li] = (try akv.alloc(@as(usize, pool_blocks) * kv_blk_b, 256)).va;
+                pool_v[li] = (try akv.alloc(@as(usize, pool_blocks) * kv_blk_b, 256)).va;
+                pool_ik[li] = (try akv.alloc(@as(usize, pool_blocks) * idx_blk_b, 256)).va;
+            }
+
             ranks[ri] = .{
                 .rank = @intCast(ri),
                 .dev_idx = dev_i,
@@ -495,6 +517,9 @@ pub const Runner = struct {
                 .arena_scratch = as,
                 .arena_kv = akv,
                 .scratch = sc,
+                .kv_pool_k = pool_k,
+                .kv_pool_v = pool_v,
+                .kv_pool_idx_k = pool_ik,
                 .is_rdna2 = device.gfxTarget(dev_i) < 110000,
                 .cu_count = dense_gemm.cuCountForDevice(device, dev_i),
             };
@@ -518,9 +543,13 @@ pub const Runner = struct {
             }
         }
         self.graphs.deinit(self.allocator);
+        self.free_blocks.deinit(self.allocator);
         if (self.tp_group) |*tp| tp.deinit();
         for (self.ranks, 0..) |*rk, ri| {
             self.device.freeSignal(rk.dev_idx, self.sigs[ri]);
+            self.allocator.free(rk.kv_pool_k);
+            self.allocator.free(rk.kv_pool_v);
+            self.allocator.free(rk.kv_pool_idx_k);
             rk.w.deinit(self.allocator);
             rk.arena_kv.deinit(self.device);
             rk.arena_scratch.deinit(self.device);
@@ -528,6 +557,41 @@ pub const Runner = struct {
             self.device.destroyQueue(rk.q);
         }
         self.allocator.free(self.ranks);
+    }
+
+    pub fn freeBlocksCount(self: *const Runner) u32 {
+        return @intCast(self.free_blocks.items.len);
+    }
+
+    pub fn ensureSeqBlocks(self: *Runner, slot: *types.SeqSlot, needed_tokens: u32) !void {
+        const capped = @min(self.max_seq_len, needed_tokens);
+        const needed_blocks: usize = std.math.divCeil(u32, capped, types.KV_BLOCK_SIZE) catch return error.InvalidSeqLen;
+        if (slot.blocks.items.len < needed_blocks) {
+            const add_n = needed_blocks - slot.blocks.items.len;
+            if (self.free_blocks.items.len < add_n) return error.OutOfKvBlocks;
+            try slot.blocks.ensureTotalCapacity(self.allocator, needed_blocks);
+            for (0..add_n) |_| {
+                const blk = self.free_blocks.pop().?;
+                slot.blocks.appendAssumeCapacity(blk);
+            }
+        }
+        if (slot.uploaded_blocks < slot.blocks.items.len) {
+            const start: usize = slot.uploaded_blocks;
+            const slice_bytes = std.mem.sliceAsBytes(slot.blocks.items[start..]);
+            for (self.ranks, 0..) |*rk, ri| {
+                const st = &slot.ranks[ri];
+                try self.device.copyH2D(rk.arena_kv.buf, st.block_table_offset + @as(u64, start) * 4, slice_bytes);
+            }
+            slot.uploaded_blocks = @intCast(slot.blocks.items.len);
+        }
+    }
+
+    pub fn releaseSeqBlocks(self: *Runner, slot: *types.SeqSlot) !void {
+        if (slot.blocks.items.len > 0) {
+            try self.free_blocks.appendSlice(self.allocator, slot.blocks.items);
+            slot.blocks.clearRetainingCapacity();
+        }
+        slot.uploaded_blocks = 0;
     }
 
     pub fn syncAll(self: *Runner) !void {
@@ -740,13 +804,20 @@ pub const Runner = struct {
         var tok_off: u32 = 0;
         const attn_scale: f32 = 1.0 / @sqrt(@as(f32, @floatFromInt(hd)));
         const idx_scale: f32 = 1.0 / @sqrt(@as(f32, @floatFromInt(idx_hd * idx_nh)));
+        const pool_idx: usize = if (is_mtp) rk.w.n_dsa else dsa_idx;
+        const kv_k_va = rk.kv_pool_k[pool_idx];
+        const kv_v_va = rk.kv_pool_v[pool_idx];
+        const kv_ik_va = rk.kv_pool_idx_k[pool_idx];
+        const is_i8 = (self.kv_mode == .int8_per32);
+        const kv_mode_u32: u32 = if (is_i8) abi.HIX2_M5_KV_MODE_INT8_PER32 else abi.HIX2_M5_KV_MODE_FP16;
+        const k_commit = if (is_i8) rk.k.dsa_kv_commit_i8 else rk.k.dsa_kv_commit;
+        const k_scores = if (is_i8) rk.k.dsa_idx_scores_i8 else rk.k.dsa_idx_scores;
+        const k_mqa_dec = if (is_i8) rk.k.dsa_mqa_decode_splitk_i8 else rk.k.dsa_mqa_decode_splitk;
+        const k_mqa_pf = if (is_i8) rk.k.dsa_mqa_prefill_i8 else rk.k.dsa_mqa_prefill;
 
         for (seqs, toks_per_seq) |sl, ts| {
             const st = &sl.ranks[rk.rank];
             const sm: u32 = @intCast(ts.len);
-            const kv_k_va = if (is_mtp) st.mtp_k_va else st.dsa_k_va[dsa_idx];
-            const kv_v_va = if (is_mtp) st.mtp_v_va else st.dsa_v_va[dsa_idx];
-            const kv_ik_va = if (is_mtp) st.mtp_idx_k_va else st.dsa_idx_k_va[dsa_idx];
 
             const kvc = abi.Hix2Mistral5DsaKvCommitArgs{
                 .k_in_va = rk.scratch.dsa_k.va + @as(u64, tok_off) * hd * 2,
@@ -756,12 +827,15 @@ pub const Runner = struct {
                 .v_cache_va = kv_v_va,
                 .idx_k_cache_va = kv_ik_va,
                 .pos_ptr_va = st.pos_gpu_va,
+                .block_table_va = st.block_table_va,
                 .m_tokens = sm,
                 .head_dim = hd,
                 .idx_dim = idx_hd,
                 .max_seq_len = self.max_seq_len,
+                .kv_mode = kv_mode_u32,
+                .pos_imm = sl.pos,
             };
-            try self.submitKernel(rk, rk.k.dsa_kv_commit, .{ sm, (hd + 255) / 256, 1 }, .{ 256, 1, 1 }, &kvc);
+            try self.submitKernel(rk, k_commit, .{ sm, (hd + 255) / 256, 1 }, .{ 256, 1, 1 }, &kvc);
 
             const eff_end = sl.pos + sm;
             const need_sparse = (eff_end > mc.dsa_topk);
@@ -778,14 +852,16 @@ pub const Runner = struct {
                         .k_idx_cache_va = kv_ik_va,
                         .scores_out_va = rk.scratch.dsa_idx_scores.va,
                         .q_start_ptr_va = idx_q_start_ptr,
+                        .block_table_va = st.block_table_va,
                         .m_tokens = bm,
                         .n_heads = idx_nh,
                         .head_dim = idx_hd,
                         .scores_stride = stride,
                         .scale = idx_scale,
                         .q_start_imm = sl.pos + off,
+                        .kv_mode = kv_mode_u32,
                     };
-                    try self.submitKernel(rk, rk.k.dsa_idx_scores, .{ (stride + 63) / 64, (bm + 31) / 32, 1 }, .{ 256, 1, 1 }, &sc_a);
+                    try self.submitKernel(rk, k_scores, .{ (stride + 63) / 64, (bm + 31) / 32, 1 }, .{ 256, 1, 1 }, &sc_a);
 
                     const tk_a = abi.Hix2Mistral5DsaIdxTopkArgs{
                         .scores_va = rk.scratch.dsa_idx_scores.va,
@@ -811,6 +887,7 @@ pub const Runner = struct {
                     .pos_ptr_va = st.pos_gpu_va,
                     .partial_va = rk.scratch.dsa_partial.va,
                     .lse_va = rk.scratch.dsa_lse.va,
+                    .block_table_va = st.block_table_va,
                     .m_tokens = sm,
                     .n_q_heads = dsa.n_q_local,
                     .head_dim = hd,
@@ -818,9 +895,9 @@ pub const Runner = struct {
                     .topk = mc.dsa_topk,
                     .scale = attn_scale,
                     .pos_imm = sl.pos,
-                    .pad = 0,
+                    .kv_mode = kv_mode_u32,
                 };
-                try self.submitKernel(rk, rk.k.dsa_mqa_decode_splitk, .{ dsa.n_q_local, splits, sm }, .{ 64, 1, 1 }, &dec_a);
+                try self.submitKernel(rk, k_mqa_dec, .{ dsa.n_q_local, splits, sm }, .{ 64, 1, 1 }, &dec_a);
                 const red_a = abi.Hix2Mistral5DsaMqaReduceArgs{
                     .partial_va = rk.scratch.dsa_partial.va,
                     .lse_va = rk.scratch.dsa_lse.va,
@@ -838,14 +915,16 @@ pub const Runner = struct {
                     .v_cache_va = kv_v_va,
                     .topk_ids_va = topk_va,
                     .out_va = rk.scratch.dsa_attn_out.va + @as(u64, tok_off) * dsa.n_q_local * hd * 2,
+                    .block_table_va = st.block_table_va,
                     .m_tokens = sm,
                     .q_start_pos = sl.pos,
                     .n_q_heads = dsa.n_q_local,
                     .head_dim = hd,
                     .topk = mc.dsa_topk,
                     .scale = attn_scale,
+                    .kv_mode = kv_mode_u32,
                 };
-                try self.submitKernel(rk, rk.k.dsa_mqa_prefill, .{ (dsa.n_q_local + 3) / 4, sm, 1 }, .{ 128, 1, 1 }, &pf_a);
+                try self.submitKernel(rk, k_mqa_pf, .{ (dsa.n_q_local + 3) / 4, sm, 1 }, .{ 128, 1, 1 }, &pf_a);
             }
             tok_off += sm;
         }
@@ -1267,6 +1346,11 @@ pub const Runner = struct {
         for (toks_per_seq) |ts| {
             @memcpy(flat_slice[cursor..][0..ts.len], ts);
             cursor += ts.len;
+        }
+
+        // Ensure paged blocks are allocated & uploaded before graph capture/replay
+        for (seqs, toks_per_seq) |sl, ts| {
+            try self.ensureSeqBlocks(sl, sl.pos + @as(u32, @intCast(ts.len)));
         }
 
         // Upload tokens and pos_gpu per sequence before graph capture/replay
@@ -1914,6 +1998,8 @@ pub const Runner = struct {
         slot.pos = mtp_pos;
         defer slot.pos = saved_pos;
 
+        try self.ensureSeqBlocks(slot, mtp_pos + m_tokens);
+
         var x_in_vas: [abi.HIX2_TP_MAX_WORLD]u64 = undefined;
         var sc_in_vas: [abi.HIX2_TP_MAX_WORLD]u64 = undefined;
         var sh_out_vas: [abi.HIX2_TP_MAX_WORLD]u64 = undefined;
@@ -2074,6 +2160,8 @@ pub const Runner = struct {
         const saved_pos = slot.pos;
         slot.pos = mtp_pos;
         defer slot.pos = saved_pos;
+
+        try self.ensureSeqBlocks(slot, mtp_pos + 1);
 
         for (self.ranks, 0..) |*rk, ri| {
             const st = &slot.ranks[ri];

@@ -1494,14 +1494,7 @@ pub fn runLfm3Serve(opts: Lfm3ServeOpts, out: anytype) !void {
         try out.print("Error: lfm3_omni does not support --ram-budget-mb or --spill-dir\n", .{});
         return error.InvalidArgs;
     }
-    if (c.steer_file != null) {
-        try out.print("Error: --steer-file GLP steering is currently supported on qwen4_moe only\n", .{});
-        return error.InvalidArgs;
-    }
-    if (c.moe_topk != null or c.moe_token_alpha_explicit) {
-        try out.print("Error: --moe-topk and --moe-token-alpha are currently supported on qwen4_moe only\n", .{});
-        return error.InvalidArgs;
-    }
+    try rejectQwen4OnlyServeOpts(c.steer_file, c.moe_topk, c.moe_token_alpha_explicit, out);
     const lfm3_max_seq: u32 = @intCast(c.max_seq_len_opt orelse @min(@as(usize, 32768), c.active_model_cfg.max_position_embeddings));
     const lfm3_cu_count: u32 = if (c.topo.num_gpus > 0 and c.topo.gpus[0].simd_count > 0)
         @max(@as(u32, 1), c.topo.gpus[0].simd_count / 2)
@@ -1564,6 +1557,23 @@ pub fn runLfm3Serve(opts: Lfm3ServeOpts, out: anytype) !void {
     );
 }
 
+/// Rejects serve options that are currently wired only on the qwen4_moe runner.
+fn rejectQwen4OnlyServeOpts(
+    steer_file: ?[]const u8,
+    moe_topk: ?u32,
+    moe_token_alpha_explicit: bool,
+    out: anytype,
+) !void {
+    if (steer_file != null) {
+        try out.print("Error: --steer-file GLP steering is currently supported on qwen4_moe only\n", .{});
+        return error.InvalidArgs;
+    }
+    if (moe_topk != null or moe_token_alpha_explicit) {
+        try out.print("Error: --moe-topk and --moe-token-alpha are currently supported on qwen4_moe only\n", .{});
+        return error.InvalidArgs;
+    }
+}
+
 pub const Mistral5ServeOpts = struct {
     common: CommonServeOpts,
     mtp_swap_order: bool = true,
@@ -1571,6 +1581,7 @@ pub const Mistral5ServeOpts = struct {
 
 pub fn runMistral5Serve(opts: Mistral5ServeOpts, out: anytype) !void {
     const c = opts.common;
+    try rejectQwen4OnlyServeOpts(c.steer_file, c.moe_topk, c.moe_token_alpha_explicit, out);
     const pfp = c.pack_file_path orelse {
         try out.print("Error: mistral5 serving requires --model <dir|repo|pack>\n", .{});
         return error.InvalidArgs;
@@ -1682,14 +1693,7 @@ pub const Inkling2ServeOpts = struct {
 
 pub fn runInkling2ServeOrLoopback(opts: Inkling2ServeOpts, out: anytype) !void {
     const c = opts.common;
-    if (c.steer_file != null) {
-        try out.print("Error: --steer-file GLP steering is currently supported on qwen4_moe only\n", .{});
-        return error.InvalidArgs;
-    }
-    if (c.moe_topk != null or c.moe_token_alpha_explicit) {
-        try out.print("Error: --moe-topk and --moe-token-alpha are currently supported on qwen4_moe only\n", .{});
-        return error.InvalidArgs;
-    }
+    try rejectQwen4OnlyServeOpts(c.steer_file, c.moe_topk, c.moe_token_alpha_explicit, out);
     var pack_payload_bytes: u64 = 0;
     var pack_hi2_bytes: u64 = 0;
     var pack_dense_i8_bytes: u64 = 0;
@@ -2504,6 +2508,16 @@ test "writeAutotuneBannerInfo and resolveServeSkuKey handle off vs active autotu
     var w_ban = std.Io.Writer.fixed(&buf_ban);
     try writeAutotuneBannerInfo(&at_ban, &w_ban);
     try std.testing.expectEqualStrings(" autotune=bandit l2_kb=6144 l3_kb=98304 power_cap_w=180", w_ban.buffered());
+}
+
+test "rejectQwen4OnlyServeOpts rejects steer_file and moe_topk flags" {
+    var err_buf: [256]u8 = undefined;
+    var ew = std.Io.Writer.fixed(&err_buf);
+    try rejectQwen4OnlyServeOpts(null, null, false, &ew);
+    try std.testing.expectError(error.InvalidArgs, rejectQwen4OnlyServeOpts("/tmp/fake.gguf", null, false, &ew));
+    try std.testing.expectError(error.InvalidArgs, rejectQwen4OnlyServeOpts(null, 8, false, &ew));
+    ew = std.Io.Writer.fixed(&err_buf);
+    try std.testing.expectError(error.InvalidArgs, rejectQwen4OnlyServeOpts(null, null, true, &ew));
 }
 
 test "Qwen4EngineConfig defaults keep legacy qsa_ws retired in serve" {

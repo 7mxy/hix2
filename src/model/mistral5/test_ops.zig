@@ -16,6 +16,7 @@ const dsa_kvstream = @import("dsa_kvstream.zig");
 const types = @import("types.zig");
 const runner_mod = @import("runner.zig");
 const engine_mod = @import("engine.zig");
+const vision_test = @import("vision_test.zig");
 
 const Ctx = struct {
     allocator: std.mem.Allocator,
@@ -2237,4 +2238,5 @@ pub fn runTestMistral5(
     try runSyntheticEngineAndTpTest(allocator, io, device, hsaco_dir, topo, gpu_list, mem_kind, .mxfp4, .fp16, out);
     try runSyntheticEngineAndTpTest(allocator, io, device, hsaco_dir, topo, gpu_list, mem_kind, .hi2_v6, .fp16, out);
     try runSyntheticEngineAndTpTest(allocator, io, device, hsaco_dir, topo, gpu_list, mem_kind, .hi2_v6, .int8_per32, out);
+    try vision_test.runTestMistral5Vision(allocator, io, device, q, sig, hsaco_dir, topo, gpu_list, mem_kind, out);
 }

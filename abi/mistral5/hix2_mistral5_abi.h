@@ -374,6 +374,112 @@ struct Hix2Mistral5GdpNormGateArgs {
     uint32_t pad;
 };
 
+struct Hix2Mistral5EmbedInjectArgs {
+    uint64_t vis_emb_va;
+    uint64_t vis_pos_va;
+    uint64_t streams_va;
+    uint32_t n_vis;
+    uint32_t m_tokens;
+    uint32_t hidden_size;
+    uint32_t num_streams;
+};
+
+struct Hix2Mistral5Nv12ToRgbArgs {
+    uint64_t y_va;
+    uint64_t uv_va;
+    uint64_t rgb_va;
+    uint32_t width;
+    uint32_t height;
+    uint32_t y_pitch;
+    uint32_t uv_pitch;
+    uint32_t is_gray;
+    uint32_t pad;
+};
+
+struct Hix2Mistral5ResizeHArgs {
+    uint64_t rgb_va;
+    uint64_t tmp_va;
+    uint32_t src_w;
+    uint32_t src_h;
+    uint32_t dst_w;
+    uint32_t pad;
+};
+
+struct Hix2Mistral5ResizeVPatchifyArgs {
+    uint64_t tmp_va;
+    uint64_t out_patches_va;
+    uint32_t src_w;
+    uint32_t src_h;
+    uint32_t dst_w;
+    uint32_t dst_h;
+    uint32_t patch_size;
+    uint32_t patch_k_pad;
+    float mean[3];
+    float inv_std[3];
+};
+
+struct Hix2Mistral5VitRmsNormArgs {
+    uint64_t x_va;
+    uint64_t w_va;
+    uint64_t out_va;
+    uint32_t m_tokens;
+    uint32_t dim;
+    float eps;
+    uint32_t flags; // bit0: in_f32, bit1: out_f32, bit2: cast f32->f16
+};
+
+struct Hix2Mistral5VitGemmArgs {
+    uint64_t a_va;
+    uint64_t w_va;
+    uint64_t c_va;
+    uint64_t res_va;
+    uint32_t m;
+    uint32_t n;
+    uint32_t k;
+    uint32_t lda;
+    uint32_t ldw;
+    uint32_t ldc;
+    uint32_t epilogue_kind; // 0: plain f16, 1: res_add f16, 2: gelu_tanh, 3: gelu_erf, 4: res_add f32, 5: plain f32
+    uint32_t pad;
+};
+
+struct Hix2Mistral5VitQkvRopeArgs {
+    uint64_t qkv_va;
+    uint32_t m_patches;
+    uint32_t grid_w;
+    uint32_t n_heads;
+    uint32_t head_dim;
+    uint32_t qkv_stride;
+    float rope_theta;
+};
+
+struct Hix2Mistral5VitAttnArgs {
+    uint64_t qkv_va;
+    uint64_t out_va;
+    uint32_t m_patches;
+    uint32_t n_heads;
+    uint32_t head_dim;
+    uint32_t qkv_stride;
+    float scale;
+    uint32_t pad;
+};
+
+struct Hix2Mistral5VitSwigluArgs {
+    uint64_t gate_up_va;
+    uint64_t out_va;
+    uint32_t m_tokens;
+    uint32_t inter_dim;
+};
+
+struct Hix2Mistral5VitPatchMergeArgs {
+    uint64_t x_va;
+    uint64_t out_va;
+    uint32_t grid_h;
+    uint32_t grid_w;
+    uint32_t merge_size;
+    uint32_t hidden_size;
+};
+
 #ifdef __cplusplus
 }
 #endif

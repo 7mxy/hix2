@@ -291,6 +291,12 @@ pub const ModelConfig = struct {
     vis_temporal_patch_size: u32 = 2,
     vis_spatial_merge_size: u32 = 2,
     vis_num_position_embeddings: u32 = 2304,
+    vis_image_size: u32 = 1540,
+    vis_rope_theta: f32 = 10_000.0,
+    vis_image_break_token_id: ?u32 = null,
+    vis_image_end_token_id: ?u32 = null,
+    vis_pre_mm_norm: bool = true,
+    vis_projector_gelu_tanh: bool = true,
 
     // Special tokens & sampling defaults
     eos_token_id: ?u32 = null,
@@ -734,6 +740,21 @@ pub fn defaultsForArch(arch: ModelArch) ModelConfig {
                 .bos_token_id = 1,
                 .eos_token_id = 2,
                 .image_token_id = 10,
+                .vis_image_break_token_id = 12,
+                .vis_image_end_token_id = 13,
+                .vis_hidden_size = 2048,
+                .vis_intermediate_size = 6144,
+                .vis_num_hidden_layers = 30,
+                .vis_num_attention_heads = 16,
+                .vis_num_heads = 16,
+                .vis_patch_size = 14,
+                .vis_spatial_merge_size = 2,
+                .vis_image_size = 1540,
+                .vis_out_hidden_size = 3072,
+                .vis_rope_theta = 10_000.0,
+                .vis_layer_norm_eps = 1.0e-5,
+                .vis_pre_mm_norm = true,
+                .vis_projector_gelu_tanh = true,
                 .mtp_num_hidden_layers = 1,
                 .mtp_hidden_size = 3072,
                 .mtp_intermediate_size = 4096,
@@ -1434,55 +1455,12 @@ pub fn parseConfigJson(allocator: std.mem.Allocator, json_bytes: []const u8) !Mo
 
     if (obj.get("vision_config")) |vv| {
         if (vv == .object) {
-            const vo = vv.object;
-            if (vo.get("hidden_size")) |v| if (jsonIntU32(v)) |x| {
-                mc.vis_hidden_size = x;
-            };
-            if (vo.get("num_hidden_layers")) |v| if (jsonIntU32(v)) |x| {
-                mc.vis_num_hidden_layers = x;
-            };
-            if (vo.get("num_attention_heads")) |v| if (jsonIntU32(v)) |x| {
-                mc.vis_num_attention_heads = x;
-            };
-            if (vo.get("projection_hidden_dim")) |v| if (jsonIntU32(v)) |x| {
-                mc.vis_projection_hidden_dim = x;
-            };
-            if (vo.get("native_patch_size")) |v| if (jsonIntU32(v)) |x| {
-                mc.vis_native_patch_size = x;
-            };
-            if (vo.get("adapter_merge_size")) |v| if (jsonIntU32(v)) |x| {
-                mc.vis_adapter_merge_size = x;
-            };
-            if (vo.get("posemb_grid_size")) |v| if (jsonIntU32(v)) |x| {
-                mc.vis_posemb_grid_size = x;
-            };
-            if (vo.get("layer_norm_eps")) |v| if (jsonFloatF32(v)) |x| {
-                mc.vis_layer_norm_eps = x;
-            };
-            if (vo.get("depth")) |v| if (jsonIntU32(v)) |x| {
-                mc.vis_depth = x;
-            };
-            if (vo.get("intermediate_size")) |v| if (jsonIntU32(v)) |x| {
-                mc.vis_intermediate_size = x;
-            };
-            if (vo.get("out_hidden_size")) |v| if (jsonIntU32(v)) |x| {
-                mc.vis_out_hidden_size = x;
-            };
-            if (vo.get("num_heads")) |v| if (jsonIntU32(v)) |x| {
-                mc.vis_num_heads = x;
-            };
-            if (vo.get("patch_size")) |v| if (jsonIntU32(v)) |x| {
-                mc.vis_patch_size = x;
-            };
-            if (vo.get("temporal_patch_size")) |v| if (jsonIntU32(v)) |x| {
-                mc.vis_temporal_patch_size = x;
-            };
-            if (vo.get("spatial_merge_size")) |v| if (jsonIntU32(v)) |x| {
-                mc.vis_spatial_merge_size = x;
-            };
-            if (vo.get("num_position_embeddings")) |v| if (jsonIntU32(v)) |x| {
-                mc.vis_num_position_embeddings = x;
-            };
+            applyVisionEncoderObj(&mc, vv.object);
+        }
+    }
+    if (obj.get("vision_encoder")) |vv| {
+        if (vv == .object) {
+            applyVisionEncoderObj(&mc, vv.object);
         }
     }
 
@@ -1629,6 +1607,91 @@ pub fn parseConfigJson(allocator: std.mem.Allocator, json_bytes: []const u8) !Mo
     return mc;
 }
 
+fn applyVisionEncoderObj(mc: *ModelConfig, vo: std.json.ObjectMap) void {
+    if (vo.get("hidden_size")) |v| if (jsonIntU32(v)) |x| {
+        mc.vis_hidden_size = x;
+    };
+    if (vo.get("num_hidden_layers")) |v| if (jsonIntU32(v)) |x| {
+        mc.vis_num_hidden_layers = x;
+    };
+    if (vo.get("num_attention_heads")) |v| if (jsonIntU32(v)) |x| {
+        mc.vis_num_attention_heads = x;
+        mc.vis_num_heads = x;
+    };
+    if (vo.get("projection_hidden_dim")) |v| if (jsonIntU32(v)) |x| {
+        mc.vis_projection_hidden_dim = x;
+    };
+    if (vo.get("native_patch_size")) |v| if (jsonIntU32(v)) |x| {
+        mc.vis_native_patch_size = x;
+    };
+    if (vo.get("adapter_merge_size")) |v| if (jsonIntU32(v)) |x| {
+        mc.vis_adapter_merge_size = x;
+    };
+    if (vo.get("posemb_grid_size")) |v| if (jsonIntU32(v)) |x| {
+        mc.vis_posemb_grid_size = x;
+    };
+    if (vo.get("layer_norm_eps")) |v| if (jsonFloatF32(v)) |x| {
+        mc.vis_layer_norm_eps = x;
+    };
+    if (vo.get("depth")) |v| if (jsonIntU32(v)) |x| {
+        mc.vis_depth = x;
+    };
+    if (vo.get("intermediate_size")) |v| if (jsonIntU32(v)) |x| {
+        mc.vis_intermediate_size = x;
+    };
+    if (vo.get("out_hidden_size")) |v| if (jsonIntU32(v)) |x| {
+        mc.vis_out_hidden_size = x;
+    };
+    if (vo.get("num_heads")) |v| if (jsonIntU32(v)) |x| {
+        mc.vis_num_heads = x;
+    };
+    if (vo.get("patch_size")) |v| if (jsonIntU32(v)) |x| {
+        mc.vis_patch_size = x;
+    };
+    if (vo.get("temporal_patch_size")) |v| if (jsonIntU32(v)) |x| {
+        mc.vis_temporal_patch_size = x;
+    };
+    if (vo.get("spatial_merge_size")) |v| if (jsonIntU32(v)) |x| {
+        mc.vis_spatial_merge_size = x;
+    };
+    if (vo.get("num_position_embeddings")) |v| if (jsonIntU32(v)) |x| {
+        mc.vis_num_position_embeddings = x;
+    };
+    if (vo.get("image_size")) |v| if (jsonIntU32(v)) |x| {
+        mc.vis_image_size = x;
+    };
+    if (vo.get("max_image_size")) |v| if (jsonIntU32(v)) |x| {
+        mc.vis_image_size = x;
+    };
+    if (vo.get("rope_theta")) |v| if (jsonFloatF32(v)) |x| {
+        mc.vis_rope_theta = x;
+    };
+    if (vo.get("image_token_id")) |v| if (jsonIntU32(v)) |x| {
+        mc.image_token_id = x;
+    };
+    if (vo.get("image_break_token_id")) |v| if (jsonIntU32(v)) |x| {
+        mc.vis_image_break_token_id = x;
+    };
+    if (vo.get("image_end_token_id")) |v| if (jsonIntU32(v)) |x| {
+        mc.vis_image_end_token_id = x;
+    };
+    if (vo.get("add_pre_mm_projector_layer_norm")) |v| if (v == .bool) {
+        mc.vis_pre_mm_norm = v.bool;
+    };
+    if (vo.get("projector_gelu_tanh_approximate")) |v| if (v == .bool) {
+        mc.vis_projector_gelu_tanh = v.bool;
+    };
+}
+
+pub fn applyParamsJson(mc: *ModelConfig, allocator: std.mem.Allocator, json_bytes: []const u8) void {
+    var parsed = std.json.parseFromSlice(std.json.Value, allocator, json_bytes, .{}) catch return;
+    defer parsed.deinit();
+    if (parsed.value != .object) return;
+    if (parsed.value.object.get("vision_encoder")) |vv| {
+        if (vv == .object) applyVisionEncoderObj(mc, vv.object);
+    }
+}
+
 pub fn readSmallFilePosix(allocator: std.mem.Allocator, path: []const u8, max_bytes: usize) !?[]u8 {
     const path_z = try allocator.allocSentinel(u8, path.len, 0);
     defer allocator.free(path_z);
@@ -1663,6 +1726,13 @@ pub fn loadFromDir(allocator: std.mem.Allocator, io: std.Io, dir_path: []const u
     defer allocator.free(cfg_bytes);
 
     var mc = try parseConfigJson(allocator, cfg_bytes);
+
+    const params_path = try std.fmt.allocPrint(allocator, "{s}/params.json", .{dir_path});
+    defer allocator.free(params_path);
+    if (std.Io.Dir.cwd().readFileAlloc(io, params_path, allocator, .limited(4 * 1024 * 1024))) |params_bytes| {
+        defer allocator.free(params_bytes);
+        applyParamsJson(&mc, allocator, params_bytes);
+    } else |_| {}
 
     const gen_path = try std.fmt.allocPrint(allocator, "{s}/generation_config.json", .{dir_path});
     defer allocator.free(gen_path);

@@ -20,6 +20,9 @@ pub const ModelInfo = struct {
     /// When set, the server expands each image to `vision_start`, N image tokens, `vision_end` with N from this hook
     /// (width, height in pixels) instead of the ViT cell count.
     image_token_count: ?*const fn (width: u32, height: u32) u32 = null,
+    /// Optional model-specific image token emitter (e.g. Pixtral row `[IMG]*w + [IMG_BREAK]` ... `[IMG_END]`).
+    expand_image_tokens: ?*const fn (ctx: ?*const anyopaque, allocator: std.mem.Allocator, out: *std.ArrayList(u32), width: u32, height: u32) anyerror!void = null,
+    expand_image_ctx: ?*const anyopaque = null,
     /// Audio input: `<|content_audio|>` expands to `vision_start`, N `audio_token_id`s (N from this hook, in 16 kHz
     /// samples), `vision_end`. Null = the model takes no audio.
     audio_token_count: ?*const fn (n_samples: usize) u32 = null,

@@ -430,9 +430,11 @@ pub const PackVramInfo = struct {
     mc: model_config.ModelConfig,
     quant_mode: types.QuantMode,
     has_mtp: bool,
+    has_vision: bool,
     n_gdp: u32,
     n_dsa: u32,
     weights_bytes_per_rank: u64,
+    vis_weights_bytes: u64,
 };
 
 fn isDsaWkWvEntry(blocks_meta: []const cfgm.LayerBlock, name: []const u8) bool {
@@ -453,7 +455,11 @@ pub fn readPackVramInfo(allocator: std.mem.Allocator, pack_path: []const u8, tp_
     defer pack.deinit();
     const cfg_bytes = (try pack.readEntryOptAlloc(allocator, "meta.config_json")) orelse return error.MissingConfigJson;
     defer allocator.free(cfg_bytes);
-    const mc = try model_config.parseConfigJson(allocator, cfg_bytes);
+    var mc = try model_config.parseConfigJson(allocator, cfg_bytes);
+    if (try pack.readEntryOptAlloc(allocator, "meta.params_json")) |pb| {
+        defer allocator.free(pb);
+        model_config.applyParamsJson(&mc, allocator, pb);
+    }
     const qm: types.QuantMode = if (mc.quant_format.isHi2V6()) .hi2_v6 else if (mc.quant_format == .mxfp4) .mxfp4 else return error.UnsupportedQuantMethod;
     const blocks_meta = try cfgm.parsePattern(allocator, mc.hybridLayerPatternSlice());
     defer allocator.free(blocks_meta);
@@ -464,11 +470,18 @@ pub fn readPackVramInfo(allocator: std.mem.Allocator, pack_path: []const u8, tp_
         if (bm.attn_kind == .dsa) n_dsa += 1;
     }
     const has_mtp = pack.getEntry("mtp.linear.f16") != null;
+    const has_vision = pack.getEntry("vis.patch_conv.f16") != null;
 
     var total_weights_bytes: u64 = 0;
+    var vis_weights_bytes: u64 = 0;
     for (pack.entries) |ent| {
         // Partitioned tensors scale ~1/tp_world (including tok_embeddings & GDP wk/wv); small replicated tensors stay 1x.
         if (std.mem.startsWith(u8, ent.name, "meta.")) continue;
+        if (std.mem.startsWith(u8, ent.name, "vis.")) {
+            // Vision weights are loaded solely on TP rank 0.
+            vis_weights_bytes += std.mem.alignForward(u64, ent.byte_len, 64);
+            continue;
+        }
         if (std.mem.indexOf(u8, ent.name, ".routed_down.") != null or
             std.mem.indexOf(u8, ent.name, ".routed_up.") != null or
             std.mem.indexOf(u8, ent.name, ".gate.") != null or
@@ -485,15 +498,19 @@ pub fn readPackVramInfo(allocator: std.mem.Allocator, pack_path: []const u8, tp_
             total_weights_bytes += (ent.byte_len + tp_world - 1) / tp_world;
         }
     }
-    // Tight alignment + hi2v6 descriptor + slice-header headroom (~64 MiB)
-    const padded = total_weights_bytes + 64 * 1024 * 1024;
+    // Tight alignment + hi2v6 descriptor + slice-header headroom (~64 MiB).
+    // Include rank-0 vision weights in weights_bytes_per_rank; vision scratch arena is accounted separately in VramBreakdown.
+    const vis_reserve: u64 = if (has_vision) vis_weights_bytes else 0;
+    const padded = total_weights_bytes + vis_reserve + 64 * 1024 * 1024;
     return .{
         .mc = mc,
         .quant_mode = qm,
         .has_mtp = has_mtp,
+        .has_vision = has_vision,
         .n_gdp = n_gdp,
         .n_dsa = n_dsa,
         .weights_bytes_per_rank = std.mem.alignForward(u64, padded, 4096),
+        .vis_weights_bytes = vis_weights_bytes,
     };
 }
 
@@ -631,6 +648,65 @@ pub fn loadWeights(
         };
     }
 
+    var vision_w: ?types.VisionWeights = null;
+    if (tp_rank == 0 and pack.getEntry("vis.patch_conv.f16") != null) {
+        const vh: usize = mc_in.vis_hidden_size;
+        const vi_dim: usize = mc_in.vis_intermediate_size;
+        const vl: usize = mc_in.vis_num_hidden_layers;
+        const vh_heads: usize = mc_in.vis_num_attention_heads;
+        if (vh_heads == 0 or (vh % vh_heads) != 0) return error.InvalidModelConfig;
+        const vhd = vh / vh_heads;
+        if (vhd != 64 and vhd != 128) return error.UnsupportedVisionHeadDim;
+        const ps: usize = mc_in.vis_patch_size;
+        const ms: usize = mc_in.vis_spatial_merge_size;
+        const patch_k_raw: usize = 3 * ps * ps;
+        const patch_k_pad: usize = std.mem.alignForward(usize, patch_k_raw, 8);
+        const merge_in: usize = vh * ms * ms;
+
+        const vis_blocks = try allocator.alloc(types.VisionBlockWeights, vl);
+        errdefer allocator.free(vis_blocks);
+        for (0..vl) |li| {
+            const vpfx = try std.fmt.bufPrint(&nb, "vis.blk.{d}", .{li});
+            var kbuf: [256]u8 = undefined;
+            vis_blocks[li] = .{
+                .attn_norm_va = try loadFullRaw(allocator, device, arena, pack, try std.fmt.bufPrint(&kbuf, "{s}.attn_norm.f16", .{vpfx})),
+                .wqkv = try loadF16MatRowSharded(allocator, device, arena, pack, try std.fmt.bufPrint(&kbuf, "{s}.wqkv.f16", .{vpfx}), 3 * vh, vh, 1, 0),
+                .wo = try loadF16MatRowSharded(allocator, device, arena, pack, try std.fmt.bufPrint(&kbuf, "{s}.wo.f16", .{vpfx}), vh, vh, 1, 0),
+                .ffn_norm_va = try loadFullRaw(allocator, device, arena, pack, try std.fmt.bufPrint(&kbuf, "{s}.ffn_norm.f16", .{vpfx})),
+                .w13 = try loadF16MatRowSharded(allocator, device, arena, pack, try std.fmt.bufPrint(&kbuf, "{s}.w13.f16", .{vpfx}), 2 * vi_dim, vh, 1, 0),
+                .w2 = try loadF16MatRowSharded(allocator, device, arena, pack, try std.fmt.bufPrint(&kbuf, "{s}.w2.f16", .{vpfx}), vh, vi_dim, 1, 0),
+            };
+        }
+        const pre_mm_va: u64 = if (mc_in.vis_pre_mm_norm and pack.getEntry("vis.pre_mm_norm.f16") != null)
+            try loadFullRaw(allocator, device, arena, pack, "vis.pre_mm_norm.f16")
+        else
+            0;
+        vision_w = .{
+            .patch_conv = try loadF16MatRowSharded(allocator, device, arena, pack, "vis.patch_conv.f16", vh, patch_k_pad, 1, 0),
+            .ln_pre_va = try loadFullRaw(allocator, device, arena, pack, "vis.ln_pre.f16"),
+            .blocks = vis_blocks,
+            .pre_mm_norm_va = pre_mm_va,
+            .patch_merger = try loadF16MatRowSharded(allocator, device, arena, pack, "vis.patch_merger.f16", vh, merge_in, 1, 0),
+            .adapter_w_in = try loadF16MatRowSharded(allocator, device, arena, pack, "vis.adapter.w_in.f16", H, vh, 1, 0),
+            .adapter_w_out = try loadF16MatRowSharded(allocator, device, arena, pack, "vis.adapter.w_out.f16", H, H, 1, 0),
+            .hidden_size = @intCast(vh),
+            .intermediate_size = @intCast(vi_dim),
+            .num_heads = @intCast(vh_heads),
+            .head_dim = @intCast(vh / vh_heads),
+            .patch_size = @intCast(ps),
+            .patch_k_raw = @intCast(patch_k_raw),
+            .patch_k_pad = @intCast(patch_k_pad),
+            .spatial_merge_size = @intCast(ms),
+            .max_image_size = mc_in.vis_image_size,
+            .rope_theta = mc_in.vis_rope_theta,
+            .layer_norm_eps = mc_in.vis_layer_norm_eps,
+            .projector_gelu_tanh = mc_in.vis_projector_gelu_tanh,
+            .image_token_id = mc_in.image_token_id orelse 10,
+            .image_break_token_id = mc_in.vis_image_break_token_id orelse 12,
+            .image_end_token_id = mc_in.vis_image_end_token_id orelse 13,
+        };
+    }
+
     return .{
         .mc = mc_in.*,
         .quant_mode = quant_mode,
@@ -643,6 +719,7 @@ pub fn loadWeights(
         .vocab_start = vocab_start,
         .vocab_local = vocab_local,
         .mtp = mtp_w,
+        .vision = vision_w,
         .n_gdp = n_gdp,
         .n_dsa = n_dsa,
         .n_moe = n_moe,

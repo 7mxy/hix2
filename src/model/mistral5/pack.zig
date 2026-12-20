@@ -56,6 +56,8 @@ fn computePackSourceId(
     cfg_json_bytes: []const u8,
     gen_json_opt: ?[]const u8,
     tok_bytes_opt: ?[]const u8,
+    params_json_opt: ?[]const u8,
+    has_vision: bool,
 ) ![32]u8 {
     var h = std.crypto.hash.sha2.Sha256.init(.{});
     h.update(if (mc.quant_format.isHi2V6()) "mistral5v1:hi2v6:" else "mistral5v1:mxfp4:");
@@ -81,6 +83,14 @@ fn computePackSourceId(
     } else {
         h.update("tok:0:");
     }
+    if (params_json_opt) |pb| {
+        h.update("params:1:");
+        var plen_le: [8]u8 = undefined;
+        std.mem.writeInt(u64, &plen_le, pb.len, .little);
+        h.update(&plen_le);
+        h.update(pb);
+    }
+    if (has_vision) h.update("vis:1:");
 
     var cnt_le: [8]u8 = undefined;
     std.mem.writeInt(u64, &cnt_le, dir.shard_names.items.len, .little);
@@ -215,6 +225,66 @@ fn writeConvEntry(
     try sw.writeNextEntry(dst_k, b);
 }
 
+fn writePatchConvF16(
+    allocator: std.mem.Allocator,
+    sw: *hix2pack.PackStreamWriter,
+    dir: *st_dir.SafetensorsDir,
+    src_k: []const u8,
+    dst_k: []const u8,
+    out_ch: usize,
+    ps: usize,
+    patch_k_pad: usize,
+) !void {
+    const res = try st_dir.getTensorReq(dir, src_k);
+    if (!shapeMatches(res.meta.shapeSlice(), &.{ out_ch, 3, ps, ps })) return error.ShapeMismatch;
+    const raw = try st_dir.tensorBytesConverted(allocator, res, .f16);
+    defer allocator.free(raw);
+    const patch_k = 3 * ps * ps;
+    if (patch_k_pad == patch_k) {
+        try sw.writeNextEntry(dst_k, raw);
+        return;
+    }
+    const row_src_bytes = patch_k * 2;
+    const row_dst_bytes = patch_k_pad * 2;
+    const padded = try allocator.alloc(u8, out_ch * row_dst_bytes);
+    defer allocator.free(padded);
+    @memset(padded, 0);
+    for (0..out_ch) |r| {
+        @memcpy(
+            padded[r * row_dst_bytes .. r * row_dst_bytes + row_src_bytes],
+            raw[r * row_src_bytes .. (r + 1) * row_src_bytes],
+        );
+    }
+    try sw.writeNextEntry(dst_k, padded);
+}
+
+fn writeStackedF16(
+    allocator: std.mem.Allocator,
+    sw: *hix2pack.PackStreamWriter,
+    dir: *st_dir.SafetensorsDir,
+    src_keys: []const []const u8,
+    dst_k: []const u8,
+    rows_per: []const usize,
+    cols: usize,
+) !void {
+    var total_bytes: usize = 0;
+    for (rows_per) |r| total_bytes += r * cols * 2;
+    const buf = try allocator.alloc(u8, total_bytes);
+    defer allocator.free(buf);
+    var off: usize = 0;
+    for (src_keys, rows_per) |sk, r| {
+        const res = try st_dir.getTensorReq(dir, sk);
+        if (!shapeMatches(res.meta.shapeSlice(), &.{ r, cols })) return error.ShapeMismatch;
+        const b = try st_dir.tensorBytesConverted(allocator, res, .f16);
+        defer allocator.free(b);
+        const want = r * cols * 2;
+        if (b.len != want) return error.ShapeMismatch;
+        @memcpy(buf[off .. off + want], b);
+        off += want;
+    }
+    try sw.writeNextEntry(dst_k, buf);
+}
+
 fn writeStackedMxfp4Experts(
     allocator: std.mem.Allocator,
     sw: *hix2pack.PackStreamWriter,
@@ -280,8 +350,14 @@ pub fn packMistral5CheckpointAtomic(
     const tok_bytes_opt = try readTokenizerBytesOpt(allocator, dir_trim);
     defer if (tok_bytes_opt) |tb| allocator.free(tb);
 
+    const params_path = try std.fmt.allocPrint(allocator, "{s}/params.json", .{dir_trim});
+    defer allocator.free(params_path);
+    const params_bytes_opt = try model_config.readSmallFilePosix(allocator, params_path, 4 * 1024 * 1024);
+    defer if (params_bytes_opt) |pb| allocator.free(pb);
+
+    const has_vision = (try sdir.getTensor("vision_encoder.patch_conv.weight")) != null;
     const cfg_bytes = cfgs.cfg_json orelse return error.MissingConfigJson;
-    const src_id = try computePackSourceId(allocator, &sdir, &cfgs.mc, cfg_bytes, cfgs.gen_json, tok_bytes_opt);
+    const src_id = try computePackSourceId(allocator, &sdir, &cfgs.mc, cfg_bytes, cfgs.gen_json, tok_bytes_opt, params_bytes_opt, has_vision);
     const flags = try expectedPackFlags(&cfgs.mc);
 
     if (model_pack.checkExistingPack(allocator, out_pack_path, flags, &src_id)) |existing_hdr| {
@@ -305,7 +381,7 @@ pub fn packMistral5CheckpointAtomic(
         _ = linux.unlink(tmp_path_z.ptr);
     };
 
-    const hdr = try packMistral5ToPath(allocator, &sdir, &cfgs.mc, cfg_bytes, cfgs.gen_json, tok_bytes_opt, &src_id, tmp_path_z, out);
+    const hdr = try packMistral5ToPathEx(allocator, &sdir, &cfgs.mc, cfg_bytes, cfgs.gen_json, tok_bytes_opt, params_bytes_opt, &src_id, tmp_path_z, out);
     try model_pack.renameTmpOver(allocator, tmp_path_z, out_pack_path);
     cleaned = true;
     return hdr;
@@ -318,6 +394,21 @@ pub fn packMistral5ToPath(
     cfg_json_bytes: []const u8,
     gen_json_bytes: ?[]const u8,
     tok_json_bytes: ?[]const u8,
+    src_id: *const [32]u8,
+    out_pack_path: []const u8,
+    out: anytype,
+) !hix2pack.Hix2PackHeader {
+    return packMistral5ToPathEx(allocator, dir, mc, cfg_json_bytes, gen_json_bytes, tok_json_bytes, null, src_id, out_pack_path, out);
+}
+
+pub fn packMistral5ToPathEx(
+    allocator: std.mem.Allocator,
+    dir: *st_dir.SafetensorsDir,
+    mc: *const model_config.ModelConfig,
+    cfg_json_bytes: []const u8,
+    gen_json_bytes: ?[]const u8,
+    tok_json_bytes: ?[]const u8,
+    params_json_bytes: ?[]const u8,
     src_id: *const [32]u8,
     out_pack_path: []const u8,
     out: anytype,
@@ -355,6 +446,16 @@ pub fn packMistral5ToPath(
 
     const flags = try expectedPackFlags(mc);
     const has_mtp = (try dir.getTensor("mtp_linear.weight")) != null;
+    const has_vision = (try dir.getTensor("vision_encoder.patch_conv.weight")) != null;
+    const has_pre_mm_norm = has_vision and ((try dir.getTensor("pre_mm_projector_norm.weight")) != null);
+    const vis_h: usize = mc.vis_hidden_size;
+    const vis_i: usize = mc.vis_intermediate_size;
+    const vis_l: usize = mc.vis_num_hidden_layers;
+    const vis_ps: usize = mc.vis_patch_size;
+    const vis_ms: usize = mc.vis_spatial_merge_size;
+    const vis_patch_k: usize = 3 * vis_ps * vis_ps;
+    const vis_patch_k_pad: usize = std.mem.alignForward(usize, vis_patch_k, 8);
+    const vis_merge_in: usize = vis_h * vis_ms * vis_ms;
 
     var specs = std.ArrayList(model_pack.PlanSpec).empty;
     defer model_pack.deinitPlanSpecs(allocator, &specs);
@@ -487,10 +588,30 @@ pub fn packMistral5ToPath(
         try addPlan(allocator, &specs, "mtp.experts.w2.scale", .u8, &.{ n_exp, L_lat, E_hid / 32 });
     }
 
+    if (has_vision) {
+        try addPlan(allocator, &specs, "vis.patch_conv.f16", .f16, &.{ vis_h, vis_patch_k_pad });
+        try addPlan(allocator, &specs, "vis.ln_pre.f16", .f16, &.{vis_h});
+        for (0..vis_l) |vi| {
+            try addPlan(allocator, &specs, try std.fmt.bufPrint(&nb, "vis.blk.{d}.attn_norm.f16", .{vi}), .f16, &.{vis_h});
+            try addPlan(allocator, &specs, try std.fmt.bufPrint(&nb, "vis.blk.{d}.wqkv.f16", .{vi}), .f16, &.{ 3 * vis_h, vis_h });
+            try addPlan(allocator, &specs, try std.fmt.bufPrint(&nb, "vis.blk.{d}.wo.f16", .{vi}), .f16, &.{ vis_h, vis_h });
+            try addPlan(allocator, &specs, try std.fmt.bufPrint(&nb, "vis.blk.{d}.ffn_norm.f16", .{vi}), .f16, &.{vis_h});
+            try addPlan(allocator, &specs, try std.fmt.bufPrint(&nb, "vis.blk.{d}.w13.f16", .{vi}), .f16, &.{ 2 * vis_i, vis_h });
+            try addPlan(allocator, &specs, try std.fmt.bufPrint(&nb, "vis.blk.{d}.w2.f16", .{vi}), .f16, &.{ vis_h, vis_i });
+        }
+        if (has_pre_mm_norm) {
+            try addPlan(allocator, &specs, "vis.pre_mm_norm.f16", .f16, &.{vis_h});
+        }
+        try addPlan(allocator, &specs, "vis.patch_merger.f16", .f16, &.{ vis_h, vis_merge_in });
+        try addPlan(allocator, &specs, "vis.adapter.w_in.f16", .f16, &.{ H, vis_h });
+        try addPlan(allocator, &specs, "vis.adapter.w_out.f16", .f16, &.{ H, H });
+    }
+
     try addPlan(allocator, &specs, "meta.config_json", .u8, &.{cfg_json_bytes.len});
     try addPlan(allocator, &specs, "meta.source_id", .u8, &.{src_id.len});
     if (gen_json_bytes) |gb| try addPlan(allocator, &specs, "meta.generation_config_json", .u8, &.{gb.len});
     if (tok_json_bytes) |tb| try addPlan(allocator, &specs, "meta.tokenizer_json", .u8, &.{tb.len});
+    if (params_json_bytes) |pb| try addPlan(allocator, &specs, "meta.params_json", .u8, &.{pb.len});
 
     const plan_items = try model_pack.allocPlanItems(allocator, specs.items);
     defer allocator.free(plan_items);
@@ -647,10 +768,87 @@ pub fn packMistral5ToPath(
         try writeStackedMxfp4Experts(allocator, &sw, dir, "mtp_layers.0", "w2", "mtp.experts.w2", n_exp, L_lat, E_hid);
     }
 
+    if (has_vision) {
+        var kb1: [256]u8 = undefined;
+        var kb2: [256]u8 = undefined;
+        var kb3: [256]u8 = undefined;
+        try writePatchConvF16(allocator, &sw, dir, "vision_encoder.patch_conv.weight", "vis.patch_conv.f16", vis_h, vis_ps, vis_patch_k_pad);
+        try writeConvEntry(allocator, &sw, dir, "vision_encoder.ln_pre.weight", "vis.ln_pre.f16", .f16, &.{vis_h});
+        for (0..vis_l) |vi| {
+            const vlpfx = try std.fmt.bufPrint(&lbuf, "vision_encoder.transformer.layers.{d}", .{vi});
+            try writeConvEntry(
+                allocator,
+                &sw,
+                dir,
+                try std.fmt.bufPrint(&kb, "{s}.attention_norm.weight", .{vlpfx}),
+                try std.fmt.bufPrint(&nb, "vis.blk.{d}.attn_norm.f16", .{vi}),
+                .f16,
+                &.{vis_h},
+            );
+            const q_k = try std.fmt.bufPrint(&kb1, "{s}.attention.wq.weight", .{vlpfx});
+            const k_k = try std.fmt.bufPrint(&kb2, "{s}.attention.wk.weight", .{vlpfx});
+            const v_k = try std.fmt.bufPrint(&kb3, "{s}.attention.wv.weight", .{vlpfx});
+            try writeStackedF16(
+                allocator,
+                &sw,
+                dir,
+                &.{ q_k, k_k, v_k },
+                try std.fmt.bufPrint(&nb, "vis.blk.{d}.wqkv.f16", .{vi}),
+                &.{ vis_h, vis_h, vis_h },
+                vis_h,
+            );
+            try writeConvEntry(
+                allocator,
+                &sw,
+                dir,
+                try std.fmt.bufPrint(&kb, "{s}.attention.wo.weight", .{vlpfx}),
+                try std.fmt.bufPrint(&nb, "vis.blk.{d}.wo.f16", .{vi}),
+                .f16,
+                &.{ vis_h, vis_h },
+            );
+            try writeConvEntry(
+                allocator,
+                &sw,
+                dir,
+                try std.fmt.bufPrint(&kb, "{s}.ffn_norm.weight", .{vlpfx}),
+                try std.fmt.bufPrint(&nb, "vis.blk.{d}.ffn_norm.f16", .{vi}),
+                .f16,
+                &.{vis_h},
+            );
+            const w1_k = try std.fmt.bufPrint(&kb1, "{s}.feed_forward.w1.weight", .{vlpfx});
+            const w3_k = try std.fmt.bufPrint(&kb2, "{s}.feed_forward.w3.weight", .{vlpfx});
+            try writeStackedF16(
+                allocator,
+                &sw,
+                dir,
+                &.{ w1_k, w3_k },
+                try std.fmt.bufPrint(&nb, "vis.blk.{d}.w13.f16", .{vi}),
+                &.{ vis_i, vis_i },
+                vis_h,
+            );
+            try writeConvEntry(
+                allocator,
+                &sw,
+                dir,
+                try std.fmt.bufPrint(&kb, "{s}.feed_forward.w2.weight", .{vlpfx}),
+                try std.fmt.bufPrint(&nb, "vis.blk.{d}.w2.f16", .{vi}),
+                .f16,
+                &.{ vis_h, vis_i },
+            );
+        }
+        if (has_pre_mm_norm) {
+            try writeConvEntry(allocator, &sw, dir, "pre_mm_projector_norm.weight", "vis.pre_mm_norm.f16", .f16, &.{vis_h});
+        }
+        try writeConvEntry(allocator, &sw, dir, "patch_merger.merging_layer.weight", "vis.patch_merger.f16", .f16, &.{ vis_h, vis_merge_in });
+        try writeConvEntry(allocator, &sw, dir, "vision_language_adapter.w_in.weight", "vis.adapter.w_in.f16", .f16, &.{ H, vis_h });
+        try writeConvEntry(allocator, &sw, dir, "vision_language_adapter.w_out.weight", "vis.adapter.w_out.f16", .f16, &.{ H, H });
+    }
+
     try sw.writeNextEntry("meta.config_json", cfg_json_bytes);
     try sw.writeNextEntry("meta.source_id", src_id);
     if (gen_json_bytes) |gb| try sw.writeNextEntry("meta.generation_config_json", gb);
     if (tok_json_bytes) |tb| try sw.writeNextEntry("meta.tokenizer_json", tb);
+    if (params_json_bytes) |pb| try sw.writeNextEntry("meta.params_json", pb);
 
     const hdr = try sw.finish();
     finished = true;
@@ -832,11 +1030,13 @@ test "packMistral5ToPath packs synthetic MXFP4 checkpoint cleanly and validates 
     defer allocator.free(w1_q4);
     try std.testing.expectEqual(@as(usize, 4 * 64 * 16), w1_q4.len);
 
-    const sid_none = try computePackSourceId(allocator, &sdir, &mc, params_json, null, null);
-    const sid_gen = try computePackSourceId(allocator, &sdir, &mc, params_json, "{\"eos\":2}", null);
-    const sid_tok1 = try computePackSourceId(allocator, &sdir, &mc, params_json, null, "{\"v\":1}");
-    const sid_tok2 = try computePackSourceId(allocator, &sdir, &mc, params_json, null, "{\"v\":2}");
+    const sid_none = try computePackSourceId(allocator, &sdir, &mc, params_json, null, null, null, false);
+    const sid_gen = try computePackSourceId(allocator, &sdir, &mc, params_json, "{\"eos\":2}", null, null, false);
+    const sid_tok1 = try computePackSourceId(allocator, &sdir, &mc, params_json, null, "{\"v\":1}", null, false);
+    const sid_tok2 = try computePackSourceId(allocator, &sdir, &mc, params_json, null, "{\"v\":2}", null, false);
+    const sid_vis = try computePackSourceId(allocator, &sdir, &mc, params_json, null, null, null, true);
     try std.testing.expect(!std.mem.eql(u8, &sid_none, &sid_gen));
     try std.testing.expect(!std.mem.eql(u8, &sid_none, &sid_tok1));
     try std.testing.expect(!std.mem.eql(u8, &sid_tok1, &sid_tok2));
+    try std.testing.expect(!std.mem.eql(u8, &sid_none, &sid_vis));
 }

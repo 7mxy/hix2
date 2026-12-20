@@ -37,7 +37,18 @@ pub fn loadModelConfigs(allocator: std.mem.Allocator, model_dir: []const u8, req
     const gen_bytes = try model_config.readSmallFilePosix(allocator, gen_path, 1024 * 1024);
     errdefer if (gen_bytes) |b| allocator.free(b);
 
-    var mc: model_config.ModelConfig = if (cfg_bytes) |b| try model_config.parseConfigJson(allocator, b) else .{};
+    const params_path = try std.fmt.allocPrint(allocator, "{s}/params.json", .{model_dir});
+    defer allocator.free(params_path);
+    const params_bytes = try model_config.readSmallFilePosix(allocator, params_path, 4 * 1024 * 1024);
+    defer if (params_bytes) |pb| allocator.free(pb);
+
+    var mc: model_config.ModelConfig = if (cfg_bytes) |b|
+        try model_config.parseConfigJson(allocator, b)
+    else if (params_bytes) |pb|
+        try model_config.parseConfigJson(allocator, pb)
+    else
+        .{};
+    if (params_bytes) |pb| model_config.applyParamsJson(&mc, allocator, pb);
     if (gen_bytes) |gb| mc.applyGenerationConfigJson(allocator, gb);
     return .{ .cfg_json = cfg_bytes, .gen_json = gen_bytes, .mc = mc };
 }

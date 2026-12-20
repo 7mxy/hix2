@@ -8,14 +8,17 @@ const std = @import("std");
 const abi = @import("abi");
 const util = @import("util");
 const hal = @import("../../hal/hal.zig");
+const vcn = @import("../../hal/vcn.zig");
 const aql_graph = @import("../../hal/aql_graph.zig");
 const model_config = @import("../../loader/model_config.zig");
 const backend_mod = @import("../backend.zig");
+const vcn_pool_mod = @import("../vcn_vision_pool.zig");
 const api = @import("../../server/openai_anthropic.zig");
 const mm = @import("../../server/multimodal_decode.zig");
 const runner_mod = @import("runner.zig");
 const dsa_kvstream = @import("dsa_kvstream.zig");
 const types = @import("types.zig");
+const vision_mod = @import("vision.zig");
 const weights_mod = @import("weights.zig");
 const prof_mod = @import("../../sched/prof.zig");
 
@@ -41,6 +44,7 @@ pub const EngineConfig = struct {
 pub const VramBreakdown = struct {
     weights_bytes: u64,
     scratch_bytes: u64,
+    vision_scratch_bytes: u64 = 0,
     gdp_per_slot_bytes: u64,
     kv_pool_bytes: u64,
     kv_stream_vram_bytes: u64 = 0,
@@ -137,6 +141,8 @@ pub fn estimateScratchBytes(
 
     const perm_raw: u64 =
         m * 4 +
+        m * H * 2 +
+        m * 4 +
         m * S * H * 2 +
         m * H * 2 +
         m * H * 2 +
@@ -168,6 +174,14 @@ pub fn estimateScratchBytes(
     return std.mem.alignForward(u64, raw, 4096);
 }
 
+fn estimateVisionScratchBytes(info: *const weights_mod.PackVramInfo) u64 {
+    if (!info.has_vision) return 0;
+    const vc = vision_mod.Mistral5VisionConfig.fromModelConfig(info.mc);
+    // VCN permits frames up to 16384/side with <=256 MiB NV12 (<=512 MiB RGB + 16384*max_image_size*12 resize_tmp + 2*256 MiB VCN slots).
+    const staging_b: u64 = 512 * 1024 * 1024 + 16384 * @as(u64, vc.max_image_size) * 3 * @sizeOf(f32) + 512 * 1024 * 1024;
+    return std.mem.alignForward(u64, vision_mod.Mistral5Vision.actBytes(vc, vc.maxPatches()) + staging_b, 4096);
+}
+
 pub fn estimateVramBreakdown(
     info: *const weights_mod.PackVramInfo,
     cfg: EngineConfig,
@@ -175,6 +189,7 @@ pub fn estimateVramBreakdown(
 ) VramBreakdown {
     const gdp_per = estimateGdpBytesPerSlot(&info.mc, info.n_gdp, info.has_mtp, cfg.max_seq_len, tp_world);
     const sc = estimateScratchBytes(&info.mc, cfg.max_chunk, cfg.max_seq_len, tp_world);
+    const vis_sc = estimateVisionScratchBytes(info);
     const pool_blks = effectivePoolBlocks(cfg.max_seq_len, cfg.max_active_seqs, cfg.kv_pool_blocks);
     const n_dsa_all: usize = @as(usize, info.n_dsa) + @as(usize, if (info.has_mtp) 1 else 0);
     var pool_bytes: u64 = 0;
@@ -202,6 +217,7 @@ pub fn estimateVramBreakdown(
     return .{
         .weights_bytes = wb,
         .scratch_bytes = sc,
+        .vision_scratch_bytes = vis_sc,
         .gdp_per_slot_bytes = gdp_per,
         .kv_pool_bytes = pool_bytes,
         .kv_stream_vram_bytes = stream_vram,
@@ -210,7 +226,7 @@ pub fn estimateVramBreakdown(
         .kv_stream_active = stream_active,
         .kv_pool_blocks = pool_blks,
         .kv_per_slot_bytes = kv_per_equiv,
-        .total_bytes = wb + sc + kv_tot,
+        .total_bytes = wb + sc + vis_sc + kv_tot,
     };
 }
 
@@ -222,7 +238,8 @@ pub fn computePoolBlocksForBudget(
 ) u32 {
     const gdp_per = estimateGdpBytesPerSlot(&info.mc, info.n_gdp, info.has_mtp, cfg.max_seq_len, tp_world);
     const sc = estimateScratchBytes(&info.mc, cfg.max_chunk, cfg.max_seq_len, tp_world);
-    const overhead = info.weights_bytes_per_rank + sc + gdp_per * @as(u64, cfg.max_active_seqs) + 8 * 1024 * 1024;
+    const vis_sc = estimateVisionScratchBytes(info);
+    const overhead = info.weights_bytes_per_rank + sc + vis_sc + gdp_per * @as(u64, cfg.max_active_seqs) + 8 * 1024 * 1024;
     if (budget_bytes <= overhead) return 0;
     const rem_pool_aligned = (budget_bytes - overhead) & ~@as(u64, 4095);
     if (rem_pool_aligned <= 65_536) return 0;
@@ -262,6 +279,8 @@ const Waiting = struct {
     prompt_tokens: []u32,
     orig_prompt_len: usize,
     prior_generated: usize = 0,
+    vis_emb: []u16 = &.{},
+    vis_dst_pos: []u32 = &.{},
     sampling: util.sampling.SamplingParams,
     eos_token_id: ?u32,
 };
@@ -271,6 +290,8 @@ const Slot = struct {
     in_use: bool = false,
     req_id: u64 = 0,
     history: std.ArrayList(u32) = .empty,
+    vis_emb: []u16 = &.{},
+    vis_dst_pos: []u32 = &.{},
     sampling: util.sampling.SamplingParams = .{},
     eos_token_id: ?u32 = null,
     orig_prompt_len: usize = 0,
@@ -281,6 +302,13 @@ const Slot = struct {
     has_draft: bool = false,
     mtp_kv_valid: bool = true,
     draft_tok: u32 = 0,
+
+    fn freeVision(sl: *Slot, allocator: std.mem.Allocator) void {
+        if (sl.vis_emb.len > 0) allocator.free(sl.vis_emb);
+        if (sl.vis_dst_pos.len > 0) allocator.free(sl.vis_dst_pos);
+        sl.vis_emb = &.{};
+        sl.vis_dst_pos = &.{};
+    }
 };
 
 pub const Mistral5Engine = struct {
@@ -296,6 +324,10 @@ pub const Mistral5Engine = struct {
     eos: backend_mod.EosSet = .{},
     active_mtp: bool = false,
     prefer_prefill: bool = false,
+    vision: ?vision_mod.Mistral5Vision = null,
+    vision_cfg: vision_mod.Mistral5VisionConfig = .{},
+    vcn_ctx: ?vcn.VcnContext = null,
+    vcn_pool: ?vcn_pool_mod.VcnVisionPool = null,
     total_prefill_tokens_computed: u64 = 0,
     total_decode_steps: u64 = 0,
     total_requests_completed: u64 = 0,
@@ -380,6 +412,22 @@ pub const Mistral5Engine = struct {
             .slots = slots,
             .active_mtp = cfg.use_mtp and (rn.ranks[0].w.mtp != null),
         };
+        if (rn.ranks[0].w.vision) |*vw| {
+            eng.vision = try vision_mod.Mistral5Vision.initFromWeights(
+                allocator,
+                io,
+                device,
+                eng.rn.ranks[0].dev_idx,
+                mem_kind,
+                eng.rn.ranks[0].q,
+                &eng.rn.sigs[0],
+                hsaco_dir,
+                vw,
+                eng.rn.ranks[0].w.mc.hidden_size,
+                null,
+            );
+            eng.vision_cfg = eng.vision.?.cfg;
+        }
         if (info.mc.eos_token_id) |eid| eng.eos.set(&.{eid});
         const prof_mode = prof_mod.parseProfModeEnv();
         if (prof_mode != .off) {
@@ -388,6 +436,20 @@ pub const Mistral5Engine = struct {
             } else |_| {}
         }
         return eng;
+    }
+
+    pub fn jpegAvailable(self: *const Mistral5Engine) bool {
+        return if (self.vcn_ctx) |*vc| vc.probe.hasHardwareJpeg() else false;
+    }
+
+    pub fn attachVcn(self: *Mistral5Engine, drm_render_minor: u32) !void {
+        if (self.vcn_ctx != null) return;
+        self.vcn_ctx = try vcn.VcnContext.openForRenderMinor(self.allocator, drm_render_minor);
+        errdefer {
+            if (self.vcn_ctx) |*vc| vc.deinit();
+            self.vcn_ctx = null;
+        }
+        self.vcn_pool = try vcn_pool_mod.VcnVisionPool.init(self.device, self.rn.ranks[0].dev_idx);
     }
 
     pub fn deinit(self: *Mistral5Engine) void {
@@ -405,12 +467,27 @@ pub const Mistral5Engine = struct {
             p.deinit(true);
             self.prof = null;
         }
+        if (self.vcn_pool) |*vp| {
+            vp.deinit(if (self.vcn_ctx) |*vc| vc else null, self.rn.ranks[0].q);
+            self.vcn_pool = null;
+        }
+        if (self.vcn_ctx) |*vc| {
+            vc.deinit();
+            self.vcn_ctx = null;
+        }
+        if (self.vision) |*v| {
+            v.deinit();
+            self.vision = null;
+        }
         for (self.waiting.items) |wr| {
             self.allocator.free(wr.prompt_tokens);
+            if (wr.vis_emb.len > 0) self.allocator.free(wr.vis_emb);
+            if (wr.vis_dst_pos.len > 0) self.allocator.free(wr.vis_dst_pos);
         }
         self.waiting.deinit(self.allocator);
         self.deltas.deinit(self.allocator);
         for (self.slots) |*sl| {
+            sl.freeVision(self.allocator);
             sl.history.deinit(self.allocator);
             sl.seq.deinit(self.allocator);
         }
@@ -443,6 +520,7 @@ pub const Mistral5Engine = struct {
         });
         if (finished) {
             try self.rn.releaseSeqBlocks(&sl.seq);
+            sl.freeVision(self.allocator);
             sl.in_use = false;
             sl.has_draft = false;
             self.total_requests_completed += 1;
@@ -482,10 +560,13 @@ pub const Mistral5Engine = struct {
             try self.rn.releaseSeqBlocks(&sl.seq);
             try runner_mod.resetSeqSlot(self.allocator, self.device, self.rn.ranks, &sl.seq);
             try self.rn.ensureSeqBlocks(&sl.seq, min_need);
+            sl.freeVision(self.allocator);
             sl.history.clearRetainingCapacity();
             try sl.history.appendSlice(self.allocator, wr.prompt_tokens);
             sl.in_use = true;
             sl.req_id = wr.req_id;
+            sl.vis_emb = wr.vis_emb;
+            sl.vis_dst_pos = wr.vis_dst_pos;
             sl.sampling = wr.sampling;
             sl.eos_token_id = wr.eos_token_id;
             sl.orig_prompt_len = wr.orig_prompt_len;
@@ -520,10 +601,39 @@ pub const Mistral5Engine = struct {
 
         const seqs = [_]*types.SeqSlot{&sl.seq};
         const tps = [_][]const u32{toks};
+        const H_dim: usize = self.info.mc.hidden_size;
+
+        // Slice any pre-computed vision embeddings overlapping [start_pos .. start_pos + chunk)
+        var vis_lo: usize = 0;
+        var vis_hi: usize = 0;
+        while (vis_lo < sl.vis_dst_pos.len and sl.vis_dst_pos[vis_lo] < start_pos) vis_lo += 1;
+        vis_hi = vis_lo;
+        const end_pos: u32 = start_pos + @as(u32, @intCast(chunk));
+        while (vis_hi < sl.vis_dst_pos.len and sl.vis_dst_pos[vis_hi] < end_pos) vis_hi += 1;
+
+        var local_pos_stack: [512]u32 = undefined;
+        var local_pos_heap: ?[]u32 = null;
+        defer if (local_pos_heap) |h| self.allocator.free(h);
+        var vis_override: ?runner_mod.VisionEmbedInject = null;
+        if (vis_hi > vis_lo) {
+            const cnt = vis_hi - vis_lo;
+            const lpos = if (cnt <= local_pos_stack.len) local_pos_stack[0..cnt] else blk_lp: {
+                local_pos_heap = try self.allocator.alloc(u32, cnt);
+                break :blk_lp local_pos_heap.?;
+            };
+            for (sl.vis_dst_pos[vis_lo..vis_hi], 0..) |gp, i| {
+                lpos[i] = gp - start_pos;
+            }
+            vis_override = .{
+                .vis_emb_f16 = sl.vis_emb[vis_lo * H_dim .. vis_hi * H_dim],
+                .vis_positions = lpos,
+            };
+        }
+
         const t0_ns: u64 = if (self.prof != null) prof_mod.nowMonotonicNs() else 0;
         if (self.prof) |p| p.beginKernelTraceStep();
         errdefer if (self.prof) |p| p.endKernelTraceStep(self.rn.ranks[0].dev_idx, false);
-        try self.rn.forwardTokens(&seqs, &tps, false, want_logits, null);
+        try self.rn.forwardTokensEx(&seqs, &tps, false, want_logits, null, vis_override);
 
         var y0: u32 = 0;
         if (want_logits) {
@@ -542,9 +652,31 @@ pub const Mistral5Engine = struct {
             const dst_off: u32 = if (need_pending) 1 else 0;
             try self.rn.captureBaseStreamsForMtp(&sl.seq, @intCast(chunk), dst_off, false);
             if (need_pending) {
-                _ = try self.rn.forwardMtpBatch(&sl.seq, toks, start_pos - 1, true, false);
+                _ = try self.rn.forwardMtpBatchEx(&sl.seq, toks, start_pos - 1, true, false, vis_override);
             } else if (chunk > 1) {
-                _ = try self.rn.forwardMtpBatch(&sl.seq, toks[1..], start_pos, false, false);
+                var mtp_vis_override: ?runner_mod.VisionEmbedInject = null;
+                var mtp_pos_stack: [512]u32 = undefined;
+                var mtp_pos_heap: ?[]u32 = null;
+                defer if (mtp_pos_heap) |mh| self.allocator.free(mh);
+                if (vis_override) |vo| {
+                    var skip0: usize = 0;
+                    if (vo.vis_positions.len > 0 and vo.vis_positions[0] == 0) skip0 = 1;
+                    const rem_cnt = vo.vis_positions.len - skip0;
+                    if (rem_cnt > 0) {
+                        const mlpos = if (rem_cnt <= mtp_pos_stack.len) mtp_pos_stack[0..rem_cnt] else blk_mp: {
+                            mtp_pos_heap = try self.allocator.alloc(u32, rem_cnt);
+                            break :blk_mp mtp_pos_heap.?;
+                        };
+                        for (vo.vis_positions[skip0..], 0..) |lp, i| {
+                            mlpos[i] = lp - 1;
+                        }
+                        mtp_vis_override = .{
+                            .vis_emb_f16 = vo.vis_emb_f16[skip0 * H_dim ..],
+                            .vis_positions = mlpos,
+                        };
+                    }
+                }
+                _ = try self.rn.forwardMtpBatchEx(&sl.seq, toks[1..], start_pos, false, false, mtp_vis_override);
             }
             const last_scratch_row: u32 = dst_off + @as(u32, @intCast(chunk)) - 1;
             try self.rn.saveMtpPendingFromScratch(&sl.seq, last_scratch_row);
@@ -571,6 +703,7 @@ pub const Mistral5Engine = struct {
                 .completion_tokens = 0,
                 .cached_prompt_tokens = 0,
             });
+            sl.freeVision(self.allocator);
             sl.in_use = false;
             sl.has_draft = false;
             self.total_requests_completed += 1;
@@ -722,10 +855,90 @@ pub const Mistral5Engine = struct {
         sampling: util.sampling.SamplingParams,
         eos_token_id: ?u32,
     ) !u64 {
-        if (images.len > 0) return error.UnsupportedMultimodal;
         if (prompt_tokens.len == 0 or prompt_tokens.len >= self.cfg.max_seq_len) return error.PromptTooLong;
         const need_blks = std.math.divCeil(u32, @as(u32, @intCast(prompt_tokens.len + 1)), types.KV_BLOCK_SIZE) catch unreachable;
         if (need_blks > self.rn.kv_pool_blocks) return error.PromptTooLong;
+
+        var vis_emb: []u16 = &.{};
+        var vis_dst_pos: []u32 = &.{};
+        errdefer {
+            if (vis_emb.len > 0) self.allocator.free(vis_emb);
+            if (vis_dst_pos.len > 0) self.allocator.free(vis_dst_pos);
+        }
+
+        if (images.len > 0) {
+            const vis = if (self.vision) |*v| v else return error.UnsupportedMultimodal;
+            const H_out: usize = self.info.mc.hidden_size;
+            const img_tok_id = vis.cfg.image_token_id;
+
+            var pos_list = std.ArrayList(u32).empty;
+            defer pos_list.deinit(self.allocator);
+            for (prompt_tokens, 0..) |tok, pi| {
+                if (tok == img_tok_id) {
+                    try pos_list.append(self.allocator, @intCast(pi));
+                }
+            }
+
+            const grids = try self.allocator.alloc(vision_mod.ImageGrid, images.len);
+            defer self.allocator.free(grids);
+            var total_vis_tok: usize = 0;
+            for (images, 0..) |im, k| {
+                if (im.audio_f32 != null) return error.UnsupportedMediaType;
+                grids[k] = try vision_mod.computeImageGrid(vis.cfg, im.width, im.height);
+                total_vis_tok += grids[k].n_merged;
+            }
+            if (total_vis_tok != pos_list.items.len) return error.ImageTokenCountMismatch;
+
+            const max_host_vis_bytes: usize = 1024 * 1024 * 1024;
+            const req_vis_bytes: usize = total_vis_tok * H_out * @sizeOf(u16) + total_vis_tok * @sizeOf(u32);
+            var used_vis_bytes: usize = 0;
+            for (self.waiting.items) |wr| {
+                used_vis_bytes += wr.vis_emb.len * @sizeOf(u16) + wr.vis_dst_pos.len * @sizeOf(u32);
+            }
+            for (self.slots) |sl| {
+                if (sl.in_use) {
+                    used_vis_bytes += sl.vis_emb.len * @sizeOf(u16) + sl.vis_dst_pos.len * @sizeOf(u32);
+                }
+            }
+            if (used_vis_bytes + req_vis_bytes > max_host_vis_bytes) return error.VisionBudgetExceeded;
+
+            vis_emb = try self.allocator.alloc(u16, total_vis_tok * H_out);
+            vis_dst_pos = try pos_list.toOwnedSlice(self.allocator);
+
+            const rk0_q = self.rn.ranks[0].q;
+            var out_off: usize = 0;
+            for (images, 0..) |im, k| {
+                const grid = grids[k];
+                const slot_id: usize = k % vcn_pool_mod.VcnVisionPool.NUM_SLOTS;
+                if (im.rgb.len > 0) {
+                    _ = try vis.encodeImage(.{ .rgb_u8 = im.rgb }, im.width, im.height, grid);
+                } else if (im.jpeg_bytes) |jb| {
+                    if (self.jpegAvailable() and self.vcn_pool != null) {
+                        const pool = &(self.vcn_pool.?);
+                        const vctx = &(self.vcn_ctx.?);
+                        const job = try pool.submitJpeg(vctx, rk0_q, slot_id, jb);
+                        const frame = try pool.finishJpeg(vctx, job);
+                        _ = try vis.encodeImage(.{ .nv12_va = .{
+                            .y = frame.y_va,
+                            .uv = frame.uv_va,
+                            .y_pitch = frame.y_pitch,
+                            .uv_pitch = frame.uv_pitch,
+                            .is_gray = frame.is_gray,
+                        } }, frame.width, frame.height, grid);
+                        try pool.markSlotGpuBusy(rk0_q, slot_id);
+                    } else {
+                        var dec = try mm.decodeBaselineJpegRgb(self.allocator, jb);
+                        defer dec.deinit();
+                        _ = try vis.encodeImage(.{ .rgb_u8 = dec.rgb }, dec.width, dec.height, grid);
+                    }
+                } else {
+                    return error.InvalidMediaPayload;
+                }
+                const need_elems = @as(usize, grid.n_merged) * H_out;
+                try vis.readOutEmbeddings(grid.n_merged, std.mem.sliceAsBytes(vis_emb[out_off .. out_off + need_elems]));
+                out_off += need_elems;
+            }
+        }
 
         const rid = self.next_req_id;
         self.next_req_id += 1;
@@ -736,9 +949,12 @@ pub const Mistral5Engine = struct {
             .prompt_tokens = copy,
             .orig_prompt_len = prompt_tokens.len,
             .prior_generated = 0,
+            .vis_emb = vis_emb,
+            .vis_dst_pos = vis_dst_pos,
             .sampling = sampling,
             .eos_token_id = eos_token_id,
         });
+        for (images) |*im| im.deinit();
         return rid;
     }
 
@@ -746,6 +962,8 @@ pub const Mistral5Engine = struct {
         for (self.waiting.items, 0..) |wr, idx| {
             if (wr.req_id == req_id) {
                 self.allocator.free(wr.prompt_tokens);
+                if (wr.vis_emb.len > 0) self.allocator.free(wr.vis_emb);
+                if (wr.vis_dst_pos.len > 0) self.allocator.free(wr.vis_dst_pos);
                 _ = self.waiting.orderedRemove(idx);
                 self.total_requests_cancelled += 1;
                 return true;
@@ -754,6 +972,7 @@ pub const Mistral5Engine = struct {
         for (self.slots) |*sl| {
             if (sl.in_use and sl.req_id == req_id) {
                 self.rn.releaseSeqBlocks(&sl.seq) catch {};
+                sl.freeVision(self.allocator);
                 sl.in_use = false;
                 sl.has_draft = false;
                 self.total_requests_cancelled += 1;
@@ -813,6 +1032,7 @@ pub const Mistral5Engine = struct {
                         .cached_prompt_tokens = 0,
                     });
                     self.total_requests_completed += 1;
+                    victim.freeVision(self.allocator);
                 } else {
                     const full_toks = try self.allocator.dupe(u32, victim.history.items);
                     errdefer self.allocator.free(full_toks);
@@ -821,9 +1041,13 @@ pub const Mistral5Engine = struct {
                         .prompt_tokens = full_toks,
                         .orig_prompt_len = victim.orig_prompt_len,
                         .prior_generated = victim.generated_count,
+                        .vis_emb = victim.vis_emb,
+                        .vis_dst_pos = victim.vis_dst_pos,
                         .sampling = victim.sampling,
                         .eos_token_id = victim.eos_token_id,
                     });
+                    victim.vis_emb = &.{};
+                    victim.vis_dst_pos = &.{};
                 }
                 try self.rn.releaseSeqBlocks(&victim.seq);
                 victim.in_use = false;
@@ -888,7 +1112,20 @@ pub const Mistral5Engine = struct {
         };
     }
 
+    fn expandMistral5ImageTokens(
+        ctx: ?*const anyopaque,
+        allocator: std.mem.Allocator,
+        out: *std.ArrayList(u32),
+        width: u32,
+        height: u32,
+    ) anyerror!void {
+        const vcfg: *const vision_mod.Mistral5VisionConfig = @ptrCast(@alignCast(ctx orelse return error.UnsupportedMultimodal));
+        const grid = try vision_mod.computeImageGrid(vcfg.*, width, height);
+        try vision_mod.appendExpandedImageTokens(allocator, out, vcfg.*, grid);
+    }
+
     pub fn modelInfo(self: *const Mistral5Engine) backend_mod.ModelInfo {
+        const has_vis = self.vision != null;
         return .{
             .arch = .mistral5,
             .quant_format = self.info.mc.quant_format,
@@ -898,6 +1135,13 @@ pub const Mistral5Engine = struct {
             .is_real_weights = true,
             .eos_token_ids = self.eos.ids,
             .eos_token_count = self.eos.count,
+            .image_token_id = self.vision_cfg.image_token_id,
+            .supports_vision = has_vis,
+            .vision_max_cells = if (has_vis) self.vision.?.max_patches else 0,
+            .vision_max_images = if (has_vis) 16 else 0,
+            .has_vcn = self.jpegAvailable(),
+            .expand_image_tokens = if (has_vis) expandMistral5ImageTokens else null,
+            .expand_image_ctx = if (has_vis) @ptrCast(&self.vision_cfg) else null,
         };
     }
 

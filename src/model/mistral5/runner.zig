@@ -25,8 +25,15 @@ const MAX_LOGIT_ROWS: u32 = 16;
 const MAX_DECODE_M: u32 = 16;
 const DSA_IDX_BATCH: u32 = 32;
 
+pub const VisionEmbedInject = struct {
+    vis_emb_f16: []const u16,
+    vis_positions: []const u32,
+};
+
 pub const Scratch = struct {
     tok_ids: arena_mod.VramSlice,
+    vis_emb: arena_mod.VramSlice,
+    vis_pos: arena_mod.VramSlice,
     streams: arena_mod.VramSlice,
     x_in: arena_mod.VramSlice,
     shortcut_in: arena_mod.VramSlice,
@@ -102,6 +109,8 @@ pub const Scratch = struct {
 
         // Permanent (non-aliased across phases)
         const tok_ids = try arena.alloc(m * 4, 256);
+        const vis_emb = try arena.alloc(m * H * 2, 256);
+        const vis_pos = try arena.alloc(m * 4, 256);
         const streams = try arena.alloc(m * S * H * 2, 256);
         const x_in = try arena.alloc(m * H * 2, 256);
         const shortcut_in = try arena.alloc(m * H * 2, 256);
@@ -175,6 +184,8 @@ pub const Scratch = struct {
 
         return .{
             .tok_ids = tok_ids,
+            .vis_emb = vis_emb,
+            .vis_pos = vis_pos,
             .streams = streams,
             .x_in = x_in,
             .shortcut_in = shortcut_in,
@@ -439,6 +450,10 @@ pub const Runner = struct {
         const cfg_bytes = (try pack.readEntryOptAlloc(allocator, "meta.config_json")) orelse return error.MissingConfigJson;
         defer allocator.free(cfg_bytes);
         var mc = try model_config.parseConfigJson(allocator, cfg_bytes);
+        if (try pack.readEntryOptAlloc(allocator, "meta.params_json")) |pb| {
+            defer allocator.free(pb);
+            model_config.applyParamsJson(&mc, allocator, pb);
+        }
         try mc.validateKernelSupport();
         if (kv_mode == .int8_per32 and ((mc.head_dim % 32) != 0 or (mc.dsa_head_dim % 32) != 0)) {
             return error.UnsupportedKvCacheDimensions;
@@ -1461,6 +1476,18 @@ pub const Runner = struct {
         want_logits: bool,
         capture_sink: ?*aql_graph.GraphCaptureSink,
     ) !void {
+        return self.forwardTokensEx(seqs, toks_per_seq, is_decode, want_logits, capture_sink, null);
+    }
+
+    pub fn forwardTokensEx(
+        self: *Runner,
+        seqs: []const *types.SeqSlot,
+        toks_per_seq: []const []const u32,
+        is_decode: bool,
+        want_logits: bool,
+        capture_sink: ?*aql_graph.GraphCaptureSink,
+        vis_inject: ?VisionEmbedInject,
+    ) !void {
         const w = self.ranks.len;
         const mc0 = &self.ranks[0].w.mc;
         const H = mc0.hidden_size;
@@ -1488,9 +1515,20 @@ pub const Runner = struct {
             try self.ensureSeqBlocks(sl, sl.pos + @as(u32, @intCast(ts.len)));
         }
 
-        // Upload tokens, pos_gpu, and streaming resolve items before graph capture/replay
+        // Upload tokens, optional vision overrides, pos_gpu, and streaming resolve items before graph capture/replay
+        if (vis_inject) |vi| {
+            if (vi.vis_positions.len > m_tokens or vi.vis_emb_f16.len != vi.vis_positions.len * H) {
+                return error.InvalidVisionEmbedLen;
+            }
+        }
         for (self.ranks) |*rk| {
             try self.device.copyH2D(rk.arena_scratch.buf, rk.scratch.tok_ids.offset, std.mem.sliceAsBytes(flat_slice));
+            if (vis_inject) |vi| {
+                if (vi.vis_positions.len > 0) {
+                    try self.device.copyH2D(rk.arena_scratch.buf, rk.scratch.vis_emb.offset, std.mem.sliceAsBytes(vi.vis_emb_f16));
+                    try self.device.copyH2D(rk.arena_scratch.buf, rk.scratch.vis_pos.offset, std.mem.sliceAsBytes(vi.vis_positions));
+                }
+            }
             for (seqs) |sl| {
                 const st = &sl.ranks[rk.rank];
                 try self.device.copyH2D(rk.arena_kv.buf, st.pos_gpu_va - rk.arena_kv.buf.va, std.mem.asBytes(&sl.pos));
@@ -1593,6 +1631,23 @@ pub const Runner = struct {
                     .pad = 0,
                 };
                 try self.submitKernel(rk, rk.k.wide_embed_init, .{ m_tokens, (H + 255) / 256, 1 }, .{ 256, 1, 1 }, &ea);
+            }
+        }
+        if (vis_inject) |vi| {
+            if (vi.vis_positions.len > 0) {
+                const n_vis: u32 = @intCast(vi.vis_positions.len);
+                for (self.ranks) |*rk| {
+                    const ia = abi.Hix2Mistral5EmbedInjectArgs{
+                        .vis_emb_va = rk.scratch.vis_emb.va,
+                        .vis_pos_va = rk.scratch.vis_pos.va,
+                        .streams_va = rk.scratch.streams.va,
+                        .n_vis = n_vis,
+                        .m_tokens = m_tokens,
+                        .hidden_size = H,
+                        .num_streams = S,
+                    };
+                    try self.submitKernel(rk, rk.k.embed_inject, .{ n_vis, (H + 255) / 256, 1 }, .{ 256, 1, 1 }, &ia);
+                }
             }
         }
 
@@ -2121,6 +2176,18 @@ pub const Runner = struct {
         use_pending_h_at_0: bool,
         want_draft: bool,
     ) !u32 {
+        return self.forwardMtpBatchEx(slot, toks, mtp_pos, use_pending_h_at_0, want_draft, null);
+    }
+
+    pub fn forwardMtpBatchEx(
+        self: *Runner,
+        slot: *types.SeqSlot,
+        toks: []const u32,
+        mtp_pos: u32,
+        use_pending_h_at_0: bool,
+        want_draft: bool,
+        vis_inject: ?VisionEmbedInject,
+    ) !u32 {
         const m_tokens: u32 = @intCast(toks.len);
         if (m_tokens == 0) return 0;
         const w = self.ranks.len;
@@ -2141,9 +2208,20 @@ pub const Runner = struct {
         var sh_out_vas: [abi.HIX2_TP_MAX_WORLD]u64 = undefined;
         var rt_out_vas: [abi.HIX2_TP_MAX_WORLD]u64 = undefined;
 
+        if (vis_inject) |vi| {
+            if (vi.vis_positions.len > m_tokens or vi.vis_emb_f16.len != vi.vis_positions.len * H) {
+                return error.InvalidVisionEmbedLen;
+            }
+        }
         for (self.ranks, 0..) |*rk, ri| {
             const st = &slot.ranks[ri];
             try self.device.copyH2D(rk.arena_scratch.buf, rk.scratch.tok_ids.offset, std.mem.sliceAsBytes(toks));
+            if (vis_inject) |vi| {
+                if (vi.vis_positions.len > 0) {
+                    try self.device.copyH2D(rk.arena_scratch.buf, rk.scratch.vis_emb.offset, std.mem.sliceAsBytes(vi.vis_emb_f16));
+                    try self.device.copyH2D(rk.arena_scratch.buf, rk.scratch.vis_pos.offset, std.mem.sliceAsBytes(vi.vis_positions));
+                }
+            }
             try self.device.copyH2D(rk.arena_kv.buf, st.pos_gpu_va - rk.arena_kv.buf.va, std.mem.asBytes(&slot.pos));
             try writeResolveItemsForRank(rk, &seq_arr, &t_slice, m_tokens <= 4);
 
@@ -2171,6 +2249,23 @@ pub const Runner = struct {
                     return rk.scratch.x_in.va;
                 }
             }.f, @as(usize, m_tokens) * H);
+        }
+        if (vis_inject) |vi| {
+            if (vi.vis_positions.len > 0) {
+                const n_vis: u32 = @intCast(vi.vis_positions.len);
+                for (self.ranks) |*rk| {
+                    const ia = abi.Hix2Mistral5EmbedInjectArgs{
+                        .vis_emb_va = rk.scratch.vis_emb.va,
+                        .vis_pos_va = rk.scratch.vis_pos.va,
+                        .streams_va = rk.scratch.x_in.va,
+                        .n_vis = n_vis,
+                        .m_tokens = m_tokens,
+                        .hidden_size = H,
+                        .num_streams = 1,
+                    };
+                    try self.submitKernel(rk, rk.k.embed_inject, .{ n_vis, (H + 255) / 256, 1 }, .{ 256, 1, 1 }, &ia);
+                }
+            }
         }
 
         for (self.ranks, 0..) |*rk, ri| {

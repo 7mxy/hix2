@@ -768,13 +768,17 @@ pub const IoUringHttpServer = struct {
                             const f = minfo.audio_token_count orelse return error.UnsupportedMediaType;
                             n_cells = if (is_seg) item.audio_tokens else f(item.audio_f32.?.len);
                             tok_id = minfo.audio_token_id;
+                            if (!is_seg and minfo.vision_start_id != 0) try ids.append(self.allocator, minfo.vision_start_id);
+                            for (0..n_cells) |_| try ids.append(self.allocator, tok_id);
+                            if (!is_seg and minfo.vision_end_id != 0) try ids.append(self.allocator, minfo.vision_end_id);
+                        } else if (minfo.expand_image_tokens) |exp| {
+                            try exp(minfo.expand_image_ctx, self.allocator, &ids, item.width, item.height);
                         } else {
                             n_cells = if (minfo.image_token_count) |f| f(item.width, item.height) else item.cellCount();
+                            if (!is_seg and minfo.vision_start_id != 0) try ids.append(self.allocator, minfo.vision_start_id);
+                            for (0..n_cells) |_| try ids.append(self.allocator, tok_id);
+                            if (!is_seg and minfo.vision_end_id != 0) try ids.append(self.allocator, minfo.vision_end_id);
                         }
-                        // soundtrack segments are bare tokens between the frame groups; images and standalone audio are wrapped
-                        if (!is_seg and minfo.vision_start_id != 0) try ids.append(self.allocator, minfo.vision_start_id);
-                        for (0..n_cells) |_| try ids.append(self.allocator, tok_id);
-                        if (!is_seg and minfo.vision_end_id != 0) try ids.append(self.allocator, minfo.vision_end_id);
                         cursor = next_pos + markers[which].len;
                     } else {
                         break;

@@ -221,6 +221,14 @@ pub const KirGraphContract = struct {
             },
         },
         .{
+            .name = "mistral5_vision_hip_uses_kir_vision_header",
+            .rel_path = "kernels/hip/mistral5/mistral5_vision.hip",
+            .required_tokens = &.{
+                "hix2_kir_vision.h",
+                "nv12_to_rgb_u8_run",
+            },
+        },
+        .{
             .name = "inkling2_vit_hip_uses_kir_vision_header",
             .rel_path = "kernels/hip/inkling2/inkling2_vit.hip",
             .required_tokens = &.{
@@ -251,6 +259,16 @@ pub const KirGraphContract = struct {
         .{
             .name = "inkling2_vit_aql_graph_replay_and_patch",
             .rel_path = "src/model/inkling2/vision.zig",
+            .required_tokens = &.{
+                "beginGraphCapture",
+                "endGraphCapture",
+                "replayGraph",
+                "applyVisionPatches",
+            },
+        },
+        .{
+            .name = "mistral5_vit_aql_graph_replay_and_patch",
+            .rel_path = "src/model/mistral5/vision.zig",
             .required_tokens = &.{
                 "beginGraphCapture",
                 "endGraphCapture",

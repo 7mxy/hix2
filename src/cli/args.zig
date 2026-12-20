@@ -126,6 +126,7 @@ pub const CliConfig = struct {
     run_test_qwen4_tp: bool = false,
     run_test_lfm3: bool = false,
     run_test_mistral5: bool = false,
+    run_test_mistral5_vision: bool = false,
     run_test_vektor1: bool = false,
 
     run_bench_attn: bool = false,
@@ -172,7 +173,7 @@ pub const CliConfig = struct {
             self.run_test_hi2v5 or self.run_test_iq4 or self.run_test_fitq or self.run_test_real_inkling2 or self.run_test_real_qwen4 or
             self.run_test_qwen4 or self.run_test_qwen4_e2e or self.run_test_qwen4_vision or
             self.run_test_qwen4_megakernel or self.run_test_qwen4_tp or
-            self.run_test_lfm3 or self.run_test_mistral5 or self.run_test_vektor1;
+            self.run_test_lfm3 or self.run_test_mistral5 or self.run_test_mistral5_vision or self.run_test_vektor1;
     }
 
     pub fn hasAnyBenchSuite(self: *const CliConfig) bool {
@@ -191,7 +192,7 @@ pub const CliConfig = struct {
             self.run_test_hi2v5 or self.run_test_iq4 or self.run_test_fitq or self.run_test_real_inkling2 or self.run_test_real_qwen4 or
             self.run_test_qwen4 or self.run_test_qwen4_e2e or self.run_test_qwen4_vision or
             self.run_test_qwen4_megakernel or self.run_test_qwen4_tp or
-            self.run_test_lfm3 or self.run_test_mistral5 or self.hasAnyBenchSuite();
+            self.run_test_lfm3 or self.run_test_mistral5 or self.run_test_mistral5_vision or self.hasAnyBenchSuite();
     }
 
     pub fn shouldResolveModel(self: *const CliConfig) bool {
@@ -363,7 +364,7 @@ fn isTestSuiteName(s: []const u8) bool {
         "kv-offload",    "moe-offload",      "hi2v5",    "iq4", "fitq",
         "real-inkling2", "real-qwen4",       "qwen4",    "qwen4-e2e",
         "qwen4-vision",  "qwen4-megakernel", "qwen4-tp", "lfm3",
-        "vektor1",
+        "mistral5",      "mistral5-vision",  "vektor1",
     };
     for (suites) |name| {
         if (std.mem.eql(u8, s, name)) return true;
@@ -432,6 +433,8 @@ fn applyTestSuite(c: *CliConfig, name: []const u8) bool {
         c.run_test_lfm3 = true;
     } else if (std.mem.eql(u8, name, "mistral5")) {
         c.run_test_mistral5 = true;
+    } else if (std.mem.eql(u8, name, "mistral5-vision")) {
+        c.run_test_mistral5_vision = true;
     } else if (std.mem.eql(u8, name, "vektor1")) {
         c.run_test_vektor1 = true;
     } else {

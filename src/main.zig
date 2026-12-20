@@ -52,6 +52,7 @@ const lfm3_speech_test = @import("model/lfm3/speech_test.zig");
 const lfm3_bench = @import("model/lfm3/bench.zig");
 const lfm3_engine = @import("model/lfm3/engine.zig");
 const mistral5_test = @import("model/mistral5/test_ops.zig");
+const mistral5_vision_test = @import("model/mistral5/vision_test.zig");
 const mistral5_kernel_bench = @import("model/mistral5/kernel_bench.zig");
 const mistral5_engine = @import("model/mistral5/engine.zig");
 const vektor1_config = @import("model/vektor1/config.zig");
@@ -816,6 +817,9 @@ pub fn main(init: std.process.Init) !void {
     if (cli.run_test_mistral5) {
         try mistral5_test.runTestMistral5(allocator, io, device, q, &sig, hsaco_dir, topo, gpu_list, mem_kind, out);
     }
+    if (cli.run_test_mistral5_vision) {
+        try mistral5_vision_test.runTestMistral5Vision(allocator, io, device, q, &sig, hsaco_dir, topo, gpu_list, mem_kind, out);
+    }
     if (cli.run_test_lfm3) {
         try lfm3_test.runTestLfm3Ops(allocator, io, device, q, &sig, hsaco_dir, topo, mem_kind, out);
         if (pack_file_path != null and cli.lfm3_vision_dir != null) {
@@ -989,12 +993,14 @@ test {
     _ = lfm3_bench;
     _ = lfm3_engine;
     _ = mistral5_test;
+    _ = mistral5_vision_test;
     _ = mistral5_kernel_bench;
     _ = mistral5_engine;
     _ = @import("model/mistral5/config.zig");
     _ = @import("model/mistral5/dsa_kvstream.zig");
     _ = @import("model/mistral5/pack.zig");
     _ = @import("model/mistral5/types.zig");
+    _ = @import("model/mistral5/vision.zig");
     _ = @import("model/mistral5/weights.zig");
     _ = @import("model/mistral5/runner.zig");
     _ = @import("model/lfm3/config.zig");

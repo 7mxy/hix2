@@ -1732,17 +1732,26 @@ pub fn runMistral5Serve(opts: Mistral5ServeOpts, out: anytype) !void {
     );
     defer eng.deinit();
 
+    if (eng.vision != null and c.backend_kind == .kfd_aql and c.topo.num_gpus > 0 and c.topo.gpus[0].drm_render_minor != 0) {
+        const gpu0_minor = c.topo.gpus[0].drm_render_minor;
+        eng.attachVcn(gpu0_minor) catch |err| {
+            out.print("[hix2-serve] Mistral5 VCN unavailable on renderD{d} ({s}); using CPU fallback\n", .{
+                gpu0_minor, @errorName(err),
+            }) catch {};
+        };
+    }
+
     try serveHttpWithModel(
         c,
         eng,
         null,
-        0,
+        eng.modelInfo().image_token_id,
         null,
         struct {
             fn log(cmn: CommonServeOpts, eng_ptr: *mistral5_engine.Mistral5Engine, at: *const live_autotune.LiveAutotuner, w: anytype) !void {
                 const mc = eng_ptr.cfg;
                 const est = mistral5_engine.estimateVramBreakdown(&eng_ptr.info, mc, cmn.tp_world);
-                try w.print("[hix2-serve] arch=mistral5 quant={s} tp={d} model={s} max_seq_len={d} chunk={d} max_seqs={d} kv_cache={s} kv_pool_tokens={d} mtp={} vram_est={d}MiB/rank", .{
+                try w.print("[hix2-serve] arch=mistral5 quant={s} tp={d} model={s} max_seq_len={d} chunk={d} max_seqs={d} kv_cache={s} kv_pool_tokens={d} mtp={} vision={} vcn={} vram_est={d}MiB/rank", .{
                     @tagName(eng_ptr.info.mc.quant_format),
                     cmn.tp_world,
                     cmn.served_model_name,
@@ -1752,6 +1761,8 @@ pub fn runMistral5Serve(opts: Mistral5ServeOpts, out: anytype) !void {
                     @tagName(mc.kv_mode),
                     @as(u64, eng_ptr.rn.kv_pool_blocks) * @import("../model/mistral5/types.zig").KV_BLOCK_SIZE,
                     eng_ptr.active_mtp,
+                    eng_ptr.vision != null,
+                    eng_ptr.jpegAvailable(),
                     est.total_bytes / (1024 * 1024),
                 });
                 if (est.kv_stream_active) {

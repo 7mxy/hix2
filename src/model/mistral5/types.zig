@@ -175,6 +175,40 @@ pub const MtpWeights = struct {
     swap_order: bool = true,
 };
 
+pub const VisionBlockWeights = struct {
+    attn_norm_va: u64,
+    wqkv: F16Mat,
+    wo: F16Mat,
+    ffn_norm_va: u64,
+    w13: F16Mat,
+    w2: F16Mat,
+};
+
+pub const VisionWeights = struct {
+    patch_conv: F16Mat,
+    ln_pre_va: u64,
+    blocks: []VisionBlockWeights,
+    pre_mm_norm_va: u64,
+    patch_merger: F16Mat,
+    adapter_w_in: F16Mat,
+    adapter_w_out: F16Mat,
+    hidden_size: u32,
+    intermediate_size: u32,
+    num_heads: u32,
+    head_dim: u32,
+    patch_size: u32,
+    patch_k_raw: u32,
+    patch_k_pad: u32,
+    spatial_merge_size: u32,
+    max_image_size: u32,
+    rope_theta: f32,
+    layer_norm_eps: f32,
+    projector_gelu_tanh: bool,
+    image_token_id: u32,
+    image_break_token_id: u32,
+    image_end_token_id: u32,
+};
+
 pub const Weights = struct {
     mc: model_config.ModelConfig,
     quant_mode: QuantMode,
@@ -187,6 +221,7 @@ pub const Weights = struct {
     vocab_start: u32,
     vocab_local: u32,
     mtp: ?MtpWeights = null,
+    vision: ?VisionWeights = null,
     n_gdp: u32,
     n_dsa: u32,
     n_moe: u32,
@@ -195,6 +230,7 @@ pub const Weights = struct {
     hi2_col_seed: u32,
 
     pub fn deinit(self: *Weights, allocator: std.mem.Allocator) void {
+        if (self.vision) |v| allocator.free(v.blocks);
         allocator.free(self.blocks);
         allocator.free(self.blocks_meta);
     }
@@ -203,6 +239,7 @@ pub const Weights = struct {
 pub const Kernels = struct {
     // mistral5_ops.hsaco
     wide_embed_init: hal.KernelDesc,
+    embed_inject: hal.KernelDesc,
     wide_read_rmsnorm: hal.KernelDesc,
     wide_write: hal.KernelDesc,
     clamped_relu2: hal.KernelDesc,
@@ -290,6 +327,7 @@ pub fn loadKernels(
 
     var k = Kernels{
         .wide_embed_init = try device.getKernel(m5_mod, "hix2_mistral5_wide_embed_init_f16"),
+        .embed_inject = try device.getKernel(m5_mod, "hix2_mistral5_embed_inject_f16"),
         .wide_read_rmsnorm = try device.getKernel(m5_mod, "hix2_mistral5_wide_read_rmsnorm_f16"),
         .wide_write = try device.getKernel(m5_mod, "hix2_mistral5_wide_write_f16"),
         .clamped_relu2 = try device.getKernel(m5_mod, "hix2_mistral5_clamped_relu2_f16"),

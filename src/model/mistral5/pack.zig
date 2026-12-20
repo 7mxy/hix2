@@ -54,6 +54,7 @@ fn computePackSourceId(
     dir: *const st_dir.SafetensorsDir,
     mc: *const model_config.ModelConfig,
     cfg_json_bytes: []const u8,
+    tok_bytes_opt: ?[]const u8,
 ) ![32]u8 {
     var h = std.crypto.hash.sha2.Sha256.init(.{});
     h.update(if (mc.quant_format.isHi2V6()) "mistral5v1:hi2v6:" else "mistral5v1:mxfp4:");
@@ -61,6 +62,15 @@ fn computePackSourceId(
     h.update("\x00");
     h.update(cfg_json_bytes);
     h.update("\x00");
+    if (tok_bytes_opt) |tb| {
+        h.update("tok:1:");
+        var tlen_le: [8]u8 = undefined;
+        std.mem.writeInt(u64, &tlen_le, tb.len, .little);
+        h.update(&tlen_le);
+        h.update(tb);
+    } else {
+        h.update("tok:0:");
+    }
 
     var cnt_le: [8]u8 = undefined;
     std.mem.writeInt(u64, &cnt_le, dir.shard_names.items.len, .little);
@@ -261,7 +271,7 @@ pub fn packMistral5CheckpointAtomic(
     defer if (tok_bytes_opt) |tb| allocator.free(tb);
 
     const cfg_bytes = cfgs.cfg_json orelse return error.MissingConfigJson;
-    const src_id = try computePackSourceId(allocator, &sdir, &cfgs.mc, cfg_bytes);
+    const src_id = try computePackSourceId(allocator, &sdir, &cfgs.mc, cfg_bytes, tok_bytes_opt);
     const flags = try expectedPackFlags(&cfgs.mc);
 
     if (model_pack.checkExistingPack(allocator, out_pack_path, flags, &src_id)) |existing_hdr| {
@@ -811,4 +821,10 @@ test "packMistral5ToPath packs synthetic MXFP4 checkpoint cleanly and validates 
     const w1_q4 = (try ps.readEntryOptAlloc(allocator, "blk.1.experts.w1.q4")).?;
     defer allocator.free(w1_q4);
     try std.testing.expectEqual(@as(usize, 4 * 64 * 16), w1_q4.len);
+
+    const sid_none = try computePackSourceId(allocator, &sdir, &mc, params_json, null);
+    const sid_tok1 = try computePackSourceId(allocator, &sdir, &mc, params_json, "{\"v\":1}");
+    const sid_tok2 = try computePackSourceId(allocator, &sdir, &mc, params_json, "{\"v\":2}");
+    try std.testing.expect(!std.mem.eql(u8, &sid_none, &sid_tok1));
+    try std.testing.expect(!std.mem.eql(u8, &sid_tok1, &sid_tok2));
 }

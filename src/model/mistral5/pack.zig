@@ -54,6 +54,7 @@ fn computePackSourceId(
     dir: *const st_dir.SafetensorsDir,
     mc: *const model_config.ModelConfig,
     cfg_json_bytes: []const u8,
+    gen_json_opt: ?[]const u8,
     tok_bytes_opt: ?[]const u8,
 ) ![32]u8 {
     var h = std.crypto.hash.sha2.Sha256.init(.{});
@@ -62,6 +63,15 @@ fn computePackSourceId(
     h.update("\x00");
     h.update(cfg_json_bytes);
     h.update("\x00");
+    if (gen_json_opt) |gb| {
+        h.update("gen:1:");
+        var glen_le: [8]u8 = undefined;
+        std.mem.writeInt(u64, &glen_le, gb.len, .little);
+        h.update(&glen_le);
+        h.update(gb);
+    } else {
+        h.update("gen:0:");
+    }
     if (tok_bytes_opt) |tb| {
         h.update("tok:1:");
         var tlen_le: [8]u8 = undefined;
@@ -271,7 +281,7 @@ pub fn packMistral5CheckpointAtomic(
     defer if (tok_bytes_opt) |tb| allocator.free(tb);
 
     const cfg_bytes = cfgs.cfg_json orelse return error.MissingConfigJson;
-    const src_id = try computePackSourceId(allocator, &sdir, &cfgs.mc, cfg_bytes, tok_bytes_opt);
+    const src_id = try computePackSourceId(allocator, &sdir, &cfgs.mc, cfg_bytes, cfgs.gen_json, tok_bytes_opt);
     const flags = try expectedPackFlags(&cfgs.mc);
 
     if (model_pack.checkExistingPack(allocator, out_pack_path, flags, &src_id)) |existing_hdr| {
@@ -822,9 +832,11 @@ test "packMistral5ToPath packs synthetic MXFP4 checkpoint cleanly and validates 
     defer allocator.free(w1_q4);
     try std.testing.expectEqual(@as(usize, 4 * 64 * 16), w1_q4.len);
 
-    const sid_none = try computePackSourceId(allocator, &sdir, &mc, params_json, null);
-    const sid_tok1 = try computePackSourceId(allocator, &sdir, &mc, params_json, "{\"v\":1}");
-    const sid_tok2 = try computePackSourceId(allocator, &sdir, &mc, params_json, "{\"v\":2}");
+    const sid_none = try computePackSourceId(allocator, &sdir, &mc, params_json, null, null);
+    const sid_gen = try computePackSourceId(allocator, &sdir, &mc, params_json, "{\"eos\":2}", null);
+    const sid_tok1 = try computePackSourceId(allocator, &sdir, &mc, params_json, null, "{\"v\":1}");
+    const sid_tok2 = try computePackSourceId(allocator, &sdir, &mc, params_json, null, "{\"v\":2}");
+    try std.testing.expect(!std.mem.eql(u8, &sid_none, &sid_gen));
     try std.testing.expect(!std.mem.eql(u8, &sid_none, &sid_tok1));
     try std.testing.expect(!std.mem.eql(u8, &sid_tok1, &sid_tok2));
 }

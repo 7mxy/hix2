@@ -1233,7 +1233,7 @@ fn runSyntheticEngineAndTpTest(
         const cos = dot / (@sqrt(n1) * @sqrt(n2) + 1e-12);
         const rel_l2 = @sqrt(diff2 / (n1 + 1e-12));
         const max_rel: f64 = if (quant_mode == .mxfp4) 0.01 else 0.05;
-        if (cos < 0.998 or rel_l2 > max_rel) {
+        if (!(cos >= 0.998 and rel_l2 <= max_rel)) {
             try out.print("[FAIL] mistral5_tp2_{s}: logits cos={d:.5} rel_l2={e:.3}\n", .{ tag, cos, rel_l2 });
             return error.VerificationFailed;
         }
@@ -1330,6 +1330,10 @@ fn runSyntheticEngineAndTpTest(
         const rel_l2 = @sqrt(diff2 / (n1 + 1e-12));
         try out.print("[INFO] mistral5_m20_{s}: chunk32={any} chunk4={any} logits_cos={d:.6} rel_l2={e:.3}\n", .{ tag, got_c32, got_c4, cos, rel_l2 });
         if (quant_mode == .mxfp4) {
+            if (!(cos >= 0.9999 and rel_l2 <= 0.01)) {
+                try out.print("[FAIL] mistral5_m20_{s}: non-finite or divergent logits cos={d:.6} rel_l2={e:.3}\n", .{ tag, cos, rel_l2 });
+                return error.VerificationFailed;
+            }
             for (got_c32, got_c4, 0..) |a, b, ti| {
                 if (a != b) {
                     try out.print("[FAIL] mistral5_m20_{s}: chunk32 vs chunk4 mismatch at {d}: {d} vs {d}\n", .{ tag, ti, a, b });
@@ -1337,7 +1341,7 @@ fn runSyntheticEngineAndTpTest(
                 }
             }
         } else {
-            if (got_c32[0] != got_c4[0] or cos < 0.998 or rel_l2 > 0.05) {
+            if (got_c32[0] != got_c4[0] or !(cos >= 0.998 and rel_l2 <= 0.05)) {
                 try out.print("[FAIL] mistral5_m20_{s}: chunk32 vs chunk4 parity failure\n", .{tag});
                 return error.VerificationFailed;
             }

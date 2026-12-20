@@ -177,11 +177,21 @@ const GraphKey = struct {
     idx_bucket: u32,
 };
 
-fn computeSeqAndBankKey(seqs: []const *types.SeqSlot) struct { seq_key: u64, bank_key: u32 } {
+fn computeSeqAndBankKey(
+    seqs: []const *types.SeqSlot,
+    toks_per_seq: []const []const u32,
+    dsa_topk: u32,
+    max_seq_len: u32,
+) struct { seq_key: u64, bank_key: u32 } {
     var h = std.hash.Wyhash.init(0x9e3779b97f4a7c15);
     var bk: u32 = 0;
-    for (seqs, 0..) |sl, i| {
+    for (seqs, toks_per_seq, 0..) |sl, ts, i| {
         h.update(std.mem.asBytes(&sl.ranks[0].pos_gpu_va));
+        const eff_end = sl.pos + @as(u32, @intCast(ts.len));
+        const seq_sparse: u8 = if (eff_end > dsa_topk) 1 else 0;
+        const seq_bucket: u32 = if (seq_sparse != 0) @min(max_seq_len, std.mem.alignForward(u32, eff_end, 4096)) else 0;
+        h.update(&[_]u8{seq_sparse});
+        h.update(std.mem.asBytes(&seq_bucket));
         bk |= (@as(u32, sl.active_bank & 0x7) << @intCast((i * 3) % 27));
     }
     return .{ .seq_key = h.final(), .bank_key = bk };
@@ -1108,7 +1118,7 @@ pub const Runner = struct {
             }
             const sparse_flag: u8 = if (max_pos > mc0.dsa_topk) 1 else 0;
             const idx_bucket: u32 = if (sparse_flag != 0) @min(self.max_seq_len, std.mem.alignForward(u32, max_pos, 4096)) else 0;
-            const sbk = computeSeqAndBankKey(seqs);
+            const sbk = computeSeqAndBankKey(seqs, toks_per_seq, mc0.dsa_topk, self.max_seq_len);
             const gkey = GraphKey{
                 .seq_key = sbk.seq_key,
                 .n_seqs = @intCast(seqs.len),
@@ -1129,11 +1139,18 @@ pub const Runner = struct {
                     return;
                 }
             }
-            try self.graphs.append(self.allocator, .{ .key = gkey, .graphs = undefined, .n_ranks = @intCast(w) });
+            var graphs_tmp: [abi.HIX2_TP_MAX_WORLD]aql_graph.AqlGraph = undefined;
+            var init_ranks: usize = 0;
+            errdefer for (0..init_ranks) |ri| graphs_tmp[ri].deinit();
+            for (0..w) |ri| {
+                graphs_tmp[ri] = try hal.AqlGraph.init(self.allocator, self.device, self.ranks[ri].dev_idx, 1024 * 1024);
+                init_ranks += 1;
+            }
+            try self.graphs.append(self.allocator, .{ .key = gkey, .graphs = graphs_tmp, .n_ranks = @intCast(w) });
+            init_ranks = 0;
             const new_ent = &self.graphs.items[self.graphs.items.len - 1];
             active_graph_ent = new_ent;
             for (0..w) |ri| {
-                new_ent.graphs[ri] = try hal.AqlGraph.init(self.allocator, self.device, self.ranks[ri].dev_idx, 1024 * 1024);
                 try self.device.beginGraphCapture(self.ranks[ri].q, &new_ent.graphs[ri]);
             }
             capture_sink.?.markCaptureStart(&new_ent.graphs[0]);
@@ -1548,6 +1565,21 @@ pub const Runner = struct {
         if (save_last_pending) slot.has_mtp_pending = true;
     }
 
+    pub fn saveMtpPendingFromScratch(self: *Runner, slot: *types.SeqSlot, scratch_row_idx: u32) !void {
+        const H = self.ranks[0].w.mc.hidden_size;
+        for (self.ranks) |*rk| {
+            const st = &slot.ranks[rk.rank];
+            try self.device.submitCopyAsync(
+                rk.q,
+                st.mtp_pending_h_va,
+                rk.scratch.mtp_h_scratch.va + @as(u64, scratch_row_idx) * H * 2,
+                @as(usize, H) * 2,
+                null,
+            );
+        }
+        slot.has_mtp_pending = true;
+    }
+
     /// Runs `mtp_layers.0` over `toks.len` pairs `(hidden_rows[0..m], toks[0..m])` at `mtp_pos`.
     /// When `use_pending_h_at_0` is true, copies `slot.ranks[ri].mtp_pending_h_va` into `mtp_h_scratch[0]` first.
     /// When `want_draft` is true, returns the greedy next-token prediction from the last row.
@@ -1671,7 +1703,11 @@ pub const Runner = struct {
         }
         try self.submitShortcutMoe(0, true, sc_in_vas[0..w], x_in_vas[0..w], m_tokens, sh_out_vas[0..w], rt_out_vas[0..w]);
 
-        if (!want_draft) return 0;
+        if (!want_draft) {
+            // Ensure pending GPU work finishes reading tok_ids/pos_gpu_va before subsequent H2D overwrites.
+            try self.syncAll();
+            return 0;
+        }
 
         for (self.ranks) |*rk| {
             const mw = rk.w.mtp.?;
@@ -1703,6 +1739,7 @@ pub const Runner = struct {
         hidden_row_off: u32,
         draft_tok: u32,
         mtp_pos: u32,
+        from_pending_h: bool,
     ) !u32 {
         const w = self.ranks.len;
         const mc0 = &self.ranks[0].w.mc;
@@ -1723,18 +1760,22 @@ pub const Runner = struct {
             try self.device.copyH2D(rk.arena_scratch.buf, rk.scratch.tok_ids.offset, std.mem.sliceAsBytes(&toks));
             try self.device.copyH2D(rk.arena_kv.buf, st.pos_gpu_va - rk.arena_kv.buf.va, std.mem.asBytes(&slot.pos));
 
-            // 1) Read unnormalized wide readout of last base hidden state into x_in[0]
-            const wr_raw = abi.Hix2Mistral5WideReadNormArgs{
-                .streams_va = rk.scratch.streams.va + @as(u64, hidden_row_off) * S * H * 2,
-                .read_logit_va = rk.w.wide_readout_logit_va,
-                .norm_w_va = 0,
-                .out_va = rk.scratch.x_in.va,
-                .m_tokens = 1,
-                .hidden_size = H,
-                .num_streams = S,
-                .eps = mc0.rms_norm_eps,
-            };
-            try self.submitKernel(rk, rk.k.wide_read_rmsnorm, .{ 1, 1, 1 }, .{ 256, 1, 1 }, &wr_raw);
+            // 1) Load unnormalized wide readout of last base hidden state into x_in[0]
+            if (from_pending_h) {
+                try self.device.submitCopyAsync(rk.q, rk.scratch.x_in.va, st.mtp_pending_h_va, @as(usize, H) * 2, null);
+            } else {
+                const wr_raw = abi.Hix2Mistral5WideReadNormArgs{
+                    .streams_va = rk.scratch.streams.va + @as(u64, hidden_row_off) * S * H * 2,
+                    .read_logit_va = rk.w.wide_readout_logit_va,
+                    .norm_w_va = 0,
+                    .out_va = rk.scratch.x_in.va,
+                    .m_tokens = 1,
+                    .hidden_size = H,
+                    .num_streams = S,
+                    .eps = mc0.rms_norm_eps,
+                };
+                try self.submitKernel(rk, rk.k.wide_read_rmsnorm, .{ 1, 1, 1 }, .{ 256, 1, 1 }, &wr_raw);
+            }
 
             // 2) Gather embed(draft_tok) into final_h[0], then mtp_prep -> mtp_concat[2*H] -> linear -> x_in[0] (h_mtp)
             const ge = abi.Hix2Mistral5WideEmbedArgs{

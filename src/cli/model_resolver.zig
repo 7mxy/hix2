@@ -202,9 +202,9 @@ pub fn defaultGgufPackPath(allocator: std.mem.Allocator, gguf_path: []const u8) 
 fn findTokenizerInDir(allocator: std.mem.Allocator, io: std.Io, dir_path: []const u8) !?[]u8 {
     const trimmed = std.mem.trimEnd(u8, dir_path, "/");
     const candidates = [_][]const u8{
+        "tekken.json",
         "tokenizer.json",
         "tokenizer-compat/tokenizer.json",
-        "tekken.json",
     };
     for (candidates) |rel| {
         const cand = try std.fmt.allocPrint(allocator, "{s}/{s}", .{ trimmed, rel });

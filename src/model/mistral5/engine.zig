@@ -343,29 +343,19 @@ pub const Mistral5Engine = struct {
 
         // Populate MTP DSA KV cache across the prompt chunk when MTP is enabled
         if (self.active_mtp) {
-            if (start_pos == 0) {
-                try self.rn.captureBaseStreamsForMtp(&sl.seq, @intCast(chunk), 0, !want_logits);
-                if (chunk > 1) {
-                    _ = try self.rn.forwardMtpBatch(&sl.seq, toks[1..], 0, false, false);
-                }
-                if (want_logits) {
-                    const last_h_row: u32 = @intCast(chunk - 1);
-                    sl.draft_tok = try self.rn.forwardMtpDraftStep(&sl.seq, last_h_row, y0, @intCast(chunk - 1));
-                    sl.has_draft = true;
-                }
-            } else {
-                const need_pending = sl.seq.has_mtp_pending;
-                try self.rn.captureBaseStreamsForMtp(&sl.seq, @intCast(chunk), if (need_pending) 1 else 0, !want_logits);
-                if (need_pending) {
-                    _ = try self.rn.forwardMtpBatch(&sl.seq, toks, start_pos - 1, true, false);
-                } else if (chunk > 1) {
-                    _ = try self.rn.forwardMtpBatch(&sl.seq, toks[1..], start_pos, false, false);
-                }
-                if (want_logits) {
-                    const last_h_row: u32 = @intCast(chunk - 1);
-                    sl.draft_tok = try self.rn.forwardMtpDraftStep(&sl.seq, last_h_row, y0, start_pos + @as(u32, @intCast(chunk)) - 1);
-                    sl.has_draft = true;
-                }
+            const need_pending = (start_pos > 0) and sl.seq.has_mtp_pending;
+            const dst_off: u32 = if (need_pending) 1 else 0;
+            try self.rn.captureBaseStreamsForMtp(&sl.seq, @intCast(chunk), dst_off, false);
+            if (need_pending) {
+                _ = try self.rn.forwardMtpBatch(&sl.seq, toks, start_pos - 1, true, false);
+            } else if (chunk > 1) {
+                _ = try self.rn.forwardMtpBatch(&sl.seq, toks[1..], start_pos, false, false);
+            }
+            const last_scratch_row: u32 = dst_off + @as(u32, @intCast(chunk)) - 1;
+            try self.rn.saveMtpPendingFromScratch(&sl.seq, last_scratch_row);
+            if (want_logits) {
+                sl.draft_tok = try self.rn.forwardMtpDraftStep(&sl.seq, 0, y0, start_pos + @as(u32, @intCast(chunk)) - 1, true);
+                sl.has_draft = true;
             }
         }
 
@@ -442,7 +432,7 @@ pub const Mistral5Engine = struct {
             const t0 = targets[0];
             try self.emitToken(sl, t0);
             if (sl.in_use) {
-                sl.draft_tok = try self.rn.forwardMtpDraftStep(&sl.seq, 0, t0, base_pos);
+                sl.draft_tok = try self.rn.forwardMtpDraftStep(&sl.seq, 0, t0, base_pos, false);
                 sl.pending_tok = t0;
                 sl.has_draft = true;
             }
@@ -491,7 +481,7 @@ pub const Mistral5Engine = struct {
             sl.pending_tok = nxt;
             if (self.active_mtp and n == 1 and sl.sampling.temperature <= 0.0 and sl.processed_pos + 2 < self.cfg.max_seq_len) {
                 // Keep MTP KV synchronized when single-seq greedy becomes eligible
-                sl.draft_tok = try self.rn.forwardMtpDraftStep(&sl.seq, 0, nxt, old_pos);
+                sl.draft_tok = try self.rn.forwardMtpDraftStep(&sl.seq, 0, nxt, old_pos, false);
                 sl.has_draft = true;
             } else {
                 sl.has_draft = false;

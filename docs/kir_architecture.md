@@ -31,6 +31,7 @@ Emits:
 - `hix2_kir_mma.h`: `KirMmaTile` unifying RDNA2 `hix2_dot2_u32` and RDNA3+ `hix2_wmma_f32_f16` behind a single `compute_stage` / `emit_outputs` / `for_each_elem` / `for_each_with` interface.
 - `hix2_kir_epilogue.h`: Composable epilogue functors (`KirDenseStoreEpilogue`, `KirVitEpilogue`, `kir_gelu_erf`, `kir_silu_round_f16`).
 - `hix2_kir_gemm.h`: Unified `kir_dense_gemm_run`, `kir_dense_gemm_dispatch`, and `kir_dense_gemm_sk_reduce_run`.
+- `hix2_kir_glp.h` *(spec target — [docs/KIR_GLP_V3_V4_SPEC.md](KIR_GLP_V3_V4_SPEC.md))*: Model-agnostic GLP v1–v4 steering templates (`kir.glp_project`, `kir.glp_hc_fold_project`, `kir.glp_attn_writer_project`, `kir.glp_add`) over `abi/common/hix2_glp_abi.h` (`<= 32` VGPRs, paired with `kernels/metal/common/glp_common.metal` for `HIX2-KIR-Metal`).
 - `hix2_dense_gemm.h` & `dense_gemm.hip`: Drop-in replacement preserving 100% of exported C kernel symbols (`abi/hix2_abi.h`) and downstream callers (`qwen4_hc.hip`, `lfm3_block.hip`, `inkling2_vit.hip`, `qwen4_vision.hip`).
 
 ---
@@ -85,6 +86,7 @@ Shared KIR infrastructure added (`tools/kir/*` + `hix2_arch_spec.h` + `hix2_kir_
 | `kernels/hip/qwen4_hc.hip` | 922 | Already delegates `hix2_qwen4_hc_up_gate_mix_*` to `hix2_dense_gemm.h`; remaining norm/silu/combine share row-reduce boilerplate | Move row-wise RMSNorm + SiLU-div epilogues onto `hix2_kir_epilogue.h` + `hix2_kir_reduce.h` | ~420 |
 | `kernels/hip/lfm3_block.hip` | 2,842 | `hix2_lfm3_mlp_swiglu_gemm_64x64` duplicates `hix2_kir_sched.h` / `KirMmaTile` loop for dual-weight `(W1, W3)` | Parameterize `kir_dual_weight_gemm_run<P>` in `hix2_kir_gemm.h` + move elementwise ops to `hix2_kir_epilogue.h` | ~1,100 |
 | `kernels/hip/qwen4_megakernel.hip` | 3,771 | Hand-maintained LDS union sizing, per-arch VGPR caps (`<= 128`), duplicated GDN/QSA/MoE inner dot loops | Drive LDS union offsets and VGPR occupancy checks from `tools/kir/planner.zig`; extract `KirMmaTile` / `sdot4_i8` tile helpers | ~2,100 |
+| `kernels/hip/qwen4/qwen4_steer.hip` | 256 | Qwen4-only `Hix2Qwen4SteerArgs` (56 B), v1–v3 only, `48` VGPR project ceiling | Promote to `kernels/hip/common/hix2_kir_glp.h` (`<= 32` VGPRs) + `abi/common/hix2_glp_abi.h` + `GlpHookTable` + `glp_common.metal` per [KIR_GLP_V3_V4_SPEC.md](KIR_GLP_V3_V4_SPEC.md) | ~220 (shared) |
 
 ---
 

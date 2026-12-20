@@ -4,7 +4,7 @@
 
 HIX2-KIR is the hardware-aware Kernel Micro-IR, build-time planner/verifier, header-only HIP template library, and native Zig runtime scheduling architecture for `hix2` across AMD **RDNA2 (`gfx103x`)**, **RDNA3 / RDNA3.5 (`gfx110x`–`gfx115x`)**, and **RDNA4 (`gfx12xx`)**.
 
-Companion notes: [docs/kir_architecture.md](kir_architecture.md) · [docs/kir_formal_verification.md](kir_formal_verification.md)
+Companion notes: [docs/kir_architecture.md](kir_architecture.md) · [docs/kir_formal_verification.md](kir_formal_verification.md) · [docs/KIR_GLP_V3_V4_SPEC.md](KIR_GLP_V3_V4_SPEC.md)
 
 ---
 
@@ -179,10 +179,22 @@ Pinned to **`leanprover/lean4:v4.36.0`** with **zero Mathlib**, zero `sorry`/`ad
 | `Hix2Formal.Qwen4Invariants` *(landing in PR #103)* | Qwen3.8-Flash-Next HC TP-sharding partition bounds/disjointness/coverage (`hcShard_in_bounds`, `hcShard_disjoint`, `hcShard_covers`), HI2 v6.1 `cid=18`/`cid=20` bitstream wraparound bounds (`bitStreamStep_lt_bc`, `bitStreamWi_lt_wc`, `cid18_cid20_all_slices_valid`), and 262K pooled-KV VRAM budget invariants | `qwen4_megakernel.hip`, `hix2_hi2_v6.h`, `src/cli/serve.zig` |
 | `Hix2Formal.GraphExecProof` | Strict zero-eager decode gate (`serve_decode_never_eager`, `strict_sink_rejects_ungoverned_eager`, `strict_sink_rejects_empty_capture`), 64B-aligned kernarg slab / `PatchSlot` bounds, and AQL replay ring non-overwrite | `src/hal/aql_graph.zig`, `src/cli/serve.zig`, `tools/kir/graph_contract.zig` |
 | `Hix2Formal.VcnVisionProof` | VCN NV12 surface alignment (`256B` `y_pitch`, `16px` `aligned_h`, `yBytes + uvBytes <= surfaceBytes`), 2x2 merge-block bijection (`merge_block_yx_2x2` ↔ `merge_block_token_2x2`), and `cellWordOff` / 2-slot ping-pong non-aliasing | `src/hal/vcn.zig`, `src/model/vcn_vision_pool.zig`, `kernels/hip/common/hix2_kir_vision.h` |
+| `Hix2Formal.GlpVerifyProof` *(spec target)* | Projection idempotence (`W V^T = I_k`, `α = 1`, `b = 0`), ReLU half-space non-negativity & v1–v3 bit-exact recovery, and zero-eager pointer / double-buffered slot-control bounds stability | `abi/common/hix2_glp_abi.h`, `kernels/hip/common/hix2_kir_glp.h`, `src/loader/glp.zig` |
 
 ---
 
-## 7. Quick Verification Commands
+## 7. Native GLP v3/v4 Steering (`HIX2-KIR` & `HIX2-KIR-Metal`)
+
+Full normative contract: **[docs/KIR_GLP_V3_V4_SPEC.md](KIR_GLP_V3_V4_SPEC.md)** (weightle.ss `glp.spec_version = 1..4` by Matt Suiche `@msuiche` and Duncan Ogilvie `@mrexodia`).
+
+- **Model-Agnostic KIR Op Family & ABI:** Promotes GLP steering from `qwen4_steer.hip` / `Hix2Qwen4SteerArgs` to `kir.glp_project`, `kir.glp_hc_fold_project`, `kir.glp_attn_writer_project`, and `kir.glp_add`, backed by a shared `GlpHookTable` and `abi/common/hix2_glp_abi.h` (`Hix2GlpArgs`, `Hix2GlpSlotControl`) across Qwen4, Mistral-5, DeepSeek-V4.1, LFM3, Inkling-2, and future models.
+- **v3/v4 Math & Fail-Closed Container Rules:** Covers rank-$k$ orthonormal bases, `hc_fold_pre_engram` mean-projection + atomic companion attention-writer pairing, v4 `glp.clamp` (`none` / `relu`), `glp.stream_convention` (`single` / `mean` / `per_stream` / `concat`), oblique `probe.*` + `glp.layer_biases` with biorthogonality gate $\max|W V^T - I_k| \le 10^{-3}$, grouped `glp.content_sha256`, and full `SteerCacheSalt` radix prefix-cache salting.
+- **Zero-Eager Graph Invariance:** Double-buffered GPU-resident `tok_alphas_va` and `tok_layer_masks_va` tables (`.host_pinned` for `AqlGraphCache`; `MTLResourceStorageModeShared` for `HIX2-KIR-Metal` replay/ICB) eliminate graph recompilation/recapture across per-request `steer_alpha` and layer-mask changes while preserving `alpha = 0` stock bit-identity.
+- **Silicon & Formal Gates:** `HIX2-KIR` targets `<= 32` VGPRs, `0v/0s` spills, `0B` scratch, `kir verify-isa` uniformity/LDS HB checks, and `kir verify-graph` structural compliance; `HIX2-KIR-Metal` targets Apple Silicon SIMD32 `simd_sum` with FP32 accumulation and CPU `f64` parity (`<= 1e-5` FP32, `<= 2 ULP` FP16, `<= 1 ULP` BF16 against dtype-rounded CPU `f64` reference).
+
+---
+
+## 8. Quick Verification Commands
 
 ```bash
 # 1. Check generated KIR artifacts for drift, structural zero-eager graph contract, and host KIR tests

@@ -435,6 +435,19 @@ pub const PackVramInfo = struct {
     weights_bytes_per_rank: u64,
 };
 
+fn isDsaWkWvEntry(blocks_meta: []const cfgm.LayerBlock, name: []const u8) bool {
+    if (std.mem.indexOf(u8, name, ".wk.") == null and std.mem.indexOf(u8, name, ".wv.") == null) return false;
+    if (std.mem.startsWith(u8, name, "mtp.")) return true;
+    if (!std.mem.startsWith(u8, name, "blk.")) return false;
+    const rest = name[4..];
+    const dot = std.mem.indexOfScalar(u8, rest, '.') orelse return false;
+    const bi = std.fmt.parseInt(u32, rest[0..dot], 10) catch return false;
+    for (blocks_meta) |bm| {
+        if (bm.block_index == bi) return bm.attn_kind == .dsa;
+    }
+    return false;
+}
+
 pub fn readPackVramInfo(allocator: std.mem.Allocator, pack_path: []const u8, tp_world: u32) !PackVramInfo {
     var pack = try Pack.open(allocator, pack_path, false, false);
     defer pack.deinit();
@@ -454,16 +467,14 @@ pub fn readPackVramInfo(allocator: std.mem.Allocator, pack_path: []const u8, tp_
 
     var total_weights_bytes: u64 = 0;
     for (pack.entries) |ent| {
-        // Partitioned tensors scale ~1/tp_world; embeddings & small replicated tensors stay ~1x
+        // Partitioned tensors scale ~1/tp_world (including tok_embeddings & GDP wk/wv); small replicated tensors stay 1x.
         if (std.mem.startsWith(u8, ent.name, "meta.")) continue;
-        if (std.mem.eql(u8, ent.name, "tok_embeddings.f16") or
-            std.mem.indexOf(u8, ent.name, ".routed_down.") != null or
+        if (std.mem.indexOf(u8, ent.name, ".routed_down.") != null or
             std.mem.indexOf(u8, ent.name, ".routed_up.") != null or
             std.mem.indexOf(u8, ent.name, ".gate.") != null or
             std.mem.indexOf(u8, ent.name, ".router_biases.") != null or
             std.mem.indexOf(u8, ent.name, ".idx.") != null or
-            std.mem.indexOf(u8, ent.name, ".wk.") != null or
-            std.mem.indexOf(u8, ent.name, ".wv.") != null or
+            isDsaWkWvEntry(blocks_meta, ent.name) or
             std.mem.indexOf(u8, ent.name, "_norm") != null or
             std.mem.indexOf(u8, ent.name, "_conn") != null or
             std.mem.indexOf(u8, ent.name, "shortcut_read") != null or
@@ -474,8 +485,8 @@ pub fn readPackVramInfo(allocator: std.mem.Allocator, pack_path: []const u8, tp_
             total_weights_bytes += (ent.byte_len + tp_world - 1) / tp_world;
         }
     }
-    // 10% alignment/descriptor headroom
-    const padded = total_weights_bytes + total_weights_bytes / 10 + 128 * 1024 * 1024;
+    // Tight alignment + hi2v6 descriptor + slice-header headroom (~64 MiB)
+    const padded = total_weights_bytes + 64 * 1024 * 1024;
     return .{
         .mc = mc,
         .quant_mode = qm,
@@ -518,7 +529,7 @@ pub fn loadWeights(
     const vocab_local: u32 = @intCast(V / tp_world);
     const vocab_start: u32 = tp_rank * vocab_local;
 
-    const tok_emb = try loadF16MatRowSharded(allocator, device, arena, pack, "tok_embeddings.f16", V, H, 1, 0);
+    const tok_emb = try loadF16MatRowSharded(allocator, device, arena, pack, "tok_embeddings.f16", V, H, tp_world, tp_rank);
     const readout_va = try loadFullRaw(allocator, device, arena, pack, "wide_readout.read_logit.f32");
     const final_norm_va = try loadFullRaw(allocator, device, arena, pack, "final_norm.f16");
     const out_local = try loadF16MatRowSharded(allocator, device, arena, pack, "output.f16", V, H, tp_world, tp_rank);

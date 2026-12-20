@@ -20,6 +20,7 @@ const Arena = arena_mod.VramArena;
 const pipe_opts: hal.DispatchOpts = .{ .flush_doorbell = false };
 const MAX_DSA_SPLITS: u32 = 16;
 const MAX_LOGIT_ROWS: u32 = 16;
+const MAX_DECODE_M: u32 = 16;
 const DSA_IDX_BATCH: u32 = 32;
 
 pub const Scratch = struct {
@@ -38,6 +39,7 @@ pub const Scratch = struct {
     gdp_a: arena_mod.VramSlice,
     gdp_b: arena_mod.VramSlice,
     gdp_out: arena_mod.VramSlice,
+    gdp_work: arena_mod.VramSlice,
 
     dsa_q: arena_mod.VramSlice,
     dsa_k: arena_mod.VramSlice,
@@ -88,66 +90,139 @@ pub const Scratch = struct {
         const top_k: usize = mc.num_experts_per_tok;
         const e_hid_loc: usize = mc.intermediate_size / tp_world;
         const d_dense_loc: usize = mc.d_rel / tp_world;
+        const sh_hid_loc: usize = mc.shared_expert_intermediate_size / tp_world;
         const l_lat: usize = mc.moe_latent_dim;
         const n_exp: usize = mc.n_routed_experts;
         const vocab_loc: usize = mc.vocab_size / tp_world;
-        const max_i8_k: usize = @max(H, @max(d_dense_loc, @max(dsa_qh * hd, @max(e_hid_loc, l_lat))));
+        const dense_i8_k: usize = @max(H, @max(d_dense_loc, @max(dsa_qh * hd, @max(sh_hid_loc, @max(gdp_h * 64, l_lat)))));
+        const moe_i8_k: usize = @max(l_lat, e_hid_loc);
+        const dsa_dec_m: usize = @min(m, MAX_DECODE_M);
+
+        // Permanent (non-aliased across phases)
+        const tok_ids = try arena.alloc(m * 4, 256);
+        const streams = try arena.alloc(m * S * H * 2, 256);
+        const x_in = try arena.alloc(m * H * 2, 256);
+        const shortcut_in = try arena.alloc(m * H * 2, 256);
+        const ffn_h = try arena.alloc(m * @max(d_dense_loc, sh_hid_loc) * 2, 256);
+        const x_i8 = try arena.alloc(@max(m * dense_i8_k, m * top_k * moe_i8_k), 256);
+        const x_sc = try arena.alloc(m * top_k * 4, 256);
+        const moe_routed_out = try arena.alloc(m * H * 2, 256);
+        const moe_shared_out = try arena.alloc(m * H * 2, 256);
+        const final_h = try arena.alloc(@as(usize, MAX_LOGIT_ROWS) * H * 2, 256);
+        const logits = try arena.alloc(@as(usize, MAX_LOGIT_ROWS) * vocab_loc * 4, 256);
+        const argmax_part_val = try arena.alloc(@as(usize, MAX_LOGIT_ROWS) * 64 * 4, 256);
+        const argmax_part_idx = try arena.alloc(@as(usize, MAX_LOGIT_ROWS) * 64 * 4, 256);
+        const argmax_tp_val = try arena.alloc(@as(usize, MAX_LOGIT_ROWS) * 4, 256);
+        const argmax_tp_idx = try arena.alloc(@as(usize, MAX_LOGIT_ROWS) * 4, 256);
+        const out_tok = try arena.alloc(@as(usize, MAX_LOGIT_ROWS) * 4, 256);
+        const mtp_h_scratch = try arena.alloc(@as(usize, max_m + 1) * H * 2, 256);
+        const mtp_concat = try arena.alloc(@as(usize, max_m + 1) * 2 * H * 2, 256);
+        const gemm_partial = try arena.alloc(4 * 1024 * 1024, 256);
+
+        // Mutually exclusive phase scratch (GDP vs DSA vs MoE) aliased on phase_mark
+        const phase_mark = arena.mark();
+
+        const gdp_q = try arena.alloc(m * gdp_h * 128 * 2, 256);
+        const gdp_k = try arena.alloc(m * gdp_h * 3 * 128 * 2, 256);
+        const gdp_v = try arena.alloc(m * gdp_h * 3 * 64 * 2, 256);
+        const gdp_z = try arena.alloc(m * gdp_h * 64 * 2, 256);
+        const gdp_a = try arena.alloc(m * gdp_h * 2, 256);
+        const gdp_b = try arena.alloc(m * gdp_h * 3 * 2, 256);
+        const gdp_out = try arena.alloc(m * gdp_h * 64 * 2, 256);
+        const gdp_work_bytes: usize =
+            std.mem.alignForward(usize, m * gdp_h * 128 * 2, 256) +
+            std.mem.alignForward(usize, m * gdp_h * 3 * 128 * 2, 256) +
+            std.mem.alignForward(usize, m * gdp_h * 3 * 64 * 2, 256) +
+            std.mem.alignForward(usize, m * gdp_h * 4 * 128 * 4, 256) +
+            std.mem.alignForward(usize, m * gdp_h * 16 * 4, 256) +
+            std.mem.alignForward(usize, m * gdp_h * 64 * 4, 256);
+        const gdp_work = try arena.alloc(gdp_work_bytes, 256);
+        const gdp_end = arena.offset;
+        arena.reset(phase_mark);
+
+        const dsa_q = try arena.alloc(m * dsa_qh * hd * 2, 256);
+        const dsa_k = try arena.alloc(m * hd * 2, 256);
+        const dsa_v = try arena.alloc(m * hd * 2, 256);
+        const dsa_idx_q = try arena.alloc(m * mc.dsa_n_heads * mc.dsa_head_dim * 2, 256);
+        const dsa_idx_k = try arena.alloc(m * mc.dsa_head_dim * 2, 256);
+        const dsa_idx_w = try arena.alloc(m * mc.dsa_n_heads * 2, 256);
+        const dsa_idx_scores = try arena.alloc(@as(usize, DSA_IDX_BATCH) * max_seq_len * 4, 256);
+        const dsa_topk_ids = try arena.alloc(m * mc.dsa_topk * 4, 256);
+        const dsa_partial = try arena.alloc(dsa_dec_m * dsa_qh * MAX_DSA_SPLITS * hd * 4, 256);
+        const dsa_lse = try arena.alloc(dsa_dec_m * dsa_qh * MAX_DSA_SPLITS * 4, 256);
+        const dsa_attn_out = try arena.alloc(m * dsa_qh * hd * 2, 256);
+        const dsa_end = arena.offset;
+        arena.reset(phase_mark);
+
+        const moe_gate_logits = try arena.alloc(m * n_exp * 2, 256);
+        const moe_ids = try arena.alloc(m * top_k * 4, 256);
+        const moe_wts = try arena.alloc(m * top_k * 4, 256);
+        const moe_slot_w1 = try arena.alloc(m * top_k * e_hid_loc * 2, 256);
+        const moe_slot_w2 = try arena.alloc(m * top_k * l_lat * 2, 256);
+        const moe_latent = try arena.alloc(m * l_lat * 2, 256);
+        const moe_sorted_ids = try arena.alloc((m * top_k + n_exp * 32 + 64) * 4, 256);
+        const moe_expert_ids = try arena.alloc((m * top_k + n_exp + 64) * 4, 256);
+        const moe_n_pad = try arena.alloc(16, 256);
+        const moe_groups = try arena.alloc(128 * @sizeOf(abi.Hix2MoeUniqueGroup), 256);
+        const moe_num_uniq = try arena.alloc(16, 256);
+        const moe_cta_info = try arena.alloc((m * top_k + n_exp + 64) * @sizeOf(abi.Hix2MoeCtaInfo), 256);
+        const moe_n_cta = try arena.alloc(16, 256);
+        const moe_end = arena.offset;
+
+        arena.offset = @max(gdp_end, @max(dsa_end, moe_end));
 
         return .{
-            .tok_ids = try arena.alloc(m * 4, 256),
-            .streams = try arena.alloc(m * S * H * 2, 256),
-            .x_in = try arena.alloc(m * H * 2, 256),
-            .shortcut_in = try arena.alloc(m * H * 2, 256),
-            .ffn_h = try arena.alloc(m * @max(d_dense_loc, mc.shared_expert_intermediate_size / tp_world) * 2, 256),
-            .x_i8 = try arena.alloc(m * top_k * max_i8_k, 256),
-            .x_sc = try arena.alloc(m * top_k * 4, 256),
-
-            .gdp_q = try arena.alloc(m * gdp_h * 128 * 2, 256),
-            .gdp_k = try arena.alloc(m * gdp_h * 3 * 128 * 2, 256),
-            .gdp_v = try arena.alloc(m * gdp_h * 3 * 64 * 2, 256),
-            .gdp_z = try arena.alloc(m * gdp_h * 64 * 2, 256),
-            .gdp_a = try arena.alloc(m * gdp_h * 2, 256),
-            .gdp_b = try arena.alloc(m * gdp_h * 3 * 2, 256),
-            .gdp_out = try arena.alloc(m * gdp_h * 64 * 2, 256),
-
-            .dsa_q = try arena.alloc(m * dsa_qh * hd * 2, 256),
-            .dsa_k = try arena.alloc(m * hd * 2, 256),
-            .dsa_v = try arena.alloc(m * hd * 2, 256),
-            .dsa_idx_q = try arena.alloc(m * mc.dsa_n_heads * mc.dsa_head_dim * 2, 256),
-            .dsa_idx_k = try arena.alloc(m * mc.dsa_head_dim * 2, 256),
-            .dsa_idx_w = try arena.alloc(m * mc.dsa_n_heads * 2, 256),
-            .dsa_idx_scores = try arena.alloc(@as(usize, DSA_IDX_BATCH) * max_seq_len * 4, 256),
-            .dsa_topk_ids = try arena.alloc(m * mc.dsa_topk * 4, 256),
-            .dsa_partial = try arena.alloc(m * dsa_qh * MAX_DSA_SPLITS * hd * 4, 256),
-            .dsa_lse = try arena.alloc(m * dsa_qh * MAX_DSA_SPLITS * 4, 256),
-            .dsa_attn_out = try arena.alloc(m * dsa_qh * hd * 2, 256),
-
-            .moe_gate_logits = try arena.alloc(m * n_exp * 2, 256),
-            .moe_ids = try arena.alloc(m * top_k * 4, 256),
-            .moe_wts = try arena.alloc(m * top_k * 4, 256),
-            .moe_slot_w1 = try arena.alloc(m * top_k * e_hid_loc * 2, 256),
-            .moe_slot_w2 = try arena.alloc(m * top_k * l_lat * 2, 256),
-            .moe_latent = try arena.alloc(m * l_lat * 2, 256),
-            .moe_routed_out = try arena.alloc(m * H * 2, 256),
-            .moe_shared_out = try arena.alloc(m * H * 2, 256),
-            .moe_sorted_ids = try arena.alloc((m * top_k + n_exp * 32 + 64) * 4, 256),
-            .moe_expert_ids = try arena.alloc((m * top_k + n_exp + 64) * 4, 256),
-            .moe_n_pad = try arena.alloc(16, 256),
-            .moe_groups = try arena.alloc(128 * @sizeOf(abi.Hix2MoeUniqueGroup), 256),
-            .moe_num_uniq = try arena.alloc(16, 256),
-            .moe_cta_info = try arena.alloc((m * top_k + n_exp + 64) * @sizeOf(abi.Hix2MoeCtaInfo), 256),
-            .moe_n_cta = try arena.alloc(16, 256),
-
-            .final_h = try arena.alloc(@as(usize, @max(max_m, MAX_LOGIT_ROWS)) * H * 2, 256),
-            .logits = try arena.alloc(@as(usize, MAX_LOGIT_ROWS) * vocab_loc * 4, 256),
-            .argmax_part_val = try arena.alloc(@as(usize, MAX_LOGIT_ROWS) * 64 * 4, 256),
-            .argmax_part_idx = try arena.alloc(@as(usize, MAX_LOGIT_ROWS) * 64 * 4, 256),
-            .argmax_tp_val = try arena.alloc(@as(usize, MAX_LOGIT_ROWS) * 4, 256),
-            .argmax_tp_idx = try arena.alloc(@as(usize, MAX_LOGIT_ROWS) * 4, 256),
-            .out_tok = try arena.alloc(@as(usize, MAX_LOGIT_ROWS) * 4, 256),
-            .mtp_h_scratch = try arena.alloc(@as(usize, max_m + 1) * H * 2, 256),
-            .mtp_concat = try arena.alloc(@as(usize, max_m + 1) * 2 * H * 2, 256),
-            .gemm_partial = try arena.alloc(4 * 1024 * 1024, 256),
+            .tok_ids = tok_ids,
+            .streams = streams,
+            .x_in = x_in,
+            .shortcut_in = shortcut_in,
+            .ffn_h = ffn_h,
+            .x_i8 = x_i8,
+            .x_sc = x_sc,
+            .gdp_q = gdp_q,
+            .gdp_k = gdp_k,
+            .gdp_v = gdp_v,
+            .gdp_z = gdp_z,
+            .gdp_a = gdp_a,
+            .gdp_b = gdp_b,
+            .gdp_out = gdp_out,
+            .gdp_work = gdp_work,
+            .dsa_q = dsa_q,
+            .dsa_k = dsa_k,
+            .dsa_v = dsa_v,
+            .dsa_idx_q = dsa_idx_q,
+            .dsa_idx_k = dsa_idx_k,
+            .dsa_idx_w = dsa_idx_w,
+            .dsa_idx_scores = dsa_idx_scores,
+            .dsa_topk_ids = dsa_topk_ids,
+            .dsa_partial = dsa_partial,
+            .dsa_lse = dsa_lse,
+            .dsa_attn_out = dsa_attn_out,
+            .moe_gate_logits = moe_gate_logits,
+            .moe_ids = moe_ids,
+            .moe_wts = moe_wts,
+            .moe_slot_w1 = moe_slot_w1,
+            .moe_slot_w2 = moe_slot_w2,
+            .moe_latent = moe_latent,
+            .moe_routed_out = moe_routed_out,
+            .moe_shared_out = moe_shared_out,
+            .moe_sorted_ids = moe_sorted_ids,
+            .moe_expert_ids = moe_expert_ids,
+            .moe_n_pad = moe_n_pad,
+            .moe_groups = moe_groups,
+            .moe_num_uniq = moe_num_uniq,
+            .moe_cta_info = moe_cta_info,
+            .moe_n_cta = moe_n_cta,
+            .final_h = final_h,
+            .logits = logits,
+            .argmax_part_val = argmax_part_val,
+            .argmax_part_idx = argmax_part_idx,
+            .argmax_tp_val = argmax_tp_val,
+            .argmax_tp_idx = argmax_tp_idx,
+            .out_tok = out_tok,
+            .mtp_h_scratch = mtp_h_scratch,
+            .mtp_concat = mtp_concat,
+            .gemm_partial = gemm_partial,
         };
     }
 };
@@ -630,9 +705,11 @@ pub const Runner = struct {
         const idx_hd = mc.dsa_head_dim;
         const idx_nh = mc.dsa_n_heads;
 
+        const quant_x_reuse = (rk.w.quant_mode == .hi2_v6);
         try self.submitMat(rk, dsa.wq, x_in_va, rk.scratch.dsa_q.va, m_tokens, 0, false);
-        try self.submitMat(rk, dsa.wk, x_in_va, rk.scratch.dsa_k.va, m_tokens, 0, is_decode and rk.w.quant_mode == .hi2_v6 and !is_mtp);
-        try self.submitMat(rk, dsa.wv, x_in_va, rk.scratch.dsa_v.va, m_tokens, 0, is_decode and rk.w.quant_mode == .hi2_v6 and !is_mtp);
+        try self.submitMat(rk, dsa.wk, x_in_va, rk.scratch.dsa_k.va, m_tokens, 0, quant_x_reuse);
+        try self.submitMat(rk, dsa.wv, x_in_va, rk.scratch.dsa_v.va, m_tokens, 0, quant_x_reuse);
+        try self.submitMat(rk, dsa.idx_wk, x_in_va, rk.scratch.dsa_idx_k.va, m_tokens, 0, quant_x_reuse);
 
         const q_ln = abi.Hix2Mistral5LayerNormArgs{
             .x_va = x_in_va,
@@ -647,7 +724,6 @@ pub const Runner = struct {
         try self.submitKernel(rk, rk.k.layernorm, .{ m_tokens, 1, 1 }, .{ 256, 1, 1 }, &q_ln);
         try self.submitMat(rk, dsa.idx_wq_b, rk.scratch.ffn_h.va, rk.scratch.dsa_idx_q.va, m_tokens, 0, false);
 
-        try self.submitMat(rk, dsa.idx_wk, x_in_va, rk.scratch.dsa_idx_k.va, m_tokens, 0, false);
         const k_ln = abi.Hix2Mistral5LayerNormArgs{
             .x_va = rk.scratch.dsa_idx_k.va,
             .w_va = dsa.idx_k_norm_w_va,
@@ -709,7 +785,7 @@ pub const Runner = struct {
                         .scale = idx_scale,
                         .q_start_imm = sl.pos + off,
                     };
-                    try self.submitKernel(rk, rk.k.dsa_idx_scores, .{ (stride + 3) / 4, bm, 1 }, .{ 128, 1, 1 }, &sc_a);
+                    try self.submitKernel(rk, rk.k.dsa_idx_scores, .{ (stride + 63) / 64, (bm + 31) / 32, 1 }, .{ 256, 1, 1 }, &sc_a);
 
                     const tk_a = abi.Hix2Mistral5DsaIdxTopkArgs{
                         .scores_va = rk.scratch.dsa_idx_scores.va,
@@ -725,7 +801,7 @@ pub const Runner = struct {
                 }
             }
 
-            if (is_decode) {
+            if (is_decode and sm <= MAX_DECODE_M) {
                 const splits: u32 = MAX_DSA_SPLITS;
                 const dec_a = abi.Hix2Mistral5DsaMqaDecodeArgs{
                     .q_va = rk.scratch.dsa_q.va + @as(u64, tok_off) * dsa.n_q_local * hd * 2,
@@ -769,7 +845,7 @@ pub const Runner = struct {
                     .topk = mc.dsa_topk,
                     .scale = attn_scale,
                 };
-                try self.submitKernel(rk, rk.k.dsa_mqa_prefill, .{ dsa.n_q_local, sm, 1 }, .{ 64, 1, 1 }, &pf_a);
+                try self.submitKernel(rk, rk.k.dsa_mqa_prefill, .{ (dsa.n_q_local + 3) / 4, sm, 1 }, .{ 128, 1, 1 }, &pf_a);
             }
             tok_off += sm;
         }
@@ -798,14 +874,39 @@ pub const Runner = struct {
             const moe = if (is_mtp) rk.w.mtp.?.moe else rk.w.blocks[block_idx].moe.?;
             // 1) Shared expert on ffn_in: w1 -> clampedReLU^2 -> w2
             try self.submitMat(rk, moe.shared_w1, ffn_in_va[ri], rk.scratch.ffn_h.va, m_tokens, 0, false);
-            const act_sh = abi.Hix2Mistral5ActArgs{
-                .x_va = rk.scratch.ffn_h.va,
-                .out_va = rk.scratch.ffn_h.va,
-                .n_elems = m_tokens * moe.shared_inter_local,
-                .clamp_scale = mc0.squared_relu_clamp_scale,
-            };
-            try self.submitKernel(rk, rk.k.clamped_relu2, .{ (act_sh.n_elems + 255) / 256, 1, 1 }, .{ 256, 1, 1 }, &act_sh);
-            try self.submitMat(rk, moe.shared_w2, rk.scratch.ffn_h.va, shared_out_va[ri], m_tokens, moe.shared_w2_col_off, false);
+            const can_fuse_sh = (moe.shared_w2 == .hi2v6) and
+                (moe.shared_inter_local >= 128) and (moe.shared_inter_local <= 3072) and ((moe.shared_inter_local & 127) == 0);
+            if (can_fuse_sh) {
+                const fq_sh = abi.Hix2FwhtQuantI8Args{
+                    .x_va = rk.scratch.ffn_h.va,
+                    .inv_col_scale_va = 0,
+                    .experts_desc_va = 0,
+                    .router_ids_va = 0,
+                    .out_i8_va = rk.scratch.x_i8.va,
+                    .out_sc_va = rk.scratch.x_sc.va,
+                    .n_rows = m_tokens,
+                    .x_src_div = 1,
+                    .expert_mod = 0,
+                    .k_cols = moe.shared_inter_local,
+                    .rot_in = 128,
+                    .swiglu_mode = 0,
+                    .gate_cap = mc0.squared_relu_clamp_scale,
+                    .up_cap = 0.0,
+                    .col_off = moe.shared_w2_col_off,
+                    .seed = rk.w.hi2_col_seed,
+                };
+                try self.submitKernel(rk, rk.k.clamped_relu2_fwht, .{ m_tokens, 1, 1 }, .{ 256, 1, 1 }, &fq_sh);
+                try self.submitMat(rk, moe.shared_w2, rk.scratch.ffn_h.va, shared_out_va[ri], m_tokens, moe.shared_w2_col_off, true);
+            } else {
+                const act_sh = abi.Hix2Mistral5ActArgs{
+                    .x_va = rk.scratch.ffn_h.va,
+                    .out_va = rk.scratch.ffn_h.va,
+                    .n_elems = m_tokens * moe.shared_inter_local,
+                    .clamp_scale = mc0.squared_relu_clamp_scale,
+                };
+                try self.submitKernel(rk, rk.k.clamped_relu2, .{ (act_sh.n_elems + 255) / 256, 1, 1 }, .{ 256, 1, 1 }, &act_sh);
+                try self.submitMat(rk, moe.shared_w2, rk.scratch.ffn_h.va, shared_out_va[ri], m_tokens, moe.shared_w2_col_off, false);
+            }
 
             // 2) Router + down_proj on shortcut_in
             try self.submitF16Mat(rk, moe.gate, shortcut_in_va[ri], rk.scratch.moe_gate_logits.va, m_tokens, false);
@@ -853,14 +954,36 @@ pub const Runner = struct {
                         const w1_blk: u32 = if ((eb.w1_desc0.flags & abi.HIX2_HI2V6_FLAG_SOA) != 0) 128 else 256;
                         try self.submitKernel(rk, rk.k.v6_gemv_a8_grouped.?, .{ (eb.w1_rows_local + 15) / 16, pairs, 1 }, .{ w1_blk, 1, 1 }, &g1);
 
-                        const act_m = abi.Hix2Mistral5ActArgs{
-                            .x_va = rk.scratch.moe_slot_w1.va,
-                            .out_va = rk.scratch.moe_slot_w1.va,
-                            .n_elems = pairs * eb.w1_rows_local,
-                            .clamp_scale = mc0.squared_relu_clamp_scale,
-                        };
-                        try self.submitKernel(rk, rk.k.clamped_relu2, .{ (act_m.n_elems + 255) / 256, 1, 1 }, .{ 256, 1, 1 }, &act_m);
-                        try self.quantizeInputFwht(rk, rk.scratch.moe_slot_w1.va, pairs, eb.w2_cols_local, eb.w2_col_off);
+                        if (eb.w2_cols_local >= 128 and eb.w2_cols_local <= 3072 and (eb.w2_cols_local & 127) == 0) {
+                            const fq_m = abi.Hix2FwhtQuantI8Args{
+                                .x_va = rk.scratch.moe_slot_w1.va,
+                                .inv_col_scale_va = 0,
+                                .experts_desc_va = 0,
+                                .router_ids_va = 0,
+                                .out_i8_va = rk.scratch.x_i8.va,
+                                .out_sc_va = rk.scratch.x_sc.va,
+                                .n_rows = pairs,
+                                .x_src_div = 1,
+                                .expert_mod = 0,
+                                .k_cols = eb.w2_cols_local,
+                                .rot_in = 128,
+                                .swiglu_mode = 0,
+                                .gate_cap = mc0.squared_relu_clamp_scale,
+                                .up_cap = 0.0,
+                                .col_off = eb.w2_col_off,
+                                .seed = rk.w.hi2_col_seed,
+                            };
+                            try self.submitKernel(rk, rk.k.clamped_relu2_fwht, .{ pairs, 1, 1 }, .{ 256, 1, 1 }, &fq_m);
+                        } else {
+                            const act_m = abi.Hix2Mistral5ActArgs{
+                                .x_va = rk.scratch.moe_slot_w1.va,
+                                .out_va = rk.scratch.moe_slot_w1.va,
+                                .n_elems = pairs * eb.w1_rows_local,
+                                .clamp_scale = mc0.squared_relu_clamp_scale,
+                            };
+                            try self.submitKernel(rk, rk.k.clamped_relu2, .{ (act_m.n_elems + 255) / 256, 1, 1 }, .{ 256, 1, 1 }, &act_m);
+                            try self.quantizeInputFwht(rk, rk.scratch.moe_slot_w1.va, pairs, eb.w2_cols_local, eb.w2_col_off);
+                        }
 
                         const g2 = abi.Hix2V5GemvA8GroupedArgs{
                             .x_i8_va = rk.scratch.x_i8.va,
@@ -877,7 +1000,17 @@ pub const Runner = struct {
                         const w2_blk: u32 = if ((eb.w2_desc0.flags & abi.HIX2_HI2V6_FLAG_SOA) != 0) 128 else 256;
                         try self.submitKernel(rk, rk.k.v6_gemv_a8_grouped.?, .{ (eb.w2_rows + 15) / 16, pairs, 1 }, .{ w2_blk, 1, 1 }, &g2);
                     } else {
-                        const tile_bm: u32 = if (m_tokens >= 32) 64 else 16;
+                        const use_cid18_bn128 = rk.is_rdna2 and rk.k.v6_gemm_a8_bm64_bn128_cid18 != null and
+                            (eb.w1_desc0.flags & abi.HIX2_HI2V6_FLAG_SOA) != 0 and
+                            (eb.w1_desc0.flags & abi.HIX2_HI2V6_FLAG_HAS_CB3) == 0 and
+                            eb.w1_desc0.uniform_cid == 18 and
+                            (eb.w2_desc0.flags & abi.HIX2_HI2V6_FLAG_SOA) != 0 and
+                            (eb.w2_desc0.flags & abi.HIX2_HI2V6_FLAG_HAS_CB3) == 0 and
+                            eb.w2_desc0.uniform_cid == 18 and
+                            eb.w1_rows_local >= 128 and (eb.w1_rows_local & 127) == 0 and
+                            eb.w2_rows >= 128 and (eb.w2_rows & 127) == 0 and
+                            m_tokens >= 512;
+                        const tile_bm: u32 = if (use_cid18_bn128) 64 else if (m_tokens >= 768) 64 else 16;
                         const sa = abi.Hix2MoeSortTilesArgs{
                             .router_ids_va = rk.scratch.moe_ids.va,
                             .sorted_ids_va = rk.scratch.moe_sorted_ids.va,
@@ -906,18 +1039,49 @@ pub const Runner = struct {
                             .out_f32 = 0,
                             .split_k = 0,
                         };
-                        const gk1 = if (tile_bm == 64) rk.k.v6_gemm_a8_bm64.? else rk.k.v6_gemm_a8_bm16.?;
-                        const nt: u32 = if (tile_bm == 64 or !rk.is_rdna2) 128 else 64;
-                        try self.submitKernel(rk, gk1, .{ max_ctas, (eb.w1_rows_local + 15) / 16, 1 }, .{ nt, 1, 1 }, &mm1);
+                        const gk1 = if (use_cid18_bn128)
+                            rk.k.v6_gemm_a8_bm64_bn128_cid18.?
+                        else if (tile_bm == 64)
+                            rk.k.v6_gemm_a8_bm64.?
+                        else
+                            rk.k.v6_gemm_a8_bm16.?;
+                        const nt: u32 = if (use_cid18_bn128) 256 else if (tile_bm == 64 or !rk.is_rdna2) 128 else 64;
+                        const g1_grid: [3]u32 = if (use_cid18_bn128)
+                            .{ (eb.w1_rows_local + 127) / 128, max_ctas, 1 }
+                        else
+                            .{ max_ctas, (eb.w1_rows_local + 15) / 16, 1 };
+                        try self.submitKernel(rk, gk1, g1_grid, .{ nt, 1, 1 }, &mm1);
 
-                        const act_m = abi.Hix2Mistral5ActArgs{
-                            .x_va = rk.scratch.moe_slot_w1.va,
-                            .out_va = rk.scratch.moe_slot_w1.va,
-                            .n_elems = pairs * eb.w1_rows_local,
-                            .clamp_scale = mc0.squared_relu_clamp_scale,
-                        };
-                        try self.submitKernel(rk, rk.k.clamped_relu2, .{ (act_m.n_elems + 255) / 256, 1, 1 }, .{ 256, 1, 1 }, &act_m);
-                        try self.quantizeInputFwht(rk, rk.scratch.moe_slot_w1.va, pairs, eb.w2_cols_local, eb.w2_col_off);
+                        if (eb.w2_cols_local >= 128 and eb.w2_cols_local <= 3072 and (eb.w2_cols_local & 127) == 0) {
+                            const fq_m = abi.Hix2FwhtQuantI8Args{
+                                .x_va = rk.scratch.moe_slot_w1.va,
+                                .inv_col_scale_va = 0,
+                                .experts_desc_va = 0,
+                                .router_ids_va = 0,
+                                .out_i8_va = rk.scratch.x_i8.va,
+                                .out_sc_va = rk.scratch.x_sc.va,
+                                .n_rows = pairs,
+                                .x_src_div = 1,
+                                .expert_mod = 0,
+                                .k_cols = eb.w2_cols_local,
+                                .rot_in = 128,
+                                .swiglu_mode = 0,
+                                .gate_cap = mc0.squared_relu_clamp_scale,
+                                .up_cap = 0.0,
+                                .col_off = eb.w2_col_off,
+                                .seed = rk.w.hi2_col_seed,
+                            };
+                            try self.submitKernel(rk, rk.k.clamped_relu2_fwht, .{ pairs, 1, 1 }, .{ 256, 1, 1 }, &fq_m);
+                        } else {
+                            const act_m = abi.Hix2Mistral5ActArgs{
+                                .x_va = rk.scratch.moe_slot_w1.va,
+                                .out_va = rk.scratch.moe_slot_w1.va,
+                                .n_elems = pairs * eb.w1_rows_local,
+                                .clamp_scale = mc0.squared_relu_clamp_scale,
+                            };
+                            try self.submitKernel(rk, rk.k.clamped_relu2, .{ (act_m.n_elems + 255) / 256, 1, 1 }, .{ 256, 1, 1 }, &act_m);
+                            try self.quantizeInputFwht(rk, rk.scratch.moe_slot_w1.va, pairs, eb.w2_cols_local, eb.w2_col_off);
+                        }
 
                         const mm2 = abi.Hix2V5GemmA8Args{
                             .x_i8_va = rk.scratch.x_i8.va,
@@ -934,7 +1098,11 @@ pub const Runner = struct {
                             .out_f32 = 0,
                             .split_k = 0,
                         };
-                        try self.submitKernel(rk, gk1, .{ max_ctas, (eb.w2_rows + 15) / 16, 1 }, .{ nt, 1, 1 }, &mm2);
+                        const g2_grid: [3]u32 = if (use_cid18_bn128)
+                            .{ (eb.w2_rows + 127) / 128, max_ctas, 1 }
+                        else
+                            .{ max_ctas, (eb.w2_rows + 15) / 16, 1 };
+                        try self.submitKernel(rk, gk1, g2_grid, .{ nt, 1, 1 }, &mm2);
                     }
                     const red = abi.Hix2Mistral5MoeReduceArgs{
                         .slot_out_va = rk.scratch.moe_slot_w2.va,
@@ -1156,18 +1324,56 @@ pub const Runner = struct {
             capture_sink.?.markCaptureStart(&new_ent.graphs[0]);
         }
 
-        // 1) Initialize wide residual streams from tok_embeddings
-        for (self.ranks) |*rk| {
-            const ea = abi.Hix2Mistral5WideEmbedArgs{
-                .tokens_va = rk.scratch.tok_ids.va,
-                .emb_va = rk.w.tok_embeddings.va,
-                .streams_va = rk.scratch.streams.va,
-                .m_tokens = m_tokens,
-                .hidden_size = H,
-                .num_streams = S,
-                .pad = 0,
-            };
-            try self.submitKernel(rk, rk.k.wide_embed_init, .{ m_tokens, (H + 255) / 256, 1 }, .{ 256, 1, 1 }, &ea);
+        // 1) Initialize wide residual streams from (optionally vocab-sharded) tok_embeddings
+        if (w > 1) {
+            for (self.ranks) |*rk| {
+                const ea = abi.Hix2Mistral5WideEmbedArgs{
+                    .tokens_va = rk.scratch.tok_ids.va,
+                    .emb_va = rk.w.tok_embeddings.va,
+                    .streams_va = rk.scratch.x_in.va,
+                    .m_tokens = m_tokens,
+                    .hidden_size = H,
+                    .num_streams = 1,
+                    .vocab_start = rk.w.vocab_start,
+                    .vocab_count = rk.w.vocab_local,
+                    .pad = 0,
+                };
+                try self.submitKernel(rk, rk.k.wide_embed_init, .{ m_tokens, (H + 255) / 256, 1 }, .{ 256, 1, 1 }, &ea);
+            }
+            try self.allReduceF16(struct {
+                fn f(rk: *RankState) u64 {
+                    return rk.scratch.x_in.va;
+                }
+            }.f, @as(usize, m_tokens) * H);
+            for (self.ranks) |*rk| {
+                const eb = abi.Hix2Mistral5WideEmbedArgs{
+                    .tokens_va = 0,
+                    .emb_va = rk.scratch.x_in.va,
+                    .streams_va = rk.scratch.streams.va,
+                    .m_tokens = m_tokens,
+                    .hidden_size = H,
+                    .num_streams = S,
+                    .vocab_start = 0,
+                    .vocab_count = 0,
+                    .pad = 0,
+                };
+                try self.submitKernel(rk, rk.k.wide_embed_init, .{ m_tokens, (H + 255) / 256, 1 }, .{ 256, 1, 1 }, &eb);
+            }
+        } else {
+            for (self.ranks) |*rk| {
+                const ea = abi.Hix2Mistral5WideEmbedArgs{
+                    .tokens_va = rk.scratch.tok_ids.va,
+                    .emb_va = rk.w.tok_embeddings.va,
+                    .streams_va = rk.scratch.streams.va,
+                    .m_tokens = m_tokens,
+                    .hidden_size = H,
+                    .num_streams = S,
+                    .vocab_start = rk.w.vocab_start,
+                    .vocab_count = rk.w.vocab_local,
+                    .pad = 0,
+                };
+                try self.submitKernel(rk, rk.k.wide_embed_init, .{ m_tokens, (H + 255) / 256, 1 }, .{ 256, 1, 1 }, &ea);
+            }
         }
 
         var x_in_vas: [abi.HIX2_TP_MAX_WORLD]u64 = undefined;
@@ -1300,6 +1506,85 @@ pub const Runner = struct {
                                 try self.submitKernel(rk, rk.k.gdp_conv4_silu_banked, .{ (k_ch + 255) / 256, 1, 1 }, .{ 256, 1, 1 }, &ck_b);
                                 try self.submitKernel(rk, rk.k.gdp_conv4_silu_banked, .{ (v_ch + 255) / 256, 1, 1 }, .{ 256, 1, 1 }, &cv_b);
                                 try self.submitKernel(rk, rk.k.gdp_step_banked, .{ g.n_heads_local, 1, 1 }, .{ 128, 1, 1 }, &gs_b);
+                            } else if (!is_decode and sm >= 16) {
+                                const work_qc_bytes = std.mem.alignForward(usize, @as(usize, sm) * q_ch * 2, 256);
+                                const work_kc_bytes = std.mem.alignForward(usize, @as(usize, sm) * k_ch * 2, 256);
+                                const work_vc_bytes = std.mem.alignForward(usize, @as(usize, sm) * v_ch * 2, 256);
+                                const work_qkn_bytes = std.mem.alignForward(usize, @as(usize, sm) * g.n_heads_local * 4 * 128 * 4, 256);
+                                const work_meta_bytes = std.mem.alignForward(usize, @as(usize, sm) * g.n_heads_local * 16 * 4, 256);
+
+                                const q_conv_va = rk.scratch.gdp_work.va;
+                                const k_conv_va = q_conv_va + work_qc_bytes;
+                                const v_conv_va = k_conv_va + work_kc_bytes;
+                                const qk_norm_va = v_conv_va + work_vc_bytes;
+                                const meta_va = qk_norm_va + work_qkn_bytes;
+                                const y_raw_va = meta_va + work_meta_bytes;
+
+                                const max_ch: u32 = @max(q_ch, @max(k_ch, v_ch));
+                                const chunk_t: u32 = 32;
+                                const c3 = abi.Hix2Mistral5GdpConv3Args{
+                                    .q_in_va = rk.scratch.gdp_q.va + @as(u64, tok_off) * q_ch * 2,
+                                    .k_in_va = rk.scratch.gdp_k.va + @as(u64, tok_off) * k_ch * 2,
+                                    .v_in_va = rk.scratch.gdp_v.va + @as(u64, tok_off) * v_ch * 2,
+                                    .q_out_va = q_conv_va,
+                                    .k_out_va = k_conv_va,
+                                    .v_out_va = v_conv_va,
+                                    .q_w_va = g.q_conv1d_va,
+                                    .k_w_va = g.k_conv1d_va,
+                                    .v_w_va = g.v_conv1d_va,
+                                    .q_state_va = st.gdp_conv_q_banks[gi][bk],
+                                    .k_state_va = st.gdp_conv_k_banks[gi][bk],
+                                    .v_state_va = st.gdp_conv_v_banks[gi][bk],
+                                    .m_tokens = sm,
+                                    .q_channels = q_ch,
+                                    .k_channels = k_ch,
+                                    .v_channels = v_ch,
+                                    .chunk_t = chunk_t,
+                                    .update_state = 1,
+                                };
+                                try self.submitKernel(rk, rk.k.gdp_conv4_silu_2d, .{ (max_ch + 511) / 512, (sm + chunk_t - 1) / chunk_t, 3 }, .{ 256, 1, 1 }, &c3);
+                                try self.submitKernel(rk, rk.k.gdp_conv_state_commit, .{ (max_ch + 511) / 512, 1, 3 }, .{ 256, 1, 1 }, &c3);
+
+                                const gp_a = abi.Hix2Mistral5GdpPrepArgs{
+                                    .q_conv_va = q_conv_va,
+                                    .k_conv_va = k_conv_va,
+                                    .a_va = rk.scratch.gdp_a.va + @as(u64, tok_off) * g.n_heads_local * 2,
+                                    .b_va = rk.scratch.gdp_b.va + @as(u64, tok_off) * g.n_heads_local * 3 * 2,
+                                    .a_log_va = g.a_log_va,
+                                    .dt_bias_va = g.dt_bias_va,
+                                    .qk_norm_out_va = qk_norm_va,
+                                    .meta_out_va = meta_va,
+                                    .m_tokens = sm,
+                                    .num_heads = g.n_heads_local,
+                                    .l2_eps = mc0.dsa_norm_eps,
+                                    .q_scale = 1.0 / @sqrt(@as(f32, @floatFromInt(mc0.gdp_qk_head_dim))),
+                                };
+                                try self.submitKernel(rk, rk.k.gdp_prefill_prep, .{ sm, g.n_heads_local, 1 }, .{ 128, 1, 1 }, &gp_a);
+
+                                const gsp_a = abi.Hix2Mistral5GdpStepPrefillArgs{
+                                    .qk_norm_va = qk_norm_va,
+                                    .meta_va = meta_va,
+                                    .v_va = v_conv_va,
+                                    .state_io_va = st.gdp_state_banks[gi][bk],
+                                    .y_raw_va = y_raw_va,
+                                    .m_tokens = sm,
+                                    .num_heads = g.n_heads_local,
+                                    .update_state = 1,
+                                    .pad = 0,
+                                };
+                                try self.submitKernel(rk, rk.k.gdp_step_prefill, .{ g.n_heads_local, 64, 1 }, .{ 32, 1, 1 }, &gsp_a);
+
+                                const gng_a = abi.Hix2Mistral5GdpNormGateArgs{
+                                    .y_raw_va = y_raw_va,
+                                    .z_va = rk.scratch.gdp_z.va + @as(u64, tok_off) * g.n_heads_local * 64 * 2,
+                                    .norm_w_va = g.o_norm_va,
+                                    .out_va = rk.scratch.gdp_out.va + @as(u64, tok_off) * g.n_heads_local * 64 * 2,
+                                    .m_tokens = sm,
+                                    .num_heads = g.n_heads_local,
+                                    .norm_eps = mc0.rms_norm_eps,
+                                    .pad = 0,
+                                };
+                                try self.submitKernel(rk, rk.k.gdp_norm_gate, .{ (sm + 3) / 4, g.n_heads_local, 1 }, .{ 128, 1, 1 }, &gng_a);
                             } else {
                                 const cq = abi.Hix2Mistral5GdpConvArgs{
                                     .qkv_io_va = rk.scratch.gdp_q.va + @as(u64, tok_off) * q_ch * 2,
@@ -1436,14 +1721,39 @@ pub const Runner = struct {
                         };
                         try self.submitKernel(rk, rk.k.wide_read_rmsnorm, .{ m_tokens, 1, 1 }, .{ 256, 1, 1 }, &wr);
                         try self.submitMat(rk, dn.w1, rk.scratch.x_in.va, rk.scratch.ffn_h.va, m_tokens, 0, false);
-                        const act = abi.Hix2Mistral5ActArgs{
-                            .x_va = rk.scratch.ffn_h.va,
-                            .out_va = rk.scratch.ffn_h.va,
-                            .n_elems = m_tokens * dn.inter_local,
-                            .clamp_scale = mc0.squared_relu_clamp_scale,
-                        };
-                        try self.submitKernel(rk, rk.k.clamped_relu2, .{ (act.n_elems + 255) / 256, 1, 1 }, .{ 256, 1, 1 }, &act);
-                        try self.submitMat(rk, dn.w2, rk.scratch.ffn_h.va, rk.scratch.moe_shared_out.va, m_tokens, dn.w2_col_off, false);
+                        const can_fuse_dn = (rk.w.quant_mode == .hi2_v6) and
+                            (dn.inter_local >= 128) and (dn.inter_local <= 3072) and ((dn.inter_local & 127) == 0);
+                        if (can_fuse_dn) {
+                            const fq_dn = abi.Hix2FwhtQuantI8Args{
+                                .x_va = rk.scratch.ffn_h.va,
+                                .inv_col_scale_va = 0,
+                                .experts_desc_va = 0,
+                                .router_ids_va = 0,
+                                .out_i8_va = rk.scratch.x_i8.va,
+                                .out_sc_va = rk.scratch.x_sc.va,
+                                .n_rows = m_tokens,
+                                .x_src_div = 1,
+                                .expert_mod = 0,
+                                .k_cols = dn.inter_local,
+                                .rot_in = 128,
+                                .swiglu_mode = 0,
+                                .gate_cap = mc0.squared_relu_clamp_scale,
+                                .up_cap = 0.0,
+                                .col_off = dn.w2_col_off,
+                                .seed = rk.w.hi2_col_seed,
+                            };
+                            try self.submitKernel(rk, rk.k.clamped_relu2_fwht, .{ m_tokens, 1, 1 }, .{ 256, 1, 1 }, &fq_dn);
+                            try self.submitMat(rk, dn.w2, rk.scratch.ffn_h.va, rk.scratch.moe_shared_out.va, m_tokens, dn.w2_col_off, true);
+                        } else {
+                            const act = abi.Hix2Mistral5ActArgs{
+                                .x_va = rk.scratch.ffn_h.va,
+                                .out_va = rk.scratch.ffn_h.va,
+                                .n_elems = m_tokens * dn.inter_local,
+                                .clamp_scale = mc0.squared_relu_clamp_scale,
+                            };
+                            try self.submitKernel(rk, rk.k.clamped_relu2, .{ (act.n_elems + 255) / 256, 1, 1 }, .{ 256, 1, 1 }, &act);
+                            try self.submitMat(rk, dn.w2, rk.scratch.ffn_h.va, rk.scratch.moe_shared_out.va, m_tokens, dn.w2_col_off, false);
+                        }
                     }
                     try self.allReduceF16(struct {
                         fn f(rk: *RankState) u64 {
@@ -1610,7 +1920,6 @@ pub const Runner = struct {
         var rt_out_vas: [abi.HIX2_TP_MAX_WORLD]u64 = undefined;
 
         for (self.ranks, 0..) |*rk, ri| {
-            const mw = rk.w.mtp.?;
             const st = &slot.ranks[ri];
             try self.device.copyH2D(rk.arena_scratch.buf, rk.scratch.tok_ids.offset, std.mem.sliceAsBytes(toks));
             try self.device.copyH2D(rk.arena_kv.buf, st.pos_gpu_va - rk.arena_kv.buf.va, std.mem.asBytes(&slot.pos));
@@ -1627,10 +1936,22 @@ pub const Runner = struct {
                 .m_tokens = m_tokens,
                 .hidden_size = H,
                 .num_streams = 1,
+                .vocab_start = rk.w.vocab_start,
+                .vocab_count = rk.w.vocab_local,
                 .pad = 0,
             };
             try self.submitKernel(rk, rk.k.wide_embed_init, .{ m_tokens, (H + 255) / 256, 1 }, .{ 256, 1, 1 }, &ge);
+        }
+        if (w > 1) {
+            try self.allReduceF16(struct {
+                fn f(rk: *RankState) u64 {
+                    return rk.scratch.x_in.va;
+                }
+            }.f, @as(usize, m_tokens) * H);
+        }
 
+        for (self.ranks, 0..) |*rk, ri| {
+            const mw = rk.w.mtp.?;
             const mp = abi.Hix2Mistral5MtpPrepArgs{
                 .hidden_va = rk.scratch.mtp_h_scratch.va,
                 .embed_va = rk.scratch.x_in.va,
@@ -1755,7 +2076,6 @@ pub const Runner = struct {
         defer slot.pos = saved_pos;
 
         for (self.ranks, 0..) |*rk, ri| {
-            const mw = rk.w.mtp.?;
             const st = &slot.ranks[ri];
             try self.device.copyH2D(rk.arena_scratch.buf, rk.scratch.tok_ids.offset, std.mem.sliceAsBytes(&toks));
             try self.device.copyH2D(rk.arena_kv.buf, st.pos_gpu_va - rk.arena_kv.buf.va, std.mem.asBytes(&slot.pos));
@@ -1777,7 +2097,7 @@ pub const Runner = struct {
                 try self.submitKernel(rk, rk.k.wide_read_rmsnorm, .{ 1, 1, 1 }, .{ 256, 1, 1 }, &wr_raw);
             }
 
-            // 2) Gather embed(draft_tok) into final_h[0], then mtp_prep -> mtp_concat[2*H] -> linear -> x_in[0] (h_mtp)
+            // 2) Gather embed(draft_tok) into final_h[0]
             const ge = abi.Hix2Mistral5WideEmbedArgs{
                 .tokens_va = rk.scratch.tok_ids.va,
                 .emb_va = rk.w.tok_embeddings.va,
@@ -1785,10 +2105,22 @@ pub const Runner = struct {
                 .m_tokens = 1,
                 .hidden_size = H,
                 .num_streams = 1,
+                .vocab_start = rk.w.vocab_start,
+                .vocab_count = rk.w.vocab_local,
                 .pad = 0,
             };
             try self.submitKernel(rk, rk.k.wide_embed_init, .{ 1, (H + 255) / 256, 1 }, .{ 256, 1, 1 }, &ge);
+        }
+        if (w > 1) {
+            try self.allReduceF16(struct {
+                fn f(rk: *RankState) u64 {
+                    return rk.scratch.final_h.va;
+                }
+            }.f, H);
+        }
 
+        for (self.ranks) |*rk| {
+            const mw = rk.w.mtp.?;
             const mp = abi.Hix2Mistral5MtpPrepArgs{
                 .hidden_va = rk.scratch.x_in.va,
                 .embed_va = rk.scratch.final_h.va,

@@ -14,6 +14,8 @@ struct Hix2Mistral5WideEmbedArgs {
     uint32_t m_tokens;
     uint32_t hidden_size;
     uint32_t num_streams;
+    uint32_t vocab_start;
+    uint32_t vocab_count;
     uint32_t pad;
 };
 
@@ -254,6 +256,65 @@ struct Hix2Mistral5RmsNormAddArgs {
     uint32_t m_tokens;
     uint32_t hidden_size;
     float eps;
+    uint32_t pad;
+};
+
+struct Hix2Mistral5GdpConv3Args {
+    uint64_t q_in_va;
+    uint64_t k_in_va;
+    uint64_t v_in_va;
+    uint64_t q_out_va;
+    uint64_t k_out_va;
+    uint64_t v_out_va;
+    uint64_t q_w_va;
+    uint64_t k_w_va;
+    uint64_t v_w_va;
+    uint64_t q_state_va;
+    uint64_t k_state_va;
+    uint64_t v_state_va;
+    uint32_t m_tokens;
+    uint32_t q_channels;
+    uint32_t k_channels;
+    uint32_t v_channels;
+    uint32_t chunk_t;
+    uint32_t update_state;
+};
+
+struct Hix2Mistral5GdpPrepArgs {
+    uint64_t q_conv_va;
+    uint64_t k_conv_va;
+    uint64_t a_va;
+    uint64_t b_va;
+    uint64_t a_log_va;
+    uint64_t dt_bias_va;
+    uint64_t qk_norm_out_va;
+    uint64_t meta_out_va;
+    uint32_t m_tokens;
+    uint32_t num_heads;
+    float l2_eps;
+    float q_scale;
+};
+
+struct Hix2Mistral5GdpStepPrefillArgs {
+    uint64_t qk_norm_va;
+    uint64_t meta_va;
+    uint64_t v_va;
+    uint64_t state_io_va;
+    uint64_t y_raw_va;
+    uint32_t m_tokens;
+    uint32_t num_heads;
+    uint32_t update_state;
+    uint32_t pad;
+};
+
+struct Hix2Mistral5GdpNormGateArgs {
+    uint64_t y_raw_va;
+    uint64_t z_va;
+    uint64_t norm_w_va;
+    uint64_t out_va;
+    uint32_t m_tokens;
+    uint32_t num_heads;
+    float norm_eps;
     uint32_t pad;
 };
 

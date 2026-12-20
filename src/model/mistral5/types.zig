@@ -205,13 +205,19 @@ pub const Kernels = struct {
     wide_read_rmsnorm: hal.KernelDesc,
     wide_write: hal.KernelDesc,
     clamped_relu2: hal.KernelDesc,
+    clamped_relu2_fwht: hal.KernelDesc,
     layernorm: hal.KernelDesc,
     rmsnorm_add: hal.KernelDesc,
     mtp_prep: hal.KernelDesc,
     gdp_conv4_silu: hal.KernelDesc,
     gdp_conv4_silu_banked: hal.KernelDesc,
+    gdp_conv4_silu_2d: hal.KernelDesc,
+    gdp_conv_state_commit: hal.KernelDesc,
     gdp_step: hal.KernelDesc,
     gdp_step_banked: hal.KernelDesc,
+    gdp_prefill_prep: hal.KernelDesc,
+    gdp_step_prefill: hal.KernelDesc,
+    gdp_norm_gate: hal.KernelDesc,
     dsa_kv_commit: hal.KernelDesc,
     dsa_idx_scores: hal.KernelDesc,
     dsa_idx_topk: hal.KernelDesc,
@@ -248,6 +254,7 @@ pub const Kernels = struct {
     v6_gemm_a8_bm32_bn128_plain8: ?hal.KernelDesc = null,
     v6_gemm_a8_bm64_bn128: ?hal.KernelDesc = null,
     v6_gemm_a8_bm64_bn128_plain8: ?hal.KernelDesc = null,
+    v6_gemm_a8_bm64_bn128_cid18: ?hal.KernelDesc = null,
     qwen4_moe_sort_tiles_1cta: ?hal.KernelDesc = null,
     qwen4_moe_group_small_m: ?hal.KernelDesc = null,
 
@@ -279,13 +286,19 @@ pub fn loadKernels(
         .wide_read_rmsnorm = try device.getKernel(m5_mod, "hix2_mistral5_wide_read_rmsnorm_f16"),
         .wide_write = try device.getKernel(m5_mod, "hix2_mistral5_wide_write_f16"),
         .clamped_relu2 = try device.getKernel(m5_mod, "hix2_mistral5_clamped_relu2_f16"),
+        .clamped_relu2_fwht = try device.getKernel(m5_mod, "hix2_mistral5_clamped_relu2_fwht_i8"),
         .layernorm = try device.getKernel(m5_mod, "hix2_mistral5_layernorm_f16"),
         .rmsnorm_add = try device.getKernel(m5_mod, "hix2_mistral5_rmsnorm_add_f16"),
         .mtp_prep = try device.getKernel(m5_mod, "hix2_mistral5_mtp_prep_f16"),
         .gdp_conv4_silu = try device.getKernel(m5_mod, "hix2_mistral5_gdp_conv4_silu_f16"),
         .gdp_conv4_silu_banked = try device.getKernel(m5_mod, "hix2_mistral5_gdp_conv4_silu_banked_f16"),
+        .gdp_conv4_silu_2d = try device.getKernel(m5_mod, "hix2_mistral5_gdp_conv4_silu_2d_f16"),
+        .gdp_conv_state_commit = try device.getKernel(m5_mod, "hix2_mistral5_gdp_conv_state_commit_f16"),
         .gdp_step = try device.getKernel(m5_mod, "hix2_mistral5_gdp_step_f32"),
         .gdp_step_banked = try device.getKernel(m5_mod, "hix2_mistral5_gdp_step_banked_f32"),
+        .gdp_prefill_prep = try device.getKernel(m5_mod, "hix2_mistral5_gdp_prefill_prep_f32"),
+        .gdp_step_prefill = try device.getKernel(m5_mod, "hix2_mistral5_gdp_step_prefill_f32"),
+        .gdp_norm_gate = try device.getKernel(m5_mod, "hix2_mistral5_gdp_norm_gate_f16"),
         .dsa_kv_commit = try device.getKernel(m5_mod, "hix2_mistral5_dsa_kv_commit_f16"),
         .dsa_idx_scores = try device.getKernel(m5_mod, "hix2_mistral5_dsa_idx_scores_f16"),
         .dsa_idx_topk = try device.getKernel(m5_mod, "hix2_mistral5_dsa_idx_topk_select"),
@@ -323,6 +336,7 @@ pub fn loadKernels(
     k.v6_gemm_a8_bm32_bn128_plain8 = try device.getKernel(v6_mod, "hix2_v6_gemm_a8_bm32_bn128_plain8");
     k.v6_gemm_a8_bm64_bn128 = try device.getKernel(v6_mod, "hix2_v6_gemm_a8_bm64_bn128");
     k.v6_gemm_a8_bm64_bn128_plain8 = try device.getKernel(v6_mod, "hix2_v6_gemm_a8_bm64_bn128_plain8");
+    k.v6_gemm_a8_bm64_bn128_cid18 = try device.getKernel(v6_mod, "hix2_v6_gemm_a8_bm64_bn128_cid18");
     k.qwen4_moe_sort_tiles_1cta = try device.getKernel(qmoe_mod, "hix2_qwen4_moe_sort_tiles_1cta");
     k.qwen4_moe_group_small_m = try device.getKernel(qmoe_mod, "hix2_qwen4_moe_group_small_m");
     return k;

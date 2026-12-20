@@ -1,20 +1,71 @@
-# `hix2` Benchmarking Standard
+# Benchmarking Standard (`gfx1030_optimized` & `hix2`)
 
-> **Mandatory policy:** Never run toy or super-small benchmarks (such as `512`–`4K`-only prefill or tiny decode snippets) as headline performance claims. Every benchmark suite MUST match the `Qwen3.8-Flash-Next` serving methodology below and follow [`../BENCHMARKING.md`](../BENCHMARKING.md).
+> **Never run toy or super-small benchmarks as headline validation.**
+> Every serving/inference speedup claim, engine comparison, or PR qualification MUST follow the full workload matrix and measurement rules below (matching the `Qwen3.8-Flash-Next` qualification standard and `benchmarking-gpu-inference` discipline).
 
-## Required Workload Matrix (Serve & Engine Comparisons)
+---
 
-1. **Cold Long-Context Prefill + Needle Verification (`64K–128K`, mandatory):**
-   - **`64K` (`~65,536` prompt tokens)** cold prefill with unique per-run salt/nonce (`cached_tokens == 0`, `hix2_radix_hits_delta == 0`).
-   - **`128K` (`~131,072` prompt tokens)** cold prefill + passkey needle check (`16–32` generated tokens verifying needle recall).
-   - **`256K` (`~262,144` tokens)** when `--max-seq-len 262144` fits (e.g., TP=4 `Qwen3.8-Flash-Next`).
-   - Quote **both** compute prefill (`(prompt - cached) / prefill_s`) and effective/wall prefill (`(prompt - cached) / TTFT`), TTFT, needle result, and `kfd_evicted_ms_delta == 0`.
-2. **Steady-State & Long-Context Decode (`c=1`, `T=0.0` greedy, mandatory):**
-   - Sustained generation (`max_tokens=512`; `256` minimum only for legacy table compatibility) on **math/reasoning**, **code**, and **long-context prompts (`16K->256+`, `64K->256+`)** after a separate-seed warmup.
-   - Report pure decode `(completion - 1) / (t_last - t_first)`, e2e `completion / (t_last - t0)`, TTFT, `p50`/`p95`/`p99` ITL, plus MTP `alpha`/`tok/step` and a paired `--speculator none` arm when comparing against non-MTP engines (`llama.cpp`).
-3. **Concurrent & Mixed Prefill+Decode (`ITL` Guard, mandatory):**
-   - **`c=4`** (and `c=2`/`c=8` where VRAM allows) at `~4K` context -> `256–512` tokens: aggregate decode `tok/s`, per-request `tok/s`, e2e `tok/s`, `p50`/`p95`/`worst` ITL.
-   - **Mixed `1dec_4k + 1cold_16k` (or `2dec_4k + 1cold_4k`)**: concurrent prefill `tok/s`, decode `during_pf` `p50`/`p95` ITL, stall count.
-4. **Measurement Hygiene:**
-   - Loopback (`127.0.0.1`), `env -u HIX2_MTP_PROF`, quiet window, `>= 2` repeats (`ABBA` for perf PRs), `kfd_evicted_ms_delta == 0`, `zero_rocm_maps == true`, VRAM + KV mode recorded, and clean server teardown.
-   - Canonical PR gate tool: `tools/pr_receipt.py` / `tools/bench_serve_suite.py` and existing receipts in [`docs/BENCHMARKS.md`](docs/BENCHMARKS.md).
+## 1. Mandatory Workload Matrix & Context-Length Policy
+
+### Context-Length Tiers (`--max-seq-len`)
+- **`< 64K` (including `4096`)**: **DISALLOWED.** Never run benchmarks or claim a model/TP configuration "fits" or is usable at `4096` (or anything below `64K`).
+- **`64K` (`65,536`)**: **Bare minimum (not recommended).** Floor for hardware feasibility checks only.
+- **`128K` (`131,072`)**: **Not prod-ready.** Intermediate long-context scaling point only.
+- **`200K` (`204,800`)**: **Acceptable.** Minimum acceptable production serving context.
+- **`262K+` (`262,144` and up)**: **OK / Target.** Full production serving context standard.
+
+> If a topology cannot fit at least `--max-seq-len 65536` (`64K`), it does not fit. Production readiness requires `--max-seq-len >= 204800` (`200K`), with `262144+` (`262K+`) as the primary target.
+
+### A. Cold Long-Context Prefill + Needle Verification (`64K` → `262K+`)
+- **Required points:**
+  - **`64K` cold prefill** (`~65,536` prompt tokens — bare minimum, not recommended alone)
+  - **`128K` cold prefill** (`~131,072` prompt tokens — not prod-ready, with passkey needle verification)
+  - **`200K` cold prefill** (`~204,800` prompt tokens — acceptable production context tier, with passkey needle verification)
+  - **`262K+` cold prefill** (`~262,144+` prompt tokens — OK / target production tier whenever `--max-seq-len 262144` fits, with passkey needle verification; record exact VRAM ceiling if `< 262K`)
+  - *(Optional short points such as `16K` / `32K` may supplement scaling tables, never replace `64K–262K+`, and never use `4096` as a headline or topology-fit claim.)*
+- **Prompt discipline:**
+  - Use realistic, varied prose/code paragraphs with a **unique per-run salt/nonce** so `cached_tokens == 0` (`hix2_radix_hits_delta == 0`). Do **NOT** use single repeated filler tokens or a warm-up seed matching the measured prompt.
+  - Decode `16–32` tokens (needle retrieval or short continuation) and check coherent/needle output.
+- **Metrics required:**
+  - **Compute prefill (`tok/s`)** = `(prompt_tokens - cached_tokens) / prefill_seconds` (from engine timer when available)
+  - **Effective / wall prefill (`tok/s`)** = `(prompt_tokens - cached_tokens) / TTFT_seconds`
+  - **`TTFT` (s)**, **needle pass/fail**, **`cached_tokens` / radix hit delta**, **`kfd_evicted_ms_delta`**
+
+### B. Proper Steady-State & Long-Context Decode (`c=1`, `T=0.0` Greedy)
+- **Short-context sustained decode (`>= 256–512` generated tokens, prefer `512`):**
+  - Diverse prompts covering **math/reasoning** (`math512`), **code generation** (`code512`), and optionally prose/structured reasoning, after warming up on a *different* seed prompt.
+- **Long-context decode (`16K -> 256+`, `64K -> 256+`, and `128K -> 128+` where supported):**
+  - Measures real KV/indexer/attention scaling rather than zero-KV-load decode.
+- **Metrics required:**
+  - **Pure decode (`tok/s`)** = `(completion_tokens - 1) / (t_last - t_first)`
+  - **E2E decode (`tok/s`)** = `completion_tokens / (t_last - t_req_start)`
+  - **`TTFT` (ms)**, **`p50` / `p95` / `p99` ITL (ms)**
+  - When MTP / speculative decoding is active: report **`alpha` (acceptance rate)**, **`tok/step`**, and (when comparing against non-speculative engines such as `llama.cpp`) also report a **`--speculator none` (MTP-off)** arm for apples-to-apples 1-tok/step comparison.
+
+### C. Concurrent & Mixed Prefill+Decode Serving (`ITL` Guard)
+- **Concurrent steady-state (`c=4`, plus `c=2` / `c=8` where KV/slots fit):**
+  - Realistic `~4K`-token prompts (`max_tokens = 256–512`, `T=0.0`) launched concurrently across `c` clients.
+  - Report **aggregate decode (`tok/s`)**, **per-request decode (`tok/s`)**, **e2e (`tok/s`)**, and **`p50` / `p95` / `worst` ITL (ms)**.
+- **Mixed prefill + decode interference (`1dec_4k + 1cold_16k` and/or `2dec_4k + 1cold_4k`):**
+  - Run long decode stream(s) concurrently against a fresh cold `16K` (or `4K`) prefill request.
+  - Report **background prefill rate (`tok/s`)**, **decode `during_pf` `p50` / `p95` ITL (ms)**, and **ITL stall count**.
+
+### D. Warm Radix Prefix-Cache (Supplementary, Always Separate Column)
+- When evaluating prefix cache behavior (e.g., `16K+256` or `64K+256`), report **warm TTFT (s)**, **uncached rate (`tok/s`)**, and **effective rate (`tok/s`)** in a dedicated column — NEVER mix warm-hit rates into cold prefill numbers.
+
+---
+
+## 2. Measurement & Validity Rules
+
+1. **Loopback client only (`127.0.0.1`).** Never introduce WAN/LAN hops into TTFT/ITL measurements.
+2. **Clean production flags.** Ensure `env -u HIX2_MTP_PROF` (never measure headline decode with `HIX2_MTP_PROF=1`, which disables `split_verify`).
+3. **Quiet box window.** No concurrent GPU jobs on the same GPU IDs or heavy CPU builds (`cargo`/`zig`/`cmake`) during measured runs.
+4. **ABBA & repeats.** Performance delta claims require `>= 2` repeats (`A, B, B, A` on the same binary/host state). Deltas inside single-run variance are noise, not regressions or wins.
+5. **Hard telemetry gates on every run:**
+   - `kfd_evicted_ms_delta == 0 ms` (measured around the benchmark window via `/sys/class/kfd/kfd/proc/<pid>/stats_*/evicted_ms` or `/metrics`)
+   - `zero_rocm_maps == true` (for `hix2` native `/dev/kfd` path)
+   - VRAM peak & active KV mode (`int8_per32` / `q8_0` vs `fp16`) recorded explicitly
+   - Coherent output verification (`0` NaNs, needle pass, response hashes/samples recorded)
+6. **Hardware isolation on `par1-cs25`:**
+   - Never use `192.168.1.176`.
+   - Follow [`AGENTS.md`](./AGENTS.md) GPU/port ownership strictly and cleanly tear down servers (`trap cleanup EXIT`) after every run.

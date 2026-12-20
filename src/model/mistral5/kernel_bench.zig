@@ -1,0 +1,666 @@
+//! Standalone single-kernel microbench suite for Mistral-5-Nano (`TP=4` per-GPU prefill shapes).
+//! Usage: `hix2 bench mistral5-kernels --gpus 1 [--iters 15]`
+const std = @import("std");
+const abi = @import("abi");
+const util = @import("util");
+const hal = @import("../../hal/hal.zig");
+const arena_mod = @import("../../mem/arena.zig");
+const hi2_v6 = @import("../../loader/hi2_v6.zig");
+const hi2_blob = @import("../../loader/hi2_blob.zig");
+const types = @import("types.zig");
+
+const nowNs = util.common.nowNs;
+
+const M5Tp4 = struct {
+    const h: u32 = 3072;
+    const gdp_heads: u32 = 6;
+    const gdp_dk: u32 = 128;
+    const gdp_dv: u32 = 64;
+    const gdp_nhh: u32 = 3;
+
+    const dsa_qh: u32 = 4;
+    const dsa_hd: u32 = 256;
+    const idx_nh: u32 = 4;
+    const idx_hd: u32 = 128;
+    const dsa_topk: u32 = 2048;
+
+    const n_exp: u32 = 512;
+    const top_k: u32 = 10;
+    const l_lat: u32 = 768;
+    const e_hid_loc: u32 = 1024;
+};
+
+const BenchStats = struct {
+    avg_us: f64,
+    best_us: f64,
+    wall_avg_us: f64,
+    has_gpu_ts: bool,
+};
+
+const SignalPool = struct {
+    device: hal.DeviceHAL,
+    sigs: []hal.Signal,
+
+    fn init(allocator: std.mem.Allocator, device: hal.DeviceHAL, count: usize) !SignalPool {
+        const sigs = try allocator.alloc(hal.Signal, count);
+        errdefer allocator.free(sigs);
+        var allocated: usize = 0;
+        errdefer for (0..allocated) |i| device.freeSignal(0, sigs[i]);
+        for (0..count) |i| {
+            sigs[i] = try device.allocSignal(0);
+            allocated += 1;
+        }
+        return .{ .device = device, .sigs = sigs };
+    }
+
+    fn deinit(self: *SignalPool, allocator: std.mem.Allocator) void {
+        for (self.sigs) |s| self.device.freeSignal(0, s);
+        allocator.free(self.sigs);
+    }
+};
+
+const KernelDispatch = struct {
+    kern: hal.KernelDesc,
+    grid: [3]u32,
+    block: [3]u32,
+    args_bytes: []const u8,
+};
+
+fn batchDispatchOpts(is_last: bool) hal.DispatchOpts {
+    return .{
+        .barrier = true,
+        .release = if (is_last) .system else .agent,
+        .suppress_doorbell = !is_last,
+        .flush_doorbell = is_last,
+    };
+}
+
+fn ticksToUs(ticks: u64, sys_freq: u64) f64 {
+    return @as(f64, @floatFromInt(ticks)) * 1.0e6 / @as(f64, @floatFromInt(sys_freq));
+}
+
+fn benchKernelList(
+    device: hal.DeviceHAL,
+    q: hal.QueueHandle,
+    warmup_sig: *hal.Signal,
+    pool: *SignalPool,
+    sys_freq: u64,
+    iters: u32,
+    dispatches: []const KernelDispatch,
+) !BenchStats {
+    const warmup_iters: u32 = 3;
+    for (0..warmup_iters) |wi| {
+        const is_last_w = (wi + 1 == warmup_iters);
+        for (dispatches, 0..) |d, di| {
+            const s: ?*hal.Signal = if (is_last_w and di + 1 == dispatches.len) warmup_sig else null;
+            try device.submitKernelEx(q, d.kern, d.grid, d.block, 0, d.args_bytes, s, .{ .barrier = true, .flush_doorbell = s != null });
+        }
+    }
+    try device.waitSignal(q, warmup_sig, 30_000_000_000);
+
+    const k_cnt = dispatches.len;
+    const per_iter_ts = (@as(usize, iters) * k_cnt <= pool.sigs.len);
+
+    const wall_t0 = nowNs();
+    var wait_sig: *hal.Signal = undefined;
+    for (0..iters) |it| {
+        const is_last_iter = (it + 1 == iters);
+        for (dispatches, 0..) |d, di| {
+            const is_last_pkt = is_last_iter and (di + 1 == k_cnt);
+            const s: ?*hal.Signal = if (per_iter_ts)
+                &pool.sigs[it * k_cnt + di]
+            else if (it == 0 and di == 0)
+                &pool.sigs[0]
+            else if (is_last_pkt)
+                &pool.sigs[1]
+            else
+                null;
+            if (is_last_pkt) wait_sig = s.?;
+            try device.submitKernelEx(q, d.kern, d.grid, d.block, 0, d.args_bytes, s, batchDispatchOpts(is_last_pkt));
+        }
+    }
+    try device.waitSignal(q, wait_sig, 60_000_000_000);
+    const wall_t1 = nowNs();
+    const wall_avg_us = @as(f64, @floatFromInt(wall_t1 - wall_t0)) / (1000.0 * @as(f64, @floatFromInt(iters)));
+
+    if (per_iter_ts) {
+        var gpu_sum_us: f64 = 0.0;
+        var gpu_best_us: f64 = std.math.inf(f64);
+        var valid_cnt: usize = 0;
+        for (0..iters) |it| {
+            const ts0 = device.readSignalTs(&pool.sigs[it * k_cnt]);
+            const ts1 = device.readSignalTs(&pool.sigs[it * k_cnt + k_cnt - 1]);
+            if (ts0.start_ts != 0 and ts1.end_ts > ts0.start_ts) {
+                const us = ticksToUs(ts1.end_ts - ts0.start_ts, sys_freq);
+                gpu_sum_us += us;
+                gpu_best_us = @min(gpu_best_us, us);
+                valid_cnt += 1;
+            }
+        }
+        if (valid_cnt == iters) {
+            return .{
+                .avg_us = gpu_sum_us / @as(f64, @floatFromInt(iters)),
+                .best_us = gpu_best_us,
+                .wall_avg_us = wall_avg_us,
+                .has_gpu_ts = true,
+            };
+        }
+    }
+    return .{
+        .avg_us = wall_avg_us,
+        .best_us = wall_avg_us,
+        .wall_avg_us = wall_avg_us,
+        .has_gpu_ts = false,
+    };
+}
+
+fn fillSyntheticSoaBlob(
+    allocator: std.mem.Allocator,
+    num_slices: u32,
+    rows: u32,
+    cols: u32,
+    cid: u8,
+    n_words: u32,
+    seed: u64,
+) ![]align(64) u8 {
+    const n_rt: usize = rows / 16;
+    const n_kt: usize = cols / 16;
+    const n_tiles: usize = @as(usize, num_slices) * n_rt * n_kt;
+    const codes = try allocator.alloc(u32, n_tiles * n_words);
+    defer allocator.free(codes);
+    const tile_off = try allocator.alloc(u32, n_tiles + 1);
+    defer allocator.free(tile_off);
+    const tile_cid = try allocator.alloc(u8, n_tiles);
+    defer allocator.free(tile_cid);
+    const row_scale = try allocator.alloc(f32, @as(usize, num_slices) * rows);
+    defer allocator.free(row_scale);
+
+    var state = seed;
+    for (codes) |*w| {
+        state = state *% 6364136223846793005 +% 1442695040888963407;
+        w.* = @truncate(state >> 16);
+    }
+    for (0..n_tiles) |ti| {
+        tile_off[ti] = @intCast(ti * n_words);
+        tile_cid[ti] = cid;
+    }
+    tile_off[n_tiles] = @intCast(n_tiles * n_words);
+    @memset(row_scale, 0.004);
+
+    return hi2_v6.buildHi2V6Blob(allocator, .{
+        .num_slices = num_slices,
+        .r_slice = rows,
+        .k_pad = cols,
+        .codes = codes,
+        .tile_off = tile_off,
+        .tile_code_id = tile_cid,
+        .row_scale = row_scale,
+        .rot_in = 128,
+        .rot_out = 1,
+        .outer_svh = true,
+        .blk_scale = null,
+        .blk_k = 0,
+    });
+}
+
+fn uploadHi2Descs(
+    allocator: std.mem.Allocator,
+    device: hal.DeviceHAL,
+    arena: *arena_mod.VramArena,
+    blob: []const u8,
+) !struct { desc_va: u64, desc0: abi.Hix2Hi2V6Desc } {
+    const hdr = try hi2_v6.parseBlobHeader(blob);
+    const blob_sl = try arena.allocUpload(device, blob, 64);
+    const descs = try allocator.alloc(abi.Hix2Hi2V6Desc, hdr.num_slices);
+    defer allocator.free(descs);
+    try hi2_blob.fillV6DescsFromBlob(blob, blob_sl.va, descs);
+    const desc_sl = try arena.allocUpload(device, std.mem.sliceAsBytes(descs), 64);
+    return .{ .desc_va = desc_sl.va, .desc0 = descs[0] };
+}
+
+fn printLine(out: anytype, name: []const u8, st: BenchStats, extra: []const u8) !void {
+    try out.print("  {s:<40} avg={d:9.1} us  best={d:9.1} us  {s}\n", .{
+        name, st.avg_us, st.best_us, extra,
+    });
+    try out.flush();
+}
+
+pub fn runBenchMistral5Kernels(
+    allocator: std.mem.Allocator,
+    io: std.Io,
+    device: hal.DeviceHAL,
+    q: hal.QueueHandle,
+    sig: *hal.Signal,
+    hsaco_dir: []const u8,
+    topo: hal.TopologyInfo,
+    mem_kind: hal.MemKind,
+    gpu_list: []const u32,
+    iters_in: u32,
+    out: anytype,
+) !void {
+    _ = gpu_list;
+    const t_all0 = nowNs();
+    const iters: u32 = @min(@max(iters_in, 5), 25);
+    const g = topo.gpus[0];
+    const sys_freq: u64 = if (device.getClockCounters(0)) |ck| (if (ck.system_freq > 0) ck.system_freq else 100_000_000) else |_| 100_000_000;
+
+    try out.print("[mistral5-kernels] gfx_target={d} cu={d} iters={d} (TP=4 production shapes)\n", .{
+        g.gfx_target, g.simd_count / 2, iters,
+    });
+    try out.flush();
+
+    const k = try types.loadKernels(allocator, io, device, 0, hsaco_dir);
+    var arena = try arena_mod.VramArena.init(device, 0, 2048 * 1024 * 1024, mem_kind);
+    defer arena.deinit(device);
+
+    var pool = try SignalPool.init(allocator, device, @as(usize, iters) * 8);
+    defer pool.deinit(allocator);
+
+    // -----------------------------------------------------------------------
+    // 1) DSA Indexer Scores + TopK Select (ctx=64K & 128K, batch=32 / 64 / 512)
+    // -----------------------------------------------------------------------
+    try out.print("\n[1. DSA Indexer Scores & Top-K Select]\n", .{});
+    {
+        const mark = arena.mark();
+        defer arena.reset(mark);
+
+        const max_ctx: u32 = 131072;
+        const max_m: u32 = 512;
+        const ik_d = try arena.alloc(max_ctx * M5Tp4.idx_hd * 2, 256);
+        const iq_d = try arena.alloc(max_m * M5Tp4.idx_nh * M5Tp4.idx_hd * 2, 256);
+        const iw_d = try arena.alloc(max_m * M5Tp4.idx_nh * 2, 256);
+        const sc_d = try arena.alloc(@as(usize, 64) * max_ctx * 4, 256);
+        const tk_d = try arena.alloc(max_m * M5Tp4.dsa_topk * 4, 256);
+
+        // Fill deterministic non-zero data so topk radix passes do real work
+        {
+            const tmp_k = try allocator.alloc(u16, max_ctx * M5Tp4.idx_hd);
+            defer allocator.free(tmp_k);
+            util.common.fillDetF16(tmp_k, 101, 0.05);
+            try device.copyH2D(arena.buf, ik_d.offset, std.mem.sliceAsBytes(tmp_k));
+
+            const tmp_q = try allocator.alloc(u16, max_m * M5Tp4.idx_nh * M5Tp4.idx_hd);
+            defer allocator.free(tmp_q);
+            util.common.fillDetF16(tmp_q, 202, 0.05);
+            try device.copyH2D(arena.buf, iq_d.offset, std.mem.sliceAsBytes(tmp_q));
+
+            const tmp_w = try allocator.alloc(u16, max_m * M5Tp4.idx_nh);
+            defer allocator.free(tmp_w);
+            util.common.fillSmallF16(tmp_w, 303, 0.5, 0.1);
+            try device.copyH2D(arena.buf, iw_d.offset, std.mem.sliceAsBytes(tmp_w));
+        }
+
+        const idx_scale: f32 = 1.0 / @sqrt(@as(f32, @floatFromInt(M5Tp4.idx_nh * M5Tp4.idx_hd)));
+        for ([_]u32{ 65536, 131072 }) |ctx| {
+            const bm: u32 = 32;
+            const sc_a = abi.Hix2Mistral5DsaIdxScoresArgs{
+                .q_idx_va = iq_d.va,
+                .w_proj_va = iw_d.va,
+                .k_idx_cache_va = ik_d.va,
+                .scores_out_va = sc_d.va,
+                .q_start_ptr_va = 0,
+                .m_tokens = bm,
+                .n_heads = M5Tp4.idx_nh,
+                .head_dim = M5Tp4.idx_hd,
+                .scores_stride = ctx,
+                .scale = idx_scale,
+                .q_start_imm = ctx - bm,
+            };
+            const st_sc = try benchKernelList(device, q, sig, &pool, sys_freq, iters, &.{.{
+                .kern = k.dsa_idx_scores,
+                .grid = .{ (ctx + 63) / 64, (bm + 31) / 32, 1 },
+                .block = .{ 256, 1, 1 },
+                .args_bytes = std.mem.asBytes(&sc_a),
+            }});
+            var eb: [64]u8 = undefined;
+            try printLine(out, try std.fmt.bufPrint(&eb, "dsa_idx_scores bm={d} ctx={d}", .{ bm, ctx }), st_sc, try std.fmt.bufPrint(eb[32..], "(x16/512tok={d:.2}ms)", .{st_sc.avg_us * 16.0 / 1000.0}));
+
+            const tk_a = abi.Hix2Mistral5DsaIdxTopkArgs{
+                .scores_va = sc_d.va,
+                .topk_ids_va = tk_d.va,
+                .q_start_ptr_va = 0,
+                .m_tokens = bm,
+                .scores_stride = ctx,
+                .topk = M5Tp4.dsa_topk,
+                .q_start_imm = ctx - bm,
+            };
+            const st_tk = try benchKernelList(device, q, sig, &pool, sys_freq, iters, &.{.{
+                .kern = k.dsa_idx_topk,
+                .grid = .{ bm, 1, 1 },
+                .block = .{ 256, 1, 1 },
+                .args_bytes = std.mem.asBytes(&tk_a),
+            }});
+            try printLine(out, try std.fmt.bufPrint(&eb, "dsa_idx_topk   bm={d} ctx={d}", .{ bm, ctx }), st_tk, try std.fmt.bufPrint(eb[32..], "(x16/512tok={d:.2}ms)", .{st_tk.avg_us * 16.0 / 1000.0}));
+        }
+    }
+
+    // -----------------------------------------------------------------------
+    // 2) DSA MQA Prefill (M=512, 1024; n_qh=4, hd=256, topk=2048, ctx=131072)
+    // -----------------------------------------------------------------------
+    try out.print("\n[2. DSA MQA Sparse Prefill]\n", .{});
+    {
+        const mark = arena.mark();
+        defer arena.reset(mark);
+
+        const max_ctx: u32 = 131072;
+        const max_m: u32 = 1024;
+        const kc_d = try arena.alloc(max_ctx * M5Tp4.dsa_hd * 2, 256);
+        const vc_d = try arena.alloc(max_ctx * M5Tp4.dsa_hd * 2, 256);
+        const q_d = try arena.alloc(max_m * M5Tp4.dsa_qh * M5Tp4.dsa_hd * 2, 256);
+        const tk_d = try arena.alloc(max_m * M5Tp4.dsa_topk * 4, 256);
+        const out_d = try arena.alloc(max_m * M5Tp4.dsa_qh * M5Tp4.dsa_hd * 2, 256);
+
+        {
+            const tmp_tk = try allocator.alloc(i32, max_m * M5Tp4.dsa_topk);
+            defer allocator.free(tmp_tk);
+            for (0..max_m) |mi| {
+                for (0..M5Tp4.dsa_topk) |ki| {
+                    tmp_tk[mi * M5Tp4.dsa_topk + ki] = @intCast((ki * 61 + mi * 7) % (max_ctx - max_m));
+                }
+            }
+            try device.copyH2D(arena.buf, tk_d.offset, std.mem.sliceAsBytes(tmp_tk));
+        }
+
+        const attn_scale: f32 = 1.0 / @sqrt(@as(f32, @floatFromInt(M5Tp4.dsa_hd)));
+        for ([_]u32{ 512, 1024 }) |m| {
+            const pf_a = abi.Hix2Mistral5DsaMqaPrefillArgs{
+                .q_va = q_d.va,
+                .k_cache_va = kc_d.va,
+                .v_cache_va = vc_d.va,
+                .topk_ids_va = tk_d.va,
+                .out_va = out_d.va,
+                .m_tokens = m,
+                .q_start_pos = max_ctx - m,
+                .n_q_heads = M5Tp4.dsa_qh,
+                .head_dim = M5Tp4.dsa_hd,
+                .topk = M5Tp4.dsa_topk,
+                .scale = attn_scale,
+            };
+            const st = try benchKernelList(device, q, sig, &pool, sys_freq, iters, &.{.{
+                .kern = k.dsa_mqa_prefill,
+                .grid = .{ (M5Tp4.dsa_qh + 3) / 4, m, 1 },
+                .block = .{ 128, 1, 1 },
+                .args_bytes = std.mem.asBytes(&pf_a),
+            }});
+            var eb: [64]u8 = undefined;
+            try printLine(out, try std.fmt.bufPrint(&eb, "dsa_mqa_prefill m={d} h={d}", .{ m, M5Tp4.dsa_qh }), st, "");
+        }
+    }
+
+    // -----------------------------------------------------------------------
+    // 3) GDP Conv4+SiLU & Recurrence (M=512, 1024, 2048; n_heads=6)
+    // -----------------------------------------------------------------------
+    try out.print("\n[3. GDP Conv4+SiLU & 3-HH Recurrence]\n", .{});
+    {
+        const mark = arena.mark();
+        defer arena.reset(mark);
+
+        const max_m: u32 = 2048;
+        const q_ch = M5Tp4.gdp_heads * M5Tp4.gdp_dk; // 768
+        const k_ch = M5Tp4.gdp_heads * M5Tp4.gdp_nhh * M5Tp4.gdp_dk; // 2304
+        const v_ch = M5Tp4.gdp_heads * M5Tp4.gdp_nhh * M5Tp4.gdp_dv; // 1152
+
+        const q_d = try arena.alloc(max_m * q_ch * 2, 256);
+        const k_d = try arena.alloc(max_m * k_ch * 2, 256);
+        const v_d = try arena.alloc(max_m * v_ch * 2, 256);
+        const a_d = try arena.alloc(max_m * M5Tp4.gdp_heads * 2, 256);
+        const b_d = try arena.alloc(max_m * M5Tp4.gdp_heads * M5Tp4.gdp_nhh * 2, 256);
+        const z_d = try arena.alloc(max_m * M5Tp4.gdp_heads * M5Tp4.gdp_dv * 2, 256);
+        const out_d = try arena.alloc(max_m * M5Tp4.gdp_heads * M5Tp4.gdp_dv * 2, 256);
+        const cw_d = try arena.alloc(k_ch * 4 * 2, 256);
+        const cst_q_d = try arena.alloc(q_ch * 3 * 2, 256);
+        const cst_k_d = try arena.alloc(k_ch * 3 * 2, 256);
+        const cst_v_d = try arena.alloc(v_ch * 3 * 2, 256);
+        {
+            const zeros = try allocator.alloc(u16, k_ch * 3);
+            defer allocator.free(zeros);
+            @memset(zeros, 0);
+            try device.copyH2D(arena.buf, cst_q_d.offset, std.mem.sliceAsBytes(zeros[0 .. q_ch * 3]));
+            try device.copyH2D(arena.buf, cst_k_d.offset, std.mem.sliceAsBytes(zeros[0 .. k_ch * 3]));
+            try device.copyH2D(arena.buf, cst_v_d.offset, std.mem.sliceAsBytes(zeros[0 .. v_ch * 3]));
+        }
+        const alog_d = try arena.alloc(M5Tp4.gdp_heads * 4, 256);
+        const dtb_d = try arena.alloc(M5Tp4.gdp_heads * 4, 256);
+        const nw_d = try arena.alloc(M5Tp4.gdp_heads * M5Tp4.gdp_dv * 2, 256);
+        const st_d = try arena.alloc(M5Tp4.gdp_heads * M5Tp4.gdp_dv * M5Tp4.gdp_dk * 4, 256);
+        const q2_d = try arena.alloc(max_m * q_ch * 2, 256);
+        const k2_d = try arena.alloc(max_m * k_ch * 2, 256);
+        const v2_d = try arena.alloc(max_m * v_ch * 2, 256);
+        const qkn_d = try arena.alloc(max_m * M5Tp4.gdp_heads * 4 * M5Tp4.gdp_dk * 4, 256);
+        const meta_d = try arena.alloc(max_m * M5Tp4.gdp_heads * 16 * 4, 256);
+        const yraw_d = try arena.alloc(max_m * M5Tp4.gdp_heads * M5Tp4.gdp_dv * 4, 256);
+
+        for ([_]u32{ 512, 1024, 2048 }) |m| {
+            const cq = abi.Hix2Mistral5GdpConvArgs{ .qkv_io_va = q_d.va, .conv_w_va = cw_d.va, .conv_state_io_va = cst_q_d.va, .m_tokens = m, .channels = q_ch, .update_state = 1, .pad = 0 };
+            const ck = abi.Hix2Mistral5GdpConvArgs{ .qkv_io_va = k_d.va, .conv_w_va = cw_d.va, .conv_state_io_va = cst_k_d.va, .m_tokens = m, .channels = k_ch, .update_state = 1, .pad = 0 };
+            const cv = abi.Hix2Mistral5GdpConvArgs{ .qkv_io_va = v_d.va, .conv_w_va = cw_d.va, .conv_state_io_va = cst_v_d.va, .m_tokens = m, .channels = v_ch, .update_state = 1, .pad = 0 };
+            const st_conv = try benchKernelList(device, q, sig, &pool, sys_freq, iters, &.{
+                .{ .kern = k.gdp_conv4_silu, .grid = .{ (q_ch + 255) / 256, 1, 1 }, .block = .{ 256, 1, 1 }, .args_bytes = std.mem.asBytes(&cq) },
+                .{ .kern = k.gdp_conv4_silu, .grid = .{ (k_ch + 255) / 256, 1, 1 }, .block = .{ 256, 1, 1 }, .args_bytes = std.mem.asBytes(&ck) },
+                .{ .kern = k.gdp_conv4_silu, .grid = .{ (v_ch + 255) / 256, 1, 1 }, .block = .{ 256, 1, 1 }, .args_bytes = std.mem.asBytes(&cv) },
+            });
+            var eb: [64]u8 = undefined;
+            try printLine(out, try std.fmt.bufPrint(&eb, "gdp_conv4_silu (q+k+v) m={d}", .{m}), st_conv, "");
+
+            const c3 = abi.Hix2Mistral5GdpConv3Args{
+                .q_in_va = q_d.va, .k_in_va = k_d.va, .v_in_va = v_d.va,
+                .q_out_va = q2_d.va, .k_out_va = k2_d.va, .v_out_va = v2_d.va,
+                .q_w_va = cw_d.va, .k_w_va = cw_d.va, .v_w_va = cw_d.va,
+                .q_state_va = cst_q_d.va, .k_state_va = cst_k_d.va, .v_state_va = cst_v_d.va,
+                .m_tokens = m, .q_channels = q_ch, .k_channels = k_ch, .v_channels = v_ch,
+                .chunk_t = 32, .update_state = 1,
+            };
+            const max_ch: u32 = @max(q_ch, @max(k_ch, v_ch));
+            const st_conv2d = try benchKernelList(device, q, sig, &pool, sys_freq, iters, &.{
+                .{ .kern = k.gdp_conv4_silu_2d, .grid = .{ (max_ch + 511) / 512, (m + 31) / 32, 3 }, .block = .{ 256, 1, 1 }, .args_bytes = std.mem.asBytes(&c3) },
+                .{ .kern = k.gdp_conv_state_commit, .grid = .{ (max_ch + 511) / 512, 1, 3 }, .block = .{ 256, 1, 1 }, .args_bytes = std.mem.asBytes(&c3) },
+            });
+            try printLine(out, try std.fmt.bufPrint(&eb, "gdp_conv4_2d+commit m={d}", .{m}), st_conv2d, "");
+
+            const gs_a = abi.Hix2Mistral5GdpStepArgs{
+                .q_va = q_d.va,
+                .k_va = k_d.va,
+                .v_va = v_d.va,
+                .a_va = a_d.va,
+                .b_va = b_d.va,
+                .a_log_va = alog_d.va,
+                .dt_bias_va = dtb_d.va,
+                .z_va = z_d.va,
+                .norm_w_va = nw_d.va,
+                .state_io_va = st_d.va,
+                .out_va = out_d.va,
+                .m_tokens = m,
+                .num_heads = M5Tp4.gdp_heads,
+                .l2_eps = 1e-6,
+                .norm_eps = 1e-5,
+                .q_scale = 1.0 / @sqrt(@as(f32, 128.0)),
+                .update_state = 1,
+            };
+            const st_gdp = try benchKernelList(device, q, sig, &pool, sys_freq, @min(iters, 8), &.{.{
+                .kern = k.gdp_step,
+                .grid = .{ M5Tp4.gdp_heads, 1, 1 },
+                .block = .{ 128, 1, 1 },
+                .args_bytes = std.mem.asBytes(&gs_a),
+            }});
+            try printLine(out, try std.fmt.bufPrint(&eb, "gdp_step_f32 m={d} nh={d}", .{ m, M5Tp4.gdp_heads }), st_gdp, "");
+
+            const gp_a = abi.Hix2Mistral5GdpPrepArgs{
+                .q_conv_va = q2_d.va, .k_conv_va = k2_d.va, .a_va = a_d.va, .b_va = b_d.va,
+                .a_log_va = alog_d.va, .dt_bias_va = dtb_d.va,
+                .qk_norm_out_va = qkn_d.va, .meta_out_va = meta_d.va,
+                .m_tokens = m, .num_heads = M5Tp4.gdp_heads,
+                .l2_eps = 1e-6, .q_scale = 1.0 / @sqrt(@as(f32, 128.0)),
+            };
+            const gsp_a = abi.Hix2Mistral5GdpStepPrefillArgs{
+                .qk_norm_va = qkn_d.va, .meta_va = meta_d.va, .v_va = v2_d.va,
+                .state_io_va = st_d.va, .y_raw_va = yraw_d.va,
+                .m_tokens = m, .num_heads = M5Tp4.gdp_heads, .update_state = 1, .pad = 0,
+            };
+            const gng_a = abi.Hix2Mistral5GdpNormGateArgs{
+                .y_raw_va = yraw_d.va, .z_va = z_d.va, .norm_w_va = nw_d.va, .out_va = out_d.va,
+                .m_tokens = m, .num_heads = M5Tp4.gdp_heads, .norm_eps = 1e-5, .pad = 0,
+            };
+            const st_gdp_dv1 = try benchKernelList(device, q, sig, &pool, sys_freq, iters, &.{
+                .{ .kern = k.gdp_prefill_prep, .grid = .{ m, M5Tp4.gdp_heads, 1 }, .block = .{ 128, 1, 1 }, .args_bytes = std.mem.asBytes(&gp_a) },
+                .{ .kern = k.gdp_step_prefill, .grid = .{ M5Tp4.gdp_heads, 64, 1 }, .block = .{ 32, 1, 1 }, .args_bytes = std.mem.asBytes(&gsp_a) },
+                .{ .kern = k.gdp_norm_gate, .grid = .{ (m + 3) / 4, M5Tp4.gdp_heads, 1 }, .block = .{ 128, 1, 1 }, .args_bytes = std.mem.asBytes(&gng_a) },
+            });
+            try printLine(out, try std.fmt.bufPrint(&eb, "gdp_step_prefill_dv1 m={d}", .{m}), st_gdp_dv1, "");
+        }
+    }
+
+    // -----------------------------------------------------------------------
+    // 4) Routed MoE HI2 v6.2 (cid=18 SoA, E=512, top_k=10, L=768, E_hid_loc=1024)
+    // -----------------------------------------------------------------------
+    try out.print("\n[4. Routed MoE HI2 v6.2 (cid=18 SoA, E=512, top_k=10)]\n", .{});
+    {
+        const mark = arena.mark();
+        defer arena.reset(mark);
+
+        const max_m: u32 = 2048;
+        const max_pairs: u32 = max_m * M5Tp4.top_k;
+        const rids_d = try arena.alloc(max_pairs * 4, 256);
+        const sids_d = try arena.alloc((max_pairs + M5Tp4.n_exp * 64) * 4, 256);
+        const cinfo_d = try arena.alloc((max_pairs + M5Tp4.n_exp) * 8, 256);
+        const ncta_d = try arena.alloc(16, 256);
+        const xi8_d = try arena.alloc(max_pairs * M5Tp4.e_hid_loc, 256);
+        const xsc_d = try arena.alloc(max_pairs * 4, 256);
+        const w1out_d = try arena.alloc(max_pairs * M5Tp4.e_hid_loc * 2, 256);
+        const w2out_d = try arena.alloc(max_pairs * M5Tp4.l_lat * 2, 256);
+
+        // Deterministic diverse routing across all 512 experts
+        {
+            const tmp_r = try allocator.alloc(u32, max_pairs);
+            defer allocator.free(tmp_r);
+            var rng: u64 = 0x9E3779B97F4A7C15;
+            for (0..max_m) |t| {
+                for (0..M5Tp4.top_k) |ki| {
+                    rng = rng *% 6364136223846793005 +% 1442695040888963407;
+                    tmp_r[t * M5Tp4.top_k + ki] = @intCast(((rng >> 32) +% ki * 53) % M5Tp4.n_exp);
+                }
+            }
+            try device.copyH2D(arena.buf, rids_d.offset, std.mem.sliceAsBytes(tmp_r));
+        }
+
+        const w1_blob = try fillSyntheticSoaBlob(allocator, M5Tp4.n_exp, M5Tp4.e_hid_loc, M5Tp4.l_lat, 18, 30, 501);
+        defer allocator.free(w1_blob);
+        const w1_up = try uploadHi2Descs(allocator, device, &arena, w1_blob);
+
+        const w2_blob = try fillSyntheticSoaBlob(allocator, M5Tp4.n_exp, M5Tp4.l_lat, M5Tp4.e_hid_loc, 18, 30, 502);
+        defer allocator.free(w2_blob);
+        const w2_up = try uploadHi2Descs(allocator, device, &arena, w2_blob);
+
+        // Compare unfused (clamped_relu2 + v5_fwht_quant) vs fused (clamped_relu2_fwht)
+        for ([_]u32{ 512, 1024, 2048 }) |m| {
+            const pairs = m * M5Tp4.top_k;
+            const act_u = abi.Hix2Mistral5ActArgs{
+                .x_va = w1out_d.va,
+                .out_va = w1out_d.va,
+                .n_elems = pairs * M5Tp4.e_hid_loc,
+                .clamp_scale = 16.0,
+            };
+            const qa_u = abi.Hix2FwhtQuantI8Args{
+                .x_va = w1out_d.va,
+                .inv_col_scale_va = 0,
+                .experts_desc_va = 0,
+                .router_ids_va = 0,
+                .out_i8_va = xi8_d.va,
+                .out_sc_va = xsc_d.va,
+                .n_rows = pairs,
+                .x_src_div = 1,
+                .expert_mod = 0,
+                .k_cols = M5Tp4.e_hid_loc,
+                .rot_in = 128,
+                .swiglu_mode = 0,
+                .gate_cap = 16.0,
+                .up_cap = 0.0,
+                .col_off = 0,
+                .seed = 0,
+            };
+            const st_unfused = try benchKernelList(device, q, sig, &pool, sys_freq, iters, &.{
+                .{ .kern = k.clamped_relu2, .grid = .{ (act_u.n_elems + 255) / 256, 1, 1 }, .block = .{ 256, 1, 1 }, .args_bytes = std.mem.asBytes(&act_u) },
+                .{ .kern = k.v5_fwht_quant.?, .grid = .{ pairs, 1, 1 }, .block = .{ 256, 1, 1 }, .args_bytes = std.mem.asBytes(&qa_u) },
+            });
+            const st_fused = try benchKernelList(device, q, sig, &pool, sys_freq, iters, &.{
+                .{ .kern = k.clamped_relu2_fwht, .grid = .{ pairs, 1, 1 }, .block = .{ 256, 1, 1 }, .args_bytes = std.mem.asBytes(&qa_u) },
+            });
+            var eb: [64]u8 = undefined;
+            try printLine(out, try std.fmt.bufPrint(&eb, "relu2+fwht unfused pairs={d}", .{pairs}), st_unfused, "");
+            try printLine(out, try std.fmt.bufPrint(&eb, "relu2+fwht fused   pairs={d}", .{pairs}), st_fused, "");
+        }
+
+        const is_rdna2 = g.gfx_target < 110000;
+        const bm32_nt: u32 = if (is_rdna2) 64 else 128;
+        for ([_]u32{ 512, 1024, 2048 }) |m| {
+            const pairs = m * M5Tp4.top_k;
+            const variants = [_]struct { label: []const u8, tile_bm: u32, kern: hal.KernelDesc, grid_x_mul: u32, nt: u32 }{
+                .{ .label = "bm16", .tile_bm = 16, .kern = k.v6_gemm_a8_bm16.?, .grid_x_mul = 1, .nt = 64 },
+                .{ .label = "bm32", .tile_bm = 32, .kern = k.v6_gemm_a8.?, .grid_x_mul = 1, .nt = bm32_nt },
+                .{ .label = "bm64", .tile_bm = 64, .kern = k.v6_gemm_a8_bm64.?, .grid_x_mul = 1, .nt = 128 },
+                .{ .label = "cid18", .tile_bm = 64, .kern = k.v6_gemm_a8_bm64_bn128_cid18.?, .grid_x_mul = 2, .nt = 256 },
+            };
+            for (variants) |v| {
+                const sa = abi.Hix2MoeSortTilesArgs{
+                    .router_ids_va = rids_d.va,
+                    .sorted_ids_va = sids_d.va,
+                    .cta_info_va = cinfo_d.va,
+                    .num_ctas_va = ncta_d.va,
+                    .m_tokens = m,
+                    .top_k = M5Tp4.top_k,
+                    .expert_mod = M5Tp4.n_exp,
+                    .tile_bm = v.tile_bm,
+                };
+                const max_ctas: u32 = @min(pairs, M5Tp4.n_exp) + (pairs + v.tile_bm - 1) / v.tile_bm;
+                const mm1 = abi.Hix2V5GemmA8Args{
+                    .x_i8_va = xi8_d.va,
+                    .x_sc_va = xsc_d.va,
+                    .sorted_ids_va = sids_d.va,
+                    .cta_info_va = cinfo_d.va,
+                    .num_ctas_va = ncta_d.va,
+                    .descs_va = w1_up.desc_va,
+                    .out_va = w1out_d.va,
+                    .pairs = pairs,
+                    .x_src_div = M5Tp4.top_k,
+                    .out_stride = M5Tp4.e_hid_loc,
+                    .expert_mod = M5Tp4.n_exp,
+                    .out_f32 = 0,
+                    .split_k = 0,
+                };
+                const mm2 = abi.Hix2V5GemmA8Args{
+                    .x_i8_va = xi8_d.va,
+                    .x_sc_va = xsc_d.va,
+                    .sorted_ids_va = sids_d.va,
+                    .cta_info_va = cinfo_d.va,
+                    .num_ctas_va = ncta_d.va,
+                    .descs_va = w2_up.desc_va,
+                    .out_va = w2out_d.va,
+                    .pairs = pairs,
+                    .x_src_div = 1,
+                    .out_stride = M5Tp4.l_lat,
+                    .expert_mod = M5Tp4.n_exp,
+                    .out_f32 = 0,
+                    .split_k = 0,
+                };
+                const g1: [3]u32 = if (v.grid_x_mul == 2)
+                    .{ (M5Tp4.e_hid_loc + 127) / 128, max_ctas, 1 }
+                else
+                    .{ max_ctas, (M5Tp4.e_hid_loc + 15) / 16, 1 };
+                const g2: [3]u32 = if (v.grid_x_mul == 2)
+                    .{ (M5Tp4.l_lat + 127) / 128, max_ctas, 1 }
+                else
+                    .{ max_ctas, (M5Tp4.l_lat + 15) / 16, 1 };
+                const st_moe = try benchKernelList(device, q, sig, &pool, sys_freq, iters, &.{
+                    .{ .kern = k.qwen4_moe_sort_tiles_1cta.?, .grid = .{ 1, 1, 1 }, .block = .{ 256, 1, 1 }, .args_bytes = std.mem.asBytes(&sa) },
+                    .{ .kern = v.kern, .grid = g1, .block = .{ v.nt, 1, 1 }, .args_bytes = std.mem.asBytes(&mm1) },
+                    .{ .kern = v.kern, .grid = g2, .block = .{ v.nt, 1, 1 }, .args_bytes = std.mem.asBytes(&mm2) },
+                });
+                var eb: [64]u8 = undefined;
+                try printLine(out, try std.fmt.bufPrint(&eb, "moe_hi2 m={d} {s}", .{ m, v.label }), st_moe, try std.fmt.bufPrint(eb[32..], "(per_tok={d:.2}us)", .{st_moe.avg_us / @as(f64, @floatFromInt(m))}));
+            }
+        }
+    }
+
+    const total_s = @as(f64, @floatFromInt(nowNs() - t_all0)) / 1.0e9;
+    try out.print("\n[PASS] mistral5-kernels complete in {d:.2} s\n", .{total_s});
+    try out.flush();
+}

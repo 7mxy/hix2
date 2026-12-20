@@ -247,8 +247,9 @@ def run_suite(args: argparse.Namespace) -> Dict[str, Any]:
         for name, target_p, dec_n, use_needle in [
             ("16k", 16384, 256, False),
             ("64k", 65536, 256, False),
-            ("128k_needle", 130400, 32, True),
-            ("256k_needle", 261000, 32, True),
+            ("128k_needle", 130400, 256, True),
+            ("200k_needle", 203800, 256, True),
+            ("256k_needle", 261000, 256, True),
         ]:
             if target_p > args.max_ctx:
                 results["long_ctx"][name] = {

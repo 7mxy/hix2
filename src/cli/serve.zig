@@ -1599,6 +1599,10 @@ pub fn runMistral5Serve(opts: Mistral5ServeOpts, out: anytype) !void {
         });
         return error.InvalidArgs;
     }
+    if (c.speculator_mode != .auto and c.speculator_mode != .mtp and c.speculator_mode != .none) {
+        try out.print("Error: --speculator {s} is not supported for mistral5 (use auto, mtp, or none)\n", .{@tagName(c.speculator_mode)});
+        return error.UnsupportedSpeculator;
+    }
     const info = try mistral5_weights.readPackVramInfo(c.allocator, pfp, c.tp_world);
     const want_mtp: bool = (c.speculator_mode == .auto or c.speculator_mode == .mtp) and info.has_mtp;
     if (c.speculator_mode == .mtp and !info.has_mtp) {
@@ -1606,11 +1610,12 @@ pub fn runMistral5Serve(opts: Mistral5ServeOpts, out: anytype) !void {
         return error.MissingMtpWeights;
     }
     const m5_max_seq: u32 = @intCast(c.max_seq_len_opt orelse @min(@as(usize, 131_072), info.mc.max_position_embeddings));
-    const m5_chunk: u32 = @intCast(std.math.clamp(
-        if (c.tp_world >= 4) @as(u32, 512) else @as(u32, 256),
-        64,
-        512,
-    ));
+    const m5_chunk_default: u32 = if (c.tp_world >= 4) 2048 else 512;
+    const m5_chunk_raw: u32 = if (std.c.getenv("HIX2_M5_CHUNK")) |raw|
+        std.fmt.parseInt(u32, std.mem.sliceTo(raw, 0), 10) catch m5_chunk_default
+    else
+        m5_chunk_default;
+    const m5_chunk: u32 = @intCast(std.math.clamp(m5_chunk_raw, 64, 2048));
     const mtp_swap_order = if (std.c.getenv("HIX2_MTP_SWAP_ORDER")) |raw|
         !std.mem.eql(u8, std.mem.sliceTo(raw, 0), "0")
     else
@@ -1628,7 +1633,16 @@ pub fn runMistral5Serve(opts: Mistral5ServeOpts, out: anytype) !void {
     for (0..c.tp_world) |ri| min_vram = @min(min_vram, c.topo.gpus[ri].vram_bytes);
     const budget: u64 = @intFromFloat(@as(f64, @floatFromInt(min_vram)) * std.math.clamp(c.gpu_mem_util, 0.10, 0.98));
     while (ecfg.max_active_seqs > 1 and mistral5_engine.estimateVramBreakdown(&info, ecfg, c.tp_world).total_bytes > budget) {
-        ecfg.max_active_seqs -= 1;
+        if (ecfg.max_chunk > 512 and c.tp_world >= 4 and std.c.getenv("HIX2_M5_CHUNK") == null) {
+            ecfg.max_chunk /= 2;
+        } else {
+            ecfg.max_active_seqs -= 1;
+        }
+    }
+    while (ecfg.max_chunk > 512 and std.c.getenv("HIX2_M5_CHUNK") == null and
+        mistral5_engine.estimateVramBreakdown(&info, ecfg, c.tp_world).total_bytes > budget)
+    {
+        ecfg.max_chunk /= 2;
     }
     const br = mistral5_engine.estimateVramBreakdown(&info, ecfg, c.tp_world);
     if (br.total_bytes > budget) {

@@ -16,6 +16,7 @@ const mm = @import("../../server/multimodal_decode.zig");
 const runner_mod = @import("runner.zig");
 const types = @import("types.zig");
 const weights_mod = @import("weights.zig");
+const prof_mod = @import("../../sched/prof.zig");
 
 pub const max_batch_slots: usize = 8;
 
@@ -81,30 +82,41 @@ pub fn estimateScratchBytes(
     const l_lat: u64 = mc.moe_latent_dim;
     const n_exp: u64 = mc.n_routed_experts;
     const vocab_loc: u64 = mc.vocab_size / tp_world;
-    const max_i8_k: u64 = @max(H, @max(d_dense_loc, @max(dsa_qh * hd, @max(e_hid_loc, l_lat))));
+    const max_i8_k: u64 = @max(H, @max(d_dense_loc, @max(dsa_qh * hd, @max(mc.shared_expert_intermediate_size / tp_world, @max(gdp_h * 64, l_lat)))));
+    const moe_i8_k: u64 = @max(l_lat, e_hid_loc);
     const max_logits: u64 = 16;
+    const dsa_dec_m: u64 = @min(m, 16);
 
-    const raw: u64 =
+    const perm_raw: u64 =
         m * 4 +
         m * S * H * 2 +
         m * H * 2 +
         m * H * 2 +
         m * @max(d_dense_loc, mc.shared_expert_intermediate_size / tp_world) * 2 +
-        m * top_k * max_i8_k +
+        @max(m * max_i8_k, m * top_k * moe_i8_k) +
         m * top_k * 4 +
+        m * H * 2 +
+        m * H * 2 +
+        max_logits * (H * 2 + vocab_loc * 4 + 64 * 8 + 16) +
+        (m + 1) * 3 * H * 2 +
+        4 * 1024 * 1024;
+    const gdp_raw: u64 =
         m * gdp_h * (128 + 3 * 128 + 3 * 64 + 64 + 1 + 3 + 64) * 2 +
+        m * gdp_h * (128 * 2 + 3 * 128 * 2 + 3 * 64 * 2 + 4 * 128 * 4 + 16 * 4 + 64 * 4) +
+        4096;
+    const dsa_raw: u64 =
         m * (dsa_qh * hd * 2 + hd * 2 + hd * 2 + mc.dsa_n_heads * mc.dsa_head_dim * 2 + mc.dsa_head_dim * 2 + mc.dsa_n_heads * 2) +
         32 * @as(u64, max_seq_len) * 4 +
         m * mc.dsa_topk * 4 +
-        m * dsa_qh * 16 * hd * 4 +
-        m * dsa_qh * 16 * 4 +
+        dsa_dec_m * dsa_qh * 16 * hd * 4 +
+        dsa_dec_m * dsa_qh * 16 * 4 +
         m * dsa_qh * hd * 2 +
-        m * (n_exp * 2 + top_k * 4 + top_k * 4 + top_k * e_hid_loc * 2 + top_k * l_lat * 2 + l_lat * 2 + H * 2 + H * 2) +
+        4096;
+    const moe_raw: u64 =
+        m * (n_exp * 2 + top_k * 4 + top_k * 4 + top_k * e_hid_loc * 2 + top_k * l_lat * 2 + l_lat * 2) +
         (m * top_k + n_exp * 32 + 64) * 16 +
-        max_logits * (H * 2 + vocab_loc * 4 + 64 * 8 + 16) +
-        (m + 1) * 3 * H * 2 +
-        4 * 1024 * 1024 +
-        16 * 1024 * 1024;
+        4096;
+    const raw: u64 = perm_raw + @max(gdp_raw, @max(dsa_raw, moe_raw)) + 8 * 1024 * 1024;
     return std.mem.alignForward(u64, raw, 4096);
 }
 
@@ -144,6 +156,7 @@ const Slot = struct {
     generated_count: usize = 0,
     pending_tok: u32 = 0,
     has_draft: bool = false,
+    mtp_kv_valid: bool = true,
     draft_tok: u32 = 0,
 };
 
@@ -166,6 +179,7 @@ pub const Mistral5Engine = struct {
     total_requests_cancelled: u64 = 0,
     total_mtp_drafted: u64 = 0,
     total_mtp_accepted: u64 = 0,
+    prof: ?*prof_mod.ProfSession = null,
 
     pub fn initFromPack(
         allocator: std.mem.Allocator,
@@ -235,10 +249,20 @@ pub const Mistral5Engine = struct {
             .active_mtp = cfg.use_mtp and (rn.ranks[0].w.mtp != null),
         };
         if (info.mc.eos_token_id) |eid| eng.eos.set(&.{eid});
+        const prof_mode = prof_mod.parseProfModeEnv();
+        if (prof_mode != .off) {
+            if (prof_mod.ProfSession.init(allocator, device, eng.rn.ranks[0].q, prof_mode)) |p| {
+                eng.prof = p;
+            } else |_| {}
+        }
         return eng;
     }
 
     pub fn deinit(self: *Mistral5Engine) void {
+        if (self.prof) |p| {
+            p.deinit(true);
+            self.prof = null;
+        }
         for (self.waiting.items) |wr| {
             self.allocator.free(wr.prompt_tokens);
         }
@@ -307,6 +331,7 @@ pub const Mistral5Engine = struct {
             sl.generated_count = 0;
             sl.pending_tok = 0;
             sl.has_draft = false;
+            sl.mtp_kv_valid = true;
             sl.draft_tok = 0;
         }
     }
@@ -322,9 +347,9 @@ pub const Mistral5Engine = struct {
         return self.rn.sampleStepTokenHost(row_idx, sl.sampling, randU01(sl));
     }
 
-    fn runPrefillChunk(self: *Mistral5Engine, sl: *Slot) !void {
+    fn runPrefillChunk(self: *Mistral5Engine, sl: *Slot, chunk_cap: u32) !void {
         const rem = sl.prompt_len - sl.processed_pos;
-        const chunk: usize = @min(@as(usize, self.cfg.max_chunk), rem);
+        const chunk: usize = @min(@as(usize, @min(self.cfg.max_chunk, chunk_cap)), rem);
         const start_pos: u32 = @intCast(sl.processed_pos);
         const is_last = (sl.processed_pos + chunk == sl.prompt_len);
         const want_logits = is_last and (sl.sampling.max_tokens > 0);
@@ -332,6 +357,9 @@ pub const Mistral5Engine = struct {
 
         const seqs = [_]*types.SeqSlot{&sl.seq};
         const tps = [_][]const u32{toks};
+        const t0_ns: u64 = if (self.prof != null) prof_mod.nowMonotonicNs() else 0;
+        if (self.prof) |p| p.beginKernelTraceStep();
+        errdefer if (self.prof) |p| p.endKernelTraceStep(self.rn.ranks[0].dev_idx, false);
         try self.rn.forwardTokens(&seqs, &tps, false, want_logits, null);
 
         var y0: u32 = 0;
@@ -339,6 +367,10 @@ pub const Mistral5Engine = struct {
             y0 = try self.sampleSingleRow(sl, 0);
         } else {
             try self.rn.syncAll();
+        }
+        if (self.prof) |p| {
+            p.endKernelTraceStep(self.rn.ranks[0].dev_idx, true);
+            p.recordStepEx(prof_mod.nowMonotonicNs() -| t0_ns, 0, 0, 1, chunk, false, false, false, 0);
         }
 
         // Populate MTP DSA KV cache across the prompt chunk when MTP is enabled
@@ -399,6 +431,9 @@ pub const Mistral5Engine = struct {
         const seqs = [_]*types.SeqSlot{&sl.seq};
         const tps = [_][]const u32{&pair};
 
+        const t0_ns: u64 = if (self.prof != null) prof_mod.nowMonotonicNs() else 0;
+        if (self.prof) |p| p.beginKernelTraceStep();
+        errdefer if (self.prof) |p| p.endKernelTraceStep(self.rn.ranks[0].dev_idx, false);
         try self.rn.forwardTokens(&seqs, &tps, true, true, &capture_sink);
 
         var targets: [2]u32 = undefined;
@@ -437,6 +472,10 @@ pub const Mistral5Engine = struct {
                 sl.has_draft = true;
             }
         }
+        if (self.prof) |p| {
+            p.endKernelTraceStep(self.rn.ranks[0].dev_idx, true);
+            p.recordStepEx(prof_mod.nowMonotonicNs() -| t0_ns, 0, 1, 0, 0, false, capture_sink.replayed, false, 0);
+        }
     }
 
     fn runDecodeBatch(self: *Mistral5Engine, dec: []const *Slot) !void {
@@ -461,6 +500,9 @@ pub const Mistral5Engine = struct {
             }
         }
 
+        const t0_ns: u64 = if (self.prof != null) prof_mod.nowMonotonicNs() else 0;
+        if (self.prof) |p| p.beginKernelTraceStep();
+        errdefer if (self.prof) |p| p.endKernelTraceStep(self.rn.ranks[0].dev_idx, false);
         try self.rn.forwardTokens(seq_ptrs[0..n], tok_slices[0..n], true, true, &capture_sink);
 
         var out_toks: [max_batch_slots]u32 = @splat(0);
@@ -471,6 +513,10 @@ pub const Mistral5Engine = struct {
                 out_toks[i] = try self.sampleSingleRow(sl, @intCast(i));
             }
         }
+        if (self.prof) |p| {
+            p.endKernelTraceStep(self.rn.ranks[0].dev_idx, true);
+            p.recordStepEx(prof_mod.nowMonotonicNs() -| t0_ns, 0, n, 0, 0, false, capture_sink.replayed, false, 0);
+        }
         self.total_decode_steps += 1;
 
         for (dec, 0..) |sl, i| {
@@ -479,12 +525,13 @@ pub const Mistral5Engine = struct {
             sl.processed_pos += 1;
             const nxt = out_toks[i];
             sl.pending_tok = nxt;
-            if (self.active_mtp and n == 1 and sl.sampling.temperature <= 0.0 and sl.processed_pos + 2 < self.cfg.max_seq_len) {
+            if (self.active_mtp and n == 1 and sl.mtp_kv_valid and sl.sampling.temperature <= 0.0 and sl.processed_pos + 2 < self.cfg.max_seq_len) {
                 // Keep MTP KV synchronized when single-seq greedy becomes eligible
                 sl.draft_tok = try self.rn.forwardMtpDraftStep(&sl.seq, 0, nxt, old_pos, false);
                 sl.has_draft = true;
             } else {
                 sl.has_draft = false;
+                sl.mtp_kv_valid = false;
             }
             try self.emitToken(sl, nxt);
         }
@@ -565,7 +612,8 @@ pub const Mistral5Engine = struct {
             }
             self.prefer_prefill = (pf_slot != null);
         } else if (pf_slot) |pf| {
-            try self.runPrefillChunk(pf);
+            const chunk_cap: u32 = if (n_dec > 0) @min(self.cfg.max_chunk, 512) else self.cfg.max_chunk;
+            try self.runPrefillChunk(pf, chunk_cap);
             self.prefer_prefill = false;
         }
         return self.hasActiveWork();
@@ -627,6 +675,15 @@ pub const Mistral5Engine = struct {
 
     pub fn setEosTokens(self: *Mistral5Engine, ids: []const u32) void {
         self.eos.set(ids);
+    }
+
+    pub fn formatProfileJson(self: *const Mistral5Engine, allocator: std.mem.Allocator) !?[]u8 {
+        const p = self.prof orelse return null;
+        return try p.formatJsonAlloc(allocator);
+    }
+
+    pub fn profSessionOpaque(self: *const Mistral5Engine) ?*anyopaque {
+        return if (self.prof) |p| @ptrCast(p) else null;
     }
 
     pub fn backend(self: *Mistral5Engine) backend_mod.EngineBackend {

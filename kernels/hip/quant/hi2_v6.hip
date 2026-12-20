@@ -1222,6 +1222,7 @@ template <int V6_KIND>
 __device__ __forceinline__ void v6_gemm_a8_bm64_bn128_impl(Hix2V5GemmA8Args args) {
     constexpr bool IS_PLAIN8_SOA = (V6_KIND == 1);
     constexpr bool IS_CID9_SOA = (V6_KIND == 2);
+    constexpr bool IS_CID18_SOA = (V6_KIND == 3);
     constexpr bool IS_SOA_SPEC = (V6_KIND != 0);
     const bool is_routed = (args.cta_info_va != 0ull);
     uint32_t nb = static_cast<uint32_t>(blockIdx.x);
@@ -1290,6 +1291,8 @@ __device__ __forceinline__ void v6_gemm_a8_bm64_bn128_impl(Hix2V5GemmA8Args args
         if ((desc->flags & HIX2_HI2V6_FLAG_SOA) == 0u || desc->uniform_cid != 23) return;
     } else if constexpr (IS_CID9_SOA) {
         if ((desc->flags & HIX2_HI2V6_FLAG_SOA) == 0u || desc->uniform_cid != 9) return;
+    } else if constexpr (IS_CID18_SOA) {
+        if ((desc->flags & HIX2_HI2V6_FLAG_SOA) == 0u || desc->uniform_cid != 18) return;
     } else {
         if ((desc->flags & HIX2_HI2V6_FLAG_SOA) != 0u) return;
     }
@@ -1762,14 +1765,19 @@ __device__ __forceinline__ void v6_gemm_a8_bm64_bn128_impl(Hix2V5GemmA8Args args
         const bool vec4_ok = (hix2_readfirst_u32(
             (((reinterpret_cast<uintptr_t>(codes) & 15ull) == 0ull) && ((n_kt & 3) == 0)) ? 1u : 0u) != 0u);
         const uint32_t n_kt_u = static_cast<uint32_t>(n_kt);
-        G_CPTR(uint32_t) rt_code_base = codes + static_cast<size_t>(rt_w) * (IS_CID9_SOA ? 32ull : 64ull) * static_cast<size_t>(n_kt);
+        G_CPTR(uint32_t) rt_code_base = codes + static_cast<size_t>(rt_w) * (IS_CID9_SOA ? 32ull : (IS_CID18_SOA ? 30ull : 64ull)) * static_cast<size_t>(n_kt);
 
         struct V6SoaBuf8 {
             v4u32 v00, v01, v10, v11;
         };
 
+        V6Pre20_18 pre_cid18_soa{};
+        if constexpr (IS_CID18_SOA) {
+            pre_cid18_soa.init(lane);
+        }
+
         auto load_soa_regs_8 = [&](int kt_base, int n_tiles_load, V6SoaBuf8& b) __attribute__((always_inline)) {
-            if constexpr (IS_CID9_SOA) {
+            if constexpr (IS_CID9_SOA || IS_CID18_SOA) {
                 if (w_live) {
                     uint32_t ln = lane;
                     asm volatile("" : "+v"(ln));
@@ -1777,17 +1785,31 @@ __device__ __forceinline__ void v6_gemm_a8_bm64_bn128_impl(Hix2V5GemmA8Args args
                     const uint32_t r = ln & 15u;
                     const int kt_off = static_cast<int>(kt_half) * 4;
                     G_CPTR(uint32_t) base_p = rt_code_base + r * n_kt_u + static_cast<uint32_t>(kt_base + kt_off);
-                    G_CPTR(uint32_t) fbase_p = base_p + 16u * n_kt_u;
-                    b.v00 = v4u32{
-                        (kt_off + 0 < n_tiles_load) ? base_p[0] : 0u,
-                        (kt_off + 1 < n_tiles_load) ? base_p[1] : 0u,
-                        (kt_off + 2 < n_tiles_load) ? base_p[2] : 0u,
-                        (kt_off + 3 < n_tiles_load) ? base_p[3] : 0u};
-                    b.v01 = v4u32{
-                        (kt_off + 0 < n_tiles_load) ? fbase_p[0] : 0u,
-                        (kt_off + 1 < n_tiles_load) ? fbase_p[1] : 0u,
-                        (kt_off + 2 < n_tiles_load) ? fbase_p[2] : 0u,
-                        (kt_off + 3 < n_tiles_load) ? fbase_p[3] : 0u};
+                    G_CPTR(uint32_t) fbase_p = base_p + (IS_CID18_SOA ? 14u : 16u) * n_kt_u;
+                    if constexpr (IS_CID18_SOA) {
+                        const bool r14 = (r < 14u);
+                        b.v00 = v4u32{
+                            (r14 && kt_off + 0 < n_tiles_load) ? base_p[0] : 0u,
+                            (r14 && kt_off + 1 < n_tiles_load) ? base_p[1] : 0u,
+                            (r14 && kt_off + 2 < n_tiles_load) ? base_p[2] : 0u,
+                            (r14 && kt_off + 3 < n_tiles_load) ? base_p[3] : 0u};
+                        b.v01 = v4u32{
+                            (kt_off + 0 < n_tiles_load) ? fbase_p[0] : 0u,
+                            (kt_off + 1 < n_tiles_load) ? fbase_p[1] : 0u,
+                            (kt_off + 2 < n_tiles_load) ? fbase_p[2] : 0u,
+                            (kt_off + 3 < n_tiles_load) ? fbase_p[3] : 0u};
+                    } else {
+                        b.v00 = v4u32{
+                            (kt_off + 0 < n_tiles_load) ? base_p[0] : 0u,
+                            (kt_off + 1 < n_tiles_load) ? base_p[1] : 0u,
+                            (kt_off + 2 < n_tiles_load) ? base_p[2] : 0u,
+                            (kt_off + 3 < n_tiles_load) ? base_p[3] : 0u};
+                        b.v01 = v4u32{
+                            (kt_off + 0 < n_tiles_load) ? fbase_p[0] : 0u,
+                            (kt_off + 1 < n_tiles_load) ? fbase_p[1] : 0u,
+                            (kt_off + 2 < n_tiles_load) ? fbase_p[2] : 0u,
+                            (kt_off + 3 < n_tiles_load) ? fbase_p[3] : 0u};
+                    }
                 }
             } else {
                 if (w_live) {
@@ -1818,6 +1840,12 @@ __device__ __forceinline__ void v6_gemm_a8_bm64_bn128_impl(Hix2V5GemmA8Args args
                 G_CPTR(uint32_t) __restrict__ base_p = rt_code_base + r * n_kt_u + static_cast<uint32_t>(kt_base) + kt_half * 4u;
                 b.v00 = *reinterpret_cast<G_CPTR(v4u32) __restrict__>(base_p);
                 b.v01 = *reinterpret_cast<G_CPTR(v4u32) __restrict__>(base_p + 16u * n_kt_u);
+            } else if constexpr (IS_CID18_SOA) {
+                const uint32_t kt_half = ln >> 4;
+                const uint32_t r = ln & 15u;
+                G_CPTR(uint32_t) __restrict__ base_p = rt_code_base + r * n_kt_u + static_cast<uint32_t>(kt_base) + kt_half * 4u;
+                b.v00 = (r < 14u) ? *reinterpret_cast<G_CPTR(v4u32) __restrict__>(base_p) : v4u32{0u, 0u, 0u, 0u};
+                b.v01 = *reinterpret_cast<G_CPTR(v4u32) __restrict__>(base_p + 14u * n_kt_u);
             } else {
                 const uint32_t iter_stride = 32u * n_kt_u;
                 G_CPTR(uint32_t) __restrict__ base_p = rt_code_base + ln * n_kt_u + static_cast<uint32_t>(kt_base);
@@ -1835,6 +1863,34 @@ __device__ __forceinline__ void v6_gemm_a8_bm64_bn128_impl(Hix2V5GemmA8Args args
                     make_uint4(b.v00[0], b.v00[1], b.v00[2], b.v00[3]),
                     make_uint4(b.v01[0], b.v01[1], b.v01[2], b.v01[3]),
                     ln, static_cast<int>(ln >> 4) * 16, wave * 16 + static_cast<int>(ln & 15u), lds_w);
+            } else if constexpr (IS_CID18_SOA) {
+                const int dec_row_base = wave * 16 + static_cast<int>(ln >> 1);
+                const int dec_kw_lane = static_cast<int>((ln & 1u) * 2u);
+                const bool dec_h = (ln & 1u) != 0u;
+                const uint32_t dec_k0 = dec_h ? 0xBE79B1u : 0x9C08B7u;
+                const uint32_t dec_k1 = dec_h ? 0x93FDEDu : 0x21C301u;
+                const uint32_t a1 = kHix2V6Cid18Lut[1];
+                const uint32_t b1 = kHix2V6Cid18Lut[3];
+                #pragma unroll
+                for (int k_sub = 0; k_sub < 4; ++k_sub) {
+                    const uint32_t b0_k = b.v00[k_sub];
+                    const uint32_t b1_k = b.v01[k_sub];
+                    const uint32_t t0 = __shfl(b0_k, static_cast<int>(ln));
+                    const uint32_t t1 = __shfl(b1_k, static_cast<int>(ln - 14u));
+                    const uint32_t wl_lo = (ln < 14u) ? t0 : t1;
+                    const uint32_t u0 = __shfl(b0_k, static_cast<int>(ln + 16u));
+                    const uint32_t u1 = __shfl(b1_k, static_cast<int>(ln + 2u));
+                    const uint32_t wl_hi = (ln < 14u) ? u0 : u1;
+                    uint32_t wa, wb, fr, q0, q1;
+                    pre_cid18_soa.shfl_single(false, wl_lo, wa, wb, fr);
+                    pre_cid18_soa.decode_from_shfl_luts(false, wa, wb, fr, dec_k0, dec_k1, 0u, 0u, 0u, 0u, a1, b1, q0, q1);
+                    lds_w[k_sub * 4 + dec_kw_lane + 0][dec_row_base] = q0;
+                    lds_w[k_sub * 4 + dec_kw_lane + 1][dec_row_base] = q1;
+                    pre_cid18_soa.shfl_single(false, wl_hi, wa, wb, fr);
+                    pre_cid18_soa.decode_from_shfl_luts(false, wa, wb, fr, dec_k0, dec_k1, 0u, 0u, 0u, 0u, a1, b1, q0, q1);
+                    lds_w[(k_sub + 4) * 4 + dec_kw_lane + 0][dec_row_base] = q0;
+                    lds_w[(k_sub + 4) * 4 + dec_kw_lane + 1][dec_row_base] = q1;
+                }
             } else {
                 const int row0 = wave * 16 + static_cast<int>(ln >> 2);
                 const int row1 = row0 + 8;

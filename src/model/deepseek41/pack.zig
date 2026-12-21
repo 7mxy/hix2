@@ -79,7 +79,7 @@ fn collectCheckpoint(allocator: std.mem.Allocator, dir: *st_dir.SafetensorsDir) 
     var result = Checkpoint{ .names = std.StringHashMap(usize).init(allocator) };
     errdefer result.deinit(allocator);
     for (dir.shard_names.items, 0..) |name, idx| {
-        if (!std.mem.eql(u8, std.fs.path.basename(name), name) or !std.mem.endsWith(u8, name, ".safetensors")) return error.InvalidSafetensorsIndex;
+        if (!std.mem.eql(u8, std.fs.path.basename(name), name) or !std.mem.endsWith(u8, name, ".safetensors") or std.mem.indexOfScalar(u8, name, '\n') != null) return error.InvalidSafetensorsIndex;
         const file = try dir.openShard(idx);
         for (file.tensors) |tm| {
             if (dir.key_to_shard.get(tm.name) != idx) return error.InvalidSafetensorsIndex;
@@ -327,6 +327,13 @@ pub fn packDeepSeek41CheckpointAtomic(
         sidecar.* = try readSidecar(allocator, model_dir, file_name, 96 * 1024 * 1024);
         if (sidecar.*) |bytes| try metadata.append(allocator, .{ .name = meta_name, .bytes = bytes });
     }
+    var source_shards: std.Io.Writer.Allocating = .init(allocator);
+    defer source_shards.deinit();
+    for (dir.shard_names.items) |name| try source_shards.writer.print("{s}\n", .{name});
+    if (dir.mtp_file != null and !isIndexedShard(&dir, "mtp.safetensors")) {
+        try source_shards.writer.writeAll("mtp.safetensors\n");
+    }
+    try metadata.append(allocator, .{ .name = "meta.source_shards", .bytes = source_shards.written() });
     const src_id = try sourceId(allocator, &dir, metadata.items);
     if (model_pack.checkExistingPack(allocator, out_pack_path, flags, &src_id)) |existing| {
         if (std.meta.eql(existing.meta, pack_meta)) {
@@ -508,7 +515,7 @@ test "pack DeepSeek 1214 preserves native mixed tensor layouts, metadata, and at
     try std.testing.expectEqual(hix2pack.PACK_FLAG_ARCH_DEEPSEEK41 | hix2pack.PACK_FLAG_SINGLE_COPY_MOE | hix2pack.PACK_FLAG_MXFP4 | hix2pack.PACK_FLAG_MXFP8, first.meta.flags);
     try std.testing.expectEqual(@as(u32, 128), first.meta.hidden_size);
     try std.testing.expectEqual(@as(u32, 1), first.meta.num_layers);
-    try std.testing.expectEqual(@as(u32, part_a.len + part_b.len + mtp.len + 4), first.num_entries);
+    try std.testing.expectEqual(@as(u32, part_a.len + part_b.len + mtp.len + 5), first.num_entries);
     {
         var stream = try hix2pack.Hix2PackStream.open(allocator, out_path, false, true);
         defer stream.deinit();
@@ -518,6 +525,9 @@ test "pack DeepSeek 1214 preserves native mixed tensor layouts, metadata, and at
         const embedded = try stream.readEntryAlloc(allocator, "meta.config_json");
         defer allocator.free(embedded);
         try std.testing.expectEqualStrings(fixture_config, embedded);
+        const embedded_shards = try stream.readEntryAlloc(allocator, "meta.source_shards");
+        defer allocator.free(embedded_shards);
+        try std.testing.expectEqualStrings("a.safetensors\nb.safetensors\nmtp.safetensors\n", embedded_shards);
         const mc = (try hix2pack.loadModelConfigFromPack(allocator, &stream)).?;
         try std.testing.expectEqual(model_config.QuantFormat.mxfp4_mxfp8, mc.quant_format);
         try std.testing.expectEqual(@as(?u32, 1), mc.eos_token_id);

@@ -143,15 +143,32 @@ fn defaultServedNameForPath(allocator: std.mem.Allocator, path: []const u8) ![]u
     return try allocator.dupe(u8, "inkling-2-mini");
 }
 
+fn isListedSourceShard(archived_shards: []const u8, name: []const u8) bool {
+    var lines = std.mem.splitScalar(u8, archived_shards, '\n');
+    while (lines.next()) |line| {
+        if (line.len > 0 and std.mem.eql(u8, line, name)) return true;
+    }
+    return false;
+}
+
 /// Safely deletes only top-level `*.safetensors` regular files in `dir_path`
 /// after verifying `verify_pack_path` opens cleanly as a valid `.hix2pack`.
+/// When `meta.source_shards` is embedded in the archive (mandatory for
+/// DeepSeek-V4.1), pruning deletes only those archived source filenames.
 pub fn pruneSafetensorsInDir(
     allocator: std.mem.Allocator,
     io: std.Io,
     dir_path: []const u8,
     verify_pack_path: []const u8,
 ) !PruneStats {
-    if (!canOpenHfPack(allocator, verify_pack_path)) return error.CannotPruneWithoutValidPack;
+    var pf = hix2pack.Hix2PackStream.open(allocator, verify_pack_path, false, false) catch return error.CannotPruneWithoutValidPack;
+    defer pf.deinit();
+    if ((pf.header.meta.flags & hix2pack.PACK_FLAG_GGML) != 0) return error.CannotPruneWithoutValidPack;
+    const archived_shards_opt = pf.readEntryOptAlloc(allocator, "meta.source_shards") catch return error.CannotPruneWithoutValidPack;
+    defer if (archived_shards_opt) |b| allocator.free(b);
+    if ((pf.header.meta.flags & hix2pack.PACK_FLAG_ARCH_DEEPSEEK41) != 0 and archived_shards_opt == null) {
+        return error.CannotPruneWithoutValidPack;
+    }
 
     var dir = try std.Io.Dir.cwd().openDir(io, dir_path, .{ .iterate = true });
     defer dir.close(io);
@@ -166,6 +183,9 @@ pub fn pruneSafetensorsInDir(
     while (try it.next(io)) |entry| {
         if (entry.kind != .file) continue;
         if (!std.mem.endsWith(u8, entry.name, ".safetensors")) continue;
+        if (archived_shards_opt) |archived| {
+            if (!isListedSourceShard(archived, entry.name)) continue;
+        }
         try to_delete.append(allocator, try allocator.dupe(u8, entry.name));
     }
 
@@ -286,9 +306,9 @@ fn prepareDirPack(
                     false;
                 break :blk is_glimmer_arch or
                     (gf.findTensor("blk.0.attn_gate.weight") != null and
-                     gf.findTensor("blk.0.ssm_a") == null and
-                     gf.findTensor("blk.0.ssm_conv1d.weight") == null and
-                     gf.findTensor("blk.0.attn_qkv.weight") == null);
+                        gf.findTensor("blk.0.ssm_a") == null and
+                        gf.findTensor("blk.0.ssm_conv1d.weight") == null and
+                        gf.findTensor("blk.0.attn_qkv.weight") == null);
             }) {
                 is_glimmer_gguf = true;
                 glimmer_mc = try glimmer_weights.parseConfigFromGguf(allocator, io, &gf, dir_path);
@@ -959,6 +979,43 @@ test "pruneSafetensorsInDir deletes only safetensors and keeps pack, json, npy" 
     _ = linux.unlink("/tmp/hix2_test_prune_dir/config.json");
     _ = linux.unlink("/tmp/hix2_test_prune_dir/tokenizer.json");
     _ = linux.unlink("/tmp/hix2_test_prune_dir/draft.npy");
+}
+
+test "pruneSafetensorsInDir restricts DeepSeek-V4.1 pruning to meta.source_shards" {
+    const allocator = std.testing.allocator;
+    const io = std.testing.io;
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    const dir_path = try std.fmt.allocPrint(allocator, ".zig-cache/tmp/{s}", .{tmp.sub_path});
+    defer allocator.free(dir_path);
+    const pack_path = try std.fmt.allocPrint(allocator, "{s}/model.hix2pack", .{dir_path});
+    defer allocator.free(pack_path);
+
+    try tmp.dir.writeFile(io, .{ .sub_path = "model-00001-of-00001.safetensors", .data = "12345678" });
+    try tmp.dir.writeFile(io, .{ .sub_path = "extra.safetensors", .data = "extra" });
+    try tmp.dir.writeFile(io, .{ .sub_path = "mtp.safetensors", .data = "mtp" });
+
+    const dummy = [_]u8{ 1, 2, 3, 4 };
+    const meta = hix2pack.ModelMeta{ .vocab_size = 4, .flags = hix2pack.PACK_FLAG_ARCH_DEEPSEEK41 };
+    const missing_list_items = [_]hix2pack.PackWriteItem{
+        .{ .name = "t", .dtype = .u8, .shape = &.{4}, .data = &dummy },
+    };
+    _ = try hix2pack.writePackFile(allocator, pack_path, meta, &missing_list_items);
+    try std.testing.expectError(error.CannotPruneWithoutValidPack, pruneSafetensorsInDir(allocator, io, dir_path, pack_path));
+
+    const source_shards = "model-00001-of-00001.safetensors\n";
+    const items = [_]hix2pack.PackWriteItem{
+        .{ .name = "t", .dtype = .u8, .shape = &.{4}, .data = &dummy },
+        .{ .name = "meta.source_shards", .dtype = .u8, .shape = &.{source_shards.len}, .data = source_shards },
+    };
+    _ = try hix2pack.writePackFile(allocator, pack_path, meta, &items);
+
+    const st = try pruneSafetensorsInDir(allocator, io, dir_path, pack_path);
+    try std.testing.expectEqual(@as(usize, 1), st.files_removed);
+    try std.testing.expectEqual(@as(u64, 8), st.bytes_freed);
+    try std.testing.expectError(error.FileNotFound, tmp.dir.access(io, "model-00001-of-00001.safetensors", .{}));
+    try tmp.dir.access(io, "extra.safetensors", .{});
+    try tmp.dir.access(io, "mtp.safetensors", .{});
 }
 
 test "runHfSelfTest offline uses local cache without network and fails on cache miss" {

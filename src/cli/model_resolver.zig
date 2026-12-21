@@ -4,6 +4,7 @@ const hf_hub = @import("../loader/hf_hub.zig");
 const fitq = @import("../loader/fitq.zig");
 const gguf = @import("../loader/gguf.zig");
 const hix2pack = @import("../loader/hix2pack.zig");
+const st_loader = @import("../loader/safetensors.zig");
 const model_config = @import("../loader/model_config.zig");
 const model_pack = @import("../model/pack.zig");
 const qwen4_pack_gguf = @import("../model/qwen4/pack_gguf.zig");
@@ -143,60 +144,102 @@ fn defaultServedNameForPath(allocator: std.mem.Allocator, path: []const u8) ![]u
     return try allocator.dupe(u8, "inkling-2-mini");
 }
 
-fn isListedSourceShard(archived_shards: []const u8, name: []const u8) bool {
+fn parseArchivedShardAllowlist(
+    allocator: std.mem.Allocator,
+    archived_shards: []const u8,
+) !std.StringHashMap(st_loader.FileIdentity) {
+    var map = std.StringHashMap(st_loader.FileIdentity).init(allocator);
+    errdefer map.deinit();
     var lines = std.mem.splitScalar(u8, archived_shards, '\n');
     while (lines.next()) |line| {
-        if (line.len > 0 and std.mem.eql(u8, line, name)) return true;
+        if (line.len == 0) continue;
+        const tab = std.mem.indexOfScalar(u8, line, '\t') orelse return error.CannotPruneWithoutValidPack;
+        const name = line[0..tab];
+        if (name.len == 0) return error.CannotPruneWithoutValidPack;
+        const ident = st_loader.FileIdentity.parseIdentitySlice(line[tab + 1 ..]) catch return error.CannotPruneWithoutValidPack;
+        try map.put(name, ident);
     }
-    return false;
+    return map;
 }
 
 /// Safely deletes only top-level `*.safetensors` regular files in `dir_path`
 /// after verifying `verify_pack_path` opens cleanly as a valid `.hix2pack`.
 /// When `meta.source_shards` is embedded in the archive (mandatory for
-/// DeepSeek-V4.1), pruning deletes only those archived source filenames.
+/// DeepSeek-V4.1), the archive SHA-256 is verified and pruning deletes only
+/// archived source filenames whose on-disk `FileIdentity` still matches.
 pub fn pruneSafetensorsInDir(
     allocator: std.mem.Allocator,
     io: std.Io,
     dir_path: []const u8,
     verify_pack_path: []const u8,
 ) !PruneStats {
-    var pf = hix2pack.Hix2PackStream.open(allocator, verify_pack_path, false, false) catch return error.CannotPruneWithoutValidPack;
-    defer pf.deinit();
-    if ((pf.header.meta.flags & hix2pack.PACK_FLAG_GGML) != 0) return error.CannotPruneWithoutValidPack;
-    const archived_shards_opt = pf.readEntryOptAlloc(allocator, "meta.source_shards") catch return error.CannotPruneWithoutValidPack;
-    defer if (archived_shards_opt) |b| allocator.free(b);
-    if ((pf.header.meta.flags & hix2pack.PACK_FLAG_ARCH_DEEPSEEK41) != 0 and archived_shards_opt == null) {
+    var pf_hdr = hix2pack.Hix2PackStream.open(allocator, verify_pack_path, false, false) catch return error.CannotPruneWithoutValidPack;
+    const flags = pf_hdr.header.meta.flags;
+    const has_source_shards = pf_hdr.getEntry("meta.source_shards") != null;
+    pf_hdr.deinit();
+    if ((flags & hix2pack.PACK_FLAG_GGML) != 0) return error.CannotPruneWithoutValidPack;
+    if ((flags & hix2pack.PACK_FLAG_ARCH_DEEPSEEK41) != 0 and !has_source_shards) {
         return error.CannotPruneWithoutValidPack;
     }
+
+    var pf = hix2pack.Hix2PackStream.open(allocator, verify_pack_path, false, has_source_shards) catch return error.CannotPruneWithoutValidPack;
+    defer pf.deinit();
+    if ((pf.header.meta.flags & hix2pack.PACK_FLAG_GGML) != 0) return error.CannotPruneWithoutValidPack;
+    const archived_shards_opt = if (has_source_shards)
+        (pf.readEntryAlloc(allocator, "meta.source_shards") catch return error.CannotPruneWithoutValidPack)
+    else
+        null;
+    defer if (archived_shards_opt) |b| allocator.free(b);
+
+    var allowlist_opt: ?std.StringHashMap(st_loader.FileIdentity) = if (archived_shards_opt) |archived|
+        try parseArchivedShardAllowlist(allocator, archived)
+    else
+        null;
+    defer if (allowlist_opt) |*al| al.deinit();
 
     var dir = try std.Io.Dir.cwd().openDir(io, dir_path, .{ .iterate = true });
     defer dir.close(io);
 
-    var to_delete = std.ArrayList([]u8).empty;
+    const PruneTarget = struct {
+        name: []u8,
+        expected_id: ?st_loader.FileIdentity,
+    };
+    var to_delete = std.ArrayList(PruneTarget).empty;
     defer {
-        for (to_delete.items) |n| allocator.free(n);
+        for (to_delete.items) |t| allocator.free(t.name);
         to_delete.deinit(allocator);
     }
 
+    const trimmed_dir = std.mem.trimEnd(u8, dir_path, "/");
     var it = dir.iterate();
     while (try it.next(io)) |entry| {
         if (entry.kind != .file) continue;
         if (!std.mem.endsWith(u8, entry.name, ".safetensors")) continue;
-        if (archived_shards_opt) |archived| {
-            if (!isListedSourceShard(archived, entry.name)) continue;
-        }
-        try to_delete.append(allocator, try allocator.dupe(u8, entry.name));
+        const expected_id: ?st_loader.FileIdentity = if (allowlist_opt) |*al| blk_id: {
+            const exp = al.get(entry.name) orelse continue;
+            const full_z = try std.fmt.allocPrintSentinel(allocator, "{s}/{s}", .{ trimmed_dir, entry.name }, 0);
+            defer allocator.free(full_z);
+            const cur = st_loader.FileIdentity.statPathNoFollow(full_z.ptr) catch continue;
+            if (!std.meta.eql(cur, exp)) continue;
+            break :blk_id exp;
+        } else null;
+        try to_delete.append(allocator, .{ .name = try allocator.dupe(u8, entry.name), .expected_id = expected_id });
     }
 
     var stats: PruneStats = .{};
-    for (to_delete.items) |name| {
+    for (to_delete.items) |target| {
         var fsize: u64 = 0;
-        if (dir.openFile(io, name, .{})) |f| {
+        if (target.expected_id) |exp| {
+            const full_z = try std.fmt.allocPrintSentinel(allocator, "{s}/{s}", .{ trimmed_dir, target.name }, 0);
+            defer allocator.free(full_z);
+            const cur = st_loader.FileIdentity.statPathNoFollow(full_z.ptr) catch continue;
+            if (!std.meta.eql(cur, exp)) continue;
+            fsize = cur.size;
+        } else if (dir.openFile(io, target.name, .{})) |f| {
             fsize = f.length(io) catch 0;
             f.close(io);
         } else |_| {}
-        try dir.deleteFile(io, name);
+        try dir.deleteFile(io, target.name);
         stats.files_removed += 1;
         stats.bytes_freed += fsize;
     }
@@ -981,7 +1024,7 @@ test "pruneSafetensorsInDir deletes only safetensors and keeps pack, json, npy" 
     _ = linux.unlink("/tmp/hix2_test_prune_dir/draft.npy");
 }
 
-test "pruneSafetensorsInDir restricts DeepSeek-V4.1 pruning to meta.source_shards" {
+test "pruneSafetensorsInDir restricts DeepSeek-V4.1 pruning to verified meta.source_shards and matching identity" {
     const allocator = std.testing.allocator;
     const io = std.testing.io;
     var tmp = std.testing.tmpDir(.{});
@@ -992,6 +1035,7 @@ test "pruneSafetensorsInDir restricts DeepSeek-V4.1 pruning to meta.source_shard
     defer allocator.free(pack_path);
 
     try tmp.dir.writeFile(io, .{ .sub_path = "model-00001-of-00001.safetensors", .data = "12345678" });
+    try tmp.dir.writeFile(io, .{ .sub_path = "replaced.safetensors", .data = "newbytes" });
     try tmp.dir.writeFile(io, .{ .sub_path = "extra.safetensors", .data = "extra" });
     try tmp.dir.writeFile(io, .{ .sub_path = "mtp.safetensors", .data = "mtp" });
 
@@ -1003,17 +1047,51 @@ test "pruneSafetensorsInDir restricts DeepSeek-V4.1 pruning to meta.source_shard
     _ = try hix2pack.writePackFile(allocator, pack_path, meta, &missing_list_items);
     try std.testing.expectError(error.CannotPruneWithoutValidPack, pruneSafetensorsInDir(allocator, io, dir_path, pack_path));
 
-    const source_shards = "model-00001-of-00001.safetensors\n";
+    const shard_path_z = try std.fmt.allocPrintSentinel(allocator, "{s}/model-00001-of-00001.safetensors", .{dir_path}, 0);
+    defer allocator.free(shard_path_z);
+    const shard_id = try st_loader.FileIdentity.statPathNoFollow(shard_path_z.ptr);
+    const replaced_path_z = try std.fmt.allocPrintSentinel(allocator, "{s}/replaced.safetensors", .{dir_path}, 0);
+    defer allocator.free(replaced_path_z);
+    var bad_id = try st_loader.FileIdentity.statPathNoFollow(replaced_path_z.ptr);
+    bad_id.inode +%= 1;
+    bad_id.size +%= 1;
+    var id_buf: [192]u8 = undefined;
+    var bad_buf: [192]u8 = undefined;
+    const source_shards = try std.fmt.allocPrint(allocator, "model-00001-of-00001.safetensors\t{s}\nreplaced.safetensors\t{s}\n", .{
+        try shard_id.formatSlice(&id_buf),
+        try bad_id.formatSlice(&bad_buf),
+    });
+    defer allocator.free(source_shards);
+
     const items = [_]hix2pack.PackWriteItem{
         .{ .name = "t", .dtype = .u8, .shape = &.{4}, .data = &dummy },
         .{ .name = "meta.source_shards", .dtype = .u8, .shape = &.{source_shards.len}, .data = source_shards },
     };
-    _ = try hix2pack.writePackFile(allocator, pack_path, meta, &items);
+    const hdr = try hix2pack.writePackFile(allocator, pack_path, meta, &items);
 
-    const st = try pruneSafetensorsInDir(allocator, io, dir_path, pack_path);
-    try std.testing.expectEqual(@as(usize, 1), st.files_removed);
-    try std.testing.expectEqual(@as(u64, 8), st.bytes_freed);
+    // Corrupted payload must fail SHA-256 verification before pruning anything.
+    const pack_z = try allocator.allocSentinel(u8, pack_path.len, 0);
+    defer allocator.free(pack_z);
+    @memcpy(pack_z, pack_path);
+    {
+        const fd_rc = linux.open(pack_z.ptr, .{ .ACCMODE = .RDWR, .CLOEXEC = true }, 0);
+        if (linux.errno(fd_rc) != .SUCCESS) return error.OpenFailed;
+        const fd: linux.fd_t = @intCast(fd_rc);
+        defer _ = linux.close(fd);
+        var b: [1]u8 = undefined;
+        _ = linux.pread(fd, &b, 1, @intCast(hdr.payload_offset));
+        b[0] ^= 0xff;
+        _ = linux.pwrite(fd, &b, 1, @intCast(hdr.payload_offset));
+    }
+    try std.testing.expectError(error.CannotPruneWithoutValidPack, pruneSafetensorsInDir(allocator, io, dir_path, pack_path));
+    try tmp.dir.access(io, "model-00001-of-00001.safetensors", .{});
+
+    _ = try hix2pack.writePackFile(allocator, pack_path, meta, &items);
+    const prune_stats = try pruneSafetensorsInDir(allocator, io, dir_path, pack_path);
+    try std.testing.expectEqual(@as(usize, 1), prune_stats.files_removed);
+    try std.testing.expectEqual(@as(u64, 8), prune_stats.bytes_freed);
     try std.testing.expectError(error.FileNotFound, tmp.dir.access(io, "model-00001-of-00001.safetensors", .{}));
+    try tmp.dir.access(io, "replaced.safetensors", .{});
     try tmp.dir.access(io, "extra.safetensors", .{});
     try tmp.dir.access(io, "mtp.safetensors", .{});
 }

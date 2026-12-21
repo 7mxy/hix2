@@ -96,6 +96,40 @@ pub const FileIdentity = struct {
     pub fn statPath(path: [*:0]const u8) !FileIdentity {
         return statAt(linux.AT.FDCWD, path, 0);
     }
+
+    pub fn statPathNoFollow(path: [*:0]const u8) !FileIdentity {
+        return statAt(linux.AT.FDCWD, path, linux.AT.SYMLINK_NOFOLLOW);
+    }
+
+    pub fn formatSlice(self: FileIdentity, buf: *[192]u8) ![]const u8 {
+        return std.fmt.bufPrint(buf, "{d}:{d}:{d}:{d}:{d}:{d}:{d}:{d}", .{
+            self.device_major, self.device_minor, self.inode,     self.size,
+            self.mtime_sec,    self.mtime_nsec,   self.ctime_sec, self.ctime_nsec,
+        });
+    }
+
+    pub fn parseIdentitySlice(s: []const u8) !FileIdentity {
+        var it = std.mem.splitScalar(u8, s, ':');
+        const dmaj = try std.fmt.parseInt(u32, it.next() orelse return error.InvalidFileIdentity, 10);
+        const dmin = try std.fmt.parseInt(u32, it.next() orelse return error.InvalidFileIdentity, 10);
+        const ino = try std.fmt.parseInt(u64, it.next() orelse return error.InvalidFileIdentity, 10);
+        const sz = try std.fmt.parseInt(u64, it.next() orelse return error.InvalidFileIdentity, 10);
+        const ms = try std.fmt.parseInt(i64, it.next() orelse return error.InvalidFileIdentity, 10);
+        const mn = try std.fmt.parseInt(u32, it.next() orelse return error.InvalidFileIdentity, 10);
+        const cs = try std.fmt.parseInt(i64, it.next() orelse return error.InvalidFileIdentity, 10);
+        const cn = try std.fmt.parseInt(u32, it.next() orelse return error.InvalidFileIdentity, 10);
+        if (it.next() != null) return error.InvalidFileIdentity;
+        return .{
+            .device_major = dmaj,
+            .device_minor = dmin,
+            .inode = ino,
+            .size = sz,
+            .mtime_sec = ms,
+            .mtime_nsec = mn,
+            .ctime_sec = cs,
+            .ctime_nsec = cn,
+        };
+    }
 };
 
 pub const SafetensorsFile = struct {

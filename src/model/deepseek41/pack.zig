@@ -79,7 +79,7 @@ fn collectCheckpoint(allocator: std.mem.Allocator, dir: *st_dir.SafetensorsDir) 
     var result = Checkpoint{ .names = std.StringHashMap(usize).init(allocator) };
     errdefer result.deinit(allocator);
     for (dir.shard_names.items, 0..) |name, idx| {
-        if (!std.mem.eql(u8, std.fs.path.basename(name), name) or !std.mem.endsWith(u8, name, ".safetensors") or std.mem.indexOfScalar(u8, name, '\n') != null) return error.InvalidSafetensorsIndex;
+        if (!std.mem.eql(u8, std.fs.path.basename(name), name) or !std.mem.endsWith(u8, name, ".safetensors") or std.mem.indexOfAny(u8, name, "\n\t") != null) return error.InvalidSafetensorsIndex;
         const file = try dir.openShard(idx);
         for (file.tensors) |tm| {
             if (dir.key_to_shard.get(tm.name) != idx) return error.InvalidSafetensorsIndex;
@@ -230,10 +230,7 @@ fn hashSourceFile(allocator: std.mem.Allocator, h: *Sha256, dir_path: []const u8
     h.update(name);
     h.update("\x00");
     var buf: [192]u8 = undefined;
-    const identity = try std.fmt.bufPrint(&buf, "{d}:{d}:{d}:{d}:{d}:{d}:{d}:{d}", .{
-        mapped_identity.device_major, mapped_identity.device_minor, mapped_identity.inode,     mapped_identity.size,
-        mapped_identity.mtime_sec,    mapped_identity.mtime_nsec,   mapped_identity.ctime_sec, mapped_identity.ctime_nsec,
-    });
+    const identity = try mapped_identity.formatSlice(&buf);
     h.update(identity);
     h.update("\x00");
     h.update(file.raw_slice[0..file.payload_start]);
@@ -329,9 +326,17 @@ pub fn packDeepSeek41CheckpointAtomic(
     }
     var source_shards: std.Io.Writer.Allocating = .init(allocator);
     defer source_shards.deinit();
-    for (dir.shard_names.items) |name| try source_shards.writer.print("{s}\n", .{name});
-    if (dir.mtp_file != null and !isIndexedShard(&dir, "mtp.safetensors")) {
-        try source_shards.writer.writeAll("mtp.safetensors\n");
+    for (dir.shard_names.items, dir.shard_files.items) |name, *sf_opt| {
+        const mapped_id = sf_opt.*.?.identity orelse return error.CheckpointChanged;
+        var id_buf: [192]u8 = undefined;
+        try source_shards.writer.print("{s}\t{s}\n", .{ name, try mapped_id.formatSlice(&id_buf) });
+    }
+    if (dir.mtp_file) |*mtp_sf| {
+        if (!isIndexedShard(&dir, "mtp.safetensors")) {
+            const mapped_id = mtp_sf.identity orelse return error.CheckpointChanged;
+            var id_buf: [192]u8 = undefined;
+            try source_shards.writer.print("mtp.safetensors\t{s}\n", .{try mapped_id.formatSlice(&id_buf)});
+        }
     }
     try metadata.append(allocator, .{ .name = "meta.source_shards", .bytes = source_shards.written() });
     const src_id = try sourceId(allocator, &dir, metadata.items);
@@ -527,7 +532,14 @@ test "pack DeepSeek 1214 preserves native mixed tensor layouts, metadata, and at
         try std.testing.expectEqualStrings(fixture_config, embedded);
         const embedded_shards = try stream.readEntryAlloc(allocator, "meta.source_shards");
         defer allocator.free(embedded_shards);
-        try std.testing.expectEqualStrings("a.safetensors\nb.safetensors\nmtp.safetensors\n", embedded_shards);
+        var shard_lines = std.mem.splitScalar(u8, std.mem.trimEnd(u8, embedded_shards, "\n"), '\n');
+        for ([_][]const u8{ "a.safetensors", "b.safetensors", "mtp.safetensors" }) |expected_name| {
+            const line = shard_lines.next().?;
+            const tab = std.mem.indexOfScalar(u8, line, '\t').?;
+            try std.testing.expectEqualStrings(expected_name, line[0..tab]);
+            _ = try st.FileIdentity.parseIdentitySlice(line[tab + 1 ..]);
+        }
+        try std.testing.expectEqual(@as(?[]const u8, null), shard_lines.next());
         const mc = (try hix2pack.loadModelConfigFromPack(allocator, &stream)).?;
         try std.testing.expectEqual(model_config.QuantFormat.mxfp4_mxfp8, mc.quant_format);
         try std.testing.expectEqual(@as(?u32, 1), mc.eos_token_id);

@@ -420,6 +420,8 @@ pub const SeqState = struct {
     gdp_conv_k_banks: []align(64) [GDP_BANKS]u64,
     gdp_conv_v_banks: []align(64) [GDP_BANKS]u64,
     gdp_state_banks: []align(64) [GDP_BANKS]u64,
+    gdp_bank_offsets: [GDP_BANKS]u64 = @splat(0),
+    gdp_bank_bytes: usize = 0,
 
     // Paged DSA/MTP block table (`u32[ceil(max_seq_len / KV_BLOCK_SIZE)]`)
     block_table_va: u64 = 0,

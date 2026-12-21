@@ -2010,6 +2010,367 @@ fn runSyntheticEngineAndTpTest(
         });
         try out.flush();
     }
+
+    // 5) Prefix Cache parity + eviction + zero-leak test across All-VRAM and DSA KVStream
+    for ([_]u32{ 0, 32 }) |st_res| {
+        const st_lbl = if (st_res > 0) "kvstream" else "vram";
+        var prompt_a: [55]u32 = undefined;
+        var prompt_b: [55]u32 = undefined;
+        for (0..55) |pi| {
+            prompt_a[pi] = @intCast(5 + ((pi * 17 + 3) % 230));
+            prompt_b[pi] = if (pi < 48) prompt_a[pi] else @intCast(11 + ((pi * 29 + 7) % 220));
+        }
+
+        const eng_cold = try engine_mod.Mistral5Engine.initFromPack(
+            allocator,
+            io,
+            device,
+            single_topo,
+            &single_gpu,
+            hsaco_dir,
+            mem_kind,
+            pack_path,
+            .{
+                .max_seq_len = 256,
+                .max_chunk = 32,
+                .max_active_seqs = 1,
+                .kv_mode = kv_mode,
+                .kv_pool_blocks = 16,
+                .kv_resident_tokens = st_res,
+                .enforce_min_safe_ring = false,
+                .enable_prefix_cache = false,
+                .use_mtp = true,
+                .enforce_zero_eager_decode = true,
+            },
+        );
+        defer eng_cold.deinit();
+
+        const r_cold_b = try eng_cold.enqueue(&prompt_b, &.{}, .{ .max_tokens = 6, .temperature = 0.0 }, null);
+        var cold_b: std.ArrayList(u32) = .empty;
+        defer cold_b.deinit(allocator);
+        while (try eng_cold.step()) {
+            const ds = try eng_cold.takeDeltas(allocator);
+            defer allocator.free(ds);
+            for (ds) |d| if (d.req_id == r_cold_b) try cold_b.append(allocator, d.token_id);
+        }
+        const ds_cold_bf = try eng_cold.takeDeltas(allocator);
+        defer allocator.free(ds_cold_bf);
+        for (ds_cold_bf) |d| if (d.req_id == r_cold_b) try cold_b.append(allocator, d.token_id);
+
+        const r_cold_c = try eng_cold.enqueue(prompt_a[0..48], &.{}, .{ .max_tokens = 4, .temperature = 0.0 }, null);
+        var cold_c: std.ArrayList(u32) = .empty;
+        defer cold_c.deinit(allocator);
+        while (try eng_cold.step()) {
+            const ds = try eng_cold.takeDeltas(allocator);
+            defer allocator.free(ds);
+            for (ds) |d| if (d.req_id == r_cold_c) try cold_c.append(allocator, d.token_id);
+        }
+        const ds_cold_cf = try eng_cold.takeDeltas(allocator);
+        defer allocator.free(ds_cold_cf);
+        for (ds_cold_cf) |d| if (d.req_id == r_cold_c) try cold_c.append(allocator, d.token_id);
+
+        const eng_pc = try engine_mod.Mistral5Engine.initFromPack(
+            allocator,
+            io,
+            device,
+            single_topo,
+            &single_gpu,
+            hsaco_dir,
+            mem_kind,
+            pack_path,
+            .{
+                .max_seq_len = 256,
+                .max_chunk = 32,
+                .max_active_seqs = 1,
+                .kv_mode = kv_mode,
+                .kv_pool_blocks = 16,
+                .kv_resident_tokens = st_res,
+                .enforce_min_safe_ring = false,
+                .enable_prefix_cache = true,
+                .max_snapshots = 4,
+                .use_mtp = true,
+                .enforce_zero_eager_decode = true,
+            },
+        );
+        defer eng_pc.deinit();
+
+        const runPcReq = struct {
+            fn f(
+                eng_p: *engine_mod.Mistral5Engine,
+                alloc: std.mem.Allocator,
+                toks_in: []const u32,
+                max_t: u32,
+                out_toks: *std.ArrayList(u32),
+            ) !usize {
+                const rid = try eng_p.enqueue(toks_in, &.{}, .{ .max_tokens = max_t, .temperature = 0.0 }, null);
+                var cached_toks: usize = 0;
+                while (try eng_p.step()) {
+                    const ds = try eng_p.takeDeltas(alloc);
+                    defer alloc.free(ds);
+                    for (ds) |d| if (d.req_id == rid) {
+                        try out_toks.append(alloc, d.token_id);
+                        cached_toks = d.cached_prompt_tokens;
+                    };
+                }
+                const dsf = try eng_p.takeDeltas(alloc);
+                defer alloc.free(dsf);
+                for (dsf) |d| if (d.req_id == rid) {
+                    try out_toks.append(alloc, d.token_id);
+                    cached_toks = d.cached_prompt_tokens;
+                };
+                return cached_toks;
+            }
+        }.f;
+
+        var pc_a: std.ArrayList(u32) = .empty;
+        defer pc_a.deinit(allocator);
+        const ca = try runPcReq(eng_pc, allocator, &prompt_a, 4, &pc_a);
+        if (ca != 0) return error.VerificationFailed;
+
+        // Shared 48-token prefix + divergent 7-token suffix: must reuse all 48 tokens (exact parity for MXFP4, step-0 greedy match for per-chunk HI2 v6)
+        var pc_b: std.ArrayList(u32) = .empty;
+        defer pc_b.deinit(allocator);
+        const cb = try runPcReq(eng_pc, allocator, &prompt_b, 6, &pc_b);
+        const b_ok = if (quant_mode == .mxfp4)
+            std.mem.eql(u32, pc_b.items, cold_b.items)
+        else
+            (pc_b.items.len == cold_b.items.len and pc_b.items.len > 0 and pc_b.items[0] == cold_b.items[0]);
+        if (cb != 48 or !b_ok) {
+            try out.print("[FAIL] mistral5_prefix_{s}_{s}_b: cached={d} got={any} want={any}\n", .{ tag, st_lbl, cb, pc_b.items, cold_b.items });
+            return error.VerificationFailed;
+        }
+
+        // Exact 48-token boundary prompt: must fall back to earlier checkpoint (32 tokens)
+        var pc_c: std.ArrayList(u32) = .empty;
+        defer pc_c.deinit(allocator);
+        const cc = try runPcReq(eng_pc, allocator, prompt_a[0..48], 4, &pc_c);
+        const c_ok = if (quant_mode == .mxfp4)
+            std.mem.eql(u32, pc_c.items, cold_c.items)
+        else
+            (pc_c.items.len == cold_c.items.len and pc_c.items.len > 0 and pc_c.items[0] == cold_c.items[0]);
+        if (cc != 32 or !c_ok) {
+            try out.print("[FAIL] mistral5_prefix_{s}_{s}_c: cached={d} got={any} want={any}\n", .{ tag, st_lbl, cc, pc_c.items, cold_c.items });
+            return error.VerificationFailed;
+        }
+
+        // Verify clearRadixCache with active pinned request detaches surviving snapshot pins + exports total_radix_evictions
+        const r_d = try eng_pc.enqueue(&prompt_b, &.{}, .{ .max_tokens = 2, .temperature = 0.0 }, null);
+        _ = try eng_pc.step(); // admits r_d (retains blocks 0..2) and runs chunk 1
+        eng_pc.clearRadixCache();
+        if (eng_pc.radix.?.matchPrefix(&prompt_b).snapshot_slot != null) {
+            try out.print("[FAIL] mistral5_prefix_{s}_{s}_clear_pinned: surviving node kept stale snapshot pin\n", .{ tag, st_lbl });
+            return error.VerificationFailed;
+        }
+        while (try eng_pc.step()) {
+            const ds = try eng_pc.takeDeltas(allocator);
+            allocator.free(ds);
+        }
+        const dsd_fin = try eng_pc.takeDeltas(allocator);
+        allocator.free(dsd_fin);
+        _ = r_d;
+        // Re-running prompt_a[0..48] while old surviving nodes exist without snapshot pins must not hit stale snapshot 0
+        var pc_e: std.ArrayList(u32) = .empty;
+        defer pc_e.deinit(allocator);
+        const ce = try runPcReq(eng_pc, allocator, prompt_a[0..48], 2, &pc_e);
+        if (ce != 0) {
+            try out.print("[FAIL] mistral5_prefix_{s}_{s}_stale_snap: got cached={d}\n", .{ tag, st_lbl, ce });
+            return error.VerificationFailed;
+        }
+
+        eng_pc.clearRadixCache();
+        const ms = eng_pc.snapshotMetrics();
+        if (eng_pc.rn.freeBlocksCount() != eng_pc.rn.kv_pool_blocks or ms.total_radix_evictions == 0) {
+            try out.print("[FAIL] mistral5_prefix_{s}_{s}_leak: free={d} total={d} evict={d}\n", .{ tag, st_lbl, eng_pc.rn.freeBlocksCount(), eng_pc.rn.kv_pool_blocks, ms.total_radix_evictions });
+            return error.VerificationFailed;
+        }
+        try out.print("[PASS] mistral5_prefix_cache_{s}_{s}: hit48={d} hit32={d} radix_hits={d} evictions={d} free={d}/{d}\n", .{
+            tag, st_lbl, cb, cc, ms.total_radix_hits, ms.total_radix_evictions, eng_pc.rn.freeBlocksCount(), eng_pc.rn.kv_pool_blocks,
+        });
+        try out.flush();
+    }
+
+    // 6) Multi-slot decode eviction reservation regression (must not double-count reserved_dec_blocks -> OutOfKvBlocks)
+    if (kv_mode == .int8_per32) {
+        const eng_tight = try engine_mod.Mistral5Engine.initFromPack(
+            allocator,
+            io,
+            device,
+            single_topo,
+            &single_gpu,
+            hsaco_dir,
+            mem_kind,
+            pack_path,
+            .{
+                .max_seq_len = 64,
+                .max_chunk = 32,
+                .max_active_seqs = 2,
+                .kv_mode = kv_mode,
+                .kv_pool_blocks = 3,
+                .enable_prefix_cache = true,
+                .max_snapshots = 2,
+                .use_mtp = false,
+                .enforce_zero_eager_decode = true,
+            },
+        );
+        defer eng_tight.deinit();
+
+        var p17: [17]u32 = undefined;
+        var p15_a: [15]u32 = undefined;
+        var p15_b: [15]u32 = undefined;
+        for (0..17) |pi| p17[pi] = @intCast(20 + pi);
+        for (0..15) |pi| {
+            p15_a[pi] = @intCast(80 + pi);
+            p15_b[pi] = @intCast(130 + pi);
+        }
+        // Populate 1 evictable radix block (16 tokens)
+        _ = try eng_tight.enqueue(&p17, &.{}, .{ .max_tokens = 1, .temperature = 0.0 }, null);
+        while (try eng_tight.step()) {
+            const ds = try eng_tight.takeDeltas(allocator);
+            allocator.free(ds);
+        }
+        const ds1 = try eng_tight.takeDeltas(allocator);
+        allocator.free(ds1);
+
+        // Two concurrent 15-token requests grow together past pos=16 with only 1 evictable block remaining
+        const r_t1 = try eng_tight.enqueue(&p15_a, &.{}, .{ .max_tokens = 4, .temperature = 0.0 }, null);
+        const r_t2 = try eng_tight.enqueue(&p15_b, &.{}, .{ .max_tokens = 4, .temperature = 0.0 }, null);
+        var c1: usize = 0;
+        var c2: usize = 0;
+        while (try eng_tight.step()) {
+            const ds = try eng_tight.takeDeltas(allocator);
+            defer allocator.free(ds);
+            for (ds) |d| {
+                if (d.req_id == r_t1 and d.finished) c1 += 1;
+                if (d.req_id == r_t2 and d.finished) c2 += 1;
+            }
+        }
+        const dsf_t = try eng_tight.takeDeltas(allocator);
+        defer allocator.free(dsf_t);
+        for (dsf_t) |d| {
+            if (d.req_id == r_t1 and d.finished) c1 += 1;
+            if (d.req_id == r_t2 and d.finished) c2 += 1;
+        }
+        if (c1 != 1 or c2 != 1) {
+            try out.print("[FAIL] mistral5_multislot_evict_{s}: c1={d} c2={d}\n", .{ tag, c1, c2 });
+            return error.VerificationFailed;
+        }
+        try out.print("[PASS] mistral5_multislot_evict_reservation_{s}: evictions={d}\n", .{ tag, eng_tight.total_radix_evictions });
+        try out.flush();
+
+        // 7) admitWaiting must protect matched prefix blocks before calling evictRadixLru()
+        const eng_ev = try engine_mod.Mistral5Engine.initFromPack(
+            allocator,
+            io,
+            device,
+            single_topo,
+            &single_gpu,
+            hsaco_dir,
+            mem_kind,
+            pack_path,
+            .{
+                .max_seq_len = 96,
+                .max_chunk = 32,
+                .max_active_seqs = 1,
+                .kv_mode = kv_mode,
+                .kv_pool_blocks = 4,
+                .enable_prefix_cache = true,
+                .max_snapshots = 4,
+                .use_mtp = false,
+                .enforce_zero_eager_decode = true,
+            },
+        );
+        defer eng_ev.deinit();
+
+        const runEvReq = struct {
+            fn f(
+                eng_p: *engine_mod.Mistral5Engine,
+                alloc: std.mem.Allocator,
+                toks_in: []const u32,
+                max_t: u32,
+                out_toks: ?*std.ArrayList(u32),
+            ) !usize {
+                const rid = try eng_p.enqueue(toks_in, &.{}, .{ .max_tokens = max_t, .temperature = 0.0 }, null);
+                var cached_toks: usize = 0;
+                while (try eng_p.step()) {
+                    const ds = try eng_p.takeDeltas(alloc);
+                    defer alloc.free(ds);
+                    for (ds) |d| if (d.req_id == rid) {
+                        if (out_toks) |lst| if (d.emit_text) try lst.append(alloc, d.token_id);
+                        cached_toks = d.cached_prompt_tokens;
+                    };
+                }
+                const dsf = try eng_p.takeDeltas(alloc);
+                defer alloc.free(dsf);
+                for (dsf) |d| if (d.req_id == rid) {
+                    if (out_toks) |lst| if (d.emit_text) try lst.append(alloc, d.token_id);
+                    cached_toks = d.cached_prompt_tokens;
+                };
+                return cached_toks;
+            }
+        }.f;
+
+        var p_tgt: [33]u32 = undefined;
+        var p_unrel: [17]u32 = undefined;
+        var p_reuse: [49]u32 = undefined;
+        for (0..33) |pi| p_tgt[pi] = @intCast(10 + pi);
+        for (0..17) |pi| p_unrel[pi] = @intCast(60 + pi);
+        for (0..49) |pi| p_reuse[pi] = if (pi < 32) p_tgt[pi] else @intCast(100 + pi);
+
+        _ = try runEvReq(eng_ev, allocator, &p_tgt, 1, null);
+        _ = try runEvReq(eng_ev, allocator, &p_unrel, 1, null);
+        const c_reuse = try runEvReq(eng_ev, allocator, &p_reuse, 1, null);
+        if (c_reuse != 32) {
+            try out.print("[FAIL] mistral5_admit_protect_prefix_{s}: got cached={d} want=32\n", .{ tag, c_reuse });
+            return error.VerificationFailed;
+        }
+        try out.print("[PASS] mistral5_admit_protect_prefix_{s}: cached={d} evictions={d}\n", .{ tag, c_reuse, eng_ev.total_radix_evictions });
+        try out.flush();
+
+        // 8) Odd-length prompt + MTP 2-step decode must align to capture decode boundary at 144 tokens
+        const eng_align = try engine_mod.Mistral5Engine.initFromPack(
+            allocator,
+            io,
+            device,
+            single_topo,
+            &single_gpu,
+            hsaco_dir,
+            mem_kind,
+            pack_path,
+            .{
+                .max_seq_len = 256,
+                .max_chunk = 32,
+                .max_active_seqs = 1,
+                .kv_mode = kv_mode,
+                .kv_pool_blocks = 16,
+                .enable_prefix_cache = true,
+                .max_snapshots = 4,
+                .use_mtp = true,
+                .enforce_zero_eager_decode = true,
+            },
+        );
+        defer eng_align.deinit();
+
+        var p25: [25]u32 = undefined;
+        for (0..25) |pi| p25[pi] = @intCast(10 + ((pi * 13 + 5) % 210));
+        var gen_align: std.ArrayList(u32) = .empty;
+        defer gen_align.deinit(allocator);
+        const c_odd = try runEvReq(eng_align, allocator, &p25, 128, &gen_align);
+        if (c_odd != 0 or gen_align.items.len < 119) {
+            try out.print("[FAIL] mistral5_mtp_align_turn1_{s}: cached={d} gen={d}\n", .{ tag, c_odd, gen_align.items.len });
+            return error.VerificationFailed;
+        }
+        var p_turn2: [150]u32 = undefined;
+        @memcpy(p_turn2[0..25], &p25);
+        @memcpy(p_turn2[25..144], gen_align.items[0..119]);
+        for (144..150) |pi| p_turn2[pi] = @intCast(180 + (pi - 144));
+        const c_turn2 = try runEvReq(eng_align, allocator, &p_turn2, 2, null);
+        if (c_turn2 != 144) {
+            try out.print("[FAIL] mistral5_mtp_align_capture_{s}: got cached={d} want=144\n", .{ tag, c_turn2 });
+            return error.VerificationFailed;
+        }
+        try out.print("[PASS] mistral5_mtp_align_capture_{s}: turn2_cached={d}\n", .{ tag, c_turn2 });
+        try out.flush();
+    }
 }
 
 fn testRelu2FwhtAndCid18Gemm(c: Ctx, out: anytype) !void {

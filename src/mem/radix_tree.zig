@@ -31,6 +31,12 @@ pub const RadixNode = struct {
     gen: u32 = 0,
 };
 
+pub const UniformBlockPool = struct {
+    ctx: *anyopaque,
+    ref_counts: []u32,
+    releaseFn: *const fn (ctx: *anyopaque, blk: u32) void,
+};
+
 pub const MatchResult = struct {
     matched_tokens: usize,
     matched_blocks: usize,
@@ -899,69 +905,280 @@ pub const RadixTree = struct {
                 phys_tmp[fi] = phys;
             }
 
-            const depth: u16 = if (parent) |pid| self.nodes.items[pid].depth +| 1 else 0;
-            const ek = edgeKey(parent, h);
-            const prev_head = self.edge_head.get(ek);
-            const new_id: u32 = if (self.free_node_ids.pop()) |recycled_id| blk_reuse: {
-                const dst_pblocks = self.nodePhysBlocksMut(recycled_id);
-                @memcpy(dst_pblocks, phys_tmp[0..self.tracked_len]);
-                const next_gen = self.nodes.items[recycled_id].gen +% 1;
-                self.nodes.items[recycled_id] = .{
-                    .id = recycled_id,
-                    .parent = parent,
-                    .tokens = blk_ptr.*,
-                    .block_hash = h,
-                    .child_count = 0,
-                    .last_used_tick = self.tick,
-                    .pinned_snapshot_slot = if (lb + 1 == n_full_blks) snapshot_slot else null,
-                    .depth = depth,
-                    .alive = true,
-                    .gen = next_gen,
-                };
-                self.edge_next.items[recycled_id] = prev_head;
-                self.edge_head.put(ek, recycled_id) catch |err| {
-                    self.nodes.items[recycled_id].alive = false;
-                    self.nodes.items[recycled_id].parent = null;
-                    self.edge_next.items[recycled_id] = null;
-                    self.free_node_ids.append(self.allocator, recycled_id) catch {};
-                    return err;
-                };
-                break :blk_reuse recycled_id;
-            } else blk_new: {
-                const nid: u32 = @intCast(self.nodes.items.len);
-                try self.phys_blocks_pool.appendSlice(self.allocator, phys_tmp[0..self.tracked_len]);
-                errdefer self.phys_blocks_pool.shrinkRetainingCapacity(@as(usize, nid) * self.tracked_len);
-                try self.nodes.append(self.allocator, .{
-                    .id = nid,
-                    .parent = parent,
-                    .tokens = blk_ptr.*,
-                    .block_hash = h,
-                    .child_count = 0,
-                    .last_used_tick = self.tick,
-                    .pinned_snapshot_slot = if (lb + 1 == n_full_blks) snapshot_slot else null,
-                    .depth = depth,
-                    .alive = true,
-                });
-                errdefer _ = self.nodes.pop();
-                try self.edge_next.append(self.allocator, prev_head);
-                errdefer _ = self.edge_next.pop();
-                try self.edge_head.put(ek, nid);
-                break :blk_new nid;
-            };
-
-            if (parent) |pid| {
-                self.nodes.items[pid].child_count += 1;
-                self.nodes.items[pid].vram_child_count += 1;
-                self.syncNodeLists(pid);
-            }
-            self.syncNodeLists(new_id);
+            const new_id = try self.appendOrRecycleNode(
+                parent,
+                blk_ptr,
+                h,
+                phys_tmp[0..self.tracked_len],
+                if (lb + 1 == n_full_blks) snapshot_slot else null,
+            );
             for (layers, 0..) |fv, fi| {
                 pager.ref_counts[fv][phys_tmp[fi]] += 1;
             }
-            self.cached_blocks += 1;
             parent = new_id;
         }
         return parent;
+    }
+
+    fn appendOrRecycleNode(
+        self: *RadixTree,
+        parent: ?u32,
+        blk_ptr: *const [BLOCK_SIZE]u32,
+        h: u64,
+        phys: []const u32,
+        snap_slot: ?u32,
+    ) !u32 {
+        std.debug.assert(phys.len == self.tracked_len);
+        const depth: u16 = if (parent) |pid| self.nodes.items[pid].depth +| 1 else 0;
+        const ek = edgeKey(parent, h);
+        const prev_head = self.edge_head.get(ek);
+        const new_id: u32 = if (self.free_node_ids.pop()) |recycled_id| blk_reuse: {
+            const dst_pblocks = self.nodePhysBlocksMut(recycled_id);
+            @memcpy(dst_pblocks, phys);
+            const next_gen = self.nodes.items[recycled_id].gen +% 1;
+            self.nodes.items[recycled_id] = .{
+                .id = recycled_id,
+                .parent = parent,
+                .tokens = blk_ptr.*,
+                .block_hash = h,
+                .child_count = 0,
+                .last_used_tick = self.tick,
+                .pinned_snapshot_slot = snap_slot,
+                .depth = depth,
+                .alive = true,
+                .gen = next_gen,
+            };
+            self.edge_next.items[recycled_id] = prev_head;
+            self.edge_head.put(ek, recycled_id) catch |err| {
+                self.nodes.items[recycled_id].alive = false;
+                self.nodes.items[recycled_id].parent = null;
+                self.edge_next.items[recycled_id] = null;
+                self.free_node_ids.append(self.allocator, recycled_id) catch {};
+                return err;
+            };
+            break :blk_reuse recycled_id;
+        } else blk_new: {
+            const nid: u32 = @intCast(self.nodes.items.len);
+            try self.phys_blocks_pool.appendSlice(self.allocator, phys);
+            errdefer self.phys_blocks_pool.shrinkRetainingCapacity(@as(usize, nid) * self.tracked_len);
+            try self.nodes.append(self.allocator, .{
+                .id = nid,
+                .parent = parent,
+                .tokens = blk_ptr.*,
+                .block_hash = h,
+                .child_count = 0,
+                .last_used_tick = self.tick,
+                .pinned_snapshot_slot = snap_slot,
+                .depth = depth,
+                .alive = true,
+            });
+            errdefer _ = self.nodes.pop();
+            try self.edge_next.append(self.allocator, prev_head);
+            errdefer _ = self.edge_next.pop();
+            try self.edge_head.put(ek, nid);
+            break :blk_new nid;
+        };
+
+        if (parent) |pid| {
+            self.nodes.items[pid].child_count += 1;
+            self.nodes.items[pid].vram_child_count += 1;
+            self.syncNodeLists(pid);
+        }
+        self.syncNodeLists(new_id);
+        self.cached_blocks += 1;
+        return new_id;
+    }
+
+    fn detachEvictedNode(self: *RadixTree, ev_id: u32, was_vram: bool) void {
+        const node = &self.nodes.items[ev_id];
+        const parent = node.parent;
+        self.unlinkEdge(parent, node.block_hash, ev_id);
+        node.parent = null;
+        node.alive = false;
+        node.gen +%= 1;
+        node.protected = false;
+        node.tier = .none;
+        self.syncNodeLists(ev_id);
+        self.free_node_ids.append(self.allocator, ev_id) catch {};
+        if (parent) |pid| {
+            if (self.nodes.items[pid].child_count > 0) self.nodes.items[pid].child_count -= 1;
+            if (was_vram and self.nodes.items[pid].vram_child_count > 0) {
+                self.nodes.items[pid].vram_child_count -= 1;
+            }
+            self.syncNodeLists(pid);
+        }
+        if (self.cached_blocks > 0) self.cached_blocks -= 1;
+    }
+
+    /// Inserts all complete 16-token blocks of `tokens` backed by uniform single-ID physical blocks
+    /// (`seq_blocks[lb]` shared across all layers) into the RadixTree, retaining each tree-held block.
+    pub fn insertUniformBlocks(
+        self: *RadixTree,
+        pool: UniformBlockPool,
+        seq_blocks: []const u32,
+        tokens: []const u32,
+        snapshot_slot: ?u32,
+    ) !?u32 {
+        std.debug.assert(self.tracked_len == 1);
+        const n_full_blks = @min(seq_blocks.len, tokens.len / BLOCK_SIZE);
+        if (n_full_blks == 0) return null;
+
+        self.tick += 1;
+        var parent: ?u32 = null;
+        for (0..n_full_blks) |lb| {
+            const blk_ptr: *const [BLOCK_SIZE]u32 = @ptrCast(tokens[lb * BLOCK_SIZE ..][0..BLOCK_SIZE].ptr);
+            const h = hashBlock(blk_ptr);
+            const new_pb = seq_blocks[lb];
+            if (self.findChild(parent, blk_ptr, h)) |existing| {
+                self.touchNode(existing);
+                const dst_pblocks = self.nodePhysBlocksMut(existing);
+                const old_pb = dst_pblocks[0];
+                if (new_pb != old_pb and old_pb != KvPagerMod.TAP_NONE and pool.ref_counts[old_pb] == 1) {
+                    pool.ref_counts[new_pb] += 1;
+                    pool.releaseFn(pool.ctx, old_pb);
+                    dst_pblocks[0] = new_pb;
+                }
+                if (lb + 1 == n_full_blks and snapshot_slot != null) {
+                    self.nodes.items[existing].pinned_snapshot_slot = snapshot_slot;
+                }
+                parent = existing;
+                continue;
+            }
+            const phys_arr = [_]u32{new_pb};
+            const new_id = try self.appendOrRecycleNode(
+                parent,
+                blk_ptr,
+                h,
+                &phys_arr,
+                if (lb + 1 == n_full_blks) snapshot_slot else null,
+            );
+            pool.ref_counts[new_pb] += 1;
+            parent = new_id;
+        }
+        return parent;
+    }
+
+    /// Matches the longest prefix up to `max_usable_blocks` that ends at a pinned snapshot slot,
+    /// retains those uniform physical blocks, and appends them to `out_blocks`.
+    pub fn bindPrefixUniform(
+        self: *RadixTree,
+        out_blocks: *std.ArrayList(u32),
+        allocator: std.mem.Allocator,
+        pool: UniformBlockPool,
+        tokens: []const u32,
+        max_usable_blocks: usize,
+    ) !MatchResult {
+        std.debug.assert(self.tracked_len == 1);
+        const limit = @min(tokens.len / BLOCK_SIZE, max_usable_blocks);
+        if (limit == 0) return .{
+            .matched_tokens = 0,
+            .matched_blocks = 0,
+            .last_node_id = null,
+            .snapshot_slot = null,
+            .snapshot_tokens = 0,
+        };
+
+        self.tick += 1;
+        var parent: ?u32 = null;
+        var matched: usize = 0;
+        var snap_slot: ?u32 = null;
+        var snap_blocks: usize = 0;
+        var snap_nid: ?u32 = null;
+        var path_nids = std.ArrayList(u32).empty;
+        defer path_nids.deinit(allocator);
+
+        for (0..limit) |lb| {
+            const blk_ptr: *const [BLOCK_SIZE]u32 = @ptrCast(tokens[lb * BLOCK_SIZE ..][0..BLOCK_SIZE].ptr);
+            const h = hashBlock(blk_ptr);
+            const nid = self.findChild(parent, blk_ptr, h) orelse break;
+            self.touchNode(nid);
+            try path_nids.append(allocator, nid);
+            matched += 1;
+            parent = nid;
+            if (self.nodes.items[nid].pinned_snapshot_slot) |ss| {
+                snap_slot = ss;
+                snap_blocks = matched;
+                snap_nid = nid;
+            }
+        }
+        if (snap_slot == null or snap_blocks == 0) {
+            return .{
+                .matched_tokens = 0,
+                .matched_blocks = 0,
+                .last_node_id = snap_nid,
+                .snapshot_slot = null,
+                .snapshot_tokens = 0,
+            };
+        }
+
+        try out_blocks.ensureTotalCapacity(allocator, out_blocks.items.len + snap_blocks);
+        for (path_nids.items[0..snap_blocks]) |nid| {
+            const pb = self.nodePhysBlocks(nid)[0];
+            std.debug.assert(pb != KvPagerMod.TAP_NONE);
+            pool.ref_counts[pb] += 1;
+            out_blocks.appendAssumeCapacity(pb);
+        }
+        return .{
+            .matched_tokens = snap_blocks * BLOCK_SIZE,
+            .matched_blocks = snap_blocks,
+            .last_node_id = snap_nid,
+            .snapshot_slot = snap_slot,
+            .snapshot_tokens = snap_blocks * BLOCK_SIZE,
+            .vram_snapshot_blocks = snap_blocks,
+        };
+    }
+
+    /// Evicts coldest unreferenced uniform-pool leaf nodes (ref_count <= 1), releasing physical blocks
+    /// back to `pool` and collecting any detached snapshot slot IDs.
+    pub fn evictUniformLru(
+        self: *RadixTree,
+        pool: UniformBlockPool,
+        target_blocks: usize,
+        freed_snaps: ?*std.ArrayList(u32),
+        snap_alloc: ?std.mem.Allocator,
+    ) usize {
+        std.debug.assert(self.tracked_len == 1);
+        var freed: usize = 0;
+        while (freed < target_blocks) {
+            const tails = [_]u32{ self.prob_tail, self.prot_tail };
+            var ev_id_opt: ?u32 = null;
+            for (tails) |start| {
+                var cur = start;
+                while (cur != vpage.NONE) {
+                    const n = &self.nodes.items[cur];
+                    const pb = self.nodePhysBlocks(cur)[0];
+                    if (n.alive and n.child_count == 0 and (pb == KvPagerMod.TAP_NONE or pool.ref_counts[pb] <= 1)) {
+                        ev_id_opt = cur;
+                        break;
+                    }
+                    cur = n.slru_prev;
+                }
+                if (ev_id_opt != null) break;
+            }
+            const ev_id = ev_id_opt orelse break;
+            const node = &self.nodes.items[ev_id];
+            if (node.pinned_snapshot_slot) |ss| {
+                if (freed_snaps) |fs| {
+                    if (snap_alloc) |sa| {
+                        fs.append(sa, ss) catch break;
+                    }
+                }
+                node.pinned_snapshot_slot = null;
+            }
+            const pblocks = self.nodePhysBlocksMut(ev_id);
+            const pb = pblocks[0];
+            if (pb != KvPagerMod.TAP_NONE) {
+                pool.releaseFn(pool.ctx, pb);
+                pblocks[0] = KvPagerMod.TAP_NONE;
+            }
+            self.detachEvictedNode(ev_id, true);
+            freed += 1;
+        }
+        return freed;
+    }
+
+    pub fn clearUniformAll(self: *RadixTree, pool: UniformBlockPool) usize {
+        return self.evictUniformLru(pool, std.math.maxInt(usize), null, null);
     }
 
     fn nodeCanEvict(self: *const RadixTree, pager: *const KvPagerMod.KvPager, nid: u32, include_offloaded: bool) bool {
@@ -986,6 +1203,12 @@ pub const RadixTree = struct {
                     if (ps == ss) node.pinned_snapshot_slot = null;
                 }
             }
+        }
+    }
+
+    pub fn detachAllSnapshots(self: *RadixTree) void {
+        for (self.nodes.items) |*node| {
+            if (node.alive) node.pinned_snapshot_slot = null;
         }
     }
 
@@ -1027,8 +1250,6 @@ pub const RadixTree = struct {
             const ev_id = self.findTailEvictCandidate(pager, include_offloaded) orelse break;
             const node = &self.nodes.items[ev_id];
             const was_vram = (node.tier == .vram);
-            const parent = node.parent;
-            const blk_hash = node.block_hash;
             if (node.pinned_snapshot_slot) |ss| {
                 var append_failed = false;
                 if (freed_snaps) |fs| {
@@ -1041,10 +1262,6 @@ pub const RadixTree = struct {
                 if (append_failed) break;
                 node.pinned_snapshot_slot = null;
             }
-            self.unlinkEdge(parent, blk_hash, ev_id);
-            node.parent = null;
-            node.alive = false;
-            node.gen +%= 1;
             switch (node.tier) {
                 .vram => {
                     if (node.protected and self.protected_vram_count > 0) {
@@ -1068,20 +1285,7 @@ pub const RadixTree = struct {
                 },
                 .none => {},
             }
-            node.protected = false;
-            node.tier = .none;
-            self.syncNodeLists(ev_id);
-            self.free_node_ids.append(self.allocator, ev_id) catch {};
-            if (parent) |pid| {
-                if (self.nodes.items[pid].child_count > 0) {
-                    self.nodes.items[pid].child_count -= 1;
-                }
-                if (was_vram and self.nodes.items[pid].vram_child_count > 0) {
-                    self.nodes.items[pid].vram_child_count -= 1;
-                }
-                self.syncNodeLists(pid);
-            }
-            if (self.cached_blocks > 0) self.cached_blocks -= 1;
+            self.detachEvictedNode(ev_id, was_vram);
             freed += 1;
         }
         return freed;
@@ -1532,4 +1736,70 @@ test "RadixTree insertFromSeq deduplicates orphaned duplicate physical blocks an
     pager.freeSequence(1);
     pager.freeSequence(2);
     try std.testing.expectEqual(free_init - 2, pager.freeBlocksRemaining(0));
+}
+
+test "RadixTree UniformBlockPool prefix match, snapshot boundary fallback, refcount protection, and LRU eviction" {
+    const allocator = std.testing.allocator;
+    const PoolHarness = struct {
+        free: [8]u32 = .{ 7, 6, 5, 4, 3, 2, 1, 0 },
+        free_len: usize = 8,
+        refs: [8]u32 = @splat(0),
+
+        fn allocBlk(self: *@This()) u32 {
+            self.free_len -= 1;
+            const b = self.free[self.free_len];
+            self.refs[b] = 1;
+            return b;
+        }
+        fn release(ctx: *anyopaque, blk: u32) void {
+            const self: *@This() = @ptrCast(@alignCast(ctx));
+            if (self.refs[blk] > 0) self.refs[blk] -= 1;
+            if (self.refs[blk] == 0) {
+                self.free[self.free_len] = blk;
+                self.free_len += 1;
+            }
+        }
+        fn pool(self: *@This()) UniformBlockPool {
+            return .{ .ctx = self, .ref_counts = &self.refs, .releaseFn = release };
+        }
+    };
+
+    var h = PoolHarness{};
+    var tree = RadixTree.initWithLayers(allocator, &.{0});
+    defer tree.deinit();
+
+    var p_a: [48]u32 = undefined;
+    for (0..48) |i| p_a[i] = @intCast(500 + i);
+    const seq_a_blks = [_]u32{ h.allocBlk(), h.allocBlk(), h.allocBlk() };
+    _ = try tree.insertUniformBlocks(h.pool(), seq_a_blks[0..2], p_a[0..32], 1);
+    _ = try tree.insertUniformBlocks(h.pool(), seq_a_blks[0..3], p_a[0..48], 2);
+    for (seq_a_blks) |b| PoolHarness.release(&h, b);
+    try std.testing.expectEqual(@as(usize, 3), tree.cached_blocks);
+    try std.testing.expectEqual(@as(usize, 5), h.free_len);
+
+    // Exact 48-token prompt with max_usable_blocks=2 must fall back to snapshot 1 at 32 tokens!
+    var bound = std.ArrayList(u32).empty;
+    defer bound.deinit(allocator);
+    const mr = try tree.bindPrefixUniform(&bound, allocator, h.pool(), &p_a, 2);
+    try std.testing.expectEqual(@as(usize, 32), mr.matched_tokens);
+    try std.testing.expectEqual(@as(?u32, 1), mr.snapshot_slot);
+    try std.testing.expectEqual(@as(usize, 2), bound.items.len);
+
+    // Leaf block 2 (not bound by seq B) evicts and returns snapshot 2; blocks 0..1 stay protected.
+    var freed_snaps = std.ArrayList(u32).empty;
+    defer freed_snaps.deinit(allocator);
+    const ev1 = tree.evictUniformLru(h.pool(), 3, &freed_snaps, allocator);
+    try std.testing.expectEqual(@as(usize, 1), ev1);
+    try std.testing.expectEqualSlices(u32, &.{2}, freed_snaps.items);
+
+    // Calling clearUniformAll + detachAllSnapshots while bound holds refs must strip snapshot 1 from surviving nodes.
+    try std.testing.expectEqual(@as(usize, 0), tree.clearUniformAll(h.pool()));
+    tree.detachAllSnapshots();
+    try std.testing.expectEqual(@as(usize, 2), tree.cached_blocks);
+    try std.testing.expectEqual(@as(?u32, null), tree.matchPrefix(&p_a).snapshot_slot);
+
+    for (bound.items) |b| PoolHarness.release(&h, b);
+    const ev2 = tree.clearUniformAll(h.pool());
+    try std.testing.expectEqual(@as(usize, 2), ev2);
+    try std.testing.expectEqual(@as(usize, 8), h.free_len);
 }

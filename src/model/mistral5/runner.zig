@@ -8,6 +8,7 @@ const util = @import("util");
 const hal = @import("../../hal/hal.zig");
 const aql_graph = @import("../../hal/aql_graph.zig");
 const arena_mod = @import("../../mem/arena.zig");
+const radix_tree = @import("../../mem/radix_tree.zig");
 const hix2pack = @import("../../loader/hix2pack.zig");
 const model_config = @import("../../loader/model_config.zig");
 const tp_group_mod = @import("../../sched/p2p_tp.zig");
@@ -314,23 +315,24 @@ pub fn allocSeqState(
     const gs = try allocator.alignedAlloc([types.GDP_BANKS]u64, .fromByteUnits(64), n_gdp);
     errdefer allocator.free(gs);
 
-    for (0..n_gdp) |gi| {
-        for (0..types.GDP_BANKS) |bi| {
-            const s_cq = try arena.alloc(n_hl * 128 * 3 * 2, 256);
-            try arena.zeroSlice(allocator, device, s_cq);
-            cq[gi][bi] = s_cq.va;
+    const cq_stride = std.mem.alignForward(usize, n_hl * 128 * 3 * 2, 256);
+    const ck_stride = std.mem.alignForward(usize, n_hl * 3 * 128 * 3 * 2, 256);
+    const cv_stride = std.mem.alignForward(usize, n_hl * 3 * 64 * 3 * 2, 256);
+    const gs_stride = std.mem.alignForward(usize, n_hl * 64 * 128 * 4, 256);
+    const layer_stride = cq_stride + ck_stride + cv_stride + gs_stride;
+    const bank_bytes = n_gdp * layer_stride;
 
-            const s_ck = try arena.alloc(n_hl * 3 * 128 * 3 * 2, 256);
-            try arena.zeroSlice(allocator, device, s_ck);
-            ck[gi][bi] = s_ck.va;
-
-            const s_cv = try arena.alloc(n_hl * 3 * 64 * 3 * 2, 256);
-            try arena.zeroSlice(allocator, device, s_cv);
-            cv[gi][bi] = s_cv.va;
-
-            const s_gs = try arena.alloc(n_hl * 64 * 128 * 4, 256);
-            try arena.zeroSlice(allocator, device, s_gs);
-            gs[gi][bi] = s_gs.va;
+    var bank_offs: [types.GDP_BANKS]u64 = @splat(0);
+    for (0..types.GDP_BANKS) |bi| {
+        const bank_sl = try arena.alloc(bank_bytes, 256);
+        try arena.zeroSlice(allocator, device, bank_sl);
+        bank_offs[bi] = bank_sl.offset;
+        for (0..n_gdp) |gi| {
+            const base_va = bank_sl.va + @as(u64, gi) * @as(u64, layer_stride);
+            cq[gi][bi] = base_va;
+            ck[gi][bi] = base_va + cq_stride;
+            cv[gi][bi] = base_va + cq_stride + ck_stride;
+            gs[gi][bi] = base_va + cq_stride + ck_stride + cv_stride;
         }
     }
 
@@ -353,6 +355,8 @@ pub fn allocSeqState(
         .gdp_conv_k_banks = ck,
         .gdp_conv_v_banks = cv,
         .gdp_state_banks = gs,
+        .gdp_bank_offsets = bank_offs,
+        .gdp_bank_bytes = bank_bytes,
         .block_table_va = bt_sl.va,
         .block_table_offset = bt_sl.offset,
         .mtp_pending_h_va = mtp_ph_va,
@@ -387,18 +391,12 @@ pub fn resetSeqSlot(allocator: std.mem.Allocator, device: hal.DeviceHAL, ranks: 
 }
 
 pub fn resetSeqState(allocator: std.mem.Allocator, device: hal.DeviceHAL, arena: *const Arena, st: *types.SeqState) !void {
-    const n_hl: usize = st.n_heads_local;
-    const cq_bytes = n_hl * 128 * 3 * 2;
-    const ck_bytes = n_hl * 3 * 128 * 3 * 2;
-    const cv_bytes = n_hl * 3 * 64 * 3 * 2;
-    const gs_bytes = n_hl * 64 * 128 * 4;
-    for (0..st.n_gdp) |gi| {
-        for (0..types.GDP_BANKS) |bi| {
-            try arena.zeroSlice(allocator, device, .{ .va = st.gdp_conv_q_banks[gi][bi], .offset = st.gdp_conv_q_banks[gi][bi] - arena.buf.va, .size = cq_bytes });
-            try arena.zeroSlice(allocator, device, .{ .va = st.gdp_conv_k_banks[gi][bi], .offset = st.gdp_conv_k_banks[gi][bi] - arena.buf.va, .size = ck_bytes });
-            try arena.zeroSlice(allocator, device, .{ .va = st.gdp_conv_v_banks[gi][bi], .offset = st.gdp_conv_v_banks[gi][bi] - arena.buf.va, .size = cv_bytes });
-            try arena.zeroSlice(allocator, device, .{ .va = st.gdp_state_banks[gi][bi], .offset = st.gdp_state_banks[gi][bi] - arena.buf.va, .size = gs_bytes });
-        }
+    for (0..types.GDP_BANKS) |bi| {
+        try arena.zeroSlice(allocator, device, .{
+            .va = arena.buf.va + st.gdp_bank_offsets[bi],
+            .offset = st.gdp_bank_offsets[bi],
+            .size = st.gdp_bank_bytes,
+        });
     }
     const zero: u32 = 0;
     try device.copyH2D(arena.buf, st.pos_gpu_va - arena.buf.va, std.mem.asBytes(&zero));
@@ -418,6 +416,7 @@ pub const Runner = struct {
     kv_resident_tokens: u32 = 0,
     enforce_min_safe_ring: bool = true,
     free_blocks: std.ArrayList(u32) = .empty,
+    ref_counts: []u32,
     enforce_zero_eager_decode: bool = false,
     graphs: std.ArrayList(GraphEntry) = .empty,
     host_tok_buf: [MAX_LOGIT_ROWS]u32 = @splat(0),
@@ -469,6 +468,9 @@ pub const Runner = struct {
             bi -= 1;
             free_blocks.appendAssumeCapacity(bi);
         }
+        const ref_counts = try allocator.alloc(u32, pool_blocks);
+        errdefer allocator.free(ref_counts);
+        @memset(ref_counts, 0);
 
         const ranks = try allocator.alloc(RankState, tp_world);
         var init_cnt: usize = 0;
@@ -484,6 +486,7 @@ pub const Runner = struct {
             .kv_resident_tokens = kv_resident_tokens,
             .enforce_min_safe_ring = enforce_min_safe_ring,
             .free_blocks = free_blocks,
+            .ref_counts = ref_counts,
         };
         errdefer {
             for (0..sig_cnt) |ri| {
@@ -594,6 +597,7 @@ pub const Runner = struct {
         }
         self.graphs.deinit(self.allocator);
         self.free_blocks.deinit(self.allocator);
+        self.allocator.free(self.ref_counts);
         if (self.tp_group) |*tp| tp.deinit();
         for (self.ranks, 0..) |*rk, ri| {
             self.device.freeSignal(rk.dev_idx, self.sigs[ri]);
@@ -623,6 +627,7 @@ pub const Runner = struct {
             try slot.blocks.ensureTotalCapacity(self.allocator, needed_blocks);
             for (0..add_n) |_| {
                 const blk = self.free_blocks.pop().?;
+                self.ref_counts[blk] = 1;
                 slot.blocks.appendAssumeCapacity(blk);
             }
         }
@@ -637,12 +642,61 @@ pub const Runner = struct {
         }
     }
 
-    pub fn releaseSeqBlocks(self: *Runner, slot: *types.SeqSlot) !void {
-        if (slot.blocks.items.len > 0) {
-            try self.free_blocks.appendSlice(self.allocator, slot.blocks.items);
-            slot.blocks.clearRetainingCapacity();
+    pub fn releaseBlock(self: *Runner, blk: u32) void {
+        if (blk >= self.kv_pool_blocks) return;
+        if (self.ref_counts[blk] > 0) self.ref_counts[blk] -= 1;
+        if (self.ref_counts[blk] == 0) {
+            self.free_blocks.appendAssumeCapacity(blk);
         }
+    }
+
+    fn uniformPoolRelease(ctx: *anyopaque, blk: u32) void {
+        const self: *Runner = @ptrCast(@alignCast(ctx));
+        self.releaseBlock(blk);
+    }
+
+    pub fn uniformBlockPool(self: *Runner) radix_tree.UniformBlockPool {
+        return .{
+            .ctx = self,
+            .ref_counts = self.ref_counts,
+            .releaseFn = uniformPoolRelease,
+        };
+    }
+
+    pub fn releaseSeqBlocks(self: *Runner, slot: *types.SeqSlot) !void {
+        for (slot.blocks.items) |blk| {
+            self.releaseBlock(blk);
+        }
+        slot.blocks.clearRetainingCapacity();
         slot.uploaded_blocks = 0;
+    }
+
+    pub fn syncPosGpu(self: *Runner, slot: *const types.SeqSlot) !void {
+        for (self.ranks, 0..) |*rk, ri| {
+            const st = &slot.ranks[ri];
+            try self.device.copyH2D(rk.arena_kv.buf, st.pos_gpu_va - rk.arena_kv.buf.va, std.mem.asBytes(&slot.pos));
+        }
+    }
+
+    pub fn captureGdpSnapshot(self: *Runner, slot: *const types.SeqSlot, host_rank_bufs: []const []u8) !void {
+        const bank = slot.active_bank;
+        for (self.ranks, 0..) |*rk, ri| {
+            const st = &slot.ranks[ri];
+            if (st.gdp_bank_bytes == 0) continue;
+            try self.device.copyD2H(host_rank_bufs[ri][0..st.gdp_bank_bytes], rk.arena_kv.buf, st.gdp_bank_offsets[bank]);
+        }
+    }
+
+    pub fn restoreGdpSnapshot(self: *Runner, slot: *types.SeqSlot, host_rank_bufs: []const []const u8) !void {
+        slot.active_bank = 0;
+        slot.has_mtp_pending = false;
+        for (self.ranks, 0..) |*rk, ri| {
+            const st = &slot.ranks[ri];
+            if (st.gdp_bank_bytes > 0) {
+                try self.device.copyH2D(rk.arena_kv.buf, st.gdp_bank_offsets[0], host_rank_bufs[ri][0..st.gdp_bank_bytes]);
+            }
+        }
+        try self.syncPosGpu(slot);
     }
 
     pub fn syncAll(self: *Runner) !void {

@@ -31,7 +31,8 @@ __device__ __forceinline__ uint32_t fq4_read_u32(G_CPTR(uint32_t) p, bool use_sl
 __device__ __forceinline__ uint2 fq4_read_u64(G_CPTR(uint2) p, bool use_slc) {
 #if defined(HIX2_RDNA3)
     if (use_slc) {
-        return __builtin_nontemporal_load(p);
+        const uint64_t v = __builtin_nontemporal_load(reinterpret_cast<G_CPTR(uint64_t)>(p));
+        return make_uint2(static_cast<uint32_t>(v), static_cast<uint32_t>(v >> 32));
     }
 #else
     (void)use_slc;

@@ -18,6 +18,8 @@ pub const PatchKind = enum(u8) {
     top_k_u32,
     y_va_u64,
     uv_va_u64,
+    glp_alphas_va_u64,
+    glp_masks_va_u64,
 };
 
 pub const PatchContext = struct {
@@ -32,6 +34,8 @@ pub const PatchContext = struct {
     ple_base_va: u64 = 0,
     ple_stride_bytes: u64 = 0,
     base_bank: u32 = 0,
+    glp_alphas_va: u64 = 0,
+    glp_masks_va: u64 = 0,
 };
 
 pub const VisionPlaneVas = struct {
@@ -548,7 +552,7 @@ pub const AqlGraph = struct {
     pub fn recordPatch(self: *AqlGraph, seq_idx: u16, field_byte_offset: usize, kind: PatchKind) hal.Error!void {
         const off = @as(usize, self.last_ka_off) + field_byte_offset;
         const sz: usize = switch (kind) {
-            .ple_e_va_u64, .y_va_u64, .uv_va_u64 => 8,
+            .ple_e_va_u64, .y_va_u64, .uv_va_u64, .glp_alphas_va_u64, .glp_masks_va_u64 => 8,
             else => 4,
         };
         if (off + sz > self.kernarg_cap) return error.OutOfMemory;
@@ -1130,6 +1134,16 @@ pub fn applyPatchesToSliceWithContext(
             .top_k_u32 => {
                 const v: u32 = if (ctx.top_k_per_seq) |s| s[si] else 0;
                 std.mem.writeInt(u32, hp[slot.kernarg_off..][0..4], v, .little);
+            },
+            .glp_alphas_va_u64 => {
+                if (ctx.glp_alphas_va != 0) {
+                    std.mem.writeInt(u64, hp[slot.kernarg_off..][0..8], ctx.glp_alphas_va, .little);
+                }
+            },
+            .glp_masks_va_u64 => {
+                if (ctx.glp_masks_va != 0) {
+                    std.mem.writeInt(u64, hp[slot.kernarg_off..][0..8], ctx.glp_masks_va, .little);
+                }
             },
             .y_va_u64, .uv_va_u64 => {},
         }

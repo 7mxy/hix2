@@ -5551,12 +5551,13 @@ pub const NextHcReady = struct {
     s_hat_skip_f16: bool = false,
 };
 
+const glp_runtime = @import("../glp_runtime.zig");
+
 pub const SteerStepCtx = struct {
     active: bool = false,
-    uniform: bool = true,
-    uniform_alpha: f32 = 0.0,
-    sig: u64 = 0,
-    use_tok_alphas: bool = false,
+    step_ctxs: [abi.HIX2_TP_MAX_WORLD]glp_runtime.GlpStepCtx = @splat(.{}),
+    active_graphs_ptr: ?*const [abi.HIX2_TP_MAX_WORLD]?*aql_graph.AqlGraph = null,
+    capturing_ptr: ?*const bool = null,
 };
 
 fn submitSteerSite(
@@ -5568,6 +5569,7 @@ fn submitSteerSite(
     is_sub_out: bool,
     io_slot: u8,
 ) !void {
+    _ = io_slot;
     if (!steer_ctx.active) return;
     const st = &(self.steer.?);
     if (!st.plan.layer_active[l]) return;
@@ -5575,30 +5577,35 @@ fn submitSteerSite(
     const mc = &self.w.mc;
     const H: u32 = mc.hidden_size;
     const HC: u32 = mc.hc_count;
-    const is_concat_stream = (!is_sub_out) and (HC > 1) and (st.plan.hidden_size == H * HC);
-    const steer_H: u32 = if (is_concat_stream) H * HC else H;
-    const m_rows: u32 = if (is_sub_out or is_concat_stream) m_tot else m_tot * HC;
-    const hc_stride: u32 = if (is_sub_out or is_concat_stream) 1 else HC;
-    const rank: u32 = st.plan.rank;
+    const site: @import("../../loader/glp.zig").HookPoint = if (is_sub_out)
+        st.plan.hook_point
+    else if (st.plan.hook_point == .hc_fold_pre_engram)
+        .hc_fold_pre_engram
+    else
+        .residual_stream_post_layer;
 
+    // For hc_fold_pre_engram, when hook fires on sub_out (companion o_proj / wo_b),
+    // treat tensor width as H (hc_count=1 single-row sub_out); on residual stream s, pass HC streams.
+    _ = H;
+    _ = HC;
+    const cur_capturing = if (steer_ctx.capturing_ptr) |p| p.* else false;
     for (0..w) |r| {
         const rk = self.rankAt(r);
-        const sa = abi.Hix2Qwen4SteerArgs{
-            .x_io_va = if (is_sub_out) rk.scratch.sub_out.va else rk.scratch.s.va,
-            .dirs_va = st.layerDirsVa(r, l),
-            .scales_va = st.layerScalesVa(r, l),
-            .tok_alphas_va = if (steer_ctx.use_tok_alphas) st.ranks[r].tok_alphas_bufs[io_slot].va else 0,
-            .alpha = steer_ctx.uniform_alpha,
-            .m_rows = m_rows,
-            .hidden_size = steer_H,
-            .rank = rank,
-            .hc_stride = hc_stride,
-            .pad = 0,
-        };
-        switch (st.plan.mode) {
-            .add => try self.device.submitKernelEx(rk.q, rk.k.steer_add_f16, .{ m_rows, (steer_H + 255) / 256, 1 }, .{ 256, 1, 1 }, 0, std.mem.asBytes(&sa), null, q_pipe),
-            .project => try self.device.submitKernelEx(rk.q, rk.k.steer_project_f16, .{ m_tot, 1, 1 }, .{ 256, 1, 1 }, 0, std.mem.asBytes(&sa), null, q_pipe),
-        }
+        const x_va = if (is_sub_out) rk.scratch.sub_out.va else rk.scratch.s.va;
+        const cur_graph = if (steer_ctx.active_graphs_ptr) |gp| gp[r] else null;
+        try st.ranks[r].submitSiteEx(
+            rk.q,
+            cur_graph,
+            cur_capturing,
+            steer_ctx.step_ctxs[r],
+            site,
+            @intCast(l),
+            m_tot,
+            x_va,
+            .f16,
+            true,
+            is_sub_out,
+        );
     }
 }
 
@@ -6762,6 +6769,8 @@ pub const CapturePatchData = struct {
     ple_buf_used: u8,
     ple_e_stride: usize,
     base_bank: u32 = 0,
+    glp_alphas_vas: [abi.HIX2_TP_MAX_WORLD]u64 = @splat(0),
+    glp_masks_vas: [abi.HIX2_TP_MAX_WORLD]u64 = @splat(0),
 };
 
 fn buildRankPatchCtx(self: anytype, r: usize, pd: CapturePatchData) aql_graph.PatchContext {
@@ -6777,6 +6786,8 @@ fn buildRankPatchCtx(self: anytype, r: usize, pd: CapturePatchData) aql_graph.Pa
         .ple_base_va = ple_base,
         .ple_stride_bytes = pd.ple_e_stride,
         .base_bank = pd.base_bank,
+        .glp_alphas_va = pd.glp_alphas_vas[r],
+        .glp_masks_va = pd.glp_masks_vas[r],
     };
 }
 
@@ -8032,34 +8043,23 @@ fn forwardBatchImpl(
     };
 
     var steer_ctx = SteerStepCtx{};
+    var glp_alphas_vas: [abi.HIX2_TP_MAX_WORLD]u64 = @splat(0);
+    var glp_masks_vas: [abi.HIX2_TP_MAX_WORLD]u64 = @splat(0);
     if (self.steer) |*st| {
-        var first_alpha: f32 = 0.0;
-        var any_nonzero = false;
-        var all_equal = true;
+        if (self.chunk_inflight[0]) try self.drainChunkSlot(0);
+        if (self.chunk_inflight[1]) try self.drainChunkSlot(1);
         var tok_cursor: usize = 0;
-        for (items, 0..) |it, bi| {
+        for (items) |it| {
             const a_i = it.sampling.steer_alpha orelse st.default_alpha;
-            if (bi == 0) {
-                first_alpha = a_i;
-            } else if (a_i != first_alpha) {
-                all_equal = false;
-            }
-            if (a_i != 0.0) any_nonzero = true;
             const len_i = it.tokens.len;
             @memset(st.host_tok_alphas[tok_cursor .. tok_cursor + len_i], a_i);
             tok_cursor += len_i;
         }
-        if (any_nonzero) {
-            steer_ctx.active = true;
-            steer_ctx.uniform = all_equal;
-            steer_ctx.uniform_alpha = if (all_equal) first_alpha else 1.0;
-            steer_ctx.use_tok_alphas = !all_equal;
-            if (all_equal) {
-                const bits: u32 = @bitCast(first_alpha);
-                steer_ctx.sig = (@as(u64, bits) << 1) | 1;
-            } else {
-                steer_ctx.sig = 2;
-            }
+        steer_ctx.active = true;
+        for (0..w) |r| {
+            steer_ctx.step_ctxs[r] = try st.ranks[r].prepareStepSlices(st.host_tok_alphas[0..m_tot], null);
+            glp_alphas_vas[r] = steer_ctx.step_ctxs[r].alphas_va;
+            glp_masks_vas[r] = steer_ctx.step_ctxs[r].masks_va;
         }
     }
 
@@ -8140,19 +8140,11 @@ fn forwardBatchImpl(
             if (io_buf.host_ptr) |hp| {
                 const dst: [*]u32 = @ptrCast(@alignCast(hp + @as(usize, io_slot) * self.step_io_tok_stride));
                 @memcpy(dst[0..m_tot], self.host_batch_toks[0..m_tot]);
-                if (steer_ctx.use_tok_alphas) {
-                    const st = &(self.steer.?);
-                    try types.writeHostBuf(self.device, st.ranks[r].tok_alphas_bufs[io_slot], std.mem.sliceAsBytes(st.host_tok_alphas[0..m_tot]));
-                }
                 continue;
             }
         }
         used_pinned_tok = false;
         try rk.scratch_arena.copyIn(self.device, rk.scratch.tok_ids, std.mem.sliceAsBytes(self.host_batch_toks[0..m_tot]));
-        if (steer_ctx.use_tok_alphas) {
-            const st = &(self.steer.?);
-            try types.writeHostBuf(self.device, st.ranks[r].tok_alphas_bufs[io_slot], std.mem.sliceAsBytes(st.host_tok_alphas[0..m_tot]));
-        }
     }
     if (qsa_stage_active) {
         for (0..w) |r| {
@@ -8166,7 +8158,7 @@ fn forwardBatchImpl(
             }
         }
     }
-    if (used_pinned_tok or steer_ctx.use_tok_alphas) {
+    if (used_pinned_tok) {
         asm volatile ("sfence" ::: .{ .memory = true });
     }
 
@@ -8310,6 +8302,8 @@ fn forwardBatchImpl(
         .ple_buf_used = ple_buf_used,
         .ple_e_stride = ple_e_stride,
         .base_bank = if (verify_opt) |vo| vo.base_bank else 0,
+        .glp_alphas_vas = glp_alphas_vas,
+        .glp_masks_vas = glp_masks_vas,
     };
 
     if (can_use_graph) {
@@ -8333,7 +8327,7 @@ fn forwardBatchImpl(
             .need_full_logits = if (verify_opt != null and verify_opt.?.need_full_logits) 1 else 0,
             .verify_num_banks = if (verify_opt) |vo| vo.num_banks else 0,
             .io_slot = if (want_async_submit) io_slot else 0,
-            .steer_sig = steer_ctx.sig,
+            .steer_enabled = steer_ctx.active,
         };
         const rk0_g = self.rankAt(0);
         const h_kv0_g: u32 = rk0_g.w.sh.h_kv_local;
@@ -8425,6 +8419,8 @@ fn forwardBatchImpl(
             }
         }
     }
+    steer_ctx.active_graphs_ptr = &active_graphs;
+    steer_ctx.capturing_ptr = &active_capture;
 
     var can_async_commit = want_async_submit;
     if (!graph_replayed) {

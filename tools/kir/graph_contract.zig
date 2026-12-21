@@ -276,6 +276,31 @@ pub const KirGraphContract = struct {
                 "applyVisionPatches",
             },
         },
+        .{
+            .name = "kir_glp_runtime_double_buffered_zero_eager",
+            .rel_path = "src/model/glp_runtime.zig",
+            .required_tokens = &.{
+                "tok_alphas_bufs: [2]hal.GpuBuf",
+                "tok_layer_masks_bufs: [2]hal.GpuBuf",
+                ".glp_alphas_va_u64",
+                ".glp_masks_va_u64",
+            },
+            .forbidden_tokens = &.{
+                "enable_graphs = false",
+            },
+        },
+        .{
+            .name = "kir_glp_hip_uses_shared_abi_and_uniform_exits",
+            .rel_path = "kernels/hip/common/hix2_kir_glp.h",
+            .required_tokens = &.{
+                "hix2_glp_abi.h",
+                "hix2_glp_uniform_u32",
+            },
+            .forbidden_tokens = &.{
+                "flat_load_",
+                "flat_store_",
+            },
+        },
     };
 };
 

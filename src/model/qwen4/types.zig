@@ -16,6 +16,7 @@ const api = @import("../../server/openai_anthropic.zig");
 const dense_gemm = @import("../dense_gemm.zig");
 const spec = @import("../../spec/spec.zig");
 const glp = @import("../../loader/glp.zig");
+const glp_runtime = @import("../glp_runtime.zig");
 const ngram = @import("ngram.zig");
 const moe_routing = @import("moe_routing.zig");
 
@@ -86,7 +87,6 @@ comptime {
     if (@sizeOf(abi.Hix2Qwen4GdnRecurrenceBankedArgs) != 144) @compileError("Hix2Qwen4GdnRecurrenceBankedArgs size mismatch");
     if (@sizeOf(abi.Hix2Qwen4QsaIdxRingCommitBankedArgs) != 104) @compileError("Hix2Qwen4QsaIdxRingCommitBankedArgs size mismatch");
     if (@sizeOf(abi.Hix2Qwen4MoeGroupSmallMArgs) != 40) @compileError("Hix2Qwen4MoeGroupSmallMArgs size mismatch");
-    if (@sizeOf(abi.Hix2Qwen4SteerArgs) != 56) @compileError("Hix2Qwen4SteerArgs size mismatch");
     if (@sizeOf(abi.Hix2CpuTailSlotHdr) != 128) @compileError("Hix2CpuTailSlotHdr size mismatch");
     if (@sizeOf(abi.Hix2Qwen4CpuTailMergeArgs) != 64) @compileError("Hix2Qwen4CpuTailMergeArgs size mismatch");
     if (@sizeOf(abi.Hix2Qwen4CpuTailFallbackQuantArgs) != 64) @compileError("Hix2Qwen4CpuTailFallbackQuantArgs size mismatch");
@@ -128,7 +128,7 @@ pub const Qwen4GraphKey = struct {
     sample_mask: u32 = 0,
     sampling_mask: u32 = 0,
     sparse_mask: u32 = 0,
-    steer_sig: u64 = 0,
+    steer_enabled: bool = false,
     slots: [GRAPH_MAX_BATCH]u8 = @splat(0xFF),
     tok_lens: [GRAPH_MAX_BATCH]u8 = @splat(0),
     split_cnts: [GRAPH_MAX_BATCH]u8 = @splat(0),
@@ -448,11 +448,8 @@ pub const Qwen4Kernels = struct {
     dflash2: DFlash2Kernels,
     // NVIDIA SoloSpec speculative decoding kernels (HIX2-KIR)
     solospec: SoloSpecKernels,
-    // weightle.ss GLP activation steering kernels
-    steer_add_f16: hal.KernelDesc,
-    steer_add_f32: hal.KernelDesc,
-    steer_project_f16: hal.KernelDesc,
-    steer_project_f32: hal.KernelDesc,
+    // weightle.ss GLP activation steering kernels (shared glp_common.hsaco)
+    glp: glp_runtime.GlpKernels,
     // Unified GGML quantized kernels (ggml_quant.hsaco)
     ggml: GgmlKernels,
     // Native FITQ quantized kernels (fitq_quant.hsaco)
@@ -689,10 +686,10 @@ pub fn loadQwen4KernelsForDevEx(
     const verify_moe_layer_v6_tp_m8 = device.getKernel(verify_moe_mod, "hix2_qwen4_verify_moe_layer_v6_tp_m8") catch zero_kern;
     const verify_moe_layer_v6_prof_m8 = device.getKernel(verify_moe_mod, "hix2_qwen4_verify_moe_layer_v6_prof_m8") catch verify_moe_layer_v6_m8;
     const verify_moe_layer_v6_tp_prof_m8 = device.getKernel(verify_moe_mod, "hix2_qwen4_verify_moe_layer_v6_tp_prof_m8") catch verify_moe_layer_v6_tp_m8;
-    const steer_mod: ?hal.ModuleHandle = if (load_steer)
-        try device.loadHsacoFile(allocator, io, dev_idx, hsaco_dir, "qwen4_steer.hsaco")
+    const glp_kernels: glp_runtime.GlpKernels = if (load_steer)
+        try glp_runtime.GlpKernels.load(device, allocator, io, dev_idx, hsaco_dir)
     else
-        null;
+        std.mem.zeroes(glp_runtime.GlpKernels);
     const solospec_mod: ?hal.ModuleHandle = if (load_solospec)
         try device.loadHsacoFile(allocator, io, dev_idx, hsaco_dir, "solospec_kir.hsaco")
     else
@@ -1002,30 +999,39 @@ pub fn loadQwen4KernelsForDevEx(
             .carry_part = if (solospec_mod) |sm| try device.getKernel(sm, "hix2_solospec_carry_part_f32") else zero_kern,
             .carry_final = if (solospec_mod) |sm| try device.getKernel(sm, "hix2_solospec_carry_final_f32") else zero_kern,
         },
-        .steer_add_f16 = if (steer_mod) |sm| try device.getKernel(sm, "hix2_qwen4_steer_add_f16") else zero_kern,
-        .steer_add_f32 = if (steer_mod) |sm| try device.getKernel(sm, "hix2_qwen4_steer_add_f32") else zero_kern,
-        .steer_project_f16 = if (steer_mod) |sm| try device.getKernel(sm, "hix2_qwen4_steer_project_f16") else zero_kern,
-        .steer_project_f32 = if (steer_mod) |sm| try device.getKernel(sm, "hix2_qwen4_steer_project_f32") else zero_kern,
+        .glp = glp_kernels,
         .ggml = ggml_kernels,
         .fitq = fitq_kernels,
         .vocab_head = vocab_head_kernels,
     };
 }
 
-pub const RankSteerBufs = struct {
-    dirs_buf: hal.GpuBuf = undefined,
-    scales_buf: hal.GpuBuf = undefined,
-    tok_alphas_bufs: [2]hal.GpuBuf = undefined,
-    allocated: bool = false,
-};
+pub fn glpHookTable(mc: *const model_config.ModelConfig) glp_runtime.GlpHookTable {
+    const is_hc = (mc.hc_count > 1);
+    return .{
+        .model_name = "qwen4",
+        .supported_hooks_mask = glp.HookPoint.residual_stream_post_layer.bit() |
+            glp.HookPoint.ffn_out_pre_residual.bit() |
+            glp.HookPoint.attn_out_pre_residual.bit() |
+            (if (is_hc) glp.HookPoint.hc_fold_pre_engram.bit() else 0),
+        .default_hook = if (is_hc) .hc_fold_pre_engram else .residual_stream_post_layer,
+        .hidden_size = mc.hidden_size,
+        .hc_count = mc.hc_count,
+        .is_hc_model = is_hc,
+        .supports_companion_attn_writer = true,
+        .companion_writer_name = "o_proj",
+        .suppresses_next_layer_norm_fuse = true,
+    };
+}
 
-/// Runtime state for weightle.ss GLP activation steering (Matt Suiche @msuiche).
+/// Runtime state for weightle.ss GLP v1-v4 activation steering (Matt Suiche @msuiche).
 pub const Qwen4SteerRuntime = struct {
     allocator: std.mem.Allocator,
     plan: glp.SteeringPlan,
     default_alpha: f32,
     host_tok_alphas: []f32,
-    ranks: [abi.HIX2_TP_MAX_WORLD]RankSteerBufs = @splat(.{}),
+    ranks: [abi.HIX2_TP_MAX_WORLD]glp_runtime.GlpRuntime = undefined,
+    allocated_ranks: [abi.HIX2_TP_MAX_WORLD]bool = @splat(false),
     tp_world: u32,
 
     pub fn init(
@@ -1034,31 +1040,30 @@ pub const Qwen4SteerRuntime = struct {
         device: hal.DeviceHAL,
         mc: *const model_config.ModelConfig,
         cfg: Qwen4EngineConfig,
-        tp_world: u32,
+        rank_glp_kernels: []const glp_runtime.GlpKernels,
         mem_kind: hal.MemKind,
     ) !Qwen4SteerRuntime {
         const steer_path = cfg.steer_file orelse return error.InvalidArgs;
+        const tp_world: u32 = @intCast(rank_glp_kernels.len);
         const filter_opt: ?[]bool = if (cfg.steer_layers) |ls|
             try glp.parseLayerFilter(allocator, ls, mc.num_hidden_layers)
         else
             null;
         defer if (filter_opt) |lf| allocator.free(lf);
 
-        const is_hc = (mc.hc_count > 1);
+        const table = glpHookTable(mc);
         var owned_by_rt = false;
-        var plan = try glp.loadFromFile(allocator, io, steer_path, .{
-            .num_layers = mc.num_hidden_layers,
-            .hidden_size = mc.hidden_size,
-            .hc_count = mc.hc_count,
-            .is_hc_model = is_hc,
-            .allow_hook_mismatch = cfg.steer_allow_hook_mismatch,
-            .expected_hook_point = if (is_hc) .hc_fold_pre_engram else .residual_stream_post_layer,
-            .layer_filter = filter_opt,
-        });
+        var plan = try glp.loadFromFile(allocator, io, steer_path, table.loadOptions(
+            mc.num_hidden_layers,
+            cfg.steer_allow_hook_mismatch,
+            filter_opt,
+        ));
         errdefer if (!owned_by_rt) plan.deinit();
+        try table.validatePlan(&plan);
 
         const default_alpha: f32 = cfg.steer_alpha orelse plan.alpha_default;
-        const max_m: usize = @max(@as(usize, @intCast(cfg.max_chunk)), 1);
+        plan.alpha_default = default_alpha;
+        const max_m: usize = @max(@as(usize, @intCast(cfg.max_chunk)), 64);
         const host_tok_alphas = try allocator.alloc(f32, max_m);
         errdefer if (!owned_by_rt) allocator.free(host_tok_alphas);
         @memset(host_tok_alphas, default_alpha);
@@ -1073,43 +1078,30 @@ pub const Qwen4SteerRuntime = struct {
         owned_by_rt = true;
         errdefer rt.deinit(device, true);
 
-        const dirs_bytes = std.mem.sliceAsBytes(rt.plan.dirs_f32);
-        const scales_bytes = std.mem.sliceAsBytes(rt.plan.dir_layer_scales);
-        const alphas_bytes = max_m * @sizeOf(f32);
         const w: usize = @intCast(tp_world);
         for (0..w) |r| {
-            const dev_idx: u32 = @intCast(r);
-            const dirs_buf = try device.allocMem(dev_idx, @max(dirs_bytes.len, 64), mem_kind);
-            errdefer device.freeMem(dirs_buf);
-            try writeHostBuf(device, dirs_buf, dirs_bytes);
-
-            const scales_buf = try device.allocMem(dev_idx, @max(scales_bytes.len, 64), mem_kind);
-            errdefer device.freeMem(scales_buf);
-            try writeHostBuf(device, scales_buf, scales_bytes);
-
-            const tok_alphas_buf0 = try device.allocMem(dev_idx, @max(alphas_bytes, 64), .host_pinned);
-            errdefer device.freeMem(tok_alphas_buf0);
-            const tok_alphas_buf1 = try device.allocMem(dev_idx, @max(alphas_bytes, 64), .host_pinned);
-            rt.ranks[r] = .{
-                .dirs_buf = dirs_buf,
-                .scales_buf = scales_buf,
-                .tok_alphas_bufs = .{ tok_alphas_buf0, tok_alphas_buf1 },
-                .allocated = true,
-            };
+            rt.ranks[r] = try glp_runtime.GlpRuntime.initEx(
+                allocator,
+                device,
+                @intCast(r),
+                rank_glp_kernels[r],
+                &rt.plan,
+                @intCast(max_m),
+                mem_kind,
+            );
+            rt.allocated_ranks[r] = true;
         }
         return rt;
     }
 
     pub fn deinit(self: *Qwen4SteerRuntime, device: hal.DeviceHAL, gpu_idle: bool) void {
+        _ = device;
         if (gpu_idle) {
             const w: usize = @intCast(self.tp_world);
             for (0..w) |r| {
-                if (self.ranks[r].allocated) {
-                    device.freeMem(self.ranks[r].dirs_buf);
-                    device.freeMem(self.ranks[r].scales_buf);
-                    device.freeMem(self.ranks[r].tok_alphas_bufs[0]);
-                    device.freeMem(self.ranks[r].tok_alphas_bufs[1]);
-                    self.ranks[r].allocated = false;
+                if (self.allocated_ranks[r]) {
+                    self.ranks[r].deinit();
+                    self.allocated_ranks[r] = false;
                 }
             }
         }
@@ -1117,14 +1109,26 @@ pub const Qwen4SteerRuntime = struct {
         self.plan.deinit();
     }
 
-    pub inline fn layerDirsVa(self: *const Qwen4SteerRuntime, r: usize, layer: usize) u64 {
-        const stride = @as(u64, self.plan.rank) * @as(u64, self.plan.hidden_size) * @sizeOf(f32);
-        return self.ranks[r].dirs_buf.va + @as(u64, layer) * stride;
+    pub fn cacheSalt(self: *const Qwen4SteerRuntime, req_alpha: ?f32, req_layer_mask: ?[2]u64) u128 {
+        return self.ranks[0].cacheSalt(req_alpha, req_layer_mask);
     }
 
-    pub inline fn layerScalesVa(self: *const Qwen4SteerRuntime, r: usize, layer: usize) u64 {
-        const stride = @as(u64, self.plan.rank) * @sizeOf(f32);
-        return self.ranks[r].scales_buf.va + @as(u64, layer) * stride;
+    pub fn prepareStepSlices(
+        self: *Qwen4SteerRuntime,
+        tok_alphas: []const f32,
+        tok_layer_masks: ?[]const [2]u64,
+        out_alphas_vas: *[abi.HIX2_TP_MAX_WORLD]u64,
+        out_masks_vas: *[abi.HIX2_TP_MAX_WORLD]u64,
+    ) !u1 {
+        const w: usize = @intCast(self.tp_world);
+        var slot: u1 = 0;
+        for (0..w) |r| {
+            const ctx = try self.ranks[r].prepareStepSlices(tok_alphas, tok_layer_masks);
+            if (r == 0) slot = ctx.io_slot;
+            out_alphas_vas[r] = ctx.alphas_va;
+            out_masks_vas[r] = ctx.masks_va;
+        }
+        return slot;
     }
 };
 

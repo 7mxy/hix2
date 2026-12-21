@@ -1914,23 +1914,6 @@ struct Hix2Dflash2ConvF16GemmArgs {
     uint32_t pad1;
 };
 
-/* weightle.ss GLP (spec_version = 3) activation steering kernel arguments.
- * Attribution: GLP specification & weightle.ss reference design by Matt Suiche (@msuiche)
- * — https://github.com/msuiche/weightless
- */
-struct Hix2Qwen4SteerArgs {
-    uint64_t x_io_va;        /* [m_rows, hidden_size] f16 or f32 in/out buffer */
-    uint64_t dirs_va;        /* [rank, hidden_size] f32 direction basis U[j, :] */
-    uint64_t scales_va;      /* [rank] f32 per-component layer scales */
-    uint64_t tok_alphas_va;  /* optional [m_tokens] f32 per-token alpha (0 => scalar alpha) */
-    float alpha;             /* scalar steer_alpha when tok_alphas_va == 0 */
-    uint32_t m_rows;         /* total rows (m_tokens * hc_stride) */
-    uint32_t hidden_size;    /* H */
-    uint32_t rank;           /* k (1..64) */
-    uint32_t hc_stride;      /* row / hc_stride => token index into tok_alphas_va */
-    uint32_t pad;
-};
-
 #define HIX2_MOE_SKIP_EID 0xFFFFFFFFu
 
 enum Hix2CpuTailStatus {
@@ -2128,7 +2111,6 @@ static_assert(sizeof(struct Hix2Dflash2TpTopkMergeArgs) == 56, "Hix2Dflash2TpTop
 static_assert(sizeof(struct Hix2Dflash2ConvAddRmsNormArgs) == 80, "Hix2Dflash2ConvAddRmsNormArgs size");
 static_assert(sizeof(struct Hix2Dflash2ConvW8GemmArgs) == 88, "Hix2Dflash2ConvW8GemmArgs size");
 static_assert(sizeof(struct Hix2Dflash2ConvF16GemmArgs) == 88, "Hix2Dflash2ConvF16GemmArgs size");
-static_assert(sizeof(struct Hix2Qwen4SteerArgs) == 56, "Hix2Qwen4SteerArgs size");
 static_assert(sizeof(struct Hix2CpuTailSlotHdr) == 128, "Hix2CpuTailSlotHdr size");
 static_assert(__builtin_offsetof(struct Hix2CpuTailSlotHdr, seq) == 64, "Hix2CpuTailSlotHdr cacheline split");
 static_assert(sizeof(struct Hix2Qwen4CpuTailMergeArgs) == 64, "Hix2Qwen4CpuTailMergeArgs size");

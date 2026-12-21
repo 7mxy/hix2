@@ -1,4 +1,5 @@
 import Hix2Formal.Wave32Model
+import Hix2Formal.GlpVerifyProof
 import Hix2Formal.P2pRingProof
 import Hix2Formal.MegaSyncProof
 import Hix2Formal.KirLdsProof

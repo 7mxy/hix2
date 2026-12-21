@@ -16,9 +16,13 @@ const batched_decode = @import("../model/inkling2/batched_decode.zig");
 const dspark = @import("../model/inkling2/dspark.zig");
 const vision = @import("../model/inkling2/vision.zig");
 const lfm3_engine = @import("../model/lfm3/engine.zig");
+const lfm3_runner = @import("../model/lfm3/runner.zig");
+const lfm3_cfg = @import("../model/lfm3/config.zig");
 const mistral5_engine = @import("../model/mistral5/engine.zig");
 const mistral5_weights = @import("../model/mistral5/weights.zig");
 const qwen4_runner = @import("../model/qwen4/runner.zig");
+const qwen4_types = @import("../model/qwen4/types.zig");
+const glp_runtime = @import("../model/glp_runtime.zig");
 const qwen4_e2e_test = @import("../model/qwen4/e2e_test.zig");
 const backend_mod = @import("../model/backend.zig");
 const spec = @import("../spec/spec.zig");
@@ -1121,6 +1125,19 @@ pub fn runQwen4ServeOrLoopback(opts: Qwen4ServeOpts, out: anytype) !void {
     if (want_q4_solospec) {
         try qwen4_runner.weights.addSoloSpecVramEstimate(c.allocator, c.io, &df2_extra, &pack_info.mc, c.tp_world, c.solospec_adapter_spec);
     }
+    const q4_steer_vram: u64 = if (c.steer_file) |sf|
+        try glp_runtime.probeFileDeviceVramBytes(
+            c.allocator,
+            c.io,
+            sf,
+            qwen4_types.glpHookTable(&pack_info.mc),
+            pack_info.mc.num_hidden_layers,
+            c.steer_allow_hook_mismatch,
+            c.steer_layers,
+        )
+    else
+        0;
+    df2_extra.scratch_bytes +|= q4_steer_vram;
     const min_moe_pool_bytes = pack_info.minMoePoolBytes();
     const explicit_moe_mb: ?usize = if (c.moe_offload_pct) |pct|
         computeQwen4MoeOffloadBudget(&pack_info.mc, pack_info.full_weights_bytes, pack_info.offloaded_weights_bytes, pct, min_moe_pool_bytes)
@@ -1222,6 +1239,11 @@ pub fn runQwen4ServeOrLoopback(opts: Qwen4ServeOpts, out: anytype) !void {
         try qwen4_runner.weights.addSoloSpecVramEstimate(c.allocator, c.io, &q4_est_full, &pack_info.mc, c.tp_world, c.solospec_adapter_spec);
         try qwen4_runner.weights.addSoloSpecVramEstimate(c.allocator, c.io, &q4_est_512, &pack_info.mc, c.tp_world, c.solospec_adapter_spec);
         try qwen4_runner.weights.addSoloSpecVramEstimate(c.allocator, c.io, &q4_est_off, &pack_info.mc, c.tp_world, c.solospec_adapter_spec);
+    }
+    if (q4_steer_vram > 0) {
+        q4_est_full.scratch_bytes +|= q4_steer_vram;
+        q4_est_512.scratch_bytes +|= q4_steer_vram;
+        q4_est_off.scratch_bytes +|= q4_steer_vram;
     }
     const q4_per_tok_scratch: u64 = (q4_est_512.scratch_bytes -| q4_est_full.scratch_bytes) / 256;
     const q4_base_scratch: u64 = q4_est_full.scratch_bytes -| (256 * q4_per_tok_scratch);
@@ -1494,7 +1516,7 @@ pub fn runLfm3Serve(opts: Lfm3ServeOpts, out: anytype) !void {
         try out.print("Error: lfm3_omni does not support --ram-budget-mb or --spill-dir\n", .{});
         return error.InvalidArgs;
     }
-    try rejectQwen4OnlyServeOpts(c.steer_file, c.moe_topk, c.moe_token_alpha_explicit, out);
+    try rejectNonQwen4MoeServeOpts(c.moe_topk, c.moe_token_alpha_explicit, out);
     const lfm3_max_seq: u32 = @intCast(c.max_seq_len_opt orelse @min(@as(usize, 32768), c.active_model_cfg.max_position_embeddings));
     const lfm3_cu_count: u32 = if (c.topo.num_gpus > 0 and c.topo.gpus[0].simd_count > 0)
         @max(@as(u32, 1), c.topo.gpus[0].simd_count / 2)
@@ -1506,6 +1528,22 @@ pub fn runLfm3Serve(opts: Lfm3ServeOpts, out: anytype) !void {
         .max_active_seqs = std.math.clamp(c.max_active_seqs, 1, lfm3_engine.max_batch_slots),
         .served_model_name = c.served_model_name,
         .enforce_zero_eager_decode = true,
+        .steer_file = c.steer_file,
+        .steer_alpha = c.steer_alpha,
+        .steer_layers = c.steer_layers,
+        .steer_allow_hook_mismatch = c.steer_allow_hook_mismatch,
+        .steer_vram_bytes = if (c.steer_file) |sf|
+            try glp_runtime.probeFileDeviceVramBytes(
+                c.allocator,
+                c.io,
+                sf,
+                lfm3_runner.glpHookTable(),
+                lfm3_cfg.Lfm3Config.layers,
+                c.steer_allow_hook_mismatch,
+                c.steer_layers,
+            )
+        else
+            0,
     };
     const budget: u64 = @intFromFloat(@as(f64, @floatFromInt(c.topo.gpus[0].vram_bytes)) * c.gpu_mem_util);
     while (ecfg.max_active_seqs > 1 and lfm3_engine.estimateVramBytes(ecfg) > budget) ecfg.max_active_seqs -= 1;
@@ -1557,7 +1595,7 @@ pub fn runLfm3Serve(opts: Lfm3ServeOpts, out: anytype) !void {
     );
 }
 
-/// Rejects serve options that are currently wired only on the qwen4_moe runner.
+/// Rejects serve options that are not supported by the selected model family.
 fn rejectQwen4OnlyServeOpts(
     steer_file: ?[]const u8,
     moe_topk: ?u32,
@@ -1565,9 +1603,17 @@ fn rejectQwen4OnlyServeOpts(
     out: anytype,
 ) !void {
     if (steer_file != null) {
-        try out.print("Error: --steer-file GLP steering is currently supported on qwen4_moe only\n", .{});
+        try out.print("Error: --steer-file GLP steering is supported on qwen4_moe, mistral5, and lfm3_omni only\n", .{});
         return error.InvalidArgs;
     }
+    return rejectNonQwen4MoeServeOpts(moe_topk, moe_token_alpha_explicit, out);
+}
+
+fn rejectNonQwen4MoeServeOpts(
+    moe_topk: ?u32,
+    moe_token_alpha_explicit: bool,
+    out: anytype,
+) !void {
     if (moe_topk != null or moe_token_alpha_explicit) {
         try out.print("Error: --moe-topk and --moe-token-alpha are currently supported on qwen4_moe only\n", .{});
         return error.InvalidArgs;
@@ -1582,7 +1628,7 @@ pub const Mistral5ServeOpts = struct {
 
 pub fn runMistral5Serve(opts: Mistral5ServeOpts, out: anytype) !void {
     const c = opts.common;
-    try rejectQwen4OnlyServeOpts(c.steer_file, c.moe_topk, c.moe_token_alpha_explicit, out);
+    try rejectNonQwen4MoeServeOpts(c.moe_topk, c.moe_token_alpha_explicit, out);
     const pfp = c.pack_file_path orelse {
         try out.print("Error: mistral5 serving requires --model <dir|repo|pack>\n", .{});
         return error.InvalidArgs;
@@ -1639,6 +1685,22 @@ pub fn runMistral5Serve(opts: Mistral5ServeOpts, out: anytype) !void {
         .max_active_seqs = std.math.clamp(c.max_active_seqs, 1, mistral5_engine.max_batch_slots),
         .served_model_name = c.served_model_name,
         .kv_mode = kv_mode,
+        .steer_file = c.steer_file,
+        .steer_alpha = c.steer_alpha,
+        .steer_layers = c.steer_layers,
+        .steer_allow_hook_mismatch = c.steer_allow_hook_mismatch,
+        .steer_vram_bytes = if (c.steer_file) |sf|
+            try glp_runtime.probeFileDeviceVramBytes(
+                c.allocator,
+                c.io,
+                sf,
+                m5_types.glpHookTable(&info.mc),
+                info.mc.num_hidden_layers,
+                c.steer_allow_hook_mismatch,
+                c.steer_layers,
+            )
+        else
+            0,
         .kv_pool_blocks = req_host_blocks,
         .kv_resident_tokens = if (c.kv_resident_tokens > 0) c.kv_resident_tokens else if (c.kv_host_tokens > 0) auto_resident_default else 0,
         .use_mtp = want_mtp,
@@ -2508,6 +2570,23 @@ test "resolveQwen4AutoMaxSeq and computeQwen4VramSnapshots fit 24GiB and 32GiB G
     try std.testing.expectEqual(@as(usize, 0), computeQwen4VramSnapshots(avail_24_095, avail_24_095 - 1024, 100 * 1024 * 1024, 16));
     try std.testing.expectEqual(@as(usize, 3), computeQwen4VramSnapshots(avail_24_095, avail_24_095 - 350 * 1024 * 1024, 100 * 1024 * 1024, 16));
     try std.testing.expectEqual(@as(usize, 16), computeQwen4VramSnapshots(avail_32_090, avail_32_090 - 4 * giB, 100 * 1024 * 1024, 16));
+
+    // Tight VRAM near gpu_mem_util cap: GLP steer_vram reservation shifts auto-KV and auto-max-seq cleanly
+    const glp_vram = glp_runtime.estimateMaxDeviceVramBytes(mc.num_hidden_layers, mc.hidden_size, mc.hc_count);
+    const est_fp16_8k = try qwen4_runner.weights.estimateServingVramFromConfig(&mc, w_base, 8192, 256, .fp16, 1, false);
+    const tight_fp16_avail = est_fp16_8k.weights_bytes + est_fp16_8k.scratch_bytes + est_fp16_8k.per_slot_bytes * 2 + 128 * 1024 * 1024;
+    try std.testing.expectEqual(
+        kv_conv_pager.KvCacheMode.fp16,
+        resolveQwen4AutoKvMode(&mc, w_base, tight_fp16_avail, 256, 2, 8192, 0, 1, false, 0, 0, 0),
+    );
+    try std.testing.expectEqual(
+        kv_conv_pager.KvCacheMode.int8_per32,
+        resolveQwen4AutoKvMode(&mc, w_base, tight_fp16_avail, 256, 2, 8192, 0, 1, false, 0, 0, glp_vram),
+    );
+    const auto_avail = est_fp16_8k.weights_bytes + est_fp16_8k.scratch_bytes + est_fp16_8k.per_slot_bytes * 4;
+    const seq_no_glp = resolveQwen4AutoMaxSeq(&mc, w_base, auto_avail, 256, 2, .int8_per32, 1, false, 0, 0, 0);
+    const seq_with_glp = resolveQwen4AutoMaxSeq(&mc, w_base, auto_avail, 256, 2, .int8_per32, 1, false, 0, 0, glp_vram);
+    try std.testing.expect(seq_with_glp < seq_no_glp);
 }
 
 pub fn selectQwen4PrefillChunk(
@@ -2609,14 +2688,15 @@ test "writeAutotuneBannerInfo and resolveServeSkuKey handle off vs active autotu
     try std.testing.expectEqualStrings(" autotune=bandit l2_kb=6144 l3_kb=98304 power_cap_w=180", w_ban.buffered());
 }
 
-test "rejectQwen4OnlyServeOpts rejects steer_file and moe_topk flags" {
+test "rejectQwen4OnlyServeOpts rejects moe_topk and unsupported-model steer_file" {
     var err_buf: [256]u8 = undefined;
     var ew = std.Io.Writer.fixed(&err_buf);
     try rejectQwen4OnlyServeOpts(null, null, false, &ew);
+    try rejectNonQwen4MoeServeOpts(null, false, &ew);
     try std.testing.expectError(error.InvalidArgs, rejectQwen4OnlyServeOpts("/tmp/fake.gguf", null, false, &ew));
-    try std.testing.expectError(error.InvalidArgs, rejectQwen4OnlyServeOpts(null, 8, false, &ew));
+    try std.testing.expectError(error.InvalidArgs, rejectNonQwen4MoeServeOpts(8, false, &ew));
     ew = std.Io.Writer.fixed(&err_buf);
-    try std.testing.expectError(error.InvalidArgs, rejectQwen4OnlyServeOpts(null, null, true, &ew));
+    try std.testing.expectError(error.InvalidArgs, rejectNonQwen4MoeServeOpts(null, true, &ew));
 }
 
 test "Qwen4EngineConfig defaults keep legacy qsa_ws retired in serve" {

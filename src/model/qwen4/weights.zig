@@ -3974,7 +3974,7 @@ pub const Qwen4SnapSlot = struct {
     in_vram: bool = false,
     last_used_seq: u64 = 0,
     comp_bytes: usize = 0,
-    steer_alpha_bits: u32 = 0,
+    steer_cache_salt: u128 = 0,
     snap: Qwen4PrefixSnapshot = .{},
 };
 

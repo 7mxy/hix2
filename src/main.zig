@@ -915,6 +915,9 @@ test {
     _ = cpu_tail;
     _ = moe_expert;
     _ = cpu_hal;
+    _ = @import("loader/glp.zig");
+    _ = @import("model/glp_runtime.zig");
+    _ = @import("model/deepseek41/config.zig");
     _ = vektor1_config;
     _ = vektor1_runner;
     _ = vektor1_test;
@@ -1003,6 +1006,7 @@ test {
     _ = @import("model/mistral5/vision.zig");
     _ = @import("model/mistral5/weights.zig");
     _ = @import("model/mistral5/runner.zig");
+    _ = @import("model/lfm3/runner.zig");
     _ = @import("model/lfm3/config.zig");
     _ = @import("model/lfm3/pack.zig");
     _ = @import("model/lfm3/pack_test.zig");

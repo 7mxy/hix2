@@ -2346,3 +2346,58 @@ void hix2_mistral5_moe_weighted_reduce_f16(Hix2Mistral5MoeReduceArgs args) {
     }
     reinterpret_cast<G_PTR(uint16_t)>(args.out_va)[static_cast<uint64_t>(t) * args.dim + d] = hix2_f2h_bits(acc);
 }
+
+// Grid: (m_tokens, ceil(hidden_size / 256), 1), Block: (256)
+// Computes y0 + y1 in FP32 so shortcut-MoE pre-residual GLP runs without F16 quantization.
+extern "C" __global__ __launch_bounds__(256)
+void hix2_mistral5_vec_add_f32(Hix2Mistral5WideWriteGlpArgs args) {
+    const uint32_t t = static_cast<uint32_t>(blockIdx.x);
+    const uint32_t d = static_cast<uint32_t>(blockIdx.y) * 256u + static_cast<uint32_t>(threadIdx.x);
+    if (t >= args.m_tokens || d >= args.hidden_size) return;
+
+    const uint64_t idx = static_cast<uint64_t>(t) * args.hidden_size + d;
+    const float a = hix2_h_bits2f(reinterpret_cast<G_CPTR(uint16_t)>(args.y0_va)[idx]);
+    const float b = hix2_h_bits2f(reinterpret_cast<G_CPTR(uint16_t)>(args.y1_va)[idx]);
+    reinterpret_cast<G_PTR(float)>(args.steer_y_va)[idx] = a + b;
+}
+
+// Grid: (m_tokens, ceil(hidden_size / 256), 1), Block: (256)
+// Reads FP32 steered sum from steer_y_va when steered, or exact FP32 (y0 + y1) when alpha_eff == 0 or masked.
+extern "C" __global__ __launch_bounds__(256)
+void hix2_mistral5_wide_write_steered_f16(Hix2Mistral5WideWriteGlpArgs args) {
+    const uint32_t t = static_cast<uint32_t>(blockIdx.x);
+    const uint32_t d = static_cast<uint32_t>(blockIdx.y) * 256u + static_cast<uint32_t>(threadIdx.x);
+    if (t >= args.m_tokens || d >= args.hidden_size) return;
+
+    bool steered = true;
+    if (args.tok_layer_masks_va != 0ull && args.layer_idx < 128u) {
+        G_CPTR(uint64_t) mp = reinterpret_cast<G_CPTR(uint64_t)>(args.tok_layer_masks_va) +
+                              static_cast<uint64_t>(t) * 2ull + (args.layer_idx >> 6u);
+        if (((*mp >> (args.layer_idx & 63u)) & 1ull) == 0ull) steered = false;
+    }
+    const float alpha_t = (args.tok_alphas_va != 0ull)
+        ? reinterpret_cast<G_CPTR(float)>(args.tok_alphas_va)[t]
+        : args.alpha_default;
+    if (alpha_t == 0.0f) steered = false;
+
+    const uint32_t H = args.hidden_size;
+    const uint32_t S = args.num_streams;
+    const uint64_t y_idx = static_cast<uint64_t>(t) * H + d;
+    const float y = steered
+        ? reinterpret_cast<G_CPTR(float)>(args.steer_y_va)[y_idx]
+        : (hix2_h_bits2f(reinterpret_cast<G_CPTR(uint16_t)>(args.y0_va)[y_idx]) +
+           hix2_h_bits2f(reinterpret_cast<G_CPTR(uint16_t)>(args.y1_va)[y_idx]));
+
+    G_CPTR(float) ret_l = reinterpret_cast<G_CPTR(float)>(args.ret_logit_va);
+    G_CPTR(float) wrt_l = reinterpret_cast<G_CPTR(float)>(args.write_logit_va);
+    G_PTR(uint16_t) st_row = reinterpret_cast<G_PTR(uint16_t)>(args.streams_va) +
+                             static_cast<uint64_t>(t) * S * H;
+
+    for (uint32_t s = 0u; s < S; ++s) {
+        const float r_fac = 1.0f - args.max_forget * m5_sigmoid_f32(-ret_l[s]);
+        const float w_fac = 2.0f * m5_sigmoid_f32(wrt_l[s]);
+        const uint64_t idx = static_cast<uint64_t>(s) * H + d;
+        const float prev = hix2_h_bits2f(st_row[idx]);
+        st_row[idx] = hix2_f2h_bits(r_fac * prev + w_fac * y);
+    }
+}

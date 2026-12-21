@@ -46,6 +46,23 @@ struct Hix2Mistral5WideWriteArgs {
     float max_forget;
 };
 
+struct Hix2Mistral5WideWriteGlpArgs {
+    uint64_t streams_va;
+    uint64_t y0_va;
+    uint64_t y1_va;
+    uint64_t steer_y_va;
+    uint64_t ret_logit_va;
+    uint64_t write_logit_va;
+    uint64_t tok_alphas_va;
+    uint64_t tok_layer_masks_va;
+    uint32_t m_tokens;
+    uint32_t hidden_size;
+    uint32_t num_streams;
+    uint32_t layer_idx;
+    float alpha_default;
+    float max_forget;
+};
+
 struct Hix2Mistral5ActArgs {
     uint64_t x_va;
     uint64_t out_va;

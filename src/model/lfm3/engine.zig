@@ -23,6 +23,7 @@ const vcn = @import("../../hal/vcn.zig");
 const vcn_pool_mod = @import("../vcn_vision_pool.zig");
 const chunk_policy = @import("../../sched/chunk_policy.zig");
 const prof_mod = @import("../../sched/prof.zig");
+const glp_runtime = @import("../glp_runtime.zig");
 
 const C = cfgm.Lfm3Config;
 
@@ -50,6 +51,11 @@ pub const EngineConfig = struct {
     /// Load the speech decoder (depthformer + LiquidCodec) when the pack has one.
     speech: bool = true,
     enforce_zero_eager_decode: bool = false,
+    steer_file: ?[]const u8 = null,
+    steer_alpha: ?f32 = null,
+    steer_layers: ?[]const u8 = null,
+    steer_allow_hook_mismatch: bool = false,
+    steer_vram_bytes: usize = 0,
 };
 
 pub const image_token_id: u32 = 125030;
@@ -64,11 +70,23 @@ const mixed_start_id: u32 = 125015;
 const max_image_tokens: u32 = 4096;
 const img_emb_bytes: usize = @as(usize, max_image_tokens) * vision_mod.out_dim * 2;
 
-/// VRAM the engine will take: weights + activations + one `SeqState` per slot.
-pub fn estimateVramBytes(cfg: EngineConfig) usize {
+/// Off-arena device VRAM taken by GLP steering tensors when `--steer-file` is configured.
+pub fn steerVramBytes(cfg: EngineConfig) usize {
+    if (cfg.steer_file == null) return 0;
+    if (cfg.steer_vram_bytes > 0) return cfg.steer_vram_bytes;
+    return glp_runtime.estimateMaxDeviceVramBytes(C.layers, C.hidden, 1);
+}
+
+/// VRAM reserved inside `Lfm3Engine.arena`: weights + activations + one `SeqState` per slot.
+pub fn estimateArenaVramBytes(cfg: EngineConfig) usize {
     const vis: usize = (if (cfg.vision) vision_mod.Vision.weights_bytes + vision_mod.Vision.bytes(cfg.max_image_patches) else 0) + (if (cfg.audio) audio_mod.Audio.weights_bytes + audio_mod.Audio.bytes() else 0) + (if (cfg.vision or cfg.audio) cfg.max_active_seqs * (img_emb_bytes + 256) else 0) + (if (cfg.speech) speech_mod.Speech.weights_bytes + speech_mod.Speech.bytes() + 8192 + cfg.max_active_seqs * 4352 else 0);
     return vis + weights_budget + runner.Runner.bytes(cfg.max_chunk, @intCast(cfg.max_active_seqs)) + @as(usize, cfg.max_chunk) * C.hidden * 2 +
         cfg.max_active_seqs * (runner.SeqState.bytes(cfg.max_seq_len) + snapCap(cfg) * runner.SeqState.conv_bytes + 1280) + 4 * 1024 * 1024;
+}
+
+/// Total device VRAM the engine will take: arena allocations plus off-arena GLP steering tensors.
+pub fn estimateVramBytes(cfg: EngineConfig) usize {
+    return estimateArenaVramBytes(cfg) + steerVramBytes(cfg);
 }
 
 /// A run of image placeholder tokens in the prompt and the image behind it.
@@ -122,6 +140,7 @@ const Slot = struct {
     /// Conv-ring snapshots (ascending token positions); snap `i` lives at `snap.va + i * conv_bytes`.
     snap: arena_mod.VramSlice = undefined,
     snap_pos: std.ArrayList(u32) = .empty,
+    steer_cache_salt: u128 = 0,
     kv_copy_descs: arena_mod.VramSlice = undefined,
     last_used: u64 = 0,
 };
@@ -204,14 +223,20 @@ pub const Lfm3Engine = struct {
         });
 
         const k = try runner.loadKernels(allocator, io, device, hsaco_dir);
-        eng.arena = try arena_mod.VramArena.init(device, 0, estimateVramBytes(cfg), mem_kind);
+        eng.arena = try arena_mod.VramArena.init(device, 0, estimateArenaVramBytes(cfg), mem_kind);
         errdefer eng.arena.deinit(device);
+        var rn_ready = false;
+        errdefer if (rn_ready) eng.rn.deinit();
         {
             var pack = try hix2pack.Hix2PackStream.open(allocator, pack_path, false, false);
             defer pack.deinit();
             const w = try runner.loadWeights(allocator, device, &eng.arena, &pack);
             eng.rn = try runner.Runner.init(allocator, device, q, sig, k, w, &eng.arena, cfg.max_chunk, @intCast(cfg.max_active_seqs));
+            rn_ready = true;
             eng.rn.enforce_zero_eager_decode = cfg.enforce_zero_eager_decode;
+            if (cfg.steer_file) |sf| {
+                try eng.rn.attachSteer(io, hsaco_dir, sf, cfg.steer_alpha, cfg.steer_layers, cfg.steer_allow_hook_mismatch);
+            }
         }
         eng.vision = null;
         eng.audio = null;
@@ -511,10 +536,15 @@ pub const Lfm3Engine = struct {
 
     /// Longest snapshot position, over all slots, inside the prompt's common prefix with that slot's tokens. Never
     /// the whole prompt: at least one token must be prefilled to get logits.
-    fn findHit(self: *Lfm3Engine, prompt: []const u32) Hit {
+    fn effectiveSteerCacheSalt(self: *const Lfm3Engine, req_alpha: ?f32) u128 {
+        const st = if (self.rn.steer) |*s| s else return 0;
+        return st.rt.cacheSalt(req_alpha, null);
+    }
+
+    fn findHit(self: *Lfm3Engine, prompt: []const u32, steer_salt: u128) Hit {
         var best = Hit{};
         for (self.slots) |*s| {
-            if (s.snap_pos.items.len == 0) continue;
+            if (s.snap_pos.items.len == 0 or s.steer_cache_salt != steer_salt) continue;
             const n = commonPrefix(s.keys.items, prompt);
             for (s.snap_pos.items, 0..) |sp, i| {
                 if (sp <= n and sp < prompt.len and sp > best.pos) best = .{ .src = s, .pos = sp, .snap_idx = i };
@@ -584,7 +614,8 @@ pub const Lfm3Engine = struct {
     fn admitWaiting(self: *Lfm3Engine) !void {
         while (self.waiting.items.len > 0) {
             const wr0 = self.waiting.items[0];
-            const hit = self.findHit(wr0.keys);
+            const wr_salt = self.effectiveSteerCacheSalt(wr0.sampling.steer_alpha);
+            const hit = self.findHit(wr0.keys, wr_salt);
             var tgt: ?*Slot = self.pickIdle(hit.src);
             if (tgt == null and hit.src != null and !hit.src.?.in_use) tgt = hit.src;
             const sl = tgt orelse break;
@@ -617,6 +648,7 @@ pub const Lfm3Engine = struct {
             sl.in_use = true;
             sl.req_id = wr.req_id;
             sl.sampling = wr.sampling;
+            sl.steer_cache_salt = wr_salt;
             sl.eos_token_id = wr.eos_token_id;
             sl.prompt_len = wr.prompt_tokens.len;
             sl.processed_pos = hit.pos;
@@ -652,7 +684,7 @@ pub const Lfm3Engine = struct {
         const m: u32 = @intCast(toks.len);
         try self.rn.embed(&self.arena, toks, self.h.va);
         if (sl.runs.len > 0) try self.spliceImages(sl, start_pos, m, self.h.va);
-        const ref = [_]runner.SeqRef{.{ .st = &sl.state, .start_pos = start_pos, .rows = m, .is_decode = false }};
+        const ref = [_]runner.SeqRef{.{ .st = &sl.state, .start_pos = start_pos, .rows = m, .is_decode = false, .steer_alpha = sl.sampling.steer_alpha }};
         if (!want_tok) {
             try self.rn.forwardBatch(&ref, self.h.va, null);
             return 0;
@@ -711,7 +743,7 @@ pub const Lfm3Engine = struct {
 
         for (batch, 0..) |sl, i| {
             self.ids_scratch[i] = sl.history.items[sl.history.items.len - 1];
-            refs[i] = .{ .st = &sl.state, .start_pos = @intCast(sl.processed_pos), .rows = 1 };
+            refs[i] = .{ .st = &sl.state, .start_pos = @intCast(sl.processed_pos), .rows = 1, .steer_alpha = sl.sampling.steer_alpha };
             sps[i] = sl.sampling;
             us[i] = uniform(sl);
             if (!slotIsSpeaking(sl)) all_speaking = false;
@@ -744,7 +776,7 @@ pub const Lfm3Engine = struct {
             pf_is_last = pf.processed_pos + pf_chunk == pf.prompt_len;
             pf_want_tok = pf_is_last and pf.sampling.max_tokens > 0;
             const pf_toks = pf.history.items[pf.processed_pos..][0..pf_chunk];
-            refs[n] = .{ .st = &pf.state, .start_pos = @intCast(pf.processed_pos), .rows = @intCast(pf_chunk), .is_decode = false };
+            refs[n] = .{ .st = &pf.state, .start_pos = @intCast(pf.processed_pos), .rows = @intCast(pf_chunk), .is_decode = false, .steer_alpha = pf.sampling.steer_alpha };
             const pf_h_va = self.h.va + @as(u64, n) * C.hidden * 2;
             const pf_sample_cpu = pf_want_tok and !slotIsSpeaking(pf);
 
@@ -808,7 +840,7 @@ pub const Lfm3Engine = struct {
                 pf_want_tok = pf_is_last and pf.sampling.max_tokens > 0;
                 const pf_toks = pf.history.items[pf.processed_pos..][0..pf_chunk];
                 @memcpy(self.ids_scratch[n .. n + pf_chunk], pf_toks);
-                refs[n] = .{ .st = &pf.state, .start_pos = @intCast(pf.processed_pos), .rows = @intCast(pf_chunk), .is_decode = false };
+                refs[n] = .{ .st = &pf.state, .start_pos = @intCast(pf.processed_pos), .rows = @intCast(pf_chunk), .is_decode = false, .steer_alpha = pf.sampling.steer_alpha };
                 sps[n] = pf.sampling;
                 us[n] = uniform(pf);
                 total_rows += pf_chunk;
@@ -1145,4 +1177,16 @@ test "Lfm3 MixedBatchPolicy caps total decode+prefill tokens to dense tile_bm=64
     try std.testing.expectEqual(@as(usize, 64), cap_c2);
     try std.testing.expectEqual(@as(usize, 62), cap_c2 -| 2);
     try std.testing.expectEqual(@as(usize, 0), mp.prefillBudget(64));
+}
+
+test "Lfm3 estimateVramBytes includes GLP steering VRAM budget outside arena" {
+    const base_cfg = EngineConfig{};
+    const steered_default_cfg = EngineConfig{ .steer_file = "dummy.glp" };
+    const steered_exact_cfg = EngineConfig{ .steer_file = "dummy.glp", .steer_vram_bytes = 4 * 1024 * 1024 };
+    try std.testing.expectEqual(estimateArenaVramBytes(base_cfg), estimateVramBytes(base_cfg));
+    try std.testing.expect(estimateVramBytes(steered_default_cfg) > estimateArenaVramBytes(steered_default_cfg));
+    try std.testing.expectEqual(
+        estimateArenaVramBytes(steered_exact_cfg) + 4 * 1024 * 1024,
+        estimateVramBytes(steered_exact_cfg),
+    );
 }

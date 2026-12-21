@@ -29,6 +29,7 @@ pub const RadixNode = struct {
     frontier_prev: u32 = vpage.NONE,
     frontier_next: u32 = vpage.NONE,
     gen: u32 = 0,
+    steer_salt: u128 = 0,
 };
 
 pub const UniformBlockPool = struct {
@@ -127,6 +128,20 @@ pub const RadixTree = struct {
         return h;
     }
 
+    fn hashBlockSalted(block_tokens: *const [BLOCK_SIZE]u32, steer_salt: u128) u64 {
+        var h = hashBlock(block_tokens);
+        if (steer_salt != 0) {
+            const lo: u64 = @truncate(steer_salt);
+            const hi: u64 = @truncate(steer_salt >> 64);
+            h ^= lo +% 0x94d0_49bb_1331_11eb;
+            h *%= 0xbf58_476d_1ce4_e5b9;
+            h ^= hi +% 0x517c_c1b7_2722_0a95;
+            h *%= 0x94d0_49bb_1331_11eb;
+            h ^= h >> 31;
+        }
+        return h;
+    }
+
     fn edgeKey(parent: ?u32, blk_hash: u64) u64 {
         const p: u64 = if (parent) |pid| @as(u64, pid) + 1 else 0;
         return (p *% 0x9e37_79b9_7f4a_7c15) ^ blk_hash;
@@ -155,11 +170,15 @@ pub const RadixTree = struct {
     }
 
     fn findChild(self: *const RadixTree, parent: ?u32, blk: *const [BLOCK_SIZE]u32, blk_hash: u64) ?u32 {
+        return self.findChildSalted(parent, blk, blk_hash, 0);
+    }
+
+    fn findChildSalted(self: *const RadixTree, parent: ?u32, blk: *const [BLOCK_SIZE]u32, blk_hash: u64, steer_salt: u128) ?u32 {
         const ek = edgeKey(parent, blk_hash);
         var cur: ?u32 = self.edge_head.get(ek);
         while (cur) |nid| {
             const node = &self.nodes.items[nid];
-            if (node.alive and node.parent == parent and node.block_hash == blk_hash and std.mem.eql(u32, &node.tokens, blk)) {
+            if (node.alive and node.parent == parent and node.block_hash == blk_hash and node.steer_salt == steer_salt and std.mem.eql(u32, &node.tokens, blk)) {
                 return nid;
             }
             cur = self.edge_next.items[nid];
@@ -397,6 +416,10 @@ pub const RadixTree = struct {
 
     /// Finds the longest block-aligned cached prefix of `tokens`, updating LRU/SLRU metadata.
     pub fn matchPrefix(self: *RadixTree, tokens: []const u32) MatchResult {
+        return self.matchPrefixSalted(tokens, 0);
+    }
+
+    pub fn matchPrefixSalted(self: *RadixTree, tokens: []const u32, steer_salt: u128) MatchResult {
         const n_full_blks = tokens.len / BLOCK_SIZE;
         var parent: ?u32 = null;
         var matched: usize = 0;
@@ -410,8 +433,8 @@ pub const RadixTree = struct {
         self.tick += 1;
         for (0..n_full_blks) |lb| {
             const blk_ptr: *const [BLOCK_SIZE]u32 = @ptrCast(tokens[lb * BLOCK_SIZE ..][0..BLOCK_SIZE].ptr);
-            const h = hashBlock(blk_ptr);
-            const nid = self.findChild(parent, blk_ptr, h) orelse break;
+            const h = hashBlockSalted(blk_ptr, steer_salt);
+            const nid = self.findChildSalted(parent, blk_ptr, h, steer_salt) orelse break;
             self.touchNode(nid);
             parent = nid;
             last_nid = nid;
@@ -445,6 +468,16 @@ pub const RadixTree = struct {
         seq_idx: usize,
         tokens: []const u32,
     ) !MatchResult {
+        return self.bindPrefixToSeqSalted(pager, seq_idx, tokens, 0);
+    }
+
+    pub fn bindPrefixToSeqSalted(
+        self: *RadixTree,
+        pager: *KvPagerMod.KvPager,
+        seq_idx: usize,
+        tokens: []const u32,
+        steer_salt: u128,
+    ) !MatchResult {
         const layers = self.trackedLayers();
         const n_full_blks = tokens.len / BLOCK_SIZE;
         self.tick += 1;
@@ -456,8 +489,8 @@ pub const RadixTree = struct {
 
         for (0..n_full_blks) |lb| {
             const blk_ptr: *const [BLOCK_SIZE]u32 = @ptrCast(tokens[lb * BLOCK_SIZE ..][0..BLOCK_SIZE].ptr);
-            const h = hashBlock(blk_ptr);
-            const nid = self.findChild(parent, blk_ptr, h) orelse break;
+            const h = hashBlockSalted(blk_ptr, steer_salt);
+            const nid = self.findChildSalted(parent, blk_ptr, h, steer_salt) orelse break;
             if (self.nodes.items[nid].tier != .vram) break;
             self.touchNode(nid);
             try bindVramNodeToSeq(pager, layers, seq_idx, lb, self.nodePhysBlocks(nid));
@@ -489,7 +522,20 @@ pub const RadixTree = struct {
         tokens: []const u32,
         max_blocks_opt: ?usize,
     ) !MatchResult {
-        const store = store_opt orelse return self.bindPrefixToSeq(pager, seq_idx, tokens);
+        return self.bindPrefixWithOffloadSalted(pager, store_opt, q_compute, seq_idx, tokens, max_blocks_opt, 0);
+    }
+
+    pub fn bindPrefixWithOffloadSalted(
+        self: *RadixTree,
+        pager: *KvPagerMod.KvPager,
+        store_opt: ?*KvOffloadMod.KvOffloadStore,
+        q_compute: ?hal.QueueHandle,
+        seq_idx: usize,
+        tokens: []const u32,
+        max_blocks_opt: ?usize,
+        steer_salt: u128,
+    ) !MatchResult {
+        const store = store_opt orelse return self.bindPrefixToSeqSalted(pager, seq_idx, tokens, steer_salt);
         const raw_limit = tokens.len / BLOCK_SIZE;
         const limit = if (max_blocks_opt) |mb| @min(raw_limit, mb) else raw_limit;
         if (limit == 0) return .{
@@ -506,8 +552,8 @@ pub const RadixTree = struct {
         var parent: ?u32 = null;
         for (0..limit) |lb| {
             const blk_ptr: *const [BLOCK_SIZE]u32 = @ptrCast(tokens[lb * BLOCK_SIZE ..][0..BLOCK_SIZE].ptr);
-            const h = hashBlock(blk_ptr);
-            const nid = self.findChild(parent, blk_ptr, h) orelse break;
+            const h = hashBlockSalted(blk_ptr, steer_salt);
+            const nid = self.findChildSalted(parent, blk_ptr, h, steer_salt) orelse break;
             self.touchNode(nid);
             try matched_nids.append(self.allocator, nid);
             parent = nid;
@@ -840,6 +886,17 @@ pub const RadixTree = struct {
         tokens: []const u32,
         snapshot_slot: ?u32,
     ) !?u32 {
+        return self.insertFromSeqSalted(pager, seq_idx, tokens, snapshot_slot, 0);
+    }
+
+    pub fn insertFromSeqSalted(
+        self: *RadixTree,
+        pager: *KvPagerMod.KvPager,
+        seq_idx: usize,
+        tokens: []const u32,
+        snapshot_slot: ?u32,
+        steer_salt: u128,
+    ) !?u32 {
         const n_full_blks = tokens.len / BLOCK_SIZE;
         if (n_full_blks == 0) return null;
 
@@ -849,8 +906,8 @@ pub const RadixTree = struct {
         var parent: ?u32 = null;
         for (0..n_full_blks) |lb| {
             const blk_ptr: *const [BLOCK_SIZE]u32 = @ptrCast(tokens[lb * BLOCK_SIZE ..][0..BLOCK_SIZE].ptr);
-            const h = hashBlock(blk_ptr);
-            if (self.findChild(parent, blk_ptr, h)) |existing| {
+            const h = hashBlockSalted(blk_ptr, steer_salt);
+            if (self.findChildSalted(parent, blk_ptr, h, steer_salt)) |existing| {
                 self.touchNode(existing);
                 // Reconcile duplicate physical blocks if an earlier orphaned copy differs from seq_idx.
                 if (self.nodes.items[existing].tier == .vram) {
@@ -909,6 +966,7 @@ pub const RadixTree = struct {
                 parent,
                 blk_ptr,
                 h,
+                steer_salt,
                 phys_tmp[0..self.tracked_len],
                 if (lb + 1 == n_full_blks) snapshot_slot else null,
             );
@@ -925,6 +983,7 @@ pub const RadixTree = struct {
         parent: ?u32,
         blk_ptr: *const [BLOCK_SIZE]u32,
         h: u64,
+        steer_salt: u128,
         phys: []const u32,
         snap_slot: ?u32,
     ) !u32 {
@@ -941,6 +1000,7 @@ pub const RadixTree = struct {
                 .parent = parent,
                 .tokens = blk_ptr.*,
                 .block_hash = h,
+                .steer_salt = steer_salt,
                 .child_count = 0,
                 .last_used_tick = self.tick,
                 .pinned_snapshot_slot = snap_slot,
@@ -966,6 +1026,7 @@ pub const RadixTree = struct {
                 .parent = parent,
                 .tokens = blk_ptr.*,
                 .block_hash = h,
+                .steer_salt = steer_salt,
                 .child_count = 0,
                 .last_used_tick = self.tick,
                 .pinned_snapshot_slot = snap_slot,
@@ -1019,6 +1080,17 @@ pub const RadixTree = struct {
         tokens: []const u32,
         snapshot_slot: ?u32,
     ) !?u32 {
+        return self.insertUniformBlocksSalted(pool, seq_blocks, tokens, snapshot_slot, 0);
+    }
+
+    pub fn insertUniformBlocksSalted(
+        self: *RadixTree,
+        pool: UniformBlockPool,
+        seq_blocks: []const u32,
+        tokens: []const u32,
+        snapshot_slot: ?u32,
+        steer_salt: u128,
+    ) !?u32 {
         std.debug.assert(self.tracked_len == 1);
         const n_full_blks = @min(seq_blocks.len, tokens.len / BLOCK_SIZE);
         if (n_full_blks == 0) return null;
@@ -1027,9 +1099,9 @@ pub const RadixTree = struct {
         var parent: ?u32 = null;
         for (0..n_full_blks) |lb| {
             const blk_ptr: *const [BLOCK_SIZE]u32 = @ptrCast(tokens[lb * BLOCK_SIZE ..][0..BLOCK_SIZE].ptr);
-            const h = hashBlock(blk_ptr);
+            const h = hashBlockSalted(blk_ptr, steer_salt);
             const new_pb = seq_blocks[lb];
-            if (self.findChild(parent, blk_ptr, h)) |existing| {
+            if (self.findChildSalted(parent, blk_ptr, h, steer_salt)) |existing| {
                 self.touchNode(existing);
                 const dst_pblocks = self.nodePhysBlocksMut(existing);
                 const old_pb = dst_pblocks[0];
@@ -1049,6 +1121,7 @@ pub const RadixTree = struct {
                 parent,
                 blk_ptr,
                 h,
+                steer_salt,
                 &phys_arr,
                 if (lb + 1 == n_full_blks) snapshot_slot else null,
             );
@@ -1067,6 +1140,18 @@ pub const RadixTree = struct {
         pool: UniformBlockPool,
         tokens: []const u32,
         max_usable_blocks: usize,
+    ) !MatchResult {
+        return self.bindPrefixUniformSalted(out_blocks, allocator, pool, tokens, max_usable_blocks, 0);
+    }
+
+    pub fn bindPrefixUniformSalted(
+        self: *RadixTree,
+        out_blocks: *std.ArrayList(u32),
+        allocator: std.mem.Allocator,
+        pool: UniformBlockPool,
+        tokens: []const u32,
+        max_usable_blocks: usize,
+        steer_salt: u128,
     ) !MatchResult {
         std.debug.assert(self.tracked_len == 1);
         const limit = @min(tokens.len / BLOCK_SIZE, max_usable_blocks);
@@ -1089,8 +1174,8 @@ pub const RadixTree = struct {
 
         for (0..limit) |lb| {
             const blk_ptr: *const [BLOCK_SIZE]u32 = @ptrCast(tokens[lb * BLOCK_SIZE ..][0..BLOCK_SIZE].ptr);
-            const h = hashBlock(blk_ptr);
-            const nid = self.findChild(parent, blk_ptr, h) orelse break;
+            const h = hashBlockSalted(blk_ptr, steer_salt);
+            const nid = self.findChildSalted(parent, blk_ptr, h, steer_salt) orelse break;
             self.touchNode(nid);
             try path_nids.append(allocator, nid);
             matched += 1;
@@ -1801,5 +1886,67 @@ test "RadixTree UniformBlockPool prefix match, snapshot boundary fallback, refco
     for (bound.items) |b| PoolHarness.release(&h, b);
     const ev2 = tree.clearUniformAll(h.pool());
     try std.testing.expectEqual(@as(usize, 2), ev2);
+    try std.testing.expectEqual(@as(usize, 8), h.free_len);
+}
+
+test "RadixTree SteerCacheSalt isolates uniform prefix and snapshots" {
+    const allocator = std.testing.allocator;
+    const LocalPool = struct {
+        free: [8]u32 = .{ 0, 1, 2, 3, 4, 5, 6, 7 },
+        free_len: usize = 8,
+        refs: [8]u32 = @splat(0),
+
+        fn allocBlk(self: *@This()) u32 {
+            self.free_len -= 1;
+            const b = self.free[self.free_len];
+            self.refs[b] = 1;
+            return b;
+        }
+        fn release(ctx: *anyopaque, blk: u32) void {
+            const self: *@This() = @ptrCast(@alignCast(ctx));
+            if (self.refs[blk] > 0) self.refs[blk] -= 1;
+            if (self.refs[blk] == 0) {
+                self.free[self.free_len] = blk;
+                self.free_len += 1;
+            }
+        }
+        fn pool(self: *@This()) UniformBlockPool {
+            return .{ .ctx = self, .ref_counts = &self.refs, .releaseFn = release };
+        }
+    };
+
+    var h = LocalPool{};
+    var tree = RadixTree.initWithLayers(allocator, &.{0});
+    defer tree.deinit();
+
+    var p_a: [32]u32 = undefined;
+    for (&p_a, 0..) |*t, i| t.* = @intCast(10 + i);
+    const blks_a = [_]u32{ h.allocBlk(), h.allocBlk() };
+    const blks_b = [_]u32{ h.allocBlk(), h.allocBlk() };
+
+    const salt_1: u128 = 0x1111_2222_3333_4444_5555_6666_7777_8888;
+    const salt_2: u128 = 0x9999_aaaa_bbbb_cccc_dddd_eeee_ffff_0001;
+
+    _ = try tree.insertUniformBlocksSalted(h.pool(), &blks_a, &p_a, 1, salt_1);
+    _ = try tree.insertUniformBlocksSalted(h.pool(), &blks_b, &p_a, 2, salt_2);
+    for (blks_a) |b| LocalPool.release(&h, b);
+    for (blks_b) |b| LocalPool.release(&h, b);
+
+    // Same tokens, different salts must never collide
+    const m1 = tree.matchPrefixSalted(&p_a, salt_1);
+    try std.testing.expectEqual(@as(?u32, 1), m1.snapshot_slot);
+    try std.testing.expectEqual(@as(usize, 32), m1.matched_tokens);
+
+    const m2 = tree.matchPrefixSalted(&p_a, salt_2);
+    try std.testing.expectEqual(@as(?u32, 2), m2.snapshot_slot);
+    try std.testing.expectEqual(@as(usize, 32), m2.matched_tokens);
+
+    // Unsalted (alpha = 0) shares neither salted entry
+    const m0 = tree.matchPrefixSalted(&p_a, 0);
+    try std.testing.expectEqual(@as(?u32, null), m0.snapshot_slot);
+    try std.testing.expectEqual(@as(usize, 0), m0.matched_tokens);
+
+    const ev = tree.clearUniformAll(h.pool());
+    try std.testing.expectEqual(@as(usize, 4), ev);
     try std.testing.expectEqual(@as(usize, 8), h.free_len);
 }

@@ -4,6 +4,8 @@
 const std = @import("std");
 const model_config = @import("../../loader/model_config.zig");
 const mxfp = @import("../../quant/mxfp.zig");
+const glp = @import("../../loader/glp.zig");
+const glp_runtime = @import("../glp_runtime.zig");
 
 pub const DeepSeek41Defaults = struct {
     pub const vocab_size: u32 = 129_280;
@@ -138,6 +140,97 @@ pub fn layerSchedule(mc: *const model_config.ModelConfig, layer_idx: u32) LayerS
         .kv_source_layers = mc.kv_source_layer_ids,
         .index_source_layers = mc.index_source_layer_ids,
     };
+}
+
+/// Hook-table schema and plan-validation contract for DeepSeek-V4.1.
+/// Note: `deepseek41` currently provides loader/config metadata only (no DeepSeek forward runner or `serve` path yet);
+/// runtime GLP serving execution in this codebase covers `qwen4`, `mistral5`, and `lfm3`.
+pub fn glpHookTable(mc: *const model_config.ModelConfig) glp_runtime.GlpHookTable {
+    return .{
+        .model_name = "deepseek41",
+        .supported_hooks_mask = glp.HookPoint.hc_fold_pre_engram.bit() |
+            glp.HookPoint.residual_stream_post_layer.bit() |
+            glp.HookPoint.attn_out_pre_residual.bit() |
+            glp.HookPoint.ffn_out_pre_residual.bit(),
+        .default_hook = .hc_fold_pre_engram,
+        .hidden_size = mc.hidden_size,
+        .hc_count = mc.hc_count,
+        .is_hc_model = (mc.hc_count > 1),
+        .supports_companion_attn_writer = true,
+        .companion_writer_name = "o_proj",
+        .suppresses_next_layer_norm_fuse = true,
+    };
+}
+
+pub const GLP_HOOK_TABLE: glp_runtime.GlpHookTable = .{
+    .model_name = "deepseek41",
+    .supported_hooks_mask = glp.HookPoint.hc_fold_pre_engram.bit() |
+        glp.HookPoint.residual_stream_post_layer.bit() |
+        glp.HookPoint.attn_out_pre_residual.bit() |
+        glp.HookPoint.ffn_out_pre_residual.bit(),
+    .default_hook = .hc_fold_pre_engram,
+    .hidden_size = DeepSeek41Defaults.hidden_size,
+    .hc_count = DeepSeek41Defaults.hc_count,
+    .is_hc_model = true,
+    .supports_companion_attn_writer = true,
+    .companion_writer_name = "o_proj",
+    .suppresses_next_layer_norm_fuse = true,
+};
+
+pub fn validateGlpPlan(mc: *const model_config.ModelConfig, plan: *const glp.SteeringPlan) !void {
+    const table = glpHookTable(mc);
+    try table.validatePlan(plan);
+}
+
+test "deepseek41 GLP hook table validates hc_fold_pre_engram and rejects concat" {
+    const mc = defaultModelConfig();
+    const table = glpHookTable(&mc);
+    try std.testing.expect(table.is_hc_model);
+    try std.testing.expect(table.supports_companion_attn_writer);
+    try std.testing.expectEqualStrings("o_proj", table.companion_writer_name.?);
+    try std.testing.expectEqual(glp.HookPoint.hc_fold_pre_engram, table.default_hook);
+
+    const opts = table.loadOptions(mc.num_hidden_layers, false, null);
+    try std.testing.expectEqual(DeepSeek41Defaults.hc_count, opts.hc_count);
+    try std.testing.expect(opts.supports_companion_attn_writer);
+
+    // hc_fold_pre_engram + concat fails closed with GlpCannotArmCompanionWriter
+    var dummy_plan = glp.SteeringPlan{
+        .allocator = std.testing.allocator,
+        .spec_version = 4,
+        .mode = .add,
+        .hook_point = .hc_fold_pre_engram,
+        .clamp = .none,
+        .stream_conv = .concat,
+        .derived_at = null,
+        .content_sha256 = null,
+        .probe_sha256 = null,
+        .computed_payload_sha256 = @splat(0),
+        .static_salt_digest = @splat(0),
+        .alpha_default = 1.0,
+        .clamp_tau_default = 0.0,
+        .rank = 1,
+        .orthonormal = false,
+        .has_probes = false,
+        .has_biases = false,
+        .has_taus = false,
+        .num_layers = 2,
+        .hidden_size = mc.hidden_size * mc.hc_count,
+        .model_hidden_size = mc.hidden_size,
+        .hc_count = mc.hc_count,
+        .dirs_f32 = &.{},
+        .probes_f32 = &.{},
+        .dir_layer_scales = &.{},
+        .dir_layer_biases = &.{},
+        .dir_layer_taus = &.{},
+        .layer_active = &.{},
+        .layer_mask_words = .{ 0, 0 },
+        .warnings = &.{},
+    };
+    try std.testing.expectError(error.GlpCannotArmCompanionWriter, validateGlpPlan(&mc, &dummy_plan));
+
+    dummy_plan.stream_conv = .mean;
+    try validateGlpPlan(&mc, &dummy_plan);
 }
 
 test "DeepSeek-V4.1 defaultModelConfig validates cleanly and computes Engram/KV schedule" {

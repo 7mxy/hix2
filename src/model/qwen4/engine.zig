@@ -25,6 +25,7 @@ const prof_mod = @import("../../sched/prof.zig");
 const step_pipeline_mod = @import("../../sched/step_pipeline.zig");
 const wait_queue = @import("../../sched/wait_queue.zig");
 const types = @import("types.zig");
+const glp_runtime = @import("../glp_runtime.zig");
 const hi2_v6_twopass = @import("../hi2_v6_twopass.zig");
 const weights = @import("weights.zig");
 const qsa_ws = @import("qsa_ws.zig");
@@ -1219,7 +1220,11 @@ pub const Qwen4Engine = struct {
         errdefer if (eng.dflash2) |*df| df.deinit(eng.device);
         errdefer if (eng.mtp) |*mt| mt.deinit(eng.device);
         if (eff_cfg.steer_file != null) {
-            eng.steer = try types.Qwen4SteerRuntime.init(allocator, io, device, &eng.w.mc, eff_cfg, tp_world, eng.weightsMemKind());
+            var rank_glp_k: [abi.HIX2_TP_MAX_WORLD]glp_runtime.GlpKernels = undefined;
+            for (0..tp_world) |ri| {
+                rank_glp_k[ri] = eng.rankAt(ri).k.glp;
+            }
+            eng.steer = try types.Qwen4SteerRuntime.init(allocator, io, device, &eng.w.mc, eff_cfg, rank_glp_k[0..tp_world], eng.weightsMemKind());
             const st = &(eng.steer.?);
             var active_layers: usize = 0;
             for (st.plan.layer_active) |act| {
@@ -2791,28 +2796,21 @@ pub const Qwen4Engine = struct {
         return false;
     }
 
-    fn canonicalSteerAlphaBits(v: f32) u32 {
-        return if (v == 0.0) 0 else @bitCast(v);
-    }
-
-    fn effectiveSteerAlphaBits(self: *const Qwen4Engine, req_alpha: ?f32) u32 {
+    fn effectiveSteerCacheSalt(self: *const Qwen4Engine, req_alpha: ?f32) u128 {
         const st = if (self.steer) |*s| s else return 0;
-        return canonicalSteerAlphaBits(req_alpha orelse st.default_alpha);
+        return st.cacheSalt(req_alpha, null);
     }
 
-    fn steerAlphaMatchesSnap(self: *const Qwen4Engine, snap_slot_opt: ?u32, req_alpha: ?f32) bool {
+    fn steerSaltMatchesSnap(self: *const Qwen4Engine, snap_slot_opt: ?u32, salt: u128) bool {
         const ss = snap_slot_opt orelse return false;
         if (ss >= self.snaps.len or !self.snaps[ss].used) return false;
         if (self.steer == null) return true;
-        return self.snaps[ss].steer_alpha_bits == self.effectiveSteerAlphaBits(req_alpha);
+        return self.snaps[ss].steer_cache_salt == salt;
     }
 
     pub fn captureRadixPrefix(self: *Qwen4Engine, sl: *types.Qwen4SeqSlot) anyerror!void {
         if (sl.vis_emb.len > 0 or sl.mrope_pos.len > 0 or sl.rope_delta != 0) return;
-        if (self.steer) |*st| {
-            const sl_bits = canonicalSteerAlphaBits(sl.sampling.steer_alpha orelse st.default_alpha);
-            if (sl_bits != canonicalSteerAlphaBits(st.default_alpha)) return;
-        }
+        const steer_salt = self.effectiveSteerCacheSalt(sl.sampling.steer_alpha);
         if (sl.processed_pos <= sl.cached_prefix_len) return;
         if (sl.processed_pos % RadixMod.BLOCK_SIZE != 0) return;
         if (sl.history.items.len < sl.processed_pos) return;
@@ -2822,7 +2820,7 @@ pub const Qwen4Engine = struct {
         if (self.dflash2) |*df| try df.syncSlotBankToLive(self, sl.slot_idx);
 
         const prefix_toks = sl.history.items[0..sl.processed_pos];
-        const existing = rt.matchPrefix(prefix_toks);
+        const existing = rt.matchPrefixSalted(prefix_toks, steer_salt);
         if (existing.matched_tokens == sl.processed_pos and existing.snapshot_tokens == sl.processed_pos) {
             if (existing.snapshot_slot) |old_ss| {
                 self.snap_lru_clock += 1;
@@ -2858,7 +2856,7 @@ pub const Qwen4Engine = struct {
         self.snaps[ss].used = true;
         self.snaps[ss].in_vram = use_vram;
         self.snaps[ss].comp_bytes = comp_bytes;
-        self.snaps[ss].steer_alpha_bits = self.effectiveSteerAlphaBits(sl.sampling.steer_alpha);
+        self.snaps[ss].steer_cache_salt = steer_salt;
         self.snap_lru_clock += 1;
         self.snaps[ss].last_used_seq = self.snap_lru_clock;
         errdefer self.freeSnapSlot(ss);
@@ -2876,10 +2874,10 @@ pub const Qwen4Engine = struct {
                     sl.processed_pos,
                 );
             }
-            _ = try pr.radix.?.insertFromSeq(&(pr.kv_pager.?), sl.slot_idx, prefix_toks, ss);
+            _ = try pr.radix.?.insertFromSeqSalted(&(pr.kv_pager.?), sl.slot_idx, prefix_toks, ss, steer_salt);
         }
 
-        _ = try rt.insertFromSeq(kp, sl.slot_idx, prefix_toks, ss);
+        _ = try rt.insertFromSeqSalted(kp, sl.slot_idx, prefix_toks, ss, steer_salt);
         sl.cached_prefix_len = sl.processed_pos;
     }
 
@@ -2955,8 +2953,9 @@ pub const Qwen4Engine = struct {
                 var reusable_blks: usize = 0;
                 if (wr.vis_emb.len == 0 and wr.mrope_pos.len == 0 and wr.prompt_tokens.len > 1) {
                     if (self.radix) |*rt| {
-                        const probe = rt.matchPrefix(wr.prompt_tokens[0 .. wr.prompt_tokens.len - 1]);
-                        if (self.steerAlphaMatchesSnap(probe.snapshot_slot, wr.sampling.steer_alpha)) {
+                        const wr_salt = self.effectiveSteerCacheSalt(wr.sampling.steer_alpha);
+                        const probe = rt.matchPrefixSalted(wr.prompt_tokens[0 .. wr.prompt_tokens.len - 1], wr_salt);
+                        if (self.steerSaltMatchesSnap(probe.snapshot_slot, wr_salt)) {
                             hit_toks = probe.snapshot_tokens;
                             reusable_blks = probe.vram_snapshot_blocks;
                             const total_blks = probe.snapshot_tokens / RadixMod.BLOCK_SIZE;
@@ -3089,8 +3088,9 @@ pub const Qwen4Engine = struct {
                     if (self.kv_pager) |*kp| {
                         if (wr.prompt_tokens.len > 1) {
                             const probe_len = wr.prompt_tokens.len - 1;
-                            const probe = rt.matchPrefix(wr.prompt_tokens[0..probe_len]);
-                            if (self.steerAlphaMatchesSnap(probe.snapshot_slot, wr.sampling.steer_alpha) and probe.snapshot_tokens > 0 and probe.snapshot_tokens <= probe_len) {
+                            const wr_salt = self.effectiveSteerCacheSalt(wr.sampling.steer_alpha);
+                            const probe = rt.matchPrefixSalted(wr.prompt_tokens[0..probe_len], wr_salt);
+                            if (self.steerSaltMatchesSnap(probe.snapshot_slot, wr_salt) and probe.snapshot_tokens > 0 and probe.snapshot_tokens <= probe_len) {
                                 const max_blks = probe.snapshot_tokens / RadixMod.BLOCK_SIZE;
                                 const promo_blks = max_blks -| probe.vram_snapshot_blocks;
                                 const m_res = if (self.kv_offload) |*kvo| blk: {
@@ -3098,16 +3098,16 @@ pub const Qwen4Engine = struct {
                                         _ = try self.ensureKvBudgetForSlot(promo_blks, sl.slot_idx);
                                     }
                                     const prom_before = kvo.stats.promotions_h2d;
-                                    const res = try rt.bindPrefixWithOffload(kp, kvo, self.q, sl.slot_idx, wr.prompt_tokens[0..probe.snapshot_tokens], max_blks);
+                                    const res = try rt.bindPrefixWithOffloadSalted(kp, kvo, self.q, sl.slot_idx, wr.prompt_tokens[0..probe.snapshot_tokens], max_blks, wr_salt);
                                     self.total_kv_offload_promotions += kvo.stats.promotions_h2d - prom_before;
                                     break :blk res;
-                                } else try rt.bindPrefixToSeq(kp, sl.slot_idx, wr.prompt_tokens[0..probe.snapshot_tokens]);
+                                } else try rt.bindPrefixToSeqSalted(kp, sl.slot_idx, wr.prompt_tokens[0..probe.snapshot_tokens], wr_salt);
 
                                 for (self.peer_ranks) |*pr| {
                                     const m_r = if (pr.kv_offload) |*kvo_r|
-                                        try pr.radix.?.bindPrefixWithOffload(&(pr.kv_pager.?), kvo_r, pr.q, sl.slot_idx, wr.prompt_tokens[0..probe.snapshot_tokens], max_blks)
+                                        try pr.radix.?.bindPrefixWithOffloadSalted(&(pr.kv_pager.?), kvo_r, pr.q, sl.slot_idx, wr.prompt_tokens[0..probe.snapshot_tokens], max_blks, wr_salt)
                                     else
-                                        try pr.radix.?.bindPrefixToSeq(&(pr.kv_pager.?), sl.slot_idx, wr.prompt_tokens[0..probe.snapshot_tokens]);
+                                        try pr.radix.?.bindPrefixToSeqSalted(&(pr.kv_pager.?), sl.slot_idx, wr.prompt_tokens[0..probe.snapshot_tokens], wr_salt);
                                     std.debug.assert(m_r.matched_tokens == m_res.matched_tokens and m_r.snapshot_slot == m_res.snapshot_slot);
                                 }
 

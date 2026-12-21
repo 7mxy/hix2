@@ -17,6 +17,8 @@ const types = @import("types.zig");
 const runner_mod = @import("runner.zig");
 const engine_mod = @import("engine.zig");
 const vision_test = @import("vision_test.zig");
+const glp = @import("../../loader/glp.zig");
+const glp_runtime = @import("../glp_runtime.zig");
 
 const Ctx = struct {
     allocator: std.mem.Allocator,
@@ -2565,6 +2567,369 @@ fn testRelu2FwhtAndCid18Gemm(c: Ctx, out: anytype) !void {
     }
 }
 
+fn glpF32ToBf16Bits(v: f32) u16 {
+    const bits: u32 = @bitCast(v);
+    if ((bits & 0x7FFFFFFF) > 0x7F800000) return @intCast((bits >> 16) | 0x0040);
+    return @intCast((bits + 0x7FFF + ((bits >> 16) & 1)) >> 16);
+}
+
+fn testGlpV1ToV4GpuParity(c: Ctx, out: anytype) !void {
+    const alloc = c.allocator;
+    const S: u32 = 3;
+    const H: u32 = 256;
+    const M: u32 = 4;
+    const R: u32 = 2;
+    const L: u32 = 2;
+
+    // 1) F16 / F32 / BF16 parity on v4 oblique projection + relu + layer_biases + layer_taus + mean/per_stream/concat + alpha=0 + layer_mask
+    var dirs_single = try alloc.alloc(f32, L * R * H);
+    defer alloc.free(dirs_single);
+    @memset(dirs_single, 0.0);
+    var probes_single = try alloc.alloc(f32, L * R * H);
+    defer alloc.free(probes_single);
+    @memset(probes_single, 0.0);
+    // Layer 1, comp 0: u = e_0, w = e_0 + 0.5*e_2 (biorthogonal: w . u = 1)
+    // Layer 1, comp 1: u = e_1, w = e_1 - 0.5*e_3 (biorthogonal: w . u = 1)
+    dirs_single[(1 * R + 0) * H + 0] = 1.0;
+    probes_single[(1 * R + 0) * H + 0] = 1.0;
+    probes_single[(1 * R + 0) * H + 2] = 0.5;
+    dirs_single[(1 * R + 1) * H + 1] = 1.0;
+    probes_single[(1 * R + 1) * H + 1] = 1.0;
+    probes_single[(1 * R + 1) * H + 3] = -0.5;
+
+    var scales = [_]f32{ 0.0, 0.0, 1.0, 0.75 };
+    var biases = [_]f32{ 0.0, 0.0, 0.5, -0.25 };
+    var taus = [_]f32{ 0.0, 0.0, 0.25, 0.1 };
+    var layer_active = [_]bool{ false, true };
+
+    const conventions = [_]glp.StreamConvention{ .single, .mean, .per_stream, .concat };
+    for (conventions) |conv| {
+        const eff_d: u32 = if (conv == .concat) S * H else H;
+        const hc_rows: u32 = if (conv == .concat) 1 else S;
+        var dirs_buf = try alloc.alloc(f32, L * R * eff_d);
+        defer alloc.free(dirs_buf);
+        @memset(dirs_buf, 0.0);
+        var probes_buf = try alloc.alloc(f32, L * R * eff_d);
+        defer alloc.free(probes_buf);
+        @memset(probes_buf, 0.0);
+        if (conv == .concat) {
+            dirs_buf[(1 * R + 0) * eff_d + 0] = 1.0;
+            probes_buf[(1 * R + 0) * eff_d + 0] = 1.0;
+            probes_buf[(1 * R + 0) * eff_d + 2] = 0.5;
+            dirs_buf[(1 * R + 1) * eff_d + 1] = 1.0;
+            probes_buf[(1 * R + 1) * eff_d + 1] = 1.0;
+            probes_buf[(1 * R + 1) * eff_d + 3] = -0.5;
+        } else {
+            @memcpy(dirs_buf, dirs_single);
+            @memcpy(probes_buf, probes_single);
+        }
+
+        const plan = glp.SteeringPlan{
+            .allocator = alloc,
+            .spec_version = 4,
+            .mode = .project,
+            .hook_point = .residual_stream_post_layer,
+            .clamp = .relu,
+            .stream_conv = conv,
+            .derived_at = null,
+            .content_sha256 = null,
+            .probe_sha256 = null,
+            .computed_payload_sha256 = @splat(0),
+            .static_salt_digest = @splat(0),
+            .alpha_default = 1.0,
+            .clamp_tau_default = 0.0,
+            .rank = R,
+            .orthonormal = true,
+            .has_probes = true,
+            .has_biases = true,
+            .has_taus = true,
+            .num_layers = L,
+            .hidden_size = eff_d,
+            .model_hidden_size = H,
+            .hc_count = S,
+            .dirs_f32 = dirs_buf,
+            .probes_f32 = probes_buf,
+            .dir_layer_scales = &scales,
+            .dir_layer_biases = &biases,
+            .dir_layer_taus = &taus,
+            .layer_active = &layer_active,
+            .layer_mask_words = .{ 0b10, 0 },
+            .warnings = &.{},
+        };
+
+        var rt = try glp_runtime.GlpRuntime.init(alloc, c.device, 0, c.k.glp, &plan, M);
+        defer rt.deinit();
+
+        const tok_alphas = [_]f32{ 1.25, 0.0, 0.85, 1.5 };
+        // Token 3 has layer 1 masked OFF via tok_layer_masks_va -> strict bit-identity alongside tok 1 (alpha=0)
+        const tok_masks = [_][2]u64{ .{ 0b10, 0 }, .{ 0b10, 0 }, .{ 0b10, 0 }, .{ 0b00, 0 } };
+        const step_ctx = try rt.prepareStepSlices(&tok_alphas, &tok_masks);
+
+        const total_elems: usize = @as(usize, M) * hc_rows * eff_d;
+        const x_in_f32 = try alloc.alloc(f32, total_elems);
+        defer alloc.free(x_in_f32);
+        const x_in_f16 = try alloc.alloc(u16, total_elems);
+        defer alloc.free(x_in_f16);
+        const x_in_bf16 = try alloc.alloc(u16, total_elems);
+        defer alloc.free(x_in_bf16);
+
+        for (0..total_elems) |i| {
+            const val: f32 = @as(f32, @floatFromInt(@as(i32, @intCast(i % 29)) - 10)) * 0.125;
+            x_in_f32[i] = val;
+            x_in_f16[i] = util.common.f32ToF16Bits(val);
+            x_in_bf16[i] = glpF32ToBf16Bits(val);
+        }
+
+        // Test F16, F32, BF16
+        const dtypes = [_]glp_runtime.TensorDtype{ .f16, .f32, .bf16 };
+        for (dtypes) |dt| {
+            const elem_bytes: usize = if (dt == .f32) 4 else 2;
+            const sl = try c.arena.alloc(total_elems * elem_bytes, 256);
+            const cpu_ref = try alloc.alloc(f32, total_elems);
+            defer alloc.free(cpu_ref);
+
+            switch (dt) {
+                .f32 => {
+                    @memcpy(cpu_ref, x_in_f32);
+                    try c.device.copyH2D(c.arena.buf, sl.offset, std.mem.sliceAsBytes(x_in_f32));
+                },
+                .f16 => {
+                    for (0..total_elems) |i| cpu_ref[i] = util.common.f16BitsToF32(x_in_f16[i]);
+                    try c.device.copyH2D(c.arena.buf, sl.offset, std.mem.sliceAsBytes(x_in_f16));
+                },
+                .bf16 => {
+                    for (0..total_elems) |i| cpu_ref[i] = util.common.bf16BitsToF32(x_in_bf16[i]);
+                    try c.device.copyH2D(c.arena.buf, sl.offset, std.mem.sliceAsBytes(x_in_bf16));
+                },
+            }
+
+            try rt.submitSite(c.q, null, false, step_ctx, .residual_stream_post_layer, 1, M, sl.va, dt, true);
+            try c.device.submitBarrier(c.q, &.{}, c.sig);
+            c.device.flushQueue(c.q);
+            try c.device.waitSignal(c.q, c.sig, 5_000_000_000);
+
+            const tok_stride = @as(usize, hc_rows) * eff_d;
+            for (0..M) |ti| {
+                const eff_a = if ((tok_masks[ti][0] & (@as(u64, 1) << 1)) != 0) tok_alphas[ti] else 0.0;
+                glp.applySteerHostStreams(&plan, 1, eff_a, hc_rows, cpu_ref[ti * tok_stride .. (ti + 1) * tok_stride]);
+            }
+
+            switch (dt) {
+                .f32 => {
+                    const got = try alloc.alloc(f32, total_elems);
+                    defer alloc.free(got);
+                    try c.arena.copyOut(c.device, std.mem.sliceAsBytes(got), sl);
+                    // Token 1 (alpha=0) and Token 3 (layer masked off) exact bit-identity
+                    try std.testing.expectEqualSlices(u32, std.mem.bytesAsSlice(u32, std.mem.sliceAsBytes(x_in_f32[1 * tok_stride .. 2 * tok_stride])), std.mem.bytesAsSlice(u32, std.mem.sliceAsBytes(got[1 * tok_stride .. 2 * tok_stride])));
+                    try std.testing.expectEqualSlices(u32, std.mem.bytesAsSlice(u32, std.mem.sliceAsBytes(x_in_f32[3 * tok_stride .. 4 * tok_stride])), std.mem.bytesAsSlice(u32, std.mem.sliceAsBytes(got[3 * tok_stride .. 4 * tok_stride])));
+                    const label = try std.fmt.allocPrint(alloc, "glp_v4_{s}_f32", .{@tagName(conv)});
+                    defer alloc.free(label);
+                    try report(out, label, util.common.compareF32(got, cpu_ref), 1e-5);
+                },
+                .f16 => {
+                    const got = try alloc.alloc(u16, total_elems);
+                    defer alloc.free(got);
+                    const ref16 = try alloc.alloc(u16, total_elems);
+                    defer alloc.free(ref16);
+                    try c.arena.copyOut(c.device, std.mem.sliceAsBytes(got), sl);
+                    for (0..total_elems) |i| ref16[i] = util.common.f32ToF16Bits(cpu_ref[i]);
+                    try std.testing.expectEqualSlices(u16, x_in_f16[1 * tok_stride .. 2 * tok_stride], got[1 * tok_stride .. 2 * tok_stride]);
+                    try std.testing.expectEqualSlices(u16, x_in_f16[3 * tok_stride .. 4 * tok_stride], got[3 * tok_stride .. 4 * tok_stride]);
+                    const label = try std.fmt.allocPrint(alloc, "glp_v4_{s}_f16", .{@tagName(conv)});
+                    defer alloc.free(label);
+                    try report(out, label, util.common.compareF16(got, ref16), 2e-3);
+                },
+                .bf16 => {
+                    const got = try alloc.alloc(u16, total_elems);
+                    defer alloc.free(got);
+                    const refbf = try alloc.alloc(u16, total_elems);
+                    defer alloc.free(refbf);
+                    try c.arena.copyOut(c.device, std.mem.sliceAsBytes(got), sl);
+                    for (0..total_elems) |i| refbf[i] = glpF32ToBf16Bits(cpu_ref[i]);
+                    try std.testing.expectEqualSlices(u16, x_in_bf16[1 * tok_stride .. 2 * tok_stride], got[1 * tok_stride .. 2 * tok_stride]);
+                    try std.testing.expectEqualSlices(u16, x_in_bf16[3 * tok_stride .. 4 * tok_stride], got[3 * tok_stride .. 4 * tok_stride]);
+                    const label = try std.fmt.allocPrint(alloc, "glp_v4_{s}_bf16", .{@tagName(conv)});
+                    defer alloc.free(label);
+                    try report(out, label, util.common.compareBf16(got, refbf), 1e-2);
+                },
+            }
+        }
+    }
+
+    // 2) Zero graph recapture proof across alpha sweep [4.0, 0.0, 1.35] (v1 add + v4 project)
+    {
+        var dirs = try alloc.alloc(f32, 1 * 1 * H);
+        defer alloc.free(dirs);
+        @memset(dirs, 0.0);
+        dirs[0] = 1.0;
+        var scales1 = [_]f32{1.0};
+        var biases1 = [_]f32{0.0};
+        var taus1 = [_]f32{0.0};
+        var la1 = [_]bool{true};
+        const plan = glp.SteeringPlan{
+            .allocator = alloc,
+            .spec_version = 3,
+            .mode = .add,
+            .hook_point = .residual_stream_post_layer,
+            .clamp = .none,
+            .stream_conv = .single,
+            .derived_at = null,
+            .content_sha256 = null,
+            .probe_sha256 = null,
+            .computed_payload_sha256 = @splat(0),
+            .static_salt_digest = @splat(0),
+            .alpha_default = 1.0,
+            .clamp_tau_default = 0.0,
+            .rank = 1,
+            .orthonormal = true,
+            .has_probes = false,
+            .has_biases = false,
+            .has_taus = false,
+            .num_layers = 1,
+            .hidden_size = H,
+            .model_hidden_size = H,
+            .hc_count = 1,
+            .dirs_f32 = dirs,
+            .probes_f32 = &.{},
+            .dir_layer_scales = &scales1,
+            .dir_layer_biases = &biases1,
+            .dir_layer_taus = &taus1,
+            .layer_active = &la1,
+            .layer_mask_words = .{ 0b1, 0 },
+            .warnings = &.{},
+        };
+        var rt = try glp_runtime.GlpRuntime.init(alloc, c.device, 0, c.k.glp, &plan, 1);
+        defer rt.deinit();
+
+        var graph = try aql_graph.AqlGraph.init(alloc, c.device, 0, 16 * 1024);
+        defer graph.deinit();
+        const sl = try c.arena.alloc(H * @sizeOf(f32), 256);
+
+        const init_ctx = try rt.prepareStepUniform(1, 1.0, null);
+        try c.device.beginGraphCapture(c.q, &graph);
+        try rt.submitSite(c.q, &graph, true, init_ctx, .residual_stream_post_layer, 0, 1, sl.va, .f32, true);
+        try c.device.endGraphCapture(c.q);
+
+        const sweep = [_]f32{ 4.0, 0.0, 1.35 };
+        for (sweep) |a| {
+            const x_in = try alloc.alloc(f32, H);
+            defer alloc.free(x_in);
+            const cpu_ref = try alloc.alloc(f32, H);
+            defer alloc.free(cpu_ref);
+            for (0..H) |i| {
+                x_in[i] = @as(f32, @floatFromInt(i % 13)) * 0.25;
+                cpu_ref[i] = x_in[i];
+            }
+            try c.device.copyH2D(c.arena.buf, sl.offset, std.mem.sliceAsBytes(x_in));
+            const sctx = try rt.prepareStepUniform(1, a, null);
+            graph.applyPatchContext(.{
+                .glp_alphas_va = sctx.alphas_va,
+                .glp_masks_va = sctx.masks_va,
+            });
+            try c.device.replayGraph(c.q, &graph, c.sig);
+            c.device.flushQueue(c.q);
+            try c.device.waitSignal(c.q, c.sig, 5_000_000_000);
+
+            glp.applySteerHost(&plan, 0, a, cpu_ref);
+            const got = try alloc.alloc(f32, H);
+            defer alloc.free(got);
+            try c.arena.copyOut(c.device, std.mem.sliceAsBytes(got), sl);
+            if (a == 0.0) {
+                try std.testing.expectEqualSlices(u32, std.mem.bytesAsSlice(u32, std.mem.sliceAsBytes(x_in)), std.mem.bytesAsSlice(u32, std.mem.sliceAsBytes(got)));
+            }
+            const label = try std.fmt.allocPrint(alloc, "glp_graph_zero_recapture_alpha_{d:.2}", .{a});
+            defer alloc.free(label);
+            try report(out, label, util.common.compareF32(got, cpu_ref), 1e-5);
+        }
+    }
+
+    // 4. H-wide companion writer on hc_fold_pre_engram with mean/per_stream must only touch 1 stream row (regression for Codex P1).
+    {
+        const M_sub: u32 = 2;
+        const HC_sub: u32 = 3;
+        const dirs = try alloc.alloc(f32, H);
+        defer alloc.free(dirs);
+        @memset(dirs, 0.0);
+        dirs[0] = 1.0;
+        for ([_]glp.StreamConvention{ .mean, .per_stream }) |conv| {
+            var scales1 = [_]f32{1.0};
+            var biases1 = [_]f32{0.0};
+            var taus1 = [_]f32{0.0};
+            var la1 = [_]bool{true};
+            const plan = glp.SteeringPlan{
+                .allocator = alloc,
+                .spec_version = 4,
+                .mode = .project,
+                .hook_point = .hc_fold_pre_engram,
+                .clamp = .none,
+                .stream_conv = conv,
+                .derived_at = null,
+                .content_sha256 = null,
+                .probe_sha256 = null,
+                .computed_payload_sha256 = @splat(0),
+                .static_salt_digest = @splat(0),
+                .alpha_default = 1.0,
+                .clamp_tau_default = 0.0,
+                .rank = 1,
+                .orthonormal = true,
+                .has_probes = false,
+                .has_biases = false,
+                .has_taus = false,
+                .num_layers = 1,
+                .hidden_size = H,
+                .model_hidden_size = H,
+                .hc_count = HC_sub,
+                .dirs_f32 = dirs,
+                .probes_f32 = &.{},
+                .dir_layer_scales = &scales1,
+                .dir_layer_biases = &biases1,
+                .dir_layer_taus = &taus1,
+                .layer_active = &la1,
+                .layer_mask_words = .{ 0b1, 0 },
+                .warnings = &.{},
+            };
+            var rt = try glp_runtime.GlpRuntime.init(alloc, c.device, 0, c.k.glp, &plan, 1);
+            defer rt.deinit();
+
+            const canary_rows: usize = 2;
+            const total_elems = (@as(usize, M_sub) + canary_rows) * H;
+            const sl = try c.arena.alloc(total_elems * @sizeOf(f32), 256);
+            const x_in = try alloc.alloc(f32, total_elems);
+            defer alloc.free(x_in);
+            const cpu_ref = try alloc.alloc(f32, @as(usize, M_sub) * H);
+            defer alloc.free(cpu_ref);
+            for (0..total_elems) |i| {
+                x_in[i] = @as(f32, @floatFromInt((i % 29))) * 0.25 - 2.0;
+            }
+            @memcpy(cpu_ref, x_in[0 .. @as(usize, M_sub) * H]);
+            try c.device.copyH2D(c.arena.buf, sl.offset, std.mem.sliceAsBytes(x_in));
+            const sctx = try rt.prepareStepUniform(M_sub, 1.0, null);
+            try rt.submitSiteEx(c.q, null, false, sctx, .hc_fold_pre_engram, 0, M_sub, sl.va, .f32, true, true);
+            try c.device.submitBarrier(c.q, &.{}, c.sig);
+            c.device.flushQueue(c.q);
+            try c.device.waitSignal(c.q, c.sig, 5_000_000_000);
+
+            var single_plan = plan;
+            single_plan.stream_conv = .single;
+            single_plan.hc_count = 1;
+            for (0..M_sub) |t| {
+                glp.applySteerHostStreams(&single_plan, 0, 1.0, 1, cpu_ref[t * H .. (t + 1) * H]);
+            }
+            const got = try alloc.alloc(f32, total_elems);
+            defer alloc.free(got);
+            try c.arena.copyOut(c.device, std.mem.sliceAsBytes(got), sl);
+            try std.testing.expectEqualSlices(
+                u32,
+                std.mem.bytesAsSlice(u32, std.mem.sliceAsBytes(x_in[@as(usize, M_sub) * H ..])),
+                std.mem.bytesAsSlice(u32, std.mem.sliceAsBytes(got[@as(usize, M_sub) * H ..])),
+            );
+            const label = try std.fmt.allocPrint(alloc, "glp_v4_hc_fold_companion_single_row_{s}", .{@tagName(conv)});
+            defer alloc.free(label);
+            try report(out, label, util.common.compareF32(got[0 .. @as(usize, M_sub) * H], cpu_ref), 1e-5);
+        }
+    }
+}
+
 pub fn runTestMistral5(
     allocator: std.mem.Allocator,
     io: std.Io,
@@ -2590,6 +2955,7 @@ pub fn runTestMistral5(
         .arena = &arena,
     };
 
+    try testGlpV1ToV4GpuParity(ctx, out);
     try testWideResidualAndNorms(ctx, out);
     try testGdpConvAndStep(ctx, out);
     try testDsaSparseIdxAndMqa(ctx, out);

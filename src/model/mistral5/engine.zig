@@ -22,6 +22,7 @@ const types = @import("types.zig");
 const vision_mod = @import("vision.zig");
 const weights_mod = @import("weights.zig");
 const prof_mod = @import("../../sched/prof.zig");
+const glp_runtime = @import("../glp_runtime.zig");
 
 pub const max_batch_slots: usize = 8;
 
@@ -42,7 +43,22 @@ pub const EngineConfig = struct {
     weights_vram_budget: usize = 0,
     scratch_vram_budget: usize = 0,
     kv_vram_budget: usize = 0,
+    steer_file: ?[]const u8 = null,
+    steer_alpha: ?f32 = null,
+    steer_layers: ?[]const u8 = null,
+    steer_allow_hook_mismatch: bool = false,
+    steer_vram_bytes: usize = 0,
 };
+
+pub fn steerVramBytes(info: *const weights_mod.PackVramInfo, cfg: EngineConfig) u64 {
+    if (cfg.steer_file == null) return 0;
+    if (cfg.steer_vram_bytes > 0) return cfg.steer_vram_bytes;
+    return glp_runtime.estimateMaxDeviceVramBytes(
+        info.mc.num_hidden_layers,
+        info.mc.hidden_size,
+        @max(@as(u32, 1), info.mc.wide_residual_streams),
+    );
+}
 
 pub const VramBreakdown = struct {
     weights_bytes: u64,
@@ -56,6 +72,7 @@ pub const VramBreakdown = struct {
     kv_stream_active: bool = false,
     kv_pool_blocks: u32,
     kv_per_slot_bytes: u64,
+    steer_bytes: u64 = 0,
     total_bytes: u64,
 };
 
@@ -173,7 +190,8 @@ pub fn estimateScratchBytes(
         m * (n_exp * 2 + top_k * 4 + top_k * 4 + top_k * e_hid_loc * 2 + top_k * l_lat * 2 + l_lat * 2) +
         (m * top_k + n_exp * 32 + 64) * 16 +
         4096;
-    const raw: u64 = perm_raw + @max(gdp_raw, @max(dsa_raw, moe_raw)) + 8 * 1024 * 1024;
+    const steer_raw: u64 = m * H * 4 + 4096;
+    const raw: u64 = perm_raw + @max(gdp_raw, @max(dsa_raw, @max(moe_raw, steer_raw))) + 8 * 1024 * 1024;
     return std.mem.alignForward(u64, raw, 4096);
 }
 
@@ -216,6 +234,7 @@ pub fn estimateVramBreakdown(
     }
     const kv_tot = gdp_per * @as(u64, cfg.max_active_seqs) + pool_bytes + 8 * 1024 * 1024;
     const wb = info.weights_bytes_per_rank;
+    const sb = steerVramBytes(info, cfg);
     const kv_per_equiv = gdp_per + pool_bytes / @max(@as(u64, 1), cfg.max_active_seqs);
     return .{
         .weights_bytes = wb,
@@ -229,7 +248,8 @@ pub fn estimateVramBreakdown(
         .kv_stream_active = stream_active,
         .kv_pool_blocks = pool_blks,
         .kv_per_slot_bytes = kv_per_equiv,
-        .total_bytes = wb + sc + vis_sc + kv_tot,
+        .steer_bytes = sb,
+        .total_bytes = wb + sc + vis_sc + kv_tot + sb,
     };
 }
 
@@ -242,7 +262,8 @@ pub fn computePoolBlocksForBudget(
     const gdp_per = estimateGdpBytesPerSlot(&info.mc, info.n_gdp, info.has_mtp, cfg.max_seq_len, tp_world);
     const sc = estimateScratchBytes(&info.mc, cfg.max_chunk, cfg.max_seq_len, tp_world);
     const vis_sc = estimateVisionScratchBytes(info);
-    const overhead = info.weights_bytes_per_rank + sc + vis_sc + gdp_per * @as(u64, cfg.max_active_seqs) + 8 * 1024 * 1024;
+    const sb = steerVramBytes(info, cfg);
+    const overhead = info.weights_bytes_per_rank + sc + vis_sc + gdp_per * @as(u64, cfg.max_active_seqs) + sb + 8 * 1024 * 1024;
     if (budget_bytes <= overhead) return 0;
     const rem_pool_aligned = (budget_bytes - overhead) & ~@as(u64, 4095);
     if (rem_pool_aligned <= 65_536) return 0;
@@ -319,6 +340,7 @@ const Slot = struct {
 const GdpSnapSlot = struct {
     used: bool = false,
     last_used_seq: u64 = 0,
+    steer_cache_salt: u128 = 0,
     rank_bufs: [types.MAX_TP_WORLD][]u8 = @splat(&.{}),
 };
 
@@ -401,6 +423,9 @@ pub const Mistral5Engine = struct {
         );
         errdefer rn.deinit();
         rn.enforce_zero_eager_decode = cfg.enforce_zero_eager_decode;
+        if (cfg.steer_file) |sf| {
+            try rn.attachSteer(io, sf, cfg.steer_alpha, cfg.steer_layers, cfg.steer_allow_hook_mismatch, dev_indices, mem_kind);
+        }
 
         if (rn.ranks[0].w.mtp != null) {
             for (rn.ranks) |*rk| {
@@ -662,6 +687,18 @@ pub const Mistral5Engine = struct {
         return (sl.processed_pos % stride == 0);
     }
 
+    fn effectiveSteerCacheSalt(self: *const Mistral5Engine, req_alpha: ?f32) u128 {
+        const st = if (self.rn.steer) |*s| s else return 0;
+        return st.cacheSalt(req_alpha, null);
+    }
+
+    fn steerSaltMatchesSnap(self: *const Mistral5Engine, snap_slot_opt: ?u32, salt: u128) bool {
+        const ss = snap_slot_opt orelse return false;
+        if (ss >= self.snaps.len or !self.snaps[ss].used) return false;
+        if (self.rn.steer == null) return true;
+        return self.snaps[ss].steer_cache_salt == salt;
+    }
+
     fn captureRadixPrefix(self: *Mistral5Engine, sl: *Slot) !void {
         const rt = if (self.radix) |*r| r else return;
         const pos = sl.seq.pos;
@@ -669,9 +706,10 @@ pub const Mistral5Engine = struct {
         if (pos % types.KV_BLOCK_SIZE != 0) return;
         if (sl.history.items.len < pos) return;
 
+        const steer_salt = self.effectiveSteerCacheSalt(sl.sampling.steer_alpha);
         const prefix_toks = sl.history.items[0..pos];
-        const existing = rt.matchPrefix(prefix_toks);
-        if (existing.matched_tokens == pos and existing.snapshot_tokens == pos) {
+        const existing = rt.matchPrefixSalted(prefix_toks, steer_salt);
+        if (existing.matched_tokens == pos and existing.snapshot_tokens == pos and self.steerSaltMatchesSnap(existing.snapshot_slot, steer_salt)) {
             if (existing.snapshot_slot) |old_ss| {
                 if (old_ss < self.snaps.len and self.snaps[old_ss].used) {
                     self.snap_lru_clock += 1;
@@ -683,10 +721,11 @@ pub const Mistral5Engine = struct {
         }
 
         const ss = (try self.allocOrRecycleSnapSlot()) orelse return;
+        self.snaps[ss].steer_cache_salt = steer_salt;
         try self.rn.syncAll();
         try self.rn.captureGdpSnapshot(&sl.seq, self.snaps[ss].rank_bufs[0..self.rn.ranks.len]);
         const n_blks = pos / types.KV_BLOCK_SIZE;
-        _ = try rt.insertUniformBlocks(self.rn.uniformBlockPool(), sl.seq.blocks.items[0..n_blks], prefix_toks, ss);
+        _ = try rt.insertUniformBlocksSalted(self.rn.uniformBlockPool(), sl.seq.blocks.items[0..n_blks], prefix_toks, ss, steer_salt);
         sl.last_captured_prefix_pos = pos;
     }
 
@@ -720,12 +759,17 @@ pub const Mistral5Engine = struct {
             var matched_blocks: usize = 0;
             if (self.radix) |*rt| {
                 if (max_usable_blks > 0) {
-                    const mr = try rt.bindPrefixUniform(&sl.seq.blocks, self.allocator, self.rn.uniformBlockPool(), wr0.prompt_tokens, max_usable_blks);
-                    if (mr.snapshot_slot) |ss| {
-                        if (mr.snapshot_tokens > 0 and ss < self.snaps.len and self.snaps[ss].used) {
-                            matched_snap_slot = ss;
-                            matched_snap_tokens = mr.snapshot_tokens;
-                            matched_blocks = mr.matched_blocks;
+                    const wr_salt = self.effectiveSteerCacheSalt(wr0.sampling.steer_alpha);
+                    const mr = try rt.bindPrefixUniformSalted(&sl.seq.blocks, self.allocator, self.rn.uniformBlockPool(), wr0.prompt_tokens, max_usable_blks, wr_salt);
+                    if (self.steerSaltMatchesSnap(mr.snapshot_slot, wr_salt)) {
+                        if (mr.snapshot_slot) |ss| {
+                            if (mr.snapshot_tokens > 0 and ss < self.snaps.len and self.snaps[ss].used) {
+                                matched_snap_slot = ss;
+                                matched_snap_tokens = mr.snapshot_tokens;
+                                matched_blocks = mr.matched_blocks;
+                            } else {
+                                try self.rn.releaseSeqBlocks(&sl.seq);
+                            }
                         } else {
                             try self.rn.releaseSeqBlocks(&sl.seq);
                         }
@@ -769,6 +813,7 @@ pub const Mistral5Engine = struct {
             sl.vis_emb = wr.vis_emb;
             sl.vis_dst_pos = wr.vis_dst_pos;
             sl.sampling = wr.sampling;
+            sl.seq.steer_alpha = wr.sampling.steer_alpha;
             sl.eos_token_id = wr.eos_token_id;
             sl.orig_prompt_len = wr.orig_prompt_len;
             sl.prompt_len = wr.prompt_tokens.len;
@@ -1420,3 +1465,43 @@ pub const Mistral5Engine = struct {
         return backend_mod.EngineBackend.from(Mistral5Engine, self);
     }
 };
+
+test "Mistral5 estimateVramBreakdown and computePoolBlocksForBudget account for GLP steering" {
+    var mc = std.mem.zeroes(model_config.ModelConfig);
+    mc.arch = .mistral5;
+    mc.hidden_size = 2048;
+    mc.num_hidden_layers = 24;
+    mc.head_dim = 128;
+    mc.wide_residual_streams = 3;
+    mc.gdp_n_v_heads = 8;
+    mc.dsa_head_dim = 128;
+    mc.n_routed_experts = 32;
+    mc.num_experts_per_tok = 4;
+    const info = weights_mod.PackVramInfo{
+        .mc = mc,
+        .quant_mode = .hi2_v6,
+        .n_gdp = 12,
+        .n_dsa = 12,
+        .has_mtp = false,
+        .has_vision = false,
+        .weights_bytes_per_rank = 4 * 1024 * 1024 * 1024,
+        .vis_weights_bytes = 0,
+    };
+    const cfg_base = EngineConfig{ .max_seq_len = 8192, .max_active_seqs = 1 };
+    const cfg_steer = EngineConfig{
+        .max_seq_len = 8192,
+        .max_active_seqs = 1,
+        .steer_file = "dummy.glp",
+        .steer_vram_bytes = 256 * 1024 * 1024,
+    };
+    const br_base = estimateVramBreakdown(&info, cfg_base, 1);
+    const br_steer = estimateVramBreakdown(&info, cfg_steer, 1);
+    try std.testing.expectEqual(@as(u64, 0), br_base.steer_bytes);
+    try std.testing.expectEqual(@as(u64, 256 * 1024 * 1024), br_steer.steer_bytes);
+    try std.testing.expectEqual(br_base.total_bytes + 256 * 1024 * 1024, br_steer.total_bytes);
+
+    const tight_budget = br_base.total_bytes + 64 * 1024 * 1024;
+    const blocks_base = computePoolBlocksForBudget(&info, cfg_base, 1, tight_budget);
+    const blocks_steer = computePoolBlocksForBudget(&info, cfg_steer, 1, tight_budget);
+    try std.testing.expect(blocks_steer < blocks_base);
+}

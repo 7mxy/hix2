@@ -161,6 +161,24 @@ jobs:
           #print axioms Hix2Formal.VcnVision.cellWordOff_injective
           #print axioms Hix2Formal.VcnVision.cellWordOff_in_bounds
           #print axioms Hix2Formal.VcnVision.vcn_pingpong_slot_disjoint
+          #print axioms Hix2Formal.GlpVerify.dotN_sub
+          #print axioms Hix2Formal.GlpVerify.dotN_add
+          #print axioms Hix2Formal.GlpVerify.evalClamp_relu_nonneg
+          #print axioms Hix2Formal.GlpVerify.evalClamp_relu_subthreshold
+          #print axioms Hix2Formal.GlpVerify.steerAdd_alpha_zero
+          #print axioms Hix2Formal.GlpVerify.obliqueProj_alpha_zero
+          #print axioms Hix2Formal.GlpVerify.obliqueProj_subthreshold_identity
+          #print axioms Hix2Formal.GlpVerify.obliqueProj_nullifies
+          #print axioms Hix2Formal.GlpVerify.obliqueProj_idempotent
+          #print axioms Hix2Formal.GlpVerify.orthoProj_idempotent
+          #print axioms Hix2Formal.GlpVerify.obliqueProj_relu_clamps_active
+          #print axioms Hix2Formal.GlpVerify.v1_v3_recovery
+          #print axioms Hix2Formal.GlpVerify.layer_mask_word_in_bounds
+          #print axioms Hix2Formal.GlpVerify.layer_mask_coord_injective
+          #print axioms Hix2Formal.GlpVerify.nextIoSlot_disjoint_and_bounded
+          #print axioms Hix2Formal.GlpVerify.tok_alphas_slot_in_bounds
+          #print axioms Hix2Formal.GlpVerify.hix2_glp_args_bytes
+          #print axioms Hix2Formal.GlpVerify.hix2_glp_slot_control_bytes
           EOF
           python3 - <<'PY'
           import re, sys

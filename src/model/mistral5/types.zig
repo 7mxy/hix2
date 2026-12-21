@@ -8,6 +8,8 @@ const kv_pager = @import("../../mem/kv_pager.zig");
 const model_config = @import("../../loader/model_config.zig");
 const dense_gemm = @import("../dense_gemm.zig");
 const cfgm = @import("config.zig");
+const glp = @import("../../loader/glp.zig");
+const glp_runtime = @import("../glp_runtime.zig");
 
 pub const MAX_TP_WORLD: usize = abi.HIX2_TP_MAX_WORLD;
 pub const GDP_BANKS: usize = 2;
@@ -242,6 +244,8 @@ pub const Kernels = struct {
     embed_inject: hal.KernelDesc,
     wide_read_rmsnorm: hal.KernelDesc,
     wide_write: hal.KernelDesc,
+    wide_write_steered: hal.KernelDesc,
+    vec_add_f32: hal.KernelDesc,
     clamped_relu2: hal.KernelDesc,
     clamped_relu2_fwht: hal.KernelDesc,
     layernorm: hal.KernelDesc,
@@ -307,6 +311,9 @@ pub const Kernels = struct {
     mxfp4_moe_gemv_f16: hal.KernelDesc,
     mxfp4_moe_w4a8_gemv: hal.KernelDesc,
     mxfp4_moe_gemm_f16: hal.KernelDesc,
+
+    // weightle.ss GLP v1-v4 steering kernels (glp_common.hsaco)
+    glp: glp_runtime.GlpKernels,
 };
 
 pub fn loadKernels(
@@ -330,6 +337,8 @@ pub fn loadKernels(
         .embed_inject = try device.getKernel(m5_mod, "hix2_mistral5_embed_inject_f16"),
         .wide_read_rmsnorm = try device.getKernel(m5_mod, "hix2_mistral5_wide_read_rmsnorm_f16"),
         .wide_write = try device.getKernel(m5_mod, "hix2_mistral5_wide_write_f16"),
+        .wide_write_steered = try device.getKernel(m5_mod, "hix2_mistral5_wide_write_steered_f16"),
+        .vec_add_f32 = try device.getKernel(m5_mod, "hix2_mistral5_vec_add_f32"),
         .clamped_relu2 = try device.getKernel(m5_mod, "hix2_mistral5_clamped_relu2_f16"),
         .clamped_relu2_fwht = try device.getKernel(m5_mod, "hix2_mistral5_clamped_relu2_fwht_i8"),
         .layernorm = try device.getKernel(m5_mod, "hix2_mistral5_layernorm_f16"),
@@ -371,6 +380,7 @@ pub fn loadKernels(
         .mxfp4_moe_gemv_f16 = try device.getKernel(mxfp_mod, "hix2_mxfp4_moe_gemv_f16"),
         .mxfp4_moe_w4a8_gemv = try device.getKernel(mxfp_mod, "hix2_mxfp4_moe_w4a8_gemv"),
         .mxfp4_moe_gemm_f16 = try device.getKernel(mxfp_mod, "hix2_mxfp4_moe_gemm_f16"),
+        .glp = try glp_runtime.GlpKernels.load(device, allocator, io, dev_idx, hsaco_dir),
     };
     k.v5_fwht_quant = try device.getKernel(v5_mod, "hix2_v5_fwht_quant_i8");
     k.v5_fwht_quant_multirow = try device.getKernel(v5_mod, "hix2_v5_fwht_quant_i8_multirow");
@@ -445,6 +455,7 @@ pub const SeqSlot = struct {
     pos: u32 = 0,
     active_bank: u32 = 0,
     has_mtp_pending: bool = false,
+    steer_alpha: ?f32 = null,
     blocks: std.ArrayList(u32) = .empty,
     uploaded_blocks: u32 = 0,
 
@@ -452,6 +463,121 @@ pub const SeqSlot = struct {
         self.blocks.deinit(allocator);
         for (0..self.n_ranks) |ri| {
             self.ranks[ri].deinit(allocator);
+        }
+    }
+};
+
+pub fn glpHookTable(mc: *const model_config.ModelConfig) glp_runtime.GlpHookTable {
+    const s_cnt: u32 = mc.wide_residual_streams;
+    return .{
+        .model_name = "mistral5",
+        .supported_hooks_mask = glp.HookPoint.residual_stream_post_layer.bit() |
+            glp.HookPoint.attn_out_pre_residual.bit() |
+            glp.HookPoint.ffn_out_pre_residual.bit(),
+        .default_hook = .residual_stream_post_layer,
+        .hidden_size = mc.hidden_size,
+        .hc_count = s_cnt,
+        .is_hc_model = (s_cnt > 1),
+        .supports_companion_attn_writer = false,
+        .suppresses_next_layer_norm_fuse = false,
+    };
+}
+
+pub const Mistral5SteerRuntime = struct {
+    allocator: std.mem.Allocator,
+    plan: glp.SteeringPlan,
+    default_alpha: f32,
+    host_tok_alphas: []f32,
+    ranks: [MAX_TP_WORLD]glp_runtime.GlpRuntime = undefined,
+    allocated_ranks: [MAX_TP_WORLD]bool = @splat(false),
+    tp_world: u32,
+
+    pub fn init(
+        allocator: std.mem.Allocator,
+        io: std.Io,
+        device: hal.DeviceHAL,
+        mc: *const model_config.ModelConfig,
+        steer_file: []const u8,
+        steer_alpha: ?f32,
+        steer_layers: ?[]const u8,
+        steer_allow_hook_mismatch: bool,
+        dev_indices: []const u32,
+        rank_glp_kernels: []const glp_runtime.GlpKernels,
+        mem_kind: hal.MemKind,
+        max_batch_tokens: u32,
+    ) !Mistral5SteerRuntime {
+        const tp_world: u32 = @intCast(rank_glp_kernels.len);
+        const filter_opt: ?[]bool = if (steer_layers) |ls|
+            try glp.parseLayerFilter(allocator, ls, mc.num_hidden_layers)
+        else
+            null;
+        defer if (filter_opt) |lf| allocator.free(lf);
+
+        const table = glpHookTable(mc);
+        var owned_by_rt = false;
+        var plan = try glp.loadFromFile(allocator, io, steer_file, table.loadOptions(
+            mc.num_hidden_layers,
+            steer_allow_hook_mismatch,
+            filter_opt,
+        ));
+        errdefer if (!owned_by_rt) plan.deinit();
+        try table.validatePlan(&plan);
+
+        const default_alpha: f32 = steer_alpha orelse plan.alpha_default;
+        plan.alpha_default = default_alpha;
+        const max_m: usize = @max(@as(usize, max_batch_tokens), 64);
+        const host_tok_alphas = try allocator.alloc(f32, max_m);
+        errdefer if (!owned_by_rt) allocator.free(host_tok_alphas);
+        @memset(host_tok_alphas, default_alpha);
+
+        var rt = Mistral5SteerRuntime{
+            .allocator = allocator,
+            .plan = plan,
+            .default_alpha = default_alpha,
+            .host_tok_alphas = host_tok_alphas,
+            .tp_world = tp_world,
+        };
+        owned_by_rt = true;
+        errdefer rt.deinit();
+
+        for (0..tp_world) |r| {
+            rt.ranks[r] = try glp_runtime.GlpRuntime.initEx(
+                allocator,
+                device,
+                dev_indices[r],
+                rank_glp_kernels[r],
+                &rt.plan,
+                @intCast(max_m),
+                mem_kind,
+            );
+            rt.allocated_ranks[r] = true;
+        }
+        return rt;
+    }
+
+    pub fn deinit(self: *Mistral5SteerRuntime) void {
+        for (0..self.tp_world) |r| {
+            if (self.allocated_ranks[r]) {
+                self.ranks[r].deinit();
+                self.allocated_ranks[r] = false;
+            }
+        }
+        self.allocator.free(self.host_tok_alphas);
+        self.plan.deinit();
+    }
+
+    pub fn cacheSalt(self: *const Mistral5SteerRuntime, req_alpha: ?f32, req_layer_mask: ?[2]u64) u128 {
+        return self.ranks[0].cacheSalt(req_alpha, req_layer_mask);
+    }
+
+    pub fn prepareStepSlices(
+        self: *Mistral5SteerRuntime,
+        tok_alphas: []const f32,
+        tok_layer_masks: ?[]const [2]u64,
+        out_ctxs: *[MAX_TP_WORLD]glp_runtime.GlpStepCtx,
+    ) !void {
+        for (0..self.tp_world) |r| {
+            out_ctxs[r] = try self.ranks[r].prepareStepSlices(tok_alphas, tok_layer_masks);
         }
     }
 };

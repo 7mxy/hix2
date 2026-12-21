@@ -17,6 +17,8 @@ const cfgm = @import("config.zig");
 const dsa_kvstream = @import("dsa_kvstream.zig");
 const types = @import("types.zig");
 const weights = @import("weights.zig");
+const glp = @import("../../loader/glp.zig");
+const glp_runtime = @import("../glp_runtime.zig");
 
 const Arena = arena_mod.VramArena;
 const pipe_opts: hal.DispatchOpts = .{ .flush_doorbell = false };
@@ -78,6 +80,7 @@ pub const Scratch = struct {
     moe_num_uniq: arena_mod.VramSlice,
     moe_cta_info: arena_mod.VramSlice,
     moe_n_cta: arena_mod.VramSlice,
+    steer_sum_f32: arena_mod.VramSlice,
 
     final_h: arena_mod.VramSlice,
     logits: arena_mod.VramSlice,
@@ -180,8 +183,12 @@ pub const Scratch = struct {
         const moe_cta_info = try arena.alloc((m * top_k + n_exp + 64) * @sizeOf(abi.Hix2MoeCtaInfo), 256);
         const moe_n_cta = try arena.alloc(16, 256);
         const moe_end = arena.offset;
+        arena.reset(phase_mark);
 
-        arena.offset = @max(gdp_end, @max(dsa_end, moe_end));
+        const steer_sum_f32 = try arena.alloc(m * H * 4, 256);
+        const steer_end = arena.offset;
+
+        arena.offset = @max(gdp_end, @max(dsa_end, @max(moe_end, steer_end)));
 
         return .{
             .tok_ids = tok_ids,
@@ -227,6 +234,7 @@ pub const Scratch = struct {
             .moe_num_uniq = moe_num_uniq,
             .moe_cta_info = moe_cta_info,
             .moe_n_cta = moe_n_cta,
+            .steer_sum_f32 = steer_sum_f32,
             .final_h = final_h,
             .logits = logits,
             .argmax_part_val = argmax_part_val,
@@ -268,6 +276,7 @@ const GraphKey = struct {
     banked_gdp: u8,
     num_splits: u8,
     idx_bucket: u32,
+    steer_enabled: bool = false,
 };
 
 fn computeSeqAndBankKey(
@@ -420,6 +429,7 @@ pub const Runner = struct {
     enforce_zero_eager_decode: bool = false,
     graphs: std.ArrayList(GraphEntry) = .empty,
     host_tok_buf: [MAX_LOGIT_ROWS]u32 = @splat(0),
+    steer: ?types.Mistral5SteerRuntime = null,
 
     pub fn init(
         allocator: std.mem.Allocator,
@@ -596,6 +606,10 @@ pub const Runner = struct {
             }
         }
         self.graphs.deinit(self.allocator);
+        if (self.steer) |*st| {
+            st.deinit();
+            self.steer = null;
+        }
         self.free_blocks.deinit(self.allocator);
         self.allocator.free(self.ref_counts);
         if (self.tp_group) |*tp| tp.deinit();
@@ -612,6 +626,92 @@ pub const Runner = struct {
             self.device.destroyQueue(rk.q);
         }
         self.allocator.free(self.ranks);
+    }
+
+    pub fn attachSteer(
+        self: *Runner,
+        io: std.Io,
+        steer_file: []const u8,
+        steer_alpha: ?f32,
+        steer_layers: ?[]const u8,
+        steer_allow_hook_mismatch: bool,
+        dev_indices: []const u32,
+        mem_kind: hal.MemKind,
+    ) !void {
+        _ = dev_indices;
+        var rank_glp_k: [types.MAX_TP_WORLD]glp_runtime.GlpKernels = undefined;
+        var rank_devs: [types.MAX_TP_WORLD]u32 = undefined;
+        for (self.ranks, 0..) |rk, ri| {
+            rank_glp_k[ri] = rk.k.glp;
+            rank_devs[ri] = rk.dev_idx;
+        }
+        self.steer = try types.Mistral5SteerRuntime.init(
+            self.allocator,
+            io,
+            self.device,
+            &self.ranks[0].w.mc,
+            steer_file,
+            steer_alpha,
+            steer_layers,
+            steer_allow_hook_mismatch,
+            rank_devs[0..self.ranks.len],
+            rank_glp_k[0..self.ranks.len],
+            mem_kind,
+            self.max_m,
+        );
+    }
+
+    fn submitSteerSite(
+        self: *Runner,
+        steer_active: bool,
+        steer_ctxs: []const glp_runtime.GlpStepCtx,
+        active_graph_ent: ?*GraphEntry,
+        site: glp.HookPoint,
+        layer: usize,
+        m_tokens: u32,
+        is_sub_out: bool,
+    ) !void {
+        return self.submitSteerSiteAddr(steer_active, steer_ctxs, active_graph_ent, site, layer, m_tokens, is_sub_out, null, .f16);
+    }
+
+    fn submitSteerSiteAddr(
+        self: *Runner,
+        steer_active: bool,
+        steer_ctxs: []const glp_runtime.GlpStepCtx,
+        active_graph_ent: ?*GraphEntry,
+        site: glp.HookPoint,
+        layer: usize,
+        m_tokens: u32,
+        is_sub_out: bool,
+        x_va_override: ?[]const u64,
+        dtype: glp_runtime.TensorDtype,
+    ) !void {
+        if (!steer_active) return;
+        const st = &(self.steer.?);
+        if (st.plan.hook_point != site or !st.plan.layer_active[layer]) return;
+        const capturing = (active_graph_ent != null);
+        for (self.ranks, 0..) |*rk, ri| {
+            const x_va = if (x_va_override) |ovs|
+                ovs[ri]
+            else if (is_sub_out)
+                rk.scratch.moe_shared_out.va
+            else
+                rk.scratch.streams.va;
+            const g: ?*aql_graph.AqlGraph = if (active_graph_ent) |ent| &ent.graphs[ri] else null;
+            try st.ranks[ri].submitSiteEx(
+                rk.q,
+                g,
+                capturing,
+                steer_ctxs[ri],
+                site,
+                @intCast(layer),
+                m_tokens,
+                x_va,
+                dtype,
+                true,
+                is_sub_out,
+            );
+        }
     }
 
     pub fn freeBlocksCount(self: *const Runner) u32 {
@@ -1591,6 +1691,21 @@ pub const Runner = struct {
         }
 
         var active_graph_ent: ?*GraphEntry = null;
+        const steer_active = (self.steer != null);
+        var steer_ctxs: [types.MAX_TP_WORLD]glp_runtime.GlpStepCtx = @splat(.{});
+        if (self.steer) |*st| {
+            if (m_tokens > st.host_tok_alphas.len) {
+                st.host_tok_alphas = try st.allocator.realloc(st.host_tok_alphas, m_tokens);
+            }
+            var tc: usize = 0;
+            for (seqs, toks_per_seq) |sl, ts| {
+                const a_i = sl.steer_alpha orelse st.default_alpha;
+                @memset(st.host_tok_alphas[tc .. tc + ts.len], a_i);
+                tc += ts.len;
+            }
+            try st.prepareStepSlices(st.host_tok_alphas[0..m_tokens], null, &steer_ctxs);
+        }
+
         if (capture_sink != null and is_decode and seqs.len >= 1) {
             var max_pos: u32 = 0;
             for (seqs, toks_per_seq) |sl, ts| {
@@ -1608,11 +1723,18 @@ pub const Runner = struct {
                 .banked_gdp = if (seqs.len == 1 and m_tokens > 1) 1 else 0,
                 .num_splits = MAX_DSA_SPLITS,
                 .idx_bucket = idx_bucket,
+                .steer_enabled = steer_active,
             };
             for (self.graphs.items) |*ge| {
                 if (std.meta.eql(ge.key, gkey)) {
                     try capture_sink.?.validateBeforeReplay(&ge.graphs[0]);
                     for (0..w) |ri| {
+                        if (steer_active) {
+                            ge.graphs[ri].applyPatchContext(.{
+                                .glp_alphas_va = steer_ctxs[ri].alphas_va,
+                                .glp_masks_va = steer_ctxs[ri].masks_va,
+                            });
+                        }
                         try self.device.replayGraph(self.ranks[ri].q, &ge.graphs[ri], null);
                     }
                     _ = try capture_sink.?.markReplayed(&ge.graphs[0], false);
@@ -1978,6 +2100,7 @@ pub const Runner = struct {
                             return rk.scratch.moe_shared_out.va;
                         }
                     }.f, @as(usize, m_tokens) * H);
+                    try self.submitSteerSite(steer_active, steer_ctxs[0..w], active_graph_ent, .attn_out_pre_residual, bi, m_tokens, true);
                     for (self.ranks) |*rk| {
                         const g = rk.w.blocks[bi].gdp.?;
                         const ww = abi.Hix2Mistral5WideWriteArgs{
@@ -2015,6 +2138,7 @@ pub const Runner = struct {
                             return rk.scratch.moe_shared_out.va;
                         }
                     }.f, @as(usize, m_tokens) * H);
+                    try self.submitSteerSite(steer_active, steer_ctxs[0..w], active_graph_ent, .attn_out_pre_residual, bi, m_tokens, true);
                     for (self.ranks) |*rk| {
                         const d = rk.w.blocks[bi].dsa.?;
                         const ww = abi.Hix2Mistral5WideWriteArgs{
@@ -2089,6 +2213,7 @@ pub const Runner = struct {
                             return rk.scratch.moe_shared_out.va;
                         }
                     }.f, @as(usize, m_tokens) * H);
+                    try self.submitSteerSite(steer_active, steer_ctxs[0..w], active_graph_ent, .ffn_out_pre_residual, bi, m_tokens, true);
                     for (self.ranks) |*rk| {
                         const dn = rk.w.blocks[bi].dense.?;
                         const ww = abi.Hix2Mistral5WideWriteArgs{
@@ -2121,24 +2246,76 @@ pub const Runner = struct {
                         try self.submitKernel(rk, rk.k.wide_read_rmsnorm, .{ m_tokens, 1, 1 }, .{ 256, 1, 1 }, &wr);
                     }
                     try self.submitShortcutMoe(bi, false, sc_in_vas[0..w], x_in_vas[0..w], m_tokens, sh_out_vas[0..w], rt_out_vas[0..w]);
-                    for (self.ranks) |*rk| {
-                        const moe_r = rk.w.blocks[bi].moe.?;
-                        const ww = abi.Hix2Mistral5WideWriteArgs{
-                            .streams_va = rk.scratch.streams.va,
-                            .y0_va = rk.scratch.moe_shared_out.va,
-                            .y1_va = rk.scratch.moe_routed_out.va,
-                            .ret_logit_va = moe_r.conn_ret_va,
-                            .write_logit_va = moe_r.conn_write_va,
-                            .m_tokens = m_tokens,
-                            .hidden_size = H,
-                            .num_streams = S,
-                            .max_forget = mc0.wide_residual_max_forget,
-                        };
-                        try self.submitKernel(rk, rk.k.wide_write, .{ m_tokens, (H + 255) / 256, 1 }, .{ 256, 1, 1 }, &ww);
+                    const steer_moe_ffn = steer_active and (self.steer.?.plan.hook_point == .ffn_out_pre_residual) and self.steer.?.plan.layer_active[bi];
+                    if (steer_moe_ffn) {
+                        var steer_sum_vas: [types.MAX_TP_WORLD]u64 = undefined;
+                        for (self.ranks, 0..) |*rk, ri| {
+                            steer_sum_vas[ri] = rk.scratch.steer_sum_f32.va;
+                            const moe_r = rk.w.blocks[bi].moe.?;
+                            const prep_a = abi.Hix2Mistral5WideWriteGlpArgs{
+                                .streams_va = rk.scratch.streams.va,
+                                .y0_va = rk.scratch.moe_shared_out.va,
+                                .y1_va = rk.scratch.moe_routed_out.va,
+                                .steer_y_va = rk.scratch.steer_sum_f32.va,
+                                .ret_logit_va = moe_r.conn_ret_va,
+                                .write_logit_va = moe_r.conn_write_va,
+                                .tok_alphas_va = steer_ctxs[ri].alphas_va,
+                                .tok_layer_masks_va = steer_ctxs[ri].masks_va,
+                                .m_tokens = m_tokens,
+                                .hidden_size = H,
+                                .num_streams = S,
+                                .layer_idx = @intCast(bi),
+                                .alpha_default = self.steer.?.plan.alpha_default,
+                                .max_forget = mc0.wide_residual_max_forget,
+                            };
+                            try self.submitKernel(rk, rk.k.vec_add_f32, .{ m_tokens, (H + 255) / 256, 1 }, .{ 256, 1, 1 }, &prep_a);
+                        }
+                        try self.submitSteerSiteAddr(steer_active, steer_ctxs[0..w], active_graph_ent, .ffn_out_pre_residual, bi, m_tokens, true, steer_sum_vas[0..w], .f32);
+                        for (self.ranks, 0..) |*rk, ri| {
+                            const moe_r = rk.w.blocks[bi].moe.?;
+                            const wws = abi.Hix2Mistral5WideWriteGlpArgs{
+                                .streams_va = rk.scratch.streams.va,
+                                .y0_va = rk.scratch.moe_shared_out.va,
+                                .y1_va = rk.scratch.moe_routed_out.va,
+                                .steer_y_va = rk.scratch.steer_sum_f32.va,
+                                .ret_logit_va = moe_r.conn_ret_va,
+                                .write_logit_va = moe_r.conn_write_va,
+                                .tok_alphas_va = steer_ctxs[ri].alphas_va,
+                                .tok_layer_masks_va = steer_ctxs[ri].masks_va,
+                                .m_tokens = m_tokens,
+                                .hidden_size = H,
+                                .num_streams = S,
+                                .layer_idx = @intCast(bi),
+                                .alpha_default = self.steer.?.plan.alpha_default,
+                                .max_forget = mc0.wide_residual_max_forget,
+                            };
+                            try self.submitKernel(rk, rk.k.wide_write_steered, .{ m_tokens, (H + 255) / 256, 1 }, .{ 256, 1, 1 }, &wws);
+                            if (active_graph_ent) |ent| {
+                                try ent.graphs[ri].recordPatch(0, @offsetOf(abi.Hix2Mistral5WideWriteGlpArgs, "tok_alphas_va"), .glp_alphas_va_u64);
+                                try ent.graphs[ri].recordPatch(0, @offsetOf(abi.Hix2Mistral5WideWriteGlpArgs, "tok_layer_masks_va"), .glp_masks_va_u64);
+                            }
+                        }
+                    } else {
+                        for (self.ranks) |*rk| {
+                            const moe_r = rk.w.blocks[bi].moe.?;
+                            const ww = abi.Hix2Mistral5WideWriteArgs{
+                                .streams_va = rk.scratch.streams.va,
+                                .y0_va = rk.scratch.moe_shared_out.va,
+                                .y1_va = rk.scratch.moe_routed_out.va,
+                                .ret_logit_va = moe_r.conn_ret_va,
+                                .write_logit_va = moe_r.conn_write_va,
+                                .m_tokens = m_tokens,
+                                .hidden_size = H,
+                                .num_streams = S,
+                                .max_forget = mc0.wide_residual_max_forget,
+                            };
+                            try self.submitKernel(rk, rk.k.wide_write, .{ m_tokens, (H + 255) / 256, 1 }, .{ 256, 1, 1 }, &ww);
+                        }
                     }
                 },
                 .none => {},
             }
+            try self.submitSteerSite(steer_active, steer_ctxs[0..w], active_graph_ent, .residual_stream_post_layer, bi, m_tokens, false);
         }
 
         // 3) Final wide_readout + final_norm + vocab-sharded output.weight logits for last token(s)
@@ -2164,6 +2341,12 @@ pub const Runner = struct {
         if (active_graph_ent) |ent| {
             for (0..w) |ri| {
                 try self.device.endGraphCapture(self.ranks[ri].q);
+                if (steer_active) {
+                    ent.graphs[ri].applyPatchContext(.{
+                        .glp_alphas_va = steer_ctxs[ri].alphas_va,
+                        .glp_masks_va = steer_ctxs[ri].masks_va,
+                    });
+                }
             }
             _ = try capture_sink.?.markReplayed(&ent.graphs[0], true);
             for (0..w) |ri| {

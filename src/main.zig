@@ -165,6 +165,7 @@ fn makeCommonServeOpts(
         .kv_resident_tokens = cli.kv_resident_tokens,
         .kv_host_tokens = cli.kv_host_tokens,
         .host_embed_opt = cli.host_embed_opt,
+        .wmma_mode = cli.wmma_mode,
         .spill_dir = cli.spill_dir,
         .speculator_mode = cli.speculator_mode,
         .mtp_model_spec = cli.mtp_model_spec,
@@ -837,7 +838,7 @@ pub fn main(init: std.process.Init) !void {
         try mistral5_vision_test.runTestMistral5Vision(allocator, io, device, q, &sig, hsaco_dir, topo, gpu_list, mem_kind, out);
     }
     if (cli.run_test_glimmer) {
-        try glimmer_test.runTestGlimmer(allocator, io, device, q, &sig, hsaco_dir, topo, mem_kind, out);
+        try glimmer_test.runTestGlimmer(allocator, io, device, q, &sig, hsaco_dir, topo, mem_kind, cli.wmma_mode, out);
     }
     if (cli.run_test_lfm3) {
         try lfm3_test.runTestLfm3Ops(allocator, io, device, q, &sig, hsaco_dir, topo, mem_kind, out);

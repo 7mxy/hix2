@@ -171,7 +171,7 @@ fn fq4QuantA8GroupSumF64(
     }
 }
 
-fn testFq4GpuKernels(c: Ctx, out: anytype) !void {
+fn testFq4GpuKernels(c: Ctx, wmma_on: bool, out: anytype) !void {
     const M: u32 = 33;
     const N: u32 = 256;
     const K: u32 = 512;
@@ -308,8 +308,8 @@ fn testFq4GpuKernels(c: Ctx, out: anytype) !void {
     try c.device.copyD2H(std.mem.sliceAsBytes(nowmma_f32), c.arena.buf, out_nowmma_sl.offset);
     try report(out, "fq4_gemm_a8_nowmma(m=33)", util.common.compareF32VsF64(nowmma_f32, ref_f64), 2.5e-2);
 
-    // 5) On RDNA3 (gfx1100+): GEMM WMMA=1 vs WMMA=0 AND vs FP32 reference
-    if (cfgm.targetSupportsWmma(c.device.gfxTarget(c.dev_idx))) {
+    // 5) On RDNA3 (gfx1100+) when WMMA is enabled: GEMM WMMA=1 vs WMMA=0 AND vs FP32 reference
+    if (wmma_on) {
         try launch(c, c.k.fq4_gemm_a8_wmma, .{ (M + 31) / 32, (N + 63) / 64, 1 }, .{ 128, 1, 1 }, abi.Hix2Fq4GemmA8Args{
             .packed_va = pk_sl.va,
             .scale_va = sc_sl.va,
@@ -333,7 +333,7 @@ fn testFq4GpuKernels(c: Ctx, out: anytype) !void {
         try report(out, "fq4_gemm_a8_wmma(m=33) vs ref", util.common.compareF32VsF64(wmma_f32, ref_f64), 2.5e-2);
         try report(out, "fq4_gemm_a8 WMMA=1 vs WMMA=0", util.common.compareF32(nowmma_f32, wmma_f32), 1.0e-4);
     } else {
-        try out.print("[SKIP] fq4_gemm_a8_wmma (gfxTarget={d} < RDNA3)\n", .{c.device.gfxTarget(c.dev_idx)});
+        try out.print("[SKIP] fq4_gemm_a8_wmma (gfxTarget={d} wmma=off)\n", .{c.device.gfxTarget(c.dev_idx)});
         try out.flush();
     }
 }
@@ -418,9 +418,14 @@ pub fn runTestGlimmer(
     hsaco_dir: []const u8,
     topo: hal.TopologyInfo,
     mem_kind: hal.MemKind,
+    wmma_mode: util.common.WmmaMode,
     out: anytype,
 ) !void {
     const dev_idx: u32 = if (topo.num_gpus > 0) topo.gpus[0].dev_idx else 0;
+    const gfx_target = device.gfxTarget(dev_idx);
+    const wmma_on = try cfgm.resolveWmmaEnabled(gfx_target, wmma_mode);
+    try out.print("[glimmer-test] gfxTarget={d} wmma_mode={s} wmma_enabled={}\n", .{ gfx_target, @tagName(wmma_mode), wmma_on });
+    try out.flush();
     const k = try types.loadKernels(allocator, io, device, dev_idx, hsaco_dir, false, false, false, false);
     var arena = try Arena.init(device, dev_idx, 128 * 1024 * 1024, mem_kind);
     defer arena.deinit(device);
@@ -434,7 +439,7 @@ pub fn runTestGlimmer(
         .k = &k,
         .arena = &arena,
     };
-    try testFq4GpuKernels(c, out);
+    try testFq4GpuKernels(c, wmma_on, out);
     try testGlimmerOpsGpu(c, out);
 }
 

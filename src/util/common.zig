@@ -405,6 +405,28 @@ test "common error stats, splitmix64, and argmaxF32" {
     try std.testing.expect(splitmix64(0) != splitmix64(1));
 }
 
+pub const WmmaMode = enum(u8) {
+    auto = 0,
+    on = 1,
+    off = 2,
+};
+
+pub fn parseWmmaMode(s: []const u8) ?WmmaMode {
+    if (std.ascii.eqlIgnoreCase(s, "auto")) return .auto;
+    if (std.ascii.eqlIgnoreCase(s, "on") or std.mem.eql(u8, s, "1") or std.ascii.eqlIgnoreCase(s, "true")) return .on;
+    if (std.ascii.eqlIgnoreCase(s, "off") or std.mem.eql(u8, s, "0") or std.ascii.eqlIgnoreCase(s, "false")) return .off;
+    return null;
+}
+
+test "WmmaMode parser handles auto|on|off|1|0" {
+    try std.testing.expectEqual(@as(?WmmaMode, .auto), parseWmmaMode("auto"));
+    try std.testing.expectEqual(@as(?WmmaMode, .on), parseWmmaMode("on"));
+    try std.testing.expectEqual(@as(?WmmaMode, .on), parseWmmaMode("1"));
+    try std.testing.expectEqual(@as(?WmmaMode, .off), parseWmmaMode("off"));
+    try std.testing.expectEqual(@as(?WmmaMode, .off), parseWmmaMode("0"));
+    try std.testing.expectEqual(@as(?WmmaMode, null), parseWmmaMode("invalid"));
+}
+
 test "LockedAllocator serializes multi-threaded allocations without leaks" {
     var locked = LockedAllocator{ .child = std.testing.allocator };
     const ts_alloc = locked.allocator();

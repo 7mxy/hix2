@@ -35,6 +35,7 @@ pub const CliConfig = struct {
     hsaco_dir_opt: ?[]const u8 = null,
     sdma_enabled: bool = false,
     p2p_mode_opt: ?util_mod.env.P2pMode = null,
+    wmma_mode: util_mod.common.WmmaMode = .auto,
 
     // Unified model & HF Hub
     model_spec: ?[]const u8 = null,
@@ -271,8 +272,8 @@ fn isKnownOption(s: []const u8) bool {
         "--revision",         "--cache-dir",                 "--hf-token",
         "--offline",          "--tokenizer",                 "--gpus",
         "--arch",             "--backend",                   "--cpu-isa",
-        "--cpu-threads",      "--hsaco-dir",                 "--sdma",
-        "--no-sdma",          "--p2p",                       "--host",
+        "--cpu-threads",      "--hsaco-dir",                 "--sdma",             "--no-sdma",                   "--p2p",                      "--wmma",
+        "--no-wmma",          "--host",                      "--port",                     "--served-model-name",
         "--port",             "--served-model-name",         "--max-seq-len",
         "--max-active-seqs",  "--kv-cache",                  "--moe-act",
         "--kv-resident",      "--kv-host-tokens",            "--gpu-memory-utilization",
@@ -532,6 +533,21 @@ fn parseCommonOption(c: *CliConfig, arg: []const u8, arg_it: anytype, cli_model_
             try out.print("Error: unknown --p2p '{s}' (expected auto, on, or off)\n", .{raw_p2p});
             return error.InvalidArgs;
         };
+    } else if (std.mem.eql(u8, sp.flag, "--wmma")) {
+        const raw_wmma = try takeOptionValue(sp.flag, sp.eq_val, arg_it, out);
+        c.wmma_mode = util_mod.common.parseWmmaMode(raw_wmma) orelse {
+            try out.print("Error: unknown --wmma '{s}' (expected auto, on, or off)\n", .{raw_wmma});
+            return error.InvalidArgs;
+        };
+    } else if (std.mem.eql(u8, sp.flag, "--no-wmma")) {
+        if (sp.eq_val != null) return error.InvalidArgs;
+        c.wmma_mode = .off;
+    } else if (std.mem.eql(u8, sp.flag, "--host-embed")) {
+        if (sp.eq_val != null) return error.InvalidArgs;
+        c.host_embed_opt = true;
+    } else if (std.mem.eql(u8, sp.flag, "--no-host-embed")) {
+        if (sp.eq_val != null) return error.InvalidArgs;
+        c.host_embed_opt = false;
     } else {
         return false;
     }
@@ -627,12 +643,6 @@ fn parseServeOption(c: *CliConfig, arg: []const u8, arg_it: anytype, out: anytyp
     } else if (std.mem.eql(u8, sp.flag, "--steer-allow-hook-mismatch")) {
         if (sp.eq_val != null) return error.InvalidArgs;
         c.steer_allow_hook_mismatch = true;
-    } else if (std.mem.eql(u8, sp.flag, "--host-embed")) {
-        if (sp.eq_val != null) return error.InvalidArgs;
-        c.host_embed_opt = true;
-    } else if (std.mem.eql(u8, sp.flag, "--no-host-embed")) {
-        if (sp.eq_val != null) return error.InvalidArgs;
-        c.host_embed_opt = false;
     } else if (std.mem.eql(u8, sp.flag, "--moe-topk")) {
         const raw_mt = try takeOptionValue(sp.flag, sp.eq_val, arg_it, out);
         c.moe_topk = parseIntRange(u32, raw_mt, 1, model_config.MAX_MOE_TOPK_SUPPORTED) catch {
@@ -952,6 +962,7 @@ pub fn printUsage(cmd: Command, out: anytype) !void {
             \\  --hsaco-dir <dir>                 Override .hsaco directory (env: HIX2_HSACO_DIR)
             \\  --sdma | --no-sdma                Enable/disable KFD SDMA DMA queues (env: HIX2_SDMA=1|0, default: off)
             \\  --p2p <auto|on|off>               P2P transport or host-mailbox fallback (env: HIX2_P2P, default: auto)
+            \\  --wmma <auto|on|off> | --no-wmma  Toggle RDNA3 WMMA kernels vs Wave32 dot2/sdot4 fallback (default: auto)
             \\
             \\Memory & Capacity (all optimization paths auto-selected):
             \\  --max-seq-len <n>                 Max KV context (default: model max auto-fit to VRAM)
@@ -1818,6 +1829,36 @@ test "applyArgs and applyEnv parse --moe-topk and --moe-token-alpha with CLI ove
     {
         var c = CliConfig{};
         const argv = [_][]const u8{ "serve", "/tmp/q4.hix2pack", "--p2p", "bogus" };
+        var it = SliceArgIter{ .items = &argv };
+        try std.testing.expectError(error.InvalidArgs, applyArgs(&c, &it, &disc.writer));
+    }
+    // --wmma <auto|on|off|1|0> / --no-wmma and --host-embed / --no-host-embed work across serve, test, and bench
+    {
+        var c = CliConfig{};
+        const argv = [_][]const u8{ "serve", "/tmp/q4.hix2pack", "--wmma", "on", "--host-embed" };
+        var it = SliceArgIter{ .items = &argv };
+        try applyArgs(&c, &it, &disc.writer);
+        try std.testing.expectEqual(util_mod.common.WmmaMode.on, c.wmma_mode);
+        try std.testing.expectEqual(@as(?bool, true), c.host_embed_opt);
+    }
+    {
+        var c = CliConfig{};
+        const argv = [_][]const u8{ "test", "glimmer", "--wmma=0", "--no-host-embed", "--gpus", "0" };
+        var it = SliceArgIter{ .items = &argv };
+        try applyArgs(&c, &it, &disc.writer);
+        try std.testing.expectEqual(util_mod.common.WmmaMode.off, c.wmma_mode);
+        try std.testing.expectEqual(@as(?bool, false), c.host_embed_opt);
+    }
+    {
+        var c = CliConfig{};
+        const argv = [_][]const u8{ "bench", "attn", "--no-wmma" };
+        var it = SliceArgIter{ .items = &argv };
+        try applyArgs(&c, &it, &disc.writer);
+        try std.testing.expectEqual(util_mod.common.WmmaMode.off, c.wmma_mode);
+    }
+    {
+        var c = CliConfig{};
+        const argv = [_][]const u8{ "serve", "/tmp/q4.hix2pack", "--wmma", "bogus" };
         var it = SliceArgIter{ .items = &argv };
         try std.testing.expectError(error.InvalidArgs, applyArgs(&c, &it, &disc.writer));
     }

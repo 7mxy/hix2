@@ -618,6 +618,7 @@ pub const CommonServeOpts = struct {
     kv_resident_tokens: u32 = 0,
     kv_host_tokens: usize = 0,
     host_embed_opt: ?bool = null,
+    wmma_mode: util_mod.common.WmmaMode = .auto,
     spill_dir: ?[]const u8 = null,
     speculator_mode: spec.SpeculatorMode = .auto,
     mtp_model_spec: ?[]const u8 = null,
@@ -1655,8 +1656,7 @@ pub fn runGlimmerServe(opts: GlimmerServeOpts, out: anytype) !void {
 
     const gpu0: u32 = if (c.gpu_ids.len > 0) c.gpu_ids[0] else 0;
     const vinfo = try glimmer_weights.readVramInfo(c.allocator, c.io, pfp);
-    const wmma_mode = try util_mod.env.getGlimmerWmmaMode();
-    const wmma_on = try glimmer_cfg.resolveWmmaEnabled(c.device.gfxTarget(gpu0), wmma_mode);
+    const wmma_on = try glimmer_cfg.resolveWmmaEnabled(c.device.gfxTarget(gpu0), c.wmma_mode);
 
     const df2_spec: ?[]const u8 = switch (c.speculator_mode) {
         .none => null,
@@ -1696,7 +1696,7 @@ pub fn runGlimmerServe(opts: GlimmerServeOpts, out: anytype) !void {
         .served_model_name = c.served_model_name,
         .kv_mode = kv_mode,
         .host_embed = eff_host_embed,
-        .wmma_mode = wmma_mode,
+        .wmma_mode = c.wmma_mode,
         .dflash2_model_spec = df2_spec,
         .enforce_zero_eager_decode = true,
         .steer_file = c.steer_file,

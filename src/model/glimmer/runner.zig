@@ -150,8 +150,7 @@ pub const Runner = struct {
         kv_global_blocks: u32,
     ) !Runner {
         const info = try weights_mod.readVramInfo(allocator, io, spec_path);
-        const wmma_mode = ecfg.wmma_mode orelse try util.env.getGlimmerWmmaMode();
-        const wmma_enabled = try cfgm.resolveWmmaEnabled(device.gfxTarget(dev_idx), wmma_mode);
+        const wmma_enabled = try cfgm.resolveWmmaEnabled(device.gfxTarget(dev_idx), ecfg.wmma_mode);
 
         const eff_host_embed = ecfg.host_embed orelse info.host_embed_recommended;
         const est_w = types.estimateWeightsVramBytes(&info.mc, eff_host_embed);

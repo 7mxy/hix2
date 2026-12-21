@@ -47,7 +47,7 @@ pub fn targetArchSupportsSlc(gfx_target: u32) bool {
     return targetSupportsWmma(gfx_target);
 }
 
-pub fn resolveWmmaEnabled(gfx_target: u32, mode: util.env.GlimmerWmmaMode) !bool {
+pub fn resolveWmmaEnabled(gfx_target: u32, mode: util.common.WmmaMode) !bool {
     const hw_wmma = targetSupportsWmma(gfx_target);
     return switch (mode) {
         .auto => hw_wmma,

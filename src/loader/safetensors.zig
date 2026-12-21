@@ -66,9 +66,42 @@ pub const TensorMeta = struct {
     }
 };
 
+/// Identity captured from the descriptor that backs a safetensors mapping.
+pub const FileIdentity = struct {
+    device_major: u32,
+    device_minor: u32,
+    inode: u64,
+    size: u64,
+    mtime_sec: i64,
+    mtime_nsec: u32,
+    ctime_sec: i64,
+    ctime_nsec: u32,
+
+    fn statAt(fd: linux.fd_t, path: [*:0]const u8, flags: u32) !FileIdentity {
+        var info: linux.Statx = undefined;
+        const rc = linux.statx(fd, path, flags, .{ .INO = true, .SIZE = true, .MTIME = true, .CTIME = true }, &info);
+        if (linux.errno(rc) != .SUCCESS or !info.mask.INO or !info.mask.SIZE or !info.mask.MTIME or !info.mask.CTIME) return error.StatFailed;
+        return .{
+            .device_major = info.dev_major,
+            .device_minor = info.dev_minor,
+            .inode = info.ino,
+            .size = info.size,
+            .mtime_sec = info.mtime.sec,
+            .mtime_nsec = info.mtime.nsec,
+            .ctime_sec = info.ctime.sec,
+            .ctime_nsec = info.ctime.nsec,
+        };
+    }
+
+    pub fn statPath(path: [*:0]const u8) !FileIdentity {
+        return statAt(linux.AT.FDCWD, path, 0);
+    }
+};
+
 pub const SafetensorsFile = struct {
     allocator: std.mem.Allocator,
     mapped: ?[]align(4096) const u8,
+    identity: ?FileIdentity = null,
     raw_slice: []const u8,
     payload_start: usize,
     tensors: []TensorMeta,
@@ -85,9 +118,8 @@ pub const SafetensorsFile = struct {
         const fd: i32 = @intCast(open_rc);
         defer _ = linux.close(fd);
 
-        const size_rc = linux.lseek(fd, 0, linux.SEEK.END);
-        if (linux.errno(size_rc) != .SUCCESS) return error.SeekFailed;
-        const file_size: usize = @intCast(size_rc);
+        const identity = try FileIdentity.statAt(fd, "", linux.AT.EMPTY_PATH);
+        const file_size = std.math.cast(usize, identity.size) orelse return error.InvalidSafetensors;
         if (file_size < 8) return error.InvalidSafetensors;
 
         const map_rc = linux.mmap(
@@ -105,6 +137,7 @@ pub const SafetensorsFile = struct {
 
         var st = try parseSlice(allocator, mapped_slice);
         st.mapped = mapped_slice;
+        st.identity = identity;
         return st;
     }
 

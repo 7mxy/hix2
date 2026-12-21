@@ -91,6 +91,13 @@ fn isMatrixName(name: []const u8) bool {
     return std.mem.endsWith(u8, name, ".weight") or std.mem.endsWith(u8, name, ".blocks") or std.mem.endsWith(u8, name, "_blocks");
 }
 
+fn hasScaleSuffix(name: []const u8) bool {
+    return std.mem.endsWith(u8, name, ".scale") or
+        std.mem.endsWith(u8, name, ".scales") or
+        std.mem.endsWith(u8, name, "_scales") or
+        std.mem.endsWith(u8, name, "_scale_inv");
+}
+
 fn validateQuantizedMatrices(allocator: std.mem.Allocator, checkpoint: *const Checkpoint, mc: *const model_config.ModelConfig) !void {
     const matched = try allocator.alloc(bool, checkpoint.tensors.items.len);
     defer allocator.free(matched);
@@ -127,11 +134,48 @@ fn validateQuantizedMatrices(allocator: std.mem.Allocator, checkpoint: *const Ch
         if (packed_fp4) found_fp4 = true else found_fp8 = true;
     }
     for (checkpoint.tensors.items, matched) |tensor, is_matched| {
-        if (tensor.meta.dtype == .f8_e8m0 and !is_matched) return error.MissingQuantWeight;
+        if (is_matched) continue;
+        if (tensor.meta.dtype == .f8_e8m0 or (tensor.meta.dtype == .u8 and hasScaleSuffix(tensor.meta.name))) return error.MissingQuantWeight;
     }
     const want_fp4 = mc.quant_format == .mxfp4 or mc.quant_format == .mxfp4_mxfp8;
     const want_fp8 = mc.quant_format == .mxfp8 or mc.quant_format == .mxfp4_mxfp8;
     if (found_fp4 != want_fp4 or found_fp8 != want_fp8) return error.MissingQuantWeight;
+}
+
+fn requireQuantizedMatrix(checkpoint: *const Checkpoint, mc: *const model_config.ModelConfig, prefix: []const u8) !void {
+    var name_buf: [128]u8 = undefined;
+    for ([_][]const u8{ ".weight", ".blocks", "_blocks" }) |suffix| {
+        const name = try std.fmt.bufPrint(&name_buf, "{s}{s}", .{ prefix, suffix });
+        if (checkpoint.get(name)) |tensor| {
+            const kind = loader.classifyLayerMatrixKind(mc, name);
+            const dtype = tensor.meta.dtype;
+            if (kind == .mxfp4_ue8m0_32) {
+                if (dtype != .i8 and dtype != .u8) return error.InvalidWeightDType;
+            } else if (dtype != .f8_e4m3 and dtype != .u8) return error.InvalidWeightDType;
+            return;
+        }
+    }
+    return error.MissingQuantWeight;
+}
+
+fn validateLayerCoverage(checkpoint: *const Checkpoint, mc: *const model_config.ModelConfig) !void {
+    const dense_projections = [_][]const u8{
+        "attn.wq_a",             "attn.wq_b",             "attn.wkv",              "attn.wo_a", "attn.wo_b",
+        "ffn.shared_experts.w1", "ffn.shared_experts.w2", "ffn.shared_experts.w3",
+    };
+    var prefix_buf: [112]u8 = undefined;
+    for (0..mc.num_hidden_layers) |layer| {
+        for (dense_projections) |projection| {
+            const prefix = try std.fmt.bufPrint(&prefix_buf, "layers.{d}.{s}", .{ layer, projection });
+            try requireQuantizedMatrix(checkpoint, mc, prefix);
+        }
+        for (0..mc.n_routed_experts) |expert| {
+            for ([_][]const u8{ "w1", "w2", "w3" }) |projection| {
+                const prefix = try std.fmt.bufPrint(&prefix_buf, "layers.{d}.ffn.experts.{d}.{s}", .{ layer, expert, projection });
+                try requireQuantizedMatrix(checkpoint, mc, prefix);
+            }
+        }
+    }
 }
 
 fn validateCheckpoint(allocator: std.mem.Allocator, checkpoint: *const Checkpoint, mc: *const model_config.ModelConfig) !void {
@@ -148,6 +192,7 @@ fn validateCheckpoint(allocator: std.mem.Allocator, checkpoint: *const Checkpoin
     if (norm.meta.dtype != .bf16 and norm.meta.dtype != .f16 and norm.meta.dtype != .f32) return error.InvalidWeightDType;
     if (!std.mem.eql(usize, norm.meta.shapeSlice(), &.{mc.hidden_size})) return error.InvalidWeightShape;
     try validateQuantizedMatrices(allocator, checkpoint, mc);
+    try validateLayerCoverage(checkpoint, mc);
 }
 
 fn readSidecar(allocator: std.mem.Allocator, dir_path: []const u8, name: []const u8, max_bytes: usize) !?[]u8 {
@@ -162,14 +207,18 @@ const Metadata = struct {
 };
 
 fn hashSourceFile(allocator: std.mem.Allocator, h: *Sha256, dir_path: []const u8, name: []const u8, file: *const st.SafetensorsFile) !void {
-    const path = try std.fmt.allocPrint(allocator, "{s}/{s}", .{ dir_path, name });
+    const path = try std.fmt.allocPrintSentinel(allocator, "{s}/{s}", .{ dir_path, name }, 0);
     defer allocator.free(path);
-    const info = try std.Io.Dir.cwd().statFile(std.Io.Threaded.global_single_threaded.io(), path, .{ .follow_symlinks = true });
-    if (info.size != file.raw_slice.len) return error.CheckpointChanged;
+    const mapped_identity = file.identity orelse return error.CheckpointChanged;
+    const current_identity = st.FileIdentity.statPath(path.ptr) catch return error.CheckpointChanged;
+    if (!std.meta.eql(mapped_identity, current_identity)) return error.CheckpointChanged;
     h.update(name);
     h.update("\x00");
-    var buf: [128]u8 = undefined;
-    const identity = try std.fmt.bufPrint(&buf, "{d}:{d}:{d}:{d}", .{ info.inode, info.size, info.mtime.nanoseconds, info.ctime.nanoseconds });
+    var buf: [192]u8 = undefined;
+    const identity = try std.fmt.bufPrint(&buf, "{d}:{d}:{d}:{d}:{d}:{d}:{d}:{d}", .{
+        mapped_identity.device_major, mapped_identity.device_minor, mapped_identity.inode,     mapped_identity.size,
+        mapped_identity.mtime_sec,    mapped_identity.mtime_nsec,   mapped_identity.ctime_sec, mapped_identity.ctime_nsec,
+    });
     h.update(identity);
     h.update("\x00");
     h.update(file.raw_slice[0..file.payload_start]);
@@ -177,7 +226,7 @@ fn hashSourceFile(allocator: std.mem.Allocator, h: *Sha256, dir_path: []const u8
 
 fn sourceId(allocator: std.mem.Allocator, dir: *const st_dir.SafetensorsDir, metadata: []const Metadata) ![32]u8 {
     var h = Sha256.init(.{});
-    h.update("deepseek41-native-v1\x00");
+    h.update("deepseek41-native-v2\x00");
     for (metadata) |entry| {
         h.update(entry.name);
         h.update("\x00");
@@ -251,6 +300,8 @@ pub fn packDeepSeek41CheckpointAtomic(
     const src_id = try sourceId(allocator, &dir, metadata.items);
     if (model_pack.checkExistingPack(allocator, out_pack_path, flags, &src_id)) |existing| {
         if (std.meta.eql(existing.meta, pack_meta)) {
+            const final_id = try sourceId(allocator, &dir, metadata.items);
+            if (!std.mem.eql(u8, &src_id, &final_id)) return error.CheckpointChanged;
             try out.print("[pack-deepseek41] reusing up-to-date pack ({d} entries)\n", .{existing.num_entries});
             return existing;
         }
@@ -327,6 +378,33 @@ fn writeFixtureShard(dir: std.Io.Dir, io: std.Io, name: []const u8, tensors: []c
     for (tensors) |tensor| try file.writeStreamingAll(io, tensor.data);
 }
 
+fn writeFixtureIndex(dir: std.Io.Dir, io: std.Io, a: []const FixtureTensor, b: []const FixtureTensor) !void {
+    var json: std.Io.Writer.Allocating = .init(std.testing.allocator);
+    defer json.deinit();
+    try json.writer.writeAll("{\"weight_map\":{");
+    var first = true;
+    for ([_][]const FixtureTensor{ a, b }, [_][]const u8{ "a.safetensors", "b.safetensors" }) |tensors, shard| {
+        for (tensors) |tensor| {
+            if (!first) try json.writer.writeAll(",");
+            first = false;
+            try json.writer.print("\"{s}\":\"{s}\"", .{ tensor.name, shard });
+        }
+    }
+    try json.writer.writeAll("}}");
+    try dir.writeFile(io, .{ .sub_path = "model.safetensors.index.json", .data = json.written() });
+}
+
+const ReplaceShardOnFlush = struct {
+    dir: std.Io.Dir,
+    io: std.Io,
+
+    fn print(_: *ReplaceShardOnFlush, comptime _: []const u8, _: anytype) !void {}
+
+    fn flush(self: *ReplaceShardOnFlush) !void {
+        try self.dir.rename("replacement.pending", self.dir, "b.safetensors", self.io);
+    }
+};
+
 fn expectPackedTensor(allocator: std.mem.Allocator, pack: *const hix2pack.Hix2PackStream, tensor: FixtureTensor) !void {
     const entry = pack.getEntry(tensor.name) orelse return error.MissingTensor;
     try std.testing.expectEqual(try st.DType.fromStr(tensor.dtype), entry.dtype);
@@ -358,12 +436,31 @@ test "pack DeepSeek 1214 preserves native mixed tensor layouts, metadata, and at
         .{ .name = "layers.0.ffn.experts.0.w1.weight", .dtype = "I8", .shape = &.{ 64, 64 }, .data = &fp4 },
         .{ .name = "head.weight", .dtype = "BF16", .shape = &.{ 4, 128 }, .data = &emb },
         .{ .name = "norm.weight", .dtype = "BF16", .shape = &.{128}, .data = &norm },
+        .{ .name = "layers.0.attn.wq_b.weight", .dtype = "F8_E4M3", .shape = &.{ 64, 128 }, .data = &fp8 },
+        .{ .name = "layers.0.attn.wkv.weight", .dtype = "F8_E4M3", .shape = &.{ 64, 128 }, .data = &fp8 },
+        .{ .name = "layers.0.attn.wo_a.weight", .dtype = "F8_E4M3", .shape = &.{ 64, 128 }, .data = &fp8 },
+        .{ .name = "layers.0.attn.wo_b.weight", .dtype = "F8_E4M3", .shape = &.{ 64, 128 }, .data = &fp8 },
+        .{ .name = "layers.0.ffn.shared_experts.w1.weight", .dtype = "F8_E4M3", .shape = &.{ 64, 128 }, .data = &fp8 },
+        .{ .name = "layers.0.ffn.shared_experts.w2.weight", .dtype = "F8_E4M3", .shape = &.{ 64, 128 }, .data = &fp8 },
+        .{ .name = "layers.0.ffn.shared_experts.w3.weight", .dtype = "F8_E4M3", .shape = &.{ 64, 128 }, .data = &fp8 },
+        .{ .name = "layers.0.ffn.experts.0.w2.weight", .dtype = "I8", .shape = &.{ 128, 32 }, .data = &fp4 },
+        .{ .name = "layers.0.ffn.experts.0.w3.weight", .dtype = "I8", .shape = &.{ 64, 64 }, .data = &fp4 },
+        .{ .name = "vision.metadata", .dtype = "U8", .shape = &.{1}, .data = &.{7} },
     };
     var part_b = [_]FixtureTensor{
         .{ .name = "layers.0.attn.wq_a.scale", .dtype = "F8_E8M0", .shape = &.{ 2, 4 }, .data = &.{ 125, 126, 127, 128, 128, 127, 126, 125 } },
         .{ .name = "layers.0.ffn.experts.0.w1.scale", .dtype = "F8_E8M0", .shape = &.{ 64, 4 }, .data = &fp4_scales },
         .{ .name = "layers.0.engram.embed.weight", .dtype = "F8_E4M3", .shape = &.{ 3, 32 }, .data = &engram },
         .{ .name = "layers.0.engram.embed.scale", .dtype = "F8_E8M0", .shape = &.{ 3, 1 }, .data = &.{ 125, 127, 129 } },
+        .{ .name = "layers.0.attn.wq_b.scale", .dtype = "U8", .shape = &.{ 2, 4 }, .data = &.{ 127, 127, 127, 127, 127, 127, 127, 127 } },
+        .{ .name = "layers.0.attn.wkv.scale", .dtype = "U8", .shape = &.{ 2, 4 }, .data = &.{ 127, 127, 127, 127, 127, 127, 127, 127 } },
+        .{ .name = "layers.0.attn.wo_a.scale", .dtype = "U8", .shape = &.{ 2, 4 }, .data = &.{ 127, 127, 127, 127, 127, 127, 127, 127 } },
+        .{ .name = "layers.0.attn.wo_b.scale", .dtype = "U8", .shape = &.{ 2, 4 }, .data = &.{ 127, 127, 127, 127, 127, 127, 127, 127 } },
+        .{ .name = "layers.0.ffn.shared_experts.w1.scale", .dtype = "U8", .shape = &.{ 2, 4 }, .data = &.{ 127, 127, 127, 127, 127, 127, 127, 127 } },
+        .{ .name = "layers.0.ffn.shared_experts.w2.scale", .dtype = "U8", .shape = &.{ 2, 4 }, .data = &.{ 127, 127, 127, 127, 127, 127, 127, 127 } },
+        .{ .name = "layers.0.ffn.shared_experts.w3.scale", .dtype = "U8", .shape = &.{ 2, 4 }, .data = &.{ 127, 127, 127, 127, 127, 127, 127, 127 } },
+        .{ .name = "layers.0.ffn.experts.0.w2.scale", .dtype = "F8_E8M0", .shape = &.{ 128, 2 }, .data = &fp4_scales },
+        .{ .name = "layers.0.ffn.experts.0.w3.scale", .dtype = "F8_E8M0", .shape = &.{ 64, 4 }, .data = &fp4_scales },
     };
     const mtp = [_]FixtureTensor{.{ .name = "mtp.0.hc_attn_scale", .dtype = "F32", .shape = &.{1}, .data = &.{ 0, 0, 128, 63 } }};
     try tmp.dir.writeFile(io, .{ .sub_path = "config.json", .data = fixture_config });
@@ -372,20 +469,14 @@ test "pack DeepSeek 1214 preserves native mixed tensor layouts, metadata, and at
     try writeFixtureShard(tmp.dir, io, "a.safetensors", &part_a);
     try writeFixtureShard(tmp.dir, io, "b.safetensors", &part_b);
     try writeFixtureShard(tmp.dir, io, "mtp.safetensors", &mtp);
-    const index_json =
-        \\{"weight_map":{"embed.weight":"a.safetensors","head.weight":"a.safetensors","norm.weight":"a.safetensors",
-        \\ "layers.0.attn.wq_a.weight":"a.safetensors","layers.0.attn.wq_a.scale":"b.safetensors",
-        \\ "layers.0.ffn.experts.0.w1.weight":"a.safetensors","layers.0.ffn.experts.0.w1.scale":"b.safetensors",
-        \\ "layers.0.engram.embed.weight":"b.safetensors","layers.0.engram.embed.scale":"b.safetensors"}}
-    ;
-    try tmp.dir.writeFile(io, .{ .sub_path = "model.safetensors.index.json", .data = index_json });
+    try writeFixtureIndex(tmp.dir, io, &part_a, &part_b);
     var out: [4096]u8 = undefined;
     var writer = std.Io.Writer.fixed(&out);
     const first = try model_pack.packCheckpointAtomic(allocator, path, out_path, &writer);
     try std.testing.expectEqual(hix2pack.PACK_FLAG_ARCH_DEEPSEEK41 | hix2pack.PACK_FLAG_SINGLE_COPY_MOE | hix2pack.PACK_FLAG_MXFP4 | hix2pack.PACK_FLAG_MXFP8, first.meta.flags);
     try std.testing.expectEqual(@as(u32, 128), first.meta.hidden_size);
     try std.testing.expectEqual(@as(u32, 1), first.meta.num_layers);
-    try std.testing.expectEqual(@as(u32, 14), first.num_entries);
+    try std.testing.expectEqual(@as(u32, part_a.len + part_b.len + mtp.len + 4), first.num_entries);
     {
         var stream = try hix2pack.Hix2PackStream.open(allocator, out_path, false, true);
         defer stream.deinit();
@@ -401,6 +492,26 @@ test "pack DeepSeek 1214 preserves native mixed tensor layouts, metadata, and at
     }
     const retry = try model_pack.packCheckpointAtomic(allocator, path, out_path, &writer);
     try std.testing.expectEqualSlices(u8, &first.sha256, &retry.sha256);
+
+    // The header cannot claim a layer or expert missing from the index.
+    for ([_][]const u8{ "\"num_hidden_layers\":1", "\"n_routed_experts\":1" }, [_][]const u8{ "\"num_hidden_layers\":2", "\"n_routed_experts\":2" }) |original, replacement| {
+        const incomplete_config = try std.mem.replaceOwned(u8, allocator, fixture_config, original, replacement);
+        defer allocator.free(incomplete_config);
+        try tmp.dir.writeFile(io, .{ .sub_path = "config.json", .data = incomplete_config });
+        try std.testing.expectError(error.MissingQuantWeight, model_pack.packCheckpointAtomic(allocator, path, out_path, &writer));
+    }
+    try tmp.dir.writeFile(io, .{ .sub_path = "config.json", .data = fixture_config });
+
+    // The initial source check must detect a replacement after mapping.
+    {
+        var dir = try st_dir.SafetensorsDir.open(allocator, path);
+        defer dir.deinit();
+        var checkpoint = try collectCheckpoint(allocator, &dir);
+        defer checkpoint.deinit(allocator);
+        try writeFixtureShard(tmp.dir, io, "replacement.pending", &part_b);
+        try tmp.dir.rename("replacement.pending", tmp.dir, "b.safetensors", io);
+        try std.testing.expectError(error.CheckpointChanged, sourceId(allocator, &dir, &.{}));
+    }
 
     // An unindexed shard must never be silently omitted from a pruneable pack.
     try tmp.dir.writeFile(io, .{ .sub_path = "unindexed.safetensors", .data = "" });
@@ -425,6 +536,26 @@ test "pack DeepSeek 1214 preserves native mixed tensor layouts, metadata, and at
     defer current.deinit();
     try expectPackedTensor(allocator, &current, part_b[0]);
 
+    // Replace a mapped shard after the initial source check, with unchanged
+    // header and file length. The failed attempt must preserve the old pack.
+    part_b[0].data = &.{ 129, 129, 129, 129, 129, 129, 129, 129 };
+    try writeFixtureShard(tmp.dir, io, "replacement.pending", &part_b);
+    try tmp.dir.writeFile(io, .{ .sub_path = "tokenizer.json", .data = "{\"version\":1}" });
+    var replacing_writer = ReplaceShardOnFlush{ .dir = tmp.dir, .io = io };
+    try std.testing.expectError(error.CheckpointChanged, packDeepSeek41CheckpointAtomic(allocator, path, out_path, &replacing_writer));
+    {
+        var preserved = try hix2pack.Hix2PackStream.open(allocator, out_path, false, true);
+        defer preserved.deinit();
+        try std.testing.expectEqualSlices(u8, &updated.sha256, &preserved.header.sha256);
+    }
+    const replacement_hdr = try model_pack.packCheckpointAtomic(allocator, path, out_path, &writer);
+    try std.testing.expect(!std.mem.eql(u8, &updated.sha256, &replacement_hdr.sha256));
+    {
+        var replacement_pack = try hix2pack.Hix2PackStream.open(allocator, out_path, false, true);
+        defer replacement_pack.deinit();
+        try expectPackedTensor(allocator, &replacement_pack, part_b[0]);
+    }
+
     // The single-file format follows the same validation and stream path.
     try tmp.dir.deleteFile(io, "model.safetensors.index.json");
     try tmp.dir.deleteFile(io, "a.safetensors");
@@ -433,6 +564,21 @@ test "pack DeepSeek 1214 preserves native mixed tensor layouts, metadata, and at
     try writeFixtureShard(tmp.dir, io, "model.safetensors", &incomplete);
     try std.testing.expectError(error.MissingQuantScale, model_pack.packCheckpointAtomic(allocator, path, out_path, &writer));
     const single = part_a ++ part_b;
+    var missing_projection: std.ArrayList(FixtureTensor) = .empty;
+    defer missing_projection.deinit(allocator);
+    for ([_][]const u8{ "layers.0.attn.wo_b.", "layers.0.ffn.experts.0.w2." }) |prefix| {
+        missing_projection.clearRetainingCapacity();
+        for (single) |tensor| {
+            if (!std.mem.startsWith(u8, tensor.name, prefix)) try missing_projection.append(allocator, tensor);
+        }
+        try writeFixtureShard(tmp.dir, io, "model.safetensors", missing_projection.items);
+        try std.testing.expectError(error.MissingQuantWeight, model_pack.packCheckpointAtomic(allocator, path, out_path, &writer));
+    }
+    for ([_][]const u8{ "orphan.scale", "orphan.scales", "orphan_scales", "orphan.weight_scale_inv" }) |name| {
+        const with_orphan = single ++ [_]FixtureTensor{.{ .name = name, .dtype = "U8", .shape = &.{1}, .data = &.{127} }};
+        try writeFixtureShard(tmp.dir, io, "model.safetensors", &with_orphan);
+        try std.testing.expectError(error.MissingQuantWeight, model_pack.packCheckpointAtomic(allocator, path, out_path, &writer));
+    }
     try writeFixtureShard(tmp.dir, io, "model.safetensors", &single);
     const single_hdr = try model_pack.packCheckpointAtomic(allocator, path, out_path, &writer);
     try std.testing.expectEqual(first.num_entries, single_hdr.num_entries);

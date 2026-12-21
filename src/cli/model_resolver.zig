@@ -398,6 +398,9 @@ fn prepareDirPack(
     else
         try readConfigMetadataInDirOrPack(allocator, io, effective_dir, if (cache_hit) pack_path else null);
 
+    // DeepSeek-V4.1 packs are supported before its runtime is available.
+    if (cfg_info.arch == .deepseek41) return error.UnsupportedModelArchitecture;
+
     if (!is_gguf_source and cfg_info.arch == .muse_glimmer) {
         var tok_gl: ?[]u8 = if (opts.tokenizer_override) |t| try allocator.dupe(u8, t) else null;
         errdefer if (tok_gl) |tp| allocator.free(tp);
@@ -629,6 +632,9 @@ pub fn resolveAndPrepareModel(
                 }
             }
 
+            if (try model_config.loadFromDir(allocator, io, snap_dir)) |cfg_info_pre| {
+                if (cfg_info_pre.arch == .deepseek41) return error.UnsupportedModelArchitecture;
+            }
             const pack_path = if (opts.pack_file_override) |pf|
                 try allocator.dupe(u8, pf)
             else
@@ -865,6 +871,22 @@ test "model_resolver validates Inkling-2-Mini config via model_config" {
     try std.testing.expectEqual(@as(u32, 24), info.num_hidden_layers);
     try std.testing.expectEqual(@as(u32, 128), info.n_routed_experts);
     try std.testing.expectEqual(@as(u32, 200058), info.vocab_size);
+}
+
+test "DeepSeek pack-only config rejects automatic runtime preparation" {
+    const allocator = std.testing.allocator;
+    const io = std.testing.io;
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    const path = try std.fmt.allocPrint(allocator, ".zig-cache/tmp/{s}", .{tmp.sub_path});
+    defer allocator.free(path);
+    try tmp.dir.writeFile(io, .{ .sub_path = "config.json", .data =
+        \\{"architectures":["DeepseekV41ForCausalLM"],"hidden_size":128,"num_hidden_layers":1,
+        \\ "num_attention_heads":4,"qk_rope_head_dim":32}
+    });
+    var out: [512]u8 = undefined;
+    var writer = std.Io.Writer.fixed(&out);
+    try std.testing.expectError(error.UnsupportedModelArchitecture, prepareDirPack(allocator, io, path, .{}, "deepseek", &writer));
 }
 
 test "extractWeightMapFiles deduplicates safetensors shard filenames" {

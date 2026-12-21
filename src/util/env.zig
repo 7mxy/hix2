@@ -93,6 +93,7 @@ pub const Names = struct {
     pub const m5_moe_dual_ar: [:0]const u8 = "HIX2_M5_MOE_DUAL_AR";
     pub const m5_graph_mtp: [:0]const u8 = "HIX2_M5_GRAPH_MTP";
     pub const m5_batch_mtp: [:0]const u8 = "HIX2_M5_BATCH_MTP";
+    pub const m5_mtp_k: [:0]const u8 = "HIX2_M5_MTP_K";
     pub const m5_plain8_gemv: [:0]const u8 = "HIX2_M5_PLAIN8_GEMV";
     pub const m5_smalln_gemv: [:0]const u8 = "HIX2_M5_SMALLN_GEMV";
 
@@ -160,6 +161,7 @@ pub const HIX2_ENV_DOCS = [_]EnvVarDoc{
     .{ .name = Names.m5_moe_dual_ar, .subsystem = .model_mistral5, .values = "0|1", .default_value = "1", .description = "Combine Shortcut MoE latent + shared_out all-reduce into a single TP collective on Mistral-5 (A/B toggle)" },
     .{ .name = Names.m5_graph_mtp, .subsystem = .model_mistral5, .values = "0|1", .default_value = "1", .description = "Enable AQL graph capture/replay for Mistral-5 MTP draft and verify steps (A/B toggle)" },
     .{ .name = Names.m5_batch_mtp, .subsystem = .model_mistral5, .values = "0|1", .default_value = "1", .description = "Enable batched c>=2 MTP verify/draft execution on Mistral-5 (A/B toggle)" },
+    .{ .name = Names.m5_mtp_k, .subsystem = .model_mistral5, .values = "auto|1|2|3", .default_value = "auto", .description = "Mistral-5 MTP draft depth override (auto = concurrency-adaptive K=1..3; 1/2/3 = fixed max K)" },
     .{ .name = Names.m5_plain8_gemv, .subsystem = .model_mistral5, .values = "0|1", .default_value = "1", .description = "Enable HIX2-KIR plain8 SoA zero-LDS decode GEMV kernels for Mistral-5 (A/B toggle)" },
     .{ .name = Names.m5_smalln_gemv, .subsystem = .model_mistral5, .values = "0|1", .default_value = "1", .description = "Enable small-N split-K F16 GEMV kernel on small batched Mistral-5 projections (A/B toggle)" },
 };
@@ -560,6 +562,26 @@ pub fn isM5SmallnGemvEnabled() bool {
     return parseBoolZeroFalse(s);
 }
 
+pub const M5MtpKMode = enum(u8) {
+    auto = 0,
+    k1 = 1,
+    k2 = 2,
+    k3 = 3,
+};
+
+pub fn parseM5MtpKMode(s: []const u8) ?M5MtpKMode {
+    if (std.ascii.eqlIgnoreCase(s, "auto")) return .auto;
+    if (std.mem.eql(u8, s, "1")) return .k1;
+    if (std.mem.eql(u8, s, "2")) return .k2;
+    if (std.mem.eql(u8, s, "3")) return .k3;
+    return null;
+}
+
+pub fn getM5MtpKMode() M5MtpKMode {
+    const s = getSlice(Names.m5_mtp_k) orelse return .auto;
+    return parseM5MtpKMode(s) orelse .auto;
+}
+
 // ---------------------------------------------------------------------------
 // Tests
 // ---------------------------------------------------------------------------
@@ -791,4 +813,12 @@ test "Mistral-5 decode A/B toggle env vars default to on" {
     if (std.c.getenv(Names.m5_moe_dual_ar) == null) try std.testing.expect(isM5MoeDualArEnabled());
     if (std.c.getenv(Names.m5_graph_mtp) == null) try std.testing.expect(isM5GraphMtpEnabled());
     if (std.c.getenv(Names.m5_batch_mtp) == null) try std.testing.expect(isM5BatchMtpEnabled());
+    if (std.c.getenv(Names.m5_mtp_k) == null) try std.testing.expectEqual(M5MtpKMode.auto, getM5MtpKMode());
+    try std.testing.expectEqual(@as(?M5MtpKMode, .auto), parseM5MtpKMode("auto"));
+    try std.testing.expectEqual(@as(?M5MtpKMode, .auto), parseM5MtpKMode("AUTO"));
+    try std.testing.expectEqual(@as(?M5MtpKMode, .k1), parseM5MtpKMode("1"));
+    try std.testing.expectEqual(@as(?M5MtpKMode, .k2), parseM5MtpKMode("2"));
+    try std.testing.expectEqual(@as(?M5MtpKMode, .k3), parseM5MtpKMode("3"));
+    try std.testing.expectEqual(@as(?M5MtpKMode, null), parseM5MtpKMode("4"));
+    try std.testing.expectEqual(@as(?M5MtpKMode, null), parseM5MtpKMode("bogus"));
 }

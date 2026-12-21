@@ -1813,7 +1813,7 @@ pub fn runMistral5Serve(opts: Mistral5ServeOpts, out: anytype) !void {
             fn log(cmn: CommonServeOpts, eng_ptr: *mistral5_engine.Mistral5Engine, at: *const live_autotune.LiveAutotuner, w: anytype) !void {
                 const mc = eng_ptr.cfg;
                 const est = mistral5_engine.estimateVramBreakdown(&eng_ptr.info, mc, cmn.tp_world);
-                try w.print("[hix2-serve] arch=mistral5 quant={s} tp={d} model={s} max_seq_len={d} chunk={d} max_seqs={d} kv_cache={s} kv_pool_tokens={d} mtp={} vision={} vcn={} vram_est={d}MiB/rank", .{
+                try w.print("[hix2-serve] arch=mistral5 quant={s} tp={d} model={s} max_seq_len={d} chunk={d} max_seqs={d} kv_cache={s} kv_pool_tokens={d} mtp={}(k={d},{s}) vision={} vcn={} vram_est={d}MiB/rank", .{
                     @tagName(eng_ptr.info.mc.quant_format),
                     cmn.tp_world,
                     cmn.served_model_name,
@@ -1823,6 +1823,8 @@ pub fn runMistral5Serve(opts: Mistral5ServeOpts, out: anytype) !void {
                     @tagName(mc.kv_mode),
                     @as(u64, eng_ptr.rn.kv_pool_blocks) * @import("../model/mistral5/types.zig").KV_BLOCK_SIZE,
                     eng_ptr.active_mtp,
+                    eng_ptr.mtp_max_k,
+                    @tagName(eng_ptr.mtp_k_mode),
                     eng_ptr.vision != null,
                     eng_ptr.jpegAvailable(),
                     est.total_bytes / (1024 * 1024),

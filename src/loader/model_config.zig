@@ -266,6 +266,7 @@ pub const ModelConfig = struct {
     mtp_intermediate_size: u32 = 9216,
     mtp_markov_rank: u32 = 256,
     mtp_num_hidden_layers: u32 = 3,
+    mtp_depth: u32 = 0,
     mtp_block_size: u32 = 8,
     mtp_num_attention_heads: u32 = cfg.num_attention_heads,
     mtp_num_key_value_heads: u32 = cfg.num_key_value_heads,
@@ -756,6 +757,7 @@ pub fn defaultsForArch(arch: ModelArch) ModelConfig {
                 .vis_pre_mm_norm = true,
                 .vis_projector_gelu_tanh = true,
                 .mtp_num_hidden_layers = 1,
+                .mtp_depth = 3,
                 .mtp_hidden_size = 3072,
                 .mtp_intermediate_size = 4096,
                 .wide_residual_streams = 3,
@@ -1601,6 +1603,9 @@ pub fn parseConfigJson(allocator: std.mem.Allocator, json_bytes: []const u8) !Mo
             if (mtpv.object.get("n_layers")) |v| if (jsonIntU32(v)) |x| {
                 mc.mtp_num_hidden_layers = x;
             };
+            if (mtpv.object.get("depth")) |v| if (jsonIntU32(v)) |x| {
+                mc.mtp_depth = x;
+            };
         };
     }
 
@@ -1690,6 +1695,14 @@ pub fn applyParamsJson(mc: *ModelConfig, allocator: std.mem.Allocator, json_byte
     if (parsed.value.object.get("vision_encoder")) |vv| {
         if (vv == .object) applyVisionEncoderObj(mc, vv.object);
     }
+    if (parsed.value.object.get("mtp")) |mtpv| if (mtpv == .object) {
+        if (mtpv.object.get("n_layers")) |v| if (jsonIntU32(v)) |x| {
+            mc.mtp_num_hidden_layers = x;
+        };
+        if (mtpv.object.get("depth")) |v| if (jsonIntU32(v)) |x| {
+            mc.mtp_depth = x;
+        };
+    };
 }
 
 pub fn readSmallFilePosix(allocator: std.mem.Allocator, path: []const u8, max_bytes: usize) !?[]u8 {
@@ -2327,6 +2340,7 @@ test "parseConfigJson supports Mistral-5-Nano HI2 v6.2 config.json and raw MXFP4
     try std.testing.expectEqual(@as(u32, 4096), mc_hi2.intermediate_size);
     try std.testing.expectEqual(@as(u32, 768), mc_hi2.moe_latent_dim);
     try std.testing.expectEqual(@as(u32, 3), mc_hi2.wide_residual_streams);
+    try std.testing.expectEqual(@as(u32, 3), mc_hi2.mtp_depth);
 
     const raw_params =
         \\{
@@ -2342,6 +2356,7 @@ test "parseConfigJson supports Mistral-5-Nano HI2 v6.2 config.json and raw MXFP4
         \\  "gdp": {"n_qk_heads": 24, "n_v_heads": 24, "qk_head_dim": 128, "v_head_dim": 64, "conv_kernel_size": 4, "num_householder": 3},
         \\  "dsa": {"topk": 2048, "n_heads": 4, "head_dim": 128, "norm_eps": 1e-6},
         \\  "moe": {"num_experts": 512, "num_experts_per_tok": 10, "routed_scale": 3.16, "expert_hidden_dim": 4096, "expert_latent_dim": 768, "experts_fake_quant": "mxfp4"},
+        \\  "mtp": {"n_layers": 1, "depth": 3},
         \\  "residual": {"wide_residual": {"num_residuals": 3, "retention": {"max_forget": 0.1}}}
         \\}
     ;
@@ -2350,4 +2365,5 @@ test "parseConfigJson supports Mistral-5-Nano HI2 v6.2 config.json and raw MXFP4
     try std.testing.expectEqual(ModelArch.mistral5, mc_mx.arch);
     try std.testing.expectEqual(QuantFormat.mxfp4, mc_mx.quant_format);
     try std.testing.expectEqual(@as(u32, 6), mc_mx.num_hidden_layers);
+    try std.testing.expectEqual(@as(u32, 3), mc_mx.mtp_depth);
 }

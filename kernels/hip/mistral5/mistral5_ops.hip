@@ -2674,21 +2674,21 @@ void hix2_mistral5_gdp_conv4_silu_batch_f16(Hix2Mistral5GdpConvBatchArgs args) {
         const uint64_t st1_va = (kind == 0u)
             ? args.q_state1_vas[seq_i]
             : ((kind == 1u) ? args.k_state1_vas[seq_i] : args.v_state1_vas[seq_i]);
-        G_PTR(uint16_t) st1 = (st1_va != 0ull)
-            ? (reinterpret_cast<G_PTR(uint16_t)>(st1_va) + static_cast<uint64_t>(c) * 3u)
-            : st;
-        if (m_seq >= 1u) {
-            const uint64_t idx0 = static_cast<uint64_t>(tok0) * C + c;
-            qkv[idx0] = m5_gdp_conv4_step(w0, w1, w2, w3, h0, h1, h2, qkv[idx0]);
+        const uint64_t st2_va = (kind == 0u)
+            ? args.q_state2_vas[seq_i]
+            : ((kind == 1u) ? args.k_state2_vas[seq_i] : args.v_state2_vas[seq_i]);
+        const uint64_t st3_va = (kind == 0u)
+            ? args.q_state3_vas[seq_i]
+            : ((kind == 1u) ? args.k_state3_vas[seq_i] : args.v_state3_vas[seq_i]);
+        const uint32_t banked_m = (m_seq <= 4u) ? m_seq : 4u;
+        for (uint32_t t = 0u; t < banked_m; ++t) {
+            const uint64_t idx = static_cast<uint64_t>(tok0 + t) * C + c;
+            qkv[idx] = m5_gdp_conv4_step(w0, w1, w2, w3, h0, h1, h2, qkv[idx]);
             if (args.update_state != 0u) {
-                st[0] = h0; st[1] = h1; st[2] = h2;
-            }
-        }
-        if (m_seq >= 2u) {
-            const uint64_t idx1 = static_cast<uint64_t>(tok0 + 1u) * C + c;
-            qkv[idx1] = m5_gdp_conv4_step(w0, w1, w2, w3, h0, h1, h2, qkv[idx1]);
-            if (args.update_state != 0u) {
-                st1[0] = h0; st1[1] = h1; st1[2] = h2;
+                const uint64_t raw_dst = (t == 0u) ? st_va : ((t == 1u) ? st1_va : ((t == 2u) ? st2_va : st3_va));
+                const uint64_t dst_va = (raw_dst != 0ull) ? raw_dst : st_va;
+                G_PTR(uint16_t) dst = reinterpret_cast<G_PTR(uint16_t)>(dst_va) + static_cast<uint64_t>(c) * 3u;
+                dst[0] = h0; dst[1] = h1; dst[2] = h2;
             }
         }
         return;
@@ -2778,9 +2778,14 @@ void hix2_mistral5_gdp_step_split_f32(Hix2Mistral5GdpStepSplitArgs args) {
         }
 
         if (args.banked_mode == 1u) {
-            *reinterpret_cast<G_PTR(float4)>(args.state_dst_vas[t] + row_off * 4ull) = sv;
+            if (t < 16u && args.state_dst_vas[t] != 0ull) {
+                *reinterpret_cast<G_PTR(float4)>(args.state_dst_vas[t] + row_off * 4ull) = sv;
+            }
         } else if (args.banked_mode == 2u) {
-            *reinterpret_cast<G_PTR(float4)>(args.state_dst_vas[seq_i * 2u + t] + row_off * 4ull) = sv;
+            const uint32_t dst_idx = tok0 + t;
+            if (dst_idx < 16u && args.state_dst_vas[dst_idx] != 0ull) {
+                *reinterpret_cast<G_PTR(float4)>(args.state_dst_vas[dst_idx] + row_off * 4ull) = sv;
+            }
         }
     }
 

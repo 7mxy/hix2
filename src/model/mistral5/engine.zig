@@ -1124,7 +1124,6 @@ pub const Mistral5Engine = struct {
                 sl.mtp_kv_valid = true;
                 if (k_init > 0) {
                     sl.draft_toks[0] = d0;
-                    sl.draft_tok = d0;
                     sl.num_drafts = 1;
                     sl.has_draft = true;
                     var step_k: u32 = 1;
@@ -1227,7 +1226,6 @@ pub const Mistral5Engine = struct {
 
             if (k_next > 0) {
                 sl.draft_toks[0] = d0;
-                sl.draft_tok = d0;
                 sl.num_drafts = 1;
                 sl.has_draft = true;
                 var step_k: u32 = 1;
@@ -1379,7 +1377,6 @@ pub const Mistral5Engine = struct {
                 sl.mtp_kv_valid = true;
                 if (active_k_target[idx] > 0) {
                     sl.draft_toks[0] = draft_out[idx];
-                    sl.draft_tok = draft_out[idx];
                     sl.num_drafts = 1;
                     sl.has_draft = true;
                 }
@@ -1523,7 +1520,6 @@ pub const Mistral5Engine = struct {
                     sl.mtp_kv_valid = true;
                     if (k_next > 0) {
                         sl.draft_toks[0] = d0;
-                        sl.draft_tok = d0;
                         sl.num_drafts = 1;
                         sl.has_draft = true;
                         var step_k: u32 = 1;
@@ -1572,7 +1568,6 @@ pub const Mistral5Engine = struct {
                 sl.mtp_kv_valid = true;
                 if (active_k_target[idx] > 0) {
                     sl.draft_toks[0] = draft_out[idx];
-                    sl.draft_tok = draft_out[idx];
                     sl.num_drafts = 1;
                     sl.has_draft = true;
                 }
@@ -2201,12 +2196,13 @@ test "mistral5 resolvedMtpMaxK and effectiveGdpBanks keep TP=1/2 zero-extra-VRAM
         const g4 = estimateGdpBytesPerSlotWithBanks(&mc, 19, true, 8192, tp, 4);
         try std.testing.expectEqual(estimateGdpBytesPerSlot(&mc, 19, true, 8192, tp), g2);
         try std.testing.expect(g1 < g2 and g2 < g3 and g3 < g4);
-        try std.testing.expectEqual(g2 - g1, g3 - g2);
-        try std.testing.expectEqual(g3 - g2, g4 - g3);
+        // Each added bank scales linearly up to the final 4 KiB page alignment.
+        try std.testing.expect(@abs(@as(i64, @intCast(g3 - g2)) - @as(i64, @intCast(g2 - g1))) <= 4096);
+        try std.testing.expect(@abs(@as(i64, @intCast(g4 - g3)) - @as(i64, @intCast(g3 - g2))) <= 4096);
 
         const br1 = estimateVramBreakdown(&info_mtp, cfg_k1, tp);
         const br3 = estimateVramBreakdown(&info_mtp, cfg_auto, tp);
-        try std.testing.expectEqual(br1.kv_per_slot_bytes + 2 * (g2 - g1), br3.kv_per_slot_bytes);
+        try std.testing.expectEqual(br1.kv_per_slot_bytes + (g4 - g2), br3.kv_per_slot_bytes);
         const budget = br3.total_bytes + 64 * 1024 * 1024;
         const blks_k1 = computePoolBlocksForBudget(&info_mtp, cfg_k1, tp, budget);
         const blks_k3 = computePoolBlocksForBudget(&info_mtp, cfg_auto, tp, budget);

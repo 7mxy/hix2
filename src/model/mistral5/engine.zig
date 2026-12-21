@@ -23,6 +23,7 @@ const vision_mod = @import("vision.zig");
 const weights_mod = @import("weights.zig");
 const prof_mod = @import("../../sched/prof.zig");
 const glp_runtime = @import("../glp_runtime.zig");
+const spec = @import("../../spec/spec.zig");
 
 pub const max_batch_slots: usize = 8;
 
@@ -38,7 +39,8 @@ pub const EngineConfig = struct {
     enable_prefix_cache: bool = true,
     max_snapshots: usize = 32,
     use_mtp: bool = true,
-    mtp_max_k: u32 = 0, // 0 = auto (HIX2_M5_MTP_K / mc.mtp_depth)
+    mtp_steps: spec.MtpStepsMode = .auto,
+    mtp_max_k: u32 = 0, // optional cap (0 = auto / mc.mtp_depth)
     mtp_swap_order: bool = true,
     enforce_zero_eager_decode: bool = false,
     weights_vram_budget: usize = 0,
@@ -81,7 +83,7 @@ pub fn resolvedMtpMaxKForMode(
     cfg: EngineConfig,
     mc: *const model_config.ModelConfig,
     has_mtp: bool,
-    mode: util.env.M5MtpKMode,
+    mode: spec.MtpStepsMode,
 ) u32 {
     if (!cfg.use_mtp or !has_mtp) return 0;
     const mode_k: u32 = switch (mode) {
@@ -96,7 +98,7 @@ pub fn resolvedMtpMaxKForMode(
 }
 
 pub fn resolvedMtpMaxK(cfg: EngineConfig, mc: *const model_config.ModelConfig, has_mtp: bool) u32 {
-    return resolvedMtpMaxKForMode(cfg, mc, has_mtp, util.env.getM5MtpKMode());
+    return resolvedMtpMaxKForMode(cfg, mc, has_mtp, cfg.mtp_steps);
 }
 
 pub fn effectiveGdpBanks(cfg: EngineConfig, mc: *const model_config.ModelConfig, has_mtp: bool) u32 {
@@ -397,7 +399,7 @@ pub const MtpSlotTracker = struct {
     }
 
     pub fn selectK(
-        mode: util.env.M5MtpKMode,
+        mode: spec.MtpStepsMode,
         batch_size: usize,
         max_k_cap: u32,
         max_m_cap: u32,
@@ -450,7 +452,7 @@ pub const Mistral5Engine = struct {
     eos: backend_mod.EosSet = .{},
     active_mtp: bool = false,
     mtp_max_k: u32 = 0,
-    mtp_k_mode: util.env.M5MtpKMode = .auto,
+    mtp_k_mode: spec.MtpStepsMode = .auto,
     prefer_prefill: bool = false,
     vision: ?vision_mod.Mistral5Vision = null,
     vision_cfg: vision_mod.Mistral5VisionConfig = .{},
@@ -495,10 +497,12 @@ pub const Mistral5Engine = struct {
 
         const mtp_max_k = resolvedMtpMaxK(cfg, &info.mc, info.has_mtp);
         const n_gdp_banks = effectiveGdpBanks(cfg, &info.mc, info.has_mtp);
-        const mtp_k_mode: util.env.M5MtpKMode = if (cfg.mtp_max_k > 0)
+        const mtp_k_mode: spec.MtpStepsMode = if (cfg.mtp_steps != .auto)
+            cfg.mtp_steps
+        else if (cfg.mtp_max_k > 0)
             @enumFromInt(@min(cfg.mtp_max_k, types.MAX_MTP_K))
         else
-            util.env.getM5MtpKMode();
+            .auto;
 
         var rn = try runner_mod.Runner.init(
             allocator,
@@ -2170,10 +2174,16 @@ test "mistral5 resolvedMtpMaxK and effectiveGdpBanks keep TP=1/2 zero-extra-VRAM
     info_mtp.has_mtp = true;
 
     const cfg_auto = EngineConfig{ .max_seq_len = 8192, .max_active_seqs = 1 };
+    const cfg_step_k1 = EngineConfig{ .max_seq_len = 8192, .max_active_seqs = 1, .mtp_steps = .k1 };
+    const cfg_step_k2 = EngineConfig{ .max_seq_len = 8192, .max_active_seqs = 1, .mtp_steps = .k2 };
     const cfg_k1 = EngineConfig{ .max_seq_len = 8192, .max_active_seqs = 1, .mtp_max_k = 1 };
     const cfg_k2 = EngineConfig{ .max_seq_len = 8192, .max_active_seqs = 1, .mtp_max_k = 2 };
     const cfg_off = EngineConfig{ .max_seq_len = 8192, .max_active_seqs = 1, .use_mtp = false };
 
+    try std.testing.expectEqual(@as(u32, 0), resolvedMtpMaxK(cfg_auto, &mc, false));
+    try std.testing.expectEqual(@as(u32, 3), resolvedMtpMaxK(cfg_auto, &mc, true));
+    try std.testing.expectEqual(@as(u32, 1), resolvedMtpMaxK(cfg_step_k1, &mc, true));
+    try std.testing.expectEqual(@as(u32, 2), resolvedMtpMaxK(cfg_step_k2, &mc, true));
     try std.testing.expectEqual(@as(u32, 0), resolvedMtpMaxKForMode(cfg_auto, &mc, false, .auto));
     try std.testing.expectEqual(@as(u32, 0), resolvedMtpMaxKForMode(cfg_off, &mc, true, .k3));
     try std.testing.expectEqual(@as(u32, 3), resolvedMtpMaxKForMode(cfg_auto, &mc, true, .auto));
@@ -2184,6 +2194,8 @@ test "mistral5 resolvedMtpMaxK and effectiveGdpBanks keep TP=1/2 zero-extra-VRAM
 
     try std.testing.expectEqual(@as(u32, 1), effectiveGdpBanks(cfg_auto, &mc, false));
     try std.testing.expectEqual(@as(u32, 1), effectiveGdpBanks(cfg_off, &mc, true));
+    try std.testing.expectEqual(@as(u32, 2), effectiveGdpBanks(cfg_step_k1, &mc, true));
+    try std.testing.expectEqual(@as(u32, 3), effectiveGdpBanks(cfg_step_k2, &mc, true));
     try std.testing.expectEqual(@as(u32, 2), effectiveGdpBanks(cfg_k1, &mc, true));
     try std.testing.expectEqual(@as(u32, 3), effectiveGdpBanks(cfg_k2, &mc, true));
     try std.testing.expectEqual(@as(u32, 4), effectiveGdpBanks(cfg_auto, &mc, true));

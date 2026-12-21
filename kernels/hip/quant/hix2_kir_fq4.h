@@ -17,25 +17,28 @@
 
 namespace hix2_kir {
 
-__device__ __forceinline__ uint32_t fq4_read_u32(G_CPTR(uint32_t) p, bool use_slc) {
+template <bool UseSlc>
+__device__ __forceinline__ uint32_t fq4_read_u32(G_CPTR(uint32_t) __restrict__ p) {
 #if defined(HIX2_RDNA3)
-    if (use_slc) {
-        return __builtin_nontemporal_load(p);
+    if constexpr (UseSlc) {
+        uint32_t v = __builtin_nontemporal_load(p);
+        asm volatile("" : "+v"(v));
+        return v;
     }
-#else
-    (void)use_slc;
 #endif
     return *p;
 }
 
-__device__ __forceinline__ uint2 fq4_read_u64(G_CPTR(uint2) p, bool use_slc) {
+template <bool UseSlc>
+__device__ __forceinline__ uint2 fq4_read_u64(G_CPTR(uint2) __restrict__ p) {
 #if defined(HIX2_RDNA3)
-    if (use_slc) {
+    if constexpr (UseSlc) {
         const uint64_t v = __builtin_nontemporal_load(reinterpret_cast<G_CPTR(uint64_t)>(p));
-        return make_uint2(static_cast<uint32_t>(v), static_cast<uint32_t>(v >> 32));
+        uint32_t lo = static_cast<uint32_t>(v);
+        uint32_t hi = static_cast<uint32_t>(v >> 32);
+        asm volatile("" : "+v"(lo), "+v"(hi));
+        return make_uint2(lo, hi);
     }
-#else
-    (void)use_slc;
 #endif
     return *p;
 }
@@ -215,7 +218,7 @@ __device__ __forceinline__ void fq4_gemv_a8_run(const Hix2Fq4GemvA8Args& args) {
     float acc[8] = {0.0f, 0.0f, 0.0f, 0.0f, 0.0f, 0.0f, 0.0f, 0.0f};
 
     for (uint32_t g = sk_idx; g < n_groups; g += CtaSk) {
-        const uint32_t pk = fq4_read_u32(w_pk + g * 32u + lane, UseSlc);
+        const uint32_t pk = fq4_read_u32<UseSlc>(w_pk + g * 32u + lane);
         uint32_t q0123 = 0u, q4567 = 0u;
         fq4_unpack8_s8(pk, q0123, q4567);
 
@@ -270,7 +273,7 @@ __device__ __forceinline__ void fq4_gemv_a8_run(const Hix2Fq4GemvA8Args& args) {
 template <uint32_t CtaSk>
 __device__ __forceinline__ void fq4_gemv_a8_impl(const Hix2Fq4GemvA8Args& args) {
 #if defined(HIX2_RDNA3)
-    if (args.use_slc != 0u) {
+    if (hix2_readfirst_u32(args.use_slc) != 0u) {
         fq4_gemv_a8_run<CtaSk, true>(args);
     } else {
         fq4_gemv_a8_run<CtaSk, false>(args);
@@ -361,7 +364,7 @@ __device__ __forceinline__ void fq4_gemm_a8_nowmma_run(const Hix2Fq4GemmA8Args& 
                     const uint64_t byte_off =
                         static_cast<uint64_t>(w_row) * k_pk_bytes +
                         static_cast<uint64_t>(kt_group_base + kt_chunk + kt_loc) * 8u;
-                    const uint2 pk2 = fq4_read_u64(reinterpret_cast<G_CPTR(uint2)>(pk_base + byte_off), UseSlc);
+                    const uint2 pk2 = fq4_read_u64<UseSlc>(reinterpret_cast<G_CPTR(uint2)>(pk_base + byte_off));
                     fq4_unpack8_s8(pk2.x, q0, q1);
                     fq4_unpack8_s8(pk2.y, q2, q3);
                 }
@@ -482,7 +485,7 @@ __device__ __forceinline__ void fq4_gemm_a8_wmma_run(const Hix2Fq4GemmA8Args& ar
                     const uint64_t byte_off =
                         static_cast<uint64_t>(w_row) * k_pk_bytes +
                         static_cast<uint64_t>(kt_group_base + kt_chunk + kt_loc) * 8u;
-                    const uint2 pk2 = fq4_read_u64(reinterpret_cast<G_CPTR(uint2)>(pk_base + byte_off), UseSlc);
+                    const uint2 pk2 = fq4_read_u64<UseSlc>(reinterpret_cast<G_CPTR(uint2)>(pk_base + byte_off));
                     fq4_unpack8_s8(pk2.x, q[0], q[1]);
                     fq4_unpack8_s8(pk2.y, q[2], q[3]);
                 }
@@ -531,14 +534,14 @@ template <bool UseWmma>
 __device__ __forceinline__ void fq4_gemm_a8_impl(const Hix2Fq4GemmA8Args& args) {
 #if defined(HIX2_RDNA3)
     if constexpr (UseWmma) {
-        if (args.use_slc != 0u) {
+        if (hix2_readfirst_u32(args.use_slc) != 0u) {
             fq4_gemm_a8_wmma_run<true>(args);
         } else {
             fq4_gemm_a8_wmma_run<false>(args);
         }
         return;
     }
-    if (args.use_slc != 0u) {
+    if (hix2_readfirst_u32(args.use_slc) != 0u) {
         fq4_gemm_a8_nowmma_run<true>(args);
     } else {
         fq4_gemm_a8_nowmma_run<false>(args);

@@ -398,15 +398,25 @@ fn appendChatTurn(
         }
         return;
     }
+    if (opts.template == .muse_glimmer) {
+        try prompt.appendSlice(allocator, "<|start|>");
+        try prompt.appendSlice(allocator, role);
+        try prompt.appendSlice(allocator, "<|message|>");
+        if (content_val) |cv| {
+            try appendContentValue(allocator, cv, prompt, images, opts);
+        }
+        try prompt.appendSlice(allocator, "<|eot|>");
+        return;
+    }
     const start_tag = switch (opts.template) {
         .inkling2 => "<|start|>",
         .chatml, .lfm3 => "<|im_start|>",
-        .mistral5 => unreachable,
+        .mistral5, .muse_glimmer => unreachable,
     };
     const end_tag = switch (opts.template) {
         .inkling2 => "<|end|>\n",
         .chatml, .lfm3 => "<|im_end|>\n",
-        .mistral5 => unreachable,
+        .mistral5, .muse_glimmer => unreachable,
     };
     try prompt.appendSlice(allocator, start_tag);
     try prompt.appendSlice(allocator, role);
@@ -425,6 +435,7 @@ fn appendChatAssistantPrefix(allocator: std.mem.Allocator, prompt: *std.ArrayLis
         .lfm3 => "<|im_start|>assistant\n<think></think>",
         // Mistral-5 begins generation immediately after `[/INST]`.
         .mistral5 => "",
+        .muse_glimmer => "<|start|>assistant<|message|>",
     });
 }
 
@@ -1538,6 +1549,12 @@ test "parseApiRequestWithTemplate formats ChatML for OpenAI and Anthropic routes
     try std.testing.expectEqualStrings(
         "<s>[SYSTEM_PROMPT]Be concise.[/SYSTEM_PROMPT][INST]Hi[/INST]",
         m5_req.prompt_text,
+    );
+    var mg_req = try parseApiRequestWithTemplate(allocator, "POST", "/v1/chat/completions", oai_body, "muse-glimmer-1.5-30b", .muse_glimmer);
+    defer mg_req.deinit();
+    try std.testing.expectEqualStrings(
+        "<|start|>system<|message|>Be concise.<|eot|><|start|>user<|message|>Hi<|eot|><|start|>assistant<|message|>",
+        mg_req.prompt_text,
     );
     var ant_req = try parseApiRequestWithTemplate(allocator, "POST", "/v1/messages", ant_body, "qwen4-35b", .chatml);
     defer ant_req.deinit();

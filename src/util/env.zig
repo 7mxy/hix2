@@ -13,6 +13,7 @@ pub const Subsystem = enum {
     sched,
     loader,
     model_qwen4,
+    model_glimmer,
     speculator,
     external_hf,
 };
@@ -84,6 +85,10 @@ pub const Names = struct {
     pub const gdn_nt_state: [:0]const u8 = "HIX2_GDN_NT_STATE";
     pub const qsa_shared_topk: [:0]const u8 = "HIX2_QSA_SHARED_TOPK";
 
+    // Muse-Glimmer-1.5 runtime toggles (`src/model/glimmer/*.zig`)
+    pub const glimmer_wmma: [:0]const u8 = "HIX2_GLIMMER_WMMA";
+    pub const glimmer_host_embed: [:0]const u8 = "HIX2_GLIMMER_HOST_EMBED";
+
     // Standard HuggingFace & POSIX vars read alongside HIX2_*
     pub const hf_hub_offline: [:0]const u8 = "HF_HUB_OFFLINE";
     pub const hf_home: [:0]const u8 = "HF_HOME";
@@ -141,6 +146,8 @@ pub const HIX2_ENV_DOCS = [_]EnvVarDoc{
     .{ .name = Names.dflash2_fused_conv, .subsystem = .speculator, .values = "0|1", .default_value = "1", .description = "Enable fused grouped-conv kernels in DFlash2 layers (A/B toggle)" },
     .{ .name = Names.gdn_nt_state, .subsystem = .model_qwen4, .values = "0|false|1|true", .default_value = "0", .description = "Set to 1 or true to enable non-temporal global stores and register state path for Qwen4 GDN recurrence (opt-in; A/B toggle)" },
     .{ .name = Names.qsa_shared_topk, .subsystem = .model_qwen4, .values = "0|1", .default_value = "1", .description = "Use exact QSA dense limit budget+(compress_ratio-1) and verified shared top-k index reuse across QSA layers (A/B toggle)" },
+    .{ .name = Names.glimmer_wmma, .subsystem = .model_glimmer, .values = "auto|1|0", .default_value = "auto", .description = "Muse-Glimmer WMMA toggle: auto (on for gfx11xx, off for gfx1030), 1 (force WMMA), 0 (force Wave32 sdot4/dot2)" },
+    .{ .name = Names.glimmer_host_embed, .subsystem = .model_glimmer, .values = "auto|1|0", .default_value = "auto", .description = "Keep Muse-Glimmer embed_tokens in host RAM when VRAM is tight or uncompressed BF16/int8row" },
 };
 
 // ---------------------------------------------------------------------------
@@ -695,4 +702,37 @@ test "moe_non_inclusive env descriptor defaults to on" {
     if (std.c.getenv(Names.moe_non_inclusive) == null) {
         try std.testing.expect(isMoeNonInclusiveEnabled());
     }
+}
+
+pub const GlimmerWmmaMode = enum(u8) {
+    auto = 0,
+    on = 1,
+    off = 2,
+};
+
+pub fn parseGlimmerWmmaMode(s: []const u8) ?GlimmerWmmaMode {
+    if (std.ascii.eqlIgnoreCase(s, "auto")) return .auto;
+    if (std.ascii.eqlIgnoreCase(s, "on") or parseBoolTrue(s)) return .on;
+    if (std.ascii.eqlIgnoreCase(s, "off") or !parseBoolZeroFalse(s)) return .off;
+    return null;
+}
+
+pub fn getGlimmerWmmaMode() !GlimmerWmmaMode {
+    const s = getSlice(Names.glimmer_wmma) orelse return .auto;
+    return parseGlimmerWmmaMode(s) orelse error.InvalidArgs;
+}
+
+pub fn getGlimmerHostEmbedMode() ?bool {
+    const s = getSlice(Names.glimmer_host_embed) orelse return null;
+    if (std.ascii.eqlIgnoreCase(s, "auto")) return null;
+    return parseOptionalOneZero(s);
+}
+
+test "glimmer_wmma and glimmer_host_embed parsers handle auto|1|0" {
+    try std.testing.expectEqual(@as(?GlimmerWmmaMode, .auto), parseGlimmerWmmaMode("auto"));
+    try std.testing.expectEqual(@as(?GlimmerWmmaMode, .on), parseGlimmerWmmaMode("1"));
+    try std.testing.expectEqual(@as(?GlimmerWmmaMode, .on), parseGlimmerWmmaMode("on"));
+    try std.testing.expectEqual(@as(?GlimmerWmmaMode, .off), parseGlimmerWmmaMode("0"));
+    try std.testing.expectEqual(@as(?GlimmerWmmaMode, .off), parseGlimmerWmmaMode("off"));
+    try std.testing.expectEqual(@as(?GlimmerWmmaMode, null), parseGlimmerWmmaMode("invalid"));
 }

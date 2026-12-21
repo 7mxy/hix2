@@ -2,10 +2,12 @@ const std = @import("std");
 const linux = std.os.linux;
 const hf_hub = @import("../loader/hf_hub.zig");
 const fitq = @import("../loader/fitq.zig");
+const gguf = @import("../loader/gguf.zig");
 const hix2pack = @import("../loader/hix2pack.zig");
 const model_config = @import("../loader/model_config.zig");
 const model_pack = @import("../model/pack.zig");
 const qwen4_pack_gguf = @import("../model/qwen4/pack_gguf.zig");
+const glimmer_weights = @import("../model/glimmer/weights.zig");
 
 pub const ResolvedModel = struct {
     allocator: std.mem.Allocator,
@@ -271,6 +273,42 @@ fn prepareDirPack(
         try std.fmt.allocPrint(allocator, "{s}/model.hix2pack", .{std.mem.trimEnd(u8, effective_dir, "/")});
     errdefer allocator.free(pack_path);
 
+    if (is_gguf_file) {
+        var is_glimmer_gguf = false;
+        var glimmer_mc: model_config.ModelConfig = undefined;
+        if (gguf.GgufFile.open(allocator, dir_path)) |gf_val| {
+            var gf = gf_val;
+            defer gf.deinit();
+            if (gf.findTensor("blk.0.attn_gate.weight") != null) {
+                is_glimmer_gguf = true;
+                glimmer_mc = try glimmer_weights.parseConfigFromGguf(allocator, io, &gf, dir_path);
+            }
+        } else |_| {}
+        if (is_glimmer_gguf) {
+            var tok_gguf: ?[]u8 = if (opts.tokenizer_override) |t| try allocator.dupe(u8, t) else null;
+            errdefer if (tok_gguf) |tp| allocator.free(tp);
+            if (tok_gguf == null) {
+                tok_gguf = try findTokenizerInDir(allocator, io, effective_dir);
+            }
+            const served_name = try allocator.dupe(u8, opts.served_model_name_override orelse default_served_name);
+            errdefer allocator.free(served_name);
+            const snap_dir_dup = try allocator.dupe(u8, effective_dir);
+            errdefer allocator.free(snap_dir_dup);
+            allocator.free(pack_path);
+            return .{
+                .allocator = allocator,
+                .pack_path = try allocator.dupe(u8, dir_path),
+                .tokenizer_path = tok_gguf,
+                .served_model_name = served_name,
+                .config = glimmer_mc,
+                .eos_token_id = glimmer_mc.eos_token_id,
+                .snapshot_dir = snap_dir_dup,
+                .from_cache = true,
+                .packed_now = false,
+            };
+        }
+    }
+
     const has_existing_pack = !is_fitq_file and !is_gguf_file and canOpenPack(allocator, pack_path);
     const is_gguf_source = is_gguf_file or (!has_hf and qwen4_pack_gguf.isGgufSourcePath(allocator, dir_path));
     const dir_fitq_path: ?[]u8 = if (is_fitq_file)
@@ -304,6 +342,11 @@ fn prepareDirPack(
                 } else |_| {}
                 try mc_emb.validateKernelSupport();
                 break :blk_emb mc_emb;
+            }
+            if (ff.getRecord("model.language_model.layers.0.self_attn.gate_proj.weight") != null or
+                ff.getRecord("model.layers.0.self_attn.gate_proj.weight") != null)
+            {
+                break :blk_emb model_config.defaultsForArch(.muse_glimmer);
             }
             break :blk_emb try readConfigMetadataInDirOrPack(allocator, io, effective_dir, null);
         };
@@ -343,6 +386,30 @@ fn prepareDirPack(
         (loadConfigFromPackPath(allocator, pack_path) orelse try readConfigMetadataInDirOrPack(allocator, io, effective_dir, pack_path))
     else
         try readConfigMetadataInDirOrPack(allocator, io, effective_dir, if (cache_hit) pack_path else null);
+
+    if (!is_gguf_source and cfg_info.arch == .muse_glimmer) {
+        var tok_gl: ?[]u8 = if (opts.tokenizer_override) |t| try allocator.dupe(u8, t) else null;
+        errdefer if (tok_gl) |tp| allocator.free(tp);
+        if (tok_gl == null) {
+            tok_gl = try findTokenizerInDir(allocator, io, effective_dir);
+        }
+        const served_name = try allocator.dupe(u8, opts.served_model_name_override orelse default_served_name);
+        errdefer allocator.free(served_name);
+        const snap_dir_dup = try allocator.dupe(u8, effective_dir);
+        errdefer allocator.free(snap_dir_dup);
+        allocator.free(pack_path);
+        return .{
+            .allocator = allocator,
+            .pack_path = try allocator.dupe(u8, effective_dir),
+            .tokenizer_path = tok_gl,
+            .served_model_name = served_name,
+            .config = cfg_info,
+            .eos_token_id = cfg_info.eos_token_id,
+            .snapshot_dir = snap_dir_dup,
+            .from_cache = true,
+            .packed_now = false,
+        };
+    }
 
     var from_cache = false;
     var packed_now = false;
@@ -536,7 +603,7 @@ pub fn resolveAndPrepareModel(
             defer allocator.free(snap_dir);
             try hf_hub.ensureDirPath(io, snap_dir);
 
-            const meta_files = [_][]const u8{ "config.json", "params.json", "generation_config.json" };
+            const meta_files = [_][]const u8{ "config.json", "params.json", "generation_config.json", "packed_quant_config.json" };
             for (meta_files) |mf| {
                 if (meta.findFile(mf) != null) {
                     _ = try ensureDownloadedRepoFile(allocator, io, &meta, snap_dir, mf, token, endpoint, out);

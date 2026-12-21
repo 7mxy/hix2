@@ -737,6 +737,7 @@ pub const DFlash2Runtime = struct {
                 };
                 try engine.device.submitKernelEx(rk.q, rk.k.dflash2.f16_gemm, .{ gx, gy, 1 }, .{ 128, 1, 1 }, 0, std.mem.asBytes(&args), null, chainOpts(opts, rk.k.dflash2.f16_gemm_chain, m_tokens));
             },
+            .fq4, .fitq, .ggml => return error.UnsupportedDFlash2QuantFormat,
         }
     }
 
@@ -810,6 +811,7 @@ pub const DFlash2Runtime = struct {
                 };
                 try engine.device.submitKernelEx(rk.q, rk.k.dflash2.conv_f16_gemm, .{ gx, gy, 1 }, .{ 128, 1, 1 }, 0, std.mem.asBytes(&args), null, opts);
             },
+            .fq4, .fitq, .ggml => return error.UnsupportedDFlash2QuantFormat,
         }
     }
 
@@ -1423,27 +1425,13 @@ pub const DFlash2Runtime = struct {
 
         // Candidate selector projection & edge scoring
         try submitMatrix(engine, rk0, self.weights.selector_hidden_proj, q_h_masks_va, rr0.sel_hidden.va, K, false, q_pipe);
-        const pred_va: u64 = switch (self.weights.selector_pred_cb.data) {
-            .w8 => |w8| w8.q_u8.va,
-            .f16 => |f| f.va,
-        };
-        const pred_sc_va: u64 = switch (self.weights.selector_pred_cb.data) {
-            .w8 => |w8| w8.row_scale.va,
-            .f16 => 0,
-        };
-        const succ_va: u64 = switch (self.weights.selector_succ_cb.data) {
-            .w8 => |w8| w8.q_u8.va,
-            .f16 => |f| f.va,
-        };
-        const succ_sc_va: u64 = switch (self.weights.selector_succ_cb.data) {
-            .w8 => |w8| w8.row_scale.va,
-            .f16 => 0,
-        };
+        const pred_parts = try self.weights.selector_pred_cb.w8Parts();
+        const succ_parts = try self.weights.selector_succ_cb.w8Parts();
         const se_args = abi.Hix2Dflash2ScoreEdgesArgs{
-            .pred_cb_va = pred_va,
-            .pred_scale_va = pred_sc_va,
-            .succ_cb_va = succ_va,
-            .succ_scale_va = succ_sc_va,
+            .pred_cb_va = pred_parts.data_va,
+            .pred_scale_va = pred_parts.scale_va,
+            .succ_cb_va = succ_parts.data_va,
+            .succ_scale_va = succ_parts.scale_va,
             .cand_ids_va = rr0.cand_ids.va,
             .unary_va = rr0.unary_logits.va,
             .hidden_va = rr0.sel_hidden.va,

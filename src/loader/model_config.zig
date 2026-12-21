@@ -44,6 +44,7 @@ pub const ModelArch = enum {
     lfm3,
     deepseek41,
     mistral5,
+    muse_glimmer,
 };
 
 pub const QuantFormat = enum {
@@ -57,6 +58,7 @@ pub const QuantFormat = enum {
     iq4_xs,
     ggml,
     fitq,
+    fractional_q4,
     mxfp4,
     mxfp8,
     mxfp4_mxfp8,
@@ -81,6 +83,10 @@ pub const QuantFormat = enum {
         return self == .fitq;
     }
 
+    pub fn isFractionalQ4(self: QuantFormat) bool {
+        return self == .fractional_q4;
+    }
+
     pub fn isMxfp(self: QuantFormat) bool {
         return self == .mxfp4 or self == .mxfp8 or self == .mxfp4_mxfp8;
     }
@@ -97,6 +103,7 @@ pub const ChatTemplateKind = enum {
     chatml,
     lfm3,
     mistral5,
+    muse_glimmer,
 };
 
 pub const OutputGateKind = enum(u32) {
@@ -252,9 +259,13 @@ pub const ModelConfig = struct {
 
     // Scaling & softcaps
     final_logit_softcapping: f32 = cfg.final_logit_softcapping,
+    output_multiplier: f32 = 1.0,
+    qk_scale_factor: f32 = 1.0,
     mlp_gate_softcap: f32 = cfg.mlp_gate_softcap,
     mlp_up_softcap: f32 = cfg.mlp_up_softcap,
     rms_norm_eps: f32 = cfg.rms_norm_eps,
+    post_norm_eps: f32 = 1.0e-8,
+    fq4_group_size: u32 = 256,
     route_scale: f32 = cfg.route_scale,
     qk_l2_clip_threshold: f32 = cfg.qk_l2_clip_threshold,
     rel_l2_clip_threshold: f32 = cfg.rel_l2_clip_threshold,
@@ -373,6 +384,9 @@ pub const ModelConfig = struct {
     }
 
     pub fn isSlidingLayer(self: *const ModelConfig, layer_idx: u32) bool {
+        if (self.arch == .muse_glimmer) {
+            return !self.isFullAttnLayer(layer_idx);
+        }
         if (layer_idx < 64) {
             return (self.local_layer_mask & (@as(u64, 1) << @intCast(layer_idx))) != 0;
         }
@@ -412,13 +426,17 @@ pub const ModelConfig = struct {
     }
 
     pub fn isFullAttnLayer(self: *const ModelConfig, layer_idx: u32) bool {
-        if (self.arch == .qwen4_moe) {
+        if (self.arch == .qwen4_moe or self.arch == .muse_glimmer) {
             if (layer_idx < 64) {
                 return (self.full_attn_layer_mask & (@as(u64, 1) << @intCast(layer_idx))) != 0;
             }
             return ((layer_idx + 1) % @max(@as(u32, 1), self.full_attention_interval)) == 0;
         }
         return !self.isSlidingLayer(layer_idx);
+    }
+
+    pub fn glimmerLayerRopeTheta(self: *const ModelConfig, layer_idx: u32) f32 {
+        return if (self.isFullAttnLayer(layer_idx)) 0.0 else self.rope_theta;
     }
 
     pub fn validateKernelSupport(self: *const ModelConfig) !void {
@@ -500,6 +518,23 @@ pub const ModelConfig = struct {
                     self.gdp_conv_kernel_size != 4 or
                     self.gdp_num_householder != 3 or
                     self.hybrid_layer_pattern_len == 0)
+                {
+                    return error.UnsupportedModelDimensions;
+                }
+            },
+            .muse_glimmer => {
+                if (self.hidden_size < 256 or
+                    (self.hidden_size % 256) != 0 or
+                    self.intermediate_size < 256 or
+                    (self.intermediate_size % 256) != 0 or
+                    self.num_hidden_layers < 1 or
+                    self.num_hidden_layers > 128 or
+                    self.num_attention_heads < 1 or
+                    self.num_key_value_heads < 1 or
+                    (self.num_attention_heads % self.num_key_value_heads) != 0 or
+                    (self.num_attention_heads / self.num_key_value_heads) > 16 or
+                    self.head_dim != 128 or
+                    self.vocab_size == 0)
                 {
                     return error.UnsupportedModelDimensions;
                 }
@@ -781,6 +816,44 @@ pub fn defaultsForArch(arch: ModelArch) ModelConfig {
             m5.addEosTokenId(2);
             break :blk_m5 m5;
         },
+        .muse_glimmer => blk_mg: {
+            var mg = ModelConfig{
+                .arch = .muse_glimmer,
+                .chat_template = .muse_glimmer,
+                .vocab_size = 202_048,
+                .padded_vocab_size = 202_048,
+                .max_position_embeddings = 1_048_576,
+                .hidden_size = 6656,
+                .num_hidden_layers = 52,
+                .intermediate_size = 19_968,
+                .num_attention_heads = 32,
+                .num_key_value_heads = 2,
+                .head_dim = 128,
+                .sliding_window_size = 2048,
+                .full_attention_interval = 4,
+                .full_attn_layer_mask = 0x0008_8888_8888_8888,
+                .local_layer_mask = 0x000F_FFFF_FFFF_FFFF ^ 0x0008_8888_8888_8888,
+                .rms_norm_eps = 1.0e-5,
+                .post_norm_eps = 1.0e-8,
+                .qk_scale_factor = 3.87,
+                .rope_theta = 500_000.0,
+                .output_multiplier = 0.19611613513818404,
+                .final_logit_softcapping = 20.0,
+                .mlp_gate_softcap = 0.0,
+                .mlp_up_softcap = 0.0,
+                .route_scale = 1.0,
+                .loop_start = 0,
+                .loop_end = 0,
+                .loop_num_passes = 1,
+                .hc_count = 1,
+                .bos_token_id = 200_000,
+                .pad_token_id = 200_018,
+                .fq4_group_size = 256,
+            };
+            mg.addEosTokenId(200_001);
+            mg.addEosTokenId(200_008);
+            break :blk_mg mg;
+        },
     };
 }
 
@@ -810,6 +883,10 @@ pub fn parseConfigJson(allocator: std.mem.Allocator, json_bytes: []const u8) !Mo
                 std.mem.eql(u8, mt.string, "mistral5_nano"))
             {
                 detected_arch = .mistral5;
+            } else if (std.mem.eql(u8, mt.string, "muse_glimmer") or
+                std.mem.eql(u8, mt.string, "muse_glimmer_text"))
+            {
+                detected_arch = .muse_glimmer;
             }
         }
     }
@@ -838,6 +915,11 @@ pub fn parseConfigJson(allocator: std.mem.Allocator, json_bytes: []const u8) !Mo
                         break;
                     } else if (std.mem.eql(u8, a.string, "Mistral5ForCausalLM")) {
                         detected_arch = .mistral5;
+                        break;
+                    } else if (std.mem.eql(u8, a.string, "MuseGlimmerForConditionalGeneration") or
+                        std.mem.eql(u8, a.string, "MuseGlimmerForCausalLM"))
+                    {
+                        detected_arch = .muse_glimmer;
                         break;
                     }
                 }
@@ -881,6 +963,9 @@ pub fn parseConfigJson(allocator: std.mem.Allocator, json_bytes: []const u8) !Mo
                     quant_version = 1;
                 } else if (std.mem.eql(u8, qm.string, "fitq")) {
                     quant_format = .fitq;
+                    quant_version = 1;
+                } else if (std.mem.eql(u8, qm.string, "fractional_q4")) {
+                    quant_format = .fractional_q4;
                     quant_version = 1;
                 } else if (std.mem.eql(u8, qm.string, "hi4")) {
                     quant_format = .hi4_v0;
@@ -1053,7 +1138,7 @@ pub fn parseConfigJson(allocator: std.mem.Allocator, json_bytes: []const u8) !Mo
     if (text_obj.get("rel_extent")) |v| if (jsonIntU32(v)) |x| {
         mc.rel_extent = x;
     };
-    if (text_obj.get("sliding_window_size")) |v| if (jsonIntU32(v)) |x| {
+    if (text_obj.get("sliding_window_size") orelse text_obj.get("sliding_window")) |v| if (jsonIntU32(v)) |x| {
         mc.sliding_window_size = x;
     };
     if (text_obj.get("sconv_kernel_size")) |v| if (jsonIntU32(v)) |x| {
@@ -1164,7 +1249,7 @@ pub fn parseConfigJson(allocator: std.mem.Allocator, json_bytes: []const u8) !Mo
             }
             mc.full_attn_layer_mask = full_mask;
         }
-    } else if (arch == .qwen4_moe) {
+    } else if (arch == .qwen4_moe or arch == .muse_glimmer) {
         var full_mask: u64 = 0;
         var l: u32 = 0;
         const limit = @min(@as(u32, 64), mc.num_hidden_layers);
@@ -1174,6 +1259,17 @@ pub fn parseConfigJson(allocator: std.mem.Allocator, json_bytes: []const u8) !Mo
             }
         }
         mc.full_attn_layer_mask = full_mask;
+    }
+    if (arch == .muse_glimmer) {
+        var local_mask: u64 = 0;
+        var l: u32 = 0;
+        const limit = @min(@as(u32, 64), mc.num_hidden_layers);
+        while (l < limit) : (l += 1) {
+            if ((mc.full_attn_layer_mask & (@as(u64, 1) << @intCast(l))) == 0) {
+                local_mask |= (@as(u64, 1) << @intCast(l));
+            }
+        }
+        mc.local_layer_mask = local_mask;
     }
 
     if (text_obj.get("rope_parameters")) |rpv| {
@@ -1245,6 +1341,15 @@ pub fn parseConfigJson(allocator: std.mem.Allocator, json_bytes: []const u8) !Mo
     if (text_obj.get("final_logit_softcapping")) |v| if (jsonFloatF32(v)) |x| {
         mc.final_logit_softcapping = x;
     };
+    if (text_obj.get("output_multiplier")) |v| if (jsonFloatF32(v)) |x| {
+        mc.output_multiplier = x;
+    };
+    if (text_obj.get("qk_scale_factor")) |v| if (jsonFloatF32(v)) |x| {
+        mc.qk_scale_factor = x;
+    };
+    if (text_obj.get("post_norm_eps")) |v| if (jsonFloatF32(v)) |x| {
+        mc.post_norm_eps = x;
+    };
     if (text_obj.get("mlp_gate_softcap")) |v| if (jsonFloatF32(v)) |x| {
         mc.mlp_gate_softcap = x;
     };
@@ -1257,7 +1362,10 @@ pub fn parseConfigJson(allocator: std.mem.Allocator, json_bytes: []const u8) !Mo
         if (qc == .object) {
             if (qc.object.get("group_size")) |gv| {
                 if (jsonIntU32(gv)) |g| {
-                    if (g != 0) mc.mxfp_group_size = g;
+                    if (g != 0) {
+                        mc.mxfp_group_size = g;
+                        if (quant_format == .fractional_q4) mc.fq4_group_size = g;
+                    }
                 }
             } else if (qc.object.get("weight_block_size")) |wb| {
                 if (wb == .array and wb.array.items.len >= 2) {
@@ -1740,6 +1848,30 @@ pub fn loadFromDir(allocator: std.mem.Allocator, io: std.Io, dir_path: []const u
         defer allocator.free(gen_bytes);
         mc.applyGenerationConfigJson(allocator, gen_bytes);
     } else |_| {}
+
+    if (mc.quant_format == .none) {
+        const pq_path = try std.fmt.allocPrint(allocator, "{s}/packed_quant_config.json", .{dir_path});
+        defer allocator.free(pq_path);
+        if (std.Io.Dir.cwd().readFileAlloc(io, pq_path, allocator, .limited(1024 * 1024))) |pq_bytes| {
+            defer allocator.free(pq_bytes);
+            if (std.json.parseFromSlice(std.json.Value, allocator, pq_bytes, .{})) |pq_parsed| {
+                defer pq_parsed.deinit();
+                if (pq_parsed.value == .object) {
+                    if (pq_parsed.value.object.get("quant_method")) |qm| {
+                        if (qm == .string and std.mem.eql(u8, qm.string, "fractional_q4")) {
+                            mc.quant_format = .fractional_q4;
+                            mc.quant_version = 1;
+                            if (pq_parsed.value.object.get("group_size")) |gv| {
+                                if (jsonIntU32(gv)) |g| {
+                                    if (g != 0) mc.fq4_group_size = g;
+                                }
+                            }
+                        }
+                    }
+                }
+            } else |_| {}
+        } else |_| {}
+    }
 
     return mc;
 }

@@ -55,6 +55,8 @@ const mistral5_test = @import("model/mistral5/test_ops.zig");
 const mistral5_vision_test = @import("model/mistral5/vision_test.zig");
 const mistral5_kernel_bench = @import("model/mistral5/kernel_bench.zig");
 const mistral5_engine = @import("model/mistral5/engine.zig");
+const glimmer_test = @import("model/glimmer/test_ops.zig");
+const glimmer_engine = @import("model/glimmer/engine.zig");
 const vektor1_config = @import("model/vektor1/config.zig");
 const vektor1_runner = @import("model/vektor1/runner.zig");
 const vektor1_test = @import("model/vektor1/test_ops.zig");
@@ -162,6 +164,7 @@ fn makeCommonServeOpts(
         .moe_offload_pct = cli.moe_offload_pct,
         .kv_resident_tokens = cli.kv_resident_tokens,
         .kv_host_tokens = cli.kv_host_tokens,
+        .host_embed_opt = cli.host_embed_opt,
         .spill_dir = cli.spill_dir,
         .speculator_mode = cli.speculator_mode,
         .mtp_model_spec = cli.mtp_model_spec,
@@ -326,7 +329,8 @@ pub fn main(init: std.process.Init) !void {
     const is_qwen4_serve = (cli.run_test_server or cli.isServe()) and active_model_cfg.arch == .qwen4_moe;
     const is_lfm3_serve = cli.isServe() and active_model_cfg.arch == .lfm3_omni;
     const is_mistral5_serve = (cli.run_test_server or cli.isServe()) and active_model_cfg.arch == .mistral5;
-    const need_inkling2_serve = (cli.run_test_server or cli.isServe()) and !is_qwen4_serve and !is_lfm3_serve and !is_mistral5_serve;
+    const is_glimmer_serve = (cli.run_test_server or cli.isServe()) and active_model_cfg.arch == .muse_glimmer;
+    const need_inkling2_serve = (cli.run_test_server or cli.isServe()) and !is_qwen4_serve and !is_lfm3_serve and !is_mistral5_serve and !is_glimmer_serve;
 
     if (!has_gpu_action and cli.run_test_vektor1) {
         const zero_rocm = try cli_suites.checkNoRocmLoaded(io, allocator);
@@ -760,6 +764,18 @@ pub fn main(init: std.process.Init) !void {
         }, out);
     }
 
+    if (is_glimmer_serve) {
+        if (cli.moe_prefill_act != null) {
+            try out.print("Error: --moe-act is only supported on Inkling-2-Mini serving\n", .{});
+            return error.InvalidArgs;
+        }
+        try cli_serve.runGlimmerServe(.{
+            .common = makeCommonServeOpts(allocator, io, device, q, hsaco_dir, topo, mem_kind, pack_file_path, tokenizer_path, served_model_name, active_model_cfg, default_eos_id, gpu_list, cli),
+            .sig = &sig,
+            .kv_cache_mode_opt = cli.kv_cache_mode_opt,
+        }, out);
+    }
+
     if (is_qwen4_serve) {
         if (cli.moe_prefill_act != null) {
             try out.print("Error: --moe-act is only supported on Inkling-2-Mini serving\n", .{});
@@ -819,6 +835,9 @@ pub fn main(init: std.process.Init) !void {
     }
     if (cli.run_test_mistral5_vision) {
         try mistral5_vision_test.runTestMistral5Vision(allocator, io, device, q, &sig, hsaco_dir, topo, gpu_list, mem_kind, out);
+    }
+    if (cli.run_test_glimmer) {
+        try glimmer_test.runTestGlimmer(allocator, io, device, q, &sig, hsaco_dir, topo, mem_kind, out);
     }
     if (cli.run_test_lfm3) {
         try lfm3_test.runTestLfm3Ops(allocator, io, device, q, &sig, hsaco_dir, topo, mem_kind, out);
@@ -999,6 +1018,13 @@ test {
     _ = mistral5_vision_test;
     _ = mistral5_kernel_bench;
     _ = mistral5_engine;
+    _ = glimmer_test;
+    _ = glimmer_engine;
+    _ = @import("model/glimmer/config.zig");
+    _ = @import("model/glimmer/types.zig");
+    _ = @import("model/glimmer/weights.zig");
+    _ = @import("model/glimmer/runner.zig");
+    _ = @import("model/glimmer/dflash2.zig");
     _ = @import("model/mistral5/config.zig");
     _ = @import("model/mistral5/dsa_kvstream.zig");
     _ = @import("model/mistral5/pack.zig");

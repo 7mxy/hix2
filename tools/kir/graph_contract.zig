@@ -191,6 +191,29 @@ pub const KirGraphContract = struct {
             },
         },
         .{
+            .name = "glimmer_engine_enforces_zero_eager_decode",
+            .rel_path = "src/model/glimmer/types.zig",
+            .required_tokens = &.{
+                "enforce_zero_eager_decode: bool = true",
+            },
+        },
+        .{
+            .name = "glimmer_runner_uses_graph_capture_sink",
+            .rel_path = "src/model/glimmer/runner.zig",
+            .required_tokens = &.{
+                "enforce_zero_eager_decode: bool = true",
+                "aql_graph.GraphCaptureSink.init(mode, can_graph)",
+                "aql_graph.GraphCaptureSink.init(mode, true)",
+            },
+        },
+        .{
+            .name = "serve_glimmer_enforces_zero_eager_decode",
+            .rel_path = "src/cli/serve.zig",
+            .required_tokens = &.{
+                ".enforce_zero_eager_decode = true",
+            },
+        },
+        .{
             .name = "kir_shared_vcn_vision_header",
             .rel_path = "kernels/hip/common/hix2_kir_vision.h",
             .required_tokens = &.{

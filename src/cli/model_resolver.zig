@@ -173,18 +173,16 @@ pub fn pruneSafetensorsInDir(
     dir_path: []const u8,
     verify_pack_path: []const u8,
 ) !PruneStats {
-    var pf_hdr = hix2pack.Hix2PackStream.open(allocator, verify_pack_path, false, false) catch return error.CannotPruneWithoutValidPack;
-    const flags = pf_hdr.header.meta.flags;
-    const has_source_shards = pf_hdr.getEntry("meta.source_shards") != null;
-    pf_hdr.deinit();
-    if ((flags & hix2pack.PACK_FLAG_GGML) != 0) return error.CannotPruneWithoutValidPack;
-    if ((flags & hix2pack.PACK_FLAG_ARCH_DEEPSEEK41) != 0 and !has_source_shards) {
-        return error.CannotPruneWithoutValidPack;
-    }
-
-    var pf = hix2pack.Hix2PackStream.open(allocator, verify_pack_path, false, has_source_shards) catch return error.CannotPruneWithoutValidPack;
+    var pf = hix2pack.Hix2PackStream.open(allocator, verify_pack_path, false, false) catch return error.CannotPruneWithoutValidPack;
     defer pf.deinit();
     if ((pf.header.meta.flags & hix2pack.PACK_FLAG_GGML) != 0) return error.CannotPruneWithoutValidPack;
+    const has_source_shards = pf.getEntry("meta.source_shards") != null;
+    if ((pf.header.meta.flags & hix2pack.PACK_FLAG_ARCH_DEEPSEEK41) != 0 and !has_source_shards) {
+        return error.CannotPruneWithoutValidPack;
+    }
+    if (has_source_shards) {
+        pf.verifySha256(allocator) catch return error.CannotPruneWithoutValidPack;
+    }
     const archived_shards_opt = if (has_source_shards)
         (pf.readEntryAlloc(allocator, "meta.source_shards") catch return error.CannotPruneWithoutValidPack)
     else

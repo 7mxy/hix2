@@ -284,8 +284,8 @@ __device__ __forceinline__ void fq4_gemv_a8_impl(const Hix2Fq4GemvA8Args& args) 
 //    UseWmma=true uses RDNA3 v_wmma_i32_16x16x16_iu8 (#if HIX2_RDNA3)
 //    UseWmma=false uses Wave32 v_dot4_i32_i8 (gfx1030 + gfx1100 WMMA-OFF)
 // ---------------------------------------------------------------------------
-template <bool UseWmma, bool UseSlc>
-__device__ __forceinline__ void fq4_gemm_a8_run(const Hix2Fq4GemmA8Args& args) {
+template <bool UseSlc>
+__device__ __forceinline__ void fq4_gemm_a8_nowmma_run(const Hix2Fq4GemmA8Args& args) {
     const uint32_t m0 = static_cast<uint32_t>(blockIdx.x) * 32u;
     if (m0 >= args.m_tokens || args.k_cols == 0u || (args.k_cols % HIX2_FQ4_GROUP_SIZE) != 0u) return;
     const uint32_t rem = args.m_tokens - m0;
@@ -317,25 +317,12 @@ __device__ __forceinline__ void fq4_gemm_a8_run(const Hix2Fq4GemmA8Args& args) {
     G_CPTR(uint16_t) w_off_base = reinterpret_cast<G_CPTR(uint16_t)>(args.offset_va);
     G_CPTR(float) x_gsum_ptr = reinterpret_cast<G_CPTR(float)>(args.x_gsum_va);
 
-    const uint32_t wm = wave >> 1; // 0..1 (16 tokens)
-    const uint32_t wn = wave & 1u; // 0..1 (32 rows)
+    const uint32_t wm = wave >> 1;
+    const uint32_t wn = wave & 1u;
     const uint32_t m_wave_off = wm * 16u;
     const uint32_t w_row = rt * 64u + wn * 32u + lane;
     const bool w_row_valid = (w_row < args.n_rows);
 
-#if defined(HIX2_RDNA3)
-    const bool wmma_path = UseWmma;
-#else
-    constexpr bool wmma_path = false;
-#endif
-
-#if defined(HIX2_RDNA3)
-    float f_lo[8] = {0.0f, 0.0f, 0.0f, 0.0f, 0.0f, 0.0f, 0.0f, 0.0f};
-    float f_hi[8] = {0.0f, 0.0f, 0.0f, 0.0f, 0.0f, 0.0f, 0.0f, 0.0f};
-    const uint32_t l16 = lane & 15u;
-    const uint32_t col_lo = rt * 64u + wn * 32u + static_cast<uint32_t>(hix2_wmma_col(static_cast<int>(lane)));
-    const uint32_t col_hi = col_lo + 16u;
-#endif
     float f_acc[16] = {
         0.0f, 0.0f, 0.0f, 0.0f, 0.0f, 0.0f, 0.0f, 0.0f,
         0.0f, 0.0f, 0.0f, 0.0f, 0.0f, 0.0f, 0.0f, 0.0f
@@ -347,15 +334,11 @@ __device__ __forceinline__ void fq4_gemm_a8_run(const Hix2Fq4GemmA8Args& args) {
                 ? x_gsum_ptr[static_cast<uint64_t>(m0 + tid) * n_groups + g]
                 : 0.0f;
         }
-#if defined(HIX2_RDNA3)
-        hix2_i32x8 c_lo = {0, 0, 0, 0, 0, 0, 0, 0};
-        hix2_i32x8 c_hi = {0, 0, 0, 0, 0, 0, 0, 0};
-#endif
         int32_t acc[16] = {0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0};
 
         const uint32_t kt_group_base = g * 16u;
+        #pragma unroll 1
         for (uint32_t kt_chunk = 0u; kt_chunk < 16u; kt_chunk += 4u) {
-            // 128 threads load 32 tokens x 16 uint32 words (64 cols)
             #pragma unroll
             for (int rep = 0; rep < 4; ++rep) {
                 const uint32_t idx = tid + static_cast<uint32_t>(rep) * 128u;
@@ -370,6 +353,128 @@ __device__ __forceinline__ void fq4_gemm_a8_run(const Hix2Fq4GemmA8Args& args) {
             }
             __syncthreads();
 
+            #pragma unroll 1
+            for (uint32_t kt_loc = 0u; kt_loc < 4u; ++kt_loc) {
+                uint32_t q0 = 0u, q1 = 0u, q2 = 0u, q3 = 0u;
+                if (w_row_valid) {
+                    const uint64_t byte_off =
+                        static_cast<uint64_t>(w_row) * k_pk_bytes +
+                        static_cast<uint64_t>(kt_group_base + kt_chunk + kt_loc) * 8u;
+                    const uint2 pk2 = fq4_read_u64(reinterpret_cast<G_CPTR(uint2)>(pk_base + byte_off), UseSlc);
+                    fq4_unpack8_s8(pk2.x, q0, q1);
+                    fq4_unpack8_s8(pk2.y, q2, q3);
+                }
+                #pragma unroll
+                for (int tm = 0; tm < 16; ++tm) {
+                    const uint4 xv = *reinterpret_cast<const uint4*>(&x_lds[m_wave_off + tm][kt_loc * 4u]);
+                    int32_t d = sdot4_i8(static_cast<int32_t>(q0), static_cast<int32_t>(xv.x), acc[tm]);
+                    d = sdot4_i8(static_cast<int32_t>(q1), static_cast<int32_t>(xv.y), d);
+                    d = sdot4_i8(static_cast<int32_t>(q2), static_cast<int32_t>(xv.z), d);
+                    acc[tm] = sdot4_i8(static_cast<int32_t>(q3), static_cast<int32_t>(xv.w), d);
+                    __builtin_amdgcn_sched_barrier(0);
+                }
+            }
+            __syncthreads();
+        }
+
+        if (w_row_valid) {
+            const float ws = hix2_h_bits2f(w_sc_base[static_cast<uint64_t>(w_row) * n_groups + g]);
+            const float wo = hix2_h_bits2f(w_off_base[static_cast<uint64_t>(w_row) * n_groups + g]);
+            #pragma unroll
+            for (int tm = 0; tm < 16; ++tm) {
+                const uint32_t m_loc = m_wave_off + static_cast<uint32_t>(tm);
+                const float xm = x_sc_lds[m_loc];
+                const float xg = x_gsum_lds[m_loc];
+                f_acc[tm] += ws * (xm * static_cast<float>(acc[tm]) + wo * xg);
+            }
+        }
+    }
+
+    if (w_row_valid) {
+        #pragma unroll
+        for (int tm = 0; tm < 16; ++tm) {
+            const uint32_t m_loc = m_wave_off + static_cast<uint32_t>(tm);
+            if (m_loc < count) {
+                const uint64_t out_off = static_cast<uint64_t>(m0 + m_loc) * row_stride + w_row;
+                fq4_store_elem(args.out_va, out_off, args.out_f32, f_acc[tm] * args.out_mult);
+            }
+        }
+    }
+}
+
+#if defined(HIX2_RDNA3)
+template <bool UseSlc>
+__device__ __forceinline__ void fq4_gemm_a8_wmma_run(const Hix2Fq4GemmA8Args& args) {
+    const uint32_t m0 = static_cast<uint32_t>(blockIdx.x) * 32u;
+    if (m0 >= args.m_tokens || args.k_cols == 0u || (args.k_cols % HIX2_FQ4_GROUP_SIZE) != 0u) return;
+    const uint32_t rem = args.m_tokens - m0;
+    const uint32_t count = (rem < 32u) ? rem : 32u;
+    const uint32_t rt = static_cast<uint32_t>(blockIdx.y);
+    if (rt * 64u >= args.n_rows) return;
+
+    __shared__ __attribute__((aligned(16))) uint32_t x_lds[32][20];
+    __shared__ float x_sc_lds[32];
+    __shared__ float x_gsum_lds[32];
+
+    const uint32_t tid = static_cast<uint32_t>(threadIdx.x);
+    const uint32_t wave = tid >> 5;
+    const uint32_t lane = tid & 31u;
+
+    if (tid < 32u) {
+        x_sc_lds[tid] = (tid < count) ? reinterpret_cast<G_CPTR(float)>(args.x_sc_va)[m0 + tid] : 0.0f;
+    }
+    __syncthreads();
+
+    const uint32_t n_groups = args.k_cols >> 8;
+    const uint32_t k_words = args.k_cols >> 2;
+    const uint32_t k_pk_bytes = args.k_cols >> 1;
+    const uint32_t row_stride = (args.out_stride != 0u) ? args.out_stride : args.n_rows;
+
+    G_CPTR(uint32_t) xi_base = reinterpret_cast<G_CPTR(uint32_t)>(args.x_i8_va);
+    G_CPTR(uint8_t) pk_base = reinterpret_cast<G_CPTR(uint8_t)>(args.packed_va);
+    G_CPTR(uint16_t) w_sc_base = reinterpret_cast<G_CPTR(uint16_t)>(args.scale_va);
+    G_CPTR(uint16_t) w_off_base = reinterpret_cast<G_CPTR(uint16_t)>(args.offset_va);
+    G_CPTR(float) x_gsum_ptr = reinterpret_cast<G_CPTR(float)>(args.x_gsum_va);
+
+    const uint32_t wm = wave >> 1;
+    const uint32_t wn = wave & 1u;
+    const uint32_t m_wave_off = wm * 16u;
+    const uint32_t w_row = rt * 64u + wn * 32u + lane;
+    const bool w_row_valid = (w_row < args.n_rows);
+
+    float f_lo[8] = {0.0f, 0.0f, 0.0f, 0.0f, 0.0f, 0.0f, 0.0f, 0.0f};
+    float f_hi[8] = {0.0f, 0.0f, 0.0f, 0.0f, 0.0f, 0.0f, 0.0f, 0.0f};
+    const uint32_t l16 = lane & 15u;
+    const uint32_t col_lo = rt * 64u + wn * 32u + static_cast<uint32_t>(hix2_wmma_col(static_cast<int>(lane)));
+    const uint32_t col_hi = col_lo + 16u;
+
+    for (uint32_t g = 0u; g < n_groups; ++g) {
+        if (tid < 32u) {
+            x_gsum_lds[tid] = (tid < count)
+                ? x_gsum_ptr[static_cast<uint64_t>(m0 + tid) * n_groups + g]
+                : 0.0f;
+        }
+        hix2_i32x8 c_lo = {0, 0, 0, 0, 0, 0, 0, 0};
+        hix2_i32x8 c_hi = {0, 0, 0, 0, 0, 0, 0, 0};
+
+        const uint32_t kt_group_base = g * 16u;
+        #pragma unroll 1
+        for (uint32_t kt_chunk = 0u; kt_chunk < 16u; kt_chunk += 4u) {
+            #pragma unroll
+            for (int rep = 0; rep < 4; ++rep) {
+                const uint32_t idx = tid + static_cast<uint32_t>(rep) * 128u;
+                const uint32_t tm = idx >> 4;
+                const uint32_t kw = idx & 15u;
+                if (tm < count) {
+                    x_lds[tm][kw] = xi_base[static_cast<uint64_t>(m0 + tm) * k_words +
+                                            static_cast<uint64_t>(kt_group_base + kt_chunk) * 4u + kw];
+                } else {
+                    x_lds[tm][kw] = 0u;
+                }
+            }
+            __syncthreads();
+
+            #pragma unroll 1
             for (uint32_t kt_loc = 0u; kt_loc < 4u; ++kt_loc) {
                 uint32_t q[4] = {0u, 0u, 0u, 0u};
                 if (w_row_valid) {
@@ -380,102 +485,66 @@ __device__ __forceinline__ void fq4_gemm_a8_run(const Hix2Fq4GemmA8Args& args) {
                     fq4_unpack8_s8(pk2.x, q[0], q[1]);
                     fq4_unpack8_s8(pk2.y, q[2], q[3]);
                 }
-#if defined(HIX2_RDNA3)
-                if constexpr (UseWmma) {
-                    hix2_i32x4 b_lo, b_hi;
-                    hix2_wmma_split32_i8(q, lane, b_lo, b_hi);
-                    const uint4 av = *reinterpret_cast<const uint4*>(&x_lds[m_wave_off + l16][kt_loc * 4u]);
-                    const hix2_i32x4 a = {
-                        static_cast<int>(av.x), static_cast<int>(av.y),
-                        static_cast<int>(av.z), static_cast<int>(av.w)
-                    };
-                    c_lo = hix2_wmma_i32_s8(a, b_lo, c_lo);
-                    c_hi = hix2_wmma_i32_s8(a, b_hi, c_hi);
-                } else
-#endif
-                {
-                    #pragma unroll
-                    for (int tm = 0; tm < 16; ++tm) {
-                        const uint4 xv = *reinterpret_cast<const uint4*>(&x_lds[m_wave_off + tm][kt_loc * 4u]);
-                        int32_t d = sdot4_i8(static_cast<int32_t>(q[0]), static_cast<int32_t>(xv.x), acc[tm]);
-                        d = sdot4_i8(static_cast<int32_t>(q[1]), static_cast<int32_t>(xv.y), d);
-                        d = sdot4_i8(static_cast<int32_t>(q[2]), static_cast<int32_t>(xv.z), d);
-                        acc[tm] = sdot4_i8(static_cast<int32_t>(q[3]), static_cast<int32_t>(xv.w), d);
-                        if ((tm & 1) == 1) __builtin_amdgcn_sched_barrier(0);
-                    }
-                }
+                hix2_i32x4 b_lo, b_hi;
+                hix2_wmma_split32_i8(q, lane, b_lo, b_hi);
+                const uint4 av = *reinterpret_cast<const uint4*>(&x_lds[m_wave_off + l16][kt_loc * 4u]);
+                const hix2_i32x4 a = {
+                    static_cast<int>(av.x), static_cast<int>(av.y),
+                    static_cast<int>(av.z), static_cast<int>(av.w)
+                };
+                c_lo = hix2_wmma_i32_s8(a, b_lo, c_lo);
+                c_hi = hix2_wmma_i32_s8(a, b_hi, c_hi);
             }
             __syncthreads();
         }
 
-        if constexpr (wmma_path) {
-#if defined(HIX2_RDNA3)
-            const float ws_lo = (col_lo < args.n_rows) ? hix2_h_bits2f(w_sc_base[static_cast<uint64_t>(col_lo) * n_groups + g]) : 0.0f;
-            const float wo_lo = (col_lo < args.n_rows) ? hix2_h_bits2f(w_off_base[static_cast<uint64_t>(col_lo) * n_groups + g]) : 0.0f;
-            const float ws_hi = (col_hi < args.n_rows) ? hix2_h_bits2f(w_sc_base[static_cast<uint64_t>(col_hi) * n_groups + g]) : 0.0f;
-            const float wo_hi = (col_hi < args.n_rows) ? hix2_h_bits2f(w_off_base[static_cast<uint64_t>(col_hi) * n_groups + g]) : 0.0f;
-            #pragma unroll
-            for (int i = 0; i < 8; ++i) {
-                const uint32_t m_loc = m_wave_off + static_cast<uint32_t>(hix2_wmma_row(static_cast<int>(lane), i));
-                const float xm = x_sc_lds[m_loc];
-                const float xg = x_gsum_lds[m_loc];
-                f_lo[i] += ws_lo * (xm * static_cast<float>(c_lo[i]) + wo_lo * xg);
-                f_hi[i] += ws_hi * (xm * static_cast<float>(c_hi[i]) + wo_hi * xg);
-            }
-#endif
-        } else {
-            if (w_row_valid) {
-                const float ws = hix2_h_bits2f(w_sc_base[static_cast<uint64_t>(w_row) * n_groups + g]);
-                const float wo = hix2_h_bits2f(w_off_base[static_cast<uint64_t>(w_row) * n_groups + g]);
-                #pragma unroll
-                for (int tm = 0; tm < 16; ++tm) {
-                    const uint32_t m_loc = m_wave_off + static_cast<uint32_t>(tm);
-                    const float xm = x_sc_lds[m_loc];
-                    const float xg = x_gsum_lds[m_loc];
-                    f_acc[tm] += ws * (xm * static_cast<float>(acc[tm]) + wo * xg);
-                }
-            }
-        }
-    }
-
-    if constexpr (wmma_path) {
-#if defined(HIX2_RDNA3)
-        const bool store_lo = (col_lo < args.n_rows);
-        const bool store_hi = (col_hi < args.n_rows);
+        const float ws_lo = (col_lo < args.n_rows) ? hix2_h_bits2f(w_sc_base[static_cast<uint64_t>(col_lo) * n_groups + g]) : 0.0f;
+        const float wo_lo = (col_lo < args.n_rows) ? hix2_h_bits2f(w_off_base[static_cast<uint64_t>(col_lo) * n_groups + g]) : 0.0f;
+        const float ws_hi = (col_hi < args.n_rows) ? hix2_h_bits2f(w_sc_base[static_cast<uint64_t>(col_hi) * n_groups + g]) : 0.0f;
+        const float wo_hi = (col_hi < args.n_rows) ? hix2_h_bits2f(w_off_base[static_cast<uint64_t>(col_hi) * n_groups + g]) : 0.0f;
         #pragma unroll
         for (int i = 0; i < 8; ++i) {
             const uint32_t m_loc = m_wave_off + static_cast<uint32_t>(hix2_wmma_row(static_cast<int>(lane), i));
-            if (m_loc < count) {
-                const uint64_t row_off = static_cast<uint64_t>(m0 + m_loc) * row_stride;
-                if (store_lo) fq4_store_elem(args.out_va, row_off + col_lo, args.out_f32, f_lo[i] * args.out_mult);
-                if (store_hi) fq4_store_elem(args.out_va, row_off + col_hi, args.out_f32, f_hi[i] * args.out_mult);
-            }
+            const float xm = x_sc_lds[m_loc];
+            const float xg = x_gsum_lds[m_loc];
+            f_lo[i] += ws_lo * (xm * static_cast<float>(c_lo[i]) + wo_lo * xg);
+            f_hi[i] += ws_hi * (xm * static_cast<float>(c_hi[i]) + wo_hi * xg);
         }
-#endif
-    } else {
-        if (w_row_valid) {
-            #pragma unroll
-            for (int tm = 0; tm < 16; ++tm) {
-                const uint32_t m_loc = m_wave_off + static_cast<uint32_t>(tm);
-                if (m_loc < count) {
-                    const uint64_t out_off = static_cast<uint64_t>(m0 + m_loc) * row_stride + w_row;
-                    fq4_store_elem(args.out_va, out_off, args.out_f32, f_acc[tm] * args.out_mult);
-                }
-            }
+    }
+
+    const bool store_lo = (col_lo < args.n_rows);
+    const bool store_hi = (col_hi < args.n_rows);
+    #pragma unroll
+    for (int i = 0; i < 8; ++i) {
+        const uint32_t m_loc = m_wave_off + static_cast<uint32_t>(hix2_wmma_row(static_cast<int>(lane), i));
+        if (m_loc < count) {
+            const uint64_t row_off = static_cast<uint64_t>(m0 + m_loc) * row_stride;
+            if (store_lo) fq4_store_elem(args.out_va, row_off + col_lo, args.out_f32, f_lo[i] * args.out_mult);
+            if (store_hi) fq4_store_elem(args.out_va, row_off + col_hi, args.out_f32, f_hi[i] * args.out_mult);
         }
     }
 }
+#endif
 
 template <bool UseWmma>
 __device__ __forceinline__ void fq4_gemm_a8_impl(const Hix2Fq4GemmA8Args& args) {
 #if defined(HIX2_RDNA3)
+    if constexpr (UseWmma) {
+        if (args.use_slc != 0u) {
+            fq4_gemm_a8_wmma_run<true>(args);
+        } else {
+            fq4_gemm_a8_wmma_run<false>(args);
+        }
+        return;
+    }
     if (args.use_slc != 0u) {
-        fq4_gemm_a8_run<UseWmma, true>(args);
+        fq4_gemm_a8_nowmma_run<true>(args);
     } else {
-        fq4_gemm_a8_run<UseWmma, false>(args);
+        fq4_gemm_a8_nowmma_run<false>(args);
     }
 #else
-    fq4_gemm_a8_run<false, false>(args);
+    (void)UseWmma;
+    fq4_gemm_a8_nowmma_run<false>(args);
 #endif
 }
 

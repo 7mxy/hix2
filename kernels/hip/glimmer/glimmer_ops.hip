@@ -355,6 +355,7 @@ __device__ __forceinline__ void glimmer_attn_split_run(const Hix2GlimmerAttnArgs
             const uint32_t qh_loc = p * 8u + wave;
             if (qh_loc >= G) continue;
             float s = 0.0f;
+            #pragma unroll 1
             for (uint32_t c = 0u; c < 16u; ++c) {
                 const g_u32x4 qv = *reinterpret_cast<const g_u32x4*>(&Qs[qh_loc * 136u + c * 8u]);
                 const g_u32x4 kv = *reinterpret_cast<const g_u32x4*>(&Ks[lane * 136u + c * 8u]);
@@ -373,6 +374,7 @@ __device__ __forceinline__ void glimmer_attn_split_run(const Hix2GlimmerAttnArgs
             #pragma unroll
             for (uint32_t j = 0u; j < 4u; ++j) acc[p][j] *= corr;
             const uint32_t p_u32 = __float_as_uint(pw);
+            #pragma unroll 1
             for (uint32_t key = 0u; key < 32u; ++key) {
                 const float pk = __uint_as_float(__builtin_amdgcn_readlane(p_u32, key));
                 #pragma unroll

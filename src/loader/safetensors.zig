@@ -105,6 +105,10 @@ pub const FileIdentity = struct {
         return statAt(dir_fd, path, linux.AT.SYMLINK_NOFOLLOW);
     }
 
+    pub fn statFd(fd: linux.fd_t) !FileIdentity {
+        return statAt(fd, "", linux.AT.EMPTY_PATH);
+    }
+
     pub fn sameFileContent(self: FileIdentity, other: FileIdentity) bool {
         return self.device_major == other.device_major and
             self.device_minor == other.device_minor and
@@ -144,6 +148,35 @@ pub const FileIdentity = struct {
         };
     }
 };
+
+pub fn hashFdSha256(fd: linux.fd_t, expected_size: u64, buf: []u8) ![32]u8 {
+    std.debug.assert(buf.len > 0);
+    var h = std.crypto.hash.sha2.Sha256.init(.{});
+    var offset: u64 = 0;
+    while (offset < expected_size) {
+        const want: usize = @intCast(@min(@as(u64, buf.len), expected_size - offset));
+        const off = std.math.cast(linux.off_t, offset) orelse return error.ReadFailed;
+        const rc = linux.pread(fd, buf.ptr, want, off);
+        const err = linux.errno(rc);
+        if (err == .INTR) continue;
+        if (err != .SUCCESS) return error.ReadFailed;
+        const n: usize = @intCast(rc);
+        if (n == 0) return error.UnexpectedEof;
+        h.update(buf[0..n]);
+        offset += n;
+    }
+    var extra: [1]u8 = undefined;
+    while (true) {
+        const off = std.math.cast(linux.off_t, offset) orelse return error.ReadFailed;
+        const rc = linux.pread(fd, &extra, 1, off);
+        const err = linux.errno(rc);
+        if (err == .INTR) continue;
+        if (err != .SUCCESS) return error.ReadFailed;
+        if (rc != 0) return error.UnexpectedFileGrowth;
+        break;
+    }
+    return h.finalResult();
+}
 
 pub const SafetensorsFile = struct {
     allocator: std.mem.Allocator,

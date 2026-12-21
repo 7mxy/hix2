@@ -105,13 +105,12 @@ pub fn checkExistingPack(
     required_flags: u32,
     expected_src_id: ?*const [32]u8,
 ) ?hix2pack.Hix2PackHeader {
-    var pf = hix2pack.Hix2PackStream.open(allocator, path, false, expected_src_id != null) catch return null;
+    var pf = hix2pack.Hix2PackStream.open(allocator, path, false, false) catch return null;
     defer pf.deinit();
     if ((pf.header.meta.flags & required_flags) != required_flags) return null;
     if (expected_src_id) |exp_id| {
-        const got_id = pf.readEntryOptAlloc(allocator, "meta.source_id") catch return null;
-        defer if (got_id) |b| allocator.free(b);
-        const id_bytes = got_id orelse return null;
+        const id_bytes = pf.readVerifiedEntryAlloc(allocator, "meta.source_id") catch return null;
+        defer allocator.free(id_bytes);
         if (!std.mem.eql(u8, id_bytes, exp_id)) return null;
     }
     return pf.header;

@@ -144,20 +144,31 @@ fn defaultServedNameForPath(allocator: std.mem.Allocator, path: []const u8) ![]u
     return try allocator.dupe(u8, "inkling-2-mini");
 }
 
+const ArchivedShardExpectation = struct {
+    identity: st_loader.FileIdentity,
+    sha256: [32]u8,
+};
+
 fn parseArchivedShardAllowlist(
     allocator: std.mem.Allocator,
     archived_shards: []const u8,
-) !std.StringHashMap(st_loader.FileIdentity) {
-    var map = std.StringHashMap(st_loader.FileIdentity).init(allocator);
+) !std.StringHashMap(ArchivedShardExpectation) {
+    var map = std.StringHashMap(ArchivedShardExpectation).init(allocator);
     errdefer map.deinit();
     var lines = std.mem.splitScalar(u8, archived_shards, '\n');
     while (lines.next()) |line| {
         if (line.len == 0) continue;
-        const tab = std.mem.indexOfScalar(u8, line, '\t') orelse return error.CannotPruneWithoutValidPack;
-        const name = line[0..tab];
-        if (name.len == 0) return error.CannotPruneWithoutValidPack;
-        const ident = st_loader.FileIdentity.parseIdentitySlice(line[tab + 1 ..]) catch return error.CannotPruneWithoutValidPack;
-        try map.put(name, ident);
+        var fields = std.mem.splitScalar(u8, line, '\t');
+        const name = fields.next() orelse return error.CannotPruneWithoutValidPack;
+        const ident_str = fields.next() orelse return error.CannotPruneWithoutValidPack;
+        const hex_str = fields.next() orelse return error.CannotPruneWithoutValidPack;
+        if (fields.next() != null or name.len == 0 or hex_str.len != 64) {
+            return error.CannotPruneWithoutValidPack;
+        }
+        const ident = st_loader.FileIdentity.parseIdentitySlice(ident_str) catch return error.CannotPruneWithoutValidPack;
+        var sha256: [32]u8 = undefined;
+        _ = std.fmt.hexToBytes(&sha256, hex_str) catch return error.CannotPruneWithoutValidPack;
+        try map.put(name, .{ .identity = ident, .sha256 = sha256 });
     }
     return map;
 }
@@ -168,14 +179,15 @@ fn pruneShardWithExactIdentity(
     allocator: std.mem.Allocator,
     dir_fd: linux.fd_t,
     name: []const u8,
-    expected_id: st_loader.FileIdentity,
+    expected: ArchivedShardExpectation,
+    hash_buf: []u8,
 ) !?u64 {
     const name_z = try allocator.allocSentinel(u8, name.len, 0);
     defer allocator.free(name_z);
     @memcpy(name_z, name);
 
     const pre_id = st_loader.FileIdentity.statAtNoFollow(dir_fd, name_z.ptr) catch return null;
-    if (!std.meta.eql(pre_id, expected_id)) return null;
+    if (!std.meta.eql(pre_id, expected.identity)) return null;
 
     const pid: u32 = @intCast(linux.getpid());
     const seq = prune_stage_seq.fetchAdd(1, .monotonic);
@@ -186,14 +198,40 @@ fn pruneShardWithExactIdentity(
         return null;
     }
 
-    const staged_id = st_loader.FileIdentity.statAtNoFollow(dir_fd, stage_z.ptr) catch {
-        _ = linux.renameat2(dir_fd, stage_z.ptr, dir_fd, name_z.ptr, .{ .NOREPLACE = true });
-        return null;
-    };
-    if (!staged_id.sameFileContent(expected_id)) {
+    const stage_fd_rc = linux.openat(dir_fd, stage_z.ptr, .{ .ACCMODE = .RDONLY, .NOFOLLOW = true, .CLOEXEC = true }, 0);
+    if (linux.errno(stage_fd_rc) != .SUCCESS) {
         _ = linux.renameat2(dir_fd, stage_z.ptr, dir_fd, name_z.ptr, .{ .NOREPLACE = true });
         return null;
     }
+    const stage_fd: linux.fd_t = @intCast(stage_fd_rc);
+    var closed = false;
+    defer if (!closed) {
+        _ = linux.close(stage_fd);
+    };
+
+    const staged_id = st_loader.FileIdentity.statFd(stage_fd) catch {
+        _ = linux.renameat2(dir_fd, stage_z.ptr, dir_fd, name_z.ptr, .{ .NOREPLACE = true });
+        return null;
+    };
+    if (!staged_id.sameFileContent(expected.identity)) {
+        _ = linux.renameat2(dir_fd, stage_z.ptr, dir_fd, name_z.ptr, .{ .NOREPLACE = true });
+        return null;
+    }
+    const staged_sha256 = st_loader.hashFdSha256(stage_fd, expected.identity.size, hash_buf) catch {
+        _ = linux.renameat2(dir_fd, stage_z.ptr, dir_fd, name_z.ptr, .{ .NOREPLACE = true });
+        return null;
+    };
+    const post_id = st_loader.FileIdentity.statFd(stage_fd) catch {
+        _ = linux.renameat2(dir_fd, stage_z.ptr, dir_fd, name_z.ptr, .{ .NOREPLACE = true });
+        return null;
+    };
+    if (!post_id.sameFileContent(expected.identity) or !std.mem.eql(u8, &staged_sha256, &expected.sha256)) {
+        _ = linux.renameat2(dir_fd, stage_z.ptr, dir_fd, name_z.ptr, .{ .NOREPLACE = true });
+        return null;
+    }
+    _ = linux.close(stage_fd);
+    closed = true;
+
     if (linux.errno(linux.unlinkat(dir_fd, stage_z.ptr, 0)) != .SUCCESS) {
         _ = linux.renameat2(dir_fd, stage_z.ptr, dir_fd, name_z.ptr, .{ .NOREPLACE = true });
         return error.DeleteFailed;
@@ -229,7 +267,7 @@ pub fn pruneSafetensorsInDir(
         null;
     defer if (archived_shards_opt) |b| allocator.free(b);
 
-    var allowlist_opt: ?std.StringHashMap(st_loader.FileIdentity) = if (archived_shards_opt) |archived|
+    var allowlist_opt: ?std.StringHashMap(ArchivedShardExpectation) = if (archived_shards_opt) |archived|
         try parseArchivedShardAllowlist(allocator, archived)
     else
         null;
@@ -248,7 +286,7 @@ pub fn pruneSafetensorsInDir(
 
     const PruneTarget = struct {
         name: []u8,
-        expected_id: ?st_loader.FileIdentity,
+        expected: ?ArchivedShardExpectation,
     };
     var to_delete = std.ArrayList(PruneTarget).empty;
     defer {
@@ -260,22 +298,25 @@ pub fn pruneSafetensorsInDir(
     while (try it.next(io)) |entry| {
         if (entry.kind != .file) continue;
         if (!std.mem.endsWith(u8, entry.name, ".safetensors")) continue;
-        const expected_id: ?st_loader.FileIdentity = if (allowlist_opt) |*al| blk_id: {
+        const expected: ?ArchivedShardExpectation = if (allowlist_opt) |*al| blk_id: {
             const exp = al.get(entry.name) orelse continue;
             const name_z = try allocator.allocSentinel(u8, entry.name.len, 0);
             defer allocator.free(name_z);
             @memcpy(name_z, entry.name);
             const cur = st_loader.FileIdentity.statAtNoFollow(dir_fd, name_z.ptr) catch continue;
-            if (!std.meta.eql(cur, exp)) continue;
+            if (!std.meta.eql(cur, exp.identity)) continue;
             break :blk_id exp;
         } else null;
-        try to_delete.append(allocator, .{ .name = try allocator.dupe(u8, entry.name), .expected_id = expected_id });
+        try to_delete.append(allocator, .{ .name = try allocator.dupe(u8, entry.name), .expected = expected });
     }
+
+    const hash_buf: ?[]u8 = if (allowlist_opt != null) try allocator.alloc(u8, 1024 * 1024) else null;
+    defer if (hash_buf) |b| allocator.free(b);
 
     var stats: PruneStats = .{};
     for (to_delete.items) |target| {
-        if (target.expected_id) |exp| {
-            if (try pruneShardWithExactIdentity(allocator, dir_fd, target.name, exp)) |sz| {
+        if (target.expected) |exp| {
+            if (try pruneShardWithExactIdentity(allocator, dir_fd, target.name, exp, hash_buf.?)) |sz| {
                 stats.files_removed += 1;
                 stats.bytes_freed += sz;
             }
@@ -1084,6 +1125,7 @@ test "pruneSafetensorsInDir restricts DeepSeek-V4.1 pruning to verified meta.sou
 
     try tmp.dir.writeFile(io, .{ .sub_path = "model-00001-of-00001.safetensors", .data = "12345678" });
     try tmp.dir.writeFile(io, .{ .sub_path = "replaced.safetensors", .data = "newbytes" });
+    try tmp.dir.writeFile(io, .{ .sub_path = "rewritten.safetensors", .data = "same_sz!" });
     try tmp.dir.writeFile(io, .{ .sub_path = "extra.safetensors", .data = "extra" });
     try tmp.dir.writeFile(io, .{ .sub_path = "mtp.safetensors", .data = "mtp" });
 
@@ -1103,11 +1145,25 @@ test "pruneSafetensorsInDir restricts DeepSeek-V4.1 pruning to verified meta.sou
     var bad_id = try st_loader.FileIdentity.statPathNoFollow(replaced_path_z.ptr);
     bad_id.inode +%= 1;
     bad_id.size +%= 1;
+    const rewritten_path_z = try std.fmt.allocPrintSentinel(allocator, "{s}/rewritten.safetensors", .{dir_path}, 0);
+    defer allocator.free(rewritten_path_z);
+    const rewritten_id = try st_loader.FileIdentity.statPathNoFollow(rewritten_path_z.ptr);
+    var shard_sha: [32]u8 = undefined;
+    std.crypto.hash.sha2.Sha256.hash("12345678", &shard_sha, .{});
+    const shard_hex = std.fmt.bytesToHex(shard_sha, .lower);
+    var wrong_sha: [32]u8 = undefined;
+    std.crypto.hash.sha2.Sha256.hash("oldbytes", &wrong_sha, .{});
+    const wrong_hex = std.fmt.bytesToHex(wrong_sha, .lower);
     var id_buf: [192]u8 = undefined;
     var bad_buf: [192]u8 = undefined;
-    const source_shards = try std.fmt.allocPrint(allocator, "model-00001-of-00001.safetensors\t{s}\nreplaced.safetensors\t{s}\n", .{
+    var rewritten_buf: [192]u8 = undefined;
+    const source_shards = try std.fmt.allocPrint(allocator, "model-00001-of-00001.safetensors\t{s}\t{s}\nreplaced.safetensors\t{s}\t{s}\nrewritten.safetensors\t{s}\t{s}\n", .{
         try shard_id.formatSlice(&id_buf),
+        &shard_hex,
         try bad_id.formatSlice(&bad_buf),
+        &wrong_hex,
+        try rewritten_id.formatSlice(&rewritten_buf),
+        &wrong_hex,
     });
     defer allocator.free(source_shards);
 
@@ -1140,6 +1196,7 @@ test "pruneSafetensorsInDir restricts DeepSeek-V4.1 pruning to verified meta.sou
     try std.testing.expectEqual(@as(u64, 8), prune_stats.bytes_freed);
     try std.testing.expectError(error.FileNotFound, tmp.dir.access(io, "model-00001-of-00001.safetensors", .{}));
     try tmp.dir.access(io, "replaced.safetensors", .{});
+    try tmp.dir.access(io, "rewritten.safetensors", .{});
     try tmp.dir.access(io, "extra.safetensors", .{});
     try tmp.dir.access(io, "mtp.safetensors", .{});
 }

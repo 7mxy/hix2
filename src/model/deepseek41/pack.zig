@@ -257,6 +257,32 @@ fn sourceId(allocator: std.mem.Allocator, dir: *const st_dir.SafetensorsDir, met
     return h.finalResult();
 }
 
+fn appendVerifiedShardLine(
+    allocator: std.mem.Allocator,
+    dir_fd: linux.fd_t,
+    name: []const u8,
+    mapped_id: st.FileIdentity,
+    hash_buf: []u8,
+    writer: *std.Io.Writer,
+) !void {
+    const name_z = try allocator.allocSentinel(u8, name.len, 0);
+    defer allocator.free(name_z);
+    @memcpy(name_z, name);
+    const fd_rc = linux.openat(dir_fd, name_z.ptr, .{ .ACCMODE = .RDONLY, .CLOEXEC = true }, 0);
+    if (linux.errno(fd_rc) != .SUCCESS) return error.CheckpointChanged;
+    const fd: linux.fd_t = @intCast(fd_rc);
+    defer _ = linux.close(fd);
+    const pre_id = st.FileIdentity.statFd(fd) catch return error.CheckpointChanged;
+    if (!std.meta.eql(pre_id, mapped_id)) return error.CheckpointChanged;
+    const digest = st.hashFdSha256(fd, mapped_id.size, hash_buf) catch return error.CheckpointChanged;
+    const post_id = st.FileIdentity.statFd(fd) catch return error.CheckpointChanged;
+    if (!std.meta.eql(post_id, mapped_id)) return error.CheckpointChanged;
+    var id_buf: [192]u8 = undefined;
+    const id_slice = try mapped_id.formatSlice(&id_buf);
+    const hex = std.fmt.bytesToHex(digest, .lower);
+    try writer.print("{s}\t{s}\t{s}\n", .{ name, id_slice, &hex });
+}
+
 fn validateNativeLayoutConfig(config: std.json.ObjectMap) !void {
     if (config.get("first_k_dense_replace")) |dense_layers| {
         if (dense_layers != .integer or dense_layers.integer != 0) return error.UnsupportedModelDimensions;
@@ -324,21 +350,22 @@ pub fn packDeepSeek41CheckpointAtomic(
         sidecar.* = try readSidecar(allocator, model_dir, file_name, 96 * 1024 * 1024);
         if (sidecar.*) |bytes| try metadata.append(allocator, .{ .name = meta_name, .bytes = bytes });
     }
-    var source_shards: std.Io.Writer.Allocating = .init(allocator);
-    defer source_shards.deinit();
+    var source_shards_len: usize = 0;
     for (dir.shard_names.items, dir.shard_files.items) |name, *sf_opt| {
         const mapped_id = sf_opt.*.?.identity orelse return error.CheckpointChanged;
         var id_buf: [192]u8 = undefined;
-        try source_shards.writer.print("{s}\t{s}\n", .{ name, try mapped_id.formatSlice(&id_buf) });
+        const id_slice = try mapped_id.formatSlice(&id_buf);
+        source_shards_len += name.len + 1 + id_slice.len + 1 + 64 + 1;
     }
     if (dir.mtp_file) |*mtp_sf| {
         if (!isIndexedShard(&dir, "mtp.safetensors")) {
             const mapped_id = mtp_sf.identity orelse return error.CheckpointChanged;
             var id_buf: [192]u8 = undefined;
-            try source_shards.writer.print("mtp.safetensors\t{s}\n", .{try mapped_id.formatSlice(&id_buf)});
+            const id_slice = try mapped_id.formatSlice(&id_buf);
+            source_shards_len += "mtp.safetensors".len + 1 + id_slice.len + 1 + 64 + 1;
         }
     }
-    try metadata.append(allocator, .{ .name = "meta.source_shards", .bytes = source_shards.written() });
+    const source_meta_count = metadata.items.len;
     const src_id = try sourceId(allocator, &dir, metadata.items);
     if (model_pack.checkExistingPack(allocator, out_pack_path, flags, &src_id)) |existing| {
         if (std.meta.eql(existing.meta, pack_meta)) {
@@ -348,22 +375,28 @@ pub fn packDeepSeek41CheckpointAtomic(
             return existing;
         }
     }
-    const source_meta_count = metadata.items.len;
     try metadata.append(allocator, .{ .name = "meta.source_id", .bytes = &src_id });
 
     // Shapes are borrowed from the stable shard metadata; the stream writer
     // owns its own copy of the plan and reads each mmap slice in turn.
-    const plan = try allocator.alloc(hix2pack.PackPlanItem, checkpoint.tensors.items.len + metadata.items.len);
+    const plan = try allocator.alloc(hix2pack.PackPlanItem, checkpoint.tensors.items.len + metadata.items.len + 1);
     defer allocator.free(plan);
-    const metadata_shapes = try allocator.alloc([1]usize, metadata.items.len);
+    const metadata_shapes = try allocator.alloc([1]usize, metadata.items.len + 1);
     defer allocator.free(metadata_shapes);
     for (checkpoint.tensors.items, plan[0..checkpoint.tensors.items.len]) |tensor, *item| {
         item.* = .{ .name = tensor.meta.name, .dtype = tensor.meta.dtype, .shape = tensor.meta.shapeSlice(), .byte_len = tensor.bytes.len };
     }
-    for (metadata.items, metadata_shapes, plan[checkpoint.tensors.items.len..]) |entry, *shape, *item| {
+    for (metadata.items, metadata_shapes[0..metadata.items.len], plan[checkpoint.tensors.items.len .. checkpoint.tensors.items.len + metadata.items.len]) |entry, *shape, *item| {
         shape.* = .{entry.bytes.len};
         item.* = .{ .name = entry.name, .dtype = .u8, .shape = shape, .byte_len = entry.bytes.len };
     }
+    metadata_shapes[metadata.items.len] = .{source_shards_len};
+    plan[checkpoint.tensors.items.len + metadata.items.len] = .{
+        .name = "meta.source_shards",
+        .dtype = .u8,
+        .shape = &metadata_shapes[metadata.items.len],
+        .byte_len = source_shards_len,
+    };
     const tmp_path = try model_pack.allocTmpPathZ(allocator, out_pack_path);
     defer allocator.free(tmp_path);
     var sw = try hix2pack.PackStreamWriter.beginExclusive(allocator, tmp_path, pack_meta, plan);
@@ -373,6 +406,29 @@ pub fn packDeepSeek41CheckpointAtomic(
     try out.flush();
     for (checkpoint.tensors.items) |tensor| try sw.writeNextEntry(tensor.meta.name, tensor.bytes);
     for (metadata.items) |entry| try sw.writeNextEntry(entry.name, entry.bytes);
+    const dir_path_z = try allocator.allocSentinel(u8, dir.dir_path.len, 0);
+    defer allocator.free(dir_path_z);
+    @memcpy(dir_path_z, dir.dir_path);
+    const dir_fd_rc = linux.open(dir_path_z.ptr, .{ .ACCMODE = .RDONLY, .DIRECTORY = true, .CLOEXEC = true }, 0);
+    if (linux.errno(dir_fd_rc) != .SUCCESS) return error.CheckpointChanged;
+    const dir_fd: linux.fd_t = @intCast(dir_fd_rc);
+    defer _ = linux.close(dir_fd);
+    const hash_buf = try allocator.alloc(u8, 1024 * 1024);
+    defer allocator.free(hash_buf);
+    var source_shards: std.Io.Writer.Allocating = .init(allocator);
+    defer source_shards.deinit();
+    for (dir.shard_names.items, dir.shard_files.items) |name, *sf_opt| {
+        const mapped_id = sf_opt.*.?.identity orelse return error.CheckpointChanged;
+        try appendVerifiedShardLine(allocator, dir_fd, name, mapped_id, hash_buf, &source_shards.writer);
+    }
+    if (dir.mtp_file) |*mtp_sf| {
+        if (!isIndexedShard(&dir, "mtp.safetensors")) {
+            const mapped_id = mtp_sf.identity orelse return error.CheckpointChanged;
+            try appendVerifiedShardLine(allocator, dir_fd, "mtp.safetensors", mapped_id, hash_buf, &source_shards.writer);
+        }
+    }
+    if (source_shards.written().len != source_shards_len) return error.CheckpointChanged;
+    try sw.writeNextEntry("meta.source_shards", source_shards.written());
     const hdr = try sw.finish();
     if (linux.errno(linux.fsync(sw.fd)) != .SUCCESS) return error.WriteFailed;
     const final_id = try sourceId(allocator, &dir, metadata.items[0..source_meta_count]);
@@ -535,9 +591,19 @@ test "pack DeepSeek 1214 preserves native mixed tensor layouts, metadata, and at
         var shard_lines = std.mem.splitScalar(u8, std.mem.trimEnd(u8, embedded_shards, "\n"), '\n');
         for ([_][]const u8{ "a.safetensors", "b.safetensors", "mtp.safetensors" }) |expected_name| {
             const line = shard_lines.next().?;
-            const tab = std.mem.indexOfScalar(u8, line, '\t').?;
-            try std.testing.expectEqualStrings(expected_name, line[0..tab]);
-            _ = try st.FileIdentity.parseIdentitySlice(line[tab + 1 ..]);
+            var fields = std.mem.splitScalar(u8, line, '\t');
+            try std.testing.expectEqualStrings(expected_name, fields.next().?);
+            _ = try st.FileIdentity.parseIdentitySlice(fields.next().?);
+            const hex_str = fields.next().?;
+            try std.testing.expectEqual(@as(usize, 64), hex_str.len);
+            var recorded_sha: [32]u8 = undefined;
+            _ = try std.fmt.hexToBytes(&recorded_sha, hex_str);
+            try std.testing.expectEqual(@as(?[]const u8, null), fields.next());
+            const shard_bytes = try tmp.dir.readFileAlloc(io, expected_name, allocator, .limited(1024 * 1024));
+            defer allocator.free(shard_bytes);
+            var expected_sha: [32]u8 = undefined;
+            Sha256.hash(shard_bytes, &expected_sha, .{});
+            try std.testing.expectEqualSlices(u8, &expected_sha, &recorded_sha);
         }
         try std.testing.expectEqual(@as(?[]const u8, null), shard_lines.next());
         const mc = (try hix2pack.loadModelConfigFromPack(allocator, &stream)).?;

@@ -1753,6 +1753,206 @@ fn runSyntheticEngineAndTpTest(
     try out.print("[PASS] mistral5_synth_{s}_engine_aql_mtp: toks0={any}\n", .{ tag, toks0.items });
     try out.flush();
 
+    // 1b) Greedy K=0 vs K=1/2/3 and --no-vision parity on zero-eager AQL graphs (incl. partial/full rollback)
+    {
+        const eng_ref = try engine_mod.Mistral5Engine.initFromPack(
+            allocator,
+            io,
+            device,
+            single_topo,
+            &single_gpu,
+            hsaco_dir,
+            mem_kind,
+            pack_path,
+            .{
+                .max_seq_len = 256,
+                .max_chunk = 32,
+                .max_active_seqs = 1,
+                .kv_mode = kv_mode,
+                .kv_pool_blocks = pool_blocks_cfg,
+                .use_mtp = false,
+                .no_vision = true,
+                .enforce_zero_eager_decode = true,
+            },
+        );
+        defer eng_ref.deinit();
+        if (eng_ref.vision != null or eng_ref.rn.ranks[0].w.vision != null or eng_ref.rn.n_gdp_banks != 1) {
+            try out.print("[FAIL] mistral5_synth_{s}_no_vision_k0: unexpected vision/banks={d}\n", .{ tag, eng_ref.rn.n_gdp_banks });
+            return error.VerificationFailed;
+        }
+        const rr = try eng_ref.enqueue(&prompt, &.{}, .{ .max_tokens = 6, .temperature = 0.0 }, null);
+        var base_toks: std.ArrayList(u32) = .empty;
+        defer base_toks.deinit(allocator);
+        while (try eng_ref.step()) {
+            const ds = try eng_ref.takeDeltas(allocator);
+            defer allocator.free(ds);
+            for (ds) |d| if (d.req_id == rr) try base_toks.append(allocator, d.token_id);
+        }
+        const rds = try eng_ref.takeDeltas(allocator);
+        defer allocator.free(rds);
+        for (rds) |d| if (d.req_id == rr) try base_toks.append(allocator, d.token_id);
+        if (base_toks.items.len != 6) return error.VerificationFailed;
+
+        const spec_mod = @import("../../spec/spec.zig");
+        for ([_]spec_mod.MtpStepsMode{ .k1, .k2, .k3 }) |ms_mode| {
+            const eng_k = try engine_mod.Mistral5Engine.initFromPack(
+                allocator,
+                io,
+                device,
+                single_topo,
+                &single_gpu,
+                hsaco_dir,
+                mem_kind,
+                pack_path,
+                .{
+                    .max_seq_len = 256,
+                    .max_chunk = 32,
+                    .max_active_seqs = 1,
+                    .kv_mode = kv_mode,
+                    .kv_pool_blocks = pool_blocks_cfg,
+                    .use_mtp = true,
+                    .mtp_steps = ms_mode,
+                    .no_vision = true,
+                    .enforce_zero_eager_decode = true,
+                },
+            );
+            defer eng_k.deinit();
+            const want_banks: u32 = @as(u32, @intFromEnum(ms_mode)) + 1;
+            if (eng_k.rn.n_gdp_banks != want_banks) {
+                try out.print("[FAIL] mistral5_synth_{s}_mtp_{s}: banks={d} want={d}\n", .{ tag, @tagName(ms_mode), eng_k.rn.n_gdp_banks, want_banks });
+                return error.VerificationFailed;
+            }
+            const rk_id = try eng_k.enqueue(&prompt, &.{}, .{ .max_tokens = 6, .temperature = 0.0 }, null);
+            var k_toks: std.ArrayList(u32) = .empty;
+            defer k_toks.deinit(allocator);
+            while (try eng_k.step()) {
+                const ds = try eng_k.takeDeltas(allocator);
+                defer allocator.free(ds);
+                for (ds) |d| if (d.req_id == rk_id) try k_toks.append(allocator, d.token_id);
+            }
+            const kds = try eng_k.takeDeltas(allocator);
+            defer allocator.free(kds);
+            for (kds) |d| if (d.req_id == rk_id) try k_toks.append(allocator, d.token_id);
+            if (k_toks.items.len != base_toks.items.len) return error.VerificationFailed;
+            for (base_toks.items, k_toks.items, 0..) |bt, kt, ti| {
+                if (bt != kt) {
+                    try out.print("[FAIL] mistral5_synth_{s}_mtp_{s}: tok[{d}]={d} != ref={d}\n", .{ tag, @tagName(ms_mode), ti, kt, bt });
+                    return error.VerificationFailed;
+                }
+            }
+        }
+        try out.print("[PASS] mistral5_synth_{s}_mtp_k123_no_vision_parity\n", .{tag});
+        try out.flush();
+
+        // Verify adaptive K=0 at c=5 keeps MTP KV synchronized and recovers K>=1 when concurrency drops to c=1.
+        const eng_ref24 = try engine_mod.Mistral5Engine.initFromPack(
+            allocator,
+            io,
+            device,
+            single_topo,
+            &single_gpu,
+            hsaco_dir,
+            mem_kind,
+            pack_path,
+            .{
+                .max_seq_len = 256,
+                .max_chunk = 32,
+                .max_active_seqs = 1,
+                .kv_mode = kv_mode,
+                .kv_pool_blocks = @max(pool_blocks_cfg, 20),
+                .use_mtp = false,
+                .no_vision = true,
+                .enforce_zero_eager_decode = true,
+            },
+        );
+        defer eng_ref24.deinit();
+        const rr24 = try eng_ref24.enqueue(&prompt, &.{}, .{ .max_tokens = 40, .temperature = 0.0 }, null);
+        var ref24_toks: std.ArrayList(u32) = .empty;
+        defer ref24_toks.deinit(allocator);
+        while (try eng_ref24.step()) {
+            const ds = try eng_ref24.takeDeltas(allocator);
+            defer allocator.free(ds);
+            for (ds) |d| if (d.req_id == rr24) try ref24_toks.append(allocator, d.token_id);
+        }
+        const rds24 = try eng_ref24.takeDeltas(allocator);
+        defer allocator.free(rds24);
+        for (rds24) |d| if (d.req_id == rr24) try ref24_toks.append(allocator, d.token_id);
+        if (ref24_toks.items.len != 40) return error.VerificationFailed;
+
+        const eng_c5 = try engine_mod.Mistral5Engine.initFromPack(
+            allocator,
+            io,
+            device,
+            single_topo,
+            &single_gpu,
+            hsaco_dir,
+            mem_kind,
+            pack_path,
+            .{
+                .max_seq_len = 256,
+                .max_chunk = 32,
+                .max_active_seqs = 5,
+                .kv_mode = kv_mode,
+                .kv_pool_blocks = @max(pool_blocks_cfg, 20),
+                .use_mtp = true,
+                .mtp_steps = .auto,
+                .no_vision = true,
+                .enforce_zero_eager_decode = true,
+            },
+        );
+        defer eng_c5.deinit();
+        var short_ids: [4]u64 = undefined;
+        for (0..4) |si| {
+            short_ids[si] = try eng_c5.enqueue(&prompt, &.{}, .{ .max_tokens = 24, .temperature = 0.0 }, null);
+        }
+        const r_long = try eng_c5.enqueue(&prompt, &.{}, .{ .max_tokens = 40, .temperature = 0.0 }, null);
+        var long_toks: std.ArrayList(u32) = .empty;
+        defer long_toks.deinit(allocator);
+        var short_done: [4]u32 = @splat(0);
+        var saw_c5_step = false;
+        var mtp_steps_before_drop: u64 = 0;
+        var recorded_drop = false;
+        while (try eng_c5.step()) {
+            const ds = try eng_c5.takeDeltas(allocator);
+            defer allocator.free(ds);
+            for (ds) |d| {
+                if (d.req_id == r_long) try long_toks.append(allocator, d.token_id);
+                for (short_ids, 0..) |sid, si| {
+                    if (d.req_id == sid) short_done[si] += 1;
+                }
+            }
+            var active_cnt: usize = 0;
+            for (eng_c5.slots) |sl| if (sl.in_use) {
+                active_cnt += 1;
+            };
+            if (active_cnt == 5) saw_c5_step = true;
+            if (saw_c5_step and !recorded_drop and active_cnt <= 4) {
+                recorded_drop = true;
+                mtp_steps_before_drop = eng_c5.total_mtp_steps;
+            }
+        }
+        const c5_rem = try eng_c5.takeDeltas(allocator);
+        defer allocator.free(c5_rem);
+        for (c5_rem) |d| if (d.req_id == r_long) try long_toks.append(allocator, d.token_id);
+
+        if (!saw_c5_step or !recorded_drop or eng_c5.total_mtp_steps <= mtp_steps_before_drop) {
+            try out.print(
+                "[FAIL] mistral5_synth_{s}_mtp_c5_to_c1_recovery: saw_c5={any} drop={any} mtp_before={d} mtp_after={d}\n",
+                .{ tag, saw_c5_step, recorded_drop, mtp_steps_before_drop, eng_c5.total_mtp_steps },
+            );
+            return error.VerificationFailed;
+        }
+        if (long_toks.items.len != ref24_toks.items.len) return error.VerificationFailed;
+        for (ref24_toks.items, long_toks.items, 0..) |bt, kt, ti| {
+            if (bt != kt) {
+                try out.print("[FAIL] mistral5_synth_{s}_mtp_c5_to_c1_recovery: tok[{d}]={d} != ref={d}\n", .{ tag, ti, kt, bt });
+                return error.VerificationFailed;
+            }
+        }
+        try out.print("[PASS] mistral5_synth_{s}_mtp_c5_to_c1_recovery\n", .{tag});
+        try out.flush();
+    }
+
     // 2) TP=2 parity vs TP=1 if >= 2 GPUs initialized
     if (gpu_list.len >= 2 and topo.num_gpus >= 2) {
         var tp2_topo = topo;
@@ -3198,6 +3398,8 @@ fn testDecodeKernelsWave1b(c: Ctx, out: anytype) !void {
             .q_w_va = cw_d.va, .k_w_va = cw_d.va, .v_w_va = cw_d.va,
             .q_state_vas = @splat(0), .k_state_vas = @splat(0), .v_state_vas = @splat(0),
             .q_state1_vas = @splat(0), .k_state1_vas = @splat(0), .v_state1_vas = @splat(0),
+            .q_state2_vas = @splat(0), .k_state2_vas = @splat(0), .v_state2_vas = @splat(0),
+            .q_state3_vas = @splat(0), .k_state3_vas = @splat(0), .v_state3_vas = @splat(0),
             .tok_offs = @splat(0), .seq_ms = @splat(0),
             .n_seqs = n_seqs, .q_channels = q_ch, .k_channels = k_ch, .v_channels = v_ch,
             .update_state = 1, .banked_mode = 0,
@@ -3245,9 +3447,9 @@ fn testDecodeKernelsWave1b(c: Ctx, out: anytype) !void {
         try report(out, "mistral5_gdp_step_split_state", util.common.compareF32(gs_got, gs_ref), 2e-4);
     }
 
-    // 3) DSA MQA 4-head Decode (FP16 & INT8) vs baseline splitk
+    // 3) DSA MQA 4-head Decode (FP16 & INT8, M=4 for K=3) vs baseline splitk
     {
-        const M: u32 = 2;
+        const M: u32 = 4;
         const n_qh: u32 = 4;
         const hd: u32 = 256;
         const topk: u32 = 128;
@@ -3410,7 +3612,7 @@ fn testDecodeKernelsWave1b(c: Ctx, out: anytype) !void {
         const out_ref_d = try c.arena.alloc(M * 4 * R * 2, 128);
         const out_got_d = try c.arena.alloc(M * 4 * R * 2, 128);
 
-        for ([_]u32{ 1, 4, 8 }) |mc| {
+        for ([_]u32{ 1, 3, 4, 8 }) |mc| {
             const dv = abi.Hix2V5GemvA8Args{
                 .x_i8_va = xi8_d.va, .x_sc_va = xsc_d.va, .desc_va = descs_d.va,
                 .router_ids_va = 0, .out_va = out_ref_d.va, .m_tokens = mc,
@@ -3429,7 +3631,7 @@ fn testDecodeKernelsWave1b(c: Ctx, out: anytype) !void {
             defer c.allocator.free(g_g);
             try c.arena.copyOut(c.device, std.mem.sliceAsBytes(g_r), out_ref_d);
             try c.arena.copyOut(c.device, std.mem.sliceAsBytes(g_g), out_got_d);
-            try report(out, if (mc == 1) "mistral5_cid18_soa_m1" else if (mc == 4) "mistral5_cid18_soa_m4" else "mistral5_cid18_soa_m8", util.common.compareF16(g_g, g_r), 0.0);
+            try report(out, if (mc == 1) "mistral5_cid18_soa_m1" else if (mc == 3) "mistral5_cid18_soa_m3" else if (mc == 4) "mistral5_cid18_soa_m4" else "mistral5_cid18_soa_m8", util.common.compareF16(g_g, g_r), 0.0);
         }
 
         // Grouped (m=4, top_k=4, pairs=16)
@@ -3516,7 +3718,7 @@ fn testDecodeKernelsWave1b(c: Ctx, out: anytype) !void {
         const out_ref_d = try c.arena.alloc(M * R * 2, 128);
         const out_got_d = try c.arena.alloc(M * R * 2, 128);
 
-        for ([_]u32{ 1, 2, 4, 8 }) |mc| {
+        for ([_]u32{ 1, 2, 3, 4, 8 }) |mc| {
             const dv = abi.Hix2V5GemvA8Args{
                 .x_i8_va = xi8_d.va, .x_sc_va = xsc_d.va, .desc_va = descs_d.va,
                 .router_ids_va = 0, .out_va = out_ref_d.va, .m_tokens = mc,
@@ -3535,7 +3737,7 @@ fn testDecodeKernelsWave1b(c: Ctx, out: anytype) !void {
             defer c.allocator.free(g_g);
             try c.arena.copyOut(c.device, std.mem.sliceAsBytes(g_r), out_ref_d);
             try c.arena.copyOut(c.device, std.mem.sliceAsBytes(g_g), out_got_d);
-            try report(out, if (mc == 1) "mistral5_plain8_soa_m1" else if (mc == 2) "mistral5_plain8_soa_m2" else if (mc == 4) "mistral5_plain8_soa_m4" else "mistral5_plain8_soa_m8", util.common.compareF16(g_g, g_r), 0.0);
+            try report(out, if (mc == 1) "mistral5_plain8_soa_m1" else if (mc == 2) "mistral5_plain8_soa_m2" else if (mc == 3) "mistral5_plain8_soa_m3" else if (mc == 4) "mistral5_plain8_soa_m4" else "mistral5_plain8_soa_m8", util.common.compareF16(g_g, g_r), 0.0);
         }
     }
 
@@ -3651,6 +3853,8 @@ fn testDecodeKernelsWave1b(c: Ctx, out: anytype) !void {
             .q_w_va = cw_d.va, .k_w_va = cw_d.va, .v_w_va = cw_d.va,
             .q_state_vas = @splat(0), .k_state_vas = @splat(0), .v_state_vas = @splat(0),
             .q_state1_vas = @splat(0), .k_state1_vas = @splat(0), .v_state1_vas = @splat(0),
+            .q_state2_vas = @splat(0), .k_state2_vas = @splat(0), .v_state2_vas = @splat(0),
+            .q_state3_vas = @splat(0), .k_state3_vas = @splat(0), .v_state3_vas = @splat(0),
             .tok_offs = @splat(0), .seq_ms = @splat(0),
             .n_seqs = n_seqs, .q_channels = q_ch, .k_channels = k_ch, .v_channels = v_ch,
             .update_state = 1, .banked_mode = 1,
@@ -3682,6 +3886,117 @@ fn testDecodeKernelsWave1b(c: Ctx, out: anytype) !void {
         try c.arena.copyOut(c.device, std.mem.sliceAsBytes(st_r), bank_v_ref[1][1]);
         try c.arena.copyOut(c.device, std.mem.sliceAsBytes(st_g), bank_v_got[1][1]);
         try report(out, "mistral5_gdp_conv4_batch_banked_st1", util.common.compareF16(st_g, st_r), 0.0);
+    }
+
+    // 8) 4-bank (K=3, m=4) batched banked GDP conv4 vs gdp_conv4_silu_banked
+    {
+        const q_ch: u32 = 3072;
+        const k_ch: u32 = 3072;
+        const v_ch: u32 = 1536;
+        const n_seqs: u32 = 2;
+        const m_per_seq: u32 = 4;
+        const m_tot: u32 = n_seqs * m_per_seq;
+        const q_h = try c.allocator.alloc(u16, m_tot * q_ch);
+        defer c.allocator.free(q_h);
+        const k_h = try c.allocator.alloc(u16, m_tot * k_ch);
+        defer c.allocator.free(k_h);
+        const v_h = try c.allocator.alloc(u16, m_tot * v_ch);
+        defer c.allocator.free(v_h);
+        const cw_h = try c.allocator.alloc(u16, k_ch * 4);
+        defer c.allocator.free(cw_h);
+        util.common.fillDetF16(q_h, 911, 0.3);
+        util.common.fillDetF16(k_h, 912, 0.3);
+        util.common.fillDetF16(v_h, 913, 0.3);
+        util.common.fillDetF16(cw_h, 914, 0.25);
+        const cw_d = try c.arena.allocUpload(c.device, std.mem.sliceAsBytes(cw_h), 256);
+        const q_ref_d = try c.arena.allocUpload(c.device, std.mem.sliceAsBytes(q_h), 256);
+        const k_ref_d = try c.arena.allocUpload(c.device, std.mem.sliceAsBytes(k_h), 256);
+        const v_ref_d = try c.arena.allocUpload(c.device, std.mem.sliceAsBytes(v_h), 256);
+        const q_got_d = try c.arena.allocUpload(c.device, std.mem.sliceAsBytes(q_h), 256);
+        const k_got_d = try c.arena.allocUpload(c.device, std.mem.sliceAsBytes(k_h), 256);
+        const v_got_d = try c.arena.allocUpload(c.device, std.mem.sliceAsBytes(v_h), 256);
+
+        var bank_q_ref: [2][4]arena_mod.VramSlice = undefined;
+        var bank_q_got: [2][4]arena_mod.VramSlice = undefined;
+        var bank_k_ref: [2][4]arena_mod.VramSlice = undefined;
+        var bank_k_got: [2][4]arena_mod.VramSlice = undefined;
+        var bank_v_ref: [2][4]arena_mod.VramSlice = undefined;
+        var bank_v_got: [2][4]arena_mod.VramSlice = undefined;
+        for (0..n_seqs) |si| {
+            for (0..4) |bi| {
+                bank_q_ref[si][bi] = try c.arena.allocUpload(c.device, std.mem.sliceAsBytes(cw_h[0 .. q_ch * 3]), 256);
+                bank_q_got[si][bi] = try c.arena.allocUpload(c.device, std.mem.sliceAsBytes(cw_h[0 .. q_ch * 3]), 256);
+                bank_k_ref[si][bi] = try c.arena.allocUpload(c.device, std.mem.sliceAsBytes(cw_h[0 .. k_ch * 3]), 256);
+                bank_k_got[si][bi] = try c.arena.allocUpload(c.device, std.mem.sliceAsBytes(cw_h[0 .. k_ch * 3]), 256);
+                bank_v_ref[si][bi] = try c.arena.allocUpload(c.device, std.mem.sliceAsBytes(cw_h[0 .. v_ch * 3]), 256);
+                bank_v_got[si][bi] = try c.arena.allocUpload(c.device, std.mem.sliceAsBytes(cw_h[0 .. v_ch * 3]), 256);
+            }
+            const toff: u32 = @intCast(si * m_per_seq);
+            var cq_b = abi.Hix2Mistral5GdpConvBankedArgs{
+                .qkv_io_va = q_ref_d.va + @as(u64, toff) * q_ch * 2, .conv_w_va = cw_d.va,
+                .conv_state_bank_vas = @splat(0),
+                .m_tokens = m_per_seq, .channels = q_ch, .base_bank = 0, .num_banks = 4,
+            };
+            var ck_b = cq_b;
+            ck_b.qkv_io_va = k_ref_d.va + @as(u64, toff) * k_ch * 2;
+            ck_b.channels = k_ch;
+            var cv_b = cq_b;
+            cv_b.qkv_io_va = v_ref_d.va + @as(u64, toff) * v_ch * 2;
+            cv_b.channels = v_ch;
+            for (0..4) |bi| {
+                cq_b.conv_state_bank_vas[bi] = bank_q_ref[si][bi].va;
+                ck_b.conv_state_bank_vas[bi] = bank_k_ref[si][bi].va;
+                cv_b.conv_state_bank_vas[bi] = bank_v_ref[si][bi].va;
+            }
+            try launch(c, c.k.gdp_conv4_silu_banked, .{ (q_ch + 255) / 256, 1, 1 }, .{ 256, 1, 1 }, cq_b);
+            try launch(c, c.k.gdp_conv4_silu_banked, .{ (k_ch + 255) / 256, 1, 1 }, .{ 256, 1, 1 }, ck_b);
+            try launch(c, c.k.gdp_conv4_silu_banked, .{ (v_ch + 255) / 256, 1, 1 }, .{ 256, 1, 1 }, cv_b);
+        }
+
+        var cb4 = abi.Hix2Mistral5GdpConvBatchArgs{
+            .q_io_va = q_got_d.va, .k_io_va = k_got_d.va, .v_io_va = v_got_d.va,
+            .q_w_va = cw_d.va, .k_w_va = cw_d.va, .v_w_va = cw_d.va,
+            .q_state_vas = @splat(0), .k_state_vas = @splat(0), .v_state_vas = @splat(0),
+            .q_state1_vas = @splat(0), .k_state1_vas = @splat(0), .v_state1_vas = @splat(0),
+            .q_state2_vas = @splat(0), .k_state2_vas = @splat(0), .v_state2_vas = @splat(0),
+            .q_state3_vas = @splat(0), .k_state3_vas = @splat(0), .v_state3_vas = @splat(0),
+            .tok_offs = @splat(0), .seq_ms = @splat(0),
+            .n_seqs = n_seqs, .q_channels = q_ch, .k_channels = k_ch, .v_channels = v_ch,
+            .update_state = 1, .banked_mode = 1,
+        };
+        for (0..n_seqs) |si| {
+            cb4.q_state_vas[si] = bank_q_got[si][0].va;
+            cb4.k_state_vas[si] = bank_k_got[si][0].va;
+            cb4.v_state_vas[si] = bank_v_got[si][0].va;
+            cb4.q_state1_vas[si] = bank_q_got[si][1].va;
+            cb4.k_state1_vas[si] = bank_k_got[si][1].va;
+            cb4.v_state1_vas[si] = bank_v_got[si][1].va;
+            cb4.q_state2_vas[si] = bank_q_got[si][2].va;
+            cb4.k_state2_vas[si] = bank_k_got[si][2].va;
+            cb4.v_state2_vas[si] = bank_v_got[si][2].va;
+            cb4.q_state3_vas[si] = bank_q_got[si][3].va;
+            cb4.k_state3_vas[si] = bank_k_got[si][3].va;
+            cb4.v_state3_vas[si] = bank_v_got[si][3].va;
+            cb4.tok_offs[si] = @intCast(si * m_per_seq);
+            cb4.seq_ms[si] = m_per_seq;
+        }
+        try launch(c, c.k.gdp_conv4_silu_batch, .{ (k_ch + 255) / 256, 3, n_seqs }, .{ 256, 1, 1 }, cb4);
+
+        const k_r4 = try c.allocator.alloc(u16, m_tot * k_ch);
+        defer c.allocator.free(k_r4);
+        const k_g4 = try c.allocator.alloc(u16, m_tot * k_ch);
+        defer c.allocator.free(k_g4);
+        try c.arena.copyOut(c.device, std.mem.sliceAsBytes(k_r4), k_ref_d);
+        try c.arena.copyOut(c.device, std.mem.sliceAsBytes(k_g4), k_got_d);
+        try report(out, "mistral5_gdp_conv4_batch_4bank_k", util.common.compareF16(k_g4, k_r4), 0.0);
+
+        const st_r4 = try c.allocator.alloc(u16, v_ch * 3);
+        defer c.allocator.free(st_r4);
+        const st_g4 = try c.allocator.alloc(u16, v_ch * 3);
+        defer c.allocator.free(st_g4);
+        try c.arena.copyOut(c.device, std.mem.sliceAsBytes(st_r4), bank_v_ref[1][3]);
+        try c.arena.copyOut(c.device, std.mem.sliceAsBytes(st_g4), bank_v_got[1][3]);
+        try report(out, "mistral5_gdp_conv4_batch_4bank_st3", util.common.compareF16(st_g4, st_r4), 0.0);
     }
 }
 

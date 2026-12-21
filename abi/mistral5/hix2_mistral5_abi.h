@@ -525,6 +525,12 @@ struct Hix2Mistral5GdpConvBatchArgs {
     uint64_t q_state1_vas[8];
     uint64_t k_state1_vas[8];
     uint64_t v_state1_vas[8];
+    uint64_t q_state2_vas[8];
+    uint64_t k_state2_vas[8];
+    uint64_t v_state2_vas[8];
+    uint64_t q_state3_vas[8];
+    uint64_t k_state3_vas[8];
+    uint64_t v_state3_vas[8];
     uint32_t tok_offs[8];
     uint32_t seq_ms[8];
     uint32_t n_seqs;

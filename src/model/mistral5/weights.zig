@@ -547,6 +547,19 @@ pub fn loadWeights(
     tp_world: u32,
     tp_rank: u32,
 ) !types.Weights {
+    return loadWeightsEx(allocator, device, arena, pack, mc_in, tp_world, tp_rank, true);
+}
+
+pub fn loadWeightsEx(
+    allocator: std.mem.Allocator,
+    device: hal.DeviceHAL,
+    arena: *Arena,
+    pack: *Pack,
+    mc_in: *const model_config.ModelConfig,
+    tp_world: u32,
+    tp_rank: u32,
+    load_vision: bool,
+) !types.Weights {
     if (tp_world != 1 and tp_world != 2 and tp_world != 4) return error.UnsupportedTpWorld;
     if (tp_rank >= tp_world) return error.InvalidTpRank;
     if (mc_in.arch != .mistral5) return error.UnsupportedModelArchitecture;
@@ -673,7 +686,7 @@ pub fn loadWeights(
     }
 
     var vision_w: ?types.VisionWeights = null;
-    if (tp_rank == 0 and pack.getEntry("vis.patch_conv.f16") != null) {
+    if (load_vision and tp_rank == 0 and pack.getEntry("vis.patch_conv.f16") != null) {
         const vh: usize = mc_in.vis_hidden_size;
         const vi_dim: usize = mc_in.vis_intermediate_size;
         const vl: usize = mc_in.vis_num_hidden_layers;

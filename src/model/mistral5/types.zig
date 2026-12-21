@@ -12,7 +12,15 @@ const glp = @import("../../loader/glp.zig");
 const glp_runtime = @import("../glp_runtime.zig");
 
 pub const MAX_TP_WORLD: usize = abi.HIX2_TP_MAX_WORLD;
+pub const MAX_MTP_K: u32 = 3;
+pub const MAX_GDP_BANKS: usize = MAX_MTP_K + 1;
 pub const GDP_BANKS: usize = 2;
+
+pub const MtpHiddenSource = enum(u2) {
+    from_wide_streams = 0,
+    from_pending_h = 1,
+    from_mtp_stream = 2,
+};
 
 pub const QuantMode = enum {
     hi2_v6,
@@ -454,13 +462,14 @@ pub const SeqState = struct {
     max_seq_len: u32,
     n_gdp: u32,
     n_heads_local: u32,
+    n_gdp_banks: u32 = GDP_BANKS,
 
-    // Per-GDP-layer banked states (GDP_BANKS banks for speculative verification + zero recompute rollback)
-    gdp_conv_q_banks: []align(64) [GDP_BANKS]u64,
-    gdp_conv_k_banks: []align(64) [GDP_BANKS]u64,
-    gdp_conv_v_banks: []align(64) [GDP_BANKS]u64,
-    gdp_state_banks: []align(64) [GDP_BANKS]u64,
-    gdp_bank_offsets: [GDP_BANKS]u64 = @splat(0),
+    // Per-GDP-layer banked states (n_gdp_banks in 1..MAX_GDP_BANKS for speculative verification + zero recompute rollback)
+    gdp_conv_q_banks: []align(64) [MAX_GDP_BANKS]u64,
+    gdp_conv_k_banks: []align(64) [MAX_GDP_BANKS]u64,
+    gdp_conv_v_banks: []align(64) [MAX_GDP_BANKS]u64,
+    gdp_state_banks: []align(64) [MAX_GDP_BANKS]u64,
+    gdp_bank_offsets: [MAX_GDP_BANKS]u64 = @splat(0),
     gdp_bank_bytes: usize = 0,
 
     // Paged DSA/MTP block table (`u32[ceil(max_seq_len / KV_BLOCK_SIZE)]`)

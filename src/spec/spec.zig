@@ -32,6 +32,22 @@ pub fn speculatorModeName(mode: SpeculatorMode) []const u8 {
     };
 }
 
+/// MTP multi-step speculative draft depth selection (`auto` uses concurrency-adaptive K).
+pub const MtpStepsMode = enum(u8) {
+    auto = 0,
+    k1 = 1,
+    k2 = 2,
+    k3 = 3,
+};
+
+pub fn parseMtpStepsMode(raw: []const u8) !MtpStepsMode {
+    if (std.ascii.eqlIgnoreCase(raw, "auto")) return .auto;
+    if (std.mem.eql(u8, raw, "1")) return .k1;
+    if (std.mem.eql(u8, raw, "2")) return .k2;
+    if (std.mem.eql(u8, raw, "3")) return .k3;
+    return error.InvalidArgument;
+}
+
 pub const VerifyResult = struct {
     n_accepted: usize,
     bonus_or_fix_tok: u32,
@@ -876,4 +892,11 @@ test "spec verifyGreedy and verifyStochasticF32WithScratch preserve target distr
 
     try std.testing.expectEqual(SpeculatorMode.solospec, try parseSpeculatorMode("solospec"));
     try std.testing.expectEqualStrings("solospec", speculatorModeName(.solospec));
+    try std.testing.expectEqual(MtpStepsMode.auto, try parseMtpStepsMode("auto"));
+    try std.testing.expectEqual(MtpStepsMode.auto, try parseMtpStepsMode("AUTO"));
+    try std.testing.expectEqual(MtpStepsMode.k1, try parseMtpStepsMode("1"));
+    try std.testing.expectEqual(MtpStepsMode.k2, try parseMtpStepsMode("2"));
+    try std.testing.expectEqual(MtpStepsMode.k3, try parseMtpStepsMode("3"));
+    try std.testing.expectError(error.InvalidArgument, parseMtpStepsMode("4"));
+    try std.testing.expectError(error.InvalidArgument, parseMtpStepsMode("bogus"));
 }

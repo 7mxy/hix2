@@ -169,6 +169,9 @@ fn makeCommonServeOpts(
         .wmma_mode = cli.wmma_mode,
         .spill_dir = cli.spill_dir,
         .speculator_mode = cli.speculator_mode,
+        .mtp_steps = cli.mtp_steps,
+        .mtp_steps_explicit = cli.mtp_steps_explicit,
+        .no_vision = cli.no_vision,
         .mtp_model_spec = cli.mtp_model_spec,
         .dflash2_model_spec = cli.dflash2_model_spec,
         .solospec_adapter_spec = cli.solospec_adapter_spec,
@@ -353,6 +356,9 @@ pub fn main(init: std.process.Init) !void {
     const is_mistral5_serve = (cli.run_test_server or cli.isServe()) and active_model_cfg.arch == .mistral5;
     const is_glimmer_serve = (cli.run_test_server or cli.isServe()) and active_model_cfg.arch == .muse_glimmer;
     const need_inkling2_serve = (cli.run_test_server or cli.isServe()) and !is_qwen4_serve and !is_lfm3_serve and !is_mistral5_serve and !is_glimmer_serve;
+    if ((cli.run_test_server or cli.isServe()) and !is_mistral5_serve) {
+        try cli_serve.rejectMistral5OnlyServeOpts(cli.no_vision, cli.mtp_steps_explicit, out);
+    }
 
     if (!has_gpu_action and cli.run_test_vektor1) {
         const zero_rocm = try cli_suites.checkNoRocmLoaded(io, allocator);

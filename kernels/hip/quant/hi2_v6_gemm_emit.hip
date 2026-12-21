@@ -121,22 +121,22 @@ void hix2_v6_gemv_a8_smallk(Hix2V5GemvA8Args args) {
     v6_gemv_a8_smallk_body<false>(args, desc, pid, xrow, lane, n_rt, n_kt);
 #endif
 }
-extern "C" __global__ __launch_bounds__(512) __attribute__((amdgpu_waves_per_eu(8, 12)))
+extern "C" __global__ __launch_bounds__(256) __attribute__((amdgpu_waves_per_eu(8, 12)))
 void hix2_v6_gemv_a8_m4(Hix2V5GemvA8Args args) {
     v6_gemv_a8_multi_dense_impl<4>(args);
 }
 
-extern "C" __global__ __launch_bounds__(512) __attribute__((amdgpu_waves_per_eu(8, 12)))
+extern "C" __global__ __launch_bounds__(256) __attribute__((amdgpu_waves_per_eu(8, 12)))
 void hix2_v6_gemv_a8_m6(Hix2V5GemvA8Args args) {
     v6_gemv_a8_multi_dense_impl<6>(args);
 }
 
-extern "C" __global__ __launch_bounds__(512) __attribute__((amdgpu_waves_per_eu(8, 12)))
+extern "C" __global__ __launch_bounds__(256) __attribute__((amdgpu_waves_per_eu(8, 12)))
 void hix2_v6_gemv_a8_m8(Hix2V5GemvA8Args args) {
     v6_gemv_a8_multi_dense_impl<8>(args);
 }
 
-extern "C" __global__ __launch_bounds__(512) __attribute__((amdgpu_waves_per_eu(8, 12)))
+extern "C" __global__ __launch_bounds__(256) __attribute__((amdgpu_waves_per_eu(8, 12)))
 void hix2_v6_gemv_a8_grouped(Hix2V5GemvA8GroupedArgs args) {
     const uint32_t rt = static_cast<uint32_t>(blockIdx.x);
     const uint32_t g_idx = static_cast<uint32_t>(blockIdx.y);
@@ -170,8 +170,33 @@ void hix2_v6_gemv_a8_grouped(Hix2V5GemvA8GroupedArgs args) {
     } else if (wave < 4u) {
         v6_gemv_a8_multi_soa_exec<6, true>(
             desc, rt, wave, lane, m_cnt, 0u, xr_lo, xr_hi, op_lo, op_hi,
-            args.x_i8_va, args.x_sc_va, args.out_va, args.out_stride, args.out_f32);
+            args.x_i8_va, args.x_sc_va, args.out_va, args.out_stride, args.out_f32, args.use_slc);
     }
+}
+
+extern "C" __global__ __launch_bounds__(128, 8)
+void hix2_v6_gemv_a8_cid18_soa_m4(Hix2V5GemvA8Args args) {
+    v6_gemv_a8_cid18_soa_dense_impl<4>(args);
+}
+
+extern "C" __global__ __launch_bounds__(128, 8)
+void hix2_v6_gemv_a8_cid18_soa_m8(Hix2V5GemvA8Args args) {
+    v6_gemv_a8_cid18_soa_dense_impl<8>(args);
+}
+
+extern "C" __global__ __launch_bounds__(128, 8)
+void hix2_v6_gemv_a8_cid18_soa_grouped(Hix2V5GemvA8GroupedArgs args) {
+    v6_gemv_a8_cid18_soa_grouped_impl(args);
+}
+
+extern "C" __global__ __launch_bounds__(128, 12)
+void hix2_v6_gemv_a8_plain8_soa_m4(Hix2V5GemvA8Args args) {
+    v6_gemv_a8_plain8_soa_dense_impl<4>(args);
+}
+
+extern "C" __global__ __launch_bounds__(128, 8)
+void hix2_v6_gemv_a8_plain8_soa_m8(Hix2V5GemvA8Args args) {
+    v6_gemv_a8_plain8_soa_dense_impl<8>(args);
 }
 
 #if defined(HIX2_RDNA3)

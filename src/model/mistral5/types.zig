@@ -30,6 +30,8 @@ pub const Hi2V6Mat = struct {
     desc0: abi.Hix2Hi2V6Desc,
     rows: u32,
     cols: u32,
+    all_soa: bool = false,
+    all_cid18_soa_no_cb3: bool = false,
 };
 
 pub const Mat = union(enum) {
@@ -63,6 +65,10 @@ pub const ExpertBank = union(enum) {
         w2_rows: u32,
         w2_cols_local: u32,
         w2_col_off: u32,
+        w1_all_soa: bool = false,
+        w2_all_soa: bool = false,
+        w1_all_cid18_soa_no_cb3: bool = false,
+        w2_all_cid18_soa_no_cb3: bool = false,
     },
     mxfp4: struct {
         w1_q4_va: u64,
@@ -243,9 +249,11 @@ pub const Kernels = struct {
     wide_embed_init: hal.KernelDesc,
     embed_inject: hal.KernelDesc,
     wide_read_rmsnorm: hal.KernelDesc,
+    wide_read_rmsnorm_fwht: hal.KernelDesc,
     wide_write: hal.KernelDesc,
     wide_write_steered: hal.KernelDesc,
     vec_add_f32: hal.KernelDesc,
+    wide_write_v4: hal.KernelDesc,
     clamped_relu2: hal.KernelDesc,
     clamped_relu2_fwht: hal.KernelDesc,
     layernorm: hal.KernelDesc,
@@ -255,8 +263,10 @@ pub const Kernels = struct {
     gdp_conv4_silu_banked: hal.KernelDesc,
     gdp_conv4_silu_2d: hal.KernelDesc,
     gdp_conv_state_commit: hal.KernelDesc,
+    gdp_conv4_silu_batch: hal.KernelDesc,
     gdp_step: hal.KernelDesc,
     gdp_step_banked: hal.KernelDesc,
+    gdp_step_split: hal.KernelDesc,
     gdp_prefill_prep: hal.KernelDesc,
     gdp_step_prefill: hal.KernelDesc,
     gdp_norm_gate: hal.KernelDesc,
@@ -267,6 +277,8 @@ pub const Kernels = struct {
     dsa_idx_topk: hal.KernelDesc,
     dsa_mqa_decode_splitk: hal.KernelDesc,
     dsa_mqa_decode_splitk_i8: hal.KernelDesc,
+    dsa_mqa_decode_4h: hal.KernelDesc,
+    dsa_mqa_decode_4h_i8: hal.KernelDesc,
     dsa_mqa_reduce: hal.KernelDesc,
     dsa_mqa_prefill: hal.KernelDesc,
     dsa_mqa_prefill_i8: hal.KernelDesc,
@@ -279,6 +291,7 @@ pub const Kernels = struct {
     // common_ops.hsaco + dense_gemm.hsaco
     dense_gemv: hal.KernelDesc,
     dense_gemv_m8: hal.KernelDesc,
+    dense_gemv_smalln: hal.KernelDesc,
     dense_gemm: dense_gemm.Kernels,
     argmax_val: hal.KernelDesc,
     argmax_part: hal.KernelDesc,
@@ -295,6 +308,11 @@ pub const Kernels = struct {
     v6_gemv_a8_m6: ?hal.KernelDesc = null,
     v6_gemv_a8_m8: ?hal.KernelDesc = null,
     v6_gemv_a8_grouped: ?hal.KernelDesc = null,
+    v6_gemv_a8_cid18_soa_m4: ?hal.KernelDesc = null,
+    v6_gemv_a8_cid18_soa_m8: ?hal.KernelDesc = null,
+    v6_gemv_a8_cid18_soa_grouped: ?hal.KernelDesc = null,
+    v6_gemv_a8_plain8_soa_m4: ?hal.KernelDesc = null,
+    v6_gemv_a8_plain8_soa_m8: ?hal.KernelDesc = null,
     v6_gemm_a8: ?hal.KernelDesc = null,
     v6_gemm_a8_bm16: ?hal.KernelDesc = null,
     v6_gemm_a8_bm64: ?hal.KernelDesc = null,
@@ -336,9 +354,11 @@ pub fn loadKernels(
         .wide_embed_init = try device.getKernel(m5_mod, "hix2_mistral5_wide_embed_init_f16"),
         .embed_inject = try device.getKernel(m5_mod, "hix2_mistral5_embed_inject_f16"),
         .wide_read_rmsnorm = try device.getKernel(m5_mod, "hix2_mistral5_wide_read_rmsnorm_f16"),
+        .wide_read_rmsnorm_fwht = try device.getKernel(m5_mod, "hix2_mistral5_wide_read_rmsnorm_fwht_i8"),
         .wide_write = try device.getKernel(m5_mod, "hix2_mistral5_wide_write_f16"),
         .wide_write_steered = try device.getKernel(m5_mod, "hix2_mistral5_wide_write_steered_f16"),
         .vec_add_f32 = try device.getKernel(m5_mod, "hix2_mistral5_vec_add_f32"),
+        .wide_write_v4 = try device.getKernel(m5_mod, "hix2_mistral5_wide_write_v4_f16"),
         .clamped_relu2 = try device.getKernel(m5_mod, "hix2_mistral5_clamped_relu2_f16"),
         .clamped_relu2_fwht = try device.getKernel(m5_mod, "hix2_mistral5_clamped_relu2_fwht_i8"),
         .layernorm = try device.getKernel(m5_mod, "hix2_mistral5_layernorm_f16"),
@@ -348,8 +368,10 @@ pub fn loadKernels(
         .gdp_conv4_silu_banked = try device.getKernel(m5_mod, "hix2_mistral5_gdp_conv4_silu_banked_f16"),
         .gdp_conv4_silu_2d = try device.getKernel(m5_mod, "hix2_mistral5_gdp_conv4_silu_2d_f16"),
         .gdp_conv_state_commit = try device.getKernel(m5_mod, "hix2_mistral5_gdp_conv_state_commit_f16"),
+        .gdp_conv4_silu_batch = try device.getKernel(m5_mod, "hix2_mistral5_gdp_conv4_silu_batch_f16"),
         .gdp_step = try device.getKernel(m5_mod, "hix2_mistral5_gdp_step_f32"),
         .gdp_step_banked = try device.getKernel(m5_mod, "hix2_mistral5_gdp_step_banked_f32"),
+        .gdp_step_split = try device.getKernel(m5_mod, "hix2_mistral5_gdp_step_split_f32"),
         .gdp_prefill_prep = try device.getKernel(m5_mod, "hix2_mistral5_gdp_prefill_prep_f32"),
         .gdp_step_prefill = try device.getKernel(m5_mod, "hix2_mistral5_gdp_step_prefill_f32"),
         .gdp_norm_gate = try device.getKernel(m5_mod, "hix2_mistral5_gdp_norm_gate_f16"),
@@ -360,6 +382,8 @@ pub fn loadKernels(
         .dsa_idx_topk = try device.getKernel(m5_mod, "hix2_mistral5_dsa_idx_topk_select"),
         .dsa_mqa_decode_splitk = try device.getKernel(m5_mod, "hix2_mistral5_dsa_mqa_decode_splitk_f16"),
         .dsa_mqa_decode_splitk_i8 = try device.getKernel(m5_mod, "hix2_mistral5_dsa_mqa_decode_splitk_i8"),
+        .dsa_mqa_decode_4h = try device.getKernel(m5_mod, "hix2_mistral5_dsa_mqa_decode_4h_f16"),
+        .dsa_mqa_decode_4h_i8 = try device.getKernel(m5_mod, "hix2_mistral5_dsa_mqa_decode_4h_i8"),
         .dsa_mqa_reduce = try device.getKernel(m5_mod, "hix2_mistral5_dsa_mqa_reduce_f16"),
         .dsa_mqa_prefill = try device.getKernel(m5_mod, "hix2_mistral5_dsa_mqa_prefill_f16"),
         .dsa_mqa_prefill_i8 = try device.getKernel(m5_mod, "hix2_mistral5_dsa_mqa_prefill_i8"),
@@ -370,6 +394,7 @@ pub fn loadKernels(
         .moe_weighted_reduce = try device.getKernel(m5_mod, "hix2_mistral5_moe_weighted_reduce_f16"),
         .dense_gemv = try device.getKernel(common_mod, "hix2_dense_gemv_f16"),
         .dense_gemv_m8 = try device.getKernel(common_mod, "hix2_dense_gemv_f16_m8"),
+        .dense_gemv_smalln = try device.getKernel(common_mod, "hix2_dense_gemv_f16_smalln"),
         .dense_gemm = try dense_gemm.Kernels.load(device, dgemm_mod),
         .argmax_val = try device.getKernel(common_mod, "hix2_softcap_argmax_val_f32"),
         .argmax_part = try device.getKernel(common_mod, "hix2_softcap_argmax_part_f32"),
@@ -390,6 +415,11 @@ pub fn loadKernels(
     k.v6_gemv_a8_m6 = try device.getKernel(v6_mod, "hix2_v6_gemv_a8_m6");
     k.v6_gemv_a8_m8 = try device.getKernel(v6_mod, "hix2_v6_gemv_a8_m8");
     k.v6_gemv_a8_grouped = try device.getKernel(v6_mod, "hix2_v6_gemv_a8_grouped");
+    k.v6_gemv_a8_cid18_soa_m4 = try device.getKernel(v6_mod, "hix2_v6_gemv_a8_cid18_soa_m4");
+    k.v6_gemv_a8_cid18_soa_m8 = try device.getKernel(v6_mod, "hix2_v6_gemv_a8_cid18_soa_m8");
+    k.v6_gemv_a8_cid18_soa_grouped = try device.getKernel(v6_mod, "hix2_v6_gemv_a8_cid18_soa_grouped");
+    k.v6_gemv_a8_plain8_soa_m4 = try device.getKernel(v6_mod, "hix2_v6_gemv_a8_plain8_soa_m4");
+    k.v6_gemv_a8_plain8_soa_m8 = try device.getKernel(v6_mod, "hix2_v6_gemv_a8_plain8_soa_m8");
     k.v6_gemm_a8 = try device.getKernel(v6_mod, "hix2_v6_gemm_a8");
     k.v6_gemm_a8_bm16 = try device.getKernel(v6_mod, "hix2_v6_gemm_a8_bm16");
     k.v6_gemm_a8_bm64 = try device.getKernel(v6_mod, "hix2_v6_gemm_a8_bm64");

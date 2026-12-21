@@ -4921,6 +4921,253 @@ __device__ __forceinline__ void v6_gemv_a8_multi_coop_non_soa(
     }
 }
 
+typedef uint32_t v6_u32x4 __attribute__((ext_vector_type(4), aligned(16)));
+typedef uint32_t v6_u32x2 __attribute__((ext_vector_type(2), aligned(8)));
+
+template <int MAX_M, bool IS_GROUPED>
+__device__ __forceinline__ void v6_gemv_a8_multi_dot_soa_cid18(
+    G_CPTR(Hix2Hi2V6Desc) desc,
+    uint32_t rt,
+    uint32_t wave,
+    uint32_t lane,
+    uint32_t m_cnt,
+    uint32_t m_base,
+    uint32_t xr_lo,
+    uint32_t xr_hi,
+    uint64_t x_i8_va,
+    V6MultiRowVal& mv,
+    uint32_t use_slc = 0u) {
+    const uint32_t use_slc_s = hix2_readfirst_u32(use_slc);
+    const uint32_t m_cnt_u = hix2_readfirst_u32(m_cnt);
+    const uint32_t n_kt_u = hix2_readfirst_u32(desc->k_cols / HIX2_HI2V6_TILE_W);
+    const uint32_t k_cols_u = n_kt_u * 16u;
+    G_CPTR(uint16_t) blk_scale = (desc->blk_scale_va != 0ull) ? reinterpret_cast<G_CPTR(uint16_t)>(desc->blk_scale_va) : nullptr;
+    const bool has_bs = (blk_scale != nullptr);
+    const bool single_blk = has_bs && (desc->blk_k == desc->k_cols);
+    const bool blk_per_kt = has_bs && !single_blk;
+    const uint32_t tiles_per_blk = blk_per_kt ? hix2_readfirst_u32(desc->blk_k / HIX2_HI2V6_TILE_W) : 0u;
+    const uint32_t n_bk_u = (blk_per_kt && tiles_per_blk > 0u) ? hix2_readfirst_u32(n_kt_u / tiles_per_blk) : 0u;
+
+    G_CPTR(uint32_t) codes_rt = reinterpret_cast<G_CPTR(uint32_t)>(desc->codes_va) +
+        static_cast<size_t>(rt) * (30ull * static_cast<size_t>(n_kt_u));
+    G_CPTR(uint32_t) x_base = reinterpret_cast<G_CPTR(uint32_t)>(x_i8_va);
+    const bool aligned_soa =
+        ((reinterpret_cast<uint64_t>(codes_rt) & 15ull) == 0ull) && ((n_kt_u & 3u) == 0u);
+
+    auto get_xoff = [&](uint32_t m) __attribute__((always_inline)) -> uint32_t {
+        if constexpr (IS_GROUPED) {
+            const uint32_t xr = (((m < 4u) ? xr_lo : xr_hi) >> ((m & 3u) * 8u)) & 0xFFu;
+            return (xr * k_cols_u) >> 2;
+        } else {
+            return ((m_base + m) * k_cols_u) >> 2;
+        }
+    };
+
+    __shared__ union {
+        uint32_t w[16][33];
+        float red[4][16][MAX_M];
+    } smem;
+    __shared__ uint32_t lds_x[MAX_M][64];
+
+    V6Pre20_18 pre;
+    pre.init(lane);
+    const bool dec_h = (lane & 1u) != 0u;
+    const uint32_t dec_k0 = dec_h ? 0xBE79B1u : 0x9C08B7u;
+    const uint32_t dec_k1 = dec_h ? 0x93FDEDu : 0x21C301u;
+    const uint32_t a1 = kHix2V6Cid18Lut[1];
+    const uint32_t b1 = kHix2V6Cid18Lut[3];
+
+    int32_t idot[MAX_M] = {};
+    float fsum[MAX_M] = {};
+    const uint32_t tid = wave * 32u + lane;
+    const uint32_t my_row = rt * 16u + (lane >> 1);
+    const uint32_t x_half_off = (lane & 1u) * 2u;
+
+    const uint32_t main_kt = (n_kt_u / 16u) * 16u;
+    for (uint32_t kt0 = 0u; kt0 < main_kt; kt0 += 16u) {
+        if (tid < 120u) {
+            const uint32_t w_i = tid >> 2;
+            const uint32_t q_kt = tid & 3u;
+            G_CPTR(uint32_t) wp = codes_rt + static_cast<size_t>(w_i) * static_cast<size_t>(n_kt_u) + kt0 + q_kt * 4u;
+            if (aligned_soa) {
+                const v6_u32x4 w4 = (use_slc_s != 0u)
+                    ? __builtin_nontemporal_load(reinterpret_cast<G_CPTR(v6_u32x4)>(wp))
+                    : *reinterpret_cast<G_CPTR(v6_u32x4)>(wp);
+                smem.w[q_kt * 4u + 0u][w_i] = w4[0];
+                smem.w[q_kt * 4u + 1u][w_i] = w4[1];
+                smem.w[q_kt * 4u + 2u][w_i] = w4[2];
+                smem.w[q_kt * 4u + 3u][w_i] = w4[3];
+            } else {
+                #pragma unroll
+                for (uint32_t j = 0u; j < 4u; ++j) {
+                    smem.w[q_kt * 4u + j][w_i] = (use_slc_s != 0u)
+                        ? __builtin_nontemporal_load(wp + j)
+                        : wp[j];
+                }
+            }
+        }
+        if (wave < m_cnt_u) {
+            const v6_u32x2 xv = *reinterpret_cast<G_CPTR(v6_u32x2)>(x_base + get_xoff(wave) + kt0 * 4u + lane * 2u);
+            lds_x[wave][lane * 2u + 0u] = xv[0];
+            lds_x[wave][lane * 2u + 1u] = xv[1];
+        }
+        if constexpr (MAX_M > 4) {
+            if (wave + 4u < m_cnt_u) {
+                const v6_u32x2 xv = *reinterpret_cast<G_CPTR(v6_u32x2)>(x_base + get_xoff(wave + 4u) + kt0 * 4u + lane * 2u);
+                lds_x[wave + 4u][lane * 2u + 0u] = xv[0];
+                lds_x[wave + 4u][lane * 2u + 1u] = xv[1];
+            }
+        }
+        __syncthreads();
+
+        const uint32_t w_base_kt = wave * 4u;
+        const uint32_t wl0 = (lane < 30u) ? smem.w[w_base_kt + 0u][lane] : 0u;
+        const uint32_t wl1 = (lane < 30u) ? smem.w[w_base_kt + 1u][lane] : 0u;
+        const uint32_t wl2 = (lane < 30u) ? smem.w[w_base_kt + 2u][lane] : 0u;
+        const uint32_t wl3 = (lane < 30u) ? smem.w[w_base_kt + 3u][lane] : 0u;
+
+        uint32_t wa, wb, fr, wa_n, wb_n, fr_n, q0, q1;
+        pre.shfl_single(false, wl0, wa, wb, fr);
+
+        auto dot_tile = [&](int t, uint32_t w0, uint32_t w1, int32_t (&acc_arr)[MAX_M]) __attribute__((always_inline)) {
+            const uint32_t xk_off = (w_base_kt + static_cast<uint32_t>(t)) * 4u + x_half_off;
+            #pragma unroll
+            for (int m = 0; m < MAX_M; ++m) {
+                if (static_cast<uint32_t>(m) < m_cnt_u) {
+                    const uint32_t x0 = lds_x[m][xk_off + 0u];
+                    const uint32_t x1 = lds_x[m][xk_off + 1u];
+                    acc_arr[m] = hix2_v6_sdot4(w0, x0, acc_arr[m]);
+                    acc_arr[m] = hix2_v6_sdot4(w1, x1, acc_arr[m]);
+                }
+            }
+        };
+
+        if (!blk_per_kt) {
+            pre.shfl_single(false, wl1, wa_n, wb_n, fr_n);
+            pre.decode_from_shfl_luts(false, wa, wb, fr, dec_k0, dec_k1, 0u, 0u, 0u, 0u, a1, b1, q0, q1);
+            dot_tile(0, q0, q1, idot);
+
+            pre.shfl_single(false, wl2, wa, wb, fr);
+            pre.decode_from_shfl_luts(false, wa_n, wb_n, fr_n, dec_k0, dec_k1, 0u, 0u, 0u, 0u, a1, b1, q0, q1);
+            dot_tile(1, q0, q1, idot);
+
+            pre.shfl_single(false, wl3, wa_n, wb_n, fr_n);
+            pre.decode_from_shfl_luts(false, wa, wb, fr, dec_k0, dec_k1, 0u, 0u, 0u, 0u, a1, b1, q0, q1);
+            dot_tile(2, q0, q1, idot);
+
+            pre.decode_from_shfl_luts(false, wa_n, wb_n, fr_n, dec_k0, dec_k1, 0u, 0u, 0u, 0u, a1, b1, q0, q1);
+            dot_tile(3, q0, q1, idot);
+        } else if (tiles_per_blk >= 4u && ((tiles_per_blk & 3u) == 0u)) {
+            int32_t bdot[MAX_M] = {};
+            pre.shfl_single(false, wl1, wa_n, wb_n, fr_n);
+            pre.decode_from_shfl_luts(false, wa, wb, fr, dec_k0, dec_k1, 0u, 0u, 0u, 0u, a1, b1, q0, q1);
+            dot_tile(0, q0, q1, bdot);
+
+            pre.shfl_single(false, wl2, wa, wb, fr);
+            pre.decode_from_shfl_luts(false, wa_n, wb_n, fr_n, dec_k0, dec_k1, 0u, 0u, 0u, 0u, a1, b1, q0, q1);
+            dot_tile(1, q0, q1, bdot);
+
+            pre.shfl_single(false, wl3, wa_n, wb_n, fr_n);
+            pre.decode_from_shfl_luts(false, wa, wb, fr, dec_k0, dec_k1, 0u, 0u, 0u, 0u, a1, b1, q0, q1);
+            dot_tile(2, q0, q1, bdot);
+
+            pre.decode_from_shfl_luts(false, wa_n, wb_n, fr_n, dec_k0, dec_k1, 0u, 0u, 0u, 0u, a1, b1, q0, q1);
+            dot_tile(3, q0, q1, bdot);
+
+            const uint32_t blk_idx = (kt0 + w_base_kt) / tiles_per_blk;
+            const float bs = hix2_h_bits2f(blk_scale[static_cast<size_t>(my_row) * n_bk_u + blk_idx]);
+            #pragma unroll
+            for (int m = 0; m < MAX_M; ++m) {
+                if (static_cast<uint32_t>(m) < m_cnt) fsum[m] += bs * static_cast<float>(bdot[m]);
+            }
+        } else {
+            const uint32_t wls[4] = { wl0, wl1, wl2, wl3 };
+            #pragma unroll
+            for (int t = 0; t < 4; ++t) {
+                int32_t tdot[MAX_M] = {};
+                if (t > 0) pre.shfl_single(false, wls[t], wa, wb, fr);
+                pre.decode_from_shfl_luts(false, wa, wb, fr, dec_k0, dec_k1, 0u, 0u, 0u, 0u, a1, b1, q0, q1);
+                dot_tile(t, q0, q1, tdot);
+                const uint32_t blk_idx = (kt0 + w_base_kt + static_cast<uint32_t>(t)) / tiles_per_blk;
+                const float bs = hix2_h_bits2f(blk_scale[static_cast<size_t>(my_row) * n_bk_u + blk_idx]);
+                #pragma unroll
+                for (int m = 0; m < MAX_M; ++m) {
+                    if (static_cast<uint32_t>(m) < m_cnt) fsum[m] += bs * static_cast<float>(tdot[m]);
+                }
+            }
+        }
+        __syncthreads();
+    }
+
+    for (uint32_t kt = main_kt; kt < n_kt_u; kt += 4u) {
+        const uint32_t my_kt = kt + wave;
+        if (my_kt < n_kt_u) {
+            const uint32_t w_lo = (lane < 30u)
+                ? ((use_slc_s != 0u)
+                    ? __builtin_nontemporal_load(codes_rt + static_cast<size_t>(lane) * n_kt_u + my_kt)
+                    : codes_rt[static_cast<size_t>(lane) * n_kt_u + my_kt])
+                : 0u;
+            uint32_t wa, wb, fr, q0, q1;
+            pre.shfl_single(false, w_lo, wa, wb, fr);
+            pre.decode_from_shfl_luts(false, wa, wb, fr, dec_k0, dec_k1, 0u, 0u, 0u, 0u, a1, b1, q0, q1);
+            const float bs = blk_per_kt
+                ? hix2_h_bits2f(blk_scale[static_cast<size_t>(my_row) * n_bk_u + (my_kt / tiles_per_blk)])
+                : 1.0f;
+            #pragma unroll
+            for (int m = 0; m < MAX_M; ++m) {
+                if (static_cast<uint32_t>(m) < m_cnt_u) {
+                    const uint32_t xoff_m = get_xoff(static_cast<uint32_t>(m));
+                    const uint32_t x0 = x_base[xoff_m + my_kt * 4u + x_half_off + 0u];
+                    const uint32_t x1 = x_base[xoff_m + my_kt * 4u + x_half_off + 1u];
+                    int32_t d = hix2_v6_sdot4(q0, x0, 0);
+                    d = hix2_v6_sdot4(q1, x1, d);
+                    if (!blk_per_kt) {
+                        idot[m] += d;
+                    } else {
+                        fsum[m] += bs * static_cast<float>(d);
+                    }
+                }
+            }
+        }
+    }
+
+    if (!blk_per_kt) {
+        #pragma unroll
+        for (int m = 0; m < MAX_M; ++m) {
+            if (static_cast<uint32_t>(m) < m_cnt) fsum[m] = static_cast<float>(idot[m]);
+        }
+    }
+    #pragma unroll
+    for (int m = 0; m < MAX_M; ++m) {
+        if (static_cast<uint32_t>(m) < m_cnt_u) {
+            fsum[m] += __shfl_xor(fsum[m], 1u, 32);
+        }
+    }
+    if ((lane & 1u) == 0u) {
+        const uint32_t r = lane >> 1;
+        #pragma unroll
+        for (int m = 0; m < MAX_M; ++m) {
+            if (static_cast<uint32_t>(m) < m_cnt) smem.red[wave][r][m] = fsum[m];
+        }
+    }
+    __syncthreads();
+    if (lane < 4u) {
+        const uint32_t my_r = wave * 4u + lane;
+        float out_m[8] = {};
+        #pragma unroll
+        for (int m = 0; m < MAX_M; ++m) {
+            if (static_cast<uint32_t>(m) < m_cnt_u) {
+                out_m[m] = smem.red[0][my_r][m] + smem.red[1][my_r][m]
+                         + smem.red[2][my_r][m] + smem.red[3][my_r][m];
+            }
+        }
+        mv.v0 = out_m[0]; mv.v1 = out_m[1]; mv.v2 = out_m[2]; mv.v3 = out_m[3];
+        if constexpr (MAX_M > 4) {
+            mv.v4 = out_m[4]; mv.v5 = out_m[5]; mv.v6 = out_m[6]; mv.v7 = out_m[7];
+        }
+    }
+}
+
 template <int MAX_M, bool IS_GROUPED>
 __device__ __forceinline__ void v6_gemv_a8_multi_soa_exec(
     G_CPTR(Hix2Hi2V6Desc) desc,
@@ -4941,10 +5188,16 @@ __device__ __forceinline__ void v6_gemv_a8_multi_soa_exec(
     uint32_t use_slc = 0u) {
     V6MultiRowVal mv = {};
     const uint32_t ucid = hix2_readfirst_u32(static_cast<uint32_t>(desc->uniform_cid));
+    const uint32_t has_cb3 = hix2_readfirst_u32(desc->flags & HIX2_HI2V6_FLAG_HAS_CB3);
+    const uint32_t raw_slc = hix2_readfirst_u32(use_slc);
+    const uint32_t slc_only = raw_slc & 1u;
+    const bool allow_cid18 = ((raw_slc & 2u) == 0u);
     if (ucid == 23u || ucid == 9u) {
-        v6_gemv_a8_multi_dot_soa_fast<MAX_M, IS_GROUPED>(desc, rt, wave, lane, m_cnt, m_base, xr_lo, xr_hi, x_i8_va, ucid == 9u, mv, use_slc);
+        v6_gemv_a8_multi_dot_soa_fast<MAX_M, IS_GROUPED>(desc, rt, wave, lane, m_cnt, m_base, xr_lo, xr_hi, x_i8_va, ucid == 9u, mv, slc_only);
+    } else if (allow_cid18 && ucid == 18u && has_cb3 == 0u) {
+        v6_gemv_a8_multi_dot_soa_cid18<MAX_M, IS_GROUPED>(desc, rt, wave, lane, m_cnt, m_base, xr_lo, xr_hi, x_i8_va, mv, slc_only);
     } else {
-        v6_gemv_a8_multi_dot<MAX_M, IS_GROUPED>(desc, rt, wave, lane, m_cnt, m_base, xr_lo, xr_hi, x_i8_va, mv, use_slc);
+        v6_gemv_a8_multi_dot<MAX_M, IS_GROUPED>(desc, rt, wave, lane, m_cnt, m_base, xr_lo, xr_hi, x_i8_va, mv, slc_only);
     }
     v6_gemv_a8_multi_store<MAX_M, IS_GROUPED>(desc, rt, wave, lane, m_cnt, m_base, xr_lo, xr_hi, op_lo, op_hi, x_sc_va, out_va, out_stride, out_f32, mv);
 }
@@ -4968,13 +5221,99 @@ __device__ __forceinline__ void v6_gemv_a8_multi_dense_impl(Hix2V5GemvA8Args arg
     if ((hix2_readfirst_u32(desc->flags) & HIX2_HI2V6_FLAG_SOA) == 0u) {
         v6_gemv_a8_multi_coop_non_soa<MAX_M, false>(
             desc, rt, wave, lane, m_cnt, m_base, 0u, 0u, 0u, 0u,
-            args.x_i8_va, args.x_sc_va, args.out_va, args.out_stride, args.out_f32, use_slc);
+            args.x_i8_va, args.x_sc_va, args.out_va, args.out_stride, args.out_f32, use_slc & 1u);
         return;
     }
     if (wave >= 4u) return;
     v6_gemv_a8_multi_soa_exec<MAX_M, false>(
         desc, rt, wave, lane, m_cnt, m_base, 0u, 0u, 0u, 0u,
         args.x_i8_va, args.x_sc_va, args.out_va, args.out_stride, args.out_f32, use_slc);
+}
+
+template <int MAX_M>
+__device__ __forceinline__ void v6_gemv_a8_cid18_soa_dense_impl(Hix2V5GemvA8Args args) {
+    const uint32_t rt = static_cast<uint32_t>(blockIdx.x);
+    const uint32_t m_base = static_cast<uint32_t>(blockIdx.y) * static_cast<uint32_t>(MAX_M);
+    if (m_base >= args.m_tokens) return;
+    const uint32_t rem = args.m_tokens - m_base;
+    const uint32_t m_cnt = (rem < static_cast<uint32_t>(MAX_M)) ? rem : static_cast<uint32_t>(MAX_M);
+
+    G_CPTR(Hix2Hi2V6Desc) desc = reinterpret_cast<G_CPTR(Hix2Hi2V6Desc)>(args.desc_va);
+    const uint32_t n_rt = desc->r_total / HIX2_HI2V6_TILE_H;
+    if (rt >= n_rt) return;
+
+    const uint32_t tid = static_cast<uint32_t>(threadIdx.x);
+    const uint32_t wave = tid >> 5;
+    const uint32_t lane = tid & 31u;
+    if (wave >= 4u) return;
+    const uint32_t use_slc = hix2_readfirst_u32(args.use_slc);
+    V6MultiRowVal mv = {};
+    v6_gemv_a8_multi_dot_soa_cid18<MAX_M, false>(
+        desc, rt, wave, lane, m_cnt, m_base, 0u, 0u, args.x_i8_va, mv, use_slc);
+    v6_gemv_a8_multi_store<MAX_M, false>(
+        desc, rt, wave, lane, m_cnt, m_base, 0u, 0u, 0u, 0u,
+        args.x_sc_va, args.out_va, args.out_stride, args.out_f32, mv);
+}
+
+template <int MAX_M>
+__device__ __forceinline__ void v6_gemv_a8_plain8_soa_dense_impl(Hix2V5GemvA8Args args) {
+    const uint32_t rt = static_cast<uint32_t>(blockIdx.x);
+    const uint32_t m_base = static_cast<uint32_t>(blockIdx.y) * static_cast<uint32_t>(MAX_M);
+    if (m_base >= args.m_tokens) return;
+    const uint32_t rem = args.m_tokens - m_base;
+    const uint32_t m_cnt = (rem < static_cast<uint32_t>(MAX_M)) ? rem : static_cast<uint32_t>(MAX_M);
+
+    G_CPTR(Hix2Hi2V6Desc) desc = reinterpret_cast<G_CPTR(Hix2Hi2V6Desc)>(args.desc_va);
+    const uint32_t n_rt = desc->r_total / HIX2_HI2V6_TILE_H;
+    if (rt >= n_rt) return;
+
+    const uint32_t tid = static_cast<uint32_t>(threadIdx.x);
+    const uint32_t wave = tid >> 5;
+    const uint32_t lane = tid & 31u;
+    if (wave >= 4u) return;
+    const uint32_t use_slc = hix2_readfirst_u32(args.use_slc);
+    V6MultiRowVal mv = {};
+    v6_gemv_a8_multi_dot_soa_fast<MAX_M, false>(
+        desc, rt, wave, lane, m_cnt, m_base, 0u, 0u, args.x_i8_va, false, mv, use_slc);
+    v6_gemv_a8_multi_store<MAX_M, false>(
+        desc, rt, wave, lane, m_cnt, m_base, 0u, 0u, 0u, 0u,
+        args.x_sc_va, args.out_va, args.out_stride, args.out_f32, mv);
+}
+
+__device__ __forceinline__ void v6_gemv_a8_cid18_soa_grouped_impl(Hix2V5GemvA8GroupedArgs args) {
+    const uint32_t rt = static_cast<uint32_t>(blockIdx.x);
+    const uint32_t g_idx = static_cast<uint32_t>(blockIdx.y);
+    const uint32_t n_uniq = hix2_readfirst_u32(*reinterpret_cast<G_CPTR(uint32_t)>(args.num_uniq_va));
+    if (g_idx >= n_uniq) return;
+    const uint32_t tid = static_cast<uint32_t>(threadIdx.x);
+    const uint32_t wave = tid >> 5;
+    const uint32_t lane = tid & 31u;
+    if (wave >= 4u) return;
+
+    G_CPTR(Hix2MoeUniqueGroup) grp = reinterpret_cast<G_CPTR(Hix2MoeUniqueGroup)>(args.groups_va) + g_idx;
+    const uint32_t eid = hix2_readfirst_u32(grp->eid);
+    const uint32_t raw_cnt = hix2_readfirst_u32(grp->count);
+    if (raw_cnt == 0u || static_cast<int32_t>(eid) < 0) return;
+    const uint32_t m_cnt = (raw_cnt <= 6u) ? raw_cnt : 6u;
+
+    G_CPTR(Hix2Hi2V6Desc) desc = reinterpret_cast<G_CPTR(Hix2Hi2V6Desc)>(args.desc_va) + eid;
+    const uint32_t n_rt = desc->r_total / HIX2_HI2V6_TILE_H;
+    if (rt >= n_rt) return;
+
+    const uint32_t xr_lo_raw = hix2_readfirst_u32(*reinterpret_cast<G_CPTR(uint32_t)>(&grp->xrow[0]));
+    const uint32_t xr_hi_raw = hix2_readfirst_u32(*reinterpret_cast<G_CPTR(uint32_t)>(&grp->xrow[4]));
+    const uint32_t op_lo = hix2_readfirst_u32(*reinterpret_cast<G_CPTR(uint32_t)>(&grp->out_pid[0]));
+    const uint32_t op_hi = hix2_readfirst_u32(*reinterpret_cast<G_CPTR(uint32_t)>(&grp->out_pid[4]));
+    const uint32_t xr_lo = (args.x_is_pid != 0u) ? op_lo : xr_lo_raw;
+    const uint32_t xr_hi = (args.x_is_pid != 0u) ? op_hi : xr_hi_raw;
+    const uint32_t use_slc = hix2_readfirst_u32(args.use_slc);
+
+    V6MultiRowVal mv = {};
+    v6_gemv_a8_multi_dot_soa_cid18<6, true>(
+        desc, rt, wave, lane, m_cnt, 0u, xr_lo, xr_hi, args.x_i8_va, mv, use_slc);
+    v6_gemv_a8_multi_store<6, true>(
+        desc, rt, wave, lane, m_cnt, 0u, xr_lo, xr_hi, op_lo, op_hi,
+        args.x_sc_va, args.out_va, args.out_stride, args.out_f32, mv);
 }
 
 } // namespace

@@ -104,6 +104,24 @@ fn loadF16MatKSharded(
     return .{ .va = va, .rows = @intCast(rows), .cols = @intCast(k_loc) };
 }
 
+pub fn hi2V6AllDescsSoa(descs: []const abi.Hix2Hi2V6Desc) bool {
+    if (descs.len == 0) return false;
+    for (descs) |d| {
+        if ((d.flags & abi.HIX2_HI2V6_FLAG_SOA) == 0) return false;
+    }
+    return true;
+}
+
+pub fn hi2V6AllDescsCid18SoaNoCb3(descs: []const abi.Hix2Hi2V6Desc) bool {
+    if (descs.len == 0) return false;
+    for (descs) |d| {
+        if ((d.flags & abi.HIX2_HI2V6_FLAG_SOA) == 0) return false;
+        if ((d.flags & abi.HIX2_HI2V6_FLAG_HAS_CB3) != 0) return false;
+        if (d.uniform_cid != 18) return false;
+    }
+    return true;
+}
+
 fn uploadHi2V6Blob(
     allocator: std.mem.Allocator,
     device: hal.DeviceHAL,
@@ -121,6 +139,8 @@ fn uploadHi2V6Blob(
         .desc0 = descs[0],
         .rows = hdr.r_slice,
         .cols = hdr.k_pad,
+        .all_soa = hi2V6AllDescsSoa(descs),
+        .all_cid18_soa_no_cb3 = hi2V6AllDescsCid18SoaNoCb3(descs),
     };
 }
 
@@ -239,6 +259,10 @@ fn loadExperts(
                 .w2_rows = @intCast(latent_dim),
                 .w2_cols_local = @intCast(e_hid_loc),
                 .w2_col_off = @intCast(e_hid_off),
+                .w1_all_soa = w1_up.all_soa,
+                .w2_all_soa = w2_up.all_soa,
+                .w1_all_cid18_soa_no_cb3 = w1_up.all_cid18_soa_no_cb3,
+                .w2_all_cid18_soa_no_cb3 = w2_up.all_cid18_soa_no_cb3,
             } };
         },
         .mxfp4 => {

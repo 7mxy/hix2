@@ -105,6 +105,15 @@ pub const FileIdentity = struct {
         return statAt(dir_fd, path, linux.AT.SYMLINK_NOFOLLOW);
     }
 
+    pub fn sameFileContent(self: FileIdentity, other: FileIdentity) bool {
+        return self.device_major == other.device_major and
+            self.device_minor == other.device_minor and
+            self.inode == other.inode and
+            self.size == other.size and
+            self.mtime_sec == other.mtime_sec and
+            self.mtime_nsec == other.mtime_nsec;
+    }
+
     pub fn formatSlice(self: FileIdentity, buf: *[192]u8) ![]const u8 {
         return std.fmt.bufPrint(buf, "{d}:{d}:{d}:{d}:{d}:{d}:{d}:{d}", .{
             self.device_major, self.device_minor, self.inode,     self.size,

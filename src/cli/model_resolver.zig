@@ -190,7 +190,7 @@ fn pruneShardWithExactIdentity(
         _ = linux.renameat2(dir_fd, stage_z.ptr, dir_fd, name_z.ptr, .{ .NOREPLACE = true });
         return null;
     };
-    if (!std.meta.eql(staged_id, expected_id)) {
+    if (!staged_id.sameFileContent(expected_id)) {
         _ = linux.renameat2(dir_fd, stage_z.ptr, dir_fd, name_z.ptr, .{ .NOREPLACE = true });
         return null;
     }

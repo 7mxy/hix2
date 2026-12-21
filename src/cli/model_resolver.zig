@@ -162,17 +162,60 @@ fn parseArchivedShardAllowlist(
     return map;
 }
 
+var prune_stage_seq: std.atomic.Value(u32) = std.atomic.Value(u32).init(0);
+
+fn pruneShardWithExactIdentity(
+    allocator: std.mem.Allocator,
+    dir_fd: linux.fd_t,
+    name: []const u8,
+    expected_id: st_loader.FileIdentity,
+) !?u64 {
+    const name_z = try allocator.allocSentinel(u8, name.len, 0);
+    defer allocator.free(name_z);
+    @memcpy(name_z, name);
+
+    const pre_id = st_loader.FileIdentity.statAtNoFollow(dir_fd, name_z.ptr) catch return null;
+    if (!std.meta.eql(pre_id, expected_id)) return null;
+
+    const pid: u32 = @intCast(linux.getpid());
+    const seq = prune_stage_seq.fetchAdd(1, .monotonic);
+    const stage_z = try std.fmt.allocPrintSentinel(allocator, ".hix2_prune_stage.{d}.{d}", .{ pid, seq }, 0);
+    defer allocator.free(stage_z);
+
+    if (linux.errno(linux.renameat2(dir_fd, name_z.ptr, dir_fd, stage_z.ptr, .{ .NOREPLACE = true })) != .SUCCESS) {
+        return null;
+    }
+
+    const staged_id = st_loader.FileIdentity.statAtNoFollow(dir_fd, stage_z.ptr) catch {
+        _ = linux.renameat2(dir_fd, stage_z.ptr, dir_fd, name_z.ptr, .{ .NOREPLACE = true });
+        return null;
+    };
+    if (!std.meta.eql(staged_id, expected_id)) {
+        _ = linux.renameat2(dir_fd, stage_z.ptr, dir_fd, name_z.ptr, .{ .NOREPLACE = true });
+        return null;
+    }
+    if (linux.errno(linux.unlinkat(dir_fd, stage_z.ptr, 0)) != .SUCCESS) {
+        _ = linux.renameat2(dir_fd, stage_z.ptr, dir_fd, name_z.ptr, .{ .NOREPLACE = true });
+        return error.DeleteFailed;
+    }
+    return staged_id.size;
+}
+
 /// Safely deletes only top-level `*.safetensors` regular files in `dir_path`
 /// after verifying `verify_pack_path` opens cleanly as a valid `.hix2pack`.
 /// When `meta.source_shards` is embedded in the archive (mandatory for
-/// DeepSeek-V4.1), the archive SHA-256 is verified and pruning deletes only
-/// archived source filenames whose on-disk `FileIdentity` still matches.
+/// DeepSeek-V4.1), pruning is serialized under `PackLock`, the archive SHA-256
+/// is verified on the same descriptor, and each shard is moved to a private
+/// staging name and verified by `FileIdentity` before unlinking.
 pub fn pruneSafetensorsInDir(
     allocator: std.mem.Allocator,
     io: std.Io,
     dir_path: []const u8,
     verify_pack_path: []const u8,
 ) !PruneStats {
+    const lock = try model_pack.PackLock.acquire(allocator, verify_pack_path);
+    defer lock.release();
+
     var pf = hix2pack.Hix2PackStream.open(allocator, verify_pack_path, false, false) catch return error.CannotPruneWithoutValidPack;
     defer pf.deinit();
     if ((pf.header.meta.flags & hix2pack.PACK_FLAG_GGML) != 0) return error.CannotPruneWithoutValidPack;
@@ -198,6 +241,14 @@ pub fn pruneSafetensorsInDir(
     var dir = try std.Io.Dir.cwd().openDir(io, dir_path, .{ .iterate = true });
     defer dir.close(io);
 
+    const dir_path_z = try allocator.allocSentinel(u8, dir_path.len, 0);
+    defer allocator.free(dir_path_z);
+    @memcpy(dir_path_z, dir_path);
+    const dir_fd_rc = linux.open(dir_path_z.ptr, .{ .ACCMODE = .RDONLY, .DIRECTORY = true, .CLOEXEC = true }, 0);
+    if (linux.errno(dir_fd_rc) != .SUCCESS) return error.OpenFailed;
+    const dir_fd: linux.fd_t = @intCast(dir_fd_rc);
+    defer _ = linux.close(dir_fd);
+
     const PruneTarget = struct {
         name: []u8,
         expected_id: ?st_loader.FileIdentity,
@@ -208,16 +259,16 @@ pub fn pruneSafetensorsInDir(
         to_delete.deinit(allocator);
     }
 
-    const trimmed_dir = std.mem.trimEnd(u8, dir_path, "/");
     var it = dir.iterate();
     while (try it.next(io)) |entry| {
         if (entry.kind != .file) continue;
         if (!std.mem.endsWith(u8, entry.name, ".safetensors")) continue;
         const expected_id: ?st_loader.FileIdentity = if (allowlist_opt) |*al| blk_id: {
             const exp = al.get(entry.name) orelse continue;
-            const full_z = try std.fmt.allocPrintSentinel(allocator, "{s}/{s}", .{ trimmed_dir, entry.name }, 0);
-            defer allocator.free(full_z);
-            const cur = st_loader.FileIdentity.statPathNoFollow(full_z.ptr) catch continue;
+            const name_z = try allocator.allocSentinel(u8, entry.name.len, 0);
+            defer allocator.free(name_z);
+            @memcpy(name_z, entry.name);
+            const cur = st_loader.FileIdentity.statAtNoFollow(dir_fd, name_z.ptr) catch continue;
             if (!std.meta.eql(cur, exp)) continue;
             break :blk_id exp;
         } else null;
@@ -226,20 +277,21 @@ pub fn pruneSafetensorsInDir(
 
     var stats: PruneStats = .{};
     for (to_delete.items) |target| {
-        var fsize: u64 = 0;
         if (target.expected_id) |exp| {
-            const full_z = try std.fmt.allocPrintSentinel(allocator, "{s}/{s}", .{ trimmed_dir, target.name }, 0);
-            defer allocator.free(full_z);
-            const cur = st_loader.FileIdentity.statPathNoFollow(full_z.ptr) catch continue;
-            if (!std.meta.eql(cur, exp)) continue;
-            fsize = cur.size;
-        } else if (dir.openFile(io, target.name, .{})) |f| {
-            fsize = f.length(io) catch 0;
-            f.close(io);
-        } else |_| {}
-        try dir.deleteFile(io, target.name);
-        stats.files_removed += 1;
-        stats.bytes_freed += fsize;
+            if (try pruneShardWithExactIdentity(allocator, dir_fd, target.name, exp)) |sz| {
+                stats.files_removed += 1;
+                stats.bytes_freed += sz;
+            }
+        } else {
+            var fsize: u64 = 0;
+            if (dir.openFile(io, target.name, .{})) |f| {
+                fsize = f.length(io) catch 0;
+                f.close(io);
+            } else |_| {}
+            try dir.deleteFile(io, target.name);
+            stats.files_removed += 1;
+            stats.bytes_freed += fsize;
+        }
     }
     return stats;
 }
@@ -1017,6 +1069,7 @@ test "pruneSafetensorsInDir deletes only safetensors and keeps pack, json, npy" 
     try std.testing.expect(!pathExists(io, "/tmp/hix2_test_prune_dir/mtp.safetensors"));
 
     _ = linux.unlink(pack_path);
+    _ = linux.unlink("/tmp/hix2_test_prune_dir/model.hix2pack.lock");
     _ = linux.unlink("/tmp/hix2_test_prune_dir/config.json");
     _ = linux.unlink("/tmp/hix2_test_prune_dir/tokenizer.json");
     _ = linux.unlink("/tmp/hix2_test_prune_dir/draft.npy");

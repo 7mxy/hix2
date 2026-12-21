@@ -101,6 +101,10 @@ pub const FileIdentity = struct {
         return statAt(linux.AT.FDCWD, path, linux.AT.SYMLINK_NOFOLLOW);
     }
 
+    pub fn statAtNoFollow(dir_fd: linux.fd_t, path: [*:0]const u8) !FileIdentity {
+        return statAt(dir_fd, path, linux.AT.SYMLINK_NOFOLLOW);
+    }
+
     pub fn formatSlice(self: FileIdentity, buf: *[192]u8) ![]const u8 {
         return std.fmt.bufPrint(buf, "{d}:{d}:{d}:{d}:{d}:{d}:{d}:{d}", .{
             self.device_major, self.device_minor, self.inode,     self.size,

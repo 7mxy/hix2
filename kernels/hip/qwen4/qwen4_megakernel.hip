@@ -377,8 +377,12 @@ __device__ __forceinline__ bool mega_p2p_allgather_f16(
                 const uint32_t ag_stride = ag_ctas * static_cast<uint32_t>(kMegaThreads);
                 for (uint32_t idx = gid; idx < tot_v4; idx += ag_stride) {
                     uint32_t j, t, c4;
+#if defined(HIX2_RDNA1)
+                    if constexpr (true) {
+#else
                     if constexpr (IsVerify) {
-                        // Division-free index decomposition (world<=8, m_tokens<=8): avoids 64-bit udiv SGPR bloat in verify slices.
+#endif
+                        // Division-free index decomposition (world<=8, m_tokens<=8): avoids 64-bit udiv SGPR/VGPR bloat.
                         uint32_t rem = idx;
                         j = 0u;
                         while (rem >= m_loc_v4) { rem -= m_loc_v4; ++j; }
@@ -868,7 +872,7 @@ __device__ __forceinline__ int32_t qwen4_v5_dot_block64_range(
         static_cast<uint32_t>(reinterpret_cast<G_CPTR(uint8_t)>(desc->block_nbits_va)[g]));
     const uint32_t blk_off = hix2_readfirst_u32(
         reinterpret_cast<G_CPTR(uint32_t)>(desc->block_off_va)[g]);
-#if defined(HIX2_RDNA2)
+#if defined(HIX2_RDNA1) || defined(HIX2_RDNA2)
     G_CPTR(uint32_t) w_blk = reinterpret_cast<G_CPTR(uint32_t)>(
         uniform_u64(reinterpret_cast<uint64_t>(reinterpret_cast<G_CPTR(uint32_t)>(desc->codes_va) + blk_off)));
 #else
@@ -1272,7 +1276,7 @@ __device__ __forceinline__ float qwen4_v6_gemv_half_accum(
 
 using Qwen4V6Pre20_18 = Hix2V6Pre20_18;
 
-#if defined(__gfx1100__) || defined(__gfx1101__) || defined(__gfx1151__)
+#if defined(HIX2_RDNA1) || defined(__gfx1100__) || defined(__gfx1101__) || defined(__gfx1151__)
 static constexpr int kQwen4V6CoopBatch4 = 2;
 static constexpr int kQwen4V6CoopBatch2 = 1;
 #else
@@ -4301,7 +4305,7 @@ __device__ __forceinline__ void qwen4_router_select_wave0(
     uint32_t norm_topk_prob,
     uint32_t lane,
     L_PTR(float) s_logits) {
-#if defined(HIX2_RDNA2)
+#if defined(HIX2_RDNA1) || defined(HIX2_RDNA2)
     hix2_qwen4_router_select_wave0<false>(out_ids_va, out_wts_va, ne, top_k, norm_topk_prob, lane, s_logits);
 #else
     hix2_qwen4_router_select_wave0<true>(out_ids_va, out_wts_va, ne, top_k, norm_topk_prob, lane, s_logits);
@@ -4316,7 +4320,7 @@ __device__ __forceinline__ void qwen4_router_select_wave0_lds(
     uint32_t norm_topk_prob,
     uint32_t lane,
     L_PTR(float) s_logits) {
-#if defined(HIX2_RDNA2)
+#if defined(HIX2_RDNA1) || defined(HIX2_RDNA2)
     hix2_qwen4_router_select_wave0_ptrs<false>(out_ids, out_wts, ne, top_k, norm_topk_prob, lane, s_logits);
 #else
     hix2_qwen4_router_select_wave0_ptrs<true>(out_ids, out_wts, ne, top_k, norm_topk_prob, lane, s_logits);
@@ -5220,7 +5224,7 @@ __device__ __forceinline__ void qwen4_megakernel_body(
                             }
                             m_base = 0u; out_off = 0ull;
                         };
-#if defined(HIX2_RDNA2)
+#if defined(HIX2_RDNA1) || defined(HIX2_RDNA2)
                         qwen4_v5_gemv_sk_dispatch<1u>(wg_tot, cta, mega_ctas, tid, smem.sk.s_red.sk_i, resolve_g2);
 #else
                         qwen4_v5_gemv_sk_dispatch<2u>(wg_tot, cta, mega_ctas, tid, smem.sk.s_red.sk_i, resolve_g2);
@@ -5314,7 +5318,11 @@ __device__ __forceinline__ void qwen4_megakernel_body(
                             const uint32_t qkv_rseed = qdesc_row_seed<IS_V6>(lay->gdn_qkv_descs_va);
                             const uint64_t qkv_prs = qdesc_needs_post_rs<IS_V6>(lay->gdn_qkv_descs_va) ? qdesc_row_scale_va<IS_V6>(lay->gdn_qkv_descs_va) : 0ull;
                             if constexpr (IS_TP) {
+#if defined(HIX2_RDNA1)
+                                if constexpr (true) {
+#else
                                 if constexpr (IsVerify) {
+#endif
                                     #pragma nounroll
                                     for (uint32_t seg_raw = 0u; seg_raw < 3u; ++seg_raw) {
                                         const uint32_t seg = uniform_u32(seg_raw);
@@ -5836,7 +5844,7 @@ __device__ __forceinline__ void qwen4_megakernel_body(
                             s_loop.run_gem = 1u;
                         }
                     } else {
-#if defined(HIX2_RDNA2)
+#if defined(HIX2_RDNA1) || defined(HIX2_RDNA2)
                         qwen4_v5_gemv_sk_dispatch<1u>(u_tot, cta, mega_ctas, tid, smem.sk.s_red.sk_i,
 #else
                         qwen4_v5_gemv_sk_dispatch<2u>(u_tot, cta, mega_ctas, tid, smem.sk.s_red.sk_i,

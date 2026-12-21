@@ -90,6 +90,7 @@ jobs:
       fail-fast: false
       matrix:
         gpu_arch:
+          - gfx1011
           - gfx1030
           - gfx1100
     steps:

@@ -14,6 +14,7 @@ const KernelAuditSpec = struct {
 
 fn isSupportedRdnaArch(arch: []const u8) bool {
     const supported = [_][]const u8{
+        "gfx1011", "gfx1012",
         "gfx1030", "gfx1031", "gfx1032", "gfx1033", "gfx1034", "gfx1035", "gfx1036",
         "gfx1100", "gfx1101", "gfx1102", "gfx1103",
     };
@@ -215,7 +216,7 @@ fn resolveTargetArches(b: *std.Build, raw_arch: []const u8) []const []const u8 {
             std.debug.panic("Empty arch in -Dgpu-arch={s}", .{raw_arch});
         }
         if (!isSupportedRdnaArch(arch)) {
-            std.debug.panic("Unsupported -Dgpu-arch={s} (expected auto, both, or comma-separated gfx1030..gfx1036, gfx1100..gfx1103)", .{arch});
+            std.debug.panic("Unsupported -Dgpu-arch={s} (expected auto, both, or comma-separated gfx1011..gfx1012, gfx1030..gfx1036, gfx1100..gfx1103)", .{arch});
         }
         for (list.items) |prev| {
             if (std.mem.eql(u8, prev, arch)) {
@@ -1365,9 +1366,8 @@ fn buildAllHipModulesForArch(
     });
 
     // HI4 v0 (W4A4, g32 E4M3 stage-2) uses v_dot8_i32_i4, which only gfx103x
-    // exposes. The source still compiles on RDNA3/4 via the scalar fallback in
-    // hix2_hi4_codec.h, but the format is never dispatched there.
-    if (std.mem.startsWith(u8, gpu_arch, "gfx10")) {
+    // exposes. RDNA1 (gfx101x) and RDNA3/4 never dispatch HI4.
+    if (std.mem.startsWith(u8, gpu_arch, "gfx103")) {
         _ = buildHipHsacoModule(b, kir_exe, llvm_bin, rocm_path, gpu_arch, multi_arch, "kernels/hip/quant/hi4_gemm.hip", "hi4_gemm", isa_audit_step, &.{
             .{
                 .name = "hix2_hi4_gemm",
@@ -1707,7 +1707,7 @@ pub fn build(b: *std.Build) void {
     const rocm_path = b.option([]const u8, "rocm-path", "Path to ROCm root for HIP headers") orelse resolveDefaultRocmPath(b);
     const llvm_bin = b.option([]const u8, "llvm-bin", "Path to ROCm LLVM bin dir") orelse resolveDefaultLlvmBin(b, rocm_path);
     const bpf_clang = b.option([]const u8, "bpf-clang", "Host clang binary for eBPF compilation") orelse "/usr/bin/clang";
-    const raw_arch = b.option([]const u8, "gpu-arch", "Target AMD GPU arch (auto, both, or comma-separated gfx1030..gfx1036, gfx1100..gfx1103; default: auto)") orelse "auto";
+    const raw_arch = b.option([]const u8, "gpu-arch", "Target AMD GPU arch (auto, both, or comma-separated gfx1011..gfx1012, gfx1030..gfx1036, gfx1100..gfx1103; default: auto)") orelse "auto";
     const gpu_arches = resolveTargetArches(b, raw_arch);
     const multi_arch = gpu_arches.len > 1;
 
@@ -1728,12 +1728,15 @@ pub fn build(b: *std.Build) void {
     isa_audit_step.dependOn(&kir_emit_check.step);
     isa_audit_step.dependOn(&kir_verify_graph.step);
 
+    var blit_rdna1: ?std.Build.LazyPath = null;
     var blit_rdna2: ?std.Build.LazyPath = null;
     var blit_rdna3: ?std.Build.LazyPath = null;
     for (gpu_arches) |arch| {
         const blit = buildAllHipModulesForArch(b, kir_exe, llvm_bin, rocm_path, arch, multi_arch, isa_audit_step);
         if (std.mem.startsWith(u8, arch, "gfx11")) {
             blit_rdna3 = blit;
+        } else if (std.mem.startsWith(u8, arch, "gfx101")) {
+            blit_rdna1 = blit;
         } else {
             blit_rdna2 = blit;
         }
@@ -1798,6 +1801,7 @@ pub fn build(b: *std.Build) void {
     const empty_blit_wf = b.addWriteFiles();
     const empty_blit = empty_blit_wf.add("empty_blit.hsaco", "");
 
+    exe_mod.addAnonymousImport("blit_copy_rdna1_hsaco", .{ .root_source_file = blit_rdna1 orelse empty_blit });
     exe_mod.addAnonymousImport("blit_copy_rdna2_hsaco", .{ .root_source_file = blit_rdna2 orelse empty_blit });
     exe_mod.addAnonymousImport("blit_copy_rdna3_hsaco", .{ .root_source_file = blit_rdna3 orelse empty_blit });
 
@@ -1826,6 +1830,7 @@ pub fn build(b: *std.Build) void {
         }),
     });
     main_tests.use_llvm = true;
+    main_tests.root_module.addAnonymousImport("blit_copy_rdna1_hsaco", .{ .root_source_file = empty_blit });
     main_tests.root_module.addAnonymousImport("blit_copy_rdna2_hsaco", .{ .root_source_file = empty_blit });
     main_tests.root_module.addAnonymousImport("blit_copy_rdna3_hsaco", .{ .root_source_file = empty_blit });
 

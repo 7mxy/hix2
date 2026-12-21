@@ -51,7 +51,7 @@ __device__ __forceinline__ void hix2_partition_ctas(
 
 __device__ __forceinline__ uint32_t hix2_load_u32_glc(G_CPTR(uint32_t) p) {
     uint32_t v;
-#if defined(HIX2_RDNA2)
+#if defined(HIX2_RDNA1) || defined(HIX2_RDNA2)
     asm volatile(
         "global_load_dword %0, %1, off glc dlc\n\t"
         "s_waitcnt vmcnt(0)"
@@ -79,7 +79,7 @@ __device__ __forceinline__ bool hix2_mega_sync_aborted(uint32_t lds_gen_val) {
 }
 
 __device__ __forceinline__ void hix2_store_u32_glc(G_PTR(uint32_t) p, uint32_t v) {
-#if defined(HIX2_RDNA2)
+#if defined(HIX2_RDNA1) || defined(HIX2_RDNA2)
     asm volatile(
         "global_store_dword %0, %1, off glc\n\t"
         "s_waitcnt_vscnt null, 0"
@@ -218,7 +218,7 @@ __device__ __forceinline__ bool hix2_mega_barrier_sync_striped_slow(
                 is_last = true;
                 for (uint32_t k = 0u; k < 8u; ++k) {
                     G_PTR(uint32_t) gk = gen + k * 16u;
-#if defined(HIX2_RDNA2)
+#if defined(HIX2_RDNA1) || defined(HIX2_RDNA2)
                     asm volatile(
                         "global_store_dword %0, %1, off glc"
                         :: "v"(gk), "v"(next_gen) : "memory");

@@ -12,6 +12,14 @@ using hix2_dense_gemm_32x64_Sched = hix2_kir::KirTileSchedule<32, 64, 64, 4, 4, 
 using hix2_dense_gemm_64x128_sk_Sched = hix2_kir::KirTileSchedule<64, 128, 32, 8, 8, 2, 0, 8, true, 1, 2>;
 using hix2_dense_gemm_64x64_sk_Sched = hix2_kir::KirTileSchedule<64, 64, 64, 8, 4, 2, 0, 8, true, 0, 1>;
 using hix2_dense_gemm_32x64_sk_Sched = hix2_kir::KirTileSchedule<32, 64, 64, 4, 4, 2, 0, 4, true, 0, 1>;
+#elif defined(HIX2_RDNA1)
+using hix2_dense_gemm_128x128_Sched = hix2_kir::KirTileSchedule<128, 128, 32, 8, 16, 2, 0, 2, true, 1, 0>;
+using hix2_dense_gemm_64x128_Sched = hix2_kir::KirTileSchedule<64, 128, 64, 8, 8, 2, 0, 0, true, 0, 0>;
+using hix2_dense_gemm_64x64_Sched = hix2_kir::KirTileSchedule<64, 64, 64, 8, 4, 2, 0, 0, true, 0, 1>;
+using hix2_dense_gemm_32x64_Sched = hix2_kir::KirTileSchedule<32, 64, 64, 4, 4, 2, 0, 0, true, 0, 1>;
+using hix2_dense_gemm_64x128_sk_Sched = hix2_kir::KirTileSchedule<64, 128, 32, 8, 8, 2, 0, 0, true, 1, 2>;
+using hix2_dense_gemm_64x64_sk_Sched = hix2_kir::KirTileSchedule<64, 64, 64, 8, 4, 2, 0, 0, true, 0, 1>;
+using hix2_dense_gemm_32x64_sk_Sched = hix2_kir::KirTileSchedule<32, 64, 64, 4, 4, 2, 0, 0, true, 0, 1>;
 #else
 using hix2_dense_gemm_128x128_Sched = hix2_kir::KirTileSchedule<128, 128, 32, 8, 16, 2, 0, 8, true, 1, 0>;
 using hix2_dense_gemm_64x128_Sched = hix2_kir::KirTileSchedule<64, 128, 64, 8, 8, 2, 0, 0, true, 0, 0>;

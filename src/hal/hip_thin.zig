@@ -1,6 +1,7 @@
 const std = @import("std");
 const build_options = @import("build_options");
 const hal = @import("hal.zig");
+const BLIT_COPY_RDNA1_HSACO: []const u8 = @embedFile("blit_copy_rdna1_hsaco");
 const BLIT_COPY_RDNA2_HSACO: []const u8 = @embedFile("blit_copy_rdna2_hsaco");
 const BLIT_COPY_RDNA3_HSACO: []const u8 = @embedFile("blit_copy_rdna3_hsaco");
 const BlitDesc = extern struct {
@@ -643,8 +644,10 @@ pub const HipThin = struct {
         }
         const blit_bytes = if (self.gfx_targets[q.dev_idx] >= 110000)
             BLIT_COPY_RDNA3_HSACO
+        else if (self.gfx_targets[q.dev_idx] >= 100300)
+            BLIT_COPY_RDNA2_HSACO
         else
-            BLIT_COPY_RDNA2_HSACO;
+            BLIT_COPY_RDNA1_HSACO;
         if (blit_bytes.len > 0) {
             const k = self.blit_batch_kernels[q.dev_idx] orelse blk: {
                 const mod = try loadHsaco(ctx, q.dev_idx, blit_bytes);

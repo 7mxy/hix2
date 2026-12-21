@@ -358,6 +358,7 @@ pub fn build(b: *std.Build) void {
             .link_libc = true,
         });
         kfd_hal.addImport("build_options", kfd_build_options);
+        kfd_hal.addAnonymousImport("blit_copy_rdna1_hsaco", .{ .root_source_file = empty_blit });
         kfd_hal.addAnonymousImport("blit_copy_rdna2_hsaco", .{ .root_source_file = empty_blit });
         kfd_hal.addAnonymousImport("blit_copy_rdna3_hsaco", .{ .root_source_file = empty_blit });
 

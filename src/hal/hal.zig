@@ -611,6 +611,11 @@ pub fn vgprPoolAndGranularity(gfx_target: u32) VgprFileSpec {
     return .{ .pool_per_simd = 1024, .granule = 16 };
 }
 
+pub fn ldsAllocGranule(gfx_target: u32) u32 {
+    if (gfx_target >= 100000 and gfx_target < 100300) return 512;
+    return 1024;
+}
+
 /// Compute the maximum number of CTAs of `kernel` (launched with `block_threads`
 /// and `lds_bytes` dynamic LDS) that can execute simultaneously on `gpu`.
 pub fn maxResidentCtasForKernel(
@@ -628,7 +633,9 @@ pub fn maxResidentCtasForKernel(
 
     const eff_lds = @max(lds_bytes, kernel.group_segment_size);
     const lds_per_cu = if (gpu.lds_size_bytes > 0) gpu.lds_size_bytes else 64 * 1024;
-    const ctas_by_lds = if (eff_lds > 0) lds_per_cu / eff_lds else ctas_by_waves;
+    const lds_gran = ldsAllocGranule(gpu.gfx_target);
+    const alloc_lds = if (eff_lds > 0) ((eff_lds + lds_gran - 1) / lds_gran) * lds_gran else 0;
+    const ctas_by_lds = if (alloc_lds > 0) lds_per_cu / alloc_lds else ctas_by_waves;
 
     const eff_vgprs = if (kernel.vgpr_count > 0) kernel.vgpr_count else kernel.kd_vgprs;
     const ctas_by_vgpr = if (eff_vgprs > 0) blk_v: {
@@ -700,6 +707,9 @@ pub fn formatGfxArch(gfx_target: u32, buf: *[16]u8) []const u8 {
 }
 
 test "parseGfxTarget" {
+    try std.testing.expectEqual(@as(u32, 100100), parseGfxTarget("gfx1010"));
+    try std.testing.expectEqual(@as(u32, 100101), parseGfxTarget("gfx1011"));
+    try std.testing.expectEqual(@as(u32, 100102), parseGfxTarget("gfx1012"));
     try std.testing.expectEqual(@as(u32, 100300), parseGfxTarget("gfx1030"));
     try std.testing.expectEqual(@as(u32, 100301), parseGfxTarget("gfx1031"));
     try std.testing.expectEqual(@as(u32, 100302), parseGfxTarget("gfx1032"));
@@ -716,6 +726,9 @@ test "parseGfxTarget" {
 
 test "formatGfxArch" {
     var buf: [16]u8 = undefined;
+    try std.testing.expectEqualStrings("gfx1010", formatGfxArch(100100, &buf));
+    try std.testing.expectEqualStrings("gfx1011", formatGfxArch(100101, &buf));
+    try std.testing.expectEqualStrings("gfx1012", formatGfxArch(100102, &buf));
     try std.testing.expectEqualStrings("gfx1030", formatGfxArch(100300, &buf));
     try std.testing.expectEqualStrings("gfx1036", formatGfxArch(100306, &buf));
     try std.testing.expectEqualStrings("gfx1100", formatGfxArch(110000, &buf));
@@ -771,6 +784,27 @@ test "megakernel residency dynamic bounds" {
     var r3_k = qwen_k;
     r3_k.vgpr_count = 144;
     try std.testing.expectEqual(@as(u32, 192), maxResidentCtasForKernel(xtx, 256, 0, r3_k));
+
+    // RDNA1 (gfx1011: 36 CUs, 20 waves/simd, 512 B LDS granule)
+    const v520 = GpuInfo{
+        .dev_idx = 0,
+        .gpu_id = 1,
+        .drm_render_minor = 128,
+        .simd_count = 72,
+        .gfx_target = 100101,
+        .simd_per_cu = 2,
+        .max_waves_per_simd = 20,
+        .lds_size_bytes = 64 * 1024,
+        .wave_size = 32,
+    };
+    var r1_k = qwen_k;
+    r1_k.vgpr_count = 48;
+    r1_k.kd_vgprs = 48;
+    r1_k.group_segment_size = 4608;
+    // 4608 B aligns to 512 B (14 blocks/CU) on RDNA1 vs 1024 B (12 blocks/CU) on RDNA2.
+    try std.testing.expectEqual(@as(u32, 36 * 5), maxResidentCtasForKernel(v520, 256, 0, r1_k));
+    try std.testing.expectEqual(@as(u32, 36 * 14), maxResidentCtasForKernel(v520, 64, 0, r1_k));
+    try std.testing.expectEqual(@as(u32, 72 * 12), maxResidentCtasForKernel(v620, 64, 0, r1_k));
 }
 
 test "DeviceHAL SDMA and link-gate vtable dispatch and defaults" {

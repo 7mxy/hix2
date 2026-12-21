@@ -2447,7 +2447,7 @@ __device__ __forceinline__ void qwen4_hc_up_gate_mix_i8_run(
     }
 }
 
-#if defined(HIX2_RDNA2)
+#if defined(HIX2_RDNA1) || defined(HIX2_RDNA2)
 extern "C" __global__ __launch_bounds__(256) __attribute__((amdgpu_waves_per_eu(8, 8)))
 #else
 extern "C" __global__ __launch_bounds__(256)
@@ -2456,7 +2456,7 @@ void hix2_qwen4_hc_up_gate_mix_64x64_i8(Hix2Qwen4HcUpGateMixI8Args args) {
     qwen4_hc_up_gate_mix_i8_run<64, 64, 256>(args);
 }
 
-#if defined(HIX2_RDNA2)
+#if defined(HIX2_RDNA1) || defined(HIX2_RDNA2)
 extern "C" __global__ __launch_bounds__(256) __attribute__((amdgpu_waves_per_eu(8, 8)))
 #else
 extern "C" __global__ __launch_bounds__(256)
@@ -2465,7 +2465,7 @@ void hix2_qwen4_hc_up_gate_mix_64x128_i8(Hix2Qwen4HcUpGateMixI8Args args) {
     qwen4_hc_up_gate_mix_i8_run<64, 128, 256, false>(args);
 }
 
-#if defined(HIX2_RDNA2)
+#if defined(HIX2_RDNA1) || defined(HIX2_RDNA2)
 extern "C" __global__ __launch_bounds__(256) __attribute__((amdgpu_waves_per_eu(8, 8)))
 #else
 extern "C" __global__ __launch_bounds__(256)
@@ -3011,7 +3011,7 @@ __device__ __forceinline__ void qwen4_hc_down_silu_inj_i8_run(
     }
 }
 
-#if defined(HIX2_RDNA2)
+#if defined(HIX2_RDNA1) || defined(HIX2_RDNA2)
 extern "C" __global__ __launch_bounds__(256) __attribute__((amdgpu_waves_per_eu(8, 8)))
 #else
 extern "C" __global__ __launch_bounds__(256)
@@ -3047,7 +3047,7 @@ void hix2_qwen4_hc_down_silu_inj_32x64_i8(Hix2Qwen4HcDownSiluInjI8Args args) {
     qwen4_hc_down_silu_inj_i8_run<32, 64, 128, 128, false, false>(args);
 }
 
-#if defined(HIX2_RDNA2)
+#if defined(HIX2_RDNA1) || defined(HIX2_RDNA2)
 extern "C" __global__ __launch_bounds__(256) __attribute__((amdgpu_waves_per_eu(8, 8)))
 #else
 extern "C" __global__ __launch_bounds__(256)
@@ -3056,7 +3056,7 @@ void hix2_qwen4_hc_down_silu_inj_64x128_i8(Hix2Qwen4HcDownSiluInjI8Args args) {
     qwen4_hc_down_silu_inj_i8_run<64, 128, 128, 256, true, false>(args);
 }
 
-#if defined(HIX2_RDNA2)
+#if defined(HIX2_RDNA1) || defined(HIX2_RDNA2)
 extern "C" __global__ __launch_bounds__(256) __attribute__((amdgpu_waves_per_eu(8, 8)))
 #else
 extern "C" __global__ __launch_bounds__(256)
@@ -3065,7 +3065,7 @@ void hix2_qwen4_hc_down_splitk_64x64_i8(Hix2Qwen4HcDownSiluInjI8Args args) {
     qwen4_hc_down_silu_inj_i8_run<64, 64, 128, 256, false, true>(args);
 }
 
-#if defined(HIX2_RDNA2)
+#if defined(HIX2_RDNA1) || defined(HIX2_RDNA2)
 extern "C" __global__ __launch_bounds__(256) __attribute__((amdgpu_waves_per_eu(8, 8)))
 #else
 extern "C" __global__ __launch_bounds__(256)

@@ -34,25 +34,29 @@ def vgpr_file_spec(mcpu: str) -> tuple[int, int]:
 def calc_wave32_occupancy(mcpu: str, vgprs: int) -> tuple[int, int]:
     """Return (granulated_vgprs_for_occupancy, waves_per_simd) for Wave32."""
     pool, gran = vgpr_file_spec(mcpu)
+    _, _, max_waves_per_simd, _ = lds_cu_spec(mcpu)
     vgpr_alloc = max(gran, ((max(1, vgprs) + gran - 1) // gran) * gran)
-    waves_per_simd = min(16, pool // vgpr_alloc)
+    waves_per_simd = min(max_waves_per_simd, pool // vgpr_alloc)
     return vgpr_alloc, waves_per_simd
 
 
-def lds_cu_spec(mcpu: str) -> tuple[int, int, int]:
-    """Return (lds_per_cu_bytes, simds_per_cu, max_waves_per_simd) for RDNA2/RDNA3/RDNA4."""
-    del mcpu
-    return 65536, 2, 16
+def lds_cu_spec(mcpu: str) -> tuple[int, int, int, int]:
+    """Return (lds_per_cu_bytes, simds_per_cu, max_waves_per_simd, lds_alloc_granule) for RDNA1/2/3/4."""
+    base = mcpu.split(":", 1)[0].strip().lower()
+    if base.startswith("gfx101"):
+        return 65536, 2, 20, 512
+    return 65536, 2, 16, 1024
 
 
 def calc_lds_occupancy(mcpu: str, lds_bytes: int, threads_per_wg: int) -> int:
     """Return LDS-limited waves/SIMD assuming 64 KiB LDS/CU and 2 SIMDs/CU."""
     if threads_per_wg <= 0:
         raise ValueError(f"threads_per_wg must be positive, got {threads_per_wg}")
-    lds_per_cu, simds_per_cu, max_waves_per_simd = lds_cu_spec(mcpu)
+    lds_per_cu, simds_per_cu, max_waves_per_simd, lds_granule = lds_cu_spec(mcpu)
     if lds_bytes <= 0:
         return max_waves_per_simd
-    blocks_per_cu = lds_per_cu // lds_bytes
+    alloc_lds = ((lds_bytes + lds_granule - 1) // lds_granule) * lds_granule
+    blocks_per_cu = lds_per_cu // alloc_lds
     if blocks_per_cu <= 0:
         return 0
     waves_per_wg = (threads_per_wg + 31) // 32

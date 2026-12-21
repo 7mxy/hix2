@@ -667,7 +667,11 @@ void hix2_gemv_f16_multi(Hix2BatchedDenseMultiArgs args) {
 // Multi-M FP16 GEMV reading weights once per up to 8 tokens (4 rows/CTA, 1 wave/row):
 //   grid = ((n_rows + 3)/4, (m_tokens + 7)/8, 1)
 //   block = (128, 1, 1)
+#if defined(HIX2_RDNA1)
+extern "C" __global__ __launch_bounds__(128) __attribute__((amdgpu_waves_per_eu(12, 20)))
+#else
 extern "C" __global__ __launch_bounds__(128)
+#endif
 void hix2_dense_gemv_f16_m8(Hix2DenseGemvArgs args) {
     const uint32_t m_base = static_cast<uint32_t>(blockIdx.y) * 8u;
     if (m_base >= args.m_tokens || args.n_rows == 0u || args.k_cols == 0u) return;

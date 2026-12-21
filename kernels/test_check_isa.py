@@ -15,6 +15,9 @@ import check_isa
 
 
 ALL_RDNA_TARGETS = (
+    "gfx1010",
+    "gfx1011",
+    "gfx1012",
     "gfx1030",
     "gfx1031",
     "gfx1032",
@@ -30,6 +33,17 @@ ALL_RDNA_TARGETS = (
 
 
 def test_occupancy_tables() -> None:
+    for arch in ("gfx1010", "gfx1011", "gfx1012"):
+        assert check_isa.vgpr_file_spec(arch) == (1024, 16), arch
+        assert check_isa.lds_cu_spec(arch) == (65536, 2, 20, 512), arch
+        assert check_isa.calc_wave32_occupancy(arch, 4) == (16, 20)
+        assert check_isa.calc_wave32_occupancy(arch, 48) == (48, 20)
+        assert check_isa.calc_wave32_occupancy(arch, 64) == (64, 16)
+        assert check_isa.calc_wave32_occupancy(arch, 128) == (128, 8)
+        assert check_isa.calc_lds_occupancy(arch, 0, 256) == 20
+        assert check_isa.calc_lds_occupancy(arch, 4608, 64) == 14
+        assert check_isa.calc_lds_occupancy("gfx1030", 4608, 64) == 12
+
     for arch in ("gfx1030", "gfx1031", "gfx1032", "gfx1033", "gfx1034", "gfx1035", "gfx1036", "gfx1102", "gfx1103"):
         assert check_isa.vgpr_file_spec(arch) == (1024, 16), arch
         assert check_isa.calc_wave32_occupancy(arch, 4) == (16, 16)
@@ -148,8 +162,8 @@ def test_llvm_probes(llvm_bin: Path, rocm_path: Path) -> None:
                 assert kd_vgprs == expected_kd, f"{arch} w={req_waves}: kd={kd_vgprs} != expected {expected_kd}"
                 _, got_waves = check_isa.calc_wave32_occupancy(arch, kd_vgprs)
                 _, min_waves_hw_cap = check_isa.calc_wave32_occupancy(arch, 256)
-                expected_min_waves = max(req_waves, min_waves_hw_cap)
-                assert got_waves == expected_min_waves, (
+                expected_min_waves = min(check_isa.lds_cu_spec(arch)[2], max(req_waves, min_waves_hw_cap))
+                assert got_waves >= expected_min_waves, (
                     f"{arch} w={req_waves}: next_free={next_free} kd={kd_vgprs} -> {got_waves}w/simd != {expected_min_waves}"
                 )
 

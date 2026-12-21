@@ -1,17 +1,20 @@
-//! Canonical RDNA2 / RDNA3 / RDNA4 hardware target specs for HIX2-KIR.
+//! Canonical RDNA1 / RDNA2 / RDNA3 / RDNA4 hardware target specs for HIX2-KIR.
 //! Single source of truth for `kir emit` and `tools/kir/planner.zig`.
 
 const std = @import("std");
 
 pub const ArchId = enum(usize) {
-    gfx1030 = 0,
-    gfx1031 = 1,
-    gfx1100 = 2,
-    gfx1101 = 3,
-    gfx1150 = 4,
-    gfx1151 = 5,
-    gfx1200 = 6,
-    gfx1201 = 7,
+    gfx1010 = 0,
+    gfx1011 = 1,
+    gfx1012 = 2,
+    gfx1030 = 3,
+    gfx1031 = 4,
+    gfx1100 = 5,
+    gfx1101 = 6,
+    gfx1150 = 7,
+    gfx1151 = 8,
+    gfx1200 = 9,
+    gfx1201 = 10,
 
     pub fn name(self: ArchId) []const u8 {
         return @tagName(self);
@@ -19,6 +22,7 @@ pub const ArchId = enum(usize) {
 };
 
 pub const ArchFamily = enum {
+    rdna1,
     rdna2,
     rdna3,
     rdna4,
@@ -57,6 +61,7 @@ pub const TargetSpec = struct {
     vgpr_granule: u32,
     max_waves_per_simd: u32,
     lds_per_cu_bytes: u32,
+    lds_alloc_granule: u32,
     lds_banks: u32,
     l0_kb: u32,
     l1_kb: u32,
@@ -102,6 +107,120 @@ pub const ArchPeakSpec = struct {
 
 pub const ALL_TARGETS = [_]TargetSpec{
     .{
+        .id = .gfx1010,
+        .family = .rdna1,
+        .default_cus = 40,
+        .wave_size = 32,
+        .simds_per_cu = 2,
+        .vgprs_per_simd = 1024,
+        .vgpr_granule = 16,
+        .max_waves_per_simd = 20,
+        .lds_per_cu_bytes = 65536,
+        .lds_alloc_granule = 512,
+        .lds_banks = 32,
+        .l0_kb = 16,
+        .l1_kb = 128,
+        .l2_mb = 4,
+        .l3_infinity_cache_mb = 0,
+        .cache_line_bytes = 128,
+        .has_dot4_i8 = false,
+        .has_dot8_i4 = false,
+        .has_dot2_f16 = false,
+        .has_wmma_f16 = false,
+        .has_wmma_bf16 = false,
+        .has_wmma_i8 = false,
+        .has_wmma_i4 = false,
+        .wmma_mnk = .{ .m = 0, .n = 0, .k = 0 },
+        .vcn = .{
+            .vcn_major = 2,
+            .vcn_minor = 0,
+            .vcn_instances = 1,
+            .jpeg_rings = 1,
+            .unified_queue = false,
+            .has_hw_jpeg = true,
+            .direct_packetj_0x4000 = false,
+            .y_pitch_align_bytes = 256,
+            .height_align_px = 16,
+            .max_surface_dim = 16384,
+        },
+    },
+    .{
+        .id = .gfx1011,
+        .family = .rdna1,
+        .default_cus = 36,
+        .wave_size = 32,
+        .simds_per_cu = 2,
+        .vgprs_per_simd = 1024,
+        .vgpr_granule = 16,
+        .max_waves_per_simd = 20,
+        .lds_per_cu_bytes = 65536,
+        .lds_alloc_granule = 512,
+        .lds_banks = 32,
+        .l0_kb = 16,
+        .l1_kb = 128,
+        .l2_mb = 4,
+        .l3_infinity_cache_mb = 0,
+        .cache_line_bytes = 128,
+        .has_dot4_i8 = true,
+        .has_dot8_i4 = false,
+        .has_dot2_f16 = true,
+        .has_wmma_f16 = false,
+        .has_wmma_bf16 = false,
+        .has_wmma_i8 = false,
+        .has_wmma_i4 = false,
+        .wmma_mnk = .{ .m = 0, .n = 0, .k = 0 },
+        .vcn = .{
+            .vcn_major = 2,
+            .vcn_minor = 0,
+            .vcn_instances = 1,
+            .jpeg_rings = 1,
+            .unified_queue = false,
+            .has_hw_jpeg = true,
+            .direct_packetj_0x4000 = false,
+            .y_pitch_align_bytes = 256,
+            .height_align_px = 16,
+            .max_surface_dim = 16384,
+        },
+    },
+    .{
+        .id = .gfx1012,
+        .family = .rdna1,
+        .default_cus = 22,
+        .wave_size = 32,
+        .simds_per_cu = 2,
+        .vgprs_per_simd = 1024,
+        .vgpr_granule = 16,
+        .max_waves_per_simd = 20,
+        .lds_per_cu_bytes = 65536,
+        .lds_alloc_granule = 512,
+        .lds_banks = 32,
+        .l0_kb = 16,
+        .l1_kb = 128,
+        .l2_mb = 4,
+        .l3_infinity_cache_mb = 0,
+        .cache_line_bytes = 128,
+        .has_dot4_i8 = true,
+        .has_dot8_i4 = false,
+        .has_dot2_f16 = true,
+        .has_wmma_f16 = false,
+        .has_wmma_bf16 = false,
+        .has_wmma_i8 = false,
+        .has_wmma_i4 = false,
+        .wmma_mnk = .{ .m = 0, .n = 0, .k = 0 },
+        .vcn = .{
+            .vcn_major = 2,
+            .vcn_minor = 0,
+            .vcn_instances = 1,
+            .jpeg_rings = 1,
+            .unified_queue = false,
+            .has_hw_jpeg = true,
+            .direct_packetj_0x4000 = false,
+            .y_pitch_align_bytes = 256,
+            .height_align_px = 16,
+            .max_surface_dim = 16384,
+        },
+    },
+    .{
         .id = .gfx1030,
         .family = .rdna2,
         .default_cus = 72,
@@ -111,6 +230,7 @@ pub const ALL_TARGETS = [_]TargetSpec{
         .vgpr_granule = 16,
         .max_waves_per_simd = 16,
         .lds_per_cu_bytes = 65536,
+        .lds_alloc_granule = 1024,
         .lds_banks = 32,
         .l0_kb = 16,
         .l1_kb = 128,
@@ -148,6 +268,7 @@ pub const ALL_TARGETS = [_]TargetSpec{
         .vgpr_granule = 16,
         .max_waves_per_simd = 16,
         .lds_per_cu_bytes = 65536,
+        .lds_alloc_granule = 1024,
         .lds_banks = 32,
         .l0_kb = 16,
         .l1_kb = 128,
@@ -185,6 +306,7 @@ pub const ALL_TARGETS = [_]TargetSpec{
         .vgpr_granule = 24,
         .max_waves_per_simd = 16,
         .lds_per_cu_bytes = 65536,
+        .lds_alloc_granule = 1024,
         .lds_banks = 32,
         .l0_kb = 32,
         .l1_kb = 256,
@@ -222,6 +344,7 @@ pub const ALL_TARGETS = [_]TargetSpec{
         .vgpr_granule = 24,
         .max_waves_per_simd = 16,
         .lds_per_cu_bytes = 65536,
+        .lds_alloc_granule = 1024,
         .lds_banks = 32,
         .l0_kb = 32,
         .l1_kb = 256,
@@ -259,6 +382,7 @@ pub const ALL_TARGETS = [_]TargetSpec{
         .vgpr_granule = 16,
         .max_waves_per_simd = 16,
         .lds_per_cu_bytes = 65536,
+        .lds_alloc_granule = 1024,
         .lds_banks = 32,
         .l0_kb = 32,
         .l1_kb = 256,
@@ -296,6 +420,7 @@ pub const ALL_TARGETS = [_]TargetSpec{
         .vgpr_granule = 24,
         .max_waves_per_simd = 16,
         .lds_per_cu_bytes = 65536,
+        .lds_alloc_granule = 1024,
         .lds_banks = 32,
         .l0_kb = 32,
         .l1_kb = 256,
@@ -333,6 +458,7 @@ pub const ALL_TARGETS = [_]TargetSpec{
         .vgpr_granule = 24,
         .max_waves_per_simd = 16,
         .lds_per_cu_bytes = 65536,
+        .lds_alloc_granule = 1024,
         .lds_banks = 32,
         .l0_kb = 32,
         .l1_kb = 256,
@@ -370,6 +496,7 @@ pub const ALL_TARGETS = [_]TargetSpec{
         .vgpr_granule = 24,
         .max_waves_per_simd = 16,
         .lds_per_cu_bytes = 65536,
+        .lds_alloc_granule = 1024,
         .lds_banks = 32,
         .l0_kb = 32,
         .l1_kb = 256,
@@ -405,6 +532,9 @@ pub fn specFor(id: ArchId) TargetSpec {
 
 pub fn peakSpecFor(id: ArchId) ArchPeakSpec {
     return switch (id) {
+        .gfx1010 => .{ .peak_hbm_gbs = 448.0, .peak_l3_gbs = 448.0, .peak_fp16_tflops = 19.5 },
+        .gfx1011 => .{ .peak_hbm_gbs = 512.0, .peak_l3_gbs = 512.0, .peak_fp16_tflops = 14.8 },
+        .gfx1012 => .{ .peak_hbm_gbs = 224.0, .peak_l3_gbs = 224.0, .peak_fp16_tflops = 10.6 },
         .gfx1030 => .{ .peak_hbm_gbs = 512.0, .peak_l3_gbs = 1800.0, .peak_fp16_tflops = 20.0 },
         .gfx1031 => .{ .peak_hbm_gbs = 384.0, .peak_l3_gbs = 1200.0, .peak_fp16_tflops = 13.2 },
         .gfx1100 => .{ .peak_hbm_gbs = 960.0, .peak_l3_gbs = 3500.0, .peak_fp16_tflops = 122.0 },
@@ -433,6 +563,7 @@ pub fn parseArchName(raw_name: []const u8) ?ArchId {
     for (ALL_TARGETS) |t| {
         if (std.mem.eql(u8, name, t.id.name())) return t.id;
     }
+    if (std.mem.startsWith(u8, name, "gfx101")) return .gfx1011;
     if (std.mem.startsWith(u8, name, "gfx103")) return .gfx1030;
     if (std.mem.startsWith(u8, name, "gfx110")) return .gfx1101;
     return null;
@@ -453,14 +584,15 @@ pub fn vgprFileSpec(mcpu: []const u8) struct { vgprs_per_simd: u32, granule: u32
     return .{ .vgprs_per_simd = 1024, .granule = 16 };
 }
 
-pub fn ldsCuSpec(mcpu: []const u8) struct { lds_per_cu_bytes: u32, simds_per_cu: u32, max_waves_per_simd: u32 } {
+pub fn ldsCuSpec(mcpu: []const u8) struct { lds_per_cu_bytes: u32, lds_alloc_granule: u32, simds_per_cu: u32, max_waves_per_simd: u32 } {
     if (parseArchName(mcpu)) |id| {
         const s = specFor(id);
         return .{
             .lds_per_cu_bytes = s.lds_per_cu_bytes,
+            .lds_alloc_granule = s.lds_alloc_granule,
             .simds_per_cu = s.simds_per_cu,
             .max_waves_per_simd = s.max_waves_per_simd,
         };
     }
-    return .{ .lds_per_cu_bytes = 65536, .simds_per_cu = 2, .max_waves_per_simd = 16 };
+    return .{ .lds_per_cu_bytes = 65536, .lds_alloc_granule = 1024, .simds_per_cu = 2, .max_waves_per_simd = 16 };
 }

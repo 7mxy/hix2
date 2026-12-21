@@ -893,7 +893,7 @@ __device__ __forceinline__ void hix2_qwen4_gdn_rec_norm_gate_fwht_impl(
         const bool last = (ticket + 1u == total_ctas);
         if (last) {
             __atomic_store_n(ctr, 0u, __ATOMIC_RELAXED);
-        #if defined(HIX2_RDNA2) || defined(HIX2_RDNA3)
+        #if defined(HIX2_RDNA1) || defined(HIX2_RDNA2) || defined(HIX2_RDNA3)
             asm volatile("buffer_gl1_inv\n\ts_waitcnt vmcnt(0)" ::: "memory");
         #endif
         }
@@ -902,7 +902,7 @@ __device__ __forceinline__ void hix2_qwen4_gdn_rec_norm_gate_fwht_impl(
     __syncthreads();
     if (s_is_last == 0u) return;
 
-#if defined(HIX2_RDNA2) || defined(HIX2_RDNA3)
+#if defined(HIX2_RDNA1) || defined(HIX2_RDNA2) || defined(HIX2_RDNA3)
     asm volatile("buffer_gl0_inv\n\ts_waitcnt vmcnt(0)" ::: "memory");
 #else
     __threadfence();

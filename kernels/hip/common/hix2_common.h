@@ -134,7 +134,14 @@ __device__ __forceinline__ uint32_t hix2_v_perm_u32(uint32_t src0, uint32_t src1
 }
 
 __device__ __forceinline__ float hix2_dot2_u32(uint32_t a, uint32_t b, float acc) {
+#if defined(__gfx1010__)
+    float a0, a1, b0, b1;
+    hix2_unpack_h2_word(a, a0, a1);
+    hix2_unpack_h2_word(b, b0, b1);
+    return fmaf(a1, b1, fmaf(a0, b0, acc));
+#else
     return __builtin_amdgcn_fdot2(hix2_as_v2h(a), hix2_as_v2h(b), acc, false);
+#endif
 }
 
 __device__ __forceinline__ uint32_t hix2_readfirst_u32(uint32_t v) {

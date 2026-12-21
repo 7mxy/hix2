@@ -253,6 +253,7 @@ pub fn calcWave32OccupancyForMcpu(mcpu: []const u8, vgprs: u32) Wave32Occupancy 
 
 pub fn calcLdsOccupancyFromSpec(
     lds_per_cu_bytes: u32,
+    lds_alloc_granule: u32,
     simds_per_cu: u32,
     max_waves_per_simd: u32,
     lds_bytes: u32,
@@ -260,7 +261,9 @@ pub fn calcLdsOccupancyFromSpec(
 ) error{InvalidThreadCount}!u32 {
     if (threads_per_wg == 0) return error.InvalidThreadCount;
     if (lds_bytes == 0) return max_waves_per_simd;
-    const blocks_per_cu = lds_per_cu_bytes / lds_bytes;
+    const gran = @max(@as(u32, 1), lds_alloc_granule);
+    const alloc_lds = ((lds_bytes + gran - 1) / gran) * gran;
+    const blocks_per_cu = lds_per_cu_bytes / alloc_lds;
     if (blocks_per_cu == 0) return 0;
     const waves_per_wg = (threads_per_wg + 31) / 32;
     const waves_per_simd = (blocks_per_cu * waves_per_wg + simds_per_cu - 1) / simds_per_cu;
@@ -270,6 +273,7 @@ pub fn calcLdsOccupancyFromSpec(
 pub fn calcLdsOccupancy(target: TargetSpec, lds_bytes: u32, threads_per_wg: u32) error{InvalidThreadCount}!u32 {
     return calcLdsOccupancyFromSpec(
         target.lds_per_cu_bytes,
+        target.lds_alloc_granule,
         target.simds_per_cu,
         target.max_waves_per_simd,
         lds_bytes,
@@ -281,6 +285,7 @@ pub fn calcLdsOccupancyForMcpu(mcpu: []const u8, lds_bytes: u32, threads_per_wg:
     const spec = targets.ldsCuSpec(mcpu);
     return calcLdsOccupancyFromSpec(
         spec.lds_per_cu_bytes,
+        spec.lds_alloc_granule,
         spec.simds_per_cu,
         spec.max_waves_per_simd,
         lds_bytes,
@@ -594,7 +599,9 @@ pub fn solveSchedule(
     const waves_per_block = threads / target.wave_size;
     const waves_per_cu_cap = occ.waves_per_simd * target.simds_per_cu;
     const max_blocks_by_waves = @max(@as(u32, 1), waves_per_cu_cap / waves_per_block);
-    const max_blocks_by_lds = @max(@as(u32, 1), target.lds_per_cu_bytes / lds.lds_bytes);
+    const lds_gran = @max(@as(u32, 1), target.lds_alloc_granule);
+    const alloc_lds = ((lds.lds_bytes + lds_gran - 1) / lds_gran) * lds_gran;
+    const max_blocks_by_lds = @max(@as(u32, 1), target.lds_per_cu_bytes / alloc_lds);
     const max_blocks_per_cu = @min(max_blocks_by_waves, max_blocks_by_lds);
 
     const min_blocks: u32 = if (opts.min_blocks_hint) |h|
@@ -1207,8 +1214,9 @@ pub fn enumerateQuantCandidates(
         enumerated += 1;
         if (op == .hi4 and !target.has_dot8_i4) continue;
 
-        const threads = if (target.family != .rdna2 and def.threads_rdna3 != 0) def.threads_rdna3 else def.threads;
-        const lds_bytes = if (target.family != .rdna2 and def.lds_rdna3_bytes != 0) def.lds_rdna3_bytes else def.lds_bytes;
+        const is_rdna34 = (target.family == .rdna3 or target.family == .rdna4);
+        const threads = if (is_rdna34 and def.threads_rdna3 != 0) def.threads_rdna3 else def.threads;
+        const lds_bytes = if (is_rdna34 and def.lds_rdna3_bytes != 0) def.lds_rdna3_bytes else def.lds_bytes;
         const dtype: Dtype = if (def.decoder.scheme == .i4 or def.decoder.scheme == .mxfp4)
             .i4
         else if ((def.decoder.scheme == .hi2_v4 or def.decoder.scheme == .mxfp8) and !def.decoder.use_sdot4)
@@ -1252,10 +1260,12 @@ pub fn enumerateQuantCandidates(
 
         const waves_per_cu_cap = occ.waves_per_simd * target.simds_per_cu;
         const max_blocks_by_waves = @max(@as(u32, 1), waves_per_cu_cap / waves);
-        const max_blocks_by_lds = if (lds_bytes == 0)
+        const lds_gran = @max(@as(u32, 1), target.lds_alloc_granule);
+        const alloc_lds = if (lds_bytes == 0) 0 else ((lds_bytes + lds_gran - 1) / lds_gran) * lds_gran;
+        const max_blocks_by_lds = if (alloc_lds == 0)
             max_blocks_by_waves
         else
-            @max(@as(u32, 1), target.lds_per_cu_bytes / lds_bytes);
+            @max(@as(u32, 1), target.lds_per_cu_bytes / alloc_lds);
         const max_blocks_per_cu = @min(max_blocks_by_waves, max_blocks_by_lds);
         const min_blocks_per_cu: u32 = if (max_blocks_per_cu >= 2 and occ.vgpr_alloc <= 128 and lds_bytes <= 32768) 2 else 1;
         const waves_needed_per_simd = @max(@as(u32, 1), (min_blocks_per_cu * waves + target.simds_per_cu - 1) / target.simds_per_cu);
@@ -1391,10 +1401,12 @@ pub fn maxResidentCtasForStage(
     const occ = calcWave32Occupancy(target, vgprs);
     const waves_per_cu = occ.waves_per_simd * target.simds_per_cu;
     const ctas_by_waves = waves_per_cu / @max(@as(u32, 1), block_waves);
-    const ctas_by_lds = if (lds_bytes == 0)
+    const lds_gran = @max(@as(u32, 1), target.lds_alloc_granule);
+    const alloc_lds = if (lds_bytes == 0) 0 else ((lds_bytes + lds_gran - 1) / lds_gran) * lds_gran;
+    const ctas_by_lds = if (alloc_lds == 0)
         ctas_by_waves
     else
-        target.lds_per_cu_bytes / lds_bytes;
+        target.lds_per_cu_bytes / alloc_lds;
     const ctas_per_cu = @min(ctas_by_waves, ctas_by_lds);
     return ctas_per_cu * cus;
 }

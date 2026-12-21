@@ -709,19 +709,33 @@ pub fn main(init: std.process.Init) !u8 {
 // Unit tests
 // ===========================================================================
 
-test "all 8 canonical RDNA targets and vgprFileSpec aliases" {
-    try std.testing.expectEqual(@as(usize, 8), targets.ALL_TARGETS.len);
+test "all 11 canonical RDNA targets and vgprFileSpec aliases" {
+    try std.testing.expectEqual(@as(usize, 11), targets.ALL_TARGETS.len);
     for (targets.ALL_TARGETS) |t| {
         try std.testing.expectEqual(@as(u32, 32), t.wave_size);
         try std.testing.expectEqual(@as(u32, 2), t.simds_per_cu);
         try std.testing.expectEqual(@as(u32, 32), t.lds_banks);
         try std.testing.expectEqual(@as(u32, 65536), t.lds_per_cu_bytes);
-        try std.testing.expect(t.has_dot2_f16 and t.has_dot4_i8);
+        if (t.id == .gfx1010) {
+            try std.testing.expect(!t.has_dot2_f16 and !t.has_dot4_i8);
+        } else {
+            try std.testing.expect(t.has_dot2_f16 and t.has_dot4_i8);
+        }
         try std.testing.expect(t.vcn.has_hw_jpeg);
         try std.testing.expectEqual(@as(u32, 256), t.vcn.y_pitch_align_bytes);
         try std.testing.expectEqual(@as(u32, 16), t.vcn.height_align_px);
         try std.testing.expectEqual(@as(u32, 16384), t.vcn.max_surface_dim);
     }
+    try std.testing.expectEqual(targets.ArchId.gfx1011, targets.parseArchName("gfx1011").?);
+    try std.testing.expectEqual(targets.ArchId.gfx1010, targets.parseArchName("gfx1010").?);
+    try std.testing.expectEqual(targets.ArchId.gfx1012, targets.parseArchName("gfx1012").?);
+    const rdna1 = targets.specFor(.gfx1011);
+    try std.testing.expectEqual(targets.ArchFamily.rdna1, rdna1.family);
+    try std.testing.expectEqual(@as(u32, 36), rdna1.default_cus);
+    try std.testing.expectEqual(@as(u32, 20), rdna1.max_waves_per_simd);
+    try std.testing.expectEqual(@as(u32, 512), rdna1.lds_alloc_granule);
+    try std.testing.expectEqual(@as(u32, 0), rdna1.l3_infinity_cache_mb);
+    try std.testing.expect(!rdna1.has_dot8_i4);
     try std.testing.expectEqual(targets.ArchId.gfx1030, targets.parseArchName("gfx1032:xnack-").?);
     try std.testing.expectEqual(targets.ArchId.gfx1101, targets.parseArchName("gfx1102").?);
     const navi33 = targets.vgprFileSpec("gfx1102");
@@ -734,6 +748,22 @@ test "all 8 canonical RDNA targets and vgprFileSpec aliases" {
 }
 
 test "wave32 VGPR occupancy, LDS occupancy, and cliff headroom match check_isa tables" {
+    for ([_][]const u8{ "gfx1010", "gfx1011", "gfx1012" }) |arch| {
+        const o4 = planner.calcWave32OccupancyForMcpu(arch, 4);
+        try std.testing.expectEqual(@as(u32, 16), o4.vgpr_alloc);
+        try std.testing.expectEqual(@as(u32, 20), o4.waves_per_simd);
+        const o48 = planner.calcWave32OccupancyForMcpu(arch, 48);
+        try std.testing.expectEqual(@as(u32, 48), o48.vgpr_alloc);
+        try std.testing.expectEqual(@as(u32, 20), o48.waves_per_simd);
+        const o64 = planner.calcWave32OccupancyForMcpu(arch, 64);
+        try std.testing.expectEqual(@as(u32, 64), o64.vgpr_alloc);
+        try std.testing.expectEqual(@as(u32, 16), o64.waves_per_simd);
+    }
+    try std.testing.expectEqual(@as(u32, 20), try planner.calcLdsOccupancyForMcpu("gfx1011", 0, 256));
+    // 512 B LDS granule on RDNA1 vs 1024 B on RDNA2: 4608 B -> 14 blocks/CU (gfx1011) vs 12 blocks/CU (gfx1030).
+    try std.testing.expectEqual(@as(u32, 14), try planner.calcLdsOccupancyForMcpu("gfx1011", 4608, 64));
+    try std.testing.expectEqual(@as(u32, 12), try planner.calcLdsOccupancyForMcpu("gfx1030", 4608, 64));
+
     for ([_][]const u8{ "gfx1030", "gfx1031", "gfx1032", "gfx1102", "gfx1150" }) |arch| {
         const o4 = planner.calcWave32OccupancyForMcpu(arch, 4);
         try std.testing.expectEqual(@as(u32, 16), o4.vgpr_alloc);

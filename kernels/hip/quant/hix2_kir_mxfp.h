@@ -151,7 +151,7 @@ __device__ __forceinline__ void mxfp_store_out(
 __device__ __forceinline__ void mxfp_atomic_add_f32(G_PTR(float) addr, float val) {
 #if defined(HIX2_RDNA3)
     __builtin_amdgcn_global_atomic_fadd_f32(addr, val);
-#elif defined(HIX2_RDNA2)
+#elif defined(HIX2_RDNA1) || defined(HIX2_RDNA2)
     G_PTR(uint32_t) uaddr = reinterpret_cast<G_PTR(uint32_t)>(addr);
     uint32_t expected = __atomic_load_n(uaddr, __ATOMIC_RELAXED);
     while (true) {

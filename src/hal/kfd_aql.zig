@@ -1,6 +1,7 @@
 const std = @import("std");
 const linux = std.os.linux;
 const build_options = @import("build_options");
+const BLIT_COPY_RDNA1_HSACO: []const u8 = @embedFile("blit_copy_rdna1_hsaco");
 const BLIT_COPY_RDNA2_HSACO: []const u8 = @embedFile("blit_copy_rdna2_hsaco");
 const BLIT_COPY_RDNA3_HSACO: []const u8 = @embedFile("blit_copy_rdna3_hsaco");
 const BLIT_HALF_BYTES: usize = 16 * 1024 * 1024;
@@ -2290,8 +2291,10 @@ pub const KfdAql = struct {
         if (self.devs[dev].blit_kernel != null and self.devs[dev].blit_batch_kernel != null) return;
         const blit_bytes = if (self.devs[dev].topo.gfx_target >= 110000)
             BLIT_COPY_RDNA3_HSACO
+        else if (self.devs[dev].topo.gfx_target >= 100300)
+            BLIT_COPY_RDNA2_HSACO
         else
-            BLIT_COPY_RDNA2_HSACO;
+            BLIT_COPY_RDNA1_HSACO;
         if (blit_bytes.len == 0) return error.Unsupported;
 
         const q = try self.createQueueInternal(dev, .normal);

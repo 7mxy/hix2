@@ -4,6 +4,14 @@
 
 static constexpr uint32_t kP2pThreads = 256u;
 
+__device__ __forceinline__ void p2p_barrier_cache_inv() {
+#if defined(HIX2_RDNA1) || defined(HIX2_RDNA2)
+    asm volatile("buffer_gl1_inv\n\tbuffer_gl0_inv\n\ts_dcache_inv\n\ts_waitcnt vmcnt(0) lgkmcnt(0)" ::: "memory");
+#else
+    asm volatile("buffer_gl0_inv\n\ts_waitcnt vmcnt(0)" ::: "memory");
+#endif
+}
+
 __device__ __forceinline__ bool p2p_barrier_sync(
     G_CPTR(Hix2P2pState) ps,
     uint32_t seq,
@@ -29,9 +37,9 @@ __device__ __forceinline__ bool p2p_barrier_sync(
             if (hix2_p2p_wait_peers_fast<false>(ps, rank, world, seq)) {
                 s_abort = 1u;
             }
-            asm volatile("buffer_gl0_inv" ::: "memory");
         }
         __syncthreads();
+        p2p_barrier_cache_inv();
         return s_abort != 0u;
     }
 
@@ -71,7 +79,6 @@ __device__ __forceinline__ bool p2p_barrier_sync(
             }
             // Local release flag on separate cacheline (byte offset 64+4*p) wakes all other CTAs.
             __hip_atomic_store(&arrive_p[16u + p], seq, __ATOMIC_RELAXED, __HIP_MEMORY_SCOPE_AGENT);
-            asm volatile("buffer_gl0_inv" ::: "memory");
         } else {
             uint32_t bar_iter = 0u;
             while (hix2_p2p_before(__hip_atomic_load(&arrive_p[16u + p], __ATOMIC_RELAXED, __HIP_MEMORY_SCOPE_AGENT), seq)) {
@@ -81,13 +88,13 @@ __device__ __forceinline__ bool p2p_barrier_sync(
                     break;
                 }
             }
-            asm volatile("buffer_gl0_inv" ::: "memory");
             if (s_abort == 0u && !hix2_p2p_before(__hip_atomic_load(&arrive_p[32u + p], __ATOMIC_RELAXED, __HIP_MEMORY_SCOPE_AGENT), seq)) {
                 s_abort = 1u;
             }
         }
     }
     __syncthreads();
+    p2p_barrier_cache_inv();
     return s_abort != 0u;
 }
 

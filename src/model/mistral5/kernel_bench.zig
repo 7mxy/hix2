@@ -888,6 +888,455 @@ pub fn runBenchMistral5Kernels(
         }
     }
 
+    // -----------------------------------------------------------------------
+    // 5) Decode & MTP Kernels (m=1..8, exact TP=4 shapes)
+    // -----------------------------------------------------------------------
+    try out.print("\n[5. Decode & MTP Kernels (m=1..8)]\n", .{});
+    {
+        const mark = arena.mark();
+        defer arena.reset(mark);
+
+        const max_m: u32 = 8;
+        const max_pairs: u32 = max_m * M5Tp4.top_k;
+        const n_streams: u32 = 4;
+        const vocab_loc: u32 = 32768;
+
+        // 5a) Dense HI2 v6 cid=18 SoA GEMV (4096x3072, 3072x3072, 768x3072) & Grouped MoE (w1: 1024x768, w2: 768x1024)
+        const d4096_blob = try fillSyntheticSoaBlob(allocator, 1, 4096, M5Tp4.h, 18, 30, 601);
+        defer allocator.free(d4096_blob);
+        const d4096_up = try uploadHi2Descs(allocator, device, &arena, d4096_blob);
+
+        const d3072_blob = try fillSyntheticSoaBlob(allocator, 1, M5Tp4.h, M5Tp4.h, 18, 30, 602);
+        defer allocator.free(d3072_blob);
+        const d3072_up = try uploadHi2Descs(allocator, device, &arena, d3072_blob);
+
+        const w1_blob = try fillSyntheticSoaBlob(allocator, M5Tp4.n_exp, M5Tp4.e_hid_loc, M5Tp4.l_lat, 18, 30, 603);
+        defer allocator.free(w1_blob);
+        const w1_up = try uploadHi2Descs(allocator, device, &arena, w1_blob);
+
+        const w2_blob = try fillSyntheticSoaBlob(allocator, M5Tp4.n_exp, M5Tp4.l_lat, M5Tp4.e_hid_loc, 18, 30, 604);
+        defer allocator.free(w2_blob);
+        const w2_up = try uploadHi2Descs(allocator, device, &arena, w2_blob);
+
+        const rids_d = try arena.alloc(max_pairs * 4, 256);
+        const rwts_d = try arena.alloc(max_pairs * 4, 256);
+        const grp_d = try arena.alloc(max_pairs * @sizeOf(abi.Hix2MoeUniqueGroup), 256);
+        const nuniq_d = try arena.alloc(16, 256);
+        const xi8_d = try arena.alloc(max_pairs * M5Tp4.h, 256);
+        const xsc_d = try arena.alloc(max_pairs * 4, 256);
+        const gout_d = try arena.alloc(max_pairs * 4096 * 2, 256);
+        const moe_w1_d = try arena.alloc(max_pairs * M5Tp4.e_hid_loc * 2, 256);
+        const moe_w2_d = try arena.alloc(max_pairs * M5Tp4.l_lat * 2, 256);
+        const moe_red_d = try arena.alloc(max_m * M5Tp4.l_lat * 2, 256);
+
+        {
+            const tmp_r = try allocator.alloc(u32, max_pairs);
+            defer allocator.free(tmp_r);
+            var rng: u64 = 0xD1B54A32D192ED03;
+            for (0..max_m) |t| {
+                for (0..M5Tp4.top_k) |ki| {
+                    rng = rng *% 6364136223846793005 +% 1442695040888963407;
+                    tmp_r[t * M5Tp4.top_k + ki] = @intCast(((rng >> 32) +% ki * 41) % M5Tp4.n_exp);
+                }
+            }
+            try device.copyH2D(arena.buf, rids_d.offset, std.mem.sliceAsBytes(tmp_r));
+        }
+
+        const p4096_blob = try fillSyntheticSoaBlob(allocator, 1, 4096, M5Tp4.h, 23, 64, 611);
+        defer allocator.free(p4096_blob);
+        const p4096_up = try uploadHi2Descs(allocator, device, &arena, p4096_blob);
+
+        const p3072_blob = try fillSyntheticSoaBlob(allocator, 1, M5Tp4.h, M5Tp4.h, 23, 64, 612);
+        defer allocator.free(p3072_blob);
+        const p3072_up = try uploadHi2Descs(allocator, device, &arena, p3072_blob);
+
+        const gemv_shapes = [_]struct { label: []const u8, desc_va: u64, rows: u32, is_plain8: bool }{
+            .{ .label = "cid18 4096x3072", .desc_va = d4096_up.desc_va, .rows = 4096, .is_plain8 = false },
+            .{ .label = "cid18 3072x3072", .desc_va = d3072_up.desc_va, .rows = 3072, .is_plain8 = false },
+            .{ .label = "plain8 4096x3072", .desc_va = p4096_up.desc_va, .rows = 4096, .is_plain8 = true },
+            .{ .label = "plain8 3072x3072", .desc_va = p3072_up.desc_va, .rows = 3072, .is_plain8 = true },
+        };
+        for (gemv_shapes) |gs| {
+            for ([_]u32{ 1, 2, 4, 8 }) |m| {
+                const dv = abi.Hix2V5GemvA8Args{
+                    .x_i8_va = xi8_d.va,
+                    .x_sc_va = xsc_d.va,
+                    .desc_va = gs.desc_va,
+                    .router_ids_va = 0,
+                    .out_va = gout_d.va,
+                    .m_tokens = m,
+                    .out_stride = gs.rows,
+                    .expert_mod = 1,
+                    .x_src_div = 1,
+                    .out_f32 = 0,
+                    .use_slc = 1,
+                };
+                const kern = if (m == 1) k.v6_gemv_a8_cta_sk4.? else if (m <= 4) k.v6_gemv_a8_m4.? else k.v6_gemv_a8_m8.?;
+                const st = try benchKernelList(device, q, sig, &pool, sys_freq, iters, &.{.{
+                    .kern = kern,
+                    .grid = .{ (gs.rows + 15) / 16, 1, 1 },
+                    .block = .{ 128, 1, 1 },
+                    .args_bytes = std.mem.asBytes(&dv),
+                }});
+                var eb: [64]u8 = undefined;
+                try printLine(out, try std.fmt.bufPrint(&eb, "v6_gemv {s} m={d}", .{ gs.label, m }), st, "");
+                if (!gs.is_plain8) {
+                    if (k.v6_gemv_a8_cid18_soa_m4) |kc4| {
+                        const kspec = if (m <= 4) kc4 else k.v6_gemv_a8_cid18_soa_m8.?;
+                        const st_sp = try benchKernelList(device, q, sig, &pool, sys_freq, iters, &.{.{
+                            .kern = kspec,
+                            .grid = .{ (gs.rows + 15) / 16, 1, 1 },
+                            .block = .{ 128, 1, 1 },
+                            .args_bytes = std.mem.asBytes(&dv),
+                        }});
+                        try printLine(out, try std.fmt.bufPrint(&eb, "cid18_soa {s} m={d}", .{ gs.label, m }), st_sp, "");
+                    }
+                } else {
+                    if (k.v6_gemv_a8_plain8_soa_m4) |kp4| {
+                        const kspec = if (m <= 4) kp4 else k.v6_gemv_a8_plain8_soa_m8.?;
+                        const st_sp = try benchKernelList(device, q, sig, &pool, sys_freq, iters, &.{.{
+                            .kern = kspec,
+                            .grid = .{ (gs.rows + 15) / 16, 1, 1 },
+                            .block = .{ 128, 1, 1 },
+                            .args_bytes = std.mem.asBytes(&dv),
+                        }});
+                        try printLine(out, try std.fmt.bufPrint(&eb, "plain8_soa {s} m={d}", .{ gs.label, m }), st_sp, "");
+                    }
+                }
+            }
+        }
+
+        for ([_]u32{ 1, 2, 4, 8 }) |m| {
+            const pairs = m * M5Tp4.top_k;
+            const ga = abi.Hix2Qwen4MoeGroupSmallMArgs{
+                .router_ids_va = rids_d.va,
+                .groups_va = grp_d.va,
+                .num_uniq_va = nuniq_d.va,
+                .pairs = pairs,
+                .top_k = M5Tp4.top_k,
+                .expert_mod = M5Tp4.n_exp,
+                .pad = 2,
+            };
+            const g1 = abi.Hix2V5GemvA8GroupedArgs{
+                .x_i8_va = xi8_d.va, .x_sc_va = xsc_d.va, .desc_va = w1_up.desc_va,
+                .groups_va = grp_d.va, .num_uniq_va = nuniq_d.va, .out_va = moe_w1_d.va,
+                .out_stride = M5Tp4.e_hid_loc, .out_f32 = 0, .use_slc = 1, .x_is_pid = 0,
+            };
+            const fq = abi.Hix2FwhtQuantI8Args{
+                .x_va = moe_w1_d.va, .inv_col_scale_va = 0, .experts_desc_va = 0, .router_ids_va = 0,
+                .out_i8_va = xi8_d.va, .out_sc_va = xsc_d.va, .n_rows = pairs,
+                .x_src_div = 1, .expert_mod = 0, .k_cols = M5Tp4.e_hid_loc, .rot_in = 128,
+                .swiglu_mode = 0, .gate_cap = 16.0, .up_cap = 0.0, .col_off = 0, .seed = 0,
+            };
+            const g2 = abi.Hix2V5GemvA8GroupedArgs{
+                .x_i8_va = xi8_d.va, .x_sc_va = xsc_d.va, .desc_va = w2_up.desc_va,
+                .groups_va = grp_d.va, .num_uniq_va = nuniq_d.va, .out_va = moe_w2_d.va,
+                .out_stride = M5Tp4.l_lat, .out_f32 = 0, .use_slc = 1, .x_is_pid = 1,
+            };
+            const red = abi.Hix2Mistral5MoeReduceArgs{
+                .slot_out_va = moe_w2_d.va, .weights_va = rwts_d.va, .out_va = moe_red_d.va,
+                .m_tokens = m, .top_k = M5Tp4.top_k, .dim = M5Tp4.l_lat, .mul_weights = 1,
+            };
+            const st_w1 = try benchKernelList(device, q, sig, &pool, sys_freq, iters, &.{
+                .{ .kern = k.qwen4_moe_group_small_m.?, .grid = .{ 1, 1, 1 }, .block = .{ 64, 1, 1 }, .args_bytes = std.mem.asBytes(&ga) },
+                .{ .kern = k.v6_gemv_a8_grouped.?, .grid = .{ (M5Tp4.e_hid_loc + 15) / 16, pairs, 1 }, .block = .{ 128, 1, 1 }, .args_bytes = std.mem.asBytes(&g1) },
+            });
+            const st_all = try benchKernelList(device, q, sig, &pool, sys_freq, iters, &.{
+                .{ .kern = k.qwen4_moe_group_small_m.?, .grid = .{ 1, 1, 1 }, .block = .{ 64, 1, 1 }, .args_bytes = std.mem.asBytes(&ga) },
+                .{ .kern = k.v6_gemv_a8_grouped.?, .grid = .{ (M5Tp4.e_hid_loc + 15) / 16, pairs, 1 }, .block = .{ 128, 1, 1 }, .args_bytes = std.mem.asBytes(&g1) },
+                .{ .kern = k.clamped_relu2_fwht, .grid = .{ pairs, 1, 1 }, .block = .{ 256, 1, 1 }, .args_bytes = std.mem.asBytes(&fq) },
+                .{ .kern = k.v6_gemv_a8_grouped.?, .grid = .{ (M5Tp4.l_lat + 15) / 16, pairs, 1 }, .block = .{ 128, 1, 1 }, .args_bytes = std.mem.asBytes(&g2) },
+                .{ .kern = k.moe_weighted_reduce, .grid = .{ m, (M5Tp4.l_lat + 255) / 256, 1 }, .block = .{ 256, 1, 1 }, .args_bytes = std.mem.asBytes(&red) },
+            });
+            var eb: [64]u8 = undefined;
+            try printLine(out, try std.fmt.bufPrint(&eb, "moe_grouped cid18 w1  m={d}", .{m}), st_w1, "");
+            try printLine(out, try std.fmt.bufPrint(&eb, "moe_grouped cid18 all m={d}", .{m}), st_all, "");
+            if (k.v6_gemv_a8_cid18_soa_grouped) |kcg| {
+                const st_w1_sp = try benchKernelList(device, q, sig, &pool, sys_freq, iters, &.{
+                    .{ .kern = k.qwen4_moe_group_small_m.?, .grid = .{ 1, 1, 1 }, .block = .{ 64, 1, 1 }, .args_bytes = std.mem.asBytes(&ga) },
+                    .{ .kern = kcg, .grid = .{ (M5Tp4.e_hid_loc + 15) / 16, pairs, 1 }, .block = .{ 128, 1, 1 }, .args_bytes = std.mem.asBytes(&g1) },
+                });
+                const st_all_sp = try benchKernelList(device, q, sig, &pool, sys_freq, iters, &.{
+                    .{ .kern = k.qwen4_moe_group_small_m.?, .grid = .{ 1, 1, 1 }, .block = .{ 64, 1, 1 }, .args_bytes = std.mem.asBytes(&ga) },
+                    .{ .kern = kcg, .grid = .{ (M5Tp4.e_hid_loc + 15) / 16, pairs, 1 }, .block = .{ 128, 1, 1 }, .args_bytes = std.mem.asBytes(&g1) },
+                    .{ .kern = k.clamped_relu2_fwht, .grid = .{ pairs, 1, 1 }, .block = .{ 256, 1, 1 }, .args_bytes = std.mem.asBytes(&fq) },
+                    .{ .kern = kcg, .grid = .{ (M5Tp4.l_lat + 15) / 16, pairs, 1 }, .block = .{ 128, 1, 1 }, .args_bytes = std.mem.asBytes(&g2) },
+                    .{ .kern = k.moe_weighted_reduce, .grid = .{ m, (M5Tp4.l_lat + 255) / 256, 1 }, .block = .{ 256, 1, 1 }, .args_bytes = std.mem.asBytes(&red) },
+                });
+                try printLine(out, try std.fmt.bufPrint(&eb, "moe_cid18_128 w1      m={d}", .{m}), st_w1_sp, "");
+                try printLine(out, try std.fmt.bufPrint(&eb, "moe_cid18_128 all     m={d}", .{m}), st_all_sp, "");
+            }
+        }
+
+        // 5b) Wide Residual + RMSNorm + FWHT Quant + WideWrite
+        const streams_d = try arena.alloc(max_m * n_streams * M5Tp4.h * 2, 256);
+        const rlog_d = try arena.alloc(max_m * n_streams * 4, 256);
+        const nw_d = try arena.alloc(M5Tp4.h * 2, 256);
+        const norm_out_d = try arena.alloc(max_m * M5Tp4.h * 2, 256);
+        const y0_d = try arena.alloc(max_m * M5Tp4.h * 2, 256);
+        const y1_d = try arena.alloc(max_m * M5Tp4.h * 2, 256);
+        const retl_d = try arena.alloc(max_m * n_streams * 4, 256);
+        const wlog_d = try arena.alloc(max_m * n_streams * 4, 256);
+
+        for ([_]u32{ 1, 2, 4, 8 }) |m| {
+            const wr_a = abi.Hix2Mistral5WideReadNormArgs{
+                .streams_va = streams_d.va, .read_logit_va = rlog_d.va, .norm_w_va = nw_d.va,
+                .out_va = norm_out_d.va, .m_tokens = m, .hidden_size = M5Tp4.h, .num_streams = n_streams, .eps = 1e-5,
+            };
+            const fq_a = abi.Hix2FwhtQuantI8Args{
+                .x_va = norm_out_d.va, .inv_col_scale_va = 0, .experts_desc_va = 0, .router_ids_va = 0,
+                .out_i8_va = xi8_d.va, .out_sc_va = xsc_d.va, .n_rows = m,
+                .x_src_div = 1, .expert_mod = 0, .k_cols = M5Tp4.h, .rot_in = 128,
+                .swiglu_mode = 0, .gate_cap = 0.0, .up_cap = 0.0, .col_off = 0, .seed = 0,
+            };
+            const ww_a = abi.Hix2Mistral5WideWriteArgs{
+                .streams_va = streams_d.va, .y0_va = y0_d.va, .y1_va = y1_d.va,
+                .ret_logit_va = retl_d.va, .write_logit_va = wlog_d.va,
+                .m_tokens = m, .hidden_size = M5Tp4.h, .num_streams = n_streams, .max_forget = 0.0,
+            };
+            const fq_grid: u32 = if (m > 1) (m + 1) / 2 else m;
+            const st_wr = try benchKernelList(device, q, sig, &pool, sys_freq, iters, &.{
+                .{ .kern = k.wide_read_rmsnorm, .grid = .{ m, 1, 1 }, .block = .{ 256, 1, 1 }, .args_bytes = std.mem.asBytes(&wr_a) },
+                .{ .kern = if (m > 1) k.v5_fwht_quant_multirow.? else k.v5_fwht_quant.?, .grid = .{ fq_grid, 1, 1 }, .block = .{ 256, 1, 1 }, .args_bytes = std.mem.asBytes(&fq_a) },
+            });
+            const st_ww = try benchKernelList(device, q, sig, &pool, sys_freq, iters, &.{.{
+                .kern = k.wide_write, .grid = .{ m, (M5Tp4.h + 255) / 256, 1 }, .block = .{ 256, 1, 1 }, .args_bytes = std.mem.asBytes(&ww_a),
+            }});
+            const wrf_a = abi.Hix2Mistral5WideReadNormFwhtArgs{
+                .streams_va = streams_d.va, .read_logit_va = rlog_d.va, .norm_w_va = nw_d.va,
+                .out_f16_va = 0, .out_i8_va = xi8_d.va, .out_sc_va = xsc_d.va,
+                .m_tokens = m, .hidden_size = M5Tp4.h, .num_streams = n_streams,
+                .col_off = 0, .seed = 0, .eps = 1e-5,
+            };
+            const st_wrf = try benchKernelList(device, q, sig, &pool, sys_freq, iters, &.{.{
+                .kern = k.wide_read_rmsnorm_fwht, .grid = .{ m, 1, 1 }, .block = .{ 256, 1, 1 }, .args_bytes = std.mem.asBytes(&wrf_a),
+            }});
+            const st_ww4 = try benchKernelList(device, q, sig, &pool, sys_freq, iters, &.{.{
+                .kern = k.wide_write_v4, .grid = .{ m, (M5Tp4.h / 8 + 255) / 256, 1 }, .block = .{ 256, 1, 1 }, .args_bytes = std.mem.asBytes(&ww_a),
+            }});
+            var eb: [64]u8 = undefined;
+            try printLine(out, try std.fmt.bufPrint(&eb, "wide_read_norm+fwht m={d}", .{m}), st_wr, "");
+            try printLine(out, try std.fmt.bufPrint(&eb, "wide_read_fused     m={d}", .{m}), st_wrf, "");
+            try printLine(out, try std.fmt.bufPrint(&eb, "wide_write          m={d}", .{m}), st_ww, "");
+            try printLine(out, try std.fmt.bufPrint(&eb, "wide_write_v4       m={d}", .{m}), st_ww4, "");
+        }
+
+        // 5c) GDP Step Decode (m=1, 2, 4 + banked m=2)
+        const q_ch = M5Tp4.gdp_heads * M5Tp4.gdp_dk;
+        const k_ch = M5Tp4.gdp_heads * M5Tp4.gdp_nhh * M5Tp4.gdp_dk;
+        const v_ch = M5Tp4.gdp_heads * M5Tp4.gdp_nhh * M5Tp4.gdp_dv;
+        const gq_d = try arena.alloc(max_m * q_ch * 2, 256);
+        const gk_d = try arena.alloc(max_m * k_ch * 2, 256);
+        const gv_d = try arena.alloc(max_m * v_ch * 2, 256);
+        const ga_d = try arena.alloc(max_m * M5Tp4.gdp_heads * 2, 256);
+        const gb_d = try arena.alloc(max_m * M5Tp4.gdp_heads * M5Tp4.gdp_nhh * 2, 256);
+        const gz_d = try arena.alloc(max_m * M5Tp4.gdp_heads * M5Tp4.gdp_dv * 2, 256);
+        const go_d = try arena.alloc(max_m * M5Tp4.gdp_heads * M5Tp4.gdp_dv * 2, 256);
+        const galog_d = try arena.alloc(M5Tp4.gdp_heads * 4, 256);
+        const gdtb_d = try arena.alloc(M5Tp4.gdp_heads * 4, 256);
+        const gnw_d = try arena.alloc(M5Tp4.gdp_heads * M5Tp4.gdp_dv * 2, 256);
+        const gdp_st_bytes: usize = M5Tp4.gdp_heads * M5Tp4.gdp_dv * M5Tp4.gdp_dk * 4;
+        var gst_seqs_d: [4]arena_mod.VramSlice = undefined;
+        for (0..4) |si| {
+            gst_seqs_d[si] = try arena.alloc(gdp_st_bytes, 256);
+        }
+        const gst_d = gst_seqs_d[0];
+
+        for ([_]u32{ 1, 2, 4 }) |m| {
+            const gs_a = abi.Hix2Mistral5GdpStepArgs{
+                .q_va = gq_d.va, .k_va = gk_d.va, .v_va = gv_d.va, .a_va = ga_d.va, .b_va = gb_d.va,
+                .a_log_va = galog_d.va, .dt_bias_va = gdtb_d.va, .z_va = gz_d.va, .norm_w_va = gnw_d.va,
+                .state_io_va = gst_d.va, .out_va = go_d.va, .m_tokens = m, .num_heads = M5Tp4.gdp_heads,
+                .l2_eps = 1e-6, .norm_eps = 1e-5, .q_scale = 1.0 / @sqrt(@as(f32, 128.0)), .update_state = 1,
+            };
+            const st_g = try benchKernelList(device, q, sig, &pool, sys_freq, iters, &.{.{
+                .kern = k.gdp_step, .grid = .{ M5Tp4.gdp_heads, 1, 1 }, .block = .{ 128, 1, 1 }, .args_bytes = std.mem.asBytes(&gs_a),
+            }});
+            var eb: [64]u8 = undefined;
+            try printLine(out, try std.fmt.bufPrint(&eb, "gdp_step_f32 dec    m={d}", .{m}), st_g, "");
+        }
+        {
+            var gsb_a = abi.Hix2Mistral5GdpStepBankedArgs{
+                .q_va = gq_d.va, .k_va = gk_d.va, .v_va = gv_d.va, .a_va = ga_d.va, .b_va = gb_d.va,
+                .a_log_va = galog_d.va, .dt_bias_va = gdtb_d.va, .z_va = gz_d.va, .norm_w_va = gnw_d.va,
+                .state_bank_vas = @splat(gst_d.va), .out_va = go_d.va,
+                .m_tokens = 2, .num_heads = M5Tp4.gdp_heads,
+                .l2_eps = 1e-6, .norm_eps = 1e-5, .q_scale = 1.0 / @sqrt(@as(f32, 128.0)),
+                .base_bank = 0, .num_banks = 2, .pad = 0,
+            };
+            const st_gb = try benchKernelList(device, q, sig, &pool, sys_freq, iters, &.{.{
+                .kern = k.gdp_step_banked, .grid = .{ M5Tp4.gdp_heads, 1, 1 }, .block = .{ 128, 1, 1 }, .args_bytes = std.mem.asBytes(&gsb_a),
+            }});
+            try printLine(out, "gdp_step_banked_f32 m=2", st_gb, "");
+
+            // Split-DV register-resident GDP: m=1, m=2 (banked), and batched c=4 (n_seqs=4, m=1)
+            const gyraw_d = try arena.alloc(max_m * M5Tp4.gdp_heads * 64 * 4, 256);
+            for ([_]u32{ 1, 2, 4 }) |m| {
+                var sp_a = abi.Hix2Mistral5GdpStepSplitArgs{
+                    .q_va = gq_d.va, .k_va = gk_d.va, .v_va = gv_d.va, .a_va = ga_d.va, .b_va = gb_d.va,
+                    .a_log_va = galog_d.va, .dt_bias_va = gdtb_d.va,
+                    .state_src_vas = @splat(0), .state_dst_vas = @splat(0), .y_raw_va = gyraw_d.va,
+                    .tok_offs = .{ 0, 1, 2, 3, 4, 5, 6, 7 }, .seq_ms = @splat(1),
+                    .n_seqs = m, .num_heads = M5Tp4.gdp_heads, .update_state = 1, .banked_mode = 0,
+                    .l2_eps = 1e-6, .q_scale = 1.0 / @sqrt(@as(f32, 128.0)),
+                };
+                for (0..m) |si| {
+                    sp_a.state_src_vas[si] = gst_seqs_d[si].va;
+                    sp_a.state_dst_vas[si * 2] = gst_seqs_d[si].va;
+                }
+                const gng_a = abi.Hix2Mistral5GdpNormGateArgs{
+                    .y_raw_va = gyraw_d.va, .z_va = gz_d.va, .norm_w_va = gnw_d.va, .out_va = go_d.va,
+                    .m_tokens = m, .num_heads = M5Tp4.gdp_heads, .norm_eps = 1e-5, .pad = 0,
+                };
+                const st_sp = try benchKernelList(device, q, sig, &pool, sys_freq, iters, &.{
+                    .{ .kern = k.gdp_step_split, .grid = .{ M5Tp4.gdp_heads, 16, m }, .block = .{ 128, 1, 1 }, .args_bytes = std.mem.asBytes(&sp_a) },
+                    .{ .kern = k.gdp_norm_gate, .grid = .{ (m + 3) / 4, M5Tp4.gdp_heads, 1 }, .block = .{ 128, 1, 1 }, .args_bytes = std.mem.asBytes(&gng_a) },
+                });
+                var eb: [64]u8 = undefined;
+                try printLine(out, try std.fmt.bufPrint(&eb, "gdp_step_split b=1x{d}", .{m}), st_sp, "");
+            }
+        }
+
+        // 5d) DSA MQA Decode SplitK (ctx=131072, topk=2048, m=1..8, fp16 & int8)
+        {
+            const max_ctx: u32 = 131072;
+            const n_blks: u32 = max_ctx / types.KV_BLOCK_SIZE;
+            const bt_d = try arena.alloc(n_blks * 4, 256);
+            {
+                const bt_h = try allocator.alloc(u32, n_blks);
+                defer allocator.free(bt_h);
+                for (0..n_blks) |bi| bt_h[bi] = @intCast((bi * 97 + 13) % n_blks);
+                try device.copyH2D(arena.buf, bt_d.offset, std.mem.sliceAsBytes(bt_h));
+            }
+            const dq_d = try arena.alloc(max_m * M5Tp4.dsa_qh * M5Tp4.dsa_hd * 2, 256);
+            const dtk_d = try arena.alloc(max_m * M5Tp4.dsa_topk * 4, 256);
+            {
+                const tmp_tk = try allocator.alloc(i32, max_m * M5Tp4.dsa_topk);
+                defer allocator.free(tmp_tk);
+                for (0..max_m) |mi| {
+                    for (0..M5Tp4.dsa_topk) |ki| tmp_tk[mi * M5Tp4.dsa_topk + ki] = @intCast((ki * 61 + mi * 7) % (max_ctx - max_m));
+                }
+                try device.copyH2D(arena.buf, dtk_d.offset, std.mem.sliceAsBytes(tmp_tk));
+            }
+            const dpart_d = try arena.alloc(max_m * M5Tp4.dsa_qh * 16 * M5Tp4.dsa_hd * 4, 256);
+            const dlse_d = try arena.alloc(max_m * M5Tp4.dsa_qh * 16 * 4, 256);
+            const dout_d = try arena.alloc(max_m * M5Tp4.dsa_qh * M5Tp4.dsa_hd * 2, 256);
+            const kc_f16 = try arena.alloc(@as(usize, n_blks) * types.kvPoolBlockBytes(.fp16, M5Tp4.dsa_hd), 256);
+            const vc_f16 = try arena.alloc(@as(usize, n_blks) * types.kvPoolBlockBytes(.fp16, M5Tp4.dsa_hd), 256);
+            const ikc_f16 = try arena.alloc(@as(usize, n_blks) * types.kvPoolBlockBytes(.fp16, M5Tp4.idx_hd), 256);
+            const kc_i8 = try arena.alloc(@as(usize, n_blks) * types.kvPoolBlockBytes(.int8_per32, M5Tp4.dsa_hd), 256);
+            const vc_i8 = try arena.alloc(@as(usize, n_blks) * types.kvPoolBlockBytes(.int8_per32, M5Tp4.dsa_hd), 256);
+            const ikc_i8 = try arena.alloc(@as(usize, n_blks) * types.kvPoolBlockBytes(.int8_per32, M5Tp4.idx_hd), 256);
+            const kin_tmp = try arena.alloc(1024 * M5Tp4.dsa_hd * 2, 256);
+            const vin_tmp = try arena.alloc(1024 * M5Tp4.dsa_hd * 2, 256);
+            const ikin_tmp = try arena.alloc(1024 * M5Tp4.idx_hd * 2, 256);
+            const attn_scale: f32 = 1.0 / @sqrt(@as(f32, @floatFromInt(M5Tp4.dsa_hd)));
+
+            const dmodes = [_]struct {
+                name: []const u8,
+                mode_u32: u32,
+                kc: u64,
+                vc: u64,
+                ikc: u64,
+                k_com: hal.KernelDesc,
+                k_dec: hal.KernelDesc,
+                k_dec4: hal.KernelDesc,
+            }{
+                .{ .name = "fp16", .mode_u32 = abi.HIX2_M5_KV_MODE_FP16, .kc = kc_f16.va, .vc = vc_f16.va, .ikc = ikc_f16.va, .k_com = k.dsa_kv_commit, .k_dec = k.dsa_mqa_decode_splitk, .k_dec4 = k.dsa_mqa_decode_4h },
+                .{ .name = "i8  ", .mode_u32 = abi.HIX2_M5_KV_MODE_INT8_PER32, .kc = kc_i8.va, .vc = vc_i8.va, .ikc = ikc_i8.va, .k_com = k.dsa_kv_commit_i8, .k_dec = k.dsa_mqa_decode_splitk_i8, .k_dec4 = k.dsa_mqa_decode_4h_i8 },
+            };
+            const dpart64_d = try arena.alloc(max_m * M5Tp4.dsa_qh * 64 * M5Tp4.dsa_hd * 4, 256);
+            const dlse64_d = try arena.alloc(max_m * M5Tp4.dsa_qh * 64 * 4, 256);
+            for (dmodes) |dm| {
+                var fpos: u32 = 0;
+                while (fpos < max_ctx) : (fpos += 1024) {
+                    const fill_a = abi.Hix2Mistral5DsaKvCommitArgs{
+                        .k_in_va = kin_tmp.va, .v_in_va = vin_tmp.va, .idx_k_in_va = ikin_tmp.va,
+                        .k_cache_va = dm.kc, .v_cache_va = dm.vc, .idx_k_cache_va = dm.ikc,
+                        .pos_ptr_va = 0, .block_table_va = bt_d.va, .ring_kv_va = 0, .res_va = 0,
+                        .m_tokens = 1024, .head_dim = M5Tp4.dsa_hd, .idx_dim = M5Tp4.idx_hd,
+                        .max_seq_len = max_ctx, .kv_mode = dm.mode_u32, .pos_imm = fpos,
+                    };
+                    try device.submitKernel(q, dm.k_com, .{ 1024, 1, 1 }, .{ 256, 1, 1 }, 0, std.mem.asBytes(&fill_a), null);
+                }
+                for ([_]u32{ 1, 2, 4, 8 }) |m| {
+                    const dec_a = abi.Hix2Mistral5DsaMqaDecodeArgs{
+                        .q_va = dq_d.va, .k_cache_va = dm.kc, .v_cache_va = dm.vc, .topk_ids_va = dtk_d.va,
+                        .pos_ptr_va = 0, .partial_va = dpart_d.va, .lse_va = dlse_d.va, .block_table_va = bt_d.va,
+                        .host_kv_va = 0, .res_va = 0, .m_tokens = m, .n_q_heads = M5Tp4.dsa_qh,
+                        .head_dim = M5Tp4.dsa_hd, .num_splits = 16, .topk = M5Tp4.dsa_topk,
+                        .scale = attn_scale, .pos_imm = max_ctx - 1, .kv_mode = dm.mode_u32,
+                    };
+                    const red_a = abi.Hix2Mistral5DsaMqaReduceArgs{
+                        .partial_va = dpart_d.va, .lse_va = dlse_d.va, .out_va = dout_d.va,
+                        .m_tokens = m, .n_q_heads = M5Tp4.dsa_qh, .head_dim = M5Tp4.dsa_hd, .num_splits = 16,
+                    };
+                    const st_dm = try benchKernelList(device, q, sig, &pool, sys_freq, iters, &.{
+                        .{ .kern = dm.k_dec, .grid = .{ M5Tp4.dsa_qh, 16, m }, .block = .{ 64, 1, 1 }, .args_bytes = std.mem.asBytes(&dec_a) },
+                        .{ .kern = k.dsa_mqa_reduce, .grid = .{ M5Tp4.dsa_qh, m, 1 }, .block = .{ 256, 1, 1 }, .args_bytes = std.mem.asBytes(&red_a) },
+                    });
+                    const sp4: u32 = if (m == 1) 64 else if (m <= 2) 32 else 16;
+                    var dec4_a = dec_a;
+                    dec4_a.partial_va = dpart64_d.va;
+                    dec4_a.lse_va = dlse64_d.va;
+                    dec4_a.num_splits = sp4;
+                    var red4_a = red_a;
+                    red4_a.partial_va = dpart64_d.va;
+                    red4_a.lse_va = dlse64_d.va;
+                    red4_a.num_splits = sp4;
+                    const st_dm4 = try benchKernelList(device, q, sig, &pool, sys_freq, iters, &.{
+                        .{ .kern = dm.k_dec4, .grid = .{ (M5Tp4.dsa_qh + 3) / 4, sp4, m }, .block = .{ 32, 1, 1 }, .args_bytes = std.mem.asBytes(&dec4_a) },
+                        .{ .kern = k.dsa_mqa_reduce, .grid = .{ M5Tp4.dsa_qh, m, 1 }, .block = .{ 256, 1, 1 }, .args_bytes = std.mem.asBytes(&red4_a) },
+                    });
+                    var eb: [64]u8 = undefined;
+                    try printLine(out, try std.fmt.bufPrint(&eb, "dsa_mqa_dec {s} m={d}", .{ dm.name, m }), st_dm, "");
+                    try printLine(out, try std.fmt.bufPrint(&eb, "dsa_mqa_4h  {s} m={d}", .{ dm.name, m }), st_dm4, "");
+                }
+            }
+        }
+
+        // 5e) Dense F16 GEMV (output_local 32768x3072, m=1,2,4,8)
+        {
+            const f16_x = try arena.alloc(max_m * M5Tp4.h * 2, 256);
+            const f16_w = try arena.alloc(vocab_loc * M5Tp4.h * 2, 256);
+            const f16_out = try arena.alloc(max_m * vocab_loc * 4, 256);
+            for ([_]u32{ 1, 2, 4, 8 }) |m| {
+                const da = abi.Hix2DenseGemvArgs{
+                    .x_va = f16_x.va, .w_va = f16_w.va, .out_f16_va = 0, .out_f32_va = f16_out.va,
+                    .m_tokens = m, .n_rows = vocab_loc, .k_cols = M5Tp4.h, .use_slc = 1,
+                };
+                const grid_x: u32 = if (m == 1) (vocab_loc + 1) / 2 else (vocab_loc + 3) / 4;
+                const blk: u32 = if (m == 1) 64 else 128;
+                const kern = if (m == 1) k.dense_gemv else k.dense_gemv_m8;
+                const st_fg = try benchKernelList(device, q, sig, &pool, sys_freq, iters, &.{.{
+                    .kern = kern, .grid = .{ grid_x, 1, 1 }, .block = .{ blk, 1, 1 }, .args_bytes = std.mem.asBytes(&da),
+                }});
+                var eb: [64]u8 = undefined;
+                try printLine(out, try std.fmt.bufPrint(&eb, "dense_gemv_f16 32Kx3K m={d}", .{m}), st_fg, "");
+            }
+            for ([_]u32{ 4, 8, 24, 512 }) |sn| {
+                for ([_]u32{ 1, 2, 4, 8 }) |m| {
+                    const da = abi.Hix2DenseGemvArgs{
+                        .x_va = f16_x.va, .w_va = f16_w.va, .out_f16_va = 0, .out_f32_va = f16_out.va,
+                        .m_tokens = m, .n_rows = sn, .k_cols = M5Tp4.h, .use_slc = 1,
+                    };
+                    const gx_ref: u32 = if (m == 1) (sn + 1) / 2 else (sn + 3) / 4;
+                    const blk_ref: u32 = if (m == 1) 64 else 128;
+                    const k_ref = if (m == 1) k.dense_gemv else k.dense_gemv_m8;
+                    const st_ref = try benchKernelList(device, q, sig, &pool, sys_freq, iters, &.{.{
+                        .kern = k_ref, .grid = .{ gx_ref, 1, 1 }, .block = .{ blk_ref, 1, 1 }, .args_bytes = std.mem.asBytes(&da),
+                    }});
+                    const st_sm = try benchKernelList(device, q, sig, &pool, sys_freq, iters, &.{.{
+                        .kern = k.dense_gemv_smalln, .grid = .{ sn, 1, 1 }, .block = .{ 512, 1, 1 }, .args_bytes = std.mem.asBytes(&da),
+                    }});
+                    var eb: [64]u8 = undefined;
+                    try printLine(out, try std.fmt.bufPrint(&eb, "dense_f16   {d}x3K m={d}", .{ sn, m }), st_ref, "");
+                    try printLine(out, try std.fmt.bufPrint(&eb, "dense_small {d}x3K m={d}", .{ sn, m }), st_sm, "");
+                }
+            }
+        }
+    }
+
     const total_s = @as(f64, @floatFromInt(nowNs() - t_all0)) / 1.0e9;
     try out.print("\n[PASS] mistral5-kernels complete in {d:.2} s\n", .{total_s});
     try out.flush();

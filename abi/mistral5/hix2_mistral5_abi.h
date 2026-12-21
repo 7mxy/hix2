@@ -497,6 +497,65 @@ struct Hix2Mistral5VitPatchMergeArgs {
     uint32_t hidden_size;
 };
 
+struct Hix2Mistral5WideReadNormFwhtArgs {
+    uint64_t streams_va;
+    uint64_t read_logit_va;
+    uint64_t norm_w_va;
+    uint64_t out_f16_va;
+    uint64_t out_i8_va;
+    uint64_t out_sc_va;
+    uint32_t m_tokens;
+    uint32_t hidden_size;
+    uint32_t num_streams;
+    uint32_t col_off;
+    uint32_t seed;
+    float eps;
+};
+
+struct Hix2Mistral5GdpConvBatchArgs {
+    uint64_t q_io_va;
+    uint64_t k_io_va;
+    uint64_t v_io_va;
+    uint64_t q_w_va;
+    uint64_t k_w_va;
+    uint64_t v_w_va;
+    uint64_t q_state_vas[8];
+    uint64_t k_state_vas[8];
+    uint64_t v_state_vas[8];
+    uint64_t q_state1_vas[8];
+    uint64_t k_state1_vas[8];
+    uint64_t v_state1_vas[8];
+    uint32_t tok_offs[8];
+    uint32_t seq_ms[8];
+    uint32_t n_seqs;
+    uint32_t q_channels;
+    uint32_t k_channels;
+    uint32_t v_channels;
+    uint32_t update_state;
+    uint32_t banked_mode;
+};
+
+struct Hix2Mistral5GdpStepSplitArgs {
+    uint64_t q_va;
+    uint64_t k_va;
+    uint64_t v_va;
+    uint64_t a_va;
+    uint64_t b_va;
+    uint64_t a_log_va;
+    uint64_t dt_bias_va;
+    uint64_t state_src_vas[8];
+    uint64_t state_dst_vas[16];
+    uint64_t y_raw_va;
+    uint32_t tok_offs[8];
+    uint32_t seq_ms[8];
+    uint32_t n_seqs;
+    uint32_t num_heads;
+    uint32_t update_state;
+    uint32_t banked_mode;
+    float l2_eps;
+    float q_scale;
+};
+
 #ifdef __cplusplus
 }
 #endif

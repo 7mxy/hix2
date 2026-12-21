@@ -740,6 +740,179 @@ void hix2_dense_gemv_f16_m8(Hix2DenseGemvArgs args) {
     }
 }
 
+namespace {
+
+template <uint32_t NM, bool ExactM>
+__device__ __forceinline__ void hix2_dense_gemv_f16_smalln_v4(
+    G_CPTR(uint16_t) x_base_g,
+    G_CPTR(uint16_t) w_row_g,
+    G_PTR(uint16_t) out16_g,
+    G_PTR(float) out32_g,
+    uint32_t m_base,
+    uint32_t rem_m,
+    uint32_t n_rows,
+    uint32_t k_cols,
+    uint32_t eff_slc,
+    uint32_t tid,
+    uint32_t wave,
+    uint32_t lane,
+    uint32_t row,
+    float (&s_red)[16][9]) {
+    const uint32_t n_v4 = k_cols >> 3;
+    G_CPTR(uint4) x4 = reinterpret_cast<G_CPTR(uint4)>(x_base_g);
+    G_CPTR(uint4) w4 = reinterpret_cast<G_CPTR(uint4)>(w_row_g);
+
+    float acc[NM];
+    #pragma unroll
+    for (uint32_t m = 0u; m < NM; ++m) acc[m] = 0.0f;
+    for (uint32_t p = tid; p < n_v4; p += 512u) {
+        const uint4 wv = hix2_load_uint4_slc(w4 + p, eff_slc);
+        hix2_gemv_m8_dot_step<NM, ExactM>(wv, x4, p, n_v4, rem_m, acc);
+    }
+
+    if constexpr (NM == 1u) {
+        acc[0] = hix2_wave_sum_f32(acc[0]);
+    } else if constexpr (NM == 2u) {
+        hix2_wave_sum2_f32(acc[0], acc[1]);
+    } else if constexpr (NM == 4u) {
+        hix2_wave_sum4_f32(acc[0], acc[1], acc[2], acc[3]);
+    } else {
+        hix2_wave_sum4_f32(acc[0], acc[1], acc[2], acc[3]);
+        hix2_wave_sum4_f32(acc[4], acc[5], acc[6], acc[7]);
+    }
+
+    if (lane == 0u) {
+        #pragma unroll
+        for (uint32_t m = 0u; m < NM; ++m) {
+            if (ExactM || m < rem_m) s_red[wave][m] = acc[m];
+        }
+    }
+    __syncthreads();
+
+    if (wave == 0u) {
+        float wsum[NM];
+        #pragma unroll
+        for (uint32_t m = 0u; m < NM; ++m) {
+            wsum[m] = (lane < 16u && (ExactM || m < rem_m)) ? s_red[lane][m] : 0.0f;
+        }
+        if constexpr (NM == 1u) {
+            wsum[0] = hix2_wave_sum_f32(wsum[0]);
+        } else if constexpr (NM == 2u) {
+            hix2_wave_sum2_f32(wsum[0], wsum[1]);
+        } else if constexpr (NM == 4u) {
+            hix2_wave_sum4_f32(wsum[0], wsum[1], wsum[2], wsum[3]);
+        } else {
+            hix2_wave_sum4_f32(wsum[0], wsum[1], wsum[2], wsum[3]);
+            hix2_wave_sum4_f32(wsum[4], wsum[5], wsum[6], wsum[7]);
+        }
+        if (lane == 0u) {
+            #pragma unroll
+            for (uint32_t m = 0u; m < NM; ++m) {
+                if (ExactM || m < rem_m) {
+                    hix2_store_gemv_out(out16_g, out32_g, m_base + m, n_rows, row, wsum[m]);
+                }
+            }
+        }
+    }
+}
+
+} // namespace
+
+// Small-N F16 GEMV: 1 CTA per output row, 16 Wave32s splitting K across 512 threads.
+// Grid: (n_rows, ceil(m_tokens / 8), 1), Block: (512, 1, 1)
+extern "C" __global__ __launch_bounds__(512)
+void hix2_dense_gemv_f16_smalln(Hix2DenseGemvArgs args) {
+    const uint32_t m_base = static_cast<uint32_t>(blockIdx.y) * 8u;
+    const uint32_t row = static_cast<uint32_t>(blockIdx.x);
+    if (m_base >= args.m_tokens || row >= args.n_rows || args.k_cols == 0u) return;
+    const uint32_t rem_raw = args.m_tokens - m_base;
+    const uint32_t rem_m = (rem_raw > 8u) ? 8u : rem_raw;
+
+    const uint32_t tid = static_cast<uint32_t>(threadIdx.x);
+    const uint32_t wave = tid >> 5;
+    const uint32_t lane = tid & 31u;
+
+    __shared__ float s_red[16][9];
+
+    const uint32_t eff_slc = (args.use_slc != 0u || static_cast<uint32_t>(gridDim.y) == 1u) ? 1u : 0u;
+    G_CPTR(uint16_t) x_base_g = reinterpret_cast<G_CPTR(uint16_t)>(args.x_va) + static_cast<uint64_t>(m_base) * args.k_cols;
+    const uint64_t w_row_va = args.w_va + static_cast<uint64_t>(row) * args.k_cols * 2ull;
+    const uint32_t w_lo = hix2_readfirst_u32(static_cast<uint32_t>(w_row_va));
+    const uint32_t w_hi = hix2_readfirst_u32(static_cast<uint32_t>(w_row_va >> 32));
+    G_CPTR(uint16_t) w_row_g = reinterpret_cast<G_CPTR(uint16_t)>(
+        static_cast<uint64_t>(w_lo) | (static_cast<uint64_t>(w_hi) << 32));
+    G_PTR(uint16_t) out16_g = reinterpret_cast<G_PTR(uint16_t)>(args.out_f16_va);
+    G_PTR(float) out32_g = reinterpret_cast<G_PTR(float)>(args.out_f32_va);
+
+    const bool can_v4 = ((args.k_cols & 7u) == 0u) &&
+        (((reinterpret_cast<uint64_t>(x_base_g) | reinterpret_cast<uint64_t>(w_row_g)) & 15ull) == 0ull);
+    if (can_v4) {
+        switch (rem_m) {
+            case 1u:
+                hix2_dense_gemv_f16_smalln_v4<1u, true>(
+                    x_base_g, w_row_g, out16_g, out32_g, m_base, 1u, args.n_rows, args.k_cols, eff_slc, tid, wave, lane, row, s_red);
+                break;
+            case 2u:
+                hix2_dense_gemv_f16_smalln_v4<2u, true>(
+                    x_base_g, w_row_g, out16_g, out32_g, m_base, 2u, args.n_rows, args.k_cols, eff_slc, tid, wave, lane, row, s_red);
+                break;
+            case 4u:
+                hix2_dense_gemv_f16_smalln_v4<4u, true>(
+                    x_base_g, w_row_g, out16_g, out32_g, m_base, 4u, args.n_rows, args.k_cols, eff_slc, tid, wave, lane, row, s_red);
+                break;
+            default:
+                if (rem_m <= 4u) {
+                    hix2_dense_gemv_f16_smalln_v4<4u, false>(
+                        x_base_g, w_row_g, out16_g, out32_g, m_base, rem_m, args.n_rows, args.k_cols, eff_slc, tid, wave, lane, row, s_red);
+                } else {
+                    hix2_dense_gemv_f16_smalln_v4<8u, false>(
+                        x_base_g, w_row_g, out16_g, out32_g, m_base, rem_m, args.n_rows, args.k_cols, eff_slc, tid, wave, lane, row, s_red);
+                }
+                break;
+        }
+        return;
+    }
+
+    float acc[8];
+    #pragma unroll
+    for (uint32_t m = 0u; m < 8u; ++m) acc[m] = 0.0f;
+    for (uint32_t p = tid; p < args.k_cols; p += 512u) {
+        const float wv = hix2_h_bits2f(w_row_g[p]);
+        #pragma unroll
+        for (uint32_t m = 0u; m < 8u; ++m) {
+            if (m < rem_m) {
+                acc[m] += hix2_h_bits2f(x_base_g[static_cast<uint64_t>(m) * args.k_cols + p]) * wv;
+            }
+        }
+    }
+    hix2_wave_sum4_f32(acc[0], acc[1], acc[2], acc[3]);
+    hix2_wave_sum4_f32(acc[4], acc[5], acc[6], acc[7]);
+    if (lane == 0u) {
+        #pragma unroll
+        for (uint32_t m = 0u; m < 8u; ++m) {
+            if (m < rem_m) s_red[wave][m] = acc[m];
+        }
+    }
+    __syncthreads();
+    if (wave == 0u) {
+        float wsum[8];
+        #pragma unroll
+        for (uint32_t m = 0u; m < 8u; ++m) {
+            wsum[m] = (lane < 16u && m < rem_m) ? s_red[lane][m] : 0.0f;
+        }
+        hix2_wave_sum4_f32(wsum[0], wsum[1], wsum[2], wsum[3]);
+        hix2_wave_sum4_f32(wsum[4], wsum[5], wsum[6], wsum[7]);
+        if (lane == 0u) {
+            #pragma unroll
+            for (uint32_t m = 0u; m < 8u; ++m) {
+                if (m < rem_m) {
+                    hix2_store_gemv_out(out16_g, out32_g, m_base + m, args.n_rows, row, wsum[m]);
+                }
+            }
+        }
+    }
+}
+
 extern "C" __global__ __launch_bounds__(128)
 void hix2_batched_dense_multi(Hix2BatchedDenseMultiArgs args) {
     __shared__ uint4 x_lds[HIX2_MAX_BATCH_DECODE][64];

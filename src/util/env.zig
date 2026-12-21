@@ -13,6 +13,7 @@ pub const Subsystem = enum {
     sched,
     loader,
     model_qwen4,
+    model_mistral5,
     speculator,
     external_hf,
 };
@@ -84,6 +85,17 @@ pub const Names = struct {
     pub const gdn_nt_state: [:0]const u8 = "HIX2_GDN_NT_STATE";
     pub const qsa_shared_topk: [:0]const u8 = "HIX2_QSA_SHARED_TOPK";
 
+    // Mistral-5 decode & MTP A/B toggles (`src/model/mistral5/*.zig`)
+    pub const m5_cid18_gemv: [:0]const u8 = "HIX2_M5_CID18_GEMV";
+    pub const m5_fused_wr_fwht: [:0]const u8 = "HIX2_M5_FUSED_WR_FWHT";
+    pub const m5_gdp_split: [:0]const u8 = "HIX2_M5_GDP_SPLIT";
+    pub const m5_dsa_4head: [:0]const u8 = "HIX2_M5_DSA_4HEAD";
+    pub const m5_moe_dual_ar: [:0]const u8 = "HIX2_M5_MOE_DUAL_AR";
+    pub const m5_graph_mtp: [:0]const u8 = "HIX2_M5_GRAPH_MTP";
+    pub const m5_batch_mtp: [:0]const u8 = "HIX2_M5_BATCH_MTP";
+    pub const m5_plain8_gemv: [:0]const u8 = "HIX2_M5_PLAIN8_GEMV";
+    pub const m5_smalln_gemv: [:0]const u8 = "HIX2_M5_SMALLN_GEMV";
+
     // Standard HuggingFace & POSIX vars read alongside HIX2_*
     pub const hf_hub_offline: [:0]const u8 = "HF_HUB_OFFLINE";
     pub const hf_home: [:0]const u8 = "HF_HOME";
@@ -141,6 +153,15 @@ pub const HIX2_ENV_DOCS = [_]EnvVarDoc{
     .{ .name = Names.dflash2_fused_conv, .subsystem = .speculator, .values = "0|1", .default_value = "1", .description = "Enable fused grouped-conv kernels in DFlash2 layers (A/B toggle)" },
     .{ .name = Names.gdn_nt_state, .subsystem = .model_qwen4, .values = "0|false|1|true", .default_value = "0", .description = "Set to 1 or true to enable non-temporal global stores and register state path for Qwen4 GDN recurrence (opt-in; A/B toggle)" },
     .{ .name = Names.qsa_shared_topk, .subsystem = .model_qwen4, .values = "0|1", .default_value = "1", .description = "Use exact QSA dense limit budget+(compress_ratio-1) and verified shared top-k index reuse across QSA layers (A/B toggle)" },
+    .{ .name = Names.m5_cid18_gemv, .subsystem = .model_mistral5, .values = "0|1", .default_value = "1", .description = "Enable HIX2-KIR cid=18 SoA decode/grouped GEMV kernels for Mistral-5 (A/B toggle)" },
+    .{ .name = Names.m5_fused_wr_fwht, .subsystem = .model_mistral5, .values = "0|1", .default_value = "1", .description = "Enable fused wide_read_rmsnorm+FWHT and wide_write_v4 kernels for Mistral-5 (A/B toggle)" },
+    .{ .name = Names.m5_gdp_split, .subsystem = .model_mistral5, .values = "0|1", .default_value = "1", .description = "Enable split multi-CTA GDP decode recurrence across batches/banks for Mistral-5 (A/B toggle)" },
+    .{ .name = Names.m5_dsa_4head, .subsystem = .model_mistral5, .values = "0|1", .default_value = "1", .description = "Enable 4-head Wave32 DSA MQA decode kernel for sm<=2 on Mistral-5 (A/B toggle)" },
+    .{ .name = Names.m5_moe_dual_ar, .subsystem = .model_mistral5, .values = "0|1", .default_value = "1", .description = "Combine Shortcut MoE latent + shared_out all-reduce into a single TP collective on Mistral-5 (A/B toggle)" },
+    .{ .name = Names.m5_graph_mtp, .subsystem = .model_mistral5, .values = "0|1", .default_value = "1", .description = "Enable AQL graph capture/replay for Mistral-5 MTP draft and verify steps (A/B toggle)" },
+    .{ .name = Names.m5_batch_mtp, .subsystem = .model_mistral5, .values = "0|1", .default_value = "1", .description = "Enable batched c>=2 MTP verify/draft execution on Mistral-5 (A/B toggle)" },
+    .{ .name = Names.m5_plain8_gemv, .subsystem = .model_mistral5, .values = "0|1", .default_value = "1", .description = "Enable HIX2-KIR plain8 SoA zero-LDS decode GEMV kernels for Mistral-5 (A/B toggle)" },
+    .{ .name = Names.m5_smalln_gemv, .subsystem = .model_mistral5, .values = "0|1", .default_value = "1", .description = "Enable small-N split-K F16 GEMV kernel on small batched Mistral-5 projections (A/B toggle)" },
 };
 
 // ---------------------------------------------------------------------------
@@ -494,6 +515,51 @@ pub fn getQsaSharedTopkEnabled() bool {
     return parseBoolZeroFalse(s);
 }
 
+pub fn isM5Cid18GemvEnabled() bool {
+    const s = getRawSlice(Names.m5_cid18_gemv) orelse return true;
+    return parseBoolZeroFalse(s);
+}
+
+pub fn isM5FusedWrFwhtEnabled() bool {
+    const s = getRawSlice(Names.m5_fused_wr_fwht) orelse return true;
+    return parseBoolZeroFalse(s);
+}
+
+pub fn isM5GdpSplitEnabled() bool {
+    const s = getRawSlice(Names.m5_gdp_split) orelse return true;
+    return parseBoolZeroFalse(s);
+}
+
+pub fn isM5Dsa4HeadEnabled() bool {
+    const s = getRawSlice(Names.m5_dsa_4head) orelse return true;
+    return parseBoolZeroFalse(s);
+}
+
+pub fn isM5MoeDualArEnabled() bool {
+    const s = getRawSlice(Names.m5_moe_dual_ar) orelse return true;
+    return parseBoolZeroFalse(s);
+}
+
+pub fn isM5GraphMtpEnabled() bool {
+    const s = getRawSlice(Names.m5_graph_mtp) orelse return true;
+    return parseBoolZeroFalse(s);
+}
+
+pub fn isM5BatchMtpEnabled() bool {
+    const s = getRawSlice(Names.m5_batch_mtp) orelse return true;
+    return parseBoolZeroFalse(s);
+}
+
+pub fn isM5Plain8GemvEnabled() bool {
+    const s = getRawSlice(Names.m5_plain8_gemv) orelse return true;
+    return parseBoolZeroFalse(s);
+}
+
+pub fn isM5SmallnGemvEnabled() bool {
+    const s = getRawSlice(Names.m5_smalln_gemv) orelse return true;
+    return parseBoolZeroFalse(s);
+}
+
 // ---------------------------------------------------------------------------
 // Tests
 // ---------------------------------------------------------------------------
@@ -695,4 +761,34 @@ test "moe_non_inclusive env descriptor defaults to on" {
     if (std.c.getenv(Names.moe_non_inclusive) == null) {
         try std.testing.expect(isMoeNonInclusiveEnabled());
     }
+}
+
+test "Mistral-5 decode A/B toggle env vars default to on" {
+    const expected = [_][:0]const u8{
+        Names.m5_cid18_gemv,
+        Names.m5_fused_wr_fwht,
+        Names.m5_gdp_split,
+        Names.m5_dsa_4head,
+        Names.m5_moe_dual_ar,
+        Names.m5_graph_mtp,
+        Names.m5_batch_mtp,
+    };
+    for (expected) |name| {
+        var found = false;
+        for (HIX2_ENV_DOCS) |desc| {
+            if (std.mem.eql(u8, desc.name, name)) {
+                found = true;
+                try std.testing.expectEqual(Subsystem.model_mistral5, desc.subsystem);
+                try std.testing.expectEqualStrings("1", desc.default_value);
+            }
+        }
+        try std.testing.expect(found);
+    }
+    if (std.c.getenv(Names.m5_cid18_gemv) == null) try std.testing.expect(isM5Cid18GemvEnabled());
+    if (std.c.getenv(Names.m5_fused_wr_fwht) == null) try std.testing.expect(isM5FusedWrFwhtEnabled());
+    if (std.c.getenv(Names.m5_gdp_split) == null) try std.testing.expect(isM5GdpSplitEnabled());
+    if (std.c.getenv(Names.m5_dsa_4head) == null) try std.testing.expect(isM5Dsa4HeadEnabled());
+    if (std.c.getenv(Names.m5_moe_dual_ar) == null) try std.testing.expect(isM5MoeDualArEnabled());
+    if (std.c.getenv(Names.m5_graph_mtp) == null) try std.testing.expect(isM5GraphMtpEnabled());
+    if (std.c.getenv(Names.m5_batch_mtp) == null) try std.testing.expect(isM5BatchMtpEnabled());
 }

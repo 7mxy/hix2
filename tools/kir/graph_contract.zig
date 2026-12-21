@@ -66,7 +66,7 @@ pub const KirGraphContract = struct {
             .name = "serve_lfm3_enforces_zero_eager_decode",
             .rel_path = "src/cli/serve.zig",
             .section_start = "pub fn runLfm3Serve(",
-            .section_end = "pub fn runMistral5Serve(",
+            .section_end = "pub fn runGlimmerServe(",
             .required_tokens = &.{
                 ".enforce_zero_eager_decode = true",
             },
@@ -188,6 +188,35 @@ pub const KirGraphContract = struct {
                 "enforce_zero_eager_decode: bool = false",
                 "aql_graph.GraphCaptureSink.forMegakernel(.strict_zero_eager)",
                 "aql_graph.GraphCaptureSink.init(sink_mode, use_graph)",
+            },
+        },
+        .{
+            .name = "glimmer_engine_enforces_zero_eager_decode",
+            .rel_path = "src/model/glimmer/types.zig",
+            .required_tokens = &.{
+                "enforce_zero_eager_decode: bool = true",
+            },
+        },
+        .{
+            .name = "glimmer_runner_uses_graph_capture_sink",
+            .rel_path = "src/model/glimmer/runner.zig",
+            .required_tokens = &.{
+                "enforce_zero_eager_decode: bool = true",
+                "aql_graph.GraphCaptureSink.init(mode, can_graph)",
+                "aql_graph.GraphCaptureSink.init(mode, true)",
+            },
+        },
+        .{
+            .name = "serve_glimmer_enforces_zero_eager_decode",
+            .rel_path = "src/cli/serve.zig",
+            .section_start = "pub fn runGlimmerServe(",
+            .section_end = "pub fn runMistral5Serve(",
+            .required_tokens = &.{
+                ".enforce_zero_eager_decode = true",
+            },
+            .forbidden_tokens = &.{
+                "enable_graphs = false",
+                ".enforce_zero_eager_decode = false",
             },
         },
         .{
@@ -434,4 +463,17 @@ test "KirGraphContract accepts compliant snippets and rejects forbidden eager fa
     const bad_lfm3 = try checkContentAgainstRule(std.testing.allocator, lfm3_rule, serve_missing_lfm3);
     defer std.testing.allocator.free(bad_lfm3.detail);
     try std.testing.expect(!bad_lfm3.passed);
+
+    // Reject disabling strict decode inside runGlimmerServe even when other runners keep it enabled.
+    const glimmer_rule = for (KirGraphContract.RULES) |r| {
+        if (std.mem.eql(u8, r.name, "serve_glimmer_enforces_zero_eager_decode")) break r;
+    } else unreachable;
+    const serve_bad_glimmer =
+        \\pub fn runLfm3Serve() void { .enforce_zero_eager_decode = true; }
+        \\pub fn runGlimmerServe() void { .enforce_zero_eager_decode = false; .enforce_zero_eager_decode = true; }
+        \\pub fn runMistral5Serve() void { .enforce_zero_eager_decode = true; }
+    ;
+    const bad_glimmer = try checkContentAgainstRule(std.testing.allocator, glimmer_rule, serve_bad_glimmer);
+    defer std.testing.allocator.free(bad_glimmer.detail);
+    try std.testing.expect(!bad_glimmer.passed);
 }

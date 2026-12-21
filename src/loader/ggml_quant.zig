@@ -718,10 +718,38 @@ pub fn repackSlice(
     col_start: u32,
     k_slice: u32,
 ) !RepackedGgmlSlice {
+    return repackSliceImpl(allocator, kind, raw, row_start, row_count, full_k_cols, col_start, k_slice, 0);
+}
+
+fn unpermuteInterleavedRopeRow(lr: usize, unpermute_head_dim: u32) usize {
+    if (unpermute_head_dim == 0) return lr;
+    const hd: usize = unpermute_head_dim;
+    const half = hd / 2;
+    const h_base = (lr / hd) * hd;
+    const in_h = lr % hd;
+    return if (in_h < half) h_base + in_h * 2 else h_base + (in_h - half) * 2 + 1;
+}
+
+fn repackSliceImpl(
+    allocator: std.mem.Allocator,
+    kind: GgmlKind,
+    raw: []const u8,
+    row_start: u32,
+    row_count: u32,
+    full_k_cols: u32,
+    col_start: u32,
+    k_slice: u32,
+    unpermute_head_dim: u32,
+) !RepackedGgmlSlice {
     const bk = kind.blkElems();
     if (full_k_cols == 0 or (full_k_cols % bk) != 0) return error.UnalignedKCols;
     if (k_slice == 0 or (col_start % bk) != 0 or (k_slice % bk) != 0) return error.UnalignedKCols;
     if (col_start + k_slice > full_k_cols) return error.SliceOutOfBounds;
+    if (unpermute_head_dim != 0) {
+        if ((unpermute_head_dim % 2) != 0 or (row_count % unpermute_head_dim) != 0) {
+            return error.InvalidRopeHeadDim;
+        }
+    }
 
     const full_row_bytes = try kind.rowRawBytes(full_k_cols);
     const total_rows = raw.len / full_row_bytes;
@@ -754,7 +782,8 @@ pub fn repackSlice(
     if (aux_bytes.len > 0) @memset(aux_bytes, 0);
 
     for (0..row_count) |lr| {
-        const src_row = raw[@as(usize, row_start + @as(u32, @intCast(lr))) * full_row_bytes ..][0..full_row_bytes];
+        const mapped_lr = unpermuteInterleavedRopeRow(lr, unpermute_head_dim);
+        const src_row = raw[@as(usize, row_start + @as(u32, @intCast(mapped_lr))) * full_row_bytes ..][0..full_row_bytes];
         const rg = lr / ROW_GROUP;
         const r64 = lr % ROW_GROUP;
         for (0..n_kb) |kb| {
@@ -809,11 +838,22 @@ pub fn repackFromGgufTensor(
     gf: *const gguf.GgufFile,
     info: *const gguf.TensorInfo,
 ) !RepackedGgmlSlice {
+    return repackFromGgufTensorUnpermuteRope(allocator, gf, info, 0);
+}
+
+/// Repacks a 2D GGUF tensor and optionally converts llama.cpp interleaved RoPE
+/// head rows `[0, hd/2, 1, hd/2+1, ...]` back to NeoX split-half order `[0..hd-1]`.
+pub fn repackFromGgufTensorUnpermuteRope(
+    allocator: std.mem.Allocator,
+    gf: *const gguf.GgufFile,
+    info: *const gguf.TensorInfo,
+    unpermute_head_dim: u32,
+) !RepackedGgmlSlice {
     if (info.n_dims != 2) return error.Expected2DTensor;
     const k_cols: u32 = @intCast(info.dims[0]);
     const r_logical: u32 = @intCast(info.dims[1]);
     const kind = GgmlKind.fromGgufType(info.ggml_type) orelse return error.UnsupportedGgmlType;
-    return repackSlice(allocator, kind, gf.tensorData(info), 0, r_logical, k_cols, 0, k_cols);
+    return repackSliceImpl(allocator, kind, gf.tensorData(info), 0, r_logical, k_cols, 0, k_cols, unpermute_head_dim);
 }
 
 /// Decodes repacked `K-first R_GROUP=64` data back to dense F32 `[r_total, k_cols]` for parity testing.
@@ -1353,4 +1393,30 @@ test "all 6 ggml formats: canonical decode, K-first repack 0-ULP roundtrip, GGUF
     defer rep_gf.deinit(allocator);
     try std.testing.expectEqual(GgmlKind.q4_k, rep_gf.kind);
     try std.testing.expectEqual(@as(u32, 64), rep_gf.r_total);
+
+    // Verify interleaved RoPE head unpermutation: [hf0, hf2, hf1, hf3] -> [hf0, hf1, hf2, hf3]
+    var rope_raw: [Q4_K_BLOCK_BYTES * 4]u8 = undefined;
+    const perm_idx = [4]usize{ 0, 2, 1, 3 };
+    for (0..4) |pr| {
+        const s_off = (perm_idx[pr] % 2) * k;
+        try quantizeRowQ4K(src_f32[s_off .. s_off + 256], rope_raw[pr * Q4_K_BLOCK_BYTES ..][0..Q4_K_BLOCK_BYTES]);
+    }
+    const rope_gguf = try gguf.buildSyntheticGgufForTest(allocator, gguf.DEFAULT_ALIGNMENT, &.{}, &.{
+        .{ .name = "blk.0.attn_q.weight", .dims = &.{ 256, 4 }, .ggml_type = .q4_k, .data = &rope_raw },
+    });
+    defer allocator.free(rope_gguf);
+    var gf_rope = try gguf.GgufFile.parseSlice(allocator, rope_gguf);
+    defer gf_rope.deinit();
+    var rep_unperm = try repackFromGgufTensorUnpermuteRope(allocator, &gf_rope, gf_rope.findTensor("blk.0.attn_q.weight").?, 4);
+    defer rep_unperm.deinit(allocator);
+    const dec_unperm = try allocator.alloc(f32, @as(usize, rep_unperm.r_total) * rep_unperm.k_cols);
+    defer allocator.free(dec_unperm);
+    try dequantRepackedToF32(&rep_unperm, dec_unperm);
+    const dec_orig = try allocator.alloc(f32, @as(usize, rep_gf.r_total) * rep_gf.k_cols);
+    defer allocator.free(dec_orig);
+    try dequantRepackedToF32(&rep_gf, dec_orig);
+    try std.testing.expectEqualSlices(f32, dec_orig[0..256], dec_unperm[0..256]);
+    try std.testing.expectEqualSlices(f32, dec_orig[256..512], dec_unperm[256..512]);
+    try std.testing.expectEqualSlices(f32, dec_orig[0..256], dec_unperm[512..768]);
+    try std.testing.expectEqualSlices(f32, dec_orig[256..512], dec_unperm[768..1024]);
 }

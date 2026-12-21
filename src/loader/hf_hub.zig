@@ -1,6 +1,7 @@
 const std = @import("std");
 const linux = std.os.linux;
 const util = @import("util");
+const gguf = @import("gguf.zig");
 
 const writeAllFd = util.common.writeAllFd;
 
@@ -65,6 +66,21 @@ pub const RepoMeta = struct {
             found = f;
         }
         return found;
+    }
+
+    /// Returns highest-ranked top-level `*.gguf` file in the repo (skipping `mmproj`).
+    pub fn findPreferredGguf(self: *const RepoMeta) ?*const RepoFileInfo {
+        var best: ?*const RepoFileInfo = null;
+        var best_rank: u8 = 0;
+        for (self.files) |*f| {
+            if (std.mem.indexOfScalar(u8, f.rfilename, '/') != null) continue;
+            const r = gguf.rankGgufFilename(f.rfilename) orelse continue;
+            if (best == null or r > best_rank) {
+                best = f;
+                best_rank = r;
+            }
+        }
+        return best;
     }
 };
 
@@ -801,4 +817,19 @@ test "sha256HexMatches validates digest hex case-insensitively" {
     hasher.final(&dig);
     const exp = "BA7816BF8F01CFEA414140DE5DAE2223B00361A396177A9CB410FF61F20015AD";
     try std.testing.expect(sha256HexMatches(&dig, exp));
+}
+
+test "findPreferredGguf picks best top-level GGUF and skips mmproj" {
+    const sample =
+        \\{"sha":"112233445566","siblings":[
+        \\  {"rfilename":"mmproj-F16.gguf","size":100},
+        \\  {"rfilename":"sub/drafter-Q4_K_M.gguf","size":200},
+        \\  {"rfilename":"drafter-Q6_K.gguf","size":300},
+        \\  {"rfilename":"drafter-Q4_K_M.gguf","size":250}
+        \\]}
+    ;
+    var meta = try parseRepoMetaJson(std.testing.allocator, "org/df2-gguf", sample);
+    defer meta.deinit();
+    const picked = meta.findPreferredGguf().?;
+    try std.testing.expectEqualStrings("drafter-Q4_K_M.gguf", picked.rfilename);
 }

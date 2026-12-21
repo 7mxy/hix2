@@ -2,10 +2,12 @@ const std = @import("std");
 const linux = std.os.linux;
 const hf_hub = @import("../loader/hf_hub.zig");
 const fitq = @import("../loader/fitq.zig");
+const gguf = @import("../loader/gguf.zig");
 const hix2pack = @import("../loader/hix2pack.zig");
 const model_config = @import("../loader/model_config.zig");
 const model_pack = @import("../model/pack.zig");
 const qwen4_pack_gguf = @import("../model/qwen4/pack_gguf.zig");
+const glimmer_weights = @import("../model/glimmer/weights.zig");
 
 pub const ResolvedModel = struct {
     allocator: std.mem.Allocator,
@@ -271,6 +273,53 @@ fn prepareDirPack(
         try std.fmt.allocPrint(allocator, "{s}/model.hix2pack", .{std.mem.trimEnd(u8, effective_dir, "/")});
     errdefer allocator.free(pack_path);
 
+    if (is_gguf_file) {
+        var is_glimmer_gguf = false;
+        var glimmer_mc: model_config.ModelConfig = undefined;
+        if (gguf.GgufFile.open(allocator, dir_path)) |gf_val| {
+            var gf = gf_val;
+            defer gf.deinit();
+            if (blk: {
+                const is_glimmer_arch = if (gf.getString("general.architecture")) |arch|
+                    std.mem.eql(u8, arch, "muse-glimmer") or std.mem.eql(u8, arch, "muse_glimmer")
+                else
+                    false;
+                break :blk is_glimmer_arch or
+                    (gf.findTensor("blk.0.attn_gate.weight") != null and
+                     gf.findTensor("blk.0.ssm_a") == null and
+                     gf.findTensor("blk.0.ssm_conv1d.weight") == null and
+                     gf.findTensor("blk.0.attn_qkv.weight") == null);
+            }) {
+                is_glimmer_gguf = true;
+                glimmer_mc = try glimmer_weights.parseConfigFromGguf(allocator, io, &gf, dir_path);
+            }
+        } else |_| {}
+        if (is_glimmer_gguf) {
+            var tok_gguf: ?[]u8 = if (opts.tokenizer_override) |t| try allocator.dupe(u8, t) else null;
+            errdefer if (tok_gguf) |tp| allocator.free(tp);
+            if (tok_gguf == null) {
+                tok_gguf = try findTokenizerInDir(allocator, io, effective_dir);
+            }
+            const served_name = try allocator.dupe(u8, opts.served_model_name_override orelse default_served_name);
+            errdefer allocator.free(served_name);
+            const snap_dir_dup = try allocator.dupe(u8, effective_dir);
+            errdefer allocator.free(snap_dir_dup);
+            const ret_pack = try allocator.dupe(u8, dir_path);
+            allocator.free(pack_path);
+            return .{
+                .allocator = allocator,
+                .pack_path = ret_pack,
+                .tokenizer_path = tok_gguf,
+                .served_model_name = served_name,
+                .config = glimmer_mc,
+                .eos_token_id = glimmer_mc.eos_token_id,
+                .snapshot_dir = snap_dir_dup,
+                .from_cache = true,
+                .packed_now = false,
+            };
+        }
+    }
+
     const has_existing_pack = !is_fitq_file and !is_gguf_file and canOpenPack(allocator, pack_path);
     const is_gguf_source = is_gguf_file or (!has_hf and qwen4_pack_gguf.isGgufSourcePath(allocator, dir_path));
     const dir_fitq_path: ?[]u8 = if (is_fitq_file)
@@ -304,6 +353,11 @@ fn prepareDirPack(
                 } else |_| {}
                 try mc_emb.validateKernelSupport();
                 break :blk_emb mc_emb;
+            }
+            if (ff.getRecord("model.language_model.layers.0.self_attn.gate_proj.weight") != null or
+                ff.getRecord("model.layers.0.self_attn.gate_proj.weight") != null)
+            {
+                break :blk_emb model_config.defaultsForArch(.muse_glimmer);
             }
             break :blk_emb try readConfigMetadataInDirOrPack(allocator, io, effective_dir, null);
         };
@@ -343,6 +397,31 @@ fn prepareDirPack(
         (loadConfigFromPackPath(allocator, pack_path) orelse try readConfigMetadataInDirOrPack(allocator, io, effective_dir, pack_path))
     else
         try readConfigMetadataInDirOrPack(allocator, io, effective_dir, if (cache_hit) pack_path else null);
+
+    if (!is_gguf_source and cfg_info.arch == .muse_glimmer) {
+        var tok_gl: ?[]u8 = if (opts.tokenizer_override) |t| try allocator.dupe(u8, t) else null;
+        errdefer if (tok_gl) |tp| allocator.free(tp);
+        if (tok_gl == null) {
+            tok_gl = try findTokenizerInDir(allocator, io, effective_dir);
+        }
+        const served_name = try allocator.dupe(u8, opts.served_model_name_override orelse default_served_name);
+        errdefer allocator.free(served_name);
+        const snap_dir_dup = try allocator.dupe(u8, effective_dir);
+        errdefer allocator.free(snap_dir_dup);
+        const ret_pack = try allocator.dupe(u8, effective_dir);
+        allocator.free(pack_path);
+        return .{
+            .allocator = allocator,
+            .pack_path = ret_pack,
+            .tokenizer_path = tok_gl,
+            .served_model_name = served_name,
+            .config = cfg_info,
+            .eos_token_id = cfg_info.eos_token_id,
+            .snapshot_dir = snap_dir_dup,
+            .from_cache = true,
+            .packed_now = false,
+        };
+    }
 
     var from_cache = false;
     var packed_now = false;
@@ -536,7 +615,7 @@ pub fn resolveAndPrepareModel(
             defer allocator.free(snap_dir);
             try hf_hub.ensureDirPath(io, snap_dir);
 
-            const meta_files = [_][]const u8{ "config.json", "params.json", "generation_config.json" };
+            const meta_files = [_][]const u8{ "config.json", "params.json", "generation_config.json", "packed_quant_config.json" };
             for (meta_files) |mf| {
                 if (meta.findFile(mf) != null) {
                     _ = try ensureDownloadedRepoFile(allocator, io, &meta, snap_dir, mf, token, endpoint, out);
@@ -619,6 +698,75 @@ pub fn resolveAndPrepareModel(
             return try prepareDirPack(allocator, io, snap_dir, opts, parsed.target, out);
         },
     }
+}
+
+/// Resolves a companion model spec (e.g., `--dflash2-model <org/repo|dir|file>`)
+/// to a local directory or weight file path, downloading HF snapshots when needed.
+pub fn resolveCompanionSpec(
+    allocator: std.mem.Allocator,
+    io: std.Io,
+    environ: *const std.process.Environ.Map,
+    raw_spec: []const u8,
+    opts: ResolveOptions,
+    out: anytype,
+) ![]u8 {
+    const trimmed = std.mem.trim(u8, raw_spec, " \t\r\n");
+    if (trimmed.len == 0) return error.InvalidModelSpec;
+    if (std.mem.endsWith(u8, trimmed, ".gguf") or
+        std.mem.endsWith(u8, trimmed, ".fitq") or
+        std.mem.endsWith(u8, trimmed, ".safetensors"))
+    {
+        return allocator.dupe(u8, trimmed);
+    }
+    const parsed = try hf_hub.parseModelSpec(io, trimmed);
+    if (parsed.kind != .hf_repo) {
+        return allocator.dupe(u8, parsed.target);
+    }
+
+    const rev = parsed.inline_revision orelse opts.revision orelse hf_hub.DEFAULT_REVISION;
+    const cache_dir = try hf_hub.resolveCacheDir(allocator, io, opts.cache_dir, environ);
+    defer allocator.free(cache_dir);
+
+    if (opts.offline) {
+        const cached_sha = (try hf_hub.readCachedRevisionSha(allocator, io, cache_dir, parsed.target, rev)) orelse
+            return error.OfflineCacheMiss;
+        defer allocator.free(cached_sha);
+        return hf_hub.snapshotDirPath(allocator, cache_dir, parsed.target, cached_sha);
+    }
+
+    const endpoint = hf_hub.resolveHfEndpoint(environ);
+    const token = try hf_hub.resolveHfToken(allocator, io, opts.hf_token, environ);
+    defer if (token) |t| allocator.free(t);
+
+    try out.print("[hf] resolving companion {s}@{s} from {s}...\n", .{ parsed.target, rev, endpoint });
+    try out.flush();
+
+    var meta = try hf_hub.fetchRepoMeta(allocator, io, parsed.target, rev, token, endpoint);
+    defer meta.deinit();
+
+    const snap_dir = try hf_hub.snapshotDirPath(allocator, cache_dir, parsed.target, meta.sha);
+    errdefer allocator.free(snap_dir);
+    try hf_hub.ensureDirPath(io, snap_dir);
+
+    for ([_][]const u8{ "config.json", "generation_config.json", "packed_quant_config.json" }) |mf| {
+        if (meta.findFile(mf) != null) {
+            _ = try ensureDownloadedRepoFile(allocator, io, &meta, snap_dir, mf, token, endpoint, out);
+        }
+    }
+    if (meta.findFile("model.safetensors") != null) {
+        _ = try ensureDownloadedRepoFile(allocator, io, &meta, snap_dir, "model.safetensors", token, endpoint, out);
+    } else if (try meta.findUniqueFitq()) |fitq_info| {
+        _ = try ensureDownloadedRepoFile(allocator, io, &meta, snap_dir, fitq_info.rfilename, token, endpoint, out);
+    } else if (meta.findPreferredGguf()) |gguf_info| {
+        _ = try ensureDownloadedRepoFile(allocator, io, &meta, snap_dir, gguf_info.rfilename, token, endpoint, out);
+    } else if (meta.findFile("model.safetensors.index.json") != null) {
+        return error.UnsupportedIndexedCompanion;
+    } else {
+        return error.MissingModelWeights;
+    }
+
+    try hf_hub.writeCachedRevisionSha(allocator, io, cache_dir, parsed.target, rev, meta.sha);
+    return snap_dir;
 }
 
 /// Validates HF Hub HTTPS resolution + `config.json` validation without downloading multi-GB shards.

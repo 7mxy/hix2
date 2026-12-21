@@ -250,7 +250,7 @@ pub const KvPager = struct {
 
     pub fn logicalBlockIndex(self: *const KvPager, layer_idx: usize, seq_pos: usize) usize {
         const win = self.layer_specs[layer_idx].window;
-        const eff_pos = if (win > 0) (seq_pos & (@as(usize, win) - 1)) else seq_pos;
+        const eff_pos = if (win > 0) (seq_pos % @as(usize, win)) else seq_pos;
         return eff_pos / BLOCK_SIZE;
     }
 
@@ -656,4 +656,16 @@ test "KvPager.syncTablesToDevice uploads dirty block tables on non-ReBAR HAL" {
     const bt_slice = pager.block_table_slices[0];
     const uploaded_word = std.mem.readInt(u32, mock.buf_mem[bt_slice.offset..][0..4], .little);
     try std.testing.expectEqual(phys, uploaded_word);
+}
+
+test "KvPager logicalBlockIndex handles non-power-of-two ring windows" {
+    var specs = [_]KvLayerSpec{.{ .window = 2560 }};
+    var pager: KvPager = undefined;
+    pager.layer_specs = &specs;
+    try std.testing.expectEqual(@as(usize, 0), pager.logicalBlockIndex(0, 0));
+    try std.testing.expectEqual(@as(usize, 32), pager.logicalBlockIndex(0, 512));
+    try std.testing.expectEqual(@as(usize, 128), pager.logicalBlockIndex(0, 2048));
+    try std.testing.expectEqual(@as(usize, 159), pager.logicalBlockIndex(0, 2559));
+    try std.testing.expectEqual(@as(usize, 0), pager.logicalBlockIndex(0, 2560));
+    try std.testing.expectEqual(@as(usize, 32), pager.logicalBlockIndex(0, 3072));
 }

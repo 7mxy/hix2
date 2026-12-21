@@ -4,6 +4,7 @@ const abi = @import("abi");
 const util_mod = @import("util");
 const cli_args = @import("args.zig");
 const hal = @import("../hal/hal.zig");
+const gguf = @import("../loader/gguf.zig");
 const hix2pack = @import("../loader/hix2pack.zig");
 const model_config = @import("../loader/model_config.zig");
 const tokenizer = @import("../loader/tokenizer.zig");
@@ -20,6 +21,11 @@ const lfm3_runner = @import("../model/lfm3/runner.zig");
 const lfm3_cfg = @import("../model/lfm3/config.zig");
 const mistral5_engine = @import("../model/mistral5/engine.zig");
 const mistral5_weights = @import("../model/mistral5/weights.zig");
+const glimmer_cfg = @import("../model/glimmer/config.zig");
+const glimmer_types = @import("../model/glimmer/types.zig");
+const glimmer_weights = @import("../model/glimmer/weights.zig");
+const glimmer_engine = @import("../model/glimmer/engine.zig");
+const df_weights = @import("../loader/dflash2_weights.zig");
 const qwen4_runner = @import("../model/qwen4/runner.zig");
 const qwen4_types = @import("../model/qwen4/types.zig");
 const glp_runtime = @import("../model/glp_runtime.zig");
@@ -264,13 +270,21 @@ fn serveHttpWithModel(
 ) !void {
     var owned_tok: ?tokenizer.BpeTokenizer = if (tok_override == null and c.tokenizer_path != null)
         try tokenizer.BpeTokenizer.loadFromFile(c.allocator, c.tokenizer_path.?)
-    else if (tok_override == null and c.tokenizer_path == null and c.pack_file_path != null and !std.mem.endsWith(u8, c.pack_file_path.?, ".fitq")) blk: {
+    else if (tok_override == null and c.tokenizer_path == null and c.pack_file_path != null and std.mem.endsWith(u8, c.pack_file_path.?, ".hix2pack")) blk: {
         var pack_s = try hix2pack.Hix2PackStream.open(c.allocator, c.pack_file_path.?, false, false);
         defer pack_s.deinit();
         if (try pack_s.readEntryOptAlloc(c.allocator, "meta.tokenizer_json")) |tok_bytes| {
             defer c.allocator.free(tok_bytes);
             break :blk try tokenizer.BpeTokenizer.loadFromSlice(c.allocator, tok_bytes);
         }
+        break :blk null;
+    } else if (tok_override == null and c.tokenizer_path == null and c.pack_file_path != null and std.mem.endsWith(u8, c.pack_file_path.?, ".gguf")) blk: {
+        var gf = try gguf.GgufFile.open(c.allocator, c.pack_file_path.?);
+        defer gf.deinit();
+        if (gguf.synthesizeTokenizerJson(c.allocator, &gf)) |tok_bytes| {
+            defer c.allocator.free(tok_bytes);
+            break :blk try tokenizer.BpeTokenizer.loadFromSlice(c.allocator, tok_bytes);
+        } else |_| {}
         break :blk null;
     } else null;
     defer if (owned_tok) |*t| t.deinit();
@@ -613,6 +627,8 @@ pub const CommonServeOpts = struct {
     moe_offload_pct: ?u8 = null,
     kv_resident_tokens: u32 = 0,
     kv_host_tokens: usize = 0,
+    host_embed_opt: ?bool = null,
+    wmma_mode: util_mod.common.WmmaMode = .auto,
     spill_dir: ?[]const u8 = null,
     speculator_mode: spec.SpeculatorMode = .auto,
     mtp_model_spec: ?[]const u8 = null,
@@ -1603,7 +1619,7 @@ fn rejectQwen4OnlyServeOpts(
     out: anytype,
 ) !void {
     if (steer_file != null) {
-        try out.print("Error: --steer-file GLP steering is supported on qwen4_moe, mistral5, and lfm3_omni only\n", .{});
+        try out.print("Error: --steer-file GLP steering is supported on qwen4_moe, mistral5, lfm3_omni, and muse_glimmer only\n", .{});
         return error.InvalidArgs;
     }
     return rejectNonQwen4MoeServeOpts(moe_topk, moe_token_alpha_explicit, out);
@@ -1625,6 +1641,236 @@ pub const Mistral5ServeOpts = struct {
     kv_cache_mode_opt: ?kv_conv_pager.KvCacheMode = null,
     mtp_swap_order: bool = true,
 };
+
+pub const GlimmerServeOpts = struct {
+    common: CommonServeOpts,
+    sig: *hal.Signal,
+    kv_cache_mode_opt: ?kv_conv_pager.KvCacheMode = null,
+};
+
+const GlimmerBudget = struct {
+    max_seq: u32,
+    br: glimmer_types.VramEstimate,
+    min_need: u64,
+    kv_global_blocks: u32,
+};
+
+fn glimmerMinNeed(br: glimmer_types.VramEstimate) u64 {
+    return br.weights_bytes + br.scratch_bytes + br.kv_swa_bytes + br.dflash2_bytes + br.steer_bytes +
+        br.kv_global_per_block_bytes * 64;
+}
+
+fn resolveGlimmerBudget(
+    mc: *const model_config.ModelConfig,
+    w_est_override: u64,
+    host_embed: bool,
+    df2_est_bytes: u64,
+    ecfg_init: glimmer_types.EngineConfig,
+    explicit_max_seq: bool,
+    avail_util: u64,
+    avail_phys: u64,
+) !GlimmerBudget {
+    var ecfg = ecfg_init;
+    var max_seq = ecfg.max_seq_len;
+    var br = glimmer_types.estimateVramBreakdown(mc, w_est_override, host_embed, df2_est_bytes, ecfg);
+    var min_need = glimmerMinNeed(br);
+
+    if (!explicit_max_seq) {
+        const min_contract_seq: u32 = @intCast(@min(@as(u32, 131_072), mc.max_position_embeddings));
+        while (max_seq > min_contract_seq and br.total_bytes > avail_util) {
+            max_seq = @max(min_contract_seq, max_seq / 2);
+            ecfg.max_seq_len = max_seq;
+            br = glimmer_types.estimateVramBreakdown(mc, w_est_override, host_embed, df2_est_bytes, ecfg);
+            min_need = glimmerMinNeed(br);
+        }
+    }
+
+    if (br.total_bytes > avail_phys) {
+        return error.OutOfMemory;
+    }
+
+    const budget_for_kv = if (explicit_max_seq) avail_phys else @max(avail_util, br.total_bytes);
+    const headroom_budget = if (budget_for_kv > min_need) (budget_for_kv - min_need + br.kv_global_per_block_bytes * 64) else 0;
+    const max_fit_blks: u32 = if (br.kv_global_per_block_bytes > 0)
+        @intCast(@max(@as(u64, 64), headroom_budget / br.kv_global_per_block_bytes))
+    else
+        br.kv_global_blocks;
+    const kv_global_blocks: u32 = @max(br.kv_global_blocks, @min(max_fit_blks, br.kv_global_blocks * 2));
+    return .{
+        .max_seq = max_seq,
+        .br = br,
+        .min_need = min_need,
+        .kv_global_blocks = kv_global_blocks,
+    };
+}
+
+pub fn runGlimmerServe(opts: GlimmerServeOpts, out: anytype) !void {
+    const c = opts.common;
+    try rejectNonQwen4MoeServeOpts(c.moe_topk, c.moe_token_alpha_explicit, out);
+    const pfp = c.pack_file_path orelse {
+        try out.print("Error: muse_glimmer serving requires --model <dir|repo|file>\n", .{});
+        return error.InvalidArgs;
+    };
+    if (c.tp_world > 1) {
+        try out.print("Error: muse_glimmer currently supports single-GPU serving (--gpus 0 or single GPU id)\n", .{});
+        return error.InvalidArgs;
+    }
+    if (c.ram_budget_mb > 0 or c.moe_offload_pct != null or c.spill_dir != null) {
+        try out.print("Error: muse_glimmer does not support --ram-budget-mb, --moe-offload-pct, or --spill-dir\n", .{});
+        return error.InvalidArgs;
+    }
+
+    const gpu0: u32 = if (c.gpu_ids.len > 0) c.gpu_ids[0] else 0;
+    const vinfo = try glimmer_weights.readVramInfo(c.allocator, c.io, pfp);
+    const wmma_on = try glimmer_cfg.resolveWmmaEnabled(c.device.gfxTarget(gpu0), c.wmma_mode);
+
+    const df2_spec: ?[]const u8 = switch (c.speculator_mode) {
+        .none => null,
+        .dflash2 => c.dflash2_model_spec orelse c.mtp_model_spec orelse {
+            try out.print("Error: --speculator dflash2 requires --dflash2-model <dir|file>\n", .{});
+            return error.InvalidArgs;
+        },
+        .auto => c.dflash2_model_spec,
+        else => {
+            try out.print("Error: muse_glimmer supports --speculator auto|dflash2|none only\n", .{});
+            return error.InvalidArgs;
+        },
+    };
+
+    const steer_vram: u64 = if (c.steer_file) |sf|
+        try glp_runtime.probeFileDeviceVramBytes(
+            c.allocator,
+            c.io,
+            sf,
+            glimmer_types.glpHookTable(&vinfo.mc),
+            vinfo.mc.num_hidden_layers,
+            c.steer_allow_hook_mismatch,
+            c.steer_layers,
+        )
+    else
+        0;
+
+    var max_seq: u32 = @intCast(c.max_seq_len_opt orelse @min(@as(usize, 262_144), vinfo.mc.max_position_embeddings));
+    const max_active = std.math.clamp(c.max_active_seqs, 1, glimmer_types.max_batch_slots);
+    const kv_mode = opts.kv_cache_mode_opt orelse .int8_per32;
+    const eff_host_embed = c.host_embed_opt orelse vinfo.host_embed_recommended;
+    const df2_est_bytes: u64 = if (df2_spec) |ds|
+        df_weights.DFlash2Weights.estimateTotalVramBytes(
+            c.allocator,
+            c.io,
+            ds,
+            vinfo.mc.hidden_size,
+            vinfo.mc.intermediate_size,
+            vinfo.mc.vocab_size,
+            512,
+            max_active,
+        )
+    else
+        0;
+    const w_est_override = if (eff_host_embed) vinfo.weights_host_embed_bytes else vinfo.weights_dev_embed_bytes;
+
+    var ecfg = glimmer_types.EngineConfig{
+        .max_seq_len = max_seq,
+        .max_chunk = 512,
+        .max_active_seqs = max_active,
+        .served_model_name = c.served_model_name,
+        .kv_mode = kv_mode,
+        .host_embed = eff_host_embed,
+        .wmma_mode = c.wmma_mode,
+        .dflash2_model_spec = df2_spec,
+        .enforce_zero_eager_decode = true,
+        .steer_file = c.steer_file,
+        .steer_alpha = c.steer_alpha,
+        .steer_layers = c.steer_layers,
+        .steer_allow_hook_mismatch = c.steer_allow_hook_mismatch,
+        .steer_vram_bytes = steer_vram,
+    };
+
+    var br: glimmer_types.VramEstimate = undefined;
+    var min_need: u64 = 0;
+    const budget_probe = glimmer_types.estimateVramBreakdown(&vinfo.mc, w_est_override, eff_host_embed, df2_est_bytes, ecfg);
+    const probe_min_need = budget_probe.weights_bytes + budget_probe.scratch_bytes + budget_probe.kv_swa_bytes +
+        budget_probe.dflash2_bytes + budget_probe.steer_bytes + budget_probe.kv_global_per_block_bytes * 64;
+    const avail_util = computeMinAvailVram(c.io, c.allocator, c.topo, 1, c.gpu_mem_util, probe_min_need);
+    const avail_phys = computeMinAvailVram(c.io, c.allocator, c.topo, 1, 0.98, probe_min_need);
+
+    const budget = resolveGlimmerBudget(
+        &vinfo.mc,
+        w_est_override,
+        eff_host_embed,
+        df2_est_bytes,
+        ecfg,
+        c.max_seq_len_opt != null,
+        avail_util,
+        avail_phys,
+    ) catch |err| {
+        if (err == error.OutOfMemory) {
+            std.log.err("muse_glimmer context preflight exceeded available GPU VRAM (~{d} MiB)", .{
+                avail_phys / (1024 * 1024),
+            });
+        }
+        return err;
+    };
+    max_seq = budget.max_seq;
+    ecfg.max_seq_len = max_seq;
+    br = budget.br;
+    min_need = budget.min_need;
+    const kv_global_blocks = budget.kv_global_blocks;
+
+    const eng = try glimmer_engine.GlimmerEngine.init(
+        c.allocator,
+        c.io,
+        c.device,
+        gpu0,
+        c.q,
+        opts.sig,
+        c.hsaco_dir,
+        c.mem_kind,
+        pfp,
+        ecfg,
+        kv_global_blocks,
+    );
+    defer eng.deinit();
+
+    const BannerState = struct {
+        wmma: bool,
+        host_emb: bool,
+    };
+    const bs = BannerState{ .wmma = wmma_on, .host_emb = eff_host_embed };
+    _ = bs;
+    try serveHttpWithModel(
+        c,
+        eng,
+        null,
+        0,
+        null,
+        struct {
+            fn log(cmn: CommonServeOpts, eng_ptr: *glimmer_engine.GlimmerEngine, at: *const live_autotune.LiveAutotuner, w: anytype) !void {
+                const steer_mode_s: []const u8 = if (eng_ptr.rn.steer) |*st| @tagName(st.plan.mode) else "off";
+                try w.print(
+                    "[hix2-serve] arch=muse_glimmer model={s} format={s} quant={s} wmma={} host_embed={} layers={d} max_seq_len={d} chunk={d} max_seqs={d} kv={s} dflash2={} steer={s}",
+                    .{
+                        cmn.served_model_name,
+                        @tagName(eng_ptr.rn.w.format),
+                        @tagName(eng_ptr.rn.w.mc.quant_format),
+                        eng_ptr.rn.wmma_enabled,
+                        eng_ptr.rn.w.embed != .fq4 and eng_ptr.rn.w.embed != .f16,
+                        eng_ptr.rn.w.layers.len,
+                        eng_ptr.cfg.max_seq_len,
+                        eng_ptr.cfg.max_chunk,
+                        eng_ptr.slots.len,
+                        @tagName(eng_ptr.cfg.kv_mode),
+                        eng_ptr.df2 != null,
+                        steer_mode_s,
+                    },
+                );
+                try writeAutotuneBannerInfo(at, w);
+                try w.writeAll("\n");
+            }
+        }.log,
+        out,
+    );
+}
 
 pub fn runMistral5Serve(opts: Mistral5ServeOpts, out: anytype) !void {
     const c = opts.common;
@@ -2703,6 +2949,29 @@ test "Qwen4EngineConfig defaults keep legacy qsa_ws retired in serve" {
     const q4_cfg = @import("../model/qwen4/types.zig").Qwen4EngineConfig{};
     try std.testing.expectEqual(@as(u32, 0), q4_cfg.qsa_ws_vram_slots);
     try std.testing.expectEqual(@as(u32, 0), q4_cfg.qsa_ws_indexer_budget_override);
+}
+
+test "resolveGlimmerBudget keeps omitted context >= 128K or fails preflight" {
+    var mc = model_config.defaultsForArch(.muse_glimmer);
+    mc.quant_format = .fractional_q4;
+    mc.max_position_embeddings = 1_048_576;
+    const w_bytes = glimmer_types.estimateWeightsVramBytes(&mc, true);
+    const ecfg = glimmer_types.EngineConfig{ .max_seq_len = 262_144, .kv_mode = .int8_per32 };
+    const br_262 = glimmer_types.estimateVramBreakdown(&mc, w_bytes, true, 0, ecfg);
+    var ecfg_128 = ecfg;
+    ecfg_128.max_seq_len = 131_072;
+    const br_128 = glimmer_types.estimateVramBreakdown(&mc, w_bytes, true, 0, ecfg_128);
+
+    // When 262K exceeds avail_util but 128K fits within avail_phys, step down to 131072 (never 4K).
+    const ok_budget = try resolveGlimmerBudget(&mc, w_bytes, true, 0, ecfg, false, br_128.total_bytes + 64 * 1024 * 1024, br_128.total_bytes + 64 * 1024 * 1024);
+    try std.testing.expectEqual(@as(u32, 131_072), ok_budget.max_seq);
+    try std.testing.expect(ok_budget.kv_global_blocks >= ok_budget.br.kv_global_blocks);
+    try std.testing.expect(ok_budget.max_seq < 262_144 and br_262.total_bytes > br_128.total_bytes);
+
+    // When even 131072 exceeds avail_phys, fail preflight rather than dropping to 4K.
+    try std.testing.expectError(error.OutOfMemory, resolveGlimmerBudget(&mc, w_bytes, true, 0, ecfg, false, br_128.total_bytes - 1, br_128.total_bytes - 1));
+    // Explicit --max-seq-len exceeding avail_phys also fails preflight.
+    try std.testing.expectError(error.OutOfMemory, resolveGlimmerBudget(&mc, w_bytes, true, 0, ecfg, true, br_262.total_bytes - 1, br_262.total_bytes - 1));
 }
 
 test {

@@ -202,7 +202,7 @@ pub fn packCheckpointAtomic(
         .qwen4_moe => qwen4_pack.packQwen4CheckpointAtomic(allocator, model_dir, out_pack_path, out),
         .lfm3_omni, .lfm3 => lfm3_pack.packLfm3CheckpointAtomic(allocator, model_dir, out_pack_path, out),
         .mistral5 => mistral5_pack.packMistral5CheckpointAtomic(allocator, model_dir, out_pack_path, out),
-        .deepseek41 => error.UnsupportedModelArchitecture,
+        .deepseek41, .muse_glimmer => error.UnsupportedModelArchitecture,
     };
 }
 

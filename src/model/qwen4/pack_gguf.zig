@@ -128,19 +128,7 @@ fn metaAsU64(v: gguf.MetadataValue) ?u64 {
     };
 }
 
-fn metaAsI64(v: gguf.MetadataValue) ?i64 {
-    return switch (v) {
-        .u8_t => |x| x,
-        .u16_t => |x| x,
-        .u32_t => |x| x,
-        .u64_t => |x| if (x <= std.math.maxInt(i64)) @intCast(x) else null,
-        .i8_t => |x| x,
-        .i16_t => |x| x,
-        .i32_t => |x| x,
-        .i64_t => |x| x,
-        else => null,
-    };
-}
+const metaAsI64 = gguf.metaAsI64;
 
 fn firstPositiveScalarOrArrU32(gd: *const GgufDir, key: []const u8) ?u32 {
     const v = gd.getKv(key) orelse return null;
@@ -396,28 +384,7 @@ pub fn computeSourceIdForPath(allocator: std.mem.Allocator, path: []const u8) ![
     return computeGgufSourceId(&gd);
 }
 
-fn appendJsonStringEscaped(w: anytype, s: []const u8) !void {
-    try w.writeByte('"');
-    for (s) |c| {
-        switch (c) {
-            '"' => try w.writeAll("\\\""),
-            '\\' => try w.writeAll("\\\\"),
-            '\n' => try w.writeAll("\\n"),
-            '\r' => try w.writeAll("\\r"),
-            '\t' => try w.writeAll("\\t"),
-            0x08 => try w.writeAll("\\b"),
-            0x0c => try w.writeAll("\\f"),
-            else => {
-                if (c < 0x20) {
-                    try w.print("\\u{x:0>4}", .{c});
-                } else {
-                    try w.writeByte(c);
-                }
-            },
-        }
-    }
-    try w.writeByte('"');
-}
+const appendJsonStringEscaped = gguf.appendJsonStringEscaped;
 
 fn resolveTrunkAndMtpLayerCounts(gd: *const GgufDir) !struct { num_layers: u32, mtp_layers: u32 } {
     const block_count = gd.getU32("qwen4exp.block_count") orelse return error.MissingConfigField;
@@ -604,122 +571,13 @@ pub fn synthesizeConfigJson(allocator: std.mem.Allocator, gd: *const GgufDir) ![
 
 /// Synthesizes HuggingFace-compatible `tokenizer.json` bytes from `tokenizer.ggml.*` KVs.
 pub fn synthesizeTokenizerJson(allocator: std.mem.Allocator, gd: *const GgufDir) ![]u8 {
-    const tokens_kv = gd.getKv("tokenizer.ggml.tokens") orelse return error.MissingGgufTokenizer;
-    if (tokens_kv.* != .array_t) return error.InvalidGgufTokenizer;
-    const tokens = tokens_kv.array_t.items;
-
-    const types_arr = if (gd.getKv("tokenizer.ggml.token_type")) |tv|
-        (if (tv.* == .array_t) tv.array_t.items else null)
-    else
-        null;
-    const merges_arr = if (gd.getKv("tokenizer.ggml.merges")) |mv|
-        (if (mv.* == .array_t) mv.array_t.items else null)
-    else
-        null;
-
-    const pre_str = gd.getString("tokenizer.ggml.pre") orelse "qwen4";
-    const ignore_merges = std.mem.eql(u8, pre_str, "qwen4");
-
-    var aw = std.Io.Writer.Allocating.init(allocator);
-    errdefer aw.deinit();
-    const w = &aw.writer;
-
-    try w.writeAll("{\n");
-    try w.writeAll("  \"version\": \"1.0\",\n");
-    try w.writeAll("  \"truncation\": null,\n");
-    try w.writeAll("  \"padding\": null,\n");
-    try w.writeAll("  \"added_tokens\": [");
-
-    var added_count: usize = 0;
-    for (tokens, 0..) |tok_v, tid| {
-        if (tok_v != .string_t) return error.InvalidGgufTokenizer;
-        const tok_s = tok_v.string_t;
-        const ttype: i64 = if (types_arr != null and tid < types_arr.?.len)
-            (metaAsI64(types_arr.?[tid]) orelse 1)
-        else
-            (if (std.mem.startsWith(u8, tok_s, "<|") and std.mem.endsWith(u8, tok_s, "|>")) @as(i64, 3) else @as(i64, 1));
-        if (ttype == 3 or ttype == 4) {
-            if (added_count > 0) try w.writeByte(',');
-            try w.writeAll("\n    {\"id\": ");
-            try w.print("{d}", .{tid});
-            try w.writeAll(", \"content\": ");
-            try appendJsonStringEscaped(w, tok_s);
-            try w.print(", \"single_word\": false, \"lstrip\": false, \"rstrip\": false, \"normalized\": false, \"special\": {s}}}", .{
-                if (ttype == 3) "true" else "false",
-            });
-            added_count += 1;
-        }
-    }
-    if (added_count > 0) try w.writeByte('\n') else {}
-    try w.writeAll("  ],\n");
-
-    try w.writeAll("  \"normalizer\": null,\n");
-    try w.writeAll(
-        \\  "pre_tokenizer": {
-        \\    "type": "Sequence",
-        \\    "pretokenizers": [
-        \\      {
-        \\        "type": "Split",
-        \\        "pattern": {
-        \\          "Regex": "(?i:'s|'t|'re|'ve|'m|'ll|'d)|[^\\r\\n\\p{L}\\p{N}]?\\p{L}+|\\p{N}| ?[^\\s\\p{L}\\p{N}]+[\\r\\n]*|\\s*[\\r\\n]+|\\s+(?!\\S)|\\s+"
-        \\        },
-        \\        "behavior": "Isolated",
-        \\        "invert": false
-        \\      },
-        \\      {
-        \\        "type": "ByteLevel",
-        \\        "add_prefix_space": false,
-        \\        "trim_offsets": true,
-        \\        "use_regex": false
-        \\      }
-        \\    ]
-        \\  },
-        \\  "post_processor": {
-        \\    "type": "ByteLevel",
-        \\    "add_prefix_space": true,
-        \\    "trim_offsets": false,
-        \\    "use_regex": true
-        \\  },
-        \\  "decoder": {
-        \\    "type": "ByteLevel",
-        \\    "add_prefix_space": true,
-        \\    "trim_offsets": true,
-        \\    "use_regex": true
-        \\  },
-        \\  "model": {
-        \\    "type": "BPE",
-        \\    "dropout": null,
-        \\    "unk_token": null,
-        \\    "continuing_subword_prefix": "",
-        \\    "end_of_word_suffix": "",
-        \\    "fuse_unk": false,
-        \\    "byte_fallback": false,
-        \\
+    return gguf.synthesizeTokenizerJsonFromKv(
+        allocator,
+        gd.getKv("tokenizer.ggml.tokens"),
+        gd.getKv("tokenizer.ggml.token_type"),
+        gd.getKv("tokenizer.ggml.merges"),
+        gd.getString("tokenizer.ggml.pre") orelse "qwen4",
     );
-    try w.print("    \"ignore_merges\": {s},\n", .{if (ignore_merges) "true" else "false"});
-    try w.writeAll("    \"vocab\": {");
-    for (tokens, 0..) |tok_v, tid| {
-        if (tid > 0) try w.writeByte(',');
-        try w.writeAll("\n      ");
-        try appendJsonStringEscaped(w, tok_v.string_t);
-        try w.print(": {d}", .{tid});
-    }
-    try w.writeAll("\n    },\n");
-    try w.writeAll("    \"merges\": [");
-    if (merges_arr) |m_items| {
-        for (m_items, 0..) |mv, mi| {
-            if (mv != .string_t) return error.InvalidGgufTokenizer;
-            if (mi > 0) try w.writeByte(',');
-            try w.writeAll("\n      ");
-            try appendJsonStringEscaped(w, mv.string_t);
-        }
-        if (m_items.len > 0) try w.writeAll("\n    ");
-    }
-    try w.writeAll("]\n");
-    try w.writeAll("  }\n");
-    try w.writeAll("}\n");
-
-    return aw.toOwnedSlice();
 }
 
 pub fn validateQwen4GgufInvariants(mc: *const model_config.ModelConfig) !void {

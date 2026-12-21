@@ -35,6 +35,7 @@ pub const CliConfig = struct {
     hsaco_dir_opt: ?[]const u8 = null,
     sdma_enabled: bool = false,
     p2p_mode_opt: ?util_mod.env.P2pMode = null,
+    wmma_mode: util_mod.common.WmmaMode = .auto,
 
     // Unified model & HF Hub
     model_spec: ?[]const u8 = null,
@@ -74,6 +75,7 @@ pub const CliConfig = struct {
     moe_offload_pct: ?u8 = null,
     kv_resident_tokens: u32 = 0,
     kv_host_tokens: usize = 0,
+    host_embed_opt: ?bool = null,
     spill_dir: ?[]const u8 = null,
     speculator_mode: spec.SpeculatorMode = .auto,
     mtp_model_spec: ?[]const u8 = null,
@@ -127,6 +129,7 @@ pub const CliConfig = struct {
     run_test_lfm3: bool = false,
     run_test_mistral5: bool = false,
     run_test_mistral5_vision: bool = false,
+    run_test_glimmer: bool = false,
     run_test_vektor1: bool = false,
 
     run_bench_attn: bool = false,
@@ -173,7 +176,7 @@ pub const CliConfig = struct {
             self.run_test_hi2v5 or self.run_test_iq4 or self.run_test_fitq or self.run_test_real_inkling2 or self.run_test_real_qwen4 or
             self.run_test_qwen4 or self.run_test_qwen4_e2e or self.run_test_qwen4_vision or
             self.run_test_qwen4_megakernel or self.run_test_qwen4_tp or
-            self.run_test_lfm3 or self.run_test_mistral5 or self.run_test_mistral5_vision or self.run_test_vektor1;
+            self.run_test_lfm3 or self.run_test_mistral5 or self.run_test_mistral5_vision or self.run_test_glimmer or self.run_test_vektor1;
     }
 
     pub fn hasAnyBenchSuite(self: *const CliConfig) bool {
@@ -192,7 +195,7 @@ pub const CliConfig = struct {
             self.run_test_hi2v5 or self.run_test_iq4 or self.run_test_fitq or self.run_test_real_inkling2 or self.run_test_real_qwen4 or
             self.run_test_qwen4 or self.run_test_qwen4_e2e or self.run_test_qwen4_vision or
             self.run_test_qwen4_megakernel or self.run_test_qwen4_tp or
-            self.run_test_lfm3 or self.run_test_mistral5 or self.run_test_mistral5_vision or self.hasAnyBenchSuite();
+            self.run_test_lfm3 or self.run_test_mistral5 or self.run_test_mistral5_vision or self.run_test_glimmer or self.hasAnyBenchSuite();
     }
 
     pub fn shouldResolveModel(self: *const CliConfig) bool {
@@ -269,8 +272,8 @@ fn isKnownOption(s: []const u8) bool {
         "--revision",         "--cache-dir",                 "--hf-token",
         "--offline",          "--tokenizer",                 "--gpus",
         "--arch",             "--backend",                   "--cpu-isa",
-        "--cpu-threads",      "--hsaco-dir",                 "--sdma",
-        "--no-sdma",          "--p2p",                       "--host",
+        "--cpu-threads",      "--hsaco-dir",                 "--sdma",             "--no-sdma",                   "--p2p",                      "--wmma",
+        "--no-wmma",          "--host",                      "--port",                     "--served-model-name",
         "--port",             "--served-model-name",         "--max-seq-len",
         "--max-active-seqs",  "--kv-cache",                  "--moe-act",
         "--kv-resident",      "--kv-host-tokens",            "--gpu-memory-utilization",
@@ -284,8 +287,8 @@ fn isKnownOption(s: []const u8) bool {
         "--max-tokens",       "--out",                       "--target-bpw",
         "--activation",       "--gate-tier",                 "--bootstrap",
         "--min-tokens",       "--steer-file",                "--steer-alpha",
-        "--steer-layers",     "--steer-allow-hook-mismatch", "--moe-topk",
-        "--moe-token-alpha",
+        "--steer-layers",     "--steer-allow-hook-mismatch", "--host-embed",               "--no-host-embed",
+        "--moe-topk",         "--moe-token-alpha",
     };
     for (known) |opt| {
         if (std.mem.eql(u8, sp.flag, opt)) return true;
@@ -364,7 +367,7 @@ fn isTestSuiteName(s: []const u8) bool {
         "kv-offload",    "moe-offload",      "hi2v5",    "iq4", "fitq",
         "real-inkling2", "real-qwen4",       "qwen4",    "qwen4-e2e",
         "qwen4-vision",  "qwen4-megakernel", "qwen4-tp", "lfm3",
-        "mistral5",      "mistral5-vision",  "vektor1",
+        "mistral5",      "mistral5-vision",  "glimmer",  "vektor1",
     };
     for (suites) |name| {
         if (std.mem.eql(u8, s, name)) return true;
@@ -435,6 +438,8 @@ fn applyTestSuite(c: *CliConfig, name: []const u8) bool {
         c.run_test_mistral5 = true;
     } else if (std.mem.eql(u8, name, "mistral5-vision")) {
         c.run_test_mistral5_vision = true;
+    } else if (std.mem.eql(u8, name, "glimmer")) {
+        c.run_test_glimmer = true;
     } else if (std.mem.eql(u8, name, "vektor1")) {
         c.run_test_vektor1 = true;
     } else {
@@ -528,6 +533,21 @@ fn parseCommonOption(c: *CliConfig, arg: []const u8, arg_it: anytype, cli_model_
             try out.print("Error: unknown --p2p '{s}' (expected auto, on, or off)\n", .{raw_p2p});
             return error.InvalidArgs;
         };
+    } else if (std.mem.eql(u8, sp.flag, "--wmma")) {
+        const raw_wmma = try takeOptionValue(sp.flag, sp.eq_val, arg_it, out);
+        c.wmma_mode = util_mod.common.parseWmmaMode(raw_wmma) orelse {
+            try out.print("Error: unknown --wmma '{s}' (expected auto, on, or off)\n", .{raw_wmma});
+            return error.InvalidArgs;
+        };
+    } else if (std.mem.eql(u8, sp.flag, "--no-wmma")) {
+        if (sp.eq_val != null) return error.InvalidArgs;
+        c.wmma_mode = .off;
+    } else if (std.mem.eql(u8, sp.flag, "--host-embed")) {
+        if (sp.eq_val != null) return error.InvalidArgs;
+        c.host_embed_opt = true;
+    } else if (std.mem.eql(u8, sp.flag, "--no-host-embed")) {
+        if (sp.eq_val != null) return error.InvalidArgs;
+        c.host_embed_opt = false;
     } else {
         return false;
     }
@@ -942,6 +962,7 @@ pub fn printUsage(cmd: Command, out: anytype) !void {
             \\  --hsaco-dir <dir>                 Override .hsaco directory (env: HIX2_HSACO_DIR)
             \\  --sdma | --no-sdma                Enable/disable KFD SDMA DMA queues (env: HIX2_SDMA=1|0, default: off)
             \\  --p2p <auto|on|off>               P2P transport or host-mailbox fallback (env: HIX2_P2P, default: auto)
+            \\  --wmma <auto|on|off> | --no-wmma  Toggle RDNA3 WMMA kernels vs Wave32 dot2/sdot4 fallback (default: auto)
             \\
             \\Memory & Capacity (all optimization paths auto-selected):
             \\  --max-seq-len <n>                 Max KV context (default: model max auto-fit to VRAM)
@@ -958,6 +979,7 @@ pub fn printUsage(cmd: Command, out: anytype) !void {
             \\                                    Speculative decoding mode (default: auto)
             \\  --mtp-model <dir|file>            Override/companion MTP weights (safetensors file or dir)
             \\  --dflash2-model <dir|file>        Companion DFlash2 draft model (safetensors file or dir)
+            \\  --host-embed / --no-host-embed    Force Muse-Glimmer embeddings in host RAM vs VRAM
             \\  --solospec-adapter <dir>          NVIDIA SoloSpec LoRA adapter bundle dir (NVlabs/SoloSpec)
             \\  --profile <off|step|phase|full>   Opt-in eBPF/AQL profiler + /debug/profile (default: off)
         ++ "\n" ++ AUTOTUNE_HELP_LINES ++
@@ -1807,6 +1829,36 @@ test "applyArgs and applyEnv parse --moe-topk and --moe-token-alpha with CLI ove
     {
         var c = CliConfig{};
         const argv = [_][]const u8{ "serve", "/tmp/q4.hix2pack", "--p2p", "bogus" };
+        var it = SliceArgIter{ .items = &argv };
+        try std.testing.expectError(error.InvalidArgs, applyArgs(&c, &it, &disc.writer));
+    }
+    // --wmma <auto|on|off|1|0> / --no-wmma and --host-embed / --no-host-embed work across serve, test, and bench
+    {
+        var c = CliConfig{};
+        const argv = [_][]const u8{ "serve", "/tmp/q4.hix2pack", "--wmma", "on", "--host-embed" };
+        var it = SliceArgIter{ .items = &argv };
+        try applyArgs(&c, &it, &disc.writer);
+        try std.testing.expectEqual(util_mod.common.WmmaMode.on, c.wmma_mode);
+        try std.testing.expectEqual(@as(?bool, true), c.host_embed_opt);
+    }
+    {
+        var c = CliConfig{};
+        const argv = [_][]const u8{ "test", "glimmer", "--wmma=0", "--no-host-embed", "--gpus", "0" };
+        var it = SliceArgIter{ .items = &argv };
+        try applyArgs(&c, &it, &disc.writer);
+        try std.testing.expectEqual(util_mod.common.WmmaMode.off, c.wmma_mode);
+        try std.testing.expectEqual(@as(?bool, false), c.host_embed_opt);
+    }
+    {
+        var c = CliConfig{};
+        const argv = [_][]const u8{ "bench", "attn", "--no-wmma" };
+        var it = SliceArgIter{ .items = &argv };
+        try applyArgs(&c, &it, &disc.writer);
+        try std.testing.expectEqual(util_mod.common.WmmaMode.off, c.wmma_mode);
+    }
+    {
+        var c = CliConfig{};
+        const argv = [_][]const u8{ "serve", "/tmp/q4.hix2pack", "--wmma", "bogus" };
         var it = SliceArgIter{ .items = &argv };
         try std.testing.expectError(error.InvalidArgs, applyArgs(&c, &it, &disc.writer));
     }

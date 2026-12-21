@@ -1229,9 +1229,10 @@ const HeaderRawSpans = struct {
     tensor_sha256_span: JsonSpan,
     sig_val_span: JsonSpan,
     model_config_span: ?JsonSpan = null,
+    drafter_config_span: ?JsonSpan = null,
 };
 
-const ScanCtx = enum { none, meta, meta_model };
+const ScanCtx = enum { none, meta, meta_model, meta_drafter, meta_drafter_source };
 
 const JsonScanner = struct {
     allocator: std.mem.Allocator,
@@ -1241,6 +1242,7 @@ const JsonScanner = struct {
     tensor_sha256_span: ?JsonSpan = null,
     sig_val_span: ?JsonSpan = null,
     model_config_span: ?JsonSpan = null,
+    drafter_config_span: ?JsonSpan = null,
 
     fn skipWs(self: *JsonScanner) void {
         while (self.pos < self.src.len) {
@@ -1338,6 +1340,10 @@ const JsonScanner = struct {
                         .meta
                     else if (depth == 1 and ctx == .meta and std.mem.eql(u8, key, "model"))
                         .meta_model
+                    else if (depth == 1 and ctx == .meta and std.mem.eql(u8, key, "drafter"))
+                        .meta_drafter
+                    else if (depth == 2 and ctx == .meta_drafter and std.mem.eql(u8, key, "source"))
+                        .meta_drafter_source
                     else
                         .none;
                     try self.scanValue(depth + 1, child_ctx);
@@ -1355,6 +1361,10 @@ const JsonScanner = struct {
                     } else if (depth == 2 and ctx == .meta_model and std.mem.eql(u8, key, "config")) {
                         if (val_end > val_start and self.src[val_start] == '{') {
                             self.model_config_span = .{ .start = val_start, .end = val_end };
+                        }
+                    } else if (depth == 3 and ctx == .meta_drafter_source and std.mem.eql(u8, key, "config")) {
+                        if (val_end > val_start and self.src[val_start] == '{') {
+                            self.drafter_config_span = .{ .start = val_start, .end = val_end };
                         }
                     }
 
@@ -1452,6 +1462,7 @@ fn scanHeaderAndExtractSpans(allocator: std.mem.Allocator, json_bytes: []const u
         .tensor_sha256_span = sc.tensor_sha256_span orelse return error.MissingFitqTensorSha256,
         .sig_val_span = sc.sig_val_span orelse return error.MissingFitqSignature,
         .model_config_span = sc.model_config_span,
+        .drafter_config_span = sc.drafter_config_span,
     };
 }
 
@@ -1706,9 +1717,11 @@ fn openV1Mapped(
             }
         }
     }
-    // Extract raw JSON slice of validated `meta.model.config` if present.
+    // Extract raw JSON slice of validated `meta.model.config` (or `meta.drafter.source.config` for standalone drafter.fitq) if present.
     if (raw_spans.model_config_span) |mcs| {
         model_config_json = json_bytes[mcs.start..mcs.end];
+    } else if (raw_spans.drafter_config_span) |dcs| {
+        model_config_json = json_bytes[dcs.start..dcs.end];
     }
 
     // meta.source_files (§4.2.1, §11.1)
@@ -2417,7 +2430,7 @@ test "FITQ §6.8 short ring 160 & ring 32 vectors (12 vectors) + all-zero invari
     try std.testing.expect(!checkPadBits(.t3p5, &.{ 0, 1, 0, 0 }, 32));
 }
 
-fn buildSignedTestFitqBytes(
+pub fn buildSignedTestFitqBytes(
     allocator: std.mem.Allocator,
     tensors_json: []const u8,
     tensor_sha256_json: []const u8,
@@ -2642,4 +2655,23 @@ test "FITQ JSON scanner depth guard and exact meta.model.config extraction" {
     defer ff.deinit();
     try std.testing.expect(ff.model_config_json != null);
     try std.testing.expectEqualStrings("{\"hidden_size\":2048}", ff.model_config_json.?);
+
+    // Standalone drafter.fitq stores config under `meta.drafter.source.config`.
+    const df_extra =
+        "\"drafter\":{\"target\":{\"model_type\":\"muse_glimmer\",\"config_sha256\":\"" ++
+        "0000000000000000000000000000000000000000000000000000000000000000\"},\"source\":{\"config\":{\"dflash_config\":{\"block_size\":16}}}},";
+    const df_bytes = try buildSignedTestFitqBytes(alloc, tensors_json, tsha_json, "1.0", df_extra, payload);
+    defer alloc.free(df_bytes);
+    const df_path = "/tmp/hix2_test_fitq_drafter_cfg_span.fitq";
+    {
+        const f = try std.Io.Dir.createFileAbsolute(io, df_path, .{});
+        defer f.close(io);
+        try f.writeStreamingAll(io, df_bytes);
+    }
+    defer std.Io.Dir.deleteFileAbsolute(io, df_path) catch {};
+
+    var ff_df = try FitqFile.open(alloc, io, df_path, .{ .verify_tensor_sha256 = true });
+    defer ff_df.deinit();
+    try std.testing.expect(ff_df.model_config_json != null);
+    try std.testing.expectEqualStrings("{\"dflash_config\":{\"block_size\":16}}", ff_df.model_config_json.?);
 }

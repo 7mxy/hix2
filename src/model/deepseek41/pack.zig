@@ -50,6 +50,21 @@ fn isIndexedShard(dir: *const st_dir.SafetensorsDir, name: []const u8) bool {
     return false;
 }
 
+fn isArchivedShard(dir: *const st_dir.SafetensorsDir, name: []const u8) bool {
+    return isIndexedShard(dir, name) or (std.mem.eql(u8, name, "mtp.safetensors") and dir.mtp_file != null);
+}
+
+fn validateSourceDirMembership(dir: *const st_dir.SafetensorsDir) !void {
+    const io = std.Io.Threaded.global_single_threaded.io();
+    var source_dir = std.Io.Dir.cwd().openDir(io, dir.dir_path, .{ .iterate = true }) catch return error.CheckpointChanged;
+    defer source_dir.close(io);
+    var iter = source_dir.iterate();
+    while (iter.next(io) catch return error.CheckpointChanged) |entry| {
+        if (!std.mem.endsWith(u8, entry.name, ".safetensors")) continue;
+        if (!isArchivedShard(dir, entry.name)) return error.CheckpointChanged;
+    }
+}
+
 fn collectCheckpoint(allocator: std.mem.Allocator, dir: *st_dir.SafetensorsDir) !Checkpoint {
     // The pack command can prune source shards. Reject unindexed safetensors
     // so no checkpoint tensors would be lost by that existing option.
@@ -59,7 +74,7 @@ fn collectCheckpoint(allocator: std.mem.Allocator, dir: *st_dir.SafetensorsDir) 
     var iter = source_dir.iterate();
     while (try iter.next(io)) |entry| {
         if (!std.mem.endsWith(u8, entry.name, ".safetensors")) continue;
-        if (!isIndexedShard(dir, entry.name) and !(std.mem.eql(u8, entry.name, "mtp.safetensors") and dir.mtp_file != null)) return error.InvalidSafetensorsIndex;
+        if (!isArchivedShard(dir, entry.name)) return error.InvalidSafetensorsIndex;
     }
     var result = Checkpoint{ .names = std.StringHashMap(usize).init(allocator) };
     errdefer result.deinit(allocator);
@@ -225,6 +240,7 @@ fn hashSourceFile(allocator: std.mem.Allocator, h: *Sha256, dir_path: []const u8
 }
 
 fn sourceId(allocator: std.mem.Allocator, dir: *const st_dir.SafetensorsDir, metadata: []const Metadata) ![32]u8 {
+    try validateSourceDirMembership(dir);
     var h = Sha256.init(.{});
     h.update("deepseek41-native-v2\x00");
     for (metadata) |entry| {
@@ -408,14 +424,16 @@ fn writeFixtureIndex(dir: std.Io.Dir, io: std.Io, a: []const FixtureTensor, b: [
     try dir.writeFile(io, .{ .sub_path = "model.safetensors.index.json", .data = json.written() });
 }
 
-const ReplaceShardOnFlush = struct {
+const RenameOnFlush = struct {
     dir: std.Io.Dir,
     io: std.Io,
+    src_name: []const u8,
+    dst_name: []const u8,
 
-    fn print(_: *ReplaceShardOnFlush, comptime _: []const u8, _: anytype) !void {}
+    fn print(_: *RenameOnFlush, comptime _: []const u8, _: anytype) !void {}
 
-    fn flush(self: *ReplaceShardOnFlush) !void {
-        try self.dir.rename("replacement.pending", self.dir, "b.safetensors", self.io);
+    fn flush(self: *RenameOnFlush) !void {
+        try self.dir.rename(self.src_name, self.dir, self.dst_name, self.io);
     }
 };
 
@@ -565,7 +583,7 @@ test "pack DeepSeek 1214 preserves native mixed tensor layouts, metadata, and at
     part_b[0].data = &.{ 129, 129, 129, 129, 129, 129, 129, 129 };
     try writeFixtureShard(tmp.dir, io, "replacement.pending", &part_b);
     try tmp.dir.writeFile(io, .{ .sub_path = "tokenizer.json", .data = "{\"version\":1}" });
-    var replacing_writer = ReplaceShardOnFlush{ .dir = tmp.dir, .io = io };
+    var replacing_writer = RenameOnFlush{ .dir = tmp.dir, .io = io, .src_name = "replacement.pending", .dst_name = "b.safetensors" };
     try std.testing.expectError(error.CheckpointChanged, packDeepSeek41CheckpointAtomic(allocator, path, out_path, &replacing_writer));
     {
         var preserved = try hix2pack.Hix2PackStream.open(allocator, out_path, false, true);
@@ -609,4 +627,29 @@ test "pack DeepSeek 1214 preserves native mixed tensor layouts, metadata, and at
     var single_stream = try hix2pack.Hix2PackStream.open(allocator, out_path, false, true);
     defer single_stream.deinit();
     for (single) |tensor| try expectPackedTensor(allocator, &single_stream, tensor);
+
+    // A new unarchived shard arriving mid-stream must abort before commit/prune.
+    try tmp.dir.writeFile(io, .{ .sub_path = "tokenizer.json", .data = "{\"version\":2}" });
+    try writeFixtureShard(tmp.dir, io, "extra.pending", &mtp);
+    var extra_writer = RenameOnFlush{ .dir = tmp.dir, .io = io, .src_name = "extra.pending", .dst_name = "extra.safetensors" };
+    try std.testing.expectError(error.CheckpointChanged, packDeepSeek41CheckpointAtomic(allocator, path, out_path, &extra_writer));
+    {
+        var preserved = try hix2pack.Hix2PackStream.open(allocator, out_path, false, true);
+        defer preserved.deinit();
+        try std.testing.expectEqualSlices(u8, &single_hdr.sha256, &preserved.header.sha256);
+    }
+    try tmp.dir.deleteFile(io, "extra.safetensors");
+
+    // A newly arriving mtp.safetensors (when none existed initially) must also abort.
+    try tmp.dir.deleteFile(io, "mtp.safetensors");
+    const no_mtp_hdr = try model_pack.packCheckpointAtomic(allocator, path, out_path, &writer);
+    try tmp.dir.writeFile(io, .{ .sub_path = "tokenizer.json", .data = "{\"version\":3}" });
+    try writeFixtureShard(tmp.dir, io, "mtp.pending", &mtp);
+    var mtp_writer = RenameOnFlush{ .dir = tmp.dir, .io = io, .src_name = "mtp.pending", .dst_name = "mtp.safetensors" };
+    try std.testing.expectError(error.CheckpointChanged, packDeepSeek41CheckpointAtomic(allocator, path, out_path, &mtp_writer));
+    {
+        var preserved = try hix2pack.Hix2PackStream.open(allocator, out_path, false, true);
+        defer preserved.deinit();
+        try std.testing.expectEqualSlices(u8, &no_mtp_hdr.sha256, &preserved.header.sha256);
+    }
 }

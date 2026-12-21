@@ -223,11 +223,8 @@ pub fn pruneSafetensorsInDir(
     if ((pf.header.meta.flags & hix2pack.PACK_FLAG_ARCH_DEEPSEEK41) != 0 and !has_source_shards) {
         return error.CannotPruneWithoutValidPack;
     }
-    if (has_source_shards) {
-        pf.verifySha256(allocator) catch return error.CannotPruneWithoutValidPack;
-    }
     const archived_shards_opt = if (has_source_shards)
-        (pf.readEntryAlloc(allocator, "meta.source_shards") catch return error.CannotPruneWithoutValidPack)
+        (pf.readVerifiedEntryAlloc(allocator, "meta.source_shards") catch return error.CannotPruneWithoutValidPack)
     else
         null;
     defer if (archived_shards_opt) |b| allocator.free(b);

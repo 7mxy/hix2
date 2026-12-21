@@ -1796,3 +1796,9 @@ test "Mistral5 estimateVramBreakdown and computePoolBlocksForBudget support MoeE
     try std.testing.expectEqual(@as(u32, 0), computePoolBlocksForBudget(&info, cfg_full, 1, v620_budget));
     try std.testing.expect(computePoolBlocksForBudget(&info, cfg_off, 1, v620_budget) >= 16_384);
 }
+
+test "Mistral5 engine and runner semantic closure" {
+    std.testing.refAllDecls(Mistral5Engine);
+    std.testing.refAllDecls(runner_mod.Runner);
+    std.testing.refAllDecls(weights_mod);
+}

@@ -1714,6 +1714,22 @@ pub const MoeExpertPager = struct {
         return ExpertPager(Qwen4Format).computePlannedRamBytes(allocator, n_layers, n_exp, page_bytes_per_layer, cfg);
     }
 
+    pub fn measurePackLayerPageBytes(
+        allocator: std.mem.Allocator,
+        w13_blob: []const u8,
+        w2_blob: []const u8,
+        n_exp: usize,
+    ) !usize {
+        const parsed = try Qwen4Format.parseLayerMetas(allocator, .{
+            .pack = .{
+                .w13_blobs = &.{w13_blob},
+                .w2_blobs = &.{w2_blob},
+            },
+        }, 0, n_exp);
+        allocator.free(parsed.metas);
+        return parsed.page_bytes;
+    }
+
     pub fn initStaged(
         allocator: std.mem.Allocator,
         device: ?hal.DeviceHAL,

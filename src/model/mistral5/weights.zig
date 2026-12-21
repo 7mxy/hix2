@@ -349,12 +349,10 @@ fn loadExperts(
                 defer allocator.free(d2_arr);
                 try hi2_blob.fillV6DescsFromBlob(w2_blob, 0, d2_arr);
 
-                const w1_descs_sl = try arena.alloc(h1.num_slices * @sizeOf(abi.Hix2Hi2V6Desc), 64);
-                const w2_descs_sl = try arena.alloc(h2.num_slices * @sizeOf(abi.Hix2Hi2V6Desc), 64);
-                const w1_blobs = [_][]const u8{w1_blob};
-                const w2_blobs = [_][]const u8{w2_blob};
-                try ep.stageLayerFromBlobSet(moe_layer_idx, .{ .pack = .{ .w13_blobs = &w1_blobs, .w2_blobs = &w2_blobs } }, 0);
-                try ep.setDescTables(moe_layer_idx, arena.buf, w1_descs_sl.offset, arena.buf, w2_descs_sl.offset);
+                const w1_descs_sl = try arena.allocUpload(device, std.mem.sliceAsBytes(d1_arr), 64);
+                const w2_descs_sl = try arena.allocUpload(device, std.mem.sliceAsBytes(d2_arr), 64);
+                ep.attachLayerDescTables(moe_layer_idx, arena.buf, w1_descs_sl.offset, arena.buf, w2_descs_sl.offset);
+                try ep.stageLayer(moe_layer_idx, w1_blob, w2_blob);
 
                 const w1_ucid = hi2V6UniformSoaNoCb3Cid(d1_arr);
                 const w2_ucid = hi2V6UniformSoaNoCb3Cid(d2_arr);
@@ -747,7 +745,7 @@ fn measureMoePageBytesPerLayer(
             w2_sh_owned = s;
             break :blk2 s;
         };
-        out[mi] = try expert_pager.MoeExpertPager.measureLayerPageBytes(&.{w1_blob}, &.{w2_blob}, 0, n_exp);
+        out[mi] = try expert_pager.MoeExpertPager.measurePackLayerPageBytes(allocator, w1_blob, w2_blob, n_exp);
         mi += 1;
     }
     return out;
@@ -1213,8 +1211,8 @@ test "packMistral5ToPath + readPackVramInfo supports Option C4 row_i8 emb, HIX2V
     }
 
     // MTP layer with HI2 v6.2 experts (cid=2)
-    try helper.addVal(allocator, &tensors, "mtp_hidden_norm.weight", .bf16, &.{128}, 0);
-    try helper.addVal(allocator, &tensors, "mtp_embed_norm.weight", .bf16, &.{128}, 0);
+    try helper.addVal(allocator, &tensors, "mtp_norm_h.weight", .bf16, &.{128}, 0);
+    try helper.addVal(allocator, &tensors, "mtp_norm_e.weight", .bf16, &.{128}, 0);
     try helper.addVal(allocator, &tensors, "mtp_linear.weight", .bf16, &.{ 128, 256 }, 0);
     try helper.addVal(allocator, &tensors, "mtp_norm.weight", .bf16, &.{128}, 0);
     try helper.addVal(allocator, &tensors, "mtp_layers.0.attention_norm.weight", .bf16, &.{128}, 0);

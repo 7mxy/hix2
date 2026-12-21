@@ -188,7 +188,7 @@ Tagged `v*` releases auto-publish the distroless image to `ghcr.io/blivioniag/hi
 
 Repacks a safetensors directory into a `.hix2pack` archive (defaults to `<model-dir>/model.hix2pack`). Pass `--prune-safetensors` to delete top-level `*.safetensors` after `.hix2pack` header check (keep backups until payload integrity is independently verified).
 
-Native DeepSeek-V4.1-Flash-1214 safetensors can be packed with this command. The archive preserves the indexed tensor names, dtypes, shapes, and values, including packed FP4 experts, 32×32 FP8 scale tiles, and per-row Engram scales. Configuration, tokenizer, and available generation metadata are embedded. DeepSeek-V4.1 inference and serving remain pending; retain the native checkpoint for further qualification.
+This command supports the native DeepSeek-V4.1-Flash-1214 safetensors layout, with short tensor names such as `layers.*.attn.wq_a.weight` and routed/shared experts in every transformer layer. The archive preserves the indexed tensor names, dtypes, shapes, and values, including packed FP4 experts, 32×32 FP8 scale tiles, and per-row Engram scales. Configuration, tokenizer, and available generation metadata are embedded. DeepSeek-V4.1 inference and serving remain pending; retain the native checkpoint for further qualification.
 
 ---
 

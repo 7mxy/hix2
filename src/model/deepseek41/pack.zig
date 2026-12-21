@@ -244,6 +244,15 @@ fn sourceId(allocator: std.mem.Allocator, dir: *const st_dir.SafetensorsDir, met
     return h.finalResult();
 }
 
+fn validateNativeLayoutConfig(config: std.json.ObjectMap) !void {
+    if (config.get("first_k_dense_replace")) |dense_layers| {
+        if (dense_layers != .integer or dense_layers.integer != 0) return error.UnsupportedModelDimensions;
+    }
+    if (config.get("n_shared_experts")) |shared_experts| {
+        if (shared_experts != .integer or shared_experts.integer < 1) return error.UnsupportedModelDimensions;
+    }
+}
+
 pub fn packDeepSeek41CheckpointAtomic(
     allocator: std.mem.Allocator,
     model_dir: []const u8,
@@ -257,6 +266,11 @@ pub fn packDeepSeek41CheckpointAtomic(
     defer parsed.deinit();
     // Hybrid checkpoints use external expert/Engram data instead of native shards.
     if (parsed.value.object.contains("kp_iq")) return error.UnsupportedQuantMethod;
+    // The native 1214 short-spelling layout has routed and shared experts in every layer.
+    try validateNativeLayoutConfig(parsed.value.object);
+    if (parsed.value.object.get("text_config")) |text_config| {
+        if (text_config == .object) try validateNativeLayoutConfig(text_config.object);
+    }
     if (parsed.value.object.get("quantization_config")) |qc| {
         if (qc == .object) {
             if (qc.object.get("scale_fmt")) |fmt| {
@@ -492,6 +506,16 @@ test "pack DeepSeek 1214 preserves native mixed tensor layouts, metadata, and at
     }
     const retry = try model_pack.packCheckpointAtomic(allocator, path, out_path, &writer);
     try std.testing.expectEqualSlices(u8, &first.sha256, &retry.sha256);
+
+    // Reject checkpoint variants outside the native all-MoE/shared-expert layout.
+    for ([_][]const u8{ "\"first_k_dense_replace\":1,", "\"n_shared_experts\":0," }) |field| {
+        const replacement = try std.fmt.allocPrint(allocator, "{s}\"num_hidden_layers\":1", .{field});
+        defer allocator.free(replacement);
+        const variant_config = try std.mem.replaceOwned(u8, allocator, fixture_config, "\"num_hidden_layers\":1", replacement);
+        defer allocator.free(variant_config);
+        try tmp.dir.writeFile(io, .{ .sub_path = "config.json", .data = variant_config });
+        try std.testing.expectError(error.UnsupportedModelDimensions, model_pack.packCheckpointAtomic(allocator, path, out_path, &writer));
+    }
 
     // The header cannot claim a layer or expert missing from the index.
     for ([_][]const u8{ "\"num_hidden_layers\":1", "\"n_routed_experts\":1" }, [_][]const u8{ "\"num_hidden_layers\":2", "\"n_routed_experts\":2" }) |original, replacement| {

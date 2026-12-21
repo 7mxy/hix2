@@ -11,6 +11,7 @@ const hal = @import("../../hal/hal.zig");
 const vcn = @import("../../hal/vcn.zig");
 const aql_graph = @import("../../hal/aql_graph.zig");
 const RadixMod = @import("../../mem/radix_tree.zig");
+const expert_pager = @import("../../mem/expert_pager.zig");
 const model_config = @import("../../loader/model_config.zig");
 const backend_mod = @import("../backend.zig");
 const vcn_pool_mod = @import("../vcn_vision_pool.zig");
@@ -43,6 +44,9 @@ pub const EngineConfig = struct {
     weights_vram_budget: usize = 0,
     scratch_vram_budget: usize = 0,
     kv_vram_budget: usize = 0,
+    moe_offload_vram_mb: usize = 0,
+    moe_offload_ram_mb: usize = 0,
+    moe_offload_disk_path: ?[]const u8 = null,
     steer_file: ?[]const u8 = null,
     steer_alpha: ?f32 = null,
     steer_layers: ?[]const u8 = null,
@@ -62,6 +66,7 @@ pub fn steerVramBytes(info: *const weights_mod.PackVramInfo, cfg: EngineConfig) 
 
 pub const VramBreakdown = struct {
     weights_bytes: u64,
+    moe_offload_vram_bytes: u64 = 0,
     scratch_bytes: u64,
     vision_scratch_bytes: u64 = 0,
     gdp_per_slot_bytes: u64,
@@ -75,6 +80,18 @@ pub const VramBreakdown = struct {
     steer_bytes: u64 = 0,
     total_bytes: u64,
 };
+
+pub fn effectiveWeightsBytes(info: *const weights_mod.PackVramInfo, cfg: EngineConfig) u64 {
+    const pager_active = (cfg.moe_offload_vram_mb > 0 and info.quant_mode == .hi2_v6 and info.n_moe > 0 and info.non_moe_weights_bytes_per_rank > 0);
+    const base: u64 = if (pager_active)
+        info.non_moe_weights_bytes_per_rank + @as(u64, cfg.moe_offload_vram_mb) * 1024 * 1024
+    else
+        info.weights_bytes_per_rank;
+    if (!cfg.use_mtp and info.has_mtp) {
+        return base -| info.mtp_weights_bytes_per_rank;
+    }
+    return base;
+}
 
 pub fn estimateGdpBytesPerSlot(
     mc: *const model_config.ModelConfig,
@@ -233,11 +250,16 @@ pub fn estimateVramBreakdown(
         ring_slots = @intCast(n_ring);
     }
     const kv_tot = gdp_per * @as(u64, cfg.max_active_seqs) + pool_bytes + 8 * 1024 * 1024;
-    const wb = info.weights_bytes_per_rank;
+    const wb = effectiveWeightsBytes(info, cfg);
+    const pager_pool_b: u64 = if (cfg.moe_offload_vram_mb > 0 and info.quant_mode == .hi2_v6 and info.n_moe > 0 and info.non_moe_weights_bytes_per_rank > 0)
+        @as(u64, cfg.moe_offload_vram_mb) * 1024 * 1024
+    else
+        0;
     const sb = steerVramBytes(info, cfg);
     const kv_per_equiv = gdp_per + pool_bytes / @max(@as(u64, 1), cfg.max_active_seqs);
     return .{
         .weights_bytes = wb,
+        .moe_offload_vram_bytes = pager_pool_b,
         .scratch_bytes = sc,
         .vision_scratch_bytes = vis_sc,
         .gdp_per_slot_bytes = gdp_per,
@@ -263,7 +285,7 @@ pub fn computePoolBlocksForBudget(
     const sc = estimateScratchBytes(&info.mc, cfg.max_chunk, cfg.max_seq_len, tp_world);
     const vis_sc = estimateVisionScratchBytes(info);
     const sb = steerVramBytes(info, cfg);
-    const overhead = info.weights_bytes_per_rank + sc + vis_sc + gdp_per * @as(u64, cfg.max_active_seqs) + sb + 8 * 1024 * 1024;
+    const overhead = effectiveWeightsBytes(info, cfg) + sc + vis_sc + gdp_per * @as(u64, cfg.max_active_seqs) + sb + 8 * 1024 * 1024;
     if (budget_bytes <= overhead) return 0;
     const rem_pool_aligned = (budget_bytes - overhead) & ~@as(u64, 4095);
     if (rem_pool_aligned <= 65_536) return 0;
@@ -391,7 +413,10 @@ pub const Mistral5Engine = struct {
         cfg.max_active_seqs = std.math.clamp(cfg.max_active_seqs, 1, max_batch_slots);
         cfg.kv_pool_blocks = effectivePoolBlocks(cfg.max_seq_len, cfg.max_active_seqs, cfg.kv_pool_blocks);
         const br = estimateVramBreakdown(&info, cfg, tp_world);
-        const w_budget: usize = if (cfg.weights_vram_budget > 0) cfg.weights_vram_budget else @intCast(br.weights_bytes);
+        const w_budget: usize = if (cfg.weights_vram_budget > 0)
+            cfg.weights_vram_budget
+        else
+            @intCast(br.weights_bytes -| br.moe_offload_vram_bytes);
         const s_budget: usize = if (cfg.scratch_vram_budget > 0) cfg.scratch_vram_budget else @intCast(br.scratch_bytes);
         const k_budget: usize = if (cfg.kv_vram_budget > 0)
             cfg.kv_vram_budget
@@ -401,7 +426,17 @@ pub const Mistral5Engine = struct {
         const eng = try allocator.create(Mistral5Engine);
         errdefer allocator.destroy(eng);
 
-        var rn = try runner_mod.Runner.init(
+        const offload_cfg_opt: ?expert_pager.MoeOffloadConfig = if (cfg.moe_offload_vram_mb > 0 and info.quant_mode == .hi2_v6 and info.n_moe > 0) .{
+            .dev_idx = dev_indices[0],
+            .vram_kind = mem_kind,
+            .vram_budget_mb = cfg.moe_offload_vram_mb,
+            .ram_budget_mb = cfg.moe_offload_ram_mb,
+            .disk_path = cfg.moe_offload_disk_path,
+            .min_slots_per_layer = @max(@as(usize, 8), info.mc.num_experts_per_tok),
+            .non_inclusive = util.env.isMoeNonInclusiveEnabled(),
+        } else null;
+
+        var rn = try runner_mod.Runner.initEx(
             allocator,
             io,
             device,
@@ -420,6 +455,8 @@ pub const Mistral5Engine = struct {
             w_budget,
             s_budget,
             k_budget,
+            cfg.use_mtp,
+            offload_cfg_opt,
         );
         errdefer rn.deinit();
         rn.enforce_zero_eager_decode = cfg.enforce_zero_eager_decode;
@@ -1699,4 +1736,63 @@ test "mistral5 batched MTP eligibility checks max_m capacity and boundary alignm
     try std.testing.expect(!Mistral5Engine.canBatchMtpState(true, true, true, 8, 2, true, 0.0, 120, 127, 0, 4096, true));
     // Without radix cache, boundary alignment is not triggered.
     try std.testing.expect(Mistral5Engine.canBatchMtpState(true, true, true, 8, 2, true, 0.0, 120, 127, 0, 4096, false));
+}
+
+test "Mistral5 estimateVramBreakdown and computePoolBlocksForBudget support MoeExpertPager offload" {
+    var mc = std.mem.zeroes(model_config.ModelConfig);
+    mc.arch = .mistral5;
+    mc.hidden_size = 3072;
+    mc.num_hidden_layers = 40;
+    mc.head_dim = 128;
+    mc.wide_residual_streams = 4;
+    mc.gdp_n_v_heads = 32;
+    mc.dsa_head_dim = 128;
+    mc.n_routed_experts = 128;
+    mc.num_experts_per_tok = 8;
+    const info = weights_mod.PackVramInfo{
+        .mc = mc,
+        .quant_mode = .hi2_v6,
+        .n_gdp = 28,
+        .n_dsa = 12,
+        .n_moe = 36,
+        .has_mtp = true,
+        .has_vision = false,
+        .weights_bytes_per_rank = 30 * 1024 * 1024 * 1024,
+        .non_moe_weights_bytes_per_rank = 7 * 1024 * 1024 * 1024,
+        .moe_experts_bytes_per_rank = 23 * 1024 * 1024 * 1024,
+        .max_moe_page_bytes = 6 * 1024 * 1024,
+        .mtp_weights_bytes_per_rank = 512 * 1024 * 1024,
+        .vis_weights_bytes = 0,
+    };
+
+    const cfg_full = EngineConfig{ .max_seq_len = 262_144, .max_active_seqs = 1, .kv_mode = .int8_per32, .kv_resident_tokens = 65_536 };
+    const cfg_off = EngineConfig{
+        .max_seq_len = 262_144,
+        .max_active_seqs = 1,
+        .kv_mode = .int8_per32,
+        .kv_resident_tokens = 65_536,
+        .moe_offload_vram_mb = 10_240,
+    };
+    const cfg_no_mtp = EngineConfig{
+        .max_seq_len = 262_144,
+        .max_active_seqs = 1,
+        .kv_mode = .int8_per32,
+        .kv_resident_tokens = 65_536,
+        .use_mtp = false,
+        .moe_offload_vram_mb = 10_240,
+    };
+
+    const br_full = estimateVramBreakdown(&info, cfg_full, 1);
+    const br_off = estimateVramBreakdown(&info, cfg_off, 1);
+    const br_no_mtp = estimateVramBreakdown(&info, cfg_no_mtp, 1);
+
+    try std.testing.expectEqual(@as(u64, 0), br_full.moe_offload_vram_bytes);
+    try std.testing.expectEqual(@as(u64, 10_240 * 1024 * 1024), br_off.moe_offload_vram_bytes);
+    try std.testing.expectEqual(@as(u64, 7 * 1024 * 1024 * 1024 + 10_240 * 1024 * 1024), br_off.weights_bytes);
+    try std.testing.expectEqual(br_off.weights_bytes - 512 * 1024 * 1024, br_no_mtp.weights_bytes);
+
+    // On 1x V620 (28.8 GiB budget), 30 GiB full weights leave 0 KV blocks while 17 GiB offloaded leaves >= 16384 blocks (262K ctx).
+    const v620_budget: u64 = 29 * 1024 * 1024 * 1024;
+    try std.testing.expectEqual(@as(u32, 0), computePoolBlocksForBudget(&info, cfg_full, 1, v620_budget));
+    try std.testing.expect(computePoolBlocksForBudget(&info, cfg_off, 1, v620_budget) >= 16_384);
 }

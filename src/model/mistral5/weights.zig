@@ -5,10 +5,12 @@ const std = @import("std");
 const abi = @import("abi");
 const hal = @import("../../hal/hal.zig");
 const arena_mod = @import("../../mem/arena.zig");
+const expert_pager = @import("../../mem/expert_pager.zig");
 const hix2pack = @import("../../loader/hix2pack.zig");
 const model_config = @import("../../loader/model_config.zig");
 const hi2_v6 = @import("../../loader/hi2_v6.zig");
 const hi2_blob = @import("../../loader/hi2_blob.zig");
+const vocab_head = @import("../../loader/vocab_head.zig");
 const cfgm = @import("config.zig");
 const types = @import("types.zig");
 
@@ -112,14 +114,20 @@ pub fn hi2V6AllDescsSoa(descs: []const abi.Hix2Hi2V6Desc) bool {
     return true;
 }
 
-pub fn hi2V6AllDescsCid18SoaNoCb3(descs: []const abi.Hix2Hi2V6Desc) bool {
-    if (descs.len == 0) return false;
+pub fn hi2V6UniformSoaNoCb3Cid(descs: []const abi.Hix2Hi2V6Desc) ?i32 {
+    if (descs.len == 0) return null;
+    const cid = descs[0].uniform_cid;
+    if (cid < 0) return null;
     for (descs) |d| {
-        if ((d.flags & abi.HIX2_HI2V6_FLAG_SOA) == 0) return false;
-        if ((d.flags & abi.HIX2_HI2V6_FLAG_HAS_CB3) != 0) return false;
-        if (d.uniform_cid != 18) return false;
+        if ((d.flags & abi.HIX2_HI2V6_FLAG_SOA) == 0) return null;
+        if ((d.flags & abi.HIX2_HI2V6_FLAG_HAS_CB3) != 0) return null;
+        if (d.uniform_cid != cid) return null;
     }
-    return true;
+    return cid;
+}
+
+pub fn hi2V6AllDescsCid18SoaNoCb3(descs: []const abi.Hix2Hi2V6Desc) bool {
+    return hi2V6UniformSoaNoCb3Cid(descs) == @as(?i32, 18);
 }
 
 fn uploadHi2V6Blob(
@@ -134,13 +142,94 @@ fn uploadHi2V6Blob(
     defer allocator.free(descs);
     try hi2_blob.fillV6DescsFromBlob(blob, blob_va, descs);
     const desc_va = try uploadSlice(device, arena, std.mem.sliceAsBytes(descs), 64);
+    const uni_cid = hi2V6UniformSoaNoCb3Cid(descs);
     return .{
         .desc_va = desc_va,
         .desc0 = descs[0],
         .rows = hdr.r_slice,
         .cols = hdr.k_pad,
         .all_soa = hi2V6AllDescsSoa(descs),
-        .all_cid18_soa_no_cb3 = hi2V6AllDescsCid18SoaNoCb3(descs),
+        .all_cid18_soa_no_cb3 = uni_cid == @as(?i32, 18),
+        .uniform_soa_cid_no_cb3 = uni_cid,
+    };
+}
+
+fn uploadVocabHead(
+    allocator: std.mem.Allocator,
+    device: hal.DeviceHAL,
+    arena: *Arena,
+    pack: *Pack,
+    vocab_start: u32,
+    vocab_local: u32,
+) !types.VocabHeadWeight {
+    const full_blob = try loadEntryAllocReq(allocator, pack, "output.vocab_v6blob");
+    defer allocator.free(full_blob);
+
+    var shard = try vocab_head.sliceVocabHeadBlobRowRange(
+        allocator,
+        full_blob,
+        vocab_start,
+        vocab_local,
+    );
+    defer shard.deinit();
+
+    const parsed = try vocab_head.parseVocabHeadHeader(shard.blob);
+    const hdr = parsed.header;
+    if (hdr.rot_out > 1) return error.UnsupportedHi2Rotation;
+    const n_classes: usize = parsed.classes.len;
+
+    const descs_host = try allocator.alloc(abi.Hix2VocabHeadClassDesc, n_classes);
+    defer allocator.free(descs_host);
+
+    for (parsed.classes, 0..) |ch, ci| {
+        const codes_va = try uploadSlice(device, arena, std.mem.sliceAsBytes(parsed.classCodes(ci)), 128);
+        const scales_va = try uploadSlice(device, arena, std.mem.sliceAsBytes(parsed.classScales(ci)), 128);
+        var blk_va: u64 = 0;
+        if (parsed.classBlkScales(ci)) |bs| {
+            blk_va = try uploadSlice(device, arena, std.mem.sliceAsBytes(bs), 128);
+        }
+        descs_host[ci] = .{
+            .codes_va = codes_va,
+            .scales_va = scales_va,
+            .blk_scale_va = blk_va,
+            .stage_off = ch.stage_off,
+            .n_rows_valid = ch.n_rows_valid,
+            .n_rows_padded = ch.n_rows_padded,
+            .n_words = ch.n_words,
+            .code_id = ch.code_id,
+            .blk_k = ch.blk_k,
+            .row_off = vocab_start,
+            ._pad = 0,
+        };
+    }
+
+    const classes_desc = try arena.allocUpload(device, std.mem.sliceAsBytes(descs_host), 128);
+    const row_map = try arena.allocUpload(device, std.mem.sliceAsBytes(parsed.row_ids), 128);
+    const vrow_to_stage = try arena.allocUpload(device, std.mem.sliceAsBytes(shard.vrow_to_stage), 128);
+
+    const H: usize = hdr.k_cols;
+    const pass_m: usize = vocab_head.PASS_MAX_M;
+    const stage_m: usize = vocab_head.STAGE_MAX_M;
+    const x_hi = try arena.alloc(pass_m * H, 128);
+    const x_lo = try arena.alloc(pass_m * H, 128);
+    const x_scale = try arena.alloc(pass_m * (H / vocab_head.K_BLOCK) * @sizeOf(f32), 128);
+    const stage = try arena.alloc(@as(usize, hdr.total_padded) * stage_m * @sizeOf(f32), 128);
+
+    return .{
+        .n_classes = @intCast(n_classes),
+        .total_padded = hdr.total_padded,
+        .vocab_local = vocab_local,
+        .k_cols = hdr.k_cols,
+        .rot_in = hdr.rot_in,
+        .col_seed = hdr.col_seed,
+        .col_off = 0,
+        .classes_desc = classes_desc,
+        .row_map = row_map,
+        .vrow_to_stage = vrow_to_stage,
+        .x_hi = x_hi,
+        .x_lo = x_lo,
+        .x_scale = x_scale,
+        .stage = stage,
     };
 }
 
@@ -218,6 +307,8 @@ fn loadExperts(
     latent_dim: usize,
     tp_world: u32,
     tp_rank: u32,
+    pager_opt: ?*expert_pager.MoeExpertPager,
+    moe_layer_idx: usize,
 ) !types.ExpertBank {
     if ((e_hid % tp_world) != 0) return error.UnsupportedTpSharding;
     const e_hid_loc: usize = e_hid / tp_world;
@@ -229,25 +320,66 @@ fn loadExperts(
             const w1_name = try std.fmt.bufPrint(&nb, "{s}.experts.w1.hi2v6blob", .{prefix});
             const w1_full = try loadEntryAllocReq(allocator, pack, w1_name);
             defer allocator.free(w1_full);
-            const w1_up = if (tp_world == 1)
-                try uploadHi2V6Blob(allocator, device, arena, w1_full)
-            else blk_w1: {
+            var w1_sh_owned: ?[]align(64) u8 = null;
+            defer if (w1_sh_owned) |s| allocator.free(s);
+            const w1_blob: []const u8 = if (tp_world == 1) w1_full else blk_w1: {
                 const sh = try hi2_v6.sliceHi2V6BlobRowSharded(allocator, w1_full, @intCast(e_hid_off), @intCast(e_hid_loc));
-                defer allocator.free(sh);
-                break :blk_w1 try uploadHi2V6Blob(allocator, device, arena, sh);
+                w1_sh_owned = sh;
+                break :blk_w1 sh;
             };
 
             const w2_name = try std.fmt.bufPrint(&nb, "{s}.experts.w2.hi2v6blob", .{prefix});
             const w2_full = try loadEntryAllocReq(allocator, pack, w2_name);
             defer allocator.free(w2_full);
-            const w2_up = if (tp_world == 1)
-                try uploadHi2V6Blob(allocator, device, arena, w2_full)
-            else blk_w2: {
+            var w2_sh_owned: ?[]align(64) u8 = null;
+            defer if (w2_sh_owned) |s| allocator.free(s);
+            const w2_blob: []const u8 = if (tp_world == 1) w2_full else blk_w2: {
                 const sh = try hi2_v6.sliceHi2V6BlobKShard(allocator, w2_full, @intCast(e_hid_off), @intCast(e_hid_loc));
-                defer allocator.free(sh);
-                break :blk_w2 try uploadHi2V6Blob(allocator, device, arena, sh);
+                w2_sh_owned = sh;
+                break :blk_w2 sh;
             };
 
+            if (pager_opt) |ep| {
+                const h1 = try hi2_v6.parseBlobHeader(w1_blob);
+                const h2 = try hi2_v6.parseBlobHeader(w2_blob);
+                const d1_arr = try allocator.alloc(abi.Hix2Hi2V6Desc, h1.num_slices);
+                defer allocator.free(d1_arr);
+                try hi2_blob.fillV6DescsFromBlob(w1_blob, 0, d1_arr);
+                const d2_arr = try allocator.alloc(abi.Hix2Hi2V6Desc, h2.num_slices);
+                defer allocator.free(d2_arr);
+                try hi2_blob.fillV6DescsFromBlob(w2_blob, 0, d2_arr);
+
+                const w1_descs_sl = try arena.alloc(h1.num_slices * @sizeOf(abi.Hix2Hi2V6Desc), 64);
+                const w2_descs_sl = try arena.alloc(h2.num_slices * @sizeOf(abi.Hix2Hi2V6Desc), 64);
+                const w1_blobs = [_][]const u8{w1_blob};
+                const w2_blobs = [_][]const u8{w2_blob};
+                try ep.stageLayerFromBlobSet(moe_layer_idx, .{ .pack = .{ .w13_blobs = &w1_blobs, .w2_blobs = &w2_blobs } }, 0);
+                try ep.setDescTables(moe_layer_idx, arena.buf, w1_descs_sl.offset, arena.buf, w2_descs_sl.offset);
+
+                const w1_ucid = hi2V6UniformSoaNoCb3Cid(d1_arr);
+                const w2_ucid = hi2V6UniformSoaNoCb3Cid(d2_arr);
+                return .{ .hi2v6 = .{
+                    .w1_descs_va = w1_descs_sl.va,
+                    .w2_descs_va = w2_descs_sl.va,
+                    .w1_desc0 = d1_arr[0],
+                    .w2_desc0 = d2_arr[0],
+                    .n_experts = @intCast(n_exp),
+                    .w1_rows_local = @intCast(e_hid_loc),
+                    .w1_cols = @intCast(latent_dim),
+                    .w2_rows = @intCast(latent_dim),
+                    .w2_cols_local = @intCast(e_hid_loc),
+                    .w2_col_off = @intCast(e_hid_off),
+                    .w1_all_soa = hi2V6AllDescsSoa(d1_arr),
+                    .w2_all_soa = hi2V6AllDescsSoa(d2_arr),
+                    .w1_all_cid18_soa_no_cb3 = w1_ucid == @as(?i32, 18),
+                    .w2_all_cid18_soa_no_cb3 = w2_ucid == @as(?i32, 18),
+                    .w1_uniform_soa_cid = w1_ucid,
+                    .w2_uniform_soa_cid = w2_ucid,
+                } };
+            }
+
+            const w1_up = try uploadHi2V6Blob(allocator, device, arena, w1_blob);
+            const w2_up = try uploadHi2V6Blob(allocator, device, arena, w2_blob);
             return .{ .hi2v6 = .{
                 .w1_descs_va = w1_up.desc_va,
                 .w2_descs_va = w2_up.desc_va,
@@ -263,6 +395,8 @@ fn loadExperts(
                 .w2_all_soa = w2_up.all_soa,
                 .w1_all_cid18_soa_no_cb3 = w1_up.all_cid18_soa_no_cb3,
                 .w2_all_cid18_soa_no_cb3 = w2_up.all_cid18_soa_no_cb3,
+                .w1_uniform_soa_cid = w1_up.uniform_soa_cid_no_cb3,
+                .w2_uniform_soa_cid = w2_up.uniform_soa_cid_no_cb3,
             } };
         },
         .mxfp4 => {
@@ -417,6 +551,9 @@ fn loadShortcutMoeWeights(
     tp_world: u32,
     tp_rank: u32,
     is_mtp: bool,
+    mtp_experts_mode: types.QuantMode,
+    pager_opt: ?*expert_pager.MoeExpertPager,
+    moe_layer_idx: usize,
 ) !types.ShortcutMoeWeights {
     const H: usize = mc.hidden_size;
     const n_exp: usize = mc.n_routed_experts;
@@ -427,7 +564,7 @@ fn loadShortcutMoeWeights(
     const sh_loc = e_sh / tp_world;
     const sh_off: u32 = @intCast(tp_rank * sh_loc);
     const lmode: types.QuantMode = if (is_mtp) .mxfp4 else quant_mode;
-    const emode: types.QuantMode = if (is_mtp) .mxfp4 else quant_mode;
+    const emode: types.QuantMode = if (is_mtp) mtp_experts_mode else quant_mode;
     var nb: [256]u8 = undefined;
 
     return .{
@@ -444,7 +581,7 @@ fn loadShortcutMoeWeights(
         .routed_down = try loadLinearRowSharded(allocator, device, arena, pack, try std.fmt.bufPrint(&nb, "{s}.routed_down", .{prefix}), lmode, l_lat, H, 1, 0),
         .routed_norm_va = try loadFullRaw(allocator, device, arena, pack, try std.fmt.bufPrint(&nb, "{s}.routed_norm.f16", .{prefix})),
         .routed_up = try loadLinearRowSharded(allocator, device, arena, pack, try std.fmt.bufPrint(&nb, "{s}.routed_up", .{prefix}), lmode, H, l_lat, 1, 0),
-        .experts = try loadExperts(allocator, device, arena, pack, prefix, emode, n_exp, e_hid, l_lat, tp_world, tp_rank),
+        .experts = try loadExperts(allocator, device, arena, pack, prefix, emode, n_exp, e_hid, l_lat, tp_world, tp_rank, if (is_mtp) null else pager_opt, moe_layer_idx),
         .shared_inter_local = @intCast(sh_loc),
         .shared_w2_col_off = sh_off,
     };
@@ -457,7 +594,12 @@ pub const PackVramInfo = struct {
     has_vision: bool,
     n_gdp: u32,
     n_dsa: u32,
+    n_moe: u32 = 0,
     weights_bytes_per_rank: u64,
+    non_moe_weights_bytes_per_rank: u64 = 0,
+    moe_experts_bytes_per_rank: u64 = 0,
+    max_moe_page_bytes: u64 = 0,
+    mtp_weights_bytes_per_rank: u64 = 0,
     vis_weights_bytes: u64,
 };
 
@@ -489,15 +631,21 @@ pub fn readPackVramInfo(allocator: std.mem.Allocator, pack_path: []const u8, tp_
     defer allocator.free(blocks_meta);
     var n_gdp: u32 = 0;
     var n_dsa: u32 = 0;
+    var n_moe: u32 = 0;
     for (blocks_meta) |bm| {
         if (bm.attn_kind == .gdp) n_gdp += 1;
         if (bm.attn_kind == .dsa) n_dsa += 1;
+        if (bm.ffn_kind == .shortcut_moe) n_moe += 1;
     }
     const has_mtp = pack.getEntry("mtp.linear.f16") != null;
     const has_vision = pack.getEntry("vis.patch_conv.f16") != null;
+    const has_vocab_head = pack.getEntry("output.vocab_v6blob") != null;
 
     var total_weights_bytes: u64 = 0;
+    var moe_experts_bytes: u64 = 0;
+    var mtp_bytes: u64 = 0;
     var vis_weights_bytes: u64 = 0;
+    var max_moe_layer_bytes: u64 = 0;
     for (pack.entries) |ent| {
         // Partitioned tensors scale ~1/tp_world (including tok_embeddings & GDP wk/wv); small replicated tensors stay 1x.
         if (std.mem.startsWith(u8, ent.name, "meta.")) continue;
@@ -506,7 +654,7 @@ pub fn readPackVramInfo(allocator: std.mem.Allocator, pack_path: []const u8, tp_
             vis_weights_bytes += std.mem.alignForward(u64, ent.byte_len, 64);
             continue;
         }
-        if (std.mem.indexOf(u8, ent.name, ".routed_down.") != null or
+        const rank_bytes: u64 = if (std.mem.indexOf(u8, ent.name, ".routed_down.") != null or
             std.mem.indexOf(u8, ent.name, ".routed_up.") != null or
             std.mem.indexOf(u8, ent.name, ".gate.") != null or
             std.mem.indexOf(u8, ent.name, ".router_biases.") != null or
@@ -516,16 +664,38 @@ pub fn readPackVramInfo(allocator: std.mem.Allocator, pack_path: []const u8, tp_
             std.mem.indexOf(u8, ent.name, "_conn") != null or
             std.mem.indexOf(u8, ent.name, "shortcut_read") != null or
             std.mem.eql(u8, ent.name, "mtp.linear.f16"))
-        {
-            total_weights_bytes += ent.byte_len;
-        } else {
-            total_weights_bytes += (ent.byte_len + tp_world - 1) / tp_world;
+            ent.byte_len
+        else
+            (ent.byte_len + tp_world - 1) / tp_world;
+
+        total_weights_bytes += rank_bytes;
+        if (std.mem.startsWith(u8, ent.name, "mtp.")) {
+            mtp_bytes += rank_bytes;
+        } else if (std.mem.indexOf(u8, ent.name, ".experts.") != null and std.mem.endsWith(u8, ent.name, ".hi2v6blob")) {
+            moe_experts_bytes += rank_bytes;
         }
     }
-    // Tight alignment + hi2v6 descriptor + slice-header headroom (~64 MiB).
-    // Include rank-0 vision weights in weights_bytes_per_rank; vision scratch arena is accounted separately in VramBreakdown.
+    if (n_moe > 0 and qm == .hi2_v6 and mc.n_routed_experts > 0) {
+        var nb_buf: [128]u8 = undefined;
+        for (blocks_meta) |bm| {
+            if (bm.ffn_kind != .shortcut_moe) continue;
+            const w1_ent = pack.getEntry(try std.fmt.bufPrint(&nb_buf, "blk.{d}.experts.w1.hi2v6blob", .{bm.block_index})) orelse continue;
+            const w2_ent = pack.getEntry(try std.fmt.bufPrint(&nb_buf, "blk.{d}.experts.w2.hi2v6blob", .{bm.block_index})) orelse continue;
+            const l_b = (w1_ent.byte_len + tp_world - 1) / tp_world + (w2_ent.byte_len + tp_world - 1) / tp_world;
+            max_moe_layer_bytes = @max(max_moe_layer_bytes, l_b);
+        }
+    }
+    // Tight alignment + hi2v6 descriptor + slice-header + optional vocab_head stage headroom.
     const vis_reserve: u64 = if (has_vision) vis_weights_bytes else 0;
-    const padded = total_weights_bytes + vis_reserve + 64 * 1024 * 1024;
+    const vh_headroom: u64 = if (has_vocab_head) (@as(u64, mc.vocab_size / tp_world + 1024) * 32 * 4 + 16 * 1024 * 1024) else 0;
+    const headroom: u64 = vis_reserve + vh_headroom + 64 * 1024 * 1024;
+    const padded = total_weights_bytes + headroom;
+    const non_moe_padded = (total_weights_bytes -| moe_experts_bytes) +
+        @as(u64, n_moe) * mc.n_routed_experts * 2 * @sizeOf(abi.Hix2Hi2V6Desc) + headroom;
+    const max_page_est: u64 = if (max_moe_layer_bytes > 0 and mc.n_routed_experts > 0)
+        std.mem.alignForward(u64, (std.math.divCeil(u64, max_moe_layer_bytes, mc.n_routed_experts) catch unreachable) + 1024, 256)
+    else
+        0;
     return .{
         .mc = mc,
         .quant_mode = qm,
@@ -533,9 +703,54 @@ pub fn readPackVramInfo(allocator: std.mem.Allocator, pack_path: []const u8, tp_
         .has_vision = has_vision,
         .n_gdp = n_gdp,
         .n_dsa = n_dsa,
+        .n_moe = n_moe,
         .weights_bytes_per_rank = std.mem.alignForward(u64, padded, 4096),
+        .non_moe_weights_bytes_per_rank = std.mem.alignForward(u64, non_moe_padded, 4096),
+        .moe_experts_bytes_per_rank = moe_experts_bytes,
+        .max_moe_page_bytes = max_page_est,
+        .mtp_weights_bytes_per_rank = mtp_bytes,
         .vis_weights_bytes = vis_weights_bytes,
     };
+}
+
+fn measureMoePageBytesPerLayer(
+    allocator: std.mem.Allocator,
+    pack: *Pack,
+    blocks_meta: []const cfgm.LayerBlock,
+    n_moe: usize,
+    n_exp: usize,
+    e_hid_off: usize,
+    e_hid_loc: usize,
+    tp_world: u32,
+) ![]usize {
+    const out = try allocator.alloc(usize, n_moe);
+    errdefer allocator.free(out);
+    var nb: [256]u8 = undefined;
+    var mi: usize = 0;
+    for (blocks_meta) |bm| {
+        if (bm.ffn_kind != .shortcut_moe) continue;
+        const w1_full = try loadEntryAllocReq(allocator, pack, try std.fmt.bufPrint(&nb, "blk.{d}.experts.w1.hi2v6blob", .{bm.block_index}));
+        defer allocator.free(w1_full);
+        const w2_full = try loadEntryAllocReq(allocator, pack, try std.fmt.bufPrint(&nb, "blk.{d}.experts.w2.hi2v6blob", .{bm.block_index}));
+        defer allocator.free(w2_full);
+        var w1_sh_owned: ?[]align(64) u8 = null;
+        defer if (w1_sh_owned) |s| allocator.free(s);
+        var w2_sh_owned: ?[]align(64) u8 = null;
+        defer if (w2_sh_owned) |s| allocator.free(s);
+        const w1_blob: []const u8 = if (tp_world == 1) w1_full else blk1: {
+            const s = try hi2_v6.sliceHi2V6BlobRowSharded(allocator, w1_full, @intCast(e_hid_off), @intCast(e_hid_loc));
+            w1_sh_owned = s;
+            break :blk1 s;
+        };
+        const w2_blob: []const u8 = if (tp_world == 1) w2_full else blk2: {
+            const s = try hi2_v6.sliceHi2V6BlobKShard(allocator, w2_full, @intCast(e_hid_off), @intCast(e_hid_loc));
+            w2_sh_owned = s;
+            break :blk2 s;
+        };
+        out[mi] = try expert_pager.MoeExpertPager.measureLayerPageBytes(&.{w1_blob}, &.{w2_blob}, 0, n_exp);
+        mi += 1;
+    }
+    return out;
 }
 
 pub fn loadWeights(
@@ -546,6 +761,21 @@ pub fn loadWeights(
     mc_in: *const model_config.ModelConfig,
     tp_world: u32,
     tp_rank: u32,
+) !types.Weights {
+    return loadWeightsEx(allocator, device, arena, pack, mc_in, tp_world, tp_rank, true, null, null);
+}
+
+pub fn loadWeightsEx(
+    allocator: std.mem.Allocator,
+    device: hal.DeviceHAL,
+    arena: *Arena,
+    pack: *Pack,
+    mc_in: *const model_config.ModelConfig,
+    tp_world: u32,
+    tp_rank: u32,
+    load_mtp: bool,
+    offload_cfg_opt: ?expert_pager.MoeOffloadConfig,
+    q_copy_opt: ?hal.QueueHandle,
 ) !types.Weights {
     if (tp_world != 1 and tp_world != 2 and tp_world != 4) return error.UnsupportedTpWorld;
     if (tp_rank >= tp_world) return error.InvalidTpRank;
@@ -570,10 +800,56 @@ pub fn loadWeights(
     const vocab_local: u32 = @intCast(V / tp_world);
     const vocab_start: u32 = tp_rank * vocab_local;
 
-    const tok_emb = try loadF16MatRowSharded(allocator, device, arena, pack, "tok_embeddings.f16", V, H, tp_world, tp_rank);
+    var tok_emb_f16: ?types.F16Mat = null;
+    var tok_emb_i8: ?types.RowI8Emb = null;
+    if (pack.getEntry("tok_embeddings.row_i8") != null) {
+        const i8_va = try loadRowSliceRaw(allocator, device, arena, pack, "tok_embeddings.row_i8", 1, vocab_start, vocab_local, H);
+        const sc_va = try loadRowSliceRaw(allocator, device, arena, pack, "tok_embeddings.row_scale", 2, vocab_start, vocab_local, 1);
+        tok_emb_i8 = .{ .row_i8_va = i8_va, .row_scale_va = sc_va, .rows = vocab_local, .cols = @intCast(H) };
+    } else {
+        tok_emb_f16 = try loadF16MatRowSharded(allocator, device, arena, pack, "tok_embeddings.f16", V, H, tp_world, tp_rank);
+    }
+
     const readout_va = try loadFullRaw(allocator, device, arena, pack, "wide_readout.read_logit.f32");
     const final_norm_va = try loadFullRaw(allocator, device, arena, pack, "final_norm.f16");
-    const out_local = try loadF16MatRowSharded(allocator, device, arena, pack, "output.f16", V, H, tp_world, tp_rank);
+
+    var out_local: ?types.F16Mat = null;
+    var vocab_lm_head: ?types.VocabHeadWeight = null;
+    if (pack.getEntry("output.vocab_v6blob") != null) {
+        vocab_lm_head = try uploadVocabHead(allocator, device, arena, pack, vocab_start, vocab_local);
+    } else {
+        out_local = try loadF16MatRowSharded(allocator, device, arena, pack, "output.f16", V, H, tp_world, tp_rank);
+    }
+
+    var n_moe_cfg: usize = 0;
+    for (blocks_meta) |bm| {
+        if (bm.ffn_kind == .shortcut_moe) n_moe_cfg += 1;
+    }
+
+    var ep_opt: ?expert_pager.MoeExpertPager = null;
+    errdefer if (ep_opt) |*ep| ep.deinit();
+    if (offload_cfg_opt) |ocfg| {
+        const want_pager = (ocfg.vram_budget_mb > 0 or ocfg.vram_slots_per_layer > 0 or ocfg.vram_slots_total > 0);
+        if (want_pager and quant_mode == .hi2_v6 and n_moe_cfg > 0) {
+            if ((mc_in.intermediate_size % tp_world) != 0) return error.UnsupportedTpSharding;
+            const e_hid_loc = mc_in.intermediate_size / tp_world;
+            const e_hid_off = tp_rank * e_hid_loc;
+            const pb_per_layer = try measureMoePageBytesPerLayer(allocator, pack, blocks_meta, n_moe_cfg, mc_in.n_routed_experts, e_hid_off, e_hid_loc, tp_world);
+            defer allocator.free(pb_per_layer);
+            var cfg_eff = ocfg;
+            cfg_eff.min_slots_per_layer = @max(ocfg.min_slots_per_layer, mc_in.num_experts_per_tok);
+            ep_opt = try expert_pager.MoeExpertPager.initStaged(
+                allocator,
+                device,
+                q_copy_opt,
+                n_moe_cfg,
+                mc_in.n_routed_experts,
+                pb_per_layer,
+                cfg_eff,
+            );
+        }
+    }
+    const pager_ptr: ?*expert_pager.MoeExpertPager = if (ep_opt != null) &(ep_opt.?) else null;
 
     var n_gdp: u32 = 0;
     var n_dsa: u32 = 0;
@@ -652,8 +928,8 @@ pub fn loadWeights(
                 };
             },
             .shortcut_moe => {
+                bw.moe = try loadShortcutMoeWeights(allocator, device, arena, pack, pfx, quant_mode, mc_in, tp_world, tp_rank, false, .mxfp4, pager_ptr, n_moe);
                 n_moe += 1;
-                bw.moe = try loadShortcutMoeWeights(allocator, device, arena, pack, pfx, quant_mode, mc_in, tp_world, tp_rank, false);
             },
             .none => {},
         }
@@ -661,14 +937,15 @@ pub fn loadWeights(
     }
 
     var mtp_w: ?types.MtpWeights = null;
-    if (pack.getEntry("mtp.linear.f16") != null) {
+    if (load_mtp and pack.getEntry("mtp.linear.f16") != null) {
+        const mtp_emode: types.QuantMode = if (pack.getEntry("mtp.experts.w1.hi2v6blob") != null) .hi2_v6 else .mxfp4;
         mtp_w = .{
             .norm_h_va = try loadFullRaw(allocator, device, arena, pack, "mtp.norm_h.f16"),
             .norm_e_va = try loadFullRaw(allocator, device, arena, pack, "mtp.norm_e.f16"),
             .linear = try loadF16MatRowSharded(allocator, device, arena, pack, "mtp.linear.f16", H, 2 * H, 1, 0),
             .norm_va = try loadFullRaw(allocator, device, arena, pack, "mtp.norm.f16"),
             .dsa = try loadDsaWeights(allocator, device, arena, pack, "mtp", .mxfp4, mc_in, tp_world, tp_rank, true),
-            .moe = try loadShortcutMoeWeights(allocator, device, arena, pack, "mtp", .mxfp4, mc_in, tp_world, tp_rank, true),
+            .moe = try loadShortcutMoeWeights(allocator, device, arena, pack, "mtp", .mxfp4, mc_in, tp_world, tp_rank, true, mtp_emode, null, 0),
         };
     }
 
@@ -736,12 +1013,15 @@ pub fn loadWeights(
         .quant_mode = quant_mode,
         .blocks_meta = blocks_meta,
         .blocks = blocks,
-        .tok_embeddings = tok_emb,
+        .tok_embeddings = tok_emb_f16,
+        .tok_embeddings_i8 = tok_emb_i8,
         .wide_readout_logit_va = readout_va,
         .final_norm_va = final_norm_va,
         .output_local = out_local,
+        .vocab_lm_head = vocab_lm_head,
         .vocab_start = vocab_start,
         .vocab_local = vocab_local,
+        .expert_pager = ep_opt,
         .mtp = mtp_w,
         .vision = vision_w,
         .n_gdp = n_gdp,
@@ -751,4 +1031,290 @@ pub fn loadWeights(
         .tp_rank = tp_rank,
         .hi2_col_seed = mc_in.hi2_col_seed,
     };
+}
+
+test "packMistral5ToPath + readPackVramInfo supports Option C4 row_i8 emb, HIX2VHB1 head, cid2/cid5 experts, and cid2 MTP" {
+    const allocator = std.testing.allocator;
+    const io = std.testing.io;
+    const st = @import("../../loader/safetensors.zig");
+    const st_dir = @import("../../loader/safetensors_dir.zig");
+    const pack_mod = @import("pack.zig");
+
+    var tmp_dir = std.testing.tmpDir(.{});
+    defer tmp_dir.cleanup();
+
+    const dir_path = try std.fmt.allocPrint(allocator, ".zig-cache/tmp/{s}", .{tmp_dir.sub_path});
+    defer allocator.free(dir_path);
+    try std.Io.Dir.cwd().createDirPath(io, dir_path);
+
+    const params_json =
+        \\{
+        \\  "dim": 128,
+        \\  "n_layers": 2,
+        \\  "head_dim": 64,
+        \\  "hidden_dim": 256,
+        \\  "n_heads": 4,
+        \\  "n_kv_heads": 1,
+        \\  "vocab_size": 32,
+        \\  "hybrid_layer_pattern": "-*E",
+        \\  "squared_relu_tanh_clamp_scale": 16.0,
+        \\  "gdp": {"n_qk_heads": 2, "n_v_heads": 2, "qk_head_dim": 128, "v_head_dim": 64, "conv_kernel_size": 4, "num_householder": 3},
+        \\  "dsa": {"topk": 16, "n_heads": 2, "head_dim": 32, "norm_eps": 1e-6},
+        \\  "moe": {"num_experts": 4, "num_experts_per_tok": 2, "routed_scale": 3.16, "expert_hidden_dim": 64, "expert_latent_dim": 128},
+        \\  "quantization_config": {
+        \\    "quant_method": "hi2",
+        \\    "version": "6.1",
+        \\    "rot_in": 128,
+        \\    "blk_k": 128
+        \\  },
+        \\  "residual": {"wide_residual": {"num_residuals": 3, "retention": {"max_forget": 0.1}}}
+        \\}
+    ;
+    const mc = try model_config.parseConfigJson(allocator, params_json);
+
+    const SynthTensor = struct {
+        name: []const u8,
+        dtype_str: []const u8,
+        shape: []const usize,
+        data: []u8,
+    };
+    var tensors = std.ArrayList(SynthTensor).empty;
+    defer {
+        for (tensors.items) |t| allocator.free(t.data);
+        tensors.deinit(allocator);
+    }
+    const helper = struct {
+        fn addVal(al: std.mem.Allocator, list: *std.ArrayList(SynthTensor), name: []const u8, dt: st.DType, shp: []const usize, fill_u8: u8) !void {
+            var n: usize = 1;
+            for (shp) |d| n *= d;
+            const buf = try al.alloc(u8, n * dt.byteSize());
+            @memset(buf, fill_u8);
+            const dstr: []const u8 = switch (dt) {
+                .bf16 => "BF16",
+                .f16 => "F16",
+                .f32 => "F32",
+                .u8 => "U8",
+                .i8 => "I8",
+                .u32 => "U32",
+                else => return error.UnsupportedDType,
+            };
+            try list.append(al, .{ .name = name, .dtype_str = dstr, .shape = shp, .data = buf });
+        }
+        fn addOneF16(al: std.mem.Allocator, list: *std.ArrayList(SynthTensor), name: []const u8, shp: []const usize) !void {
+            var n: usize = 1;
+            for (shp) |d| n *= d;
+            const buf = try al.alloc(u8, n * 2);
+            for (0..n) |i| std.mem.writeInt(u16, buf[i * 2 ..][0..2], 0x3C00, .little);
+            try list.append(al, .{ .name = name, .dtype_str = "F16", .shape = shp, .data = buf });
+        }
+    };
+    var owned_names = std.ArrayList([]const u8).empty;
+    defer {
+        for (owned_names.items) |n| allocator.free(n);
+        owned_names.deinit(allocator);
+    }
+    const trackAddHi2 = struct {
+        fn go(al: std.mem.Allocator, list: *std.ArrayList(SynthTensor), names: *std.ArrayList([]const u8), prefix: []const u8, rows: usize, cols: usize, cid: u8) !void {
+            const spec = try hi2_v6.codeSpec(cid);
+            const n_rt = rows / 16;
+            const n_kt = cols / 16;
+            const n_tiles = n_rt * n_kt;
+            const n_words_tot = n_tiles * spec.n_words;
+            const n1 = try std.fmt.allocPrint(al, "{s}.hi2v6_codes", .{prefix});
+            try names.append(al, n1);
+            try helper.addVal(al, list, n1, .u32, &.{n_words_tot}, 0);
+            const n2 = try std.fmt.allocPrint(al, "{s}.hi2v6_tile_code_id", .{prefix});
+            try names.append(al, n2);
+            try helper.addVal(al, list, n2, .u8, &.{ n_rt, n_kt }, cid);
+            const n3 = try std.fmt.allocPrint(al, "{s}.hi2v6_row_scale", .{prefix});
+            try names.append(al, n3);
+            try helper.addOneF16(al, list, n3, &.{rows});
+            const n4 = try std.fmt.allocPrint(al, "{s}.hi2v6_blk_scale", .{prefix});
+            try names.append(al, n4);
+            try helper.addOneF16(al, list, n4, &.{ rows, cols / 128 });
+        }
+    }.go;
+
+    // Option C4 row_i8 embeddings
+    try helper.addVal(allocator, &tensors, "tok_embeddings.hi2v5_row_i8", .i8, &.{ 32, 128 }, 7);
+    try helper.addOneF16(allocator, &tensors, "tok_embeddings.hi2v5_row_scale", &.{32});
+    try helper.addVal(allocator, &tensors, "wide_residual_readout.read_logit", .f32, &.{3}, 0);
+    try helper.addVal(allocator, &tensors, "norm.weight", .bf16, &.{128}, 0);
+
+    // Mixed plain6 (row 0..15) + plain8 (row 16..31) output HIX2VHB1 head with row_ids
+    {
+        const n_kt: usize = 128 / 16; // 8
+        const words_p6 = 48 * n_kt;
+        const words_p8 = 64 * n_kt;
+        try helper.addVal(allocator, &tensors, "output.hi2v6_codes", .u32, &.{words_p6 + words_p8}, 0);
+        const tc_buf = try allocator.alloc(u8, 2 * n_kt);
+        @memset(tc_buf[0..n_kt], 22); // plain6
+        @memset(tc_buf[n_kt .. 2 * n_kt], 23); // plain8
+        try tensors.append(allocator, .{ .name = "output.hi2v6_tile_code_id", .dtype_str = "U8", .shape = &.{ 2, n_kt }, .data = tc_buf });
+        try helper.addOneF16(allocator, &tensors, "output.hi2v6_row_scale", &.{32});
+        try helper.addOneF16(allocator, &tensors, "output.hi2v6_blk_scale", &.{ 32, 1 });
+        const ids_buf = try allocator.alloc(u8, 32 * 4);
+        for (0..32) |ri| std.mem.writeInt(u32, ids_buf[ri * 4 ..][0..4], @intCast(ri), .little);
+        try tensors.append(allocator, .{ .name = "output.hi2v6_row_ids", .dtype_str = "U32", .shape = &.{32}, .data = ids_buf });
+    }
+
+    // Block 0 ('-'): dense FFN at layers.0 (cid=23)
+    try helper.addVal(allocator, &tensors, "layers.0.ffn_norm.weight", .bf16, &.{128}, 0);
+    try helper.addVal(allocator, &tensors, "layers.0.ffn_connection.reader.read_logit", .f32, &.{3}, 0);
+    try helper.addVal(allocator, &tensors, "layers.0.ffn_connection.writer.discount.retention_logit", .f32, &.{3}, 0);
+    try helper.addVal(allocator, &tensors, "layers.0.ffn_connection.writer.write_logit", .f32, &.{3}, 0);
+    try trackAddHi2(allocator, &tensors, &owned_names, "layers.0.ffn.ffn.w1", 256, 128, 23);
+    try trackAddHi2(allocator, &tensors, &owned_names, "layers.0.ffn.ffn.w2", 128, 256, 23);
+
+    // Block 1 ('*E'): DSA + Shortcut MoE at layers.1 (cid=5 w1, cid=2 w2)
+    try helper.addVal(allocator, &tensors, "layers.1.attention_norm.weight", .bf16, &.{128}, 0);
+    try helper.addVal(allocator, &tensors, "layers.1.attention_connection.reader.read_logit", .f32, &.{3}, 0);
+    try helper.addVal(allocator, &tensors, "layers.1.attention_connection.writer.discount.retention_logit", .f32, &.{3}, 0);
+    try helper.addVal(allocator, &tensors, "layers.1.attention_connection.writer.write_logit", .f32, &.{3}, 0);
+    try trackAddHi2(allocator, &tensors, &owned_names, "layers.1.attention.wq", 256, 128, 23);
+    try trackAddHi2(allocator, &tensors, &owned_names, "layers.1.attention.wk", 64, 128, 23);
+    try trackAddHi2(allocator, &tensors, &owned_names, "layers.1.attention.wv", 64, 128, 23);
+    try trackAddHi2(allocator, &tensors, &owned_names, "layers.1.attention.wo", 128, 256, 23);
+    try trackAddHi2(allocator, &tensors, &owned_names, "layers.1.attention.indexer.wq_b", 64, 128, 23);
+    try trackAddHi2(allocator, &tensors, &owned_names, "layers.1.attention.indexer.wk", 32, 128, 23);
+    try helper.addVal(allocator, &tensors, "layers.1.attention.indexer.q_input_norm.weight", .bf16, &.{128}, 0);
+    try helper.addVal(allocator, &tensors, "layers.1.attention.indexer.q_input_norm.bias", .bf16, &.{128}, 0);
+    try helper.addVal(allocator, &tensors, "layers.1.attention.indexer.k_norm.weight", .bf16, &.{32}, 0);
+    try helper.addVal(allocator, &tensors, "layers.1.attention.indexer.k_norm.bias", .bf16, &.{32}, 0);
+    try helper.addVal(allocator, &tensors, "layers.1.attention.indexer.weights_proj.weight", .bf16, &.{ 2, 128 }, 0);
+    try helper.addVal(allocator, &tensors, "layers.1.ffn_norm.weight", .bf16, &.{128}, 0);
+    try helper.addVal(allocator, &tensors, "layers.1.ffn_connection.reader.read_logit", .f32, &.{3}, 0);
+    try helper.addVal(allocator, &tensors, "layers.1.ffn_connection.writer.discount.retention_logit", .f32, &.{3}, 0);
+    try helper.addVal(allocator, &tensors, "layers.1.ffn_connection.writer.write_logit", .f32, &.{3}, 0);
+    try helper.addVal(allocator, &tensors, "layers.1.shortcut_moe_reader.read_logit", .f32, &.{3}, 0);
+    try helper.addVal(allocator, &tensors, "layers.1.shortcut_moe_pre_norm.weight", .bf16, &.{128}, 0);
+    try helper.addVal(allocator, &tensors, "layers.1.gate.weight", .bf16, &.{ 4, 128 }, 0);
+    try helper.addVal(allocator, &tensors, "layers.1.router_biases", .f32, &.{4}, 0);
+    try trackAddHi2(allocator, &tensors, &owned_names, "layers.1.shared_experts.w1", 64, 128, 23);
+    try trackAddHi2(allocator, &tensors, &owned_names, "layers.1.shared_experts.w2", 128, 128, 23);
+    try trackAddHi2(allocator, &tensors, &owned_names, "layers.1.routed_expert_down_proj", 128, 128, 23);
+    try helper.addVal(allocator, &tensors, "layers.1.routed_expert_norm.weight", .bf16, &.{128}, 0);
+    try trackAddHi2(allocator, &tensors, &owned_names, "layers.1.routed_expert_up_proj", 128, 128, 23);
+    for (0..4) |ei| {
+        const w1_p = try std.fmt.allocPrint(allocator, "layers.1.experts.{d}.w1", .{ei});
+        defer allocator.free(w1_p);
+        try trackAddHi2(allocator, &tensors, &owned_names, w1_p, 64, 128, 5); // cid=5 (2.75 bpw)
+        const w2_p = try std.fmt.allocPrint(allocator, "layers.1.experts.{d}.w2", .{ei});
+        defer allocator.free(w2_p);
+        try trackAddHi2(allocator, &tensors, &owned_names, w2_p, 128, 128, 2); // cid=2 (2.5 bpw)
+    }
+
+    // MTP layer with HI2 v6.2 experts (cid=2)
+    try helper.addVal(allocator, &tensors, "mtp_hidden_norm.weight", .bf16, &.{128}, 0);
+    try helper.addVal(allocator, &tensors, "mtp_embed_norm.weight", .bf16, &.{128}, 0);
+    try helper.addVal(allocator, &tensors, "mtp_linear.weight", .bf16, &.{ 128, 256 }, 0);
+    try helper.addVal(allocator, &tensors, "mtp_norm.weight", .bf16, &.{128}, 0);
+    try helper.addVal(allocator, &tensors, "mtp_layers.0.attention_norm.weight", .bf16, &.{128}, 0);
+    try helper.addVal(allocator, &tensors, "mtp_layers.0.attention.wq.weight", .bf16, &.{ 256, 128 }, 0);
+    try helper.addVal(allocator, &tensors, "mtp_layers.0.attention.wk.weight", .bf16, &.{ 64, 128 }, 0);
+    try helper.addVal(allocator, &tensors, "mtp_layers.0.attention.wv.weight", .bf16, &.{ 64, 128 }, 0);
+    try helper.addVal(allocator, &tensors, "mtp_layers.0.attention.wo.weight", .bf16, &.{ 128, 256 }, 0);
+    try helper.addVal(allocator, &tensors, "mtp_layers.0.attention.indexer.wq_b.weight", .bf16, &.{ 64, 128 }, 0);
+    try helper.addVal(allocator, &tensors, "mtp_layers.0.attention.indexer.wk.weight", .bf16, &.{ 32, 128 }, 0);
+    try helper.addVal(allocator, &tensors, "mtp_layers.0.attention.indexer.q_input_norm.weight", .bf16, &.{128}, 0);
+    try helper.addVal(allocator, &tensors, "mtp_layers.0.attention.indexer.q_input_norm.bias", .bf16, &.{128}, 0);
+    try helper.addVal(allocator, &tensors, "mtp_layers.0.attention.indexer.k_norm.weight", .bf16, &.{32}, 0);
+    try helper.addVal(allocator, &tensors, "mtp_layers.0.attention.indexer.k_norm.bias", .bf16, &.{32}, 0);
+    try helper.addVal(allocator, &tensors, "mtp_layers.0.attention.indexer.weights_proj.weight", .bf16, &.{ 2, 128 }, 0);
+    try helper.addVal(allocator, &tensors, "mtp_layers.0.ffn_norm.weight", .bf16, &.{128}, 0);
+    try helper.addVal(allocator, &tensors, "mtp_layers.0.shortcut_moe_pre_norm.weight", .bf16, &.{128}, 0);
+    try helper.addVal(allocator, &tensors, "mtp_layers.0.gate.weight", .bf16, &.{ 4, 128 }, 0);
+    try helper.addVal(allocator, &tensors, "mtp_layers.0.router_biases", .f32, &.{4}, 0);
+    try helper.addVal(allocator, &tensors, "mtp_layers.0.shared_experts.w1.weight", .bf16, &.{ 64, 128 }, 0);
+    try helper.addVal(allocator, &tensors, "mtp_layers.0.shared_experts.w2.weight", .bf16, &.{ 128, 64 }, 0);
+    try helper.addVal(allocator, &tensors, "mtp_layers.0.routed_expert_down_proj.weight", .bf16, &.{ 128, 128 }, 0);
+    try helper.addVal(allocator, &tensors, "mtp_layers.0.routed_expert_norm.weight", .bf16, &.{128}, 0);
+    try helper.addVal(allocator, &tensors, "mtp_layers.0.routed_expert_up_proj.weight", .bf16, &.{ 128, 128 }, 0);
+    for (0..4) |ei| {
+        const mw1_p = try std.fmt.allocPrint(allocator, "mtp_layers.0.experts.{d}.w1", .{ei});
+        defer allocator.free(mw1_p);
+        try trackAddHi2(allocator, &tensors, &owned_names, mw1_p, 64, 128, 2);
+        const mw2_p = try std.fmt.allocPrint(allocator, "mtp_layers.0.experts.{d}.w2", .{ei});
+        defer allocator.free(mw2_p);
+        try trackAddHi2(allocator, &tensors, &owned_names, mw2_p, 128, 128, 2);
+    }
+
+    const sf_path = try std.fmt.allocPrint(allocator, "{s}/consolidated.safetensors", .{dir_path});
+    defer allocator.free(sf_path);
+    {
+        var hdr_json = std.ArrayList(u8).empty;
+        defer hdr_json.deinit(allocator);
+        try hdr_json.append(allocator, '{');
+        var off: usize = 0;
+        for (tensors.items, 0..) |t, ti| {
+            if (ti > 0) try hdr_json.append(allocator, ',');
+            try hdr_json.append(allocator, '"');
+            try hdr_json.appendSlice(allocator, t.name);
+            try hdr_json.appendSlice(allocator, "\":{\"dtype\":\"");
+            try hdr_json.appendSlice(allocator, t.dtype_str);
+            try hdr_json.appendSlice(allocator, "\",\"shape\":[");
+            for (t.shape, 0..) |d, si| {
+                if (si > 0) try hdr_json.append(allocator, ',');
+                var db: [32]u8 = undefined;
+                try hdr_json.appendSlice(allocator, try std.fmt.bufPrint(&db, "{d}", .{d}));
+            }
+            var b0: [32]u8 = undefined;
+            var b1: [32]u8 = undefined;
+            try hdr_json.appendSlice(allocator, "],\"data_offsets\":[");
+            try hdr_json.appendSlice(allocator, try std.fmt.bufPrint(&b0, "{d}", .{off}));
+            try hdr_json.append(allocator, ',');
+            off += t.data.len;
+            try hdr_json.appendSlice(allocator, try std.fmt.bufPrint(&b1, "{d}", .{off}));
+            try hdr_json.appendSlice(allocator, "]}");
+        }
+        try hdr_json.append(allocator, '}');
+        var sf_file = try std.Io.Dir.cwd().createFile(io, sf_path, .{});
+        defer sf_file.close(io);
+        var lbuf: [8]u8 = undefined;
+        std.mem.writeInt(u64, &lbuf, @intCast(hdr_json.items.len), .little);
+        try sf_file.writeStreamingAll(io, &lbuf);
+        try sf_file.writeStreamingAll(io, hdr_json.items);
+        for (tensors.items) |t| try sf_file.writeStreamingAll(io, t.data);
+    }
+
+    const pack_path = try std.fmt.allocPrint(allocator, "{s}/test_m5_c4.hix2pack", .{dir_path});
+    defer allocator.free(pack_path);
+    var sdir = try st_dir.SafetensorsDir.open(allocator, dir_path);
+    defer sdir.deinit();
+
+    const dummy_id: [32]u8 = @splat(0x7B);
+    var out_buf: [1024]u8 = undefined;
+    var out_w = std.Io.Writer.fixed(&out_buf);
+    const hdr = try pack_mod.packMistral5ToPath(allocator, &sdir, &mc, params_json, null, null, &dummy_id, pack_path, &out_w);
+    try std.testing.expect((hdr.meta.flags & hix2pack.PACK_FLAG_ARCH_MISTRAL5) != 0);
+    try std.testing.expect((hdr.meta.flags & hix2pack.PACK_FLAG_HI2_V6) != 0);
+    try std.testing.expect((hdr.meta.flags & hix2pack.PACK_FLAG_HI2_V6_1) != 0);
+
+    var ps = try hix2pack.Hix2PackStream.open(allocator, pack_path, false, true);
+    defer ps.deinit();
+    try std.testing.expect(ps.getEntry("tok_embeddings.row_i8") != null);
+    try std.testing.expect(ps.getEntry("tok_embeddings.row_scale") != null);
+    try std.testing.expect(ps.getEntry("tok_embeddings.f16") == null);
+    try std.testing.expect(ps.getEntry("output.f16") == null);
+    const vh_blob = (try ps.readEntryOptAlloc(allocator, "output.vocab_v6blob")).?;
+    defer allocator.free(vh_blob);
+    const vh_parsed = try vocab_head.parseVocabHeadHeader(vh_blob);
+    try std.testing.expectEqual(@as(u32, 32), vh_parsed.header.vocab_total);
+    try std.testing.expectEqual(@as(usize, 2), vh_parsed.classes.len);
+    var vh_shard0 = try vocab_head.sliceVocabHeadBlobRowRange(allocator, vh_blob, 0, 16);
+    defer vh_shard0.deinit();
+    const sh_parsed = try vocab_head.parseVocabHeadHeader(vh_shard0.blob);
+    try std.testing.expectEqual(@as(u32, 16), sh_parsed.header.vocab_total);
+    try std.testing.expect(ps.getEntry("mtp.experts.w1.hi2v6blob") != null);
+    try std.testing.expect(ps.getEntry("mtp.experts.w2.hi2v6blob") != null);
+
+    const vram_tp1 = try readPackVramInfo(allocator, pack_path, 1);
+    const vram_tp2 = try readPackVramInfo(allocator, pack_path, 2);
+    try std.testing.expectEqual(@as(u32, 1), vram_tp1.n_moe);
+    try std.testing.expect(vram_tp1.has_mtp);
+    try std.testing.expect(vram_tp1.moe_experts_bytes_per_rank > 0);
+    try std.testing.expect(vram_tp1.max_moe_page_bytes > 0);
+    try std.testing.expect(vram_tp1.mtp_weights_bytes_per_rank > 0);
+    try std.testing.expect(vram_tp1.non_moe_weights_bytes_per_rank < vram_tp1.weights_bytes_per_rank);
+    try std.testing.expect(vram_tp2.moe_experts_bytes_per_rank < vram_tp1.moe_experts_bytes_per_rank);
 }

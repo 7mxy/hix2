@@ -23,6 +23,19 @@ struct Hix2Mistral5WideEmbedArgs {
     uint32_t pad;
 };
 
+struct Hix2Mistral5WideEmbedI8Args {
+    uint64_t tokens_va;
+    uint64_t row_i8_va;
+    uint64_t row_scale_va;
+    uint64_t streams_va;
+    uint32_t m_tokens;
+    uint32_t hidden_size;
+    uint32_t num_streams;
+    uint32_t vocab_start;
+    uint32_t vocab_count;
+    uint32_t pad;
+};
+
 struct Hix2Mistral5WideReadNormArgs {
     uint64_t streams_va;
     uint64_t read_logit_va;

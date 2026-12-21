@@ -492,6 +492,42 @@ fn buildAllHipModulesForArch(
             .forbid_insns = &.{"flat_load_|flat_store_"},
         },
         .{
+            .name = "hix2_v6_gemv_a8_cid2_soa_m4",
+            .max_vgprs = if (is_rdna3) "96" else "80",
+            .require_insns = &.{DOT4_I8},
+            .forbid_insns = &.{"flat_load_|flat_store_"},
+        },
+        .{
+            .name = "hix2_v6_gemv_a8_cid2_soa_m8",
+            .max_vgprs = if (is_rdna3) "128" else "112",
+            .require_insns = &.{DOT4_I8},
+            .forbid_insns = &.{"flat_load_|flat_store_"},
+        },
+        .{
+            .name = "hix2_v6_gemv_a8_cid2_soa_grouped",
+            .max_vgprs = if (is_rdna3) "112" else "96",
+            .require_insns = &.{DOT4_I8},
+            .forbid_insns = &.{"flat_load_|flat_store_"},
+        },
+        .{
+            .name = "hix2_v6_gemv_a8_cid5_soa_m4",
+            .max_vgprs = if (is_rdna3) "96" else "80",
+            .require_insns = &.{DOT4_I8},
+            .forbid_insns = &.{"flat_load_|flat_store_"},
+        },
+        .{
+            .name = "hix2_v6_gemv_a8_cid5_soa_m8",
+            .max_vgprs = if (is_rdna3) "128" else "112",
+            .require_insns = &.{DOT4_I8},
+            .forbid_insns = &.{"flat_load_|flat_store_"},
+        },
+        .{
+            .name = "hix2_v6_gemv_a8_cid5_soa_grouped",
+            .max_vgprs = if (is_rdna3) "112" else "96",
+            .require_insns = &.{DOT4_I8},
+            .forbid_insns = &.{"flat_load_|flat_store_"},
+        },
+        .{
             .name = "hix2_v6_gemv_a8_plain8_soa_m4",
             .max_vgprs = if (is_rdna3) "80" else "64",
             .require_insns = &.{DOT4_I8},
@@ -543,6 +579,18 @@ fn buildAllHipModulesForArch(
             .name = "hix2_v6_gemm_a8_bm64_bn128_cid18",
             .max_vgprs = if (is_rdna3) "160" else "128",
             .require_insns = &.{ "v_perm_b32", DOT4_I8 },
+            .forbid_insns = &.{"flat_load_|flat_store_"},
+        },
+        .{
+            .name = "hix2_v6_gemm_a8_bm64_bn128_cid2",
+            .max_vgprs = if (is_rdna3) "160" else "128",
+            .require_insns = &.{DOT4_I8},
+            .forbid_insns = &.{"flat_load_|flat_store_"},
+        },
+        .{
+            .name = "hix2_v6_gemm_a8_bm64_bn128_cid5",
+            .max_vgprs = if (is_rdna3) "160" else "128",
+            .require_insns = &.{DOT4_I8},
             .forbid_insns = &.{"flat_load_|flat_store_"},
         },
         .{
@@ -763,6 +811,7 @@ fn buildAllHipModulesForArch(
 
     _ = buildHipHsacoModule(b, kir_exe, llvm_bin, rocm_path, gpu_arch, multi_arch, "kernels/hip/mistral5/mistral5_ops.hip", "mistral5_ops", isa_audit_step, &.{
         .{ .name = "hix2_mistral5_wide_embed_init_f16", .max_vgprs = "24", .forbid_insns = &.{"flat_load_|flat_store_"} },
+        .{ .name = "hix2_mistral5_wide_embed_init_i8", .max_vgprs = "24", .forbid_insns = &.{"flat_load_|flat_store_"} },
         .{ .name = "hix2_mistral5_embed_inject_f16", .max_vgprs = "24", .forbid_insns = &.{"flat_load_|flat_store_"} },
         .{ .name = "hix2_mistral5_wide_read_rmsnorm_f16", .max_vgprs = "48", .forbid_insns = &.{"flat_load_|flat_store_"} },
         .{ .name = "hix2_mistral5_wide_read_rmsnorm_fwht_i8", .max_vgprs = "64", .forbid_insns = &.{"flat_load_|flat_store_"} },
@@ -1947,6 +1996,16 @@ pub fn build(b: *std.Build) void {
             .optimize = optimize,
         }),
     });
+    const hi2_v6_profiles_tests = b.addTest(.{
+        .root_module = b.createModule(.{
+            .root_source_file = b.path("src/loader/hi2_v6_profiles.zig"),
+            .target = target,
+            .optimize = optimize,
+            .imports = &.{
+                .{ .name = "hi2_v6", .module = hi2_v6_tests.root_module },
+            },
+        }),
+    });
     const vocab_head_tests = b.addTest(.{
         .root_module = b.createModule(.{
             .root_source_file = b.path("src/loader/vocab_head.zig"),
@@ -2103,6 +2162,7 @@ pub fn build(b: *std.Build) void {
     test_step.dependOn(&b.addRunArtifact(hi2_tests).step);
     test_step.dependOn(&b.addRunArtifact(hi2_v5_tests).step);
     test_step.dependOn(&b.addRunArtifact(hi2_v6_tests).step);
+    test_step.dependOn(&b.addRunArtifact(hi2_v6_profiles_tests).step);
     test_step.dependOn(&b.addRunArtifact(hi2_v6_twopass_tests).step);
     test_step.dependOn(&b.addRunArtifact(vocab_head_tests).step);
     test_step.dependOn(&b.addRunArtifact(gguf_tests).step);

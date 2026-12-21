@@ -22,7 +22,7 @@ struct Hix2V6CodeMeta {
      (static_cast<uint32_t>(fb) << 12) | (static_cast<uint32_t>(fam) << 15) | \
      (static_cast<uint32_t>(dl) << 18) | (static_cast<uint32_t>(cbi) << 23))
 
-static __constant__ const uint32_t kHix2V6CodeMetaPacked[33] = {
+static __constant__ const uint32_t kHix2V6CodeMetaPacked[39] = {
     HIX2_V6_META(12, 6, 0, 0, 0, 0),
     HIX2_V6_META(16, 8, 0, 0, 0, 0),
     HIX2_V6_META(20, 10, 0, 0, 0, 0),
@@ -56,11 +56,17 @@ static __constant__ const uint32_t kHix2V6CodeMetaPacked[33] = {
     HIX2_V6_META(56, 8, 5, 3, 2, 2),
     HIX2_V6_META(56, 8, 5, 4, 2, 0),
     HIX2_V6_META(56, 0, 0, 7, 0, 0),
+    HIX2_V6_META(18, 9, 0, 0, 0, 0),
+    HIX2_V6_META(36, 10, 2, 0, 2, 0),
+    HIX2_V6_META(38, 11, 2, 0, 2, 0),
+    HIX2_V6_META(44, 10, 3, 4, 8, 0),
+    HIX2_V6_META(46, 11, 3, 4, 8, 0),
+    HIX2_V6_META(28, 10, 1, 3, 12, 0),
 };
 #undef HIX2_V6_META
 
 __device__ __forceinline__ Hix2V6CodeMeta hix2_v6_code_meta(int cid) {
-    const uint32_t p = (cid >= 0 && cid < 33) ? kHix2V6CodeMetaPacked[cid] : 0x00030040u;
+    const uint32_t p = (cid >= 0 && cid < 39) ? kHix2V6CodeMetaPacked[cid] : 0x00030040u;
     return {
         static_cast<int>(p & 0xFFu),
         static_cast<int>((p >> 8) & 0xFu),
@@ -135,6 +141,20 @@ __device__ __forceinline__ uint32_t hix2_v6_decode_cid9_k(uint32_t x_win, uint32
     const uint32_t hi = (a >> 4) & 0x0F0F0F0Fu;
     const uint32_t lo = a & 0x0F0F0F0Fu;
     return ((hi + fw4 + 0x7A7A7A7Au) - lo) ^ 0x80808080u;
+}
+
+__device__ __forceinline__ uint32_t hix2_v6_decode_cid2_k(uint32_t x_win, uint32_t k) {
+    const uint32_t a = hix2_v6_umul24(x_win, k);
+    const uint32_t hi = (a >> 4) & 0x0F0F0F0Fu;
+    const uint32_t lo = a & 0x0F0F0F0Fu;
+    return ((hi + 0x80808080u) - lo) ^ 0x80808080u;
+}
+
+__device__ __forceinline__ uint32_t hix2_v6_decode_cid5_k_fw8(uint32_t x_win, uint32_t fw8, uint32_t k) {
+    const uint32_t a = hix2_v6_umul24(x_win, k);
+    const uint32_t hi = (a >> 4) & 0x0F0F0F0Fu;
+    const uint32_t lo = a & 0x0F0F0F0Fu;
+    return ((hi + fw8 + 0x7C7C7C7Cu) - lo) ^ 0x80808080u;
 }
 
 template <int PHASE>

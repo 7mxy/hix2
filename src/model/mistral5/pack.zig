@@ -446,6 +446,9 @@ pub fn packMistral5ToPathEx(
 
     const flags = try expectedPackFlags(mc);
     const has_mtp = (try dir.getTensor("mtp_linear.weight")) != null;
+    const emb_i8_mode = (try dir.getTensor("tok_embeddings.hi2v5_row_i8")) != null;
+    const head_vh_mode = mc.quant_format.isHi2V6() and (try hi2_blob.hasVocabHeadInDir(dir, "output"));
+    const mtp_hi2v6_mode = has_mtp and mc.quant_format.isHi2V6() and ((try dir.getTensor("mtp_layers.0.experts.0.w1.hi2v6_codes")) != null);
     const has_vision = (try dir.getTensor("vision_encoder.patch_conv.weight")) != null;
     const has_pre_mm_norm = has_vision and ((try dir.getTensor("pre_mm_projector_norm.weight")) != null);
     const vis_h: usize = mc.vis_hidden_size;
@@ -464,10 +467,33 @@ pub fn packMistral5ToPathEx(
     var kb: [256]u8 = undefined;
     var nb: [256]u8 = undefined;
 
-    try addPlan(allocator, &specs, "tok_embeddings.f16", .f16, &.{ V, H });
+    if (emb_i8_mode) {
+        const emb_i8_r = try st_dir.getTensorReq(dir, "tok_embeddings.hi2v5_row_i8");
+        if (emb_i8_r.meta.dtype != .i8 or !shapeMatches(emb_i8_r.meta.shapeSlice(), &.{ V, H })) return error.ShapeMismatch;
+        const emb_sc_r = try st_dir.getTensorReq(dir, "tok_embeddings.hi2v5_row_scale");
+        if (!shapeMatches(emb_sc_r.meta.shapeSlice(), &.{V})) return error.ShapeMismatch;
+        try addPlan(allocator, &specs, "tok_embeddings.row_i8", .i8, &.{ V, H });
+        try addPlan(allocator, &specs, "tok_embeddings.row_scale", .f16, &.{V});
+    } else {
+        try addPlan(allocator, &specs, "tok_embeddings.f16", .f16, &.{ V, H });
+    }
     try addPlan(allocator, &specs, "wide_readout.read_logit.f32", .f32, &.{S});
     try addPlan(allocator, &specs, "final_norm.f16", .f16, &.{H});
-    try addPlan(allocator, &specs, "output.f16", .f16, &.{ V, H });
+    if (head_vh_mode) {
+        const out_bytes = try hi2_blob.measureSingleVocabHeadBlobBytes(
+            allocator,
+            dir,
+            "output",
+            mc.hi2_rot_in,
+            mc.hi2_rot_out,
+            mc.hi2_col_seed,
+            mc.hi2_row_seed,
+            mc.hi2_blk_k,
+        );
+        try addPlan(allocator, &specs, "output.vocab_v6blob", .u8, &.{@intCast(out_bytes)});
+    } else {
+        try addPlan(allocator, &specs, "output.f16", .f16, &.{ V, H });
+    }
 
     for (blocks) |b| {
         const bi = b.block_index;
@@ -582,10 +608,17 @@ pub fn packMistral5ToPathEx(
         try addPlan(allocator, &specs, "mtp.routed_down.f16", .f16, &.{ L_lat, H });
         try addPlan(allocator, &specs, "mtp.routed_norm.f16", .f16, &.{L_lat});
         try addPlan(allocator, &specs, "mtp.routed_up.f16", .f16, &.{ H, L_lat });
-        try addPlan(allocator, &specs, "mtp.experts.w1.q4", .u8, &.{ n_exp, E_hid, L_lat / 2 });
-        try addPlan(allocator, &specs, "mtp.experts.w1.scale", .u8, &.{ n_exp, E_hid, L_lat / 32 });
-        try addPlan(allocator, &specs, "mtp.experts.w2.q4", .u8, &.{ n_exp, L_lat, E_hid / 2 });
-        try addPlan(allocator, &specs, "mtp.experts.w2.scale", .u8, &.{ n_exp, L_lat, E_hid / 32 });
+        if (mtp_hi2v6_mode) {
+            const mtp_w1_b = try hi2_blob.measurePerExpertHi2V6BlobBytes(allocator, dir, "mtp_layers.0", "w1", n_exp, @intCast(E_hid), @intCast(L_lat), mc.hi2_rot_in, mc.hi2_blk_k);
+            const mtp_w2_b = try hi2_blob.measurePerExpertHi2V6BlobBytes(allocator, dir, "mtp_layers.0", "w2", n_exp, @intCast(L_lat), @intCast(E_hid), mc.hi2_rot_in, mc.hi2_blk_k);
+            try addPlan(allocator, &specs, "mtp.experts.w1.hi2v6blob", .u8, &.{@intCast(mtp_w1_b)});
+            try addPlan(allocator, &specs, "mtp.experts.w2.hi2v6blob", .u8, &.{@intCast(mtp_w2_b)});
+        } else {
+            try addPlan(allocator, &specs, "mtp.experts.w1.q4", .u8, &.{ n_exp, E_hid, L_lat / 2 });
+            try addPlan(allocator, &specs, "mtp.experts.w1.scale", .u8, &.{ n_exp, E_hid, L_lat / 32 });
+            try addPlan(allocator, &specs, "mtp.experts.w2.q4", .u8, &.{ n_exp, L_lat, E_hid / 2 });
+            try addPlan(allocator, &specs, "mtp.experts.w2.scale", .u8, &.{ n_exp, L_lat, E_hid / 32 });
+        }
     }
 
     if (has_vision) {
@@ -645,10 +678,30 @@ pub fn packMistral5ToPathEx(
     }) catch {};
     out.flush() catch {};
 
-    try writeConvEntry(allocator, &sw, dir, "tok_embeddings.weight", "tok_embeddings.f16", .f16, &.{ V, H });
+    if (emb_i8_mode) {
+        try writeConvEntry(allocator, &sw, dir, "tok_embeddings.hi2v5_row_i8", "tok_embeddings.row_i8", .i8, &.{ V, H });
+        try writeConvEntry(allocator, &sw, dir, "tok_embeddings.hi2v5_row_scale", "tok_embeddings.row_scale", .f16, &.{V});
+    } else {
+        try writeConvEntry(allocator, &sw, dir, "tok_embeddings.weight", "tok_embeddings.f16", .f16, &.{ V, H });
+    }
     try writeConvEntry(allocator, &sw, dir, "wide_residual_readout.read_logit", "wide_readout.read_logit.f32", .f32, &.{S});
     try writeConvEntry(allocator, &sw, dir, "norm.weight", "final_norm.f16", .f16, &.{H});
-    try writeConvEntry(allocator, &sw, dir, "output.weight", "output.f16", .f16, &.{ V, H });
+    if (head_vh_mode) {
+        const out_blob = try hi2_blob.packSingleVocabHeadBlobFromDir(
+            allocator,
+            dir,
+            "output",
+            mc.hi2_rot_in,
+            mc.hi2_rot_out,
+            mc.hi2_col_seed,
+            mc.hi2_row_seed,
+            mc.hi2_blk_k,
+        );
+        defer allocator.free(out_blob);
+        try sw.writeNextEntry("output.vocab_v6blob", out_blob);
+    } else {
+        try writeConvEntry(allocator, &sw, dir, "output.weight", "output.f16", .f16, &.{ V, H });
+    }
 
     for (blocks) |b| {
         const bi = b.block_index;
@@ -764,8 +817,18 @@ pub fn packMistral5ToPathEx(
         try writeConvEntry(allocator, &sw, dir, "mtp_layers.0.routed_expert_down_proj.weight", "mtp.routed_down.f16", .f16, &.{ L_lat, H });
         try writeConvEntry(allocator, &sw, dir, "mtp_layers.0.routed_expert_norm.weight", "mtp.routed_norm.f16", .f16, &.{L_lat});
         try writeConvEntry(allocator, &sw, dir, "mtp_layers.0.routed_expert_up_proj.weight", "mtp.routed_up.f16", .f16, &.{ H, L_lat });
-        try writeStackedMxfp4Experts(allocator, &sw, dir, "mtp_layers.0", "w1", "mtp.experts.w1", n_exp, E_hid, L_lat);
-        try writeStackedMxfp4Experts(allocator, &sw, dir, "mtp_layers.0", "w2", "mtp.experts.w2", n_exp, L_lat, E_hid);
+        if (mtp_hi2v6_mode) {
+            const mtp_w1_blob = try hi2_blob.packPerExpertHi2V6BlobFromDir(allocator, dir, "mtp_layers.0", "w1", n_exp, @intCast(E_hid), @intCast(L_lat), mc.hi2_rot_in, mc.hi2_rot_out, mc.hi2_outer_svh, mc.hi2_col_seed, mc.hi2_row_seed, mc.hi2_blk_k);
+            defer allocator.free(mtp_w1_blob);
+            try sw.writeNextEntry("mtp.experts.w1.hi2v6blob", mtp_w1_blob);
+
+            const mtp_w2_blob = try hi2_blob.packPerExpertHi2V6BlobFromDir(allocator, dir, "mtp_layers.0", "w2", n_exp, @intCast(L_lat), @intCast(E_hid), mc.hi2_rot_in, mc.hi2_rot_out, mc.hi2_outer_svh, mc.hi2_col_seed, mc.hi2_row_seed, mc.hi2_blk_k);
+            defer allocator.free(mtp_w2_blob);
+            try sw.writeNextEntry("mtp.experts.w2.hi2v6blob", mtp_w2_blob);
+        } else {
+            try writeStackedMxfp4Experts(allocator, &sw, dir, "mtp_layers.0", "w1", "mtp.experts.w1", n_exp, E_hid, L_lat);
+            try writeStackedMxfp4Experts(allocator, &sw, dir, "mtp_layers.0", "w2", "mtp.experts.w2", n_exp, L_lat, E_hid);
+        }
     }
 
     if (has_vision) {

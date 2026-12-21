@@ -1669,16 +1669,25 @@ pub fn runMistral5Serve(opts: Mistral5ServeOpts, out: anytype) !void {
         opts.mtp_swap_order;
     const m5_types = @import("../model/mistral5/types.zig");
     const min_pool_blocks: u32 = std.math.divCeil(u32, m5_max_seq, m5_types.KV_BLOCK_SIZE) catch unreachable;
-    var min_vram: u64 = c.topo.gpus[0].vram_bytes;
-    for (0..c.tp_world) |ri| min_vram = @min(min_vram, c.topo.gpus[ri].vram_bytes);
-    const budget: u64 = @intFromFloat(@as(f64, @floatFromInt(min_vram)) * std.math.clamp(c.gpu_mem_util, 0.10, 0.98));
-
+    const gpu_util = std.math.clamp(c.gpu_mem_util, 0.10, 0.98);
     var kv_mode: m5_types.KvCacheMode = opts.kv_cache_mode_opt orelse .fp16;
     const req_host_blocks: u32 = if (c.kv_host_tokens > 0)
         std.math.divCeil(u32, @intCast(c.kv_host_tokens), m5_types.KV_BLOCK_SIZE) catch unreachable
     else
         0;
     const auto_resident_default: u32 = 65_536;
+    const steer_vram_b: usize = if (c.steer_file) |sf|
+        try glp_runtime.probeFileDeviceVramBytes(
+            c.allocator,
+            c.io,
+            sf,
+            m5_types.glpHookTable(&info.mc),
+            info.mc.num_hidden_layers,
+            c.steer_allow_hook_mismatch,
+            c.steer_layers,
+        )
+    else
+        0;
     var ecfg = mistral5_engine.EngineConfig{
         .max_seq_len = m5_max_seq,
         .max_chunk = m5_chunk,
@@ -1689,24 +1698,101 @@ pub fn runMistral5Serve(opts: Mistral5ServeOpts, out: anytype) !void {
         .steer_alpha = c.steer_alpha,
         .steer_layers = c.steer_layers,
         .steer_allow_hook_mismatch = c.steer_allow_hook_mismatch,
-        .steer_vram_bytes = if (c.steer_file) |sf|
-            try glp_runtime.probeFileDeviceVramBytes(
-                c.allocator,
-                c.io,
-                sf,
-                m5_types.glpHookTable(&info.mc),
-                info.mc.num_hidden_layers,
-                c.steer_allow_hook_mismatch,
-                c.steer_layers,
-            )
-        else
-            0,
+        .steer_vram_bytes = steer_vram_b,
         .kv_pool_blocks = req_host_blocks,
         .kv_resident_tokens = if (c.kv_resident_tokens > 0) c.kv_resident_tokens else if (c.kv_host_tokens > 0) auto_resident_default else 0,
         .use_mtp = want_mtp,
         .mtp_swap_order = mtp_swap_order,
         .enforce_zero_eager_decode = true,
     };
+
+    var ecfg_floor = ecfg;
+    ecfg_floor.max_active_seqs = 1;
+    ecfg_floor.kv_mode = opts.kv_cache_mode_opt orelse .int8_per32;
+    if (ecfg_floor.kv_resident_tokens == 0) ecfg_floor.kv_resident_tokens = auto_resident_default;
+    ecfg_floor.kv_pool_blocks = min_pool_blocks;
+
+    const full_br_floor = mistral5_engine.estimateVramBreakdown(&info, ecfg_floor, c.tp_world);
+    const full_weights = full_br_floor.weights_bytes;
+    const fixed_overhead = full_br_floor.total_bytes - full_weights;
+    const can_offload_moe = (info.quant_mode == .hi2_v6 and info.n_moe > 0 and info.non_moe_weights_bytes_per_rank > 0 and info.non_moe_weights_bytes_per_rank < full_weights);
+    var ecfg_off_probe = ecfg_floor;
+    ecfg_off_probe.moe_offload_vram_mb = 1;
+    const off_weights: u64 = if (can_offload_moe)
+        (mistral5_engine.effectiveWeightsBytes(&info, ecfg_off_probe) -| (1024 * 1024))
+    else
+        full_weights;
+    const m5_min_slots: u64 = @max(@as(u64, 8), info.mc.num_experts_per_tok);
+    const measured_min_pool: u64 = if (can_offload_moe and info.max_moe_page_bytes > 0)
+        @as(u64, info.n_moe) * m5_min_slots * info.max_moe_page_bytes
+    else
+        0;
+    const min_moe_pool: u64 = @max(@as(u64, 512 * 1024 * 1024), measured_min_pool);
+    const explicit_moe_mb: ?usize = if (c.moe_offload_pct) |pct|
+        computeQwen4MoeOffloadBudget(&info.mc, full_weights, off_weights, pct, measured_min_pool)
+    else
+        null;
+    const full_threshold = full_weights +| fixed_overhead;
+    const moe_threshold = off_weights +| fixed_overhead +| min_moe_pool;
+    const wait_target: u64 = if (explicit_moe_mb) |mb|
+        (if (mb > 0) off_weights +| fixed_overhead +| (@as(u64, mb) * 1024 * 1024) else full_threshold)
+    else if (can_offload_moe)
+        @min(full_threshold, moe_threshold)
+    else
+        full_threshold;
+    const budget: u64 = computeMinAvailVram(c.io, c.allocator, c.topo, @intCast(c.tp_world), gpu_util, wait_target);
+    const per_rank_ram_mb = perRankRamBudgetMb(c.ram_budget_mb, c.tp_world);
+    const offload_plan = if (explicit_moe_mb) |mb|
+        resolveExplicitMoeOffload(budget, full_weights, off_weights, fixed_overhead, per_rank_ram_mb, mb)
+    else
+        resolveAutoOffloadEx(budget, full_weights, off_weights, fixed_overhead, per_rank_ram_mb, min_moe_pool);
+    if (!offload_plan.can_fit) {
+        try out.print("Error: insufficient VRAM per rank for mistral5 context={d} TP={d} (need >= {d} MiB, budget {d} MiB at util={d:.2}); pass --max-seq-len <n> or more GPUs\n", .{
+            ecfg.max_seq_len,
+            c.tp_world,
+            wait_target / (1024 * 1024),
+            budget / (1024 * 1024),
+            gpu_util,
+        });
+        return error.OutOfMemory;
+    }
+    if (offload_plan.moe_offload_vram_mb > 0 and offload_plan.moe_offload_ram_mb > 0 and c.spill_dir == null) {
+        const non_inc = util_mod.env.isMoeNonInclusiveEnabled();
+        const offloaded_experts = full_weights -| off_weights;
+        const needed_ram = try requiredMoeOffloadRamBytesPlanned(
+            c.allocator,
+            offloaded_experts,
+            offload_plan.moe_offload_vram_mb,
+            null,
+            info.n_moe,
+            info.mc.n_routed_experts,
+            @intCast(m5_min_slots),
+            non_inc,
+        );
+        if (@as(u64, offload_plan.moe_offload_ram_mb) * 1024 * 1024 < needed_ram) {
+            try out.print("Error: MoE offload RAM share ({d} MiB/rank) is smaller than cold offloaded experts ({d} MiB/rank) and --spill-dir is unset; increase --ram-budget-mb or pass --spill-dir <dir>\n", .{
+                offload_plan.moe_offload_ram_mb,
+                needed_ram / (1024 * 1024),
+            });
+            return error.InvalidArgs;
+        }
+    }
+    var spill = if (c.spill_dir != null and offload_plan.moe_offload_vram_mb > 0)
+        try resolveSpillPaths(c.allocator, c.io, c.spill_dir)
+    else
+        SpillPaths{ .allocator = c.allocator };
+    defer spill.deinit();
+    if (offload_plan.moe_offload_vram_mb > 0) {
+        ecfg.moe_offload_vram_mb = offload_plan.moe_offload_vram_mb;
+        ecfg.moe_offload_ram_mb = offload_plan.moe_offload_ram_mb;
+        ecfg.moe_offload_disk_path = spill.moe_path;
+        try out.print("[hix2-serve] mistral5 auto-enabled MoeExpertPager (moe_offload_vram_mb={d} ram_mb={d} spill={s} TP={d})\n", .{
+            ecfg.moe_offload_vram_mb,
+            ecfg.moe_offload_ram_mb,
+            spill.moe_path orelse "none",
+            c.tp_world,
+        });
+    }
 
     if (opts.kv_cache_mode_opt == null) {
         const fp16_blocks = mistral5_engine.computePoolBlocksForBudget(&info, ecfg, c.tp_world, budget);
@@ -1833,6 +1919,9 @@ pub fn runMistral5Serve(opts: Mistral5ServeOpts, out: anytype) !void {
                         @as(u64, est.kv_ring_slots) * @import("../model/mistral5/types.zig").KV_BLOCK_SIZE,
                         est.kv_stream_vram_bytes / (1024 * 1024),
                     });
+                }
+                if (mc.moe_offload_vram_mb > 0) {
+                    try w.print(" moe_offload_vram_mb={d}", .{mc.moe_offload_vram_mb});
                 }
                 try writeAutotuneBannerInfo(at, w);
                 try w.writeAll("\n");
@@ -2703,6 +2792,20 @@ test "Qwen4EngineConfig defaults keep legacy qsa_ws retired in serve" {
     const q4_cfg = @import("../model/qwen4/types.zig").Qwen4EngineConfig{};
     try std.testing.expectEqual(@as(u32, 0), q4_cfg.qsa_ws_vram_slots);
     try std.testing.expectEqual(@as(u32, 0), q4_cfg.qsa_ws_indexer_budget_override);
+}
+
+test "resolveAutoOffloadEx adapts Mistral-5-Nano TP=1 2.625 bpw vs TP=4 3.9 bpw" {
+    const giB: u64 = 1024 * 1024 * 1024;
+    const v620_budget: u64 = 29 * giB;
+    // TP=1 2.625 bpw: 30 GiB total (7 GiB non-MoE + 23 GiB experts), ~4 GiB fixed KV/scratch overhead.
+    const tp1_2625 = resolveAutoOffloadEx(v620_budget, 30 * giB, 7 * giB, 4 * giB, 65_536, 2 * giB);
+    try std.testing.expect(tp1_2625.can_fit);
+    try std.testing.expect(tp1_2625.moe_offload_vram_mb >= 2048);
+    try std.testing.expect(tp1_2625.moe_offload_ram_mb > 0);
+    // TP=4 3.9 bpw: ~15 GiB total per rank -> fits resident without MoE offloading.
+    const tp4_39 = resolveAutoOffloadEx(v620_budget, 15 * giB, 4 * giB, 4 * giB, 65_536, 2 * giB);
+    try std.testing.expect(tp4_39.can_fit);
+    try std.testing.expectEqual(@as(usize, 0), tp4_39.moe_offload_vram_mb);
 }
 
 test {

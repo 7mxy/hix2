@@ -189,6 +189,36 @@ void hix2_v6_gemv_a8_cid18_soa_grouped(Hix2V5GemvA8GroupedArgs args) {
     v6_gemv_a8_cid18_soa_grouped_impl(args);
 }
 
+extern "C" __global__ __launch_bounds__(128, 8)
+void hix2_v6_gemv_a8_cid2_soa_m4(Hix2V5GemvA8Args args) {
+    v6_gemv_a8_cid_soa_dense_impl<4, 2>(args);
+}
+
+extern "C" __global__ __launch_bounds__(128, 8)
+void hix2_v6_gemv_a8_cid2_soa_m8(Hix2V5GemvA8Args args) {
+    v6_gemv_a8_cid_soa_dense_impl<8, 2>(args);
+}
+
+extern "C" __global__ __launch_bounds__(128, 8)
+void hix2_v6_gemv_a8_cid2_soa_grouped(Hix2V5GemvA8GroupedArgs args) {
+    v6_gemv_a8_cid_soa_grouped_impl<2>(args);
+}
+
+extern "C" __global__ __launch_bounds__(128, 8)
+void hix2_v6_gemv_a8_cid5_soa_m4(Hix2V5GemvA8Args args) {
+    v6_gemv_a8_cid_soa_dense_impl<4, 5>(args);
+}
+
+extern "C" __global__ __launch_bounds__(128, 8)
+void hix2_v6_gemv_a8_cid5_soa_m8(Hix2V5GemvA8Args args) {
+    v6_gemv_a8_cid_soa_dense_impl<8, 5>(args);
+}
+
+extern "C" __global__ __launch_bounds__(128, 8)
+void hix2_v6_gemv_a8_cid5_soa_grouped(Hix2V5GemvA8GroupedArgs args) {
+    v6_gemv_a8_cid_soa_grouped_impl<5>(args);
+}
+
 extern "C" __global__ __launch_bounds__(128, 12)
 void hix2_v6_gemv_a8_plain8_soa_m4(Hix2V5GemvA8Args args) {
     v6_gemv_a8_plain8_soa_dense_impl<4>(args);
@@ -287,6 +317,24 @@ extern "C" __global__ __launch_bounds__(256) __attribute__((amdgpu_waves_per_eu(
 #endif
 void hix2_v6_gemm_a8_bm64_bn128_cid18(Hix2V5GemmA8Args args) {
     v6_gemm_a8_bm64_bn128_impl<3>(args);
+}
+
+#if defined(HIX2_RDNA3)
+extern "C" __global__ __launch_bounds__(256)
+#else
+extern "C" __global__ __launch_bounds__(256) __attribute__((amdgpu_waves_per_eu(8, 8)))
+#endif
+void hix2_v6_gemm_a8_bm64_bn128_cid2(Hix2V5GemmA8Args args) {
+    v6_gemm_a8_bm64_bn128_impl<4>(args);
+}
+
+#if defined(HIX2_RDNA3)
+extern "C" __global__ __launch_bounds__(256)
+#else
+extern "C" __global__ __launch_bounds__(256) __attribute__((amdgpu_waves_per_eu(8, 8)))
+#endif
+void hix2_v6_gemm_a8_bm64_bn128_cid5(Hix2V5GemmA8Args args) {
+    v6_gemm_a8_bm64_bn128_impl<5>(args);
 }
 
 #if defined(HIX2_RDNA3)

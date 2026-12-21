@@ -1060,7 +1060,7 @@ test "packMistral5ToPath + readPackVramInfo supports Option C4 row_i8 emb, HIX2V
         \\  "squared_relu_tanh_clamp_scale": 16.0,
         \\  "gdp": {"n_qk_heads": 2, "n_v_heads": 2, "qk_head_dim": 128, "v_head_dim": 64, "conv_kernel_size": 4, "num_householder": 3},
         \\  "dsa": {"topk": 16, "n_heads": 2, "head_dim": 32, "norm_eps": 1e-6},
-        \\  "moe": {"num_experts": 4, "num_experts_per_tok": 2, "routed_scale": 3.16, "expert_hidden_dim": 64, "expert_latent_dim": 128},
+        \\  "moe": {"num_experts": 4, "num_experts_per_tok": 2, "routed_scale": 3.16, "expert_hidden_dim": 128, "expert_latent_dim": 128},
         \\  "quantization_config": {
         \\    "quant_method": "hi2",
         \\    "version": "6.1",
@@ -1075,7 +1075,8 @@ test "packMistral5ToPath + readPackVramInfo supports Option C4 row_i8 emb, HIX2V
     const SynthTensor = struct {
         name: []const u8,
         dtype_str: []const u8,
-        shape: []const usize,
+        shape: [4]usize = .{ 0, 0, 0, 0 },
+        n_dims: usize = 0,
         data: []u8,
     };
     var tensors = std.ArrayList(SynthTensor).empty;
@@ -1084,6 +1085,11 @@ test "packMistral5ToPath + readPackVramInfo supports Option C4 row_i8 emb, HIX2V
         tensors.deinit(allocator);
     }
     const helper = struct {
+        fn makeShape(shp: []const usize) struct { arr: [4]usize, n: usize } {
+            var arr: [4]usize = .{ 0, 0, 0, 0 };
+            for (shp, 0..) |d, i| arr[i] = d;
+            return .{ .arr = arr, .n = shp.len };
+        }
         fn addVal(al: std.mem.Allocator, list: *std.ArrayList(SynthTensor), name: []const u8, dt: st.DType, shp: []const usize, fill_u8: u8) !void {
             var n: usize = 1;
             for (shp) |d| n *= d;
@@ -1098,14 +1104,16 @@ test "packMistral5ToPath + readPackVramInfo supports Option C4 row_i8 emb, HIX2V
                 .u32 => "U32",
                 else => return error.UnsupportedDType,
             };
-            try list.append(al, .{ .name = name, .dtype_str = dstr, .shape = shp, .data = buf });
+            const ms = makeShape(shp);
+            try list.append(al, .{ .name = name, .dtype_str = dstr, .shape = ms.arr, .n_dims = ms.n, .data = buf });
         }
         fn addOneF16(al: std.mem.Allocator, list: *std.ArrayList(SynthTensor), name: []const u8, shp: []const usize) !void {
             var n: usize = 1;
             for (shp) |d| n *= d;
             const buf = try al.alloc(u8, n * 2);
             for (0..n) |i| std.mem.writeInt(u16, buf[i * 2 ..][0..2], 0x3C00, .little);
-            try list.append(al, .{ .name = name, .dtype_str = "F16", .shape = shp, .data = buf });
+            const ms = makeShape(shp);
+            try list.append(al, .{ .name = name, .dtype_str = "F16", .shape = ms.arr, .n_dims = ms.n, .data = buf });
         }
     };
     var owned_names = std.ArrayList([]const u8).empty;
@@ -1125,7 +1133,7 @@ test "packMistral5ToPath + readPackVramInfo supports Option C4 row_i8 emb, HIX2V
             try helper.addVal(al, list, n1, .u32, &.{n_words_tot}, 0);
             const n2 = try std.fmt.allocPrint(al, "{s}.hi2v6_tile_code_id", .{prefix});
             try names.append(al, n2);
-            try helper.addVal(al, list, n2, .u8, &.{ n_rt, n_kt }, cid);
+            try helper.addVal(al, list, n2, .u8, &.{n_rt}, cid);
             const n3 = try std.fmt.allocPrint(al, "{s}.hi2v6_row_scale", .{prefix});
             try names.append(al, n3);
             try helper.addOneF16(al, list, n3, &.{rows});
@@ -1147,15 +1155,15 @@ test "packMistral5ToPath + readPackVramInfo supports Option C4 row_i8 emb, HIX2V
         const words_p6 = 48 * n_kt;
         const words_p8 = 64 * n_kt;
         try helper.addVal(allocator, &tensors, "output.hi2v6_codes", .u32, &.{words_p6 + words_p8}, 0);
-        const tc_buf = try allocator.alloc(u8, 2 * n_kt);
-        @memset(tc_buf[0..n_kt], 22); // plain6
-        @memset(tc_buf[n_kt .. 2 * n_kt], 23); // plain8
-        try tensors.append(allocator, .{ .name = "output.hi2v6_tile_code_id", .dtype_str = "U8", .shape = &.{ 2, n_kt }, .data = tc_buf });
+        const tc_buf = try allocator.alloc(u8, 2);
+        tc_buf[0] = 22; // plain6
+        tc_buf[1] = 23; // plain8
+        try tensors.append(allocator, .{ .name = "output.hi2v6_tile_code_id", .dtype_str = "U8", .shape = .{ 2, 0, 0, 0 }, .n_dims = 1, .data = tc_buf });
         try helper.addOneF16(allocator, &tensors, "output.hi2v6_row_scale", &.{32});
         try helper.addOneF16(allocator, &tensors, "output.hi2v6_blk_scale", &.{ 32, 1 });
         const ids_buf = try allocator.alloc(u8, 32 * 4);
         for (0..32) |ri| std.mem.writeInt(u32, ids_buf[ri * 4 ..][0..4], @intCast(ri), .little);
-        try tensors.append(allocator, .{ .name = "output.hi2v6_row_ids", .dtype_str = "U32", .shape = &.{32}, .data = ids_buf });
+        try tensors.append(allocator, .{ .name = "output.hi2v6_row_ids", .dtype_str = "U32", .shape = .{ 32, 0, 0, 0 }, .n_dims = 1, .data = ids_buf });
     }
 
     // Block 0 ('-'): dense FFN at layers.0 (cid=23)
@@ -1190,7 +1198,7 @@ test "packMistral5ToPath + readPackVramInfo supports Option C4 row_i8 emb, HIX2V
     try helper.addVal(allocator, &tensors, "layers.1.shortcut_moe_pre_norm.weight", .bf16, &.{128}, 0);
     try helper.addVal(allocator, &tensors, "layers.1.gate.weight", .bf16, &.{ 4, 128 }, 0);
     try helper.addVal(allocator, &tensors, "layers.1.router_biases", .f32, &.{4}, 0);
-    try trackAddHi2(allocator, &tensors, &owned_names, "layers.1.shared_experts.w1", 64, 128, 23);
+    try trackAddHi2(allocator, &tensors, &owned_names, "layers.1.shared_experts.w1", 128, 128, 23);
     try trackAddHi2(allocator, &tensors, &owned_names, "layers.1.shared_experts.w2", 128, 128, 23);
     try trackAddHi2(allocator, &tensors, &owned_names, "layers.1.routed_expert_down_proj", 128, 128, 23);
     try helper.addVal(allocator, &tensors, "layers.1.routed_expert_norm.weight", .bf16, &.{128}, 0);
@@ -1198,7 +1206,7 @@ test "packMistral5ToPath + readPackVramInfo supports Option C4 row_i8 emb, HIX2V
     for (0..4) |ei| {
         const w1_p = try std.fmt.allocPrint(allocator, "layers.1.experts.{d}.w1", .{ei});
         defer allocator.free(w1_p);
-        try trackAddHi2(allocator, &tensors, &owned_names, w1_p, 64, 128, 5); // cid=5 (2.75 bpw)
+        try trackAddHi2(allocator, &tensors, &owned_names, w1_p, 128, 128, 5); // cid=5 (2.75 bpw)
         const w2_p = try std.fmt.allocPrint(allocator, "layers.1.experts.{d}.w2", .{ei});
         defer allocator.free(w2_p);
         try trackAddHi2(allocator, &tensors, &owned_names, w2_p, 128, 128, 2); // cid=2 (2.5 bpw)
@@ -1225,15 +1233,15 @@ test "packMistral5ToPath + readPackVramInfo supports Option C4 row_i8 emb, HIX2V
     try helper.addVal(allocator, &tensors, "mtp_layers.0.shortcut_moe_pre_norm.weight", .bf16, &.{128}, 0);
     try helper.addVal(allocator, &tensors, "mtp_layers.0.gate.weight", .bf16, &.{ 4, 128 }, 0);
     try helper.addVal(allocator, &tensors, "mtp_layers.0.router_biases", .f32, &.{4}, 0);
-    try helper.addVal(allocator, &tensors, "mtp_layers.0.shared_experts.w1.weight", .bf16, &.{ 64, 128 }, 0);
-    try helper.addVal(allocator, &tensors, "mtp_layers.0.shared_experts.w2.weight", .bf16, &.{ 128, 64 }, 0);
+    try helper.addVal(allocator, &tensors, "mtp_layers.0.shared_experts.w1.weight", .bf16, &.{ 128, 128 }, 0);
+    try helper.addVal(allocator, &tensors, "mtp_layers.0.shared_experts.w2.weight", .bf16, &.{ 128, 128 }, 0);
     try helper.addVal(allocator, &tensors, "mtp_layers.0.routed_expert_down_proj.weight", .bf16, &.{ 128, 128 }, 0);
     try helper.addVal(allocator, &tensors, "mtp_layers.0.routed_expert_norm.weight", .bf16, &.{128}, 0);
     try helper.addVal(allocator, &tensors, "mtp_layers.0.routed_expert_up_proj.weight", .bf16, &.{ 128, 128 }, 0);
     for (0..4) |ei| {
         const mw1_p = try std.fmt.allocPrint(allocator, "mtp_layers.0.experts.{d}.w1", .{ei});
         defer allocator.free(mw1_p);
-        try trackAddHi2(allocator, &tensors, &owned_names, mw1_p, 64, 128, 2);
+        try trackAddHi2(allocator, &tensors, &owned_names, mw1_p, 128, 128, 2);
         const mw2_p = try std.fmt.allocPrint(allocator, "mtp_layers.0.experts.{d}.w2", .{ei});
         defer allocator.free(mw2_p);
         try trackAddHi2(allocator, &tensors, &owned_names, mw2_p, 128, 128, 2);
@@ -1253,7 +1261,7 @@ test "packMistral5ToPath + readPackVramInfo supports Option C4 row_i8 emb, HIX2V
             try hdr_json.appendSlice(allocator, "\":{\"dtype\":\"");
             try hdr_json.appendSlice(allocator, t.dtype_str);
             try hdr_json.appendSlice(allocator, "\",\"shape\":[");
-            for (t.shape, 0..) |d, si| {
+            for (t.shape[0..t.n_dims], 0..) |d, si| {
                 if (si > 0) try hdr_json.append(allocator, ',');
                 var db: [32]u8 = undefined;
                 try hdr_json.appendSlice(allocator, try std.fmt.bufPrint(&db, "{d}", .{d}));

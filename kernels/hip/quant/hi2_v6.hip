@@ -5355,10 +5355,6 @@ __device__ __forceinline__ void v6_gemv_a8_multi_soa_exec(
         v6_gemv_a8_multi_dot_soa_fast<MAX_M, IS_GROUPED>(desc, rt, wave, lane, m_cnt, m_base, xr_lo, xr_hi, x_i8_va, ucid == 9u, mv, slc_only);
     } else if (allow_cid18 && ucid == 18u && has_cb3 == 0u) {
         v6_gemv_a8_multi_dot_soa_cid<MAX_M, IS_GROUPED, 18>(desc, rt, wave, lane, m_cnt, m_base, xr_lo, xr_hi, x_i8_va, mv, slc_only);
-    } else if (allow_cid18 && ucid == 2u && has_cb3 == 0u) {
-        v6_gemv_a8_multi_dot_soa_cid<MAX_M, IS_GROUPED, 2>(desc, rt, wave, lane, m_cnt, m_base, xr_lo, xr_hi, x_i8_va, mv, slc_only);
-    } else if (allow_cid18 && ucid == 5u && has_cb3 == 0u) {
-        v6_gemv_a8_multi_dot_soa_cid<MAX_M, IS_GROUPED, 5>(desc, rt, wave, lane, m_cnt, m_base, xr_lo, xr_hi, x_i8_va, mv, slc_only);
     } else {
         v6_gemv_a8_multi_dot<MAX_M, IS_GROUPED>(desc, rt, wave, lane, m_cnt, m_base, xr_lo, xr_hi, x_i8_va, mv, slc_only);
     }

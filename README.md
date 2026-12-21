@@ -2,7 +2,7 @@
 
 Bare-metal Zig 0.17.1 inference engine for AMD RDNA2 and RDNA3 GPUs — no ROCm runtime required.
 
-Serves **Inkling-2-Mini**, **Qwen4**, and **LFM3-Omni** over OpenAI- and Anthropic-compatible HTTP/SSE APIs.
+Serves **Mistral-5-Nano**, **Inkling-2-Mini**, **Qwen4**, and **LFM3-Omni** over OpenAI- and Anthropic-compatible HTTP/SSE APIs.
 
 ## Highlights
 
@@ -22,10 +22,11 @@ The full component map, including the eBPF watchdog, weight loader, prefix and K
 
 | Model | Modalities | GPU Serve | CPU Diagnostics |
 |---|---|---|---|
+| **Mistral-5-Nano** (`95B-A7B`, `HI2 v6.2 + QAD` + native `MXFP4` + graphed/batched MTP + `dsa_kvstream` + Radix Prefix Cache + VCN Pixtral Vision + `GLP v1–v4`) | Text, Image | 2 or 4 GPUs (`TP=2, 4` P2P) | — |
 | **Inkling-2-Mini** (`HI2 v4.1` + DSpark) | Text, Image, MJPEG | 1–8 GPUs (`TP=1, 2, 4` P2P) | — |
-| **Qwen4** (`HI2 v5` / `v6.0` / `v6.1` + `FITQ` + MTP / DFlash2 / SoloSpec + GLP v3 + VCN Vision + `--moe-topk`) | Text, Image, MJPEG | 1, 2, or 4 GPUs | — |
+| **Qwen4** (`HI2 v5` / `v6.0` / `v6.1` + `FITQ` + MTP / DFlash2 / SoloSpec + GLP v1–v4 + VCN Vision + `--moe-topk`) | Text, Image, MJPEG | 1, 2, or 4 GPUs | — |
 | **Qwen4** (`GGUF IQ4`) | Text | 1 GPU | — |
-| **LFM3-Omni** | Text, Image, Video, Audio, Speech | 1 GPU | `test` / `bench` |
+| **LFM3-Omni** (`+ GLP v1–v4`) | Text, Image, Video, Audio, Speech | 1 GPU | `test` / `bench` |
 | **Vektor-1** | Text self-test | — | `test vektor1` |
 
 - **RDNA2 (qualified):** `gfx1030`–`gfx1036` — verified on Radeon PRO V620 (`TP=1, 2, 4`, VCN 3.0).
@@ -66,6 +67,12 @@ zig build test --summary all
 ### Serve & Query
 
 ```bash
+# Serve Mistral-5-Nano-95B-A7B (TP=4 HI2 v6.2 3.9bpw + Vision, 262K, int8 KV, graphed/batched MTP)
+./zig-out/bin/hix2 serve BlivionIaG/Mistral-5-Nano-95B-A7B-HI2-v6.2-3.9bpw --gpus 0,1,2,3 --kv-cache int8 --max-seq-len 262144
+
+# Serve Mistral-5-Nano-95B-A7B on TP=2 (text-only 3.9bpw pack, 262K w/ dsa_kvstream host-RAM KV)
+./zig-out/bin/hix2 serve /path/to/mistral5_text_only.hix2pack --gpus 0,1 --kv-cache int8 --kv-resident 65536 --max-seq-len 262144
+
 # Serve Qwen3.8-Flash-Next (TP=4 HI2 v6.1, int8 KV, zero-eager AQL graphs + MTP)
 ./zig-out/bin/hix2 serve /path/to/Qwen3.8-Flash-Next-HI2-3.9bpw --gpus 0,1,2,3 --kv-cache int8
 
@@ -99,6 +106,8 @@ Verified with `0B` register scratch, `0 ms` KFD evictions, and no ROCm libraries
 
 | Workload | V620 (`gfx1030`) | RX 7900 XTX (`gfx1100`) | Notes |
 |---|---:|---:|---|
+| **Mistral-5-Nano (`HI2 v6.2 3.9bpw + Vision`, `TP=4`, `262K`)** `BENCHMARKING.md` (`int8`/`fp16` KV, MTP) | **`105.47 / 98.42 tok/s`** `math512/code512` `int8` (`itl_p50 15.89/16.01 ms`; **`103.56 / 102.61`** `fp16`; **`72.63 / 72.51`** MTP off) · **`4,219 / 3,547 / 2,985 / 2,651 tok/s`** cold pf `64K/128K/200K/256K` · **`96.53 / 88.03 / 80.08 / 76.75 tok/s`** `64K–256K` dec (`int8`) · **`128.68`** `c4_4k` agg (`44.97` per-req) | — | `PRs #183–#190` (`c086b6c`), 4× V620 ABBA `2×2` (`A1/B1/B2/A2`), `128K/200K/256K` needles pass, mixed `3,037 PP / 53.61 dec` (`fp16` `during_pf` ITL p50 `134.38 ms`, `stalls=0`), Radix warm TTFT `637.8 / 624.2 ms` (`64K/128K`, `26x/60x`), `dsa_kvstream` `16,506 MiB/rank` (`int8`), VCN JPEG `0.89 ms`, `evicted=0 ms` |
+| **Mistral-5-Nano (`HI2 v6.2 3.9bpw` text-only, `TP=2`, `262K`, `dsa_kvstream`)** | **`65.96 tok/s`** `math512` · **`1,548.0 tok/s`** `256K` cold pf · **`53.37 tok/s`** `256K` dec (`int8`, `1.28M` tok pool); **`1,541.6 / 49.41 tok/s`** `fp16` (`333K` tok pool) | — | `PR #187` (`5b931c0`, pre-`#190` decode opts), 2× V620, `--kv-resident 65536` (`99.82%` hit), `256K` needle pass, `evicted=0 ms` (vision `51 GiB` pack requires `TP=4`) |
 | **Qwen3.8-Flash-Next (`HI2 v6.1 3.9bpw`, `TP=4`)** `BENCHMARKING.md` (`int8` KV, MTP) | **`186.42 / 128.70 tok/s`** `math512/code512` · **`4,992 / 4,870 / 4,696 tok/s`** cold pf `16K/64K/128K` · **`67.31`** `c4_4k` agg (`51.36` per-req, `p95 120.85 ms`) | — | `PRs #174–#179` (`e1b5be5`), 4× V620 (`4,5,6,7`), `--kv-cache int8` (`kv=int8_per32`), `verify_mega=true`, mixed `1,297.63 PP / 55.57 dec` (`p95 86.84 ms`, `stalls=0`, `evicted=0 ms`) |
 | **Qwen4-35B-A3B (`HI2 v6 4bpw`, `TP=1`)** `BENCHMARKING.md` (`int8` KV, MTP) | **`107.83 / 84.80 tok/s`** `math512/code512` · **`3,344 / 3,258 / 3,167 tok/s`** cold pf `16K/64K/128K` · **`51.50`** `c4_4k` agg (`50.24` per-req, `p95 88.32 ms`) | — | `PRs #174–#179` (`e1b5be5`), V620 (`--gpus 4 --kv-cache int8`), `16K/64K/128K dec=86.49/75.91/100.33`, mixed `865.20 PP / 35.94 dec` (`p95 71.70 ms`, `stalls=0`, `evicted=0 ms`) |
 | **Qwen4-35B-A3B (`HI2 v6 4bpw`, `TP=1`, `--speculator none`)** | **`65.49 / 65.38 tok/s`** `math512/code512` · **`3,403 / 3,306 / 3,232 tok/s`** cold pf `16K/64K/128K` · **`26.17`** `c4_4k` agg (`29.72` per-req, `p95 57.36 ms`) | — | `PRs #174–#179` (`e1b5be5`), same V620 without spec decode (`mixed 526.92 PP / 18.38 dec`, `p95 55.64 ms`, `stalls=0`, `evicted=0 ms`) |
@@ -125,6 +134,7 @@ Full receipts and methodology: [docs/BENCHMARKS.md](docs/BENCHMARKS.md).
 - [docs/MANUAL.md](docs/MANUAL.md) — CLI flags, env vars, API endpoints, metrics, troubleshooting
 - [docs/ARCHITECTURE.md](docs/ARCHITECTURE.md) — HAL, `/dev/kfd` AQL, HI2 layout, megakernel, P2P TP
 - [docs/KIR_SPEC.md](docs/KIR_SPEC.md) — HIX2-KIR specification, 3-tier verification (CFG/HB, CompileIQ autotune, Lean 4 proofs), and Pure-Zig build/runtime architecture
+- [docs/KIR_GLP_V3_V4_SPEC.md](docs/KIR_GLP_V3_V4_SPEC.md) — Native Weightle.ss GLP v1–v4 activation steering specification for HIX2-KIR and HIX2-KIR-Metal
 - [docs/BENCHMARKS.md](docs/BENCHMARKS.md) — Full benchmark matrices and parity receipts
 - [BENCHMARKING.md](BENCHMARKING.md) — Serving benchmark standard, workload suite, and ABBA/KFD invariants
 - [docs/DFLASH2_FEASIBILITY.md](docs/DFLASH2_FEASIBILITY.md) — Qwen4 MTP & DFlash2 speculative decoding architecture and tradeoffs
@@ -134,7 +144,7 @@ Full receipts and methodology: [docs/BENCHMARKS.md](docs/BENCHMARKS.md).
 
 ## Credits
 
-- **GLP (`spec_version = 3`) Activation Steering:** Matthieu Suiche (`@msuiche`) — [`weightle.ss`](https://github.com/msuiche/weightless) format specification and reference design.
+- **GLP (`spec_version = 1–4`) Activation Steering:** Matthieu Suiche (`@msuiche`, v1–v3) and Duncan Ogilvie (`@mrexodia`, v4 RFC & merged revision) — [`weightle.ss`](https://github.com/msuiche/weightless) format specification and reference design.
 - **FITQ (`Fewest-Instruction Trellis Quantization`):** Morrowmake (`github.com/Morrowmake/fitq`) and contributors (`mattbelli`) — FITQ v1 container specification (`CC-BY-4.0`) and codebooks (`Apache-2.0`).
 - **MoE Token-Alpha Norm Rescaling:** Ebing & Glavaš — *"Watch Your Norms: On Test-Time Expert Reduction in Multilingual MoEs"* (EMNLP 2026, Eq. 4, `arXiv:2612.13386`).
 

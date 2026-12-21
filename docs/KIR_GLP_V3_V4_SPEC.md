@@ -16,14 +16,14 @@
 
 This specification distinguishes what exists today in `hix2` from the normative v3/v4 unified contract defined below:
 
-| Capability | Current Baseline in `hix2` | Normative Target (`HIX2-KIR` & `HIX2-KIR-Metal`) |
+| Capability | Current Baseline in `hix2` (Post-`PR #191`) | Remaining / Extended Target |
 |---|---|---|
-| **GLP spec versions** | `src/loader/glp.zig` parses & validates `glp.spec_version = 1..3`; rejects `v4`. | Full `glp.spec_version = 1..4` (`clamp`, `stream_convention`, `orientation_margin`, `probe.*`, `layer_biases`, grouped SHA-256). |
-| **Model coverage** | `qwen4_moe` only (`src/cli/serve.zig::rejectQwen4OnlyServeOpts` rejects others). | Model-agnostic `GlpHookTable` + `kir.glp_*` ops across `qwen4`, `mistral5`, `deepseek41`, `lfm3`, `inkling2`, and all new models. |
-| **ABI & Kernels** | `abi/qwen4/hix2_qwen4_abi.h::Hix2Qwen4SteerArgs` (56 B) + `kernels/hip/qwen4/qwen4_steer.hip`. | Shared `abi/common/hix2_glp_abi.h` + `kernels/hip/common/hix2_kir_glp.h` (`<= 32` VGPRs) + `kernels/metal/common/glp_common.metal`. |
-| **Graph & Alpha Updates** | `Qwen4GraphKey.steer_sig` splits graph cache entries per uniform alpha value; `tok_alphas_bufs[2]` double-buffered. | GPU-resident double-buffered per-slot `alpha` + layer-mask tables; **zero graph recapture/recompilation** on per-request alpha/layer changes. |
-| **Prefix / Radix Cache** | `Qwen4Engine` stores `steer_alpha_bits` on `snaps[ss]`; only default-alpha prefixes cached. | Full steering-identity salt (`steer_file`/content hash, `spec_version`, `hook_point`, `clamp`, `tau`, `stream_convention`, `layer_biases`, scales, effective alpha). |
-| **Formal & ISA Gates** | `qwen4_steer_project_*` audited at `max_vgprs = 48` in `build.zig`; no Lean GLP proof module yet. | `<= 32` VGPRs, `0v/0s` spill, `0B` scratch, `kir verify-isa` HB checks, `kir verify-graph` rules, and `Hix2Formal.GlpVerifyProof` in Lean 4. |
+| **GLP spec versions** | `src/loader/glp.zig` parses & validates `glp.spec_version = 1..4` (`clamp`, `stream_convention`, `orientation_margin`, `probe.*`, `layer_biases`, grouped SHA-256). | Maintain full v1–v4 parity as future spec extensions evolve. |
+| **Model coverage** | `GlpHookTable` + `glp_runtime.zig` + `kir.glp_*` ops wired on `qwen4`, `mistral5`, and `lfm3`; `deepseek41` config/plan schema validated. | Wire remaining future architectures and `inkling2` upon bringup via the checklist below. |
+| **ABI & Kernels** | Shared `abi/common/hix2_glp_abi.h` + `kernels/hip/common/hix2_kir_glp.h` (`<= 32` VGPRs, `0v/0s` spills) + `kernels/metal/common/glp_common.metal` + `GlpHookTable`. | Preserve zero-spill shared GLP helpers across RDNA2/3/3.5/4 and Metal. |
+| **Graph & Alpha Updates** | Zero-eager AQL graph execution preserved with `GlpHookTable` and `steer_ctxs` passed cleanly through graphed decode & MTP paths (`PRs #190–#191`). | Per-request GPU-resident `alpha` / layer-mask updates without graph recapture across all models. |
+| **Prefix / Radix Cache** | Steering-identity salting (`steer_file`/content hash, `spec_version`, `hook_point`, `clamp`, `tau`, `stream_convention`, `layer_biases`, scales, effective alpha). | Keep prefix isolation strict across all Radix-enabled runners. |
+| **Formal & ISA Gates** | `<= 32` VGPRs, `0v/0s` spill, `0B` scratch on `gfx1030`/`gfx1100`, `verify-graph` (`25/25`), and `Hix2Formal.GlpVerifyProof` in Lean 4 (`PR #191`). | Continuous CI enforcement across every PR. |
 
 ---
 

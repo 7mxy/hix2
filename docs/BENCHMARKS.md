@@ -34,6 +34,62 @@ flowchart LR
 
 ---
 
+## 1B. Mistral-5-Nano (`95B-A7B`, `HI2 v6.2 3.9bpw` + QAD + Vision + MTP)
+
+Measured in quiet-window `BENCHMARKING.md` suites on **`par1-cs25`** (`hix2 --gpus` enumerates `/dev/kfd` `8× Radeon PRO V620` [`0x73a1` / `gfx1030`, zero W7800s present in KFD topology]; Lane B `--gpus 4,5,6,7` for `PR #190` ABBA and Lane A `--gpus 0,1,2,3` for `PRs #184/#185/#189`, loopback `127.0.0.1`, `env -u HIX2_PROF -u HIX2_MTP_PROF`, `--max-seq-len 262144`, `kfd_evicted_ms_delta = 0.0`, `during_pf_stalls = 0`, `zero_rocm_maps = true`).
+
+### `TP=4` `262K` ABBA Qualification (`PR #190`, `c086b6c`, `mistral5_hi2_v62_vision.hix2pack`)
+
+Quiet-window `2×2` ABBA (`A1, B1, B2, A2`) comparing `origin/main` baseline `A` (`b7da747`) vs `PR #190` head `B` (`1742f67`, merged as `c086b6c`):
+
+#### `TP=4 fp16` (`kv_pool_tokens = 880,880`, MTP on)
+
+| Workload | Metric | Baseline `A` Mean | Head `B` Mean | Delta |
+|---|---|---:|---:|---:|
+| `math512` (`c=1`, MTP) | Decode tok/s (`itl_p50`) | `88.29` (`19.08 ms`) | **`103.56`** (`15.95 ms`) | **+17.3%** (`-16.4%` ITL) |
+| `code512` (`c=1`, MTP) | Decode tok/s (`itl_p50`) | `82.28` (`19.12 ms`) | **`102.61`** (`15.96 ms`) | **+24.7%** (`-16.5%` ITL) |
+| `c=1` MTP | `spec_accept_rate` | `0.6959` | **`0.7229`** | **+2.7 pp** |
+| `c4_4k` (`c=4`, MTP) | Agg / Per-req decode (`tok/s`) | `90.71` / `28.72` | **`126.47`** / **`45.39`** | **+39.4%** agg / **+58.0%** per-req |
+| `mixed_1dec4k_1cold16k` | Decode / Cold PF (`tok/s`) | `37.03` / `2,906.0` | **`53.47`** / **`3,094.4`** | **+44.4%** dec / **+6.5%** pf |
+| `mixed_1dec4k_1cold16k` | `during_pf` ITL p50 (`stalls`) | `147.42 ms` (`0`) | **`134.38 ms`** (`0`) | **-8.8%** ITL (`0` stalls) |
+| Cold `64K` (`cached=0`) | Prefill / Decode (`itl_p50`) | `4,037.21` / `80.84` (`22.14 ms`) | **`4,218.98`** / **`94.97`** (`18.62 ms`) | **+4.5%** pf / **+17.5%** dec |
+| Cold `128K` (`cached=0`) | Prefill / Decode (`itl_p50`, needle) | `3,401.93` / `76.68` (`23.90 ms`) | **`3,546.82`** / **`84.07`** (`20.42 ms`, **PASS**) | **+4.3%** pf / **+9.6%** dec |
+| Cold `200K` (`cached=0`) | Prefill / Decode (`itl_p50`, needle) | `2,885.50` / `69.36` (`25.46 ms`) | **`2,984.91`** / **`79.36`** (`21.94 ms`, **PASS**) | **+3.4%** pf / **+14.4%** dec |
+| Cold `256K` (`cached=0`) | Prefill / Decode (`itl_p50`, needle) | `2,571.07` / `65.40` (`26.94 ms`) | **`2,650.58`** / **`75.94`** (`23.20 ms`, **PASS**) | **+3.1%** pf / **+16.1%** dec |
+
+#### `TP=4 fp16 --speculator none` (MTP-off 1-token/step)
+
+| Workload | Baseline `A` | Head `B` | Delta |
+|---|---|---|---|
+| `math512` (`c=1`) | `57.92 tok/s` (`17.00 ms`) | **`72.63 tok/s`** (`13.46 ms`) | **+25.4%** (`-20.8%` ITL) |
+| `code512` (`c=1`) | `57.80 tok/s` (`17.00 ms`) | **`72.51 tok/s`** (`13.47 ms`) | **+25.4%** (`-20.8%` ITL) |
+| `c4_4k` (`c=4`) | `92.04` agg / `28.61` per-req (`29.00 ms`) | **`121.65` agg / `40.02` per-req** (`19.37 ms`) | **+32.2%** agg / **+39.9%** per-req |
+| `mixed_1dec4k_1cold16k` | `37.35` dec / `3,212.29` pf (`0` stalls) | **`45.24` dec / `3,512.81` pf** (`0` stalls) | **+21.1%** dec / **+9.4%** pf |
+
+#### `TP=4 int8_per32` (`kv_pool_tokens = 1,658,128`, MTP on)
+
+| Workload | Baseline `A` Mean | Head `B` Mean | Delta |
+|---|---|---|---|
+| `math512` (`c=1`) | `87.41 tok/s` (`19.07 ms`) | **`105.47 tok/s`** (`15.89 ms`) | **+20.7%** (`-16.7%` ITL) |
+| `code512` (`c=1`) | `82.13 tok/s` (`19.10 ms`) | **`98.42 tok/s`** (`16.01 ms`) | **+19.8%** (`-16.2%` ITL) |
+| `c4_4k` (`c=4`) | `91.33` agg / `28.95` per-req | **`128.68` agg / `44.97` per-req** | **+40.9%** agg / **+55.3%** per-req |
+| `mixed_1dec4k_1cold16k` | `36.72` dec / `2,846.7` pf (`0` stalls) | **`53.61` dec / `3,037.0` pf** (`0` stalls) | **+46.0%** dec / **+6.7%** pf |
+| `64K` / `128K` / `200K` / `256K` dec | `78.36` / `73.25` / `69.42` / `64.99 tok/s` | **`96.53` / `88.03` / `80.08` / `76.75 tok/s`** | `+23.2% / +20.2% / +15.4% / +18.1%` (all needles **PASS**) |
+
+### Radix Prefix Cache, `dsa_kvstream`, `TP=2`, & Pixtral Vision (`PRs #186, #187, #189`)
+
+- **Radix Prefix Cache (`PR #189`, `b7da747`, `TP=4 int8_per32`, `262K`):**
+  - `All-VRAM` cached TTFT: `64K` `16,586 -> 637.8 ms` (**`26.01×`**, needle PASS); `128K` `37,746 -> 624.2 ms` (**`60.47×`**, needle PASS).
+  - `dsa_kvstream` (`--kv-resident 65536`) cached TTFT: `64K` **`704.9 ms` (`25.21×`)**; `128K` **`736.1 ms` (`53.63×`)**.
+- **`dsa_kvstream` + `GDP_BANKS=2` (`PR #187`, `5b931c0`, `262K`, pre-`#190` decode opts, text-only `47.59 GiB` pack for `TP=2`):**
+  - `TP=4 int8 --kv-resident 65536`: **`16,506 MiB/rank`** (`-8,561 MiB/rank` vs All-VRAM), `math512 = 85.85 tok/s`, `256K = 2,495.8 pf / 66.52 dec` (`99.48%` ring hit).
+  - `TP=2 int8 --kv-resident 65536`: **`1,279,856`-token KV pool** (`3.60×` vs `#185`'s `355,232`), `256K = 1,548.0 tok/s pf / 53.37 tok/s dec` (`99.82%` ring hit, needle PASS).
+  - `TP=2 int8` All-VRAM (`GDP_BANKS=2`): **`466,640`-token KV pool** (`+31.4%` vs `#185`), `math512 = 65.96 tok/s`, `c4_4k = 70.04 tok/s`.
+  - `TP=2 fp16` auto `dsa_kvstream`: **`332,928`-token KV pool** (previously infeasible at `262K`), `math512 = 64.13 tok/s`, `256K = 1,541.6 pf / 49.41 dec` (`99.57%` hit, needle PASS).
+- **Pixtral Vision + VCN 3.0 DMA-BUF (`PR #186`, `7e155a6`):** `mistral5_vit_oracle_hd128` (`cos=1.000000`), `mistral5_vision_vcn_dmabuf` (`cos=1.000000`, `vcn_dec=0.890 ms`), live `TP=4` images up to `1540×1540` (`3,025` merged tokens). *(Note: adding the `3.11 GiB` Rank-0 Vision weights + scratch exceeds `TP=2` `30 GiB` V620 VRAM on the `3.90 bpw` pack, so `3.90 bpw + Vision` requires `TP=4`.)*
+
+---
+
 ## 2. Qwen4-35B-A3B (`HI2 v5 4bpw` & `HI2 v6.0`)
 
 GPU sampling and `int8_per32` KV attention execute inside the persistent Wave32 megakernel (`hix2 serve`). `PR #75` (`e366d6c`) adds `HI2 v6.0` (`sdot4_i8` RDNA2 + `WMMA_i8` RDNA3), and `PR #76` (`27bfb0c`) adds opt-in `--profile <step|phase|full>` + `/debug/profile` telemetry and 13-probe eBPF monitoring (`0.00%` opt-out impact).

@@ -143,6 +143,7 @@ pub const CliConfig = struct {
     run_bench_lfm3: bool = false,
     run_bench_qwen4_kernels: bool = false,
     run_bench_mistral5_kernels: bool = false,
+    run_bench_glimmer_kernels: bool = false,
     bench_profile: bool = false,
 
     // Test / bench parameters
@@ -186,7 +187,7 @@ pub const CliConfig = struct {
     pub fn hasAnyBenchSuite(self: *const CliConfig) bool {
         return self.run_bench_attn or self.run_bench_decode_l3 or
             self.run_bench_sched or self.run_bench_16k1k or self.run_bench_lfm3 or
-            self.run_bench_qwen4_kernels or self.run_bench_mistral5_kernels;
+            self.run_bench_qwen4_kernels or self.run_bench_mistral5_kernels or self.run_bench_glimmer_kernels;
     }
 
     pub fn hasGpuAction(self: *const CliConfig) bool {
@@ -473,6 +474,8 @@ fn applyBenchSuite(c: *CliConfig, name: []const u8) bool {
         c.run_bench_qwen4_kernels = true;
     } else if (std.mem.eql(u8, name, "mistral5-kernels")) {
         c.run_bench_mistral5_kernels = true;
+    } else if (std.mem.eql(u8, name, "glimmer-kernels")) {
+        c.run_bench_glimmer_kernels = true;
     } else {
         return false;
     }
@@ -1056,7 +1059,7 @@ pub fn printUsage(cmd: Command, out: anytype) !void {
             \\Usage: hix2 bench <suite...> [options]
             \\
             \\Suites (pass one or more):
-            \\  attn | decode-l3 | sched | 16k1k | lfm3 | qwen4-kernels
+            \\  attn | decode-l3 | sched | 16k1k | lfm3 | qwen4-kernels | mistral5-kernels | glimmer-kernels
             \\
             \\Bench Options (plus hardware/model flags from 'serve'):
             \\  --iters <n>                       Timed iterations (default: 200)
@@ -1219,6 +1222,21 @@ test "applyArgs parses subcommands, positional args, and rejects removed flags" 
         try std.testing.expect(!c.shouldResolveModel());
     }
 
+    // bench glimmer-kernels --gpus 0 --wmma on --iters 12
+    {
+        var c = CliConfig{};
+        const argv = [_][]const u8{ "bench", "glimmer-kernels", "--gpus", "0", "--wmma", "on", "--iters", "12" };
+        var it = SliceArgIter{ .items = &argv };
+        try applyArgs(&c, &it, &dw);
+        try std.testing.expectEqual(Command.bench, c.command);
+        try std.testing.expect(c.run_bench_glimmer_kernels);
+        try std.testing.expect(c.hasAnyBenchSuite());
+        try std.testing.expect(c.hasGpuAction());
+        try std.testing.expectEqual(util_mod.common.WmmaMode.on, c.wmma_mode);
+        try std.testing.expectEqual(@as(u32, 12), c.iters);
+        try std.testing.expect(!c.shouldResolveModel());
+    }
+
     // test hf <org/repo>
     {
         var c = CliConfig{};
@@ -1240,6 +1258,21 @@ test "applyArgs parses subcommands, positional args, and rejects removed flags" 
         try std.testing.expect(c.run_test_qwen4_vision);
         try std.testing.expectEqualStrings("/tmp/g", c.golden_dir.?);
         try std.testing.expectEqualStrings("/tmp/m", c.model_spec.?);
+        try std.testing.expect(!c.shouldResolveModel());
+    }
+
+    // bench glimmer-kernels --gpus 0 --wmma on --iters 12
+    {
+        var c = CliConfig{};
+        const argv = [_][]const u8{ "bench", "glimmer-kernels", "--gpus", "0", "--wmma", "on", "--iters", "12" };
+        var it = SliceArgIter{ .items = &argv };
+        try applyArgs(&c, &it, &dw);
+        try std.testing.expectEqual(Command.bench, c.command);
+        try std.testing.expect(c.run_bench_glimmer_kernels);
+        try std.testing.expect(c.hasAnyBenchSuite());
+        try std.testing.expect(c.hasGpuAction());
+        try std.testing.expectEqual(util_mod.common.WmmaMode.on, c.wmma_mode);
+        try std.testing.expectEqual(@as(u32, 12), c.iters);
         try std.testing.expect(!c.shouldResolveModel());
     }
 
@@ -1268,6 +1301,21 @@ test "applyArgs parses subcommands, positional args, and rejects removed flags" 
         try std.testing.expect(c.hasGpuAction());
         try std.testing.expectEqualStrings("0,1,2,3", c.gpus_csv.?);
         try std.testing.expectEqual(@as(u32, 30), c.iters);
+        try std.testing.expect(!c.shouldResolveModel());
+    }
+
+    // bench glimmer-kernels --gpus 0 --wmma on --iters 12
+    {
+        var c = CliConfig{};
+        const argv = [_][]const u8{ "bench", "glimmer-kernels", "--gpus", "0", "--wmma", "on", "--iters", "12" };
+        var it = SliceArgIter{ .items = &argv };
+        try applyArgs(&c, &it, &dw);
+        try std.testing.expectEqual(Command.bench, c.command);
+        try std.testing.expect(c.run_bench_glimmer_kernels);
+        try std.testing.expect(c.hasAnyBenchSuite());
+        try std.testing.expect(c.hasGpuAction());
+        try std.testing.expectEqual(util_mod.common.WmmaMode.on, c.wmma_mode);
+        try std.testing.expectEqual(@as(u32, 12), c.iters);
         try std.testing.expect(!c.shouldResolveModel());
     }
 
@@ -1525,6 +1573,21 @@ test "applyArgs parses quality subcommand and validates required flags" {
         try std.testing.expectEqual(@as(usize, 128), c.quality_max_tokens_opt.?);
         try std.testing.expectEqualStrings("/tmp/report.json", c.quality_out_path.?);
         try std.testing.expect(c.hasGpuAction());
+        try std.testing.expect(!c.shouldResolveModel());
+    }
+
+    // bench glimmer-kernels --gpus 0 --wmma on --iters 12
+    {
+        var c = CliConfig{};
+        const argv = [_][]const u8{ "bench", "glimmer-kernels", "--gpus", "0", "--wmma", "on", "--iters", "12" };
+        var it = SliceArgIter{ .items = &argv };
+        try applyArgs(&c, &it, &dw);
+        try std.testing.expectEqual(Command.bench, c.command);
+        try std.testing.expect(c.run_bench_glimmer_kernels);
+        try std.testing.expect(c.hasAnyBenchSuite());
+        try std.testing.expect(c.hasGpuAction());
+        try std.testing.expectEqual(util_mod.common.WmmaMode.on, c.wmma_mode);
+        try std.testing.expectEqual(@as(u32, 12), c.iters);
         try std.testing.expect(!c.shouldResolveModel());
     }
 

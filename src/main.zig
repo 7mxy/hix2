@@ -57,6 +57,7 @@ const mistral5_vision_test = @import("model/mistral5/vision_test.zig");
 const mistral5_kernel_bench = @import("model/mistral5/kernel_bench.zig");
 const mistral5_engine = @import("model/mistral5/engine.zig");
 const glimmer_test = @import("model/glimmer/test_ops.zig");
+const glimmer_kernel_bench = @import("model/glimmer/kernel_bench.zig");
 const glimmer_engine = @import("model/glimmer/engine.zig");
 const vektor1_config = @import("model/vektor1/config.zig");
 const vektor1_runner = @import("model/vektor1/runner.zig");
@@ -915,6 +916,9 @@ pub fn main(init: std.process.Init) !void {
     if (cli.run_bench_mistral5_kernels) {
         try mistral5_kernel_bench.runBenchMistral5Kernels(allocator, io, device, q, &sig, hsaco_dir, topo, mem_kind, gpu_list, cli.iters, out);
     }
+    if (cli.run_bench_glimmer_kernels) {
+        try glimmer_kernel_bench.runBenchGlimmerKernels(allocator, io, device, q, &sig, hsaco_dir, topo, mem_kind, cli.wmma_mode, cli.iters, out);
+    }
     if (cli.run_test_vektor1) {
         try vektor1_test.runSelfTests(allocator, cli.cpu_isa_opt, cli.cpu_threads, out);
     }
@@ -1050,9 +1054,11 @@ test {
     _ = mistral5_test;
     _ = mistral5_vision_test;
     _ = mistral5_kernel_bench;
+    _ = glimmer_kernel_bench;
     _ = mistral5_engine;
     _ = glimmer_test;
     _ = glimmer_engine;
+    _ = @import("loader/fq4_layout.zig");
     _ = @import("model/glimmer/config.zig");
     _ = @import("model/glimmer/types.zig");
     _ = @import("model/glimmer/weights.zig");

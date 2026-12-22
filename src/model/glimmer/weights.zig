@@ -19,6 +19,7 @@ const SafetensorsDir = @import("../../loader/safetensors_dir.zig").SafetensorsDi
 const fitq = @import("../../loader/fitq.zig");
 const gguf = @import("../../loader/gguf.zig");
 const ggml_quant = @import("../../loader/ggml_quant.zig");
+const fq4_layout = @import("../../loader/fq4_layout.zig");
 const types = @import("types.zig");
 
 const Arena = arena_mod.VramArena;
@@ -403,18 +404,19 @@ fn loadStMat(
             try convertStToF16Bytes(allocator, off_res);
         defer if (off_bytes) |b| allocator.free(b);
 
-        const pk_va = (try arena.allocUpload(device, pk.bytes, 64)).va;
-        const sc_va = (try arena.allocUpload(device, sc_bytes orelse sc_res.bytes, 64)).va;
-        const off_va = (try arena.allocUpload(device, off_bytes orelse off_res.bytes, 64)).va;
-        return .{ .fq4 = .{
-            .packed_va = pk_va,
-            .scale_va = sc_va,
-            .offset_va = off_va,
-            .n_rows = exp_rows,
-            .k_cols = exp_cols,
-            .group_size = group_size,
-            .pad = 0,
-        } };
+        const desc = try fq4_layout.allocUploadKTile32(
+            allocator,
+            device,
+            arena,
+            pk.bytes,
+            sc_bytes orelse sc_res.bytes,
+            off_bytes orelse off_res.bytes,
+            exp_rows,
+            exp_cols,
+            group_size,
+            64,
+        );
+        return .{ .fq4 = desc };
     }
 
     const wt_name = try std.fmt.bufPrint(&nb, "{s}.weight", .{prefix});
@@ -532,7 +534,7 @@ fn loadFromSafetensorsDir(
             .n_rows = V,
             .k_cols = H,
             .group_size = gs,
-            .pad = 0,
+            .layout = abi.HIX2_FQ4_LAYOUT_ROW_MAJOR,
         } };
     } else blk_dense: {
         const wt = (try sd.getTensor(try std.fmt.bufPrint(&emb_wt_buf, "{s}.weight", .{emb_prefix}))) orelse return error.MissingEmbedTokens;

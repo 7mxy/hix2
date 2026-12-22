@@ -43,10 +43,6 @@ pub fn targetSupportsWmma(gfx_target: u32) bool {
     return gfx_target >= 110000;
 }
 
-pub fn targetArchSupportsSlc(gfx_target: u32) bool {
-    return targetSupportsWmma(gfx_target);
-}
-
 pub fn resolveWmmaEnabled(gfx_target: u32, mode: util.common.WmmaMode) !bool {
     const hw_wmma = targetSupportsWmma(gfx_target);
     return switch (mode) {

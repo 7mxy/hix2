@@ -15,6 +15,7 @@ const df_weights = @import("../../loader/dflash2_weights.zig");
 const api = @import("../../server/openai_anthropic.zig");
 const spec = @import("../../spec/spec.zig");
 const types = @import("types.zig");
+const cfgm = @import("config.zig");
 const runner_mod = @import("runner.zig");
 
 const Arena = arena_mod.VramArena;
@@ -200,12 +201,11 @@ pub const GlimmerDFlash2Runtime = struct {
             num_aux * max_chunk * H * 2 +
             max_chunk * num_aux * H * 2 +
             max_chunk * H * 4 +
-            max_chunk * Q * 2 +
             max_chunk * KV * 4 +
             MAX_GLIMMER_DFLASH2_VERIFY * (H * 14 + Q * 4 + KV * 4 + I * 6 + conv_proj_dim * 2 + 64) +
             max_chunk * num_aux * H + max_chunk * @max(@as(usize, 1), (num_aux * H) / 32) * 8 +
             MAX_GLIMMER_DFLASH2_DRAFT * TargetV * 4 +
-            64 * 1024 * 1024;
+            16 * 1024 * 1024;
 
         var arena = try Arena.init(rn.device, rn.dev_idx, scratch_bytes, mem_kind);
         errdefer arena.deinit(rn.device);
@@ -420,8 +420,8 @@ pub const GlimmerDFlash2Runtime = struct {
                     .group_size = d.group_size,
                 };
                 try self.submitKernel(rn.k.fq4_quant_a8, .{ m_tokens, 1, 1 }, .{ 256, 1, 1 }, &qa);
+                const is_k32 = (d.layout == abi.HIX2_FQ4_LAYOUT_KTILE32 and (d.n_rows & 31) == 0 and (d.k_cols & 255) == 0);
                 if (m_tokens <= 8) {
-                    const use_sk4 = (m_tokens <= 4 and d.n_rows <= 32768 and (d.n_rows & 1) == 0);
                     const ga = abi.Hix2Fq4GemvA8Args{
                         .packed_va = d.packed_va,
                         .scale_va = d.scale_va,
@@ -438,11 +438,18 @@ pub const GlimmerDFlash2Runtime = struct {
                         .out_f32 = 0,
                         .use_slc = if (arch_spec.useSlcForMatrix(arch, m_tokens, 8, d.n_rows, d.k_cols, fq4_bpw_x16, m_tokens > 1)) 1 else 0,
                         .out_mult = 1.0,
+                        .layout = d.layout,
+                        .split_k = 1,
                     };
-                    if (use_sk4) {
-                        try self.submitKernel(rn.k.fq4_gemv_a8_cta_sk4, .{ (d.n_rows + 1) / 2, 1, 1 }, .{ 256, 1, 1 }, &ga);
+                    if (is_k32) {
+                        try self.submitKernel(rn.k.fq4_gemv_a8_k32, .{ d.n_rows / 32, 1, 1 }, .{ 256, 1, 1 }, &ga);
                     } else {
-                        try self.submitKernel(rn.k.fq4_gemv_a8, .{ (d.n_rows + 3) / 4, 1, 1 }, .{ 128, 1, 1 }, &ga);
+                        const use_sk4 = (m_tokens <= 4 and d.n_rows <= 32768 and (d.n_rows & 1) == 0);
+                        if (use_sk4) {
+                            try self.submitKernel(rn.k.fq4_gemv_a8_cta_sk4, .{ (d.n_rows + 1) / 2, 1, 1 }, .{ 256, 1, 1 }, &ga);
+                        } else {
+                            try self.submitKernel(rn.k.fq4_gemv_a8, .{ (d.n_rows + 3) / 4, 1, 1 }, .{ 128, 1, 1 }, &ga);
+                        }
                     }
                 } else {
                     const ma = abi.Hix2Fq4GemmA8Args{
@@ -459,12 +466,33 @@ pub const GlimmerDFlash2Runtime = struct {
                         .out_stride = d.n_rows,
                         .group_size = d.group_size,
                         .out_f32 = 0,
-                        // fq4_gemm_a8 loads 8B/lane strided across rows along K; L1/L2 cache-line reuse across 16 kt_loc steps requires use_slc=0.
-                        .use_slc = 0,
+                        // Stream SLC only on coalesced ktile32 M<=16 verify when exceeding LLC threshold; uncoalesced GEMM requires use_slc=0.
+                        .use_slc = if (is_k32 and m_tokens <= 16 and arch_spec.useSlcForMatrix(arch, m_tokens, 16, d.n_rows, d.k_cols, fq4_bpw_x16, true)) 1 else 0,
                         .out_mult = 1.0,
+                        .layout = d.layout,
+                        .split_k = 1,
                     };
-                    const kern = if (rn.wmma_enabled) rn.k.fq4_gemm_a8_wmma else rn.k.fq4_gemm_a8_nowmma;
-                    try self.submitKernel(kern, .{ (m_tokens + 63) / 64, (d.n_rows + 63) / 64, 1 }, .{ 256, 1, 1 }, &ma);
+                    if (is_k32) {
+                        if (m_tokens <= 16) {
+                            const kern = if (rn.wmma_enabled) rn.k.fq4_gemm_a8_wmma_m16_k32 else rn.k.fq4_gemm_a8_nowmma_m16_k32;
+                            try self.submitKernel(kern, .{ d.n_rows / 32, 1, 1 }, .{ 256, 1, 1 }, &ma);
+                        } else if (rn.wmma_enabled) {
+                            if (m_tokens >= 128) {
+                                const tm = (m_tokens + 127) / 128;
+                                const tn = (d.n_rows + 127) / 128;
+                                try self.submitKernel(rn.k.fq4_gemm_a8_wmma_128x128_k32, .{ tm * tn, 1, 1 }, .{ 256, 1, 1 }, &ma);
+                            } else {
+                                const tm = (m_tokens + 63) / 64;
+                                const tn = (d.n_rows + 127) / 128;
+                                try self.submitKernel(rn.k.fq4_gemm_a8_wmma_k32, .{ tm * tn, 1, 1 }, .{ 256, 1, 1 }, &ma);
+                            }
+                        } else {
+                            try self.submitKernel(rn.k.fq4_gemm_a8_nowmma_k32, .{ (m_tokens + 63) / 64, (d.n_rows + 63) / 64, 1 }, .{ 256, 1, 1 }, &ma);
+                        }
+                    } else {
+                        const kern = if (rn.wmma_enabled) rn.k.fq4_gemm_a8_wmma else rn.k.fq4_gemm_a8_nowmma;
+                        try self.submitKernel(kern, .{ (m_tokens + 63) / 64, (d.n_rows + 63) / 64, 1 }, .{ 256, 1, 1 }, &ma);
+                    }
                 }
             },
             .fitq => |fm| {
@@ -651,20 +679,19 @@ pub const GlimmerDFlash2Runtime = struct {
         if (count == 0) return;
         const H: usize = self.cfg.hidden_size;
         const num_aux: usize = self.cfg.num_target_layers;
-        const row_bytes: usize = H * 2;
-        const count_u32: u32 = @intCast(row_bytes / 4);
 
-        for (0..count) |t| {
-            for (0..num_aux) |k_idx| {
-                const cp = abi.Hix2CopyBytesU32Args{
-                    .src_va = self.aux_layer_stages[k_idx].va + @as(u64, t) * row_bytes,
-                    .dst_va = self.aux_hidden_buf.va + @as(u64, t * num_aux + k_idx) * row_bytes,
-                    .count_u32 = count_u32,
-                    .pad = 0,
-                };
-                try self.submitKernel(rn.k.copy_bytes_u32, .{ @min(@as(u32, 64), (count_u32 + 1023) / 1024), 1, 1 }, .{ 256, 1, 1 }, &cp);
-            }
+        var pack_args = abi.Hix2GlimmerPackAuxArgs{
+            .src_vas = .{ 0, 0, 0, 0, 0, 0, 0, 0 },
+            .dst_va = self.aux_hidden_buf.va,
+            .count = @intCast(count),
+            .num_aux = @intCast(num_aux),
+            .hidden = @intCast(H),
+            .pad = 0,
+        };
+        for (0..num_aux) |k_idx| {
+            pack_args.src_vas[k_idx] = self.aux_layer_stages[k_idx].va;
         }
+        try self.submitKernel(rn.k.pack_aux_f16, .{ @intCast(count), @intCast(num_aux), 1 }, .{ 256, 1, 1 }, &pack_args);
 
         const m: u32 = @intCast(count);
         try self.kv_p.ensureRangeAllLayers(seq_idx, pos_start, count);
@@ -684,8 +711,14 @@ pub const GlimmerDFlash2Runtime = struct {
 
         for (self.layer_mats, 0..) |*lm, l| {
             const lw = &self.weights.layers[l];
-            try self.submitQuantizedMat(rn, lm.k_proj, self.ctx_normed.va, self.ctx_k.va, m, false);
-            try self.submitQuantizedMat(rn, lm.v_proj, self.ctx_normed.va, self.ctx_v.va, m, false);
+            if (lm.k_proj == .mat and lm.v_proj == .mat and lm.k_proj.mat == .fq4 and lm.v_proj.mat == .fq4) {
+                try rn.launchQuantForMat(lm.k_proj.mat, self.ctx_normed.va, m);
+                try rn.launchMatPreQuanted(lm.k_proj.mat, self.ctx_normed.va, self.ctx_k.va, m, false, .{ .barrier = true });
+                try rn.launchMatPreQuanted(lm.v_proj.mat, self.ctx_normed.va, self.ctx_v.va, m, false, .{ .barrier = true });
+            } else {
+                try self.submitQuantizedMat(rn, lm.k_proj, self.ctx_normed.va, self.ctx_k.va, m, false);
+                try self.submitQuantizedMat(rn, lm.v_proj, self.ctx_normed.va, self.ctx_v.va, m, false);
+            }
             const kv_prep = abi.Hix2Dflash2CtxKvPrepArgs{
                 .k_in_va = self.ctx_k.va,
                 .v_in_va = self.ctx_v.va,
@@ -842,9 +875,27 @@ pub const GlimmerDFlash2Runtime = struct {
             };
             try self.submitKernel(rn.k.dflash2.grouped_conv, .{ M, 1, 1 }, .{ 256, 1, 1 }, &ac_prep);
 
-            try self.submitQuantizedMat(rn, lm.q_proj, self.q_conv_in.va, self.q_q.va, M, false);
-            try self.submitQuantizedMat(rn, lm.k_proj, self.q_conv_in.va, self.q_k.va, M, false);
-            try self.submitQuantizedMat(rn, lm.v_proj, self.q_conv_in.va, self.q_v.va, M, false);
+            if (M <= 16 and lm.q_proj == .mat and lm.k_proj == .mat and lm.v_proj == .mat and
+                runner_mod.Runner.fq4K32Desc(lm.q_proj.mat) != null and
+                runner_mod.Runner.fq4K32Desc(lm.k_proj.mat) != null and
+                runner_mod.Runner.fq4K32Desc(lm.v_proj.mat) != null)
+            {
+                try rn.launchQuantForMat(lm.q_proj.mat, self.q_conv_in.va, M);
+                try rn.launchFq4MultiPreQuanted(
+                    &.{
+                        runner_mod.Runner.fq4K32Desc(lm.q_proj.mat).?,
+                        runner_mod.Runner.fq4K32Desc(lm.k_proj.mat).?,
+                        runner_mod.Runner.fq4K32Desc(lm.v_proj.mat).?,
+                    },
+                    &.{ self.q_q.va, self.q_k.va, self.q_v.va },
+                    M,
+                    .{ .barrier = true },
+                );
+            } else {
+                try self.submitQuantizedMat(rn, lm.q_proj, self.q_conv_in.va, self.q_q.va, M, false);
+                try self.submitQuantizedMat(rn, lm.k_proj, self.q_conv_in.va, self.q_k.va, M, false);
+                try self.submitQuantizedMat(rn, lm.v_proj, self.q_conv_in.va, self.q_v.va, M, false);
+            }
 
             const qkp = abi.Hix2Dflash2QkPrepArgs{
                 .q_in_va = self.q_q.va,
@@ -938,8 +989,24 @@ pub const GlimmerDFlash2Runtime = struct {
             };
             try self.submitKernel(rn.k.dflash2.grouped_conv, .{ M, 1, 1 }, .{ 256, 1, 1 }, &mc_prep);
 
-            try self.submitQuantizedMat(rn, lm.gate_proj, self.q_conv_in.va, self.q_gate.va, M, false);
-            try self.submitQuantizedMat(rn, lm.up_proj, self.q_conv_in.va, self.q_up.va, M, false);
+            if (M <= 16 and lm.gate_proj == .mat and lm.up_proj == .mat and
+                runner_mod.Runner.fq4K32Desc(lm.gate_proj.mat) != null and
+                runner_mod.Runner.fq4K32Desc(lm.up_proj.mat) != null)
+            {
+                try rn.launchQuantForMat(lm.gate_proj.mat, self.q_conv_in.va, M);
+                try rn.launchFq4MultiPreQuanted(
+                    &.{
+                        runner_mod.Runner.fq4K32Desc(lm.gate_proj.mat).?,
+                        runner_mod.Runner.fq4K32Desc(lm.up_proj.mat).?,
+                    },
+                    &.{ self.q_gate.va, self.q_up.va },
+                    M,
+                    .{ .barrier = true },
+                );
+            } else {
+                try self.submitQuantizedMat(rn, lm.gate_proj, self.q_conv_in.va, self.q_gate.va, M, false);
+                try self.submitQuantizedMat(rn, lm.up_proj, self.q_conv_in.va, self.q_up.va, M, false);
+            }
 
             const sw_args = abi.Hix2Dflash2SwigluArgs{
                 .gate_va = self.q_gate.va,

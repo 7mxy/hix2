@@ -1754,13 +1754,13 @@ fn resolveGlimmerBudget(
         return error.OutOfMemory;
     }
 
-    const budget_for_kv = if (explicit_max_seq) avail_phys else @max(avail_util, br.total_bytes);
+    const budget_for_kv = @max(avail_util, br.total_bytes);
     const headroom_budget = if (budget_for_kv > min_need) (budget_for_kv - min_need + br.kv_global_per_block_bytes * 64) else 0;
     const max_fit_blks: u32 = if (br.kv_global_per_block_bytes > 0)
         @intCast(@max(@as(u64, 64), headroom_budget / br.kv_global_per_block_bytes))
     else
         br.kv_global_blocks;
-    const kv_global_blocks: u32 = @max(br.kv_global_blocks, @min(max_fit_blks, br.kv_global_blocks * 2));
+    const kv_global_blocks: u32 = @max(br.kv_global_blocks, @min(max_fit_blks, br.kv_global_blocks + 2048));
     return .{
         .max_seq = max_seq,
         .br = br,

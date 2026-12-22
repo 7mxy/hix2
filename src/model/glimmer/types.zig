@@ -262,17 +262,38 @@ pub const Kernels = struct {
     attn_tiled_i8: hal.KernelDesc,
     attn_tiled_nowmma_f16: hal.KernelDesc,
     attn_tiled_nowmma_i8: hal.KernelDesc,
+    attn_tiled_split_f16: hal.KernelDesc,
+    attn_tiled_split_i8: hal.KernelDesc,
+    attn_tiled_split_nowmma_f16: hal.KernelDesc,
+    attn_tiled_split_nowmma_i8: hal.KernelDesc,
+    attn_tiled_bq8_f16: hal.KernelDesc,
+    attn_tiled_bq8_i8: hal.KernelDesc,
     swiglu: hal.KernelDesc,
     logit_scale_softcap: hal.KernelDesc,
     embed_gather_f16: hal.KernelDesc,
+    rmsnorm_quant_fq4: hal.KernelDesc,
+    post_add_rmsnorm_quant_fq4: hal.KernelDesc,
+    swiglu_quant_fq4: hal.KernelDesc,
+    pack_aux_f16: hal.KernelDesc,
 
     // fq4_quant.hsaco
     fq4_embed_lookup: hal.KernelDesc,
     fq4_quant_a8: hal.KernelDesc,
     fq4_gemv_a8: hal.KernelDesc,
     fq4_gemv_a8_cta_sk4: hal.KernelDesc,
+    fq4_gemv_a8_k32: hal.KernelDesc,
+    fq4_gemv_a8_multi4_k32: hal.KernelDesc,
     fq4_gemm_a8_nowmma: hal.KernelDesc,
     fq4_gemm_a8_wmma: hal.KernelDesc,
+    fq4_gemm_a8_nowmma_k32: hal.KernelDesc,
+    fq4_gemm_a8_wmma_k32: hal.KernelDesc,
+    fq4_gemm_a8_wmma_128x128_k32: hal.KernelDesc,
+    fq4_gemm_a8_nowmma_multi4_k32: hal.KernelDesc,
+    fq4_gemm_a8_wmma_multi4_k32: hal.KernelDesc,
+    fq4_gemm_a8_nowmma_m16_k32: hal.KernelDesc,
+    fq4_gemm_a8_wmma_m16_k32: hal.KernelDesc,
+    fq4_gemm_a8_nowmma_m16_multi4_k32: hal.KernelDesc,
+    fq4_gemm_a8_wmma_m16_multi4_k32: hal.KernelDesc,
 
     // common_ops.hsaco + dense_gemm.hsaco + lfm3_block (embed_gather only if device f16 embed)
     dense_gemv: hal.KernelDesc,
@@ -318,15 +339,36 @@ pub fn loadKernels(
         .attn_tiled_i8 = try device.getKernel(gl_mod, "hix2_glimmer_attn_tiled_i8"),
         .attn_tiled_nowmma_f16 = try device.getKernel(gl_mod, "hix2_glimmer_attn_tiled_nowmma_f16"),
         .attn_tiled_nowmma_i8 = try device.getKernel(gl_mod, "hix2_glimmer_attn_tiled_nowmma_i8"),
+        .attn_tiled_split_f16 = try device.getKernel(gl_mod, "hix2_glimmer_attn_tiled_split_f16"),
+        .attn_tiled_split_i8 = try device.getKernel(gl_mod, "hix2_glimmer_attn_tiled_split_i8"),
+        .attn_tiled_split_nowmma_f16 = try device.getKernel(gl_mod, "hix2_glimmer_attn_tiled_split_nowmma_f16"),
+        .attn_tiled_split_nowmma_i8 = try device.getKernel(gl_mod, "hix2_glimmer_attn_tiled_split_nowmma_i8"),
+        .attn_tiled_bq8_f16 = try device.getKernel(gl_mod, "hix2_glimmer_attn_tiled_bq8_f16"),
+        .attn_tiled_bq8_i8 = try device.getKernel(gl_mod, "hix2_glimmer_attn_tiled_bq8_i8"),
         .swiglu = try device.getKernel(gl_mod, "hix2_glimmer_swiglu_f16"),
         .logit_scale_softcap = try device.getKernel(gl_mod, "hix2_glimmer_logit_scale_softcap_f32"),
         .embed_gather_f16 = try device.getKernel(gl_mod, "hix2_glimmer_embed_gather_f16"),
+        .rmsnorm_quant_fq4 = try device.getKernel(gl_mod, "hix2_glimmer_rmsnorm_quant_fq4"),
+        .post_add_rmsnorm_quant_fq4 = try device.getKernel(gl_mod, "hix2_glimmer_post_add_rmsnorm_quant_fq4"),
+        .swiglu_quant_fq4 = try device.getKernel(gl_mod, "hix2_glimmer_swiglu_quant_fq4"),
+        .pack_aux_f16 = try device.getKernel(gl_mod, "hix2_glimmer_pack_aux_f16"),
         .fq4_embed_lookup = try device.getKernel(fq4_mod, "hix2_fq4_embed_lookup"),
         .fq4_quant_a8 = try device.getKernel(fq4_mod, "hix2_fq4_quant_a8"),
         .fq4_gemv_a8 = try device.getKernel(fq4_mod, "hix2_fq4_gemv_a8"),
         .fq4_gemv_a8_cta_sk4 = try device.getKernel(fq4_mod, "hix2_fq4_gemv_a8_cta_sk4"),
+        .fq4_gemv_a8_k32 = try device.getKernel(fq4_mod, "hix2_fq4_gemv_a8_k32"),
+        .fq4_gemv_a8_multi4_k32 = try device.getKernel(fq4_mod, "hix2_fq4_gemv_a8_multi4_k32"),
         .fq4_gemm_a8_nowmma = try device.getKernel(fq4_mod, "hix2_fq4_gemm_a8_nowmma"),
         .fq4_gemm_a8_wmma = try device.getKernel(fq4_mod, "hix2_fq4_gemm_a8_wmma"),
+        .fq4_gemm_a8_nowmma_k32 = try device.getKernel(fq4_mod, "hix2_fq4_gemm_a8_nowmma_k32"),
+        .fq4_gemm_a8_wmma_k32 = try device.getKernel(fq4_mod, "hix2_fq4_gemm_a8_wmma_k32"),
+        .fq4_gemm_a8_wmma_128x128_k32 = try device.getKernel(fq4_mod, "hix2_fq4_gemm_a8_wmma_128x128_k32"),
+        .fq4_gemm_a8_nowmma_multi4_k32 = try device.getKernel(fq4_mod, "hix2_fq4_gemm_a8_nowmma_multi4_k32"),
+        .fq4_gemm_a8_wmma_multi4_k32 = try device.getKernel(fq4_mod, "hix2_fq4_gemm_a8_wmma_multi4_k32"),
+        .fq4_gemm_a8_nowmma_m16_k32 = try device.getKernel(fq4_mod, "hix2_fq4_gemm_a8_nowmma_m16_k32"),
+        .fq4_gemm_a8_wmma_m16_k32 = try device.getKernel(fq4_mod, "hix2_fq4_gemm_a8_wmma_m16_k32"),
+        .fq4_gemm_a8_nowmma_m16_multi4_k32 = try device.getKernel(fq4_mod, "hix2_fq4_gemm_a8_nowmma_m16_multi4_k32"),
+        .fq4_gemm_a8_wmma_m16_multi4_k32 = try device.getKernel(fq4_mod, "hix2_fq4_gemm_a8_wmma_m16_multi4_k32"),
         .dense_gemv = try device.getKernel(common_mod, "hix2_dense_gemv_f16"),
         .dense_gemv_m8 = try device.getKernel(common_mod, "hix2_dense_gemv_f16_m8"),
         .dense_gemm = try dense_gemm.Kernels.load(device, dgemm_mod),
@@ -579,9 +621,9 @@ pub fn estimateScratchVramBytes(mc: *const model_config.ModelConfig, max_chunk: 
     b += 2 * m * KV * 2; // k_raw, v_raw
     b += 3 * m * I * 2; // mlp_gate, mlp_up, mlp_hid
     b += m * max_k + m * 4 + m * n_groups * 4; // quant a8 buffers (i8, scale, gsum/i32sum)
-    b += 16 * @as(u64, mc.num_attention_heads) * 16 * (mc.head_dim + 2) * 4; // attn_partial
+    b += 32 * @as(u64, mc.num_attention_heads) * 16 * (mc.head_dim + 2) * 4; // attn_partial (up to 32 splits)
     b += 16 * mc.vocab_size * 4; // logits (max batch decode / verify chunk = 16)
-    b += 64 * 1024 * 1024; // align + workspace headroom
+    b += 32 * 1024 * 1024; // align + dense_partial (16 MiB) + workspace headroom
     return b;
 }
 

@@ -104,6 +104,51 @@ struct Hix2GlimmerEmbedGatherArgs {
     uint32_t pad;
 };
 
+struct Hix2GlimmerRmsNormQuantArgs {
+    uint64_t x_va;        /* uint16_t(f16)[m_tokens, hidden] */
+    uint64_t w_va;        /* float[hidden] effective scale, or 0 */
+    uint64_t out_i8_va;   /* int8_t[m_tokens, hidden] */
+    uint64_t out_sc_va;   /* float[m_tokens] */
+    uint64_t out_gsum_va; /* float[m_tokens, hidden/256] */
+    uint32_t m_tokens;
+    uint32_t hidden;      /* multiple of 256 */
+    float eps;
+    uint32_t pad;
+};
+
+struct Hix2GlimmerPostAddRmsNormQuantArgs {
+    uint64_t x_va;        /* uint16_t(f16)[m_tokens, hidden] */
+    uint64_t w_post_va;   /* float[hidden] */
+    uint64_t resid_va;    /* uint16_t(f16)[m_tokens, hidden] updated in place */
+    uint64_t w_next_va;   /* float[hidden] */
+    uint64_t out_i8_va;   /* int8_t[m_tokens, hidden] */
+    uint64_t out_sc_va;   /* float[m_tokens] */
+    uint64_t out_gsum_va; /* float[m_tokens, hidden/256] */
+    uint32_t m_tokens;
+    uint32_t hidden;      /* multiple of 256 */
+    float eps_post;
+    float eps_next;
+};
+
+struct Hix2GlimmerSwigluQuantArgs {
+    uint64_t gate_va;     /* uint16_t(f16)[m_tokens, hidden] */
+    uint64_t up_va;       /* uint16_t(f16)[m_tokens, hidden] */
+    uint64_t out_i8_va;   /* int8_t[m_tokens, hidden] */
+    uint64_t out_sc_va;   /* float[m_tokens] */
+    uint64_t out_gsum_va; /* float[m_tokens, hidden/256] */
+    uint32_t m_tokens;
+    uint32_t hidden;      /* multiple of 256 */
+};
+
+struct Hix2GlimmerPackAuxArgs {
+    uint64_t src_vas[8];  /* per-aux-layer f16[count, hidden] */
+    uint64_t dst_va;      /* f16[count, num_aux * hidden] */
+    uint32_t count;
+    uint32_t num_aux;
+    uint32_t hidden;      /* even */
+    uint32_t pad;
+};
+
 #ifdef __cplusplus
 }
 
@@ -114,6 +159,10 @@ static_assert(sizeof(struct Hix2GlimmerAttnArgs) == 104, "Hix2GlimmerAttnArgs si
 static_assert(sizeof(struct Hix2GlimmerSwigluArgs) == 32, "Hix2GlimmerSwigluArgs size");
 static_assert(sizeof(struct Hix2GlimmerLogitScaleSoftcapArgs) == 24, "Hix2GlimmerLogitScaleSoftcapArgs size");
 static_assert(sizeof(struct Hix2GlimmerEmbedGatherArgs) == 40, "Hix2GlimmerEmbedGatherArgs size");
+static_assert(sizeof(struct Hix2GlimmerRmsNormQuantArgs) == 56, "Hix2GlimmerRmsNormQuantArgs size");
+static_assert(sizeof(struct Hix2GlimmerPostAddRmsNormQuantArgs) == 72, "Hix2GlimmerPostAddRmsNormQuantArgs size");
+static_assert(sizeof(struct Hix2GlimmerSwigluQuantArgs) == 48, "Hix2GlimmerSwigluQuantArgs size");
+static_assert(sizeof(struct Hix2GlimmerPackAuxArgs) == 88, "Hix2GlimmerPackAuxArgs size");
 #endif
 
 #endif /* HIX2_GLIMMER_ABI_H */

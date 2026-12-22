@@ -1718,6 +1718,16 @@ pub fn emitFq4QuantHip(allocator: std.mem.Allocator) ![]u8 {
         \\    hix2_kir::fq4_gemv_a8_impl<4u>(args);
         \\}
         \\
+        \\extern "C" __global__ __launch_bounds__(256, 2)
+        \\void hix2_fq4_gemv_a8_k32(Hix2Fq4GemvA8Args args) {
+        \\    hix2_kir::fq4_gemv_a8_k32_impl(args);
+        \\}
+        \\
+        \\extern "C" __global__ __launch_bounds__(256, 2)
+        \\void hix2_fq4_gemv_a8_multi4_k32(Hix2Fq4Multi4Args args) {
+        \\    hix2_kir::fq4_gemv_a8_multi4_k32_impl(args);
+        \\}
+        \\
         \\extern "C" __global__ __launch_bounds__(256)
         \\void hix2_fq4_gemm_a8_nowmma(Hix2Fq4GemmA8Args args) {
         \\    hix2_kir::fq4_gemm_a8_impl<false>(args);
@@ -1726,6 +1736,51 @@ pub fn emitFq4QuantHip(allocator: std.mem.Allocator) ![]u8 {
         \\extern "C" __global__ __launch_bounds__(256)
         \\void hix2_fq4_gemm_a8_wmma(Hix2Fq4GemmA8Args args) {
         \\    hix2_kir::fq4_gemm_a8_impl<true>(args);
+        \\}
+        \\
+        \\extern "C" __global__ __launch_bounds__(256)
+        \\void hix2_fq4_gemm_a8_nowmma_k32(Hix2Fq4GemmA8Args args) {
+        \\    hix2_kir::fq4_gemm_a8_k32_impl<false>(args);
+        \\}
+        \\
+        \\extern "C" __global__ __launch_bounds__(256)
+        \\void hix2_fq4_gemm_a8_wmma_k32(Hix2Fq4GemmA8Args args) {
+        \\    hix2_kir::fq4_gemm_a8_k32_impl<true>(args);
+        \\}
+        \\
+        \\extern "C" __global__ __launch_bounds__(256)
+        \\void hix2_fq4_gemm_a8_wmma_128x128_k32(Hix2Fq4GemmA8Args args) {
+        \\    hix2_kir::fq4_gemm_a8_wmma_128x128_k32_impl(args);
+        \\}
+        \\
+        \\extern "C" __global__ __launch_bounds__(256)
+        \\void hix2_fq4_gemm_a8_nowmma_multi4_k32(Hix2Fq4Multi4Args args) {
+        \\    hix2_kir::fq4_gemm_a8_multi4_k32_impl<false>(args);
+        \\}
+        \\
+        \\extern "C" __global__ __launch_bounds__(256)
+        \\void hix2_fq4_gemm_a8_wmma_multi4_k32(Hix2Fq4Multi4Args args) {
+        \\    hix2_kir::fq4_gemm_a8_multi4_k32_impl<true>(args);
+        \\}
+        \\
+        \\extern "C" __global__ __launch_bounds__(256)
+        \\void hix2_fq4_gemm_a8_nowmma_m16_k32(Hix2Fq4GemmA8Args args) {
+        \\    hix2_kir::fq4_gemm_a8_m16_k32_impl<false>(args);
+        \\}
+        \\
+        \\extern "C" __global__ __launch_bounds__(256)
+        \\void hix2_fq4_gemm_a8_wmma_m16_k32(Hix2Fq4GemmA8Args args) {
+        \\    hix2_kir::fq4_gemm_a8_m16_k32_impl<true>(args);
+        \\}
+        \\
+        \\extern "C" __global__ __launch_bounds__(256)
+        \\void hix2_fq4_gemm_a8_nowmma_m16_multi4_k32(Hix2Fq4Multi4Args args) {
+        \\    hix2_kir::fq4_gemm_a8_m16_multi4_k32_impl<false>(args);
+        \\}
+        \\
+        \\extern "C" __global__ __launch_bounds__(256)
+        \\void hix2_fq4_gemm_a8_wmma_m16_multi4_k32(Hix2Fq4Multi4Args args) {
+        \\    hix2_kir::fq4_gemm_a8_m16_multi4_k32_impl<true>(args);
         \\}
         \\
     );

@@ -8,6 +8,7 @@ const st_dir = @import("safetensors_dir.zig");
 const fitq = @import("fitq.zig");
 const gguf = @import("gguf.zig");
 const ggml_quant = @import("ggml_quant.zig");
+const fq4_layout = @import("fq4_layout.zig");
 
 pub const MAX_TARGET_LAYERS: usize = 8;
 
@@ -293,9 +294,59 @@ pub const DFlash2Weights = struct {
     }
 
     fn fq4MatBytes(rows: u64, cols: u64) u64 {
+        const r_pad = std.mem.alignForward(u64, rows, 32);
         const ng = cols / abi.HIX2_FQ4_GROUP_SIZE;
-        return std.mem.alignForward(u64, rows * (cols / 2), 256) + 256 +
-            2 * (std.mem.alignForward(u64, rows * ng * 2, 256) + 256);
+        return std.mem.alignForward(u64, r_pad * (cols / 2), 256) + 256 +
+            2 * (std.mem.alignForward(u64, r_pad * ng * 2, 256) + 256);
+    }
+
+    fn stAutoMatBytes(sf: *const st.SafetensorsFile, base: []const u8, rows: u64, cols: u64, use_w8: bool) u64 {
+        var nb: [192]u8 = undefined;
+        const pk_name = std.fmt.bufPrint(&nb, "{s}.weight_packed", .{base}) catch return matBytes(rows, cols, use_w8);
+        if (sf.getTensor(pk_name) != null) return fq4MatBytes(rows, cols);
+        return matBytes(rows, cols, use_w8);
+    }
+
+    fn computeSafetensorsWeightVramBytes(sf: *const st.SafetensorsFile, cfg: DFlash2Config, use_w8: bool) u64 {
+        const H: u64 = cfg.hidden_size;
+        const I: u64 = cfg.intermediate_size;
+        const L: u64 = cfg.num_hidden_layers;
+        const q_rows: u64 = @as(u64, cfg.num_attention_heads) * cfg.head_dim;
+        const kv_rows: u64 = @as(u64, cfg.num_key_value_heads) * cfg.head_dim;
+        const conv_proj_rows: u64 = cfg.convProjOutDim();
+        const conv_base_elems: u64 = 2 * @as(u64, cfg.conv_kernel_size) * H;
+        const R: u64 = cfg.selector_rank;
+        const V: u64 = cfg.vocab_size;
+
+        var total: u64 = 64 * 1024;
+        total += 2 * (std.mem.alignForward(u64, H * 2, 256) + 256);
+        total += L * (2 * (std.mem.alignForward(u64, H * 2, 256) + 256) +
+            2 * (std.mem.alignForward(u64, @as(u64, cfg.head_dim) * 2, 256) + 256) +
+            2 * (std.mem.alignForward(u64, conv_base_elems * 2, 256) + 256));
+
+        total += stAutoMatBytes(sf, "fc", H, @as(u64, cfg.num_target_layers) * H, use_w8);
+        total += matBytes(R, H, use_w8);
+        total += 2 * matBytes(V, R, use_w8);
+
+        var nb: [192]u8 = undefined;
+        for (0..L) |l| {
+            total += 2 * matBytes(conv_proj_rows, H, use_w8);
+            const qp = std.fmt.bufPrint(&nb, "layers.{d}.self_attn.q_proj", .{l}) catch "";
+            total += stAutoMatBytes(sf, qp, q_rows, H, use_w8);
+            const kp = std.fmt.bufPrint(&nb, "layers.{d}.self_attn.k_proj", .{l}) catch "";
+            total += stAutoMatBytes(sf, kp, kv_rows, H, use_w8);
+            const vp = std.fmt.bufPrint(&nb, "layers.{d}.self_attn.v_proj", .{l}) catch "";
+            total += stAutoMatBytes(sf, vp, kv_rows, H, use_w8);
+            const op = std.fmt.bufPrint(&nb, "layers.{d}.self_attn.o_proj", .{l}) catch "";
+            total += stAutoMatBytes(sf, op, H, q_rows, use_w8);
+            const gp = std.fmt.bufPrint(&nb, "layers.{d}.mlp.gate_proj", .{l}) catch "";
+            total += stAutoMatBytes(sf, gp, I, H, use_w8);
+            const up = std.fmt.bufPrint(&nb, "layers.{d}.mlp.up_proj", .{l}) catch "";
+            total += stAutoMatBytes(sf, up, I, H, use_w8);
+            const dp = std.fmt.bufPrint(&nb, "layers.{d}.mlp.down_proj", .{l}) catch "";
+            total += stAutoMatBytes(sf, dp, H, I, use_w8);
+        }
+        return total + 16 * 1024 * 1024;
     }
 
     pub fn computeWeightVramBytes(cfg: DFlash2Config, use_w8: bool) u64 {
@@ -428,12 +479,22 @@ pub const DFlash2Weights = struct {
                 weights_bytes = computeGgufArenaBytes(&gf, cfg, use_w8);
             } else |_| {}
         } else {
-            const cp_cand = std.fmt.allocPrint(allocator, "{s}/config.json", .{trimmed}) catch null;
-            defer if (cp_cand) |c| allocator.free(c);
-            if (cp_cand) |cp| {
-                if (DFlash2Config.loadFromFile(allocator, cp)) |c| cfg = c else |_| {}
+            const paths_opt = resolveSpecPaths(allocator, trimmed) catch null;
+            defer if (paths_opt) |p| p.deinit(allocator);
+            if (paths_opt) |paths| {
+                if (paths.config_path) |cp| {
+                    if (DFlash2Config.loadFromFile(allocator, cp)) |c| cfg = c else |_| {}
+                }
+                if (st.SafetensorsFile.open(allocator, paths.safetensors_path)) |sf_val| {
+                    var sf = sf_val;
+                    defer sf.deinit();
+                    weights_bytes = computeSafetensorsWeightVramBytes(&sf, cfg, use_w8);
+                } else |_| {
+                    weights_bytes = computeWeightVramBytes(cfg, use_w8);
+                }
+            } else {
+                weights_bytes = computeWeightVramBytes(cfg, use_w8);
             }
-            weights_bytes = computeWeightVramBytes(cfg, use_w8);
         }
 
         const H: u64 = cfg.hidden_size;
@@ -448,12 +509,11 @@ pub const DFlash2Weights = struct {
             num_aux * mc * H * 2 +
             mc * num_aux * H * 2 +
             mc * H * 4 +
-            mc * Q * 2 +
             mc * KV * 4 +
             verify_max * (H * 14 + Q * 4 + KV * 4 + I * 6 + @as(u64, cfg.convProjOutDim()) * 2 + 64) +
             mc * num_aux * H + mc * @max(@as(u64, 1), (num_aux * H) / 32) * 8 +
             draft_max * target_vocab_size * 4 +
-            64 * 1024 * 1024;
+            16 * 1024 * 1024;
         const win_blks: u64 = std.math.divCeil(u64, if (cfg.sliding_window > 0) cfg.sliding_window else 2048, 16) catch 128;
         const df_total_blks: u64 = win_blks * max_active_seqs + 16;
         const kv_blk_bytes: u64 = 2 * @as(u64, cfg.num_key_value_heads) * cfg.head_dim * 16 * 2;
@@ -518,7 +578,7 @@ pub const DFlash2Weights = struct {
         defer sf.deinit();
 
         const use_w8 = resolveUseW8A16();
-        const vram_bytes = computeWeightVramBytes(cfg, use_w8);
+        const vram_bytes = computeSafetensorsWeightVramBytes(&sf, cfg, use_w8);
         var arena = try arena_mod.VramArena.init(device, dev_idx, vram_bytes, mem_kind);
         errdefer arena.deinit(device);
 
@@ -943,24 +1003,25 @@ fn uploadStMatrixAuto(
         if (sc_res.meta.ndim != 2 or sc_res.meta.shape[0] != rows or sc_res.meta.shape[1] != ng) return error.ShapeMismatch;
         if (off_res.meta.ndim != 2 or off_res.meta.shape[0] != rows or off_res.meta.shape[1] != ng) return error.ShapeMismatch;
 
-        const pk_sl = try arena.allocUpload(device, sf.tensorBytes(pk_tm), 256);
         const sc_f16 = try st_dir.tensorBytesConverted(allocator, .{ .meta = sc_res.meta, .bytes = sc_res.bytes }, .f16);
         defer allocator.free(sc_f16);
-        const sc_sl = try arena.allocUpload(device, sc_f16, 256);
         const off_f16 = try st_dir.tensorBytesConverted(allocator, .{ .meta = off_res.meta, .bytes = off_res.bytes }, .f16);
         defer allocator.free(off_f16);
-        const off_sl = try arena.allocUpload(device, off_f16, 256);
+        const desc = try fq4_layout.allocUploadKTile32(
+            allocator,
+            device,
+            arena,
+            sf.tensorBytes(pk_tm),
+            sc_f16,
+            off_f16,
+            @intCast(rows),
+            @intCast(cols),
+            abi.HIX2_FQ4_GROUP_SIZE,
+            256,
+        );
 
         return .{
-            .data = .{ .fq4 = .{
-                .packed_va = pk_sl.va,
-                .scale_va = sc_sl.va,
-                .offset_va = off_sl.va,
-                .n_rows = @intCast(rows),
-                .k_cols = @intCast(cols),
-                .group_size = abi.HIX2_FQ4_GROUP_SIZE,
-                .pad = 0,
-            } },
+            .data = .{ .fq4 = desc },
             .rows = @intCast(rows),
             .cols = @intCast(cols),
         };

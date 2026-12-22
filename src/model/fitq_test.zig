@@ -238,7 +238,7 @@ fn refGemmMatmulF64(
     return out;
 }
 
-const MatmulMode = enum { gemv, gemv_cta_sk4, gemm, gemm_splitk };
+const MatmulMode = enum { gemv, gemv_cta_sk4, gemm, gemm_splitk, gemm_bm16, gemm_bm16_splitk };
 
 fn testCodePipelineCase(
     allocator: std.mem.Allocator,
@@ -308,8 +308,10 @@ fn testCodePipelineCase(
             const nt: u32 = if (mode == .gemv_cta_sk4) 128 else 64;
             try device.submitKernel(q, kern, .{ g_r, m_tokens, 1 }, .{ nt, 1, 1 }, 0, std.mem.asBytes(&d_args), null);
         },
-        .gemm => {
-            const gx: u32 = (m_tokens + 31) / 32;
+        .gemm, .gemm_bm16 => {
+            const is_bm16 = (mode == .gemm_bm16);
+            const gx: u32 = if (is_bm16) (m_tokens + 15) / 16 else (m_tokens + 31) / 32;
+            const gy: u32 = if (is_bm16) (n_rows + 127) / 128 else g_r;
             const mm_args = abi.Hix2FitqGemmA8Args{
                 .x_i8_va = x_i8_dev.va,
                 .x_sc_va = x_sc_dev.va,
@@ -326,11 +328,13 @@ fn testCodePipelineCase(
                 .out_f32 = @intFromBool(out_f32),
                 .split_k = 0,
             };
-            try device.submitKernel(q, ck.gemm_a8, .{ gx, g_r, 1 }, .{ 128, 1, 1 }, 0, std.mem.asBytes(&mm_args), null);
+            try device.submitKernel(q, if (is_bm16) ck.gemm_a8_bm16 else ck.gemm_a8, .{ gx, gy, 1 }, .{ 128, 1, 1 }, 0, std.mem.asBytes(&mm_args), null);
         },
-        .gemm_splitk => {
+        .gemm_splitk, .gemm_bm16_splitk => {
+            const is_bm16 = (mode == .gemm_bm16_splitk);
             const split_k: u32 = 2;
-            const gx: u32 = (m_tokens + 31) / 32;
+            const gx: u32 = if (is_bm16) (m_tokens + 15) / 16 else (m_tokens + 31) / 32;
+            const gy: u32 = if (is_bm16) (n_rows + 127) / 128 else g_r;
             const part_dev = try arena.alloc(@as(usize, split_k) * m_tokens * n_rows * @sizeOf(f32), 256);
             const mm_args = abi.Hix2FitqGemmA8Args{
                 .x_i8_va = x_i8_dev.va,
@@ -348,7 +352,7 @@ fn testCodePipelineCase(
                 .out_f32 = 1,
                 .split_k = split_k,
             };
-            try device.submitKernel(q, ck.gemm_a8_splitk, .{ gx, g_r, split_k }, .{ 128, 1, 1 }, 0, std.mem.asBytes(&mm_args), null);
+            try device.submitKernel(q, if (is_bm16) ck.gemm_a8_bm16_splitk else ck.gemm_a8_splitk, .{ gx, gy, split_k }, .{ 128, 1, 1 }, 0, std.mem.asBytes(&mm_args), null);
             const r_args = abi.Hix2V5SplitKReduceArgs{
                 .partial_va = part_dev.va,
                 .row_scale_va = mat.desc_host.eff_scale_va,
@@ -579,7 +583,9 @@ pub fn runTestFitq(
         const sbase: u32 = 0x4100 + @as(u32, @intCast(ci)) * 32;
         try testCodePipelineCase(allocator, device, q, sig, fk, &arena, code, 1, 256, 256, 256, 128, false, .gemv, sbase + 1, out);
         try testCodePipelineCase(allocator, device, q, sig, fk, &arena, code, 2, 128, 512, 512, 128, false, .gemv_cta_sk4, sbase + 2, out);
-        try testCodePipelineCase(allocator, device, q, sig, fk, &arena, code, 16, 256, 256, 256, 128, false, .gemm, sbase + 3, out);
+        try testCodePipelineCase(allocator, device, q, sig, fk, &arena, code, 16, 256, 256, 256, 128, false, .gemm_bm16, sbase + 3, out);
+        try testCodePipelineCase(allocator, device, q, sig, fk, &arena, code, 16, 256, 256, 256, 128, false, .gemm_bm16_splitk, sbase + 5, out);
+        try testCodePipelineCase(allocator, device, q, sig, fk, &arena, code, 33, 256, 256, 256, 128, false, .gemm, sbase + 6, out);
         try testCodePipelineCase(allocator, device, q, sig, fk, &arena, code, 19, 256, 512, 256, 128, true, .gemm_splitk, sbase + 4, out);
     }
 

@@ -351,7 +351,7 @@ fn testAttention(c: Ctx, cfg: AttnCfg, out: anytype) !void {
     const kc_d = try c.arena.alloc(phys_pages * page * nkv * hd * 2, 128);
     const vc_d = try c.arena.alloc(phys_pages * page * nkv * hd * 2, 128);
     const o_d = try c.arena.alloc(M * nq * hd * 2, 128);
-    const part_d = try c.arena.alloc(runner.attnPartialBytes(M_pre, cfg.n_q, cfg.hd), 128);
+    const part_d = try c.arena.alloc(runner.attnPartialBytes(@min(M_pre, runner.tiled_split_max_m), cfg.n_q, cfg.hd), 128);
 
     const chunks = [_][2]u32{ .{ 0, M_pre }, .{ M_pre, 1 }, .{ M_pre + 1, 1 }, .{ M_pre + 2, 5 } };
     for (chunks) |ch| {
@@ -466,6 +466,43 @@ fn testAttention(c: Ctx, cfg: AttnCfg, out: anytype) !void {
     var nbuf: [96]u8 = undefined;
     const name = try std.fmt.bufPrint(&nbuf, "lfm3_attention hq={d} hkv={d} hd={d} win={d} (paged, 300+1+1+5)", .{ cfg.n_q, cfg.n_kv, cfg.hd, cfg.window });
     try report(out, name, util.common.compareF16VsF64(got, ref), 6e-3);
+
+    const group = cfg.n_q / cfg.n_kv;
+    if (cfg.hd == 128 and group != 0 and 32 % group == 0) {
+        // Direct tiled Split-K parity check over the last 16 prefill tokens (t0=280, m=16, n_splits=4).
+        const sp_t0: u32 = 280;
+        const sp_m: u32 = 16;
+        const sp_ns: u32 = 4;
+        const bq: u32 = 32 / group;
+        const sp_args = abi.Hix2Lfm3AttnArgs{
+            .q_va = qo_d.va + @as(u64, sp_t0) * nq * hd * 2,
+            .k_cache_va = kc_d.va,
+            .v_cache_va = vc_d.va,
+            .gate_va = g_d.va + @as(u64, sp_t0) * nq * 2,
+            .out_va = o_d.va + @as(u64, sp_t0) * nq * hd * 2,
+            .block_table_va = bt_d.va,
+            .partial_va = part_d.va,
+            .page_size = page,
+            .start_pos = sp_t0,
+            .n_q = cfg.n_q,
+            .n_kv = cfg.n_kv,
+            .head_dim = cfg.hd,
+            .window = cfg.window,
+            .m_tokens = sp_m,
+            .n_splits = sp_ns,
+            .desc_va = 0,
+            .layer = 0,
+            .pad = 0,
+        };
+        try launch(c, c.k.attn_tiled_split, .{ (sp_m + bq - 1) / bq, cfg.n_kv, sp_ns }, .{ 128, 1, 1 }, sp_args);
+        try launch(c, c.k.attn_combine, .{ sp_m, cfg.n_q, 1 }, .{ 32, 1, 1 }, sp_args);
+        try c.device.waitSignal(c.q, c.sig, 5_000_000_000);
+        const got_sp = try c.allocator.alloc(u16, sp_m * nq * hd);
+        defer c.allocator.free(got_sp);
+        try c.device.copyD2H(std.mem.sliceAsBytes(got_sp), c.arena.buf, @intCast(sp_args.out_va - c.arena.buf.va));
+        const sp_name = try std.fmt.bufPrint(&nbuf, "lfm3_attn_tiled_split_f16 hq={d} hkv={d} win={d} (m=16, ns=4)", .{ cfg.n_q, cfg.n_kv, cfg.window });
+        try report(out, sp_name, util.common.compareF16VsF64(got_sp, ref[@as(usize, sp_t0) * nq * hd ..][0 .. sp_m * nq * hd]), 6e-3);
+    }
 }
 
 fn lfm3vYx(t: u32, grid_w: u32) struct { y: u32, x: u32 } {

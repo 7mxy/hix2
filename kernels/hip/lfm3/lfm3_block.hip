@@ -504,8 +504,8 @@ constexpr uint32_t kPStride = kTKeys + 2u;
 
 } // namespace
 
-extern "C" __global__ __launch_bounds__(128)
-void hix2_lfm3_attn_tiled_f16(Hix2Lfm3AttnArgs a) {
+template <bool SplitK>
+__device__ __forceinline__ void lfm3_attn_tiled_core(Hix2Lfm3AttnArgs a) {
     G_CPTR(uint16_t) __restrict__ q = reinterpret_cast<G_CPTR(uint16_t)>(a.q_va);
     G_CPTR(uint16_t) __restrict__ k_cache = reinterpret_cast<G_CPTR(uint16_t)>(a.k_cache_va);
     G_CPTR(uint16_t) __restrict__ v_cache = reinterpret_cast<G_CPTR(uint16_t)>(a.v_cache_va);
@@ -549,6 +549,11 @@ void hix2_lfm3_attn_tiled_f16(Hix2Lfm3AttnArgs a) {
     const uint32_t last_tok = (t0 + BQ < M ? t0 + BQ : M) - 1u;
     const uint32_t kv_hi = start_pos + last_tok;
     const uint32_t kv_lo = (window != 0u && first_pos + 1u > window) ? first_pos + 1u - window : 0u;
+    const uint32_t ns = SplitK ? (a.n_splits > 0u ? a.n_splits : 1u) : 1u;
+    const uint32_t split = SplitK ? blockIdx.z : 0u;
+    const uint32_t total_keys = kv_hi + 1u - kv_lo;
+    const uint32_t c0 = SplitK ? (kv_lo + static_cast<uint32_t>((static_cast<uint64_t>(total_keys) * split) / ns)) : kv_lo;
+    const uint32_t c1 = SplitK ? (kv_lo + static_cast<uint32_t>((static_cast<uint64_t>(total_keys) * (split + 1u)) / ns)) : (kv_hi + 1u);
 
 #if defined(HIX2_RDNA3)
     const int wave = static_cast<int>(tid >> 5);
@@ -571,13 +576,13 @@ void hix2_lfm3_attn_tiled_f16(Hix2Lfm3AttnArgs a) {
         l_run[i] = 0.0f;
     }
 
-    for (uint32_t tile0 = kv_lo; tile0 <= kv_hi; tile0 += kTKeys) {
+    for (uint32_t tile0 = c0; tile0 < c1; tile0 += kTKeys) {
         __syncthreads();
         for (uint32_t c = tid; c < kTKeys * 16u; c += 128u) {
             const uint32_t key = c >> 4, ch = c & 15u;
             const uint32_t kp = tile0 + key;
             lfm3_u32x4 kv = {0u, 0u, 0u, 0u}, vv = {0u, 0u, 0u, 0u};
-            if (kp <= kv_hi) {
+            if (kp < c1) {
                 const uint64_t base = (static_cast<uint64_t>(lfm3_slot(block_table, kp, page_size)) * n_kv + kvh) * kTHd + ch * 8u;
                 kv = *reinterpret_cast<G_CPTR(lfm3_u32x4)>(k_cache + base);
                 vv = *reinterpret_cast<G_CPTR(lfm3_u32x4)>(v_cache + base);
@@ -615,7 +620,7 @@ void hix2_lfm3_attn_tiled_f16(Hix2Lfm3AttnArgs a) {
             const uint32_t r_tok = t0 + rr / G;
             const uint32_t r_pos = start_pos + r_tok;
             const uint32_t r_lo = (window != 0u && r_pos + 1u > window) ? r_pos + 1u - window : 0u;
-            const bool valid = (r_tok < M) && (kp <= r_pos) && (kp >= r_lo);
+            const bool valid = (r_tok < M) && (kp < c1) && (kp <= r_pos) && (kp >= r_lo);
             s_acc[i] = valid ? (s_acc[i] * scale) : -INFINITY;
             float mx = s_acc[i];
             mx = fmaxf(mx, hix2_shfl_xor_f32<1>(mx));
@@ -679,20 +684,34 @@ void hix2_lfm3_attn_tiled_f16(Hix2Lfm3AttnArgs a) {
     }
 
     const uint32_t d_col = static_cast<uint32_t>(hix2_wmma_col(lane));
+    G_PTR(float) partial = SplitK ? reinterpret_cast<G_PTR(float)>(a.partial_va) : static_cast<G_PTR(float)>(nullptr);
 #pragma unroll
     for (int i = 0; i < 8; ++i) {
         const uint32_t rr = row_base + static_cast<uint32_t>(hix2_wmma_row(lane, i));
         const uint32_t r_tok = t0 + rr / G;
         if (r_tok >= M) continue;
         const uint32_t r_head = kvh * G + rr % G;
-        const float gl = hix2_h_bits2f(gate[static_cast<uint64_t>(r_tok) * n_q + r_head]);
-        const float sg = hix2_round_f16_f(1.0f / (1.0f + hw_exp2_f32(-gl * HIX2_LOG2E)));
-        const float inv_l = 1.0f / l_run[i];
-        G_PTR(uint16_t) op = out + (static_cast<uint64_t>(r_tok) * n_q + r_head) * kTHd;
+        if constexpr (SplitK) {
+            G_PTR(float) po = partial + ((static_cast<uint64_t>(r_tok) * n_q + r_head) * ns + split) * (kTHd + 2u);
+            if (wg_kn == 0 && d_col == 0u) {
+                po[0] = m_run[i];
+                po[1] = l_run[i];
+            }
 #pragma unroll
-        for (int ni = 0; ni < 4; ++ni) {
-            const uint32_t d = (static_cast<uint32_t>(wg_kn) * 4u + static_cast<uint32_t>(ni)) * 16u + d_col;
-            op[d] = hix2_f2h_bits(hix2_round_f16_f(o_acc[ni][i] * inv_l) * sg);
+            for (int ni = 0; ni < 4; ++ni) {
+                const uint32_t d = (static_cast<uint32_t>(wg_kn) * 4u + static_cast<uint32_t>(ni)) * 16u + d_col;
+                po[2u + d] = o_acc[ni][i];
+            }
+        } else {
+            const float gl = hix2_h_bits2f(gate[static_cast<uint64_t>(r_tok) * n_q + r_head]);
+            const float sg = hix2_round_f16_f(1.0f / (1.0f + hw_exp2_f32(-gl * HIX2_LOG2E)));
+            const float inv_l = (l_run[i] > 0.0f) ? (1.0f / l_run[i]) : 0.0f;
+            G_PTR(uint16_t) op = out + (static_cast<uint64_t>(r_tok) * n_q + r_head) * kTHd;
+#pragma unroll
+            for (int ni = 0; ni < 4; ++ni) {
+                const uint32_t d = (static_cast<uint32_t>(wg_kn) * 4u + static_cast<uint32_t>(ni)) * 16u + d_col;
+                op[d] = hix2_f2h_bits(hix2_round_f16_f(o_acc[ni][i] * inv_l) * sg);
+            }
         }
     }
 #else
@@ -701,13 +720,13 @@ void hix2_lfm3_attn_tiled_f16(Hix2Lfm3AttnArgs a) {
     for (int j = 0; j < 32; ++j) acc[j] = 0.0f;
     float m_run = -INFINITY, l_run = 0.0f;
 
-    for (uint32_t tile0 = kv_lo; tile0 <= kv_hi; tile0 += kTKeys) {
+    for (uint32_t tile0 = c0; tile0 < c1; tile0 += kTKeys) {
         __syncthreads();
         for (uint32_t c = tid; c < kTKeys * 16u; c += 128u) {
             const uint32_t key = c >> 4, ch = c & 15u;
             const uint32_t kp = tile0 + key;
             lfm3_u32x4 kv = {0u, 0u, 0u, 0u}, vv = {0u, 0u, 0u, 0u};
-            if (kp <= kv_hi) {
+            if (kp < c1) {
                 const uint64_t base = (static_cast<uint64_t>(lfm3_slot(block_table, kp, page_size)) * n_kv + kvh) * kTHd + ch * 8u;
                 kv = *reinterpret_cast<G_CPTR(lfm3_u32x4)>(k_cache + base);
                 vv = *reinterpret_cast<G_CPTR(lfm3_u32x4)>(v_cache + base);
@@ -741,7 +760,7 @@ void hix2_lfm3_attn_tiled_f16(Hix2Lfm3AttnArgs a) {
 #pragma unroll
         for (uint32_t j = 0; j < 8u; ++j) {
             const uint32_t kp = tile0 + g + 4u * j;
-            const bool valid = row_ok && kp <= pos && kp >= row_lo;
+            const bool valid = row_ok && kp < c1 && kp <= pos && kp >= row_lo;
             s[j] = valid ? s[j] * scale : -INFINITY;
             mx = fmaxf(mx, s[j]);
         }
@@ -777,12 +796,34 @@ void hix2_lfm3_attn_tiled_f16(Hix2Lfm3AttnArgs a) {
     }
 
     if (!row_ok) return;
-    const float gl = hix2_h_bits2f(gate[static_cast<uint64_t>(tok) * n_q + head]);
-    const float sg = hix2_round_f16_f(1.0f / (1.0f + hw_exp2_f32(-gl * HIX2_LOG2E)));
-    G_PTR(uint16_t) op = out + (static_cast<uint64_t>(tok) * n_q + head) * kTHd;
+    if constexpr (SplitK) {
+        G_PTR(float) partial = reinterpret_cast<G_PTR(float)>(a.partial_va);
+        G_PTR(float) po = partial + ((static_cast<uint64_t>(tok) * n_q + head) * ns + split) * (kTHd + 2u);
+        if (g == 0u) {
+            po[0] = m_run;
+            po[1] = l_run;
+        }
 #pragma unroll
-    for (uint32_t j = 0; j < 32u; ++j) op[g + 4u * j] = hix2_f2h_bits(hix2_round_f16_f(acc[j] / l_run) * sg);
+        for (uint32_t j = 0u; j < 32u; ++j) po[2u + g + 4u * j] = acc[j];
+    } else {
+        const float inv_l = (l_run > 0.0f) ? (1.0f / l_run) : 0.0f;
+        const float gl = hix2_h_bits2f(gate[static_cast<uint64_t>(tok) * n_q + head]);
+        const float sg = hix2_round_f16_f(1.0f / (1.0f + hw_exp2_f32(-gl * HIX2_LOG2E)));
+        G_PTR(uint16_t) op = out + (static_cast<uint64_t>(tok) * n_q + head) * kTHd;
+#pragma unroll
+        for (uint32_t j = 0u; j < 32u; ++j) op[g + 4u * j] = hix2_f2h_bits(hix2_round_f16_f(acc[j] * inv_l) * sg);
+    }
 #endif
+}
+
+extern "C" __global__ __launch_bounds__(128)
+void hix2_lfm3_attn_tiled_f16(Hix2Lfm3AttnArgs a) {
+    lfm3_attn_tiled_core<false>(a);
+}
+
+extern "C" __global__ __launch_bounds__(128)
+void hix2_lfm3_attn_tiled_split_f16(Hix2Lfm3AttnArgs a) {
+    lfm3_attn_tiled_core<true>(a);
 }
 
 // ---------------------------------------------------------------------------

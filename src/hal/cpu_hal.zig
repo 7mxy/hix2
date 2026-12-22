@@ -132,6 +132,7 @@ const kernel_map = std.StaticStringMap(CpuKernelId).initComptime(.{
     .{ "hix2_lfm3_attn_split_f16", .lfm3_attn_split_f16 },
     .{ "hix2_lfm3_attn_combine_f16", .lfm3_attn_combine_f16 },
     .{ "hix2_lfm3_attn_tiled_f16", .lfm3_attn_tiled_f16 },
+    .{ "hix2_lfm3_attn_tiled_split_f16", .lfm3_attn_split_f16 },
     .{ "hix2_lfm3_vconv_f16", .lfm3_vconv_f16 },
     .{ "hix2_lfm3_vqk_prep_f16", .lfm3_vqk_prep_f16 },
     .{ "hix2_lfm3_vattn_f16", .lfm3_vattn_f16 },
@@ -3193,7 +3194,7 @@ pub const CpuHal = struct {
 // Host unit tests
 // ---------------------------------------------------------------------------
 
-test "CpuHal kernel registry covers all 53 symbols" {
+test "CpuHal kernel registry covers all 54 symbols" {
     const required = [_][]const u8{
         "hix2_doorbell_ping",
         "hix2_fwht128_f16",
@@ -3228,6 +3229,7 @@ test "CpuHal kernel registry covers all 53 symbols" {
         "hix2_lfm3_attn_split_f16",
         "hix2_lfm3_attn_combine_f16",
         "hix2_lfm3_attn_tiled_f16",
+        "hix2_lfm3_attn_tiled_split_f16",
         "hix2_lfm3_vconv_f16",
         "hix2_lfm3_vqk_prep_f16",
         "hix2_lfm3_vattn_f16",
@@ -3252,7 +3254,7 @@ test "CpuHal kernel registry covers all 53 symbols" {
     for (required) |sym| {
         try std.testing.expect(kernel_map.get(sym) != null);
     }
-    try std.testing.expectEqual(@as(usize, 53), required.len);
+    try std.testing.expectEqual(@as(usize, 54), required.len);
 }
 
 test "CpuHal lifecycle, ping, fwht128, and lfm3 ops" {

@@ -470,6 +470,8 @@ pub const FitqCodeKernels = struct {
     gemv_a8_cta_sk4_grouped: hal.KernelDesc = std.mem.zeroes(hal.KernelDesc),
     gemm_a8: hal.KernelDesc = std.mem.zeroes(hal.KernelDesc),
     gemm_a8_splitk: hal.KernelDesc = std.mem.zeroes(hal.KernelDesc),
+    gemm_a8_bm16: hal.KernelDesc = std.mem.zeroes(hal.KernelDesc),
+    gemm_a8_bm16_splitk: hal.KernelDesc = std.mem.zeroes(hal.KernelDesc),
 };
 
 pub const FitqKernels = struct {
@@ -511,6 +513,8 @@ pub const FitqKernels = struct {
                 .gemv_a8_cta_sk4_grouped = try device.getKernel(fitq_mod, "hix2_fitq_" ++ sfx ++ "_gemv_a8_cta_sk4_grouped"),
                 .gemm_a8 = try device.getKernel(fitq_mod, "hix2_fitq_" ++ sfx ++ "_gemm_a8"),
                 .gemm_a8_splitk = try device.getKernel(fitq_mod, "hix2_fitq_" ++ sfx ++ "_gemm_a8_splitk"),
+                .gemm_a8_bm16 = try device.getKernel(fitq_mod, "hix2_fitq_" ++ sfx ++ "_gemm_a8_bm16"),
+                .gemm_a8_bm16_splitk = try device.getKernel(fitq_mod, "hix2_fitq_" ++ sfx ++ "_gemm_a8_bm16_splitk"),
             };
         }
         return fk;
@@ -554,6 +558,8 @@ pub const GgmlKindKernels = struct {
     gemv_a8_cta_sk4_grouped: hal.KernelDesc,
     gemm_a8: hal.KernelDesc,
     gemm_a8_splitk: hal.KernelDesc,
+    gemm_a8_bm16: hal.KernelDesc,
+    gemm_a8_bm16_splitk: hal.KernelDesc,
 };
 
 pub const GgmlKernels = struct {
@@ -714,6 +720,8 @@ pub fn loadQwen4KernelsForDevEx(
                 .gemv_a8_cta_sk4_grouped = try device.getKernel(ggml_mod, "hix2_ggml_" ++ sfx ++ "_gemv_a8_cta_sk4_grouped"),
                 .gemm_a8 = try device.getKernel(ggml_mod, "hix2_ggml_" ++ sfx ++ "_gemm_a8"),
                 .gemm_a8_splitk = try device.getKernel(ggml_mod, "hix2_ggml_" ++ sfx ++ "_gemm_a8_splitk"),
+                .gemm_a8_bm16 = try device.getKernel(ggml_mod, "hix2_ggml_" ++ sfx ++ "_gemm_a8_bm16"),
+                .gemm_a8_bm16_splitk = try device.getKernel(ggml_mod, "hix2_ggml_" ++ sfx ++ "_gemm_a8_bm16_splitk"),
             };
         }
         break :blk gk;

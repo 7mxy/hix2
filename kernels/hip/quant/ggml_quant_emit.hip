@@ -44,6 +44,16 @@ void hix2_ggml_iq4_nl_gemm_a8_splitk(Hix2GgmlGemmA8Args args) {
     hix2_kir::ggml_gemm_a8_impl<HIX2_GGML_KIND_IQ4_NL, true>(args);
 }
 
+extern "C" __global__ __launch_bounds__(128, 2)
+void hix2_ggml_iq4_nl_gemm_a8_bm16(Hix2GgmlGemmA8Args args) {
+    hix2_kir::ggml_gemm_a8_impl<HIX2_GGML_KIND_IQ4_NL, false, 16u>(args);
+}
+
+extern "C" __global__ __launch_bounds__(128, 2)
+void hix2_ggml_iq4_nl_gemm_a8_bm16_splitk(Hix2GgmlGemmA8Args args) {
+    hix2_kir::ggml_gemm_a8_impl<HIX2_GGML_KIND_IQ4_NL, true, 16u>(args);
+}
+
 extern "C" __global__ __launch_bounds__(64, 8)
 void hix2_ggml_iq4_xs_gemv_a8(Hix2GgmlGemvA8Args args) {
     hix2_kir::ggml_gemv_a8_impl<HIX2_GGML_KIND_IQ4_XS, 1u>(args);
@@ -72,6 +82,16 @@ void hix2_ggml_iq4_xs_gemm_a8(Hix2GgmlGemmA8Args args) {
 extern "C" __global__ __launch_bounds__(128, 2)
 void hix2_ggml_iq4_xs_gemm_a8_splitk(Hix2GgmlGemmA8Args args) {
     hix2_kir::ggml_gemm_a8_impl<HIX2_GGML_KIND_IQ4_XS, true>(args);
+}
+
+extern "C" __global__ __launch_bounds__(128, 2)
+void hix2_ggml_iq4_xs_gemm_a8_bm16(Hix2GgmlGemmA8Args args) {
+    hix2_kir::ggml_gemm_a8_impl<HIX2_GGML_KIND_IQ4_XS, false, 16u>(args);
+}
+
+extern "C" __global__ __launch_bounds__(128, 2)
+void hix2_ggml_iq4_xs_gemm_a8_bm16_splitk(Hix2GgmlGemmA8Args args) {
+    hix2_kir::ggml_gemm_a8_impl<HIX2_GGML_KIND_IQ4_XS, true, 16u>(args);
 }
 
 extern "C" __global__ __launch_bounds__(64, 8)
@@ -104,6 +124,16 @@ void hix2_ggml_q4_k_gemm_a8_splitk(Hix2GgmlGemmA8Args args) {
     hix2_kir::ggml_gemm_a8_impl<HIX2_GGML_KIND_Q4_K, true>(args);
 }
 
+extern "C" __global__ __launch_bounds__(128, 2)
+void hix2_ggml_q4_k_gemm_a8_bm16(Hix2GgmlGemmA8Args args) {
+    hix2_kir::ggml_gemm_a8_impl<HIX2_GGML_KIND_Q4_K, false, 16u>(args);
+}
+
+extern "C" __global__ __launch_bounds__(128, 2)
+void hix2_ggml_q4_k_gemm_a8_bm16_splitk(Hix2GgmlGemmA8Args args) {
+    hix2_kir::ggml_gemm_a8_impl<HIX2_GGML_KIND_Q4_K, true, 16u>(args);
+}
+
 extern "C" __global__ __launch_bounds__(64, 8)
 void hix2_ggml_q5_k_gemv_a8(Hix2GgmlGemvA8Args args) {
     hix2_kir::ggml_gemv_a8_impl<HIX2_GGML_KIND_Q5_K, 1u>(args);
@@ -132,6 +162,16 @@ void hix2_ggml_q5_k_gemm_a8(Hix2GgmlGemmA8Args args) {
 extern "C" __global__ __launch_bounds__(128, 2)
 void hix2_ggml_q5_k_gemm_a8_splitk(Hix2GgmlGemmA8Args args) {
     hix2_kir::ggml_gemm_a8_impl<HIX2_GGML_KIND_Q5_K, true>(args);
+}
+
+extern "C" __global__ __launch_bounds__(128, 2)
+void hix2_ggml_q5_k_gemm_a8_bm16(Hix2GgmlGemmA8Args args) {
+    hix2_kir::ggml_gemm_a8_impl<HIX2_GGML_KIND_Q5_K, false, 16u>(args);
+}
+
+extern "C" __global__ __launch_bounds__(128, 2)
+void hix2_ggml_q5_k_gemm_a8_bm16_splitk(Hix2GgmlGemmA8Args args) {
+    hix2_kir::ggml_gemm_a8_impl<HIX2_GGML_KIND_Q5_K, true, 16u>(args);
 }
 
 extern "C" __global__ __launch_bounds__(64, 8)
@@ -164,6 +204,16 @@ void hix2_ggml_q6_k_gemm_a8_splitk(Hix2GgmlGemmA8Args args) {
     hix2_kir::ggml_gemm_a8_impl<HIX2_GGML_KIND_Q6_K, true>(args);
 }
 
+extern "C" __global__ __launch_bounds__(128, 2)
+void hix2_ggml_q6_k_gemm_a8_bm16(Hix2GgmlGemmA8Args args) {
+    hix2_kir::ggml_gemm_a8_impl<HIX2_GGML_KIND_Q6_K, false, 16u>(args);
+}
+
+extern "C" __global__ __launch_bounds__(128, 2)
+void hix2_ggml_q6_k_gemm_a8_bm16_splitk(Hix2GgmlGemmA8Args args) {
+    hix2_kir::ggml_gemm_a8_impl<HIX2_GGML_KIND_Q6_K, true, 16u>(args);
+}
+
 extern "C" __global__ __launch_bounds__(64, 8)
 void hix2_ggml_q8_0_gemv_a8(Hix2GgmlGemvA8Args args) {
     hix2_kir::ggml_gemv_a8_impl<HIX2_GGML_KIND_Q8_0, 1u>(args);
@@ -192,5 +242,15 @@ void hix2_ggml_q8_0_gemm_a8(Hix2GgmlGemmA8Args args) {
 extern "C" __global__ __launch_bounds__(128, 2)
 void hix2_ggml_q8_0_gemm_a8_splitk(Hix2GgmlGemmA8Args args) {
     hix2_kir::ggml_gemm_a8_impl<HIX2_GGML_KIND_Q8_0, true>(args);
+}
+
+extern "C" __global__ __launch_bounds__(128, 2)
+void hix2_ggml_q8_0_gemm_a8_bm16(Hix2GgmlGemmA8Args args) {
+    hix2_kir::ggml_gemm_a8_impl<HIX2_GGML_KIND_Q8_0, false, 16u>(args);
+}
+
+extern "C" __global__ __launch_bounds__(128, 2)
+void hix2_ggml_q8_0_gemm_a8_bm16_splitk(Hix2GgmlGemmA8Args args) {
+    hix2_kir::ggml_gemm_a8_impl<HIX2_GGML_KIND_Q8_0, true, 16u>(args);
 }
 

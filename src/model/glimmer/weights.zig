@@ -214,30 +214,20 @@ pub fn readVramInfo(allocator: std.mem.Allocator, io: std.Io, spec_path: []const
     switch (fmt) {
         .safetensors_dir => {
             var mc = try loadDirModelConfig(allocator, io, spec_path);
-            if (!mc.quant_format.isFractionalQ4()) {
-                var sd = try SafetensorsDir.open(allocator, spec_path);
-                defer sd.deinit();
-                if ((try sd.getTensor("model.language_model.layers.0.self_attn.q_proj.weight_packed")) != null or
-                    (try sd.getTensor("model.layers.0.self_attn.q_proj.weight_packed")) != null)
-                {
-                    mc.quant_format = .fractional_q4;
-                }
+            var sd = try SafetensorsDir.open(allocator, spec_path);
+            defer sd.deinit();
+            const est = try estimateSafetensorsDirVram(&sd, &mc);
+            if (est.has_fq4 and !mc.quant_format.isFractionalQ4()) {
+                mc.quant_format = .fractional_q4;
             }
-            const emb_bytes: u64 = if (mc.quant_format.isFractionalQ4())
-                (@as(u64, mc.vocab_size) * mc.hidden_size) / 2 +
-                    ((@as(u64, mc.vocab_size) * mc.hidden_size) / @max(@as(u32, 1), mc.fq4_group_size)) * 4
-            else
-                @as(u64, mc.vocab_size) * mc.hidden_size * 2;
-            const host_rec = emb_bytes > 1280 * 1024 * 1024;
-            const w_host = types.estimateWeightsVramBytes(&mc, true);
-            const w_dev = types.estimateWeightsVramBytes(&mc, false);
+            const host_rec = est.embed_bytes > 1280 * 1024 * 1024;
             return .{
                 .format = .safetensors_dir,
                 .mc = mc,
-                .weights_bytes_est = if (host_rec) w_host else w_dev,
-                .weights_host_embed_bytes = w_host,
-                .weights_dev_embed_bytes = w_dev,
-                .embed_bytes_est = emb_bytes,
+                .weights_bytes_est = if (host_rec) est.host_embed_bytes else est.dev_embed_bytes,
+                .weights_host_embed_bytes = est.host_embed_bytes,
+                .weights_dev_embed_bytes = est.dev_embed_bytes,
+                .embed_bytes_est = est.embed_bytes,
                 .host_embed_recommended = host_rec,
             };
         },
@@ -1316,4 +1306,136 @@ test "resolveFitqModelConfig reads embedded meta.model.config when sibling confi
     const vram = try readVramInfo(alloc, io, full_path);
     try std.testing.expectEqual(@as(u32, 4096), vram.mc.hidden_size);
     try std.testing.expectEqual(@as(u64, 131072) * 4096 * 2, vram.embed_bytes_est);
+}
+
+const StDirEst = struct {
+    host_embed_bytes: u64,
+    dev_embed_bytes: u64,
+    embed_bytes: u64,
+    has_fq4: bool,
+};
+
+fn stHasPrefixKey(sd: *const SafetensorsDir, key: []const u8) bool {
+    return sd.key_to_shard.contains(key);
+}
+
+fn estimateSafetensorsMatBytes(
+    sd: *const SafetensorsDir,
+    prefix: []const u8,
+    rows: u64,
+    cols: u64,
+    gs: u64,
+    has_fq4: *bool,
+) !u64 {
+    var buf: [256]u8 = undefined;
+    const pk_key = try std.fmt.bufPrint(&buf, "{s}.weight_packed", .{prefix});
+    if (stHasPrefixKey(sd, pk_key)) {
+        has_fq4.* = true;
+        return (rows * cols) / 2 + ((rows * cols) / gs) * 4 + 256;
+    }
+    return rows * cols * 2 + 64;
+}
+
+fn estimateSafetensorsDirVram(sd: *const SafetensorsDir, mc: *const model_config.ModelConfig) !StDirEst {
+    const H: u64 = mc.hidden_size;
+    const I: u64 = mc.intermediate_size;
+    const L: u64 = mc.num_hidden_layers;
+    const V: u64 = mc.vocab_size;
+    const Q_rows: u64 = @as(u64, mc.num_attention_heads) * mc.head_dim;
+    const KV_rows: u64 = @as(u64, mc.num_key_value_heads) * mc.head_dim;
+    const gs: u64 = @max(@as(u32, 1), mc.fq4_group_size);
+
+    const layer_prefix: []const u8 = if (stHasPrefixKey(sd, "model.language_model.layers.0.input_layernorm.weight"))
+        "model.language_model.layers."
+    else
+        "model.layers.";
+    const emb_prefix: []const u8 = if (stHasPrefixKey(sd, "model.language_model.embed_tokens.weight_packed") or
+        stHasPrefixKey(sd, "model.language_model.embed_tokens.weight"))
+        "model.language_model.embed_tokens"
+    else
+        "model.embed_tokens";
+    const head_prefix: []const u8 = if (stHasPrefixKey(sd, "lm_head.weight_packed") or
+        stHasPrefixKey(sd, "lm_head.weight"))
+        "lm_head"
+    else if (stHasPrefixKey(sd, "model.language_model.lm_head.weight_packed") or
+        stHasPrefixKey(sd, "model.language_model.lm_head.weight"))
+        "model.language_model.lm_head"
+    else
+        emb_prefix;
+
+    var has_fq4 = false;
+    const embed_bytes = try estimateSafetensorsMatBytes(sd, emb_prefix, V, H, gs, &has_fq4);
+    const head_bytes = try estimateSafetensorsMatBytes(sd, head_prefix, V, H, gs, &has_fq4);
+
+    const ProjSpec = struct { suffix: []const u8, rows: u64, cols: u64 };
+    const projs = [_]ProjSpec{
+        .{ .suffix = "self_attn.q_proj", .rows = Q_rows, .cols = H },
+        .{ .suffix = "self_attn.k_proj", .rows = KV_rows, .cols = H },
+        .{ .suffix = "self_attn.v_proj", .rows = KV_rows, .cols = H },
+        .{ .suffix = "self_attn.gate_proj", .rows = Q_rows, .cols = H },
+        .{ .suffix = "self_attn.o_proj", .rows = H, .cols = Q_rows },
+        .{ .suffix = "mlp.gate_proj", .rows = I, .cols = H },
+        .{ .suffix = "mlp.up_proj", .rows = I, .cols = H },
+        .{ .suffix = "mlp.down_proj", .rows = H, .cols = I },
+    };
+
+    var linear_bytes: u64 = 0;
+    var pbuf: [256]u8 = undefined;
+    for (0..L) |li| {
+        for (projs) |pr| {
+            const pfx = try std.fmt.bufPrint(&pbuf, "{s}{d}.{s}", .{ layer_prefix, li, pr.suffix });
+            linear_bytes += try estimateSafetensorsMatBytes(sd, pfx, pr.rows, pr.cols, gs, &has_fq4);
+        }
+    }
+
+    const norm_bytes: u64 = L * (4 * (H * 4 + 64) + 2 * (@as(u64, mc.head_dim) * 4 + 64)) + H * 4 + 64;
+    const host_embed_bytes = linear_bytes + head_bytes + norm_bytes + 64 * 1024 * 1024;
+    return .{
+        .host_embed_bytes = host_embed_bytes,
+        .dev_embed_bytes = host_embed_bytes + embed_bytes,
+        .embed_bytes = embed_bytes,
+        .has_fq4 = has_fq4,
+    };
+}
+
+test "readVramInfo prices mixed FQ4 and dense safetensors modules accurately" {
+    const alloc = std.testing.allocator;
+    const io = std.Io.Threaded.global_single_threaded.io();
+
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+
+    const cfg_json =
+        \\{"model_type":"muse_glimmer","architectures":["MuseGlimmerForConditionalGeneration"],"hidden_size":256,"intermediate_size":512,"num_hidden_layers":1,"num_attention_heads":2,"num_key_value_heads":2,"head_dim":128,"vocab_size":64,"sliding_window":2048}
+    ;
+    try tmp.dir.writeFile(io, .{ .sub_path = "config.json", .data = cfg_json });
+
+    // Mixed index: q_proj is fractional_q4 (.weight_packed), whereas k_proj, lm_head, embed_tokens are dense (.weight).
+    const idx_json =
+        \\{"metadata":{},"weight_map":{
+        \\  "model.language_model.embed_tokens.weight":"model-00001.safetensors",
+        \\  "lm_head.weight":"model-00001.safetensors",
+        \\  "model.language_model.layers.0.input_layernorm.weight":"model-00001.safetensors",
+        \\  "model.language_model.layers.0.self_attn.q_proj.weight_packed":"model-00001.safetensors",
+        \\  "model.language_model.layers.0.self_attn.k_proj.weight":"model-00001.safetensors",
+        \\  "model.language_model.layers.0.self_attn.v_proj.weight_packed":"model-00001.safetensors",
+        \\  "model.language_model.layers.0.self_attn.gate_proj.weight_packed":"model-00001.safetensors",
+        \\  "model.language_model.layers.0.self_attn.o_proj.weight_packed":"model-00001.safetensors",
+        \\  "model.language_model.layers.0.mlp.gate_proj.weight_packed":"model-00001.safetensors",
+        \\  "model.language_model.layers.0.mlp.up_proj.weight_packed":"model-00001.safetensors",
+        \\  "model.language_model.layers.0.mlp.down_proj.weight_packed":"model-00001.safetensors"
+        \\}}
+    ;
+    try tmp.dir.writeFile(io, .{ .sub_path = "model.safetensors.index.json", .data = idx_json });
+
+    const dir_path = try std.fmt.allocPrint(alloc, ".zig-cache/tmp/{s}", .{&tmp.sub_path});
+    defer alloc.free(dir_path);
+
+    const vram = try readVramInfo(alloc, io, dir_path);
+    try std.testing.expectEqual(model_config.QuantFormat.fractional_q4, vram.mc.quant_format);
+    // embed_tokens is unquantized [64, 256] f16 + 64B align (not fq4!)
+    try std.testing.expectEqual(@as(u64, 64 * 256 * 2 + 64), vram.embed_bytes_est);
+    // Dense lm_head [64, 256] and dense k_proj [256, 256] must exceed all-fq4 estimate.
+    const all_fq4 = types.estimateWeightsVramBytes(&vram.mc, false);
+    try std.testing.expect(vram.weights_dev_embed_bytes > all_fq4);
 }

@@ -1590,6 +1590,14 @@ fn appendQuantCodecWrappers(
             \\    hix2_kir::{s}_gemv_a8_grouped_impl<{s}, 2u>(args);
             \\}}
             \\
+            \\
+        , .{
+            prefix, c.suffix, arg_prefix, prefix, c.sym,
+            prefix, c.suffix, arg_prefix, prefix, c.sym,
+            prefix, c.suffix, arg_prefix, prefix, c.sym,
+            prefix, c.suffix, arg_prefix, prefix, c.sym,
+        });
+        try appendFmt(buf, allocator,
             \\extern "C" __global__ __launch_bounds__(128, 2)
             \\void hix2_{s}_{s}_gemm_a8(Hix2{s}GemmA8Args args) {{
             \\    hix2_kir::{s}_gemm_a8_impl<{s}, false>(args);
@@ -1600,10 +1608,18 @@ fn appendQuantCodecWrappers(
             \\    hix2_kir::{s}_gemm_a8_impl<{s}, true>(args);
             \\}}
             \\
+            \\extern "C" __global__ __launch_bounds__(128, 2)
+            \\void hix2_{s}_{s}_gemm_a8_bm16(Hix2{s}GemmA8Args args) {{
+            \\    hix2_kir::{s}_gemm_a8_impl<{s}, false, 16u>(args);
+            \\}}
+            \\
+            \\extern "C" __global__ __launch_bounds__(128, 2)
+            \\void hix2_{s}_{s}_gemm_a8_bm16_splitk(Hix2{s}GemmA8Args args) {{
+            \\    hix2_kir::{s}_gemm_a8_impl<{s}, true, 16u>(args);
+            \\}}
+            \\
             \\
         , .{
-            prefix, c.suffix, arg_prefix, prefix, c.sym,
-            prefix, c.suffix, arg_prefix, prefix, c.sym,
             prefix, c.suffix, arg_prefix, prefix, c.sym,
             prefix, c.suffix, arg_prefix, prefix, c.sym,
             prefix, c.suffix, arg_prefix, prefix, c.sym,

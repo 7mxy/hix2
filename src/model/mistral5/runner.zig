@@ -350,9 +350,8 @@ fn resolveFastCid(
     eb: anytype,
     comptime is_w1: bool,
     m5_cid18_gemv: bool,
-    is_rdna2: bool,
 ) Hi2FastCid {
-    if (!m5_cid18_gemv or !is_rdna2) return .none;
+    if (!m5_cid18_gemv) return .none;
     if (@hasField(@TypeOf(eb), if (is_w1) "w1_uniform_soa_cid" else "w2_uniform_soa_cid")) {
         const ucid_opt = @field(eb, if (is_w1) "w1_uniform_soa_cid" else "w2_uniform_soa_cid");
         if (ucid_opt) |ucid| {
@@ -481,13 +480,14 @@ fn planHi2MoeKernelsEx(
     avail: Hi2MoeKernelAvail,
     m_tokens: u32,
 ) Hi2MoeKernelPlan {
-    const raw_w1 = resolveFastCid(eb, true, m5_cid18_gemv, is_rdna2);
-    const raw_w2 = resolveFastCid(eb, false, m5_cid18_gemv, is_rdna2);
-    const raw_w1_bm = resolveFastCid(eb, true, true, is_rdna2);
-    const raw_w2_bm = resolveFastCid(eb, false, true, is_rdna2);
+    _ = is_rdna2;
+    const raw_w1 = resolveFastCid(eb, true, m5_cid18_gemv);
+    const raw_w2 = resolveFastCid(eb, false, m5_cid18_gemv);
+    const raw_w1_bm = resolveFastCid(eb, true, true);
+    const raw_w2_bm = resolveFastCid(eb, false, true);
     const w1_fast: Hi2FastCid = if (avail.hasGrouped(raw_w1)) raw_w1 else .none;
     const w2_fast: Hi2FastCid = if (avail.hasGrouped(raw_w2)) raw_w2 else .none;
-    const can_bn128 = is_rdna2 and m_tokens >= 512 and
+    const can_bn128 = m_tokens >= 512 and
         avail.hasBm64(raw_w1_bm) and avail.hasBm64(raw_w2_bm) and
         eb.w1_rows_local >= 128 and (eb.w1_rows_local & 127) == 0 and
         eb.w2_rows >= 128 and (eb.w2_rows & 127) == 0;
@@ -1361,6 +1361,7 @@ pub const Runner = struct {
     }
 
     fn submitF16Mat(self: *Runner, rk: *RankState, m: types.F16Mat, x_va: u64, out_va: u64, m_tokens: u32, out_f32: bool) !void {
+        if (m_tokens == 0 or m.rows == 0) return;
         const use_tiled_dense = (m_tokens > 8) and (m.rows >= 32) and ((m.cols & 7) == 0);
         if (!use_tiled_dense) {
             const spec = arch_spec.specForGfxTarget(self.device.gfxTarget(rk.dev_idx));
@@ -1382,7 +1383,7 @@ pub const Runner = struct {
             if (can_smalln) {
                 try self.submitKernel(rk, rk.k.dense_gemv_smalln, .{ m.rows, (m_tokens + 7) / 8, 1 }, .{ 512, 1, 1 }, &ga);
             } else if (m_tokens <= 1 and m.rows < 512) {
-                try self.submitKernel(rk, rk.k.dense_gemv, .{ (m.rows + 1) / 2, 1, 1 }, .{ 64, 1, 1 }, &ga);
+                try self.submitKernel(rk, rk.k.dense_gemv, .{ (m.rows + 1) / 2, m_tokens, 1 }, .{ 64, 1, 1 }, &ga);
             } else {
                 const gx: u32 = (m.rows + 3) / 4;
                 const gy: u32 = (m_tokens + 7) / 8;
@@ -1463,7 +1464,7 @@ pub const Runner = struct {
                     };
                     const v6_soa = (hm.desc0.flags & abi.HIX2_HI2V6_FLAG_SOA) != 0;
                     const no_cb3 = (hm.desc0.flags & abi.HIX2_HI2V6_FLAG_HAS_CB3) == 0;
-                    const fast_cid: Hi2FastCid = if (self.m5_cid18_gemv and rk.is_rdna2 and v6_soa and no_cb3) switch (hm.desc0.uniform_cid) {
+                    const fast_cid: Hi2FastCid = if (self.m5_cid18_gemv and v6_soa and no_cb3) switch (hm.desc0.uniform_cid) {
                         18 => .cid18,
                         2 => .cid2,
                         5 => .cid5,
@@ -1475,7 +1476,7 @@ pub const Runner = struct {
                         .cid5 => if (m_tokens <= 4) rk.k.v6_gemv_a8_cid5_soa_m4 else rk.k.v6_gemv_a8_cid5_soa_m8,
                         .none => null,
                     };
-                    const can_plain8_soa = self.m5_plain8_gemv and rk.is_rdna2 and v6_soa and no_cb3 and
+                    const can_plain8_soa = self.m5_plain8_gemv and v6_soa and no_cb3 and
                         (hm.desc0.uniform_cid == 23) and
                         rk.k.v6_gemv_a8_plain8_soa_m4 != null and
                         rk.k.v6_gemv_a8_plain8_soa_m8 != null;
@@ -1515,8 +1516,8 @@ pub const Runner = struct {
                 const use_bm64 = m_tokens >= 32;
                 const is_soa = (hm.desc0.flags & abi.HIX2_HI2V6_FLAG_SOA) != 0;
                 const no_cb3 = (hm.desc0.flags & abi.HIX2_HI2V6_FLAG_HAS_CB3) == 0;
-                const is_plain8_bn128 = rk.is_rdna2 and is_soa and (hm.desc0.uniform_cid == 23) and hm.rows >= 128 and (hm.rows & 127) == 0;
-                const bm64_fast_k: ?hal.KernelDesc = if (use_bm64 and rk.is_rdna2 and is_soa and no_cb3 and hm.rows >= 128 and (hm.rows & 127) == 0)
+                const is_plain8_bn128 = (rk.is_rdna2 or m_tokens >= 17) and is_soa and (hm.desc0.uniform_cid == 23) and hm.rows >= 128 and (hm.rows & 127) == 0;
+                const bm64_fast_k: ?hal.KernelDesc = if (use_bm64 and is_soa and no_cb3 and hm.rows >= 128 and (hm.rows & 127) == 0)
                     switch (hm.desc0.uniform_cid) {
                         23 => rk.k.v6_gemm_a8_bm64_bn128_plain8,
                         2 => rk.k.v6_gemm_a8_bm64_bn128_cid2,
@@ -4477,6 +4478,17 @@ test "mistral5 cid2 and cid5 uniform and mixed expert bank kernel planning" {
     try std.testing.expectEqual(Hi2FastCid.cid2, p_c5_c2.w2_bm_cid);
     try std.testing.expect(p_c5_c2.use_bn128);
     try std.testing.expect(!p_c5_c2.use_cid18_bn128);
+
+    // Non-RDNA2 targets (e.g. RDNA3/gfx1100) also enable fast SoA decode and bn128 prefill paths.
+    const p_rdna3 = planHi2MoeKernelsEx(MockBankEx{
+        .w1_uniform_soa_cid = weights.hi2V6UniformSoaNoCb3Cid(&.{ d_cid5, d_cid5 }),
+        .w2_uniform_soa_cid = weights.hi2V6UniformSoaNoCb3Cid(&.{ d_cid2, d_cid2 }),
+    }, true, false, full_avail, 512);
+    try std.testing.expectEqual(Hi2FastCid.cid5, p_rdna3.w1_fast_cid);
+    try std.testing.expectEqual(Hi2FastCid.cid2, p_rdna3.w2_fast_cid);
+    try std.testing.expectEqual(Hi2FastCid.cid5, p_rdna3.w1_bm_cid);
+    try std.testing.expectEqual(Hi2FastCid.cid2, p_rdna3.w2_bm_cid);
+    try std.testing.expect(p_rdna3.use_bn128);
 
     // GEMV toggle disabled (HIX2_M5_CID18_GEMV=0) still preserves w*_bm_cid when BN128 prefill is enabled.
     const p_nogemv = planHi2MoeKernelsEx(MockBankEx{

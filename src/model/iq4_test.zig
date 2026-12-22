@@ -24,6 +24,8 @@ const KindKernels = struct {
     gemv_a8_cta_sk4_grouped: hal.KernelDesc,
     gemm_a8: hal.KernelDesc,
     gemm_a8_splitk: hal.KernelDesc,
+    gemm_a8_bm16: hal.KernelDesc,
+    gemm_a8_bm16_splitk: hal.KernelDesc,
 };
 
 const GgmlKernels = struct {
@@ -70,6 +72,10 @@ fn loadGgmlKernels(
         res.by_kind[i].gemm_a8 = try device.getKernel(mod, k_gemm);
         const k_gemm_sk = try bufPrintZ(&buf, "hix2_ggml_{s}_gemm_a8_splitk", .{sfx});
         res.by_kind[i].gemm_a8_splitk = try device.getKernel(mod, k_gemm_sk);
+        const k_gemm_bm16 = try bufPrintZ(&buf, "hix2_ggml_{s}_gemm_a8_bm16", .{sfx});
+        res.by_kind[i].gemm_a8_bm16 = try device.getKernel(mod, k_gemm_bm16);
+        const k_gemm_bm16_sk = try bufPrintZ(&buf, "hix2_ggml_{s}_gemm_a8_bm16_splitk", .{sfx});
+        res.by_kind[i].gemm_a8_bm16_splitk = try device.getKernel(mod, k_gemm_bm16_sk);
     }
     return res;
 }
@@ -363,7 +369,9 @@ fn testMatmulCase(
 
     if (use_gemm) {
         const split_k = split_k_or_sk4;
-        const gx: u32 = (m_tokens + 31) / 32;
+        const use_bm16 = (m_tokens <= 16);
+        const gx: u32 = if (use_bm16) (m_tokens + 15) / 16 else (m_tokens + 31) / 32;
+        const gy: u32 = if (use_bm16) (r_total + 127) / 128 else g_r;
         if (split_k > 1) {
             const partial_dev = try arena.alloc(@as(usize, split_k) * m_tokens * r_total * @sizeOf(f32), 256);
             const g_args = abi.Hix2GgmlGemmA8Args{
@@ -382,7 +390,7 @@ fn testMatmulCase(
                 .out_f32 = 1,
                 .split_k = split_k,
             };
-            try device.submitKernel(q, kk.gemm_a8_splitk, .{ gx, g_r, split_k }, .{ 128, 1, 1 }, 0, std.mem.asBytes(&g_args), null);
+            try device.submitKernel(q, if (use_bm16) kk.gemm_a8_bm16_splitk else kk.gemm_a8_splitk, .{ gx, gy, split_k }, .{ 128, 1, 1 }, 0, std.mem.asBytes(&g_args), null);
             const r_args = abi.Hix2V5SplitKReduceArgs{
                 .partial_va = partial_dev.va,
                 .row_scale_va = 0,
@@ -413,7 +421,7 @@ fn testMatmulCase(
                 .out_f32 = @intFromBool(out_f32),
                 .split_k = 0,
             };
-            try device.submitKernel(q, kk.gemm_a8, .{ gx, g_r, 1 }, .{ 128, 1, 1 }, 0, std.mem.asBytes(&g_args), sig);
+            try device.submitKernel(q, if (use_bm16) kk.gemm_a8_bm16 else kk.gemm_a8, .{ gx, gy, 1 }, .{ 128, 1, 1 }, 0, std.mem.asBytes(&g_args), sig);
         }
     } else {
         const d_args = abi.Hix2GgmlGemvA8Args{
@@ -793,6 +801,7 @@ pub fn runTestIq4(
         try testMatmulCase(allocator, device, q, sig, k, &arena, kind, 77, 256, 3, true, false, 1, sbase + 2, kind.name(), out);
         try testMatmulCase(allocator, device, q, sig, k, &arena, kind, 128, 512, 2, false, false, 2, sbase + 3, kind.name(), out);
         try testMatmulCase(allocator, device, q, sig, k, &arena, kind, 256, 512, 16, false, true, 1, sbase + 4, kind.name(), out);
+        try testMatmulCase(allocator, device, q, sig, k, &arena, kind, 300, 512, 16, false, true, 1, sbase + 7, kind.name(), out);
         try testMatmulCase(allocator, device, q, sig, k, &arena, kind, 197, 512, 33, true, true, 1, sbase + 5, kind.name(), out);
         try testMatmulCase(allocator, device, q, sig, k, &arena, kind, 128, 512, 16, false, true, 2, sbase + 6, kind.name(), out);
         try testMoeSuiteForKind(allocator, device, q, sig, k, &arena, kind, out);

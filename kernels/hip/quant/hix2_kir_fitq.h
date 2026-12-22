@@ -1021,8 +1021,10 @@ __device__ __forceinline__ void fitq_gemv_a8_grouped_impl(const Hix2FitqGemvA8Gr
     }
 }
 
-template <uint32_t CodeId, bool SplitK>
+template <uint32_t CodeId, bool SplitK, uint32_t BM = 32u>
 __device__ __forceinline__ void fitq_gemm_a8_impl(const Hix2FitqGemmA8Args& args) {
+    static_assert(BM == 16u || BM == 32u, "fitq_gemm_a8_impl requires BM in {16, 32}");
+    constexpr uint32_t BN = (BM == 16u) ? 128u : 64u;
     const uint32_t split_k = SplitK ? ((args.split_k > 1u) ? args.split_k : 1u) : 1u;
     const uint32_t z = SplitK ? static_cast<uint32_t>(blockIdx.z) : 0u;
     if (SplitK && z >= split_k) return;
@@ -1040,34 +1042,35 @@ __device__ __forceinline__ void fitq_gemm_a8_impl(const Hix2FitqGemmA8Args& args
         start = static_cast<uint32_t>(ci.start);
         count = static_cast<uint32_t>(ci.count);
         if (count == 0u) return;
-        if (count > 32u) count = 32u;
+        if (count > BM) count = BM;
     } else {
         uint32_t bm = static_cast<uint32_t>(blockIdx.x);
-        const uint32_t ntm = (args.pairs + 31u) >> 5;
+        const uint32_t ntm = (BM == 16u) ? ((args.pairs + 15u) >> 4) : ((args.pairs + 31u) >> 5);
         const uint32_t ntn = static_cast<uint32_t>(gridDim.y);
         kir_rasterize_2d_serpentine<kTargetArch.default_rast_m(8, 4)>(bm, rt, ntm, ntn);
-        const uint32_t m0 = bm * 32u;
+        const uint32_t m0 = bm * BM;
         if (m0 >= args.pairs) return;
         start = m0;
         const uint32_t rem = args.pairs - m0;
-        count = (rem < 32u) ? rem : 32u;
+        count = (rem < BM) ? rem : BM;
     }
 
     G_CPTR(Hix2FitqDesc) desc = reinterpret_cast<G_CPTR(Hix2FitqDesc)>(args.descs_va) + eid;
     if (desc->code != CodeId) return;
-    if (rt >= ((desc->r_total + 63u) >> 6)) return;
+    const uint32_t n_rt_cta = (BM == 16u) ? ((desc->r_total + 127u) >> 7) : ((desc->r_total + 63u) >> 6);
+    if (rt >= n_rt_cta) return;
 
-    __shared__ __attribute__((aligned(16))) uint32_t x_lds[32][20];
-    __shared__ float x_sc_lds[32];
-    __shared__ int32_t x_sum_lds[32];
-    __shared__ uint32_t out_pid_lds[32];
-    __shared__ uint32_t src_row_lds[32];
+    __shared__ __attribute__((aligned(16))) uint32_t x_lds[2][BM][20];
+    __shared__ float x_sc_lds[BM];
+    __shared__ int32_t x_sum_lds[BM];
+    __shared__ uint32_t out_pid_lds[BM];
+    __shared__ uint32_t src_row_lds[BM];
 
     const uint32_t tid = static_cast<uint32_t>(threadIdx.x);
     const uint32_t wave = tid >> 5;
     const uint32_t lane = tid & 31u;
 
-    if (tid < 32u) {
+    if (tid < BM) {
         if (tid < count) {
             const uint32_t pid = is_moe
                 ? reinterpret_cast<G_CPTR(uint32_t)>(args.sorted_ids_va)[start + tid]
@@ -1095,13 +1098,13 @@ __device__ __forceinline__ void fitq_gemm_a8_impl(const Hix2FitqGemmA8Args& args
     G_CPTR(uint32_t) qdata_u32 = reinterpret_cast<G_CPTR(uint32_t)>(desc->qdata_va);
     G_CPTR(uint32_t) xi_base = reinterpret_cast<G_CPTR(uint32_t)>(args.x_i8_va);
 
-    const uint32_t wm = wave >> 1; // 0..1 (16 tokens)
-    const uint32_t wn = wave & 1u; // 0..1 (32 rows)
+    const uint32_t wm = (BM == 16u) ? 0u : (wave >> 1);
+    const uint32_t wn = (BM == 16u) ? wave : (wave & 1u);
     const uint32_t half_base = lane & 16u;
     const uint32_t r = lane & 15u;
     const uint32_t m_wave_off = wm * 16u;
     const uint32_t n_rt_16 = desc->r_total >> 4;
-    const uint32_t tile_r = rt * 4u + wn * 2u + (lane >> 4);
+    const uint32_t tile_r = (BM == 16u) ? (rt * 8u + wn * 2u + (lane >> 4)) : (rt * 4u + wn * 2u + (lane >> 4));
     const bool tile_valid = (tile_r < n_rt_16);
     const FitqLanePlan plan = fitq_make_lane_plan<CodeId>(r, half_base);
 
@@ -1113,23 +1116,36 @@ __device__ __forceinline__ void fitq_gemm_a8_impl(const Hix2FitqGemmA8Args& args
     int32_t acc[16] = {0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0};
 #endif
 
-    for (uint32_t kt0 = kt_begin; kt0 < kt_end; kt0 += 4u) {
-        const uint32_t n_kt_step = ((kt_end - kt0) < 4u) ? (kt_end - kt0) : 4u;
-        const uint32_t n_kw_step = n_kt_step * 4u;
-        // 128 threads load 32 tokens x 16 uint32 words = 512 words (4 words/thread).
+    auto load_x_stage = [&](uint32_t st, uint32_t kt_base) {
+        const uint32_t n_kt = ((kt_end - kt_base) < 4u) ? (kt_end - kt_base) : 4u;
+        const uint32_t n_kw = n_kt * 4u;
+        constexpr int REPS = (BM == 16u) ? 2 : 4;
         #pragma unroll
-        for (int rep = 0; rep < 4; ++rep) {
+        for (int rep = 0; rep < REPS; ++rep) {
             const uint32_t idx = tid + static_cast<uint32_t>(rep) * 128u;
             const uint32_t tm = idx >> 4;
             const uint32_t kw = idx & 15u;
-            if (tm < count && kw < n_kw_step) {
+            if (tm < count && kw < n_kw) {
                 const uint32_t sr = src_row_lds[tm];
-                x_lds[tm][kw] = xi_base[static_cast<uint64_t>(sr) * k_words + static_cast<uint64_t>(kt0) * 4u + kw];
+                x_lds[st][tm][kw] = xi_base[static_cast<uint64_t>(sr) * k_words + static_cast<uint64_t>(kt_base) * 4u + kw];
             } else {
-                x_lds[tm][kw] = 0u;
+                x_lds[st][tm][kw] = 0u;
             }
         }
+    };
+
+    uint32_t st = 0u;
+    if (kt_begin < kt_end) {
+        load_x_stage(0u, kt_begin);
         __syncthreads();
+    }
+    for (uint32_t kt0 = kt_begin; kt0 < kt_end; kt0 += 4u) {
+        const uint32_t n_kt_step = ((kt_end - kt0) < 4u) ? (kt_end - kt0) : 4u;
+        const uint32_t next_kt0 = kt0 + 4u;
+        const uint32_t next_st = st ^ 1u;
+        if (next_kt0 < kt_end) {
+            load_x_stage(next_st, next_kt0);
+        }
 
         for (uint32_t kt_loc = 0u; kt_loc < n_kt_step; ++kt_loc) {
             uint32_t q[4] = {0u, 0u, 0u, 0u};
@@ -1140,20 +1156,23 @@ __device__ __forceinline__ void fitq_gemm_a8_impl(const Hix2FitqGemmA8Args& args
 #if defined(HIX2_RDNA3)
             hix2_i32x4 b_lo, b_hi;
             hix2_wmma_split32_i8(q, lane, b_lo, b_hi);
-            const uint4 av = *reinterpret_cast<const uint4*>(&x_lds[m_wave_off + l16][kt_loc * 4u]);
+            const uint4 av = *reinterpret_cast<const uint4*>(&x_lds[st][m_wave_off + l16][kt_loc * 4u]);
             const hix2_i32x4 a = {static_cast<int>(av.x), static_cast<int>(av.y), static_cast<int>(av.z), static_cast<int>(av.w)};
             c_lo = hix2_wmma_i32_s8(a, b_lo, c_lo);
             c_hi = hix2_wmma_i32_s8(a, b_hi, c_hi);
 #else
             #pragma unroll
             for (int tm = 0; tm < 16; ++tm) {
-                const uint4 xv = *reinterpret_cast<const uint4*>(&x_lds[m_wave_off + tm][kt_loc * 4u]);
+                const uint4 xv = *reinterpret_cast<const uint4*>(&x_lds[st][m_wave_off + tm][kt_loc * 4u]);
                 acc[tm] += fitq_dot16_u4(q, xv);
                 if ((tm & 1) == 1) __builtin_amdgcn_sched_barrier(0);
             }
 #endif
         }
-        __syncthreads();
+        if (next_kt0 < kt_end) {
+            __syncthreads();
+            st = next_st;
+        }
     }
 
     G_CPTR(float) eff_sc_ptr = reinterpret_cast<G_CPTR(float)>(desc->eff_scale_va);
@@ -1165,7 +1184,7 @@ __device__ __forceinline__ void fitq_gemm_a8_impl(const Hix2FitqGemmA8Args& args
         : ((args.out_stride < desc->r_total) ? args.out_stride : desc->r_total);
 
 #if defined(HIX2_RDNA3)
-    const uint32_t col_lo = rt * 64u + wn * 32u + static_cast<uint32_t>(hix2_wmma_col(static_cast<int>(lane)));
+    const uint32_t col_lo = rt * BN + wn * 32u + static_cast<uint32_t>(hix2_wmma_col(static_cast<int>(lane)));
     const uint32_t col_hi = col_lo + 16u;
     const bool store_lo = (col_lo < max_col);
     const bool store_hi = (col_hi < max_col);

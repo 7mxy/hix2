@@ -78,6 +78,7 @@ pub const Kernels = struct {
     attn_split: hal.KernelDesc,
     attn_combine: hal.KernelDesc,
     attn_tiled: hal.KernelDesc,
+    attn_tiled_split: hal.KernelDesc,
     mlp_swiglu_gemm: ?hal.KernelDesc,
     decode_mega_b1: ?hal.KernelDesc,
     decode_mega_b4: ?hal.KernelDesc,
@@ -139,6 +140,7 @@ pub fn loadKernels(allocator: std.mem.Allocator, io: std.Io, device: hal.DeviceH
         .attn_split = try device.getKernel(blk, "hix2_lfm3_attn_split_f16"),
         .attn_combine = try device.getKernel(blk, "hix2_lfm3_attn_combine_f16"),
         .attn_tiled = try device.getKernel(blk, "hix2_lfm3_attn_tiled_f16"),
+        .attn_tiled_split = try device.getKernel(blk, "hix2_lfm3_attn_tiled_split_f16"),
         .mlp_swiglu_gemm = try loadOptionalGpuKernel(device, blk, "hix2_lfm3_mlp_swiglu_gemm_64x64"),
         .decode_mega_b1 = try loadOptionalGpuKernel(device, blk, "hix2_lfm3_decode_mega_b1_f16"),
         .decode_mega_b4 = try loadOptionalGpuKernel(device, blk, "hix2_lfm3_decode_mega_b4_f16"),
@@ -161,12 +163,13 @@ pub fn loadKernels(allocator: std.mem.Allocator, io: std.Io, device: hal.DeviceH
 pub const prefill_min_m: u32 = 8;
 pub const gemm_min_m: u32 = 17;
 
-pub const max_attn_splits: u32 = 16;
+pub const max_attn_splits: u32 = 32;
+pub const tiled_split_max_m: u32 = 64;
 const attn_split_keys: u32 = 256;
 const gemm_partial_bytes: usize = 8 * 1024 * 1024;
 const mega_max_ctas: u32 = 512;
 
-fn computeLfm3AttnSplits(device: hal.DeviceHAL, dev_idx: u32, m_tokens: u32, span: u32) u32 {
+fn computeLfm3AttnSplits(device: hal.DeviceHAL, dev_idx: u32, m_tokens: u32, span: u32, br: u32, target_waves: u32) u32 {
     const spec = arch_spec.specForGfxTarget(device.gfxTarget(dev_idx));
     const cu_count = prefill_heuristics.cuCount(device, dev_idx);
     const kv_bytes_per_key: u64 = 2 * @as(u64, C.n_kv) * @as(u64, C.head_dim) * @sizeOf(u16);
@@ -174,13 +177,13 @@ fn computeLfm3AttnSplits(device: hal.DeviceHAL, dev_idx: u32, m_tokens: u32, spa
         spec,
         cu_count,
         m_tokens,
-        1,
+        br,
         C.n_kv,
         span,
         attn_split_keys,
         1,
         max_attn_splits,
-        1,
+        target_waves,
         kv_bytes_per_key,
     );
 }
@@ -191,7 +194,7 @@ pub fn attnPartialBytes(m: u32, n_q: u32, head_dim: u32) usize {
 }
 
 fn megaAttnPartialBytes(max_batch: u32) usize {
-    return @max(attnPartialBytes(@max(prefill_min_m, max_batch), C.n_q, C.head_dim), @as(usize, 128) * C.n_q * (C.head_dim + 2) * 4);
+    return @max(attnPartialBytes(@max(tiled_split_max_m, max_batch), C.n_q, C.head_dim), @as(usize, 128) * C.n_q * (C.head_dim + 2) * 4);
 }
 
 /// Attention launch. Prefill-sized batches of head_dim 128 GQA (32 % group == 0) run the tiled kernel; everything
@@ -213,14 +216,25 @@ fn launchAttnImpl(
 ) !void {
     var a = args;
     const group = a.n_q / a.n_kv;
-    if (a.m_tokens >= prefill_min_m and a.head_dim == 128 and group != 0 and 32 % group == 0) {
-        const bq = 32 / group;
-        try device.submitKernelEx(q, k.attn_tiled, .{ (a.m_tokens + bq - 1) / bq, a.n_kv, 1 }, .{ 128, 1, 1 }, 0, std.mem.asBytes(&a), sig, opts);
-        return;
-    }
     const ctx = a.start_pos + a.m_tokens;
     const span = if (a.window != 0) @min(ctx, a.window) else ctx;
-    a.n_splits = computeLfm3AttnSplits(device, q.dev_idx, a.m_tokens, span);
+    if (a.m_tokens >= prefill_min_m and a.head_dim == 128 and group != 0 and 32 % group == 0) {
+        const bq = 32 / group;
+        a.n_splits = if (a.partial_va != 0 and a.m_tokens <= tiled_split_max_m)
+            computeLfm3AttnSplits(device, q.dev_idx, a.m_tokens, span, bq, 3)
+        else
+            1;
+        if (a.n_splits > 1) {
+            try device.submitKernelEx(q, k.attn_tiled_split, .{ (a.m_tokens + bq - 1) / bq, a.n_kv, a.n_splits }, .{ 128, 1, 1 }, 0, std.mem.asBytes(&a), null, lfm3_pipe);
+            if (graph_opt) |g| try g.recordPatch(0, @offsetOf(abi.Hix2Lfm3AttnArgs, "start_pos"), .pos_u32);
+            try device.submitKernelEx(q, k.attn_combine, .{ a.m_tokens, a.n_q, 1 }, .{ 32, 1, 1 }, 0, std.mem.asBytes(&a), sig, opts);
+        } else {
+            try device.submitKernelEx(q, k.attn_tiled, .{ (a.m_tokens + bq - 1) / bq, a.n_kv, 1 }, .{ 128, 1, 1 }, 0, std.mem.asBytes(&a), sig, opts);
+            if (graph_opt) |g| try g.recordPatch(0, @offsetOf(abi.Hix2Lfm3AttnArgs, "start_pos"), .pos_u32);
+        }
+        return;
+    }
+    a.n_splits = computeLfm3AttnSplits(device, q.dev_idx, a.m_tokens, span, 1, 1);
     if (a.n_splits == 1) {
         a.partial_va = 0;
         try device.submitKernelEx(q, k.attn_split, .{ 1, a.n_kv, a.m_tokens }, .{ 32 * group, 1, 1 }, 0, std.mem.asBytes(&a), sig, opts);
@@ -1314,7 +1328,7 @@ pub const Runner = struct {
             };
             try self.submit(self.k.qk_prep, .{ n, C.n_q + 2 * C.n_kv, 1 }, .{ 32, 1, 1 }, &pa);
             const span = if (sliding) @min(self.batch_max_ctx, C.sliding_window) else self.batch_max_ctx;
-            const n_splits = computeLfm3AttnSplits(self.device, self.q.dev_idx, n, span);
+            const n_splits = computeLfm3AttnSplits(self.device, self.q.dev_idx, n, span, 1, 1);
             const aa = abi.Hix2Lfm3AttnArgs{
                 .q_va = self.qo,
                 .k_cache_va = 0,
@@ -1637,9 +1651,9 @@ pub const Runner = struct {
             const r0 = refs[0];
             first_capture_pos[0] = r0.start_pos;
             const ctx = r0.start_pos + 1;
-            const full_splits = computeLfm3AttnSplits(self.device, self.q.dev_idx, 1, ctx);
+            const full_splits = computeLfm3AttnSplits(self.device, self.q.dev_idx, 1, ctx, 1, 1);
             const sl_span = @min(ctx, C.sliding_window);
-            const sliding_splits = computeLfm3AttnSplits(self.device, self.q.dev_idx, 1, sl_span);
+            const sliding_splits = computeLfm3AttnSplits(self.device, self.q.dev_idx, 1, sl_span, 1, 1);
             const gkey = Lfm3GraphKey{
                 .block_table = r0.st.block_table,
                 .conv_all_va = r0.st.conv_all.va,

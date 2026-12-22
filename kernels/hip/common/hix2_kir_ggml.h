@@ -494,9 +494,11 @@ __device__ __forceinline__ void ggml_gemv_a8_grouped_impl(const Hix2GgmlGemvA8Gr
     }
 }
 
-template <uint32_t Kind, bool SplitK>
+template <uint32_t Kind, bool SplitK, uint32_t BM = 32u>
 __device__ __forceinline__ void ggml_gemm_a8_impl(const Hix2GgmlGemmA8Args& args) {
+    static_assert(BM == 16u || BM == 32u, "ggml_gemm_a8_impl requires BM in {16, 32}");
     constexpr uint32_t SB = GgmlTrait<Kind>::sb_per_blk;
+    constexpr uint32_t BN = (BM == 16u) ? 128u : 64u;
     const uint32_t split_k = SplitK ? ((args.split_k > 1u) ? args.split_k : 1u) : 1u;
     const uint32_t z = SplitK ? static_cast<uint32_t>(blockIdx.z) : 0u;
     if (SplitK && z >= split_k) return;
@@ -514,34 +516,40 @@ __device__ __forceinline__ void ggml_gemm_a8_impl(const Hix2GgmlGemmA8Args& args
         start = static_cast<uint32_t>(ci.start);
         count = static_cast<uint32_t>(ci.count);
         if (count == 0u) return;
-        if (count > 32u) count = 32u;
+        if (count > BM) count = BM;
     } else {
         uint32_t bm = static_cast<uint32_t>(blockIdx.x);
-        const uint32_t ntm = (args.pairs + 31u) >> 5;
+        const uint32_t ntm = (BM == 16u) ? ((args.pairs + 15u) >> 4) : ((args.pairs + 31u) >> 5);
         const uint32_t ntn = static_cast<uint32_t>(gridDim.y);
         kir_rasterize_2d_serpentine<kTargetArch.default_rast_m(8, 4)>(bm, rt, ntm, ntn);
-        const uint32_t m0 = bm * 32u;
+        const uint32_t m0 = bm * BM;
         if (m0 >= args.pairs) return;
         start = m0;
         const uint32_t rem = args.pairs - m0;
-        count = (rem < 32u) ? rem : 32u;
+        count = (rem < BM) ? rem : BM;
     }
 
     G_CPTR(Hix2GgmlDesc) desc = reinterpret_cast<G_CPTR(Hix2GgmlDesc)>(args.descs_va) + eid;
     const uint32_t n_rt = desc->r_total / HIX2_GGML_R_GROUP;
-    if (rt >= n_rt) return;
+    const uint32_t n_rt_cta = (BM == 16u) ? ((n_rt + 1u) >> 1) : n_rt;
+    if (rt >= n_rt_cta) return;
 
-    __shared__ __attribute__((aligned(16))) uint32_t x_lds[32][12];
-    __shared__ float x_sc_lds[32];
-    __shared__ float x_sum_lds[32];
-    __shared__ uint32_t out_pid_lds[32];
-    __shared__ uint32_t src_row_lds[32];
+#if defined(HIX2_RDNA3)
+    constexpr uint32_t STAGES = 2u;
+#else
+    constexpr uint32_t STAGES = 1u;
+#endif
+    __shared__ __attribute__((aligned(16))) uint32_t x_lds[STAGES][BM][12];
+    __shared__ float x_sc_lds[STAGES][BM];
+    __shared__ float x_sum_lds[STAGES][BM];
+    __shared__ uint32_t out_pid_lds[BM];
+    __shared__ uint32_t src_row_lds[BM];
 
     const uint32_t tid = static_cast<uint32_t>(threadIdx.x);
     const uint32_t wave = tid >> 5;
     const uint32_t lane = tid & 31u;
 
-    if (tid < 32u) {
+    if (tid < BM) {
         if (tid < count) {
             const uint32_t pid = is_moe
                 ? reinterpret_cast<G_CPTR(uint32_t)>(args.sorted_ids_va)[start + tid]
@@ -573,9 +581,11 @@ __device__ __forceinline__ void ggml_gemm_a8_impl(const Hix2GgmlGemmA8Args& args
         ? reinterpret_cast<G_CPTR(float)>(args.x_sum_va)
         : nullptr;
 
-    const uint32_t wm = wave >> 1;      // 0..1 (16 tokens per half-CTA)
-    const uint32_t wn = wave & 1u;      // 0..1 (32 rows per half-CTA)
-    const uint32_t r64 = wn * 32u + lane;
+    const uint32_t wm = (BM == 16u) ? 0u : (wave >> 1);
+    const uint32_t wn = (BM == 16u) ? wave : (wave & 1u);
+    const uint32_t rg = (BM == 16u) ? (rt * 2u + (wave >> 1)) : rt;
+    const bool rg_valid = (rg < n_rt);
+    const uint32_t r64 = (wave & 1u) * 32u + lane;
     const uint32_t m_wave_off = wm * 16u;
 
 #if defined(HIX2_RDNA3)
@@ -587,118 +597,166 @@ __device__ __forceinline__ void ggml_gemm_a8_impl(const Hix2GgmlGemmA8Args& args
                      0.0f, 0.0f, 0.0f, 0.0f, 0.0f, 0.0f, 0.0f, 0.0f};
 #endif
 
-    const uint64_t rg_blk_base = static_cast<uint64_t>(rt) * n_kb;
+    const uint64_t rg_blk_base = static_cast<uint64_t>(rg) * n_kb;
 
+    auto load_x_step = [&](uint32_t st, uint32_t k32) {
+        constexpr int REPS = (BM == 16u) ? 1 : 2;
+        #pragma unroll
+        for (int rep = 0; rep < REPS; ++rep) {
+            const uint32_t idx = tid + static_cast<uint32_t>(rep) * 128u;
+            const uint32_t tm = idx >> 3;
+            const uint32_t kw = idx & 7u;
+            if (tm < count) {
+                const uint32_t sr = src_row_lds[tm];
+                x_lds[st][tm][kw] = xi_base[static_cast<uint64_t>(sr) * k_words + static_cast<uint64_t>(k32) * 8u + kw];
+            } else {
+                x_lds[st][tm][kw] = 0u;
+            }
+        }
+        if (tid < BM) {
+            if (tid < count) {
+                const uint64_t xsb = static_cast<uint64_t>(src_row_lds[tid]) * n_k32 + k32;
+                x_sc_lds[st][tid] = xsc_base[xsb];
+                x_sum_lds[st][tid] = (xsum_base != nullptr) ? xsum_base[xsb] : 0.0f;
+            } else {
+                x_sc_lds[st][tid] = 0.0f;
+                x_sum_lds[st][tid] = 0.0f;
+            }
+        }
+    };
+
+#if defined(HIX2_RDNA3)
+    const uint32_t k32_begin = kb_begin * SB;
+    const uint32_t total_steps = (kb_end - kb_begin) * SB;
+    uint32_t st = 0u;
+    if (total_steps > 0u) {
+        load_x_step(0u, k32_begin);
+        __syncthreads();
+    }
+
+    #pragma unroll 1
+    for (uint32_t step = 0u; step < total_steps; ++step) {
+        const uint32_t kb = kb_begin + (step / SB);
+        const uint32_t ib = step % SB;
+        const uint64_t blk_idx = rg_blk_base + kb;
+        const uint32_t next_st = st ^ 1u;
+        if (step + 1u < total_steps) {
+            load_x_step(next_st, k32_begin + step + 1u);
+        }
+
+        uint32_t q_lo[4], q_hi[4];
+        float w_sc0 = 0.0f, w_sc1 = 0.0f, w_mn = 0.0f;
+        if (rg_valid) {
+            ggml_load_sub32<Kind, false>(qs_p, d32_p, d16_p, sc_p, aux_p, blk_idx, r64, ib, q_lo, q_hi, w_sc0, w_sc1, w_mn);
+        } else {
+            #pragma unroll
+            for (int j = 0; j < 4; ++j) {
+                q_lo[j] = 0u;
+                q_hi[j] = 0u;
+            }
+        }
+
+        const float w_sc0_p = hix2_shfl_xor_f32<16>(w_sc0);
+        const float w_sc0_lo = (lane < 16u) ? w_sc0 : w_sc0_p;
+        const float w_sc0_hi = (lane < 16u) ? w_sc0_p : w_sc0;
+        const float w_sc1_p = hix2_shfl_xor_f32<16>(w_sc1);
+        const float w_sc1_lo = (lane < 16u) ? w_sc1 : w_sc1_p;
+        const float w_sc1_hi = (lane < 16u) ? w_sc1_p : w_sc1;
+        const float w_mn_p = hix2_shfl_xor_f32<16>(w_mn);
+        const float w_mn_lo = (lane < 16u) ? w_mn : w_mn_p;
+        const float w_mn_hi = (lane < 16u) ? w_mn_p : w_mn;
+
+        hix2_i32x4 b0_lo, b0_hi, b1_lo, b1_hi;
+        hix2_wmma_split32_i8(q_lo, lane, b0_lo, b0_hi);
+        hix2_wmma_split32_i8(q_hi, lane, b1_lo, b1_hi);
+        const uint4 av0 = *reinterpret_cast<const uint4*>(&x_lds[st][m_wave_off + l16][0]);
+        const uint4 av1 = *reinterpret_cast<const uint4*>(&x_lds[st][m_wave_off + l16][4]);
+        const hix2_i32x4 a0 = {static_cast<int>(av0.x), static_cast<int>(av0.y), static_cast<int>(av0.z), static_cast<int>(av0.w)};
+        const hix2_i32x4 a1 = {static_cast<int>(av1.x), static_cast<int>(av1.y), static_cast<int>(av1.z), static_cast<int>(av1.w)};
+
+        if constexpr (GgmlTrait<Kind>::split_sc_16) {
+            hix2_i32x8 c0_lo = {0, 0, 0, 0, 0, 0, 0, 0};
+            hix2_i32x8 c0_hi = {0, 0, 0, 0, 0, 0, 0, 0};
+            hix2_i32x8 c1_lo = {0, 0, 0, 0, 0, 0, 0, 0};
+            hix2_i32x8 c1_hi = {0, 0, 0, 0, 0, 0, 0, 0};
+            c0_lo = hix2_wmma_i32_s8(a0, b0_lo, c0_lo);
+            c0_hi = hix2_wmma_i32_s8(a0, b0_hi, c0_hi);
+            c1_lo = hix2_wmma_i32_s8(a1, b1_lo, c1_lo);
+            c1_hi = hix2_wmma_i32_s8(a1, b1_hi, c1_hi);
+            #pragma unroll
+            for (int i = 0; i < 8; ++i) {
+                const uint32_t m_loc = static_cast<uint32_t>(hix2_wmma_row(static_cast<int>(lane), i));
+                const float xm = x_sc_lds[st][m_wave_off + m_loc];
+                f_lo[i] += (static_cast<float>(c0_lo[i]) * w_sc0_lo + static_cast<float>(c1_lo[i]) * w_sc1_lo) * xm;
+                f_hi[i] += (static_cast<float>(c0_hi[i]) * w_sc0_hi + static_cast<float>(c1_hi[i]) * w_sc1_hi) * xm;
+            }
+        } else {
+            hix2_i32x8 c_lo = {0, 0, 0, 0, 0, 0, 0, 0};
+            hix2_i32x8 c_hi = {0, 0, 0, 0, 0, 0, 0, 0};
+            c_lo = hix2_wmma_i32_s8(a0, b0_lo, c_lo);
+            c_hi = hix2_wmma_i32_s8(a0, b0_hi, c_hi);
+            c_lo = hix2_wmma_i32_s8(a1, b1_lo, c_lo);
+            c_hi = hix2_wmma_i32_s8(a1, b1_hi, c_hi);
+            #pragma unroll
+            for (int i = 0; i < 8; ++i) {
+                const uint32_t m_loc = static_cast<uint32_t>(hix2_wmma_row(static_cast<int>(lane), i));
+                const float xm = x_sc_lds[st][m_wave_off + m_loc];
+                f_lo[i] += static_cast<float>(c_lo[i]) * (w_sc0_lo * xm);
+                f_hi[i] += static_cast<float>(c_hi[i]) * (w_sc0_hi * xm);
+                if constexpr (GgmlTrait<Kind>::has_dmin) {
+                    const float xsum = x_sum_lds[st][m_wave_off + m_loc];
+                    f_lo[i] -= w_mn_lo * xsum;
+                    f_hi[i] -= w_mn_hi * xsum;
+                }
+            }
+        }
+        if (step + 1u < total_steps) {
+            __syncthreads();
+            st = next_st;
+        }
+    }
+#else
     for (uint32_t kb = kb_begin; kb < kb_end; ++kb) {
         const uint64_t blk_idx = rg_blk_base + kb;
         #pragma unroll 1
         for (uint32_t ib = 0u; ib < SB; ++ib) {
             const uint32_t k32 = kb * SB + ib;
-            // 128 threads load 32 tokens x 8 uint32 words = 256 words (2 words/thread).
-            #pragma unroll
-            for (int rep = 0; rep < 2; ++rep) {
-                const uint32_t idx = tid + static_cast<uint32_t>(rep) * 128u;
-                const uint32_t tm = idx >> 3;
-                const uint32_t kw = idx & 7u;
-                if (tm < count) {
-                    const uint32_t sr = src_row_lds[tm];
-                    x_lds[tm][kw] = xi_base[static_cast<uint64_t>(sr) * k_words + static_cast<uint64_t>(k32) * 8u + kw];
-                } else {
-                    x_lds[tm][kw] = 0u;
-                }
-            }
-            if (tid < 32u) {
-                if (tid < count) {
-                    const uint64_t xsb = static_cast<uint64_t>(src_row_lds[tid]) * n_k32 + k32;
-                    x_sc_lds[tid] = xsc_base[xsb];
-                    x_sum_lds[tid] = (xsum_base != nullptr) ? xsum_base[xsb] : 0.0f;
-                } else {
-                    x_sc_lds[tid] = 0.0f;
-                    x_sum_lds[tid] = 0.0f;
-                }
-            }
+            load_x_step(0u, k32);
             __syncthreads();
 
             uint32_t q_lo[4], q_hi[4];
-            float w_sc0, w_sc1, w_mn;
-            ggml_load_sub32<Kind, false>(qs_p, d32_p, d16_p, sc_p, aux_p, blk_idx, r64, ib, q_lo, q_hi, w_sc0, w_sc1, w_mn);
-
-#if defined(HIX2_RDNA3)
-            const float w_sc0_p = hix2_shfl_xor_f32<16>(w_sc0);
-            const float w_sc0_lo = (lane < 16u) ? w_sc0 : w_sc0_p;
-            const float w_sc0_hi = (lane < 16u) ? w_sc0_p : w_sc0;
-            const float w_sc1_p = hix2_shfl_xor_f32<16>(w_sc1);
-            const float w_sc1_lo = (lane < 16u) ? w_sc1 : w_sc1_p;
-            const float w_sc1_hi = (lane < 16u) ? w_sc1_p : w_sc1;
-            const float w_mn_p = hix2_shfl_xor_f32<16>(w_mn);
-            const float w_mn_lo = (lane < 16u) ? w_mn : w_mn_p;
-            const float w_mn_hi = (lane < 16u) ? w_mn_p : w_mn;
-
-            hix2_i32x4 b0_lo, b0_hi, b1_lo, b1_hi;
-            hix2_wmma_split32_i8(q_lo, lane, b0_lo, b0_hi);
-            hix2_wmma_split32_i8(q_hi, lane, b1_lo, b1_hi);
-            const uint4 av0 = *reinterpret_cast<const uint4*>(&x_lds[m_wave_off + l16][0]);
-            const uint4 av1 = *reinterpret_cast<const uint4*>(&x_lds[m_wave_off + l16][4]);
-            const hix2_i32x4 a0 = {static_cast<int>(av0.x), static_cast<int>(av0.y), static_cast<int>(av0.z), static_cast<int>(av0.w)};
-            const hix2_i32x4 a1 = {static_cast<int>(av1.x), static_cast<int>(av1.y), static_cast<int>(av1.z), static_cast<int>(av1.w)};
-
-            if constexpr (GgmlTrait<Kind>::split_sc_16) {
-                hix2_i32x8 c0_lo = {0, 0, 0, 0, 0, 0, 0, 0};
-                hix2_i32x8 c0_hi = {0, 0, 0, 0, 0, 0, 0, 0};
-                hix2_i32x8 c1_lo = {0, 0, 0, 0, 0, 0, 0, 0};
-                hix2_i32x8 c1_hi = {0, 0, 0, 0, 0, 0, 0, 0};
-                c0_lo = hix2_wmma_i32_s8(a0, b0_lo, c0_lo);
-                c0_hi = hix2_wmma_i32_s8(a0, b0_hi, c0_hi);
-                c1_lo = hix2_wmma_i32_s8(a1, b1_lo, c1_lo);
-                c1_hi = hix2_wmma_i32_s8(a1, b1_hi, c1_hi);
-                #pragma unroll
-                for (int i = 0; i < 8; ++i) {
-                    const uint32_t m_loc = static_cast<uint32_t>(hix2_wmma_row(static_cast<int>(lane), i));
-                    const float xm = x_sc_lds[m_wave_off + m_loc];
-                    f_lo[i] += (static_cast<float>(c0_lo[i]) * w_sc0_lo + static_cast<float>(c1_lo[i]) * w_sc1_lo) * xm;
-                    f_hi[i] += (static_cast<float>(c0_hi[i]) * w_sc0_hi + static_cast<float>(c1_hi[i]) * w_sc1_hi) * xm;
-                }
+            float w_sc0 = 0.0f, w_sc1 = 0.0f, w_mn = 0.0f;
+            if (rg_valid) {
+                ggml_load_sub32<Kind, false>(qs_p, d32_p, d16_p, sc_p, aux_p, blk_idx, r64, ib, q_lo, q_hi, w_sc0, w_sc1, w_mn);
             } else {
-                hix2_i32x8 c_lo = {0, 0, 0, 0, 0, 0, 0, 0};
-                hix2_i32x8 c_hi = {0, 0, 0, 0, 0, 0, 0, 0};
-                c_lo = hix2_wmma_i32_s8(a0, b0_lo, c_lo);
-                c_hi = hix2_wmma_i32_s8(a0, b0_hi, c_hi);
-                c_lo = hix2_wmma_i32_s8(a1, b1_lo, c_lo);
-                c_hi = hix2_wmma_i32_s8(a1, b1_hi, c_hi);
                 #pragma unroll
-                for (int i = 0; i < 8; ++i) {
-                    const uint32_t m_loc = static_cast<uint32_t>(hix2_wmma_row(static_cast<int>(lane), i));
-                    const float xm = x_sc_lds[m_wave_off + m_loc];
-                    f_lo[i] += static_cast<float>(c_lo[i]) * (w_sc0_lo * xm);
-                    f_hi[i] += static_cast<float>(c_hi[i]) * (w_sc0_hi * xm);
-                    if constexpr (GgmlTrait<Kind>::has_dmin) {
-                        const float xsum = x_sum_lds[m_wave_off + m_loc];
-                        f_lo[i] -= w_mn_lo * xsum;
-                        f_hi[i] -= w_mn_hi * xsum;
-                    }
+                for (int j = 0; j < 4; ++j) {
+                    q_lo[j] = 0u;
+                    q_hi[j] = 0u;
                 }
             }
-#else
+
             #pragma unroll
             for (int tm = 0; tm < 16; ++tm) {
-                const uint4 xv0 = *reinterpret_cast<const uint4*>(&x_lds[m_wave_off + tm][0]);
-                const uint4 xv1 = *reinterpret_cast<const uint4*>(&x_lds[m_wave_off + tm][4]);
+                const uint4 xv0 = *reinterpret_cast<const uint4*>(&x_lds[0u][m_wave_off + tm][0]);
+                const uint4 xv1 = *reinterpret_cast<const uint4*>(&x_lds[0u][m_wave_off + tm][4]);
                 const int32_t d_lo = ggml_dot16_u4(q_lo, xv0);
                 const int32_t d_hi = ggml_dot16_u4(q_hi, xv1);
                 const uint32_t m_loc = m_wave_off + static_cast<uint32_t>(tm);
                 acc[tm] = ggml_accum_sub32<Kind>(
-                    acc[tm], d_lo, d_hi, w_sc0, w_sc1, w_mn, x_sc_lds[m_loc], x_sum_lds[m_loc]);
+                    acc[tm], d_lo, d_hi, w_sc0, w_sc1, w_mn, x_sc_lds[0u][m_loc], x_sum_lds[0u][m_loc]);
                 if ((tm & 1) == 1) __builtin_amdgcn_sched_barrier(0);
             }
-#endif
             __syncthreads();
         }
     }
+#endif
 
+    if (!rg_valid) return;
     const uint64_t plane_off = SplitK ? (static_cast<uint64_t>(z) * args.pairs * args.out_stride) : 0ull;
     const uint32_t eff_f32 = SplitK ? 1u : args.out_f32;
 #if defined(HIX2_RDNA3)
-    const uint32_t col_lo = rt * HIX2_GGML_R_GROUP + wn * 32u + static_cast<uint32_t>(hix2_wmma_col(static_cast<int>(lane)));
+    const uint32_t col_lo = rt * BN + wn * 32u + static_cast<uint32_t>(hix2_wmma_col(static_cast<int>(lane)));
     const uint32_t col_hi = col_lo + 16u;
     const bool store_lo = SplitK || (col_lo < args.out_stride);
     const bool store_hi = SplitK || (col_hi < args.out_stride);
@@ -713,7 +771,7 @@ __device__ __forceinline__ void ggml_gemm_a8_impl(const Hix2GgmlGemmA8Args& args
         }
     }
 #else
-    const uint32_t col = rt * HIX2_GGML_R_GROUP + r64;
+    const uint32_t col = rg * HIX2_GGML_R_GROUP + r64;
     if (SplitK || col < args.out_stride) {
         #pragma unroll
         for (int tm = 0; tm < 16; ++tm) {

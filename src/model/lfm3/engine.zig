@@ -14,6 +14,8 @@ const api = @import("../../server/openai_anthropic.zig");
 const mm = @import("../../server/multimodal_decode.zig");
 const runner = @import("runner.zig");
 const cfgm = @import("config.zig");
+const loader_mod = @import("loader.zig");
+const spotlight_head_mod = @import("spotlight_head.zig");
 const vision_mod = @import("vision.zig");
 const audio_mod = @import("audio.zig");
 const speech_mod = @import("speech.zig");
@@ -56,6 +58,7 @@ pub const EngineConfig = struct {
     steer_layers: ?[]const u8 = null,
     steer_allow_hook_mismatch: bool = false,
     steer_vram_bytes: usize = 0,
+    spotlight_head_path: ?[]const u8 = null,
 };
 
 pub const image_token_id: u32 = 125030;
@@ -173,6 +176,7 @@ pub const Lfm3Engine = struct {
     tick: u64 = 0,
     mixed_policy: chunk_policy.MixedBatchPolicy,
     prof: ?*prof_mod.ProfSession = null,
+    spotlight_head: ?spotlight_head_mod.SpotlightHead = null,
 
     pub fn initFromPack(
         allocator: std.mem.Allocator,
@@ -198,6 +202,7 @@ pub const Lfm3Engine = struct {
         eng.vcn_ctx = null;
         eng.vcn_pool = null;
         eng.prof = null;
+        eng.spotlight_head = null;
         eng.waiting = .empty;
         eng.deltas = .empty;
         eng.next_req_id = 1;
@@ -230,7 +235,7 @@ pub const Lfm3Engine = struct {
         {
             var pack = try hix2pack.Hix2PackStream.open(allocator, pack_path, false, false);
             defer pack.deinit();
-            const w = try runner.loadWeights(allocator, device, &eng.arena, &pack);
+            const w = try loader_mod.loadBackboneWeights(allocator, device, &eng.arena, &pack);
             eng.rn = try runner.Runner.init(allocator, device, q, sig, k, w, &eng.arena, cfg.max_chunk, @intCast(cfg.max_active_seqs));
             rn_ready = true;
             eng.rn.enforce_zero_eager_decode = cfg.enforce_zero_eager_decode;
@@ -238,6 +243,10 @@ pub const Lfm3Engine = struct {
                 try eng.rn.attachSteer(io, hsaco_dir, sf, cfg.steer_alpha, cfg.steer_layers, cfg.steer_allow_hook_mismatch);
             }
         }
+        if (cfg.spotlight_head_path) |sh_path| {
+            eng.spotlight_head = try spotlight_head_mod.SpotlightHead.loadFromFile(allocator, io, sh_path);
+        }
+        errdefer if (eng.spotlight_head) |*sh| sh.deinit();
         eng.vision = null;
         eng.audio = null;
         if (cfg.vision or cfg.audio) {
@@ -289,6 +298,7 @@ pub const Lfm3Engine = struct {
             p.deinit(true);
             self.prof = null;
         }
+        if (self.spotlight_head) |*sh| sh.deinit();
         self.rn.deinit();
         if (self.vision) |*v| v.deinit();
         if (self.audio) |*a| a.deinit();
@@ -1164,15 +1174,26 @@ pub const Lfm3Engine = struct {
             }
         }
 
+        const use_sidecar = (self.spotlight_head != null and req.heads.len == 0);
+        const ctx_len = req.ctx_tok_end - req.ctx_tok_start;
+        if (use_sidecar) {
+            try self.spotlight_head.?.validateContextLimit(ctx_len, req.num_lines);
+        }
+        const sidecar_needs_per_head = (use_sidecar and req.num_lines > 0 and ctx_len <= backend_mod.MAX_SPOTLIGHT_PER_HEAD_CTX_TOKENS);
+        const capture_per_head = req.per_head or sidecar_needs_per_head;
+        if (req.per_head and (ctx_len > backend_mod.MAX_SPOTLIGHT_PER_HEAD_CTX_TOKENS or req.queries.len > 1)) {
+            return error.InvalidSpotlightRequest;
+        }
+
         var full_layers: [C.layers]u8 = undefined;
         var num_full: usize = 0;
         var capture = runner.SpotlightCapture{
             .ctx_start = @intCast(req.ctx_tok_start),
-            .ctx_len = @intCast(req.ctx_tok_end - req.ctx_tok_start),
+            .ctx_len = @intCast(ctx_len),
             .query_start = 0,
             .query_end = 0,
             .inv_q_total = 1.0,
-            .per_head = req.per_head,
+            .per_head = capture_per_head,
             .lse_va = 0,
             .out_scores_va = 0,
         };
@@ -1198,11 +1219,21 @@ pub const Lfm3Engine = struct {
             for (full_layers[0..num_full], 0..) |li, fi| {
                 const src = flat_weights[fi * C.n_q ..][0..C.n_q];
                 @memcpy(&layer_weights[li], src);
-                var active = req.per_head;
+                var active = capture_per_head;
                 for (src) |w| {
                     if (w != 0.0) active = true;
                 }
                 capture.layer_active[li] = active;
+            }
+        } else if (use_sidecar) {
+            const sh = self.spotlight_head.?;
+            for (full_layers[0..num_full], 0..) |li, fi| {
+                if (fi < sh.n_global_layers) {
+                    const off = fi * @as(usize, sh.n_q_heads);
+                    const n_copy = @min(@as(usize, sh.n_q_heads), C.n_q);
+                    @memcpy(layer_weights[li][0..n_copy], sh.head_weights[off .. off + n_copy]);
+                }
+                capture.layer_active[li] = true;
             }
         } else {
             const first_fi: usize = switch (req.thinking) {
@@ -1218,22 +1249,18 @@ pub const Lfm3Engine = struct {
                 }
                 capture.layer_active[li] = true;
             }
-            if (req.per_head) {
+            if (capture_per_head) {
                 for (full_layers[0..num_full]) |li| capture.layer_active[li] = true;
             }
         }
 
-        const ctx_len = req.ctx_tok_end - req.ctx_tok_start;
-        if (req.per_head and (ctx_len > backend_mod.MAX_SPOTLIGHT_PER_HEAD_CTX_TOKENS or req.queries.len > 1)) {
-            return error.InvalidSpotlightRequest;
-        }
         var gpu_idle = true;
         const lse_bytes = @as(usize, self.cfg.max_chunk) * C.n_q * @sizeOf(f32);
         const lse_buf = try self.device.allocMem(0, lse_bytes, .host_pinned);
         defer if (gpu_idle) self.device.freeMem(lse_buf);
         capture.lse_va = lse_buf.va;
 
-        const out_elems = if (req.per_head) num_full * C.n_q * ctx_len else ctx_len;
+        const out_elems = if (capture_per_head) num_full * C.n_q * ctx_len else ctx_len;
         const out_bytes = out_elems * @sizeOf(f32);
         const out_buf = try self.device.allocMem(0, out_bytes, .host_pinned);
         defer if (gpu_idle) self.device.freeMem(out_buf);
@@ -1244,7 +1271,7 @@ pub const Lfm3Engine = struct {
         defer if (gpu_idle) {
             if (hw_buf_opt) |hb| self.device.freeMem(hb);
         };
-        if (!req.per_head) {
+        if (!capture_per_head) {
             const hw_bytes = num_full * C.n_q * @sizeOf(f32);
             const hw_buf = try self.device.allocMem(0, hw_bytes, .host_pinned);
             hw_buf_opt = hw_buf;
@@ -1254,6 +1281,31 @@ pub const Lfm3Engine = struct {
                 const off = fi * C.n_q;
                 @memcpy(hw_f32[off .. off + C.n_q], &layer_weights[li]);
                 capture.layer_head_w_va[li] = hw_buf.va + off * @sizeOf(f32);
+            }
+        }
+
+        var inv_t_buf_opt: ?hal.GpuBuf = null;
+        defer if (gpu_idle) {
+            if (inv_t_buf_opt) |ib| self.device.freeMem(ib);
+        };
+        if (use_sidecar) {
+            const sh = self.spotlight_head.?;
+            if (sh.has_nonunit_temps) {
+                const it_bytes = num_full * C.n_q * @sizeOf(f32);
+                const it_buf = try self.device.allocMem(0, it_bytes, .host_pinned);
+                inv_t_buf_opt = it_buf;
+                const it_ptr = it_buf.host_ptr orelse return error.OutOfMemory;
+                const it_f32: [*]f32 = @ptrCast(@alignCast(it_ptr));
+                @memset(it_f32[0 .. num_full * C.n_q], 1.0);
+                for (full_layers[0..num_full], 0..) |li, fi| {
+                    if (fi < sh.n_global_layers) {
+                        const off = fi * C.n_q;
+                        const src_it = sh.layerInvTemps(fi);
+                        const n_copy = @min(src_it.len, C.n_q);
+                        @memcpy(it_f32[off .. off + n_copy], src_it[0..n_copy]);
+                        capture.layer_head_inv_temp_va[li] = it_buf.va + off * @sizeOf(f32);
+                    }
+                }
             }
         }
 
@@ -1321,6 +1373,7 @@ pub const Lfm3Engine = struct {
         errdefer {
             for (q_scores[0..q_done]) |qs| {
                 allocator.free(qs.token_scores);
+                if (qs.line_scores.len > 0) allocator.free(qs.line_scores);
                 for (qs.head_scores) |hs| allocator.free(hs.token_scores);
                 if (qs.head_scores.len > 0) allocator.free(qs.head_scores);
             }
@@ -1364,10 +1417,20 @@ pub const Lfm3Engine = struct {
                 self.total_prefill_tokens_computed += chunk;
             }
 
-            const token_scores = try allocator.alloc(f32, ctx_len);
-            errdefer allocator.free(token_scores);
-
-            if (req.per_head) {
+            if (capture_per_head and !req.per_head and use_sidecar) {
+                const sh = &self.spotlight_head.?;
+                const scored = try sh.scoreTokensAndLines(
+                    allocator,
+                    out_f32[0 .. num_full * C.n_q * ctx_len],
+                    ctx_len,
+                    req.num_lines,
+                    req.line_entries,
+                    req.line_weights,
+                );
+                q_scores[qi] = .{ .token_scores = scored.token_scores, .line_scores = scored.line_scores };
+            } else if (req.per_head) {
+                const token_scores = try allocator.alloc(f32, ctx_len);
+                errdefer allocator.free(token_scores);
                 @memset(token_scores, 0.0);
                 const n_emit = num_full * C.n_q;
                 const head_scores = try allocator.alloc(backend_mod.SpotlightHeadScores, n_emit);
@@ -1395,10 +1458,37 @@ pub const Lfm3Engine = struct {
                         h_done += 1;
                     }
                 }
-                q_scores[qi] = .{ .token_scores = token_scores, .head_scores = head_scores };
+                var line_scores: []f32 = &.{};
+                if (use_sidecar and req.num_lines > 0) {
+                    const sh = &self.spotlight_head.?;
+                    const scored = try sh.scoreTokensAndLines(
+                        allocator,
+                        out_f32[0 .. num_full * C.n_q * ctx_len],
+                        ctx_len,
+                        req.num_lines,
+                        req.line_entries,
+                        req.line_weights,
+                    );
+                    allocator.free(scored.token_scores);
+                    line_scores = scored.line_scores;
+                }
+                q_scores[qi] = .{ .token_scores = token_scores, .line_scores = line_scores, .head_scores = head_scores };
             } else {
+                const token_scores = try allocator.alloc(f32, ctx_len);
+                errdefer allocator.free(token_scores);
                 @memcpy(token_scores, out_f32[0..ctx_len]);
-                q_scores[qi] = .{ .token_scores = token_scores };
+                var line_scores: []f32 = &.{};
+                if (use_sidecar and req.num_lines > 0) {
+                    const sh = &self.spotlight_head.?;
+                    line_scores = try sh.calibrateWeightedLines(
+                        allocator,
+                        token_scores,
+                        req.num_lines,
+                        req.line_entries,
+                        req.line_weights,
+                    );
+                }
+                q_scores[qi] = .{ .token_scores = token_scores, .line_scores = line_scores };
             }
             q_done += 1;
         }

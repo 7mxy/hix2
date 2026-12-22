@@ -5,6 +5,8 @@ const mm = @import("../server/multimodal_decode.zig");
 const spotlight_types = @import("spotlight_types.zig");
 pub const MAX_SPOTLIGHT_PER_HEAD_CTX_TOKENS = spotlight_types.MAX_SPOTLIGHT_PER_HEAD_CTX_TOKENS;
 pub const MAX_SPOTLIGHT_HEADS = spotlight_types.MAX_SPOTLIGHT_HEADS;
+pub const SpotlightTokenLineEntry = spotlight_types.SpotlightTokenLineEntry;
+pub const SpotlightTokenLineWeight = spotlight_types.SpotlightTokenLineWeight;
 pub const normalizeSpotlightHeadWeights = spotlight_types.normalizeHeadWeights;
 
 pub const ModelInfo = struct {

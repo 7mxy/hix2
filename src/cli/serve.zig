@@ -18,6 +18,7 @@ const vision = @import("../model/inkling2/vision.zig");
 const lfm3_engine = @import("../model/lfm3/engine.zig");
 const lfm3_runner = @import("../model/lfm3/runner.zig");
 const lfm3_cfg = @import("../model/lfm3/config.zig");
+const lfm3_loader = @import("../model/lfm3/loader.zig");
 const mistral5_engine = @import("../model/mistral5/engine.zig");
 const mistral5_weights = @import("../model/mistral5/weights.zig");
 const glimmer_cfg = @import("../model/glimmer/config.zig");
@@ -654,6 +655,8 @@ pub const CommonServeOpts = struct {
     mtp_steps: spec.MtpStepsMode = .auto,
     mtp_steps_explicit: bool = false,
     no_vision: bool = false,
+    spotlight: bool = false,
+    spotlight_head_path: ?[]const u8 = null,
     allow_no_engram: bool = false,
     mtp_model_spec: ?[]const u8 = null,
     dflash2_model_spec: ?[]const u8 = null,
@@ -1878,14 +1881,21 @@ pub fn runLfm3Serve(opts: Lfm3ServeOpts, out: anytype) !void {
         lfm3_has_speech = pf.getEntry("model.depth_decoder.depth_linear.weight") != null and
             pf.getEntry("audio_tokenizer.decoder.lin.weight") != null;
     } else |_| {}
+    const auto_sh_path = if (c.spotlight_head_path == null)
+        try lfm3_loader.autoDetectSpotlightHeadPath(c.allocator, c.io, pfp)
+    else
+        null;
+    defer if (auto_sh_path) |p| c.allocator.free(p);
+    const resolved_sh_path = c.spotlight_head_path orelse auto_sh_path;
+
     var ecfg = lfm3_engine.EngineConfig{
         .max_seq_len = lfm3_max_seq,
         .max_chunk = 256,
         .max_active_seqs = std.math.clamp(c.max_active_seqs, 1, lfm3_engine.max_batch_slots),
         .served_model_name = c.served_model_name,
-        .vision = !c.no_vision and lfm3_has_vision,
-        .audio = lfm3_has_audio,
-        .speech = lfm3_has_speech,
+        .vision = !c.no_vision and !c.spotlight and lfm3_has_vision,
+        .audio = !c.spotlight and lfm3_has_audio,
+        .speech = !c.spotlight and lfm3_has_speech,
         .enforce_zero_eager_decode = true,
         .steer_file = c.steer_file,
         .steer_alpha = c.steer_alpha,
@@ -1903,6 +1913,7 @@ pub fn runLfm3Serve(opts: Lfm3ServeOpts, out: anytype) !void {
             )
         else
             0,
+        .spotlight_head_path = resolved_sh_path,
     };
     const budget: u64 = @intFromFloat(@as(f64, @floatFromInt(c.topo.gpus[0].vram_bytes)) * c.gpu_mem_util);
     while (ecfg.max_active_seqs > 1 and lfm3_engine.estimateVramBytes(ecfg) > budget) ecfg.max_active_seqs -= 1;

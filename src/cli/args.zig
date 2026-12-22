@@ -81,6 +81,8 @@ pub const CliConfig = struct {
     mtp_steps: spec.MtpStepsMode = .auto,
     mtp_steps_explicit: bool = false,
     no_vision: bool = false,
+    spotlight: bool = false,
+    spotlight_head_path: ?[]const u8 = null,
     allow_no_engram: bool = false,
     mtp_model_spec: ?[]const u8 = null,
     dflash2_model_spec: ?[]const u8 = null,
@@ -291,7 +293,8 @@ fn isKnownOption(s: []const u8) bool {
         "--moe-act",                   "--kv-resident",       "--kv-host-tokens",
         "--gpu-memory-utilization",    "--ram-budget-mb",     "--moe-offload-pct",
         "--spill-dir",                 "--speculator",        "--mtp-steps",
-        "--no-vision",                 "--allow-no-engram",    "--mtp-model",         "--dflash2-model",
+        "--no-vision",                 "--spotlight",         "--spotlight-head",
+        "--allow-no-engram",           "--mtp-model",         "--dflash2-model",
         "--solospec-adapter",          "--prune-safetensors", "--iters",
         "--ref",                       "--prefill-len",       "--prefill-chunk",
         "--golden-dir",                "--vision-golden-dir", "--video-golden-dir",
@@ -637,6 +640,16 @@ fn parseServeOption(c: *CliConfig, arg: []const u8, arg_it: anytype, out: anytyp
     } else if (std.mem.eql(u8, sp.flag, "--no-vision")) {
         if (sp.eq_val != null) return error.InvalidArgs;
         c.no_vision = true;
+    } else if (std.mem.eql(u8, sp.flag, "--spotlight")) {
+        if (sp.eq_val != null) return error.InvalidArgs;
+        c.spotlight = true;
+    } else if (std.mem.eql(u8, sp.flag, "--spotlight-head")) {
+        const raw_sh = try takeOptionValue(sp.flag, sp.eq_val, arg_it, out);
+        if (raw_sh.len == 0) {
+            try out.print("Error: --spotlight-head requires a non-empty safetensors path\n", .{});
+            return error.InvalidArgs;
+        }
+        c.spotlight_head_path = raw_sh;
     } else if (std.mem.eql(u8, sp.flag, "--allow-no-engram")) {
         if (sp.eq_val != null) return error.InvalidArgs;
         c.allow_no_engram = true;
@@ -1022,6 +1035,8 @@ pub fn printUsage(cmd: Command, out: anytype) !void {
             \\                                    Speculative decoding mode (default: auto)
             \\  --mtp-steps <auto|1|2|3>          MTP draft depth on mistral5 (auto = concurrency-adaptive K=1..3; 1/2/3 = fixed max K, default: auto)
             \\  --no-vision                       Skip loading vision encoder weights and vision scratch arena (text-only serve)
+            \\  --spotlight                       Spotlight-only mode on LFM3-Omni (skips vision/audio/speech towers for minimal VRAM)
+            \\  --spotlight-head <path>           Load trained Spotlight sidecar head (spotlight_head.safetensors) for POST /v1/spotlight
             \\  --allow-no-engram                 Allow DeepSeek-V4.1 body-only execution when config sets engram_layer_ids
             \\  --mtp-model <dir|file>            Override/companion MTP weights (safetensors file or dir)
             \\  --dflash2-model <dir|file>        Companion DFlash2 draft model (safetensors file or dir)
@@ -2049,6 +2064,14 @@ test "applyArgs and applyEnv parse --moe-topk and --moe-token-alpha with CLI ove
         try applyArgs(&c, &it, &disc.writer);
         try std.testing.expectEqual(util_mod.common.WmmaMode.off, c.wmma_mode);
         try std.testing.expectEqual(@as(?bool, false), c.host_embed_opt);
+    }
+    {
+        var c = CliConfig{};
+        const argv = [_][]const u8{ "serve", "/tmp/lfm3.hix2pack", "--spotlight", "--spotlight-head", "/tmp/spotlight_head.safetensors" };
+        var it = SliceArgIter{ .items = &argv };
+        try applyArgs(&c, &it, &disc.writer);
+        try std.testing.expect(c.spotlight);
+        try std.testing.expectEqualStrings("/tmp/spotlight_head.safetensors", c.spotlight_head_path.?);
     }
     {
         var c = CliConfig{};

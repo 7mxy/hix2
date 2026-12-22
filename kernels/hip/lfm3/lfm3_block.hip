@@ -2386,7 +2386,10 @@ void hix2_lfm3_spotlight_lse_f16(Hix2Lfm3SpotlightArgs a) {
     const uint32_t kvh = h / (n_q / n_kv);
     const uint32_t cpr = hd >> 3;
     const uint32_t kv_len = a.q_pos_start + qi + 1u;
-    const float scale = rsqrtf(static_cast<float>(hd));
+    const float inv_temp = (a.head_inv_temps_va != 0u)
+        ? reinterpret_cast<G_CPTR(float)>(a.head_inv_temps_va)[h]
+        : 1.0f;
+    const float scale = rsqrtf(static_cast<float>(hd)) * inv_temp;
 
     G_CPTR(uint16_t) __restrict__ q = reinterpret_cast<G_CPTR(uint16_t)>(a.q_va);
     G_CPTR(uint16_t) __restrict__ k_cache = reinterpret_cast<G_CPTR(uint16_t)>(a.k_cache_va);
@@ -2466,6 +2469,7 @@ void hix2_lfm3_spotlight_accum_f16(Hix2Lfm3SpotlightArgs a) {
     G_CPTR(int32_t) __restrict__ block_table = reinterpret_cast<G_CPTR(int32_t)>(a.block_table_va);
     G_CPTR(float) __restrict__ lse = reinterpret_cast<G_CPTR(float)>(a.lse_va);
     G_CPTR(float) __restrict__ head_w = reinterpret_cast<G_CPTR(float)>(a.head_weights_va);
+    G_CPTR(float) __restrict__ head_inv_t = reinterpret_cast<G_CPTR(float)>(a.head_inv_temps_va);
     G_PTR(float) __restrict__ out_scores = reinterpret_cast<G_PTR(float)>(a.out_scores_va);
 
     __shared__ __attribute__((aligned(16))) uint16_t Qs[128];
@@ -2493,6 +2497,7 @@ void hix2_lfm3_spotlight_accum_f16(Hix2Lfm3SpotlightArgs a) {
         for (uint32_t h = h0; h < h1; ++h) {
             const float w = weighted ? head_w[h] : 1.0f;
             if (w == 0.0f) continue;
+            const float eff_scale = (head_inv_t != nullptr) ? (scale * head_inv_t[h]) : scale;
 
             for (uint32_t qi = 0u; qi < a.q_m; ++qi) {
                 if (lane < cpr) {
@@ -2512,7 +2517,7 @@ void hix2_lfm3_spotlight_accum_f16(Hix2Lfm3SpotlightArgs a) {
                 }
                 if (valid_k && k_pos <= (a.q_pos_start + qi)) {
                     const float lse_val = lse[static_cast<uint64_t>(qi) * n_q + h];
-                    const float p = hw_exp2_f32((s * scale - lse_val) * HIX2_LOG2E);
+                    const float p = hw_exp2_f32((s * eff_scale - lse_val) * HIX2_LOG2E);
                     acc += p * w;
                 }
                 __syncthreads();

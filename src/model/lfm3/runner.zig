@@ -60,9 +60,9 @@ pub const Mat = struct {
     hi4: ?Hi4Mat = null,
 };
 
-const hi4_max_k: u32 = @max(C.hidden, @max(C.inter, @max(C.n_q * C.head_dim, C.n_kv * C.head_dim)));
-const hi4_max_group: u32 = 16;
-const hi4_max_esc_cols: u32 = 2048;
+pub const hi4_max_k: u32 = @max(C.hidden, @max(C.inter, @max(C.n_q * C.head_dim, C.n_kv * C.head_dim)));
+pub const hi4_max_group: u32 = 16;
+pub const hi4_max_esc_cols: u32 = 2048;
 fn hi4ScratchBytes(max_m: u32) usize {
     const m: usize = max_m;
     return m * (hi4_max_k / 8) * 4 + 2 * m * (hi4_max_k / hi4_max_group) * 4 + m * hi4_max_esc_cols * 2 + 3 * 256;
@@ -645,6 +645,7 @@ pub const SpotlightCapture = struct {
     lse_va: u64,
     out_scores_va: u64,
     layer_head_w_va: [C.layers]u64 = @splat(0),
+    layer_head_inv_temp_va: [C.layers]u64 = @splat(0),
     layer_full_idx: [C.layers]u8 = @splat(0),
     layer_active: [C.layers]bool = @splat(false),
 };
@@ -1434,6 +1435,7 @@ pub const Runner = struct {
                         const q_m = ov_end - ov_start;
                         const q_local_row = row + (ov_start - r_start);
                         const hw_va = if (sp.per_head) 0 else sp.layer_head_w_va[li];
+                        const inv_t_va = sp.layer_head_inv_temp_va[li];
                         const out_va = if (sp.per_head)
                             sp.out_scores_va + @as(u64, sp.layer_full_idx[li]) * C.n_q * sp.ctx_len * 4
                         else
@@ -1444,6 +1446,7 @@ pub const Runner = struct {
                             .block_table_va = r.st.block_table,
                             .lse_va = sp.lse_va,
                             .head_weights_va = hw_va,
+                            .head_inv_temps_va = inv_t_va,
                             .out_scores_va = out_va,
                             .page_size = page_size,
                             .n_q = C.n_q,

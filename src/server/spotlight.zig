@@ -186,16 +186,8 @@ pub const ParsedSpotlightRequest = struct {
     }
 };
 
-pub const TokenLineWeight = struct {
-    /// 0-based index into `lines`.
-    line_idx: u32,
-    weight: f32,
-};
-
-pub const TokenLineEntry = struct {
-    offset: u32,
-    len: u16,
-};
+pub const TokenLineWeight = backend.SpotlightTokenLineWeight;
+pub const TokenLineEntry = backend.SpotlightTokenLineEntry;
 
 pub const LineSpanMap = struct {
     allocator: std.mem.Allocator,
@@ -1267,8 +1259,13 @@ pub fn formatSpotlightResponseJson(
         try appendJsonEscaped(allocator, &out, q_item.id);
         try out.appendSlice(allocator, ":{\"scores\":[");
 
-        const item_scores = try aggregateItemScores(allocator, &built.line_map, result.query_scores[qi].token_scores);
-        defer allocator.free(item_scores);
+        const qs = result.query_scores[qi];
+        const use_sidecar = (qs.line_scores.len == built.line_map.num_lines);
+        const item_scores = if (use_sidecar)
+            qs.line_scores
+        else
+            try aggregateItemScores(allocator, &built.line_map, qs.token_scores);
+        defer if (!use_sidecar) allocator.free(item_scores);
         for (item_scores, 0..) |sc, si| {
             if (si > 0) try out.append(allocator, ',');
             const val_s = try std.fmt.bufPrint(&num_buf, "{d:.6}", .{sc});

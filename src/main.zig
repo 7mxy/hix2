@@ -191,6 +191,8 @@ fn makeCommonServeOpts(
         .mtp_steps = cli.mtp_steps,
         .mtp_steps_explicit = cli.mtp_steps_explicit,
         .no_vision = cli.no_vision,
+        .spotlight = cli.spotlight,
+        .spotlight_head_path = cli.spotlight_head_path,
         .allow_no_engram = cli.allow_no_engram,
         .mtp_model_spec = cli.mtp_model_spec,
         .dflash2_model_spec = cli.dflash2_model_spec,

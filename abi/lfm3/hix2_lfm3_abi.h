@@ -410,6 +410,7 @@ struct Hix2Lfm3SpotlightArgs {
     uint64_t block_table_va;
     uint64_t lse_va;
     uint64_t head_weights_va;
+    uint64_t head_inv_temps_va;
     uint64_t out_scores_va;
     uint32_t page_size;
     uint32_t n_q;

@@ -31,6 +31,39 @@ pub const Lfm3Config = struct {
         break :blk k;
     };
 
+    pub const num_full_attn_layers: u32 = 6;
+    pub const full_attn_layers = [num_full_attn_layers]u32{ 2, 6, 10, 14, 18, 22 };
+
+    pub fn fullAttnIndex(layer_idx: usize) ?u32 {
+        for (full_attn_layers, 0..) |li, gi| {
+            if (li == layer_idx) return @intCast(gi);
+        }
+        return null;
+    }
+
+    /// Returns true when `name` belongs to the LFM3 text backbone (`embed_tokens`,
+    /// `embedding_norm`, or `layers.*`) under either `LFM3-Omni` (`model.language_model.`)
+    /// or flat `LFM3-1.7B`/`2B` (`model.`) prefixes, excluding vision/audio/speech towers.
+    pub fn isTextBackboneTensor(name: []const u8) bool {
+        const prefixes = [_][]const u8{
+            "model.language_model.",
+            "language_model.model.",
+            "model.",
+            "",
+        };
+        for (prefixes) |pfx| {
+            if (pfx.len > 0 and !std.mem.startsWith(u8, name, pfx)) continue;
+            const rest = name[pfx.len..];
+            if (std.mem.eql(u8, rest, "embed_tokens.weight") or
+                std.mem.eql(u8, rest, "embedding_norm.weight") or
+                std.mem.startsWith(u8, rest, "layers."))
+            {
+                return true;
+            }
+        }
+        return false;
+    }
+
     pub fn fullAttnMask() u64 {
         var m: u64 = 0;
         for (kinds, 0..) |k, i| if (k == .full_attn) {
@@ -136,4 +169,22 @@ test "checkAgainst accepts a nested LFM3-Omni config parsed from JSON" {
     const mc = try model_config.parseConfigJson(std.testing.allocator, json);
     try checkAgainst(&mc);
     try mc.validateKernelSupport();
+}
+
+test "fullAttnIndex and isTextBackboneTensor classify LFM3-Omni and LFM3-1.7B keys cleanly" {
+    try std.testing.expectEqual(@as(?u32, 0), Lfm3Config.fullAttnIndex(2));
+    try std.testing.expectEqual(@as(?u32, 5), Lfm3Config.fullAttnIndex(22));
+    try std.testing.expectEqual(@as(?u32, null), Lfm3Config.fullAttnIndex(4));
+    try std.testing.expectEqual(@as(?u32, null), Lfm3Config.fullAttnIndex(0));
+
+    try std.testing.expect(Lfm3Config.isTextBackboneTensor("model.language_model.embed_tokens.weight"));
+    try std.testing.expect(Lfm3Config.isTextBackboneTensor("model.language_model.layers.2.self_attn.q_proj.weight"));
+    try std.testing.expect(!Lfm3Config.isTextBackboneTensor("model.vision_tower.layers.0.self_attn.q_proj.weight"));
+    try std.testing.expect(!Lfm3Config.isTextBackboneTensor("model.audio_encoder.lfm.layers.0.conv.conv.weight"));
+    try std.testing.expect(!Lfm3Config.isTextBackboneTensor("model.depth_decoder.depth_linear.weight"));
+    try std.testing.expect(!Lfm3Config.isTextBackboneTensor("audio_tokenizer.decoder.lin.weight"));
+
+    try std.testing.expect(Lfm3Config.isTextBackboneTensor("model.embed_tokens.weight"));
+    try std.testing.expect(Lfm3Config.isTextBackboneTensor("model.layers.22.self_attn.k_proj.weight"));
+    try std.testing.expect(Lfm3Config.isTextBackboneTensor("language_model.model.layers.6.feed_forward.w1.weight"));
 }

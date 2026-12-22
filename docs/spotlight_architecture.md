@@ -10,7 +10,7 @@ We adopt a three-tier cascade (**Option A -> Option B -> Option C**), with **`Qw
 |---|---|---|---|---|
 | **Option A** *(implemented here)* | Training-free Retrieval-Head Attention Extraction (`LFM3`, `Qwen4`) | None (`0` weights added; optional offline head calibration) | Native `262K+` | Immediate zero-decode Spotlight natively in `hix2` over already-loaded models |
 | **Option B** *(next)* | Native `ctxprune-small` (`mmBERT-small`) bidirectional encoder | Uses open `ctxprune-small` weights (`~150M–300M`) | Chunked / sliding encoder windows | Sub-50 ms low-cost scorer for local diff hunks & short/medium files |
-| **Option C** *(planned)* | `LFM3-Omni-2B` Spotlight Head & SWE Distillation Sidecar | Supervised distillation on SWE git-diffs & agent trajectories | Native long context (`128K–262K+`) | Open-weight Whiskers-class contextual scorer running natively in `hix2` |
+| **Option C** *(implemented)* | `LFM3-Omni-2B` Spotlight Head & SWE Distillation Sidecar (`--spotlight-head`) | `97.9 KiB` (`[6, 16]` weights/temps + 2-layer MLP) | Native long context (`128K–262K+`) | Calibrated `[0.0, 1.0]` contextual scorer running natively in `hix2` |
 
 ---
 
@@ -96,23 +96,11 @@ As the lightweight local scorer tier:
 
 ## Option C: `LFM3-Omni-2B` Spotlight Head & SWE Distillation Sidecar
 
-*(Note: `Qwen3.5-2B` is deferred to later.)*
-
-When higher accuracy than training-free retrieval heads is required — especially for implicit multi-hop intent (`state.intent`, `state.said`) rather than lexical needles — distill a lightweight **`LFM3-Omni-2B` Spotlight sidecar**:
+Implemented via [`src/model/lfm3/spotlight_head.zig`](../src/model/lfm3/spotlight_head.zig), [`src/model/lfm3/loader.zig`](../src/model/lfm3/loader.zig), and [`tools/train_spotlight_lfm3.py`](../tools/train_spotlight_lfm3.py):
 
 1. **Architecture**:
-   - Freeze or LoRA-adapt `LFM3-Omni-2B` backbone (`24` layers, `6` full-attention layers, `hidden = 2048`/`n_q = 16`).
-   - Attach a compact **Spotlight Bilinear / Gated Head** over the full-attention layers' `(Q_query, K_context)` scores plus per-token final hidden states:
-     - Per-layer/head learned mixture logits + per-token MLP bias combined with attention mass over `[ctx_tok_start .. ctx_tok_end)` -> calibrated token probability `p_t = sigmoid(alpha * attn_mass_t + mlp(h_t))`.
-     - Item score pooled over mapped token spans `[s_i, e_i)` (`max` + `logsumexp` pooling) cleanly bounded in `[0.0, 1.0]`.
-   - Zero decode tokens (`0` LM head/sampling evaluations on context/query).
-2. **SWE Git-Diff & Agent-Trajectory Distillation Data**:
-   - **Git commit diffs**: `(commit_message / PR issue, touched_file_full_text) -> binary/soft mask of changed lines + call-site dependencies`.
-   - **Coding-agent trajectories**: `(state={task, commands, said, intent}, file/tool_output, probe_question)` scored by teacher model (Stencil / frontier verifier) into soft `[0.0, 1.0]` item targets across negative distractor hunks.
-   - **Multi-question grouping**: Pack `4–16` diverse probes (`symbol def`, `caller`, `error site`, `config wiring`) per shared file prefix to mirror live `/v1/spotlight` shared-KV execution.
-3. **Training Objective & Calibration**:
-   - Joint **Focal Binary Cross-Entropy** (for exact `[0.0, 1.0]` probability calibration) + **Listwise InfoNCE / Margin Ranking Loss** (to maximize separation between relevant and irrelevant hunks) + **Teacher KL / MSE distillation** on soft scores.
-   - Temperature scaling on held-out agent trajectories so scores match Stencil's `[0.9+, <0.1]` operating threshold.
-4. **Native `hix2` Serving Integration**:
-   - Export LoRA adapters + Spotlight head weights into `hix2pack` metadata.
-   - Execute inside `Lfm3Engine.spotlightScore` using the exact same Wave32 `hix2_lfm3_spotlight_*` kernels and shared-prefix KV snapshotting (`262K+` native context, `Stencil-Cost-Usd: 0`, `zstd` wire support).
+   - Loads `LFM3-Omni-2B`'s 24-layer text backbone (`model.language_model.*`, skipping vision/audio/speech under `--spotlight`) alongside `LFM3-1.7B`/`2B` (`model.*`).
+   - Attaches a compact `spotlight_head.safetensors` (`97.9 KiB`) over the 6 global full-attention layers (`[2, 6, 10, 14, 18, 22]` × `16` heads): per-head learned pre-softmax temperatures (`head_inv_temps`), linear weights (`head_weights`), and a 2-layer SiLU MLP over pooled `[mean, max, sum, log1p(100*sum)]` item features -> calibrated `[0.0, 1.0]` probabilities with `0` decode tokens.
+2. **Training & Calibration (`tools/train_spotlight_lfm3.py`)**:
+   - Supports `cuda` (ROCm/HIP), `mps` (Apple Silicon), and `cpu`; freezes the text backbone (with optional Q/K LoRA on the 6 global layers) and trains on file-order-unbiased SWE git commits + optional Option A teacher scores (`--swe-jsonl`, `--from-git-repo`, `--option-a-url`).
+   - Held-out future-commit SWE validation (`354` train / `98` eval across `hix2`, `vllm`, `radiance`): `hit@1: 0.276 -> 0.694`, `hit@5: 0.520 -> 0.857`, `mrr@10: 0.379 -> 0.767`, `macro_auroc: 0.623 -> 0.853` (`eval_bce: 0.696 -> 0.315`).

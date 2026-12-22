@@ -746,7 +746,10 @@ kernel void hix2_lfm3_spotlight_lse_f16(
     const uint32_t kvh = h / (n_q / n_kv);
     const uint32_t cpr = hd >> 3;
     const uint32_t kv_len = a.q_pos_start + qi + 1u;
-    const float scale = rsqrt(float(hd));
+    const float inv_temp = (a.head_inv_temps_va != 0ull)
+        ? reinterpret_cast<device const float*>(a.head_inv_temps_va)[h]
+        : 1.0f;
+    const float scale = rsqrt(float(hd)) * inv_temp;
 
     device const uint16_t* q = reinterpret_cast<device const uint16_t*>(a.q_va);
     device const uint16_t* k_cache = reinterpret_cast<device const uint16_t*>(a.k_cache_va);
@@ -825,6 +828,7 @@ kernel void hix2_lfm3_spotlight_accum_f16(
     device const int32_t* block_table = reinterpret_cast<device const int32_t*>(a.block_table_va);
     device const float* lse = reinterpret_cast<device const float*>(a.lse_va);
     device const float* head_w = reinterpret_cast<device const float*>(a.head_weights_va);
+    device const float* head_inv_t = reinterpret_cast<device const float*>(a.head_inv_temps_va);
     device float* out_scores = reinterpret_cast<device float*>(a.out_scores_va);
 
     threadgroup uint4 Qs_u4[16];
@@ -853,6 +857,7 @@ kernel void hix2_lfm3_spotlight_accum_f16(
         for (uint32_t h = h0; h < h1; ++h) {
             const float w = weighted ? head_w[h] : 1.0f;
             if (w == 0.0f) continue;
+            const float eff_scale = (head_inv_t != nullptr) ? (scale * head_inv_t[h]) : scale;
 
             for (uint32_t qi = 0u; qi < a.q_m; ++qi) {
                 if (lane < cpr) {
@@ -868,7 +873,7 @@ kernel void hix2_lfm3_spotlight_accum_f16(
                 }
                 if (valid_k && k_pos <= (a.q_pos_start + qi)) {
                     const float lse_val = lse[uint64_t(qi) * n_q + h];
-                    const float p = exp2((s * scale - lse_val) * HIX2_LOG2E);
+                    const float p = exp2((s * eff_scale - lse_val) * HIX2_LOG2E);
                     acc += p * w;
                 }
                 threadgroup_barrier(mem_flags::mem_threadgroup);

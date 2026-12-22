@@ -12,6 +12,7 @@ const hix2pack = @import("../../loader/hix2pack.zig");
 const st_dir = @import("../../loader/safetensors_dir.zig");
 const model_pack = @import("../pack.zig");
 const hi4_dequant = @import("../../loader/hi4_dequant.zig");
+const cfgm = @import("config.zig");
 
 pub const CODEC_PREFIX = "audio_tokenizer.";
 
@@ -43,10 +44,12 @@ fn addDirItems(
     dir: *st_dir.SafetensorsDir,
     prefix: []const u8,
     mc: anytype,
+    text_only: bool,
 ) !void {
     var keys = std.ArrayList([]const u8).empty;
     try collectKeys(allocator, dir, &keys);
     for (keys.items) |k| {
+        if (text_only and !cfgm.Lfm3Config.isTextBackboneTensor(k)) continue;
         if (std.mem.indexOf(u8, k, ".hi4_") != null) {
             try list.append(allocator, .{
                 .dir = dir,
@@ -295,6 +298,16 @@ pub fn packLfm3CheckpointAtomic(
     out_pack_path: []const u8,
     out: anytype,
 ) !hix2pack.Hix2PackHeader {
+    return packLfm3CheckpointAtomicEx(allocator, model_dir, out_pack_path, false, out);
+}
+
+pub fn packLfm3CheckpointAtomicEx(
+    allocator: std.mem.Allocator,
+    model_dir: []const u8,
+    out_pack_path: []const u8,
+    text_only: bool,
+    out: anytype,
+) !hix2pack.Hix2PackHeader {
     var arena_state = std.heap.ArenaAllocator.init(allocator);
     defer arena_state.deinit();
     const arena = arena_state.allocator();
@@ -311,13 +324,13 @@ pub fn packLfm3CheckpointAtomic(
     const codec_dir_path = try std.fmt.allocPrint(arena, "{s}/audio_tokenizer", .{model_dir});
     const codec_file = try std.fmt.allocPrint(arena, "{s}/model.safetensors", .{codec_dir_path});
     var codec_dir: ?st_dir.SafetensorsDir = null;
-    if (fileExists(arena, codec_file)) codec_dir = try st_dir.SafetensorsDir.open(arena, codec_dir_path);
+    if (!text_only and fileExists(arena, codec_file)) codec_dir = try st_dir.SafetensorsDir.open(arena, codec_dir_path);
     defer if (codec_dir) |*d| d.deinit();
 
     // Deterministic order: main items by name, then codec items by name.
     var items = std.ArrayList(Item).empty;
-    try addDirItems(arena, &items, &main_dir, "", mc);
-    if (codec_dir) |*cd| try addDirItems(arena, &items, cd, CODEC_PREFIX, mc);
+    try addDirItems(arena, &items, &main_dir, "", mc, text_only);
+    if (codec_dir) |*cd| try addDirItems(arena, &items, cd, CODEC_PREFIX, mc, false);
 
     const hi4_stats = try validateHi4Items(arena, items.items, mc);
     const has_hi4_tensors = hi4_stats.native_fields != 0;

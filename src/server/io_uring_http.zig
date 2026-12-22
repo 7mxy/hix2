@@ -1286,6 +1286,9 @@ pub const IoUringHttpServer = struct {
                         .heads = sp_req.heads,
                         .thinking = sp_req.thinking,
                         .per_head = sp_req.per_head,
+                        .num_lines = built.line_map.num_lines,
+                        .line_entries = built.line_map.token_entries,
+                        .line_weights = built.line_map.weights,
                     }) catch |err| {
                         self.handleSpotlightError(idx, err, req_id);
                         return;
@@ -1647,6 +1650,9 @@ pub const IoUringHttpServer = struct {
                             .heads = sp.pending.req.heads,
                             .thinking = sp.pending.req.thinking,
                             .per_head = sp.pending.req.per_head,
+                            .num_lines = sp.pending.built.line_map.num_lines,
+                            .line_entries = sp.pending.built.line_map.token_entries,
+                            .line_weights = sp.pending.built.line_map.weights,
                         })) |sp_res_val| {
                             var sp_res = sp_res_val;
                             defer sp_res.deinit(self.allocator);

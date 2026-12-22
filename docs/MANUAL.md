@@ -182,6 +182,8 @@ Tagged `v*` releases auto-publish the distroless image to `ghcr.io/blivioniag/hi
 | `--steer-alpha <f32>` | — | `null` | finite float | Override GLP `glp.alpha_default` (`0.0` = no-op; default: file metadata or `1.0`) |
 | `--steer-layers <spec>` | — | `null` | e.g. `12-24` or `10,12,14` | Filter active steering layers |
 | `--steer-allow-hook-mismatch` | — | `false` | flag | Explicit opt-in to override `glp.hook_point` / `direction.0` conformance checks |
+| `--spotlight` | — | `false` | flag | Spotlight-only mode on LFM3-Omni (skips vision/audio/speech towers for minimal VRAM) |
+| `--spotlight-head <path>` | — | auto-detect sibling `spotlight_head.safetensors` | `.safetensors` path | Load trained LFM3 Spotlight sidecar head (`[6, 16]` weights/temps + 2-layer MLP) for calibrated `[0.0, 1.0]` `/v1/spotlight` scoring |
 | `-h`, `--help` | — | — | flag | Print command usage and exit |
 
 ### `hix2 pack <model-dir> [out.hix2pack]`
@@ -204,24 +206,31 @@ This command supports the native DeepSeek-V4.1-Flash-1214 safetensors layout, wi
 - `POST /v1/chat/completions`: OpenAI chat completions (`stream: false | true` SSE, multimodal text, image, video, and audio). Accepts optional `"steer_alpha": <float|null>`.
 - `POST /v1/messages`: Anthropic Messages API (`system`, text, base64 `image` blocks, `stream: false | true` SSE). Accepts optional `"steer_alpha": <float|null>`.
 - `GET /v1/spotlight`: Capability probe (`204 No Content` when Spotlight is supported by the loaded engine, `501 Not Implemented` otherwise).
-- `POST /v1/spotlight`: Zero-decode prefill attention line/item scorer (`LFM3` on Linux RDNA & macOS Apple Silicon `hix2-kir-metal`, `Qwen4` on Linux RDNA; `application/json`, `Content-Encoding: zstd` / `gzip`, `32 MiB` limit).
+- `POST /v1/spotlight`: Zero-decode prefill attention line/item scorer (`LFM3` / `LFM3-Omni` on Linux RDNA & macOS Apple Silicon `hix2-kir-metal`, `Qwen4` on Linux RDNA; `application/json`, `Content-Encoding: zstd` / `gzip`, `32 MiB` limit).
 
 ### Spotlight (`GET/POST /v1/spotlight`)
 
-- **Backends & models:** `LFM3` / `LFM3-Omni` on Linux RDNA (`/dev/kfd`) and macOS Apple Silicon (`hix2-kir-metal`); `Qwen4` on Linux RDNA.
-- **Quickstart (macOS Apple Silicon or Linux RDNA):**
+- **Backends & models:** `LFM3` / `LFM3-Omni` on Linux RDNA (`/dev/kfd`) and macOS Apple Silicon (`hix2-kir-metal`); `Qwen4` on Linux RDNA; `train_spotlight_lfm3.py` supports `cuda` (ROCm/HIP), `mps`, and `cpu`.
+- **Quickstart (macOS Apple Silicon or Linux RDNA; `--spotlight` skips `LFM3-Omni` multimodal towers, `--spotlight-head` loads calibrated `[0.0, 1.0]` sidecar weights or auto-detects sibling `spotlight_head.safetensors`):**
 
 ```bash
-hix2 serve /path/to/LFM3-1.7B --host 127.0.0.1 --port 8000
+hix2 serve LiquidAI/LFM3-Omni-2B --gpus 0 --spotlight --spotlight-head spotlight_head.safetensors --host 127.0.0.1 --port 8000
 ```
 
-- **Probe & minimal Stencil request:**
+- **Probe & minimal Stencil request (`204` ready, `501` unsupported engine, `413` > `32 MiB`):**
 
 ```bash
 curl -sf -o /dev/null http://127.0.0.1:8000/v1/spotlight && echo "spotlight ready (204)"
 curl -s http://127.0.0.1:8000/v1/spotlight \
   -H 'Content-Type: application/json' \
-  -d '{"items":["const port = 8080;","const SECRET_KEY = \"amber-9\";","return true;"],"questions":{"q1":{"probe":"SECRET_KEY"}}}'
+  -d '{
+    "model": "LiquidAI/LFM3-Omni-2B",
+    "state": {"intent": "Fix LFM3-Omni weight prefix loading"},
+    "source": "src/model/lfm3/loader.zig",
+    "items": ["pub const TextPrefix = enum {", "    model_language_model,", "};"],
+    "questions": {"q1": {"probe": "Which enum variant selects LFM3-Omni text weights?"}}
+  }'
+# {"answers":{"q1":{"scores":[0.412300,0.891400,0.104200]}},"usage":{"input_tokens":64}}
 ```
 
 ### Attribution (GLP, FITQ, MoE Token-Alpha)

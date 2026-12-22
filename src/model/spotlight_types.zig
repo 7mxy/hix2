@@ -27,6 +27,17 @@ pub const SpotlightQuerySlice = struct {
     }
 };
 
+pub const SpotlightTokenLineWeight = struct {
+    /// 0-based index into `lines`.
+    line_idx: u32,
+    weight: f32,
+};
+
+pub const SpotlightTokenLineEntry = struct {
+    offset: u32,
+    len: u16,
+};
+
 pub const SpotlightRequest = struct {
     /// Shared `(chat_prefix + state + source + items)` tokens prefills once.
     prefix_tokens: []const u32,
@@ -37,6 +48,10 @@ pub const SpotlightRequest = struct {
     heads: []const SpotlightHeadWeight = &.{},
     thinking: SpotlightThinking = .high,
     per_head: bool = false,
+    /// Optional line/item map for engines carrying a calibrated sidecar SpotlightHead (e.g. LFM3).
+    num_lines: usize = 0,
+    line_entries: []const SpotlightTokenLineEntry = &.{},
+    line_weights: []const SpotlightTokenLineWeight = &.{},
 };
 
 pub const SpotlightHeadScores = struct {
@@ -48,6 +63,8 @@ pub const SpotlightHeadScores = struct {
 pub const SpotlightQueryScores = struct {
     /// Aggregated per-context-token scores (len = ctx_tok_end - ctx_tok_start).
     token_scores: []f32,
+    /// Optional calibrated per-item scores in `[0.0, 1.0]` when a sidecar SpotlightHead scored them.
+    line_scores: []f32 = &.{},
     /// Optional per-head token scores when `per_head == true`.
     head_scores: []SpotlightHeadScores = &.{},
 };
@@ -58,6 +75,7 @@ pub const SpotlightResult = struct {
     pub fn deinit(self: *SpotlightResult, allocator: std.mem.Allocator) void {
         for (self.query_scores) |qs| {
             if (qs.token_scores.len > 0) allocator.free(qs.token_scores);
+            if (qs.line_scores.len > 0) allocator.free(qs.line_scores);
             for (qs.head_scores) |hs| {
                 if (hs.token_scores.len > 0) allocator.free(hs.token_scores);
             }

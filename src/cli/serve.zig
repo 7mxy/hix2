@@ -104,6 +104,7 @@ pub const ServingSizingInput = struct {
     explicit_max_seq_len: ?usize = null,
     explicit_kv_blocks: ?usize = null,
     moe_offload_vram_mb: usize = 0,
+    extra_prefill_scratch_bytes: u64 = 0,
     model_cfg: model_config.ModelConfig = .{},
 };
 
@@ -148,7 +149,7 @@ pub fn resolveServingSeqAndKvBlocks(in: ServingSizingInput) ServingSizingResult 
         in.pack_dense_i8_bytes
     else
         ((2_000 * @as(u64, 1024 * 1024)) / w + 200 * @as(u64, 1024 * 1024));
-    const runtime_headroom: u64 = computeInkling2RuntimeHeadroom(mc, in.kv_mode, in.tp_world, in.max_active_seqs, in.vision_max_cells);
+    const runtime_headroom: u64 = computeInkling2RuntimeHeadroom(mc, in.kv_mode, in.tp_world, in.max_active_seqs, in.vision_max_cells) +| in.extra_prefill_scratch_bytes;
     const static_est = pack_per_rank + moe_pool_vram + dense_i8_est + runtime_headroom;
     const avail_kv_bytes: u64 = if (budget_bytes > static_est) budget_bytes - static_est else 256 * @as(u64, 1024 * 1024);
 
@@ -334,6 +335,10 @@ fn serveHttpWithModel(
         };
     }
 }
+
+pub const INKLING2_PREFILL_WS_BASE_BYTES: u64 = 32 * 1024 * 1024;
+/// Portion of `computeInkling2RuntimeHeadroom`'s 896 MiB base covering the default `chunk=768` prefill workspace.
+pub const INKLING2_BASELINE_PREFILL_WS_BYTES: u64 = 640 * 1024 * 1024;
 
 pub fn computeInkling2RuntimeHeadroom(
     mc: model_config.ModelConfig,
@@ -1552,7 +1557,7 @@ pub fn runQwen4ServeOrLoopback(opts: Qwen4ServeOpts, out: anytype) !void {
         std.math.clamp(std.fmt.parseInt(u64, std.mem.sliceTo(raw, 0), 10) catch 90, 25, 95)
     else if (q4_stream_sizing != null)
         90
-    else if (c.tp_world >= 2)
+    else if (c.tp_world >= 2 or c.max_active_seqs == 1)
         85
     else
         60;
@@ -1669,34 +1674,16 @@ pub fn runQwen4ServeOrLoopback(opts: Qwen4ServeOpts, out: anytype) !void {
     else
         @as(u64, q4_max_seqs) * q4_est_full.per_slot_bytes;
     const q4_rem_vram: u64 = q4_avail_vram -| (q4_weights_active + q4_min_state_est);
-    const q4_chunk: u32 = if (q4_chunk_env > 0)
-        chunk_policy.selectPrefillChunk(.{
-            .cu_count = q4_eff_cu_count,
-            .tp_world = c.tp_world,
-            .avail_scratch_vram = q4_rem_vram,
-            .scratch_base_bytes = q4_base_scratch,
-            .scratch_bytes_per_tok = q4_per_tok_scratch,
-            .max_chunk_cap = q4_chunk_env,
-            .cu_tok_mult = 128,
-        })
-    else if (q4_rdna1_tp2_offload_1k and offload_plan.moe_offload_vram_mb > 0)
-        chunk_policy.selectPrefillChunk(.{
-            .cu_count = q4_eff_cu_count,
-            .tp_world = c.tp_world,
-            .avail_scratch_vram = q4_rem_vram,
-            .scratch_base_bytes = q4_base_scratch,
-            .scratch_bytes_per_tok = q4_per_tok_scratch,
-            .max_chunk_cap = 1024,
-            .cu_tok_mult = 29,
-        })
-    else
-        selectQwen4PrefillChunk(
-            q4_eff_cu_count,
-            c.tp_world,
-            q4_rem_vram,
-            q4_base_scratch,
-            q4_per_tok_scratch,
-        );
+    const q4_chunk: u32 = selectQwen4RuntimePrefillChunk(
+        q4_eff_cu_count,
+        c.tp_world,
+        q4_avail_vram,
+        q4_rem_vram,
+        q4_base_scratch,
+        q4_per_tok_scratch,
+        offload_plan.moe_offload_vram_mb,
+        q4_chunk_env,
+    );
     const q4_actual_scratch: u64 = q4_base_scratch + @as(u64, q4_chunk) * q4_per_tok_scratch;
     const q4_snap_reserve: u64 = if (q4_max_seq >= 16_384) q4_est_full.snapshot_slot_bytes else 0;
     const q4_kv_blocks_per_layer: usize = if (q4_stream_sizing) |ss|
@@ -2007,8 +1994,20 @@ pub fn runLfm3Serve(opts: Lfm3ServeOpts, out: anytype) !void {
         32 * @as(u64, 1024 * 1024 * 1024);
     const budget: u64 = @intFromFloat(@as(f64, @floatFromInt(raw_vram_bytes)) * c.gpu_mem_util);
     while (ecfg.max_active_seqs > 1 and lfm3_engine.estimateVramBytes(ecfg) > budget) ecfg.max_active_seqs -= 1;
-    while (ecfg.is_d1 and ecfg.max_chunk > 512 and lfm3_engine.estimateVramBytes(ecfg) > budget) {
-        ecfg.max_chunk = @max(@as(u32, 512), ecfg.max_chunk / 2);
+    if (ecfg.is_d1 and ecfg.max_chunk > 512) {
+        const Lfm3FitCtx = struct {
+            cfg: lfm3_engine.EngineConfig,
+            budget_bytes: u64,
+            fn fits(ctx: @This(), chunk: u32) bool {
+                var c_try = ctx.cfg;
+                c_try.max_chunk = chunk;
+                return lfm3_engine.estimateVramBytes(c_try) <= ctx.budget_bytes;
+            }
+        };
+        ecfg.max_chunk = chunk_policy.resolveChunkWithFallback(ecfg.max_chunk, 512, Lfm3FitCtx{
+            .cfg = ecfg,
+            .budget_bytes = budget,
+        }, Lfm3FitCtx.fits);
     }
     if (lfm3_engine.estimateVramBytes(ecfg) > budget) {
         try out.print("Error: insufficient VRAM for lfm3_omni context={d} (need {d} MiB, budget {d} MiB); pass --max-seq-len <n>\n", .{
@@ -2581,6 +2580,50 @@ pub fn runModernBertServe(opts: ModernBertServeOpts, out: anytype) !void {
     );
 }
 
+pub fn parseMistral5ChunkOverride(raw_opt: ?[]const u8) struct { chunk: u32, is_auto: bool } {
+    const default_chunk: u32 = 2048;
+    if (raw_opt) |raw| {
+        if (std.fmt.parseInt(u32, raw, 10)) |parsed| {
+            return .{
+                .chunk = @intCast(std.math.clamp(parsed, 64, 2048)),
+                .is_auto = false,
+            };
+        } else |_| {}
+    }
+    return .{ .chunk = default_chunk, .is_auto = true };
+}
+
+pub fn selectInkling2RuntimePrefillChunk(
+    cu_count: u32,
+    tp_world: u32,
+    avail_scratch_vram: u64,
+    offload_ws_per_tok: u64,
+    resident_per_tok: u64,
+    use_offload_chunk: bool,
+    offload_target_chunk: u32,
+) usize {
+    if (use_offload_chunk) {
+        return chunk_policy.selectOffloadPrefillChunk(.{
+            .cu_count = cu_count,
+            .tp_world = tp_world,
+            .avail_scratch_vram = avail_scratch_vram,
+            .scratch_base_bytes = INKLING2_PREFILL_WS_BASE_BYTES,
+            .scratch_bytes_per_tok = offload_ws_per_tok,
+            .max_chunk_cap = 768,
+            .cu_tok_mult = 11,
+        }, true, offload_target_chunk, 29);
+    }
+    return chunk_policy.selectPrefillChunk(.{
+        .cu_count = cu_count,
+        .tp_world = tp_world,
+        .avail_scratch_vram = avail_scratch_vram,
+        .scratch_base_bytes = INKLING2_PREFILL_WS_BASE_BYTES,
+        .scratch_bytes_per_tok = resident_per_tok,
+        .max_chunk_cap = 768,
+        .cu_tok_mult = 11,
+    });
+}
+
 pub fn runMistral5Serve(opts: Mistral5ServeOpts, out: anytype) !void {
     const c = opts.common;
     try rejectNonQwen4MoeServeOpts(c.moe_topk, c.moe_token_alpha_explicit, out);
@@ -2612,12 +2655,10 @@ pub fn runMistral5Serve(opts: Mistral5ServeOpts, out: anytype) !void {
         return error.MissingMtpWeights;
     }
     const m5_max_seq: u32 = @intCast(c.max_seq_len_opt orelse @min(@as(usize, 131_072), info.mc.max_position_embeddings));
-    const m5_chunk_default: u32 = if (c.tp_world >= 4) 2048 else 512;
-    const m5_chunk_raw: u32 = if (std.c.getenv("HIX2_M5_CHUNK")) |raw|
-        std.fmt.parseInt(u32, std.mem.sliceTo(raw, 0), 10) catch m5_chunk_default
-    else
-        m5_chunk_default;
-    const m5_chunk: u32 = @intCast(std.math.clamp(m5_chunk_raw, 64, 2048));
+    const m5_chunk_env = std.c.getenv("HIX2_M5_CHUNK");
+    const m5_chunk_override = parseMistral5ChunkOverride(if (m5_chunk_env) |raw| std.mem.sliceTo(raw, 0) else null);
+    const m5_chunk: u32 = m5_chunk_override.chunk;
+    const m5_chunk_auto: bool = m5_chunk_override.is_auto;
     const mtp_swap_order = if (std.c.getenv("HIX2_MTP_SWAP_ORDER")) |raw|
         !std.mem.eql(u8, std.mem.sliceTo(raw, 0), "0")
     else
@@ -2665,7 +2706,7 @@ pub fn runMistral5Serve(opts: Mistral5ServeOpts, out: anytype) !void {
 
     var ecfg_floor = ecfg;
     ecfg_floor.max_active_seqs = 1;
-    if (c.tp_world >= 4 and ecfg_floor.max_chunk > 512 and std.c.getenv("HIX2_M5_CHUNK") == null) {
+    if (ecfg_floor.max_chunk > 512 and m5_chunk_auto) {
         ecfg_floor.max_chunk = 512;
     }
     ecfg_floor.kv_mode = opts.kv_cache_mode_opt orelse .int8_per32;
@@ -2754,8 +2795,41 @@ pub fn runMistral5Serve(opts: Mistral5ServeOpts, out: anytype) !void {
         });
     }
 
+    const M5FitCtx = struct {
+        info: *const mistral5_weights.PackVramInfo,
+        ecfg: mistral5_engine.EngineConfig,
+        tp_world: u32,
+        budget: u64,
+        min_pool_blocks: u32,
+        fn fits(ctx: @This(), chunk: u32) bool {
+            var cfg_try = ctx.ecfg;
+            cfg_try.max_chunk = chunk;
+            return mistral5_engine.computePoolBlocksForBudget(ctx.info, cfg_try, ctx.tp_world, ctx.budget) >= ctx.min_pool_blocks;
+        }
+        fn resolveChunk(
+            info_p: *const mistral5_weights.PackVramInfo,
+            cfg_base: mistral5_engine.EngineConfig,
+            tp_w: u32,
+            b: u64,
+            min_blks: u32,
+            auto_chunk: bool,
+        ) u32 {
+            if (!auto_chunk or cfg_base.max_chunk <= 512) return cfg_base.max_chunk;
+            return chunk_policy.resolveChunkWithFallback(cfg_base.max_chunk, 512, @This(){
+                .info = info_p,
+                .ecfg = cfg_base,
+                .tp_world = tp_w,
+                .budget = b,
+                .min_pool_blocks = min_blks,
+            }, fits);
+        }
+    };
+
     if (opts.kv_cache_mode_opt == null) {
-        const fp16_blocks = mistral5_engine.computePoolBlocksForBudget(&info, ecfg, c.tp_world, budget);
+        const fp16_chunk = M5FitCtx.resolveChunk(&info, ecfg, c.tp_world, budget, min_pool_blocks, m5_chunk_auto);
+        var fp16_cfg = ecfg;
+        fp16_cfg.max_chunk = fp16_chunk;
+        const fp16_blocks = mistral5_engine.computePoolBlocksForBudget(&info, fp16_cfg, c.tp_world, budget);
         if (fp16_blocks < min_pool_blocks) {
             kv_mode = .int8_per32;
             ecfg.kv_mode = .int8_per32;
@@ -2768,6 +2842,8 @@ pub fn runMistral5Serve(opts: Mistral5ServeOpts, out: anytype) !void {
                 c.tp_world,
                 ecfg.max_active_seqs,
             });
+        } else {
+            ecfg.max_chunk = fp16_chunk;
         }
     }
 
@@ -2776,9 +2852,11 @@ pub fn runMistral5Serve(opts: Mistral5ServeOpts, out: anytype) !void {
     {
         var stream_cfg = ecfg;
         stream_cfg.kv_resident_tokens = auto_resident_default;
+        stream_cfg.max_chunk = M5FitCtx.resolveChunk(&info, stream_cfg, c.tp_world, budget, min_pool_blocks, m5_chunk_auto);
         const stream_blocks = mistral5_engine.computePoolBlocksForBudget(&info, stream_cfg, c.tp_world, budget);
         if (stream_blocks >= min_pool_blocks or opts.kv_cache_mode_opt != null) {
             ecfg.kv_resident_tokens = auto_resident_default;
+            ecfg.max_chunk = stream_cfg.max_chunk;
             try out.print("[hix2-serve] mistral5 auto-enabled dsa_kvstream (resident={d}tok kv_cache={s} ctx={d} TP={d})\n", .{
                 ecfg.kv_resident_tokens,
                 @tagName(ecfg.kv_mode),
@@ -2791,17 +2869,13 @@ pub fn runMistral5Serve(opts: Mistral5ServeOpts, out: anytype) !void {
     while (ecfg.max_active_seqs > 1 and
         mistral5_engine.computePoolBlocksForBudget(&info, ecfg, c.tp_world, budget) < min_pool_blocks)
     {
-        if (ecfg.max_chunk > 512 and c.tp_world >= 4 and std.c.getenv("HIX2_M5_CHUNK") == null) {
-            ecfg.max_chunk /= 2;
+        if (ecfg.max_chunk > 512 and m5_chunk_auto) {
+            ecfg.max_chunk = @max(@as(u32, 512), ecfg.max_chunk / 2);
         } else {
             ecfg.max_active_seqs -= 1;
         }
     }
-    while (ecfg.max_chunk > 512 and std.c.getenv("HIX2_M5_CHUNK") == null and
-        mistral5_engine.computePoolBlocksForBudget(&info, ecfg, c.tp_world, budget) < min_pool_blocks)
-    {
-        ecfg.max_chunk /= 2;
-    }
+    ecfg.max_chunk = M5FitCtx.resolveChunk(&info, ecfg, c.tp_world, budget, min_pool_blocks, m5_chunk_auto);
     const fit_blocks = mistral5_engine.computePoolBlocksForBudget(&info, ecfg, c.tp_world, budget);
     if (fit_blocks < min_pool_blocks) {
         var fail_cfg = ecfg;
@@ -3042,6 +3116,23 @@ pub fn runInkling2ServeOrLoopback(opts: Inkling2ServeOpts, out: anytype) !void {
         SpillPaths{ .allocator = c.allocator };
     defer spill.deinit();
 
+    const ink_mc = c.active_model_cfg;
+    const ink_inter_loc: u64 = @max(@as(u64, 1), @as(u64, ink_mc.intermediate_size) / w64);
+    const ink_ws_per_tok: u64 = @as(u64, ink_mc.hidden_size) * 144 +
+        @as(u64, ink_mc.num_experts_per_tok) * (ink_inter_loc * 4 + @as(u64, ink_mc.hidden_size) * 5 + 12) +
+        @as(u64, ink_mc.num_attention_heads) * (@as(u64, ink_mc.head_dim) + 2) * 32 * 4;
+    // Inkling-2 prefill workspace & kernels are validated up to chunk=1024 (prefill_test M_max=1024;
+    // chunk=2048 corrupts 16K/64K needle output and drops offload KV below 128K).
+    // Reserve the full workspace delta above INKLING2_BASELINE_PREFILL_WS_BYTES (640 MiB inside
+    // computeInkling2RuntimeHeadroom) so no unbudgeted token credit is needed at selection time.
+    const ink_offload_target_chunk: u32 = if (offload_plan.moe_offload_vram_mb > 0) 1024 else 768;
+    const ink_target_ws_bytes: u64 = INKLING2_PREFILL_WS_BASE_BYTES + @as(u64, ink_offload_target_chunk) * ink_ws_per_tok;
+    const ink_extra_req: u64 = if (offload_plan.moe_offload_vram_mb > 0)
+        ink_target_ws_bytes -| INKLING2_BASELINE_PREFILL_WS_BYTES
+    else
+        0;
+    const ink_extra_scratch: u64 = if (ink_extra_req > 0 and ink_extra_req <= avail_budget / 10) ink_extra_req else 0;
+
     const sizing = resolveServingSeqAndKvBlocks(.{
         .has_pack = (c.pack_file_path != null),
         .pack_payload_bytes = pack_payload_bytes,
@@ -3057,6 +3148,7 @@ pub fn runInkling2ServeOrLoopback(opts: Inkling2ServeOpts, out: anytype) !void {
         .max_active_seqs = c.max_active_seqs,
         .explicit_max_seq_len = c.max_seq_len_opt,
         .moe_offload_vram_mb = offload_plan.moe_offload_vram_mb,
+        .extra_prefill_scratch_bytes = ink_extra_scratch,
         .model_cfg = c.active_model_cfg,
     });
     var opt_tok: ?tokenizer.BpeTokenizer = if (c.tokenizer_path) |tp| try tokenizer.BpeTokenizer.loadFromFile(c.allocator, tp) else null;
@@ -3072,25 +3164,29 @@ pub fn runInkling2ServeOrLoopback(opts: Inkling2ServeOpts, out: anytype) !void {
         offloaded_per_rank + @as(u64, offload_plan.moe_offload_vram_mb) * 1024 * 1024
     else
         full_weights_per_rank;
-    const ink_mc = c.active_model_cfg;
     const ink_nkv_loc: u64 = @max(@as(u64, 1), @as(u64, ink_mc.num_key_value_heads) / w64);
     const ink_full_visits: u64 = @max(@as(u64, 1), @as(u64, ink_mc.fullAttnVisits()));
     const ink_kv_bytes: u64 = @as(u64, sizing.blocks_per_visit) * ink_full_visits *
         @as(u64, kv_conv_pager.bytesPerBlock(opts.kv_cache_mode, @intCast(ink_nkv_loc), ink_mc.head_dim, kv_conv_pager.BLOCK_SIZE));
-    const ink_rem_vram: u64 = avail_budget -| (ink_weights_active + ink_kv_bytes + computeInkling2RuntimeHeadroom(ink_mc, opts.kv_cache_mode, c.tp_world, c.max_active_seqs, vis_cells_budget));
-    const ink_inter_loc: u64 = @max(@as(u64, 1), @as(u64, ink_mc.intermediate_size) / w64);
+    const ink_base_headroom = computeInkling2RuntimeHeadroom(ink_mc, opts.kv_cache_mode, c.tp_world, c.max_active_seqs, vis_cells_budget);
+    const ink_use_offload_chunk = (offload_plan.moe_offload_vram_mb > 0 and ink_extra_scratch > 0);
+    const ink_eff_headroom: u64 = if (ink_use_offload_chunk)
+        ink_base_headroom -| INKLING2_BASELINE_PREFILL_WS_BYTES
+    else
+        ink_base_headroom;
+    const ink_rem_vram: u64 = avail_budget -| (ink_weights_active + ink_kv_bytes + ink_eff_headroom);
     const ink_per_tok_scratch: u64 = @as(u64, ink_mc.hidden_size) * 16 +
         @as(u64, ink_mc.num_experts_per_tok) * (ink_inter_loc * 4 + @as(u64, ink_mc.hidden_size) * 4) +
         @as(u64, ink_mc.num_attention_heads) * @as(u64, ink_mc.head_dim) * 16;
-    const ink_prefill_chunk: usize = chunk_policy.selectPrefillChunk(.{
-        .cu_count = ink_cu_count,
-        .tp_world = c.tp_world,
-        .avail_scratch_vram = ink_rem_vram,
-        .scratch_base_bytes = 32 * 1024 * 1024,
-        .scratch_bytes_per_tok = ink_per_tok_scratch,
-        .max_chunk_cap = 768,
-        .cu_tok_mult = 11,
-    });
+    const ink_prefill_chunk: usize = selectInkling2RuntimePrefillChunk(
+        ink_cu_count,
+        c.tp_world,
+        ink_rem_vram,
+        ink_ws_per_tok,
+        ink_per_tok_scratch,
+        ink_use_offload_chunk,
+        ink_offload_target_chunk,
+    );
 
     const eng_cfg = continuous_batch.EngineConfig{
         .kv_mode = opts.kv_cache_mode,
@@ -3777,6 +3873,48 @@ pub fn resolveQwen4PlacementPlan(in: Qwen4PlacementInput) Qwen4PlacementPlan {
     };
 }
 
+pub fn selectQwen4RuntimePrefillChunk(
+    cu_count: u32,
+    tp_world: u32,
+    avail_vram: u64,
+    avail_scratch_vram: u64,
+    scratch_base_bytes: u64,
+    scratch_bytes_per_tok: u64,
+    moe_offload_vram_mb: usize,
+    chunk_env: u32,
+) u32 {
+    if (chunk_env > 0) {
+        return chunk_policy.selectPrefillChunk(.{
+            .cu_count = cu_count,
+            .tp_world = tp_world,
+            .avail_scratch_vram = avail_scratch_vram,
+            .scratch_base_bytes = scratch_base_bytes,
+            .scratch_bytes_per_tok = scratch_bytes_per_tok,
+            .max_chunk_cap = chunk_env,
+            .cu_tok_mult = 128,
+        });
+    }
+    if (moe_offload_vram_mb > 0 and tp_world < 4) {
+        const offload_cap: u32 = if (avail_vram >= 14 * @as(u64, 1024 * 1024 * 1024)) 2048 else 1024;
+        return chunk_policy.selectOffloadPrefillChunk(.{
+            .cu_count = cu_count,
+            .tp_world = tp_world,
+            .avail_scratch_vram = avail_scratch_vram,
+            .scratch_base_bytes = scratch_base_bytes,
+            .scratch_bytes_per_tok = scratch_bytes_per_tok,
+            .max_chunk_cap = 768,
+            .cu_tok_mult = 11,
+        }, true, offload_cap, 29);
+    }
+    return selectQwen4PrefillChunk(
+        cu_count,
+        tp_world,
+        avail_scratch_vram,
+        scratch_base_bytes,
+        scratch_bytes_per_tok,
+    );
+}
+
 pub fn selectQwen4PrefillChunk(
     cu_count: u32,
     tp_world: u32,
@@ -3807,6 +3945,13 @@ test "selectQwen4PrefillChunk scales TP=4 cap cleanly while keeping TP=1 at 768"
     // Bounded scratch VRAM shrinks chunk safely below cap
     const c_tight = selectQwen4PrefillChunk(72, 4, 512 * 1024 * 1024, 128 * 1024 * 1024, 1024 * 1024);
     try std.testing.expect(c_tight <= 512);
+
+    // Offload-aware runtime prefill chunk scales TP=1/2 across 1024 (tight/8GiB) and 2048 (>=14GiB)
+    const giB: u64 = 1024 * 1024 * 1024;
+    try std.testing.expectEqual(@as(u32, 768), selectQwen4RuntimePrefillChunk(96, 1, 22 * giB, 2 * giB, 64 * 1024 * 1024, 480 * 1024, 0, 0));
+    try std.testing.expectEqual(@as(u32, 2048), selectQwen4RuntimePrefillChunk(96, 1, 22 * giB, 2 * giB, 64 * 1024 * 1024, 480 * 1024, 7749, 0));
+    try std.testing.expectEqual(@as(u32, 1024), selectQwen4RuntimePrefillChunk(36, 2, 7 * giB, 1 * giB, 64 * 1024 * 1024, 480 * 1024, 3071, 0));
+    try std.testing.expectEqual(@as(u32, 1024), selectQwen4RuntimePrefillChunk(96, 1, 22 * giB, 2 * giB, 64 * 1024 * 1024, 480 * 1024, 7749, 1024));
 }
 
 test "resolveQwen4PlacementPlan auto-enables host_embed and hc_sharded on tight 8GiB TP=4 to unlock 100% MoE residency" {
@@ -4226,6 +4371,81 @@ test "mistral5 serve preflight floor accepts TP=4 automatic chunk-size reduction
     const br_2048 = mistral5_engine.estimateVramBreakdown(&info, cfg_2048, 4);
     const br_512 = mistral5_engine.estimateVramBreakdown(&info, cfg_512, 4);
     try std.testing.expect(br_512.total_bytes < br_2048.total_bytes);
+
+    // TP=1 and TP=2 also resolve 2048 -> 1024 -> 512 via chunk_policy.resolveChunkWithFallback
+    const M5TestCtx = struct {
+        info: *const mistral5_weights.PackVramInfo,
+        base: mistral5_engine.EngineConfig,
+        tp: u32,
+        budget: u64,
+        fn fits(ctx: @This(), chunk: u32) bool {
+            var c_try = ctx.base;
+            c_try.max_chunk = chunk;
+            return mistral5_engine.estimateVramBreakdown(ctx.info, c_try, ctx.tp).total_bytes <= ctx.budget;
+        }
+    };
+    const br_1024_tp1 = mistral5_engine.estimateVramBreakdown(&info, blk: {
+        var c1 = cfg_2048;
+        c1.max_chunk = 1024;
+        break :blk c1;
+    }, 1);
+    try std.testing.expectEqual(@as(u32, 1024), chunk_policy.resolveChunkWithFallback(2048, 512, M5TestCtx{
+        .info = &info,
+        .base = cfg_2048,
+        .tp = 1,
+        .budget = br_1024_tp1.total_bytes,
+    }, M5TestCtx.fits));
+
+    // Malformed HIX2_M5_CHUNK overrides fall back to auto=true instead of pinning 2048 without fallback
+    const m5_null = parseMistral5ChunkOverride(null);
+    try std.testing.expectEqual(@as(u32, 2048), m5_null.chunk);
+    try std.testing.expect(m5_null.is_auto);
+    const m5_bad = parseMistral5ChunkOverride("invalid");
+    try std.testing.expectEqual(@as(u32, 2048), m5_bad.chunk);
+    try std.testing.expect(m5_bad.is_auto);
+    const m5_empty = parseMistral5ChunkOverride("");
+    try std.testing.expectEqual(@as(u32, 2048), m5_empty.chunk);
+    try std.testing.expect(m5_empty.is_auto);
+    const m5_valid = parseMistral5ChunkOverride("1024");
+    try std.testing.expectEqual(@as(u32, 1024), m5_valid.chunk);
+    try std.testing.expect(!m5_valid.is_auto);
+    try std.testing.expectEqual(@as(u32, 64), parseMistral5ChunkOverride("16").chunk);
+    try std.testing.expectEqual(@as(u32, 2048), parseMistral5ChunkOverride("4096").chunk);
+
+    // Streaming probe must fall back 2048 -> 1024 -> 512 before rejecting streaming on tight budgets
+    const min_pool: u32 = 131_072 / 16;
+    const tight_stream_budget = br_512.total_bytes + 1024 * 1024;
+    var stream_probe_cfg = cfg_2048;
+    const M5StreamFit = struct {
+        info: *const mistral5_weights.PackVramInfo,
+        ecfg: mistral5_engine.EngineConfig,
+        tp: u32,
+        budget: u64,
+        min_pool: u32,
+        fn fits(ctx: @This(), chunk: u32) bool {
+            var c_try = ctx.ecfg;
+            c_try.max_chunk = chunk;
+            return mistral5_engine.computePoolBlocksForBudget(ctx.info, c_try, ctx.tp, ctx.budget) >= ctx.min_pool;
+        }
+    };
+    const resolved_stream_chunk = chunk_policy.resolveChunkWithFallback(stream_probe_cfg.max_chunk, 512, M5StreamFit{
+        .info = &info,
+        .ecfg = stream_probe_cfg,
+        .tp = 4,
+        .budget = tight_stream_budget,
+        .min_pool = min_pool,
+    }, M5StreamFit.fits);
+    stream_probe_cfg.max_chunk = resolved_stream_chunk;
+    try std.testing.expectEqual(@as(u32, 512), resolved_stream_chunk);
+    try std.testing.expect(mistral5_engine.computePoolBlocksForBudget(&info, stream_probe_cfg, 4, tight_stream_budget) >= min_pool);
+}
+
+test "selectInkling2RuntimePrefillChunk fits 1024 when budgeted and clamps cleanly at 0 remaining" {
+    const ws_per_tok: u64 = 860_256;
+    const target_ws = INKLING2_PREFILL_WS_BASE_BYTES + 1024 * ws_per_tok;
+    try std.testing.expectEqual(@as(usize, 1024), selectInkling2RuntimePrefillChunk(96, 1, target_ws, ws_per_tok, 400_000, true, 1024));
+    try std.testing.expectEqual(@as(usize, 64), selectInkling2RuntimePrefillChunk(96, 1, 0, ws_per_tok, 400_000, true, 1024));
+    try std.testing.expectEqual(@as(usize, 64), selectInkling2RuntimePrefillChunk(96, 1, 16 * 1024 * 1024, ws_per_tok, 400_000, true, 1024));
 }
 
 test {

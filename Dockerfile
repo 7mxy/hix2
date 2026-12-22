@@ -1,7 +1,7 @@
 ARG ROCM_BUILDER_IMAGE=ghcr.io/blivioniag/hix2-ci:rocm10.2.0-zig0.17.1
 ARG ZIG_VERSION=0.17.1
 ARG ROCM_PATH=/opt/rocm
-ARG GPU_ARCH=both
+ARG GPU_ARCH=gfx1011,gfx1030,gfx1100
 
 # -----------------------------------------------------------------------------
 # Stage 1: Full offline HIP->HSACO + eBPF + static musl Zig compiler stage

@@ -1,8 +1,8 @@
 # hix2
 
-Bare-metal Zig 0.17.1 inference engine for AMD RDNA2 and RDNA3 GPUs — no ROCm runtime required.
+Bare-metal Zig 0.17.1 inference engine for AMD RDNA1/2/3 GPUs and Apple Silicon (`hix2-kir-metal`) — no ROCm runtime required on Linux.
 
-Serves **Mistral-5-Nano**, **Inkling-2-Mini**, **Qwen4**, and **LFM3-Omni** over OpenAI- and Anthropic-compatible HTTP/SSE APIs.
+Serves **Mistral-5-Nano**, **Muse-Glimmer-1.5**, **Inkling-2-Mini**, **Qwen4**, **LFM3-Omni**, and **DeepSeek-V4.1** (`Metal`) over OpenAI- and Anthropic-compatible HTTP/SSE APIs.
 
 ## Highlights
 
@@ -22,16 +22,19 @@ The full component map, including the eBPF watchdog, weight loader, prefix and K
 
 | Model | Modalities | GPU Serve | CPU Diagnostics |
 |---|---|---|---|
-| **Mistral-5-Nano** (`95B-A7B`, `HI2 v6.2 + QAD` + native `MXFP4` + graphed/batched MTP + `dsa_kvstream` + Radix Prefix Cache + VCN Pixtral Vision + `GLP v1–v4`) | Text, Image | 2 or 4 GPUs (`TP=2, 4` P2P) | — |
+| **Mistral-5-Nano** (`95B-A7B`, `HI2 v6.2 + QAD` + native `MXFP4` + graphed/batched MTP + `dsa_kvstream` + Radix Prefix Cache + VCN Pixtral Vision + `GLP v1–v4`) | Text, Image | 1, 2, or 4 GPUs (`TP=1, 2, 4` P2P) | — |
+| **Muse-Glimmer-1.5** (`30B`, `FITQ` + `DFlash-2` `block_size=16` + `GLP`) | Text | 1 GPU (`gfx1030` / `gfx1100`) | — |
+| **DeepSeek-V4.1** (`HI2 v6.2` + native `MXFP4`/`MXFP8` packer & KFD kernel tests) | Text | Apple Silicon Metal (`M5U`) | `pack` / `test deepseek-mxfp*` |
 | **Inkling-2-Mini** (`HI2 v4.1` + DSpark) | Text, Image, MJPEG | 1–8 GPUs (`TP=1, 2, 4` P2P) | — |
 | **Qwen4** (`HI2 v5` / `v6.0` / `v6.1` + `FITQ` + MTP / DFlash2 / SoloSpec + GLP v1–v4 + VCN Vision + `--moe-topk`) | Text, Image, MJPEG | 1, 2, or 4 GPUs | — |
 | **Qwen4** (`GGUF IQ4`) | Text | 1 GPU | — |
-| **LFM3-Omni** (`+ GLP v1–v4`) | Text, Image, Video, Audio, Speech | 1 GPU | `test` / `bench` |
+| **LFM3-Omni / LFM3-2B** (`+ GLP v1–v4`) | Text, Image, Video, Audio, Speech | 1 GPU (`RDNA` & Apple Silicon Metal) | `test` / `bench` |
 | **Vektor-1** | Text self-test | — | `test vektor1` |
 
 - **RDNA2 (qualified):** `gfx1030`–`gfx1036` — verified on Radeon PRO V620 (`TP=1, 2, 4`, VCN 3.0).
 - **RDNA3 (qualified):** `gfx1100`–`gfx1103` — verified on RX 7900 XTX (WMMA prefill/ViT, L3 RAST, VCN 4.0).
-- **RDNA1 (experimental):** `gfx1011` (Navi 12 / Radeon Pro V520 / BC-160; build via `-Dgpu-arch=gfx1011` or `--build-arg GPU_ARCH=gfx1011`) — verified `TP=4` on `Qwen4-35B-A3B` up to `262K` (`v_dot2_f32_f16` / `v_dot4_i32_i8`, `36` CUs, `8 GiB` HBM2); `gfx1010`/`gfx1012` remain unverified.
+- **RDNA1 (experimental):** `gfx1011` (Navi 12 / Radeon Pro V520 / BC-160; build via `-Dgpu-arch=gfx1011` or default `:latest` image) — verified `TP=4` on `Qwen4-35B-A3B` up to `262K` (`v_dot2_f32_f16` / `v_dot4_i32_i8`, `36` CUs, `8 GiB` HBM2); `gfx1010`/`gfx1012` remain unverified.
+- **Apple Silicon (`hix2-kir-metal`, experimental, macOS):** Verified on M4 Pro (`LFM3-2B`) and M5 Ultra (`DeepSeek-V4.1` `HI2 v6.2`).
 - **Observability:** Opt-in `--profile <step|phase|full>` + `/debug/profile` JSON telemetry and 13-probe zero-overhead eBPF KFD/vmscan watchdog (`0.00%` impact when `off`).
 - **Host OS:** Linux `x86_64` with `/dev/kfd`, `/dev/dri`, and `RLIMIT_MEMLOCK=unlimited`.
 - **Build deps:** Zig `0.17.1`, AMDGPU LLVM/clang toolchain, Python 3.
@@ -55,7 +58,7 @@ docker run --rm -p 8000:8000 \
   --gpus 0,1 --kv-cache int8
 ```
 
-`:latest` targets `gfx1030`. For RDNA3, build with `--build-arg GPU_ARCH=gfx1100` or `both`; for experimental RDNA1 (`gfx1011`), use `--build-arg GPU_ARCH=gfx1011`.
+`:latest` ships multi-arch kernels for `gfx1011,gfx1030,gfx1100` (override with `--build-arg GPU_ARCH=...` for a single target).
 
 ### Build from Source
 

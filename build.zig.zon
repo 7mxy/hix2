@@ -1,6 +1,6 @@
 .{
     .name = .hix2,
-    .version = "0.4.0",
+    .version = "0.5.0",
     .fingerprint = 0xb7e15221226330ad,
     .minimum_zig_version = "0.17.1",
     .dependencies = .{},

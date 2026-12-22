@@ -78,7 +78,7 @@ pub const Kernels = struct {
     attn_split: hal.KernelDesc,
     attn_combine: hal.KernelDesc,
     attn_tiled: hal.KernelDesc,
-    attn_tiled_split: hal.KernelDesc,
+    attn_tiled_split: ?hal.KernelDesc = null,
     mlp_swiglu_gemm: ?hal.KernelDesc,
     decode_mega_b1: ?hal.KernelDesc,
     decode_mega_b4: ?hal.KernelDesc,
@@ -140,7 +140,7 @@ pub fn loadKernels(allocator: std.mem.Allocator, io: std.Io, device: hal.DeviceH
         .attn_split = try device.getKernel(blk, "hix2_lfm3_attn_split_f16"),
         .attn_combine = try device.getKernel(blk, "hix2_lfm3_attn_combine_f16"),
         .attn_tiled = try device.getKernel(blk, "hix2_lfm3_attn_tiled_f16"),
-        .attn_tiled_split = try device.getKernel(blk, "hix2_lfm3_attn_tiled_split_f16"),
+        .attn_tiled_split = try loadOptionalGpuKernel(device, blk, "hix2_lfm3_attn_tiled_split_f16"),
         .mlp_swiglu_gemm = try loadOptionalGpuKernel(device, blk, "hix2_lfm3_mlp_swiglu_gemm_64x64"),
         .decode_mega_b1 = try loadOptionalGpuKernel(device, blk, "hix2_lfm3_decode_mega_b1_f16"),
         .decode_mega_b4 = try loadOptionalGpuKernel(device, blk, "hix2_lfm3_decode_mega_b4_f16"),
@@ -220,12 +220,12 @@ fn launchAttnImpl(
     const span = if (a.window != 0) @min(ctx, a.window) else ctx;
     if (a.m_tokens >= prefill_min_m and a.head_dim == 128 and group != 0 and 32 % group == 0) {
         const bq = 32 / group;
-        a.n_splits = if (a.partial_va != 0 and a.m_tokens <= tiled_split_max_m)
+        a.n_splits = if (k.attn_tiled_split != null and a.partial_va != 0 and a.m_tokens <= tiled_split_max_m)
             computeLfm3AttnSplits(device, q.dev_idx, a.m_tokens, span, bq, 3)
         else
             1;
         if (a.n_splits > 1) {
-            try device.submitKernelEx(q, k.attn_tiled_split, .{ (a.m_tokens + bq - 1) / bq, a.n_kv, a.n_splits }, .{ 128, 1, 1 }, 0, std.mem.asBytes(&a), null, lfm3_pipe);
+            try device.submitKernelEx(q, k.attn_tiled_split.?, .{ (a.m_tokens + bq - 1) / bq, a.n_kv, a.n_splits }, .{ 128, 1, 1 }, 0, std.mem.asBytes(&a), null, lfm3_pipe);
             if (graph_opt) |g| try g.recordPatch(0, @offsetOf(abi.Hix2Lfm3AttnArgs, "start_pos"), .pos_u32);
             try device.submitKernelEx(q, k.attn_combine, .{ a.m_tokens, a.n_q, 1 }, .{ 32, 1, 1 }, 0, std.mem.asBytes(&a), sig, opts);
         } else {

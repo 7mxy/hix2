@@ -81,6 +81,7 @@ pub const CliConfig = struct {
     mtp_steps: spec.MtpStepsMode = .auto,
     mtp_steps_explicit: bool = false,
     no_vision: bool = false,
+    allow_no_engram: bool = false,
     mtp_model_spec: ?[]const u8 = null,
     dflash2_model_spec: ?[]const u8 = null,
     solospec_adapter_spec: ?[]const u8 = null,
@@ -122,6 +123,7 @@ pub const CliConfig = struct {
     run_test_hi2v5: bool = false,
     run_test_deepseek_mxfp: bool = false,
     run_test_deepseek_mxfp_moe: bool = false,
+    run_test_deepseek41: bool = false,
     run_test_iq4: bool = false,
     run_test_fitq: bool = false,
     run_test_real_inkling2: bool = false,
@@ -145,6 +147,8 @@ pub const CliConfig = struct {
     run_bench_qwen4_kernels: bool = false,
     run_bench_mistral5_kernels: bool = false,
     run_bench_glimmer_kernels: bool = false,
+    run_bench_deepseek41: bool = false,
+    run_bench_deepseek41_kernels: bool = false,
     bench_profile: bool = false,
 
     // Test / bench parameters
@@ -179,8 +183,7 @@ pub const CliConfig = struct {
             self.run_test_hf or self.run_test_server or self.run_test_graphs or
             self.run_test_p2p or self.run_test_tp or self.run_test_ebpf or
             self.run_test_vpage or self.run_test_kv_offload or self.run_test_moe_offload or
-            self.run_test_hi2v5 or self.run_test_deepseek_mxfp or self.run_test_deepseek_mxfp_moe or
-            self.run_test_iq4 or self.run_test_fitq or self.run_test_real_inkling2 or self.run_test_real_qwen4 or
+            self.run_test_hi2v5 or self.run_test_deepseek_mxfp or self.run_test_deepseek_mxfp_moe or self.run_test_deepseek41 or self.run_test_iq4 or self.run_test_fitq or self.run_test_real_inkling2 or self.run_test_real_qwen4 or
             self.run_test_qwen4 or self.run_test_qwen4_e2e or self.run_test_qwen4_vision or
             self.run_test_qwen4_megakernel or self.run_test_qwen4_tp or
             self.run_test_lfm3 or self.run_test_mistral5 or self.run_test_mistral5_vision or self.run_test_glimmer or self.run_test_vektor1;
@@ -189,7 +192,7 @@ pub const CliConfig = struct {
     pub fn hasAnyBenchSuite(self: *const CliConfig) bool {
         return self.run_bench_attn or self.run_bench_decode_l3 or
             self.run_bench_sched or self.run_bench_16k1k or self.run_bench_lfm3 or
-            self.run_bench_qwen4_kernels or self.run_bench_mistral5_kernels or self.run_bench_glimmer_kernels;
+            self.run_bench_qwen4_kernels or self.run_bench_mistral5_kernels or self.run_bench_glimmer_kernels or self.run_bench_deepseek41 or self.run_bench_deepseek41_kernels;
     }
 
     pub fn hasGpuAction(self: *const CliConfig) bool {
@@ -199,8 +202,7 @@ pub const CliConfig = struct {
             self.run_test_server or self.run_test_graphs or self.run_test_p2p or
             self.run_test_tp or self.run_test_ebpf or self.run_test_vpage or
             self.run_test_kv_offload or self.run_test_moe_offload or
-            self.run_test_hi2v5 or self.run_test_deepseek_mxfp or self.run_test_deepseek_mxfp_moe or
-            self.run_test_iq4 or self.run_test_fitq or self.run_test_real_inkling2 or self.run_test_real_qwen4 or
+            self.run_test_hi2v5 or self.run_test_deepseek_mxfp or self.run_test_deepseek_mxfp_moe or self.run_test_deepseek41 or self.run_test_iq4 or self.run_test_fitq or self.run_test_real_inkling2 or self.run_test_real_qwen4 or
             self.run_test_qwen4 or self.run_test_qwen4_e2e or self.run_test_qwen4_vision or
             self.run_test_qwen4_megakernel or self.run_test_qwen4_tp or
             self.run_test_lfm3 or self.run_test_mistral5 or self.run_test_mistral5_vision or self.run_test_glimmer or self.hasAnyBenchSuite();
@@ -210,7 +212,7 @@ pub const CliConfig = struct {
         if (self.model_spec == null) return false;
         return self.command == .serve or self.run_test_server or
             self.run_test_real_inkling2 or self.run_test_real_qwen4 or
-            self.run_test_tp or self.run_test_lfm3 or self.run_test_mistral5 or self.run_bench_lfm3;
+            self.run_test_tp or self.run_test_lfm3 or self.run_test_mistral5 or self.run_bench_lfm3 or self.run_bench_deepseek41;
     }
 };
 
@@ -289,7 +291,7 @@ fn isKnownOption(s: []const u8) bool {
         "--moe-act",                   "--kv-resident",       "--kv-host-tokens",
         "--gpu-memory-utilization",    "--ram-budget-mb",     "--moe-offload-pct",
         "--spill-dir",                 "--speculator",        "--mtp-steps",
-        "--no-vision",                 "--mtp-model",         "--dflash2-model",
+        "--no-vision",                 "--allow-no-engram",    "--mtp-model",         "--dflash2-model",
         "--solospec-adapter",          "--prune-safetensors", "--iters",
         "--ref",                       "--prefill-len",       "--prefill-chunk",
         "--golden-dir",                "--vision-golden-dir", "--video-golden-dir",
@@ -380,7 +382,7 @@ fn isTestSuiteName(s: []const u8) bool {
         "iq4",        "fitq",        "real-inkling2",     "real-qwen4",
         "qwen4",      "qwen4-e2e",   "qwen4-vision",      "qwen4-megakernel",
         "qwen4-tp",   "lfm3",        "mistral5",          "mistral5-vision",
-        "glimmer",    "vektor1",     "deepseek-mxfp-moe",
+        "glimmer",    "vektor1",     "deepseek-mxfp-moe", "deepseek41",
     };
     for (suites) |name| {
         if (std.mem.eql(u8, s, name)) return true;
@@ -431,6 +433,8 @@ fn applyTestSuite(c: *CliConfig, name: []const u8) bool {
         c.run_test_deepseek_mxfp = true;
     } else if (std.mem.eql(u8, name, "deepseek-mxfp-moe")) {
         c.run_test_deepseek_mxfp_moe = true;
+    } else if (std.mem.eql(u8, name, "deepseek41")) {
+        c.run_test_deepseek41 = true;
     } else if (std.mem.eql(u8, name, "iq4")) {
         c.run_test_iq4 = true;
     } else if (std.mem.eql(u8, name, "fitq")) {
@@ -482,6 +486,10 @@ fn applyBenchSuite(c: *CliConfig, name: []const u8) bool {
         c.run_bench_mistral5_kernels = true;
     } else if (std.mem.eql(u8, name, "glimmer-kernels")) {
         c.run_bench_glimmer_kernels = true;
+    } else if (std.mem.eql(u8, name, "deepseek41")) {
+        c.run_bench_deepseek41 = true;
+    } else if (std.mem.eql(u8, name, "deepseek41-kernels")) {
+        c.run_bench_deepseek41_kernels = true;
     } else {
         return false;
     }
@@ -629,6 +637,9 @@ fn parseServeOption(c: *CliConfig, arg: []const u8, arg_it: anytype, out: anytyp
     } else if (std.mem.eql(u8, sp.flag, "--no-vision")) {
         if (sp.eq_val != null) return error.InvalidArgs;
         c.no_vision = true;
+    } else if (std.mem.eql(u8, sp.flag, "--allow-no-engram")) {
+        if (sp.eq_val != null) return error.InvalidArgs;
+        c.allow_no_engram = true;
     } else if (std.mem.eql(u8, sp.flag, "--mtp-model")) {
         c.mtp_model_spec = try takeOptionValue(sp.flag, sp.eq_val, arg_it, out);
     } else if (std.mem.eql(u8, sp.flag, "--dflash2-model")) {
@@ -883,6 +894,9 @@ pub fn applyArgs(c: *CliConfig, arg_it: anytype, out: anytype) !void {
                 } else if (std.mem.eql(u8, sp.flag, "--profile")) {
                     if (sp.eq_val != null) return error.InvalidArgs;
                     c.bench_profile = true;
+                } else if (std.mem.eql(u8, sp.flag, "--allow-no-engram")) {
+                    if (sp.eq_val != null) return error.InvalidArgs;
+                    c.allow_no_engram = true;
                 } else if (std.mem.startsWith(u8, arg, "-")) {
                     try out.print("Unknown bench option: {s} (use hix2 bench --help)\n", .{arg});
                     return error.InvalidArgs;
@@ -1008,6 +1022,7 @@ pub fn printUsage(cmd: Command, out: anytype) !void {
             \\                                    Speculative decoding mode (default: auto)
             \\  --mtp-steps <auto|1|2|3>          MTP draft depth on mistral5 (auto = concurrency-adaptive K=1..3; 1/2/3 = fixed max K, default: auto)
             \\  --no-vision                       Skip loading vision encoder weights and vision scratch arena (text-only serve)
+            \\  --allow-no-engram                 Allow DeepSeek-V4.1 body-only execution when config sets engram_layer_ids
             \\  --mtp-model <dir|file>            Override/companion MTP weights (safetensors file or dir)
             \\  --dflash2-model <dir|file>        Companion DFlash2 draft model (safetensors file or dir)
             \\  --host-embed / --no-host-embed    Keep embeddings in host RAM vs VRAM (Muse-Glimmer / Qwen4)
@@ -1045,7 +1060,7 @@ pub fn printUsage(cmd: Command, out: anytype) !void {
             \\Suites (pass one or more):
             \\  smoke | layer0 | decode | contract | prefill | concurrency | spec | vision
             \\  loader | hf [<org/repo>] | server | graphs | p2p | tp | ebpf | vpage
-            \\  kv-offload | moe-offload | hi2v5 | deepseek-mxfp | deepseek-mxfp-moe | iq4 | fitq | real-inkling2 | real-qwen4
+            \\  kv-offload | moe-offload | hi2v5 | deepseek-mxfp | deepseek-mxfp-moe | deepseek41 | iq4 | fitq | real-inkling2 | real-qwen4
             \\  qwen4 | qwen4-e2e | qwen4-vision | qwen4-megakernel | qwen4-tp | lfm3 | vektor1
             \\
             \\Test Options (plus hardware/model flags from 'serve'):
@@ -1064,13 +1079,14 @@ pub fn printUsage(cmd: Command, out: anytype) !void {
         .bench => try out.print(
             \\Usage: hix2 bench <suite...> [options]
             \\
-            \\Suites (pass one or more):
-            \\  attn | decode-l3 | sched | 16k1k | lfm3 | qwen4-kernels | mistral5-kernels | glimmer-kernels
+            \\Suites (pass one or more; microbenchmarks are non-qualification, see BENCHMARKING.md):
+            \\  attn | decode-l3 | sched | 16k1k | lfm3 | qwen4-kernels | mistral5-kernels | glimmer-kernels | deepseek41 | deepseek41-kernels
             \\
             \\Bench Options (plus hardware/model flags from 'serve'):
             \\  --iters <n>                       Timed iterations (default: 200)
             \\  --prefill-len <n>                 Context / prefill length (default: 16384)
             \\  --profile                         Print per-op decode breakdown (bench lfm3)
+            \\  --allow-no-engram                 Allow DeepSeek-V4.1 body-only execution when config sets engram_layer_ids
             \\  -h, --help                        Show this help message
             \\
         , .{}),
@@ -1843,6 +1859,28 @@ test "applyArgs supports --speculator and --mtp-model and rejects invalid values
         const argv = [_][]const u8{ "serve", "/tmp/m5.hix2pack", "--no-vision=1" };
         var it = SliceArgIter{ .items = &argv };
         try std.testing.expectError(error.InvalidArgs, applyArgs(&c, &it, &disc.writer));
+    }
+    {
+        var c = CliConfig{};
+        try std.testing.expect(!c.allow_no_engram);
+        const argv = [_][]const u8{ "serve", "/tmp/ds41", "--allow-no-engram" };
+        var it = SliceArgIter{ .items = &argv };
+        try applyArgs(&c, &it, &disc.writer);
+        try std.testing.expect(c.allow_no_engram);
+    }
+    {
+        var c = CliConfig{};
+        const argv = [_][]const u8{ "serve", "/tmp/ds41", "--allow-no-engram=1" };
+        var it = SliceArgIter{ .items = &argv };
+        try std.testing.expectError(error.InvalidArgs, applyArgs(&c, &it, &disc.writer));
+    }
+    {
+        var c = CliConfig{};
+        const argv = [_][]const u8{ "bench", "deepseek41", "--model", "/tmp/ds41", "--allow-no-engram" };
+        var it = SliceArgIter{ .items = &argv };
+        try applyArgs(&c, &it, &disc.writer);
+        try std.testing.expect(c.run_bench_deepseek41);
+        try std.testing.expect(c.allow_no_engram);
     }
 }
 

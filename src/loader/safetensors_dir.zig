@@ -147,6 +147,18 @@ pub const SafetensorsDir = struct {
         return self.shard_names.items.len;
     }
 
+    /// Release all currently mapped shard files while keeping the key->shard index intact.
+    /// Useful on unified-memory hosts when loading >150 GiB sharded checkpoints so OS mmap
+    /// pages do not accumulate alongside freshly allocated GPU weight buffers.
+    pub fn releaseShards(self: *SafetensorsDir) void {
+        for (self.shard_files.items) |*opt_sf| {
+            if (opt_sf.*) |*sf| {
+                sf.deinit();
+                opt_sf.* = null;
+            }
+        }
+    }
+
     pub fn openShard(self: *SafetensorsDir, shard_idx: usize) !*const st.SafetensorsFile {
         if (shard_idx >= self.shard_files.items.len) return error.InvalidShard;
         if (self.shard_files.items[shard_idx] == null) {

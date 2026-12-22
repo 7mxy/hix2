@@ -5,9 +5,24 @@
 using namespace metal;
 
 #include "common/hix2_common_abi.h"
+#include "common/hix2_quant_abi.h"
 #include "lfm3/hix2_lfm3_abi.h"
+#include "deepseek41/hix2_deepseek41_abi.h"
 
 constant float HIX2_LOG2E = 1.44269504088896340736f;
+
+static inline float hix2_bf16_bits2f(uint16_t b) {
+    return as_type<float>(static_cast<uint32_t>(b) << 16);
+}
+
+static inline int32_t hix2_dot_i8x4(uint32_t w, uint32_t x, int32_t acc) {
+    const char4 vw = as_type<char4>(w);
+    const char4 vx = as_type<char4>(x);
+    return acc + int32_t(vw.x) * int32_t(vx.x)
+               + int32_t(vw.y) * int32_t(vx.y)
+               + int32_t(vw.z) * int32_t(vx.z)
+               + int32_t(vw.w) * int32_t(vx.w);
+}
 
 static inline uint16_t hix2_f2h_bits(float v) {
     return as_type<uint16_t>(half(v));

@@ -62,9 +62,9 @@ pub const LayerSchedule = struct {
     kv_format: mxfp.KvBlockFormat,
     index_key_format: mxfp.KvBlockFormat,
     num_compress_levels: u8,
-    compress_ratios: [8]u32,
-    kv_source_layers: [8]i32,
-    index_source_layers: [8]i32,
+    compress_ratios: [64]u32,
+    kv_source_layers: [16]i32,
+    index_source_layers: [16]i32,
 };
 
 pub fn kvFormatFromConfig(f: model_config.KvLatentFormat) mxfp.KvBlockFormat {
@@ -111,7 +111,9 @@ pub fn defaultModelConfig() model_config.ModelConfig {
     mc.candidate_block_size = DeepSeek41Defaults.candidate_block_size;
     mc.compress_ratios_len = 4;
     for (DeepSeek41Defaults.compress_ratios, 0..) |r, i| mc.compress_ratios[i] = r;
+    mc.kv_source_layer_ids_len = DeepSeek41Defaults.kv_source_layer_ids.len;
     for (DeepSeek41Defaults.kv_source_layer_ids, 0..) |s, i| mc.kv_source_layer_ids[i] = s;
+    mc.index_source_layer_ids_len = DeepSeek41Defaults.index_source_layer_ids.len;
     for (DeepSeek41Defaults.index_source_layer_ids, 0..) |s, i| mc.index_source_layer_ids[i] = s;
     mc.engram_layer_mask = DeepSeek41Defaults.engram_layer_mask;
     mc.engram_max_ngram_size = DeepSeek41Defaults.engram_max_ngram_size;
@@ -140,6 +142,66 @@ pub fn layerSchedule(mc: *const model_config.ModelConfig, layer_idx: u32) LayerS
         .kv_source_layers = mc.kv_source_layer_ids,
         .index_source_layers = mc.index_source_layer_ids,
     };
+}
+
+pub fn compressRatioAt(mc: *const model_config.ModelConfig, layer_idx: u32) u32 {
+    if (layer_idx < mc.compress_ratios_len) return mc.compress_ratios[layer_idx];
+    return 0;
+}
+
+pub fn isKvSourceLayer(mc: *const model_config.ModelConfig, layer_idx: u32) bool {
+    const cnt = if (mc.kv_source_layer_ids_len > 0) mc.kv_source_layer_ids_len else @as(u8, 16);
+    for (mc.kv_source_layer_ids[0..cnt]) |id| {
+        if (id >= 0 and @as(u32, @intCast(id)) == layer_idx) return true;
+    }
+    return false;
+}
+
+pub fn kvSourceSlotForLayer(mc: *const model_config.ModelConfig, layer_idx: u32) ?usize {
+    const ratio = compressRatioAt(mc, layer_idx);
+    if (ratio == 0) return null;
+    const cnt = if (mc.kv_source_layer_ids_len > 0) mc.kv_source_layer_ids_len else @as(u8, 16);
+    var best_slot: ?usize = null;
+    var best_layer: i32 = -1;
+    for (mc.kv_source_layer_ids[0..cnt], 0..) |id, slot| {
+        if (id >= 0 and id <= @as(i32, @intCast(layer_idx)) and id >= best_layer) {
+            best_layer = id;
+            best_slot = slot;
+        }
+    }
+    return best_slot;
+}
+
+pub fn isIndexSourceLayer(mc: *const model_config.ModelConfig, layer_idx: u32) bool {
+    const cnt = if (mc.index_source_layer_ids_len > 0) mc.index_source_layer_ids_len else @as(u8, 16);
+    for (mc.index_source_layer_ids[0..cnt]) |id| {
+        if (id >= 0 and @as(u32, @intCast(id)) == layer_idx) return true;
+    }
+    return false;
+}
+
+pub fn indexSourceSlotForLayer(mc: *const model_config.ModelConfig, layer_idx: u32) ?usize {
+    const ratio = compressRatioAt(mc, layer_idx);
+    if (ratio == 0) return null;
+    const cnt = if (mc.index_source_layer_ids_len > 0) mc.index_source_layer_ids_len else @as(u8, 16);
+    var best_slot: ?usize = null;
+    var best_layer: i32 = -1;
+    for (mc.index_source_layer_ids[0..cnt], 0..) |id, slot| {
+        if (id >= 0 and id <= @as(i32, @intCast(layer_idx)) and id >= best_layer) {
+            best_layer = id;
+            best_slot = slot;
+        }
+    }
+    return best_slot;
+}
+
+pub fn oGroups(mc: *const model_config.ModelConfig) u32 {
+    return if (mc.o_groups > 0) mc.o_groups else 1;
+}
+
+pub fn oTotalRank(mc: *const model_config.ModelConfig) u32 {
+    // HF DeepSeek-V4.1 config stores per-group rank (1024) with o_groups=8 -> 8192 total.
+    return mc.o_lora_rank * oGroups(mc);
 }
 
 /// Hook-table schema and plan-validation contract for DeepSeek-V4.1.

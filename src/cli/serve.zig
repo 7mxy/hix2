@@ -24,6 +24,7 @@ const glimmer_cfg = @import("../model/glimmer/config.zig");
 const glimmer_types = @import("../model/glimmer/types.zig");
 const glimmer_weights = @import("../model/glimmer/weights.zig");
 const glimmer_engine = @import("../model/glimmer/engine.zig");
+const ds41_engine = @import("../model/deepseek41/engine.zig");
 const df_weights = @import("../loader/dflash2_weights.zig");
 const qwen4_runner = @import("../model/qwen4/runner.zig");
 const qwen4_types = @import("../model/qwen4/types.zig");
@@ -653,6 +654,7 @@ pub const CommonServeOpts = struct {
     mtp_steps: spec.MtpStepsMode = .auto,
     mtp_steps_explicit: bool = false,
     no_vision: bool = false,
+    allow_no_engram: bool = false,
     mtp_model_spec: ?[]const u8 = null,
     dflash2_model_spec: ?[]const u8 = null,
     solospec_adapter_spec: ?[]const u8 = null,
@@ -1660,6 +1662,82 @@ pub fn runQwen4ServeOrLoopback(opts: Qwen4ServeOpts, out: anytype) !void {
                         integ.memlock_unlimited,
                         integ.compact_unevictable_allowed,
                         vm_t.evicted_ms,
+                    },
+                );
+                try writeAutotuneBannerInfo(at, w);
+                try w.writeAll("\n");
+            }
+        }.log,
+        out,
+    );
+}
+
+pub const DeepSeek41ServeOpts = struct {
+    common: CommonServeOpts,
+    sig: *hal.Signal,
+};
+
+pub fn runDeepSeek41Serve(opts: DeepSeek41ServeOpts, out: anytype) !void {
+    const c = opts.common;
+    try rejectQwen4OnlyServeOpts(c.steer_file, c.moe_topk, c.moe_token_alpha_explicit, out);
+    try rejectMistral5OnlyServeOpts(c.no_vision, c.mtp_steps_explicit, out);
+    const pfp = c.pack_file_path orelse {
+        try out.print("Error: deepseek41 serving requires --model <dir|repo>\n", .{});
+        return error.InvalidArgs;
+    };
+    if (std.mem.endsWith(u8, pfp, ".hix2pack") or std.mem.endsWith(u8, pfp, ".fitq") or std.mem.endsWith(u8, pfp, ".gguf")) {
+        try out.print("Error: deepseek41 serving requires a safetensors directory or HF repo (standalone .hix2pack/.fitq/.gguf inputs are not supported)\n", .{});
+        return error.UnsupportedPackFormat;
+    }
+    if (c.tp_world > 1) {
+        try out.print("Error: deepseek41 currently supports 1 GPU only\n", .{});
+        return error.InvalidArgs;
+    }
+    if (c.run_test_server and !c.run_serve) {
+        try out.print("Error: 'hix2 test server' is not yet implemented for deepseek41\n", .{});
+        return error.UnsupportedTestMode;
+    }
+    const max_seq: u32 = @intCast(c.max_seq_len_opt orelse @min(@as(usize, 262_144), c.active_model_cfg.max_position_embeddings));
+    const ecfg = ds41_engine.EngineConfig{
+        .max_seq_len = max_seq,
+        .max_chunk = 256,
+        .max_active_seqs = std.math.clamp(c.max_active_seqs, 1, ds41_engine.max_batch_slots),
+        .allow_no_engram = c.allow_no_engram,
+        .served_model_name = c.served_model_name,
+    };
+    const eng = try ds41_engine.DeepSeek41Engine.init(
+        c.allocator,
+        c.io,
+        c.device,
+        c.q,
+        opts.sig,
+        c.hsaco_dir,
+        c.mem_kind,
+        pfp,
+        c.active_model_cfg,
+        ecfg,
+        out,
+    );
+    defer eng.deinit();
+
+    try serveHttpWithModel(
+        c,
+        eng,
+        null,
+        0,
+        null,
+        struct {
+            fn log(cmn: CommonServeOpts, eng_ptr: *ds41_engine.DeepSeek41Engine, at: *const live_autotune.LiveAutotuner, w: anytype) !void {
+                try w.print(
+                    "[hix2-serve] arch=deepseek41 model={s} quant={s} layers={d} max_seq_len={d} chunk={d} max_seqs={d} resident={d:.2}GiB",
+                    .{
+                        cmn.served_model_name,
+                        @tagName(eng_ptr.w.mc.quant_format),
+                        eng_ptr.w.layers.len,
+                        eng_ptr.cfg.max_seq_len,
+                        eng_ptr.cfg.max_chunk,
+                        eng_ptr.slots.len,
+                        @as(f64, @floatFromInt(eng_ptr.w.total_vram_bytes)) / (1024.0 * 1024.0 * 1024.0),
                     },
                 );
                 try writeAutotuneBannerInfo(at, w);

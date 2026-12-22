@@ -398,6 +398,20 @@ fn appendChatTurn(
         }
         return;
     }
+    if (opts.template == .deepseek41) {
+        if (std.mem.eql(u8, role, "system") or std.mem.eql(u8, role, "developer")) {
+            try prompt.appendSlice(allocator, "<｜System｜>");
+            if (content_val) |cv| try appendContentValue(allocator, cv, prompt, images, opts);
+        } else if (std.mem.eql(u8, role, "assistant")) {
+            try prompt.appendSlice(allocator, "<｜Assistant｜>");
+            if (content_val) |cv| try appendContentValue(allocator, cv, prompt, images, opts);
+            try prompt.appendSlice(allocator, "<｜end▁of▁sentence｜>");
+        } else {
+            try prompt.appendSlice(allocator, "<｜User｜>");
+            if (content_val) |cv| try appendContentValue(allocator, cv, prompt, images, opts);
+        }
+        return;
+    }
     if (opts.template == .muse_glimmer) {
         try prompt.appendSlice(allocator, "<|start|>");
         try prompt.appendSlice(allocator, role);
@@ -411,12 +425,12 @@ fn appendChatTurn(
     const start_tag = switch (opts.template) {
         .inkling2 => "<|start|>",
         .chatml, .lfm3 => "<|im_start|>",
-        .mistral5, .muse_glimmer => unreachable,
+        .mistral5, .muse_glimmer, .deepseek41 => unreachable,
     };
     const end_tag = switch (opts.template) {
         .inkling2 => "<|end|>\n",
         .chatml, .lfm3 => "<|im_end|>\n",
-        .mistral5, .muse_glimmer => unreachable,
+        .mistral5, .muse_glimmer, .deepseek41 => unreachable,
     };
     try prompt.appendSlice(allocator, start_tag);
     try prompt.appendSlice(allocator, role);
@@ -436,6 +450,7 @@ fn appendChatAssistantPrefix(allocator: std.mem.Allocator, prompt: *std.ArrayLis
         // Mistral-5 begins generation immediately after `[/INST]`.
         .mistral5 => "",
         .muse_glimmer => "<|start|>assistant to=user<|message|>",
+        .deepseek41 => "<｜Assistant｜><think>",
     });
 }
 
@@ -445,6 +460,7 @@ fn appendChatPromptPrefix(allocator: std.mem.Allocator, prompt: *std.ArrayList(u
         .lfm3 => try prompt.appendSlice(allocator, "<|startoftext|>"),
         .mistral5 => try prompt.appendSlice(allocator, "<s>"),
         .muse_glimmer => try prompt.appendSlice(allocator, "<|begin_of_text|>"),
+        .deepseek41 => try prompt.appendSlice(allocator, "<｜begin▁of▁sentence｜>"),
         else => {},
     }
 }
@@ -1750,4 +1766,22 @@ test "OpenAI chat/completions and Anthropic messages parse optional steer_alpha 
         const body = "{\"model\":\"qwen4\",\"steer_alpha\":\"bad\",\"messages\":[{\"role\":\"user\",\"content\":\"hi\"}]}";
         try std.testing.expectError(error.InvalidJsonBody, parseApiRequestWithTemplate(allocator, "POST", "/v1/chat/completions", body, "qwen4", .chatml));
     }
+}
+
+test "deepseek41 chat template marks prior assistant turns with Assistant token" {
+    const allocator = std.testing.allocator;
+    const body =
+        "{\"model\":\"dsv41\",\"messages\":[" ++
+        "{\"role\":\"system\",\"content\":\"Be concise.\"}," ++
+        "{\"role\":\"developer\",\"content\":\"Use metric.\"}," ++
+        "{\"role\":\"user\",\"content\":\"Hi\"}," ++
+        "{\"role\":\"assistant\",\"content\":\"Hello!\"}," ++
+        "{\"role\":\"user\",\"content\":\"2+2?\"}" ++
+        "]}";
+    var req = try parseApiRequestWithTemplate(allocator, "POST", "/v1/chat/completions", body, "dsv41", .deepseek41);
+    defer req.deinit();
+    try std.testing.expectEqualStrings(
+        "<｜begin▁of▁sentence｜><｜System｜>Be concise.<｜System｜>Use metric.<｜User｜>Hi<｜Assistant｜>Hello!<｜end▁of▁sentence｜><｜User｜>2+2?<｜Assistant｜><think>",
+        req.prompt_text,
+    );
 }

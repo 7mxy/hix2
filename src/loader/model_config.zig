@@ -106,6 +106,7 @@ pub const ChatTemplateKind = enum {
     lfm3,
     mistral5,
     muse_glimmer,
+    deepseek41,
 };
 
 pub const OutputGateKind = enum(u32) {
@@ -223,10 +224,12 @@ pub const ModelConfig = struct {
     hc_eps: f32 = 1e-6,
     swiglu_limit: f32 = 0.0,
     compress_rope_theta: f32 = 0.0,
-    compress_ratios: [8]u32 = @splat(0),
+    compress_ratios: [64]u32 = @splat(0),
     compress_ratios_len: u8 = 0,
-    kv_source_layer_ids: [8]i32 = @splat(-1),
-    index_source_layer_ids: [8]i32 = @splat(-1),
+    kv_source_layer_ids: [16]i32 = @splat(-1),
+    kv_source_layer_ids_len: u8 = 0,
+    index_source_layer_ids: [16]i32 = @splat(-1),
+    index_source_layer_ids_len: u8 = 0,
     candidate_source_layer_id: i32 = -1,
     candidate_topk_blocks: u32 = 0,
     candidate_block_size: u32 = 0,
@@ -236,6 +239,16 @@ pub const ModelConfig = struct {
     engram_head_dim: u32 = 0,
     engram_pad_token_id: u32 = 0,
     engram_num_embeddings: u32 = 0,
+    engram_num_embeddings_per_layer: [8]u64 = @splat(0),
+    engram_vocab_size: u32 = 0,
+    engram_compressed_vocab_size: u32 = 0,
+    scoring_func_sqrtsoftplus: bool = true,
+    rope_compress_factor: f32 = 16.0,
+    rope_compress_beta_fast: f32 = 32.0,
+    rope_compress_beta_slow: f32 = 1.0,
+    rope_compress_orig_max_pos: u32 = 65_536,
+    rope_main_factor: f32 = 1.0,
+    rope_main_orig_max_pos: u32 = 1_048_576,
     routed_scaling_factor: f32 = 1.0,
     mxfp_group_size: u32 = 32,
     kv_latent_format: KvLatentFormat = .e4m3_ue8m0_32,
@@ -507,7 +520,7 @@ pub const ModelConfig = struct {
                     self.num_hidden_layers > 256 or
                     self.num_attention_heads < 1 or
                     self.qk_rope_head_dim == 0 or
-                    self.n_routed_experts > 1024)
+                    self.n_routed_experts > 512)
                 {
                     return error.UnsupportedModelDimensions;
                 }
@@ -734,7 +747,7 @@ pub fn defaultsForArch(arch: ModelArch) ModelConfig {
         },
         .deepseek41 => .{
             .arch = .deepseek41,
-            .chat_template = .chatml,
+            .chat_template = .deepseek41,
             .final_logit_softcapping = 0.0,
             .mlp_gate_softcap = 0.0,
             .mlp_up_softcap = 0.0,
@@ -917,6 +930,7 @@ pub fn parseConfigJson(allocator: std.mem.Allocator, json_bytes: []const u8) !Mo
                         detected_arch = .lfm3;
                         break;
                     } else if (std.mem.eql(u8, a.string, "Deepseek41ForCausalLM") or
+                        std.mem.eql(u8, a.string, "DeepseekV41ForCausalLM") or
                         std.mem.eql(u8, a.string, "Deepseek41ForConditionalGeneration") or
                         std.mem.eql(u8, a.string, "DeepseekV41ForCausalLM") or
                         std.mem.eql(u8, a.string, "DeepseekV4ForCausalLM"))
@@ -1146,8 +1160,10 @@ pub fn parseConfigJson(allocator: std.mem.Allocator, json_bytes: []const u8) !Mo
     if (text_obj.get("num_key_value_heads")) |v| if (jsonIntU32(v)) |x| {
         mc.num_key_value_heads = x;
     };
+    var has_head_dim = false;
     if (text_obj.get("head_dim")) |v| if (jsonIntU32(v)) |x| {
         mc.head_dim = x;
+        has_head_dim = true;
     };
     if (text_obj.get("d_rel")) |v| if (jsonIntU32(v)) |x| {
         mc.d_rel = x;
@@ -1464,7 +1480,7 @@ pub fn parseConfigJson(allocator: std.mem.Allocator, json_bytes: []const u8) !Mo
     };
     if (text_obj.get("compress_ratios")) |cr| {
         if (cr == .array) {
-            const cnt = @min(cr.array.items.len, 8);
+            const cnt = @min(cr.array.items.len, mc.compress_ratios.len);
             mc.compress_ratios_len = @intCast(cnt);
             for (0..cnt) |ci| {
                 if (jsonIntU32(cr.array.items[ci])) |x| mc.compress_ratios[ci] = x;
@@ -1473,7 +1489,9 @@ pub fn parseConfigJson(allocator: std.mem.Allocator, json_bytes: []const u8) !Mo
     }
     if (text_obj.get("kv_source_layer_ids")) |kv| {
         if (kv == .array) {
-            for (0..@min(kv.array.items.len, 8)) |ki| {
+            const cnt = @min(kv.array.items.len, mc.kv_source_layer_ids.len);
+            mc.kv_source_layer_ids_len = @intCast(cnt);
+            for (0..cnt) |ki| {
                 const it = kv.array.items[ki];
                 if (it == .integer) mc.kv_source_layer_ids[ki] = @intCast(it.integer);
             }
@@ -1481,9 +1499,60 @@ pub fn parseConfigJson(allocator: std.mem.Allocator, json_bytes: []const u8) !Mo
     }
     if (text_obj.get("index_source_layer_ids")) |iv| {
         if (iv == .array) {
-            for (0..@min(iv.array.items.len, 8)) |ii| {
+            const cnt = @min(iv.array.items.len, mc.index_source_layer_ids.len);
+            mc.index_source_layer_ids_len = @intCast(cnt);
+            for (0..cnt) |ii| {
                 const it = iv.array.items[ii];
                 if (it == .integer) mc.index_source_layer_ids[ii] = @intCast(it.integer);
+            }
+        }
+    }
+    if (text_obj.get("scoring_func")) |sv| if (sv == .string) {
+        mc.scoring_func_sqrtsoftplus = !std.mem.eql(u8, sv.string, "sigmoid");
+    };
+    if (text_obj.get("rope_scaling") orelse text_obj.get("rope_parameters")) |rsv| {
+        if (rsv == .object) {
+            const rso = rsv.object;
+            if (rso.get("compress")) |co_v| {
+                if (co_v == .object) {
+                    const co = co_v.object;
+                    if (co.get("factor")) |v| if (jsonFloatF32(v)) |x| {
+                        mc.rope_compress_factor = x;
+                    };
+                    if (co.get("beta_fast")) |v| if (jsonFloatF32(v)) |x| {
+                        mc.rope_compress_beta_fast = x;
+                    };
+                    if (co.get("beta_slow")) |v| if (jsonFloatF32(v)) |x| {
+                        mc.rope_compress_beta_slow = x;
+                    };
+                    if (co.get("original_max_position_embeddings")) |v| if (jsonIntU32(v)) |x| {
+                        mc.rope_compress_orig_max_pos = x;
+                    };
+                }
+            } else {
+                if (rso.get("factor")) |v| if (jsonFloatF32(v)) |x| {
+                    mc.rope_compress_factor = x;
+                };
+                if (rso.get("beta_fast")) |v| if (jsonFloatF32(v)) |x| {
+                    mc.rope_compress_beta_fast = x;
+                };
+                if (rso.get("beta_slow")) |v| if (jsonFloatF32(v)) |x| {
+                    mc.rope_compress_beta_slow = x;
+                };
+                if (rso.get("original_max_position_embeddings")) |v| if (jsonIntU32(v)) |x| {
+                    mc.rope_compress_orig_max_pos = x;
+                };
+            }
+            if (rso.get("main")) |mo_v| {
+                if (mo_v == .object) {
+                    const mo = mo_v.object;
+                    if (mo.get("factor")) |v| if (jsonFloatF32(v)) |x| {
+                        mc.rope_main_factor = x;
+                    };
+                    if (mo.get("original_max_position_embeddings")) |v| if (jsonIntU32(v)) |x| {
+                        mc.rope_main_orig_max_pos = x;
+                    };
+                }
             }
         }
     }
@@ -1510,9 +1579,28 @@ pub fn parseConfigJson(allocator: std.mem.Allocator, json_bytes: []const u8) !Mo
     if (text_obj.get("engram_pad_token_id")) |v| if (jsonIntU32(v)) |x| {
         mc.engram_pad_token_id = x;
     };
-    if (text_obj.get("engram_num_embeddings")) |v| if (jsonIntU32(v)) |x| {
-        mc.engram_num_embeddings = x;
+    if (text_obj.get("engram_vocab_size")) |v| if (jsonIntU32(v)) |x| {
+        mc.engram_vocab_size = x;
     };
+    if (text_obj.get("engram_compressed_vocab_size")) |v| if (jsonIntU32(v)) |x| {
+        mc.engram_compressed_vocab_size = x;
+    };
+    if (text_obj.get("engram_num_embeddings")) |v| {
+        if (jsonIntU32(v)) |x| {
+            mc.engram_num_embeddings = x;
+            mc.engram_num_embeddings_per_layer[0] = x;
+        } else if (v == .array) {
+            for (v.array.items, 0..) |item, ei| {
+                if (ei >= mc.engram_num_embeddings_per_layer.len) break;
+                if (item == .integer and item.integer >= 0) {
+                    mc.engram_num_embeddings_per_layer[ei] = @intCast(item.integer);
+                    if (ei == 0 and item.integer <= std.math.maxInt(u32)) {
+                        mc.engram_num_embeddings = @intCast(item.integer);
+                    }
+                }
+            }
+        }
+    }
     if (text_obj.get("kv_latent_format")) |v| if (v == .string) {
         if (std.mem.eql(u8, v.string, "bf16")) mc.kv_latent_format = .bf16 else if (std.mem.eql(u8, v.string, "e4m3_e4m3_16")) mc.kv_latent_format = .e4m3_e4m3_16 else if (std.mem.eql(u8, v.string, "e4m3_ue8m0_32")) mc.kv_latent_format = .e4m3_ue8m0_32;
     };
@@ -1543,6 +1631,20 @@ pub fn parseConfigJson(allocator: std.mem.Allocator, json_bytes: []const u8) !Mo
     }
     if (mc.bos_token_id == null) {
         if (text_obj.get("bos_token_id")) |bv| mc.bos_token_id = extractFirstTokenId(bv);
+    }
+
+    if (arch == .deepseek41) {
+        if ((!has_head_dim or mc.head_dim == 0) and (mc.qk_nope_head_dim != 0 or mc.qk_rope_head_dim != 0)) {
+            mc.head_dim = mc.qk_nope_head_dim + mc.qk_rope_head_dim;
+        }
+        if (mc.qk_nope_head_dim == 0 and mc.head_dim > mc.qk_rope_head_dim) {
+            mc.qk_nope_head_dim = mc.head_dim - mc.qk_rope_head_dim;
+        }
+        if (mc.v_head_dim == 0) mc.v_head_dim = mc.head_dim;
+        if (mc.kv_lora_rank == 0) mc.kv_lora_rank = mc.head_dim;
+        if (mc.shared_expert_intermediate_size == 0) {
+            mc.shared_expert_intermediate_size = mc.intermediate_size;
+        }
     }
 
     if (obj.get("mtp_config")) |mv| {
@@ -2534,4 +2636,91 @@ test "parseConfigJson supports Mistral-5-Nano HI2 v6.2 config.json and raw MXFP4
     try std.testing.expectEqual(QuantFormat.mxfp4, mc_mx.quant_format);
     try std.testing.expectEqual(@as(u32, 6), mc_mx.num_hidden_layers);
     try std.testing.expectEqual(@as(u32, 3), mc_mx.mtp_depth);
+}
+
+test "parseConfigJson extracts DeepSeek-V4.1-Flash HI2 v6.2 checkpoint schema" {
+    const dsv41_hi2 =
+        \\{
+        \\  "architectures": ["DeepseekV41ForCausalLM"],
+        \\  "model_type": "deepseek_v41",
+        \\  "vocab_size": 129280,
+        \\  "hidden_size": 5120,
+        \\  "moe_intermediate_size": 2304,
+        \\  "num_hidden_layers": 40,
+        \\  "num_attention_heads": 64,
+        \\  "num_key_value_heads": 1,
+        \\  "head_dim": 512,
+        \\  "qk_rope_head_dim": 64,
+        \\  "q_lora_rank": 1280,
+        \\  "o_lora_rank": 1024,
+        \\  "o_groups": 8,
+        \\  "swiglu_limit": 10.0,
+        \\  "rms_norm_eps": 1e-20,
+        \\  "n_routed_experts": 384,
+        \\  "n_shared_experts": 1,
+        \\  "num_experts_per_tok": 6,
+        \\  "scoring_func": "sqrtsoftplus",
+        \\  "topk_method": "noaux_tc",
+        \\  "norm_topk_prob": true,
+        \\  "routed_scaling_factor": 1.5,
+        \\  "sliding_window": 128,
+        \\  "rope_theta": 10000,
+        \\  "compress_rope_theta": 160000,
+        \\  "rope_scaling": {
+        \\    "type": "yarn",
+        \\    "factor": 16.0,
+        \\    "beta_fast": 32.0,
+        \\    "beta_slow": 1.0,
+        \\    "original_max_position_embeddings": 65536
+        \\  },
+        \\  "compress_ratios": [0,0,2,2,2,2,2,2,2,2,2,2,2,2,2,2,2,2,2,2,1,1,1,1,1,1,1,1,1,1,1,1,1,1,1,1,1,1,1,1,0,0,0],
+        \\  "kv_source_layer_ids": [2, 8, 14, 20],
+        \\  "index_source_layer_ids": [2, 8, 14, 20, 24, 28, 32, 36],
+        \\  "candidate_source_layer_id": 20,
+        \\  "candidate_topk_blocks": 2048,
+        \\  "candidate_block_size": 8,
+        \\  "index_n_heads": 32,
+        \\  "index_head_dim": 128,
+        \\  "index_topk": 512,
+        \\  "hc_mult": 4,
+        \\  "hc_sinkhorn_iters": 20,
+        \\  "hc_eps": 1e-6,
+        \\  "engram_layer_ids": [1, 14],
+        \\  "engram_num_embeddings": [500000, 500000],
+        \\  "quantization_config": {
+        \\    "quant_method": "hi2",
+        \\    "format_version": "6.2",
+        \\    "rot_in": 128,
+        \\    "rot_out": 1,
+        \\    "outer_svh": true
+        \\  }
+        \\}
+    ;
+    const mc = try parseConfigJson(std.testing.allocator, dsv41_hi2);
+    try mc.validateKernelSupport();
+    try std.testing.expectEqual(ModelArch.deepseek41, mc.arch);
+    try std.testing.expectEqual(QuantFormat.hi2_v6_1, mc.quant_format);
+    try std.testing.expectEqual(@as(u32, 5120), mc.hidden_size);
+    try std.testing.expectEqual(@as(u32, 40), mc.num_hidden_layers);
+    try std.testing.expectEqual(@as(u32, 384), mc.n_routed_experts);
+    try std.testing.expectEqual(@as(u32, 8), mc.o_groups);
+    try std.testing.expectEqual(@as(u32, 1024), mc.o_lora_rank);
+    try std.testing.expectEqual(@as(u8, 43), mc.compress_ratios_len);
+    try std.testing.expectEqual(@as(u32, 2), mc.compress_ratios[2]);
+    try std.testing.expectEqual(@as(u32, 1), mc.compress_ratios[20]);
+    try std.testing.expectEqual(@as(u8, 4), mc.kv_source_layer_ids_len);
+    try std.testing.expectEqual(@as(u8, 8), mc.index_source_layer_ids_len);
+    try std.testing.expectEqual(@as(i32, 20), mc.candidate_source_layer_id);
+    try std.testing.expectEqual(@as(u32, 512), mc.indexer_budget);
+    try std.testing.expectEqual(@as(u32, 500_000), mc.engram_num_embeddings);
+    try std.testing.expectEqual(@as(u64, 500_000), mc.engram_num_embeddings_per_layer[1]);
+    try std.testing.expectEqual(@as(f32, 16.0), mc.rope_compress_factor);
+    try std.testing.expectEqual(@as(u32, 65536), mc.rope_compress_orig_max_pos);
+
+    const no_hd =
+        \\{"architectures":["DeepseekV41ForCausalLM"],"hidden_size":5120,"num_hidden_layers":40,
+        \\ "num_attention_heads":64,"qk_nope_head_dim":448,"qk_rope_head_dim":64}
+    ;
+    const mc_no_hd = try parseConfigJson(std.testing.allocator, no_hd);
+    try std.testing.expectEqual(@as(u32, 512), mc_no_hd.head_dim);
 }

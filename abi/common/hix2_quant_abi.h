@@ -1,7 +1,9 @@
 #ifndef HIX2_QUANT_ABI_H
 #define HIX2_QUANT_ABI_H
 
+#ifndef __METAL_VERSION__
 #include <stdint.h>
+#endif
 
 #ifdef __cplusplus
 extern "C" {
@@ -891,8 +893,26 @@ struct Hix2Mxfp8MoeArgs {
     uint32_t out_f32;
     uint32_t pad;
 };
+
+struct Hix2V6BucketGemvArgs {
+    uint64_t x_i8_va;
+    uint64_t x_sc_va;
+    uint64_t desc_va;
+    uint64_t active_eids_va;
+    uint64_t active_offs_va;
+    uint64_t sorted_pairs_va;
+    uint64_t out_va;
+    uint32_t max_active_u;
+    uint32_t out_stride;
+    uint32_t expert_mod;
+    uint32_t x_src_div;
+    uint32_t out_f32;
+    uint32_t _pad0;
+};
 #ifdef __cplusplus
 }
+#endif
+#if defined(__cplusplus) && !defined(__METAL_VERSION__)
 
 static_assert(sizeof(struct Hix2V5GemvA8ConvSiluArgs) == 96, "Hix2V5GemvA8ConvSiluArgs size");
 static_assert(sizeof(struct Hix2MoeUniqueGroup) == 24, "Hix2MoeUniqueGroup size");
@@ -930,6 +950,7 @@ static_assert(sizeof(struct Hix2Mxfp4GemmArgs) == 72, "Hix2Mxfp4GemmArgs size");
 static_assert(sizeof(struct Hix2Mxfp4MoeArgs) == 112, "Hix2Mxfp4MoeArgs size");
 static_assert(sizeof(struct Hix2Mxfp8GemmArgs) == 80, "Hix2Mxfp8GemmArgs size");
 static_assert(sizeof(struct Hix2Mxfp8MoeArgs) == 128, "Hix2Mxfp8MoeArgs size");
+static_assert(sizeof(struct Hix2V6BucketGemvArgs) == 80, "Hix2V6BucketGemvArgs size");
 #endif
 
 #endif /* HIX2_QUANT_ABI_H */

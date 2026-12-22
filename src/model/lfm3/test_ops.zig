@@ -469,6 +469,7 @@ fn testAttention(c: Ctx, cfg: AttnCfg, out: anytype) !void {
 
     const group = cfg.n_q / cfg.n_kv;
     if (cfg.hd == 128 and group != 0 and 32 % group == 0) {
+        if (c.k.attn_tiled_split) |sp_k| {
         // Direct tiled Split-K parity check over the last 16 prefill tokens (t0=280, m=16, n_splits=4).
         const sp_t0: u32 = 280;
         const sp_m: u32 = 16;
@@ -494,7 +495,7 @@ fn testAttention(c: Ctx, cfg: AttnCfg, out: anytype) !void {
             .layer = 0,
             .pad = 0,
         };
-        try launch(c, c.k.attn_tiled_split, .{ (sp_m + bq - 1) / bq, cfg.n_kv, sp_ns }, .{ 128, 1, 1 }, sp_args);
+        try launch(c, sp_k, .{ (sp_m + bq - 1) / bq, cfg.n_kv, sp_ns }, .{ 128, 1, 1 }, sp_args);
         try launch(c, c.k.attn_combine, .{ sp_m, cfg.n_q, 1 }, .{ 32, 1, 1 }, sp_args);
         try c.device.waitSignal(c.q, c.sig, 5_000_000_000);
         const got_sp = try c.allocator.alloc(u16, sp_m * nq * hd);
@@ -502,6 +503,7 @@ fn testAttention(c: Ctx, cfg: AttnCfg, out: anytype) !void {
         try c.device.copyD2H(std.mem.sliceAsBytes(got_sp), c.arena.buf, @intCast(sp_args.out_va - c.arena.buf.va));
         const sp_name = try std.fmt.bufPrint(&nbuf, "lfm3_attn_tiled_split_f16 hq={d} hkv={d} win={d} (m=16, ns=4)", .{ cfg.n_q, cfg.n_kv, cfg.window });
         try report(out, sp_name, util.common.compareF16VsF64(got_sp, ref[@as(usize, sp_t0) * nq * hd ..][0 .. sp_m * nq * hd]), 6e-3);
+        }
     }
 }
 

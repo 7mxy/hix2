@@ -286,6 +286,10 @@ pub const SafetensorsFile = struct {
             const fd = std.c.open(path_z.ptr, .{ .ACCMODE = .RDONLY, .CLOEXEC = true }, @as(std.c.mode_t, 0));
             if (fd < 0) return error.OpenFailed;
             defer _ = std.c.close(fd);
+            if (comptime builtin.os.tag == .macos) {
+                const f_nocache: c_int = 48; // F_NOCACHE on Darwin
+                _ = std.c.fcntl(fd, f_nocache, @as(c_int, 1));
+            }
 
             identity = try FileIdentity.statFd(fd);
             file_size = std.math.cast(usize, identity.size) orelse return error.InvalidSafetensors;
@@ -429,7 +433,12 @@ pub const SafetensorsFile = struct {
             if (comptime is_linux) {
                 _ = linux.munmap(@constCast(m.ptr), m.len);
             } else {
-                _ = std.c.munmap(@ptrCast(@alignCast(@constCast(m.ptr))), m.len);
+                const ptr: [*]align(4096) u8 = @ptrCast(@alignCast(@constCast(m.ptr)));
+                if (comptime builtin.os.tag == .macos) {
+                    const madv_dontneed: c_int = 4; // MADV_DONTNEED on Darwin
+                    _ = std.c.madvise(@ptrCast(@alignCast(ptr)), m.len, madv_dontneed);
+                }
+                _ = std.c.munmap(@ptrCast(@alignCast(ptr)), m.len);
             }
         }
     }

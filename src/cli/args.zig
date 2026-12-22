@@ -121,6 +121,7 @@ pub const CliConfig = struct {
     run_test_moe_offload: bool = false,
     run_test_hi2v5: bool = false,
     run_test_deepseek_mxfp: bool = false,
+    run_test_deepseek_mxfp_moe: bool = false,
     run_test_iq4: bool = false,
     run_test_fitq: bool = false,
     run_test_real_inkling2: bool = false,
@@ -178,7 +179,8 @@ pub const CliConfig = struct {
             self.run_test_hf or self.run_test_server or self.run_test_graphs or
             self.run_test_p2p or self.run_test_tp or self.run_test_ebpf or
             self.run_test_vpage or self.run_test_kv_offload or self.run_test_moe_offload or
-            self.run_test_hi2v5 or self.run_test_deepseek_mxfp or self.run_test_iq4 or self.run_test_fitq or self.run_test_real_inkling2 or self.run_test_real_qwen4 or
+            self.run_test_hi2v5 or self.run_test_deepseek_mxfp or self.run_test_deepseek_mxfp_moe or
+            self.run_test_iq4 or self.run_test_fitq or self.run_test_real_inkling2 or self.run_test_real_qwen4 or
             self.run_test_qwen4 or self.run_test_qwen4_e2e or self.run_test_qwen4_vision or
             self.run_test_qwen4_megakernel or self.run_test_qwen4_tp or
             self.run_test_lfm3 or self.run_test_mistral5 or self.run_test_mistral5_vision or self.run_test_glimmer or self.run_test_vektor1;
@@ -197,7 +199,8 @@ pub const CliConfig = struct {
             self.run_test_server or self.run_test_graphs or self.run_test_p2p or
             self.run_test_tp or self.run_test_ebpf or self.run_test_vpage or
             self.run_test_kv_offload or self.run_test_moe_offload or
-            self.run_test_hi2v5 or self.run_test_deepseek_mxfp or self.run_test_iq4 or self.run_test_fitq or self.run_test_real_inkling2 or self.run_test_real_qwen4 or
+            self.run_test_hi2v5 or self.run_test_deepseek_mxfp or self.run_test_deepseek_mxfp_moe or
+            self.run_test_iq4 or self.run_test_fitq or self.run_test_real_inkling2 or self.run_test_real_qwen4 or
             self.run_test_qwen4 or self.run_test_qwen4_e2e or self.run_test_qwen4_vision or
             self.run_test_qwen4_megakernel or self.run_test_qwen4_tp or
             self.run_test_lfm3 or self.run_test_mistral5 or self.run_test_mistral5_vision or self.run_test_glimmer or self.hasAnyBenchSuite();
@@ -369,15 +372,15 @@ pub fn applyEnv(c: *CliConfig, em: anytype) !void {
 
 fn isTestSuiteName(s: []const u8) bool {
     const suites = [_][]const u8{
-        "smoke",      "layer0",      "decode",        "contract",
-        "prefill",    "concurrency", "spec",          "vision",
-        "loader",     "hf",          "server",        "graphs",
-        "p2p",        "tp",          "ebpf",          "vpage",
-        "kv-offload", "moe-offload", "hi2v5",         "deepseek-mxfp",
-        "iq4",        "fitq",        "real-inkling2", "real-qwen4",
-        "qwen4",      "qwen4-e2e",   "qwen4-vision",  "qwen4-megakernel",
-        "qwen4-tp",   "lfm3",        "mistral5",      "mistral5-vision",
-        "glimmer",    "vektor1",
+        "smoke",      "layer0",      "decode",            "contract",
+        "prefill",    "concurrency", "spec",              "vision",
+        "loader",     "hf",          "server",            "graphs",
+        "p2p",        "tp",          "ebpf",              "vpage",
+        "kv-offload", "moe-offload", "hi2v5",             "deepseek-mxfp",
+        "iq4",        "fitq",        "real-inkling2",     "real-qwen4",
+        "qwen4",      "qwen4-e2e",   "qwen4-vision",      "qwen4-megakernel",
+        "qwen4-tp",   "lfm3",        "mistral5",          "mistral5-vision",
+        "glimmer",    "vektor1",     "deepseek-mxfp-moe",
     };
     for (suites) |name| {
         if (std.mem.eql(u8, s, name)) return true;
@@ -426,6 +429,8 @@ fn applyTestSuite(c: *CliConfig, name: []const u8) bool {
         c.run_test_hi2v5 = true;
     } else if (std.mem.eql(u8, name, "deepseek-mxfp")) {
         c.run_test_deepseek_mxfp = true;
+    } else if (std.mem.eql(u8, name, "deepseek-mxfp-moe")) {
+        c.run_test_deepseek_mxfp_moe = true;
     } else if (std.mem.eql(u8, name, "iq4")) {
         c.run_test_iq4 = true;
     } else if (std.mem.eql(u8, name, "fitq")) {
@@ -1040,7 +1045,7 @@ pub fn printUsage(cmd: Command, out: anytype) !void {
             \\Suites (pass one or more):
             \\  smoke | layer0 | decode | contract | prefill | concurrency | spec | vision
             \\  loader | hf [<org/repo>] | server | graphs | p2p | tp | ebpf | vpage
-            \\  kv-offload | moe-offload | hi2v5 | deepseek-mxfp | iq4 | fitq | real-inkling2 | real-qwen4
+            \\  kv-offload | moe-offload | hi2v5 | deepseek-mxfp | deepseek-mxfp-moe | iq4 | fitq | real-inkling2 | real-qwen4
             \\  qwen4 | qwen4-e2e | qwen4-vision | qwen4-megakernel | qwen4-tp | lfm3 | vektor1
             \\
             \\Test Options (plus hardware/model flags from 'serve'):
@@ -1218,6 +1223,20 @@ test "applyArgs parses subcommands, positional args, and rejects removed flags" 
         try applyArgs(&c, &it, &dw);
         try std.testing.expectEqual(Command.@"test", c.command);
         try std.testing.expect(c.run_test_deepseek_mxfp);
+        try std.testing.expect(c.hasAnyTestSuite());
+        try std.testing.expect(c.hasGpuAction());
+        try std.testing.expect(!c.shouldResolveModel());
+    }
+
+    // Standalone routed-expert qualification also needs no checkpoint.
+    {
+        var c = CliConfig{};
+        const argv = [_][]const u8{ "test", "deepseek-mxfp-moe", "--backend", "kfd", "--gpus", "1" };
+        var it = SliceArgIter{ .items = &argv };
+        try applyArgs(&c, &it, &dw);
+        try std.testing.expectEqual(Command.@"test", c.command);
+        try std.testing.expect(c.run_test_deepseek_mxfp_moe);
+        try std.testing.expect(!c.run_test_deepseek_mxfp);
         try std.testing.expect(c.hasAnyTestSuite());
         try std.testing.expect(c.hasGpuAction());
         try std.testing.expect(!c.shouldResolveModel());

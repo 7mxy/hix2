@@ -24,7 +24,7 @@ pub const CaseKind = enum {
     mxfp8_w8a16_gemv,
 };
 
-fn fillDetF32(buf: []f32, seed: u32, scale: f32) void {
+pub fn fillDetF32(buf: []f32, seed: u32, scale: f32) void {
     var s = seed;
     for (buf) |*v| {
         const r = @as(i32, @intCast(util.common.xs32(&s) % 199)) - 99;
@@ -37,7 +37,7 @@ fn f16ToF32(bits: u16) f32 {
 }
 
 /// Quantize a row-major `[n, k]` f32 matrix to N-major MXFP4 `[n, k/2]` + `[n, k/32]`.
-fn quantMxfp4NMajor(w: []const f32, n: usize, k: usize, q: []u8, s: []u8) void {
+pub fn quantMxfp4NMajor(w: []const f32, n: usize, k: usize, q: []u8, s: []u8) void {
     for (0..n) |row| {
         for (0..k / 32) |g| {
             var block: [32]f32 = undefined;
@@ -51,7 +51,7 @@ fn quantMxfp4NMajor(w: []const f32, n: usize, k: usize, q: []u8, s: []u8) void {
     }
 }
 
-fn dequantMxfp4NMajor(q: []const u8, s: []const u8, n: usize, k: usize, out: []f32) void {
+pub fn dequantMxfp4NMajor(q: []const u8, s: []const u8, n: usize, k: usize, out: []f32) void {
     for (0..n) |row| {
         for (0..k / 32) |g| {
             var packed_bytes: [16]u8 = undefined;
@@ -65,7 +65,7 @@ fn dequantMxfp4NMajor(q: []const u8, s: []const u8, n: usize, k: usize, out: []f
 
 /// Quantize a row-major `[n, k]` f32 matrix to N-major MXFP8 E4M3 `[n, k]` +
 /// UE8M0 `[n, k/32]` scales using the production DeepSeek-V4.1 codec.
-fn quantMxfp8NMajorUe8(w: []const f32, n: usize, k: usize, q: []u8, s: []u8) void {
+pub fn quantMxfp8NMajorUe8(w: []const f32, n: usize, k: usize, q: []u8, s: []u8) void {
     for (0..n) |row| {
         for (0..k / 32) |g| {
             var block: [32]f32 = undefined;
@@ -78,7 +78,7 @@ fn quantMxfp8NMajorUe8(w: []const f32, n: usize, k: usize, q: []u8, s: []u8) voi
     }
 }
 
-fn dequantMxfp8NMajor(q: []const u8, s: []const u8, n: usize, k: usize, out: []f32) void {
+pub fn dequantMxfp8NMajor(q: []const u8, s: []const u8, n: usize, k: usize, out: []f32) void {
     for (0..n) |row| {
         for (0..k / 32) |g| {
             var block: [32]f32 = undefined;
@@ -90,7 +90,7 @@ fn dequantMxfp8NMajor(q: []const u8, s: []const u8, n: usize, k: usize, out: []f
 
 /// Generate W4A8 activation inputs and per-32-element scales on the host.
 /// The GEMM test consumes those inputs directly.
-fn quantActW4A8(a: []const u16, m: usize, k: usize, q: []i8, s: []f32) void {
+pub fn quantActW4A8(a: []const u16, m: usize, k: usize, q: []i8, s: []f32) void {
     for (0..m) |row| {
         for (0..k / 32) |g| {
             var amax: f32 = 0.0;

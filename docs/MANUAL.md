@@ -279,6 +279,7 @@ Run diagnostic or benchmark suites via `hix2 test <suite...> [options]` or `hix2
 | `test layer0`, `decode`, `contract` | Inkling-2-Mini layer-0, megakernel decode, and determinism parity | `--gpus`, `--iters`, `--ref` |
 | `test prefill`, `concurrency`, `spec`, `vision` | Inkling-2-Mini prefill, multi-sequence decode, speculative verify, and VCN vision | `--gpus`, `--prefill-len`, `--prefill-chunk`, `--ref` |
 | `test graphs`, `vpage`, `kv-offload`, `moe-offload`, `hi2v5` | Graph capture, paging, KV/MoE offload, and HI2 v5.0 kernel suites | `--gpus` |
+| `test deepseek-mxfp-moe` | Synthetic MXFP4/MXFP8 routed-expert GEMV/GEMM checks (18 FP32 cases, including weighted atomic accumulation) | `--backend kfd`, `--gpus <id>` |
 | `test real-inkling2` | Full Inkling-2-Mini real-weight acceptance suite | `--gpus`, `--model`, `--tokenizer`, `--ref` |
 | `test loader`, `hf [<org/repo>]` | Safetensors / `.hix2pack` / tokenizer and HuggingFace Hub resolution checks | `--model`, `--tokenizer`, `--revision`, `--cache-dir`, `--hf-token`, `--offline` |
 | `test server` | End-to-end `io_uring` HTTP/SSE loopback suite | `--gpus` + `serve` options |

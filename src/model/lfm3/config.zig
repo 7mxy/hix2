@@ -74,7 +74,7 @@ pub const Lfm3Config = struct {
 };
 
 pub fn checkAgainst(mc: *const model_config.ModelConfig) !void {
-    if (mc.arch != .lfm3_omni and mc.arch != .lfm3) return error.WrongArch;
+    if (mc.arch != .lfm3_omni and mc.arch != .lfm3_vl and mc.arch != .lfm3) return error.WrongArch;
     if (mc.full_attn_layer_mask != Lfm3Config.fullAttnMask()) return error.LayerPatternMismatch;
 }
 

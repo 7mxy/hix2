@@ -2,7 +2,7 @@
 
 Bare-metal Zig 0.17.1 inference engine for AMD RDNA1/2/3 GPUs and Apple Silicon (`hix2-kir-metal`) — no ROCm runtime required on Linux.
 
-Serves **Mistral-5-Nano**, **Muse-Glimmer-1.5**, **Inkling-2-Mini**, **Qwen4**, **LFM3-Omni**, and **DeepSeek-V4.1** (`Metal`) over OpenAI- and Anthropic-compatible HTTP/SSE APIs.
+Serves **Mistral-5-Nano**, **Muse-Glimmer-1.5**, **Inkling-2-Mini**, **Qwen4**, **LFM3-Omni**, **DeepSeek-V4.1** (`Metal`), and **LiquidAI `d1-Omni-2B` / `d1-2B`** (`System One` decision API) over OpenAI-, Anthropic-, and System One-compatible HTTP/SSE APIs.
 
 ## Highlights
 
@@ -28,7 +28,8 @@ The full component map, including the eBPF watchdog, weight loader, prefix and K
 | **Inkling-2-Mini** (`HI2 v4.1` + DSpark) | Text, Image, MJPEG | 1–8 GPUs (`TP=1, 2, 4` P2P) | — |
 | **Qwen4** (`HI2 v5` / `v6.0` / `v6.1` + `FITQ` + MTP / DFlash2 / SoloSpec + GLP v1–v4 + VCN Vision + `--moe-topk`) | Text, Image, MJPEG | 1, 2, or 4 GPUs | — |
 | **Qwen4** (`GGUF IQ4`) | Text | 1 GPU | — |
-| **LFM3-Omni / LFM3-2B** (`+ GLP v1–v4`) | Text, Image, Video, Audio, Speech | 1 GPU (`RDNA` & Apple Silicon Metal) | `test` / `bench` |
+| **LFM3-Omni / LFM3-2B** (`+ GLP v1–v4`) | Text, Image, Video, Audio, Speech | 1 GPU (`RDNA1/2/3` & Apple Silicon Metal) | `serve` (`--backend cpu`: `AVX-512` / `AVX2` / ARM64) / `test` / `bench` |
+| **LiquidAI `d1-Omni-2B` / `d1-2B`** (`D1Model`, System One API) | Text, Image, Video (`VCN`), Audio (`d1-Omni-2B`) | 1 GPU (`gfx1011`, `gfx1030`, `gfx1100`, Metal) | `serve --backend cpu` (`AVX-512` / `AVX2` / ARM64) / `test lfm3` |
 | **ctxprune-small** (`ModernBertForTokenClassification`) | Text (`GET/POST /v1/spotlight`) | `Vektor-1` / CPU SIMD (`macOS` & `Linux`, no GPU needed) | `zig build modernbert-test` |
 | **Vektor-1** | Text self-test | — | `test vektor1` |
 

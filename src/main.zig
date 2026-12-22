@@ -409,7 +409,7 @@ pub fn main(init: std.process.Init) !void {
     }
     const default_eos_id: ?u32 = active_model_cfg.eos_token_id;
     const is_qwen4_serve = (cli.run_test_server or cli.isServe()) and active_model_cfg.arch == .qwen4_moe;
-    const is_lfm3_serve = cli.isServe() and (active_model_cfg.arch == .lfm3_omni or active_model_cfg.arch == .lfm3);
+    const is_lfm3_serve = cli.isServe() and (active_model_cfg.arch == .lfm3_omni or active_model_cfg.arch == .lfm3_vl or active_model_cfg.arch == .lfm3);
     const is_mistral5_serve = (cli.run_test_server or cli.isServe()) and active_model_cfg.arch == .mistral5;
     const is_glimmer_serve = (cli.run_test_server or cli.isServe()) and active_model_cfg.arch == .muse_glimmer;
     const is_deepseek41_serve = (cli.run_test_server or cli.isServe()) and active_model_cfg.arch == .deepseek41;
@@ -1259,6 +1259,15 @@ test {
     _ = @import("model/lfm3/config.zig");
     _ = @import("model/lfm3/pack.zig");
     _ = @import("model/lfm3/pack_test.zig");
+    _ = @import("model/d1/calibration.zig");
+    _ = @import("model/d1/json_spans.zig");
+    _ = @import("model/d1/grid.zig");
+    _ = @import("model/d1/box.zig");
+    _ = @import("model/d1/parsing.zig");
+    _ = @import("model/d1/pointer.zig");
+    _ = @import("model/d1/prompt.zig");
+    _ = @import("model/d1/engine.zig");
+    _ = @import("server/systemone_api.zig");
     _ = @import("media/aac.zig");
     _ = @import("media/h264.zig");
     _ = @import("media/mp4.zig");

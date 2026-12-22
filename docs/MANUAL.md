@@ -58,7 +58,7 @@ Use `--backend cpu` (x86_64 AVX2 / AVX-512 / scalar) to run CPU diagnostic and b
 Default context sizing:
 - **Inkling-2-Mini:** fits `--max-seq-len` to `--gpu-memory-utilization` (default `0.90`).
 - **Qwen4:** `min(131072, model max)`.
-- **LFM3-Omni:** `min(32768, model max)`.
+- **LFM3-Omni / `d1-2B` / `d1-Omni-2B`:** `min(32768, model max)`.
 
 If the default exceeds available VRAM, `hix2` reports the shortfall and prompts for `--max-seq-len`.
 
@@ -66,7 +66,8 @@ If the default exceeds available VRAM, `hix2` reports the shortfall and prompts 
 |---|---|---|---|---|---|
 | **Inkling-2-Mini** (`inkling2_loop`) | 1–8 GPUs | No | Text, Image, MJPEG | Yes (KV + MoE) | `int8` |
 | **Qwen4** (`qwen4_moe`) | 1, 2, or 4 GPUs | No | Text, Image, MJPEG | Yes (KV + MoE) | dynamic (`fp16` / `int8` by VRAM & ctx fit) |
-| **LFM3-Omni** (`lfm3_omni`) | 1 GPU | `test` / `bench` only | Text, Image, Video, Audio, Speech | No (rejected) | `fp16` |
+| **LFM3-Omni / LFM3-2B** (`lfm3_omni`, `lfm3`) | 1 GPU (`RDNA1/2/3`, Metal) | Yes (`--backend cpu`: `AVX-512`/`AVX2`/ARM64) | Text, Image, Video, Audio, Speech | No (rejected) | `fp16` |
+| **LiquidAI `d1-Omni-2B` / `d1-2B`** (`D1Model`: `lfm3_omni`, `lfm3_vl`) | 1 GPU (`gfx1011`, `gfx1030`, `gfx1100`, Metal) | Yes (`--backend cpu`: `AVX-512`/`AVX2`/ARM64) | Text, Image/Video (`VCN`), Audio (`d1-Omni-2B`) | No (rejected) | `fp16` |
 | **Vektor-1** (`vektor1`) | No (`test` only) | `test vektor1` only | Text self-test | No | — |
 
 ---
@@ -207,6 +208,8 @@ This command supports the native DeepSeek-V4.1-Flash-1214 safetensors layout, wi
 - `POST /v1/messages`: Anthropic Messages API (`system`, text, base64 `image` blocks, `stream: false | true` SSE). Accepts optional `"steer_alpha": <float|null>`.
 - `GET /v1/spotlight`: Capability probe (`204 No Content` when Spotlight is supported by the loaded engine, `501 Not Implemented` otherwise).
 - `POST /v1/spotlight`: Zero-decode Stencil line/item scorer (`LFM3` / `LFM3-Omni` on Linux RDNA & macOS Apple Silicon `hix2-kir-metal`, `Qwen4` on Linux RDNA, `darioooooo0o/ctxprune-small` ModernBERT on CPU SIMD; `application/json`, `Content-Encoding: zstd` / `gzip`, `32 MiB` limit).
+- `GET /v1/decisions` / `GET /decisions/v1/systemone`: Capability probe (`204 No Content` when a `d1` model is loaded; `501 Not Implemented` otherwise).
+- `POST /v1/decisions` / `POST /decisions/v1/systemone`: Single-forward-pass System One decision evaluation (`d1-Omni-2B`, `d1-2B`).
 
 ### Spotlight (`GET/POST /v1/spotlight`)
 
@@ -237,6 +240,17 @@ curl -s http://127.0.0.1:8000/v1/spotlight \
   }'
 # {"answers":{"q0":{"scores":[0.154000,0.927500]}},"usage":{"input_tokens":34}}
 # Headers: Stencil-Cost-Usd: 0
+```
+
+### Decision (`d1` / System One) API
+
+Serves `LiquidAI/d1-Omni-2B` (text, image/video via native VCN, audio) and `LiquidAI/d1-2B` (text, image/video via native VCN) across CPU (`AVX-512` / `AVX2` / ARM64), Apple Silicon Metal (`hix2-kir-metal`), RDNA1 (`gfx1011`), RDNA2 (`gfx1030`), and RDNA3 (`gfx1100`). Question types: `noul`, `choice` (single + `multiple` + `abstain_below`), `score`, `text`, `number` (pointer `Read` + 128-point `range` `Estimate`), `date`, `spans` (JSON/text pointer spans), `box`, and `boxes`.
+
+```bash
+curl -s http://localhost:8000/v1/decisions \
+  -H 'Content-Type: application/json' \
+  -d '{"state":{"vendor":"Acme","total":"$42.50"},"questions":{"ok":{"type":"noul","instructions":"Is total under $100?"},"cat":{"type":"choice","instructions":"Pick category","criteria":{"hw":"Hardware","sw":"Software"}}}}'
+# -> {"answers":{"ok":{"type":"noul","noul":0.94},"cat":{"type":"choice","choice":"hw","confidence":0.88,"probabilities":{"hw":0.88,"sw":0.12}}},"usage":{"input_tokens":54,"output_tokens":0}}
 ```
 
 ### Attribution (GLP, FITQ, MoE Token-Alpha)

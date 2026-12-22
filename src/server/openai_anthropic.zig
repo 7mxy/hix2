@@ -20,6 +20,8 @@ pub const RouteKind = enum {
     anthropic_messages,
     spotlight_probe,
     spotlight,
+    decisions_probe,
+    decisions,
     not_found,
 };
 
@@ -94,6 +96,8 @@ pub fn matchRoute(method: []const u8, target: []const u8) RouteKind {
     if (std.mem.eql(u8, method, "POST") and std.mem.eql(u8, path, "/v1/messages")) return .anthropic_messages;
     if (std.mem.eql(u8, method, "GET") and std.mem.eql(u8, path, "/v1/spotlight")) return .spotlight_probe;
     if (std.mem.eql(u8, method, "POST") and std.mem.eql(u8, path, "/v1/spotlight")) return .spotlight;
+    if (std.mem.eql(u8, method, "GET") and (std.mem.eql(u8, path, "/v1/decisions") or std.mem.eql(u8, path, "/decisions/v1/systemone"))) return .decisions_probe;
+    if (std.mem.eql(u8, method, "POST") and (std.mem.eql(u8, path, "/v1/decisions") or std.mem.eql(u8, path, "/decisions/v1/systemone"))) return .decisions;
     return .not_found;
 }
 
@@ -530,7 +534,7 @@ pub fn parseApiRequestWithOpts(
 
     var sampling = SamplingParams{ .seed = 0x1234_5678_9ABC_DEF0 };
     var include_usage = false;
-    if (route == .health or route == .models or route == .metrics or route == .debug_profile or route == .spotlight_probe or route == .spotlight or route == .not_found or body.len == 0) {
+    if (route == .health or route == .models or route == .metrics or route == .debug_profile or route == .spotlight_probe or route == .spotlight or route == .decisions_probe or route == .decisions or route == .not_found or body.len == 0) {
         return .{
             .allocator = allocator,
             .route = route,
@@ -1182,6 +1186,155 @@ pub fn formatChatCompletionAudioJson(
     try appendUsageJson(allocator, &out, prompt_tokens, completion_tokens, cached_prompt_tokens);
     try out.appendSlice(allocator, "}\n");
     return try out.toOwnedSlice(allocator);
+}
+
+/// Shared helper for System One / Decision media items (`{"type":"image"|"audio"|"video", ...}` or data URI),
+/// routing images/videos through the shared VCN / video_container / mm decoder pipeline and audio via WAV/PCM16k.
+pub fn appendDecisionMediaItem(
+    allocator: std.mem.Allocator,
+    item: std.json.Value,
+    prompt_out: *std.ArrayList(u8),
+    imgs_out: *std.ArrayList(mm.DecodedImage),
+    allow_vcn_defer: bool,
+    supports_vision: bool,
+    supports_audio: bool,
+) !void {
+    const parse_opts = ParseOpts{
+        .template = .lfm3,
+        .allow_vcn_defer = allow_vcn_defer,
+        .supports_vision = supports_vision,
+    };
+    switch (item) {
+        .string => |uri| {
+            if (std.mem.startsWith(u8, uri, "data:audio/")) {
+                if (!supports_audio) return error.UnsupportedMediaType;
+                const comma = std.mem.indexOfScalar(u8, uri, ',') orelse return error.InvalidMediaPayload;
+                try appendAudioBase64(allocator, uri[comma + 1 ..], prompt_out, imgs_out);
+            } else if (std.mem.startsWith(u8, uri, "data:")) {
+                try appendImageDataUri(allocator, uri, .{ .container = true, .audio = supports_audio }, prompt_out, imgs_out, parse_opts);
+            } else {
+                const raw = util.common.readFileMalloc(allocator, uri, 64 * 1024 * 1024) catch |err| switch (err) {
+                    error.OutOfMemory => return error.OutOfMemory,
+                    else => return error.InvalidMediaPayload,
+                };
+                defer allocator.free(raw);
+                if (!supports_vision) return error.VisionNotSupportedYet;
+                const img = mm.decodeImageBytesOpts(allocator, raw, allow_vcn_defer) catch |err| switch (err) {
+                    error.OutOfMemory => return error.OutOfMemory,
+                    else => return error.InvalidMediaPayload,
+                };
+                try imgs_out.append(allocator, img);
+                try prompt_out.appendSlice(allocator, "<|content_image|>");
+            }
+        },
+        .object => |obj| {
+            const kind = if (obj.get("type")) |tv| (if (tv == .string) tv.string else "") else "";
+            if (std.mem.eql(u8, kind, "image") or std.mem.eql(u8, kind, "image_url")) {
+                if (!supports_vision) return error.VisionNotSupportedYet;
+                const val_v = obj.get("image") orelse obj.get("url") orelse obj.get("data") orelse obj.get("path") orelse obj.get("image_url") orelse return error.InvalidMediaPayload;
+                const s: []const u8 = switch (val_v) {
+                    .string => |st| st,
+                    .object => |io| if (io.get("url")) |uv| (if (uv == .string) uv.string else return error.InvalidMediaPayload) else if (io.get("data")) |dv| (if (dv == .string) dv.string else return error.InvalidMediaPayload) else return error.InvalidMediaPayload,
+                    else => return error.InvalidMediaPayload,
+                };
+                if (std.mem.startsWith(u8, s, "data:")) {
+                    try appendImageDataUri(allocator, s, .{}, prompt_out, imgs_out, parse_opts);
+                } else if (obj.get("path") != null and !std.mem.startsWith(u8, s, "http")) {
+                    const raw = util.common.readFileMalloc(allocator, s, 64 * 1024 * 1024) catch |err| switch (err) {
+                        error.OutOfMemory => return error.OutOfMemory,
+                        else => return error.InvalidMediaPayload,
+                    };
+                    defer allocator.free(raw);
+                    const img = mm.decodeImageBytesOpts(allocator, raw, allow_vcn_defer) catch |err| switch (err) {
+                        error.OutOfMemory => return error.OutOfMemory,
+                        else => return error.InvalidMediaPayload,
+                    };
+                    try imgs_out.append(allocator, img);
+                    try prompt_out.appendSlice(allocator, "<|content_image|>");
+                } else {
+                    const raw = mm.decodeBase64(allocator, s) catch |err| switch (err) {
+                        error.OutOfMemory => return error.OutOfMemory,
+                        else => return error.InvalidMediaPayload,
+                    };
+                    defer allocator.free(raw);
+                    const img = mm.decodeImageBytesOpts(allocator, raw, allow_vcn_defer) catch |err| switch (err) {
+                        error.OutOfMemory => return error.OutOfMemory,
+                        else => return error.InvalidMediaPayload,
+                    };
+                    try imgs_out.append(allocator, img);
+                    try prompt_out.appendSlice(allocator, "<|content_image|>");
+                }
+            } else if (std.mem.eql(u8, kind, "audio") or std.mem.eql(u8, kind, "input_audio") or std.mem.eql(u8, kind, "audio_url")) {
+                if (!supports_audio) return error.UnsupportedMediaType;
+                if (obj.get("audio")) |av| {
+                    if (av == .array) {
+                        const sr: u32 = if (obj.get("sampling_rate")) |srv| (if (srv == .integer and srv.integer > 0) @intCast(srv.integer) else mm.audio_sample_rate) else mm.audio_sample_rate;
+                        const raw_pcm = try allocator.alloc(f32, av.array.items.len);
+                        defer allocator.free(raw_pcm);
+                        for (av.array.items, 0..) |sample_v, i| {
+                            raw_pcm[i] = jsonFloat(sample_v) orelse return error.InvalidMediaPayload;
+                        }
+                        const pcm = try mm.resampleTo16k(allocator, raw_pcm, sr);
+                        errdefer allocator.free(pcm);
+                        try imgs_out.append(allocator, .{ .allocator = allocator, .width = 0, .height = 0, .rgb = &.{}, .audio_f32 = pcm });
+                        try prompt_out.appendSlice(allocator, "<|content_audio|>");
+                        return;
+                    }
+                }
+                const s: []const u8 = if (obj.get("path")) |pv| (if (pv == .string) pv.string else return error.InvalidMediaPayload) else if (obj.get("url")) |uv| (if (uv == .string) uv.string else return error.InvalidMediaPayload) else if (obj.get("audio")) |av| (if (av == .string) av.string else return error.InvalidMediaPayload) else if (obj.get("data")) |dv| (if (dv == .string) dv.string else return error.InvalidMediaPayload) else if (obj.get("input_audio")) |iav| (if (iav == .object and iav.object.get("data") != null and iav.object.get("data").? == .string) iav.object.get("data").?.string else return error.InvalidMediaPayload) else return error.InvalidMediaPayload;
+
+                if (std.mem.startsWith(u8, s, "data:audio/")) {
+                    const comma = std.mem.indexOfScalar(u8, s, ',') orelse return error.InvalidMediaPayload;
+                    try appendAudioBase64(allocator, s[comma + 1 ..], prompt_out, imgs_out);
+                } else if (obj.get("path") != null) {
+                    const raw = util.common.readFileMalloc(allocator, s, 64 * 1024 * 1024) catch |err| switch (err) {
+                        error.OutOfMemory => return error.OutOfMemory,
+                        else => return error.InvalidMediaPayload,
+                    };
+                    defer allocator.free(raw);
+                    const pcm = mm.decodeWav(allocator, raw) catch |err| switch (err) {
+                        error.OutOfMemory => return error.OutOfMemory,
+                        else => return error.InvalidMediaPayload,
+                    };
+                    errdefer allocator.free(pcm);
+                    try imgs_out.append(allocator, .{ .allocator = allocator, .width = 0, .height = 0, .rgb = &.{}, .audio_f32 = pcm });
+                    try prompt_out.appendSlice(allocator, "<|content_audio|>");
+                } else {
+                    try appendAudioBase64(allocator, s, prompt_out, imgs_out);
+                }
+            } else if (std.mem.eql(u8, kind, "video") or std.mem.eql(u8, kind, "video_url")) {
+                if (!supports_vision) return error.VisionNotSupportedYet;
+                const vopts = VideoOpts{ .fps = jsonFps(obj.get("fps")), .audio = supports_audio, .container = true };
+                if (obj.get("frames")) |fv| {
+                    if (fv != .array or fv.array.items.len == 0) return error.InvalidDataUri;
+                    try appendMediaFramesFromArray(allocator, fv.array.items, vopts.fps, prompt_out, imgs_out, parse_opts);
+                } else if (obj.get("path")) |pv| {
+                    if (pv != .string) return error.InvalidMediaPayload;
+                    const raw = util.common.readFileMalloc(allocator, pv.string, 128 * 1024 * 1024) catch |err| switch (err) {
+                        error.OutOfMemory => return error.OutOfMemory,
+                        else => return error.InvalidMediaPayload,
+                    };
+                    defer allocator.free(raw);
+                    if (!video_container.isContainer(raw)) return error.UnsupportedMediaType;
+                    try video_container.append(allocator, raw, .{ .fps = vopts.fps, .audio = vopts.audio, .allow_vcn_defer = allow_vcn_defer }, prompt_out, imgs_out);
+                } else {
+                    const s: []const u8 = if (obj.get("video")) |vv| (if (vv == .string) vv.string else return error.InvalidDataUri) else if (obj.get("url")) |uv| (if (uv == .string) uv.string else return error.InvalidDataUri) else if (obj.get("video_url")) |vu| (if (vu == .string) vu.string else if (vu == .object and vu.object.get("url") != null and vu.object.get("url").? == .string) vu.object.get("url").?.string else return error.InvalidDataUri) else return error.InvalidDataUri;
+                    try appendImageDataUri(allocator, s, vopts, prompt_out, imgs_out, parse_opts);
+                }
+            } else {
+                return error.InvalidMediaPayload;
+            }
+        },
+        else => return error.InvalidMediaPayload,
+    }
+}
+
+pub fn groupDecisionVideo(
+    allocator: std.mem.Allocator,
+    prompt_out: *std.ArrayList(u8),
+    imgs_out: *std.ArrayList(mm.DecodedImage),
+) !void {
+    try video_group.group(allocator, prompt_out, imgs_out);
 }
 
 /// Returns `s` formatted as a JSON string literal (including outer quotes); caller owns the slice.

@@ -114,6 +114,12 @@ const EngineCmd = union(enum) {
         sampling: api.SamplingParams,
         eos_id: ?u32,
     },
+    decisions: struct {
+        conn_idx: usize,
+        conn_gen: u32,
+        keep_alive: bool,
+        body: []u8,
+    },
     cancel: u64,
     spotlight: struct {
         conn_idx: usize,
@@ -132,6 +138,12 @@ const EngineEvent = union(enum) {
         conn_idx: usize,
         conn_gen: u32,
         err: anyerror,
+    },
+    decisions_done: struct {
+        conn_idx: usize,
+        conn_gen: u32,
+        keep_alive: bool,
+        json_body: []u8,
     },
     delta: backend_mod.TokenDelta,
     spotlight_done: struct {
@@ -558,6 +570,7 @@ pub const IoUringHttpServer = struct {
                     for (ec.images) |*im| im.deinit();
                     if (ec.images.len > 0) self.allocator.free(ec.images);
                 },
+                .decisions => |dc| self.allocator.free(dc.body),
                 .cancel => {},
                 .spotlight => |sp| sp.pending.destroy(),
             }
@@ -566,6 +579,7 @@ pub const IoUringHttpServer = struct {
         for (self.outbox.items) |ev| switch (ev) {
             .delta => |d| if (d.audio) |a| self.allocator.free(a),
             .spotlight_done => |sd| self.allocator.free(sd.json_body),
+            .decisions_done => |dd| self.allocator.free(dd.json_body),
             else => {},
         };
         self.outbox.deinit(self.allocator);
@@ -948,15 +962,35 @@ pub const IoUringHttpServer = struct {
             return;
         }
         switch (err) {
-            error.InvalidJsonBody, error.InvalidPrompt, error.InvalidPromptLength, error.InvalidArgs, error.InvalidSpotlightRequest, error.EmptyContextTokens, error.EmptyQueryTokens => {
+            error.InvalidJsonBody,
+            error.InvalidPrompt,
+            error.InvalidPromptLength,
+            error.InvalidArgs,
+            error.InvalidSpotlightRequest,
+            error.EmptyContextTokens,
+            error.EmptyQueryTokens,
+            error.InvalidGrid,
+            error.MissingInstructions,
+            error.NoSingleTokenAlias,
+            error.ScoreDigitNotSingleToken,
+            error.OptionCountExceedsCodes,
+            error.EmptyPrefix,
+            error.InvalidPointerEndpoints,
+            error.MissingYesNoTokens,
+            => {
                 self.http_err_400 += 1;
-                self.sendErrorResponse(idx, "400 Bad Request", "invalid_request_error", "invalid request JSON or prompt");
+                self.sendErrorResponse(idx, "400 Bad Request", "invalid_request_error", @errorName(err));
+            },
+            error.UnsupportedOperation => {
+                self.http_err_500 += 1;
+                self.sendErrorResponse(idx, "501 Not Implemented", "not_implemented_error", @errorName(err));
+            },
+            error.EngineBusy => {
+                self.http_err_500 += 1;
+                self.sendErrorResponse(idx, "503 Service Unavailable", "engine_busy", "engine is shutting down or busy");
             },
             error.SpotlightNotSupported => {
                 self.sendErrorResponse(idx, "501 Not Implemented", "not_implemented_error", "spotlight scoring is not supported by this model architecture");
-            },
-            error.EngineBusy => {
-                self.sendErrorResponse(idx, "503 Service Unavailable", "engine_busy", "engine has active generation requests; retry when idle");
             },
             error.UnsupportedMediaType,
             error.InvalidDataUri,
@@ -1171,6 +1205,61 @@ pub const IoUringHttpServer = struct {
                     c.close_after_send = true;
                 }
                 try self.armSend(idx);
+            },
+            .decisions_probe => {
+                if (!self.model_info.is_d1) {
+                    const body = try api.formatApiErrorJson(self.allocator, "not_implemented_error", "decisions endpoint requires a d1 decision model");
+                    defer self.allocator.free(body);
+                    const resp = try formatHttpJsonResponse(self.allocator, "501 Not Implemented", body, parsed.keep_alive);
+                    defer self.allocator.free(resp);
+                    try c.tx_pending.appendSlice(self.allocator, resp);
+                } else {
+                    const resp = try std.fmt.allocPrint(
+                        self.allocator,
+                        "HTTP/1.1 204 No Content\r\nContent-Length: 0\r\nConnection: {s}\r\n\r\n",
+                        .{if (parsed.keep_alive) "keep-alive" else "close"},
+                    );
+                    defer self.allocator.free(resp);
+                    try c.tx_pending.appendSlice(self.allocator, resp);
+                }
+                c.close_after_send = !parsed.keep_alive;
+                try self.armSend(idx);
+            },
+            .decisions => {
+                if (!self.model_info.is_d1 or self.engine.vtable.runDecisions == null) {
+                    const body = try api.formatApiErrorJson(self.allocator, "not_implemented_error", "decisions endpoint requires a d1 decision model");
+                    defer self.allocator.free(body);
+                    const resp = try formatHttpJsonResponse(self.allocator, "501 Not Implemented", body, false);
+                    defer self.allocator.free(resp);
+                    try c.tx_pending.appendSlice(self.allocator, resp);
+                    c.close_after_send = true;
+                    try self.armSend(idx);
+                } else if (self.worker_active) {
+                    const body_copy = try self.allocator.dupe(u8, parsed.body);
+                    c.enqueue_pending = true;
+                    self.io_mu.lock();
+                    self.inbox.append(self.allocator, .{ .decisions = .{
+                        .conn_idx = idx,
+                        .conn_gen = c.gen,
+                        .keep_alive = parsed.keep_alive,
+                        .body = body_copy,
+                    } }) catch |err| {
+                        self.io_mu.unlock();
+                        c.enqueue_pending = false;
+                        self.allocator.free(body_copy);
+                        return err;
+                    };
+                    self.io_mu.unlock();
+                    self.worker_event.notify();
+                } else {
+                    const json_body = try self.engine.runDecisions(self.allocator, if (self.tok) |t| @ptrCast(t) else null, parsed.body);
+                    defer self.allocator.free(json_body);
+                    const resp = try formatHttpJsonResponse(self.allocator, "200 OK", json_body, parsed.keep_alive);
+                    defer self.allocator.free(resp);
+                    try c.tx_pending.appendSlice(self.allocator, resp);
+                    c.close_after_send = !parsed.keep_alive;
+                    try self.armSend(idx);
+                }
             },
             .not_found => {
                 const body = try api.formatApiErrorJson(self.allocator, "not_found_error", "unknown endpoint");
@@ -1557,6 +1646,26 @@ pub const IoUringHttpServer = struct {
                         }
                     }
                 },
+                .decisions_done => |dd| {
+                    defer self.allocator.free(dd.json_body);
+                    if (dd.conn_idx < self.conns.len) {
+                        var c = &self.conns[dd.conn_idx];
+                        if (c.in_use and !c.closing and c.gen == dd.conn_gen) {
+                            c.enqueue_pending = false;
+                            const resp = formatHttpJsonResponse(self.allocator, "200 OK", dd.json_body, dd.keep_alive) catch {
+                                self.beginCloseConn(dd.conn_idx);
+                                continue;
+                            };
+                            defer self.allocator.free(resp);
+                            c.tx_pending.appendSlice(self.allocator, resp) catch {
+                                self.beginCloseConn(dd.conn_idx);
+                                continue;
+                            };
+                            c.close_after_send = !dd.keep_alive;
+                            self.markDirty(dd.conn_idx) catch self.beginCloseConn(dd.conn_idx);
+                        }
+                    }
+                },
                 .delta => |d| {
                     try self.processSingleDelta(d);
                 },
@@ -1598,6 +1707,7 @@ pub const IoUringHttpServer = struct {
                         for (ec.images) |*im| im.deinit();
                         if (ec.images.len > 0) self.allocator.free(ec.images);
                     },
+                    .decisions => |dc| self.allocator.free(dc.body),
                     .cancel => {},
                     .spotlight => |sp| sp.pending.destroy(),
                 }
@@ -1609,6 +1719,7 @@ pub const IoUringHttpServer = struct {
             for (local_events.items) |ev| switch (ev) {
                 .delta => |d| if (d.audio) |a| self.allocator.free(a),
                 .spotlight_done => |sd| self.allocator.free(sd.json_body),
+                .decisions_done => |dd| self.allocator.free(dd.json_body),
                 else => {},
             };
             local_events.deinit(self.allocator);
@@ -1625,6 +1736,24 @@ pub const IoUringHttpServer = struct {
                 switch (cmd) {
                     .cancel => |rid| {
                         _ = self.engine.cancelRequest(rid);
+                    },
+                    .decisions => |dc| {
+                        defer self.allocator.free(dc.body);
+                        const tok_ptr: ?*const anyopaque = if (self.tok) |t| @ptrCast(t) else null;
+                        if (self.engine.runDecisions(self.allocator, tok_ptr, dc.body)) |json_body| {
+                            local_events.append(self.allocator, .{ .decisions_done = .{
+                                .conn_idx = dc.conn_idx,
+                                .conn_gen = dc.conn_gen,
+                                .keep_alive = dc.keep_alive,
+                                .json_body = json_body,
+                            } }) catch self.allocator.free(json_body);
+                        } else |err| {
+                            local_events.append(self.allocator, .{ .enqueue_err = .{
+                                .conn_idx = dc.conn_idx,
+                                .conn_gen = dc.conn_gen,
+                                .err = err,
+                            } }) catch {};
+                        }
                     },
                     .enqueue => |ec| {
                         defer self.allocator.free(ec.prompt_ids);
@@ -3038,4 +3167,138 @@ test "io_uring http server GET /v1/spotlight 204, Stencil POST, zstd encoding, a
     try srv3.run(&stop3);
     thr3.join();
     try std.testing.expect(ctx3.ok.load(.acquire));
+}
+
+test "IoUringHttpServer serves GET/POST /v1/decisions and /decisions/v1/systemone" {
+    const allocator = std.testing.allocator;
+
+    const NonD1Dummy = struct {
+        pub fn enqueue(_: *@This(), _: []const u32, _: []mm.DecodedImage, _: api.SamplingParams, _: ?u32) !u64 {
+            return 1;
+        }
+        pub fn cancelRequest(_: *@This(), _: u64) bool {
+            return false;
+        }
+        pub fn step(_: *@This()) !bool {
+            return false;
+        }
+        pub fn takeDeltas(_: *@This(), alloc: std.mem.Allocator) ![]backend_mod.TokenDelta {
+            return try alloc.alloc(backend_mod.TokenDelta, 0);
+        }
+        pub fn hasActiveWork(_: *const @This()) bool {
+            return false;
+        }
+        pub fn snapshotMetrics(_: *const @This()) api.EngineMetricsSnapshot {
+            return .{};
+        }
+        pub fn modelInfo(_: *const @This()) backend_mod.ModelInfo {
+            return .{ .is_d1 = false };
+        }
+        pub fn clearRadixCache(_: *@This()) void {}
+    };
+
+    const D1Dummy = struct {
+        pub fn enqueue(_: *@This(), _: []const u32, _: []mm.DecodedImage, _: api.SamplingParams, _: ?u32) !u64 {
+            return 1;
+        }
+        pub fn cancelRequest(_: *@This(), _: u64) bool {
+            return false;
+        }
+        pub fn step(_: *@This()) !bool {
+            return false;
+        }
+        pub fn takeDeltas(_: *@This(), alloc: std.mem.Allocator) ![]backend_mod.TokenDelta {
+            return try alloc.alloc(backend_mod.TokenDelta, 0);
+        }
+        pub fn hasActiveWork(_: *const @This()) bool {
+            return false;
+        }
+        pub fn snapshotMetrics(_: *const @This()) api.EngineMetricsSnapshot {
+            return .{};
+        }
+        pub fn modelInfo(_: *const @This()) backend_mod.ModelInfo {
+            return .{ .is_d1 = true, .supports_vision = true, .audio_token_count = @import("../model/lfm3/audio.zig").tokenCount };
+        }
+        pub fn clearRadixCache(_: *@This()) void {}
+        pub fn runDecisions(_: *@This(), alloc: std.mem.Allocator, _: ?*const anyopaque, body: []const u8) ![]u8 {
+            if (std.mem.indexOf(u8, body, "\"bad_req\"") != null) return error.InvalidJsonBody;
+            return try alloc.dupe(u8, "{\"answers\":{\"ok\":{\"type\":\"noul\",\"noul\":0.9}},\"usage\":{\"input_tokens\":12,\"output_tokens\":0}}\n");
+        }
+    };
+
+    // 1. Non-D1 server returns 501 for both /v1/decisions and /decisions/v1/systemone
+    {
+        var dummy = NonD1Dummy{};
+        const backend = backend_mod.EngineBackend.from(NonD1Dummy, &dummy);
+        var srv = if (comptime is_linux)
+            (IoUringHttpServer.initWithConfig(allocator, .{ 127, 0, 0, 1 }, 0, backend, null, .{}) catch |err| switch (err) {
+                error.PermissionDenied, error.SystemOutdated => return,
+                else => return err,
+            })
+        else
+            try IoUringHttpServer.initWithConfig(allocator, .{ 127, 0, 0, 1 }, 0, backend, null, .{});
+        defer srv.deinit();
+
+        const Ctx = struct {
+            port: u16,
+            stop_flag: *std.atomic.Value(bool),
+            ok: std.atomic.Value(bool) = .init(false),
+            fn run(c: *@This()) void {
+                defer c.stop_flag.store(true, .release);
+                const r1 = tcpExchange(std.heap.page_allocator, c.port, "GET /v1/decisions HTTP/1.1\r\nHost: localhost\r\nConnection: close\r\n\r\n", "501 Not Implemented") catch return;
+                defer std.heap.page_allocator.free(r1);
+                const r2 = tcpExchange(std.heap.page_allocator, c.port, "GET /decisions/v1/systemone HTTP/1.1\r\nHost: localhost\r\nConnection: close\r\n\r\n", "501 Not Implemented") catch return;
+                defer std.heap.page_allocator.free(r2);
+                const r3 = tcpExchange(std.heap.page_allocator, c.port, "POST /decisions/v1/systemone HTTP/1.1\r\nHost: localhost\r\nContent-Length: 2\r\nConnection: close\r\n\r\n{}", "501 Not Implemented") catch return;
+                defer std.heap.page_allocator.free(r3);
+                c.ok.store(true, .release);
+            }
+        };
+        var stop_flag = std.atomic.Value(bool).init(false);
+        var ctx = Ctx{ .port = srv.bound_port, .stop_flag = &stop_flag };
+        const thr = try std.Thread.spawn(.{}, Ctx.run, .{&ctx});
+        try srv.run(&stop_flag);
+        thr.join();
+        try std.testing.expect(ctx.ok.load(.acquire));
+    }
+
+    // 2. D1-capable server returns 204 on GET probes, 200 on POST routes, and 400 on InvalidJsonBody
+    {
+        var dummy = D1Dummy{};
+        const backend = backend_mod.EngineBackend.from(D1Dummy, &dummy);
+        var srv = if (comptime is_linux)
+            (IoUringHttpServer.initWithConfig(allocator, .{ 127, 0, 0, 1 }, 0, backend, null, .{}) catch |err| switch (err) {
+                error.PermissionDenied, error.SystemOutdated => return,
+                else => return err,
+            })
+        else
+            try IoUringHttpServer.initWithConfig(allocator, .{ 127, 0, 0, 1 }, 0, backend, null, .{});
+        defer srv.deinit();
+
+        const Ctx = struct {
+            port: u16,
+            stop_flag: *std.atomic.Value(bool),
+            ok: std.atomic.Value(bool) = .init(false),
+            fn run(c: *@This()) void {
+                defer c.stop_flag.store(true, .release);
+                const p1 = tcpExchange(std.heap.page_allocator, c.port, "GET /v1/decisions HTTP/1.1\r\nHost: localhost\r\nConnection: close\r\n\r\n", "204 No Content") catch return;
+                defer std.heap.page_allocator.free(p1);
+                const p2 = tcpExchange(std.heap.page_allocator, c.port, "GET /decisions/v1/systemone HTTP/1.1\r\nHost: localhost\r\nConnection: close\r\n\r\n", "204 No Content") catch return;
+                defer std.heap.page_allocator.free(p2);
+                const d1 = tcpExchange(std.heap.page_allocator, c.port, "POST /v1/decisions HTTP/1.1\r\nHost: localhost\r\nContent-Length: 2\r\nConnection: close\r\n\r\n{}", "\"output_tokens\":0") catch return;
+                defer std.heap.page_allocator.free(d1);
+                const d2 = tcpExchange(std.heap.page_allocator, c.port, "POST /decisions/v1/systemone HTTP/1.1\r\nHost: localhost\r\nContent-Length: 2\r\nConnection: close\r\n\r\n{}", "\"noul\":0.9") catch return;
+                defer std.heap.page_allocator.free(d2);
+                const e1 = tcpExchange(std.heap.page_allocator, c.port, "POST /v1/decisions HTTP/1.1\r\nHost: localhost\r\nContent-Length: 11\r\nConnection: close\r\n\r\n{\"bad_req\":1}", "400 Bad Request") catch return;
+                defer std.heap.page_allocator.free(e1);
+                c.ok.store(true, .release);
+            }
+        };
+        var stop_flag = std.atomic.Value(bool).init(false);
+        var ctx = Ctx{ .port = srv.bound_port, .stop_flag = &stop_flag };
+        const thr = try std.Thread.spawn(.{}, Ctx.run, .{&ctx});
+        try srv.run(&stop_flag);
+        thr.join();
+        try std.testing.expect(ctx.ok.load(.acquire));
+    }
 }

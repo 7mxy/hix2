@@ -43,11 +43,24 @@ pub const ModelArch = enum {
     inkling2_loop,
     qwen4_moe,
     lfm3_omni,
+    lfm3_vl,
     lfm3,
     deepseek41,
     mistral5,
     muse_glimmer,
     modernbert,
+};
+
+pub const D1AttentionKind = enum {
+    causal,
+    state,
+    prompt,
+    set,
+};
+
+pub const D1BoxEdges = enum {
+    median,
+    interp,
 };
 
 pub const QuantFormat = enum {
@@ -339,6 +352,16 @@ pub const ModelConfig = struct {
     vision_end_token_id: ?u32 = null,
     default_temperature: ?f32 = null,
 
+    // Liquid AI d1 / System One decision model configuration
+    is_d1: bool = false,
+    d1_codes: u32 = 1,
+    d1_attention: D1AttentionKind = .causal,
+    d1_numbers: bool = false,
+    d1_set_size: u32 = 4,
+    d1_vision_max_pixels: u32 = 1024 * 1024,
+    d1_box_edges: D1BoxEdges = .median,
+    d1_prompt: u32 = 1,
+
     pub fn hybridLayerPatternSlice(self: *const ModelConfig) []const u8 {
         return self.hybrid_layer_pattern_buf[0..self.hybrid_layer_pattern_len];
     }
@@ -474,7 +497,7 @@ pub const ModelConfig = struct {
                     return error.UnsupportedModelDimensions;
                 }
             },
-            .lfm3_omni, .lfm3 => {
+            .lfm3_omni, .lfm3_vl, .lfm3 => {
                 if (self.hidden_size != 2048 or
                     self.num_hidden_layers != 24 or
                     self.num_attention_heads != 16 or
@@ -734,7 +757,7 @@ fn copyShortHi2Str(dst: *[32]u8, len_out: *u8, val: std.json.Value) ![]const u8 
 pub fn defaultsForArch(arch: ModelArch) ModelConfig {
     return switch (arch) {
         .inkling2_loop => .{},
-        .lfm3_omni, .lfm3 => .{
+        .lfm3_omni, .lfm3_vl, .lfm3 => .{
             .arch = arch,
             .chat_template = .lfm3,
             .final_logit_softcapping = 0.0,
@@ -943,6 +966,8 @@ pub fn parseConfigJson(allocator: std.mem.Allocator, json_bytes: []const u8) !Mo
                 detected_arch = .qwen4_moe;
             } else if (std.mem.eql(u8, mt.string, "lfm3_omni")) {
                 detected_arch = .lfm3_omni;
+            } else if (std.mem.eql(u8, mt.string, "lfm3_vl")) {
+                detected_arch = .lfm3_vl;
             } else if (std.mem.eql(u8, mt.string, "lfm3")) {
                 detected_arch = .lfm3;
             } else if (std.mem.eql(u8, mt.string, "deepseek41") or
@@ -961,45 +986,51 @@ pub fn parseConfigJson(allocator: std.mem.Allocator, json_bytes: []const u8) !Mo
             }
         }
     }
-    if (detected_arch == null) {
-        if (obj.get("architectures")) |ar| {
-            if (ar == .array) {
-                for (ar.array.items) |a| {
-                    if (a != .string) continue;
-                    if (std.mem.eql(u8, a.string, "Inkling2LoopForConditionalGeneration")) {
-                        detected_arch = .inkling2_loop;
-                        break;
-                    } else if (std.mem.eql(u8, a.string, "Qwen4MoeForConditionalGeneration") or std.mem.eql(u8, a.string, "Qwen4ExpForConditionalGeneration")) {
-                        detected_arch = .qwen4_moe;
-                        break;
-                    } else if (std.mem.eql(u8, a.string, "Lfm3OmniForConditionalGeneration")) {
-                        detected_arch = .lfm3_omni;
-                        break;
-                    } else if (std.mem.eql(u8, a.string, "Lfm3ForCausalLM") or std.mem.eql(u8, a.string, "Lfm3TextForCausalLM")) {
-                        detected_arch = .lfm3;
-                        break;
-                    } else if (std.mem.eql(u8, a.string, "Deepseek41ForCausalLM") or
-                        std.mem.eql(u8, a.string, "DeepseekV41ForCausalLM") or
-                        std.mem.eql(u8, a.string, "Deepseek41ForConditionalGeneration") or
-                        std.mem.eql(u8, a.string, "DeepseekV41ForCausalLM") or
-                        std.mem.eql(u8, a.string, "DeepseekV4ForCausalLM"))
-                    {
-                        detected_arch = .deepseek41;
-                        break;
-                    } else if (std.mem.eql(u8, a.string, "Mistral5ForCausalLM")) {
-                        detected_arch = .mistral5;
-                        break;
-                    } else if (std.mem.eql(u8, a.string, "MuseGlimmerForConditionalGeneration") or
-                        std.mem.eql(u8, a.string, "MuseGlimmerForCausalLM"))
-                    {
-                        detected_arch = .muse_glimmer;
-                        break;
-                    } else if (std.mem.eql(u8, a.string, "ModernBertForTokenClassification")) {
-                        detected_arch = .modernbert;
-                        break;
-                    }
+    var is_d1_arch = false;
+    if (obj.get("architectures")) |ar| {
+        if (ar == .array) {
+            for (ar.array.items) |a| {
+                if (a != .string) continue;
+                if (std.mem.eql(u8, a.string, "D1Model")) {
+                    is_d1_arch = true;
+                    continue;
+                }
+                if (detected_arch != null) continue;
+                if (std.mem.eql(u8, a.string, "Inkling2LoopForConditionalGeneration")) {
+                    detected_arch = .inkling2_loop;
+                } else if (std.mem.eql(u8, a.string, "Qwen4MoeForConditionalGeneration") or std.mem.eql(u8, a.string, "Qwen4ExpForConditionalGeneration")) {
+                    detected_arch = .qwen4_moe;
+                } else if (std.mem.eql(u8, a.string, "Lfm3OmniForConditionalGeneration")) {
+                    detected_arch = .lfm3_omni;
+                } else if (std.mem.eql(u8, a.string, "Lfm3VlForConditionalGeneration")) {
+                    detected_arch = .lfm3_vl;
+                } else if (std.mem.eql(u8, a.string, "Lfm3ForCausalLM") or std.mem.eql(u8, a.string, "Lfm3TextForCausalLM")) {
+                    detected_arch = .lfm3;
+                } else if (std.mem.eql(u8, a.string, "Deepseek41ForCausalLM") or
+                    std.mem.eql(u8, a.string, "Deepseek41ForConditionalGeneration") or
+                    std.mem.eql(u8, a.string, "DeepseekV41ForCausalLM") or
+                    std.mem.eql(u8, a.string, "DeepseekV4ForCausalLM"))
+                {
+                    detected_arch = .deepseek41;
+                } else if (std.mem.eql(u8, a.string, "Mistral5ForCausalLM")) {
+                    detected_arch = .mistral5;
+                } else if (std.mem.eql(u8, a.string, "MuseGlimmerForConditionalGeneration") or
+                    std.mem.eql(u8, a.string, "MuseGlimmerForCausalLM"))
+                {
+                    detected_arch = .muse_glimmer;
+                } else if (std.mem.eql(u8, a.string, "ModernBertForTokenClassification")) {
+                    detected_arch = .modernbert;
                 }
             }
+        }
+    }
+    if (detected_arch == null and is_d1_arch) {
+        if (obj.get("audio_encoder_config") != null) {
+            detected_arch = .lfm3_omni;
+        } else if (obj.get("vision_config") != null) {
+            detected_arch = .lfm3_vl;
+        } else {
+            detected_arch = .lfm3;
         }
     }
     if (detected_arch == null) {
@@ -1162,6 +1193,44 @@ pub fn parseConfigJson(allocator: std.mem.Allocator, json_bytes: []const u8) !Mo
     mc.hi2_requires_mask = hi2_requires_mask;
     mc.hi2_has_requires = hi2_has_requires;
 
+    mc.is_d1 = is_d1_arch;
+    if (obj.get("d1_codes")) |v| if (jsonIntU32(v)) |x| {
+        mc.d1_codes = x;
+        mc.is_d1 = true;
+    };
+    if (obj.get("d1_attention")) |v| if (v == .string) {
+        mc.is_d1 = true;
+        if (std.mem.eql(u8, v.string, "set")) {
+            mc.d1_attention = .set;
+        } else if (std.mem.eql(u8, v.string, "prompt")) {
+            mc.d1_attention = .prompt;
+        } else if (std.mem.eql(u8, v.string, "state")) {
+            mc.d1_attention = .state;
+        } else {
+            mc.d1_attention = .causal;
+        }
+    };
+    if (obj.get("d1_numbers")) |v| if (v == .bool) {
+        mc.d1_numbers = v.bool;
+        mc.is_d1 = true;
+    };
+    if (obj.get("d1_set_size")) |v| if (jsonIntU32(v)) |x| {
+        mc.d1_set_size = @max(@as(u32, 1), x);
+        mc.is_d1 = true;
+    };
+    if (obj.get("d1_vision_max_pixels")) |v| if (jsonIntU32(v)) |x| {
+        mc.d1_vision_max_pixels = @max(@as(u32, 1), x);
+        mc.is_d1 = true;
+    };
+    if (obj.get("d1_box_edges")) |v| if (v == .string) {
+        mc.is_d1 = true;
+        mc.d1_box_edges = if (std.mem.eql(u8, v.string, "interp")) .interp else .median;
+    };
+    if (obj.get("d1_prompt")) |v| if (jsonIntU32(v)) |x| {
+        mc.d1_prompt = x;
+        mc.is_d1 = true;
+    };
+
     if (obj.get("eos_token_id")) |ev| mc.addEosTokenIdsFromJson(ev);
     if (obj.get("pad_token_id")) |pv| mc.pad_token_id = extractFirstTokenId(pv);
     if (obj.get("bos_token_id")) |bv| mc.bos_token_id = extractFirstTokenId(bv);
@@ -1176,7 +1245,7 @@ pub fn parseConfigJson(allocator: std.mem.Allocator, json_bytes: []const u8) !Mo
     } else obj;
 
     // LFM3 keeps its special-token ids inside text_config, not at the top level.
-    if (arch == .lfm3_omni) {
+    if (arch == .lfm3_omni or arch == .lfm3_vl) {
         if (text_obj.get("eos_token_id")) |ev| mc.addEosTokenIdsFromJson(ev);
         if (text_obj.get("pad_token_id")) |pv| mc.pad_token_id = extractFirstTokenId(pv);
         if (text_obj.get("bos_token_id")) |bv| mc.bos_token_id = extractFirstTokenId(bv);
@@ -2284,6 +2353,39 @@ test "parseConfigJson detects LFM3-Omni and reads the backbone from text_config"
     try std.testing.expectEqual(@as(?u32, 125030), mc.image_token_id);
     // only layer 2 is "full_attention"; sliding_attention and conv are not
     try std.testing.expectEqual(@as(u64, 1 << 2), mc.full_attn_layer_mask);
+}
+
+test "parseConfigJson detects D1Model on lfm3_vl and lfm3_omni" {
+    const json_vl =
+        \\{
+        \\  "architectures": ["D1Model"],
+        \\  "model_type": "lfm3_vl",
+        \\  "bos_token_id": 124894, "eos_token_id": 124900, "pad_token_id": 124893,
+        \\  "image_token_id": 125030, "video_token_id": 125029,
+        \\  "vision_start_token_id": 125009, "vision_end_token_id": 125010,
+        \\  "d1_codes": 2,
+        \\  "d1_attention": "set",
+        \\  "d1_numbers": true,
+        \\  "d1_set_size": 16,
+        \\  "d1_vision_max_pixels": 1638400,
+        \\  "text_config": {
+        \\    "hidden_size": 2048, "intermediate_size": 7680, "head_dim": 128,
+        \\    "num_attention_heads": 16, "num_key_value_heads": 4, "num_hidden_layers": 24,
+        \\    "vocab_size": 128000, "max_position_embeddings": 128000,
+        \\    "layer_types": ["conv","conv","full_attention","conv","sliding_attention"]
+        \\  }
+        \\}
+    ;
+    const mc = try parseConfigJson(std.testing.allocator, json_vl);
+    try std.testing.expectEqual(ModelArch.lfm3_vl, mc.arch);
+    try std.testing.expect(mc.is_d1);
+    try std.testing.expectEqual(@as(u32, 2), mc.d1_codes);
+    try std.testing.expectEqual(D1AttentionKind.set, mc.d1_attention);
+    try std.testing.expect(mc.d1_numbers);
+    try std.testing.expectEqual(@as(u32, 16), mc.d1_set_size);
+    try std.testing.expectEqual(@as(u32, 1638400), mc.d1_vision_max_pixels);
+    try std.testing.expectEqual(D1BoxEdges.median, mc.d1_box_edges);
+    try std.testing.expectEqual(@as(u32, 1), mc.d1_prompt);
 }
 
 test "parseConfigJson detects Qwen4Exp and parses vision_config" {

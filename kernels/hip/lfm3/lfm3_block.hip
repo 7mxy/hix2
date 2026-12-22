@@ -510,8 +510,8 @@ constexpr uint32_t kPStride = kTKeys + 2u;
 
 } // namespace
 
-template <bool SplitK>
-__device__ __forceinline__ void lfm3_attn_tiled_core(Hix2Lfm3AttnArgs a) {
+template <bool SplitK, bool D1Mask = false, typename ArgsT = Hix2Lfm3AttnArgs>
+__device__ __forceinline__ void lfm3_attn_tiled_core(ArgsT a) {
     G_CPTR(uint16_t) __restrict__ q = reinterpret_cast<G_CPTR(uint16_t)>(a.q_va);
     G_CPTR(uint16_t) __restrict__ k_cache = reinterpret_cast<G_CPTR(uint16_t)>(a.k_cache_va);
     G_CPTR(uint16_t) __restrict__ v_cache = reinterpret_cast<G_CPTR(uint16_t)>(a.v_cache_va);
@@ -537,6 +537,8 @@ __device__ __forceinline__ void lfm3_attn_tiled_core(Hix2Lfm3AttnArgs a) {
     __shared__ __attribute__((aligned(16))) uint16_t Ks[kTKeys * kQKStride];
     __shared__ __attribute__((aligned(16))) uint16_t Vt[kTHd * kVtStride];
     __shared__ __attribute__((aligned(16))) uint16_t Ps[kTRows * kPStride];
+    __shared__ int32_t Qgrp[D1Mask ? kTRows : 1];
+    __shared__ int32_t Kgrp[D1Mask ? kTKeys : 1];
 #if defined(HIX2_RDNA3)
     __shared__ float s_mx[kTRows][2];
     __shared__ float s_lsum[kTRows][2];
@@ -550,11 +552,19 @@ __device__ __forceinline__ void lfm3_attn_tiled_core(Hix2Lfm3AttnArgs a) {
         if (tk < M) v = *reinterpret_cast<G_CPTR(lfm3_u32x4)>(q + (static_cast<uint64_t>(tk) * n_q + hd) * kTHd + ch * 8u);
         *reinterpret_cast<lfm3_u32x4*>(&Qs[row * kQKStride + ch * 8u]) = v;
     }
+    if constexpr (D1Mask) {
+        if (a.mode == HIX2_LFM3_D1_MASK_SET && tid < kTRows) {
+            G_CPTR(int32_t) __restrict__ groups = reinterpret_cast<G_CPTR(int32_t)>(a.groups_va);
+            const uint32_t tk = t0 + tid / G;
+            const uint32_t p_tok = start_pos + tk;
+            Qgrp[tid] = (tk < M && p_tok >= a.state_len) ? groups[p_tok] : 0;
+        }
+    }
 
     const uint32_t first_pos = start_pos + t0;
     const uint32_t last_tok = (t0 + BQ < M ? t0 + BQ : M) - 1u;
-    const uint32_t kv_hi = start_pos + last_tok;
-    const uint32_t kv_lo = (window != 0u && first_pos + 1u > window) ? first_pos + 1u - window : 0u;
+    const uint32_t kv_hi = D1Mask ? (start_pos + M - 1u) : (start_pos + last_tok);
+    const uint32_t kv_lo = D1Mask ? 0u : ((window != 0u && first_pos + 1u > window) ? first_pos + 1u - window : 0u);
     const uint32_t ns = SplitK ? (a.n_splits > 0u ? a.n_splits : 1u) : 1u;
     const uint32_t split = SplitK ? blockIdx.z : 0u;
     const uint32_t total_keys = kv_hi + 1u - kv_lo;
@@ -601,6 +611,13 @@ __device__ __forceinline__ void lfm3_attn_tiled_core(Hix2Lfm3AttnArgs a) {
                 Vt[(ch * 8u + 2u * i + 1u) * kVtStride + key] = static_cast<uint16_t>(w >> 16);
             }
         }
+        if constexpr (D1Mask) {
+            if (a.mode == HIX2_LFM3_D1_MASK_SET && tid < kTKeys) {
+                G_CPTR(int32_t) __restrict__ groups = reinterpret_cast<G_CPTR(int32_t)>(a.groups_va);
+                const uint32_t kp_g = tile0 + tid;
+                Kgrp[tid] = (kp_g < c1 && kp_g >= a.state_len) ? groups[kp_g] : 0;
+            }
+        }
         __syncthreads();
 
         // QK^T via Wave32 WMMA: each wave computes one 16x16 tile of S.
@@ -618,15 +635,29 @@ __device__ __forceinline__ void lfm3_attn_tiled_core(Hix2Lfm3AttnArgs a) {
                                       s_acc);
         }
 
-        const uint32_t kp = tile0 + key_base + static_cast<uint32_t>(hix2_wmma_col(lane));
+        const uint32_t k_tile_idx = key_base + static_cast<uint32_t>(hix2_wmma_col(lane));
+        const uint32_t kp = tile0 + k_tile_idx;
         float row_mx[8];
 #pragma unroll
         for (int i = 0; i < 8; ++i) {
             const uint32_t rr = row_base + static_cast<uint32_t>(hix2_wmma_row(lane, i));
             const uint32_t r_tok = t0 + rr / G;
             const uint32_t r_pos = start_pos + r_tok;
-            const uint32_t r_lo = (window != 0u && r_pos + 1u > window) ? r_pos + 1u - window : 0u;
-            const bool valid = (r_tok < M) && (kp < c1) && (kp <= r_pos) && (kp >= r_lo);
+            bool mask_ok;
+            if constexpr (D1Mask) {
+                if (a.mode == HIX2_LFM3_D1_MASK_PROMPT) {
+                    mask_ok = true;
+                } else if (a.mode == HIX2_LFM3_D1_MASK_SET) {
+                    mask_ok = (r_pos < a.state_len) || (kp < a.state_len) ||
+                              (Qgrp[rr] > 0 && Qgrp[rr] == Kgrp[k_tile_idx]);
+                } else {
+                    mask_ok = (kp <= r_pos) || (r_pos < a.state_len && kp < a.state_len);
+                }
+            } else {
+                const uint32_t r_lo = (window != 0u && r_pos + 1u > window) ? r_pos + 1u - window : 0u;
+                mask_ok = (kp <= r_pos) && (kp >= r_lo);
+            }
+            const bool valid = (r_tok < M) && (kp < c1) && mask_ok;
             s_acc[i] = valid ? (s_acc[i] * scale) : -INFINITY;
             float mx = s_acc[i];
             mx = fmaxf(mx, hix2_shfl_xor_f32<1>(mx));
@@ -644,8 +675,8 @@ __device__ __forceinline__ void lfm3_attn_tiled_core(Hix2Lfm3AttnArgs a) {
             const float mx = fmaxf(s_mx[rr][0], s_mx[rr][1]);
             const float m_new = fmaxf(m_run[i], mx);
             const bool live = m_new != -INFINITY;
-            const float corr = live ? hw_exp2_f32((m_run[i] - m_new) * HIX2_LOG2E) : 1.0f;
-            const float p = live ? hw_exp2_f32((s_acc[i] - m_new) * HIX2_LOG2E) : 0.0f;
+            const float corr = (live && m_run[i] != -INFINITY) ? hw_exp2_f32((m_run[i] - m_new) * HIX2_LOG2E) : (live ? 0.0f : 1.0f);
+            const float p = (live && s_acc[i] != -INFINITY) ? hw_exp2_f32((s_acc[i] - m_new) * HIX2_LOG2E) : 0.0f;
             const uint16_t ph = hix2_f2h_bits(p);
             Ps[rr * kPStride + key_base + static_cast<uint32_t>(hix2_wmma_col(lane))] = ph;
 
@@ -745,6 +776,13 @@ __device__ __forceinline__ void lfm3_attn_tiled_core(Hix2Lfm3AttnArgs a) {
                 Vt[(ch * 8u + 2u * i + 1u) * kVtStride + key] = static_cast<uint16_t>(w >> 16);
             }
         }
+        if constexpr (D1Mask) {
+            if (a.mode == HIX2_LFM3_D1_MASK_SET && tid < kTKeys) {
+                G_CPTR(int32_t) __restrict__ groups = reinterpret_cast<G_CPTR(int32_t)>(a.groups_va);
+                const uint32_t kp_g = tile0 + tid;
+                Kgrp[tid] = (kp_g < c1 && kp_g >= a.state_len) ? groups[kp_g] : 0;
+            }
+        }
         __syncthreads();
 
         float s[8];
@@ -765,8 +803,22 @@ __device__ __forceinline__ void lfm3_attn_tiled_core(Hix2Lfm3AttnArgs a) {
         float mx = -INFINITY;
 #pragma unroll
         for (uint32_t j = 0; j < 8u; ++j) {
-            const uint32_t kp = tile0 + g + 4u * j;
-            const bool valid = row_ok && kp < c1 && kp <= pos && kp >= row_lo;
+            const uint32_t k_idx = g + 4u * j;
+            const uint32_t kp = tile0 + k_idx;
+            bool mask_ok;
+            if constexpr (D1Mask) {
+                if (a.mode == HIX2_LFM3_D1_MASK_PROMPT) {
+                    mask_ok = true;
+                } else if (a.mode == HIX2_LFM3_D1_MASK_SET) {
+                    mask_ok = (pos < a.state_len) || (kp < a.state_len) ||
+                              (Qgrp[r] > 0 && Qgrp[r] == Kgrp[k_idx]);
+                } else {
+                    mask_ok = (kp <= pos) || (pos < a.state_len && kp < a.state_len);
+                }
+            } else {
+                mask_ok = (kp <= pos) && (kp >= row_lo);
+            }
+            const bool valid = row_ok && kp < c1 && mask_ok;
             s[j] = valid ? s[j] * scale : -INFINITY;
             mx = fmaxf(mx, s[j]);
         }
@@ -774,11 +826,11 @@ __device__ __forceinline__ void lfm3_attn_tiled_core(Hix2Lfm3AttnArgs a) {
         mx = fmaxf(mx, hix2_shfl_xor_f32<2>(mx));
         const float m_new = fmaxf(m_run, mx);
         const bool live = m_new != -INFINITY;
-        const float corr = live ? hw_exp2_f32((m_run - m_new) * HIX2_LOG2E) : 1.0f;
+        const float corr = (live && m_run != -INFINITY) ? hw_exp2_f32((m_run - m_new) * HIX2_LOG2E) : (live ? 0.0f : 1.0f);
         float lsum = 0.0f;
 #pragma unroll
         for (uint32_t j = 0; j < 8u; ++j) {
-            const uint16_t ph = hix2_f2h_bits(live ? hw_exp2_f32((s[j] - m_new) * HIX2_LOG2E) : 0.0f);
+            const uint16_t ph = hix2_f2h_bits((live && s[j] != -INFINITY) ? hw_exp2_f32((s[j] - m_new) * HIX2_LOG2E) : 0.0f);
             lsum += hix2_h_bits2f(ph);
             Ps[r * kPStride + g + 4u * j] = ph;
         }
@@ -824,12 +876,22 @@ __device__ __forceinline__ void lfm3_attn_tiled_core(Hix2Lfm3AttnArgs a) {
 
 extern "C" __global__ __launch_bounds__(128)
 void hix2_lfm3_attn_tiled_f16(Hix2Lfm3AttnArgs a) {
-    lfm3_attn_tiled_core<false>(a);
+    lfm3_attn_tiled_core<false, false>(a);
 }
 
 extern "C" __global__ __launch_bounds__(128)
 void hix2_lfm3_attn_tiled_split_f16(Hix2Lfm3AttnArgs a) {
-    lfm3_attn_tiled_core<true>(a);
+    lfm3_attn_tiled_core<true, false>(a);
+}
+
+extern "C" __global__ __launch_bounds__(128)
+void hix2_lfm3_attn_d1_f16(Hix2Lfm3D1AttnArgs a) {
+    lfm3_attn_tiled_core<false, true>(a);
+}
+
+extern "C" __global__ __launch_bounds__(128)
+void hix2_lfm3_attn_d1_split_f16(Hix2Lfm3D1AttnArgs a) {
+    lfm3_attn_tiled_core<true, true>(a);
 }
 
 #if !defined(HIX2_RDNA3)

@@ -10,6 +10,7 @@ const util = @import("util");
 const st = @import("../../loader/safetensors.zig");
 const hix2pack = @import("../../loader/hix2pack.zig");
 const st_dir = @import("../../loader/safetensors_dir.zig");
+const model_config = @import("../../loader/model_config.zig");
 const model_pack = @import("../pack.zig");
 const hi4_dequant = @import("../../loader/hi4_dequant.zig");
 const cfgm = @import("config.zig");
@@ -316,8 +317,13 @@ pub fn packLfm3CheckpointAtomicEx(
     const cfg_bytes = cfgs.cfg_json.?;
     const gen_bytes = cfgs.gen_json;
     const mc = cfgs.mc;
-    if (mc.arch != .lfm3_omni and mc.arch != .lfm3) return error.UnsupportedModelArchitecture;
+    if (mc.arch != .lfm3_omni and mc.arch != .lfm3_vl and mc.arch != .lfm3) return error.UnsupportedModelArchitecture;
     try mc.validateKernelSupport();
+
+    const tok_path = try std.fmt.allocPrint(arena, "{s}/tokenizer.json", .{model_dir});
+    const tok_bytes = try model_config.readSmallFilePosix(arena, tok_path, 64 * 1024 * 1024);
+    const cal_path = try std.fmt.allocPrint(arena, "{s}/calibration.json", .{model_dir});
+    const cal_bytes = try model_config.readSmallFilePosix(arena, cal_path, 4 * 1024 * 1024);
 
     var main_dir = try st_dir.SafetensorsDir.open(arena, model_dir);
     defer main_dir.deinit();
@@ -375,6 +381,8 @@ pub fn packLfm3CheckpointAtomicEx(
 
     try plan.append(arena, .{ .name = "meta.config_json", .dtype = .u8, .shape = &.{cfg_bytes.len}, .byte_len = cfg_bytes.len });
     if (gen_bytes) |g| try plan.append(arena, .{ .name = "meta.generation_config_json", .dtype = .u8, .shape = &.{g.len}, .byte_len = g.len });
+    if (tok_bytes) |tb| try plan.append(arena, .{ .name = "meta.tokenizer_json", .dtype = .u8, .shape = &.{tb.len}, .byte_len = tb.len });
+    if (cal_bytes) |cbytes| try plan.append(arena, .{ .name = "meta.calibration_json", .dtype = .u8, .shape = &.{cbytes.len}, .byte_len = cbytes.len });
     try plan.append(arena, .{ .name = "meta.source_id", .dtype = .u8, .shape = &.{src_id.len}, .byte_len = src_id.len });
 
     const meta = hix2pack.ModelMeta{
@@ -438,6 +446,8 @@ pub fn packLfm3CheckpointAtomicEx(
     }
     try sw.writeNextEntry("meta.config_json", cfg_bytes);
     if (gen_bytes) |g| try sw.writeNextEntry("meta.generation_config_json", g);
+    if (tok_bytes) |tb| try sw.writeNextEntry("meta.tokenizer_json", tb);
+    if (cal_bytes) |cbytes| try sw.writeNextEntry("meta.calibration_json", cbytes);
     try sw.writeNextEntry("meta.source_id", &src_id);
 
     const hdr = try sw.finish();

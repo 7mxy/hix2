@@ -106,6 +106,37 @@ struct Hix2Lfm3AttnArgs {
     uint32_t pad;
 };
 
+/* D1 full-attention mask modes for hix2_lfm3_attn_d1_f16 / hix2_lfm3_attn_d1_split_f16 */
+enum {
+    HIX2_LFM3_D1_MASK_PROMPT = 1, /* bidirectional across [0 .. start_pos + m_tokens) */
+    HIX2_LFM3_D1_MASK_SET    = 2, /* state [0..state_len) sees all; question tokens see state + own group */
+    HIX2_LFM3_D1_MASK_STATE  = 3, /* state [0..state_len) sees whole state; question sees state + causal question */
+};
+
+struct Hix2Lfm3D1AttnArgs {
+    uint64_t q_va;
+    uint64_t k_cache_va;
+    uint64_t v_cache_va;
+    uint64_t gate_va;
+    uint64_t out_va;
+    uint64_t block_table_va;
+    uint64_t partial_va;
+    uint32_t page_size;
+    uint32_t start_pos;
+    uint32_t n_q;
+    uint32_t n_kv;
+    uint32_t head_dim;
+    uint32_t window;
+    uint32_t m_tokens;
+    uint32_t n_splits;
+    uint64_t desc_va;
+    uint32_t layer;
+    uint32_t pad;
+    uint64_t groups_va;  /* [start_pos + m_tokens] i32: -1 = state, 1..N = question group (SET mode) */
+    uint32_t state_len;  /* S: state prefix length */
+    uint32_t mode;       /* HIX2_LFM3_D1_MASK_* */
+};
+
 struct Hix2Lfm3EmbedArgs {
     uint64_t embed_va; /* [vocab, hidden] f16 */
     uint64_t ids_va;   /* [m] u32 */

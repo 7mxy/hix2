@@ -645,6 +645,207 @@ fn testSpotlight(c: Ctx, out: anytype) !void {
     try report(out, "lfm3_spotlight_per_head_f16 (ctx=36 qm=5)", util.common.compareF32VsF64(got_h, ref_h), 2e-3);
 }
 
+fn d1RefAllowed(mode: u32, state_len: usize, q_pos: usize, k_pos: usize, groups: []const i32) bool {
+    if (mode == abi.HIX2_LFM3_D1_MASK_PROMPT) return true;
+    if (mode == abi.HIX2_LFM3_D1_MASK_SET) {
+        return q_pos < state_len or k_pos < state_len or (groups[q_pos] > 0 and groups[q_pos] == groups[k_pos]);
+    }
+    return k_pos <= q_pos or (q_pos < state_len and k_pos < state_len);
+}
+
+fn testD1Attention(c: Ctx, mode: u32, out: anytype) !void {
+    const attn_d1 = c.k.attn_d1 orelse return;
+    const M: usize = 140;
+    const S: usize = 45;
+    const page: u32 = 16;
+    const n_pages: u32 = (M + page - 1) / page;
+    const nq: usize = 16;
+    const nkv: usize = 4;
+    const hd: usize = 128;
+    const group: u32 = nq / nkv;
+    const bq: u32 = 32 / group;
+    const eps: f32 = 1e-5;
+    const theta: f32 = 1.0e6;
+    const rope_angles: u32 = 32;
+
+    const q = try c.allocator.alloc(u16, M * nq * hd);
+    defer c.allocator.free(q);
+    const k = try c.allocator.alloc(u16, M * nkv * hd);
+    defer c.allocator.free(k);
+    const v = try c.allocator.alloc(u16, M * nkv * hd);
+    defer c.allocator.free(v);
+    const gate = try c.allocator.alloc(u16, M * nq);
+    defer c.allocator.free(gate);
+    const qw = try c.allocator.alloc(u16, hd);
+    defer c.allocator.free(qw);
+    const kw = try c.allocator.alloc(u16, hd);
+    defer c.allocator.free(kw);
+    const groups = try c.allocator.alloc(i32, M);
+    defer c.allocator.free(groups);
+
+    util.common.fillDetF16(q, 101, 0.04);
+    util.common.fillDetF16(k, 102, 0.04);
+    util.common.fillDetF16(v, 103, 0.03);
+    util.common.fillDetF16(gate, 104, 0.03);
+    util.common.fillSmallF16(qw, 105, 1.0, 0.01);
+    util.common.fillSmallF16(kw, 106, 1.0, 0.01);
+    for (0..M) |i| {
+        groups[i] = if (i < S) -1 else if (i < 80) 1 else if (i < 115) 2 else 3;
+    }
+
+    const phys_pages: usize = 16;
+    var table: [phys_pages]i32 = undefined;
+    for (&table, 0..) |*e, i| e.* = @intCast((i * 7 + 3) % phys_pages);
+
+    const m = c.arena.mark();
+    defer c.arena.reset(m);
+    const q_d = try c.arena.allocUpload(c.device, std.mem.sliceAsBytes(q), 128);
+    const k_d = try c.arena.allocUpload(c.device, std.mem.sliceAsBytes(k), 128);
+    const v_d = try c.arena.allocUpload(c.device, std.mem.sliceAsBytes(v), 128);
+    const g_d = try c.arena.allocUpload(c.device, std.mem.sliceAsBytes(gate), 128);
+    const qw_d = try c.arena.allocUpload(c.device, std.mem.sliceAsBytes(qw), 128);
+    const kw_d = try c.arena.allocUpload(c.device, std.mem.sliceAsBytes(kw), 128);
+    const grp_d = try c.arena.allocUpload(c.device, std.mem.sliceAsBytes(groups), 128);
+    const bt_d = try c.arena.allocUpload(c.device, std.mem.sliceAsBytes(table[0..n_pages]), 128);
+    const qo_d = try c.arena.alloc(M * nq * hd * 2, 128);
+    const kc_d = try c.arena.alloc(phys_pages * page * nkv * hd * 2, 128);
+    const vc_d = try c.arena.alloc(phys_pages * page * nkv * hd * 2, 128);
+    const o_d = try c.arena.alloc(M * nq * hd * 2, 128);
+    const part_d = try c.arena.alloc(runner.attnPartialBytes(@intCast(M), @intCast(nq), @intCast(hd)), 128);
+
+    try launch(c, c.k.qk_prep, .{ @intCast(M), @intCast(nq + 2 * nkv), 1 }, .{ 32, 1, 1 }, abi.Hix2Lfm3QkPrepArgs{
+        .q_va = q_d.va,
+        .k_va = k_d.va,
+        .v_va = v_d.va,
+        .q_norm_w_va = qw_d.va,
+        .k_norm_w_va = kw_d.va,
+        .q_out_va = qo_d.va,
+        .k_cache_va = kc_d.va,
+        .v_cache_va = vc_d.va,
+        .block_table_va = bt_d.va,
+        .page_size = page,
+        .start_pos = 0,
+        .n_q = @intCast(nq),
+        .n_kv = @intCast(nkv),
+        .head_dim = @intCast(hd),
+        .rope_angles = rope_angles,
+        .rope_theta = theta,
+        .eps = eps,
+        .desc_va = 0,
+        .layer = 0,
+        .pad = 0,
+    });
+
+    const d1_args = abi.Hix2Lfm3D1AttnArgs{
+        .q_va = qo_d.va,
+        .k_cache_va = kc_d.va,
+        .v_cache_va = vc_d.va,
+        .gate_va = g_d.va,
+        .out_va = o_d.va,
+        .block_table_va = bt_d.va,
+        .partial_va = part_d.va,
+        .page_size = page,
+        .start_pos = 0,
+        .n_q = @intCast(nq),
+        .n_kv = @intCast(nkv),
+        .head_dim = @intCast(hd),
+        .window = 0,
+        .m_tokens = @intCast(M),
+        .n_splits = 1,
+        .desc_va = 0,
+        .layer = 0,
+        .pad = 0,
+        .groups_va = grp_d.va,
+        .state_len = @intCast(S),
+        .mode = mode,
+    };
+    try launch(c, attn_d1, .{ (@as(u32, @intCast(M)) + bq - 1) / bq, @intCast(nkv), 1 }, .{ 128, 1, 1 }, d1_args);
+
+    const got = try c.allocator.alloc(u16, M * nq * hd);
+    defer c.allocator.free(got);
+    try c.arena.copyOut(c.device, std.mem.sliceAsBytes(got), o_d);
+
+    const qn = try c.allocator.alloc(f64, M * nq * hd);
+    defer c.allocator.free(qn);
+    const kn = try c.allocator.alloc(f64, M * nkv * hd);
+    defer c.allocator.free(kn);
+    const ref = try c.allocator.alloc(f64, M * nq * hd);
+    defer c.allocator.free(ref);
+    const half = hd / 2;
+    for (0..M) |t| {
+        for (0..nq + nkv) |hh| {
+            const is_q = hh < nq;
+            const src = if (is_q) q[(t * nq + hh) * hd ..][0..hd] else k[(t * nkv + (hh - nq)) * hd ..][0..hd];
+            const nw = if (is_q) qw else kw;
+            const dst = if (is_q) qn[(t * nq + hh) * hd ..][0..hd] else kn[(t * nkv + (hh - nq)) * hd ..][0..hd];
+            var sq: f64 = 0;
+            for (src) |s| sq += util.common.f16BitsToF64(s) * util.common.f16BitsToF64(s);
+            const inv = 1.0 / @sqrt(sq / @as(f64, @floatFromInt(hd)) + @as(f64, eps));
+            var tmp: [128]f64 = undefined;
+            for (0..hd) |d| tmp[d] = util.common.f16BitsToF64(src[d]) * inv * util.common.f16BitsToF64(nw[d]);
+            for (0..hd) |d| {
+                const i = if (d < half) d else d - half;
+                var cs: f64 = 1;
+                var sn: f64 = 0;
+                if (i < rope_angles) {
+                    const ang = @as(f64, @floatFromInt(t)) * std.math.pow(f64, @as(f64, theta), -2.0 * @as(f64, @floatFromInt(i)) / @as(f64, @floatFromInt(hd)));
+                    cs = @cos(ang);
+                    sn = @sin(ang);
+                }
+                const rot = if (d < half) -tmp[d + half] else tmp[d - half];
+                dst[d] = tmp[d] * cs + rot * sn;
+            }
+        }
+    }
+    const scale = 1.0 / @sqrt(@as(f64, @floatFromInt(hd)));
+    for (0..M) |t| {
+        for (0..nq) |h| {
+            const kvh = h / group;
+            var scores: [256]f64 = undefined;
+            var mx: f64 = -std.math.inf(f64);
+            for (0..M) |p| {
+                if (!d1RefAllowed(mode, S, t, p, groups)) {
+                    scores[p] = -std.math.inf(f64);
+                    continue;
+                }
+                var s: f64 = 0;
+                for (0..hd) |d| s += qn[(t * nq + h) * hd + d] * kn[(p * nkv + kvh) * hd + d];
+                scores[p] = s * scale;
+                mx = @max(mx, scores[p]);
+            }
+            var l: f64 = 0;
+            for (0..M) |p| {
+                if (scores[p] == -std.math.inf(f64)) {
+                    scores[p] = 0;
+                } else {
+                    scores[p] = @exp(scores[p] - mx);
+                    l += scores[p];
+                }
+            }
+            const g = 1.0 / (1.0 + @exp(-util.common.f16BitsToF64(gate[t * nq + h])));
+            for (0..hd) |d| {
+                var acc: f64 = 0;
+                for (0..M) |p| acc += scores[p] * util.common.f16BitsToF64(v[(p * nkv + kvh) * hd + d]);
+                ref[(t * nq + h) * hd + d] = acc / l * g;
+            }
+        }
+    }
+    const mname: []const u8 = if (mode == abi.HIX2_LFM3_D1_MASK_PROMPT) "prompt" else if (mode == abi.HIX2_LFM3_D1_MASK_SET) "set" else "state";
+    var nbuf: [96]u8 = undefined;
+    const tname = try std.fmt.bufPrint(&nbuf, "lfm3_attn_d1_f16 mode={s} M={d} S={d}", .{ mname, M, S });
+    try report(out, tname, util.common.compareF16VsF64(got, ref), 6e-3);
+
+    if (c.k.attn_d1_split) |sp_k| {
+        var sp_args = d1_args;
+        sp_args.n_splits = 4;
+        try launch(c, sp_k, .{ (@as(u32, @intCast(M)) + bq - 1) / bq, @intCast(nkv), 4 }, .{ 128, 1, 1 }, sp_args);
+        try launch(c, c.k.attn_combine, .{ @intCast(M), @intCast(nq), 1 }, .{ 32, 1, 1 }, sp_args);
+        try c.arena.copyOut(c.device, std.mem.sliceAsBytes(got), o_d);
+        const sname = try std.fmt.bufPrint(&nbuf, "lfm3_attn_d1_split_f16 mode={s} ns=4 M={d} S={d}", .{ mname, M, S });
+        try report(out, sname, util.common.compareF16VsF64(got, ref), 6e-3);
+    }
+}
+
 fn lfm3vYx(t: u32, grid_w: u32) struct { y: u32, x: u32 } {
     const blk = t >> 2;
     const r = t & 3;
@@ -1139,6 +1340,9 @@ pub fn runTestLfm3Ops(
     // depthformer: hd 32, 32Q/8KV
     try testAttention(c, .{ .n_q = 32, .n_kv = 8, .hd = 32, .rope_angles = 16, .window = 0, .theta = 1.0e6 }, out);
     try testSpotlight(c, out);
+    try testD1Attention(c, abi.HIX2_LFM3_D1_MASK_PROMPT, out);
+    try testD1Attention(c, abi.HIX2_LFM3_D1_MASK_SET, out);
+    try testD1Attention(c, abi.HIX2_LFM3_D1_MASK_STATE, out);
     try testLfm3VcnAndVisionPrep(c, io, hsaco_dir, topo, out);
     try testLfm3AudioMel(c, io, hsaco_dir, out);
     try out.flush();

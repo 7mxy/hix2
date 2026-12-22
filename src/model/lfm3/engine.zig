@@ -9,8 +9,11 @@ const util = @import("util");
 const hal = @import("../../hal/hal.zig");
 const arena_mod = @import("../../mem/arena.zig");
 const hix2pack = @import("../../loader/hix2pack.zig");
+const model_config = @import("../../loader/model_config.zig");
+const tok_mod = @import("../../loader/tokenizer.zig");
 const backend_mod = @import("../backend.zig");
 const api = @import("../../server/openai_anthropic.zig");
+const systemone_api = @import("../../server/systemone_api.zig");
 const mm = @import("../../server/multimodal_decode.zig");
 const runner = @import("runner.zig");
 const cfgm = @import("config.zig");
@@ -26,6 +29,8 @@ const vcn_pool_mod = @import("../vcn_vision_pool.zig");
 const chunk_policy = @import("../../sched/chunk_policy.zig");
 const prof_mod = @import("../../sched/prof.zig");
 const glp_runtime = @import("../glp_runtime.zig");
+const d1_cal = @import("../d1/calibration.zig");
+const d1_engine = @import("../d1/engine.zig");
 
 const C = cfgm.Lfm3Config;
 
@@ -60,6 +65,7 @@ pub const EngineConfig = struct {
     steer_vram_bytes: usize = 0,
     spotlight_head_path: ?[]const u8 = null,
     weights_bytes_override: usize = 0,
+    is_d1: bool = false,
 };
 
 pub const image_token_id: u32 = 125030;
@@ -85,7 +91,8 @@ pub fn steerVramBytes(cfg: EngineConfig) usize {
 pub fn estimateArenaVramBytes(cfg: EngineConfig) usize {
     const vis: usize = (if (cfg.vision) vision_mod.Vision.weights_bytes + vision_mod.Vision.bytes(cfg.max_image_patches) else 0) + (if (cfg.audio) audio_mod.Audio.weights_bytes + audio_mod.Audio.bytes() else 0) + (if (cfg.vision or cfg.audio) cfg.max_active_seqs * (img_emb_bytes + 256) else 0) + (if (cfg.speech) speech_mod.Speech.weights_bytes + speech_mod.Speech.bytes() + 8192 + cfg.max_active_seqs * 4352 else 0);
     const wb: usize = if (cfg.weights_bytes_override > 0) cfg.weights_bytes_override else weights_budget;
-    return vis + wb + runner.Runner.bytes(cfg.max_chunk, @intCast(cfg.max_active_seqs)) + @as(usize, cfg.max_chunk) * C.hidden * 2 +
+    const d1_bytes: usize = if (cfg.is_d1) @as(usize, cfg.max_chunk) * 4 + 256 else 0;
+    return vis + d1_bytes + wb + runner.Runner.bytes(cfg.max_chunk, @intCast(cfg.max_active_seqs)) + @as(usize, cfg.max_chunk) * C.hidden * 2 +
         cfg.max_active_seqs * (runner.SeqState.bytes(cfg.max_seq_len) + snapCap(cfg) * runner.SeqState.conv_bytes + 1280) + 4 * 1024 * 1024;
 }
 
@@ -175,10 +182,15 @@ pub const Lfm3Engine = struct {
     total_requests_cancelled: u64 = 0,
     total_prefix_hits: u64 = 0,
     total_prefix_hit_tokens: u64 = 0,
+    total_vision_calls: u64 = 0,
+    total_vcn_decodes: u64 = 0,
     tick: u64 = 0,
     mixed_policy: chunk_policy.MixedBatchPolicy,
     prof: ?*prof_mod.ProfSession = null,
     spotlight_head: ?spotlight_head_mod.SpotlightHead = null,
+    model_cfg: model_config.ModelConfig = model_config.defaultsForArch(.lfm3_omni),
+    calibration: ?d1_cal.Calibration = null,
+    d1_groups: arena_mod.VramSlice = .{ .va = 0, .offset = 0, .size = 0 },
 
     pub fn initFromPack(
         allocator: std.mem.Allocator,
@@ -205,6 +217,9 @@ pub const Lfm3Engine = struct {
         eng.vcn_pool = null;
         eng.prof = null;
         eng.spotlight_head = null;
+        eng.model_cfg = model_config.defaultsForArch(.lfm3_omni);
+        eng.calibration = null;
+        eng.d1_groups = .{ .va = 0, .offset = 0, .size = 0 };
         eng.waiting = .empty;
         eng.deltas = .empty;
         eng.next_req_id = 1;
@@ -215,6 +230,8 @@ pub const Lfm3Engine = struct {
         eng.total_requests_cancelled = 0;
         eng.total_prefix_hits = 0;
         eng.total_prefix_hit_tokens = 0;
+        eng.total_vision_calls = 0;
+        eng.total_vcn_decodes = 0;
         eng.tick = 0;
         const simd_cnt = device.simdCount(0);
         const cu_count: u32 = if (simd_cnt > 0) @max(@as(u32, 1), simd_cnt / 2) else 72;
@@ -237,6 +254,14 @@ pub const Lfm3Engine = struct {
         {
             var pack = try hix2pack.Hix2PackStream.open(allocator, pack_path, false, false);
             defer pack.deinit();
+            if (pack.readVerifiedEntryAlloc(allocator, "meta.config_json")) |cfg_bytes| {
+                defer allocator.free(cfg_bytes);
+                eng.model_cfg = model_config.parseConfigJson(allocator, cfg_bytes) catch model_config.defaultsForArch(.lfm3_omni);
+            } else |_| {}
+            if (pack.readVerifiedEntryAlloc(allocator, "meta.calibration_json")) |cal_bytes| {
+                defer allocator.free(cal_bytes);
+                eng.calibration = d1_cal.Calibration.loadFromBytes(allocator, cal_bytes) catch null;
+            } else |_| {}
             const w = try loader_mod.loadBackboneWeights(allocator, device, &eng.arena, &pack);
             eng.rn = try runner.Runner.init(allocator, device, q, sig, k, w, &eng.arena, cfg.max_chunk, @intCast(cfg.max_active_seqs));
             rn_ready = true;
@@ -249,6 +274,7 @@ pub const Lfm3Engine = struct {
             eng.spotlight_head = try spotlight_head_mod.SpotlightHead.loadFromFile(allocator, io, sh_path);
         }
         errdefer if (eng.spotlight_head) |*sh| sh.deinit();
+        errdefer if (eng.calibration) |*cal| cal.deinit();
         eng.vision = null;
         eng.audio = null;
         if (cfg.vision or cfg.audio) {
@@ -271,6 +297,9 @@ pub const Lfm3Engine = struct {
             }
         }
         eng.h = try eng.arena.alloc(@as(usize, cfg.max_chunk) * C.hidden * 2, 256);
+        if (cfg.is_d1 or eng.model_cfg.is_d1) {
+            eng.d1_groups = try eng.arena.alloc(@as(usize, cfg.max_chunk) * 4, 256);
+        }
         eng.ids_scratch = try allocator.alloc(u32, cfg.max_chunk);
         errdefer allocator.free(eng.ids_scratch);
         eng.slots = try allocator.alloc(Slot, cfg.max_active_seqs);
@@ -321,6 +350,7 @@ pub const Lfm3Engine = struct {
         }
         self.allocator.free(self.slots);
         self.allocator.free(self.ids_scratch);
+        if (self.calibration) |*cal| cal.deinit();
         self.arena.deinit(self.device);
         self.allocator.destroy(self);
     }
@@ -397,8 +427,14 @@ pub const Lfm3Engine = struct {
             const fa: vision_mod.Vision.Frame = if (ja) |j| try self.finishVcn(j) else .{ .src = .{ .rgb = img.rgb }, .width = img.width, .height = img.height };
             const fb: vision_mod.Vision.Frame = if (jb_job) |j| try self.finishVcn(j) else .{ .src = .{ .rgb = sec.rgb }, .width = sec.width, .height = sec.height };
             const va = try vis.encodePairDualAsync(fa, fb, grid);
-            if (ja != null) try self.markVcnSlotGpuBusy(0);
-            if (jb_job != null) try self.markVcnSlotGpuBusy(1);
+            if (ja != null) {
+                try self.markVcnSlotGpuBusy(0);
+                self.total_vcn_decodes += 1;
+            }
+            if (jb_job != null) {
+                try self.markVcnSlotGpuBusy(1);
+                self.total_vcn_decodes += 1;
+            }
             break :blk va;
         } else if (img.jpeg_bytes) |jb| blk: {
             const j = try self.submitVcn(0, jb);
@@ -406,8 +442,10 @@ pub const Lfm3Engine = struct {
             const slot_sig = self.vcn_pool.?.slotDoneSignal(0);
             const va = try vis.encodeImageAsyncWithSig(fa.src, fa.width, fa.height, grid, slot_sig);
             self.vcn_pool.?.noteSlotGpuSubmitted(0);
+            self.total_vcn_decodes += 1;
             break :blk va;
         } else try vis.encodeImageAsync(.{ .rgb = img.rgb }, img.width, img.height, grid);
+        self.total_vision_calls += 1;
         try self.copyBytes(sl.img_emb.va + @as(u64, run.emb_off) * vision_mod.out_dim * 2, out_va, @as(usize, run.len) * vision_mod.out_dim * 2);
         run.encoded = true;
     }
@@ -1126,12 +1164,140 @@ pub const Lfm3Engine = struct {
             .total_requests_completed = self.total_requests_completed,
             .total_requests_cancelled = self.total_requests_cancelled,
             .total_radix_hits = self.total_prefix_hits,
+            .total_vision_calls = self.total_vision_calls,
+            .total_vcn_decodes = self.total_vcn_decodes,
         };
+    }
+
+    pub fn loadCalibrationFile(self: *Lfm3Engine, path: []const u8) !void {
+        const bytes = try util.common.readFileMalloc(self.allocator, path, 4 * 1024 * 1024);
+        defer self.allocator.free(bytes);
+        var next = try d1_cal.Calibration.loadFromBytes(self.allocator, bytes);
+        errdefer next.deinit();
+        if (self.calibration) |*old| old.deinit();
+        self.calibration = next;
+    }
+
+    pub fn runDecisions(
+        self: *Lfm3Engine,
+        allocator: std.mem.Allocator,
+        tok_opaque: ?*const anyopaque,
+        body: []const u8,
+    ) ![]u8 {
+        if (!self.model_cfg.is_d1 and !self.cfg.is_d1) return error.UnsupportedOperation;
+        const tok_ptr = tok_opaque orelse return error.MissingTokenizer;
+        const tok: *const tok_mod.BpeTokenizer = @ptrCast(@alignCast(tok_ptr));
+        const minfo = self.modelInfo();
+        var req = try systemone_api.parseDecisionRequest(allocator, body, minfo);
+        defer req.deinit();
+
+        const sl = self.pickIdle(null) orelse return error.EngineBusy;
+        const HostCtx = struct {
+            eng: *Lfm3Engine,
+            sl: *Slot,
+            fn resetSlot(ctx_p: *anyopaque) anyerror!void {
+                const hc: *@This() = @ptrCast(@alignCast(ctx_p));
+                hc.sl.snap_pos.clearRetainingCapacity();
+                try hc.sl.state.reset(hc.eng.allocator, hc.eng.device, &hc.eng.arena);
+            }
+            fn copyFn(ctx_p: *anyopaque, dst_va: u64, src_va: u64, nbytes: usize) anyerror!void {
+                const hc: *@This() = @ptrCast(@alignCast(ctx_p));
+                try hc.eng.copyBytes(dst_va, src_va, nbytes);
+            }
+            fn encodeMedia(
+                ctx_p: *anyopaque,
+                img: *mm.DecodedImage,
+                all_items: []mm.DecodedImage,
+                max_pixels: u32,
+                dst_emb_va: u64,
+                n_tok: u32,
+                cache_base_va: u64,
+                item_offsets: []const u32,
+                encoded_flags: []bool,
+                item_idx: usize,
+            ) anyerror!void {
+                const hc: *@This() = @ptrCast(@alignCast(ctx_p));
+                const e = hc.eng;
+                if (img.audio_f32 != null and img.is_seg) {
+                    const owner = img.audio_owner;
+                    const out_va = try e.audio.?.encodeAsync(e.allocator, all_items[owner].audio_f32.?);
+                    for (all_items, 0..) |ri, idx| {
+                        if (ri.audio_f32 == null or !ri.is_seg or ri.audio_owner != owner or encoded_flags[idx]) continue;
+                        const d_va = cache_base_va + @as(u64, item_offsets[idx]) * audio_mod.out_dim * 2;
+                        try e.copyBytes(d_va, out_va + @as(u64, ri.audio_start) * audio_mod.out_dim * 2, @as(usize, ri.audio_tokens) * audio_mod.out_dim * 2);
+                        encoded_flags[idx] = true;
+                    }
+                    return;
+                }
+                if (img.audio_f32) |pcm| {
+                    const out_va = try e.audio.?.encodeAsync(e.allocator, pcm);
+                    try e.copyBytes(dst_emb_va, out_va, @as(usize, n_tok) * audio_mod.out_dim * 2);
+                    encoded_flags[item_idx] = true;
+                    return;
+                }
+                const cap = d1_engine.cappedImageDims(img.width, img.height, max_pixels);
+                const grid = try prep.smartResize(cap.h, cap.w);
+                const vis = &e.vision.?;
+                const out_va = if (img.second) |sec| blk: {
+                    const ja: ?VcnJob = if (img.jpeg_bytes) |jb| try e.submitVcn(0, jb) else null;
+                    const jb_job: ?VcnJob = if (sec.jpeg_bytes) |jb2| try e.submitVcn(1, jb2) else null;
+                    const fa: vision_mod.Vision.Frame = if (ja) |j| try e.finishVcn(j) else .{ .src = .{ .rgb = img.rgb }, .width = img.width, .height = img.height };
+                    const fb: vision_mod.Vision.Frame = if (jb_job) |j| try e.finishVcn(j) else .{ .src = .{ .rgb = sec.rgb }, .width = sec.width, .height = sec.height };
+                    const va = try vis.encodePairDualAsync(fa, fb, grid);
+                    if (ja != null) {
+                        try e.markVcnSlotGpuBusy(0);
+                        e.total_vcn_decodes += 1;
+                    }
+                    if (jb_job != null) {
+                        try e.markVcnSlotGpuBusy(1);
+                        e.total_vcn_decodes += 1;
+                    }
+                    break :blk va;
+                } else if (img.jpeg_bytes) |jb| blk: {
+                    const j = try e.submitVcn(0, jb);
+                    const fa = try e.finishVcn(j);
+                    const slot_sig = e.vcn_pool.?.slotDoneSignal(0);
+                    const va = try vis.encodeImageAsyncWithSig(fa.src, fa.width, fa.height, grid, slot_sig);
+                    e.vcn_pool.?.noteSlotGpuSubmitted(0);
+                    e.total_vcn_decodes += 1;
+                    break :blk va;
+                } else try vis.encodeImageAsync(.{ .rgb = img.rgb }, img.width, img.height, grid);
+                e.total_vision_calls += 1;
+                try e.copyBytes(dst_emb_va, out_va, @as(usize, n_tok) * vision_mod.out_dim * 2);
+                encoded_flags[item_idx] = true;
+            }
+        };
+        var hc = HostCtx{ .eng = self, .sl = sl };
+        const host = d1_engine.DecisionHost{
+            .ctx = &hc,
+            .device = self.device,
+            .arena = &self.arena,
+            .rn = &self.rn,
+            .sl_state = &sl.state,
+            .h_va = self.h.va,
+            .img_emb_va = if (self.vision != null or self.audio != null) sl.img_emb.va else 0,
+            .img_emb_cap_tokens = if (self.vision != null or self.audio != null) max_image_tokens else 0,
+            .d1_groups_va = self.d1_groups.va,
+            .max_chunk = self.cfg.max_chunk,
+            .max_seq_len = self.cfg.max_seq_len,
+            .has_vision = self.vision != null,
+            .has_audio = self.audio != null,
+            .resetSlotFn = HostCtx.resetSlot,
+            .encodeMediaFn = HostCtx.encodeMedia,
+            .copyBytesFn = HostCtx.copyFn,
+        };
+        const cal_ptr: ?*const d1_cal.Calibration = if (self.calibration) |*c| c else null;
+        var resp = try d1_engine.execute(allocator, &host, tok, &self.model_cfg, cal_ptr, &req);
+        defer resp.deinit();
+        self.total_prefill_tokens_computed += resp.input_tokens;
+        self.total_requests_completed += 1;
+        sl.snap_pos.clearRetainingCapacity();
+        return systemone_api.formatDecisionResponseJson(allocator, &resp);
     }
 
     pub fn modelInfo(self: *const Lfm3Engine) backend_mod.ModelInfo {
         return .{
-            .arch = .lfm3_omni,
+            .arch = self.model_cfg.arch,
             .quant_format = .none,
             .chat_template = .lfm3,
             .vocab_size = C.vocab_size,
@@ -1147,6 +1313,14 @@ pub const Lfm3Engine = struct {
             .image_token_count = if (self.vision != null) prep.tokenCount else null,
             .vision_start_id = if (self.vision != null or self.audio != null) vision_start_id else 0,
             .vision_end_id = if (self.vision != null or self.audio != null) vision_end_id else 0,
+            .is_d1 = self.model_cfg.is_d1 or self.cfg.is_d1,
+            .d1_attention = self.model_cfg.d1_attention,
+            .d1_set_size = self.model_cfg.d1_set_size,
+            .d1_codes = self.model_cfg.d1_codes,
+            .d1_numbers = self.model_cfg.d1_numbers,
+            .d1_vision_max_pixels = self.model_cfg.d1_vision_max_pixels,
+            .d1_box_edges = self.model_cfg.d1_box_edges,
+            .d1_prompt = self.model_cfg.d1_prompt,
         };
     }
 

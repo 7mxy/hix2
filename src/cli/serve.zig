@@ -1873,8 +1873,8 @@ pub fn runLfm3Serve(opts: Lfm3ServeOpts, out: anytype) !void {
     else
         72;
     var lfm3_has_vision = c.active_model_cfg.arch != .lfm3;
-    var lfm3_has_audio = c.active_model_cfg.arch != .lfm3;
-    var lfm3_has_speech = c.active_model_cfg.arch != .lfm3;
+    var lfm3_has_audio = c.active_model_cfg.arch != .lfm3 and c.active_model_cfg.arch != .lfm3_vl;
+    var lfm3_has_speech = c.active_model_cfg.arch != .lfm3 and c.active_model_cfg.arch != .lfm3_vl;
     var lfm3_weights_bytes: usize = 0;
     if (hix2pack.Hix2PackStream.open(c.allocator, pfp, false, false)) |pf_val| {
         var pf = pf_val;
@@ -1903,7 +1903,7 @@ pub fn runLfm3Serve(opts: Lfm3ServeOpts, out: anytype) !void {
 
     var ecfg = lfm3_engine.EngineConfig{
         .max_seq_len = lfm3_max_seq,
-        .max_chunk = 256,
+        .max_chunk = if (c.active_model_cfg.is_d1) @min(lfm3_max_seq, 4096) else 256,
         .max_active_seqs = std.math.clamp(c.max_active_seqs, 1, lfm3_engine.max_batch_slots),
         .served_model_name = c.served_model_name,
         .vision = !c.no_vision and !c.spotlight and lfm3_has_vision,
@@ -1928,9 +1928,17 @@ pub fn runLfm3Serve(opts: Lfm3ServeOpts, out: anytype) !void {
         else
             0,
         .spotlight_head_path = resolved_sh_path,
+        .is_d1 = c.active_model_cfg.is_d1,
     };
-    const budget: u64 = @intFromFloat(@as(f64, @floatFromInt(c.topo.gpus[0].vram_bytes)) * c.gpu_mem_util);
+    const raw_vram_bytes: u64 = if (c.topo.num_gpus > 0 and c.topo.gpus[0].vram_bytes > 0)
+        c.topo.gpus[0].vram_bytes
+    else
+        32 * @as(u64, 1024 * 1024 * 1024);
+    const budget: u64 = @intFromFloat(@as(f64, @floatFromInt(raw_vram_bytes)) * c.gpu_mem_util);
     while (ecfg.max_active_seqs > 1 and lfm3_engine.estimateVramBytes(ecfg) > budget) ecfg.max_active_seqs -= 1;
+    while (ecfg.is_d1 and ecfg.max_chunk > 512 and lfm3_engine.estimateVramBytes(ecfg) > budget) {
+        ecfg.max_chunk = @max(@as(u32, 512), ecfg.max_chunk / 2);
+    }
     if (lfm3_engine.estimateVramBytes(ecfg) > budget) {
         try out.print("Error: insufficient VRAM for lfm3_omni context={d} (need {d} MiB, budget {d} MiB); pass --max-seq-len <n>\n", .{
             ecfg.max_seq_len,
@@ -1939,21 +1947,43 @@ pub fn runLfm3Serve(opts: Lfm3ServeOpts, out: anytype) !void {
         });
         return error.OutOfMemory;
     }
-    const lfm3_est_256 = lfm3_engine.estimateVramBytes(ecfg);
-    const lfm3_rn_256 = lfm3_runner.Runner.bytes(256, @intCast(ecfg.max_active_seqs)) + 256 * lfm3_cfg.Lfm3Config.hidden * 2;
-    const lfm3_rn_512 = lfm3_runner.Runner.bytes(512, @intCast(ecfg.max_active_seqs)) + 512 * lfm3_cfg.Lfm3Config.hidden * 2;
-    const lfm3_per_tok: u64 = (lfm3_rn_512 - lfm3_rn_256) / 256;
-    const lfm3_rem: u64 = budget -| (lfm3_est_256 -| (256 * lfm3_per_tok));
-    ecfg.max_chunk = chunk_policy.selectPrefillChunk(.{
-        .cu_count = lfm3_cu_count,
-        .tp_world = 1,
-        .avail_scratch_vram = lfm3_rem,
-        .scratch_bytes_per_tok = lfm3_per_tok,
-        .cu_tok_mult = if (lfm3_cu_count <= 40) 28 else 8,
-    });
-    while (ecfg.max_chunk > 256 and lfm3_engine.estimateVramBytes(ecfg) > budget) ecfg.max_chunk -= 64;
+    if (!ecfg.is_d1) {
+        const lfm3_est_256 = lfm3_engine.estimateVramBytes(ecfg);
+        const lfm3_rn_256 = lfm3_runner.Runner.bytes(256, @intCast(ecfg.max_active_seqs)) + 256 * lfm3_cfg.Lfm3Config.hidden * 2;
+        const lfm3_rn_512 = lfm3_runner.Runner.bytes(512, @intCast(ecfg.max_active_seqs)) + 512 * lfm3_cfg.Lfm3Config.hidden * 2;
+        const lfm3_per_tok: u64 = (lfm3_rn_512 - lfm3_rn_256) / 256;
+        const lfm3_rem: u64 = budget -| (lfm3_est_256 -| (256 * lfm3_per_tok));
+        ecfg.max_chunk = chunk_policy.selectPrefillChunk(.{
+            .cu_count = lfm3_cu_count,
+            .tp_world = 1,
+            .avail_scratch_vram = lfm3_rem,
+            .scratch_bytes_per_tok = lfm3_per_tok,
+            .cu_tok_mult = if (lfm3_cu_count <= 40) 28 else 8,
+        });
+        while (ecfg.max_chunk > 256 and lfm3_engine.estimateVramBytes(ecfg) > budget) ecfg.max_chunk -= 64;
+    }
     const eng = try lfm3_engine.Lfm3Engine.initFromPack(c.allocator, c.io, c.device, c.q, opts.sig, c.hsaco_dir, c.mem_kind, pfp, ecfg);
     defer eng.deinit();
+    if (eng.calibration == null and ecfg.is_d1) {
+        if (c.tokenizer_path) |tp| {
+            if (std.fs.path.dirname(tp)) |dir| {
+                const cp = std.fmt.allocPrint(c.allocator, "{s}/calibration.json", .{dir}) catch null;
+                if (cp) |p| {
+                    defer c.allocator.free(p);
+                    eng.loadCalibrationFile(p) catch {};
+                }
+            }
+        }
+        if (eng.calibration == null) {
+            if (std.fs.path.dirname(pfp)) |dir| {
+                const cp = std.fmt.allocPrint(c.allocator, "{s}/calibration.json", .{dir}) catch null;
+                if (cp) |p| {
+                    defer c.allocator.free(p);
+                    eng.loadCalibrationFile(p) catch {};
+                }
+            }
+        }
+    }
     attachVcnAuto(eng, c.backend_kind, c.topo, "LFM3", out);
 
     try serveHttpWithModel(

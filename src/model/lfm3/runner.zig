@@ -82,6 +82,8 @@ pub const Kernels = struct {
     spotlight_lse: ?hal.KernelDesc = null,
     spotlight_accum: ?hal.KernelDesc = null,
     attn_tiled_fast: ?hal.KernelDesc = null,
+    attn_d1: ?hal.KernelDesc = null,
+    attn_d1_split: ?hal.KernelDesc = null,
     mlp_swiglu_gemm: ?hal.KernelDesc,
     decode_mega_b1: ?hal.KernelDesc,
     decode_mega_b4: ?hal.KernelDesc,
@@ -149,6 +151,8 @@ pub fn loadKernels(allocator: std.mem.Allocator, io: std.Io, device: hal.DeviceH
         .spotlight_lse = try loadOptionalGpuKernel(device, blk, "hix2_lfm3_spotlight_lse_f16"),
         .spotlight_accum = try loadOptionalGpuKernel(device, blk, "hix2_lfm3_spotlight_accum_f16"),
         .attn_tiled_fast = if (load_fast_attn) try loadOptionalGpuKernel(device, blk, "hix2_lfm3_attn_tiled_fast_f16") else null,
+        .attn_d1 = try loadOptionalGpuKernel(device, blk, "hix2_lfm3_attn_d1_f16"),
+        .attn_d1_split = try loadOptionalGpuKernel(device, blk, "hix2_lfm3_attn_d1_split_f16"),
         .mlp_swiglu_gemm = try loadOptionalGpuKernel(device, blk, "hix2_lfm3_mlp_swiglu_gemm_64x64"),
         .decode_mega_b1 = try loadOptionalGpuKernel(device, blk, "hix2_lfm3_decode_mega_b1_f16"),
         .decode_mega_b4 = try loadOptionalGpuKernel(device, blk, "hix2_lfm3_decode_mega_b4_f16"),
@@ -256,6 +260,38 @@ fn launchAttnImpl(
     try device.submitKernelEx(q, k.attn_split, .{ a.n_splits, a.n_kv, a.m_tokens }, .{ 32 * group, 1, 1 }, 0, std.mem.asBytes(&a), null, lfm3_pipe);
     if (graph_opt) |g| try g.recordPatch(0, @offsetOf(abi.Hix2Lfm3AttnArgs, "start_pos"), .pos_u32);
     try device.submitKernelEx(q, k.attn_combine, .{ a.m_tokens, a.n_q, 1 }, .{ 32, 1, 1 }, 0, std.mem.asBytes(&a), sig, opts);
+}
+
+/// D1 bidirectional / set / state attention launch for `full_attention` layers.
+pub fn launchAttnD1(device: hal.DeviceHAL, q: hal.QueueHandle, k: Kernels, args: abi.Hix2Lfm3D1AttnArgs, sig: ?*hal.Signal) !void {
+    const opts: hal.DispatchOpts = .{ .flush_doorbell = (sig != null) };
+    return launchAttnD1Impl(device, q, k, args, sig, opts);
+}
+
+fn launchAttnD1Impl(
+    device: hal.DeviceHAL,
+    q: hal.QueueHandle,
+    k: Kernels,
+    args: abi.Hix2Lfm3D1AttnArgs,
+    sig: ?*hal.Signal,
+    opts: hal.DispatchOpts,
+) !void {
+    var a = args;
+    const group = a.n_q / a.n_kv;
+    if (a.head_dim != 128 or group == 0 or 32 % group != 0) return error.Unsupported;
+    const d1_kern = k.attn_d1 orelse return error.KernelNotFound;
+    const bq = 32 / group;
+    const span = a.start_pos + a.m_tokens;
+    a.n_splits = if (k.attn_d1_split != null and a.partial_va != 0 and a.m_tokens <= tiled_split_max_m)
+        computeLfm3AttnSplits(device, q.dev_idx, a.m_tokens, span, bq, 3)
+    else
+        1;
+    if (a.n_splits > 1) {
+        try device.submitKernelEx(q, k.attn_d1_split.?, .{ (a.m_tokens + bq - 1) / bq, a.n_kv, a.n_splits }, .{ 128, 1, 1 }, 0, std.mem.asBytes(&a), null, lfm3_pipe);
+        try device.submitKernelEx(q, k.attn_combine, .{ a.m_tokens, a.n_q, 1 }, .{ 32, 1, 1 }, 0, std.mem.asBytes(&a), sig, opts);
+    } else {
+        try device.submitKernelEx(q, d1_kern, .{ (a.m_tokens + bq - 1) / bq, a.n_kv, 1 }, .{ 128, 1, 1 }, 0, std.mem.asBytes(&a), sig, opts);
+    }
 }
 
 pub const LayerW = struct {
@@ -567,7 +603,16 @@ pub const SeqState = struct {
 };
 
 /// A run of `rows` consecutive hidden-state rows belonging to one sequence, at positions start_pos...
-pub const SeqRef = struct { st: *const SeqState, start_pos: u32, rows: u32, is_decode: bool = true, steer_alpha: ?f32 = null };
+pub const SeqRef = struct {
+    st: *const SeqState,
+    start_pos: u32,
+    rows: u32,
+    is_decode: bool = true,
+    steer_alpha: ?f32 = null,
+    d1_mode: u32 = 0,
+    d1_state_len: u32 = 0,
+    d1_groups_va: u64 = 0,
+};
 
 pub fn glpHookTable() glp_runtime.GlpHookTable {
     return .{
@@ -1433,67 +1478,94 @@ pub const Runner = struct {
             };
             try self.submit(self.k.qk_prep, .{ r.rows, C.n_q + 2 * C.n_kv, 1 }, .{ 32, 1, 1 }, &pa);
             if (self.active_graph) |g| try g.recordPatch(0, @offsetOf(abi.Hix2Lfm3QkPrepArgs, "start_pos"), .pos_u32);
-            const aa = abi.Hix2Lfm3AttnArgs{
-                .q_va = self.qo + row * qd * 2,
-                .k_cache_va = r.st.k_cache[li],
-                .v_cache_va = r.st.v_cache[li],
-                .gate_va = self.gate + row * C.n_q * 2,
-                .out_va = self.ao + row * qd * 2,
-                .block_table_va = r.st.block_table,
-                .page_size = page_size,
-                .start_pos = r.start_pos,
-                .n_q = C.n_q,
-                .n_kv = C.n_kv,
-                .head_dim = C.head_dim,
-                .window = if (sliding) C.sliding_window else 0,
-                .m_tokens = r.rows,
-                .n_splits = 0,
-                .partial_va = self.attn_partial,
-                .desc_va = 0,
-                .layer = 0,
-                .pad = if (sliding) r.st.swa_page_mask else 0,
-            };
-            try launchAttnImpl(self.device, self.q, self.k, aa, null, lfm3_pipe, self.active_graph);
-            if (self.spotlight) |sp| {
-                if (C.kinds[li] == .full_attn and sp.layer_active[li]) {
-                    const r_start = r.start_pos;
-                    const r_end = r.start_pos + r.rows;
-                    const ov_start = @max(r_start, sp.query_start);
-                    const ov_end = @min(r_end, sp.query_end);
-                    if (ov_end > ov_start) {
-                        const lse_k = self.k.spotlight_lse orelse return error.SpotlightNotSupported;
-                        const accum_k = self.k.spotlight_accum orelse return error.SpotlightNotSupported;
-                        const q_m = ov_end - ov_start;
-                        const q_local_row = row + (ov_start - r_start);
-                        const hw_va = if (sp.per_head) 0 else sp.layer_head_w_va[li];
-                        const inv_t_va = sp.layer_head_inv_temp_va[li];
-                        const out_va = if (sp.per_head)
-                            sp.out_scores_va + @as(u64, sp.layer_full_idx[li]) * C.n_q * sp.ctx_len * 4
-                        else
-                            sp.out_scores_va;
-                        const sa = abi.Hix2Lfm3SpotlightArgs{
-                            .q_va = self.qo + q_local_row * qd * 2,
-                            .k_cache_va = r.st.k_cache[li],
-                            .block_table_va = r.st.block_table,
-                            .lse_va = sp.lse_va,
-                            .head_weights_va = hw_va,
-                            .head_inv_temps_va = inv_t_va,
-                            .out_scores_va = out_va,
-                            .page_size = page_size,
-                            .n_q = C.n_q,
-                            .n_kv = C.n_kv,
-                            .head_dim = C.head_dim,
-                            .q_m = q_m,
-                            .q_pos_start = ov_start,
-                            .ctx_start = sp.ctx_start,
-                            .ctx_len = sp.ctx_len,
-                            .inv_q_total = sp.inv_q_total,
-                            .pad = 0,
-                        };
-                        try self.submit(lse_k, .{ q_m, C.n_q, 1 }, .{ 32, 1, 1 }, &sa);
-                        const gx: u32 = (sp.ctx_len + 31) / 32;
-                        const gy: u32 = if (hw_va != 0) 1 else C.n_q;
-                        try self.submit(accum_k, .{ gx, gy, 1 }, .{ 32, 1, 1 }, &sa);
+            if (!sliding and r.d1_mode != 0) {
+                const da = abi.Hix2Lfm3D1AttnArgs{
+                    .q_va = self.qo + row * qd * 2,
+                    .k_cache_va = r.st.k_cache[li],
+                    .v_cache_va = r.st.v_cache[li],
+                    .gate_va = self.gate + row * C.n_q * 2,
+                    .out_va = self.ao + row * qd * 2,
+                    .block_table_va = r.st.block_table,
+                    .partial_va = self.attn_partial,
+                    .page_size = page_size,
+                    .start_pos = r.start_pos,
+                    .n_q = C.n_q,
+                    .n_kv = C.n_kv,
+                    .head_dim = C.head_dim,
+                    .window = 0,
+                    .m_tokens = r.rows,
+                    .n_splits = 0,
+                    .desc_va = 0,
+                    .layer = 0,
+                    .pad = 0,
+                    .groups_va = r.d1_groups_va,
+                    .state_len = r.d1_state_len,
+                    .mode = r.d1_mode,
+                };
+                try launchAttnD1Impl(self.device, self.q, self.k, da, null, lfm3_pipe);
+            } else {
+                const aa = abi.Hix2Lfm3AttnArgs{
+                    .q_va = self.qo + row * qd * 2,
+                    .k_cache_va = r.st.k_cache[li],
+                    .v_cache_va = r.st.v_cache[li],
+                    .gate_va = self.gate + row * C.n_q * 2,
+                    .out_va = self.ao + row * qd * 2,
+                    .block_table_va = r.st.block_table,
+                    .page_size = page_size,
+                    .start_pos = r.start_pos,
+                    .n_q = C.n_q,
+                    .n_kv = C.n_kv,
+                    .head_dim = C.head_dim,
+                    .window = if (sliding) C.sliding_window else 0,
+                    .m_tokens = r.rows,
+                    .n_splits = 0,
+                    .partial_va = self.attn_partial,
+                    .desc_va = 0,
+                    .layer = 0,
+                    .pad = if (sliding) r.st.swa_page_mask else 0,
+                };
+                try launchAttnImpl(self.device, self.q, self.k, aa, null, lfm3_pipe, self.active_graph);
+                if (self.spotlight) |sp| {
+                    if (C.kinds[li] == .full_attn and sp.layer_active[li]) {
+                        const r_start = r.start_pos;
+                        const r_end = r.start_pos + r.rows;
+                        const ov_start = @max(r_start, sp.query_start);
+                        const ov_end = @min(r_end, sp.query_end);
+                        if (ov_end > ov_start) {
+                            const lse_k = self.k.spotlight_lse orelse return error.SpotlightNotSupported;
+                            const accum_k = self.k.spotlight_accum orelse return error.SpotlightNotSupported;
+                            const q_m = ov_end - ov_start;
+                            const q_local_row = row + (ov_start - r_start);
+                            const hw_va = if (sp.per_head) 0 else sp.layer_head_w_va[li];
+                            const inv_t_va = sp.layer_head_inv_temp_va[li];
+                            const out_va = if (sp.per_head)
+                                sp.out_scores_va + @as(u64, sp.layer_full_idx[li]) * C.n_q * sp.ctx_len * 4
+                            else
+                                sp.out_scores_va;
+                            const sa = abi.Hix2Lfm3SpotlightArgs{
+                                .q_va = self.qo + q_local_row * qd * 2,
+                                .k_cache_va = r.st.k_cache[li],
+                                .block_table_va = r.st.block_table,
+                                .lse_va = sp.lse_va,
+                                .head_weights_va = hw_va,
+                                .head_inv_temps_va = inv_t_va,
+                                .out_scores_va = out_va,
+                                .page_size = page_size,
+                                .n_q = C.n_q,
+                                .n_kv = C.n_kv,
+                                .head_dim = C.head_dim,
+                                .q_m = q_m,
+                                .q_pos_start = ov_start,
+                                .ctx_start = sp.ctx_start,
+                                .ctx_len = sp.ctx_len,
+                                .inv_q_total = sp.inv_q_total,
+                                .pad = 0,
+                            };
+                            try self.submit(lse_k, .{ q_m, C.n_q, 1 }, .{ 32, 1, 1 }, &sa);
+                            const gx: u32 = (sp.ctx_len + 31) / 32;
+                            const gy: u32 = if (hw_va != 0) 1 else C.n_q;
+                            try self.submit(accum_k, .{ gx, gy, 1 }, .{ 32, 1, 1 }, &sa);
+                        }
                     }
                 }
             }
@@ -1675,13 +1747,15 @@ pub const Runner = struct {
         var all_decode = refs.len >= 2 and refs.len <= @min(self.max_batch, 16);
         var all_rows_one = refs.len >= 1 and refs.len <= @min(self.max_batch, abi.HIX2_LFM3_MEGA_MAX_B);
         var has_decode_ref = false;
+        var has_d1 = false;
         for (refs) |r| {
             m += r.rows;
             if ((!r.is_decode or r.rows > 1) and r.st.swa_page_mask != 0 and r.rows > maxSafeSwaChunk(r.start_pos)) {
                 return error.Unsupported;
             }
             if (r.is_decode) has_decode_ref = true;
-            if (r.rows != 1) {
+            if (r.d1_mode != 0) has_d1 = true;
+            if (r.rows != 1 or r.d1_mode != 0) {
                 all_decode = false;
                 all_rows_one = false;
             }
@@ -1734,8 +1808,8 @@ pub const Runner = struct {
             return;
         }
 
-        const is_decode_step = (obs == null) and all_rows_one and has_decode_ref;
-        const use_graph = (obs == null) and (refs.len == 1 and refs[0].rows == 1) and !a8_on and self.spotlight == null;
+        const is_decode_step = (obs == null) and all_rows_one and has_decode_ref and !has_d1;
+        const use_graph = (obs == null) and !has_d1 and (refs.len == 1 and refs[0].rows == 1) and !a8_on and self.spotlight == null;
         const sink_mode: aql_graph.GraphCaptureMode = if (self.enforce_zero_eager_decode)
             .strict_zero_eager
         else
@@ -2023,6 +2097,15 @@ pub const Runner = struct {
         try self.device.copyH2D(arena.buf, @intCast(self.ids - arena.buf.va), std.mem.sliceAsBytes(ids));
         const a = abi.Hix2Lfm3EmbedArgs{ .embed_va = self.w.embed.va, .ids_va = self.ids, .out_va = h, .hidden = C.hidden, .m_tokens = @intCast(ids.len) };
         try self.submit(self.k.embed_gather, .{ @intCast(ids.len), 1, 1 }, .{ 256, 1, 1 }, &a);
+    }
+
+    /// Gathers arbitrary `row_indices` from `[?, hidden]` `src_va` into `out_va` ([row_indices.len, hidden] f16).
+    pub fn gatherRows(self: *Runner, arena: *arena_mod.VramArena, src_va: u64, row_indices: []const u32, out_va: u64) !void {
+        if (row_indices.len == 0) return;
+        std.debug.assert(row_indices.len <= self.max_m);
+        try self.device.copyH2D(arena.buf, @intCast(self.ids - arena.buf.va), std.mem.sliceAsBytes(row_indices));
+        const a = abi.Hix2Lfm3EmbedArgs{ .embed_va = src_va, .ids_va = self.ids, .out_va = out_va, .hidden = C.hidden, .m_tokens = @intCast(row_indices.len) };
+        try self.submit(self.k.embed_gather, .{ @intCast(row_indices.len), 1, 1 }, .{ 256, 1, 1 }, &a);
     }
 
     /// Queued `out = embedding_norm(h)` without trailing sync.

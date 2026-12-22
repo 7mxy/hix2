@@ -71,6 +71,8 @@ pub const CpuKernelId = enum(u64) {
     lfm3_attn_split_f16,
     lfm3_attn_combine_f16,
     lfm3_attn_tiled_f16,
+    lfm3_attn_d1_f16,
+    lfm3_attn_d1_split_f16,
     // lfm3_vision
     lfm3_vconv_f16,
     lfm3_vqk_prep_f16,
@@ -133,6 +135,8 @@ const kernel_map = std.StaticStringMap(CpuKernelId).initComptime(.{
     .{ "hix2_lfm3_attn_combine_f16", .lfm3_attn_combine_f16 },
     .{ "hix2_lfm3_attn_tiled_f16", .lfm3_attn_tiled_f16 },
     .{ "hix2_lfm3_attn_tiled_split_f16", .lfm3_attn_split_f16 },
+    .{ "hix2_lfm3_attn_d1_f16", .lfm3_attn_d1_f16 },
+    .{ "hix2_lfm3_attn_d1_split_f16", .lfm3_attn_d1_split_f16 },
     .{ "hix2_lfm3_vconv_f16", .lfm3_vconv_f16 },
     .{ "hix2_lfm3_vqk_prep_f16", .lfm3_vqk_prep_f16 },
     .{ "hix2_lfm3_vattn_f16", .lfm3_vattn_f16 },
@@ -835,6 +839,14 @@ pub const CpuHal = struct {
             .lfm3_attn_tiled_f16 => {
                 const a = try readArgs(abi.Hix2Lfm3AttnArgs, ka);
                 try self.opLfm3AttnTiled(a);
+            },
+            .lfm3_attn_d1_f16 => {
+                const a = try readArgs(abi.Hix2Lfm3D1AttnArgs, ka);
+                try self.opLfm3AttnD1(a, false);
+            },
+            .lfm3_attn_d1_split_f16 => {
+                const a = try readArgs(abi.Hix2Lfm3D1AttnArgs, ka);
+                try self.opLfm3AttnD1(a, true);
             },
             .lfm3_vconv_f16 => {
                 const a = try readArgs(abi.Hix2Lfm3VConvArgs, ka);
@@ -2081,6 +2093,177 @@ pub const CpuHal = struct {
                     const op = c.out + th * hd;
                     for (0..hd) |d| {
                         op[d] = f32ToF16Bits(roundF16(acc[d] / stats.l) * sg);
+                    }
+                }
+            }
+        }.work);
+    }
+
+    inline fn d1MaskValid(
+        mode: u32,
+        state_len: u32,
+        pos: u32,
+        kp: u32,
+        q_grp: i32,
+        groups: ?[*]const i32,
+    ) bool {
+        if (mode == abi.HIX2_LFM3_D1_MASK_PROMPT) return true;
+        if (mode == abi.HIX2_LFM3_D1_MASK_SET) {
+            if (pos < state_len or kp < state_len) return true;
+            const kg: i32 = if (groups) |gs| gs[kp] else 0;
+            return q_grp > 0 and q_grp == kg;
+        }
+        return (kp <= pos) or (pos < state_len and kp < state_len);
+    }
+
+    fn evalPagedGqaD1Chunk(
+        vt: *const cpu_isa.KernelVTable,
+        q_ptr: [*]const u16,
+        k_cache: [*]const u16,
+        v_cache: [*]const u16,
+        bt: [*]const i32,
+        page_size: u32,
+        n_kv: usize,
+        kvh: usize,
+        hd: usize,
+        c0: u32,
+        c1: u32,
+        mode: u32,
+        state_len: u32,
+        pos: u32,
+        q_grp: i32,
+        groups: ?[*]const i32,
+        out_acc: []f32,
+    ) GqaChunkStats {
+        @memset(out_acc, 0.0);
+        if (c0 >= c1) return .{ .m = -std.math.inf(f32), .l = 0.0 };
+        const scale: f32 = 1.0 / @sqrt(@as(f32, @floatFromInt(hd)));
+        var scores: [4096]f32 = undefined;
+        var m_max: f32 = -std.math.inf(f32);
+        var l_sum: f32 = 0.0;
+        var tile_start: u32 = c0;
+        while (tile_start < c1) {
+            const tile_n: usize = @min(@as(usize, c1 - tile_start), scores.len);
+            var tile_max: f32 = -std.math.inf(f32);
+            for (0..tile_n) |ki| {
+                const p: u32 = tile_start + @as(u32, @intCast(ki));
+                if (!d1MaskValid(mode, state_len, pos, p, q_grp, groups)) {
+                    scores[ki] = -std.math.inf(f32);
+                    continue;
+                }
+                const base = (pagedSlot(bt, p, page_size, 0) * n_kv + kvh) * hd;
+                const sc = vt.dot_f16_f32(q_ptr, k_cache + base, hd) * scale;
+                scores[ki] = sc;
+                tile_max = @max(tile_max, sc);
+            }
+            const m_new = @max(m_max, tile_max);
+            if (m_new != -std.math.inf(f32)) {
+                if (l_sum > 0.0 and m_new > m_max) {
+                    const alpha = @exp(m_max - m_new);
+                    l_sum *= alpha;
+                    for (out_acc) |*ov| ov.* *= alpha;
+                }
+                for (0..tile_n) |ki| {
+                    if (scores[ki] == -std.math.inf(f32)) continue;
+                    const p: u32 = tile_start + @as(u32, @intCast(ki));
+                    const wt = @exp(scores[ki] - m_new);
+                    l_sum += wt;
+                    const base = (pagedSlot(bt, p, page_size, 0) * n_kv + kvh) * hd;
+                    vt.axpy_f16_to_f32(out_acc.ptr, v_cache + base, wt, hd);
+                }
+                m_max = m_new;
+            }
+            tile_start += @intCast(tile_n);
+        }
+        return .{ .m = m_max, .l = l_sum };
+    }
+
+    fn opLfm3AttnD1(self: *CpuHal, a: abi.Hix2Lfm3D1AttnArgs, is_split: bool) hal.Error!void {
+        if (a.m_tokens == 0 or a.n_q == 0) return;
+        if (a.head_dim > 256) return error.Unsupported;
+        const ns: u32 = if (is_split and a.n_splits > 0) a.n_splits else 1;
+        const total = @as(usize, a.m_tokens) * a.n_q * ns;
+        const Ctx = struct {
+            vt: *const cpu_isa.KernelVTable,
+            a: abi.Hix2Lfm3D1AttnArgs,
+            is_split: bool,
+            ns: u32,
+            q: [*]const u16,
+            kc: [*]const u16,
+            vc: [*]const u16,
+            gate: ?[*]const u16,
+            out: ?[*]u16,
+            partial: ?[*]f32,
+            bt: [*]const i32,
+            groups: ?[*]const i32,
+        };
+        const ctx = Ctx{
+            .vt = self.vt,
+            .a = a,
+            .is_split = is_split,
+            .ns = ns,
+            .q = ptrFromVa([*]const u16, a.q_va),
+            .kc = ptrFromVa([*]const u16, a.k_cache_va),
+            .vc = ptrFromVa([*]const u16, a.v_cache_va),
+            .gate = optPtrFromVa([*]const u16, a.gate_va),
+            .out = optPtrFromVa([*]u16, a.out_va),
+            .partial = optPtrFromVa([*]f32, a.partial_va),
+            .bt = ptrFromVa([*]const i32, a.block_table_va),
+            .groups = optPtrFromVa([*]const i32, a.groups_va),
+        };
+        self.pool.parallelFor(total, 1, ctx, struct {
+            fn work(c: Ctx, start: usize, end: usize) void {
+                const hd: usize = c.a.head_dim;
+                const n_q: usize = c.a.n_q;
+                const n_kv: usize = c.a.n_kv;
+                const group = n_q / n_kv;
+                const total_keys: u32 = c.a.start_pos + c.a.m_tokens;
+                var acc: [256]f32 = undefined;
+
+                for (start..end) |idx| {
+                    const split: u32 = @intCast(idx % c.ns);
+                    const th = idx / c.ns;
+                    const h = th % n_q;
+                    const t: u32 = @intCast(th / n_q);
+                    const kvh = h / group;
+                    const pos = c.a.start_pos + t;
+                    const c0: u32 = if (c.is_split) @intCast((@as(u64, total_keys) * split) / c.ns) else 0;
+                    const c1: u32 = if (c.is_split) @intCast((@as(u64, total_keys) * (split + 1)) / c.ns) else total_keys;
+                    const q_grp: i32 = if (c.a.mode == abi.HIX2_LFM3_D1_MASK_SET and pos >= c.a.state_len)
+                        (if (c.groups) |gs| gs[pos] else 0)
+                    else
+                        0;
+                    const stats = evalPagedGqaD1Chunk(
+                        c.vt,
+                        c.q + th * hd,
+                        c.kc,
+                        c.vc,
+                        c.bt,
+                        c.a.page_size,
+                        n_kv,
+                        kvh,
+                        hd,
+                        c0,
+                        c1,
+                        c.a.mode,
+                        c.a.state_len,
+                        pos,
+                        q_grp,
+                        c.groups,
+                        acc[0..hd],
+                    );
+                    if (c.is_split) {
+                        const po = c.partial.? + (th * c.ns + split) * (hd + 2);
+                        po[0] = stats.m;
+                        po[1] = stats.l;
+                        @memcpy(po[2 .. 2 + hd], acc[0..hd]);
+                    } else {
+                        const inv_l: f32 = if (stats.l > 0.0) (1.0 / stats.l) else 0.0;
+                        const sg = sigmoidF16(f16ToF32(c.gate.?[th]));
+                        const op = c.out.? + th * hd;
+                        for (0..hd) |d| {
+                            op[d] = f32ToF16Bits(roundF16(acc[d] * inv_l) * sg);
+                        }
                     }
                 }
             }

@@ -452,12 +452,36 @@ kernel void hix2_lfm3_attn_combine_f16(
     }
 }
 
-// Tiled prefill attention: grid=(ceil(M/BQ), n_kv), block=(128), head_dim==128, BQ=32/(n_q/n_kv).
+// Tiled prefill attention: grid=(ceil(M/BQ), n_kv, n_splits), block=(128), head_dim==128, BQ=32/(n_q/n_kv).
 // Uses 28,288 B TG memory (within 32 KiB Apple Silicon limit) and 4-lane SIMDgroup shuffles per row.
-kernel void hix2_lfm3_attn_tiled_f16(
-    constant Hix2Lfm3AttnArgs& a [[buffer(0)]],
-    uint3 gid [[threadgroup_position_in_grid]],
-    uint3 lid [[thread_position_in_threadgroup]]) {
+static inline bool lfm3_d1_valid(
+    uint32_t mode,
+    uint32_t state_len,
+    uint32_t pos,
+    uint32_t kp,
+    int32_t q_grp,
+    int32_t k_grp) {
+    if (mode == HIX2_LFM3_D1_MASK_PROMPT) return true;
+    if (mode == HIX2_LFM3_D1_MASK_SET) {
+        return (pos < state_len) || (kp < state_len) || (q_grp > 0 && q_grp == k_grp);
+    }
+    return (kp <= pos) || (pos < state_len && kp < state_len);
+}
+
+static inline void lfm3_attn_tiled_core(
+    constant Hix2Lfm3AttnArgs& a,
+    uint3 gid,
+    uint3 lid,
+    bool SplitK,
+    bool D1Mask,
+    uint64_t groups_va,
+    uint32_t state_len,
+    uint32_t d1_mode,
+    threadgroup uint16_t* Qs,
+    threadgroup uint16_t* Ks,
+    threadgroup uint16_t* Vt,
+    threadgroup uint16_t* Ps,
+    threadgroup int32_t* Kgrp) {
     constexpr uint32_t kTRows = 32u;
     constexpr uint32_t kTKeys = 32u;
     constexpr uint32_t kTHd = 128u;
@@ -471,6 +495,7 @@ kernel void hix2_lfm3_attn_tiled_f16(
     device const uint16_t* gate = reinterpret_cast<device const uint16_t*>(a.gate_va);
     device uint16_t* out = reinterpret_cast<device uint16_t*>(a.out_va);
     device const int32_t* block_table = reinterpret_cast<device const int32_t*>(a.block_table_va);
+    device const int32_t* groups = reinterpret_cast<device const int32_t*>(groups_va);
     const uint32_t page_size = a.page_size, start_pos = a.start_pos, n_q = a.n_q, n_kv = a.n_kv;
     const uint32_t window = a.window, M = a.m_tokens;
     const uint32_t G = n_q / n_kv;
@@ -484,12 +509,8 @@ kernel void hix2_lfm3_attn_tiled_f16(
     const bool row_ok = tok < M;
     const uint32_t pos = start_pos + tok;
     const uint32_t row_lo = (window != 0u && pos + 1u > window) ? pos + 1u - window : 0u;
+    const int32_t q_grp = (D1Mask && d1_mode == HIX2_LFM3_D1_MASK_SET && row_ok && pos >= state_len) ? groups[pos] : 0;
     const float scale = rsqrt(float(kTHd));
-
-    threadgroup uint16_t Qs[kTRows * kQKStride];
-    threadgroup uint16_t Ks[kTKeys * kQKStride];
-    threadgroup uint16_t Vt[kTHd * kVtStride];
-    threadgroup uint16_t Ps[kTRows * kPStride];
 
     for (uint32_t c = tid; c < kTRows * 16u; c += 128u) {
         const uint32_t row = c >> 4, ch = c & 15u;
@@ -502,14 +523,19 @@ kernel void hix2_lfm3_attn_tiled_f16(
 
     const uint32_t first_pos = start_pos + t0;
     const uint32_t last_tok = min(t0 + BQ, M) - 1u;
-    const uint32_t kv_hi = start_pos + last_tok;
-    const uint32_t kv_lo = (window != 0u && first_pos + 1u > window) ? first_pos + 1u - window : 0u;
+    const uint32_t kv_hi = D1Mask ? (start_pos + M - 1u) : (start_pos + last_tok);
+    const uint32_t kv_lo = D1Mask ? 0u : ((window != 0u && first_pos + 1u > window) ? first_pos + 1u - window : 0u);
+    const uint32_t ns = SplitK ? (a.n_splits > 0u ? a.n_splits : 1u) : 1u;
+    const uint32_t split = SplitK ? gid.z : 0u;
+    const uint32_t total_keys = kv_hi + 1u - kv_lo;
+    const uint32_t c0 = SplitK ? (kv_lo + uint32_t((uint64_t(total_keys) * split) / ns)) : kv_lo;
+    const uint32_t c1 = SplitK ? (kv_lo + uint32_t((uint64_t(total_keys) * (split + 1u)) / ns)) : (kv_hi + 1u);
 
     float acc[32];
     for (int j = 0; j < 32; ++j) acc[j] = 0.0f;
     float m_run = -INFINITY, l_run = 0.0f;
 
-    for (uint32_t tile0 = kv_lo; tile0 <= kv_hi; tile0 += kTKeys) {
+    for (uint32_t tile0 = c0; tile0 < c1; tile0 += kTKeys) {
         threadgroup_barrier(mem_flags::mem_threadgroup);
         for (uint32_t c = tid; c < kTKeys * 16u; c += 128u) {
             const uint32_t key = c >> 4, ch = c & 15u;
@@ -527,6 +553,10 @@ kernel void hix2_lfm3_attn_tiled_f16(
                 Vt[(ch * 8u + 2u * i + 1u) * kVtStride + key] = uint16_t(w >> 16);
             }
         }
+        if (D1Mask && d1_mode == HIX2_LFM3_D1_MASK_SET && Kgrp != nullptr && tid < kTKeys) {
+            const uint32_t kp = tile0 + tid;
+            Kgrp[tid] = (kp < c1 && kp >= state_len) ? groups[kp] : 0;
+        }
         threadgroup_barrier(mem_flags::mem_threadgroup);
 
         float s[8];
@@ -541,7 +571,10 @@ kernel void hix2_lfm3_attn_tiled_f16(
         float mx = -INFINITY;
         for (uint32_t j = 0u; j < 8u; ++j) {
             const uint32_t kp = tile0 + g + 4u * j;
-            const bool valid = row_ok && kp <= pos && kp >= row_lo;
+            const bool mask_ok = D1Mask
+                ? lfm3_d1_valid(d1_mode, state_len, pos, kp, q_grp, Kgrp != nullptr ? Kgrp[g + 4u * j] : 0)
+                : (kp <= pos && kp >= row_lo);
+            const bool valid = row_ok && kp < c1 && mask_ok;
             s[j] = valid ? s[j] * scale : -INFINITY;
             mx = max(mx, s[j]);
         }
@@ -573,12 +606,71 @@ kernel void hix2_lfm3_attn_tiled_f16(
     }
 
     if (!row_ok) return;
-    const float gl = hix2_h_bits2f(gate[uint64_t(tok) * n_q + head]);
-    const float sg = hix2_round_f16_f(1.0f / (1.0f + exp2(-gl * HIX2_LOG2E)));
-    device uint16_t* op = out + (uint64_t(tok) * n_q + head) * kTHd;
-    for (uint32_t j = 0u; j < 32u; ++j) {
-        op[g + 4u * j] = hix2_f2h_bits(hix2_round_f16_f(acc[j] / l_run) * sg);
+    if (SplitK) {
+        device float* partial = reinterpret_cast<device float*>(a.partial_va);
+        device float* po = partial + ((uint64_t(tok) * n_q + head) * ns + split) * (kTHd + 2u);
+        if (g == 0u) {
+            po[0] = m_run;
+            po[1] = l_run;
+        }
+        for (uint32_t j = 0u; j < 32u; ++j) po[2u + g + 4u * j] = acc[j];
+    } else {
+        const float inv_l = (l_run > 0.0f) ? (1.0f / l_run) : 0.0f;
+        const float gl = hix2_h_bits2f(gate[uint64_t(tok) * n_q + head]);
+        const float sg = hix2_round_f16_f(1.0f / (1.0f + exp2(-gl * HIX2_LOG2E)));
+        device uint16_t* op = out + (uint64_t(tok) * n_q + head) * kTHd;
+        for (uint32_t j = 0u; j < 32u; ++j) {
+            op[g + 4u * j] = hix2_f2h_bits(hix2_round_f16_f(acc[j] * inv_l) * sg);
+        }
     }
+}
+
+kernel void hix2_lfm3_attn_tiled_f16(
+    constant Hix2Lfm3AttnArgs& a [[buffer(0)]],
+    uint3 gid [[threadgroup_position_in_grid]],
+    uint3 lid [[thread_position_in_threadgroup]]) {
+    threadgroup uint16_t Qs[32u * 136u];
+    threadgroup uint16_t Ks[32u * 136u];
+    threadgroup uint16_t Vt[128u * 34u];
+    threadgroup uint16_t Ps[32u * 34u];
+    lfm3_attn_tiled_core(a, gid, lid, false, false, 0ull, 0u, 0u, Qs, Ks, Vt, Ps, nullptr);
+}
+
+kernel void hix2_lfm3_attn_tiled_split_f16(
+    constant Hix2Lfm3AttnArgs& a [[buffer(0)]],
+    uint3 gid [[threadgroup_position_in_grid]],
+    uint3 lid [[thread_position_in_threadgroup]]) {
+    threadgroup uint16_t Qs[32u * 136u];
+    threadgroup uint16_t Ks[32u * 136u];
+    threadgroup uint16_t Vt[128u * 34u];
+    threadgroup uint16_t Ps[32u * 34u];
+    lfm3_attn_tiled_core(a, gid, lid, true, false, 0ull, 0u, 0u, Qs, Ks, Vt, Ps, nullptr);
+}
+
+kernel void hix2_lfm3_attn_d1_f16(
+    constant Hix2Lfm3D1AttnArgs& d1 [[buffer(0)]],
+    uint3 gid [[threadgroup_position_in_grid]],
+    uint3 lid [[thread_position_in_threadgroup]]) {
+    threadgroup uint16_t Qs[32u * 136u];
+    threadgroup uint16_t Ks[32u * 136u];
+    threadgroup uint16_t Vt[128u * 34u];
+    threadgroup uint16_t Ps[32u * 34u];
+    threadgroup int32_t Kgrp[32u];
+    constant Hix2Lfm3AttnArgs& base = *reinterpret_cast<constant const Hix2Lfm3AttnArgs*>(&d1);
+    lfm3_attn_tiled_core(base, gid, lid, false, true, d1.groups_va, d1.state_len, d1.mode, Qs, Ks, Vt, Ps, Kgrp);
+}
+
+kernel void hix2_lfm3_attn_d1_split_f16(
+    constant Hix2Lfm3D1AttnArgs& d1 [[buffer(0)]],
+    uint3 gid [[threadgroup_position_in_grid]],
+    uint3 lid [[thread_position_in_threadgroup]]) {
+    threadgroup uint16_t Qs[32u * 136u];
+    threadgroup uint16_t Ks[32u * 136u];
+    threadgroup uint16_t Vt[128u * 34u];
+    threadgroup uint16_t Ps[32u * 34u];
+    threadgroup int32_t Kgrp[32u];
+    constant Hix2Lfm3AttnArgs& base = *reinterpret_cast<constant const Hix2Lfm3AttnArgs*>(&d1);
+    lfm3_attn_tiled_core(base, gid, lid, true, true, d1.groups_va, d1.state_len, d1.mode, Qs, Ks, Vt, Ps, Kgrp);
 }
 
 // Fused LFM3 Prefill MLP Up+Gate+SwiGLU GEMM:

@@ -38,6 +38,14 @@ pub const ModelInfo = struct {
     moe_topk_active: u32 = 0,
     moe_topk_trained: u32 = 0,
     moe_token_alpha_active: bool = false,
+    is_d1: bool = false,
+    d1_attention: model_config.D1AttentionKind = .causal,
+    d1_set_size: u32 = 4,
+    d1_codes: u32 = 1,
+    d1_numbers: bool = false,
+    d1_vision_max_pixels: u32 = 1024 * 1024,
+    d1_box_edges: model_config.D1BoxEdges = .median,
+    d1_prompt: u32 = 1,
 };
 
 pub const TokenDelta = struct {
@@ -90,6 +98,7 @@ pub const EngineBackend = struct {
             allocator: std.mem.Allocator,
             req: SpotlightRequest,
         ) anyerror!SpotlightResult = null,
+        runDecisions: ?*const fn (ptr: *anyopaque, allocator: std.mem.Allocator, tok: ?*const anyopaque, body: []const u8) anyerror![]u8 = null,
     };
 
     pub fn enqueue(
@@ -154,6 +163,11 @@ pub const EngineBackend = struct {
         return f(self.ptr, allocator, req);
     }
 
+    pub fn runDecisions(self: EngineBackend, allocator: std.mem.Allocator, tok: ?*const anyopaque, body: []const u8) ![]u8 {
+        const f = self.vtable.runDecisions orelse return error.UnsupportedOperation;
+        return f(self.ptr, allocator, tok, body);
+    }
+
     /// Generates an `EngineBackend` vtable shim for any engine type `T` implementing
     /// `enqueue`, `cancelRequest`, `step`, `takeDeltas`, `hasActiveWork`,
     /// `snapshotMetrics`, `modelInfo`, and `clearRadixCache` (plus optional profiling hooks).
@@ -201,6 +215,12 @@ pub const EngineBackend = struct {
             fn sSpotlightScore(p: *anyopaque, allocator: std.mem.Allocator, req: SpotlightRequest) anyerror!SpotlightResult {
                 return @as(*T, @ptrCast(@alignCast(p))).spotlightScore(allocator, req);
             }
+            fn sRunDecisions(p: *anyopaque, allocator: std.mem.Allocator, tok: ?*const anyopaque, body: []const u8) anyerror![]u8 {
+                if (comptime @hasDecl(T, "runDecisions")) {
+                    return @as(*T, @ptrCast(@alignCast(p))).runDecisions(allocator, tok, body);
+                }
+                return error.UnsupportedOperation;
+            }
             const vtable = VTable{
                 .enqueue = sEnqueue,
                 .cancelRequest = sCancelRequest,
@@ -214,6 +234,7 @@ pub const EngineBackend = struct {
                 .profSessionOpaque = sProfSessionOpaque,
                 .supportsSpotlight = if (@hasDecl(T, "supportsSpotlight")) sSupportsSpotlight else null,
                 .spotlightScore = if (@hasDecl(T, "spotlightScore")) sSpotlightScore else null,
+                .runDecisions = sRunDecisions,
             };
         };
         return .{ .ptr = ptr, .vtable = &Shim.vtable };

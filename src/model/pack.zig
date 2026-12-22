@@ -190,7 +190,7 @@ pub fn packCheckpointAtomic(
     return switch (cfgs.mc.arch) {
         .inkling2_loop => inkling2_pack.packInkling2CheckpointAtomic(allocator, model_dir, out_pack_path, out),
         .qwen4_moe => qwen4_pack.packQwen4CheckpointAtomic(allocator, model_dir, out_pack_path, out),
-        .lfm3_omni, .lfm3 => lfm3_pack.packLfm3CheckpointAtomic(allocator, model_dir, out_pack_path, out),
+        .lfm3_omni, .lfm3_vl, .lfm3 => lfm3_pack.packLfm3CheckpointAtomic(allocator, model_dir, out_pack_path, out),
         .mistral5 => mistral5_pack.packMistral5CheckpointAtomic(allocator, model_dir, out_pack_path, out),
         .deepseek41 => deepseek41_pack.packDeepSeek41CheckpointAtomic(allocator, model_dir, out_pack_path, out),
         .muse_glimmer, .modernbert => error.UnsupportedModelArchitecture,

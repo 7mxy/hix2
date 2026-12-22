@@ -19,11 +19,25 @@ pub const BpwTier = struct {
 };
 
 /// Canonical quantizer target points and their codecs:
-/// 2.5 -> u24_tri_k2p5, 2.75 -> u24_tri_f1_k2p75_d4, 3.0 -> u24_tri_k3.
+/// 2.5 -> u24_tri_k2p5, 2.75 -> u24_tri_f1_k2p75_d4,
+/// 3.0 -> u24_tri_f1_k3_d3.
 pub const BPW_TIERS = [_]BpwTier{
+    .{ .bpw_x100 = 200, .codec_id = 1 },
+    .{ .bpw_x100 = 225, .codec_id = 33 },
     .{ .bpw_x100 = 250, .codec_id = 2 },
     .{ .bpw_x100 = 275, .codec_id = 5 },
-    .{ .bpw_x100 = 300, .codec_id = 8 },
+    .{ .bpw_x100 = 300, .codec_id = 6 },
+    .{ .bpw_x100 = 325, .codec_id = 17 },
+    .{ .bpw_x100 = 350, .codec_id = 38 },
+    .{ .bpw_x100 = 375, .codec_id = 18 },
+    .{ .bpw_x100 = 400, .codec_id = 9 },
+    .{ .bpw_x100 = 425, .codec_id = 10 },
+    .{ .bpw_x100 = 450, .codec_id = 34 },
+    .{ .bpw_x100 = 475, .codec_id = 35 },
+    .{ .bpw_x100 = 500, .codec_id = 24 },
+    .{ .bpw_x100 = 525, .codec_id = 26 },
+    .{ .bpw_x100 = 600, .codec_id = 28 },
+    .{ .bpw_x100 = 800, .codec_id = 23 },
 };
 
 pub fn codecById(code_id: u8) !CodecSpec {
@@ -93,7 +107,7 @@ fn absDiff(a: u16, b: u16) u16 {
     return if (a > b) a - b else b - a;
 }
 
-/// Nearest codec across all 33 normative `CODES_V6` entries, not only the
+/// Nearest codec across all 39 normative `CODES_V6` entries, not only the
 /// canonical quantizer target tiers. Ties prefer the lower `code_id`.
 pub fn nearestCodecForBpwX100(bpw_x100: u16) CodecSpec {
     var best = v6.CODES_V6[0];
@@ -275,14 +289,16 @@ pub fn requireWritableText(text: []const u8) !Profile {
 }
 
 test "codec lookup and bpw selection" {
-    try std.testing.expectEqual(@as(usize, 33), CODEC_COUNT);
+    try std.testing.expectEqual(@as(usize, 39), CODEC_COUNT);
     for (v6.CODES_V6, 0..) |spec, i| {
         try std.testing.expectEqual(@as(u8, @intCast(i)), spec.code_id);
         try std.testing.expectEqual(spec, try codecById(spec.code_id));
         try std.testing.expectEqual(spec, try codecByName(spec.name));
         try std.testing.expectEqual(@as(?u8, spec.code_id), codecIdByName(spec.name));
     }
-    try std.testing.expectError(error.UnknownHi2V6CodeId, codecById(33));
+    try std.testing.expectError(error.UnknownHi2V6CodeId, codecById(39));
+    try std.testing.expectEqualStrings("u24_tri_k2p25", (try codecById(33)).name);
+    try std.testing.expectEqualStrings("u24_p3sum_k3p5", (try codecById(38)).name);
     try std.testing.expectEqual(@as(?CodecSpec, null), codecByIdOrNull(255));
     try std.testing.expectError(error.UnknownHi2V6CodecName, codecByName("nope_codec"));
     try std.testing.expectEqual(@as(?CodecSpec, null), codecByNameOrNull("nope_codec"));
@@ -290,9 +306,11 @@ test "codec lookup and bpw selection" {
     try std.testing.expectEqual(@as(u8, 9), (try codecByName("u24_tri_f2_k4_d2")).code_id);
     try std.testing.expectEqualStrings("plain8", (try codecById(23)).name);
 
+    try std.testing.expectEqual(@as(u8, 33), try codecIdForBpwExact(2.25));
     try std.testing.expectEqual(@as(u8, 2), try codecIdForBpwExact(2.5));
     try std.testing.expectEqual(@as(u8, 5), try codecIdForBpwExact(2.75));
-    try std.testing.expectEqual(@as(u8, 8), try codecIdForBpwExact(3.0));
+    try std.testing.expectEqual(@as(u8, 6), try codecIdForBpwExact(3.0));
+    try std.testing.expectEqual(@as(u8, 38), try codecIdForBpwExact(3.5));
     try std.testing.expectError(error.UnsupportedTargetBpw, codecIdForBpwExact(2.6));
     try std.testing.expectError(error.InvalidTargetBpw, codecIdForBpwExact(0.0));
     try std.testing.expectError(error.InvalidTargetBpw, codecIdForBpwExact(std.math.nan(f64)));
@@ -302,10 +320,10 @@ test "codec lookup and bpw selection" {
     try std.testing.expectEqual(@as(u8, 2), try codecIdForBpw(2.6));
     try std.testing.expectEqual(@as(u8, 2), try codecIdForBpw(2.625));
     try std.testing.expectEqual(@as(u8, 5), try codecIdForBpw(2.65));
-    try std.testing.expectEqual(@as(u8, 8), try codecIdForBpw(2.9));
+    try std.testing.expectEqual(@as(u8, 6), try codecIdForBpw(2.9));
     try std.testing.expectEqualStrings("u24_tri_k2p5", (try codecForBpw(2.5)).name);
     try std.testing.expectEqualStrings("u24_tri_f1_k2p75_d4", (try codecForBpwExact(2.75)).name);
-    try std.testing.expectEqualStrings("u24_tri_k3", (try codecForBpw(3.0)).name);
+    try std.testing.expectEqualStrings("u24_tri_f1_k3_d3", (try codecForBpw(3.0)).name);
     try std.testing.expectError(error.InvalidTargetBpw, codecForBpw(-1.0));
 
     // Nearest over the full registry tie-breaks to the lowest code_id.

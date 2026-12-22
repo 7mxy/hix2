@@ -115,6 +115,30 @@ void hix2_mistral5_wide_embed_init_f16(Hix2Mistral5WideEmbedArgs args) {
     }
 }
 
+// Grid: (m_tokens, ceil(hidden_size / 256), 1), Block: (256)
+extern "C" __global__ __launch_bounds__(256)
+void hix2_mistral5_wide_embed_init_i8(Hix2Mistral5WideEmbedI8Args args) {
+    const uint32_t t = static_cast<uint32_t>(blockIdx.x);
+    const uint32_t d = static_cast<uint32_t>(blockIdx.y) * 256u + static_cast<uint32_t>(threadIdx.x);
+    if (t >= args.m_tokens || d >= args.hidden_size) return;
+
+    uint16_t v = 0u;
+    const uint32_t tok = reinterpret_cast<G_CPTR(uint32_t)>(args.tokens_va)[t];
+    const uint32_t local_tok = (args.vocab_count == 0u) ? tok : (tok - args.vocab_start);
+    const bool in_shard = (args.vocab_count == 0u) || (tok >= args.vocab_start && local_tok < args.vocab_count);
+    if (in_shard) {
+        const float sc = hix2_h_bits2f(reinterpret_cast<G_CPTR(uint16_t)>(args.row_scale_va)[local_tok]);
+        const float q = static_cast<float>(reinterpret_cast<G_CPTR(int8_t)>(args.row_i8_va)[
+            static_cast<uint64_t>(local_tok) * args.hidden_size + d]);
+        v = hix2_f2h_bits(q * sc);
+    }
+    G_PTR(uint16_t) dst = reinterpret_cast<G_PTR(uint16_t)>(args.streams_va) +
+                          static_cast<uint64_t>(t) * args.num_streams * args.hidden_size;
+    for (uint32_t s = 0u; s < args.num_streams; ++s) {
+        dst[static_cast<uint64_t>(s) * args.hidden_size + d] = v;
+    }
+}
+
 // Grid: (n_vis, (hidden_size + 255) / 256, 1), Block: (256)
 extern "C" __global__ __launch_bounds__(256)
 void hix2_mistral5_embed_inject_f16(Hix2Mistral5EmbedInjectArgs args) {

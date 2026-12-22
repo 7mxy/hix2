@@ -10,6 +10,7 @@ const arena_mod = @import("../../mem/arena.zig");
 const hix2pack = @import("../../loader/hix2pack.zig");
 const hi2_v6 = @import("../../loader/hi2_v6.zig");
 const hi2_blob = @import("../../loader/hi2_blob.zig");
+const vocab_head = @import("../../loader/vocab_head.zig");
 const model_config = @import("../../loader/model_config.zig");
 const cfgm = @import("config.zig");
 const dsa_kvstream = @import("dsa_kvstream.zig");
@@ -197,6 +198,49 @@ fn testWideResidualAndNorms(c: Ctx, out: anytype) !void {
     }
     try report(out, "mistral5_wide_read_rmsnorm", util.common.compareF16VsF64(got_xin, ref_xin), 3e-3);
     try report(out, "mistral5_wide_write", util.common.compareF16VsF64(got_st, ref_st), 3e-3);
+
+    // Verify wide_embed_init_i8 against FP64 row_i8 * row_scale(f16) across all streams.
+    {
+        const emb_i8 = try c.allocator.alloc(i8, V * H);
+        defer c.allocator.free(emb_i8);
+        const emb_sc = try c.allocator.alloc(u16, V);
+        defer c.allocator.free(emb_sc);
+        for (emb_i8, 0..) |*v, idx| {
+            const val: i32 = @as(i32, @intCast((idx * 37 + 13) % 201)) - 100;
+            v.* = @intCast(val);
+        }
+        util.common.fillSmallF16(emb_sc, 109, 0.02, 0.005);
+        const emb_i8_d = try c.arena.allocUpload(c.device, std.mem.sliceAsBytes(emb_i8), 128);
+        const emb_sc_d = try c.arena.allocUpload(c.device, std.mem.sliceAsBytes(emb_sc), 128);
+        const st_i8_d = try c.arena.alloc(M * S * H * 2, 128);
+        try launch(c, c.k.wide_embed_init_i8, .{ M, (H + 255) / 256, 1 }, .{ 256, 1, 1 }, abi.Hix2Mistral5WideEmbedI8Args{
+            .tokens_va = tok_d.va,
+            .row_i8_va = emb_i8_d.va,
+            .row_scale_va = emb_sc_d.va,
+            .streams_va = st_i8_d.va,
+            .m_tokens = M,
+            .hidden_size = H,
+            .num_streams = S,
+            .vocab_start = 0,
+            .vocab_count = V,
+            .pad = 0,
+        });
+        const got_st_i8 = try c.allocator.alloc(u16, M * S * H);
+        defer c.allocator.free(got_st_i8);
+        try c.arena.copyOut(c.device, std.mem.sliceAsBytes(got_st_i8), st_i8_d);
+        const ref_st_i8 = try c.allocator.alloc(f64, M * S * H);
+        defer c.allocator.free(ref_st_i8);
+        for (0..M) |t| {
+            const tid = toks[t];
+            const rsc = util.common.f16BitsToF64(emb_sc[tid]);
+            for (0..S) |s| {
+                for (0..H) |d| {
+                    ref_st_i8[(t * S + s) * H + d] = @as(f64, @floatFromInt(emb_i8[tid * H + d])) * rsc;
+                }
+            }
+        }
+        try report(out, "mistral5_wide_embed_init_i8", util.common.compareF16VsF64(got_st_i8, ref_st_i8), 2e-3);
+    }
 }
 
 fn testGdpConvAndStep(c: Ctx, out: anytype) !void {
@@ -1333,6 +1377,58 @@ fn testRouterAndMxfp4Moe(c: Ctx, out: anytype) !void {
     try report(out, "mistral5_mxfp4_moe_sort_gemv_act_reduce", util.common.compareF16VsF64(got_red, ref_red), 1e-2);
 }
 
+fn fillSyntheticHi2V6CidBlob(
+    allocator: std.mem.Allocator,
+    num_slices: u32,
+    rows: u32,
+    cols: u32,
+    cid: u8,
+    seed: u64,
+) ![]align(64) u8 {
+    if (cid == 23) return fillSyntheticPlain8Blob(allocator, num_slices, rows, cols, seed);
+    const spec = try hi2_v6.codeSpec(cid);
+    const n_rt: usize = rows / 16;
+    const n_kt: usize = cols / 16;
+    const n_tiles: usize = @as(usize, num_slices) * n_rt * n_kt;
+    const n_words: usize = spec.n_words;
+
+    const codes = try allocator.alloc(u32, n_tiles * n_words);
+    defer allocator.free(codes);
+    const tile_off = try allocator.alloc(u32, n_tiles + 1);
+    defer allocator.free(tile_off);
+    const tile_cid = try allocator.alloc(u8, n_tiles);
+    defer allocator.free(tile_cid);
+    const row_scale = try allocator.alloc(f32, @as(usize, num_slices) * rows);
+    defer allocator.free(row_scale);
+
+    var state = seed;
+    for (codes) |*cw| {
+        state = state *% 6364136223846793005 +% 1442695040888963407;
+        cw.* = @truncate(state >> 16);
+    }
+    for (0..n_tiles) |ti| {
+        tile_off[ti] = @intCast(ti * n_words);
+        tile_cid[ti] = cid;
+    }
+    tile_off[n_tiles] = @intCast(n_tiles * n_words);
+    @memset(row_scale, 0.004);
+
+    return hi2_v6.buildHi2V6Blob(allocator, .{
+        .num_slices = num_slices,
+        .r_slice = rows,
+        .k_pad = cols,
+        .codes = codes,
+        .tile_off = tile_off,
+        .tile_code_id = tile_cid,
+        .row_scale = row_scale,
+        .rot_in = 128,
+        .rot_out = 1,
+        .outer_svh = true,
+        .blk_scale = null,
+        .blk_k = 0,
+    });
+}
+
 fn fillSyntheticPlain8Blob(
     allocator: std.mem.Allocator,
     num_slices: u32,
@@ -1431,10 +1527,11 @@ const SynthPackBuilder = struct {
     }
 };
 
-fn buildSyntheticMistral5Pack(
+fn buildSyntheticMistral5PackEx(
     allocator: std.mem.Allocator,
     path: []const u8,
     quant_mode: types.QuantMode,
+    option_c4: bool,
 ) !void {
     const H: usize = 256;
     const S: usize = 3;
@@ -1455,7 +1552,9 @@ fn buildSyntheticMistral5Pack(
     const e_sh: usize = 256;
     const l_lat: usize = 128;
 
-    const qc_json = if (quant_mode == .hi2_v6)
+    const qc_json = if (quant_mode == .hi2_v6 and option_c4)
+        \\"quantization_config": {"quant_method": "hi2", "format_version": "6.2", "codebook": "u24_trellis", "rot_in": 128, "rot_out": 1, "outer_svh": true, "blk_k": 0, "col_seed": 305419896, "row_seed": 2654435769, "embed_format": "hi2v5_row_i8", "lm_head_format": "hix2vhb1", "mtp_quant": "u24_tri_k2p5"}
+    else if (quant_mode == .hi2_v6)
         \\"quantization_config": {"quant_method": "hi2", "format_version": "6.2", "codebook": "u24_trellis", "rot_in": 128, "rot_out": 1, "outer_svh": true, "blk_k": 128, "col_seed": 305419896, "row_seed": 2654435769}
     else
         \\"quantization_config": {"quant_method": "mxfp4"}
@@ -1493,10 +1592,78 @@ fn buildSyntheticMistral5Pack(
     var pb = SynthPackBuilder{ .allocator = allocator };
     defer pb.deinit();
 
-    try pb.addDetF16("tok_embeddings.f16", V * H, 10, 0.05);
+    if (option_c4) {
+        const emb_i8 = try allocator.alloc(i8, V * H);
+        defer allocator.free(emb_i8);
+        for (emb_i8, 0..) |*v, idx| {
+            const val: i32 = @as(i32, @intCast((idx * 29 + 7) % 127)) - 63;
+            v.* = @intCast(val);
+        }
+        try pb.addOwned("tok_embeddings.row_i8", .i8, std.mem.sliceAsBytes(emb_i8));
+        try pb.addDetF16("tok_embeddings.row_scale", V, 10, 0.002);
+    } else {
+        try pb.addDetF16("tok_embeddings.f16", V * H, 10, 0.05);
+    }
     try pb.addConstF32("wide_readout.read_logit.f32", S, 0.0);
     try pb.addDetF16("final_norm.f16", H, 11, 0.02);
-    try pb.addDetF16("output.f16", V * H, 12, 0.04);
+    if (option_c4) {
+        // Mixed plain8 (rows 0..127) + plain6 (rows 128..255) HIX2VHB1 output head
+        const n_rt: usize = V / 16;
+        const n_kt: usize = H / 16;
+        const tcid = try allocator.alloc(u8, n_rt * n_kt);
+        defer allocator.free(tcid);
+        var total_words: usize = 0;
+        for (0..n_rt) |rt| {
+            const cid: u8 = if (rt < n_rt / 2) 23 else 22;
+            const nw: usize = if (cid == 23) 64 else 48;
+            for (0..n_kt) |kt| {
+                tcid[rt * n_kt + kt] = cid;
+                total_words += nw;
+            }
+        }
+        const v_codes = try allocator.alloc(u32, total_words);
+        defer allocator.free(v_codes);
+        var state: u64 = 0x5A17C0DE;
+        var w_off: usize = 0;
+        for (0..n_rt) |rt| {
+            const nw: usize = if (rt < n_rt / 2) 64 else 48;
+            for (0..n_kt) |_| {
+                for (0..nw) |wi| {
+                    state = state *% 6364136223846793005 +% 1442695040888963407;
+                    var pu: u32 = 0;
+                    for (0..4) |bi| {
+                        const val: i8 = @intCast(@as(i32, @intCast((state >> @intCast(bi * 8)) & 0x1F)) - 15);
+                        pu |= (@as(u32, @as(u8, @bitCast(val))) << @intCast(bi * 8));
+                    }
+                    v_codes[w_off + wi] = pu;
+                }
+                w_off += nw;
+            }
+        }
+        const v_rscale = try allocator.alloc(f32, V);
+        defer allocator.free(v_rscale);
+        @memset(v_rscale, 0.004);
+        const v_rids = try allocator.alloc(u32, V);
+        defer allocator.free(v_rids);
+        for (0..V) |ri| v_rids[ri] = @intCast(ri);
+        const vhb = try vocab_head.packVocabHeadFromHi2V6(
+            allocator,
+            V,
+            H,
+            v_codes,
+            null,
+            tcid,
+            v_rscale,
+            null,
+            0,
+            v_rids,
+            128,
+        );
+        defer allocator.free(vhb);
+        try pb.addOwned("output.vocab_v6blob", .u8, vhb);
+    } else {
+        try pb.addDetF16("output.f16", V * H, 12, 0.04);
+    }
 
     const writeLinear = struct {
         fn call(b: *SynthPackBuilder, qm: types.QuantMode, name: []const u8, rows: usize, cols: usize, seed: u64) !void {
@@ -1606,10 +1773,12 @@ fn buildSyntheticMistral5Pack(
                 if (quant_mode == .mxfp4) {
                     try writeMxfpExperts(&pb, try std.fmt.bufPrint(&nb, "blk.{d}.experts", .{bi}), s + 28, n_exp, e_hid, l_lat);
                 } else {
-                    const b1 = try fillSyntheticPlain8Blob(allocator, n_exp, e_hid, l_lat, s + 28);
+                    const cid_w1: u8 = if (option_c4) 5 else 23;
+                    const cid_w2: u8 = if (option_c4) 2 else 23;
+                    const b1 = try fillSyntheticHi2V6CidBlob(allocator, n_exp, e_hid, l_lat, cid_w1, s + 28);
                     defer allocator.free(b1);
                     try pb.addOwned(try std.fmt.bufPrint(&nb, "blk.{d}.experts.w1.hi2v6blob", .{bi}), .u8, b1);
-                    const b2 = try fillSyntheticPlain8Blob(allocator, n_exp, l_lat, e_hid, s + 29);
+                    const b2 = try fillSyntheticHi2V6CidBlob(allocator, n_exp, l_lat, e_hid, cid_w2, s + 29);
                     defer allocator.free(b2);
                     try pb.addOwned(try std.fmt.bufPrint(&nb, "blk.{d}.experts.w2.hi2v6blob", .{bi}), .u8, b2);
                 }
@@ -1618,7 +1787,7 @@ fn buildSyntheticMistral5Pack(
         }
     }
 
-    // MTP layer (MXFP4 + FP16)
+    // MTP layer (HI2 cid=2 for Option C4, MXFP4 + FP16 otherwise)
     try pb.addDetF16("mtp.norm_h.f16", H, 901, 0.02);
     try pb.addDetF16("mtp.norm_e.f16", H, 902, 0.02);
     try pb.addDetF16("mtp.linear.f16", H * 2 * H, 903, 0.02);
@@ -1644,7 +1813,16 @@ fn buildSyntheticMistral5Pack(
     try pb.addDetF16("mtp.routed_down.f16", l_lat * H, 922, 0.02);
     try pb.addDetF16("mtp.routed_norm.f16", l_lat, 923, 0.02);
     try pb.addDetF16("mtp.routed_up.f16", H * l_lat, 924, 0.02);
-    try writeMxfpExperts(&pb, "mtp.experts", 930, n_exp, e_hid, l_lat);
+    if (option_c4) {
+        const mb1 = try fillSyntheticHi2V6CidBlob(allocator, n_exp, e_hid, l_lat, 2, 930);
+        defer allocator.free(mb1);
+        try pb.addOwned("mtp.experts.w1.hi2v6blob", .u8, mb1);
+        const mb2 = try fillSyntheticHi2V6CidBlob(allocator, n_exp, l_lat, e_hid, 2, 931);
+        defer allocator.free(mb2);
+        try pb.addOwned("mtp.experts.w2.hi2v6blob", .u8, mb2);
+    } else {
+        try writeMxfpExperts(&pb, "mtp.experts", 930, n_exp, e_hid, l_lat);
+    }
 
     try pb.addOwned("meta.config_json", .u8, cfg_json);
     try pb.addOwned("meta.source_id", .u8, "synthetic-mistral5-nano");
@@ -1661,6 +1839,87 @@ fn buildSyntheticMistral5Pack(
         .flags = hix2pack.PACK_FLAG_ARCH_MISTRAL5 | qflag,
     };
     _ = try hix2pack.writePackFile(allocator, path, meta, pb.items.items);
+}
+
+fn buildSyntheticMistral5Pack(
+    allocator: std.mem.Allocator,
+    path: []const u8,
+    quant_mode: types.QuantMode,
+) !void {
+    return buildSyntheticMistral5PackEx(allocator, path, quant_mode, false);
+}
+
+fn runSyntheticOptionC4AndPagerTest(
+    allocator: std.mem.Allocator,
+    io: std.Io,
+    device: hal.DeviceHAL,
+    hsaco_dir: []const u8,
+    topo: hal.TopologyInfo,
+    gpu_list: []const u32,
+    mem_kind: hal.MemKind,
+    out: anytype,
+) !void {
+    const pack_path = ".zig-cache/tmp_mistral5_synth_c4_pager.hix2pack";
+    std.Io.Dir.cwd().createDirPath(io, ".zig-cache") catch {};
+    defer std.Io.Dir.cwd().deleteFile(io, pack_path) catch {};
+
+    try buildSyntheticMistral5PackEx(allocator, pack_path, .hi2_v6, true);
+
+    var single_gpu = [1]u32{gpu_list[0]};
+    var single_topo = topo;
+    single_topo.num_gpus = 1;
+    const prompt = [_]u32{ 1, 5, 19, 42, 77, 13, 88, 3 };
+
+    const runPass = struct {
+        fn go(
+            al: std.mem.Allocator,
+            io_: std.Io,
+            dev: hal.DeviceHAL,
+            t_: hal.TopologyInfo,
+            gl: []const u32,
+            hd: []const u8,
+            mk: hal.MemKind,
+            pp: []const u8,
+            pr: []const u32,
+            offload_mb: u64,
+        ) ![]u32 {
+            const eng = try engine_mod.Mistral5Engine.initFromPack(al, io_, dev, t_, gl, hd, mk, pp, .{
+                .max_seq_len = 256,
+                .max_chunk = 32,
+                .max_active_seqs = 2,
+                .kv_mode = .int8_per32,
+                .use_mtp = true,
+                .enforce_zero_eager_decode = true,
+                .moe_offload_vram_mb = offload_mb,
+            });
+            defer eng.deinit();
+
+            const rid = try eng.enqueue(pr, &.{}, .{ .max_tokens = 8, .temperature = 0.0 }, null);
+            var toks: std.ArrayList(u32) = .empty;
+            errdefer toks.deinit(al);
+            while (try eng.step()) {
+                const ds = try eng.takeDeltas(al);
+                defer al.free(ds);
+                for (ds) |d| if (d.req_id == rid) try toks.append(al, d.token_id);
+            }
+            const rem = try eng.takeDeltas(al);
+            defer al.free(rem);
+            for (rem) |d| if (d.req_id == rid) try toks.append(al, d.token_id);
+            return toks.toOwnedSlice(al);
+        }
+    }.go;
+
+    const full_toks = try runPass(allocator, io, device, single_topo, &single_gpu, hsaco_dir, mem_kind, pack_path, &prompt, 0);
+    defer allocator.free(full_toks);
+    const paged_toks = try runPass(allocator, io, device, single_topo, &single_gpu, hsaco_dir, mem_kind, pack_path, &prompt, 1);
+    defer allocator.free(paged_toks);
+
+    if (full_toks.len != 8 or !std.mem.eql(u32, full_toks, paged_toks)) {
+        try out.print("[FAIL] mistral5_c4_pager_split_graph: full={any} paged={any}\n", .{ full_toks, paged_toks });
+        return error.VerificationFailed;
+    }
+    try out.print("[PASS] mistral5_c4_pager_split_graph (row_i8+HIX2VHB1+cid2_mtp+cid2_cid5+pager): toks={any}\n", .{paged_toks});
+    try out.flush();
 }
 
 fn runSyntheticEngineAndTpTest(
@@ -2652,118 +2911,127 @@ fn testRelu2FwhtAndCid18Gemm(c: Ctx, out: anytype) !void {
     }
     try out.print("[PASS] mistral5_clamped_relu2_fwht_i8: max_i8_diff={d}\n", .{max_i8_diff});
 
-    // 2) v6_gemm_a8_bm64_bn128_cid18 vs v6_gemm_a8_bm64 on cid=18 SoA MoE blob
+    // 2) v6_gemm_a8_bm64_bn128_cid{18, 2, 5} vs v6_gemm_a8_bm64 on uniform SoA MoE blobs
+    const verifyBm64Bn128Cid = struct {
+        fn run(ctx: Ctx, out_: anytype, cid: u8, n_words: usize, k_got: hal.KernelDesc, label: []const u8) !void {
+            const m_tok: u32 = 128;
+            const n_exp: u32 = 16;
+            const top_k: u32 = 4;
+            const pairs: u32 = m_tok * top_k;
+            const g_k: u32 = 768;
+            const g_n: u32 = 256;
+            const n_rt: usize = g_n / 16;
+            const n_kt: usize = g_k / 16;
+            const n_tiles: usize = @as(usize, n_exp) * n_rt * n_kt;
+            const codes = try ctx.allocator.alloc(u32, n_tiles * n_words);
+            defer ctx.allocator.free(codes);
+            const tile_off = try ctx.allocator.alloc(u32, n_tiles + 1);
+            defer ctx.allocator.free(tile_off);
+            const tile_cid = try ctx.allocator.alloc(u8, n_tiles);
+            defer ctx.allocator.free(tile_cid);
+            const row_scale = try ctx.allocator.alloc(f32, @as(usize, n_exp) * g_n);
+            defer ctx.allocator.free(row_scale);
+            var rng: u64 = @as(u64, 0x517cc1b727220a95) +% cid;
+            for (codes) |*cw| {
+                rng = rng *% 6364136223846793005 +% 1442695040888963407;
+                cw.* = @truncate(rng >> 16);
+            }
+            for (0..n_tiles) |ti| {
+                tile_off[ti] = @intCast(ti * n_words);
+                tile_cid[ti] = cid;
+            }
+            tile_off[n_tiles] = @intCast(n_tiles * n_words);
+            @memset(row_scale, 0.004);
+            const blob = try hi2_v6.buildHi2V6Blob(ctx.allocator, .{
+                .num_slices = n_exp,
+                .r_slice = g_n,
+                .k_pad = g_k,
+                .codes = codes,
+                .tile_off = tile_off,
+                .tile_code_id = tile_cid,
+                .row_scale = row_scale,
+                .rot_in = 128,
+                .rot_out = 1,
+                .outer_svh = true,
+                .blk_scale = null,
+                .blk_k = 0,
+            });
+            defer ctx.allocator.free(blob);
+            const blob_d = try ctx.arena.allocUpload(ctx.device, blob, 64);
+            const descs = try ctx.allocator.alloc(abi.Hix2Hi2V6Desc, n_exp);
+            defer ctx.allocator.free(descs);
+            try hi2_blob.fillV6DescsFromBlob(blob, blob_d.va, descs);
+            const descs_d = try ctx.arena.allocUpload(ctx.device, std.mem.sliceAsBytes(descs), 64);
+
+            const rids = try ctx.allocator.alloc(u32, pairs);
+            defer ctx.allocator.free(rids);
+            for (0..m_tok) |t| {
+                for (0..top_k) |ki| rids[t * top_k + ki] = @intCast((t * 3 + ki * 5) % n_exp);
+            }
+            const rids_d = try ctx.arena.allocUpload(ctx.device, std.mem.sliceAsBytes(rids), 128);
+            const sids_d = try ctx.arena.alloc((pairs + n_exp * 64 + 64) * 4, 128);
+            const cinfo_d = try ctx.arena.alloc((pairs + n_exp + 64) * @sizeOf(abi.Hix2MoeCtaInfo), 128);
+            const ncta_d = try ctx.arena.alloc(16, 128);
+
+            const xi8_h = try ctx.allocator.alloc(i8, m_tok * g_k);
+            defer ctx.allocator.free(xi8_h);
+            const xsc_h = try ctx.allocator.alloc(f32, m_tok);
+            defer ctx.allocator.free(xsc_h);
+            for (xi8_h, 0..) |*v, i| v.* = @intCast(@as(i32, @intCast((i * 19 + 7) % 63)) - 31);
+            for (xsc_h, 0..) |*s, i| s.* = 0.02 + 0.001 * @as(f32, @floatFromInt(i % 13));
+            const xi8_d = try ctx.arena.allocUpload(ctx.device, std.mem.sliceAsBytes(xi8_h), 128);
+            const xsc_d = try ctx.arena.allocUpload(ctx.device, std.mem.sliceAsBytes(xsc_h), 128);
+            const out_ref_d = try ctx.arena.alloc(pairs * g_n * 2, 128);
+            const out_got_d = try ctx.arena.alloc(pairs * g_n * 2, 128);
+
+            try launch(ctx, ctx.k.qwen4_moe_sort_tiles_1cta.?, .{ 1, 1, 1 }, .{ 256, 1, 1 }, abi.Hix2MoeSortTilesArgs{
+                .router_ids_va = rids_d.va,
+                .sorted_ids_va = sids_d.va,
+                .cta_info_va = cinfo_d.va,
+                .num_ctas_va = ncta_d.va,
+                .m_tokens = m_tok,
+                .top_k = top_k,
+                .expert_mod = n_exp,
+                .tile_bm = 64,
+            });
+            const max_ctas: u32 = @min(pairs, n_exp) + (pairs + 63) / 64;
+            const mm_ref = abi.Hix2V5GemmA8Args{
+                .x_i8_va = xi8_d.va,
+                .x_sc_va = xsc_d.va,
+                .sorted_ids_va = sids_d.va,
+                .cta_info_va = cinfo_d.va,
+                .num_ctas_va = ncta_d.va,
+                .descs_va = descs_d.va,
+                .out_va = out_ref_d.va,
+                .pairs = pairs,
+                .x_src_div = top_k,
+                .out_stride = g_n,
+                .expert_mod = n_exp,
+                .out_f32 = 0,
+                .split_k = 0,
+            };
+            var mm_got = mm_ref;
+            mm_got.out_va = out_got_d.va;
+            try launch(ctx, ctx.k.v6_gemm_a8_bm64.?, .{ max_ctas, g_n / 16, 1 }, .{ 128, 1, 1 }, mm_ref);
+            try launch(ctx, k_got, .{ g_n / 128, max_ctas, 1 }, .{ 256, 1, 1 }, mm_got);
+
+            const h_ref = try ctx.allocator.alloc(u16, pairs * g_n);
+            defer ctx.allocator.free(h_ref);
+            const h_got = try ctx.allocator.alloc(u16, pairs * g_n);
+            defer ctx.allocator.free(h_got);
+            try ctx.arena.copyOut(ctx.device, std.mem.sliceAsBytes(h_ref), out_ref_d);
+            try ctx.arena.copyOut(ctx.device, std.mem.sliceAsBytes(h_got), out_got_d);
+            try report(out_, label, util.common.compareF16(h_got, h_ref), 2e-2);
+        }
+    }.run;
     if (c.k.v6_gemm_a8_bm64_bn128_cid18) |k_cid18| {
-        const m_tok: u32 = 128;
-        const n_exp: u32 = 16;
-        const top_k: u32 = 4;
-        const pairs: u32 = m_tok * top_k;
-        const g_k: u32 = 768;
-        const g_n: u32 = 256;
-        const n_rt: usize = g_n / 16;
-        const n_kt: usize = g_k / 16;
-        const n_tiles: usize = @as(usize, n_exp) * n_rt * n_kt;
-        const n_words: usize = 30;
-        const codes = try c.allocator.alloc(u32, n_tiles * n_words);
-        defer c.allocator.free(codes);
-        const tile_off = try c.allocator.alloc(u32, n_tiles + 1);
-        defer c.allocator.free(tile_off);
-        const tile_cid = try c.allocator.alloc(u8, n_tiles);
-        defer c.allocator.free(tile_cid);
-        const row_scale = try c.allocator.alloc(f32, @as(usize, n_exp) * g_n);
-        defer c.allocator.free(row_scale);
-        var rng: u64 = 0x517cc1b727220a95;
-        for (codes) |*cw| {
-            rng = rng *% 6364136223846793005 +% 1442695040888963407;
-            cw.* = @truncate(rng >> 16);
-        }
-        for (0..n_tiles) |ti| {
-            tile_off[ti] = @intCast(ti * n_words);
-            tile_cid[ti] = 18;
-        }
-        tile_off[n_tiles] = @intCast(n_tiles * n_words);
-        @memset(row_scale, 0.004);
-        const blob = try hi2_v6.buildHi2V6Blob(c.allocator, .{
-            .num_slices = n_exp,
-            .r_slice = g_n,
-            .k_pad = g_k,
-            .codes = codes,
-            .tile_off = tile_off,
-            .tile_code_id = tile_cid,
-            .row_scale = row_scale,
-            .rot_in = 128,
-            .rot_out = 1,
-            .outer_svh = true,
-            .blk_scale = null,
-            .blk_k = 0,
-        });
-        defer c.allocator.free(blob);
-        const blob_d = try c.arena.allocUpload(c.device, blob, 64);
-        const descs = try c.allocator.alloc(abi.Hix2Hi2V6Desc, n_exp);
-        defer c.allocator.free(descs);
-        try hi2_blob.fillV6DescsFromBlob(blob, blob_d.va, descs);
-        const descs_d = try c.arena.allocUpload(c.device, std.mem.sliceAsBytes(descs), 64);
-
-        const rids = try c.allocator.alloc(u32, pairs);
-        defer c.allocator.free(rids);
-        for (0..m_tok) |t| {
-            for (0..top_k) |ki| rids[t * top_k + ki] = @intCast((t * 3 + ki * 5) % n_exp);
-        }
-        const rids_d = try c.arena.allocUpload(c.device, std.mem.sliceAsBytes(rids), 128);
-        const sids_d = try c.arena.alloc((pairs + n_exp * 64 + 64) * 4, 128);
-        const cinfo_d = try c.arena.alloc((pairs + n_exp + 64) * @sizeOf(abi.Hix2MoeCtaInfo), 128);
-        const ncta_d = try c.arena.alloc(16, 128);
-
-        const xi8_h = try c.allocator.alloc(i8, m_tok * g_k);
-        defer c.allocator.free(xi8_h);
-        const xsc_h = try c.allocator.alloc(f32, m_tok);
-        defer c.allocator.free(xsc_h);
-        for (xi8_h, 0..) |*v, i| v.* = @intCast(@as(i32, @intCast((i * 19 + 7) % 63)) - 31);
-        for (xsc_h, 0..) |*s, i| s.* = 0.02 + 0.001 * @as(f32, @floatFromInt(i % 13));
-        const xi8_d = try c.arena.allocUpload(c.device, std.mem.sliceAsBytes(xi8_h), 128);
-        const xsc_d = try c.arena.allocUpload(c.device, std.mem.sliceAsBytes(xsc_h), 128);
-        const out_ref_d = try c.arena.alloc(pairs * g_n * 2, 128);
-        const out_got_d = try c.arena.alloc(pairs * g_n * 2, 128);
-
-        try launch(c, c.k.qwen4_moe_sort_tiles_1cta.?, .{ 1, 1, 1 }, .{ 256, 1, 1 }, abi.Hix2MoeSortTilesArgs{
-            .router_ids_va = rids_d.va,
-            .sorted_ids_va = sids_d.va,
-            .cta_info_va = cinfo_d.va,
-            .num_ctas_va = ncta_d.va,
-            .m_tokens = m_tok,
-            .top_k = top_k,
-            .expert_mod = n_exp,
-            .tile_bm = 64,
-        });
-        const max_ctas: u32 = @min(pairs, n_exp) + (pairs + 63) / 64;
-        const mm_ref = abi.Hix2V5GemmA8Args{
-            .x_i8_va = xi8_d.va,
-            .x_sc_va = xsc_d.va,
-            .sorted_ids_va = sids_d.va,
-            .cta_info_va = cinfo_d.va,
-            .num_ctas_va = ncta_d.va,
-            .descs_va = descs_d.va,
-            .out_va = out_ref_d.va,
-            .pairs = pairs,
-            .x_src_div = top_k,
-            .out_stride = g_n,
-            .expert_mod = n_exp,
-            .out_f32 = 0,
-            .split_k = 0,
-        };
-        var mm_got = mm_ref;
-        mm_got.out_va = out_got_d.va;
-        try launch(c, c.k.v6_gemm_a8_bm64.?, .{ max_ctas, g_n / 16, 1 }, .{ 128, 1, 1 }, mm_ref);
-        try launch(c, k_cid18, .{ g_n / 128, max_ctas, 1 }, .{ 256, 1, 1 }, mm_got);
-
-        const h_ref = try c.allocator.alloc(u16, pairs * g_n);
-        defer c.allocator.free(h_ref);
-        const h_got = try c.allocator.alloc(u16, pairs * g_n);
-        defer c.allocator.free(h_got);
-        try c.arena.copyOut(c.device, std.mem.sliceAsBytes(h_ref), out_ref_d);
-        try c.arena.copyOut(c.device, std.mem.sliceAsBytes(h_got), out_got_d);
-        const st_c18 = util.common.compareF16(h_got, h_ref);
-        try report(out, "mistral5_hi2_bm64_bn128_cid18", st_c18, 2e-2);
+        try verifyBm64Bn128Cid(c, out, 18, 30, k_cid18, "mistral5_hi2_bm64_bn128_cid18");
+    }
+    if (c.k.v6_gemm_a8_bm64_bn128_cid2) |k_cid2| {
+        try verifyBm64Bn128Cid(c, out, 2, 20, k_cid2, "mistral5_hi2_bm64_bn128_cid2");
+    }
+    if (c.k.v6_gemm_a8_bm64_bn128_cid5) |k_cid5| {
+        try verifyBm64Bn128Cid(c, out, 5, 22, k_cid5, "mistral5_hi2_bm64_bn128_cid5");
     }
 }
 
@@ -3560,107 +3828,127 @@ fn testDecodeKernelsWave1b(c: Ctx, out: anytype) !void {
         }
     }
 
-    // 4) Dedicated cid18_soa_{m4, m8, grouped} vs generic v6_gemv_a8_{m4, m8, grouped}
-    if (c.k.v6_gemv_a8_cid18_soa_m4) |k_c18_m4| {
-        const k_c18_m8 = c.k.v6_gemv_a8_cid18_soa_m8.?;
-        const k_c18_grp = c.k.v6_gemv_a8_cid18_soa_grouped.?;
-        const R: u32 = 256;
-        const K: u32 = 768;
-        const M: u32 = 8;
-        const n_rt = R / 16;
-        const n_kt = K / 16;
-        const E: u32 = 8;
-        const n_tiles = E * n_rt * n_kt;
-        const codes = try c.allocator.alloc(u32, n_tiles * 30);
-        defer c.allocator.free(codes);
-        const toff = try c.allocator.alloc(u32, n_tiles + 1);
-        defer c.allocator.free(toff);
-        const tcid = try c.allocator.alloc(u8, n_tiles);
-        defer c.allocator.free(tcid);
-        const rscale = try c.allocator.alloc(f32, E * R);
-        defer c.allocator.free(rscale);
-        var rng: u64 = 0x13579BDF2468ACE0;
-        for (codes) |*cw| {
-            rng = rng *% 6364136223846793005 +% 1442695040888963407;
-            cw.* = @truncate(rng >> 16);
-        }
-        for (0..n_tiles) |ti| {
-            toff[ti] = @intCast(ti * 30);
-            tcid[ti] = 18;
-        }
-        toff[n_tiles] = @intCast(n_tiles * 30);
-        @memset(rscale, 0.01);
-        const blob = try hi2_v6.buildHi2V6Blob(c.allocator, .{
-            .num_slices = E, .r_slice = R, .k_pad = K, .codes = codes, .tile_off = toff,
-            .tile_code_id = tcid, .row_scale = rscale, .rot_in = 128, .rot_out = 1,
-            .outer_svh = true, .blk_scale = null, .blk_k = 0,
-        });
-        defer c.allocator.free(blob);
-        const hdr = try hi2_v6.parseBlobHeader(blob);
-        const blob_d = try c.arena.allocUpload(c.device, blob, 64);
-        const descs = try c.allocator.alloc(abi.Hix2Hi2V6Desc, hdr.num_slices);
-        defer c.allocator.free(descs);
-        try hi2_blob.fillV6DescsFromBlob(blob, blob_d.va, descs);
-        const descs_d = try c.arena.allocUpload(c.device, std.mem.sliceAsBytes(descs), 64);
+    // 4) Dedicated cid{18,2,5}_soa_{m4, m8, grouped} vs generic v6_gemv_a8_{m4, m8, grouped}
+    const verifyCidSoaGemvs = struct {
+        fn run(
+            ctx: Ctx,
+            out_: anytype,
+            cid: u8,
+            n_words: usize,
+            k_m4: hal.KernelDesc,
+            k_m8: hal.KernelDesc,
+            k_grp: hal.KernelDesc,
+            prefix: []const u8,
+        ) !void {
+            const R: u32 = 256;
+            const K: u32 = 768;
+            const M: u32 = 8;
+            const n_rt = R / 16;
+            const n_kt = K / 16;
+            const E: u32 = 8;
+            const n_tiles = E * n_rt * n_kt;
+            const codes = try ctx.allocator.alloc(u32, n_tiles * n_words);
+            defer ctx.allocator.free(codes);
+            const toff = try ctx.allocator.alloc(u32, n_tiles + 1);
+            defer ctx.allocator.free(toff);
+            const tcid = try ctx.allocator.alloc(u8, n_tiles);
+            defer ctx.allocator.free(tcid);
+            const rscale = try ctx.allocator.alloc(f32, E * R);
+            defer ctx.allocator.free(rscale);
+            var rng: u64 = @as(u64, 0x13579BDF2468ACE0) +% cid;
+            for (codes) |*cw| {
+                rng = rng *% 6364136223846793005 +% 1442695040888963407;
+                cw.* = @truncate(rng >> 16);
+            }
+            for (0..n_tiles) |ti| {
+                toff[ti] = @intCast(ti * n_words);
+                tcid[ti] = cid;
+            }
+            toff[n_tiles] = @intCast(n_tiles * n_words);
+            @memset(rscale, 0.01);
+            const blob = try hi2_v6.buildHi2V6Blob(ctx.allocator, .{
+                .num_slices = E, .r_slice = R, .k_pad = K, .codes = codes, .tile_off = toff,
+                .tile_code_id = tcid, .row_scale = rscale, .rot_in = 128, .rot_out = 1,
+                .outer_svh = true, .blk_scale = null, .blk_k = 0,
+            });
+            defer ctx.allocator.free(blob);
+            const hdr = try hi2_v6.parseBlobHeader(blob);
+            const blob_d = try ctx.arena.allocUpload(ctx.device, blob, 64);
+            const descs = try ctx.allocator.alloc(abi.Hix2Hi2V6Desc, hdr.num_slices);
+            defer ctx.allocator.free(descs);
+            try hi2_blob.fillV6DescsFromBlob(blob, blob_d.va, descs);
+            const descs_d = try ctx.arena.allocUpload(ctx.device, std.mem.sliceAsBytes(descs), 64);
 
-        const xi8_h = try c.allocator.alloc(i8, M * K);
-        defer c.allocator.free(xi8_h);
-        for (xi8_h, 0..) |*v, idx| v.* = @intCast(@as(i32, @intCast((idx * 19) % 200)) - 100);
-        const xsc_h = [_]f32{ 0.02, 0.03, 0.015, 0.025, 0.018, 0.022, 0.012, 0.028 };
-        const xi8_d = try c.arena.allocUpload(c.device, std.mem.sliceAsBytes(xi8_h), 128);
-        const xsc_d = try c.arena.allocUpload(c.device, std.mem.sliceAsBytes(&xsc_h), 128);
-        const out_ref_d = try c.arena.alloc(M * 4 * R * 2, 128);
-        const out_got_d = try c.arena.alloc(M * 4 * R * 2, 128);
+            const xi8_h = try ctx.allocator.alloc(i8, M * K);
+            defer ctx.allocator.free(xi8_h);
+            for (xi8_h, 0..) |*v, idx| v.* = @intCast(@as(i32, @intCast((idx * 19) % 200)) - 100);
+            const xsc_h = [_]f32{ 0.02, 0.03, 0.015, 0.025, 0.018, 0.022, 0.012, 0.028 };
+            const xi8_d = try ctx.arena.allocUpload(ctx.device, std.mem.sliceAsBytes(xi8_h), 128);
+            const xsc_d = try ctx.arena.allocUpload(ctx.device, std.mem.sliceAsBytes(&xsc_h), 128);
+            const out_ref_d = try ctx.arena.alloc(M * 4 * R * 2, 128);
+            const out_got_d = try ctx.arena.alloc(M * 4 * R * 2, 128);
 
-        for ([_]u32{ 1, 3, 4, 8 }) |mc| {
-            const dv = abi.Hix2V5GemvA8Args{
+            var lbl_buf: [64]u8 = undefined;
+            for ([_]u32{ 1, 3, 4, 8 }) |mc| {
+                const dv = abi.Hix2V5GemvA8Args{
+                    .x_i8_va = xi8_d.va, .x_sc_va = xsc_d.va, .desc_va = descs_d.va,
+                    .router_ids_va = 0, .out_va = out_ref_d.va, .m_tokens = mc,
+                    .out_stride = R, .expert_mod = 1, .x_src_div = 1, .out_f32 = 0, .use_slc = 3,
+                };
+                var dv_g = dv;
+                dv_g.out_va = out_got_d.va;
+                dv_g.use_slc = 1;
+                const k_ref = if (mc <= 4) ctx.k.v6_gemv_a8_m4.? else ctx.k.v6_gemv_a8_m8.?;
+                const k_got = if (mc <= 4) k_m4 else k_m8;
+                try launch(ctx, k_ref, .{ n_rt, 1, 1 }, .{ 128, 1, 1 }, dv);
+                try launch(ctx, k_got, .{ n_rt, 1, 1 }, .{ 128, 1, 1 }, dv_g);
+                const g_r = try ctx.allocator.alloc(u16, mc * R);
+                defer ctx.allocator.free(g_r);
+                const g_g = try ctx.allocator.alloc(u16, mc * R);
+                defer ctx.allocator.free(g_g);
+                try ctx.arena.copyOut(ctx.device, std.mem.sliceAsBytes(g_r), out_ref_d);
+                try ctx.arena.copyOut(ctx.device, std.mem.sliceAsBytes(g_g), out_got_d);
+                const lbl = try std.fmt.bufPrint(&lbl_buf, "{s}_m{d}", .{ prefix, mc });
+                try report(out_, lbl, util.common.compareF16(g_g, g_r), 0.0);
+            }
+
+            const pairs: u32 = 16;
+            var rids_h: [16]u32 = .{ 0, 1, 2, 0, 1, 3, 2, 1, 0, 4, 5, 6, 7, 1, 2, 0 };
+            const rids_d = try ctx.arena.allocUpload(ctx.device, std.mem.sliceAsBytes(&rids_h), 128);
+            const grp_d = try ctx.arena.alloc(pairs * @sizeOf(abi.Hix2MoeUniqueGroup), 128);
+            const nuniq_d = try ctx.arena.alloc(16, 128);
+            try launch(ctx, ctx.k.qwen4_moe_group_small_m.?, .{ 1, 1, 1 }, .{ 64, 1, 1 }, abi.Hix2Qwen4MoeGroupSmallMArgs{
+                .router_ids_va = rids_d.va, .groups_va = grp_d.va, .num_uniq_va = nuniq_d.va,
+                .pairs = pairs, .top_k = 4, .expert_mod = E, .pad = 2,
+            });
+            const ga_ref = abi.Hix2V5GemvA8GroupedArgs{
                 .x_i8_va = xi8_d.va, .x_sc_va = xsc_d.va, .desc_va = descs_d.va,
-                .router_ids_va = 0, .out_va = out_ref_d.va, .m_tokens = mc,
-                .out_stride = R, .expert_mod = 1, .x_src_div = 1, .out_f32 = 0, .use_slc = 3,
+                .groups_va = grp_d.va, .num_uniq_va = nuniq_d.va, .out_va = out_ref_d.va,
+                .out_stride = R, .out_f32 = 0, .use_slc = 3, .x_is_pid = 0,
             };
-            var dv_g = dv;
-            dv_g.out_va = out_got_d.va;
-            dv_g.use_slc = 1;
-            const k_ref = if (mc <= 4) c.k.v6_gemv_a8_m4.? else c.k.v6_gemv_a8_m8.?;
-            const k_got = if (mc <= 4) k_c18_m4 else k_c18_m8;
-            try launch(c, k_ref, .{ n_rt, 1, 1 }, .{ 128, 1, 1 }, dv);
-            try launch(c, k_got, .{ n_rt, 1, 1 }, .{ 128, 1, 1 }, dv_g);
-            const g_r = try c.allocator.alloc(u16, mc * R);
-            defer c.allocator.free(g_r);
-            const g_g = try c.allocator.alloc(u16, mc * R);
-            defer c.allocator.free(g_g);
-            try c.arena.copyOut(c.device, std.mem.sliceAsBytes(g_r), out_ref_d);
-            try c.arena.copyOut(c.device, std.mem.sliceAsBytes(g_g), out_got_d);
-            try report(out, if (mc == 1) "mistral5_cid18_soa_m1" else if (mc == 3) "mistral5_cid18_soa_m3" else if (mc == 4) "mistral5_cid18_soa_m4" else "mistral5_cid18_soa_m8", util.common.compareF16(g_g, g_r), 0.0);
+            var ga_got = ga_ref;
+            ga_got.out_va = out_got_d.va;
+            ga_got.use_slc = 1;
+            try launch(ctx, ctx.k.v6_gemv_a8_grouped.?, .{ n_rt, pairs, 1 }, .{ 128, 1, 1 }, ga_ref);
+            try launch(ctx, k_grp, .{ n_rt, pairs, 1 }, .{ 128, 1, 1 }, ga_got);
+            const gr_r = try ctx.allocator.alloc(u16, pairs * R);
+            defer ctx.allocator.free(gr_r);
+            const gr_g = try ctx.allocator.alloc(u16, pairs * R);
+            defer ctx.allocator.free(gr_g);
+            try ctx.arena.copyOut(ctx.device, std.mem.sliceAsBytes(gr_r), out_ref_d);
+            try ctx.arena.copyOut(ctx.device, std.mem.sliceAsBytes(gr_g), out_got_d);
+            const lbl_g = try std.fmt.bufPrint(&lbl_buf, "{s}_grouped", .{prefix});
+            try report(out_, lbl_g, util.common.compareF16(gr_g, gr_r), 0.0);
         }
-
-        // Grouped (m=4, top_k=4, pairs=16)
-        const pairs: u32 = 16;
-        var rids_h: [16]u32 = .{ 0, 1, 2, 0, 1, 3, 2, 1, 0, 4, 5, 6, 7, 1, 2, 0 };
-        const rids_d = try c.arena.allocUpload(c.device, std.mem.sliceAsBytes(&rids_h), 128);
-        const grp_d = try c.arena.alloc(pairs * @sizeOf(abi.Hix2MoeUniqueGroup), 128);
-        const nuniq_d = try c.arena.alloc(16, 128);
-        try launch(c, c.k.qwen4_moe_group_small_m.?, .{ 1, 1, 1 }, .{ 64, 1, 1 }, abi.Hix2Qwen4MoeGroupSmallMArgs{
-            .router_ids_va = rids_d.va, .groups_va = grp_d.va, .num_uniq_va = nuniq_d.va,
-            .pairs = pairs, .top_k = 4, .expert_mod = E, .pad = 2,
-        });
-        const ga_ref = abi.Hix2V5GemvA8GroupedArgs{
-            .x_i8_va = xi8_d.va, .x_sc_va = xsc_d.va, .desc_va = descs_d.va,
-            .groups_va = grp_d.va, .num_uniq_va = nuniq_d.va, .out_va = out_ref_d.va,
-            .out_stride = R, .out_f32 = 0, .use_slc = 3, .x_is_pid = 0,
-        };
-        var ga_got = ga_ref;
-        ga_got.out_va = out_got_d.va;
-        ga_got.use_slc = 1;
-        try launch(c, c.k.v6_gemv_a8_grouped.?, .{ n_rt, pairs, 1 }, .{ 128, 1, 1 }, ga_ref);
-        try launch(c, k_c18_grp, .{ n_rt, pairs, 1 }, .{ 128, 1, 1 }, ga_got);
-        const gr_r = try c.allocator.alloc(u16, pairs * R);
-        defer c.allocator.free(gr_r);
-        const gr_g = try c.allocator.alloc(u16, pairs * R);
-        defer c.allocator.free(gr_g);
-        try c.arena.copyOut(c.device, std.mem.sliceAsBytes(gr_r), out_ref_d);
-        try c.arena.copyOut(c.device, std.mem.sliceAsBytes(gr_g), out_got_d);
-        try report(out, "mistral5_cid18_soa_grouped", util.common.compareF16(gr_g, gr_r), 0.0);
+    }.run;
+    if (c.k.v6_gemv_a8_cid18_soa_m4) |k_c18_m4| {
+        try verifyCidSoaGemvs(c, out, 18, 30, k_c18_m4, c.k.v6_gemv_a8_cid18_soa_m8.?, c.k.v6_gemv_a8_cid18_soa_grouped.?, "mistral5_cid18_soa");
+    }
+    if (c.k.v6_gemv_a8_cid2_soa_m4) |k_c2_m4| {
+        try verifyCidSoaGemvs(c, out, 2, 20, k_c2_m4, c.k.v6_gemv_a8_cid2_soa_m8.?, c.k.v6_gemv_a8_cid2_soa_grouped.?, "mistral5_cid2_soa");
+    }
+    if (c.k.v6_gemv_a8_cid5_soa_m4) |k_c5_m4| {
+        try verifyCidSoaGemvs(c, out, 5, 22, k_c5_m4, c.k.v6_gemv_a8_cid5_soa_m8.?, c.k.v6_gemv_a8_cid5_soa_grouped.?, "mistral5_cid5_soa");
     }
 
     // 5) Dedicated plain8_soa_{m4, m8} vs generic v6_gemv_a8_{m4, m8} (with blk_k=128)
@@ -4036,5 +4324,6 @@ pub fn runTestMistral5(
     try runSyntheticEngineAndTpTest(allocator, io, device, hsaco_dir, topo, gpu_list, mem_kind, .mxfp4, .fp16, out);
     try runSyntheticEngineAndTpTest(allocator, io, device, hsaco_dir, topo, gpu_list, mem_kind, .hi2_v6, .fp16, out);
     try runSyntheticEngineAndTpTest(allocator, io, device, hsaco_dir, topo, gpu_list, mem_kind, .hi2_v6, .int8_per32, out);
+    try runSyntheticOptionC4AndPagerTest(allocator, io, device, hsaco_dir, topo, gpu_list, mem_kind, out);
     try vision_test.runTestMistral5Vision(allocator, io, device, q, sig, hsaco_dir, topo, gpu_list, mem_kind, out);
 }

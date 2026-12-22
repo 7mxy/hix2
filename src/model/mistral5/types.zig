@@ -4,8 +4,11 @@
 const std = @import("std");
 const abi = @import("abi");
 const hal = @import("../../hal/hal.zig");
+const arena_mod = @import("../../mem/arena.zig");
+const expert_pager = @import("../../mem/expert_pager.zig");
 const kv_pager = @import("../../mem/kv_pager.zig");
 const model_config = @import("../../loader/model_config.zig");
+const vocab_head = @import("../../loader/vocab_head.zig");
 const dense_gemm = @import("../dense_gemm.zig");
 const cfgm = @import("config.zig");
 const glp = @import("../../loader/glp.zig");
@@ -40,6 +43,41 @@ pub const Hi2V6Mat = struct {
     cols: u32,
     all_soa: bool = false,
     all_cid18_soa_no_cb3: bool = false,
+    uniform_soa_cid_no_cb3: ?i32 = null,
+};
+
+pub const RowI8Emb = struct {
+    row_i8_va: u64,
+    row_scale_va: u64,
+    rows: u32,
+    cols: u32,
+};
+
+pub const VocabHeadKernels = struct {
+    loaded: bool = false,
+    quant_a16: hal.KernelDesc = std.mem.zeroes(hal.KernelDesc),
+    nt1_stage: hal.KernelDesc = std.mem.zeroes(hal.KernelDesc),
+    nt2_stage: hal.KernelDesc = std.mem.zeroes(hal.KernelDesc),
+    nt3_scatter: hal.KernelDesc = std.mem.zeroes(hal.KernelDesc),
+    nt4_scatter: hal.KernelDesc = std.mem.zeroes(hal.KernelDesc),
+    gather: hal.KernelDesc = std.mem.zeroes(hal.KernelDesc),
+};
+
+pub const VocabHeadWeight = struct {
+    n_classes: u32,
+    total_padded: u32,
+    vocab_local: u32,
+    k_cols: u32,
+    rot_in: u16,
+    col_seed: u32,
+    col_off: u32,
+    classes_desc: arena_mod.VramSlice,
+    row_map: arena_mod.VramSlice,
+    vrow_to_stage: arena_mod.VramSlice,
+    x_hi: arena_mod.VramSlice,
+    x_lo: arena_mod.VramSlice,
+    x_scale: arena_mod.VramSlice,
+    stage: arena_mod.VramSlice,
 };
 
 pub const Mat = union(enum) {
@@ -77,6 +115,8 @@ pub const ExpertBank = union(enum) {
         w2_all_soa: bool = false,
         w1_all_cid18_soa_no_cb3: bool = false,
         w2_all_cid18_soa_no_cb3: bool = false,
+        w1_uniform_soa_cid: ?i32 = null,
+        w2_uniform_soa_cid: ?i32 = null,
     },
     mxfp4: struct {
         w1_q4_va: u64,
@@ -230,12 +270,15 @@ pub const Weights = struct {
     quant_mode: QuantMode,
     blocks_meta: []cfgm.LayerBlock,
     blocks: []BlockWeights,
-    tok_embeddings: F16Mat,
+    tok_embeddings: ?F16Mat = null,
+    tok_embeddings_i8: ?RowI8Emb = null,
     wide_readout_logit_va: u64,
     final_norm_va: u64,
-    output_local: F16Mat,
+    output_local: ?F16Mat = null,
+    vocab_lm_head: ?VocabHeadWeight = null,
     vocab_start: u32,
     vocab_local: u32,
+    expert_pager: ?expert_pager.MoeExpertPager = null,
     mtp: ?MtpWeights = null,
     vision: ?VisionWeights = null,
     n_gdp: u32,
@@ -246,6 +289,7 @@ pub const Weights = struct {
     hi2_col_seed: u32,
 
     pub fn deinit(self: *Weights, allocator: std.mem.Allocator) void {
+        if (self.expert_pager) |*ep| ep.deinit();
         if (self.vision) |v| allocator.free(v.blocks);
         allocator.free(self.blocks);
         allocator.free(self.blocks_meta);
@@ -255,6 +299,7 @@ pub const Weights = struct {
 pub const Kernels = struct {
     // mistral5_ops.hsaco
     wide_embed_init: hal.KernelDesc,
+    wide_embed_init_i8: hal.KernelDesc,
     embed_inject: hal.KernelDesc,
     wide_read_rmsnorm: hal.KernelDesc,
     wide_read_rmsnorm_fwht: hal.KernelDesc,
@@ -319,6 +364,12 @@ pub const Kernels = struct {
     v6_gemv_a8_cid18_soa_m4: ?hal.KernelDesc = null,
     v6_gemv_a8_cid18_soa_m8: ?hal.KernelDesc = null,
     v6_gemv_a8_cid18_soa_grouped: ?hal.KernelDesc = null,
+    v6_gemv_a8_cid2_soa_m4: ?hal.KernelDesc = null,
+    v6_gemv_a8_cid2_soa_m8: ?hal.KernelDesc = null,
+    v6_gemv_a8_cid2_soa_grouped: ?hal.KernelDesc = null,
+    v6_gemv_a8_cid5_soa_m4: ?hal.KernelDesc = null,
+    v6_gemv_a8_cid5_soa_m8: ?hal.KernelDesc = null,
+    v6_gemv_a8_cid5_soa_grouped: ?hal.KernelDesc = null,
     v6_gemv_a8_plain8_soa_m4: ?hal.KernelDesc = null,
     v6_gemv_a8_plain8_soa_m8: ?hal.KernelDesc = null,
     v6_gemm_a8: ?hal.KernelDesc = null,
@@ -329,8 +380,11 @@ pub const Kernels = struct {
     v6_gemm_a8_bm64_bn128: ?hal.KernelDesc = null,
     v6_gemm_a8_bm64_bn128_plain8: ?hal.KernelDesc = null,
     v6_gemm_a8_bm64_bn128_cid18: ?hal.KernelDesc = null,
+    v6_gemm_a8_bm64_bn128_cid2: ?hal.KernelDesc = null,
+    v6_gemm_a8_bm64_bn128_cid5: ?hal.KernelDesc = null,
     qwen4_moe_sort_tiles_1cta: ?hal.KernelDesc = null,
     qwen4_moe_group_small_m: ?hal.KernelDesc = null,
+    vocab_head: VocabHeadKernels = .{},
 
     // mxfp_gemm.hsaco
     mxfp4_quant_act_i8: hal.KernelDesc,
@@ -360,6 +414,7 @@ pub fn loadKernels(
 
     var k = Kernels{
         .wide_embed_init = try device.getKernel(m5_mod, "hix2_mistral5_wide_embed_init_f16"),
+        .wide_embed_init_i8 = try device.getKernel(m5_mod, "hix2_mistral5_wide_embed_init_i8"),
         .embed_inject = try device.getKernel(m5_mod, "hix2_mistral5_embed_inject_f16"),
         .wide_read_rmsnorm = try device.getKernel(m5_mod, "hix2_mistral5_wide_read_rmsnorm_f16"),
         .wide_read_rmsnorm_fwht = try device.getKernel(m5_mod, "hix2_mistral5_wide_read_rmsnorm_fwht_i8"),
@@ -426,6 +481,12 @@ pub fn loadKernels(
     k.v6_gemv_a8_cid18_soa_m4 = try device.getKernel(v6_mod, "hix2_v6_gemv_a8_cid18_soa_m4");
     k.v6_gemv_a8_cid18_soa_m8 = try device.getKernel(v6_mod, "hix2_v6_gemv_a8_cid18_soa_m8");
     k.v6_gemv_a8_cid18_soa_grouped = try device.getKernel(v6_mod, "hix2_v6_gemv_a8_cid18_soa_grouped");
+    k.v6_gemv_a8_cid2_soa_m4 = try device.getKernel(v6_mod, "hix2_v6_gemv_a8_cid2_soa_m4");
+    k.v6_gemv_a8_cid2_soa_m8 = try device.getKernel(v6_mod, "hix2_v6_gemv_a8_cid2_soa_m8");
+    k.v6_gemv_a8_cid2_soa_grouped = try device.getKernel(v6_mod, "hix2_v6_gemv_a8_cid2_soa_grouped");
+    k.v6_gemv_a8_cid5_soa_m4 = try device.getKernel(v6_mod, "hix2_v6_gemv_a8_cid5_soa_m4");
+    k.v6_gemv_a8_cid5_soa_m8 = try device.getKernel(v6_mod, "hix2_v6_gemv_a8_cid5_soa_m8");
+    k.v6_gemv_a8_cid5_soa_grouped = try device.getKernel(v6_mod, "hix2_v6_gemv_a8_cid5_soa_grouped");
     k.v6_gemv_a8_plain8_soa_m4 = try device.getKernel(v6_mod, "hix2_v6_gemv_a8_plain8_soa_m4");
     k.v6_gemv_a8_plain8_soa_m8 = try device.getKernel(v6_mod, "hix2_v6_gemv_a8_plain8_soa_m8");
     k.v6_gemm_a8 = try device.getKernel(v6_mod, "hix2_v6_gemm_a8");
@@ -436,8 +497,19 @@ pub fn loadKernels(
     k.v6_gemm_a8_bm64_bn128 = try device.getKernel(v6_mod, "hix2_v6_gemm_a8_bm64_bn128");
     k.v6_gemm_a8_bm64_bn128_plain8 = try device.getKernel(v6_mod, "hix2_v6_gemm_a8_bm64_bn128_plain8");
     k.v6_gemm_a8_bm64_bn128_cid18 = try device.getKernel(v6_mod, "hix2_v6_gemm_a8_bm64_bn128_cid18");
+    k.v6_gemm_a8_bm64_bn128_cid2 = try device.getKernel(v6_mod, "hix2_v6_gemm_a8_bm64_bn128_cid2");
+    k.v6_gemm_a8_bm64_bn128_cid5 = try device.getKernel(v6_mod, "hix2_v6_gemm_a8_bm64_bn128_cid5");
     k.qwen4_moe_sort_tiles_1cta = try device.getKernel(qmoe_mod, "hix2_qwen4_moe_sort_tiles_1cta");
     k.qwen4_moe_group_small_m = try device.getKernel(qmoe_mod, "hix2_qwen4_moe_group_small_m");
+    k.vocab_head = if (device.loadHsacoFile(allocator, io, dev_idx, hsaco_dir, "vocab_head.hsaco")) |vh_mod| .{
+        .loaded = true,
+        .quant_a16 = try device.getKernel(vh_mod, "hix2_kir_vocab_lm_head_quant_a16"),
+        .nt1_stage = try device.getKernel(vh_mod, "hix2_kir_vocab_lm_head_nt1_stage"),
+        .nt2_stage = try device.getKernel(vh_mod, "hix2_kir_vocab_lm_head_nt2_stage"),
+        .nt3_scatter = try device.getKernel(vh_mod, "hix2_kir_vocab_lm_head_nt3_scatter"),
+        .nt4_scatter = try device.getKernel(vh_mod, "hix2_kir_vocab_lm_head_nt4_scatter"),
+        .gather = try device.getKernel(vh_mod, "hix2_kir_vocab_lm_head_gather"),
+    } else |_| .{};
     return k;
 }
 

@@ -313,7 +313,7 @@ struct Hix2V5GemvA8GroupedArgs {
 };
 
 /* -------------------------------------------------------------------------
- * HI2 v6.0 / v6.1 (hi2v6) ABI (16x16 tiles, 33 u24_trellis/plain codecs, outer_svh, optional blk_scale)
+ * HI2 v6.0 / v6.1 (hi2v6) ABI (16x16 tiles, 39 u24_trellis/plain codecs, outer_svh, optional blk_scale)
  * ------------------------------------------------------------------------- */
 #define HIX2_HI2V6_TILE_H           16u
 #define HIX2_HI2V6_TILE_W           16u
@@ -332,7 +332,7 @@ struct Hix2Hi2V6Desc {
     uint32_t cb3_b_words[2]; /* 8x int8 packed LE */
     uint32_t r_total;        /* logical output rows R (multiple of 16) */
     uint32_t k_cols;         /* logical input cols K (multiple of 16 and rot_in) */
-    int32_t  uniform_cid;    /* 0..32 if uniform SoA, -1 if mixed */
+    int32_t  uniform_cid;    /* 0..38 if uniform SoA, -1 if mixed */
     uint32_t n_words;        /* words per tile if uniform_cid >= 0, else 0 */
     uint16_t rot_in;         /* 128, 256, or 512 */
     uint16_t rot_out;        /* 1 or 128 */

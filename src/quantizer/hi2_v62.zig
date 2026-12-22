@@ -124,6 +124,13 @@ fn scalarTriCodecSupported(spec: v6.V6CodeSpec) bool {
 /// Generic scalar families: codebook sum (`p3sum`) and two-stream nibble
 /// (`ih4s`) with 0/1/2 fine bits per weight, plus every fine-bit f1
 /// `u24_tri` codec through the same Viterbi evaluator.
+fn scalarGenericCodecSupported(spec: v6.V6CodeSpec) bool {
+    if (spec.fam == v6.FAM_U24_TRI) return spec.f_bits >= 1 and spec.f_bits <= 2;
+    if (spec.fam != v6.FAM_U24_IH4S and spec.fam != v6.FAM_U24_P3SUM and spec.fam != v6.FAM_U24_P4SUM) return false;
+    return spec.f_bits <= 3;
+}
+
+/// Batch encoder support (matches `kir_plan.batchCodecSupported`).
 fn genericCodecSupported(spec: v6.V6CodeSpec) bool {
     if (spec.fam == v6.FAM_U24_TRI) return spec.f_bits == 1;
     if (spec.fam != v6.FAM_U24_IH4S and spec.fam != v6.FAM_U24_P3SUM) return false;
@@ -138,13 +145,14 @@ fn sigmaCFor(cid: u8) f64 {
         15 => 31.169, 16 => 33.399, 17 => 31.169, 18 => 34.864, 19 => 37.901,
         20 => 35.951, 21 => 39.205, 22 => 17.9, 23 => 73.32, 24 => 28.866,
         25 => 36.447, 26 => 34.605, 27 => 36.447, 28 => 28.788, 29 => 36.337,
-        30 => 42.149, 31 => 36.309, 32 => 36.66,
+        30 => 42.149, 31 => 36.309, 32 => 36.66, 33 => 5.196, 34 => 6.856,
+        35 => 6.856, 36 => 36.447, 37 => 36.447, 38 => 31.169,
         else => 5.196,
     };
 }
 
 fn scalarCodecSupported(spec: v6.V6CodeSpec) bool {
-    return scalarTriCodecSupported(spec) or genericCodecSupported(spec);
+    return scalarTriCodecSupported(spec) or scalarGenericCodecSupported(spec);
 }
 
 
@@ -587,7 +595,7 @@ pub fn encodeTriTile(
     words_out: []u32,
 ) !void {
     const spec = try v6.codeSpec(cid);
-    if (genericCodecSupported(spec)) {
+    if (scalarGenericCodecSupported(spec)) {
         return encodeGenericTile(allocator, cid, spec, target, q_out, words_out);
     }
     if (!scalarTriCodecSupported(spec)) {
@@ -843,6 +851,13 @@ fn fineBaseLanes(
                 lanes[v] = @as(i32, ca[(bk >> 5) & 7]) + @as(i32, cb[(bk >> 1) & 7]);
             }
         },
+        v6.FAM_U24_P4SUM => {
+            for (0..4) |v| {
+                const sh: u5 = @intCast(8 * v);
+                const bk: usize = @intCast((a >> sh) & 0xFF);
+                lanes[v] = @as(i32, v6.DEFAULT_CB4_A[(bk >> 4) & 15]) + @as(i32, v6.DEFAULT_CB4_B[bk & 15]);
+            }
+        },
         else => unreachable,
     }
 }
@@ -881,6 +896,12 @@ fn evalGenericStep(
             const f: i32 = @intFromFloat(std.math.clamp(r, 0.0, 3.0));
             tot = std.math.clamp(c + delta_i * (2 * f - 3), -127, 127);
             fw |= @as(u32, @intCast(f)) << sh;
+        } else if (fb == 3) {
+            const arg: f32 = (yv - @as(f32, @floatFromInt(c))) / delta_f + 4.0;
+            const r = roundEvenF32(arg);
+            const f: i32 = @intFromFloat(std.math.clamp(r, 0.0, 7.0));
+            tot = std.math.clamp(c + delta_i * (f - 4), -127, 127);
+            fw |= @as(u32, @intCast(f)) << sh;
         } else {
             unreachable;
         }
@@ -901,7 +922,7 @@ fn encodeGenericTile(
 ) !void {
     _ = allocator;
     _ = cid;
-    if (!genericCodecSupported(spec)) return error.UnsupportedCodec;
+    if (!scalarGenericCodecSupported(spec)) return error.UnsupportedCodec;
     if (words_out.len != spec.n_words) return error.InvalidHi2V6TileWords;
 
     const ca = v6.scaleCb3Table(v6.DEFAULT_CB3_A, spec.cb_pct);
@@ -1692,4 +1713,31 @@ test "quantize-tensor --target-bpw 2.75 works without Metal or KFD" {
     }
     try std.testing.expect(ref > 0.0);
     try std.testing.expect(err / ref < 0.25);
+}
+
+test "scalar encoder supports cid 34, 35 (u24_tri f2) and 36, 37 (p4sum f3) cleanly" {
+    const allocator = std.testing.allocator;
+    const rows: usize = 16;
+    const cols: usize = 128;
+    const n_kt = cols / 16;
+    var data: [rows * cols]f32 = undefined;
+    for (&data, 0..) |*x, i| {
+        x.* = @as(f32, @floatFromInt(@as(i32, @intCast((i * 17) % 31)) - 15)) / 5.0;
+    }
+    for ([_]u8{ 34, 35, 36, 37 }) |cid| {
+        const spec = try v6.codeSpec(cid);
+        var enc = try encodeMatrixBlk(allocator, cid, rows, cols, &data, 0);
+        defer enc.deinit(allocator);
+        try std.testing.expectEqual(n_kt * @as(usize, spec.n_words), enc.codes.len);
+        const tile_off = try allocator.alloc(u32, n_kt + 1);
+        defer allocator.free(tile_off);
+        for (0..n_kt) |kt| tile_off[kt] = @intCast(kt * spec.n_words);
+        tile_off[n_kt] = @intCast(enc.codes.len);
+        const tile_ids = try allocator.alloc(u8, n_kt);
+        defer allocator.free(tile_ids);
+        @memset(tile_ids, cid);
+        const decoded = try v6.dequantizeLinearV6F64(allocator, enc.codes, tile_off, tile_ids, enc.row_scale, rows, cols, .{});
+        defer allocator.free(decoded);
+        for (decoded) |y| try std.testing.expect(std.math.isFinite(y));
+    }
 }

@@ -8,7 +8,6 @@
 //!      vs CPU baseline JPEG RGB parity (`cos >= 0.999`).
 //!   4. End-to-end synthetic vision pack + `Mistral5Engine` multimodal enqueue/prefill + text-only rejection.
 const std = @import("std");
-const linux = std.os.linux;
 const util = @import("util");
 const hal = @import("../../hal/hal.zig");
 const vcn = @import("../../hal/vcn.zig");
@@ -30,9 +29,7 @@ fn f16BitsToF64(bits: u16) f64 {
 }
 
 fn nowNs() i128 {
-    var ts: linux.timespec = undefined;
-    _ = linux.clock_gettime(.MONOTONIC, &ts);
-    return @as(i128, ts.sec) * 1_000_000_000 + ts.nsec;
+    return util.common.nowNs();
 }
 
 fn fillDeterministicF16(buf: []u16, seed_in: u64, scale: f32) void {
@@ -709,7 +706,7 @@ fn testSyntheticEngineMultimodal(
     mem_kind: hal.MemKind,
     out: anytype,
 ) !void {
-    const pid = linux.getpid();
+    const pid = util.common.getPid();
     const base_tmp = try std.fmt.allocPrint(allocator, ".zig-cache/tmp_m5vis_{d}", .{pid});
     defer allocator.free(base_tmp);
     const dir_path = try std.fmt.allocPrint(allocator, "{s}/ckpt", .{base_tmp});

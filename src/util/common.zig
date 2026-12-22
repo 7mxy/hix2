@@ -1,13 +1,41 @@
 const std = @import("std");
-const linux = std.os.linux;
+const builtin = @import("builtin");
+const is_linux = builtin.os.tag == .linux;
+const linux = if (is_linux) std.os.linux else struct {};
+
+pub const Fd = if (is_linux) std.os.linux.fd_t else std.posix.fd_t;
 
 pub fn nowNs() i128 {
-    var ts: linux.timespec = undefined;
-    _ = linux.clock_gettime(.MONOTONIC, &ts);
-    return @as(i128, ts.sec) * 1_000_000_000 + ts.nsec;
+    if (comptime is_linux) {
+        var ts: linux.timespec = undefined;
+        _ = linux.clock_gettime(.MONOTONIC, &ts);
+        return @as(i128, ts.sec) * 1_000_000_000 + ts.nsec;
+    } else {
+        var ts: std.c.timespec = undefined;
+        _ = std.c.clock_gettime(std.c.CLOCK.MONOTONIC, &ts);
+        return @as(i128, ts.sec) * 1_000_000_000 + ts.nsec;
+    }
 }
 
-pub const FutexMutex = struct {
+pub fn nanosleepNs(ns: u64) void {
+    if (comptime is_linux) {
+        var ts = linux.timespec{ .sec = @intCast(ns / 1_000_000_000), .nsec = @intCast(ns % 1_000_000_000) };
+        _ = linux.nanosleep(&ts, null);
+    } else {
+        var ts = std.c.timespec{ .sec = @intCast(ns / 1_000_000_000), .nsec = @intCast(ns % 1_000_000_000) };
+        _ = std.c.nanosleep(&ts, null);
+    }
+}
+
+pub fn getPid() u32 {
+    if (comptime is_linux) {
+        return @intCast(linux.getpid());
+    } else {
+        return @intCast(std.c.getpid());
+    }
+}
+
+pub const FutexMutex = if (is_linux) struct {
     state: std.atomic.Value(u32) = .init(0),
 
     pub fn lock(self: *FutexMutex) void {
@@ -22,6 +50,16 @@ pub const FutexMutex = struct {
         if (self.state.swap(0, .release) == 2) {
             _ = linux.futex_3arg(&self.state.raw, .{ .cmd = .WAKE, .private = true }, 1);
         }
+    }
+} else struct {
+    mu: std.Io.Mutex = .init,
+
+    pub fn lock(self: *FutexMutex) void {
+        self.mu.lockUncancelable(std.Io.Threaded.global_single_threaded.io());
+    }
+
+    pub fn unlock(self: *FutexMutex) void {
+        self.mu.unlock(std.Io.Threaded.global_single_threaded.io());
     }
 };
 
@@ -155,79 +193,300 @@ pub fn alignUpU64(val: u64, alignment: u64) u64 {
     return std.mem.alignForward(u64, val, alignment);
 }
 
-pub fn writeAllFd(fd: linux.fd_t, data: []const u8) !void {
+pub fn writeAllFd(fd: Fd, data: []const u8) !void {
     var off: usize = 0;
     while (off < data.len) {
-        const w = linux.write(fd, data[off..].ptr, data.len - off);
-        const err = linux.errno(w);
-        if (err != .SUCCESS) {
-            if (err == .INTR or err == .AGAIN) continue;
-            return error.WriteFailed;
+        if (comptime is_linux) {
+            const w = linux.write(fd, data[off..].ptr, data.len - off);
+            const err = linux.errno(w);
+            if (err != .SUCCESS) {
+                if (err == .INTR or err == .AGAIN) continue;
+                return error.WriteFailed;
+            }
+            if (w == 0) return error.WriteFailed;
+            off += w;
+        } else {
+            const rc = std.c.write(fd, data[off..].ptr, data.len - off);
+            if (rc < 0) {
+                const err = std.c.errno(rc);
+                if (err == .INTR or err == .AGAIN) continue;
+                return error.WriteFailed;
+            }
+            if (rc == 0) return error.WriteFailed;
+            off += @intCast(rc);
         }
-        if (w == 0) return error.WriteFailed;
-        off += w;
     }
 }
 
-pub fn readExactFd(fd: linux.fd_t, dst: []u8) !void {
+pub fn readExactFd(fd: Fd, dst: []u8) !void {
     var got: usize = 0;
     while (got < dst.len) {
-        const rc = linux.read(fd, dst[got..].ptr, dst.len - got);
-        const err = linux.errno(rc);
-        if (err == .INTR) continue;
-        if (err != .SUCCESS) return error.ReadFailed;
-        if (rc == 0) return error.UnexpectedEof;
-        got += rc;
+        if (comptime is_linux) {
+            const rc = linux.read(fd, dst[got..].ptr, dst.len - got);
+            const err = linux.errno(rc);
+            if (err == .INTR) continue;
+            if (err != .SUCCESS) return error.ReadFailed;
+            if (rc == 0) return error.UnexpectedEof;
+            got += rc;
+        } else {
+            const rc = std.c.read(fd, dst[got..].ptr, dst.len - got);
+            if (rc < 0) {
+                if (std.c.errno(rc) == .INTR) continue;
+                return error.ReadFailed;
+            }
+            if (rc == 0) return error.UnexpectedEof;
+            got += @intCast(rc);
+        }
     }
 }
 
 var tmp_dir_seq_counter: std.atomic.Value(u32) = std.atomic.Value(u32).init(0);
 
 pub fn createPrivateTmpDir(allocator: std.mem.Allocator, prefix: []const u8) ![]u8 {
-    const pid: u32 = @intCast(linux.getpid());
+    const pid = getPid();
     for (0..256) |_| {
         const seq = tmp_dir_seq_counter.fetchAdd(1, .monotonic);
         const dir_z = try std.fmt.allocPrintSentinel(allocator, "{s}_{d}_{d}", .{ prefix, pid, seq }, 0);
-        const rc = linux.mkdir(dir_z.ptr, 0o700);
-        const err = linux.errno(rc);
-        if (err == .SUCCESS) {
-            const out_dir = allocator.dupe(u8, dir_z) catch |e| {
-                _ = linux.rmdir(dir_z.ptr);
+        if (comptime is_linux) {
+            const rc = linux.mkdir(dir_z.ptr, 0o700);
+            const err = linux.errno(rc);
+            if (err == .SUCCESS) {
+                const out_dir = allocator.dupe(u8, dir_z) catch |e| {
+                    _ = linux.rmdir(dir_z.ptr);
+                    allocator.free(dir_z);
+                    return e;
+                };
                 allocator.free(dir_z);
-                return e;
-            };
+                return out_dir;
+            }
             allocator.free(dir_z);
-            return out_dir;
+            if (err != .EXIST) return error.MkdirFailed;
+        } else {
+            const rc = std.c.mkdir(dir_z.ptr, 0o700);
+            if (rc == 0) {
+                const out_dir = allocator.dupe(u8, dir_z) catch |e| {
+                    _ = std.c.rmdir(dir_z.ptr);
+                    allocator.free(dir_z);
+                    return e;
+                };
+                allocator.free(dir_z);
+                return out_dir;
+            }
+            const err = std.c.errno(rc);
+            allocator.free(dir_z);
+            if (err != .EXIST) return error.MkdirFailed;
         }
-        allocator.free(dir_z);
-        if (err != .EXIST) return error.MkdirFailed;
     }
     return error.TooManyTmpRetries;
 }
 
-pub fn preadExactFd(fd: linux.fd_t, dst: []u8, offset: u64) !void {
-    var off: usize = 0;
-    while (off < dst.len) {
-        const rc = linux.pread(fd, dst[off..].ptr, dst.len - off, @intCast(offset + off));
-        const err = linux.errno(rc);
-        if (err == .INTR) continue;
-        if (err != .SUCCESS) return error.ReadFailed;
-        const n: usize = rc;
-        if (n == 0) return error.UnexpectedEof;
-        off += n;
+pub fn preadSomeFd(fd: Fd, dst: []u8, offset: u64) !usize {
+    while (true) {
+        if (comptime is_linux) {
+            const rc = linux.pread(fd, dst.ptr, dst.len, @intCast(offset));
+            const err = linux.errno(rc);
+            if (err == .INTR) continue;
+            if (err != .SUCCESS) return error.ReadFailed;
+            return @intCast(rc);
+        } else {
+            const rc = std.c.pread(fd, dst.ptr, dst.len, @intCast(offset));
+            if (rc < 0) {
+                if (std.c.errno(rc) == .INTR) continue;
+                return error.ReadFailed;
+            }
+            return @intCast(rc);
+        }
     }
 }
 
-pub fn pwriteExactFd(fd: linux.fd_t, src: []const u8, offset: u64) !void {
+pub fn preadExactFd(fd: Fd, dst: []u8, offset: u64) !void {
+    var off: usize = 0;
+    while (off < dst.len) {
+        if (comptime is_linux) {
+            const rc = linux.pread(fd, dst[off..].ptr, dst.len - off, @intCast(offset + off));
+            const err = linux.errno(rc);
+            if (err == .INTR) continue;
+            if (err != .SUCCESS) return error.ReadFailed;
+            const n: usize = rc;
+            if (n == 0) return error.UnexpectedEof;
+            off += n;
+        } else {
+            const rc = std.c.pread(fd, dst[off..].ptr, dst.len - off, @intCast(offset + off));
+            if (rc < 0) {
+                if (std.c.errno(rc) == .INTR) continue;
+                return error.ReadFailed;
+            }
+            const n: usize = @intCast(rc);
+            if (n == 0) return error.UnexpectedEof;
+            off += n;
+        }
+    }
+}
+
+pub fn pwriteExactFd(fd: Fd, src: []const u8, offset: u64) !void {
     var off: usize = 0;
     while (off < src.len) {
-        const rc = linux.pwrite(fd, src[off..].ptr, src.len - off, @intCast(offset + off));
+        if (comptime is_linux) {
+            const rc = linux.pwrite(fd, src[off..].ptr, src.len - off, @intCast(offset + off));
+            const err = linux.errno(rc);
+            if (err == .INTR) continue;
+            if (err != .SUCCESS) return error.WriteFailed;
+            const n: usize = rc;
+            if (n == 0) return error.WriteFailed;
+            off += n;
+        } else {
+            const rc = std.c.pwrite(fd, src[off..].ptr, src.len - off, @intCast(offset + off));
+            if (rc < 0) {
+                if (std.c.errno(rc) == .INTR) continue;
+                return error.WriteFailed;
+            }
+            const n: usize = @intCast(rc);
+            if (n == 0) return error.WriteFailed;
+            off += n;
+        }
+    }
+}
+
+pub const OpenMode = enum { read, write_trunc, write_excl, rdwr_creat, rdwr_creat_trunc, rdwr_creat_append, rdwr_creat_excl_nofollow, rdonly_creat_excl };
+
+pub fn openFd(path_z: [*:0]const u8, mode: OpenMode, perm: u32) !Fd {
+    if (comptime is_linux) {
+        const flags: linux.O = switch (mode) {
+            .read => .{ .ACCMODE = .RDONLY, .CLOEXEC = true },
+            .write_trunc => .{ .ACCMODE = .WRONLY, .CREAT = true, .TRUNC = true, .CLOEXEC = true },
+            .write_excl => .{ .ACCMODE = .WRONLY, .CREAT = true, .EXCL = true, .CLOEXEC = true },
+            .rdwr_creat => .{ .ACCMODE = .RDWR, .CREAT = true, .CLOEXEC = true },
+            .rdwr_creat_trunc => .{ .ACCMODE = .RDWR, .CREAT = true, .TRUNC = true, .CLOEXEC = true },
+            .rdwr_creat_append => .{ .ACCMODE = .RDWR, .CREAT = true, .APPEND = true, .CLOEXEC = true },
+            .rdwr_creat_excl_nofollow => .{ .ACCMODE = .RDWR, .CREAT = true, .EXCL = true, .NOFOLLOW = true, .CLOEXEC = true },
+            .rdonly_creat_excl => .{ .ACCMODE = .RDONLY, .CREAT = true, .EXCL = true, .CLOEXEC = true },
+        };
+        const rc = linux.open(path_z, flags, @intCast(perm));
         const err = linux.errno(rc);
-        if (err == .INTR) continue;
-        if (err != .SUCCESS) return error.WriteFailed;
-        const n: usize = rc;
-        if (n == 0) return error.WriteFailed;
-        off += n;
+        if (err != .SUCCESS) {
+            if (mode == .write_excl and err == .EXIST) return error.PathAlreadyExists;
+            return error.OpenFailed;
+        }
+        return @intCast(rc);
+    } else {
+        const flags: std.c.O = switch (mode) {
+            .read => .{ .ACCMODE = .RDONLY, .CLOEXEC = true },
+            .write_trunc => .{ .ACCMODE = .WRONLY, .CREAT = true, .TRUNC = true, .CLOEXEC = true },
+            .write_excl => .{ .ACCMODE = .WRONLY, .CREAT = true, .EXCL = true, .CLOEXEC = true },
+            .rdwr_creat => .{ .ACCMODE = .RDWR, .CREAT = true, .CLOEXEC = true },
+            .rdwr_creat_trunc => .{ .ACCMODE = .RDWR, .CREAT = true, .TRUNC = true, .CLOEXEC = true },
+            .rdwr_creat_append => .{ .ACCMODE = .RDWR, .CREAT = true, .APPEND = true, .CLOEXEC = true },
+            .rdwr_creat_excl_nofollow => .{ .ACCMODE = .RDWR, .CREAT = true, .EXCL = true, .NOFOLLOW = true, .CLOEXEC = true },
+            .rdonly_creat_excl => .{ .ACCMODE = .RDONLY, .CREAT = true, .EXCL = true, .CLOEXEC = true },
+        };
+        const rc = std.c.open(path_z, flags, @as(std.c.mode_t, @intCast(perm)));
+        if (rc < 0) {
+            const err = std.c.errno(rc);
+            if (mode == .write_excl and err == .EXIST) return error.PathAlreadyExists;
+            return error.OpenFailed;
+        }
+        return @intCast(rc);
+    }
+}
+
+pub fn closeFd(fd: Fd) void {
+    if (comptime is_linux) {
+        _ = linux.close(fd);
+    } else {
+        _ = std.c.close(fd);
+    }
+}
+
+pub fn lseekEnd(fd: Fd) !u64 {
+    if (comptime is_linux) {
+        const rc = linux.lseek(fd, 0, linux.SEEK.END);
+        if (linux.errno(rc) != .SUCCESS) return error.SeekFailed;
+        return @intCast(rc);
+    } else {
+        const rc = std.c.lseek(fd, 0, std.c.SEEK.END);
+        if (rc < 0) return error.SeekFailed;
+        return @intCast(rc);
+    }
+}
+
+pub fn mmapReadPrivate(fd: Fd, size: usize) ![]align(4096) const u8 {
+    if (comptime is_linux) {
+        const rc = linux.mmap(null, size, .{ .READ = true }, .{ .TYPE = .PRIVATE }, fd, 0);
+        if (linux.errno(rc) != .SUCCESS) return error.MmapFailed;
+        const ptr: [*]align(4096) const u8 = @ptrFromInt(rc);
+        return ptr[0..size];
+    } else {
+        const res = std.c.mmap(null, size, .{ .READ = true }, .{ .TYPE = .PRIVATE }, fd, 0);
+        if (res == std.c.MAP_FAILED) return error.MmapFailed;
+        const ptr: [*]align(4096) const u8 = @ptrCast(@alignCast(res));
+        return ptr[0..size];
+    }
+}
+
+pub fn munmapSlice(slice: []align(4096) const u8) void {
+    if (comptime is_linux) {
+        _ = linux.munmap(@ptrFromInt(@intFromPtr(slice.ptr)), slice.len);
+    } else {
+        _ = std.c.munmap(@ptrCast(@alignCast(@constCast(slice.ptr))), slice.len);
+    }
+}
+
+pub fn unlinkZ(path_z: [*:0]const u8) void {
+    if (comptime is_linux) {
+        _ = linux.unlink(path_z);
+    } else {
+        _ = std.c.unlink(path_z);
+    }
+}
+
+pub fn renameZ(old_z: [*:0]const u8, new_z: [*:0]const u8) !void {
+    if (comptime is_linux) {
+        if (linux.errno(linux.rename(old_z, new_z)) != .SUCCESS) return error.RenameFailed;
+    } else {
+        if (std.c.rename(old_z, new_z) != 0) return error.RenameFailed;
+    }
+}
+
+pub fn rmdirZ(path_z: [*:0]const u8) void {
+    if (comptime is_linux) {
+        _ = linux.rmdir(path_z);
+    } else {
+        _ = std.c.rmdir(path_z);
+    }
+}
+
+pub fn accessExistsZ(path_z: [*:0]const u8) bool {
+    if (comptime is_linux) {
+        return linux.errno(linux.access(path_z, 0)) == .SUCCESS;
+    } else {
+        return std.c.access(path_z, 0) == 0;
+    }
+}
+
+pub fn flockEx(fd: Fd) !void {
+    const LOCK_EX: c_int = 2;
+    while (true) {
+        if (comptime is_linux) {
+            const frc = linux.syscall2(.flock, @as(usize, @bitCast(@as(isize, fd))), LOCK_EX);
+            const ferr = linux.errno(frc);
+            if (ferr == .SUCCESS) return;
+            if (ferr == .INTR) continue;
+            return error.LockFailed;
+        } else {
+            const rc = std.c.flock(fd, LOCK_EX);
+            if (rc == 0) return;
+            if (std.c.errno(rc) == .INTR) continue;
+            return error.LockFailed;
+        }
+    }
+}
+
+pub fn flockUn(fd: Fd) void {
+    const LOCK_UN: c_int = 8;
+    if (comptime is_linux) {
+        _ = linux.syscall2(.flock, @as(usize, @bitCast(@as(isize, fd))), LOCK_UN);
+    } else {
+        _ = std.c.flock(fd, LOCK_UN);
     }
 }
 
@@ -236,14 +495,11 @@ pub fn readFileMalloc(allocator: std.mem.Allocator, path: []const u8, max_bytes:
     defer allocator.free(path_z);
     @memcpy(path_z, path);
 
-    const open_rc = linux.open(path_z.ptr, .{ .ACCMODE = .RDONLY, .CLOEXEC = true }, 0);
-    if (linux.errno(open_rc) != .SUCCESS) return error.OpenFailed;
-    const fd: linux.fd_t = @intCast(open_rc);
-    defer _ = linux.close(fd);
+    const fd = try openFd(path_z.ptr, .read, 0);
+    defer closeFd(fd);
 
-    const size_rc = linux.lseek(fd, 0, linux.SEEK.END);
-    if (linux.errno(size_rc) != .SUCCESS) return error.SeekFailed;
-    const file_size: usize = @intCast(size_rc);
+    const file_size_u64 = try lseekEnd(fd);
+    const file_size: usize = @intCast(file_size_u64);
     if (file_size > max_bytes) return error.FileTooBig;
 
     const out = try allocator.alloc(u8, file_size);

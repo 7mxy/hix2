@@ -1,12 +1,13 @@
 const std = @import("std");
 const builtin = @import("builtin");
-const linux = std.os.linux;
+const is_linux = builtin.os.tag == .linux;
+const linux = if (is_linux) std.os.linux else struct {};
 const util = @import("util");
 const hal = @import("../hal/hal.zig");
 const ebpf_monitor = @import("ebpf_monitor.zig");
 
 /// Retained `.stapsdt.base` marker for ASLR-safe USDT ELF notes (`libbpf` / `bpftrace`).
-export const hix2_stapsdt_base: u8 linksection(".stapsdt.base") = 0;
+export const hix2_stapsdt_base: u8 linksection(if (builtin.os.tag == .linux) ".stapsdt.base" else "__DATA,__stapsdt_base") = 0;
 
 /// Zero-overhead USDT probe (2 × u64 args). Emits a single `nop` (`0x90`) on x86_64 Linux
 /// and a `.note.stapsdt` descriptor so eBPF `uprobe`/USDT consumers can attach dynamically.
@@ -152,23 +153,7 @@ pub const PhaseId = enum(u8) {
     }
 };
 
-const FutexMutex = struct {
-    state: std.atomic.Value(u32) = .init(0),
-
-    fn lock(self: *FutexMutex) void {
-        if (self.state.cmpxchgWeak(0, 1, .acquire, .monotonic) == null) return;
-        while (true) {
-            if (self.state.swap(2, .acquire) == 0) return;
-            _ = linux.futex_4arg(&self.state.raw, .{ .cmd = .WAIT, .private = true }, 2, null);
-        }
-    }
-
-    fn unlock(self: *FutexMutex) void {
-        if (self.state.swap(0, .release) == 2) {
-            _ = linux.futex_3arg(&self.state.raw, .{ .cmd = .WAKE, .private = true }, 1);
-        }
-    }
-};
+const FutexMutex = util.common.FutexMutex;
 
 pub const EventKind = enum(u8) {
     req_enqueue = 1,
@@ -301,9 +286,8 @@ pub const KFD_SMI_EVENT_MASK_ALL_SELF: u64 =
     (1 << 10); // UNMAP_FROM_GPU
 
 pub fn nowMonotonicNs() u64 {
-    var ts: linux.timespec = undefined;
-    _ = linux.clock_gettime(.MONOTONIC, &ts);
-    return @as(u64, @intCast(ts.sec)) * 1_000_000_000 + @as(u64, @intCast(ts.nsec));
+    const ns = util.common.nowNs();
+    return if (ns > 0) @intCast(ns) else 0;
 }
 
 pub const ProfSession = struct {
@@ -450,7 +434,7 @@ pub const ProfSession = struct {
         self.device.setQueueKernelTrace(self.q, null);
         self.device.setQueueProfiling(self.q, false);
         if (self.smi_fd >= 0) {
-            _ = linux.close(self.smi_fd);
+            if (comptime is_linux) _ = linux.close(self.smi_fd);
             self.smi_fd = -1;
         }
         if (gpu_idle and self.phase_sigs.len > 0) {
@@ -848,6 +832,7 @@ pub const ProfSession = struct {
     }
 
     pub fn drainSmiEvents(self: *ProfSession) void {
+        if (comptime !is_linux) return;
         if (self.smi_fd < 0) return;
         var buf: [2048]u8 = undefined;
         while (true) {

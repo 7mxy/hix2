@@ -4448,7 +4448,7 @@ pub const PleWorker = struct {
                 },
             }
 
-            asm volatile ("sfence" ::: .{ .memory = true });
+            if (comptime @import("builtin").cpu.arch == .x86_64) asm volatile ("sfence" ::: .{ .memory = true }) else if (comptime @import("builtin").cpu.arch == .aarch64) asm volatile ("dmb ishst" ::: .{ .memory = true });
             const w_cnt: usize = @max(@as(usize, 1), self.tp_world);
             const sig_base = lw.ple_idx * w_cnt;
             const sig_end = sig_base + w_cnt;

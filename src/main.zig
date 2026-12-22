@@ -1,4 +1,5 @@
 const std = @import("std");
+const builtin = @import("builtin");
 const abi = @import("abi");
 const build_options = @import("build_options");
 const util_mod = @import("util");
@@ -10,6 +11,8 @@ const moe_expert = @import("cpu/moe_expert.zig");
 const hal = @import("hal/hal.zig");
 const kfd_aql = @import("hal/kfd_aql.zig");
 const hip_thin = @import("hal/hip_thin.zig");
+const metal_hal = @import("hal/metal_hal.zig");
+const metal_arch = @import("gpu/metal_arch.zig");
 const cpu_hal = @import("hal/cpu_hal.zig");
 const elf_hsaco = @import("hal/elf_hsaco.zig");
 const safetensors = @import("loader/safetensors.zig");
@@ -102,8 +105,15 @@ fn resolveAssetDir(io: std.Io, override: ?[]const u8, local_rel: []const u8, loc
     return local_rel;
 }
 
-fn probeHsacoRoot(io: std.Io, root_dir: []const u8) bool {
-    var buf: [128]u8 = undefined;
+fn probeHsacoRoot(io: std.Io, root_dir: []const u8, backend_kind: hal.BackendKind) bool {
+    var buf: [160]u8 = undefined;
+    if (backend_kind == .metal) {
+        const m_flat = std.fmt.bufPrint(&buf, "{s}/doorbell_ping.metallib", .{root_dir}) catch return false;
+        if (std.Io.Dir.cwd().statFile(io, m_flat, .{})) |_| return true else |_| {}
+        const m_arch = std.fmt.bufPrint(&buf, "{s}/metal/doorbell_ping.metallib", .{root_dir}) catch return false;
+        if (std.Io.Dir.cwd().statFile(io, m_arch, .{})) |_| return true else |_| {}
+        return false;
+    }
     const flat_probe = std.fmt.bufPrint(&buf, "{s}/doorbell_ping.hsaco", .{root_dir}) catch return false;
     if (std.Io.Dir.cwd().statFile(io, flat_probe, .{})) |_| return true else |_| {}
     for (build_options.gpu_arches) |arch| {
@@ -113,10 +123,15 @@ fn probeHsacoRoot(io: std.Io, root_dir: []const u8) bool {
     return false;
 }
 
-fn resolveHsacoDir(io: std.Io, override: ?[]const u8) []const u8 {
+fn resolveHsacoDir(io: std.Io, override: ?[]const u8, backend_kind: hal.BackendKind) []const u8 {
     if (override) |d| return d;
-    if (probeHsacoRoot(io, "zig-out/hsaco")) return "zig-out/hsaco";
-    if (probeHsacoRoot(io, "/opt/hix2/hsaco")) return "/opt/hix2/hsaco";
+    if (backend_kind == .metal) {
+        if (probeHsacoRoot(io, "zig-out/metallib", .metal)) return "zig-out/metallib";
+        if (probeHsacoRoot(io, "zig-out/hsaco", .metal)) return "zig-out/hsaco";
+        return "zig-out/metallib";
+    }
+    if (probeHsacoRoot(io, "zig-out/hsaco", backend_kind)) return "zig-out/hsaco";
+    if (probeHsacoRoot(io, "/opt/hix2/hsaco", backend_kind)) return "/opt/hix2/hsaco";
     return "zig-out/hsaco";
 }
 
@@ -354,7 +369,7 @@ pub fn main(init: std.process.Init) !void {
     }
     const default_eos_id: ?u32 = active_model_cfg.eos_token_id;
     const is_qwen4_serve = (cli.run_test_server or cli.isServe()) and active_model_cfg.arch == .qwen4_moe;
-    const is_lfm3_serve = cli.isServe() and active_model_cfg.arch == .lfm3_omni;
+    const is_lfm3_serve = cli.isServe() and (active_model_cfg.arch == .lfm3_omni or active_model_cfg.arch == .lfm3);
     const is_mistral5_serve = (cli.run_test_server or cli.isServe()) and active_model_cfg.arch == .mistral5;
     const is_glimmer_serve = (cli.run_test_server or cli.isServe()) and active_model_cfg.arch == .muse_glimmer;
     const need_inkling2_serve = (cli.run_test_server or cli.isServe()) and !is_qwen4_serve and !is_lfm3_serve and !is_mistral5_serve and !is_glimmer_serve;
@@ -372,7 +387,7 @@ pub fn main(init: std.process.Init) !void {
     }
 
     if (cli.gpu_arch_opt) |req_arch| {
-        if (cli.backend_kind != .cpu and !isCompiledArch(req_arch)) {
+        if (cli.backend_kind != .cpu and cli.backend_kind != .metal and !isCompiledArch(req_arch)) {
             try out.print("Error: --arch '{s}' is not compiled into this binary (available:", .{req_arch});
             for (build_options.gpu_arches) |a| {
                 try out.print(" {s}", .{a});
@@ -382,7 +397,7 @@ pub fn main(init: std.process.Init) !void {
         }
     }
 
-    const hsaco_dir = resolveHsacoDir(io, cli.hsaco_dir_opt);
+    const hsaco_dir = resolveHsacoDir(io, cli.hsaco_dir_opt, cli.backend_kind);
     const gpu_list = try cli_args.resolveGpuList(&cli, allocator, out);
     defer allocator.free(gpu_list);
     if (cli.command == .quality and gpu_list.len != 1) {
@@ -391,13 +406,24 @@ pub fn main(init: std.process.Init) !void {
     }
 
     var cpu_dev_opt: ?*cpu_hal.CpuHal = null;
+    var metal_dev_opt: ?*metal_hal.MetalHal = null;
     const device = switch (cli.backend_kind) {
         .kfd_aql => blk_kfd: {
+            if (comptime builtin.os.tag != .linux) return error.UnsupportedBackend;
             const kd = try kfd_aql.KfdAql.createWithArch(allocator, cli.gpu_arch_opt);
             kd.setSdmaEnabled(cli.sdma_enabled);
             break :blk_kfd kd.halHandle();
         },
-        .hip_thin => (try hip_thin.HipThin.createWithArch(allocator, cli.gpu_arch_opt)).halHandle(),
+        .hip_thin => blk_hip: {
+            if (comptime builtin.os.tag != .linux) return error.UnsupportedBackend;
+            break :blk_hip (try hip_thin.HipThin.createWithArch(allocator, cli.gpu_arch_opt)).halHandle();
+        },
+        .metal => blk_metal: {
+            if (comptime builtin.os.tag != .macos or !build_options.build_metal) return error.UnsupportedBackend;
+            const md = try metal_hal.MetalHal.create(allocator);
+            metal_dev_opt = md;
+            break :blk_metal md.halHandle();
+        },
         .cpu => blk_cpu: {
             const cd = try cpu_hal.CpuHal.create(allocator, cli.cpu_isa_opt, cli.cpu_threads);
             cpu_dev_opt = cd;
@@ -416,14 +442,29 @@ pub fn main(init: std.process.Init) !void {
         var arch_buf: [16]u8 = undefined;
         const active_arch = hal.formatGfxArch(topo.gpus[0].gfx_target, &arch_buf);
         if (topo.num_gpus == 1) {
-            try out.print("[hix2-smoke] backend={s} arch={s} gpu={d} gpu_id={d} drm=renderD{d} simd={d}\n", .{
-                @tagName(cli.backend_kind),
-                active_arch,
-                cli.gpu_idx,
-                topo.gpus[0].gpu_id,
-                topo.gpus[0].drm_render_minor,
-                topo.gpus[0].simd_count,
-            });
+            if (metal_dev_opt) |md| {
+                try out.print("[hix2-smoke] backend={s} arch={s} name=\"{s}\" plugin=\"{s}\" cores={d} family={s} metal4={} tensor_ops={} nax={} vram={d:.1}GiB\n", .{
+                    @tagName(cli.backend_kind),
+                    active_arch,
+                    md.deviceName(),
+                    md.archName(),
+                    md.caps.gpu_cores,
+                    @tagName(md.caps.family),
+                    md.caps.has_metal4,
+                    md.caps.has_tensor_ops,
+                    md.caps.has_nax,
+                    @as(f64, @floatFromInt(topo.gpus[0].vram_bytes)) / (1024.0 * 1024.0 * 1024.0),
+                });
+            } else {
+                try out.print("[hix2-smoke] backend={s} arch={s} gpu={d} gpu_id={d} drm=renderD{d} simd={d}\n", .{
+                    @tagName(cli.backend_kind),
+                    active_arch,
+                    cli.gpu_idx,
+                    topo.gpus[0].gpu_id,
+                    topo.gpus[0].drm_render_minor,
+                    topo.gpus[0].simd_count,
+                });
+            }
         } else {
             try out.print("[hix2-smoke] backend={s} arch={s} tp={d} gpus=", .{ @tagName(cli.backend_kind), active_arch, topo.num_gpus });
             for (0..topo.num_gpus) |r| {
@@ -464,17 +505,115 @@ pub fn main(init: std.process.Init) !void {
     const need_p1b_or_later = cli.run_test_layer0 or cli.run_test_decode or cli.run_contract or need_inkling2_p3;
 
     if (run_smoke or need_p1b_or_later) {
-        const fwht_mod = try device.loadHsacoFile(allocator, io, 0, hsaco_dir, "fwht128_dpp.hsaco");
-        const fwht_k = try device.getKernel(fwht_mod, "hix2_fwht128_f16");
-        const fwht_scale_k = try device.getKernel(fwht_mod, "hix2_fwht128_scale_f16");
+        const is_metal = cli.backend_kind == .metal;
+        if (!is_metal or need_p1b_or_later) {
+            const fwht_mod = try device.loadHsacoFile(allocator, io, 0, hsaco_dir, "fwht128_dpp.hsaco");
+            const fwht_k = try device.getKernel(fwht_mod, "hix2_fwht128_f16");
+            const fwht_scale_k = try device.getKernel(fwht_mod, "hix2_fwht128_scale_f16");
 
-        const gemv_mod = try device.loadHsacoFile(allocator, io, 0, hsaco_dir, "hi2_gemv.hsaco");
-        const gemv_k = try device.getKernel(gemv_mod, "hix2_hi2_gemv_f16");
+            const gemv_mod = try device.loadHsacoFile(allocator, io, 0, hsaco_dir, "hi2_gemv.hsaco");
+            const gemv_k = try device.getKernel(gemv_mod, "hix2_hi2_gemv_f16");
 
-        fwht_scale_k_opt = fwht_scale_k;
-        gemv_k_opt = gemv_k;
+            fwht_scale_k_opt = fwht_scale_k;
+            gemv_k_opt = gemv_k;
 
-        if (run_smoke) {
+            if (run_smoke) {
+                const ping_mod = try device.loadHsacoFile(allocator, io, 0, hsaco_dir, "doorbell_ping.hsaco");
+                const ping_k = try device.getKernel(ping_mod, "hix2_doorbell_ping");
+
+                const ping_buf = try device.allocMem(0, 4096, mem_kind);
+                defer device.freeMem(ping_buf);
+
+                for (0..10) |w| {
+                    const val: u64 = 0xCAFE_0000 + w;
+                    const args = abi.Hix2PingArgs{ .out_va = ping_buf.va, .val = val };
+                    try device.submitKernel(q, ping_k, .{ 1, 1, 1 }, .{ 32, 1, 1 }, 0, std.mem.asBytes(&args), &sig);
+                    try device.waitSignal(q, &sig, 5_000_000_000);
+                    var got: u64 = 0;
+                    try device.copyD2H(std.mem.asBytes(&got), ping_buf, 0);
+                    if (got != val + 1) {
+                        try out.print("FAIL doorbell_ping: expected {x}, got {x}\n", .{ val + 1, got });
+                        return error.VerificationFailed;
+                    }
+                }
+
+                const lat_ns = try allocator.alloc(i64, cli.iters);
+                defer allocator.free(lat_ns);
+                for (0..cli.iters) |it| {
+                    const args = abi.Hix2PingArgs{ .out_va = ping_buf.va, .val = it };
+                    const t0 = nowNs();
+                    try device.submitKernel(q, ping_k, .{ 1, 1, 1 }, .{ 32, 1, 1 }, 0, std.mem.asBytes(&args), &sig);
+                    try device.waitSignal(q, &sig, 5_000_000_000);
+                    lat_ns[it] = @intCast(nowNs() - t0);
+                }
+                var got_last: u64 = 0;
+                try device.copyD2H(std.mem.asBytes(&got_last), ping_buf, 0);
+                if (got_last != cli.iters) return error.VerificationFailed;
+
+                std.mem.sort(i64, lat_ns, {}, std.sort.asc(i64));
+                try out.print("[PASS] doorbell_ping ({d} iters): min={d:.2} us  p50={d:.2} us  p99={d:.2} us\n", .{
+                    cli.iters,
+                    @as(f64, @floatFromInt(lat_ns[0])) / 1000.0,
+                    @as(f64, @floatFromInt(lat_ns[cli.iters / 2])) / 1000.0,
+                    @as(f64, @floatFromInt(lat_ns[(cli.iters * 99) / 100])) / 1000.0,
+                });
+
+                const num_tiles: u32 = 64;
+                const n_elems: usize = @as(usize, num_tiles) * 128;
+                const col_off: u32 = 384;
+                const buf_bytes = n_elems * @sizeOf(u16);
+
+                const x_host = try allocator.alloc(u16, n_elems);
+                defer allocator.free(x_host);
+                const y_gpu = try allocator.alloc(u16, n_elems);
+                defer allocator.free(y_gpu);
+                const y_ref = try allocator.alloc(u16, n_elems);
+                defer allocator.free(y_ref);
+
+                for (0..n_elems) |i| {
+                    const f: f64 = @sin(@as(f64, @floatFromInt(i)) * 0.137) * 1.75 + @cos(@as(f64, @floatFromInt(i)) * 0.031) * 0.5;
+                    x_host[i] = @bitCast(@as(f16, @floatCast(f)));
+                }
+
+                const x_dev = try cli_suites.uploadSlice(device, mem_kind, std.mem.sliceAsBytes(x_host));
+                defer device.freeMem(x_dev);
+                const y_dev = try device.allocMem(0, buf_bytes, mem_kind);
+                defer device.freeMem(y_dev);
+
+                const fargs = abi.Hix2Fwht128Args{
+                    .x_va = x_dev.va,
+                    .y_va = y_dev.va,
+                    .num_tiles = num_tiles,
+                    .col_off = col_off,
+                    .seed = abi.HIX2_SEED_COL,
+                    .pad = 0,
+                };
+                try device.submitKernel(q, fwht_k, .{ (num_tiles + 1) / 2, 1, 1 }, .{ 64, 1, 1 }, 0, std.mem.asBytes(&fargs), &sig);
+                try device.waitSignal(q, &sig, 5_000_000_000);
+                try device.copyD2H(std.mem.sliceAsBytes(y_gpu), y_dev, 0);
+
+                cli_suites.fwht128CpuF64(x_host, y_ref, num_tiles, col_off, abi.HIX2_SEED_COL);
+
+                var max_err: f64 = 0.0;
+                var diff_bits: usize = 0;
+                for (0..n_elems) |i| {
+                    const err = @abs(@as(f64, @floatCast(@as(f16, @bitCast(y_gpu[i])))) - @as(f64, @floatCast(@as(f16, @bitCast(y_ref[i])))));
+                    if (err > max_err) max_err = err;
+                    if (y_gpu[i] != y_ref[i]) diff_bits += 1;
+                }
+                try out.print("[PASS] fwht128_dpp ({d} elems, col_off={d}): max_abs_err_vs_f64={e:.3} (fp16_ulp_diff_elems={d}/{d})\n", .{
+                    n_elems, col_off, max_err, diff_bits, n_elems,
+                });
+                if (max_err > 2.0e-3) return error.VerificationFailed;
+
+                var hi2_dump_acc = std.ArrayList(u8).empty;
+                defer hi2_dump_acc.deinit(allocator);
+                try cli_suites.runHi2GemvCase(allocator, device, q, &sig, fwht_scale_k, gemv_k, mem_kind, out, "gate_up_m1", 2304, 1, 2304, 1, 0, cli.iters, &hi2_dump_acc);
+                try cli_suites.runHi2GemvCase(allocator, device, q, &sig, fwht_scale_k, gemv_k, mem_kind, out, "gate_up_m8", 2304, 8, 2304, 1, 0, @min(cli.iters, 50), &hi2_dump_acc);
+                try cli_suites.runHi2GemvCase(allocator, device, q, &sig, fwht_scale_k, gemv_k, mem_kind, out, "down_tp2_r1", 2304, 1, 1152, 2, 1, 0, &hi2_dump_acc);
+                try cli_suites.runHi2GemvCase(allocator, device, q, &sig, fwht_scale_k, gemv_k, mem_kind, out, "down_tp4_r3", 2304, 1, 1152, 4, 3, 0, &hi2_dump_acc);
+            }
+        } else if (run_smoke) {
             const ping_mod = try device.loadHsacoFile(allocator, io, 0, hsaco_dir, "doorbell_ping.hsaco");
             const ping_k = try device.getKernel(ping_mod, "hix2_doorbell_ping");
 
@@ -493,7 +632,6 @@ pub fn main(init: std.process.Init) !void {
                     return error.VerificationFailed;
                 }
             }
-
             const lat_ns = try allocator.alloc(i64, cli.iters);
             defer allocator.free(lat_ns);
             for (0..cli.iters) |it| {
@@ -506,69 +644,13 @@ pub fn main(init: std.process.Init) !void {
             var got_last: u64 = 0;
             try device.copyD2H(std.mem.asBytes(&got_last), ping_buf, 0);
             if (got_last != cli.iters) return error.VerificationFailed;
-
             std.mem.sort(i64, lat_ns, {}, std.sort.asc(i64));
-            try out.print("[PASS] doorbell_ping ({d} iters): min={d:.2} us  p50={d:.2} us  p99={d:.2} us\n", .{
+            try out.print("[PASS] metal doorbell_ping ({d} iters): min={d:.2} us  p50={d:.2} us  p99={d:.2} us\n", .{
                 cli.iters,
                 @as(f64, @floatFromInt(lat_ns[0])) / 1000.0,
                 @as(f64, @floatFromInt(lat_ns[cli.iters / 2])) / 1000.0,
                 @as(f64, @floatFromInt(lat_ns[(cli.iters * 99) / 100])) / 1000.0,
             });
-
-            const num_tiles: u32 = 64;
-            const n_elems: usize = @as(usize, num_tiles) * 128;
-            const col_off: u32 = 384;
-            const buf_bytes = n_elems * @sizeOf(u16);
-
-            const x_host = try allocator.alloc(u16, n_elems);
-            defer allocator.free(x_host);
-            const y_gpu = try allocator.alloc(u16, n_elems);
-            defer allocator.free(y_gpu);
-            const y_ref = try allocator.alloc(u16, n_elems);
-            defer allocator.free(y_ref);
-
-            for (0..n_elems) |i| {
-                const f: f64 = @sin(@as(f64, @floatFromInt(i)) * 0.137) * 1.75 + @cos(@as(f64, @floatFromInt(i)) * 0.031) * 0.5;
-                x_host[i] = @bitCast(@as(f16, @floatCast(f)));
-            }
-
-            const x_dev = try cli_suites.uploadSlice(device, mem_kind, std.mem.sliceAsBytes(x_host));
-            defer device.freeMem(x_dev);
-            const y_dev = try device.allocMem(0, buf_bytes, mem_kind);
-            defer device.freeMem(y_dev);
-
-            const fargs = abi.Hix2Fwht128Args{
-                .x_va = x_dev.va,
-                .y_va = y_dev.va,
-                .num_tiles = num_tiles,
-                .col_off = col_off,
-                .seed = abi.HIX2_SEED_COL,
-                .pad = 0,
-            };
-            try device.submitKernel(q, fwht_k, .{ (num_tiles + 1) / 2, 1, 1 }, .{ 64, 1, 1 }, 0, std.mem.asBytes(&fargs), &sig);
-            try device.waitSignal(q, &sig, 5_000_000_000);
-            try device.copyD2H(std.mem.sliceAsBytes(y_gpu), y_dev, 0);
-
-            cli_suites.fwht128CpuF64(x_host, y_ref, num_tiles, col_off, abi.HIX2_SEED_COL);
-
-            var max_err: f64 = 0.0;
-            var diff_bits: usize = 0;
-            for (0..n_elems) |i| {
-                const err = @abs(@as(f64, @floatCast(@as(f16, @bitCast(y_gpu[i])))) - @as(f64, @floatCast(@as(f16, @bitCast(y_ref[i])))));
-                if (err > max_err) max_err = err;
-                if (y_gpu[i] != y_ref[i]) diff_bits += 1;
-            }
-            try out.print("[PASS] fwht128_dpp ({d} elems, col_off={d}): max_abs_err_vs_f64={e:.3} (fp16_ulp_diff_elems={d}/{d})\n", .{
-                n_elems, col_off, max_err, diff_bits, n_elems,
-            });
-            if (max_err > 2.0e-3) return error.VerificationFailed;
-
-            var hi2_dump_acc = std.ArrayList(u8).empty;
-            defer hi2_dump_acc.deinit(allocator);
-            try cli_suites.runHi2GemvCase(allocator, device, q, &sig, fwht_scale_k, gemv_k, mem_kind, out, "gate_up_m1", 2304, 1, 2304, 1, 0, cli.iters, &hi2_dump_acc);
-            try cli_suites.runHi2GemvCase(allocator, device, q, &sig, fwht_scale_k, gemv_k, mem_kind, out, "gate_up_m8", 2304, 8, 2304, 1, 0, @min(cli.iters, 50), &hi2_dump_acc);
-            try cli_suites.runHi2GemvCase(allocator, device, q, &sig, fwht_scale_k, gemv_k, mem_kind, out, "down_tp2_r1", 2304, 1, 1152, 2, 1, 0, &hi2_dump_acc);
-            try cli_suites.runHi2GemvCase(allocator, device, q, &sig, fwht_scale_k, gemv_k, mem_kind, out, "down_tp4_r3", 2304, 1, 1152, 4, 3, 0, &hi2_dump_acc);
         }
     }
 
@@ -955,6 +1037,8 @@ pub fn main(init: std.process.Init) !void {
     const ev_delta = ev_after -| ev_before;
     if (cli.backend_kind == .cpu) {
         try out.print("[PASS] cpu_mode_complete\n", .{});
+    } else if (cli.backend_kind == .metal) {
+        try out.print("[PASS] metal_mode_complete\n", .{});
     } else if (cli.backend_kind == .kfd_aql) {
         try out.print("[{s}] kfd_evicted_ms_delta={d} ms\n", .{ if (ev_delta == 0) "PASS" else "FAIL", ev_delta });
         if (ev_delta != 0) return error.KfdEvictionDetected;
@@ -980,6 +1064,8 @@ test {
     _ = hal;
     _ = hal.aql_graph;
     _ = hip_thin;
+    _ = metal_hal;
+    _ = metal_arch;
     _ = arena;
     _ = hazards;
     _ = @import("sched/prof.zig");

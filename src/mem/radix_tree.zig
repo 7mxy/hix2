@@ -1562,7 +1562,6 @@ test "RadixTree SLRU scan resistance keeps 2-hit protected prefix in VRAM ahead 
 
 test "RadixTree SLRU RAM->Disk spill evicts probationary 1-hit blocks before protected 2-hit blocks" {
     const util = @import("util");
-    const linux = std.os.linux;
     const allocator = std.testing.allocator;
 
     const tmp_dir = try util.common.createPrivateTmpDir(allocator, "/tmp/hix2_radix_slru_ut");
@@ -1570,7 +1569,7 @@ test "RadixTree SLRU RAM->Disk spill evicts probationary 1-hit blocks before pro
         const dz = allocator.allocSentinel(u8, tmp_dir.len, 0) catch null;
         if (dz) |d| {
             @memcpy(d, tmp_dir);
-            _ = linux.rmdir(d.ptr);
+            util.common.rmdirZ(d.ptr);
             allocator.free(d);
         }
         allocator.free(tmp_dir);

@@ -1,7 +1,9 @@
 #ifndef HIX2_LFM3_ABI_H
 #define HIX2_LFM3_ABI_H
 
+#ifndef __METAL_VERSION__
 #include <stdint.h>
+#endif
 
 #ifdef __cplusplus
 extern "C" {

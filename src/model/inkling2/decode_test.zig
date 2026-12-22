@@ -1281,7 +1281,7 @@ fn testMegakernel48VisitGreedy(
 
             const g_out_tok = pkt.out_token_id;
             const cyc = pkt.step_cycles;
-            asm volatile ("lfence" ::: .{ .memory = true });
+            if (comptime @import("builtin").cpu.arch == .x86_64) asm volatile ("lfence" ::: .{ .memory = true }) else if (comptime @import("builtin").cpu.arch == .aarch64) asm volatile ("dmb ishld" ::: .{ .memory = true });
             @memcpy(std.mem.sliceAsBytes(gpu_logits), m.out_logits_host_buf.host_ptr.?[0 .. VOCAB_SIZE * @sizeOf(f32)]);
             @memcpy(std.mem.sliceAsBytes(gpu_taps), m.taps_bf16_host_buf.host_ptr.?[0 .. NUM_TAPS * H * @sizeOf(u16)]);
 
@@ -2203,7 +2203,7 @@ fn runMegakernelStepsCapture(
         if (tok >= VOCAB_SIZE) return error.VerificationFailed;
         out_tokens[s] = tok;
         if (s + 1 == n_steps) {
-            asm volatile ("lfence" ::: .{ .memory = true });
+            if (comptime @import("builtin").cpu.arch == .x86_64) asm volatile ("lfence" ::: .{ .memory = true }) else if (comptime @import("builtin").cpu.arch == .aarch64) asm volatile ("dmb ishld" ::: .{ .memory = true });
             @memcpy(std.mem.sliceAsBytes(last_logits_out), m.out_logits_host_buf.host_ptr.?[0 .. VOCAB_SIZE * @sizeOf(f32)]);
         }
     }

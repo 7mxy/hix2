@@ -117,7 +117,7 @@ pub const GraphCaptureSink = struct {
     }
 
     pub fn validateBeforeReplay(self: *const GraphCaptureSink, g: *const AqlGraph) hal.Error!void {
-        if (self.mode == .strict_zero_eager and g.packets.items.len == 0) {
+        if (self.mode == .strict_zero_eager and !g.hasRecordedOps()) {
             return error.EagerDecodeForbidden;
         }
     }
@@ -205,6 +205,7 @@ pub const AqlGraph = struct {
     patches: std.ArrayList(PatchSlot) = .empty,
     bank_va_patches: std.ArrayList(BankVaPatch) = .empty,
     fallback_ops: std.ArrayList(FallbackOp) = .empty,
+    uses_fallback_replay: bool = false,
     phase_marks: std.ArrayList(PhaseMark) = .empty,
     last_is_barrier_safe: bool = true,
     has_link_gate: bool = false,
@@ -263,7 +264,12 @@ pub const AqlGraph = struct {
             .dev_idx = dev_idx,
             .kernarg_buf = ka_buf,
             .kernarg_cap = @intCast(ka_buf.size),
+            .uses_fallback_replay = (device.gfxTarget(dev_idx) == hal.METAL_GFX_TARGET),
         };
+    }
+
+    pub fn hasRecordedOps(self: *const AqlGraph) bool {
+        return self.packets.items.len > 0 or (self.uses_fallback_replay and self.fallback_ops.items.len > 0);
     }
 
     pub fn deinit(self: *AqlGraph) void {
@@ -871,7 +877,8 @@ pub fn validateMultiRankGraphsNonEmpty(
 ) hal.Error!void {
     if (!strict_zero_eager) return;
     for (graphs) |g| {
-        if (unwrapGraphPtr(g).packets.items.len == 0) return error.EagerDecodeForbidden;
+        const ug = unwrapGraphPtr(g);
+        if (!ug.hasRecordedOps()) return error.EagerDecodeForbidden;
     }
 }
 

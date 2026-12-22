@@ -1,5 +1,4 @@
 const std = @import("std");
-const linux = std.os.linux;
 const abi = @import("abi");
 const util_mod = @import("util");
 const cli_args = @import("args.zig");
@@ -67,8 +66,7 @@ pub fn waitForVramDrain(
     var used = readDrmVramUsedBytes(io, allocator, drm_render_minor) orelse return null;
     var attempts: usize = 0;
     while ((vram_total -| used) < (needed_bytes +| reserve_bytes) and attempts < 40) : (attempts += 1) {
-        var ts = linux.timespec{ .sec = 0, .nsec = 50 * 1000 * 1000 };
-        _ = linux.nanosleep(&ts, null);
+        util_mod.common.nanosleepNs(50 * 1000 * 1000);
         used = readDrmVramUsedBytes(io, allocator, drm_render_minor) orelse continue;
     }
     return used;
@@ -222,27 +220,27 @@ fn serveHttpLoop(
     var stop_flag = std.atomic.Value(bool).init(false);
     const StopSig = struct {
         var flag: ?*std.atomic.Value(bool) = null;
-        fn handle(_: linux.SIG) callconv(.c) void {
+        fn handle(_: std.posix.SIG) callconv(.c) void {
             if (flag) |f| f.store(true, .release);
         }
     };
     StopSig.flag = &stop_flag;
     defer StopSig.flag = null;
-    const sa = linux.Sigaction{
+    const sa = std.posix.Sigaction{
         .handler = .{ .handler = StopSig.handle },
-        .mask = linux.sigemptyset(),
+        .mask = std.posix.sigemptyset(),
         .flags = 0,
     };
-    const sa_dfl = linux.Sigaction{
-        .handler = .{ .handler = linux.SIG.DFL },
-        .mask = linux.sigemptyset(),
+    const sa_dfl = std.posix.Sigaction{
+        .handler = .{ .handler = std.posix.SIG.DFL },
+        .mask = std.posix.sigemptyset(),
         .flags = 0,
     };
-    _ = linux.sigaction(.INT, &sa, null);
-    _ = linux.sigaction(.TERM, &sa, null);
+    std.posix.sigaction(std.posix.SIG.INT, &sa, null);
+    std.posix.sigaction(std.posix.SIG.TERM, &sa, null);
     defer {
-        _ = linux.sigaction(.INT, &sa_dfl, null);
-        _ = linux.sigaction(.TERM, &sa_dfl, null);
+        std.posix.sigaction(std.posix.SIG.INT, &sa_dfl, null);
+        std.posix.sigaction(std.posix.SIG.TERM, &sa_dfl, null);
     }
     try srv.run(&stop_flag);
 }
@@ -576,7 +574,7 @@ const SpillPaths = struct {
         if (self.instance_dir) |d| {
             if (self.allocator.allocSentinel(u8, d.len, 0)) |dz| {
                 @memcpy(dz, d);
-                _ = linux.rmdir(dz.ptr);
+                util_mod.common.rmdirZ(dz.ptr);
                 self.allocator.free(dz);
             } else |_| {}
             self.allocator.free(d);
@@ -599,7 +597,7 @@ fn resolveSpillPaths(allocator: std.mem.Allocator, io: std.Io, spill_dir: ?[]con
     errdefer {
         if (allocator.allocSentinel(u8, inst_dir.len, 0)) |dz| {
             @memcpy(dz, inst_dir);
-            _ = linux.rmdir(dz.ptr);
+            util_mod.common.rmdirZ(dz.ptr);
             allocator.free(dz);
         } else |_| {}
         allocator.free(inst_dir);
@@ -1591,12 +1589,25 @@ pub fn runLfm3Serve(opts: Lfm3ServeOpts, out: anytype) !void {
         @max(@as(u32, 1), c.topo.gpus[0].simd_count / 2)
     else
         72;
+    var lfm3_has_vision = c.active_model_cfg.arch != .lfm3;
+    var lfm3_has_audio = c.active_model_cfg.arch != .lfm3;
+    var lfm3_has_speech = c.active_model_cfg.arch != .lfm3;
+    if (hix2pack.Hix2PackStream.open(c.allocator, pfp, false, false)) |pf_val| {
+        var pf = pf_val;
+        defer pf.deinit();
+        lfm3_has_vision = pf.getEntry("model.vision_tower.patchifier.weight") != null;
+        lfm3_has_audio = pf.getEntry("model.audio_encoder.downsample.conv_in.weight") != null;
+        lfm3_has_speech = pf.getEntry("model.depth_decoder.depth_linear.weight") != null and
+            pf.getEntry("audio_tokenizer.decoder.lin.weight") != null;
+    } else |_| {}
     var ecfg = lfm3_engine.EngineConfig{
         .max_seq_len = lfm3_max_seq,
         .max_chunk = 256,
         .max_active_seqs = std.math.clamp(c.max_active_seqs, 1, lfm3_engine.max_batch_slots),
         .served_model_name = c.served_model_name,
-        .vision = !c.no_vision,
+        .vision = !c.no_vision and lfm3_has_vision,
+        .audio = lfm3_has_audio,
+        .speech = lfm3_has_speech,
         .enforce_zero_eager_decode = true,
         .steer_file = c.steer_file,
         .steer_alpha = c.steer_alpha,
@@ -1650,7 +1661,8 @@ pub fn runLfm3Serve(opts: Lfm3ServeOpts, out: anytype) !void {
         struct {
             fn log(cmn: CommonServeOpts, eng_ptr: *lfm3_engine.Lfm3Engine, at: *const live_autotune.LiveAutotuner, w: anytype) !void {
                 const mc = eng_ptr.cfg;
-                try w.print("[hix2-serve] arch=lfm3_omni model={s} max_seq_len={d} chunk={d} max_seqs={d} vram_est={d}MiB", .{
+                try w.print("[hix2-serve] arch={s} model={s} max_seq_len={d} chunk={d} max_seqs={d} vram_est={d}MiB", .{
+                    @tagName(cmn.active_model_cfg.arch),
                     cmn.served_model_name,
                     mc.max_seq_len,
                     mc.max_chunk,
@@ -2867,7 +2879,7 @@ test "serve review fixes: perRankRamBudgetMb, runtime headroom SWA scaling, lega
     defer {
         if (allocator.allocSentinel(u8, parent_tmp.len, 0)) |dz| {
             @memcpy(dz, parent_tmp);
-            _ = linux.rmdir(dz.ptr);
+            util_mod.common.rmdirZ(dz.ptr);
             allocator.free(dz);
         } else |_| {}
         allocator.free(parent_tmp);

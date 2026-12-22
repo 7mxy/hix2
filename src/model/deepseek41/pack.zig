@@ -3,7 +3,9 @@
 //! I8 FP4 experts, FP8 32x32 scale tiles, and per-row FP8 Engram scales.
 
 const std = @import("std");
-const linux = std.os.linux;
+const builtin = @import("builtin");
+const is_linux = builtin.os.tag == .linux;
+const linux = if (is_linux) std.os.linux else struct {};
 const st = @import("../../loader/safetensors.zig");
 const st_dir = @import("../../loader/safetensors_dir.zig");
 const hix2pack = @import("../../loader/hix2pack.zig");
@@ -257,9 +259,29 @@ fn sourceId(allocator: std.mem.Allocator, dir: *const st_dir.SafetensorsDir, met
     return h.finalResult();
 }
 
+fn openAtReadOnlyFd(dir_fd: st.Fd, name: [*:0]const u8) !st.Fd {
+    if (comptime is_linux) {
+        const rc = linux.openat(dir_fd, name, .{ .ACCMODE = .RDONLY, .CLOEXEC = true }, 0);
+        if (linux.errno(rc) != .SUCCESS) return error.CheckpointChanged;
+        return @intCast(rc);
+    } else {
+        const rc = std.c.openat(dir_fd, name, .{ .ACCMODE = .RDONLY, .CLOEXEC = true }, @as(std.c.mode_t, 0));
+        if (rc < 0) return error.CheckpointChanged;
+        return @intCast(rc);
+    }
+}
+
+fn closeFd(fd: st.Fd) void {
+    if (comptime is_linux) {
+        _ = linux.close(fd);
+    } else {
+        _ = std.c.close(fd);
+    }
+}
+
 fn appendVerifiedShardLine(
     allocator: std.mem.Allocator,
-    dir_fd: linux.fd_t,
+    dir_fd: st.Fd,
     name: []const u8,
     mapped_id: st.FileIdentity,
     hash_buf: []u8,
@@ -268,10 +290,8 @@ fn appendVerifiedShardLine(
     const name_z = try allocator.allocSentinel(u8, name.len, 0);
     defer allocator.free(name_z);
     @memcpy(name_z, name);
-    const fd_rc = linux.openat(dir_fd, name_z.ptr, .{ .ACCMODE = .RDONLY, .CLOEXEC = true }, 0);
-    if (linux.errno(fd_rc) != .SUCCESS) return error.CheckpointChanged;
-    const fd: linux.fd_t = @intCast(fd_rc);
-    defer _ = linux.close(fd);
+    const fd = try openAtReadOnlyFd(dir_fd, name_z.ptr);
+    defer closeFd(fd);
     const pre_id = st.FileIdentity.statFd(fd) catch return error.CheckpointChanged;
     if (!std.meta.eql(pre_id, mapped_id)) return error.CheckpointChanged;
     const digest = st.hashFdSha256(fd, mapped_id.size, hash_buf) catch return error.CheckpointChanged;
@@ -401,7 +421,11 @@ pub fn packDeepSeek41CheckpointAtomic(
     defer allocator.free(tmp_path);
     var sw = try hix2pack.PackStreamWriter.beginExclusive(allocator, tmp_path, pack_meta, plan);
     defer sw.deinit();
-    errdefer _ = linux.unlink(tmp_path.ptr);
+    errdefer if (comptime is_linux) {
+        _ = linux.unlink(tmp_path.ptr);
+    } else {
+        _ = std.c.unlink(tmp_path.ptr);
+    };
     try out.print("[pack-deepseek41] streaming {d} native tensors with original dtypes and shapes\n", .{checkpoint.tensors.items.len});
     try out.flush();
     for (checkpoint.tensors.items) |tensor| try sw.writeNextEntry(tensor.meta.name, tensor.bytes);
@@ -409,10 +433,16 @@ pub fn packDeepSeek41CheckpointAtomic(
     const dir_path_z = try allocator.allocSentinel(u8, dir.dir_path.len, 0);
     defer allocator.free(dir_path_z);
     @memcpy(dir_path_z, dir.dir_path);
-    const dir_fd_rc = linux.open(dir_path_z.ptr, .{ .ACCMODE = .RDONLY, .DIRECTORY = true, .CLOEXEC = true }, 0);
-    if (linux.errno(dir_fd_rc) != .SUCCESS) return error.CheckpointChanged;
-    const dir_fd: linux.fd_t = @intCast(dir_fd_rc);
-    defer _ = linux.close(dir_fd);
+    const dir_fd: st.Fd = if (comptime is_linux) blk_lnx: {
+        const dir_fd_rc = linux.open(dir_path_z.ptr, .{ .ACCMODE = .RDONLY, .DIRECTORY = true, .CLOEXEC = true }, 0);
+        if (linux.errno(dir_fd_rc) != .SUCCESS) return error.CheckpointChanged;
+        break :blk_lnx @intCast(dir_fd_rc);
+    } else blk_pos: {
+        const dir_fd_rc = std.c.open(dir_path_z.ptr, .{ .ACCMODE = .RDONLY, .DIRECTORY = true, .CLOEXEC = true }, @as(std.c.mode_t, 0));
+        if (dir_fd_rc < 0) return error.CheckpointChanged;
+        break :blk_pos @intCast(dir_fd_rc);
+    };
+    defer closeFd(dir_fd);
     const hash_buf = try allocator.alloc(u8, 1024 * 1024);
     defer allocator.free(hash_buf);
     var source_shards: std.Io.Writer.Allocating = .init(allocator);
@@ -430,7 +460,11 @@ pub fn packDeepSeek41CheckpointAtomic(
     if (source_shards.written().len != source_shards_len) return error.CheckpointChanged;
     try sw.writeNextEntry("meta.source_shards", source_shards.written());
     const hdr = try sw.finish();
-    if (linux.errno(linux.fsync(sw.fd)) != .SUCCESS) return error.WriteFailed;
+    if (comptime is_linux) {
+        if (linux.errno(linux.fsync(sw.fd)) != .SUCCESS) return error.WriteFailed;
+    } else {
+        if (std.c.fsync(sw.fd) != 0) return error.WriteFailed;
+    }
     const final_id = try sourceId(allocator, &dir, metadata.items[0..source_meta_count]);
     if (!std.mem.eql(u8, &src_id, &final_id)) return error.CheckpointChanged;
     try model_pack.renameTmpOver(allocator, tmp_path, out_pack_path);

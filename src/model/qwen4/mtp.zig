@@ -660,7 +660,7 @@ pub const MtpRankRuntime = struct {
         const off = slot_idx * @sizeOf(abi.Hix2BatchCopyDesc);
         if (self.aux_descs_buf.host_ptr) |hp| {
             @memcpy(hp[off .. off + @sizeOf(abi.Hix2BatchCopyDesc)], std.mem.asBytes(&desc));
-            if (do_sfence) asm volatile ("sfence" ::: .{ .memory = true });
+            if (do_sfence) { if (comptime @import("builtin").cpu.arch == .x86_64) asm volatile ("sfence" ::: .{ .memory = true }) else if (comptime @import("builtin").cpu.arch == .aarch64) asm volatile ("dmb ishst" ::: .{ .memory = true }); }
         } else {
             try device.copyH2D(self.aux_descs_buf, off, std.mem.asBytes(&desc));
         }
@@ -686,7 +686,7 @@ pub const MtpRankRuntime = struct {
         const off = slot_idx * @sizeOf(abi.Hix2BatchCopyDesc);
         if (self.aux_descs_buf.host_ptr) |hp| {
             @memcpy(hp[off .. off + @sizeOf(abi.Hix2BatchCopyDesc)], std.mem.asBytes(&desc));
-            if (do_sfence) asm volatile ("sfence" ::: .{ .memory = true });
+            if (do_sfence) { if (comptime @import("builtin").cpu.arch == .x86_64) asm volatile ("sfence" ::: .{ .memory = true }) else if (comptime @import("builtin").cpu.arch == .aarch64) asm volatile ("dmb ishst" ::: .{ .memory = true }); }
         } else {
             try device.copyH2D(self.aux_descs_buf, off, std.mem.asBytes(&desc));
         }
@@ -805,7 +805,7 @@ pub const MtpRankRuntime = struct {
         const bytes = n_descs * @sizeOf(abi.Hix2BatchCopyDesc);
         if (self.snap_descs_buf.host_ptr) |hp| {
             @memcpy(hp[desc_off .. desc_off + bytes], std.mem.sliceAsBytes(self.snap_descs_host[0..n_descs]));
-            asm volatile ("sfence" ::: .{ .memory = true });
+            if (comptime @import("builtin").cpu.arch == .x86_64) asm volatile ("sfence" ::: .{ .memory = true }) else if (comptime @import("builtin").cpu.arch == .aarch64) asm volatile ("dmb ishst" ::: .{ .memory = true });
         } else {
             try device.copyH2D(self.snap_descs_buf, desc_off, std.mem.sliceAsBytes(self.snap_descs_host[0..n_descs]));
         }
@@ -2121,7 +2121,7 @@ pub const MtpRuntime = struct {
         }
         if (src_mode == 255) src_is_graphable = false;
         if (need_sfence) {
-            asm volatile ("sfence" ::: .{ .memory = true });
+            if (comptime @import("builtin").cpu.arch == .x86_64) asm volatile ("sfence" ::: .{ .memory = true }) else if (comptime @import("builtin").cpu.arch == .aarch64) asm volatile ("dmb ishst" ::: .{ .memory = true });
         }
         if (mtp_stage_active) {
             for (0..w) |r| {
@@ -2660,14 +2660,14 @@ pub const MtpRuntime = struct {
             const rk0 = engine.rankAt(0);
             const rr0 = &self.ranks[0];
             if (rr0.out_tok_host.host_ptr != null and n_sample <= self.max_verify_rows_cap) {
-                asm volatile ("lfence" ::: .{ .memory = true });
+                if (comptime @import("builtin").cpu.arch == .x86_64) asm volatile ("lfence" ::: .{ .memory = true }) else if (comptime @import("builtin").cpu.arch == .aarch64) asm volatile ("dmb ishld" ::: .{ .memory = true });
                 const ptr: [*]const u32 = @ptrCast(@alignCast(rr0.out_tok_host.host_ptr.?));
                 @memcpy(out_tokens[0..n_sample], ptr[0..n_sample]);
                 return;
             }
             if (engine.step_io_bufs[0]) |io_buf| {
                 if (io_buf.host_ptr) |hp| {
-                    asm volatile ("lfence" ::: .{ .memory = true });
+                    if (comptime @import("builtin").cpu.arch == .x86_64) asm volatile ("lfence" ::: .{ .memory = true }) else if (comptime @import("builtin").cpu.arch == .aarch64) asm volatile ("dmb ishld" ::: .{ .memory = true });
                     const ptr: [*]const u32 = @ptrCast(@alignCast(hp + engine.step_io_out_off));
                     @memcpy(out_tokens[0..n_sample], ptr[0..n_sample]);
                     return;
@@ -2693,7 +2693,7 @@ pub const MtpRuntime = struct {
             try engine.device.waitSignal(rk.q, rk.sig, 10_000_000_000);
         }
         if (all_mtp_staged) {
-            asm volatile ("lfence" ::: .{ .memory = true });
+            if (comptime @import("builtin").cpu.arch == .x86_64) asm volatile ("lfence" ::: .{ .memory = true }) else if (comptime @import("builtin").cpu.arch == .aarch64) asm volatile ("dmb ishld" ::: .{ .memory = true });
         }
         const lg_rows = out_logits_rows orelse blk_fallback: {
             try self.ensureStochasticHostBuffers(vocab_size, n_sample, n_sample);
@@ -3007,7 +3007,7 @@ pub const MtpRuntime = struct {
                 }
                 if (rr.aux_descs_buf.host_ptr != null) need_sfence = true;
             }
-            if (need_sfence) asm volatile ("sfence" ::: .{ .memory = true });
+            if (need_sfence) { if (comptime @import("builtin").cpu.arch == .x86_64) asm volatile ("sfence" ::: .{ .memory = true }) else if (comptime @import("builtin").cpu.arch == .aarch64) asm volatile ("dmb ishst" ::: .{ .memory = true }); }
             for (0..w) |r| {
                 const rk = engine.rankAt(r);
                 const rr = &self.ranks[r];
@@ -3432,7 +3432,7 @@ pub const MtpRuntime = struct {
             try rr.kv_pager.ensureRangeAllLayers(sl_idx, pos_start, total_steps);
             try rr.kv_pager.syncTablesToDevice(engine.device, &rr.arena);
         }
-        asm volatile ("sfence" ::: .{ .memory = true });
+        if (comptime @import("builtin").cpu.arch == .x86_64) asm volatile ("sfence" ::: .{ .memory = true }) else if (comptime @import("builtin").cpu.arch == .aarch64) asm volatile ("dmb ishst" ::: .{ .memory = true });
 
         const i_comp: u32 = mc.indexer_compress_ratio;
         const eff_budget: u32 = engine.effectiveIndexerBudget();
@@ -3474,7 +3474,7 @@ pub const MtpRuntime = struct {
             const rk = engine.rankAt(r);
             try engine.device.waitSignal(rk.q, rk.sig, 10_000_000_000);
         }
-        asm volatile ("lfence" ::: .{ .memory = true });
+        if (comptime @import("builtin").cpu.arch == .x86_64) asm volatile ("lfence" ::: .{ .memory = true }) else if (comptime @import("builtin").cpu.arch == .aarch64) asm volatile ("dmb ishld" ::: .{ .memory = true });
         const out_ptr: [*]const u32 = @ptrCast(@alignCast(self.ranks[0].out_tok_host.host_ptr.?));
         @memcpy(out_toks[0..next_k], out_ptr[tokens.len - 1 .. tokens.len - 1 + next_k]);
         return true;
@@ -3516,7 +3516,7 @@ pub const MtpRuntime = struct {
             try rr.kv_pager.ensureRangeAllLayers(sl_idx, pos_start, tokens.len);
             try rr.kv_pager.syncTablesToDevice(engine.device, &rr.arena);
         }
-        asm volatile ("sfence" ::: .{ .memory = true });
+        if (comptime @import("builtin").cpu.arch == .x86_64) asm volatile ("sfence" ::: .{ .memory = true }) else if (comptime @import("builtin").cpu.arch == .aarch64) asm volatile ("dmb ishst" ::: .{ .memory = true });
 
         const i_comp: u32 = mc.indexer_compress_ratio;
         const eff_budget: u32 = engine.effectiveIndexerBudget();
@@ -3558,7 +3558,7 @@ pub const MtpRuntime = struct {
             const rk = engine.rankAt(r);
             try engine.device.waitSignal(rk.q, rk.sig, 10_000_000_000);
         }
-        asm volatile ("lfence" ::: .{ .memory = true });
+        if (comptime @import("builtin").cpu.arch == .x86_64) asm volatile ("lfence" ::: .{ .memory = true }) else if (comptime @import("builtin").cpu.arch == .aarch64) asm volatile ("dmb ishld" ::: .{ .memory = true });
         const out_ptr: [*]const u32 = @ptrCast(@alignCast(self.ranks[0].out_tok_host.host_ptr.?));
         out_tok.* = out_ptr[tokens.len - 1];
         return true;
@@ -3637,7 +3637,7 @@ pub const MtpRuntime = struct {
             const rk0_m = engine.rankAt(0);
             const rr0_m = &self.ranks[0];
             if (rr0_m.out_tok_host.host_ptr) |hp| {
-                asm volatile ("lfence" ::: .{ .memory = true });
+                if (comptime @import("builtin").cpu.arch == .x86_64) asm volatile ("lfence" ::: .{ .memory = true }) else if (comptime @import("builtin").cpu.arch == .aarch64) asm volatile ("dmb ishld" ::: .{ .memory = true });
                 const ptr: [*]const u32 = @ptrCast(@alignCast(hp));
                 @memcpy(out_toks[0..n_steps], ptr[0..n_steps]);
             } else {
@@ -3723,7 +3723,7 @@ pub const MtpRuntime = struct {
             if (rr.aux_descs_buf.host_ptr != null) need_sfence = true;
         }
         if (need_sfence) {
-            asm volatile ("sfence" ::: .{ .memory = true });
+            if (comptime @import("builtin").cpu.arch == .x86_64) asm volatile ("sfence" ::: .{ .memory = true }) else if (comptime @import("builtin").cpu.arch == .aarch64) asm volatile ("dmb ishst" ::: .{ .memory = true });
         }
 
         var caches_g: [abi.HIX2_TP_MAX_WORLD]*MtpChainGraphCache = undefined;
@@ -3940,7 +3940,7 @@ pub const MtpRuntime = struct {
         const rk0 = engine.rankAt(0);
         const rr0 = &self.ranks[0];
         if (rr0.out_tok_host.host_ptr) |hp| {
-            asm volatile ("lfence" ::: .{ .memory = true });
+            if (comptime @import("builtin").cpu.arch == .x86_64) asm volatile ("lfence" ::: .{ .memory = true }) else if (comptime @import("builtin").cpu.arch == .aarch64) asm volatile ("dmb ishld" ::: .{ .memory = true });
             const ptr: [*]const u32 = @ptrCast(@alignCast(hp));
             @memcpy(out_toks[0..n_steps], ptr[0..n_steps]);
         } else {
@@ -4548,7 +4548,7 @@ pub const MtpRuntime = struct {
             if (!is_stoch) {
                 const rr0 = &self.ranks[0];
                 if (rr0.verify_preds_host.host_ptr) |hp| {
-                    asm volatile ("lfence" ::: .{ .memory = true });
+                    if (comptime @import("builtin").cpu.arch == .x86_64) asm volatile ("lfence" ::: .{ .memory = true }) else if (comptime @import("builtin").cpu.arch == .aarch64) asm volatile ("dmb ishld" ::: .{ .memory = true });
                     const p_ptr: [*]const u32 = @ptrCast(@alignCast(hp));
                     @memcpy(ver_preds[0..ver_n], p_ptr[0..ver_n]);
                 } else {
@@ -5184,7 +5184,7 @@ pub const MtpRuntime = struct {
         if (!any_stoch) {
             const rr0 = &self.ranks[0];
             if (rr0.verify_preds_host.host_ptr) |hp| {
-                asm volatile ("lfence" ::: .{ .memory = true });
+                if (comptime @import("builtin").cpu.arch == .x86_64) asm volatile ("lfence" ::: .{ .memory = true }) else if (comptime @import("builtin").cpu.arch == .aarch64) asm volatile ("dmb ishld" ::: .{ .memory = true });
                 const p_ptr: [*]const u32 = @ptrCast(@alignCast(hp));
                 @memcpy(all_preds[0..m_verify_tot], p_ptr[0..m_verify_tot]);
             } else {

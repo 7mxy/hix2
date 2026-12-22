@@ -1,6 +1,6 @@
 const std = @import("std");
-const linux = std.os.linux;
 const abi = @import("abi");
+const util = @import("util");
 const hal = @import("../../hal/hal.zig");
 const tok_mod = @import("../../loader/tokenizer.zig");
 const io_uring_http = @import("../../server/io_uring_http.zig");
@@ -113,8 +113,7 @@ pub fn runSchedulerBenchSuite(
             try std.testing.expectEqual(@as(usize, 4), warm_a.items.len);
         }
 
-        var ts0: linux.timespec = undefined;
-        _ = linux.clock_gettime(.MONOTONIC, &ts0);
+        const ts0 = util.common.nowNs();
 
         const hits_before = eng.total_radix_hits;
         var batch_ids: [4]u64 = undefined;
@@ -138,9 +137,8 @@ pub fn runSchedulerBenchSuite(
                 }
             }
         }
-        var ts1: linux.timespec = undefined;
-        _ = linux.clock_gettime(.MONOTONIC, &ts1);
-        const ms = @as(f64, @floatFromInt((@as(i128, ts1.sec) * 1_000_000_000 + ts1.nsec) - (@as(i128, ts0.sec) * 1_000_000_000 + ts0.nsec))) / 1.0e6;
+        const ts1 = util.common.nowNs();
+        const ms = @as(f64, @floatFromInt(@as(i128, ts1) - @as(i128, ts0))) / 1.0e6;
 
         const hits_after = eng.total_radix_hits;
         if (hits_after < hits_before + 4) return error.VerificationFailed;
@@ -605,8 +603,7 @@ pub fn runSchedulerBenchSuiteTp(
     }
 
     // 3. Fire MAX_ACTIVE_SEQS (8) concurrent prompt_b clones concurrently on TP
-    var ts0: linux.timespec = undefined;
-    _ = linux.clock_gettime(.MONOTONIC, &ts0);
+    const ts0 = util.common.nowNs();
 
     const hits_before = eng.total_radix_hits;
     var batch_ids: [MAX_ACTIVE_SEQS]u64 = undefined;
@@ -625,9 +622,8 @@ pub fn runSchedulerBenchSuiteTp(
             }
         }
     }
-    var ts1: linux.timespec = undefined;
-    _ = linux.clock_gettime(.MONOTONIC, &ts1);
-    const ms = @as(f64, @floatFromInt((@as(i128, ts1.sec) * 1_000_000_000 + ts1.nsec) - (@as(i128, ts0.sec) * 1_000_000_000 + ts0.nsec))) / 1.0e6;
+    const ts1 = util.common.nowNs();
+    const ms = @as(f64, @floatFromInt(@as(i128, ts1) - @as(i128, ts0))) / 1.0e6;
 
     const hits_after = eng.total_radix_hits;
     if (hits_after < hits_before + MAX_ACTIVE_SEQS) return error.VerificationFailed;

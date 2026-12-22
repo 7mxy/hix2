@@ -1,5 +1,4 @@
 const std = @import("std");
-const linux = std.os.linux;
 const abi = @import("abi");
 const util = @import("util");
 const hal = @import("../hal/hal.zig");
@@ -191,7 +190,7 @@ pub fn ExpertPager(comptime Format: type) type {
         rebalance_step_ctr: u32 = 0,
         lookahead_stage_disk: bool = true,
         non_inclusive: bool = true,
-        disk_fd: ?linux.fd_t = null,
+        disk_fd: ?util.common.Fd = null,
         owns_disk_fd: bool = false,
         owned_disk_path_z: ?[:0]u8 = null,
         disk_next_off: u64 = 0,
@@ -473,15 +472,15 @@ pub fn ExpertPager(comptime Format: type) type {
             const ram_slots_per_layer = plan.ram_slots_per_layer;
             const need_disk = plan.need_disk;
 
-            var disk_fd_opt: ?linux.fd_t = null;
+            var disk_fd_opt: ?util.common.Fd = null;
             var owns_disk_fd = false;
             var path_z_opt: ?[:0]u8 = null;
             errdefer {
                 if (owns_disk_fd) {
-                    if (disk_fd_opt) |fd| _ = linux.close(fd);
+                    if (disk_fd_opt) |fd| util.common.closeFd(fd);
                 }
                 if (path_z_opt) |pz| {
-                    _ = linux.unlink(pz.ptr);
+                    util.common.unlinkZ(pz.ptr);
                     allocator.free(pz);
                 }
             }
@@ -489,15 +488,13 @@ pub fn ExpertPager(comptime Format: type) type {
                 const pz = if (cfg.disk_path) |dp|
                     try allocator.allocSentinel(u8, dp.len, 0)
                 else blk: {
-                    const pid: u32 = @intCast(linux.getpid());
+                    const pid = util.common.getPid();
                     const seq = spill_tmp_seq.fetchAdd(1, .monotonic);
                     break :blk try std.fmt.allocPrintSentinel(allocator, Format.tmp_fmt, .{ pid, seq }, 0);
                 };
                 errdefer if (path_z_opt == null) allocator.free(pz);
                 if (cfg.disk_path) |dp| @memcpy(pz, dp);
-                const rc = linux.open(pz.ptr, .{ .ACCMODE = .RDWR, .CREAT = true, .EXCL = true, .NOFOLLOW = true, .CLOEXEC = true }, 0o600);
-                if (linux.errno(rc) != .SUCCESS) return error.OpenFailed;
-                disk_fd_opt = @intCast(rc);
+                disk_fd_opt = try util.common.openFd(pz.ptr, .rdwr_creat_excl_nofollow, 0o600);
                 owns_disk_fd = true;
                 path_z_opt = pz;
             }
@@ -753,10 +750,10 @@ pub fn ExpertPager(comptime Format: type) type {
             }
             if (self.shared_emu_slab) |es| self.allocator.free(es);
             if (self.owns_disk_fd) {
-                if (self.disk_fd) |fd| _ = linux.close(fd);
+                if (self.disk_fd) |fd| util.common.closeFd(fd);
             }
             if (self.owned_disk_path_z) |pz| {
-                _ = linux.unlink(pz.ptr);
+                util.common.unlinkZ(pz.ptr);
                 self.allocator.free(pz);
             }
         }
@@ -2281,20 +2278,18 @@ test "MoeExpertPager staging rollback, demand miss accounting, and planned RAM s
         const dz = allocator.allocSentinel(u8, tmp_dir.len, 0) catch null;
         if (dz) |d| {
             @memcpy(d, tmp_dir);
-            _ = linux.rmdir(d.ptr);
+            util.common.rmdirZ(d.ptr);
             allocator.free(d);
         }
         allocator.free(tmp_dir);
     }
     const ro_path = try std.fmt.allocPrintSentinel(allocator, "{s}/ro_dummy", .{tmp_dir}, 0);
     defer {
-        _ = linux.unlink(ro_path.ptr);
+        util.common.unlinkZ(ro_path.ptr);
         allocator.free(ro_path);
     }
-    const cr_rc = linux.open(ro_path.ptr, .{ .ACCMODE = .RDONLY, .CREAT = true, .EXCL = true, .CLOEXEC = true }, 0o600);
-    if (linux.errno(cr_rc) != .SUCCESS) return error.OpenFailed;
-    const ro_fd: linux.fd_t = @intCast(cr_rc);
-    defer _ = linux.close(ro_fd);
+    const ro_fd = try util.common.openFd(ro_path.ptr, .rdonly_creat_excl, 0o600);
+    defer util.common.closeFd(ro_fd);
 
     const cfg = MoeOffloadConfig{
         .vram_slots_per_layer = 4,

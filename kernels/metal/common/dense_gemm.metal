@@ -1,0 +1,364 @@
+#include "hix2_metal_common.h"
+
+struct DenseGemmSkReduceArgs {
+    uint64_t partial_va;
+    uint64_t out_va;
+    uint32_t m_tokens;
+    uint32_t n_rows;
+    uint32_t ldo;
+    uint32_t split_k;
+    uint32_t out_f32;
+    uint32_t apply_silu_scale;
+    float inv_scale;
+    uint32_t pad;
+};
+
+static inline void hix2_rasterize_tile(int lb, int ntm, int ntn, thread int& tm, thread int& tn) {
+    // 8-col swizzled rasterization matching HIP KIR schedule for SLC/L2 locality.
+    const int sw = 8;
+    const int block_sz = ntm * sw;
+    if (ntn <= sw || block_sz == 0) {
+        tm = lb / ntn;
+        tn = lb - tm * ntn;
+        return;
+    }
+    const int grp = lb / block_sz;
+    const int rem = lb - grp * block_sz;
+    const int col_base = grp * sw;
+    const int col_w = min(sw, ntn - col_base);
+    tm = rem / col_w;
+    tn = col_base + (rem - tm * col_w);
+}
+
+static inline void hix2_split_k_range(int nk_total, int n_splits, int z, thread int& kt0, thread int& kt1) {
+    const int base = nk_total / n_splits;
+    const int rem = nk_total % n_splits;
+    kt0 = z * base + min(z, rem);
+    kt1 = kt0 + base + ((z < rem) ? 1 : 0);
+}
+
+template <int BM, int BN, int BK, bool SplitK>
+static inline void hix2_metal_dense_gemm_impl(
+    constant Hix2DenseGemmArgs& p,
+    uint3 grid_dim,
+    uint3 gid,
+    uint3 lid,
+    threadgroup half* smem) {
+    const uint32_t bid = gid.x;
+    uint32_t s = 0u;
+    for (uint32_t i = 0u; i < HIX2_PREFILL_MAX_GEMM_SEG; ++i) {
+        if (i < p.n_seg && bid >= p.seg[i].g_begin && bid < p.seg[i].g_end) s = i;
+    }
+    const Hix2DenseGemmSeg sg = p.seg[s];
+    if (s >= p.n_seg || bid < sg.g_begin || bid >= sg.g_end) return;
+
+    const int M = int(p.m_tokens);
+    const int K = int(p.k_cols);
+    const int N = int(sg.n_rows);
+    if (M <= 0 || K <= 0 || N <= 0) return;
+
+    const int ntm = (M + BM - 1) / BM;
+    const int ntn = (N + BN - 1) / BN;
+    int tm = 0, tn = 0;
+    hix2_rasterize_tile(int(bid - sg.g_begin), ntm, ntn, tm, tn);
+    const int m0 = tm * BM;
+    const int n0 = tn * BN;
+
+    const int nk_total = (K + BK - 1) / BK;
+    int kt0 = 0;
+    int kt1 = nk_total;
+    uint64_t out_va = sg.out_va;
+    bool out_f32 = (sg.out_f32 != 0u);
+    const int ldo = int(sg.ldo);
+    if (SplitK) {
+        const int z = int(gid.y);
+        hix2_split_k_range(nk_total, int(grid_dim.y), z, kt0, kt1);
+        out_va = sg.out_va + uint64_t(z) * uint64_t(M) * uint64_t(ldo) * sizeof(float);
+        out_f32 = true;
+    }
+
+    // Shared memory layout: As[BM][BK + 8], Bs[BN][BK + 8] (kept <= 32 KiB for all BM/BN/BK combos).
+    constexpr int kAStride = BK + 8;
+    constexpr int kBStride = BK + 8;
+    threadgroup half* As = smem;
+    threadgroup half* Bs = smem + BM * kAStride;
+
+    device const half* A_g = reinterpret_cast<device const half*>(sg.x_va);
+    device const half* W_g = reinterpret_cast<device const half*>(sg.w_va);
+    device float* C32_g = reinterpret_cast<device float*>(out_va);
+    device half* C16_g = reinterpret_cast<device half*>(out_va);
+
+    const uint32_t tid = lid.x; // 0..127 (4 SIMDgroups)
+    const uint32_t wave = tid >> 5;
+    const int wm = int(wave >> 1); // 0..1 (M halves)
+    const int wn = int(wave & 1u); // 0..1 (N halves)
+    constexpr int WM_TILE = BM / 2;
+    constexpr int WN_TILE = BN / 2;
+    constexpr int M8 = WM_TILE / 8;
+    constexpr int N8 = WN_TILE / 8;
+    constexpr int K8 = BK / 8;
+
+    simdgroup_float8x8 acc[M8][N8];
+    for (int mi = 0; mi < M8; ++mi) {
+        for (int ni = 0; ni < N8; ++ni) {
+            acc[mi][ni] = make_filled_simdgroup_matrix<float, 8, 8>(0.0f);
+        }
+    }
+
+    const int lda = int(sg.ldx);
+    for (int kt = kt0; kt < kt1; ++kt) {
+        const int k_base = kt * BK;
+        const bool k_full = (k_base + BK <= K);
+
+        // Cooperative vectorized A load [BM, BK]
+        if (k_full && ((lda & 7) == 0) && ((sg.x_va & 15ull) == 0ull) && ((BK & 7) == 0)) {
+            constexpr int kVecPerRow = BK / 8;
+            constexpr int kTotalVecA = BM * kVecPerRow;
+            for (int v = int(tid); v < kTotalVecA; v += 128) {
+                const int r = v / kVecPerRow;
+                const int c = (v % kVecPerRow) * 8;
+                uint4 val = uint4(0u);
+                if (m0 + r < M) {
+                    val = *reinterpret_cast<device const uint4*>(A_g + uint64_t(m0 + r) * lda + k_base + c);
+                }
+                *reinterpret_cast<threadgroup uint4*>(As + r * kAStride + c) = val;
+            }
+        } else {
+            constexpr int kTotalElemA = BM * BK;
+            for (int idx = int(tid); idx < kTotalElemA; idx += 128) {
+                const int r = idx / BK;
+                const int c = idx % BK;
+                half v = half(0.0f);
+                if (m0 + r < M && k_base + c < K) v = A_g[uint64_t(m0 + r) * lda + k_base + c];
+                As[r * kAStride + c] = v;
+            }
+        }
+
+        // Cooperative vectorized W load [BN, BK]
+        if (k_full && ((K & 7) == 0) && ((sg.w_va & 15ull) == 0ull) && ((BK & 7) == 0)) {
+            constexpr int kVecPerRow = BK / 8;
+            constexpr int kTotalVecB = BN * kVecPerRow;
+            for (int v = int(tid); v < kTotalVecB; v += 128) {
+                const int r = v / kVecPerRow;
+                const int c = (v % kVecPerRow) * 8;
+                uint4 val = uint4(0u);
+                if (n0 + r < N) {
+                    val = *reinterpret_cast<device const uint4*>(W_g + uint64_t(n0 + r) * K + k_base + c);
+                }
+                *reinterpret_cast<threadgroup uint4*>(Bs + r * kBStride + c) = val;
+            }
+        } else {
+            constexpr int kTotalElemB = BN * BK;
+            for (int idx = int(tid); idx < kTotalElemB; idx += 128) {
+                const int r = idx / BK;
+                const int c = idx % BK;
+                half v = half(0.0f);
+                if (n0 + r < N && k_base + c < K) v = W_g[uint64_t(n0 + r) * K + k_base + c];
+                Bs[r * kBStride + c] = v;
+            }
+        }
+
+        threadgroup_barrier(mem_flags::mem_threadgroup);
+
+        for (int ki = 0; ki < K8; ++ki) {
+            simdgroup_half8x8 b_frag[N8];
+            for (int ni = 0; ni < N8; ++ni) {
+                // Bs is [BN, BK]; transpose_matrix=true gives [BK, BN] right-hand operand for A * W^T!
+                simdgroup_load(
+                    b_frag[ni],
+                    Bs + (wn * WN_TILE + ni * 8) * kBStride + ki * 8,
+                    kBStride,
+                    ulong2(0, 0),
+                    true);
+            }
+            for (int mi = 0; mi < M8; ++mi) {
+                simdgroup_half8x8 a_frag;
+                simdgroup_load(
+                    a_frag,
+                    As + (wm * WM_TILE + mi * 8) * kAStride + ki * 8,
+                    kAStride,
+                    ulong2(0, 0),
+                    false);
+                for (int ni = 0; ni < N8; ++ni) {
+                    simdgroup_multiply_accumulate(acc[mi][ni], a_frag, b_frag[ni], acc[mi][ni]);
+                }
+            }
+        }
+
+        threadgroup_barrier(mem_flags::mem_threadgroup);
+    }
+
+    // Reuse smem (cast as float) per SIMDgroup as 4 x [8][8] or [16][16] staging to keep bounds exact!
+    // Each SIMDgroup writes an 8x8 tile at a time into its private 64-float slice (`Cs_wave`), zero extra TG mem!
+    threadgroup float* Cs_wave = reinterpret_cast<threadgroup float*>(smem) + wave * 64u;
+    for (int mi = 0; mi < M8; ++mi) {
+        const int rm = m0 + wm * WM_TILE + mi * 8;
+        if (rm >= M) break;
+        for (int ni = 0; ni < N8; ++ni) {
+            const int cn = n0 + wn * WN_TILE + ni * 8;
+            if (cn >= N) break;
+            if (rm + 8 <= M && cn + 8 <= N) {
+                if (out_f32) {
+                    simdgroup_store(acc[mi][ni], C32_g + uint64_t(rm) * ldo + cn, ulong(ldo), ulong2(0, 0), false);
+                } else {
+                    simdgroup_store(acc[mi][ni], Cs_wave, 8, ulong2(0, 0), false);
+                    simdgroup_barrier(mem_flags::mem_threadgroup);
+                    const uint32_t lane = tid & 31u;
+                    const bool vec_ok = (((uint64_t(C16_g + uint64_t(rm) * ldo + cn)) & 15ull) == 0ull) && ((ldo & 7) == 0);
+                    if (vec_ok) {
+                        if (lane < 8u) {
+                            const uint4 v4 = uint4(
+                                hix2_pack_h2_bits(Cs_wave[lane * 8u + 0u], Cs_wave[lane * 8u + 1u]),
+                                hix2_pack_h2_bits(Cs_wave[lane * 8u + 2u], Cs_wave[lane * 8u + 3u]),
+                                hix2_pack_h2_bits(Cs_wave[lane * 8u + 4u], Cs_wave[lane * 8u + 5u]),
+                                hix2_pack_h2_bits(Cs_wave[lane * 8u + 6u], Cs_wave[lane * 8u + 7u]));
+                            *reinterpret_cast<device uint4*>(C16_g + uint64_t(rm + int(lane)) * ldo + cn) = v4;
+                        }
+                    } else {
+                        for (uint32_t idx = lane; idx < 64u; idx += 32u) {
+                            const uint32_t r = idx >> 3;
+                            const uint32_t c = idx & 7u;
+                            C16_g[uint64_t(rm + int(r)) * ldo + (cn + int(c))] = half(Cs_wave[idx]);
+                        }
+                    }
+                }
+            } else {
+                simdgroup_store(acc[mi][ni], Cs_wave, 8, ulong2(0, 0), false);
+                simdgroup_barrier(mem_flags::mem_threadgroup);
+                const uint32_t lane = tid & 31u;
+                for (uint32_t idx = lane; idx < 64u; idx += 32u) {
+                    const int r = int(idx >> 3);
+                    const int c = int(idx & 7u);
+                    if (rm + r < M && cn + c < N) {
+                        const float v = Cs_wave[idx];
+                        if (out_f32) C32_g[uint64_t(rm + r) * ldo + (cn + c)] = v;
+                        else C16_g[uint64_t(rm + r) * ldo + (cn + c)] = half(v);
+                    }
+                }
+            }
+        }
+    }
+}
+
+// Tile sizes tuned for Apple Silicon 32 KiB TG memory + block=128 (4 SIMDgroups):
+// - 128x128 uses BK=16 -> (128*24 + 128*24)*2 = 12,288 B
+// - 64x128 uses BK=32  -> (64*40 + 128*40)*2  = 15,360 B
+// - 64x64 uses BK=32   -> (64*40 + 64*40)*2   = 10,240 B
+// - 32x64 uses BK=32   -> (32*40 + 64*40)*2   =  7,680 B
+kernel void hix2_dense_gemm_128x128(
+    constant Hix2DenseGemmArgs& p [[buffer(0)]],
+    uint3 grid_dim [[threadgroups_per_grid]],
+    uint3 gid [[threadgroup_position_in_grid]],
+    uint3 lid [[thread_position_in_threadgroup]]) {
+    threadgroup half smem[128 * 24 + 128 * 24];
+    hix2_metal_dense_gemm_impl<128, 128, 16, false>(p, grid_dim, gid, lid, smem);
+}
+
+kernel void hix2_dense_gemm_64x128(
+    constant Hix2DenseGemmArgs& p [[buffer(0)]],
+    uint3 grid_dim [[threadgroups_per_grid]],
+    uint3 gid [[threadgroup_position_in_grid]],
+    uint3 lid [[thread_position_in_threadgroup]]) {
+    threadgroup half smem[64 * 40 + 128 * 40];
+    hix2_metal_dense_gemm_impl<64, 128, 32, false>(p, grid_dim, gid, lid, smem);
+}
+
+kernel void hix2_dense_gemm_64x64(
+    constant Hix2DenseGemmArgs& p [[buffer(0)]],
+    uint3 grid_dim [[threadgroups_per_grid]],
+    uint3 gid [[threadgroup_position_in_grid]],
+    uint3 lid [[thread_position_in_threadgroup]]) {
+    threadgroup half smem[64 * 40 + 64 * 40];
+    hix2_metal_dense_gemm_impl<64, 64, 32, false>(p, grid_dim, gid, lid, smem);
+}
+
+kernel void hix2_dense_gemm_32x64(
+    constant Hix2DenseGemmArgs& p [[buffer(0)]],
+    uint3 grid_dim [[threadgroups_per_grid]],
+    uint3 gid [[threadgroup_position_in_grid]],
+    uint3 lid [[thread_position_in_threadgroup]]) {
+    threadgroup half smem[32 * 40 + 64 * 40];
+    hix2_metal_dense_gemm_impl<32, 64, 32, false>(p, grid_dim, gid, lid, smem);
+}
+
+kernel void hix2_dense_gemm_64x128_sk(
+    constant Hix2DenseGemmArgs& p [[buffer(0)]],
+    uint3 grid_dim [[threadgroups_per_grid]],
+    uint3 gid [[threadgroup_position_in_grid]],
+    uint3 lid [[thread_position_in_threadgroup]]) {
+    threadgroup half smem[64 * 40 + 128 * 40];
+    hix2_metal_dense_gemm_impl<64, 128, 32, true>(p, grid_dim, gid, lid, smem);
+}
+
+kernel void hix2_dense_gemm_64x64_sk(
+    constant Hix2DenseGemmArgs& p [[buffer(0)]],
+    uint3 grid_dim [[threadgroups_per_grid]],
+    uint3 gid [[threadgroup_position_in_grid]],
+    uint3 lid [[thread_position_in_threadgroup]]) {
+    threadgroup half smem[64 * 40 + 64 * 40];
+    hix2_metal_dense_gemm_impl<64, 64, 32, true>(p, grid_dim, gid, lid, smem);
+}
+
+kernel void hix2_dense_gemm_32x64_sk(
+    constant Hix2DenseGemmArgs& p [[buffer(0)]],
+    uint3 grid_dim [[threadgroups_per_grid]],
+    uint3 gid [[threadgroup_position_in_grid]],
+    uint3 lid [[thread_position_in_threadgroup]]) {
+    threadgroup half smem[32 * 40 + 64 * 40];
+    hix2_metal_dense_gemm_impl<32, 64, 32, true>(p, grid_dim, gid, lid, smem);
+}
+
+kernel void hix2_dense_gemm_sk_reduce(
+    constant DenseGemmSkReduceArgs& args [[buffer(0)]],
+    uint3 gid [[threadgroup_position_in_grid]],
+    uint3 lid [[thread_position_in_threadgroup]]) {
+    const uint32_t m = gid.y;
+    if (m >= args.m_tokens) return;
+    device const float* part = reinterpret_cast<device const float*>(args.partial_va);
+    const uint64_t plane_stride = uint64_t(args.m_tokens) * args.n_rows;
+
+    auto silu_scale = [&](float v) -> float {
+        return hix2_round_f16_f(hix2_silu_f32(v * args.inv_scale));
+    };
+
+    if (args.pad == 1u && (args.n_rows & 3u) == 0u && (args.ldo & 3u) == 0u &&
+        ((args.partial_va | args.out_va) & 15ull) == 0ull) {
+        const uint32_t col = (gid.x * 256u + lid.x) * 4u;
+        if (col >= args.n_rows) return;
+        const uint64_t elem_off = uint64_t(m) * args.n_rows + col;
+        float4 acc = float4(0.0f);
+        for (uint32_t z = 0u; z < args.split_k; ++z) {
+            acc += *reinterpret_cast<device const float4*>(part + uint64_t(z) * plane_stride + elem_off);
+        }
+        if (args.apply_silu_scale != 0u) {
+            acc.x = silu_scale(acc.x);
+            acc.y = silu_scale(acc.y);
+            acc.z = silu_scale(acc.z);
+            acc.w = silu_scale(acc.w);
+        }
+        const uint64_t out_off = uint64_t(m) * args.ldo + col;
+        if (args.out_f32 != 0u) {
+            *reinterpret_cast<device float4*>(reinterpret_cast<device float*>(args.out_va) + out_off) = acc;
+        } else {
+            const uint32_t p0 = hix2_pack_h2_bits(acc.x, acc.y);
+            const uint32_t p1 = hix2_pack_h2_bits(acc.z, acc.w);
+            *reinterpret_cast<device uint2*>(reinterpret_cast<device uint16_t*>(args.out_va) + out_off) = uint2(p0, p1);
+        }
+        return;
+    }
+
+    const uint32_t col = gid.x * 256u + lid.x;
+    if (col >= args.n_rows) return;
+    const uint64_t elem_off = uint64_t(m) * args.n_rows + col;
+    float acc = 0.0f;
+    for (uint32_t z = 0u; z < args.split_k; ++z) {
+        acc += part[uint64_t(z) * plane_stride + elem_off];
+    }
+    if (args.apply_silu_scale != 0u) acc = silu_scale(acc);
+    const uint64_t out_off = uint64_t(m) * args.ldo + col;
+    if (args.out_f32 != 0u) {
+        reinterpret_cast<device float*>(args.out_va)[out_off] = acc;
+    } else {
+        reinterpret_cast<device uint16_t*>(args.out_va)[out_off] = hix2_f2h_bits(acc);
+    }
+}

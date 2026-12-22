@@ -3199,9 +3199,7 @@ pub const Qwen4Engine = struct {
     }
 
     fn monotonicNsNow() i128 {
-        var ts: std.os.linux.timespec = undefined;
-        _ = std.os.linux.clock_gettime(.MONOTONIC, &ts);
-        return @as(i128, ts.sec) * 1_000_000_000 + @as(i128, ts.nsec);
+        return @intCast(util.nowNs());
     }
 
     fn buildInflightStepMeta(

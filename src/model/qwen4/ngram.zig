@@ -1,5 +1,7 @@
 const std = @import("std");
-const linux = std.os.linux;
+const builtin = @import("builtin");
+const is_linux = builtin.os.tag == .linux;
+const linux = if (is_linux) std.os.linux else struct {};
 const util = @import("util");
 
 pub const PleStorageMode = enum {
@@ -9,6 +11,7 @@ pub const PleStorageMode = enum {
 };
 
 pub fn readHostMemAvailableBytes() ?u64 {
+    if (comptime !is_linux) return null;
     const fd_rc = linux.open("/proc/meminfo", .{ .ACCMODE = .RDONLY, .CLOEXEC = true }, 0);
     if (linux.errno(fd_rc) != .SUCCESS) return null;
     const fd: linux.fd_t = @intCast(fd_rc);
@@ -268,20 +271,22 @@ pub const DiskPleReader = struct {
     /// 2 SQEs per row (int8 row + f16 scale) fill the 256-entry ring exactly.
     pub const BATCH_CAP: usize = 128;
 
+    const RingType = if (is_linux) ?linux.IoUring else ?void;
+
     allocator: std.mem.Allocator,
-    fd: linux.fd_t,
-    ring: ?linux.IoUring,
+    fd: util.common.Fd,
+    ring: RingType,
     head_dim: usize,
     i8_buf: []u8,
     sc_buf: []u8,
 
-    pub fn init(allocator: std.mem.Allocator, fd: linux.fd_t, head_dim: usize) !DiskPleReader {
+    pub fn init(allocator: std.mem.Allocator, fd: util.common.Fd, head_dim: usize) !DiskPleReader {
         if (head_dim == 0) return error.UnsupportedDimensions;
         const i8_buf = try allocator.alloc(u8, BATCH_CAP * head_dim);
         errdefer allocator.free(i8_buf);
         const sc_buf = try allocator.alloc(u8, BATCH_CAP * 2);
         errdefer allocator.free(sc_buf);
-        const ring = linux.IoUring.init(256, 0) catch null;
+        const ring: RingType = if (comptime is_linux) (linux.IoUring.init(256, 0) catch null) else null;
         return .{
             .allocator = allocator,
             .fd = fd,
@@ -293,7 +298,9 @@ pub const DiskPleReader = struct {
     }
 
     pub fn deinit(self: *DiskPleReader) void {
-        if (self.ring) |*r| r.deinit();
+        if (comptime is_linux) {
+            if (self.ring) |*r| r.deinit();
+        }
         self.allocator.free(self.i8_buf);
         self.allocator.free(self.sc_buf);
     }
@@ -359,39 +366,47 @@ pub const DiskPleReader = struct {
             }
             if (batch == 0) return;
 
-            if (self.ring) |*ring| {
-                for (0..batch) |bi| {
-                    const hd: usize = @intCast(jobs[b_job[bi]].spec.head_dim);
-                    _ = try ring.read(@intCast(bi * 2), self.fd, .{ .buffer = self.i8_buf[bi * slot_stride ..][0..hd] }, i8_offs[bi]);
-                    _ = try ring.read(@intCast(bi * 2 + 1), self.fd, .{ .buffer = self.sc_buf[bi * 2 ..][0..2] }, sc_offs[bi]);
-                }
-                const total_ops: usize = batch * 2;
-                _ = try ring.submit_and_wait(@intCast(total_ops));
-                var done_ops: usize = 0;
-                var cqes: [2 * BATCH_CAP]linux.io_uring_cqe = undefined;
-                while (done_ops < total_ops) {
-                    const got = try ring.copy_cqes(&cqes, 1);
-                    for (cqes[0..got]) |cqe| {
-                        const tag: usize = @intCast(cqe.user_data);
-                        const bi = tag >> 1;
-                        const is_sc = (tag & 1) != 0;
+            if (comptime is_linux) {
+                if (self.ring) |*ring| {
+                    for (0..batch) |bi| {
                         const hd: usize = @intCast(jobs[b_job[bi]].spec.head_dim);
-                        const dst = if (is_sc) self.sc_buf[bi * 2 ..][0..2] else self.i8_buf[bi * slot_stride ..][0..hd];
-                        const foff = if (is_sc) sc_offs[bi] else i8_offs[bi];
-                        if (cqe.res < 0) {
-                            const err_no = -cqe.res;
-                            if (err_no == @backingInt(linux.E.INTR)) {
-                                try preadExact(self.fd, dst, foff);
+                        _ = try ring.read(@intCast(bi * 2), self.fd, .{ .buffer = self.i8_buf[bi * slot_stride ..][0..hd] }, i8_offs[bi]);
+                        _ = try ring.read(@intCast(bi * 2 + 1), self.fd, .{ .buffer = self.sc_buf[bi * 2 ..][0..2] }, sc_offs[bi]);
+                    }
+                    const total_ops: usize = batch * 2;
+                    _ = try ring.submit_and_wait(@intCast(total_ops));
+                    var done_ops: usize = 0;
+                    var cqes: [2 * BATCH_CAP]linux.io_uring_cqe = undefined;
+                    while (done_ops < total_ops) {
+                        const got = try ring.copy_cqes(&cqes, 1);
+                        for (cqes[0..got]) |cqe| {
+                            const tag: usize = @intCast(cqe.user_data);
+                            const bi = tag >> 1;
+                            const is_sc = (tag & 1) != 0;
+                            const hd: usize = @intCast(jobs[b_job[bi]].spec.head_dim);
+                            const dst = if (is_sc) self.sc_buf[bi * 2 ..][0..2] else self.i8_buf[bi * slot_stride ..][0..hd];
+                            const foff = if (is_sc) sc_offs[bi] else i8_offs[bi];
+                            if (cqe.res < 0) {
+                                const err_no = -cqe.res;
+                                if (err_no == @backingInt(linux.E.INTR)) {
+                                    try preadExact(self.fd, dst, foff);
+                                } else {
+                                    return error.ReadFailed;
+                                }
                             } else {
-                                return error.ReadFailed;
+                                const got_bytes: usize = @intCast(cqe.res);
+                                if (got_bytes < dst.len) {
+                                    try preadExact(self.fd, dst[got_bytes..], foff + got_bytes);
+                                }
                             }
-                        } else {
-                            const got_bytes: usize = @intCast(cqe.res);
-                            if (got_bytes < dst.len) {
-                                try preadExact(self.fd, dst[got_bytes..], foff + got_bytes);
-                            }
+                            done_ops += 1;
                         }
-                        done_ops += 1;
+                    }
+                } else {
+                    for (0..batch) |bi| {
+                        const hd: usize = @intCast(jobs[b_job[bi]].spec.head_dim);
+                        try preadExact(self.fd, self.i8_buf[bi * slot_stride ..][0..hd], i8_offs[bi]);
+                        try preadExact(self.fd, self.sc_buf[bi * 2 ..][0..2], sc_offs[bi]);
                     }
                 }
             } else {
@@ -523,12 +538,10 @@ test "splitmix64 multipliers, prime sizes, EOS masking, and int8row gather" {
     // Verify DiskPleReader (both io_uring & pread fallback) bitwise matches gatherInt8ShardsToF16
     const tmp_path = "/tmp/hix2_ngram_disk_test.bin";
     const tmp_path_z: [*:0]const u8 = tmp_path;
-    const w_rc = linux.open(tmp_path_z, .{ .ACCMODE = .WRONLY, .CREAT = true, .TRUNC = true, .CLOEXEC = true }, 0o644);
-    try std.testing.expect(linux.errno(w_rc) == .SUCCESS);
-    const w_fd: linux.fd_t = @intCast(w_rc);
-    errdefer _ = linux.unlink(tmp_path_z);
+    const w_fd = try util.common.openFd(tmp_path_z, .write_trunc, 0o644);
+    errdefer util.common.unlinkZ(tmp_path_z);
     {
-        defer _ = linux.close(w_fd);
+        defer util.common.closeFd(w_fd);
         const parts = [_][]const u8{
             std.mem.sliceAsBytes(&s0_i8),
             std.mem.sliceAsBytes(&s0_sc),
@@ -536,20 +549,13 @@ test "splitmix64 multipliers, prime sizes, EOS masking, and int8row gather" {
             std.mem.sliceAsBytes(&s1_sc),
         };
         for (parts) |p| {
-            var pos: usize = 0;
-            while (pos < p.len) {
-                const rc = linux.write(w_fd, p[pos..].ptr, p.len - pos);
-                try std.testing.expect(linux.errno(rc) == .SUCCESS);
-                pos += rc;
-            }
+            try util.common.writeAllFd(w_fd, p);
         }
     }
-    defer _ = linux.unlink(tmp_path_z);
+    defer util.common.unlinkZ(tmp_path_z);
 
-    const r_rc = linux.open(tmp_path_z, .{ .ACCMODE = .RDONLY, .CLOEXEC = true }, 0);
-    try std.testing.expect(linux.errno(r_rc) == .SUCCESS);
-    const r_fd: linux.fd_t = @intCast(r_rc);
-    defer _ = linux.close(r_fd);
+    const r_fd = try util.common.openFd(tmp_path_z, .read, 0);
+    defer util.common.closeFd(r_fd);
 
     const s0_i8_len: u64 = s0_i8.len;
     const s0_sc_len: u64 = s0_sc.len * 2;
@@ -566,14 +572,16 @@ test "splitmix64 multipliers, prime sizes, EOS masking, and int8row gather" {
     try std.testing.expectEqualSlices(u16, &gathered, &disk_gathered);
     try expectMultiLayerGatherMatchesRam(&reader, &views, &disk_descs, spec);
 
-    if (reader.ring) |*ring| {
-        ring.deinit();
-        reader.ring = null;
+    if (comptime is_linux) {
+        if (reader.ring) |*ring| {
+            ring.deinit();
+            reader.ring = null;
+        }
+        @memset(&disk_gathered, 0);
+        try reader.gatherToF16(&q_rids, &disk_descs, spec, &disk_gathered);
+        try std.testing.expectEqualSlices(u16, &gathered, &disk_gathered);
+        try expectMultiLayerGatherMatchesRam(&reader, &views, &disk_descs, spec);
     }
-    @memset(&disk_gathered, 0);
-    try reader.gatherToF16(&q_rids, &disk_descs, spec, &disk_gathered);
-    try std.testing.expectEqualSlices(u16, &gathered, &disk_gathered);
-    try expectMultiLayerGatherMatchesRam(&reader, &views, &disk_descs, spec);
 }
 
 /// Cross-layer batched disk gather (job boundaries straddling `BATCH_CAP`) must be

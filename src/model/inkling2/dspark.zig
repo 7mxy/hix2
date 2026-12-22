@@ -1873,7 +1873,7 @@ pub fn resolveDraftVocabIds(
 test "resolveDraftVocabIds prefers embedded entry then w1 fallback then explicit full" {
     const allocator = std.testing.allocator;
     const path = "/tmp/hix2_test_resolve_draft_vocab.hix2pack";
-    defer _ = std.os.linux.unlink(path);
+    defer util.common.unlinkZ(path);
 
     const w1_vals = [_]f16{
         0.1, 0.1, // 0
@@ -1906,7 +1906,7 @@ test "resolveDraftVocabIds prefers embedded entry then w1 fallback then explicit
 
     // Legacy pack fallback: mtp.w1 only (no embedded mtp.draft_vocab_ids).
     const legacy_path = "/tmp/hix2_test_resolve_draft_vocab_legacy.hix2pack";
-    defer _ = std.os.linux.unlink(legacy_path);
+    defer util.common.unlinkZ(legacy_path);
     const legacy_items = [_]hix2pack.PackWriteItem{
         .{ .name = "mtp.w1", .dtype = .f16, .shape = &.{ 4, 2 }, .data = std.mem.sliceAsBytes(&w1_bits) },
     };

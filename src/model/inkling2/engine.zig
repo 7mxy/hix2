@@ -1,5 +1,4 @@
 const std = @import("std");
-const linux = std.os.linux;
 const abi = @import("abi");
 const util = @import("util");
 const hal = @import("../../hal/hal.zig");
@@ -2606,8 +2605,7 @@ pub const ContinuousBatchEngine = struct {
 
                     var first_tok: u32 = 0;
                     const tp_grp: ?*p2p_tp.TpGroup = if (self.tp) |*tp| &tp.group else null;
-                    var rag_ts0: linux.timespec = undefined;
-                    _ = linux.clock_gettime(.MONOTONIC, &rag_ts0);
+                    const rag_ts0 = util.common.nowNs();
                     _ = self.hazards.recordWrite(self.p_ws.hidden_s.va, (n_dec + cur_m) * cfg.hidden_size * 4);
                     try prefill.runRaggedStep48VisitTp(
                         h.m_ptrs[0..h.w],
@@ -2638,10 +2636,8 @@ pub const ContinuousBatchEngine = struct {
                     );
                     self.hazards.flushBarrier();
                     try self.commitExecSignals(&h);
-                    var rag_ts1: linux.timespec = undefined;
-                    _ = linux.clock_gettime(.MONOTONIC, &rag_ts1);
-                    const rag_ns: i128 = (@as(i128, rag_ts1.sec) - @as(i128, rag_ts0.sec)) * 1_000_000_000 +
-                        (@as(i128, rag_ts1.nsec) - @as(i128, rag_ts0.nsec));
+                    const rag_ts1 = util.common.nowNs();
+                    const rag_ns: i128 = @as(i128, rag_ts1) - @as(i128, rag_ts0);
                     if (rag_ns > 0) {
                         self.mixed_policy.observeStep(n_dec, cur_m, @as(f64, @floatFromInt(rag_ns)) / 1.0e6);
                     }
@@ -2822,8 +2818,7 @@ pub const ContinuousBatchEngine = struct {
             } else if (n_dec > 0) {
                 self.stopAllPersistentWorkers();
                 var samp_arr: [MAX_ACTIVE_SEQS_LIMIT]api.SamplingParams = undefined;
-                var dec_ts0: linux.timespec = undefined;
-                _ = linux.clock_gettime(.MONOTONIC, &dec_ts0);
+                const dec_ts0 = util.common.nowNs();
                 var dec_off: usize = 0;
                 while (dec_off < n_dec) {
                     const chunk_n: usize = if (self.b_ws.enforce_zero_eager_decode)
@@ -2914,10 +2909,8 @@ pub const ContinuousBatchEngine = struct {
                     }
                     dec_off += chunk_n;
                 }
-                var dec_ts1: linux.timespec = undefined;
-                _ = linux.clock_gettime(.MONOTONIC, &dec_ts1);
-                const dec_ns: i128 = (@as(i128, dec_ts1.sec) - @as(i128, dec_ts0.sec)) * 1_000_000_000 +
-                    (@as(i128, dec_ts1.nsec) - @as(i128, dec_ts0.nsec));
+                const dec_ts1 = util.common.nowNs();
+                const dec_ns: i128 = @as(i128, dec_ts1) - @as(i128, dec_ts0);
                 if (dec_ns > 0) {
                     self.mixed_policy.observeStep(n_dec, 0, @as(f64, @floatFromInt(dec_ns)) / 1.0e6);
                 }

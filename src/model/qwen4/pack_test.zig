@@ -1,5 +1,4 @@
 const std = @import("std");
-const linux = std.os.linux;
 const abi = @import("abi");
 const util = @import("util");
 const hix2pack = @import("../../loader/hix2pack.zig");
@@ -227,10 +226,8 @@ pub fn writeSyntheticQwen4SafetensorsWithOpts(
     {
         const cp = try std.fmt.allocPrintSentinel(allocator, "{s}/config.json", .{dir_path}, 0);
         defer allocator.free(cp);
-        const fd_rc = linux.open(cp.ptr, .{ .ACCMODE = .WRONLY, .CREAT = true, .EXCL = true, .CLOEXEC = true }, 0o600);
-        if (linux.errno(fd_rc) != .SUCCESS) return error.OpenFailed;
-        const fd: linux.fd_t = @intCast(fd_rc);
-        defer _ = linux.close(fd);
+        const fd = try util.common.openFd(cp.ptr, .write_excl, 0o600);
+        defer util.common.closeFd(fd);
         try util.common.writeAllFd(fd, cfg_json);
     }
 
@@ -663,10 +660,8 @@ pub fn writeSyntheticQwen4SafetensorsWithOpts(
 
     const st_p = try std.fmt.allocPrintSentinel(allocator, "{s}/model.safetensors", .{dir_path}, 0);
     defer allocator.free(st_p);
-    const fd_rc = linux.open(st_p.ptr, .{ .ACCMODE = .WRONLY, .CREAT = true, .EXCL = true, .CLOEXEC = true }, 0o600);
-    if (linux.errno(fd_rc) != .SUCCESS) return error.OpenFailed;
-    const fd: linux.fd_t = @intCast(fd_rc);
-    defer _ = linux.close(fd);
+    const fd = try util.common.openFd(st_p.ptr, .write_excl, 0o600);
+    defer util.common.closeFd(fd);
     var lbuf: [8]u8 = undefined;
     std.mem.writeInt(u64, &lbuf, @intCast(hdr.items.len), .little);
     try util.common.writeAllFd(fd, &lbuf);
@@ -681,13 +676,13 @@ test "pack_qwen4 builds valid SHA256 HI2 v5 pack and mmap" {
         inline for (.{ "config.json", "model.safetensors", "model.hix2pack" }) |fname| {
             if (std.fmt.allocPrintSentinel(allocator, "{s}/{s}", .{ tmp_dir, fname }, 0)) |p| {
                 defer allocator.free(p);
-                _ = linux.unlink(p.ptr);
+                util.common.unlinkZ(p.ptr);
             } else |_| {}
         }
         if (allocator.allocSentinel(u8, tmp_dir.len, 0)) |dz| {
             defer allocator.free(dz);
             @memcpy(dz, tmp_dir);
-            _ = linux.rmdir(dz.ptr);
+            util.common.rmdirZ(dz.ptr);
         } else |_| {}
         allocator.free(tmp_dir);
     }
@@ -730,18 +725,14 @@ test "pack_qwen4 builds valid SHA256 HI2 v5 pack and mmap" {
     {
         const st_p = try std.fmt.allocPrintSentinel(allocator, "{s}/model.safetensors", .{tmp_dir}, 0);
         defer allocator.free(st_p);
-        const rc = linux.open(st_p.ptr, .{ .ACCMODE = .RDWR, .CLOEXEC = true }, 0);
-        try std.testing.expectEqual(linux.E.SUCCESS, linux.errno(rc));
-        const fd: linux.fd_t = @intCast(rc);
-        defer _ = linux.close(fd);
-        const sz_rc = linux.lseek(fd, 0, linux.SEEK.END);
-        try std.testing.expect(sz_rc > 16);
-        _ = linux.lseek(fd, @intCast(sz_rc - 1), linux.SEEK.SET);
+        const fd = try util.common.openFd(st_p.ptr, .rdwr_creat, 0);
+        defer util.common.closeFd(fd);
+        const sz = try util.common.lseekEnd(fd);
+        try std.testing.expect(sz > 16);
         var b: [1]u8 = undefined;
-        _ = linux.read(fd, &b, 1);
+        try util.common.preadExactFd(fd, &b, sz - 1);
         b[0] ^= 0x5A;
-        _ = linux.lseek(fd, @intCast(sz_rc - 1), linux.SEEK.SET);
-        try util.common.writeAllFd(fd, &b);
+        try util.common.pwriteExactFd(fd, &b, sz - 1);
     }
     _ = try pack_qwen4.packQwen4CheckpointAtomicOpts(allocator, tmp_dir, pack_path, false, &disc.writer);
     var stream2 = try hix2pack.Hix2PackStream.open(allocator, pack_path, false, true);
@@ -758,13 +749,13 @@ test "pack_qwen4 builds valid SHA256 HI2 v6 pack and mmap" {
         inline for (.{ "config.json", "model.safetensors", "model.hix2pack" }) |fname| {
             if (std.fmt.allocPrintSentinel(allocator, "{s}/{s}", .{ tmp_dir, fname }, 0)) |p| {
                 defer allocator.free(p);
-                _ = linux.unlink(p.ptr);
+                util.common.unlinkZ(p.ptr);
             } else |_| {}
         }
         if (allocator.allocSentinel(u8, tmp_dir.len, 0)) |dz| {
             defer allocator.free(dz);
             @memcpy(dz, tmp_dir);
-            _ = linux.rmdir(dz.ptr);
+            util.common.rmdirZ(dz.ptr);
         } else |_| {}
         allocator.free(tmp_dir);
     }
@@ -806,13 +797,13 @@ test "pack_qwen4 builds valid SHA256 HI2 v6.1 pack with optional blk_scale and T
         inline for (.{ "config.json", "model.safetensors", "model.hix2pack" }) |fname| {
             if (std.fmt.allocPrintSentinel(allocator, "{s}/{s}", .{ tmp_dir, fname }, 0)) |p| {
                 defer allocator.free(p);
-                _ = linux.unlink(p.ptr);
+                util.common.unlinkZ(p.ptr);
             } else |_| {}
         }
         if (allocator.allocSentinel(u8, tmp_dir.len, 0)) |dz| {
             defer allocator.free(dz);
             @memcpy(dz, tmp_dir);
-            _ = linux.rmdir(dz.ptr);
+            util.common.rmdirZ(dz.ptr);
         } else |_| {}
         allocator.free(tmp_dir);
     }
@@ -982,10 +973,8 @@ pub fn writeSyntheticQwen4MtpSafetensorsEx(
 
     const st_p = try std.fmt.allocPrintSentinel(allocator, "{s}/{s}", .{ dir_path, file_name }, 0);
     defer allocator.free(st_p);
-    const fd_rc = linux.open(st_p.ptr, .{ .ACCMODE = .WRONLY, .CREAT = true, .TRUNC = true, .CLOEXEC = true }, 0o600);
-    if (linux.errno(fd_rc) != .SUCCESS) return error.OpenFailed;
-    const fd: linux.fd_t = @intCast(fd_rc);
-    defer _ = linux.close(fd);
+    const fd = try util.common.openFd(st_p.ptr, .write_trunc, 0o600);
+    defer util.common.closeFd(fd);
     var lbuf: [8]u8 = undefined;
     std.mem.writeInt(u64, &lbuf, @intCast(hdr.items.len), .little);
     try util.common.writeAllFd(fd, &lbuf);
@@ -1000,13 +989,13 @@ test "pack_qwen4 packs and updates companion mtp.safetensors (BF16->F16)" {
         inline for (.{ "config.json", "model.safetensors", "mtp.safetensors", "model.hix2pack" }) |fname| {
             if (std.fmt.allocPrintSentinel(allocator, "{s}/{s}", .{ tmp_dir, fname }, 0)) |p| {
                 defer allocator.free(p);
-                _ = linux.unlink(p.ptr);
+                util.common.unlinkZ(p.ptr);
             } else |_| {}
         }
         if (allocator.allocSentinel(u8, tmp_dir.len, 0)) |dz| {
             defer allocator.free(dz);
             @memcpy(dz, tmp_dir);
-            _ = linux.rmdir(dz.ptr);
+            util.common.rmdirZ(dz.ptr);
         } else |_| {}
         allocator.free(tmp_dir);
     }
@@ -1046,13 +1035,13 @@ test "pack_qwen4 packs frequency-bucketed lm_head.vocab_v6blob when lm_head.hi2v
         inline for (.{ "config.json", "model.safetensors", "model.hix2pack" }) |fname| {
             if (std.fmt.allocPrintSentinel(allocator, "{s}/{s}", .{ tmp_dir, fname }, 0)) |p| {
                 defer allocator.free(p);
-                _ = linux.unlink(p.ptr);
+                util.common.unlinkZ(p.ptr);
             } else |_| {}
         }
         if (allocator.allocSentinel(u8, tmp_dir.len, 0)) |dz| {
             defer allocator.free(dz);
             @memcpy(dz, tmp_dir);
-            _ = linux.rmdir(dz.ptr);
+            util.common.rmdirZ(dz.ptr);
         } else |_| {}
         allocator.free(tmp_dir);
     }
@@ -1111,13 +1100,13 @@ test "pack_qwen4 rejects custom CB3 tables on vocab-weighted lm_head" {
         inline for (.{ "config.json", "model.safetensors", "model.hix2pack" }) |fname| {
             if (std.fmt.allocPrintSentinel(allocator, "{s}/{s}", .{ tmp_dir, fname }, 0)) |p| {
                 defer allocator.free(p);
-                _ = linux.unlink(p.ptr);
+                util.common.unlinkZ(p.ptr);
             } else |_| {}
         }
         if (allocator.allocSentinel(u8, tmp_dir.len, 0)) |dz| {
             defer allocator.free(dz);
             @memcpy(dz, tmp_dir);
-            _ = linux.rmdir(dz.ptr);
+            util.common.rmdirZ(dz.ptr);
         } else |_| {}
         allocator.free(tmp_dir);
     }

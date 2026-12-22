@@ -1,5 +1,7 @@
 const std = @import("std");
-const linux = std.os.linux;
+const builtin = @import("builtin");
+const is_linux = builtin.os.tag == .linux;
+const linux = if (is_linux) std.os.linux else struct {};
 const util = @import("util");
 const gguf = @import("gguf.zig");
 
@@ -161,13 +163,11 @@ fn parseHfRepoId(spec: []const u8) !ParsedModelSpec {
 fn dirIsWritable(allocator: std.mem.Allocator, io: std.Io, dir_path: []const u8) bool {
     var d = std.Io.Dir.cwd().openDir(io, dir_path, .{}) catch return false;
     d.close(io);
-    const probe_z = std.fmt.allocPrintSentinel(allocator, "{s}/.hix2_write_probe.{d}", .{ dir_path, linux.getpid() }, 0) catch return false;
+    const probe_z = std.fmt.allocPrintSentinel(allocator, "{s}/.hix2_write_probe.{d}", .{ dir_path, util.common.getPid() }, 0) catch return false;
     defer allocator.free(probe_z);
-    const fd_rc = linux.open(probe_z.ptr, .{ .ACCMODE = .WRONLY, .CREAT = true, .TRUNC = true, .CLOEXEC = true }, 0o644);
-    if (linux.errno(fd_rc) != .SUCCESS) return false;
-    const fd: linux.fd_t = @intCast(fd_rc);
-    _ = linux.close(fd);
-    _ = linux.unlink(probe_z.ptr);
+    const fd = util.common.openFd(probe_z.ptr, .write_trunc, 0o644) catch return false;
+    util.common.closeFd(fd);
+    util.common.unlinkZ(probe_z.ptr);
     return true;
 }
 
@@ -336,7 +336,7 @@ pub fn writeCachedRevisionSha(
     defer allocator.free(srev);
     const ref_path = try std.fmt.allocPrint(allocator, "{s}/{s}", .{ refs_dir, srev });
     defer allocator.free(ref_path);
-    const tmp_path = try std.fmt.allocPrint(allocator, "{s}.tmp.{d}", .{ ref_path, linux.getpid() });
+    const tmp_path = try std.fmt.allocPrint(allocator, "{s}.tmp.{d}", .{ ref_path, util.common.getPid() });
     defer allocator.free(tmp_path);
 
     const tmp_z = try allocator.allocSentinel(u8, tmp_path.len, 0);
@@ -346,17 +346,14 @@ pub fn writeCachedRevisionSha(
     defer allocator.free(ref_z);
     @memcpy(ref_z, ref_path);
 
-    const rc = linux.open(tmp_z.ptr, .{ .ACCMODE = .WRONLY, .CREAT = true, .TRUNC = true, .CLOEXEC = true }, 0o644);
-    if (linux.errno(rc) != .SUCCESS) return error.OpenFailed;
-    const fd: linux.fd_t = @intCast(rc);
-    errdefer _ = linux.close(fd);
-    errdefer _ = linux.unlink(tmp_z.ptr);
+    const fd = try util.common.openFd(tmp_z.ptr, .write_trunc, 0o644);
+    errdefer util.common.closeFd(fd);
+    errdefer util.common.unlinkZ(tmp_z.ptr);
     try writeAllFd(fd, commit_sha);
     try writeAllFd(fd, "\n");
-    _ = linux.close(fd);
+    util.common.closeFd(fd);
 
-    const rrc = linux.rename(tmp_z.ptr, ref_z.ptr);
-    if (linux.errno(rrc) != .SUCCESS) return error.RenameFailed;
+    try util.common.renameZ(tmp_z.ptr, ref_z.ptr);
 }
 
 pub fn parseRepoMetaJson(allocator: std.mem.Allocator, repo_id: []const u8, body: []const u8) !RepoMeta {
@@ -454,9 +451,8 @@ fn httpGetBytesWithRetry(
         return httpGetBytesOnce(allocator, io, url, token, max_bytes) catch |err| {
             const retryable = (err == error.HfRateLimited or err == error.HfServerError or err == error.ConnectionResetByPeer or err == error.UnexpectedEndOfStream);
             if (!retryable or attempt >= 3) return err;
-            const backoff_ns: i64 = @as(i64, 500_000_000) << @intCast(attempt);
-            var req_ts = linux.timespec{ .sec = @divTrunc(backoff_ns, 1_000_000_000), .nsec = @rem(backoff_ns, 1_000_000_000) };
-            _ = linux.nanosleep(&req_ts, null);
+            const backoff_ns: u64 = @as(u64, 500_000_000) << @intCast(attempt);
+            util.common.nanosleepNs(backoff_ns);
             continue;
         };
     }
@@ -516,16 +512,15 @@ fn httpGetBytesOnce(
     return try out.toOwnedSlice(allocator);
 }
 
-fn hashFileSha256(fd: linux.fd_t) ![32]u8 {
+fn hashFileSha256(fd: util.common.Fd) ![32]u8 {
     var buf: [262144]u8 = undefined;
     var hasher = std.crypto.hash.sha2.Sha256.init(.{});
     var off: u64 = 0;
     while (true) {
-        const rc = linux.pread(fd, &buf, buf.len, @intCast(off));
-        if (linux.errno(rc) != .SUCCESS) return error.ReadFailed;
-        if (rc == 0) break;
-        hasher.update(buf[0..rc]);
-        off += rc;
+        const n = try util.common.preadSomeFd(fd, &buf, off);
+        if (n == 0) break;
+        hasher.update(buf[0..n]);
+        off += n;
     }
     var digest: [32]u8 = undefined;
     hasher.final(&digest);
@@ -543,10 +538,8 @@ pub fn sha256HexMatches(digest: *const [32]u8, expected_hex: *const [64]u8) bool
     return true;
 }
 
-fn fileLenFd(fd: linux.fd_t) !u64 {
-    const rc = linux.lseek(fd, 0, linux.SEEK.END);
-    if (linux.errno(rc) != .SUCCESS) return error.StatFailed;
-    return @intCast(rc);
+fn fileLenFd(fd: util.common.Fd) !u64 {
+    return util.common.lseekEnd(fd) catch error.StatFailed;
 }
 
 /// Downloads `{endpoint}/{repo_id}/resolve/{commit_sha}/{rfilename}` to `dst_path`
@@ -589,9 +582,8 @@ pub fn downloadRepoFile(
         downloadRepoFileOnce(allocator, io, url, file_info, expected_size, part_z, dst_z, token, log_out) catch |err| {
             const retryable = (err == error.HfRateLimited or err == error.HfServerError or err == error.ConnectionResetByPeer or err == error.UnexpectedEndOfStream or err == error.IncompleteDownload);
             if (!retryable or attempt >= 3) return err;
-            const backoff_ns: i64 = @as(i64, 500_000_000) << @intCast(attempt);
-            var req_ts = linux.timespec{ .sec = @divTrunc(backoff_ns, 1_000_000_000), .nsec = @rem(backoff_ns, 1_000_000_000) };
-            _ = linux.nanosleep(&req_ts, null);
+            const backoff_ns: u64 = @as(u64, 500_000_000) << @intCast(attempt);
+            util.common.nanosleepNs(backoff_ns);
             continue;
         };
         return;
@@ -617,25 +609,22 @@ fn downloadRepoFileOnce(
 
     if (expected_size) |exp| {
         if (existing_len == exp) {
-            const vfd_rc = linux.open(part_z.ptr, .{ .ACCMODE = .RDONLY, .CLOEXEC = true }, 0);
-            if (linux.errno(vfd_rc) == .SUCCESS) {
-                const vfd: linux.fd_t = @intCast(vfd_rc);
-                defer _ = linux.close(vfd);
+            if (util.common.openFd(part_z.ptr, .read, 0)) |vfd| {
+                defer util.common.closeFd(vfd);
                 var sha_ok = true;
                 if (file_info.lfs_sha256) |exp_hex| {
                     const dig = try hashFileSha256(vfd);
                     sha_ok = sha256HexMatches(&dig, &exp_hex);
                 }
                 if (sha_ok) {
-                    const rrc = linux.rename(part_z.ptr, dst_z.ptr);
-                    if (linux.errno(rrc) != .SUCCESS) return error.RenameFailed;
+                    try util.common.renameZ(part_z.ptr, dst_z.ptr);
                     return;
                 }
-            }
-            _ = linux.unlink(part_z.ptr);
+            } else |_| {}
+            util.common.unlinkZ(part_z.ptr);
             existing_len = 0;
         } else if (existing_len > exp) {
-            _ = linux.unlink(part_z.ptr);
+            util.common.unlinkZ(part_z.ptr);
             existing_len = 0;
         }
     }
@@ -680,40 +669,31 @@ fn downloadRepoFileOnce(
     if (response.head.status == .range_not_satisfiable and existing_len > 0) {
         if (expected_size != null and existing_len == expected_size.?) {
             // Complete .part waiting for verification & rename.
-            const vfd_rc = linux.open(part_z.ptr, .{ .ACCMODE = .RDONLY, .CLOEXEC = true }, 0);
-            if (linux.errno(vfd_rc) == .SUCCESS) {
-                const vfd: linux.fd_t = @intCast(vfd_rc);
-                defer _ = linux.close(vfd);
+            if (util.common.openFd(part_z.ptr, .read, 0)) |vfd| {
+                defer util.common.closeFd(vfd);
                 if (file_info.lfs_sha256) |exp_hex| {
                     const dig = try hashFileSha256(vfd);
                     if (!sha256HexMatches(&dig, &exp_hex)) {
-                        _ = linux.unlink(part_z.ptr);
+                        util.common.unlinkZ(part_z.ptr);
                         return error.ChecksumMismatch;
                     }
                 }
-                const rrc = linux.rename(part_z.ptr, dst_z.ptr);
-                if (linux.errno(rrc) != .SUCCESS) return error.RenameFailed;
+                try util.common.renameZ(part_z.ptr, dst_z.ptr);
                 return;
-            }
+            } else |_| {}
         }
-        _ = linux.unlink(part_z.ptr);
+        util.common.unlinkZ(part_z.ptr);
         return error.IncompleteDownload;
     }
 
     if (httpStatusToError(response.head.status)) |e| return e;
 
     const appending = (response.head.status == .partial_content and existing_len > 0);
-    const open_flags: linux.O = if (appending)
-        .{ .ACCMODE = .RDWR, .CREAT = true, .APPEND = true, .CLOEXEC = true }
-    else
-        .{ .ACCMODE = .RDWR, .CREAT = true, .TRUNC = true, .CLOEXEC = true };
-
-    const fd_rc = linux.open(part_z.ptr, open_flags, 0o644);
-    if (linux.errno(fd_rc) != .SUCCESS) return error.OpenFailed;
-    const fd: linux.fd_t = @intCast(fd_rc);
+    const open_mode: util.common.OpenMode = if (appending) .rdwr_creat_append else .rdwr_creat_trunc;
+    const fd = try util.common.openFd(part_z.ptr, open_mode, 0o644);
     var fd_open = true;
     errdefer if (fd_open) {
-        _ = linux.close(fd);
+        util.common.closeFd(fd);
     };
 
     const resp_content_len = response.head.content_length;
@@ -758,17 +738,16 @@ fn downloadRepoFileOnce(
             break :blk d;
         } else try hashFileSha256(fd);
         if (!sha256HexMatches(&dig, &exp_hex)) {
-            _ = linux.close(fd);
+            util.common.closeFd(fd);
             fd_open = false;
-            _ = linux.unlink(part_z.ptr);
+            util.common.unlinkZ(part_z.ptr);
             return error.ChecksumMismatch;
         }
     }
 
-    _ = linux.close(fd);
+    util.common.closeFd(fd);
     fd_open = false;
-    const rrc = linux.rename(part_z.ptr, dst_z.ptr);
-    if (linux.errno(rrc) != .SUCCESS) return error.RenameFailed;
+    try util.common.renameZ(part_z.ptr, dst_z.ptr);
 }
 
 test "parseModelSpec classifies local pack, local dir, and hf repo" {

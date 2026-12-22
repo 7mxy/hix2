@@ -14,10 +14,12 @@ pub const GraphCaptureSink = aql_graph.GraphCaptureSink;
 pub const DEFAULT_WAIT_TIMEOUT_NS: u64 = 10_000_000_000;
 
 pub const CPU_GFX_TARGET: u32 = 0xFFFF_FFFF;
+pub const METAL_GFX_TARGET: u32 = 0x4D54_4C34; // "MTL4"
 
 pub const BackendKind = enum {
     kfd_aql,
     hip_thin,
+    metal,
     cpu,
 };
 
@@ -328,10 +330,15 @@ pub const DeviceHAL = struct {
             return try self.loadHsaco(dev, &.{});
         }
         const elf = blk_read: {
+            var name_buf: [256]u8 = undefined;
+            const eff_name = if (gfx == METAL_GFX_TARGET and std.mem.endsWith(u8, filename, ".hsaco")) blk_m: {
+                const stem = filename[0 .. filename.len - ".hsaco".len];
+                break :blk_m try std.fmt.bufPrint(&name_buf, "{s}.metallib", .{stem});
+            } else filename;
             if (gfx != 0) {
                 var arch_buf: [16]u8 = undefined;
                 const arch = formatGfxArch(gfx, &arch_buf);
-                const arch_path = try std.fmt.bufPrint(&path_buf, "{s}/{s}/{s}", .{ hsaco_dir, arch, filename });
+                const arch_path = try std.fmt.bufPrint(&path_buf, "{s}/{s}/{s}", .{ hsaco_dir, arch, eff_name });
                 if (std.Io.Dir.cwd().readFileAlloc(io, arch_path, allocator, .limited(64 * 1024 * 1024))) |bytes| {
                     break :blk_read bytes;
                 } else |err| switch (err) {
@@ -339,7 +346,7 @@ pub const DeviceHAL = struct {
                     else => return err,
                 }
             }
-            const flat_path = try std.fmt.bufPrint(&path_buf, "{s}/{s}", .{ hsaco_dir, filename });
+            const flat_path = try std.fmt.bufPrint(&path_buf, "{s}/{s}", .{ hsaco_dir, eff_name });
             break :blk_read try std.Io.Dir.cwd().readFileAlloc(io, flat_path, allocator, .limited(64 * 1024 * 1024));
         };
         defer allocator.free(elf);
@@ -700,6 +707,8 @@ pub fn parseGfxTarget(arch: []const u8) u32 {
 /// Format a decimal KFD `gfx_target_version` (e.g. `100300`, `110000`) into
 /// an AMDGCN arch string (`"gfx1030"`, `"gfx1100"`), inverse of `parseGfxTarget`.
 pub fn formatGfxArch(gfx_target: u32, buf: *[16]u8) []const u8 {
+    if (gfx_target == CPU_GFX_TARGET) return "cpu";
+    if (gfx_target == METAL_GFX_TARGET) return "metal";
     const major = gfx_target / 10000;
     const minor = (gfx_target / 100) % 100;
     const step = gfx_target % 100;

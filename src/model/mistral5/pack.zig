@@ -5,7 +5,6 @@
 //! Includes optional `mtp_layers.0` (`MXFP4` + `F16`) and `tekken.json` (`meta.tokenizer_json`).
 
 const std = @import("std");
-const linux = std.os.linux;
 const util = @import("util");
 const st = @import("../../loader/safetensors.zig");
 const st_dir = @import("../../loader/safetensors_dir.zig");
@@ -15,7 +14,6 @@ const hi2_blob = @import("../../loader/hi2_blob.zig");
 const model_pack = @import("../pack.zig");
 const m5_cfg = @import("config.zig");
 
-const readExactFd = util.common.readExactFd;
 const addPlan = model_pack.pushPlanSpec;
 
 fn shapeMatches(actual: []const usize, expected: []const usize) bool {
@@ -26,25 +24,20 @@ fn shapeMatches(actual: []const usize, expected: []const usize) bool {
     return true;
 }
 
-fn hashFileSample(h: *std.crypto.hash.sha2.Sha256, fd: linux.fd_t) !void {
-    const end_rc = linux.lseek(fd, 0, linux.SEEK.END);
-    if (linux.errno(end_rc) != .SUCCESS) return error.SeekFailed;
-    const fsize: u64 = @intCast(end_rc);
+fn hashFileSample(h: *std.crypto.hash.sha2.Sha256, fd: util.common.Fd) !void {
+    const fsize = try util.common.lseekEnd(fd);
     var sz_le: [8]u8 = undefined;
     std.mem.writeInt(u64, &sz_le, fsize, .little);
     h.update(&sz_le);
 
-    if (linux.errno(linux.lseek(fd, 0, linux.SEEK.SET)) != .SUCCESS) return error.SeekFailed;
     var buf: [4096]u8 = undefined;
     const head_want: usize = @min(buf.len, @as(usize, @intCast(fsize)));
     if (head_want > 0) {
-        try readExactFd(fd, buf[0..head_want]);
+        try util.common.preadExactFd(fd, buf[0..head_want], 0);
         h.update(buf[0..head_want]);
     }
     if (fsize > buf.len) {
-        const tail_off: i64 = @intCast(fsize - buf.len);
-        if (linux.errno(linux.lseek(fd, tail_off, linux.SEEK.SET)) != .SUCCESS) return error.SeekFailed;
-        try readExactFd(fd, &buf);
+        try util.common.preadExactFd(fd, &buf, fsize - buf.len);
         h.update(&buf);
     }
 }
@@ -100,22 +93,18 @@ fn computePackSourceId(
         h.update("\x00");
         const sp = try std.fmt.allocPrintSentinel(allocator, "{s}/{s}", .{ dir.dir_path, sname }, 0);
         defer allocator.free(sp);
-        const rc = linux.open(sp.ptr, .{ .ACCMODE = .RDONLY, .CLOEXEC = true }, 0);
-        if (linux.errno(rc) != .SUCCESS) return error.OpenFailed;
-        const fd: linux.fd_t = @intCast(rc);
-        defer _ = linux.close(fd);
+        const fd = try util.common.openFd(sp.ptr, .read, 0);
+        defer util.common.closeFd(fd);
         try hashFileSample(&h, fd);
     }
     if (dir.mtp_file != null) {
         h.update("mtp.safetensors\x00");
         const mp = try std.fmt.allocPrintSentinel(allocator, "{s}/mtp.safetensors", .{dir.dir_path}, 0);
         defer allocator.free(mp);
-        const mrc = linux.open(mp.ptr, .{ .ACCMODE = .RDONLY, .CLOEXEC = true }, 0);
-        if (linux.errno(mrc) == .SUCCESS) {
-            const mfd: linux.fd_t = @intCast(mrc);
-            defer _ = linux.close(mfd);
+        if (util.common.openFd(mp.ptr, .read, 0)) |mfd| {
+            defer util.common.closeFd(mfd);
             try hashFileSample(&h, mfd);
-        }
+        } else |_| {}
     }
 
     var out: [32]u8 = undefined;
@@ -378,7 +367,7 @@ pub fn packMistral5CheckpointAtomic(
 
     var cleaned = false;
     errdefer if (!cleaned) {
-        _ = linux.unlink(tmp_path_z.ptr);
+        util.common.unlinkZ(tmp_path_z.ptr);
     };
 
     const hdr = try packMistral5ToPathEx(allocator, &sdir, &cfgs.mc, cfg_bytes, cfgs.gen_json, tok_bytes_opt, params_bytes_opt, &src_id, tmp_path_z, out);
@@ -667,7 +656,7 @@ pub fn packMistral5ToPathEx(
     var sw = try hix2pack.PackStreamWriter.beginExclusive(allocator, out_pack_path, meta, plan_items);
     var finished = false;
     errdefer if (!finished) {
-        _ = linux.unlink(out_path_z.ptr);
+        util.common.unlinkZ(out_path_z.ptr);
     };
     defer sw.deinit();
 

@@ -1,5 +1,8 @@
 const std = @import("std");
-const linux = std.os.linux;
+const builtin = @import("builtin");
+const is_linux = builtin.os.tag == .linux;
+const linux = if (is_linux) std.os.linux else struct {};
+const util_mod = @import("util");
 const hf_hub = @import("../loader/hf_hub.zig");
 const fitq = @import("../loader/fitq.zig");
 const gguf = @import("../loader/gguf.zig");
@@ -175,9 +178,39 @@ fn parseArchivedShardAllowlist(
 
 var prune_stage_seq: std.atomic.Value(u32) = std.atomic.Value(u32).init(0);
 
+fn renameAtNoReplace(dir_fd: st_loader.Fd, src: [*:0]const u8, dst: [*:0]const u8) bool {
+    if (comptime is_linux) {
+        return linux.errno(linux.renameat2(dir_fd, src, dir_fd, dst, .{ .NOREPLACE = true })) == .SUCCESS;
+    } else if (comptime builtin.os.tag.isDarwin()) {
+        return std.c.renameatx_np(dir_fd, src, dir_fd, dst, .{ .EXCL = true }) == 0;
+    } else {
+        return std.c.renameat(dir_fd, src, dir_fd, dst) == 0;
+    }
+}
+
+fn openAtReadOnlyNoFollow(dir_fd: st_loader.Fd, name: [*:0]const u8) ?st_loader.Fd {
+    if (comptime is_linux) {
+        const rc = linux.openat(dir_fd, name, .{ .ACCMODE = .RDONLY, .NOFOLLOW = true, .CLOEXEC = true }, 0);
+        if (linux.errno(rc) != .SUCCESS) return null;
+        return @intCast(rc);
+    } else {
+        const rc = std.c.openat(dir_fd, name, .{ .ACCMODE = .RDONLY, .NOFOLLOW = true, .CLOEXEC = true }, @as(std.c.mode_t, 0));
+        if (rc < 0) return null;
+        return @intCast(rc);
+    }
+}
+
+fn unlinkAtDir(dir_fd: st_loader.Fd, name: [*:0]const u8) bool {
+    if (comptime is_linux) {
+        return linux.errno(linux.unlinkat(dir_fd, name, 0)) == .SUCCESS;
+    } else {
+        return std.c.unlinkat(dir_fd, name, 0) == 0;
+    }
+}
+
 fn pruneShardWithExactIdentity(
     allocator: std.mem.Allocator,
-    dir_fd: linux.fd_t,
+    dir_fd: st_loader.Fd,
     name: []const u8,
     expected: ArchivedShardExpectation,
     hash_buf: []u8,
@@ -189,51 +222,49 @@ fn pruneShardWithExactIdentity(
     const pre_id = st_loader.FileIdentity.statAtNoFollow(dir_fd, name_z.ptr) catch return null;
     if (!std.meta.eql(pre_id, expected.identity)) return null;
 
-    const pid: u32 = @intCast(linux.getpid());
+    const pid: u32 = util_mod.common.getPid();
     const seq = prune_stage_seq.fetchAdd(1, .monotonic);
     const stage_z = try std.fmt.allocPrintSentinel(allocator, ".hix2_prune_stage.{d}.{d}", .{ pid, seq }, 0);
     defer allocator.free(stage_z);
 
-    if (linux.errno(linux.renameat2(dir_fd, name_z.ptr, dir_fd, stage_z.ptr, .{ .NOREPLACE = true })) != .SUCCESS) {
+    if (!renameAtNoReplace(dir_fd, name_z.ptr, stage_z.ptr)) {
         return null;
     }
 
-    const stage_fd_rc = linux.openat(dir_fd, stage_z.ptr, .{ .ACCMODE = .RDONLY, .NOFOLLOW = true, .CLOEXEC = true }, 0);
-    if (linux.errno(stage_fd_rc) != .SUCCESS) {
-        _ = linux.renameat2(dir_fd, stage_z.ptr, dir_fd, name_z.ptr, .{ .NOREPLACE = true });
+    const stage_fd = openAtReadOnlyNoFollow(dir_fd, stage_z.ptr) orelse {
+        _ = renameAtNoReplace(dir_fd, stage_z.ptr, name_z.ptr);
         return null;
-    }
-    const stage_fd: linux.fd_t = @intCast(stage_fd_rc);
+    };
     var closed = false;
     defer if (!closed) {
-        _ = linux.close(stage_fd);
+        util_mod.common.closeFd(stage_fd);
     };
 
     const staged_id = st_loader.FileIdentity.statFd(stage_fd) catch {
-        _ = linux.renameat2(dir_fd, stage_z.ptr, dir_fd, name_z.ptr, .{ .NOREPLACE = true });
+        _ = renameAtNoReplace(dir_fd, stage_z.ptr, name_z.ptr);
         return null;
     };
     if (!staged_id.sameFileContent(expected.identity)) {
-        _ = linux.renameat2(dir_fd, stage_z.ptr, dir_fd, name_z.ptr, .{ .NOREPLACE = true });
+        _ = renameAtNoReplace(dir_fd, stage_z.ptr, name_z.ptr);
         return null;
     }
     const staged_sha256 = st_loader.hashFdSha256(stage_fd, expected.identity.size, hash_buf) catch {
-        _ = linux.renameat2(dir_fd, stage_z.ptr, dir_fd, name_z.ptr, .{ .NOREPLACE = true });
+        _ = renameAtNoReplace(dir_fd, stage_z.ptr, name_z.ptr);
         return null;
     };
     const post_id = st_loader.FileIdentity.statFd(stage_fd) catch {
-        _ = linux.renameat2(dir_fd, stage_z.ptr, dir_fd, name_z.ptr, .{ .NOREPLACE = true });
+        _ = renameAtNoReplace(dir_fd, stage_z.ptr, name_z.ptr);
         return null;
     };
     if (!post_id.sameFileContent(expected.identity) or !std.mem.eql(u8, &staged_sha256, &expected.sha256)) {
-        _ = linux.renameat2(dir_fd, stage_z.ptr, dir_fd, name_z.ptr, .{ .NOREPLACE = true });
+        _ = renameAtNoReplace(dir_fd, stage_z.ptr, name_z.ptr);
         return null;
     }
-    _ = linux.close(stage_fd);
+    util_mod.common.closeFd(stage_fd);
     closed = true;
 
-    if (linux.errno(linux.unlinkat(dir_fd, stage_z.ptr, 0)) != .SUCCESS) {
-        _ = linux.renameat2(dir_fd, stage_z.ptr, dir_fd, name_z.ptr, .{ .NOREPLACE = true });
+    if (!unlinkAtDir(dir_fd, stage_z.ptr)) {
+        _ = renameAtNoReplace(dir_fd, stage_z.ptr, name_z.ptr);
         return error.DeleteFailed;
     }
     return staged_id.size;
@@ -279,10 +310,16 @@ pub fn pruneSafetensorsInDir(
     const dir_path_z = try allocator.allocSentinel(u8, dir_path.len, 0);
     defer allocator.free(dir_path_z);
     @memcpy(dir_path_z, dir_path);
-    const dir_fd_rc = linux.open(dir_path_z.ptr, .{ .ACCMODE = .RDONLY, .DIRECTORY = true, .CLOEXEC = true }, 0);
-    if (linux.errno(dir_fd_rc) != .SUCCESS) return error.OpenFailed;
-    const dir_fd: linux.fd_t = @intCast(dir_fd_rc);
-    defer _ = linux.close(dir_fd);
+    const dir_fd: st_loader.Fd = if (comptime is_linux) blk_lnx: {
+        const dir_fd_rc = linux.open(dir_path_z.ptr, .{ .ACCMODE = .RDONLY, .DIRECTORY = true, .CLOEXEC = true }, 0);
+        if (linux.errno(dir_fd_rc) != .SUCCESS) return error.OpenFailed;
+        break :blk_lnx @intCast(dir_fd_rc);
+    } else blk_pos: {
+        const dir_fd_rc = std.c.open(dir_path_z.ptr, .{ .ACCMODE = .RDONLY, .DIRECTORY = true, .CLOEXEC = true }, @as(std.c.mode_t, 0));
+        if (dir_fd_rc < 0) return error.OpenFailed;
+        break :blk_pos @intCast(dir_fd_rc);
+    };
+    defer util_mod.common.closeFd(dir_fd);
 
     const PruneTarget = struct {
         name: []u8,
@@ -1062,12 +1099,12 @@ test "pruneSafetensorsInDir deletes only safetensors and keeps pack, json, npy" 
     const allocator = std.testing.allocator;
     const io = std.testing.io;
     const dir_path = "/tmp/hix2_test_prune_dir";
-    _ = linux.unlink("/tmp/hix2_test_prune_dir/model.hix2pack");
-    _ = linux.unlink("/tmp/hix2_test_prune_dir/model-00001-of-00001.safetensors");
-    _ = linux.unlink("/tmp/hix2_test_prune_dir/mtp.safetensors");
-    _ = linux.unlink("/tmp/hix2_test_prune_dir/config.json");
-    _ = linux.unlink("/tmp/hix2_test_prune_dir/tokenizer.json");
-    _ = linux.unlink("/tmp/hix2_test_prune_dir/draft.npy");
+    util_mod.common.unlinkZ("/tmp/hix2_test_prune_dir/model.hix2pack");
+    util_mod.common.unlinkZ("/tmp/hix2_test_prune_dir/model-00001-of-00001.safetensors");
+    util_mod.common.unlinkZ("/tmp/hix2_test_prune_dir/mtp.safetensors");
+    util_mod.common.unlinkZ("/tmp/hix2_test_prune_dir/config.json");
+    util_mod.common.unlinkZ("/tmp/hix2_test_prune_dir/tokenizer.json");
+    util_mod.common.unlinkZ("/tmp/hix2_test_prune_dir/draft.npy");
     try hf_hub.ensureDirPath(io, dir_path);
 
     const pack_path = "/tmp/hix2_test_prune_dir/model.hix2pack";
@@ -1089,11 +1126,9 @@ test "pruneSafetensorsInDir deletes only safetensors and keeps pack, json, npy" 
         const pz = try allocator.allocSentinel(u8, f.p.len, 0);
         defer allocator.free(pz);
         @memcpy(pz, f.p);
-        const fd_rc = linux.open(pz.ptr, .{ .ACCMODE = .WRONLY, .CREAT = true, .TRUNC = true, .CLOEXEC = true }, 0o644);
-        if (linux.errno(fd_rc) != .SUCCESS) return error.OpenFailed;
-        const fd: linux.fd_t = @intCast(fd_rc);
-        _ = linux.write(fd, f.content.ptr, f.content.len);
-        _ = linux.close(fd);
+        const fd = try util_mod.common.openFd(pz.ptr, .write_trunc, 0o644);
+        defer util_mod.common.closeFd(fd);
+        try util_mod.common.writeAllFd(fd, f.content);
     }
 
     const st = try pruneSafetensorsInDir(allocator, io, dir_path, pack_path);
@@ -1106,11 +1141,11 @@ test "pruneSafetensorsInDir deletes only safetensors and keeps pack, json, npy" 
     try std.testing.expect(!pathExists(io, "/tmp/hix2_test_prune_dir/model-00001-of-00001.safetensors"));
     try std.testing.expect(!pathExists(io, "/tmp/hix2_test_prune_dir/mtp.safetensors"));
 
-    _ = linux.unlink(pack_path);
-    _ = linux.unlink("/tmp/hix2_test_prune_dir/model.hix2pack.lock");
-    _ = linux.unlink("/tmp/hix2_test_prune_dir/config.json");
-    _ = linux.unlink("/tmp/hix2_test_prune_dir/tokenizer.json");
-    _ = linux.unlink("/tmp/hix2_test_prune_dir/draft.npy");
+    util_mod.common.unlinkZ(pack_path);
+    util_mod.common.unlinkZ("/tmp/hix2_test_prune_dir/model.hix2pack.lock");
+    util_mod.common.unlinkZ("/tmp/hix2_test_prune_dir/config.json");
+    util_mod.common.unlinkZ("/tmp/hix2_test_prune_dir/tokenizer.json");
+    util_mod.common.unlinkZ("/tmp/hix2_test_prune_dir/draft.npy");
 }
 
 test "pruneSafetensorsInDir restricts DeepSeek-V4.1 pruning to verified meta.source_shards and matching identity" {
@@ -1178,14 +1213,12 @@ test "pruneSafetensorsInDir restricts DeepSeek-V4.1 pruning to verified meta.sou
     defer allocator.free(pack_z);
     @memcpy(pack_z, pack_path);
     {
-        const fd_rc = linux.open(pack_z.ptr, .{ .ACCMODE = .RDWR, .CLOEXEC = true }, 0);
-        if (linux.errno(fd_rc) != .SUCCESS) return error.OpenFailed;
-        const fd: linux.fd_t = @intCast(fd_rc);
-        defer _ = linux.close(fd);
+        const fd = try util_mod.common.openFd(pack_z.ptr, .rdwr_creat, 0o600);
+        defer util_mod.common.closeFd(fd);
         var b: [1]u8 = undefined;
-        _ = linux.pread(fd, &b, 1, @intCast(hdr.payload_offset));
+        try util_mod.common.preadExactFd(fd, &b, hdr.payload_offset);
         b[0] ^= 0xff;
-        _ = linux.pwrite(fd, &b, 1, @intCast(hdr.payload_offset));
+        try util_mod.common.pwriteExactFd(fd, &b, hdr.payload_offset);
     }
     try std.testing.expectError(error.CannotPruneWithoutValidPack, pruneSafetensorsInDir(allocator, io, dir_path, pack_path));
     try tmp.dir.access(io, "model-00001-of-00001.safetensors", .{});
@@ -1210,7 +1243,7 @@ test "runHfSelfTest offline uses local cache without network and fails on cache 
     defer {
         if (allocator.allocSentinel(u8, tmp_cache.len, 0)) |dz| {
             @memcpy(dz, tmp_cache);
-            _ = linux.rmdir(dz.ptr);
+            util.common.rmdirZ(dz.ptr);
             allocator.free(dz);
         } else |_| {}
         allocator.free(tmp_cache);
@@ -1243,26 +1276,24 @@ test "runHfSelfTest offline uses local cache without network and fails on cache 
     const cfg_body =
         \\{"architectures":["Inkling2LoopForConditionalGeneration"],"model_type":"inkling2_loop","hidden_size":2304,"num_hidden_layers":24,"n_routed_experts":128,"unpadded_vocab_size":200058}
     ;
-    const rc = linux.open(cfg_path.ptr, .{ .ACCMODE = .WRONLY, .CREAT = true, .TRUNC = true, .CLOEXEC = true }, 0o600);
-    try std.testing.expectEqual(linux.E.SUCCESS, linux.errno(rc));
-    const fd: linux.fd_t = @intCast(rc);
-    _ = linux.write(fd, cfg_body.ptr, cfg_body.len);
-    _ = linux.close(fd);
+    const fd = try util.common.openFd(cfg_path.ptr, .write_trunc, 0o600);
+    try util.common.writeAllFd(fd, cfg_body);
+    util.common.closeFd(fd);
     defer {
-        _ = linux.unlink(cfg_path.ptr);
+        util.common.unlinkZ(cfg_path.ptr);
         if (std.fmt.allocPrintSentinel(allocator, "{s}/hub/models--BlivionIaG--TestOfflineRepo/refs/main", .{tmp_cache}, 0)) |rp| {
-            _ = linux.unlink(rp.ptr);
+            util.common.unlinkZ(rp.ptr);
             allocator.free(rp);
         } else |_| {}
         const snap_z = allocator.allocSentinel(u8, snap_dir.len, 0) catch null;
         if (snap_z) |sz| {
             @memcpy(sz, snap_dir);
-            _ = linux.rmdir(sz.ptr);
+            util.common.rmdirZ(sz.ptr);
             allocator.free(sz);
         }
         inline for (.{ "hub/models--BlivionIaG--TestOfflineRepo/snapshots", "hub/models--BlivionIaG--TestOfflineRepo/refs", "hub/models--BlivionIaG--TestOfflineRepo", "hub" }) |rel| {
             if (std.fmt.allocPrintSentinel(allocator, "{s}/{s}", .{ tmp_cache, rel }, 0)) |dp| {
-                _ = linux.rmdir(dp.ptr);
+                util.common.rmdirZ(dp.ptr);
                 allocator.free(dp);
             } else |_| {}
         }

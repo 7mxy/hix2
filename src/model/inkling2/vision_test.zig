@@ -1,5 +1,4 @@
 const std = @import("std");
-const linux = std.os.linux;
 const abi = @import("abi");
 const util = @import("util");
 const hal = @import("../../hal/hal.zig");
@@ -418,23 +417,19 @@ pub fn runVisionSuite(
         var e2e_ns: [5]i64 = undefined;
         var dev_ns: [5]i64 = undefined;
         for (0..5) |it| {
-            var ts0: linux.timespec = undefined;
-            _ = linux.clock_gettime(.MONOTONIC, &ts0);
+            const ts0 = util.common.nowNs();
             try vm.encodeAsync(q1, vk, cells_f16, &plan, &vit_sig);
             try device.submitBarrier(q0, &.{vit_sig}, &q0_sig);
             try device.waitSignal(q0, &q0_sig, 10_000_000_000);
-            var ts1: linux.timespec = undefined;
-            _ = linux.clock_gettime(.MONOTONIC, &ts1);
-            e2e_ns[it] = @intCast((@as(i128, ts1.sec) * 1_000_000_000 + ts1.nsec) - (@as(i128, ts0.sec) * 1_000_000_000 + ts0.nsec));
+            const ts1 = util.common.nowNs();
+            e2e_ns[it] = @intCast(ts1 - ts0);
 
-            var ds0: linux.timespec = undefined;
-            _ = linux.clock_gettime(.MONOTONIC, &ds0);
+            const ds0 = util.common.nowNs();
             try vm.encodeDeviceAsync(q1, vk, &plan, &vit_sig);
             try device.submitBarrier(q0, &.{vit_sig}, &q0_sig);
             try device.waitSignal(q0, &q0_sig, 10_000_000_000);
-            var ds1: linux.timespec = undefined;
-            _ = linux.clock_gettime(.MONOTONIC, &ds1);
-            dev_ns[it] = @intCast((@as(i128, ds1.sec) * 1_000_000_000 + ds1.nsec) - (@as(i128, ds0.sec) * 1_000_000_000 + ds0.nsec));
+            const ds1 = util.common.nowNs();
+            dev_ns[it] = @intCast(ds1 - ds0);
         }
         std.mem.sort(i64, &e2e_ns, {}, std.sort.asc(i64));
         std.mem.sort(i64, &dev_ns, {}, std.sort.asc(i64));

@@ -1,5 +1,7 @@
 const std = @import("std");
-const linux = std.os.linux;
+const builtin = @import("builtin");
+const is_linux = builtin.os.tag == .linux;
+const linux = if (is_linux) std.os.linux else struct {};
 const util = @import("util");
 const st = @import("safetensors.zig");
 const model_config = @import("model_config.zig");
@@ -228,10 +230,8 @@ pub fn writePackFile(
     defer allocator.free(path_z);
     @memcpy(path_z, path);
 
-    const open_rc = linux.open(path_z.ptr, .{ .ACCMODE = .WRONLY, .CREAT = true, .TRUNC = true, .CLOEXEC = true }, 0o644);
-    if (linux.errno(open_rc) != .SUCCESS) return error.OpenFailed;
-    const fd: linux.fd_t = @intCast(open_rc);
-    defer _ = linux.close(fd);
+    const fd = try util.common.openFd(path_z.ptr, .write_trunc, 0o644);
+    defer util.common.closeFd(fd);
 
     try writeAllFd(fd, &hdr_bytes);
     try writeAllFd(fd, toc_buf);
@@ -267,7 +267,7 @@ pub const PackPlanItem = struct {
 
 pub const PackStreamWriter = struct {
     allocator: std.mem.Allocator,
-    fd: linux.fd_t,
+    fd: util.common.Fd,
     meta: ModelMeta,
     items: []PackPlanItem,
     names_owned: [][]u8,
@@ -366,19 +366,10 @@ pub const PackStreamWriter = struct {
         defer allocator.free(path_z);
         @memcpy(path_z, path);
 
-        const open_flags: linux.O = if (exclusive)
-            .{ .ACCMODE = .WRONLY, .CREAT = true, .EXCL = true, .CLOEXEC = true }
-        else
-            .{ .ACCMODE = .WRONLY, .CREAT = true, .TRUNC = true, .CLOEXEC = true };
-        const open_rc = linux.open(path_z.ptr, open_flags, 0o644);
-        if (linux.errno(open_rc) != .SUCCESS) {
-            if (exclusive and linux.errno(open_rc) == .EXIST) return error.PathAlreadyExists;
-            return error.OpenFailed;
-        }
-        const fd: linux.fd_t = @intCast(open_rc);
-        errdefer _ = linux.close(fd);
+        const fd = try util.common.openFd(path_z.ptr, if (exclusive) .write_excl else .write_trunc, 0o644);
+        errdefer util.common.closeFd(fd);
         errdefer if (exclusive) {
-            _ = linux.unlink(path_z.ptr);
+            util.common.unlinkZ(path_z.ptr);
         };
 
         var zeros: [4096]u8 = @splat(0);
@@ -450,13 +441,17 @@ pub const PackStreamWriter = struct {
         };
         var hdr_bytes: [HEADER_SIZE]u8 = undefined;
         hdr.encode(&hdr_bytes);
-        if (linux.errno(linux.lseek(self.fd, 0, linux.SEEK.SET)) != .SUCCESS) return error.SeekFailed;
+        if (comptime is_linux) {
+            if (linux.errno(linux.lseek(self.fd, 0, linux.SEEK.SET)) != .SUCCESS) return error.SeekFailed;
+        } else {
+            if (std.c.lseek(self.fd, 0, std.c.SEEK.SET) < 0) return error.SeekFailed;
+        }
         try writeAllFd(self.fd, &hdr_bytes);
         return hdr;
     }
 
     pub fn deinit(self: *PackStreamWriter) void {
-        _ = linux.close(self.fd);
+        util.common.closeFd(self.fd);
         for (self.names_owned) |n| self.allocator.free(n);
         self.allocator.free(self.names_owned);
         self.allocator.free(self.shapes_owned);
@@ -478,10 +473,8 @@ pub const Hix2PackFile = struct {
         defer allocator.free(path_z);
         @memcpy(path_z, path);
 
-        const open_rc = linux.open(path_z.ptr, .{ .ACCMODE = .RDONLY, .CLOEXEC = true }, 0);
-        if (linux.errno(open_rc) != .SUCCESS) return error.OpenFailed;
-        const fd: linux.fd_t = @intCast(open_rc);
-        defer _ = linux.close(fd);
+        const fd = try util.common.openFd(path_z.ptr, .read, 0);
+        defer util.common.closeFd(fd);
 
         var hdr_bytes: [HEADER_SIZE]u8 = undefined;
         try preadExactFd(fd, &hdr_bytes, 0);
@@ -585,7 +578,7 @@ pub const Hix2PackFile = struct {
 };
 
 const LazyIoRing = struct {
-    ring: ?linux.IoUring = null,
+    ring: if (is_linux) ?linux.IoUring else ?void = null,
     init_attempted: bool = false,
 };
 
@@ -612,6 +605,7 @@ pub fn parseMemAvailableBytes(meminfo: []const u8) ?u64 {
 }
 
 fn readLinuxMemAvailableBytes() ?u64 {
+    if (comptime !is_linux) return null;
     const rc = linux.open("/proc/meminfo", .{ .ACCMODE = .RDONLY, .CLOEXEC = true }, 0);
     if (linux.errno(rc) != .SUCCESS) return null;
     const fd: linux.fd_t = @intCast(rc);
@@ -646,7 +640,7 @@ pub fn shouldDropPageCache(pack_bytes: u64) bool {
 /// entries via `io_uring` directly on demand instead of buffering all payload in RAM.
 fn verifyFdSha256(
     allocator: std.mem.Allocator,
-    fd: linux.fd_t,
+    fd: util.common.Fd,
     hdr: Hix2PackHeader,
     meta_region_opt: ?[]const u8,
     capture_entry: ?*const Hix2PackEntry,
@@ -704,7 +698,7 @@ fn verifyFdSha256(
 
 pub const Hix2PackStream = struct {
     allocator: std.mem.Allocator,
-    fd: linux.fd_t,
+    fd: util.common.Fd,
     header: Hix2PackHeader,
     entries: []Hix2PackEntry,
     name_map: std.StringHashMap(usize),
@@ -717,10 +711,8 @@ pub const Hix2PackStream = struct {
         defer allocator.free(path_z);
         @memcpy(path_z, path);
 
-        const open_rc = linux.open(path_z.ptr, .{ .ACCMODE = .RDONLY, .CLOEXEC = true }, 0);
-        if (linux.errno(open_rc) != .SUCCESS) return error.OpenFailed;
-        const fd: linux.fd_t = @intCast(open_rc);
-        errdefer _ = linux.close(fd);
+        const fd = try util.common.openFd(path_z.ptr, .read, 0);
+        errdefer util.common.closeFd(fd);
 
         var hdr_bytes: [HEADER_SIZE]u8 = undefined;
         try preadExactFd(fd, &hdr_bytes, 0);
@@ -805,10 +797,12 @@ pub const Hix2PackStream = struct {
 
     pub fn deinit(self: *Hix2PackStream) void {
         if (self.lazy_ring) |lr| {
-            if (lr.ring) |*ring| ring.deinit();
+            if (comptime is_linux) {
+                if (lr.ring) |*ring| ring.deinit();
+            }
             self.allocator.destroy(lr);
         }
-        _ = linux.close(self.fd);
+        util.common.closeFd(self.fd);
         self.name_map.deinit();
         for (self.entries) |e| self.allocator.free(e.name);
         self.allocator.free(self.entries);
@@ -823,15 +817,17 @@ pub const Hix2PackStream = struct {
         if (dst.len != e.byte_len) return error.LengthMismatch;
         if (dst.len == 0) return;
         const abs_off = self.header.payload_offset + e.data_offset;
-        if (self.use_io_uring and dst.len >= 64 * 1024) {
-            if (self.lazy_ring) |lr| {
-                if (!lr.init_attempted) {
-                    lr.init_attempted = true;
-                    lr.ring = linux.IoUring.init(64, 0) catch null;
-                }
-                if (lr.ring) |*ring| {
-                    try readPayloadViaRing(ring, self.fd, dst, abs_off);
-                    return;
+        if (comptime is_linux) {
+            if (self.use_io_uring and dst.len >= 64 * 1024) {
+                if (self.lazy_ring) |lr| {
+                    if (!lr.init_attempted) {
+                        lr.init_attempted = true;
+                        lr.ring = linux.IoUring.init(64, 0) catch null;
+                    }
+                    if (lr.ring) |*ring| {
+                        try LinuxRingHelpers.readPayloadViaRing(ring, self.fd, dst, abs_off);
+                        return;
+                    }
                 }
             }
         }
@@ -864,7 +860,7 @@ pub const Hix2PackStream = struct {
     pub fn dropEntryPageCache(self: *const Hix2PackStream, e: *const Hix2PackEntry) void {
         if (e.byte_len == 0) return;
         const abs_off: u64 = self.header.payload_offset + e.data_offset;
-        if (comptime @hasField(linux.SYS, "fadvise64")) {
+        if (comptime is_linux and @hasField(linux.SYS, "fadvise64")) {
             const POSIX_FADV_DONTNEED: usize = 4;
             _ = linux.syscall4(
                 .fadvise64,
@@ -898,86 +894,96 @@ pub const Hix2PackStream = struct {
     }
 
     pub fn mmapReadOnly(self: *const Hix2PackStream) ![]align(4096) const u8 {
-        const sz_rc = linux.lseek(self.fd, 0, linux.SEEK.END);
-        if (linux.errno(sz_rc) != .SUCCESS) return error.SeekFailed;
-        const file_size: usize = @intCast(sz_rc);
+        const file_size: usize = @intCast(try util.common.lseekEnd(self.fd));
         if (file_size == 0) return error.InvalidPackLayout;
-        const map_rc = linux.mmap(
-            null,
-            file_size,
-            .{ .READ = true },
-            .{ .TYPE = .SHARED },
-            self.fd,
-            0,
-        );
-        if (linux.errno(map_rc) != .SUCCESS) return error.MmapFailed;
-        const ptr: [*]align(4096) const u8 = @ptrFromInt(map_rc);
-        return ptr[0..file_size];
+        if (comptime is_linux) {
+            const map_rc = linux.mmap(
+                null,
+                file_size,
+                .{ .READ = true },
+                .{ .TYPE = .SHARED },
+                self.fd,
+                0,
+            );
+            if (linux.errno(map_rc) != .SUCCESS) return error.MmapFailed;
+            const ptr: [*]align(4096) const u8 = @ptrFromInt(map_rc);
+            return ptr[0..file_size];
+        } else {
+            const res = std.c.mmap(null, file_size, .{ .READ = true }, .{ .TYPE = .SHARED }, self.fd, 0);
+            if (res == std.c.MAP_FAILED) return error.MmapFailed;
+            const ptr: [*]align(4096) const u8 = @ptrCast(@alignCast(res));
+            return ptr[0..file_size];
+        }
     }
 
     pub fn munmapReadOnly(buf: []align(4096) const u8) void {
         if (buf.len == 0) return;
-        _ = linux.munmap(@constCast(buf.ptr), buf.len);
+        util.common.munmapSlice(buf);
     }
 };
 
-fn readPayloadViaIoUring(fd: linux.fd_t, dst: []u8, base_offset: u64) !bool {
+fn readPayloadViaIoUring(fd: util.common.Fd, dst: []u8, base_offset: u64) !bool {
+    if (comptime !is_linux) {
+        return false;
+    }
     var ring = linux.IoUring.init(64, 0) catch return false;
     defer ring.deinit();
-    try readPayloadViaRing(&ring, fd, dst, base_offset);
+    try LinuxRingHelpers.readPayloadViaRing(&ring, fd, dst, base_offset);
     return true;
 }
 
-fn readPayloadViaRing(ring: *linux.IoUring, fd: linux.fd_t, dst: []u8, base_offset: u64) !void {
-    const chunk_size: usize = 2 * 1024 * 1024;
-    const max_inflight: usize = 32;
-    var next_off: usize = 0;
+const LinuxRingHelpers = if (is_linux) struct {
+    fn readPayloadViaRing(ring: *linux.IoUring, fd: util.common.Fd, dst: []u8, base_offset: u64) !void {
+        const chunk_size: usize = 2 * 1024 * 1024;
+        const max_inflight: usize = 32;
+        var next_off: usize = 0;
 
-    while (next_off < dst.len) {
-        var submitted_chunks: usize = 0;
-        var chunk_offs: [max_inflight]usize = undefined;
-        var chunk_lens: [max_inflight]usize = undefined;
+        while (next_off < dst.len) {
+            var submitted_chunks: usize = 0;
+            var chunk_offs: [max_inflight]usize = undefined;
+            var chunk_lens: [max_inflight]usize = undefined;
 
-        while (submitted_chunks < max_inflight and next_off < dst.len) {
-            const take = @min(chunk_size, dst.len - next_off);
-            chunk_offs[submitted_chunks] = next_off;
-            chunk_lens[submitted_chunks] = take;
-            _ = try ring.read(@intCast(submitted_chunks), fd, .{ .buffer = dst[next_off..][0..take] }, base_offset + next_off);
-            next_off += take;
-            submitted_chunks += 1;
-        }
+            while (submitted_chunks < max_inflight and next_off < dst.len) {
+                const take = @min(chunk_size, dst.len - next_off);
+                chunk_offs[submitted_chunks] = next_off;
+                chunk_lens[submitted_chunks] = take;
+                _ = try ring.read(@intCast(submitted_chunks), fd, .{ .buffer = dst[next_off..][0..take] }, base_offset + next_off);
+                next_off += take;
+                submitted_chunks += 1;
+            }
 
-        _ = try ring.submit_and_wait(@intCast(submitted_chunks));
-        var done_count: usize = 0;
-        var cqes: [64]linux.io_uring_cqe = undefined;
-        var first_err: ?anyerror = null;
-        while (done_count < submitted_chunks) {
-            const got = ring.copy_cqes(&cqes, 1) catch |err| {
-                if (first_err == null) first_err = err;
-                break;
-            };
-            for (cqes[0..got]) |cqe| {
-                done_count += 1;
-                if (cqe.res < 0) {
-                    if (first_err == null) first_err = error.ReadFailed;
-                    continue;
-                }
-                const idx: usize = @intCast(cqe.user_data);
-                const got_bytes: usize = @intCast(cqe.res);
-                if (got_bytes < chunk_lens[idx]) {
-                    preadExactFd(
-                        fd,
-                        dst[chunk_offs[idx] + got_bytes .. chunk_offs[idx] + chunk_lens[idx]],
-                        base_offset + chunk_offs[idx] + got_bytes,
-                    ) catch |err| {
-                        if (first_err == null) first_err = err;
-                    };
+            _ = try ring.submit_and_wait(@intCast(submitted_chunks));
+            var done_count: usize = 0;
+            var cqes: [64]linux.io_uring_cqe = undefined;
+            var first_err: ?anyerror = null;
+            while (done_count < submitted_chunks) {
+                const got = ring.copy_cqes(&cqes, 1) catch |err| {
+                    if (first_err == null) first_err = err;
+                    break;
+                };
+                for (cqes[0..got]) |cqe| {
+                    done_count += 1;
+                    if (cqe.res < 0) {
+                        if (first_err == null) first_err = error.ReadFailed;
+                        continue;
+                    }
+                    const idx: usize = @intCast(cqe.user_data);
+                    const got_bytes: usize = @intCast(cqe.res);
+                    if (got_bytes < chunk_lens[idx]) {
+                        preadExactFd(
+                            fd,
+                            dst[chunk_offs[idx] + got_bytes .. chunk_offs[idx] + chunk_lens[idx]],
+                            base_offset + chunk_offs[idx] + got_bytes,
+                        ) catch |err| {
+                            if (first_err == null) first_err = err;
+                        };
+                    }
                 }
             }
+            if (first_err) |err| return err;
         }
-        if (first_err) |err| return err;
     }
-}
+} else struct {};
 
 /// Reads `meta.config_json` (and optional `meta.generation_config_json`) embedded inside `.hix2pack`.
 pub fn loadModelConfigFromPack(allocator: std.mem.Allocator, pack: *const Hix2PackStream) !?model_config.ModelConfig {
@@ -995,12 +1001,12 @@ pub fn unlinkPath(allocator: std.mem.Allocator, path: []const u8) void {
     const z = allocator.allocSentinel(u8, path.len, 0) catch return;
     defer allocator.free(z);
     @memcpy(z, path);
-    _ = linux.unlink(z.ptr);
+    util.common.unlinkZ(z.ptr);
 }
 
 test "hix2pack write, read, and SHA256 tamper detection" {
     const allocator = std.testing.allocator;
-    const pid: u32 = @intCast(linux.getpid());
+    const pid: u32 = util.common.getPid();
     const p = try std.fmt.allocPrint(allocator, "/tmp/hix2_unit_{d}.hix2pack", .{pid});
     defer allocator.free(p);
     defer unlinkPath(allocator, p);
@@ -1027,20 +1033,17 @@ test "hix2pack write, read, and SHA256 tamper detection" {
     const pz = try allocator.allocSentinel(u8, p.len, 0);
     defer allocator.free(pz);
     @memcpy(pz, p);
-    const rc = linux.open(pz.ptr, .{ .ACCMODE = .RDWR }, 0);
-    try std.testing.expectEqual(linux.E.SUCCESS, linux.errno(rc));
-    const fd: linux.fd_t = @intCast(rc);
-    defer _ = linux.close(fd);
-    _ = linux.lseek(fd, @intCast(hdr.payload_offset), linux.SEEK.SET);
+    const fd = try util.common.openFd(pz.ptr, .rdwr_creat, 0o644);
+    defer util.common.closeFd(fd);
     var bad = [_]u8{0xFF};
-    try writeAllFd(fd, &bad);
+    try util.common.pwriteExactFd(fd, &bad, hdr.payload_offset);
 
     try std.testing.expectError(error.ChecksumMismatch, Hix2PackFile.open(allocator, p, false));
 }
 
 test "PackStreamWriter and Hix2PackStream round-trip with SHA256 verify" {
     const allocator = std.testing.allocator;
-    const pid: u32 = @intCast(linux.getpid());
+    const pid: u32 = util.common.getPid();
     const p = try std.fmt.allocPrint(allocator, "/tmp/hix2_stream_{d}.hix2pack", .{pid});
     defer allocator.free(p);
     defer unlinkPath(allocator, p);

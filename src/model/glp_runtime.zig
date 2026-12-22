@@ -661,10 +661,13 @@ pub const GlpRuntime = struct {
 };
 
 inline fn fenceHostPinnedWrite() void {
-    if (@import("builtin").cpu.arch == .x86_64) {
+    const cpu_arch = @import("builtin").cpu.arch;
+    if (comptime cpu_arch == .x86_64) {
         asm volatile ("sfence" ::: .{ .memory = true });
+    } else if (comptime cpu_arch == .aarch64) {
+        asm volatile ("dmb ishst" ::: .{ .memory = true });
     } else {
-        std.atomic.fence(.release);
+        asm volatile ("" ::: .{ .memory = true });
     }
 }
 

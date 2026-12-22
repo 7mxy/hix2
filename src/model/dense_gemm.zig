@@ -122,20 +122,49 @@ pub fn selectConfigForSpec(
     partial_bytes: usize,
     force_64x128: bool,
 ) GemmConfig {
+    return selectConfigForSpecWithLimit(spec, cu_count_in, m_tokens, k_cols, segs_in, k, partial_bytes, force_64x128, false);
+}
+
+pub fn selectConfigWithLimit(
+    cu_count_in: u32,
+    m_tokens: u32,
+    k_cols: u32,
+    segs_in: []const abi.Hix2DenseGemmSeg,
+    k: Kernels,
+    partial_bytes: usize,
+    force_64x128: bool,
+    max_tile_64: bool,
+) GemmConfig {
+    return selectConfigForSpecWithLimit(arch_spec.specFor(.gfx1030), cu_count_in, m_tokens, k_cols, segs_in, k, partial_bytes, force_64x128, max_tile_64);
+}
+
+pub fn selectConfigForSpecWithLimit(
+    spec: arch_spec.ArchSpec,
+    cu_count_in: u32,
+    m_tokens: u32,
+    k_cols: u32,
+    segs_in: []const abi.Hix2DenseGemmSeg,
+    k: Kernels,
+    partial_bytes: usize,
+    force_64x128: bool,
+    max_tile_64: bool,
+) GemmConfig {
     const cu_count = @max(@as(u32, 1), cu_count_in);
     if (m_tokens == 0 or k_cols == 0 or segs_in.len == 0) {
+        if (max_tile_64 and k.g64x64 != null) return .{ .tile = .t64x64, .split_k = 1 };
         return .{ .tile = if (force_64x128 or m_tokens < 128) .t64x128 else .t128x128, .split_k = 1 };
     }
 
     var n_total: u64 = 0;
     for (segs_in) |sg| n_total += sg.n_rows;
     if (n_total == 0) {
+        if (max_tile_64 and k.g64x64 != null) return .{ .tile = .t64x64, .split_k = 1 };
         return .{ .tile = if (force_64x128 or m_tokens < 128) .t64x128 else .t128x128, .split_k = 1 };
     }
 
     const candidates = [_]TileKind{ .t128x128, .t64x128, .t64x128_sk, .t64x64, .t32x64 };
     var best_cost: f64 = std.math.inf(f64);
-    var best_cfg: GemmConfig = .{ .tile = if (force_64x128 or m_tokens < 128) .t64x128 else .t128x128, .split_k = 1 };
+    var best_cfg: GemmConfig = .{ .tile = if (max_tile_64 and k.g64x64 != null) .t64x64 else if (force_64x128 or m_tokens < 128) .t64x128 else .t128x128, .split_k = 1 };
 
     const total_out_elems: u64 = @as(u64, m_tokens) * n_total;
     const cu_f: f64 = @floatFromInt(cu_count);
@@ -144,6 +173,8 @@ pub fn selectConfigForSpec(
 
     for (candidates) |tile| {
         if (force_64x128 and tile == .t128x128) continue;
+        // Apple Silicon simdgroup_float8x8 spills above 16 accumulators/SG; cap at 64x64 / 32x64 on Metal.
+        if (max_tile_64 and (tile == .t128x128 or tile == .t64x128 or tile == .t64x128_sk)) continue;
         const has_normal = switch (tile) {
             .t128x128, .t64x128 => true,
             .t64x128_sk => false,
@@ -262,8 +293,9 @@ pub fn submitExWithSplitK(
 ) !LaunchResult {
     const cu_count = cuCountForDevice(device, dev_idx);
     const partial_bytes: usize = if (partial_opt) |p| p.bytes else 0;
+    const is_metal = device.gfxTarget(dev_idx) == hal.METAL_GFX_TARGET;
     const spec = arch_spec.specForGfxTarget(device.gfxTarget(dev_idx));
-    const cfg = selectConfigForSpec(spec, cu_count, m_tokens, k_cols, segs_in, k, partial_bytes, force_64x128);
+    const cfg = selectConfigForSpecWithLimit(spec, cu_count, m_tokens, k_cols, segs_in, k, partial_bytes, force_64x128, is_metal);
     const bm: u32 = cfg.tile.bm();
     const bn: u32 = cfg.tile.bn();
     const ntm: u32 = (m_tokens + bm - 1) / bm;

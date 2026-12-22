@@ -109,7 +109,7 @@ pub fn loadModule(
 
 fn loadOptionalGpuKernel(device: hal.DeviceHAL, mod: hal.ModuleHandle, name: [:0]const u8) !?hal.KernelDesc {
     return device.getKernel(mod, name) catch |err| {
-        if (err == error.KernelNotFound and device.vtable.gpuInfo == null) return null;
+        if (err == error.KernelNotFound and (device.vtable.gpuInfo == null or device.gfxTarget(0) == hal.METAL_GFX_TARGET)) return null;
         return err;
     };
 }
@@ -381,47 +381,53 @@ pub fn loadWeights(
 ) !Weights {
     const H: usize = C.hidden;
     var w: Weights = undefined;
-    w.embed = try upload(allocator, device, arena, pack, "model.language_model.embed_tokens.weight", @as(usize, C.vocab_size) * H);
-    w.embed_norm = (try upload(allocator, device, arena, pack, "model.language_model.embedding_norm.weight", H)).va;
+    w.has_hi4 = false;
+    const prefix: []const u8 = if (pack.getEntry("model.language_model.embed_tokens.weight") != null)
+        "model.language_model."
+    else
+        "model.";
+    var emb_buf: [96]u8 = undefined;
+    w.embed = try upload(allocator, device, arena, pack, try std.fmt.bufPrint(&emb_buf, "{s}embed_tokens.weight", .{prefix}), @as(usize, C.vocab_size) * H);
+    w.embed_norm = (try upload(allocator, device, arena, pack, try std.fmt.bufPrint(&emb_buf, "{s}embedding_norm.weight", .{prefix}), H)).va;
     var nb: [160]u8 = undefined;
     for (0..C.layers) |i| {
         var l = LayerW{};
         const T = struct {
-            fn get(a: std.mem.Allocator, d: hal.DeviceHAL, ar: *arena_mod.VramArena, p: *const hix2pack.Hix2PackStream, buf: []u8, idx: usize, suffix: []const u8, n: usize) !u64 {
-                const name = try std.fmt.bufPrint(buf, "model.language_model.layers.{d}.{s}", .{ idx, suffix });
+            fn get(a: std.mem.Allocator, d: hal.DeviceHAL, ar: *arena_mod.VramArena, p: *const hix2pack.Hix2PackStream, buf: []u8, pfx: []const u8, idx: usize, suffix: []const u8, n: usize) !u64 {
+                const name = try std.fmt.bufPrint(buf, "{s}layers.{d}.{s}", .{ pfx, idx, suffix });
                 return (try upload(a, d, ar, p, name, n)).va;
             }
-            fn mat(a: std.mem.Allocator, d: hal.DeviceHAL, ar: *arena_mod.VramArena, p: *const hix2pack.Hix2PackStream, buf: []u8, idx: usize, suffix: []const u8, rows: usize, cols: usize) !Mat {
-                const base = try std.fmt.bufPrint(buf, "model.language_model.layers.{d}.{s}", .{ idx, suffix });
+            fn mat(a: std.mem.Allocator, d: hal.DeviceHAL, ar: *arena_mod.VramArena, p: *const hix2pack.Hix2PackStream, buf: []u8, pfx: []const u8, idx: usize, suffix: []const u8, rows: usize, cols: usize) !Mat {
+                const base = try std.fmt.bufPrint(buf, "{s}layers.{d}.{s}", .{ pfx, idx, suffix });
                 var nbuf: [320]u8 = undefined;
                 const wname = try std.fmt.bufPrint(&nbuf, "{s}.weight", .{base});
                 if (p.getEntry(wname) != null) return .{ .f16 = (try upload(a, d, ar, p, wname, rows * cols)).va };
                 return .{ .hi4 = try loadHi4Mat(a, d, ar, p, base, rows, cols) };
             }
         };
-        l.op_norm = try T.get(allocator, device, arena, pack, &nb, i, "operator_norm.weight", H);
-        l.post_op_norm = try T.get(allocator, device, arena, pack, &nb, i, "post_operator_norm.weight", H);
-        l.ffn_norm = try T.get(allocator, device, arena, pack, &nb, i, "ffn_norm.weight", H);
-        l.post_ffn_norm = try T.get(allocator, device, arena, pack, &nb, i, "post_ffn_norm.weight", H);
-        l.w1 = try T.mat(allocator, device, arena, pack, &nb, i, "feed_forward.w1", C.inter, H);
-        l.w3 = try T.mat(allocator, device, arena, pack, &nb, i, "feed_forward.w3", C.inter, H);
-        l.w2 = try T.mat(allocator, device, arena, pack, &nb, i, "feed_forward.w2", H, C.inter);
+        l.op_norm = try T.get(allocator, device, arena, pack, &nb, prefix, i, "operator_norm.weight", H);
+        l.post_op_norm = try T.get(allocator, device, arena, pack, &nb, prefix, i, "post_operator_norm.weight", H);
+        l.ffn_norm = try T.get(allocator, device, arena, pack, &nb, prefix, i, "ffn_norm.weight", H);
+        l.post_ffn_norm = try T.get(allocator, device, arena, pack, &nb, prefix, i, "post_ffn_norm.weight", H);
+        l.w1 = try T.mat(allocator, device, arena, pack, &nb, prefix, i, "feed_forward.w1", C.inter, H);
+        l.w3 = try T.mat(allocator, device, arena, pack, &nb, prefix, i, "feed_forward.w3", C.inter, H);
+        l.w2 = try T.mat(allocator, device, arena, pack, &nb, prefix, i, "feed_forward.w2", H, C.inter);
         switch (C.kinds[i]) {
             .conv => {
-                l.in_proj = try T.mat(allocator, device, arena, pack, &nb, i, "conv.in_proj", 3 * H, H);
-                l.conv_w = try T.get(allocator, device, arena, pack, &nb, i, "conv.conv.weight", H * C.conv_k);
-                l.out_proj = try T.mat(allocator, device, arena, pack, &nb, i, "conv.out_proj", H, H);
+                l.in_proj = try T.mat(allocator, device, arena, pack, &nb, prefix, i, "conv.in_proj", 3 * H, H);
+                l.conv_w = try T.get(allocator, device, arena, pack, &nb, prefix, i, "conv.conv.weight", H * C.conv_k);
+                l.out_proj = try T.mat(allocator, device, arena, pack, &nb, prefix, i, "conv.out_proj", H, H);
             },
             .full_attn, .sliding_attn => {
                 const qd: usize = @as(usize, C.n_q) * C.head_dim;
                 const kd: usize = @as(usize, C.n_kv) * C.head_dim;
-                l.q_proj = try T.mat(allocator, device, arena, pack, &nb, i, "self_attn.q_proj", qd, H);
-                l.k_proj = try T.mat(allocator, device, arena, pack, &nb, i, "self_attn.k_proj", kd, H);
-                l.v_proj = try T.mat(allocator, device, arena, pack, &nb, i, "self_attn.v_proj", kd, H);
-                l.o_proj = try T.mat(allocator, device, arena, pack, &nb, i, "self_attn.o_proj", H, qd);
-                l.gate_proj = try T.mat(allocator, device, arena, pack, &nb, i, "self_attn.gate_proj", C.n_q, H);
-                l.q_norm = try T.get(allocator, device, arena, pack, &nb, i, "self_attn.q_norm.weight", C.head_dim);
-                l.k_norm = try T.get(allocator, device, arena, pack, &nb, i, "self_attn.k_norm.weight", C.head_dim);
+                l.q_proj = try T.mat(allocator, device, arena, pack, &nb, prefix, i, "self_attn.q_proj", qd, H);
+                l.k_proj = try T.mat(allocator, device, arena, pack, &nb, prefix, i, "self_attn.k_proj", kd, H);
+                l.v_proj = try T.mat(allocator, device, arena, pack, &nb, prefix, i, "self_attn.v_proj", kd, H);
+                l.o_proj = try T.mat(allocator, device, arena, pack, &nb, prefix, i, "self_attn.o_proj", H, qd);
+                l.gate_proj = try T.mat(allocator, device, arena, pack, &nb, prefix, i, "self_attn.gate_proj", C.n_q, H);
+                l.q_norm = try T.get(allocator, device, arena, pack, &nb, prefix, i, "self_attn.q_norm.weight", C.head_dim);
+                l.k_norm = try T.get(allocator, device, arena, pack, &nb, prefix, i, "self_attn.k_norm.weight", C.head_dim);
             },
         }
         if (l.w1.hi4 != null or l.w2.hi4 != null or l.w3.hi4 != null or
@@ -1238,6 +1244,8 @@ pub const Runner = struct {
         }
         var row: u64 = 0;
         for (if (self.bat_conv) refs[0..0] else refs) |r| {
+            const tile_y: u32 = if (r.rows > 1) (r.rows + 63) / 64 else 1;
+            const split_commit = self.device.gfxTarget(0) == hal.METAL_GFX_TARGET and tile_y > 1;
             const ca = abi.Hix2Lfm3ShortConvArgs{
                 .bcx_va = self.bcx + row * 3 * C.hidden * 2,
                 .w_va = l.conv_w,
@@ -1246,13 +1254,17 @@ pub const Runner = struct {
                 .hidden = C.hidden,
                 .m_tokens = r.rows,
                 .ksize = C.conv_k,
-                .update_state = 1,
+                .update_state = if (split_commit) 0 else 1,
                 .desc_va = 0,
                 .layer = 0,
                 .pad = 0,
             };
-            const tile_y: u32 = if (r.rows > 1) (r.rows + 63) / 64 else 1;
             try self.submit(self.k.short_conv, .{ (C.hidden + 127) / 128, tile_y, 1 }, .{ 128, 1, 1 }, &ca);
+            if (split_commit) {
+                var ca_commit = ca;
+                ca_commit.update_state = 2;
+                try self.submit(self.k.short_conv, .{ (C.hidden + 127) / 128, 1, 1 }, .{ 128, 1, 1 }, &ca_commit);
+            }
             row += r.rows;
         }
         try self.proj(self.t1, m, C.hidden, &.{.{ .w = l.out_proj, .out = self.ao, .n = C.hidden }});
@@ -1390,7 +1402,7 @@ pub const Runner = struct {
     fn mlp(self: *Runner, li: usize, h: u64, m: u32, normed_in: bool, next_norm: u64) !void {
         const l = &self.w.layers[li];
         if (!normed_in) try self.rms(h, l.ffn_norm, 0, self.n, m);
-        if (!self.w.has_hi4 and self.k.mlp_swiglu_gemm != null and m >= gemm_min_m and m <= 512 and !a8SimEnabled()) {
+        if (!self.w.has_hi4 and self.device.gfxTarget(self.q.dev_idx) != hal.METAL_GFX_TARGET and self.k.mlp_swiglu_gemm != null and m >= gemm_min_m and m <= 512 and !a8SimEnabled()) {
             const ntm = (m + 63) / 64;
             const ntn = (C.inter + 63) / 64;
             const ga = abi.Hix2Lfm3MlpSwigluGemmArgs{
@@ -1511,7 +1523,11 @@ pub const Runner = struct {
             try self.sync();
             const io_buf = self.mega_io_buf.?;
             if (io_buf.host_ptr) |hp| {
-                asm volatile ("lfence" ::: .{ .memory = true });
+                if (@import("builtin").cpu.arch == .x86_64) {
+                    asm volatile ("lfence" ::: .{ .memory = true });
+                } else {
+                    asm volatile ("dmb ishld" ::: .{ .memory = true });
+                }
                 @memcpy(std.mem.sliceAsBytes(out_toks), hp[0 .. n * 4]);
             } else {
                 try self.device.copyD2H(std.mem.sliceAsBytes(out_toks), io_buf, 0);

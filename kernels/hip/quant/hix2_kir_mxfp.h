@@ -812,7 +812,7 @@ __device__ __forceinline__ void kir_mxfp4_gemm_impl(Hix2Mxfp4GemmArgs args) {
             #pragma unroll
             for (int i = 0; i < 4; ++i) {
                 int32_t t[4] = {0, 0, 0, 0};
-                #pragma unroll
+                #pragma nounroll
                 for (int kk = 0; kk < BK; kk += 8) {
                     const uint2 av = *reinterpret_cast<const uint2*>(&s_a8[ty * 4u + i][kk]);
                     #pragma unroll

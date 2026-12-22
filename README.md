@@ -31,6 +31,7 @@ The full component map, including the eBPF watchdog, weight loader, prefix and K
 
 - **RDNA2 (qualified):** `gfx1030`–`gfx1036` — verified on Radeon PRO V620 (`TP=1, 2, 4`, VCN 3.0).
 - **RDNA3 (qualified):** `gfx1100`–`gfx1103` — verified on RX 7900 XTX (WMMA prefill/ViT, L3 RAST, VCN 4.0).
+- **RDNA1 (experimental):** `gfx1011` (Navi 12 / Radeon Pro V520 / BC-160; build via `-Dgpu-arch=gfx1011` or `--build-arg GPU_ARCH=gfx1011`) — verified `TP=4` on `Qwen4-35B-A3B` up to `262K` (`v_dot2_f32_f16` / `v_dot4_i32_i8`, `36` CUs, `8 GiB` HBM2); `gfx1010`/`gfx1012` remain unverified.
 - **Observability:** Opt-in `--profile <step|phase|full>` + `/debug/profile` JSON telemetry and 13-probe zero-overhead eBPF KFD/vmscan watchdog (`0.00%` impact when `off`).
 - **Host OS:** Linux `x86_64` with `/dev/kfd`, `/dev/dri`, and `RLIMIT_MEMLOCK=unlimited`.
 - **Build deps:** Zig `0.17.1`, AMDGPU LLVM/clang toolchain, Python 3.
@@ -54,7 +55,7 @@ docker run --rm -p 8000:8000 \
   --gpus 0,1 --kv-cache int8
 ```
 
-`:latest` targets `gfx1030`. For RDNA3, build with `--build-arg GPU_ARCH=gfx1100` or `both`.
+`:latest` targets `gfx1030`. For RDNA3, build with `--build-arg GPU_ARCH=gfx1100` or `both`; for experimental RDNA1 (`gfx1011`), use `--build-arg GPU_ARCH=gfx1011`.
 
 ### Build from Source
 
@@ -112,6 +113,7 @@ Verified with `0B` register scratch, `0 ms` KFD evictions, and no ROCm libraries
 | **Qwen4-35B-A3B (`HI2 v6 4bpw`, `TP=1`)** `BENCHMARKING.md` (`int8` KV, MTP) | **`107.83 / 84.80 tok/s`** `math512/code512` · **`3,344 / 3,258 / 3,167 tok/s`** cold pf `16K/64K/128K` · **`51.50`** `c4_4k` agg (`50.24` per-req, `p95 88.32 ms`) | — | `PRs #174–#179` (`e1b5be5`), V620 (`--gpus 4 --kv-cache int8`), `16K/64K/128K dec=86.49/75.91/100.33`, mixed `865.20 PP / 35.94 dec` (`p95 71.70 ms`, `stalls=0`, `evicted=0 ms`) |
 | **Qwen4-35B-A3B (`HI2 v6 4bpw`, `TP=1`, `--speculator none`)** | **`65.49 / 65.38 tok/s`** `math512/code512` · **`3,403 / 3,306 / 3,232 tok/s`** cold pf `16K/64K/128K` · **`26.17`** `c4_4k` agg (`29.72` per-req, `p95 57.36 ms`) | — | `PRs #174–#179` (`e1b5be5`), same V620 without spec decode (`mixed 526.92 PP / 18.38 dec`, `p95 55.64 ms`, `stalls=0`, `evicted=0 ms`) |
 | **Qwen4-35B-A3B (`GGUF UD-IQ4_NL`, `TP=1`)** `BENCHMARKING.md` suite | **`115.72 / 78.29`** `math512/code512` (`63.66/65.38` MTP off) / **`1,711 / 1,687 / 1,669 tok/s`** cold pf `16K/64K/128K` | — | `PR #149` (unified `IQ4` HIX2-KIR, `int8` KV, vs `llama.cpp` `59.37` dec & `1,384/952/669` pf, `128K` needle pass), `evicted=0 ms` |
+| **Qwen4-35B-A3B (`HI2 v5 4bpw`, `TP=4` on `4× gfx1011` Navi 12 `8 GiB`, `262K`)** `BENCHMARKING.md` (`int8`/`fp16` KV, MTP) | **`105.20 / 90.75 tok/s`** `math512/code512` `int8` (**`105.35 / 95.40`** `fp16`; **`87.07 / 87.53`** MTP off) · **`3,377 / 3,186 / 2,975 / 2,831 tok/s`** cold pf `64K/128K/200K/256K` (`int8`, `2,858–2,210` `fp16`) · **`69.50 / 57.26 / 46.96 / 43.12 tok/s`** `64K–256K` dec (`int8`) · **`69.22 / 75.55`** `c4_4k` agg (`int8`/`fp16`) | — | Experimental `gfx1011` (`PR #206`), `4× V520/BC-160` ABBA `2×2` (`host_embed=true`, `qsa_kvstream`, `moe_offload=0`, `megakernel=true`, `v5_bm64_bn128`), vision-kept `int8` `107.37/93.78` dec & `2,143 tok/s` `256K` pf, all `128K/200K/256K` needles pass, `mixed` `0` stalls, `evicted=0 ms` |
 | **Qwen4-35B-A3B (`HI2 v5 4bpw`)** decode `c=1` (`T=0`) | **`87.9 tok/s`** (`11.38 ms/tok`; `14.18 ms/tok` `NO_MEGA`) | **`160.4 tok/s`** (`6.23 ms/tok`; `8.51 ms/tok` `NO_MEGA`) | `PR #95` ABBA, `0/34` diffs, `evicted=0 ms` |
 | **Qwen4-35B-A3B** MTP Spec Decode (`v5` / `v6.0`) | **`113.18 tok/s`** `K=2` (`8.84 ms/tok`, `1.31x`) / **`74.92 tok/s`** `v6.0` | **`212.58 tok/s`** `K=3` (`4.70 ms/tok`, `1.30x`; `K=2` `211.7`) | `PR #90` (`7265c5d`), `64/64` exact greedy, `0 ms` evict |
 | **Qwen4-35B-A3B (`4bpw`)** cold prefill `4K / 16K / 32K` | **`2,910 / 2,744 / 2,712 tok/s`** (`1.37s / 5.79s / 11.73s` TTFT) | **`6,531 / 5,913 / 5,673 tok/s`** (`0.63s / 2.75s / 5.73s` TTFT) | `PR #95` ABBA, `int8` KV, `evicted=0 ms` |

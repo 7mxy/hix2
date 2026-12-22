@@ -1005,7 +1005,7 @@ pub fn printUsage(cmd: Command, out: anytype) !void {
             \\  --no-vision                       Skip loading vision encoder weights and vision scratch arena (text-only serve)
             \\  --mtp-model <dir|file>            Override/companion MTP weights (safetensors file or dir)
             \\  --dflash2-model <dir|file>        Companion DFlash2 draft model (safetensors file or dir)
-            \\  --host-embed / --no-host-embed    Force Muse-Glimmer embeddings in host RAM vs VRAM
+            \\  --host-embed / --no-host-embed    Keep embeddings in host RAM vs VRAM (Muse-Glimmer / Qwen4)
             \\  --solospec-adapter <dir>          NVIDIA SoloSpec LoRA adapter bundle dir (NVlabs/SoloSpec)
             \\  --profile <off|step|phase|full>   Opt-in eBPF/AQL profiler + /debug/profile (default: off)
         ++ "\n" ++ AUTOTUNE_HELP_LINES ++

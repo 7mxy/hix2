@@ -15,8 +15,12 @@ const KernelAuditSpec = struct {
 fn isSupportedRdnaArch(arch: []const u8) bool {
     const supported = [_][]const u8{
         "gfx1011", "gfx1012",
-        "gfx1030", "gfx1031", "gfx1032", "gfx1033", "gfx1034", "gfx1035", "gfx1036",
-        "gfx1100", "gfx1101", "gfx1102", "gfx1103",
+        "gfx1030", "gfx1031",
+        "gfx1032", "gfx1033",
+        "gfx1034", "gfx1035",
+        "gfx1036", "gfx1100",
+        "gfx1101", "gfx1102",
+        "gfx1103",
     };
     for (supported) |s| {
         if (std.mem.eql(u8, arch, s)) return true;
@@ -423,6 +427,18 @@ fn buildAllHipModulesForArch(
             .max_vgprs = "208",
             .require_insns = if (is_rdna3) &.{ "v_perm_b32", WMMA_IU8 } else &.{ "v_perm_b32", DOT4_I8 },
             .forbid_insns = &.{"flat_load_"},
+        },
+        .{
+            .name = "hix2_v5_gemm_a8_bm64_bn128",
+            .max_vgprs = if (is_rdna3) "160" else "128",
+            .require_insns = &.{ "v_perm_b32", DOT4_I8 },
+            .forbid_insns = &.{"flat_load_|flat_store_"},
+        },
+        .{
+            .name = "hix2_v5_gemm_a8_bm64_bn128_splitk",
+            .max_vgprs = if (is_rdna3) "160" else "128",
+            .require_insns = &.{ "v_perm_b32", DOT4_I8 },
+            .forbid_insns = &.{"flat_load_|flat_store_"},
         },
         .{
             .name = "hix2_v5_splitk_reduce",

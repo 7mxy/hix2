@@ -1,10 +1,11 @@
 # `hix2` Benchmarks & Verification Receipts
 
-Measured on AMD **Radeon PRO V620 (`gfx1030`)**, **RX 7900 XTX (`gfx1100`)**, and **x86_64 CPU SIMD (`AVX2`)**.
+Measured on AMD **Radeon PRO V620 (`gfx1030`)**, **RX 7900 XTX (`gfx1100`)**, **Radeon PRO V520 / BC-160 (`gfx1011`, experimental)**, and **x86_64 CPU SIMD (`AVX2`)**.
 All GPU runs use zero-ROCm `/dev/kfd` usermode AQL queues (`zero_rocm_maps=true`, `wave=32`, `scratch=0B`, `kfd_evicted_ms_delta=0 ms`). See [docs/MANUAL.md](MANUAL.md) for CLI syntax and [docs/ARCHITECTURE.md](ARCHITECTURE.md) for design details.
 
 - **Radeon PRO V620 (`gfx1030`):** 72 CUs / 144 SIMDs, 128 MiB Infinity Cache (L3), 512 GB/s peak GDDR6 (`par1-cs25` PEX88096 topology), VCN 3.0.
 - **RX 7900 XTX (`gfx1100`):** >=96 CUs, 96 MiB L3 (`192.168.1.133`), VCN 4.0, Wave32 WMMA prefill and ViT.
+- **Radeon PRO V520 / BC-160 (`gfx1011`, experimental):** 36 CUs / 72 SIMDs, 4 MiB L2 (`0` L3 Infinity Cache), 8 GiB HBM2 (`2048-bit`, ~512 GB/s); dot-product ops (`v_dot2_f32_f16`, `v_dot4_i32_i8`) verified on live silicon (`gfx1010`/`gfx1012` remain unverified).
 - **CPU SIMD (`--backend cpu`):** EPYC 7K62 (`AVX2`) and Ryzen 7 5800X3D (`AVX2`).
 
 ---
@@ -168,6 +169,26 @@ GPU sampling and `int8_per32` KV attention execute inside the persistent Wave32 
   - `cold4k_c2`: `per_req=90.60`, `agg=185.85 tok/s`, `ttft_max=3.349s`, `p50=8.76ms`, `p95=34.97ms`
   - `cold4k_c4`: `per_req=57.20`, `agg=228.79 tok/s`, `ttft_max=7.979s`, `p50=33.13ms`, `p95=34.97ms`
   - `2dec_4k+1cold_4k`: `pf_rate=868.6 tok/s`, `ttft=4.603s`, `during_pf p50=34.21ms`, **`stalls=0`**
+
+### `TP=4` `262K` Experimental RDNA1 (`4× gfx1011`) ABBA Qualification (`PR #206`)
+
+Measured in quiet-window `2×2` `BENCHMARKING.md` ABBA (`A1, B1, B2, A2`) on **4× Navi 12 (`gfx1011`, `8 GiB` HBM2/GPU = `32 GiB` total)** serving `BlivionIaG/Qwen4-35B-A3B-HI2-4bpw` (`--max-seq-len 262144`, loopback `127.0.0.1`, `env -u HIX2_MTP_PROF`, `kfd_evicted_ms_delta = 0.0 ms`, `zero_rocm_maps = true`). Comparing `#202` baseline `A` (`a0409c8`, MoE offload `2,398`/`2,199 MiB/rank`, `megakernel=false`) vs `#206` head `B` (`--host-embed` auto-enabled, auto `qsa_kvstream`, **100% resident `256/256` experts**, `moe_offload_vram_mb=0`, `megakernel=true`, `hix2_v5_gemm_a8_bm64_bn128` at `21.0 TOP/s` vs `13.7 TOP/s`, `0v/0s` spills):
+
+| Workload (`--no-vision`) | `int8` `A` Mean | `int8` `B` Mean | `int8` Delta | `fp16` `A` Mean | `fp16` `B` Mean | `fp16` Delta |
+|---|---:|---:|---:|---:|---:|---:|
+| `math512` (`c=1`, MTP) | `89.55 tok/s` | **`105.20 tok/s`** | **+17.5%** (`p95 34.67→28.32 ms`) | `89.06 tok/s` | **`105.35 tok/s`** | **+18.3%** (`p95 36.27→28.22 ms`) |
+| `code512` (`c=1`, MTP) | `86.93 tok/s` | **`90.75 tok/s`** | **+4.4%** (`p95 33.79→25.28 ms`) | `83.74 tok/s` | **`95.40 tok/s`** | **+13.9%** (`p95 35.75→27.78 ms`) |
+| Cold `16K` pf / dec | `1,724.5 / 67.49` | **`3,563.6 / 89.18`** | **2.07× pf / +32.1% dec** | `1,439.0 / 67.09` | **`3,125.6 / 90.42`** | **2.17× pf / +34.8% dec** |
+| Cold `64K` pf / dec | `1,759.3 / 48.21` | **`3,377.2 / 69.50`** | **1.92× pf / +44.2% dec** | `1,482.5 / 50.39` | **`2,857.8 / 77.93`** | **1.93× pf / +54.7% dec** |
+| Cold `128K` pf / dec (needle) | `1,724.4 / 37.00` | **`3,185.6 / 57.26`** (PASS) | **1.85× pf / +54.8% dec** | `1,470.4 / 33.76` | **`2,582.0 / 57.28`** (PASS) | **1.76× pf / +69.7% dec** |
+| Cold `200K` pf / dec (needle) | `1,684.0 / 30.05` | **`2,975.4 / 46.96`** (PASS) | **1.77× pf / +56.3% dec** | `1,435.6 / 26.04` | **`2,358.2 / 47.20`** (PASS) | **1.64× pf / +81.3% dec** |
+| Cold `256K` pf / dec (needle) | `1,652.8 / 25.98` | **`2,830.5 / 43.12`** (PASS) | **1.71× pf / +66.0% dec** | `1,401.1 / 23.73` | **`2,209.7 / 39.76`** (PASS) | **1.58× pf / +67.6% dec** |
+| `c4_4k` agg / per-req | `34.28 / 30.13` | **`69.22 / 89.06`** | **2.02× agg / 2.96× per-req** | `43.72 / 74.55` | **`75.55 / 101.82`** | **1.73× agg / +36.6% per-req** |
+| `mixed_1dec4k_1cold16k` | `542.5 pf / 24.42 dec` | **`1,499.6 pf / 89.07 dec`** (`0` stalls) | **2.76× pf / 3.65× dec** | `778.4 pf / 73.31 dec` | **`1,517.4 pf / 103.52 dec`** (`0` stalls) | **1.95× pf / +41.2% dec** |
+| `moe_offload` H2D misses | `3.92M` (`2,398 MiB`) | **`0`** (`100%` resident) | **-100% H2D misses** | `4.43M` (`2,199 MiB`) | **`0`** (`100%` resident) | **-100% H2D misses** |
+
+- **MTP-off (`--speculator none`, `64K` `B`):** `int8` `math512/code512 = 87.07 / 87.53 tok/s` (`p95 11.62/11.58 ms`), `64K pf/dec = 2,957.9 / 68.24 tok/s`; `fp16` `math512/code512 = 85.89 / 86.11 tok/s` (`p95 11.75/11.77 ms`), `64K pf/dec = 3,328.1 / 67.57 tok/s` (`0` stalls, `evicted=0 ms`).
+- **Vision-kept (`--kv-cache int8`, NO `--no-vision`, `262K` `B`):** Auto-enables `host_embed=true` + `hc_sharded=true` + `qsa_kvstream` (`chunk=832`, `moe_offload=0`, `megakernel=true`) inside `4× 8 GiB`: `math512/code512 = 107.37 / 93.78 tok/s`, `64K/128K/200K/256K pf = 2,568.5 / 2,404.1 / 2,246.5 / 2,143.2 tok/s`, `256K dec = 41.64 tok/s`, all needles PASS, `evicted=0 ms`.
 
 ### Decode Roofline & Batched Serve (`PR #64` / `perf/qwen4-aql-ring`)
 

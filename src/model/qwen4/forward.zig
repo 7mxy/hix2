@@ -112,6 +112,7 @@ fn chooseDenseSplitKForBm(
     k_cols: u32,
     cu_count: u32,
     max_partial_elems: usize,
+    is_rdna2: bool,
 ) u32 {
     const nchunks: u32 = switch (kind) {
         .v5 => k_cols / 128,
@@ -124,7 +125,7 @@ fn chooseDenseSplitKForBm(
     const gx = (m_tokens + bm - 1) / bm;
     const g_r = (r_total + 63) / 64;
     const gy: u32 = switch (kind) {
-        .v5 => (g_r + 3) / 4,
+        .v5 => if (is_rdna2 and bm == 64 and (k_cols & 127) == 0) (r_total + 127) / 128 else (g_r + 3) / 4,
         .v6 => g_r,
     };
     const ctas = gx * gy;
@@ -144,13 +145,30 @@ fn chooseDenseSplitKForBm(
     return 1;
 }
 
+const Bn128KernelSel = struct { kern: hal.KernelDesc, nt: u32 };
+
+fn selectV5Bn128Kernel(
+    ks: *const types.Qwen4Kernels,
+    d0: *const abi.Hix2Hi2V5Desc,
+    bm: u32,
+    sk: u32,
+    is_rdna2: bool,
+) ?Bn128KernelSel {
+    if (!is_rdna2 or bm != 64) return null;
+    if (d0.k_cols == 0 or (d0.k_cols & 127) != 0) return null;
+    return .{
+        .kern = if (sk > 1) ks.v5_gemm_a8_bm64_bn128_splitk else ks.v5_gemm_a8_bm64_bn128,
+        .nt = 256,
+    };
+}
+
 fn selectV6Bn128Kernel(
     ks: *const types.Qwen4Kernels,
     d0: *const abi.Hix2Hi2V6Desc,
     bm: u32,
     sk: u32,
     is_rdna2: bool,
-) ?struct { kern: hal.KernelDesc, nt: u32 } {
+) ?Bn128KernelSel {
     if (sk != 1 or !is_rdna2) return null;
     if (bm != 64 and bm != 32) return null;
     const bk = d0.blk_k;
@@ -175,11 +193,12 @@ fn chooseDenseGemmConfig(
     k_cols: u32,
     cu_count: u32,
     max_partial_elems: usize,
+    is_rdna2: bool,
 ) DenseGemmCfg {
     if (m_tokens <= 16) {
         return .{
             .bm = 16,
-            .sk = chooseDenseSplitKForBm(kind, 16, m_tokens, r_total, k_cols, cu_count, max_partial_elems),
+            .sk = chooseDenseSplitKForBm(kind, 16, m_tokens, r_total, k_cols, cu_count, max_partial_elems, is_rdna2),
         };
     }
     const g_r = (r_total + 63) / 64;
@@ -187,10 +206,10 @@ fn chooseDenseGemmConfig(
     if (m_tokens >= 48) {
         const gx64 = (m_tokens + 63) / 64;
         const ctas64: u32 = switch (kind) {
-            .v5 => gx64 * ((g_r + 3) / 4),
+            .v5 => if (is_rdna2 and (k_cols & 127) == 0) gx64 * ((r_total + 127) / 128) else gx64 * ((g_r + 3) / 4),
             .v6 => gx64 * g_r,
         };
-        const sk64 = chooseDenseSplitKForBm(kind, 64, m_tokens, r_total, k_cols, cu_count, max_partial_elems);
+        const sk64 = chooseDenseSplitKForBm(kind, 64, m_tokens, r_total, k_cols, cu_count, max_partial_elems, is_rdna2);
         const threshold: u32 = switch (kind) {
             .v5 => cu_count,
             .v6 => eff_cu,
@@ -201,7 +220,7 @@ fn chooseDenseGemmConfig(
     }
     return .{
         .bm = 32,
-        .sk = chooseDenseSplitKForBm(kind, 32, m_tokens, r_total, k_cols, cu_count, max_partial_elems),
+        .sk = chooseDenseSplitKForBm(kind, 32, m_tokens, r_total, k_cols, cu_count, max_partial_elems, is_rdna2),
     };
 }
 
@@ -212,6 +231,7 @@ fn v5DenseUsesSplitK(device: hal.DeviceHAL, dev_idx: u32, vh: types.V5WeightHand
     if (m_tokens <= 4) {
         return chooseV5GemvSplitK(m_tokens, d0.r_total, d0.k_cols) > 1;
     }
+    const is_rdna2 = (device.gfxTarget(@intCast(dev_idx)) < 110000);
     const cfg = chooseDenseGemmConfig(
         .v5,
         m_tokens,
@@ -219,6 +239,7 @@ fn v5DenseUsesSplitK(device: hal.DeviceHAL, dev_idx: u32, vh: types.V5WeightHand
         d0.k_cols,
         deviceCuCount(device, dev_idx),
         hi2_v5.V5_SPLITK_MAX_ELEMS,
+        is_rdna2,
     );
     return cfg.sk > 1;
 }
@@ -1055,7 +1076,8 @@ pub fn submitV5DenseMatmulGroup(
                     try self.device.submitKernelEx(rk.q, rk.k.v6_gemv_a8, .{ n_rt, 1, 1 }, .{ 64, 1, 1 }, 0, std.mem.asBytes(&dv_args), null, opts);
                 }
             } else {
-                const v6_cfg = chooseDenseGemmConfig(.v6, m_tokens, d0.r_total, d0.k_cols, cu_count, hi2_v5.V5_SPLITK_MAX_ELEMS);
+                const is_rdna2 = (self.device.gfxTarget(@intCast(rk.dev_idx)) < 110000);
+                const v6_cfg = chooseDenseGemmConfig(.v6, m_tokens, d0.r_total, d0.k_cols, cu_count, hi2_v5.V5_SPLITK_MAX_ELEMS, is_rdna2);
                 const bm: u32 = v6_cfg.bm;
                 const sk: u32 = v6_cfg.sk;
                 sks[i] = sk;
@@ -1072,7 +1094,6 @@ pub fn submitV5DenseMatmulGroup(
                     op.out_f32,
                     sk,
                 );
-                const is_rdna2 = (self.device.gfxTarget(@intCast(rk.dev_idx)) < 110000);
                 const bn128 = selectV6Bn128Kernel(rk.k, &op.vh.v6_desc0, bm, sk, is_rdna2);
                 const kern = if (bn128) |bn|
                     bn.kern
@@ -1105,10 +1126,11 @@ pub fn submitV5DenseMatmulGroup(
             );
             continue;
         }
+        const is_rdna2_v5 = (self.device.gfxTarget(@intCast(rk.dev_idx)) < 110000);
         const cfg: DenseGemmCfg = if (m_tokens <= 4)
             .{ .bm = 1, .sk = chooseV5GemvSplitK(m_tokens, d0.r_total, d0.k_cols) }
         else
-            chooseDenseGemmConfig(.v5, m_tokens, d0.r_total, d0.k_cols, cu_count, hi2_v5.V5_SPLITK_MAX_ELEMS);
+            chooseDenseGemmConfig(.v5, m_tokens, d0.r_total, d0.k_cols, cu_count, hi2_v5.V5_SPLITK_MAX_ELEMS, is_rdna2_v5);
         const sk: u32 = cfg.sk;
         sks[i] = sk;
         if (sk > 1) any_splitk = true;
@@ -1140,12 +1162,21 @@ pub fn submitV5DenseMatmulGroup(
                 op.out_f32,
                 sk,
             );
-            const kern = switch (bm) {
+            const is_rdna2 = (self.device.gfxTarget(@intCast(rk.dev_idx)) < 110000);
+            const bn128 = selectV5Bn128Kernel(rk.k, &d0, bm, sk, is_rdna2);
+            const kern = if (bn128) |bn|
+                bn.kern
+            else switch (bm) {
                 16 => if (sk > 1) rk.k.v5_gemm_a8_bm16_splitk else rk.k.v5_gemm_a8_bm16,
                 64 => if (sk > 1) rk.k.v5_gemm_a8_bm64_splitk else rk.k.v5_gemm_a8_bm64,
                 else => if (sk > 1) rk.k.v5_gemm_a8_splitk else rk.k.v5_gemm_a8,
             };
-            try self.device.submitKernelEx(rk.q, kern, .{ gx, gy, sk }, .{ 128, 1, 1 }, 0, std.mem.asBytes(&mm_args), null, opts);
+            const v5_nt: u32 = if (bn128) |bn| bn.nt else 128;
+            const mm_grid: [3]u32 = if (bn128 != null)
+                .{ (d0.r_total + 127) / 128, gx, sk }
+            else
+                .{ gx, gy, sk };
+            try self.device.submitKernelEx(rk.q, kern, mm_grid, .{ v5_nt, 1, 1 }, 0, std.mem.asBytes(&mm_args), null, opts);
         }
     }
 
@@ -2431,8 +2462,14 @@ pub fn submitRoutedMoeWave(
             try maybeAdvanceShared(self, rk, sh_state, lw.moe, m_tokens);
         }
         const moe_grid_x: u32 = types.moeMaxCtas(eff_pairs, eff_exp, tile_bm);
-        const bn13 = if (is_v6_moe) selectV6Bn128Kernel(rk.k, &lw.moe.w13.v6_desc0, tile_bm, 1, is_rdna2) else null;
-        const bn2 = if (is_v6_moe) selectV6Bn128Kernel(rk.k, &lw.moe.w2.v6_desc0, tile_bm, 1, is_rdna2) else null;
+        const bn13 = if (is_v6_moe)
+            selectV6Bn128Kernel(rk.k, &lw.moe.w13.v6_desc0, tile_bm, 1, is_rdna2)
+        else
+            selectV5Bn128Kernel(rk.k, &lw.moe.w13.desc0, tile_bm, 1, is_rdna2);
+        const bn2 = if (is_v6_moe)
+            selectV6Bn128Kernel(rk.k, &lw.moe.w2.v6_desc0, tile_bm, 1, is_rdna2)
+        else
+            selectV5Bn128Kernel(rk.k, &lw.moe.w2.desc0, tile_bm, 1, is_rdna2);
         const moe_fallback_gemm = if (is_v6_moe) switch (tile_bm) {
             16 => rk.k.v6_gemm_a8_bm16,
             64 => rk.k.v6_gemm_a8_bm64,
@@ -3379,7 +3416,7 @@ fn submitHcDownPhase(
             const partial_elem_bytes: u64 = @as(u64, m) * R_loc * 4;
             const max_sk_mem: u32 = if (partial_elem_bytes > 0) @intCast(@min(@as(u64, 16), rk.scratch.dense_sk_partial.size / partial_elem_bytes)) else 1;
             const want_sk: u32 = if (R_loc <= 128) @as(u32, 9) else @as(u32, 4);
-            const eff_sk: u32 = if (HCH >= 1024 and max_sk_mem >= 2 and base_ctas < cu_count * 4 and ctas_64x64 < cu_count * 4) @min(want_sk, @min(max_sk_mem, HCH / 256)) else 1;
+            const eff_sk: u32 = if (HCH >= 1024 and max_sk_mem >= 2 and base_ctas < cu_count * 4 and ctas_64x64 < cu_count * 2) @min(want_sk, @min(max_sk_mem, HCH / 256)) else 1;
 
             if (eff_sk >= 2) {
                 const sk_args = abi.Hix2Qwen4HcDownSiluInjI8Args{

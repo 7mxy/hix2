@@ -3835,6 +3835,7 @@ __device__ __forceinline__ void hix2_qsa_prefill_bm16_rdna2_pass(
                         idot[j] = sdot4_i8(static_cast<int32_t>(q2), static_cast<int32_t>(kv_cur.z), idot[j]);
                         idot[j] = sdot4_i8(static_cast<int32_t>(q3), static_cast<int32_t>(kv_cur.w), idot[j]);
                         kv_cur = kv_next;
+                        if ((step & 1u) == 1u) __builtin_amdgcn_sched_barrier(0);
                     }
                     const uint4 meta0 = *reinterpret_cast<const uint4*>(&sKV.s_k_meta_i8[kg_q][kb * 8u]);
                     const uint4 meta1 = *reinterpret_cast<const uint4*>(&sKV.s_k_meta_i8[kg_q][kb * 8u + 4u]);
@@ -4130,6 +4131,7 @@ __device__ __forceinline__ void hix2_qsa_prefill_bm16_rdna2_pass(
                                 static_cast<float>(idot), p_dn, o_acc[p][d_grp][d_sub]);
                             v0 = v0_next;
                             v1 = v1_next;
+                            if ((d_i & 1u) == 1u) __builtin_amdgcn_sched_barrier(0);
                         }
                     }
                 } else {
@@ -4196,6 +4198,7 @@ __device__ __forceinline__ void hix2_qsa_prefill_bm16_rdna2_pass(
                                 static_cast<float>(idot), p_dn, o_acc[p][d_grp][d_sub]);
                             v0 = v0_next;
                             v1 = v1_next;
+                            if ((d_i & 1u) == 1u) __builtin_amdgcn_sched_barrier(0);
                         }
                     }
                 }
@@ -4477,7 +4480,11 @@ __device__ __forceinline__ void hix2_qsa_prefill_bm16_rdna2_p1(
             G_CPTR(uint8_t) kv_bytes = reinterpret_cast<G_CPTR(uint8_t)>(pm.kv_pool_va);
             const bool r0_ok = (slot_q * 2u < active_rows);
             const bool r1_ok = (slot_q * 2u + 1u < active_rows);
+#if defined(HIX2_RDNA1)
+            const uint32_t use_kv_slc = 1u;
+#else
             const uint32_t use_kv_slc = (gridDim.x <= 1u) ? 1u : 0u;
+#endif
             uint4 qf00 = make_uint4(0u, 0u, 0u, 0u);
             uint4 qf01 = make_uint4(0u, 0u, 0u, 0u);
             uint4 qf10 = make_uint4(0u, 0u, 0u, 0u);
@@ -4678,7 +4685,11 @@ __device__ __forceinline__ void hix2_qsa_prefill_bm16_rdna2_p1(
             const uint32_t d8_vp = t_vp & 31u;
             const uint32_t ka0 = 2u * m_vp;
             const uint32_t kb0 = ka0 + 1u;
+#if defined(HIX2_RDNA1)
+            const uint32_t use_kv_slc_v = 1u;
+#else
             const uint32_t use_kv_slc_v = (gridDim.x <= 1u) ? 1u : 0u;
+#endif
             G_CPTR(uint8_t) kv_bytes_v = reinterpret_cast<G_CPTR(uint8_t)>(pm.kv_pool_va);
             if (ka0 < tile_n) {
                 G_CPTR(uint4) vp0 = reinterpret_cast<G_CPTR(uint4)>(
@@ -4780,7 +4791,11 @@ __device__ __forceinline__ void hix2_qsa_prefill_bm16_rdna2_p1(
             const uint32_t half16_p = kg_p & 1u;
             const uint32_t rr_p = slot_p * 2u + half16_p;
             G_CPTR(uint8_t) kv_bytes = reinterpret_cast<G_CPTR(uint8_t)>(pm.kv_pool_va);
+#if defined(HIX2_RDNA1)
+            const uint32_t use_kv_slc_v = 1u;
+#else
             const uint32_t use_kv_slc_v = (gridDim.x <= 1u) ? 1u : 0u;
+#endif
             uint4 va = va_pref_f16;
             uint4 vb = vb_pref_f16;
             #pragma nounroll

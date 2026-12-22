@@ -15,6 +15,9 @@ pub const Hi2V5Kernels = struct {
     gemv_a8: hal.KernelDesc,
     gemm_a8: hal.KernelDesc,
     gemm_a8_splitk: hal.KernelDesc,
+    gemm_a8_bm64: hal.KernelDesc,
+    gemm_a8_bm64_bn128: hal.KernelDesc,
+    gemm_a8_bm64_bn128_splitk: hal.KernelDesc,
     splitk_reduce: hal.KernelDesc,
     sort_tiles_prefill: hal.KernelDesc,
     batch_copy_u32: hal.KernelDesc,
@@ -36,6 +39,9 @@ pub fn loadHi2V5Kernels(
         .gemv_a8 = try device.getKernel(v5_mod, "hix2_v5_gemv_a8"),
         .gemm_a8 = try device.getKernel(v5_mod, "hix2_v5_gemm_a8"),
         .gemm_a8_splitk = try device.getKernel(v5_mod, "hix2_v5_gemm_a8_splitk"),
+        .gemm_a8_bm64 = try device.getKernel(v5_mod, "hix2_v5_gemm_a8_bm64"),
+        .gemm_a8_bm64_bn128 = try device.getKernel(v5_mod, "hix2_v5_gemm_a8_bm64_bn128"),
+        .gemm_a8_bm64_bn128_splitk = try device.getKernel(v5_mod, "hix2_v5_gemm_a8_bm64_bn128_splitk"),
         .splitk_reduce = try device.getKernel(v5_mod, "hix2_v5_splitk_reduce"),
         .sort_tiles_prefill = try device.getKernel(pa8_mod, "hix2_moe_sort_tiles_prefill"),
         .batch_copy_u32 = try device.getKernel(common_mod, "hix2_batch_copy_u32"),
@@ -999,6 +1005,235 @@ pub fn runTestHi2V5(
     try runDenseV5Case(allocator, device, q, sig, k, &arena, 288, 512, 32, 128, 1, &mixed_pat, false, false, false, true, 0, null, "gemm_partial_r288", out);
     try runRoutedMoeV5Case(allocator, device, q, sig, k, &arena, 16, 8, 256, 1024, 2048, 8, 1, &i4_pat, true, "gemm_routed_e256_w13", out);
     try runRoutedMoeV5Case(allocator, device, q, sig, k, &arena, 8, 8, 512, 512, 512, 8, 1, &mixed_pat, true, "gemm_routed_e512_w13", out);
+
+    // 5. bm64_bn128 parity & microbench vs bm64
+    {
+        const saved_bn = arena.mark();
+        defer arena.reset(saved_bn);
+        const bm_cases = [_]struct { m: u32, r: u32, k_cols: u32, pat: []const u8, lbl: []const u8 }{
+            .{ .m = 1792, .r = 2560, .k_cols = 2560, .pat = &plain8_pat, .lbl = "v5_dense_plain8_m1792" },
+            .{ .m = 1792, .r = 2560, .k_cols = 2560, .pat = &mixed_pat, .lbl = "v5_dense_mixed_m1792" },
+            .{ .m = 288, .r = 288, .k_cols = 512, .pat = &mixed_pat, .lbl = "v5_dense_tail_r288" },
+        };
+        for (bm_cases) |bc| {
+            arena.reset(saved_bn);
+            var mat = try makeSynthMatrix(allocator, bc.r, bc.k_cols, 128, 1, bc.pat, false, false, 128, 256, 0xBEEF0001 ^ bc.r);
+            defer mat.deinit();
+            const c_dev = try arena.allocUpload(device, std.mem.sliceAsBytes(mat.rep.kfirst_codes), 256);
+            const o_dev = try arena.allocUpload(device, std.mem.sliceAsBytes(mat.rep.kfirst_block_off), 128);
+            const nb_dev = try arena.allocUpload(device, mat.rep.block_nbits, 128);
+            const rs_dev = try arena.allocUpload(device, std.mem.sliceAsBytes(mat.rep.row_scale), 128);
+            const desc_h = [_]abi.Hix2Hi2V5Desc{mat.rep.toDesc(.{
+                .codes_va = c_dev.va,
+                .block_off_va = o_dev.va,
+                .block_nbits_va = nb_dev.va,
+                .row_scale_va = rs_dev.va,
+                .inv_col_scale_va = 0,
+            })};
+            const desc_d = try arena.allocUpload(device, std.mem.sliceAsBytes(&desc_h), 128);
+            const x_i8 = try arena.alloc(@as(usize, bc.m) * bc.k_cols, 256);
+            const x_sc = try arena.alloc(@as(usize, bc.m) * 4, 128);
+            const x_f16_buf = try allocator.alloc(u16, @as(usize, bc.m) * bc.k_cols);
+            defer allocator.free(x_f16_buf);
+            var rng: u32 = 0x1234_5678;
+            for (x_f16_buf) |*v| {
+                const f: f16 = @floatFromInt(@as(i32, @intCast(xs32(&rng) % 7)) - 3);
+                v.* = @bitCast(f);
+            }
+            const x_f16_d = try arena.allocUpload(device, std.mem.sliceAsBytes(x_f16_buf), 256);
+            const fq = abi.Hix2FwhtQuantI8Args{
+                .x_va = x_f16_d.va,
+                .inv_col_scale_va = 0,
+                .experts_desc_va = 0,
+                .router_ids_va = 0,
+                .out_i8_va = x_i8.va,
+                .out_sc_va = x_sc.va,
+                .n_rows = bc.m,
+                .x_src_div = 1,
+                .expert_mod = 1,
+                .k_cols = bc.k_cols,
+                .rot_in = 128,
+                .swiglu_mode = abi.HIX2_ACT_SWIGLU_NONE,
+                .gate_cap = 0,
+                .up_cap = 0,
+                .col_off = 0,
+                .seed = abi.HIX2_SEED_COL,
+            };
+            try device.submitKernel(q, k.fwht_quant_i8, .{ bc.m, 1, 1 }, .{ 256, 1, 1 }, 0, std.mem.asBytes(&fq), sig);
+            try device.waitSignal(q, sig, 5_000_000_000);
+
+            const out_ref = try arena.alloc(@as(usize, bc.m) * bc.r * 2, 256);
+            const out_new = try arena.alloc(@as(usize, bc.m) * bc.r * 2, 256);
+            const ga_ref = dense_gemm.makeV5GemmArgs(x_i8.va, x_sc.va, 0, 0, 0, desc_d.va, out_ref.va, bc.m, 1, bc.r, 1, false, 1);
+            const ga_new = dense_gemm.makeV5GemmArgs(x_i8.va, x_sc.va, 0, 0, 0, desc_d.va, out_new.va, bc.m, 1, bc.r, 1, false, 1);
+            const gx_64 = (bc.m + 63) / 64;
+            const gy_64 = (((bc.r + 63) / 64) + 3) / 4;
+            const gx_bn = (bc.r + 127) / 128;
+
+            try device.submitKernel(q, k.gemm_a8_bm64, .{ gx_64, gy_64, 1 }, .{ 128, 1, 1 }, 0, std.mem.asBytes(&ga_ref), sig);
+            try device.waitSignal(q, sig, 5_000_000_000);
+            try device.submitKernel(q, k.gemm_a8_bm64_bn128, .{ gx_bn, gx_64, 1 }, .{ 256, 1, 1 }, 0, std.mem.asBytes(&ga_new), sig);
+            try device.waitSignal(q, sig, 5_000_000_000);
+
+            const got_ref = try allocator.alloc(u16, @as(usize, bc.m) * bc.r);
+            defer allocator.free(got_ref);
+            const got_new = try allocator.alloc(u16, @as(usize, bc.m) * bc.r);
+            defer allocator.free(got_new);
+            try arena.copyOut(device, std.mem.sliceAsBytes(got_ref), out_ref);
+            try arena.copyOut(device, std.mem.sliceAsBytes(got_new), out_new);
+            const diff = relL2F16(got_new, got_ref);
+            if (diff.rel_l2 > 1e-4) {
+                try out.print("[FAIL] {s} bn128 parity: rel_l2={e:.3} max_abs={e:.3}\n", .{ bc.lbl, diff.rel_l2, diff.max_abs });
+                return error.VerificationFailed;
+            }
+            if (bc.m >= 1024) {
+                const ops = 2.0 * @as(f64, @floatFromInt(bc.m)) * @as(f64, @floatFromInt(bc.r)) * @as(f64, @floatFromInt(bc.k_cols));
+                for (0..4) |_| {
+                    try device.submitKernel(q, k.gemm_a8_bm64, .{ gx_64, gy_64, 1 }, .{ 128, 1, 1 }, 0, std.mem.asBytes(&ga_ref), null);
+                    try device.submitKernel(q, k.gemm_a8_bm64_bn128, .{ gx_bn, gx_64, 1 }, .{ 256, 1, 1 }, 0, std.mem.asBytes(&ga_new), sig);
+                    try device.waitSignal(q, sig, 5_000_000_000);
+                }
+                const t0_r = nowNs();
+                for (0..16) |bi| try device.submitKernel(q, k.gemm_a8_bm64, .{ gx_64, gy_64, 1 }, .{ 128, 1, 1 }, 0, std.mem.asBytes(&ga_ref), if (bi == 15) sig else null);
+                try device.waitSignal(q, sig, 5_000_000_000);
+                const us_r = @as(f64, @floatFromInt(nowNs() - t0_r)) / 16000.0;
+                const t0_n = nowNs();
+                for (0..16) |bi| try device.submitKernel(q, k.gemm_a8_bm64_bn128, .{ gx_bn, gx_64, 1 }, .{ 256, 1, 1 }, 0, std.mem.asBytes(&ga_new), if (bi == 15) sig else null);
+                try device.waitSignal(q, sig, 5_000_000_000);
+                const us_n = @as(f64, @floatFromInt(nowNs() - t0_n)) / 16000.0;
+                try out.print("[BENCH] {s}: bm64={d:.2} us ({d:.2} TOP/s) -> bm64_bn128={d:.2} us ({d:.2} TOP/s, {d:.2}x) rel={e:.2}\n", .{
+                    bc.lbl, us_r, (ops / (us_r * 1e6)), us_n, (ops / (us_n * 1e6)), us_r / us_n, diff.rel_l2,
+                });
+            } else {
+                try out.print("[PASS] {s}_bn128_parity: rel_l2={e:.3}\n", .{ bc.lbl, diff.rel_l2 });
+            }
+        }
+        // Routed MoE E=256 parity & microbench: bm64 vs bm64_bn128 (w13: R=256, K=2560; w2: R=2560, K=128)
+        {
+            const n_exp: u32 = 256;
+            const m_tok: u32 = 1024;
+            const top_k: u32 = 8;
+            const pairs: u32 = m_tok * top_k;
+            const r_cases = [_]struct { r: u32, k_cols: u32, x_div: u32, lbl: []const u8 }{
+                .{ .r = 256, .k_cols = 2560, .x_div = 8, .lbl = "v5_moe_e256_w13" },
+                .{ .r = 2560, .k_cols = 128, .x_div = 1, .lbl = "v5_moe_e256_w2" },
+            };
+            for (r_cases) |rc| {
+                arena.reset(saved_bn);
+                const n_unique: usize = 8;
+                var mats: [n_unique]SynthV5Matrix = undefined;
+                var m_init: usize = 0;
+                defer for (0..m_init) |ui| mats[ui].deinit();
+                for (0..n_unique) |ui| {
+                    mats[ui] = try makeSynthMatrix(allocator, rc.r, rc.k_cols, 128, 1, &mixed_pat, false, false, 0, 0, 0x8100 ^ @as(u32, @intCast(ui)) *% 0x9E37);
+                    m_init += 1;
+                }
+                var reps: [n_unique]hi2_v5.RepackedV5Slice = undefined;
+                for (0..n_unique) |ui| reps[ui] = mats[ui].rep;
+                const blob = try hi2_v5.packHi2V5BlobFromSlices(allocator, &reps);
+                defer allocator.free(blob);
+                const blob_d = try arena.allocUpload(device, blob, 256);
+                var pdescs: [n_unique]abi.Hix2Hi2V5Desc = undefined;
+                try hi2_v5.fillV5DescsFromBlob(blob, blob_d.va, &pdescs);
+                const dfull = try allocator.alloc(abi.Hix2Hi2V5Desc, n_exp);
+                defer allocator.free(dfull);
+                for (0..n_exp) |e| dfull[e] = pdescs[e % n_unique];
+                const d_dev = try arena.allocUpload(device, std.mem.sliceAsBytes(dfull), 128);
+
+                const x_rows: u32 = if (rc.x_div > 1) pairs / rc.x_div else pairs;
+                const rids = try allocator.alloc(u32, pairs);
+                defer allocator.free(rids);
+                var rr: u32 = 0x55AA_1234 ^ rc.r;
+                for (rids) |*p| p.* = xs32(&rr) % n_exp;
+                const rids_d = try arena.allocUpload(device, std.mem.sliceAsBytes(rids), 128);
+                const sorted_d = try arena.alloc(@as(usize, pairs) * 4, 128);
+                const cta_d = try arena.alloc((@as(usize, n_exp) + pairs) * @sizeOf(abi.Hix2MoeCtaInfo), 128);
+                const ncta_d = try arena.alloc(64, 64);
+                const sa = abi.Hix2MoeSortTilesArgs{
+                    .router_ids_va = rids_d.va,
+                    .sorted_ids_va = sorted_d.va,
+                    .cta_info_va = cta_d.va,
+                    .num_ctas_va = ncta_d.va,
+                    .m_tokens = m_tok,
+                    .top_k = top_k,
+                    .expert_mod = n_exp,
+                    .tile_bm = 64,
+                };
+                try device.submitKernel(q, k.sort_tiles_prefill, .{ 1, 1, 1 }, .{ 256, 1, 1 }, 0, std.mem.asBytes(&sa), sig);
+                try device.waitSignal(q, sig, 5_000_000_000);
+                var nctas: [1]u32 = undefined;
+                try arena.copyOut(device, std.mem.sliceAsBytes(&nctas), ncta_d);
+
+                const x_f16_h = try allocator.alloc(u16, @as(usize, x_rows) * rc.k_cols);
+                defer allocator.free(x_f16_h);
+                fillRandF16(x_f16_h, 0x3366_99CC ^ rc.k_cols);
+                const x_f16_d = try arena.allocUpload(device, std.mem.sliceAsBytes(x_f16_h), 256);
+                const x_i8 = try arena.alloc(@as(usize, x_rows) * rc.k_cols, 256);
+                const x_sc = try arena.alloc(@as(usize, x_rows) * 4, 128);
+                const fq = abi.Hix2FwhtQuantI8Args{
+                    .x_va = x_f16_d.va,
+                    .inv_col_scale_va = 0,
+                    .experts_desc_va = 0,
+                    .router_ids_va = 0,
+                    .out_i8_va = x_i8.va,
+                    .out_sc_va = x_sc.va,
+                    .n_rows = x_rows,
+                    .x_src_div = 1,
+                    .expert_mod = 1,
+                    .k_cols = rc.k_cols,
+                    .rot_in = 128,
+                    .swiglu_mode = abi.HIX2_ACT_SWIGLU_NONE,
+                    .gate_cap = 0,
+                    .up_cap = 0,
+                    .col_off = 0,
+                    .seed = abi.HIX2_SEED_COL,
+                };
+                try device.submitKernel(q, k.fwht_quant_i8, .{ x_rows, 1, 1 }, .{ 256, 1, 1 }, 0, std.mem.asBytes(&fq), sig);
+                try device.waitSignal(q, sig, 5_000_000_000);
+
+                const out_ref = try arena.alloc(@as(usize, pairs) * rc.r * 2, 256);
+                const out_new = try arena.alloc(@as(usize, pairs) * rc.r * 2, 256);
+                const ga_ref = dense_gemm.makeV5GemmArgs(x_i8.va, x_sc.va, sorted_d.va, cta_d.va, ncta_d.va, d_dev.va, out_ref.va, pairs, rc.x_div, rc.r, n_exp, false, 1);
+                const ga_new = dense_gemm.makeV5GemmArgs(x_i8.va, x_sc.va, sorted_d.va, cta_d.va, ncta_d.va, d_dev.va, out_new.va, pairs, rc.x_div, rc.r, n_exp, false, 1);
+                const gy_64 = (((rc.r + 63) / 64) + 3) / 4;
+                const gx_bn = (rc.r + 127) / 128;
+
+                try device.submitKernel(q, k.gemm_a8_bm64, .{ nctas[0], gy_64, 1 }, .{ 128, 1, 1 }, 0, std.mem.asBytes(&ga_ref), sig);
+                try device.waitSignal(q, sig, 5_000_000_000);
+                try device.submitKernel(q, k.gemm_a8_bm64_bn128, .{ gx_bn, nctas[0], 1 }, .{ 256, 1, 1 }, 0, std.mem.asBytes(&ga_new), sig);
+                try device.waitSignal(q, sig, 5_000_000_000);
+
+                const got_ref = try allocator.alloc(u16, @as(usize, pairs) * rc.r);
+                defer allocator.free(got_ref);
+                const got_new = try allocator.alloc(u16, @as(usize, pairs) * rc.r);
+                defer allocator.free(got_new);
+                try arena.copyOut(device, std.mem.sliceAsBytes(got_ref), out_ref);
+                try arena.copyOut(device, std.mem.sliceAsBytes(got_new), out_new);
+                const diff = relL2F16(got_new, got_ref);
+                if (diff.rel_l2 > 1e-4) {
+                    try out.print("[FAIL] {s} bn128 parity: rel_l2={e:.3} max_abs={e:.3}\n", .{ rc.lbl, diff.rel_l2, diff.max_abs });
+                    return error.VerificationFailed;
+                }
+                const ops = 2.0 * @as(f64, @floatFromInt(pairs)) * @as(f64, @floatFromInt(rc.r)) * @as(f64, @floatFromInt(rc.k_cols));
+                for (0..3) |_| {
+                    try device.submitKernel(q, k.gemm_a8_bm64, .{ nctas[0], gy_64, 1 }, .{ 128, 1, 1 }, 0, std.mem.asBytes(&ga_ref), null);
+                    try device.submitKernel(q, k.gemm_a8_bm64_bn128, .{ gx_bn, nctas[0], 1 }, .{ 256, 1, 1 }, 0, std.mem.asBytes(&ga_new), sig);
+                    try device.waitSignal(q, sig, 5_000_000_000);
+                }
+                const t0_r = nowNs();
+                for (0..12) |bi| try device.submitKernel(q, k.gemm_a8_bm64, .{ nctas[0], gy_64, 1 }, .{ 128, 1, 1 }, 0, std.mem.asBytes(&ga_ref), if (bi == 11) sig else null);
+                try device.waitSignal(q, sig, 5_000_000_000);
+                const us_r = @as(f64, @floatFromInt(nowNs() - t0_r)) / 12000.0;
+                const t0_n = nowNs();
+                for (0..12) |bi| try device.submitKernel(q, k.gemm_a8_bm64_bn128, .{ gx_bn, nctas[0], 1 }, .{ 256, 1, 1 }, 0, std.mem.asBytes(&ga_new), if (bi == 11) sig else null);
+                try device.waitSignal(q, sig, 5_000_000_000);
+                const us_n = @as(f64, @floatFromInt(nowNs() - t0_n)) / 12000.0;
+                try out.print("[BENCH] {s} (ctas={d}): bm64={d:.2} us ({d:.2} TOP/s) -> bm64_bn128={d:.2} us ({d:.2} TOP/s, {d:.2}x) rel={e:.2}\n", .{
+                    rc.lbl, nctas[0], us_r, (ops / (us_r * 1e6)), us_n, (ops / (us_n * 1e6)), us_r / us_n, diff.rel_l2,
+                });
+            }
+        }
+    }
 
     try hi2_v6_test.runTestHi2V6Suite(allocator, io, device, q, sig, hsaco_dir, k, &arena, out);
     try out.flush();

@@ -2086,25 +2086,41 @@ __device__ __forceinline__ void hix2_qwen4_gdn_chunk_scan_impl(Hix2Qwen4GdnChunk
         const uint32_t c_start = c * BT;
         const uint32_t c_len = ((M - c_start) < BT) ? (M - c_start) : BT;
 
-        uint4 w_tmp[kLoadRows];
-        uint4 q_tmp[kLoadRows];
-        #pragma unroll
-        for (uint32_t b = 0u; b < kLoadRows; ++b) {
-            const uint32_t t = lt0 + b * 8u;
-            if (t < c_len) {
-                const uint32_t row_off = (c_start + t) * 64u + lkw4;
-                w_tmp[b] = *reinterpret_cast<G_CPTR(uint4)>(w_head_h2 + row_off);
-                q_tmp[b] = *reinterpret_cast<G_CPTR(uint4)>(qeff_head_h2 + row_off);
-            } else {
-                w_tmp[b] = make_uint4(0u, 0u, 0u, 0u);
-                q_tmp[b] = make_uint4(0u, 0u, 0u, 0u);
+        {
+            uint4 w_tmp[kLoadRows];
+            #pragma unroll
+            for (uint32_t b = 0u; b < kLoadRows; ++b) {
+                const uint32_t t = lt0 + b * 8u;
+                if (t < c_len) {
+                    const uint32_t row_off = (c_start + t) * 64u + lkw4;
+                    w_tmp[b] = *reinterpret_cast<G_CPTR(uint4)>(w_head_h2 + row_off);
+                } else {
+                    w_tmp[b] = make_uint4(0u, 0u, 0u, 0u);
+                }
+            }
+            #pragma unroll
+            for (uint32_t b = 0u; b < kLoadRows; ++b) {
+                const uint32_t t = lt0 + b * 8u;
+                *reinterpret_cast<uint4*>(&smem.s_w_h2[t][lkw4]) = w_tmp[b];
             }
         }
-        #pragma unroll
-        for (uint32_t b = 0u; b < kLoadRows; ++b) {
-            const uint32_t t = lt0 + b * 8u;
-            *reinterpret_cast<uint4*>(&smem.s_w_h2[t][lkw4]) = w_tmp[b];
-            *reinterpret_cast<uint4*>(&smem.s_qeff_h2[t][lkw4]) = q_tmp[b];
+        {
+            uint4 q_tmp[kLoadRows];
+            #pragma unroll
+            for (uint32_t b = 0u; b < kLoadRows; ++b) {
+                const uint32_t t = lt0 + b * 8u;
+                if (t < c_len) {
+                    const uint32_t row_off = (c_start + t) * 64u + lkw4;
+                    q_tmp[b] = *reinterpret_cast<G_CPTR(uint4)>(qeff_head_h2 + row_off);
+                } else {
+                    q_tmp[b] = make_uint4(0u, 0u, 0u, 0u);
+                }
+            }
+            #pragma unroll
+            for (uint32_t b = 0u; b < kLoadRows; ++b) {
+                const uint32_t t = lt0 + b * 8u;
+                *reinterpret_cast<uint4*>(&smem.s_qeff_h2[t][lkw4]) = q_tmp[b];
+            }
         }
         __builtin_amdgcn_sched_barrier(0);
         const float ksc_t = (tid < BT && tid < c_len) ? kend_sc_head[c_start + tid] : 0.0f;

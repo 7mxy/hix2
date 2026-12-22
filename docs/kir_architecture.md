@@ -1,6 +1,6 @@
 # HIX2-KIR: Hardware-Aware Kernel Micro-IR & Template Architecture
 
-HIX2-KIR is a zero-dependency, build-time hardware-aware Micro-IR implemented in pure Zig (`tools/kir/`), header-only HIP template library (`kernels/hip/hix2_arch_spec.h`, `kernels/hip/hix2_kir_*.h`), and native Zig CU/cache runtime planner (`src/gpu/arch_spec.zig`) for AMD RDNA2/RDNA3/RDNA3.5/RDNA4 (`wave_size = 32`).
+HIX2-KIR is a zero-dependency, build-time hardware-aware Micro-IR implemented in pure Zig (`tools/kir/`), header-only HIP template library (`kernels/hip/hix2_arch_spec.h`, `kernels/hip/hix2_kir_*.h`), and native Zig CU/cache runtime planner (`src/gpu/arch_spec.zig`) for AMD RDNA1 (`gfx1011`, experimental)/RDNA2/RDNA3/RDNA3.5/RDNA4 (`wave_size = 32`).
 
 **Zero Python at runtime:** `tools/kir/` runs strictly ahead-of-time/build-time to solve tile schedules, emit deterministic C++/HIP/Zig artifacts, and audit `kir check-isa` constraint manifests. All runtime kernel selection and CU/cache scheduling execute in native Zig (`src/gpu/arch_spec.zig`) over precompiled `.hsaco` binaries.
 
@@ -9,7 +9,7 @@ HIX2-KIR is a zero-dependency, build-time hardware-aware Micro-IR implemented in
 ## 1. Three-Layer Architecture
 
 ### Layer 1: Target Hardware Database (`tools/kir/targets.zig`)
-Single source of truth for 8 RDNA targets (`gfx1030`, `gfx1031`, `gfx1100`, `gfx1101`, `gfx1150`, `gfx1151`, `gfx1200`, `gfx1201`), encoding:
+Single source of truth for RDNA targets (`gfx1010`/`gfx1011`/`gfx1012` RDNA1 where `gfx1011` is experimentally silicon-verified on Navi 12 with `v_dot2_f32_f16` / `v_dot4_i32_i8`, `0` L3 / `4 MiB` L2, `512 B` LDS granule, and `20` waves/SIMD, plus `gfx1030`–`gfx1201`), encoding:
 - **Execution & Register File:** `wave_size=32`, `simds_per_cu=2`, `vgprs_per_simd` (`1024` vs `1536`), `vgpr_granule` (`16` vs `24`), `max_waves_per_simd=16`
 - **Scratchpad & Cache Hierarchy:** `lds_per_cu_bytes=65536`, `lds_banks=32`, `l0_kb` (`16`/`32`), `l1_kb` (`128`/`256`), `l2_mb` (`2`..`8`), `l3_infinity_cache_mb` (`0`..`128`), `cache_line_bytes=128`
 - **Compute Capabilities:** `has_dot4_i8`, `has_dot2_f16`, `has_wmma_f16`, `has_wmma_bf16`, `has_wmma_i8`, `has_wmma_i4`, `wmma_mnk` (`16x16x16` on RDNA3/3.5/4)
@@ -22,7 +22,7 @@ Emits:
 - `planner.zig`: Typed definitions (`targets.TargetSpec`, `TileProblem`, `QuantDecoderSpec`, `CachePolicy`, `EpilogueOp`, `EpilogueDAG`, `IsaConstraint`, `KernelSchedule`, `LdsLayout`).
   - **LDS Layout & Bank-Conflict Solver:** Enforces 32-bank conflict-free XOR swizzle (`PAD == 0`, `CPR in {2,4,8}`, `TX % 8 == 0`, `TY % 8 == 0`) or non-32-bank-multiple padding, plus double-buffering occupancy constraint `2 * stage_bytes <= lds_per_cu_bytes / min_blocks`.
   - **VGPR & Occupancy Solver:** Estimates accumulator, prefetch (`raw_buffer_load_b128`), fragment, epilogue, and quant-decoder VGPRs, rounds to `vgpr_granule` (`16` or `24`), and solves `waves_per_simd` and safe `__launch_bounds__`.
-  - **Auto MMA Selection:** Routes FP16/INT8 GEMM tiles to `v_wmma_f32_16x16x16_f16` / `v_wmma_i32_16x16x16_iu8` on RDNA3/4 and `v_dot2_f32_f16` / `v_dot4_i32_i8` on RDNA2.
+  - **Auto MMA Selection:** Routes FP16/INT8 GEMM tiles to `v_wmma_f32_16x16x16_f16` / `v_wmma_i32_16x16x16_iu8` on RDNA3/4 and `v_dot2_f32_f16` / `v_dot4_i32_i8` on RDNA1 (`gfx1011`)/RDNA2.
   - **L1/L2/L3 Cache Policy & ISA Manifest:** Plans `rast_m`, `use_slc`, `use_dlc`, CU-scaled Split-K (avoiding 4 KiB stride aliasing), and emits exact `kir check-isa` regex constraints.
 - `emit.zig`: Deterministic generator (`kir emit`) with `--check` drift verification and layout-agnostic CLI flags (`--root`, `--hip-dir`, `--common-dir`, `--zig-dir`).
 

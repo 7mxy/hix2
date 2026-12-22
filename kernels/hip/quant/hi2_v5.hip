@@ -1,5 +1,6 @@
 #include "hix2_abi.h"
 #include "hix2_kir_hi2_legacy.h"
+#include "hix2_hi2_v5_bn128.h"
 
 #if defined(__gfx1100__) || defined(__gfx1101__) || defined(__gfx1151__)
 #pragma clang diagnostic push

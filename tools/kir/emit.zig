@@ -908,6 +908,16 @@ pub fn emitHi2V5GemmHip(allocator: std.mem.Allocator) ![]u8 {
     try appendV5GemmWrapper(&buf, allocator, "hix2_v5_gemm_a8_bm64_splitk", "128, 1", "true", 64);
 
     try buf.appendSlice(allocator,
+        \\extern "C" __global__ __launch_bounds__(256, 2)
+        \\void hix2_v5_gemm_a8_bm64_bn128(Hix2V5GemmA8Args args) {
+        \\    hix2_kir::kir_hi2_v5_gemm_bm64_bn128_run<false>(args);
+        \\}
+        \\
+        \\extern "C" __global__ __launch_bounds__(256, 2)
+        \\void hix2_v5_gemm_a8_bm64_bn128_splitk(Hix2V5GemmA8Args args) {
+        \\    hix2_kir::kir_hi2_v5_gemm_bm64_bn128_run<true>(args);
+        \\}
+        \\
         \\extern "C" __global__ __launch_bounds__(256)
         \\void hix2_v5_splitk_reduce(Hix2V5SplitKReduceArgs args) {
         \\    hix2_kir::kir_splitk_reduce_impl<Hix2V5SplitKReduceArgs, true, false>(args);
@@ -1474,7 +1484,7 @@ pub fn emitMxfpGemmHip(allocator: std.mem.Allocator) ![]u8 {
         \\    hix2_kir::kir_mxfp4_gemm_impl<false>(args);
         \\}
         \\
-        \\extern "C" __global__ __launch_bounds__(128, 2)
+        \\extern "C" __global__ __launch_bounds__(128, 4)
         \\void hix2_mxfp4_w4a8_gemm(Hix2Mxfp4GemmArgs args) {
         \\    hix2_kir::kir_mxfp4_gemm_impl<true>(args);
         \\}

@@ -26,7 +26,7 @@ void hix2_mxfp4_gemm_f16(Hix2Mxfp4GemmArgs args) {
     hix2_kir::kir_mxfp4_gemm_impl<false>(args);
 }
 
-extern "C" __global__ __launch_bounds__(128, 2)
+extern "C" __global__ __launch_bounds__(128, 4)
 void hix2_mxfp4_w4a8_gemm(Hix2Mxfp4GemmArgs args) {
     hix2_kir::kir_mxfp4_gemm_impl<true>(args);
 }

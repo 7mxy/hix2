@@ -67,6 +67,8 @@ pub const PackVramInfo = struct {
     mc: model_config.ModelConfig,
     full_weights_bytes: u64,
     offloaded_weights_bytes: u64,
+    embed_bytes: u64 = 0,
+    hc_shard_savings_bytes: u64 = 0,
     min_moe_pool_bytes: u64 = 0,
     min_moe_pool_per_slot_bytes: u64 = 0,
     has_mtp: bool,
@@ -124,10 +126,22 @@ pub fn readPackVramInfoEx(
     } else 0;
     const min_moe_top_k: u64 = @max(@as(u64, 1), @min(@as(u64, @intCast(@max(mc.n_routed_experts, 1))), @as(u64, @intCast(mc.allocMoeTopk()))));
     const min_moe_pool_bytes: u64 = min_moe_pool_per_slot_bytes * min_moe_top_k;
+    const full_no_hc = types.computeWeightVramBytesTpEx(stream.entries, mc.n_routed_experts, false, w, sh.shard_qsa_kv, false) + vis_bytes + hc_i8_bytes;
+    const off_no_hc = types.computeWeightVramBytesTpEx(stream.entries, mc.n_routed_experts, true, w, sh.shard_qsa_kv, false) + vis_bytes + hc_i8_bytes;
+    const sh_hc = try types.Qwen4ShardingPlan.initWithOptions(&mc, w, 0, .{
+        .allow_hc_shard = true,
+        .allow_moe_ep = false,
+    });
+    const hc_shard_savings: u64 = if (sh_hc.hc_sharded) blk_hs: {
+        const full_hc = types.computeWeightVramBytesTpEx(stream.entries, mc.n_routed_experts, false, w, sh_hc.shard_qsa_kv, true) + vis_bytes + computeHcI8Overhead(&mc, sh_hc);
+        break :blk_hs full_no_hc -| full_hc;
+    } else 0;
     return .{
         .mc = mc,
-        .full_weights_bytes = types.computeWeightVramBytesTpEx(stream.entries, mc.n_routed_experts, false, w, sh.shard_qsa_kv, false) + vis_bytes + hc_i8_bytes,
-        .offloaded_weights_bytes = types.computeWeightVramBytesTpEx(stream.entries, mc.n_routed_experts, true, w, sh.shard_qsa_kv, false) + vis_bytes + hc_i8_bytes,
+        .full_weights_bytes = full_no_hc,
+        .offloaded_weights_bytes = off_no_hc,
+        .embed_bytes = types.computeEmbedVramBytes(stream.entries),
+        .hc_shard_savings_bytes = hc_shard_savings,
         .min_moe_pool_bytes = min_moe_pool_bytes,
         .min_moe_pool_per_slot_bytes = min_moe_pool_per_slot_bytes,
         .has_mtp = stream.getEntry("mtp.fc_embedding") != null,
@@ -1119,6 +1133,8 @@ pub const Qwen4Weights = struct {
     weights_arena: arena_mod.VramArena,
     is_real_weights: bool,
     has_vision: bool = false,
+    host_embed: bool = false,
+    host_embed_buf: ?hal.GpuBuf = null,
     mtp: ?types.Qwen4MtpWeights = null,
 
     embed_row_i8: arena_mod.VramSlice,
@@ -2905,6 +2921,8 @@ pub const Qwen4Weights = struct {
         const is_rdna1 = (gfx_tgt >= 100100 and gfx_tgt < 100300);
         const allow_hc_shard = if (std.c.getenv("HIX2_QWEN4_HC_SHARD")) |raw|
             !std.mem.eql(u8, std.mem.sliceTo(raw, 0), "0")
+        else if (cfg.hc_sharded_opt) |hs|
+            hs
         else
             (offload_moe and !is_rdna1);
         const allow_moe_ep = (!offload_moe) and types.Qwen4ShardingPlan.resolveAllowMoeEp(&mc, tp_world);
@@ -2980,9 +2998,11 @@ pub const Qwen4Weights = struct {
         const load_mtp = (cfg.speculator_mode == .auto or cfg.speculator_mode == .mtp) and
             (cfg.mtp_model_path != null or has_mtp_pack);
 
-        const vram_bytes = types.computeWeightVramBytesTpEx(stream.entries, mc.n_routed_experts, offload_moe, tp_world, sh.shard_qsa_kv, sh.hc_sharded) +
+        const embed_vram_bytes: usize = if (cfg.host_embed) @intCast(types.computeEmbedVramBytes(stream.entries)) else 0;
+        const base_vram_bytes = types.computeWeightVramBytesTpEx(stream.entries, mc.n_routed_experts, offload_moe, tp_world, sh.shard_qsa_kv, sh.hc_sharded) +
             computeHcI8Overhead(&mc, sh) +
             (if (load_mtp) types.Qwen4MtpWeights.computeWeightVramBytes(&mc, tp_world) + 64 * 1024 else 0);
+        const vram_bytes = base_vram_bytes -| embed_vram_bytes;
 
         var weights_arena = try arena_mod.VramArena.init(device, dev_idx, vram_bytes, mem_kind);
         errdefer weights_arena.deinit(device);
@@ -3018,6 +3038,7 @@ pub const Qwen4Weights = struct {
             .ple_total_bytes = ple_total_bytes,
             .weights_arena = weights_arena,
             .is_real_weights = num_layers >= 40,
+            .host_embed = cfg.host_embed,
             .embed_row_i8 = undefined,
             .embed_row_scale = undefined,
             .final_hc_norm = undefined,
@@ -3073,8 +3094,28 @@ pub const Qwen4Weights = struct {
         }
 
         const t_emb0 = util.nowNs();
-        self.embed_row_i8 = try self.uploadEntry("embed.row_i8");
-        self.embed_row_scale = try self.uploadEntry("embed.row_scale");
+        if (cfg.host_embed) {
+            const v_i8 = try self.readPackView("embed.row_i8");
+            defer v_i8.deinit(self.allocator);
+            const v_sc = try self.readPackView("embed.row_scale");
+            defer v_sc.deinit(self.allocator);
+            const i8_aligned = std.mem.alignForward(usize, @max(v_i8.bytes.len, 64), 128);
+            const total_host = std.mem.alignForward(usize, i8_aligned + @max(v_sc.bytes.len, 64), 4096);
+            const hbuf = try self.device.allocMem(self.dev_idx, total_host, .host_pinned);
+            errdefer self.device.freeMem(hbuf);
+            try self.device.copyH2D(hbuf, 0, v_i8.bytes);
+            try self.device.copyH2D(hbuf, i8_aligned, v_sc.bytes);
+            self.host_embed_buf = hbuf;
+            self.embed_row_i8 = .{ .va = hbuf.va, .offset = 0, .size = v_i8.bytes.len };
+            self.embed_row_scale = .{ .va = hbuf.va + i8_aligned, .offset = i8_aligned, .size = v_sc.bytes.len };
+        } else {
+            self.embed_row_i8 = try self.uploadEntry("embed.row_i8");
+            self.embed_row_scale = try self.uploadEntry("embed.row_scale");
+        }
+        errdefer if (self.host_embed_buf) |hb| {
+            self.device.freeMem(hb);
+            self.host_embed_buf = null;
+        };
         self.final_hc_norm = try self.uploadEntry("final_hc.norm");
         self.final_hc_down = (try self.uploadHcProjectionWithI8(.down, "final_hc.down", false)).f16_slice;
         self.final_hc_up = (try self.uploadHcProjectionWithI8(.up, "final_hc.up", false)).f16_slice;
@@ -3619,6 +3660,10 @@ pub const Qwen4Weights = struct {
             }
         }
         self.allocator.free(self.layers);
+        if (self.host_embed_buf) |hb| {
+            self.device.freeMem(hb);
+            self.host_embed_buf = null;
+        }
         self.weights_arena.deinit(self.device);
         if (self.stream) |*s| s.deinit();
         if (self.owned_mmap) |mm| {

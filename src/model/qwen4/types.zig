@@ -166,6 +166,8 @@ pub const Qwen4EngineConfig = struct {
     moe_cpu_cold: bool = true,
     moe_cpu_promote_hits: u8 = 2,
     no_vision: bool = false,
+    host_embed: bool = false,
+    hc_sharded_opt: ?bool = null,
     enable_megakernel: bool = true,
     kv_blocks_per_layer: usize = 0,
     max_snapshots: usize = 16,
@@ -424,6 +426,8 @@ pub const Qwen4Kernels = struct {
     moe_sort_tiles_1cta: hal.KernelDesc,
     v5_gemm_a8_bm64: hal.KernelDesc,
     v5_gemm_a8_bm64_splitk: hal.KernelDesc,
+    v5_gemm_a8_bm64_bn128: hal.KernelDesc,
+    v5_gemm_a8_bm64_bn128_splitk: hal.KernelDesc,
     moe_unrot_swiglu_fwht_i8: hal.KernelDesc,
     moe_unrot_swiglu_fwht_v6_i8: hal.KernelDesc,
     cpu_tail_merge: hal.KernelDesc,
@@ -936,6 +940,8 @@ pub fn loadQwen4KernelsForDevEx(
         .moe_sort_tiles_1cta = try device.getKernel(moe_mod, "hix2_qwen4_moe_sort_tiles_1cta"),
         .v5_gemm_a8_bm64 = try device.getKernel(v5_mod, "hix2_v5_gemm_a8_bm64"),
         .v5_gemm_a8_bm64_splitk = try device.getKernel(v5_mod, "hix2_v5_gemm_a8_bm64_splitk"),
+        .v5_gemm_a8_bm64_bn128 = try device.getKernel(v5_mod, "hix2_v5_gemm_a8_bm64_bn128"),
+        .v5_gemm_a8_bm64_bn128_splitk = try device.getKernel(v5_mod, "hix2_v5_gemm_a8_bm64_bn128_splitk"),
         .moe_unrot_swiglu_fwht_i8 = try device.getKernel(moe_mod, "hix2_qwen4_moe_unrot_swiglu_fwht_i8"),
         .moe_unrot_swiglu_fwht_v6_i8 = try device.getKernel(moe_mod, "hix2_qwen4_moe_unrot_swiglu_fwht_v6_i8"),
         .cpu_tail_merge = try device.getKernel(moe_mod, "hix2_qwen4_cpu_tail_merge_f16"),
@@ -1896,6 +1902,17 @@ pub fn isEntryShardedForTp(name: []const u8, shard_qsa_kv: bool) bool {
     return isEntryShardedForTpEx(name, shard_qsa_kv, true);
 }
 
+pub fn computeEmbedVramBytes(entries: []const hix2pack.Hix2PackEntry) u64 {
+    var embed_bytes: u64 = 0;
+    for (entries) |ent| {
+        if (std.mem.eql(u8, ent.name, "embed.row_i8") or std.mem.eql(u8, ent.name, "embed.row_scale")) {
+            const raw_len: usize = @intCast(ent.byte_len);
+            embed_bytes += std.mem.alignForward(usize, @max(raw_len, 64), 128) + 256;
+        }
+    }
+    return embed_bytes;
+}
+
 pub fn computeWeightVramBytesTp(
     entries: []const hix2pack.Hix2PackEntry,
     n_routed_experts: u32,
@@ -2481,6 +2498,23 @@ test "Qwen4ShardingPlan enforces 256-element K-block alignment for GGML TP>1" {
     try std.testing.expectEqual(@as(u32, 256), plan.inter_local);
     try std.testing.expectEqual(@as(u32, 768), plan.moe_w2_k_lo);
     try std.testing.expectEqual(@as(u32, 256), plan.sh_inter_local);
+}
+
+test "computeEmbedVramBytes matches embed contribution in computeWeightVramBytesTpEx" {
+    var emb_i8_name = "embed.row_i8".*;
+    var emb_sc_name = "embed.row_scale".*;
+    var norm_name = "final_hc.norm".*;
+    const entries_with_emb = [_]hix2pack.Hix2PackEntry{
+        .{ .name = &emb_i8_name, .dtype = .i8, .ndim = 2, .shape = .{ 248320, 2048, 0, 0, 0, 0, 0, 0 }, .data_offset = 0, .byte_len = 248320 * 2048 },
+        .{ .name = &emb_sc_name, .dtype = .f16, .ndim = 1, .shape = .{ 248320, 0, 0, 0, 0, 0, 0, 0 }, .data_offset = 0, .byte_len = 248320 * 2 },
+        .{ .name = &norm_name, .dtype = .f16, .ndim = 1, .shape = .{ 2048, 0, 0, 0, 0, 0, 0, 0 }, .data_offset = 0, .byte_len = 2048 * 2 },
+    };
+    const entries_no_emb = [_]hix2pack.Hix2PackEntry{entries_with_emb[2]};
+    const emb_b = computeEmbedVramBytes(&entries_with_emb);
+    const full_b = computeWeightVramBytesTpEx(&entries_with_emb, 256, false, 4, true, false);
+    const no_emb_b = computeWeightVramBytesTpEx(&entries_no_emb, 256, false, 4, true, false);
+    try std.testing.expect(emb_b > 480 * 1024 * 1024);
+    try std.testing.expectEqual(no_emb_b + emb_b, full_b);
 }
 
 test "computeScratchSizesTp sizes MoE buffers for max(r, k_trained)" {

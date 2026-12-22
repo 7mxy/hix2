@@ -2,7 +2,7 @@
 
 Generated from AMD's official `specs/amdgpu_isa_rdna1.xml` (`ArchitectureId=5`, Schema `1.1.1`, Release `2026-02-20`) via `tools/query_isa.py --arch rdna1` (sections 1-2, matching `docs/RDNA2_ISA_QUICKREF.md`), plus hand-curated architecture/hardware notes (sections 3-6). Prose reference: `specs/rdna1-shader-instruction-set-architecture-25sep2020.pdf` ("RDNA 1.0" ISA, 268 pages).
 
-> **Critical caveat: AMD's RDNA 1 XML/PDF describe the gfx1010 (Navi 10) baseline only.** They contain **no `V_DOT*` instructions** (the RDNA 2 XML has **9** more instructions than RDNA 1 for dot products — out of 17 total RDNA 2 additions: `V_DOT2C_F32_F16`, `V_DOT4C_I32_I8`, `V_DOT2_F32_F16`, `V_DOT2_I32_I16`, `V_DOT2_U32_U16`, `V_DOT4_I32_I8`, `V_DOT4_U32_U8`, `V_DOT8_I32_I4`, `V_DOT8_U32_U4`, plus the gfx1030 extras below). The Navi 12 (`gfx1011`) and Navi 14 (`gfx1012`) dot-product availability comes from LLVM's AMDGPU backend feature sets (`FeatureISAVersion10_1_1/2` in `llvm/lib/Target/AMDGPU/GCNFeatures.td`), not from an AMD ISA document. Treat the dot rows for gfx1011/1012 as **LLVM-asserted, not AMD-document-verified and not hardware-tested by us**.
+> **Critical caveat: AMD's RDNA 1 XML/PDF describe the gfx1010 (Navi 10) baseline only.** They contain **no `V_DOT*` instructions** (the RDNA 2 XML has **9** more instructions than RDNA 1 for dot products — out of 17 total RDNA 2 additions: `V_DOT2C_F32_F16`, `V_DOT4C_I32_I8`, `V_DOT2_F32_F16`, `V_DOT2_I32_I16`, `V_DOT2_U32_U16`, `V_DOT4_I32_I8`, `V_DOT4_U32_U8`, `V_DOT8_I32_I4`, `V_DOT8_U32_U4`, plus the gfx1030 extras below). The Navi 12 (`gfx1011`) and Navi 14 (`gfx1012`) dot-product availability comes from LLVM's AMDGPU backend feature sets (`FeatureISAVersion10_1_1/2` in `llvm/lib/Target/AMDGPU/GCNFeatures.td`), not from an AMD ISA document. On **`gfx1011` (Navi 12 / Radeon Pro V520 / BC-160)**, `v_dot2_f32_f16` and `v_dot4_i32_i8` (and the absence of `v_dot8_i32_i4`) are **hardware-verified on live silicon**; `gfx1010` and `gfx1012` remain unverified by us.
 
 ## 1. Core `hix2` Instructions (RDNA 1 XML)
 
@@ -260,8 +260,8 @@ Sources are web listings (not AMD documents); **unverified numbers are marked.**
 | Kernel driver | `amdgpu` + KFD; gfx10.1 uses mmhub v2.0 / GFX10 UTCL2 like gfx1030 | by architecture, untested |
 | hix2 constraints | `gfx1011` has HBM2 (higher bandwidth, lower capacity); PCIe P2P/BAR and VRAM sizing differ from V620 (32 GB GDDR6). Never use `gfx1030` code objects; add a `-mcpu=gfx1011` build target and a gfx101x hazard review before enabling | design note |
 
-### Suggested next steps (not done here)
-1. Verify on real gfx1011 hardware: assemble `v_dot2_f32_f16`/`v_dot4_i32_i8` with `clang -mcpu=gfx1011` and `llvm-mc`, then run a probe kernel.
+### Suggested next steps (remaining)
+1. *(Done on `gfx1011`)* Assembled and executed `v_dot2_f32_f16` and `v_dot4_i32_i8` on live Navi 12 (`gfx1011` V520/BC-160) silicon with exact results; `gfx1010` and `gfx1012` remain unverified.
 2. Pull `GCNHazardRecognizer.cpp` gfx10.1 hazard rules and add exact NOP counts to section 4.
 
 ## 6. VCN (Video Core Next) and Cache Hierarchy (BC-160 / Navi 12 vs V620)
@@ -284,6 +284,6 @@ VCN is a fixed-function block outside the shader ISA (no relation to `hix2` comp
 | **Infinity Cache / L3** | **None** (no column/entry for RDNA 1; Infinity Cache debuts in RDNA 2) | **128 MiB** |
 | LDS | 128 KiB per WGP | 128 KiB per WGP |
 
-Source: [ROCm GPU architecture specs](https://rocm.docs.amd.com/en/docs-7.0.0/reference/gpu-arch-specs.html) (rows gfx1012 and V620). **BC-160 / Navi 12 itself is not in that table**; I assume it matches Navi 10/14-class RDNA 1 (L2 4 MiB), but its exact L2 is unconfirmed. Confirm on hardware via `rocminfo` (cache sizes) or KFD `/sys/class/kfd/kfd/topology/nodes/*/caches`.
+Source: [ROCm GPU architecture specs](https://rocm.docs.amd.com/en/docs-7.0.0/reference/gpu-arch-specs.html) (rows gfx1012 and V620) and live KFD `/sys/class/kfd/kfd/topology/nodes/*/caches` checks on `4× gfx1011` (Navi 12 / Radeon Pro V520 / BC-160), which confirmed **36 CUs, 4 MiB L2, 0 L3 Infinity Cache, and 8 GiB HBM2** per GPU. (`gfx1010` and `gfx1012` remain unverified on live hardware here.)
 
 **Implication for hix2:** peak DRAM bandwidth is the same on both: ~512 GB/s (V520 HBM2, 2048-bit; V620 32 GB GDDR6, 256-bit, from memory, not re-checked against a source here). The gap is capacity (8 GB vs 32 GB) and the last-level cache: V620's 128 MiB Infinity Cache gives it higher *effective* bandwidth on working sets that fit in it (KV tiles, small expert weights), which gfx1011 does not get. HBM2 may still win on access-pattern efficiency and latency under scattered reads; measure rather than assume. Re-measure bandwidth-bound kernels on gfx1011.

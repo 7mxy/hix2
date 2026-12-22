@@ -826,9 +826,10 @@ pub fn computeQwen4MaxSlots(
     const non_kv_per_slot: u64 = est_per_slot_bytes -| full_kv_per_slot;
     const fitting_slots: usize = if (computeQwen4StreamSizing(mc, max_seq, kv_mode, tp_world, want_mtp, kv_resident_tokens, kv_host_tokens, user_max_active_seqs)) |ss| blk: {
         if (non_kv_per_slot > 0 and avail_state_vram >= ss.vram_bytes) {
-            break :blk @intCast((avail_state_vram -| ss.vram_bytes) / non_kv_per_slot);
+            const fit_u: usize = @intCast((avail_state_vram -| ss.vram_bytes) / non_kv_per_slot);
+            break :blk @max(@as(usize, 1), fit_u);
         }
-        break :blk q4_max_slots_cap;
+        break :blk @as(usize, 1);
     } else if (est_per_slot_bytes > 0) blk: {
         if (tp_world >= 2 and non_kv_per_slot > 0 and avail_state_vram >= full_kv_per_slot) {
             break :blk @intCast((avail_state_vram -| full_kv_per_slot) / non_kv_per_slot);
@@ -1295,33 +1296,126 @@ pub fn runQwen4ServeOrLoopback(opts: Qwen4ServeOpts, out: anytype) !void {
     const q4_per_tok_scratch: u64 = (q4_est_512.scratch_bytes -| q4_est_full.scratch_bytes) / 256;
     const q4_base_scratch: u64 = q4_est_full.scratch_bytes -| (256 * q4_per_tok_scratch);
     const q4_target_scratch: u64 = q4_base_scratch + @as(u64, q4_target_chunk) * q4_per_tok_scratch;
-    const off_weights = q4_est_off.weights_bytes;
-    const q4_stream_sizing = computeQwen4StreamSizing(
+    const base_off_weights = q4_est_off.weights_bytes;
+    var eff_kv_resident_tokens: u32 = if (c.kv_resident_tokens > 0)
+        c.kv_resident_tokens
+    else if (c.kv_host_tokens > 0 and qwen4_runner.weights.countLayerKinds(&pack_info.mc).qsa > 0)
+        16_384
+    else
+        0;
+    const q4_num_blocks_per_seq_est: usize = (q4_max_seq + 15) / 16 + 2;
+    const q4_kv_blk_bytes_est: u64 = qwen4_runner.weights.computeKvBytesPerBlockTp(&pack_info.mc, eff_kv_mode, c.tp_world, want_q4_mtp);
+    const q4_full_kv_est: u64 = @as(u64, q4_num_blocks_per_seq_est) * q4_kv_blk_bytes_est;
+    const q4_non_kv_est: u64 = q4_est_full.per_slot_bytes -| q4_full_kv_est;
+    const q4_init_stream = computeQwen4StreamSizing(
         &pack_info.mc,
         q4_max_seq,
         eff_kv_mode,
         c.tp_world,
         want_q4_mtp,
-        c.kv_resident_tokens,
+        eff_kv_resident_tokens,
         c.kv_host_tokens,
         c.max_active_seqs,
     );
-    const q4_num_blocks_per_seq_est: usize = (q4_max_seq + 15) / 16 + 2;
-    const q4_kv_blk_bytes_est: u64 = qwen4_runner.weights.computeKvBytesPerBlockTp(&pack_info.mc, eff_kv_mode, c.tp_world, want_q4_mtp);
-    const q4_full_kv_est: u64 = @as(u64, q4_num_blocks_per_seq_est) * q4_kv_blk_bytes_est;
-    const q4_non_kv_est: u64 = q4_est_full.per_slot_bytes -| q4_full_kv_est;
-    const fixed_overflow_state: u64 = if (q4_stream_sizing) |ss| ss.vram_bytes +| q4_non_kv_est else q4_est_full.per_slot_bytes;
-    const fixed_overhead = @max(q4_est_full.scratch_bytes, q4_target_scratch) +| fixed_overflow_state;
+    const init_fixed_overflow: u64 = if (q4_init_stream) |ss| ss.vram_bytes +| q4_non_kv_est else q4_est_full.per_slot_bytes;
+    const init_raw_fixed_ovh = @max(q4_est_full.scratch_bytes, q4_target_scratch) +| init_fixed_overflow;
     const min_moe_pool: u64 = @max(@as(u64, 512 * 1024 * 1024), min_moe_pool_bytes);
-    const full_threshold = q4_est_full.weights_bytes +| fixed_overhead;
-    const moe_threshold = off_weights +| fixed_overhead +| min_moe_pool;
-    const wait_target = if (explicit_moe_mb) |mb|
-        (if (mb > 0) off_weights +| fixed_overhead +| (@as(u64, mb) * 1024 * 1024) else full_threshold)
-    else if (off_weights < q4_est_full.weights_bytes)
-        @min(full_threshold, moe_threshold)
+    const probe_wait_full = if (c.host_embed_opt == @as(?bool, true))
+        (q4_est_full.weights_bytes -| pack_info.embed_bytes) +| init_raw_fixed_ovh
     else
-        full_threshold;
+        q4_est_full.weights_bytes +| init_raw_fixed_ovh;
+    const probe_wait_off = if (c.host_embed_opt == @as(?bool, true))
+        (base_off_weights -| pack_info.embed_bytes) +| init_raw_fixed_ovh +| min_moe_pool
+    else
+        base_off_weights +| init_raw_fixed_ovh +| min_moe_pool;
+    const wait_target = if (explicit_moe_mb) |mb|
+        (if (mb > 0) (if (c.host_embed_opt == @as(?bool, true)) (base_off_weights -| pack_info.embed_bytes) else base_off_weights) +| init_raw_fixed_ovh +| (@as(u64, mb) * 1024 * 1024) else probe_wait_full)
+    else if (base_off_weights < q4_est_full.weights_bytes)
+        @min(probe_wait_full, probe_wait_off)
+    else
+        probe_wait_full;
     const q4_avail_vram = computeMinAvailVram(c.io, c.allocator, c.topo, @intCast(c.tp_world), c.gpu_mem_util, wait_target);
+    const q4_hc_shard_override = qwen4HcShardOverride();
+    var q4_stream_sizing = q4_init_stream;
+    var fixed_overflow_state: u64 = init_fixed_overflow;
+    var placement = resolveQwen4PlacementPlan(.{
+        .avail_vram = q4_avail_vram,
+        .full_weights_bytes = q4_est_full.weights_bytes,
+        .offloaded_weights_bytes = base_off_weights,
+        .embed_bytes = pack_info.embed_bytes,
+        .hc_shard_savings_bytes = pack_info.hc_shard_savings_bytes,
+        .fixed_overflow_state = fixed_overflow_state,
+        .min_probe_scratch = q4_est_full.scratch_bytes,
+        .target_scratch = q4_target_scratch,
+        .base_scratch = q4_base_scratch,
+        .per_tok_scratch = q4_per_tok_scratch,
+        .target_chunk = q4_target_chunk,
+        .cu_count = q4_eff_cu_count,
+        .tp_world = c.tp_world,
+        .host_embed_opt = c.host_embed_opt,
+        .hc_shard_opt = q4_hc_shard_override,
+        .explicit_moe_mb = explicit_moe_mb,
+    });
+    // On tight VRAM (e.g. 8 GiB TP=4 at 262K), All-VRAM QSA KV forces MoE offload or OOM;
+    // auto-enable qsa_kvstream (16K resident ring + host mirror) when it unlocks full fit/residency.
+    if (eff_kv_resident_tokens == 0 and qwen4_runner.weights.countLayerKinds(&pack_info.mc).qsa > 0 and
+        placement.full_weights_bytes +| placement.fixed_overhead_bytes > q4_avail_vram)
+    {
+        const auto_res: u32 = 16_384;
+        if (computeQwen4StreamSizing(&pack_info.mc, q4_max_seq, eff_kv_mode, c.tp_world, want_q4_mtp, auto_res, c.kv_host_tokens, 1)) |ss_auto| {
+            const auto_ovh = ss_auto.vram_bytes +| q4_non_kv_est;
+            const auto_pl = resolveQwen4PlacementPlan(.{
+                .avail_vram = q4_avail_vram,
+                .full_weights_bytes = q4_est_full.weights_bytes,
+                .offloaded_weights_bytes = base_off_weights,
+                .embed_bytes = pack_info.embed_bytes,
+                .hc_shard_savings_bytes = pack_info.hc_shard_savings_bytes,
+                .fixed_overflow_state = auto_ovh,
+                .min_probe_scratch = q4_est_full.scratch_bytes,
+                .target_scratch = q4_target_scratch,
+                .base_scratch = q4_base_scratch,
+                .per_tok_scratch = q4_per_tok_scratch,
+                .target_chunk = q4_target_chunk,
+                .cu_count = q4_eff_cu_count,
+                .tp_world = c.tp_world,
+                .host_embed_opt = c.host_embed_opt,
+                .hc_shard_opt = q4_hc_shard_override,
+                .explicit_moe_mb = explicit_moe_mb,
+            });
+            if (auto_pl.full_weights_bytes +| auto_pl.fixed_overhead_bytes <= q4_avail_vram or auto_ovh < fixed_overflow_state) {
+                eff_kv_resident_tokens = auto_res;
+                q4_stream_sizing = computeQwen4StreamSizing(&pack_info.mc, q4_max_seq, eff_kv_mode, c.tp_world, want_q4_mtp, eff_kv_resident_tokens, c.kv_host_tokens, c.max_active_seqs);
+                fixed_overflow_state = (q4_stream_sizing orelse ss_auto).vram_bytes +| q4_non_kv_est;
+                placement = resolveQwen4PlacementPlan(.{
+                    .avail_vram = q4_avail_vram,
+                    .full_weights_bytes = q4_est_full.weights_bytes,
+                    .offloaded_weights_bytes = base_off_weights,
+                    .embed_bytes = pack_info.embed_bytes,
+                    .hc_shard_savings_bytes = pack_info.hc_shard_savings_bytes,
+                    .fixed_overflow_state = fixed_overflow_state,
+                    .min_probe_scratch = q4_est_full.scratch_bytes,
+                    .target_scratch = q4_target_scratch,
+                    .base_scratch = q4_base_scratch,
+                    .per_tok_scratch = q4_per_tok_scratch,
+                    .target_chunk = q4_target_chunk,
+                    .cu_count = q4_eff_cu_count,
+                    .tp_world = c.tp_world,
+                    .host_embed_opt = c.host_embed_opt,
+                    .hc_shard_opt = q4_hc_shard_override,
+                    .explicit_moe_mb = explicit_moe_mb,
+                });
+                try out.print("[hix2-serve] qwen4 auto-enabled qsa_kvstream (resident={d}tok kv_cache={s} ctx={d} TP={d})\n", .{
+                    eff_kv_resident_tokens,
+                    @tagName(eff_kv_mode),
+                    q4_max_seq,
+                    c.tp_world,
+                });
+            }
+        }
+    }
+    const full_w = placement.full_weights_bytes;
+    const off_weights = placement.offloaded_weights_bytes;
+    const fixed_overhead = placement.fixed_overhead_bytes;
     const per_rank_ram_mb = perRankRamBudgetMb(c.ram_budget_mb, c.tp_world);
     const q4_auto_pool_pct: u64 = if (std.c.getenv("HIX2_QWEN4_AUTO_POOL_PCT")) |raw|
         std.math.clamp(std.fmt.parseInt(u64, std.mem.sliceTo(raw, 0), 10) catch 85, 25, 95)
@@ -1330,9 +1424,9 @@ pub fn runQwen4ServeOrLoopback(opts: Qwen4ServeOpts, out: anytype) !void {
     else
         60;
     const offload_plan = if (explicit_moe_mb) |mb|
-        resolveExplicitMoeOffload(q4_avail_vram, q4_est_full.weights_bytes, off_weights, fixed_overhead, per_rank_ram_mb, mb)
+        resolveExplicitMoeOffload(q4_avail_vram, full_w, off_weights, fixed_overhead, per_rank_ram_mb, mb)
     else
-        resolveAutoOffloadExWithPct(q4_avail_vram, q4_est_full.weights_bytes, off_weights, fixed_overhead, per_rank_ram_mb, min_moe_pool, q4_auto_pool_pct);
+        resolveAutoOffloadExWithPct(q4_avail_vram, full_w, off_weights, fixed_overhead, per_rank_ram_mb, min_moe_pool, q4_auto_pool_pct);
     if (!offload_plan.can_fit) {
         try out.print(
             "Error: insufficient VRAM for Qwen4 context={d} tp={d} (need >= {d} MiB/GPU, budget={d} MiB at util={d:.2}); pass --max-seq-len <n>\n",
@@ -1349,7 +1443,7 @@ pub fn runQwen4ServeOrLoopback(opts: Qwen4ServeOpts, out: anytype) !void {
     if (offload_plan.moe_offload_vram_mb > 0 and offload_plan.moe_offload_ram_mb > 0 and c.spill_dir == null) {
         const non_inc = util_mod.env.isMoeNonInclusiveEnabled();
         const q4_min_slots = @max(@as(usize, 1), @as(usize, @intCast(pack_info.mc.allocMoeTopk())));
-        const offloaded_experts = q4_est_full.weights_bytes -| off_weights;
+        const offloaded_experts = full_w -| off_weights;
         const needed_ram = (try qwen4_runner.weights.computePackColdRamNoSpillBytes(
             c.allocator,
             pfp,
@@ -1376,7 +1470,7 @@ pub fn runQwen4ServeOrLoopback(opts: Qwen4ServeOpts, out: anytype) !void {
             return error.InvalidArgs;
         }
     }
-    const eff_kv_offload_ram_mb: usize = if (c.kv_resident_tokens > 0) 0 else offload_plan.kv_offload_ram_mb;
+    const eff_kv_offload_ram_mb: usize = if (eff_kv_resident_tokens > 0) 0 else offload_plan.kv_offload_ram_mb;
     var spill = if (c.spill_dir != null and (eff_kv_offload_ram_mb > 0 or offload_plan.moe_offload_vram_mb > 0))
         try resolveSpillPaths(c.allocator, c.io, c.spill_dir)
     else
@@ -1386,7 +1480,7 @@ pub fn runQwen4ServeOrLoopback(opts: Qwen4ServeOpts, out: anytype) !void {
     const q4_weights_active = if (offload_plan.moe_offload_vram_mb > 0)
         off_weights + @as(u64, offload_plan.moe_offload_vram_mb) * 1024 * 1024
     else
-        q4_est_full.weights_bytes;
+        full_w;
     const q4_fixed = q4_weights_active + q4_target_scratch;
     const q4_num_blocks_per_seq: usize = q4_num_blocks_per_seq_est;
     const q4_kv_blk_bytes: u64 = q4_kv_blk_bytes_est;
@@ -1401,9 +1495,19 @@ pub fn runQwen4ServeOrLoopback(opts: Qwen4ServeOpts, out: anytype) !void {
         eff_kv_mode,
         c.tp_world,
         want_q4_mtp,
-        c.kv_resident_tokens,
+        eff_kv_resident_tokens,
         c.kv_host_tokens,
         c.max_active_seqs,
+    );
+    q4_stream_sizing = computeQwen4StreamSizing(
+        &pack_info.mc,
+        q4_max_seq,
+        eff_kv_mode,
+        c.tp_world,
+        want_q4_mtp,
+        eff_kv_resident_tokens,
+        c.kv_host_tokens,
+        q4_max_seqs,
     );
     const q4_min_state_est: u64 = if (q4_stream_sizing) |ss|
         (@as(u64, q4_max_seqs) * q4_non_kv_per_slot) +| ss.vram_bytes
@@ -1477,7 +1581,7 @@ pub fn runQwen4ServeOrLoopback(opts: Qwen4ServeOpts, out: anytype) !void {
         .kv_mode = eff_kv_mode,
         .kv_offload_ram_mb = eff_kv_offload_ram_mb,
         .kv_offload_disk_path = if (eff_kv_offload_ram_mb > 0) spill.kv_path else null,
-        .kv_resident_tokens = c.kv_resident_tokens,
+        .kv_resident_tokens = eff_kv_resident_tokens,
         .kv_host_tokens = c.kv_host_tokens,
         // Legacy qsa_ws is retired in serve; QSA KV offload uses qsa_kvstream.
         .qsa_ws_vram_slots = 0,
@@ -1488,6 +1592,8 @@ pub fn runQwen4ServeOrLoopback(opts: Qwen4ServeOpts, out: anytype) !void {
         .moe_lookahead = true,
         .moe_cpu_cold = if (std.c.getenv("HIX2_MOE_CPU_COLD")) |raw| !std.mem.eql(u8, std.mem.sliceTo(raw, 0), "0") else true,
         .no_vision = c.no_vision,
+        .host_embed = placement.host_embed,
+        .hc_sharded_opt = placement.hc_sharded_opt,
         .enable_graphs = true,
         .enforce_zero_eager_decode = true,
         .enable_megakernel = true,
@@ -1530,7 +1636,7 @@ pub fn runQwen4ServeOrLoopback(opts: Qwen4ServeOpts, out: anytype) !void {
                     .off => "off",
                 };
                 try w.print(
-                    "[hix2-serve] arch=qwen4_moe model={s} tp={d} layers={d} max_seq_len={d} chunk={d} max_seqs={d} vram_snaps={d} kv={s} ple_storage={s} moe_offload_vram_mb={d} megakernel={} verify_mega={} steer={s} speculator={s} mtp_max_draft={d} moe_topk={d}/{d} moe_token_alpha={s} memlock_unlimited={} compact_unevictable={} evicted_ms={d}",
+                    "[hix2-serve] arch=qwen4_moe model={s} tp={d} layers={d} max_seq_len={d} chunk={d} max_seqs={d} vram_snaps={d} kv={s} host_embed={} ple_storage={s} moe_offload_vram_mb={d} megakernel={} verify_mega={} steer={s} speculator={s} mtp_max_draft={d} moe_topk={d}/{d} moe_token_alpha={s} memlock_unlimited={} compact_unevictable={} evicted_ms={d}",
                     .{
                         cmn.served_model_name,
                         cmn.tp_world,
@@ -1540,6 +1646,7 @@ pub fn runQwen4ServeOrLoopback(opts: Qwen4ServeOpts, out: anytype) !void {
                         eng_ptr.slots.len,
                         vram_snaps_cnt,
                         @tagName(eng_ptr.cfg.kv_mode),
+                        eng_ptr.w.host_embed,
                         @tagName(eng_ptr.w.ple_storage),
                         eng_ptr.cfg.moe_offload_vram_mb,
                         eng_ptr.mega_worker != null,
@@ -3019,6 +3126,125 @@ test "resolveQwen4AutoMaxSeq and computeQwen4VramSnapshots fit 24GiB and 32GiB G
     try std.testing.expect(seq_with_glp < seq_no_glp);
 }
 
+/// Mirrors `Qwen4Weights.initFromPackShardedEx` precedence for `HIX2_QWEN4_HC_SHARD`.
+pub fn parseQwen4HcShardOverride(raw_slice: ?[]const u8) ?bool {
+    const s = raw_slice orelse return null;
+    return !std.mem.eql(u8, s, "0");
+}
+
+fn qwen4HcShardOverride() ?bool {
+    const raw = std.c.getenv("HIX2_QWEN4_HC_SHARD") orelse return null;
+    return parseQwen4HcShardOverride(std.mem.sliceTo(raw, 0));
+}
+
+pub const Qwen4PlacementInput = struct {
+    avail_vram: u64,
+    full_weights_bytes: u64,
+    offloaded_weights_bytes: u64,
+    embed_bytes: u64,
+    hc_shard_savings_bytes: u64,
+    fixed_overflow_state: u64,
+    min_probe_scratch: u64,
+    target_scratch: u64,
+    base_scratch: u64,
+    per_tok_scratch: u64,
+    target_chunk: u32,
+    cu_count: u32,
+    tp_world: u32,
+    host_embed_opt: ?bool = null,
+    hc_shard_opt: ?bool = null,
+    explicit_moe_mb: ?usize = null,
+};
+
+pub const Qwen4PlacementPlan = struct {
+    host_embed: bool,
+    hc_sharded_opt: ?bool,
+    full_weights_bytes: u64,
+    offloaded_weights_bytes: u64,
+    fixed_overhead_bytes: u64,
+};
+
+pub fn resolveQwen4PlacementPlan(in: Qwen4PlacementInput) Qwen4PlacementPlan {
+    const full_sc = @max(in.min_probe_scratch, in.target_scratch);
+    const FitCheck = struct {
+        fn check(ctx: Qwen4PlacementInput, w_bytes: u64, full_scratch: u64) struct { fits: bool, fit_chunk: u32, scratch: u64 } {
+            if (w_bytes +| ctx.fixed_overflow_state +| full_scratch <= ctx.avail_vram) {
+                return .{ .fits = true, .fit_chunk = ctx.target_chunk, .scratch = full_scratch };
+            }
+            if (ctx.explicit_moe_mb == null or ctx.explicit_moe_mb == @as(?usize, 0)) {
+                const rem = ctx.avail_vram -| (w_bytes +| ctx.fixed_overflow_state);
+                if (rem > ctx.min_probe_scratch) {
+                    const fit_c = selectQwen4PrefillChunk(
+                        ctx.cu_count,
+                        ctx.tp_world,
+                        rem,
+                        ctx.base_scratch,
+                        ctx.per_tok_scratch,
+                    );
+                    const min_res_c = @min(fit_c, ctx.target_chunk);
+                    const fit_sc = @max(ctx.min_probe_scratch, ctx.base_scratch + @as(u64, min_res_c) * ctx.per_tok_scratch);
+                    if (fit_c >= 512 and w_bytes +| ctx.fixed_overflow_state +| fit_sc <= ctx.avail_vram) {
+                        return .{ .fits = true, .fit_chunk = min_res_c, .scratch = fit_sc };
+                    }
+                }
+            }
+            return .{ .fits = false, .fit_chunk = 0, .scratch = full_scratch };
+        }
+    };
+
+    const forced_hc_savings: u64 = if (in.hc_shard_opt == @as(?bool, true)) in.hc_shard_savings_bytes else 0;
+    const base_full_w = in.full_weights_bytes -| forced_hc_savings;
+    const base_off_w = in.offloaded_weights_bytes -| forced_hc_savings;
+
+    const host_embed: bool = if (in.host_embed_opt) |exp|
+        exp
+    else if (in.embed_bytes == 0)
+        false
+    else if (base_full_w +| in.fixed_overflow_state +| full_sc <= in.avail_vram)
+        false
+    else blk: {
+        if (in.explicit_moe_mb == null) {
+            const base_fit = FitCheck.check(in, base_full_w, full_sc);
+            const host_fit = FitCheck.check(in, base_full_w -| in.embed_bytes, full_sc);
+            const host_hc_fit = in.hc_shard_opt == null and in.hc_shard_savings_bytes > 0 and
+                FitCheck.check(in, (base_full_w -| in.embed_bytes) -| in.hc_shard_savings_bytes, full_sc).fits;
+            if (!base_fit.fits and (host_fit.fits or host_hc_fit)) break :blk true;
+            if (host_fit.fits and host_fit.fit_chunk > base_fit.fit_chunk) break :blk true;
+        }
+        const min_ovh = in.fixed_overflow_state +| in.min_probe_scratch;
+        if (base_off_w +| min_ovh > in.avail_vram and
+            (base_off_w -| in.embed_bytes) +| min_ovh <= in.avail_vram)
+        {
+            break :blk true;
+        }
+        break :blk false;
+    };
+
+    const full_after_emb = if (host_embed) base_full_w -| in.embed_bytes else base_full_w;
+    const off_after_emb = if (host_embed) base_off_w -| in.embed_bytes else base_off_w;
+    const hc_sharded_opt: ?bool = if (in.hc_shard_opt) |forced|
+        forced
+    else if (in.explicit_moe_mb == null and
+        in.hc_shard_savings_bytes > 0 and
+        !FitCheck.check(in, full_after_emb, full_sc).fits and
+        FitCheck.check(in, full_after_emb -| in.hc_shard_savings_bytes, full_sc).fits)
+        true
+    else
+        null;
+
+    const auto_hc_savings: u64 = if (in.hc_shard_opt == null and hc_sharded_opt == @as(?bool, true)) in.hc_shard_savings_bytes else 0;
+    const final_full_w = full_after_emb -| auto_hc_savings;
+    const final_off_w = off_after_emb -| auto_hc_savings;
+    const res = FitCheck.check(in, final_full_w, full_sc);
+    return .{
+        .host_embed = host_embed,
+        .hc_sharded_opt = hc_sharded_opt,
+        .full_weights_bytes = final_full_w,
+        .offloaded_weights_bytes = final_off_w,
+        .fixed_overhead_bytes = res.scratch +| in.fixed_overflow_state,
+    };
+}
+
 pub fn selectQwen4PrefillChunk(
     cu_count: u32,
     tp_world: u32,
@@ -3049,6 +3275,168 @@ test "selectQwen4PrefillChunk scales TP=4 cap cleanly while keeping TP=1 at 768"
     // Bounded scratch VRAM shrinks chunk safely below cap
     const c_tight = selectQwen4PrefillChunk(72, 4, 512 * 1024 * 1024, 128 * 1024 * 1024, 1024 * 1024);
     try std.testing.expect(c_tight <= 512);
+}
+
+test "resolveQwen4PlacementPlan auto-enables host_embed and hc_sharded on tight 8GiB TP=4 to unlock 100% MoE residency" {
+    const miB: u64 = 1024 * 1024;
+    const avail_8g = 7372 * miB;
+    const base_sc = 128 * miB;
+    const per_tok = 450 * 1024;
+    const target_chunk: u32 = 3136;
+    const target_sc = base_sc + @as(u64, target_chunk) * per_tok;
+    const fixed_state = 610 * miB;
+
+    // 1. 24 GiB GPU: everything fits unsharded with embed in VRAM -> host_embed=false, hc_sharded_opt=null
+    const big = resolveQwen4PlacementPlan(.{
+        .avail_vram = 22_000 * miB,
+        .full_weights_bytes = 6272 * miB,
+        .offloaded_weights_bytes = 1972 * miB,
+        .embed_bytes = 485 * miB,
+        .hc_shard_savings_bytes = 720 * miB,
+        .fixed_overflow_state = fixed_state,
+        .min_probe_scratch = 240 * miB,
+        .target_scratch = target_sc,
+        .base_scratch = base_sc,
+        .per_tok_scratch = per_tok,
+        .target_chunk = target_chunk,
+        .cu_count = 54,
+        .tp_world = 4,
+    });
+    try std.testing.expect(!big.host_embed);
+    try std.testing.expectEqual(@as(?bool, null), big.hc_sharded_opt);
+
+    // 2. 8 GiB TP=4 --no-vision: auto-enables host_embed=true, keeps hc_sharded_opt=null, fits 100% MoE resident
+    const rdna1_novis = resolveQwen4PlacementPlan(.{
+        .avail_vram = avail_8g,
+        .full_weights_bytes = 6272 * miB,
+        .offloaded_weights_bytes = 1972 * miB,
+        .embed_bytes = 485 * miB,
+        .hc_shard_savings_bytes = 720 * miB,
+        .fixed_overflow_state = fixed_state,
+        .min_probe_scratch = 240 * miB,
+        .target_scratch = target_sc,
+        .base_scratch = base_sc,
+        .per_tok_scratch = per_tok,
+        .target_chunk = target_chunk,
+        .cu_count = 54,
+        .tp_world = 4,
+    });
+    try std.testing.expect(rdna1_novis.host_embed);
+    try std.testing.expectEqual(@as(?bool, null), rdna1_novis.hc_sharded_opt);
+    try std.testing.expectEqual(5787 * miB, rdna1_novis.full_weights_bytes);
+    try std.testing.expect(rdna1_novis.full_weights_bytes + rdna1_novis.fixed_overhead_bytes <= avail_8g);
+
+    // 3. 8 GiB TP=4 with vision (+925 MiB rank 0): auto-enables both host_embed=true and hc_sharded_opt=true
+    const rdna1_vis = resolveQwen4PlacementPlan(.{
+        .avail_vram = avail_8g,
+        .full_weights_bytes = (6272 + 925) * miB,
+        .offloaded_weights_bytes = (1972 + 925) * miB,
+        .embed_bytes = 485 * miB,
+        .hc_shard_savings_bytes = 720 * miB,
+        .fixed_overflow_state = fixed_state,
+        .min_probe_scratch = 240 * miB,
+        .target_scratch = target_sc,
+        .base_scratch = base_sc,
+        .per_tok_scratch = per_tok,
+        .target_chunk = target_chunk,
+        .cu_count = 54,
+        .tp_world = 4,
+    });
+    try std.testing.expect(rdna1_vis.host_embed);
+    try std.testing.expectEqual(@as(?bool, true), rdna1_vis.hc_sharded_opt);
+    try std.testing.expect(rdna1_vis.full_weights_bytes + rdna1_vis.fixed_overhead_bytes <= avail_8g);
+
+    // 4. Explicit --no-host-embed is respected
+    const forced_no = resolveQwen4PlacementPlan(.{
+        .avail_vram = avail_8g,
+        .full_weights_bytes = 6272 * miB,
+        .offloaded_weights_bytes = 1972 * miB,
+        .embed_bytes = 485 * miB,
+        .hc_shard_savings_bytes = 720 * miB,
+        .fixed_overflow_state = fixed_state,
+        .min_probe_scratch = 240 * miB,
+        .target_scratch = target_sc,
+        .base_scratch = base_sc,
+        .per_tok_scratch = per_tok,
+        .target_chunk = target_chunk,
+        .cu_count = 54,
+        .tp_world = 4,
+        .host_embed_opt = false,
+    });
+    try std.testing.expect(!forced_no.host_embed);
+
+    // 5. HIX2_QWEN4_HC_SHARD=0 (hc_shard_opt = false) prevents discounting hc_shard_savings_bytes
+    //    so tight vision config reports overflow (triggering MoE offload instead of OOM).
+    try std.testing.expectEqual(@as(?bool, null), parseQwen4HcShardOverride(null));
+    try std.testing.expectEqual(@as(?bool, false), parseQwen4HcShardOverride("0"));
+    try std.testing.expectEqual(@as(?bool, true), parseQwen4HcShardOverride("1"));
+    const hc_disabled = resolveQwen4PlacementPlan(.{
+        .avail_vram = avail_8g,
+        .full_weights_bytes = (6272 + 925) * miB,
+        .offloaded_weights_bytes = (1972 + 925) * miB,
+        .embed_bytes = 485 * miB,
+        .hc_shard_savings_bytes = 720 * miB,
+        .fixed_overflow_state = fixed_state,
+        .min_probe_scratch = 240 * miB,
+        .target_scratch = target_sc,
+        .base_scratch = base_sc,
+        .per_tok_scratch = per_tok,
+        .target_chunk = target_chunk,
+        .cu_count = 54,
+        .tp_world = 4,
+        .hc_shard_opt = false,
+    });
+    try std.testing.expectEqual(@as(?bool, false), hc_disabled.hc_sharded_opt);
+    try std.testing.expect(hc_disabled.full_weights_bytes + hc_disabled.fixed_overhead_bytes > avail_8g);
+
+    // 6. HIX2_QWEN4_HC_SHARD=1 (hc_shard_opt = true) applies savings once and marks sharded
+    const hc_forced = resolveQwen4PlacementPlan(.{
+        .avail_vram = avail_8g,
+        .full_weights_bytes = (6272 + 925) * miB,
+        .offloaded_weights_bytes = (1972 + 925) * miB,
+        .embed_bytes = 485 * miB,
+        .hc_shard_savings_bytes = 720 * miB,
+        .fixed_overflow_state = fixed_state,
+        .min_probe_scratch = 240 * miB,
+        .target_scratch = target_sc,
+        .base_scratch = base_sc,
+        .per_tok_scratch = per_tok,
+        .target_chunk = target_chunk,
+        .cu_count = 54,
+        .tp_world = 4,
+        .hc_shard_opt = true,
+    });
+    try std.testing.expectEqual(@as(?bool, true), hc_forced.hc_sharded_opt);
+    try std.testing.expectEqual(rdna1_vis.full_weights_bytes, hc_forced.full_weights_bytes);
+    try std.testing.expectEqual(rdna1_vis.offloaded_weights_bytes, hc_forced.offloaded_weights_bytes);
+    try std.testing.expect(hc_forced.full_weights_bytes + hc_forced.fixed_overhead_bytes <= avail_8g);
+}
+
+test "computeQwen4MaxSlots returns 1 instead of q4_max_slots_cap when stream vram exceeds avail_state_vram" {
+    const mc = model_config.ModelConfig{
+        .hidden_size = 2560,
+        .num_hidden_layers = 40,
+        .num_attention_heads = 24,
+        .num_key_value_heads = 4,
+        .intermediate_size = 9216,
+        .vocab_size = 248320,
+        .max_position_embeddings = 262144,
+        .head_dim = 256,
+        .linear_num_value_heads = 48,
+        .linear_num_key_heads = 16,
+        .linear_key_head_dim = 128,
+        .linear_value_head_dim = 128,
+        .linear_conv_kernel_dim = 4,
+        .full_attention_interval = 4,
+        .n_routed_experts = 256,
+        .num_experts_per_tok = 8,
+        .shared_expert_intermediate_size = 512,
+        .indexer_budget = 2048,
+        .indexer_compress_ratio = 16,
+    };
+    const per_slot: u64 = 3 * 1024 * 1024 * 1024;
+    const tight_slots = computeQwen4MaxSlots(&mc, per_slot, 64 * 1024 * 1024, 262144, .int8_per32, 4, true, 16384, 262144, 8);
+    try std.testing.expectEqual(@as(usize, 1), tight_slots);
 }
 
 test "parseAutotuneServeArgs parses --autotune and --tune-cache-dir and rejects invalid values" {

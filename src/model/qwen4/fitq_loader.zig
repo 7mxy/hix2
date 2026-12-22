@@ -84,6 +84,8 @@ const FitqCtx = struct {
     arena: *arena_mod.VramArena,
     sign_cache: std.StringHashMap(arena_mod.VramSlice),
     upload_ns: u64 = 0,
+    host_embed: bool = false,
+    host_embed_buf: ?hal.GpuBuf = null,
 
     fn uploadSlice(self: *FitqCtx, bytes: []const u8, alignment: usize) !arena_mod.VramSlice {
         const t0 = util.nowNs();
@@ -882,7 +884,29 @@ const FitqCtx = struct {
         };
     }
 
-    fn uploadEmbed(self: *FitqCtx, name: []const u8) !struct { i8_sl: arena_mod.VramSlice, sc_sl: arena_mod.VramSlice } {
+    const EmbedSlices = struct { i8_sl: arena_mod.VramSlice, sc_sl: arena_mod.VramSlice };
+
+    fn uploadEmbedBytes(self: *FitqCtx, i8_bytes: []const u8, sc_bytes: []const u8) !EmbedSlices {
+        if (!self.host_embed) {
+            return .{
+                .i8_sl = try self.uploadSlice(i8_bytes, 128),
+                .sc_sl = try self.uploadSlice(sc_bytes, 128),
+            };
+        }
+        const i8_aligned = std.mem.alignForward(usize, @max(i8_bytes.len, 64), 128);
+        const total_host = std.mem.alignForward(usize, i8_aligned + @max(sc_bytes.len, 64), 4096);
+        const hbuf = try self.device.allocMem(self.dev_idx, total_host, .host_pinned);
+        errdefer self.device.freeMem(hbuf);
+        try self.device.copyH2D(hbuf, 0, i8_bytes);
+        try self.device.copyH2D(hbuf, i8_aligned, sc_bytes);
+        self.host_embed_buf = hbuf;
+        return .{
+            .i8_sl = .{ .va = hbuf.va, .offset = 0, .size = i8_bytes.len },
+            .sc_sl = .{ .va = hbuf.va + i8_aligned, .offset = i8_aligned, .size = sc_bytes.len },
+        };
+    }
+
+    fn uploadEmbed(self: *FitqCtx, name: []const u8) !EmbedSlices {
         const rec = try self.ff.requireRecord(name);
         if (rec.shape.len != 2) return error.InvalidFitqShape;
         const rows: usize = @intCast(rec.shape[0]);
@@ -894,10 +918,7 @@ const FitqCtx = struct {
                 const i8_buf = try self.allocator.alloc(u8, u8_bytes.len);
                 defer self.allocator.free(i8_buf);
                 for (u8_bytes, 0..) |b, i| i8_buf[i] = b ^ 0x80;
-                return .{
-                    .i8_sl = try self.uploadSlice(i8_buf, 128),
-                    .sc_sl = try self.uploadSlice(self.ff.partBytes(ir.scale), 128),
-                };
+                return try self.uploadEmbedBytes(i8_buf, self.ff.partBytes(ir.scale));
             },
             else => {
                 const f32_all = try self.ff.decodeTableRowsToF32(self.allocator, name, 0, rows);
@@ -919,10 +940,7 @@ const FitqCtx = struct {
                         i8_buf[r * d + c] = @bitCast(cl);
                     }
                 }
-                return .{
-                    .i8_sl = try self.uploadSlice(i8_buf, 128),
-                    .sc_sl = try self.uploadSlice(std.mem.sliceAsBytes(sc_buf), 128),
-                };
+                return try self.uploadEmbedBytes(i8_buf, std.mem.sliceAsBytes(sc_buf));
             },
         }
     }
@@ -1202,10 +1220,12 @@ pub fn readFitqVramInfo(
         break :blk_min @as(u64, pb_per_layer.len) * max_pb;
     } else 0;
     const min_moe_top_k: u64 = @max(@as(u64, 1), @min(@as(u64, @intCast(@max(opened.mc.n_routed_experts, 1))), @as(u64, @intCast(opened.mc.allocMoeTopk()))));
+    const emb_est_bytes: u64 = @as(u64, opened.mc.vocab_size) * @as(u64, opened.mc.hidden_size) + @as(u64, opened.mc.vocab_size) * 4;
     return .{
         .mc = opened.mc,
         .full_weights_bytes = full_bytes,
         .offloaded_weights_bytes = off_bytes,
+        .embed_bytes = emb_est_bytes,
         .min_moe_pool_bytes = min_moe_pool_per_slot_bytes * min_moe_top_k,
         .min_moe_pool_per_slot_bytes = min_moe_pool_per_slot_bytes,
         .has_mtp = false,
@@ -1300,8 +1320,9 @@ pub fn initFromFitqShardedEx(
     if (cfg.ple_storage == .disk) return error.UnsupportedQuantMethod;
     if (cfg.mtp_model_path != null or cfg.speculator_mode == .mtp) return error.UnsupportedQuantMethod;
     const allow_moe_ep = (!offload_moe) and types.Qwen4ShardingPlan.resolveAllowMoeEp(&mc, tp_world);
+    const allow_hc_shard = cfg.hc_sharded_opt orelse offload_moe;
     const sh = try types.Qwen4ShardingPlan.initWithOptions(&mc, tp_world, tp_rank, .{
-        .allow_hc_shard = offload_moe,
+        .allow_hc_shard = allow_hc_shard,
         .allow_moe_ep = allow_moe_ep,
     });
     if (tp_rank == 0 and tp_world > 1) {
@@ -1363,7 +1384,11 @@ pub fn initFromFitqShardedEx(
         );
     }
 
-    const vram_bytes = estimateFitqArenaBytes(&ff, &mc, sh, tp_world, offload_moe);
+    const emb_fitq_bytes: u64 = if (cfg.host_embed)
+        @as(u64, mc.vocab_size) * @as(u64, mc.hidden_size) + @as(u64, mc.vocab_size) * 4
+    else
+        0;
+    const vram_bytes = estimateFitqArenaBytes(&ff, &mc, sh, tp_world, offload_moe) -| emb_fitq_bytes;
     var weights_arena = try arena_mod.VramArena.init(device, dev_idx, vram_bytes, mem_kind);
     errdefer weights_arena.deinit(device);
 
@@ -1405,8 +1430,10 @@ pub fn initFromFitqShardedEx(
         .ff = &ff,
         .arena = &weights_arena,
         .sign_cache = std.StringHashMap(arena_mod.VramSlice).init(allocator),
+        .host_embed = cfg.host_embed,
     };
     defer ctx.sign_cache.deinit();
+    errdefer if (ctx.host_embed_buf) |hb| device.freeMem(hb);
 
     const emb = try ctx.uploadEmbed(ff.names.embedding);
     const f_norm_name = try ctx.requireFirstRecord(&.{
@@ -1699,6 +1726,8 @@ pub fn initFromFitqShardedEx(
         .weights_arena = weights_arena,
         .is_real_weights = num_layers >= 40,
         .has_vision = false,
+        .host_embed = cfg.host_embed,
+        .host_embed_buf = ctx.host_embed_buf,
         .mtp = null,
         .embed_row_i8 = emb.i8_sl,
         .embed_row_scale = emb.sc_sl,
@@ -1753,8 +1782,7 @@ pub fn writeSyntheticQwen4FitqTestDir(
     const vocab: usize = 256;
     const ngram_parts: usize = 2;
 
-    const cfg_json = try std.fmt.allocPrint(
-        allocator,
+    const cfg_json = try std.fmt.allocPrint(allocator,
         \\{{
         \\  "architectures": ["Qwen4MoeForConditionalGeneration"],
         \\  "model_type": "qwen4_moe",
@@ -2489,4 +2517,13 @@ test "fitq_loader readFitqVramInfo, estimateServingVramFromFitqTp, and initFromF
         try std.testing.expect(st.ram_slabs_released >= 4);
     }
     try std.testing.expectEqual(@as(u64, 0), st.evictions_dirty_d2h);
+
+    var w_he = try initFromFitqShardedEx(allocator, dev, 0, .device_cached, fitq_path, .{
+        .host_embed = true,
+    }, 1, 0);
+    defer w_he.deinit();
+    try std.testing.expect(w_he.host_embed);
+    try std.testing.expect(w_he.host_embed_buf != null);
+    try std.testing.expectEqual(w_he.host_embed_buf.?.va, w_he.embed_row_i8.va);
+    try std.testing.expect(w_he.embed_row_scale.va > w_he.embed_row_i8.va);
 }

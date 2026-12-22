@@ -1414,6 +1414,17 @@ pub const MtpRuntime = struct {
         try engine.device.submitKernelEx(rk.q, rk.k.mtp_broadcast_add, .{ (ba_elems + 255) / 256, 1, 1 }, .{ 256, 1, 1 }, 0, std.mem.asBytes(&ba), null, q_pipe);
     }
 
+    pub fn cooldownFlushCapFor(has_qsa_kvstream: bool, max_chunk: u32) usize {
+        // Under qsa_kvstream, computeQsaStageMode enables staging at m >= 12 (or m > 8 past ring),
+        // which disables AQL graph capture and trips enforce_zero_eager_decode on cooldown flushes.
+        const cap: usize = if (has_qsa_kvstream) 8 else COOLDOWN_S_CAP;
+        return @min(cap, @max(@as(usize, 1), max_chunk));
+    }
+
+    pub fn cooldownFlushCap(self: *const MtpRuntime, max_chunk: u32) usize {
+        return cooldownFlushCapFor(self.ranks[0].qsa_kvstream != null, max_chunk);
+    }
+
     pub fn canUseMtpGraph(
         enable_graphs: bool,
         mtp_stage_active: bool,
@@ -2957,7 +2968,7 @@ pub const MtpRuntime = struct {
         const mc = &engine.w.mc;
         const vocab_size: usize = @intCast(mc.vocab_size);
         const HCH: usize = @as(usize, mc.hc_count) * @as(usize, mc.hidden_size);
-        const flush_cap: usize = @min(COOLDOWN_S_CAP, @max(@as(usize, 1), engine.cfg.max_chunk));
+        const flush_cap: usize = self.cooldownFlushCap(engine.cfg.max_chunk);
 
         const MAX_SYNC_BATCH: usize = 128;
         var cd_indices: [MAX_SYNC_BATCH]usize = undefined;
@@ -2976,7 +2987,7 @@ pub const MtpRuntime = struct {
                     ms.synced_pos >= ms.pos_offset and
                     ms.synced_pos + ms.cooldown_pending == c.pos_start and
                     sl.history.items.len >= c.pos_start + 2 and
-                    ms.cooldown_pending < COOLDOWN_S_CAP and
+                    ms.cooldown_pending < flush_cap and
                     n_cd < MAX_SYNC_BATCH and
                     n_cd < self.ranks[0].aux_descs_cap - AUX_DESC_SLOTS)
                 {
@@ -4068,7 +4079,7 @@ pub const MtpRuntime = struct {
                     }
                     ms.cooldown_pending += 1;
                     ms.next_draft_valid = false;
-                    const flush_cap: usize = @min(COOLDOWN_S_CAP, @max(@as(usize, 1), engine.cfg.max_chunk));
+                    const flush_cap: usize = self.cooldownFlushCap(engine.cfg.max_chunk);
                     if (ms.cooldown_pending >= flush_cap) {
                         const n_pend: usize = ms.cooldown_pending;
                         const tok_slice = sl.history.items[ms.synced_pos + 1 .. ms.synced_pos + 1 + n_pend];
@@ -5505,6 +5516,9 @@ test "mtp slot state pos_offset reset and cooldown invariants" {
     try std.testing.expectEqual(@as(usize, 0), ms.prefetched_draft_pos);
     try std.testing.expectEqual(@as(u64, 0), ms.prefetched_draft_req_id);
     try std.testing.expect(!ms.next_draft_valid);
+    try std.testing.expectEqual(@as(usize, COOLDOWN_S_CAP), MtpRuntime.cooldownFlushCapFor(false, 1792));
+    try std.testing.expectEqual(@as(usize, 8), MtpRuntime.cooldownFlushCapFor(true, 1792));
+    try std.testing.expectEqual(@as(usize, 4), MtpRuntime.cooldownFlushCapFor(true, 4));
 }
 
 test "canUseMtpGraph and MtpGraphKey handle c>=2, stochastic/full logits, and cooldown mode" {

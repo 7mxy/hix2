@@ -803,6 +803,8 @@ struct Hix2VocabHeadGatherArgs {
 
 #define HIX2_MXFP_LAYOUT_K_MAJOR 0u /* [K/8, N] packed u32 (MXFP4) or [K, N] (MXFP8) */
 #define HIX2_MXFP_LAYOUT_N_MAJOR 1u /* [N, K/2] packed u8 (MXFP4) or [N, K] (MXFP8) */
+#define HIX2_MXFP_LAYOUT_MAJOR_MASK 0xFFu
+#define HIX2_MXFP_LAYOUT_SCALE_2D32 (1u << 8) /* b_scale is [ceil(N/32), K/gs] (2D 32x32 tiles) */
 
 struct Hix2Mxfp4QuantActArgs {
     uint64_t a_va;     /* uint16_t[m_tokens, k_cols] (fp16) */

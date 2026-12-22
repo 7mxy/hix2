@@ -42,6 +42,7 @@ const hi2_v5_test = @import("model/hi2_v5_test.zig");
 const deepseek_mxfp_test = @import("model/deepseek41/mxfp_test.zig");
 const deepseek_mxfp_moe_test = @import("model/deepseek41/mxfp_moe_test.zig");
 const deepseek41_test = @import("model/deepseek41/test_ops.zig");
+const deepseek_engram_mtp_test = @import("model/deepseek41/engram_mtp_test.zig");
 const deepseek41_bench = @import("model/deepseek41/bench.zig");
 const iq4_test = @import("model/iq4_test.zig");
 const fitq_test = @import("model/fitq_test.zig");
@@ -91,6 +92,14 @@ const cli_suites = @import("cli/suites.zig");
 const cli_serve = @import("cli/serve.zig");
 const cli_graphs_bench = @import("cli/graphs_bench.zig");
 const cli_quality = @import("cli/quality.zig");
+
+fn allowDeepSeek41OnBackend(cli: cli_args.CliConfig) bool {
+    if (cli.backend_kind == .metal) return true;
+    return cli.run_test_deepseek_engram_mtp and
+        !cli.isServe() and
+        !cli.run_test_server and
+        !cli.run_bench_deepseek41;
+}
 
 const nowNs = util_mod.common.nowNs;
 
@@ -382,7 +391,7 @@ pub fn main(init: std.process.Init) !void {
         if (tokenizer_path == null) tokenizer_path = rm.tokenizer_path;
         served_model_name = rm.served_model_name;
         active_model_cfg = rm.config;
-        if (active_model_cfg.arch == .deepseek41 and cli.backend_kind != .metal) return error.UnsupportedModelArchitecture;
+        if (active_model_cfg.arch == .deepseek41 and !allowDeepSeek41OnBackend(cli)) return error.UnsupportedModelArchitecture;
     }
     var resolved_df2_path: ?[]u8 = null;
     defer if (resolved_df2_path) |p| allocator.free(p);
@@ -417,7 +426,8 @@ pub fn main(init: std.process.Init) !void {
     const need_inkling2_serve = (cli.run_test_server or cli.isServe()) and !is_qwen4_serve and !is_lfm3_serve and !is_mistral5_serve and !is_glimmer_serve and !is_deepseek41_serve and !is_modernbert_serve;
     if ((cli.run_test_server or cli.isServe()) and !is_mistral5_serve) {
         const reject_no_vision = cli.no_vision and is_glimmer_serve;
-        try cli_serve.rejectMistral5OnlyServeOpts(reject_no_vision, cli.mtp_steps_explicit, out);
+        const reject_mtp_steps = cli.mtp_steps_explicit and !is_deepseek41_serve;
+        try cli_serve.rejectMistral5OnlyServeOpts(reject_no_vision, reject_mtp_steps, out);
     }
     if (cli.allow_no_engram and (cli.run_test_server or cli.isServe()) and !is_deepseek41_serve) {
         try out.print("Error: --allow-no-engram is only supported on deepseek41\n", .{});
@@ -1022,8 +1032,23 @@ pub fn main(init: std.process.Init) !void {
     if (cli.run_test_deepseek41) {
         try deepseek41_test.runTestDeepSeek41(allocator, io, device, q, &sig, hsaco_dir, mem_kind, out);
     }
+    if (cli.run_test_deepseek_engram_mtp) {
+        try deepseek_engram_mtp_test.runTestDeepSeekEngramMtp(
+            allocator,
+            io,
+            device,
+            q,
+            &sig,
+            hsaco_dir,
+            mem_kind,
+            pack_file_path,
+            if (pack_file_path != null) active_model_cfg else null,
+            tokenizer_path,
+            out,
+        );
+    }
     if (cli.run_bench_deepseek41) {
-        try deepseek41_bench.runBench(allocator, io, device, q, &sig, hsaco_dir, mem_kind, pack_file_path orelse return error.InvalidArgs, active_model_cfg, @intCast(cli.prefill_len), cli.iters, cli.allow_no_engram, out);
+        try deepseek41_bench.runBench(allocator, io, device, q, &sig, hsaco_dir, mem_kind, pack_file_path orelse return error.InvalidArgs, tokenizer_path, active_model_cfg, @intCast(cli.prefill_len), cli.iters, cli.allow_no_engram, out);
     }
     if (cli.run_bench_deepseek41_kernels) {
         try deepseek41_test.runBenchDeepSeek41Kernels(allocator, io, device, q, &sig, hsaco_dir, mem_kind, cli.iters, out);
@@ -1276,13 +1301,24 @@ test {
     _ = @import("quant/mxfp.zig");
     _ = @import("mem/engram_prefetch.zig");
     _ = @import("model/deepseek41/config.zig");
+    _ = @import("model/deepseek41/engram.zig");
+    _ = @import("model/deepseek41/mtp.zig");
     _ = @import("model/deepseek41/loader.zig");
     _ = @import("model/deepseek41/weights.zig");
     _ = @import("model/deepseek41/runner.zig");
     _ = @import("model/deepseek41/engine.zig");
+    _ = deepseek_engram_mtp_test;
     _ = deepseek41_test;
     _ = @import("model/modernbert/test.zig");
     _ = cli_args;
     _ = cli_suites;
     _ = cli_serve;
+}
+
+test "allowDeepSeek41OnBackend permits RDNA deepseek-engram-mtp --model while keeping full serve Metal-only" {
+    try std.testing.expect(allowDeepSeek41OnBackend(.{ .backend_kind = .metal, .command = .serve }));
+    try std.testing.expect(allowDeepSeek41OnBackend(.{ .backend_kind = .kfd_aql, .command = .@"test", .run_test_deepseek_engram_mtp = true }));
+    try std.testing.expect(!allowDeepSeek41OnBackend(.{ .backend_kind = .kfd_aql, .command = .serve }));
+    try std.testing.expect(!allowDeepSeek41OnBackend(.{ .backend_kind = .kfd_aql, .command = .bench, .run_bench_deepseek41 = true }));
+    try std.testing.expect(!allowDeepSeek41OnBackend(.{ .backend_kind = .kfd_aql, .command = .@"test", .run_test_deepseek_engram_mtp = true, .run_test_server = true }));
 }

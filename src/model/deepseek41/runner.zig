@@ -9,6 +9,8 @@ const aql_graph = @import("../../hal/aql_graph.zig");
 const arena_mod = @import("../../mem/arena.zig");
 const model_config = @import("../../loader/model_config.zig");
 const ds41_cfg = @import("config.zig");
+const engram_mod = @import("engram.zig");
+const mtp_mod = @import("mtp.zig");
 const weights_mod = @import("weights.zig");
 const test_ops = @import("test_ops.zig");
 
@@ -36,8 +38,16 @@ pub const RunnerConfig = struct {
 };
 
 pub fn validateEngramSupport(mc: *const model_config.ModelConfig, allow_no_engram: bool) !void {
-    if (mc.engram_layer_mask != 0 and !allow_no_engram) {
-        return error.UnsupportedEngramLayers;
+    if (allow_no_engram) return;
+    if (mc.engram_layer_mask != 0 or mc.engram_layer_ids_len > 0) {
+        const max_ngram = if (mc.engram_max_ngram_size > 0) mc.engram_max_ngram_size else ds41_cfg.DeepSeek41Defaults.engram_max_ngram_size;
+        const n_heads = if (mc.engram_n_heads > 0) mc.engram_n_heads else ds41_cfg.DeepSeek41Defaults.engram_n_heads;
+        const head_dim = if (mc.engram_head_dim > 0) mc.engram_head_dim else ds41_cfg.DeepSeek41Defaults.engram_head_dim;
+        if (max_ngram < 2 or n_heads == 0 or
+            head_dim == 0 or (head_dim % 32) != 0)
+        {
+            return error.UnsupportedEngramLayers;
+        }
     }
 }
 
@@ -65,19 +75,28 @@ pub const KvState = struct {
     index_k_vas: [16]u64,  // [owner][cap, idx_dim] f16
     partial_kv_vas: [16]u64,   // [owner][2, kv_dim] f16
     partial_gate_vas: [16]u64, // [owner][2, kv_dim] f16
+    window_backup_va: u64,     // [n_layers, MAX_VERIFY, kv_dim] f16
+    verify_comp_kv_va: u64,    // [n_owners, MAX_VERIFY, kv_dim] f16
+    verify_comp_gate_va: u64,  // [n_owners, MAX_VERIFY, kv_dim] f16
     cand_mask_va: u64,    // [max_cand_tokens, max_comp_len] u8
+    owner_ratios: [16]u32,
     n_owners: usize,
+    n_layers: u32,
     kv_stride_elems: u32,
     idx_stride_elems: u32,
     max_seq_len: u32,
     window_cap: u32,
+    max_verify_tokens: u32,
 
     pub fn estimateBytes(mc: *const model_config.ModelConfig, rcfg: RunnerConfig) usize {
         const kv_dim: usize = mc.head_dim; // 512
         const idx_dim: usize = mc.indexer_head_dim; // 128
         const win_cap: usize = if (mc.sliding_window_size > 0) mc.sliding_window_size else 128;
         const win_bytes = @as(usize, mc.num_hidden_layers) * win_cap * kv_dim * 2;
+        const max_v: usize = mtp_mod.MAX_DRAFT_BLOCK + 1;
         const n_owners: usize = @max(@as(usize, mc.kv_source_layer_ids_len), 1);
+        const backup_bytes = @as(usize, mc.num_hidden_layers) * max_v * kv_dim * 2 +
+            n_owners * max_v * kv_dim * 2 * 2 + 1024;
         var comp_bytes: usize = 0;
         for (0..n_owners) |oi| {
             const lid: u32 = @intCast(@max(mc.kv_source_layer_ids[oi], 0));
@@ -86,7 +105,7 @@ pub const KvState = struct {
             comp_bytes += cap * (kv_dim + idx_dim) * 2 + 4 * kv_dim * 2 + 1024;
         }
         const cand_bytes = @as(usize, rcfg.max_chunk) * rcfg.max_seq_len + 4096;
-        return win_bytes + comp_bytes + cand_bytes + 1024 * 1024;
+        return win_bytes + backup_bytes + comp_bytes + cand_bytes + 1024 * 1024;
     }
 
     pub fn init(device: hal.DeviceHAL, mem_kind: hal.MemKind, mc: *const model_config.ModelConfig, rcfg: RunnerConfig) !KvState {
@@ -97,22 +116,28 @@ pub const KvState = struct {
         const kv_dim: usize = mc.head_dim;
         const idx_dim: usize = mc.indexer_head_dim;
         const win_cap: u32 = if (mc.sliding_window_size > 0) mc.sliding_window_size else 128;
+        const max_v: usize = mtp_mod.MAX_DRAFT_BLOCK + 1;
         const win_s = try arena.alloc(@as(usize, mc.num_hidden_layers) * win_cap * kv_dim * 2, 256);
+        const win_bk_s = try arena.alloc(@as(usize, mc.num_hidden_layers) * max_v * kv_dim * 2, 256);
 
         var main_vas: [16]u64 = @splat(0);
         var idx_vas: [16]u64 = @splat(0);
         var pkv_vas: [16]u64 = @splat(0);
         var pg_vas: [16]u64 = @splat(0);
+        var owner_ratios: [16]u32 = @splat(1);
         const n_owners: usize = @min(@as(usize, @max(mc.kv_source_layer_ids_len, 1)), 16);
         for (0..n_owners) |oi| {
             const lid: u32 = @intCast(@max(mc.kv_source_layer_ids[oi], 0));
             const ratio: usize = @max(ds41_cfg.compressRatioAt(mc, lid), 1);
+            owner_ratios[oi] = @intCast(ratio);
             const cap: usize = (rcfg.max_seq_len + ratio - 1) / ratio + 8;
             main_vas[oi] = (try arena.alloc(cap * kv_dim * 2, 256)).va;
             idx_vas[oi] = (try arena.alloc(cap * idx_dim * 2, 256)).va;
             pkv_vas[oi] = (try arena.alloc(2 * kv_dim * 2, 256)).va;
             pg_vas[oi] = (try arena.alloc(2 * kv_dim * 2, 256)).va;
         }
+        const vcomp_kv_s = try arena.alloc(n_owners * max_v * kv_dim * 2, 256);
+        const vcomp_g_s = try arena.alloc(n_owners * max_v * kv_dim * 2, 256);
         const cand_s = try arena.alloc(@as(usize, rcfg.max_chunk) * rcfg.max_seq_len, 256);
 
         return .{
@@ -122,12 +147,18 @@ pub const KvState = struct {
             .index_k_vas = idx_vas,
             .partial_kv_vas = pkv_vas,
             .partial_gate_vas = pg_vas,
+            .window_backup_va = win_bk_s.va,
+            .verify_comp_kv_va = vcomp_kv_s.va,
+            .verify_comp_gate_va = vcomp_g_s.va,
             .cand_mask_va = cand_s.va,
+            .owner_ratios = owner_ratios,
             .n_owners = n_owners,
+            .n_layers = mc.num_hidden_layers,
             .kv_stride_elems = @intCast(kv_dim),
             .idx_stride_elems = @intCast(idx_dim),
             .max_seq_len = rcfg.max_seq_len,
             .window_cap = win_cap,
+            .max_verify_tokens = @intCast(max_v),
         };
     }
 
@@ -182,11 +213,24 @@ pub const Runner = struct {
     device: hal.DeviceHAL,
     q: hal.QueueHandle,
     sig: *hal.Signal,
-    w: *const weights_mod.DeepSeek41Weights,
+    w: *weights_mod.DeepSeek41Weights,
     rcfg: RunnerConfig,
     k: test_ops.MetalKernels,
     argmax_k: hal.KernelDesc,
     copy_rows_k: hal.KernelDesc,
+    mk_opt: ?mtp_mod.MtpKernels = null,
+    engram_dequant_k: ?hal.KernelDesc = null,
+    engram_gate_k: ?hal.KernelDesc = null,
+    dspark_concat_taps_k: ?hal.KernelDesc = null,
+
+    engram_arena: ?VramArena = null,
+    engram_raw_q_s: [engram_mod.MAX_ENGRAM_LAYERS]VramSlice = @splat(.{ .va = 0, .offset = 0, .size = 0 }),
+    engram_raw_sc_s: [engram_mod.MAX_ENGRAM_LAYERS]VramSlice = @splat(.{ .va = 0, .offset = 0, .size = 0 }),
+    engram_row_ids_host: []u64 = &.{},
+    engram_emb_va: u64 = 0,
+    engram_kv_va: u64 = 0,
+    dspark_taps_va: u64 = 0,
+    verify_logits_cap: usize = 1,
 
     scratch_arena: VramArena,
     ids_s: VramSlice,
@@ -249,11 +293,11 @@ fn sharedInterDim(mc: *const model_config.ModelConfig) u32 {
 
         var tot: usize = 0;
         tot += m * 4 + 256; // ids
-        tot += m * hc * h * 2 + 256; // res
+        tot += m * hc * h * 4 + 256; // res (f32: avoids FP16 65504 overflow on BOS/outliers)
         tot += m * 24 * 4 * 2 + 512; // gates + prev_gates
         tot += m * 64 * 25 * 4 + 512; // mhc_part
         tot += m * mc.n_routed_experts * 4 * 2 + 512; // router scores + choices
-        tot += m * h * 2 * 4 + 1024; // layer_in, norm_out, delta, shared_out
+        tot += m * h * 4 + m * h * 2 * 3 + 1024; // layer_in (f32), norm_out, delta, shared_out
         tot += m * tk * max_k + 256; // x_i8
         tot += m * tk * 4 + 256; // x_sc
         tot += m * @max(mc.q_lora_rank, @max(inter, sh_inter)) + 256; // x_i8_alt
@@ -276,6 +320,13 @@ fn sharedInterDim(mc: *const model_config.ModelConfig) u32 {
         tot += h * 2 + 256; // hidden_last
         tot += mc.vocab_size * 4 + 256; // logits f32
         tot += 64; // next_tok
+        // Engram & DSpark extra GPU scratch when enabled
+        const max_v: usize = mtp_mod.MAX_DRAFT_BLOCK + 1;
+        tot += max_v * h * 2 + max_v * mc.vocab_size * 4 + 1024;
+        const n_hash_cols: usize = (@max(mc.engram_max_ngram_size, 2) - 1) * @max(mc.engram_n_heads, 1);
+        tot += m * n_hash_cols * @max(mc.engram_head_dim, 256) * 2 + 256; // engram_emb
+        tot += m * (hc + 1) * h * 2 + 256; // engram_kv
+        tot += m * @max(@as(usize, mc.dspark_target_layer_ids_len), 1) * h * 4 + 256; // dspark_taps (f32)
         return tot + 4 * 1024 * 1024;
     }
 
@@ -287,7 +338,7 @@ fn sharedInterDim(mc: *const model_config.ModelConfig) u32 {
         sig: *hal.Signal,
         hsaco_dir: []const u8,
         mem_kind: hal.MemKind,
-        w: *const weights_mod.DeepSeek41Weights,
+        w: *weights_mod.DeepSeek41Weights,
         rcfg: RunnerConfig,
     ) !Runner {
         try validateRunnerConfig(&w.mc, rcfg.allow_no_engram);
@@ -296,6 +347,22 @@ fn sharedInterDim(mc: *const model_config.ModelConfig) u32 {
         const mla_mod = try device.loadHsacoFile(allocator, io, 0, hsaco_dir, "dsv41_sparse_mla.hsaco");
         const argmax_k = try device.getKernel(moe_mod, "hix2_ds41_argmax_f32");
         const copy_rows_k = try device.getKernel(mla_mod, "hix2_ds41_copy_rows");
+
+        var mk_opt: ?mtp_mod.MtpKernels = null;
+        var engram_dequant_k: ?hal.KernelDesc = null;
+        var engram_gate_k: ?hal.KernelDesc = null;
+        var dspark_concat_taps_k: ?hal.KernelDesc = null;
+        if (w.engram != null or w.mtp != null) {
+            mk_opt = try mtp_mod.MtpKernels.load(allocator, io, device, hsaco_dir);
+            const em_mod = try device.loadHsacoFile(allocator, io, 0, hsaco_dir, "dsv41_engram_mtp.hsaco");
+            if (w.engram != null) {
+                engram_dequant_k = try device.getKernel(em_mod, "hix2_ds41_engram_dequant_f8_to_f16");
+                engram_gate_k = try device.getKernel(em_mod, "hix2_ds41_engram_gate_add");
+            }
+            if (w.mtp != null) {
+                dspark_concat_taps_k = try device.getKernel(em_mod, "hix2_ds41_dspark_concat_taps");
+            }
+        }
 
         const mc = &w.mc;
         const m: usize = rcfg.max_chunk;
@@ -313,13 +380,13 @@ fn sharedInterDim(mc: *const model_config.ModelConfig) u32 {
         errdefer arena.deinit(device);
 
         const ids_s = try arena.alloc(m * 4, 256);
-        const res_va = (try arena.alloc(m * hc * h * 2, 256)).va;
+        const res_va = (try arena.alloc(m * hc * h * 4, 256)).va;
         const gates_va = (try arena.alloc(m * 24 * 4, 256)).va;
         const prev_gates_va = (try arena.alloc(m * 24 * 4, 256)).va;
         const mhc_part_va = (try arena.alloc(m * 64 * 25 * 4, 256)).va;
         const router_sc_va = (try arena.alloc(m * mc.n_routed_experts * 4, 256)).va;
         const router_ch_va = (try arena.alloc(m * mc.n_routed_experts * 4, 256)).va;
-        const layer_in_va = (try arena.alloc(m * h * 2, 256)).va;
+        const layer_in_va = (try arena.alloc(m * h * 4, 256)).va;
         const norm_out_va = (try arena.alloc(m * h * 2, 256)).va;
         const x_i8_va = (try arena.alloc(m * tk * max_k, 256)).va;
         const x_sc_va = (try arena.alloc(m * tk * 4, 256)).va;
@@ -352,9 +419,50 @@ fn sharedInterDim(mc: *const model_config.ModelConfig) u32 {
         const up_buf_va = (try arena.alloc(up_buf_bytes, 256)).va;
         const routed_out_va = (try arena.alloc(m * tk * h * 2, 256)).va;
         const shared_out_va = (try arena.alloc(m * h * 2, 256)).va;
-        const hidden_last_va = (try arena.alloc(h * 2, 256)).va;
-        const logits_s = try arena.alloc(mc.vocab_size * 4, 256);
+        const verify_cap: usize = if (w.mtp != null) mtp_mod.MAX_DRAFT_BLOCK + 1 else 1;
+        const hidden_last_va = (try arena.alloc(verify_cap * h * 2, 256)).va;
+        const logits_s = try arena.alloc(verify_cap * mc.vocab_size * 4, 256);
         const next_tok_s = try arena.alloc(64, 64);
+
+        var dspark_taps_va: u64 = 0;
+        if (w.mtp) |*mw| {
+            dspark_taps_va = (try arena.alloc(m * mw.n_taps * h * 4, 256)).va;
+        }
+
+        var engram_arena: ?VramArena = null;
+        errdefer if (engram_arena) |*ea| ea.deinit(device);
+        var engram_raw_q_s: [engram_mod.MAX_ENGRAM_LAYERS]VramSlice = @splat(.{ .va = 0, .offset = 0, .size = 0 });
+        var engram_raw_sc_s: [engram_mod.MAX_ENGRAM_LAYERS]VramSlice = @splat(.{ .va = 0, .offset = 0, .size = 0 });
+        var engram_row_ids_host: []u64 = &.{};
+        errdefer if (engram_row_ids_host.len > 0) allocator.free(engram_row_ids_host);
+        var engram_emb_va: u64 = 0;
+        var engram_kv_va: u64 = 0;
+
+        if (w.engram) |*er| {
+            var stage_bytes: usize = 4096;
+            var max_wkv_k: usize = 0;
+            var max_cols: usize = 1;
+            for (0..er.layout.n_layers) |es| {
+                const tbl = er.nvme.tables[es].?;
+                const n_cols = er.layout.layers[es].n_hash_cols;
+                max_cols = @max(max_cols, n_cols);
+                max_wkv_k = @max(max_wkv_k, n_cols * tbl.head_dim);
+                stage_bytes += m * n_cols * tbl.head_dim + m * n_cols * tbl.n_scales + 1024;
+            }
+            const stage_kind: hal.MemKind = .host_gpu_cached;
+            var ea = try VramArena.init(device, 0, stage_bytes, stage_kind);
+            errdefer ea.deinit(device);
+            for (0..er.layout.n_layers) |es| {
+                const tbl = er.nvme.tables[es].?;
+                const n_cols = er.layout.layers[es].n_hash_cols;
+                engram_raw_q_s[es] = try ea.alloc(m * n_cols * tbl.head_dim, 256);
+                engram_raw_sc_s[es] = try ea.alloc(m * n_cols * tbl.n_scales, 256);
+            }
+            engram_row_ids_host = try allocator.alloc(u64, m * max_cols);
+            engram_emb_va = (try arena.alloc(m * max_wkv_k * 2, 256)).va;
+            engram_kv_va = (try arena.alloc(m * (hc + 1) * h * 2, 256)).va;
+            engram_arena = ea;
+        }
 
         return .{
             .allocator = allocator,
@@ -366,6 +474,18 @@ fn sharedInterDim(mc: *const model_config.ModelConfig) u32 {
             .k = k,
             .argmax_k = argmax_k,
             .copy_rows_k = copy_rows_k,
+            .mk_opt = mk_opt,
+            .engram_dequant_k = engram_dequant_k,
+            .engram_gate_k = engram_gate_k,
+            .dspark_concat_taps_k = dspark_concat_taps_k,
+            .engram_arena = engram_arena,
+            .engram_raw_q_s = engram_raw_q_s,
+            .engram_raw_sc_s = engram_raw_sc_s,
+            .engram_row_ids_host = engram_row_ids_host,
+            .engram_emb_va = engram_emb_va,
+            .engram_kv_va = engram_kv_va,
+            .dspark_taps_va = dspark_taps_va,
+            .verify_logits_cap = verify_cap,
             .scratch_arena = arena,
             .ids_s = ids_s,
             .res_va = res_va,
@@ -410,7 +530,180 @@ fn sharedInterDim(mc: *const model_config.ModelConfig) u32 {
 
     pub fn deinit(self: *Runner) void {
         for (&self.decode_graphs) |*gs| gs.deinit(self.allocator);
+        if (self.engram_row_ids_host.len > 0) self.allocator.free(self.engram_row_ids_host);
+        if (self.engram_arena) |*ea| ea.deinit(self.device);
         self.scratch_arena.deinit(self.device);
+    }
+
+    pub fn baseKernels(self: *const Runner) mtp_mod.BaseDs41Kernels {
+        return .{
+            .embed_gather = self.k.embed_gather,
+            .rmsnorm = self.k.rmsnorm,
+            .mhc_gates_p1 = self.k.mhc_gates_p1,
+            .mhc_gates_p2 = self.k.mhc_gates_p2,
+            .mhc_pre_mix = self.k.mhc_pre_mix,
+            .mhc_combine = self.k.mhc_combine,
+            .mhc_collapse = self.k.mhc_collapse,
+            .rope_partial = self.k.rope_partial,
+            .strided_copy_2d = self.k.strided_copy_2d,
+            .copy_rows = self.copy_rows_k,
+            .router_p1 = self.k.router_p1,
+            .router_p2 = self.k.router_p2,
+            .clamped_swiglu = self.k.clamped_swiglu,
+            .moe_accum = self.k.moe_accum,
+            .dense_bf16_gemv = self.k.dense_bf16_gemv,
+            .argmax_f32 = self.argmax_k,
+        };
+    }
+
+    fn prepareEngram(
+        self: *Runner,
+        tokens: []const u32,
+        start_pos: u32,
+        ngram_opt: ?*engram_mod.NgramHashState,
+    ) !void {
+        if (self.rcfg.allow_no_engram) return;
+        const er = &(self.w.engram orelse return);
+        var tmp_ng: engram_mod.NgramHashState = undefined;
+        var ng: *engram_mod.NgramHashState = undefined;
+        var own_ng = false;
+        if (ngram_opt) |ext_ng| {
+            ng = ext_ng;
+        } else {
+            tmp_ng = engram_mod.NgramHashState.init(self.allocator);
+            own_ng = true;
+            ng = &tmp_ng;
+        }
+        defer if (own_ng) tmp_ng.deinit();
+
+        const hash_start: u32 = if (own_ng) 0 else start_pos;
+        const m_tokens = tokens.len;
+        const ea = self.engram_arena orelse return error.MissingHostPtr;
+        const ea_host = ea.buf.host_ptr orelse return error.MissingHostPtr;
+        for (0..er.layout.n_layers) |es| {
+            const tbl = er.nvme.tables[es] orelse return error.MissingEngramWeights;
+            const n_cols = er.layout.layers[es].n_hash_cols;
+            const row_ids = self.engram_row_ids_host[0 .. m_tokens * n_cols];
+            try ng.computeLayerHashes(&er.layout, &er.tmap, tokens, hash_start, null, es, row_ids);
+            const q_buf = ea_host + self.engram_raw_q_s[es].offset;
+            const sc_buf = ea_host + self.engram_raw_sc_s[es].offset;
+            const q_bytes = m_tokens * n_cols * tbl.head_dim;
+            const sc_bytes = m_tokens * n_cols * tbl.n_scales;
+            try er.nvme.gatherRows(es, row_ids, q_buf[0..q_bytes], sc_buf[0..sc_bytes]);
+        }
+    }
+
+    fn copyWindowRange(
+        self: *const Runner,
+        src_va: u64,
+        src_stride: u32,
+        dst_va: u64,
+        dst_stride: u32,
+        n_layers: u32,
+        n_elems: u32,
+    ) !void {
+        const tot = n_layers * n_elems;
+        if (tot == 0) return;
+        try self.sub(self.k.strided_copy_2d, .{ (tot + 255) / 256, 1, 1 }, .{ 256, 1, 1 }, abi.Hix2Ds41StridedCopy2dArgs{
+            .src_va = src_va,
+            .dst_va = dst_va,
+            .m_tokens = n_layers,
+            .width = n_elems,
+            .src_stride = src_stride,
+            .dst_stride = dst_stride,
+        });
+    }
+
+    fn saveVerifyBackup(self: *const Runner, kv: *const KvState, start_pos: u32, m_tokens: u32) !void {
+        const hd = kv.kv_stride_elems;
+        const win_cap = kv.window_cap;
+        const s0 = start_pos % win_cap;
+        const part1 = @min(m_tokens, win_cap - s0);
+        const part2 = m_tokens - part1;
+        const win_stride = win_cap * hd;
+        const bk_stride = kv.max_verify_tokens * hd;
+        try self.copyWindowRange(
+            kv.window_va + @as(u64, s0) * hd * 2,
+            win_stride,
+            kv.window_backup_va,
+            bk_stride,
+            kv.n_layers,
+            part1 * hd,
+        );
+        if (part2 > 0) {
+            try self.copyWindowRange(
+                kv.window_va,
+                win_stride,
+                kv.window_backup_va + @as(u64, part1) * hd * 2,
+                bk_stride,
+                kv.n_layers,
+                part2 * hd,
+            );
+        }
+    }
+
+    /// Restores rejected KV window slots and uneven ratio-2 partial buffers after MTP verify mismatch.
+    pub fn restoreVerifyBackup(
+        self: *const Runner,
+        kv: *const KvState,
+        start_pos: u32,
+        n_acc: u32,
+        n_drafted: u32,
+    ) !void {
+        const hd = kv.kv_stride_elems;
+        const win_cap = kv.window_cap;
+        const valid_end = start_pos + n_acc + 1;
+        const n_rej = n_drafted - n_acc;
+        const win_stride = win_cap * hd;
+        const bk_stride = kv.max_verify_tokens * hd;
+
+        if (n_rej > 0) {
+            const s_rej = valid_end % win_cap;
+            const part1 = @min(n_rej, win_cap - s_rej);
+            const part2 = n_rej - part1;
+            const bk_off = @as(u64, n_acc + 1) * hd * 2;
+            try self.copyWindowRange(
+                kv.window_backup_va + bk_off,
+                bk_stride,
+                kv.window_va + @as(u64, s_rej) * hd * 2,
+                win_stride,
+                kv.n_layers,
+                part1 * hd,
+            );
+            if (part2 > 0) {
+                try self.copyWindowRange(
+                    kv.window_backup_va + bk_off + @as(u64, part1) * hd * 2,
+                    bk_stride,
+                    kv.window_va,
+                    win_stride,
+                    kv.n_layers,
+                    part2 * hd,
+                );
+            }
+        }
+
+        if ((valid_end & 1) == 1) {
+            const row_off = @as(u64, n_acc) * hd * 2;
+            for (0..kv.n_owners) |oi| {
+                if (kv.owner_ratios[oi] <= 1) continue;
+                const owner_off = @as(u64, oi) * kv.max_verify_tokens * hd * 2;
+                try self.sub(self.copy_rows_k, .{ (hd + 255) / 256, 1, 1 }, .{ 256, 1, 1 }, abi.Hix2Ds41CopyRowsArgs{
+                    .src_va = kv.verify_comp_kv_va + owner_off + row_off,
+                    .dst_va = kv.partial_kv_vas[oi],
+                    .n_elems = hd,
+                    .pad0 = 0,
+                });
+                try self.sub(self.copy_rows_k, .{ (hd + 255) / 256, 1, 1 }, .{ 256, 1, 1 }, abi.Hix2Ds41CopyRowsArgs{
+                    .src_va = kv.verify_comp_gate_va + owner_off + row_off,
+                    .dst_va = kv.partial_gate_vas[oi],
+                    .n_elems = hd,
+                    .pad0 = 0,
+                });
+            }
+        }
+
+        try self.device.submitBarrier(self.q, &.{}, self.sig);
+        try self.device.waitSignal(self.q, self.sig, 60_000_000_000);
     }
 
     fn sub(self: *const Runner, kd: hal.KernelDesc, grid: [3]u32, block: [3]u32, args: anytype) !void {
@@ -449,6 +742,22 @@ fn sharedInterDim(mc: *const model_config.ModelConfig) u32 {
         const r = mat.desc.r_total;
         const k_cols = mat.desc.k_cols;
         if (m_tokens < self.rcfg.prefill_nax_min_m) {
+            if (m_tokens > 1 and m_tokens <= 8) {
+                try self.sub(self.k.v6_gemv_a8_sk16_m8, .{ (r + 15) / 16, 1, 1 }, .{ 512, 1, 1 }, abi.Hix2V5GemvA8Args{
+                    .x_i8_va = x_i8_va,
+                    .x_sc_va = x_sc_va,
+                    .desc_va = mat.desc_va,
+                    .router_ids_va = 0,
+                    .out_va = out_va,
+                    .m_tokens = m_tokens,
+                    .out_stride = r,
+                    .expert_mod = 1,
+                    .x_src_div = 1,
+                    .out_f32 = 0,
+                    .use_slc = 0,
+                });
+                return;
+            }
             try self.sub(self.k.v6_gemv_a8_sk16, .{ (r + 15) / 16, m_tokens, 1 }, .{ 512, 1, 1 }, abi.Hix2V5GemvA8Args{
                 .x_i8_va = x_i8_va,
                 .x_sc_va = x_sc_va,
@@ -597,6 +906,9 @@ fn sharedInterDim(mc: *const model_config.ModelConfig) u32 {
         start_pos: u32,
         patches_out: ?*std.ArrayList(DecodePatch),
         active_graph: *const ?aql_graph.AqlGraph,
+        capture_dspark_taps: bool,
+        want_all_logits: bool,
+        save_verify_comp: bool,
     ) !void {
         const mc = &self.w.mc;
         const m_tokens: u32 = @intCast(tokens.len);
@@ -625,10 +937,59 @@ fn sharedInterDim(mc: *const model_config.ModelConfig) u32 {
             .hidden = h,
             .stream_count = hc,
             .embed_is_bf16 = @intFromBool(self.w.embed_is_bf16),
+            .out_is_f32 = 1,
+            .pad0 = 0,
         });
 
         var has_prev = false;
         for (self.w.layers, 0..) |*lay, li| {
+            const l_u32: u32 = @intCast(li);
+            if (!self.rcfg.allow_no_engram) {
+                if (lay.engram) |el| {
+                    const er = &self.w.engram.?;
+                    const n_cols: u32 = @intCast(er.layout.layers[el.slot].n_hash_cols);
+                    try self.sub(self.engram_dequant_k.?, .{ m_tokens * n_cols, 1, 1 }, .{ 256, 1, 1 }, abi.Hix2Ds41EngramDequantArgs{
+                        .raw_q_va = self.engram_raw_q_s[el.slot].va,
+                        .raw_sc_va = self.engram_raw_sc_s[el.slot].va,
+                        .out_f16_va = self.engram_emb_va,
+                        .token_mask_va = 0,
+                        .m_tokens = m_tokens,
+                        .n_hash_cols = n_cols,
+                        .head_dim = el.embed_head_dim,
+                        .pad0 = 0,
+                    });
+                    try mtp_mod.launchMxfp8Matmul(self.device, self.q, &self.mk_opt.?, el.wkv, self.engram_emb_va, m_tokens, self.engram_kv_va);
+                    try self.sub(self.engram_gate_k.?, .{ m_tokens, hc, 1 }, .{ 256, 1, 1 }, abi.Hix2Ds41EngramGateArgs{
+                        .res_va = self.res_va,
+                        .kv_va = self.engram_kv_va,
+                        .qk_weight_va = el.qk_weight_va,
+                        .token_mask_va = 0,
+                        .m_tokens = m_tokens,
+                        .hc_mult = hc,
+                        .hidden = h,
+                        .res_is_f32 = 1,
+                        .rms_eps = eps,
+                        .clamp_value = 1e-6,
+                        .inv_sqrt_dim = 1.0 / @sqrt(@as(f32, @floatFromInt(h))),
+                        .pad1 = 0,
+                    });
+                }
+            }
+            if (capture_dspark_taps and self.dspark_taps_va != 0) {
+                if (ds41_cfg.dsparkTargetSlotForLayer(mc, l_u32)) |tap_idx| {
+                    try self.sub(self.dspark_concat_taps_k.?, .{ m_tokens, (h + 255) / 256, 1 }, .{ 256, 1, 1 }, abi.Hix2Ds41DsparkTapsArgs{
+                        .res_va = self.res_va,
+                        .out_va = self.dspark_taps_va,
+                        .m_tokens = m_tokens,
+                        .hc_mult = hc,
+                        .hidden = h,
+                        .tap_idx = @intCast(tap_idx),
+                        .n_taps = self.w.mtp.?.n_taps,
+                        .io_flags = 3,
+                    });
+                }
+            }
+
             const ratio = lay.compress_ratio;
             const compressed: u32 = if (ratio != 0) 1 else 0;
             const rope_theta: f32 = if (ratio != 0) mc.compress_rope_theta else mc.rope_theta;
@@ -648,6 +1009,8 @@ fn sharedInterDim(mc: *const model_config.ModelConfig) u32 {
                 .sinkhorn_iters = mc.hc_sinkhorn_iters,
                 .hc_eps = mc.hc_eps,
                 .rms_eps = eps,
+                .res_is_f32 = 1,
+                .pad0 = 0,
             };
             try self.sub(self.k.mhc_gates_p1, .{ m_tokens, 64, 1 }, .{ 128, 1, 1 }, attn_mhc_args);
             try self.sub(self.k.mhc_gates_p2, .{ m_tokens, 1, 1 }, .{ 32, 1, 1 }, attn_mhc_args);
@@ -658,7 +1021,7 @@ fn sharedInterDim(mc: *const model_config.ModelConfig) u32 {
                 .m_tokens = m_tokens,
                 .hidden = h,
                 .has_prev = @intFromBool(has_prev),
-                .pad0 = 0,
+                .io_flags = 3,
             });
             try self.sub(self.k.rmsnorm, .{ m_tokens, 1, 1 }, .{ 256, 1, 1 }, abi.Hix2Ds41RmsNormArgs{
                 .x_va = self.layer_in_va,
@@ -669,7 +1032,7 @@ fn sharedInterDim(mc: *const model_config.ModelConfig) u32 {
                 .in_stride = h,
                 .out_stride = h,
                 .w_is_bf16 = @intFromBool(lay.attn_norm_is_bf16),
-                .in_is_f32 = 0,
+                .in_is_f32 = 1,
                 .out_is_f32 = 0,
                 .eps = eps,
             });
@@ -756,6 +1119,22 @@ fn sharedInterDim(mc: *const model_config.ModelConfig) u32 {
                 try self.projectPreQuantized(comp.wkv, self.x_i8_va, self.x_sc_va, m_tokens, self.comp_kv_tmp_va);
                 if (ratio > 1) {
                     try self.projectPreQuantized(comp.wgate.?, self.x_i8_va, self.x_sc_va, m_tokens, self.comp_gate_tmp_va);
+                    if (save_verify_comp) {
+                        const cp_elems = m_tokens * head_dim;
+                        const owner_off = @as(u64, owner) * kv.max_verify_tokens * head_dim * 2;
+                        try self.sub(self.copy_rows_k, .{ (cp_elems + 255) / 256, 1, 1 }, .{ 256, 1, 1 }, abi.Hix2Ds41CopyRowsArgs{
+                            .src_va = self.comp_kv_tmp_va,
+                            .dst_va = kv.verify_comp_kv_va + owner_off,
+                            .n_elems = cp_elems,
+                            .pad0 = 0,
+                        });
+                        try self.sub(self.copy_rows_k, .{ (cp_elems + 255) / 256, 1, 1 }, .{ 256, 1, 1 }, abi.Hix2Ds41CopyRowsArgs{
+                            .src_va = self.comp_gate_tmp_va,
+                            .dst_va = kv.verify_comp_gate_va + owner_off,
+                            .n_elems = cp_elems,
+                            .pad0 = 0,
+                        });
+                    }
                 }
 
                 var new_rows: u32 = 0;
@@ -935,24 +1314,44 @@ fn sharedInterDim(mc: *const model_config.ModelConfig) u32 {
                     const use_cand: u32 = if (mc.candidate_source_layer_id >= 0 and li > @as(usize, @intCast(mc.candidate_source_layer_id))) 1 else 0;
                     const is_cand_src: bool = (mc.candidate_source_layer_id >= 0 and li == @as(usize, @intCast(mc.candidate_source_layer_id)));
 
-                    try self.sub(self.k.indexer_score, .{ max_c_rows, m_tokens, 1 }, .{ 32, 1, 1 }, abi.Hix2Ds41IndexerScoreArgs{
-                        .q_idx_va = self.q_idx_va,
-                        .weights_va = self.w_idx_va,
-                        .k_idx_va = kv.index_k_vas[kv_owner],
-                        .cand_mask_va = if (use_cand != 0) kv.cand_mask_va else 0,
-                        .out_scores_va = self.scores_va,
-                        .m_tokens = m_tokens,
-                        .kv_len = max_c_rows,
-                        .max_kv_stride = max_c_rows,
-                        .n_heads = idx_heads,
-                        .head_dim = idx_dim,
-                        .use_cand_mask = use_cand,
-                        .start_pos = start_pos,
-                        .ratio = ratio,
-                        .weight_scale = idx_w_scale,
-                        .pad0 = 0,
-                    });
-                    try recordPatch(patches_out, active_graph, .{ .ka_off = 0, .kind = .idx_score, .ratio = ratio });
+                    if (m_tokens >= 16 and idx_dim == 128) {
+                        try self.sub(self.k.indexer_score_nax, .{ (max_c_rows + 31) / 32, (m_tokens + 31) / 32, 1 }, .{ 256, 1, 1 }, abi.Hix2Ds41IndexerScoreArgs{
+                            .q_idx_va = self.q_idx_va,
+                            .weights_va = self.w_idx_va,
+                            .k_idx_va = kv.index_k_vas[kv_owner],
+                            .cand_mask_va = if (use_cand != 0) kv.cand_mask_va else 0,
+                            .out_scores_va = self.scores_va,
+                            .m_tokens = m_tokens,
+                            .kv_len = max_c_rows,
+                            .max_kv_stride = max_c_rows,
+                            .n_heads = idx_heads,
+                            .head_dim = idx_dim,
+                            .use_cand_mask = use_cand,
+                            .start_pos = start_pos,
+                            .ratio = ratio,
+                            .weight_scale = idx_w_scale,
+                            .pad0 = 0,
+                        });
+                    } else {
+                        try self.sub(self.k.indexer_score, .{ max_c_rows, m_tokens, 1 }, .{ 32, 1, 1 }, abi.Hix2Ds41IndexerScoreArgs{
+                            .q_idx_va = self.q_idx_va,
+                            .weights_va = self.w_idx_va,
+                            .k_idx_va = kv.index_k_vas[kv_owner],
+                            .cand_mask_va = if (use_cand != 0) kv.cand_mask_va else 0,
+                            .out_scores_va = self.scores_va,
+                            .m_tokens = m_tokens,
+                            .kv_len = max_c_rows,
+                            .max_kv_stride = max_c_rows,
+                            .n_heads = idx_heads,
+                            .head_dim = idx_dim,
+                            .use_cand_mask = use_cand,
+                            .start_pos = start_pos,
+                            .ratio = ratio,
+                            .weight_scale = idx_w_scale,
+                            .pad0 = 0,
+                        });
+                        try recordPatch(patches_out, active_graph, .{ .ka_off = 0, .kind = .idx_score, .ratio = ratio });
+                    }
 
                     try self.sub(self.k.indexer_topk, .{ m_tokens, 1, 1 }, .{ 256, 1, 1 }, abi.Hix2Ds41IndexerTopkArgs{
                         .scores_va = self.scores_va,
@@ -1080,6 +1479,8 @@ fn sharedInterDim(mc: *const model_config.ModelConfig) u32 {
                 .gates_va = self.gates_va,
                 .m_tokens = m_tokens,
                 .hidden = h,
+                .res_is_f32 = 1,
+                .pad0 = 0,
             });
             try self.sub(self.copy_rows_k, .{ (m_tokens * 48 + 255) / 256, 1, 1 }, .{ 256, 1, 1 }, abi.Hix2Ds41CopyRowsArgs{
                 .src_va = self.gates_va,
@@ -1103,6 +1504,8 @@ fn sharedInterDim(mc: *const model_config.ModelConfig) u32 {
                 .sinkhorn_iters = mc.hc_sinkhorn_iters,
                 .hc_eps = mc.hc_eps,
                 .rms_eps = eps,
+                .res_is_f32 = 1,
+                .pad0 = 0,
             };
             try self.sub(self.k.mhc_gates_p1, .{ m_tokens, 64, 1 }, .{ 128, 1, 1 }, ffn_mhc_args);
             try self.sub(self.k.mhc_gates_p2, .{ m_tokens, 1, 1 }, .{ 32, 1, 1 }, ffn_mhc_args);
@@ -1113,7 +1516,7 @@ fn sharedInterDim(mc: *const model_config.ModelConfig) u32 {
                 .m_tokens = m_tokens,
                 .hidden = h,
                 .has_prev = 1,
-                .pad0 = 0,
+                .io_flags = 3,
             });
             try self.sub(self.k.rmsnorm, .{ m_tokens, 1, 1 }, .{ 256, 1, 1 }, abi.Hix2Ds41RmsNormArgs{
                 .x_va = self.layer_in_va,
@@ -1124,7 +1527,7 @@ fn sharedInterDim(mc: *const model_config.ModelConfig) u32 {
                 .in_stride = h,
                 .out_stride = h,
                 .w_is_bf16 = @intFromBool(lay.ffn_norm_is_bf16),
-                .in_is_f32 = 0,
+                .in_is_f32 = 1,
                 .out_is_f32 = 0,
                 .eps = eps,
             });
@@ -1331,6 +1734,8 @@ fn sharedInterDim(mc: *const model_config.ModelConfig) u32 {
                 .gates_va = self.gates_va,
                 .m_tokens = m_tokens,
                 .hidden = h,
+                .res_is_f32 = 1,
+                .pad0 = 0,
             });
             try self.sub(self.copy_rows_k, .{ (m_tokens * 48 + 255) / 256, 1, 1 }, .{ 256, 1, 1 }, abi.Hix2Ds41CopyRowsArgs{
                 .src_va = self.gates_va,
@@ -1340,35 +1745,38 @@ fn sharedInterDim(mc: *const model_config.ModelConfig) u32 {
             });
         }
 
-        // Collapse last token's 4 streams + final norm + LM head + greedy argmax
-        const last_res_va = self.res_va + @as(u64, m_tokens - 1) * hc * h * 2;
-        const last_pg_va = self.prev_gates_va + @as(u64, m_tokens - 1) * 24 * 4;
-        try self.sub(self.k.mhc_collapse, .{ 1, 1, 1 }, .{ 256, 1, 1 }, abi.Hix2Ds41MhcCollapseArgs{
-            .res_va = last_res_va,
-            .prev_gates_va = last_pg_va,
+        // Collapse 4 streams (last token or all verify tokens) + final norm + LM head + greedy argmax
+        const n_out: u32 = if (want_all_logits) m_tokens else 1;
+        const out_res_va = if (want_all_logits) self.res_va else self.res_va + @as(u64, m_tokens - 1) * hc * h * 4;
+        const out_pg_va = if (want_all_logits) self.prev_gates_va else self.prev_gates_va + @as(u64, m_tokens - 1) * 24 * 4;
+        try self.sub(self.k.mhc_collapse, .{ n_out, 1, 1 }, .{ 256, 1, 1 }, abi.Hix2Ds41MhcCollapseArgs{
+            .res_va = out_res_va,
+            .prev_gates_va = out_pg_va,
             .norm_w_va = self.w.norm_va,
             .out_va = self.hidden_last_va,
-            .m_tokens = 1,
+            .m_tokens = n_out,
             .hidden = h,
-            .has_prev = 1,
+            .has_prev = @intFromBool(has_prev),
             .w_is_bf16 = @intFromBool(self.w.norm_is_bf16),
             .rms_eps = eps,
-            .pad0 = 0,
+            .res_is_f32 = 1,
         });
-        try self.sub(self.k.dense_bf16_gemv, .{ (mc.vocab_size + 3) / 4, 1, 1 }, .{ 128, 1, 1 }, Hix2Ds41Bf16GemvArgs{
+        const lm_batched = (n_out > 1 and n_out <= 8);
+        try self.sub(self.k.dense_bf16_gemv, .{ (mc.vocab_size + 3) / 4, if (lm_batched) 1 else n_out, 1 }, .{ 128, 1, 1 }, Hix2Ds41Bf16GemvArgs{
             .x_va = self.hidden_last_va,
             .w_va = self.w.head_va,
             .out_va = self.logits_s.va,
-            .m_tokens = 1,
+            .m_tokens = n_out,
             .n_rows = mc.vocab_size,
             .k_cols = h,
             .w_is_bf16 = @intFromBool(self.w.head_is_bf16),
             .out_f32 = 1,
+            .pad0 = if (lm_batched) 1 else 0,
         });
-        try self.sub(self.argmax_k, .{ 1, 1, 1 }, .{ 256, 1, 1 }, abi.Hix2Ds41ArgmaxArgs{
+        try self.sub(self.argmax_k, .{ n_out, 1, 1 }, .{ 256, 1, 1 }, abi.Hix2Ds41ArgmaxArgs{
             .logits_va = self.logits_s.va,
             .out_ids_va = self.next_tok_s.va,
-            .m_tokens = 1,
+            .m_tokens = n_out,
             .vocab = mc.vocab_size,
         });
     }
@@ -1390,18 +1798,27 @@ fn sharedInterDim(mc: *const model_config.ModelConfig) u32 {
         return &self.decode_graphs[slot];
     }
 
-    pub fn forwardStep(self: *Runner, kv: *KvState, tokens: []const u32, start_pos: u32) !u32 {
+    pub fn forwardStep(
+        self: *Runner,
+        kv: *KvState,
+        tokens: []const u32,
+        start_pos: u32,
+        ngram_opt: ?*engram_mod.NgramHashState,
+        capture_dspark_taps: bool,
+    ) !u32 {
         if (tokens.len == 0 or tokens.len > self.rcfg.max_chunk) return error.InvalidArgs;
+        try self.prepareEngram(tokens, start_pos, ngram_opt);
         try self.scratch_arena.copyIn(self.device, self.ids_s, std.mem.sliceAsBytes(tokens));
 
-        if (tokens.len == 1 and start_pos >= 2) {
+        const graph_taps = (self.dspark_taps_va != 0);
+        if (tokens.len == 1 and start_pos >= 2 and capture_dspark_taps == graph_taps) {
             const gs = self.getOrInitKvGraphSet(kv);
             const dg = &gs.parity[start_pos & 1];
             if (dg.graph == null) {
                 dg.graph = try aql_graph.AqlGraph.init(self.allocator, self.device, 0, 512 * 1024);
                 try self.device.beginGraphCapture(self.q, &(dg.graph.?));
                 errdefer _ = self.device.endGraphCapture(self.q) catch {};
-                try self.runForwardImpl(kv, tokens, start_pos, &dg.patches, &dg.graph);
+                try self.runForwardImpl(kv, tokens, start_pos, &dg.patches, &dg.graph, graph_taps, false, false);
                 try self.device.endGraphCapture(self.q);
             } else {
                 patchDecodeGraph(dg, kv, start_pos, &self.w.mc);
@@ -1409,7 +1826,7 @@ fn sharedInterDim(mc: *const model_config.ModelConfig) u32 {
             try self.device.replayGraph(self.q, &(dg.graph.?), self.sig);
             try self.device.waitSignal(self.q, self.sig, 60_000_000_000);
         } else {
-            try self.runForwardImpl(kv, tokens, start_pos, null, &self.decode_graphs[0].parity[0].graph);
+            try self.runForwardImpl(kv, tokens, start_pos, null, &self.decode_graphs[0].parity[0].graph, capture_dspark_taps, false, false);
             try self.device.submitBarrier(self.q, &.{}, self.sig);
             try self.device.waitSignal(self.q, self.sig, 60_000_000_000);
         }
@@ -1423,20 +1840,64 @@ fn sharedInterDim(mc: *const model_config.ModelConfig) u32 {
         return next_tok;
     }
 
-    /// Reads the `f32` logits vector from the last `forwardStep` call (length = `mc.vocab_size`).
+    pub fn forwardVerifyStep(
+        self: *Runner,
+        kv: *KvState,
+        tokens: []const u32,
+        start_pos: u32,
+        ngram_opt: ?*engram_mod.NgramHashState,
+        out_logits_rows: ?[]f32,
+        out_argmax: []u32,
+    ) !void {
+        if (tokens.len == 0 or tokens.len > self.verify_logits_cap or tokens.len > self.rcfg.max_chunk) return error.InvalidArgs;
+        if (out_argmax.len != tokens.len) return error.LengthMismatch;
+        if (out_logits_rows) |lr| {
+            if (lr.len != tokens.len * self.w.mc.vocab_size) return error.LengthMismatch;
+        }
+        try self.saveVerifyBackup(kv, start_pos, @intCast(tokens.len));
+        try self.prepareEngram(tokens, start_pos, ngram_opt);
+        try self.scratch_arena.copyIn(self.device, self.ids_s, std.mem.sliceAsBytes(tokens));
+        try self.runForwardImpl(kv, tokens, start_pos, null, &self.decode_graphs[0].parity[0].graph, self.dspark_taps_va != 0, true, true);
+        try self.device.submitBarrier(self.q, &.{}, self.sig);
+        try self.device.waitSignal(self.q, self.sig, 60_000_000_000);
+        try self.scratch_arena.copyOut(self.device, std.mem.sliceAsBytes(out_argmax), .{
+            .va = self.next_tok_s.va,
+            .offset = self.next_tok_s.offset,
+            .size = tokens.len * 4,
+        });
+        if (out_logits_rows) |lr| {
+            try self.scratch_arena.copyOut(self.device, std.mem.sliceAsBytes(lr), .{
+                .va = self.logits_s.va,
+                .offset = self.logits_s.offset,
+                .size = tokens.len * self.w.mc.vocab_size * 4,
+            });
+        }
+    }
+
+    /// Reads the `f32` logits vector from the last single-output `forwardStep` call (length = `mc.vocab_size`).
     pub fn readLastLogits(self: *const Runner, out_logits: []f32) !void {
         if (out_logits.len != self.w.mc.vocab_size) return error.LengthMismatch;
-        try self.scratch_arena.copyOut(self.device, std.mem.sliceAsBytes(out_logits), self.logits_s);
+        try self.scratch_arena.copyOut(self.device, std.mem.sliceAsBytes(out_logits), .{
+            .va = self.logits_s.va,
+            .offset = self.logits_s.offset,
+            .size = self.w.mc.vocab_size * 4,
+        });
     }
 };
 
-test "deepseek41 validateEngramSupport rejects nonzero engram_layer_mask unless allow_no_engram" {
+test "deepseek41 validateEngramSupport validates Engram geometry cleanly" {
     var mc = model_config.ModelConfig{};
     mc.engram_layer_mask = 0;
     try validateEngramSupport(&mc, false);
     try validateEngramSupport(&mc, true);
 
     mc.engram_layer_mask = ds41_cfg.DeepSeek41Defaults.engram_layer_mask;
+    mc.engram_max_ngram_size = 4;
+    mc.engram_n_heads = 8;
+    mc.engram_head_dim = 256;
+    try validateEngramSupport(&mc, false);
+    try validateEngramSupport(&mc, true);
+    mc.engram_head_dim = 17;
     try std.testing.expectError(error.UnsupportedEngramLayers, validateEngramSupport(&mc, false));
     try validateEngramSupport(&mc, true);
 

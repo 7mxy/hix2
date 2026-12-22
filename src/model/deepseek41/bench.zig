@@ -7,6 +7,7 @@ const hal = @import("../../hal/hal.zig");
 const model_config = @import("../../loader/model_config.zig");
 const ds41_weights = @import("weights.zig");
 const ds41_runner = @import("runner.zig");
+const engram_mod = @import("engram.zig");
 
 fn ms(io: std.Io, t0: std.Io.Timestamp) f64 {
     return @as(f64, @floatFromInt(t0.durationTo(std.Io.Timestamp.now(io, .awake)).nanoseconds)) / 1.0e6;
@@ -21,6 +22,7 @@ pub fn runBench(
     hsaco_dir: []const u8,
     mem_kind: hal.MemKind,
     model_dir: []const u8,
+    tokenizer_path: ?[]const u8,
     mc: model_config.ModelConfig,
     tokens: u32,
     iters: u32,
@@ -41,7 +43,11 @@ pub fn runBench(
         }
         return err;
     };
-    var w = try ds41_weights.loadFromDir(allocator, io, device, mem_kind, model_dir, mc, out);
+    var w = try ds41_weights.loadFromDirWithOptions(allocator, io, device, mem_kind, model_dir, mc, .{
+        .allow_no_engram = allow_no_engram,
+        .tokenizer_path = tokenizer_path,
+        .speculator_mode = .none,
+    }, out);
     defer w.deinit();
 
     const max_seq: u32 = @max(tokens + iters + 64, 4096);
@@ -55,6 +61,9 @@ pub fn runBench(
 
     var kv = try ds41_runner.KvState.init(device, mem_kind, &w.mc, rcfg);
     defer kv.deinit(device);
+
+    var ngram = engram_mod.NgramHashState.init(allocator);
+    defer ngram.deinit();
 
     const ids = try allocator.alloc(u32, tokens);
     defer allocator.free(ids);
@@ -74,19 +83,20 @@ pub fn runBench(
 
     // Warmup 1 chunk + 2 decode tokens
     const w_chunk = @min(tokens, rcfg.max_chunk);
-    var last_tok = try rn.forwardStep(&kv, ids[0..w_chunk], 0);
-    _ = try rn.forwardStep(&kv, &.{last_tok}, w_chunk);
+    var last_tok = try rn.forwardStep(&kv, ids[0..w_chunk], 0, &ngram, false);
+    _ = try rn.forwardStep(&kv, &.{last_tok}, w_chunk, &ngram, false);
 
     // Measured synthetic prefill loop over `tokens`
     var pf_best: f64 = std.math.inf(f64);
     var pf_total: f64 = 0.0;
     const n_pf_iters = @max(@as(u32, 1), @min(iters, 3));
     for (0..n_pf_iters) |_| {
+        ngram.reset();
         const t0 = std.Io.Timestamp.now(io, .awake);
         var pos: u32 = 0;
         while (pos < tokens) {
             const c = @min(tokens - pos, rcfg.max_chunk);
-            last_tok = try rn.forwardStep(&kv, ids[pos .. pos + c], pos);
+            last_tok = try rn.forwardStep(&kv, ids[pos .. pos + c], pos, &ngram, false);
             pos += c;
         }
         const dt = ms(io, t0);
@@ -109,7 +119,7 @@ pub fn runBench(
     var dec_best: f64 = std.math.inf(f64);
     for (0..n_dec_iters) |i| {
         const ti0 = std.Io.Timestamp.now(io, .awake);
-        last_tok = try rn.forwardStep(&kv, &.{last_tok}, tokens + @as(u32, @intCast(i)));
+        last_tok = try rn.forwardStep(&kv, &.{last_tok}, tokens + @as(u32, @intCast(i)), &ngram, false);
         dec_best = @min(dec_best, ms(io, ti0));
     }
     const dec_total_ms = ms(io, t_dec0);

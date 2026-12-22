@@ -99,12 +99,16 @@ fn radixSelectTopKRaw(logits: []const f32, top_k: u32) f32 {
     return orderedU32ToFloat(thresh_u);
 }
 
+pub inline fn isGreedy(sp: SamplingParams) bool {
+    return sp.temperature <= 0.0 or sp.top_k == 1;
+}
+
 pub fn sampleFromLogits(logits: []const f32, sp: SamplingParams, softcap: f32, rand_u: f64) u32 {
     const n = logits.len;
     if (n == 0) return 0;
 
     // Softcap tanh is strictly monotonic, so greedy argmax skips it completely.
-    if (sp.temperature <= 0.0 or sp.top_k == 1) {
+    if (isGreedy(sp)) {
         return argmaxRawLogits(logits).idx;
     }
 
@@ -246,6 +250,9 @@ test "greedy argmax and softcap sampling basics" {
     const logits = [_]f32{ 1.0, 4.0, 2.5, -1.0 };
     try std.testing.expectEqual(@as(u32, 1), sampleFromLogits(&logits, .{}, 30.0, 0.5));
     try std.testing.expectEqual(@as(u32, 1), sampleFromLogits(&logits, .{ .temperature = 0.8, .top_k = 1 }, 30.0, 0.25));
+    try std.testing.expect(isGreedy(.{ .temperature = 0.0, .top_k = 40, .top_p = 0.9 }));
+    try std.testing.expect(isGreedy(.{ .temperature = 0.8, .top_k = 1, .top_p = 0.9 }));
+    try std.testing.expect(!isGreedy(.{ .temperature = 0.7, .top_k = 0, .top_p = 0.9 }));
 
     const ties = [_]f32{ std.math.nan(f32), 4.0, 2.5, 4.0, -2.0, 0.0, 3.0, 2.0 };
     try std.testing.expectEqual(@as(u32, 1), sampleFromLogits(&ties, .{}, 10.0, 0.5));

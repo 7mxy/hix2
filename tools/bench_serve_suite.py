@@ -64,7 +64,7 @@ def stream_chat(
     prompt: str,
     max_tokens: int,
     temperature: float = 0.0,
-    timeout: float = 900.0,
+    timeout: float = 1800.0,
 ) -> Dict[str, Any]:
     body = json.dumps({
         "model": model,

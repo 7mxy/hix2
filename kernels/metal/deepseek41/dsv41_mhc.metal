@@ -9,12 +9,20 @@ kernel void hix2_ds41_embed_gather(
     if (m >= a.m_tokens) return;
     const uint32_t tok = reinterpret_cast<device const uint32_t*>(a.ids_va)[m];
     device const uint16_t* emb = reinterpret_cast<device const uint16_t*>(a.embed_va) + uint64_t(tok) * a.hidden;
-    device uint16_t* out = reinterpret_cast<device uint16_t*>(a.out_va) + uint64_t(m) * a.stream_count * a.hidden;
+    device uint16_t* out16 = reinterpret_cast<device uint16_t*>(a.out_va) + uint64_t(m) * a.stream_count * a.hidden;
+    device float* out32 = reinterpret_cast<device float*>(a.out_va) + uint64_t(m) * a.stream_count * a.hidden;
     for (uint32_t h = lid.x; h < a.hidden; h += 256u) {
         const uint16_t raw = emb[h];
-        const uint16_t f16v = (a.embed_is_bf16 != 0u) ? hix2_f2h_bits(hix2_bf16_bits2f(raw)) : raw;
-        for (uint32_t s = 0u; s < a.stream_count; ++s) {
-            out[uint64_t(s) * a.hidden + h] = f16v;
+        if (a.out_is_f32 != 0u) {
+            const float fv = (a.embed_is_bf16 != 0u) ? hix2_bf16_bits2f(raw) : hix2_h_bits2f(raw);
+            for (uint32_t s = 0u; s < a.stream_count; ++s) {
+                out32[uint64_t(s) * a.hidden + h] = fv;
+            }
+        } else {
+            const uint16_t f16v = (a.embed_is_bf16 != 0u) ? hix2_f2h_bits(hix2_bf16_bits2f(raw)) : raw;
+            for (uint32_t s = 0u; s < a.stream_count; ++s) {
+                out16[uint64_t(s) * a.hidden + h] = f16v;
+            }
         }
     }
 }
@@ -66,7 +74,8 @@ kernel void hix2_ds41_mhc_gates(
     const uint32_t wave = tid >> 5;
     const uint32_t dim4 = a.hidden * 4u;
 
-    device const uint16_t* res = reinterpret_cast<device const uint16_t*>(a.res_va) + uint64_t(m) * dim4;
+    device const uint16_t* res16 = reinterpret_cast<device const uint16_t*>(a.res_va) + uint64_t(m) * dim4;
+    device const float* res32 = reinterpret_cast<device const float*>(a.res_va) + uint64_t(m) * dim4;
     device const float* fn = reinterpret_cast<device const float*>(a.fn_va);
     device const float* base = reinterpret_cast<device const float*>(a.base_va);
     device const float* scale = reinterpret_cast<device const float*>(a.scale_va);
@@ -80,7 +89,7 @@ kernel void hix2_ds41_mhc_gates(
     for (int i = 0; i < 24; ++i) p[i] = 0.0f;
 
     for (uint32_t c = tid; c < dim4; c += 256u) {
-        const float v = hix2_h_bits2f(res[c]);
+        const float v = (a.res_is_f32 != 0u) ? res32[c] : hix2_h_bits2f(res16[c]);
         sq = fma(v, v, sq);
         for (int r = 0; r < 24; ++r) {
             p[r] = fma(v, fn[uint64_t(r) * dim4 + c], p[r]);
@@ -165,7 +174,8 @@ kernel void hix2_ds41_mhc_gates_p1(
     const uint32_t c0 = static_cast<uint32_t>((uint64_t(dim4) * ch) / a.n_chunks);
     const uint32_t c1 = static_cast<uint32_t>((uint64_t(dim4) * (ch + 1u)) / a.n_chunks);
 
-    device const uint16_t* res = reinterpret_cast<device const uint16_t*>(a.res_va) + uint64_t(m) * dim4;
+    device const uint16_t* res16 = reinterpret_cast<device const uint16_t*>(a.res_va) + uint64_t(m) * dim4;
+    device const float* res32 = reinterpret_cast<device const float*>(a.res_va) + uint64_t(m) * dim4;
     device const float* fn = reinterpret_cast<device const float*>(a.fn_va);
 
     threadgroup float s_red[4][25];
@@ -174,7 +184,7 @@ kernel void hix2_ds41_mhc_gates_p1(
     for (int i = 0; i < 24; ++i) p[i] = 0.0f;
 
     for (uint32_t c = c0 + tid; c < c1; c += 128u) {
-        const float v = hix2_h_bits2f(res[c]);
+        const float v = (a.res_is_f32 != 0u) ? res32[c] : hix2_h_bits2f(res16[c]);
         sq = fma(v, v, sq);
         for (int r = 0; r < 24; ++r) {
             p[r] = fma(v, fn[uint64_t(r) * dim4 + c], p[r]);
@@ -271,18 +281,24 @@ kernel void hix2_ds41_mhc_pre_mix(
     const uint32_t m = gid.x;
     const uint32_t d = gid.y * 256u + lid.x;
     if (m >= a.m_tokens || d >= a.hidden) return;
-    device const uint16_t* res = reinterpret_cast<device const uint16_t*>(a.res_va) + uint64_t(m) * 4u * a.hidden;
-    device uint16_t* out = reinterpret_cast<device uint16_t*>(a.out_va) + uint64_t(m) * a.hidden;
-    if (a.has_prev == 0u || a.prev_gates_va == 0ull) {
-        out[d] = res[d];
-        return;
-    }
-    device const float* g = reinterpret_cast<device const float*>(a.prev_gates_va) + uint64_t(m) * 24u;
+    const bool res_f32 = (a.io_flags & 1u) != 0u;
+    const bool out_f32 = (a.io_flags & 2u) != 0u;
+    device const uint16_t* res16 = reinterpret_cast<device const uint16_t*>(a.res_va) + uint64_t(m) * 4u * a.hidden;
+    device const float* res32 = reinterpret_cast<device const float*>(a.res_va) + uint64_t(m) * 4u * a.hidden;
+    device uint16_t* out16 = reinterpret_cast<device uint16_t*>(a.out_va) + uint64_t(m) * a.hidden;
+    device float* out32 = reinterpret_cast<device float*>(a.out_va) + uint64_t(m) * a.hidden;
     float sum = 0.0f;
-    for (uint32_t i = 0u; i < 4u; ++i) {
-        sum = fma(g[i], hix2_h_bits2f(res[uint64_t(i) * a.hidden + d]), sum);
+    if (a.has_prev == 0u || a.prev_gates_va == 0ull) {
+        sum = res_f32 ? res32[d] : hix2_h_bits2f(res16[d]);
+    } else {
+        device const float* g = reinterpret_cast<device const float*>(a.prev_gates_va) + uint64_t(m) * 24u;
+        for (uint32_t i = 0u; i < 4u; ++i) {
+            const float rv = res_f32 ? res32[uint64_t(i) * a.hidden + d] : hix2_h_bits2f(res16[uint64_t(i) * a.hidden + d]);
+            sum = fma(g[i], rv, sum);
+        }
     }
-    out[d] = hix2_f2h_bits(sum);
+    if (out_f32) out32[d] = sum;
+    else out16[d] = hix2_f2h_bits(sum);
 }
 
 kernel void hix2_ds41_mhc_combine(
@@ -292,19 +308,23 @@ kernel void hix2_ds41_mhc_combine(
     const uint32_t m = gid.x;
     const uint32_t d = gid.y * 256u + lid.x;
     if (m >= a.m_tokens || d >= a.hidden) return;
-    device uint16_t* res = reinterpret_cast<device uint16_t*>(a.res_va) + uint64_t(m) * 4u * a.hidden;
+    device uint16_t* res16 = reinterpret_cast<device uint16_t*>(a.res_va) + uint64_t(m) * 4u * a.hidden;
+    device float* res32 = reinterpret_cast<device float*>(a.res_va) + uint64_t(m) * 4u * a.hidden;
     const float dv = hix2_h_bits2f(reinterpret_cast<device const uint16_t*>(a.delta_va)[uint64_t(m) * a.hidden + d]);
     device const float* g = reinterpret_cast<device const float*>(a.gates_va) + uint64_t(m) * 24u;
 
     float old_r[4];
-    for (uint32_t i = 0u; i < 4u; ++i) old_r[i] = hix2_h_bits2f(res[uint64_t(i) * a.hidden + d]);
+    for (uint32_t i = 0u; i < 4u; ++i) {
+        old_r[i] = (a.res_is_f32 != 0u) ? res32[uint64_t(i) * a.hidden + d] : hix2_h_bits2f(res16[uint64_t(i) * a.hidden + d]);
+    }
 
     for (uint32_t j = 0u; j < 4u; ++j) {
         float acc = g[4u + j] * dv;
         for (uint32_t i = 0u; i < 4u; ++i) {
             acc = fma(g[8u + i * 4u + j], old_r[i], acc);
         }
-        res[uint64_t(j) * a.hidden + d] = hix2_f2h_bits(acc);
+        if (a.res_is_f32 != 0u) res32[uint64_t(j) * a.hidden + d] = acc;
+        else res16[uint64_t(j) * a.hidden + d] = hix2_f2h_bits(acc);
     }
 }
 
@@ -317,7 +337,8 @@ kernel void hix2_ds41_mhc_collapse(
     const uint32_t tid = lid.x;
     threadgroup float s_red[8];
 
-    device const uint16_t* res = reinterpret_cast<device const uint16_t*>(a.res_va) + uint64_t(m) * 4u * a.hidden;
+    device const uint16_t* res16 = reinterpret_cast<device const uint16_t*>(a.res_va) + uint64_t(m) * 4u * a.hidden;
+    device const float* res32 = reinterpret_cast<device const float*>(a.res_va) + uint64_t(m) * 4u * a.hidden;
     device const float* g = (a.has_prev != 0u && a.prev_gates_va != 0ull)
         ? (reinterpret_cast<device const float*>(a.prev_gates_va) + uint64_t(m) * 24u) : nullptr;
     device uint16_t* out = reinterpret_cast<device uint16_t*>(a.out_va) + uint64_t(m) * a.hidden;
@@ -326,18 +347,30 @@ kernel void hix2_ds41_mhc_collapse(
     for (uint32_t d = tid; d < a.hidden; d += 256u) {
         float v = 0.0f;
         if (g != nullptr) {
-            for (uint32_t i = 0u; i < 4u; ++i) v = fma(g[i], hix2_h_bits2f(res[uint64_t(i) * a.hidden + d]), v);
+            for (uint32_t i = 0u; i < 4u; ++i) {
+                const float rv = (a.res_is_f32 != 0u) ? res32[uint64_t(i) * a.hidden + d] : hix2_h_bits2f(res16[uint64_t(i) * a.hidden + d]);
+                v = fma(g[i], rv, v);
+            }
         } else {
-            v = hix2_h_bits2f(res[d]);
+            v = (a.res_is_f32 != 0u) ? res32[d] : hix2_h_bits2f(res16[d]);
         }
-        out[d] = hix2_f2h_bits(v);
+        if (a.norm_w_va == 0ull) out[d] = hix2_f2h_bits(v);
         sq = fma(v, v, sq);
     }
     if (a.norm_w_va == 0ull) return;
     const float inv = rsqrt(hix2_block_sum_256_f32(sq, s_red, tid) / float(a.hidden) + a.rms_eps);
     device const uint16_t* nw = reinterpret_cast<device const uint16_t*>(a.norm_w_va);
     for (uint32_t d = tid; d < a.hidden; d += 256u) {
+        float v = 0.0f;
+        if (g != nullptr) {
+            for (uint32_t i = 0u; i < 4u; ++i) {
+                const float rv = (a.res_is_f32 != 0u) ? res32[uint64_t(i) * a.hidden + d] : hix2_h_bits2f(res16[uint64_t(i) * a.hidden + d]);
+                v = fma(g[i], rv, v);
+            }
+        } else {
+            v = (a.res_is_f32 != 0u) ? res32[d] : hix2_h_bits2f(res16[d]);
+        }
         const float wv = (a.w_is_bf16 != 0u) ? hix2_bf16_bits2f(nw[d]) : hix2_h_bits2f(nw[d]);
-        out[d] = hix2_f2h_bits(hix2_h_bits2f(out[d]) * inv * wv);
+        out[d] = hix2_f2h_bits(v * inv * wv);
     }
 }

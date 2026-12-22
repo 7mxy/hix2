@@ -248,6 +248,8 @@ pub const ModelConfig = struct {
     candidate_topk_blocks: u32 = 0,
     candidate_block_size: u32 = 0,
     engram_layer_mask: u64 = 0,
+    engram_layer_ids: [8]u32 = @splat(0),
+    engram_layer_ids_len: u8 = 0,
     engram_max_ngram_size: u32 = 0,
     engram_n_heads: u32 = 0,
     engram_head_dim: u32 = 0,
@@ -315,6 +317,11 @@ pub const ModelConfig = struct {
     mtp_sliding_window_size: u32 = cfg.sliding_window_size,
     mtp_rope_theta: f32 = 1_000_000.0,
     mtp_rms_norm_eps: f32 = cfg.rms_norm_eps,
+    dspark_noise_token_id: u32 = 128_799,
+    dspark_target_layer_ids: [8]u32 = @splat(0),
+    dspark_target_layer_ids_len: u8 = 0,
+    dspark_n_routed_experts: u32 = 0,
+    dspark_num_experts_per_tok: u32 = 0,
 
     // Vision encoder
     vis_hidden_size: u32 = 1024,
@@ -802,6 +809,12 @@ pub fn defaultsForArch(arch: ModelArch) ModelConfig {
             .norm_topk_prob = true,
             .routed_scaling_factor = 1.0,
             .mxfp_group_size = 32,
+            .mtp_intermediate_size = 0,
+            .engram_max_ngram_size = 4,
+            .engram_vocab_size = 16_000_000,
+            .engram_n_heads = 8,
+            .engram_head_dim = 256,
+            .engram_pad_token_id = 2,
         },
         .mistral5 => blk_m5: {
             var m5 = ModelConfig{
@@ -1699,12 +1712,18 @@ pub fn parseConfigJson(allocator: std.mem.Allocator, json_bytes: []const u8) !Mo
     if (text_obj.get("engram_layer_ids")) |ev| {
         if (ev == .array) {
             var mask: u64 = 0;
+            var e_len: u8 = 0;
             for (ev.array.items) |it| {
                 if (it == .integer and it.integer >= 0 and it.integer < 64) {
-                    mask |= (@as(u64, 1) << @intCast(it.integer));
+                    const lid: u32 = @intCast(it.integer);
+                    mask |= (@as(u64, 1) << @intCast(lid));
+                    if (e_len >= mc.engram_layer_ids.len) return error.UnsupportedModelDimensions;
+                    mc.engram_layer_ids[e_len] = lid;
+                    e_len += 1;
                 }
             }
             mc.engram_layer_mask = mask;
+            mc.engram_layer_ids_len = e_len;
         }
     }
     if (text_obj.get("engram_max_ngram_size")) |v| if (jsonIntU32(v)) |x| {
@@ -1787,7 +1806,7 @@ pub fn parseConfigJson(allocator: std.mem.Allocator, json_bytes: []const u8) !Mo
         }
     }
 
-    if (obj.get("mtp_config")) |mv| {
+    if (obj.get("mtp_config") orelse text_obj.get("mtp_config")) |mv| {
         if (mv == .object) {
             const mo = mv.object;
             if (mo.get("hidden_size")) |v| if (jsonIntU32(v)) |x| {
@@ -1830,6 +1849,32 @@ pub fn parseConfigJson(allocator: std.mem.Allocator, json_bytes: []const u8) !Mo
     };
     if (text_obj.get("num_nextn_predict_layers")) |v| if (jsonIntU32(v)) |x| {
         mc.mtp_num_hidden_layers = x;
+    };
+    if (text_obj.get("dspark_block_size")) |v| if (jsonIntU32(v)) |x| {
+        mc.mtp_block_size = x;
+    };
+    if (text_obj.get("dspark_noise_token_id")) |v| if (jsonIntU32(v)) |x| {
+        mc.dspark_noise_token_id = x;
+    };
+    if (text_obj.get("dspark_markov_rank")) |v| if (jsonIntU32(v)) |x| {
+        mc.mtp_markov_rank = x;
+    };
+    if (text_obj.get("dspark_n_routed_experts")) |v| if (jsonIntU32(v)) |x| {
+        mc.dspark_n_routed_experts = x;
+    };
+    if (text_obj.get("dspark_num_experts_per_tok")) |v| if (jsonIntU32(v)) |x| {
+        mc.dspark_num_experts_per_tok = x;
+    };
+    if (text_obj.get("dspark_target_layer_ids")) |tv| if (tv == .array) {
+        var t_len: u8 = 0;
+        for (tv.array.items) |item| {
+            if (t_len >= mc.dspark_target_layer_ids.len) break;
+            if (jsonIntU32(item)) |lid| {
+                mc.dspark_target_layer_ids[t_len] = lid;
+                t_len += 1;
+            }
+        }
+        mc.dspark_target_layer_ids_len = t_len;
     };
 
     if (obj.get("vision_config")) |vv| {
@@ -2896,6 +2941,26 @@ test "parseConfigJson extracts DeepSeek-V4.1-Flash HI2 v6.2 checkpoint schema" {
     ;
     const mc_no_hd = try parseConfigJson(std.testing.allocator, no_hd);
     try std.testing.expectEqual(@as(u32, 512), mc_no_hd.head_dim);
+    try std.testing.expectEqual(@as(u32, 4), mc.engram_max_ngram_size);
+    try std.testing.expectEqual(@as(u32, 8), mc.engram_n_heads);
+    try std.testing.expectEqual(@as(u32, 256), mc.engram_head_dim);
+    try std.testing.expectEqual(@as(u32, 16_000_000), mc.engram_vocab_size);
+    try std.testing.expectEqual(@as(u32, 2), mc.engram_pad_token_id);
+
+    const too_many_engrams =
+        \\{"architectures":["DeepseekV41ForCausalLM"],"hidden_size":5120,"num_hidden_layers":40,
+        \\ "num_attention_heads":64,"engram_layer_ids":[0,1,2,3,4,5,6,7,8]}
+    ;
+    try std.testing.expectError(error.UnsupportedModelDimensions, parseConfigJson(std.testing.allocator, too_many_engrams));
+    try std.testing.expectEqual(@as(u32, 0), mc.mtp_intermediate_size);
+
+    const ds41_mtp_inter =
+        \\{"architectures":["DeepseekV41ForCausalLM"],"hidden_size":5120,"num_hidden_layers":40,
+        \\ "num_attention_heads":64,"moe_intermediate_size":2304,"mtp_config":{"intermediate_size":1024}}
+    ;
+    const mc_mtp_inter = try parseConfigJson(std.testing.allocator, ds41_mtp_inter);
+    try std.testing.expectEqual(@as(u32, 2304), mc_mtp_inter.intermediate_size);
+    try std.testing.expectEqual(@as(u32, 1024), mc_mtp_inter.mtp_intermediate_size);
 }
 
 test "parseConfigJson requires ModernBertForTokenClassification and rejects base ModernBertModel" {

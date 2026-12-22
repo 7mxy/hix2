@@ -47,10 +47,20 @@ pub const DeepSeek41Defaults = struct {
 
     // Engram conditional memory (resident at layers 1 and 14 by default)
     pub const engram_layer_mask: u64 = (@as(u64, 1) << 1) | (@as(u64, 1) << 14);
-    pub const engram_max_ngram_size: u32 = 3;
+    pub const engram_layer_ids = [2]u32{ 1, 14 };
+    pub const engram_max_ngram_size: u32 = 4;
+    pub const engram_vocab_size: u32 = 16_000_000;
+    pub const engram_compressed_vocab_size: u32 = 99_092;
     pub const engram_n_heads: u32 = 8;
     pub const engram_head_dim: u32 = 256;
     pub const engram_pad_token_id: u32 = 2;
+
+    // DSpark / MTP defaults
+    pub const dspark_block_size: u32 = 5;
+    pub const dspark_noise_token_id: u32 = 128_799;
+    pub const dspark_n_routed_experts: u32 = 128;
+    pub const dspark_num_experts_per_tok: u32 = 3;
+    pub const dspark_markov_rank: u32 = 256;
 
     pub const rms_norm_eps: f32 = 1.0e-6;
     pub const mxfp_group_size: u32 = 32;
@@ -116,11 +126,21 @@ pub fn defaultModelConfig() model_config.ModelConfig {
     mc.index_source_layer_ids_len = DeepSeek41Defaults.index_source_layer_ids.len;
     for (DeepSeek41Defaults.index_source_layer_ids, 0..) |s, i| mc.index_source_layer_ids[i] = s;
     mc.engram_layer_mask = DeepSeek41Defaults.engram_layer_mask;
+    mc.engram_layer_ids[0] = 1;
+    mc.engram_layer_ids[1] = 14;
+    mc.engram_layer_ids_len = 2;
     mc.engram_max_ngram_size = DeepSeek41Defaults.engram_max_ngram_size;
+    mc.engram_vocab_size = DeepSeek41Defaults.engram_vocab_size;
+    mc.engram_compressed_vocab_size = DeepSeek41Defaults.engram_compressed_vocab_size;
     mc.engram_n_heads = DeepSeek41Defaults.engram_n_heads;
     mc.engram_head_dim = DeepSeek41Defaults.engram_head_dim;
     mc.engram_pad_token_id = DeepSeek41Defaults.engram_pad_token_id;
     mc.mxfp_group_size = DeepSeek41Defaults.mxfp_group_size;
+    mc.mtp_block_size = DeepSeek41Defaults.dspark_block_size;
+    mc.dspark_noise_token_id = DeepSeek41Defaults.dspark_noise_token_id;
+    mc.dspark_n_routed_experts = DeepSeek41Defaults.dspark_n_routed_experts;
+    mc.dspark_num_experts_per_tok = DeepSeek41Defaults.dspark_num_experts_per_tok;
+    mc.mtp_markov_rank = DeepSeek41Defaults.dspark_markov_rank;
     mc.kv_latent_format = .e4m3_ue8m0_32;
     mc.index_key_format = .e4m3_e4m3_16;
     return mc;
@@ -202,6 +222,40 @@ pub fn oGroups(mc: *const model_config.ModelConfig) u32 {
 pub fn oTotalRank(mc: *const model_config.ModelConfig) u32 {
     // HF DeepSeek-V4.1 config stores per-group rank (1024) with o_groups=8 -> 8192 total.
     return mc.o_lora_rank * oGroups(mc);
+}
+
+pub fn engramSlotIndex(mc: *const model_config.ModelConfig, layer_idx: u32) ?usize {
+    if (mc.engram_layer_ids_len > 0) {
+        for (mc.engram_layer_ids[0..mc.engram_layer_ids_len], 0..) |lid, slot| {
+            if (lid == layer_idx) return slot;
+        }
+        return null;
+    }
+    if (!hasEngramAtLayer(mc, layer_idx)) return null;
+    var slot: usize = 0;
+    for (0..layer_idx) |prev| {
+        if ((mc.engram_layer_mask & (@as(u64, 1) << @intCast(prev))) != 0) slot += 1;
+    }
+    return slot;
+}
+
+pub fn dsparkBlockSize(mc: *const model_config.ModelConfig) u32 {
+    return if (mc.mtp_block_size > 0) mc.mtp_block_size else DeepSeek41Defaults.dspark_block_size;
+}
+
+pub fn dsparkExperts(mc: *const model_config.ModelConfig) u32 {
+    return if (mc.dspark_n_routed_experts > 0) mc.dspark_n_routed_experts else mc.n_routed_experts;
+}
+
+pub fn dsparkTopK(mc: *const model_config.ModelConfig) u32 {
+    return if (mc.dspark_num_experts_per_tok > 0) mc.dspark_num_experts_per_tok else mc.num_experts_per_tok;
+}
+
+pub fn dsparkTargetSlotForLayer(mc: *const model_config.ModelConfig, layer_idx: u32) ?usize {
+    for (mc.dspark_target_layer_ids[0..mc.dspark_target_layer_ids_len], 0..) |lid, idx| {
+        if (lid == layer_idx) return idx;
+    }
+    return null;
 }
 
 /// Hook-table schema and plan-validation contract for DeepSeek-V4.1.

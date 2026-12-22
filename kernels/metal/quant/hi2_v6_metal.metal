@@ -539,6 +539,94 @@ kernel void hix2_v6_gemv_a8_sk16(
     }
 }
 
+// Batched multi-token (1 <= m_tokens <= 8) HI2 v6 A8 SK16 GEMV for speculative verification:
+// reads & decodes compressed HI2 v6 tiles ONCE across up to 8 tokens! Grid: (ceil(R/16), 1, 1), Block: (512, 1, 1)
+kernel void hix2_v6_gemv_a8_sk16_m8(
+    constant Hix2V5GemvA8Args& a [[buffer(0)]],
+    uint3 gid [[threadgroup_position_in_grid]],
+    uint3 lid [[thread_position_in_threadgroup]]) {
+    const uint32_t rt = gid.x;
+    const uint32_t m_cnt = min(a.m_tokens, 8u);
+    if (m_cnt == 0u) return;
+
+    device const Hix2Hi2V6Desc* desc = &reinterpret_cast<device const Hix2Hi2V6Desc*>(a.desc_va)[0];
+    const uint32_t R = desc->r_total;
+    const uint32_t K = desc->k_cols;
+    if (rt * 16u >= R) return;
+
+    const uint32_t tid = lid.x;
+    const uint32_t wave = tid >> 5;
+    const uint32_t lane = tid & 31u;
+    const uint32_t row_in_tile = lane >> 1;
+    const uint32_t half_in_row = lane & 1u;
+    const uint32_t r_abs = rt * 16u + row_in_tile;
+
+    const bool is_soa = (desc->flags & HIX2_HI2V6_FLAG_SOA) != 0u;
+    const bool apply_rs = (desc->flags & HIX2_HI2V6_FLAG_APPLY_RS) != 0u;
+    const bool has_blk = (desc->blk_scale_va != 0ull) && (desc->blk_k > 0u);
+    const uint32_t n_kt = K >> 4;
+    const uint32_t tiles_per_blk = has_blk ? (desc->blk_k >> 4) : 0u;
+    const uint32_t n_blk = has_blk ? (K / desc->blk_k) : 0u;
+
+    device const uint32_t* codes = reinterpret_cast<device const uint32_t*>(desc->codes_va);
+    device const uint32_t* tile_off = reinterpret_cast<device const uint32_t*>(desc->tile_off_va);
+    device const uint8_t* tile_cid = reinterpret_cast<device const uint8_t*>(desc->tile_cid_va);
+    device const uint16_t* blk_sc = reinterpret_cast<device const uint16_t*>(desc->blk_scale_va);
+    device const int8_t* x_base = reinterpret_cast<device const int8_t*>(a.x_i8_va);
+    device const float* x_scs = reinterpret_cast<device const float*>(a.x_sc_va);
+
+    threadgroup float s_acc[8][16][16];
+    float f_acc[8] = { 0.0f, 0.0f, 0.0f, 0.0f, 0.0f, 0.0f, 0.0f, 0.0f };
+    int32_t blk_acc[8] = { 0, 0, 0, 0, 0, 0, 0, 0 };
+
+    for (uint32_t kt = wave; kt < n_kt; kt += 16u) {
+        const uint32_t tile_idx = rt * n_kt + kt;
+        const int cid = is_soa ? desc->uniform_cid : static_cast<int>(tile_cid[tile_idx]);
+        device const uint32_t* tile_ptr = is_soa
+            ? (codes + (uint64_t(rt) * desc->n_words) * n_kt + kt)
+            : (codes + tile_off[tile_idx]);
+        const uint64_t stride = is_soa ? uint64_t(n_kt) : 1ull;
+
+        uint32_t q0 = 0u, q1 = 0u;
+        hix2_v6_decode_tile_coop_w32(desc, tile_ptr, stride, cid, lane, q0, q1);
+        const float bs = (has_blk && r_abs < R)
+            ? hix2_h_bits2f(blk_sc[uint64_t(r_abs) * n_blk + (kt / tiles_per_blk)])
+            : 1.0f;
+
+        for (uint32_t m = 0u; m < m_cnt; ++m) {
+            device const uint32_t* x_u32 = reinterpret_cast<device const uint32_t*>(x_base + uint64_t(m) * K);
+            const uint2 x01 = *reinterpret_cast<device const uint2*>(x_u32 + kt * 4u + half_in_row * 2u);
+            int32_t d = hix2_dot_i8x4(q0, x01.x, 0);
+            d = hix2_dot_i8x4(q1, x01.y, d);
+            if (has_blk) f_acc[m] = fma(float(d), bs, f_acc[m]);
+            else blk_acc[m] += d;
+        }
+    }
+
+    for (uint32_t m = 0u; m < m_cnt; ++m) {
+        const float wave_val = has_blk ? f_acc[m] : float(blk_acc[m]);
+        const float pair_sum = wave_val + simd_shuffle_xor(wave_val, 1u);
+        if (half_in_row == 0u) s_acc[m][wave][row_in_tile] = pair_sum;
+    }
+    threadgroup_barrier(mem_flags::mem_threadgroup);
+
+    if (tid < 16u) {
+        const uint32_t out_r = rt * 16u + tid;
+        if (out_r < R) {
+            const float rs = apply_rs ? reinterpret_cast<device const float*>(desc->row_scale_va)[out_r] : 1.0f;
+            for (uint32_t m = 0u; m < m_cnt; ++m) {
+                float sum = 0.0f;
+                #pragma unroll
+                for (uint32_t w = 0u; w < 16u; ++w) sum += s_acc[m][w][tid];
+                const float y = sum * x_scs[m] * rs;
+                const uint64_t out_idx = uint64_t(m) * a.out_stride + out_r;
+                if (a.out_f32 != 0u) reinterpret_cast<device float*>(a.out_va)[out_idx] = y;
+                else reinterpret_cast<device uint16_t*>(a.out_va)[out_idx] = hix2_f2h_bits(y);
+            }
+        }
+    }
+}
+
 // Bucketed multi-token grouped MoE GEMV: decodes each active expert's weight tiles ONCE
 // across chunks of up to 16 tokens assigned to that expert (`threadgroup` pointer cache).
 // Grid: (ceil(R/16), min(pairs, n_experts), 1), Block: (256, 1, 1)

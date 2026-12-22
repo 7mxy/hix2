@@ -9,9 +9,12 @@ const std = @import("std");
 const util = @import("util");
 const hal = @import("../../hal/hal.zig");
 const model_config = @import("../../loader/model_config.zig");
+const spec = @import("../../spec/spec.zig");
 const backend_mod = @import("../backend.zig");
 const api = @import("../../server/openai_anthropic.zig");
 const mm = @import("../../server/multimodal_decode.zig");
+const engram_mod = @import("engram.zig");
+const mtp_mod = @import("mtp.zig");
 const ds41_weights = @import("weights.zig");
 const ds41_runner = @import("runner.zig");
 
@@ -24,6 +27,9 @@ pub const EngineConfig = struct {
     prefill_nax_min_m: u32 = 16,
     nax_row_chunk: u32 = 5120,
     allow_no_engram: bool = false,
+    tokenizer_path: ?[]const u8 = null,
+    speculator_mode: spec.SpeculatorMode = .auto,
+    mtp_steps: spec.MtpStepsMode = .auto,
     served_model_name: []const u8 = "deepseek41",
 };
 
@@ -37,6 +43,9 @@ const WaitingReq = struct {
 const Slot = struct {
     slot_idx: usize,
     kv: ds41_runner.KvState,
+    ngram: engram_mod.NgramHashState = undefined,
+    mtp_kv: ?mtp_mod.MtpKvState = null,
+    spec_sched: spec.AdaptiveSpecSchedule = .{},
     in_use: bool = false,
     req_id: u64 = 0,
     history: std.ArrayList(u32) = .empty,
@@ -48,6 +57,7 @@ const Slot = struct {
     cached_prompt_tokens: usize = 0,
     pending_first_tok: ?u32 = null,
     prng_state: u64 = 0x517cc1b727220a95,
+    draft_prng_state: u64 = 0x9e3779b97f4a7c15,
     last_used: u64 = 0,
 };
 
@@ -57,7 +67,12 @@ pub const DeepSeek41Engine = struct {
     cfg: EngineConfig,
     w: ds41_weights.DeepSeek41Weights,
     rn: ds41_runner.Runner,
+    mtp_rt: ?mtp_mod.MtpRuntime = null,
     logits_host: []f32,
+    draft_logits_host: []f32 = &.{},
+    verify_logits_host: []f32 = &.{},
+    verify_scratch: spec.VerifyScratch = .{},
+    spec_prior: spec.SpecPriorTracker = .{},
 
     slots: []Slot,
     waiting: std.ArrayList(WaitingReq) = .empty,
@@ -73,6 +88,9 @@ pub const DeepSeek41Engine = struct {
     total_prefill_tokens_saved: u64 = 0,
     total_prefill_tokens_computed: u64 = 0,
     total_decode_steps: u64 = 0,
+    total_mtp_drafted: u64 = 0,
+    total_mtp_accepted: u64 = 0,
+    total_mtp_verify_steps: u64 = 0,
     total_requests_completed: u64 = 0,
     total_requests_cancelled: u64 = 0,
 
@@ -105,7 +123,11 @@ pub const DeepSeek41Engine = struct {
             return err;
         };
 
-        var w = try ds41_weights.loadFromDir(allocator, io, device, mem_kind, model_dir, mc, out_log);
+        var w = try ds41_weights.loadFromDirWithOptions(allocator, io, device, mem_kind, model_dir, mc, .{
+            .allow_no_engram = cfg.allow_no_engram,
+            .tokenizer_path = cfg.tokenizer_path,
+            .speculator_mode = cfg.speculator_mode,
+        }, out_log);
         errdefer w.deinit();
 
         const rcfg = ds41_runner.RunnerConfig{
@@ -118,8 +140,38 @@ pub const DeepSeek41Engine = struct {
         var rn = try ds41_runner.Runner.init(allocator, io, device, q, sig, hsaco_dir, mem_kind, &w, rcfg);
         errdefer rn.deinit();
 
-        const logits_host = try allocator.alloc(f32, w.mc.vocab_size);
+        eng.w = w;
+        eng.rn = rn;
+        eng.rn.w = &eng.w;
+
+        var mtp_rt_opt: ?mtp_mod.MtpRuntime = null;
+        errdefer if (mtp_rt_opt) |*mr| mr.deinit();
+        if (eng.w.mtp) |*mw| {
+            mtp_rt_opt = try mtp_mod.MtpRuntime.init(
+                allocator,
+                io,
+                device,
+                q,
+                sig,
+                hsaco_dir,
+                mem_kind,
+                eng.w.mc,
+                mw,
+                eng.rn.baseKernels(),
+                cfg.max_chunk,
+            );
+        }
+
+        const logits_host = try allocator.alloc(f32, eng.w.mc.vocab_size);
         errdefer allocator.free(logits_host);
+        var draft_logits_host: []f32 = &.{};
+        errdefer if (draft_logits_host.len > 0) allocator.free(draft_logits_host);
+        var verify_logits_host: []f32 = &.{};
+        errdefer if (verify_logits_host.len > 0) allocator.free(verify_logits_host);
+        if (eng.w.mtp) |*mw| {
+            draft_logits_host = try allocator.alloc(f32, @as(usize, mw.block_size) * eng.w.mc.vocab_size);
+            verify_logits_host = try allocator.alloc(f32, (@as(usize, mw.block_size) + 1) * eng.w.mc.vocab_size);
+        }
 
         const n_slots = @max(@as(usize, 1), @min(cfg.max_active_seqs, max_batch_slots));
         const slots = try allocator.alloc(Slot, n_slots);
@@ -127,29 +179,54 @@ pub const DeepSeek41Engine = struct {
         var slots_inited: usize = 0;
         errdefer {
             for (slots[0..slots_inited]) |*sl| {
+                if (sl.mtp_kv) |*mk| mk.deinit(device);
+                sl.ngram.deinit();
                 sl.history.deinit(allocator);
                 sl.kv.deinit(device);
             }
         }
         for (slots, 0..) |*sl, i| {
+            var mtp_kv_opt: ?mtp_mod.MtpKvState = if (eng.w.mtp) |*mw|
+                try mtp_mod.MtpKvState.init(device, mem_kind, &eng.w.mc, mw.stages.len, mw.n_taps)
+            else
+                null;
+            errdefer if (mtp_kv_opt) |*mk| mk.deinit(device);
             sl.* = .{
                 .slot_idx = i,
-                .kv = try ds41_runner.KvState.init(device, mem_kind, &w.mc, rcfg),
+                .kv = try ds41_runner.KvState.init(device, mem_kind, &eng.w.mc, rcfg),
+                .ngram = engram_mod.NgramHashState.init(allocator),
+                .mtp_kv = mtp_kv_opt,
             };
             slots_inited += 1;
         }
 
-        eng.* = .{
-            .allocator = allocator,
-            .device = device,
-            .cfg = cfg,
-            .w = w,
-            .rn = rn,
-            .logits_host = logits_host,
-            .slots = slots,
-        };
-        // Point runner weights pointer at eng.w (pinned on heap).
-        eng.rn.w = &eng.w;
+        eng.allocator = allocator;
+        eng.device = device;
+        eng.cfg = cfg;
+        eng.mtp_rt = mtp_rt_opt;
+        eng.logits_host = logits_host;
+        eng.draft_logits_host = draft_logits_host;
+        eng.verify_logits_host = verify_logits_host;
+        eng.verify_scratch = .{};
+        eng.spec_prior = .{};
+        eng.slots = slots;
+        eng.waiting = .empty;
+        eng.deltas = .empty;
+        eng.next_req_id = 1;
+        eng.tick = 1;
+        eng.pf_cursor = 0;
+        eng.rr_cursor = 0;
+        eng.last_step_was_prefill = false;
+        eng.eos = .{};
+        eng.total_radix_hits = 0;
+        eng.total_prefill_tokens_saved = 0;
+        eng.total_prefill_tokens_computed = 0;
+        eng.total_decode_steps = 0;
+        eng.total_mtp_drafted = 0;
+        eng.total_mtp_accepted = 0;
+        eng.total_mtp_verify_steps = 0;
+        eng.total_requests_completed = 0;
+        eng.total_requests_cancelled = 0;
         if (mc.eosTokenSlice().len > 0) eng.eos.set(mc.eosTokenSlice());
         return eng;
     }
@@ -159,11 +236,17 @@ pub const DeepSeek41Engine = struct {
         self.waiting.deinit(self.allocator);
         self.deltas.deinit(self.allocator);
         for (self.slots) |*sl| {
+            if (sl.mtp_kv) |*mk| mk.deinit(self.device);
+            sl.ngram.deinit();
             sl.history.deinit(self.allocator);
             sl.kv.deinit(self.device);
         }
         self.allocator.free(self.slots);
+        self.verify_scratch.deinit(self.allocator);
+        if (self.draft_logits_host.len > 0) self.allocator.free(self.draft_logits_host);
+        if (self.verify_logits_host.len > 0) self.allocator.free(self.verify_logits_host);
         self.allocator.free(self.logits_host);
+        if (self.mtp_rt) |*mr| mr.deinit();
         self.rn.deinit();
         self.w.deinit();
         self.allocator.destroy(self);
@@ -213,6 +296,8 @@ pub const DeepSeek41Engine = struct {
                 sl.in_use = false;
                 sl.pending_first_tok = null;
                 sl.processed_pos = 0; // Invalidate prefix cache when cancelled mid-flight
+                sl.ngram.reset();
+                if (sl.mtp_kv) |*mk| mk.reset();
                 sl.history.clearRetainingCapacity();
                 self.total_requests_cancelled += 1;
                 return true;
@@ -274,16 +359,24 @@ pub const DeepSeek41Engine = struct {
                 const mixed = util.common.splitmix64Mix(wr.sampling.seed);
                 break :blk if (mixed == wr.sampling.seed) (mixed ^ 0x9E3779B97F4A7C15) else mixed;
             } else (0x517cc1b727220a95 ^ wr.req_id);
+            sl.draft_prng_state = sl.prng_state ^ 0x9E3779B97F4A7C15;
+            sl.spec_sched = .{
+                .max_draft = if (self.mtp_rt) |*mr| mr.mw.block_size else 1,
+            };
+            sl.spec_sched.seedFromPrior(&self.spec_prior);
             self.tick += 1;
             sl.last_used = self.tick;
 
             if (hit_slot == sl and hit_len > 0) {
                 sl.cached_prompt_tokens = hit_len;
+                sl.ngram.truncate(hit_len);
                 self.total_radix_hits += 1;
                 self.total_prefill_tokens_saved += hit_len;
             } else {
                 sl.processed_pos = 0;
                 sl.cached_prompt_tokens = 0;
+                sl.ngram.reset();
+                if (sl.mtp_kv) |*mk| mk.reset();
             }
             sl.history.clearRetainingCapacity();
             try sl.history.appendSlice(self.allocator, wr.prompt_tokens);
@@ -291,16 +384,39 @@ pub const DeepSeek41Engine = struct {
     }
 
     fn pickNextToken(self: *DeepSeek41Engine, sl: *Slot, greedy_tok: u32) !u32 {
-        if (sl.sampling.temperature <= 0.0) return greedy_tok;
+        if (util.sampling.isGreedy(sl.sampling)) return greedy_tok;
         try self.rn.readLastLogits(self.logits_host);
         const u: f32 = @floatCast(util.sampling.nextPrngU01(&sl.prng_state, sl.sampling.seed));
         return util.sampling.sampleFromLogits(self.logits_host, sl.sampling, 0.0, u);
+    }
+
+    fn willStopAtEmit(self: *const DeepSeek41Engine, sl: *const Slot, tok: u32, next_generated: usize, pos_after: usize) bool {
+        if (self.eos.contains(sl.eos_token_id, tok)) return true;
+        return (sl.sampling.max_tokens > 0 and next_generated >= sl.sampling.max_tokens) or
+            (pos_after + 1 >= self.cfg.max_seq_len);
+    }
+
+    /// Returns the number of accepted draft tokens that remain pre-stop (`0..n_acc`),
+    /// along with whether an accepted draft itself triggered stop before `tail_tok`.
+    fn stopTrimAcceptedCount(
+        self: *const DeepSeek41Engine,
+        sl: *const Slot,
+        p_pos: usize,
+        accepted_drafts: []const u32,
+    ) struct { keep_acc: usize, stopped_in_drafts: bool } {
+        for (accepted_drafts, 0..) |dtok, ai| {
+            if (self.willStopAtEmit(sl, dtok, sl.generated_count + ai + 1, p_pos + ai + 1)) {
+                return .{ .keep_acc = ai, .stopped_in_drafts = true };
+            }
+        }
+        return .{ .keep_acc = accepted_drafts.len, .stopped_in_drafts = false };
     }
 
     fn finishSlot(self: *DeepSeek41Engine, sl: *Slot, tok: ?u32, reason: []const u8) !void {
         sl.in_use = false;
         self.tick += 1;
         sl.last_used = self.tick;
+        sl.spec_sched.observeRetire(&self.spec_prior);
         self.total_requests_completed += 1;
         try self.deltas.append(self.allocator, .{
             .req_id = sl.req_id,
@@ -314,8 +430,46 @@ pub const DeepSeek41Engine = struct {
         });
     }
 
+    fn emitSlotToken(self: *DeepSeek41Engine, sl: *Slot, tok: u32, pos_after: usize) !bool {
+        sl.generated_count += 1;
+        const is_eos = self.eos.contains(sl.eos_token_id, tok);
+        const max_hit = (sl.sampling.max_tokens > 0 and sl.generated_count >= sl.sampling.max_tokens) or
+            (pos_after + 1 >= self.cfg.max_seq_len);
+        if (is_eos or max_hit) {
+            sl.processed_pos = pos_after;
+            sl.ngram.truncate(pos_after);
+            try self.finishSlot(sl, tok, if (is_eos) "stop" else "length");
+            return true;
+        }
+        try sl.history.append(self.allocator, tok);
+        try self.deltas.append(self.allocator, .{
+            .req_id = sl.req_id,
+            .token_id = tok,
+            .emit_text = true,
+            .finished = false,
+            .finish_reason = "",
+            .prompt_tokens = sl.orig_prompt_len,
+            .completion_tokens = sl.generated_count,
+            .cached_prompt_tokens = sl.cached_prompt_tokens,
+        });
+        return false;
+    }
+
+    pub fn effectiveVerifyTopP(top_p: f32) f64 {
+        return if (top_p <= 0.0 or top_p >= 1.0) 1.0 else @floatCast(top_p);
+    }
+
+    fn activeDecodeCount(self: *const DeepSeek41Engine) u32 {
+        var c: u32 = 0;
+        for (self.slots) |sl| {
+            if (sl.in_use and sl.processed_pos >= sl.orig_prompt_len) c += 1;
+        }
+        return @max(c, 1);
+    }
+
     fn stepDecodeTurn(self: *DeepSeek41Engine) !bool {
         const n = self.slots.len;
+        const active_dec = self.activeDecodeCount();
         for (0..n) |off| {
             const idx = (self.rr_cursor + off) % n;
             const sl = &self.slots[idx];
@@ -323,33 +477,125 @@ pub const DeepSeek41Engine = struct {
             if (sl.processed_pos < sl.orig_prompt_len) continue;
             if (sl.processed_pos >= sl.history.items.len) continue;
 
-            const in_tok = sl.history.items[sl.processed_pos .. sl.processed_pos + 1];
-            const greedy = try self.rn.forwardStep(&sl.kv, in_tok, @intCast(sl.processed_pos));
-            sl.processed_pos += 1;
+            const p_pos = sl.processed_pos;
+            const anchor_tok = sl.history.items[p_pos];
+
+            if (self.mtp_rt) |*mr| {
+                if (sl.mtp_kv) |*mk| {
+                    if (mk.has_seeded) {
+                        const rem_gen: usize = if (sl.sampling.max_tokens > 0)
+                            (sl.sampling.max_tokens -| sl.generated_count)
+                        else
+                            std.math.maxInt(usize);
+                        const rem_ctx: usize = self.cfg.max_seq_len -| (p_pos + 1);
+                        const max_k_avail: usize = @min(rem_gen -| 1, rem_ctx -| 1);
+                        const want_k: u32 = if (self.cfg.mtp_steps != .auto)
+                            @min(mr.mw.block_size, @as(u32, @intFromEnum(self.cfg.mtp_steps)))
+                        else
+                            @min(mr.mw.block_size, sl.spec_sched.stepSelectK(active_dec));
+                        const cap_k: usize = @min(max_k_avail, want_k);
+
+                        if (cap_k >= 1) {
+                            const greedy_req = util.sampling.isGreedy(sl.sampling);
+                            const draft_out = try mr.draftBlock(
+                                mk,
+                                anchor_tok,
+                                self.w.embed_va,
+                                self.w.embed_is_bf16,
+                                self.w.head_va,
+                                self.w.head_is_bf16,
+                                sl.sampling,
+                                &sl.draft_prng_state,
+                                if (greedy_req) null else self.draft_logits_host,
+                            );
+                            var eff_k: usize = cap_k;
+                            // Confidence-gated cutoff (keep >= 1 token so the speculative step always advances).
+                            for (1..cap_k) |di| {
+                                if (draft_out.confidences[di] < -1.5) {
+                                    eff_k = di;
+                                    break;
+                                }
+                            }
+
+                            var verify_toks: [mtp_mod.MAX_DRAFT_BLOCK + 1]u32 = undefined;
+                            var verify_argmax: [mtp_mod.MAX_DRAFT_BLOCK + 1]u32 = undefined;
+                            verify_toks[0] = anchor_tok;
+                            @memcpy(verify_toks[1 .. 1 + eff_k], draft_out.tokens[0..eff_k]);
+
+                            const vocab_sz = self.w.mc.vocab_size;
+                            const m_ver = eff_k + 1;
+                            try self.rn.forwardVerifyStep(
+                                &sl.kv,
+                                verify_toks[0..m_ver],
+                                @intCast(p_pos),
+                                &sl.ngram,
+                                if (greedy_req) null else self.verify_logits_host[0 .. m_ver * vocab_sz],
+                                verify_argmax[0..m_ver],
+                            );
+
+                            var n_acc: usize = 0;
+                            var tail_tok: u32 = verify_argmax[0];
+                            if (greedy_req) {
+                                while (n_acc < eff_k and verify_argmax[n_acc] == draft_out.tokens[n_acc]) : (n_acc += 1) {}
+                                tail_tok = verify_argmax[n_acc];
+                            } else {
+                                const top_k_u32: u32 = if (sl.sampling.top_k <= 0) 0 else @intCast(sl.sampling.top_k);
+                                const vr = try spec.verifyStochasticF32WithScratch(
+                                    self.allocator,
+                                    &self.verify_scratch,
+                                    draft_out.tokens[0..eff_k],
+                                    self.draft_logits_host[0 .. eff_k * vocab_sz],
+                                    self.verify_logits_host[0 .. m_ver * vocab_sz],
+                                    vocab_sz,
+                                    0.0,
+                                    sl.sampling.temperature,
+                                    top_k_u32,
+                                    effectiveVerifyTopP(sl.sampling.top_p),
+                                    &sl.prng_state,
+                                );
+                                n_acc = vr.n_accepted;
+                                tail_tok = vr.bonus_or_fix_tok;
+                            }
+                            const trim = self.stopTrimAcceptedCount(sl, p_pos, draft_out.tokens[0..n_acc]);
+                            const keep_acc = trim.keep_acc;
+                            sl.spec_sched.observe(@intCast(n_acc), @intCast(eff_k));
+                            self.total_mtp_drafted += eff_k;
+                            self.total_mtp_accepted += n_acc;
+                            self.total_mtp_verify_steps += 1;
+                            self.total_decode_steps += keep_acc + 1;
+
+                            if (keep_acc < eff_k) {
+                                try self.rn.restoreVerifyBackup(&sl.kv, @intCast(p_pos), @intCast(keep_acc), @intCast(eff_k));
+                                sl.ngram.truncate(p_pos + keep_acc + 1);
+                            }
+                            try mr.seedFromTaps(mk, self.rn.dspark_taps_va, @intCast(keep_acc + 1), @intCast(p_pos));
+
+                            sl.processed_pos = p_pos + keep_acc + 1;
+                            self.rr_cursor = (idx + 1) % n;
+                            for (0..n_acc) |ai| {
+                                if (try self.emitSlotToken(sl, draft_out.tokens[ai], p_pos + ai + 1)) return true;
+                            }
+                            if (!trim.stopped_in_drafts) {
+                                _ = try self.emitSlotToken(sl, tail_tok, p_pos + n_acc + 1);
+                            }
+                            return true;
+                        }
+                    }
+                }
+            }
+
+            const greedy = try self.rn.forwardStep(&sl.kv, &.{anchor_tok}, @intCast(p_pos), &sl.ngram, self.mtp_rt != null);
+            sl.processed_pos = p_pos + 1;
             self.total_decode_steps += 1;
+            if (self.mtp_rt) |*mr| {
+                if (sl.mtp_kv) |*mk| {
+                    try mr.seedFromTaps(mk, self.rn.dspark_taps_va, 1, @intCast(p_pos));
+                }
+            }
 
             const tok = try self.pickNextToken(sl, greedy);
-            sl.generated_count += 1;
             self.rr_cursor = (idx + 1) % n;
-
-            const is_eos = self.eos.contains(sl.eos_token_id, tok);
-            const max_hit = (sl.sampling.max_tokens > 0 and sl.generated_count >= sl.sampling.max_tokens) or
-                (sl.processed_pos + 1 >= self.cfg.max_seq_len);
-            if (is_eos or max_hit) {
-                try self.finishSlot(sl, tok, if (is_eos) "stop" else "length");
-            } else {
-                try sl.history.append(self.allocator, tok);
-                try self.deltas.append(self.allocator, .{
-                    .req_id = sl.req_id,
-                    .token_id = tok,
-                    .emit_text = true,
-                    .finished = false,
-                    .finish_reason = "",
-                    .prompt_tokens = sl.orig_prompt_len,
-                    .completion_tokens = sl.generated_count,
-                    .cached_prompt_tokens = sl.cached_prompt_tokens,
-                });
-            }
+            _ = try self.emitSlotToken(sl, tok, p_pos + 1);
             return true;
         }
         return false;
@@ -364,7 +610,13 @@ pub const DeepSeek41Engine = struct {
             const rem = sl.orig_prompt_len - sl.processed_pos;
             const chunk = @min(rem, self.cfg.max_chunk);
             const toks = sl.history.items[sl.processed_pos .. sl.processed_pos + chunk];
-            const greedy = try self.rn.forwardStep(&sl.kv, toks, @intCast(sl.processed_pos));
+            const start_pos = sl.processed_pos;
+            const greedy = try self.rn.forwardStep(&sl.kv, toks, @intCast(start_pos), &sl.ngram, self.mtp_rt != null);
+            if (self.mtp_rt) |*mr| {
+                if (sl.mtp_kv) |*mk| {
+                    try mr.seedFromTaps(mk, self.rn.dspark_taps_va, @intCast(chunk), @intCast(start_pos));
+                }
+            }
             sl.processed_pos += chunk;
             self.total_prefill_tokens_computed += chunk;
             self.pf_cursor = (idx + 1) % n;
@@ -375,25 +627,8 @@ pub const DeepSeek41Engine = struct {
                     try self.finishSlot(sl, null, "length");
                 } else {
                     const tok = try self.pickNextToken(sl, greedy);
-                    sl.generated_count = 1;
-                    const is_eos = self.eos.contains(sl.eos_token_id, tok);
-                    const max_hit = (sl.generated_count >= sl.sampling.max_tokens) or
-                        (sl.processed_pos + 1 >= self.cfg.max_seq_len);
-                    if (is_eos or max_hit) {
-                        try self.finishSlot(sl, tok, if (is_eos) "stop" else "length");
-                    } else {
-                        try sl.history.append(self.allocator, tok);
-                        try self.deltas.append(self.allocator, .{
-                            .req_id = sl.req_id,
-                            .token_id = tok,
-                            .emit_text = true,
-                            .finished = false,
-                            .finish_reason = "",
-                            .prompt_tokens = sl.orig_prompt_len,
-                            .completion_tokens = sl.generated_count,
-                            .cached_prompt_tokens = sl.cached_prompt_tokens,
-                        });
-                    }
+                    sl.generated_count = 0;
+                    _ = try self.emitSlotToken(sl, tok, sl.processed_pos);
                 }
             }
             return true;
@@ -457,6 +692,9 @@ pub const DeepSeek41Engine = struct {
             .total_prefill_tokens_saved = self.total_prefill_tokens_saved,
             .total_prefill_tokens_computed = self.total_prefill_tokens_computed,
             .total_decode_steps = self.total_decode_steps,
+            .total_spec_steps = self.total_mtp_verify_steps,
+            .total_spec_proposed = self.total_mtp_drafted,
+            .total_spec_accepted = self.total_mtp_accepted,
             .total_requests_completed = self.total_requests_completed,
             .total_requests_cancelled = self.total_requests_cancelled,
         };
@@ -481,6 +719,8 @@ pub const DeepSeek41Engine = struct {
         for (self.slots) |*sl| {
             if (!sl.in_use) {
                 sl.processed_pos = 0;
+                sl.ngram.reset();
+                if (sl.mtp_kv) |*mk| mk.reset();
                 sl.history.clearRetainingCapacity();
             }
         }
@@ -513,4 +753,43 @@ test "deepseek41 finishSlot emits zero-token completion when tok is null" {
     try std.testing.expectEqual(@as(u32, 0), eng.deltas.items[0].token_id);
     try std.testing.expectEqual(@as(usize, 0), eng.deltas.items[0].completion_tokens);
     try std.testing.expectEqualStrings("length", eng.deltas.items[0].finish_reason);
+}
+
+test "deepseek41 zero-temperature requests with top_p/top_k select greedy verification path" {
+    try std.testing.expect(util.sampling.isGreedy(.{ .temperature = 0.0, .top_p = 0.9, .top_k = 40 }));
+    try std.testing.expect(util.sampling.isGreedy(.{ .temperature = -0.1, .top_p = 0.5, .top_k = 0 }));
+    try std.testing.expect(util.sampling.isGreedy(.{ .temperature = 0.7, .top_p = 0.9, .top_k = 1 }));
+    try std.testing.expect(!util.sampling.isGreedy(.{ .temperature = 0.7, .top_p = 0.9, .top_k = 40 }));
+}
+
+test "deepseek41 stopTrimAcceptedCount trims post-EOS verified drafts to emitted prefix" {
+    var eng: DeepSeek41Engine = undefined;
+    eng.cfg = .{ .max_seq_len = 128 };
+    eng.eos = .{};
+    eng.eos.set(&.{1});
+    const sl = Slot{
+        .slot_idx = 0,
+        .kv = undefined,
+        .eos_token_id = 1,
+        .sampling = .{ .max_tokens = 32 },
+        .generated_count = 3,
+    };
+    const r0 = eng.stopTrimAcceptedCount(&sl, 10, &.{ 1, 42, 99 });
+    try std.testing.expectEqual(@as(usize, 0), r0.keep_acc);
+    try std.testing.expect(r0.stopped_in_drafts);
+
+    const r1 = eng.stopTrimAcceptedCount(&sl, 10, &.{ 77, 1, 99 });
+    try std.testing.expectEqual(@as(usize, 1), r1.keep_acc);
+    try std.testing.expect(r1.stopped_in_drafts);
+
+    const r_none = eng.stopTrimAcceptedCount(&sl, 10, &.{ 77, 88, 99 });
+    try std.testing.expectEqual(@as(usize, 3), r_none.keep_acc);
+    try std.testing.expect(!r_none.stopped_in_drafts);
+}
+
+test "deepseek41 effectiveVerifyTopP aligns non-positive top_p with sampler" {
+    try std.testing.expectEqual(@as(f64, 1.0), DeepSeek41Engine.effectiveVerifyTopP(0.0));
+    try std.testing.expectEqual(@as(f64, 1.0), DeepSeek41Engine.effectiveVerifyTopP(-0.25));
+    try std.testing.expectEqual(@as(f64, 1.0), DeepSeek41Engine.effectiveVerifyTopP(1.5));
+    try std.testing.expectApproxEqAbs(@as(f64, 0.85), DeepSeek41Engine.effectiveVerifyTopP(0.85), 1e-6);
 }

@@ -14,10 +14,27 @@ const st = @import("../../loader/safetensors.zig");
 const hi2_v6 = @import("../../loader/hi2_v6.zig");
 const hi2_blob = @import("../../loader/hi2_blob.zig");
 const model_config = @import("../../loader/model_config.zig");
+const spec = @import("../../spec/spec.zig");
+const tokenizer_mod = @import("../../loader/tokenizer.zig");
 const ds41_cfg = @import("config.zig");
+const engram_mod = @import("engram.zig");
+const mtp_mod = @import("mtp.zig");
 
 const SafetensorsDir = st_dir_mod.SafetensorsDir;
 const VramArena = arena_mod.VramArena;
+
+pub const EngramLayerWeights = struct {
+    slot: usize,
+    embed_head_dim: u32,
+    wkv: mtp_mod.Mxfp8MatrixGpu,
+    qk_weight_va: u64, // float[hc_count, hidden] = f32(q_weight) * f32(k_weight)
+};
+
+pub const LoadOptions = struct {
+    allow_no_engram: bool = false,
+    tokenizer_path: ?[]const u8 = null,
+    speculator_mode: spec.SpeculatorMode = .auto,
+};
 
 pub const Hi2MatrixGpu = struct {
     desc: abi.Hix2Hi2V6Desc,
@@ -84,6 +101,7 @@ pub const LayerWeights = struct {
     index_source_slot: ?usize,
     is_kv_source: bool,
     is_index_source: bool,
+    engram: ?EngramLayerWeights = null,
 };
 
 pub const DeepSeek41Weights = struct {
@@ -98,9 +116,13 @@ pub const DeepSeek41Weights = struct {
     norm_va: u64,
     norm_is_bf16: bool,
     layers: []LayerWeights,
+    engram: ?engram_mod.EngramRuntimeData = null,
+    mtp: ?mtp_mod.MtpWeights = null,
     total_vram_bytes: u64,
 
     pub fn deinit(self: *DeepSeek41Weights) void {
+        if (self.mtp) |*m| m.deinit();
+        if (self.engram) |*e| e.deinit();
         for (self.layers) |*lay| {
             self.allocator.free(lay.wo_a_groups);
             lay.arena.deinit(self.device);
@@ -226,10 +248,81 @@ fn loadHi2MatrixFromDir(
     return uploadHi2MatrixFromBlob(device, arena, blob, with_gpu_desc);
 }
 
+fn preadLocationF32Alloc(allocator: std.mem.Allocator, loc: *const SafetensorsDir.TensorLocation) ![]f32 {
+    const raw = try engram_mod.preadFileRangeAlloc(allocator, loc.shard_path, loc.file_offset, loc.byte_len);
+    defer allocator.free(raw);
+    var n: usize = 1;
+    for (loc.shapeSlice()) |d| n *= d;
+    const out = try allocator.alloc(f32, n);
+    errdefer allocator.free(out);
+    switch (loc.dtype) {
+        .f32 => {
+            if (raw.len != n * 4) return error.LengthMismatch;
+            @memcpy(std.mem.sliceAsBytes(out), raw);
+        },
+        .f16 => {
+            if (raw.len != n * 2) return error.LengthMismatch;
+            for (0..n) |i| {
+                const bits = std.mem.readInt(u16, raw[i * 2 ..][0..2], .little);
+                out[i] = @floatCast(@as(f16, @bitCast(bits)));
+            }
+        },
+        .bf16 => {
+            if (raw.len != n * 2) return error.LengthMismatch;
+            for (0..n) |i| {
+                const bits: u32 = @as(u32, std.mem.readInt(u16, raw[i * 2 ..][0..2], .little)) << 16;
+                out[i] = @bitCast(bits);
+            }
+        },
+        else => return error.UnsupportedDType,
+    }
+    return out;
+}
+
+fn loadEngramMxfp8ViaPread(
+    allocator: std.mem.Allocator,
+    device: hal.DeviceHAL,
+    arena: *VramArena,
+    dir: *const SafetensorsDir,
+    prefix: []const u8,
+) !mtp_mod.Mxfp8MatrixGpu {
+    var nb: [256]u8 = undefined;
+    const w_name = try std.fmt.bufPrint(&nb, "{s}.weight", .{prefix});
+    var w_loc = (try dir.getTensorLocation(allocator, w_name)) orelse return error.MissingEngramWeights;
+    defer w_loc.deinit(allocator);
+    const s_name = try std.fmt.bufPrint(&nb, "{s}.scale", .{prefix});
+    var s_loc = (try dir.getTensorLocation(allocator, s_name)) orelse return error.MissingEngramWeights;
+    defer s_loc.deinit(allocator);
+
+    if (w_loc.dtype != .f8_e4m3 or s_loc.dtype != .f8_e8m0) return error.UnsupportedDType;
+    if (w_loc.ndim != 2) return error.InvalidShape;
+    const n_rows: u32 = @intCast(w_loc.shape[0]);
+    const k_cols: u32 = @intCast(w_loc.shape[1]);
+
+    const w_raw = try engram_mod.preadFileRangeAlloc(allocator, w_loc.shard_path, w_loc.file_offset, w_loc.byte_len);
+    defer allocator.free(w_raw);
+    const s_raw = try engram_mod.preadFileRangeAlloc(allocator, s_loc.shard_path, s_loc.file_offset, s_loc.byte_len);
+    defer allocator.free(s_raw);
+
+    const q_slice = try arena.allocUpload(device, w_raw, 256);
+    const sc_slice = try arena.allocUpload(device, s_raw, 256);
+    const scale_2d32 = (s_loc.ndim >= 2 and s_loc.shape[0] * 32 == n_rows);
+    return .{
+        .q_va = q_slice.va,
+        .sc_va = sc_slice.va,
+        .n_rows = n_rows,
+        .k_cols = k_cols,
+        .group_size = 32,
+        .scale_2d32 = scale_2d32,
+    };
+}
+
 fn measureLayerBytes(
+    allocator: std.mem.Allocator,
     dir: *SafetensorsDir,
     mc: *const model_config.ModelConfig,
     layer: u32,
+    with_engram: bool,
 ) !usize {
     var nb: [256]u8 = undefined;
     var total: usize = 2 * 1024 * 1024; // descriptors + alignment slack
@@ -280,6 +373,23 @@ fn measureLayerBytes(
             total += tr.meta.numel() * 4 + 512;
         }
     }
+    if (with_engram) {
+        if (try dir.getTensorLocation(allocator, try std.fmt.bufPrint(&nb, "layers.{d}.engram.wkv.weight", .{layer}))) |*loc_in| {
+            var loc = loc_in.*;
+            defer loc.deinit(allocator);
+            total += loc.byte_len + 1024;
+        }
+        if (try dir.getTensorLocation(allocator, try std.fmt.bufPrint(&nb, "layers.{d}.engram.wkv.scale", .{layer}))) |*loc_in| {
+            var loc = loc_in.*;
+            defer loc.deinit(allocator);
+            total += loc.byte_len + 1024;
+        }
+        if (try dir.getTensorLocation(allocator, try std.fmt.bufPrint(&nb, "layers.{d}.engram.q_weight", .{layer}))) |*loc_in| {
+            var loc = loc_in.*;
+            defer loc.deinit(allocator);
+            total += loc.byte_len * 2 + 1024;
+        }
+    }
     return total;
 }
 
@@ -302,11 +412,74 @@ pub fn loadFromDir(
     mc: model_config.ModelConfig,
     out_log: anytype,
 ) !DeepSeek41Weights {
+    return loadFromDirWithOptions(allocator, io, device, mem_kind, model_dir, mc, .{}, out_log);
+}
+
+pub fn loadFromDirWithOptions(
+    allocator: std.mem.Allocator,
+    io: std.Io,
+    device: hal.DeviceHAL,
+    mem_kind: hal.MemKind,
+    model_dir: []const u8,
+    mc: model_config.ModelConfig,
+    opts: LoadOptions,
+    out_log: anytype,
+) !DeepSeek41Weights {
     _ = io;
     if (isUnsupportedPackPath(model_dir)) return error.UnsupportedPackFormat;
     if (!mc.quant_format.isHi2V6()) return error.UnsupportedQuantMethod;
     var dir = try SafetensorsDir.open(allocator, model_dir);
     defer dir.deinit();
+
+    var nb: [256]u8 = undefined;
+    var engram_rt_opt: ?engram_mod.EngramRuntimeData = null;
+    errdefer if (engram_rt_opt) |*er| er.deinit();
+    const has_engram_cfg = !opts.allow_no_engram and (mc.engram_layer_mask != 0 or mc.engram_layer_ids_len > 0);
+    if (has_engram_cfg) {
+        const default_tok = try std.fmt.allocPrint(allocator, "{s}/tokenizer.json", .{model_dir});
+        defer allocator.free(default_tok);
+        const tok_path = opts.tokenizer_path orelse default_tok;
+        var tok = try tokenizer_mod.BpeTokenizer.loadFromFile(allocator, tok_path);
+        defer tok.deinit();
+        var tmap = try engram_mod.buildCompressedTokenMap(allocator, &tok);
+        errdefer tmap.deinit(allocator);
+        const layout = try engram_mod.EngramLayout.fromConfig(&mc, &tmap);
+        var nvme = engram_mod.EngramNvmeStore.init(allocator);
+        errdefer nvme.deinit();
+
+        for (0..layout.n_layers) |ei| {
+            const lid = layout.layers[ei].layer_id;
+            var w_loc = (try dir.getTensorLocation(allocator, try std.fmt.bufPrint(&nb, "layers.{d}.engram.embed.weight", .{lid}))) orelse
+                return error.MissingEngramWeights;
+            defer w_loc.deinit(allocator);
+            var s_loc = (try dir.getTensorLocation(allocator, try std.fmt.bufPrint(&nb, "layers.{d}.engram.embed.scale", .{lid}))) orelse
+                return error.MissingEngramWeights;
+            defer s_loc.deinit(allocator);
+            if (w_loc.dtype != .f8_e4m3 or s_loc.dtype != .f8_e8m0) return error.UnsupportedDType;
+            if (w_loc.ndim != 2 or s_loc.ndim != 2) return error.InvalidShape;
+            if (w_loc.shape[0] != layout.layers[ei].num_embeddings) return error.InvalidEngramTableRows;
+            try nvme.registerLayerTable(
+                ei,
+                w_loc.shard_path,
+                w_loc.file_offset,
+                s_loc.shard_path,
+                s_loc.file_offset,
+                @intCast(w_loc.shape[0]),
+                @intCast(w_loc.shape[1]),
+                @intCast(s_loc.shape[1]),
+            );
+        }
+        try out_log.print("[dsv41-engram] attached {d} NVMe MXFP8 tables (compressed_vocab={d})\n", .{
+            layout.n_layers,
+            tmap.compressed_vocab_size,
+        });
+        try out_log.flush();
+        engram_rt_opt = .{
+            .tmap = tmap,
+            .layout = layout,
+            .nvme = nvme,
+        };
+    }
 
     const emb_res = try reqTensor(&dir, "embed.weight");
     const head_res = try reqTensor(&dir, "head.weight");
@@ -340,10 +513,10 @@ pub fn loadFromDir(
     const o_rank: u32 = mc.o_lora_rank;
     const ne: usize = mc.n_routed_experts;
 
-    var nb: [256]u8 = undefined;
     for (0..mc.num_hidden_layers) |li| {
         const l: u32 = @intCast(li);
-        const l_bytes = try measureLayerBytes(&dir, &mc, l);
+        const engram_slot: ?usize = if (engram_rt_opt) |*er| er.layout.slotForLayer(l) else null;
+        const l_bytes = try measureLayerBytes(allocator, &dir, &mc, l, engram_slot != null);
         var l_arena = try VramArena.init(device, 0, l_bytes, mem_kind);
         errdefer l_arena.deinit(device);
 
@@ -459,6 +632,31 @@ pub fn loadFromDir(
         const w3_descs_va = (try l_arena.allocUpload(device, std.mem.sliceAsBytes(w3_descs), 256)).va;
         const w2_descs_va = (try l_arena.allocUpload(device, std.mem.sliceAsBytes(w2_descs), 256)).va;
 
+        var engram_lay_opt: ?EngramLayerWeights = null;
+        if (engram_slot) |es| {
+            var q_loc = (try dir.getTensorLocation(allocator, try std.fmt.bufPrint(&nb, "layers.{d}.engram.q_weight", .{l}))) orelse
+                return error.MissingEngramWeights;
+            defer q_loc.deinit(allocator);
+            var k_loc = (try dir.getTensorLocation(allocator, try std.fmt.bufPrint(&nb, "layers.{d}.engram.k_weight", .{l}))) orelse
+                return error.MissingEngramWeights;
+            defer k_loc.deinit(allocator);
+            const q_f32 = try preadLocationF32Alloc(allocator, &q_loc);
+            defer allocator.free(q_f32);
+            const k_f32 = try preadLocationF32Alloc(allocator, &k_loc);
+            defer allocator.free(k_f32);
+            if (q_f32.len != k_f32.len) return error.LengthMismatch;
+            for (q_f32, k_f32) |*qv, kv| qv.* *= kv;
+            const qk_slice = try l_arena.allocUpload(device, std.mem.sliceAsBytes(q_f32), 256);
+            const e_wkv = try loadEngramMxfp8ViaPread(allocator, device, &l_arena, &dir, try std.fmt.bufPrint(&nb, "layers.{d}.engram.wkv", .{l}));
+            const tbl_hd: u32 = engram_rt_opt.?.nvme.tables[es].?.head_dim;
+            engram_lay_opt = .{
+                .slot = es,
+                .embed_head_dim = tbl_hd,
+                .wkv = e_wkv,
+                .qk_weight_va = qk_slice.va,
+            };
+        }
+
         total_vram += l_arena.usedBytes();
         dir.releaseShards();
         if ((l + 1) % 5 == 0 or l == 0 or l + 1 == mc.num_hidden_layers) {
@@ -504,8 +702,24 @@ pub fn loadFromDir(
             .index_source_slot = ds41_cfg.indexSourceSlotForLayer(&mc, l),
             .is_kv_source = is_kv_src,
             .is_index_source = is_idx_src,
+            .engram = engram_lay_opt,
         };
         initialized_layers += 1;
+    }
+
+    var mtp_opt: ?mtp_mod.MtpWeights = null;
+    errdefer if (mtp_opt) |*m| m.deinit();
+    const has_mtp_files = mtp_mod.MtpWeights.hasMtpInDir(&dir);
+    const want_mtp = switch (opts.speculator_mode) {
+        .none => false,
+        .mtp, .dspark => true,
+        .auto => has_mtp_files,
+        else => return error.UnsupportedSpeculatorMode,
+    };
+    if (want_mtp) {
+        if (!has_mtp_files) return error.MissingMtpWeights;
+        mtp_opt = try mtp_mod.MtpWeights.loadFromDir(allocator, device, mem_kind, &dir, &mc, out_log);
+        total_vram += mtp_opt.?.total_vram_bytes;
     }
 
     return .{
@@ -520,6 +734,8 @@ pub fn loadFromDir(
         .norm_va = norm.va,
         .norm_is_bf16 = norm.is_bf16,
         .layers = layers,
+        .engram = engram_rt_opt,
+        .mtp = mtp_opt,
         .total_vram_bytes = total_vram,
     };
 }

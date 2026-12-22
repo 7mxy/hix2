@@ -172,6 +172,64 @@ pub const SafetensorsDir = struct {
         return &self.shard_files.items[shard_idx].?;
     }
 
+    pub const TensorLocation = struct {
+        shard_path: []u8,
+        file_offset: u64,
+        byte_len: usize,
+        dtype: st.DType,
+        shape: [8]usize,
+        ndim: u8,
+
+        pub fn deinit(self: *TensorLocation, allocator: std.mem.Allocator) void {
+            allocator.free(self.shard_path);
+        }
+
+        pub fn shapeSlice(self: *const TensorLocation) []const usize {
+            return self.shape[0..self.ndim];
+        }
+    };
+
+    /// Resolves shard path + byte offset via header-only pread without mmap-ing large shards (e.g. 101 GiB Engram tables).
+    pub fn getTensorLocation(self: *const SafetensorsDir, allocator: std.mem.Allocator, name: []const u8) !?TensorLocation {
+        if (self.key_to_shard.get(name)) |shard_idx| {
+            const full_path = try std.fmt.allocPrint(allocator, "{s}/{s}", .{
+                self.dir_path,
+                self.shard_names.items[shard_idx],
+            });
+            errdefer allocator.free(full_path);
+
+            if (self.shard_files.items[shard_idx]) |*open_sf| {
+                const tm = open_sf.getTensor(name) orelse {
+                    allocator.free(full_path);
+                    return null;
+                };
+                return .{
+                    .shard_path = full_path,
+                    .file_offset = @as(u64, open_sf.payload_start) + tm.data_off_start,
+                    .byte_len = tm.data_off_end - tm.data_off_start,
+                    .dtype = tm.dtype,
+                    .shape = tm.shape,
+                    .ndim = tm.ndim,
+                };
+            }
+            var hdr_sf = try st.SafetensorsFile.openHeaderOnly(allocator, full_path);
+            defer hdr_sf.deinit();
+            const tm = hdr_sf.getTensor(name) orelse {
+                allocator.free(full_path);
+                return null;
+            };
+            return .{
+                .shard_path = full_path,
+                .file_offset = @as(u64, hdr_sf.payload_start) + tm.data_off_start,
+                .byte_len = tm.data_off_end - tm.data_off_start,
+                .dtype = tm.dtype,
+                .shape = tm.shape,
+                .ndim = tm.ndim,
+            };
+        }
+        return null;
+    }
+
     pub fn getTensor(self: *SafetensorsDir, name: []const u8) !?LookupResult {
         if (self.mtp_file) |*mf| {
             if (mf.getTensor(name)) |tm| {

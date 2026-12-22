@@ -242,7 +242,8 @@ struct Hix2Ds41Bf16GemvArgs {
     uint32_t pad0;
 };
 
-// Grid: (ceil(n_rows/4), m_tokens, 1), Block: (128, 1, 1) -> 4 waves, 1 row per wave
+// Grid: (ceil(n_rows/4), (pad0 == 1 ? 1 : m_tokens), 1), Block: (128, 1, 1) -> 4 waves, 1 row per wave
+// When a.pad0 == 1u and a.m_tokens <= 8u, reads each weight vector ONCE across all active m rows.
 kernel void hix2_ds41_dense_bf16_gemv(
     constant Hix2Ds41Bf16GemvArgs& a [[buffer(0)]],
     uint3 gid [[threadgroup_position_in_grid]],
@@ -250,11 +251,41 @@ kernel void hix2_ds41_dense_bf16_gemv(
     const uint32_t wave = lid.x >> 5;
     const uint32_t lane = lid.x & 31u;
     const uint32_t n = gid.x * 4u + wave;
-    const uint32_t m = gid.y;
-    if (m >= a.m_tokens || n >= a.n_rows) return;
-
-    device const uint16_t* x = reinterpret_cast<device const uint16_t*>(a.x_va) + uint64_t(m) * a.k_cols;
+    if (n >= a.n_rows) return;
     device const uint16_t* w = reinterpret_cast<device const uint16_t*>(a.w_va) + uint64_t(n) * a.k_cols;
+
+    if (a.pad0 == 1u && a.m_tokens <= 8u && (a.k_cols & 3u) == 0u) {
+        const uint32_t m_lim = a.m_tokens;
+        float acc[8] = { 0.0f, 0.0f, 0.0f, 0.0f, 0.0f, 0.0f, 0.0f, 0.0f };
+        device const uint16_t* x_base = reinterpret_cast<device const uint16_t*>(a.x_va);
+        for (uint32_t k = lane * 4u; k < a.k_cols; k += 128u) {
+            const uint2 wp = *reinterpret_cast<device const uint2*>(w + k);
+            const float w0 = (a.w_is_bf16 != 0u) ? hix2_bf16_bits2f(static_cast<uint16_t>(wp.x & 0xFFFFu)) : hix2_h_bits2f(static_cast<uint16_t>(wp.x & 0xFFFFu));
+            const float w1 = (a.w_is_bf16 != 0u) ? hix2_bf16_bits2f(static_cast<uint16_t>(wp.x >> 16))      : hix2_h_bits2f(static_cast<uint16_t>(wp.x >> 16));
+            const float w2 = (a.w_is_bf16 != 0u) ? hix2_bf16_bits2f(static_cast<uint16_t>(wp.y & 0xFFFFu)) : hix2_h_bits2f(static_cast<uint16_t>(wp.y & 0xFFFFu));
+            const float w3 = (a.w_is_bf16 != 0u) ? hix2_bf16_bits2f(static_cast<uint16_t>(wp.y >> 16))      : hix2_h_bits2f(static_cast<uint16_t>(wp.y >> 16));
+            for (uint32_t m = 0u; m < m_lim; ++m) {
+                const uint2 xp = *reinterpret_cast<device const uint2*>(x_base + uint64_t(m) * a.k_cols + k);
+                acc[m] = fma(hix2_h_bits2f(static_cast<uint16_t>(xp.x & 0xFFFFu)), w0, acc[m]);
+                acc[m] = fma(hix2_h_bits2f(static_cast<uint16_t>(xp.x >> 16)),      w1, acc[m]);
+                acc[m] = fma(hix2_h_bits2f(static_cast<uint16_t>(xp.y & 0xFFFFu)), w2, acc[m]);
+                acc[m] = fma(hix2_h_bits2f(static_cast<uint16_t>(xp.y >> 16)),      w3, acc[m]);
+            }
+        }
+        for (uint32_t m = 0u; m < m_lim; ++m) {
+            const float s = simd_sum(acc[m]);
+            if (lane == 0u) {
+                const uint64_t o = uint64_t(m) * a.n_rows + n;
+                if (a.out_f32 != 0u) reinterpret_cast<device float*>(a.out_va)[o] = s;
+                else reinterpret_cast<device uint16_t*>(a.out_va)[o] = hix2_f2h_bits(s);
+            }
+        }
+        return;
+    }
+
+    const uint32_t m = gid.y;
+    if (m >= a.m_tokens) return;
+    device const uint16_t* x = reinterpret_cast<device const uint16_t*>(a.x_va) + uint64_t(m) * a.k_cols;
     float acc = 0.0f;
     for (uint32_t k = lane * 4u; k < a.k_cols; k += 128u) {
         for (uint32_t j = 0u; j < 4u; ++j) {

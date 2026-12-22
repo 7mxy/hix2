@@ -1,0 +1,1167 @@
+//! DeepSeek-V4.1 Engram conditional memory: exact `inference/engram.py` compressed
+//! tokenizer vocab, prime-bucket rolling XOR hash, and O(1) NVMe/mmap lossless
+//! MXFP8 (`F8_E4M3` + `F8_E8M0`) row gather with direct-mapped userspace row cache.
+//!
+//! Shared identically across AMD RDNA (`hix2-kir`) and Apple Silicon (`hix2-kir-metal`).
+
+const std = @import("std");
+const builtin = @import("builtin");
+const is_linux = builtin.os.tag == .linux;
+const linux = if (is_linux) std.os.linux else struct {};
+const model_config = @import("../../loader/model_config.zig");
+const tokenizer_mod = @import("../../loader/tokenizer.zig");
+const st = @import("../../loader/safetensors.zig");
+const mxfp = @import("../../quant/mxfp.zig");
+const ds41_cfg = @import("config.zig");
+const uni = @import("engram_unicode.zig");
+
+pub const DEAD_TOKEN: i32 = -1;
+pub const MAX_ENGRAM_LAYERS: usize = 8;
+pub const MAX_NGRAM_SIZE: usize = 8;
+pub const MAX_HEADS: usize = 16;
+pub const MAX_HASH_COLS: usize = (MAX_NGRAM_SIZE - 1) * MAX_HEADS;
+
+// ---------------------------------------------------------------------------
+// 1. Exact HuggingFace normalizer + compressed token map
+// ---------------------------------------------------------------------------
+
+fn isMarkCp(cp: u21) bool {
+    var lo: usize = 0;
+    var hi: usize = uni.mark_ranges.len;
+    while (lo < hi) {
+        const mid = lo + (hi - lo) / 2;
+        const r = uni.mark_ranges[mid];
+        if (cp < r.lo) {
+            hi = mid;
+        } else if (cp > r.hi) {
+            lo = mid + 1;
+        } else {
+            return true;
+        }
+    }
+    return false;
+}
+
+fn lookupNfkd(cp: u21) ?[]const u21 {
+    var lo: usize = 0;
+    var hi: usize = uni.nfkd_entries.len;
+    while (lo < hi) {
+        const mid = lo + (hi - lo) / 2;
+        const e = uni.nfkd_entries[mid];
+        if (cp < e.cp) {
+            hi = mid;
+        } else if (cp > e.cp) {
+            lo = mid + 1;
+        } else {
+            return uni.nfkd_pool[e.off .. e.off + e.len];
+        }
+    }
+    return null;
+}
+
+fn lookupLower(cp: u21) ?uni.LowerEntry {
+    var lo: usize = 0;
+    var hi: usize = uni.lower_entries.len;
+    while (lo < hi) {
+        const mid = lo + (hi - lo) / 2;
+        const e = uni.lower_entries[mid];
+        if (cp < e.cp) {
+            hi = mid;
+        } else if (cp > e.cp) {
+            lo = mid + 1;
+        } else {
+            return e;
+        }
+    }
+    return null;
+}
+
+fn isRustWhitespace(cp: u21) bool {
+    return switch (cp) {
+        0x09...0x0D,
+        0x20,
+        0x85,
+        0xA0,
+        0x1680,
+        0x2000...0x200A,
+        0x2028,
+        0x2029,
+        0x202F,
+        0x205F,
+        0x3000,
+        => true,
+        else => false,
+    };
+}
+
+fn appendCodepointUtf8(allocator: std.mem.Allocator, out: *std.ArrayList(u8), cp: u21) !void {
+    var buf: [4]u8 = undefined;
+    const n = std.unicode.utf8Encode(cp, &buf) catch return error.InvalidUtf8;
+    try out.appendSlice(allocator, buf[0..n]);
+}
+
+fn appendLowercaseStrippedCp(
+    allocator: std.mem.Allocator,
+    cps_out: *std.ArrayList(u21),
+    cp: u21,
+) !void {
+    if (isMarkCp(cp)) return;
+    if (lookupLower(cp)) |le| {
+        try cps_out.append(allocator, le.c0);
+        if (le.c1 != 0) try cps_out.append(allocator, le.c1);
+    } else {
+        try cps_out.append(allocator, cp);
+    }
+}
+
+fn decomposeAndStripMarksNfkd(
+    allocator: std.mem.Allocator,
+    cps_out: *std.ArrayList(u21),
+    cp: u21,
+) !void {
+    if (cp >= 0xAC00 and cp <= 0xD7A3) {
+        const s_idx = cp - 0xAC00;
+        const l: u21 = 0x1100 + s_idx / 588;
+        const v: u21 = 0x1161 + (s_idx % 588) / 28;
+        const t_idx = s_idx % 28;
+        try appendLowercaseStrippedCp(allocator, cps_out, l);
+        try appendLowercaseStrippedCp(allocator, cps_out, v);
+        if (t_idx > 0) {
+            try appendLowercaseStrippedCp(allocator, cps_out, 0x11A7 + t_idx);
+        }
+        return;
+    }
+    if (lookupNfkd(cp)) |seq| {
+        for (seq) |sub_cp| {
+            try appendLowercaseStrippedCp(allocator, cps_out, sub_cp);
+        }
+        return;
+    }
+    try appendLowercaseStrippedCp(allocator, cps_out, cp);
+}
+
+/// Applies HuggingFace's exact normalizer pipeline from `inference/engram.py`:
+/// `NFKC -> NFD -> StripAccents(M*) -> Lowercase -> Replace("[ \t\r\n]+", " ") -> RustTrim (except "^ $")`.
+pub fn normalizeStrForEngram(
+    allocator: std.mem.Allocator,
+    text: []const u8,
+    cps_scratch: *std.ArrayList(u21),
+    utf8_scratch: *std.ArrayList(u8),
+) ![]const u8 {
+    cps_scratch.clearRetainingCapacity();
+    utf8_scratch.clearRetainingCapacity();
+
+    var view = std.unicode.Utf8View.initUnchecked(text);
+    var it = view.iterator();
+    while (it.nextCodepoint()) |cp| {
+        try decomposeAndStripMarksNfkd(allocator, cps_scratch, cp);
+    }
+
+    // Collapse `[ \t\r\n]+` runs into single `' '`
+    var collapsed_len: usize = 0;
+    var prev_space = false;
+    for (cps_scratch.items) |cp| {
+        const is_ascii_ws = (cp == ' ' or cp == '\t' or cp == '\r' or cp == '\n');
+        if (is_ascii_ws) {
+            if (!prev_space) {
+                cps_scratch.items[collapsed_len] = ' ';
+                collapsed_len += 1;
+                prev_space = true;
+            }
+        } else {
+            cps_scratch.items[collapsed_len] = cp;
+            collapsed_len += 1;
+            prev_space = false;
+        }
+    }
+    const items = cps_scratch.items[0..collapsed_len];
+
+    var lo: usize = 0;
+    var hi: usize = items.len;
+    if (!(items.len == 1 and items[0] == ' ')) {
+        while (lo < hi and isRustWhitespace(items[lo])) : (lo += 1) {}
+        while (hi > lo and isRustWhitespace(items[hi - 1])) : (hi -= 1) {}
+    }
+
+    for (items[lo..hi]) |cp| {
+        try appendCodepointUtf8(allocator, utf8_scratch, cp);
+    }
+    return utf8_scratch.items;
+}
+
+pub const CompressedTokenMap = struct {
+    lookup: []u32,
+    compressed_vocab_size: u32,
+
+    pub fn deinit(self: *CompressedTokenMap, allocator: std.mem.Allocator) void {
+        allocator.free(self.lookup);
+    }
+};
+
+fn containsReplacementChar(text: []const u8) bool {
+    return std.mem.indexOf(u8, text, "\xEF\xBF\xBD") != null;
+}
+
+/// Builds the exact compressed token ID mapping over a loaded `BpeTokenizer`.
+/// Matches `build_compressed_token_map(tokenizer)` in `inference/engram.py`.
+pub fn buildCompressedTokenMap(
+    allocator: std.mem.Allocator,
+    tok: *const tokenizer_mod.BpeTokenizer,
+) !CompressedTokenMap {
+    const vocab_len = tok.id_to_token.len;
+    const lookup = try allocator.alloc(u32, vocab_len);
+    errdefer allocator.free(lookup);
+
+    var arena = std.heap.ArenaAllocator.init(allocator);
+    defer arena.deinit();
+    const aa = arena.allocator();
+
+    var key_to_new = std.StringHashMap(u32).init(allocator);
+    defer key_to_new.deinit();
+    try key_to_new.ensureTotalCapacity(@intCast(@min(vocab_len, 131072)));
+
+    var cps_scratch = std.ArrayList(u21).empty;
+    defer cps_scratch.deinit(allocator);
+    var utf8_scratch = std.ArrayList(u8).empty;
+    defer utf8_scratch.deinit(allocator);
+
+    for (0..vocab_len) |tid| {
+        const raw_tok = tok.id_to_token[tid];
+        const decoded = tok.id_to_bytes[tid];
+        const is_valid_utf8 = std.unicode.utf8ValidateSlice(decoded);
+
+        const key: []const u8 = if (!is_valid_utf8 or containsReplacementChar(decoded)) blk: {
+            break :blk raw_tok;
+        } else blk: {
+            const norm = try normalizeStrForEngram(allocator, decoded, &cps_scratch, &utf8_scratch);
+            break :blk if (norm.len > 0) norm else decoded;
+        };
+
+        if (key_to_new.get(key)) |existing| {
+            lookup[tid] = existing;
+        } else {
+            const next_id: u32 = @intCast(key_to_new.count());
+            const key_owned = try aa.dupe(u8, key);
+            try key_to_new.put(key_owned, next_id);
+            lookup[tid] = next_id;
+        }
+    }
+
+    return .{
+        .lookup = lookup,
+        .compressed_vocab_size = @intCast(key_to_new.count()),
+    };
+}
+
+// ---------------------------------------------------------------------------
+// 2. Deterministic Primality & NumPy PCG64 Multipliers
+// ---------------------------------------------------------------------------
+
+fn mulModU64(a: u64, b: u64, mod: u64) u64 {
+    return @intCast((@as(u128, a) * @as(u128, b)) % @as(u128, mod));
+}
+
+fn powModU64(base_in: u64, exp_in: u64, mod: u64) u64 {
+    var result: u64 = 1;
+    var base: u64 = base_in % mod;
+    var exp = exp_in;
+    while (exp > 0) {
+        if ((exp & 1) != 0) result = mulModU64(result, base, mod);
+        base = mulModU64(base, base, mod);
+        exp >>= 1;
+    }
+    return result;
+}
+
+/// Deterministic Miller-Rabin primality test exact for all 64-bit unsigned integers.
+pub fn isPrimeU64(n: u64) bool {
+    if (n < 2) return false;
+    const small_primes = [_]u64{ 2, 3, 5, 7, 11, 13, 17, 19, 23, 29, 31, 37 };
+    for (small_primes) |p| {
+        if (n == p) return true;
+        if (n % p == 0) return false;
+    }
+    var d = n - 1;
+    var s: u6 = 0;
+    while ((d & 1) == 0) {
+        d >>= 1;
+        s += 1;
+    }
+    for (small_primes) |a| {
+        if (a >= n) continue;
+        var x = powModU64(a, d, n);
+        if (x == 1 or x == n - 1) continue;
+        var composite = true;
+        for (1..s) |_| {
+            x = mulModU64(x, x, n);
+            if (x == n - 1) {
+                composite = false;
+                break;
+            }
+        }
+        if (composite) return false;
+    }
+    return true;
+}
+
+fn seedSeqHashmix(value: u32, hash_const: *u32) u32 {
+    var v = value ^ hash_const.*;
+    hash_const.* = hash_const.* *% 0x931e8875;
+    v = v *% hash_const.*;
+    v ^= v >> 16;
+    return v;
+}
+
+fn seedSeqMix(x: u32, y: u32) u32 {
+    const r = (0xca01f9dd *% x) -% (0x4973f715 *% y);
+    return r ^ (r >> 16);
+}
+
+const NumpyPcg64 = struct {
+    state: u128,
+    inc: u128,
+
+    const MULT: u128 = (@as(u128, 0x2360ed051fc65da4) << 64) | @as(u128, 0x4385df649fccf645);
+
+    fn init(seed: u64) NumpyPcg64 {
+        const ent: [2]u32 = .{ @truncate(seed), @truncate(seed >> 32) };
+        const ent_len: usize = if (ent[1] != 0) 2 else 1;
+
+        var pool = [4]u32{ 0, 0, 0, 0 };
+        var hc: u32 = 0x43b0d7e5;
+        for (0..4) |i| {
+            const v: u32 = if (i < ent_len) ent[i] else 0;
+            pool[i] = seedSeqHashmix(v, &hc);
+        }
+        for (0..4) |i| {
+            for (0..4) |j| {
+                if (i != j) {
+                    const v = seedSeqHashmix(pool[i], &hc);
+                    pool[j] = seedSeqMix(pool[j], v);
+                }
+            }
+        }
+        if (ent_len > 4) {
+            for (4..ent_len) |i_src| {
+                for (0..4) |j| {
+                    const v = seedSeqHashmix(ent[i_src], &hc);
+                    pool[j] = seedSeqMix(pool[j], v);
+                }
+            }
+        }
+
+        var hc_g: u32 = 0x8b51f9dd;
+        var w32: [8]u32 = undefined;
+        for (0..8) |k| {
+            var dv = pool[k % 4] ^ hc_g;
+            hc_g = hc_g *% 0x58f38ded;
+            dv = dv *% hc_g;
+            dv ^= dv >> 16;
+            w32[k] = dv;
+        }
+        var w64: [4]u64 = undefined;
+        for (0..4) |i| {
+            w64[i] = @as(u64, w32[2 * i]) | (@as(u64, w32[2 * i + 1]) << 32);
+        }
+        const s0: u128 = (@as(u128, w64[0]) << 64) | @as(u128, w64[1]);
+        const s1: u128 = (@as(u128, w64[2]) << 64) | @as(u128, w64[3]);
+
+        var self = NumpyPcg64{
+            .state = 0,
+            .inc = (s1 << 1) | 1,
+        };
+        self.step();
+        self.state +%= s0;
+        self.step();
+        return self;
+    }
+
+    fn step(self: *NumpyPcg64) void {
+        self.state = self.state *% MULT +% self.inc;
+    }
+
+    fn nextU64(self: *NumpyPcg64) u64 {
+        self.step();
+        const x: u64 = @truncate((self.state >> 64) ^ self.state);
+        const rot: u6 = @intCast(self.state >> 122);
+        return std.math.rotr(u64, x, rot);
+    }
+
+    /// Exact match for `np.random.Generator.integers(low=0, high=bound, dtype=np.int64)`.
+    fn nextBoundedU64(self: *NumpyPcg64, bound: u64) u64 {
+        std.debug.assert(bound > 0);
+        var r = self.nextU64();
+        var m = @as(u128, r) * @as(u128, bound);
+        var l: u64 = @truncate(m);
+        if (l < bound) {
+            const t = (0 -% bound) % bound;
+            while (l < t) {
+                r = self.nextU64();
+                m = @as(u128, r) * @as(u128, bound);
+                l = @truncate(m);
+            }
+        }
+        return @intCast(m >> 64);
+    }
+};
+
+// ---------------------------------------------------------------------------
+// 3. Engram Layout & Rolling XOR N-gram Hash State
+// ---------------------------------------------------------------------------
+
+pub const EngramLayerLayout = struct {
+    layer_id: u32,
+    num_embeddings: u64,
+    n_hash_cols: u32,
+    /// [shift_idx][head_idx] where shift_idx is 0..(max_ngram_size - 2)
+    primes: [MAX_NGRAM_SIZE - 1][MAX_HEADS]u64 = @splat(@splat(0)),
+    /// Prefix sum bucket offsets over flattened `(shift_idx, head_idx)` -> `[0..n_hash_cols)`
+    offsets: [MAX_HASH_COLS]u64 = @splat(0),
+    /// Per-lookback odd multipliers for `shift = 0..max_ngram_size-1`
+    multipliers: [MAX_NGRAM_SIZE]i64 = @splat(0),
+};
+
+pub const EngramLayout = struct {
+    max_ngram_size: u32,
+    n_heads: u32,
+    head_dim: u32,
+    pad_compressed_id: i32,
+    compressed_vocab_size: u32,
+    layers: [MAX_ENGRAM_LAYERS]EngramLayerLayout = undefined,
+    n_layers: usize = 0,
+
+    pub fn fromConfig(mc: *const model_config.ModelConfig, tmap: *const CompressedTokenMap) !EngramLayout {
+        const max_ngram = if (mc.engram_max_ngram_size > 0) mc.engram_max_ngram_size else ds41_cfg.DeepSeek41Defaults.engram_max_ngram_size;
+        const n_heads = if (mc.engram_n_heads > 0) mc.engram_n_heads else ds41_cfg.DeepSeek41Defaults.engram_n_heads;
+        const head_dim = if (mc.engram_head_dim > 0) mc.engram_head_dim else ds41_cfg.DeepSeek41Defaults.engram_head_dim;
+        const engram_vocab_size = if (mc.engram_vocab_size > 0) mc.engram_vocab_size else ds41_cfg.DeepSeek41Defaults.engram_vocab_size;
+        if (max_ngram < 2 or max_ngram > MAX_NGRAM_SIZE) return error.UnsupportedModelDimensions;
+        if (n_heads == 0 or n_heads > MAX_HEADS or head_dim == 0 or (head_dim % 32) != 0) return error.UnsupportedModelDimensions;
+        if (engram_vocab_size < 2) return error.UnsupportedModelDimensions;
+        if (mc.engram_compressed_vocab_size != 0 and tmap.compressed_vocab_size != mc.engram_compressed_vocab_size) {
+            return error.InvalidTokenizerCompressedVocab;
+        }
+        if (mc.engram_pad_token_id >= tmap.lookup.len) return error.InvalidTokenizerCompressedVocab;
+
+        var layer_ids_buf: [MAX_ENGRAM_LAYERS]u32 = @splat(0);
+        var n_layers: usize = 0;
+        if (mc.engram_layer_ids_len > 0) {
+            for (mc.engram_layer_ids[0..mc.engram_layer_ids_len]) |lid| {
+                if (n_layers >= MAX_ENGRAM_LAYERS) return error.UnsupportedModelDimensions;
+                layer_ids_buf[n_layers] = lid;
+                n_layers += 1;
+            }
+        } else {
+            for (0..64) |li| {
+                if ((mc.engram_layer_mask & (@as(u64, 1) << @intCast(li))) != 0) {
+                    if (n_layers >= MAX_ENGRAM_LAYERS) return error.UnsupportedModelDimensions;
+                    layer_ids_buf[n_layers] = @intCast(li);
+                    n_layers += 1;
+                }
+            }
+        }
+        if (n_layers == 0) return error.InvalidArgs;
+
+        var out = EngramLayout{
+            .max_ngram_size = max_ngram,
+            .n_heads = n_heads,
+            .head_dim = head_dim,
+            .pad_compressed_id = @intCast(tmap.lookup[mc.engram_pad_token_id]),
+            .compressed_vocab_size = tmap.compressed_vocab_size,
+            .n_layers = n_layers,
+        };
+
+        var seen = std.AutoHashMap(u64, void).init(std.heap.page_allocator);
+        defer seen.deinit();
+
+        const comp_v: u64 = tmap.compressed_vocab_size;
+        const max_long: u64 = std.math.maxInt(i64);
+        const mult_bound: u64 = @max(@as(u64, 1), (max_long / comp_v) / 2);
+        const n_hash_cols = (max_ngram - 1) * n_heads;
+
+        for (0..n_layers) |li| {
+            const lid = layer_ids_buf[li];
+            var lay = EngramLayerLayout{
+                .layer_id = lid,
+                .num_embeddings = 0,
+                .n_hash_cols = n_hash_cols,
+            };
+
+            var col_idx: usize = 0;
+            var running_off: u64 = 0;
+            for (0..max_ngram - 1) |si| {
+                var cand: u64 = engram_vocab_size - 1;
+                for (0..n_heads) |hi| {
+                    cand += 1;
+                    while (!isPrimeU64(cand) or seen.contains(cand)) : (cand += 1) {}
+                    try seen.put(cand, {});
+                    lay.primes[si][hi] = cand;
+                    lay.offsets[col_idx] = running_off;
+                    running_off += cand;
+                    col_idx += 1;
+                }
+            }
+            const cfg_rows = mc.engram_num_embeddings_per_layer[li];
+            if (cfg_rows != 0 and cfg_rows != running_off) return error.InvalidEngramTableRows;
+            lay.num_embeddings = running_off;
+
+            var rng = NumpyPcg64.init(@as(u64, 10007) * @as(u64, lid));
+            for (0..max_ngram) |si| {
+                const v = rng.nextBoundedU64(mult_bound);
+                lay.multipliers[si] = @intCast(v * 2 + 1);
+            }
+            out.layers[li] = lay;
+        }
+        return out;
+    }
+
+    pub fn slotForLayer(self: *const EngramLayout, layer_id: u32) ?usize {
+        for (self.layers[0..self.n_layers], 0..) |lay, idx| {
+            if (lay.layer_id == layer_id) return idx;
+        }
+        return null;
+    }
+};
+
+pub const NgramHashState = struct {
+    allocator: std.mem.Allocator,
+    history: std.ArrayList(i32) = .empty,
+
+    pub fn init(allocator: std.mem.Allocator) NgramHashState {
+        return .{ .allocator = allocator };
+    }
+
+    pub fn deinit(self: *NgramHashState) void {
+        self.history.deinit(self.allocator);
+    }
+
+    pub fn reset(self: *NgramHashState) void {
+        self.history.clearRetainingCapacity();
+    }
+
+    pub fn truncate(self: *NgramHashState, len: usize) void {
+        if (len < self.history.items.len) self.history.items.len = len;
+    }
+
+    /// Computes `[tokens.len, n_hash_cols]` row IDs for `layer_slot` at `start_pos` and updates `history`.
+    /// Passing `token_mask = null` treats all tokens as active text (`true`); `false` sets `DEAD_TOKEN`.
+    pub fn computeLayerHashes(
+        self: *NgramHashState,
+        layout: *const EngramLayout,
+        tmap: *const CompressedTokenMap,
+        tokens: []const u32,
+        start_pos: u32,
+        token_mask: ?[]const bool,
+        layer_slot: usize,
+        out_hashes: []u64,
+    ) !void {
+        const lay = &layout.layers[layer_slot];
+        const m_tokens = tokens.len;
+        const n_cols = lay.n_hash_cols;
+        if (out_hashes.len != m_tokens * n_cols) return error.LengthMismatch;
+        if (token_mask) |tm| if (tm.len != m_tokens) return error.LengthMismatch;
+
+        const end_pos: usize = start_pos + m_tokens;
+        if (self.history.items.len < end_pos) {
+            const old_len = self.history.items.len;
+            try self.history.resize(self.allocator, end_pos);
+            @memset(self.history.items[old_len..end_pos], DEAD_TOKEN);
+        }
+        for (tokens, 0..) |tok, mi| {
+            const masked_in = if (token_mask) |tm| tm[mi] else true;
+            self.history.items[start_pos + mi] = if (!masked_in or tok >= tmap.lookup.len)
+                DEAD_TOKEN
+            else
+                @intCast(tmap.lookup[tok]);
+        }
+
+        const hist = self.history.items;
+        const pad_id: i64 = layout.pad_compressed_id;
+        for (0..m_tokens) |mi| {
+            const pos: usize = start_pos + mi;
+            var blocked = false;
+            var rolling: i64 = 0;
+
+            const src0 = hist[pos];
+            if (src0 == DEAD_TOKEN) blocked = true;
+            const t0: i64 = if (blocked) pad_id else src0;
+            rolling = t0 * lay.multipliers[0];
+
+            var col_idx: usize = 0;
+            for (1..layout.max_ngram_size) |shift| {
+                if (pos < shift) {
+                    blocked = true;
+                } else {
+                    const srci = hist[pos - shift];
+                    if (srci == DEAD_TOKEN) blocked = true;
+                }
+                const ti: i64 = if (blocked) pad_id else hist[pos - shift];
+                rolling ^= (ti * lay.multipliers[shift]);
+                const ur: u64 = @intCast(rolling);
+                for (0..layout.n_heads) |hi| {
+                    const prime = lay.primes[shift - 1][hi];
+                    out_hashes[mi * n_cols + col_idx] = (ur % prime) + lay.offsets[col_idx];
+                    col_idx += 1;
+                }
+            }
+        }
+    }
+};
+
+// ---------------------------------------------------------------------------
+// 4. O(1) NVMe / pread Lossless MXFP8 Engram Table Store + Row Cache
+// ---------------------------------------------------------------------------
+
+const CACHE_BUCKETS: usize = 131_072; // ~35 MiB per Engram layer for fast hot-ngram hits
+const EMPTY_TAG: u64 = std.math.maxInt(u64);
+
+const LayerNvmeTable = struct {
+    allocator: std.mem.Allocator,
+    w_fd: st.Fd,
+    s_fd: st.Fd,
+    same_fd: bool,
+    w_file_off: u64,
+    s_file_off: u64,
+    total_rows: u64,
+    head_dim: u32,
+    n_scales: u32,
+    cache_tags: []u64,
+    cache_q: []u8,
+    cache_sc: []u8,
+    batch_miss_pos: []i32,
+    cache_hits: u64 = 0,
+    cache_misses: u64 = 0,
+
+    fn openReadOnlyNoReadahead(path: []const u8) !st.Fd {
+        const path_z = try std.heap.page_allocator.allocSentinel(u8, path.len, 0);
+        defer std.heap.page_allocator.free(path_z);
+        @memcpy(path_z, path);
+        const fd: st.Fd = if (comptime is_linux) blk_l: {
+            const rc = linux.open(path_z.ptr, .{ .ACCMODE = .RDONLY, .CLOEXEC = true }, 0);
+            if (linux.errno(rc) != .SUCCESS) return error.OpenFailed;
+            break :blk_l @intCast(rc);
+        } else blk_m: {
+            const rc = std.c.open(path_z.ptr, .{ .ACCMODE = .RDONLY, .CLOEXEC = true }, @as(std.c.mode_t, 0));
+            if (rc < 0) return error.OpenFailed;
+            break :blk_m @intCast(rc);
+        };
+        if (comptime builtin.os.tag == .macos) {
+            // F_RDAHEAD = 45 on macOS: disable speculative 128 KiB kernel readahead on random 256B Engram lookups.
+            _ = std.c.fcntl(fd, 45, @as(c_int, 0));
+        } else if (comptime is_linux) {
+            const POSIX_FADV_RANDOM = 1;
+            _ = linux.syscall4(.fadvise64, @as(usize, @bitCast(@as(isize, fd))), 0, 0, POSIX_FADV_RANDOM);
+        }
+        return fd;
+    }
+
+    fn closeFd(fd: st.Fd) void {
+        if (comptime is_linux) {
+            _ = linux.close(fd);
+        } else {
+            _ = std.c.close(fd);
+        }
+    }
+
+    fn preadExact(fd: st.Fd, dst: []u8, off: u64) !void {
+        var done: usize = 0;
+        while (done < dst.len) {
+            if (comptime is_linux) {
+                const rc = linux.pread(fd, dst[done..].ptr, dst.len - done, @intCast(off + done));
+                const err = linux.errno(rc);
+                if (err == .INTR) continue;
+                if (err != .SUCCESS or rc == 0) return error.UnexpectedEof;
+                done += rc;
+            } else {
+                const rc = std.posix.system.pread(fd, dst[done..].ptr, dst.len - done, @intCast(off + done));
+                if (rc < 0) {
+                    const errno_val = std.posix.errno(rc);
+                    if (errno_val == .INTR) continue;
+                    return error.ReadFailed;
+                }
+                if (rc == 0) return error.UnexpectedEof;
+                done += @intCast(rc);
+            }
+        }
+    }
+
+    fn init(
+        allocator: std.mem.Allocator,
+        w_path: []const u8,
+        w_file_off: u64,
+        s_path: []const u8,
+        s_file_off: u64,
+        total_rows: u64,
+        head_dim: u32,
+        n_scales: u32,
+    ) !LayerNvmeTable {
+        const w_fd = try openReadOnlyNoReadahead(w_path);
+        errdefer closeFd(w_fd);
+        const same_fd = std.mem.eql(u8, w_path, s_path);
+        const s_fd = if (same_fd) w_fd else try openReadOnlyNoReadahead(s_path);
+        errdefer if (!same_fd) closeFd(s_fd);
+
+        const cache_tags = try allocator.alloc(u64, CACHE_BUCKETS);
+        errdefer allocator.free(cache_tags);
+        @memset(cache_tags, EMPTY_TAG);
+        const cache_q = try allocator.alloc(u8, CACHE_BUCKETS * head_dim);
+        errdefer allocator.free(cache_q);
+        const cache_sc = try allocator.alloc(u8, CACHE_BUCKETS * n_scales);
+        errdefer allocator.free(cache_sc);
+        const batch_miss_pos = try allocator.alloc(i32, CACHE_BUCKETS);
+        errdefer allocator.free(batch_miss_pos);
+        @memset(batch_miss_pos, -1);
+
+        return .{
+            .allocator = allocator,
+            .w_fd = w_fd,
+            .s_fd = s_fd,
+            .same_fd = same_fd,
+            .w_file_off = w_file_off,
+            .s_file_off = s_file_off,
+            .total_rows = total_rows,
+            .head_dim = head_dim,
+            .n_scales = n_scales,
+            .cache_tags = cache_tags,
+            .cache_q = cache_q,
+            .cache_sc = cache_sc,
+            .batch_miss_pos = batch_miss_pos,
+        };
+    }
+
+    fn deinit(self: *LayerNvmeTable) void {
+        self.allocator.free(self.batch_miss_pos);
+        self.allocator.free(self.cache_tags);
+        self.allocator.free(self.cache_q);
+        self.allocator.free(self.cache_sc);
+        closeFd(self.w_fd);
+        if (!self.same_fd) closeFd(self.s_fd);
+    }
+
+    fn gatherRows(self: *LayerNvmeTable, row_ids: []const u64, out_q: []u8, out_sc: []u8) !void {
+        const hd: usize = self.head_dim;
+        const ns: usize = self.n_scales;
+        if (out_q.len != row_ids.len * hd or out_sc.len != row_ids.len * ns) return error.LengthMismatch;
+
+        const Miss = struct { idx: usize, rid: u64, slot: usize };
+        const Dup = struct { dst_idx: usize, src_idx: usize };
+        var misses_buf: [6144]Miss = undefined;
+        var dups_buf: [6144]Dup = undefined;
+        var miss_slice: []Miss = &misses_buf;
+        var dup_slice: []Dup = &dups_buf;
+        var heap_misses: ?[]Miss = null;
+        var heap_dups: ?[]Dup = null;
+        defer if (heap_misses) |hm| self.allocator.free(hm);
+        defer if (heap_dups) |hdp| self.allocator.free(hdp);
+        if (row_ids.len > misses_buf.len) {
+            heap_misses = try self.allocator.alloc(Miss, row_ids.len);
+            heap_dups = try self.allocator.alloc(Dup, row_ids.len);
+            miss_slice = heap_misses.?;
+            dup_slice = heap_dups.?;
+        }
+        var n_misses: usize = 0;
+        var n_dups: usize = 0;
+
+        for (row_ids, 0..) |rid, i| {
+            if (rid >= self.total_rows) return error.IndexOutOfRange;
+            const slot: usize = @intCast((rid *% 0x9e3779b97f4a7c15) & (CACHE_BUCKETS - 1));
+            const dst_q = out_q[i * hd ..][0..hd];
+            const dst_sc = out_sc[i * ns ..][0..ns];
+
+            if (self.cache_tags[slot] == rid) {
+                @memcpy(dst_q, self.cache_q[slot * hd ..][0..hd]);
+                @memcpy(dst_sc, self.cache_sc[slot * ns ..][0..ns]);
+                self.cache_hits += 1;
+            } else {
+                const prev = self.batch_miss_pos[slot];
+                if (prev >= 0) {
+                    const p_ms = miss_slice[@intCast(prev)];
+                    if (p_ms.rid == rid) {
+                        dup_slice[n_dups] = .{ .dst_idx = i, .src_idx = p_ms.idx };
+                        n_dups += 1;
+                        self.cache_hits += 1;
+                        continue;
+                    }
+                }
+                if (prev < 0) self.batch_miss_pos[slot] = @intCast(n_misses);
+                miss_slice[n_misses] = .{ .idx = i, .rid = rid, .slot = slot };
+                n_misses += 1;
+            }
+        }
+        if (n_misses == 0) return;
+        errdefer for (miss_slice[0..n_misses]) |ms| {
+            self.batch_miss_pos[ms.slot] = -1;
+        };
+
+        const WorkerCtx = struct {
+            tbl: *const LayerNvmeTable,
+            misses: []const Miss,
+            out_q: []u8,
+            out_sc: []u8,
+            hd: usize,
+            ns: usize,
+            failed: std.atomic.Value(bool) = std.atomic.Value(bool).init(false),
+
+            fn run(ctx: *@This(), start: usize, end: usize) void {
+                for (ctx.misses[start..end]) |ms| {
+                    const dq = ctx.out_q[ms.idx * ctx.hd ..][0..ctx.hd];
+                    const dsc = ctx.out_sc[ms.idx * ctx.ns ..][0..ctx.ns];
+                    preadExact(ctx.tbl.w_fd, dq, ctx.tbl.w_file_off + ms.rid * ctx.hd) catch {
+                        ctx.failed.store(true, .release);
+                        return;
+                    };
+                    preadExact(ctx.tbl.s_fd, dsc, ctx.tbl.s_file_off + ms.rid * ctx.ns) catch {
+                        ctx.failed.store(true, .release);
+                        return;
+                    };
+                }
+            }
+        };
+
+        var wctx = WorkerCtx{
+            .tbl = self,
+            .misses = miss_slice[0..n_misses],
+            .out_q = out_q,
+            .out_sc = out_sc,
+            .hd = hd,
+            .ns = ns,
+        };
+        const max_workers: usize = 8;
+        if (n_misses >= 32) {
+            const nw = @min(max_workers, n_misses / 8);
+            var threads: [max_workers - 1]std.Thread = undefined;
+            var spawned: usize = 0;
+            const chunk = (n_misses + nw - 1) / nw;
+            for (1..nw) |wi| {
+                const s = wi * chunk;
+                if (s >= n_misses) break;
+                const e = @min(s + chunk, n_misses);
+                threads[spawned] = std.Thread.spawn(.{}, WorkerCtx.run, .{ &wctx, s, e }) catch {
+                    wctx.run(s, e);
+                    continue;
+                };
+                spawned += 1;
+            }
+            wctx.run(0, @min(chunk, n_misses));
+            for (threads[0..spawned]) |th| th.join();
+        } else {
+            wctx.run(0, n_misses);
+        }
+        if (wctx.failed.load(.acquire)) return error.ReadFailed;
+
+        for (miss_slice[0..n_misses]) |ms| {
+            self.batch_miss_pos[ms.slot] = -1;
+            const dq = out_q[ms.idx * hd ..][0..hd];
+            const dsc = out_sc[ms.idx * ns ..][0..ns];
+            @memcpy(self.cache_q[ms.slot * hd ..][0..hd], dq);
+            @memcpy(self.cache_sc[ms.slot * ns ..][0..ns], dsc);
+            self.cache_tags[ms.slot] = ms.rid;
+            self.cache_misses += 1;
+        }
+        for (dup_slice[0..n_dups]) |dp| {
+            @memcpy(out_q[dp.dst_idx * hd ..][0..hd], out_q[dp.src_idx * hd ..][0..hd]);
+            @memcpy(out_sc[dp.dst_idx * ns ..][0..ns], out_sc[dp.src_idx * ns ..][0..ns]);
+        }
+    }
+};
+
+pub const EngramNvmeStore = struct {
+    allocator: std.mem.Allocator,
+    tables: [MAX_ENGRAM_LAYERS]?LayerNvmeTable = @splat(null),
+
+    pub fn init(allocator: std.mem.Allocator) EngramNvmeStore {
+        return .{ .allocator = allocator };
+    }
+
+    pub fn deinit(self: *EngramNvmeStore) void {
+        for (&self.tables) |*t_opt| {
+            if (t_opt.*) |*t| {
+                t.deinit();
+                t_opt.* = null;
+            }
+        }
+    }
+
+    pub fn registerLayerTable(
+        self: *EngramNvmeStore,
+        slot: usize,
+        w_path: []const u8,
+        w_file_off: u64,
+        s_path: []const u8,
+        s_file_off: u64,
+        total_rows: u64,
+        head_dim: u32,
+        n_scales: u32,
+    ) !void {
+        if (slot >= MAX_ENGRAM_LAYERS) return error.InvalidTableIndex;
+        if (self.tables[slot]) |*old| old.deinit();
+        self.tables[slot] = try LayerNvmeTable.init(
+            self.allocator,
+            w_path,
+            w_file_off,
+            s_path,
+            s_file_off,
+            total_rows,
+            head_dim,
+            n_scales,
+        );
+    }
+
+    pub fn gatherRows(self: *EngramNvmeStore, slot: usize, row_ids: []const u64, out_q: []u8, out_sc: []u8) !void {
+        const tbl = &(self.tables[slot] orelse return error.MissingEngramWeights);
+        try tbl.gatherRows(row_ids, out_q, out_sc);
+    }
+};
+
+/// Reads `[offset, offset + nbytes)` from `path` via `pread` without mmap-ing large shards.
+pub fn preadFileRangeAlloc(allocator: std.mem.Allocator, path: []const u8, offset: u64, nbytes: usize) ![]u8 {
+    const fd = try LayerNvmeTable.openReadOnlyNoReadahead(path);
+    defer LayerNvmeTable.closeFd(fd);
+    const out = try allocator.alloc(u8, nbytes);
+    errdefer allocator.free(out);
+    if (nbytes > 0) try LayerNvmeTable.preadExact(fd, out, offset);
+    return out;
+}
+
+pub const EngramRuntimeData = struct {
+    tmap: CompressedTokenMap,
+    layout: EngramLayout,
+    nvme: EngramNvmeStore,
+
+    pub fn deinit(self: *EngramRuntimeData) void {
+        self.tmap.deinit(self.nvme.allocator);
+        self.nvme.deinit();
+    }
+};
+
+// ---------------------------------------------------------------------------
+// 5. CPU f64 Reference Oracle (Parity Gate 1)
+// ---------------------------------------------------------------------------
+
+pub fn dequantMxfp8RowF64(q_row: []const u8, sc_row: []const u8, out_f64: []f64) void {
+    const hd = q_row.len;
+    const gs: usize = 32;
+    std.debug.assert(out_f64.len == hd and sc_row.len == hd / gs);
+    for (0..hd / gs) |g| {
+        const sc: f64 = mxfp.ue8m0OcpToF32(sc_row[g]);
+        for (0..gs) |k| {
+            const qv: f64 = mxfp.fp8E4m3ToF32(q_row[g * gs + k]);
+            out_f64[g * gs + k] = qv * sc;
+        }
+    }
+}
+
+pub fn engramGateAddF64(
+    res_io: []f64, // [M, hc_mult, D]
+    kv_in: []const f64, // [M, (hc_mult + 1) * D]
+    qk_weight: []const f64, // [hc_mult, D]
+    token_mask: ?[]const bool,
+    m_tokens: usize,
+    hc_mult: usize,
+    hidden: usize,
+    rms_eps: f64,
+    clamp_val: f64,
+) void {
+    const inv_sqrt_dim = 1.0 / @sqrt(@as(f64, @floatFromInt(hidden)));
+    const kv_stride = (hc_mult + 1) * hidden;
+    for (0..m_tokens) |m| {
+        const active = if (token_mask) |tm| tm[m] else true;
+        const val = kv_in[m * kv_stride + hc_mult * hidden ..][0..hidden];
+        for (0..hc_mult) |c| {
+            const h_row = res_io[(m * hc_mult + c) * hidden ..][0..hidden];
+            const k_row = kv_in[m * kv_stride + c * hidden ..][0..hidden];
+            const w_row = qk_weight[c * hidden ..][0..hidden];
+
+            var gate: f64 = 0.0;
+            if (active) {
+                var h_sq: f64 = 0.0;
+                var k_sq: f64 = 0.0;
+                var dot: f64 = 0.0;
+                for (0..hidden) |d| {
+                    h_sq += h_row[d] * h_row[d];
+                    k_sq += k_row[d] * k_row[d];
+                    dot += h_row[d] * w_row[d] * k_row[d];
+                }
+                const rstd_h = 1.0 / @sqrt(h_sq / @as(f64, @floatFromInt(hidden)) + rms_eps);
+                const rstd_k = 1.0 / @sqrt(k_sq / @as(f64, @floatFromInt(hidden)) + rms_eps);
+                const dnorm = dot * rstd_h * rstd_k * inv_sqrt_dim;
+                const mag = @sqrt(@max(@abs(dnorm), clamp_val));
+                const signed_sq = if (dnorm < 0.0) -mag else mag;
+                gate = 1.0 / (1.0 + @exp(-signed_sq));
+            }
+            for (0..hidden) |d| {
+                h_row[d] += gate * val[d];
+            }
+        }
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Tests
+// ---------------------------------------------------------------------------
+
+test "deepseek41 engram normalization matches HF tokenizers rules" {
+    const allocator = std.testing.allocator;
+    var cps = std.ArrayList(u21).empty;
+    defer cps.deinit(allocator);
+    var u8b = std.ArrayList(u8).empty;
+    defer u8b.deinit(allocator);
+
+    try std.testing.expectEqualStrings("the", try normalizeStrForEngram(allocator, " The", &cps, &u8b));
+    try std.testing.expectEqualStrings("the", try normalizeStrForEngram(allocator, "THE\n", &cps, &u8b));
+    try std.testing.expectEqualStrings(" ", try normalizeStrForEngram(allocator, "   ", &cps, &u8b));
+    try std.testing.expectEqualStrings("cafe", try normalizeStrForEngram(allocator, "Café", &cps, &u8b));
+    try std.testing.expectEqualStrings("", try normalizeStrForEngram(allocator, "া", &cps, &u8b));
+    try std.testing.expectEqualStrings("\x1c", try normalizeStrForEngram(allocator, "\x1c", &cps, &u8b));
+}
+
+test "deepseek41 engram primes and PCG64 multipliers match official inference/engram.py" {
+    const allocator = std.testing.allocator;
+    // Construct a minimal synthetic tokenizer JSON matching vocab size = 4
+    const tok_json =
+        \\{"version":"1.0","model":{"type":"BPE","vocab":{"<s>":0,"</s>":1,"<pad>":2," The":3,"the":4},"merges":[]},"added_tokens":[{"id":0,"content":"<s>","special":true},{"id":1,"content":"</s>","special":true},{"id":2,"content":"<pad>","special":true}]}
+    ;
+    var tok = try tokenizer_mod.BpeTokenizer.loadFromSlice(allocator, tok_json);
+    defer tok.deinit();
+    var tmap = try buildCompressedTokenMap(allocator, &tok);
+    defer tmap.deinit(allocator);
+    // " The" and "the" collapse to the same compressed id -> 4 unique ids total
+    try std.testing.expectEqual(@as(u32, 4), tmap.compressed_vocab_size);
+    try std.testing.expectEqual(tmap.lookup[3], tmap.lookup[4]);
+
+    // Check deterministic primes & PCG64 multipliers directly for DeepSeek-V4.1 Flash values (vocab=99092)
+    var p: u64 = 15_999_999;
+    var sum_l1: u64 = 0;
+    for (0..24) |_| {
+        p += 1;
+        while (!isPrimeU64(p)) : (p += 1) {}
+        sum_l1 += p;
+    }
+    try std.testing.expectEqual(@as(u64, 384_006_168), sum_l1);
+    var sum_l14: u64 = 0;
+    for (0..24) |_| {
+        p += 1;
+        while (!isPrimeU64(p)) : (p += 1) {}
+        sum_l14 += p;
+    }
+    try std.testing.expectEqual(@as(u64, 384_016_682), sum_l14);
+
+    // PCG64 multipliers for layer 1 & layer 14 with compressed_vocab_size=99092
+    const comp_v: u64 = 99_092;
+    const bound: u64 = (@as(u64, std.math.maxInt(i64)) / comp_v) / 2;
+    var rng1 = NumpyPcg64.init(10007 * 1);
+    const exp_l1 = [_]i64{ 76632096046245, 4839876093313, 35959672319349, 73987337458391 };
+    for (exp_l1) |ev| {
+        const got: i64 = @intCast(rng1.nextBoundedU64(bound) * 2 + 1);
+        try std.testing.expectEqual(ev, got);
+    }
+    var rng14 = NumpyPcg64.init(10007 * 14);
+    const exp_l14 = [_]i64{ 67716810739261, 51510806800915, 30921347202721, 82619226485591 };
+    for (exp_l14) |ev| {
+        const got: i64 = @intCast(rng14.nextBoundedU64(bound) * 2 + 1);
+        try std.testing.expectEqual(ev, got);
+    }
+}
+
+test "deepseek41 NgramHashState handles DEAD spans, decode continuation, and MTP truncate" {
+    const allocator = std.testing.allocator;
+    const tok_json =
+        \\{"version":"1.0","model":{"type":"BPE","vocab":{"<s>":0,"</s>":1,"<pad>":2,"a":3,"b":4,"c":5},"merges":[]},"added_tokens":[{"id":0,"content":"<s>","special":true},{"id":1,"content":"</s>","special":true},{"id":2,"content":"<pad>","special":true}]}
+    ;
+    var tok = try tokenizer_mod.BpeTokenizer.loadFromSlice(allocator, tok_json);
+    defer tok.deinit();
+    var tmap = try buildCompressedTokenMap(allocator, &tok);
+    defer tmap.deinit(allocator);
+
+    var mc = model_config.defaultsForArch(.deepseek41);
+    mc.engram_layer_mask = (@as(u64, 1) << 1);
+    mc.engram_layer_ids = .{ 1, 0, 0, 0, 0, 0, 0, 0 };
+    mc.engram_layer_ids_len = 1;
+    mc.engram_max_ngram_size = 4;
+    mc.engram_n_heads = 2;
+    mc.engram_head_dim = 32;
+    mc.engram_vocab_size = 100;
+    mc.engram_pad_token_id = 2;
+    mc.engram_compressed_vocab_size = tmap.compressed_vocab_size;
+
+    const layout = try EngramLayout.fromConfig(&mc, &tmap);
+    const n_cols = layout.layers[0].n_hash_cols; // 6
+
+    var hs_full = NgramHashState.init(allocator);
+    defer hs_full.deinit();
+    const out_full = try allocator.alloc(u64, 4 * n_cols);
+    defer allocator.free(out_full);
+    try hs_full.computeLayerHashes(&layout, &tmap, &.{ 3, 4, 5, 3 }, 0, &.{ true, false, true, true }, 0, out_full);
+
+    // Token at index 2 follows DEAD index 1: its bigram/trigram hashes must match a fresh sequence [3, 5] at index 1 where shift>=1 sees pad!
+    var hs_split = NgramHashState.init(allocator);
+    defer hs_split.deinit();
+    const out_pf = try allocator.alloc(u64, 3 * n_cols);
+    defer allocator.free(out_pf);
+    try hs_split.computeLayerHashes(&layout, &tmap, &.{ 3, 4, 5 }, 0, &.{ true, false, true }, 0, out_pf);
+    const out_dec = try allocator.alloc(u64, n_cols);
+    defer allocator.free(out_dec);
+    try hs_split.computeLayerHashes(&layout, &tmap, &.{3}, 3, null, 0, out_dec);
+    try std.testing.expectEqualSlices(u64, out_full[0 .. 3 * n_cols], out_pf);
+    try std.testing.expectEqualSlices(u64, out_full[3 * n_cols ..][0..n_cols], out_dec);
+
+    // Truncate (simulating MTP reject of token 3) and re-verify token 4 gives identical clean continuation
+    hs_split.truncate(3);
+    try hs_split.computeLayerHashes(&layout, &tmap, &.{4}, 3, null, 0, out_dec);
+    var hs_clean = NgramHashState.init(allocator);
+    defer hs_clean.deinit();
+    const out_clean = try allocator.alloc(u64, 4 * n_cols);
+    defer allocator.free(out_clean);
+    try hs_clean.computeLayerHashes(&layout, &tmap, &.{ 3, 4, 5, 4 }, 0, &.{ true, false, true, true }, 0, out_clean);
+    try std.testing.expectEqualSlices(u64, out_clean[3 * n_cols ..][0..n_cols], out_dec);
+}
+
+test "deepseek41 EngramNvmeStore gathers exact MXFP8 weight and scale bytes with cache hits" {
+    const allocator = std.testing.allocator;
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+
+    const io = std.Io.Threaded.global_single_threaded.io();
+    const pat = [_]u8{ 0x11, 0x22, 0x33, 0x44 };
+    var w_bytes: [256]u8 = undefined;
+    for (0..w_bytes.len) |bi| w_bytes[bi] = pat[bi & 3];
+    const s_bytes = [_]u8{ 125, 127, 128, 130, 124, 126, 129, 131 }; // 4 rows x 2 scales
+    {
+        var f = try tmp.dir.createFile(io, "engram_test.bin", .{});
+        defer f.close(io);
+        try f.writeStreamingAll(io, &w_bytes);
+        try f.writeStreamingAll(io, &s_bytes);
+    }
+    const path = try tmp.dir.realPathFileAlloc(io, "engram_test.bin", allocator);
+    defer allocator.free(path);
+
+    var store = EngramNvmeStore.init(allocator);
+    defer store.deinit();
+    try store.registerLayerTable(0, path, 0, path, w_bytes.len, 4, 64, 2);
+
+    var out_q: [3 * 64]u8 = undefined;
+    var out_sc: [3 * 2]u8 = undefined;
+    try store.gatherRows(0, &.{ 2, 0, 2 }, &out_q, &out_sc);
+    try std.testing.expectEqualSlices(u8, w_bytes[2 * 64 ..][0..64], out_q[0..64]);
+    try std.testing.expectEqualSlices(u8, w_bytes[0..64], out_q[64..128]);
+    try std.testing.expectEqualSlices(u8, w_bytes[2 * 64 ..][0..64], out_q[128..192]);
+    try std.testing.expectEqualSlices(u8, s_bytes[2 * 2 ..][0..2], out_sc[0..2]);
+    try std.testing.expectEqualSlices(u8, s_bytes[0..2], out_sc[2..4]);
+    try std.testing.expectEqual(@as(u64, 2), store.tables[0].?.cache_misses);
+    try std.testing.expectEqual(@as(u64, 1), store.tables[0].?.cache_hits);
+
+    var partial_mc = model_config.ModelConfig{};
+    partial_mc.engram_layer_mask = @as(u64, 1) << 1;
+    const tok_json2 =
+        \\{"version":"1.0","model":{"type":"BPE","vocab":{"<s>":0,"</s>":1,"<pad>":2},"merges":[]}}
+    ;
+    var tok2 = try tokenizer_mod.BpeTokenizer.loadFromSlice(allocator, tok_json2);
+    defer tok2.deinit();
+    var tmap2 = try buildCompressedTokenMap(allocator, &tok2);
+    defer tmap2.deinit(allocator);
+    const def_lay = try EngramLayout.fromConfig(&partial_mc, &tmap2);
+    try std.testing.expectEqual(ds41_cfg.DeepSeek41Defaults.engram_max_ngram_size, def_lay.max_ngram_size);
+    try std.testing.expectEqual(ds41_cfg.DeepSeek41Defaults.engram_n_heads, def_lay.n_heads);
+    try std.testing.expectEqual(ds41_cfg.DeepSeek41Defaults.engram_head_dim, def_lay.head_dim);
+    try std.testing.expect(def_lay.layers[0].primes[0][0] >= ds41_cfg.DeepSeek41Defaults.engram_vocab_size);
+}

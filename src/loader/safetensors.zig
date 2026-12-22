@@ -312,6 +312,72 @@ pub const SafetensorsFile = struct {
         return st;
     }
 
+    /// Reads ONLY the JSON header without mapping the tensor payload (ideal for 100 GiB+ NVMe-streamed Engram shards).
+    pub fn openHeaderOnly(allocator: std.mem.Allocator, path: []const u8) !SafetensorsFile {
+        const path_z = try allocator.allocSentinel(u8, path.len, 0);
+        defer allocator.free(path_z);
+        @memcpy(path_z, path);
+
+        var file_size: usize = 0;
+        const fd: Fd = if (comptime is_linux) blk_l: {
+            const rc = linux.open(path_z.ptr, .{ .ACCMODE = .RDONLY, .CLOEXEC = true }, 0);
+            if (linux.errno(rc) != .SUCCESS) return error.OpenFailed;
+            break :blk_l @intCast(rc);
+        } else blk_m: {
+            const rc = std.c.open(path_z.ptr, .{ .ACCMODE = .RDONLY, .CLOEXEC = true }, @as(std.c.mode_t, 0));
+            if (rc < 0) return error.OpenFailed;
+            break :blk_m @intCast(rc);
+        };
+        defer if (comptime is_linux) {
+            _ = linux.close(fd);
+        } else {
+            _ = std.c.close(fd);
+        };
+
+        const identity: FileIdentity = if (comptime is_linux)
+            try FileIdentity.statAt(fd, "", linux.AT.EMPTY_PATH)
+        else
+            try FileIdentity.statFd(fd);
+        file_size = std.math.cast(usize, identity.size) orelse return error.InvalidSafetensors;
+        if (file_size < 8) return error.InvalidSafetensors;
+
+        var len_buf: [8]u8 = undefined;
+        try preadExactFd(fd, &len_buf, 0);
+        const hdr_len_u64 = std.mem.readInt(u64, &len_buf, .little);
+        if (hdr_len_u64 > file_size - 8 or hdr_len_u64 > 256 * 1024 * 1024) {
+            return error.InvalidSafetensors;
+        }
+        const hdr_len: usize = @intCast(hdr_len_u64);
+        const hdr_buf = try allocator.alloc(u8, hdr_len);
+        defer allocator.free(hdr_buf);
+        try preadExactFd(fd, hdr_buf, 8);
+
+        var sf = try parseHeaderBytes(allocator, hdr_buf, 8 + hdr_len, file_size);
+        sf.identity = identity;
+        return sf;
+    }
+
+    fn preadExactFd(fd: Fd, dst: []u8, off: u64) !void {
+        var done: usize = 0;
+        while (done < dst.len) {
+            if (comptime is_linux) {
+                const rc = linux.pread(fd, dst[done..].ptr, dst.len - done, @intCast(off + done));
+                const err = linux.errno(rc);
+                if (err == .INTR) continue;
+                if (err != .SUCCESS or rc == 0) return error.UnexpectedEof;
+                done += rc;
+            } else {
+                const rc = std.posix.system.pread(fd, dst[done..].ptr, dst.len - done, @intCast(off + done));
+                if (rc < 0) {
+                    if (std.posix.errno(rc) == .INTR) continue;
+                    return error.ReadFailed;
+                }
+                if (rc == 0) return error.UnexpectedEof;
+                done += @intCast(rc);
+            }
+        }
+    }
+
     /// Non-owning in-memory parse helper (for tests and pre-loaded buffers).
     pub fn fromSlice(allocator: std.mem.Allocator, data: []const u8) !SafetensorsFile {
         return parseSlice(allocator, data);
@@ -325,12 +391,18 @@ pub const SafetensorsFile = struct {
         }
         const hdr_len: usize = @intCast(hdr_len_u64);
         const payload_start = 8 + hdr_len;
-        const payload_len = data.len - payload_start;
+        var sf = try parseHeaderBytes(allocator, data[8..payload_start], payload_start, data.len);
+        sf.raw_slice = data;
+        return sf;
+    }
+
+    fn parseHeaderBytes(allocator: std.mem.Allocator, hdr_json: []const u8, payload_start: usize, total_file_len: usize) !SafetensorsFile {
+        const payload_len = total_file_len - payload_start;
 
         const parsed = try std.json.parseFromSlice(
             std.json.Value,
             allocator,
-            data[8..payload_start],
+            hdr_json,
             .{},
         );
         defer parsed.deinit();
@@ -418,7 +490,7 @@ pub const SafetensorsFile = struct {
         return .{
             .allocator = allocator,
             .mapped = null,
-            .raw_slice = data,
+            .raw_slice = &.{},
             .payload_start = payload_start,
             .tensors = try list.toOwnedSlice(allocator),
             .name_map = name_map,

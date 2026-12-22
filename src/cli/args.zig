@@ -126,6 +126,7 @@ pub const CliConfig = struct {
     run_test_deepseek_mxfp: bool = false,
     run_test_deepseek_mxfp_moe: bool = false,
     run_test_deepseek41: bool = false,
+    run_test_deepseek_engram_mtp: bool = false,
     run_test_iq4: bool = false,
     run_test_fitq: bool = false,
     run_test_real_inkling2: bool = false,
@@ -185,7 +186,7 @@ pub const CliConfig = struct {
             self.run_test_hf or self.run_test_server or self.run_test_graphs or
             self.run_test_p2p or self.run_test_tp or self.run_test_ebpf or
             self.run_test_vpage or self.run_test_kv_offload or self.run_test_moe_offload or
-            self.run_test_hi2v5 or self.run_test_deepseek_mxfp or self.run_test_deepseek_mxfp_moe or self.run_test_deepseek41 or self.run_test_iq4 or self.run_test_fitq or self.run_test_real_inkling2 or self.run_test_real_qwen4 or
+            self.run_test_hi2v5 or self.run_test_deepseek_mxfp or self.run_test_deepseek_mxfp_moe or self.run_test_deepseek41 or self.run_test_deepseek_engram_mtp or self.run_test_iq4 or self.run_test_fitq or self.run_test_real_inkling2 or self.run_test_real_qwen4 or
             self.run_test_qwen4 or self.run_test_qwen4_e2e or self.run_test_qwen4_vision or
             self.run_test_qwen4_megakernel or self.run_test_qwen4_tp or
             self.run_test_lfm3 or self.run_test_mistral5 or self.run_test_mistral5_vision or self.run_test_glimmer or self.run_test_vektor1;
@@ -204,7 +205,7 @@ pub const CliConfig = struct {
             self.run_test_server or self.run_test_graphs or self.run_test_p2p or
             self.run_test_tp or self.run_test_ebpf or self.run_test_vpage or
             self.run_test_kv_offload or self.run_test_moe_offload or
-            self.run_test_hi2v5 or self.run_test_deepseek_mxfp or self.run_test_deepseek_mxfp_moe or self.run_test_deepseek41 or self.run_test_iq4 or self.run_test_fitq or self.run_test_real_inkling2 or self.run_test_real_qwen4 or
+            self.run_test_hi2v5 or self.run_test_deepseek_mxfp or self.run_test_deepseek_mxfp_moe or self.run_test_deepseek41 or self.run_test_deepseek_engram_mtp or self.run_test_iq4 or self.run_test_fitq or self.run_test_real_inkling2 or self.run_test_real_qwen4 or
             self.run_test_qwen4 or self.run_test_qwen4_e2e or self.run_test_qwen4_vision or
             self.run_test_qwen4_megakernel or self.run_test_qwen4_tp or
             self.run_test_lfm3 or self.run_test_mistral5 or self.run_test_mistral5_vision or self.run_test_glimmer or self.hasAnyBenchSuite();
@@ -214,7 +215,7 @@ pub const CliConfig = struct {
         if (self.model_spec == null) return false;
         return self.command == .serve or self.run_test_server or
             self.run_test_real_inkling2 or self.run_test_real_qwen4 or
-            self.run_test_tp or self.run_test_lfm3 or self.run_test_mistral5 or self.run_bench_lfm3 or self.run_bench_deepseek41;
+            self.run_test_tp or self.run_test_lfm3 or self.run_test_mistral5 or self.run_test_deepseek_engram_mtp or self.run_bench_lfm3 or self.run_bench_deepseek41;
     }
 };
 
@@ -386,6 +387,7 @@ fn isTestSuiteName(s: []const u8) bool {
         "qwen4",      "qwen4-e2e",   "qwen4-vision",      "qwen4-megakernel",
         "qwen4-tp",   "lfm3",        "mistral5",          "mistral5-vision",
         "glimmer",    "vektor1",     "deepseek-mxfp-moe", "deepseek41",
+        "deepseek-engram-mtp",
     };
     for (suites) |name| {
         if (std.mem.eql(u8, s, name)) return true;
@@ -438,6 +440,8 @@ fn applyTestSuite(c: *CliConfig, name: []const u8) bool {
         c.run_test_deepseek_mxfp_moe = true;
     } else if (std.mem.eql(u8, name, "deepseek41")) {
         c.run_test_deepseek41 = true;
+    } else if (std.mem.eql(u8, name, "deepseek-engram-mtp")) {
+        c.run_test_deepseek_engram_mtp = true;
     } else if (std.mem.eql(u8, name, "iq4")) {
         c.run_test_iq4 = true;
     } else if (std.mem.eql(u8, name, "fitq")) {

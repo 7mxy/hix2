@@ -1,6 +1,15 @@
 // HIX2-KIR-METAL: DeepSeek-V4.1 Sparse MLA (YaRN tail RoPE, SWA Window, 2:1 Compressor, Indexer Top-K, Sparse Attention)
 #include "../common/hix2_metal_common.h"
 
+#if defined(__METAL_VERSION__) && (__METAL_VERSION__ >= 400) && defined(__HAVE_TENSOR__)
+#include <metal_tensor>
+#include <MetalPerformancePrimitives/MetalPerformancePrimitives.h>
+using namespace mpp::tensor_ops;
+#define HIX2_HAS_NAX_TENSOR_OPS 1
+#else
+#define HIX2_HAS_NAX_TENSOR_OPS 0
+#endif
+
 static inline float ds41_rope_freq(
     uint32_t i,
     float theta,
@@ -574,5 +583,164 @@ kernel void hix2_ds41_indexer_score_b8(
     }
     if (lane == 0u) {
         reinterpret_cast<device float*>(a.out_scores_va)[uint64_t(m) * a.max_kv_stride + row] = score;
+    }
+}
+
+// Prefill NAX 32x32 tiled multi-head indexer scoring (loads K once across 32 queries x N heads, skips masked-out 32x32 tiles).
+// Grid: (ceil(max_kv_stride / 32), ceil(m_tokens / 32), 1), Block: (256, 1, 1)
+kernel void hix2_ds41_indexer_score_nax(
+    constant Hix2Ds41IndexerScoreArgs& a [[buffer(0)]],
+    uint3 gid [[threadgroup_position_in_grid]],
+    uint3 lid [[thread_position_in_threadgroup]]) {
+    const uint32_t row0 = gid.x * 32u;
+    const uint32_t m0 = gid.y * 32u;
+    const uint32_t tid = lid.x;
+    if (m0 >= a.m_tokens || row0 >= a.max_kv_stride || a.head_dim != 128u) return;
+
+    device const uint8_t* cand = reinterpret_cast<device const uint8_t*>(a.cand_mask_va);
+    device float* out_sc = reinterpret_cast<device float*>(a.out_scores_va);
+
+    threadgroup uint8_t s_act[32][32];
+    threadgroup atomic_uint s_any;
+    if (tid == 0u) atomic_store_explicit(&s_any, 0u, memory_order_relaxed);
+    threadgroup_barrier(mem_flags::mem_threadgroup);
+
+    bool local_any = false;
+    for (uint32_t idx = tid; idx < 1024u; idx += 256u) {
+        const uint32_t mr = idx >> 5;
+        const uint32_t kr = idx & 31u;
+        const uint32_t gm = m0 + mr;
+        const uint32_t gr = row0 + kr;
+        bool act = (gm < a.m_tokens && gr < a.max_kv_stride);
+        if (act) {
+            const uint32_t causal_len = (a.ratio > 0u) ? ((a.start_pos + gm + 1u) / a.ratio) : a.kv_len;
+            if (gr >= causal_len) act = false;
+            else if (a.use_cand_mask != 0u && cand != nullptr && cand[uint64_t(gm) * a.max_kv_stride + gr] == 0u) {
+                act = false;
+            }
+        }
+        s_act[mr][kr] = act ? 1u : 0u;
+        if (act) local_any = true;
+    }
+    if (simd_any(local_any) && (tid & 31u) == 0u) {
+        atomic_store_explicit(&s_any, 1u, memory_order_relaxed);
+    }
+    threadgroup_barrier(mem_flags::mem_threadgroup);
+
+    if (atomic_load_explicit(&s_any, memory_order_relaxed) == 0u) {
+        for (uint32_t idx = tid; idx < 1024u; idx += 256u) {
+            const uint32_t mr = idx >> 5;
+            const uint32_t kr = idx & 31u;
+            const uint32_t gm = m0 + mr;
+            const uint32_t gr = row0 + kr;
+            if (gm < a.m_tokens && gr < a.max_kv_stride) {
+                out_sc[uint64_t(gm) * a.max_kv_stride + gr] = -INFINITY;
+            }
+        }
+        return;
+    }
+
+    device const uint16_t* k_base = reinterpret_cast<device const uint16_t*>(a.k_idx_va);
+    device const uint16_t* q_base = reinterpret_cast<device const uint16_t*>(a.q_idx_va);
+    device const uint16_t* w_base = reinterpret_cast<device const uint16_t*>(a.weights_va);
+
+    threadgroup half s_k[32][128];
+    threadgroup union {
+        half q[32][128];
+        float d[32][32];
+    } s_qd;
+    threadgroup float s_acc[32][32];
+
+    for (uint32_t idx = tid; idx < 1024u; idx += 256u) {
+        const uint32_t mr = idx >> 5;
+        const uint32_t kr = idx & 31u;
+        s_acc[mr][kr] = (s_act[mr][kr] != 0u) ? 0.0f : -INFINITY;
+    }
+
+    #pragma unroll
+    for (uint32_t pass = 0u; pass < 2u; ++pass) {
+        const uint32_t ki = pass * 256u + tid;
+        const uint32_t kr = ki >> 4;
+        const uint32_t kc = (ki & 15u) * 8u;
+        const uint32_t gr = row0 + kr;
+        uint4 kv = uint4(0u);
+        if (gr < a.max_kv_stride) {
+            kv = *reinterpret_cast<device const uint4*>(k_base + uint64_t(gr) * 128u + kc);
+        }
+        *reinterpret_cast<threadgroup uint4*>(&s_k[kr][kc]) = kv;
+    }
+
+#if HIX2_HAS_NAX_TENSOR_OPS
+    constexpr auto mm_desc = matmul2d_descriptor(
+        32, 32, static_cast<int>(dynamic_extent), false, true, false,
+        matmul2d_descriptor::mode::multiply);
+    matmul2d<mm_desc, execution_simdgroups<8>> op;
+    tensor<threadgroup half, dextents<int32_t, 2>, tensor_inline> tQ(&s_qd.q[0][0], dextents<int32_t, 2>(128, 32));
+    tensor<threadgroup half, dextents<int32_t, 2>, tensor_inline> tK(&s_k[0][0], dextents<int32_t, 2>(128, 32));
+    tensor<threadgroup float, dextents<int32_t, 2>, tensor_inline> tD(&s_qd.d[0][0], dextents<int32_t, 2>(32, 32));
+#endif
+
+    for (uint32_t h = 0u; h < a.n_heads; ++h) {
+        #pragma unroll
+        for (uint32_t pass = 0u; pass < 2u; ++pass) {
+            const uint32_t qi = pass * 256u + tid;
+            const uint32_t mr = qi >> 4;
+            const uint32_t kc = (qi & 15u) * 8u;
+            const uint32_t gm = m0 + mr;
+            uint4 qv = uint4(0u);
+            if (gm < a.m_tokens) {
+                qv = *reinterpret_cast<device const uint4*>(
+                    q_base + (uint64_t(gm) * a.n_heads + h) * 128u + kc);
+            }
+            *reinterpret_cast<threadgroup uint4*>(&s_qd.q[mr][kc]) = qv;
+        }
+        threadgroup_barrier(mem_flags::mem_threadgroup);
+
+#if HIX2_HAS_NAX_TENSOR_OPS
+        auto cT = op.get_destination_cooperative_tensor<decltype(tQ), decltype(tK), float>();
+        #pragma unroll
+        for (uint16_t i = 0u; i < cT.get_capacity(); ++i) {
+            if (cT.is_valid_element(i)) cT[i] = 0.0f;
+        }
+        op.run(tQ, tK, cT);
+        threadgroup_barrier(mem_flags::mem_threadgroup);
+        cT.store(tD);
+        threadgroup_barrier(mem_flags::mem_threadgroup);
+
+        for (uint32_t idx = tid; idx < 1024u; idx += 256u) {
+            const uint32_t mr = idx >> 5;
+            const uint32_t kr = idx & 31u;
+            if (s_act[mr][kr] != 0u) {
+                const uint32_t gm = m0 + mr;
+                const float w = hix2_h_bits2f(w_base[uint64_t(gm) * a.n_heads + h]) * a.weight_scale;
+                s_acc[mr][kr] += fmax(s_qd.d[mr][kr], 0.0f) * w;
+            }
+        }
+#else
+        for (uint32_t c_idx = tid; c_idx < 1024u; c_idx += 256u) {
+            const uint32_t mr = c_idx >> 5;
+            const uint32_t kr = c_idx & 31u;
+            if (s_act[mr][kr] != 0u) {
+                float dot = 0.0f;
+                for (uint32_t d = 0u; d < 128u; ++d) {
+                    dot = fma(float(s_qd.q[mr][d]), float(s_k[kr][d]), dot);
+                }
+                const uint32_t gm = m0 + mr;
+                const float w = hix2_h_bits2f(w_base[uint64_t(gm) * a.n_heads + h]) * a.weight_scale;
+                s_acc[mr][kr] += fmax(dot, 0.0f) * w;
+            }
+        }
+#endif
+        threadgroup_barrier(mem_flags::mem_threadgroup);
+    }
+
+    for (uint32_t idx = tid; idx < 1024u; idx += 256u) {
+        const uint32_t mr = idx >> 5;
+        const uint32_t kr = idx & 31u;
+        const uint32_t gm = m0 + mr;
+        const uint32_t gr = row0 + kr;
+        if (gm < a.m_tokens && gr < a.max_kv_stride) {
+            out_sc[uint64_t(gm) * a.max_kv_stride + gr] = s_acc[mr][kr];
+        }
     }
 }

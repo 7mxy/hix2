@@ -1726,6 +1726,18 @@ fn buildAllHipModulesForArch(
         .{ .name = "hix2_mxfp8_moe_w8a16_gemm", .max_vgprs = if (is_rdna3) "144" else "128", .require_insns = if (is_rdna3) &.{ WMMA_F16, "global_load_.*slc" } else &.{ DOT2_F16, "global_load_.*slc" }, .forbid_insns = &.{"flat_load_|flat_store_"} },
     });
 
+    _ = buildHipHsacoModule(b, kir_exe, llvm_bin, rocm_path, gpu_arch, multi_arch, "kernels/hip/deepseek41/dsv41_engram_mtp.hip", "dsv41_engram_mtp", isa_audit_step, &.{
+        .{ .name = "hix2_ds41_engram_dequant_f8_to_f16", .max_vgprs = "48", .forbid_insns = &.{"flat_load_|flat_store_"} },
+        .{ .name = "hix2_ds41_engram_gate_add", .max_vgprs = "64", .forbid_insns = &.{"flat_load_|flat_store_"} },
+        .{ .name = "hix2_ds41_dspark_concat_taps", .max_vgprs = "48", .forbid_insns = &.{"flat_load_|flat_store_"} },
+        .{ .name = "hix2_ds41_dspark_kv_commit", .max_vgprs = "32", .forbid_insns = &.{"flat_load_|flat_store_"} },
+        .{ .name = "hix2_ds41_dspark_sparse_attn", .max_vgprs = "112", .require_insns = &.{DOT2_F16}, .forbid_insns = &.{"flat_load_|flat_store_"} },
+        .{ .name = "hix2_ds41_dspark_markov_bias", .max_vgprs = "48", .forbid_insns = &.{"flat_load_|flat_store_"} },
+        .{ .name = "hix2_ds41_dspark_confidence", .max_vgprs = "48", .forbid_insns = &.{"flat_load_|flat_store_"} },
+        .{ .name = "hix2_ds41_mxfp_moe_sort", .max_vgprs = "48", .forbid_insns = &.{"flat_load_|flat_store_"} },
+        .{ .name = "hix2_ds41_safe_scale_f32_to_f16", .max_vgprs = "48", .forbid_insns = &.{"flat_load_|flat_store_"} },
+    });
+
     _ = buildHipHsacoModule(b, kir_exe, llvm_bin, rocm_path, gpu_arch, multi_arch, "kernels/hip/inkling2/inkling2_prefill_attn.hip", "inkling2_prefill_attn", isa_audit_step, &.{
         .{ .name = "hix2_prefill_kv_prep_paged", .max_vgprs = "64" },
         .{ .name = "hix2_prefill_kv_state_commit", .max_vgprs = "32" },
@@ -1888,6 +1900,7 @@ fn buildAllMetalModules(b: *std.Build, metal_step: *std.Build.Step) void {
         .{ .src = "kernels/metal/deepseek41/dsv41_mhc.metal", .stem = "dsv41_mhc" },
         .{ .src = "kernels/metal/deepseek41/dsv41_sparse_mla.metal", .stem = "dsv41_sparse_mla" },
         .{ .src = "kernels/metal/deepseek41/dsv41_moe.metal", .stem = "dsv41_moe" },
+        .{ .src = "kernels/metal/deepseek41/dsv41_engram_mtp.metal", .stem = "dsv41_engram_mtp" },
     };
     for (specs) |s| {
         buildMetalModule(b, s.src, s.stem, metal_step);

@@ -1681,7 +1681,7 @@ fn rejectQwen4OnlyServeOpts(
 
 pub fn rejectMistral5OnlyServeOpts(no_vision: bool, mtp_steps_explicit: bool, out: anytype) !void {
     if (no_vision) {
-        try out.print("Error: --no-vision is currently supported on mistral5 only\n", .{});
+        try out.print("Error: --no-vision is currently supported on mistral5, qwen4, lfm3, and inkling2 only\n", .{});
         return error.InvalidArgs;
     }
     if (mtp_steps_explicit) {

@@ -443,7 +443,7 @@ pub const MtpSlotTracker = struct {
         if (hard_cap == 0) return 0;
 
         if (mode != .auto) {
-            return @min(hard_cap, @as(u32, @intFromEnum(mode)));
+            return @min(hard_cap, @as(u32, @backingInt(mode)));
         }
         const k: u32 = switch (batch_size) {
             1 => if (alpha_ema >= 0.65) 3 else if (alpha_ema >= 0.25) 2 else 1,
@@ -531,7 +531,7 @@ pub const Mistral5Engine = struct {
         const mtp_k_mode: spec.MtpStepsMode = if (cfg.mtp_steps != .auto)
             cfg.mtp_steps
         else if (cfg.mtp_max_k > 0)
-            @enumFromInt(@min(cfg.mtp_max_k, types.MAX_MTP_K))
+            @fromBackingInt(@intCast(@min(cfg.mtp_max_k, types.MAX_MTP_K)))
         else
             .auto;
         const offload_cfg_opt: ?expert_pager.MoeOffloadConfig = if (cfg.moe_offload_vram_mb > 0 and info.quant_mode == .hi2_v6 and info.n_moe > 0) .{
@@ -755,10 +755,14 @@ pub const Mistral5Engine = struct {
         }
     }
 
-    fn extraBlocksForEndPos(seq: *const types.SeqSlot, max_seq_len: u32, end_pos: u32) u32 {
+    fn extraBlocksForLen(owned_blocks: usize, max_seq_len: u32, end_pos: u32) u32 {
         const clamped = @min(max_seq_len, end_pos);
         const req_blks = std.math.divCeil(u32, clamped, types.KV_BLOCK_SIZE) catch unreachable;
-        return req_blks -| @as(u32, @intCast(seq.blocks.items.len));
+        return req_blks -| @as(u32, @intCast(owned_blocks));
+    }
+
+    fn extraBlocksForEndPos(seq: *const types.SeqSlot, max_seq_len: u32, end_pos: u32) u32 {
+        return extraBlocksForLen(seq.blocks.items.len, max_seq_len, end_pos);
     }
 
     fn evictRadixLru(self: *Mistral5Engine, target_blocks: usize) usize {
@@ -1984,50 +1988,190 @@ pub const Mistral5Engine = struct {
         return isDecodeBoundaryAlignNeeded(sl.seq.pos, sl.last_captured_prefix_pos, self.radix != null);
     }
 
-    pub fn step(self: *Mistral5Engine) !bool {
-        try self.admitWaiting();
+    pub const StepSlotView = struct {
+        in_use: bool,
+        req_id: u64,
+        is_prefill: bool,
+        prompt_len: usize,
+        processed_pos: usize,
+        seq_pos: u32,
+        owned_blocks: usize,
+        dec_lookahead: u32,
+    };
 
-        var free_rem: u32 = self.rn.freeBlocksCount();
-        var reserved_dec_blocks: u32 = 0;
-        var dec_slots: [max_batch_slots]*Slot = undefined;
-        var n_dec: usize = 0;
-        var pf_slot: ?*Slot = null;
-        var any_in_use: bool = false;
-        var newest_active: ?*Slot = null;
+    pub const StepPlan = struct {
+        dec_indices: [max_batch_slots]usize = undefined,
+        n_dec: usize = 0,
+        reserved_dec_blocks: u32 = 0,
+        pf_index: ?usize = null,
+        any_in_use: bool = false,
+        newest_active_index: ?usize = null,
+    };
 
-        for (self.slots) |*sl| {
+    pub fn prefillChunkTarget(pf_rem: u32, max_chunk: u32, n_dec: usize) u32 {
+        const cap = if (n_dec > 0) @min(max_chunk, 512) else max_chunk;
+        return @min(pf_rem, cap);
+    }
+
+    pub fn prefillAvailChunkCap(
+        pf_rem: u32,
+        max_chunk: u32,
+        n_dec: usize,
+        free_blocks: u32,
+        reserved_dec_blocks: u32,
+        owned_blocks: usize,
+        seq_pos: u32,
+    ) u32 {
+        var chunk_cap = prefillChunkTarget(pf_rem, max_chunk, n_dec);
+        const free_for_pf: u32 = free_blocks -| reserved_dec_blocks;
+        const block_cap_toks: u32 = (@as(u32, @intCast(owned_blocks)) *| types.KV_BLOCK_SIZE) -| seq_pos;
+        const avail_toks: u32 = free_for_pf *| types.KV_BLOCK_SIZE +| block_cap_toks;
+        if (avail_toks > 0) chunk_cap = @min(chunk_cap, avail_toks);
+        return chunk_cap;
+    }
+
+    /// Two-pass decode-first step planner: reserves lookahead KV blocks for all
+    /// ready decode slots first (evicting Radix LRU leaves when needed) so
+    /// prefill slots never starve decode or bypass `reserved_dec_blocks`.
+    pub fn planTwoPassStep(
+        slots: []const StepSlotView,
+        max_seq_len: u32,
+        max_chunk: u32,
+        prefer_prefill: bool,
+        kv_pool: anytype,
+    ) StepPlan {
+        var plan = StepPlan{};
+        var free_rem: u32 = kv_pool.freeBlocksCount();
+        var newest_req_id: u64 = 0;
+
+        for (slots, 0..) |sl, idx| {
             if (!sl.in_use) continue;
-            any_in_use = true;
-            if (newest_active == null or sl.req_id > newest_active.?.req_id) newest_active = sl;
-            if (sl.processed_pos < sl.prompt_len) {
-                if (pf_slot == null) {
-                    const next_need = extraBlocksForEndPos(&sl.seq, self.cfg.max_seq_len, sl.seq.pos + 1);
-                    if (next_need > free_rem) {
-                        _ = self.evictRadixLru(next_need - free_rem);
-                        free_rem = self.rn.freeBlocksCount() -| reserved_dec_blocks;
-                    }
-                    if (next_need <= free_rem) pf_slot = sl;
+            plan.any_in_use = true;
+            if (plan.newest_active_index == null or sl.req_id > newest_req_id) {
+                plan.newest_active_index = idx;
+                newest_req_id = sl.req_id;
+            }
+            if (!sl.is_prefill and plan.n_dec < max_batch_slots) {
+                const need_b = extraBlocksForLen(sl.owned_blocks, max_seq_len, sl.seq_pos + sl.dec_lookahead);
+                if (need_b > free_rem) {
+                    _ = kv_pool.evictRadixLru(need_b - free_rem);
+                    free_rem = kv_pool.freeBlocksCount() -| plan.reserved_dec_blocks;
                 }
-            } else {
-                if (n_dec < max_batch_slots) {
-                    const k_slot = @min(sl.num_drafts, types.MAX_MTP_K);
-                    const use_mtp_step = self.active_mtp and (2 <= self.rn.max_m) and sl.has_draft and (k_slot > 0) and
-                        !self.needDecodeBoundaryAlign(sl) and sl.sampling.temperature <= 0.0;
-                    const dec_lookahead: u32 = if (use_mtp_step) 1 + k_slot else 1;
-                    const need_b = extraBlocksForEndPos(&sl.seq, self.cfg.max_seq_len, sl.seq.pos + dec_lookahead);
-                    if (need_b > free_rem) {
-                        _ = self.evictRadixLru(need_b - free_rem);
-                        free_rem = self.rn.freeBlocksCount() -| reserved_dec_blocks;
-                    }
-                    if (need_b <= free_rem) {
-                        free_rem -= need_b;
-                        reserved_dec_blocks += need_b;
-                        dec_slots[n_dec] = sl;
-                        n_dec += 1;
-                    }
+                if (need_b <= free_rem) {
+                    free_rem -= need_b;
+                    plan.reserved_dec_blocks += need_b;
+                    plan.dec_indices[plan.n_dec] = idx;
+                    plan.n_dec += 1;
                 }
             }
         }
+
+        for (slots, 0..) |sl, idx| {
+            if (!sl.in_use or !sl.is_prefill) continue;
+            const pf_rem: u32 = @intCast(sl.prompt_len -| sl.processed_pos);
+            const chunk_target = prefillChunkTarget(pf_rem, max_chunk, plan.n_dec);
+            const evict_target = if (plan.n_dec == 0 or prefer_prefill)
+                extraBlocksForLen(sl.owned_blocks, max_seq_len, sl.seq_pos + chunk_target)
+            else
+                extraBlocksForLen(sl.owned_blocks, max_seq_len, sl.seq_pos + 1);
+            if (evict_target > free_rem) {
+                _ = kv_pool.evictRadixLru(evict_target - free_rem);
+                free_rem = kv_pool.freeBlocksCount() -| plan.reserved_dec_blocks;
+            }
+            const min_need = extraBlocksForLen(sl.owned_blocks, max_seq_len, sl.seq_pos + 1);
+            if (min_need <= free_rem) {
+                plan.pf_index = idx;
+                break;
+            }
+        }
+
+        return plan;
+    }
+
+    pub fn computeDecodeLookahead(
+        active_mtp: bool,
+        mtp_max_m: u32,
+        has_draft: bool,
+        num_drafts: u32,
+        need_boundary_align: bool,
+        temperature: f32,
+        max_seq_len: u32,
+        processed_pos: usize,
+    ) u32 {
+        const k_slot: u32 = @min(num_drafts, types.MAX_MTP_K);
+        const use_mtp_step = active_mtp and (2 <= mtp_max_m) and has_draft and (k_slot > 0) and
+            !need_boundary_align and temperature <= 0.0 and
+            (processed_pos + 2 < max_seq_len);
+        if (!use_mtp_step) return 1;
+        const room_k: u32 = @intCast(@min(@as(usize, max_seq_len - 1) - processed_pos - 1, types.MAX_MTP_K));
+        // Bind k_eff to u32 before adding 1 so Zig 0.17 does not narrow `@min(..., 3)` to `u2`.
+        const k_eff: u32 = @min(k_slot, @min(mtp_max_m -| 1, room_k));
+        return @as(u32, 1) + k_eff;
+    }
+
+    pub fn step(self: *Mistral5Engine) !bool {
+        try self.admitWaiting();
+
+        const safe_dec_m: usize = if (self.rn.minLayerVramSlots()) |min_slots|
+            @max(@as(usize, 1), min_slots / @max(@as(usize, 1), self.info.mc.num_experts_per_tok))
+        else
+            self.rn.max_m;
+        const mtp_max_m: u32 = @intCast(@min(@as(usize, self.rn.max_m), safe_dec_m));
+
+        var slot_views: [max_batch_slots]StepSlotView = undefined;
+        const n_slots = @min(self.slots.len, max_batch_slots);
+        for (self.slots[0..n_slots], 0..) |*sl, idx| {
+            const is_pf = sl.in_use and (sl.processed_pos < sl.prompt_len);
+            const dec_lookahead: u32 = if (sl.in_use and !is_pf)
+                computeDecodeLookahead(
+                    self.active_mtp,
+                    mtp_max_m,
+                    sl.has_draft,
+                    sl.num_drafts,
+                    self.needDecodeBoundaryAlign(sl),
+                    sl.sampling.temperature,
+                    self.cfg.max_seq_len,
+                    sl.processed_pos,
+                )
+            else
+                1;
+            slot_views[idx] = .{
+                .in_use = sl.in_use,
+                .req_id = sl.req_id,
+                .is_prefill = is_pf,
+                .prompt_len = sl.prompt_len,
+                .processed_pos = sl.processed_pos,
+                .seq_pos = sl.seq.pos,
+                .owned_blocks = sl.seq.blocks.items.len,
+                .dec_lookahead = dec_lookahead,
+            };
+        }
+
+        const EngineKvPool = struct {
+            eng: *Mistral5Engine,
+            pub fn freeBlocksCount(p: @This()) u32 {
+                return p.eng.rn.freeBlocksCount();
+            }
+            pub fn evictRadixLru(p: @This(), target_blocks: usize) usize {
+                return p.eng.evictRadixLru(target_blocks);
+            }
+        };
+        const plan = planTwoPassStep(
+            slot_views[0..n_slots],
+            self.cfg.max_seq_len,
+            self.cfg.max_chunk,
+            self.prefer_prefill,
+            EngineKvPool{ .eng = self },
+        );
+
+        var dec_slots: [max_batch_slots]*Slot = undefined;
+        const n_dec = plan.n_dec;
+        for (plan.dec_indices[0..n_dec], 0..) |idx, i| {
+            dec_slots[i] = &self.slots[idx];
+        }
+        const pf_slot: ?*Slot = if (plan.pf_index) |pi| &self.slots[pi] else null;
+        const any_in_use = plan.any_in_use;
+        const newest_active: ?*Slot = if (plan.newest_active_index) |ni| &self.slots[ni] else null;
 
         if (n_dec == 0 and pf_slot == null) {
             if (!any_in_use) return false;
@@ -2073,11 +2217,6 @@ pub const Mistral5Engine = struct {
         }
 
         if (n_dec > 0 and (pf_slot == null or !self.prefer_prefill)) {
-            const safe_dec_m: usize = if (self.rn.minLayerVramSlots()) |min_slots|
-                @max(@as(usize, 1), min_slots / @max(@as(usize, 1), self.info.mc.num_experts_per_tok))
-            else
-                self.rn.max_m;
-            const mtp_max_m: u32 = @intCast(@min(@as(usize, self.rn.max_m), safe_dec_m));
             if (n_dec == 1 and (2 <= mtp_max_m) and self.active_mtp and dec_slots[0].has_draft and
                 dec_slots[0].num_drafts > 0 and
                 !self.needDecodeBoundaryAlign(dec_slots[0]) and
@@ -2112,10 +2251,16 @@ pub const Mistral5Engine = struct {
             }
             self.prefer_prefill = (pf_slot != null);
         } else if (pf_slot) |pf| {
-            var chunk_cap: u32 = if (n_dec > 0) @min(self.cfg.max_chunk, 512) else self.cfg.max_chunk;
-            const avail_toks: u32 = self.rn.freeBlocksCount() *| types.KV_BLOCK_SIZE +
-                (@as(u32, @intCast(pf.seq.blocks.items.len)) *| types.KV_BLOCK_SIZE -| pf.seq.pos);
-            if (avail_toks > 0) chunk_cap = @min(chunk_cap, avail_toks);
+            const pf_rem: u32 = @intCast(pf.prompt_len - pf.processed_pos);
+            const chunk_cap = prefillAvailChunkCap(
+                pf_rem,
+                self.cfg.max_chunk,
+                n_dec,
+                self.rn.freeBlocksCount(),
+                plan.reserved_dec_blocks,
+                pf.seq.blocks.items.len,
+                pf.seq.pos,
+            );
             try self.runPrefillChunk(pf, chunk_cap);
             self.prefer_prefill = false;
         }
@@ -2805,6 +2950,130 @@ test "Mistral5 estimateVramBreakdown and computePoolBlocksForBudget support MoeE
     const v620_budget: u64 = 29 * 1024 * 1024 * 1024;
     try std.testing.expectEqual(@as(u32, 0), computePoolBlocksForBudget(&info, cfg_full, 1, v620_budget));
     try std.testing.expect(computePoolBlocksForBudget(&info, cfg_off, 1, v620_budget) >= 16_384);
+}
+
+test "mistral5 two-pass step planner reserves decode lookahead before prefill and evicts Radix LRU for prefill chunks" {
+    const MockPool = struct {
+        free_blocks: u32,
+        evictable_blocks: u32,
+        evict_calls: u32 = 0,
+        evict_requested_sum: usize = 0,
+
+        pub fn freeBlocksCount(self: *const @This()) u32 {
+            return self.free_blocks;
+        }
+
+        pub fn evictRadixLru(self: *@This(), target_blocks: usize) usize {
+            self.evict_calls += 1;
+            self.evict_requested_sum += target_blocks;
+            const take: u32 = @intCast(@min(target_blocks, @as(usize, self.evictable_blocks)));
+            self.evictable_blocks -= take;
+            self.free_blocks += take;
+            return take;
+        }
+    };
+
+    const bs = types.KV_BLOCK_SIZE;
+
+    // 1. Prefill slot at index 0 must NOT steal the sole free block needed by decode slot at index 1
+    //    (multi-step MTP lookahead=4 crosses block boundary), nor bypass reserved_dec_blocks.
+    {
+        var pool = MockPool{ .free_blocks = 1, .evictable_blocks = 0 };
+        const slots = [_]Mistral5Engine.StepSlotView{
+            .{
+                .in_use = true,
+                .req_id = 1,
+                .is_prefill = true,
+                .prompt_len = bs * 4,
+                .processed_pos = bs,
+                .seq_pos = bs,
+                .owned_blocks = 1,
+                .dec_lookahead = 1,
+            },
+            .{
+                .in_use = true,
+                .req_id = 2,
+                .is_prefill = false,
+                .prompt_len = 16,
+                .processed_pos = 16,
+                .seq_pos = bs - 2, // +4 lookahead crosses into block 2 -> needs 1 extra block
+                .owned_blocks = 1,
+                .dec_lookahead = 4,
+            },
+        };
+        const plan = Mistral5Engine.planTwoPassStep(&slots, 262_144, 2048, true, &pool);
+        try std.testing.expectEqual(@as(usize, 1), plan.n_dec);
+        try std.testing.expectEqual(@as(usize, 1), plan.dec_indices[0]);
+        try std.testing.expectEqual(@as(u32, 1), plan.reserved_dec_blocks);
+        try std.testing.expectEqual(@as(?usize, null), plan.pf_index);
+    }
+
+    // 2. When prefill executes (prefer_prefill=true or decode-free), Pass 2 evicts enough Radix LRU
+    //    blocks for the whole prefill chunk_target while keeping reserved_dec_blocks protected.
+    {
+        var pool = MockPool{ .free_blocks = 1, .evictable_blocks = 6 };
+        const slots = [_]Mistral5Engine.StepSlotView{
+            .{
+                .in_use = true,
+                .req_id = 10,
+                .is_prefill = true,
+                .prompt_len = bs * 5,
+                .processed_pos = bs,
+                .seq_pos = bs,
+                .owned_blocks = 1,
+                .dec_lookahead = 1,
+            },
+            .{
+                .in_use = true,
+                .req_id = 11,
+                .is_prefill = false,
+                .prompt_len = 16,
+                .processed_pos = 16,
+                .seq_pos = bs, // +4 lookahead needs 1 extra block
+                .owned_blocks = 1,
+                .dec_lookahead = 4,
+            },
+        };
+        const max_chunk = bs * 2; // chunk_target with n_dec>0 is min(max_chunk, 512) = min(2*bs, 512)
+        const expected_chunk = Mistral5Engine.prefillChunkTarget(bs * 4, max_chunk, 1);
+        const expected_pf_blks = std.math.divCeil(u32, expected_chunk, bs) catch unreachable;
+        const plan = Mistral5Engine.planTwoPassStep(&slots, 262_144, max_chunk, true, &pool);
+        try std.testing.expectEqual(@as(usize, 1), plan.n_dec);
+        try std.testing.expectEqual(@as(u32, 1), plan.reserved_dec_blocks);
+        try std.testing.expectEqual(@as(?usize, 0), plan.pf_index);
+        try std.testing.expectEqual(@as(u32, 1), pool.evict_calls);
+        try std.testing.expectEqual(@as(usize, expected_pf_blks), pool.evict_requested_sum);
+
+        const cap = Mistral5Engine.prefillAvailChunkCap(
+            bs * 4,
+            max_chunk,
+            plan.n_dec,
+            pool.freeBlocksCount(),
+            plan.reserved_dec_blocks,
+            1,
+            bs,
+        );
+        try std.testing.expectEqual(expected_chunk, cap);
+        // Decode slot's reserved block remains unconsumed by prefillAvailChunkCap.
+        try std.testing.expect(pool.freeBlocksCount() >= plan.reserved_dec_blocks + expected_pf_blks);
+    }
+
+    // 3. Prefill chunk cap respects reserved_dec_blocks even when Radix cache is empty.
+    {
+        // free_blocks=2, reserved_dec_blocks=1 -> prefill sees at most 1 block (bs tokens) plus trailing space.
+        const cap = Mistral5Engine.prefillAvailChunkCap(bs * 4, bs * 4, 1, 2, 1, 1, bs);
+        try std.testing.expectEqual(@min(@as(u32, 512), bs), cap);
+    }
+
+    // 4. computeDecodeLookahead must preserve full 1+K (4 for K=3) without u2 wraparound.
+    {
+        try std.testing.expectEqual(@as(u32, 4), Mistral5Engine.computeDecodeLookahead(true, 16, true, 3, false, 0.0, 262_144, 197_214));
+        try std.testing.expectEqual(@as(u32, 3), Mistral5Engine.computeDecodeLookahead(true, 16, true, 2, false, 0.0, 262_144, 197_214));
+        try std.testing.expectEqual(@as(u32, 2), Mistral5Engine.computeDecodeLookahead(true, 16, true, 1, false, 0.0, 262_144, 197_214));
+        try std.testing.expectEqual(@as(u32, 1), Mistral5Engine.computeDecodeLookahead(true, 16, true, 3, true, 0.0, 262_144, 197_214));
+        try std.testing.expectEqual(@as(u32, 1), Mistral5Engine.computeDecodeLookahead(true, 1, true, 3, false, 0.0, 262_144, 197_214));
+        try std.testing.expectEqual(@as(u32, 2), Mistral5Engine.computeDecodeLookahead(true, 16, true, 3, false, 0.0, 262_144, 262_141));
+    }
 }
 
 test "Mistral5 engine and runner semantic closure" {

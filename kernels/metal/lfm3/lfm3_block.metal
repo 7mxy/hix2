@@ -724,3 +724,160 @@ kernel void hix2_lfm3_mlp_swiglu_gemm_64x64(
         }
     }
 }
+
+// ---------------------------------------------------------------------------
+// Spotlight Prefill-Only Attention Score Extraction (Wave32 SIMDgroup, 0 decode)
+// ---------------------------------------------------------------------------
+
+// Compute causal log-sum-exp lse[qi, h] over full KV prefix [0 .. q_pos_start + qi].
+// grid = (q_m, n_q, 1), block = (32, 1, 1).
+kernel void hix2_lfm3_spotlight_lse_f16(
+    constant Hix2Lfm3SpotlightArgs& a [[buffer(0)]],
+    uint3 gid [[threadgroup_position_in_grid]],
+    uint3 lid [[thread_position_in_threadgroup]]) {
+    const uint32_t qi = gid.x;
+    const uint32_t h = gid.y;
+    const uint32_t lane = lid.x;
+    const uint32_t hd = a.head_dim;
+    if (qi >= a.q_m || h >= a.n_q || hd == 0u || hd > 128u || (hd & 7u) != 0u) return;
+
+    const uint32_t n_q = a.n_q;
+    const uint32_t n_kv = a.n_kv;
+    const uint32_t kvh = h / (n_q / n_kv);
+    const uint32_t cpr = hd >> 3;
+    const uint32_t kv_len = a.q_pos_start + qi + 1u;
+    const float scale = rsqrt(float(hd));
+
+    device const uint16_t* q = reinterpret_cast<device const uint16_t*>(a.q_va);
+    device const uint16_t* k_cache = reinterpret_cast<device const uint16_t*>(a.k_cache_va);
+    device const int32_t* block_table = reinterpret_cast<device const int32_t*>(a.block_table_va);
+    device float* lse = reinterpret_cast<device float*>(a.lse_va);
+
+    threadgroup uint4 Qs_u4[16];
+    threadgroup uint4 Ks_u4[32 * 17];
+    threadgroup uint16_t* Ks = reinterpret_cast<threadgroup uint16_t*>(Ks_u4);
+
+    if (lane < cpr) {
+        Qs_u4[lane] = *reinterpret_cast<device const uint4*>(q + (uint64_t(qi) * n_q + h) * hd + lane * 8u);
+    }
+    threadgroup_barrier(mem_flags::mem_threadgroup);
+
+    float m_run = -INFINITY;
+    float l_run = 0.0f;
+    for (uint32_t tile0 = 0u; tile0 < kv_len; tile0 += 32u) {
+        threadgroup_barrier(mem_flags::mem_threadgroup);
+        for (uint32_t i = lane; i < 32u * cpr; i += 32u) {
+            const uint32_t key = i / cpr;
+            const uint32_t ch = i % cpr;
+            uint4 kv = uint4(0u);
+            if (tile0 + key < kv_len) {
+                const int32_t slot = lfm3_slot(block_table, tile0 + key, a.page_size);
+                const uint64_t base = (uint64_t(slot) * n_kv + kvh) * hd + ch * 8u;
+                kv = *reinterpret_cast<device const uint4*>(k_cache + base);
+            }
+            *reinterpret_cast<threadgroup uint4*>(&Ks[key * 136u + ch * 8u]) = kv;
+        }
+        threadgroup_barrier(mem_flags::mem_threadgroup);
+
+        float s = 0.0f;
+        for (uint32_t c = 0u; c < cpr; ++c) {
+            const uint4 qv = Qs_u4[c];
+            const uint4 kv = *reinterpret_cast<threadgroup const uint4*>(&Ks[lane * 136u + c * 8u]);
+            s = hix2_dot_u4_f16(qv, kv, s);
+        }
+        const bool valid = (tile0 + lane) < kv_len;
+        s = valid ? (s * scale) : -INFINITY;
+        const float m_new = max(m_run, simd_max(s));
+        const float corr = (m_run == -INFINITY) ? 0.0f : exp2((m_run - m_new) * HIX2_LOG2E);
+        const float p = valid ? exp2((s - m_new) * HIX2_LOG2E) : 0.0f;
+        l_run = l_run * corr + simd_sum(p);
+        m_run = m_new;
+    }
+
+    if (lane == 0u) {
+        lse[uint64_t(qi) * n_q + h] = m_run + log(max(l_run, 1.0e-30f));
+    }
+}
+
+// Accumulate query->context attention mass into out_scores without atomics.
+// If head_weights_va != 0: grid = (ceil(ctx_len/32), 1, 1), weighted sum into out_scores[ctx_len].
+// If head_weights_va == 0: grid = (ceil(ctx_len/32), n_q, 1), per-head mass into out_scores[h * ctx_len + kp].
+kernel void hix2_lfm3_spotlight_accum_f16(
+    constant Hix2Lfm3SpotlightArgs& a [[buffer(0)]],
+    uint3 gid [[threadgroup_position_in_grid]],
+    uint3 lid [[thread_position_in_threadgroup]]) {
+    const uint32_t lane = lid.x;
+    const uint32_t kp = gid.x * 32u + lane;
+    const uint32_t hd = a.head_dim;
+    if (hd == 0u || hd > 128u || (hd & 7u) != 0u || a.ctx_len == 0u || a.q_m == 0u) return;
+
+    const bool weighted = (a.head_weights_va != 0ull);
+    const uint32_t n_q = a.n_q;
+    const uint32_t n_kv = a.n_kv;
+    const uint32_t G = n_q / n_kv;
+    const uint32_t cpr = hd >> 3;
+    const float scale = rsqrt(float(hd));
+    const bool valid_k = kp < a.ctx_len;
+    const uint32_t k_pos = a.ctx_start + kp;
+
+    device const uint16_t* q = reinterpret_cast<device const uint16_t*>(a.q_va);
+    device const uint16_t* k_cache = reinterpret_cast<device const uint16_t*>(a.k_cache_va);
+    device const int32_t* block_table = reinterpret_cast<device const int32_t*>(a.block_table_va);
+    device const float* lse = reinterpret_cast<device const float*>(a.lse_va);
+    device const float* head_w = reinterpret_cast<device const float*>(a.head_weights_va);
+    device float* out_scores = reinterpret_cast<device float*>(a.out_scores_va);
+
+    threadgroup uint4 Qs_u4[16];
+    threadgroup uint4 Ks_u4[32 * 17];
+    threadgroup uint16_t* Ks = reinterpret_cast<threadgroup uint16_t*>(Ks_u4);
+
+    const uint32_t kvh0 = weighted ? 0u : (gid.y / G);
+    const uint32_t kvh1 = weighted ? n_kv : (kvh0 + 1u);
+    const uint32_t h_single = gid.y;
+    const int32_t slot = valid_k ? lfm3_slot(block_table, k_pos, a.page_size) : 0;
+
+    float acc = 0.0f;
+    for (uint32_t kvh = kvh0; kvh < kvh1; ++kvh) {
+        const uint64_t k_base = (uint64_t(slot) * n_kv + kvh) * hd;
+        for (uint32_t c = 0u; c < cpr; ++c) {
+            uint4 kv = uint4(0u);
+            if (valid_k) {
+                kv = *reinterpret_cast<device const uint4*>(k_cache + k_base + c * 8u);
+            }
+            *reinterpret_cast<threadgroup uint4*>(&Ks[lane * 136u + c * 8u]) = kv;
+        }
+        threadgroup_barrier(mem_flags::mem_threadgroup);
+
+        const uint32_t h0 = weighted ? (kvh * G) : h_single;
+        const uint32_t h1 = weighted ? ((kvh + 1u) * G) : (h_single + 1u);
+        for (uint32_t h = h0; h < h1; ++h) {
+            const float w = weighted ? head_w[h] : 1.0f;
+            if (w == 0.0f) continue;
+
+            for (uint32_t qi = 0u; qi < a.q_m; ++qi) {
+                if (lane < cpr) {
+                    Qs_u4[lane] = *reinterpret_cast<device const uint4*>(q + (uint64_t(qi) * n_q + h) * hd + lane * 8u);
+                }
+                threadgroup_barrier(mem_flags::mem_threadgroup);
+
+                float s = 0.0f;
+                for (uint32_t c = 0u; c < cpr; ++c) {
+                    const uint4 qv = Qs_u4[c];
+                    const uint4 kv = *reinterpret_cast<threadgroup const uint4*>(&Ks[lane * 136u + c * 8u]);
+                    s = hix2_dot_u4_f16(qv, kv, s);
+                }
+                if (valid_k && k_pos <= (a.q_pos_start + qi)) {
+                    const float lse_val = lse[uint64_t(qi) * n_q + h];
+                    const float p = exp2((s * scale - lse_val) * HIX2_LOG2E);
+                    acc += p * w;
+                }
+                threadgroup_barrier(mem_flags::mem_threadgroup);
+            }
+        }
+    }
+
+    if (valid_k) {
+        const uint64_t out_off = weighted ? uint64_t(kp) : (uint64_t(h_single) * a.ctx_len + kp);
+        out_scores[out_off] += acc * a.inv_q_total;
+    }
+}

@@ -2683,6 +2683,18 @@ test "HTTP/1.1 parser handles partial, complete, and hardened error Content-Leng
     try std.testing.expectError(error.InvalidArgs, (ServerConfig{ .max_conns = 0 }).validate());
 }
 
+fn initTestServerOrSkip(
+    allocator: std.mem.Allocator,
+    backend: backend_mod.EngineBackend,
+    cfg: ServerConfig,
+) !?IoUringHttpServer {
+    return IoUringHttpServer.initWithConfig(allocator, .{ 127, 0, 0, 1 }, 0, backend, null, cfg) catch |err| {
+        const e: anyerror = err;
+        if (is_linux and (e == error.PermissionDenied or e == error.SystemOutdated)) return null;
+        return err;
+    };
+}
+
 test "IoUringHttpServer serves GPU telemetry on GET /metrics when sampler is attached" {
     if (comptime @import("builtin").os.tag != .linux) return;
 
@@ -2754,12 +2766,9 @@ test "IoUringHttpServer serves GPU telemetry on GET /metrics when sampler is att
     var dummy = DummyEngine{};
     const backend = backend_mod.EngineBackend.from(DummyEngine, &dummy);
 
-    var srv = IoUringHttpServer.initWithConfig(allocator, .{ 127, 0, 0, 1 }, 0, backend, null, .{
+    var srv = (try initTestServerOrSkip(allocator, backend, .{
         .telemetry_sampler = &sampler,
-    }) catch |err| switch (err) {
-        error.PermissionDenied, error.SystemOutdated => return,
-        else => return err,
-    };
+    })) orelse return;
     defer srv.deinit();
 
     const Ctx = struct {
@@ -2843,13 +2852,10 @@ test "io_uring http server GET /v1/spotlight 204, Stencil POST, zstd encoding, a
     };
     var eng = MockSpotlightEngine{};
     const backend = backend_mod.EngineBackend.from(MockSpotlightEngine, &eng);
-    var srv = IoUringHttpServer.initWithConfig(allocator, .{ 127, 0, 0, 1 }, 0, backend, null, .{
+    var srv = (try initTestServerOrSkip(allocator, backend, .{
         .served_model_name = "mock-spotlight",
         .chat_template = .chatml,
-    }) catch |err| switch (err) {
-        error.PermissionDenied, error.SystemOutdated => return,
-        else => return err,
-    };
+    })) orelse return;
     defer srv.deinit();
 
     const ClientCtx = struct {
@@ -2952,10 +2958,7 @@ test "io_uring http server GET /v1/spotlight 204, Stencil POST, zstd encoding, a
     };
     var no_eng = NoSpotlightEngine{};
     const no_backend = backend_mod.EngineBackend.from(NoSpotlightEngine, &no_eng);
-    var srv2 = IoUringHttpServer.initWithConfig(allocator, .{ 127, 0, 0, 1 }, 0, no_backend, null, .{}) catch |err| switch (err) {
-        error.PermissionDenied, error.SystemOutdated => return,
-        else => return err,
-    };
+    var srv2 = (try initTestServerOrSkip(allocator, no_backend, .{})) orelse return;
     defer srv2.deinit();
     const Ctx2 = struct {
         port: u16,
@@ -3017,10 +3020,7 @@ test "io_uring http server GET /v1/spotlight 204, Stencil POST, zstd encoding, a
     };
     var mk_eng = MissingKernelSpotlightEngine{};
     const mk_backend = backend_mod.EngineBackend.from(MissingKernelSpotlightEngine, &mk_eng);
-    var srv3 = IoUringHttpServer.initWithConfig(allocator, .{ 127, 0, 0, 1 }, 0, mk_backend, null, .{}) catch |err| switch (err) {
-        error.PermissionDenied, error.SystemOutdated => return,
-        else => return err,
-    };
+    var srv3 = (try initTestServerOrSkip(allocator, mk_backend, .{})) orelse return;
     defer srv3.deinit();
     var stop3 = std.atomic.Value(bool).init(false);
     var ctx3 = Ctx2{ .port = srv3.bound_port, .stop_flag = &stop3 };

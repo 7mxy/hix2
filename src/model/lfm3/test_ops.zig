@@ -470,41 +470,179 @@ fn testAttention(c: Ctx, cfg: AttnCfg, out: anytype) !void {
     const group = cfg.n_q / cfg.n_kv;
     if (cfg.hd == 128 and group != 0 and 32 % group == 0) {
         if (c.k.attn_tiled_split) |sp_k| {
-        // Direct tiled Split-K parity check over the last 16 prefill tokens (t0=280, m=16, n_splits=4).
-        const sp_t0: u32 = 280;
-        const sp_m: u32 = 16;
-        const sp_ns: u32 = 4;
-        const bq: u32 = 32 / group;
-        const sp_args = abi.Hix2Lfm3AttnArgs{
-            .q_va = qo_d.va + @as(u64, sp_t0) * nq * hd * 2,
-            .k_cache_va = kc_d.va,
-            .v_cache_va = vc_d.va,
-            .gate_va = g_d.va + @as(u64, sp_t0) * nq * 2,
-            .out_va = o_d.va + @as(u64, sp_t0) * nq * hd * 2,
-            .block_table_va = bt_d.va,
-            .partial_va = part_d.va,
-            .page_size = page,
-            .start_pos = sp_t0,
-            .n_q = cfg.n_q,
-            .n_kv = cfg.n_kv,
-            .head_dim = cfg.hd,
-            .window = cfg.window,
-            .m_tokens = sp_m,
-            .n_splits = sp_ns,
-            .desc_va = 0,
-            .layer = 0,
-            .pad = 0,
-        };
-        try launch(c, sp_k, .{ (sp_m + bq - 1) / bq, cfg.n_kv, sp_ns }, .{ 128, 1, 1 }, sp_args);
-        try launch(c, c.k.attn_combine, .{ sp_m, cfg.n_q, 1 }, .{ 32, 1, 1 }, sp_args);
-        try c.device.waitSignal(c.q, c.sig, 5_000_000_000);
-        const got_sp = try c.allocator.alloc(u16, sp_m * nq * hd);
-        defer c.allocator.free(got_sp);
-        try c.device.copyD2H(std.mem.sliceAsBytes(got_sp), c.arena.buf, @intCast(sp_args.out_va - c.arena.buf.va));
-        const sp_name = try std.fmt.bufPrint(&nbuf, "lfm3_attn_tiled_split_f16 hq={d} hkv={d} win={d} (m=16, ns=4)", .{ cfg.n_q, cfg.n_kv, cfg.window });
-        try report(out, sp_name, util.common.compareF16VsF64(got_sp, ref[@as(usize, sp_t0) * nq * hd ..][0 .. sp_m * nq * hd]), 6e-3);
+            // Direct tiled Split-K parity check over the last 16 prefill tokens (t0=280, m=16, n_splits=4).
+            const sp_t0: u32 = 280;
+            const sp_m: u32 = 16;
+            const sp_ns: u32 = 4;
+            const bq: u32 = 32 / group;
+            const sp_args = abi.Hix2Lfm3AttnArgs{
+                .q_va = qo_d.va + @as(u64, sp_t0) * nq * hd * 2,
+                .k_cache_va = kc_d.va,
+                .v_cache_va = vc_d.va,
+                .gate_va = g_d.va + @as(u64, sp_t0) * nq * 2,
+                .out_va = o_d.va + @as(u64, sp_t0) * nq * hd * 2,
+                .block_table_va = bt_d.va,
+                .partial_va = part_d.va,
+                .page_size = page,
+                .start_pos = sp_t0,
+                .n_q = cfg.n_q,
+                .n_kv = cfg.n_kv,
+                .head_dim = cfg.hd,
+                .window = cfg.window,
+                .m_tokens = sp_m,
+                .n_splits = sp_ns,
+                .desc_va = 0,
+                .layer = 0,
+                .pad = 0,
+            };
+            try launch(c, sp_k, .{ (sp_m + bq - 1) / bq, cfg.n_kv, sp_ns }, .{ 128, 1, 1 }, sp_args);
+            try launch(c, c.k.attn_combine, .{ sp_m, cfg.n_q, 1 }, .{ 32, 1, 1 }, sp_args);
+            try c.device.waitSignal(c.q, c.sig, 5_000_000_000);
+            const got_sp = try c.allocator.alloc(u16, sp_m * nq * hd);
+            defer c.allocator.free(got_sp);
+            try c.device.copyD2H(std.mem.sliceAsBytes(got_sp), c.arena.buf, @intCast(sp_args.out_va - c.arena.buf.va));
+            const sp_name = try std.fmt.bufPrint(&nbuf, "lfm3_attn_tiled_split_f16 hq={d} hkv={d} win={d} (m=16, ns=4)", .{ cfg.n_q, cfg.n_kv, cfg.window });
+            try report(out, sp_name, util.common.compareF16VsF64(got_sp, ref[@as(usize, sp_t0) * nq * hd ..][0 .. sp_m * nq * hd]), 6e-3);
         }
     }
+}
+
+fn testSpotlight(c: Ctx, out: anytype) !void {
+    const lse_k = c.k.spotlight_lse orelse return;
+    const accum_k = c.k.spotlight_accum orelse return;
+
+    const n_q: usize = 16;
+    const n_kv: usize = 4;
+    const hd: usize = 128;
+    const page: usize = 16;
+    const ctx_start: usize = 4;
+    const ctx_len: usize = 36;
+    const q_pos_start: usize = 40;
+    const q_m: usize = 5;
+    const total_k: usize = q_pos_start + q_m; // 45 tokens across 3 pages
+    const n_pages: usize = 3;
+    const group: usize = n_q / n_kv;
+
+    const k_flat = try c.allocator.alloc(u16, total_k * n_kv * hd);
+    defer c.allocator.free(k_flat);
+    const q_queries = try c.allocator.alloc(u16, q_m * n_q * hd);
+    defer c.allocator.free(q_queries);
+    const k_paged = try c.allocator.alloc(u16, n_pages * page * n_kv * hd);
+    defer c.allocator.free(k_paged);
+    @memset(k_paged, 0);
+    util.common.fillDetF16(k_flat, 901, 0.08);
+    util.common.fillDetF16(q_queries, 902, 0.08);
+
+    const bt = [_]i32{ 2, 0, 1 };
+    for (0..total_k) |pos| {
+        const blk_idx: usize = @intCast(bt[pos / page]);
+        const slot = blk_idx * page + (pos % page);
+        const src = k_flat[pos * n_kv * hd ..][0 .. n_kv * hd];
+        const dst = k_paged[slot * n_kv * hd ..][0 .. n_kv * hd];
+        @memcpy(dst, src);
+    }
+
+    var hw_host: [n_q]f32 = .{
+        0.15, 0.0,  0.20, 0.0,
+        0.05, 0.10, 0.0,  0.10,
+        0.0,  0.15, 0.05, 0.0,
+        0.10, 0.0,  0.05, 0.05,
+    };
+    const zero_ctx = try c.allocator.alloc(u8, @as(usize, @max(n_q * ctx_len, q_m * n_q)) * @sizeOf(f32));
+    defer c.allocator.free(zero_ctx);
+    @memset(zero_ctx, 0);
+
+    const m_mark = c.arena.mark();
+    defer c.arena.reset(m_mark);
+    const q_d = try c.arena.allocUpload(c.device, std.mem.sliceAsBytes(q_queries), 128);
+    const kc_d = try c.arena.allocUpload(c.device, std.mem.sliceAsBytes(k_paged), 128);
+    const bt_d = try c.arena.allocUpload(c.device, std.mem.sliceAsBytes(&bt), 128);
+    const hw_d = try c.arena.allocUpload(c.device, std.mem.sliceAsBytes(&hw_host), 128);
+    const lse_d = try c.arena.allocUpload(c.device, zero_ctx[0 .. q_m * n_q * @sizeOf(f32)], 128);
+    const out_w_d = try c.arena.allocUpload(c.device, zero_ctx[0 .. ctx_len * @sizeOf(f32)], 128);
+    const out_h_d = try c.arena.allocUpload(c.device, zero_ctx[0 .. n_q * ctx_len * @sizeOf(f32)], 128);
+
+    const inv_q_total: f32 = 1.0 / @as(f32, @floatFromInt(q_m));
+    const sa_w = abi.Hix2Lfm3SpotlightArgs{
+        .q_va = q_d.va,
+        .k_cache_va = kc_d.va,
+        .block_table_va = bt_d.va,
+        .lse_va = lse_d.va,
+        .head_weights_va = hw_d.va,
+        .out_scores_va = out_w_d.va,
+        .page_size = page,
+        .n_q = n_q,
+        .n_kv = n_kv,
+        .head_dim = hd,
+        .q_m = q_m,
+        .q_pos_start = q_pos_start,
+        .ctx_start = ctx_start,
+        .ctx_len = ctx_len,
+        .inv_q_total = inv_q_total,
+        .pad = 0,
+    };
+    var sa_h = sa_w;
+    sa_h.head_weights_va = 0;
+    sa_h.out_scores_va = out_h_d.va;
+
+    try launch(c, lse_k, .{ q_m, n_q, 1 }, .{ 32, 1, 1 }, sa_w);
+    const gx: u32 = @intCast((ctx_len + 31) / 32);
+    try launch(c, accum_k, .{ gx, 1, 1 }, .{ 32, 1, 1 }, sa_w);
+    try launch(c, accum_k, .{ gx, n_q, 1 }, .{ 32, 1, 1 }, sa_h);
+
+    const got_w = try c.allocator.alloc(f32, ctx_len);
+    defer c.allocator.free(got_w);
+    try c.device.copyD2H(std.mem.sliceAsBytes(got_w), c.arena.buf, @intCast(out_w_d.va - c.arena.buf.va));
+
+    const got_h = try c.allocator.alloc(f32, n_q * ctx_len);
+    defer c.allocator.free(got_h);
+    try c.device.copyD2H(std.mem.sliceAsBytes(got_h), c.arena.buf, @intCast(out_h_d.va - c.arena.buf.va));
+
+    // Exact CPU f64 causal softmax attention-mass reference.
+    const ref_w = try c.allocator.alloc(f64, ctx_len);
+    defer c.allocator.free(ref_w);
+    @memset(ref_w, 0.0);
+    const ref_h = try c.allocator.alloc(f64, n_q * ctx_len);
+    defer c.allocator.free(ref_h);
+    @memset(ref_h, 0.0);
+
+    const probs = try c.allocator.alloc(f64, total_k);
+    defer c.allocator.free(probs);
+    const scale: f64 = 1.0 / @sqrt(@as(f64, @floatFromInt(hd)));
+    const inv_q_f64: f64 = 1.0 / @as(f64, @floatFromInt(q_m));
+
+    for (0..n_q) |h| {
+        const kvh = h / group;
+        const hw: f64 = hw_host[h];
+        for (0..q_m) |qi| {
+            const kv_len = q_pos_start + qi + 1;
+            var mx: f64 = -std.math.inf(f64);
+            for (0..kv_len) |kp| {
+                var dot: f64 = 0.0;
+                for (0..hd) |d| {
+                    const qv = util.common.f16BitsToF64(q_queries[(qi * n_q + h) * hd + d]);
+                    const kv = util.common.f16BitsToF64(k_flat[(kp * n_kv + kvh) * hd + d]);
+                    dot += qv * kv;
+                }
+                const sc = dot * scale;
+                probs[kp] = sc;
+                if (sc > mx) mx = sc;
+            }
+            var sum_e: f64 = 0.0;
+            for (0..kv_len) |kp| {
+                probs[kp] = @exp(probs[kp] - mx);
+                sum_e += probs[kp];
+            }
+            for (0..ctx_len) |rel| {
+                const kp = ctx_start + rel;
+                const p = (probs[kp] / sum_e) * inv_q_f64;
+                ref_h[h * ctx_len + rel] += p;
+                ref_w[rel] += p * hw;
+            }
+        }
+    }
+    try report(out, "lfm3_spotlight_weighted_f16 (ctx=36 qm=5)", util.common.compareF32VsF64(got_w, ref_w), 2e-3);
+    try report(out, "lfm3_spotlight_per_head_f16 (ctx=36 qm=5)", util.common.compareF32VsF64(got_h, ref_h), 2e-3);
 }
 
 fn lfm3vYx(t: u32, grid_w: u32) struct { y: u32, x: u32 } {
@@ -991,6 +1129,7 @@ pub fn runTestLfm3Ops(
     try testAttention(c, .{ .n_q = 16, .n_kv = 4, .hd = 128, .rope_angles = 64, .window = 8, .theta = 1.0e4 }, out);
     // depthformer: hd 32, 32Q/8KV
     try testAttention(c, .{ .n_q = 32, .n_kv = 8, .hd = 32, .rope_angles = 16, .window = 0, .theta = 1.0e6 }, out);
+    try testSpotlight(c, out);
     try testLfm3VcnAndVisionPrep(c, io, hsaco_dir, topo, out);
     try testLfm3AudioMel(c, io, hsaco_dir, out);
     try out.flush();

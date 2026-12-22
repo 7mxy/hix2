@@ -203,6 +203,26 @@ This command supports the native DeepSeek-V4.1-Flash-1214 safetensors layout, wi
 - `POST /v1/completions`: OpenAI text completions (`stream: false | true` SSE). Accepts optional `"steer_alpha": <float|null>` per-request override (`0.0` disables GLP steering for that request).
 - `POST /v1/chat/completions`: OpenAI chat completions (`stream: false | true` SSE, multimodal text, image, video, and audio). Accepts optional `"steer_alpha": <float|null>`.
 - `POST /v1/messages`: Anthropic Messages API (`system`, text, base64 `image` blocks, `stream: false | true` SSE). Accepts optional `"steer_alpha": <float|null>`.
+- `GET /v1/spotlight`: Capability probe (`204 No Content` when Spotlight is supported by the loaded engine, `501 Not Implemented` otherwise).
+- `POST /v1/spotlight`: Zero-decode prefill attention line/item scorer (`LFM3` on Linux RDNA & macOS Apple Silicon `hix2-kir-metal`, `Qwen4` on Linux RDNA; `application/json`, `Content-Encoding: zstd` / `gzip`, `32 MiB` limit).
+
+### Spotlight (`GET/POST /v1/spotlight`)
+
+- **Backends & models:** `LFM3` / `LFM3-Omni` on Linux RDNA (`/dev/kfd`) and macOS Apple Silicon (`hix2-kir-metal`); `Qwen4` on Linux RDNA.
+- **Quickstart (macOS Apple Silicon or Linux RDNA):**
+
+```bash
+hix2 serve /path/to/LFM3-1.7B --host 127.0.0.1 --port 8000
+```
+
+- **Probe & minimal Stencil request:**
+
+```bash
+curl -sf -o /dev/null http://127.0.0.1:8000/v1/spotlight && echo "spotlight ready (204)"
+curl -s http://127.0.0.1:8000/v1/spotlight \
+  -H 'Content-Type: application/json' \
+  -d '{"items":["const port = 8080;","const SECRET_KEY = \"amber-9\";","return true;"],"questions":{"q1":{"probe":"SECRET_KEY"}}}'
+```
 
 ### Attribution (GLP, FITQ, MoE Token-Alpha)
 

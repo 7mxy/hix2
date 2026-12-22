@@ -63,6 +63,7 @@ comptime {
     if (@sizeOf(abi.Hix2Qwen4VitAttnArgs) != 48) @compileError("Hix2Qwen4VitAttnArgs size mismatch");
     if (@sizeOf(abi.Hix2Qwen4EmbedInjectArgs) != 32) @compileError("Hix2Qwen4EmbedInjectArgs size mismatch");
     if (@sizeOf(abi.Hix2Qwen4QsaIdxTopkArgs) != 72) @compileError("Hix2Qwen4QsaIdxTopkArgs size mismatch");
+    if (@sizeOf(abi.Hix2Qwen4SpotlightArgs) != 144) @compileError("Hix2Qwen4SpotlightArgs size mismatch");
     if (@sizeOf(abi.Hix2Qwen4RouterTopk8Args) != 56) @compileError("Hix2Qwen4RouterTopk8Args size mismatch");
     if (@sizeOf(abi.Hix2Qwen4MoeCombineArgs) != 64) @compileError("Hix2Qwen4MoeCombineArgs size mismatch");
     if (@sizeOf(abi.Hix2Qwen4QsaAttnArgs) != 112) @compileError("Hix2Qwen4QsaAttnArgs size mismatch");
@@ -285,6 +286,8 @@ pub const Qwen4Kernels = struct {
     qsa_kv_copy_misses: hal.KernelDesc,
     qsa_kv_stage_copy: hal.KernelDesc,
     qsa_kv_reset_ring: hal.KernelDesc,
+    qsa_spotlight_lse: ?hal.KernelDesc = null,
+    qsa_spotlight_accum: ?hal.KernelDesc = null,
     // MoE + Embed
     router_topk8: hal.KernelDesc,
     router_topk8_chain: ?hal.KernelDesc = null,
@@ -807,6 +810,8 @@ pub fn loadQwen4KernelsForDevEx(
         .qsa_attn_prefill_bm16_p1 = try device.getKernel(qsa_mod, "hix2_qwen4_qsa_attn_prefill_bm16_p1_f16"),
         .qsa_attn_prefill_bm16_p1_split = try device.getKernel(qsa_mod, "hix2_qwen4_qsa_attn_prefill_bm16_p1_split_f16"),
         .qsa_attn_reduce = try device.getKernel(qsa_mod, "hix2_qwen4_qsa_attn_reduce_f16"),
+        .qsa_spotlight_lse = device.getKernel(qsa_mod, "hix2_qwen4_spotlight_lse_f16") catch null,
+        .qsa_spotlight_accum = device.getKernel(qsa_mod, "hix2_qwen4_spotlight_accum_f16") catch null,
         .qsa_tail_warmup = try device.getKernel(qsa_ws_mod, "hix2_qwen4_qsa_tail_union_warmup"),
         .qsa_miss_plan = try device.getKernel(qsa_ws_mod, "hix2_qwen4_qsa_miss_plan"),
         .qsa_kv_resolve_meta = try device.getKernel(qsa_kvstream_mod, "hix2_qwen4_qsa_kv_resolve_meta"),
@@ -2342,6 +2347,20 @@ pub const Qwen4Scratch = struct {
     dense_sk_partial: arena_mod.VramSlice,
     pred_rids: arena_mod.VramSlice,
     pred_rwts: arena_mod.VramSlice,
+};
+
+pub const Qwen4SpotlightCapture = struct {
+    ctx_start: u32,
+    ctx_len: u32,
+    query_start: u32,
+    query_end: u32,
+    inv_q_total: f32,
+    per_head: bool,
+    rank_lse_va: [abi.HIX2_TP_MAX_WORLD]u64 = @splat(0),
+    rank_out_va: [abi.HIX2_TP_MAX_WORLD]u64 = @splat(0),
+    head_w_vas: []const u64,
+    sub_active: []const bool,
+    num_qsa_layers: usize,
 };
 
 pub const BatchSeqItem = struct {

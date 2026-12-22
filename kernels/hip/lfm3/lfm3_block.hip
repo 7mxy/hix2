@@ -2366,3 +2366,162 @@ extern "C" __global__ __launch_bounds__(256)
 void hix2_lfm3_decode_mega_batch_f16(Hix2Lfm3DecodeMegaArgs a) {
     lfm3_decode_mega_batch_impl<8u>(a);
 }
+
+// ---------------------------------------------------------------------------
+// Spotlight Prefill-Only Attention Score Extraction (Wave32, 0 decode tokens)
+// ---------------------------------------------------------------------------
+
+// Compute causal log-sum-exp lse[qi, h] over full KV prefix [0 .. q_pos_start + qi].
+// grid = (q_m, n_q, 1), block = (32, 1, 1).
+extern "C" __global__ __launch_bounds__(32)
+void hix2_lfm3_spotlight_lse_f16(Hix2Lfm3SpotlightArgs a) {
+    const uint32_t qi = blockIdx.x;
+    const uint32_t h = blockIdx.y;
+    const uint32_t lane = threadIdx.x;
+    const uint32_t hd = a.head_dim;
+    if (qi >= a.q_m || h >= a.n_q || hd == 0u || hd > 128u) return;
+
+    const uint32_t n_q = a.n_q;
+    const uint32_t n_kv = a.n_kv;
+    const uint32_t kvh = h / (n_q / n_kv);
+    const uint32_t cpr = hd >> 3;
+    const uint32_t kv_len = a.q_pos_start + qi + 1u;
+    const float scale = rsqrtf(static_cast<float>(hd));
+
+    G_CPTR(uint16_t) __restrict__ q = reinterpret_cast<G_CPTR(uint16_t)>(a.q_va);
+    G_CPTR(uint16_t) __restrict__ k_cache = reinterpret_cast<G_CPTR(uint16_t)>(a.k_cache_va);
+    G_CPTR(int32_t) __restrict__ block_table = reinterpret_cast<G_CPTR(int32_t)>(a.block_table_va);
+    G_PTR(float) __restrict__ lse = reinterpret_cast<G_PTR(float)>(a.lse_va);
+
+    __shared__ __attribute__((aligned(16))) uint16_t Qs[128];
+    __shared__ __attribute__((aligned(16))) uint16_t Ks[32 * 136];
+
+    if (lane < cpr) {
+        *reinterpret_cast<lfm3_u32x4*>(&Qs[lane * 8u]) =
+            *reinterpret_cast<G_CPTR(lfm3_u32x4)>(q + (static_cast<uint64_t>(qi) * n_q + h) * hd + lane * 8u);
+    }
+    __syncthreads();
+
+    float m_run = -INFINITY;
+    float l_run = 0.0f;
+    for (uint32_t tile0 = 0u; tile0 < kv_len; tile0 += 32u) {
+        __syncthreads();
+        for (uint32_t i = lane; i < 32u * cpr; i += 32u) {
+            const uint32_t key = i / cpr;
+            const uint32_t ch = i % cpr;
+            lfm3_u32x4 kv = {0u, 0u, 0u, 0u};
+            if (tile0 + key < kv_len) {
+                const int32_t slot = lfm3_slot(block_table, tile0 + key, a.page_size);
+                const uint64_t base = (static_cast<uint64_t>(slot) * n_kv + kvh) * hd + ch * 8u;
+                kv = *reinterpret_cast<G_CPTR(lfm3_u32x4)>(k_cache + base);
+            }
+            *reinterpret_cast<lfm3_u32x4*>(&Ks[key * 136u + ch * 8u]) = kv;
+        }
+        __syncthreads();
+
+        float s = 0.0f;
+        for (uint32_t c = 0u; c < cpr; ++c) {
+            const lfm3_u32x4 qv = *reinterpret_cast<const lfm3_u32x4*>(&Qs[c * 8u]);
+            const lfm3_u32x4 kv = *reinterpret_cast<const lfm3_u32x4*>(&Ks[lane * 136u + c * 8u]);
+            s = hix2_dot2_u32(qv[0], kv[0], s);
+            s = hix2_dot2_u32(qv[1], kv[1], s);
+            s = hix2_dot2_u32(qv[2], kv[2], s);
+            s = hix2_dot2_u32(qv[3], kv[3], s);
+        }
+        const bool valid = (tile0 + lane) < kv_len;
+        s = valid ? (s * scale) : -INFINITY;
+        const float m_new = fmaxf(m_run, hix2_wave_max_f32(s));
+        const float corr = (m_run == -INFINITY) ? 0.0f : hw_exp2_f32((m_run - m_new) * HIX2_LOG2E);
+        const float p = valid ? hw_exp2_f32((s - m_new) * HIX2_LOG2E) : 0.0f;
+        l_run = l_run * corr + hix2_wave_sum_f32(p);
+        m_run = m_new;
+    }
+
+    if (lane == 0u) {
+        lse[static_cast<uint64_t>(qi) * n_q + h] = m_run + logf(fmaxf(l_run, 1.0e-30f));
+    }
+}
+
+// Accumulate query->context attention mass into out_scores without atomics.
+// If head_weights_va != 0: grid = (ceil(ctx_len/32), 1, 1), accumulates weighted sum across all heads into out_scores[ctx_len].
+// If head_weights_va == 0: grid = (ceil(ctx_len/32), n_q, 1), accumulates per-head mass into out_scores[h * ctx_len + kp].
+extern "C" __global__ __launch_bounds__(32)
+void hix2_lfm3_spotlight_accum_f16(Hix2Lfm3SpotlightArgs a) {
+    const uint32_t lane = threadIdx.x;
+    const uint32_t kp = blockIdx.x * 32u + lane;
+    const uint32_t hd = a.head_dim;
+    if (hd == 0u || hd > 128u || a.ctx_len == 0u || a.q_m == 0u) return;
+
+    const bool weighted = (a.head_weights_va != 0u);
+    const uint32_t n_q = a.n_q;
+    const uint32_t n_kv = a.n_kv;
+    const uint32_t G = n_q / n_kv;
+    const uint32_t cpr = hd >> 3;
+    const float scale = rsqrtf(static_cast<float>(hd));
+    const bool valid_k = kp < a.ctx_len;
+    const uint32_t k_pos = a.ctx_start + kp;
+
+    G_CPTR(uint16_t) __restrict__ q = reinterpret_cast<G_CPTR(uint16_t)>(a.q_va);
+    G_CPTR(uint16_t) __restrict__ k_cache = reinterpret_cast<G_CPTR(uint16_t)>(a.k_cache_va);
+    G_CPTR(int32_t) __restrict__ block_table = reinterpret_cast<G_CPTR(int32_t)>(a.block_table_va);
+    G_CPTR(float) __restrict__ lse = reinterpret_cast<G_CPTR(float)>(a.lse_va);
+    G_CPTR(float) __restrict__ head_w = reinterpret_cast<G_CPTR(float)>(a.head_weights_va);
+    G_PTR(float) __restrict__ out_scores = reinterpret_cast<G_PTR(float)>(a.out_scores_va);
+
+    __shared__ __attribute__((aligned(16))) uint16_t Qs[128];
+    __shared__ __attribute__((aligned(16))) uint16_t Ks[32 * 136];
+
+    const uint32_t kvh0 = weighted ? 0u : (blockIdx.y / G);
+    const uint32_t kvh1 = weighted ? n_kv : (kvh0 + 1u);
+    const uint32_t h_single = blockIdx.y;
+    const int32_t slot = valid_k ? lfm3_slot(block_table, k_pos, a.page_size) : 0;
+
+    float acc = 0.0f;
+    for (uint32_t kvh = kvh0; kvh < kvh1; ++kvh) {
+        const uint64_t k_base = (static_cast<uint64_t>(slot) * n_kv + kvh) * hd;
+        for (uint32_t c = 0u; c < cpr; ++c) {
+            lfm3_u32x4 kv = {0u, 0u, 0u, 0u};
+            if (valid_k) {
+                kv = *reinterpret_cast<G_CPTR(lfm3_u32x4)>(k_cache + k_base + c * 8u);
+            }
+            *reinterpret_cast<lfm3_u32x4*>(&Ks[lane * 136u + c * 8u]) = kv;
+        }
+        __syncthreads();
+
+        const uint32_t h0 = weighted ? (kvh * G) : h_single;
+        const uint32_t h1 = weighted ? ((kvh + 1u) * G) : (h_single + 1u);
+        for (uint32_t h = h0; h < h1; ++h) {
+            const float w = weighted ? head_w[h] : 1.0f;
+            if (w == 0.0f) continue;
+
+            for (uint32_t qi = 0u; qi < a.q_m; ++qi) {
+                if (lane < cpr) {
+                    *reinterpret_cast<lfm3_u32x4*>(&Qs[lane * 8u]) =
+                        *reinterpret_cast<G_CPTR(lfm3_u32x4)>(q + (static_cast<uint64_t>(qi) * n_q + h) * hd + lane * 8u);
+                }
+                __syncthreads();
+
+                float s = 0.0f;
+                for (uint32_t c = 0u; c < cpr; ++c) {
+                    const lfm3_u32x4 qv = *reinterpret_cast<const lfm3_u32x4*>(&Qs[c * 8u]);
+                    const lfm3_u32x4 kv = *reinterpret_cast<const lfm3_u32x4*>(&Ks[lane * 136u + c * 8u]);
+                    s = hix2_dot2_u32(qv[0], kv[0], s);
+                    s = hix2_dot2_u32(qv[1], kv[1], s);
+                    s = hix2_dot2_u32(qv[2], kv[2], s);
+                    s = hix2_dot2_u32(qv[3], kv[3], s);
+                }
+                if (valid_k && k_pos <= (a.q_pos_start + qi)) {
+                    const float lse_val = lse[static_cast<uint64_t>(qi) * n_q + h];
+                    const float p = hw_exp2_f32((s * scale - lse_val) * HIX2_LOG2E);
+                    acc += p * w;
+                }
+                __syncthreads();
+            }
+        }
+    }
+
+    if (valid_k) {
+        const uint64_t out_off = weighted ? static_cast<uint64_t>(kp) : (static_cast<uint64_t>(h_single) * a.ctx_len + kp);
+        out_scores[out_off] += acc * a.inv_q_total;
+    }
+}

@@ -720,3 +720,235 @@ void hix2_qwen4_qsa_attn_prefill_bm16_p1_split_f16(Hix2Qwen4QsaAttnSplitArgs arg
         args.q_va, 0ull, args.kv_pool_va, args.block_table_va,
         args.sel_blocks_va, args.sel_counts_va, 0ull, args.partial_ml_va, args.partial_acc_va);
 }
+
+// ---------------------------------------------------------------------------
+// Spotlight Prefill-Only Attention Score Extraction (Wave32, 0 decode tokens)
+// ---------------------------------------------------------------------------
+namespace {
+
+__device__ __forceinline__ uint64_t hix2_qsa_spotlight_rec_ptr(
+    uint64_t kv_pool_va,
+    uint64_t kv_host_pool_va,
+    uint64_t kv_res_va,
+    uint64_t block_table_va,
+    uint32_t kp,
+    uint32_t kvh,
+    uint32_t num_kv_heads,
+    uint32_t block_size,
+    uint32_t kv_mode) {
+    uint32_t pb = (block_size == 16u) ? (kp >> 4) : (kp / block_size);
+    const uint32_t ps = (block_size == 16u) ? (kp & 15u) : (kp % block_size);
+    uint64_t pool_va = kv_pool_va;
+    if (block_table_va != 0ull) {
+        G_CPTR(uint32_t) blk_tbl = reinterpret_cast<G_CPTR(uint32_t)>(block_table_va);
+        pb = blk_tbl[pb];
+        if (kv_res_va != 0ull) {
+            const int32_t m = reinterpret_cast<G_CPTR(int32_t)>(kv_res_va)[pb];
+            if (m >= 0) {
+                pb = static_cast<uint32_t>(m);
+            } else if (kv_host_pool_va != 0ull) {
+                pool_va = kv_host_pool_va;
+            } else {
+                return 0ull;
+            }
+        }
+    }
+    const uint64_t pool_recs = static_cast<uint64_t>(num_kv_heads) * block_size;
+    const uint64_t rec_idx = static_cast<uint64_t>(pb) * 2ull * pool_recs +
+                             static_cast<uint64_t>(kvh) * block_size + ps;
+    const uint64_t rec_bytes = (kv_mode == HIX2_KV_MODE_FP16) ? 512ull : 288ull;
+    return pool_va + rec_idx * rec_bytes;
+}
+
+__device__ __forceinline__ float hix2_qwen4_spotlight_eval_k(
+    const Hix2Qwen4SpotlightArgs& a,
+    uint32_t kp,
+    uint32_t kvh,
+    bool is_fp16,
+    uint4 q4,
+    uint32_t lane) {
+    const uint64_t rec = hix2_qsa_spotlight_rec_ptr(
+        a.kv_pool_va,
+        a.kv_host_pool_va,
+        a.kv_res_va,
+        a.block_table_va,
+        kp,
+        kvh,
+        a.num_kv_heads,
+        a.block_size,
+        a.kv_mode);
+    if (rec == 0ull) return -1.0e30f;
+    if (is_fp16) {
+        const uint4 k4 = reinterpret_cast<G_CPTR(uint4)>(rec)[lane];
+        return hix2_qwen4_qsa_qk_fp16_score_l2_w32(q4, k4, a.attn_scale);
+    }
+    const uint2 k8 = reinterpret_cast<G_CPTR(uint2)>(rec)[lane];
+    const uint32_t k_meta = *reinterpret_cast<G_CPTR(uint32_t)>(
+        rec + 256ull + static_cast<uint64_t>(lane >> 2) * 4ull);
+    return hix2_qwen4_qsa_qk_i8_score_l2_w32(q4, k8, k_meta, a.attn_scale);
+}
+
+__device__ __forceinline__ bool hix2_qwen4_spotlight_key_selected(
+    const Hix2Qwen4SpotlightArgs& a,
+    uint32_t qi,
+    uint32_t k_pos,
+    uint32_t b_k,
+    uint32_t r,
+    uint32_t n_vis_tot) {
+    const uint32_t p = a.q_pos_start + qi;
+    const uint32_t n_vis_q = (p + 1u) / r;
+    const uint32_t n_vis = (n_vis_q < n_vis_tot) ? n_vis_q : n_vis_tot;
+    if (k_pos >= n_vis * r) return true;
+    const uint32_t raw_cnt = reinterpret_cast<G_CPTR(uint32_t)>(a.sel_counts_va)[qi];
+    const uint32_t n_sel = (raw_cnt < a.max_sel_blocks) ? raw_cnt : a.max_sel_blocks;
+    G_CPTR(uint32_t) sb = reinterpret_cast<G_CPTR(uint32_t)>(a.sel_blocks_va) +
+                           static_cast<uint64_t>(qi) * a.max_sel_blocks;
+    for (uint32_t si = 0u; si < n_sel; ++si) {
+        if (sb[si] == b_k) return true;
+    }
+    return false;
+}
+
+} // namespace
+
+// Compute causal base-2 log-sum-exp lse_l2[qi, h] over QSA's attended keys in [0 .. q_pos_start + qi].
+// grid = (q_m, num_q_heads, 1), block = (32, 1, 1).
+extern "C" __global__ __launch_bounds__(32)
+void hix2_qwen4_spotlight_lse_f16(Hix2Qwen4SpotlightArgs a) {
+    const uint32_t qi = blockIdx.x;
+    const uint32_t h = blockIdx.y;
+    const uint32_t lane = threadIdx.x;
+    if (qi >= a.q_m || h >= a.num_q_heads || a.head_dim != 256u) return;
+
+    const uint32_t kvh = h / (a.num_q_heads / a.num_kv_heads);
+    const uint32_t p = a.q_pos_start + qi;
+    const uint32_t kv_len = p + 1u;
+    const bool is_fp16 = (a.kv_mode == HIX2_KV_MODE_FP16);
+    const uint4 q4 = reinterpret_cast<G_CPTR(uint4)>(
+        a.q_va + (static_cast<uint64_t>(qi) * a.num_q_heads + h) * 512ull)[lane];
+
+    float m_l2 = -1.0e30f;
+    float l_i = 0.0f;
+    auto push_score = [&](float score_l2) {
+        const float new_m = fmaxf(m_l2, score_l2);
+        const float alpha = (m_l2 > -1.0e29f) ? hw_exp2_f32(m_l2 - new_m) : 0.0f;
+        l_i = l_i * alpha + hw_exp2_f32(score_l2 - new_m);
+        m_l2 = new_m;
+    };
+
+    if (a.use_sparse != 0u && a.sel_blocks_va != 0ull && a.sel_counts_va != 0ull && a.compress_ratio > 0u) {
+        const uint32_t r = a.compress_ratio;
+        const uint32_t n_vis_q = kv_len / r;
+        const uint32_t n_vis_tot = a.seq_len_total / r;
+        const uint32_t n_vis = (n_vis_q < n_vis_tot) ? n_vis_q : n_vis_tot;
+        const uint32_t tail_start = n_vis * r;
+        const uint32_t raw_cnt = reinterpret_cast<G_CPTR(uint32_t)>(a.sel_counts_va)[qi];
+        const uint32_t n_sel = (raw_cnt < a.max_sel_blocks) ? raw_cnt : a.max_sel_blocks;
+        G_CPTR(uint32_t) sb = reinterpret_cast<G_CPTR(uint32_t)>(a.sel_blocks_va) +
+                               static_cast<uint64_t>(qi) * a.max_sel_blocks;
+        for (uint32_t si = 0u; si < n_sel; ++si) {
+            const uint32_t b = sb[si];
+            if (b >= n_vis) continue;
+            const uint32_t kp_base = b * r;
+            for (uint32_t ri = 0u; ri < r; ++ri) {
+                push_score(hix2_qwen4_spotlight_eval_k(a, kp_base + ri, kvh, is_fp16, q4, lane));
+            }
+        }
+        for (uint32_t kp = tail_start; kp < kv_len; ++kp) {
+            push_score(hix2_qwen4_spotlight_eval_k(a, kp, kvh, is_fp16, q4, lane));
+        }
+    } else {
+        for (uint32_t kp = 0u; kp < kv_len; ++kp) {
+            push_score(hix2_qwen4_spotlight_eval_k(a, kp, kvh, is_fp16, q4, lane));
+        }
+    }
+
+    if (lane == 0u) {
+        reinterpret_cast<G_PTR(float)>(a.lse_l2_va)[
+            static_cast<uint64_t>(qi) * a.num_q_heads + h] = m_l2 + log2f(fmaxf(l_i, 1.0e-30f));
+    }
+}
+
+// Accumulate query->context attention mass into out_scores without atomics.
+// Each CTA handles one context key kp = blockIdx.x.
+// grid = (ctx_len, head_weights_va != 0 ? 1 : num_q_heads, 1), block = (32, 1, 1).
+extern "C" __global__ __launch_bounds__(32)
+void hix2_qwen4_spotlight_accum_f16(Hix2Qwen4SpotlightArgs a) {
+    const uint32_t kp = blockIdx.x;
+    const uint32_t lane = threadIdx.x;
+    if (kp >= a.ctx_len || a.q_m == 0u || a.head_dim != 256u) return;
+
+    const bool weighted = (a.head_weights_va != 0ull);
+    const bool is_fp16 = (a.kv_mode == HIX2_KV_MODE_FP16);
+    const uint32_t num_q = a.num_q_heads;
+    const uint32_t num_kv = a.num_kv_heads;
+    const uint32_t G = num_q / num_kv;
+    const uint32_t k_pos = a.ctx_start + kp;
+    const bool sparse_active = (a.use_sparse != 0u && a.sel_blocks_va != 0ull &&
+                                a.sel_counts_va != 0ull && a.compress_ratio > 0u);
+    const uint32_t r = (a.compress_ratio > 0u) ? a.compress_ratio : 1u;
+    const uint32_t b_k = k_pos / r;
+    const uint32_t n_vis_tot = a.seq_len_total / r;
+
+    G_CPTR(float) lse = reinterpret_cast<G_CPTR(float)>(a.lse_l2_va);
+    G_CPTR(float) head_w = reinterpret_cast<G_CPTR(float)>(a.head_weights_va);
+    G_PTR(float) out_scores = reinterpret_cast<G_PTR(float)>(a.out_scores_va);
+
+    const uint32_t kvh0 = weighted ? 0u : (blockIdx.y / G);
+    const uint32_t kvh1 = weighted ? num_kv : (kvh0 + 1u);
+    const uint32_t h_single = blockIdx.y;
+
+    float acc = 0.0f;
+    for (uint32_t kvh = kvh0; kvh < kvh1; ++kvh) {
+        const uint64_t rec = hix2_qsa_spotlight_rec_ptr(
+            a.kv_pool_va,
+            a.kv_host_pool_va,
+            a.kv_res_va,
+            a.block_table_va,
+            k_pos,
+            kvh,
+            num_kv,
+            a.block_size,
+            a.kv_mode);
+        if (rec == 0ull) continue;
+
+        uint4 kpack = make_uint4(0u, 0u, 0u, 0u);
+        if (is_fp16) {
+            kpack = reinterpret_cast<G_CPTR(uint4)>(rec)[lane];
+        } else {
+            const uint2 k8 = reinterpret_cast<G_CPTR(uint2)>(rec)[lane];
+            const uint32_t k_meta = *reinterpret_cast<G_CPTR(uint32_t)>(
+                rec + 256ull + static_cast<uint64_t>(lane >> 2) * 4ull);
+            kpack = make_uint4(k8.x, k8.y, k_meta, 0u);
+        }
+
+        const uint32_t h0 = weighted ? (kvh * G) : h_single;
+        const uint32_t h1 = weighted ? ((kvh + 1u) * G) : (h_single + 1u);
+        for (uint32_t h = h0; h < h1; ++h) {
+            const float w = weighted ? head_w[h] : 1.0f;
+            if (w == 0.0f) continue;
+
+            for (uint32_t qi = 0u; qi < a.q_m; ++qi) {
+                if (k_pos > (a.q_pos_start + qi)) continue;
+                if (sparse_active && !hix2_qwen4_spotlight_key_selected(a, qi, k_pos, b_k, r, n_vis_tot)) {
+                    continue;
+                }
+                const uint4 q4 = reinterpret_cast<G_CPTR(uint4)>(
+                    a.q_va + (static_cast<uint64_t>(qi) * num_q + h) * 512ull)[lane];
+                const float score_l2 = is_fp16
+                    ? hix2_qwen4_qsa_qk_fp16_score_l2_w32(q4, kpack, a.attn_scale)
+                    : hix2_qwen4_qsa_qk_i8_score_l2_w32(
+                        q4, make_uint2(kpack.x, kpack.y), kpack.z, a.attn_scale);
+                if (lane == 0u) {
+                    const float lse_val = lse[static_cast<uint64_t>(qi) * num_q + h];
+                    acc += hw_exp2_f32(score_l2 - lse_val) * w;
+                }
+            }
+        }
+    }
+
+    if (lane == 0u) {
+        const uint64_t out_off = weighted ? static_cast<uint64_t>(kp) : (static_cast<uint64_t>(h_single) * a.ctx_len + kp);
+        out_scores[out_off] += acc * a.inv_q_total;
+    }
+}

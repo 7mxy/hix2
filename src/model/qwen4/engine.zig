@@ -172,6 +172,7 @@ pub const Qwen4Engine = struct {
     kv_pager: ?KvPagerMod.KvPager = null,
     qsa_kvstream: ?qsa_kvstream_mod.QsaKvStream = null,
     qsa_ws: ?qsa_ws.QsaWsRuntime = null,
+    spotlight: ?*const types.Qwen4SpotlightCapture = null,
     radix: ?RadixMod.RadixTree = null,
     kv_q_copy: ?hal.QueueHandle = null,
     owns_kv_q_copy: bool = false,
@@ -4041,6 +4042,352 @@ pub const Qwen4Engine = struct {
     pub fn backend(self: *Qwen4Engine) backend_mod.EngineBackend {
         return backend_mod.EngineBackend.from(@This(), self);
     }
+
+    pub fn supportsSpotlight(self: *const Qwen4Engine) bool {
+        if (self.k.qsa_spotlight_lse == null or self.k.qsa_spotlight_accum == null) return false;
+        if (self.w.sh.h_q_local == 0) return false;
+        for (self.w.layers) |lw| {
+            if (lw.attn == .qsa) return true;
+        }
+        return false;
+    }
+
+    pub fn spotlightScore(
+        self: *Qwen4Engine,
+        allocator: std.mem.Allocator,
+        req: backend_mod.SpotlightRequest,
+    ) anyerror!backend_mod.SpotlightResult {
+        if (self.hasActiveWork()) return error.EngineBusy;
+        if (self.k.qsa_spotlight_lse == null or self.k.qsa_spotlight_accum == null) {
+            return error.SpotlightNotSupported;
+        }
+        const prefix_len = req.prefix_tokens.len;
+        if (prefix_len == 0 or req.queries.len == 0 or req.ctx_tok_end <= req.ctx_tok_start or
+            req.ctx_tok_end > prefix_len or req.heads.len > backend_mod.MAX_SPOTLIGHT_HEADS)
+        {
+            return error.InvalidSpotlightRequest;
+        }
+        for (req.queries) |q| {
+            const q_end = q.resolvedEnd();
+            if (q.tokens.len == 0 or q.probe_start >= q_end or q_end > q.tokens.len or prefix_len + q.tokens.len > self.cfg.max_seq_len) {
+                return error.InvalidSpotlightRequest;
+            }
+        }
+
+        const w: usize = @intCast(self.tp_world);
+        const h_q_global: usize = self.w.mc.num_attention_heads;
+        const h_q_local: usize = self.w.sh.h_q_local;
+        if (h_q_local == 0) return error.SpotlightNotSupported;
+
+        // Collect QSA sub-layer -> full-layer index mapping.
+        var qsa_layer_indices = std.ArrayList(u32).empty;
+        defer qsa_layer_indices.deinit(allocator);
+        for (self.w.layers, 0..) |lw, li| {
+            if (lw.attn == .qsa) {
+                if (lw.sub_idx >= qsa_layer_indices.items.len) {
+                    try qsa_layer_indices.resize(allocator, lw.sub_idx + 1);
+                }
+                qsa_layer_indices.items[lw.sub_idx] = @intCast(li);
+            }
+        }
+        const num_qsa: usize = qsa_layer_indices.items.len;
+        if (num_qsa == 0) return error.SpotlightNotSupported;
+
+        const head_wts = try allocator.alloc(f32, num_qsa * h_q_global);
+        defer allocator.free(head_wts);
+        @memset(head_wts, 0.0);
+
+        if (req.heads.len > 0) {
+            const sub_by_layer = try allocator.alloc(?usize, self.w.layers.len);
+            defer allocator.free(sub_by_layer);
+            @memset(sub_by_layer, null);
+            for (self.w.layers, 0..) |lw, li| {
+                if (lw.attn == .qsa) sub_by_layer[li] = lw.sub_idx;
+            }
+            try backend_mod.normalizeSpotlightHeadWeights(allocator, req.heads, sub_by_layer, num_qsa, h_q_global, head_wts);
+        } else {
+            const first_si: usize = switch (req.thinking) {
+                .low => num_qsa - @max(@as(usize, 1), num_qsa / 3),
+                .med => num_qsa / 2,
+                .high, .max => 0,
+            };
+            const active_layers = num_qsa - first_si;
+            const uniform_w: f32 = 1.0 / @as(f32, @floatFromInt(active_layers * h_q_global));
+            @memset(head_wts[first_si * h_q_global ..], uniform_w);
+        }
+
+        const sub_active = try allocator.alloc(bool, w * num_qsa);
+        defer allocator.free(sub_active);
+        @memset(sub_active, false);
+
+        const head_w_vas = try allocator.alloc(u64, w * num_qsa);
+        defer allocator.free(head_w_vas);
+        @memset(head_w_vas, 0);
+
+        const ctx_len = req.ctx_tok_end - req.ctx_tok_start;
+        if (req.per_head and (ctx_len > backend_mod.MAX_SPOTLIGHT_PER_HEAD_CTX_TOKENS or req.queries.len > 1)) {
+            return error.InvalidSpotlightRequest;
+        }
+        var capture = types.Qwen4SpotlightCapture{
+            .ctx_start = @intCast(req.ctx_tok_start),
+            .ctx_len = @intCast(ctx_len),
+            .query_start = 0,
+            .query_end = 0,
+            .inv_q_total = 1.0,
+            .per_head = req.per_head,
+            .head_w_vas = head_w_vas,
+            .sub_active = sub_active,
+            .num_qsa_layers = num_qsa,
+        };
+
+        const lse_bytes = @as(usize, self.cfg.max_chunk) * h_q_local * @sizeOf(f32);
+        const out_elems_rank = if (req.per_head) num_qsa * h_q_local * ctx_len else ctx_len;
+        const out_bytes_rank = out_elems_rank * @sizeOf(f32);
+        const hw_bytes_rank = num_qsa * h_q_local * @sizeOf(f32);
+
+        var gpu_drained = true;
+        var rank_lse_bufs: [abi.HIX2_TP_MAX_WORLD]?hal.GpuBuf = @splat(null);
+        var rank_out_bufs: [abi.HIX2_TP_MAX_WORLD]?hal.GpuBuf = @splat(null);
+        var rank_hw_bufs: [abi.HIX2_TP_MAX_WORLD]?hal.GpuBuf = @splat(null);
+        defer if (gpu_drained) {
+            for (0..w) |r| {
+                if (rank_lse_bufs[r]) |b| self.device.freeMem(b);
+                if (rank_out_bufs[r]) |b| self.device.freeMem(b);
+                if (rank_hw_bufs[r]) |b| self.device.freeMem(b);
+            }
+        };
+
+        for (0..w) |r| {
+            const rk = self.rankAt(r);
+            const lb = try self.device.allocMem(rk.dev_idx, lse_bytes, .host_pinned);
+            rank_lse_bufs[r] = lb;
+            capture.rank_lse_va[r] = lb.va;
+
+            const ob = try self.device.allocMem(rk.dev_idx, out_bytes_rank, .host_pinned);
+            rank_out_bufs[r] = ob;
+            capture.rank_out_va[r] = ob.va;
+
+            const head_base = r * h_q_local;
+            if (!req.per_head) {
+                const hb = try self.device.allocMem(rk.dev_idx, hw_bytes_rank, .host_pinned);
+                rank_hw_bufs[r] = hb;
+                const hb_ptr = hb.host_ptr orelse return error.OutOfMemory;
+                const hb_f32: [*]f32 = @ptrCast(@alignCast(hb_ptr));
+                for (0..num_qsa) |si| {
+                    var active = false;
+                    const dst_off = si * h_q_local;
+                    for (0..h_q_local) |lh| {
+                        const val = head_wts[si * h_q_global + head_base + lh];
+                        hb_f32[dst_off + lh] = val;
+                        if (val != 0.0) active = true;
+                    }
+                    sub_active[r * num_qsa + si] = active;
+                    head_w_vas[r * num_qsa + si] = hb.va + dst_off * @sizeOf(f32);
+                }
+            } else {
+                for (0..num_qsa) |si| {
+                    sub_active[r * num_qsa + si] = true;
+                }
+            }
+        }
+
+        // Acquire an idle slot and zero all recurrent/KV state cleanly.
+        var free_slot: ?*types.Qwen4SeqSlot = null;
+        for (self.slots) |*sl| {
+            if (!sl.in_use and !self.step_pipeline.isSlotPinned(sl.slot_idx)) {
+                free_slot = sl;
+                break;
+            }
+        }
+        const sl = free_slot orelse return error.EngineBusy;
+        try self.drainInflightPrefill();
+        try self.zeroSlotState(sl);
+        defer if (gpu_drained) self.freeSequenceAllRanks(sl.slot_idx);
+
+        sl.history.clearRetainingCapacity();
+        try sl.history.appendSlice(self.allocator, req.prefix_tokens);
+        sl.mrope_pos = &.{};
+        sl.vis_emb = &.{};
+        sl.vis_dst_pos = &.{};
+        sl.rope_delta = 0;
+        sl.in_use = true;
+        defer if (gpu_drained) {
+            sl.in_use = false;
+        };
+        sl.prompt_len = prefix_len;
+        sl.processed_pos = 0;
+        sl.generated_count = 0;
+
+        self.spotlight = null;
+        defer self.spotlight = null;
+        errdefer {
+            self.drainInflightPrefill() catch {
+                gpu_drained = false;
+            };
+        }
+
+        var dummy_out = [_]u32{0};
+        // Phase 1: Prefill shared prefix tokens ONCE for all questions.
+        while (sl.processed_pos < prefix_len) {
+            const chunk = @min(@as(usize, self.cfg.max_chunk), prefix_len - sl.processed_pos);
+            if (self.kv_pager) |_| {
+                const cur_blks = (sl.processed_pos + RadixMod.BLOCK_SIZE - 1) / RadixMod.BLOCK_SIZE;
+                const end_blks = (sl.processed_pos + chunk + RadixMod.BLOCK_SIZE - 1) / RadixMod.BLOCK_SIZE;
+                const need = end_blks -| cur_blks;
+                if (need > 0) {
+                    const ok = try self.ensureKvBudgetExcludingPrefix(need, sl.slot_idx, &.{});
+                    if (!ok) return error.OutOfMemory;
+                }
+            }
+            const item = types.BatchSeqItem{
+                .sl = sl,
+                .tokens = req.prefix_tokens[sl.processed_pos .. sl.processed_pos + chunk],
+                .pos_start = @intCast(sl.processed_pos),
+                .do_sample = false,
+                .is_decode = false,
+                .sampling = .{},
+            };
+            try self.forwardBatch(&.{item}, &dummy_out);
+            sl.processed_pos += chunk;
+            self.total_prefill_tokens_computed += chunk;
+        }
+        try self.drainInflightPrefill();
+
+        var rank_snaps: [abi.HIX2_TP_MAX_WORLD]?weights.Qwen4PrefixSnapshot = @splat(null);
+        defer {
+            for (0..w) |r| {
+                if (rank_snaps[r]) |*sn| sn.deinit(allocator);
+            }
+        }
+        if (req.queries.len > 1) {
+            for (0..w) |r| {
+                const rk = self.rankAt(r);
+                rank_snaps[r] = try weights.Qwen4PrefixSnapshot.saveFromArenaSlot(
+                    allocator,
+                    self.device,
+                    &self.w.mc,
+                    rk.state_arena,
+                    &rk.slots[sl.slot_idx],
+                    prefix_len,
+                );
+            }
+        }
+
+        const q_scores = try allocator.alloc(backend_mod.SpotlightQueryScores, req.queries.len);
+        var q_done: usize = 0;
+        errdefer {
+            for (q_scores[0..q_done]) |qs| {
+                allocator.free(qs.token_scores);
+                for (qs.head_scores) |hs| allocator.free(hs.token_scores);
+                if (qs.head_scores.len > 0) allocator.free(qs.head_scores);
+            }
+            allocator.free(q_scores);
+        }
+
+        // Phase 2: Evaluate each question against the shared prefix KV state (0 decode tokens).
+        self.spotlight = &capture;
+        for (req.queries, 0..) |q_item, qi| {
+            if (qi > 0) {
+                self.truncateSequenceAllRanks(sl.slot_idx, prefix_len);
+                for (0..w) |r| {
+                    const rk = self.rankAt(r);
+                    try rank_snaps[r].?.restoreToArenaSlot(self.device, rk.state_arena, &rk.slots[sl.slot_idx]);
+                }
+                sl.processed_pos = prefix_len;
+            }
+            sl.history.items.len = prefix_len;
+            try sl.history.appendSlice(self.allocator, q_item.tokens);
+            sl.prompt_len = prefix_len + q_item.tokens.len;
+
+            for (0..w) |r| {
+                const ob_ptr = rank_out_bufs[r].?.host_ptr orelse return error.OutOfMemory;
+                @memset(ob_ptr[0..out_bytes_rank], 0);
+            }
+
+            const q_end = q_item.resolvedEnd();
+            capture.query_start = @intCast(prefix_len + q_item.probe_start);
+            capture.query_end = @intCast(prefix_len + q_end);
+            capture.inv_q_total = 1.0 / @as(f32, @floatFromInt(q_end - q_item.probe_start));
+
+            var q_off: usize = 0;
+            while (q_off < q_item.tokens.len) {
+                const chunk = @min(@as(usize, self.cfg.max_chunk), q_item.tokens.len - q_off);
+                if (self.kv_pager) |_| {
+                    const cur_blks = (sl.processed_pos + RadixMod.BLOCK_SIZE - 1) / RadixMod.BLOCK_SIZE;
+                    const end_blks = (sl.processed_pos + chunk + RadixMod.BLOCK_SIZE - 1) / RadixMod.BLOCK_SIZE;
+                    const need = end_blks -| cur_blks;
+                    if (need > 0) {
+                        const ok = try self.ensureKvBudgetExcludingPrefix(need, sl.slot_idx, &.{});
+                        if (!ok) return error.OutOfMemory;
+                    }
+                }
+                const item = types.BatchSeqItem{
+                    .sl = sl,
+                    .tokens = q_item.tokens[q_off .. q_off + chunk],
+                    .pos_start = @intCast(prefix_len + q_off),
+                    .do_sample = false,
+                    .is_decode = false,
+                    .sampling = .{},
+                };
+                try self.forwardBatch(&.{item}, &dummy_out);
+                q_off += chunk;
+                sl.processed_pos += chunk;
+                self.total_prefill_tokens_computed += chunk;
+            }
+            try self.drainInflightPrefill();
+
+            const token_scores = try allocator.alloc(f32, ctx_len);
+            errdefer allocator.free(token_scores);
+            @memset(token_scores, 0.0);
+
+            if (req.per_head) {
+                const n_emit = num_qsa * h_q_global;
+                const head_scores = try allocator.alloc(backend_mod.SpotlightHeadScores, n_emit);
+                var h_done: usize = 0;
+                errdefer {
+                    for (head_scores[0..h_done]) |hs| allocator.free(hs.token_scores);
+                    allocator.free(head_scores);
+                }
+                for (0..num_qsa) |si| {
+                    const layer_idx = qsa_layer_indices.items[si];
+                    for (0..w) |r| {
+                        const ob_f32: [*]const f32 = @ptrCast(@alignCast(rank_out_bufs[r].?.host_ptr.?));
+                        const head_base = r * h_q_local;
+                        for (0..h_q_local) |lh| {
+                            const global_h = head_base + lh;
+                            const src_off = (si * h_q_local + lh) * ctx_len;
+                            const h_buf = try allocator.alloc(f32, ctx_len);
+                            @memcpy(h_buf, ob_f32[src_off .. src_off + ctx_len]);
+                            const wt = head_wts[si * h_q_global + global_h];
+                            if (wt != 0.0) {
+                                for (0..ctx_len) |ti| {
+                                    token_scores[ti] += h_buf[ti] * wt;
+                                }
+                            }
+                            head_scores[h_done] = .{
+                                .layer = layer_idx,
+                                .head = @intCast(global_h),
+                                .token_scores = h_buf,
+                            };
+                            h_done += 1;
+                        }
+                    }
+                }
+                q_scores[qi] = .{ .token_scores = token_scores, .head_scores = head_scores };
+            } else {
+                for (0..w) |r| {
+                    const ob_f32: [*]const f32 = @ptrCast(@alignCast(rank_out_bufs[r].?.host_ptr.?));
+                    for (0..ctx_len) |ti| {
+                        token_scores[ti] += ob_f32[ti];
+                    }
+                }
+                q_scores[qi] = .{ .token_scores = token_scores };
+            }
+            q_done += 1;
+        }
+
+        return .{ .query_scores = q_scores };
+    }
 };
 
 test "Qwen4Engine.nextPrefillCheckpoint preserves t256/end_boundary and avoids mixed tiny stride splits" {
@@ -4202,4 +4549,9 @@ test "mixed prefill budget clamps strict alternating prefill <=16 while keeping 
     try std.testing.expectEqual(@as(usize, 0), cands[0].slot_idx);
     try std.testing.expectEqual(@as(usize, 2), cands[1].slot_idx);
     try std.testing.expectEqual(@as(usize, 3), cands[2].slot_idx);
+}
+
+test "Qwen4Engine spotlightScore vtable symbol compiles" {
+    _ = &Qwen4Engine.spotlightScore;
+    _ = &Qwen4Engine.backend;
 }

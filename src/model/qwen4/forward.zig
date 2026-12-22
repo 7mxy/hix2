@@ -5140,14 +5140,19 @@ pub fn submitLayerQsa(
         }
     }
 
-    if (r == 0 and self.qsa_ws != null) {
+    const is_ws_rank0 = (r == 0 and self.qsa_ws != null);
+    const is_stream_layer = !is_ws_rank0 and (rk.qsa_kvstream.* != null);
+    const is_stage_layer = is_stream_layer and (qsa_stage_counts != null);
+    const stage_n_copy_layer: u32 = if (qsa_stage_counts) |sc| sc.n_copy else 0;
+
+    if (is_ws_rank0) {
         try qsa_ws.runQsaLayerWorkingSet(self, &self.qsa_ws.?, lw.*, qw.*, items);
     } else {
         const kp = &(rk.kv_pager.*.?);
-        const is_stream = (rk.qsa_kvstream.* != null);
-        const is_stage = is_stream and (qsa_stage_counts != null);
+        const is_stream = is_stream_layer;
+        const is_stage = is_stage_layer;
         const stage_n_active: u32 = if (qsa_stage_counts) |sc| sc.n_active else 0;
-        const stage_n_copy: u32 = if (qsa_stage_counts) |sc| sc.n_copy else 0;
+        const stage_n_copy: u32 = stage_n_copy_layer;
         const stage_in_ring: bool = if (qsa_stage_counts) |sc| sc.in_ring else false;
         const qsa_kv_va: u64 = if (rk.qsa_kvstream.*) |*qs|
             (if (is_stage and !stage_in_ring) qs.stageVa() else qs.ringLayerVa(lw.sub_idx))
@@ -5581,24 +5586,130 @@ pub fn submitLayerQsa(
                 first_red = false;
             }
         }
-        if (is_stage and stage_n_copy > 0) {
-            const qs = &(rk.qsa_kvstream.*.?);
-            try self.device.submitBarrierEx(
-                rk.q,
-                &.{},
-                &qs.attn_done_sigs[lw.sub_idx],
-                .{ .barrier = true, .acquire = .agent, .release = .system },
-            );
-            if (lw.sub_idx + 1 < qs.cfg.num_qsa_layers) {
-                try qs.submitLayerStageCopy(
-                    self.device,
-                    rk.k.qsa_kv_stage_copy,
-                    lw.sub_idx + 1,
-                    stage_n_copy,
-                    &.{qs.attn_done_sigs[lw.sub_idx]},
-                    &qs.stage_done_sigs[lw.sub_idx + 1],
-                );
+    }
+    if (self.spotlight) |sp| {
+        const active_idx = r * sp.num_qsa_layers + lw.sub_idx;
+        if (active_idx < sp.sub_active.len and sp.sub_active[active_idx]) {
+            const lse_k = rk.k.qsa_spotlight_lse orelse return error.SpotlightNotSupported;
+            const accum_k = rk.k.qsa_spotlight_accum orelse return error.SpotlightNotSupported;
+            const attn_scale: f32 = @floatCast(1.0 / @sqrt(@as(f64, @floatFromInt(D))));
+
+            var toff_sp: u64 = 0;
+            for (items, 0..) |it, bi| {
+                const len_i: u32 = @intCast(it.tokens.len);
+                const r_start = it.pos_start;
+                const r_end = it.pos_start + len_i;
+                const ov_start = @max(r_start, sp.query_start);
+                const ov_end = @min(r_end, sp.query_end);
+                if (ov_end > ov_start) {
+                    const q_m = ov_end - ov_start;
+                    const q_off = toff_sp + (ov_start - r_start);
+                    const q_va = rk.scratch.qsa_q.va + q_off * @as(u64, h_q * D) * 2;
+                    var kv_pool_va: u64 = 0;
+                    var kv_host_pool_va: u64 = 0;
+                    var kv_res_va: u64 = 0;
+                    var bt_va: u64 = 0;
+                    if (is_ws_rank0) {
+                        const ws = &(self.qsa_ws.?);
+                        const base_slot = try ws.pool.ramBaseSlot(@intCast(it.sl.slot_idx), @intCast(lw.sub_idx));
+                        kv_pool_va = ws.pool.ramSlotVa(base_slot);
+                    } else {
+                        const kp = &(rk.kv_pager.*.?);
+                        const max_blks = kp.maxLogicalBlocksForLayer(lw.sub_idx);
+                        if (is_stage_layer) {
+                            const qs = &(rk.qsa_kvstream.*.?);
+                            const stage_in_ring = qsa_stage_counts.?.in_ring;
+                            bt_va = qs.stageBtVa(lw.sub_idx, bi);
+                            kv_pool_va = if (!stage_in_ring) qs.stageVa() else qs.ringLayerVa(lw.sub_idx);
+                        } else {
+                            bt_va = kp.block_table_slices[lw.sub_idx].va + @as(u64, it.sl.slot_idx) * max_blks * 4;
+                            if (rk.qsa_kvstream.*) |*qs| {
+                                kv_pool_va = qs.ringLayerVa(lw.sub_idx);
+                                kv_host_pool_va = qs.hostLayerVa(lw.sub_idx);
+                                kv_res_va = qs.resVa(lw.sub_idx);
+                            } else {
+                                kv_pool_va = kp.kv_pool_slices[lw.sub_idx].va;
+                            }
+                        }
+                    }
+                    const seq_len_total_i: u32 = it.pos_start + len_i;
+                    const ws_num_blks_sp: u32 = (seq_len_total_i + 15) / 16;
+                    const sp_ws_sparse: bool = is_ws_rank0 and blk_ws: {
+                        const ws = &(self.qsa_ws.?);
+                        break :blk_ws qsaUseSparseForSeqLen(seq_len_total_i, eff_budget, i_comp, qsa_shared_topk) or
+                            (ws_num_blks_sp > ws.pool.cfg.num_vram_slots) or
+                            (ws_num_blks_sp > ws.host_all_lbs.len);
+                    };
+                    const sp_non_ws_sparse: bool = !is_ws_rank0 and
+                        qsaUseSparseForSeqLen(seq_len_total_i, eff_budget, i_comp, qsa_shared_topk);
+                    const sp_use_sparse: u32 = if (!self.solospec_draft_active and i_d == 128 and i_h <= 8 and
+                        (sp_ws_sparse or sp_non_ws_sparse)) 1 else 0;
+                    const sp_sel_blocks_va: u64 = if (sp_use_sparse != 0)
+                        (if (is_ws_rank0) self.qsa_ws.?.sel_blocks_pin.va else rk.scratch.qsa_sel_blocks.va) + q_off * @as(u64, max_sel) * 4
+                    else
+                        0;
+                    const sp_sel_counts_va: u64 = if (sp_use_sparse != 0)
+                        (if (is_ws_rank0) self.qsa_ws.?.sel_counts_pin.va else rk.scratch.qsa_sel_counts.va) + q_off * 4
+                    else
+                        0;
+                    const hw_va = if (sp.per_head) 0 else sp.head_w_vas[active_idx];
+                    const out_va = if (sp.per_head)
+                        sp.rank_out_va[r] + @as(u64, lw.sub_idx) * h_q * sp.ctx_len * 4
+                    else
+                        sp.rank_out_va[r];
+                    const sa = abi.Hix2Qwen4SpotlightArgs{
+                        .q_va = q_va,
+                        .kv_pool_va = kv_pool_va,
+                        .kv_host_pool_va = kv_host_pool_va,
+                        .kv_res_va = kv_res_va,
+                        .block_table_va = bt_va,
+                        .lse_l2_va = sp.rank_lse_va[r],
+                        .head_weights_va = hw_va,
+                        .out_scores_va = out_va,
+                        .sel_blocks_va = sp_sel_blocks_va,
+                        .sel_counts_va = sp_sel_counts_va,
+                        .num_q_heads = h_q,
+                        .num_kv_heads = h_kv,
+                        .head_dim = D,
+                        .block_size = 16,
+                        .kv_mode = @backingInt(self.cfg.kv_mode),
+                        .q_m = q_m,
+                        .q_pos_start = ov_start,
+                        .ctx_start = sp.ctx_start,
+                        .ctx_len = sp.ctx_len,
+                        .use_sparse = sp_use_sparse,
+                        .compress_ratio = i_comp,
+                        .max_sel_blocks = max_sel,
+                        .seq_len_total = seq_len_total_i,
+                        .attn_scale = attn_scale,
+                        .inv_q_total = sp.inv_q_total,
+                        .pad = 0,
+                    };
+                    try self.device.submitKernelEx(rk.q, lse_k, .{ q_m, h_q, 1 }, .{ 32, 1, 1 }, 0, std.mem.asBytes(&sa), null, q_pipe);
+                    const gy: u32 = if (hw_va != 0) 1 else h_q;
+                    try self.device.submitKernelEx(rk.q, accum_k, .{ sp.ctx_len, gy, 1 }, .{ 32, 1, 1 }, 0, std.mem.asBytes(&sa), null, q_pipe);
+                }
+                toff_sp += len_i;
             }
+        }
+    }
+    if (is_stage_layer and stage_n_copy_layer > 0) {
+        const qs = &(rk.qsa_kvstream.*.?);
+        try self.device.submitBarrierEx(
+            rk.q,
+            &.{},
+            &qs.attn_done_sigs[lw.sub_idx],
+            .{ .barrier = true, .acquire = .agent, .release = .system },
+        );
+        if (lw.sub_idx + 1 < qs.cfg.num_qsa_layers) {
+            try qs.submitLayerStageCopy(
+                self.device,
+                rk.k.qsa_kv_stage_copy,
+                lw.sub_idx + 1,
+                stage_n_copy_layer,
+                &.{qs.attn_done_sigs[lw.sub_idx]},
+                &qs.stage_done_sigs[lw.sub_idx + 1],
+            );
         }
     }
     try submitV5Dense(self, rk, rk.scratch.qsa_attn_out.va, qw.o, rk.scratch.sub_out.va, m_tot, H, false);
@@ -8263,7 +8374,7 @@ fn forwardBatchImpl(
         }
     }
 
-    const can_use_graph = canUseForwardGraph(self.cfg.enable_graphs, self.qsa_ws != null, qsa_stage_active, items, verify_opt, mc.indexer_compress_ratio);
+    const can_use_graph = (self.spotlight == null) and canUseForwardGraph(self.cfg.enable_graphs, self.qsa_ws != null, qsa_stage_active, items, verify_opt, mc.indexer_compress_ratio);
     const use_split_graph = can_use_graph and (self.w.expert_pager != null);
     var has_decode_item = false;
     for (items) |it| {
@@ -8272,7 +8383,7 @@ fn forwardBatchImpl(
             break;
         }
     }
-    const graph_eligible = canUseForwardGraph(true, self.qsa_ws != null, qsa_stage_active, items, verify_opt, mc.indexer_compress_ratio) or has_decode_item or (verify_opt != null);
+    const graph_eligible = (self.spotlight == null) and (canUseForwardGraph(true, self.qsa_ws != null, qsa_stage_active, items, verify_opt, mc.indexer_compress_ratio) or has_decode_item or (verify_opt != null));
     const sink_mode: aql_graph.GraphCaptureMode = if (self.cfg.enforce_zero_eager_decode)
         .strict_zero_eager
     else

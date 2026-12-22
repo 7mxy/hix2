@@ -79,6 +79,8 @@ pub const Kernels = struct {
     attn_combine: hal.KernelDesc,
     attn_tiled: hal.KernelDesc,
     attn_tiled_split: ?hal.KernelDesc = null,
+    spotlight_lse: ?hal.KernelDesc = null,
+    spotlight_accum: ?hal.KernelDesc = null,
     mlp_swiglu_gemm: ?hal.KernelDesc,
     decode_mega_b1: ?hal.KernelDesc,
     decode_mega_b4: ?hal.KernelDesc,
@@ -141,6 +143,8 @@ pub fn loadKernels(allocator: std.mem.Allocator, io: std.Io, device: hal.DeviceH
         .attn_combine = try device.getKernel(blk, "hix2_lfm3_attn_combine_f16"),
         .attn_tiled = try device.getKernel(blk, "hix2_lfm3_attn_tiled_f16"),
         .attn_tiled_split = try loadOptionalGpuKernel(device, blk, "hix2_lfm3_attn_tiled_split_f16"),
+        .spotlight_lse = try loadOptionalGpuKernel(device, blk, "hix2_lfm3_spotlight_lse_f16"),
+        .spotlight_accum = try loadOptionalGpuKernel(device, blk, "hix2_lfm3_spotlight_accum_f16"),
         .mlp_swiglu_gemm = try loadOptionalGpuKernel(device, blk, "hix2_lfm3_mlp_swiglu_gemm_64x64"),
         .decode_mega_b1 = try loadOptionalGpuKernel(device, blk, "hix2_lfm3_decode_mega_b1_f16"),
         .decode_mega_b4 = try loadOptionalGpuKernel(device, blk, "hix2_lfm3_decode_mega_b4_f16"),
@@ -631,6 +635,20 @@ const Lfm3SampleGraphKey = struct {
 };
 const Lfm3SampleGraphCache = aql_graph.AqlGraphCache(Lfm3SampleGraphKey, 8, 64 * 1024);
 
+pub const SpotlightCapture = struct {
+    ctx_start: u32,
+    ctx_len: u32,
+    query_start: u32,
+    query_end: u32,
+    inv_q_total: f32,
+    per_head: bool,
+    lse_va: u64,
+    out_scores_va: u64,
+    layer_head_w_va: [C.layers]u64 = @splat(0),
+    layer_full_idx: [C.layers]u8 = @splat(0),
+    layer_active: [C.layers]bool = @splat(false),
+};
+
 pub const Runner = struct {
     allocator: std.mem.Allocator,
     device: hal.DeviceHAL,
@@ -653,6 +671,7 @@ pub const Runner = struct {
     enforce_zero_eager_decode: bool = false,
     steer: ?Lfm3SteerRuntime = null,
     active_steer_ctx: glp_runtime.GlpStepCtx = .{},
+    spotlight: ?*const SpotlightCapture = null,
     batch_n: u32,
     batch_max_ctx: u32,
     is_rdna3: bool = false,
@@ -735,6 +754,7 @@ pub const Runner = struct {
         r.enforce_zero_eager_decode = false;
         r.steer = null;
         r.active_steer_ctx = .{};
+        r.spotlight = null;
         r.batch_n = 0;
         r.batch_max_ctx = 0;
         r.mega_enabled = false;
@@ -1402,6 +1422,47 @@ pub const Runner = struct {
                 .pad = 0,
             };
             try launchAttnImpl(self.device, self.q, self.k, aa, null, lfm3_pipe, self.active_graph);
+            if (self.spotlight) |sp| {
+                if (C.kinds[li] == .full_attn and sp.layer_active[li]) {
+                    const r_start = r.start_pos;
+                    const r_end = r.start_pos + r.rows;
+                    const ov_start = @max(r_start, sp.query_start);
+                    const ov_end = @min(r_end, sp.query_end);
+                    if (ov_end > ov_start) {
+                        const lse_k = self.k.spotlight_lse orelse return error.SpotlightNotSupported;
+                        const accum_k = self.k.spotlight_accum orelse return error.SpotlightNotSupported;
+                        const q_m = ov_end - ov_start;
+                        const q_local_row = row + (ov_start - r_start);
+                        const hw_va = if (sp.per_head) 0 else sp.layer_head_w_va[li];
+                        const out_va = if (sp.per_head)
+                            sp.out_scores_va + @as(u64, sp.layer_full_idx[li]) * C.n_q * sp.ctx_len * 4
+                        else
+                            sp.out_scores_va;
+                        const sa = abi.Hix2Lfm3SpotlightArgs{
+                            .q_va = self.qo + q_local_row * qd * 2,
+                            .k_cache_va = r.st.k_cache[li],
+                            .block_table_va = r.st.block_table,
+                            .lse_va = sp.lse_va,
+                            .head_weights_va = hw_va,
+                            .out_scores_va = out_va,
+                            .page_size = page_size,
+                            .n_q = C.n_q,
+                            .n_kv = C.n_kv,
+                            .head_dim = C.head_dim,
+                            .q_m = q_m,
+                            .q_pos_start = ov_start,
+                            .ctx_start = sp.ctx_start,
+                            .ctx_len = sp.ctx_len,
+                            .inv_q_total = sp.inv_q_total,
+                            .pad = 0,
+                        };
+                        try self.submit(lse_k, .{ q_m, C.n_q, 1 }, .{ 32, 1, 1 }, &sa);
+                        const gx: u32 = (sp.ctx_len + 31) / 32;
+                        const gy: u32 = if (hw_va != 0) 1 else C.n_q;
+                        try self.submit(accum_k, .{ gx, gy, 1 }, .{ 32, 1, 1 }, &sa);
+                    }
+                }
+            }
             row += r.rows;
         }
         try self.proj(self.ao, m, qd, &.{.{ .w = l.o_proj, .out = self.t1, .n = C.hidden }});
@@ -1625,7 +1686,7 @@ pub const Runner = struct {
         } else {
             self.active_steer_ctx = .{};
         }
-        if (obs == null and !steer_enabled and self.mega_enabled and all_rows_one and !a8_on) {
+        if (obs == null and !steer_enabled and self.mega_enabled and all_rows_one and !a8_on and self.spotlight == null) {
             if (self.enforce_zero_eager_decode) {
                 const mega_sink = aql_graph.GraphCaptureSink.forMegakernel(.strict_zero_eager);
                 _ = try mega_sink.resolveServeDecodePath(0, abi.HIX2_LFM3_MEGA_MAX_B);
@@ -1635,7 +1696,7 @@ pub const Runner = struct {
         }
 
         const is_decode_step = (obs == null) and all_rows_one and has_decode_ref;
-        const use_graph = (obs == null) and (refs.len == 1 and refs[0].rows == 1) and !a8_on;
+        const use_graph = (obs == null) and (refs.len == 1 and refs[0].rows == 1) and !a8_on and self.spotlight == null;
         const sink_mode: aql_graph.GraphCaptureMode = if (self.enforce_zero_eager_decode)
             .strict_zero_eager
         else

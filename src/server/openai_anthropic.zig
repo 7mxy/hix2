@@ -18,6 +18,8 @@ pub const RouteKind = enum {
     completions,
     chat_completions,
     anthropic_messages,
+    spotlight_probe,
+    spotlight,
     not_found,
 };
 
@@ -90,6 +92,8 @@ pub fn matchRoute(method: []const u8, target: []const u8) RouteKind {
     if (std.mem.eql(u8, method, "POST") and std.mem.eql(u8, path, "/v1/completions")) return .completions;
     if (std.mem.eql(u8, method, "POST") and std.mem.eql(u8, path, "/v1/chat/completions")) return .chat_completions;
     if (std.mem.eql(u8, method, "POST") and std.mem.eql(u8, path, "/v1/messages")) return .anthropic_messages;
+    if (std.mem.eql(u8, method, "GET") and std.mem.eql(u8, path, "/v1/spotlight")) return .spotlight_probe;
+    if (std.mem.eql(u8, method, "POST") and std.mem.eql(u8, path, "/v1/spotlight")) return .spotlight;
     return .not_found;
 }
 
@@ -526,7 +530,7 @@ pub fn parseApiRequestWithOpts(
 
     var sampling = SamplingParams{ .seed = 0x1234_5678_9ABC_DEF0 };
     var include_usage = false;
-    if (route == .health or route == .models or route == .metrics or route == .debug_profile or route == .not_found or body.len == 0) {
+    if (route == .health or route == .models or route == .metrics or route == .debug_profile or route == .spotlight_probe or route == .spotlight or route == .not_found or body.len == 0) {
         return .{
             .allocator = allocator,
             .route = route,

@@ -804,6 +804,8 @@ fn buildAllHipModulesForArch(
         .{ .name = "hix2_lfm3_decode_mega_b1_f16", .max_vgprs = "128", .forbid_insns = &.{"flat_load_|flat_store_"}, .require_insns = &.{DOT2_F16} },
         .{ .name = "hix2_lfm3_decode_mega_b4_f16", .max_vgprs = "128", .forbid_insns = &.{"flat_load_|flat_store_"}, .require_insns = &.{DOT2_F16} },
         .{ .name = "hix2_lfm3_decode_mega_batch_f16", .max_vgprs = "128", .forbid_insns = &.{"flat_load_|flat_store_"}, .require_insns = &.{DOT2_F16} },
+        .{ .name = "hix2_lfm3_spotlight_lse_f16", .max_vgprs = "48", .forbid_insns = &.{"flat_load_|flat_store_"}, .require_insns = &.{DOT2_F16} },
+        .{ .name = "hix2_lfm3_spotlight_accum_f16", .max_vgprs = "64", .forbid_insns = &.{"flat_load_|flat_store_"}, .require_insns = &.{DOT2_F16} },
     });
 
     _ = buildHipHsacoModule(b, kir_exe, llvm_bin, rocm_path, gpu_arch, multi_arch, "kernels/hip/glimmer/glimmer_ops.hip", "glimmer_ops", isa_audit_step, &.{
@@ -962,6 +964,8 @@ fn buildAllHipModulesForArch(
         .{ .name = "hix2_qwen4_qsa_attn_prefill_bm16_p1_f16", .max_vgprs = if (is_rdna3) "256" else "128", .require_insns = &.{if (is_rdna3) WMMA_F16 else DOT2_F16}, .forbid_insns = &.{"flat_load_|flat_store_"} },
         .{ .name = "hix2_qwen4_qsa_attn_prefill_bm16_p1_split_f16", .max_vgprs = if (is_rdna3) "256" else "128", .require_insns = &.{if (is_rdna3) WMMA_F16 else DOT2_F16}, .forbid_insns = &.{"flat_load_|flat_store_"} },
         .{ .name = "hix2_qwen4_qsa_attn_reduce_f16", .max_vgprs = "48", .forbid_insns = &.{"flat_load_|flat_store_"} },
+        .{ .name = "hix2_qwen4_spotlight_lse_f16", .max_vgprs = "64", .forbid_insns = &.{"flat_load_|flat_store_"}, .require_insns = &.{DOT2_F16} },
+        .{ .name = "hix2_qwen4_spotlight_accum_f16", .max_vgprs = "80", .forbid_insns = &.{"flat_load_|flat_store_"}, .require_insns = &.{DOT2_F16} },
     });
 
     _ = buildHipHsacoModule(b, kir_exe, llvm_bin, rocm_path, gpu_arch, multi_arch, "kernels/hip/qwen4/qwen4_qsa_ws.hip", "qwen4_qsa_ws", isa_audit_step, &.{
@@ -2340,6 +2344,20 @@ pub fn build(b: *std.Build) void {
             },
         }),
     });
+    const spotlight_tests = b.addTest(.{
+        .root_module = b.createModule(.{
+            .root_source_file = b.path("src/spotlight_test.zig"),
+            .target = b.graph.host,
+            .optimize = optimize,
+            .link_libc = true,
+            .imports = &.{
+                .{ .name = "abi", .module = abi_mod },
+                .{ .name = "util", .module = util_mod },
+            },
+        }),
+    });
+    const test_spotlight_step = b.step("test-spotlight", "Run Spotlight unit tests on host");
+    test_spotlight_step.dependOn(&b.addRunArtifact(spotlight_tests).step);
     const check_isa_tests = b.addSystemCommand(&.{ "python3", "kernels/test_check_isa.py" });
     test_step.dependOn(&check_isa_tests.step);
     test_step.dependOn(&kir_verify_graph.step);
@@ -2371,4 +2389,5 @@ pub fn build(b: *std.Build) void {
     test_step.dependOn(&b.addRunArtifact(step_pipeline_tests).step);
     test_step.dependOn(&b.addRunArtifact(wait_queue_tests).step);
     test_step.dependOn(&b.addRunArtifact(spec_tests).step);
+    test_step.dependOn(&b.addRunArtifact(spotlight_tests).step);
 }

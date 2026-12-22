@@ -13,6 +13,7 @@ const mm = @import("multimodal_decode.zig");
 const vcn = @import("../hal/vcn.zig");
 const prof_mod = @import("../sched/prof.zig");
 const telemetry = @import("../gpu/telemetry.zig");
+const spotlight_mod = @import("spotlight.zig");
 
 pub const DEFAULT_IMAGE_TOKEN_ID: u32 = 200_054;
 
@@ -114,6 +115,11 @@ const EngineCmd = union(enum) {
         eos_id: ?u32,
     },
     cancel: u64,
+    spotlight: struct {
+        conn_idx: usize,
+        conn_gen: u32,
+        pending: *spotlight_mod.PendingSpotlight,
+    },
 };
 
 const EngineEvent = union(enum) {
@@ -128,6 +134,21 @@ const EngineEvent = union(enum) {
         err: anyerror,
     },
     delta: backend_mod.TokenDelta,
+    spotlight_done: struct {
+        conn_idx: usize,
+        conn_gen: u32,
+        json_body: []u8,
+        keep_alive: bool,
+        req_id_str: [24]u8,
+        req_id_len: usize,
+    },
+    spotlight_err: struct {
+        conn_idx: usize,
+        conn_gen: u32,
+        err: anyerror,
+        req_id_str: [24]u8,
+        req_id_len: usize,
+    },
 };
 
 const ConnState = struct {
@@ -169,6 +190,8 @@ pub const HttpParseResult = struct {
     method: []const u8 = "",
     target: []const u8 = "",
     body: []const u8 = "",
+    content_type: []const u8 = "",
+    content_encoding: spotlight_mod.ContentEncoding = .identity,
     total_consumed: usize = 0,
     expected_total_bytes: usize = 0,
     keep_alive: bool = true,
@@ -196,19 +219,31 @@ pub fn parseHttpRequestWithLimits(buf: []const u8, max_header_bytes: usize, max_
     const target = rest[0..sp2];
     if (method.len == 0 or target.len == 0) return error.MalformedHttp;
 
+    const q_off = std.mem.indexOfScalar(u8, target, '?') orelse target.len;
+    const is_spotlight_post = std.mem.eql(u8, method, "POST") and std.mem.eql(u8, target[0..q_off], "/v1/spotlight");
+
     var content_len: usize = 0;
     var keep_alive = true;
+    var content_type: []const u8 = "";
+    var content_encoding: spotlight_mod.ContentEncoding = .identity;
     var it = std.mem.splitSequence(u8, hdr[first_eol..], "\r\n");
     while (it.next()) |line| {
         if (line.len == 0) continue;
         if (std.ascii.startsWithIgnoreCase(line, "content-length:")) {
             const val = std.mem.trim(u8, line["content-length:".len..], " \t");
             const parsed_cl = std.fmt.parseInt(usize, val, 10) catch return error.MalformedHttp;
+            if (is_spotlight_post and parsed_cl > @min(max_body_bytes, spotlight_mod.MAX_SPOTLIGHT_BODY_BYTES)) {
+                return error.SpotlightPayloadTooLarge;
+            }
             if (parsed_cl > max_body_bytes) return error.PayloadTooLarge;
             content_len = parsed_cl;
         } else if (std.ascii.startsWithIgnoreCase(line, "connection:")) {
             const val = std.mem.trim(u8, line["connection:".len..], " \t");
             if (std.ascii.eqlIgnoreCase(val, "close")) keep_alive = false;
+        } else if (std.ascii.startsWithIgnoreCase(line, "content-type:")) {
+            content_type = std.mem.trim(u8, line["content-type:".len..], " \t");
+        } else if (std.ascii.startsWithIgnoreCase(line, "content-encoding:")) {
+            content_encoding = spotlight_mod.ContentEncoding.fromHeaderValue(line["content-encoding:".len..]);
         }
     }
 
@@ -226,6 +261,8 @@ pub fn parseHttpRequestWithLimits(buf: []const u8, max_header_bytes: usize, max_
         .method = method,
         .target = target,
         .body = buf[body_start..][0..content_len],
+        .content_type = content_type,
+        .content_encoding = content_encoding,
         .total_consumed = expected_total,
         .expected_total_bytes = expected_total,
         .keep_alive = keep_alive,
@@ -248,6 +285,28 @@ fn formatHttpResponse(
 
 fn formatHttpJsonResponse(allocator: std.mem.Allocator, status_line: []const u8, body: []const u8, keep_alive: bool) ![]u8 {
     return formatHttpResponse(allocator, status_line, "application/json", body, keep_alive);
+}
+
+fn formatStencilHttpResponse(
+    allocator: std.mem.Allocator,
+    status_line: []const u8,
+    body: []const u8,
+    keep_alive: bool,
+    req_id: []const u8,
+    include_cost: bool,
+) ![]u8 {
+    if (include_cost) {
+        return try std.fmt.allocPrint(
+            allocator,
+            "HTTP/1.1 {s}\r\nContent-Type: application/json\r\nStencil-Cost-Usd: 0\r\nX-Request-Id: {s}\r\nContent-Length: {d}\r\nConnection: {s}\r\n\r\n{s}",
+            .{ status_line, req_id, body.len, if (keep_alive) "keep-alive" else "close", body },
+        );
+    }
+    return try std.fmt.allocPrint(
+        allocator,
+        "HTTP/1.1 {s}\r\nContent-Type: application/json\r\nX-Request-Id: {s}\r\nContent-Length: {d}\r\nConnection: {s}\r\n\r\n{s}",
+        .{ status_line, req_id, body.len, if (keep_alive) "keep-alive" else "close", body },
+    );
 }
 
 const HTTP_SSE_HEADER =
@@ -301,7 +360,7 @@ fn readFdSome(fd: Fd, buf: []u8) isize {
     if (comptime is_linux) {
         const rc = linux.read(fd, buf.ptr, buf.len);
         const err = linux.errno(rc);
-        if (err != .SUCCESS) return -@as(isize, @intFromEnum(err));
+        if (err != .SUCCESS) return -@as(isize, @backingInt(err));
         return @intCast(rc);
     } else {
         return std.c.read(fd, buf.ptr, buf.len);
@@ -346,6 +405,7 @@ pub const IoUringHttpServer = struct {
     http_err_413: u64 = 0,
     http_err_422: u64 = 0,
     http_err_500: u64 = 0,
+    spotlight_req_seq: u64 = 0,
     prof: ?*prof_mod.ProfSession = null,
     telemetry_sampler: ?*telemetry.GpuTelemetrySampler = null,
 
@@ -499,11 +559,13 @@ pub const IoUringHttpServer = struct {
                     if (ec.images.len > 0) self.allocator.free(ec.images);
                 },
                 .cancel => {},
+                .spotlight => |sp| sp.pending.destroy(),
             }
         }
         self.inbox.deinit(self.allocator);
         for (self.outbox.items) |ev| switch (ev) {
             .delta => |d| if (d.audio) |a| self.allocator.free(a),
+            .spotlight_done => |sd| self.allocator.free(sd.json_body),
             else => {},
         };
         self.outbox.deinit(self.allocator);
@@ -612,7 +674,7 @@ pub const IoUringHttpServer = struct {
                 self.beginCloseConn(ci);
                 continue;
             };
-            if (!c.stream and c.in_use and !c.closing and !c.close_after_send and c.req_id == 0) {
+            if (!c.stream and c.in_use and !c.closing and !c.close_after_send and c.req_id == 0 and !c.enqueue_pending) {
                 if (c.rx_len > 0) {
                     self.processConnRxBytes(ci, 0);
                 } else {
@@ -807,11 +869,94 @@ pub const IoUringHttpServer = struct {
         self.beginCloseConn(idx);
     }
 
-    fn handleApiError(self: *IoUringHttpServer, idx: usize, err: anyerror) void {
+    fn nextSpotlightReqId(self: *IoUringHttpServer, buf: *[24]u8) usize {
+        self.spotlight_req_seq += 1;
+        const s = std.fmt.bufPrint(buf, "sp-{x:0>12}", .{self.spotlight_req_seq}) catch "sp-0";
+        return s.len;
+    }
+
+    fn sendSpotlightError(
+        self: *IoUringHttpServer,
+        idx: usize,
+        status_line: []const u8,
+        code: []const u8,
+        message: []const u8,
+        req_id_opt: ?[]const u8,
+    ) void {
+        var c = &self.conns[idx];
+        var tmp_buf: [24]u8 = undefined;
+        const req_id = req_id_opt orelse blk: {
+            const n = self.nextSpotlightReqId(&tmp_buf);
+            break :blk tmp_buf[0..n];
+        };
+        const body = spotlight_mod.formatStencilErrorJson(self.allocator, code, message) catch {
+            self.beginCloseConn(idx);
+            return;
+        };
+        defer self.allocator.free(body);
+        const resp = formatStencilHttpResponse(self.allocator, status_line, body, false, req_id, false) catch {
+            self.beginCloseConn(idx);
+            return;
+        };
+        defer self.allocator.free(resp);
+        c.tx_pending.appendSlice(self.allocator, resp) catch {
+            self.beginCloseConn(idx);
+            return;
+        };
+        c.close_after_send = true;
+        self.armSend(idx) catch self.beginCloseConn(idx);
+    }
+
+    fn handleSpotlightError(self: *IoUringHttpServer, idx: usize, err: anyerror, req_id_opt: ?[]const u8) void {
         switch (err) {
-            error.InvalidJsonBody, error.InvalidPrompt, error.InvalidPromptLength, error.InvalidArgs => {
+            error.SpotlightPayloadTooLarge => {
+                self.http_err_413 += 1;
+                self.sendSpotlightError(idx, "413 Payload Too Large", "payload_too_large", "spotlight request body exceeds 32 MiB limit", req_id_opt);
+            },
+            error.UnsupportedMediaType => {
+                self.http_err_400 += 1;
+                self.sendSpotlightError(idx, "415 Unsupported Media Type", "unsupported_media_type", "Content-Type must be application/json", req_id_opt);
+            },
+            error.UnsupportedContentEncoding => {
+                self.http_err_400 += 1;
+                self.sendSpotlightError(idx, "415 Unsupported Media Type", "unsupported_encoding", "supported Content-Encoding values are identity, zstd, gzip", req_id_opt);
+            },
+            error.InvalidCompressedBody => {
+                self.http_err_400 += 1;
+                self.sendSpotlightError(idx, "400 Bad Request", "invalid_compression", "failed to decompress compressed spotlight payload", req_id_opt);
+            },
+            error.InvalidJsonBody, error.InvalidSpotlightRequest, error.SequenceTooLong, error.EmptyContextTokens, error.EmptyQueryTokens => {
+                self.http_err_400 += 1;
+                self.sendSpotlightError(idx, "400 Bad Request", "invalid_request", "invalid spotlight request JSON or sequence length", req_id_opt);
+            },
+            error.SpotlightNotSupported => {
+                self.sendSpotlightError(idx, "501 Not Implemented", "spotlight_not_supported", "spotlight scoring is not supported by this model architecture", req_id_opt);
+            },
+            error.EngineBusy => {
+                self.sendSpotlightError(idx, "503 Service Unavailable", "engine_busy", "engine has active generation requests; retry when idle", req_id_opt);
+            },
+            else => {
+                self.http_err_500 += 1;
+                self.sendSpotlightError(idx, "500 Internal Server Error", "internal_error", @errorName(err), req_id_opt);
+            },
+        }
+    }
+
+    fn handleApiError(self: *IoUringHttpServer, idx: usize, err: anyerror) void {
+        if (self.conns[idx].route == .spotlight) {
+            self.handleSpotlightError(idx, err, null);
+            return;
+        }
+        switch (err) {
+            error.InvalidJsonBody, error.InvalidPrompt, error.InvalidPromptLength, error.InvalidArgs, error.InvalidSpotlightRequest, error.EmptyContextTokens, error.EmptyQueryTokens => {
                 self.http_err_400 += 1;
                 self.sendErrorResponse(idx, "400 Bad Request", "invalid_request_error", "invalid request JSON or prompt");
+            },
+            error.SpotlightNotSupported => {
+                self.sendErrorResponse(idx, "501 Not Implemented", "not_implemented_error", "spotlight scoring is not supported by this model architecture");
+            },
+            error.EngineBusy => {
+                self.sendErrorResponse(idx, "503 Service Unavailable", "engine_busy", "engine has active generation requests; retry when idle");
             },
             error.UnsupportedMediaType,
             error.InvalidDataUri,
@@ -935,6 +1080,7 @@ pub const IoUringHttpServer = struct {
 
     fn handleCompleteRequest(self: *IoUringHttpServer, idx: usize, parsed: HttpParseResult) !void {
         var c = &self.conns[idx];
+        c.route = .not_found;
         var req = try api.parseApiRequestWithOpts(
             self.allocator,
             parsed.method,
@@ -947,7 +1093,7 @@ pub const IoUringHttpServer = struct {
                 .supports_vision = self.model_info.supports_vision,
             },
         );
-        errdefer req.deinit();
+        defer req.deinit();
 
         switch (req.route) {
             .health => {
@@ -957,7 +1103,6 @@ pub const IoUringHttpServer = struct {
                 defer self.allocator.free(resp);
                 try c.tx_pending.appendSlice(self.allocator, resp);
                 c.close_after_send = !parsed.keep_alive;
-                req.deinit();
                 try self.armSend(idx);
             },
             .models => {
@@ -974,7 +1119,6 @@ pub const IoUringHttpServer = struct {
                 defer self.allocator.free(resp);
                 try c.tx_pending.appendSlice(self.allocator, resp);
                 c.close_after_send = !parsed.keep_alive;
-                req.deinit();
                 try self.armSend(idx);
             },
             .metrics => {
@@ -1009,11 +1153,9 @@ pub const IoUringHttpServer = struct {
                 defer self.allocator.free(resp);
                 try c.tx_pending.appendSlice(self.allocator, resp);
                 c.close_after_send = !parsed.keep_alive;
-                req.deinit();
                 try self.armSend(idx);
             },
             .debug_profile => {
-                req.deinit();
                 if (try self.engine.formatProfileJson(self.allocator)) |prof_json| {
                     defer self.allocator.free(prof_json);
                     const resp = try formatHttpJsonResponse(self.allocator, "200 OK", prof_json, parsed.keep_alive);
@@ -1037,8 +1179,126 @@ pub const IoUringHttpServer = struct {
                 defer self.allocator.free(resp);
                 try c.tx_pending.appendSlice(self.allocator, resp);
                 c.close_after_send = true;
-                req.deinit();
                 try self.armSend(idx);
+            },
+            .spotlight_probe => {
+                if (!self.engine.supportsSpotlight()) {
+                    c.route = .spotlight;
+                    var req_id_buf: [24]u8 = undefined;
+                    const req_id_len = self.nextSpotlightReqId(&req_id_buf);
+                    self.handleSpotlightError(idx, error.SpotlightNotSupported, req_id_buf[0..req_id_len]);
+                    return;
+                }
+                const resp = try std.fmt.allocPrint(
+                    self.allocator,
+                    "HTTP/1.1 204 No Content\r\nContent-Length: 0\r\nConnection: {s}\r\n\r\n",
+                    .{if (parsed.keep_alive) "keep-alive" else "close"},
+                );
+                defer self.allocator.free(resp);
+                try c.tx_pending.appendSlice(self.allocator, resp);
+                c.close_after_send = !parsed.keep_alive;
+                try self.armSend(idx);
+            },
+            .spotlight => {
+                c.route = .spotlight;
+                var req_id_buf: [24]u8 = undefined;
+                const req_id_len = self.nextSpotlightReqId(&req_id_buf);
+                const req_id = req_id_buf[0..req_id_len];
+
+                if (parsed.body.len > spotlight_mod.MAX_SPOTLIGHT_BODY_BYTES) {
+                    self.handleSpotlightError(idx, error.SpotlightPayloadTooLarge, req_id);
+                    return;
+                }
+                if (parsed.content_type.len > 0 and !std.ascii.startsWithIgnoreCase(parsed.content_type, "application/json")) {
+                    self.handleSpotlightError(idx, error.UnsupportedMediaType, req_id);
+                    return;
+                }
+                if (!self.engine.supportsSpotlight()) {
+                    self.handleSpotlightError(idx, error.SpotlightNotSupported, req_id);
+                    return;
+                }
+
+                var decoded = spotlight_mod.decodeSpotlightBody(self.allocator, parsed.body, parsed.content_encoding) catch |err| {
+                    self.handleSpotlightError(idx, err, req_id);
+                    return;
+                };
+                defer decoded.deinit(self.allocator);
+
+                const max_items = @min(spotlight_mod.MAX_SPOTLIGHT_ITEMS, self.model_info.max_seq_len);
+                var sp_req = spotlight_mod.parseSpotlightRequestWithMaxItems(
+                    self.allocator,
+                    decoded.slice,
+                    self.served_model_name,
+                    max_items,
+                ) catch |err| {
+                    self.handleSpotlightError(idx, err, req_id);
+                    return;
+                };
+                var free_sp_req = true;
+                defer if (free_sp_req) sp_req.deinit();
+
+                var built = spotlight_mod.buildSpotlightPromptWithMaxSeqLen(
+                    self.allocator,
+                    self.tok,
+                    &sp_req,
+                    spotlight_mod.PromptTemplate.fromAny(self.chat_template),
+                    self.model_info.max_seq_len,
+                ) catch |err| {
+                    self.handleSpotlightError(idx, err, req_id);
+                    return;
+                };
+                var free_built = true;
+                defer if (free_built) built.deinit();
+
+                if (self.worker_active) {
+                    const pending = try self.allocator.create(spotlight_mod.PendingSpotlight);
+                    errdefer self.allocator.destroy(pending);
+                    pending.* = .{
+                        .allocator = self.allocator,
+                        .req = sp_req,
+                        .built = built,
+                        .keep_alive = parsed.keep_alive,
+                        .req_id_str = req_id_buf,
+                        .req_id_len = req_id_len,
+                    };
+                    c.stream = false;
+                    c.enqueue_pending = true;
+                    self.io_mu.lock();
+                    self.inbox.append(self.allocator, .{ .spotlight = .{
+                        .conn_idx = idx,
+                        .conn_gen = c.gen,
+                        .pending = pending,
+                    } }) catch |err| {
+                        self.io_mu.unlock();
+                        c.enqueue_pending = false;
+                        return err;
+                    };
+                    self.io_mu.unlock();
+                    free_sp_req = false;
+                    free_built = false;
+                    self.worker_event.notify();
+                } else {
+                    var sp_res = self.engine.spotlightScore(self.allocator, .{
+                        .prefix_tokens = built.prefix_ids,
+                        .ctx_tok_start = built.ctx_tok_start,
+                        .ctx_tok_end = built.ctx_tok_end,
+                        .queries = built.query_slices,
+                        .heads = sp_req.heads,
+                        .thinking = sp_req.thinking,
+                        .per_head = sp_req.per_head,
+                    }) catch |err| {
+                        self.handleSpotlightError(idx, err, req_id);
+                        return;
+                    };
+                    defer sp_res.deinit(self.allocator);
+                    const json_body = try spotlight_mod.formatSpotlightResponseJson(self.allocator, &sp_req, &built, &sp_res);
+                    defer self.allocator.free(json_body);
+                    const resp = try formatStencilHttpResponse(self.allocator, "200 OK", json_body, parsed.keep_alive, req_id, true);
+                    defer self.allocator.free(resp);
+                    try c.tx_pending.appendSlice(self.allocator, resp);
+                    c.close_after_send = !parsed.keep_alive;
+                    try self.armSend(idx);
+                }
             },
             .completions, .chat_completions, .anthropic_messages => {
                 const prompt_ids = try self.encodePromptTokens(req.prompt_text, req.images);
@@ -1293,6 +1553,30 @@ pub const IoUringHttpServer = struct {
                 .delta => |d| {
                     try self.processSingleDelta(d);
                 },
+                .spotlight_done => |sd| {
+                    defer self.allocator.free(sd.json_body);
+                    if (sd.conn_idx < self.conns.len) {
+                        var c = &self.conns[sd.conn_idx];
+                        if (c.in_use and !c.closing and c.gen == sd.conn_gen) {
+                            c.enqueue_pending = false;
+                            const req_id = sd.req_id_str[0..sd.req_id_len];
+                            const resp = try formatStencilHttpResponse(self.allocator, "200 OK", sd.json_body, sd.keep_alive, req_id, true);
+                            defer self.allocator.free(resp);
+                            try c.tx_pending.appendSlice(self.allocator, resp);
+                            c.close_after_send = !sd.keep_alive;
+                            try self.markDirty(sd.conn_idx);
+                        }
+                    }
+                },
+                .spotlight_err => |se| {
+                    if (se.conn_idx < self.conns.len) {
+                        var c = &self.conns[se.conn_idx];
+                        if (c.in_use and !c.closing and c.gen == se.conn_gen) {
+                            c.enqueue_pending = false;
+                            self.handleSpotlightError(se.conn_idx, se.err, se.req_id_str[0..se.req_id_len]);
+                        }
+                    }
+                },
             }
         }
     }
@@ -1308,6 +1592,7 @@ pub const IoUringHttpServer = struct {
                         if (ec.images.len > 0) self.allocator.free(ec.images);
                     },
                     .cancel => {},
+                    .spotlight => |sp| sp.pending.destroy(),
                 }
             }
             local_cmds.deinit(self.allocator);
@@ -1316,6 +1601,7 @@ pub const IoUringHttpServer = struct {
         defer {
             for (local_events.items) |ev| switch (ev) {
                 .delta => |d| if (d.audio) |a| self.allocator.free(a),
+                .spotlight_done => |sd| self.allocator.free(sd.json_body),
                 else => {},
             };
             local_events.deinit(self.allocator);
@@ -1351,6 +1637,71 @@ pub const IoUringHttpServer = struct {
                             } }) catch {};
                         }
                     },
+                    .spotlight => |sp| {
+                        defer sp.pending.destroy();
+                        if (self.engine.spotlightScore(self.allocator, .{
+                            .prefix_tokens = sp.pending.built.prefix_ids,
+                            .ctx_tok_start = sp.pending.built.ctx_tok_start,
+                            .ctx_tok_end = sp.pending.built.ctx_tok_end,
+                            .queries = sp.pending.built.query_slices,
+                            .heads = sp.pending.req.heads,
+                            .thinking = sp.pending.req.thinking,
+                            .per_head = sp.pending.req.per_head,
+                        })) |sp_res_val| {
+                            var sp_res = sp_res_val;
+                            defer sp_res.deinit(self.allocator);
+                            if (spotlight_mod.formatSpotlightResponseJson(
+                                self.allocator,
+                                &sp.pending.req,
+                                &sp.pending.built,
+                                &sp_res,
+                            )) |json_body| {
+                                local_events.append(self.allocator, .{ .spotlight_done = .{
+                                    .conn_idx = sp.conn_idx,
+                                    .conn_gen = sp.conn_gen,
+                                    .json_body = json_body,
+                                    .keep_alive = sp.pending.keep_alive,
+                                    .req_id_str = sp.pending.req_id_str,
+                                    .req_id_len = sp.pending.req_id_len,
+                                } }) catch |err| {
+                                    self.allocator.free(json_body);
+                                    self.io_mu.lock();
+                                    self.worker_err = err;
+                                    self.io_mu.unlock();
+                                    self.notifyHttpLoop();
+                                    return;
+                                };
+                            } else |err| {
+                                local_events.append(self.allocator, .{ .spotlight_err = .{
+                                    .conn_idx = sp.conn_idx,
+                                    .conn_gen = sp.conn_gen,
+                                    .err = err,
+                                    .req_id_str = sp.pending.req_id_str,
+                                    .req_id_len = sp.pending.req_id_len,
+                                } }) catch |append_err| {
+                                    self.io_mu.lock();
+                                    self.worker_err = append_err;
+                                    self.io_mu.unlock();
+                                    self.notifyHttpLoop();
+                                    return;
+                                };
+                            }
+                        } else |err| {
+                            local_events.append(self.allocator, .{ .spotlight_err = .{
+                                .conn_idx = sp.conn_idx,
+                                .conn_gen = sp.conn_gen,
+                                .err = err,
+                                .req_id_str = sp.pending.req_id_str,
+                                .req_id_len = sp.pending.req_id_len,
+                            } }) catch |append_err| {
+                                self.io_mu.lock();
+                                self.worker_err = append_err;
+                                self.io_mu.unlock();
+                                self.notifyHttpLoop();
+                                return;
+                            };
+                        }
+                    },
                 }
             }
             local_cmds.clearRetainingCapacity();
@@ -1384,7 +1735,16 @@ pub const IoUringHttpServer = struct {
             self.io_mu.lock();
             self.metrics_cache = snap;
             if (had_events) {
-                self.outbox.appendSlice(self.allocator, local_events.items) catch {};
+                self.outbox.appendSlice(self.allocator, local_events.items) catch |err| {
+                    for (local_events.items) |ev| switch (ev) {
+                        .spotlight_done => |sd| self.allocator.free(sd.json_body),
+                        else => {},
+                    };
+                    self.worker_err = err;
+                    self.io_mu.unlock();
+                    self.notifyHttpLoop();
+                    return;
+                };
             }
             const more_inbox = (self.inbox.items.len > 0);
             self.io_mu.unlock();
@@ -1447,6 +1807,10 @@ pub const IoUringHttpServer = struct {
         while (c.in_use and !c.closing and !c.close_after_send and c.req_id == 0 and !c.enqueue_pending and c.rx_len > 0) {
             const pr = parseHttpRequestWithLimits(c.rx_buf[0..c.rx_len], self.max_header_bytes, self.max_body_bytes) catch |err| {
                 switch (err) {
+                    error.SpotlightPayloadTooLarge => {
+                        self.http_err_413 += 1;
+                        self.sendSpotlightError(ci, "413 Payload Too Large", "payload_too_large", "spotlight request body exceeds 32 MiB limit", null);
+                    },
                     error.PayloadTooLarge => {
                         self.http_err_413 += 1;
                         self.sendErrorResponse(ci, "413 Content Too Large", "payload_too_large", "request body exceeds configured limit");
@@ -2422,4 +2786,246 @@ test "IoUringHttpServer serves GPU telemetry on GET /metrics when sampler is att
     try srv.run(&stop_flag);
     thr.join();
     try std.testing.expect(ctx.ok.load(.acquire));
+}
+
+test "io_uring http server GET /v1/spotlight 204, Stencil POST, zstd encoding, and 501 fallback" {
+    const allocator = std.testing.allocator;
+    const MockSpotlightEngine = struct {
+        pub fn enqueue(_: *@This(), _: []const u32, _: []mm.DecodedImage, _: api.SamplingParams, _: ?u32) !u64 {
+            return 1;
+        }
+        pub fn cancelRequest(_: *@This(), _: u64) bool {
+            return false;
+        }
+        pub fn step(_: *@This()) !bool {
+            return false;
+        }
+        pub fn takeDeltas(_: *@This(), alloc: std.mem.Allocator) ![]backend_mod.TokenDelta {
+            return alloc.alloc(backend_mod.TokenDelta, 0);
+        }
+        pub fn hasActiveWork(_: *const @This()) bool {
+            return false;
+        }
+        pub fn snapshotMetrics(_: *const @This()) api.EngineMetricsSnapshot {
+            return .{};
+        }
+        pub fn modelInfo(_: *const @This()) backend_mod.ModelInfo {
+            return .{ .chat_template = .chatml };
+        }
+        pub fn clearRadixCache(_: *@This()) void {}
+        pub fn spotlightScore(_: *@This(), alloc: std.mem.Allocator, req: backend_mod.SpotlightRequest) !backend_mod.SpotlightResult {
+            // Brief deterministic delay when probe starts with "~" to verify pipelined HTTP/1.1 serialization.
+            if (req.queries.len > 0 and req.queries[0].probe_start < req.queries[0].tokens.len and
+                req.queries[0].tokens[req.queries[0].probe_start] == '~')
+            {
+                util.common.nanosleepNs(20_000_000);
+            }
+            const n_ctx = req.ctx_tok_end - req.ctx_tok_start;
+            const q_scores = try alloc.alloc(backend_mod.SpotlightQueryScores, req.queries.len);
+            var q_done: usize = 0;
+            errdefer {
+                for (q_scores[0..q_done]) |qs| alloc.free(qs.token_scores);
+                alloc.free(q_scores);
+            }
+            for (req.queries, 0..) |q_item, qi| {
+                const scores = try alloc.alloc(f32, n_ctx);
+                // Look for any byte matching 'X' or 'n' depending on first probe char for test clarity.
+                const needle: u8 = if (q_item.probe_start < q_item.tokens.len) @intCast(q_item.tokens[q_item.probe_start] & 0xFF) else 'X';
+                for (scores, 0..) |*s, i| {
+                    const tok_byte: u8 = @intCast(req.prefix_tokens[req.ctx_tok_start + i] & 0xFF);
+                    s.* = if (tok_byte == needle) 0.9 else 0.01;
+                }
+                q_scores[qi] = .{ .token_scores = scores };
+                q_done += 1;
+            }
+            return .{ .query_scores = q_scores };
+        }
+    };
+    var eng = MockSpotlightEngine{};
+    const backend = backend_mod.EngineBackend.from(MockSpotlightEngine, &eng);
+    var srv = IoUringHttpServer.initWithConfig(allocator, .{ 127, 0, 0, 1 }, 0, backend, null, .{
+        .served_model_name = "mock-spotlight",
+        .chat_template = .chatml,
+    }) catch |err| switch (err) {
+        error.PermissionDenied, error.SystemOutdated => return,
+        else => return err,
+    };
+    defer srv.deinit();
+
+    const ClientCtx = struct {
+        port: u16,
+        stop_flag: *std.atomic.Value(bool),
+        ok: std.atomic.Value(bool) = .init(false),
+        fn run(c: *@This()) void {
+            defer c.stop_flag.store(true, .release);
+            const alloc = std.heap.page_allocator;
+
+            // 1. GET /v1/spotlight -> 204 No Content
+            const probe_resp = tcpExchange(alloc, c.port, "GET /v1/spotlight HTTP/1.1\r\nHost: localhost\r\nConnection: close\r\n\r\n", "HTTP/1.1 204 No Content") catch return;
+            defer alloc.free(probe_resp);
+
+            // 2. Canonical Stencil POST /v1/spotlight with 2 questions + state + source
+            const st_body =
+                \\{"model":"whiskers-1.0.0","state":{"task":"t","commands":["rg"],"said":"s","intent":"i"},"source":"f.zig","items":["alpha","X needle","omega"],"questions":{"q1":{"probe":"X"},"q2":{"probe":"alpha"}},"thinking":"low"}
+            ;
+            const st_req = std.fmt.allocPrint(alloc, "POST /v1/spotlight HTTP/1.1\r\nHost: localhost\r\nContent-Type: application/json\r\nContent-Length: {d}\r\nConnection: close\r\n\r\n{s}", .{ st_body.len, st_body }) catch return;
+            defer alloc.free(st_req);
+            const st_resp = tcpExchange(alloc, c.port, st_req, "\"answers\":{") catch return;
+            defer alloc.free(st_resp);
+            if (std.mem.indexOf(u8, st_resp, "Stencil-Cost-Usd: 0") == null) return;
+            if (std.mem.indexOf(u8, st_resp, "X-Request-Id: sp-") == null) return;
+            if (std.mem.indexOf(u8, st_resp, "\"q1\":{\"scores\":[") == null) return;
+            if (std.mem.indexOf(u8, st_resp, "\"q2\":{\"scores\":[") == null) return;
+            if (std.mem.indexOf(u8, st_resp, "\"usage\":{\"input_tokens\":") == null) return;
+
+            // 3. Content-Encoding: zstd Stencil request
+            const zstd_payload = [_]u8{
+                0x28, 0xb5, 0x2f, 0xfd, 0x04, 0x58, 0x05, 0x03, 0x00, 0xa2, 0xc6, 0x15, 0x1a, 0x80, 0xc7, 0x19,
+                0x03, 0xb3, 0x15, 0x51, 0xac, 0x9b, 0x88, 0x76, 0x64, 0x3c, 0x53, 0x05, 0x4d, 0x64, 0x85, 0xe6,
+                0xdf, 0x76, 0x20, 0xc9, 0x40, 0xa6, 0x02, 0xef, 0x86, 0xa5, 0x71, 0xc2, 0xd2, 0x64, 0x29, 0x6a,
+                0x9f, 0xf7, 0xc6, 0x73, 0xc0, 0x18, 0x65, 0x87, 0x1b, 0xcb, 0x0e, 0xdf, 0xc5, 0xb4, 0x6d, 0x16,
+                0x96, 0x8f, 0x60, 0x95, 0x4d, 0x87, 0x4c, 0x48, 0xe6, 0xfa, 0x7c, 0x20, 0x25, 0x1d, 0x07, 0xf0,
+                0x55, 0xd9, 0xf4, 0x73, 0x41, 0x14, 0x84, 0x01, 0x58, 0x26, 0x93, 0x55, 0xd4, 0x8c, 0xa7, 0x44,
+                0x98, 0xda, 0x05, 0x01, 0x00, 0x55, 0xcb, 0x54, 0x14, 0x26, 0x05, 0xdb, 0x04,
+            };
+            const z_req = std.fmt.allocPrint(alloc, "POST /v1/spotlight HTTP/1.1\r\nHost: localhost\r\nContent-Type: application/json\r\nContent-Encoding: zstd\r\nContent-Length: {d}\r\nConnection: close\r\n\r\n{s}", .{ zstd_payload.len, zstd_payload }) catch return;
+            defer alloc.free(z_req);
+            const z_resp = tcpExchange(alloc, c.port, z_req, "\"q1\":{\"scores\":[") catch return;
+            defer alloc.free(z_resp);
+
+            // 4. Keep-alive pipelining: POST /v1/spotlight (delayed 20ms) + GET /health in one write
+            // must return the Spotlight 200 OK BEFORE the GET /health 200 OK.
+            const pipe_sp_body =
+                \\{"model":"whiskers-1.0.0","items":["alpha","~delay target"],"questions":{"q1":{"probe":"~delay"}}}
+            ;
+            const pipe_req = std.fmt.allocPrint(
+                alloc,
+                "POST /v1/spotlight HTTP/1.1\r\nHost: localhost\r\nContent-Type: application/json\r\nContent-Length: {d}\r\n\r\n{s}GET /health HTTP/1.1\r\nHost: localhost\r\nConnection: close\r\n\r\n",
+                .{ pipe_sp_body.len, pipe_sp_body },
+            ) catch return;
+            defer alloc.free(pipe_req);
+            const pipe_resp = tcpExchange(alloc, c.port, pipe_req, "\"status\":\"ok\"") catch return;
+            defer alloc.free(pipe_resp);
+            const sp_pos = std.mem.indexOf(u8, pipe_resp, "\"answers\":{") orelse return;
+            const health_pos = std.mem.indexOf(u8, pipe_resp, "\"status\":\"ok\"") orelse return;
+            if (sp_pos >= health_pos) return;
+
+            // 5. Malformed Stencil JSON -> Stencil 400 error shape
+            const bad_req = "POST /v1/spotlight HTTP/1.1\r\nHost: localhost\r\nContent-Type: application/json\r\nContent-Length: 2\r\nConnection: close\r\n\r\n{}";
+            const bad_resp = tcpExchange(alloc, c.port, bad_req, "{\"error\":\"invalid_request\"") catch return;
+            defer alloc.free(bad_resp);
+
+            c.ok.store(true, .release);
+        }
+    };
+    var stop_flag = std.atomic.Value(bool).init(false);
+    var ctx = ClientCtx{ .port = srv.bound_port, .stop_flag = &stop_flag };
+    const thr = try std.Thread.spawn(.{}, ClientCtx.run, .{&ctx});
+    try srv.run(&stop_flag);
+    thr.join();
+    try std.testing.expect(ctx.ok.load(.acquire));
+
+    // Also verify 501 Not Implemented with Stencil error JSON when engine lacks spotlightScore.
+    const NoSpotlightEngine = struct {
+        pub fn enqueue(_: *@This(), _: []const u32, _: []mm.DecodedImage, _: api.SamplingParams, _: ?u32) !u64 {
+            return 1;
+        }
+        pub fn cancelRequest(_: *@This(), _: u64) bool {
+            return false;
+        }
+        pub fn step(_: *@This()) !bool {
+            return false;
+        }
+        pub fn takeDeltas(_: *@This(), alloc: std.mem.Allocator) ![]backend_mod.TokenDelta {
+            return alloc.alloc(backend_mod.TokenDelta, 0);
+        }
+        pub fn hasActiveWork(_: *const @This()) bool {
+            return false;
+        }
+        pub fn snapshotMetrics(_: *const @This()) api.EngineMetricsSnapshot {
+            return .{};
+        }
+        pub fn modelInfo(_: *const @This()) backend_mod.ModelInfo {
+            return .{};
+        }
+        pub fn clearRadixCache(_: *@This()) void {}
+    };
+    var no_eng = NoSpotlightEngine{};
+    const no_backend = backend_mod.EngineBackend.from(NoSpotlightEngine, &no_eng);
+    var srv2 = IoUringHttpServer.initWithConfig(allocator, .{ 127, 0, 0, 1 }, 0, no_backend, null, .{}) catch |err| switch (err) {
+        error.PermissionDenied, error.SystemOutdated => return,
+        else => return err,
+    };
+    defer srv2.deinit();
+    const Ctx2 = struct {
+        port: u16,
+        stop_flag: *std.atomic.Value(bool),
+        ok: std.atomic.Value(bool) = .init(false),
+        fn run(c: *@This()) void {
+            defer c.stop_flag.store(true, .release);
+            const alloc = std.heap.page_allocator;
+            const probe_resp = tcpExchange(alloc, c.port, "GET /v1/spotlight HTTP/1.1\r\nHost: localhost\r\nConnection: close\r\n\r\n", "HTTP/1.1 501 Not Implemented") catch return;
+            defer alloc.free(probe_resp);
+            if (std.mem.indexOf(u8, probe_resp, "{\"error\":\"spotlight_not_supported\"") == null) return;
+
+            const body = "{\"items\":[\"a\"],\"questions\":{\"q0\":{\"probe\":\"x\"}}}";
+            const raw = std.fmt.allocPrint(alloc, "POST /v1/spotlight HTTP/1.1\r\nHost: localhost\r\nContent-Type: application/json\r\nContent-Length: {d}\r\nConnection: close\r\n\r\n{s}", .{ body.len, body }) catch return;
+            defer alloc.free(raw);
+            const resp = tcpExchange(alloc, c.port, raw, "{\"error\":\"spotlight_not_supported\"") catch return;
+            defer alloc.free(resp);
+            c.ok.store(true, .release);
+        }
+    };
+    var stop2 = std.atomic.Value(bool).init(false);
+    var ctx2 = Ctx2{ .port = srv2.bound_port, .stop_flag = &stop2 };
+    const thr2 = try std.Thread.spawn(.{}, Ctx2.run, .{&ctx2});
+    try srv2.run(&stop2);
+    thr2.join();
+    try std.testing.expect(ctx2.ok.load(.acquire));
+
+    // Verify 501 on GET + POST when engine implements spotlightScore vtable entry
+    // but runtime kernels are absent (supportsSpotlight returns false).
+    const MissingKernelSpotlightEngine = struct {
+        pub fn enqueue(_: *@This(), _: []const u32, _: []mm.DecodedImage, _: api.SamplingParams, _: ?u32) !u64 {
+            return 1;
+        }
+        pub fn cancelRequest(_: *@This(), _: u64) bool {
+            return false;
+        }
+        pub fn step(_: *@This()) !bool {
+            return false;
+        }
+        pub fn takeDeltas(_: *@This(), alloc: std.mem.Allocator) ![]backend_mod.TokenDelta {
+            return alloc.alloc(backend_mod.TokenDelta, 0);
+        }
+        pub fn hasActiveWork(_: *const @This()) bool {
+            return false;
+        }
+        pub fn snapshotMetrics(_: *const @This()) api.EngineMetricsSnapshot {
+            return .{};
+        }
+        pub fn modelInfo(_: *const @This()) backend_mod.ModelInfo {
+            return .{};
+        }
+        pub fn clearRadixCache(_: *@This()) void {}
+        pub fn supportsSpotlight(_: *const @This()) bool {
+            return false;
+        }
+        pub fn spotlightScore(_: *@This(), _: std.mem.Allocator, _: backend_mod.SpotlightRequest) !backend_mod.SpotlightResult {
+            return error.SpotlightNotSupported;
+        }
+    };
+    var mk_eng = MissingKernelSpotlightEngine{};
+    const mk_backend = backend_mod.EngineBackend.from(MissingKernelSpotlightEngine, &mk_eng);
+    var srv3 = IoUringHttpServer.initWithConfig(allocator, .{ 127, 0, 0, 1 }, 0, mk_backend, null, .{}) catch |err| switch (err) {
+        error.PermissionDenied, error.SystemOutdated => return,
+        else => return err,
+    };
+    defer srv3.deinit();
+    var stop3 = std.atomic.Value(bool).init(false);
+    var ctx3 = Ctx2{ .port = srv3.bound_port, .stop_flag = &stop3 };
+    const thr3 = try std.Thread.spawn(.{}, Ctx2.run, .{&ctx3});
+    try srv3.run(&stop3);
+    thr3.join();
+    try std.testing.expect(ctx3.ok.load(.acquire));
 }

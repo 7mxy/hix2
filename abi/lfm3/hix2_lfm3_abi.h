@@ -404,6 +404,25 @@ struct Hix2Lfm3DecodeMegaArgs {
     uint32_t start_pos[HIX2_LFM3_MEGA_MAX_B];
 };
 
+struct Hix2Lfm3SpotlightArgs {
+    uint64_t q_va;
+    uint64_t k_cache_va;
+    uint64_t block_table_va;
+    uint64_t lse_va;
+    uint64_t head_weights_va;
+    uint64_t out_scores_va;
+    uint32_t page_size;
+    uint32_t n_q;
+    uint32_t n_kv;
+    uint32_t head_dim;
+    uint32_t q_m;
+    uint32_t q_pos_start;
+    uint32_t ctx_start;
+    uint32_t ctx_len;
+    float inv_q_total;
+    uint32_t pad;
+};
+
 #ifdef __cplusplus
 }
 #endif

@@ -12,6 +12,12 @@ pub const AddedToken = struct {
     special: bool,
 };
 
+pub const TokenSpan = struct {
+    id: u32,
+    start: u32,
+    end: u32,
+};
+
 pub const BpeTokenizer = struct {
     allocator: std.mem.Allocator,
     arena: std.heap.ArenaAllocator,
@@ -30,6 +36,8 @@ pub const BpeTokenizer = struct {
     single_digit_numbers: bool = false,
     is_tekken: bool = false,
     tekken_num_special: u32 = 0,
+    max_non_ws_tok_bytes: u32 = 1,
+    max_ws_tok_bytes: u32 = 1,
 
     // Precomputed ByteLevel bijection
     byte_to_utf8: [256][4]u8,
@@ -306,6 +314,7 @@ pub const BpeTokenizer = struct {
             }
         }
 
+        self.computeMaxTokenBytes();
         return self;
     }
 
@@ -449,6 +458,52 @@ pub const BpeTokenizer = struct {
                 }
             }
         }
+        self.computeMaxTokenBytes();
+    }
+
+    fn computeMaxTokenBytes(self: *BpeTokenizer) void {
+        var max_non_ws: u32 = 1;
+        var max_ws: u32 = 1;
+        for (self.id_to_bytes, 0..) |b, tid| {
+            if (tid < self.id_is_special.len and self.id_is_special[tid]) continue;
+            if (b.len == 0) continue;
+            var all_ws = true;
+            for (b) |ch| {
+                if (ch != ' ' and ch != '\t' and ch != '\r' and ch != '\n') {
+                    all_ws = false;
+                    break;
+                }
+            }
+            const len_u32: u32 = @intCast(@min(b.len, std.math.maxInt(u32)));
+            if (all_ws) {
+                if (len_u32 > max_ws) max_ws = len_u32;
+            } else {
+                if (len_u32 > max_non_ws) max_non_ws = len_u32;
+            }
+        }
+        self.max_non_ws_tok_bytes = max_non_ws;
+        self.max_ws_tok_bytes = max_ws;
+    }
+
+    const MAX_BOUNDED_CHUNK_BYTES: usize = 64 * 1024;
+
+    fn checkChunkBudget(self: *const BpeTokenizer, chunk: []const u8, out_spans: ?*const SpanSink) !void {
+        const os = out_spans orelse return;
+        const cap = os.max_tokens orelse return;
+        // Hard-cap single pretokenized chunk scratch (7x u32 = 28 B/byte -> <= 1.75 MiB)
+        // regardless of max_token_bytes so adversarial multi-MiB word runs fail before alloc.
+        if (chunk.len > MAX_BOUNDED_CHUNK_BYTES) return error.SequenceTooLong;
+        const rem = cap -| os.list.items.len;
+        var all_ws = true;
+        for (chunk) |ch| {
+            if (ch != ' ' and ch != '\t' and ch != '\r' and ch != '\n') {
+                all_ws = false;
+                break;
+            }
+        }
+        const per_tok: usize = @max(@as(usize, if (all_ws) self.max_ws_tok_bytes else self.max_non_ws_tok_bytes), 1);
+        const max_bytes = std.math.mul(usize, rem, per_tok) catch std.math.maxInt(usize);
+        if (chunk.len > max_bytes) return error.SequenceTooLong;
     }
 
     pub fn deinit(self: *BpeTokenizer) void {
@@ -502,7 +557,7 @@ pub const BpeTokenizer = struct {
         while (pos < text.len) {
             if (self.matchAddedAt(text, pos)) |tok| {
                 if (pos > span_start) {
-                    try self.encodeNormalSpan(allocator, text[span_start..pos], &out);
+                    try self.encodeNormalSpan(allocator, text[span_start..pos], span_start, &out, null);
                 }
                 try out.append(allocator, tok.id);
                 pos += tok.content.len;
@@ -512,14 +567,78 @@ pub const BpeTokenizer = struct {
             }
         }
         if (text.len > span_start) {
-            try self.encodeNormalSpan(allocator, text[span_start..], &out);
+            try self.encodeNormalSpan(allocator, text[span_start..], span_start, &out, null);
         }
         return try out.toOwnedSlice(allocator);
     }
 
-    fn encodeNormalSpan(self: *const BpeTokenizer, allocator: std.mem.Allocator, span: []const u8, out: *std.ArrayList(u32)) !void {
+    const SpanSink = struct {
+        list: std.ArrayList(TokenSpan) = .empty,
+        max_tokens: ?usize = null,
+
+        fn deinit(self: *SpanSink, allocator: std.mem.Allocator) void {
+            self.list.deinit(allocator);
+        }
+
+        fn append(self: *SpanSink, allocator: std.mem.Allocator, span: TokenSpan) !void {
+            if (self.max_tokens) |cap| {
+                if (self.list.items.len >= cap) return error.SequenceTooLong;
+            }
+            try self.list.append(allocator, span);
+        }
+    };
+
+    pub fn encodeWithSpans(self: *const BpeTokenizer, allocator: std.mem.Allocator, text: []const u8, add_bos: bool) ![]TokenSpan {
+        return self.encodeWithSpansBounded(allocator, text, add_bos, null);
+    }
+
+    pub fn encodeWithSpansBounded(
+        self: *const BpeTokenizer,
+        allocator: std.mem.Allocator,
+        text: []const u8,
+        add_bos: bool,
+        max_tokens: ?usize,
+    ) ![]TokenSpan {
+        var out = SpanSink{ .max_tokens = max_tokens };
+        errdefer out.deinit(allocator);
+        if (add_bos) {
+            if (self.bos_id) |bid| try out.append(allocator, .{ .id = bid, .start = 0, .end = 0 });
+        }
+
+        var pos: usize = 0;
+        var span_start: usize = 0;
+        while (pos < text.len) {
+            if (self.matchAddedAt(text, pos)) |tok| {
+                if (pos > span_start) {
+                    try self.encodeNormalSpan(allocator, text[span_start..pos], span_start, null, &out);
+                }
+                try out.append(allocator, .{
+                    .id = tok.id,
+                    .start = @intCast(pos),
+                    .end = @intCast(pos + tok.content.len),
+                });
+                pos += tok.content.len;
+                span_start = pos;
+            } else {
+                pos += 1;
+            }
+        }
+        if (text.len > span_start) {
+            try self.encodeNormalSpan(allocator, text[span_start..], span_start, null, &out);
+        }
+        return try out.list.toOwnedSlice(allocator);
+    }
+
+    fn encodeNormalSpan(
+        self: *const BpeTokenizer,
+        allocator: std.mem.Allocator,
+        span: []const u8,
+        base_offset: usize,
+        out: ?*std.ArrayList(u32),
+        out_spans: ?*SpanSink,
+    ) !void {
         if (self.is_tekken) {
-            try self.pretokTekken(allocator, span, out);
+            try self.pretokTekken(allocator, span, base_offset, out, out_spans);
             return;
         }
         // Stage 1 + Stage 2: isolate \p{N}{1,3} (or \p{N} for Qwen4) and CJK/Kana runs (exact HF Sequence pretokenizer),
@@ -532,7 +651,7 @@ pub const BpeTokenizer = struct {
             const safe_len = @min(cp_len, span.len - idx);
             const cp = decodeUtf8Safe(span[idx..][0..safe_len]);
             if (isUnicodeNumber(cp)) {
-                if (idx > rem_start) try self.pretokStage3(allocator, span[rem_start..idx], out);
+                if (idx > rem_start) try self.pretokStage3(allocator, span[rem_start..idx], base_offset + rem_start, out, out_spans);
                 var count: usize = 0;
                 const num_start = idx;
                 while (idx < span.len and count < max_digits) {
@@ -543,10 +662,10 @@ pub const BpeTokenizer = struct {
                     idx += sl;
                     count += 1;
                 }
-                try self.bpeChunk(allocator, span[num_start..idx], out);
+                try self.bpeChunk(allocator, span[num_start..idx], base_offset + num_start, out, out_spans);
                 rem_start = idx;
             } else if (isCjkOrKana(cp)) {
-                if (idx > rem_start) try self.pretokStage3(allocator, span[rem_start..idx], out);
+                if (idx > rem_start) try self.pretokStage3(allocator, span[rem_start..idx], base_offset + rem_start, out, out_spans);
                 const cjk_start = idx;
                 idx += safe_len;
                 while (idx < span.len) {
@@ -556,20 +675,27 @@ pub const BpeTokenizer = struct {
                     if (!isCjkOrKana(ccp)) break;
                     idx += sl;
                 }
-                try self.bpeChunk(allocator, span[cjk_start..idx], out);
+                try self.bpeChunk(allocator, span[cjk_start..idx], base_offset + cjk_start, out, out_spans);
                 rem_start = idx;
             } else {
                 idx += safe_len;
             }
         }
         if (span.len > rem_start) {
-            try self.pretokStage3(allocator, span[rem_start..], out);
+            try self.pretokStage3(allocator, span[rem_start..], base_offset + rem_start, out, out_spans);
         }
     }
 
     /// Stage 3 regex approximation matching:
     /// `[!"#$%&'()*+,\-./:;<=>?@[\\\]^_`{|}~][A-Za-z]+|[^\r\n\p{L}\p{P}\p{S}]?[\p{L}\p{M}]+| ?[\p{P}\p{S}]+[\r\n]*|\s*[\r\n]+|\s+(?!\S)|\s+`
-    fn pretokStage3(self: *const BpeTokenizer, allocator: std.mem.Allocator, text: []const u8, out: *std.ArrayList(u32)) !void {
+    fn pretokStage3(
+        self: *const BpeTokenizer,
+        allocator: std.mem.Allocator,
+        text: []const u8,
+        base_offset: usize,
+        out: ?*std.ArrayList(u32),
+        out_spans: ?*SpanSink,
+    ) !void {
         var i: usize = 0;
         while (i < text.len) {
             const start = i;
@@ -579,7 +705,7 @@ pub const BpeTokenizer = struct {
             if (isAsciiPunctForWord(c0) and i + 1 < text.len and isAsciiAlpha(text[i + 1])) {
                 i += 1;
                 while (i < text.len and isAsciiAlpha(text[i])) i += 1;
-                try self.bpeChunk(allocator, text[start..i], out);
+                try self.bpeChunk(allocator, text[start..i], base_offset + start, out, out_spans);
                 continue;
             }
 
@@ -595,7 +721,7 @@ pub const BpeTokenizer = struct {
                     if (!isLetterOrMark(cp)) break;
                     i += l;
                 }
-                try self.bpeChunk(allocator, text[start..i], out);
+                try self.bpeChunk(allocator, text[start..i], base_offset + start, out, out_spans);
                 continue;
             }
             if (c0 != '\r' and c0 != '\n' and !isUnicodePunctOrSym(cp0)) {
@@ -610,7 +736,7 @@ pub const BpeTokenizer = struct {
                             if (!isLetterOrMark(cp)) break;
                             i += l;
                         }
-                        try self.bpeChunk(allocator, text[start..i], out);
+                        try self.bpeChunk(allocator, text[start..i], base_offset + start, out, out_spans);
                         continue;
                     }
                 }
@@ -626,7 +752,7 @@ pub const BpeTokenizer = struct {
                     i += l;
                 }
                 while (i < text.len and (text[i] == '\r' or text[i] == '\n')) i += 1;
-                try self.bpeChunk(allocator, text[start..i], out);
+                try self.bpeChunk(allocator, text[start..i], base_offset + start, out, out_spans);
                 continue;
             }
             if (c0 == ' ' and i + 1 < text.len) {
@@ -641,7 +767,7 @@ pub const BpeTokenizer = struct {
                         i += l;
                     }
                     while (i < text.len and (text[i] == '\r' or text[i] == '\n')) i += 1;
-                    try self.bpeChunk(allocator, text[start..i], out);
+                    try self.bpeChunk(allocator, text[start..i], base_offset + start, out, out_spans);
                     continue;
                 }
             }
@@ -650,7 +776,7 @@ pub const BpeTokenizer = struct {
             // Newline sequence [\r\n]+ or horizontal whitespace run before non-whitespace / newline.
             if (c0 == '\r' or c0 == '\n') {
                 while (i < text.len and (text[i] == '\r' or text[i] == '\n')) i += 1;
-                try self.bpeChunk(allocator, text[start..i], out);
+                try self.bpeChunk(allocator, text[start..i], base_offset + start, out, out_spans);
                 continue;
             }
 
@@ -667,24 +793,24 @@ pub const BpeTokenizer = struct {
                     // If only 1..N horizontal spaces before newline, keep trailing newline separate
                     // unless single space or end-of-line; emit spaces then newline.
                     i = j;
-                    try self.bpeChunk(allocator, text[start..i], out);
+                    try self.bpeChunk(allocator, text[start..i], base_offset + start, out, out_spans);
                     continue;
                 }
                 if (j < text.len and j - start > cp0_len) {
                     // `\s+(?!\S)` leaves the final single whitespace attached to the following token!
                     const prev = prevUtf8Start(text, j);
                     i = prev;
-                    try self.bpeChunk(allocator, text[start..i], out);
+                    try self.bpeChunk(allocator, text[start..i], base_offset + start, out, out_spans);
                     continue;
                 }
                 i = j;
-                try self.bpeChunk(allocator, text[start..i], out);
+                try self.bpeChunk(allocator, text[start..i], base_offset + start, out, out_spans);
                 continue;
             }
 
             // Fallback single codepoint
             i += cp0_len;
-            try self.bpeChunk(allocator, text[start..i], out);
+            try self.bpeChunk(allocator, text[start..i], base_offset + start, out, out_spans);
         }
     }
 
@@ -709,7 +835,14 @@ pub const BpeTokenizer = struct {
 
     /// Tekken v15 regex pretokenizer:
     /// `[^\r\n\p{L}\p{N}]?[\p{Lu}\p{Lt}\p{Lm}\p{Lo}\p{M}]*[\p{Ll}\p{Lm}\p{Lo}\p{M}]+|[^\r\n\p{L}\p{N}]?[\p{Lu}\p{Lt}\p{Lm}\p{Lo}\p{M}]+[\p{Ll}\p{Lm}\p{Lo}\p{M}]*|\p{N}{1,3}(?=(?:\p{N}{3})*(?!\p{N}))|\p{N}{1,2}| ?[^\s\p{L}\p{N}]+[\r\n/]*|\s*[\r\n]+|\s+(?!\S)|\s+`
-    fn pretokTekken(self: *const BpeTokenizer, allocator: std.mem.Allocator, text: []const u8, out: *std.ArrayList(u32)) !void {
+    fn pretokTekken(
+        self: *const BpeTokenizer,
+        allocator: std.mem.Allocator,
+        text: []const u8,
+        base_offset: usize,
+        out: ?*std.ArrayList(u32),
+        out_spans: ?*SpanSink,
+    ) !void {
         var i: usize = 0;
         while (i < text.len) {
             const start = i;
@@ -720,7 +853,7 @@ pub const BpeTokenizer = struct {
             // Branches 1 & 2: optional non-[\r\n\p{L}\p{N}] followed by word letter run.
             if (isLetterOrMark(cp0)) {
                 i = consumeTekkenWordRun(text, i);
-                try self.bpeChunkTekken(allocator, text[start..i], out);
+                try self.bpeChunkTekken(allocator, text[start..i], base_offset + start, out, out_spans);
                 continue;
             }
             if (c0 != '\r' and c0 != '\n' and !isUnicodeNumber(cp0) and i + cp0_len < text.len) {
@@ -728,7 +861,7 @@ pub const BpeTokenizer = struct {
                 const cp1 = decodeUtf8Safe(text[i + cp0_len ..][0..l1]);
                 if (isLetterOrMark(cp1)) {
                     i = consumeTekkenWordRun(text, i + cp0_len);
-                    try self.bpeChunkTekken(allocator, text[start..i], out);
+                    try self.bpeChunkTekken(allocator, text[start..i], base_offset + start, out, out_spans);
                     continue;
                 }
             }
@@ -750,7 +883,7 @@ pub const BpeTokenizer = struct {
                 while (k < take_cnt and i < dig_end) : (k += 1) {
                     i += utf8SeqLen(text[i..]);
                 }
-                try self.bpeChunkTekken(allocator, text[start..i], out);
+                try self.bpeChunkTekken(allocator, text[start..i], base_offset + start, out, out_spans);
                 continue;
             }
 
@@ -764,7 +897,7 @@ pub const BpeTokenizer = struct {
                     i += l;
                 }
                 while (i < text.len and (text[i] == '\r' or text[i] == '\n' or text[i] == '/')) i += 1;
-                try self.bpeChunkTekken(allocator, text[start..i], out);
+                try self.bpeChunkTekken(allocator, text[start..i], base_offset + start, out, out_spans);
                 continue;
             }
             if (c0 == ' ' and i + 1 < text.len) {
@@ -779,7 +912,7 @@ pub const BpeTokenizer = struct {
                         i += l;
                     }
                     while (i < text.len and (text[i] == '\r' or text[i] == '\n' or text[i] == '/')) i += 1;
-                    try self.bpeChunkTekken(allocator, text[start..i], out);
+                    try self.bpeChunkTekken(allocator, text[start..i], base_offset + start, out, out_spans);
                     continue;
                 }
             }
@@ -802,27 +935,53 @@ pub const BpeTokenizer = struct {
                 } else {
                     i = ws_end;
                 }
-                try self.bpeChunkTekken(allocator, text[start..i], out);
+                try self.bpeChunkTekken(allocator, text[start..i], base_offset + start, out, out_spans);
                 continue;
             }
 
             i += cp0_len;
-            try self.bpeChunkTekken(allocator, text[start..i], out);
+            try self.bpeChunkTekken(allocator, text[start..i], base_offset + start, out, out_spans);
         }
     }
 
-    fn bpeChunkTekken(self: *const BpeTokenizer, allocator: std.mem.Allocator, chunk: []const u8, out: *std.ArrayList(u32)) !void {
+    fn emitChunkTok(
+        allocator: std.mem.Allocator,
+        out: ?*std.ArrayList(u32),
+        out_spans: ?*SpanSink,
+        id: u32,
+        start: usize,
+        end: usize,
+    ) !void {
+        if (out) |o| try o.append(allocator, id);
+        if (out_spans) |os| try os.append(allocator, .{
+            .id = id,
+            .start = @intCast(start),
+            .end = @intCast(end),
+        });
+    }
+
+    fn bpeChunkTekken(
+        self: *const BpeTokenizer,
+        allocator: std.mem.Allocator,
+        chunk: []const u8,
+        chunk_base_offset: usize,
+        out: ?*std.ArrayList(u32),
+        out_spans: ?*SpanSink,
+    ) !void {
         if (chunk.len == 0) return;
         if (chunk.len <= 128) {
             if (self.vocab.get(chunk)) |direct_id| {
-                try out.append(allocator, direct_id);
+                try emitChunkTok(allocator, out, out_spans, direct_id, chunk_base_offset, chunk_base_offset + chunk.len);
                 return;
             }
         }
         if (chunk.len == 1) {
-            if (self.byte_to_id[chunk[0]]) |bid| try out.append(allocator, bid);
+            if (self.byte_to_id[chunk[0]]) |bid| {
+                try emitChunkTok(allocator, out, out_spans, bid, chunk_base_offset, chunk_base_offset + 1);
+            }
             return;
         }
+        try self.checkChunkBudget(chunk, out_spans);
 
         const STACK_CAP: usize = 64;
         var stack_toks: [STACK_CAP]u32 = undefined;
@@ -939,15 +1098,22 @@ pub const BpeTokenizer = struct {
             }
         }
 
-        var emit: i32 = head;
-        while (emit >= 0) {
-            const c: usize = @intCast(emit);
-            try out.append(allocator, toks[c]);
-            emit = next[c];
+        var emit_tk: i32 = head;
+        while (emit_tk >= 0) {
+            const c: usize = @intCast(emit_tk);
+            try emitChunkTok(allocator, out, out_spans, toks[c], chunk_base_offset + t_start[c], chunk_base_offset + t_end[c]);
+            emit_tk = next[c];
         }
     }
 
-    fn bpeChunk(self: *const BpeTokenizer, allocator: std.mem.Allocator, chunk: []const u8, out: *std.ArrayList(u32)) !void {
+    fn bpeChunk(
+        self: *const BpeTokenizer,
+        allocator: std.mem.Allocator,
+        chunk: []const u8,
+        chunk_base_offset: usize,
+        out: ?*std.ArrayList(u32),
+        out_spans: ?*SpanSink,
+    ) !void {
         if (chunk.len == 0) return;
 
         // Fast exact check when entire chunk has <= 64 bytes and matches a single vocab symbol
@@ -965,14 +1131,17 @@ pub const BpeTokenizer = struct {
             }
             if (sym_len > 0) {
                 if (self.vocab.get(sym_buf[0..sym_len])) |direct_id| {
-                    try out.append(allocator, direct_id);
+                    try emitChunkTok(allocator, out, out_spans, direct_id, chunk_base_offset, chunk_base_offset + chunk.len);
                     return;
                 }
             }
         }
+        try self.checkChunkBudget(chunk, out_spans);
 
         const STACK_CAP: usize = 64;
         var stack_toks: [STACK_CAP]u32 = undefined;
+        var stack_start: [STACK_CAP]u32 = undefined;
+        var stack_end: [STACK_CAP]u32 = undefined;
         var stack_prev: [STACK_CAP]i32 = undefined;
         var stack_next: [STACK_CAP]i32 = undefined;
         var stack_rank: [STACK_CAP]u32 = undefined;
@@ -980,6 +1149,10 @@ pub const BpeTokenizer = struct {
 
         const heap_toks: ?[]u32 = if (chunk.len > STACK_CAP) try allocator.alloc(u32, chunk.len) else null;
         defer if (heap_toks) |ht| allocator.free(ht);
+        const heap_start: ?[]u32 = if (chunk.len > STACK_CAP) try allocator.alloc(u32, chunk.len) else null;
+        defer if (heap_start) |hs| allocator.free(hs);
+        const heap_end: ?[]u32 = if (chunk.len > STACK_CAP) try allocator.alloc(u32, chunk.len) else null;
+        defer if (heap_end) |he| allocator.free(he);
         const heap_prev: ?[]i32 = if (chunk.len > STACK_CAP) try allocator.alloc(i32, chunk.len) else null;
         defer if (heap_prev) |hp| allocator.free(hp);
         const heap_next: ?[]i32 = if (chunk.len > STACK_CAP) try allocator.alloc(i32, chunk.len) else null;
@@ -990,28 +1163,34 @@ pub const BpeTokenizer = struct {
         defer if (heap_merged) |hm| allocator.free(hm);
 
         const toks = if (heap_toks) |ht| ht else stack_toks[0..chunk.len];
+        const t_start = if (heap_start) |hs| hs else stack_start[0..chunk.len];
+        const t_end = if (heap_end) |he| he else stack_end[0..chunk.len];
         const prev = if (heap_prev) |hp| hp else stack_prev[0..chunk.len];
         const next = if (heap_next) |hn| hn else stack_next[0..chunk.len];
         const pair_rank = if (heap_rank) |hr| hr else stack_rank[0..chunk.len];
         const pair_merged = if (heap_merged) |hm| hm else stack_merged[0..chunk.len];
 
         var n: usize = 0;
-        for (chunk) |b| {
+        for (chunk, 0..) |b, bi| {
             if (self.byte_to_id[b]) |bid| {
                 toks[n] = bid;
+                t_start[n] = @intCast(bi);
+                t_end[n] = @intCast(bi + 1);
                 n += 1;
             } else {
                 var hex_buf: [8]u8 = undefined;
                 const hex_tok = std.fmt.bufPrint(&hex_buf, "<0x{X:0>2}>", .{b}) catch continue;
                 if (self.vocab.get(hex_tok)) |hid| {
                     toks[n] = hid;
+                    t_start[n] = @intCast(bi);
+                    t_end[n] = @intCast(bi + 1);
                     n += 1;
                 }
             }
         }
         if (n == 0) return;
         if (n == 1) {
-            try out.append(allocator, toks[0]);
+            try emitChunkTok(allocator, out, out_spans, toks[0], chunk_base_offset + t_start[0], chunk_base_offset + t_end[0]);
             return;
         }
 
@@ -1059,6 +1238,7 @@ pub const BpeTokenizer = struct {
                     const nxu: usize = @intCast(nx);
                     const nnx = next[nxu];
                     toks[c] = pair_merged[c];
+                    t_end[c] = t_end[nxu];
                     next[c] = nnx;
                     if (nnx >= 0) prev[@intCast(nnx)] = cur;
                     live -= 1;
@@ -1094,7 +1274,7 @@ pub const BpeTokenizer = struct {
         var emit: i32 = head;
         while (emit >= 0) {
             const c: usize = @intCast(emit);
-            try out.append(allocator, toks[c]);
+            try emitChunkTok(allocator, out, out_spans, toks[c], chunk_base_offset + t_start[c], chunk_base_offset + t_end[c]);
             emit = next[c];
         }
     }
@@ -1495,4 +1675,81 @@ test "BpeTokenizer loads Tekken v15 JSON, matches special tokens, splits numbers
     const dec_skip = try tok.decode(allocator, ids, true);
     defer allocator.free(dec_skip);
     try std.testing.expectEqualStrings("hi hi 1234", dec_skip);
+
+    const tspans = try tok.encodeWithSpans(allocator, "<s>[INST]hi hi 1234[/INST]", false);
+    defer allocator.free(tspans);
+    try std.testing.expectEqual(ids.len, tspans.len);
+    for (ids, tspans) |id, sp| {
+        try std.testing.expectEqual(id, sp.id);
+    }
+    try std.testing.expectEqualStrings("hi", "<s>[INST]hi hi 1234[/INST]"[tspans[2].start..tspans[2].end]);
+    try std.testing.expectEqualStrings(" hi", "<s>[INST]hi hi 1234[/INST]"[tspans[3].start..tspans[3].end]);
+}
+
+test "BpeTokenizer encodeWithSpans covers ByteLevel text contiguously across lines" {
+    const allocator = std.testing.allocator;
+    const sample_json =
+        \\{
+        \\  "added_tokens": [
+        \\    {"id": 100, "content": "<|im_start|>", "special": true}
+        \\  ],
+        \\  "model": {
+        \\    "type": "BPE",
+        \\    "vocab": {
+        \\      "a": 0, "b": 1, "c": 2, "d": 3, "h": 4, "i": 5, "Ġ": 6,
+        \\      "hi": 7, "ab": 8, "Ġhi": 9, "Ċ": 10
+        \\    },
+        \\    "merges": [
+        \\      ["h", "i"],
+        \\      "a b",
+        \\      ["Ġ", "hi"]
+        \\    ]
+        \\  }
+        \\}
+    ;
+    var tok = try BpeTokenizer.loadFromSlice(allocator, sample_json);
+    defer tok.deinit();
+
+    const text = "hi ab\nab hi";
+    const ids = try tok.encode(allocator, text, false);
+    defer allocator.free(ids);
+    const spans = try tok.encodeWithSpans(allocator, text, false);
+    defer allocator.free(spans);
+    try std.testing.expectEqual(ids.len, spans.len);
+    var cursor: u32 = 0;
+    for (ids, spans) |id, sp| {
+        try std.testing.expectEqual(id, sp.id);
+        try std.testing.expectEqual(cursor, sp.start);
+        cursor = sp.end;
+    }
+    try std.testing.expectEqual(@as(u32, @intCast(text.len)), cursor);
+    try std.testing.expectEqualStrings("\n", text[spans[3].start..spans[3].end]);
+
+    // Bounded span encoding aborts cleanly before materializing oversized low-merge inputs.
+    var long_buf: [4096]u8 = undefined;
+    for (&long_buf, 0..) |*ch, idx| {
+        ch.* = switch (idx % 4) {
+            0 => 'a',
+            1 => ' ',
+            2 => 'c',
+            else => 'd',
+        };
+    }
+    var scratch: [2048]u8 = undefined;
+    var fba = std.heap.FixedBufferAllocator.init(&scratch);
+    try std.testing.expectError(
+        error.SequenceTooLong,
+        tok.encodeWithSpansBounded(fba.allocator(), &long_buf, false, 16),
+    );
+
+    // Single unsplit contiguous ASCII letter run exceeding chunk scratch cap fails fast
+    // even when max_tokens * max_token_bytes is large (e.g. 262,144 * 128).
+    const huge_word = try allocator.alloc(u8, 128 * 1024);
+    defer allocator.free(huge_word);
+    @memset(huge_word, 'a');
+    fba.reset();
+    try std.testing.expectError(
+        error.SequenceTooLong,
+        tok.encodeWithSpansBounded(fba.allocator(), huge_word, false, 262_144),
+    );
 }

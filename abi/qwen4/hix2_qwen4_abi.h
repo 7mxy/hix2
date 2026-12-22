@@ -2002,6 +2002,35 @@ struct Hix2Qwen4CpuTailFallbackPostArgs {
     uint32_t flags;           /* bit 0 = do_unrot, bit 1 = do_row_scale */
 };
 
+struct Hix2Qwen4SpotlightArgs {
+    uint64_t q_va;
+    uint64_t kv_pool_va;
+    uint64_t kv_host_pool_va;
+    uint64_t kv_res_va;
+    uint64_t block_table_va;
+    uint64_t lse_l2_va;
+    uint64_t head_weights_va;
+    uint64_t out_scores_va;
+    uint64_t sel_blocks_va;
+    uint64_t sel_counts_va;
+    uint32_t num_q_heads;
+    uint32_t num_kv_heads;
+    uint32_t head_dim;
+    uint32_t block_size;
+    uint32_t kv_mode;
+    uint32_t q_m;
+    uint32_t q_pos_start;
+    uint32_t ctx_start;
+    uint32_t ctx_len;
+    uint32_t use_sparse;
+    uint32_t compress_ratio;
+    uint32_t max_sel_blocks;
+    uint32_t seq_len_total;
+    float attn_scale;
+    float inv_q_total;
+    uint32_t pad;
+};
+
 #ifdef __cplusplus
 }
 
@@ -2117,6 +2146,7 @@ static_assert(sizeof(struct Hix2Qwen4CpuTailMergeArgs) == 64, "Hix2Qwen4CpuTailM
 static_assert(sizeof(struct Hix2Qwen4CpuTailFallbackQuantArgs) == 64, "Hix2Qwen4CpuTailFallbackQuantArgs size");
 static_assert(sizeof(struct Hix2Qwen4CpuTailFallbackSwigluArgs) == 72, "Hix2Qwen4CpuTailFallbackSwigluArgs size");
 static_assert(sizeof(struct Hix2Qwen4CpuTailFallbackPostArgs) == 40, "Hix2Qwen4CpuTailFallbackPostArgs size");
+static_assert(sizeof(struct Hix2Qwen4SpotlightArgs) == 144, "Hix2Qwen4SpotlightArgs size");
 #endif
 
 #endif /* HIX2_QWEN4_ABI_H */

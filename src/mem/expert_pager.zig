@@ -1954,6 +1954,26 @@ fn sortWaveSliceByFreqDesc(eids: []u32, counts: []const u32) void {
     }
 }
 
+/// Deduplicates IDs from `src` into `dst`, preserving first-seen order.
+pub fn dedupU32Into(src: []const u32, dst: []u32) usize {
+    var bits: [16]u64 = @splat(0);
+    var n: usize = 0;
+    for (src) |v| {
+        if (n >= dst.len) break;
+        if (v < 1024) {
+            const w = v >> 6;
+            const mask = @as(u64, 1) << @as(u6, @intCast(v & 63));
+            if ((bits[w] & mask) != 0) continue;
+            bits[w] |= mask;
+        } else {
+            if (std.mem.indexOfScalar(u32, dst[0..n], v) != null) continue;
+        }
+        dst[n] = v;
+        n += 1;
+    }
+    return n;
+}
+
 /// Deduplicates active experts from `raw_rids` into `out_uniq_eids`, partitioning
 /// VRAM-resident experts first (`[0..resident_n)`) and ordering cold experts
 /// (`[resident_n..uniq_n)`) by descending pair frequency so repeated experts fill

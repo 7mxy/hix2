@@ -204,26 +204,20 @@ fn submitLmHeadGemv(
     hidden_size: u32,
     opts: hal.DispatchOpts,
 ) !void {
-    const lm_spec = arch_spec.specForGfxTarget(device.gfxTarget(q.dev_idx));
-    const lm = abi.Hix2DenseGemvArgs{
-        .x_va = x_va,
-        .w_va = w_va,
-        .out_f16_va = 0,
-        .out_f32_va = logits_va,
-        .m_tokens = m_tokens,
-        .n_rows = v_loc,
-        .k_cols = hidden_size,
-        .use_slc = if (arch_spec.useSlcForMatrix(lm_spec, m_tokens, 1, v_loc, hidden_size, 256, m_tokens > 1)) 1 else 0,
-    };
-    if (k.dense_gemv_m8) |k_m8| {
-        if ((m_tokens <= 1 and v_loc >= 512) or (m_tokens >= 2 and v_loc >= 4)) {
-            const gx: u32 = (v_loc + 3) / 4;
-            const gy: u32 = (m_tokens + 7) / 8;
-            try device.submitKernelEx(q, k_m8, .{ gx, gy, 1 }, .{ 128, 1, 1 }, 0, std.mem.asBytes(&lm), null, opts);
-            return;
-        }
-    }
-    try device.submitKernelEx(q, k.dense_gemv, .{ (v_loc + 1) / 2, m_tokens, 1 }, .{ 64, 1, 1 }, 0, std.mem.asBytes(&lm), null, opts);
+    try dense_gemm.submitGemv(
+        device,
+        q,
+        q.dev_idx,
+        .{ .dense_gemv = k.dense_gemv, .dense_gemv_m8 = k.dense_gemv_m8 },
+        x_va,
+        w_va,
+        logits_va,
+        m_tokens,
+        v_loc,
+        hidden_size,
+        true,
+        opts,
+    );
 }
 
 pub const PrefillWorkspace = struct {

@@ -271,25 +271,25 @@ fn submitDenseExWithMode(
         _ = try submitDenseExSplitK(self, rk, m_tokens, k_cols, &seg, null, opts);
         return;
     }
-    const spec = arch_spec.specForGfxTarget(self.device.gfxTarget(@intCast(rk.dev_idx)));
-    const args = abi.Hix2DenseGemvArgs{
-        .x_va = x_va,
-        .w_va = w_va,
-        .out_f16_va = out_va,
-        .out_f32_va = 0,
-        .m_tokens = m_tokens,
-        .n_rows = n_rows,
-        .k_cols = k_cols,
-        .use_slc = if (arch_spec.useSlcForMatrix(spec, m_tokens, 1, n_rows, k_cols, 256, m_tokens > 1)) 1 else 0,
-    };
-    if (m_tokens == 0 or n_rows == 0) return;
-    if ((m_tokens <= 1 and n_rows >= 512) or (m_tokens >= 2 and n_rows >= 4)) {
-        const gx: u32 = (n_rows + 3) / 4;
-        const gy: u32 = (m_tokens + 7) / 8;
-        try self.device.submitKernelEx(rk.q, rk.k.dense_gemv_m8, .{ gx, gy, 1 }, .{ 128, 1, 1 }, 0, std.mem.asBytes(&args), null, opts);
-        return;
-    }
-    try self.device.submitKernelEx(rk.q, rk.k.dense_gemv, .{ (n_rows + 1) / 2, m_tokens, 1 }, .{ 64, 1, 1 }, 0, std.mem.asBytes(&args), null, opts);
+    try dense_gemm.submitGemv(
+        self.device,
+        rk.q,
+        @intCast(rk.dev_idx),
+        .{
+            .dense_gemv = rk.k.dense_gemv,
+            // Intentionally keep dense_gemv_smalln unset on qwen4: TP=2 ABBA showed
+            // dense_gemv_m8 outperforms smalln on Qwen4 GDN/MoE projections.
+            .dense_gemv_m8 = rk.k.dense_gemv_m8,
+        },
+        x_va,
+        w_va,
+        out_va,
+        m_tokens,
+        n_rows,
+        k_cols,
+        false,
+        opts,
+    );
 }
 
 pub fn submitDenseEx(

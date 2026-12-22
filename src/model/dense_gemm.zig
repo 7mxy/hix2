@@ -436,6 +436,90 @@ pub fn submitBatchedMultiEx(
     try device.submitKernelEx(q, dense_multi_k, .{ total_tiles, batch_tiles, 1 }, .{ 128, 1, 1 }, 0, std.mem.asBytes(&args), sig, opts);
 }
 
+pub const GemvKernels = struct {
+    dense_gemv: hal.KernelDesc,
+    dense_gemv_m8: ?hal.KernelDesc = null,
+    dense_gemv_smalln: ?hal.KernelDesc = null,
+};
+
+pub const GemvVariant = enum { smalln, m8, standard };
+
+pub fn chooseGemvVariant(
+    has_smalln: bool,
+    has_m8: bool,
+    x_va: u64,
+    w_va: u64,
+    m_tokens: u32,
+    n_rows: u32,
+    k_cols: u32,
+) GemvVariant {
+    if (has_smalln and
+        (k_cols >= 512) and ((k_cols & 7) == 0) and
+        ((w_va & 15) == 0) and ((x_va & 15) == 0) and
+        ((m_tokens >= 5 and n_rows <= 32) or (m_tokens >= 2 and m_tokens <= 4 and n_rows <= 4)))
+    {
+        return .smalln;
+    }
+    if (has_m8 and ((m_tokens <= 1 and n_rows >= 512) or (m_tokens >= 2 and n_rows >= 4))) {
+        return .m8;
+    }
+    return .standard;
+}
+
+/// Shared Wave32 FP16 GEMV dispatcher (`hix2_dense_gemv_f16{_m8,_smalln}`) with
+/// Infinity Cache / SLC hint policy via `arch_spec.useSlcForMatrix`.
+pub fn submitGemv(
+    device: hal.DeviceHAL,
+    q: hal.QueueHandle,
+    dev_idx: u32,
+    k: GemvKernels,
+    x_va: u64,
+    w_va: u64,
+    out_va: u64,
+    m_tokens: u32,
+    n_rows: u32,
+    k_cols: u32,
+    out_f32: bool,
+    opts: hal.DispatchOpts,
+) !void {
+    if (m_tokens == 0 or n_rows == 0) return;
+    const spec = arch_spec.specForGfxTarget(device.gfxTarget(dev_idx));
+    const use_slc: u32 = if (arch_spec.useSlcForMatrix(spec, m_tokens, 1, n_rows, k_cols, 256, m_tokens > 1)) 1 else 0;
+    const ga = abi.Hix2DenseGemvArgs{
+        .x_va = x_va,
+        .w_va = w_va,
+        .out_f16_va = if (out_f32) 0 else out_va,
+        .out_f32_va = if (out_f32) out_va else 0,
+        .m_tokens = m_tokens,
+        .n_rows = n_rows,
+        .k_cols = k_cols,
+        .use_slc = use_slc,
+    };
+    switch (chooseGemvVariant(k.dense_gemv_smalln != null, k.dense_gemv_m8 != null, x_va, w_va, m_tokens, n_rows, k_cols)) {
+        .smalln => try device.submitKernelEx(q, k.dense_gemv_smalln.?, .{ n_rows, (m_tokens + 7) / 8, 1 }, .{ 512, 1, 1 }, 0, std.mem.asBytes(&ga), null, opts),
+        .m8 => try device.submitKernelEx(q, k.dense_gemv_m8.?, .{ (n_rows + 3) / 4, (m_tokens + 7) / 8, 1 }, .{ 128, 1, 1 }, 0, std.mem.asBytes(&ga), null, opts),
+        .standard => try device.submitKernelEx(q, k.dense_gemv, .{ (n_rows + 1) / 2, m_tokens, 1 }, .{ 64, 1, 1 }, 0, std.mem.asBytes(&ga), null, opts),
+    }
+}
+
+pub fn submitBatchedMultiForArch(
+    device: hal.DeviceHAL,
+    q: hal.QueueHandle,
+    dense_multi_k: hal.KernelDesc,
+    gemv_f16_multi_opt: ?hal.KernelDesc,
+    m_batch: u32,
+    k_cols: u32,
+    segs_in: []const abi.Hix2BatchedDenseSeg,
+    sig: ?*hal.Signal,
+    opts: hal.DispatchOpts,
+) !void {
+    var total_n: u32 = 0;
+    for (segs_in) |sg| total_n +|= sg.n_rows;
+    const spec = arch_spec.specForGfxTarget(device.gfxTarget(q.dev_idx));
+    const use_slc: u32 = if (arch_spec.useSlcForMatrix(spec, m_batch, abi.HIX2_MAX_BATCH_DECODE, total_n, k_cols, 256, m_batch > 1)) 1 else 0;
+    try submitBatchedMultiEx(device, q, dense_multi_k, gemv_f16_multi_opt, m_batch, k_cols, use_slc, segs_in, sig, opts);
+}
+
 pub fn makeV5GemvArgs(
     x_i8_va: u64,
     x_sc_va: u64,
@@ -600,4 +684,14 @@ test "selectConfig dynamically adapts tile and split_k across CU counts and shap
     const c_xtx = selectConfigForSpec(arch_spec.specFor(.gfx1100), 96, 256, 4096, &mkSeg(256), full_k, partial_sz, false);
     try std.testing.expect(c_apu.split_k >= 1);
     try std.testing.expect(c_xtx.split_k >= 4);
+
+    // GEMV variant selection: smalln for narrow N at multi-token M>=2/M>=5, m8 for M=1 wide N or M>=2 N>=4, standard otherwise.
+    try std.testing.expectEqual(GemvVariant.standard, chooseGemvVariant(true, true, 0x1000, 0x2000, 1, 128, 2048));
+    try std.testing.expectEqual(GemvVariant.m8, chooseGemvVariant(true, true, 0x1000, 0x2000, 1, 512, 2048));
+    try std.testing.expectEqual(GemvVariant.smalln, chooseGemvVariant(true, true, 0x1000, 0x2000, 5, 32, 2048));
+    try std.testing.expectEqual(GemvVariant.smalln, chooseGemvVariant(true, true, 0x1000, 0x2000, 512, 16, 2048));
+    try std.testing.expectEqual(GemvVariant.m8, chooseGemvVariant(false, true, 0x1000, 0x2000, 512, 16, 2048));
+    try std.testing.expectEqual(GemvVariant.smalln, chooseGemvVariant(true, true, 0x1000, 0x2000, 3, 4, 2048));
+    try std.testing.expectEqual(GemvVariant.m8, chooseGemvVariant(true, true, 0x1004, 0x2000, 5, 32, 2048));
+    try std.testing.expectEqual(GemvVariant.m8, chooseGemvVariant(false, true, 0x1000, 0x2000, 5, 32, 2048));
 }

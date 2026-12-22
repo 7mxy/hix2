@@ -2433,31 +2433,7 @@ pub fn readHostBuf(device: hal.DeviceHAL, dst: []u8, buf: hal.GpuBuf) !void {
     return readHostBufAt(device, dst, buf, 0);
 }
 
-pub fn dedupU32Into(src: []const u32, dst: []u32) usize {
-    var bits: [8]u64 = @splat(0);
-    var n: usize = 0;
-    for (src) |v| {
-        if (n >= dst.len) break;
-        if (v < 512) {
-            const w = v >> 6;
-            const mask = @as(u64, 1) << @as(u6, @intCast(v & 63));
-            if ((bits[w] & mask) != 0) continue;
-            bits[w] |= mask;
-        } else {
-            var seen = false;
-            for (dst[0..n]) |ex| {
-                if (ex == v) {
-                    seen = true;
-                    break;
-                }
-            }
-            if (seen) continue;
-        }
-        dst[n] = v;
-        n += 1;
-    }
-    return n;
-}
+pub const dedupU32Into = @import("../../mem/expert_pager.zig").dedupU32Into;
 
 test "computeWeightVramBytesTp reserves per-expert metadata for TP MoE shards" {
     var w2_name = "L0.moe.w2.hi2v5blob".*;

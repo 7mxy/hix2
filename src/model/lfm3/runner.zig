@@ -1259,18 +1259,13 @@ pub const Runner = struct {
     }
 
     fn multi(self: *Runner, m: u32, k_cols: u32, segs: []const abi.Hix2BatchedDenseSeg) !void {
-        var total_n: u32 = 0;
-        for (segs) |sg| total_n +|= sg.n_rows;
-        const spec = arch_spec.specForGfxTarget(self.device.gfxTarget(self.q.dev_idx));
-        const use_slc: u32 = if (arch_spec.useSlcForMatrix(spec, m, 8, total_n, k_cols, 256, m > 1)) 1 else 0;
-        try dense_gemm.submitBatchedMultiEx(
+        try dense_gemm.submitBatchedMultiForArch(
             self.device,
             self.q,
             self.k.dense_multi,
             self.k.gemv_f16_multi,
             m,
             k_cols,
-            use_slc,
             segs,
             null,
             lfm3_pipe,

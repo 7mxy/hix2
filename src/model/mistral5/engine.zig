@@ -23,8 +23,11 @@ const types = @import("types.zig");
 const vision_mod = @import("vision.zig");
 const weights_mod = @import("weights.zig");
 const prof_mod = @import("../../sched/prof.zig");
+const TwoPassPlanner = @import("../../sched/two_pass_planner.zig");
 const glp_runtime = @import("../glp_runtime.zig");
 const spec = @import("../../spec/spec.zig");
+
+const M5StepPlanner = TwoPassPlanner.Planner(max_batch_slots, types.KV_BLOCK_SIZE);
 
 pub const max_batch_slots: usize = 8;
 
@@ -1988,105 +1991,11 @@ pub const Mistral5Engine = struct {
         return isDecodeBoundaryAlignNeeded(sl.seq.pos, sl.last_captured_prefix_pos, self.radix != null);
     }
 
-    pub const StepSlotView = struct {
-        in_use: bool,
-        req_id: u64,
-        is_prefill: bool,
-        prompt_len: usize,
-        processed_pos: usize,
-        seq_pos: u32,
-        owned_blocks: usize,
-        dec_lookahead: u32,
-    };
-
-    pub const StepPlan = struct {
-        dec_indices: [max_batch_slots]usize = undefined,
-        n_dec: usize = 0,
-        reserved_dec_blocks: u32 = 0,
-        pf_index: ?usize = null,
-        any_in_use: bool = false,
-        newest_active_index: ?usize = null,
-    };
-
-    pub fn prefillChunkTarget(pf_rem: u32, max_chunk: u32, n_dec: usize) u32 {
-        const cap = if (n_dec > 0) @min(max_chunk, 512) else max_chunk;
-        return @min(pf_rem, cap);
-    }
-
-    pub fn prefillAvailChunkCap(
-        pf_rem: u32,
-        max_chunk: u32,
-        n_dec: usize,
-        free_blocks: u32,
-        reserved_dec_blocks: u32,
-        owned_blocks: usize,
-        seq_pos: u32,
-    ) u32 {
-        var chunk_cap = prefillChunkTarget(pf_rem, max_chunk, n_dec);
-        const free_for_pf: u32 = free_blocks -| reserved_dec_blocks;
-        const block_cap_toks: u32 = (@as(u32, @intCast(owned_blocks)) *| types.KV_BLOCK_SIZE) -| seq_pos;
-        const avail_toks: u32 = free_for_pf *| types.KV_BLOCK_SIZE +| block_cap_toks;
-        if (avail_toks > 0) chunk_cap = @min(chunk_cap, avail_toks);
-        return chunk_cap;
-    }
-
-    /// Two-pass decode-first step planner: reserves lookahead KV blocks for all
-    /// ready decode slots first (evicting Radix LRU leaves when needed) so
-    /// prefill slots never starve decode or bypass `reserved_dec_blocks`.
-    pub fn planTwoPassStep(
-        slots: []const StepSlotView,
-        max_seq_len: u32,
-        max_chunk: u32,
-        prefer_prefill: bool,
-        kv_pool: anytype,
-    ) StepPlan {
-        var plan = StepPlan{};
-        var free_rem: u32 = kv_pool.freeBlocksCount();
-        var newest_req_id: u64 = 0;
-
-        for (slots, 0..) |sl, idx| {
-            if (!sl.in_use) continue;
-            plan.any_in_use = true;
-            if (plan.newest_active_index == null or sl.req_id > newest_req_id) {
-                plan.newest_active_index = idx;
-                newest_req_id = sl.req_id;
-            }
-            if (!sl.is_prefill and plan.n_dec < max_batch_slots) {
-                const need_b = extraBlocksForLen(sl.owned_blocks, max_seq_len, sl.seq_pos + sl.dec_lookahead);
-                if (need_b > free_rem) {
-                    _ = kv_pool.evictRadixLru(need_b - free_rem);
-                    free_rem = kv_pool.freeBlocksCount() -| plan.reserved_dec_blocks;
-                }
-                if (need_b <= free_rem) {
-                    free_rem -= need_b;
-                    plan.reserved_dec_blocks += need_b;
-                    plan.dec_indices[plan.n_dec] = idx;
-                    plan.n_dec += 1;
-                }
-            }
-        }
-
-        for (slots, 0..) |sl, idx| {
-            if (!sl.in_use or !sl.is_prefill) continue;
-            const pf_rem: u32 = @intCast(sl.prompt_len -| sl.processed_pos);
-            const chunk_target = prefillChunkTarget(pf_rem, max_chunk, plan.n_dec);
-            const evict_target = if (plan.n_dec == 0 or prefer_prefill)
-                extraBlocksForLen(sl.owned_blocks, max_seq_len, sl.seq_pos + chunk_target)
-            else
-                extraBlocksForLen(sl.owned_blocks, max_seq_len, sl.seq_pos + 1);
-            if (evict_target > free_rem) {
-                _ = kv_pool.evictRadixLru(evict_target - free_rem);
-                free_rem = kv_pool.freeBlocksCount() -| plan.reserved_dec_blocks;
-            }
-            const min_need = extraBlocksForLen(sl.owned_blocks, max_seq_len, sl.seq_pos + 1);
-            if (min_need <= free_rem) {
-                plan.pf_index = idx;
-                break;
-            }
-        }
-
-        return plan;
-    }
+    pub const StepSlotView = TwoPassPlanner.StepSlotView;
+    pub const StepPlan = M5StepPlanner.StepPlan;
+    pub const prefillChunkTarget = M5StepPlanner.prefillChunkTarget;
+    pub const prefillAvailChunkCap = M5StepPlanner.prefillAvailChunkCap;
+    pub const planTwoPassStep = M5StepPlanner.planTwoPassStep;
 
     pub fn computeDecodeLookahead(
         active_mtp: bool,

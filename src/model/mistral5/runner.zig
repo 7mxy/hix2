@@ -428,25 +428,6 @@ fn selectV6DenseBn128Kernel(
     return null;
 }
 
-fn dedupU32Into(src: []const u32, dst: []u32) usize {
-    var bits: [16]u64 = @splat(0);
-    var n: usize = 0;
-    for (src) |v| {
-        if (n >= dst.len) break;
-        if (v < 1024) {
-            const w = v >> 6;
-            const mask = @as(u64, 1) << @as(u6, @intCast(v & 63));
-            if ((bits[w] & mask) != 0) continue;
-            bits[w] |= mask;
-        } else {
-            if (std.mem.indexOfScalar(u32, dst[0..n], v) != null) continue;
-        }
-        dst[n] = v;
-        n += 1;
-    }
-    return n;
-}
-
 const Hi2MoeKernelPlan = struct {
     w1_blk: u32,
     w1_fast_cid: Hi2FastCid,
@@ -1407,31 +1388,24 @@ pub const Runner = struct {
         if (m_tokens == 0 or m.rows == 0) return;
         const use_tiled_dense = (m_tokens > 8) and (m.rows >= 32) and ((m.cols & 7) == 0);
         if (!use_tiled_dense) {
-            const spec = arch_spec.specForGfxTarget(self.device.gfxTarget(rk.dev_idx));
-            const use_slc: u32 = if (arch_spec.useSlcForMatrix(spec, m_tokens, 1, m.rows, m.cols, 256, m_tokens > 1)) 1 else 0;
-            const ga = abi.Hix2DenseGemvArgs{
-                .x_va = x_va,
-                .w_va = m.va,
-                .out_f16_va = if (out_f32) 0 else out_va,
-                .out_f32_va = if (out_f32) out_va else 0,
-                .m_tokens = m_tokens,
-                .n_rows = m.rows,
-                .k_cols = m.cols,
-                .use_slc = use_slc,
-            };
-            const can_smalln = self.m5_smalln_gemv and
-                (m.cols >= 512) and ((m.cols & 7) == 0) and
-                ((m.va & 15) == 0) and ((x_va & 15) == 0) and
-                ((m_tokens >= 5 and m.rows <= 32) or (m_tokens >= 2 and m_tokens <= 4 and m.rows <= 4));
-            if (can_smalln) {
-                try self.submitKernel(rk, rk.k.dense_gemv_smalln, .{ m.rows, (m_tokens + 7) / 8, 1 }, .{ 512, 1, 1 }, &ga);
-            } else if (m_tokens <= 1 and m.rows < 512) {
-                try self.submitKernel(rk, rk.k.dense_gemv, .{ (m.rows + 1) / 2, m_tokens, 1 }, .{ 64, 1, 1 }, &ga);
-            } else {
-                const gx: u32 = (m.rows + 3) / 4;
-                const gy: u32 = (m_tokens + 7) / 8;
-                try self.submitKernel(rk, rk.k.dense_gemv_m8, .{ gx, gy, 1 }, .{ 128, 1, 1 }, &ga);
-            }
+            try dense_gemm.submitGemv(
+                self.device,
+                rk.q,
+                rk.dev_idx,
+                .{
+                    .dense_gemv = rk.k.dense_gemv,
+                    .dense_gemv_m8 = rk.k.dense_gemv_m8,
+                    .dense_gemv_smalln = if (self.m5_smalln_gemv) rk.k.dense_gemv_smalln else null,
+                },
+                x_va,
+                m.va,
+                out_va,
+                m_tokens,
+                m.rows,
+                m.cols,
+                out_f32,
+                pipe_opts,
+            );
             return;
         }
         const seg = [_]abi.Hix2DenseGemmSeg{.{
@@ -1997,7 +1971,7 @@ pub const Runner = struct {
             self.ranks[0].arena_scratch.buf,
             self.ranks[0].scratch.moe_ids.offset,
         );
-        const uniq_n = dedupU32Into(self.host_rids[0..pairs], self.host_uniq_eids);
+        const uniq_n = expert_pager.dedupU32Into(self.host_rids[0..pairs], self.host_uniq_eids);
         const slot_budget = self.layerMinVramSlotsAcrossRanks(moe_idx).?;
         if (uniq_n <= slot_budget) {
             const is_scan = (!is_decode) and (m_tokens > 4);
@@ -2436,46 +2410,41 @@ pub const Runner = struct {
         };
 
         if (!is_mtp and self.ranks[0].w.expert_pager != null and !all_resident) {
-            // Partition unique active experts into resident-first waves of <= slot_budget
-            // so each expert is paged in at most once per chunk instead of token-order thrashing.
+            // Partition unique active experts into frequency-sorted resident-first waves
+            // via shared `expert_pager` so each expert is paged in at most once per chunk.
             const slot_budget = self.layerMinVramSlotsAcrossRanks(moe_idx).?;
             const pairs: usize = @as(usize, m_tokens) * top_k;
             const n_exp = mc0.n_routed_experts;
-            const uniq_n = dedupU32Into(self.host_rids[0..pairs], self.host_uniq_eids);
-            var res_end: usize = 0;
-            for (0..uniq_n) |ui| {
-                const eid = self.host_uniq_eids[ui];
-                if (self.ranks[0].w.expert_pager.?.isExpertResidentInVram(moe_idx, eid)) {
-                    const tmp = self.host_uniq_eids[res_end];
-                    self.host_uniq_eids[res_end] = eid;
-                    self.host_uniq_eids[ui] = tmp;
-                    res_end += 1;
-                }
-            }
-            var seen_bits: [16]u64 = @splat(0);
+            const plan = expert_pager.planResidentFirstWaves(
+                &(self.ranks[0].w.expert_pager.?),
+                moe_idx,
+                self.host_rids[0..pairs],
+                n_exp,
+                1,
+                0,
+                self.host_uniq_eids,
+            );
+            const uniq_n = plan.uniq_n;
             var w_start: usize = 0;
             while (w_start < uniq_n) {
                 const w_end = @min(uniq_n, w_start + slot_budget);
-                @memset(&seen_bits, 0);
-                for (self.host_uniq_eids[w_start..w_end]) |eid| {
-                    if (eid < 1024) seen_bits[eid >> 6] |= (@as(u64, 1) << @intCast(eid & 63));
+                const active_n = expert_pager.buildWaveRids(
+                    self.host_rids[0..pairs],
+                    self.host_wave_rids[0..pairs],
+                    self.host_uniq_eids[w_start..w_end],
+                    n_exp,
+                    1,
+                    0,
+                );
+                if (active_n > 0) {
+                    for (self.ranks, 0..) |*rk, ri| {
+                        try rk.w.expert_pager.?.prepareLayerExpertsEx(moe_idx, self.host_uniq_eids[w_start..w_end], rk.q, true);
+                        try self.device.copyH2D(rk.arena_scratch.buf, rk.scratch.moe_ids.offset, std.mem.sliceAsBytes(self.host_wave_rids[0..pairs]));
+                        const moe = rk.w.blocks[block_idx].moe.?;
+                        try self.submitShortcutMoeRoutedBatchEx(rk, moe.experts, m_tokens, 0, m_tokens, dual_ar, shared_out_va[ri], false);
+                    }
+                    if (w_end < uniq_n) try self.syncAll();
                 }
-                for (0..pairs) |pi| {
-                    const raw = self.host_rids[pi];
-                    const eid = raw % n_exp;
-                    const in_wave = (raw != abi.HIX2_MOE_SKIP_EID) and if (eid < 1024)
-                        ((seen_bits[eid >> 6] & (@as(u64, 1) << @intCast(eid & 63))) != 0)
-                    else
-                        (std.mem.indexOfScalar(u32, self.host_uniq_eids[w_start..w_end], eid) != null);
-                    self.host_wave_rids[pi] = if (in_wave) raw else abi.HIX2_MOE_SKIP_EID;
-                }
-                for (self.ranks, 0..) |*rk, ri| {
-                    try rk.w.expert_pager.?.prepareLayerExpertsEx(moe_idx, self.host_uniq_eids[w_start..w_end], rk.q, true);
-                    try self.device.copyH2D(rk.arena_scratch.buf, rk.scratch.moe_ids.offset, std.mem.sliceAsBytes(self.host_wave_rids[0..pairs]));
-                    const moe = rk.w.blocks[block_idx].moe.?;
-                    try self.submitShortcutMoeRoutedBatchEx(rk, moe.experts, m_tokens, 0, m_tokens, dual_ar, shared_out_va[ri], false);
-                }
-                if (w_end < uniq_n) try self.syncAll();
                 w_start = w_end;
             }
             for (self.ranks, 0..) |*rk, ri| {

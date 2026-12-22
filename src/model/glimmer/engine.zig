@@ -15,13 +15,19 @@ const backend_mod = @import("../backend.zig");
 const api = @import("../../server/openai_anthropic.zig");
 const mm = @import("../../server/multimodal_decode.zig");
 const prof_mod = @import("../../sched/prof.zig");
+const TwoPassPlanner = @import("../../sched/two_pass_planner.zig");
 const types = @import("types.zig");
 const runner_mod = @import("runner.zig");
 const dflash2_mod = @import("dflash2.zig");
 
+const GlimmerStepPlanner = TwoPassPlanner.Planner(types.max_batch_slots, types.KV_BLOCK_SIZE);
+
 const WaitingReq = struct {
     req_id: u64,
     prompt_tokens: []u32,
+    orig_prompt_len: usize,
+    prior_generated: usize = 0,
+    prng_state: ?u64 = null,
     sampling: api.SamplingParams,
     eos_token_id: ?u32,
 };
@@ -34,6 +40,7 @@ const Slot = struct {
     sampling: api.SamplingParams = .{},
     eos_token_id: ?u32 = null,
     orig_prompt_len: usize = 0,
+    prefill_len: usize = 0,
     processed_pos: usize = 0,
     generated_count: usize = 0,
     cached_prompt_tokens: usize = 0,
@@ -262,6 +269,7 @@ pub const GlimmerEngine = struct {
         try self.waiting.append(self.allocator, .{
             .req_id = rid,
             .prompt_tokens = copy,
+            .orig_prompt_len = prompt_tokens.len,
             .sampling = sampling,
             .eos_token_id = eos_token_id,
         });
@@ -303,14 +311,18 @@ pub const GlimmerEngine = struct {
             const wr = &self.waiting.items[0];
             const salt = self.effectiveSteerCacheSalt(wr.sampling.steer_alpha);
 
+            const prefill_target: usize = if (wr.prior_generated > 0) wr.prompt_tokens.len - 1 else wr.prompt_tokens.len;
+            const match_len: usize = if (wr.prior_generated > 0) prefill_target else prefill_target -| 1;
+
             var kept_prefix: usize = 0;
             if (!self.has_swa) {
                 if (self.radix) |*rt| {
-                    const mr = rt.matchPrefixSalted(wr.prompt_tokens[0 .. wr.prompt_tokens.len -| 1], salt);
+                    const mr = rt.matchPrefixSalted(wr.prompt_tokens[0..match_len], salt);
                     kept_prefix = (mr.matched_tokens / RadixMod.BLOCK_SIZE) * RadixMod.BLOCK_SIZE;
+                    kept_prefix = @min(kept_prefix, prefill_target);
                     if (kept_prefix > 0) {
                         const bound = try rt.bindPrefixToSeqSalted(&self.rn.kv_pager, sl.slot_idx, wr.prompt_tokens[0..kept_prefix], salt);
-                        kept_prefix = bound.matched_tokens;
+                        kept_prefix = @min(bound.matched_tokens, prefill_target);
                         if (kept_prefix > 0) self.total_radix_hits += 1;
                     }
                 }
@@ -318,7 +330,8 @@ pub const GlimmerEngine = struct {
 
             const uncached_toks = wr.prompt_tokens.len - kept_prefix;
             const remaining_ctx = self.cfg.max_seq_len -| wr.prompt_tokens.len;
-            const gen_headroom: usize = @min(remaining_ctx, @min(wr.sampling.max_tokens, 64) + 16);
+            const rem_max_toks = wr.sampling.max_tokens -| wr.prior_generated;
+            const gen_headroom: usize = @min(remaining_ctx, @min(rem_max_toks, 64) + 16);
             const need_blks = std.math.divCeil(usize, uncached_toks + gen_headroom, types.KV_BLOCK_SIZE) catch 1;
             var reserved_blks: usize = 0;
             for (self.slots) |*act| {
@@ -348,13 +361,14 @@ pub const GlimmerEngine = struct {
             sl.req_id = taken.req_id;
             sl.sampling = taken.sampling;
             sl.eos_token_id = taken.eos_token_id;
-            sl.orig_prompt_len = taken.prompt_tokens.len;
+            sl.orig_prompt_len = taken.orig_prompt_len;
+            sl.prefill_len = prefill_target;
             sl.processed_pos = kept_prefix;
-            sl.generated_count = 0;
-            sl.cached_prompt_tokens = kept_prefix;
+            sl.generated_count = taken.prior_generated;
+            sl.cached_prompt_tokens = @min(kept_prefix, taken.orig_prompt_len);
             sl.pending_first_tok = null;
             sl.steer_cache_salt = salt;
-            sl.prng_state = if (taken.sampling.seed != 0)
+            sl.prng_state = taken.prng_state orelse if (taken.sampling.seed != 0)
                 taken.sampling.seed
             else
                 @as(u64, taken.req_id) *% 0x9e3779b97f4a7c15;
@@ -364,13 +378,14 @@ pub const GlimmerEngine = struct {
 
     fn runPrefillChunk(self: *GlimmerEngine, sl: *Slot, chunk_cap: u32) !void {
         const start = sl.processed_pos;
-        const rem = sl.orig_prompt_len - start;
+        const rem = sl.prefill_len - start;
         const chunk: usize = @min(rem, chunk_cap);
         if (chunk == 0) return;
 
-        const is_last = (start + chunk == sl.orig_prompt_len);
+        const is_last = (start + chunk == sl.prefill_len);
+        const emit_first_tok = is_last and (sl.generated_count == 0);
         const need_df_aux: bool = if (self.df2) |*d|
-            (start + chunk > sl.orig_prompt_len -| d.cfg.sliding_window)
+            (start + chunk > sl.prefill_len -| d.cfg.sliding_window)
         else
             false;
 
@@ -379,13 +394,13 @@ pub const GlimmerEngine = struct {
             sl.slot_idx,
             sl.history.items[start .. start + chunk],
             @intCast(start),
-            is_last,
+            emit_first_tok,
             false,
             false,
             sl.sampling.steer_alpha,
             if (need_df_aux) self.df2.?.auxStageVas() else null,
             if (need_df_aux) self.df2.?.cfg.target_layer_ids[0..self.df2.?.cfg.num_target_layers] else &.{},
-            if (is_last) &pred_buf else null,
+            if (emit_first_tok) &pred_buf else null,
         );
         if (need_df_aux) {
             try self.df2.?.precomputeContextKv(&self.rn, sl.slot_idx, @intCast(start), chunk);
@@ -394,7 +409,7 @@ pub const GlimmerEngine = struct {
         sl.processed_pos = start + chunk;
         self.total_prefill_tokens_computed += chunk;
 
-        if (is_last) {
+        if (emit_first_tok) {
             const first_tok: u32 = if (sl.sampling.temperature <= 0.0)
                 pred_buf[0]
             else blk_s: {
@@ -405,17 +420,46 @@ pub const GlimmerEngine = struct {
         }
     }
 
-    fn runDecodeBatch(self: *GlimmerEngine, dec_slots: []*Slot) !void {
+    fn slotOwnedBlocks(self: *const GlimmerEngine, gl_opt: ?usize, sl: *const Slot) usize {
+        if (!sl.in_use) return 0;
+        if (gl_opt) |gl| return self.rn.kv_pager.high_water[gl][sl.slot_idx];
+        return std.math.divCeil(usize, sl.processed_pos, types.KV_BLOCK_SIZE) catch 0;
+    }
+
+    fn dflashBlockLookahead(self: *const GlimmerEngine, sl: *const Slot) ?u32 {
+        const df = &(self.df2 orelse return null);
+        const rem_ctx = self.cfg.max_seq_len -| sl.history.items.len;
+        const df_synced_ok = sl.history.items.len <= df.slots[sl.slot_idx].synced_pos + 1;
+        if (df_synced_ok and rem_ctx >= df.cfg.block_size) return df.cfg.block_size;
+        return null;
+    }
+
+    pub fn ensureDFlashBlocks(
+        owned_blocks: usize,
+        max_seq_len: u32,
+        seq_pos: u32,
+        block_size: u32,
+        kv_pool: anytype,
+    ) bool {
+        const need_b = GlimmerStepPlanner.extraBlocksForLen(owned_blocks, max_seq_len, seq_pos + block_size);
+        var free_b = kv_pool.freeBlocksCount();
+        if (need_b > free_b) {
+            _ = kv_pool.evictRadixLru(need_b - free_b);
+            free_b = kv_pool.freeBlocksCount();
+        }
+        return need_b <= free_b;
+    }
+
+    fn runDecodeBatch(self: *GlimmerEngine, dec_slots: []*Slot, allow_dflash: bool) !void {
         const n = dec_slots.len;
         if (n == 0) return;
 
-        // When DFlash-2 is attached and c=1 decode is running, execute speculative block verification.
-        if (n == 1) {
+        // When DFlash-2 is attached, c=1 decode is running, and enough KV blocks are available,
+        // execute speculative block verification.
+        if (n == 1 and allow_dflash) {
             if (self.df2) |*df| {
                 const sl = dec_slots[0];
-                const rem_ctx = self.cfg.max_seq_len -| sl.history.items.len;
-                const df_synced_ok = sl.history.items.len <= df.slots[sl.slot_idx].synced_pos + 1;
-                if (df_synced_ok and rem_ctx >= df.cfg.block_size) {
+                if (self.dflashBlockLookahead(sl) != null) {
                     const anchor_tok = sl.history.items[sl.history.items.len - 1];
                     const pos_start: u32 = @intCast(sl.history.items.len - 1);
                     var emitted: [dflash2_mod.MAX_GLIMMER_DFLASH2_VERIFY]u32 = undefined;
@@ -491,35 +535,144 @@ pub const GlimmerEngine = struct {
         }
     }
 
+    pub fn canRequeueVictim(
+        history_len: usize,
+        max_seq_len: u32,
+        generated_count: usize,
+        max_tokens: usize,
+        pool_blocks: usize,
+    ) bool {
+        if (generated_count >= max_tokens or history_len >= max_seq_len) return false;
+        const re_need_len: usize = @min(@as(usize, max_seq_len), history_len + 1);
+        const re_need_blks = std.math.divCeil(usize, re_need_len, types.KV_BLOCK_SIZE) catch return false;
+        return re_need_blks <= pool_blocks;
+    }
+
     pub fn step(self: *GlimmerEngine) !bool {
         try self.admitWaiting();
 
-        var pf_slot: ?*Slot = null;
-        var dec_buf: [types.max_batch_slots]*Slot = undefined;
-        var n_dec: usize = 0;
+        const n_slots = @min(self.slots.len, types.max_batch_slots);
+        var ready_dec_count: usize = 0;
+        for (self.slots[0..n_slots]) |*sl| {
+            if (sl.in_use and sl.processed_pos >= sl.prefill_len) ready_dec_count += 1;
+        }
 
-        for (self.slots) |*sl| {
-            if (!sl.in_use) continue;
-            if (sl.processed_pos < sl.orig_prompt_len) {
-                if (pf_slot == null) pf_slot = sl;
-            } else if (n_dec < dec_buf.len) {
-                dec_buf[n_dec] = sl;
-                n_dec += 1;
+        const gl_opt = self.firstGlobalLayer();
+        var slot_views: [types.max_batch_slots]TwoPassPlanner.StepSlotView = undefined;
+        for (self.slots[0..n_slots], 0..) |*sl, idx| {
+            const is_pf = sl.in_use and (sl.processed_pos < sl.prefill_len);
+            const dec_lookahead: u32 = if (sl.in_use and !is_pf and ready_dec_count == 1)
+                (self.dflashBlockLookahead(sl) orelse 1)
+            else
+                1;
+            const owned_blocks = self.slotOwnedBlocks(gl_opt, sl);
+            const seq_pos: u32 = if (sl.in_use)
+                @intCast(if (!is_pf) (sl.history.items.len -| 1) else sl.processed_pos)
+            else
+                0;
+            slot_views[idx] = .{
+                .in_use = sl.in_use,
+                .req_id = sl.req_id,
+                .is_prefill = is_pf,
+                .prompt_len = sl.prefill_len,
+                .processed_pos = sl.processed_pos,
+                .seq_pos = seq_pos,
+                .owned_blocks = owned_blocks,
+                .dec_lookahead = dec_lookahead,
+            };
+        }
+
+        const EngineKvPool = struct {
+            eng: *GlimmerEngine,
+            pub fn freeBlocksCount(p: @This()) u32 {
+                return @intCast(p.eng.freeGlobalBlocksCount());
             }
+            pub fn evictRadixLru(p: @This(), target_blocks: usize) usize {
+                return p.eng.evictRadixLru(target_blocks);
+            }
+        };
+        const plan = GlimmerStepPlanner.planTwoPassStep(
+            slot_views[0..n_slots],
+            self.cfg.max_seq_len,
+            self.cfg.max_chunk,
+            self.prefer_prefill,
+            EngineKvPool{ .eng = self },
+        );
+
+        var dec_buf: [types.max_batch_slots]*Slot = undefined;
+        const n_dec = plan.n_dec;
+        for (plan.dec_indices[0..n_dec], 0..) |idx, i| {
+            dec_buf[i] = &self.slots[idx];
+        }
+        const pf_slot: ?*Slot = if (plan.pf_index) |pi| &self.slots[pi] else null;
+
+        if (n_dec == 0 and pf_slot == null) {
+            if (!plan.any_in_use) return false;
+            if (plan.newest_active_index) |ni| {
+                const victim = &self.slots[ni];
+                if (canRequeueVictim(
+                    victim.history.items.len,
+                    self.cfg.max_seq_len,
+                    victim.generated_count,
+                    victim.sampling.max_tokens,
+                    self.rn.kv_pager.blocks_per_layer,
+                )) {
+                    const copy = try self.allocator.dupe(u32, victim.history.items);
+                    errdefer self.allocator.free(copy);
+                    try self.waiting.insert(self.allocator, 0, .{
+                        .req_id = victim.req_id,
+                        .prompt_tokens = copy,
+                        .orig_prompt_len = victim.orig_prompt_len,
+                        .prior_generated = victim.generated_count,
+                        .prng_state = victim.prng_state,
+                        .sampling = victim.sampling,
+                        .eos_token_id = victim.eos_token_id,
+                    });
+                    self.rn.kv_pager.freeSequence(victim.slot_idx);
+                    if (self.df2) |*d| d.kv_p.freeSequence(victim.slot_idx);
+                    victim.in_use = false;
+                    victim.pending_first_tok = null;
+                } else {
+                    try self.deltas.append(self.allocator, .{
+                        .req_id = victim.req_id,
+                        .token_id = 0,
+                        .emit_text = false,
+                        .finished = true,
+                        .finish_reason = "length",
+                        .prompt_tokens = victim.orig_prompt_len,
+                        .completion_tokens = victim.generated_count,
+                        .cached_prompt_tokens = victim.cached_prompt_tokens,
+                    });
+                    self.commitPrefixAndReleaseSlot(victim);
+                    self.total_requests_completed += 1;
+                }
+            }
+            return self.hasActiveWork();
         }
 
         if (n_dec > 0 and (!self.prefer_prefill or pf_slot == null)) {
-            const need_dec: usize = n_dec * 2 + 2;
-            const free_blks = self.freeGlobalBlocksCount();
-            if (free_blks < need_dec) _ = self.evictRadixLru(need_dec - free_blks);
-            try self.runDecodeBatch(dec_buf[0..n_dec]);
+            const allow_dflash = if (n_dec == 1 and ready_dec_count > 1) blk_df: {
+                const sl = dec_buf[0];
+                const bs = self.dflashBlockLookahead(sl) orelse break :blk_df false;
+                const owned = self.slotOwnedBlocks(gl_opt, sl);
+                const seq_pos: u32 = @intCast(sl.history.items.len -| 1);
+                break :blk_df ensureDFlashBlocks(owned, self.cfg.max_seq_len, seq_pos, bs, EngineKvPool{ .eng = self });
+            } else true;
+            try self.runDecodeBatch(dec_buf[0..n_dec], allow_dflash);
             self.prefer_prefill = (pf_slot != null);
         } else if (pf_slot) |pf| {
-            const chunk_len: usize = @min(pf.orig_prompt_len - pf.processed_pos, self.cfg.max_chunk);
-            const need_pf: usize = (std.math.divCeil(usize, chunk_len, types.KV_BLOCK_SIZE) catch 1) + 2;
-            const free_blks = self.freeGlobalBlocksCount();
-            if (free_blks < need_pf) _ = self.evictRadixLru(need_pf - free_blks);
-            try self.runPrefillChunk(pf, self.cfg.max_chunk);
+            const pf_rem: u32 = @intCast(pf.prefill_len -| pf.processed_pos);
+            const pf_owned = self.slotOwnedBlocks(gl_opt, pf);
+            const avail_cap = GlimmerStepPlanner.prefillAvailChunkCap(
+                pf_rem,
+                self.cfg.max_chunk,
+                n_dec,
+                @intCast(self.freeGlobalBlocksCount()),
+                plan.reserved_dec_blocks,
+                pf_owned,
+                @intCast(pf.processed_pos),
+            );
+            try self.runPrefillChunk(pf, @max(@as(u32, 1), avail_cap));
             self.prefer_prefill = false;
         }
         return self.hasActiveWork();
@@ -593,3 +746,43 @@ pub const GlimmerEngine = struct {
         return if (self.prof) |p| @ptrCast(p) else null;
     }
 };
+
+test "glimmer two-pass planner reserves DFlash-2 decode blocks before prefill" {
+    const MockPool = struct {
+        free_blocks: u32,
+        evictable_blocks: u32,
+
+        pub fn freeBlocksCount(self: *const @This()) u32 {
+            return self.free_blocks;
+        }
+
+        pub fn evictRadixLru(self: *@This(), target_blocks: usize) usize {
+            const take: u32 = @intCast(@min(target_blocks, @as(usize, self.evictable_blocks)));
+            self.evictable_blocks -= take;
+            self.free_blocks += take;
+            return take;
+        }
+    };
+    const bs = types.KV_BLOCK_SIZE;
+    var pool = MockPool{ .free_blocks = 1, .evictable_blocks = 0 };
+    const slots = [_]TwoPassPlanner.StepSlotView{
+        .{ .in_use = true, .req_id = 1, .is_prefill = true, .prompt_len = bs * 4, .processed_pos = bs, .seq_pos = bs, .owned_blocks = 1, .dec_lookahead = 1 },
+        .{ .in_use = true, .req_id = 2, .is_prefill = false, .prompt_len = 16, .processed_pos = 16, .seq_pos = bs - 2, .owned_blocks = 1, .dec_lookahead = 16 },
+    };
+    const plan = GlimmerStepPlanner.planTwoPassStep(&slots, 131_072, 512, true, &pool);
+    try std.testing.expectEqual(@as(usize, 1), plan.n_dec);
+    try std.testing.expectEqual(@as(u32, 1), plan.reserved_dec_blocks);
+    try std.testing.expectEqual(@as(?usize, null), plan.pf_index);
+
+    // Multi-ready pressure that leaves n_dec=1 with 1-token reservation must deny DFlash
+    // when extra block_size KV blocks cannot be evicted, or allow it once Radix eviction succeeds.
+    var tight_pool = MockPool{ .free_blocks = 0, .evictable_blocks = 0 };
+    try std.testing.expect(!GlimmerEngine.ensureDFlashBlocks(1, 131_072, bs - 1, 16, &tight_pool));
+    var evict_pool = MockPool{ .free_blocks = 0, .evictable_blocks = 1 };
+    try std.testing.expect(GlimmerEngine.ensureDFlashBlocks(1, 131_072, bs - 1, 16, &evict_pool));
+
+    // Unfinished decode victims remain requeueable when KV pool can hold them and limits aren't hit.
+    try std.testing.expect(GlimmerEngine.canRequeueVictim(120, 131_072, 20, 512, 16));
+    try std.testing.expect(!GlimmerEngine.canRequeueVictim(120, 131_072, 512, 512, 16));
+    try std.testing.expect(!GlimmerEngine.canRequeueVictim(120, 131_072, 20, 512, 3));
+}

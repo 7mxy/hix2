@@ -417,14 +417,28 @@ pub const Runner = struct {
         }
     }
 
-    pub fn launchQuantForMat(self: *Runner, mat: types.Mat, x_va: u64, m_tokens: u32) !void {
+    pub const ActQuantBufs = struct {
+        i8_va: u64,
+        sc_va: u64,
+        sum_va: u64,
+    };
+
+    fn defaultActBufs(self: *const Runner) ActQuantBufs {
+        return .{
+            .i8_va = self.scratch.act_i8.va,
+            .sc_va = self.scratch.act_sc.va,
+            .sum_va = self.scratch.act_sum.va,
+        };
+    }
+
+    pub fn launchQuantForMatWithBufs(self: *Runner, mat: types.Mat, x_va: u64, m_tokens: u32, bufs: ActQuantBufs) !void {
         switch (mat) {
             .fq4 => |d| {
                 const qa = abi.Hix2Fq4QuantA8Args{
                     .x_va = x_va,
-                    .out_i8_va = self.scratch.act_i8.va,
-                    .out_sc_va = self.scratch.act_sc.va,
-                    .out_gsum_va = self.scratch.act_sum.va,
+                    .out_i8_va = bufs.i8_va,
+                    .out_sc_va = bufs.sc_va,
+                    .out_gsum_va = bufs.sum_va,
                     .n_rows = m_tokens,
                     .k_cols = d.k_cols,
                     .x_stride = 0,
@@ -436,9 +450,9 @@ pub const Runner = struct {
                 const qa = abi.Hix2FitqQuantA8Args{
                     .x_va = x_va,
                     .sign_in_va = fm.desc.sign_in_va,
-                    .out_i8_va = self.scratch.act_i8.va,
-                    .out_sc_va = self.scratch.act_sc.va,
-                    .out_sum_va = self.scratch.act_sum.va,
+                    .out_i8_va = bufs.i8_va,
+                    .out_sc_va = bufs.sc_va,
+                    .out_sum_va = bufs.sum_va,
                     .n_rows = m_tokens,
                     .k_cols = fm.desc.k_cols,
                     .rot_in = fm.desc.rot_in,
@@ -449,9 +463,9 @@ pub const Runner = struct {
             .ggml => |gm| {
                 const qa = abi.Hix2GgmlQuantA8Args{
                     .x_va = x_va,
-                    .out_i8_va = self.scratch.act_i8.va,
-                    .out_sc_va = self.scratch.act_sc.va,
-                    .out_sum_va = self.scratch.act_sum.va,
+                    .out_i8_va = bufs.i8_va,
+                    .out_sc_va = bufs.sc_va,
+                    .out_sum_va = bufs.sum_va,
                     .n_rows = m_tokens,
                     .k_cols = gm.desc.k_cols,
                     .swiglu_mode = 0,
@@ -464,6 +478,10 @@ pub const Runner = struct {
         }
     }
 
+    pub fn launchQuantForMat(self: *Runner, mat: types.Mat, x_va: u64, m_tokens: u32) !void {
+        return self.launchQuantForMatWithBufs(mat, x_va, m_tokens, self.defaultActBufs());
+    }
+
     pub fn launchMatPreQuanted(
         self: *Runner,
         mat: types.Mat,
@@ -471,6 +489,19 @@ pub const Runner = struct {
         out_va: u64,
         m_tokens: u32,
         out_f32: bool,
+        opts: hal.DispatchOpts,
+    ) !void {
+        return self.launchMatPreQuantedWithBufs(mat, x_f16_va, out_va, m_tokens, out_f32, self.defaultActBufs(), opts);
+    }
+
+    pub fn launchMatPreQuantedWithBufs(
+        self: *Runner,
+        mat: types.Mat,
+        x_f16_va: u64,
+        out_va: u64,
+        m_tokens: u32,
+        out_f32: bool,
+        bufs: ActQuantBufs,
         opts: hal.DispatchOpts,
     ) !void {
         const arch = arch_spec.specForGfxTarget(self.device.gfxTarget(self.dev_idx));
@@ -483,9 +514,9 @@ pub const Runner = struct {
                         .packed_va = d.packed_va,
                         .scale_va = d.scale_va,
                         .offset_va = d.offset_va,
-                        .x_i8_va = self.scratch.act_i8.va,
-                        .x_sc_va = self.scratch.act_sc.va,
-                        .x_gsum_va = self.scratch.act_sum.va,
+                        .x_i8_va = bufs.i8_va,
+                        .x_sc_va = bufs.sc_va,
+                        .x_gsum_va = bufs.sum_va,
                         .out_va = out_va,
                         .m_tokens = m_tokens,
                         .n_rows = d.n_rows,
@@ -513,9 +544,9 @@ pub const Runner = struct {
                         .packed_va = d.packed_va,
                         .scale_va = d.scale_va,
                         .offset_va = d.offset_va,
-                        .x_i8_va = self.scratch.act_i8.va,
-                        .x_sc_va = self.scratch.act_sc.va,
-                        .x_gsum_va = self.scratch.act_sum.va,
+                        .x_i8_va = bufs.i8_va,
+                        .x_sc_va = bufs.sc_va,
+                        .x_gsum_va = bufs.sum_va,
                         .out_va = out_va,
                         .m_tokens = m_tokens,
                         .n_rows = d.n_rows,
@@ -559,9 +590,9 @@ pub const Runner = struct {
                 if (m_tokens <= 4) {
                     const use_sk4 = (fd.r_total <= 32768 and (fd.r_total % 64) == 0);
                     const dv = abi.Hix2FitqGemvA8Args{
-                        .x_i8_va = self.scratch.act_i8.va,
-                        .x_sc_va = self.scratch.act_sc.va,
-                        .x_sum_va = self.scratch.act_sum.va,
+                        .x_i8_va = bufs.i8_va,
+                        .x_sc_va = bufs.sc_va,
+                        .x_sum_va = bufs.sum_va,
                         .desc_va = fm.desc_va,
                         .router_ids_va = 0,
                         .out_va = out_va,
@@ -581,9 +612,9 @@ pub const Runner = struct {
                     );
                 } else {
                     const mm = abi.Hix2FitqGemmA8Args{
-                        .x_i8_va = self.scratch.act_i8.va,
-                        .x_sc_va = self.scratch.act_sc.va,
-                        .x_sum_va = self.scratch.act_sum.va,
+                        .x_i8_va = bufs.i8_va,
+                        .x_sc_va = bufs.sc_va,
+                        .x_sum_va = bufs.sum_va,
                         .sorted_ids_va = 0,
                         .cta_info_va = 0,
                         .num_ctas_va = 0,
@@ -625,9 +656,9 @@ pub const Runner = struct {
                 if (m_tokens <= 4) {
                     const use_sk4 = (gd.r_total <= 32768 and (gd.r_total % 64) == 0);
                     const dv = abi.Hix2GgmlGemvA8Args{
-                        .x_i8_va = self.scratch.act_i8.va,
-                        .x_sc_va = self.scratch.act_sc.va,
-                        .x_sum_va = self.scratch.act_sum.va,
+                        .x_i8_va = bufs.i8_va,
+                        .x_sc_va = bufs.sc_va,
+                        .x_sum_va = bufs.sum_va,
                         .desc_va = gm.desc_va,
                         .router_ids_va = 0,
                         .out_va = out_va,
@@ -647,9 +678,9 @@ pub const Runner = struct {
                     );
                 } else {
                     const mm = abi.Hix2GgmlGemmA8Args{
-                        .x_i8_va = self.scratch.act_i8.va,
-                        .x_sc_va = self.scratch.act_sc.va,
-                        .x_sum_va = self.scratch.act_sum.va,
+                        .x_i8_va = bufs.i8_va,
+                        .x_sc_va = bufs.sc_va,
+                        .x_sum_va = bufs.sum_va,
                         .sorted_ids_va = 0,
                         .cta_info_va = 0,
                         .num_ctas_va = 0,
@@ -671,24 +702,20 @@ pub const Runner = struct {
             },
             .f16 => |fm| {
                 if (m_tokens <= 8) {
-                    const gv = abi.Hix2DenseGemvArgs{
-                        .x_va = x_f16_va,
-                        .w_va = fm.va,
-                        .out_f16_va = if (out_f32) 0 else out_va,
-                        .out_f32_va = if (out_f32) out_va else 0,
-                        .m_tokens = m_tokens,
-                        .n_rows = fm.rows,
-                        .k_cols = fm.cols,
-                        .use_slc = if (arch_spec.useSlcForMatrix(arch, m_tokens, 1, fm.rows, fm.cols, 256, m_tokens > 1)) 1 else 0,
-                    };
-                    const use_m8 = (m_tokens >= 2 and fm.rows >= 4) or (m_tokens <= 1 and fm.rows >= 512);
-                    if (use_m8) {
-                        const gx: u32 = (fm.rows + 3) / 4;
-                        const gy: u32 = (m_tokens + 7) / 8;
-                        try self.submitKernel(self.k.dense_gemv_m8, .{ gx, gy, 1 }, .{ 128, 1, 1 }, &gv, opts);
-                    } else {
-                        try self.submitKernel(self.k.dense_gemv, .{ (fm.rows + 1) / 2, m_tokens, 1 }, .{ 64, 1, 1 }, &gv, opts);
-                    }
+                    try dense_gemm.submitGemv(
+                        self.device,
+                        self.q,
+                        self.dev_idx,
+                        .{ .dense_gemv = self.k.dense_gemv, .dense_gemv_m8 = self.k.dense_gemv_m8 },
+                        x_f16_va,
+                        fm.va,
+                        out_va,
+                        m_tokens,
+                        fm.rows,
+                        fm.cols,
+                        out_f32,
+                        opts,
+                    );
                 } else {
                     const seg = [_]abi.Hix2DenseGemmSeg{.{
                         .x_va = x_f16_va,
@@ -719,6 +746,19 @@ pub const Runner = struct {
         }
     }
 
+    pub fn launchMatMulWithBufs(
+        self: *Runner,
+        mat: types.Mat,
+        x_va: u64,
+        out_va: u64,
+        m_tokens: u32,
+        out_f32: bool,
+        bufs: ActQuantBufs,
+    ) !void {
+        try self.launchQuantForMatWithBufs(mat, x_va, m_tokens, bufs);
+        try self.launchMatPreQuantedWithBufs(mat, x_va, out_va, m_tokens, out_f32, bufs, .{ .barrier = true });
+    }
+
     pub fn launchMatMul(
         self: *Runner,
         mat: types.Mat,
@@ -727,8 +767,7 @@ pub const Runner = struct {
         m_tokens: u32,
         out_f32: bool,
     ) !void {
-        try self.launchQuantForMat(mat, x_va, m_tokens);
-        try self.launchMatPreQuanted(mat, x_va, out_va, m_tokens, out_f32, .{ .barrier = true });
+        return self.launchMatMulWithBufs(mat, x_va, out_va, m_tokens, out_f32, self.defaultActBufs());
     }
 
     fn canShareActivationQuant(a: types.Mat, b: types.Mat) bool {

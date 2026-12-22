@@ -7,6 +7,7 @@ const std = @import("std");
 const abi = @import("abi");
 const util = @import("util");
 const hal = @import("../../hal/hal.zig");
+const arch_spec = @import("../../gpu/arch_spec.zig");
 const aql_graph = @import("../../hal/aql_graph.zig");
 const arena_mod = @import("../../mem/arena.zig");
 const kv_pager = @import("../../mem/kv_pager.zig");
@@ -404,8 +405,10 @@ pub const GlimmerDFlash2Runtime = struct {
             return;
         }
         // `fc` input width is 5 * hidden_size = 33280 > Runner's single-layer `act_i8`.
+        const arch = arch_spec.specForGfxTarget(rn.device.gfxTarget(rn.dev_idx));
         switch (mat) {
             .fq4 => |d| {
+                const fq4_bpw_x16: u32 = 64 + 512 / @max(@as(u32, 32), d.group_size);
                 const qa = abi.Hix2Fq4QuantA8Args{
                     .x_va = x_va,
                     .out_i8_va = self.fc_act_i8.va,
@@ -433,7 +436,7 @@ pub const GlimmerDFlash2Runtime = struct {
                         .out_stride = d.n_rows,
                         .group_size = d.group_size,
                         .out_f32 = 0,
-                        .use_slc = 1,
+                        .use_slc = if (arch_spec.useSlcForMatrix(arch, m_tokens, 8, d.n_rows, d.k_cols, fq4_bpw_x16, m_tokens > 1)) 1 else 0,
                         .out_mult = 1.0,
                     };
                     if (use_sk4) {
@@ -456,6 +459,7 @@ pub const GlimmerDFlash2Runtime = struct {
                         .out_stride = d.n_rows,
                         .group_size = d.group_size,
                         .out_f32 = 0,
+                        // fq4_gemm_a8 loads 8B/lane strided across rows along K; L1/L2 cache-line reuse across 16 kt_loc steps requires use_slc=0.
                         .use_slc = 0,
                         .out_mult = 1.0,
                     };
@@ -492,7 +496,7 @@ pub const GlimmerDFlash2Runtime = struct {
                         .expert_mod = 1,
                         .x_src_div = 1,
                         .out_f32 = 0,
-                        .use_slc = 1,
+                        .use_slc = if (arch_spec.useSlcForMatrix(arch, m_tokens, 4, fd.r_total, fd.k_cols, 64, m_tokens > 1)) 1 else 0,
                     };
                     try self.submitKernel(fk.gemv_a8, .{ g_r, m_tokens, 1 }, .{ 64, 1, 1 }, &dv);
                 } else {
@@ -558,7 +562,7 @@ pub const GlimmerDFlash2Runtime = struct {
                         .expert_mod = 1,
                         .x_src_div = 1,
                         .out_f32 = 0,
-                        .use_slc = 1,
+                        .use_slc = if (arch_spec.useSlcForMatrix(arch, m_tokens, 4, gd.r_total, gd.k_cols, 72, m_tokens > 1)) 1 else 0,
                     };
                     try self.submitKernel(kk.gemv_a8, .{ g_r, m_tokens, 1 }, .{ 64, 1, 1 }, &dv);
                 } else {

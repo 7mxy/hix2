@@ -1,5 +1,6 @@
 #pragma once
 
+#include "hix2_arch_spec.h"
 #include "hix2_common.h"
 #include "hix2_rdna.h"
 #include "hix2_wmma.h"
@@ -88,8 +89,8 @@ __device__ __forceinline__ void kir_v6_pf_dot4_64x128x64_impl(Hix2V6PfDot4Args a
     const int bid = static_cast<int>(blockIdx.x);
     if (bid >= tiles_m * tiles_n) return;
 
-    // kGroupM = 8 serpentine CTA swizzle for L2/L3 reuse of both A and W tiles.
-    constexpr int kGroupM = 8;
+    // kGroupM serpentine CTA swizzle for L2/L3 reuse of both A and W tiles.
+    constexpr int kGroupM = kTargetArch.default_rast_m(8, 4);
     const int group_blocks = kGroupM * tiles_n;
     const int group_id = bid / group_blocks;
     const int id_in_group = bid - group_id * group_blocks;

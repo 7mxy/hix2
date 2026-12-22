@@ -793,7 +793,7 @@ void hix2_lfm3_attn_tiled_f16(Hix2Lfm3AttnArgs a) {
 // ---------------------------------------------------------------------------
 namespace {
 
-using Lfm3MlpP = hix2_gemm_detail::GemmDesign<64, 64, 32, 8, 4, 2, 0, 8, true, 0, 1>;
+using Lfm3MlpP = hix2_gemm_detail::GemmDesign<64, 64, 32, 8, 4, 2, 0, hix2_kir::kTargetArch.default_rast_m(8, 4), true, 0, 1>;
 
 } // namespace
 

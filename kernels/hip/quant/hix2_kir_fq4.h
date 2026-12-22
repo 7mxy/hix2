@@ -13,25 +13,23 @@
 
 #include "../../../abi/common/hix2_fq4_abi.h"
 #include "../common/hix2_common.h"
+#include "../common/hix2_kir_sched.h"
 #include "../common/hix2_wmma.h"
 
 namespace hix2_kir {
 
 template <bool UseSlc>
 __device__ __forceinline__ uint32_t fq4_read_u32(G_CPTR(uint32_t) __restrict__ p) {
-#if defined(HIX2_RDNA3)
     if constexpr (UseSlc) {
         uint32_t v = __builtin_nontemporal_load(p);
         asm volatile("" : "+v"(v));
         return v;
     }
-#endif
     return *p;
 }
 
 template <bool UseSlc>
 __device__ __forceinline__ uint2 fq4_read_u64(G_CPTR(uint2) __restrict__ p) {
-#if defined(HIX2_RDNA3)
     if constexpr (UseSlc) {
         const uint64_t v = __builtin_nontemporal_load(reinterpret_cast<G_CPTR(uint64_t)>(p));
         uint32_t lo = static_cast<uint32_t>(v);
@@ -39,7 +37,6 @@ __device__ __forceinline__ uint2 fq4_read_u64(G_CPTR(uint2) __restrict__ p) {
         asm volatile("" : "+v"(lo), "+v"(hi));
         return make_uint2(lo, hi);
     }
-#endif
     return *p;
 }
 
@@ -272,15 +269,11 @@ __device__ __forceinline__ void fq4_gemv_a8_run(const Hix2Fq4GemvA8Args& args) {
 
 template <uint32_t CtaSk>
 __device__ __forceinline__ void fq4_gemv_a8_impl(const Hix2Fq4GemvA8Args& args) {
-#if defined(HIX2_RDNA3)
     if (hix2_readfirst_u32(args.use_slc) != 0u) {
         fq4_gemv_a8_run<CtaSk, true>(args);
     } else {
         fq4_gemv_a8_run<CtaSk, false>(args);
     }
-#else
-    fq4_gemv_a8_run<CtaSk, false>(args);
-#endif
 }
 
 // ---------------------------------------------------------------------------
@@ -410,11 +403,15 @@ __device__ __forceinline__ void fq4_gemm_a8_nowmma_run(const Hix2Fq4GemmA8Args& 
 #if defined(HIX2_RDNA3)
 template <bool UseSlc>
 __device__ __forceinline__ void fq4_gemm_a8_wmma_run(const Hix2Fq4GemmA8Args& args) {
-    const uint32_t m0 = static_cast<uint32_t>(blockIdx.x) * 64u;
+    uint32_t bm = static_cast<uint32_t>(blockIdx.x);
+    uint32_t rt = static_cast<uint32_t>(blockIdx.y);
+    const uint32_t ntm = (args.m_tokens + 63u) >> 6;
+    const uint32_t ntn = (args.n_rows + 63u) >> 6;
+    kir_rasterize_2d_serpentine<kTargetArch.default_rast_m(8, 4)>(bm, rt, ntm, ntn);
+    const uint32_t m0 = bm * 64u;
     if (m0 >= args.m_tokens || args.k_cols == 0u || (args.k_cols % HIX2_FQ4_GROUP_SIZE) != 0u) return;
     const uint32_t rem = args.m_tokens - m0;
     const uint32_t count = (rem < 64u) ? rem : 64u;
-    const uint32_t rt = static_cast<uint32_t>(blockIdx.y);
     if (rt * 64u >= args.n_rows) return;
 
     __shared__ __attribute__((aligned(16))) uint32_t x_lds[64][20];
@@ -543,15 +540,14 @@ __device__ __forceinline__ void fq4_gemm_a8_impl(const Hix2Fq4GemmA8Args& args) 
         }
         return;
     }
+#else
+    (void)UseWmma;
+#endif
     if (hix2_readfirst_u32(args.use_slc) != 0u) {
         fq4_gemm_a8_nowmma_run<true>(args);
     } else {
         fq4_gemm_a8_nowmma_run<false>(args);
     }
-#else
-    (void)UseWmma;
-    fq4_gemm_a8_nowmma_run<false>(args);
-#endif
 }
 
 } // namespace hix2_kir

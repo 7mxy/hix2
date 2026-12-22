@@ -1,6 +1,7 @@
 //! Shared dynamic prefill heuristics (Split-KV sizing from hardware CU count and attention geometry).
 
 const std = @import("std");
+const arch_spec = @import("../gpu/arch_spec.zig");
 const hal = @import("../hal/hal.zig");
 
 /// Returns the hardware CU count for `dev_idx` derived from `simdCount / 2`.
@@ -111,6 +112,36 @@ pub fn computeAttnSplits(
     );
 }
 
+/// Architecture-aware Split-KV sizing using `spec.l3StripeBytes()` (128 MiB gfx1030,
+/// 96 MiB gfx1100, 64 MiB gfx1101, 0 APU) to prevent Infinity Cache thrashing.
+pub fn computeAttnSplitsForArch(
+    spec: arch_spec.ArchSpec,
+    cu_count: u32,
+    m_tokens: u32,
+    br: u32,
+    n_kv: u32,
+    span_keys: u32,
+    block_size: u32,
+    min_blocks_per_split: u32,
+    max_splits: u32,
+    target_waves: u32,
+    kv_bytes_per_key: u64,
+) u32 {
+    return computeAttnSplitsL3(
+        cu_count,
+        m_tokens,
+        br,
+        n_kv,
+        span_keys,
+        block_size,
+        min_blocks_per_split,
+        max_splits,
+        target_waves,
+        kv_bytes_per_key,
+        spec.l3StripeBytes(),
+    );
+}
+
 /// Minimum sequence token count for chunkwise WY GDN recurrence and 2D conv+SiLU.
 /// Below this threshold, serial VGPR-resident recurrence (`gdn_recurrence`) and
 /// single-pass `gdn_conv_silu` avoid intermediate scratch traffic.
@@ -199,4 +230,12 @@ test "computeAttnSplitsL3 enforces L3 stripe cap on saturated long-context prefi
     try std.testing.expectEqual(@as(u32, 1), computeAttnSplitsL3(72, 4096, 8, 2, 2048, 16, 4, 32, 1, 4096, l3_cap));
     // l3_stripe_bytes == 0 matches computeAttnSplitsWithTarget
     try std.testing.expectEqual(@as(u32, 1), computeAttnSplitsL3(72, 4096, 8, 2, 131072, 16, 4, 32, 1, 4096, 0));
+
+    // Architecture-specific Infinity Cache stripes: gfx1030 (128 MiB) vs gfx1100 (96 MiB) vs gfx1101 (64 MiB).
+    const v620_splits = computeAttnSplitsForArch(arch_spec.specFor(.gfx1030), 72, 4096, 8, 2, 131072, 16, 4, 32, 1, 4096);
+    const xtx_splits = computeAttnSplitsForArch(arch_spec.specFor(.gfx1100), 96, 4096, 8, 2, 131072, 16, 4, 32, 1, 4096);
+    const w78_splits = computeAttnSplitsForArch(arch_spec.specFor(.gfx1101), 60, 4096, 8, 2, 131072, 16, 4, 32, 1, 4096);
+    try std.testing.expectEqual(@as(u32, 4), v620_splits);
+    try std.testing.expectEqual(@as(u32, 6), xtx_splits);
+    try std.testing.expectEqual(@as(u32, 8), w78_splits);
 }

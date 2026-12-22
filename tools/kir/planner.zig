@@ -451,8 +451,23 @@ pub fn planCachePolicy(
     num_cus: ?u32,
     elem_bytes: u32,
 ) CachePolicy {
+    const eb = @max(@as(u32, 1), elem_bytes);
+    return planCachePolicyQuant(target, problem, m, n, k, num_cus, eb, eb * 128);
+}
+
+pub fn planCachePolicyQuant(
+    target: TargetSpec,
+    problem: TileProblem,
+    m: u32,
+    n: u32,
+    k: u32,
+    num_cus: ?u32,
+    act_elem_bytes: u32,
+    weight_bpw_x16: u32,
+) CachePolicy {
     const cus = @max(@as(u32, 1), num_cus orelse target.default_cus);
-    const eb: u64 = elem_bytes;
+    const aeb: u64 = @max(@as(u32, 1), act_elem_bytes);
+    const bpw: u32 = @max(@as(u32, 1), weight_bpw_x16);
     const ntm = @max(@as(u32, 1), (m + problem.bm - 1) / problem.bm);
     const ntn = @max(@as(u32, 1), (n + problem.bn - 1) / problem.bn);
     const nk = @max(@as(u32, 1), (k + problem.bk - 1) / problem.bk);
@@ -471,8 +486,8 @@ pub fn planCachePolicy(
         const eff_llc: u64 = if (l3_bytes > 0) l3_bytes else l2_bytes;
         while (cand > 2) {
             const act_m: u64 = @as(u64, @min(cand, ntm)) * problem.bm;
-            const act_n: u64 = @as(u64, @min(ntn, 8)) * problem.bn;
-            const grp_ws = (act_m + act_n) * @as(u64, k) * eb;
+            const act_n: u32 = @min(ntn, 8) * problem.bn;
+            const grp_ws = act_m * @as(u64, k) * aeb + TargetSpec.packedMatrixBytes(act_n, k, bpw);
             if (grp_ws <= eff_llc) break;
             cand /= 2;
         }
@@ -480,18 +495,18 @@ pub fn planCachePolicy(
     }
 
     const grp_rows: u64 = @as(u64, @min(ntm, @max(@as(u32, 1), rast_m))) * problem.bm;
-    const ws_a: u64 = grp_rows * @as(u64, k) * eb;
-    const active_cols: u64 = @min(@as(u64, n), @max(@as(u64, problem.bn), (@as(u64, cus) * problem.bn) / @max(@as(u32, 1), ntm)));
-    const ws_b: u64 = active_cols * @as(u64, k) * eb;
+    const ws_a: u64 = grp_rows * @as(u64, k) * aeb;
+    const active_cols: u32 = @intCast(@min(@as(u64, n), @max(@as(u64, problem.bn), (@as(u64, cus) * problem.bn) / @max(@as(u32, 1), ntm))));
+    const ws_b: u64 = TargetSpec.packedMatrixBytes(active_cols, k, bpw);
     const working_set_bytes = ws_a + ws_b;
 
-    const l1_tile_bytes: u64 = (@as(u64, problem.bm) * problem.bk + @as(u64, problem.bn) * problem.bk) * eb;
+    const l1_tile_bytes: u64 = @as(u64, problem.bm) * problem.bk * aeb + TargetSpec.packedMatrixBytes(problem.bn, problem.bk, bpw);
     const fits_l1 = l1_tile_bytes <= l1_bytes;
     const fits_l2 = working_set_bytes <= l2_bytes;
     const fits_l3 = (l3_bytes > 0 and working_set_bytes <= l3_bytes) or (l3_bytes == 0 and fits_l2);
 
-    const total_weight_bytes: u64 = @as(u64, n) * @as(u64, k) * eb;
-    const llc_threshold: u64 = ((if (l3_bytes > 0) l3_bytes else l2_bytes * 2) * 3) / 4;
+    const total_weight_bytes: u64 = TargetSpec.packedMatrixBytes(n, k, bpw);
+    const llc_threshold: u64 = target.llcThresholdBytes();
     const use_slc = total_weight_bytes > llc_threshold and m <= problem.bm;
 
     const spatial = ntm * ntn;
@@ -499,9 +514,9 @@ pub fn planCachePolicy(
     if (problem.split_k and spatial < 2 * cus and nk >= 4) {
         const target_ctas = @max(spatial, cus * 2);
         rec_sk = @max(@as(u32, 1), @min(@as(u32, 16), @min(nk / 4, (target_ctas + spatial - 1) / spatial)));
-        const a_bytes: u64 = @as(u64, m) * @as(u64, k) * eb;
-        while (rec_sk > 1 and a_bytes > 4 * 1024 * 1024) {
-            const split_bytes: u64 = (@as(u64, k) * eb) / rec_sk;
+        const a_bytes: u64 = @as(u64, m) * @as(u64, k) * aeb;
+        while (rec_sk > 1 and a_bytes > l2_bytes) {
+            const split_bytes: u64 = (@as(u64, k) * aeb) / rec_sk;
             if (split_bytes >= 4096 and (split_bytes & 4095) == 0) {
                 rec_sk -= 1;
             } else {

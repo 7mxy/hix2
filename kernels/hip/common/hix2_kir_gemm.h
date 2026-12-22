@@ -122,7 +122,8 @@ __device__ __forceinline__ void kir_dense_gemm_dispatch(const Hix2DenseGemmArgs&
     const int ntm = (M + P::BM - 1) / P::BM;
     const int ntn = (N + P::BN - 1) / P::BN;
     int tm = 0, tn = 0;
-    kir_rasterize_tile<P::RAST>(static_cast<int>(bid - sg.g_begin), ntm, ntn, tm, tn);
+    const int rast_m = (p.pad > 0u) ? static_cast<int>(p.pad) : P::RAST;
+    kir_rasterize_tile_runtime(static_cast<int>(bid - sg.g_begin), ntm, ntn, rast_m, tm, tn);
 
     int kt0 = 0;
     int kt1 = -1;

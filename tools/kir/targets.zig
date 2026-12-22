@@ -97,6 +97,21 @@ pub const TargetSpec = struct {
     pub fn l3Bytes(self: TargetSpec) u64 {
         return @as(u64, self.l3_infinity_cache_mb) * 1024 * 1024;
     }
+
+    pub fn l3StripeBytes(self: TargetSpec) u64 {
+        return self.l3Bytes();
+    }
+
+    pub fn llcThresholdBytes(self: TargetSpec) u64 {
+        const l3_b = self.l3Bytes();
+        const eff_llc: u64 = if (l3_b > 0) l3_b else self.l2Bytes() * 2;
+        return (eff_llc * 3) / 4;
+    }
+
+    pub fn packedMatrixBytes(rows: u32, cols: u32, bpw_x16: u32) u64 {
+        const bits = @as(u64, rows) * @as(u64, cols) * @as(u64, @max(@as(u32, 1), bpw_x16));
+        return (bits + 127) / 128;
+    }
 };
 
 pub const ArchPeakSpec = struct {

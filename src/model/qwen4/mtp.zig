@@ -8,6 +8,7 @@ const KvPagerMod = @import("../../mem/kv_pager.zig");
 const RadixMod = @import("../../mem/radix_tree.zig");
 const model_config = @import("../../loader/model_config.zig");
 const api = @import("../../server/openai_anthropic.zig");
+const arch_spec = @import("../../gpu/arch_spec.zig");
 const spec = @import("../../spec/spec.zig");
 const dense_gemm = @import("../dense_gemm.zig");
 const prefill_heuristics = @import("../prefill_heuristics.zig");
@@ -2434,9 +2435,12 @@ pub const MtpRuntime = struct {
                     const sel_cnts_va = if (use_sparse != 0) rk.scratch.qsa_sel_counts.va + attn_toff * 4 else 0;
                     const attn_opts = if (bi == 0) q_pipe else q_par;
                     if (attn_len > 8 and !active_capture and h_kv > 0 and (h_q % h_kv) == 0 and (h_q / h_kv) <= 8 and D == 256) {
+                        const arch = arch_spec.specForGfxTarget(engine.device.gfxTarget(rk.dev_idx));
+                        const qsa_rec_bytes: u64 = @intCast(KvPagerMod.headRecordBytes(engine.cfg.kv_mode, D));
+                        const kv_bytes_per_key: u64 = if (use_sparse == 0) 2 * @as(u64, h_kv) * qsa_rec_bytes else 0;
                         const n_splits_i: u32 = if (attn_len > engine.max_split_toks) 1 else blk: {
                             const tile_q: u32 = if (attn_len >= 12) 8 else 4;
-                            break :blk prefill_heuristics.computeAttnSplits(cu_count, attn_len, tile_q, h_kv, span, 16, 4, @intCast(types.qsa_max_splits));
+                            break :blk prefill_heuristics.computeAttnSplitsL3(cu_count, attn_len, tile_q, h_kv, span, 16, 4, @intCast(types.qsa_max_splits), 1, kv_bytes_per_key, if (use_sparse == 0) arch.l3StripeBytes() else 0);
                         };
                         try forward.submitQsaAttnPrefillRes(
                             engine,

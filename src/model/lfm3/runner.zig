@@ -8,10 +8,12 @@ const std = @import("std");
 const abi = @import("abi");
 const util = @import("util");
 const hal = @import("../../hal/hal.zig");
+const arch_spec = @import("../../gpu/arch_spec.zig");
 const aql_graph = @import("../../hal/aql_graph.zig");
 const arena_mod = @import("../../mem/arena.zig");
 const hix2pack = @import("../../loader/hix2pack.zig");
 const dense_gemm = @import("../dense_gemm.zig");
+const prefill_heuristics = @import("../prefill_heuristics.zig");
 const cfgm = @import("config.zig");
 const a8_sim = @import("a8_sim.zig");
 const glp = @import("../../loader/glp.zig");
@@ -164,6 +166,25 @@ const attn_split_keys: u32 = 256;
 const gemm_partial_bytes: usize = 8 * 1024 * 1024;
 const mega_max_ctas: u32 = 512;
 
+fn computeLfm3AttnSplits(device: hal.DeviceHAL, dev_idx: u32, m_tokens: u32, span: u32) u32 {
+    const spec = arch_spec.specForGfxTarget(device.gfxTarget(dev_idx));
+    const cu_count = prefill_heuristics.cuCount(device, dev_idx);
+    const kv_bytes_per_key: u64 = 2 * @as(u64, C.n_kv) * @as(u64, C.head_dim) * @sizeOf(u16);
+    return prefill_heuristics.computeAttnSplitsForArch(
+        spec,
+        cu_count,
+        m_tokens,
+        1,
+        C.n_kv,
+        span,
+        attn_split_keys,
+        1,
+        max_attn_splits,
+        1,
+        kv_bytes_per_key,
+    );
+}
+
 /// Bytes of split-K scratch `launchAttn` may use for a call with `m` tokens.
 pub fn attnPartialBytes(m: u32, n_q: u32, head_dim: u32) usize {
     return @as(usize, m) * n_q * max_attn_splits * (head_dim + 2) * 4;
@@ -199,7 +220,7 @@ fn launchAttnImpl(
     }
     const ctx = a.start_pos + a.m_tokens;
     const span = if (a.window != 0) @min(ctx, a.window) else ctx;
-    a.n_splits = std.math.clamp((span + attn_split_keys - 1) / attn_split_keys, 1, max_attn_splits);
+    a.n_splits = computeLfm3AttnSplits(device, q.dev_idx, a.m_tokens, span);
     if (a.n_splits == 1) {
         a.partial_va = 0;
         try device.submitKernelEx(q, k.attn_split, .{ 1, a.n_kv, a.m_tokens }, .{ 32 * group, 1, 1 }, 0, std.mem.asBytes(&a), sig, opts);
@@ -1121,9 +1142,10 @@ pub const Runner = struct {
     }
 
     fn multi(self: *Runner, m: u32, k_cols: u32, segs: []const abi.Hix2BatchedDenseSeg) !void {
-        var w_bytes: u64 = 0;
-        for (segs) |s| w_bytes += @as(u64, s.n_rows) * @as(u64, k_cols) * 2;
-        const use_slc: u32 = if (m <= 1 and w_bytes > 4 * 1024 * 1024) 1 else 0;
+        var total_n: u32 = 0;
+        for (segs) |sg| total_n +|= sg.n_rows;
+        const spec = arch_spec.specForGfxTarget(self.device.gfxTarget(self.q.dev_idx));
+        const use_slc: u32 = if (arch_spec.useSlcForMatrix(spec, m, 8, total_n, k_cols, 256, m > 1)) 1 else 0;
         try dense_gemm.submitBatchedMultiEx(
             self.device,
             self.q,
@@ -1280,7 +1302,7 @@ pub const Runner = struct {
             };
             try self.submit(self.k.qk_prep, .{ n, C.n_q + 2 * C.n_kv, 1 }, .{ 32, 1, 1 }, &pa);
             const span = if (sliding) @min(self.batch_max_ctx, C.sliding_window) else self.batch_max_ctx;
-            const n_splits = std.math.clamp((span + attn_split_keys - 1) / attn_split_keys, 1, max_attn_splits);
+            const n_splits = computeLfm3AttnSplits(self.device, self.q.dev_idx, n, span);
             const aa = abi.Hix2Lfm3AttnArgs{
                 .q_va = self.qo,
                 .k_cache_va = 0,
@@ -1599,9 +1621,9 @@ pub const Runner = struct {
             const r0 = refs[0];
             first_capture_pos[0] = r0.start_pos;
             const ctx = r0.start_pos + 1;
-            const full_splits = std.math.clamp((ctx + attn_split_keys - 1) / attn_split_keys, 1, max_attn_splits);
+            const full_splits = computeLfm3AttnSplits(self.device, self.q.dev_idx, 1, ctx);
             const sl_span = @min(ctx, C.sliding_window);
-            const sliding_splits = std.math.clamp((sl_span + attn_split_keys - 1) / attn_split_keys, 1, max_attn_splits);
+            const sliding_splits = computeLfm3AttnSplits(self.device, self.q.dev_idx, 1, sl_span);
             const gkey = Lfm3GraphKey{
                 .block_table = r0.st.block_table,
                 .conv_all_va = r0.st.conv_all.va,

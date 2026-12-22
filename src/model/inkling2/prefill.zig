@@ -1,5 +1,6 @@
 const std = @import("std");
 const abi = @import("abi");
+const arch_spec = @import("../../gpu/arch_spec.zig");
 const util = @import("util");
 const hal = @import("../../hal/hal.zig");
 const ArenaMod = @import("../../mem/arena.zig");
@@ -203,7 +204,7 @@ fn submitLmHeadGemv(
     hidden_size: u32,
     opts: hal.DispatchOpts,
 ) !void {
-    const w_bytes: u64 = @as(u64, v_loc) * hidden_size * 2;
+    const lm_spec = arch_spec.specForGfxTarget(device.gfxTarget(q.dev_idx));
     const lm = abi.Hix2DenseGemvArgs{
         .x_va = x_va,
         .w_va = w_va,
@@ -212,7 +213,7 @@ fn submitLmHeadGemv(
         .m_tokens = m_tokens,
         .n_rows = v_loc,
         .k_cols = hidden_size,
-        .use_slc = if (m_tokens <= 1 and w_bytes > 4 * 1024 * 1024) 1 else 0,
+        .use_slc = if (arch_spec.useSlcForMatrix(lm_spec, m_tokens, 1, v_loc, hidden_size, 256, m_tokens > 1)) 1 else 0,
     };
     if (k.dense_gemv_m8) |k_m8| {
         if ((m_tokens <= 1 and v_loc >= 512) or (m_tokens >= 2 and v_loc >= 4)) {
@@ -426,12 +427,22 @@ pub const PrefillWorkspace = struct {
     }
 };
 
-pub fn computePrefillL3Splits(pos_start: u32, cur_m: u32, window: u32, nkv: u32, cu_count: u32, kv_mode: PagerMod.KvCacheMode) struct { num_splits: u32, tiles_per_split: u32 } {
+pub const PrefillL3Splits = struct { num_splits: u32, tiles_per_split: u32 };
+
+pub fn computePrefillL3SplitsForArch(
+    spec: arch_spec.ArchSpec,
+    pos_start: u32,
+    cur_m: u32,
+    window: u32,
+    nkv: u32,
+    cu_count: u32,
+    kv_mode: PagerMod.KvCacheMode,
+) PrefillL3Splits {
     if (window > 0) return .{ .num_splits = 1, .tiles_per_split = 0 };
     const t1: u32 = (pos_start + cur_m + 63) / 64;
     if (t1 <= 32) return .{ .num_splits = 1, .tiles_per_split = 0 };
-    const cu_target: u32 = if (cu_count > 0) cu_count else 72;
-    const is_rdna3 = cu_target >= 96;
+    const cu_target: u32 = if (cu_count > 0) cu_count else spec.default_cus;
+    const is_rdna3 = (spec.family == .rdna3 or spec.family == .rdna4);
     const q_tiles: u32 = (cur_m + 15) / 16;
     const base_ctas: u32 = @max(@as(u32, 1), q_tiles * @max(@as(u32, 1), nkv));
     const l3_min: u32 = if (is_rdna3) blk: {
@@ -439,11 +450,13 @@ pub fn computePrefillL3Splits(pos_start: u32, cur_m: u32, window: u32, nkv: u32,
         if (t1 < 512) break :blk 8;
         break :blk if (kv_mode == .fp16) 16 else 12;
     } else blk: {
-        // On RDNA2 (128 MiB Infinity Cache), FP16 KV >= 64K tokens exceeds L3 capacity and
-        // >= 16K tokens with large chunks (cur_m >= 512, base_ctas >= 2*cu_target) thrashes L3;
-        // keep splits=1 so CUs stay saturated without multiplying DRAM/L3 traffic.
+        // On RDNA2 Infinity Cache, FP16 KV exceeding L3 stripe capacity with large
+        // chunks thrashes L3; keep splits=1 so CUs stay saturated without multiplying DRAM/L3 traffic.
+        const l3_b = spec.l3StripeBytes();
+        const bytes_per_tile: u64 = if (kv_mode == .fp16) 64 * 2 * 256 else 64 * 2 * 136;
+        const l3_tile_cap: u32 = if (l3_b > 0) @intCast(@max(@as(u64, 256), l3_b / (@max(@as(u64, 1), nkv) * bytes_per_tile))) else 256;
         if (kv_mode == .fp16 and t1 >= 1024 and base_ctas >= cu_target) break :blk 1;
-        if (kv_mode == .fp16 and cur_m >= 512 and t1 >= 256 and base_ctas >= cu_target * 2) break :blk 1;
+        if (kv_mode == .fp16 and cur_m >= 512 and t1 >= l3_tile_cap and base_ctas >= cu_target * 2) break :blk 1;
         if (t1 <= 256) break :blk if (kv_mode == .int8_per32) 2 else 4;
         if (t1 < 1024) break :blk if (kv_mode == .int8_per32) 4 else 8;
         break :blk 8;
@@ -454,6 +467,12 @@ pub fn computePrefillL3Splits(pos_start: u32, cur_m: u32, window: u32, nkv: u32,
     const num_splits: u32 = @min(abi.HIX2_PREFILL_MAX_SPLITS, @min(arch_cap, @min(max_useful, @max(l3_min, cu_splits))));
     const tps: u32 = (t1 + num_splits - 1) / num_splits;
     return .{ .num_splits = num_splits, .tiles_per_split = tps };
+}
+
+pub fn computePrefillL3Splits(pos_start: u32, cur_m: u32, window: u32, nkv: u32, cu_count: u32, kv_mode: PagerMod.KvCacheMode) PrefillL3Splits {
+    const cu_target: u32 = if (cu_count > 0) cu_count else 72;
+    const spec = arch_spec.specFor(if (cu_target >= 96) .gfx1100 else .gfx1030);
+    return computePrefillL3SplitsForArch(spec, pos_start, cur_m, window, nkv, cu_count, kv_mode);
 }
 
 pub fn submitDenseGemm(
@@ -792,7 +811,8 @@ fn submitVisitPreD1(
 
     // Stage C2+C3: Tiled FlashAttention (Infinity Cache L3 Split-KV for long full-attention contexts)
     const q_tiles: u32 = (cur_m_u32 + 15) / 16;
-    const l3_cfg = computePrefillL3Splits(pos_u32, cur_m_u32, ve.window, nkv, m.mega_ctas, kv_mode);
+    const arch_for_l3 = arch_spec.specForGfxTarget(m.device.gfxTarget(q.dev_idx));
+    const l3_cfg = computePrefillL3SplitsForArch(arch_for_l3, pos_u32, cur_m_u32, ve.window, nkv, m.mega_ctas, kv_mode);
     if (l3_cfg.num_splits == 1) {
         const at_args = abi.Hix2PrefillAttnArgs{
             .q_raw_va = ws.q_raw_s.va,
@@ -3320,7 +3340,8 @@ pub fn runRaggedStep48VisitTp(
     const want_pref_taps = (out_pref_taps_bf16 != null) and pref_capture_last;
     for (0..PagerMod.NUM_VISITS) |v| {
         const ve = PagerMod.VISIT_TABLE[v];
-        const l3_cfg = computePrefillL3Splits(pref_pos_u32, P_u32, ve.window, nkv, models[0].mega_ctas, kv_mode);
+        const arch_for_l3 = arch_spec.specForGfxTarget(models[0].device.gfxTarget(queues[0].dev_idx));
+        const l3_cfg = computePrefillL3SplitsForArch(arch_for_l3, pref_pos_u32, P_u32, ve.window, nkv, models[0].mega_ctas, kv_mode);
         const q_tiles: u32 = (P_u32 + 15) / 16;
 
         for (0..w) |r| {

@@ -99,6 +99,45 @@ __device__ __forceinline__ void kir_rasterize_tile(int lb, int ntm, int ntn, int
     }
 }
 
+__device__ __forceinline__ void kir_rasterize_tile_runtime(int lb, int ntm, int ntn, int rast_m, int& tm, int& tn) {
+    if (rast_m <= 1 || ntm <= 1 || ntn <= 1) {
+        tn = lb % ntn;
+        tm = lb / ntn;
+    } else {
+        const int per_group = rast_m * ntn;
+        const int group = lb / per_group;
+        const int first_m = group * rast_m;
+        const int rem = ntm - first_m;
+        const int gsz = (rem < rast_m) ? rem : rast_m;
+        const int in_grp = lb % per_group;
+        tm = first_m + (in_grp % gsz);
+        const int col_in_grp = in_grp / gsz;
+        tn = ((group & 1) == 0) ? col_in_grp : (ntn - 1 - col_in_grp);
+    }
+}
+
+template <int RastM>
+__device__ __forceinline__ void kir_rasterize_2d_serpentine(
+    uint32_t& bm,
+    uint32_t& bn,
+    uint32_t ntm,
+    uint32_t ntn) {
+    if constexpr (RastM > 1) {
+        if (ntm > 1u && ntn > 1u) {
+            const uint32_t lin = bm * ntn + bn;
+            const uint32_t per_grp = static_cast<uint32_t>(RastM) * ntn;
+            const uint32_t grp = lin / per_grp;
+            const uint32_t in_grp = lin - grp * per_grp;
+            const uint32_t m_grp = grp * static_cast<uint32_t>(RastM);
+            const uint32_t m_rem = ntm - m_grp;
+            const uint32_t gsz = (m_rem < static_cast<uint32_t>(RastM)) ? m_rem : static_cast<uint32_t>(RastM);
+            bm = m_grp + (in_grp % gsz);
+            const uint32_t col_in_grp = in_grp / gsz;
+            bn = ((grp & 1u) != 0u) ? (ntn - 1u - col_in_grp) : col_in_grp;
+        }
+    }
+}
+
 __device__ __forceinline__ void kir_split_k_range(int nk_total, int split_k, int z, int& kt0, int& kt1) {
     kt0 = (z * nk_total) / split_k;
     kt1 = ((z + 1) * nk_total) / split_k;

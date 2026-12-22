@@ -25,6 +25,7 @@
 #include "hix2_fwht.h"
 #include "hix2_hi2_v5.h"
 #include "hix2_kir_quant.h"
+#include "hix2_kir_sched.h"
 #include "hix2_wmma.h"
 
 namespace hix2_kir {
@@ -897,15 +898,11 @@ __device__ __forceinline__ void fitq_gemv_a8_impl(const Hix2FitqGemvA8Args& args
     const uint32_t tid = static_cast<uint32_t>(threadIdx.x);
     const uint32_t wave = tid >> 5;
     const uint32_t lane = tid & 31u;
-#if defined(HIX2_RDNA3)
     if (args.use_slc != 0u) {
         fitq_gemv_a8_single_body<CodeId, true, CtaSk>(args, desc, rt, pid, xrow, wave, lane);
     } else {
         fitq_gemv_a8_single_body<CodeId, false, CtaSk>(args, desc, rt, pid, xrow, wave, lane);
     }
-#else
-    fitq_gemv_a8_single_body<CodeId, false, CtaSk>(args, desc, rt, pid, xrow, wave, lane);
-#endif
 }
 
 template <uint32_t CodeId, bool UseSlc, uint32_t CtaSk>
@@ -1017,15 +1014,11 @@ __device__ __forceinline__ void fitq_gemv_a8_grouped_impl(const Hix2FitqGemvA8Gr
     const uint32_t tid = static_cast<uint32_t>(threadIdx.x);
     const uint32_t wave = tid >> 5;
     const uint32_t lane = tid & 31u;
-#if defined(HIX2_RDNA3)
     if (args.use_slc != 0u) {
         fitq_gemv_a8_grouped_body<CodeId, true, CtaSk>(args, desc, rt, m_cnt, xr_lo, xr_hi, op_lo, op_hi, wave, lane);
     } else {
         fitq_gemv_a8_grouped_body<CodeId, false, CtaSk>(args, desc, rt, m_cnt, xr_lo, xr_hi, op_lo, op_hi, wave, lane);
     }
-#else
-    fitq_gemv_a8_grouped_body<CodeId, false, CtaSk>(args, desc, rt, m_cnt, xr_lo, xr_hi, op_lo, op_hi, wave, lane);
-#endif
 }
 
 template <uint32_t CodeId, bool SplitK>
@@ -1038,6 +1031,7 @@ __device__ __forceinline__ void fitq_gemm_a8_impl(const Hix2FitqGemmA8Args& args
     uint32_t eid = 0u;
     uint32_t start = 0u;
     uint32_t count = 0u;
+    uint32_t rt = static_cast<uint32_t>(blockIdx.y);
     if (is_moe) {
         const uint32_t n_ctas = hix2_readfirst_u32(*reinterpret_cast<G_CPTR(uint32_t)>(args.num_ctas_va));
         if (static_cast<uint32_t>(blockIdx.x) >= n_ctas) return;
@@ -1048,14 +1042,17 @@ __device__ __forceinline__ void fitq_gemm_a8_impl(const Hix2FitqGemmA8Args& args
         if (count == 0u) return;
         if (count > 32u) count = 32u;
     } else {
-        const uint32_t m0 = static_cast<uint32_t>(blockIdx.x) * 32u;
+        uint32_t bm = static_cast<uint32_t>(blockIdx.x);
+        const uint32_t ntm = (args.pairs + 31u) >> 5;
+        const uint32_t ntn = static_cast<uint32_t>(gridDim.y);
+        kir_rasterize_2d_serpentine<kTargetArch.default_rast_m(8, 4)>(bm, rt, ntm, ntn);
+        const uint32_t m0 = bm * 32u;
         if (m0 >= args.pairs) return;
         start = m0;
         const uint32_t rem = args.pairs - m0;
         count = (rem < 32u) ? rem : 32u;
     }
 
-    const uint32_t rt = static_cast<uint32_t>(blockIdx.y);
     G_CPTR(Hix2FitqDesc) desc = reinterpret_cast<G_CPTR(Hix2FitqDesc)>(args.descs_va) + eid;
     if (desc->code != CodeId) return;
     if (rt >= ((desc->r_total + 63u) >> 6)) return;

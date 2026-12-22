@@ -6,6 +6,7 @@ const std = @import("std");
 const abi = @import("abi");
 const util = @import("util");
 const hal = @import("../../hal/hal.zig");
+const arch_spec = @import("../../gpu/arch_spec.zig");
 const aql_graph = @import("../../hal/aql_graph.zig");
 const arena_mod = @import("../../mem/arena.zig");
 const expert_pager = @import("../../mem/expert_pager.zig");
@@ -1362,7 +1363,8 @@ pub const Runner = struct {
     fn submitF16Mat(self: *Runner, rk: *RankState, m: types.F16Mat, x_va: u64, out_va: u64, m_tokens: u32, out_f32: bool) !void {
         const use_tiled_dense = (m_tokens > 8) and (m.rows >= 32) and ((m.cols & 7) == 0);
         if (!use_tiled_dense) {
-            const weight_bytes: u64 = @as(u64, m.rows) * m.cols * 2;
+            const spec = arch_spec.specForGfxTarget(self.device.gfxTarget(rk.dev_idx));
+            const use_slc: u32 = if (arch_spec.useSlcForMatrix(spec, m_tokens, 1, m.rows, m.cols, 256, m_tokens > 1)) 1 else 0;
             const ga = abi.Hix2DenseGemvArgs{
                 .x_va = x_va,
                 .w_va = m.va,
@@ -1371,7 +1373,7 @@ pub const Runner = struct {
                 .m_tokens = m_tokens,
                 .n_rows = m.rows,
                 .k_cols = m.cols,
-                .use_slc = if (weight_bytes > 4 * 1024 * 1024) 1 else 0,
+                .use_slc = use_slc,
             };
             const can_smalln = self.m5_smalln_gemv and
                 (m.cols >= 512) and ((m.cols & 7) == 0) and
@@ -1442,6 +1444,10 @@ pub const Runner = struct {
                 const n_rt: u32 = (hm.rows + 15) / 16;
                 const n_kt: u32 = hm.cols / 16;
                 if (m_tokens <= 8) {
+                    const spec = arch_spec.specForGfxTarget(self.device.gfxTarget(rk.dev_idx));
+                    const bpw_x16: u32 = arch_spec.hi2V6BpwX16(hm.desc0.n_words);
+                    const slc_bit: u32 = if (arch_spec.useSlcForMatrix(spec, m_tokens, 16, hm.rows, hm.cols, bpw_x16, false)) 1 else 0;
+                    const cid18_dis: u32 = if (self.m5_cid18_gemv) 0 else 2;
                     const dv = abi.Hix2V5GemvA8Args{
                         .x_i8_va = rk.scratch.x_i8.va,
                         .x_sc_va = rk.scratch.x_sc.va,
@@ -1453,7 +1459,7 @@ pub const Runner = struct {
                         .expert_mod = 1,
                         .x_src_div = 1,
                         .out_f32 = 0,
-                        .use_slc = if (self.m5_cid18_gemv) 1 else 3,
+                        .use_slc = slc_bit | cid18_dis,
                     };
                     const v6_soa = (hm.desc0.flags & abi.HIX2_HI2V6_FLAG_SOA) != 0;
                     const no_cb3 = (hm.desc0.flags & abi.HIX2_HI2V6_FLAG_HAS_CB3) == 0;
@@ -2102,6 +2108,9 @@ pub const Runner = struct {
                     };
                     try self.submitKernel(rk, rk.k.qwen4_moe_group_small_m.?, .{ 1, 1, 1 }, .{ 64, 1, 1 }, &ga);
 
+                    const spec = arch_spec.specForGfxTarget(self.device.gfxTarget(rk.dev_idx));
+                    const cid18_dis: u32 = if (self.m5_cid18_gemv) 0 else 2;
+                    const w1_slc: u32 = if (arch_spec.useSlcForMoe(spec, sub_m, eb.n_experts, eb.w1_rows_local, eb.w1_cols, arch_spec.hi2V6BpwX16(eb.w1_desc0.n_words))) 1 else 0;
                     const g1 = abi.Hix2V5GemvA8GroupedArgs{
                         .x_i8_va = rk.scratch.x_i8.va,
                         .x_sc_va = rk.scratch.x_sc.va,
@@ -2111,7 +2120,7 @@ pub const Runner = struct {
                         .out_va = rk.scratch.moe_slot_w1.va,
                         .out_stride = eb.w1_rows_local,
                         .out_f32 = 0,
-                        .use_slc = if (self.m5_cid18_gemv) 1 else 3,
+                        .use_slc = w1_slc | cid18_dis,
                         .x_is_pid = 0,
                     };
                     try self.submitKernel(rk, selectV6GroupedKernel(&rk.k, moe_plan.w1_fast_cid), .{ (eb.w1_rows_local + 15) / 16, sub_pairs, 1 }, .{ moe_plan.w1_blk, 1, 1 }, &g1);
@@ -2147,6 +2156,7 @@ pub const Runner = struct {
                         try self.quantizeInputFwht(rk, rk.scratch.moe_slot_w1.va, sub_pairs, eb.w2_cols_local, eb.w2_col_off);
                     }
 
+                    const w2_slc: u32 = if (arch_spec.useSlcForMoe(spec, sub_m, eb.n_experts, eb.w2_rows, eb.w2_cols_local, arch_spec.hi2V6BpwX16(eb.w2_desc0.n_words))) 1 else 0;
                     const g2 = abi.Hix2V5GemvA8GroupedArgs{
                         .x_i8_va = rk.scratch.x_i8.va,
                         .x_sc_va = rk.scratch.x_sc.va,
@@ -2156,7 +2166,7 @@ pub const Runner = struct {
                         .out_va = rk.scratch.moe_slot_w2.va,
                         .out_stride = eb.w2_rows,
                         .out_f32 = 0,
-                        .use_slc = if (self.m5_cid18_gemv) 1 else 3,
+                        .use_slc = w2_slc | cid18_dis,
                         .x_is_pid = 1,
                     };
                     try self.submitKernel(rk, selectV6GroupedKernel(&rk.k, moe_plan.w2_fast_cid), .{ (eb.w2_rows + 15) / 16, sub_pairs, 1 }, .{ moe_plan.w2_blk, 1, 1 }, &g2);
@@ -2291,6 +2301,7 @@ pub const Runner = struct {
                 try self.submitKernel(rk, rk.k.mxfp_moe_sort_1cta, .{ 1, 1, 1 }, .{ 256, 1, 1 }, &sa);
 
                 const max_blks: u32 = @min(sub_pairs, n_exp) + (sub_pairs + bm - 1) / bm;
+                const m1_spec = arch_spec.specForGfxTarget(self.device.gfxTarget(rk.dev_idx));
                 const m1 = abi.Hix2Mxfp4MoeArgs{
                     .a_va = lat_sub_va,
                     .a_scale_va = 0,
@@ -2310,7 +2321,7 @@ pub const Runner = struct {
                     .mul_topk_weight = 0,
                     .output_topk = 0,
                     .out_f32 = 0,
-                    .use_slc = 1,
+                    .use_slc = if (arch_spec.useSlcForMoe(m1_spec, sub_m, eb.n_experts, eb.w1_rows_local, eb.w1_cols, 68)) 1 else 0,
                 };
                 if (use_gemv) {
                     try self.submitKernel(rk, rk.k.mxfp4_moe_gemv_f16, .{ (eb.w1_rows_local + 1) / 2, max_blks, 1 }, .{ 64, 1, 1 }, &m1);
@@ -2326,6 +2337,7 @@ pub const Runner = struct {
                 };
                 try self.submitKernel(rk, rk.k.clamped_relu2, .{ (act_m.n_elems + 255) / 256, 1, 1 }, .{ 256, 1, 1 }, &act_m);
 
+                const m2_spec = arch_spec.specForGfxTarget(self.device.gfxTarget(rk.dev_idx));
                 const m2 = abi.Hix2Mxfp4MoeArgs{
                     .a_va = rk.scratch.moe_slot_w1.va,
                     .a_scale_va = 0,
@@ -2345,7 +2357,7 @@ pub const Runner = struct {
                     .mul_topk_weight = 1,
                     .output_topk = 0,
                     .out_f32 = 0,
-                    .use_slc = 1,
+                    .use_slc = if (arch_spec.useSlcForMoe(m2_spec, sub_m, eb.n_experts, eb.w2_rows, eb.w2_cols_local, 68)) 1 else 0,
                 };
                 if (use_gemv) {
                     try self.submitKernel(rk, rk.k.mxfp4_moe_gemv_f16, .{ (eb.w2_rows + 1) / 2, max_blks, 1 }, .{ 64, 1, 1 }, &m2);

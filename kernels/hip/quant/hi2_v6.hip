@@ -1236,7 +1236,7 @@ __device__ __forceinline__ void v6_gemm_a8_impl(Hix2V5GemmA8Args args) {
     uint32_t bx = static_cast<uint32_t>(blockIdx.x);
     uint32_t by = static_cast<uint32_t>(blockIdx.y);
     if (!is_routed) {
-        constexpr uint32_t kRastM = 4u;
+        constexpr uint32_t kRastM = static_cast<uint32_t>(hix2_kir::kTargetArch.default_rast_m(4, 2));
         const uint32_t gx = static_cast<uint32_t>(gridDim.x);
         const uint32_t gy = static_cast<uint32_t>(gridDim.y);
         if (gx > kRastM && gy > 1u) {
@@ -1355,7 +1355,7 @@ __device__ __forceinline__ void v6_gemm_a8_bm64_bn128_impl(Hix2V5GemmA8Args args
         : static_cast<uint32_t>(gridDim.y);
     if (mb >= gy) return;
     {
-        constexpr uint32_t kRastM = 8u;
+        constexpr uint32_t kRastM = static_cast<uint32_t>(hix2_kir::kTargetArch.default_rast_m(8, 4));
         const uint32_t gx = static_cast<uint32_t>(gridDim.x);
         if (gx > 1u && gy > 1u) {
             const uint32_t lin = mb * gx + nb;
@@ -2858,7 +2858,7 @@ __device__ __forceinline__ void v6_gemm_a8_bm32_bn128_impl(Hix2V5GemmA8Args args
         : static_cast<uint32_t>(gridDim.y);
     if (mb >= gy) return;
     {
-        constexpr uint32_t kRastM = 8u;
+        constexpr uint32_t kRastM = static_cast<uint32_t>(hix2_kir::kTargetArch.default_rast_m(8, 4));
         const uint32_t gx = static_cast<uint32_t>(gridDim.x);
         if (gx > 1u && gy > 1u) {
             const uint32_t lin = mb * gx + nb;

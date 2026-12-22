@@ -2,6 +2,7 @@
 //! out[M, N_i] = x[M, K] * W_i[N_i, K]^T for up to `abi.HIX2_PREFILL_MAX_GEMM_SEG` segments in one launch.
 const std = @import("std");
 const abi = @import("abi");
+const arch_spec = @import("../gpu/arch_spec.zig");
 const hal = @import("../hal/hal.zig");
 
 pub const Kernels = struct {
@@ -108,6 +109,19 @@ pub fn selectConfig(
     partial_bytes: usize,
     force_64x128: bool,
 ) GemmConfig {
+    return selectConfigForSpec(arch_spec.specFor(.gfx1030), cu_count_in, m_tokens, k_cols, segs_in, k, partial_bytes, force_64x128);
+}
+
+pub fn selectConfigForSpec(
+    spec: arch_spec.ArchSpec,
+    cu_count_in: u32,
+    m_tokens: u32,
+    k_cols: u32,
+    segs_in: []const abi.Hix2DenseGemmSeg,
+    k: Kernels,
+    partial_bytes: usize,
+    force_64x128: bool,
+) GemmConfig {
     const cu_count = @max(@as(u32, 1), cu_count_in);
     if (m_tokens == 0 or k_cols == 0 or segs_in.len == 0) {
         return .{ .tile = if (force_64x128 or m_tokens < 128) .t64x128 else .t128x128, .split_k = 1 };
@@ -126,7 +140,7 @@ pub fn selectConfig(
     const total_out_elems: u64 = @as(u64, m_tokens) * n_total;
     const cu_f: f64 = @floatFromInt(cu_count);
     const k_f: f64 = @floatFromInt(k_cols);
-    const large_a_ws = (@as(u64, m_tokens) * @as(u64, k_cols) * 2 > 4 * 1024 * 1024);
+    const large_a_ws = (@as(u64, m_tokens) * @as(u64, k_cols) * 2 > spec.l2Bytes());
 
     for (candidates) |tile| {
         if (force_64x128 and tile == .t128x128) continue;
@@ -248,15 +262,36 @@ pub fn submitExWithSplitK(
 ) !LaunchResult {
     const cu_count = cuCountForDevice(device, dev_idx);
     const partial_bytes: usize = if (partial_opt) |p| p.bytes else 0;
-    const cfg = selectConfig(cu_count, m_tokens, k_cols, segs_in, k, partial_bytes, force_64x128);
+    const spec = arch_spec.specForGfxTarget(device.gfxTarget(dev_idx));
+    const cfg = selectConfigForSpec(spec, cu_count, m_tokens, k_cols, segs_in, k, partial_bytes, force_64x128);
     const bm: u32 = cfg.tile.bm();
     const bn: u32 = cfg.tile.bn();
     const ntm: u32 = (m_tokens + bm - 1) / bm;
+
+    var n_total: u64 = 0;
+    for (segs_in) |sg| n_total += sg.n_rows;
+    const sched_plan = arch_spec.planGemmScheduleQuant(
+        spec,
+        cu_count,
+        m_tokens,
+        @intCast(@min(n_total, @as(u64, std.math.maxInt(u32)))),
+        k_cols,
+        bm,
+        bn,
+        32,
+        2,
+        256,
+        @intCast(cfg.tile.ldsBytes()),
+        4,
+        128,
+        partial_bytes,
+    );
 
     var args: abi.Hix2DenseGemmArgs = std.mem.zeroes(abi.Hix2DenseGemmArgs);
     args.m_tokens = m_tokens;
     args.k_cols = k_cols;
     args.n_seg = @intCast(segs_in.len);
+    args.pad = sched_plan.rast_m;
 
     var g_cur: u32 = 0;
     var part_off: usize = 0;
@@ -527,4 +562,10 @@ test "selectConfig dynamically adapts tile and split_k across CU counts and shap
     const sr = makeV5SplitKReduceArgs(0x10, 0x20, 0x30, 0x40, 2, 128, 128, 4, true);
     try std.testing.expectEqual(@as(u32, 1), sr.out_f32);
     try std.testing.expectEqual(@as(u32, 0), sr.pad);
+
+    // Spec-aware L2 threshold scales dynamically across gfx1150 (2 MiB) / gfx1030 (4 MiB) / gfx1100 (6 MiB).
+    const c_apu = selectConfigForSpec(arch_spec.specFor(.gfx1150), 16, 256, 4096, &mkSeg(256), full_k, partial_sz, false);
+    const c_xtx = selectConfigForSpec(arch_spec.specFor(.gfx1100), 96, 256, 4096, &mkSeg(256), full_k, partial_sz, false);
+    try std.testing.expect(c_apu.split_k >= 1);
+    try std.testing.expect(c_xtx.split_k >= 4);
 }

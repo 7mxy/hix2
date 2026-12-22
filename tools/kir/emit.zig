@@ -86,6 +86,14 @@ pub fn emitArchSpecH(allocator: std.mem.Allocator) ![]u8 {
         \\    int wmma_n;
         \\    int wmma_k;
         \\    VcnSpec vcn;
+        \\
+        \\    constexpr uint64_t l1_bytes() const { return static_cast<uint64_t>(l1_kb) * 1024ull; }
+        \\    constexpr uint64_t l2_bytes() const { return static_cast<uint64_t>(l2_mb) * 1024ull * 1024ull; }
+        \\    constexpr uint64_t l3_bytes() const { return static_cast<uint64_t>(l3_infinity_cache_mb) * 1024ull * 1024ull; }
+        \\    constexpr uint64_t l3_stripe_bytes() const { return l3_bytes(); }
+        \\    constexpr int default_rast_m(int large_rast = 8, int apu_rast = 4) const {
+        \\        return (l3_infinity_cache_mb == 0 || l2_mb <= 2) ? apu_rast : large_rast;
+        \\    }
         \\};
         \\
         \\
@@ -160,6 +168,14 @@ pub fn emitArchSpecH(allocator: std.mem.Allocator) ![]u8 {
         \\inline constexpr ArchSpec kTargetArch = kArch_gfx1030;
         \\#endif
         \\
+        \\#if defined(HIX2_RDNA3) || defined(__gfx1200__) || defined(__gfx1201__)
+        \\// RDNA3/4 MALL + GL2 non-temporal hint (slc | dlc), matching LLVM __builtin_nontemporal_load.
+        \\inline constexpr int kNontemporalBufAux = 6;
+        \\#else
+        \\// RDNA2 GL2/Infinity Cache streaming hint (slc).
+        \\inline constexpr int kNontemporalBufAux = 2;
+        \\#endif
+        \\
         \\} // namespace hix2_kir
         \\
     );
@@ -232,6 +248,12 @@ pub fn emitArchSpecZig(allocator: std.mem.Allocator) ![]u8 {
         \\    pub fn l1Bytes(self: ArchSpec) u64 { return @as(u64, self.l1_kb) * 1024; }
         \\    pub fn l2Bytes(self: ArchSpec) u64 { return @as(u64, self.l2_mb) * 1024 * 1024; }
         \\    pub fn l3Bytes(self: ArchSpec) u64 { return @as(u64, self.l3_infinity_cache_mb) * 1024 * 1024; }
+        \\    pub fn l3StripeBytes(self: ArchSpec) u64 { return self.l3Bytes(); }
+        \\    pub fn llcThresholdBytes(self: ArchSpec) u64 {
+        \\        const l3_b = self.l3Bytes();
+        \\        const eff_llc: u64 = if (l3_b > 0) l3_b else self.l2Bytes() * 2;
+        \\        return (eff_llc * 3) / 4;
+        \\    }
         \\};
         \\
         \\pub fn specFor(id: ArchId) ArchSpec {
@@ -312,18 +334,134 @@ pub fn emitArchSpecZig(allocator: std.mem.Allocator) ![]u8 {
         \\    return null;
         \\}
         \\
+        \\pub fn archIdFromGfxTarget(gfx_target: u32) ArchId {
+        \\    return switch (gfx_target) {
+        \\        100100 => .gfx1010,
+        \\        100101 => .gfx1011,
+        \\        100102 => .gfx1012,
+        \\        100300, 100302...100306 => .gfx1030,
+        \\        100301 => .gfx1031,
+        \\        110000 => .gfx1100,
+        \\        110001...110003 => .gfx1101,
+        \\        110500 => .gfx1150,
+        \\        110501 => .gfx1151,
+        \\        120000 => .gfx1200,
+        \\        120001 => .gfx1201,
+        \\        else => if (gfx_target >= 120000) .gfx1200 else if (gfx_target >= 110000) .gfx1100 else if (gfx_target >= 100300) .gfx1030 else .gfx1011,
+        \\    };
+        \\}
+        \\
+        \\pub fn specForGfxTarget(gfx_target: u32) ArchSpec {
+        \\    return specFor(archIdFromGfxTarget(gfx_target));
+        \\}
+        \\
+        \\/// Exact packed byte footprint of an `[rows, cols]` matrix given `bpw_x16 = bpw * 16`
+        \\/// (256=FP16, 128=INT8/MXFP8, 72=Q4_K, 68=MXFP4+UE8M0/32, 64=4bpw HI2/IQ4/FQ4, 42=2.625bpw HI2).
+        \\pub fn packedMatrixBytes(rows: u32, cols: u32, bpw_x16: u32) u64 {
+        \\    const bits = @as(u64, rows) * @as(u64, cols) * @as(u64, @max(@as(u32, 1), bpw_x16));
+        \\    return (bits + 127) / 128;
+        \\}
+        \\
+        \\/// Estimate HI2v6 bits-per-weight×16 from `Hix2Hi2V6Desc.n_words`, falling back
+        \\/// conservatively to 4 bpw (`64`) for mixed-CID tensors (`uniform_cid < 0`, `n_words == 0`).
+        \\pub fn hi2V6BpwX16(n_words: u32) u32 {
+        \\    return if (n_words > 0) n_words * 2 else 64;
+        \\}
+        \\
+        \\pub const GemmWorkingSet = struct {
+        \\    act_bytes: u64,
+        \\    weight_bytes: u64,
+        \\    total_bytes: u64,
+        \\    fits_l2: bool,
+        \\    fits_l3: bool,
+        \\};
+        \\
+        \\pub fn computeWorkingSetBytes(
+        \\    spec: ArchSpec,
+        \\    live_num_cus: u32,
+        \\    m: u32,
+        \\    n: u32,
+        \\    k: u32,
+        \\    tile_bm: u32,
+        \\    tile_bn: u32,
+        \\    rast_m: u32,
+        \\    act_elem_bytes: u32,
+        \\    weight_bpw_x16: u32,
+        \\) GemmWorkingSet {
+        \\    const cus = @max(@as(u32, 1), live_num_cus);
+        \\    const aeb: u64 = @max(@as(u32, 1), act_elem_bytes);
+        \\    const ntm = if (m == 0) 0 else (m + tile_bm - 1) / tile_bm;
+        \\    const grp_rows = @as(u64, @min(ntm, @max(@as(u32, 1), rast_m))) * tile_bm;
+        \\    const active_cols: u32 = @intCast(@min(@as(u64, n), @max(@as(u64, tile_bn), (@as(u64, cus) * tile_bn) / @max(@as(u32, 1), ntm))));
+        \\    const act_bytes = grp_rows * @as(u64, k) * aeb;
+        \\    const weight_bytes = packedMatrixBytes(active_cols, k, weight_bpw_x16);
+        \\    const total_bytes = act_bytes + weight_bytes;
+        \\    const l2_b = spec.l2Bytes();
+        \\    const l3_b = spec.l3Bytes();
+        \\    const fits_l2 = total_bytes <= l2_b;
+        \\    const fits_l3 = if (l3_b > 0) total_bytes <= l3_b else fits_l2;
+        \\    return .{
+        \\        .act_bytes = act_bytes,
+        \\        .weight_bytes = weight_bytes,
+        \\        .total_bytes = total_bytes,
+        \\        .fits_l2 = fits_l2,
+        \\        .fits_l3 = fits_l3,
+        \\    };
+        \\}
+        \\
+        \\/// Decide whether a dense/quantized GEMV/GEMM should stream weights (`SLC`, and `DLC` on RDNA3/4)
+        \\/// rather than polluting L2/L3 Infinity Cache.
+        \\pub fn useSlcForMatrix(
+        \\    spec: ArchSpec,
+        \\    m_tokens: u32,
+        \\    tile_bm: u32,
+        \\    n_rows: u32,
+        \\    k_cols: u32,
+        \\    weight_bpw_x16: u32,
+        \\    has_cross_cta_reuse: bool,
+        \\) bool {
+        \\    const w_bytes = packedMatrixBytes(n_rows, k_cols, weight_bpw_x16);
+        \\    if (has_cross_cta_reuse) {
+        \\        return (w_bytes > spec.llcThresholdBytes()) and (m_tokens <= tile_bm);
+        \\    }
+        \\    if (m_tokens <= 1) {
+        \\        return w_bytes > spec.l2Bytes();
+        \\    }
+        \\    return (w_bytes > spec.llcThresholdBytes()) and (m_tokens <= tile_bm);
+        \\}
+        \\
+        \\/// Decide whether MoE expert GEMV should stream weights (`SLC` / `DLC`) based on token
+        \\/// batching and total expert pool footprint relative to L2/L3 Infinity Cache.
+        \\pub fn useSlcForMoe(
+        \\    spec: ArchSpec,
+        \\    m_tokens: u32,
+        \\    n_experts: u32,
+        \\    expert_rows: u32,
+        \\    expert_cols: u32,
+        \\    weight_bpw_x16: u32,
+        \\) bool {
+        \\    const single_bytes = packedMatrixBytes(expert_rows, expert_cols, weight_bpw_x16);
+        \\    if (m_tokens <= 1) {
+        \\        const pool_bytes = single_bytes * @as(u64, @max(@as(u32, 1), n_experts));
+        \\        const cap = if (spec.l3Bytes() > 0) spec.l3Bytes() else spec.l2Bytes();
+        \\        return pool_bytes > cap;
+        \\    }
+        \\    return single_bytes > spec.llcThresholdBytes();
+        \\}
+        \\
         \\pub const RuntimeSchedulePlan = struct {
         \\    split_k: u32,
         \\    rast_m: u32,
         \\    persistent_ctas: u32,
         \\    use_slc: bool,
+        \\    use_dlc: bool,
         \\    max_concurrent_ctas: u32,
         \\    working_set_bytes: u64,
         \\    fits_l2: bool,
         \\    fits_l3: bool,
         \\};
         \\
-        \\/// Dynamically scale Split-K, L3 rasterization width, persistent CTAs, and SLC
+        \\/// Dynamically scale Split-K, L3 rasterization width, persistent CTAs, and SLC/DLC
         \\/// from live `num_cus`, problem `(m, n, k)`, tile geometry, and L2/L3 cache sizes.
         \\pub fn planGemmSchedule(
         \\    spec: ArchSpec,
@@ -340,8 +478,46 @@ pub fn emitArchSpecZig(allocator: std.mem.Allocator) ![]u8 {
         \\    est_vgprs: u32,
         \\    partial_bytes: usize,
         \\) RuntimeSchedulePlan {
+        \\    const eb = @max(@as(u32, 1), elem_bytes);
+        \\    return planGemmScheduleQuant(
+        \\        spec,
+        \\        live_num_cus,
+        \\        m,
+        \\        n,
+        \\        k,
+        \\        tile_bm,
+        \\        tile_bn,
+        \\        tile_bk,
+        \\        eb,
+        \\        eb * 128,
+        \\        tile_lds_bytes,
+        \\        block_waves,
+        \\        est_vgprs,
+        \\        partial_bytes,
+        \\    );
+        \\}
+        \\
+        \\/// Quantized-byte-accurate GEMM schedule planner taking separate activation element
+        \\/// size (`act_elem_bytes`) and packed weight bits-per-weight (`weight_bpw_x16`).
+        \\pub fn planGemmScheduleQuant(
+        \\    spec: ArchSpec,
+        \\    live_num_cus: u32,
+        \\    m: u32,
+        \\    n: u32,
+        \\    k: u32,
+        \\    tile_bm: u32,
+        \\    tile_bn: u32,
+        \\    tile_bk: u32,
+        \\    act_elem_bytes: u32,
+        \\    weight_bpw_x16: u32,
+        \\    tile_lds_bytes: u32,
+        \\    block_waves: u32,
+        \\    est_vgprs: u32,
+        \\    partial_bytes: usize,
+        \\) RuntimeSchedulePlan {
         \\    const cus = @max(@as(u32, 1), live_num_cus);
-        \\    const eb: u64 = @max(@as(u32, 1), elem_bytes);
+        \\    const aeb: u64 = @max(@as(u32, 1), act_elem_bytes);
+        \\    const bpw: u32 = @max(@as(u32, 1), weight_bpw_x16);
         \\    const ntm = if (m == 0) 0 else (m + tile_bm - 1) / tile_bm;
         \\    const ntn = if (n == 0) 0 else (n + tile_bn - 1) / tile_bn;
         \\    const nk = if (k == 0) 0 else (k + tile_bk - 1) / tile_bk;
@@ -367,9 +543,9 @@ pub fn emitArchSpecZig(allocator: std.mem.Allocator) ![]u8 {
         \\        const target_ctas = @max(spatial, 2 * cus);
         \\        const want = (target_ctas + spatial - 1) / spatial;
         \\        split_k = @max(@as(u32, 1), @min(want, @min(by_k, by_mem)));
-        \\        const a_bytes = @as(u64, m) * @as(u64, k) * eb;
-        \\        while (split_k > 1 and a_bytes > 4 * 1024 * 1024) {
-        \\            const stride_b = (@as(u64, k) * eb) / split_k;
+        \\        const a_bytes = @as(u64, m) * @as(u64, k) * aeb;
+        \\        while (split_k > 1 and a_bytes > spec.l2Bytes()) {
+        \\            const stride_b = (@as(u64, k) * aeb) / split_k;
         \\            if (stride_b >= 4096 and (stride_b & 4095) == 0) {
         \\                split_k -= 1;
         \\            } else break;
@@ -385,23 +561,18 @@ pub fn emitArchSpecZig(allocator: std.mem.Allocator) ![]u8 {
         \\        var cand: u32 = if (tile_bm >= 64) 8 else 4;
         \\        while (cand > 2) {
         \\            const active_m = @as(u64, @min(cand, ntm)) * tile_bm;
-        \\            const active_n = @as(u64, @min(ntn, 8)) * tile_bn;
-        \\            const grp_ws = (active_m + active_n) * @as(u64, k) * eb;
+        \\            const active_n: u32 = @min(ntn, 8) * tile_bn;
+        \\            const grp_ws = active_m * @as(u64, k) * aeb + packedMatrixBytes(active_n, k, bpw);
         \\            if (grp_ws <= llc_b) break;
         \\            cand /= 2;
         \\        }
         \\        rast_m = cand;
         \\    }
         \\
-        \\    const grp_rows = @as(u64, @min(ntm, @max(@as(u32, 1), rast_m))) * tile_bm;
-        \\    const active_cols = @as(u64, @min(n, @max(tile_bn, (cus * tile_bn) / @max(@as(u32, 1), ntm))));
-        \\    const working_set_bytes = (grp_rows + active_cols) * @as(u64, k) * eb;
-        \\    const fits_l2 = working_set_bytes <= l2_b;
-        \\    const fits_l3 = if (l3_b > 0) working_set_bytes <= l3_b else fits_l2;
-        \\
-        \\    const weight_bytes = @as(u64, n) * @as(u64, k) * eb;
-        \\    const slc_thresh: u64 = ((if (l3_b > 0) l3_b else l2_b * 2) * 3) / 4;
-        \\    const use_slc = (weight_bytes > slc_thresh) and (m <= tile_bm);
+        \\    const ws = computeWorkingSetBytes(spec, cus, m, n, k, tile_bm, tile_bn, rast_m, act_elem_bytes, bpw);
+        \\    const weight_bytes = packedMatrixBytes(n, k, bpw);
+        \\    const use_slc = (weight_bytes > spec.llcThresholdBytes()) and (m <= tile_bm);
+        \\    const use_dlc = (spec.family == .rdna3 or spec.family == .rdna4) and use_slc;
         \\
         \\    const total_work = spatial * split_k;
         \\    const persistent_ctas = if (total_work == 0) 0 else @min(total_work, max_concurrent_ctas);
@@ -411,10 +582,11 @@ pub fn emitArchSpecZig(allocator: std.mem.Allocator) ![]u8 {
         \\        .rast_m = rast_m,
         \\        .persistent_ctas = persistent_ctas,
         \\        .use_slc = use_slc,
+        \\        .use_dlc = use_dlc,
         \\        .max_concurrent_ctas = max_concurrent_ctas,
-        \\        .working_set_bytes = working_set_bytes,
-        \\        .fits_l2 = fits_l2,
-        \\        .fits_l3 = fits_l3,
+        \\        .working_set_bytes = ws.total_bytes,
+        \\        .fits_l2 = ws.fits_l2,
+        \\        .fits_l3 = ws.fits_l3,
         \\    };
         \\}
         \\
@@ -490,6 +662,45 @@ pub fn emitArchSpecZig(allocator: std.mem.Allocator) ![]u8 {
         \\    const apu_big = planGemmSchedule(apu, 16, 1024, 4096, 8192, 64, 128, 64, 2, 49152, 4, 112, partial);
         \\    try std.testing.expect(apu_big.rast_m <= 4);
         \\    try std.testing.expectEqual(@as(u32, 16), apu_big.persistent_ctas);
+        \\}
+        \\
+        \\test "quantized-byte L2/L3 planner avoids 4-6x overestimate and sets per-arch L3 stripes" {
+        \\    const v620 = specFor(.gfx1030);
+        \\    const xtx = specFor(.gfx1100);
+        \\    const w78 = specFor(.gfx1101);
+        \\    const apu = specFor(.gfx1150);
+        \\
+        \\    try std.testing.expectEqual(@as(u64, 128 * 1024 * 1024), v620.l3StripeBytes());
+        \\    try std.testing.expectEqual(@as(u64, 96 * 1024 * 1024), xtx.l3StripeBytes());
+        \\    try std.testing.expectEqual(@as(u64, 64 * 1024 * 1024), w78.l3StripeBytes());
+        \\    try std.testing.expectEqual(@as(u64, 0), apu.l3StripeBytes());
+        \\    const g1 = specFor(.gfx1011);
+        \\    try std.testing.expectEqual(@as(u64, 0), g1.l3StripeBytes());
+        \\    try std.testing.expectEqual(ArchId.gfx1011, archIdFromGfxTarget(100101));
+        \\    try std.testing.expectEqual(ArchId.gfx1030, archIdFromGfxTarget(100300));
+        \\    try std.testing.expectEqual(ArchId.gfx1100, archIdFromGfxTarget(110000));
+        \\    try std.testing.expectEqual(ArchId.gfx1101, archIdFromGfxTarget(110001));
+        \\    try std.testing.expectEqual(ArchId.gfx1150, archIdFromGfxTarget(110500));
+        \\
+        \\    // 4 bpw quantized weight [16384, 8192] is 64 MiB (not 256 MiB as FP16 elem_bytes=2 claims).
+        \\    try std.testing.expectEqual(@as(u64, 64 * 1024 * 1024), packedMatrixBytes(16384, 8192, 64));
+        \\    try std.testing.expectEqual(@as(u64, 42 * 1024 * 1024), packedMatrixBytes(16384, 8192, 42));
+        \\    try std.testing.expectEqual(@as(u32, 64), hi2V6BpwX16(0));
+        \\    try std.testing.expectEqual(@as(u32, 42), hi2V6BpwX16(21));
+        \\
+        \\    const fp16_est = planGemmSchedule(xtx, 96, 256, 16384, 16384, 64, 128, 64, 2, 32768, 4, 96, 0);
+        \\    const q4_est = planGemmScheduleQuant(xtx, 96, 256, 16384, 16384, 64, 128, 64, 1, 64, 32768, 4, 96, 0);
+        \\    try std.testing.expect(q4_est.working_set_bytes * 3 <= fp16_est.working_set_bytes);
+        \\    try std.testing.expect(!fp16_est.fits_l3);
+        \\    try std.testing.expect(q4_est.fits_l3);
+        \\    try std.testing.expect(q4_est.rast_m >= fp16_est.rast_m);
+        \\
+        \\    // Single-pass M=1 decode > L2 streams SLC (and DLC on RDNA3), while tiny <= L2 weights stay cached.
+        \\    try std.testing.expect(!useSlcForMatrix(v620, 1, 16, 128, 4096, 256, false));
+        \\    try std.testing.expect(useSlcForMatrix(v620, 1, 16, 4096, 4096, 64, false));
+        \\    try std.testing.expect(!useSlcForMatrix(v620, 4, 16, 4096, 4096, 64, true));
+        \\    try std.testing.expect(useSlcForMoe(v620, 1, 128, 4096, 1536, 42));
+        \\    try std.testing.expect(!useSlcForMoe(v620, 4, 128, 4096, 1536, 42));
         \\}
         \\
     );
@@ -844,15 +1055,11 @@ pub fn emitHi2V6GemmHip(allocator: std.mem.Allocator) ![]u8 {
         \\    const bool single_blk = has_bs && (desc->blk_k == desc->k_cols);
         \\    const bool blk_per_kt = has_bs && !single_blk;
         \\    V6HalfAccum acc;
-        \\#if defined(HIX2_RDNA3)
-        \\    if (args.use_slc != 0u) {
+        \\    if ((args.use_slc & 1u) != 0u) {
         \\        v6_gemv_a8_half_accum<true>(desc, rt, xrow, static_cast<int>(half), static_cast<int>(lane), 32, n_kt, args.x_i8_va, blk_per_kt, acc);
         \\    } else {
         \\        v6_gemv_a8_half_accum<false>(desc, rt, xrow, static_cast<int>(half), static_cast<int>(lane), 32, n_kt, args.x_i8_va, blk_per_kt, acc);
         \\    }
-        \\#else
-        \\    v6_gemv_a8_half_accum<false>(desc, rt, xrow, static_cast<int>(half), static_cast<int>(lane), 32, n_kt, args.x_i8_va, blk_per_kt, acc);
-        \\#endif
         \\    v6_gemv_a8_store_half(args, desc, rt, pid, xrow, half, lane, acc.reduce(lane), single_blk);
         \\}
         \\
@@ -879,15 +1086,11 @@ pub fn emitHi2V6GemmHip(allocator: std.mem.Allocator) ![]u8 {
         \\    const bool single_blk = has_bs && (desc->blk_k == desc->k_cols);
         \\    const bool blk_per_kt = has_bs && !single_blk;
         \\    V6HalfAccum acc;
-        \\#if defined(HIX2_RDNA3)
-        \\    if (args.use_slc != 0u) {
+        \\    if ((args.use_slc & 1u) != 0u) {
         \\        v6_gemv_a8_half_accum<true>(desc, rt, xrow, static_cast<int>(half), static_cast<int>(sk_part * 32u + lane), 64, n_kt, args.x_i8_va, blk_per_kt, acc);
         \\    } else {
         \\        v6_gemv_a8_half_accum<false>(desc, rt, xrow, static_cast<int>(half), static_cast<int>(sk_part * 32u + lane), 64, n_kt, args.x_i8_va, blk_per_kt, acc);
         \\    }
-        \\#else
-        \\    v6_gemv_a8_half_accum<false>(desc, rt, xrow, static_cast<int>(half), static_cast<int>(sk_part * 32u + lane), 64, n_kt, args.x_i8_va, blk_per_kt, acc);
-        \\#endif
         \\    const float w_acc = acc.reduce(lane);
         \\    if (lane < 8u) {
         \\        lds_red[sk_part][half][lane] = w_acc;
@@ -912,15 +1115,11 @@ pub fn emitHi2V6GemmHip(allocator: std.mem.Allocator) ![]u8 {
         \\    if (!v6_gemv_a8_prologue(args, pid, desc, xrow, n_rt, n_kt)) return;
         \\    if (n_kt <= 0 || n_kt > 16) return;
         \\
-        \\#if defined(HIX2_RDNA3)
-        \\    if (args.use_slc != 0u) {
+        \\    if ((args.use_slc & 1u) != 0u) {
         \\        v6_gemv_a8_smallk_body<true>(args, desc, pid, xrow, lane, n_rt, n_kt);
         \\    } else {
         \\        v6_gemv_a8_smallk_body<false>(args, desc, pid, xrow, lane, n_rt, n_kt);
         \\    }
-        \\#else
-        \\    v6_gemv_a8_smallk_body<false>(args, desc, pid, xrow, lane, n_rt, n_kt);
-        \\#endif
         \\}
         \\
     );

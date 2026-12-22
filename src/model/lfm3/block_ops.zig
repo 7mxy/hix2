@@ -2,6 +2,7 @@
 //! add, SwiGLU, LayerNorm, bias + activation, the tiled dense GEMM and the SwiGLU MLP block.
 const std = @import("std");
 const abi = @import("abi");
+const arch_spec = @import("../../gpu/arch_spec.zig");
 const hal = @import("../../hal/hal.zig");
 const dense_gemm = @import("../dense_gemm.zig");
 const runner = @import("runner.zig");
@@ -46,8 +47,13 @@ pub const BlockOps = struct {
         try self.device.waitSignal(self.q, self.sig, 30_000_000_000);
     }
 
-    /// Small-M GEMV keeping weights in L2/Infinity Cache (`use_slc = 0`) for Depthformer / Codec reuse.
+    /// Small-M GEMV keeping weights in L2/Infinity Cache when reusable across CTAs/tokens,
+    /// streaming SLC/DLC via `arch_spec` only when footprint exceeds cache limits.
     pub fn multiGemv(self: *const BlockOps, m: u32, k_cols: u32, segs: []const abi.Hix2BatchedDenseSeg) !void {
+        var total_n: u32 = 0;
+        for (segs) |sg| total_n +|= sg.n_rows;
+        const spec = arch_spec.specForGfxTarget(self.device.gfxTarget(self.q.dev_idx));
+        const use_slc: u32 = if (arch_spec.useSlcForMatrix(spec, m, 1, total_n, k_cols, 256, m > 1)) 1 else 0;
         try dense_gemm.submitBatchedMultiEx(
             self.device,
             self.q,
@@ -55,7 +61,7 @@ pub const BlockOps = struct {
             self.gemv_f16_multi,
             m,
             k_cols,
-            0,
+            use_slc,
             segs,
             null,
             .{},

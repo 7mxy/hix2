@@ -20,6 +20,7 @@
 
 #include "hix2_abi.h"
 #include "hix2_common.h"
+#include "hix2_kir_sched.h"
 #include "hix2_rdna.h"
 #include "hix2_wmma.h"
 
@@ -625,11 +626,16 @@ __device__ __forceinline__ void kir_mxfp4_gemm_impl(Hix2Mxfp4GemmArgs args) {
     const uint32_t tid = static_cast<uint32_t>(threadIdx.x);
     const uint32_t wave = tid >> 5;
     const uint32_t lane = tid & 31u;
-    const uint32_t m0 = static_cast<uint32_t>(blockIdx.y) * BM;
-    const uint32_t n0 = static_cast<uint32_t>(blockIdx.x) * BN;
+    uint32_t bm = static_cast<uint32_t>(blockIdx.y);
+    uint32_t bn = static_cast<uint32_t>(blockIdx.x);
     const uint32_t M = args.m_tokens;
     const uint32_t N = args.n_rows;
     const uint32_t K = args.k_cols;
+    const uint32_t ntm = (M + static_cast<uint32_t>(BM) - 1u) / static_cast<uint32_t>(BM);
+    const uint32_t ntn = (N + static_cast<uint32_t>(BN) - 1u) / static_cast<uint32_t>(BN);
+    kir_rasterize_2d_serpentine<kTargetArch.default_rast_m(8, 4)>(bm, bn, ntm, ntn);
+    const uint32_t m0 = bm * BM;
+    const uint32_t n0 = bn * BN;
     if (m0 >= M || n0 >= N) return;
     if (args.layout_flags > HIX2_MXFP_LAYOUT_N_MAJOR) return;
 
@@ -1365,11 +1371,16 @@ __device__ __forceinline__ void kir_mxfp8_gemm_impl(Hix2Mxfp8GemmArgs args) {
     const uint32_t tid = static_cast<uint32_t>(threadIdx.x);
     const uint32_t wave = tid >> 5;
     const uint32_t lane = tid & 31u;
-    const uint32_t m0 = static_cast<uint32_t>(blockIdx.y) * BM;
-    const uint32_t n0 = static_cast<uint32_t>(blockIdx.x) * BN;
+    uint32_t bm = static_cast<uint32_t>(blockIdx.y);
+    uint32_t bn = static_cast<uint32_t>(blockIdx.x);
     const uint32_t M = args.m_tokens;
     const uint32_t N = args.n_rows;
     const uint32_t K = args.k_cols;
+    const uint32_t ntm = (M + static_cast<uint32_t>(BM) - 1u) / static_cast<uint32_t>(BM);
+    const uint32_t ntn = (N + static_cast<uint32_t>(BN) - 1u) / static_cast<uint32_t>(BN);
+    kir_rasterize_2d_serpentine<kTargetArch.default_rast_m(8, 4)>(bm, bn, ntm, ntn);
+    const uint32_t m0 = bm * BM;
+    const uint32_t n0 = bn * BN;
     if (m0 >= M || n0 >= N) return;
     if (args.layout_flags > HIX2_MXFP_LAYOUT_N_MAJOR) return;
 

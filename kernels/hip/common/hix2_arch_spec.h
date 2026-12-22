@@ -42,6 +42,14 @@ struct ArchSpec {
     int wmma_n;
     int wmma_k;
     VcnSpec vcn;
+
+    constexpr uint64_t l1_bytes() const { return static_cast<uint64_t>(l1_kb) * 1024ull; }
+    constexpr uint64_t l2_bytes() const { return static_cast<uint64_t>(l2_mb) * 1024ull * 1024ull; }
+    constexpr uint64_t l3_bytes() const { return static_cast<uint64_t>(l3_infinity_cache_mb) * 1024ull * 1024ull; }
+    constexpr uint64_t l3_stripe_bytes() const { return l3_bytes(); }
+    constexpr int default_rast_m(int large_rast = 8, int apu_rast = 4) const {
+        return (l3_infinity_cache_mb == 0 || l2_mb <= 2) ? apu_rast : large_rast;
+    }
 };
 
 inline constexpr ArchSpec kArch_gfx1010 = {32, 2, 1024, 16, 20, 65536, 512, 32, 16, 128, 4, 0, 128, false, false, false, false, false, false, false, 0, 0, 0, {2, 0, 1, 1, false, true, false, 256, 16, 16384}};
@@ -80,6 +88,14 @@ inline constexpr ArchSpec kTargetArch = kArch_gfx1200;
 inline constexpr ArchSpec kTargetArch = kArch_gfx1201;
 #else
 inline constexpr ArchSpec kTargetArch = kArch_gfx1030;
+#endif
+
+#if defined(HIX2_RDNA3) || defined(__gfx1200__) || defined(__gfx1201__)
+// RDNA3/4 MALL + GL2 non-temporal hint (slc | dlc), matching LLVM __builtin_nontemporal_load.
+inline constexpr int kNontemporalBufAux = 6;
+#else
+// RDNA2 GL2/Infinity Cache streaming hint (slc).
+inline constexpr int kNontemporalBufAux = 2;
 #endif
 
 } // namespace hix2_kir

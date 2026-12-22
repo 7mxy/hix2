@@ -6,6 +6,7 @@
 #include "../../../abi/common/hix2_quant_abi.h"
 #include "../quant/hix2_hi2_v5.h"
 #include "hix2_common.h"
+#include "hix2_kir_sched.h"
 #include "hix2_wmma.h"
 
 namespace hix2_kir {
@@ -355,15 +356,11 @@ __device__ __forceinline__ void ggml_gemv_a8_impl(const Hix2GgmlGemvA8Args& args
     const uint32_t wave = tid >> 5;
     const uint32_t lane = tid & 31u;
 
-#if defined(HIX2_RDNA3)
     if (args.use_slc != 0u) {
         ggml_gemv_a8_single_body<Kind, true, CtaSk>(args, desc, rt, pid, xrow, wave, lane, n_kb);
     } else {
         ggml_gemv_a8_single_body<Kind, false, CtaSk>(args, desc, rt, pid, xrow, wave, lane, n_kb);
     }
-#else
-    ggml_gemv_a8_single_body<Kind, false, CtaSk>(args, desc, rt, pid, xrow, wave, lane, n_kb);
-#endif
 }
 
 template <uint32_t Kind, bool UseSlc, uint32_t CtaSk>
@@ -490,15 +487,11 @@ __device__ __forceinline__ void ggml_gemv_a8_grouped_impl(const Hix2GgmlGemvA8Gr
     const uint32_t wave = tid >> 5;
     const uint32_t lane = tid & 31u;
 
-#if defined(HIX2_RDNA3)
     if (args.use_slc != 0u) {
         ggml_gemv_a8_grouped_body<Kind, true, CtaSk>(args, desc, rt, m_cnt, xr_lo, xr_hi, op_lo, op_hi, wave, lane, n_kb);
     } else {
         ggml_gemv_a8_grouped_body<Kind, false, CtaSk>(args, desc, rt, m_cnt, xr_lo, xr_hi, op_lo, op_hi, wave, lane, n_kb);
     }
-#else
-    ggml_gemv_a8_grouped_body<Kind, false, CtaSk>(args, desc, rt, m_cnt, xr_lo, xr_hi, op_lo, op_hi, wave, lane, n_kb);
-#endif
 }
 
 template <uint32_t Kind, bool SplitK>
@@ -512,6 +505,7 @@ __device__ __forceinline__ void ggml_gemm_a8_impl(const Hix2GgmlGemmA8Args& args
     uint32_t eid = 0u;
     uint32_t start = 0u;
     uint32_t count = 0u;
+    uint32_t rt = static_cast<uint32_t>(blockIdx.y);
     if (is_moe) {
         const uint32_t n_ctas = hix2_readfirst_u32(*reinterpret_cast<G_CPTR(uint32_t)>(args.num_ctas_va));
         if (static_cast<uint32_t>(blockIdx.x) >= n_ctas) return;
@@ -522,14 +516,17 @@ __device__ __forceinline__ void ggml_gemm_a8_impl(const Hix2GgmlGemmA8Args& args
         if (count == 0u) return;
         if (count > 32u) count = 32u;
     } else {
-        const uint32_t m0 = static_cast<uint32_t>(blockIdx.x) * 32u;
+        uint32_t bm = static_cast<uint32_t>(blockIdx.x);
+        const uint32_t ntm = (args.pairs + 31u) >> 5;
+        const uint32_t ntn = static_cast<uint32_t>(gridDim.y);
+        kir_rasterize_2d_serpentine<kTargetArch.default_rast_m(8, 4)>(bm, rt, ntm, ntn);
+        const uint32_t m0 = bm * 32u;
         if (m0 >= args.pairs) return;
         start = m0;
         const uint32_t rem = args.pairs - m0;
         count = (rem < 32u) ? rem : 32u;
     }
 
-    const uint32_t rt = static_cast<uint32_t>(blockIdx.y);
     G_CPTR(Hix2GgmlDesc) desc = reinterpret_cast<G_CPTR(Hix2GgmlDesc)>(args.descs_va) + eid;
     const uint32_t n_rt = desc->r_total / HIX2_GGML_R_GROUP;
     if (rt >= n_rt) return;

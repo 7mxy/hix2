@@ -67,6 +67,10 @@ pub const SpotlightQueryScores = struct {
     line_scores: []f32 = &.{},
     /// Optional per-head token scores when `per_head == true`.
     head_scores: []SpotlightHeadScores = &.{},
+    /// True when `token_scores` are calibrated per-token probabilities `[0, 1]`
+    /// (e.g. ModernBERT token classification) rather than unnormalized attention mass;
+    /// Stencil item aggregation then computes per-item probability mean instead of normalizing `sum == 1`.
+    scores_are_probabilities: bool = false,
 };
 
 pub const SpotlightResult = struct {

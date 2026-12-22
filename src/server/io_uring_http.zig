@@ -1237,6 +1237,10 @@ pub const IoUringHttpServer = struct {
                 var free_sp_req = true;
                 defer if (free_sp_req) sp_req.deinit();
 
+                if (self.model_info.arch == .modernbert) {
+                    sp_req.use_chat_template = false;
+                }
+
                 var built = spotlight_mod.buildSpotlightPromptWithMaxSeqLen(
                     self.allocator,
                     self.tok,
@@ -2133,7 +2137,7 @@ fn connectLoopback(port: u16) !Fd {
     }
 }
 
-fn tcpExchange(allocator: std.mem.Allocator, port: u16, req_bytes: []const u8, expect_substr: []const u8) ![]u8 {
+pub fn tcpExchange(allocator: std.mem.Allocator, port: u16, req_bytes: []const u8, expect_substr: []const u8) ![]u8 {
     const fd = try connectLoopback(port);
     defer util.common.closeFd(fd);
 

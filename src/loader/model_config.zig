@@ -47,6 +47,7 @@ pub const ModelArch = enum {
     deepseek41,
     mistral5,
     muse_glimmer,
+    modernbert,
 };
 
 pub const QuantFormat = enum {
@@ -560,6 +561,20 @@ pub const ModelConfig = struct {
                     return error.UnsupportedModelDimensions;
                 }
             },
+            .modernbert => {
+                if (self.hidden_size == 0 or
+                    self.intermediate_size == 0 or
+                    self.num_hidden_layers < 1 or
+                    self.num_hidden_layers > 128 or
+                    self.num_attention_heads < 1 or
+                    self.head_dim == 0 or
+                    (self.head_dim % 2) != 0 or
+                    self.hidden_size != self.num_attention_heads * self.head_dim or
+                    self.vocab_size == 0)
+                {
+                    return error.UnsupportedModelDimensions;
+                }
+            },
         }
     }
 
@@ -876,6 +891,40 @@ pub fn defaultsForArch(arch: ModelArch) ModelConfig {
             mg.addEosTokenId(200_008);
             break :blk_mg mg;
         },
+        .modernbert => blk_mb: {
+            var mb = ModelConfig{
+                .arch = .modernbert,
+                .quant_format = .none,
+                .quant_version = 0,
+                .chat_template = .chatml,
+                .vocab_size = 256_000,
+                .padded_vocab_size = 256_000,
+                .max_position_embeddings = 8192,
+                .hidden_size = 384,
+                .num_hidden_layers = 22,
+                .intermediate_size = 1152,
+                .num_attention_heads = 6,
+                .num_key_value_heads = 6,
+                .head_dim = 64,
+                .sliding_window_size = 128,
+                .full_attention_interval = 3,
+                .rms_norm_eps = 1.0e-5,
+                .rope_theta = 160_000.0,
+                .final_logit_softcapping = 0.0,
+                .mlp_gate_softcap = 0.0,
+                .mlp_up_softcap = 0.0,
+                .route_scale = 1.0,
+                .loop_start = 0,
+                .loop_end = 0,
+                .loop_num_passes = 1,
+                .local_layer_mask = 0,
+                .bos_token_id = 2,
+                .eos_token_id = 1,
+                .pad_token_id = 0,
+            };
+            mb.addEosTokenId(1);
+            break :blk_mb mb;
+        },
     };
 }
 
@@ -944,6 +993,9 @@ pub fn parseConfigJson(allocator: std.mem.Allocator, json_bytes: []const u8) !Mo
                         std.mem.eql(u8, a.string, "MuseGlimmerForCausalLM"))
                     {
                         detected_arch = .muse_glimmer;
+                        break;
+                    } else if (std.mem.eql(u8, a.string, "ModernBertForTokenClassification")) {
+                        detected_arch = .modernbert;
                         break;
                     }
                 }
@@ -1171,9 +1223,21 @@ pub fn parseConfigJson(allocator: std.mem.Allocator, json_bytes: []const u8) !Mo
     if (text_obj.get("rel_extent")) |v| if (jsonIntU32(v)) |x| {
         mc.rel_extent = x;
     };
-    if (text_obj.get("sliding_window_size") orelse text_obj.get("sliding_window")) |v| if (jsonIntU32(v)) |x| {
+    if (text_obj.get("sliding_window_size") orelse text_obj.get("sliding_window") orelse text_obj.get("local_attention")) |v| if (jsonIntU32(v)) |x| {
         mc.sliding_window_size = x;
     };
+    if (text_obj.get("global_attn_every_n_layers")) |v| if (jsonIntU32(v)) |x| {
+        mc.full_attention_interval = @max(@as(u32, 1), x);
+    };
+    if (arch == .modernbert) {
+        if (text_obj.get("head_dim") == null and mc.num_attention_heads > 0 and (mc.hidden_size % mc.num_attention_heads) == 0) {
+            mc.head_dim = mc.hidden_size / mc.num_attention_heads;
+        }
+        mc.num_key_value_heads = mc.num_attention_heads;
+        if (text_obj.get("norm_eps")) |v| if (jsonFloatF32(v)) |x| {
+            mc.rms_norm_eps = x;
+        };
+    }
     if (text_obj.get("sconv_kernel_size")) |v| if (jsonIntU32(v)) |x| {
         mc.sconv_kernel_size = x;
     };
@@ -1323,6 +1387,13 @@ pub fn parseConfigJson(allocator: std.mem.Allocator, json_bytes: []const u8) !Mo
             if (rpo.get("rope_theta")) |v| if (jsonFloatF32(v)) |x| {
                 mc.rope_theta = x;
             };
+            if (rpo.get("full_attention")) |fa| {
+                if (fa == .object) {
+                    if (fa.object.get("rope_theta")) |v| if (jsonFloatF32(v)) |x| {
+                        mc.rope_theta = x;
+                    };
+                }
+            }
             if (rpo.get("partial_rotary_factor")) |v| if (jsonFloatF32(v)) |x| {
                 mc.partial_rotary_factor = x;
             };
@@ -2723,4 +2794,22 @@ test "parseConfigJson extracts DeepSeek-V4.1-Flash HI2 v6.2 checkpoint schema" {
     ;
     const mc_no_hd = try parseConfigJson(std.testing.allocator, no_hd);
     try std.testing.expectEqual(@as(u32, 512), mc_no_hd.head_dim);
+}
+
+test "parseConfigJson requires ModernBertForTokenClassification and rejects base ModernBertModel" {
+    const tok_cls_json =
+        \\{"architectures":["ModernBertForTokenClassification"],"model_type":"modernbert","hidden_size":384,"num_hidden_layers":22,"num_attention_heads":6}
+    ;
+    const mc = try parseConfigJson(std.testing.allocator, tok_cls_json);
+    try std.testing.expectEqual(ModelArch.modernbert, mc.arch);
+
+    const base_json =
+        \\{"architectures":["ModernBertModel"],"model_type":"modernbert","hidden_size":384,"num_hidden_layers":22,"num_attention_heads":6}
+    ;
+    try std.testing.expectError(error.UnsupportedModelArchitecture, parseConfigJson(std.testing.allocator, base_json));
+
+    const bare_json =
+        \\{"model_type":"modernbert","hidden_size":384,"num_hidden_layers":22,"num_attention_heads":6}
+    ;
+    try std.testing.expectError(error.UnsupportedModelArchitecture, parseConfigJson(std.testing.allocator, bare_json));
 }

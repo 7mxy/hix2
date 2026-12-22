@@ -587,7 +587,7 @@ fn prepareDirPack(
     else
         try readConfigMetadataInDirOrPack(allocator, io, effective_dir, if (cache_hit) pack_path else null);
 
-    if (!is_gguf_source and (cfg_info.arch == .muse_glimmer or cfg_info.arch == .deepseek41)) {
+    if (!is_gguf_source and (cfg_info.arch == .muse_glimmer or cfg_info.arch == .deepseek41 or cfg_info.arch == .modernbert)) {
         var tok_gl: ?[]u8 = if (opts.tokenizer_override) |t| try allocator.dupe(u8, t) else null;
         errdefer if (tok_gl) |tp| allocator.free(tp);
         if (tok_gl == null) {

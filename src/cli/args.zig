@@ -2088,6 +2088,27 @@ test "applyArgs and applyEnv parse --moe-topk and --moe-token-alpha with CLI ove
     }
 }
 
+pub fn resolveEffectiveBackendKind(
+    requested: hal.BackendKind,
+    is_modernbert_serve: bool,
+    run_smoke: bool,
+) hal.BackendKind {
+    // ModernBERT inference executes on CPU SIMD on all platforms (including macOS where
+    // `CliConfig.backend_kind` defaults to `.metal`, and Linux where it defaults to `.kfd_aql`).
+    if (is_modernbert_serve and !run_smoke) return .cpu;
+    return requested;
+}
+
+test "resolveEffectiveBackendKind selects cpu for ModernBERT serve across platform defaults" {
+    try std.testing.expectEqual(hal.BackendKind.cpu, resolveEffectiveBackendKind(.metal, true, false));
+    try std.testing.expectEqual(hal.BackendKind.cpu, resolveEffectiveBackendKind(.kfd_aql, true, false));
+    try std.testing.expectEqual(hal.BackendKind.cpu, resolveEffectiveBackendKind(.hip_thin, true, false));
+    try std.testing.expectEqual(hal.BackendKind.cpu, resolveEffectiveBackendKind(.cpu, true, false));
+    try std.testing.expectEqual(hal.BackendKind.metal, resolveEffectiveBackendKind(.metal, true, true));
+    try std.testing.expectEqual(hal.BackendKind.metal, resolveEffectiveBackendKind(.metal, false, false));
+    try std.testing.expectEqual(hal.BackendKind.kfd_aql, resolveEffectiveBackendKind(.kfd_aql, false, false));
+}
+
 pub const SliceArgIter = struct {
     items: []const []const u8,
     idx: usize = 0,

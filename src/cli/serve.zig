@@ -26,6 +26,7 @@ const glimmer_types = @import("../model/glimmer/types.zig");
 const glimmer_weights = @import("../model/glimmer/weights.zig");
 const glimmer_engine = @import("../model/glimmer/engine.zig");
 const ds41_engine = @import("../model/deepseek41/engine.zig");
+const modernbert_engine = @import("../model/modernbert/engine.zig");
 const df_weights = @import("../loader/dflash2_weights.zig");
 const qwen4_runner = @import("../model/qwen4/runner.zig");
 const qwen4_types = @import("../model/qwen4/types.zig");
@@ -247,7 +248,7 @@ fn serveHttpLoop(
     try srv.run(&stop_flag);
 }
 
-fn makeServerConfig(c: CommonServeOpts, image_token_id: u32) io_uring_http.ServerConfig {
+fn makeServerConfig(c: anytype, image_token_id: u32) io_uring_http.ServerConfig {
     return .{
         .max_conns = io_uring_http.MAX_CONNS,
         .max_header_bytes = io_uring_http.MAX_HEADER_BYTES,
@@ -260,7 +261,7 @@ fn makeServerConfig(c: CommonServeOpts, image_token_id: u32) io_uring_http.Serve
 }
 
 fn serveHttpWithModel(
-    c: CommonServeOpts,
+    c: anytype,
     eng: anytype,
     tok_override: ?*const tokenizer.BpeTokenizer,
     image_token_id: u32,
@@ -674,6 +675,7 @@ pub const CommonServeOpts = struct {
     moe_topk: ?u32 = null,
     moe_token_alpha: model_config.MoeTokenAlphaMode = .auto,
     moe_token_alpha_explicit: bool = false,
+    cpu_threads: usize = 0,
 };
 
 pub const AutotuneCliOpts = cli_args.AutotuneCliOpts;
@@ -681,7 +683,7 @@ pub const AUTOTUNE_HELP_LINES = cli_args.AUTOTUNE_HELP_LINES;
 pub const parseAutotuneServeFlag = cli_args.parseAutotuneServeFlag;
 pub const parseAutotuneServeArgs = cli_args.parseAutotuneServeArgs;
 
-pub fn resolveAutotuneOptsWithEnv(c: CommonServeOpts) AutotuneCliOpts {
+pub fn resolveAutotuneOptsWithEnv(c: anytype) AutotuneCliOpts {
     var mode = c.autotune_mode;
     if (mode == .off) {
         if (util_mod.env.getAutotuneRaw()) |s| {
@@ -2336,6 +2338,148 @@ pub fn runGlimmerServe(opts: GlimmerServeOpts, out: anytype) !void {
     );
 }
 
+const ModernBertServeHandle = struct {
+    eng: *modernbert_engine.ModernBertEngine,
+
+    pub fn setEosTokens(_: *@This(), _: []const u32) void {}
+
+    pub fn backend(self: *@This()) backend_mod.EngineBackend {
+        return backend_mod.EngineBackend.fromSpotlightEncoder(modernbert_engine.ModernBertEngine, self.eng);
+    }
+};
+
+pub const ModernBertServeOpts = struct {
+    allocator: std.mem.Allocator,
+    io: std.Io,
+    topo: hal.TopologyInfo = .{ .backend = .cpu, .num_gpus = 0, .gpus = undefined },
+    pack_file_path: ?[]const u8,
+    tokenizer_path: ?[]const u8,
+    served_model_name: []const u8,
+    active_model_cfg: model_config.ModelConfig,
+    default_eos_id: ?u32,
+    no_vision: bool = false,
+    mtp_steps_explicit: bool = false,
+    steer_file: ?[]const u8 = null,
+    moe_topk: ?u32 = null,
+    moe_token_alpha_explicit: bool = false,
+    cpu_threads: usize = 0,
+    serve_host: []const u8,
+    serve_port: u16,
+    run_test_server: bool,
+    run_serve: bool,
+    autotune_mode: live_autotune.AutotuneMode = .off,
+    tune_cache_dir: ?[]const u8 = null,
+};
+
+fn runModernBertServerLoopbackCheck(
+    allocator: std.mem.Allocator,
+    handle: *ModernBertServeHandle,
+    tok_ptr: ?*const tokenizer.BpeTokenizer,
+    srv_cfg: io_uring_http.ServerConfig,
+    out: anytype,
+) !void {
+    var srv = try io_uring_http.IoUringHttpServer.initWithConfig(
+        allocator,
+        .{ 127, 0, 0, 1 },
+        0,
+        handle.backend(),
+        tok_ptr,
+        srv_cfg,
+    );
+    defer srv.deinit();
+
+    const ClientCtx = struct {
+        port: u16,
+        stop_flag: *std.atomic.Value(bool),
+        ok: std.atomic.Value(bool) = .init(false),
+
+        fn run(c: *@This()) void {
+            defer c.stop_flag.store(true, .release);
+            const alloc = std.heap.page_allocator;
+
+            const probe_resp = io_uring_http.tcpExchange(
+                alloc,
+                c.port,
+                "GET /v1/spotlight HTTP/1.1\r\nHost: localhost\r\nConnection: close\r\n\r\n",
+                "HTTP/1.1 204 No Content",
+            ) catch return;
+            defer alloc.free(probe_resp);
+
+            const body =
+                \\{"state":{"task":"Check failure"},"items":["def ok(): pass","AssertionError: failed"],"questions":{"q0":{"probe":"What failed?"}}}
+            ;
+            const req = std.fmt.allocPrint(
+                alloc,
+                "POST /v1/spotlight HTTP/1.1\r\nHost: localhost\r\nContent-Type: application/json\r\nContent-Length: {d}\r\nConnection: close\r\n\r\n{s}",
+                .{ body.len, body },
+            ) catch return;
+            defer alloc.free(req);
+
+            const resp = io_uring_http.tcpExchange(alloc, c.port, req, "\"answers\":{\"q0\":{\"scores\":[") catch return;
+            defer alloc.free(resp);
+            if (std.mem.indexOf(u8, resp, "Stencil-Cost-Usd: 0") == null) return;
+            c.ok.store(true, .release);
+        }
+    };
+
+    var stop_flag = std.atomic.Value(bool).init(false);
+    var ctx = ClientCtx{ .port = srv.bound_port, .stop_flag = &stop_flag };
+    const thr = try std.Thread.spawn(.{}, ClientCtx.run, .{&ctx});
+    try srv.run(&stop_flag);
+    thr.join();
+    if (!ctx.ok.load(.acquire)) return error.ServerLoopbackFailed;
+    try out.print("[PASS] modernbert server loopback (GET /v1/spotlight 204 + POST /v1/spotlight 200)\n", .{});
+}
+
+pub fn runModernBertServe(opts: ModernBertServeOpts, out: anytype) !void {
+    try rejectMistral5OnlyServeOpts(opts.no_vision, opts.mtp_steps_explicit, out);
+    try rejectQwen4OnlyServeOpts(opts.steer_file, opts.moe_topk, opts.moe_token_alpha_explicit, out);
+    const pfp = opts.pack_file_path orelse {
+        try out.print("Error: modernbert serving requires --model <dir|repo>\n", .{});
+        return error.InvalidArgs;
+    };
+
+    const owned_tok_path: ?[]u8 = if (opts.tokenizer_path == null)
+        try std.fmt.allocPrint(opts.allocator, "{s}/tokenizer.json", .{std.mem.trimEnd(u8, pfp, "/")})
+    else
+        null;
+    defer if (owned_tok_path) |p| opts.allocator.free(p);
+    const tok_path = opts.tokenizer_path orelse owned_tok_path.?;
+
+    var tok = try tokenizer.BpeTokenizer.loadFromFile(opts.allocator, tok_path);
+    defer tok.deinit();
+
+    const eng = try modernbert_engine.ModernBertEngine.initFromDir(opts.allocator, opts.io, pfp, opts.cpu_threads);
+    defer eng.deinit();
+
+    var handle = ModernBertServeHandle{ .eng = eng };
+    try serveHttpWithModel(
+        opts,
+        &handle,
+        &tok,
+        0,
+        runModernBertServerLoopbackCheck,
+        struct {
+            fn log(cmn: ModernBertServeOpts, h: *ModernBertServeHandle, at: *const live_autotune.LiveAutotuner, w: anytype) !void {
+                _ = at;
+                try w.print(
+                    "[hix2-serve] arch=modernbert model={s} hidden={d} layers={d} heads={d} max_seq_len={d} local_attn={d} global_every={d} backend=cpu_simd\n",
+                    .{
+                        cmn.served_model_name,
+                        h.eng.cfg.hidden_size,
+                        h.eng.cfg.num_hidden_layers,
+                        h.eng.cfg.num_attention_heads,
+                        h.eng.cfg.max_position_embeddings,
+                        h.eng.cfg.local_attention,
+                        h.eng.cfg.global_attn_every_n_layers,
+                    },
+                );
+            }
+        }.log,
+        out,
+    );
+}
+
 pub fn runMistral5Serve(opts: Mistral5ServeOpts, out: anytype) !void {
     const c = opts.common;
     try rejectNonQwen4MoeServeOpts(c.moe_topk, c.moe_token_alpha_explicit, out);
@@ -3941,4 +4085,6 @@ test {
     std.testing.refAllDecls(qwen4_runner.Qwen4Engine);
     std.testing.refAllDecls(@import("../model/qwen4/mtp.zig"));
     std.testing.refAllDecls(live_autotune);
+    _ = runModernBertServe;
+    std.testing.refAllDecls(modernbert_engine);
 }

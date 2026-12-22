@@ -210,6 +210,40 @@ fn makeCommonServeOpts(
         .moe_topk = cli.moe_topk,
         .moe_token_alpha = cli.moe_token_alpha,
         .moe_token_alpha_explicit = cli.moe_token_alpha_explicit,
+        .cpu_threads = cli.cpu_threads,
+    };
+}
+
+fn makeModernBertServeOpts(
+    allocator: std.mem.Allocator,
+    io: std.Io,
+    pack_file_path: ?[]const u8,
+    tokenizer_path: ?[]const u8,
+    served_model_name: []const u8,
+    active_model_cfg: model_config.ModelConfig,
+    default_eos_id: ?u32,
+    cli: cli_args.CliConfig,
+) cli_serve.ModernBertServeOpts {
+    return .{
+        .allocator = allocator,
+        .io = io,
+        .pack_file_path = pack_file_path,
+        .tokenizer_path = tokenizer_path,
+        .served_model_name = served_model_name,
+        .active_model_cfg = active_model_cfg,
+        .default_eos_id = default_eos_id,
+        .no_vision = cli.no_vision,
+        .mtp_steps_explicit = cli.mtp_steps_explicit,
+        .steer_file = cli.steer_file,
+        .moe_topk = cli.moe_topk,
+        .moe_token_alpha_explicit = cli.moe_token_alpha_explicit,
+        .cpu_threads = cli.cpu_threads,
+        .serve_host = cli.serve_host,
+        .serve_port = cli.serve_port,
+        .run_test_server = cli.run_test_server,
+        .run_serve = cli.isServe(),
+        .autotune_mode = cli.autotune_mode,
+        .tune_cache_dir = cli.tune_cache_dir,
     };
 }
 
@@ -379,7 +413,8 @@ pub fn main(init: std.process.Init) !void {
     const is_mistral5_serve = (cli.run_test_server or cli.isServe()) and active_model_cfg.arch == .mistral5;
     const is_glimmer_serve = (cli.run_test_server or cli.isServe()) and active_model_cfg.arch == .muse_glimmer;
     const is_deepseek41_serve = (cli.run_test_server or cli.isServe()) and active_model_cfg.arch == .deepseek41;
-    const need_inkling2_serve = (cli.run_test_server or cli.isServe()) and !is_qwen4_serve and !is_lfm3_serve and !is_mistral5_serve and !is_glimmer_serve and !is_deepseek41_serve;
+    const is_modernbert_serve = (cli.run_test_server or cli.isServe()) and active_model_cfg.arch == .modernbert;
+    const need_inkling2_serve = (cli.run_test_server or cli.isServe()) and !is_qwen4_serve and !is_lfm3_serve and !is_mistral5_serve and !is_glimmer_serve and !is_deepseek41_serve and !is_modernbert_serve;
     if ((cli.run_test_server or cli.isServe()) and !is_mistral5_serve) {
         const reject_no_vision = cli.no_vision and is_glimmer_serve;
         try cli_serve.rejectMistral5OnlyServeOpts(reject_no_vision, cli.mtp_steps_explicit, out);
@@ -387,6 +422,23 @@ pub fn main(init: std.process.Init) !void {
     if (cli.allow_no_engram and (cli.run_test_server or cli.isServe()) and !is_deepseek41_serve) {
         try out.print("Error: --allow-no-engram is only supported on deepseek41\n", .{});
         return error.InvalidArgs;
+    }
+
+    cli.backend_kind = cli_args.resolveEffectiveBackendKind(cli.backend_kind, is_modernbert_serve, cli.run_smoke);
+
+    if (is_modernbert_serve and !cli.run_smoke) {
+        if (cli.moe_prefill_act != null) {
+            try out.print("Error: --moe-act is only supported on Inkling-2-Mini serving\n", .{});
+            return error.InvalidArgs;
+        }
+        const zero_rocm = try cli_suites.checkNoRocmLoaded(io, allocator);
+        try out.print("[hix2-smoke] backend=cpu zero_rocm_maps={}\n", .{zero_rocm});
+        if (!zero_rocm) return error.RocmLeak;
+        try cli_serve.runModernBertServe(
+            makeModernBertServeOpts(allocator, io, pack_file_path, tokenizer_path, served_model_name, active_model_cfg, default_eos_id, cli),
+            out,
+        );
+        return;
     }
 
     if (!has_gpu_action and cli.run_test_vektor1) {
@@ -911,6 +963,17 @@ pub fn main(init: std.process.Init) !void {
         }, out);
     }
 
+    if (is_modernbert_serve) {
+        if (cli.moe_prefill_act != null) {
+            try out.print("Error: --moe-act is only supported on Inkling-2-Mini serving\n", .{});
+            return error.InvalidArgs;
+        }
+        try cli_serve.runModernBertServe(
+            makeModernBertServeOpts(allocator, io, pack_file_path, tokenizer_path, served_model_name, active_model_cfg, default_eos_id, cli),
+            out,
+        );
+    }
+
     if (is_qwen4_serve) {
         if (cli.moe_prefill_act != null) {
             try out.print("Error: --moe-act is only supported on Inkling-2-Mini serving\n", .{});
@@ -1209,6 +1272,7 @@ test {
     _ = @import("model/deepseek41/runner.zig");
     _ = @import("model/deepseek41/engine.zig");
     _ = deepseek41_test;
+    _ = @import("model/modernbert/test.zig");
     _ = cli_args;
     _ = cli_suites;
     _ = cli_serve;

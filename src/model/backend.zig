@@ -218,6 +218,94 @@ pub const EngineBackend = struct {
         };
         return .{ .ptr = ptr, .vtable = &Shim.vtable };
     }
+
+    /// Generates an `EngineBackend` vtable shim for an encoder-only Spotlight scoring model `T`
+    /// (such as `modernbert.engine.ModernBertEngine`) that implements `spotlightScore(allocator, req)`.
+    /// Autoregressive decode methods return `error.EncoderOnlyModel` / no-op so encoder modules
+    /// remain decoupled from generative server internals.
+    pub fn fromSpotlightEncoder(comptime T: type, ptr: *T) EngineBackend {
+        const Shim = struct {
+            fn sEnqueue(_: *anyopaque, _: []const u32, _: []mm.DecodedImage, _: api.SamplingParams, _: ?u32) anyerror!u64 {
+                return error.EncoderOnlyModel;
+            }
+            fn sCancelRequest(_: *anyopaque, _: u64) bool {
+                return false;
+            }
+            fn sStep(_: *anyopaque) anyerror!bool {
+                return false;
+            }
+            fn sTakeDeltas(_: *anyopaque, _: std.mem.Allocator) anyerror![]TokenDelta {
+                return &.{};
+            }
+            fn sHasActiveWork(_: *const anyopaque) bool {
+                return false;
+            }
+            fn sSnapshotMetrics(_: *const anyopaque) api.EngineMetricsSnapshot {
+                return .{};
+            }
+            fn sModelInfo(p: *const anyopaque) ModelInfo {
+                const eng: *const T = @ptrCast(@alignCast(p));
+                if (comptime @hasDecl(T, "modelInfo")) {
+                    return eng.modelInfo();
+                }
+                var eos_ids: [4]u32 = .{ 0, 0, 0, 0 };
+                var eos_count: u8 = 0;
+                if (comptime @hasField(T, "cfg")) {
+                    if (@hasField(@TypeOf(eng.cfg), "eos_token_id")) {
+                        eos_ids[0] = eng.cfg.eos_token_id;
+                        eos_count = 1;
+                    }
+                    return .{
+                        .arch = .modernbert,
+                        .quant_format = .none,
+                        .vocab_size = if (@hasField(@TypeOf(eng.cfg), "vocab_size")) eng.cfg.vocab_size else 256_000,
+                        // Overlapping sliding-window chunking supports up to 262K tokens per Stencil request.
+                        .max_seq_len = 262_144,
+                        .is_real_weights = true,
+                        .eos_token_ids = eos_ids,
+                        .eos_token_count = eos_count,
+                    };
+                }
+                return .{
+                    .arch = .modernbert,
+                    .quant_format = .none,
+                    .max_seq_len = 262_144,
+                    .is_real_weights = true,
+                };
+            }
+            fn sClearRadixCache(_: *anyopaque) void {}
+            fn sFormatProfileJson(_: *const anyopaque, _: std.mem.Allocator) anyerror!?[]u8 {
+                return null;
+            }
+            fn sProfSessionOpaque(_: *const anyopaque) ?*anyopaque {
+                return null;
+            }
+            fn sSupportsSpotlight(p: *const anyopaque) bool {
+                if (comptime @hasDecl(T, "supportsSpotlight")) {
+                    return @as(*const T, @ptrCast(@alignCast(p))).supportsSpotlight();
+                }
+                return true;
+            }
+            fn sSpotlightScore(p: *anyopaque, allocator: std.mem.Allocator, req: SpotlightRequest) anyerror!SpotlightResult {
+                return @as(*T, @ptrCast(@alignCast(p))).spotlightScore(allocator, req);
+            }
+            const vtable = VTable{
+                .enqueue = sEnqueue,
+                .cancelRequest = sCancelRequest,
+                .step = sStep,
+                .takeDeltas = sTakeDeltas,
+                .hasActiveWork = sHasActiveWork,
+                .snapshotMetrics = sSnapshotMetrics,
+                .modelInfo = sModelInfo,
+                .clearRadixCache = sClearRadixCache,
+                .formatProfileJson = sFormatProfileJson,
+                .profSessionOpaque = sProfSessionOpaque,
+                .supportsSpotlight = sSupportsSpotlight,
+                .spotlightScore = sSpotlightScore,
+            };
+        };
+        return .{ .ptr = ptr, .vtable = &Shim.vtable };
+    }
 };
 
 pub const EosSet = struct {
@@ -308,4 +396,49 @@ test "EngineBackend.from dispatches through type-erased vtable" {
     try std.testing.expectEqual(@as(u32, 777), b.modelInfo().vocab_size);
     b.clearRadixCache();
     try std.testing.expect(d.cleared);
+}
+
+test "EngineBackend.fromSpotlightEncoder dispatches spotlightScore cleanly" {
+    const DummyEncoder = struct {
+        cfg: struct {
+            vocab_size: u32 = 256_000,
+            max_position_embeddings: usize = 8192,
+            eos_token_id: u32 = 1,
+        } = .{},
+
+        pub fn spotlightScore(_: *@This(), allocator: std.mem.Allocator, req: SpotlightRequest) !SpotlightResult {
+            const n_ctx = req.ctx_tok_end - req.ctx_tok_start;
+            const q_scores = try allocator.alloc(SpotlightQueryScores, req.queries.len);
+            for (q_scores, 0..) |*qs, qi| {
+                const scores = try allocator.alloc(f32, n_ctx);
+                for (scores, 0..) |*s, i| s.* = if (i == 0 and qi == 0) 0.9 else 0.1;
+                qs.* = .{ .token_scores = scores };
+            }
+            return .{ .query_scores = q_scores };
+        }
+    };
+
+    var enc = DummyEncoder{};
+    const b = EngineBackend.fromSpotlightEncoder(DummyEncoder, &enc);
+    try std.testing.expect(b.supportsSpotlight());
+    try std.testing.expectEqual(model_config.ModelArch.modernbert, b.modelInfo().arch);
+    try std.testing.expectEqual(@as(u32, 256_000), b.modelInfo().vocab_size);
+    try std.testing.expectError(error.EncoderOnlyModel, b.enqueue(&.{1}, &.{}, .{}, null));
+    try std.testing.expect(!(try b.step()));
+    try std.testing.expect(!b.hasActiveWork());
+
+    const q_slices = [_]SpotlightQuerySlice{
+        .{ .tokens = &.{ 30, 1 }, .probe_start = 0, .probe_end = 1 },
+    };
+    var res = try b.spotlightScore(std.testing.allocator, .{
+        .prefix_tokens = &.{ 2, 10, 20 },
+        .ctx_tok_start = 1,
+        .ctx_tok_end = 3,
+        .queries = &q_slices,
+    });
+    defer res.deinit(std.testing.allocator);
+    try std.testing.expectEqual(@as(usize, 1), res.query_scores.len);
+    try std.testing.expectEqual(@as(usize, 2), res.query_scores[0].token_scores.len);
+    try std.testing.expectApproxEqAbs(@as(f32, 0.9), res.query_scores[0].token_scores[0], 1e-6);
+    try std.testing.expectApproxEqAbs(@as(f32, 0.1), res.query_scores[0].token_scores[1], 1e-6);
 }

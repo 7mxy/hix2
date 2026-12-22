@@ -29,6 +29,7 @@ The full component map, including the eBPF watchdog, weight loader, prefix and K
 | **Qwen4** (`HI2 v5` / `v6.0` / `v6.1` + `FITQ` + MTP / DFlash2 / SoloSpec + GLP v1–v4 + VCN Vision + `--moe-topk`) | Text, Image, MJPEG | 1, 2, or 4 GPUs | — |
 | **Qwen4** (`GGUF IQ4`) | Text | 1 GPU | — |
 | **LFM3-Omni / LFM3-2B** (`+ GLP v1–v4`) | Text, Image, Video, Audio, Speech | 1 GPU (`RDNA` & Apple Silicon Metal) | `test` / `bench` |
+| **ctxprune-small** (`ModernBertForTokenClassification`) | Text (`GET/POST /v1/spotlight`) | `Vektor-1` / CPU SIMD (`macOS` & `Linux`, no GPU needed) | `zig build modernbert-test` |
 | **Vektor-1** | Text self-test | — | `test vektor1` |
 
 - **RDNA2 (qualified):** `gfx1030`–`gfx1036` — verified on Radeon PRO V620 (`TP=1, 2, 4`, VCN 3.0).
@@ -93,6 +94,9 @@ zig build test --summary all
 # Or pre-pack locally
 ./zig-out/bin/hix2 pack /path/to/checkpoint /tmp/model.hix2pack --prune-safetensors
 ./zig-out/bin/hix2 serve /tmp/model.hix2pack --gpus 0 --kv-cache int8 --port 8000
+
+# Serve Spotlight context pruning (ModernBERT ctxprune-small on CPU SIMD, no GPU needed)
+./zig-out/bin/hix2 serve darioooooo0o/ctxprune-small --port 8000
 ```
 
 ```bash

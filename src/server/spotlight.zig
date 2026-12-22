@@ -1128,6 +1128,45 @@ pub fn aggregateItemScores(
     return out;
 }
 
+pub fn aggregateItemMeanScores(
+    allocator: std.mem.Allocator,
+    map: *const LineSpanMap,
+    token_scores: []const f32,
+) ![]f32 {
+    const out = try allocator.alloc(f32, map.num_lines);
+    @memset(out, 0.0);
+    if (map.num_lines == 0 or token_scores.len != map.token_entries.len) return out;
+
+    const w_sum = try allocator.alloc(f64, map.num_lines);
+    defer allocator.free(w_sum);
+    @memset(w_sum, 0.0);
+
+    const val_sum = try allocator.alloc(f64, map.num_lines);
+    defer allocator.free(val_sum);
+    @memset(val_sum, 0.0);
+
+    for (map.token_entries, 0..) |entry, rel| {
+        const s = token_scores[rel];
+        if (!std.math.isFinite(s)) continue;
+        const clamped: f64 = @max(@as(f64, 0.0), @min(@as(f64, 1.0), @as(f64, s)));
+        const wslice = map.weights[entry.offset .. entry.offset + entry.len];
+        for (wslice) |tw| {
+            if (!std.math.isFinite(tw.weight) or tw.weight <= 0.0) continue;
+            const w: f64 = @as(f64, tw.weight);
+            val_sum[tw.line_idx] += clamped * w;
+            w_sum[tw.line_idx] += w;
+        }
+    }
+
+    for (out, 0..) |*v, i| {
+        if (w_sum[i] > 0.0) {
+            const mean_val: f32 = @floatCast(val_sum[i] / w_sum[i]);
+            v.* = if (std.math.isFinite(mean_val)) @max(@as(f32, 0.0), @min(@as(f32, 1.0), mean_val)) else 0.0;
+        }
+    }
+    return out;
+}
+
 pub fn aggregateAndRankLines(
     allocator: std.mem.Allocator,
     map: *const LineSpanMap,
@@ -1263,6 +1302,8 @@ pub fn formatSpotlightResponseJson(
         const use_sidecar = (qs.line_scores.len == built.line_map.num_lines);
         const item_scores = if (use_sidecar)
             qs.line_scores
+        else if (qs.scores_are_probabilities)
+            try aggregateItemMeanScores(allocator, &built.line_map, qs.token_scores)
         else
             try aggregateItemScores(allocator, &built.line_map, qs.token_scores);
         defer if (!use_sidecar) allocator.free(item_scores);
@@ -1736,4 +1777,40 @@ test "parseSpotlightRequest legacy fallback and LineSpanMap aggregation" {
     try std.testing.expectEqual(@as(usize, 2), ranked_sum.len);
     try std.testing.expectEqual(@as(usize, 2), ranked_sum[0].line);
     try std.testing.expectApproxEqAbs(@as(f32, 0.7), ranked_sum[0].score, 1e-5);
+}
+
+test "aggregateItemMeanScores preserves calibrated per-item probability independently of item length" {
+    const a = std.testing.allocator;
+    const body =
+        \\{"items":["short needle","this is a very long irrelevant boilerplate line with many more bytes"],"questions":{"q0":{"probe":"needle"}}}
+    ;
+    var req = try parseSpotlightRequest(a, body, "ctxprune-small");
+    defer req.deinit();
+    req.use_chat_template = false;
+
+    var built = try buildSpotlightPrompt(a, null, &req, .chatml);
+    defer built.deinit();
+
+    const n_ctx = built.ctx_tok_end - built.ctx_tok_start;
+    const tok_probs = try a.alloc(f32, n_ctx);
+    @memset(tok_probs, 0.05);
+    for (built.line_map.token_entries, 0..) |entry, ti| {
+        for (built.line_map.weights[entry.offset .. entry.offset + entry.len]) |tw| {
+            if (tw.line_idx == 0) tok_probs[ti] = 0.92;
+        }
+    }
+
+    const qs = try a.alloc(backend.SpotlightQueryScores, 1);
+    qs[0] = .{ .token_scores = tok_probs, .scores_are_probabilities = true };
+    var res = backend.SpotlightResult{ .query_scores = qs };
+    defer res.deinit(a);
+
+    const json_bytes = try formatSpotlightResponseJson(a, &req, &built, &res);
+    defer a.free(json_bytes);
+
+    var parsed = try std.json.parseFromSlice(std.json.Value, a, json_bytes, .{});
+    defer parsed.deinit();
+    const sc = parsed.value.object.get("answers").?.object.get("q0").?.object.get("scores").?.array.items;
+    try std.testing.expectApproxEqAbs(@as(f32, 0.92), jsonFloat(sc[0]).?, 1e-4);
+    try std.testing.expectApproxEqAbs(@as(f32, 0.05), jsonFloat(sc[1]).?, 1e-4);
 }

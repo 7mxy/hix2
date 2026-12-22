@@ -1,4 +1,5 @@
 const std = @import("std");
+const builtin = @import("builtin");
 const util = @import("util");
 
 pub const MergeInfo = struct {
@@ -10,6 +11,8 @@ pub const AddedToken = struct {
     id: u32,
     content: []const u8,
     special: bool,
+    lstrip: bool = false,
+    rstrip: bool = false,
 };
 
 pub const TokenSpan = struct {
@@ -32,12 +35,22 @@ pub const BpeTokenizer = struct {
     eos_id: ?u32,
     eos_ids: [4]u32 = .{ 0, 0, 0, 0 },
     eos_count: u8 = 0,
+    cls_id: ?u32 = null,
+    sep_id: ?u32 = null,
+    pad_id: ?u32 = null,
+    mask_id: ?u32 = null,
+    unk_id: ?u32 = null,
     image_token_id: ?u32 = null,
     single_digit_numbers: bool = false,
     is_tekken: bool = false,
     tekken_num_special: u32 = 0,
     max_non_ws_tok_bytes: u32 = 1,
     max_ws_tok_bytes: u32 = 1,
+    is_metaspace: bool = false,
+    metaspace_prepend_always: bool = false,
+    byte_fallback: bool = false,
+    has_lstrip_added: bool = false,
+    metaspace_sep_id: ?u32 = null,
 
     // Precomputed ByteLevel bijection
     byte_to_utf8: [256][4]u8,
@@ -68,7 +81,13 @@ pub const BpeTokenizer = struct {
     }
 
     pub fn loadFromFile(allocator: std.mem.Allocator, path: []const u8) !BpeTokenizer {
-        const data = try util.common.readFileMalloc(allocator, path, 128 * 1024 * 1024);
+        const data = if (comptime builtin.os.tag == .linux)
+            try util.common.readFileMalloc(allocator, path, 128 * 1024 * 1024)
+        else blk: {
+            var threaded = std.Io.Threaded.init(allocator, .{});
+            defer threaded.deinit();
+            break :blk try std.Io.Dir.cwd().readFileAlloc(threaded.io(), path, allocator, .limited(128 * 1024 * 1024));
+        };
         defer allocator.free(data);
         return loadFromSlice(allocator, data);
     }
@@ -183,7 +202,9 @@ pub const BpeTokenizer = struct {
                 };
                 const id_i = (obj.get("id") orelse continue).integer;
                 const content = (obj.get("content") orelse continue).string;
-                const special = if (obj.get("special")) |sv| sv.bool else false;
+                const special = if (obj.get("special")) |sv| (if (sv == .bool) sv.bool else false) else false;
+                const lstrip = if (obj.get("lstrip")) |lv| (if (lv == .bool) lv.bool else false) else false;
+                const rstrip = if (obj.get("rstrip")) |rv| (if (rv == .bool) rv.bool else false) else false;
                 if (id_i < 0 or content.len == 0) continue;
                 const id_u: u32 = @intCast(id_i);
                 const c_dup = try aa.dupe(u8, content);
@@ -194,21 +215,44 @@ pub const BpeTokenizer = struct {
                     self.id_to_token[id_u] = c_dup;
                     self.id_is_special[id_u] = special;
                 }
+                if (lstrip) self.has_lstrip_added = true;
                 try self.added_buckets[c_dup[0]].append(self.allocator, .{
                     .id = id_u,
                     .content = c_dup,
                     .special = special,
+                    .lstrip = lstrip,
+                    .rstrip = rstrip,
                 });
-                if (std.mem.eql(u8, c_dup, "<｜hy_start:opensource｜>") or std.mem.eql(u8, c_dup, "<|begin_of_text|>") or std.mem.eql(u8, c_dup, "<s>")) {
+                if (std.mem.eql(u8, c_dup, "<｜hy_start:opensource｜>") or
+                    std.mem.eql(u8, c_dup, "<|begin_of_text|>") or
+                    std.mem.eql(u8, c_dup, "<s>") or
+                    std.mem.eql(u8, c_dup, "<bos>"))
+                {
                     if (self.bos_id == null) self.bos_id = id_u;
                 }
                 if (std.mem.eql(u8, c_dup, "<｜hy_pad:opensource｜>") or
                     std.mem.eql(u8, c_dup, "<|end_of_text|>") or
                     std.mem.eql(u8, c_dup, "<|endoftext|>") or
                     std.mem.eql(u8, c_dup, "<|im_end|>") or
-                    std.mem.eql(u8, c_dup, "</s>"))
+                    std.mem.eql(u8, c_dup, "</s>") or
+                    std.mem.eql(u8, c_dup, "<eos>"))
                 {
                     self.addEosId(id_u);
+                }
+                if (std.mem.eql(u8, c_dup, "<pad>") or std.mem.eql(u8, c_dup, "[PAD]")) {
+                    if (self.pad_id == null) self.pad_id = id_u;
+                }
+                if (std.mem.eql(u8, c_dup, "<mask>") or std.mem.eql(u8, c_dup, "[MASK]")) {
+                    if (self.mask_id == null) self.mask_id = id_u;
+                }
+                if (std.mem.eql(u8, c_dup, "<unk>") or std.mem.eql(u8, c_dup, "[UNK]")) {
+                    if (self.unk_id == null) self.unk_id = id_u;
+                }
+                if (std.mem.eql(u8, c_dup, "[CLS]") or std.mem.eql(u8, c_dup, "<cls>")) {
+                    if (self.cls_id == null) self.cls_id = id_u;
+                }
+                if (std.mem.eql(u8, c_dup, "[SEP]") or std.mem.eql(u8, c_dup, "<sep>")) {
+                    if (self.sep_id == null) self.sep_id = id_u;
                 }
                 if (std.mem.eql(u8, c_dup, "<|content_image|>") or
                     std.mem.eql(u8, c_dup, "<image>") or
@@ -225,6 +269,25 @@ pub const BpeTokenizer = struct {
                         }
                     }.lessThan);
                 }
+            }
+        }
+
+        // Parse pre_tokenizer & model hints (Metaspace / byte_fallback / single-digit regex)
+        if (model_obj.get("byte_fallback")) |bf_val| {
+            if (bf_val == .bool) self.byte_fallback = bf_val.bool;
+        }
+        if (model_obj.get("unk_token")) |ut_val| {
+            if (ut_val == .string and self.unk_id == null) {
+                self.unk_id = self.vocab.get(ut_val.string);
+            }
+        }
+        if (root.get("pre_tokenizer")) |pt_val| {
+            self.single_digit_numbers = hasSingleDigitRegex(pt_val);
+            const ms_info = detectMetaspacePretokenizer(pt_val);
+            if (ms_info.is_metaspace) {
+                self.is_metaspace = true;
+                self.metaspace_prepend_always = ms_info.prepend_always;
+                self.metaspace_sep_id = self.vocab.get("\xE2\x96\x81");
             }
         }
 
@@ -245,6 +308,33 @@ pub const BpeTokenizer = struct {
                     self.id_to_bytes[tid] = tok;
                     continue;
                 }
+                if (self.is_metaspace) {
+                    if (self.byte_fallback) {
+                        if (parseByteFallbackToken(tok)) |fb_byte| {
+                            const b_slice = try aa.alloc(u8, 1);
+                            b_slice[0] = fb_byte;
+                            self.id_to_bytes[tid] = b_slice;
+                            continue;
+                        }
+                    }
+                    if (std.mem.indexOf(u8, tok, "\xE2\x96\x81") == null) {
+                        self.id_to_bytes[tid] = tok;
+                    } else {
+                        dec_scratch.clearRetainingCapacity();
+                        var ti: usize = 0;
+                        while (ti < tok.len) {
+                            if (ti + 3 <= tok.len and std.mem.eql(u8, tok[ti..][0..3], "\xE2\x96\x81")) {
+                                try dec_scratch.append(allocator, ' ');
+                                ti += 3;
+                            } else {
+                                try dec_scratch.append(allocator, tok[ti]);
+                                ti += 1;
+                            }
+                        }
+                        self.id_to_bytes[tid] = try aa.dupe(u8, dec_scratch.items);
+                    }
+                    continue;
+                }
                 dec_scratch.clearRetainingCapacity();
                 var ti: usize = 0;
                 var identical = true;
@@ -262,11 +352,6 @@ pub const BpeTokenizer = struct {
                 }
                 self.id_to_bytes[tid] = if (identical) tok else try aa.dupe(u8, dec_scratch.items);
             }
-        }
-
-        // Parse pre_tokenizer regex hint (single-digit \p{N}| e.g. Qwen4 vs default \p{N}{1,3})
-        if (root.get("pre_tokenizer")) |pt_val| {
-            self.single_digit_numbers = hasSingleDigitRegex(pt_val);
         }
 
         // Parse merges (supports both `"A B"` string and `["A", "B"]` 2-elem array)
@@ -545,33 +630,6 @@ pub const BpeTokenizer = struct {
         return null;
     }
 
-    pub fn encode(self: *const BpeTokenizer, allocator: std.mem.Allocator, text: []const u8, add_bos: bool) ![]u32 {
-        var out = std.ArrayList(u32).empty;
-        errdefer out.deinit(allocator);
-        if (add_bos) {
-            if (self.bos_id) |bid| try out.append(allocator, bid);
-        }
-
-        var pos: usize = 0;
-        var span_start: usize = 0;
-        while (pos < text.len) {
-            if (self.matchAddedAt(text, pos)) |tok| {
-                if (pos > span_start) {
-                    try self.encodeNormalSpan(allocator, text[span_start..pos], span_start, &out, null);
-                }
-                try out.append(allocator, tok.id);
-                pos += tok.content.len;
-                span_start = pos;
-            } else {
-                pos += 1;
-            }
-        }
-        if (text.len > span_start) {
-            try self.encodeNormalSpan(allocator, text[span_start..], span_start, &out, null);
-        }
-        return try out.toOwnedSlice(allocator);
-    }
-
     const SpanSink = struct {
         list: std.ArrayList(TokenSpan) = .empty,
         max_tokens: ?usize = null,
@@ -588,6 +646,13 @@ pub const BpeTokenizer = struct {
         }
     };
 
+    pub fn encode(self: *const BpeTokenizer, allocator: std.mem.Allocator, text: []const u8, add_bos: bool) ![]u32 {
+        var out = std.ArrayList(u32).empty;
+        errdefer out.deinit(allocator);
+        try self.encodeImpl(allocator, text, add_bos, &out, null);
+        return try out.toOwnedSlice(allocator);
+    }
+
     pub fn encodeWithSpans(self: *const BpeTokenizer, allocator: std.mem.Allocator, text: []const u8, add_bos: bool) ![]TokenSpan {
         return self.encodeWithSpansBounded(allocator, text, add_bos, null);
     }
@@ -601,32 +666,72 @@ pub const BpeTokenizer = struct {
     ) ![]TokenSpan {
         var out = SpanSink{ .max_tokens = max_tokens };
         errdefer out.deinit(allocator);
+        try self.encodeImpl(allocator, text, add_bos, null, &out);
+        return try out.list.toOwnedSlice(allocator);
+    }
+
+    fn encodeImpl(
+        self: *const BpeTokenizer,
+        allocator: std.mem.Allocator,
+        text: []const u8,
+        add_bos: bool,
+        out: ?*std.ArrayList(u32),
+        out_spans: ?*SpanSink,
+    ) !void {
         if (add_bos) {
-            if (self.bos_id) |bid| try out.append(allocator, .{ .id = bid, .start = 0, .end = 0 });
+            if (self.bos_id) |bid| try emitChunkTok(allocator, out, out_spans, bid, 0, 0);
         }
 
         var pos: usize = 0;
         var span_start: usize = 0;
         while (pos < text.len) {
-            if (self.matchAddedAt(text, pos)) |tok| {
-                if (pos > span_start) {
-                    try self.encodeNormalSpan(allocator, text[span_start..pos], span_start, null, &out);
+            // Check lstrip added tokens (e.g. `<mask>`) at the start of a whitespace run so
+            // preceding whitespace including `\n` is absorbed before non-lstrip tokens like `\n`.
+            if (self.has_lstrip_added and std.ascii.isWhitespace(text[pos])) {
+                var ws_end = pos + 1;
+                while (ws_end < text.len and std.ascii.isWhitespace(text[ws_end])) : (ws_end += 1) {}
+                if (ws_end < text.len) {
+                    if (self.matchAddedAt(text, ws_end)) |ltok| {
+                        if (ltok.lstrip) {
+                            if (pos > span_start) {
+                                try self.encodeNormalSpan(allocator, text[span_start..pos], span_start, out, out_spans);
+                            }
+                            var tok_end = ws_end + ltok.content.len;
+                            if (ltok.rstrip) {
+                                while (tok_end < text.len and std.ascii.isWhitespace(text[tok_end])) : (tok_end += 1) {}
+                            }
+                            try emitChunkTok(allocator, out, out_spans, ltok.id, pos, tok_end);
+                            pos = tok_end;
+                            span_start = pos;
+                            continue;
+                        }
+                    }
                 }
-                try out.append(allocator, .{
-                    .id = tok.id,
-                    .start = @intCast(pos),
-                    .end = @intCast(pos + tok.content.len),
-                });
-                pos += tok.content.len;
+            }
+            if (self.matchAddedAt(text, pos)) |tok| {
+                var eff_pos = pos;
+                if (tok.lstrip) {
+                    while (eff_pos > span_start and std.ascii.isWhitespace(text[eff_pos - 1])) {
+                        eff_pos -= 1;
+                    }
+                }
+                if (eff_pos > span_start) {
+                    try self.encodeNormalSpan(allocator, text[span_start..eff_pos], span_start, out, out_spans);
+                }
+                var tok_end = pos + tok.content.len;
+                if (tok.rstrip) {
+                    while (tok_end < text.len and std.ascii.isWhitespace(text[tok_end])) : (tok_end += 1) {}
+                }
+                try emitChunkTok(allocator, out, out_spans, tok.id, eff_pos, tok_end);
+                pos = tok_end;
                 span_start = pos;
             } else {
                 pos += 1;
             }
         }
         if (text.len > span_start) {
-            try self.encodeNormalSpan(allocator, text[span_start..], span_start, null, &out);
+            try self.encodeNormalSpan(allocator, text[span_start..], span_start, out, out_spans);
         }
-        return try out.list.toOwnedSlice(allocator);
     }
 
     fn encodeNormalSpan(
@@ -639,6 +744,10 @@ pub const BpeTokenizer = struct {
     ) !void {
         if (self.is_tekken) {
             try self.pretokTekken(allocator, span, base_offset, out, out_spans);
+            return;
+        }
+        if (self.is_metaspace) {
+            try self.encodeMetaspaceSpan(allocator, span, base_offset, out, out_spans);
             return;
         }
         // Stage 1 + Stage 2: isolate \p{N}{1,3} (or \p{N} for Qwen4) and CJK/Kana runs (exact HF Sequence pretokenizer),
@@ -684,6 +793,129 @@ pub const BpeTokenizer = struct {
         if (span.len > rem_start) {
             try self.pretokStage3(allocator, span[rem_start..], base_offset + rem_start, out, out_spans);
         }
+    }
+
+    fn metaspaceSepLen(span: []const u8, i: usize) usize {
+        if (span[i] == ' ') return 1;
+        if (i + 3 <= span.len and span[i] == 0xE2 and span[i + 1] == 0x96 and span[i + 2] == 0x81) return 3;
+        return 0;
+    }
+
+    fn encodeMetaspaceSpan(
+        self: *const BpeTokenizer,
+        allocator: std.mem.Allocator,
+        span: []const u8,
+        base_offset: usize,
+        out: ?*std.ArrayList(u32),
+        out_spans: ?*SpanSink,
+    ) !void {
+        if (span.len == 0) return;
+        var i: usize = 0;
+        var first = true;
+        while (i < span.len) {
+            const start = i;
+            const sep_len = metaspaceSepLen(span, i);
+            const synthetic_prepend = first and self.metaspace_prepend_always and sep_len == 0;
+            first = false;
+            if (sep_len > 0) i += sep_len;
+            while (i < span.len and metaspaceSepLen(span, i) == 0) {
+                i += utf8SeqLen(span[i..]);
+            }
+            try self.bpeChunkMetaspace(allocator, span[start..i], synthetic_prepend, base_offset + start, out, out_spans);
+        }
+    }
+
+    fn bpeChunkMetaspace(
+        self: *const BpeTokenizer,
+        allocator: std.mem.Allocator,
+        chunk: []const u8,
+        synthetic_prepend: bool,
+        chunk_base_offset: usize,
+        out: ?*std.ArrayList(u32),
+        out_spans: ?*SpanSink,
+    ) !void {
+        if (chunk.len == 0 and !synthetic_prepend) return;
+        try self.checkChunkBudget(chunk, out_spans);
+        const max_syms = chunk.len + @as(usize, @intFromBool(synthetic_prepend));
+        const STACK_CAP: usize = 64;
+        var stack_toks: [STACK_CAP]u32 = undefined;
+        var stack_start: [STACK_CAP]u32 = undefined;
+        var stack_end: [STACK_CAP]u32 = undefined;
+        var stack_prev: [STACK_CAP]i32 = undefined;
+        var stack_next: [STACK_CAP]i32 = undefined;
+        var stack_rank: [STACK_CAP]u32 = undefined;
+        var stack_merged: [STACK_CAP]u32 = undefined;
+
+        const heap_toks: ?[]u32 = if (max_syms > STACK_CAP) try allocator.alloc(u32, max_syms) else null;
+        defer if (heap_toks) |p| allocator.free(p);
+        const heap_start: ?[]u32 = if (max_syms > STACK_CAP) try allocator.alloc(u32, max_syms) else null;
+        defer if (heap_start) |p| allocator.free(p);
+        const heap_end: ?[]u32 = if (max_syms > STACK_CAP) try allocator.alloc(u32, max_syms) else null;
+        defer if (heap_end) |p| allocator.free(p);
+        const heap_prev: ?[]i32 = if (max_syms > STACK_CAP) try allocator.alloc(i32, max_syms) else null;
+        defer if (heap_prev) |p| allocator.free(p);
+        const heap_next: ?[]i32 = if (max_syms > STACK_CAP) try allocator.alloc(i32, max_syms) else null;
+        defer if (heap_next) |p| allocator.free(p);
+        const heap_rank: ?[]u32 = if (max_syms > STACK_CAP) try allocator.alloc(u32, max_syms) else null;
+        defer if (heap_rank) |p| allocator.free(p);
+        const heap_merged: ?[]u32 = if (max_syms > STACK_CAP) try allocator.alloc(u32, max_syms) else null;
+        defer if (heap_merged) |p| allocator.free(p);
+
+        const toks = if (heap_toks) |p| p else stack_toks[0..max_syms];
+        const t_start = if (heap_start) |p| p else stack_start[0..max_syms];
+        const t_end = if (heap_end) |p| p else stack_end[0..max_syms];
+        const prev = if (heap_prev) |p| p else stack_prev[0..max_syms];
+        const next = if (heap_next) |p| p else stack_next[0..max_syms];
+        const pair_rank = if (heap_rank) |p| p else stack_rank[0..max_syms];
+        const pair_merged = if (heap_merged) |p| p else stack_merged[0..max_syms];
+
+        var n: usize = 0;
+        if (synthetic_prepend) {
+            if (self.metaspace_sep_id) |sid| {
+                toks[n] = sid;
+                t_start[n] = 0;
+                t_end[n] = 0;
+                n += 1;
+            }
+        }
+        var bi: usize = 0;
+        while (bi < chunk.len) {
+            if (chunk[bi] == ' ') {
+                if (self.metaspace_sep_id) |sid| {
+                    toks[n] = sid;
+                    t_start[n] = @intCast(bi);
+                    t_end[n] = @intCast(bi + 1);
+                    n += 1;
+                }
+                bi += 1;
+                continue;
+            }
+            const cl = utf8SeqLen(chunk[bi..]);
+            const cp_slice = chunk[bi..][0..cl];
+            if (self.vocab.get(cp_slice)) |vid| {
+                toks[n] = vid;
+                t_start[n] = @intCast(bi);
+                t_end[n] = @intCast(bi + cl);
+                n += 1;
+            } else if (self.byte_fallback) {
+                for (cp_slice, 0..) |b, k| {
+                    var hex_buf: [8]u8 = undefined;
+                    const hex_tok = std.fmt.bufPrint(&hex_buf, "<0x{X:0>2}>", .{b}) catch continue;
+                    const fid = self.vocab.get(hex_tok) orelse self.unk_id orelse continue;
+                    toks[n] = fid;
+                    t_start[n] = @intCast(bi + k);
+                    t_end[n] = @intCast(bi + k + 1);
+                    n += 1;
+                }
+            } else if (self.unk_id) |uid| {
+                toks[n] = uid;
+                t_start[n] = @intCast(bi);
+                t_end[n] = @intCast(bi + cl);
+                n += 1;
+            }
+            bi += cl;
+        }
+        try self.runBpeMerges(allocator, toks[0..n], t_start[0..n], t_end[0..n], prev[0..n], next[0..n], pair_rank[0..n], pair_merged[0..n], chunk_base_offset, out, out_spans);
     }
 
     /// Stage 3 regex approximation matching:
@@ -1106,88 +1338,21 @@ pub const BpeTokenizer = struct {
         }
     }
 
-    fn bpeChunk(
+    fn runBpeMerges(
         self: *const BpeTokenizer,
         allocator: std.mem.Allocator,
-        chunk: []const u8,
+        toks: []u32,
+        t_start: []u32,
+        t_end: []u32,
+        prev: []i32,
+        next: []i32,
+        pair_rank: []u32,
+        pair_merged: []u32,
         chunk_base_offset: usize,
         out: ?*std.ArrayList(u32),
         out_spans: ?*SpanSink,
     ) !void {
-        if (chunk.len == 0) return;
-
-        // Fast exact check when entire chunk has <= 64 bytes and matches a single vocab symbol
-        if (chunk.len <= 32) {
-            var sym_buf: [128]u8 = undefined;
-            var sym_len: usize = 0;
-            for (chunk) |b| {
-                const l = self.byte_to_utf8_len[b];
-                if (sym_len + l > sym_buf.len) {
-                    sym_len = 0;
-                    break;
-                }
-                @memcpy(sym_buf[sym_len..][0..l], self.byte_to_utf8[b][0..l]);
-                sym_len += l;
-            }
-            if (sym_len > 0) {
-                if (self.vocab.get(sym_buf[0..sym_len])) |direct_id| {
-                    try emitChunkTok(allocator, out, out_spans, direct_id, chunk_base_offset, chunk_base_offset + chunk.len);
-                    return;
-                }
-            }
-        }
-        try self.checkChunkBudget(chunk, out_spans);
-
-        const STACK_CAP: usize = 64;
-        var stack_toks: [STACK_CAP]u32 = undefined;
-        var stack_start: [STACK_CAP]u32 = undefined;
-        var stack_end: [STACK_CAP]u32 = undefined;
-        var stack_prev: [STACK_CAP]i32 = undefined;
-        var stack_next: [STACK_CAP]i32 = undefined;
-        var stack_rank: [STACK_CAP]u32 = undefined;
-        var stack_merged: [STACK_CAP]u32 = undefined;
-
-        const heap_toks: ?[]u32 = if (chunk.len > STACK_CAP) try allocator.alloc(u32, chunk.len) else null;
-        defer if (heap_toks) |ht| allocator.free(ht);
-        const heap_start: ?[]u32 = if (chunk.len > STACK_CAP) try allocator.alloc(u32, chunk.len) else null;
-        defer if (heap_start) |hs| allocator.free(hs);
-        const heap_end: ?[]u32 = if (chunk.len > STACK_CAP) try allocator.alloc(u32, chunk.len) else null;
-        defer if (heap_end) |he| allocator.free(he);
-        const heap_prev: ?[]i32 = if (chunk.len > STACK_CAP) try allocator.alloc(i32, chunk.len) else null;
-        defer if (heap_prev) |hp| allocator.free(hp);
-        const heap_next: ?[]i32 = if (chunk.len > STACK_CAP) try allocator.alloc(i32, chunk.len) else null;
-        defer if (heap_next) |hn| allocator.free(hn);
-        const heap_rank: ?[]u32 = if (chunk.len > STACK_CAP) try allocator.alloc(u32, chunk.len) else null;
-        defer if (heap_rank) |hr| allocator.free(hr);
-        const heap_merged: ?[]u32 = if (chunk.len > STACK_CAP) try allocator.alloc(u32, chunk.len) else null;
-        defer if (heap_merged) |hm| allocator.free(hm);
-
-        const toks = if (heap_toks) |ht| ht else stack_toks[0..chunk.len];
-        const t_start = if (heap_start) |hs| hs else stack_start[0..chunk.len];
-        const t_end = if (heap_end) |he| he else stack_end[0..chunk.len];
-        const prev = if (heap_prev) |hp| hp else stack_prev[0..chunk.len];
-        const next = if (heap_next) |hn| hn else stack_next[0..chunk.len];
-        const pair_rank = if (heap_rank) |hr| hr else stack_rank[0..chunk.len];
-        const pair_merged = if (heap_merged) |hm| hm else stack_merged[0..chunk.len];
-
-        var n: usize = 0;
-        for (chunk, 0..) |b, bi| {
-            if (self.byte_to_id[b]) |bid| {
-                toks[n] = bid;
-                t_start[n] = @intCast(bi);
-                t_end[n] = @intCast(bi + 1);
-                n += 1;
-            } else {
-                var hex_buf: [8]u8 = undefined;
-                const hex_tok = std.fmt.bufPrint(&hex_buf, "<0x{X:0>2}>", .{b}) catch continue;
-                if (self.vocab.get(hex_tok)) |hid| {
-                    toks[n] = hid;
-                    t_start[n] = @intCast(bi);
-                    t_end[n] = @intCast(bi + 1);
-                    n += 1;
-                }
-            }
-        }
+        const n = toks.len;
         if (n == 0) return;
         if (n == 1) {
             try emitChunkTok(allocator, out, out_spans, toks[0], chunk_base_offset + t_start[0], chunk_base_offset + t_end[0]);
@@ -1279,6 +1444,91 @@ pub const BpeTokenizer = struct {
         }
     }
 
+    fn bpeChunk(
+        self: *const BpeTokenizer,
+        allocator: std.mem.Allocator,
+        chunk: []const u8,
+        chunk_base_offset: usize,
+        out: ?*std.ArrayList(u32),
+        out_spans: ?*SpanSink,
+    ) !void {
+        if (chunk.len == 0) return;
+
+        // Fast exact check when entire chunk has <= 64 bytes and matches a single vocab symbol
+        if (chunk.len <= 32) {
+            var sym_buf: [128]u8 = undefined;
+            var sym_len: usize = 0;
+            for (chunk) |b| {
+                const l = self.byte_to_utf8_len[b];
+                if (sym_len + l > sym_buf.len) {
+                    sym_len = 0;
+                    break;
+                }
+                @memcpy(sym_buf[sym_len..][0..l], self.byte_to_utf8[b][0..l]);
+                sym_len += l;
+            }
+            if (sym_len > 0) {
+                if (self.vocab.get(sym_buf[0..sym_len])) |direct_id| {
+                    try emitChunkTok(allocator, out, out_spans, direct_id, chunk_base_offset, chunk_base_offset + chunk.len);
+                    return;
+                }
+            }
+        }
+        try self.checkChunkBudget(chunk, out_spans);
+
+        const STACK_CAP: usize = 64;
+        var stack_toks: [STACK_CAP]u32 = undefined;
+        var stack_start: [STACK_CAP]u32 = undefined;
+        var stack_end: [STACK_CAP]u32 = undefined;
+        var stack_prev: [STACK_CAP]i32 = undefined;
+        var stack_next: [STACK_CAP]i32 = undefined;
+        var stack_rank: [STACK_CAP]u32 = undefined;
+        var stack_merged: [STACK_CAP]u32 = undefined;
+
+        const heap_toks: ?[]u32 = if (chunk.len > STACK_CAP) try allocator.alloc(u32, chunk.len) else null;
+        defer if (heap_toks) |ht| allocator.free(ht);
+        const heap_start: ?[]u32 = if (chunk.len > STACK_CAP) try allocator.alloc(u32, chunk.len) else null;
+        defer if (heap_start) |hs| allocator.free(hs);
+        const heap_end: ?[]u32 = if (chunk.len > STACK_CAP) try allocator.alloc(u32, chunk.len) else null;
+        defer if (heap_end) |he| allocator.free(he);
+        const heap_prev: ?[]i32 = if (chunk.len > STACK_CAP) try allocator.alloc(i32, chunk.len) else null;
+        defer if (heap_prev) |hp| allocator.free(hp);
+        const heap_next: ?[]i32 = if (chunk.len > STACK_CAP) try allocator.alloc(i32, chunk.len) else null;
+        defer if (heap_next) |hn| allocator.free(hn);
+        const heap_rank: ?[]u32 = if (chunk.len > STACK_CAP) try allocator.alloc(u32, chunk.len) else null;
+        defer if (heap_rank) |hr| allocator.free(hr);
+        const heap_merged: ?[]u32 = if (chunk.len > STACK_CAP) try allocator.alloc(u32, chunk.len) else null;
+        defer if (heap_merged) |hm| allocator.free(hm);
+
+        const toks = if (heap_toks) |ht| ht else stack_toks[0..chunk.len];
+        const t_start = if (heap_start) |hs| hs else stack_start[0..chunk.len];
+        const t_end = if (heap_end) |he| he else stack_end[0..chunk.len];
+        const prev = if (heap_prev) |hp| hp else stack_prev[0..chunk.len];
+        const next = if (heap_next) |hn| hn else stack_next[0..chunk.len];
+        const pair_rank = if (heap_rank) |hr| hr else stack_rank[0..chunk.len];
+        const pair_merged = if (heap_merged) |hm| hm else stack_merged[0..chunk.len];
+
+        var n: usize = 0;
+        for (chunk, 0..) |b, bi| {
+            if (self.byte_to_id[b]) |bid| {
+                toks[n] = bid;
+                t_start[n] = @intCast(bi);
+                t_end[n] = @intCast(bi + 1);
+                n += 1;
+            } else {
+                var hex_buf: [8]u8 = undefined;
+                const hex_tok = std.fmt.bufPrint(&hex_buf, "<0x{X:0>2}>", .{b}) catch continue;
+                if (self.vocab.get(hex_tok)) |hid| {
+                    toks[n] = hid;
+                    t_start[n] = @intCast(bi);
+                    t_end[n] = @intCast(bi + 1);
+                    n += 1;
+                }
+            }
+        }
+        try self.runBpeMerges(allocator, toks[0..n], t_start[0..n], t_end[0..n], prev[0..n], next[0..n], pair_rank[0..n], pair_merged[0..n], chunk_base_offset, out, out_spans);
+    }
+
     pub fn decodedTokenBytes(self: *const BpeTokenizer, id: u32, skip_special: bool) []const u8 {
         if (id >= self.id_to_bytes.len) return "";
         if (skip_special and self.id_is_special[id]) return "";
@@ -1350,6 +1600,47 @@ pub const BpeTokenizer = struct {
         }
     };
 };
+
+const MetaspacePretokInfo = struct {
+    is_metaspace: bool = false,
+    prepend_always: bool = false,
+};
+
+fn detectMetaspacePretokenizer(val: std.json.Value) MetaspacePretokInfo {
+    switch (val) {
+        .object => |obj| {
+            if (obj.get("type")) |tv| {
+                if (tv == .string and std.mem.eql(u8, tv.string, "Metaspace")) {
+                    var prepend_always = true;
+                    if (obj.get("prepend_scheme")) |ps| {
+                        if (ps == .string and std.mem.eql(u8, ps.string, "never")) {
+                            prepend_always = false;
+                        }
+                    }
+                    return .{ .is_metaspace = true, .prepend_always = prepend_always };
+                }
+            }
+            if (obj.get("pretokenizers")) |pts| {
+                return detectMetaspacePretokenizer(pts);
+            }
+            return .{};
+        },
+        .array => |arr| {
+            for (arr.items) |it| {
+                const info = detectMetaspacePretokenizer(it);
+                if (info.is_metaspace) return info;
+            }
+            return .{};
+        },
+        else => return .{},
+    }
+}
+
+fn parseByteFallbackToken(tok: []const u8) ?u8 {
+    if (tok.len != 6) return null;
+    if (!std.mem.startsWith(u8, tok, "<0x") or tok[5] != '>') return null;
+    return std.fmt.parseInt(u8, tok[3..5], 16) catch null;
+}
 
 fn hasSingleDigitRegex(val: std.json.Value) bool {
     switch (val) {
@@ -1752,4 +2043,88 @@ test "BpeTokenizer encodeWithSpans covers ByteLevel text contiguously across lin
         error.SequenceTooLong,
         tok.encodeWithSpansBounded(fba.allocator(), huge_word, false, 262_144),
     );
+}
+
+test "BpeTokenizer Metaspace Gemma2 handles prepend_scheme, ByteFallback, lstrip, and encodeWithSpans" {
+    const allocator = std.testing.allocator;
+    const sample_json =
+        \\{
+        \\  "added_tokens": [
+        \\    {"id": 0, "content": "<pad>", "special": true},
+        \\    {"id": 1, "content": "<eos>", "special": true},
+        \\    {"id": 2, "content": "<bos>", "special": true},
+        \\    {"id": 3, "content": "<unk>", "special": true},
+        \\    {"id": 4, "content": "<mask>", "special": true, "lstrip": true},
+        \\    {"id": 16, "content": "<rmask>", "special": true, "rstrip": true},
+        \\    {"id": 5, "content": "\n", "special": false}
+        \\  ],
+        \\  "normalizer": {"type": "Replace", "pattern": {"String": " "}, "content": "▁"},
+        \\  "pre_tokenizer": {"type": "Metaspace", "replacement": "▁", "prepend_scheme": "always", "split": true},
+        \\  "model": {
+        \\    "type": "BPE",
+        \\    "byte_fallback": true,
+        \\    "unk_token": "<unk>",
+        \\    "vocab": {
+        \\      "<pad>": 0, "<eos>": 1, "<bos>": 2, "<unk>": 3, "<mask>": 4, "\n": 5,
+        \\      "▁": 6, "h": 7, "i": 8, "a": 9, "b": 10, "<0x00>": 11,
+        \\      "▁h": 12, "▁hi": 13, "▁a": 14, "▁ab": 15, "<rmask>": 16
+        \\    },
+        \\    "merges": [
+        \\      ["▁", "h"],
+        \\      ["▁h", "i"],
+        \\      ["▁", "a"],
+        \\      ["▁a", "b"]
+        \\    ]
+        \\  }
+        \\}
+    ;
+    var tok = try BpeTokenizer.loadFromSlice(allocator, sample_json);
+    defer tok.deinit();
+
+    try std.testing.expect(tok.is_metaspace);
+    try std.testing.expectEqual(@as(?u32, 2), tok.bos_id);
+    try std.testing.expectEqual(@as(?u32, 1), tok.eos_id);
+    try std.testing.expectEqual(@as(?u32, 4), tok.mask_id);
+
+    const text = "hi  ab\n\x00 <mask>";
+    const spans = try tok.encodeWithSpans(allocator, text, true);
+    defer allocator.free(spans);
+    // <bos>(2), ▁hi(13)[0..2), ▁(6)[2..3), ▁ab(15)[3..6), \n(5)[6..7), ▁(6)[7..7), <0x00>(11)[7..8), <mask>(4)[8..15)
+    try std.testing.expectEqual(@as(usize, 8), spans.len);
+    try std.testing.expectEqual(@as(u32, 2), spans[0].id);
+    try std.testing.expectEqual(@as(u32, 13), spans[1].id);
+    try std.testing.expectEqualStrings("hi", text[spans[1].start..spans[1].end]);
+    try std.testing.expectEqual(@as(u32, 6), spans[2].id);
+    try std.testing.expectEqualStrings(" ", text[spans[2].start..spans[2].end]);
+    try std.testing.expectEqual(@as(u32, 15), spans[3].id);
+    try std.testing.expectEqualStrings(" ab", text[spans[3].start..spans[3].end]);
+    try std.testing.expectEqual(@as(u32, 5), spans[4].id);
+    try std.testing.expectEqual(@as(u32, 6), spans[5].id);
+    try std.testing.expectEqual(@as(u32, 11), spans[6].id);
+    try std.testing.expectEqual(@as(u32, 4), spans[7].id);
+    try std.testing.expectEqualStrings(" <mask>", text[spans[7].start..spans[7].end]);
+
+    const dec = try tok.decode(allocator, &.{ 13, 6, 15, 5, 11 }, true);
+    defer allocator.free(dec);
+    try std.testing.expectEqualStrings(" hi  ab\n\x00", dec);
+
+    // lstrip added tokens (like <mask>) must also absorb preceding newlines/CRLF/tabs.
+    const nl_mask = "hi\r\n\t <mask>ab";
+    const nl_spans = try tok.encodeWithSpans(allocator, nl_mask, false);
+    defer allocator.free(nl_spans);
+    try std.testing.expectEqual(@as(usize, 3), nl_spans.len);
+    try std.testing.expectEqual(@as(u32, 13), nl_spans[0].id);
+    try std.testing.expectEqual(@as(u32, 4), nl_spans[1].id);
+    try std.testing.expectEqualStrings("\r\n\t <mask>", nl_mask[nl_spans[1].start..nl_spans[1].end]);
+    try std.testing.expectEqual(@as(u32, 15), nl_spans[2].id);
+
+    // rstrip added tokens must absorb trailing spaces/tabs/newlines.
+    const r_mask = "hi<rmask> \t\r\nab";
+    const r_spans = try tok.encodeWithSpans(allocator, r_mask, false);
+    defer allocator.free(r_spans);
+    try std.testing.expectEqual(@as(usize, 3), r_spans.len);
+    try std.testing.expectEqual(@as(u32, 13), r_spans[0].id);
+    try std.testing.expectEqual(@as(u32, 16), r_spans[1].id);
+    try std.testing.expectEqualStrings("<rmask> \t\r\n", r_mask[r_spans[1].start..r_spans[1].end]);
+    try std.testing.expectEqual(@as(u32, 15), r_spans[2].id);
 }

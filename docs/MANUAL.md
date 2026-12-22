@@ -206,31 +206,37 @@ This command supports the native DeepSeek-V4.1-Flash-1214 safetensors layout, wi
 - `POST /v1/chat/completions`: OpenAI chat completions (`stream: false | true` SSE, multimodal text, image, video, and audio). Accepts optional `"steer_alpha": <float|null>`.
 - `POST /v1/messages`: Anthropic Messages API (`system`, text, base64 `image` blocks, `stream: false | true` SSE). Accepts optional `"steer_alpha": <float|null>`.
 - `GET /v1/spotlight`: Capability probe (`204 No Content` when Spotlight is supported by the loaded engine, `501 Not Implemented` otherwise).
-- `POST /v1/spotlight`: Zero-decode prefill attention line/item scorer (`LFM3` / `LFM3-Omni` on Linux RDNA & macOS Apple Silicon `hix2-kir-metal`, `Qwen4` on Linux RDNA; `application/json`, `Content-Encoding: zstd` / `gzip`, `32 MiB` limit).
+- `POST /v1/spotlight`: Zero-decode Stencil line/item scorer (`LFM3` / `LFM3-Omni` on Linux RDNA & macOS Apple Silicon `hix2-kir-metal`, `Qwen4` on Linux RDNA, `darioooooo0o/ctxprune-small` ModernBERT on CPU SIMD; `application/json`, `Content-Encoding: zstd` / `gzip`, `32 MiB` limit).
 
 ### Spotlight (`GET/POST /v1/spotlight`)
 
-- **Backends & models:** `LFM3` / `LFM3-Omni` on Linux RDNA (`/dev/kfd`) and macOS Apple Silicon (`hix2-kir-metal`); `Qwen4` on Linux RDNA; `train_spotlight_lfm3.py` supports `cuda` (ROCm/HIP), `mps`, and `cpu`.
-- **Quickstart (macOS Apple Silicon or Linux RDNA; `--spotlight` skips `LFM3-Omni` multimodal towers, `--spotlight-head` loads calibrated `[0.0, 1.0]` sidecar weights or auto-detects sibling `spotlight_head.safetensors`):**
+- **Backends & models:**
+  - `LFM3` / `LFM3-Omni` on Linux RDNA (`/dev/kfd`) and macOS Apple Silicon (`hix2-kir-metal`); `Qwen4` on Linux RDNA (`--spotlight` skips `LFM3-Omni` multimodal towers, `--spotlight-head` loads calibrated `[0.0, 1.0]` sidecar weights or auto-detects sibling `spotlight_head.safetensors`; `train_spotlight_lfm3.py` supports `cuda`/ROCm, `mps`, `cpu`).
+  - `darioooooo0o/ctxprune-small` (`ModernBertForTokenClassification`) on CPU SIMD (`macOS` & `Linux`, no GPU required, `--backend cpu` auto-selected).
+- **Serve CLI:**
 
 ```bash
+# ModernBERT (CPU SIMD, no GPU needed)
+hix2 serve darioooooo0o/ctxprune-small --host 127.0.0.1 --port 8000 --cpu-threads 8
+
+# LFM3-Omni (RDNA or Apple Silicon Metal + optional sidecar head)
 hix2 serve LiquidAI/LFM3-Omni-2B --gpus 0 --spotlight --spotlight-head spotlight_head.safetensors --host 127.0.0.1 --port 8000
 ```
 
-- **Probe & minimal Stencil request (`204` ready, `501` unsupported engine, `413` > `32 MiB`):**
+- **Probe & minimal Stencil request (`204` ready, `501` unsupported engine, `413` > `32 MiB`, `400`/`415`/`422`):**
 
 ```bash
 curl -sf -o /dev/null http://127.0.0.1:8000/v1/spotlight && echo "spotlight ready (204)"
 curl -s http://127.0.0.1:8000/v1/spotlight \
   -H 'Content-Type: application/json' \
   -d '{
-    "model": "LiquidAI/LFM3-Omni-2B",
-    "state": {"intent": "Fix LFM3-Omni weight prefix loading"},
-    "source": "src/model/lfm3/loader.zig",
-    "items": ["pub const TextPrefix = enum {", "    model_language_model,", "};"],
-    "questions": {"q1": {"probe": "Which enum variant selects LFM3-Omni text weights?"}}
+    "state": {"task": "Fix failing retry test"},
+    "source": "tests/test_retry.py",
+    "items": ["def add(a, b): return a + b", "AssertionError: expected OPEN got HALF_OPEN"],
+    "questions": {"q0": {"probe": "Why did the test fail?"}}
   }'
-# {"answers":{"q1":{"scores":[0.412300,0.891400,0.104200]}},"usage":{"input_tokens":64}}
+# {"answers":{"q0":{"scores":[0.154000,0.927500]}},"usage":{"input_tokens":34}}
+# Headers: Stencil-Cost-Usd: 0
 ```
 
 ### Attribution (GLP, FITQ, MoE Token-Alpha)

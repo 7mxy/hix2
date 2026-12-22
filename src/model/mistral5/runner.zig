@@ -385,6 +385,49 @@ fn selectV6Bm64Bn128Kernel(k: *const types.Kernels, fc: Hi2FastCid) ?hal.KernelD
     };
 }
 
+const Mistral5Bn128Sel = struct {
+    kern: hal.KernelDesc,
+    bm: u32,
+    nt: u32,
+};
+
+fn selectV6DenseBn128Kernel(
+    k: *const types.Kernels,
+    d0: *const abi.Hix2Hi2V6Desc,
+    m_tokens: u32,
+    is_rdna2: bool,
+) ?Mistral5Bn128Sel {
+    if (d0.r_total < 128 or (d0.r_total & 127) != 0) return null;
+    const bk = d0.blk_k;
+    if (!(bk == 0 or (bk >= 128 and (bk & 127) == 0))) return null;
+    const is_soa = (d0.flags & abi.HIX2_HI2V6_FLAG_SOA) != 0;
+    const no_cb3 = (d0.flags & abi.HIX2_HI2V6_FLAG_HAS_CB3) == 0;
+    if (m_tokens >= 32) {
+        const kern: ?hal.KernelDesc = if (!is_soa)
+            k.v6_gemm_a8_bm64_bn128
+        else if (no_cb3) switch (d0.uniform_cid) {
+            23 => k.v6_gemm_a8_bm64_bn128_plain8,
+            9 => k.v6_gemm_a8_bm64_bn128_cid9,
+            2 => k.v6_gemm_a8_bm64_bn128_cid2,
+            5 => k.v6_gemm_a8_bm64_bn128_cid5,
+            18 => k.v6_gemm_a8_bm64_bn128_cid18,
+            else => null,
+        } else null;
+        if (kern) |kn| return .{ .kern = kn, .bm = 64, .nt = 256 };
+    }
+    if (m_tokens >= 17 or (is_rdna2 and is_soa and no_cb3 and d0.uniform_cid == 23)) {
+        const kern: ?hal.KernelDesc = if (!is_soa)
+            k.v6_gemm_a8_bm32_bn128
+        else if (no_cb3) switch (d0.uniform_cid) {
+            23 => k.v6_gemm_a8_bm32_bn128_plain8,
+            9 => k.v6_gemm_a8_bm32_bn128_cid9,
+            else => null,
+        } else null;
+        if (kern) |kn| return .{ .kern = kn, .bm = 32, .nt = 128 };
+    }
+    return null;
+}
+
 fn dedupU32Into(src: []const u32, dst: []u32) usize {
     var bits: [16]u64 = @splat(0);
     var n: usize = 0;
@@ -1513,25 +1556,15 @@ pub const Runner = struct {
                     .out_f32 = 0,
                     .split_k = 0,
                 };
-                const use_bm64 = m_tokens >= 32;
-                const is_soa = (hm.desc0.flags & abi.HIX2_HI2V6_FLAG_SOA) != 0;
-                const no_cb3 = (hm.desc0.flags & abi.HIX2_HI2V6_FLAG_HAS_CB3) == 0;
-                const is_plain8_bn128 = (rk.is_rdna2 or m_tokens >= 17) and is_soa and (hm.desc0.uniform_cid == 23) and hm.rows >= 128 and (hm.rows & 127) == 0;
-                const bm64_fast_k: ?hal.KernelDesc = if (use_bm64 and is_soa and no_cb3 and hm.rows >= 128 and (hm.rows & 127) == 0)
-                    switch (hm.desc0.uniform_cid) {
-                        23 => rk.k.v6_gemm_a8_bm64_bn128_plain8,
-                        2 => rk.k.v6_gemm_a8_bm64_bn128_cid2,
-                        5 => rk.k.v6_gemm_a8_bm64_bn128_cid5,
-                        18 => rk.k.v6_gemm_a8_bm64_bn128_cid18,
-                        else => null,
-                    }
-                else
-                    null;
-                if (bm64_fast_k) |bk| {
-                    try self.submitKernel(rk, bk, .{ (hm.rows + 127) / 128, (m_tokens + 63) / 64, 1 }, .{ 256, 1, 1 }, &mm);
-                } else if (is_plain8_bn128) {
-                    try self.submitKernel(rk, rk.k.v6_gemm_a8_bm32_bn128_plain8.?, .{ (hm.rows + 127) / 128, (m_tokens + 31) / 32, 1 }, .{ 128, 1, 1 }, &mm);
-                } else if (use_bm64) {
+                if (selectV6DenseBn128Kernel(&rk.k, &hm.desc0, m_tokens, rk.is_rdna2)) |bn| {
+                    try self.submitKernel(
+                        rk,
+                        bn.kern,
+                        .{ (hm.rows + 127) / 128, (m_tokens + bn.bm - 1) / bn.bm, 1 },
+                        .{ bn.nt, 1, 1 },
+                        &mm,
+                    );
+                } else if (m_tokens >= 32) {
                     try self.submitKernel(rk, rk.k.v6_gemm_a8_bm64.?, .{ (m_tokens + 63) / 64, n_rt, 1 }, .{ 128, 1, 1 }, &mm);
                 } else {
                     try self.submitKernel(rk, rk.k.v6_gemm_a8_bm16.?, .{ (m_tokens + 15) / 16, n_rt, 1 }, .{ if (rk.is_rdna2) 64 else 128, 1, 1 }, &mm);
@@ -4669,4 +4702,62 @@ test "mistral5 GraphKey accept_mask and computeSeqAndBankKey distinguish 4-bank 
         const got = ((mask >> @intCast(idx * 2)) & 0x3) + 1;
         try std.testing.expectEqual(sm, got);
     }
+}
+
+test "mistral5 selectV6DenseBn128Kernel handles generic non-SoA, cid9, and blk_k bounds" {
+    var k: types.Kernels = undefined;
+    const mk = struct {
+        fn d(id: u64) hal.KernelDesc {
+            return .{
+                .module_idx = 0,
+                .symbol_ptr = id,
+                .kernarg_size = 0,
+                .group_segment_size = 0,
+                .private_segment_size = 0,
+                .hidden_offset = null,
+            };
+        }
+    };
+    k.v6_gemm_a8_bm64_bn128 = mk.d(1);
+    k.v6_gemm_a8_bm64_bn128_plain8 = mk.d(2);
+    k.v6_gemm_a8_bm64_bn128_cid9 = mk.d(3);
+    k.v6_gemm_a8_bm64_bn128_cid2 = mk.d(4);
+    k.v6_gemm_a8_bm64_bn128_cid5 = mk.d(5);
+    k.v6_gemm_a8_bm64_bn128_cid18 = mk.d(6);
+    k.v6_gemm_a8_bm32_bn128 = mk.d(7);
+    k.v6_gemm_a8_bm32_bn128_plain8 = mk.d(8);
+    k.v6_gemm_a8_bm32_bn128_cid9 = mk.d(9);
+
+    var d0 = std.mem.zeroes(abi.Hix2Hi2V6Desc);
+    d0.r_total = 3072;
+    d0.blk_k = 128;
+    d0.flags = abi.HIX2_HI2V6_FLAG_SOA;
+    d0.uniform_cid = 9;
+
+    const cid9_64 = selectV6DenseBn128Kernel(&k, &d0, 64, false).?;
+    try std.testing.expectEqual(@as(u64, 3), cid9_64.kern.symbol_ptr);
+    try std.testing.expectEqual(@as(u32, 64), cid9_64.bm);
+    try std.testing.expectEqual(@as(u32, 256), cid9_64.nt);
+
+    const cid9_24 = selectV6DenseBn128Kernel(&k, &d0, 24, false).?;
+    try std.testing.expectEqual(@as(u64, 9), cid9_24.kern.symbol_ptr);
+    try std.testing.expectEqual(@as(u32, 32), cid9_24.bm);
+    try std.testing.expectEqual(@as(u32, 128), cid9_24.nt);
+
+    var d_non_soa = d0;
+    d_non_soa.flags = abi.HIX2_HI2V6_FLAG_HAS_CB3;
+    const gen_64 = selectV6DenseBn128Kernel(&k, &d_non_soa, 48, false).?;
+    try std.testing.expectEqual(@as(u64, 1), gen_64.kern.symbol_ptr);
+    const gen_20 = selectV6DenseBn128Kernel(&k, &d_non_soa, 20, false).?;
+    try std.testing.expectEqual(@as(u64, 7), gen_20.kern.symbol_ptr);
+
+    // Unsupported blk_k (e.g. 64) falls back cleanly to BM64/BM16.
+    var d_blk64 = d_non_soa;
+    d_blk64.blk_k = 64;
+    try std.testing.expectEqual(@as(?Mistral5Bn128Sel, null), selectV6DenseBn128Kernel(&k, &d_blk64, 64, false));
+
+    // Odd SoA cid (e.g. cid=12) falls back on bm32.
+    var d_cid12 = d0;
+    d_cid12.uniform_cid = 12;
+    try std.testing.expectEqual(@as(?Mistral5Bn128Sel, null), selectV6DenseBn128Kernel(&k, &d_cid12, 24, false));
 }

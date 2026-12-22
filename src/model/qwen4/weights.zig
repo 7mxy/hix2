@@ -68,6 +68,7 @@ pub const PackVramInfo = struct {
     full_weights_bytes: u64,
     offloaded_weights_bytes: u64,
     embed_bytes: u64 = 0,
+    ple_ngram_bytes: u64 = 0,
     hc_shard_savings_bytes: u64 = 0,
     min_moe_pool_bytes: u64 = 0,
     min_moe_pool_per_slot_bytes: u64 = 0,
@@ -141,11 +142,20 @@ pub fn readPackVramInfoEx(
         .full_weights_bytes = full_no_hc,
         .offloaded_weights_bytes = off_no_hc,
         .embed_bytes = types.computeEmbedVramBytes(stream.entries),
+        .ple_ngram_bytes = types.computePleNgramBytes(stream.entries),
         .hc_shard_savings_bytes = hc_shard_savings,
         .min_moe_pool_bytes = min_moe_pool_bytes,
         .min_moe_pool_per_slot_bytes = min_moe_pool_per_slot_bytes,
         .has_mtp = stream.getEntry("mtp.fc_embedding") != null,
     };
+}
+
+pub fn estimateAutoPleRamBytes(ple_ngram_bytes: u64, reserved_extra_bytes: u64) u64 {
+    if (ple_ngram_bytes == 0) return 0;
+    return if (ngram.resolvePleStorageModeEx(.auto, ple_ngram_bytes, reserved_extra_bytes) == .ram)
+        ple_ngram_bytes
+    else
+        0;
 }
 
 /// Reads per-layer streamed MoE expert page sizes directly from the pack header

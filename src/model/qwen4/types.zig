@@ -1926,6 +1926,16 @@ pub fn computeEmbedVramBytes(entries: []const hix2pack.Hix2PackEntry) u64 {
     return embed_bytes;
 }
 
+pub fn computePleNgramBytes(entries: []const hix2pack.Hix2PackEntry) u64 {
+    var ple_bytes: u64 = 0;
+    for (entries) |ent| {
+        if (std.mem.indexOf(u8, ent.name, ".ple.ngram.") != null) {
+            ple_bytes += ent.byte_len;
+        }
+    }
+    return ple_bytes;
+}
+
 pub fn computeWeightVramBytesTp(
     entries: []const hix2pack.Hix2PackEntry,
     n_routed_experts: u32,

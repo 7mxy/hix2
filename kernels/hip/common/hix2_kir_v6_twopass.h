@@ -202,10 +202,8 @@ __device__ __forceinline__ void kir_v6_pf_dot4_64x128x64_impl(Hix2V6PfDot4Args a
 
     for (int kt64 = kt0; kt64 < kt1; ++kt64) {
         const bool has_next = (kt64 + 1 < kt1);
-        if constexpr (!HAS_BLK_SCALE) {
-            if (has_next) {
-                prefetch_k64(kt64 + 1, a_pref, w_pref0, w_pref1);
-            }
+        if (has_next) {
+            prefetch_k64(kt64 + 1, a_pref, w_pref0, w_pref1);
         }
 
         #pragma nounroll

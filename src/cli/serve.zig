@@ -804,6 +804,34 @@ pub fn computeQwen4StreamSizing(
     };
 }
 
+pub const Qwen4StreamHostFit = struct {
+    allow: bool,
+    max_slots: usize,
+};
+
+pub fn resolveQwen4StreamHostFit(
+    mem_avail_bytes: ?u64,
+    ple_ram_bytes: u64,
+    host_embed_bytes: u64,
+    moe_host_bytes: u64,
+    kv_host_tokens: usize,
+    per_slot_mirror_bytes: u64,
+    headroom_bytes: u64,
+    req_slots: usize,
+) Qwen4StreamHostFit {
+    const cap_req = @max(@as(usize, 1), req_slots);
+    if (kv_host_tokens > 0 or per_slot_mirror_bytes == 0) {
+        return .{ .allow = true, .max_slots = cap_req };
+    }
+    const avail = mem_avail_bytes orelse return .{ .allow = true, .max_slots = cap_req };
+    const reserved = ple_ram_bytes +| host_embed_bytes +| moe_host_bytes +| headroom_bytes;
+    if (avail < reserved +| per_slot_mirror_bytes) {
+        return .{ .allow = false, .max_slots = 0 };
+    }
+    const fit_slots: usize = @intCast((avail -| reserved) / per_slot_mirror_bytes);
+    return .{ .allow = true, .max_slots = @min(cap_req, @max(@as(usize, 1), fit_slots)) };
+}
+
 pub fn computeQwen4MaxSlots(
     mc: *const model_config.ModelConfig,
     est_per_slot_bytes: u64,
@@ -1358,8 +1386,19 @@ pub fn runQwen4ServeOrLoopback(opts: Qwen4ServeOpts, out: anytype) !void {
         .hc_shard_opt = q4_hc_shard_override,
         .explicit_moe_mb = explicit_moe_mb,
     });
+    const q4_mem_avail = qwen4_runner.qsa_kvstream.readLinuxMemAvailableBytes();
+    const q4_stream_headroom: u64 = (qwen4_runner.qsa_kvstream.Config{
+        .num_qsa_layers = 1,
+        .n_host_blocks = 1,
+        .n_ring_slots = 64,
+        .stage_cap_blocks = 1,
+        .block_bytes = 64,
+        .max_items = 64,
+    }).host_headroom_bytes;
+
     // On tight VRAM (e.g. 8 GiB TP=4 at 262K), All-VRAM QSA KV forces MoE offload or OOM;
-    // auto-enable qsa_kvstream (16K resident ring + host mirror) when it unlocks full fit/residency.
+    // auto-enable qsa_kvstream (16K resident ring + host mirror) only when it unlocks full
+    // residency or prevents MoE-offload OOM AND host MemAvailable can fit at least 1 mirror slot.
     if (eff_kv_resident_tokens == 0 and qwen4_runner.weights.countLayerKinds(&pack_info.mc).qsa > 0 and
         placement.full_weights_bytes +| placement.fixed_overhead_bytes > q4_avail_vram)
     {
@@ -1384,7 +1423,41 @@ pub fn runQwen4ServeOrLoopback(opts: Qwen4ServeOpts, out: anytype) !void {
                 .hc_shard_opt = q4_hc_shard_override,
                 .explicit_moe_mb = explicit_moe_mb,
             });
-            if (auto_pl.full_weights_bytes +| auto_pl.fixed_overhead_bytes <= q4_avail_vram or auto_ovh < fixed_overflow_state) {
+            const auto_full_fits = (auto_pl.full_weights_bytes +| auto_pl.fixed_overhead_bytes <= q4_avail_vram);
+            const auto_moe_host: u64 = if (auto_full_fits) 0 else (auto_pl.full_weights_bytes -| auto_pl.offloaded_weights_bytes);
+            const auto_host_emb: u64 = if (auto_pl.host_embed) pack_info.embed_bytes else 0;
+            const auto_ple_ram: u64 = qwen4_runner.weights.estimateAutoPleRamBytes(pack_info.ple_ngram_bytes, auto_moe_host);
+            const host_fit = resolveQwen4StreamHostFit(
+                q4_mem_avail,
+                auto_ple_ram,
+                auto_host_emb,
+                auto_moe_host,
+                c.kv_host_tokens,
+                ss_auto.host_mirror_bytes,
+                q4_stream_headroom,
+                1,
+            );
+            const base_off_can_fit = (explicit_moe_mb == null) and
+                resolveAutoOffloadExWithPct(
+                q4_avail_vram,
+                placement.full_weights_bytes,
+                placement.offloaded_weights_bytes,
+                placement.fixed_overhead_bytes,
+                perRankRamBudgetMb(c.ram_budget_mb, c.tp_world),
+                min_moe_pool,
+                60,
+            ).can_fit;
+            const auto_off_can_fit = (explicit_moe_mb == null) and
+                resolveAutoOffloadExWithPct(
+                q4_avail_vram,
+                auto_pl.full_weights_bytes,
+                auto_pl.offloaded_weights_bytes,
+                auto_pl.fixed_overhead_bytes,
+                perRankRamBudgetMb(c.ram_budget_mb, c.tp_world),
+                min_moe_pool,
+                85,
+            ).can_fit;
+            if (host_fit.allow and (auto_full_fits or (!base_off_can_fit and auto_off_can_fit))) {
                 eff_kv_resident_tokens = auto_res;
                 q4_stream_sizing = computeQwen4StreamSizing(&pack_info.mc, q4_max_seq, eff_kv_mode, c.tp_world, want_q4_mtp, eff_kv_resident_tokens, c.kv_host_tokens, c.max_active_seqs);
                 fixed_overflow_state = (q4_stream_sizing orelse ss_auto).vram_bytes +| q4_non_kv_est;
@@ -1489,7 +1562,7 @@ pub fn runQwen4ServeOrLoopback(opts: Qwen4ServeOpts, out: anytype) !void {
     const q4_full_kv_per_slot: u64 = q4_full_kv_est;
     const q4_non_kv_per_slot: u64 = q4_non_kv_est;
     const q4_avail_state: u64 = q4_avail_vram -| q4_fixed;
-    const q4_max_seqs: usize = computeQwen4MaxSlots(
+    var q4_max_seqs: usize = computeQwen4MaxSlots(
         &pack_info.mc,
         q4_est_full.per_slot_bytes,
         q4_avail_state,
@@ -1501,6 +1574,26 @@ pub fn runQwen4ServeOrLoopback(opts: Qwen4ServeOpts, out: anytype) !void {
         c.kv_host_tokens,
         c.max_active_seqs,
     );
+    if (eff_kv_resident_tokens > 0 and c.kv_host_tokens == 0) {
+        if (computeQwen4StreamSizing(&pack_info.mc, q4_max_seq, eff_kv_mode, c.tp_world, want_q4_mtp, eff_kv_resident_tokens, 0, 1)) |ss_1| {
+            const final_moe_host: u64 = if (offload_plan.moe_offload_vram_mb > 0) (full_w -| off_weights) else 0;
+            const final_host_emb: u64 = if (placement.host_embed) pack_info.embed_bytes else 0;
+            const final_ple_ram: u64 = qwen4_runner.weights.estimateAutoPleRamBytes(pack_info.ple_ngram_bytes, final_moe_host);
+            const fit_host = resolveQwen4StreamHostFit(
+                q4_mem_avail,
+                final_ple_ram,
+                final_host_emb,
+                final_moe_host,
+                0,
+                ss_1.host_mirror_bytes,
+                q4_stream_headroom,
+                q4_max_seqs,
+            );
+            if (fit_host.allow) {
+                q4_max_seqs = @min(q4_max_seqs, fit_host.max_slots);
+            }
+        }
+    }
     q4_stream_sizing = computeQwen4StreamSizing(
         &pack_info.mc,
         q4_max_seq,
@@ -1917,6 +2010,12 @@ const GlimmerBudget = struct {
     kv_global_blocks: u32,
 };
 
+const GlimmerPlacement = struct {
+    host_embed: bool,
+    auto_host_embed: bool,
+    budget: GlimmerBudget,
+};
+
 fn glimmerMinNeed(br: glimmer_types.VramEstimate) u64 {
     return br.weights_bytes + br.scratch_bytes + br.kv_swa_bytes + br.dflash2_bytes + br.steer_bytes +
         br.kv_global_per_block_bytes * 64;
@@ -1963,6 +2062,73 @@ fn resolveGlimmerBudget(
         .br = br,
         .min_need = min_need,
         .kv_global_blocks = kv_global_blocks,
+    };
+}
+
+fn resolveGlimmerPlacement(
+    mc: *const model_config.ModelConfig,
+    weights_dev_embed_bytes: u64,
+    weights_host_embed_bytes: u64,
+    host_embed_opt: ?bool,
+    host_embed_recommended: bool,
+    df2_est_bytes: u64,
+    ecfg_init: glimmer_types.EngineConfig,
+    explicit_max_seq: bool,
+    avail_util: u64,
+    avail_phys: u64,
+) !GlimmerPlacement {
+    const initial_host_embed = host_embed_opt orelse host_embed_recommended;
+    const init_w = if (initial_host_embed) weights_host_embed_bytes else weights_dev_embed_bytes;
+    var init_ecfg = ecfg_init;
+    init_ecfg.host_embed = initial_host_embed;
+
+    const dev_res = resolveGlimmerBudget(
+        mc,
+        init_w,
+        initial_host_embed,
+        df2_est_bytes,
+        init_ecfg,
+        explicit_max_seq,
+        avail_util,
+        avail_phys,
+    );
+
+    if (host_embed_opt == null and !initial_host_embed and weights_host_embed_bytes < weights_dev_embed_bytes) {
+        const should_try_host = if (dev_res) |b|
+            (!explicit_max_seq and b.max_seq < ecfg_init.max_seq_len)
+        else |err|
+            (err == error.OutOfMemory);
+
+        if (should_try_host) {
+            var host_ecfg = ecfg_init;
+            host_ecfg.host_embed = true;
+            if (resolveGlimmerBudget(
+                mc,
+                weights_host_embed_bytes,
+                true,
+                df2_est_bytes,
+                host_ecfg,
+                explicit_max_seq,
+                avail_util,
+                avail_phys,
+            )) |host_budget| {
+                const better_than_dev = if (dev_res) |b| host_budget.max_seq > b.max_seq else |_| true;
+                if (better_than_dev) {
+                    return .{
+                        .host_embed = true,
+                        .auto_host_embed = true,
+                        .budget = host_budget,
+                    };
+                }
+            } else |_| {}
+        }
+    }
+
+    const budget = try dev_res;
+    return .{
+        .host_embed = initial_host_embed,
+        .auto_host_embed = false,
+        .budget = budget,
     };
 }
 
@@ -2016,7 +2182,7 @@ pub fn runGlimmerServe(opts: GlimmerServeOpts, out: anytype) !void {
     var max_seq: u32 = @intCast(c.max_seq_len_opt orelse @min(@as(usize, 262_144), vinfo.mc.max_position_embeddings));
     const max_active = std.math.clamp(c.max_active_seqs, 1, glimmer_types.max_batch_slots);
     const kv_mode = opts.kv_cache_mode_opt orelse .int8_per32;
-    const eff_host_embed = c.host_embed_opt orelse vinfo.host_embed_recommended;
+    var eff_host_embed = c.host_embed_opt orelse vinfo.host_embed_recommended;
     const df2_est_bytes: u64 = if (df2_spec) |ds|
         df_weights.DFlash2Weights.estimateTotalVramBytes(
             c.allocator,
@@ -2052,15 +2218,23 @@ pub fn runGlimmerServe(opts: GlimmerServeOpts, out: anytype) !void {
     var br: glimmer_types.VramEstimate = undefined;
     var min_need: u64 = 0;
     const budget_probe = glimmer_types.estimateVramBreakdown(&vinfo.mc, w_est_override, eff_host_embed, df2_est_bytes, ecfg);
-    const probe_min_need = budget_probe.weights_bytes + budget_probe.scratch_bytes + budget_probe.kv_swa_bytes +
+    const probe_min_need_init = budget_probe.weights_bytes + budget_probe.scratch_bytes + budget_probe.kv_swa_bytes +
         budget_probe.dflash2_bytes + budget_probe.steer_bytes + budget_probe.kv_global_per_block_bytes * 64;
+    const probe_min_need = if (c.host_embed_opt == null and !eff_host_embed) blk_pmn: {
+        var host_ecfg = ecfg;
+        host_ecfg.host_embed = true;
+        const br_h = glimmer_types.estimateVramBreakdown(&vinfo.mc, vinfo.weights_host_embed_bytes, true, df2_est_bytes, host_ecfg);
+        break :blk_pmn @min(probe_min_need_init, glimmerMinNeed(br_h));
+    } else probe_min_need_init;
     const avail_util = computeMinAvailVram(c.io, c.allocator, c.topo, 1, c.gpu_mem_util, probe_min_need);
     const avail_phys = computeMinAvailVram(c.io, c.allocator, c.topo, 1, 0.98, probe_min_need);
 
-    const budget = resolveGlimmerBudget(
+    const placement = resolveGlimmerPlacement(
         &vinfo.mc,
-        w_est_override,
-        eff_host_embed,
+        vinfo.weights_dev_embed_bytes,
+        vinfo.weights_host_embed_bytes,
+        c.host_embed_opt,
+        vinfo.host_embed_recommended,
         df2_est_bytes,
         ecfg,
         c.max_seq_len_opt != null,
@@ -2074,11 +2248,20 @@ pub fn runGlimmerServe(opts: GlimmerServeOpts, out: anytype) !void {
         }
         return err;
     };
+    if (placement.auto_host_embed) {
+        try out.print("[hix2-serve] muse_glimmer auto-enabled --host-embed to fit ctx={d} in VRAM\n", .{
+            placement.budget.max_seq,
+        });
+    }
+    eff_host_embed = placement.host_embed;
+    ecfg.host_embed = eff_host_embed;
+    const budget = placement.budget;
     max_seq = budget.max_seq;
     ecfg.max_seq_len = max_seq;
     br = budget.br;
     min_need = budget.min_need;
     const kv_global_blocks = budget.kv_global_blocks;
+    _ = wmma_on;
 
     const eng = try glimmer_engine.GlimmerEngine.init(
         c.allocator,
@@ -2095,12 +2278,6 @@ pub fn runGlimmerServe(opts: GlimmerServeOpts, out: anytype) !void {
     );
     defer eng.deinit();
 
-    const BannerState = struct {
-        wmma: bool,
-        host_emb: bool,
-    };
-    const bs = BannerState{ .wmma = wmma_on, .host_emb = eff_host_embed };
-    _ = bs;
     try serveHttpWithModel(
         c,
         eng,
@@ -3627,6 +3804,62 @@ test "resolveGlimmerBudget keeps omitted context >= 128K or fails preflight" {
     try std.testing.expectError(error.OutOfMemory, resolveGlimmerBudget(&mc, w_bytes, true, 0, ecfg, false, br_128.total_bytes - 1, br_128.total_bytes - 1));
     // Explicit --max-seq-len exceeding avail_phys also fails preflight.
     try std.testing.expectError(error.OutOfMemory, resolveGlimmerBudget(&mc, w_bytes, true, 0, ecfg, true, br_262.total_bytes - 1, br_262.total_bytes - 1));
+}
+
+test "resolveGlimmerPlacement auto-enables host_embed on tight VRAM without overriding explicit flags" {
+    var mc = model_config.defaultsForArch(.muse_glimmer);
+    mc.quant_format = .fractional_q4;
+    mc.max_position_embeddings = 1_048_576;
+    const w_dev = glimmer_types.estimateWeightsVramBytes(&mc, false);
+    const w_host = glimmer_types.estimateWeightsVramBytes(&mc, true);
+    try std.testing.expect(w_host < w_dev);
+
+    const ecfg = glimmer_types.EngineConfig{ .max_seq_len = 262_144, .kv_mode = .int8_per32 };
+    const br_dev_262 = glimmer_types.estimateVramBreakdown(&mc, w_dev, false, 0, ecfg);
+    const br_host_262 = glimmer_types.estimateVramBreakdown(&mc, w_host, true, 0, ecfg);
+    try std.testing.expect(br_host_262.total_bytes < br_dev_262.total_bytes);
+
+    // 1. Ample VRAM: keep embed in VRAM when host_embed_recommended=false.
+    const ample = try resolveGlimmerPlacement(&mc, w_dev, w_host, null, false, 0, ecfg, false, br_dev_262.total_bytes + 64 * 1024 * 1024, br_dev_262.total_bytes + 64 * 1024 * 1024);
+    try std.testing.expect(!ample.host_embed);
+    try std.testing.expect(!ample.auto_host_embed);
+    try std.testing.expectEqual(@as(u32, 262_144), ample.budget.max_seq);
+
+    // 2. Tight VRAM where dev_embed cannot fit 262K (shrinks or OOMs) while host_embed fits 262K: auto-enable host_embed.
+    const tight_budget = br_host_262.total_bytes + 32 * 1024 * 1024;
+    try std.testing.expect(tight_budget < br_dev_262.total_bytes);
+    const auto_host = try resolveGlimmerPlacement(&mc, w_dev, w_host, null, false, 0, ecfg, true, tight_budget, tight_budget);
+    try std.testing.expect(auto_host.host_embed);
+    try std.testing.expect(auto_host.auto_host_embed);
+    try std.testing.expectEqual(@as(u32, 262_144), auto_host.budget.max_seq);
+
+    // 3. Explicit --no-host-embed is never overridden.
+    try std.testing.expectError(
+        error.OutOfMemory,
+        resolveGlimmerPlacement(&mc, w_dev, w_host, false, false, 0, ecfg, true, tight_budget, tight_budget),
+    );
+}
+
+test "resolveQwen4StreamHostFit blocks kvstream OOM on 32GiB PLE hosts and clamps mirror slots" {
+    const giB: u64 = 1024 * 1024 * 1024;
+    const miB: u64 = 1024 * 1024;
+    const headroom = 8 * giB;
+    const slot_mirror = 2880 * miB;
+
+    // 32 GiB host (28 GiB MemAvailable) + 20 GiB host PLE: cannot fit 1 mirror slot + 8 GiB headroom -> block auto-enable.
+    const tight_host = resolveQwen4StreamHostFit(28 * giB, 20 * giB, 0, 0, 0, slot_mirror, headroom, 4);
+    try std.testing.expect(!tight_host.allow);
+    try std.testing.expectEqual(@as(usize, 0), tight_host.max_slots);
+
+    // 48 GiB host (44 GiB MemAvailable) + 20 GiB PLE + 2 GiB MoE host: ~14 GiB left for mirrors -> fits 4 slots, not 8.
+    const med_host = resolveQwen4StreamHostFit(44 * giB, 20 * giB, 0, 2 * giB, 0, slot_mirror, headroom, 8);
+    try std.testing.expect(med_host.allow);
+    try std.testing.expectEqual(@as(usize, 4), med_host.max_slots);
+
+    // Explicit --kv-host-tokens bypasses auto-clamp.
+    const explicit_host = resolveQwen4StreamHostFit(28 * giB, 20 * giB, 0, 0, 262_144, slot_mirror, headroom, 4);
+    try std.testing.expect(explicit_host.allow);
+    try std.testing.expectEqual(@as(usize, 4), explicit_host.max_slots);
 }
 
 test "resolveAutoOffloadEx adapts Mistral-5-Nano TP=1 2.625 bpw vs TP=4 3.9 bpw" {

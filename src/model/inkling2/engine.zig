@@ -76,6 +76,7 @@ pub const EngineConfig = struct {
     moe_offload_ram_mb: usize = 0,
     moe_offload_disk_path: ?[]const u8 = null,
     moe_lookahead: bool = true,
+    no_vision: bool = false,
     image_token_id: u32 = cfg.image_token_id,
 };
 
@@ -501,7 +502,7 @@ pub const ContinuousBatchEngine = struct {
                 var stream = try hix2pack.Hix2PackStream.open(allocator, pfp, true, false);
                 defer stream.deinit();
                 const flags = stream.header.meta.flags;
-                if (vk_opt != null and (flags & 1) != 0) {
+                if (!ec.no_vision and vk_opt != null and (flags & 1) != 0) {
                     q1_opt = try device.createQueue(0, .normal);
                     q1_sig_opt = try device.allocSignal(0);
                     vm_opt = try vision.VisionModel.initFromPack(allocator, device, mem_kind, &stream, @intCast(ec.vision_max_cells orelse 2048), @intCast(ec.vision_max_images orelse 32));
@@ -525,7 +526,7 @@ pub const ContinuousBatchEngine = struct {
                         ec.max_seq_len,
                     );
                 }
-            } else if (vk_opt != null) {
+            } else if (!ec.no_vision and vk_opt != null) {
                 q1_opt = try device.createQueue(0, .normal);
                 q1_sig_opt = try device.allocSignal(0);
                 vm_opt = try vision.VisionModel.initSynthetic(allocator, device, mem_kind, .{

@@ -391,6 +391,10 @@ pub const Inkling2ExpertPager = struct {
         return self.core.layerVramSlots(layer_idx);
     }
 
+    pub fn isExpertResidentInVram(self: *const Inkling2ExpertPager, layer_idx: usize, eid: u32) bool {
+        return self.core.isExpertResidentInVram(layer_idx, eid);
+    }
+
     pub fn computeColdRamNoSpillBytes(
         allocator: std.mem.Allocator,
         n_layers: usize,
@@ -633,6 +637,10 @@ pub const Inkling2ExpertPager = struct {
 
     pub fn prepareLayerExperts(self: *Inkling2ExpertPager, layer_idx: usize, expert_ids: []const u32, q_compute: ?hal.QueueHandle) !void {
         return self.core.prepareLayerExperts(layer_idx, expert_ids, q_compute);
+    }
+
+    pub fn prepareLayerExpertsEx(self: *Inkling2ExpertPager, layer_idx: usize, expert_ids: []const u32, q_compute: ?hal.QueueHandle, is_scan: bool) !void {
+        return self.core.prepareLayerExpertsEx(layer_idx, expert_ids, q_compute, is_scan);
     }
 
     pub fn prefetchLayerExperts(self: *Inkling2ExpertPager, layer_idx: usize, pred_ids: []const u32) !void {

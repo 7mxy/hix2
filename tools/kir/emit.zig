@@ -797,7 +797,7 @@ pub fn emitHi2V6GemmHip(allocator: std.mem.Allocator) ![]u8 {
         \\
         \\namespace {
         \\
-        \\__device__ __forceinline__ void v6_gemv_a8_prologue(
+        \\__device__ __forceinline__ bool v6_gemv_a8_prologue(
         \\    const Hix2V5GemvA8Args& args,
         \\    uint32_t pid,
         \\    G_CPTR(Hix2Hi2V6Desc)& desc,
@@ -807,12 +807,15 @@ pub fn emitHi2V6GemmHip(allocator: std.mem.Allocator) ![]u8 {
         \\    desc = reinterpret_cast<G_CPTR(Hix2Hi2V6Desc)>(args.desc_va);
         \\    xrow = pid;
         \\    if (args.router_ids_va != 0ull) {
-        \\        const uint32_t eid = reinterpret_cast<G_CPTR(uint32_t)>(args.router_ids_va)[pid] % args.expert_mod;
+        \\        const uint32_t raw_eid = reinterpret_cast<G_CPTR(uint32_t)>(args.router_ids_va)[pid];
+        \\        if (raw_eid == HIX2_MOE_SKIP_EID) return false;
+        \\        const uint32_t eid = raw_eid % args.expert_mod;
         \\        desc = &desc[eid];
         \\        xrow = (args.x_src_div > 1u) ? (pid / args.x_src_div) : pid;
         \\    }
         \\    n_rt = static_cast<int>(desc->r_total / HIX2_HI2V6_TILE_H);
         \\    n_kt = static_cast<int>(desc->k_cols / HIX2_HI2V6_TILE_W);
+        \\    return true;
         \\}
         \\
         \\} // namespace
@@ -834,7 +837,7 @@ pub fn emitHi2V6GemmHip(allocator: std.mem.Allocator) ![]u8 {
         \\    uint32_t xrow;
         \\    int n_rt;
         \\    int n_kt;
-        \\    v6_gemv_a8_prologue(args, pid, desc, xrow, n_rt, n_kt);
+        \\    if (!v6_gemv_a8_prologue(args, pid, desc, xrow, n_rt, n_kt)) return;
         \\    if (static_cast<int>(rt) >= n_rt) return;
         \\
         \\    const bool has_bs = (desc->blk_scale_va != 0ull);
@@ -869,7 +872,7 @@ pub fn emitHi2V6GemmHip(allocator: std.mem.Allocator) ![]u8 {
         \\    uint32_t xrow;
         \\    int n_rt;
         \\    int n_kt;
-        \\    v6_gemv_a8_prologue(args, pid, desc, xrow, n_rt, n_kt);
+        \\    if (!v6_gemv_a8_prologue(args, pid, desc, xrow, n_rt, n_kt)) return;
         \\    if (static_cast<int>(rt) >= n_rt) return;
         \\
         \\    const bool has_bs = (desc->blk_scale_va != 0ull);
@@ -906,7 +909,7 @@ pub fn emitHi2V6GemmHip(allocator: std.mem.Allocator) ![]u8 {
         \\    uint32_t xrow;
         \\    int n_rt;
         \\    int n_kt;
-        \\    v6_gemv_a8_prologue(args, pid, desc, xrow, n_rt, n_kt);
+        \\    if (!v6_gemv_a8_prologue(args, pid, desc, xrow, n_rt, n_kt)) return;
         \\    if (n_kt <= 0 || n_kt > 16) return;
         \\
         \\#if defined(HIX2_RDNA3)

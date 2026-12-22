@@ -272,28 +272,30 @@ pub const AUTOTUNE_HELP_LINES: []const u8 =
 fn isKnownOption(s: []const u8) bool {
     const sp = splitFlagEq(s);
     const known = [_][]const u8{
-        "-h",                 "--help",                      "--model",
-        "--revision",         "--cache-dir",                 "--hf-token",
-        "--offline",          "--tokenizer",                 "--gpus",
-        "--arch",             "--backend",                   "--cpu-isa",
-        "--cpu-threads",      "--hsaco-dir",                 "--sdma",             "--no-sdma",                   "--p2p",                      "--wmma",
-        "--no-wmma",          "--host",                      "--port",                     "--served-model-name",
-        "--port",             "--served-model-name",         "--max-seq-len",
-        "--max-active-seqs",  "--kv-cache",                  "--moe-act",
-        "--kv-resident",      "--kv-host-tokens",            "--gpu-memory-utilization",
-        "--ram-budget-mb",    "--moe-offload-pct",           "--spill-dir",                 "--speculator",
-        "--mtp-steps",        "--no-vision",                 "--mtp-model",                 "--dflash2-model",
-        "--solospec-adapter", "--prune-safetensors",
-        "--iters",            "--ref",                       "--prefill-len",
-        "--prefill-chunk",    "--golden-dir",                "--vision-golden-dir",
-        "--video-golden-dir", "--audio-golden-dir",          "--speech-golden-dir",
-        "--profile",          "--autotune",                  "--tune-cache-dir",
-        "--base",             "--quant",                     "--text",
-        "--max-tokens",       "--out",                       "--target-bpw",
-        "--activation",       "--gate-tier",                 "--bootstrap",
-        "--min-tokens",       "--steer-file",                "--steer-alpha",
-        "--steer-layers",     "--steer-allow-hook-mismatch", "--host-embed",               "--no-host-embed",
-        "--moe-topk",         "--moe-token-alpha",
+        "-h",                          "--help",              "--model",
+        "--revision",                  "--cache-dir",         "--hf-token",
+        "--offline",                   "--tokenizer",         "--gpus",
+        "--arch",                      "--backend",           "--cpu-isa",
+        "--cpu-threads",               "--hsaco-dir",         "--sdma",
+        "--no-sdma",                   "--p2p",               "--wmma",
+        "--no-wmma",                   "--host",              "--port",
+        "--served-model-name",         "--port",              "--served-model-name",
+        "--max-seq-len",               "--max-active-seqs",   "--kv-cache",
+        "--moe-act",                   "--kv-resident",       "--kv-host-tokens",
+        "--gpu-memory-utilization",    "--ram-budget-mb",     "--moe-offload-pct",
+        "--spill-dir",                 "--speculator",        "--mtp-steps",
+        "--no-vision",                 "--mtp-model",         "--dflash2-model",
+        "--solospec-adapter",          "--prune-safetensors", "--iters",
+        "--ref",                       "--prefill-len",       "--prefill-chunk",
+        "--golden-dir",                "--vision-golden-dir", "--video-golden-dir",
+        "--audio-golden-dir",          "--speech-golden-dir", "--profile",
+        "--autotune",                  "--tune-cache-dir",    "--base",
+        "--quant",                     "--text",              "--max-tokens",
+        "--out",                       "--target-bpw",        "--activation",
+        "--gate-tier",                 "--bootstrap",         "--min-tokens",
+        "--steer-file",                "--steer-alpha",       "--steer-layers",
+        "--steer-allow-hook-mismatch", "--host-embed",        "--no-host-embed",
+        "--moe-topk",                  "--moe-token-alpha",
     };
     for (known) |opt| {
         if (std.mem.eql(u8, sp.flag, opt)) return true;
@@ -996,7 +998,7 @@ pub fn printUsage(cmd: Command, out: anytype) !void {
             \\  --speculator <auto|mtp|dflash2|dspark|solospec|none>
             \\                                    Speculative decoding mode (default: auto)
             \\  --mtp-steps <auto|1|2|3>          MTP draft depth on mistral5 (auto = concurrency-adaptive K=1..3; 1/2/3 = fixed max K, default: auto)
-            \\  --no-vision                       Skip loading vision encoder weights and vision scratch arena (mistral5 text-only serve)
+            \\  --no-vision                       Skip loading vision encoder weights and vision scratch arena (text-only serve)
             \\  --mtp-model <dir|file>            Override/companion MTP weights (safetensors file or dir)
             \\  --dflash2-model <dir|file>        Companion DFlash2 draft model (safetensors file or dir)
             \\  --host-embed / --no-host-embed    Force Muse-Glimmer embeddings in host RAM vs VRAM

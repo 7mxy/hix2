@@ -11,6 +11,7 @@ const p2p_tp = @import("../../sched/p2p_tp.zig");
 const aql_graph = @import("../../hal/aql_graph.zig");
 const dense_gemm = @import("../dense_gemm.zig");
 const visit_ops = @import("visit_ops.zig");
+const expert_pager = @import("../../mem/expert_pager.zig");
 
 const VOCAB_SIZE: usize = decode.VOCAB_SIZE;
 const EXPERT_MOD: usize = decode.EXPERT_MOD;
@@ -955,6 +956,67 @@ fn submitBatchedMoeWeightedSum(
     try m.device.submitKernelEx(q, mws_k, .{ h_grid, m32_grid, 1 }, .{ 256, 1, 1 }, 0, std.mem.asBytes(&mw), null, q_pipe);
 }
 
+fn runPagedBatchedMoeWaves(
+    models: []const *decode.MegaModel,
+    workspaces: []const *BatchedDecodeWorkspace,
+    queues: []const hal.QueueHandle,
+    kernels: []const BatchedDecodeKernels,
+    sigs: []hal.Signal,
+    layer_idx: usize,
+    b_usize: usize,
+    tk_usize: usize,
+    emod: u32,
+    cap_slots: usize,
+    rids_host: []const u32,
+    submitted_work: ?[]bool,
+) !void {
+    const w = models.len;
+    const B: u32 = @intCast(b_usize);
+    _ = tk_usize;
+    const wave_rids = try models[0].ensureWaveRids(rids_host.len);
+    const plan = expert_pager.planResidentFirstWaves(
+        &models[0].expert_pager.?,
+        layer_idx,
+        rids_host,
+        emod,
+        1,
+        0,
+        models[0].host_uniq_eids,
+    );
+    var w_start: usize = 0;
+    while (w_start < plan.uniq_n) {
+        const w_end = @min(plan.uniq_n, w_start + cap_slots);
+        const active_n = expert_pager.buildWaveRids(
+            rids_host,
+            wave_rids,
+            models[0].host_uniq_eids[w_start..w_end],
+            emod,
+            1,
+            0,
+        );
+        if (active_n > 0) {
+            const more_waves = (w_end < plan.uniq_n);
+            for (0..w) |r| {
+                if (submitted_work) |sw| sw[r] = true;
+                const m = models[r];
+                const ws = workspaces[r];
+                const lay = &m.layer_descs[layer_idx];
+                try m.expert_pager.?.prepareLayerExpertsEx(layer_idx, models[0].host_uniq_eids[w_start..w_end], queues[r], true);
+                try m.device.copyH2D(ws.arena.buf, ws.router_ids_s.offset, std.mem.sliceAsBytes(wave_rids));
+                try submitBatchedMoeBody(m, ws, queues[r], kernels[r], lay, B, ws.router_ids_s.va, ws.ln2_s.va, ws.expert_outs_s.va);
+                if (more_waves) try m.device.submitBarrier(queues[r], &.{}, &sigs[r]);
+            }
+            if (more_waves) {
+                for (0..w) |r| {
+                    try models[r].device.waitSignal(queues[r], &sigs[r], 10_000_000_000);
+                    if (submitted_work) |sw| sw[r] = false;
+                }
+            }
+        }
+        w_start = w_end;
+    }
+}
+
 fn submitVisitD2ToMoE(
     m: *decode.MegaModel,
     ws: *BatchedDecodeWorkspace,
@@ -969,7 +1031,6 @@ fn submitVisitD2ToMoE(
 ) !void {
     try submitVisitD2ToRouter(m, ws, q, k, dense_mode, o_out_f32, B, v, n_blocks);
 
-    const H: u32 = cfg.hidden_size;
     const top_k: u32 = cfg.num_experts_per_tok;
     const ve = PagerMod.VISIT_TABLE[v];
     const lay = &m.layer_descs[ve.layer_idx];
@@ -1008,28 +1069,26 @@ fn submitVisitD2ToMoE(
             }
             try submitBatchedMoeBody(m, ws, q, k, lay, B, ws.router_ids_s.va, ws.ln2_s.va, ws.expert_outs_s.va);
         } else {
-            var sub_start: usize = 0;
-            while (sub_start < b_usize) {
-                if (sub_start > 0) {
-                    try m.device.submitBarrier(q, &.{}, sig);
-                    try m.device.waitSignal(q, sig, 10_000_000_000);
-                }
-                const sub = try visit_ops.packNextMoeSubBatch(rids_host, sub_start, b_usize, tk_usize, emod, cap_slots, m.host_uniq_eids);
-                try ep.prepareLayerExperts(ve.layer_idx, m.host_uniq_eids[0..sub.uniq_n], q);
-                const sub_b: u32 = @intCast(sub.sub_end - sub_start);
-                try submitBatchedMoeBody(
-                    m,
-                    ws,
-                    q,
-                    k,
-                    lay,
-                    sub_b,
-                    ws.router_ids_s.va + @as(u64, sub_start * tk_usize) * @sizeOf(u32),
-                    ws.ln2_s.va + @as(u64, sub_start * H) * @sizeOf(u16),
-                    ws.expert_outs_s.va + @as(u64, sub_start * tk_usize * H) * @sizeOf(u16),
-                );
-                sub_start = sub.sub_end;
-            }
+            const single_models = [_]*decode.MegaModel{m};
+            const single_ws = [_]*BatchedDecodeWorkspace{ws};
+            const single_q = [_]hal.QueueHandle{q};
+            const single_k = [_]BatchedDecodeKernels{k};
+            var single_sig = [_]hal.Signal{sig.*};
+            try runPagedBatchedMoeWaves(
+                &single_models,
+                &single_ws,
+                &single_q,
+                &single_k,
+                &single_sig,
+                ve.layer_idx,
+                b_usize,
+                tk_usize,
+                emod,
+                cap_slots,
+                rids_host,
+                null,
+            );
+            sig.* = single_sig[0];
         }
         return;
     }
@@ -1598,40 +1657,20 @@ fn runBatchedDecodeStepCore(
                     }
                 } else {
                     if (sink_mode == .strict_zero_eager) return error.EagerDecodeForbidden;
-                    var sub_start: usize = 0;
-                    while (sub_start < B_usize) {
-                        if (sub_start > 0) {
-                            for (0..w) |r| {
-                                submitted_work[r] = true;
-                                try models[r].device.submitBarrier(queues[r], &.{}, &sigs[r]);
-                            }
-                            for (0..w) |r| {
-                                try models[r].device.waitSignal(queues[r], &sigs[r], 10_000_000_000);
-                                submitted_work[r] = false;
-                            }
-                        }
-                        const sub = try visit_ops.packNextMoeSubBatch(rids_host, sub_start, B_usize, tk_usize, emod, cap_slots, models[0].host_uniq_eids);
-                        const sub_b: u32 = @intCast(sub.sub_end - sub_start);
-                        for (0..w) |r| {
-                            submitted_work[r] = true;
-                            const m = models[r];
-                            const ws = workspaces[r];
-                            const lay = &m.layer_descs[ve.layer_idx];
-                            try m.expert_pager.?.prepareLayerExperts(ve.layer_idx, models[0].host_uniq_eids[0..sub.uniq_n], queues[r]);
-                            try submitBatchedMoeBody(
-                                m,
-                                ws,
-                                queues[r],
-                                kernels[r],
-                                lay,
-                                sub_b,
-                                ws.router_ids_s.va + @as(u64, sub_start * tk_usize) * @sizeOf(u32),
-                                ws.ln2_s.va + @as(u64, sub_start * H) * @sizeOf(u16),
-                                ws.expert_outs_s.va + @as(u64, sub_start * tk_usize * H) * @sizeOf(u16),
-                            );
-                        }
-                        sub_start = sub.sub_end;
-                    }
+                    try runPagedBatchedMoeWaves(
+                        models[0..w],
+                        workspaces[0..w],
+                        queues[0..w],
+                        kernels[0..w],
+                        sigs[0..w],
+                        ve.layer_idx,
+                        B_usize,
+                        tk_usize,
+                        emod,
+                        cap_slots,
+                        rids_host,
+                        submitted_work[0..w],
+                    );
                     if (is_tp) {
                         for (0..w) |r| {
                             try submitBatchedMoeWeightedSum(models[r], workspaces[r], queues[r], kernels[r], B);
@@ -1758,33 +1797,20 @@ fn runBatchedDecodeStepCore(
                     }
                 } else {
                     if (sink_mode == .strict_zero_eager) return error.EagerDecodeForbidden;
-                    var sub_start: usize = 0;
-                    while (sub_start < B_usize) {
-                        if (sub_start > 0) {
-                            for (0..w) |r| try models[r].device.submitBarrier(queues[r], &.{}, &sigs[r]);
-                            for (0..w) |r| try models[r].device.waitSignal(queues[r], &sigs[r], 10_000_000_000);
-                        }
-                        const sub = try visit_ops.packNextMoeSubBatch(rids_host, sub_start, B_usize, tk_usize, emod, cap_slots, models[0].host_uniq_eids);
-                        const sub_b: u32 = @intCast(sub.sub_end - sub_start);
-                        for (0..w) |r| {
-                            const m = models[r];
-                            const ws = workspaces[r];
-                            const lay = &m.layer_descs[ve.layer_idx];
-                            try m.expert_pager.?.prepareLayerExperts(ve.layer_idx, models[0].host_uniq_eids[0..sub.uniq_n], queues[r]);
-                            try submitBatchedMoeBody(
-                                m,
-                                ws,
-                                queues[r],
-                                kernels[r],
-                                lay,
-                                sub_b,
-                                ws.router_ids_s.va + @as(u64, sub_start * tk_usize) * @sizeOf(u32),
-                                ws.ln2_s.va + @as(u64, sub_start * H) * @sizeOf(u16),
-                                ws.expert_outs_s.va + @as(u64, sub_start * tk_usize * H) * @sizeOf(u16),
-                            );
-                        }
-                        sub_start = sub.sub_end;
-                    }
+                    try runPagedBatchedMoeWaves(
+                        models[0..w],
+                        workspaces[0..w],
+                        queues[0..w],
+                        kernels[0..w],
+                        sigs[0..w],
+                        ve.layer_idx,
+                        B_usize,
+                        tk_usize,
+                        emod,
+                        cap_slots,
+                        rids_host,
+                        null,
+                    );
                     for (0..w) |r| {
                         try submitBatchedMoeWeightedSum(models[r], workspaces[r], queues[r], kernels[r], B);
                     }

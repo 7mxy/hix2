@@ -256,7 +256,9 @@ void hix2_batched_moe_group(Hix2BatchedMoeGroupArgs args) {
         cursors[e] = 0u;
     }
     for (uint32_t p = 0u; p < pairs; ++p) {
-        counts[rids[p] % emod] += 1u;
+        const uint32_t raw = rids[p];
+        if (raw == HIX2_MOE_SKIP_EID) continue;
+        counts[raw % emod] += 1u;
     }
     uint32_t na = 0u;
     uint32_t cur = 0u;
@@ -272,7 +274,9 @@ void hix2_batched_moe_group(Hix2BatchedMoeGroupArgs args) {
     offsets[na] = cur;
     *num_active = na;
     for (uint32_t p = 0u; p < pairs; ++p) {
-        const uint32_t e = rids[p] % emod;
+        const uint32_t raw = rids[p];
+        if (raw == HIX2_MOE_SKIP_EID) continue;
+        const uint32_t e = raw % emod;
         exp_pairs[cursors[e]++] = p;
     }
 }
@@ -291,6 +295,7 @@ void hix2_batched_moe_fwht_scale(Hix2BatchedMoeFwhtArgs args) {
     const int lane = static_cast<int>(tid & 31u);
 
     const uint32_t rids_p = reinterpret_cast<G_CPTR(uint32_t)>(args.router_ids_va)[p];
+    if (rids_p == HIX2_MOE_SKIP_EID) return;
     const uint32_t eid = rids_p % args.expert_mod;
     G_CPTR(Hix2Hi2ExpertDesc) descs = reinterpret_cast<G_CPTR(Hix2Hi2ExpertDesc)>(args.experts_desc_va);
     G_CPTR(uint16_t) inv_cs = reinterpret_cast<G_CPTR(uint16_t)>(descs[eid].inv_col_scale_va);

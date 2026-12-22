@@ -165,6 +165,7 @@ pub const Qwen4EngineConfig = struct {
     moe_lookahead: bool = true,
     moe_cpu_cold: bool = true,
     moe_cpu_promote_hits: u8 = 2,
+    no_vision: bool = false,
     enable_megakernel: bool = true,
     kv_blocks_per_layer: usize = 0,
     max_snapshots: usize = 16,

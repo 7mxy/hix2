@@ -193,6 +193,7 @@ pub const Qwen4Engine = struct {
     host_ngram_rids: []u64,
     host_ngram_f16: []u16,
     host_rids: []u32,
+    host_wave_rids: []u32,
     host_pred_rids: []u32,
     host_uniq_eids: []u32,
     host_batch_toks: []u32,
@@ -883,6 +884,8 @@ pub const Qwen4Engine = struct {
         const ple_emb_dim: usize = @max(H, @as(usize, @intCast(mc.ple_embed_dim)));
         const host_rids = try allocator.alloc(u32, @max(max_pairs, 1));
         errdefer allocator.free(host_rids);
+        const host_wave_rids = try allocator.alloc(u32, @max(max_pairs, 1));
+        errdefer allocator.free(host_wave_rids);
         const host_pred_rids = try allocator.alloc(u32, @max(top_k, 1));
         errdefer allocator.free(host_pred_rids);
         const host_uniq_eids = try allocator.alloc(u32, @max(max_pairs, 1));
@@ -1172,6 +1175,7 @@ pub const Qwen4Engine = struct {
             .host_ngram_rids = host_ngram_rids,
             .host_ngram_f16 = host_ngram_f16,
             .host_rids = host_rids,
+            .host_wave_rids = host_wave_rids,
             .host_pred_rids = host_pred_rids,
             .host_uniq_eids = host_uniq_eids,
             .host_batch_toks = host_batch_toks,
@@ -1188,7 +1192,7 @@ pub const Qwen4Engine = struct {
         };
         eng.ple_worker.w = &eng.w;
         eng.ple_worker.disk_reader = if (eng.disk_ple_reader) |*dr| dr else null;
-        if (eng.w.has_vision and !std.mem.endsWith(u8, pack_path, ".fitq")) {
+        if (!eff_cfg.no_vision and eng.w.has_vision and !std.mem.endsWith(u8, pack_path, ".fitq")) {
             var vis_stream = try hix2pack.Hix2PackStream.open(allocator, pack_path, false, false);
             defer vis_stream.deinit();
             eng.vision = try vision_mod.Qwen4Vision.initFromPack(
@@ -1279,10 +1283,12 @@ pub const Qwen4Engine = struct {
                 eng.syncProfMem();
             } else |_| {}
         }
+        const tgt0 = eng.device.gfxTarget(@intCast(eng.rankAt(0).dev_idx));
+        const is_rdna1 = (tgt0 >= 100100 and tgt0 < 100300);
         eng.hc_hybrid_enabled = if (std.c.getenv("HIX2_QWEN4_HC_HYBRID")) |raw|
             !std.mem.eql(u8, std.mem.sliceTo(raw, 0), "0")
         else
-            true;
+            !is_rdna1;
         eng.hc_up_shard_enabled = if (std.c.getenv("HIX2_QWEN4_HC_UP_SHARD")) |raw|
             std.mem.eql(u8, std.mem.sliceTo(raw, 0), "1")
         else
@@ -2002,6 +2008,7 @@ pub const Qwen4Engine = struct {
         self.allocator.free(self.host_ngram_rids);
         if (self.host_ngram_f16.len > 0) self.allocator.free(self.host_ngram_f16);
         self.allocator.free(self.host_rids);
+        self.allocator.free(self.host_wave_rids);
         self.allocator.free(self.host_pred_rids);
         self.allocator.free(self.host_uniq_eids);
         self.allocator.free(self.host_batch_toks);
@@ -2729,6 +2736,15 @@ pub const Qwen4Engine = struct {
     }
 
     pub fn ensureKvBudgetForSlot(self: *Qwen4Engine, min_free_blocks: usize, exclude_slot: ?usize) !bool {
+        return self.ensureKvBudgetExcludingPrefix(min_free_blocks, exclude_slot, &.{});
+    }
+
+    pub fn ensureKvBudgetExcludingPrefix(
+        self: *Qwen4Engine,
+        min_free_blocks: usize,
+        exclude_slot: ?usize,
+        protected_cands: []const types.StepCandidate,
+    ) !bool {
         const kp = if (self.kv_pager) |*k| k else return true;
         if (min_free_blocks == 0) return true;
         var free_now = kp.freeBlocksRemaining(0);
@@ -2744,6 +2760,14 @@ pub const Qwen4Engine = struct {
             while (i > 0) {
                 i -= 1;
                 if (exclude_slot != null and exclude_slot.? == i) continue;
+                var is_protected = false;
+                for (protected_cands) |pc| {
+                    if (pc.slot_idx == i) {
+                        is_protected = true;
+                        break;
+                    }
+                }
+                if (is_protected) continue;
                 if (self.step_pipeline.isSlotPinned(i)) continue;
                 const sl = &self.slots[i];
                 if (!sl.in_use) continue;
@@ -3598,6 +3622,7 @@ pub const Qwen4Engine = struct {
         }
 
         var kv_ok_count: usize = 0;
+        var dec_reserved_count: usize = 0;
         for (self.batch_cands[0..n_cand]) |c| {
             const sl = &self.slots[c.slot_idx];
             if (!sl.in_use or sl.pending_cancel or sl.req_id != c.req_id) continue;
@@ -3606,7 +3631,10 @@ pub const Qwen4Engine = struct {
                 const end_blks = (sl.processed_pos + c.len + RadixMod.BLOCK_SIZE - 1) / RadixMod.BLOCK_SIZE;
                 const need = end_blks -| cur_blks;
                 if (need > 0) {
-                    const ok = try self.ensureKvBudgetForSlot(need, sl.slot_idx);
+                    const ok = if (c.is_decode)
+                        try self.ensureKvBudgetForSlot(need, sl.slot_idx)
+                    else
+                        try self.ensureKvBudgetExcludingPrefix(need, sl.slot_idx, self.batch_cands[0..dec_reserved_count]);
                     if (!ok) continue;
                     if (!sl.in_use or sl.pending_cancel or sl.req_id != c.req_id) continue;
                     try self.ensureRangeAllRanks(sl.slot_idx, sl.processed_pos, c.len);
@@ -3614,6 +3642,7 @@ pub const Qwen4Engine = struct {
             }
             self.batch_cands[kv_ok_count] = c;
             kv_ok_count += 1;
+            if (c.is_decode) dec_reserved_count += 1;
         }
 
         var n_batch: usize = 0;

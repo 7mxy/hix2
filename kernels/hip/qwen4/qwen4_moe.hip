@@ -966,7 +966,9 @@ __device__ __forceinline__ void qwen4_moe_resolve_expert_v5_v6(
     uint32_t& col_seed,
     G_CPTR(float)& w13_rs,
     G_CPTR(uint16_t)& ics) {
-    const uint32_t geid = hix2_readfirst_u32(reinterpret_cast<G_CPTR(uint32_t)>(router_ids_va)[pid]) % expert_mod;
+    const uint32_t raw_rid = hix2_readfirst_u32(reinterpret_cast<G_CPTR(uint32_t)>(router_ids_va)[pid]);
+    if (raw_rid == HIX2_MOE_SKIP_EID) return;
+    const uint32_t geid = raw_rid % expert_mod;
     const uint32_t eid = (ep_w > 1u) ? (geid / ep_w) : geid;
     if (w13_descs_va != 0ull) {
         const Hix2Hi2V6Desc& d13 = reinterpret_cast<G_CPTR(Hix2Hi2V6Desc)>(w13_descs_va)[eid];

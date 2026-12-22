@@ -341,7 +341,9 @@ __device__ __forceinline__ void ggml_gemv_a8_impl(const Hix2GgmlGemvA8Args& args
     G_CPTR(Hix2GgmlDesc) desc = reinterpret_cast<G_CPTR(Hix2GgmlDesc)>(args.desc_va);
     uint32_t xrow = pid;
     if (args.router_ids_va != 0ull) {
-        const uint32_t eid = reinterpret_cast<G_CPTR(uint32_t)>(args.router_ids_va)[pid] % args.expert_mod;
+        const uint32_t raw_eid = reinterpret_cast<G_CPTR(uint32_t)>(args.router_ids_va)[pid];
+        if (raw_eid == HIX2_MOE_SKIP_EID) return;
+        const uint32_t eid = raw_eid % args.expert_mod;
         desc = &desc[eid];
         xrow = (args.x_src_div > 1u) ? (pid / args.x_src_div) : pid;
     }

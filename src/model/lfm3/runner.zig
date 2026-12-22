@@ -1121,6 +1121,9 @@ pub const Runner = struct {
     }
 
     fn multi(self: *Runner, m: u32, k_cols: u32, segs: []const abi.Hix2BatchedDenseSeg) !void {
+        var w_bytes: u64 = 0;
+        for (segs) |s| w_bytes += @as(u64, s.n_rows) * @as(u64, k_cols) * 2;
+        const use_slc: u32 = if (m <= 1 and w_bytes > 4 * 1024 * 1024) 1 else 0;
         try dense_gemm.submitBatchedMultiEx(
             self.device,
             self.q,
@@ -1128,7 +1131,7 @@ pub const Runner = struct {
             self.k.gemv_f16_multi,
             m,
             k_cols,
-            1,
+            use_slc,
             segs,
             null,
             lfm3_pipe,
@@ -1875,7 +1878,9 @@ pub const Runner = struct {
         const seg = [_]abi.Hix2BatchedDenseSeg{.{ .x_va = self.n, .w_va = self.w.embed.va, .w_scale_va = 0, .out_va = out_f32_va, .n_rows = C.vocab_size, .ldx = C.hidden, .ldo = C.vocab_size, .out_f32 = 1 }};
         try self.multi(n, C.hidden, &seg);
     }
-    pub fn allLogits(self: *Runner, rows_va: u64, n: u32, out_f32_va: u64) !void { try self.rowsLogits(rows_va, n, out_f32_va); }
+    pub fn allLogits(self: *Runner, rows_va: u64, n: u32, out_f32_va: u64) !void {
+        try self.rowsLogits(rows_va, n, out_f32_va);
+    }
 
     /// Logits of the last row, synced (golden test).
     pub fn logitsLast(self: *Runner, h: u64, m: u32, out_f32_va: u64) !void {

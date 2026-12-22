@@ -1935,6 +1935,137 @@ pub const MoeExpertPager = struct {
     }
 };
 
+pub const ExpertWavePlan = struct {
+    uniq_n: usize = 0,
+    resident_n: usize = 0,
+};
+
+fn sortWaveSliceByFreqDesc(eids: []u32, counts: []const u32) void {
+    var i: usize = 1;
+    while (i < eids.len) : (i += 1) {
+        const key = eids[i];
+        const kc: u32 = if (key < counts.len) counts[key] else 1;
+        var j: usize = i;
+        while (j > 0) {
+            const prev = eids[j - 1];
+            const pc: u32 = if (prev < counts.len) counts[prev] else 1;
+            if (pc > kc or (pc == kc and prev <= key)) break;
+            eids[j] = prev;
+            j -= 1;
+        }
+        eids[j] = key;
+    }
+}
+
+/// Deduplicates active experts from `raw_rids` into `out_uniq_eids`, partitioning
+/// VRAM-resident experts first (`[0..resident_n)`) and ordering cold experts
+/// (`[resident_n..uniq_n)`) by descending pair frequency so repeated experts fill
+/// earlier waves without evicting hot resident slots.
+pub fn planResidentFirstWaves(
+    pager: anytype,
+    layer_idx: usize,
+    raw_rids: []const u32,
+    n_exp: u32,
+    ep_w: u32,
+    ep_r: u32,
+    out_uniq_eids: []u32,
+) ExpertWavePlan {
+    if (n_exp == 0 or out_uniq_eids.len == 0) return .{};
+    var seen_bits: [16]u64 = @splat(0);
+    var counts: [1024]u32 = @splat(0);
+    var uniq_n: usize = 0;
+
+    for (raw_rids) |raw| {
+        if (raw == abi.HIX2_MOE_SKIP_EID) continue;
+        const geid = raw % n_exp;
+        const eid: u32 = if (ep_w > 1) blk_ep: {
+            if ((geid % ep_w) != ep_r) continue;
+            break :blk_ep geid / ep_w;
+        } else geid;
+
+        if (eid < 1024) {
+            const w = eid >> 6;
+            const mask = @as(u64, 1) << @intCast(eid & 63);
+            counts[eid] += 1;
+            if ((seen_bits[w] & mask) != 0) continue;
+            if (uniq_n >= out_uniq_eids.len) continue;
+            seen_bits[w] |= mask;
+        } else {
+            if (std.mem.indexOfScalar(u32, out_uniq_eids[0..uniq_n], eid) != null) continue;
+            if (uniq_n >= out_uniq_eids.len) continue;
+        }
+        out_uniq_eids[uniq_n] = eid;
+        uniq_n += 1;
+    }
+
+    var res_end: usize = 0;
+    for (0..uniq_n) |ui| {
+        const eid = out_uniq_eids[ui];
+        if (pager.isExpertResidentInVram(layer_idx, eid)) {
+            const tmp = out_uniq_eids[res_end];
+            out_uniq_eids[res_end] = eid;
+            out_uniq_eids[ui] = tmp;
+            res_end += 1;
+        }
+    }
+
+    sortWaveSliceByFreqDesc(out_uniq_eids[0..res_end], &counts);
+    sortWaveSliceByFreqDesc(out_uniq_eids[res_end..uniq_n], &counts);
+    return .{ .uniq_n = uniq_n, .resident_n = res_end };
+}
+
+/// Builds a wave-masked copy of `raw_rids` into `out_wave_rids` where pairs not
+/// belonging to `wave_eids` (or to another EP rank) are rewritten to
+/// `abi.HIX2_MOE_SKIP_EID`. Returns the number of active pairs in this wave.
+pub fn buildWaveRids(
+    raw_rids: []const u32,
+    out_wave_rids: []u32,
+    wave_eids: []const u32,
+    n_exp: u32,
+    ep_w: u32,
+    ep_r: u32,
+) usize {
+    std.debug.assert(out_wave_rids.len >= raw_rids.len);
+    if (n_exp == 0 or wave_eids.len == 0) {
+        @memset(out_wave_rids[0..raw_rids.len], abi.HIX2_MOE_SKIP_EID);
+        return 0;
+    }
+    var seen_bits: [16]u64 = @splat(0);
+    var has_high = false;
+    for (wave_eids) |eid| {
+        if (eid < 1024) {
+            seen_bits[eid >> 6] |= (@as(u64, 1) << @intCast(eid & 63));
+        } else {
+            has_high = true;
+        }
+    }
+
+    var active_pairs: usize = 0;
+    for (raw_rids, 0..) |raw, pi| {
+        var keep = false;
+        if (raw != abi.HIX2_MOE_SKIP_EID) {
+            const geid = raw % n_exp;
+            const on_rank = (ep_w <= 1) or ((geid % ep_w) == ep_r);
+            if (on_rank) {
+                const eid = if (ep_w > 1) (geid / ep_w) else geid;
+                keep = if (eid < 1024)
+                    ((seen_bits[eid >> 6] & (@as(u64, 1) << @intCast(eid & 63))) != 0)
+                else if (has_high)
+                    (std.mem.indexOfScalar(u32, wave_eids, eid) != null)
+                else
+                    false;
+            }
+        }
+        if (keep) {
+            out_wave_rids[pi] = raw;
+            active_pairs += 1;
+        } else {
+            out_wave_rids[pi] = abi.HIX2_MOE_SKIP_EID;
+        }
+    }
+    return active_pairs;
+}
+
 fn buildTestBlob(
     allocator: std.mem.Allocator,
     n_exp: usize,
@@ -3106,4 +3237,61 @@ test "MoeExpertPager FITQ patches device descriptor tables via MockEpHal SDMA la
         try std.testing.expect(d2_read[e].qdata_va > d13_read[e].qdata_va);
         try std.testing.expectEqual(backing.layers[0][e].w2.code, d2_read[e].code);
     }
+}
+
+test "planResidentFirstWaves orders resident first then cold by frequency and masks waves disjointly" {
+    const FakePager = struct {
+        resident: [8]bool,
+        pub fn isExpertResidentInVram(self: *const @This(), _: usize, eid: u32) bool {
+            return eid < self.resident.len and self.resident[eid];
+        }
+    };
+    const pager = FakePager{ .resident = .{ false, true, false, false, true, false, false, false } };
+    const raw = [_]u32{ 5, 1, 6, 5, 4, 3, abi.HIX2_MOE_SKIP_EID, 4, 3, 5 };
+    var uniq: [8]u32 = undefined;
+    const plan = planResidentFirstWaves(&pager, 0, &raw, 8, 1, 0, &uniq);
+    try std.testing.expectEqual(@as(usize, 5), plan.uniq_n);
+    try std.testing.expectEqual(@as(usize, 2), plan.resident_n);
+    try std.testing.expectEqualSlices(u32, &.{ 4, 1 }, uniq[0..plan.resident_n]);
+    try std.testing.expectEqualSlices(u32, &.{ 5, 3, 6 }, uniq[plan.resident_n..plan.uniq_n]);
+
+    var wave0: [raw.len]u32 = undefined;
+    var wave1: [raw.len]u32 = undefined;
+    const a0 = buildWaveRids(&raw, &wave0, uniq[0..3], 8, 1, 0);
+    const a1 = buildWaveRids(&raw, &wave1, uniq[3..5], 8, 1, 0);
+    try std.testing.expectEqual(@as(usize, 6), a0);
+    try std.testing.expectEqual(@as(usize, 3), a1);
+    for (raw, 0..) |r, pi| {
+        if (r == abi.HIX2_MOE_SKIP_EID) {
+            try std.testing.expectEqual(abi.HIX2_MOE_SKIP_EID, wave0[pi]);
+            try std.testing.expectEqual(abi.HIX2_MOE_SKIP_EID, wave1[pi]);
+        } else {
+            const in0 = (wave0[pi] != abi.HIX2_MOE_SKIP_EID);
+            const in1 = (wave1[pi] != abi.HIX2_MOE_SKIP_EID);
+            try std.testing.expect(in0 != in1);
+            try std.testing.expectEqual(r, if (in0) wave0[pi] else wave1[pi]);
+        }
+    }
+}
+
+test "planResidentFirstWaves filters EP rank local expert IDs" {
+    const FakePager = struct {
+        pub fn isExpertResidentInVram(_: *const @This(), _: usize, eid: u32) bool {
+            return eid == 1;
+        }
+    };
+    const pager = FakePager{};
+    const raw = [_]u32{ 0, 1, 2, 3, 5, 3, 4 };
+    var uniq: [8]u32 = undefined;
+    const plan = planResidentFirstWaves(&pager, 0, &raw, 8, 2, 1, &uniq);
+    try std.testing.expectEqual(@as(usize, 3), plan.uniq_n);
+    try std.testing.expectEqual(@as(usize, 1), plan.resident_n);
+    try std.testing.expectEqualSlices(u32, &.{ 1, 0, 2 }, uniq[0..plan.uniq_n]);
+
+    var wave: [raw.len]u32 = undefined;
+    const act = buildWaveRids(&raw, &wave, &.{ 1, 0 }, 8, 2, 1);
+    try std.testing.expectEqual(@as(usize, 3), act);
+    try std.testing.expectEqualSlices(u32, &.{
+        abi.HIX2_MOE_SKIP_EID, 1, abi.HIX2_MOE_SKIP_EID, 3, abi.HIX2_MOE_SKIP_EID, 3, abi.HIX2_MOE_SKIP_EID,
+    }, &wave);
 }

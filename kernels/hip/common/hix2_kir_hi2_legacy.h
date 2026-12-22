@@ -1115,7 +1115,9 @@ __device__ __forceinline__ void kir_hi2_v4_fwht_i8_prefill_run(const Hix2MoeFwht
     const uint32_t wave = tid >> 5;
     const uint32_t lane = tid & 31u;
     const uint32_t xrow = pid / args.x_src_div;
-    const uint32_t eid = reinterpret_cast<G_CPTR(uint32_t)>(args.router_ids_va)[pid] % args.expert_mod;
+    const uint32_t raw_eid = reinterpret_cast<G_CPTR(uint32_t)>(args.router_ids_va)[pid];
+    if (raw_eid == HIX2_MOE_SKIP_EID) return;
+    const uint32_t eid = raw_eid % args.expert_mod;
     G_CPTR(Hix2Hi2ExpertDesc) desc = &reinterpret_cast<G_CPTR(Hix2Hi2ExpertDesc)>(args.experts_desc_va)[eid];
     G_CPTR(uint16_t) ics = reinterpret_cast<G_CPTR(uint16_t)>(desc->inv_col_scale_va);
     const uint32_t k_pad = args.k_pad;

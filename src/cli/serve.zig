@@ -517,6 +517,26 @@ pub fn resolveAutoOffloadEx(
     ram_budget_mb: usize,
     min_moe_pool_floor_bytes: u64,
 ) AutoOffloadPlan {
+    return resolveAutoOffloadExWithPct(
+        avail_vram_bytes,
+        full_weights_bytes,
+        offloaded_weights_bytes,
+        fixed_overhead_bytes,
+        ram_budget_mb,
+        min_moe_pool_floor_bytes,
+        60,
+    );
+}
+
+pub fn resolveAutoOffloadExWithPct(
+    avail_vram_bytes: u64,
+    full_weights_bytes: u64,
+    offloaded_weights_bytes: u64,
+    fixed_overhead_bytes: u64,
+    ram_budget_mb: usize,
+    min_moe_pool_floor_bytes: u64,
+    pool_pct_of_leftover: u64,
+) AutoOffloadPlan {
     if (full_weights_bytes +| fixed_overhead_bytes <= avail_vram_bytes) {
         return .{
             .can_fit = true,
@@ -531,7 +551,8 @@ pub fn resolveAutoOffloadEx(
     {
         const leftover = avail_vram_bytes - (offloaded_weights_bytes + fixed_overhead_bytes);
         const max_experts = full_weights_bytes - offloaded_weights_bytes;
-        const pool_bytes = @min(max_experts, @max(min_moe_pool, (leftover * 60) / 100));
+        const pct = std.math.clamp(pool_pct_of_leftover, 25, 95);
+        const pool_bytes = @min(max_experts, @max(min_moe_pool, (leftover * pct) / 100));
         const moe_ram: usize = if (ram_budget_mb > 0) @max(@as(usize, 1), (ram_budget_mb * 3) / 4) else 0;
         return .{
             .can_fit = true,
@@ -1071,7 +1092,7 @@ pub fn resolveQwen4TestKvMode(
 
 pub fn runQwen4ServeOrLoopback(opts: Qwen4ServeOpts, out: anytype) !void {
     const c = opts.common;
-    try rejectMistral5OnlyServeOpts(c.no_vision, c.mtp_steps_explicit, out);
+    try rejectMistral5OnlyServeOpts(false, c.mtp_steps_explicit, out);
     const pfp = c.pack_file_path orelse {
         try out.print("Error: qwen4_moe serving requires --model <dir|repo|pack>\n", .{});
         return error.InvalidArgs;
@@ -1098,11 +1119,19 @@ pub fn runQwen4ServeOrLoopback(opts: Qwen4ServeOpts, out: anytype) !void {
         @max(@as(u32, 1), c.topo.gpus[0].simd_count / 2)
     else
         72;
-    const q4_target_chunk: u32 = selectQwen4PrefillChunk(q4_cu_count, c.tp_world, 0, 0, 0);
+    const q4_gpu0_tgt: u32 = if (c.topo.num_gpus > 0) c.device.gfxTarget(c.topo.gpus[0].dev_idx) else 0;
+    const q4_is_rdna1: bool = (q4_gpu0_tgt >= 100100 and q4_gpu0_tgt < 100300);
+    // RDNA1 TP>=4 with MoE offload benefits from 3072-token chunks to amortize PCIe cold misses across more tokens.
+    const q4_eff_cu_count: u32 = if (q4_is_rdna1 and c.tp_world >= 4) @max(q4_cu_count, 54) else q4_cu_count;
+    const q4_chunk_env: u32 = if (std.c.getenv("HIX2_QWEN4_PREFILL_CHUNK")) |raw|
+        std.math.clamp(std.fmt.parseInt(u32, std.mem.sliceTo(raw, 0), 10) catch 0, 256, 8192)
+    else
+        0;
+    const q4_target_chunk: u32 = if (q4_chunk_env > 0) q4_chunk_env else selectQwen4PrefillChunk(q4_eff_cu_count, c.tp_world, 0, 0, 0);
     const want_q4_solospec: bool = (c.speculator_mode == .solospec) or (c.speculator_mode == .auto and c.solospec_adapter_spec != null);
     const want_q4_df2: bool = (c.speculator_mode == .dflash2);
     const df2_spec_path: ?[]const u8 = c.dflash2_model_spec orelse c.mtp_model_spec;
-    var pack_info = try qwen4_runner.weights.readPackVramInfo(c.allocator, pfp, c.tp_world);
+    var pack_info = try qwen4_runner.weights.readPackVramInfoEx(c.allocator, pfp, c.tp_world, c.no_vision);
     pack_info.mc.moe_topk_override = c.moe_topk;
     pack_info.mc.moe_token_alpha = c.moe_token_alpha;
     pack_info.mc.validateMoeTopkOverride() catch {
@@ -1267,6 +1296,7 @@ pub fn runQwen4ServeOrLoopback(opts: Qwen4ServeOpts, out: anytype) !void {
     }
     const q4_per_tok_scratch: u64 = (q4_est_512.scratch_bytes -| q4_est_full.scratch_bytes) / 256;
     const q4_base_scratch: u64 = q4_est_full.scratch_bytes -| (256 * q4_per_tok_scratch);
+    const q4_target_scratch: u64 = q4_base_scratch + @as(u64, q4_target_chunk) * q4_per_tok_scratch;
     const off_weights = q4_est_off.weights_bytes;
     const q4_stream_sizing = computeQwen4StreamSizing(
         &pack_info.mc,
@@ -1283,7 +1313,7 @@ pub fn runQwen4ServeOrLoopback(opts: Qwen4ServeOpts, out: anytype) !void {
     const q4_full_kv_est: u64 = @as(u64, q4_num_blocks_per_seq_est) * q4_kv_blk_bytes_est;
     const q4_non_kv_est: u64 = q4_est_full.per_slot_bytes -| q4_full_kv_est;
     const fixed_overflow_state: u64 = if (q4_stream_sizing) |ss| ss.vram_bytes +| q4_non_kv_est else q4_est_full.per_slot_bytes;
-    const fixed_overhead = q4_est_full.scratch_bytes +| fixed_overflow_state;
+    const fixed_overhead = @max(q4_est_full.scratch_bytes, q4_target_scratch) +| fixed_overflow_state;
     const min_moe_pool: u64 = @max(@as(u64, 512 * 1024 * 1024), min_moe_pool_bytes);
     const full_threshold = q4_est_full.weights_bytes +| fixed_overhead;
     const moe_threshold = off_weights +| fixed_overhead +| min_moe_pool;
@@ -1295,10 +1325,16 @@ pub fn runQwen4ServeOrLoopback(opts: Qwen4ServeOpts, out: anytype) !void {
         full_threshold;
     const q4_avail_vram = computeMinAvailVram(c.io, c.allocator, c.topo, @intCast(c.tp_world), c.gpu_mem_util, wait_target);
     const per_rank_ram_mb = perRankRamBudgetMb(c.ram_budget_mb, c.tp_world);
+    const q4_auto_pool_pct: u64 = if (std.c.getenv("HIX2_QWEN4_AUTO_POOL_PCT")) |raw|
+        std.math.clamp(std.fmt.parseInt(u64, std.mem.sliceTo(raw, 0), 10) catch 85, 25, 95)
+    else if (q4_stream_sizing != null)
+        85
+    else
+        60;
     const offload_plan = if (explicit_moe_mb) |mb|
         resolveExplicitMoeOffload(q4_avail_vram, q4_est_full.weights_bytes, off_weights, fixed_overhead, per_rank_ram_mb, mb)
     else
-        resolveAutoOffloadEx(q4_avail_vram, q4_est_full.weights_bytes, off_weights, fixed_overhead, per_rank_ram_mb, min_moe_pool);
+        resolveAutoOffloadExWithPct(q4_avail_vram, q4_est_full.weights_bytes, off_weights, fixed_overhead, per_rank_ram_mb, min_moe_pool, q4_auto_pool_pct);
     if (!offload_plan.can_fit) {
         try out.print(
             "Error: insufficient VRAM for Qwen4 context={d} tp={d} (need >= {d} MiB/GPU, budget={d} MiB at util={d:.2}); pass --max-seq-len <n>\n",
@@ -1353,7 +1389,6 @@ pub fn runQwen4ServeOrLoopback(opts: Qwen4ServeOpts, out: anytype) !void {
         off_weights + @as(u64, offload_plan.moe_offload_vram_mb) * 1024 * 1024
     else
         q4_est_full.weights_bytes;
-    const q4_target_scratch: u64 = q4_base_scratch + @as(u64, q4_target_chunk) * q4_per_tok_scratch;
     const q4_fixed = q4_weights_active + q4_target_scratch;
     const q4_num_blocks_per_seq: usize = q4_num_blocks_per_seq_est;
     const q4_kv_blk_bytes: u64 = q4_kv_blk_bytes_est;
@@ -1379,13 +1414,22 @@ pub fn runQwen4ServeOrLoopback(opts: Qwen4ServeOpts, out: anytype) !void {
     else
         @as(u64, q4_max_seqs) * q4_est_full.per_slot_bytes;
     const q4_rem_vram: u64 = q4_avail_vram -| (q4_weights_active + q4_min_state_est);
-    const q4_chunk: u32 = selectQwen4PrefillChunk(
-        q4_cu_count,
-        c.tp_world,
-        q4_rem_vram,
-        q4_base_scratch,
-        q4_per_tok_scratch,
-    );
+    const q4_chunk: u32 = if (q4_chunk_env > 0)
+        @min(q4_chunk_env, selectQwen4PrefillChunk(
+            q4_eff_cu_count,
+            c.tp_world,
+            q4_rem_vram,
+            q4_base_scratch,
+            q4_per_tok_scratch,
+        ) * 2)
+    else
+        selectQwen4PrefillChunk(
+            q4_eff_cu_count,
+            c.tp_world,
+            q4_rem_vram,
+            q4_base_scratch,
+            q4_per_tok_scratch,
+        );
     const q4_actual_scratch: u64 = q4_base_scratch + @as(u64, q4_chunk) * q4_per_tok_scratch;
     const q4_snap_reserve: u64 = if (q4_max_seq >= 16_384) q4_est_full.snapshot_slot_bytes else 0;
     const q4_kv_blocks_per_layer: usize = if (q4_stream_sizing) |ss|
@@ -1415,12 +1459,15 @@ pub fn runQwen4ServeOrLoopback(opts: Qwen4ServeOpts, out: anytype) !void {
             },
         );
     }
-    const q4_vram_snaps: usize = computeQwen4VramSnapshots(
-        q4_avail_vram,
-        q4_weights_active +| q4_state_vram_used +| q4_actual_scratch,
-        q4_est_full.snapshot_slot_bytes,
-        16,
-    );
+    const q4_vram_snaps: usize = if (offload_plan.moe_offload_vram_mb > 0 and q4_stream_sizing != null)
+        0
+    else
+        computeQwen4VramSnapshots(
+            q4_avail_vram,
+            q4_weights_active +| q4_state_vram_used +| q4_actual_scratch,
+            q4_est_full.snapshot_slot_bytes,
+            16,
+        );
     var q4_eng = try qwen4_runner.Qwen4Engine.initFromPackTp(c.allocator, c.io, c.device, c.q, opts.sig, c.hsaco_dir, c.mem_kind, pfp, .{
         .max_seq_len = q4_max_seq,
         .max_chunk = q4_chunk,
@@ -1442,6 +1489,7 @@ pub fn runQwen4ServeOrLoopback(opts: Qwen4ServeOpts, out: anytype) !void {
         .moe_offload_disk_path = if (offload_plan.moe_offload_vram_mb > 0) spill.moe_path else null,
         .moe_lookahead = true,
         .moe_cpu_cold = if (std.c.getenv("HIX2_MOE_CPU_COLD")) |raw| !std.mem.eql(u8, std.mem.sliceTo(raw, 0), "0") else true,
+        .no_vision = c.no_vision,
         .enable_graphs = true,
         .enforce_zero_eager_decode = true,
         .enable_megakernel = true,
@@ -1524,7 +1572,7 @@ pub const Lfm3ServeOpts = struct {
 
 pub fn runLfm3Serve(opts: Lfm3ServeOpts, out: anytype) !void {
     const c = opts.common;
-    try rejectMistral5OnlyServeOpts(c.no_vision, c.mtp_steps_explicit, out);
+    try rejectMistral5OnlyServeOpts(false, c.mtp_steps_explicit, out);
     const pfp = c.pack_file_path orelse {
         try out.print("Error: lfm3_omni serving requires --model <dir|repo|pack>\n", .{});
         return error.InvalidArgs;
@@ -1548,6 +1596,7 @@ pub fn runLfm3Serve(opts: Lfm3ServeOpts, out: anytype) !void {
         .max_chunk = 256,
         .max_active_seqs = std.math.clamp(c.max_active_seqs, 1, lfm3_engine.max_batch_slots),
         .served_model_name = c.served_model_name,
+        .vision = !c.no_vision,
         .enforce_zero_eager_decode = true,
         .steer_file = c.steer_file,
         .steer_alpha = c.steer_alpha,
@@ -2213,9 +2262,10 @@ pub const Inkling2ServeOpts = struct {
 
 pub fn runInkling2ServeOrLoopback(opts: Inkling2ServeOpts, out: anytype) !void {
     const c = opts.common;
-    try rejectMistral5OnlyServeOpts(c.no_vision, c.mtp_steps_explicit, out);
+    try rejectMistral5OnlyServeOpts(false, c.mtp_steps_explicit, out);
     try rejectQwen4OnlyServeOpts(c.steer_file, c.moe_topk, c.moe_token_alpha_explicit, out);
     var pack_payload_bytes: u64 = 0;
+    var pack_vis_bytes: u64 = 0;
     var pack_hi2_bytes: u64 = 0;
     var pack_dense_i8_bytes: u64 = 0;
     var pack_has_dspark = false;
@@ -2227,6 +2277,9 @@ pub fn runInkling2ServeOrLoopback(opts: Inkling2ServeOpts, out: anytype) !void {
         pack_has_dspark = (stream.header.meta.flags & 2) != 0;
         pack_is_single_copy = (stream.header.meta.flags & hix2pack.PACK_FLAG_SINGLE_COPY_MOE) != 0;
         for (stream.entries) |ent| {
+            if (std.mem.startsWith(u8, ent.name, "vis.")) {
+                pack_vis_bytes += ent.byte_len;
+            }
             if (std.mem.endsWith(u8, ent.name, ".hi2blob")) {
                 pack_hi2_bytes += ent.byte_len;
             } else if (!std.mem.startsWith(u8, ent.name, "vis.") and !std.mem.startsWith(u8, ent.name, "mtp.")) {
@@ -2258,6 +2311,10 @@ pub fn runInkling2ServeOrLoopback(opts: Inkling2ServeOpts, out: anytype) !void {
             }
         }
     }
+    if (c.no_vision) {
+        pack_payload_bytes -|= pack_vis_bytes;
+    }
+    const vis_cells_budget: ?usize = if (c.no_vision) 0 else null;
     const active_gpus = @min(@as(usize, c.topo.num_gpus), c.topo.gpus.len);
     var min_vram_bytes: u64 = if (active_gpus > 0) c.topo.gpus[0].vram_bytes else 0;
     for (c.topo.gpus[0..active_gpus]) |g| {
@@ -2281,7 +2338,7 @@ pub fn runInkling2ServeOrLoopback(opts: Inkling2ServeOpts, out: anytype) !void {
         0;
     const full_weights_per_rank = (effective_full_pack + w64 - 1) / w64 + dense_est;
     const offloaded_per_rank = ((pack_payload_bytes -| pack_hi2_bytes) + w64 - 1) / w64 + dense_est;
-    const min_runtime_and_kv: u64 = computeInkling2RuntimeHeadroom(c.active_model_cfg, opts.kv_cache_mode, c.tp_world, c.max_active_seqs, null) + 256 * 1024 * 1024;
+    const min_runtime_and_kv: u64 = computeInkling2RuntimeHeadroom(c.active_model_cfg, opts.kv_cache_mode, c.tp_world, c.max_active_seqs, vis_cells_budget) + 256 * 1024 * 1024;
     if (c.ram_budget_mb > 0 and c.ram_budget_mb < c.tp_world) {
         try out.print("Error: --ram-budget-mb ({d}) must be >= TP world size ({d})\n", .{ c.ram_budget_mb, c.tp_world });
         return error.InvalidArgs;
@@ -2377,7 +2434,7 @@ pub fn runInkling2ServeOrLoopback(opts: Inkling2ServeOpts, out: anytype) !void {
     const ink_full_visits: u64 = @max(@as(u64, 1), @as(u64, ink_mc.fullAttnVisits()));
     const ink_kv_bytes: u64 = @as(u64, sizing.blocks_per_visit) * ink_full_visits *
         @as(u64, kv_conv_pager.bytesPerBlock(opts.kv_cache_mode, @intCast(ink_nkv_loc), ink_mc.head_dim, kv_conv_pager.BLOCK_SIZE));
-    const ink_rem_vram: u64 = avail_budget -| (ink_weights_active + ink_kv_bytes + computeInkling2RuntimeHeadroom(ink_mc, opts.kv_cache_mode, c.tp_world, c.max_active_seqs, null));
+    const ink_rem_vram: u64 = avail_budget -| (ink_weights_active + ink_kv_bytes + computeInkling2RuntimeHeadroom(ink_mc, opts.kv_cache_mode, c.tp_world, c.max_active_seqs, vis_cells_budget));
     const ink_inter_loc: u64 = @max(@as(u64, 1), @as(u64, ink_mc.intermediate_size) / w64);
     const ink_per_tok_scratch: u64 = @as(u64, ink_mc.hidden_size) * 16 +
         @as(u64, ink_mc.num_experts_per_tok) * (ink_inter_loc * 4 + @as(u64, ink_mc.hidden_size) * 4) +
@@ -2411,6 +2468,7 @@ pub fn runInkling2ServeOrLoopback(opts: Inkling2ServeOpts, out: anytype) !void {
         .moe_offload_ram_mb = offload_plan.moe_offload_ram_mb,
         .moe_offload_disk_path = if (offload_plan.moe_offload_vram_mb > 0) spill.moe_path else null,
         .moe_lookahead = true,
+        .no_vision = c.no_vision,
         .image_token_id = resolved_image_tok_id,
     };
     var eng = if (c.tp_world > 1)

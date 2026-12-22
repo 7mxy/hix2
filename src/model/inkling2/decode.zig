@@ -378,9 +378,17 @@ pub const MegaModel = struct {
     expert_pager: ?inkling2_expert_pager.Inkling2ExpertPager = null,
     moe_lookahead: bool = true,
     host_rids: []u32 = &.{},
+    host_wave_rids: []u32 = &.{},
     host_pred_rids: []u32 = &.{},
     host_pred_uniq: []u32 = &.{},
     host_uniq_eids: []u32 = &.{},
+
+    pub fn ensureWaveRids(self: *MegaModel, rids_len: usize) ![]u32 {
+        if (rids_len > self.host_wave_rids.len) {
+            self.host_wave_rids = try self.allocator.realloc(self.host_wave_rids, rids_len);
+        }
+        return self.host_wave_rids[0..rids_len];
+    }
 
     fn initExpertPagerHostScratch(self: *MegaModel, n_exp: usize) !void {
         const max_rids: usize = 2048 * @as(usize, cfg.num_experts_per_tok);
@@ -388,6 +396,11 @@ pub const MegaModel = struct {
         errdefer {
             self.allocator.free(self.host_rids);
             self.host_rids = &.{};
+        }
+        self.host_wave_rids = try self.allocator.alloc(u32, max_rids);
+        errdefer {
+            self.allocator.free(self.host_wave_rids);
+            self.host_wave_rids = &.{};
         }
         self.host_pred_rids = try self.allocator.alloc(u32, cfg.num_experts_per_tok);
         errdefer {
@@ -2162,6 +2175,7 @@ pub const MegaModel = struct {
         if (self.host_uniq_eids.len > 0) self.allocator.free(self.host_uniq_eids);
         if (self.host_pred_uniq.len > 0) self.allocator.free(self.host_pred_uniq);
         if (self.host_pred_rids.len > 0) self.allocator.free(self.host_pred_rids);
+        if (self.host_wave_rids.len > 0) self.allocator.free(self.host_wave_rids);
         if (self.host_rids.len > 0) self.allocator.free(self.host_rids);
         if (self.expert_pager) |*ep| {
             ep.deinit();

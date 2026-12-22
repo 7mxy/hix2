@@ -754,14 +754,53 @@ fn runGrayNv12Check(c: Ctx, vk: vision_mod.Kernels, y_va: u64, uv_va: u64, width
 
 fn testLfm3VcnAndVisionPrep(c: Ctx, io: std.Io, hsaco_dir: []const u8, topo: hal.TopologyInfo, out: anytype) !void {
     const vk = try vision_mod.Kernels.load(c.allocator, io, c.device, hsaco_dir);
-    if (topo.backend == .cpu or topo.backend == .metal) {
+    var ran_vcn = false;
+    if (topo.backend != .cpu and topo.backend != .metal and topo.gpus[0].drm_render_minor != 0) {
+        if (vcn.VcnContext.openForRenderMinor(c.allocator, topo.gpus[0].drm_render_minor)) |vctx_val| {
+            var vctx = vctx_val;
+            defer vctx.deinit();
+            if (!vctx.hasHardwareJpeg()) {
+                try out.print("[SKIP] lfm3_vcn_vision_prep: hardware JPEG decode unavailable on renderD{d}\n", .{topo.gpus[0].drm_render_minor});
+            } else {
+                ran_vcn = true;
+                var pool = try vcn_pool.VcnVisionPool.init(c.device, 0);
+                defer pool.deinit(&vctx, c.q);
+
+                // 1. VCN 4:2:0 JPEG -> nv12_to_rgb (is_gray=0) -> resize_h -> resize_v_patchify vs CPU image_prep
+                {
+                    const m = c.arena.mark();
+                    defer c.arena.reset(m);
+                    const view = try vctx.submitJpegToSlot(&pool.vcn_slots[0], &vcn.TEST_JPEG_64X64);
+                    try vctx.waitSlot(&pool.vcn_slots[0]);
+                    const kfd_buf = try pool.ensureKfdImport(0, view);
+                    try runNv12ResizeAndPatchifyCheck(c, vk, kfd_buf.va, kfd_buf.va + view.uv_offset, view.width, view.height, view.y_pitch, view.uv_pitch, view.is_gray, out);
+                }
+
+                // 2. VCN Grayscale JPEG -> nv12_to_rgb (is_gray=1)
+                {
+                    const m = c.arena.mark();
+                    defer c.arena.reset(m);
+                    const view = try vctx.submitJpegToSlot(&pool.vcn_slots[1], &vcn.TEST_JPEG_GRAY_64X64);
+                    try vctx.waitSlot(&pool.vcn_slots[1]);
+                    if (!view.is_gray) return error.VerificationFailed;
+                    const kfd_buf = try pool.ensureKfdImport(1, view);
+                    try runGrayNv12Check(c, vk, kfd_buf.va, kfd_buf.va, view.width, view.height, view.y_pitch, view.uv_pitch, out);
+                }
+            }
+        } else |err| {
+            try out.print("[SKIP] lfm3_vcn_vision_prep: VCN open unavailable ({s})\n", .{@errorName(err)});
+        }
+    }
+    if (!ran_vcn) {
         const m = c.arena.mark();
         defer c.arena.reset(m);
         const w: u32 = 64;
         const h: u32 = 64;
         var y_plane: [w * h]u8 = undefined;
         var uv_plane: [(w * h) / 2]u8 = undefined;
-        for (0..w * h) |i| y_plane[i] = @truncate((i * 7 + 32) & 0xFF);
+        for (0..h) |ry| {
+            for (0..w) |rx| y_plane[ry * w + rx] = @intCast(32 + ry * 2 + rx);
+        }
         for (0..uv_plane.len) |i| uv_plane[i] = if ((i & 1) == 0) 96 else 160;
         const y_d = try c.arena.allocUpload(c.device, &y_plane, 256);
         const uv_d = try c.arena.allocUpload(c.device, &uv_plane, 256);
@@ -770,36 +809,6 @@ fn testLfm3VcnAndVisionPrep(c: Ctx, io: std.Io, hsaco_dir: []const u8, topo: hal
         var y_gray: [w * h]u8 = @splat(200);
         const y_gray_d = try c.arena.allocUpload(c.device, &y_gray, 256);
         try runGrayNv12Check(c, vk, y_gray_d.va, y_gray_d.va, w, h, w, w, out);
-    } else {
-        var vctx = try vcn.VcnContext.openForRenderMinor(c.allocator, topo.gpus[0].drm_render_minor);
-        defer vctx.deinit();
-        if (!vctx.hasHardwareJpeg()) {
-            try out.print("[FAIL] lfm3_vcn_vision_prep: hardware JPEG decode unavailable on renderD{d}\n", .{topo.gpus[0].drm_render_minor});
-            return error.VerificationFailed;
-        }
-        var pool = try vcn_pool.VcnVisionPool.init(c.device, 0);
-        defer pool.deinit(&vctx, c.q);
-
-        // 1. VCN 4:2:0 JPEG -> nv12_to_rgb (is_gray=0) -> resize_h -> resize_v_patchify vs CPU image_prep
-        {
-            const m = c.arena.mark();
-            defer c.arena.reset(m);
-            const view = try vctx.submitJpegToSlot(&pool.vcn_slots[0], &vcn.TEST_JPEG_64X64);
-            try vctx.waitSlot(&pool.vcn_slots[0]);
-            const kfd_buf = try pool.ensureKfdImport(0, view);
-            try runNv12ResizeAndPatchifyCheck(c, vk, kfd_buf.va, kfd_buf.va + view.uv_offset, view.width, view.height, view.y_pitch, view.uv_pitch, view.is_gray, out);
-        }
-
-        // 2. VCN Grayscale JPEG -> nv12_to_rgb (is_gray=1)
-        {
-            const m = c.arena.mark();
-            defer c.arena.reset(m);
-            const view = try vctx.submitJpegToSlot(&pool.vcn_slots[1], &vcn.TEST_JPEG_GRAY_64X64);
-            try vctx.waitSlot(&pool.vcn_slots[1]);
-            if (!view.is_gray) return error.VerificationFailed;
-            const kfd_buf = try pool.ensureKfdImport(1, view);
-            try runGrayNv12Check(c, vk, kfd_buf.va, kfd_buf.va, view.width, view.height, view.y_pitch, view.uv_pitch, out);
-        }
     }
 
     // 3. Vision tower kernels: vconv_f16 + vqk_prep_f16 + vattn_f16 on 4x4 grid

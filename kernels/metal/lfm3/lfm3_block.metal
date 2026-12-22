@@ -244,8 +244,9 @@ kernel void hix2_lfm3_short_conv_f16(
     }
 }
 
-static inline int32_t lfm3_slot(device const int32_t* block_table, uint32_t pos, uint32_t page_size) {
-    return block_table[pos / page_size] * int32_t(page_size) + int32_t(pos % page_size);
+static inline int32_t lfm3_slot(device const int32_t* block_table, uint32_t pos, uint32_t page_size, uint32_t page_mask = 0u) {
+    const uint32_t pg = pos / page_size;
+    return block_table[page_mask ? (pg & page_mask) : pg] * int32_t(page_size) + int32_t(pos % page_size);
 }
 
 // grid=(M, n_q + 2*n_kv), block=(32)
@@ -273,7 +274,7 @@ kernel void hix2_lfm3_qk_prep_f16(
     const uint32_t hh = kind == 0u ? h : (kind == 1u ? h - a.n_q : h - a.n_q - a.n_kv);
     device const uint16_t* src = (kind == 0u ? q : (kind == 1u ? k : v)) +
         (uint64_t(t) * (kind == 0u ? a.n_q : a.n_kv) + hh) * a.head_dim;
-    const uint64_t blk_slot = uint64_t(lfm3_slot(block_table, pos, a.page_size));
+    const uint64_t blk_slot = uint64_t(lfm3_slot(block_table, pos, a.page_size, a.pad));
     const uint64_t slot = blk_slot * a.n_kv * a.head_dim + uint64_t(hh) * a.head_dim;
 
     if (kind == 2u) {
@@ -371,7 +372,7 @@ kernel void hix2_lfm3_attn_split_f16(
             const uint32_t key = i / cpr, ch = i % cpr;
             uint4 kv = uint4(0u), vv = uint4(0u);
             if (tile0 + key < c1) {
-                const uint64_t base = (uint64_t(lfm3_slot(block_table, tile0 + key, page_size)) * n_kv + kvh) * hd + ch * 8u;
+                const uint64_t base = (uint64_t(lfm3_slot(block_table, tile0 + key, page_size, a.pad)) * n_kv + kvh) * hd + ch * 8u;
                 kv = *reinterpret_cast<device const uint4*>(k_cache + base);
                 vv = *reinterpret_cast<device const uint4*>(v_cache + base);
             }
@@ -515,7 +516,7 @@ kernel void hix2_lfm3_attn_tiled_f16(
             const uint32_t kp = tile0 + key;
             uint4 kv = uint4(0u), vv = uint4(0u);
             if (kp <= kv_hi) {
-                const uint64_t base = (uint64_t(lfm3_slot(block_table, kp, page_size)) * n_kv + kvh) * kTHd + ch * 8u;
+                const uint64_t base = (uint64_t(lfm3_slot(block_table, kp, page_size, a.pad)) * n_kv + kvh) * kTHd + ch * 8u;
                 kv = *reinterpret_cast<device const uint4*>(k_cache + base);
                 vv = *reinterpret_cast<device const uint4*>(v_cache + base);
             }

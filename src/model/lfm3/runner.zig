@@ -81,6 +81,7 @@ pub const Kernels = struct {
     attn_tiled_split: ?hal.KernelDesc = null,
     spotlight_lse: ?hal.KernelDesc = null,
     spotlight_accum: ?hal.KernelDesc = null,
+    attn_tiled_fast: ?hal.KernelDesc = null,
     mlp_swiglu_gemm: ?hal.KernelDesc,
     decode_mega_b1: ?hal.KernelDesc,
     decode_mega_b4: ?hal.KernelDesc,
@@ -132,6 +133,8 @@ pub fn loadKernels(allocator: std.mem.Allocator, io: std.Io, device: hal.DeviceH
     const common = try loadModule(allocator, io, device, hsaco_dir, "common_ops");
     const gemm = try loadModule(allocator, io, device, hsaco_dir, "dense_gemm");
     const hi4 = loadOptionalModule(allocator, io, device, hsaco_dir, "hi4_gemm");
+    const tgt = device.gfxTarget(0);
+    const load_fast_attn = device.vtable.gpuInfo != null and tgt != hal.METAL_GFX_TARGET and tgt != hal.CPU_GFX_TARGET and tgt < 110000;
     return .{
         .embed_gather = try device.getKernel(blk, "hix2_lfm3_embed_gather_f16"),
         .rmsnorm = try device.getKernel(blk, "hix2_lfm3_rmsnorm_f16"),
@@ -145,6 +148,7 @@ pub fn loadKernels(allocator: std.mem.Allocator, io: std.Io, device: hal.DeviceH
         .attn_tiled_split = try loadOptionalGpuKernel(device, blk, "hix2_lfm3_attn_tiled_split_f16"),
         .spotlight_lse = try loadOptionalGpuKernel(device, blk, "hix2_lfm3_spotlight_lse_f16"),
         .spotlight_accum = try loadOptionalGpuKernel(device, blk, "hix2_lfm3_spotlight_accum_f16"),
+        .attn_tiled_fast = if (load_fast_attn) try loadOptionalGpuKernel(device, blk, "hix2_lfm3_attn_tiled_fast_f16") else null,
         .mlp_swiglu_gemm = try loadOptionalGpuKernel(device, blk, "hix2_lfm3_mlp_swiglu_gemm_64x64"),
         .decode_mega_b1 = try loadOptionalGpuKernel(device, blk, "hix2_lfm3_decode_mega_b1_f16"),
         .decode_mega_b4 = try loadOptionalGpuKernel(device, blk, "hix2_lfm3_decode_mega_b4_f16"),
@@ -232,6 +236,10 @@ fn launchAttnImpl(
             try device.submitKernelEx(q, k.attn_tiled_split.?, .{ (a.m_tokens + bq - 1) / bq, a.n_kv, a.n_splits }, .{ 128, 1, 1 }, 0, std.mem.asBytes(&a), null, lfm3_pipe);
             if (graph_opt) |g| try g.recordPatch(0, @offsetOf(abi.Hix2Lfm3AttnArgs, "start_pos"), .pos_u32);
             try device.submitKernelEx(q, k.attn_combine, .{ a.m_tokens, a.n_q, 1 }, .{ 32, 1, 1 }, 0, std.mem.asBytes(&a), sig, opts);
+        } else if (group == 4 and k.attn_tiled_fast != null) {
+            const fast_bq: u32 = 8;
+            try device.submitKernelEx(q, k.attn_tiled_fast.?, .{ (a.m_tokens + fast_bq - 1) / fast_bq, a.n_kv, 1 }, .{ 128, 1, 1 }, 0, std.mem.asBytes(&a), sig, opts);
+            if (graph_opt) |g| try g.recordPatch(0, @offsetOf(abi.Hix2Lfm3AttnArgs, "start_pos"), .pos_u32);
         } else {
             try device.submitKernelEx(q, k.attn_tiled, .{ (a.m_tokens + bq - 1) / bq, a.n_kv, 1 }, .{ 128, 1, 1 }, 0, std.mem.asBytes(&a), sig, opts);
             if (graph_opt) |g| try g.recordPatch(0, @offsetOf(abi.Hix2Lfm3AttnArgs, "start_pos"), .pos_u32);
@@ -467,12 +475,17 @@ pub const page_size: u32 = 256;
 
 /// Per-sequence state: conv ring buffers and paged K/V (identity block table) for one sequence of up to `max_ctx` tokens.
 pub const SeqState = struct {
+    /// Sliding-window attention uses a power-of-2 ring of pages (`16 * 256 = 4096 >= 16 * 256`-token window) so
+    /// long-context allocations stay O(1) across `.sliding_attn` layers while `max_ctx <= 4096` stays linear.
+    pub const swa_ring_pages: usize = 16;
+
     /// All conv rings, contiguous (`conv_bytes`), so one copy snapshots/restores the whole recurrent state.
     conv_all: arena_mod.VramSlice,
     conv: [C.layers]arena_mod.VramSlice,
     k_cache: [C.layers]u64,
     v_cache: [C.layers]u64,
     block_table: u64,
+    swa_page_mask: u32 = 0,
 
     pub const conv_ring_bytes: usize = @as(usize, C.hidden) * (C.conv_k - 1) * 2;
     pub const conv_bytes: usize = blk: {
@@ -482,6 +495,17 @@ pub const SeqState = struct {
     };
     comptime {
         std.debug.assert(conv_ring_bytes % 256 == 0);
+        std.debug.assert(std.math.isPowerOfTwo(swa_ring_pages));
+        std.debug.assert(swa_ring_pages * page_size >= C.sliding_window * 2);
+    }
+
+    pub fn layerPages(max_ctx: u32, kd: @TypeOf(C.kinds[0])) usize {
+        const n_pages: usize = (max_ctx + page_size - 1) / page_size;
+        return switch (kd) {
+            .conv => 0,
+            .full_attn => n_pages,
+            .sliding_attn => @min(n_pages, swa_ring_pages),
+        };
     }
 
     /// K/V bytes of the first `tokens` positions of one attention layer (identity block table => contiguous).
@@ -491,19 +515,22 @@ pub const SeqState = struct {
 
     pub fn bytes(max_ctx: u32) usize {
         const n_pages: usize = (max_ctx + page_size - 1) / page_size;
-        const kv = n_pages * page_size * @as(usize, C.n_kv) * C.head_dim * 2;
         var total: usize = n_pages * 4 + 256 + conv_bytes + 256;
-        for (C.kinds) |kd| total += switch (kd) {
-            .conv => 0,
-            .full_attn, .sliding_attn => 2 * (kv + 256),
-        };
+        for (C.kinds) |kd| {
+            const lp = layerPages(max_ctx, kd);
+            if (lp == 0) continue;
+            const kv = lp * page_size * @as(usize, C.n_kv) * C.head_dim * 2;
+            total += 2 * (kv + 256);
+        }
         return total;
     }
 
     pub fn init(allocator: std.mem.Allocator, device: hal.DeviceHAL, arena: *arena_mod.VramArena, max_ctx: u32) !SeqState {
         var st: SeqState = undefined;
         const n_pages: usize = (max_ctx + page_size - 1) / page_size;
-        const kv_bytes = n_pages * page_size * @as(usize, C.n_kv) * C.head_dim * 2;
+        const full_kv_bytes = layerPages(max_ctx, .full_attn) * page_size * @as(usize, C.n_kv) * C.head_dim * 2;
+        const swa_kv_bytes = layerPages(max_ctx, .sliding_attn) * page_size * @as(usize, C.n_kv) * C.head_dim * 2;
+        st.swa_page_mask = if (n_pages > swa_ring_pages) @intCast(swa_ring_pages - 1) else 0;
         st.conv_all = try arena.alloc(conv_bytes, 256);
         var conv_off: usize = 0;
         for (0..C.layers) |i| {
@@ -515,9 +542,13 @@ pub const SeqState = struct {
                     st.conv[i] = .{ .va = st.conv_all.va + conv_off, .offset = st.conv_all.offset + conv_off, .size = conv_ring_bytes };
                     conv_off += conv_ring_bytes;
                 },
-                .full_attn, .sliding_attn => {
-                    st.k_cache[i] = (try arena.alloc(kv_bytes, 256)).va;
-                    st.v_cache[i] = (try arena.alloc(kv_bytes, 256)).va;
+                .full_attn => {
+                    st.k_cache[i] = (try arena.alloc(full_kv_bytes, 256)).va;
+                    st.v_cache[i] = (try arena.alloc(full_kv_bytes, 256)).va;
+                },
+                .sliding_attn => {
+                    st.k_cache[i] = (try arena.alloc(swa_kv_bytes, 256)).va;
+                    st.v_cache[i] = (try arena.alloc(swa_kv_bytes, 256)).va;
                 },
             }
         }
@@ -894,7 +925,7 @@ pub const Runner = struct {
                             .page_size = page_size,
                             .max_attn_splits = max_sp,
                             .eps = C.eps,
-                            .pad = 0,
+                            .pad = @intCast(SeqState.swa_ring_pages - 1),
                         };
                     }
                 }.f;
@@ -1345,7 +1376,7 @@ pub const Runner = struct {
                 .eps = C.eps,
                 .desc_va = self.desc_va,
                 .layer = @intCast(li),
-                .pad = 0,
+                .pad = if (sliding) @intCast(SeqState.swa_ring_pages - 1) else 0,
             };
             try self.submit(self.k.qk_prep, .{ n, C.n_q + 2 * C.n_kv, 1 }, .{ 32, 1, 1 }, &pa);
             const span = if (sliding) @min(self.batch_max_ctx, C.sliding_window) else self.batch_max_ctx;
@@ -1368,7 +1399,7 @@ pub const Runner = struct {
                 .partial_va = if (n_splits == 1) 0 else self.attn_partial,
                 .desc_va = self.desc_va,
                 .layer = @intCast(li),
-                .pad = 0,
+                .pad = if (sliding) @intCast(SeqState.swa_ring_pages - 1) else 0,
             };
             const group = C.n_q / C.n_kv;
             try self.submit(self.k.attn_split, .{ aa.n_splits, C.n_kv, n }, .{ 32 * group, 1, 1 }, &aa);
@@ -1398,7 +1429,7 @@ pub const Runner = struct {
                 .eps = C.eps,
                 .desc_va = 0,
                 .layer = 0,
-                .pad = 0,
+                .pad = if (sliding) r.st.swa_page_mask else 0,
             };
             try self.submit(self.k.qk_prep, .{ r.rows, C.n_q + 2 * C.n_kv, 1 }, .{ 32, 1, 1 }, &pa);
             if (self.active_graph) |g| try g.recordPatch(0, @offsetOf(abi.Hix2Lfm3QkPrepArgs, "start_pos"), .pos_u32);
@@ -1420,7 +1451,7 @@ pub const Runner = struct {
                 .partial_va = self.attn_partial,
                 .desc_va = 0,
                 .layer = 0,
-                .pad = 0,
+                .pad = if (sliding) r.st.swa_page_mask else 0,
             };
             try launchAttnImpl(self.device, self.q, self.k, aa, null, lfm3_pipe, self.active_graph);
             if (self.spotlight) |sp| {
@@ -1480,7 +1511,9 @@ pub const Runner = struct {
     fn mlp(self: *Runner, li: usize, h: u64, m: u32, normed_in: bool, next_norm: u64) !void {
         const l = &self.w.layers[li];
         if (!normed_in) try self.rms(h, l.ffn_norm, 0, self.n, m);
-        if (!self.w.has_hi4 and self.device.gfxTarget(self.q.dev_idx) != hal.METAL_GFX_TARGET and self.k.mlp_swiglu_gemm != null and m >= gemm_min_m and m <= 512 and !a8SimEnabled()) {
+        const gfx_tgt = self.device.gfxTarget(self.q.dev_idx);
+        const is_rdna1 = gfx_tgt >= 100100 and gfx_tgt < 100300;
+        if (!self.w.has_hi4 and !is_rdna1 and gfx_tgt != hal.METAL_GFX_TARGET and self.k.mlp_swiglu_gemm != null and m >= gemm_min_m and m <= 512 and !a8SimEnabled()) {
             const ntm = (m + 63) / 64;
             const ntn = (C.inter + 63) / 64;
             const ga = abi.Hix2Lfm3MlpSwigluGemmArgs{
@@ -1644,6 +1677,9 @@ pub const Runner = struct {
         var has_decode_ref = false;
         for (refs) |r| {
             m += r.rows;
+            if ((!r.is_decode or r.rows > 1) and r.st.swa_page_mask != 0 and r.rows > maxSafeSwaChunk(r.start_pos)) {
+                return error.Unsupported;
+            }
             if (r.is_decode) has_decode_ref = true;
             if (r.rows != 1) {
                 all_decode = false;
@@ -1902,7 +1938,7 @@ pub const Runner = struct {
                         .eps = C.eps,
                         .desc_va = 0,
                         .layer = 0,
-                        .pad = 0,
+                        .pad = if (sliding) st.swa_page_mask else 0,
                     };
                     try self.device.submitKernel(self.q, self.k.qk_prep, .{ 1, C.n_q + 2 * C.n_kv, 1 }, .{ 32, 1, 1 }, 0, std.mem.asBytes(&pa), null);
                     qk_ms += try dt(self, t0);
@@ -1925,7 +1961,7 @@ pub const Runner = struct {
                         .partial_va = self.attn_partial,
                         .desc_va = 0,
                         .layer = 0,
-                        .pad = 0,
+                        .pad = if (sliding) st.swa_page_mask else 0,
                     };
                     try launchAttn(self.device, self.q, self.k, aa, null);
                     attn_ms += try dt(self, t0);
@@ -1965,7 +2001,20 @@ pub const Runner = struct {
 
     /// One sequence: tokens at `start_pos..start_pos+m`.
     pub fn forward(self: *Runner, st: *const SeqState, h: u64, m: u32, start_pos: u32, obs: ?Observer) !void {
-        try self.forwardBatch(&.{.{ .st = st, .start_pos = start_pos, .rows = m }}, h, obs);
+        if (st.swa_page_mask != 0 and m > maxSafeSwaChunk(start_pos)) {
+            var pos_cur = start_pos;
+            var left = m;
+            var h_cur = h;
+            while (left > 0) {
+                const step = @min(left, maxSafeSwaChunk(pos_cur));
+                try self.forwardBatch(&.{.{ .st = st, .start_pos = pos_cur, .rows = step, .is_decode = false }}, h_cur, obs);
+                h_cur += @as(u64, step) * C.hidden * 2;
+                pos_cur += step;
+                left -= step;
+            }
+            return;
+        }
+        try self.forwardBatch(&.{.{ .st = st, .start_pos = start_pos, .rows = m, .is_decode = (m == 1) }}, h, obs);
     }
 
     /// h[t,:] = embed[ids[t],:] for host token ids (device gather; `h` is [ids.len, hidden] f16).
@@ -2129,6 +2178,11 @@ pub const Runner = struct {
     }
 };
 
+fn maxSafeSwaChunk(start_pos: u32) u32 {
+    const swa_cap: u32 = @intCast(SeqState.swa_ring_pages * page_size);
+    return swa_cap - @min(start_pos, C.sliding_window);
+}
+
 const ZeroEagerChunk = struct {
     end: usize,
     rows: u32,
@@ -2179,4 +2233,58 @@ test "Lfm3 zero-eager mixed batch splitter isolates 1-row decode graphs and coal
         .{ .st = &dummy_st, .start_pos = 0, .rows = 4, .is_decode = false },
     };
     try std.testing.expectError(error.EagerDecodeForbidden, validateZeroEagerMixedRefs(&bad));
+}
+
+test "Lfm3 SeqState bounds sliding_attn KV allocations to the SWA ring window" {
+    try std.testing.expectEqual(@as(usize, 16), SeqState.layerPages(4096, .sliding_attn));
+    try std.testing.expectEqual(@as(usize, 16), SeqState.layerPages(262144, .sliding_attn));
+    try std.testing.expectEqual(@as(usize, 1024), SeqState.layerPages(262144, .full_attn));
+    try std.testing.expectEqual(@as(usize, 0), SeqState.layerPages(262144, .conv));
+
+    const b_262k = SeqState.bytes(262144);
+    // 6 full-attn layers (3072 MiB) + 5 sliding-attn layers (40 MiB) + conv/block_table << 3.5 GiB.
+    try std.testing.expect(b_262k < 3200 * 1024 * 1024);
+    try std.testing.expect(b_262k > 3072 * 1024 * 1024);
+}
+
+test "Lfm3 SWA chunking preserves prior sliding window across ring boundaries" {
+    const swa_cap: u32 = @intCast(SeqState.swa_ring_pages * page_size);
+    const mask: u32 = swa_cap - 1;
+    try std.testing.expectEqual(swa_cap, maxSafeSwaChunk(0));
+    try std.testing.expectEqual(swa_cap - C.sliding_window, maxSafeSwaChunk(4096));
+    try std.testing.expectEqual(swa_cap - C.sliding_window, maxSafeSwaChunk(256));
+
+    const cases = [_]struct { start_pos: u32, m: u32 }{
+        .{ .start_pos = 0, .m = 16384 },
+        .{ .start_pos = 4096, .m = 4096 },
+        .{ .start_pos = 3900, .m = 3900 },
+        .{ .start_pos = 256, .m = 4096 },
+    };
+    for (cases) |tc| {
+        var pos_cur = tc.start_pos;
+        var left = tc.m;
+        var chunks: usize = 0;
+        while (left > 0) {
+            const step = @min(left, maxSafeSwaChunk(pos_cur));
+            try std.testing.expect(step > 0);
+            var used: [SeqState.swa_ring_pages * page_size]bool = @splat(false);
+            const win_start = if (pos_cur > C.sliding_window) pos_cur - C.sliding_window else 0;
+            // Every newly written slot [pos_cur, pos_cur+step) must be distinct and
+            // must not overwrite any slot in the prior window [win_start, pos_cur).
+            var wp = pos_cur;
+            while (wp < pos_cur + step) : (wp += 1) {
+                const slot = wp & mask;
+                try std.testing.expect(!used[slot]);
+                used[slot] = true;
+            }
+            var rp = win_start;
+            while (rp < pos_cur) : (rp += 1) {
+                try std.testing.expect(!used[rp & mask]);
+            }
+            pos_cur += step;
+            left -= step;
+            chunks += 1;
+        }
+        if (tc.start_pos > 0 and tc.m == 4096) try std.testing.expect(chunks >= 2);
+    }
 }

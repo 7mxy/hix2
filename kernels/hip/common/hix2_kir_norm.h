@@ -337,14 +337,16 @@ __device__ __forceinline__ void kir_lfm3_qk_prep_head_w32(
     uint32_t head_dim,
     uint32_t rope_angles,
     float rope_theta,
-    float eps) {
+    float eps,
+    uint32_t page_mask = 0u) {
     using u32x4_t = uint32_t __attribute__((ext_vector_type(4)));
     const uint32_t kind = h < n_q ? 0u : (h < n_q + n_kv ? 1u : 2u);
     const uint32_t hh = kind == 0u ? h : (kind == 1u ? h - n_q : h - n_q - n_kv);
     G_CPTR(uint16_t) src = (kind == 0u ? q : (kind == 1u ? k : v)) +
         (static_cast<uint64_t>(sq) * (kind == 0u ? n_q : n_kv) + hh) * head_dim;
+    const uint32_t pg = pos / page_size;
     const uint64_t blk_slot = static_cast<uint64_t>(
-        block_table[pos / page_size] * static_cast<int32_t>(page_size) + static_cast<int32_t>(pos % page_size));
+        block_table[page_mask ? (pg & page_mask) : pg] * static_cast<int32_t>(page_size) + static_cast<int32_t>(pos % page_size));
     const uint64_t slot = blk_slot * n_kv * head_dim + static_cast<uint64_t>(hh) * head_dim;
 
     if (kind == 2u) {

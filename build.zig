@@ -786,7 +786,7 @@ fn buildAllHipModulesForArch(
         .{ .name = "hix2_kir_glp_project_bf16", .max_vgprs = "32", .forbid_insns = &.{"flat_load_|flat_store_"} },
     });
 
-    _ = buildHipHsacoModule(b, kir_exe, llvm_bin, rocm_path, gpu_arch, multi_arch, "kernels/hip/lfm3/lfm3_block.hip", "lfm3_block", isa_audit_step, &.{
+    const lfm3_block_base_specs = [_]KernelAuditSpec{
         .{ .name = "hix2_lfm3_embed_gather_f16", .max_vgprs = "24", .forbid_insns = &.{"flat_load_|flat_store_"} },
         .{ .name = "hix2_lfm3_rmsnorm_f16", .max_vgprs = "32", .forbid_insns = &.{"flat_load_|flat_store_"} },
         .{ .name = "hix2_lfm3_post_add_rmsnorm_f16", .max_vgprs = "64", .forbid_insns = &.{"flat_load_|flat_store_"} },
@@ -806,7 +806,14 @@ fn buildAllHipModulesForArch(
         .{ .name = "hix2_lfm3_decode_mega_batch_f16", .max_vgprs = "128", .forbid_insns = &.{"flat_load_|flat_store_"}, .require_insns = &.{DOT2_F16} },
         .{ .name = "hix2_lfm3_spotlight_lse_f16", .max_vgprs = "48", .forbid_insns = &.{"flat_load_|flat_store_"}, .require_insns = &.{DOT2_F16} },
         .{ .name = "hix2_lfm3_spotlight_accum_f16", .max_vgprs = "64", .forbid_insns = &.{"flat_load_|flat_store_"}, .require_insns = &.{DOT2_F16} },
-    });
+    };
+    const lfm3_block_specs: []const KernelAuditSpec = if (is_rdna3)
+        &lfm3_block_base_specs
+    else
+        &(lfm3_block_base_specs ++ [_]KernelAuditSpec{
+            .{ .name = "hix2_lfm3_attn_tiled_fast_f16", .max_vgprs = "208", .forbid_insns = &.{"flat_load_|flat_store_"}, .require_insns = &.{DOT2_F16} },
+        });
+    _ = buildHipHsacoModule(b, kir_exe, llvm_bin, rocm_path, gpu_arch, multi_arch, "kernels/hip/lfm3/lfm3_block.hip", "lfm3_block", isa_audit_step, lfm3_block_specs);
 
     _ = buildHipHsacoModule(b, kir_exe, llvm_bin, rocm_path, gpu_arch, multi_arch, "kernels/hip/glimmer/glimmer_ops.hip", "glimmer_ops", isa_audit_step, &.{
         .{ .name = "hix2_glimmer_rmsnorm_f16", .max_vgprs = "32", .forbid_insns = &.{"flat_load_|flat_store_"} },

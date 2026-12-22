@@ -1749,8 +1749,9 @@ pub const CpuHal = struct {
         }
     }
 
-    inline fn pagedSlot(bt: [*]const i32, pos: u32, page_size: u32) usize {
-        return @as(usize, @intCast(bt[pos / page_size])) * page_size + (pos % page_size);
+    inline fn pagedSlot(bt: [*]const i32, pos: u32, page_size: u32, page_mask: u32) usize {
+        const pg = pos / page_size;
+        return @as(usize, @intCast(bt[if (page_mask != 0) (pg & page_mask) else pg])) * page_size + (pos % page_size);
     }
 
     fn opLfm3QkPrep(self: *CpuHal, a: abi.Hix2Lfm3QkPrepArgs, m_tokens: u32) hal.Error!void {
@@ -1808,7 +1809,7 @@ pub const CpuHal = struct {
                     const hh: usize = if (kind == 0) h else if (kind == 1) h - c.a.n_q else h - c.a.n_q - c.a.n_kv;
                     const nh: usize = if (kind == 0) c.a.n_q else c.a.n_kv;
                     const src = (if (kind == 0) c.q else if (kind == 1) c.k else c.v) + (@as(usize, t) * nh + hh) * hd;
-                    const slot = (pagedSlot(bt, pos, c.a.page_size) * c.a.n_kv + hh) * hd;
+                    const slot = (pagedSlot(bt, pos, c.a.page_size, c.a.pad) * c.a.n_kv + hh) * hd;
 
                     if (kind == 2) {
                         @memcpy(vc_ptr[slot..][0..hd], src[0..hd]);
@@ -1846,6 +1847,7 @@ pub const CpuHal = struct {
         v_cache: [*]const u16,
         bt: [*]const i32,
         page_size: u32,
+        page_mask: u32,
         n_kv: usize,
         kvh: usize,
         hd: usize,
@@ -1865,7 +1867,7 @@ pub const CpuHal = struct {
             var tile_max: f32 = -std.math.inf(f32);
             for (0..tile_n) |ki| {
                 const p: u32 = tile_start + @as(u32, @intCast(ki));
-                const base = (pagedSlot(bt, p, page_size) * n_kv + kvh) * hd;
+                const base = (pagedSlot(bt, p, page_size, page_mask) * n_kv + kvh) * hd;
                 const sc = vt.dot_f16_f32(q_ptr, k_cache + base, hd) * scale;
                 scores[ki] = sc;
                 tile_max = @max(tile_max, sc);
@@ -1880,7 +1882,7 @@ pub const CpuHal = struct {
                 const p: u32 = tile_start + @as(u32, @intCast(ki));
                 const wt = @exp(scores[ki] - m_new);
                 l_sum += wt;
-                const base = (pagedSlot(bt, p, page_size) * n_kv + kvh) * hd;
+                const base = (pagedSlot(bt, p, page_size, page_mask) * n_kv + kvh) * hd;
                 vt.axpy_f16_to_f32(out_acc.ptr, v_cache + base, wt, hd);
             }
             m_max = m_new;
@@ -1952,6 +1954,7 @@ pub const CpuHal = struct {
                         vc,
                         bt,
                         c.a.page_size,
+                        c.a.pad,
                         n_kv,
                         kvh,
                         hd,
@@ -2066,6 +2069,7 @@ pub const CpuHal = struct {
                         c.vc,
                         c.bt,
                         c.a.page_size,
+                        c.a.pad,
                         n_kv,
                         kvh,
                         hd,
@@ -3826,4 +3830,15 @@ test "cpu_hal graph capture records submitCopyAsync and replays updated source b
     try dev.replayGraph(q, &g, &sig);
     try dev.waitSignal(q, &sig, 1_000_000);
     try std.testing.expectEqual(@as(u32, 0xAABBCCDD), dst_words[0]);
+}
+
+test "CpuHal pagedSlot wraps SWA ring pages when page_mask is non-zero" {
+    const bt = [_]i32{ 0, 1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 14, 15 };
+    try std.testing.expectEqual(@as(usize, 0), CpuHal.pagedSlot(&bt, 0, 256, 15));
+    try std.testing.expectEqual(@as(usize, 4095), CpuHal.pagedSlot(&bt, 4095, 256, 15));
+    try std.testing.expectEqual(@as(usize, 0), CpuHal.pagedSlot(&bt, 4096, 256, 15));
+    try std.testing.expectEqual(@as(usize, 261), CpuHal.pagedSlot(&bt, 4357, 256, 15));
+    // Linear addressing when page_mask == 0 uses full page index.
+    const bt_lin = [_]i32{ 0, 1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 14, 15, 16 };
+    try std.testing.expectEqual(@as(usize, 4096), CpuHal.pagedSlot(&bt_lin, 4096, 256, 0));
 }

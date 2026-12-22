@@ -644,6 +644,64 @@ pub fn shouldDropPageCache(pack_bytes: u64) bool {
 
 /// Streaming reader keeping `< 350 MiB` host RAM by reading individual `.hix2pack`
 /// entries via `io_uring` directly on demand instead of buffering all payload in RAM.
+fn verifyFdSha256(
+    allocator: std.mem.Allocator,
+    fd: linux.fd_t,
+    hdr: Hix2PackHeader,
+    meta_region_opt: ?[]const u8,
+    capture_entry: ?*const Hix2PackEntry,
+) !?[]u8 {
+    var captured: ?[]u8 = null;
+    errdefer if (captured) |c| allocator.free(c);
+    if (capture_entry) |ce| {
+        if (ce.data_offset > hdr.payload_bytes or ce.byte_len > hdr.payload_bytes - ce.data_offset) {
+            return error.InvalidPackLayout;
+        }
+        const cap_len = std.math.cast(usize, ce.byte_len) orelse return error.InvalidPackLayout;
+        captured = try allocator.alloc(u8, cap_len);
+    }
+
+    var hasher = std.crypto.hash.sha2.Sha256.init(.{});
+    if (meta_region_opt) |meta_region| {
+        hasher.update(meta_region);
+    } else {
+        const meta_region_len: usize = @intCast(hdr.payload_offset - hdr.toc_offset);
+        const meta_region = try allocator.alloc(u8, meta_region_len);
+        defer allocator.free(meta_region);
+        try preadExactFd(fd, meta_region, hdr.toc_offset);
+        hasher.update(meta_region);
+    }
+    const chunk_sz: usize = 16 * 1024 * 1024;
+    const buf = try allocator.alloc(u8, chunk_sz);
+    defer allocator.free(buf);
+    var rem: u64 = hdr.payload_bytes;
+    var off: u64 = hdr.payload_offset;
+    while (rem > 0) {
+        const take: usize = @intCast(@min(rem, @as(u64, chunk_sz)));
+        try preadExactFd(fd, buf[0..take], off);
+        hasher.update(buf[0..take]);
+        if (capture_entry) |ce| {
+            const payload_rel = off - hdr.payload_offset;
+            const cap_start = ce.data_offset;
+            const cap_end = ce.data_offset + ce.byte_len;
+            const ov_start = @max(cap_start, payload_rel);
+            const ov_end = @min(cap_end, payload_rel + take);
+            if (ov_start < ov_end) {
+                const src_off: usize = @intCast(ov_start - payload_rel);
+                const dst_off: usize = @intCast(ov_start - cap_start);
+                const len: usize = @intCast(ov_end - ov_start);
+                @memcpy(captured.?[dst_off..][0..len], buf[src_off..][0..len]);
+            }
+        }
+        off += take;
+        rem -= take;
+    }
+    var digest: [32]u8 = undefined;
+    hasher.final(&digest);
+    if (!std.mem.eql(u8, &digest, &hdr.sha256)) return error.ChecksumMismatch;
+    return captured;
+}
+
 pub const Hix2PackStream = struct {
     allocator: std.mem.Allocator,
     fd: linux.fd_t,
@@ -677,23 +735,7 @@ pub const Hix2PackStream = struct {
         try preadExactFd(fd, meta_region, hdr.toc_offset);
 
         if (verify_sha256) {
-            var hasher = std.crypto.hash.sha2.Sha256.init(.{});
-            hasher.update(meta_region);
-            const chunk_sz: usize = 16 * 1024 * 1024;
-            const buf = try allocator.alloc(u8, chunk_sz);
-            defer allocator.free(buf);
-            var rem: u64 = hdr.payload_bytes;
-            var off: u64 = hdr.payload_offset;
-            while (rem > 0) {
-                const take: usize = @intCast(@min(rem, @as(u64, chunk_sz)));
-                try preadExactFd(fd, buf[0..take], off);
-                hasher.update(buf[0..take]);
-                off += take;
-                rem -= take;
-            }
-            var digest: [32]u8 = undefined;
-            hasher.final(&digest);
-            if (!std.mem.eql(u8, &digest, &hdr.sha256)) return error.ChecksumMismatch;
+            _ = try verifyFdSha256(allocator, fd, hdr, meta_region, null);
         }
 
         var entries = try allocator.alloc(Hix2PackEntry, hdr.num_entries);
@@ -754,6 +796,11 @@ pub const Hix2PackStream = struct {
             .drop_page_cache = shouldDropPageCache(hdr.payload_offset +| hdr.payload_bytes),
             .lazy_ring = lazy_ring,
         };
+    }
+
+    pub fn readVerifiedEntryAlloc(self: *const Hix2PackStream, allocator: std.mem.Allocator, name: []const u8) ![]u8 {
+        const e = self.getEntry(name) orelse return error.MissingEntry;
+        return (try verifyFdSha256(allocator, self.fd, self.header, null, e)).?;
     }
 
     pub fn deinit(self: *Hix2PackStream) void {

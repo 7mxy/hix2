@@ -916,6 +916,7 @@ pub fn parseConfigJson(allocator: std.mem.Allocator, json_bytes: []const u8) !Mo
                         break;
                     } else if (std.mem.eql(u8, a.string, "Deepseek41ForCausalLM") or
                         std.mem.eql(u8, a.string, "Deepseek41ForConditionalGeneration") or
+                        std.mem.eql(u8, a.string, "DeepseekV41ForCausalLM") or
                         std.mem.eql(u8, a.string, "DeepseekV4ForCausalLM"))
                     {
                         detected_arch = .deepseek41;
@@ -1005,6 +1006,13 @@ pub fn parseConfigJson(allocator: std.mem.Allocator, json_bytes: []const u8) !Mo
                     quant_version = 1;
                 } else if (std.mem.eql(u8, qm.string, "mxfp8") or std.mem.eql(u8, qm.string, "fp8")) {
                     quant_format = .mxfp8;
+                    if (arch == .deepseek41) {
+                        if (qc.object.get("expert_dtype")) |expert_dtype| {
+                            if (expert_dtype == .string and std.mem.eql(u8, expert_dtype.string, "fp4")) {
+                                quant_format = .mxfp4_mxfp8;
+                            }
+                        }
+                    }
                     quant_version = 1;
                 } else if (std.mem.eql(u8, qm.string, "mxfp4_mxfp8") or std.mem.eql(u8, qm.string, "mixed_mxfp")) {
                     quant_format = .mxfp4_mxfp8;

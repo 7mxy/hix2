@@ -66,9 +66,122 @@ pub const TensorMeta = struct {
     }
 };
 
+/// Identity captured from the descriptor that backs a safetensors mapping.
+pub const FileIdentity = struct {
+    device_major: u32,
+    device_minor: u32,
+    inode: u64,
+    size: u64,
+    mtime_sec: i64,
+    mtime_nsec: u32,
+    ctime_sec: i64,
+    ctime_nsec: u32,
+
+    fn statAt(fd: linux.fd_t, path: [*:0]const u8, flags: u32) !FileIdentity {
+        var info: linux.Statx = undefined;
+        const rc = linux.statx(fd, path, flags, .{ .INO = true, .SIZE = true, .MTIME = true, .CTIME = true }, &info);
+        if (linux.errno(rc) != .SUCCESS or !info.mask.INO or !info.mask.SIZE or !info.mask.MTIME or !info.mask.CTIME) return error.StatFailed;
+        return .{
+            .device_major = info.dev_major,
+            .device_minor = info.dev_minor,
+            .inode = info.ino,
+            .size = info.size,
+            .mtime_sec = info.mtime.sec,
+            .mtime_nsec = info.mtime.nsec,
+            .ctime_sec = info.ctime.sec,
+            .ctime_nsec = info.ctime.nsec,
+        };
+    }
+
+    pub fn statPath(path: [*:0]const u8) !FileIdentity {
+        return statAt(linux.AT.FDCWD, path, 0);
+    }
+
+    pub fn statPathNoFollow(path: [*:0]const u8) !FileIdentity {
+        return statAt(linux.AT.FDCWD, path, linux.AT.SYMLINK_NOFOLLOW);
+    }
+
+    pub fn statAtNoFollow(dir_fd: linux.fd_t, path: [*:0]const u8) !FileIdentity {
+        return statAt(dir_fd, path, linux.AT.SYMLINK_NOFOLLOW);
+    }
+
+    pub fn statFd(fd: linux.fd_t) !FileIdentity {
+        return statAt(fd, "", linux.AT.EMPTY_PATH);
+    }
+
+    pub fn sameFileContent(self: FileIdentity, other: FileIdentity) bool {
+        return self.device_major == other.device_major and
+            self.device_minor == other.device_minor and
+            self.inode == other.inode and
+            self.size == other.size and
+            self.mtime_sec == other.mtime_sec and
+            self.mtime_nsec == other.mtime_nsec;
+    }
+
+    pub fn formatSlice(self: FileIdentity, buf: *[192]u8) ![]const u8 {
+        return std.fmt.bufPrint(buf, "{d}:{d}:{d}:{d}:{d}:{d}:{d}:{d}", .{
+            self.device_major, self.device_minor, self.inode,     self.size,
+            self.mtime_sec,    self.mtime_nsec,   self.ctime_sec, self.ctime_nsec,
+        });
+    }
+
+    pub fn parseIdentitySlice(s: []const u8) !FileIdentity {
+        var it = std.mem.splitScalar(u8, s, ':');
+        const dmaj = try std.fmt.parseInt(u32, it.next() orelse return error.InvalidFileIdentity, 10);
+        const dmin = try std.fmt.parseInt(u32, it.next() orelse return error.InvalidFileIdentity, 10);
+        const ino = try std.fmt.parseInt(u64, it.next() orelse return error.InvalidFileIdentity, 10);
+        const sz = try std.fmt.parseInt(u64, it.next() orelse return error.InvalidFileIdentity, 10);
+        const ms = try std.fmt.parseInt(i64, it.next() orelse return error.InvalidFileIdentity, 10);
+        const mn = try std.fmt.parseInt(u32, it.next() orelse return error.InvalidFileIdentity, 10);
+        const cs = try std.fmt.parseInt(i64, it.next() orelse return error.InvalidFileIdentity, 10);
+        const cn = try std.fmt.parseInt(u32, it.next() orelse return error.InvalidFileIdentity, 10);
+        if (it.next() != null) return error.InvalidFileIdentity;
+        return .{
+            .device_major = dmaj,
+            .device_minor = dmin,
+            .inode = ino,
+            .size = sz,
+            .mtime_sec = ms,
+            .mtime_nsec = mn,
+            .ctime_sec = cs,
+            .ctime_nsec = cn,
+        };
+    }
+};
+
+pub fn hashFdSha256(fd: linux.fd_t, expected_size: u64, buf: []u8) ![32]u8 {
+    std.debug.assert(buf.len > 0);
+    var h = std.crypto.hash.sha2.Sha256.init(.{});
+    var offset: u64 = 0;
+    while (offset < expected_size) {
+        const want: usize = @intCast(@min(@as(u64, buf.len), expected_size - offset));
+        const off = std.math.cast(linux.off_t, offset) orelse return error.ReadFailed;
+        const rc = linux.pread(fd, buf.ptr, want, off);
+        const err = linux.errno(rc);
+        if (err == .INTR) continue;
+        if (err != .SUCCESS) return error.ReadFailed;
+        const n: usize = @intCast(rc);
+        if (n == 0) return error.UnexpectedEof;
+        h.update(buf[0..n]);
+        offset += n;
+    }
+    var extra: [1]u8 = undefined;
+    while (true) {
+        const off = std.math.cast(linux.off_t, offset) orelse return error.ReadFailed;
+        const rc = linux.pread(fd, &extra, 1, off);
+        const err = linux.errno(rc);
+        if (err == .INTR) continue;
+        if (err != .SUCCESS) return error.ReadFailed;
+        if (rc != 0) return error.UnexpectedFileGrowth;
+        break;
+    }
+    return h.finalResult();
+}
+
 pub const SafetensorsFile = struct {
     allocator: std.mem.Allocator,
     mapped: ?[]align(4096) const u8,
+    identity: ?FileIdentity = null,
     raw_slice: []const u8,
     payload_start: usize,
     tensors: []TensorMeta,
@@ -85,9 +198,8 @@ pub const SafetensorsFile = struct {
         const fd: i32 = @intCast(open_rc);
         defer _ = linux.close(fd);
 
-        const size_rc = linux.lseek(fd, 0, linux.SEEK.END);
-        if (linux.errno(size_rc) != .SUCCESS) return error.SeekFailed;
-        const file_size: usize = @intCast(size_rc);
+        const identity = try FileIdentity.statAt(fd, "", linux.AT.EMPTY_PATH);
+        const file_size = std.math.cast(usize, identity.size) orelse return error.InvalidSafetensors;
         if (file_size < 8) return error.InvalidSafetensors;
 
         const map_rc = linux.mmap(
@@ -105,6 +217,7 @@ pub const SafetensorsFile = struct {
 
         var st = try parseSlice(allocator, mapped_slice);
         st.mapped = mapped_slice;
+        st.identity = identity;
         return st;
     }
 

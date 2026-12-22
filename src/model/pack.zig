@@ -8,6 +8,7 @@ const qwen4_pack = @import("qwen4/pack.zig");
 const qwen4_pack_gguf = @import("qwen4/pack_gguf.zig");
 const lfm3_pack = @import("lfm3/pack.zig");
 const mistral5_pack = @import("mistral5/pack.zig");
+const deepseek41_pack = @import("deepseek41/pack.zig");
 
 pub const ModelConfigs = struct {
     cfg_json: ?[]u8,
@@ -104,13 +105,12 @@ pub fn checkExistingPack(
     required_flags: u32,
     expected_src_id: ?*const [32]u8,
 ) ?hix2pack.Hix2PackHeader {
-    var pf = hix2pack.Hix2PackStream.open(allocator, path, false, expected_src_id != null) catch return null;
+    var pf = hix2pack.Hix2PackStream.open(allocator, path, false, false) catch return null;
     defer pf.deinit();
     if ((pf.header.meta.flags & required_flags) != required_flags) return null;
     if (expected_src_id) |exp_id| {
-        const got_id = pf.readEntryOptAlloc(allocator, "meta.source_id") catch return null;
-        defer if (got_id) |b| allocator.free(b);
-        const id_bytes = got_id orelse return null;
+        const id_bytes = pf.readVerifiedEntryAlloc(allocator, "meta.source_id") catch return null;
+        defer allocator.free(id_bytes);
         if (!std.mem.eql(u8, id_bytes, exp_id)) return null;
     }
     return pf.header;
@@ -202,10 +202,12 @@ pub fn packCheckpointAtomic(
         .qwen4_moe => qwen4_pack.packQwen4CheckpointAtomic(allocator, model_dir, out_pack_path, out),
         .lfm3_omni, .lfm3 => lfm3_pack.packLfm3CheckpointAtomic(allocator, model_dir, out_pack_path, out),
         .mistral5 => mistral5_pack.packMistral5CheckpointAtomic(allocator, model_dir, out_pack_path, out),
-        .deepseek41, .muse_glimmer => error.UnsupportedModelArchitecture,
+        .deepseek41 => deepseek41_pack.packDeepSeek41CheckpointAtomic(allocator, model_dir, out_pack_path, out),
+        .muse_glimmer => error.UnsupportedModelArchitecture,
     };
 }
 
 test {
     _ = qwen4_pack_gguf;
+    _ = deepseek41_pack;
 }

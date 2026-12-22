@@ -4,6 +4,7 @@ const hf_hub = @import("../loader/hf_hub.zig");
 const fitq = @import("../loader/fitq.zig");
 const gguf = @import("../loader/gguf.zig");
 const hix2pack = @import("../loader/hix2pack.zig");
+const st_loader = @import("../loader/safetensors.zig");
 const model_config = @import("../loader/model_config.zig");
 const model_pack = @import("../model/pack.zig");
 const qwen4_pack_gguf = @import("../model/qwen4/pack_gguf.zig");
@@ -143,22 +144,153 @@ fn defaultServedNameForPath(allocator: std.mem.Allocator, path: []const u8) ![]u
     return try allocator.dupe(u8, "inkling-2-mini");
 }
 
+const ArchivedShardExpectation = struct {
+    identity: st_loader.FileIdentity,
+    sha256: [32]u8,
+};
+
+fn parseArchivedShardAllowlist(
+    allocator: std.mem.Allocator,
+    archived_shards: []const u8,
+) !std.StringHashMap(ArchivedShardExpectation) {
+    var map = std.StringHashMap(ArchivedShardExpectation).init(allocator);
+    errdefer map.deinit();
+    var lines = std.mem.splitScalar(u8, archived_shards, '\n');
+    while (lines.next()) |line| {
+        if (line.len == 0) continue;
+        var fields = std.mem.splitScalar(u8, line, '\t');
+        const name = fields.next() orelse return error.CannotPruneWithoutValidPack;
+        const ident_str = fields.next() orelse return error.CannotPruneWithoutValidPack;
+        const hex_str = fields.next() orelse return error.CannotPruneWithoutValidPack;
+        if (fields.next() != null or name.len == 0 or hex_str.len != 64) {
+            return error.CannotPruneWithoutValidPack;
+        }
+        const ident = st_loader.FileIdentity.parseIdentitySlice(ident_str) catch return error.CannotPruneWithoutValidPack;
+        var sha256: [32]u8 = undefined;
+        _ = std.fmt.hexToBytes(&sha256, hex_str) catch return error.CannotPruneWithoutValidPack;
+        try map.put(name, .{ .identity = ident, .sha256 = sha256 });
+    }
+    return map;
+}
+
+var prune_stage_seq: std.atomic.Value(u32) = std.atomic.Value(u32).init(0);
+
+fn pruneShardWithExactIdentity(
+    allocator: std.mem.Allocator,
+    dir_fd: linux.fd_t,
+    name: []const u8,
+    expected: ArchivedShardExpectation,
+    hash_buf: []u8,
+) !?u64 {
+    const name_z = try allocator.allocSentinel(u8, name.len, 0);
+    defer allocator.free(name_z);
+    @memcpy(name_z, name);
+
+    const pre_id = st_loader.FileIdentity.statAtNoFollow(dir_fd, name_z.ptr) catch return null;
+    if (!std.meta.eql(pre_id, expected.identity)) return null;
+
+    const pid: u32 = @intCast(linux.getpid());
+    const seq = prune_stage_seq.fetchAdd(1, .monotonic);
+    const stage_z = try std.fmt.allocPrintSentinel(allocator, ".hix2_prune_stage.{d}.{d}", .{ pid, seq }, 0);
+    defer allocator.free(stage_z);
+
+    if (linux.errno(linux.renameat2(dir_fd, name_z.ptr, dir_fd, stage_z.ptr, .{ .NOREPLACE = true })) != .SUCCESS) {
+        return null;
+    }
+
+    const stage_fd_rc = linux.openat(dir_fd, stage_z.ptr, .{ .ACCMODE = .RDONLY, .NOFOLLOW = true, .CLOEXEC = true }, 0);
+    if (linux.errno(stage_fd_rc) != .SUCCESS) {
+        _ = linux.renameat2(dir_fd, stage_z.ptr, dir_fd, name_z.ptr, .{ .NOREPLACE = true });
+        return null;
+    }
+    const stage_fd: linux.fd_t = @intCast(stage_fd_rc);
+    var closed = false;
+    defer if (!closed) {
+        _ = linux.close(stage_fd);
+    };
+
+    const staged_id = st_loader.FileIdentity.statFd(stage_fd) catch {
+        _ = linux.renameat2(dir_fd, stage_z.ptr, dir_fd, name_z.ptr, .{ .NOREPLACE = true });
+        return null;
+    };
+    if (!staged_id.sameFileContent(expected.identity)) {
+        _ = linux.renameat2(dir_fd, stage_z.ptr, dir_fd, name_z.ptr, .{ .NOREPLACE = true });
+        return null;
+    }
+    const staged_sha256 = st_loader.hashFdSha256(stage_fd, expected.identity.size, hash_buf) catch {
+        _ = linux.renameat2(dir_fd, stage_z.ptr, dir_fd, name_z.ptr, .{ .NOREPLACE = true });
+        return null;
+    };
+    const post_id = st_loader.FileIdentity.statFd(stage_fd) catch {
+        _ = linux.renameat2(dir_fd, stage_z.ptr, dir_fd, name_z.ptr, .{ .NOREPLACE = true });
+        return null;
+    };
+    if (!post_id.sameFileContent(expected.identity) or !std.mem.eql(u8, &staged_sha256, &expected.sha256)) {
+        _ = linux.renameat2(dir_fd, stage_z.ptr, dir_fd, name_z.ptr, .{ .NOREPLACE = true });
+        return null;
+    }
+    _ = linux.close(stage_fd);
+    closed = true;
+
+    if (linux.errno(linux.unlinkat(dir_fd, stage_z.ptr, 0)) != .SUCCESS) {
+        _ = linux.renameat2(dir_fd, stage_z.ptr, dir_fd, name_z.ptr, .{ .NOREPLACE = true });
+        return error.DeleteFailed;
+    }
+    return staged_id.size;
+}
+
 /// Safely deletes only top-level `*.safetensors` regular files in `dir_path`
 /// after verifying `verify_pack_path` opens cleanly as a valid `.hix2pack`.
+/// When `meta.source_shards` is embedded in the archive (mandatory for
+/// DeepSeek-V4.1), pruning is serialized under `PackLock`, the archive SHA-256
+/// is verified on the same descriptor, and each shard is moved to a private
+/// staging name and verified by `FileIdentity` before unlinking.
 pub fn pruneSafetensorsInDir(
     allocator: std.mem.Allocator,
     io: std.Io,
     dir_path: []const u8,
     verify_pack_path: []const u8,
 ) !PruneStats {
-    if (!canOpenHfPack(allocator, verify_pack_path)) return error.CannotPruneWithoutValidPack;
+    const lock = try model_pack.PackLock.acquire(allocator, verify_pack_path);
+    defer lock.release();
+
+    var pf = hix2pack.Hix2PackStream.open(allocator, verify_pack_path, false, false) catch return error.CannotPruneWithoutValidPack;
+    defer pf.deinit();
+    if ((pf.header.meta.flags & hix2pack.PACK_FLAG_GGML) != 0) return error.CannotPruneWithoutValidPack;
+    const has_source_shards = pf.getEntry("meta.source_shards") != null;
+    if ((pf.header.meta.flags & hix2pack.PACK_FLAG_ARCH_DEEPSEEK41) != 0 and !has_source_shards) {
+        return error.CannotPruneWithoutValidPack;
+    }
+    const archived_shards_opt = if (has_source_shards)
+        (pf.readVerifiedEntryAlloc(allocator, "meta.source_shards") catch return error.CannotPruneWithoutValidPack)
+    else
+        null;
+    defer if (archived_shards_opt) |b| allocator.free(b);
+
+    var allowlist_opt: ?std.StringHashMap(ArchivedShardExpectation) = if (archived_shards_opt) |archived|
+        try parseArchivedShardAllowlist(allocator, archived)
+    else
+        null;
+    defer if (allowlist_opt) |*al| al.deinit();
 
     var dir = try std.Io.Dir.cwd().openDir(io, dir_path, .{ .iterate = true });
     defer dir.close(io);
 
-    var to_delete = std.ArrayList([]u8).empty;
+    const dir_path_z = try allocator.allocSentinel(u8, dir_path.len, 0);
+    defer allocator.free(dir_path_z);
+    @memcpy(dir_path_z, dir_path);
+    const dir_fd_rc = linux.open(dir_path_z.ptr, .{ .ACCMODE = .RDONLY, .DIRECTORY = true, .CLOEXEC = true }, 0);
+    if (linux.errno(dir_fd_rc) != .SUCCESS) return error.OpenFailed;
+    const dir_fd: linux.fd_t = @intCast(dir_fd_rc);
+    defer _ = linux.close(dir_fd);
+
+    const PruneTarget = struct {
+        name: []u8,
+        expected: ?ArchivedShardExpectation,
+    };
+    var to_delete = std.ArrayList(PruneTarget).empty;
     defer {
-        for (to_delete.items) |n| allocator.free(n);
+        for (to_delete.items) |t| allocator.free(t.name);
         to_delete.deinit(allocator);
     }
 
@@ -166,19 +298,38 @@ pub fn pruneSafetensorsInDir(
     while (try it.next(io)) |entry| {
         if (entry.kind != .file) continue;
         if (!std.mem.endsWith(u8, entry.name, ".safetensors")) continue;
-        try to_delete.append(allocator, try allocator.dupe(u8, entry.name));
+        const expected: ?ArchivedShardExpectation = if (allowlist_opt) |*al| blk_id: {
+            const exp = al.get(entry.name) orelse continue;
+            const name_z = try allocator.allocSentinel(u8, entry.name.len, 0);
+            defer allocator.free(name_z);
+            @memcpy(name_z, entry.name);
+            const cur = st_loader.FileIdentity.statAtNoFollow(dir_fd, name_z.ptr) catch continue;
+            if (!std.meta.eql(cur, exp.identity)) continue;
+            break :blk_id exp;
+        } else null;
+        try to_delete.append(allocator, .{ .name = try allocator.dupe(u8, entry.name), .expected = expected });
     }
 
+    const hash_buf: ?[]u8 = if (allowlist_opt != null) try allocator.alloc(u8, 1024 * 1024) else null;
+    defer if (hash_buf) |b| allocator.free(b);
+
     var stats: PruneStats = .{};
-    for (to_delete.items) |name| {
-        var fsize: u64 = 0;
-        if (dir.openFile(io, name, .{})) |f| {
-            fsize = f.length(io) catch 0;
-            f.close(io);
-        } else |_| {}
-        try dir.deleteFile(io, name);
-        stats.files_removed += 1;
-        stats.bytes_freed += fsize;
+    for (to_delete.items) |target| {
+        if (target.expected) |exp| {
+            if (try pruneShardWithExactIdentity(allocator, dir_fd, target.name, exp, hash_buf.?)) |sz| {
+                stats.files_removed += 1;
+                stats.bytes_freed += sz;
+            }
+        } else {
+            var fsize: u64 = 0;
+            if (dir.openFile(io, target.name, .{})) |f| {
+                fsize = f.length(io) catch 0;
+                f.close(io);
+            } else |_| {}
+            try dir.deleteFile(io, target.name);
+            stats.files_removed += 1;
+            stats.bytes_freed += fsize;
+        }
     }
     return stats;
 }
@@ -286,9 +437,9 @@ fn prepareDirPack(
                     false;
                 break :blk is_glimmer_arch or
                     (gf.findTensor("blk.0.attn_gate.weight") != null and
-                     gf.findTensor("blk.0.ssm_a") == null and
-                     gf.findTensor("blk.0.ssm_conv1d.weight") == null and
-                     gf.findTensor("blk.0.attn_qkv.weight") == null);
+                        gf.findTensor("blk.0.ssm_a") == null and
+                        gf.findTensor("blk.0.ssm_conv1d.weight") == null and
+                        gf.findTensor("blk.0.attn_qkv.weight") == null);
             }) {
                 is_glimmer_gguf = true;
                 glimmer_mc = try glimmer_weights.parseConfigFromGguf(allocator, io, &gf, dir_path);
@@ -397,6 +548,9 @@ fn prepareDirPack(
         (loadConfigFromPackPath(allocator, pack_path) orelse try readConfigMetadataInDirOrPack(allocator, io, effective_dir, pack_path))
     else
         try readConfigMetadataInDirOrPack(allocator, io, effective_dir, if (cache_hit) pack_path else null);
+
+    // DeepSeek-V4.1 packs are supported before its runtime is available.
+    if (cfg_info.arch == .deepseek41) return error.UnsupportedModelArchitecture;
 
     if (!is_gguf_source and cfg_info.arch == .muse_glimmer) {
         var tok_gl: ?[]u8 = if (opts.tokenizer_override) |t| try allocator.dupe(u8, t) else null;
@@ -629,6 +783,9 @@ pub fn resolveAndPrepareModel(
                 }
             }
 
+            if (try model_config.loadFromDir(allocator, io, snap_dir)) |cfg_info_pre| {
+                if (cfg_info_pre.arch == .deepseek41) return error.UnsupportedModelArchitecture;
+            }
             const pack_path = if (opts.pack_file_override) |pf|
                 try allocator.dupe(u8, pf)
             else
@@ -867,6 +1024,22 @@ test "model_resolver validates Inkling-2-Mini config via model_config" {
     try std.testing.expectEqual(@as(u32, 200058), info.vocab_size);
 }
 
+test "DeepSeek pack-only config rejects automatic runtime preparation" {
+    const allocator = std.testing.allocator;
+    const io = std.testing.io;
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    const path = try std.fmt.allocPrint(allocator, ".zig-cache/tmp/{s}", .{tmp.sub_path});
+    defer allocator.free(path);
+    try tmp.dir.writeFile(io, .{ .sub_path = "config.json", .data =
+        \\{"architectures":["DeepseekV41ForCausalLM"],"hidden_size":128,"num_hidden_layers":1,
+        \\ "num_attention_heads":4,"qk_rope_head_dim":32}
+    });
+    var out: [512]u8 = undefined;
+    var writer = std.Io.Writer.fixed(&out);
+    try std.testing.expectError(error.UnsupportedModelArchitecture, prepareDirPack(allocator, io, path, .{}, "deepseek", &writer));
+}
+
 test "extractWeightMapFiles deduplicates safetensors shard filenames" {
     const idx =
         \\{
@@ -934,9 +1107,98 @@ test "pruneSafetensorsInDir deletes only safetensors and keeps pack, json, npy" 
     try std.testing.expect(!pathExists(io, "/tmp/hix2_test_prune_dir/mtp.safetensors"));
 
     _ = linux.unlink(pack_path);
+    _ = linux.unlink("/tmp/hix2_test_prune_dir/model.hix2pack.lock");
     _ = linux.unlink("/tmp/hix2_test_prune_dir/config.json");
     _ = linux.unlink("/tmp/hix2_test_prune_dir/tokenizer.json");
     _ = linux.unlink("/tmp/hix2_test_prune_dir/draft.npy");
+}
+
+test "pruneSafetensorsInDir restricts DeepSeek-V4.1 pruning to verified meta.source_shards and matching identity" {
+    const allocator = std.testing.allocator;
+    const io = std.testing.io;
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    const dir_path = try std.fmt.allocPrint(allocator, ".zig-cache/tmp/{s}", .{tmp.sub_path});
+    defer allocator.free(dir_path);
+    const pack_path = try std.fmt.allocPrint(allocator, "{s}/model.hix2pack", .{dir_path});
+    defer allocator.free(pack_path);
+
+    try tmp.dir.writeFile(io, .{ .sub_path = "model-00001-of-00001.safetensors", .data = "12345678" });
+    try tmp.dir.writeFile(io, .{ .sub_path = "replaced.safetensors", .data = "newbytes" });
+    try tmp.dir.writeFile(io, .{ .sub_path = "rewritten.safetensors", .data = "same_sz!" });
+    try tmp.dir.writeFile(io, .{ .sub_path = "extra.safetensors", .data = "extra" });
+    try tmp.dir.writeFile(io, .{ .sub_path = "mtp.safetensors", .data = "mtp" });
+
+    const dummy = [_]u8{ 1, 2, 3, 4 };
+    const meta = hix2pack.ModelMeta{ .vocab_size = 4, .flags = hix2pack.PACK_FLAG_ARCH_DEEPSEEK41 };
+    const missing_list_items = [_]hix2pack.PackWriteItem{
+        .{ .name = "t", .dtype = .u8, .shape = &.{4}, .data = &dummy },
+    };
+    _ = try hix2pack.writePackFile(allocator, pack_path, meta, &missing_list_items);
+    try std.testing.expectError(error.CannotPruneWithoutValidPack, pruneSafetensorsInDir(allocator, io, dir_path, pack_path));
+
+    const shard_path_z = try std.fmt.allocPrintSentinel(allocator, "{s}/model-00001-of-00001.safetensors", .{dir_path}, 0);
+    defer allocator.free(shard_path_z);
+    const shard_id = try st_loader.FileIdentity.statPathNoFollow(shard_path_z.ptr);
+    const replaced_path_z = try std.fmt.allocPrintSentinel(allocator, "{s}/replaced.safetensors", .{dir_path}, 0);
+    defer allocator.free(replaced_path_z);
+    var bad_id = try st_loader.FileIdentity.statPathNoFollow(replaced_path_z.ptr);
+    bad_id.inode +%= 1;
+    bad_id.size +%= 1;
+    const rewritten_path_z = try std.fmt.allocPrintSentinel(allocator, "{s}/rewritten.safetensors", .{dir_path}, 0);
+    defer allocator.free(rewritten_path_z);
+    const rewritten_id = try st_loader.FileIdentity.statPathNoFollow(rewritten_path_z.ptr);
+    var shard_sha: [32]u8 = undefined;
+    std.crypto.hash.sha2.Sha256.hash("12345678", &shard_sha, .{});
+    const shard_hex = std.fmt.bytesToHex(shard_sha, .lower);
+    var wrong_sha: [32]u8 = undefined;
+    std.crypto.hash.sha2.Sha256.hash("oldbytes", &wrong_sha, .{});
+    const wrong_hex = std.fmt.bytesToHex(wrong_sha, .lower);
+    var id_buf: [192]u8 = undefined;
+    var bad_buf: [192]u8 = undefined;
+    var rewritten_buf: [192]u8 = undefined;
+    const source_shards = try std.fmt.allocPrint(allocator, "model-00001-of-00001.safetensors\t{s}\t{s}\nreplaced.safetensors\t{s}\t{s}\nrewritten.safetensors\t{s}\t{s}\n", .{
+        try shard_id.formatSlice(&id_buf),
+        &shard_hex,
+        try bad_id.formatSlice(&bad_buf),
+        &wrong_hex,
+        try rewritten_id.formatSlice(&rewritten_buf),
+        &wrong_hex,
+    });
+    defer allocator.free(source_shards);
+
+    const items = [_]hix2pack.PackWriteItem{
+        .{ .name = "t", .dtype = .u8, .shape = &.{4}, .data = &dummy },
+        .{ .name = "meta.source_shards", .dtype = .u8, .shape = &.{source_shards.len}, .data = source_shards },
+    };
+    const hdr = try hix2pack.writePackFile(allocator, pack_path, meta, &items);
+
+    // Corrupted payload must fail SHA-256 verification before pruning anything.
+    const pack_z = try allocator.allocSentinel(u8, pack_path.len, 0);
+    defer allocator.free(pack_z);
+    @memcpy(pack_z, pack_path);
+    {
+        const fd_rc = linux.open(pack_z.ptr, .{ .ACCMODE = .RDWR, .CLOEXEC = true }, 0);
+        if (linux.errno(fd_rc) != .SUCCESS) return error.OpenFailed;
+        const fd: linux.fd_t = @intCast(fd_rc);
+        defer _ = linux.close(fd);
+        var b: [1]u8 = undefined;
+        _ = linux.pread(fd, &b, 1, @intCast(hdr.payload_offset));
+        b[0] ^= 0xff;
+        _ = linux.pwrite(fd, &b, 1, @intCast(hdr.payload_offset));
+    }
+    try std.testing.expectError(error.CannotPruneWithoutValidPack, pruneSafetensorsInDir(allocator, io, dir_path, pack_path));
+    try tmp.dir.access(io, "model-00001-of-00001.safetensors", .{});
+
+    _ = try hix2pack.writePackFile(allocator, pack_path, meta, &items);
+    const prune_stats = try pruneSafetensorsInDir(allocator, io, dir_path, pack_path);
+    try std.testing.expectEqual(@as(usize, 1), prune_stats.files_removed);
+    try std.testing.expectEqual(@as(u64, 8), prune_stats.bytes_freed);
+    try std.testing.expectError(error.FileNotFound, tmp.dir.access(io, "model-00001-of-00001.safetensors", .{}));
+    try tmp.dir.access(io, "replaced.safetensors", .{});
+    try tmp.dir.access(io, "rewritten.safetensors", .{});
+    try tmp.dir.access(io, "extra.safetensors", .{});
+    try tmp.dir.access(io, "mtp.safetensors", .{});
 }
 
 test "runHfSelfTest offline uses local cache without network and fails on cache miss" {

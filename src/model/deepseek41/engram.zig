@@ -615,6 +615,62 @@ pub const NgramHashState = struct {
 const CACHE_BUCKETS: usize = 131_072; // ~35 MiB per Engram layer for fast hot-ngram hits
 const EMPTY_TAG: u64 = std.math.maxInt(u64);
 
+pub fn openNvmeFd(path: []const u8, no_cache: bool) !st.Fd {
+    const path_z = try std.heap.page_allocator.allocSentinel(u8, path.len, 0);
+    defer std.heap.page_allocator.free(path_z);
+    @memcpy(path_z, path);
+    const fd: st.Fd = if (comptime is_linux) blk_l: {
+        const rc = linux.open(path_z.ptr, .{ .ACCMODE = .RDONLY, .CLOEXEC = true }, 0);
+        if (linux.errno(rc) != .SUCCESS) return error.OpenFailed;
+        break :blk_l @intCast(rc);
+    } else blk_m: {
+        const rc = std.c.open(path_z.ptr, .{ .ACCMODE = .RDONLY, .CLOEXEC = true }, @as(std.c.mode_t, 0));
+        if (rc < 0) return error.OpenFailed;
+        break :blk_m @intCast(rc);
+    };
+    if (comptime builtin.os.tag == .macos) {
+        if (no_cache) {
+            _ = std.c.fcntl(fd, 48, @as(c_int, 1)); // F_NOCACHE
+        } else {
+            _ = std.c.fcntl(fd, 45, @as(c_int, 0)); // F_RDAHEAD = 0 for random small reads
+        }
+    } else if (comptime is_linux) {
+        const POSIX_FADV_RANDOM = 1;
+        _ = linux.syscall4(.fadvise64, @as(usize, @bitCast(@as(isize, fd))), 0, 0, POSIX_FADV_RANDOM);
+    }
+    return fd;
+}
+
+pub fn closeNvmeFd(fd: st.Fd) void {
+    if (comptime is_linux) {
+        _ = linux.close(fd);
+    } else {
+        _ = std.c.close(fd);
+    }
+}
+
+pub fn preadExact(fd: st.Fd, dst: []u8, off: u64) !void {
+    var done: usize = 0;
+    while (done < dst.len) {
+        if (comptime is_linux) {
+            const rc = linux.pread(fd, dst[done..].ptr, dst.len - done, @intCast(off + done));
+            const err = linux.errno(rc);
+            if (err == .INTR) continue;
+            if (err != .SUCCESS or rc == 0) return error.UnexpectedEof;
+            done += rc;
+        } else {
+            const rc = std.posix.system.pread(fd, dst[done..].ptr, dst.len - done, @intCast(off + done));
+            if (rc < 0) {
+                const errno_val = std.posix.errno(rc);
+                if (errno_val == .INTR) continue;
+                return error.ReadFailed;
+            }
+            if (rc == 0) return error.UnexpectedEof;
+            done += @intCast(rc);
+        }
+    }
+}
+
 const LayerNvmeTable = struct {
     allocator: std.mem.Allocator,
     w_fd: st.Fd,
@@ -633,56 +689,11 @@ const LayerNvmeTable = struct {
     cache_misses: u64 = 0,
 
     fn openReadOnlyNoReadahead(path: []const u8) !st.Fd {
-        const path_z = try std.heap.page_allocator.allocSentinel(u8, path.len, 0);
-        defer std.heap.page_allocator.free(path_z);
-        @memcpy(path_z, path);
-        const fd: st.Fd = if (comptime is_linux) blk_l: {
-            const rc = linux.open(path_z.ptr, .{ .ACCMODE = .RDONLY, .CLOEXEC = true }, 0);
-            if (linux.errno(rc) != .SUCCESS) return error.OpenFailed;
-            break :blk_l @intCast(rc);
-        } else blk_m: {
-            const rc = std.c.open(path_z.ptr, .{ .ACCMODE = .RDONLY, .CLOEXEC = true }, @as(std.c.mode_t, 0));
-            if (rc < 0) return error.OpenFailed;
-            break :blk_m @intCast(rc);
-        };
-        if (comptime builtin.os.tag == .macos) {
-            // F_RDAHEAD = 45 on macOS: disable speculative 128 KiB kernel readahead on random 256B Engram lookups.
-            _ = std.c.fcntl(fd, 45, @as(c_int, 0));
-        } else if (comptime is_linux) {
-            const POSIX_FADV_RANDOM = 1;
-            _ = linux.syscall4(.fadvise64, @as(usize, @bitCast(@as(isize, fd))), 0, 0, POSIX_FADV_RANDOM);
-        }
-        return fd;
+        return openNvmeFd(path, false);
     }
 
     fn closeFd(fd: st.Fd) void {
-        if (comptime is_linux) {
-            _ = linux.close(fd);
-        } else {
-            _ = std.c.close(fd);
-        }
-    }
-
-    fn preadExact(fd: st.Fd, dst: []u8, off: u64) !void {
-        var done: usize = 0;
-        while (done < dst.len) {
-            if (comptime is_linux) {
-                const rc = linux.pread(fd, dst[done..].ptr, dst.len - done, @intCast(off + done));
-                const err = linux.errno(rc);
-                if (err == .INTR) continue;
-                if (err != .SUCCESS or rc == 0) return error.UnexpectedEof;
-                done += rc;
-            } else {
-                const rc = std.posix.system.pread(fd, dst[done..].ptr, dst.len - done, @intCast(off + done));
-                if (rc < 0) {
-                    const errno_val = std.posix.errno(rc);
-                    if (errno_val == .INTR) continue;
-                    return error.ReadFailed;
-                }
-                if (rc == 0) return error.UnexpectedEof;
-                done += @intCast(rc);
-            }
-        }
+        closeNvmeFd(fd);
     }
 
     fn init(
@@ -919,7 +930,7 @@ pub fn preadFileRangeAlloc(allocator: std.mem.Allocator, path: []const u8, offse
     defer LayerNvmeTable.closeFd(fd);
     const out = try allocator.alloc(u8, nbytes);
     errdefer allocator.free(out);
-    if (nbytes > 0) try LayerNvmeTable.preadExact(fd, out, offset);
+    if (nbytes > 0) try preadExact(fd, out, offset);
     return out;
 }
 

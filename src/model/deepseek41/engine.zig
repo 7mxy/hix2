@@ -27,6 +27,7 @@ pub const EngineConfig = struct {
     prefill_nax_min_m: u32 = 16,
     nax_row_chunk: u32 = 5120,
     allow_no_engram: bool = false,
+    moe_offload_pct: ?u8 = null,
     tokenizer_path: ?[]const u8 = null,
     speculator_mode: spec.SpeculatorMode = .auto,
     mtp_steps: spec.MtpStepsMode = .auto,
@@ -116,7 +117,7 @@ pub const DeepSeek41Engine = struct {
             if (err == error.UnsupportedEngramLayers) {
                 try out_log.print("Error: deepseek41 checkpoint sets engram_layer_mask=0x{x} (Engram layers unsupported in base Metal PR); pass --allow-no-engram to run body-only\n", .{mc.engram_layer_mask});
             } else if (err == error.UnsupportedQuantMethod) {
-                try out_log.print("Error: deepseek41 Metal runtime supports HI2 v6.x checkpoints only (got quant={s})\n", .{@tagName(mc.quant_format)});
+                try out_log.print("Error: deepseek41 supports HI2 v6.x and native MXFP4/MXFP8 checkpoints (got quant={s})\n", .{@tagName(mc.quant_format)});
             } else {
                 try out_log.print("Error: deepseek41 checkpoint geometry unsupported ({s})\n", .{@errorName(err)});
             }
@@ -127,6 +128,7 @@ pub const DeepSeek41Engine = struct {
             .allow_no_engram = cfg.allow_no_engram,
             .tokenizer_path = cfg.tokenizer_path,
             .speculator_mode = cfg.speculator_mode,
+            .moe_offload_pct = cfg.moe_offload_pct,
         }, out_log);
         errdefer w.deinit();
 

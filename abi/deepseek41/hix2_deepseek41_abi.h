@@ -394,6 +394,13 @@ struct Hix2Ds41MxfpMoeSortArgs {
     uint32_t pad0;
 };
 
+struct Hix2Ds41RemapI32Args {
+    uint64_t map_va;                  /* int32_t[map_len] */
+    uint64_t vals_va;                 /* int32_t[n_elems] in-place */
+    uint32_t n_elems;
+    uint32_t map_len;
+};
+
 #ifdef __cplusplus
 }
 #endif
@@ -427,6 +434,7 @@ static_assert(sizeof(struct Hix2Ds41DsparkSparseAttnArgs) == 64, "Hix2Ds41Dspark
 static_assert(sizeof(struct Hix2Ds41DsparkMarkovArgs) == 56, "Hix2Ds41DsparkMarkovArgs size");
 static_assert(sizeof(struct Hix2Ds41DsparkConfidenceArgs) == 48, "Hix2Ds41DsparkConfidenceArgs size");
 static_assert(sizeof(struct Hix2Ds41MxfpMoeSortArgs) == 56, "Hix2Ds41MxfpMoeSortArgs size");
+static_assert(sizeof(struct Hix2Ds41RemapI32Args) == 24, "Hix2Ds41RemapI32Args size");
 #endif
 
 #endif /* HIX2_DEEPSEEK41_ABI_H */

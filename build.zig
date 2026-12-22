@@ -2400,6 +2400,8 @@ pub fn build(b: *std.Build) void {
     test_step.dependOn(&kir_verify_graph.step);
     test_step.dependOn(&b.addRunArtifact(kir_tests).step);
     test_step.dependOn(&b.addRunArtifact(tp_policy_tests).step);
+    const main_test_step = b.step("main-test", "Run host main unit tests");
+    main_test_step.dependOn(&b.addRunArtifact(main_tests).step);
     if (target.result.os.tag == .linux) {
         test_step.dependOn(&b.addRunArtifact(main_tests).step);
     }

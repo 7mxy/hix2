@@ -427,3 +427,13 @@ kernel void hix2_ds41_safe_scale_f32_to_f16(
         dst[d] = hix2_f2h_bits(src[d] * sc);
     }
 }
+
+kernel void hix2_ds41_remap_i32(
+    constant Hix2Ds41RemapI32Args& a [[buffer(0)]],
+    uint gid [[thread_position_in_grid]]) {
+    if (gid >= a.n_elems) return;
+    device const int32_t* map = reinterpret_cast<device const int32_t*>(a.map_va);
+    device int32_t* vals = reinterpret_cast<device int32_t*>(a.vals_va);
+    const int32_t v = vals[gid];
+    if (v >= 0 && uint32_t(v) < a.map_len) vals[gid] = map[v];
+}

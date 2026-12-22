@@ -1,6 +1,15 @@
 // HIX2-KIR-METAL: DeepSeek-V4.1 MoE Router (sqrtsoftplus + noaux_tc), Clamped SwiGLU, Accum, and BF16 Dense LM Head
 #include "../common/hix2_metal_common.h"
 
+#if defined(__METAL_VERSION__) && (__METAL_VERSION__ >= 400) && defined(__HAVE_TENSOR__)
+#include <metal_tensor>
+#include <MetalPerformancePrimitives/MetalPerformancePrimitives.h>
+using namespace mpp::tensor_ops;
+#define HIX2_DS41_MOE_HAS_NAX 1
+#else
+#define HIX2_DS41_MOE_HAS_NAX 0
+#endif
+
 static inline float ds41_softplus(float x) {
     if (x > 20.0f) return x;
     if (x < -12.0f) return exp(x);
@@ -300,6 +309,106 @@ kernel void hix2_ds41_dense_bf16_gemv(
         if (a.out_f32 != 0u) reinterpret_cast<device float*>(a.out_va)[o] = acc;
         else reinterpret_cast<device uint16_t*>(a.out_va)[o] = hix2_f2h_bits(acc);
     }
+}
+
+// Grid: (ceil(n_rows/64), ceil(m_tokens/64), 1), Block: (128, 1, 1)
+kernel void hix2_ds41_dense_bf16_gemm(
+    constant Hix2Ds41Bf16GemvArgs& a [[buffer(0)]],
+    uint3 gid [[threadgroup_position_in_grid]],
+    uint3 lid [[thread_position_in_threadgroup]]) {
+    constexpr uint32_t BM = 64u;
+    constexpr uint32_t BN = 64u;
+    constexpr uint32_t BK = 32u;
+    const uint32_t m0 = gid.y * BM;
+    const uint32_t n0 = gid.x * BN;
+    if (m0 >= a.m_tokens || n0 >= a.n_rows) return;
+    const uint32_t tid = lid.x;
+
+    device const uint16_t* x16 = reinterpret_cast<device const uint16_t*>(a.x_va);
+    device const uint16_t* w16 = reinterpret_cast<device const uint16_t*>(a.w_va);
+
+#if HIX2_DS41_MOE_HAS_NAX
+    threadgroup union {
+        struct {
+            half a[BM][BK];
+            half b[BN][BK];
+        } ab;
+        float c[BM][BN];
+    } s_mem;
+
+    constexpr auto mm_desc = matmul2d_descriptor(
+        int(BM), int(BN), int(BK), false, true, false,
+        matmul2d_descriptor::mode::multiply_accumulate);
+    matmul2d<mm_desc, execution_simdgroups<4>> op;
+    tensor<threadgroup half, dextents<int32_t, 2>, tensor_inline> tA(&s_mem.ab.a[0][0], dextents<int32_t, 2>(int(BK), int(BM)));
+    tensor<threadgroup half, dextents<int32_t, 2>, tensor_inline> tB(&s_mem.ab.b[0][0], dextents<int32_t, 2>(int(BK), int(BN)));
+    tensor<threadgroup float, dextents<int32_t, 2>, tensor_inline> tC(&s_mem.c[0][0], dextents<int32_t, 2>(int(BN), int(BM)));
+
+    auto cT = op.get_destination_cooperative_tensor<decltype(tA), decltype(tB), float>();
+    #pragma unroll
+    for (uint16_t i = 0u; i < cT.get_capacity(); ++i) {
+        if (cT.is_valid_element(i)) cT[i] = 0.0f;
+    }
+
+    for (uint32_t k0 = 0u; k0 < a.k_cols; k0 += BK) {
+        for (uint32_t idx = tid; idx < BM * BK; idx += 128u) {
+            const uint32_t mr = idx >> 5;
+            const uint32_t kc = idx & 31u;
+            const uint32_t gm = m0 + mr;
+            const uint32_t gk = k0 + kc;
+            s_mem.ab.a[mr][kc] = (gm < a.m_tokens && gk < a.k_cols)
+                ? as_type<half>(x16[uint64_t(gm) * a.k_cols + gk]) : half(0.0f);
+        }
+        for (uint32_t idx = tid; idx < BN * BK; idx += 128u) {
+            const uint32_t nr = idx >> 5;
+            const uint32_t kc = idx & 31u;
+            const uint32_t gn = n0 + nr;
+            const uint32_t gk = k0 + kc;
+            half hv = half(0.0f);
+            if (gn < a.n_rows && gk < a.k_cols) {
+                const uint16_t raw = w16[uint64_t(gn) * a.k_cols + gk];
+                hv = (a.w_is_bf16 != 0u) ? half(hix2_bf16_bits2f(raw)) : as_type<half>(raw);
+            }
+            s_mem.ab.b[nr][kc] = hv;
+        }
+        threadgroup_barrier(mem_flags::mem_threadgroup);
+        op.run(tA, tB, cT);
+        threadgroup_barrier(mem_flags::mem_threadgroup);
+    }
+
+    cT.store(tC);
+    threadgroup_barrier(mem_flags::mem_threadgroup);
+
+    for (uint32_t idx = tid; idx < BM * BN; idx += 128u) {
+        const uint32_t mr = idx >> 6;
+        const uint32_t nc = idx & 63u;
+        const uint32_t gm = m0 + mr;
+        const uint32_t gn = n0 + nc;
+        if (gm < a.m_tokens && gn < a.n_rows) {
+            const float val = s_mem.c[mr][nc];
+            const uint64_t o = uint64_t(gm) * a.n_rows + gn;
+            if (a.out_f32 != 0u) reinterpret_cast<device float*>(a.out_va)[o] = val;
+            else reinterpret_cast<device uint16_t*>(a.out_va)[o] = hix2_f2h_bits(val);
+        }
+    }
+#else
+    for (uint32_t idx = tid; idx < BM * BN; idx += 128u) {
+        const uint32_t gm = m0 + (idx >> 6);
+        const uint32_t gn = n0 + (idx & 63u);
+        if (gm < a.m_tokens && gn < a.n_rows) {
+            device const uint16_t* xr = x16 + uint64_t(gm) * a.k_cols;
+            device const uint16_t* wr = w16 + uint64_t(gn) * a.k_cols;
+            float acc = 0.0f;
+            for (uint32_t k = 0u; k < a.k_cols; ++k) {
+                const float wv = (a.w_is_bf16 != 0u) ? hix2_bf16_bits2f(wr[k]) : hix2_h_bits2f(wr[k]);
+                acc = fma(hix2_h_bits2f(xr[k]), wv, acc);
+            }
+            const uint64_t o = uint64_t(gm) * a.n_rows + gn;
+            if (a.out_f32 != 0u) reinterpret_cast<device float*>(a.out_va)[o] = acc;
+            else reinterpret_cast<device uint16_t*>(a.out_va)[o] = hix2_f2h_bits(acc);
+        }
+    }
+#endif
 }
 
 // Grid: (m_tokens, 1, 1), Block: (256, 1, 1)

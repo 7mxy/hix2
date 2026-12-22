@@ -89,6 +89,7 @@ pub const MetalKernels = struct {
     clamped_swiglu: hal.KernelDesc,
     moe_accum: hal.KernelDesc,
     dense_bf16_gemv: hal.KernelDesc,
+    dense_bf16_gemm: ?hal.KernelDesc,
     moe_bucket: hal.KernelDesc,
 
     pub fn load(allocator: std.mem.Allocator, io: std.Io, device: hal.DeviceHAL, hsaco_dir: []const u8) !MetalKernels {
@@ -134,6 +135,7 @@ pub const MetalKernels = struct {
             .clamped_swiglu = try device.getKernel(moe_mod, "hix2_ds41_clamped_swiglu"),
             .moe_accum = try device.getKernel(moe_mod, "hix2_ds41_moe_accum"),
             .dense_bf16_gemv = try device.getKernel(moe_mod, "hix2_ds41_dense_bf16_gemv"),
+            .dense_bf16_gemm = device.getKernel(moe_mod, "hix2_ds41_dense_bf16_gemm") catch null,
             .moe_bucket = try device.getKernel(moe_mod, "hix2_ds41_moe_bucket"),
         };
     }
@@ -1388,6 +1390,87 @@ pub fn runTestDeepSeek41(
     try testMhcAndNorm(c, out);
     try testSparseMlaOps(c, out);
     try testMoeOps(c, out);
+    if (c.k.dense_bf16_gemm) |bf_gemm_k| {
+        const bm: u32 = 65;
+        const bn: u32 = 65;
+        const bk: u32 = 96;
+        const x_h = try allocator.alloc(u16, bm * bk);
+        defer allocator.free(x_h);
+        const w_h = try allocator.alloc(u16, bn * bk);
+        defer allocator.free(w_h);
+        const ref_h = try allocator.alloc(u16, bm * bn);
+        defer allocator.free(ref_h);
+        const got_h = try allocator.alloc(u16, bm * bn);
+        defer allocator.free(got_h);
+        const ref64 = try allocator.alloc(f64, bm * bn);
+        defer allocator.free(ref64);
+        util.common.fillDetF16(x_h, 0x2468_1357, 0.02);
+        util.common.fillDetF16(w_h, 0x9753_1246, 0.02);
+        const x_d = try arena.allocUpload(device, std.mem.sliceAsBytes(x_h), 256);
+        const w_d = try arena.allocUpload(device, std.mem.sliceAsBytes(w_h), 256);
+        const o_ref_d = try arena.alloc(bm * bn * 2, 256);
+        const o_got_d = try arena.alloc(bm * bn * 2, 256);
+        const gv_args = Hix2Ds41Bf16GemvArgs{ .x_va = x_d.va, .w_va = w_d.va, .out_va = o_ref_d.va, .m_tokens = bm, .n_rows = bn, .k_cols = bk, .w_is_bf16 = 0, .out_f32 = 0, .pad0 = 0 };
+        const gm_args = Hix2Ds41Bf16GemvArgs{ .x_va = x_d.va, .w_va = w_d.va, .out_va = o_got_d.va, .m_tokens = bm, .n_rows = bn, .k_cols = bk, .w_is_bf16 = 0, .out_f32 = 0, .pad0 = 0 };
+        try launch(c, c.k.dense_bf16_gemv, .{ (bn + 3) / 4, bm, 1 }, .{ 128, 1, 1 }, gv_args);
+        try launch(c, bf_gemm_k, .{ (bn + 63) / 64, (bm + 63) / 64, 1 }, .{ 128, 1, 1 }, gm_args);
+        try arena.copyOut(device, std.mem.sliceAsBytes(ref_h), o_ref_d);
+        try arena.copyOut(device, std.mem.sliceAsBytes(got_h), o_got_d);
+        for (ref_h, ref64) |v, *d| d.* = util.common.f16BitsToF64(v);
+        try report(out, "dsv41_dense_bf16_gemm_65x65x96", util.common.compareF16VsF64(got_h, ref64), 1e-3);
+
+        // Also test w_is_bf16=1 parity path against CPU f64 reference.
+        const w_bf_h = try allocator.alloc(u16, bn * bk);
+        defer allocator.free(w_bf_h);
+        for (w_bf_h, 0..) |*dst, idx| {
+            const v: f32 = @as(f32, @floatFromInt(@as(i32, @intCast((idx * 13 + 7) % 97)) - 48)) * 0.02;
+            dst.* = @intCast(@as(u32, @bitCast(v)) >> 16);
+        }
+        const w_bf_d = try arena.allocUpload(device, std.mem.sliceAsBytes(w_bf_h), 256);
+        var bf_gv_args = gv_args;
+        bf_gv_args.w_va = w_bf_d.va;
+        bf_gv_args.w_is_bf16 = 1;
+        var bf_gm_args = gm_args;
+        bf_gm_args.w_va = w_bf_d.va;
+        bf_gm_args.w_is_bf16 = 1;
+        try launch(c, c.k.dense_bf16_gemv, .{ (bn + 3) / 4, bm, 1 }, .{ 128, 1, 1 }, bf_gv_args);
+        try launch(c, bf_gemm_k, .{ (bn + 63) / 64, (bm + 63) / 64, 1 }, .{ 128, 1, 1 }, bf_gm_args);
+        try arena.copyOut(device, std.mem.sliceAsBytes(ref_h), o_ref_d);
+        try arena.copyOut(device, std.mem.sliceAsBytes(got_h), o_got_d);
+        for (ref_h, ref64) |v, *d| d.* = util.common.f16BitsToF64(v);
+        try report(out, "dsv41_dense_bf16_gemm_bf16_65x65x96", util.common.compareF16VsF64(got_h, ref64), 1e-3);
+
+        // Verify small-value (<2^-24, 0x3280=2^-26) and >65504 BF16 fallback on dense_bf16_gemv vs CPU f64.
+        const x_extreme_h = try allocator.alloc(u16, bm * bk);
+        defer allocator.free(x_extreme_h);
+        @memset(x_extreme_h, 0);
+        @memset(w_bf_h, 0);
+        for (0..bm) |mi| {
+            if ((mi & 1) == 0) {
+                // Even rows: x = 65504.0 (0x7bff) * w = 2^-26 (0x3280) -> ~0.000976 (non-zero iff not flushed to FP16 zero)
+                x_extreme_h[mi * bk + 0] = 0x7bff;
+            } else {
+                // Odd rows: x = 2^-14 (0x0400) * w = 65536.0 (0x4780) -> 4.0 (Inf if narrowed to FP16)
+                x_extreme_h[mi * bk + 1] = 0x0400;
+            }
+        }
+        for (0..bn) |ni| {
+            w_bf_h[ni * bk + 0] = 0x3280;
+            w_bf_h[ni * bk + 1] = 0x4780;
+        }
+        const x_ext_d = try arena.allocUpload(device, std.mem.sliceAsBytes(x_extreme_h), 256);
+        const w_ext_d = try arena.allocUpload(device, std.mem.sliceAsBytes(w_bf_h), 256);
+        const ext_gv_args = Hix2Ds41Bf16GemvArgs{ .x_va = x_ext_d.va, .w_va = w_ext_d.va, .out_va = o_got_d.va, .m_tokens = bm, .n_rows = bn, .k_cols = bk, .w_is_bf16 = 1, .out_f32 = 0, .pad0 = 0 };
+        try launch(c, c.k.dense_bf16_gemv, .{ (bn + 3) / 4, bm, 1 }, .{ 128, 1, 1 }, ext_gv_args);
+        try arena.copyOut(device, std.mem.sliceAsBytes(got_h), o_got_d);
+        const exp_small: f64 = 65504.0 * std.math.ldexp(@as(f64, 1.0), -26);
+        const exp_large: f64 = std.math.ldexp(@as(f64, 1.0), -14) * 65536.0;
+        for (0..bm) |mi| {
+            const v = if ((mi & 1) == 0) exp_small else exp_large;
+            @memset(ref64[mi * bn .. (mi + 1) * bn], v);
+        }
+        try report(out, "dsv41_dense_bf16_gemv_subnormal_overflow_65x65x96", util.common.compareF16VsF64(got_h, ref64), 1e-3);
+    }
     try out.print("[PASS] deepseek41: all HI2 v6.2 + mHC + Sparse MLA + MoE Metal parity tests passed\n", .{});
 }
 
@@ -1918,6 +2001,10 @@ pub fn runBenchDeepSeek41Kernels(
 
     // Microbench MTP MXFP8 gemv vs gemm at m=5 (5120x5120) and MXFP4 MoE gemv at pairs=15 (128 experts, 2304x5120)
     const mk = try mtp_mod.MtpKernels.load(allocator, io, device, hsaco_dir);
+    const mxfp_mod = try device.loadHsacoFile(allocator, io, 0, hsaco_dir, "mxfp_gemm.hsaco");
+    const mxfp8_gemm_64_k = try device.getKernel(mxfp_mod, "hix2_mxfp8_w8a16_gemm_64x64");
+    const mxfp4_gemv_k = try device.getKernel(mxfp_mod, "hix2_mxfp4_gemv_f16");
+    const mxfp4_gemm_64_k = try device.getKernel(mxfp_mod, "hix2_mxfp4_gemm_64x64");
     const mxfp_q = try arena.alloc(K * K, 256);
     const mxfp_sc = try arena.alloc(K * (K / 32), 256);
     const mxfp_a = try arena.alloc(8 * K * 2, 256);
@@ -1939,20 +2026,157 @@ pub fn runBenchDeepSeek41Kernels(
         .use_slc = 0,
         .layout_flags = abi.HIX2_MXFP_LAYOUT_N_MAJOR | abi.HIX2_MXFP_LAYOUT_SCALE_2D32,
     };
+    var mxfp_m1_args = mxfp_args;
+    mxfp_m1_args.m_tokens = 1;
+    const t_mx8_gv1 = std.Io.Timestamp.now(io, .awake);
+    for (0..iters) |_| {
+        for (0..batch) |_| {
+            try device.submitKernelEx(q, mk.mxfp8_gemv, .{ (K + 1) / 2, 1, 1 }, .{ 64, 1, 1 }, 0, std.mem.asBytes(&mxfp_m1_args), null, .{ .flush_doorbell = false });
+        }
+        try device.submitBarrier(q, &.{}, sig);
+        try device.waitSignal(q, sig, 5_000_000_000);
+    }
+    const mx8_gv1_ms = @as(f64, @floatFromInt(t_mx8_gv1.durationTo(std.Io.Timestamp.now(io, .awake)).nanoseconds)) / (1.0e6 * @as(f64, @floatFromInt(iters * batch)));
     const t_mx8_gv = std.Io.Timestamp.now(io, .awake);
     for (0..iters) |_| {
-        try device.submitKernelEx(q, mk.mxfp8_gemv, .{ (K + 1) / 2, 2, 1 }, .{ 64, 1, 1 }, 0, std.mem.asBytes(&mxfp_args), null, .{ .flush_doorbell = false });
+        for (0..batch) |_| {
+            try device.submitKernelEx(q, mk.mxfp8_gemv, .{ (K + 1) / 2, 2, 1 }, .{ 64, 1, 1 }, 0, std.mem.asBytes(&mxfp_args), null, .{ .flush_doorbell = false });
+        }
         try device.submitBarrier(q, &.{}, sig);
         try device.waitSignal(q, sig, 5_000_000_000);
     }
-    const mx8_gv_ms = @as(f64, @floatFromInt(t_mx8_gv.durationTo(std.Io.Timestamp.now(io, .awake)).nanoseconds)) / (1.0e6 * @as(f64, @floatFromInt(iters)));
+    const mx8_gv_ms = @as(f64, @floatFromInt(t_mx8_gv.durationTo(std.Io.Timestamp.now(io, .awake)).nanoseconds)) / (1.0e6 * @as(f64, @floatFromInt(iters * batch)));
     const t_mx8_gm = std.Io.Timestamp.now(io, .awake);
     for (0..iters) |_| {
-        try device.submitKernelEx(q, mk.mxfp8_gemm, .{ (K + 63) / 64, 1, 1 }, .{ 128, 1, 1 }, 0, std.mem.asBytes(&mxfp_args), null, .{ .flush_doorbell = false });
+        for (0..batch) |_| {
+            try device.submitKernelEx(q, mk.mxfp8_gemm, .{ (K + 63) / 64, 1, 1 }, .{ 128, 1, 1 }, 0, std.mem.asBytes(&mxfp_args), null, .{ .flush_doorbell = false });
+        }
         try device.submitBarrier(q, &.{}, sig);
         try device.waitSignal(q, sig, 5_000_000_000);
     }
-    const mx8_gm_ms = @as(f64, @floatFromInt(t_mx8_gm.durationTo(std.Io.Timestamp.now(io, .awake)).nanoseconds)) / (1.0e6 * @as(f64, @floatFromInt(iters)));
+    const mx8_gm_ms = @as(f64, @floatFromInt(t_mx8_gm.durationTo(std.Io.Timestamp.now(io, .awake)).nanoseconds)) / (1.0e6 * @as(f64, @floatFromInt(iters * batch)));
+
+    // Prefill MXFP8/MXFP4 at M=256 (5120x5120) + MXFP4 MoE at M=1024 (384 experts, 2304x5120) using existing lm_w/o_mla staging
+    var mxfp_pf_args = mxfp_args;
+    mxfp_pf_args.a_va = o_mla.va;
+    mxfp_pf_args.c_va = lm_out.va;
+    mxfp_pf_args.m_tokens = M_PF;
+    const t_mx8_pf = std.Io.Timestamp.now(io, .awake);
+    for (0..iters) |_| {
+        for (0..batch) |_| {
+            try device.submitKernelEx(q, mxfp8_gemm_64_k, .{ (K + 63) / 64, (M_PF + 63) / 64, 1 }, .{ 128, 1, 1 }, 0, std.mem.asBytes(&mxfp_pf_args), null, .{ .flush_doorbell = false });
+        }
+        try device.submitBarrier(q, &.{}, sig);
+        try device.waitSignal(q, sig, 5_000_000_000);
+    }
+    const mx8_pf_ms = @as(f64, @floatFromInt(t_mx8_pf.durationTo(std.Io.Timestamp.now(io, .awake)).nanoseconds)) / (1.0e6 * @as(f64, @floatFromInt(iters * batch)));
+    const mx8_pf_tf = (2.0 * @as(f64, M_PF) * @as(f64, K) * @as(f64, K)) / (mx8_pf_ms * 1.0e-3 * 1.0e12);
+
+    const mx4_args = abi.Hix2Mxfp4GemmArgs{
+        .a_va = mxfp_a.va,
+        .a_scale_va = 0,
+        .b_q_va = mxfp_q.va,
+        .b_scale_va = mxfp_sc.va,
+        .c_va = mxfp_c.va,
+        .m_tokens = 1,
+        .n_rows = K,
+        .k_cols = K,
+        .ldc = K,
+        .out_f32 = 0,
+        .use_slc = 0,
+        .layout_flags = abi.HIX2_MXFP_LAYOUT_N_MAJOR,
+        .split_k = 1,
+    };
+    const t_mx4_gv1 = std.Io.Timestamp.now(io, .awake);
+    for (0..iters) |_| {
+        for (0..batch) |_| {
+            try device.submitKernelEx(q, mxfp4_gemv_k, .{ (K + 1) / 2, 1, 1 }, .{ 64, 1, 1 }, 0, std.mem.asBytes(&mx4_args), null, .{ .flush_doorbell = false });
+        }
+        try device.submitBarrier(q, &.{}, sig);
+        try device.waitSignal(q, sig, 5_000_000_000);
+    }
+    const mx4_gv1_ms = @as(f64, @floatFromInt(t_mx4_gv1.durationTo(std.Io.Timestamp.now(io, .awake)).nanoseconds)) / (1.0e6 * @as(f64, @floatFromInt(iters * batch)));
+    var mx4_pf_args = mx4_args;
+    mx4_pf_args.a_va = o_mla.va;
+    mx4_pf_args.c_va = lm_out.va;
+    mx4_pf_args.m_tokens = M_PF;
+    const t_mx4_pf = std.Io.Timestamp.now(io, .awake);
+    for (0..iters) |_| {
+        for (0..batch) |_| {
+            try device.submitKernelEx(q, mxfp4_gemm_64_k, .{ (K + 63) / 64, (M_PF + 63) / 64, 1 }, .{ 128, 1, 1 }, 0, std.mem.asBytes(&mx4_pf_args), null, .{ .flush_doorbell = false });
+        }
+        try device.submitBarrier(q, &.{}, sig);
+        try device.waitSignal(q, sig, 5_000_000_000);
+    }
+    const mx4_pf_ms = @as(f64, @floatFromInt(t_mx4_pf.durationTo(std.Io.Timestamp.now(io, .awake)).nanoseconds)) / (1.0e6 * @as(f64, @floatFromInt(iters * batch)));
+    const mx4_pf_tf = (2.0 * @as(f64, M_PF) * @as(f64, K) * @as(f64, K)) / (mx4_pf_ms * 1.0e-3 * 1.0e12);
+
+    // MXFP4 MoE M=1024 (384 experts, 2304x5120)
+    const mb_tk: u32 = 6;
+    const mx4_sorted = try arena.alloc((mb_pairs + mb_ne * 32) * 4, 128);
+    const mx4_eids_blk = mb_ae;
+    const mx4_npad = try arena.alloc(64, 64);
+    const mx4_q_bytes_per_exp: usize = @as(usize, mb_r) * (K / 2);
+    const mx4_sc_bytes_per_exp: usize = @as(usize, mb_r) * (K / 32);
+    const mx4_n_exp_alloc: u32 = if (device.gpuInfo(0).vram_bytes >= 8 * 1024 * 1024 * 1024) mb_ne else 64;
+    var mx4_eids_buf = mb_eids;
+    if (mx4_n_exp_alloc < mb_ne) {
+        const clamped_h = try allocator.alloc(i32, mb_pairs);
+        defer allocator.free(clamped_h);
+        for (clamped_h, 0..) |*e, i| e.* = @intCast((i * 17 + 5) % mx4_n_exp_alloc);
+        mx4_eids_buf = try arena.allocUpload(device, std.mem.sliceAsBytes(clamped_h), 128);
+    }
+    var mx4_moe_arena = try arena_mod.VramArena.init(
+        device,
+        0,
+        @as(usize, mx4_n_exp_alloc) * (mx4_q_bytes_per_exp + mx4_sc_bytes_per_exp) + 1024 * 1024,
+        mem_kind,
+    );
+    defer mx4_moe_arena.deinit(device);
+    const mx4_moe_q = try mx4_moe_arena.alloc(@as(usize, mx4_n_exp_alloc) * mx4_q_bytes_per_exp, 256);
+    const mx4_moe_sc = try mx4_moe_arena.alloc(@as(usize, mx4_n_exp_alloc) * mx4_sc_bytes_per_exp, 256);
+    try device.submitKernel(q, mk.mxfp_moe_sort, .{ 1, 1, 1 }, .{ 256, 1, 1 }, 0, std.mem.asBytes(&abi.Hix2Ds41MxfpMoeSortArgs{
+        .eids_va = mx4_eids_buf.va,
+        .sorted_token_ids_va = mx4_sorted.va,
+        .expert_ids_va = mx4_eids_blk.va,
+        .num_tokens_post_padded_va = mx4_npad.va,
+        .size_m = mb_m,
+        .top_k = mb_tk,
+        .n_experts = mx4_n_exp_alloc,
+        .block_m = 32,
+        .identity_routes = 0,
+        .pad0 = 0,
+    }), sig);
+    try device.waitSignal(q, sig, 5_000_000_000);
+    const mx4_moe_blocks: u32 = ((mb_pairs + mx4_n_exp_alloc * 31) / 32) + 1;
+    const mx4_moe_args = abi.Hix2Mxfp4MoeArgs{
+        .a_va = o_mla.va,
+        .a_scale_va = 0,
+        .c_va = mb_out.va,
+        .b_q_va = mx4_moe_q.va,
+        .b_scale_va = mx4_moe_sc.va,
+        .topk_weights_va = 0,
+        .sorted_token_ids_va = mx4_sorted.va,
+        .expert_ids_va = mx4_eids_blk.va,
+        .num_tokens_post_padded_va = mx4_npad.va,
+        .size_m = mb_m,
+        .size_n = mb_r,
+        .size_k = K,
+        .top_k = mb_tk,
+        .expert_weight_stride = (mb_r * (K / 2)) / 4,
+        .expert_scales_stride = mb_r * (K / 32),
+        .mul_topk_weight = 0,
+        .output_topk = 0,
+        .use_slc = 0,
+        .out_f32 = 0,
+    };
+    const t_mx4_moe = std.Io.Timestamp.now(io, .awake);
+    for (0..iters) |_| {
+        try device.submitKernelEx(q, mk.mxfp4_moe_gemm, .{ (mb_r + 63) / 64, mx4_moe_blocks, 1 }, .{ 128, 1, 1 }, 0, std.mem.asBytes(&mx4_moe_args), null, .{ .flush_doorbell = false });
+        try device.submitBarrier(q, &.{}, sig);
+        try device.waitSignal(q, sig, 5_000_000_000);
+    }
+    const mx4_moe_ms = @as(f64, @floatFromInt(t_mx4_moe.durationTo(std.Io.Timestamp.now(io, .awake)).nanoseconds)) / (1.0e6 * @as(f64, @floatFromInt(iters)));
 
     // Markov bias 5x (V=129280, R=256)
     const mk_emb = try arena.alloc(V * 256 * 2, 256);
@@ -2049,19 +2273,28 @@ pub fn runBenchDeepSeek41Kernels(
         },
     );
     try out.print(
-        "  moe_m1024_384x2304x5k: simt={d:.2} ms vs tg_nax={d:.2} ms\n" ++
+        "  moe_m1024_384x2304x5k: simt={d:.2} ms vs tg_nax={d:.2} ms | mxfp4_moe_nax={d:.2} ms\n" ++
             "  verify_moe_m6 (36p):   {d:.3} ms\n" ++
-            "  mtp_mxfp8_m5 (5k):     gemv={d:.3} ms vs gemm={d:.3} ms | markov_5x={d:.3} ms\n" ++
+            "  mtp_mxfp8_m5 (5k):     gemv={d:.3} ms vs gemm_nax={d:.3} ms | m1_gemv={d:.3} ms | markov_5x={d:.3} ms\n" ++
+            "  mxfp_pf_nax_m{d} (5k): mxfp8={d:.3} ms ({d:.2} TF) | mxfp4={d:.3} ms ({d:.2} TF) | m1_fp4={d:.3} ms\n" ++
             "  indexer_32k_m1:        1w={d:.3} ms vs b8_sharedQ={d:.3} ms | pf_m64={d:.2} ms vs nax={d:.2} ms\n" ++
             "  mhc_gates_m1 (24x20K): 1tg={d:.4} ms vs split64={d:.4} ms\n" ++
             "  router_m1 (384x5120):  1tg={d:.4} ms vs split48={d:.4} ms\n",
         .{
             mb1_ms,
             mb2_ms,
+            mx4_moe_ms,
             vm6_ms,
             mx8_gv_ms,
             mx8_gm_ms,
+            mx8_gv1_ms,
             mk5_ms,
+            M_PF,
+            mx8_pf_ms,
+            mx8_pf_tf,
+            mx4_pf_ms,
+            mx4_pf_tf,
+            mx4_gv1_ms,
             ix1_ms,
             ix8_ms,
             ix64_ms,

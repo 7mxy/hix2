@@ -190,6 +190,25 @@ Measured in quiet-window `2×2` `BENCHMARKING.md` ABBA (`A1, B1, B2, A2`) on **4
 - **MTP-off (`--speculator none`, `64K` `B`):** `int8` `math512/code512 = 87.07 / 87.53 tok/s` (`p95 11.62/11.58 ms`), `64K pf/dec = 2,957.9 / 68.24 tok/s`; `fp16` `math512/code512 = 85.89 / 86.11 tok/s` (`p95 11.75/11.77 ms`), `64K pf/dec = 3,328.1 / 67.57 tok/s` (`0` stalls, `evicted=0 ms`).
 - **Vision-kept (`--kv-cache int8`, NO `--no-vision`, `262K` `B`):** Auto-enables `host_embed=true` + `hc_sharded=true` + `qsa_kvstream` (`chunk=832`, `moe_offload=0`, `megakernel=true`) inside `4× 8 GiB`: `math512/code512 = 107.37 / 93.78 tok/s`, `64K/128K/200K/256K pf = 2,568.5 / 2,404.1 / 2,246.5 / 2,143.2 tok/s`, `256K dec = 41.64 tok/s`, all needles PASS, `evicted=0 ms`.
 
+### `TP=2` `262K` Dual-RDNA1 MoE Offload (`2× gfx1011`) ABBA Qualification (`PR #221`)
+
+Measured in quiet-window `2×2` `BENCHMARKING.md` ABBA (`b1_262k`, `a1_128k`, `a2_128k`, `b2_128k`) on **2× Navi 12 (`gfx1011`, `--gpus 0,1`, `8 GiB` HBM2/GPU = `16 GiB` total)** serving `BlivionIaG/Qwen4-35B-A3B-HI2-4bpw.hix2pack` (`--tokenizer .../tokenizer-compat/tokenizer.json`, loopback `127.0.0.1`, `env -u HIX2_MTP_PROF`, `kfd_evicted_ms_delta = 0.0 ms`, `zero_rocm_maps = true`). Comparing baseline `A` (`--no-vision --kv-cache int8 --no-host-embed --kv-resident 0 --max-seq-len 262144` with `HIX2_QWEN4_PREFILL_CHUNK=512 HIX2_QWEN4_AUTO_POOL_PCT=60`, `pool=1,921 MiB/rank`, `chunk=512`, `max_seqs=7`) vs zero-flag `#221` head `B` (`--no-vision --kv-cache int8`, auto `max_seq_len=262144`, `host_embed=true`, `qsa_kvstream`, `pool=3,071 MiB/rank`, `chunk=1024`, `max_seqs=2`), plus full `262K` `--kv-cache fp16` (`pool=2,712 MiB/rank`, `chunk=1024`):
+
+| Workload (`--no-vision`) | `int8` `A` Mean (`A1/A2`) | `int8` `B` Mean (`B1/B2`) | `int8` Delta | `fp16` `262K` (`B`) |
+|---|---:|---:|---:|---:|
+| `math512` (`c=1`, MTP) | `51.89 tok/s` | **`70.02 tok/s`** | **+34.9%** (`p95 62.93→44.94 ms`) | **`65.19 tok/s`** (`p95 50.85 ms`) |
+| `code512` (`c=1`, MTP) | `38.28 tok/s` | **`53.22 tok/s`** | **+39.0%** (`p95 72.69→48.91 ms`) | **`54.97 tok/s`** (`p95 53.97 ms`) |
+| Cold `16K` pf / dec | `351.14 / 37.80` | **`746.47 / 53.16`** | **2.13× pf / +40.6% dec** | **`624.69 / 61.46`** |
+| Cold `64K` pf / dec | `352.02 / 31.02` | **`737.38 / 38.77`** | **2.09× pf / +25.0% dec** | **`630.83 / 38.74`** |
+| Cold `128K` pf / dec (needle) | `350.01 / 28.32` | **`735.25 / 32.37`** (PASS) | **2.10× pf / +14.3% dec** | **`634.79 / 28.71`** (PASS) |
+| Cold `200K` pf / dec (needle) | `—` | **`714.40 / 26.77`** (`B1`, PASS) | — | **`620.56 / 23.39`** (PASS) |
+| Cold `256K` (`255,744`/`253,902`) pf / dec (needle) | `—` | **`702.67 / 24.10`** (`B1`, PASS) | — | **`615.93 / 20.97`** (PASS) |
+| `c4_4k` agg / per-req | `7.30 / 15.48` | **`13.50 / 23.69`** | **1.85× agg / +53.0% per-req** (`p95 438.59→224.55 ms`) | **`11.83 / 16.14`** |
+| `mixed_1dec4k_1cold16k` | `118.97 pf / 5.98 dec` | **`258.71 pf / 13.26 dec`** (`p95 234.30 ms`) | **2.17× pf / 2.22× dec** | **`193.63 pf / 9.27 dec`** |
+
+- **MTP-off (`--speculator none --no-vision --kv-cache int8`, `64K` `B`):** Auto `max_seq_len=262144`, `pool=3,914 MiB/rank` (`82.92%` hit rate), `chunk=1024`: `math512/code512 = 47.45 / 45.05 tok/s` (`p95 23.49/26.21 ms`), `16K pf/dec = 939.06 / 39.26 tok/s`, `64K pf/dec = 927.79 / 28.79 tok/s`, `c4_4k = 13.33 agg / 18.66 per-req`, `mixed = 222.41 pf / 8.73 dec` (`0` stalls, `evicted=0 ms`).
+- **Vision-kept (`--kv-cache int8`, NO `--no-vision`, `B`):** Auto `max_seq_len=198656`, `host_embed=true`, `qsa_kvstream`, `pool=2,551 MiB/rank`, `chunk=512`: `math512/code512 = 62.98 / 47.24 tok/s`, `16K/64K/128K pf = 414.31 / 411.03 / 400.98 tok/s`, `dec = 46.22 / 34.22 / 31.91 tok/s`, `128K` needle PASS, `c4_4k = 11.48 agg / 15.82 per-req`, `mixed = 174.26 pf / 10.02 dec`, `evicted=0 ms`.
+
 ### Decode Roofline & Batched Serve (`PR #64` / `perf/qwen4-aql-ring`)
 
 | Workload | Branch / Commit | V620 (`gfx1030`) | RX 7900 XTX (`gfx1100`) | Notes |

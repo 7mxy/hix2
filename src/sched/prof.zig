@@ -302,7 +302,7 @@ pub const ProfSession = struct {
     gpu_clock0: u64 = 0,
     sys_clock0: u64 = 0,
     sys_freq: u64 = 1_000_000_000,
-    gpu_tick_hz: u64 = 100_000_000,
+    gpu_tick_hz: u64 = hal.GPU_TICK_HZ,
 
     // Unprivileged KFD SMI event fd
     smi_fd: i32 = -1,

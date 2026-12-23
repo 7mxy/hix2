@@ -243,7 +243,7 @@ pub fn runBenchMistral5Kernels(
     const t_all0 = nowNs();
     const iters: u32 = @min(@max(iters_in, 5), 25);
     const g = topo.gpus[0];
-    const sys_freq: u64 = if (device.getClockCounters(0)) |ck| (if (ck.system_freq > 0) ck.system_freq else 100_000_000) else |_| 100_000_000;
+    const sys_freq: u64 = hal.GPU_TICK_HZ;
 
     try out.print("[mistral5-kernels] gfx_target={d} cu={d} iters={d} (TP=4 production shapes)\n", .{
         g.gfx_target, g.simd_count / 2, iters,

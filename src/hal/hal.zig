@@ -117,6 +117,11 @@ pub const ClockCounters = struct {
     system_freq: u64 = 0,
 };
 
+/// Hardware wall-clock rate for AQL `AmdSignal.start_ts` / `end_ts` timestamps on RDNA KFD
+/// (verified via `AMDGPU_INFO_TIMESTAMP` and `gpu_clock_counter` on gfx1030). Do NOT use
+/// `ClockCounters.system_freq`, which is the 1 GHz host monotonic clock (10x distortion).
+pub const GPU_TICK_HZ: u64 = 100_000_000;
+
 pub const SignalTimestamps = struct {
     start_ts: u64 = 0,
     end_ts: u64 = 0,

@@ -3791,7 +3791,7 @@ pub fn runBenchQwen4Kernels(
     const iters_light: u32 = @max(@as(u32, 1), cli_iters);
     const iters_heavy: u32 = @max(@as(u32, 1), @min(cli_iters, 30));
     const cu_count = prefill_heuristics.cuCount(device, 0);
-    const gpu_tick_hz: u64 = 100_000_000;
+    const gpu_tick_hz: u64 = hal.GPU_TICK_HZ;
 
     var arch_buf: [16]u8 = undefined;
     const arch_str = hal.formatGfxArch(topo.gpus[0].gfx_target, &arch_buf);

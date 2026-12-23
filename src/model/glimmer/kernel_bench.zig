@@ -167,13 +167,10 @@ pub fn runBenchGlimmerKernels(
     const gfx_target = device.gfxTarget(dev_idx);
     const wmma_on = try cfgm.resolveWmmaEnabled(gfx_target, wmma_mode);
     const iters: u32 = if (iters_in >= 200) 16 else @max(iters_in, 1);
-    const sys_freq: u64 = if (device.getClockCounters(dev_idx)) |ck|
-        (if (ck.system_freq > 0) ck.system_freq else 100_000_000)
-    else |_|
-        100_000_000;
+    const sys_freq: u64 = hal.GPU_TICK_HZ;
 
     try out.print(
-        "[glimmer-kernels] gfxTarget={d} wmma={} iters={d} sys_freq={d}Hz\n",
+        "[glimmer-kernels] gfxTarget={d} wmma={} iters={d} gpu_tick_hz={d}Hz\n",
         .{ gfx_target, wmma_on, iters, sys_freq },
     );
     try out.flush();

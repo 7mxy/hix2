@@ -1234,6 +1234,8 @@ test {
     _ = multimodal_decode;
     _ = openai_anthropic;
     _ = io_uring_http;
+    _ = @import("server/reasoning.zig");
+    _ = @import("model/mistral5/tools.zig");
     _ = continuous_batch;
     _ = continuous_batch_bench;
     _ = p2p_tp;

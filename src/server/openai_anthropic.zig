@@ -6,6 +6,7 @@ const video_group = @import("video_group.zig");
 const video_container = @import("video_container.zig");
 const vcn = @import("../hal/vcn.zig");
 const telemetry = @import("../gpu/telemetry.zig");
+const mistral5_tools = @import("../model/mistral5/tools.zig");
 
 pub const SamplingParams = util.sampling.SamplingParams;
 pub const ChatTemplate = model_config.ChatTemplateKind;
@@ -76,6 +77,7 @@ pub const ParsedApiRequest = struct {
     images: []mm.DecodedImage,
     sampling: SamplingParams,
     include_usage: bool = false,
+    allow_native_tools: bool = false,
 
     pub fn deinit(self: *ParsedApiRequest) void {
         self.allocator.free(self.model_name);
@@ -103,9 +105,23 @@ pub fn matchRoute(method: []const u8, target: []const u8) RouteKind {
 }
 
 fn jsonFloat(v: std.json.Value) ?f32 {
-    return switch (v) {
+    const result: f32 = switch (v) {
         .float => |f| @floatCast(f),
         .integer => |i| @floatFromInt(i),
+        .number_string => |s| std.fmt.parseFloat(f32, s) catch return null,
+        else => return null,
+    };
+    if (!std.math.isFinite(result)) return null;
+    return result;
+}
+
+fn jsonInt(v: std.json.Value) ?i64 {
+    return switch (v) {
+        .integer => |i| i,
+        .number_string => |s| {
+            const parsed = std.fmt.parseInt(i64, s, 10) catch return null;
+            return parsed;
+        },
         else => null,
     };
 }
@@ -257,12 +273,13 @@ fn appendMediaFramesFromArray(
     }
 }
 
-fn appendContentValue(
+fn appendContentValueEx(
     allocator: std.mem.Allocator,
     val: std.json.Value,
     prompt_out: *std.ArrayList(u8),
     imgs_out: *std.ArrayList(mm.DecodedImage),
     opts: ParseOpts,
+    allow_thinking: bool,
 ) !void {
     switch (val) {
         .string => |s| try prompt_out.appendSlice(allocator, s),
@@ -277,7 +294,16 @@ fn appendContentValue(
                     else => "",
                 } else "";
 
-                if (std.mem.eql(u8, ptype, "text")) {
+                if (allow_thinking and std.mem.eql(u8, ptype, "thinking")) {
+                    if (obj.get("thinking")) |thinking| {
+                        if (thinking == .string) {
+                            try prompt_out.appendSlice(allocator, "[THINK]");
+                            try prompt_out.appendSlice(allocator, thinking.string);
+                            const closed = if (obj.get("closed")) |cv| cv == .bool and cv.bool else true;
+                            if (closed) try prompt_out.appendSlice(allocator, "[/THINK]");
+                        }
+                    }
+                } else if (std.mem.eql(u8, ptype, "text")) {
                     if (obj.get("text")) |tx| {
                         if (tx == .string) try prompt_out.appendSlice(allocator, tx.string);
                     }
@@ -380,6 +406,16 @@ fn appendContentValue(
     }
 }
 
+fn appendContentValue(
+    allocator: std.mem.Allocator,
+    val: std.json.Value,
+    prompt_out: *std.ArrayList(u8),
+    imgs_out: *std.ArrayList(mm.DecodedImage),
+    opts: ParseOpts,
+) !void {
+    return appendContentValueEx(allocator, val, prompt_out, imgs_out, opts, false);
+}
+
 fn appendChatTurn(
     allocator: std.mem.Allocator,
     prompt: *std.ArrayList(u8),
@@ -388,13 +424,52 @@ fn appendChatTurn(
     images: *std.ArrayList(mm.DecodedImage),
     opts: ParseOpts,
 ) !void {
+    return appendChatTurnEx(allocator, prompt, role, content_val, images, opts, null, null, null);
+}
+
+fn appendChatTurnEx(
+    allocator: std.mem.Allocator,
+    prompt: *std.ArrayList(u8),
+    role: []const u8,
+    content_val: ?std.json.Value,
+    images: *std.ArrayList(mm.DecodedImage),
+    opts: ParseOpts,
+    tool_calls: ?std.json.Value,
+    reasoning_content: ?std.json.Value,
+    reasoning: ?std.json.Value,
+) !void {
     if (opts.template == .mistral5) {
-        if (std.mem.eql(u8, role, "system")) {
+        if (std.mem.eql(u8, role, "system") or std.mem.eql(u8, role, "developer")) {
             try prompt.appendSlice(allocator, "[SYSTEM_PROMPT]");
             if (content_val) |cv| try appendContentValue(allocator, cv, prompt, images, opts);
             try prompt.appendSlice(allocator, "[/SYSTEM_PROMPT]");
         } else if (std.mem.eql(u8, role, "assistant")) {
-            if (content_val) |cv| try appendContentValue(allocator, cv, prompt, images, opts);
+            var reasoning_text: ?[]const u8 = null;
+            if (reasoning_content) |rc| {
+                if (rc != .null) {
+                    if (rc != .string) return error.InvalidJsonBody;
+                    reasoning_text = rc.string;
+                } else if (reasoning) |r| {
+                    if (r != .null) {
+                        if (r != .string) return error.InvalidJsonBody;
+                        reasoning_text = r.string;
+                    }
+                }
+            } else if (reasoning) |r| {
+                if (r != .null) {
+                    if (r != .string) return error.InvalidJsonBody;
+                    reasoning_text = r.string;
+                }
+            }
+            if (reasoning_text) |rt| {
+                if (rt.len > 0) {
+                    try prompt.appendSlice(allocator, "[THINK]");
+                    try prompt.appendSlice(allocator, rt);
+                    try prompt.appendSlice(allocator, "[/THINK]");
+                }
+            }
+            if (content_val) |cv| try appendContentValueEx(allocator, cv, prompt, images, opts, true);
+            if (tool_calls) |tc| try mistral5_tools.appendToolCallHistory(allocator, prompt, tc);
             try prompt.appendSlice(allocator, "</s>");
         } else if (std.mem.eql(u8, role, "tool")) {
             try prompt.appendSlice(allocator, "[TOOL_RESULTS]");
@@ -448,6 +523,12 @@ fn appendChatTurn(
         try appendContentValue(allocator, cv, prompt, images, opts);
     }
     try prompt.appendSlice(allocator, end_tag);
+}
+
+fn appendMistralModelSettings(allocator: std.mem.Allocator, prompt: *std.ArrayList(u8), effort: []const u8) !void {
+    try prompt.appendSlice(allocator, "[MODEL_SETTINGS]{\"reasoning_effort\": \"");
+    try prompt.appendSlice(allocator, effort);
+    try prompt.appendSlice(allocator, "\"}[/MODEL_SETTINGS]");
 }
 
 fn appendChatAssistantPrefix(allocator: std.mem.Allocator, prompt: *std.ArrayList(u8), template: ChatTemplate) !void {
@@ -535,6 +616,9 @@ pub fn parseApiRequestWithOpts(
 
     var sampling = SamplingParams{ .seed = 0x1234_5678_9ABC_DEF0 };
     var include_usage = false;
+    var allow_native_tools = false;
+    var mistral_reasoning_effort: []const u8 = "high";
+    var mistral_thinking_disabled = false;
     if (route == .health or route == .models or route == .metrics or route == .debug_profile or route == .spotlight_probe or route == .spotlight or route == .decisions_probe or route == .decisions or route == .not_found or body.len == 0) {
         return .{
             .allocator = allocator,
@@ -549,7 +633,7 @@ pub fn parseApiRequestWithOpts(
 
     var parse_arena = std.heap.ArenaAllocator.init(allocator);
     defer parse_arena.deinit();
-    const parsed = std.json.parseFromSlice(std.json.Value, parse_arena.allocator(), body, .{}) catch |err| switch (err) {
+    const parsed = std.json.parseFromSlice(std.json.Value, parse_arena.allocator(), body, .{ .parse_numbers = false }) catch |err| switch (err) {
         error.OutOfMemory => return error.OutOfMemory,
         else => return error.InvalidJsonBody,
     };
@@ -565,9 +649,13 @@ pub fn parseApiRequestWithOpts(
         }
     }
     if (root.get("max_tokens")) |mt| {
-        if (mt == .integer and mt.integer > 0) sampling.max_tokens = @intCast(mt.integer);
+        if (jsonInt(mt)) |i| if (i > 0) {
+            sampling.max_tokens = @intCast(i);
+        };
     } else if (root.get("max_completion_tokens")) |mt2| {
-        if (mt2 == .integer and mt2.integer > 0) sampling.max_tokens = @intCast(mt2.integer);
+        if (jsonInt(mt2)) |i| if (i > 0) {
+            sampling.max_tokens = @intCast(i);
+        };
     }
     if (root.get("temperature")) |tv| {
         if (jsonFloat(tv)) |f| sampling.temperature = @max(f, 0.0);
@@ -576,10 +664,12 @@ pub fn parseApiRequestWithOpts(
         if (jsonFloat(pv)) |f| sampling.top_p = std.math.clamp(f, 0.0, 1.0);
     }
     if (root.get("top_k")) |kv| {
-        if (kv == .integer and kv.integer >= 0) sampling.top_k = @intCast(kv.integer);
+        if (jsonInt(kv)) |i| if (i >= 0) {
+            sampling.top_k = @intCast(i);
+        };
     }
     if (root.get("seed")) |sv| {
-        if (sv == .integer) sampling.seed = @bitCast(sv.integer);
+        if (jsonInt(sv)) |i| sampling.seed = @bitCast(i);
     }
     if (root.get("stream")) |stv| {
         if (stv == .bool) sampling.stream = stv.bool;
@@ -598,6 +688,33 @@ pub fn parseApiRequestWithOpts(
         if (sov == .object) {
             if (sov.object.get("include_usage")) |iuv| {
                 if (iuv == .bool) include_usage = iuv.bool;
+            }
+        }
+    }
+    if (template == .mistral5 and (route == .chat_completions or route == .anthropic_messages)) {
+        if (root.get("reasoning_effort")) |effort_value| {
+            if (effort_value != .null) {
+                if (effort_value != .string) return error.InvalidJsonBody;
+                const effort = effort_value.string;
+                if (std.mem.eql(u8, effort, "low") or std.mem.eql(u8, effort, "minimal")) {
+                    mistral_reasoning_effort = "low";
+                } else if (std.mem.eql(u8, effort, "high") or std.mem.eql(u8, effort, "medium")) {
+                    mistral_reasoning_effort = "high";
+                } else if (std.mem.eql(u8, effort, "max") or std.mem.eql(u8, effort, "xhigh")) {
+                    mistral_reasoning_effort = "max";
+                } else if (std.mem.eql(u8, effort, "none")) {
+                    mistral_reasoning_effort = "low";
+                    mistral_thinking_disabled = true;
+                } else {
+                    return error.InvalidJsonBody;
+                }
+            }
+        }
+        if (root.get("enable_thinking")) |enable_value| {
+            if (enable_value != .bool) return error.InvalidJsonBody;
+            if (!enable_value.bool) {
+                mistral_reasoning_effort = "low";
+                mistral_thinking_disabled = true;
             }
         }
     }
@@ -637,6 +754,33 @@ pub fn parseApiRequestWithOpts(
                     }
                 };
             }
+            var mistral_tools: ?std.json.Value = null;
+            var mistral_tools_emitted = false;
+            if (template == .mistral5) {
+                var tools_disabled = false;
+                if (root.get("tool_choice")) |choice| {
+                    switch (choice) {
+                        .null => {},
+                        .string => |s| {
+                            if (std.mem.eql(u8, s, "none")) {
+                                tools_disabled = true;
+                            } else if (!std.mem.eql(u8, s, "auto")) {
+                                return error.InvalidJsonBody;
+                            }
+                        },
+                        else => return error.InvalidJsonBody,
+                    }
+                }
+                if (root.get("tools")) |tools_value| {
+                    if (tools_value != .null) {
+                        if (tools_value != .array) return error.InvalidJsonBody;
+                        if (!tools_disabled and tools_value.array.items.len > 0) {
+                            mistral_tools = tools_value;
+                            allow_native_tools = true;
+                        }
+                    }
+                }
+            }
             if (root.get("messages")) |msgs_v| {
                 if (msgs_v == .array) {
                     var first = true;
@@ -661,14 +805,25 @@ pub fn parseApiRequestWithOpts(
                             try prompt.appendSlice(allocator, "<|im_end|>\n");
                         }
                         first = false;
+                        if (template == .mistral5 and !mistral_tools_emitted and std.mem.eql(u8, role, "user")) {
+                            if (mistral_tools) |tools_value| try mistral5_tools.appendAvailableTools(allocator, &prompt, tools_value);
+                            try appendMistralModelSettings(allocator, &prompt, mistral_reasoning_effort);
+                            mistral_tools_emitted = true;
+                        }
                         if (template == .muse_glimmer and prompt.items.len == "<|begin_of_text|>".len and
                             !std.mem.eql(u8, role, "system") and !std.mem.eql(u8, role, "developer"))
                         {
                             try prompt.appendSlice(allocator, muse_glimmer_default_system_turn);
                         }
-                        try appendChatTurn(allocator, &prompt, role, m_obj.get("content"), &images, opts);
+                        try appendChatTurnEx(allocator, &prompt, role, m_obj.get("content"), &images, opts, m_obj.get("tool_calls"), m_obj.get("reasoning_content"), m_obj.get("reasoning"));
+                    }
+                    if (template == .mistral5 and !mistral_tools_emitted) {
+                        if (mistral_tools) |tools_value| try mistral5_tools.appendAvailableTools(allocator, &prompt, tools_value);
+                        try appendMistralModelSettings(allocator, &prompt, mistral_reasoning_effort);
+                        mistral_tools_emitted = true;
                     }
                     try appendChatAssistantPrefix(allocator, &prompt, template);
+                    if (template == .mistral5 and mistral_thinking_disabled) try prompt.appendSlice(allocator, "[THINK][/THINK]");
                     try prompt.appendSlice(allocator, speech_marker);
                 }
             }
@@ -680,6 +835,7 @@ pub fn parseApiRequestWithOpts(
             } else if (template == .muse_glimmer) {
                 try prompt.appendSlice(allocator, muse_glimmer_default_system_turn);
             }
+            var mistral_settings_emitted = false;
             if (root.get("messages")) |msgs_v| {
                 if (msgs_v == .array) {
                     for (msgs_v.array.items) |msg_v| {
@@ -688,9 +844,18 @@ pub fn parseApiRequestWithOpts(
                             else => continue,
                         };
                         const role = if (m_obj.get("role")) |rv| (if (rv == .string) rv.string else "user") else "user";
-                        try appendChatTurn(allocator, &prompt, role, m_obj.get("content"), &images, opts);
+                        if (template == .mistral5 and !mistral_settings_emitted and std.mem.eql(u8, role, "user")) {
+                            try appendMistralModelSettings(allocator, &prompt, mistral_reasoning_effort);
+                            mistral_settings_emitted = true;
+                        }
+                        try appendChatTurnEx(allocator, &prompt, role, m_obj.get("content"), &images, opts, m_obj.get("tool_calls"), m_obj.get("reasoning_content"), m_obj.get("reasoning"));
+                    }
+                    if (template == .mistral5 and !mistral_settings_emitted) {
+                        try appendMistralModelSettings(allocator, &prompt, mistral_reasoning_effort);
+                        mistral_settings_emitted = true;
                     }
                     try appendChatAssistantPrefix(allocator, &prompt, template);
+                    if (template == .mistral5 and mistral_thinking_disabled) try prompt.appendSlice(allocator, "[THINK][/THINK]");
                 }
             }
         },
@@ -706,6 +871,7 @@ pub fn parseApiRequestWithOpts(
         .images = try images.toOwnedSlice(allocator),
         .sampling = sampling,
         .include_usage = include_usage,
+        .allow_native_tools = allow_native_tools,
     };
 }
 
@@ -1375,11 +1541,34 @@ pub fn formatOpenAiSseAudio(allocator: std.mem.Allocator, req_id: u64, model_nam
     return try out.toOwnedSlice(allocator);
 }
 
-pub fn formatChatCompletionJson(
+fn appendToolCallJson(
+    allocator: std.mem.Allocator,
+    out: *std.ArrayList(u8),
+    call: mistral5_tools.ToolCall,
+    stream_index: ?usize,
+) !void {
+    if (stream_index) |index| {
+        var buf: [64]u8 = undefined;
+        try out.appendSlice(allocator, try std.fmt.bufPrint(&buf, "{{\"index\":{d},", .{index}));
+    } else {
+        try out.append(allocator, '{');
+    }
+    try out.appendSlice(allocator, "\"id\":");
+    try appendJsonEscaped(allocator, out, call.id);
+    try out.appendSlice(allocator, ",\"type\":\"function\",\"function\":{\"name\":");
+    try appendJsonEscaped(allocator, out, call.name);
+    try out.appendSlice(allocator, ",\"arguments\":");
+    try appendJsonEscaped(allocator, out, call.arguments);
+    try out.appendSlice(allocator, "}}");
+}
+
+fn formatChatCompletionJsonEx(
     allocator: std.mem.Allocator,
     req_id: u64,
     model_name: []const u8,
     text: []const u8,
+    reasoning_content: ?[]const u8,
+    tool_calls: ?[]const mistral5_tools.ToolCall,
     prompt_tokens: usize,
     completion_tokens: usize,
     cached_prompt_tokens: usize,
@@ -1392,10 +1581,104 @@ pub fn formatChatCompletionJson(
     try appendJsonEscaped(allocator, &out, model_name);
     try out.appendSlice(allocator, ",\"choices\":[{\"index\":0,\"message\":{\"role\":\"assistant\",\"content\":");
     try appendJsonEscaped(allocator, &out, text);
+    if (reasoning_content) |reasoning| {
+        try out.appendSlice(allocator, ",\"reasoning_content\":");
+        try appendJsonEscaped(allocator, &out, reasoning);
+    }
+    if (tool_calls) |calls| {
+        if (calls.len > 0) {
+            try out.appendSlice(allocator, ",\"tool_calls\":[");
+            for (calls, 0..) |call, i| {
+                if (i != 0) try out.append(allocator, ',');
+                try appendToolCallJson(allocator, &out, call, null);
+            }
+            try out.append(allocator, ']');
+        }
+    }
     try out.appendSlice(allocator, try std.fmt.bufPrint(&buf, "}},\"finish_reason\":\"{s}\"}}],\"usage\":", .{finish_reason}));
     try appendUsageJson(allocator, &out, prompt_tokens, completion_tokens, cached_prompt_tokens);
     try out.appendSlice(allocator, "}\n");
     return try out.toOwnedSlice(allocator);
+}
+
+pub fn formatChatCompletionJson(
+    allocator: std.mem.Allocator,
+    req_id: u64,
+    model_name: []const u8,
+    text: []const u8,
+    prompt_tokens: usize,
+    completion_tokens: usize,
+    cached_prompt_tokens: usize,
+    finish_reason: []const u8,
+) ![]u8 {
+    return formatChatCompletionJsonEx(allocator, req_id, model_name, text, null, null, prompt_tokens, completion_tokens, cached_prompt_tokens, finish_reason);
+}
+
+pub fn formatChatCompletionJsonWithReasoning(
+    allocator: std.mem.Allocator,
+    req_id: u64,
+    model_name: []const u8,
+    text: []const u8,
+    reasoning_content: ?[]const u8,
+    prompt_tokens: usize,
+    completion_tokens: usize,
+    cached_prompt_tokens: usize,
+    finish_reason: []const u8,
+) ![]u8 {
+    return formatChatCompletionJsonEx(allocator, req_id, model_name, text, reasoning_content, null, prompt_tokens, completion_tokens, cached_prompt_tokens, finish_reason);
+}
+
+pub fn formatChatCompletionJsonWithReasoningAndTools(
+    allocator: std.mem.Allocator,
+    req_id: u64,
+    model_name: []const u8,
+    text: []const u8,
+    reasoning_content: ?[]const u8,
+    tool_calls: []const mistral5_tools.ToolCall,
+    prompt_tokens: usize,
+    completion_tokens: usize,
+    cached_prompt_tokens: usize,
+    finish_reason: []const u8,
+) ![]u8 {
+    return formatChatCompletionJsonEx(allocator, req_id, model_name, text, reasoning_content, tool_calls, prompt_tokens, completion_tokens, cached_prompt_tokens, finish_reason);
+}
+
+pub fn formatChatCompletionJsonWithTools(
+    allocator: std.mem.Allocator,
+    req_id: u64,
+    model_name: []const u8,
+    text: []const u8,
+    tool_calls: []const mistral5_tools.ToolCall,
+    prompt_tokens: usize,
+    completion_tokens: usize,
+    cached_prompt_tokens: usize,
+    finish_reason: []const u8,
+) ![]u8 {
+    return formatChatCompletionJsonEx(allocator, req_id, model_name, text, null, tool_calls, prompt_tokens, completion_tokens, cached_prompt_tokens, finish_reason);
+}
+
+/// Append a streaming OpenAI delta containing complete function calls. Mistral
+/// 5 call payloads are buffered until their JSON object is complete, so each
+/// streamed tool call is self-contained and has a stable index.
+pub fn appendOpenAiSseToolCallsEscaped(
+    allocator: std.mem.Allocator,
+    out: *std.ArrayList(u8),
+    req_id: u64,
+    escaped_model: []const u8,
+    tool_calls: []const mistral5_tools.ToolCall,
+    finish_reason: []const u8,
+) !void {
+    var buf: [256]u8 = undefined;
+    try out.appendSlice(allocator, try std.fmt.bufPrint(&buf, "data: {{\"id\":\"chatcmpl-hix2-{d}\",\"object\":\"chat.completion.chunk\",\"model\":", .{req_id}));
+    try out.appendSlice(allocator, escaped_model);
+    try out.appendSlice(allocator, ",\"choices\":[{\"index\":0,\"delta\":{\"tool_calls\":[");
+    for (tool_calls, 0..) |call, i| {
+        if (i != 0) try out.append(allocator, ',');
+        try appendToolCallJson(allocator, out, call, i);
+    }
+    try out.appendSlice(allocator, "]},\"finish_reason\":");
+    try appendJsonEscaped(allocator, out, finish_reason);
+    try out.appendSlice(allocator, "}]}\n\n");
 }
 
 /// Appends the final OpenAI SSE usage chunk (`choices: []`, `usage` + `prompt_tokens_details.cached_tokens`).
@@ -1480,6 +1763,45 @@ pub fn appendOpenAiSseDeltaEscaped(
             try out.appendSlice(allocator, ",\"finish_reason\":null}]}\n\n");
         }
     }
+}
+
+/// Append an OpenAI SSE delta containing Mistral reasoning text.
+pub fn appendOpenAiSseReasoningDeltaEscaped(
+    allocator: std.mem.Allocator,
+    out: *std.ArrayList(u8),
+    req_id: u64,
+    escaped_model: []const u8,
+    delta_text: []const u8,
+    finish_reason: ?[]const u8,
+) !void {
+    var buf: [256]u8 = undefined;
+    try out.appendSlice(allocator, try std.fmt.bufPrint(&buf, "data: {{\"id\":\"chatcmpl-hix2-{d}\",\"object\":\"chat.completion.chunk\",\"model\":", .{req_id}));
+    try out.appendSlice(allocator, escaped_model);
+    try out.appendSlice(allocator, ",\"choices\":[{\"index\":0,\"delta\":{");
+    if (delta_text.len > 0) {
+        try out.appendSlice(allocator, "\"reasoning_content\":");
+        try appendJsonEscaped(allocator, out, delta_text);
+    }
+    if (finish_reason) |fr| {
+        try out.appendSlice(allocator, try std.fmt.bufPrint(&buf, "}},\"finish_reason\":\"{s}\"}}]}}\n\n", .{fr}));
+    } else {
+        try out.appendSlice(allocator, "},\"finish_reason\":null}]}\n\n");
+    }
+}
+
+pub fn formatOpenAiSseReasoningDelta(
+    allocator: std.mem.Allocator,
+    req_id: u64,
+    model_name: []const u8,
+    delta_text: []const u8,
+    finish_reason: ?[]const u8,
+) ![]u8 {
+    var out = std.ArrayList(u8).empty;
+    errdefer out.deinit(allocator);
+    const esc_model = try jsonEscapedAlloc(allocator, model_name);
+    defer allocator.free(esc_model);
+    try appendOpenAiSseReasoningDeltaEscaped(allocator, &out, req_id, esc_model, delta_text, finish_reason);
+    return try out.toOwnedSlice(allocator);
 }
 
 pub fn formatOpenAiSseDelta(
@@ -1739,7 +2061,7 @@ test "parseApiRequestWithTemplate formats ChatML for OpenAI and Anthropic routes
     var m5_req = try parseApiRequestWithTemplate(allocator, "POST", "/v1/chat/completions", oai_body, "mistral5", .mistral5);
     defer m5_req.deinit();
     try std.testing.expectEqualStrings(
-        "<s>[SYSTEM_PROMPT]Be concise.[/SYSTEM_PROMPT][INST]Hi[/INST]",
+        "<s>[SYSTEM_PROMPT]Be concise.[/SYSTEM_PROMPT][MODEL_SETTINGS]{\"reasoning_effort\": \"high\"}[/MODEL_SETTINGS][INST]Hi[/INST]",
         m5_req.prompt_text,
     );
     var mg_req = try parseApiRequestWithTemplate(allocator, "POST", "/v1/chat/completions", oai_body, "muse-glimmer-1.5-30b", .muse_glimmer);
@@ -1945,4 +2267,94 @@ test "deepseek41 chat template marks prior assistant turns with Assistant token"
         "<｜begin▁of▁sentence｜><｜System｜>Be concise.<｜System｜>Use metric.<｜User｜>Hi<｜Assistant｜>Hello!<｜end▁of▁sentence｜><｜User｜>2+2?<｜Assistant｜><think>",
         req.prompt_text,
     );
+}
+
+test "Mistral5 native tools render request history and structured responses" {
+    const allocator = std.testing.allocator;
+    const body =
+        \\{"model":"mistral5","tools":[{"type":"function","function":{"name":"get_weather","description":"Weather","parameters":{"type":"object"}}}],"messages":[{"role":"system","content":"Sys"},{"role":"user","content":"Weather?"},{"role":"assistant","content":"","tool_calls":[{"id":"abc","type":"function","function":{"name":"get_weather","arguments":"{\"city\":\"Paris\"}"}}]},{"role":"tool","tool_call_id":"abc","content":"sunny"}]}
+    ;
+    var req = try parseApiRequestWithTemplate(allocator, "POST", "/v1/chat/completions", body, "mistral5", .mistral5);
+    defer req.deinit();
+    try std.testing.expect(req.allow_native_tools);
+    try std.testing.expectEqualStrings(
+        "<s>[SYSTEM_PROMPT]Sys[/SYSTEM_PROMPT][AVAILABLE_TOOLS][{\"type\":\"function\",\"function\":{\"name\":\"get_weather\",\"description\":\"Weather\",\"parameters\":{\"type\":\"object\"}}}][/AVAILABLE_TOOLS][MODEL_SETTINGS]{\"reasoning_effort\": \"high\"}[/MODEL_SETTINGS][INST]Weather?[/INST][TOOL_CALLS]get_weather[ARGS]{\"city\":\"Paris\"}</s>[TOOL_RESULTS]sunny[/TOOL_RESULTS]",
+        req.prompt_text,
+    );
+
+    const none_body = "{\"model\":\"mistral5\",\"tool_choice\":\"none\",\"tools\":[{\"type\":\"function\",\"function\":{\"name\":\"get_weather\"}}],\"messages\":[{\"role\":\"user\",\"content\":\"Hi\"}]}";
+    var none_req = try parseApiRequestWithTemplate(allocator, "POST", "/v1/chat/completions", none_body, "mistral5", .mistral5);
+    defer none_req.deinit();
+    try std.testing.expect(!none_req.allow_native_tools);
+    try std.testing.expect(std.mem.indexOf(u8, none_req.prompt_text, "[AVAILABLE_TOOLS]") == null);
+
+    const auto_body = "{\"model\":\"mistral5\",\"tool_choice\":\"auto\",\"tools\":[{\"type\":\"function\",\"function\":{\"name\":\"get_weather\"}}],\"messages\":[{\"role\":\"user\",\"content\":\"Hi\"}]}";
+    var auto_req = try parseApiRequestWithTemplate(allocator, "POST", "/v1/chat/completions", auto_body, "mistral5", .mistral5);
+    defer auto_req.deinit();
+    try std.testing.expect(auto_req.allow_native_tools);
+
+    const required_body = "{\"model\":\"mistral5\",\"tool_choice\":\"required\",\"tools\":[{\"type\":\"function\",\"function\":{\"name\":\"get_weather\"}}],\"messages\":[{\"role\":\"user\",\"content\":\"Hi\"}]}";
+    try std.testing.expectError(error.InvalidJsonBody, parseApiRequestWithTemplate(allocator, "POST", "/v1/chat/completions", required_body, "mistral5", .mistral5));
+
+    const named_body = "{\"model\":\"mistral5\",\"tool_choice\":{\"type\":\"function\",\"function\":{\"name\":\"get_weather\"}},\"tools\":[{\"type\":\"function\",\"function\":{\"name\":\"get_weather\"}}],\"messages\":[{\"role\":\"user\",\"content\":\"Hi\"}]}";
+    try std.testing.expectError(error.InvalidJsonBody, parseApiRequestWithTemplate(allocator, "POST", "/v1/chat/completions", named_body, "mistral5", .mistral5));
+
+    const sys_only_body = "{\"model\":\"mistral5\",\"reasoning_effort\":\"max\",\"tools\":[{\"type\":\"function\",\"function\":{\"name\":\"get_weather\"}}],\"messages\":[{\"role\":\"system\",\"content\":\"Sys\"}]}";
+    var sys_only_req = try parseApiRequestWithTemplate(allocator, "POST", "/v1/chat/completions", sys_only_body, "mistral5", .mistral5);
+    defer sys_only_req.deinit();
+    try std.testing.expect(std.mem.indexOf(u8, sys_only_req.prompt_text, "[AVAILABLE_TOOLS]") != null);
+    try std.testing.expect(std.mem.indexOf(u8, sys_only_req.prompt_text, "\"reasoning_effort\": \"max\"") != null);
+
+    const sys_only_anth_body = "{\"model\":\"mistral5\",\"reasoning_effort\":\"max\",\"system\":\"Sys\",\"messages\":[]}";
+    var sys_only_anth_req = try parseApiRequestWithTemplate(allocator, "POST", "/v1/messages", sys_only_anth_body, "mistral5", .mistral5);
+    defer sys_only_anth_req.deinit();
+    try std.testing.expect(std.mem.indexOf(u8, sys_only_anth_req.prompt_text, "\"reasoning_effort\": \"max\"") != null);
+
+    const plain_body = "{\"model\":\"mistral5\",\"messages\":[{\"role\":\"user\",\"content\":\"Hi\"}]}";
+    var plain_req = try parseApiRequestWithTemplate(allocator, "POST", "/v1/chat/completions", plain_body, "mistral5", .mistral5);
+    defer plain_req.deinit();
+    try std.testing.expect(!plain_req.allow_native_tools);
+
+    const precision_body = "{\"model\":\"mistral5\",\"tools\":[{\"type\":\"function\",\"function\":{\"name\":\"get_weather\",\"parameters\":{\"type\":\"object\",\"maximum\":0.123456789012345678901}}}],\"messages\":[{\"role\":\"user\",\"content\":\"Hi\"}]}";
+    var precision_req = try parseApiRequestWithTemplate(allocator, "POST", "/v1/chat/completions", precision_body, "mistral5", .mistral5);
+    defer precision_req.deinit();
+    try std.testing.expect(std.mem.indexOf(u8, precision_req.prompt_text, "0.123456789012345678901") != null);
+
+    var parsed = try mistral5_tools.parseOutput(
+        allocator,
+        9,
+        "Checking[TOOL_CALLS]get_weather[ARGS]{\"city\":\"Paris\"}",
+    );
+    defer parsed.deinit(allocator);
+    const response = try formatChatCompletionJsonWithTools(allocator, 9, "mistral5", parsed.content, parsed.calls, 20, 8, 4, "tool_calls");
+    defer allocator.free(response);
+    const document = try std.json.parseFromSlice(std.json.Value, allocator, response, .{});
+    defer document.deinit();
+    const choice = document.value.object.get("choices").?.array.items[0].object;
+    try std.testing.expectEqualStrings("tool_calls", choice.get("finish_reason").?.string);
+    const message = choice.get("message").?.object;
+    try std.testing.expectEqualStrings("Checking", message.get("content").?.string);
+    const calls = message.get("tool_calls").?.array.items;
+    try std.testing.expectEqual(@as(usize, 1), calls.len);
+    try std.testing.expectEqualStrings("get_weather", calls[0].object.get("function").?.object.get("name").?.string);
+
+    var sse = std.ArrayList(u8).empty;
+    defer sse.deinit(allocator);
+    try appendOpenAiSseToolCallsEscaped(allocator, &sse, 9, "\"mistral5\"", parsed.calls, "tool_calls");
+    try std.testing.expect(std.mem.indexOf(u8, sse.items, "\"index\":0") != null);
+    try std.testing.expect(std.mem.indexOf(u8, sse.items, "\"finish_reason\":\"tool_calls\"") != null);
+}
+
+test "request numeric overflow is rejected without contaminating sampling" {
+    const allocator = std.testing.allocator;
+    const body = "{\"model\":\"mistral5\",\"temperature\":1e999,\"top_p\":-1e999,\"messages\":[{\"role\":\"user\",\"content\":\"Hi\"}]}";
+    var req = try parseApiRequestWithTemplate(allocator, "POST", "/v1/chat/completions", body, "mistral5", .mistral5);
+    defer req.deinit();
+    try std.testing.expectEqual(@as(f32, 0.0), req.sampling.temperature);
+    try std.testing.expectEqual(@as(f32, 1.0), req.sampling.top_p);
+    try std.testing.expect(jsonFloat(std.json.Value{ .number_string = "1e999" }) == null);
+    try std.testing.expectEqual(@as(f32, 0.0), jsonFps(std.json.Value{ .number_string = "1e999" }));
+
+    const steer_body = "{\"model\":\"mistral5\",\"steer_alpha\":1e999,\"messages\":[{\"role\":\"user\",\"content\":\"Hi\"}]}";
+    try std.testing.expectError(error.InvalidJsonBody, parseApiRequestWithTemplate(allocator, "POST", "/v1/chat/completions", steer_body, "mistral5", .mistral5));
 }

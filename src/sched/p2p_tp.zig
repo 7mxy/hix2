@@ -123,12 +123,50 @@ pub fn deriveHierGroupSize(world: u32, pcie_buses: []const u32, numa_nodes: []co
     return 0;
 }
 
+pub const HIER_I8_GROUP_ELEMS: u64 = 32;
+pub const HIER_I8_GROUP_BYTES: u64 = 36; // 32x int8 + float32 scale
+pub const HIER_PREFILL_MIN_ELEMS: usize = 32768; // e.g. M>=6 * H=5120
+
+/// Production hierarchical wire-mode selector: always returns exact FP32 cross-island
+/// subtotals (`mode=2`) so neither `coded_u4` (`mode=0`, rounds subtotals to FP16) nor
+/// `int8_g32` (`mode=1`) introduces intermediate rounding in TP reductions.
+/// Use `allReduceHierCodedU4ExperimentalF16` / `allReduceHierI8ExperimentalF16` for self-tests.
+pub fn selectHierWireMode(
+    hier_prefill_mode: util.env.HierPrefillMode,
+    coded_mode: policy.CodedMode,
+    chunk: usize,
+) u32 {
+    _ = hier_prefill_mode;
+    _ = coded_mode;
+    _ = chunk;
+    return 2;
+}
+
+pub fn hierCrossMaxBytes(chunk_elems: u64, wire_mode: u32) u64 {
+    return switch (wire_mode) {
+        2 => chunk_elems * 4,
+        1 => (chunk_elems / HIER_I8_GROUP_ELEMS) * HIER_I8_GROUP_BYTES + 96,
+        else => (chunk_elems / policy.CODED_U4_TILE_ELEMS) * policy.CODED_U4_TILE_SLOT_BYTES + 96,
+    };
+}
+
+pub fn hierFitsHalfSlot(chunk: usize, hier_g: u32, wire_mode: u32, max_bytes: usize) bool {
+    if (hier_g < 2 or (max_bytes & 15) != 0) return false;
+    const chunk_vecs: u64 = (@as(u64, chunk) + 7 + (@as(u64, hier_g) - 1) * 8) / (8 * @as(u64, hier_g));
+    const chunk_elems: u64 = chunk_vecs * 8;
+    const shard_bytes: u64 = chunk_elems * 2;
+    const half_slot: u64 = (@as(u64, max_bytes) >> 1) & ~@as(u64, 255);
+    const cross_bytes: u64 = hierCrossMaxBytes(chunk_elems, wire_mode);
+    return (half_slot >= shard_bytes) and (half_slot + cross_bytes <= max_bytes);
+}
+
 pub const TpInitOpts = struct {
     p2p_mode: ?policy.P2pMode = null,
     shards_raw: ?[]const u8 = null,
     piecewise_mode: ?policy.PiecewiseMode = null,
     coded_mode: ?policy.CodedMode = null,
     hier_mode: ?util.env.AutoToggle = null,
+    hier_prefill_mode: ?util.env.HierPrefillMode = null,
     prio_queue: ?bool = null,
     log_config: bool = true,
 };
@@ -178,6 +216,7 @@ pub const TpGroup = struct {
     ar_wht6_bf16: [abi.HIX2_TP_MAX_WORLD]hal.KernelDesc,
     ar_hier_f16: [abi.HIX2_TP_MAX_WORLD]?hal.KernelDesc = @splat(null),
     hier_mode: util.env.AutoToggle = .auto,
+    hier_prefill_mode: util.env.HierPrefillMode = .auto,
     hier_group_size: u32 = 0,
     use_ti8: bool,
     host_mailbox: bool,
@@ -266,6 +305,7 @@ pub const TpGroup = struct {
         const piecewise_mode = init_opts.piecewise_mode orelse toPolicyPiecewiseMode(util.env.getP2pPiecewiseMode());
         const coded_mode = init_opts.coded_mode orelse toPolicyCodedMode(util.env.getP2pCodedMode());
         const hier_mode = init_opts.hier_mode orelse util.env.getP2pHierMode();
+        const hier_prefill_mode = init_opts.hier_prefill_mode orelse util.env.getP2pHierPrefillMode();
         const prio_mode = init_opts.prio_queue orelse util.env.getTpPrioQueueMode();
         const prio_queue = prio_mode orelse true;
         const prio_queue_handoff = (prio_mode == true);
@@ -295,6 +335,7 @@ pub const TpGroup = struct {
             .piecewise_mode = piecewise_mode,
             .coded_mode = coded_mode,
             .hier_mode = hier_mode,
+            .hier_prefill_mode = hier_prefill_mode,
             .prio_queue = prio_queue,
             .prio_queue_handoff = prio_queue_handoff,
             .has_asymmetric_shards = false,
@@ -450,11 +491,12 @@ pub const TpGroup = struct {
             try device.waitSignal(self.queues[r], &self.sigs[r], 5_000_000_000);
         }
         if (init_opts.log_config and w > 1) {
-            std.debug.print("[P2P] world={d} transport={s} hier={s}(G={d}) asym_shards={} coded={s} piecewise={s} prio_handoff={}\n", .{
+            std.debug.print("[P2P] world={d} transport={s} hier={s}(G={d},pf={s}) asym_shards={} coded={s} piecewise={s} prio_handoff={}\n", .{
                 w,
                 if (self.host_mailbox) "host_mailbox" else "p2p_bar",
                 @tagName(hier_mode),
                 self.hier_group_size,
+                @tagName(hier_prefill_mode),
                 self.has_asymmetric_shards,
                 @tagName(coded_mode),
                 @tagName(piecewise_mode),
@@ -705,14 +747,8 @@ pub const TpGroup = struct {
                 self.world / 2
             else
                 0;
-            const hier_chunk_vecs: u64 = if (hier_g >= 2) (@as(u64, chunk) + 7 + (@as(u64, hier_g) - 1) * 8) / (8 * @as(u64, hier_g)) else 0;
-            const hier_shard_bytes: u64 = hier_chunk_vecs * 8 * 2;
-            const hier_wire_mode: u32 = if (self.coded_mode == .u4 and chunk <= 8192) 0 else 2;
-            const hier_half_slot: u64 = (self.max_bytes >> 1) & ~@as(u64, 255);
-            const hier_cross_bytes: u64 = if (hier_wire_mode == 2) hier_shard_bytes * 2 else hier_shard_bytes + 256;
-            const hier_fits = (hier_g >= 2) and (self.max_bytes & 15) == 0 and
-                (hier_half_slot >= hier_shard_bytes) and
-                (hier_half_slot + hier_cross_bytes <= self.max_bytes);
+            const hier_wire_mode: u32 = selectHierWireMode(self.hier_prefill_mode, self.coded_mode, chunk);
+            const hier_fits = hierFitsHalfSlot(chunk, hier_g, hier_wire_mode, self.max_bytes);
             const use_hier = (dtype == .f16) and
                 !self.host_mailbox and
                 !self.has_asymmetric_shards and
@@ -787,6 +823,79 @@ pub const TpGroup = struct {
         }
         released = true;
         try self.releaseAllLinks(ext_queues, held_n);
+    }
+
+    fn allReduceHierModeExperimentalF16(
+        self: *TpGroup,
+        in_vas: []const u64,
+        out_vas: []const u64,
+        n_elems: usize,
+        wire_mode: u32,
+    ) !void {
+        if (self.world <= 1 or n_elems == 0) return;
+        if (in_vas.len < self.world or out_vas.len < self.world) return error.InvalidArgs;
+        if (self.host_mailbox or self.has_asymmetric_shards or self.ar_hier_f16[0] == null) return error.UnsupportedTopology;
+        const hier_g: u32 = if (self.hier_group_size >= 2 and self.hier_group_size <= self.world)
+            self.hier_group_size
+        else if (self.world >= 4 and (self.world & 1) == 0)
+            self.world / 2
+        else
+            return error.UnsupportedTopology;
+        const max_chunk_elems = self.max_bytes / 2;
+        const held_n = try self.holdAllLinks(null, true);
+        var released = false;
+        errdefer if (!released) self.releaseAllLinks(null, held_n) catch {};
+        var off: usize = 0;
+        while (off < n_elems) {
+            const chunk = @min(max_chunk_elems, n_elems - off);
+            if (!hierFitsHalfSlot(chunk, hier_g, wire_mode, self.max_bytes)) return error.InvalidChunkSize;
+            const nblocks = pickBlocks(chunk * 2, self.world);
+            const slot_idx = self.handoff_seq % HANDOFF_RING_LEN;
+            self.handoff_seq +%= 1;
+            const cfg_g: u32 = if (self.hier_group_size >= 2) self.hier_group_size else 0;
+            var wait_qs: [abi.HIX2_TP_MAX_WORLD]hal.QueueHandle = undefined;
+            for (0..self.world) |r| {
+                const args = abi.Hix2P2pAllReduceArgs{
+                    .p2p_state_va = self.state_vas[r],
+                    .in_va = in_vas[r] + off * 2,
+                    .out_va = out_vas[r] + off * 2,
+                    .n_elems = @intCast(chunk),
+                    .n_blocks = nblocks,
+                    .dtype = @backingInt(policy.Dtype.f16),
+                    .pad = (wire_mode & 3) | (cfg_g << 4),
+                };
+                wait_qs[r] = try self.dispatchCollectiveKernel(r, self.ar_hier_f16[r].?, nblocks, std.mem.asBytes(&args), null, null, true, slot_idx);
+            }
+            for (0..self.world) |r| {
+                try self.device.waitSignal(wait_qs[r], &self.sigs[r], 65_000_000_000);
+            }
+            try self.checkAbort();
+            off += chunk;
+        }
+        released = true;
+        try self.releaseAllLinks(null, held_n);
+    }
+
+    /// Experimental `coded_u4` hierarchical helper (rounds island subtotals to FP16 before
+    /// cross-island reduction). Strictly for explicit self-testing / microbenchmarking.
+    pub fn allReduceHierCodedU4ExperimentalF16(
+        self: *TpGroup,
+        in_vas: []const u64,
+        out_vas: []const u64,
+        n_elems: usize,
+    ) !void {
+        return self.allReduceHierModeExperimentalF16(in_vas, out_vas, n_elems, 0);
+    }
+
+    /// Experimental lossy FP32-scaled `int8_g32` hierarchical cross-island helper strictly
+    /// for explicit kernel self-testing / microbenchmarking. Excluded from production TP reductions.
+    pub fn allReduceHierI8ExperimentalF16(
+        self: *TpGroup,
+        in_vas: []const u64,
+        out_vas: []const u64,
+        n_elems: usize,
+    ) !void {
+        return self.allReduceHierModeExperimentalF16(in_vas, out_vas, n_elems, 1);
     }
 
     /// Lossy WHT6 rotated 6-bit collective helper strictly for explicit kernel self-testing.
@@ -1887,4 +1996,31 @@ test "deriveHierGroupSize detects balanced PCIe bus and NUMA islands" {
     const unbal_numa = [_]i32{ 0, 0, 0, 1, 1, 1, 1, 1 };
     try std.testing.expectEqual(@as(u32, 0), deriveHierGroupSize(8, &zero_buses, &unbal_numa));
     try std.testing.expectEqual(@as(u32, 0), deriveHierGroupSize(2, plx_buses[0..2], no_numa[0..2]));
+}
+
+test "selectHierWireMode preserves exact FP32 and hierFitsHalfSlot matches HIP kernel layout" {
+    // Production TP reductions must never round island subtotals to FP16 (mode=0) or int8 (mode=1).
+    try std.testing.expectEqual(@as(u32, 2), selectHierWireMode(.auto, .auto, 2048 * 5120));
+    try std.testing.expectEqual(@as(u32, 2), selectHierWireMode(.raw, .u4, 2048 * 5120));
+    try std.testing.expectEqual(@as(u32, 2), selectHierWireMode(.auto, .u4, 2048 * 5120));
+    try std.testing.expectEqual(@as(u32, 2), selectHierWireMode(.raw, .auto, 5120));
+    try std.testing.expectEqual(@as(u32, 2), selectHierWireMode(.auto, .u4, 5120));
+
+    // Check cross-island byte sizing: mode=1 (36B/32) < mode=0 (68B/32) < mode=2 (128B/32).
+    const chunk_e: u64 = 2048 * 5120 / 4;
+    const b_raw = hierCrossMaxBytes(chunk_e, 2);
+    const b_u4 = hierCrossMaxBytes(chunk_e, 0);
+    const b_i8 = hierCrossMaxBytes(chunk_e, 1);
+    try std.testing.expect(b_i8 < b_u4 and b_u4 < b_raw);
+    try std.testing.expect(b_raw > b_i8 * 3); // >= 3.5x smaller than FP32 cross-island
+
+    // Slot fit checks for G=4 and G=2 on real 20 MiB + 4096B max_bytes slot.
+    const slot: usize = (2048 * 5120 * 2 + 4096 + 255) & ~@as(usize, 255);
+    try std.testing.expect(hierFitsHalfSlot(2048 * 5120, 4, 2, slot));
+    try std.testing.expect(hierFitsHalfSlot(2048 * 5120, 4, 1, slot));
+    try std.testing.expect(hierFitsHalfSlot(2048 * 5120, 4, 0, slot));
+    try std.testing.expect(!hierFitsHalfSlot(2048 * 5120, 2, 2, slot)); // G=2 raw_f32 exceeds half-slot
+    try std.testing.expect(hierFitsHalfSlot(2048 * 5120, 2, 1, slot)); // G=2 i8_g32 fits easily!
+    try std.testing.expect(!hierFitsHalfSlot(2048 * 5120, 1, 2, slot));
+    try std.testing.expect(!hierFitsHalfSlot(2048 * 5120, 4, 2, slot + 1)); // unaligned max_bytes
 }

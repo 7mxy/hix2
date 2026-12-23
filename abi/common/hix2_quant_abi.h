@@ -398,6 +398,50 @@ struct Hix2V6PfDot4Args {
     uint32_t split_k;        /* >= 1 */
 };
 
+/* Opt-in W4A4 prefill GEMM (HIX2_W4A4_PREFILL=1, default OFF):
+ *   gfx1030: v_dot8_i32_i4; gfx1100: v_wmma_i32_16x16x16_iu4_w32. */
+#define HIX2_W4A4_FLAG_APPLY_RS   (1u << 0)
+#define HIX2_W4A4_FLAG_OUT_F32    (1u << 1)
+
+struct Hix2W4a4PackActArgs {
+    uint64_t x_i8_va;        /* const int8_t[M, K] */
+    uint64_t x_sc_va;        /* const float[M] (or 0 => unit scale) */
+    uint64_t aq_va;          /* uint32_t[M, K/8] packed LE signed int4 */
+    uint64_t sa_va;          /* float[M, K/32] */
+    uint64_t zp_va;          /* float[M, K/32] */
+    uint32_t m_tokens;
+    uint32_t k_cols;         /* multiple of 32 */
+};
+
+struct Hix2W4a4PackWArgs {
+    uint64_t w_i8_va;        /* const int8_t[ns, K] (or MXFP4 e2m1 bytes) */
+    uint64_t blk_scale_va;   /* const __half[ns, n_blk] (or MXFP4 e8m0 bytes), or 0 */
+    uint64_t wq_va;          /* uint32_t[ns, K/8] packed LE signed int4 */
+    uint64_t ws_va;          /* uint16_t[ns, K/32] fp16 group scale */
+    uint64_t sumq_va;        /* int16_t[ns, K/32] sum of 32 signed int4 codes */
+    uint32_t ns;
+    uint32_t k_cols;         /* multiple of 32 */
+    uint32_t blk_k;          /* 0 => unit scale, >=32 => blk_scale_va stride */
+    uint32_t n_blk;          /* k_cols / blk_k when blk_k > 0 */
+};
+
+struct Hix2W4a4GemmArgs {
+    uint64_t aq_va;          /* const uint32_t[M, K/8] */
+    uint64_t sa_va;          /* const float[M, K/32] */
+    uint64_t zp_va;          /* const float[M, K/32] */
+    uint64_t wq_va;          /* const uint32_t[ns, K/8] */
+    uint64_t ws_va;          /* const uint16_t[ns, K/32] */
+    uint64_t sumq_va;        /* const int16_t[ns, K/32] */
+    uint64_t row_scale_va;   /* const float[ns] (or 0) */
+    uint64_t out_va;         /* half/float[M, out_stride] + r0 * elem_bytes */
+    uint32_t M;
+    uint32_t ns;
+    uint32_t K;              /* multiple of 64 */
+    uint32_t out_stride;
+    uint32_t flags;          /* bit0: APPLY_RS, bit1: OUT_F32 */
+    uint32_t pad0;
+};
+
 /* HI4 v0: W4A4 uniform int4, stage-2 E4M3 groups of g in {16,32},          */
 /* per-row fp16 stage-1, asymmetric per-token int4 activations,             */
 /* signed-Hadamard-128 rotation. Decoded by v_dot8_i32_i4 (gfx103x only).   */
@@ -989,6 +1033,9 @@ static_assert(sizeof(struct Hix2V6MulRowScaleArgs) == 32, "Hix2V6MulRowScaleArgs
 static_assert(sizeof(struct Hix2V6MulRowScaleMoeArgs) == 40, "Hix2V6MulRowScaleMoeArgs size");
 static_assert(sizeof(struct Hix2V6DecodeToI8Args) == 32, "Hix2V6DecodeToI8Args size");
 static_assert(sizeof(struct Hix2V6PfDot4Args) == 80, "Hix2V6PfDot4Args size");
+static_assert(sizeof(struct Hix2W4a4PackActArgs) == 48, "Hix2W4a4PackActArgs size");
+static_assert(sizeof(struct Hix2W4a4PackWArgs) == 56, "Hix2W4a4PackWArgs size");
+static_assert(sizeof(struct Hix2W4a4GemmArgs) == 88, "Hix2W4a4GemmArgs size");
 static_assert(sizeof(struct Hix2Hi4GemmArgs) == 120, "Hix2Hi4GemmArgs size");
 static_assert(sizeof(struct Hix2Hi4GemvArgs) == 96, "Hix2Hi4GemvArgs size");
 static_assert(sizeof(struct Hix2Hi4PrepSumsArgs) == 32, "Hix2Hi4PrepSumsArgs size");

@@ -99,9 +99,12 @@ pub const Names = struct {
 
     // DeepSeek-V4.1 unified RDNA2 A/B toggles (`src/model/deepseek41/*.zig`, `src/sched/p2p_tp.zig`)
     pub const p2p_hier: [:0]const u8 = "HIX2_P2P_HIER";
+    pub const p2p_hier_prefill_mode: [:0]const u8 = "HIX2_P2P_HIER_PREFILL_MODE";
     pub const dsv41_i8_idx: [:0]const u8 = "HIX2_DSV41_I8_IDX";
     pub const dsv41_kv_i8: [:0]const u8 = "HIX2_DSV41_KV_I8";
     pub const dsv41_mega: [:0]const u8 = "HIX2_DSV41_MEGA";
+    pub const dsv41_prefill_profile: [:0]const u8 = "HIX2_DSV41_PREFILL_PROFILE";
+    pub const w4a4_prefill: [:0]const u8 = "HIX2_W4A4_PREFILL";
 
     // Standard HuggingFace & POSIX vars read alongside HIX2_*
     pub const hf_hub_offline: [:0]const u8 = "HF_HUB_OFFLINE";
@@ -166,9 +169,12 @@ pub const HIX2_ENV_DOCS = [_]EnvVarDoc{
     .{ .name = Names.m5_dsa_4head, .subsystem = .model_mistral5, .values = "0|1", .default_value = "1", .description = "Enable 4-head Wave32 DSA MQA decode kernel for sm<=2 on Mistral-5 (A/B toggle)" },
     .{ .name = Names.m5_moe_dual_ar, .subsystem = .model_mistral5, .values = "0|1", .default_value = "1", .description = "Combine Shortcut MoE latent + shared_out all-reduce into a single TP collective on Mistral-5 (A/B toggle)" },
     .{ .name = Names.p2p_hier, .subsystem = .sched, .values = "auto|1|0", .default_value = "auto", .description = "2-level hierarchical PCIe-switch PLX AllReduce (A/B toggle)" },
+    .{ .name = Names.p2p_hier_prefill_mode, .subsystem = .sched, .values = "auto|raw", .default_value = "auto", .description = "Cross-island wire encoding for hierarchical prefill AllReduce (exact FP32 mode=2 only; coded_u4 and int8_g32 excluded from runtime TP to prevent intermediate FP16 rounding)" },
     .{ .name = Names.dsv41_i8_idx, .subsystem = .model_deepseek41, .values = "auto|1|0", .default_value = "auto", .description = "INT8 sdot4 BM64 indexer scoring on DeepSeek-V4.1 RDNA (A/B toggle)" },
     .{ .name = Names.dsv41_kv_i8, .subsystem = .model_deepseek41, .values = "auto|1|0", .default_value = "auto", .description = "INT8 per-32 compressed main KV + split-K MQA8 MLA on DeepSeek-V4.1 RDNA (A/B toggle)" },
     .{ .name = Names.dsv41_mega, .subsystem = .model_deepseek41, .values = "auto|1|0", .default_value = "auto", .description = "Persistent Wave32 decode megakernel on DeepSeek-V4.1 RDNA (A/B toggle)" },
+    .{ .name = Names.dsv41_prefill_profile, .subsystem = .model_deepseek41, .values = "0|1", .default_value = "0", .description = "Print per-phase chunk latency breakdown (incl. AR1/AR2) for prefill chunks m>=16 (opt-in)" },
+    .{ .name = Names.w4a4_prefill, .subsystem = .model_deepseek41, .values = "0|1", .default_value = "0", .description = "Opt-in W4A4 prefill GEMM (v_dot8_i32_i4 on gfx1030, v_wmma_iu4 on gfx1100; default OFF)" },
     .{ .name = Names.m5_graph_mtp, .subsystem = .model_mistral5, .values = "0|1", .default_value = "1", .description = "Enable AQL graph capture/replay for Mistral-5 MTP draft and verify steps (A/B toggle)" },
     .{ .name = Names.m5_batch_mtp, .subsystem = .model_mistral5, .values = "0|1", .default_value = "1", .description = "Enable batched c>=2 MTP verify/draft execution on Mistral-5 (A/B toggle)" },
     .{ .name = Names.m5_plain8_gemv, .subsystem = .model_mistral5, .values = "0|1", .default_value = "1", .description = "Enable HIX2-KIR plain8 SoA zero-LDS decode GEMV kernels for Mistral-5 (A/B toggle)" },
@@ -589,6 +595,22 @@ pub fn getP2pHierMode() AutoToggle {
     return getAutoToggle(Names.p2p_hier);
 }
 
+pub const HierPrefillMode = enum(u8) {
+    auto = 0,
+    raw = 1,
+};
+
+pub fn parseHierPrefillMode(raw: []const u8) ?HierPrefillMode {
+    if (std.ascii.eqlIgnoreCase(raw, "auto")) return .auto;
+    if (std.ascii.eqlIgnoreCase(raw, "raw") or std.ascii.eqlIgnoreCase(raw, "f32")) return .raw;
+    return null;
+}
+
+pub fn getP2pHierPrefillMode() HierPrefillMode {
+    const s = getRawSlice(Names.p2p_hier_prefill_mode) orelse return .auto;
+    return parseHierPrefillMode(s) orelse .auto;
+}
+
 pub fn getDsv41I8IdxMode() AutoToggle {
     return getAutoToggle(Names.dsv41_i8_idx);
 }
@@ -599,6 +621,16 @@ pub fn getDsv41KvI8Mode() AutoToggle {
 
 pub fn getDsv41MegaMode() AutoToggle {
     return getAutoToggle(Names.dsv41_mega);
+}
+
+pub fn getDsv41PrefillProfile() bool {
+    const s = getRawSlice(Names.dsv41_prefill_profile) orelse return false;
+    return parseBoolTrue(s);
+}
+
+pub fn getW4A4Prefill() bool {
+    const s = getRawSlice(Names.w4a4_prefill) orelse return false;
+    return parseBoolTrue(s);
 }
 
 // ---------------------------------------------------------------------------
@@ -845,4 +877,16 @@ test "DeepSeek-V4.1 unified auto|1|0 toggles default to auto" {
     if (std.c.getenv(Names.dsv41_i8_idx) == null) try std.testing.expectEqual(AutoToggle.auto, getDsv41I8IdxMode());
     if (std.c.getenv(Names.dsv41_kv_i8) == null) try std.testing.expectEqual(AutoToggle.auto, getDsv41KvI8Mode());
     if (std.c.getenv(Names.dsv41_mega) == null) try std.testing.expectEqual(AutoToggle.auto, getDsv41MegaMode());
+
+    try std.testing.expectEqual(@as(?HierPrefillMode, .auto), parseHierPrefillMode("auto"));
+    try std.testing.expectEqual(@as(?HierPrefillMode, .raw), parseHierPrefillMode("raw"));
+    try std.testing.expectEqual(@as(?HierPrefillMode, .raw), parseHierPrefillMode("f32"));
+    try std.testing.expectEqual(@as(?HierPrefillMode, null), parseHierPrefillMode("i8"));
+    try std.testing.expectEqual(@as(?HierPrefillMode, null), parseHierPrefillMode("int8"));
+    try std.testing.expectEqual(@as(?HierPrefillMode, null), parseHierPrefillMode("u4"));
+    try std.testing.expectEqual(@as(?HierPrefillMode, null), parseHierPrefillMode("coded_u4"));
+    try std.testing.expectEqual(@as(?HierPrefillMode, null), parseHierPrefillMode("fp4"));
+    if (std.c.getenv(Names.p2p_hier_prefill_mode) == null) try std.testing.expectEqual(HierPrefillMode.auto, getP2pHierPrefillMode());
+    if (std.c.getenv(Names.dsv41_prefill_profile) == null) try std.testing.expect(!getDsv41PrefillProfile());
+    if (std.c.getenv(Names.w4a4_prefill) == null) try std.testing.expect(!getW4A4Prefill());
 }

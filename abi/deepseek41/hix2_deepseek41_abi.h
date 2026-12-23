@@ -563,6 +563,18 @@ struct Hix2Ds41ClampedSwigluFwhtArgs {
     uint32_t pad0;
 };
 
+struct Hix2Ds41FwhtQuantStridedArgs {
+    uint64_t x_va;         /* uint16_t[n_rows, src_stride] f16 */
+    uint64_t out_i8_va;    /* int8_t[n_rows, k_cols] */
+    uint64_t out_sc_va;    /* float[n_rows] */
+    uint32_t n_rows;
+    uint32_t k_cols;       /* multiple of 128 */
+    uint32_t src_stride;   /* 0 => k_cols */
+    uint32_t rot_in;       /* 0/1 => unrotated, 128 => FWHT-128 */
+    uint32_t col_off;
+    uint32_t seed;
+};
+
 /* Optional flag bits passed via Hix2Ds41SparseMlaMqaArgs::pad0 */
 #define HIX2_DS41_MLA_FLAG_MAIN_KV_I8 1u
 
@@ -714,6 +726,7 @@ static_assert(sizeof(struct Hix2V6MoeM1W13Args) == 72, "Hix2V6MoeM1W13Args size"
 static_assert(sizeof(struct Hix2Ds41Bf16GemvArgs) == 48, "Hix2Ds41Bf16GemvArgs size");
 static_assert(sizeof(struct Hix2Ds41EpFilterArgs) == 48, "Hix2Ds41EpFilterArgs size");
 static_assert(sizeof(struct Hix2Ds41ClampedSwigluFwhtArgs) == 64, "Hix2Ds41ClampedSwigluFwhtArgs size");
+static_assert(sizeof(struct Hix2Ds41FwhtQuantStridedArgs) == 48, "Hix2Ds41FwhtQuantStridedArgs size");
 static_assert(sizeof(struct Hix2Ds41ArgmaxPairArgs) == 32, "Hix2Ds41ArgmaxPairArgs size");
 static_assert(sizeof(struct Hix2Ds41IndexerQuantI8Args) == 40, "Hix2Ds41IndexerQuantI8Args size");
 static_assert(sizeof(struct Hix2Ds41IndexerScoreI8Args) == 96, "Hix2Ds41IndexerScoreI8Args size");

@@ -1333,6 +1333,7 @@ test {
     _ = @import("model/deepseek41/runner.zig");
     _ = @import("model/deepseek41/engine.zig");
     _ = @import("model/deepseek41/test_indexer_fast.zig");
+    _ = @import("model/deepseek41/test_w4a4_prefill.zig");
     _ = deepseek_engram_mtp_test;
     _ = deepseek41_test;
     _ = @import("model/modernbert/test.zig");

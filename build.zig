@@ -2103,6 +2103,21 @@ fn buildAllHipModulesForArch(
         .{ .name = "hix2_ds41_ep_filter_routes", .max_vgprs = "32", .forbid_insns = &.{"flat_load_|flat_store_"} },
         .{ .name = "hix2_ds41_rmsnorm_fwht_i8", .max_vgprs = "64", .forbid_insns = &.{"flat_load_|flat_store_"} },
         .{ .name = "hix2_ds41_clamped_swiglu_fwht_i8", .max_vgprs = "64", .forbid_insns = &.{"flat_load_|flat_store_"} },
+        .{ .name = "hix2_ds41_fwht_quant_i8_strided", .max_vgprs = "64", .forbid_insns = &.{"flat_load_|flat_store_"} },
+    });
+
+    // Opt-in W4A4 prefill GEMM (HIX2_W4A4_PREFILL=1, default OFF):
+    // gfx103x uses v_dot8_i32_i4; gfx11xx uses v_wmma_i32_16x16x16_iu4; gfx101x falls back to sdot4.
+    _ = buildHipHsacoModule(b, kir_exe, llvm_bin, rocm_path, gpu_arch, multi_arch, "kernels/hip/quant/w4a4_prefill.hip", "w4a4_prefill", isa_audit_step, &.{
+        .{ .name = "hix2_w4a4_pack_act_i8_to_i4", .max_vgprs = "48", .forbid_insns = &.{"flat_load_|flat_store_"} },
+        .{ .name = "hix2_w4a4_pack_w_i8_to_i4", .max_vgprs = "48", .forbid_insns = &.{"flat_load_|flat_store_"} },
+        .{ .name = "hix2_w4a4_pack_w_mxfp4_to_i4", .max_vgprs = "48", .forbid_insns = &.{"flat_load_|flat_store_"} },
+        .{
+            .name = "hix2_w4a4_gemm_64x128",
+            .max_vgprs = "128",
+            .require_insns = &.{if (std.mem.startsWith(u8, gpu_arch, "gfx103")) DOT8_I4 else if (is_rdna3) "v_wmma_i32_16x16x16_iu4" else DOT4_I8},
+            .forbid_insns = &.{"flat_load_|flat_store_"},
+        },
     });
 
     // Bootstrap small-BAR GPU blit copy module (embedded in hix2 binary)

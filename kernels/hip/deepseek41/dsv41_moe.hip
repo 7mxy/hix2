@@ -1100,3 +1100,80 @@ void hix2_ds41_clamped_swiglu_fwht_i8(Hix2Ds41ClampedSwigluFwhtArgs a) {
         *reinterpret_cast<G_PTR(uint32_t)>(out_i8 + col0) = hix2_pack_i8x4_from_f(f[0], f[1], f[2], f[3], inv);
     }
 }
+
+// Strided FWHT-128 + per-row INT8 quantization (eliminates wo_a input strided_copy_2d).
+// Grid: (n_rows, 1, 1), Block: (256, 1, 1). Requires (k_cols & 127) == 0, rot_in <= 128.
+extern "C" __global__ __launch_bounds__(256)
+void hix2_ds41_fwht_quant_i8_strided(Hix2Ds41FwhtQuantStridedArgs a) {
+    const uint32_t r = blockIdx.x;
+    if (r >= a.n_rows || (a.k_cols & 127u) != 0u || a.rot_in > 128u) return;
+    const uint32_t tid = threadIdx.x;
+    const uint32_t wave = tid >> 5;
+    const uint32_t lane = tid & 31u;
+    const uint32_t k_cols = a.k_cols;
+    const uint32_t in_st = (a.src_stride > 0u) ? a.src_stride : k_cols;
+    const uint32_t tiles = k_cols >> 7;
+
+    G_CPTR(uint16_t) x_row = reinterpret_cast<G_CPTR(uint16_t)>(a.x_va) + static_cast<uint64_t>(r) * in_st;
+    G_PTR(int8_t) out_i8 = reinterpret_cast<G_PTR(int8_t)>(a.out_i8_va) + static_cast<uint64_t>(r) * k_cols;
+    G_PTR(float) out_sc = reinterpret_cast<G_PTR(float)>(a.out_sc_va);
+    __shared__ float s_red[8];
+
+    auto eval_tile = [&](uint32_t col0, float (&f)[4]) __attribute__((always_inline)) {
+        const uint2 xp = *reinterpret_cast<G_CPTR(uint2)>(x_row + col0);
+        float xv[4];
+        hix2_unpack_h2_word(xp.x, xv[0], xv[1]);
+        hix2_unpack_h2_word(xp.y, xv[2], xv[3]);
+        #pragma unroll
+        for (int i = 0; i < 4; ++i) {
+            f[i] = xv[i] * hix2_rademacher_sign(a.seed, a.col_off + col0 + static_cast<uint32_t>(i));
+        }
+        if (a.rot_in >= 128u) hix2_fwht128_wave32_regs(f, lane);
+    };
+
+    if (tiles <= 32u) {
+        float4 rx[4];
+        float local_am = 0.0f;
+        #pragma unroll
+        for (uint32_t slot = 0u; slot < 4u; ++slot) {
+            const uint32_t t = slot * 8u + wave;
+            if (t < tiles) {
+                const uint32_t col0 = t * 128u + lane * 4u;
+                float f[4];
+                eval_tile(col0, f);
+                rx[slot] = make_float4(f[0], f[1], f[2], f[3]);
+                local_am = fmaxf(local_am, fmaxf(fmaxf(fabsf(f[0]), fabsf(f[1])), fmaxf(fabsf(f[2]), fabsf(f[3]))));
+            }
+        }
+        const float tok_am = ds41_reduce_tok_am_256(local_am, wave, lane, s_red);
+        const float inv = (tok_am > 0.0f) ? (127.0f / tok_am) : 0.0f;
+        if (tid == 0u) out_sc[r] = tok_am * (1.0f / 127.0f);
+        #pragma unroll
+        for (uint32_t slot = 0u; slot < 4u; ++slot) {
+            const uint32_t t = slot * 8u + wave;
+            if (t < tiles) {
+                const uint32_t col0 = t * 128u + lane * 4u;
+                const float4 rv = rx[slot];
+                *reinterpret_cast<G_PTR(uint32_t)>(out_i8 + col0) = hix2_pack_i8x4_from_f(rv.x, rv.y, rv.z, rv.w, inv);
+            }
+        }
+        return;
+    }
+
+    float local_am = 0.0f;
+    for (uint32_t t = wave; t < tiles; t += 8u) {
+        const uint32_t col0 = t * 128u + lane * 4u;
+        float f[4];
+        eval_tile(col0, f);
+        local_am = fmaxf(local_am, fmaxf(fmaxf(fabsf(f[0]), fabsf(f[1])), fmaxf(fabsf(f[2]), fabsf(f[3]))));
+    }
+    const float tok_am = ds41_reduce_tok_am_256(local_am, wave, lane, s_red);
+    const float inv = (tok_am > 0.0f) ? (127.0f / tok_am) : 0.0f;
+    if (tid == 0u) out_sc[r] = tok_am * (1.0f / 127.0f);
+    for (uint32_t t = wave; t < tiles; t += 8u) {
+        const uint32_t col0 = t * 128u + lane * 4u;
+        float f[4];
+        eval_tile(col0, f);
+        *reinterpret_cast<G_PTR(uint32_t)>(out_i8 + col0) = hix2_pack_i8x4_from_f(f[0], f[1], f[2], f[3], inv);
+    }
+}

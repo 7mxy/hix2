@@ -556,6 +556,11 @@ pub const Ds41Kernels = struct {
     ds41_ep_filter_routes: ?hal.KernelDesc = null,
     ds41_rmsnorm_fwht_i8: ?hal.KernelDesc = null,
     ds41_clamped_swiglu_fwht_i8: ?hal.KernelDesc = null,
+    ds41_fwht_quant_i8_strided: ?hal.KernelDesc = null,
+    w4a4_pack_act: ?hal.KernelDesc = null,
+    w4a4_pack_w_i8: ?hal.KernelDesc = null,
+    w4a4_pack_w_mxfp4: ?hal.KernelDesc = null,
+    w4a4_gemm_64x128: ?hal.KernelDesc = null,
 
     // Metal HI2 v6 kernels (loaded only on Metal)
     metal: ?test_ops.MetalKernels = null,
@@ -672,12 +677,19 @@ pub const Ds41Kernels = struct {
             .ds41_ep_filter_routes = if (!is_metal) device.getKernel(moe_mod, "hix2_ds41_ep_filter_routes") catch null else null,
             .ds41_rmsnorm_fwht_i8 = if (!is_metal) device.getKernel(moe_mod, "hix2_ds41_rmsnorm_fwht_i8") catch null else null,
             .ds41_clamped_swiglu_fwht_i8 = if (!is_metal) device.getKernel(moe_mod, "hix2_ds41_clamped_swiglu_fwht_i8") catch null else null,
+            .ds41_fwht_quant_i8_strided = if (!is_metal) device.getKernel(moe_mod, "hix2_ds41_fwht_quant_i8_strided") catch null else null,
         };
 
         if (is_metal) {
             out.metal = try test_ops.MetalKernels.load(allocator, io, device, hsaco_dir);
             return out;
         }
+        if (device.loadHsacoFile(allocator, io, dev_idx, hsaco_dir, "w4a4_prefill.hsaco")) |w4_mod| {
+            out.w4a4_pack_act = device.getKernel(w4_mod, "hix2_w4a4_pack_act_i8_to_i4") catch null;
+            out.w4a4_pack_w_i8 = device.getKernel(w4_mod, "hix2_w4a4_pack_w_i8_to_i4") catch null;
+            out.w4a4_pack_w_mxfp4 = device.getKernel(w4_mod, "hix2_w4a4_pack_w_mxfp4_to_i4") catch null;
+            out.w4a4_gemm_64x128 = device.getKernel(w4_mod, "hix2_w4a4_gemm_64x128") catch null;
+        } else |_| {}
         if (device.loadHsacoFile(allocator, io, dev_idx, hsaco_dir, "dsv41_mla_kvstream.hsaco")) |kvs_mod| {
             out.mla_kv_resolve_meta = device.getKernel(kvs_mod, "hix2_ds41_mla_kv_resolve_meta") catch null;
             out.mla_kv_copy_misses = device.getKernel(kvs_mod, "hix2_ds41_mla_kv_copy_misses") catch null;
@@ -800,6 +812,12 @@ pub const RankState = struct {
     x_i8_alt_va: u64,
     x_sc_alt_va: u64,
     w_i8_pf_va: u64,
+    w4a4_aq_va: u64 = 0,
+    w4a4_sa_va: u64 = 0,
+    w4a4_zp_va: u64 = 0,
+    w4a4_wq_va: u64 = 0,
+    w4a4_ws_va: u64 = 0,
+    w4a4_sumq_va: u64 = 0,
     qr_va: u64,
     q_va: u64,
     kv_va: u64,
@@ -892,6 +910,8 @@ pub const Runner = struct {
     is_metal: bool,
     rcfg: RunnerConfig,
     prof_phases: bool = false,
+    prof_prefill: bool = false,
+    w4a4_prefill: bool = false,
     m1_kernel_override: u8 = 0,
     i8_idx_mode: util.env.AutoToggle = .auto,
     kv_i8_mode: util.env.AutoToggle = .auto,
@@ -1004,6 +1024,13 @@ pub const Runner = struct {
         }
         if (is_metal or need_i8_act) {
             tot += w_i8_pf_bytes + 256; // w_i8_pf
+        }
+        if (!is_metal and need_i8_act and util.env.getW4A4Prefill()) {
+            const w4_g_a: usize = (nax_k + 31) / 32;
+            tot += m * (nax_k / 2) + 256; // w4a4_aq
+            tot += m * w4_g_a * 4 * 2 + 512; // w4a4_sa + w4a4_zp
+            tot += 2048 * (nax_k / 2) + 256; // w4a4_wq
+            tot += 2048 * w4_g_a * 2 * 2 + 512; // w4a4_ws (f16) + w4a4_sumq (i16)
         }
         tot += m * mc.q_lora_rank * 2 + 256; // qr
         tot += m * n_heads_loc * mc.head_dim * 2 * 2 + 512; // q, o
@@ -1208,6 +1235,14 @@ pub const Runner = struct {
             const x_i8_alt_va: u64 = if (need_i8_act) (try arena.alloc(m * @max(mc.q_lora_rank, @max(inter_loc, sh_inter_loc)), 256)).va else 0;
             const x_sc_alt_va: u64 = if (need_i8_act) (try arena.alloc(m * 4, 256)).va else 0;
             const w_i8_pf_va: u64 = if (is_metal or need_i8_act) (try arena.alloc(w_i8_pf_bytes, 256)).va else 0;
+            const use_w4a4_alloc = (!is_metal and need_i8_act and util.env.getW4A4Prefill());
+            const w4_g_a: usize = (nax_k + 31) / 32;
+            const w4a4_aq_va: u64 = if (use_w4a4_alloc) (try arena.alloc(m * (nax_k / 2), 256)).va else 0;
+            const w4a4_sa_va: u64 = if (use_w4a4_alloc) (try arena.alloc(m * w4_g_a * 4, 256)).va else 0;
+            const w4a4_zp_va: u64 = if (use_w4a4_alloc) (try arena.alloc(m * w4_g_a * 4, 256)).va else 0;
+            const w4a4_wq_va: u64 = if (use_w4a4_alloc) (try arena.alloc(2048 * (nax_k / 2), 256)).va else 0;
+            const w4a4_ws_va: u64 = if (use_w4a4_alloc) (try arena.alloc(2048 * w4_g_a * 2, 256)).va else 0;
+            const w4a4_sumq_va: u64 = if (use_w4a4_alloc) (try arena.alloc(2048 * w4_g_a * 2, 256)).va else 0;
             const qr_va = (try arena.alloc(m * mc.q_lora_rank * 2, 256)).va;
             const q_va = (try arena.alloc(m * n_heads_loc * mc.head_dim * 2, 256)).va;
             const kv_va = (try arena.alloc(m * mc.head_dim * 2, 256)).va;
@@ -1373,6 +1408,12 @@ pub const Runner = struct {
                 .x_i8_alt_va = x_i8_alt_va,
                 .x_sc_alt_va = x_sc_alt_va,
                 .w_i8_pf_va = w_i8_pf_va,
+                .w4a4_aq_va = w4a4_aq_va,
+                .w4a4_sa_va = w4a4_sa_va,
+                .w4a4_zp_va = w4a4_zp_va,
+                .w4a4_wq_va = w4a4_wq_va,
+                .w4a4_ws_va = w4a4_ws_va,
+                .w4a4_sumq_va = w4a4_sumq_va,
                 .qr_va = qr_va,
                 .q_va = q_va,
                 .kv_va = kv_va,
@@ -1466,6 +1507,11 @@ pub const Runner = struct {
             break :blk_ov 0;
         } else 0;
 
+        const prof_prefill = util.env.getDsv41PrefillProfile();
+        const w4a4_prefill = (!is_metal and util.env.getW4A4Prefill());
+        if (w4a4_prefill) {
+            std.debug.print("[hix2-warn] HIX2_W4A4_PREFILL=1 enables EXPERIMENTAL lossy W4A4 prefill (default off; measure KLD/needles before use)\n", .{});
+        }
         return .{
             .allocator = allocator,
             .io = io,
@@ -1473,6 +1519,8 @@ pub const Runner = struct {
             .is_metal = is_metal,
             .rcfg = rcfg,
             .prof_phases = prof_phases,
+            .prof_prefill = prof_prefill,
+            .w4a4_prefill = w4a4_prefill,
             .m1_kernel_override = m1_ov,
             .i8_idx_mode = util.env.getDsv41I8IdxMode(),
             .kv_i8_mode = util.env.getDsv41KvI8Mode(),
@@ -2129,6 +2177,20 @@ pub const Runner = struct {
         m_tokens: u32,
         out_va: u64,
     ) !void {
+        return self.submitMatStrided(rk, mat, x_f16_va, x_i8_va, x_sc_va, m_tokens, out_va, 0);
+    }
+
+    fn submitMatStrided(
+        self: *const Runner,
+        rk: *const RankState,
+        mat: weights_mod.Ds41Mat,
+        x_f16_va: u64,
+        x_i8_va: u64,
+        x_sc_va: u64,
+        m_tokens: u32,
+        out_va: u64,
+        out_stride_in: u32,
+    ) !void {
         switch (mat) {
             .hi2v6 => |hm| {
                 const r = hm.desc.r_total;
@@ -2249,6 +2311,7 @@ pub const Runner = struct {
                 }
 
                 // RDNA HI2 v6 dispatch
+                const out_ld: u32 = if (out_stride_in > 0) out_stride_in else r;
                 const n_rt: u32 = (r + 15) / 16;
                 const v6_soa = (hm.desc.flags & abi.HIX2_HI2V6_FLAG_SOA) != 0;
                 const no_cb3 = (hm.desc.flags & abi.HIX2_HI2V6_FLAG_HAS_CB3) == 0;
@@ -2262,7 +2325,7 @@ pub const Runner = struct {
                         .router_ids_va = 0,
                         .out_va = out_va,
                         .m_tokens = m_tokens,
-                        .out_stride = r,
+                        .out_stride = out_ld,
                         .expert_mod = 1,
                         .x_src_div = 1,
                         .out_f32 = 0,
@@ -2300,7 +2363,7 @@ pub const Runner = struct {
                     .out_va = out_va,
                     .pairs = m_tokens,
                     .x_src_div = 1,
-                    .out_stride = r,
+                    .out_stride = out_ld,
                     .expert_mod = 0,
                     .out_f32 = 0,
                     .split_k = 0,
@@ -2321,12 +2384,28 @@ pub const Runner = struct {
                 else
                     null;
                 const dec_pass_k: ?hal.KernelDesc = if (v6_soa) (if (no_cb3) rk.k.v6_decode_i8_soa_coop else null) else rk.k.v6_decode_i8_nosoa;
+                const use_w4a4_now = self.w4a4_prefill and
+                    m_tokens >= 64 and
+                    (two_pass_k != null and dec_pass_k != null) and
+                    (rk.w4a4_aq_va != 0 and rk.w4a4_wq_va != 0) and
+                    (rk.k.w4a4_pack_act != null and rk.k.w4a4_pack_w_i8 != null and rk.k.w4a4_gemm_64x128 != null);
                 if (is_plain8_bm64) {
                     try self.sub(rk, rk.k.v6_gemm_a8_bm64_bn128_plain8.?, .{ (r + 127) / 128, (m_tokens + 63) / 64, 1 }, .{ 256, 1, 1 }, mm);
                 } else if (two_pass_k != null and dec_pass_k != null) {
                     const max_chunk_rows: u32 = @min(@max(self.rcfg.nax_row_chunk, 2048), 2048);
                     const n_kt = k_cols / 16;
                     const n_blk: u32 = if (hm.desc.blk_k > 0) k_cols / hm.desc.blk_k else 0;
+                    if (use_w4a4_now) {
+                        try self.sub(rk, rk.k.w4a4_pack_act.?, .{ m_tokens, (k_cols + 255) / 256, 1 }, .{ 256, 1, 1 }, abi.Hix2W4a4PackActArgs{
+                            .x_i8_va = x_i8_va,
+                            .x_sc_va = x_sc_va,
+                            .aq_va = rk.w4a4_aq_va,
+                            .sa_va = rk.w4a4_sa_va,
+                            .zp_va = rk.w4a4_zp_va,
+                            .m_tokens = m_tokens,
+                            .k_cols = k_cols,
+                        });
+                    }
                     var r0: u32 = 0;
                     while (r0 < r) {
                         const ns = @min(max_chunk_rows, r - r0);
@@ -2344,23 +2423,53 @@ pub const Runner = struct {
                         else
                             0;
                         const rs_va: u64 = if (apply_rs) hm.desc.row_scale_va + @as(u64, r0) * 4 else 0;
-                        const pf_grid_x = ((m_tokens + eff_pf_bm - 1) / eff_pf_bm) * ((ns + 127) / 128);
-                        try self.sub(rk, two_pass_k.?, .{ pf_grid_x, 1, 1 }, .{ 256, 1, 1 }, abi.Hix2V6PfDot4Args{
-                            .x_q_va = x_i8_va,
-                            .x_sc_va = x_sc_va,
-                            .w_i8_va = rk.w_i8_pf_va,
-                            .blk_scale_va = bs_va,
-                            .row_scale_va = rs_va,
-                            .out_va = out_va + @as(u64, r0) * 2,
-                            .M = m_tokens,
-                            .ns = ns,
-                            .K = k_cols,
-                            .out_stride = r,
-                            .blk_k = hm.desc.blk_k,
-                            .n_blk = n_blk,
-                            .flags = if (apply_rs) abi.HIX2_V6_PF_FLAG_APPLY_RS else 0,
-                            .split_k = 1,
-                        });
+                        if (use_w4a4_now) {
+                            try self.sub(rk, rk.k.w4a4_pack_w_i8.?, .{ ns, (k_cols + 255) / 256, 1 }, .{ 256, 1, 1 }, abi.Hix2W4a4PackWArgs{
+                                .w_i8_va = rk.w_i8_pf_va,
+                                .blk_scale_va = bs_va,
+                                .wq_va = rk.w4a4_wq_va,
+                                .ws_va = rk.w4a4_ws_va,
+                                .sumq_va = rk.w4a4_sumq_va,
+                                .ns = ns,
+                                .k_cols = k_cols,
+                                .blk_k = hm.desc.blk_k,
+                                .n_blk = n_blk,
+                            });
+                            try self.sub(rk, rk.k.w4a4_gemm_64x128.?, .{ (ns + 127) / 128, (m_tokens + 63) / 64, 1 }, .{ 256, 1, 1 }, abi.Hix2W4a4GemmArgs{
+                                .aq_va = rk.w4a4_aq_va,
+                                .sa_va = rk.w4a4_sa_va,
+                                .zp_va = rk.w4a4_zp_va,
+                                .wq_va = rk.w4a4_wq_va,
+                                .ws_va = rk.w4a4_ws_va,
+                                .sumq_va = rk.w4a4_sumq_va,
+                                .row_scale_va = rs_va,
+                                .out_va = out_va + @as(u64, r0) * 2,
+                                .M = m_tokens,
+                                .ns = ns,
+                                .K = k_cols,
+                                .out_stride = out_ld,
+                                .flags = if (apply_rs) abi.HIX2_W4A4_FLAG_APPLY_RS else 0,
+                                .pad0 = 0,
+                            });
+                        } else {
+                            const pf_grid_x = ((m_tokens + eff_pf_bm - 1) / eff_pf_bm) * ((ns + 127) / 128);
+                            try self.sub(rk, two_pass_k.?, .{ pf_grid_x, 1, 1 }, .{ 256, 1, 1 }, abi.Hix2V6PfDot4Args{
+                                .x_q_va = x_i8_va,
+                                .x_sc_va = x_sc_va,
+                                .w_i8_va = rk.w_i8_pf_va,
+                                .blk_scale_va = bs_va,
+                                .row_scale_va = rs_va,
+                                .out_va = out_va + @as(u64, r0) * 2,
+                                .M = m_tokens,
+                                .ns = ns,
+                                .K = k_cols,
+                                .out_stride = out_ld,
+                                .blk_k = hm.desc.blk_k,
+                                .n_blk = n_blk,
+                                .flags = if (apply_rs) abi.HIX2_V6_PF_FLAG_APPLY_RS else 0,
+                                .split_k = 1,
+                            });
+                        }
                         r0 += ns;
                     }
                 } else if (is_plain8_bm32) {
@@ -2387,7 +2496,7 @@ pub const Runner = struct {
                     .m_tokens = m_tokens,
                     .n_rows = mm.rows,
                     .k_cols = mm.cols,
-                    .ldc = mm.rows,
+                    .ldc = if (out_stride_in > 0) out_stride_in else mm.rows,
                     .out_f32 = 0,
                     .use_slc = slc_bit,
                     .layout_flags = abi.HIX2_MXFP_LAYOUT_N_MAJOR,
@@ -2415,7 +2524,7 @@ pub const Runner = struct {
                     .m_tokens = m_tokens,
                     .n_rows = mm.rows,
                     .k_cols = mm.cols,
-                    .ldc = mm.rows,
+                    .ldc = if (out_stride_in > 0) out_stride_in else mm.rows,
                     .group_size = mm.group_size,
                     .scale_mode = mm.scale_mode,
                     .a_scale_k_groups = 0,
@@ -3155,10 +3264,11 @@ pub const Runner = struct {
         }
 
         var has_prev = false;
-        const do_prof = self.prof_phases and (parity_graph == null) and (m_tokens <= 8 or m_tokens >= 256);
-        var p_acc: [9]f64 = @splat(0.0);
+        const do_prof = (self.prof_phases and (parity_graph == null) and (m_tokens <= 8 or m_tokens >= 256)) or
+            (self.prof_prefill and (parity_graph == null) and m_tokens >= 16);
+        var p_acc: [10]f64 = @splat(0.0);
         const profTick = struct {
-            fn tick(r: *const Runner, acc: *[9]f64, idx: usize, t_prev: *std.Io.Timestamp) !void {
+            fn tick(r: *const Runner, acc: *[10]f64, idx: usize, t_prev: *std.Io.Timestamp) !void {
                 if (r.ranks.len > 1) {
                     try @constCast(r).syncAll();
                 } else {
@@ -4236,25 +4346,49 @@ pub const Runner = struct {
                     const row_out_stride = o_groups_loc * o_rank;
                     const in_elems = m_tokens * o_grp_in;
                     const out_elems = m_tokens * o_rank;
+                    const can_strided_in = (!self.is_metal and rk.w.quant_mode == .hi2_v6 and rk.k.ds41_fwht_quant_i8_strided != null and (o_grp_in & 127) == 0 and rk.w.mc.hi2_rot_in <= 128);
                     for (0..o_groups_loc) |g| {
-                        try self.sub(rk, rk.k.strided_copy_2d, .{ (in_elems + 255) / 256, 1, 1 }, .{ 256, 1, 1 }, abi.Hix2Ds41StridedCopy2dArgs{
-                            .src_va = rk.o_va + @as(u64, g) * o_grp_in * 2,
-                            .dst_va = rk.q_idx_va,
-                            .m_tokens = m_tokens,
-                            .width = o_grp_in,
-                            .src_stride = row_in_stride,
-                            .dst_stride = o_grp_in,
-                        });
-                        try self.quantizeAct(rk, rk.q_idx_va, m_tokens, o_grp_in, rk.x_i8_va, rk.x_sc_va);
-                        try self.submitMat(rk, lay.wo_a_groups[g], rk.q_idx_va, rk.x_i8_va, rk.x_sc_va, m_tokens, rk.norm_out_va);
-                        try self.sub(rk, rk.k.strided_copy_2d, .{ (out_elems + 255) / 256, 1, 1 }, .{ 256, 1, 1 }, abi.Hix2Ds41StridedCopy2dArgs{
-                            .src_va = rk.norm_out_va,
-                            .dst_va = rk.grouped_va + @as(u64, g) * o_rank * 2,
-                            .m_tokens = m_tokens,
-                            .width = o_rank,
-                            .src_stride = o_rank,
-                            .dst_stride = row_out_stride,
-                        });
+                        const grp_in_va = rk.o_va + @as(u64, g) * o_grp_in * 2;
+                        const grp_out_va = rk.grouped_va + @as(u64, g) * o_rank * 2;
+                        const mat_g = lay.wo_a_groups[g];
+                        const skip_in_copy = can_strided_in and (mat_g == .hi2v6);
+                        const skip_out_copy = (!self.is_metal and mat_g != .f16_or_bf16);
+                        if (skip_in_copy) {
+                            try self.sub(rk, rk.k.ds41_fwht_quant_i8_strided.?, .{ m_tokens, 1, 1 }, .{ 256, 1, 1 }, abi.Hix2Ds41FwhtQuantStridedArgs{
+                                .x_va = grp_in_va,
+                                .out_i8_va = rk.x_i8_va,
+                                .out_sc_va = rk.x_sc_va,
+                                .n_rows = m_tokens,
+                                .k_cols = o_grp_in,
+                                .src_stride = row_in_stride,
+                                .rot_in = rk.w.mc.hi2_rot_in,
+                                .col_off = 0,
+                                .seed = rk.w.mc.hi2_col_seed,
+                            });
+                        } else {
+                            try self.sub(rk, rk.k.strided_copy_2d, .{ (in_elems + 255) / 256, 1, 1 }, .{ 256, 1, 1 }, abi.Hix2Ds41StridedCopy2dArgs{
+                                .src_va = grp_in_va,
+                                .dst_va = rk.q_idx_va,
+                                .m_tokens = m_tokens,
+                                .width = o_grp_in,
+                                .src_stride = row_in_stride,
+                                .dst_stride = o_grp_in,
+                            });
+                            try self.quantizeAct(rk, rk.q_idx_va, m_tokens, o_grp_in, rk.x_i8_va, rk.x_sc_va);
+                        }
+                        if (skip_out_copy) {
+                            try self.submitMatStrided(rk, mat_g, rk.q_idx_va, rk.x_i8_va, rk.x_sc_va, m_tokens, grp_out_va, row_out_stride);
+                        } else {
+                            try self.submitMat(rk, mat_g, rk.q_idx_va, rk.x_i8_va, rk.x_sc_va, m_tokens, rk.norm_out_va);
+                            try self.sub(rk, rk.k.strided_copy_2d, .{ (out_elems + 255) / 256, 1, 1 }, .{ 256, 1, 1 }, abi.Hix2Ds41StridedCopy2dArgs{
+                                .src_va = rk.norm_out_va,
+                                .dst_va = grp_out_va,
+                                .m_tokens = m_tokens,
+                                .width = o_rank,
+                                .src_stride = o_rank,
+                                .dst_stride = row_out_stride,
+                            });
+                        }
                     }
                 }
                 const o_tot = o_groups_loc * o_rank;
@@ -4262,13 +4396,14 @@ pub const Runner = struct {
                 try self.submitMat(rk, lay.wo_b, rk.grouped_va, rk.x_i8_va, rk.x_sc_va, m_tokens, rk.delta_va);
             }
 
+            if (do_prof) try profTick.tick(self, &p_acc, 4, &t_ph);
             if (self.ranks.len > 1) {
                 try self.allReduceF16(getDeltaVa, @as(usize, m_tokens) * h);
             }
+            if (do_prof) try profTick.tick(self, &p_acc, 5, &t_ph);
 
             for (self.ranks, 0..) |*rk, ri| {
                 // 6. FFN Delayed mHC + router + shared expert
-                if (do_prof) try profTick.tick(self, &p_acc, 4, &t_ph);
                 const lay = &rk.w.layers[li];
                 const plan = rk.w.tp_plan;
                 const sh_inter_loc = plan.shared_inter_local;
@@ -4467,7 +4602,7 @@ pub const Runner = struct {
             }
 
             // 7. Routed MoE
-            if (do_prof) try profTick.tick(self, &p_acc, 5, &t_ph);
+            if (do_prof) try profTick.tick(self, &p_acc, 6, &t_ph);
             const lay0 = &self.ranks[0].w.layers[li];
             const need_wave_host: bool = switch (lay0.experts) {
                 .hi2v6 => |eb| eb.offloaded,
@@ -5042,9 +5177,11 @@ pub const Runner = struct {
                     });
                 }
 
+                if (do_prof) try profTick.tick(self, &p_acc, 7, &t_ph);
                 if (self.ranks.len > 1) {
                     try self.allReduceF16(getDeltaVa, @as(usize, m_tokens) * h);
                 }
+                if (do_prof) try profTick.tick(self, &p_acc, 8, &t_ph);
 
                 for (self.ranks, 0..) |*rk, ri| {
                     try self.sub(rk, rk.k.mhc_combine, .{ m_tokens, (h + 255) / 256, 1 }, .{ 256, 1, 1 }, abi.Hix2Ds41MhcCombineArgs{
@@ -5058,7 +5195,6 @@ pub const Runner = struct {
                     });
                 }
             }
-            if (do_prof) try profTick.tick(self, &p_acc, 6, &t_ph);
             has_prev = true;
         }
 
@@ -5159,11 +5295,19 @@ pub const Runner = struct {
             }
         }
         if (do_prof) {
-            try profTick.tick(self, &p_acc, 7, &t_ph);
-            std.debug.print(
-                "[DSV41-PROF m={d} pos={d}] engram_gpu={d:.2}ms qkv={d:.2}ms comp_idx={d:.2}ms mla={d:.2}ms wo={d:.2}ms ffn_sh={d:.2}ms moe={d:.2}ms lm={d:.2}ms | sum={d:.2}ms\n",
-                .{ m_tokens, start_pos, p_acc[0], p_acc[1], p_acc[2], p_acc[3], p_acc[4], p_acc[5], p_acc[6], p_acc[7], p_acc[0] + p_acc[1] + p_acc[2] + p_acc[3] + p_acc[4] + p_acc[5] + p_acc[6] + p_acc[7] },
-            );
+            try profTick.tick(self, &p_acc, 9, &t_ph);
+            const sum_ms = p_acc[0] + p_acc[1] + p_acc[2] + p_acc[3] + p_acc[4] + p_acc[5] + p_acc[6] + p_acc[7] + p_acc[8] + p_acc[9];
+            if (self.prof_prefill and m_tokens >= 16) {
+                std.debug.print(
+                    "[DSV41-PF-PROF m={d} pos={d}] engram_gpu={d:.2}ms qkv={d:.2}ms comp_idx={d:.2}ms mla={d:.2}ms wo={d:.2}ms ar1={d:.2}ms ffn_sh={d:.2}ms moe={d:.2}ms ar2={d:.2}ms lm={d:.2}ms | sum={d:.2}ms\n",
+                    .{ m_tokens, start_pos, p_acc[0], p_acc[1], p_acc[2], p_acc[3], p_acc[4], p_acc[5], p_acc[6], p_acc[7], p_acc[8], p_acc[9], sum_ms },
+                );
+            } else {
+                std.debug.print(
+                    "[DSV41-PROF m={d} pos={d}] engram_gpu={d:.2}ms qkv={d:.2}ms comp_idx={d:.2}ms mla={d:.2}ms wo={d:.2}ms ar1={d:.2}ms ffn_sh={d:.2}ms moe={d:.2}ms ar2={d:.2}ms lm={d:.2}ms | sum={d:.2}ms\n",
+                    .{ m_tokens, start_pos, p_acc[0], p_acc[1], p_acc[2], p_acc[3], p_acc[4], p_acc[5], p_acc[6], p_acc[7], p_acc[8], p_acc[9], sum_ms },
+                );
+            }
         }
     }
 
@@ -5805,7 +5949,7 @@ pub const Runner = struct {
                 try self.prepareEngram(tokens, start_pos, ngram_opt);
             }
         }
-        if (self.prof_phases and (tokens.len == 1 or tokens.len >= 256)) {
+        if ((self.prof_phases and (tokens.len == 1 or tokens.len >= 256)) or (self.prof_prefill and tokens.len >= 16)) {
             const eng_ms = @as(f64, @floatFromInt(t_eng.durationTo(std.Io.Timestamp.now(self.io, .awake)).nanoseconds)) / 1.0e6;
             std.debug.print("[DSV41-PROF m={d} pos={d}] engram_host={d:.2}ms\n", .{ tokens.len, start_pos, eng_ms });
         }

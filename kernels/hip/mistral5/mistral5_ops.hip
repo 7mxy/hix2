@@ -4,6 +4,10 @@
 #include "hix2_fwht.h"
 #include "hix2_kv_ring.h"
 
+#ifndef HIX2_MOE_SKIP_EID
+#define HIX2_MOE_SKIP_EID 0xFFFFFFFFu
+#endif
+
 namespace {
 
 __device__ __forceinline__ float m5_sigmoid_f32(float x) {
@@ -329,6 +333,10 @@ void hix2_mistral5_clamped_relu2_fwht_i8(Hix2FwhtQuantI8Args args) {
     const uint32_t pid = static_cast<uint32_t>(blockIdx.x);
     const uint32_t tiles = args.k_cols >> 7;
     if (pid >= args.n_rows || tiles == 0u || tiles > 24u) return;
+    if (args.router_ids_va != 0ull) {
+        const uint32_t raw_eid = reinterpret_cast<G_CPTR(uint32_t)>(args.router_ids_va)[pid];
+        if (raw_eid == HIX2_MOE_SKIP_EID) return;
+    }
 
     const uint32_t tid = static_cast<uint32_t>(threadIdx.x);
     const uint32_t wave = tid >> 5;

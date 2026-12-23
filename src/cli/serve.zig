@@ -3,6 +3,7 @@ const abi = @import("abi");
 const util_mod = @import("util");
 const cli_args = @import("args.zig");
 const hal = @import("../hal/hal.zig");
+const vcn = @import("../hal/vcn.zig");
 const gguf = @import("../loader/gguf.zig");
 const hix2pack = @import("../loader/hix2pack.zig");
 const model_config = @import("../loader/model_config.zig");
@@ -3098,7 +3099,7 @@ pub fn parseMistral5ChunkOverride(raw_opt: ?[]const u8) struct { chunk: u32, is_
     if (raw_opt) |raw| {
         if (std.fmt.parseInt(u32, raw, 10)) |parsed| {
             return .{
-                .chunk = @intCast(std.math.clamp(parsed, 64, 2048)),
+                .chunk = @intCast(std.math.clamp(parsed, 64, 8192)),
                 .is_auto = false,
             };
         } else |_| {}
@@ -3197,6 +3198,10 @@ pub fn runMistral5Serve(opts: Mistral5ServeOpts, out: anytype) !void {
         )
     else
         0;
+    const has_vcn_jpeg = if (c.backend_kind == .kfd_aql and c.topo.num_gpus > 0 and c.topo.gpus[0].drm_render_minor != 0)
+        vcn.VcnContext.probeRenderMinor(c.allocator, c.topo.gpus[0].drm_render_minor).hasHardwareJpeg()
+    else
+        false;
     var ecfg = mistral5_engine.EngineConfig{
         .max_seq_len = m5_max_seq,
         .max_chunk = m5_chunk,
@@ -3213,6 +3218,7 @@ pub fn runMistral5Serve(opts: Mistral5ServeOpts, out: anytype) !void {
         .use_mtp = want_mtp,
         .mtp_steps = c.mtp_steps,
         .no_vision = c.no_vision,
+        .has_vcn_jpeg = has_vcn_jpeg,
         .mtp_swap_order = mtp_swap_order,
         .enforce_zero_eager_decode = true,
     };
@@ -3258,8 +3264,21 @@ pub fn runMistral5Serve(opts: Mistral5ServeOpts, out: anytype) !void {
     const per_rank_ram_mb = perRankRamBudgetMb(c.ram_budget_mb, c.tp_world);
     const offload_plan = if (explicit_moe_mb) |mb|
         resolveExplicitMoeOffload(budget, full_weights, off_weights, fixed_overhead, per_rank_ram_mb, mb)
-    else
-        resolveAutoOffloadEx(budget, full_weights, off_weights, fixed_overhead, per_rank_ram_mb, min_moe_pool);
+    else blk_m5_offload: {
+        const plan_hi = resolveAutoOffloadExWithPct(budget, full_weights, off_weights, fixed_overhead, per_rank_ram_mb, min_moe_pool, 75);
+        if (plan_hi.can_fit and plan_hi.moe_offload_vram_mb > 0) {
+            var probe_hi = ecfg;
+            probe_hi.moe_offload_vram_mb = plan_hi.moe_offload_vram_mb;
+            probe_hi.max_chunk = if (m5_chunk_auto) @max(m5_chunk, @as(u32, 4096)) else m5_chunk;
+            probe_hi.max_active_seqs = @min(ecfg.max_active_seqs, @as(usize, 4));
+            if (probe_hi.kv_resident_tokens == 0) probe_hi.kv_resident_tokens = auto_resident_default;
+            if (opts.kv_cache_mode_opt == null) probe_hi.kv_mode = .int8_per32;
+            if (mistral5_engine.computePoolBlocksForBudget(&info, probe_hi, c.tp_world, budget) >= min_pool_blocks) {
+                break :blk_m5_offload plan_hi;
+            }
+        }
+        break :blk_m5_offload resolveAutoOffloadEx(budget, full_weights, off_weights, fixed_overhead, per_rank_ram_mb, min_moe_pool);
+    };
     if (!offload_plan.can_fit) {
         try out.print("Error: insufficient VRAM per rank for mistral5 context={d} TP={d} (need >= {d} MiB, budget {d} MiB at util={d:.2}); pass --max-seq-len <n> or more GPUs\n", .{
             ecfg.max_seq_len,
@@ -3300,6 +3319,9 @@ pub fn runMistral5Serve(opts: Mistral5ServeOpts, out: anytype) !void {
         ecfg.moe_offload_vram_mb = offload_plan.moe_offload_vram_mb;
         ecfg.moe_offload_ram_mb = offload_plan.moe_offload_ram_mb;
         ecfg.moe_offload_disk_path = spill.moe_path;
+        if (m5_chunk_auto and ecfg.max_chunk < 4096) {
+            ecfg.max_chunk = 4096;
+        }
         try out.print("[hix2-serve] mistral5 auto-enabled MoeExpertPager (moe_offload_vram_mb={d} ram_mb={d} spill={s} TP={d})\n", .{
             ecfg.moe_offload_vram_mb,
             ecfg.moe_offload_ram_mb,
@@ -3363,26 +3385,36 @@ pub fn runMistral5Serve(opts: Mistral5ServeOpts, out: anytype) !void {
     if (ecfg.kv_resident_tokens == 0 and
         mistral5_engine.computePoolBlocksForBudget(&info, ecfg, c.tp_world, budget) < min_pool_blocks)
     {
-        var stream_cfg = ecfg;
-        stream_cfg.kv_resident_tokens = auto_resident_default;
-        stream_cfg.max_chunk = M5FitCtx.resolveChunk(&info, stream_cfg, c.tp_world, budget, min_pool_blocks, m5_chunk_auto);
-        const stream_blocks = mistral5_engine.computePoolBlocksForBudget(&info, stream_cfg, c.tp_world, budget);
-        if (stream_blocks >= min_pool_blocks or opts.kv_cache_mode_opt != null) {
-            ecfg.kv_resident_tokens = auto_resident_default;
-            ecfg.max_chunk = stream_cfg.max_chunk;
-            try out.print("[hix2-serve] mistral5 auto-enabled dsa_kvstream (resident={d}tok kv_cache={s} ctx={d} TP={d})\n", .{
-                ecfg.kv_resident_tokens,
-                @tagName(ecfg.kv_mode),
-                m5_max_seq,
-                c.tp_world,
-            });
+        const res_candidates = [_]u32{ auto_resident_default, 16_384 };
+        for (res_candidates) |cand_res| {
+            var stream_cfg = ecfg;
+            stream_cfg.kv_resident_tokens = cand_res;
+            if (stream_cfg.moe_offload_vram_mb > 0 and stream_cfg.max_active_seqs > 4) {
+                stream_cfg.max_active_seqs = 4;
+            }
+            stream_cfg.max_chunk = M5FitCtx.resolveChunk(&info, stream_cfg, c.tp_world, budget, min_pool_blocks, m5_chunk_auto);
+            const stream_blocks = mistral5_engine.computePoolBlocksForBudget(&info, stream_cfg, c.tp_world, budget);
+            if (stream_blocks >= min_pool_blocks or cand_res == res_candidates[res_candidates.len - 1] and opts.kv_cache_mode_opt != null) {
+                ecfg.kv_resident_tokens = cand_res;
+                try out.print("[hix2-serve] mistral5 auto-enabled dsa_kvstream (resident={d}tok kv_cache={s} ctx={d} TP={d})\n", .{
+                    ecfg.kv_resident_tokens,
+                    @tagName(ecfg.kv_mode),
+                    m5_max_seq,
+                    c.tp_world,
+                });
+                break;
+            }
         }
     }
 
     while (ecfg.max_active_seqs > 1 and
         mistral5_engine.computePoolBlocksForBudget(&info, ecfg, c.tp_world, budget) < min_pool_blocks)
     {
-        if (ecfg.max_chunk > 512 and m5_chunk_auto) {
+        // When MoE offloading, keep max_active_seqs at <=4 before shrinking chunk below 4096
+        // so long-prefill cold-expert transfer amortization isn't lost to extra decode slots.
+        if (ecfg.moe_offload_vram_mb > 0 and ecfg.max_active_seqs > 4) {
+            ecfg.max_active_seqs -= 1;
+        } else if (ecfg.max_chunk > 512 and m5_chunk_auto) {
             ecfg.max_chunk = @max(@as(u32, 512), ecfg.max_chunk / 2);
         } else {
             ecfg.max_active_seqs -= 1;
@@ -5278,7 +5310,8 @@ test "mistral5 serve preflight floor accepts TP=4 automatic chunk-size reduction
     try std.testing.expectEqual(@as(u32, 1024), m5_valid.chunk);
     try std.testing.expect(!m5_valid.is_auto);
     try std.testing.expectEqual(@as(u32, 64), parseMistral5ChunkOverride("16").chunk);
-    try std.testing.expectEqual(@as(u32, 2048), parseMistral5ChunkOverride("4096").chunk);
+    try std.testing.expectEqual(@as(u32, 4096), parseMistral5ChunkOverride("4096").chunk);
+    try std.testing.expectEqual(@as(u32, 8192), parseMistral5ChunkOverride("16384").chunk);
 
     // Streaming probe must fall back 2048 -> 1024 -> 512 before rejecting streaming on tight budgets
     const min_pool: u32 = 131_072 / 16;

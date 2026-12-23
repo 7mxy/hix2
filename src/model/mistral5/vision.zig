@@ -19,6 +19,18 @@ const types = @import("types.zig");
 
 const pipe: hal.DispatchOpts = .{ .flush_doorbell = false };
 
+pub const MAX_STAGE_DIM: u32 = 16_384;
+pub const MAX_STAGE_PIXELS: u64 = 64 * 1024 * 1024;
+
+pub fn validateStageDims(width: u32, height: u32) !void {
+    if (width == 0 or height == 0) return error.InvalidImageDimensions;
+    if (width > MAX_STAGE_DIM or height > MAX_STAGE_DIM or
+        @as(u64, width) * @as(u64, height) > MAX_STAGE_PIXELS)
+    {
+        return error.ImageTooLarge;
+    }
+}
+
 pub const PIXTRAL_MEAN: [3]f32 = .{ 0.48145466, 0.4578275, 0.40821073 };
 pub const PIXTRAL_INV_STD: [3]f32 = .{
     1.0 / 0.26862954,
@@ -572,6 +584,7 @@ pub const Mistral5Vision = struct {
     }
 
     pub fn stageImage(self: *Mistral5Vision, src: Source, width: u32, height: u32, grid: ImageGrid) !void {
+        try validateStageDims(width, height);
         if (grid.n_patches == 0 or grid.n_patches > self.max_patches) return error.TooManyVisionPatches;
         const raw_bytes = @as(usize, width) * height * 3;
         const tmp_bytes = @as(usize, height) * grid.dst_w * 3 * @sizeOf(f32);
@@ -775,6 +788,7 @@ pub const Mistral5Vision = struct {
     pub fn encodeImageAsync(self: *Mistral5Vision, src: Source, width: u32, height: u32, grid: ImageGrid) !u64 {
         switch (src) {
             .nv12_va => |nv| {
+                try validateStageDims(width, height);
                 if (grid.n_patches == 0 or grid.n_patches > self.max_patches) return error.TooManyVisionPatches;
                 const ms = self.cfg.spatial_merge_size;
                 if ((grid.grid_h % ms) != 0 or (grid.grid_w % ms) != 0) return error.InvalidVisionGrid;

@@ -617,20 +617,7 @@ pub const VcnContext = struct {
     free_vas: [32]VaRange = undefined,
     free_va_count: usize = 0,
 
-    pub fn openForRenderMinor(allocator: std.mem.Allocator, drm_render_minor: u32) !VcnContext {
-        if (drm_render_minor == 0) {
-            return .{ .probe = .{}, .fd = null };
-        }
-        const path = try std.fmt.allocPrintSentinel(allocator, "/dev/dri/renderD{d}", .{drm_render_minor}, 0);
-        defer allocator.free(path);
-
-        const open_rc = linux.open(path.ptr, .{ .ACCMODE = .RDWR, .CLOEXEC = true }, 0);
-        if (linux.errno(open_rc) != .SUCCESS) {
-            return .{ .probe = .{ .drm_render_minor = drm_render_minor }, .fd = null };
-        }
-        const fd: linux.fd_t = @intCast(open_rc);
-        errdefer _ = linux.close(fd);
-
+    fn probeFd(fd: linux.fd_t, drm_render_minor: u32) struct { probe: VcnProbeInfo, jpeg_ib_align: u32 } {
         const dec_ip = queryHwIp(fd, AMDGPU_HW_IP_VCN_DEC) catch std.mem.zeroes(DrmAmdgpuInfoHwIp);
         const enc_ip = queryHwIp(fd, AMDGPU_HW_IP_VCN_ENC) catch std.mem.zeroes(DrmAmdgpuInfoHwIp);
         const jpeg_ip = queryHwIp(fd, AMDGPU_HW_IP_VCN_JPEG) catch std.mem.zeroes(DrmAmdgpuInfoHwIp);
@@ -645,21 +632,57 @@ pub const VcnContext = struct {
         else
             jpeg_ip.ip_discovery_version;
 
-        const probe = VcnProbeInfo{
-            .drm_render_minor = drm_render_minor,
-            .vcn_dec_major = dec_ip.hw_ip_version_major,
-            .vcn_dec_minor = dec_ip.hw_ip_version_minor,
-            .vcn_dec_rings = dec_ip.available_rings,
-            .vcn_enc_major = enc_ip.hw_ip_version_major,
-            .vcn_enc_minor = enc_ip.hw_ip_version_minor,
-            .vcn_enc_rings = enc_ip.available_rings,
-            .vcn_jpeg_major = jpeg_ip.hw_ip_version_major,
-            .vcn_jpeg_minor = jpeg_ip.hw_ip_version_minor,
-            .vcn_jpeg_rings = jpeg_ip.available_rings,
-            .vcn_instances = @max(dec_cnt, enc_cnt),
-            .vcn_jpeg_ip_count = jpeg_cnt,
-            .ip_discovery_version = ip_disc,
+        return .{
+            .probe = .{
+                .drm_render_minor = drm_render_minor,
+                .vcn_dec_major = dec_ip.hw_ip_version_major,
+                .vcn_dec_minor = dec_ip.hw_ip_version_minor,
+                .vcn_dec_rings = dec_ip.available_rings,
+                .vcn_enc_major = enc_ip.hw_ip_version_major,
+                .vcn_enc_minor = enc_ip.hw_ip_version_minor,
+                .vcn_enc_rings = enc_ip.available_rings,
+                .vcn_jpeg_major = jpeg_ip.hw_ip_version_major,
+                .vcn_jpeg_minor = jpeg_ip.hw_ip_version_minor,
+                .vcn_jpeg_rings = jpeg_ip.available_rings,
+                .vcn_instances = @max(dec_cnt, enc_cnt),
+                .vcn_jpeg_ip_count = jpeg_cnt,
+                .ip_discovery_version = ip_disc,
+            },
+            .jpeg_ib_align = @max(jpeg_ip.ib_size_alignment, 16),
         };
+    }
+
+    pub fn probeRenderMinor(allocator: std.mem.Allocator, drm_render_minor: u32) VcnProbeInfo {
+        if (drm_render_minor == 0) return .{};
+        const path = std.fmt.allocPrintSentinel(allocator, "/dev/dri/renderD{d}", .{drm_render_minor}, 0) catch
+            return .{ .drm_render_minor = drm_render_minor };
+        defer allocator.free(path);
+
+        const open_rc = linux.open(path.ptr, .{ .ACCMODE = .RDWR, .CLOEXEC = true }, 0);
+        if (linux.errno(open_rc) != .SUCCESS) {
+            return .{ .drm_render_minor = drm_render_minor };
+        }
+        const fd: linux.fd_t = @intCast(open_rc);
+        defer _ = linux.close(fd);
+        return probeFd(fd, drm_render_minor).probe;
+    }
+
+    pub fn openForRenderMinor(allocator: std.mem.Allocator, drm_render_minor: u32) !VcnContext {
+        if (drm_render_minor == 0) {
+            return .{ .probe = .{}, .fd = null };
+        }
+        const path = try std.fmt.allocPrintSentinel(allocator, "/dev/dri/renderD{d}", .{drm_render_minor}, 0);
+        defer allocator.free(path);
+
+        const open_rc = linux.open(path.ptr, .{ .ACCMODE = .RDWR, .CLOEXEC = true }, 0);
+        if (linux.errno(open_rc) != .SUCCESS) {
+            return .{ .probe = .{ .drm_render_minor = drm_render_minor }, .fd = null };
+        }
+        const fd: linux.fd_t = @intCast(open_rc);
+        errdefer _ = linux.close(fd);
+
+        const probed = probeFd(fd, drm_render_minor);
+        const probe = probed.probe;
 
         var ctx_id: u32 = 0;
         var va_cursor: u64 = 0;
@@ -690,7 +713,7 @@ pub const VcnContext = struct {
             .va_cursor = va_cursor,
             .va_max = va_max,
             .va_align = va_align,
-            .jpeg_ib_size_align = @max(jpeg_ip.ib_size_alignment, 16),
+            .jpeg_ib_size_align = probed.jpeg_ib_align,
         };
     }
 

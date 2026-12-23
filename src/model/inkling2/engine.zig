@@ -75,6 +75,8 @@ pub const EngineConfig = struct {
     moe_offload_ram_mb: usize = 0,
     moe_offload_disk_path: ?[]const u8 = null,
     moe_lookahead: bool = true,
+    host_embed: bool = false,
+    dspark_max_reqs: ?usize = null,
     no_vision: bool = false,
     image_token_id: u32 = cfg.image_token_id,
 };
@@ -512,6 +514,7 @@ pub const ContinuousBatchEngine = struct {
                     const hot_res = try dspark.resolveDraftVocabIds(allocator, io, &stream, draft_vocab_path, @intCast(stream.header.meta.vocab_size));
                     const hot_ids: ?[]u32 = hot_res.ids;
                     defer if (hot_ids) |hi| allocator.free(hi);
+                    const dspark_reqs: usize = ec.dspark_max_reqs orelse @min(ec.max_active_seqs, 8);
                     dm_opt = try dspark.DsparkModel.initFromPack(
                         allocator,
                         device,
@@ -521,7 +524,7 @@ pub const ContinuousBatchEngine = struct {
                         m0.embed_norm_w_va,
                         if (tp == null) m0.lm_head_w_va else 0,
                         hot_ids,
-                        @min(ec.max_active_seqs, 8),
+                        dspark_reqs,
                         ec.max_seq_len,
                     );
                 }
@@ -658,7 +661,7 @@ pub const ContinuousBatchEngine = struct {
         const sig = try device.allocSignal(0);
         errdefer device.freeSignal(0, sig);
 
-        var m = try decode.MegaModel.initFromPackWithOffload(
+        var m = try decode.MegaModel.initFromPackWithOffloadEx(
             allocator,
             device,
             mem_kind,
@@ -671,6 +674,7 @@ pub const ContinuousBatchEngine = struct {
             ec.moe_prefill_act == .fp16,
             makeMoeOffloadConfig(ec, 0, mem_kind, null),
             ec.moe_lookahead,
+            ec.host_embed,
         );
         errdefer m.deinit();
 
@@ -731,7 +735,19 @@ pub const ContinuousBatchEngine = struct {
             allocator.free(sl.slots);
         }
 
-        var tp_grp = try p2p_tp.TpGroup.init(allocator, io, device, hsaco_dir, topo, mem_kind, gpu_list, 8 * 1024 * 1024);
+        var tp_grp = try p2p_tp.TpGroup.initWithOpts(
+            allocator,
+            io,
+            device,
+            hsaco_dir,
+            topo,
+            mem_kind,
+            gpu_list,
+            8 * 1024 * 1024,
+            .{
+                .coded_mode = if (util.env.getP2pCodedMode() == .u4) .u4 else .off,
+            },
+        );
         errdefer tp_grp.deinit();
 
         const sig = try device.allocSignal(0);
@@ -745,7 +761,7 @@ pub const ContinuousBatchEngine = struct {
         defer if (moe_dp0) |p| allocator.free(p);
         const moe_cfg0 = makeMoeOffloadConfig(ec, 0, mem_kind, moe_dp0);
         var m0 = if (pack_path) |pfp|
-            try decode.MegaModel.initFromPackShardedWithOffload(allocator, device, 0, mem_kind, pfp, ec.kv_mode, ec.max_active_seqs, ec.blocks_per_visit, ec.max_seq_len, false, @intCast(w), 0, tp_grp.state_vas[0], prefill_fp16, moe_cfg0, ec.moe_lookahead)
+            try decode.MegaModel.initFromPackShardedWithOffloadEx(allocator, device, 0, mem_kind, pfp, ec.kv_mode, ec.max_active_seqs, ec.blocks_per_visit, ec.max_seq_len, false, @intCast(w), 0, tp_grp.state_vas[0], prefill_fp16, moe_cfg0, ec.moe_lookahead, ec.host_embed)
         else
             try decode.MegaModel.initShardedWithOffload(allocator, device, 0, mem_kind, ec.kv_mode, ec.max_active_seqs, ec.blocks_per_visit, ec.max_seq_len, @intCast(w), 0, tp_grp.state_vas[0], prefill_fp16, moe_cfg0, ec.moe_lookahead);
         errdefer m0.deinit();
@@ -798,7 +814,7 @@ pub const ContinuousBatchEngine = struct {
             defer if (moe_dp_r) |p| allocator.free(p);
             const moe_cfg_r = makeMoeOffloadConfig(ec, @intCast(r), mem_kind, moe_dp_r);
             tp.models[r] = if (pack_path) |pfp|
-                try decode.MegaModel.initFromPackShardedWithOffload(allocator, device, @intCast(r), mem_kind, pfp, ec.kv_mode, ec.max_active_seqs, ec.blocks_per_visit, ec.max_seq_len, false, @intCast(w), @intCast(r), tp_grp.state_vas[r], prefill_fp16, moe_cfg_r, ec.moe_lookahead)
+                try decode.MegaModel.initFromPackShardedWithOffloadEx(allocator, device, @intCast(r), mem_kind, pfp, ec.kv_mode, ec.max_active_seqs, ec.blocks_per_visit, ec.max_seq_len, false, @intCast(w), @intCast(r), tp_grp.state_vas[r], prefill_fp16, moe_cfg_r, ec.moe_lookahead, ec.host_embed)
             else
                 try decode.MegaModel.initShardedWithOffload(allocator, device, @intCast(r), mem_kind, ec.kv_mode, ec.max_active_seqs, ec.blocks_per_visit, ec.max_seq_len, @intCast(w), @intCast(r), tp_grp.state_vas[r], prefill_fp16, moe_cfg_r, ec.moe_lookahead);
             m_init = r + 1;

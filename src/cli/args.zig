@@ -378,15 +378,15 @@ pub fn applyEnv(c: *CliConfig, em: anytype) !void {
 
 fn isTestSuiteName(s: []const u8) bool {
     const suites = [_][]const u8{
-        "smoke",      "layer0",      "decode",            "contract",
-        "prefill",    "concurrency", "spec",              "vision",
-        "loader",     "hf",          "server",            "graphs",
-        "p2p",        "tp",          "ebpf",              "vpage",
-        "kv-offload", "moe-offload", "hi2v5",             "deepseek-mxfp",
-        "iq4",        "fitq",        "real-inkling2",     "real-qwen4",
-        "qwen4",      "qwen4-e2e",   "qwen4-vision",      "qwen4-megakernel",
-        "qwen4-tp",   "lfm3",        "mistral5",          "mistral5-vision",
-        "glimmer",    "vektor1",     "deepseek-mxfp-moe", "deepseek41",
+        "smoke",               "layer0",      "decode",            "contract",
+        "prefill",             "concurrency", "spec",              "vision",
+        "loader",              "hf",          "server",            "graphs",
+        "p2p",                 "tp",          "ebpf",              "vpage",
+        "kv-offload",          "moe-offload", "hi2v5",             "deepseek-mxfp",
+        "iq4",                 "fitq",        "real-inkling2",     "real-qwen4",
+        "qwen4",               "qwen4-e2e",   "qwen4-vision",      "qwen4-megakernel",
+        "qwen4-tp",            "lfm3",        "mistral5",          "mistral5-vision",
+        "glimmer",             "vektor1",     "deepseek-mxfp-moe", "deepseek41",
         "deepseek-engram-mtp",
     };
     for (suites) |name| {
@@ -1044,7 +1044,7 @@ pub fn printUsage(cmd: Command, out: anytype) !void {
             \\  --allow-no-engram                 Allow DeepSeek-V4.1 body-only execution when config sets engram_layer_ids
             \\  --mtp-model <dir|file>            Override/companion MTP weights (safetensors file or dir)
             \\  --dflash2-model <dir|file>        Companion DFlash2 draft model (safetensors file or dir)
-            \\  --host-embed / --no-host-embed    Keep embeddings in host RAM vs VRAM (Muse-Glimmer / Qwen4)
+            \\  --host-embed / --no-host-embed    Keep embeddings in host RAM vs VRAM (Muse-Glimmer / Qwen4 / Inkling-2)
             \\  --solospec-adapter <dir>          NVIDIA SoloSpec LoRA adapter bundle dir (NVlabs/SoloSpec)
             \\  --profile <off|step|phase|full>   Opt-in eBPF/AQL profiler + /debug/profile (default: off)
         ++ "\n" ++ AUTOTUNE_HELP_LINES ++

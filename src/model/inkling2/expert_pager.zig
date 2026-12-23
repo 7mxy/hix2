@@ -336,6 +336,7 @@ const Inkling2Format = struct {
 /// patching device `Hix2Hi2ExpertDesc` descriptor tables (`w1/w13`, optional `w3`, `w2`).
 pub const Inkling2ExpertPager = struct {
     core: expert_pager.ExpertPager(Inkling2Format),
+    vram_budget_mb: usize = 0,
 
     pub fn initFromBlobs(
         allocator: std.mem.Allocator,
@@ -346,11 +347,14 @@ pub const Inkling2ExpertPager = struct {
         w2_blobs: []const []const u8,
         cfg: Inkling2OffloadConfig,
     ) !Inkling2ExpertPager {
-        return .{ .core = try expert_pager.ExpertPager(Inkling2Format).init(allocator, device, q_copy, .{
-            .w13_blobs = w13_blobs,
-            .w3_blobs = w3_blobs,
-            .w2_blobs = w2_blobs,
-        }, cfg) };
+        return .{
+            .core = try expert_pager.ExpertPager(Inkling2Format).init(allocator, device, q_copy, .{
+                .w13_blobs = w13_blobs,
+                .w3_blobs = w3_blobs,
+                .w2_blobs = w2_blobs,
+            }, cfg),
+            .vram_budget_mb = cfg.vram_budget_mb,
+        };
     }
 
     pub fn deinit(self: *Inkling2ExpertPager) void {

@@ -945,7 +945,19 @@ pub fn runTpSuite(
     // -----------------------------------------------------------------------
     // 2. Multi-GPU TP=W Single-Process Bare-Metal Run + Verification vs TP=1
     // -----------------------------------------------------------------------
-    var tp_grp = try p2p_tp.TpGroup.init(allocator, io, device, hsaco_dir, topo, mem_kind, gpu_ids, 4 * 1024 * 1024);
+    var tp_grp = try p2p_tp.TpGroup.initWithOpts(
+        allocator,
+        io,
+        device,
+        hsaco_dir,
+        topo,
+        mem_kind,
+        gpu_ids,
+        4 * 1024 * 1024,
+        .{
+            .coded_mode = if (util_mod.env.getP2pCodedMode() == .u4) .u4 else .off,
+        },
+    );
     defer tp_grp.deinit();
 
     var kernels: [abi.HIX2_TP_MAX_WORLD]prefill.Phase3Kernels = undefined;

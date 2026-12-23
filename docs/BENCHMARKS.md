@@ -340,6 +340,20 @@ Wave32 tiled `BM=32, BN=256, BK=128, NT=128` `hi2_prefill_a16` (`v_dot2_f32_f16`
   - `ctx=16,384`: `3.324 ms` (`K=2`), `3.737 ms` (`K=7`).
   - `ctx=131,072`: `8.621 ms` (`K=2`), `9.028 ms` (`K=7`).
 
+### Experimental RDNA1 (`4× / 2× gfx1011` Navi 12 `8 GiB`, `262K`, `PR #224`)
+
+Measured on `gputest-xl` (`4× Radeon PRO V520 / BC-160`, `8 GiB HBM2/GPU`, `36 CUs`, `max_waves_per_simd=20`, `L2=4 MiB / L3=0`, loopback `127.0.0.1`, `--max-seq-len 262144`, `--kv-cache int8`, `kfd_evicted_ms_delta=0 ms`, `zero_rocm_maps=true`):
+
+- **RDNA1 sizing & kernel wins (`PR #224`):** Fixed `weights_per_rank_override` resident MoE accounting and `256 MiB` prefill-scratch headroom for `chunk=768`, reserved Rank-0 DSpark (`+184 MiB` TP>1) + Vision (`+64 MiB`) workspace overhead, skipped unreachable DSpark allocations under strict zero-eager `serve` (`enforce_zero_eager_decode=true`), capped tight-VRAM `VramSeqSnapshot`s to `4`, extended `hix2_moe_prefill_a8_bm16` dispatch up to `16` avg pairs/expert (`1.09–1.13x` on `M<=256` on 36-CU `gfx1011`), and added AQL split-graph capture (`seg_wave` / `seg_wave_post`) for `runPagedBatchedMoeWaves` in `c=4` MoE offload batches.
+- **`TP=4` (`4× gfx1011`, `32 GiB HBM2` total, 100% resident `moe_offload_vram_mb=0`, `megakernel=true`, `chunk=768`):**
+  - **Vision ON, strict zero-eager `serve` (`seqs=1`, `kv_blocks=16,400`, `host_embed=false`):**
+    - Cold prefill (`cached=0`, `rx=0`, unique-nonce needle **PASS** on all tiers): `64K` (`65,637` tok) **`1,392.6 tok/s`** (`47.13s`), `128K` (`131,206` tok) **`1,222.6 tok/s`** (`107.32s`), `200K` (`204,169` tok) **`1,055.6 tok/s`** (`193.42s`), `256K` (`255,323` tok) **`960.9 tok/s`** (`265.71s`).
+    - `c=1` sustained decode (`megakernel=true`): `math512` **`64.83 tok/s`** (`itl p50/p95/p99 = 15.41 / 15.65 / 15.73 ms`), `code512` **`65.04 tok/s`** (`15.36 / 15.56 / 15.63 ms`), `16K_256` **`55.25 tok/s`** (`18.11 ms`), `64K_256` **`42.39 tok/s`** (`23.56 ms`), `128K_128` **`32.80 tok/s`** (`30.49 ms`). Vision `32×32` PNG (`calls=1`, `ttft=0.108s`) coherent.
+  - **Vision ON, strict zero-eager `serve` (`seqs=4`, `kv_blocks=16,796`):** `c4_4k` **`42.80 tok/s`** agg (`max_itl p95 490.13 ms`); `mixed` (`16K dec + 16K cold pf`) **`16.53 tok/s`** dec (`p95 500.94 ms`, `18.84s` pf TTFT).
+- **`TP=2` (`2× gfx1011`, `16 GiB HBM2` total, `--no-vision`, `seqs=4`, auto `host_embed=true`, `chunk=1024`, `moe_offload=1,498 MiB/rank`, `kv_blocks=21,984`):**
+  - Cold prefill (`cached=0`, `rx=0`, unique-nonce needle **PASS** on all tiers): `64K` (`65,648` tok) **`407.1 tok/s`** (`161.25s`), `128K` (`131,217` tok) **`385.8 tok/s`** (`340.12s`), `200K` (`204,175` tok) **`357.9 tok/s`** (`570.44s`), `256K` (`255,332` tok) **`339.4 tok/s`** (`752.28s`).
+  - Decode & concurrency: `math512 / code512` **`10.75 / 8.92 tok/s`**, `16K_256` **`8.64 tok/s`**, `c4_4k` **`8.78 tok/s`** agg (`runPagedBatchedMoeWaves`), `mixed` **`3.63 tok/s`** dec (`78.66s` pf TTFT).
+
 ---
 
 ## 4. Attention & Prefill

@@ -382,12 +382,22 @@ pub const MegaModel = struct {
     host_pred_rids: []u32 = &.{},
     host_pred_uniq: []u32 = &.{},
     host_uniq_eids: []u32 = &.{},
+    host_embed: bool = false,
+    host_embed_buf: ?hal.GpuBuf = null,
 
     pub fn ensureWaveRids(self: *MegaModel, rids_len: usize) ![]u32 {
         if (rids_len > self.host_wave_rids.len) {
             self.host_wave_rids = try self.allocator.realloc(self.host_wave_rids, rids_len);
         }
         return self.host_wave_rids[0..rids_len];
+    }
+
+    pub fn minLayerVramSlots(models: []const *MegaModel, layer_idx: usize) usize {
+        var cap = models[0].expert_pager.?.layerVramSlots(layer_idx);
+        for (models[1..]) |m| {
+            cap = @min(cap, m.expert_pager.?.layerVramSlots(layer_idx));
+        }
+        return cap;
     }
 
     fn initExpertPagerHostScratch(self: *MegaModel, n_exp: usize) !void {
@@ -1313,6 +1323,7 @@ pub const MegaModel = struct {
         nkv_loc: usize,
         strip_legacy_i8: bool,
         offload_moe: bool,
+        host_embed: bool,
     ) usize {
         _ = vocab_size;
         const meta = stream.header.meta;
@@ -1322,6 +1333,7 @@ pub const MegaModel = struct {
         var dense_i8_bytes: usize = 0;
         for (stream.entries) |e| {
             if (std.mem.startsWith(u8, e.name, "vis.") or std.mem.startsWith(u8, e.name, "mtp.")) continue;
+            if (host_embed and std.mem.eql(u8, e.name, "embed_tokens.weight")) continue;
             const raw_len: usize = @intCast(e.byte_len);
             const is_sharded_dense =
                 std.mem.endsWith(u8, e.name, ".w_q") or
@@ -1403,7 +1415,25 @@ pub const MegaModel = struct {
         moe_offload: ?inkling2_expert_pager.Inkling2OffloadConfig,
         moe_lookahead: bool,
     ) !MegaModel {
-        return initFromPackShardedWithOffload(allocator, device, 0, kind, pack_path, kv_mode, num_seqs, blocks_per_visit, max_seq_len, verify_sha256, 1, 0, 0, moe_prefill_fp16, moe_offload, moe_lookahead);
+        return initFromPackWithOffloadEx(allocator, device, kind, pack_path, kv_mode, num_seqs, blocks_per_visit, max_seq_len, verify_sha256, moe_prefill_fp16, moe_offload, moe_lookahead, false);
+    }
+
+    pub fn initFromPackWithOffloadEx(
+        allocator: std.mem.Allocator,
+        device: hal.DeviceHAL,
+        kind: hal.MemKind,
+        pack_path: []const u8,
+        kv_mode: PagerMod.KvCacheMode,
+        num_seqs: usize,
+        blocks_per_visit: usize,
+        max_seq_len: usize,
+        verify_sha256: bool,
+        moe_prefill_fp16: bool,
+        moe_offload: ?inkling2_expert_pager.Inkling2OffloadConfig,
+        moe_lookahead: bool,
+        host_embed: bool,
+    ) !MegaModel {
+        return initFromPackShardedWithOffloadEx(allocator, device, 0, kind, pack_path, kv_mode, num_seqs, blocks_per_visit, max_seq_len, verify_sha256, 1, 0, 0, moe_prefill_fp16, moe_offload, moe_lookahead, host_embed);
     }
 
     /// Streaming zero-copy VRAM loader from an aligned `.hix2pack` file produced by `--pack-model`,
@@ -1463,6 +1493,28 @@ pub const MegaModel = struct {
         moe_offload: ?inkling2_expert_pager.Inkling2OffloadConfig,
         moe_lookahead: bool,
     ) !MegaModel {
+        return initFromPackShardedWithOffloadEx(allocator, device, dev_idx, kind, pack_path, kv_mode, num_seqs, blocks_per_visit, max_seq_len, verify_sha256, tp_world, tp_rank, p2p_state_va, moe_prefill_fp16, moe_offload, moe_lookahead, false);
+    }
+
+    pub fn initFromPackShardedWithOffloadEx(
+        allocator: std.mem.Allocator,
+        device: hal.DeviceHAL,
+        dev_idx: u32,
+        kind: hal.MemKind,
+        pack_path: []const u8,
+        kv_mode: PagerMod.KvCacheMode,
+        num_seqs: usize,
+        blocks_per_visit: usize,
+        max_seq_len: usize,
+        verify_sha256: bool,
+        tp_world: u32,
+        tp_rank: u32,
+        p2p_state_va: u64,
+        moe_prefill_fp16: bool,
+        moe_offload: ?inkling2_expert_pager.Inkling2OffloadConfig,
+        moe_lookahead: bool,
+        host_embed: bool,
+    ) !MegaModel {
         if ((tp_world != 1 and tp_world != 2 and tp_world != 4) or tp_rank >= tp_world) {
             return error.InvalidTpGeometry;
         }
@@ -1496,7 +1548,7 @@ pub const MegaModel = struct {
         const vocab_start: u32 = @min(vocab_size, tp_rank * vocab_chunk);
         const vocab_local: u32 = @min(vocab_chunk, vocab_size - vocab_start);
 
-        const arena_bytes = computePackLlmArenaBytes(&stream, kv_mode, num_seqs, blocks_per_visit, max_seq_len, vocab_size, tp_world, tp_p.k_pad, vocab_local, nkv, !pack_single_copy, moe_offload != null);
+        const arena_bytes = computePackLlmArenaBytes(&stream, kv_mode, num_seqs, blocks_per_visit, max_seq_len, vocab_size, tp_world, tp_p.k_pad, vocab_local, nkv, !pack_single_copy, moe_offload != null, host_embed);
         var arena = try ArenaMod.VramArena.init(device, dev_idx, arena_bytes, kind);
         errdefer arena.deinit(device);
 
@@ -1575,9 +1627,33 @@ pub const MegaModel = struct {
             .state_struct = undefined,
             .visit_descs = undefined,
             .layer_descs = undefined,
+            .host_embed = host_embed,
+            .host_embed_buf = null,
         };
 
-        self.embed_table_va = try self.uploadStreamEntry(&stream, "embed_tokens.weight");
+        errdefer if (self.host_embed_buf) |hb| {
+            device.freeMem(hb);
+            self.host_embed_buf = null;
+        };
+        if (host_embed) {
+            const emb_ent = stream.getEntry("embed_tokens.weight") orelse return error.MissingEntry;
+            const emb_len: usize = @intCast(emb_ent.byte_len);
+            const aligned_emb = std.mem.alignForward(usize, @max(emb_len, 64), 4096);
+            const hbuf = try device.allocMem(dev_idx, aligned_emb, .host_pinned);
+            self.host_embed_buf = hbuf;
+            if (hbuf.host_ptr) |hp| {
+                if (emb_len > 0) try stream.readEntryInto(emb_ent, hp[0..emb_len]);
+                if (aligned_emb > emb_len) @memset(hp[emb_len..aligned_emb], 0);
+                if (stream.drop_page_cache) stream.dropEntryPageCache(emb_ent);
+            } else {
+                const emb_bytes = try stream.readEntryAlloc(allocator, "embed_tokens.weight");
+                defer allocator.free(emb_bytes);
+                try device.copyH2D(hbuf, 0, emb_bytes);
+            }
+            self.embed_table_va = hbuf.va;
+        } else {
+            self.embed_table_va = try self.uploadStreamEntry(&stream, "embed_tokens.weight");
+        }
         self.embed_norm_w_va = try self.uploadStreamEntry(&stream, "embed_norm.weight");
         self.final_norm_w_va = try self.uploadStreamEntry(&stream, "norm.weight");
         self.final_ar_q_va = try self.uploadStreamEntry(&stream, "final_ar_q");
@@ -2184,6 +2260,10 @@ pub const MegaModel = struct {
         if (self.q_copy) |qc| {
             self.device.destroyQueue(qc);
             self.q_copy = null;
+        }
+        if (self.host_embed_buf) |hb| {
+            self.device.freeMem(hb);
+            self.host_embed_buf = null;
         }
         self.device.freeMem(self.taps_bf16_host_buf);
         self.device.freeMem(self.out_logits_host_buf);

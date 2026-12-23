@@ -956,6 +956,86 @@ fn submitBatchedMoeWeightedSum(
     try m.device.submitKernelEx(q, mws_k, .{ h_grid, m32_grid, 1 }, .{ 256, 1, 1 }, 0, std.mem.asBytes(&mw), null, q_pipe);
 }
 
+fn submitBatchedMoePostEpilogue(
+    models: []const *decode.MegaModel,
+    workspaces: []const *BatchedDecodeWorkspace,
+    queues: []const hal.QueueHandle,
+    kernels: []const BatchedDecodeKernels,
+    tp_group: ?*p2p_tp.TpGroup,
+    moe_sum_vas: []const u64,
+    n_blocks: []const u32,
+    v: usize,
+    layer_idx: usize,
+    B: u32,
+) !void {
+    const w = models.len;
+    const B_usize: usize = @intCast(B);
+    const H: u32 = cfg.hidden_size;
+    const top_k: u32 = cfg.num_experts_per_tok;
+    const h_grid: u32 = (H + 255) / 256;
+    if (w > 1) {
+        for (0..w) |r| {
+            try submitBatchedMoeWeightedSum(models[r], workspaces[r], queues[r], kernels[r], B);
+        }
+        try tp_group.?.allReduceF32Async(moe_sum_vas[0..w], moe_sum_vas[0..w], B_usize * H, queues[0..w]);
+        for (0..w) |r| {
+            const m = models[r];
+            const ws = workspaces[r];
+            const k = kernels[r];
+            const lay = &m.layer_descs[layer_idx];
+            const sr_k = k.sconv_res_f32 orelse return error.KernelNotLoaded;
+            const scr = abi.Hix2BatchedSconvResArgs{
+                .o_out_va = ws.moe_sum_s.va,
+                .attn_state_va = m.pager.mlpStateVaForSeq(v, 0),
+                .conv_w_va = lay.post_mlp_conv_w_va,
+                .hidden_va = ws.hidden_s.va,
+                .residual_va = ws.residual_s.va,
+                .block_states_va = ws.block_states_s.va,
+                .seq_pos_va = ws.seq_pos_s.va,
+                .seq_ids_va = ws.seq_ids_s.va,
+                .m_batch = B,
+                .hidden_size = H,
+                .is_boundary = lay.is_boundary,
+                .n_blocks = n_blocks[r],
+                .block_stride_elems = @intCast(ws.max_batch * H),
+                .pad = 0,
+            };
+            try m.device.submitKernelEx(queues[r], sr_k, .{ h_grid, B, 1 }, .{ 256, 1, 1 }, 0, std.mem.asBytes(&scr), null, q_pipe);
+        }
+    } else {
+        const m = models[0];
+        const ws = workspaces[0];
+        const k = kernels[0];
+        const lay = &m.layer_descs[layer_idx];
+        const macc = abi.Hix2BatchedMoeAccumSconvResArgs{
+            .expert_outs_va = ws.expert_outs_s.va,
+            .router_wts_va = ws.router_wts_s.va,
+            .mlp_state_va = m.pager.mlpStateVaForSeq(v, 0),
+            .conv_w_va = lay.post_mlp_conv_w_va,
+            .residual_va = ws.residual_s.va,
+            .hidden_va = ws.hidden_s.va,
+            .seq_pos_va = ws.seq_pos_s.va,
+            .seq_ids_va = ws.seq_ids_s.va,
+            .m_batch = B,
+            .hidden_size = H,
+            .top_k = top_k,
+            .pad = 0,
+        };
+        try m.device.submitKernelEx(queues[0], k.moe_accum_sconv_res, .{ h_grid, B, 1 }, .{ 256, 1, 1 }, 0, std.mem.asBytes(&macc), null, q_pipe);
+    }
+}
+
+const PagedWaveGraphCtx = struct {
+    split_plans: *const [8]?*BatchedSplitGraphCache.Plan,
+    tp_capturing: *[8]bool,
+    submitted_work: *[8]bool,
+    active_split_graphs: *[8]*aql_graph.AqlGraph,
+    split_any_hit: *bool,
+    split_any_cap: *bool,
+    seg_wave: usize,
+    strict_zero_eager: bool,
+};
+
 fn runPagedBatchedMoeWaves(
     models: []const *decode.MegaModel,
     workspaces: []const *BatchedDecodeWorkspace,
@@ -968,7 +1048,7 @@ fn runPagedBatchedMoeWaves(
     emod: u32,
     cap_slots: usize,
     rids_host: []const u32,
-    submitted_work: ?[]bool,
+    graph_ctx: ?PagedWaveGraphCtx,
 ) !void {
     const w = models.len;
     const B: u32 = @intCast(b_usize);
@@ -997,19 +1077,40 @@ fn runPagedBatchedMoeWaves(
         if (active_n > 0) {
             const more_waves = (w_end < plan.uniq_n);
             for (0..w) |r| {
-                if (submitted_work) |sw| sw[r] = true;
                 const m = models[r];
                 const ws = workspaces[r];
-                const lay = &m.layer_descs[layer_idx];
                 try m.expert_pager.?.prepareLayerExpertsEx(layer_idx, models[0].host_uniq_eids[w_start..w_end], queues[r], true);
                 try m.device.copyH2D(ws.arena.buf, ws.router_ids_s.offset, std.mem.sliceAsBytes(wave_rids));
-                try submitBatchedMoeBody(m, ws, queues[r], kernels[r], lay, B, ws.router_ids_s.va, ws.ln2_s.va, ws.expert_outs_s.va);
-                if (more_waves) try m.device.submitBarrier(queues[r], &.{}, &sigs[r]);
+            }
+            if (graph_ctx) |gctx| {
+                const wave_sigs: ?[]hal.Signal = if (more_waves) sigs else null;
+                if (BatchedSplitGraphCache.allHavePackets(gctx.split_plans[0..w], gctx.seg_wave)) {
+                    try replayBatchedSplitSeg(w, models, queues, gctx.submitted_work, gctx.split_plans, gctx.seg_wave, wave_sigs, gctx.strict_zero_eager);
+                    gctx.split_any_hit.* = true;
+                } else {
+                    try beginBatchedSplitCap(w, models, queues, gctx.split_plans, gctx.seg_wave, gctx.tp_capturing, gctx.active_split_graphs);
+                    gctx.split_any_cap.* = true;
+                    for (0..w) |r| {
+                        const m = models[r];
+                        const ws = workspaces[r];
+                        const lay = &m.layer_descs[layer_idx];
+                        try submitBatchedMoeBody(m, ws, queues[r], kernels[r], lay, B, ws.router_ids_s.va, ws.ln2_s.va, ws.expert_outs_s.va);
+                    }
+                    try endAndReplayBatchedSplitSeg(w, models, queues, gctx.tp_capturing, gctx.submitted_work, gctx.active_split_graphs, wave_sigs, gctx.strict_zero_eager);
+                }
+            } else {
+                for (0..w) |r| {
+                    const m = models[r];
+                    const ws = workspaces[r];
+                    const lay = &m.layer_descs[layer_idx];
+                    try submitBatchedMoeBody(m, ws, queues[r], kernels[r], lay, B, ws.router_ids_s.va, ws.ln2_s.va, ws.expert_outs_s.va);
+                    if (more_waves) try m.device.submitBarrier(queues[r], &.{}, &sigs[r]);
+                }
             }
             if (more_waves) {
                 for (0..w) |r| {
                     try models[r].device.waitSignal(queues[r], &sigs[r], 10_000_000_000);
-                    if (submitted_work) |sw| sw[r] = false;
+                    if (graph_ctx) |gctx| gctx.submitted_work[r] = false;
                 }
             }
         }
@@ -1425,7 +1526,7 @@ fn runBatchedDecodeStepCore(
             .stochastic_mask = stoch_mask,
         };
         if (use_split_graphs) {
-            const num_segs = PagerMod.NUM_VISITS * 2 + 1;
+            const num_segs = PagerMod.NUM_VISITS * 4 + 1;
             for (0..w) |r| {
                 split_plans[r] = try workspaces[r].split_graph_cache.acquirePlan(models[r].allocator, models[r].dev_idx, tp_key, num_segs, &tp_hits[r]);
             }
@@ -1573,7 +1674,7 @@ fn runBatchedDecodeStepCore(
                 }
 
                 const emod = models[0].layer_descs[ve.layer_idx].expert_mod;
-                const cap_slots = models[0].expert_pager.?.layerVramSlots(ve.layer_idx);
+                const cap_slots = decode.MegaModel.minLayerVramSlots(models[0..w], ve.layer_idx);
                 const uniq_n = decode.dedupU32ModInto(rids_host, emod, models[0].host_uniq_eids);
                 if (uniq_n <= cap_slots) {
                     var pred_uniq_n: usize = 0;
@@ -1602,61 +1703,13 @@ fn runBatchedDecodeStepCore(
                             const k = kernels[r];
                             const lay = &m.layer_descs[ve.layer_idx];
                             try submitBatchedMoeBody(m, ws, queues[r], k, lay, B, ws.router_ids_s.va, ws.ln2_s.va, ws.expert_outs_s.va);
-                            if (is_tp) {
-                                try submitBatchedMoeWeightedSum(m, ws, queues[r], k, B);
-                            }
                         }
-                        if (is_tp) {
-                            try tp_group.?.allReduceF32Async(moe_sum_vas[0..w], moe_sum_vas[0..w], B_usize * H, queues[0..w]);
-                            for (0..w) |r| {
-                                const m = models[r];
-                                const ws = workspaces[r];
-                                const k = kernels[r];
-                                const lay = &m.layer_descs[ve.layer_idx];
-                                const sr_k = k.sconv_res_f32 orelse return error.KernelNotLoaded;
-                                const scr = abi.Hix2BatchedSconvResArgs{
-                                    .o_out_va = ws.moe_sum_s.va,
-                                    .attn_state_va = m.pager.mlpStateVaForSeq(v, 0),
-                                    .conv_w_va = lay.post_mlp_conv_w_va,
-                                    .hidden_va = ws.hidden_s.va,
-                                    .residual_va = ws.residual_s.va,
-                                    .block_states_va = ws.block_states_s.va,
-                                    .seq_pos_va = ws.seq_pos_s.va,
-                                    .seq_ids_va = ws.seq_ids_s.va,
-                                    .m_batch = B,
-                                    .hidden_size = H,
-                                    .is_boundary = lay.is_boundary,
-                                    .n_blocks = n_blocks[r],
-                                    .block_stride_elems = @intCast(ws.max_batch * H),
-                                    .pad = 0,
-                                };
-                                try m.device.submitKernelEx(queues[r], sr_k, .{ h_grid, B, 1 }, .{ 256, 1, 1 }, 0, std.mem.asBytes(&scr), null, q_pipe);
-                            }
-                        } else {
-                            const m = models[0];
-                            const ws = workspaces[0];
-                            const k = kernels[0];
-                            const lay = &m.layer_descs[ve.layer_idx];
-                            const macc = abi.Hix2BatchedMoeAccumSconvResArgs{
-                                .expert_outs_va = ws.expert_outs_s.va,
-                                .router_wts_va = ws.router_wts_s.va,
-                                .mlp_state_va = m.pager.mlpStateVaForSeq(v, 0),
-                                .conv_w_va = lay.post_mlp_conv_w_va,
-                                .residual_va = ws.residual_s.va,
-                                .hidden_va = ws.hidden_s.va,
-                                .seq_pos_va = ws.seq_pos_s.va,
-                                .seq_ids_va = ws.seq_ids_s.va,
-                                .m_batch = B,
-                                .hidden_size = H,
-                                .top_k = top_k,
-                                .pad = 0,
-                            };
-                            try m.device.submitKernelEx(queues[0], k.moe_accum_sconv_res, .{ h_grid, B, 1 }, .{ 256, 1, 1 }, 0, std.mem.asBytes(&macc), null, q_pipe);
-                        }
+                        try submitBatchedMoePostEpilogue(models[0..w], workspaces[0..w], queues[0..w], kernels[0..w], tp_group, moe_sum_vas[0..w], n_blocks[0..w], v, ve.layer_idx, B);
                         try endAndReplayBatchedSplitSeg(w, models, queues, &tp_capturing, &submitted_work, &active_split_graphs, null, sink_mode == .strict_zero_eager);
                     }
                 } else {
-                    if (sink_mode == .strict_zero_eager) return error.EagerDecodeForbidden;
+                    const seg_wave = PagerMod.NUM_VISITS * 2 + 1 + v;
+                    const seg_wave_post = PagerMod.NUM_VISITS * 3 + 1 + v;
                     try runPagedBatchedMoeWaves(
                         models[0..w],
                         workspaces[0..w],
@@ -1669,57 +1722,25 @@ fn runBatchedDecodeStepCore(
                         emod,
                         cap_slots,
                         rids_host,
-                        submitted_work[0..w],
+                        .{
+                            .split_plans = &split_plans,
+                            .tp_capturing = &tp_capturing,
+                            .submitted_work = &submitted_work,
+                            .active_split_graphs = &active_split_graphs,
+                            .split_any_hit = &split_any_hit,
+                            .split_any_cap = &split_any_cap,
+                            .seg_wave = seg_wave,
+                            .strict_zero_eager = sink_mode == .strict_zero_eager,
+                        },
                     );
-                    if (is_tp) {
-                        for (0..w) |r| {
-                            try submitBatchedMoeWeightedSum(models[r], workspaces[r], queues[r], kernels[r], B);
-                        }
-                        try tp_group.?.allReduceF32Async(moe_sum_vas[0..w], moe_sum_vas[0..w], B_usize * H, queues[0..w]);
-                        for (0..w) |r| {
-                            const m = models[r];
-                            const ws = workspaces[r];
-                            const k = kernels[r];
-                            const lay = &m.layer_descs[ve.layer_idx];
-                            const sr_k = k.sconv_res_f32 orelse return error.KernelNotLoaded;
-                            const scr = abi.Hix2BatchedSconvResArgs{
-                                .o_out_va = ws.moe_sum_s.va,
-                                .attn_state_va = m.pager.mlpStateVaForSeq(v, 0),
-                                .conv_w_va = lay.post_mlp_conv_w_va,
-                                .hidden_va = ws.hidden_s.va,
-                                .residual_va = ws.residual_s.va,
-                                .block_states_va = ws.block_states_s.va,
-                                .seq_pos_va = ws.seq_pos_s.va,
-                                .seq_ids_va = ws.seq_ids_s.va,
-                                .m_batch = B,
-                                .hidden_size = H,
-                                .is_boundary = lay.is_boundary,
-                                .n_blocks = n_blocks[r],
-                                .block_stride_elems = @intCast(ws.max_batch * H),
-                                .pad = 0,
-                            };
-                            try m.device.submitKernelEx(queues[r], sr_k, .{ h_grid, B, 1 }, .{ 256, 1, 1 }, 0, std.mem.asBytes(&scr), null, q_pipe);
-                        }
+                    if (BatchedSplitGraphCache.allHavePackets(split_plans[0..w], seg_wave_post)) {
+                        try replayBatchedSplitSeg(w, models, queues, &submitted_work, &split_plans, seg_wave_post, null, sink_mode == .strict_zero_eager);
+                        split_any_hit = true;
                     } else {
-                        const m = models[0];
-                        const ws = workspaces[0];
-                        const k = kernels[0];
-                        const lay = &m.layer_descs[ve.layer_idx];
-                        const macc = abi.Hix2BatchedMoeAccumSconvResArgs{
-                            .expert_outs_va = ws.expert_outs_s.va,
-                            .router_wts_va = ws.router_wts_s.va,
-                            .mlp_state_va = m.pager.mlpStateVaForSeq(v, 0),
-                            .conv_w_va = lay.post_mlp_conv_w_va,
-                            .residual_va = ws.residual_s.va,
-                            .hidden_va = ws.hidden_s.va,
-                            .seq_pos_va = ws.seq_pos_s.va,
-                            .seq_ids_va = ws.seq_ids_s.va,
-                            .m_batch = B,
-                            .hidden_size = H,
-                            .top_k = top_k,
-                            .pad = 0,
-                        };
-                        try m.device.submitKernelEx(queues[0], k.moe_accum_sconv_res, .{ h_grid, B, 1 }, .{ 256, 1, 1 }, 0, std.mem.asBytes(&macc), null, q_pipe);
+                        try beginBatchedSplitCap(w, models, queues, &split_plans, seg_wave_post, &tp_capturing, &active_split_graphs);
+                        split_any_cap = true;
+                        try submitBatchedMoePostEpilogue(models[0..w], workspaces[0..w], queues[0..w], kernels[0..w], tp_group, moe_sum_vas[0..w], n_blocks[0..w], v, ve.layer_idx, B);
+                        try endAndReplayBatchedSplitSeg(w, models, queues, &tp_capturing, &submitted_work, &active_split_graphs, null, sink_mode == .strict_zero_eager);
                     }
                 }
                 continue;
@@ -1772,7 +1793,7 @@ fn runBatchedDecodeStepCore(
                 }
 
                 const emod = models[0].layer_descs[ve.layer_idx].expert_mod;
-                const cap_slots = models[0].expert_pager.?.layerVramSlots(ve.layer_idx);
+                const cap_slots = decode.MegaModel.minLayerVramSlots(models[0..w], ve.layer_idx);
                 const uniq_n = decode.dedupU32ModInto(rids_host, emod, models[0].host_uniq_eids);
                 if (uniq_n <= cap_slots) {
                     var pred_uniq_n: usize = 0;

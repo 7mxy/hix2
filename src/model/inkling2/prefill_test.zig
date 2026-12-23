@@ -1391,10 +1391,12 @@ fn benchPrefillThroughput(
         prompt_len, chunk_size, min_ms, max_tok_s, p50_ms, tok_s, out_tok,
     });
     try out.flush();
-    const min_floor: f64 = if (m.moe_prefill_fp16)
+    const cu_cnt = @max(@as(u32, 1), @min(@as(u32, 72), m.device.simdCount(m.dev_idx) / 2));
+    const base_floor: f64 = if (m.moe_prefill_fp16)
         (if (prompt_len <= 16384) 800.0 else 400.0)
     else
         (if (prompt_len <= 16384) 1500.0 else 600.0);
+    const min_floor: f64 = base_floor * (@as(f64, @floatFromInt(cu_cnt)) / 72.0);
     if (tok_s < min_floor) {
         try out.print("FAIL prefill throughput {d:.1} tok/s < {d:.1} tok/s floor for L={d}\n", .{ tok_s, min_floor, prompt_len });
         return error.ThroughputBelowFloor;

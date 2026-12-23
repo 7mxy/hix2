@@ -1885,6 +1885,13 @@ fn buildAllHipModulesForArch(
     }
     _ = buildHipHsacoModule(b, kir_exe, llvm_bin, rocm_path, gpu_arch, multi_arch, filter, built_hsacos, "kernels/hip/quant/fitq_quant.hip", "fitq_quant", isa_audit_step, &fitq_audit_specs);
 
+    _ = buildHipHsacoModule(b, kir_exe, llvm_bin, rocm_path, gpu_arch, multi_arch, filter, built_hsacos, "kernels/hip/quant/tmac_lut_emit.hip", "tmac_lut", isa_audit_step, &.{
+        .{ .name = "hix2_tmac_gemv_k2", .max_vgprs = "64", .require_insns = &.{ "v_perm_b32", "ds_bpermute_b32", "global_load_.*slc" }, .forbid_insns = &.{ "ds_write|ds_read", "flat_load_|flat_store_", "v_movrel" } },
+        .{ .name = "hix2_tmac_gemv_k3", .max_vgprs = "64", .require_insns = &.{ "v_perm_b32", "ds_bpermute_b32", "global_load_.*slc" }, .forbid_insns = &.{ "ds_write|ds_read", "flat_load_|flat_store_", "v_movrel" } },
+        .{ .name = "hix2_tmac_gemv_k4", .max_vgprs = "64", .require_insns = &.{ "v_perm_b32", "ds_bpermute_b32", "global_load_.*slc" }, .forbid_insns = &.{ "ds_write|ds_read", "flat_load_|flat_store_", "v_movrel" } },
+        .{ .name = "hix2_tmac_gemm_m8", .max_vgprs = if (is_rdna3) "96" else "80", .require_insns = &.{ "v_perm_b32", "ds_bpermute_b32", "global_load_.*slc" }, .forbid_insns = &.{ "ds_write|ds_read", "flat_load_|flat_store_", "v_movrel" } },
+    });
+
     _ = buildHipHsacoModule(b, kir_exe, llvm_bin, rocm_path, gpu_arch, multi_arch, filter, built_hsacos, "kernels/hip/quant/fq4_quant.hip", "fq4_quant", isa_audit_step, &.{
         .{ .name = "hix2_fq4_embed_lookup", .max_vgprs = "32", .forbid_insns = &.{ "flat_load_|flat_store_", "v_movrel" } },
         .{ .name = "hix2_fq4_quant_a8", .max_vgprs = "48", .forbid_insns = &.{ "flat_load_|flat_store_", "v_movrel" } },
@@ -2712,6 +2719,13 @@ pub fn build(b: *std.Build) void {
             },
         }),
     });
+    const tmac_lut_tests = b.addTest(.{
+        .root_module = b.createModule(.{
+            .root_source_file = b.path("src/cpu/tmac_lut.zig"),
+            .target = target,
+            .optimize = optimize,
+        }),
+    });
     const solospec_adapter_tests = b.addTest(.{
         .root_module = b.createModule(.{
             .root_source_file = b.path("src/loader/solospec_adapter.zig"),
@@ -2806,6 +2820,7 @@ pub fn build(b: *std.Build) void {
     test_step.dependOn(&b.addRunArtifact(iq4_tests).step);
     test_step.dependOn(&b.addRunArtifact(fitq_tests).step);
     test_step.dependOn(&b.addRunArtifact(fitq2_tests).step);
+    test_step.dependOn(&b.addRunArtifact(tmac_lut_tests).step);
     test_step.dependOn(&b.addRunArtifact(solospec_adapter_tests).step);
     test_step.dependOn(&b.addRunArtifact(model_config_tests).step);
     test_step.dependOn(&b.addRunArtifact(glp_tests).step);

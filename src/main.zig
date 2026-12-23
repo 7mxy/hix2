@@ -1199,6 +1199,7 @@ test {
     _ = cpu_isa;
     _ = cpu_pool;
     _ = cpu_tail;
+    _ = @import("cpu/tmac_lut.zig");
     _ = moe_expert;
     _ = cpu_hal;
     _ = @import("loader/glp.zig");

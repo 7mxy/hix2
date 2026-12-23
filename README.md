@@ -94,18 +94,18 @@ AMD runs are verified with `0B` register scratch, `0 ms` KFD evictions, and no R
 | Model | Hardware | Decode | Cold Prefill |
 |---|---|---:|---:|
 | **DeepSeek-V4.1** (`2.8bpw`, `262K`) | M5 Ultra (Metal, DSpark) | `42.9 / 36.9 tok/s` | `1,504 / 1,361 / 1,225 / 1,144 tok/s` (`64K–256K`) |
-| **DeepSeek-V4.1** (`2.8bpw`, `262K`)† | `8×` V620 (`TP=8`, body-only) | `37.6 / 37.6 tok/s` | `617 / 453 / 352 / 301 tok/s` (`64K–256K`) |
+| **DeepSeek-V4.1** (`2.8bpw`, `262K`, partial) | `8×` V620 (`TP=8`, NVMe Engrams) | `—` (`code512` `36.9`, partial) | `1,219 / 1,141 / 1,075 / 1,039 tok/s` (`64K–255K`) |
 | **Mistral-5-Nano** (`3.9bpw`, `262K`) | `4×` V620 (`TP=4`, MTP) | `105.5 / 98.4 tok/s` | `4,219 / 3,547 / 2,985 / 2,651 tok/s` (`64K–256K`) |
 | **Qwen3.8-Flash-Next** (`3.9bpw`) | `4×` V620 (`TP=4`, MTP) | `186.4 / 128.7 tok/s` | `4,992 / 4,870 / 4,696 tok/s` (`16K–128K`) |
 | **Qwen4-35B-A3B** (`HI2 v6`, `4bpw`) | `1×` V620 (MTP / no-spec) | `107.8 / 84.8 tok/s` (`65.5` off) | `3,344 / 3,258 / 3,167 tok/s` (`16K–128K`) |
 | **Qwen4-35B-A3B** (`HI2 v5`, `262K`) | `4×` V520 (`gfx1011`, `TP=4`, no-vision) | `112.6 / 92.6 tok/s` | `3,371 / 3,139 / 2,926 / 2,818 tok/s` (`64K–256K`) |
 | **Qwen4-35B-A3B** (`HI2 v5`, `262K`) | `2×` V520 (`gfx1011`, offload, no-vision) | `72.3 / 55.0 tok/s` | `792 / 779 / 762 / 757 tok/s` (`64K–256K`) |
 | **Qwen4-35B-A3B** (`GGUF IQ4_NL`) | `1×` V620 (MTP) | `115.7 / 78.3 tok/s` | `1,711 / 1,687 / 1,669 tok/s` (`16K–128K`) |
-| **Muse-Glimmer-1.5** (`30B`, `262K`)† | RX 7900 XTX (`gfx1100`) | `60.8 tok/s` (`c=4` agg) | `636 tok/s` (`256K`) |
-| **Inkling-2-Mini** (`3.5bpw`, `262K`)† | RX 7900 XTX (`gfx1100`) | `99.8 / 99.0 tok/s` | `1,362 tok/s` (`256K`) |
+| **Muse-Glimmer-1.5** (`30B`, `262K`) | RX 7900 XTX (`gfx1100`) | `60.8 tok/s` (`c=4` agg) | `636 tok/s` (`256K`) |
+| **Inkling-2-Mini** (`3.5bpw`, `262K`) | RX 7900 XTX (`gfx1100`) | `99.8 / 99.0 tok/s` | `1,362 tok/s` (`256K`) |
 | **Inkling-2-Mini** (`3.5bpw`, `262K`) | `4×` V520 (`gfx1011`, `TP=4`) | `64.8 / 65.0 tok/s` | `1,393 / 1,223 / 1,056 / 961 tok/s` (`64K–256K`) |
 
-Decode pairs report `c=1` `math512 / code512` where measured (†provisional: `docs/BENCHMARKS.md` receipt sync pending). Full receipts, `LFM3-Omni` / speech RT results, concurrency tables, needle checks, and methodology: [docs/BENCHMARKS.md](docs/BENCHMARKS.md) · [BENCHMARKING.md](BENCHMARKING.md).
+Decode pairs report `c=1` `math512 / code512` where measured. Full receipts, `LFM3-Omni` / speech RT results, concurrency tables, needle checks, and methodology: [docs/BENCHMARKS.md](docs/BENCHMARKS.md) · [BENCHMARKING.md](BENCHMARKING.md).
 
 ## Docs
 

@@ -36,9 +36,11 @@ flowchart LR
 
 ---
 
-## 1A. DeepSeek-V4.1 (`HI2 v6.2 2.8bpw`, `M5 Ultra` Metal Wave 5, `PR #226`)
+## 1A. DeepSeek-V4.1 (`HI2 v6.2 2.8bpw`, `M5 Ultra` Metal & `8× V620` RDNA2)
 
-Measured in live `hix2 serve` (`BENCHMARKING.md` `--max-ctx 262144`, loopback `127.0.0.1`, `cached_tokens=0`, `env -u HIX2_MTP_PROF -u HIX2_DSV41_PHASE_PROF`) on **Apple M5 Ultra (`AGXMetalG17X`, `222.7 GiB` unified VRAM)** serving `DeepSeek-V4.1-Flash-1214-HI2-2.8-M5U-qad` (`HI2 v6.2` `2.8 bpw` + NVMe lossless MXFP8 Engrams layers `1` & `14` + lossless MXFP4/MXFP8 DSpark MTP `mtp.0/1/2`). Native `MXFP4`/`MXFP8` NAX serving (`PR #223`) also runs on Metal; RDNA2 `8× V620` serving runtime is in-flight (`PR #218`).
+### `M5 Ultra` Metal Wave 5 (`PR #226`)
+
+Measured in live `hix2 serve` (`BENCHMARKING.md` `--max-ctx 262144`, loopback `127.0.0.1`, `cached_tokens=0`, `env -u HIX2_MTP_PROF -u HIX2_DSV41_PHASE_PROF`) on **Apple M5 Ultra (`AGXMetalG17X`, `222.7 GiB` unified VRAM)** serving `DeepSeek-V4.1-Flash-1214-HI2-2.8-M5U-qad` (`HI2 v6.2` `2.8 bpw` + NVMe lossless MXFP8 Engrams layers `1` & `14` + lossless MXFP4/MXFP8 DSpark MTP `mtp.0/1/2`). Native `MXFP4`/`MXFP8` NAX serving (`PR #223`) also runs on Metal.
 
 | Workload | `#226` (`--speculator auto`) | `#226` (`--speculator none`) | Notes / Needles |
 |---|---:|---:|---|
@@ -51,6 +53,24 @@ Measured in live `hix2 serve` (`BENCHMARKING.md` `--max-ctx 262144`, loopback `1
 | Cold `256K` PF / Dec | **`1,144.16` / `41.87 tok/s`** | `1,145.23` / `33.45 tok/s` | Needle **PASS** (`4.8×` vs `#225` `auto`) |
 | `c4_4k` agg decode | **`28.74 tok/s`** (`8.04`/req) | `29.16 tok/s` (`8.11`/req) | ITL p50 `112.96 ms` / `111.34 ms` |
 | `mixed_1dec4k_1cold16k` | **`1,361.19` PF / `21.44` dec** | `1,408.48` PF / `21.03` dec | dec ITL p50 `27.73 ms` / `27.37 ms` |
+
+### `8× Radeon PRO V620` (`gfx1030`, `TP=8`, NVMe Engrams, `PR #232`, `26bb367e`)
+
+Measured on **`8× Radeon PRO V620`** (`gfx1030`, `4+4` PLX `cb/d9`, `--backend kfd --gpus 0,1,2,3,4,5,6,7 --host 127.0.0.1 --max-seq-len 262144 --speculator none --max-active-seqs 4` auto-clamped to `max_seqs=1` at `262K`, `env -u HIX2_MTP_PROF`, `HIX2_DSV41_MEGA=0`, `HIX2_DSV41_KV_I8=auto` FP16, `HIX2_P2P_HIER=auto` `G=4`, `zero_rocm_maps=true`) serving `BlivionIaG/DeepSeek-V4.1-Flash-1214-HI2-2.8bpw` (`40` layers + **both NVMe Engrams** `engram-layer1/14.safetensors`, `offload_vram=0MiB` = **100% VRAM resident**, `25.09 GiB/rank`, `kfd_evicted_ms_delta=0 ms` across `1,354,217` prefill tokens and `1,659` decode steps):
+
+- **Cold Long-Context Prefill + Needles (`64K→255K`, `cached=0`):**
+  - `64K` (`65,481` tok): **`1,219.3 tok/s`** (`53.704s` TTFT, dec `34.06 tok/s`, ITL `p50/p95=31.0/37.8 ms`, needle `V620-0846D9-94` **PASS**).
+  - `128K` (`130,153` tok): **`1,141.1 tok/s`** (`114.059s` TTFT, dec `31.22 tok/s`, ITL `p50/p95=34.5/34.7 ms`, needle `V620-1956E4-94` **PASS**).
+  - `200K` (`201,533` tok): **`1,075.0 tok/s`** (`187.468s` TTFT, dec `29.28 tok/s`, ITL `p50/p95=36.6/37.1 ms`, needle `V620-D9FDFC-94` **PASS**).
+  - `255K` (`254,743` tok): **`1,038.6 tok/s`** (`245.273s` TTFT, dec `25.67 tok/s`, ITL `p50/p95=38.6/45.7 ms`, needle `V620-A67F50-94` **PASS**; `85.2%` prefill retention `64K→255K`).
+- **Decode (`c=1`) & Queued Single-Slot Observations (`max_seqs=1` — serialized queue only, not multi-slot concurrent guard; Wave 2 `#239` lifts `max_seqs=2`):**
+  - `code512`: **`36.94 tok/s`** (`p50/p95/p99=27.0/27.9/28.4 ms`); `dec_16k_256` *(early EOS at `13` tok)*: `38.27 tok/s` (`pf=1,260.2 tok/s`); `dec_64k_256` *(early EOS at `30` tok)*: `33.10 tok/s` (`pf=1,204.0 tok/s`); `math512` emitted early EOS at token `1` on raw completion prompt (`0.348s` TTFT; Engram coherence prompt `17 * 23 + 41` → `432`).
+  - Queued `c=4` (`4K→256`, `max_seqs=1` queue behavior, not a multi-slot concurrency guard): `19.83 wall tok/s`, per-req `[36.28, 37.07, 38.51, 37.71] tok/s` (`p50/p95=27.1/28.4 ms`).
+  - Queued `mixed` (`1dec_4k + 1cold_16k`, `max_seqs=1` queue behavior, not a multi-slot concurrency guard): `bg_pf=709.4 tok/s`, dec `36.65 tok/s` (`p50/p95=27.3/28.1 ms`, `0` stalls `>250ms`).
+- **`TP=8` Hierarchical P2P & Roofline Microbenches (`8× V620`):**
+  - `hix2 test p2p --backend kfd --gpus 0,1,2,3,4,5,6,7` (post-`352cf518` `p2p_allreduce.hip`): ALL suites (`f16`, `ti8_f16`, `f32`, `pipe_f16`, `coded_u4_{f16,bf16}`, `host_mailbox`, `ag`, `argmax`) **PASS** (`max_abs=0.000e0`, `rank_diff_bytes=0`, `aborts=0`, `ev=0`). `ar_64KB_f16`: `p50=74.00 us` (`6.20 GB/s`) vs flat `130.94 us` (`3.50 GB/s`, **`1.77×`**); `hix2_p2p_hier_4x2_allreduce_f16` `vgpr=35/96`, `spill=0v/0s`, `lds=20B`, `scratch=0B`.
+  - V620 microbenches: `indexer_score_i8_bm64` `50.77 TOPS` (`64K`) / `46.61 TOPS` (`262K`), compact `16K` `topk_radix` `3.40–4.32×`, `mhc_gates` `1.97×`, `router_gemm_i8` `3.29×`, `dspark_concat_taps` `3.58×`, `cid=6 m=1` `3.35×`, `bm32_bn128` `2.69×`.
+  - Scope notes: `HIX2_DSV41_MEGA` and `HIX2_DSV41_KV_I8` remain opt-in (`=1`), and `--speculator auto` (`7.39 GiB` DSpark) triggers `Ds41MoePager` (`8.1 GiB` offloaded) on `32 GiB` V620s.
 
 ---
 
@@ -228,7 +248,7 @@ Measured in quiet-window `2×2` `BENCHMARKING.md` ABBA (`b1_262k`, `a1_128k`, `a
 - **MTP-off (`--speculator none --no-vision --kv-cache int8`, `64K` `B`):** Auto `max_seq_len=262144`, `pool=3,914 MiB/rank` (`82.92%` hit rate), `chunk=1024`: `math512/code512 = 47.45 / 45.05 tok/s` (`p95 23.49/26.21 ms`), `16K pf/dec = 939.06 / 39.26 tok/s`, `64K pf/dec = 927.79 / 28.79 tok/s`, `c4_4k = 13.33 agg / 18.66 per-req`, `mixed = 222.41 pf / 8.73 dec` (`0` stalls, `evicted=0 ms`).
 - **Vision-kept (`--kv-cache int8`, NO `--no-vision`, `B`):** Auto `max_seq_len=198656`, `host_embed=true`, `qsa_kvstream`, `pool=2,551 MiB/rank`, `chunk=512`: `math512/code512 = 62.98 / 47.24 tok/s`, `16K/64K/128K pf = 414.31 / 411.03 / 400.98 tok/s`, `dec = 46.22 / 34.22 / 31.91 tok/s`, `128K` needle PASS, `c4_4k = 11.48 agg / 15.82 per-req`, `mixed = 174.26 pf / 10.02 dec`, `evicted=0 ms`.
 
-### RDNA1 `Qwen4` (`TP=2` Offload, `TP=4` `262K`) & Multi-Quant Qualification (`PR #229`)
+### RDNA1 `Qwen4` (`TP=2` Offload, `TP=4` `262K`) & Multi-Quant Qualification (`PR #229`, `0c923131`)
 
 Measured in quiet-window `2×2` `BENCHMARKING.md` ABBA (`A1, B1, B2, A2`) on `gputest-xl` (`gfx1011`, `model.hix2pack`, loopback `127.0.0.1`, `env -u HIX2_MTP_PROF`, `kfd_evicted_ms_delta = 0 ms`, `zero_rocm_maps = true`) comparing `origin/main` (`77dfaaa`) vs `PR #229` (`e945b21`):
 
@@ -296,6 +316,15 @@ Measured in quiet-window `2×2` `BENCHMARKING.md` ABBA (`A1, B1, B2, A2`) on `gp
   - `HI2 v5`: `--speculator none` `82.80 / 82.87 tok/s` → `--speculator mtp` **`88.04 (+6.3%) / 87.90 tok/s (+6.1%)`** (`alpha=0.938`).
 - Architecture & future DFlash2 integration notes: [docs/DFLASH2_FEASIBILITY.md](DFLASH2_FEASIBILITY.md).
 
+### SoloSpec Phase 1 (`S<=32`, Sparse QSA, Tiled/WMMA LoRA, `PR #236`, `40463e45`)
+
+Measured in quiet-window `2×2` `BENCHMARKING.md` ABBA (`A1, B1, B2, A2`) on **RX 7900 XTX (`gfx1100`, `192.168.1.133`)** serving `qwen4-35b-hi2-4bpw.hix2pack` (`--max-seq-len 262144 --kv-cache int8 --no-vision`, `moe_offload_vram_mb=0`, `megakernel=true`, `zero_rocm_maps=true`, `kfd_evicted_ms_delta=0 ms`) comparing `--speculator none` (`A`) vs `--speculator solospec q4_nz_b8` (`B`, untrained random-init `r=16` LoRA adapter for zero-eager graph/parity stability):
+
+- **ISA Audit (`gfx1100`, `solospec_kir.hsaco`):** All `6` kernels pass (`<= 48` VGPRs, `0v/0s` spills, `0B` scratch, `0 flat_load_|flat_store_`, `v_wmma_f32_16x16x16_f16` emitted in `lora_down` and `lora_up_add`).
+- **262K ABBA & Needles (`A` AR vs `B` untrained `q4_nz_b8`):**
+  - AR (`A1/A2`): `math512 = 161.37 / 161.26 tok/s` (`6.2 ms` p50), `code512 = 161.03 / 161.14 tok/s` (`6.2 ms` p50), cold `64K/128K/200K` PF `4,514.8 / 4,196.8 / 3,936.2 tok/s` (`A1`) & `4,518.6 / 4,182.3 / 3,943.6 tok/s` (`A2`), `16K/64K` long-ctx dec `144.25 / 127.73 tok/s` (`A1`) & `144.16 / 128.25 tok/s` (`A2`), `c=4` `111.9 agg_e2e / 604.7..604.8 sum_dec tok/s`, `mixed` `4,056.0 tok/s` PF (`6.7 ms` dec p95).
+  - SoloSpec untrained `q4_nz_b8` (`B1/B2`): cold `64K/128K/200K` PF `4,442.6..4,453.5` / `4,130.4..4,159.8` / `3,914.4..3,935.0 tok/s` (within `0.4%` of AR at `200K`); `3.60–3.83%` accept rate (`29.13–31.16` math / `29.38–31.29` code tok/s; `q4_zero_b8`: `33.15` math / `31.34` code; `1045/1045` chars exact `code` no-leak match vs zero LoRA). `200K` & `260K` needles **PASS** (`ar_262k`: `4,027.3 / 3,816.6 tok/s`; `b8_262k`: `3,984.2 / 3,893.4 tok/s`; `b32_262k` auto-clamped `32->16`: `4,000.8 / 3,823.2 tok/s`, `ev=0 ms`). *(Throughput speedup requires a distilled LoRA adapter.)*
+
 ---
 
 ## 3. Inkling-2-Mini (`HI2 v4.1 3.5bpw`)
@@ -348,6 +377,19 @@ Single-GPU persistent 48-visit megakernel sweep (`hix2 test decode contract`, V6
 
 On RX 7900 XTX (`gfx1100`), `hix2 test decode` reaches `110.21 tok/s` (`fp16`) and `142.02 tok/s` (`w8a16_fp16kv`).
 Standalone `128K` split-KV needle (`pos=131,072`): `fp16` `needle_cos=1.000000`, `int8_per32` `needle_cos=0.999995`.
+
+### `RX 7900 XTX` `262K` Receipts (`PR #227`, `cfb10125` & `PR #233`, `51c8b8cf`)
+
+Measured on **RX 7900 XTX (`gfx1100`, `24 GiB`, `192.168.1.133`)** (`--kv-cache int8 --max-seq-len 262144`, loopback `127.0.0.1`, `env -u HIX2_MTP_PROF`, `kfd_evicted_ms_delta=0 ms`, `zero_rocm_maps=true`):
+
+- **Inkling-2-Mini-3.5bpw (`PR #227` `262K` ABBA `A1/B1/B2/A2`, `chunk=768`, `megakernel=true`):**
+  - Decode (`c=1`): `math512 = 99.81 → 99.81 tok/s`, `code512 = 99.40 → 99.02 tok/s`; `c=4` agg: `72.81 → 73.32 tok/s (+0.7%)`; `mixed` during-PF p95: `262.03 → 259.97 ms (+0.8%)`.
+  - Cold PF TTFT (`64K→256K`): `24.81s → 24.32s (+2.0%)`, `64.19s → 62.97s (+1.9%)`, `127.69s → 124.47s (+2.6%)`, `192.30s → 185.91s (+3.4%)` (`256K` eff `1,315.07 → 1,361.55 tok/s`); `12/12` needles **PASS**.
+  - Zero-LDS `DPP` + RDNA3 `VOPD` follow-up (`PR #233`, `51c8b8cf` — single-pair `A1` vs `B1` serving observation and single-run microbenches, provisional pending full ABBA repeat; see Section 5 for full `2×2` `LFM3-Omni` ABBA): `math512 = 99.63` (`A1`) / `101.03 tok/s` (`B1`), `code512 = 98.81` (`A1`) / `100.45 tok/s` (`B1`), `c4_4k = 72.62` (`A1`) / `73.81 tok/s` (`B1`), `128K/200K/256K` needles **PASS**; single-run `DSPARK_BENCH` (`ctx=131072`): `K=2` `6.733` (`A`) vs `4.790 ms` (`B`, `backbone_p50` `6.348` vs `4.398 ms`) & `K=7` `6.894` (`A`) vs `5.001 ms` (`B`, `backbone_p50` `6.159` vs `4.265 ms`); single-run `megakernel_48v` (`ctx=2048`): `fp16` `110.55` vs `113.31 tok/s`, `w8a16_i8kv` `136.87` vs `138.59 tok/s`.
+- **Muse-Glimmer-1.5 (`30B`, `FITQ` + `DFlash-2`, `PR #227` `262K` ABBA `A1/B1/B2/A2`, `chunk=512→1024`, `bq8`, `MAX_ATTN_SPLITS=48`):**
+  - Cold PF TTFT: `16K` `13.16s → 12.06s (+9.2%)`, `64K` `63.88s → 59.53s (+7.3%)`, `128K` `166.82s → 144.07s (+15.8%)`, `200K` `320.77s → 278.31s (+15.3%)`, `256K` `472.76s → 397.33s (+19.0%)` (`256K` eff `534.58 → 636.06 tok/s`, **`+19.0%`**); `12/12` needles **PASS**.
+  - Verify ITL p95: `64K` `43.50 → 40.89 ms`, `128K` `51.09 → 46.20 ms`, `200K` `61.70 → 54.27 ms`, `256K` `69.50 → 58.23 ms (+19.4%)`; `c=4` agg decode `60.64 → 60.82 tok/s`, `mixed` during-PF p95 `486.90 → 474.42 ms` (`math512`/`code512` step ITL p95 `31.96/31.69 ms`).
+  - Microbenches (`glimmer-kernels`): `m=1 kv=262K GLB` `1,013.0 → 626.2 us` (**`1.62×`**), `m=16` `2,447.8 → 1,741.3 us` (**`1.41×`**), `m=1024_bq8` `155.4 → 118.6 ms` (**`1.31×`**).
 
 ### `128K` L3 Multi-Query Shared-Prefix Decode (`PR #83`, `637a582`, `hix2 bench decode-l3`, `hix2 test concurrency`)
 
@@ -441,6 +483,16 @@ Measured on Radeon PRO V620 (`gfx1030`, 512 GB/s peak GDDR6) with `hix2 bench lf
   - `lfm3_audio`: worst stage `rel_l2=1.219e-3`, projector `1.377e-3`.
   - `lfm3_speech`: depth worst `rel_l2=1.294e-3` (`12/12` codes); codec worst stage `rel_l2=1.022e-3`, waveform `2.291e-3` (`71,040` samples).
 - **RDNA3 Cross-Host (`gfx1100`):** `hix2 test lfm3` passes (`lfm3_vcn_420_nv12_resize_patchify rel_l2=0.000e0`, `lfm3_mel_f16 rel_l2=2.922e-5`).
+
+### Zero-LDS `DPP` & RDNA3 `VOPD` (`RX 7900 XTX`, `PR #233`, `51c8b8cf`)
+
+Measured on **RX 7900 XTX (`gfx1100`, `192.168.1.133`)** after replacing LDS `ds_swizzle` reductions (`common_ops 1024→0`, `lfm3_block 1076→0`, `inkling2_megakernel 623→0`, `inkling2_batched_decode 376→0`, `inkling2_dspark 136→0`, `inkling2_glue 110→0`, `inkling2_attn 20→0`) with zero-LDS `DPP + v_permlanex16_b32` and checkerboard `v_dual_dot2acc_f32_f16` (`0v/0s` spills, `0B` scratch across `45` `.hsaco` modules on `gfx1011`/`gfx1030`/`gfx1100`, `kfd_evicted_ms_delta=0 ms`):
+
+- **`LFM3-Omni-2B` (`128K`, `chunk=768`, `max_seqs=8`, `2×2` ABBA `A1/B1/B2/A2`, partial serving receipt — short decode, `16K`/`64K` PF, `mixed`; `c=1` long-context decode and `c=4` steady-state guard not run):**
+  - `math512` `237.06 →` **`238.87 tok/s`** (`+0.8%`), `code512` `236.90 →` **`238.94 tok/s`** (`+0.9%`).
+  - `pf16k` TTFT `1.18s →` **`1.13s`** (`+4.2%`); `pf64k` TTFT `9.07s (6,991.9 tok/s) →` **`8.40s (7,543.3 tok/s)`** (**`+7.9%` faster**).
+  - `mixed` ITL p95 `37.78 →` **`35.40 ms`** (`-6.3%`).
+- **`lfm3-bench` (`prefill 16384`, single-run microbench):** `1,060.0 ms` (`15,456 tok/s`, baseline) vs `1,012.3..1,017.5 ms` (`16,103..16,185 tok/s`, `PR #233`).
 
 ---
 

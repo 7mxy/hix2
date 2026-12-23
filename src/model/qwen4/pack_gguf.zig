@@ -2289,32 +2289,50 @@ fn buildTestGgufEx(
     return buf.toOwnedSlice(allocator);
 }
 
-fn buildSyntheticQwen4GgufTestShards(
+pub fn buildSyntheticQwen4GgufTestShards(
     allocator: std.mem.Allocator,
     dir_path: []const u8,
 ) !void {
-    const H: usize = 64;
+    return buildSyntheticQwen4GgufTestShardsEx(allocator, dir_path, false);
+}
+
+pub fn buildSyntheticQwen4GgufE2eShards(
+    allocator: std.mem.Allocator,
+    dir_path: []const u8,
+) !void {
+    return buildSyntheticQwen4GgufTestShardsEx(allocator, dir_path, true);
+}
+
+fn buildSyntheticQwen4GgufTestShardsEx(
+    allocator: std.mem.Allocator,
+    dir_path: []const u8,
+    comptime e2e_dims: bool,
+) !void {
+    const H: usize = if (e2e_dims) 128 else 64;
     const HC: usize = 4;
     const HCH: usize = HC * H;
-    const R_hc: usize = 16;
+    const R_hc: usize = if (e2e_dims) 64 else 16;
     const vocab_size: usize = 32;
     const num_layers: usize = 2; // L0 = GDN+PLE, L1 = QSA; L2 = MTP
     const block_count: usize = 3;
-    const n_exp: usize = 2;
-    const inter: usize = 64;
-    const sh_inter: usize = 64;
+    const n_exp: usize = if (e2e_dims) 8 else 2;
+    const top_k_exp: u32 = if (e2e_dims) 4 else 1;
+    const inter: usize = if (e2e_dims) 128 else 64;
+    const sh_inter: usize = if (e2e_dims) 128 else 64;
     const h_k: usize = 2;
-    const d_k: usize = 32;
+    const d_k: usize = if (e2e_dims) 128 else 32;
     const h_v: usize = 4;
-    const d_v: usize = 32;
-    const c_gdn: usize = 2 * h_k * d_k + h_v * d_v; // 64 + 128 = 192
-    const vdim: usize = h_v * d_v; // 128
+    const d_v: usize = if (e2e_dims) 128 else 32;
+    const c_gdn: usize = 2 * h_k * d_k + h_v * d_v; // 64 + 128 = 192 (or 1024 for e2e)
+    const vdim: usize = h_v * d_v; // 128 (or 512 for e2e)
     const conv_k: usize = 4;
     const h_q: usize = 2;
     const h_kv: usize = 1;
-    const D: usize = 32;
+    const D: usize = if (e2e_dims) 256 else 32;
     const i_h: usize = 2;
-    const i_d: usize = 16;
+    const i_d: usize = if (e2e_dims) 128 else 16;
+    const rope_dim: u32 = if (e2e_dims) 64 else 16;
+    const rope_sections: []const u32 = if (e2e_dims) &.{ 16, 8, 8, 0 } else &.{ 4, 2, 2, 0 };
     const ple_ng_size: usize = 3;
     const ple_hpn: usize = 2;
     const ple_row_dim: usize = 32;
@@ -2333,7 +2351,7 @@ fn buildSyntheticQwen4GgufTestShards(
         .{ .key = "qwen4exp.attention.key_length", .value = .{ .u32_v = D } },
         .{ .key = "qwen4exp.attention.layer_norm_rms_epsilon", .value = .{ .f32_v = 1e-6 } },
         .{ .key = "qwen4exp.expert_count", .value = .{ .u32_v = n_exp } },
-        .{ .key = "qwen4exp.expert_used_count", .value = .{ .u32_v = 1 } },
+        .{ .key = "qwen4exp.expert_used_count", .value = .{ .u32_v = top_k_exp } },
         .{ .key = "qwen4exp.expert_feed_forward_length", .value = .{ .u32_v = inter } },
         .{ .key = "qwen4exp.expert_shared_feed_forward_length", .value = .{ .u32_v = sh_inter } },
         .{ .key = "qwen4exp.hyper_connection.count", .value = .{ .u32_v = HC } },
@@ -2349,8 +2367,8 @@ fn buildSyntheticQwen4GgufTestShards(
         .{ .key = "qwen4exp.ssm.group_count", .value = .{ .u32_v = h_k } },
         .{ .key = "qwen4exp.ssm.time_step_rank", .value = .{ .u32_v = h_v } },
         .{ .key = "qwen4exp.rope.freq_base", .value = .{ .f32_v = 1_000_000.0 } },
-        .{ .key = "qwen4exp.rope.dimension_count", .value = .{ .u32_v = 16 } },
-        .{ .key = "qwen4exp.rope.dimension_sections", .value = .{ .arr_u32 = &.{ 4, 2, 2, 0 } } },
+        .{ .key = "qwen4exp.rope.dimension_count", .value = .{ .u32_v = rope_dim } },
+        .{ .key = "qwen4exp.rope.dimension_sections", .value = .{ .arr_u32 = rope_sections } },
         .{ .key = "qwen4exp.ple.layers", .value = .{ .arr_u32 = &.{0} } },
         .{ .key = "qwen4exp.embedding_length_per_layer_input", .value = .{ .u32_v = ple_row_dim } },
         .{ .key = "qwen4exp.ple.ngram_size", .value = .{ .u32_v = ple_ng_size } },
@@ -2399,13 +2417,43 @@ fn buildSyntheticQwen4GgufTestShards(
             var rows: usize = 1;
             for (dims[1..]) |d| rows *= @intCast(d);
             const f32_vals = try al.alloc(f32, rows * cols);
-            for (0..rows * cols) |i| f32_vals[i] = seed + @as(f32, @floatFromInt(i % 17)) * 0.05;
+            if (e2e_dims) {
+                for (0..rows) |r| {
+                    for (0..cols) |c| {
+                        const v: i32 = @intCast(((r * 29 + c * 13) ^ (r + c * 3)) % 23);
+                        f32_vals[r * cols + c] = seed * 0.04 + @as(f32, @floatFromInt(v - 11)) * 0.004;
+                    }
+                }
+            } else {
+                for (0..rows * cols) |i| f32_vals[i] = seed + @as(f32, @floatFromInt(i % 17)) * 0.05;
+            }
             const q8 = try quantizeTensorF32ToQ8_0(al, f32_vals, rows, cols);
             try list.append(al, .{ .name = name, .dims = try al.dupe(u64, dims), .ggml_type = .q8_0, .data = q8 });
         }
     }.go;
 
-    try addQ8(aa, &s1_tensors, "token_embd.weight", &.{ H, vocab_size }, 0.25);
+    const addVariedQ8 = struct {
+        fn go(al: std.mem.Allocator, list: *std.ArrayList(gguf.SyntheticTensorSpec), name: []const u8, dims: []const u64) !void {
+            const cols: usize = @intCast(dims[0]);
+            var rows: usize = 1;
+            for (dims[1..]) |d| rows *= @intCast(d);
+            const f32_vals = try al.alloc(f32, rows * cols);
+            for (0..rows) |r| {
+                for (0..cols) |c| {
+                    const v: i32 = @intCast((r * 31 + c * 17 + (r ^ c) * 7) % 29);
+                    f32_vals[r * cols + c] = @as(f32, @floatFromInt(v - 14)) * 0.008;
+                }
+            }
+            const q8 = try quantizeTensorF32ToQ8_0(al, f32_vals, rows, cols);
+            try list.append(al, .{ .name = name, .dims = try al.dupe(u64, dims), .ggml_type = .q8_0, .data = q8 });
+        }
+    }.go;
+
+    if (e2e_dims) {
+        try addVariedQ8(aa, &s1_tensors, "token_embd.weight", &.{ H, vocab_size });
+    } else {
+        try addQ8(aa, &s1_tensors, "token_embd.weight", &.{ H, vocab_size }, 0.25);
+    }
     try addF16(aa, &s1_tensors, "output_hc_norm.weight", &.{HCH}, 0.5, true);
     try addF16(aa, &s1_tensors, "output_hc_down.weight", &.{ HCH, R_hc }, 0.1, false);
     try addF16(aa, &s1_tensors, "output_hc_up.weight", &.{ R_hc, HCH }, -0.1, false);
@@ -2437,15 +2485,56 @@ fn buildSyntheticQwen4GgufTestShards(
     // Put PLE table in shard 2!
     try addQ8(aa, &s2_tensors, "per_layer_token_embd.weight", &.{ ple_row_dim, ple_total_rows }, 0.35);
 
+    const addVariedF16 = struct {
+        fn go(al: std.mem.Allocator, list: *std.ArrayList(gguf.SyntheticTensorSpec), name: []const u8, dims: []const u64, salt: usize, scale: f32) !void {
+            var cnt: usize = 1;
+            for (dims) |d| cnt *= @intCast(d);
+            const cols: usize = @intCast(dims[0]);
+            const bytes = try al.alloc(u8, cnt * 2);
+            for (0..cnt) |i| {
+                const r = i / cols;
+                const c = i % cols;
+                const pat: i32 = @intCast(((r * 43 + c * 19 + salt * 11) ^ (r * 7 + c * 3)) % 31);
+                const hf: f16 = @floatCast(@as(f32, @floatFromInt(pat - 15)) * scale);
+                std.mem.writeInt(u16, bytes[i * 2 ..][0..2], @bitCast(hf), .little);
+            }
+            try list.append(al, .{ .name = name, .dims = try al.dupe(u64, dims), .ggml_type = .f16, .data = bytes });
+        }
+    }.go;
+
+    const addRouterF16 = struct {
+        fn go(al: std.mem.Allocator, list: *std.ArrayList(gguf.SyntheticTensorSpec), name: []const u8, cols_h: usize, rows_e: usize, layer_i: usize) !void {
+            const bytes = try al.alloc(u8, rows_e * cols_h * 2);
+            for (0..rows_e) |e| {
+                for (0..cols_h) |h| {
+                    const idx = e * cols_h + h;
+                    const pat: i32 = @intCast(((e * 47 + h * 23 + layer_i * 17) ^ (e * 13 + h * 5)) % 37);
+                    const hf: f16 = @floatCast(@as(f32, @floatFromInt(pat - 18)) * 0.008);
+                    std.mem.writeInt(u16, bytes[idx * 2 ..][0..2], @bitCast(hf), .little);
+                }
+            }
+            try list.append(al, .{ .name = name, .dims = try al.dupe(u64, &.{ cols_h, rows_e }), .ggml_type = .f16, .data = bytes });
+        }
+    }.go;
+
     // HC + MoE for L0 and L1
     for (0..num_layers) |l| {
         try addF16(aa, &s1_tensors, try std.fmt.allocPrint(aa, "blk.{d}.hc_attn_norm.weight", .{l}), &.{HCH}, 0.25, true);
-        try addF16(aa, &s1_tensors, try std.fmt.allocPrint(aa, "blk.{d}.hc_attn_down_inject.weight", .{l}), &.{ HCH, R_hc + HC }, 0.1, false);
-        try addF16(aa, &s1_tensors, try std.fmt.allocPrint(aa, "blk.{d}.hc_attn_up.weight", .{l}), &.{ R_hc, HCH }, -0.1, false);
-        try addF16(aa, &s1_tensors, try std.fmt.allocPrint(aa, "blk.{d}.hc_ffn_norm.weight", .{l}), &.{HCH}, 0.25, true);
-        try addF16(aa, &s1_tensors, try std.fmt.allocPrint(aa, "blk.{d}.hc_ffn_down_inject.weight", .{l}), &.{ HCH, R_hc + HC }, 0.15, false);
-        try addF16(aa, &s1_tensors, try std.fmt.allocPrint(aa, "blk.{d}.hc_ffn_up.weight", .{l}), &.{ R_hc, HCH }, -0.15, false);
-        try addF16(aa, &s1_tensors, try std.fmt.allocPrint(aa, "blk.{d}.ffn_gate_inp.weight", .{l}), &.{ H, n_exp }, 0.05, false);
+        if (e2e_dims) {
+            try addVariedF16(aa, &s1_tensors, try std.fmt.allocPrint(aa, "blk.{d}.hc_attn_down_inject.weight", .{l}), &.{ HCH, R_hc + HC }, l * 10 + 1, 0.004);
+            try addVariedF16(aa, &s1_tensors, try std.fmt.allocPrint(aa, "blk.{d}.hc_attn_up.weight", .{l}), &.{ R_hc, HCH }, l * 10 + 2, 0.004);
+            try addF16(aa, &s1_tensors, try std.fmt.allocPrint(aa, "blk.{d}.hc_ffn_norm.weight", .{l}), &.{HCH}, 0.25, true);
+            try addVariedF16(aa, &s1_tensors, try std.fmt.allocPrint(aa, "blk.{d}.hc_ffn_down_inject.weight", .{l}), &.{ HCH, R_hc + HC }, l * 10 + 3, 0.004);
+            try addVariedF16(aa, &s1_tensors, try std.fmt.allocPrint(aa, "blk.{d}.hc_ffn_up.weight", .{l}), &.{ R_hc, HCH }, l * 10 + 4, 0.004);
+            try addRouterF16(aa, &s1_tensors, try std.fmt.allocPrint(aa, "blk.{d}.ffn_gate_inp.weight", .{l}), H, n_exp, l);
+        } else {
+            try addF16(aa, &s1_tensors, try std.fmt.allocPrint(aa, "blk.{d}.hc_attn_down_inject.weight", .{l}), &.{ HCH, R_hc + HC }, 0.1, false);
+            try addF16(aa, &s1_tensors, try std.fmt.allocPrint(aa, "blk.{d}.hc_attn_up.weight", .{l}), &.{ R_hc, HCH }, -0.1, false);
+            try addF16(aa, &s1_tensors, try std.fmt.allocPrint(aa, "blk.{d}.hc_ffn_norm.weight", .{l}), &.{HCH}, 0.25, true);
+            try addF16(aa, &s1_tensors, try std.fmt.allocPrint(aa, "blk.{d}.hc_ffn_down_inject.weight", .{l}), &.{ HCH, R_hc + HC }, 0.15, false);
+            try addF16(aa, &s1_tensors, try std.fmt.allocPrint(aa, "blk.{d}.hc_ffn_up.weight", .{l}), &.{ R_hc, HCH }, -0.15, false);
+            try addF16(aa, &s1_tensors, try std.fmt.allocPrint(aa, "blk.{d}.ffn_gate_inp.weight", .{l}), &.{ H, n_exp }, 0.05, false);
+        }
         try addF16(aa, &s1_tensors, try std.fmt.allocPrint(aa, "blk.{d}.ffn_gate_inp_shexp.weight", .{l}), &.{H}, 0.07, false);
         try addQ8(aa, &s1_tensors, try std.fmt.allocPrint(aa, "blk.{d}.ffn_gate_exps.weight", .{l}), &.{ H, inter, n_exp }, 0.11);
         try addQ8(aa, &s1_tensors, try std.fmt.allocPrint(aa, "blk.{d}.ffn_up_exps.weight", .{l}), &.{ H, inter, n_exp }, 0.13);
@@ -2578,7 +2667,7 @@ test "synthesizeConfigJson and synthesizeTokenizerJson work via parseSlice" {
     try std.testing.expect(ids.len >= 1);
 }
 
-fn cleanupTestTmpDir(allocator: std.mem.Allocator, dir_path: []const u8) void {
+pub fn cleanupTestTmpDir(allocator: std.mem.Allocator, dir_path: []const u8) void {
     const names = [_][]const u8{
         "model-00001-of-00002.gguf",
         "model-00002-of-00002.gguf",

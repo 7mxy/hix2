@@ -4,6 +4,7 @@ const util = @import("util");
 const hal = @import("../hal/hal.zig");
 const hi2_v5 = @import("../loader/hi2_v5.zig");
 const hi2_v6 = @import("../loader/hi2_v6.zig");
+const ggml_quant = @import("../loader/ggml_quant.zig");
 const vpage = @import("vpage.zig");
 
 pub const MoeOffloadConfig = struct {
@@ -1015,6 +1016,8 @@ pub const SliceRelMeta = struct {
     fitq_sign_in_copy_len: usize = 0,
     fitq_out_signs_rel: u64 = 0,
     fitq_out_signs_copy_len: usize = 0,
+    is_ggml: bool = false,
+    ggml_kind: u32 = 0,
 
     fn parse(blob_bytes: []const u8, rec: hi2_v5.Hi2V5BlobRecord, base_rel: u64) !SliceRelMeta {
         const g_r: usize = (rec.r_total + hi2_v5.ROW_GROUP - 1) / hi2_v5.ROW_GROUP;
@@ -1231,6 +1234,72 @@ pub const SliceRelMeta = struct {
         };
     }
 
+    fn parseGgml(raw: []const u8, eid: usize, base_rel: u64) !SliceRelMeta {
+        const n = try ggml_quant.parseGgmlBlobNumDescs(raw);
+        if (eid >= n) return error.LengthMismatch;
+        const eo: usize = 16 + eid * 80;
+        const kind = std.mem.readInt(u32, raw[eo + 0 ..][0..4], .little);
+        const flags = std.mem.readInt(u32, raw[eo + 4 ..][0..4], .little);
+        const r_total = std.mem.readInt(u32, raw[eo + 8 ..][0..4], .little);
+        const k_cols = std.mem.readInt(u32, raw[eo + 12 ..][0..4], .little);
+        const qs_off: usize = @intCast(std.mem.readInt(u64, raw[eo + 16 ..][0..8], .little));
+        const qs_len: usize = @intCast(std.mem.readInt(u64, raw[eo + 24 ..][0..8], .little));
+        const d_off: usize = @intCast(std.mem.readInt(u64, raw[eo + 32 ..][0..8], .little));
+        const d_len: usize = @intCast(std.mem.readInt(u64, raw[eo + 40 ..][0..8], .little));
+        const sc_off: usize = @intCast(std.mem.readInt(u64, raw[eo + 48 ..][0..8], .little));
+        const sc_len: usize = @intCast(std.mem.readInt(u64, raw[eo + 56 ..][0..8], .little));
+        const aux_off: usize = @intCast(std.mem.readInt(u64, raw[eo + 64 ..][0..8], .little));
+        const aux_len: usize = @intCast(std.mem.readInt(u64, raw[eo + 72 ..][0..8], .little));
+        if (qs_off + qs_len > raw.len or d_off + d_len > raw.len or
+            sc_off + sc_len > raw.len or aux_off + aux_len > raw.len)
+        {
+            return error.TruncatedGgmlBlob;
+        }
+
+        var cur: u64 = 0;
+        const qs_rel = base_rel + cur;
+        cur += std.mem.alignForward(u64, qs_len, 64);
+        const d_rel = base_rel + cur;
+        cur += std.mem.alignForward(u64, d_len, 64);
+        const sc_rel = if (sc_len > 0) base_rel + cur else 0;
+        cur += std.mem.alignForward(u64, sc_len, 64);
+        const aux_rel = if (aux_len > 0) base_rel + cur else 0;
+        cur += std.mem.alignForward(u64, aux_len, 64);
+
+        return .{
+            .codes_copy_len = qs_len,
+            .block_off_copy_len = sc_len,
+            .block_nbits_copy_len = aux_len,
+            .row_scale_copy_len = d_len,
+            .inv_col_scale_copy_len = 0,
+            .codes_rel = qs_rel,
+            .block_off_rel = sc_rel,
+            .block_nbits_rel = aux_rel,
+            .row_scale_rel = d_rel,
+            .inv_col_scale_rel = 0,
+            .has_inv_col_scale = false,
+            .total_bytes = @intCast(cur),
+            .codes_src_off = qs_off,
+            .block_off_src_off = sc_off,
+            .block_nbits_src_off = aux_off,
+            .row_scale_src_off = d_off,
+            .inv_col_scale_src_off = 0,
+            .cb2_i8 = 0,
+            .cb3_i8_pos = 0,
+            .cb3_i8_neg = 0,
+            .cb4_i8 = .{ 0, 0, 0, 0 },
+            .r_total = r_total,
+            .k_cols = k_cols,
+            .rot_in = 0,
+            .rot_out = 0,
+            .flags = flags,
+            .col_off = 0,
+            .row_off = 0,
+            .is_ggml = true,
+            .ggml_kind = kind,
+        };
+    }
+
     fn copyIntoSlab(self: *const SliceRelMeta, dst_slab: []u8, blob_bytes: []const u8) void {
         @memcpy(dst_slab[@intCast(self.codes_rel)..][0..self.codes_copy_len], blob_bytes[self.codes_src_off..][0..self.codes_copy_len]);
         if (self.block_off_copy_len > 0) {
@@ -1267,6 +1336,20 @@ pub const SliceRelMeta = struct {
         else
             &.{};
         try copy_fn(copy_ctx, eid, is_w13, qdata_dst, eff_dst, si_dst, os_dst);
+    }
+
+    fn toDescGgml(self: *const SliceRelMeta, slot_va: u64) abi.Hix2GgmlDesc {
+        return .{
+            .qs_va = slot_va + self.codes_rel,
+            .d_va = slot_va + self.row_scale_rel,
+            .scales_va = if (self.block_off_copy_len > 0) slot_va + self.block_off_rel else 0,
+            .aux_va = if (self.block_nbits_copy_len > 0) slot_va + self.block_nbits_rel else 0,
+            .r_total = self.r_total,
+            .k_cols = self.k_cols,
+            .kind = self.ggml_kind,
+            .flags = self.flags,
+            .pad = .{ 0, 0, 0, 0 },
+        };
     }
 
     fn toDescFitq(self: *const SliceRelMeta, slot_va: u64) abi.Hix2FitqDesc {
@@ -1359,9 +1442,22 @@ pub const ExpertRelMeta = struct {
     pub fn supportsCpuColdEval(self: *const ExpertRelMeta) bool {
         return !self.w13.is_v6 and !self.w2.is_v6 and
             !self.w13.is_fitq and !self.w2.is_fitq and
+            !self.w13.is_ggml and !self.w2.is_ggml and
             self.w13.rot_out <= 1 and self.w2.rot_out <= 1 and
             (self.w13.rot_in == 128 or self.w13.rot_in == 256 or self.w13.rot_in == 512) and
             (self.w2.rot_in == 128 or self.w2.rot_in == 256 or self.w2.rot_in == 512);
+    }
+
+    pub fn makeDescGgmlW13(self: *const ExpertRelMeta, slot_va: u64) abi.Hix2GgmlDesc {
+        return self.w13.toDescGgml(slot_va);
+    }
+
+    pub fn makeDescGgmlW2(self: *const ExpertRelMeta, slot_va: u64) abi.Hix2GgmlDesc {
+        return self.w2.toDescGgml(slot_va);
+    }
+
+    pub fn isGgml(self: *const ExpertRelMeta) bool {
+        return self.w13.is_ggml or self.w2.is_ggml;
     }
 
     pub fn makeDescV6W13(self: *const ExpertRelMeta, slot_va: u64) abi.Hix2Hi2V6Desc {
@@ -1412,6 +1508,8 @@ const Qwen4Format = struct {
         emu_descs_w2: ?[]abi.Hix2Hi2V5Desc = null,
         emu_fitq_descs_w13: ?[]abi.Hix2FitqDesc = null,
         emu_fitq_descs_w2: ?[]abi.Hix2FitqDesc = null,
+        emu_ggml_descs_w13: ?[]abi.Hix2GgmlDesc = null,
+        emu_ggml_descs_w2: ?[]abi.Hix2GgmlDesc = null,
     };
     const BlobSet = union(enum) {
         pack: struct {
@@ -1430,6 +1528,10 @@ const Qwen4Format = struct {
             .pack => |pb| {
                 if (pb.w13_blobs.len == 0 or pb.w13_blobs.len != pb.w2_blobs.len) return error.InvalidArgs;
                 const b0 = pb.w13_blobs[0];
+                if (b0.len >= ggml_quant.GGML_BLOB_MAGIC.len and std.mem.eql(u8, b0[0..ggml_quant.GGML_BLOB_MAGIC.len], &ggml_quant.GGML_BLOB_MAGIC)) {
+                    const n_descs = try ggml_quant.parseGgmlBlobNumDescs(b0);
+                    return .{ .n_layers = pb.w13_blobs.len, .n_exp = n_descs };
+                }
                 if (b0.len >= @sizeOf(hi2_v6.Hi2V6BlobHeader) and std.mem.eql(u8, b0[0..8], &hi2_v6.HI2_V6_BLOB_MAGIC)) {
                     const h6: *const hi2_v6.Hi2V6BlobHeader = @ptrCast(@alignCast(b0.ptr));
                     return .{ .n_layers = pb.w13_blobs.len, .n_exp = h6.num_slices };
@@ -1463,6 +1565,23 @@ const Qwen4Format = struct {
             .pack => |pb| {
                 const b13 = pb.w13_blobs[l];
                 const b2 = pb.w2_blobs[l];
+                if (b13.len >= ggml_quant.GGML_BLOB_MAGIC.len and std.mem.eql(u8, b13[0..ggml_quant.GGML_BLOB_MAGIC.len], &ggml_quant.GGML_BLOB_MAGIC)) {
+                    const n13 = try ggml_quant.parseGgmlBlobNumDescs(b13);
+                    const n2 = try ggml_quant.parseGgmlBlobNumDescs(b2);
+                    if (n13 == 0 or n13 != n2) return error.InvalidBlobMagic;
+                    if (n13 != n_exp) return error.LengthMismatch;
+                    const metas_l = try allocator.alloc(ExpertRelMeta, n_exp);
+                    errdefer allocator.free(metas_l);
+                    var max_slab_l: usize = 256;
+                    for (0..n_exp) |e| {
+                        const m13 = try SliceRelMeta.parseGgml(b13, e, 0);
+                        const w2_base = std.mem.alignForward(u64, m13.total_bytes, 64);
+                        const m2 = try SliceRelMeta.parseGgml(b2, e, w2_base);
+                        metas_l[e] = .{ .w13 = m13, .w2 = m2 };
+                        max_slab_l = @max(max_slab_l, @as(usize, @intCast(w2_base)) + m2.total_bytes);
+                    }
+                    return .{ .metas = metas_l, .page_bytes = std.mem.alignForward(usize, max_slab_l, 256) };
+                }
                 if (b13.len >= @sizeOf(hi2_v6.Hi2V6BlobHeader) and std.mem.eql(u8, b13[0..8], &hi2_v6.HI2_V6_BLOB_MAGIC)) {
                     const h13 = try hi2_v6.parseBlobHeader(b13);
                     const h2 = try hi2_v6.parseBlobHeader(b2);
@@ -1536,6 +1655,24 @@ const Qwen4Format = struct {
         slot_va: u64,
         last_write: *?LastDescWrite,
     ) !void {
+        if (em.w13.is_ggml) {
+            const d13 = em.makeDescGgmlW13(slot_va);
+            const d2 = em.makeDescGgmlW2(slot_va);
+            if (dev_opt) |dev| {
+                if (t.descs_w13_buf) |b13| {
+                    const off = t.descs_w13_offset + @as(usize, eid) * @sizeOf(abi.Hix2GgmlDesc);
+                    try writeDescTable(dev, b13, off, std.mem.asBytes(&d13), last_write);
+                }
+                if (t.descs_w2_buf) |b2| {
+                    const off = t.descs_w2_offset + @as(usize, eid) * @sizeOf(abi.Hix2GgmlDesc);
+                    try writeDescTable(dev, b2, off, std.mem.asBytes(&d2), last_write);
+                }
+            } else {
+                if (t.emu_ggml_descs_w13) |e13| e13[eid] = d13;
+                if (t.emu_ggml_descs_w2) |e2| e2[eid] = d2;
+            }
+            return;
+        }
         if (em.w13.is_fitq) {
             const d13 = em.makeDescFitqW13(slot_va);
             const d2 = em.makeDescFitqW2(slot_va);
@@ -1806,6 +1943,16 @@ pub const MoeExpertPager = struct {
     ) void {
         self.core.layers[layer_idx].tables.emu_fitq_descs_w13 = w13_descs;
         self.core.layers[layer_idx].tables.emu_fitq_descs_w2 = w2_descs;
+    }
+
+    pub fn attachHostEmuGgmlDescs(
+        self: *MoeExpertPager,
+        layer_idx: usize,
+        w13_descs: []abi.Hix2GgmlDesc,
+        w2_descs: []abi.Hix2GgmlDesc,
+    ) void {
+        self.core.layers[layer_idx].tables.emu_ggml_descs_w13 = w13_descs;
+        self.core.layers[layer_idx].tables.emu_ggml_descs_w2 = w2_descs;
     }
 
     pub fn layerVramSlots(self: *const MoeExpertPager, layer_idx: usize) usize {
@@ -4376,4 +4523,66 @@ test "Ds41MoePager batches missing MXFP experts into single SDMA copy list" {
         try std.testing.expectEqual(@as(u8, @intCast(0x20 + eid)), base[ml.w1_q_off + sl * ml.w1_q_stride]);
         try std.testing.expectEqual(@as(u8, @intCast(0x80 + eid)), base[ml.w2_sc_off + sl * ml.w2_sc_stride]);
     }
+}
+
+test "MoeExpertPager supports GGMLBLB1 blobs and hydrates Hix2GgmlDesc" {
+    const a = std.testing.allocator;
+    const n_exp: usize = 4;
+    const r13: u32 = 128;
+    const k13: u32 = 256;
+    const r2: u32 = 256;
+    const k2: u32 = 64;
+
+    var w13_slices: [n_exp]ggml_quant.RepackedGgmlSlice = undefined;
+    var w2_slices: [n_exp]ggml_quant.RepackedGgmlSlice = undefined;
+    var n13_built: usize = 0;
+    var n2_built: usize = 0;
+    defer {
+        for (0..n13_built) |i| w13_slices[i].deinit(a);
+        for (0..n2_built) |i| w2_slices[i].deinit(a);
+    }
+
+    const raw13 = try a.alloc(u8, @as(usize, r13) * try ggml_quant.GgmlKind.q4_k.rowRawBytes(k13));
+    defer a.free(raw13);
+    @memset(raw13, 0x33);
+    const raw2 = try a.alloc(u8, @as(usize, r2) * try ggml_quant.GgmlKind.iq4_nl.rowRawBytes(k2));
+    defer a.free(raw2);
+    @memset(raw2, 0x55);
+
+    for (0..n_exp) |e| {
+        w13_slices[e] = try ggml_quant.repack(a, .q4_k, raw13, r13, k13);
+        n13_built += 1;
+        w2_slices[e] = try ggml_quant.repack(a, .iq4_nl, raw2, r2, k2);
+        n2_built += 1;
+    }
+
+    const b13 = try ggml_quant.buildGgmlBlob(a, &w13_slices);
+    defer a.free(b13);
+    const b2 = try ggml_quant.buildGgmlBlob(a, &w2_slices);
+    defer a.free(b2);
+
+    const pb = try MoeExpertPager.measurePackLayerPageBytes(a, b13, b2, n_exp);
+    const pb_arr = [_]usize{pb};
+    var pager = try MoeExpertPager.initStaged(a, null, null, 1, n_exp, &pb_arr, .{
+        .vram_slots_per_layer = 2,
+        .ram_slots_per_layer = n_exp,
+        .min_slots_per_layer = 2,
+    });
+    defer pager.deinit();
+
+    var d13: [n_exp]abi.Hix2GgmlDesc = undefined;
+    var d2: [n_exp]abi.Hix2GgmlDesc = undefined;
+    pager.attachHostEmuGgmlDescs(0, &d13, &d2);
+    try pager.stageLayer(0, b13, b2);
+    try pager.prepareLayerExperts(0, &.{ 1, 3 }, null);
+
+    try std.testing.expectEqual(@as(u32, @intFromEnum(ggml_quant.GgmlKind.q4_k)), d13[1].kind);
+    try std.testing.expectEqual(r13, d13[1].r_total);
+    try std.testing.expectEqual(k13, d13[1].k_cols);
+    try std.testing.expect(d13[1].scales_va != 0);
+    try std.testing.expectEqual(@as(u64, 0), d13[1].aux_va);
+    try std.testing.expectEqual(@as(u32, @intFromEnum(ggml_quant.GgmlKind.iq4_nl)), d2[3].kind);
+    try std.testing.expectEqual(r2, d2[3].r_total);
+    try std.testing.expectEqual(k2, d2[3].k_cols);
+    try std.testing.expectEqual(@as(u64, 0), d2[3].scales_va);
 }

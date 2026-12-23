@@ -325,6 +325,26 @@ pub const Qwen4Engine = struct {
         max_chunk: u32,
         cur_budget: usize,
     ) usize {
+        return resolveMixedPrefillBudgetEx(
+            enforce_zero_eager_decode,
+            mixed_prefill_override,
+            policy,
+            n_decode,
+            max_chunk,
+            cur_budget,
+            false,
+        );
+    }
+
+    pub fn resolveMixedPrefillBudgetEx(
+        enforce_zero_eager_decode: bool,
+        mixed_prefill_override: u32,
+        policy: *const chunk_policy.MixedBatchPolicy,
+        n_decode: usize,
+        max_chunk: u32,
+        cur_budget: usize,
+        offload_short_burst: bool,
+    ) usize {
         if (mixed_prefill_override > 0) {
             const ovr = @as(usize, mixed_prefill_override);
             return if (enforce_zero_eager_decode) @min(ovr, @as(usize, max_chunk)) else @min(cur_budget, ovr);
@@ -335,7 +355,13 @@ pub const Qwen4Engine = struct {
             // cause ITL stalls, so clamp alternating prefill budget to <= 16 unless overridden.
             return @min(@min(cur_budget, policy.prefillBudget(n_decode)), @as(usize, 16));
         }
-        return @min(cur_budget, policy.prefillBudget(n_decode));
+        const base = policy.prefillBudget(n_decode);
+        if (offload_short_burst) {
+            // Avoid chopping short concurrent bursts (<=512 tok/prompt) into 64-tok offload
+            // slices that multiply cold-expert PCIe sweeps during c=4 decode startup.
+            return @min(cur_budget, @max(base, @as(usize, 512)));
+        }
+        return @min(cur_budget, base);
     }
 
     pub fn sortStepCandsBySlot(cands: []types.StepCandidate) void {
@@ -1289,7 +1315,7 @@ pub const Qwen4Engine = struct {
         eng.hc_hybrid_enabled = if (std.c.getenv("HIX2_QWEN4_HC_HYBRID")) |raw|
             !std.mem.eql(u8, std.mem.sliceTo(raw, 0), "0")
         else
-            !is_rdna1;
+            (!is_rdna1 or eng.tp_world <= 2);
         eng.hc_up_shard_enabled = if (std.c.getenv("HIX2_QWEN4_HC_UP_SHARD")) |raw|
             std.mem.eql(u8, std.mem.sliceTo(raw, 0), "1")
         else
@@ -3495,13 +3521,22 @@ pub const Qwen4Engine = struct {
         }
         var n_decode = n_cand;
         if (n_decode > 0) {
-            budget = resolveMixedPrefillBudget(
+            var has_short_pf = false;
+            var has_long_pf = false;
+            if (self.w.expert_pager != null) {
+                for (self.slots) |*sl| {
+                    if (!sl.in_use or sl.pending_cancel or self.step_pipeline.isSlotPinned(sl.slot_idx) or sl.processed_pos >= sl.prompt_len) continue;
+                    if (sl.prompt_len <= 512) has_short_pf = true else has_long_pf = true;
+                }
+            }
+            budget = resolveMixedPrefillBudgetEx(
                 self.cfg.enforce_zero_eager_decode,
                 self.mixed_prefill_override,
                 &self.mixed_policy,
                 n_decode,
                 self.cfg.max_chunk,
                 budget,
+                has_short_pf and !has_long_pf,
             );
         }
 
@@ -4537,6 +4572,11 @@ test "mixed prefill budget clamps strict alternating prefill <=16 while keeping 
     const cap_eager = Qwen4Engine.resolveMixedPrefillBudget(false, 0, &policy, 4, 512, 508);
     try std.testing.expectEqual(policy.prefillBudget(4), cap_eager);
     try std.testing.expect(cap_eager + 4 == policy.mixedTotalCap(4));
+
+    const cap_burst = Qwen4Engine.resolveMixedPrefillBudgetEx(false, 0, &policy, 1, 1024, 1023, true);
+    try std.testing.expectEqual(@as(usize, 512), cap_burst);
+    const cap_burst_strict = Qwen4Engine.resolveMixedPrefillBudgetEx(true, 0, &policy, 1, 1024, 1023, true);
+    try std.testing.expectEqual(@as(usize, 16), cap_burst_strict);
 
     // Strict serve config check: pure decode steps still require zero-eager.
     const strict_cfg = types.Qwen4EngineConfig{ .enable_graphs = true, .enforce_zero_eager_decode = true };

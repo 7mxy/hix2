@@ -1641,9 +1641,9 @@ fn appendQuantCodecWrappers(
             \\    hix2_kir::{s}_gemv_a8_impl<{s}, 1u>(args);
             \\}}
             \\
-            \\extern "C" __global__ __launch_bounds__(128, 4)
+            \\extern "C" __global__ __launch_bounds__(256, 4)
             \\void hix2_{s}_{s}_gemv_a8_cta_sk4(Hix2{s}GemvA8Args args) {{
-            \\    hix2_kir::{s}_gemv_a8_impl<{s}, 2u>(args);
+            \\    hix2_kir::{s}_gemv_a8_impl<{s}, 4u>(args);
             \\}}
             \\
             \\extern "C" __global__ __launch_bounds__(64, 4)
@@ -1651,9 +1651,9 @@ fn appendQuantCodecWrappers(
             \\    hix2_kir::{s}_gemv_a8_grouped_impl<{s}, 1u>(args);
             \\}}
             \\
-            \\extern "C" __global__ __launch_bounds__(128, 4)
+            \\extern "C" __global__ __launch_bounds__(256, 2)
             \\void hix2_{s}_{s}_gemv_a8_cta_sk4_grouped(Hix2{s}GemvA8GroupedArgs args) {{
-            \\    hix2_kir::{s}_gemv_a8_grouped_impl<{s}, 2u>(args);
+            \\    hix2_kir::{s}_gemv_a8_grouped_impl<{s}, 4u>(args);
             \\}}
             \\
             \\
@@ -1684,8 +1684,20 @@ fn appendQuantCodecWrappers(
             \\    hix2_kir::{s}_gemm_a8_impl<{s}, true, 16u>(args);
             \\}}
             \\
+            \\extern "C" __global__ __launch_bounds__(256, 2)
+            \\void hix2_{s}_{s}_gemm_a8_bm64(Hix2{s}GemmA8Args args) {{
+            \\    hix2_kir::{s}_gemm_a8_impl<{s}, false, 64u>(args);
+            \\}}
+            \\
+            \\extern "C" __global__ __launch_bounds__(256, 2)
+            \\void hix2_{s}_{s}_gemm_a8_bm64_splitk(Hix2{s}GemmA8Args args) {{
+            \\    hix2_kir::{s}_gemm_a8_impl<{s}, true, 64u>(args);
+            \\}}
+            \\
             \\
         , .{
+            prefix, c.suffix, arg_prefix, prefix, c.sym,
+            prefix, c.suffix, arg_prefix, prefix, c.sym,
             prefix, c.suffix, arg_prefix, prefix, c.sym,
             prefix, c.suffix, arg_prefix, prefix, c.sym,
             prefix, c.suffix, arg_prefix, prefix, c.sym,

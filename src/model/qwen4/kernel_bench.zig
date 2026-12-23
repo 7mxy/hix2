@@ -1553,6 +1553,32 @@ fn benchHcGroup(
                 "hc_down_silu_inj_64x64_4w_i8", M, HCH, N_cur, iters_heavy, st_4w_ni.avg_us, st_4w_ni.best_us, st_4w_ni.wall_avg_us, flops_d / (st_4w_ni.avg_us * 1.0e6),
             });
 
+            const st_64x64_ni = try benchKernelList(device, q, sig, pool, sys_freq, iters_heavy, &.{.{
+                .kern = bk.hc_down_silu_inj_64x64_i8,
+                .grid = .{ (M + 63) / 64, (N_cur + 63) / 64, 1 },
+                .block = .{ 256, 1, 1 },
+                .args_bytes = std.mem.asBytes(&dsi_i8_noinj),
+            }});
+            try out.print("  {s:<28} M={d:4} K={d:5} N={d:3} it={d:3} | avg={d:8.2} us  best={d:8.2} us  wall={d:8.2} us | {d:6.2} TOP/s (no_inj)\n", .{
+                "hc_down_silu_inj_64x64_i8", M, HCH, N_cur, iters_heavy, st_64x64_ni.avg_us, st_64x64_ni.best_us, st_64x64_ni.wall_avg_us, flops_d / (st_64x64_ni.avg_us * 1.0e6),
+            });
+
+            if (N_cur % 80 == 0) {
+                try device.submitKernel(q, bk.hc_down_silu_inj_64x80_i8, .{ (M + 63) / 64, N_cur / 80, 1 }, .{ 160, 1, 1 }, 0, std.mem.asBytes(&dsi_i8_noinj), sig);
+                try device.waitSignal(q, sig, 60_000_000_000);
+                try device.copyD2H(std.mem.sliceAsBytes(got_u_h), arena.buf, hc_u_i8_out_d.offset);
+                const p_64x80 = util.common.compareF16(got_u_h, ref_u_h);
+                const st_64x80_ni = try benchKernelList(device, q, sig, pool, sys_freq, iters_heavy, &.{.{
+                    .kern = bk.hc_down_silu_inj_64x80_i8,
+                    .grid = .{ (M + 63) / 64, N_cur / 80, 1 },
+                    .block = .{ 160, 1, 1 },
+                    .args_bytes = std.mem.asBytes(&dsi_i8_noinj),
+                }});
+                try out.print("  {s:<28} M={d:4} K={d:5} N={d:3} it={d:3} | avg={d:8.2} us  best={d:8.2} us  wall={d:8.2} us | {d:6.2} TOP/s (rel={e:.3})\n", .{
+                    "hc_down_silu_inj_64x80_i8", M, HCH, N_cur, iters_heavy, st_64x80_ni.avg_us, st_64x80_ni.best_us, st_64x80_ni.wall_avg_us, flops_d / (st_64x80_ni.avg_us * 1.0e6), p_64x80.rel_l2,
+                });
+            }
+
             const sk: u32 = if (N_cur == R_hc) 4 else 9;
             var sk_args = dsi_i8_noinj;
             sk_args.hc_u_out_va = sk_partial_d.va;
@@ -2129,6 +2155,24 @@ fn benchGdnGroup(
     try out.print("  {s:<28} M={d:4} tiles={d:2} it={d:3} | avg={d:8.2} us  best={d:8.2} us  wall={d:8.2} us | prep={d:7.2}us scan={d:7.2}us rec/wy={d:.2}x\n", .{
         "gdn_chunk_prep+scan_32_f32", M, scan_y, iters_heavy, st_wy.avg_us, st_wy.best_us, st_wy.wall_avg_us, st_wy.sub0_avg_us, st_wy.sub1_avg_us, speedup,
     });
+    {
+        const bt16: u32 = 16;
+        const n_chunks16: u32 = (M + bt16 - 1) / bt16;
+        const decay16_d = try arena.alloc(@as(usize, H_v) * n_chunks16 * @sizeOf(f32), 256);
+        var cpa16 = cpa;
+        cpa16.decay_out_va = decay16_d.va;
+        var csa16 = csa;
+        csa16.decay_va = decay16_d.va;
+        try arena.zeroSlice(allocator, device, state_chk_d);
+        const st_wy16 = try benchKernelList(device, q, sig, pool, sys_freq, iters_heavy, &.{
+            .{ .kern = bk.gdn_chunk_prep_16, .grid = .{ H_v, n_chunks16, 1 }, .block = .{ 256, 1, 1 }, .args_bytes = std.mem.asBytes(&cpa16) },
+            .{ .kern = bk.gdn_chunk_scan_16, .grid = .{ H_v, scan_y, 1 }, .block = .{ 128, 1, 1 }, .args_bytes = std.mem.asBytes(&csa16) },
+        });
+        const sp16 = st_rec.avg_us / @max(st_wy16.avg_us, 1.0e-9);
+        try out.print("  {s:<28} M={d:4} tiles={d:2} it={d:3} | avg={d:8.2} us  best={d:8.2} us  wall={d:8.2} us | prep={d:7.2}us scan={d:7.2}us rec/wy={d:.2}x\n", .{
+            "gdn_chunk_prep+scan_16_f32", M, scan_y, iters_heavy, st_wy16.avg_us, st_wy16.best_us, st_wy16.wall_avg_us, st_wy16.sub0_avg_us, st_wy16.sub1_avg_us, sp16,
+        });
+    }
     return parity_ok;
 }
 
@@ -2288,10 +2332,10 @@ fn benchQsaGroup(
         });
     }
 
-    // Wave 9A (2): Long-context L3 Split-KV dense QSA prefill (M=512, seq=65536 [64 MiB] & seq=262144 [256 MiB])
-    for ([_]u32{ 65536, 262144 }) |l3_seq| {
-        const l3_m: u32 = 512;
-        const l3_blocks: usize = l3_seq / blk_sz; // 16 KiB/block (h_kv=1 fp16)
+    // Wave 9A (2): Long-context L3 Split-KV dense QSA prefill (M=512,2048, seq=65536 & seq=262144)
+    for ([_]u32{ 512, 2048 }) |l3_m| {
+        for ([_]u32{ 65536, 262144 }) |l3_seq| {
+            const l3_blocks: usize = l3_seq / blk_sz; // 16 KiB/block (h_kv=1 fp16)
         const l3_blk_bytes = KvPagerMod.bytesPerBlock(.fp16, h_kv, D, blk_sz);
         const l3_pool_bytes = l3_blocks * l3_blk_bytes;
         const l3_splits: u32 = 4;
@@ -2391,9 +2435,10 @@ fn benchQsaGroup(
         try out.print("  {s:<28} M={d:4} seq={d:<6} sp=1 it={d} | avg={d:8.2} us  best={d:8.2} us | {d:6.2} TFLOP/s\n", .{
             "qsa_dense_l3_nsplit1_fp16", l3_m, l3_seq, iters_l3, st_d1.avg_us, st_d1.best_us, l3_flops / (st_d1.avg_us * 1.0e6),
         });
-        try out.print("  {s:<28} M={d:4} seq={d:<6} sp={d} it={d} | avg={d:8.2} us (attn={d:.1} red={d:.1}) | {d:6.2} TFLOP/s\n", .{
-            "qsa_dense_l3_nsplit4_fp16", l3_m, l3_seq, l3_splits, iters_l3, st_d4.avg_us, st_d4.sub0_avg_us, st_d4.sub1_avg_us, l3_flops / (st_d4.avg_us * 1.0e6),
-        });
+            try out.print("  {s:<28} M={d:4} seq={d:<6} sp={d} it={d} | avg={d:8.2} us (attn={d:.1} red={d:.1}) | {d:6.2} TFLOP/s\n", .{
+                "qsa_dense_l3_nsplit4_fp16", l3_m, l3_seq, l3_splits, iters_l3, st_d4.avg_us, st_d4.sub0_avg_us, st_d4.sub1_avg_us, l3_flops / (st_d4.avg_us * 1.0e6),
+            });
+        }
     }
 
     // Indexer score GEMM & top-k select benchmarks (seq=65536 and seq=131072)

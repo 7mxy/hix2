@@ -227,7 +227,9 @@ pub const Qwen4Kernels = struct {
     hc_up_gate_mix_64x64_i8: hal.KernelDesc,
     hc_up_gate_mix_64x128_i8: hal.KernelDesc,
     hc_up_gate_mix_64x128_i8_shat8: hal.KernelDesc,
+    hc_down_silu_inj_64x64_i8: hal.KernelDesc,
     hc_down_silu_inj_64x64_4w_i8: hal.KernelDesc,
+    hc_down_silu_inj_64x80_i8: hal.KernelDesc,
     hc_down_splitk_64x128_i8: hal.KernelDesc,
     hc_down_splitk_64x80_i8: hal.KernelDesc,
     hc_down_splitk_reduce_f16: hal.KernelDesc,
@@ -299,6 +301,7 @@ pub const Qwen4Kernels = struct {
     moe_combine_chain: ?hal.KernelDesc = null,
     moe_combine_ep_chain: ?hal.KernelDesc = null,
     moe_unrot_combine_ep: hal.KernelDesc,
+    moe_unrot_combine_ep_v5: hal.KernelDesc,
     moe_hc_combine: hal.KernelDesc,
     moe_hc_combine_norm: hal.KernelDesc,
     moe_hc_combine_norm_prefill: hal.KernelDesc,
@@ -475,6 +478,8 @@ pub const FitqCodeKernels = struct {
     gemm_a8_splitk: hal.KernelDesc = std.mem.zeroes(hal.KernelDesc),
     gemm_a8_bm16: hal.KernelDesc = std.mem.zeroes(hal.KernelDesc),
     gemm_a8_bm16_splitk: hal.KernelDesc = std.mem.zeroes(hal.KernelDesc),
+    gemm_a8_bm64: hal.KernelDesc = std.mem.zeroes(hal.KernelDesc),
+    gemm_a8_bm64_splitk: hal.KernelDesc = std.mem.zeroes(hal.KernelDesc),
 };
 
 pub const FitqKernels = struct {
@@ -518,6 +523,8 @@ pub const FitqKernels = struct {
                 .gemm_a8_splitk = try device.getKernel(fitq_mod, "hix2_fitq_" ++ sfx ++ "_gemm_a8_splitk"),
                 .gemm_a8_bm16 = try device.getKernel(fitq_mod, "hix2_fitq_" ++ sfx ++ "_gemm_a8_bm16"),
                 .gemm_a8_bm16_splitk = try device.getKernel(fitq_mod, "hix2_fitq_" ++ sfx ++ "_gemm_a8_bm16_splitk"),
+                .gemm_a8_bm64 = try device.getKernel(fitq_mod, "hix2_fitq_" ++ sfx ++ "_gemm_a8_bm64"),
+                .gemm_a8_bm64_splitk = try device.getKernel(fitq_mod, "hix2_fitq_" ++ sfx ++ "_gemm_a8_bm64_splitk"),
             };
         }
         return fk;
@@ -563,6 +570,8 @@ pub const GgmlKindKernels = struct {
     gemm_a8_splitk: hal.KernelDesc,
     gemm_a8_bm16: hal.KernelDesc,
     gemm_a8_bm16_splitk: hal.KernelDesc,
+    gemm_a8_bm64: hal.KernelDesc,
+    gemm_a8_bm64_splitk: hal.KernelDesc,
 };
 
 pub const GgmlKernels = struct {
@@ -725,6 +734,8 @@ pub fn loadQwen4KernelsForDevEx(
                 .gemm_a8_splitk = try device.getKernel(ggml_mod, "hix2_ggml_" ++ sfx ++ "_gemm_a8_splitk"),
                 .gemm_a8_bm16 = try device.getKernel(ggml_mod, "hix2_ggml_" ++ sfx ++ "_gemm_a8_bm16"),
                 .gemm_a8_bm16_splitk = try device.getKernel(ggml_mod, "hix2_ggml_" ++ sfx ++ "_gemm_a8_bm16_splitk"),
+                .gemm_a8_bm64 = try device.getKernel(ggml_mod, "hix2_ggml_" ++ sfx ++ "_gemm_a8_bm64"),
+                .gemm_a8_bm64_splitk = try device.getKernel(ggml_mod, "hix2_ggml_" ++ sfx ++ "_gemm_a8_bm64_splitk"),
             };
         }
         break :blk gk;
@@ -760,7 +771,9 @@ pub fn loadQwen4KernelsForDevEx(
         .hc_up_gate_mix_64x64_i8 = try device.getKernel(hc_mod, "hix2_qwen4_hc_up_gate_mix_64x64_i8"),
         .hc_up_gate_mix_64x128_i8 = try device.getKernel(hc_mod, "hix2_qwen4_hc_up_gate_mix_64x128_i8"),
         .hc_up_gate_mix_64x128_i8_shat8 = try device.getKernel(hc_mod, "hix2_qwen4_hc_up_gate_mix_64x128_i8_shat8"),
+        .hc_down_silu_inj_64x64_i8 = try device.getKernel(hc_mod, "hix2_qwen4_hc_down_silu_inj_64x64_i8"),
         .hc_down_silu_inj_64x64_4w_i8 = try device.getKernel(hc_mod, "hix2_qwen4_hc_down_silu_inj_64x64_4w_i8"),
+        .hc_down_silu_inj_64x80_i8 = try device.getKernel(hc_mod, "hix2_qwen4_hc_down_silu_inj_64x80_i8"),
         .hc_down_splitk_64x128_i8 = try device.getKernel(hc_mod, "hix2_qwen4_hc_down_splitk_64x128_i8"),
         .hc_down_splitk_64x80_i8 = try device.getKernel(hc_mod, "hix2_qwen4_hc_down_splitk_64x80_i8"),
         .hc_down_splitk_reduce_f16 = try device.getKernel(hc_mod, "hix2_qwen4_hc_down_splitk_reduce_f16"),
@@ -828,6 +841,7 @@ pub fn loadQwen4KernelsForDevEx(
         .moe_combine_chain = device.getKernel(moe_mod, "hix2_qwen4_moe_combine_f16_chain") catch null,
         .moe_combine_ep_chain = device.getKernel(moe_mod, "hix2_qwen4_moe_combine_ep_f16_chain") catch null,
         .moe_unrot_combine_ep = try device.getKernel(moe_mod, "hix2_qwen4_moe_unrot_combine_ep_f16"),
+        .moe_unrot_combine_ep_v5 = try device.getKernel(moe_mod, "hix2_qwen4_moe_unrot_combine_ep_v5_f16"),
         .moe_hc_combine = try device.getKernel(moe_mod, "hix2_qwen4_moe_hc_combine_f16"),
         .moe_hc_combine_norm = try device.getKernel(moe_mod, "hix2_qwen4_moe_hc_combine_norm_f16"),
         .moe_hc_combine_norm_prefill = try device.getKernel(moe_mod, "hix2_qwen4_moe_hc_combine_norm_prefill_f16"),

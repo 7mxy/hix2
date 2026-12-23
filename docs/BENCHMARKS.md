@@ -228,6 +228,25 @@ Measured in quiet-window `2×2` `BENCHMARKING.md` ABBA (`b1_262k`, `a1_128k`, `a
 - **MTP-off (`--speculator none --no-vision --kv-cache int8`, `64K` `B`):** Auto `max_seq_len=262144`, `pool=3,914 MiB/rank` (`82.92%` hit rate), `chunk=1024`: `math512/code512 = 47.45 / 45.05 tok/s` (`p95 23.49/26.21 ms`), `16K pf/dec = 939.06 / 39.26 tok/s`, `64K pf/dec = 927.79 / 28.79 tok/s`, `c4_4k = 13.33 agg / 18.66 per-req`, `mixed = 222.41 pf / 8.73 dec` (`0` stalls, `evicted=0 ms`).
 - **Vision-kept (`--kv-cache int8`, NO `--no-vision`, `B`):** Auto `max_seq_len=198656`, `host_embed=true`, `qsa_kvstream`, `pool=2,551 MiB/rank`, `chunk=512`: `math512/code512 = 62.98 / 47.24 tok/s`, `16K/64K/128K pf = 414.31 / 411.03 / 400.98 tok/s`, `dec = 46.22 / 34.22 / 31.91 tok/s`, `128K` needle PASS, `c4_4k = 11.48 agg / 15.82 per-req`, `mixed = 174.26 pf / 10.02 dec`, `evicted=0 ms`.
 
+### RDNA1 `Qwen4` (`TP=2` Offload, `TP=4` `262K`) & Multi-Quant Qualification (`PR #229`)
+
+Measured in quiet-window `2×2` `BENCHMARKING.md` ABBA (`A1, B1, B2, A2`) on `gputest-xl` (`gfx1011`, `model.hix2pack`, loopback `127.0.0.1`, `env -u HIX2_MTP_PROF`, `kfd_evicted_ms_delta = 0 ms`, `zero_rocm_maps = true`) comparing `origin/main` (`77dfaaa`) vs `PR #229` (`e945b21`):
+
+- **`TP=2` `262K` Offload ABBA (`--gpus 0,1`, `--kv-cache int8 --no-vision`):** RDNA1 HC sharding (`moe_offload_vram_mb: 3,071 -> 3,363 MiB/rank`, `+292 MiB/rank`), EP deferred unrotate+combine, and short-burst offload guard:
+  - Cold prefill (`cached=0`, unique-nonce needle **PASS** on all tiers): `64K` `741.0 ->` **`792.0 tok/s (+6.9%)`**, `128K` `723.5 ->` **`778.5 tok/s (+7.6%)`**, `200K` `711.0 ->` **`761.8 tok/s (+7.1%)`**, `256K` `700.2 ->` **`757.0 tok/s (+8.1%)`**.
+  - `mixed` (`1dec4k + 1cold16k`, needle PASS): cold pf `332.6 ->` **`382.4 tok/s (+15.0%)`**, `dec p95/p99 ITL` `284.41 / 307.74 ms ->` **`243.68 / 271.97 ms (-14.3% / -11.6%)`**.
+  - `c4_4k`: `12.30 ->` **`12.90 tok/s (+4.8%)`** agg (`max p95 ITL 286.20 ->` **`249.26 ms`**, `-12.9%`).
+  - `c=1` decode: `math512` `71.81 ->` **`72.26 tok/s`** (`p95 46.09 ms`, vs `--speculator none` `46.65 tok/s` = **`+54.9%`** MTP), `64K_dec256` `42.97 -> 42.88 tok/s` (`p95 80.21 -> 73.97 ms`, vs `--speculator none` `28.70 tok/s` = **`+49.4%`** MTP), `code512` `60.36 -> 55.03 tok/s` (`p95 42.98 ms`; `--speculator none` `44.88 tok/s`).
+- **`TP=4` `262K` ABBA & Multi-Config (`--gpus 0,1,2,3`, `moe_offload_vram_mb=0`, `megakernel=true`, `verify_mega=true`):**
+  - `int8` `--no-vision` (`262K`, `chunk=1792`, `max_seqs=1`): `math512 / code512 = 112.55 / 92.59 tok/s` (vs `--speculator none` `86.89 / 86.92 tok/s`), `64K/128K/200K/256K` cold prefill = **`3,371.4 / 3,139.0 / 2,926.2 / 2,818.3 tok/s`** (needles **PASS**, parity with `A`: `3,362.6 / 3,139.4 / 2,921.5 / 2,803.8 tok/s`), `c4_short = 68.18 tok/s` agg, `mixed = 2,100.4 tok/s` pf (`+3.3%`, `0` stalls, needle **PASS**).
+  - `fp16` `--no-vision` (`262K`, `chunk=1088`): `math512 / code512 = 111.35 / 90.59 tok/s`, `64K/128K/200K/256K` cold prefill = **`2,825.8 / 2,517.3 / 2,290.6 / 2,167.2 tok/s`** (needles **PASS**), `c4_4k = 64.71 tok/s` agg, `mixed = 1,896.7 tok/s` pf (`0` stalls).
+  - Vision-kept `int8` (`262K`, `chunk=832`): `math512 / code512 = 114.87 / 90.17 tok/s`, `64K/128K/200K/256K` cold prefill = **`2,571.7 / 2,357.5 / 2,210.6 / 2,116.2 tok/s`** (needles **PASS**), `mixed = 1,668.1 tok/s` pf (`p95 26.22 ms`, `0` stalls).
+  - Concurrent `64K` `int8` (`--max-seq-len 65536 --no-vision`, `chunk=3136`, `max_seqs=2`): `math512 / code512 = 115.46 / 94.75 tok/s`, `c4_short = 78.37 tok/s` agg (`p95 44.38 ms`), `c4_4k = 55.14 tok/s` agg (`p95 59.29 ms`), `mixed = 1,624.8 tok/s` pf (`p95 61.48 ms`, `0` stalls).
+- **RDNA1 Multi-Quant (`GGML`/`FITQ`) & Standalone Suites (`e945b21`, `kfd_evicted_ms_delta=0 ms`):**
+  - `fitq plain8` `[2048×6144]` (`--gpus 0`): `gemv_m1=150.7 us (83.6 GB/s)`, `sk4_m1=55.9 us (225.5 GB/s)`, `gemm_m128=294.9 us (10.92 TFLOPS)`. `GGML` `IQ4_NL..Q8_0`: `6.90–7.44 TFLOPS` (`sk4_m1=123.7–247.4 GB/s`).
+  - `qwen4_gguf_moe_offload` GPU E2E parity (`n_exp=8, top_k=4, H=128, vram_slots=4, ram_slots=8`): `misses=35, evict=35, exact=true` **PASS** on `--gpus 0` and `--gpus 0,1,2,3`.
+  - All suites **PASS** (`e945b21`): `hi2v5`, `iq4`, `fitq`, `glimmer`, `deepseek-mxfp`, `deepseek-mxfp-moe` (`18/18`), `qwen4`, `lfm3`, `vektor1` (`177.40 tok/s`), `qwen4-vision`, `mistral5-vision` (`--gpus 0`); `qwen4-megakernel`, `qwen4-e2e`, `p2p` (`--gpus 0,1,2,3`).
+
 ### Decode Roofline & Batched Serve (`PR #64` / `perf/qwen4-aql-ring`)
 
 | Workload | Branch / Commit | V620 (`gfx1030`) | RX 7900 XTX (`gfx1100`) | Notes |

@@ -97,6 +97,16 @@ void hix2_qwen4_moe_unrot_combine_ep_f16(Hix2Qwen4MoeUnrotCombineEpArgs args) {
 }
 
 extern "C" __global__ __launch_bounds__(256)
+void hix2_qwen4_moe_unrot_combine_ep_v5_f16(Hix2Qwen4MoeUnrotCombineEpArgs args) {
+    hix2_kir_moe_combine::moe_combine_impl<true, true, false, true>(
+        args.m_tokens, args.hidden_size, args.top_k,
+        args.x_va, args.shared_gate_w_va, args.routed_outs_va,
+        args.shared_out_va, args.router_wts_va, args.out_va,
+        args.router_ids_va, args.ep_world, args.ep_rank, args.expert_mod,
+        args.w2_descs_va, 0u, 0ull, 0.0f);
+}
+
+extern "C" __global__ __launch_bounds__(256)
 void hix2_qwen4_moe_hc_combine_f16(Hix2Qwen4MoeHcCombineArgs args) {
     hix2_kir_moe_combine::moe_combine_impl<false, false, true>(
         args.m_tokens, args.hidden_size, args.top_k,

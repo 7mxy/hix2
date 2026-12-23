@@ -1040,17 +1040,19 @@ __device__ __forceinline__ void hix2_qsa_idx_score_gemm_impl(
 
     const uint32_t q_row0 = kb_w;
     const uint32_t q_row1 = 32u + kb_w;
+    uint4 q0_next, q1_next, q2_next, q3_next;
+    load_q_row(q_row0, 0u, q0_next, q1_next);
+    load_q_row(q_row1, 0u, q2_next, q3_next);
 
     #pragma nounroll
     for (uint32_t h = 0u; h < idx_n_heads; ++h) {
-        {
-            uint4 q0_a, q1_a, q0_b, q1_b;
-            load_q_row(q_row0, h, q0_a, q1_a);
-            load_q_row(q_row1, h, q0_b, q1_b);
-            quant_stage_q(q_row0, q0_a, q1_a);
-            quant_stage_q(q_row1, q0_b, q1_b);
-        }
+        quant_stage_q(q_row0, q0_next, q1_next);
+        quant_stage_q(q_row1, q2_next, q3_next);
         hix2_lds_barrier();
+        if (h + 1u < idx_n_heads) {
+            load_q_row(q_row0, h + 1u, q0_next, q1_next);
+            load_q_row(q_row1, h + 1u, q2_next, q3_next);
+        }
 
         // Single-pass 4x8 sdot4_i8 accumulator with double-buffered LDS reads:
         // reads sQ once per head (instead of twice) and issues 32 sdot4s per 3 ds_read_b128s.
@@ -4480,11 +4482,7 @@ __device__ __forceinline__ void hix2_qsa_prefill_bm16_rdna2_p1(
             G_CPTR(uint8_t) kv_bytes = reinterpret_cast<G_CPTR(uint8_t)>(pm.kv_pool_va);
             const bool r0_ok = (slot_q * 2u < active_rows);
             const bool r1_ok = (slot_q * 2u + 1u < active_rows);
-#if defined(HIX2_RDNA1)
-            const uint32_t use_kv_slc = 1u;
-#else
-            const uint32_t use_kv_slc = (gridDim.x <= 1u) ? 1u : 0u;
-#endif
+            const uint32_t use_kv_slc = (hix2_kir::kTargetArch.l3_infinity_cache_mb == 0 || gridDim.x <= 1u) ? 1u : 0u;
             uint4 qf00 = make_uint4(0u, 0u, 0u, 0u);
             uint4 qf01 = make_uint4(0u, 0u, 0u, 0u);
             uint4 qf10 = make_uint4(0u, 0u, 0u, 0u);
@@ -4685,11 +4683,7 @@ __device__ __forceinline__ void hix2_qsa_prefill_bm16_rdna2_p1(
             const uint32_t d8_vp = t_vp & 31u;
             const uint32_t ka0 = 2u * m_vp;
             const uint32_t kb0 = ka0 + 1u;
-#if defined(HIX2_RDNA1)
-            const uint32_t use_kv_slc_v = 1u;
-#else
-            const uint32_t use_kv_slc_v = (gridDim.x <= 1u) ? 1u : 0u;
-#endif
+            const uint32_t use_kv_slc_v = (hix2_kir::kTargetArch.l3_infinity_cache_mb == 0 || gridDim.x <= 1u) ? 1u : 0u;
             G_CPTR(uint8_t) kv_bytes_v = reinterpret_cast<G_CPTR(uint8_t)>(pm.kv_pool_va);
             if (ka0 < tile_n) {
                 G_CPTR(uint4) vp0 = reinterpret_cast<G_CPTR(uint4)>(
@@ -4791,11 +4785,7 @@ __device__ __forceinline__ void hix2_qsa_prefill_bm16_rdna2_p1(
             const uint32_t half16_p = kg_p & 1u;
             const uint32_t rr_p = slot_p * 2u + half16_p;
             G_CPTR(uint8_t) kv_bytes = reinterpret_cast<G_CPTR(uint8_t)>(pm.kv_pool_va);
-#if defined(HIX2_RDNA1)
-            const uint32_t use_kv_slc_v = 1u;
-#else
-            const uint32_t use_kv_slc_v = (gridDim.x <= 1u) ? 1u : 0u;
-#endif
+            const uint32_t use_kv_slc_v = (hix2_kir::kTargetArch.l3_infinity_cache_mb == 0 || gridDim.x <= 1u) ? 1u : 0u;
             uint4 va = va_pref_f16;
             uint4 vb = vb_pref_f16;
             #pragma nounroll

@@ -4,6 +4,7 @@ const abi = @import("abi");
 const util = @import("util");
 const hal = @import("../../hal/hal.zig");
 const pack_qwen4 = @import("pack.zig");
+const pack_gguf = @import("pack_gguf.zig");
 const pack_qwen4_test = @import("pack_test.zig");
 const tokenizer_mod = @import("../../loader/tokenizer.zig");
 const io_uring_http = @import("../../server/io_uring_http.zig");
@@ -1165,6 +1166,81 @@ pub fn runTestQwen4E2E(
                 .{ qs.stats.total_lookups, qs.stats.total_misses },
             );
         }
+    }
+
+    // 11. Qwen4 GGUF MoE Expert Offload Parity (GGMLBLB1 paged H2D/VRAM)
+    {
+        const tmp_gguf_dir = try util.common.createPrivateTmpDir(allocator, "/tmp/hix2_qwen4_gguf_e2e");
+        defer {
+            pack_gguf.cleanupTestTmpDir(allocator, tmp_gguf_dir);
+            allocator.free(tmp_gguf_dir);
+        }
+        try pack_gguf.buildSyntheticQwen4GgufE2eShards(allocator, tmp_gguf_dir);
+        const gguf_pack_path = try std.fmt.allocPrint(allocator, "{s}/model.hix2pack", .{tmp_gguf_dir});
+        defer allocator.free(gguf_pack_path);
+
+        var pack_sink: [4096]u8 = undefined;
+        var pack_fw = std.Io.Writer.fixed(&pack_sink);
+        _ = try pack_gguf.packQwen4GgufCheckpointAtomicOpts(allocator, tmp_gguf_dir, gguf_pack_path, false, &pack_fw);
+
+        var p_g0: [32]u32 = undefined;
+        var p_g1: [32]u32 = undefined;
+        for (0..32) |i| {
+            p_g0[i] = @intCast(2 + (i * 5 + 3) % 28);
+            p_g1[i] = @intCast(2 + (i * 11 + 17) % 28);
+        }
+
+        const ref_g = blk: {
+            var eng_ref = try Qwen4Engine.initFromPack(allocator, io, device, q, sig, hsaco_dir, mem_kind, gguf_pack_path, .{
+                .max_seq_len = 128,
+                .max_chunk = 32,
+                .max_active_seqs = 1,
+                .served_model_name = "qwen4-gguf-e2e-ref",
+                .ple_storage = .ram,
+                .kv_blocks_per_layer = 24,
+            });
+            defer eng_ref.deinit();
+            const g0 = try runQwen4PromptAndCollect(allocator, eng_ref, &p_g0, 4);
+            errdefer allocator.free(g0);
+            const g1 = try runQwen4PromptAndCollect(allocator, eng_ref, &p_g1, 4);
+            break :blk .{ g0, g1 };
+        };
+        defer allocator.free(ref_g[0]);
+        defer allocator.free(ref_g[1]);
+
+        var eng_off = try Qwen4Engine.initFromPack(allocator, io, device, q, sig, hsaco_dir, mem_kind, gguf_pack_path, .{
+            .max_seq_len = 128,
+            .max_chunk = 32,
+            .max_active_seqs = 1,
+            .served_model_name = "qwen4-gguf-e2e-offload",
+            .ple_storage = .ram,
+            .moe_offload_vram_slots_per_layer = 4,
+            .moe_offload_ram_slots_per_layer = 8,
+            .moe_lookahead = true,
+            .kv_blocks_per_layer = 24,
+        });
+        defer eng_off.deinit();
+
+        const off_g0 = try runQwen4PromptAndCollect(allocator, eng_off, &p_g0, 4);
+        defer allocator.free(off_g0);
+        const off_g1 = try runQwen4PromptAndCollect(allocator, eng_off, &p_g1, 4);
+        defer allocator.free(off_g1);
+        const off_g0_2 = try runQwen4PromptAndCollect(allocator, eng_off, &p_g0, 4);
+        defer allocator.free(off_g0_2);
+
+        const ep_g = eng_off.w.expert_pager.?.snapshotStats();
+        const ep_slots = eng_off.w.expert_pager.?.layerVramSlots(0);
+        if (ep_g.misses_h2d == 0 or ep_g.evictions_clean == 0) {
+            try out.print("[FAIL] qwen4_gguf_moe_offload: slots={d} hits={d} demand={d} misses={d} evict={d}\n", .{ ep_slots, ep_g.hits_vram, ep_g.demand_misses, ep_g.misses_h2d, ep_g.evictions_clean });
+            return error.VerificationFailed;
+        }
+        if (!std.mem.eql(u32, ref_g[0], off_g0) or !std.mem.eql(u32, ref_g[1], off_g1) or !std.mem.eql(u32, ref_g[0], off_g0_2)) {
+            try out.print("[FAIL] qwen4_gguf_moe_offload: parity mismatch ref0={any} off0={any} off0_2={any} ref1={any} off1={any}\n", .{
+                ref_g[0], off_g0, off_g0_2, ref_g[1], off_g1,
+            });
+            return error.VerificationFailed;
+        }
+        try out.print("[PASS] qwen4_gguf_moe_offload (misses={d}, evict={d}, exact=true)\n", .{ ep_g.misses_h2d, ep_g.evictions_clean });
     }
     try out.flush();
 }

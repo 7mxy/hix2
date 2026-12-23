@@ -1946,14 +1946,14 @@ __device__ __forceinline__ void hix2_qwen4_gdn_chunk_scan_impl(Hix2Qwen4GdnChunk
         float s_init[16][128];
         struct {
             union {
-                uint32_t s_w_h2[BT][76];
-                uint16_t s_kend_h[BT][152];
+                uint32_t s_w_h2[BT][BT == 16u ? 68u : 76u];
+                uint16_t s_kend_h[BT][BT == 16u ? 136u : 152u];
             };
-            uint32_t s_qeff_h2[BT][76];
+            uint32_t s_qeff_h2[BT][BT == 16u ? 68u : 76u];
         };
     };
     alignas(16) __shared__ ScanSmem smem;
-    alignas(16) __shared__ uint32_t s_state_h2[16][72];
+    alignas(16) __shared__ uint32_t s_state_h2[16][BT == 16u ? 68u : 72u];
     alignas(16) __shared__ float s_uv_t[16][BT + 4u];
     alignas(16) __shared__ float s_oi[BT][20];
     alignas(16) __shared__ float s_ksc[BT];
@@ -2533,12 +2533,12 @@ __device__ __forceinline__ void hix2_qwen4_gdn_chunk_scan_impl(Hix2Qwen4GdnChunk
     }
 }
 
-extern "C" __global__ __launch_bounds__(128)
+extern "C" __global__ __launch_bounds__(128) __attribute__((amdgpu_waves_per_eu(6, 8)))
 void hix2_qwen4_gdn_chunk_scan_16_f32(Hix2Qwen4GdnChunkScanArgs args) {
     hix2_qwen4_gdn_chunk_scan_impl<16u, false>(args);
 }
 
-extern "C" __global__ __launch_bounds__(128)
+extern "C" __global__ __launch_bounds__(128) __attribute__((amdgpu_waves_per_eu(6, 8)))
 void hix2_qwen4_gdn_chunk_scan_16_nt_f32(Hix2Qwen4GdnChunkScanArgs args) {
     hix2_qwen4_gdn_chunk_scan_impl<16u, true>(args);
 }

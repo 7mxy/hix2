@@ -34,9 +34,9 @@ void hix2_fitq_t2_gemv_a8(Hix2FitqGemvA8Args args) {
     hix2_kir::fitq_gemv_a8_impl<HIX2_FITQ_CODE_T2, 1u>(args);
 }
 
-extern "C" __global__ __launch_bounds__(128, 4)
+extern "C" __global__ __launch_bounds__(256, 4)
 void hix2_fitq_t2_gemv_a8_cta_sk4(Hix2FitqGemvA8Args args) {
-    hix2_kir::fitq_gemv_a8_impl<HIX2_FITQ_CODE_T2, 2u>(args);
+    hix2_kir::fitq_gemv_a8_impl<HIX2_FITQ_CODE_T2, 4u>(args);
 }
 
 extern "C" __global__ __launch_bounds__(64, 4)
@@ -44,9 +44,9 @@ void hix2_fitq_t2_gemv_a8_grouped(Hix2FitqGemvA8GroupedArgs args) {
     hix2_kir::fitq_gemv_a8_grouped_impl<HIX2_FITQ_CODE_T2, 1u>(args);
 }
 
-extern "C" __global__ __launch_bounds__(128, 4)
+extern "C" __global__ __launch_bounds__(256, 2)
 void hix2_fitq_t2_gemv_a8_cta_sk4_grouped(Hix2FitqGemvA8GroupedArgs args) {
-    hix2_kir::fitq_gemv_a8_grouped_impl<HIX2_FITQ_CODE_T2, 2u>(args);
+    hix2_kir::fitq_gemv_a8_grouped_impl<HIX2_FITQ_CODE_T2, 4u>(args);
 }
 
 extern "C" __global__ __launch_bounds__(128, 2)
@@ -69,14 +69,24 @@ void hix2_fitq_t2_gemm_a8_bm16_splitk(Hix2FitqGemmA8Args args) {
     hix2_kir::fitq_gemm_a8_impl<HIX2_FITQ_CODE_T2, true, 16u>(args);
 }
 
+extern "C" __global__ __launch_bounds__(256, 2)
+void hix2_fitq_t2_gemm_a8_bm64(Hix2FitqGemmA8Args args) {
+    hix2_kir::fitq_gemm_a8_impl<HIX2_FITQ_CODE_T2, false, 64u>(args);
+}
+
+extern "C" __global__ __launch_bounds__(256, 2)
+void hix2_fitq_t2_gemm_a8_bm64_splitk(Hix2FitqGemmA8Args args) {
+    hix2_kir::fitq_gemm_a8_impl<HIX2_FITQ_CODE_T2, true, 64u>(args);
+}
+
 extern "C" __global__ __launch_bounds__(64, 8)
 void hix2_fitq_t2p5_gemv_a8(Hix2FitqGemvA8Args args) {
     hix2_kir::fitq_gemv_a8_impl<HIX2_FITQ_CODE_T2P5, 1u>(args);
 }
 
-extern "C" __global__ __launch_bounds__(128, 4)
+extern "C" __global__ __launch_bounds__(256, 4)
 void hix2_fitq_t2p5_gemv_a8_cta_sk4(Hix2FitqGemvA8Args args) {
-    hix2_kir::fitq_gemv_a8_impl<HIX2_FITQ_CODE_T2P5, 2u>(args);
+    hix2_kir::fitq_gemv_a8_impl<HIX2_FITQ_CODE_T2P5, 4u>(args);
 }
 
 extern "C" __global__ __launch_bounds__(64, 4)
@@ -84,9 +94,9 @@ void hix2_fitq_t2p5_gemv_a8_grouped(Hix2FitqGemvA8GroupedArgs args) {
     hix2_kir::fitq_gemv_a8_grouped_impl<HIX2_FITQ_CODE_T2P5, 1u>(args);
 }
 
-extern "C" __global__ __launch_bounds__(128, 4)
+extern "C" __global__ __launch_bounds__(256, 2)
 void hix2_fitq_t2p5_gemv_a8_cta_sk4_grouped(Hix2FitqGemvA8GroupedArgs args) {
-    hix2_kir::fitq_gemv_a8_grouped_impl<HIX2_FITQ_CODE_T2P5, 2u>(args);
+    hix2_kir::fitq_gemv_a8_grouped_impl<HIX2_FITQ_CODE_T2P5, 4u>(args);
 }
 
 extern "C" __global__ __launch_bounds__(128, 2)
@@ -109,14 +119,24 @@ void hix2_fitq_t2p5_gemm_a8_bm16_splitk(Hix2FitqGemmA8Args args) {
     hix2_kir::fitq_gemm_a8_impl<HIX2_FITQ_CODE_T2P5, true, 16u>(args);
 }
 
+extern "C" __global__ __launch_bounds__(256, 2)
+void hix2_fitq_t2p5_gemm_a8_bm64(Hix2FitqGemmA8Args args) {
+    hix2_kir::fitq_gemm_a8_impl<HIX2_FITQ_CODE_T2P5, false, 64u>(args);
+}
+
+extern "C" __global__ __launch_bounds__(256, 2)
+void hix2_fitq_t2p5_gemm_a8_bm64_splitk(Hix2FitqGemmA8Args args) {
+    hix2_kir::fitq_gemm_a8_impl<HIX2_FITQ_CODE_T2P5, true, 64u>(args);
+}
+
 extern "C" __global__ __launch_bounds__(64, 8)
 void hix2_fitq_t3_gemv_a8(Hix2FitqGemvA8Args args) {
     hix2_kir::fitq_gemv_a8_impl<HIX2_FITQ_CODE_T3, 1u>(args);
 }
 
-extern "C" __global__ __launch_bounds__(128, 4)
+extern "C" __global__ __launch_bounds__(256, 4)
 void hix2_fitq_t3_gemv_a8_cta_sk4(Hix2FitqGemvA8Args args) {
-    hix2_kir::fitq_gemv_a8_impl<HIX2_FITQ_CODE_T3, 2u>(args);
+    hix2_kir::fitq_gemv_a8_impl<HIX2_FITQ_CODE_T3, 4u>(args);
 }
 
 extern "C" __global__ __launch_bounds__(64, 4)
@@ -124,9 +144,9 @@ void hix2_fitq_t3_gemv_a8_grouped(Hix2FitqGemvA8GroupedArgs args) {
     hix2_kir::fitq_gemv_a8_grouped_impl<HIX2_FITQ_CODE_T3, 1u>(args);
 }
 
-extern "C" __global__ __launch_bounds__(128, 4)
+extern "C" __global__ __launch_bounds__(256, 2)
 void hix2_fitq_t3_gemv_a8_cta_sk4_grouped(Hix2FitqGemvA8GroupedArgs args) {
-    hix2_kir::fitq_gemv_a8_grouped_impl<HIX2_FITQ_CODE_T3, 2u>(args);
+    hix2_kir::fitq_gemv_a8_grouped_impl<HIX2_FITQ_CODE_T3, 4u>(args);
 }
 
 extern "C" __global__ __launch_bounds__(128, 2)
@@ -149,14 +169,24 @@ void hix2_fitq_t3_gemm_a8_bm16_splitk(Hix2FitqGemmA8Args args) {
     hix2_kir::fitq_gemm_a8_impl<HIX2_FITQ_CODE_T3, true, 16u>(args);
 }
 
+extern "C" __global__ __launch_bounds__(256, 2)
+void hix2_fitq_t3_gemm_a8_bm64(Hix2FitqGemmA8Args args) {
+    hix2_kir::fitq_gemm_a8_impl<HIX2_FITQ_CODE_T3, false, 64u>(args);
+}
+
+extern "C" __global__ __launch_bounds__(256, 2)
+void hix2_fitq_t3_gemm_a8_bm64_splitk(Hix2FitqGemmA8Args args) {
+    hix2_kir::fitq_gemm_a8_impl<HIX2_FITQ_CODE_T3, true, 64u>(args);
+}
+
 extern "C" __global__ __launch_bounds__(64, 8)
 void hix2_fitq_t3p5_gemv_a8(Hix2FitqGemvA8Args args) {
     hix2_kir::fitq_gemv_a8_impl<HIX2_FITQ_CODE_T3P5, 1u>(args);
 }
 
-extern "C" __global__ __launch_bounds__(128, 4)
+extern "C" __global__ __launch_bounds__(256, 4)
 void hix2_fitq_t3p5_gemv_a8_cta_sk4(Hix2FitqGemvA8Args args) {
-    hix2_kir::fitq_gemv_a8_impl<HIX2_FITQ_CODE_T3P5, 2u>(args);
+    hix2_kir::fitq_gemv_a8_impl<HIX2_FITQ_CODE_T3P5, 4u>(args);
 }
 
 extern "C" __global__ __launch_bounds__(64, 4)
@@ -164,9 +194,9 @@ void hix2_fitq_t3p5_gemv_a8_grouped(Hix2FitqGemvA8GroupedArgs args) {
     hix2_kir::fitq_gemv_a8_grouped_impl<HIX2_FITQ_CODE_T3P5, 1u>(args);
 }
 
-extern "C" __global__ __launch_bounds__(128, 4)
+extern "C" __global__ __launch_bounds__(256, 2)
 void hix2_fitq_t3p5_gemv_a8_cta_sk4_grouped(Hix2FitqGemvA8GroupedArgs args) {
-    hix2_kir::fitq_gemv_a8_grouped_impl<HIX2_FITQ_CODE_T3P5, 2u>(args);
+    hix2_kir::fitq_gemv_a8_grouped_impl<HIX2_FITQ_CODE_T3P5, 4u>(args);
 }
 
 extern "C" __global__ __launch_bounds__(128, 2)
@@ -189,14 +219,24 @@ void hix2_fitq_t3p5_gemm_a8_bm16_splitk(Hix2FitqGemmA8Args args) {
     hix2_kir::fitq_gemm_a8_impl<HIX2_FITQ_CODE_T3P5, true, 16u>(args);
 }
 
+extern "C" __global__ __launch_bounds__(256, 2)
+void hix2_fitq_t3p5_gemm_a8_bm64(Hix2FitqGemmA8Args args) {
+    hix2_kir::fitq_gemm_a8_impl<HIX2_FITQ_CODE_T3P5, false, 64u>(args);
+}
+
+extern "C" __global__ __launch_bounds__(256, 2)
+void hix2_fitq_t3p5_gemm_a8_bm64_splitk(Hix2FitqGemmA8Args args) {
+    hix2_kir::fitq_gemm_a8_impl<HIX2_FITQ_CODE_T3P5, true, 64u>(args);
+}
+
 extern "C" __global__ __launch_bounds__(64, 8)
 void hix2_fitq_t4_gemv_a8(Hix2FitqGemvA8Args args) {
     hix2_kir::fitq_gemv_a8_impl<HIX2_FITQ_CODE_T4, 1u>(args);
 }
 
-extern "C" __global__ __launch_bounds__(128, 4)
+extern "C" __global__ __launch_bounds__(256, 4)
 void hix2_fitq_t4_gemv_a8_cta_sk4(Hix2FitqGemvA8Args args) {
-    hix2_kir::fitq_gemv_a8_impl<HIX2_FITQ_CODE_T4, 2u>(args);
+    hix2_kir::fitq_gemv_a8_impl<HIX2_FITQ_CODE_T4, 4u>(args);
 }
 
 extern "C" __global__ __launch_bounds__(64, 4)
@@ -204,9 +244,9 @@ void hix2_fitq_t4_gemv_a8_grouped(Hix2FitqGemvA8GroupedArgs args) {
     hix2_kir::fitq_gemv_a8_grouped_impl<HIX2_FITQ_CODE_T4, 1u>(args);
 }
 
-extern "C" __global__ __launch_bounds__(128, 4)
+extern "C" __global__ __launch_bounds__(256, 2)
 void hix2_fitq_t4_gemv_a8_cta_sk4_grouped(Hix2FitqGemvA8GroupedArgs args) {
-    hix2_kir::fitq_gemv_a8_grouped_impl<HIX2_FITQ_CODE_T4, 2u>(args);
+    hix2_kir::fitq_gemv_a8_grouped_impl<HIX2_FITQ_CODE_T4, 4u>(args);
 }
 
 extern "C" __global__ __launch_bounds__(128, 2)
@@ -229,14 +269,24 @@ void hix2_fitq_t4_gemm_a8_bm16_splitk(Hix2FitqGemmA8Args args) {
     hix2_kir::fitq_gemm_a8_impl<HIX2_FITQ_CODE_T4, true, 16u>(args);
 }
 
+extern "C" __global__ __launch_bounds__(256, 2)
+void hix2_fitq_t4_gemm_a8_bm64(Hix2FitqGemmA8Args args) {
+    hix2_kir::fitq_gemm_a8_impl<HIX2_FITQ_CODE_T4, false, 64u>(args);
+}
+
+extern "C" __global__ __launch_bounds__(256, 2)
+void hix2_fitq_t4_gemm_a8_bm64_splitk(Hix2FitqGemmA8Args args) {
+    hix2_kir::fitq_gemm_a8_impl<HIX2_FITQ_CODE_T4, true, 64u>(args);
+}
+
 extern "C" __global__ __launch_bounds__(64, 8)
 void hix2_fitq_t5_gemv_a8(Hix2FitqGemvA8Args args) {
     hix2_kir::fitq_gemv_a8_impl<HIX2_FITQ_CODE_T5, 1u>(args);
 }
 
-extern "C" __global__ __launch_bounds__(128, 4)
+extern "C" __global__ __launch_bounds__(256, 4)
 void hix2_fitq_t5_gemv_a8_cta_sk4(Hix2FitqGemvA8Args args) {
-    hix2_kir::fitq_gemv_a8_impl<HIX2_FITQ_CODE_T5, 2u>(args);
+    hix2_kir::fitq_gemv_a8_impl<HIX2_FITQ_CODE_T5, 4u>(args);
 }
 
 extern "C" __global__ __launch_bounds__(64, 4)
@@ -244,9 +294,9 @@ void hix2_fitq_t5_gemv_a8_grouped(Hix2FitqGemvA8GroupedArgs args) {
     hix2_kir::fitq_gemv_a8_grouped_impl<HIX2_FITQ_CODE_T5, 1u>(args);
 }
 
-extern "C" __global__ __launch_bounds__(128, 4)
+extern "C" __global__ __launch_bounds__(256, 2)
 void hix2_fitq_t5_gemv_a8_cta_sk4_grouped(Hix2FitqGemvA8GroupedArgs args) {
-    hix2_kir::fitq_gemv_a8_grouped_impl<HIX2_FITQ_CODE_T5, 2u>(args);
+    hix2_kir::fitq_gemv_a8_grouped_impl<HIX2_FITQ_CODE_T5, 4u>(args);
 }
 
 extern "C" __global__ __launch_bounds__(128, 2)
@@ -269,14 +319,24 @@ void hix2_fitq_t5_gemm_a8_bm16_splitk(Hix2FitqGemmA8Args args) {
     hix2_kir::fitq_gemm_a8_impl<HIX2_FITQ_CODE_T5, true, 16u>(args);
 }
 
+extern "C" __global__ __launch_bounds__(256, 2)
+void hix2_fitq_t5_gemm_a8_bm64(Hix2FitqGemmA8Args args) {
+    hix2_kir::fitq_gemm_a8_impl<HIX2_FITQ_CODE_T5, false, 64u>(args);
+}
+
+extern "C" __global__ __launch_bounds__(256, 2)
+void hix2_fitq_t5_gemm_a8_bm64_splitk(Hix2FitqGemmA8Args args) {
+    hix2_kir::fitq_gemm_a8_impl<HIX2_FITQ_CODE_T5, true, 64u>(args);
+}
+
 extern "C" __global__ __launch_bounds__(64, 8)
 void hix2_fitq_t6_gemv_a8(Hix2FitqGemvA8Args args) {
     hix2_kir::fitq_gemv_a8_impl<HIX2_FITQ_CODE_T6, 1u>(args);
 }
 
-extern "C" __global__ __launch_bounds__(128, 4)
+extern "C" __global__ __launch_bounds__(256, 4)
 void hix2_fitq_t6_gemv_a8_cta_sk4(Hix2FitqGemvA8Args args) {
-    hix2_kir::fitq_gemv_a8_impl<HIX2_FITQ_CODE_T6, 2u>(args);
+    hix2_kir::fitq_gemv_a8_impl<HIX2_FITQ_CODE_T6, 4u>(args);
 }
 
 extern "C" __global__ __launch_bounds__(64, 4)
@@ -284,9 +344,9 @@ void hix2_fitq_t6_gemv_a8_grouped(Hix2FitqGemvA8GroupedArgs args) {
     hix2_kir::fitq_gemv_a8_grouped_impl<HIX2_FITQ_CODE_T6, 1u>(args);
 }
 
-extern "C" __global__ __launch_bounds__(128, 4)
+extern "C" __global__ __launch_bounds__(256, 2)
 void hix2_fitq_t6_gemv_a8_cta_sk4_grouped(Hix2FitqGemvA8GroupedArgs args) {
-    hix2_kir::fitq_gemv_a8_grouped_impl<HIX2_FITQ_CODE_T6, 2u>(args);
+    hix2_kir::fitq_gemv_a8_grouped_impl<HIX2_FITQ_CODE_T6, 4u>(args);
 }
 
 extern "C" __global__ __launch_bounds__(128, 2)
@@ -309,14 +369,24 @@ void hix2_fitq_t6_gemm_a8_bm16_splitk(Hix2FitqGemmA8Args args) {
     hix2_kir::fitq_gemm_a8_impl<HIX2_FITQ_CODE_T6, true, 16u>(args);
 }
 
+extern "C" __global__ __launch_bounds__(256, 2)
+void hix2_fitq_t6_gemm_a8_bm64(Hix2FitqGemmA8Args args) {
+    hix2_kir::fitq_gemm_a8_impl<HIX2_FITQ_CODE_T6, false, 64u>(args);
+}
+
+extern "C" __global__ __launch_bounds__(256, 2)
+void hix2_fitq_t6_gemm_a8_bm64_splitk(Hix2FitqGemmA8Args args) {
+    hix2_kir::fitq_gemm_a8_impl<HIX2_FITQ_CODE_T6, true, 64u>(args);
+}
+
 extern "C" __global__ __launch_bounds__(64, 8)
 void hix2_fitq_plain8_gemv_a8(Hix2FitqGemvA8Args args) {
     hix2_kir::fitq_gemv_a8_impl<HIX2_FITQ_CODE_PLAIN8, 1u>(args);
 }
 
-extern "C" __global__ __launch_bounds__(128, 4)
+extern "C" __global__ __launch_bounds__(256, 4)
 void hix2_fitq_plain8_gemv_a8_cta_sk4(Hix2FitqGemvA8Args args) {
-    hix2_kir::fitq_gemv_a8_impl<HIX2_FITQ_CODE_PLAIN8, 2u>(args);
+    hix2_kir::fitq_gemv_a8_impl<HIX2_FITQ_CODE_PLAIN8, 4u>(args);
 }
 
 extern "C" __global__ __launch_bounds__(64, 4)
@@ -324,9 +394,9 @@ void hix2_fitq_plain8_gemv_a8_grouped(Hix2FitqGemvA8GroupedArgs args) {
     hix2_kir::fitq_gemv_a8_grouped_impl<HIX2_FITQ_CODE_PLAIN8, 1u>(args);
 }
 
-extern "C" __global__ __launch_bounds__(128, 4)
+extern "C" __global__ __launch_bounds__(256, 2)
 void hix2_fitq_plain8_gemv_a8_cta_sk4_grouped(Hix2FitqGemvA8GroupedArgs args) {
-    hix2_kir::fitq_gemv_a8_grouped_impl<HIX2_FITQ_CODE_PLAIN8, 2u>(args);
+    hix2_kir::fitq_gemv_a8_grouped_impl<HIX2_FITQ_CODE_PLAIN8, 4u>(args);
 }
 
 extern "C" __global__ __launch_bounds__(128, 2)
@@ -347,5 +417,15 @@ void hix2_fitq_plain8_gemm_a8_bm16(Hix2FitqGemmA8Args args) {
 extern "C" __global__ __launch_bounds__(128, 2)
 void hix2_fitq_plain8_gemm_a8_bm16_splitk(Hix2FitqGemmA8Args args) {
     hix2_kir::fitq_gemm_a8_impl<HIX2_FITQ_CODE_PLAIN8, true, 16u>(args);
+}
+
+extern "C" __global__ __launch_bounds__(256, 2)
+void hix2_fitq_plain8_gemm_a8_bm64(Hix2FitqGemmA8Args args) {
+    hix2_kir::fitq_gemm_a8_impl<HIX2_FITQ_CODE_PLAIN8, false, 64u>(args);
+}
+
+extern "C" __global__ __launch_bounds__(256, 2)
+void hix2_fitq_plain8_gemm_a8_bm64_splitk(Hix2FitqGemmA8Args args) {
+    hix2_kir::fitq_gemm_a8_impl<HIX2_FITQ_CODE_PLAIN8, true, 64u>(args);
 }
 

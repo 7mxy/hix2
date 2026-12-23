@@ -453,7 +453,7 @@ pub fn submitGgmlQuantA8(
     try self.device.submitKernelEx(rk.q, rk.k.ggml.quant_a8, .{ qx, n_rows, 1 }, .{ 256, 1, 1 }, 0, std.mem.asBytes(&args), null, opts);
 }
 
-const GgmlMoeMatmulMode = enum { routed_gemv, grouped_gemv, sorted_gemm, sorted_gemm_bm16 };
+const GgmlMoeMatmulMode = enum { routed_gemv, grouped_gemv, sorted_gemm, sorted_gemm_bm16, sorted_gemm_bm64 };
 
 fn submitGgmlMoeMatmul(
     self: anytype,
@@ -502,7 +502,7 @@ fn submitGgmlMoeMatmul(
                 rk.q,
                 if (use_sk4) kk.gemv_a8_cta_sk4 else kk.gemv_a8,
                 .{ g_r, pairs, 1 },
-                .{ if (use_sk4) @as(u32, 128) else 64, 1, 1 },
+                .{ if (use_sk4) @as(u32, 256) else 64, 1, 1 },
                 0,
                 std.mem.asBytes(&args),
                 null,
@@ -527,15 +527,16 @@ fn submitGgmlMoeMatmul(
                 rk.q,
                 if (use_sk4) kk.gemv_a8_cta_sk4_grouped else kk.gemv_a8_grouped,
                 .{ g_r, pairs, 1 },
-                .{ if (use_sk4) @as(u32, 128) else 64, 1, 1 },
+                .{ if (use_sk4) @as(u32, 256) else 64, 1, 1 },
                 0,
                 std.mem.asBytes(&args),
                 null,
                 opts,
             );
         },
-        .sorted_gemm, .sorted_gemm_bm16 => {
+        .sorted_gemm, .sorted_gemm_bm16, .sorted_gemm_bm64 => {
             const is_bm16 = (mode == .sorted_gemm_bm16);
+            const is_bm64 = (mode == .sorted_gemm_bm64);
             const args = abi.Hix2GgmlGemmA8Args{
                 .x_i8_va = x_i8_va,
                 .x_sc_va = x_sc_va,
@@ -554,9 +555,9 @@ fn submitGgmlMoeMatmul(
             };
             try self.device.submitKernelEx(
                 rk.q,
-                if (is_bm16) kk.gemm_a8_bm16 else kk.gemm_a8,
+                if (is_bm16) kk.gemm_a8_bm16 else if (is_bm64) kk.gemm_a8_bm64 else kk.gemm_a8,
                 .{ moe_grid_x, if (is_bm16) (r_total + 127) / 128 else g_r, 1 },
-                .{ 128, 1, 1 },
+                .{ if (is_bm64) @as(u32, 256) else 128, 1, 1 },
                 0,
                 std.mem.asBytes(&args),
                 null,
@@ -650,7 +651,7 @@ fn submitFitqMoeMatmul(
                     rk.q,
                     if (use_sk4) fk.gemv_a8_cta_sk4 else fk.gemv_a8,
                     .{ g_r, pairs, 1 },
-                    .{ if (use_sk4) @as(u32, 128) else 64, 1, 1 },
+                    .{ if (use_sk4) @as(u32, 256) else 64, 1, 1 },
                     0,
                     std.mem.asBytes(&args),
                     null,
@@ -675,15 +676,16 @@ fn submitFitqMoeMatmul(
                     rk.q,
                     if (use_sk4) fk.gemv_a8_cta_sk4_grouped else fk.gemv_a8_grouped,
                     .{ g_r, pairs, 1 },
-                    .{ if (use_sk4) @as(u32, 128) else 64, 1, 1 },
+                    .{ if (use_sk4) @as(u32, 256) else 64, 1, 1 },
                     0,
                     std.mem.asBytes(&args),
                     null,
                     launch_opts,
                 );
             },
-            .sorted_gemm, .sorted_gemm_bm16 => {
+            .sorted_gemm, .sorted_gemm_bm16, .sorted_gemm_bm64 => {
                 const is_bm16 = (mode == .sorted_gemm_bm16);
+                const is_bm64 = (mode == .sorted_gemm_bm64);
                 const args = abi.Hix2FitqGemmA8Args{
                     .x_i8_va = x_i8_va,
                     .x_sc_va = x_sc_va,
@@ -702,9 +704,9 @@ fn submitFitqMoeMatmul(
                 };
                 try self.device.submitKernelEx(
                     rk.q,
-                    if (is_bm16) fk.gemm_a8_bm16 else fk.gemm_a8,
+                    if (is_bm16) fk.gemm_a8_bm16 else if (is_bm64) fk.gemm_a8_bm64 else fk.gemm_a8,
                     .{ moe_grid_x, if (is_bm16) (fd0.r_total + 127) / 128 else g_r, 1 },
-                    .{ 128, 1, 1 },
+                    .{ if (is_bm64) @as(u32, 256) else 128, 1, 1 },
                     0,
                     std.mem.asBytes(&args),
                     null,
@@ -942,7 +944,7 @@ pub fn submitV5DenseMatmulGroup(
                     rk.q,
                     if (use_sk4) kk.gemv_a8_cta_sk4 else kk.gemv_a8,
                     .{ g_r, m_tokens, 1 },
-                    .{ if (use_sk4) @as(u32, 128) else 64, 1, 1 },
+                    .{ if (use_sk4) @as(u32, 256) else 64, 1, 1 },
                     0,
                     std.mem.asBytes(&dv_args),
                     null,
@@ -954,10 +956,14 @@ pub fn submitV5DenseMatmulGroup(
                 sk_is_ggml[i] = true;
                 if (sk > 1) any_splitk = true;
                 const is_bm16 = (m_tokens <= 16);
-                const gx: u32 = if (is_bm16) 1 else (m_tokens + 31) / 32;
+                const is_bm64 = (m_tokens > 32);
+                const gx: u32 = if (is_bm16) 1 else if (is_bm64) (m_tokens + 63) / 64 else (m_tokens + 31) / 32;
                 const gy: u32 = if (is_bm16) (gd0.r_total + 127) / 128 else g_r;
+                const nt: u32 = if (is_bm64) 256 else 128;
                 const kern = if (is_bm16)
                     (if (sk > 1) kk.gemm_a8_bm16_splitk else kk.gemm_a8_bm16)
+                else if (is_bm64)
+                    (if (sk > 1) kk.gemm_a8_bm64_splitk else kk.gemm_a8_bm64)
                 else
                     (if (sk > 1) kk.gemm_a8_splitk else kk.gemm_a8);
                 const mm_args = abi.Hix2GgmlGemmA8Args{
@@ -980,7 +986,7 @@ pub fn submitV5DenseMatmulGroup(
                     rk.q,
                     kern,
                     .{ gx, gy, if (sk > 1) sk else 1 },
-                    .{ 128, 1, 1 },
+                    .{ nt, 1, 1 },
                     0,
                     std.mem.asBytes(&mm_args),
                     null,
@@ -1014,7 +1020,7 @@ pub fn submitV5DenseMatmulGroup(
                     rk.q,
                     if (use_sk4) fk.gemv_a8_cta_sk4 else fk.gemv_a8,
                     .{ g_r, m_tokens, 1 },
-                    .{ if (use_sk4) @as(u32, 128) else 64, 1, 1 },
+                    .{ if (use_sk4) @as(u32, 256) else 64, 1, 1 },
                     0,
                     std.mem.asBytes(&dv_args),
                     null,
@@ -1026,10 +1032,14 @@ pub fn submitV5DenseMatmulGroup(
                 sk_is_fitq[i] = true;
                 if (sk > 1) any_splitk = true;
                 const is_bm16 = (m_tokens <= 16);
-                const gx: u32 = if (is_bm16) 1 else (m_tokens + 31) / 32;
+                const is_bm64 = (m_tokens > 32);
+                const gx: u32 = if (is_bm16) 1 else if (is_bm64) (m_tokens + 63) / 64 else (m_tokens + 31) / 32;
                 const gy: u32 = if (is_bm16) (fd0.r_total + 127) / 128 else g_r;
+                const nt: u32 = if (is_bm64) 256 else 128;
                 const kern = if (is_bm16)
                     (if (sk > 1) fk.gemm_a8_bm16_splitk else fk.gemm_a8_bm16)
+                else if (is_bm64)
+                    (if (sk > 1) fk.gemm_a8_bm64_splitk else fk.gemm_a8_bm64)
                 else
                     (if (sk > 1) fk.gemm_a8_splitk else fk.gemm_a8);
                 const mm_args = abi.Hix2FitqGemmA8Args{
@@ -1052,7 +1062,7 @@ pub fn submitV5DenseMatmulGroup(
                     rk.q,
                     kern,
                     .{ gx, gy, if (sk > 1) sk else 1 },
-                    .{ 128, 1, 1 },
+                    .{ nt, 1, 1 },
                     0,
                     std.mem.asBytes(&mm_args),
                     null,
@@ -1953,7 +1963,8 @@ fn canDeferW2Unrot(
     top_k: u32,
 ) bool {
     return w > 1 and !need_sub_batches and rk.w.sh.moe_ep and
-        lw.moe.w2.isV6() and lw.moe.w2.desc0.rot_out == 128 and
+        !lw.moe.w2.isFitq() and !lw.moe.w2.isGgml() and
+        lw.moe.w2.desc0.rot_out == 128 and
         (H & 127) == 0 and top_k <= 16;
 }
 
@@ -2108,7 +2119,7 @@ pub fn submitRoutedMoeWave(
             }
             try maybeAdvanceShared(self, rk, sh_state, lw.moe, m_tokens);
         } else {
-            const tile_bm: u32 = if (is_fitq_moe) (if (pairs <= n_exp * 12) 16 else 32) else if (pairs <= n_exp * 12) 16 else 32;
+            const tile_bm: u32 = if (pairs <= n_exp * 12) 16 else if (pairs <= n_exp * 32) 32 else 64;
             const sa_opts = if (!early_fwht_w13 and sh_state != null) q_par else q_pipe;
             const max_g_mem: u32 = if (n_exp > 0 and n_exp <= 512)
                 @intCast(@min(@as(usize, 32), rk.scratch.gu.size / (@as(usize, n_exp) * 4)))
@@ -2152,7 +2163,7 @@ pub fn submitRoutedMoeWave(
                 try maybeAdvanceShared(self, rk, sh_state, lw.moe, m_tokens);
             }
             const moe_grid_x: u32 = types.moeMaxCtas(pairs, n_exp_local_q, tile_bm);
-            const sorted_mode: GgmlMoeMatmulMode = if (tile_bm == 16) .sorted_gemm_bm16 else .sorted_gemm;
+            const sorted_mode: GgmlMoeMatmulMode = if (tile_bm == 16) .sorted_gemm_bm16 else if (tile_bm == 64) .sorted_gemm_bm64 else .sorted_gemm;
             if (is_fitq_moe) {
                 try submitFitqMoeMatmul(self, rk, lw.moe.w13, sorted_mode, rk.scratch.x_i8.va, rk.scratch.x_sc.va, rk.scratch.x_sum.va, rids_va, rk.scratch.gu.va, pairs, top_k, 2 * inter, n_exp_local_q, moe_grid_x, q_pipe);
                 try maybeAdvanceShared(self, rk, sh_state, lw.moe, m_tokens);
@@ -3505,7 +3516,11 @@ fn submitHcDownPhase(
                     .inv_hc = inv_hc,
                     .pad = 0,
                 };
-                try self.device.submitKernelEx(rk.q, rk.k.hc_down_silu_inj_64x64_4w_i8, .{ ntm, (R_loc + 63) / 64, 1 }, .{ 128, 1, 1 }, 0, std.mem.asBytes(&d_args), null, q_pipe);
+                if (R_loc == 80) {
+                    try self.device.submitKernelEx(rk.q, rk.k.hc_down_silu_inj_64x80_i8, .{ ntm, 1, 1 }, .{ 160, 1, 1 }, 0, std.mem.asBytes(&d_args), null, q_pipe);
+                } else {
+                    try self.device.submitKernelEx(rk.q, rk.k.hc_down_silu_inj_64x64_4w_i8, .{ ntm, (R_loc + 63) / 64, 1 }, .{ 128, 1, 1 }, 0, std.mem.asBytes(&d_args), null, q_pipe);
+                }
                 if (inj_va != 0 and !precomp_inj) {
                     const inj_args = abi.Hix2Qwen4HcDownSiluInjI8Args{
                         .s_hat_i8_va = rk.scratch.r_out.va,
@@ -6915,6 +6930,7 @@ fn finishLayerMoePostRouter(
             const lw = &rk.w.layers[l];
             if (rk.w.sh.moe_ep) {
                 if (canDeferW2Unrot(w, paged_res == .need_sub_batches, rk, lw, H, top_k)) {
+                    const is_v6_w2 = lw.moe.w2.isV6();
                     const mcu_ep = abi.Hix2Qwen4MoeUnrotCombineEpArgs{
                         .x_va = rk.scratch.blk_in.va,
                         .routed_outs_va = rk.scratch.r_out.va,
@@ -6922,7 +6938,7 @@ fn finishLayerMoePostRouter(
                         .shared_gate_w_va = lw.moe.sh_gate_w.va,
                         .router_wts_va = rk.scratch.rwts.va,
                         .router_ids_va = rk.scratch.rids.va,
-                        .w2_descs_va = lw.moe.w2.descs.va,
+                        .w2_descs_va = if (is_v6_w2) lw.moe.w2.descs.va else lw.moe.w2.desc0.row_off,
                         .out_va = rk.scratch.sub_out.va,
                         .m_tokens = m_tot,
                         .hidden_size = H,
@@ -6931,7 +6947,7 @@ fn finishLayerMoePostRouter(
                         .ep_world = rk.w.sh.moe_ep_world,
                         .ep_rank = rk.w.sh.moe_ep_rank,
                     };
-                    try self.device.submitKernelEx(rk.q, rk.k.moe_unrot_combine_ep, .{ m_tot, 1, 1 }, .{ 256, 1, 1 }, 0, std.mem.asBytes(&mcu_ep), null, q_pipe);
+                    try self.device.submitKernelEx(rk.q, if (is_v6_w2) rk.k.moe_unrot_combine_ep else rk.k.moe_unrot_combine_ep_v5, .{ m_tot, 1, 1 }, .{ 256, 1, 1 }, 0, std.mem.asBytes(&mcu_ep), null, q_pipe);
                 } else {
                     const mca_ep = abi.Hix2Qwen4MoeCombineEpArgs{
                         .x_va = rk.scratch.blk_in.va,

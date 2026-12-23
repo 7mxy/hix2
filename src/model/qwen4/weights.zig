@@ -168,7 +168,7 @@ pub fn readPackPageBytesPerLayer(
     tp_world: u32,
     tp_rank: u32,
 ) !?[]usize {
-    if (mc.n_routed_experts == 0 or mc.quant_format.isGgml()) return null;
+    if (mc.n_routed_experts == 0) return null;
     if (std.mem.endsWith(u8, pack_path, ".fitq")) {
         return try fitq_loader.readFitqPageBytesPerLayer(allocator, pack_path, mc, tp_world, tp_rank);
     }
@@ -188,7 +188,7 @@ pub fn computePackColdRamNoSpillBytes(
     min_slots_per_layer: usize,
     non_inclusive: bool,
 ) !?u64 {
-    if (mc.n_routed_experts == 0 or mc.quant_format.isGgml()) return null;
+    if (mc.n_routed_experts == 0) return null;
     if (std.mem.endsWith(u8, pack_path, ".fitq")) {
         return try fitq_loader.computeFitqColdRamNoSpillBytes(
             allocator,
@@ -2432,7 +2432,17 @@ pub const Qwen4Weights = struct {
             defer if (self.active_slice_ns) |acc| {
                 acc.* += elapsedNsSince(ts0);
             };
-            if (self.mc.quant_format.isGgml()) return error.UnsupportedQuantMethod;
+            if (self.mc.quant_format.isGgml()) {
+                const sliced = try sliceGgmlBlob(self.allocator, raw, switch (shard_kind) {
+                    .none => unreachable,
+                    .w13 => .{ .split_half_row_shard = .{ .half_rows = self.mc.intermediate_size, .part_off = shard_off, .part_len = shard_len } },
+                    .w2 => .{ .k_shard = .{ .k_lo = shard_off, .k_slice = shard_len } },
+                });
+                defer self.allocator.free(sliced);
+                const aligned = try self.allocator.alignedAlloc(u8, .@"64", sliced.len);
+                @memcpy(aligned, sliced);
+                break :blk aligned;
+            }
             if (self.mc.quant_format.isHi2V6()) {
                 break :blk switch (shard_kind) {
                     .none => unreachable,
@@ -2652,6 +2662,56 @@ pub const Qwen4Weights = struct {
         return true;
     }
 
+    fn measureGgmlEntryExpertSlabs(
+        allocator: std.mem.Allocator,
+        sref: *const hix2pack.Hix2PackStream,
+        mm_opt: ?[]const u8,
+        ent: *const hix2pack.Hix2PackEntry,
+        n_exp: usize,
+        is_w13: bool,
+        shard_len: u32,
+        tp_world: u32,
+        out_sizes: []u64,
+    ) !bool {
+        const hdr_len: usize = 16;
+        const entry_len: usize = 80;
+        const tbl_len: usize = hdr_len + n_exp * entry_len;
+        if (ent.byte_len < tbl_len) return false;
+        const tbl = try allocator.alloc(u8, tbl_len);
+        defer allocator.free(tbl);
+        try loadStreamRange(sref, mm_opt, ent, 0, tbl);
+        if (!std.mem.eql(u8, tbl[0..8], &ggml_quant.GGML_BLOB_MAGIC)) return false;
+        const n_descs = std.mem.readInt(u32, tbl[8..12], .little);
+        if (n_descs != n_exp) return false;
+
+        for (0..n_exp) |e| {
+            const eo = hdr_len + e * entry_len;
+            const kind_u32 = std.mem.readInt(u32, tbl[eo + 0 ..][0..4], .little);
+            const kind = ggmlKindFromU32(kind_u32) catch return false;
+            const r_total = std.mem.readInt(u32, tbl[eo + 8 ..][0..4], .little);
+            const k_cols = std.mem.readInt(u32, tbl[eo + 12 ..][0..4], .little);
+            const r_out: u64 = if (tp_world > 1 and is_w13)
+                2 * @as(u64, std.mem.alignForward(u32, shard_len, ggml_quant.ROW_GROUP))
+            else
+                r_total;
+            const k_out: u64 = if (tp_world > 1 and !is_w13) shard_len else k_cols;
+            const bk: u64 = kind.blkElems();
+            if (r_out == 0 or (r_out % ggml_quant.ROW_GROUP) != 0 or k_out == 0 or (k_out % bk) != 0) return false;
+            const rg_cnt = r_out / ggml_quant.ROW_GROUP;
+            const n_kb = k_out / bk;
+            const blks = rg_cnt * n_kb;
+            const qs_len = blks * kind.qsWordsPerBlk() * 64 * 4;
+            const d_len = blks * 64 * kind.dWordBytes();
+            const sc_len = blks * kind.scalesWordsPerBlk() * 64 * 4;
+            const aux_len = blks * kind.auxWordsPerBlk() * 64 * 4;
+            out_sizes[e] = std.mem.alignForward(u64, qs_len, 64) +
+                std.mem.alignForward(u64, d_len, 64) +
+                std.mem.alignForward(u64, sc_len, 64) +
+                std.mem.alignForward(u64, aux_len, 64);
+        }
+        return true;
+    }
+
     pub fn measureStreamedPageBytesForConfig(
         allocator: std.mem.Allocator,
         sref: *const hix2pack.Hix2PackStream,
@@ -2660,11 +2720,12 @@ pub const Qwen4Weights = struct {
         tp_world: u32,
         tp_rank: u32,
     ) !?[]usize {
-        if (mc.n_routed_experts == 0 or mc.quant_format.isGgml()) return null;
+        if (mc.n_routed_experts == 0) return null;
         const w: u32 = @max(@as(u32, 1), tp_world);
         if (tp_rank >= w) return error.InvalidTpRank;
         const is_v6 = mc.quant_format.isHi2V6();
-        const blob_ext: []const u8 = if (is_v6) "hi2v6blob" else "hi2v5blob";
+        const is_ggml = mc.quant_format.isGgml();
+        const blob_ext: []const u8 = if (is_ggml) "ggmlblob" else if (is_v6) "hi2v6blob" else "hi2v5blob";
         const sh = try types.Qwen4ShardingPlan.initWithOptions(mc, w, tp_rank, .{
             .allow_hc_shard = false,
             .allow_moe_ep = false,
@@ -2680,6 +2741,7 @@ pub const Qwen4Weights = struct {
             w,
             blob_ext,
             is_v6,
+            is_ggml,
         );
     }
 
@@ -2694,6 +2756,7 @@ pub const Qwen4Weights = struct {
         tp_world: u32,
         blob_ext: []const u8,
         is_v6: bool,
+        is_ggml: bool,
     ) !?[]usize {
         if (num_layers == 0 or n_exp == 0) return null;
         const m13_sizes = try allocator.alloc(u64, n_exp);
@@ -2716,13 +2779,17 @@ pub const Qwen4Weights = struct {
                 types.Qwen4ShardingPlan.InterShard{ .off = 0, .len = if (mc_opt) |mc| mc.intermediate_size else 0 };
             const half_rows: u32 = if (mc_opt) |mc| mc.intermediate_size else 0;
 
-            const ok13 = if (is_v6)
+            const ok13 = if (is_ggml)
+                try measureGgmlEntryExpertSlabs(allocator, sref, mm_opt, e13, n_exp, true, moe_sh.len, tp_world, m13_sizes)
+            else if (is_v6)
                 try measureV6EntryExpertSlabs(allocator, sref, mm_opt, e13, n_exp, true, half_rows, moe_sh.off, moe_sh.len, tp_world, m13_sizes)
             else
                 try measureV5EntryExpertSlabs(allocator, sref, mm_opt, e13, n_exp, true, half_rows, moe_sh.off, moe_sh.len, tp_world, m13_sizes);
             if (!ok13) return null;
 
-            const ok2 = if (is_v6)
+            const ok2 = if (is_ggml)
+                try measureGgmlEntryExpertSlabs(allocator, sref, mm_opt, e2, n_exp, false, moe_sh.len, tp_world, m2_sizes)
+            else if (is_v6)
                 try measureV6EntryExpertSlabs(allocator, sref, mm_opt, e2, n_exp, false, half_rows, moe_sh.off, moe_sh.len, tp_world, m2_sizes)
             else
                 try measureV5EntryExpertSlabs(allocator, sref, mm_opt, e2, n_exp, false, half_rows, moe_sh.off, moe_sh.len, tp_world, m2_sizes);
@@ -2796,7 +2863,7 @@ pub const Qwen4Weights = struct {
         n_exp: usize,
         blob_ext: []const u8,
     ) !?[]usize {
-        return try measureStreamedPageBytesImpl(allocator, sref, mm_opt, num_layers, n_exp, null, null, 1, blob_ext, false);
+        return try measureStreamedPageBytesImpl(allocator, sref, mm_opt, num_layers, n_exp, null, null, 1, blob_ext, false, false);
     }
 
     fn readI64Array(self: *const Qwen4Weights, name: []const u8) ![]i64 {
@@ -2924,9 +2991,6 @@ pub const Qwen4Weights = struct {
             "hi2v5blob";
 
         const offload_moe = cfg.moeOffloadEnabled();
-        if (offload_moe and mc.quant_format.isGgml()) {
-            return error.UnsupportedQuantMethod;
-        }
         const gfx_tgt = device.gfxTarget(dev_idx);
         const is_rdna1 = (gfx_tgt >= 100100 and gfx_tgt < 100300);
         const allow_hc_shard = if (std.c.getenv("HIX2_QWEN4_HC_SHARD")) |raw|
@@ -2934,7 +2998,7 @@ pub const Qwen4Weights = struct {
         else if (cfg.hc_sharded_opt) |hs|
             hs
         else
-            (offload_moe and !is_rdna1);
+            (offload_moe and (!is_rdna1 or tp_world <= 2));
         const allow_moe_ep = (!offload_moe) and types.Qwen4ShardingPlan.resolveAllowMoeEp(&mc, tp_world);
         const sh = try types.Qwen4ShardingPlan.initWithOptions(&mc, tp_world, tp_rank, .{
             .allow_hc_shard = allow_hc_shard,

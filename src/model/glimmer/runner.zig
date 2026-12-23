@@ -606,7 +606,7 @@ pub const Runner = struct {
                     try self.submitKernel(
                         if (use_sk4) fk.gemv_a8_cta_sk4 else fk.gemv_a8,
                         .{ g_r, m_tokens, 1 },
-                        .{ if (use_sk4) @as(u32, 128) else 64, 1, 1 },
+                        .{ if (use_sk4) @as(u32, 256) else 64, 1, 1 },
                         &dv,
                         opts,
                     );
@@ -629,8 +629,10 @@ pub const Runner = struct {
                     };
                     if (m_tokens <= 16) {
                         try self.submitKernel(fk.gemm_a8_bm16, .{ 1, (fd.r_total + 127) / 128, 1 }, .{ 128, 1, 1 }, &mm, opts);
-                    } else {
+                    } else if (m_tokens <= 32) {
                         try self.submitKernel(fk.gemm_a8, .{ (m_tokens + 31) / 32, g_r, 1 }, .{ 128, 1, 1 }, &mm, opts);
+                    } else {
+                        try self.submitKernel(fk.gemm_a8_bm64, .{ (m_tokens + 63) / 64, g_r, 1 }, .{ 256, 1, 1 }, &mm, opts);
                     }
                 }
                 if (fd.rot_out > 1) {
@@ -672,7 +674,7 @@ pub const Runner = struct {
                     try self.submitKernel(
                         if (use_sk4) kk.gemv_a8_cta_sk4 else kk.gemv_a8,
                         .{ g_r, m_tokens, 1 },
-                        .{ if (use_sk4) @as(u32, 128) else 64, 1, 1 },
+                        .{ if (use_sk4) @as(u32, 256) else 64, 1, 1 },
                         &dv,
                         opts,
                     );
@@ -695,8 +697,10 @@ pub const Runner = struct {
                     };
                     if (m_tokens <= 16) {
                         try self.submitKernel(kk.gemm_a8_bm16, .{ 1, (gd.r_total + 127) / 128, 1 }, .{ 128, 1, 1 }, &mm, opts);
-                    } else {
+                    } else if (m_tokens <= 32) {
                         try self.submitKernel(kk.gemm_a8, .{ (m_tokens + 31) / 32, g_r, 1 }, .{ 128, 1, 1 }, &mm, opts);
+                    } else {
+                        try self.submitKernel(kk.gemm_a8_bm64, .{ (m_tokens + 63) / 64, g_r, 1 }, .{ 256, 1, 1 }, &mm, opts);
                     }
                 }
             },

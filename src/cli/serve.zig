@@ -4655,7 +4655,8 @@ pub fn resolveQwen4PlacementPlan(in: Qwen4PlacementInput) Qwen4PlacementPlan {
     else if (in.explicit_moe_mb == null and
         in.hc_shard_savings_bytes > 0 and
         !FitCheck.check(in, full_after_emb, full_sc).fits and
-        FitCheck.check(in, full_after_emb -| in.hc_shard_savings_bytes, full_sc).fits)
+        (FitCheck.check(in, full_after_emb -| in.hc_shard_savings_bytes, full_sc).fits or
+            (in.tp_world == 2 and in.offloaded_weights_bytes < in.full_weights_bytes)))
         true
     else
         null;
@@ -4907,8 +4908,8 @@ test "resolveQwen4PlacementPlan auto-enables host_embed and hc_sharded on tight 
         .allow_offload_host_embed = true,
     });
     try std.testing.expect(tp2_off.host_embed);
-    try std.testing.expectEqual(@as(?bool, null), tp2_off.hc_sharded_opt);
-    try std.testing.expectEqual(2030 * miB, tp2_off.offloaded_weights_bytes);
+    try std.testing.expectEqual(@as(?bool, true), tp2_off.hc_sharded_opt);
+    try std.testing.expectEqual(1550 * miB, tp2_off.offloaded_weights_bytes);
 
     const tp2_forced_no = resolveQwen4PlacementPlan(.{
         .avail_vram = avail_8g,
@@ -4928,7 +4929,8 @@ test "resolveQwen4PlacementPlan auto-enables host_embed and hc_sharded on tight 
         .allow_offload_host_embed = true,
     });
     try std.testing.expect(!tp2_forced_no.host_embed);
-    try std.testing.expectEqual(2520 * miB, tp2_forced_no.offloaded_weights_bytes);
+    try std.testing.expectEqual(@as(?bool, true), tp2_forced_no.hc_sharded_opt);
+    try std.testing.expectEqual(2040 * miB, tp2_forced_no.offloaded_weights_bytes);
 }
 
 test "computeQwen4MaxSlots returns 1 instead of q4_max_slots_cap when stream vram exceeds avail_state_vram" {

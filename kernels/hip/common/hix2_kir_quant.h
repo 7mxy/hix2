@@ -628,6 +628,33 @@ __device__ __forceinline__ void kir_hi4_gemv_run(const Hix2Hi4GemvArgs& p) {
     }
 }
 
+/// Wave32 8x2 register outer-product over 4 consecutive K-words (`kw_base .. kw_base + 3`).
+/// `lds_w[16][68]` stores N-columns across [0..63], `s_a[16][68]` stores M-rows across [0..63].
+/// Each thread accumulates 8 M-rows (broadcast via readlane) x 2 N-columns (`c_col2 = lane * 2`).
+template <uint32_t StrideW, uint32_t StrideA>
+__device__ __forceinline__ void kir_sdot_8x2_k4(
+    const uint32_t (&lds_w)[16][StrideW],
+    const uint32_t (&s_a)[16][StrideA],
+    uint32_t kw_base,
+    uint32_t a_m_lane,
+    uint32_t c_col2,
+    int32_t (&acc)[8][2]) {
+    #pragma unroll
+    for (uint32_t k = 0u; k < 4u; ++k) {
+        const uint32_t kw = kw_base + k;
+        const uint2 bv = *reinterpret_cast<const uint2*>(&lds_w[kw][c_col2]);
+        const uint32_t a_w = s_a[kw][a_m_lane];
+        #pragma unroll
+        for (int mi = 0; mi < 8; ++mi) {
+            const uint32_t av_r = hix2_readfirst_u32(
+                static_cast<uint32_t>(__builtin_amdgcn_readlane(static_cast<int>(a_w), mi)));
+            acc[mi][0] = sdot4_i8(static_cast<int32_t>(bv.x), static_cast<int32_t>(av_r), acc[mi][0]);
+            acc[mi][1] = sdot4_i8(static_cast<int32_t>(bv.y), static_cast<int32_t>(av_r), acc[mi][1]);
+        }
+        if ((k & 1u) == 1u) __builtin_amdgcn_sched_barrier(0);
+    }
+}
+
 } // namespace hix2_kir
 
 #if defined(__HIPCC__)

@@ -114,7 +114,7 @@ __device__ __forceinline__ float hc_apply_sub_u4(
     return sq;
 }
 
-template <bool IsEP, bool IsUnrot, bool IsHC>
+template <bool IsEP, bool IsUnrot, bool IsHC, bool IsUnrotV5 = false>
 __device__ __forceinline__ void moe_combine_impl(
     uint32_t m_tokens,
     uint32_t hidden_size,
@@ -169,7 +169,8 @@ __device__ __forceinline__ void moe_combine_impl(
 
         const uint32_t wave = tid >> 5;
         const uint32_t lane = tid & 31u;
-        G_CPTR(Hix2Hi2V6Desc) descs = reinterpret_cast<G_CPTR(Hix2Hi2V6Desc)>(w2_descs_va);
+        G_CPTR(Hix2Hi2V6Desc) descs = IsUnrotV5 ? nullptr : reinterpret_cast<G_CPTR(Hix2Hi2V6Desc)>(w2_descs_va);
+        const uint32_t v5_row_off = IsUnrotV5 ? static_cast<uint32_t>(w2_descs_va) : 0u;
         G_PTR(uint16_t) out_row = reinterpret_cast<G_PTR(uint16_t)>(out_va) + static_cast<uint64_t>(t) * H;
         const uint32_t n_blocks = H >> 7;
 
@@ -191,19 +192,27 @@ __device__ __forceinline__ void moe_combine_impl(
                 hix2_unpack_h2_word(rv.x, v[0], v[1]);
                 hix2_unpack_h2_word(rv.y, v[2], v[3]);
                 hix2_fwht128_wave32_regs(v, lane);
-                const Hix2Hi2V6Desc& d = descs[le];
-                const uint32_t sign_base = d.row_off + base_c;
-                v[0] *= hix2_rademacher_sign(d.row_seed, sign_base + 0u);
-                v[1] *= hix2_rademacher_sign(d.row_seed, sign_base + 1u);
-                v[2] *= hix2_rademacher_sign(d.row_seed, sign_base + 2u);
-                v[3] *= hix2_rademacher_sign(d.row_seed, sign_base + 3u);
-                const bool apply_rs = ((d.flags & HIX2_HI2V6_FLAG_APPLY_RS) == 0u) && (d.row_scale_va != 0ull);
-                if (apply_rs) {
-                    const float4 rsv = *reinterpret_cast<G_CPTR(float4)>(reinterpret_cast<G_CPTR(float)>(d.row_scale_va) + base_c);
-                    v[0] *= rsv.x;
-                    v[1] *= rsv.y;
-                    v[2] *= rsv.z;
-                    v[3] *= rsv.w;
+                if constexpr (IsUnrotV5) {
+                    const uint32_t sign_base = v5_row_off + base_c;
+                    v[0] *= hix2_rademacher_sign(HIX2_SEED_ROW, sign_base + 0u);
+                    v[1] *= hix2_rademacher_sign(HIX2_SEED_ROW, sign_base + 1u);
+                    v[2] *= hix2_rademacher_sign(HIX2_SEED_ROW, sign_base + 2u);
+                    v[3] *= hix2_rademacher_sign(HIX2_SEED_ROW, sign_base + 3u);
+                } else {
+                    const Hix2Hi2V6Desc& d = descs[le];
+                    const uint32_t sign_base = d.row_off + base_c;
+                    v[0] *= hix2_rademacher_sign(d.row_seed, sign_base + 0u);
+                    v[1] *= hix2_rademacher_sign(d.row_seed, sign_base + 1u);
+                    v[2] *= hix2_rademacher_sign(d.row_seed, sign_base + 2u);
+                    v[3] *= hix2_rademacher_sign(d.row_seed, sign_base + 3u);
+                    const bool apply_rs = ((d.flags & HIX2_HI2V6_FLAG_APPLY_RS) == 0u) && (d.row_scale_va != 0ull);
+                    if (apply_rs) {
+                        const float4 rsv = *reinterpret_cast<G_CPTR(float4)>(reinterpret_cast<G_CPTR(float)>(d.row_scale_va) + base_c);
+                        v[0] *= rsv.x;
+                        v[1] *= rsv.y;
+                        v[2] *= rsv.z;
+                        v[3] *= rsv.w;
+                    }
                 }
                 const float w = s_rw[k];
                 acc[0] += w * v[0];

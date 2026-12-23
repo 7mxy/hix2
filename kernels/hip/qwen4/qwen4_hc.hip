@@ -2596,7 +2596,7 @@ __device__ __forceinline__ void qwen4_hc_down_silu_inj_i8_run(
     static_assert((BM == 64 || BM == 32) && (BN == 128 || BN == 80 || BN == 64 || BN == 32), "Supported BM/BN tiles");
     static_assert(BK == 128 || BK == 64, "Supported BK");
     static_assert((BM == 64 && BN == 128 && T_THREADS == 256 && USE_4X8) ||
-                  (BM == 64 && BN == 80 && T_THREADS == 160 && USE_4X8 && IS_SPLITK) ||
+                  (BM == 64 && BN == 80 && T_THREADS == 160 && USE_4X8) ||
                   (BM == 64 && BN == 64 && T_THREADS == 256 && !USE_4X8) ||
                   (BM == 64 && BN == 64 && T_THREADS == 128 && USE_4X8) ||
                   (BM == 64 && BN == 32 && T_THREADS == 128 && !USE_4X8) ||
@@ -2645,7 +2645,7 @@ __device__ __forceinline__ void qwen4_hc_down_silu_inj_i8_run(
                          ((args.down_w_i8_va & 15ull) == 0ull) &&
                          ((N & 3) == 0) &&
                          ((args.hc_u_out_va & (IS_SPLITK ? 15ull : 7ull)) == 0ull) &&
-                         (kIs64x80 || (((args.s_hat_sc_va & 15ull) == 0ull) && ((args.down_w_sc_va & 15ull) == 0ull)));
+                         (IS_SPLITK || (((args.s_hat_sc_va & 15ull) == 0ull) && ((args.down_w_sc_va & 15ull) == 0ull)));
 
     __shared__ __attribute__((aligned(16))) uint32_t s_a[kBkWords][BM];
     __shared__ __attribute__((aligned(16))) uint32_t lds_w[kBkWords][kLdsCols];
@@ -2925,7 +2925,7 @@ __device__ __forceinline__ void qwen4_hc_down_silu_inj_i8_run(
     const int col0 = n0 + static_cast<int>(c0_v);
     write_epilogue_half(col0, 0);
     if constexpr (USE_4X8) {
-        write_epilogue_half(col0 + 32, 4);
+        write_epilogue_half(col0 + static_cast<int>(kCol2Off), 4);
     }
 
     if (tn == 0 && args.inj_w_va != 0ull && args.hc_inj_out_va != 0ull && HC > 0 && HC <= 4) {
@@ -3029,7 +3029,7 @@ void hix2_qwen4_hc_down_silu_inj_64x64_4w_i8(Hix2Qwen4HcDownSiluInjI8Args args) 
     qwen4_hc_down_silu_inj_i8_run<64, 64, 128, 128, true, false>(args);
 }
 
-#if defined(HIX2_RDNA2)
+#if defined(HIX2_RDNA1) || defined(HIX2_RDNA2)
 extern "C" __global__ __launch_bounds__(128) __attribute__((amdgpu_waves_per_eu(8, 8)))
 #else
 extern "C" __global__ __launch_bounds__(128)
@@ -3038,7 +3038,7 @@ void hix2_qwen4_hc_down_silu_inj_64x32_i8(Hix2Qwen4HcDownSiluInjI8Args args) {
     qwen4_hc_down_silu_inj_i8_run<64, 32, 128, 128, false, false>(args);
 }
 
-#if defined(HIX2_RDNA2)
+#if defined(HIX2_RDNA1) || defined(HIX2_RDNA2)
 extern "C" __global__ __launch_bounds__(128) __attribute__((amdgpu_waves_per_eu(8, 8)))
 #else
 extern "C" __global__ __launch_bounds__(128)
@@ -3074,7 +3074,16 @@ void hix2_qwen4_hc_down_splitk_64x128_i8(Hix2Qwen4HcDownSiluInjI8Args args) {
     qwen4_hc_down_silu_inj_i8_run<64, 128, 128, 256, true, true>(args);
 }
 
-#if defined(HIX2_RDNA2)
+#if defined(HIX2_RDNA1) || defined(HIX2_RDNA2)
+extern "C" __global__ __launch_bounds__(160) __attribute__((amdgpu_waves_per_eu(8, 8)))
+#else
+extern "C" __global__ __launch_bounds__(160)
+#endif
+void hix2_qwen4_hc_down_silu_inj_64x80_i8(Hix2Qwen4HcDownSiluInjI8Args args) {
+    qwen4_hc_down_silu_inj_i8_run<64, 80, 128, 160, true, false>(args);
+}
+
+#if defined(HIX2_RDNA1) || defined(HIX2_RDNA2)
 extern "C" __global__ __launch_bounds__(160) __attribute__((amdgpu_waves_per_eu(8, 8)))
 #else
 extern "C" __global__ __launch_bounds__(160)

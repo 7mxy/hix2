@@ -13,6 +13,7 @@ const types = @import("qwen4/types.zig");
 const ebpf_monitor = @import("../sched/ebpf_monitor.zig");
 
 const xs32 = util.common.xs32;
+const nowNs = util.common.nowNs;
 
 const ALL_CODES = [_]fitq.CodeType{ .t2, .t2p5, .t3, .t3p5, .t4, .t5, .t6 };
 
@@ -238,7 +239,7 @@ fn refGemmMatmulF64(
     return out;
 }
 
-const MatmulMode = enum { gemv, gemv_cta_sk4, gemm, gemm_splitk, gemm_bm16, gemm_bm16_splitk };
+const MatmulMode = enum { gemv, gemv_cta_sk4, gemm, gemm_splitk, gemm_bm16, gemm_bm16_splitk, gemm_bm64, gemm_bm64_splitk };
 
 fn testCodePipelineCase(
     allocator: std.mem.Allocator,
@@ -305,12 +306,13 @@ fn testCodePipelineCase(
                 .use_slc = 1,
             };
             const kern = if (mode == .gemv_cta_sk4) ck.gemv_a8_cta_sk4 else ck.gemv_a8;
-            const nt: u32 = if (mode == .gemv_cta_sk4) 128 else 64;
+            const nt: u32 = if (mode == .gemv_cta_sk4) 256 else 64;
             try device.submitKernel(q, kern, .{ g_r, m_tokens, 1 }, .{ nt, 1, 1 }, 0, std.mem.asBytes(&d_args), null);
         },
-        .gemm, .gemm_bm16 => {
+        .gemm, .gemm_bm16, .gemm_bm64 => {
             const is_bm16 = (mode == .gemm_bm16);
-            const gx: u32 = if (is_bm16) (m_tokens + 15) / 16 else (m_tokens + 31) / 32;
+            const is_bm64 = (mode == .gemm_bm64);
+            const gx: u32 = if (is_bm16) (m_tokens + 15) / 16 else if (is_bm64) (m_tokens + 63) / 64 else (m_tokens + 31) / 32;
             const gy: u32 = if (is_bm16) (n_rows + 127) / 128 else g_r;
             const mm_args = abi.Hix2FitqGemmA8Args{
                 .x_i8_va = x_i8_dev.va,
@@ -328,12 +330,15 @@ fn testCodePipelineCase(
                 .out_f32 = @intFromBool(out_f32),
                 .split_k = 0,
             };
-            try device.submitKernel(q, if (is_bm16) ck.gemm_a8_bm16 else ck.gemm_a8, .{ gx, gy, 1 }, .{ 128, 1, 1 }, 0, std.mem.asBytes(&mm_args), null);
+            const kern = if (is_bm16) ck.gemm_a8_bm16 else if (is_bm64) ck.gemm_a8_bm64 else ck.gemm_a8;
+            const nt: u32 = if (is_bm64) 256 else 128;
+            try device.submitKernel(q, kern, .{ gx, gy, 1 }, .{ nt, 1, 1 }, 0, std.mem.asBytes(&mm_args), null);
         },
-        .gemm_splitk, .gemm_bm16_splitk => {
+        .gemm_splitk, .gemm_bm16_splitk, .gemm_bm64_splitk => {
             const is_bm16 = (mode == .gemm_bm16_splitk);
+            const is_bm64 = (mode == .gemm_bm64_splitk);
             const split_k: u32 = 2;
-            const gx: u32 = if (is_bm16) (m_tokens + 15) / 16 else (m_tokens + 31) / 32;
+            const gx: u32 = if (is_bm16) (m_tokens + 15) / 16 else if (is_bm64) (m_tokens + 63) / 64 else (m_tokens + 31) / 32;
             const gy: u32 = if (is_bm16) (n_rows + 127) / 128 else g_r;
             const part_dev = try arena.alloc(@as(usize, split_k) * m_tokens * n_rows * @sizeOf(f32), 256);
             const mm_args = abi.Hix2FitqGemmA8Args{
@@ -352,7 +357,9 @@ fn testCodePipelineCase(
                 .out_f32 = 1,
                 .split_k = split_k,
             };
-            try device.submitKernel(q, if (is_bm16) ck.gemm_a8_bm16_splitk else ck.gemm_a8_splitk, .{ gx, gy, split_k }, .{ 128, 1, 1 }, 0, std.mem.asBytes(&mm_args), null);
+            const kern = if (is_bm16) ck.gemm_a8_bm16_splitk else if (is_bm64) ck.gemm_a8_bm64_splitk else ck.gemm_a8_splitk;
+            const nt: u32 = if (is_bm64) 256 else 128;
+            try device.submitKernel(q, kern, .{ gx, gy, split_k }, .{ nt, 1, 1 }, 0, std.mem.asBytes(&mm_args), null);
             const r_args = abi.Hix2V5SplitKReduceArgs{
                 .partial_va = part_dev.va,
                 .row_scale_va = mat.desc_host.eff_scale_va,
@@ -587,11 +594,15 @@ pub fn runTestFitq(
         try testCodePipelineCase(allocator, device, q, sig, fk, &arena, code, 16, 256, 256, 256, 128, false, .gemm_bm16_splitk, sbase + 5, out);
         try testCodePipelineCase(allocator, device, q, sig, fk, &arena, code, 33, 256, 256, 256, 128, false, .gemm, sbase + 6, out);
         try testCodePipelineCase(allocator, device, q, sig, fk, &arena, code, 19, 256, 512, 256, 128, true, .gemm_splitk, sbase + 4, out);
+        try testCodePipelineCase(allocator, device, q, sig, fk, &arena, code, 67, 256, 256, 256, 128, false, .gemm_bm64, sbase + 7, out);
+        try testCodePipelineCase(allocator, device, q, sig, fk, &arena, code, 65, 256, 512, 256, 128, true, .gemm_bm64_splitk, sbase + 8, out);
     }
 
     // Test plain8 including unrotated and K=2048 rotated paths
     try testCodePipelineCase(allocator, device, q, sig, fk, &arena, null, 1, 256, 2048, 2048, 128, false, .gemv, 0x5001, out);
+    try testCodePipelineCase(allocator, device, q, sig, fk, &arena, null, 2, 256, 2048, 2048, 128, false, .gemv_cta_sk4, 0x5003, out);
     try testCodePipelineCase(allocator, device, q, sig, fk, &arena, null, 17, 256, 256, 1, 1, true, .gemm_splitk, 0x5002, out);
+    try testCodePipelineCase(allocator, device, q, sig, fk, &arena, null, 67, 256, 256, 1, 1, false, .gemm_bm64, 0x5004, out);
 
     // Test grouped GEMV paths (regular & cta_sk4)
     try testGroupedGemvCase(allocator, device, q, sig, fk, &arena, .t4, false, 0x6001, out);
@@ -602,8 +613,148 @@ pub fn runTestFitq(
     // Test SwiGLU + FWHT + int8 quant + EP expert resolution
     try testSwigluQuantAndEpMoe(allocator, device, q, sig, fk, &arena, out);
 
+    // Microbenchmarks across FITQ codes (pipelined submit + single waitSignal)
+    try benchShape(allocator, device, q, sig, fk, &arena, .t3p5, 2048, 2048, 40, out);
+    try benchShape(allocator, device, q, sig, fk, &arena, .t4, 2048, 2048, 40, out);
+    try benchShape(allocator, device, q, sig, fk, &arena, .t4, 2048, 6144, 40, out);
+    try benchShape(allocator, device, q, sig, fk, &arena, .t5, 2048, 2048, 40, out);
+    try benchShape(allocator, device, q, sig, fk, &arena, .t6, 2048, 2048, 40, out);
+    try benchShape(allocator, device, q, sig, fk, &arena, null, 2048, 6144, 40, out);
+
     const ev_end = ebpf_monitor.readKfdEvictedMs();
     try out.print("FITQ kernel suite ALL PASSED (kfd_evicted_ms_delta={d})\n", .{ev_end -| ev_start});
+}
+
+fn benchShape(
+    allocator: std.mem.Allocator,
+    device: hal.DeviceHAL,
+    q: hal.QueueHandle,
+    sig: *hal.Signal,
+    fk: types.FitqKernels,
+    arena: *arena_mod.VramArena,
+    code_opt: ?fitq.CodeType,
+    n_rows: u32,
+    k_cols: u32,
+    iters: u32,
+    out: anytype,
+) !void {
+    const saved = arena.mark();
+    defer arena.reset(saved);
+
+    const mat = try buildSyntheticPackedMatrix(allocator, device, arena, code_opt, n_rows, k_cols, 1, 1, 0xF17C_0001 ^ n_rows ^ k_cols);
+    defer mat.deinit(allocator);
+
+    const m_prefill: u32 = 128;
+    const x_f16 = try allocator.alloc(u16, @as(usize, m_prefill) * k_cols);
+    defer allocator.free(x_f16);
+    fillRandF16(x_f16, 0x7711);
+    const x_dev = try arena.allocUpload(device, std.mem.sliceAsBytes(x_f16), 128);
+    const x_i8_dev = try arena.alloc(@as(usize, m_prefill) * k_cols, 128);
+    const x_sc_dev = try arena.alloc(@as(usize, m_prefill) * @sizeOf(f32), 64);
+    const x_sum_dev = try arena.alloc(@as(usize, m_prefill) * @sizeOf(i32), 64);
+    const out_dev = try arena.alloc(@as(usize, m_prefill) * n_rows * @sizeOf(u16), 256);
+
+    const q_args = abi.Hix2FitqQuantA8Args{
+        .x_va = x_dev.va,
+        .sign_in_va = 0,
+        .out_i8_va = x_i8_dev.va,
+        .out_sc_va = x_sc_dev.va,
+        .out_sum_va = x_sum_dev.va,
+        .n_rows = m_prefill,
+        .k_cols = k_cols,
+        .rot_in = 1,
+        .x_stride = k_cols,
+    };
+    try device.submitKernel(q, fk.quant_a8, .{ m_prefill, 1, 1 }, .{ 256, 1, 1 }, 0, std.mem.asBytes(&q_args), sig);
+    try device.waitSignal(q, sig, 5_000_000_000);
+
+    const ck = fk.forCode(mat.desc_host.code);
+    const g_r: u32 = (n_rows + 63) / 64;
+    const qdata_bytes: usize = if (code_opt) |c|
+        (@as(usize, n_rows / 16) * (k_cols / 16) * c.spec().w * 4)
+    else
+        @as(usize, n_rows) * k_cols;
+    const weight_bytes_f64: f64 = @floatFromInt(qdata_bytes + @as(usize, n_rows) * 4);
+    const warmup: u32 = 8;
+    const n_it: u32 = @max(iters, 20);
+
+    const d_args = abi.Hix2FitqGemvA8Args{
+        .x_i8_va = x_i8_dev.va,
+        .x_sc_va = x_sc_dev.va,
+        .x_sum_va = x_sum_dev.va,
+        .desc_va = mat.desc_dev.va,
+        .router_ids_va = 0,
+        .out_va = out_dev.va,
+        .m_tokens = 1,
+        .out_stride = n_rows,
+        .expert_mod = 1,
+        .x_src_div = 1,
+        .out_f32 = 0,
+        .use_slc = 1,
+    };
+    for (0..warmup) |i| {
+        const s: ?*hal.Signal = if (i + 1 == warmup) sig else null;
+        try device.submitKernel(q, ck.gemv_a8, .{ g_r, 1, 1 }, .{ 64, 1, 1 }, 0, std.mem.asBytes(&d_args), s);
+    }
+    try device.waitSignal(q, sig, 5_000_000_000);
+    const t0_dec = nowNs();
+    for (0..n_it) |i| {
+        const s: ?*hal.Signal = if (i + 1 == n_it) sig else null;
+        try device.submitKernel(q, ck.gemv_a8, .{ g_r, 1, 1 }, .{ 64, 1, 1 }, 0, std.mem.asBytes(&d_args), s);
+    }
+    try device.waitSignal(q, sig, 5_000_000_000);
+    const us_dec = @as(f64, @floatFromInt(nowNs() - t0_dec)) / (1000.0 * @as(f64, @floatFromInt(n_it)));
+    const bw_dec = (weight_bytes_f64 + @as(f64, @floatFromInt(k_cols))) / (us_dec * 1000.0);
+
+    for (0..warmup) |i| {
+        const s: ?*hal.Signal = if (i + 1 == warmup) sig else null;
+        try device.submitKernel(q, ck.gemv_a8_cta_sk4, .{ g_r, 1, 1 }, .{ 256, 1, 1 }, 0, std.mem.asBytes(&d_args), s);
+    }
+    try device.waitSignal(q, sig, 5_000_000_000);
+    const t0_sk4 = nowNs();
+    for (0..n_it) |i| {
+        const s: ?*hal.Signal = if (i + 1 == n_it) sig else null;
+        try device.submitKernel(q, ck.gemv_a8_cta_sk4, .{ g_r, 1, 1 }, .{ 256, 1, 1 }, 0, std.mem.asBytes(&d_args), s);
+    }
+    try device.waitSignal(q, sig, 5_000_000_000);
+    const us_sk4 = @as(f64, @floatFromInt(nowNs() - t0_sk4)) / (1000.0 * @as(f64, @floatFromInt(n_it)));
+    const bw_sk4 = (weight_bytes_f64 + @as(f64, @floatFromInt(k_cols))) / (us_sk4 * 1000.0);
+
+    const g_args = abi.Hix2FitqGemmA8Args{
+        .x_i8_va = x_i8_dev.va,
+        .x_sc_va = x_sc_dev.va,
+        .x_sum_va = x_sum_dev.va,
+        .sorted_ids_va = 0,
+        .cta_info_va = 0,
+        .num_ctas_va = 0,
+        .descs_va = mat.desc_dev.va,
+        .out_va = out_dev.va,
+        .pairs = m_prefill,
+        .x_src_div = 1,
+        .out_stride = n_rows,
+        .expert_mod = 1,
+        .out_f32 = 0,
+        .split_k = 0,
+    };
+    const gx: u32 = (m_prefill + 63) / 64;
+    for (0..warmup) |i| {
+        const s: ?*hal.Signal = if (i + 1 == warmup) sig else null;
+        try device.submitKernel(q, ck.gemm_a8_bm64, .{ gx, g_r, 1 }, .{ 256, 1, 1 }, 0, std.mem.asBytes(&g_args), s);
+    }
+    try device.waitSignal(q, sig, 5_000_000_000);
+    const t0_gemm = nowNs();
+    for (0..n_it) |i| {
+        const s: ?*hal.Signal = if (i + 1 == n_it) sig else null;
+        try device.submitKernel(q, ck.gemm_a8_bm64, .{ gx, g_r, 1 }, .{ 256, 1, 1 }, 0, std.mem.asBytes(&g_args), s);
+    }
+    try device.waitSignal(q, sig, 5_000_000_000);
+    const us_gemm = @as(f64, @floatFromInt(nowNs() - t0_gemm)) / (1000.0 * @as(f64, @floatFromInt(n_it)));
+    const tflops_gemm = (2.0 * @as(f64, @floatFromInt(m_prefill)) * @as(f64, @floatFromInt(n_rows)) * @as(f64, @floatFromInt(k_cols))) / (us_gemm * 1e6);
+
+    const cname = if (code_opt) |c| c.name() else "plain8";
+    try out.print("[BENCH] fitq_{s} [{d}x{d}] gemv_m1={d:.1}us ({d:.1} GB/s) sk4_m1={d:.1}us ({d:.1} GB/s) gemm_m128={d:.1}us ({d:.2} TFLOPS)\n", .{
+        cname, n_rows, k_cols, us_dec, bw_dec, us_sk4, bw_sk4, us_gemm, tflops_gemm,
+    });
 }
 
 fn testGroupedGemvCase(
@@ -678,7 +829,7 @@ fn testGroupedGemvCase(
         .x_is_pid = 0,
     };
     const kern = if (use_sk4) ck.gemv_a8_cta_sk4_grouped else ck.gemv_a8_grouped;
-    const nt: u32 = if (use_sk4) 128 else 64;
+    const nt: u32 = if (use_sk4) 256 else 64;
     try device.submitKernel(q, kern, .{ (n_rows + 63) / 64, n_exp, 1 }, .{ nt, 1, 1 }, 0, std.mem.asBytes(&g_args), null);
     try device.submitBarrierEx(q, &.{}, sig, .{ .release = .system });
     try device.waitSignal(q, sig, 5_000_000_000);

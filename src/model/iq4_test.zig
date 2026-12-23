@@ -26,6 +26,8 @@ const KindKernels = struct {
     gemm_a8_splitk: hal.KernelDesc,
     gemm_a8_bm16: hal.KernelDesc,
     gemm_a8_bm16_splitk: hal.KernelDesc,
+    gemm_a8_bm64: hal.KernelDesc,
+    gemm_a8_bm64_splitk: hal.KernelDesc,
 };
 
 const GgmlKernels = struct {
@@ -76,6 +78,10 @@ fn loadGgmlKernels(
         res.by_kind[i].gemm_a8_bm16 = try device.getKernel(mod, k_gemm_bm16);
         const k_gemm_bm16_sk = try bufPrintZ(&buf, "hix2_ggml_{s}_gemm_a8_bm16_splitk", .{sfx});
         res.by_kind[i].gemm_a8_bm16_splitk = try device.getKernel(mod, k_gemm_bm16_sk);
+        const k_gemm_bm64 = try bufPrintZ(&buf, "hix2_ggml_{s}_gemm_a8_bm64", .{sfx});
+        res.by_kind[i].gemm_a8_bm64 = try device.getKernel(mod, k_gemm_bm64);
+        const k_gemm_bm64_sk = try bufPrintZ(&buf, "hix2_ggml_{s}_gemm_a8_bm64_splitk", .{sfx});
+        res.by_kind[i].gemm_a8_bm64_splitk = try device.getKernel(mod, k_gemm_bm64_sk);
     }
     return res;
 }
@@ -370,8 +376,10 @@ fn testMatmulCase(
     if (use_gemm) {
         const split_k = split_k_or_sk4;
         const use_bm16 = (m_tokens <= 16);
-        const gx: u32 = if (use_bm16) (m_tokens + 15) / 16 else (m_tokens + 31) / 32;
+        const use_bm64 = (m_tokens > 32);
+        const gx: u32 = if (use_bm16) (m_tokens + 15) / 16 else if (use_bm64) (m_tokens + 63) / 64 else (m_tokens + 31) / 32;
         const gy: u32 = if (use_bm16) (r_total + 127) / 128 else g_r;
+        const nt: u32 = if (use_bm64) 256 else 128;
         if (split_k > 1) {
             const partial_dev = try arena.alloc(@as(usize, split_k) * m_tokens * r_total * @sizeOf(f32), 256);
             const g_args = abi.Hix2GgmlGemmA8Args{
@@ -390,7 +398,8 @@ fn testMatmulCase(
                 .out_f32 = 1,
                 .split_k = split_k,
             };
-            try device.submitKernel(q, if (use_bm16) kk.gemm_a8_bm16_splitk else kk.gemm_a8_splitk, .{ gx, gy, split_k }, .{ 128, 1, 1 }, 0, std.mem.asBytes(&g_args), null);
+            const kern = if (use_bm16) kk.gemm_a8_bm16_splitk else if (use_bm64) kk.gemm_a8_bm64_splitk else kk.gemm_a8_splitk;
+            try device.submitKernel(q, kern, .{ gx, gy, split_k }, .{ nt, 1, 1 }, 0, std.mem.asBytes(&g_args), null);
             const r_args = abi.Hix2V5SplitKReduceArgs{
                 .partial_va = partial_dev.va,
                 .row_scale_va = 0,
@@ -421,7 +430,8 @@ fn testMatmulCase(
                 .out_f32 = @intFromBool(out_f32),
                 .split_k = 0,
             };
-            try device.submitKernel(q, if (use_bm16) kk.gemm_a8_bm16 else kk.gemm_a8, .{ gx, gy, 1 }, .{ 128, 1, 1 }, 0, std.mem.asBytes(&g_args), sig);
+            const kern = if (use_bm16) kk.gemm_a8_bm16 else if (use_bm64) kk.gemm_a8_bm64 else kk.gemm_a8;
+            try device.submitKernel(q, kern, .{ gx, gy, 1 }, .{ nt, 1, 1 }, 0, std.mem.asBytes(&g_args), sig);
         }
     } else {
         const d_args = abi.Hix2GgmlGemvA8Args{
@@ -439,7 +449,7 @@ fn testMatmulCase(
             .use_slc = 1,
         };
         if (split_k_or_sk4 > 1) {
-            try device.submitKernel(q, kk.gemv_a8_cta_sk4, .{ g_r, m_tokens, 1 }, .{ 128, 1, 1 }, 0, std.mem.asBytes(&d_args), sig);
+            try device.submitKernel(q, kk.gemv_a8_cta_sk4, .{ g_r, m_tokens, 1 }, .{ 256, 1, 1 }, 0, std.mem.asBytes(&d_args), sig);
         } else {
             try device.submitKernel(q, kk.gemv_a8, .{ g_r, m_tokens, 1 }, .{ 64, 1, 1 }, 0, std.mem.asBytes(&d_args), sig);
         }
@@ -616,7 +626,7 @@ fn testMoeSuiteForKind(
     const err_grp = computeErrF16(got16, ref_a8);
     if (err_grp.nan_count != 0 or err_grp.rel_l2 > 1.2e-3) return error.VerificationFailed;
 
-    try device.submitKernel(q, kk.gemv_a8_cta_sk4_grouped, .{ g_r, num_experts, 1 }, .{ 128, 1, 1 }, 0, std.mem.asBytes(&grp_args), sig);
+    try device.submitKernel(q, kk.gemv_a8_cta_sk4_grouped, .{ g_r, num_experts, 1 }, .{ 256, 1, 1 }, 0, std.mem.asBytes(&grp_args), sig);
     try device.waitSignal(q, sig, 5_000_000_000);
     try arena.copyOut(device, std.mem.sliceAsBytes(got16), out_dev);
     const err_grp_sk4 = computeErrF16(got16, ref_a8);
@@ -728,12 +738,12 @@ fn benchShape(
     const bw_dec = (weight_bytes_f64 + @as(f64, @floatFromInt(k_cols))) / (us_dec * 1000.0);
 
     for (0..warmup) |_| {
-        try device.submitKernel(q, kk.gemv_a8_cta_sk4, .{ g_r, 1, 1 }, .{ 128, 1, 1 }, 0, std.mem.asBytes(&d_args), sig);
+        try device.submitKernel(q, kk.gemv_a8_cta_sk4, .{ g_r, 1, 1 }, .{ 256, 1, 1 }, 0, std.mem.asBytes(&d_args), sig);
         try device.waitSignal(q, sig, 5_000_000_000);
     }
     const t0_sk4 = nowNs();
     for (0..n_it) |_| {
-        try device.submitKernel(q, kk.gemv_a8_cta_sk4, .{ g_r, 1, 1 }, .{ 128, 1, 1 }, 0, std.mem.asBytes(&d_args), sig);
+        try device.submitKernel(q, kk.gemv_a8_cta_sk4, .{ g_r, 1, 1 }, .{ 256, 1, 1 }, 0, std.mem.asBytes(&d_args), sig);
         try device.waitSignal(q, sig, 5_000_000_000);
     }
     const us_sk4 = @as(f64, @floatFromInt(nowNs() - t0_sk4)) / (1000.0 * @as(f64, @floatFromInt(n_it)));
@@ -755,14 +765,14 @@ fn benchShape(
         .out_f32 = 0,
         .split_k = 0,
     };
-    const gx: u32 = (m_prefill + 31) / 32;
+    const gx: u32 = (m_prefill + 63) / 64;
     for (0..warmup) |_| {
-        try device.submitKernel(q, kk.gemm_a8, .{ gx, g_r, 1 }, .{ 128, 1, 1 }, 0, std.mem.asBytes(&g_args), sig);
+        try device.submitKernel(q, kk.gemm_a8_bm64, .{ gx, g_r, 1 }, .{ 256, 1, 1 }, 0, std.mem.asBytes(&g_args), sig);
         try device.waitSignal(q, sig, 5_000_000_000);
     }
     const t0_gemm = nowNs();
     for (0..n_it) |_| {
-        try device.submitKernel(q, kk.gemm_a8, .{ gx, g_r, 1 }, .{ 128, 1, 1 }, 0, std.mem.asBytes(&g_args), sig);
+        try device.submitKernel(q, kk.gemm_a8_bm64, .{ gx, g_r, 1 }, .{ 256, 1, 1 }, 0, std.mem.asBytes(&g_args), sig);
         try device.waitSignal(q, sig, 5_000_000_000);
     }
     const us_gemm = @as(f64, @floatFromInt(nowNs() - t0_gemm)) / (1000.0 * @as(f64, @floatFromInt(n_it)));
@@ -803,6 +813,8 @@ pub fn runTestIq4(
         try testMatmulCase(allocator, device, q, sig, k, &arena, kind, 256, 512, 16, false, true, 1, sbase + 4, kind.name(), out);
         try testMatmulCase(allocator, device, q, sig, k, &arena, kind, 300, 512, 16, false, true, 1, sbase + 7, kind.name(), out);
         try testMatmulCase(allocator, device, q, sig, k, &arena, kind, 197, 512, 33, true, true, 1, sbase + 5, kind.name(), out);
+        try testMatmulCase(allocator, device, q, sig, k, &arena, kind, 256, 512, 65, false, true, 1, sbase + 8, kind.name(), out);
+        try testMatmulCase(allocator, device, q, sig, k, &arena, kind, 128, 512, 65, false, true, 2, sbase + 9, kind.name(), out);
         try testMatmulCase(allocator, device, q, sig, k, &arena, kind, 128, 512, 16, false, true, 2, sbase + 6, kind.name(), out);
         try testMoeSuiteForKind(allocator, device, q, sig, k, &arena, kind, out);
     }
@@ -814,6 +826,8 @@ pub fn runTestIq4(
     try benchShape(allocator, device, q, sig, k, &arena, .q5_k, 2048, 2048, iters, out);
     try benchShape(allocator, device, q, sig, k, &arena, .q6_k, 2048, 2048, iters, out);
     try benchShape(allocator, device, q, sig, k, &arena, .q8_0, 2048, 2048, iters, out);
+    try benchShape(allocator, device, q, sig, k, &arena, .q4_k, 2048, 6144, iters, out);
+    try benchShape(allocator, device, q, sig, k, &arena, .q8_0, 2048, 6144, iters, out);
 
     const ev_end = ebpf_monitor.readKfdEvictedMs();
     try out.print("[SUMMARY] ggml test suite PASS (kfd_evicted_ms_delta={d})\n", .{ev_end -| ev_start});

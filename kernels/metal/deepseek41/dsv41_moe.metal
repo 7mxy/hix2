@@ -444,11 +444,40 @@ kernel void hix2_ds41_dense_bf16_gemv(
     if (m >= a.m_tokens) return;
     device const uint16_t* x = reinterpret_cast<device const uint16_t*>(a.x_va) + uint64_t(m) * a.k_cols;
     float acc = 0.0f;
-    for (uint32_t k = lane * 4u; k < a.k_cols; k += 128u) {
-        for (uint32_t j = 0u; j < 4u; ++j) {
-            const float xv = hix2_h_bits2f(x[k + j]);
-            const float wv = (a.w_is_bf16 != 0u) ? hix2_bf16_bits2f(w[k + j]) : hix2_h_bits2f(w[k + j]);
-            acc = fma(xv, wv, acc);
+    if ((a.k_cols & 7u) == 0u && ((reinterpret_cast<uint64_t>(x) & 15ull) == 0ull) && ((reinterpret_cast<uint64_t>(w) & 15ull) == 0ull)) {
+        const uint32_t k8 = a.k_cols >> 3;
+        device const uint4* x4 = reinterpret_cast<device const uint4*>(x);
+        device const uint4* w4 = reinterpret_cast<device const uint4*>(w);
+        for (uint32_t idx = lane; idx < k8; idx += 32u) {
+            const uint4 xv = x4[idx];
+            const uint4 wv = w4[idx];
+            const half2 x0 = as_type<half2>(xv.x), x1 = as_type<half2>(xv.y);
+            const half2 x2 = as_type<half2>(xv.z), x3 = as_type<half2>(xv.w);
+            if (a.w_is_bf16 != 0u) {
+                const float2 w0 = as_type<float2>(uint2(wv.x << 16, wv.x & 0xFFFF0000u));
+                const float2 w1 = as_type<float2>(uint2(wv.y << 16, wv.y & 0xFFFF0000u));
+                const float2 w2 = as_type<float2>(uint2(wv.z << 16, wv.z & 0xFFFF0000u));
+                const float2 w3 = as_type<float2>(uint2(wv.w << 16, wv.w & 0xFFFF0000u));
+                acc = fma(float(x0.x), w0.x, acc); acc = fma(float(x0.y), w0.y, acc);
+                acc = fma(float(x1.x), w1.x, acc); acc = fma(float(x1.y), w1.y, acc);
+                acc = fma(float(x2.x), w2.x, acc); acc = fma(float(x2.y), w2.y, acc);
+                acc = fma(float(x3.x), w3.x, acc); acc = fma(float(x3.y), w3.y, acc);
+            } else {
+                const half2 w0 = as_type<half2>(wv.x), w1 = as_type<half2>(wv.y);
+                const half2 w2 = as_type<half2>(wv.z), w3 = as_type<half2>(wv.w);
+                acc = fma(float(x0.x), float(w0.x), acc); acc = fma(float(x0.y), float(w0.y), acc);
+                acc = fma(float(x1.x), float(w1.x), acc); acc = fma(float(x1.y), float(w1.y), acc);
+                acc = fma(float(x2.x), float(w2.x), acc); acc = fma(float(x2.y), float(w2.y), acc);
+                acc = fma(float(x3.x), float(w3.x), acc); acc = fma(float(x3.y), float(w3.y), acc);
+            }
+        }
+    } else {
+        for (uint32_t k = lane * 4u; k < a.k_cols; k += 128u) {
+            for (uint32_t j = 0u; j < 4u; ++j) {
+                const float xv = hix2_h_bits2f(x[k + j]);
+                const float wv = (a.w_is_bf16 != 0u) ? hix2_bf16_bits2f(w[k + j]) : hix2_h_bits2f(w[k + j]);
+                acc = fma(xv, wv, acc);
+            }
         }
     }
     acc = simd_sum(acc);

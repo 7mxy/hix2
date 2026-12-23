@@ -183,6 +183,7 @@ pub const Ds41ExpertBank = union(enum) {
         desc0_w2: abi.Hix2Hi2V6Desc,
         offloaded: bool,
         moe_all_soa_shfl: bool = false,
+        moe_all_w13_coal_ok: bool = false,
         all_soa: bool = false,
     },
     mxfp: struct {
@@ -400,6 +401,7 @@ pub const LayerWeights = struct {
     shared_w2: ?Ds41Mat = null,
     shared_w13_has_cb3: bool = false,
     moe_all_soa_shfl: bool = false,
+    moe_all_w13_coal_ok: bool = false,
     experts: Ds41ExpertBank,
     compress_ratio: u32,
     kv_source_slot: ?usize,
@@ -2610,6 +2612,7 @@ pub fn loadFromPathEx(
                 const w2_descs = try allocator.alloc(abi.Hix2Hi2V6Desc, ne_loc);
                 defer allocator.free(w2_descs);
                 var all_soa_shfl = (ne_loc > 0);
+                var all_w13_coal_ok = (ne_loc > 0);
                 var all_soa = (ne_loc > 0);
                 const ShflCheck = struct {
                     fn ok(d: abi.Hix2Hi2V6Desc) bool {
@@ -2640,6 +2643,9 @@ pub fn loadFromPathEx(
                     if (!ShflCheck.ok(w1_descs[ei_loc]) or !ShflCheck.ok(w3_descs[ei_loc]) or !ShflCheck.ok(w2_descs[ei_loc])) {
                         all_soa_shfl = false;
                     }
+                    if (w1_descs[ei_loc].n_words > 28 or w3_descs[ei_loc].n_words > 28) {
+                        all_w13_coal_ok = false;
+                    }
                 }
                 const w1_dva = (try l_arena.allocUpload(device, std.mem.sliceAsBytes(w1_descs), 256)).va;
                 const w3_dva = (try l_arena.allocUpload(device, std.mem.sliceAsBytes(w3_descs), 256)).va;
@@ -2664,6 +2670,7 @@ pub fn loadFromPathEx(
                     .desc0_w2 = w2_descs[0],
                     .offloaded = false,
                     .moe_all_soa_shfl = all_soa_shfl,
+                    .moe_all_w13_coal_ok = all_w13_coal_ok,
                     .all_soa = all_soa,
                 } };
             }
@@ -2903,6 +2910,10 @@ pub fn loadFromPathEx(
             .shared_w13_has_cb3 = shared_w13_has_cb3,
             .moe_all_soa_shfl = switch (experts_bank) {
                 .hi2v6 => |h| h.moe_all_soa_shfl,
+                else => false,
+            },
+            .moe_all_w13_coal_ok = switch (experts_bank) {
+                .hi2v6 => |h| h.moe_all_w13_coal_ok,
                 else => false,
             },
             .experts = experts_bank,

@@ -682,6 +682,71 @@ struct Hix2Ds41SparseMlaMqaRingArgs {
     uint32_t flags;
 };
 
+struct Hix2Ds41IndexerTopkMultiArgs {
+    uint64_t scores_va;        /* float[m_tokens, score_stride] */
+    uint64_t out_indices_va;   /* int32_t[m_tokens, topk] */
+    uint64_t out_cand_va;      /* uint8_t[m_tokens, score_stride] or 0 */
+    uint64_t out_cand_rows_va; /* int32_t[m_tokens, cand_row_stride] or 0 */
+    uint64_t out_cand_len_va;  /* uint32_t[m_tokens] or 0 */
+    uint64_t scratch_va;       /* per-token multi-TG radix workspace */
+    uint32_t m_tokens;
+    uint32_t score_stride;
+    uint32_t start_pos;
+    uint32_t ratio;
+    uint32_t fixed_kv_len;
+    uint32_t topk;             /* 512 */
+    uint32_t candidate_blocks; /* 2048 or 0 */
+    uint32_t block_size;       /* 8 */
+    uint32_t cand_row_stride;  /* e.g. 16384 */
+    uint32_t n_tg;             /* 64 */
+};
+
+struct Hix2Ds41IndexerScoreI8CrowsArgs {
+    uint64_t q_idx_va;         /* uint16_t[m_tokens, n_heads, head_dim] f16 */
+    uint64_t weights_va;       /* uint16_t[m_tokens, n_heads] f16 */
+    uint64_t k_idx_i8_va;      /* int8_t[cap, head_dim] */
+    uint64_t k_idx_sc_va;      /* uint16_t[cap] f16 per-row scale */
+    uint64_t cand_rows_va;     /* int32_t[m_tokens, cand_row_stride] or 0 */
+    uint64_t cand_len_va;      /* uint32_t[m_tokens] or 0 */
+    uint64_t cand_mask_va;     /* uint8_t[m_tokens, kv_len] or 0 */
+    uint64_t out_scores_va;    /* float[m_tokens, out_stride] */
+    uint32_t m_tokens;
+    uint32_t kv_len;
+    uint32_t out_stride;
+    uint32_t n_heads;          /* 32 */
+    uint32_t head_dim;         /* 128 */
+    uint32_t cand_row_stride;
+    uint32_t start_pos;
+    uint32_t ratio;
+    float weight_scale;
+    uint32_t use_cand_mask;
+};
+
+struct Hix2Ds41SparseMlaMqaI8Args {
+    uint64_t q_va;           /* uint16_t[m_tokens, n_heads, 512] */
+    uint64_t window_va;      /* uint16_t[window_cap, 512] */
+    uint64_t recent_kv_va;   /* uint16_t[prefill_kv_len, 512] */
+    uint64_t main_kv_i8_va;  /* int8_t[main_kv_stride, 512] or 0 */
+    uint64_t selected_va;    /* int32_t[m_tokens, selected_stride] or 0 */
+    uint64_t sink_va;        /* float[n_heads] */
+    uint64_t out_va;         /* uint16_t[m_tokens, n_heads, 512] */
+    uint64_t partial_o_va;   /* float[m_tokens, split_k, n_heads, 512] when split_k > 1 */
+    uint64_t partial_lse_va; /* float2(high, denom)[m_tokens, split_k, n_heads] when split_k > 1 */
+    uint32_t m_tokens;
+    uint32_t start_pos;
+    uint32_t n_heads;        /* <= 64 */
+    uint32_t head_dim;       /* 512 */
+    uint32_t window_cap;
+    uint32_t ratio;
+    uint32_t selected_k;
+    uint32_t selected_stride;
+    uint32_t prefill_kv_len;
+    uint32_t split_k;        /* 1 = direct out_va; >1 = write partial_o + partial_lse */
+    float scale;
+    uint32_t pad0;
+    uint64_t main_kv_sc_va;  /* uint16_t[main_kv_stride, 16] f16 per-32 group scales */
+};
+
 #ifdef __cplusplus
 }
 #endif
@@ -734,6 +799,9 @@ static_assert(sizeof(struct Hix2Ds41IndexerTopkRadixArgs) == 104, "Hix2Ds41Index
 static_assert(sizeof(struct Hix2Ds41KvQuantI8G32Args) == 32, "Hix2Ds41KvQuantI8G32Args size");
 static_assert(sizeof(struct Hix2Ds41RouterGemmI8Args) == 80, "Hix2Ds41RouterGemmI8Args size");
 static_assert(sizeof(struct Hix2Ds41SparseMlaMqaRingArgs) == 136, "Hix2Ds41SparseMlaMqaRingArgs size");
+static_assert(sizeof(struct Hix2Ds41IndexerTopkMultiArgs) == 88, "Hix2Ds41IndexerTopkMultiArgs size");
+static_assert(sizeof(struct Hix2Ds41IndexerScoreI8CrowsArgs) == 104, "Hix2Ds41IndexerScoreI8CrowsArgs size");
+static_assert(sizeof(struct Hix2Ds41SparseMlaMqaI8Args) == 128, "Hix2Ds41SparseMlaMqaI8Args size");
 #endif
 
 #endif /* HIX2_DEEPSEEK41_ABI_H */

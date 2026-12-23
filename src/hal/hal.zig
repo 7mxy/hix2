@@ -1,5 +1,6 @@
 const std = @import("std");
 pub const aql_graph = @import("aql_graph.zig");
+pub const hsaco_bundle = @import("hsaco_bundle.zig");
 pub const AqlGraph = aql_graph.AqlGraph;
 pub const PatchKind = aql_graph.PatchKind;
 pub const PatchSlot = aql_graph.PatchSlot;
@@ -328,6 +329,18 @@ pub const DeviceHAL = struct {
         const gfx = self.gfxTarget(dev);
         if (gfx == CPU_GFX_TARGET) {
             return try self.loadHsaco(dev, &.{});
+        }
+        if (std.mem.eql(u8, hsaco_dir, hsaco_bundle.EMBEDDED_SENTINEL)) {
+            if (gfx == 0) return error.FileNotFound;
+            var arch_buf: [16]u8 = undefined;
+            const arch = formatGfxArch(gfx, &arch_buf);
+            var name_buf: [256]u8 = undefined;
+            const eff_name = if (gfx == METAL_GFX_TARGET and std.mem.endsWith(u8, filename, ".hsaco")) blk_m: {
+                const stem = filename[0 .. filename.len - ".hsaco".len];
+                break :blk_m try std.fmt.bufPrint(&name_buf, "{s}.metallib", .{stem});
+            } else filename;
+            const elf = try hsaco_bundle.lookupEmbedded(arch, eff_name);
+            return try self.loadHsaco(dev, elf);
         }
         const elf = blk_read: {
             var name_buf: [256]u8 = undefined;
@@ -955,4 +968,63 @@ test "DeviceHAL SDMA and link-gate vtable dispatch and defaults" {
     try dev_sdma.linkHold(.{ .dev_idx = 0, .idx = 0 }, false);
     try std.testing.expectEqual(@as(i64, (1 << 62) - 2), mock.gate_val);
     try std.testing.expectEqual(@as(u64, 0x5008), dev_sdma.linkGateSignal(0).?.valueVa());
+}
+
+test "hsaco_bundle integration and loadHsacoFile embedded fallback" {
+    _ = hsaco_bundle;
+    const allocator = std.testing.allocator;
+    const entries = [_]hsaco_bundle.Entry{
+        .{ .arch = "gfx1030", .name = "demo.hsaco", .data = "FAKE_ELF_1030" },
+        .{ .arch = "gfx1100", .name = "demo.hsaco", .data = "FAKE_ELF_1100" },
+    };
+    const packed_buf = try hsaco_bundle.encodeBundle(allocator, &entries, .zlib);
+    defer allocator.free(packed_buf);
+    hsaco_bundle.setEmbeddedBundle(packed_buf);
+    defer hsaco_bundle.setEmbeddedBundle(&.{});
+
+    const MockLoad = struct {
+        seen: []const u8 = &.{},
+        fn loadHsaco(ctx: *anyopaque, _: u32, elf: []const u8) Error!ModuleHandle {
+            const st: *@This() = @ptrCast(@alignCast(ctx));
+            st.seen = elf;
+            return .{ .dev_idx = 0, .idx = 1 };
+        }
+        fn gfxTarget(_: *anyopaque, _: u32) u32 {
+            return 100300;
+        }
+    };
+    var mock = MockLoad{};
+    var vt = DeviceHAL.VTable{
+        .initDevices = undefined,
+        .deinit = undefined,
+        .allocMem = undefined,
+        .importDmabuf = undefined,
+        .freeMem = undefined,
+        .enablePeerAccess = undefined,
+        .loadHsaco = MockLoad.loadHsaco,
+        .getKernel = undefined,
+        .createQueue = undefined,
+        .destroyQueue = undefined,
+        .submitKernel = undefined,
+        .submitKernelEx = undefined,
+        .flushQueue = undefined,
+        .submitBarrier = undefined,
+        .waitSignal = undefined,
+        .pollSignal = undefined,
+        .submitCopyAsync = undefined,
+        .submitCopyBatchAsync = undefined,
+        .copyH2D = undefined,
+        .copyD2H = undefined,
+        .allocSignal = undefined,
+        .freeSignal = undefined,
+        .simdCount = undefined,
+        .gfxTarget = MockLoad.gfxTarget,
+        .beginGraphCapture = undefined,
+        .endGraphCapture = undefined,
+        .replayGraph = undefined,
+    };
+    const dev = DeviceHAL{ .ctx = &mock, .vtable = &vt };
+    _ = try dev.loadHsacoFile(allocator, std.testing.io, 0, hsaco_bundle.EMBEDDED_SENTINEL, "demo.hsaco");
+    try std.testing.expectEqualStrings("FAKE_ELF_1030", mock.seen);
+    try std.testing.expectError(error.FileNotFound, dev.loadHsacoFile(allocator, std.testing.io, 0, hsaco_bundle.EMBEDDED_SENTINEL, "missing.hsaco"));
 }

@@ -135,12 +135,17 @@ fn probeHsacoRoot(io: std.Io, root_dir: []const u8, backend_kind: hal.BackendKin
     return false;
 }
 
+const EMBEDDED_HSACO_BUNDLE: []const u8 = @embedFile("embedded_hsaco_bundle");
+
 fn resolveHsacoDir(io: std.Io, override: ?[]const u8, backend_kind: hal.BackendKind) []const u8 {
     if (override) |d| return d;
     if (backend_kind == .metal) {
         if (probeHsacoRoot(io, "zig-out/metallib", .metal)) return "zig-out/metallib";
         if (probeHsacoRoot(io, "zig-out/hsaco", .metal)) return "zig-out/hsaco";
         return "zig-out/metallib";
+    }
+    if (backend_kind != .cpu and hal.hsaco_bundle.hasEmbedded()) {
+        return hal.hsaco_bundle.EMBEDDED_SENTINEL;
     }
     if (probeHsacoRoot(io, "zig-out/hsaco", backend_kind)) return "zig-out/hsaco";
     if (probeHsacoRoot(io, "/opt/hix2/hsaco", backend_kind)) return "/opt/hix2/hsaco";
@@ -472,6 +477,7 @@ pub fn main(init: std.process.Init) !void {
         }
     }
 
+    hal.hsaco_bundle.setEmbeddedBundle(EMBEDDED_HSACO_BUNDLE);
     const hsaco_dir = resolveHsacoDir(io, cli.hsaco_dir_opt, cli.backend_kind);
     const gpu_list = try cli_args.resolveGpuList(&cli, allocator, out);
     defer allocator.free(gpu_list);

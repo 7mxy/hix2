@@ -1,11 +1,12 @@
 # `hix2` Benchmarks & Verification Receipts
 
-Measured on AMD **Radeon PRO V620 (`gfx1030`)**, **RX 7900 XTX (`gfx1100`)**, **Radeon PRO V520 / BC-160 (`gfx1011`, experimental)**, and **x86_64 CPU SIMD (`AVX2`)**.
+Measured on AMD **Radeon PRO V620 (`gfx1030`)**, **RX 7900 XTX (`gfx1100`)**, **Radeon PRO V520 / BC-160 (`gfx1011`, experimental)**, **Apple Silicon Metal (`M4 Pro` / `M5 Ultra`, `hix2-kir-metal`)**, and **CPU SIMD (`AVX-512` / `AVX2` / ARM64 `NEON`)**.
 All GPU runs use zero-ROCm `/dev/kfd` usermode AQL queues (`zero_rocm_maps=true`, `wave=32`, `scratch=0B`, `kfd_evicted_ms_delta=0 ms`). See [docs/MANUAL.md](MANUAL.md) for CLI syntax and [docs/ARCHITECTURE.md](ARCHITECTURE.md) for design details.
 
 - **Radeon PRO V620 (`gfx1030`):** 72 CUs / 144 SIMDs, 128 MiB Infinity Cache (L3), 512 GB/s peak GDDR6 (`par1-cs25` PEX88096 topology), VCN 3.0.
 - **RX 7900 XTX (`gfx1100`):** >=96 CUs, 96 MiB L3 (`192.168.1.133`), VCN 4.0, Wave32 WMMA prefill and ViT.
 - **Radeon PRO V520 / BC-160 (`gfx1011`, experimental):** 36 CUs / 72 SIMDs, 4 MiB L2 (`0` L3 Infinity Cache), 8 GiB HBM2 (`2048-bit`, ~512 GB/s); dot-product ops (`v_dot2_f32_f16`, `v_dot4_i32_i8`) verified on live silicon (`gfx1010`/`gfx1012` remain unverified).
+- **Apple Silicon (`hix2-kir-metal`, macOS):** Apple M5 Ultra (`AGXMetalG17X`, 64 GPU cores, `apple10`, Metal 4, `tensor_ops=true`, `nax=true`, `222.7 GiB` unified VRAM) and Apple M4 Pro.
 - **CPU SIMD (`--backend cpu`):** EPYC 7K62 (`AVX2`) and Ryzen 7 5800X3D (`AVX2`).
 
 ---
@@ -32,6 +33,24 @@ flowchart LR
   - `hix2_qwen4_gdn_recurrence_f32` / `hix2_qwen4_gdn_chunk_scan_32_f32`: `vgpr=60/64 (16w/simd, lds=8192B)` & `vgpr=77/80 (6w/simd, lds=20480B)`, `scratch=0B` (`gfx1030` and `gfx1100`).
   - `hix2_v5_gemm_a8_bm64` / `hix2_qwen4_moe_unrot_swiglu_fwht_i8`: `gfx1030` `vgpr=202/208` (`195/208` `gfx1100`, `lds=17152B`) & `vgpr=34/64 (lds=32B, 16w/simd)`, `scratch=0B`.
 - **CPU ISA Audit (`zig build cpu-isa-audit`, CI run `48306886238`):** `cpu_avx2.o` (`18` AVX2 kernels, `ymm=2308`, `vfmadd=626`, `zmm=0`), `cpu_avx512.o` (`18` AVX-512 kernels, `zmm=2103`, `vfmadd=629`), `non_avx512_zmm=0` across `2,744` scanned functions.
+
+---
+
+## 1A. DeepSeek-V4.1 (`HI2 v6.2 2.8bpw`, `M5 Ultra` Metal Wave 5, `PR #226`)
+
+Measured in live `hix2 serve` (`BENCHMARKING.md` `--max-ctx 262144`, loopback `127.0.0.1`, `cached_tokens=0`, `env -u HIX2_MTP_PROF -u HIX2_DSV41_PHASE_PROF`) on **Apple M5 Ultra (`AGXMetalG17X`, `222.7 GiB` unified VRAM)** serving `DeepSeek-V4.1-Flash-1214-HI2-2.8-M5U-qad` (`HI2 v6.2` `2.8 bpw` + NVMe lossless MXFP8 Engrams layers `1` & `14` + lossless MXFP4/MXFP8 DSpark MTP `mtp.0/1/2`). Native `MXFP4`/`MXFP8` NAX serving (`PR #223`) also runs on Metal; RDNA2 `8× V620` serving runtime is in-flight (`PR #218`).
+
+| Workload | `#226` (`--speculator auto`) | `#226` (`--speculator none`) | Notes / Needles |
+|---|---:|---:|---|
+| `math512` (`c=1`) | **`42.87 tok/s`** | `37.00 tok/s` | `+37.4%` vs `#225` (`31.20`); DSpark `58.74%` accept (`3.110 tok/step`) |
+| `code512` (`c=1`) | **`36.93 tok/s`** | `36.97 tok/s` | `+29.4%` vs `#225` (`28.55`) |
+| Cold `16K` PF / Dec | **`1,643.06` / `41.26 tok/s`** | `1,662.02` / `36.11 tok/s` | `+76.3%` decode vs `#225` |
+| Cold `64K` PF / Dec | **`1,504.32` / `38.54 tok/s`** | `1,514.46` / `35.54 tok/s` | `cached=0` |
+| Cold `128K` PF / Dec | **`1,360.54` / `45.90 tok/s`** | `1,367.93` / `34.75 tok/s` | Needle **PASS** |
+| Cold `200K` PF / Dec | **`1,224.81` / `32.23 tok/s`** | `1,228.29` / `33.98 tok/s` | Needle **PASS** |
+| Cold `256K` PF / Dec | **`1,144.16` / `41.87 tok/s`** | `1,145.23` / `33.45 tok/s` | Needle **PASS** (`4.8×` vs `#225` `auto`) |
+| `c4_4k` agg decode | **`28.74 tok/s`** (`8.04`/req) | `29.16 tok/s` (`8.11`/req) | ITL p50 `112.96 ms` / `111.34 ms` |
+| `mixed_1dec4k_1cold16k` | **`1,361.19` PF / `21.44` dec** | `1,408.48` PF / `21.03` dec | dec ITL p50 `27.73 ms` / `27.37 ms` |
 
 ---
 

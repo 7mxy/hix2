@@ -9,7 +9,7 @@ We adopt a three-tier cascade (**Option A -> Option B -> Option C**), with **`Qw
 | Tier | Architecture | Training Required | Context Window | Role |
 |---|---|---|---|---|
 | **Option A** *(implemented here)* | Training-free Retrieval-Head Attention Extraction (`LFM3`, `Qwen4`) | None (`0` weights added; optional offline head calibration) | Native `262K+` | Immediate zero-decode Spotlight natively in `hix2` over already-loaded models |
-| **Option B** *(next)* | Native `ctxprune-small` (`mmBERT-small`) bidirectional encoder | Uses open `ctxprune-small` weights (`~150M–300M`) | Chunked / sliding encoder windows | Sub-50 ms low-cost scorer for local diff hunks & short/medium files |
+| **Option B** *(implemented)* | Native `ctxprune-small` (`ModernBertForTokenClassification`) bidirectional encoder | Uses open `ctxprune-small` weights (`darioooooo0o/ctxprune-small`) | Sliding `8,192`-tok windows (`1,024` overlap) | CPU SIMD (`macOS` & `Linux`, zero GPU) low-cost scorer on `/v1/spotlight` |
 | **Option C** *(implemented)* | `LFM3-Omni-2B` Spotlight Head & SWE Distillation Sidecar (`--spotlight-head`) | `97.9 KiB` (`[6, 16]` weights/temps + 2-layer MLP) | Native long context (`128K–262K+`) | Calibrated `[0.0, 1.0]` contextual scorer running natively in `hix2` |
 
 ---
@@ -86,11 +86,9 @@ Because `EngineBackend.spotlightScore`, `Lfm3Engine.spotlightScore`, and `runner
 
 ---
 
-## Option B: Native `ctxprune-small` (`mmBERT-small`) Encoder Tier
+## Option B: Native `ctxprune-small` (`ModernBertForTokenClassification`) Encoder Tier
 
-As the lightweight local scorer tier:
-- Load `mmBERT-small` (`ctxprune-small`) weights natively in `hix2` (`FP16`/`INT8`) as a bidirectional contextual encoder with token-level relevance projection.
-- **Routing rule**: When `request` total tokens fit within the encoder budget and `model` selects `ctxprune-small` (or under `thinking: "low"` cascade policies), score `[state; source; query; item_i]` chunks in parallel across batches; when context spans full-file / cross-repo `32K–262K+` files, fall back transparently to Option A/C on the same `/v1/spotlight` Stencil endpoint.
+Implemented in [`src/model/modernbert/`](../src/model/modernbert/) and wired into `hix2 serve` (`--backend cpu` auto-selected on Linux & macOS, zero GPU required). Runs multi-threaded CPU SIMD bidirectional attention (`8,192`-token sliding windows with `1,024`-token overlap, keeping header + active query inside every chunk for >8K inputs) and exposes the exact same `/v1/spotlight` Stencil contract. See [docs/SPOTLIGHT_AND_DECISIONS.md](SPOTLIGHT_AND_DECISIONS.md) for API usage.
 
 ---
 

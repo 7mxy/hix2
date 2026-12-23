@@ -2,14 +2,14 @@
 
 Bare-metal Zig 0.17.1 inference engine for AMD RDNA1/2/3 GPUs and Apple Silicon (`hix2-kir-metal`) — no ROCm runtime required on Linux.
 
-Serves **Mistral-5-Nano**, **Muse-Glimmer-1.5**, **Inkling-2-Mini**, **Qwen4**, **LFM3-Omni**, **DeepSeek-V4.1** (`Metal`), and **LiquidAI `d1-Omni-2B` / `d1-2B`** (`System One` decision API) over OpenAI-, Anthropic-, and System One-compatible HTTP/SSE APIs.
+Serves **Mistral-5-Nano**, **Muse-Glimmer-1.5**, **Inkling-2-Mini**, **Qwen4**, **LFM3-Omni**, **DeepSeek-V4.1** (`Metal`), **LiquidAI `d1-Omni-2B` / `d1-2B`** (Decision API), and **`ctxprune-small`** (Spotlight) over unified OpenAI (`/v1/chat/completions`, `/v1/completions`), Anthropic (`/v1/messages`), Stencil Spotlight (`/v1/spotlight`), and System One Decision (`/v1/decisions`) HTTP/SSE APIs.
 
 ## Highlights
 
 - **No ROCm runtime:** Talks directly to Linux `/dev/kfd`. Ships as a `17MB` static binary or `28.9MB` distroless container.
-- **Fast RDNA2/RDNA3 execution:** Ahead-of-time Wave32 kernels, persistent decode megakernels, AQL graph cache, and peer-to-peer `TP=1, 2, 4`.
-- **Multimodal & batching:** Linux `io_uring` server, RadixTree prefix caching, memory offload, and hardware VCN 3.0/4.0 JPEG/MJPEG decode.
-- **CPU backend:** Built-in x86_64 AVX2 / AVX-512 backend (`--backend cpu`) for GPU-free tests and benchmarks.
+- **Fast RDNA1/2/3 & Apple Silicon execution:** Ahead-of-time Wave32 `HIX2-KIR` kernels (`kTargetArch`), persistent decode megakernels, AQL graph cache, peer-to-peer `TP=1, 2, 4`, and native `hix2-kir-metal` (Metal 4 / NAX).
+- **Unified HTTP engine:** Linux `io_uring` server for generation, zero-decode **Spotlight** (`/v1/spotlight`) and single-pass **Decision** (`/v1/decisions`) APIs, RadixTree prefix caching, memory offload, and hardware VCN 3.0/4.0 JPEG/MJPEG decode.
+- **CPU SIMD backend:** Built-in `--backend cpu` (`AVX-512` / `AVX2` / ARM64 `NEON`) for GPU-free serving (`ctxprune-small`, `LFM3`, `d1`) and diagnostics.
 
 ## Architecture
 
@@ -24,19 +24,19 @@ The full component map, including the eBPF watchdog, weight loader, prefix and K
 |---|---|---|---|
 | **Mistral-5-Nano** (`95B-A7B`, `HI2 v6.2 + QAD` + native `MXFP4` + graphed/batched MTP + `dsa_kvstream` + Radix Prefix Cache + VCN Pixtral Vision + `GLP v1–v4`) | Text, Image | 1, 2, or 4 GPUs (`TP=1, 2, 4` P2P) | — |
 | **Muse-Glimmer-1.5** (`30B`, `FITQ` + `DFlash-2` `block_size=16` + `GLP`) | Text | 1 GPU (`gfx1030` / `gfx1100`) | — |
-| **DeepSeek-V4.1** (`HI2 v6.2` + native `MXFP4`/`MXFP8` packer & KFD kernel tests) | Text | Apple Silicon Metal (`M5U`) | `pack` / `test deepseek-mxfp*` |
-| **Inkling-2-Mini** (`HI2 v4.1` + DSpark) | Text, Image, MJPEG | 1–8 GPUs (`TP=1, 2, 4` P2P) | — |
-| **Qwen4** (`HI2 v5` / `v6.0` / `v6.1` + `FITQ` + MTP / DFlash2 / SoloSpec + GLP v1–v4 + VCN Vision + `--moe-topk`) | Text, Image, MJPEG | 1, 2, or 4 GPUs | — |
+| **DeepSeek-V4.1** (`HI2 v6.x` `2.8bpw` QAD + native `MXFP4`/`MXFP8`, NVMe lossless MXFP8 Engrams layers `1` & `14`, DSpark MTP, sparse MLA `262K`) | Text | Apple Silicon Metal (`M5U`; RDNA2 `8× V620` serve in-flight in `#218`) | `pack` / `test deepseek-mxfp*` / `test deepseek-engram-mtp` |
+| **Inkling-2-Mini** (`HI2 v4.1` + DSpark) | Text, Image, MJPEG | 1–8 GPUs (`TP=1, 2, 4` P2P; `RDNA1/2/3`) | — |
+| **Qwen4** (`HI2 v5` / `v6.0` / `v6.1` + `FITQ` + MTP / DFlash2 / SoloSpec + GLP v1–v4 + VCN Vision + `--moe-topk` + `/v1/spotlight`) | Text, Image, MJPEG | 1, 2, or 4 GPUs (`RDNA1/2/3`) | — |
 | **Qwen4** (`GGUF IQ4`) | Text | 1 GPU | — |
-| **LFM3-Omni / LFM3-2B** (`+ GLP v1–v4`) | Text, Image, Video, Audio, Speech | 1 GPU (`RDNA1/2/3` & Apple Silicon Metal) | `serve` (`--backend cpu`: `AVX-512` / `AVX2` / ARM64) / `test` / `bench` |
-| **LiquidAI `d1-Omni-2B` / `d1-2B`** (`D1Model`, System One API) | Text, Image, Video (`VCN`), Audio (`d1-Omni-2B`) | 1 GPU (`gfx1011`, `gfx1030`, `gfx1100`, Metal) | `serve --backend cpu` (`AVX-512` / `AVX2` / ARM64) / `test lfm3` |
-| **ctxprune-small** (`ModernBertForTokenClassification`) | Text (`GET/POST /v1/spotlight`) | `Vektor-1` / CPU SIMD (`macOS` & `Linux`, no GPU needed) | `zig build modernbert-test` |
+| **LFM3-Omni / LFM3-2B** (`+ GLP v1–v4`, SWA ring `256K`, `/v1/spotlight` + `--spotlight-head`) | Text, Image, Video, Audio, Speech | 1 GPU (`RDNA1/2/3` & Apple Silicon Metal) | `serve` (`--backend cpu`: `AVX-512` / `AVX2` / ARM64 `NEON`) / `test` / `bench` |
+| **LiquidAI `d1-Omni-2B` / `d1-2B`** (`D1Model`, `/v1/decisions`) | Text, Image, Video (`VCN`), Audio (`d1-Omni-2B`) | 1 GPU (`gfx1011`, `gfx1030`, `gfx1100`, Metal) | `serve --backend cpu` (`AVX-512` / `AVX2` / ARM64 `NEON`) / `test lfm3` |
+| **ctxprune-small** (`ModernBertForTokenClassification`) | Text (`GET/POST /v1/spotlight`) | CPU SIMD (`--backend cpu` auto-selected on `macOS` & `Linux`, no GPU needed) | `zig build modernbert-test` |
 | **Vektor-1** | Text self-test | — | `test vektor1` |
 
 - **RDNA2 (qualified):** `gfx1030`–`gfx1036` — verified on Radeon PRO V620 (`TP=1, 2, 4`, VCN 3.0).
 - **RDNA3 (qualified):** `gfx1100`–`gfx1103` — verified on RX 7900 XTX (WMMA prefill/ViT, L3 RAST, VCN 4.0).
-- **RDNA1 (experimental):** `gfx1011` (Navi 12 / Radeon Pro V520 / BC-160; build via `-Dgpu-arch=gfx1011` or default `:latest` image) — verified `TP=4` and `TP=2` (MoE offload) on `Qwen4-35B-A3B` up to `262K` (`v_dot2_f32_f16` / `v_dot4_i32_i8`, `36` CUs, `8 GiB` HBM2); `gfx1010`/`gfx1012` remain unverified.
-- **Apple Silicon (`hix2-kir-metal`, experimental, macOS):** Verified on M4 Pro (`LFM3-2B`) and M5 Ultra (`DeepSeek-V4.1` `HI2 v6.2`).
+- **RDNA1 (experimental):** `gfx1011` (Navi 12 / `4× Radeon Pro V520` / `BC-160`, `36` CUs, `8 GiB` HBM2; `HIX2-KIR` `kTargetArch` with verified `v_dot2_f32_f16` / `v_dot4_i32_i8`; build via `-Dgpu-arch=gfx1011` or default `:latest` image) — verified on `Qwen4` (`TP=4`/`TP=2` `262K`), `Inkling-2-Mini` (`TP=4`/`TP=2` + `--host-embed` + DSpark + `262K`), `LFM3` / `LFM3-Omni` (SWA ring `256K`), and `d1-2B` / `d1-Omni-2B`; `gfx1010` / `gfx1012` remain unverified.
+- **Apple Silicon (`hix2-kir-metal`, macOS):** Native Metal 4 / NAX backend verified on `M4 Pro` (`LFM3-2B`, Spotlight `/v1/spotlight`, `d1`) and `M5 Ultra` (`DeepSeek-V4.1` `HI2 v6.2` `2.8 bpw` + native `MXFP4`/`MXFP8`, NVMe Engrams, DSpark MTP `262K`).
 - **Observability:** Opt-in `--profile <step|phase|full>` + `/debug/profile` JSON telemetry and 13-probe zero-overhead eBPF KFD/vmscan watchdog (`0.00%` impact when `off`).
 - **Host OS:** Linux `x86_64` with `/dev/kfd`, `/dev/dri`, and `RLIMIT_MEMLOCK=unlimited`.
 - **Build deps:** Zig `0.17.1`, AMDGPU LLVM/clang toolchain, Python 3.
@@ -99,8 +99,16 @@ zig build test --summary all
 ./zig-out/bin/hix2 pack /path/to/checkpoint /tmp/model.hix2pack --prune-safetensors
 ./zig-out/bin/hix2 serve /tmp/model.hix2pack --gpus 0 --kv-cache int8 --port 8000
 
-# Serve Spotlight context pruning (ModernBERT ctxprune-small on CPU SIMD, no GPU needed)
-./zig-out/bin/hix2 serve darioooooo0o/ctxprune-small --port 8000
+# Serve DeepSeek-V4.1 on Apple Silicon Metal (HI2 v6.2 2.8bpw or native MXFP4/MXFP8 + NVMe Engrams + DSpark MTP)
+./zig-out/bin/hix2 serve /path/to/DeepSeek-V4.1-Flash-1214-HI2-2.8-M5U-qad --max-seq-len 262144 --speculator auto
+
+# Serve Spotlight (/v1/spotlight): ModernBERT ctxprune-small on CPU SIMD, or LFM3-Omni + sidecar head
+./zig-out/bin/hix2 serve darioooooo0o/ctxprune-small --port 8000 --cpu-threads 8
+./zig-out/bin/hix2 serve LiquidAI/LFM3-Omni-2B --gpus 0 --spotlight --spotlight-head spotlight_head.safetensors --port 8000
+
+# Serve System One Decision API (/v1/decisions) on GPU (RDNA / Metal) or CPU SIMD
+./zig-out/bin/hix2 serve LiquidAI/d1-Omni-2B --gpus 0 --port 8000
+./zig-out/bin/hix2 serve LiquidAI/d1-2B --backend cpu --cpu-threads 8 --port 8000
 ```
 
 ```bash
@@ -110,14 +118,15 @@ curl -s http://localhost:8000/v1/chat/completions \
   -d '{"model":"Qwen4-35B-A3B-UD-IQ4_NL.gguf","max_tokens":64,"messages":[{"role":"user","content":"Hello hix2"}]}'
 ```
 
-Subcommands: `serve`, `pack`, `test`, `bench`. CLI flags override env vars; see [docs/MANUAL.md](docs/MANUAL.md).
+Subcommands: `serve`, `pack`, `test`, `bench`, `quality`. CLI flags override env vars; see [docs/MANUAL.md](docs/MANUAL.md) and [docs/SPOTLIGHT_AND_DECISIONS.md](docs/SPOTLIGHT_AND_DECISIONS.md).
 
 ## Measured Performance
 
 Verified with `0B` register scratch, `0 ms` KFD evictions, and no ROCm libraries loaded.
 
-| Workload | V620 (`gfx1030`) | RX 7900 XTX (`gfx1100`) | Notes |
+| Workload | V620 (`gfx1030`) / Target | RX 7900 XTX (`gfx1100`) | Notes |
 |---|---:|---:|---|
+| **DeepSeek-V4.1 (`HI2 v6.2 2.8bpw`, `M5U` Metal, `262K`)** `BENCHMARKING.md` (NVMe Engrams + DSpark MTP) | **`42.87 / 36.93 tok/s`** `math512/code512` (`37.00 / 36.97` MTP off) · **`1,643 / 1,504 / 1,361 / 1,225 / 1,144 tok/s`** cold pf `16K/64K/128K/200K/256K` · **`41.26 / 38.54 / 45.90 / 32.23 / 41.87 tok/s`** `16K–256K` dec (`33.45` `256K` MTP off) | — | Apple M5 Ultra (`hix2-kir-metal`, `PR #226` Wave 5, `222.7 GiB` unified VRAM), DSpark `58.74%` accept (`3.110 tok/step`), `128K/200K/256K` needles pass, `c4_4k` `28.74` agg, mixed `1,361 PF / 21.44 dec` (V620 `TP=8` runtime in-flight in `#218`) |
 | **Mistral-5-Nano (`HI2 v6.2 3.9bpw + Vision`, `TP=4`, `262K`)** `BENCHMARKING.md` (`int8`/`fp16` KV, MTP) | **`105.47 / 98.42 tok/s`** `math512/code512` `int8` (`itl_p50 15.89/16.01 ms`; **`103.56 / 102.61`** `fp16`; **`72.63 / 72.51`** MTP off) · **`4,219 / 3,547 / 2,985 / 2,651 tok/s`** cold pf `64K/128K/200K/256K` · **`96.53 / 88.03 / 80.08 / 76.75 tok/s`** `64K–256K` dec (`int8`) · **`128.68`** `c4_4k` agg (`44.97` per-req) | — | `PRs #183–#190` (`c086b6c`), 4× V620 ABBA `2×2` (`A1/B1/B2/A2`), `128K/200K/256K` needles pass, mixed `3,037 PP / 53.61 dec` (`fp16` `during_pf` ITL p50 `134.38 ms`, `stalls=0`), Radix warm TTFT `637.8 / 624.2 ms` (`64K/128K`, `26x/60x`), `dsa_kvstream` `16,506 MiB/rank` (`int8`), VCN JPEG `0.89 ms`, `evicted=0 ms` |
 | **Mistral-5-Nano (`HI2 v6.2 3.9bpw` text-only, `TP=2`, `262K`, `dsa_kvstream`)** | **`65.96 tok/s`** `math512` · **`1,548.0 tok/s`** `256K` cold pf · **`53.37 tok/s`** `256K` dec (`int8`, `1.28M` tok pool); **`1,541.6 / 49.41 tok/s`** `fp16` (`333K` tok pool) | — | `PR #187` (`5b931c0`, pre-`#190` decode opts), 2× V620, `--kv-resident 65536` (`99.82%` hit), `256K` needle pass, `evicted=0 ms` (vision `51 GiB` pack requires `TP=4`) |
 | **Qwen3.8-Flash-Next (`HI2 v6.1 3.9bpw`, `TP=4`)** `BENCHMARKING.md` (`int8` KV, MTP) | **`186.42 / 128.70 tok/s`** `math512/code512` · **`4,992 / 4,870 / 4,696 tok/s`** cold pf `16K/64K/128K` · **`67.31`** `c4_4k` agg (`51.36` per-req, `p95 120.85 ms`) | — | `PRs #174–#179` (`e1b5be5`), 4× V620 (`4,5,6,7`), `--kv-cache int8` (`kv=int8_per32`), `verify_mega=true`, mixed `1,297.63 PP / 55.57 dec` (`p95 86.84 ms`, `stalls=0`, `evicted=0 ms`) |
@@ -148,6 +157,8 @@ Full receipts and methodology: [docs/BENCHMARKS.md](docs/BENCHMARKS.md).
 ## Docs
 
 - [docs/MANUAL.md](docs/MANUAL.md) — CLI flags, env vars, API endpoints, metrics, troubleshooting
+- [docs/SPOTLIGHT_AND_DECISIONS.md](docs/SPOTLIGHT_AND_DECISIONS.md) — Unified Spotlight (`/v1/spotlight`) & System One Decision (`/v1/decisions`) API reference
+- [docs/spotlight_architecture.md](docs/spotlight_architecture.md) — Spotlight 3-tier architecture, retrieval-head kernels, and sidecar head training
 - [docs/ARCHITECTURE.md](docs/ARCHITECTURE.md) — HAL, `/dev/kfd` AQL, HI2 layout, megakernel, P2P TP
 - [docs/KIR_SPEC.md](docs/KIR_SPEC.md) — HIX2-KIR specification, 3-tier verification (CFG/HB, CompileIQ autotune, Lean 4 proofs), and Pure-Zig build/runtime architecture
 - [docs/KIR_GLP_V3_V4_SPEC.md](docs/KIR_GLP_V3_V4_SPEC.md) — Native Weightle.ss GLP v1–v4 activation steering specification for HIX2-KIR and HIX2-KIR-Metal

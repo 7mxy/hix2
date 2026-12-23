@@ -55,6 +55,8 @@ pub const EngineConfig = struct {
     moe_offload_vram_mb: usize = 0,
     moe_offload_ram_mb: usize = 0,
     moe_offload_disk_path: ?[]const u8 = null,
+    moe_ssd_cache_dir: ?[]const u8 = null,
+    moe_ssd_offload: ?bool = null,
     steer_file: ?[]const u8 = null,
     steer_alpha: ?f32 = null,
     steer_layers: ?[]const u8 = null,
@@ -549,6 +551,8 @@ pub const Mistral5Engine = struct {
             .vram_budget_mb = cfg.moe_offload_vram_mb,
             .ram_budget_mb = cfg.moe_offload_ram_mb,
             .disk_path = cfg.moe_offload_disk_path,
+            .ssd_cache_dir = cfg.moe_ssd_cache_dir,
+            .ssd_offload = cfg.moe_ssd_offload,
             .min_slots_per_layer = @max(@as(usize, 8), info.mc.num_experts_per_tok),
             .non_inclusive = util.env.isMoeNonInclusiveEnabled(),
         } else null;

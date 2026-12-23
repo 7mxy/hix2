@@ -7,6 +7,7 @@ const vcn = @import("../hal/vcn.zig");
 const gguf = @import("../loader/gguf.zig");
 const hix2pack = @import("../loader/hix2pack.zig");
 const model_config = @import("../loader/model_config.zig");
+const moe_adaptive_skip = @import("../model/moe_adaptive_skip.zig");
 const tokenizer = @import("../loader/tokenizer.zig");
 const kv_conv_pager = @import("../model/inkling2/kv_conv_pager.zig");
 const expert_pager = @import("../mem/expert_pager.zig");
@@ -627,6 +628,15 @@ fn resolveSpillPaths(allocator: std.mem.Allocator, io: std.Io, spill_dir: ?[]con
     return .{ .allocator = allocator, .instance_dir = inst_dir, .kv_path = kv_p, .moe_path = moe_p };
 }
 
+fn resolveMoeSsdCacheDir(io: std.Io, moe_ssd_cache: ?[]const u8) !?[]const u8 {
+    const dir = moe_ssd_cache orelse return null;
+    if (dir.len == 0) return error.InvalidArgs;
+    const clean = std.mem.trimEnd(u8, dir, "/");
+    const base = if (clean.len > 0) clean else "/";
+    try std.Io.Dir.cwd().createDirPath(io, base);
+    return base;
+}
+
 fn attachVcnAuto(
     eng: anytype,
     c: CommonServeOpts,
@@ -678,6 +688,7 @@ pub const CommonServeOpts = struct {
     host_embed_opt: ?bool = null,
     wmma_mode: util_mod.common.WmmaMode = .auto,
     spill_dir: ?[]const u8 = null,
+    moe_ssd_cache: ?[]const u8 = null,
     speculator_mode: spec.SpeculatorMode = .auto,
     mtp_steps: spec.MtpStepsMode = .auto,
     mtp_steps_explicit: bool = false,
@@ -702,6 +713,7 @@ pub const CommonServeOpts = struct {
     moe_topk: ?u32 = null,
     moe_token_alpha: model_config.MoeTokenAlphaMode = .auto,
     moe_token_alpha_explicit: bool = false,
+    moe_adaptive_skip: moe_adaptive_skip.MoeAdaptiveSkipMode = .off,
     cpu_threads: usize = 0,
 };
 
@@ -1763,6 +1775,8 @@ pub fn runQwen4ServeOrLoopback(opts: Qwen4ServeOpts, out: anytype) !void {
         .moe_offload_vram_mb = offload_plan.moe_offload_vram_mb,
         .moe_offload_ram_mb = offload_plan.moe_offload_ram_mb,
         .moe_offload_disk_path = if (offload_plan.moe_offload_vram_mb > 0) spill.moe_path else null,
+        .moe_ssd_cache_dir = if (offload_plan.moe_offload_vram_mb > 0) try resolveMoeSsdCacheDir(c.io, c.moe_ssd_cache) else null,
+        .moe_ssd_offload = if (c.moe_ssd_cache != null) true else null,
         .moe_lookahead = true,
         .moe_cpu_cold = if (std.c.getenv("HIX2_MOE_CPU_COLD")) |raw| !std.mem.eql(u8, std.mem.sliceTo(raw, 0), "0") else true,
         .no_vision = c.no_vision,
@@ -1783,8 +1797,12 @@ pub fn runQwen4ServeOrLoopback(opts: Qwen4ServeOpts, out: anytype) !void {
         .steer_allow_hook_mismatch = c.steer_allow_hook_mismatch,
         .moe_topk_override = c.moe_topk,
         .moe_token_alpha = c.moe_token_alpha,
+        .moe_adaptive_skip = c.moe_adaptive_skip,
     }, c.tp_world, c.topo, c.gpu_ids, null);
     defer q4_eng.deinit();
+    if (q4_eng.w.expert_pager) |*ep| {
+        if (ep.ssdOffloadActive()) try ep.logP2pDmaDiagnostic(out);
+    }
     if (q4_eng.vision != null) {
         attachVcnAuto(q4_eng, c, "Qwen4", out);
     }
@@ -1902,6 +1920,8 @@ pub fn resolveDs41HostRamCheck(
 pub fn runDeepSeek41Serve(opts: DeepSeek41ServeOpts, out: anytype) !void {
     const c = opts.common;
     try rejectQwen4OnlyServeOpts(c.steer_file, c.moe_topk, c.moe_token_alpha_explicit, out);
+    try rejectNonQwen4AdaptiveSkip(c.moe_adaptive_skip, out);
+    try rejectUnsupportedMoeSsdCache(c.moe_ssd_cache, "deepseek41", out);
     try rejectMistral5OnlyServeOpts(c.no_vision, false, out);
     const pfp = c.pack_file_path orelse {
         try out.print("Error: deepseek41 serving requires --model <dir|repo|pack>\n", .{});
@@ -2364,6 +2384,8 @@ pub fn runLfm3Serve(opts: Lfm3ServeOpts, out: anytype) !void {
         return error.InvalidArgs;
     }
     try rejectNonQwen4MoeServeOpts(c.moe_topk, c.moe_token_alpha_explicit, out);
+    try rejectNonQwen4AdaptiveSkip(c.moe_adaptive_skip, out);
+    try rejectUnsupportedMoeSsdCache(c.moe_ssd_cache, "lfm3", out);
     const lfm3_max_seq: u32 = @intCast(c.max_seq_len_opt orelse @min(@as(usize, 32768), c.active_model_cfg.max_position_embeddings));
     const lfm3_cu_count: u32 = if (c.topo.num_gpus > 0 and c.topo.gpus[0].simd_count > 0)
         @max(@as(u32, 1), c.topo.gpus[0].simd_count / 2)
@@ -2545,6 +2567,20 @@ pub fn rejectMistral5OnlyServeOpts(no_vision: bool, mtp_steps_explicit: bool, ou
     }
     if (mtp_steps_explicit) {
         try out.print("Error: --mtp-steps is currently supported on mistral5 only\n", .{});
+        return error.InvalidArgs;
+    }
+}
+
+fn rejectNonQwen4AdaptiveSkip(mode: moe_adaptive_skip.MoeAdaptiveSkipMode, out: anytype) !void {
+    if (mode != .off) {
+        try out.print("Error: --moe-adaptive-skip auto is currently supported on qwen4_moe only\n", .{});
+        return error.InvalidArgs;
+    }
+}
+
+fn rejectUnsupportedMoeSsdCache(moe_ssd_cache: ?[]const u8, arch_name: []const u8, out: anytype) !void {
+    if (moe_ssd_cache != null) {
+        try out.print("Error: --moe-ssd-cache is not yet supported on {s} (supported on qwen4, mistral5, and inkling2)\n", .{arch_name});
         return error.InvalidArgs;
     }
 }
@@ -2747,6 +2783,8 @@ pub fn runGlimmerServe(opts: GlimmerServeOpts, out: anytype) !void {
     const c = opts.common;
     try rejectMistral5OnlyServeOpts(c.no_vision, false, out);
     try rejectNonQwen4MoeServeOpts(c.moe_topk, c.moe_token_alpha_explicit, out);
+    try rejectNonQwen4AdaptiveSkip(c.moe_adaptive_skip, out);
+    try rejectUnsupportedMoeSsdCache(c.moe_ssd_cache, "muse_glimmer", out);
     const pfp = c.pack_file_path orelse {
         try out.print("Error: muse_glimmer serving requires --model <dir|repo|file>\n", .{});
         return error.InvalidArgs;
@@ -2977,6 +3015,8 @@ pub const ModernBertServeOpts = struct {
     steer_file: ?[]const u8 = null,
     moe_topk: ?u32 = null,
     moe_token_alpha_explicit: bool = false,
+    moe_adaptive_skip: moe_adaptive_skip.MoeAdaptiveSkipMode = .off,
+    moe_ssd_cache: ?[]const u8 = null,
     cpu_threads: usize = 0,
     serve_host: []const u8,
     serve_port: u16,
@@ -3049,6 +3089,8 @@ fn runModernBertServerLoopbackCheck(
 pub fn runModernBertServe(opts: ModernBertServeOpts, out: anytype) !void {
     try rejectMistral5OnlyServeOpts(opts.no_vision, opts.mtp_steps_explicit, out);
     try rejectQwen4OnlyServeOpts(opts.steer_file, opts.moe_topk, opts.moe_token_alpha_explicit, out);
+    try rejectNonQwen4AdaptiveSkip(opts.moe_adaptive_skip, out);
+    try rejectUnsupportedMoeSsdCache(opts.moe_ssd_cache, "modernbert", out);
     const pfp = opts.pack_file_path orelse {
         try out.print("Error: modernbert serving requires --model <dir|repo>\n", .{});
         return error.InvalidArgs;
@@ -3142,6 +3184,7 @@ pub fn selectInkling2RuntimePrefillChunk(
 pub fn runMistral5Serve(opts: Mistral5ServeOpts, out: anytype) !void {
     const c = opts.common;
     try rejectNonQwen4MoeServeOpts(c.moe_topk, c.moe_token_alpha_explicit, out);
+    try rejectNonQwen4AdaptiveSkip(c.moe_adaptive_skip, out);
     const pfp = c.pack_file_path orelse {
         try out.print("Error: mistral5 serving requires --model <dir|repo|pack>\n", .{});
         return error.InvalidArgs;
@@ -3323,6 +3366,8 @@ pub fn runMistral5Serve(opts: Mistral5ServeOpts, out: anytype) !void {
         if (m5_chunk_auto and ecfg.max_chunk < 4096) {
             ecfg.max_chunk = 4096;
         }
+        ecfg.moe_ssd_cache_dir = try resolveMoeSsdCacheDir(c.io, c.moe_ssd_cache);
+        ecfg.moe_ssd_offload = if (c.moe_ssd_cache != null) true else null;
         try out.print("[hix2-serve] mistral5 auto-enabled MoeExpertPager (moe_offload_vram_mb={d} ram_mb={d} spill={s} TP={d})\n", .{
             ecfg.moe_offload_vram_mb,
             ecfg.moe_offload_ram_mb,
@@ -3459,6 +3504,9 @@ pub fn runMistral5Serve(opts: Mistral5ServeOpts, out: anytype) !void {
         ecfg,
     );
     defer eng.deinit();
+    if (eng.rn.ranks[0].w.expert_pager) |*ep| {
+        if (ep.ssdOffloadActive()) try ep.logP2pDmaDiagnostic(out);
+    }
 
     if (eng.vision != null and c.backend_kind == .kfd_aql and c.topo.num_gpus > 0 and c.topo.gpus[0].drm_render_minor != 0) {
         const gpu0_minor = c.topo.gpus[0].drm_render_minor;
@@ -3858,6 +3906,7 @@ pub fn runInkling2ServeOrLoopback(opts: Inkling2ServeOpts, out: anytype) !void {
     const c = opts.common;
     try rejectMistral5OnlyServeOpts(false, c.mtp_steps_explicit, out);
     try rejectQwen4OnlyServeOpts(c.steer_file, c.moe_topk, c.moe_token_alpha_explicit, out);
+    try rejectNonQwen4AdaptiveSkip(c.moe_adaptive_skip, out);
     var pack = Inkling2PackSizing{};
     if (c.pack_file_path) |pfp| {
         var stream = try hix2pack.Hix2PackStream.open(c.allocator, pfp, true, false);
@@ -4101,6 +4150,8 @@ pub fn runInkling2ServeOrLoopback(opts: Inkling2ServeOpts, out: anytype) !void {
         .moe_offload_vram_mb = offload_plan.moe_offload_vram_mb,
         .moe_offload_ram_mb = offload_plan.moe_offload_ram_mb,
         .moe_offload_disk_path = if (offload_plan.moe_offload_vram_mb > 0) spill.moe_path else null,
+        .moe_ssd_cache_dir = if (offload_plan.moe_offload_vram_mb > 0) try resolveMoeSsdCacheDir(c.io, c.moe_ssd_cache) else null,
+        .moe_ssd_offload = if (c.moe_ssd_cache != null) true else null,
         .moe_lookahead = true,
         .host_embed = placement.host_embed,
         .dspark_max_reqs = placement.dspark_max_reqs,
@@ -5140,6 +5191,51 @@ test "rejectQwen4OnlyServeOpts rejects moe_topk and unsupported-model steer_file
     try std.testing.expectError(error.InvalidArgs, rejectMistral5OnlyServeOpts(true, false, &ew));
     ew = std.Io.Writer.fixed(&err_buf);
     try std.testing.expectError(error.InvalidArgs, rejectMistral5OnlyServeOpts(false, true, &ew));
+    try rejectNonQwen4AdaptiveSkip(.off, &ew);
+    ew = std.Io.Writer.fixed(&err_buf);
+    try std.testing.expectError(error.InvalidArgs, rejectNonQwen4AdaptiveSkip(.auto, &ew));
+    try rejectUnsupportedMoeSsdCache(null, "deepseek41", &ew);
+    ew = std.Io.Writer.fixed(&err_buf);
+    try std.testing.expectError(error.InvalidArgs, rejectUnsupportedMoeSsdCache("/tmp/ssd", "deepseek41", &ew));
+    try std.testing.expect(std.mem.indexOf(u8, ew.buffered(), "deepseek41") != null);
+    ew = std.Io.Writer.fixed(&err_buf);
+    try std.testing.expectError(
+        error.InvalidArgs,
+        runModernBertServe(.{
+            .allocator = std.testing.allocator,
+            .io = std.testing.io,
+            .pack_file_path = null,
+            .tokenizer_path = null,
+            .served_model_name = "mb",
+            .active_model_cfg = model_config.defaultsForArch(.modernbert),
+            .default_eos_id = null,
+            .moe_adaptive_skip = .auto,
+            .serve_host = "127.0.0.1",
+            .serve_port = 0,
+            .run_test_server = false,
+            .run_serve = false,
+        }, &ew),
+    );
+    try std.testing.expect(std.mem.indexOf(u8, ew.buffered(), "--moe-adaptive-skip") != null);
+    ew = std.Io.Writer.fixed(&err_buf);
+    try std.testing.expectError(
+        error.InvalidArgs,
+        runModernBertServe(.{
+            .allocator = std.testing.allocator,
+            .io = std.testing.io,
+            .pack_file_path = null,
+            .tokenizer_path = null,
+            .served_model_name = "mb",
+            .active_model_cfg = model_config.defaultsForArch(.modernbert),
+            .default_eos_id = null,
+            .moe_ssd_cache = "/tmp/ssd",
+            .serve_host = "127.0.0.1",
+            .serve_port = 0,
+            .run_test_server = false,
+            .run_serve = false,
+        }, &ew),
+    );
+    try std.testing.expect(std.mem.indexOf(u8, ew.buffered(), "--moe-ssd-cache") != null);
 }
 
 test "Qwen4EngineConfig defaults keep legacy qsa_ws retired in serve" {

@@ -3068,6 +3068,8 @@ pub const Qwen4Weights = struct {
             .vram_slots_per_layer = cfg.moe_offload_vram_slots_per_layer,
             .ram_slots_per_layer = cfg.moe_offload_ram_slots_per_layer,
             .disk_path = cfg.moe_offload_disk_path,
+            .ssd_cache_dir = cfg.moe_ssd_cache_dir,
+            .ssd_offload = cfg.moe_ssd_offload,
             .min_slots_per_layer = @max(@as(usize, 1), @as(usize, @intCast(mc.allocMoeTopk()))),
             .lookahead_stage_disk = false,
         };
@@ -3695,6 +3697,8 @@ pub const Qwen4Weights = struct {
                     .vram_slots_per_layer = cfg.moe_offload_vram_slots_per_layer,
                     .ram_slots_per_layer = cfg.moe_offload_ram_slots_per_layer,
                     .disk_path = cfg.moe_offload_disk_path,
+                    .ssd_cache_dir = cfg.moe_ssd_cache_dir,
+                    .ssd_offload = cfg.moe_ssd_offload,
                     .min_slots_per_layer = @max(@as(usize, 1), @as(usize, @intCast(mc.allocMoeTopk()))),
                     .lookahead_stage_disk = false,
                 },

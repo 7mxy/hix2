@@ -310,6 +310,7 @@ pub const Qwen4Engine = struct {
             self.w.expert_pager == null and
             self.qsa_ws == null and
             self.steer == null and
+            self.cfg.moe_adaptive_skip == .off and
             self.cfg.qsa_ws_indexer_budget_override == 0;
     }
 

@@ -33,6 +33,7 @@ const vpage_test = @import("mem/vpage_test.zig");
 const kv_offload = @import("mem/kv_offload.zig");
 const kv_offload_test = @import("mem/kv_offload_test.zig");
 const expert_pager = @import("mem/expert_pager.zig");
+const ssd_expert_store = @import("mem/ssd_expert_store.zig");
 const inkling2_expert_pager = @import("model/inkling2/expert_pager.zig");
 const moe_offload_test = @import("mem/moe_offload_test.zig");
 const kv_conv_pager = @import("model/inkling2/kv_conv_pager.zig");
@@ -201,6 +202,7 @@ fn makeCommonServeOpts(
         .host_embed_opt = cli.host_embed_opt,
         .wmma_mode = cli.wmma_mode,
         .spill_dir = cli.spill_dir,
+        .moe_ssd_cache = cli.moe_ssd_cache,
         .speculator_mode = cli.speculator_mode,
         .mtp_steps = cli.mtp_steps,
         .mtp_steps_explicit = cli.mtp_steps_explicit,
@@ -225,6 +227,7 @@ fn makeCommonServeOpts(
         .moe_topk = cli.moe_topk,
         .moe_token_alpha = cli.moe_token_alpha,
         .moe_token_alpha_explicit = cli.moe_token_alpha_explicit,
+        .moe_adaptive_skip = cli.moe_adaptive_skip,
         .cpu_threads = cli.cpu_threads,
         .prefill_chunk_opt = cli.prefill_chunk_opt,
     };
@@ -253,6 +256,8 @@ fn makeModernBertServeOpts(
         .steer_file = cli.steer_file,
         .moe_topk = cli.moe_topk,
         .moe_token_alpha_explicit = cli.moe_token_alpha_explicit,
+        .moe_adaptive_skip = cli.moe_adaptive_skip,
+        .moe_ssd_cache = cli.moe_ssd_cache,
         .cpu_threads = cli.cpu_threads,
         .serve_host = cli.serve_host,
         .serve_port = cli.serve_port,
@@ -501,6 +506,11 @@ pub fn main(init: std.process.Init) !void {
             if (comptime builtin.os.tag != .linux) return error.UnsupportedBackend;
             const kd = try kfd_aql.KfdAql.createWithArch(allocator, cli.gpu_arch_opt);
             kd.setSdmaEnabled(cli.sdma_enabled);
+            kd.setDecodeQosMode(switch (cli.decode_qos_mode) {
+                .auto => .auto,
+                .on => .on,
+                .off => .off,
+            });
             break :blk_kfd kd.halHandle();
         },
         .hip_thin => blk_hip: {
@@ -1223,6 +1233,7 @@ test {
     _ = kv_offload_test;
     _ = @import("model/qwen4/qsa_working_set.zig");
     _ = expert_pager;
+    _ = ssd_expert_store;
     _ = inkling2_expert_pager;
     _ = moe_offload_test;
     _ = kv_conv_pager;
@@ -1252,6 +1263,7 @@ test {
     _ = io_uring_http;
     _ = @import("server/reasoning.zig");
     _ = @import("model/mistral5/tools.zig");
+    _ = @import("model/moe_adaptive_skip.zig");
     _ = continuous_batch;
     _ = continuous_batch_bench;
     _ = p2p_tp;

@@ -76,6 +76,7 @@ __device__ __forceinline__ void combine_u4_chunk(
             if (s_owned[k] == 0u) continue;
         }
         const float w = s_rw[k];
+        if (w == 0.0f) continue;
         const uint4 rv = rt4[static_cast<uint64_t>(k) * nv4 + idx];
         const uint32_t rwords[4] = { rv.x, rv.y, rv.z, rv.w };
         #pragma unroll
@@ -186,6 +187,8 @@ __device__ __forceinline__ void moe_combine_impl(
             for (uint32_t k = 0u; k < K; ++k) {
                 const int32_t lei = s_local_eid[k];
                 if (lei < 0) continue;
+                const float w = s_rw[k];
+                if (w == 0.0f) continue;
                 const uint32_t le = static_cast<uint32_t>(lei);
                 const uint2 rv = *reinterpret_cast<G_CPTR(uint2)>(routed + static_cast<uint64_t>(k) * H + base_c);
                 float v[4];
@@ -214,7 +217,6 @@ __device__ __forceinline__ void moe_combine_impl(
                         v[3] *= rsv.w;
                     }
                 }
-                const float w = s_rw[k];
                 acc[0] += w * v[0];
                 acc[1] += w * v[1];
                 acc[2] += w * v[2];
@@ -292,7 +294,9 @@ __device__ __forceinline__ void moe_combine_impl(
                     const uint32_t eid = rids[k] % emod;
                     if (ep_w != 1u && (eid % ep_w) != ep_r) continue;
                 }
-                acc += rw[k] * hix2_h_bits2f(routed[static_cast<uint64_t>(k) * H + i]);
+                const float w = rw[k];
+                if (w == 0.0f) continue;
+                acc += w * hix2_h_bits2f(routed[static_cast<uint64_t>(k) * H + i]);
             }
             if constexpr (IsHC) {
                 const float sub_f16 = hix2_round_f16_f(acc);
@@ -347,6 +351,7 @@ __device__ __forceinline__ void hc_combine_norm_scalar_stream(
         float acc = sg * hix2_h_bits2f(shared[i]);
         for (uint32_t k = 0u; k < K; ++k) {
             const float w = (s_rw != nullptr && K <= 16u) ? s_rw[k] : rw[k];
+            if (w == 0.0f) continue;
             acc += w * hix2_h_bits2f(routed[static_cast<uint64_t>(k) * H + i]);
         }
         const float sub_f16 = hix2_round_f16_f(acc);

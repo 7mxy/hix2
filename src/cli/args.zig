@@ -3,6 +3,7 @@ const util_mod = @import("util");
 const hal = @import("../hal/hal.zig");
 const cpu_isa = @import("../cpu/isa.zig");
 const model_config = @import("../loader/model_config.zig");
+const moe_adaptive_skip = @import("../model/moe_adaptive_skip.zig");
 const kv_conv_pager = @import("../model/inkling2/kv_conv_pager.zig");
 const continuous_batch = @import("../model/inkling2/engine.zig");
 const spec = @import("../spec/spec.zig");
@@ -20,6 +21,20 @@ pub const Command = enum {
     quality,
 };
 
+pub const DecodeQosMode = enum {
+    auto,
+    on,
+    off,
+};
+
+pub fn parseDecodeQosMode(raw: []const u8) ?DecodeQosMode {
+    const t = std.mem.trim(u8, raw, " \t\r\n");
+    if (std.ascii.eqlIgnoreCase(t, "auto")) return .auto;
+    if (std.mem.eql(u8, t, "1") or std.ascii.eqlIgnoreCase(t, "on") or std.ascii.eqlIgnoreCase(t, "true")) return .on;
+    if (std.mem.eql(u8, t, "0") or std.ascii.eqlIgnoreCase(t, "off") or std.ascii.eqlIgnoreCase(t, "false")) return .off;
+    return null;
+}
+
 pub const CliConfig = struct {
     command: Command = .help,
     show_help: bool = false,
@@ -34,6 +49,7 @@ pub const CliConfig = struct {
     tp_world: u32 = 1,
     hsaco_dir_opt: ?[]const u8 = null,
     sdma_enabled: bool = false,
+    decode_qos_mode: DecodeQosMode = .off,
     p2p_mode_opt: ?util_mod.env.P2pMode = null,
     wmma_mode: util_mod.common.WmmaMode = .auto,
 
@@ -77,6 +93,7 @@ pub const CliConfig = struct {
     kv_host_tokens: usize = 0,
     host_embed_opt: ?bool = null,
     spill_dir: ?[]const u8 = null,
+    moe_ssd_cache: ?[]const u8 = null,
     speculator_mode: spec.SpeculatorMode = .auto,
     suffix_spec_mode: spec.SuffixSpecMode = .off,
     mtp_steps: spec.MtpStepsMode = .auto,
@@ -103,6 +120,7 @@ pub const CliConfig = struct {
     moe_topk: ?u32 = null,
     moe_token_alpha: model_config.MoeTokenAlphaMode = .auto,
     moe_token_alpha_explicit: bool = false,
+    moe_adaptive_skip: moe_adaptive_skip.MoeAdaptiveSkipMode = .off,
 
     // Test & bench suites
     run_smoke: bool = false,
@@ -285,32 +303,32 @@ pub const AUTOTUNE_HELP_LINES: []const u8 =
 fn isKnownOption(s: []const u8) bool {
     const sp = splitFlagEq(s);
     const known = [_][]const u8{
-        "-h",                       "--help",             "--model",
-        "--revision",               "--cache-dir",        "--hf-token",
-        "--offline",                "--tokenizer",        "--gpus",
-        "--arch",                   "--backend",          "--cpu-isa",
-        "--cpu-threads",            "--hsaco-dir",        "--sdma",
-        "--no-sdma",                "--p2p",              "--wmma",
-        "--no-wmma",                "--host",             "--port",
-        "--served-model-name",      "--port",             "--served-model-name",
-        "--max-seq-len",            "--max-active-seqs",  "--kv-cache",
-        "--moe-act",                "--kv-resident",      "--kv-host-tokens",
-        "--gpu-memory-utilization", "--ram-budget-mb",    "--moe-offload-pct",
-        "--spill-dir",              "--speculator",       "--spec-suffix",
-        "--mtp-steps",              "--no-vision",        "--spotlight",
-        "--spotlight-head",         "--allow-no-engram",  "--mtp-model",
-        "--dflash2-model",          "--solospec-adapter", "--solospec-lossy-topk",
-        "--prune-safetensors",      "--iters",            "--ref",
-        "--prefill-len",            "--prefill-chunk",    "--golden-dir",
-        "--vision-golden-dir",      "--video-golden-dir", "--audio-golden-dir",
-        "--speech-golden-dir",      "--profile",          "--autotune",
-        "--tune-cache-dir",         "--base",             "--quant",
-        "--text",                   "--max-tokens",       "--out",
-        "--target-bpw",             "--activation",       "--gate-tier",
-        "--bootstrap",              "--min-tokens",       "--steer-file",
-        "--steer-alpha",            "--steer-layers",     "--steer-allow-hook-mismatch",
-        "--host-embed",             "--no-host-embed",    "--moe-topk",
-        "--moe-token-alpha",
+        "-h",                  "--help",              "--model",
+        "--revision",          "--cache-dir",         "--hf-token",
+        "--offline",           "--tokenizer",         "--gpus",
+        "--arch",              "--backend",           "--cpu-isa",
+        "--cpu-threads",       "--hsaco-dir",         "--sdma",
+        "--no-sdma",           "--decode-qos",        "--p2p",
+        "--wmma",              "--no-wmma",           "--host",
+        "--port",              "--served-model-name", "--max-seq-len",
+        "--max-active-seqs",   "--kv-cache",          "--moe-act",
+        "--kv-resident",       "--kv-host-tokens",    "--gpu-memory-utilization",
+        "--ram-budget-mb",     "--moe-offload-pct",   "--spill-dir",
+        "--moe-ssd-cache",     "--speculator",        "--spec-suffix",
+        "--mtp-steps",         "--no-vision",         "--spotlight",
+        "--spotlight-head",    "--allow-no-engram",   "--mtp-model",
+        "--dflash2-model",     "--solospec-adapter",  "--solospec-lossy-topk",
+        "--prune-safetensors", "--iters",             "--ref",
+        "--prefill-len",       "--prefill-chunk",     "--golden-dir",
+        "--vision-golden-dir", "--video-golden-dir",  "--audio-golden-dir",
+        "--speech-golden-dir", "--profile",           "--autotune",
+        "--tune-cache-dir",    "--base",              "--quant",
+        "--text",              "--max-tokens",        "--out",
+        "--target-bpw",        "--activation",        "--gate-tier",
+        "--bootstrap",         "--min-tokens",        "--steer-file",
+        "--steer-alpha",       "--steer-layers",      "--steer-allow-hook-mismatch",
+        "--host-embed",        "--no-host-embed",     "--moe-topk",
+        "--moe-token-alpha",   "--moe-adaptive-skip",
     };
     for (known) |opt| {
         if (std.mem.eql(u8, sp.flag, opt)) return true;
@@ -567,6 +585,17 @@ fn parseCommonOption(c: *CliConfig, arg: []const u8, arg_it: anytype, cli_model_
     } else if (std.mem.eql(u8, sp.flag, "--no-sdma")) {
         if (sp.eq_val != null) return error.InvalidArgs;
         c.sdma_enabled = false;
+    } else if (std.mem.eql(u8, sp.flag, "--decode-qos")) {
+        const raw_qos = try takeOptionValue(sp.flag, sp.eq_val, arg_it, out);
+        const parsed_qos = parseDecodeQosMode(raw_qos) orelse {
+            try out.print("Error: unknown --decode-qos '{s}' (expected auto, on, or off)\n", .{raw_qos});
+            return error.InvalidArgs;
+        };
+        if (parsed_qos != .off) {
+            try out.print("Error: --decode-qos {s} requires dedicated decode/prefill queues (serve wiring pending; omit or pass --decode-qos off)\n", .{raw_qos});
+            return error.InvalidArgs;
+        }
+        c.decode_qos_mode = parsed_qos;
     } else if (std.mem.eql(u8, sp.flag, "--p2p")) {
         const raw_p2p = try takeOptionValue(sp.flag, sp.eq_val, arg_it, out);
         c.p2p_mode_opt = util_mod.env.parseP2pMode(raw_p2p) orelse {
@@ -634,6 +663,8 @@ fn parseServeOption(c: *CliConfig, arg: []const u8, arg_it: anytype, out: anytyp
         c.moe_offload_pct = try parseIntRange(u8, try takeOptionValue(sp.flag, sp.eq_val, arg_it, out), 0, 100);
     } else if (std.mem.eql(u8, sp.flag, "--spill-dir")) {
         c.spill_dir = try takeOptionValue(sp.flag, sp.eq_val, arg_it, out);
+    } else if (std.mem.eql(u8, sp.flag, "--moe-ssd-cache")) {
+        c.moe_ssd_cache = try takeOptionValue(sp.flag, sp.eq_val, arg_it, out);
     } else if (std.mem.eql(u8, sp.flag, "--speculator")) {
         const sm_s = try takeOptionValue(sp.flag, sp.eq_val, arg_it, out);
         c.speculator_mode = spec.parseSpeculatorMode(sm_s) catch {
@@ -727,6 +758,12 @@ fn parseServeOption(c: *CliConfig, arg: []const u8, arg_it: anytype, out: anytyp
             return error.InvalidArgs;
         };
         c.moe_token_alpha_explicit = true;
+    } else if (std.mem.eql(u8, sp.flag, "--moe-adaptive-skip")) {
+        const raw_as = try takeOptionValue(sp.flag, sp.eq_val, arg_it, out);
+        c.moe_adaptive_skip = moe_adaptive_skip.parseMode(raw_as) orelse {
+            try out.print("Error: unknown --moe-adaptive-skip '{s}' (expected off or auto)\n", .{raw_as});
+            return error.InvalidArgs;
+        };
     } else {
         var at_opts = AutotuneCliOpts{
             .autotune_mode = c.autotune_mode,
@@ -1035,6 +1072,7 @@ pub fn printUsage(cmd: Command, out: anytype) !void {
             \\  --cpu-threads <n>                 CPU worker threads, 0=auto (default: 0)
             \\  --hsaco-dir <dir>                 Override .hsaco directory (env: HIX2_HSACO_DIR)
             \\  --sdma | --no-sdma                Enable/disable KFD SDMA DMA queues (env: HIX2_SDMA=1|0, default: off)
+            \\  --decode-qos <auto|on|off>        Multi-ACE realtime decode QoS & auto CU mask (default: off; serve queue split pending)
             \\  --p2p <auto|on|off>               P2P transport or host-mailbox fallback (env: HIX2_P2P, default: auto)
             \\  --wmma <auto|on|off> | --no-wmma  Toggle RDNA3 WMMA kernels vs Wave32 dot2/sdot4 fallback (default: auto)
             \\
@@ -1049,6 +1087,7 @@ pub fn printUsage(cmd: Command, out: anytype) !void {
             \\  --kv-resident <tokens>            VRAM KV ring tokens/layer for Qwen4 QSA / Mistral-5 DSA (0=all-VRAM, host-authoritative streaming when >0)
             \\  --kv-host-tokens <tokens>         Host pinned KV mirror token capacity for Qwen4 QSA / Mistral-5 DSA (0=auto, default: 0)
             \\  --spill-dir <dir>                 Disk spill directory (Inkling2/Qwen4; unsupported on lfm3_omni)
+            \\  --moe-ssd-cache <dir>             NVMe/SSD cold MoE expert cache dir (auto-enables 4KiB O_DIRECT + io_uring + P2PDMA probe; default: off)
             \\  --speculator <auto|mtp|dflash2|dspark|solospec|none>
             \\                                    Speculative decoding mode (default: auto)
             \\  --spec-suffix <auto|on|off>       Zero-VRAM suffix automaton + token recycling cascade (default: off; serve wiring pending)
@@ -1074,6 +1113,7 @@ pub fn printUsage(cmd: Command, out: anytype) !void {
             \\Test-Time MoE Top-k Scaling (Ebing & Glavas, arXiv:2612.13386, EMNLP 2026 Eq. 4):
             \\  --moe-topk <1..16>                Override active routed experts/token on qwen4_moe (env: HIX2_MOE_TOPK)
             \\  --moe-token-alpha <auto|on|off>   Token-alpha norm rescaling: auto enables when r != k_trained (env: HIX2_MOE_TOKEN_ALPHA, default: auto)
+            \\  --moe-adaptive-skip <off|auto>    ACE/ASET entropy-weighted expert skipping via HIX2_MOE_SKIP_EID (default: off)
             \\  -h, --help                        Show this help message
             \\
         , .{}),
@@ -1221,6 +1261,7 @@ test "applyArgs parses subcommands, positional args, and rejects removed flags" 
             "--kv-resident",     "16384",
             "--kv-host-tokens",  "1048576",
             "--spill-dir",       "/tmp/hix2-spill",
+            "--moe-ssd-cache",   "/tmp/hix2-ssd",
             "--max-active-seqs", "16",
         };
         var it = SliceArgIter{ .items = &argv };
@@ -1236,6 +1277,7 @@ test "applyArgs parses subcommands, positional args, and rejects removed flags" 
         try std.testing.expectEqual(@as(u32, 16384), c.kv_resident_tokens);
         try std.testing.expectEqual(@as(usize, 1048576), c.kv_host_tokens);
         try std.testing.expectEqualStrings("/tmp/hix2-spill", c.spill_dir.?);
+        try std.testing.expectEqualStrings("/tmp/hix2-ssd", c.moe_ssd_cache.?);
         try std.testing.expectEqual(@as(usize, 16), c.max_active_seqs);
         try std.testing.expect(c.shouldResolveModel());
     }
@@ -1456,6 +1498,24 @@ test "applyEnv reads only minimal HIX2_* and HF_HUB_OFFLINE, and resolveGpuList 
     var no_sdma_it = SliceArgIter{ .items = &no_sdma_cli };
     try applyArgs(&c_no_sdma, &no_sdma_it, &dw);
     try std.testing.expect(!c_no_sdma.sdma_enabled);
+
+    try std.testing.expectEqual(DecodeQosMode.off, c_no_sdma.decode_qos_mode);
+    const qos_auto = [_][]const u8{ "serve", "org/repo", "--decode-qos", "auto" };
+    var qos_auto_it = SliceArgIter{ .items = &qos_auto };
+    dw = std.Io.Writer.fixed(&discard_buf);
+    try std.testing.expectError(error.InvalidArgs, applyArgs(&c_no_sdma, &qos_auto_it, &dw));
+    const qos_on = [_][]const u8{ "serve", "org/repo", "--decode-qos", "on" };
+    var qos_on_it = SliceArgIter{ .items = &qos_on };
+    dw = std.Io.Writer.fixed(&discard_buf);
+    try std.testing.expectError(error.InvalidArgs, applyArgs(&c_no_sdma, &qos_on_it, &dw));
+    const qos_off = [_][]const u8{ "serve", "org/repo", "--decode-qos=off" };
+    var qos_off_it = SliceArgIter{ .items = &qos_off };
+    try applyArgs(&c_no_sdma, &qos_off_it, &dw);
+    try std.testing.expectEqual(DecodeQosMode.off, c_no_sdma.decode_qos_mode);
+    const qos_bad = [_][]const u8{ "serve", "org/repo", "--decode-qos", "maybe" };
+    var qos_bad_it = SliceArgIter{ .items = &qos_bad };
+    dw = std.Io.Writer.fixed(&discard_buf);
+    try std.testing.expectError(error.InvalidArgs, applyArgs(&c_no_sdma, &qos_bad_it, &dw));
 }
 
 test "applyArgs review hardening: nan utilization, missing operand, HIX2_MODEL override, explicit TP gpus" {
@@ -2035,6 +2095,24 @@ test "applyArgs and applyEnv parse --moe-topk and --moe-token-alpha with CLI ove
         try applyArgs(&c, &it, &disc.writer);
         try std.testing.expectEqual(@as(?u32, 16), c.moe_topk);
         try std.testing.expectEqual(model_config.MoeTokenAlphaMode.on, c.moe_token_alpha);
+        try std.testing.expectEqual(moe_adaptive_skip.MoeAdaptiveSkipMode.off, c.moe_adaptive_skip);
+    }
+    {
+        var c = CliConfig{};
+        const argv = [_][]const u8{ "serve", "/tmp/q4.hix2pack", "--moe-adaptive-skip=auto" };
+        var it = SliceArgIter{ .items = &argv };
+        try applyArgs(&c, &it, &disc.writer);
+        try std.testing.expectEqual(moe_adaptive_skip.MoeAdaptiveSkipMode.auto, c.moe_adaptive_skip);
+        const argv_off = [_][]const u8{ "serve", "/tmp/q4.hix2pack", "--moe-adaptive-skip", "off" };
+        var it_off = SliceArgIter{ .items = &argv_off };
+        try applyArgs(&c, &it_off, &disc.writer);
+        try std.testing.expectEqual(moe_adaptive_skip.MoeAdaptiveSkipMode.off, c.moe_adaptive_skip);
+    }
+    {
+        var c = CliConfig{};
+        const argv = [_][]const u8{ "serve", "/tmp/q4.hix2pack", "--moe-adaptive-skip", "bogus" };
+        var it = SliceArgIter{ .items = &argv };
+        try std.testing.expectError(error.InvalidArgs, applyArgs(&c, &it, &disc.writer));
     }
     // --spec-suffix CLI flag parsing (default: off)
     {

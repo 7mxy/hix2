@@ -23,6 +23,7 @@ const cpu_moe = @import("../../cpu/moe_expert.zig");
 const cpu_tail = @import("../../cpu/cpu_tail.zig");
 const step_pipeline = @import("../../sched/step_pipeline.zig");
 const arch_spec = @import("../../gpu/arch_spec.zig");
+const moe_adaptive_skip = @import("../moe_adaptive_skip.zig");
 
 const q_pipe = types.q_pipe;
 const q_par = types.q_par;
@@ -6450,6 +6451,7 @@ fn submitLayerMoePreRouter(
                 .pad = 0,
             };
             try self.device.submitKernelEx(rk.q, rk.k.router_topk8, .{ m_tot, 1, 1 }, .{ 256, 1, 1 }, 0, std.mem.asBytes(&ra), null, chainOpts(q_pipe, rk.k.router_topk8_chain, m_tot));
+            try submitMoeAdaptiveSkipIfEnabled(self, rk, m_tot, top_k, q_pipe);
             if (want_lookahead) {
                 const pra = abi.Hix2Qwen4RouterTopk8Args{
                     .x_va = rk.scratch.blk_in.va,
@@ -6536,6 +6538,7 @@ fn submitLayerMoePreRouter(
             } else {
                 try self.device.submitKernelEx(rk.q, rk.k.router_select, .{ m_tot, 1, 1 }, .{ 32, 1, 1 }, 0, std.mem.asBytes(&rs), null, q_pipe);
             }
+            try submitMoeAdaptiveSkipIfEnabled(self, rk, m_tot, top_k, q_pipe);
             try advanceSharedExpert(self, rk, &state.sh_states[r], lw.moe, m_tot, q_par);
         } else {
             const ra = abi.Hix2Qwen4RouterTopk8Args{
@@ -6551,6 +6554,7 @@ fn submitLayerMoePreRouter(
                 .pad = 0,
             };
             try self.device.submitKernelEx(rk.q, rk.k.router_topk8, .{ m_tot, 1, 1 }, .{ 256, 1, 1 }, 0, std.mem.asBytes(&ra), null, chainOpts(q_pipe, rk.k.router_topk8_chain, m_tot));
+            try submitMoeAdaptiveSkipIfEnabled(self, rk, m_tot, top_k, q_pipe);
             try advanceSharedExpert(self, rk, &state.sh_states[r], lw.moe, m_tot, q_par);
             if (!lw.moe.w13.needs_pair_quant) {
                 if (lw.moe.w13.isFitq()) {
@@ -6572,6 +6576,27 @@ const PagedExpertsResult = enum {
     need_sub_batches,
     hybrid_handled,
 };
+
+fn submitMoeAdaptiveSkipIfEnabled(
+    self: anytype,
+    rk: Qwen4RankView,
+    m_tot: u32,
+    top_k: u32,
+    opts: hal.DispatchOpts,
+) !void {
+    if (self.cfg.moe_adaptive_skip != .auto) return;
+    if (m_tot == 0 or top_k == 0 or top_k > moe_adaptive_skip.MAX_STATIC_TOPK) return;
+    const kern = rk.k.moe_adaptive_skip orelse return error.MissingKernel;
+    const args = moe_adaptive_skip.buildKernelArgs(
+        .{ .mode = .auto },
+        rk.scratch.rids.va,
+        rk.scratch.rwts.va,
+        0,
+        m_tot,
+        top_k,
+    );
+    try self.device.submitKernelEx(rk.q, kern, .{ (m_tot + 1) / 2, 1, 1 }, .{ 64, 1, 1 }, 0, std.mem.asBytes(&args), null, opts);
+}
 
 fn preparePagedLayerExperts(
     self: anytype,

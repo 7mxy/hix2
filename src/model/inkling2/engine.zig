@@ -74,6 +74,8 @@ pub const EngineConfig = struct {
     moe_offload_vram_mb: usize = 0,
     moe_offload_ram_mb: usize = 0,
     moe_offload_disk_path: ?[]const u8 = null,
+    moe_ssd_cache_dir: ?[]const u8 = null,
+    moe_ssd_offload: ?bool = null,
     moe_lookahead: bool = true,
     host_embed: bool = false,
     dspark_max_reqs: ?usize = null,
@@ -123,6 +125,8 @@ fn makeMoeOffloadConfig(
         .vram_budget_mb = ec.moe_offload_vram_mb,
         .ram_budget_mb = ec.moe_offload_ram_mb,
         .disk_path = disk_override orelse ec.moe_offload_disk_path,
+        .ssd_cache_dir = ec.moe_ssd_cache_dir,
+        .ssd_offload = ec.moe_ssd_offload,
     };
 }
 

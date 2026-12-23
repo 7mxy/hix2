@@ -19,6 +19,7 @@ const glp = @import("../../loader/glp.zig");
 const glp_runtime = @import("../glp_runtime.zig");
 const ngram = @import("ngram.zig");
 const moe_routing = @import("moe_routing.zig");
+const moe_adaptive_skip = @import("../moe_adaptive_skip.zig");
 
 pub const packQwen4RouterNormFlags = moe_routing.packRouterNormFlags;
 
@@ -163,9 +164,12 @@ pub const Qwen4EngineConfig = struct {
     moe_offload_vram_slots_per_layer: usize = 0,
     moe_offload_ram_slots_per_layer: usize = 0,
     moe_offload_disk_path: ?[]const u8 = null,
+    moe_ssd_cache_dir: ?[]const u8 = null,
+    moe_ssd_offload: ?bool = null,
     moe_lookahead: bool = true,
     moe_cpu_cold: bool = true,
     moe_cpu_promote_hits: u8 = 2,
+    moe_adaptive_skip: moe_adaptive_skip.MoeAdaptiveSkipMode = .off,
     no_vision: bool = false,
     host_embed: bool = false,
     hc_sharded_opt: ?bool = null,
@@ -468,6 +472,7 @@ pub const Qwen4Kernels = struct {
     fitq: FitqKernels,
     // Vocab-weighted variable-bitwidth LM head kernels (vocab_head.hsaco)
     vocab_head: VocabHeadKernels,
+    moe_adaptive_skip: ?hal.KernelDesc = null,
 };
 
 pub const FitqCodeKernels = struct {
@@ -1040,6 +1045,10 @@ pub fn loadQwen4KernelsForDevEx(
         .ggml = ggml_kernels,
         .fitq = fitq_kernels,
         .vocab_head = vocab_head_kernels,
+        .moe_adaptive_skip = if (device.loadHsacoFile(allocator, io, dev_idx, hsaco_dir, "moe_adaptive_kir.hsaco")) |am|
+            (device.getKernel(am, "hix2_moe_adaptive_skip_f32") catch null)
+        else |_|
+            null,
     };
 }
 

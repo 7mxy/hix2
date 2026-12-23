@@ -377,6 +377,32 @@ fn buildAllHipModulesForArch(
         },
     });
 
+    _ = buildHipHsacoModule(b, kir_exe, llvm_bin, rocm_path, gpu_arch, multi_arch, filter, built_hsacos, "kernels/hip/common/kir_hw_probes.hip", "kir_hw_probes", isa_audit_step, &.{
+        .{
+            .name = "hix2_probe_bvh4",
+            .max_vgprs = "64",
+            .require_insns = if (std.mem.startsWith(u8, gpu_arch, "gfx101")) &.{} else &.{"image_bvh"},
+            .forbid_insns = &.{"flat_load_|flat_store_"},
+        },
+        .{
+            .name = "hix2_probe_gds_gws",
+            .max_vgprs = "48",
+            .forbid_insns = &.{"flat_load_|flat_store_"},
+        },
+        .{
+            .name = "hix2_probe_tmu_dcc",
+            .max_vgprs = "48",
+            .require_insns = &.{"slc"},
+            .forbid_insns = &.{"flat_load_|flat_store_"},
+        },
+        .{
+            .name = "hix2_probe_pcie_bar_atomic",
+            .max_vgprs = "48",
+            .require_insns = &.{ "global_atomic_", if (is_rdna3) "global_store_b32" else "global_store_dword" },
+            .forbid_insns = &.{"flat_load_|flat_store_"},
+        },
+    });
+
     // -----------------------------------------------------------------------
     // 2. Offline minimal HIP-C++ -> .s -> .o -> .hsaco (Phase 0 + 1A + 1B)
     // -----------------------------------------------------------------------
@@ -427,6 +453,10 @@ fn buildAllHipModulesForArch(
         .{ .name = "hix2_solospec_carry_part_f32", .max_vgprs = "48", .forbid_insns = &.{"flat_load_|flat_store_"} },
         .{ .name = "hix2_solospec_carry_final_f32", .max_vgprs = "48", .forbid_insns = &.{"flat_load_|flat_store_"} },
         .{ .name = "hix2_solospec_carry_tp_merge_f32", .max_vgprs = "48", .require_insns = &.{ if (is_rdna3) "buffer_gl0_inv" else "s_dcache_inv", "s_sleep" }, .forbid_insns = &.{"flat_load_|flat_store_"} },
+    });
+
+    _ = buildHipHsacoModule(b, kir_exe, llvm_bin, rocm_path, gpu_arch, multi_arch, filter, built_hsacos, "kernels/hip/common/moe_adaptive_kir.hip", "moe_adaptive_kir", isa_audit_step, &.{
+        .{ .name = "hix2_moe_adaptive_skip_f32", .max_vgprs = "48", .require_insns = &.{"v_permlanex16_b32"}, .forbid_insns = &.{"flat_load_|flat_store_"} },
     });
 
     _ = buildHipHsacoModule(b, kir_exe, llvm_bin, rocm_path, gpu_arch, multi_arch, filter, built_hsacos, "kernels/hip/quant/hi2_gemv.hip", "hi2_gemv", isa_audit_step, &.{

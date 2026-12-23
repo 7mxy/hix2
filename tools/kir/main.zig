@@ -14,6 +14,7 @@ pub const graph_contract = @import("graph_contract.zig");
 pub const lint_sched = @import("lint_sched.zig");
 pub const gen_harness = @import("gen_harness.zig");
 pub const sim_mega = @import("sim_mega.zig");
+pub const probe_hw = @import("probe_hw.zig");
 
 fn writeJsonStr(w: anytype, s: []const u8) !void {
     try w.writeByte('"');
@@ -49,6 +50,7 @@ fn printUsage(w: anytype) !void {
         \\  lint-sched    Lint HIP/AMDGCN schedules for loop waitcnt(0), raw literals/primitives, s_setprio balance, LDS stride conflicts, and VOPD ratio
         \\  gen-harness   Generate standalone HIP harness with Kernel Specification, checked_bind, 10s parity, and 2x L3 cache-flushed microbench
         \\  sim-mega      Pure-host Zig reference VM stepping Hix2MegaTapeOp tapes to bisect megakernel bugs by phase index
+        \\  probe-hw      Probe Linux KFD/DRM/PCIe/IOMMU/ACS/P2PDMA/ACP topology, kernel config, and hardware probe .hsaco metadata
         \\
     );
 }
@@ -715,6 +717,8 @@ pub fn main(init: std.process.Init) !u8 {
         return gen_harness.runCli(allocator, io, &arg_it, out, err_w);
     } else if (std.mem.eql(u8, sub, "sim-mega")) {
         return sim_mega.runCli(allocator, io, &arg_it, out, err_w);
+    } else if (std.mem.eql(u8, sub, "probe-hw")) {
+        return probe_hw.runCli(allocator, io, &arg_it, out, err_w);
     } else {
         try err_w.print("Unknown subcommand: {s}\n", .{sub});
         try printUsage(err_w);
@@ -1345,4 +1349,5 @@ test {
     _ = lint_sched;
     _ = gen_harness;
     _ = sim_mega;
+    _ = probe_hw;
 }

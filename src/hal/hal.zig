@@ -55,6 +55,21 @@ pub const SdmaCopyOpts = struct {
     yield_on_gate: bool = true,
 };
 
+pub const SdmaDuplexTransfer = struct {
+    segs: []const SdmaCopySeg,
+    wait_sigs: []const Signal = &.{},
+    done_sig: ?*Signal = null,
+    yield_on_gate: bool = true,
+};
+
+pub const SdmaDuplexPairOutcome = struct {
+    full_duplex: bool,
+    d2h_submitted: bool = false,
+    h2d_submitted: bool = false,
+    d2h_err: ?Error = null,
+    h2d_err: ?Error = null,
+};
+
 pub const FenceScope = enum(u2) {
     none = 0,
     agent = 1,
@@ -288,6 +303,12 @@ pub const DeviceHAL = struct {
             done_sig: ?*Signal,
             opts: SdmaCopyOpts,
         ) Error!void = null,
+        submitSdmaDuplexPair: ?*const fn (
+            ctx: *anyopaque,
+            dev: u32,
+            d2h: ?SdmaDuplexTransfer,
+            h2d: ?SdmaDuplexTransfer,
+        ) SdmaDuplexPairOutcome = null,
         linkHold: ?*const fn (ctx: *anyopaque, q: QueueHandle, hold: bool) Error!void = null,
         linkGateSignal: ?*const fn (ctx: *anyopaque, dev: u32) ?Signal = null,
     };
@@ -581,6 +602,41 @@ pub const DeviceHAL = struct {
     ) Error!void {
         const seg = [_]SdmaCopySeg{.{ .dst_va = dst_va, .src_va = src_va, .nbytes = nbytes }};
         return self.submitSdmaCopyList(dev, &seg, wait_sigs, done_sig, opts);
+    }
+    /// Submits D2H (`.bulk`) and H2D (`.prefetch`) as a paired request through the backend
+    /// when supported (two-phase non-blocking kick on `KfdAql`), or falls back sequentially
+    /// to `submitSdmaCopyList` when the vtable hook is unset.
+    pub fn submitSdmaDuplexPair(
+        self: DeviceHAL,
+        dev: u32,
+        d2h: ?SdmaDuplexTransfer,
+        h2d: ?SdmaDuplexTransfer,
+    ) SdmaDuplexPairOutcome {
+        if (self.vtable.submitSdmaDuplexPair) |f| {
+            return f(self.ctx, dev, d2h, h2d);
+        }
+        var out: SdmaDuplexPairOutcome = .{ .full_duplex = false };
+        if (d2h) |req| {
+            if (self.submitSdmaCopyList(dev, req.segs, req.wait_sigs, req.done_sig, .{
+                .lane = .bulk,
+                .yield_on_gate = req.yield_on_gate,
+            })) {
+                out.d2h_submitted = true;
+            } else |err| {
+                out.d2h_err = err;
+            }
+        }
+        if (h2d) |req| {
+            if (self.submitSdmaCopyList(dev, req.segs, req.wait_sigs, req.done_sig, .{
+                .lane = .prefetch,
+                .yield_on_gate = req.yield_on_gate,
+            })) {
+                out.h2d_submitted = true;
+            } else |err| {
+                out.h2d_err = err;
+            }
+        }
+        return out;
     }
     pub fn linkHold(self: DeviceHAL, q: QueueHandle, hold: bool) Error!void {
         if (self.vtable.linkHold) |f| return f(self.ctx, q, hold);
@@ -925,6 +981,8 @@ test "DeviceHAL SDMA and link-gate vtable dispatch and defaults" {
         gate_val: i64 = 1 << 62,
         last_lane: SdmaLane = .bulk,
         last_nbytes: u64 = 0,
+        copy_calls: usize = 0,
+        duplex_calls: usize = 0,
         hold_count: usize = 0,
 
         fn sdmaSupported(_: *anyopaque, _: u32, lane: SdmaLane) bool {
@@ -934,6 +992,16 @@ test "DeviceHAL SDMA and link-gate vtable dispatch and defaults" {
             const st: *@This() = @ptrCast(@alignCast(ctx));
             st.last_lane = opts.lane;
             st.last_nbytes = if (segs.len > 0) segs[0].nbytes else 0;
+            st.copy_calls += 1;
+        }
+        fn submitSdmaDuplexPair(ctx: *anyopaque, _: u32, d2h: ?SdmaDuplexTransfer, h2d: ?SdmaDuplexTransfer) SdmaDuplexPairOutcome {
+            const st: *@This() = @ptrCast(@alignCast(ctx));
+            st.duplex_calls += 1;
+            return .{
+                .full_duplex = (d2h != null and h2d != null),
+                .d2h_submitted = d2h != null,
+                .h2d_submitted = h2d != null,
+            };
         }
         fn linkHold(ctx: *anyopaque, _: QueueHandle, hold: bool) Error!void {
             const st: *@This() = @ptrCast(@alignCast(ctx));
@@ -961,6 +1029,26 @@ test "DeviceHAL SDMA and link-gate vtable dispatch and defaults" {
     try dev_sdma.submitSdmaCopy(0, 0x3000, 0x1000, 8192, &.{}, null, .{ .lane = .prefetch });
     try std.testing.expectEqual(SdmaLane.prefetch, mock.last_lane);
     try std.testing.expectEqual(@as(u64, 8192), mock.last_nbytes);
+
+    // Fallback path (vtable hook unset) submits .bulk then .prefetch sequentially.
+    const d2h_seg = [_]SdmaCopySeg{.{ .dst_va = 0x1000, .src_va = 0x2000, .nbytes = 4096 }};
+    const h2d_seg = [_]SdmaCopySeg{.{ .dst_va = 0x3000, .src_va = 0x4000, .nbytes = 8192 }};
+    const fb = dev_sdma.submitSdmaDuplexPair(0, .{ .segs = &d2h_seg }, .{ .segs = &h2d_seg });
+    try std.testing.expect(!fb.full_duplex);
+    try std.testing.expect(fb.d2h_submitted);
+    try std.testing.expect(fb.h2d_submitted);
+    try std.testing.expectEqual(@as(?Error, null), fb.d2h_err);
+    try std.testing.expectEqual(@as(?Error, null), fb.h2d_err);
+    try std.testing.expectEqual(@as(usize, 3), mock.copy_calls);
+    try std.testing.expectEqual(SdmaLane.prefetch, mock.last_lane);
+
+    // Backend vtable path routes directly to submitSdmaDuplexPair.
+    sdma_vt.submitSdmaDuplexPair = MockState.submitSdmaDuplexPair;
+    const dx = dev_sdma.submitSdmaDuplexPair(0, .{ .segs = &d2h_seg }, .{ .segs = &h2d_seg });
+    try std.testing.expect(dx.full_duplex);
+    try std.testing.expect(dx.d2h_submitted);
+    try std.testing.expect(dx.h2d_submitted);
+    try std.testing.expectEqual(@as(usize, 1), mock.duplex_calls);
 
     try dev_sdma.linkHold(.{ .dev_idx = 0, .idx = 0 }, true);
     try std.testing.expectEqual(@as(i64, (1 << 62) - 1), mock.gate_val);

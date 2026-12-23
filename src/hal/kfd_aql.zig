@@ -60,6 +60,12 @@ const KFD_IOC_QUEUE_TYPE_COMPUTE_AQL: u32 = 0x2;
 const KFD_IOC_QUEUE_TYPE_SDMA_BY_ENG_ID: u32 = 0x4;
 const KFD_MAX_QUEUE_PERCENTAGE: u32 = 100;
 const KFD_MAX_QUEUE_PRIORITY: u32 = 15;
+pub const KFD_QUEUE_PRIORITY_LOW: u32 = 3;
+pub const KFD_QUEUE_PRIORITY_MEDIUM: u32 = 7;
+pub const KFD_QUEUE_PRIORITY_HIGH: u32 = 11;
+pub const KFD_QUEUE_PRIORITY_REALTIME: u32 = KFD_MAX_QUEUE_PRIORITY;
+pub const KFD_MAX_CU_MASK_BITS: u32 = 1024;
+pub const KFD_MAX_CU_MASK_WORDS: usize = KFD_MAX_CU_MASK_BITS / 32;
 
 const KFD_IOC_ALLOC_MEM_FLAGS_VRAM: u32 = 1 << 0;
 const KFD_IOC_ALLOC_MEM_FLAGS_GTT: u32 = 1 << 1;
@@ -192,6 +198,12 @@ const KfdImportDmabufArgs = extern struct {
     dmabuf_fd: u32,
 };
 
+const KfdSetCuMaskArgs = extern struct {
+    queue_id: u32,
+    num_cu_mask: u32,
+    cu_mask_ptr: u64,
+};
+
 const KfdSvmAttr = extern struct {
     type: u32,
     value: u32,
@@ -280,6 +292,7 @@ const IOC_ALLOC_MEMORY_OF_GPU = kfdIowr(0x16, KfdAllocMemoryOfGpuArgs);
 const IOC_FREE_MEMORY_OF_GPU = kfdIow(0x17, KfdFreeMemoryOfGpuArgs);
 const IOC_MAP_MEMORY_TO_GPU = kfdIowr(0x18, KfdMapMemoryToGpuArgs);
 const IOC_UNMAP_MEMORY_FROM_GPU = kfdIowr(0x19, KfdMapMemoryToGpuArgs);
+const IOC_SET_CU_MASK = kfdIow(0x1A, KfdSetCuMaskArgs); // 0x4010_4b1a
 const IOC_IMPORT_DMABUF = kfdIowr(0x1D, KfdImportDmabufArgs);
 const IOC_SMI_EVENTS = kfdIowr(0x1F, KfdSmiEventsArgs);
 const IOC_SVM_6 = kfdIowr(0x20, KfdSvmArgs6); // 0xc048_4b20
@@ -337,6 +350,11 @@ comptime {
     if (@sizeOf(DrmGemClose) != 8) @compileError("DrmGemClose must be 8 bytes");
     if (@sizeOf(KfdCreateQueueArgs) != 96) @compileError("KfdCreateQueueArgs must be 96 bytes");
     if (@sizeOf(KfdCreateQueueArgs14) != 88) @compileError("KfdCreateQueueArgs14 must be 88 bytes");
+    if (@sizeOf(KfdSetCuMaskArgs) != 16) @compileError("KfdSetCuMaskArgs must be 16 bytes");
+    if (@offsetOf(KfdSetCuMaskArgs, "queue_id") != 0) @compileError("KfdSetCuMaskArgs.queue_id must be at offset 0");
+    if (@offsetOf(KfdSetCuMaskArgs, "num_cu_mask") != 4) @compileError("KfdSetCuMaskArgs.num_cu_mask must be at offset 4");
+    if (@offsetOf(KfdSetCuMaskArgs, "cu_mask_ptr") != 8) @compileError("KfdSetCuMaskArgs.cu_mask_ptr must be at offset 8");
+    if (IOC_SET_CU_MASK != 0x4010_4b1a) @compileError("AMDKFD_IOC_SET_CU_MASK encoding mismatch");
 }
 
 fn drainVmInitSdma(drm_fd: i32) void {
@@ -393,6 +411,256 @@ fn isSdmaFallbackErrno(e: linux.E) bool {
     // EINVAL (22), EOPNOTSUPP/ENOTSUP (95), or Linux internal ENOTSUPP (524)
     return code == 22 or code == 95 or code == 524;
 }
+
+fn isPriorityFallbackErrno(e: linux.E) bool {
+    const code = @backingInt(e);
+    // EPERM (1), EACCES (13), EINVAL (22), EOPNOTSUPP/ENOTSUP (95), ENOTSUPP (524)
+    return code == 1 or code == 13 or code == 22 or code == 95 or code == 524;
+}
+
+pub const CuMaskError = error{
+    InvalidCuMaskLength,
+    EmptyCuMask,
+    CuMaskOutOfRange,
+    InvalidCuMaskSpec,
+    PermissionDenied,
+    Unsupported,
+    InvalidArgument,
+    IoctlFailed,
+};
+
+pub fn computeCuCount(simd_count: u32, simd_per_cu: u32) u32 {
+    const spc: u32 = if (simd_per_cu > 0) simd_per_cu else 2;
+    return @max(@as(u32, 1), simd_count / spc);
+}
+
+pub fn cuMaskWordCount(cu_count: u32) usize {
+    if (cu_count == 0) return 0;
+    return (@as(usize, cu_count) + 31) / 32;
+}
+
+pub fn validateRawCuMask(mask_words: []const u32, max_cus: u32) CuMaskError!void {
+    if (mask_words.len == 0 or mask_words.len > KFD_MAX_CU_MASK_WORDS) {
+        return error.InvalidCuMaskLength;
+    }
+    var any_set = false;
+    for (mask_words, 0..) |w, wi| {
+        if (w != 0) any_set = true;
+        if (max_cus > 0) {
+            if (max_cus > KFD_MAX_CU_MASK_BITS) return error.InvalidCuMaskLength;
+            const bit_base: u32 = @intCast(wi * 32);
+            if (bit_base >= max_cus) {
+                if (w != 0) return error.CuMaskOutOfRange;
+            } else {
+                const avail: u32 = max_cus - bit_base;
+                if (avail < 32) {
+                    const valid_bits: u32 = (@as(u32, 1) << @intCast(avail)) - 1;
+                    if ((w & ~valid_bits) != 0) return error.CuMaskOutOfRange;
+                }
+            }
+        }
+    }
+    if (!any_set) return error.EmptyCuMask;
+}
+
+pub const CuMask = struct {
+    words: [KFD_MAX_CU_MASK_WORDS]u32 = @splat(0),
+    num_bits: u32 = 0,
+
+    pub fn wordCount(self: CuMask) usize {
+        return @as(usize, self.num_bits) / 32;
+    }
+
+    pub fn slice(self: *const CuMask) []const u32 {
+        return self.words[0..self.wordCount()];
+    }
+
+    pub fn popCount(self: CuMask) u32 {
+        var total: u32 = 0;
+        for (self.words[0..self.wordCount()]) |w| total += @popCount(w);
+        return total;
+    }
+
+    pub fn fromCount(enabled_cus: u32, total_cus: u32) CuMaskError!CuMask {
+        if (total_cus == 0 or total_cus > KFD_MAX_CU_MASK_BITS) return error.InvalidCuMaskLength;
+        if (enabled_cus == 0) return error.EmptyCuMask;
+        if (enabled_cus > total_cus) return error.CuMaskOutOfRange;
+        var out: CuMask = .{ .num_bits = @intCast(cuMaskWordCount(total_cus) * 32) };
+        var rem = enabled_cus;
+        var wi: usize = 0;
+        while (rem > 0) : (wi += 1) {
+            if (rem >= 32) {
+                out.words[wi] = 0xFFFF_FFFF;
+                rem -= 32;
+            } else {
+                out.words[wi] = (@as(u32, 1) << @intCast(rem)) - 1;
+                rem = 0;
+            }
+        }
+        return out;
+    }
+
+    pub fn validate(self: CuMask, max_cus: u32) CuMaskError!void {
+        if (self.num_bits == 0 or (self.num_bits % 32) != 0 or self.num_bits > KFD_MAX_CU_MASK_BITS) {
+            return error.InvalidCuMaskLength;
+        }
+        try validateRawCuMask(self.words[0..self.wordCount()], max_cus);
+    }
+};
+
+/// Parses `HIX2_PREFILL_CU_MASK` against the device's dynamic `cu_count`:
+///   - `0x...` / `0X...`: explicit hex bitmask (must be non-empty and within `0..cu_count-1`)
+///   - `<1..100>%`: percentage cap (`max(1, cu_count * pct / 100)` lowest CUs)
+///   - `<1..cu_count>`: explicit decimal CU count cap (lowest `N` CUs)
+pub fn parseCuMaskSpec(raw_spec: []const u8, cu_count: u32) CuMaskError!CuMask {
+    if (cu_count == 0 or cu_count > KFD_MAX_CU_MASK_BITS) return error.InvalidCuMaskLength;
+    const spec = std.mem.trim(u8, raw_spec, " \t\r\n");
+    if (spec.len == 0) return error.InvalidCuMaskSpec;
+
+    if (spec.len >= 2 and spec[0] == '0' and (spec[1] == 'x' or spec[1] == 'X')) {
+        const hex = spec[2..];
+        if (hex.len == 0) return error.InvalidCuMaskSpec;
+        var mask: CuMask = .{ .num_bits = @intCast(cuMaskWordCount(cu_count) * 32) };
+        var nibble_idx: usize = 0;
+        var i: usize = hex.len;
+        while (i > 0) {
+            i -= 1;
+            const c = hex[i];
+            if (c == '_') continue;
+            const nib: u32 = std.fmt.charToDigit(c, 16) catch return error.InvalidCuMaskSpec;
+            const bit_off = nibble_idx * 4;
+            if (bit_off >= KFD_MAX_CU_MASK_BITS) return error.InvalidCuMaskLength;
+            if (nib != 0) {
+                const word_idx = bit_off / 32;
+                const shift: u5 = @intCast(bit_off % 32);
+                if (word_idx >= mask.wordCount()) return error.CuMaskOutOfRange;
+                mask.words[word_idx] |= nib << shift;
+            }
+            nibble_idx += 1;
+        }
+        if (nibble_idx == 0) return error.InvalidCuMaskSpec;
+        try mask.validate(cu_count);
+        return mask;
+    }
+
+    if (spec[spec.len - 1] == '%') {
+        const pct_str = std.mem.trim(u8, spec[0 .. spec.len - 1], " \t");
+        if (pct_str.len == 0) return error.InvalidCuMaskSpec;
+        const pct = std.fmt.parseInt(u32, pct_str, 10) catch return error.InvalidCuMaskSpec;
+        if (pct == 0 or pct > 100) return error.InvalidCuMaskSpec;
+        const enabled: u32 = @max(@as(u32, 1), (cu_count * pct) / 100);
+        return CuMask.fromCount(enabled, cu_count);
+    }
+
+    const cnt = std.fmt.parseInt(u32, spec, 10) catch return error.InvalidCuMaskSpec;
+    return CuMask.fromCount(cnt, cu_count);
+}
+
+fn mapCuMaskErrno(e: linux.E) CuMaskError!void {
+    const code = @backingInt(e);
+    return switch (e) {
+        .SUCCESS => {},
+        .INVAL => error.InvalidArgument,
+        .PERM, .ACCES => error.PermissionDenied,
+        .OPNOTSUPP, .NOSYS => error.Unsupported,
+        else => if (code == 524) error.Unsupported else error.IoctlFailed,
+    };
+}
+
+fn setCuMaskWithIoctl(
+    ioctl_ctx: anytype,
+    comptime ioctl_fn: fn (@TypeOf(ioctl_ctx), u32, usize) linux.E,
+    queue_id: u32,
+    mask_words: []const u32,
+    max_cus: u32,
+) CuMaskError!void {
+    try validateRawCuMask(mask_words, max_cus);
+    var args = KfdSetCuMaskArgs{
+        .queue_id = queue_id,
+        .num_cu_mask = @intCast(mask_words.len * 32),
+        .cu_mask_ptr = @intFromPtr(mask_words.ptr),
+    };
+    const e = ioctl_fn(ioctl_ctx, IOC_SET_CU_MASK, @intFromPtr(&args));
+    try mapCuMaskErrno(e);
+}
+
+fn createComputeQueueWithPriorityFallback(
+    ioctl_ctx: anytype,
+    comptime ioctl_fn: fn (@TypeOf(ioctl_ctx), u32, usize) linux.E,
+    cq: *KfdCreateQueueArgs,
+    requested_priority: u32,
+) hal.Error!u32 {
+    const ladder: [3]u32 = switch (requested_priority) {
+        KFD_QUEUE_PRIORITY_REALTIME => .{ KFD_QUEUE_PRIORITY_REALTIME, KFD_QUEUE_PRIORITY_HIGH, KFD_QUEUE_PRIORITY_MEDIUM },
+        KFD_QUEUE_PRIORITY_HIGH => .{ KFD_QUEUE_PRIORITY_HIGH, KFD_QUEUE_PRIORITY_MEDIUM, KFD_QUEUE_PRIORITY_MEDIUM },
+        else => .{ requested_priority, KFD_QUEUE_PRIORITY_MEDIUM, KFD_QUEUE_PRIORITY_MEDIUM },
+    };
+    var prev: ?u32 = null;
+    for (ladder) |prio| {
+        if (prev != null and prev.? == prio) continue;
+        prev = prio;
+        cq.queue_priority = prio;
+        const e = ioctl_fn(ioctl_ctx, IOC_CREATE_QUEUE, @intFromPtr(cq));
+        if (e == .SUCCESS) return prio;
+        if (!isPriorityFallbackErrno(e)) return error.IoctlFailed;
+    }
+    return error.IoctlFailed;
+}
+
+pub const DecodeQosMode = enum {
+    auto,
+    on,
+    off,
+};
+
+pub fn parseDecodeQosMode(raw: []const u8) ?DecodeQosMode {
+    const t = std.mem.trim(u8, raw, " \t\r\n");
+    if (std.ascii.eqlIgnoreCase(t, "auto")) return .auto;
+    if (std.mem.eql(u8, t, "1") or std.ascii.eqlIgnoreCase(t, "on") or std.ascii.eqlIgnoreCase(t, "true")) return .on;
+    if (std.mem.eql(u8, t, "0") or std.ascii.eqlIgnoreCase(t, "off") or std.ascii.eqlIgnoreCase(t, "false")) return .off;
+    return null;
+}
+
+/// Derives whether a queue gets `.realtime` (`priority=15`) and/or the automatic
+/// prefill CU mask. Generic `createQueue(.high/.normal)` queues are shared across
+/// prefill, decode, and copy traffic, so they must stay at their baseline priority
+/// and unmasked; QoS promotion applies strictly to dedicated decode/prefill queues.
+pub const QueueQosPolicy = struct {
+    is_realtime: bool,
+    apply_auto_prefill_mask: bool,
+};
+
+pub fn resolveQueueQosPolicy(
+    priority: hal.QueuePriority,
+    dedicated_decode: bool,
+    dedicated_prefill_auto_mask: bool,
+    mode: DecodeQosMode,
+) QueueQosPolicy {
+    if (mode == .off) return .{ .is_realtime = false, .apply_auto_prefill_mask = false };
+    return .{
+        .is_realtime = dedicated_decode and priority == .high,
+        .apply_auto_prefill_mask = dedicated_prefill_auto_mask and priority == .normal,
+    };
+}
+
+/// Derives the automatic prefill CU mask from live KFD topology `cu_count` and
+/// `--decode-qos <auto|on|off>` (zero hardcoded CU counts, zero user hex masks):
+///   - `off`: null (full CUs, standard priority)
+///   - `auto`: reserves 25% of CUs for `.realtime` decode when `cu_count >= 16` (caps prefill at 75%);
+///             leaves smaller GPUs (<16 CUs) unmasked so compute isn't starved
+///   - `on`: caps prefill at `max(1, cu_count * 75 / 100)` whenever `cu_count >= 2`
+pub fn autoPrefillCuMask(cu_count: u32, mode: DecodeQosMode) ?CuMask {
+    if (cu_count == 0 or cu_count > KFD_MAX_CU_MASK_BITS) return null;
+    const enabled: u32 = switch (mode) {
+        .off => return null,
+        .auto => if (cu_count >= 16) @max(@as(u32, 1), (cu_count * 75) / 100) else return null,
+        .on => if (cu_count >= 2) @max(@as(u32, 1), (cu_count * 75) / 100) else return null,
+    };
+    return CuMask.fromCount(enabled, cu_count) catch null;
+}
+
+pub const DuplexTransfer = hal.SdmaDuplexTransfer;
+pub const DuplexPairOutcome = hal.SdmaDuplexPairOutcome;
 
 const SdmaCreateResult = struct {
     queue_id: u32,
@@ -683,6 +951,9 @@ const QueueCtx = struct {
     link_hold_depth: u32 = 0,
     link_hold_mode: LinkHoldMode = .none,
     capture_link_hold_depth: u32 = 0,
+    priority_actual: u32 = KFD_QUEUE_PRIORITY_LOW,
+    has_cu_mask: bool = false,
+    cu_mask_cus: u32 = 0,
 };
 
 const LoadedModule = struct {
@@ -696,6 +967,10 @@ const LoadedModule = struct {
 
 const FutexMutex = struct {
     state: std.atomic.Value(u32) = .init(0),
+
+    fn tryLock(self: *FutexMutex) bool {
+        return self.state.cmpxchgStrong(0, 1, .acquire, .monotonic) == null;
+    }
 
     fn lock(self: *FutexMutex) void {
         if (self.state.cmpxchgWeak(0, 1, .acquire, .monotonic) == null) return;
@@ -719,6 +994,7 @@ pub const KfdAql = struct {
     kfd_major: u32 = 0,
     kfd_minor: u32 = 0,
     sdma_enabled: bool = false,
+    decode_qos_mode: DecodeQosMode = .off,
     num_devs: u32 = 0,
     devs: [8]DeviceCtx = undefined,
     queues: std.ArrayList(?QueueCtx) = .empty,
@@ -736,6 +1012,7 @@ pub const KfdAql = struct {
         self.* = .{
             .allocator = allocator,
             .sdma_enabled = isSdmaEnvEnabled(),
+            .decode_qos_mode = .off,
             .arch_filter_gfx = if (arch_filter) |a| hal.parseGfxTarget(a) else null,
         };
         return self;
@@ -743,6 +1020,131 @@ pub const KfdAql = struct {
 
     pub fn setSdmaEnabled(self: *KfdAql, enable: bool) void {
         self.sdma_enabled = enable;
+    }
+
+    pub fn setDecodeQosMode(self: *KfdAql, mode: DecodeQosMode) void {
+        self.decode_qos_mode = mode;
+    }
+
+    /// Creates an isolated `.realtime` (`priority=15`, fallback `11 -> 7`) compute queue
+    /// for decode work without altering AQL graph capture/replay semantics.
+    pub fn createIsolatedDecodeQueue(self: *KfdAql, dev: u32) hal.Error!hal.QueueHandle {
+        self.mu.lock();
+        defer self.mu.unlock();
+        const qos = resolveQueueQosPolicy(.high, true, false, self.decode_qos_mode);
+        return self.createQueueInternalEx(dev, .high, qos.is_realtime, null, qos.apply_auto_prefill_mask);
+    }
+
+    /// Creates a prefill compute queue (`priority=3`) with an explicit CU mask spec
+    /// or the topology-derived `autoPrefillCuMask()` when `cu_mask_spec == null`.
+    pub fn createPrefillQueue(self: *KfdAql, dev: u32, cu_mask_spec: ?[]const u8) hal.Error!hal.QueueHandle {
+        self.mu.lock();
+        defer self.mu.unlock();
+        const qos = resolveQueueQosPolicy(.normal, false, cu_mask_spec == null, self.decode_qos_mode);
+        return self.createQueueInternalEx(dev, .normal, qos.is_realtime, cu_mask_spec, qos.apply_auto_prefill_mask);
+    }
+
+    pub fn setQueueCuMask(self: *KfdAql, q_handle: hal.QueueHandle, mask_words: []const u32) CuMaskError!void {
+        self.mu.lock();
+        defer self.mu.unlock();
+        if (q_handle.idx >= self.queues.items.len) return error.InvalidArgument;
+        const q = &(self.queues.items[q_handle.idx] orelse return error.InvalidArgument);
+        if (self.kfd_fd < 0 or q.dev_idx >= self.num_devs) return error.InvalidArgument;
+        const d = self.devs[q.dev_idx];
+        const cu_count = computeCuCount(d.topo.simd_count, d.topo.simd_per_cu);
+        try setCuMaskWithIoctl(self.kfd_fd, kfdIoctlErrno, q.queue_id, mask_words, cu_count);
+        var pop: u32 = 0;
+        for (mask_words) |w| pop += @popCount(w);
+        q.has_cu_mask = true;
+        q.cu_mask_cus = pop;
+    }
+
+    pub fn setQueueCuMaskBits(self: *KfdAql, q_handle: hal.QueueHandle, mask: CuMask) CuMaskError!void {
+        return self.setQueueCuMask(q_handle, mask.slice());
+    }
+
+    /// Concurrently submits D2H on SDMA0 (`.bulk`) and H2D on SDMA1 (`.prefetch`).
+    /// Phase 1 tries BOTH lanes non-blockingly (`tryLock` + `trySubmitList`) so a
+    /// full or busy SDMA0 ring never stalls kicking SDMA1; Phase 2 performs blocking
+    /// submission only for lanes that returned `WouldBlock`. Never holds nested locks.
+    pub fn submitSdmaDuplexPair(
+        self: *KfdAql,
+        dev: u32,
+        d2h: ?DuplexTransfer,
+        h2d: ?DuplexTransfer,
+    ) DuplexPairOutcome {
+        if (dev >= self.num_devs) {
+            return .{
+                .full_duplex = false,
+                .d2h_err = if (d2h != null) error.InvalidGpu else null,
+                .h2d_err = if (h2d != null) error.InvalidGpu else null,
+            };
+        }
+        const d2h_slot = self.ensureSdmaSlot(dev, .bulk);
+        const h2d_slot = self.ensureSdmaSlot(dev, .prefetch);
+        var out: DuplexPairOutcome = .{
+            .full_duplex = (d2h_slot != null and h2d_slot != null and d2h_slot.? != h2d_slot.?),
+        };
+        var d2h_deferred = false;
+        var h2d_deferred = false;
+
+        // Phase 1: non-blocking kick of both lanes before any ring wait.
+        if (d2h) |req| {
+            if (self.submitSdmaCopyListNonBlocking(dev, req.segs, req.wait_sigs, req.done_sig, .{
+                .lane = .bulk,
+                .yield_on_gate = req.yield_on_gate,
+            })) {
+                out.d2h_submitted = true;
+            } else |err| switch (err) {
+                error.WouldBlock => d2h_deferred = true,
+                else => out.d2h_err = @errorCast(err),
+            }
+        }
+        if (h2d) |req| {
+            if (self.submitSdmaCopyListNonBlocking(dev, req.segs, req.wait_sigs, req.done_sig, .{
+                .lane = .prefetch,
+                .yield_on_gate = req.yield_on_gate,
+            })) {
+                out.h2d_submitted = true;
+            } else |err| switch (err) {
+                error.WouldBlock => h2d_deferred = true,
+                else => out.h2d_err = @errorCast(err),
+            }
+        }
+
+        // Phase 2: retry only deferred lanes with blocking ring wait.
+        if (d2h_deferred) {
+            const req = d2h.?;
+            if (submitSdmaCopyList(self, dev, req.segs, req.wait_sigs, req.done_sig, .{
+                .lane = .bulk,
+                .yield_on_gate = req.yield_on_gate,
+            })) {
+                out.d2h_submitted = true;
+            } else |err| {
+                out.d2h_err = err;
+            }
+        }
+        if (h2d_deferred) {
+            const req = h2d.?;
+            if (submitSdmaCopyList(self, dev, req.segs, req.wait_sigs, req.done_sig, .{
+                .lane = .prefetch,
+                .yield_on_gate = req.yield_on_gate,
+            })) {
+                out.h2d_submitted = true;
+            } else |err| {
+                out.h2d_err = err;
+            }
+        }
+        return out;
+    }
+
+    fn submitSdmaDuplexPairVt(
+        ctx: *anyopaque,
+        dev: u32,
+        d2h: ?hal.SdmaDuplexTransfer,
+        h2d: ?hal.SdmaDuplexTransfer,
+    ) hal.SdmaDuplexPairOutcome {
+        return fromCtx(ctx).submitSdmaDuplexPair(dev, d2h, h2d);
     }
 
     pub fn halHandle(self: *KfdAql) hal.DeviceHAL {
@@ -790,6 +1192,7 @@ pub const KfdAql = struct {
         .openSmiEvents = openSmiEvents,
         .sdmaSupported = sdmaSupported,
         .submitSdmaCopyList = submitSdmaCopyList,
+        .submitSdmaDuplexPair = submitSdmaDuplexPairVt,
         .linkHold = linkHold,
         .linkGateSignal = linkGateSignal,
     };
@@ -1514,8 +1917,38 @@ pub const KfdAql = struct {
     }
 
     fn createQueueInternal(self: *KfdAql, dev: u32, priority: hal.QueuePriority) hal.Error!hal.QueueHandle {
+        const qos = resolveQueueQosPolicy(priority, false, false, self.decode_qos_mode);
+        return self.createQueueInternalEx(
+            dev,
+            priority,
+            qos.is_realtime,
+            null,
+            qos.apply_auto_prefill_mask,
+        );
+    }
+
+    fn createQueueInternalEx(
+        self: *KfdAql,
+        dev: u32,
+        priority: hal.QueuePriority,
+        is_realtime: bool,
+        explicit_cu_mask_spec: ?[]const u8,
+        apply_auto_prefill_mask: bool,
+    ) hal.Error!hal.QueueHandle {
         if (dev >= self.num_devs) return error.InvalidGpu;
         const d = self.devs[dev];
+        const cu_count = computeCuCount(d.topo.simd_count, d.topo.simd_per_cu);
+
+        // Derive/validate CU mask before allocating ring/CWSR/kernarg buffers.
+        const explicit_mask = (explicit_cu_mask_spec != null);
+        const pre_mask: ?CuMask = if (explicit_cu_mask_spec) |ms| blk: {
+            break :blk parseCuMaskSpec(ms, cu_count) catch {
+                return error.IoctlFailed;
+            };
+        } else if (apply_auto_prefill_mask and priority == .normal)
+            autoPrefillCuMask(cu_count, self.decode_qos_mode)
+        else
+            null;
 
         const ring_buf = try self.allocMemInternal(dev, RING_BYTES, .host_pinned);
         errdefer self.freeMemInternal(ring_buf);
@@ -1553,7 +1986,6 @@ pub const KfdAql = struct {
         writeU64(base, 0x38, 0); // write_dispatch_id
         writeU32(base, 0x40, @intCast(d.ap.lds_base >> 32));
         writeU32(base, 0x44, @intCast(d.ap.scratch_base >> 32));
-        const cu_count: u32 = @max(@as(u32, 1), d.topo.simd_count / 2);
         writeU32(base, 0x48, cu_count - 1); // max_cu_id
         writeU32(base, 0x4c, 31); // max_wave_id
         writeU64(base, 0x80, 0); // read_dispatch_id
@@ -1563,6 +1995,12 @@ pub const KfdAql = struct {
         writeU64(base, 0xc0, 0);
         asm volatile ("mfence" ::: .{ .memory = true });
 
+        const req_prio: u32 = if (is_realtime)
+            KFD_QUEUE_PRIORITY_REALTIME
+        else if (priority == .high)
+            KFD_QUEUE_PRIORITY_HIGH
+        else
+            KFD_QUEUE_PRIORITY_LOW;
         var cq = KfdCreateQueueArgs{
             .ring_base_address = ring_buf.va,
             .write_pointer_address = ctrl_buf.va + 0x38,
@@ -1571,22 +2009,34 @@ pub const KfdAql = struct {
             .gpu_id = d.topo.gpu_id,
             .queue_type = KFD_IOC_QUEUE_TYPE_COMPUTE_AQL,
             .queue_percentage = KFD_MAX_QUEUE_PERCENTAGE,
-            .queue_priority = if (priority == .high) 11 else 3,
+            .queue_priority = req_prio,
             .eop_buffer_address = eop_buf.va,
             .eop_buffer_size = 4096,
             .ctx_save_restore_address = cwsr_buf.va,
             .ctx_save_restore_size = d.topo.cwsr_size,
             .ctl_stack_size = d.topo.ctl_stack_size,
         };
-        kfdIoctl(self.kfd_fd, IOC_CREATE_QUEUE, &cq) catch |err| {
-            if (cq.queue_priority != 7) {
-                cq.queue_priority = 7;
-                try kfdIoctl(self.kfd_fd, IOC_CREATE_QUEUE, &cq);
-            } else return err;
-        };
+        const actual_prio = try createComputeQueueWithPriorityFallback(self.kfd_fd, kfdIoctlErrno, &cq, req_prio);
         errdefer {
             var dq = KfdDestroyQueueArgs{ .queue_id = cq.queue_id };
             _ = linux.ioctl(self.kfd_fd, IOC_DESTROY_QUEUE, @intFromPtr(&dq));
+        }
+
+        var has_cu_mask = false;
+        var cu_mask_cus: u32 = 0;
+        if (pre_mask) |cm| {
+            if (setCuMaskWithIoctl(self.kfd_fd, kfdIoctlErrno, cq.queue_id, cm.slice(), cu_count)) {
+                has_cu_mask = true;
+                cu_mask_cus = cm.popCount();
+            } else |err| {
+                // In default `auto` mode, gracefully skip if the kernel/sandbox refuses SET_CU_MASK;
+                // fail closed when explicitly requested via `--decode-qos on` or `createPrefillQueue`.
+                if (explicit_mask or self.decode_qos_mode == .on or
+                    (err != error.Unsupported and err != error.PermissionDenied and err != error.InvalidArgument))
+                {
+                    return error.IoctlFailed;
+                }
+            }
         }
 
         const db_page_off = cq.doorbell_offset & ~@as(u64, 0x1fff);
@@ -1615,6 +2065,9 @@ pub const KfdAql = struct {
             .kernarg_buf = kernarg_buf,
             .doorbell_page = db_page,
             .doorbell_ptr = db_ptr,
+            .priority_actual = actual_prio,
+            .has_cu_mask = has_cu_mask,
+            .cu_mask_cus = cu_mask_cus,
         }) catch return error.OutOfMemory;
 
         return .{ .dev_idx = dev, .idx = q_idx };
@@ -2304,7 +2757,7 @@ pub const KfdAql = struct {
             BLIT_COPY_RDNA1_HSACO;
         if (blit_bytes.len == 0) return error.Unsupported;
 
-        const q = try self.createQueueInternal(dev, .normal);
+        const q = try self.createQueueInternalEx(dev, .normal, false, null, false);
         errdefer self.destroyQueueInternal(q.idx);
         const mod = try self.loadModuleInternal(dev, blit_bytes, true);
         const kernel = try self.getKernelInternal(mod, "hix2_blit_copy");
@@ -2901,6 +3354,64 @@ pub const KfdAql = struct {
         return self.ensureSdmaSlot(dev, lane) != null;
     }
 
+    fn submitSdmaCopyListNonBlocking(
+        self: *KfdAql,
+        dev: u32,
+        segs: []const hal.SdmaCopySeg,
+        wait_sigs: []const hal.Signal,
+        done_sig: ?*hal.Signal,
+        opts: hal.SdmaCopyOpts,
+    ) (hal.Error || error{WouldBlock})!void {
+        if (dev >= self.num_devs) return error.InvalidGpu;
+        const slot = self.ensureSdmaSlot(dev, opts.lane) orelse return error.Unsupported;
+        const sq = &(slot.q.?);
+
+        if (!sq.mu.tryLock()) return error.WouldBlock;
+        defer sq.mu.unlock();
+        if (sq.poisoned) return error.Timeout;
+
+        var stack_wait_vas: [16]u64 = undefined;
+        const heap_wait_vas: ?[]u64 = if (wait_sigs.len > stack_wait_vas.len)
+            (self.allocator.alloc(u64, wait_sigs.len) catch return error.OutOfMemory)
+        else
+            null;
+        defer if (heap_wait_vas) |hv| self.allocator.free(hv);
+        const wait_vas = if (heap_wait_vas) |hv| hv else stack_wait_vas[0..wait_sigs.len];
+        for (wait_sigs, 0..) |ws, i| {
+            wait_vas[i] = ws.valueVa();
+        }
+
+        const d = &self.devs[dev];
+        const gate_va: u64 = if (opts.yield_on_gate and (self.num_devs > 1 or d.link_gate_ever_held.load(.acquire)))
+            (if (d.link_gate_sig) |gs| gs.valueVa() else 0)
+        else
+            0;
+        const done_va: u64 = if (done_sig) |sig| sig.valueVa() else 0;
+        const list_opts: sdma.SubmitListOpts = .{
+            .gate_value_va = gate_va,
+            .yield_on_gate = (gate_va != 0),
+        };
+        if (!sq.ring.canFitListNonBlocking(segs, wait_vas, done_va, list_opts)) {
+            return error.WouldBlock;
+        }
+        if (done_sig) |sig| {
+            const hp = sig.host_ptr orelse return error.InvalidGpu;
+            @atomicStore(i64, @as(*i64, @ptrCast(@volatileCast(hp))), 1, .release);
+        }
+        errdefer if (done_sig) |sig| {
+            if (sig.host_ptr) |hp| {
+                @atomicStore(i64, @as(*i64, @ptrCast(@volatileCast(hp))), 0, .release);
+            }
+        };
+        if (segs.len > 0) _ = self.host_write_gen.fetchAdd(1, .release);
+        sq.ring.trySubmitList(segs, wait_vas, done_va, list_opts) catch |err| {
+            if (err == error.Timeout or err == error.HipError) {
+                if (!self.poisonAndStopSdmaQueue(slot, sq)) return error.HipError;
+            }
+            return err;
+        };
+    }
+
     fn submitSdmaCopyList(
         ctx: *anyopaque,
         dev: u32,
@@ -3447,4 +3958,201 @@ test "createSdmaQueueWithIoctl selects engine_id on KFD >= 1.17 and falls back c
         error.IoctlFailed,
         createSdmaQueueWithIoctl(&m4, MockKfd.ioctlFn, 1, 18, 42, 0x1000_0000, sdma.RING_BYTES, 0x2000_0000, 0x2000_0040, 0),
     );
+}
+
+test "CuMask validation, encoding and HIX2_PREFILL_CU_MASK parsing across gfx1011/1030/1100" {
+    // Dynamic CU counts from (simd_count, simd_per_cu):
+    //   gfx1011 (e.g. 72/2=36, 80/2=40), gfx1030 (144/2=72, 160/2=80), gfx1100 (140/2=70, 192/2=96, or simd_per_cu=4).
+    const cases = [_]struct { simd: u32, spc: u32, expected_cus: u32, expected_words: usize }{
+        .{ .simd = 72, .spc = 2, .expected_cus = 36, .expected_words = 2 },
+        .{ .simd = 80, .spc = 2, .expected_cus = 40, .expected_words = 2 },
+        .{ .simd = 144, .spc = 2, .expected_cus = 72, .expected_words = 3 },
+        .{ .simd = 160, .spc = 2, .expected_cus = 80, .expected_words = 3 },
+        .{ .simd = 140, .spc = 2, .expected_cus = 70, .expected_words = 3 },
+        .{ .simd = 192, .spc = 2, .expected_cus = 96, .expected_words = 3 },
+        .{ .simd = 192, .spc = 4, .expected_cus = 48, .expected_words = 2 },
+        .{ .simd = 1, .spc = 2, .expected_cus = 1, .expected_words = 1 },
+    };
+    for (cases) |c| {
+        const cus = computeCuCount(c.simd, c.spc);
+        try std.testing.expectEqual(c.expected_cus, cus);
+        try std.testing.expectEqual(c.expected_words, cuMaskWordCount(cus));
+
+        const full = try parseCuMaskSpec("100%", cus);
+        try std.testing.expectEqual(cus, full.popCount());
+        try std.testing.expectEqual(c.expected_words, full.wordCount());
+        try full.validate(cus);
+
+        const half = try parseCuMaskSpec("50%", cus);
+        try std.testing.expectEqual(@max(@as(u32, 1), cus / 2), half.popCount());
+        try half.validate(cus);
+    }
+
+    // Specific percentage / count / hex specs on V620 (72 CUs) and gfx1011 (40 CUs) and gfx1100 (96 CUs).
+    const p75_72 = try parseCuMaskSpec("75%", 72);
+    try std.testing.expectEqual(@as(u32, 54), p75_72.popCount());
+    try std.testing.expectEqual(@as(u32, 96), p75_72.num_bits);
+    try std.testing.expectEqual(@as(u32, 0xFFFF_FFFF), p75_72.words[0]);
+    try std.testing.expectEqual(@as(u32, 0x003F_FFFF), p75_72.words[1]);
+    try std.testing.expectEqual(@as(u32, 0), p75_72.words[2]);
+
+    const c60_72 = try parseCuMaskSpec(" 60 ", 72);
+    try std.testing.expectEqual(@as(u32, 60), c60_72.popCount());
+    try std.testing.expectEqual(@as(u32, 0x0FFF_FFFF), c60_72.words[1]);
+
+    const h_40 = try parseCuMaskSpec("0xFF_0000_00FF", 40);
+    try std.testing.expectEqual(@as(u32, 16), h_40.popCount());
+    try std.testing.expectEqual(@as(u32, 64), h_40.num_bits);
+    try std.testing.expectEqual(@as(u32, 0x0000_00FF), h_40.words[0]);
+    try std.testing.expectEqual(@as(u32, 0x0000_00FF), h_40.words[1]);
+
+    const h_96 = try parseCuMaskSpec("0xFFFFFFFF_FFFFFFFF_0000FFFF", 96);
+    try std.testing.expectEqual(@as(u32, 80), h_96.popCount());
+    try std.testing.expectEqual(@as(u32, 0x0000_FFFF), h_96.words[0]);
+    try std.testing.expectEqual(@as(u32, 0xFFFF_FFFF), h_96.words[1]);
+    try std.testing.expectEqual(@as(u32, 0xFFFF_FFFF), h_96.words[2]);
+
+    // Reject empty, out-of-range, malformed, and zero specs.
+    try std.testing.expectError(error.EmptyCuMask, parseCuMaskSpec("0x0", 72));
+    try std.testing.expectError(error.EmptyCuMask, parseCuMaskSpec("0", 72));
+    try std.testing.expectError(error.CuMaskOutOfRange, parseCuMaskSpec("0x10000000000", 40)); // bit 40 >= 40
+    try std.testing.expectError(error.CuMaskOutOfRange, parseCuMaskSpec("73", 72));
+    try std.testing.expectError(error.InvalidCuMaskSpec, parseCuMaskSpec("0%", 72));
+    try std.testing.expectError(error.InvalidCuMaskSpec, parseCuMaskSpec("101%", 72));
+    try std.testing.expectError(error.InvalidCuMaskSpec, parseCuMaskSpec("0x", 72));
+    try std.testing.expectError(error.InvalidCuMaskSpec, parseCuMaskSpec("0xZZ", 72));
+    try std.testing.expectError(error.InvalidCuMaskSpec, parseCuMaskSpec("", 72));
+    try std.testing.expectError(error.InvalidCuMaskSpec, parseCuMaskSpec("%", 72));
+    try std.testing.expectError(error.InvalidCuMaskLength, parseCuMaskSpec("1", 0));
+    try std.testing.expectError(error.InvalidCuMaskLength, validateRawCuMask(&.{}, 72));
+    var too_many: [KFD_MAX_CU_MASK_WORDS + 1]u32 = @splat(1);
+    try std.testing.expectError(error.InvalidCuMaskLength, validateRawCuMask(&too_many, 0));
+    try std.testing.expectError(error.EmptyCuMask, validateRawCuMask(&.{ 0, 0, 0 }, 72));
+    try std.testing.expectError(error.CuMaskOutOfRange, validateRawCuMask(&.{ 0, 0, 0x100 }, 72));
+
+    // DecodeQosMode parser & automatic topology-derived prefill CU mask (zero env vars).
+    try std.testing.expectEqual(DecodeQosMode.auto, parseDecodeQosMode("auto").?);
+    try std.testing.expectEqual(DecodeQosMode.on, parseDecodeQosMode("on").?);
+    try std.testing.expectEqual(DecodeQosMode.on, parseDecodeQosMode("1").?);
+    try std.testing.expectEqual(DecodeQosMode.off, parseDecodeQosMode("off").?);
+    try std.testing.expectEqual(DecodeQosMode.off, parseDecodeQosMode("0").?);
+    try std.testing.expect(parseDecodeQosMode("invalid") == null);
+
+    try std.testing.expect(autoPrefillCuMask(72, .off) == null);
+    try std.testing.expect(autoPrefillCuMask(12, .auto) == null); // small GPU stays unmasked in auto
+    try std.testing.expectEqual(@as(u32, 9), autoPrefillCuMask(12, .on).?.popCount());
+    try std.testing.expectEqual(@as(u32, 27), autoPrefillCuMask(36, .auto).?.popCount()); // gfx1011
+    try std.testing.expectEqual(@as(u32, 30), autoPrefillCuMask(40, .auto).?.popCount()); // gfx1011
+    try std.testing.expectEqual(@as(u32, 54), autoPrefillCuMask(72, .auto).?.popCount()); // gfx1030 V620
+    try std.testing.expectEqual(@as(u32, 60), autoPrefillCuMask(80, .auto).?.popCount()); // gfx1030 RX6900XT
+    try std.testing.expectEqual(@as(u32, 52), autoPrefillCuMask(70, .auto).?.popCount()); // gfx1100 W7800
+    try std.testing.expectEqual(@as(u32, 72), autoPrefillCuMask(96, .auto).?.popCount()); // gfx1100 7900XTX
+
+    // Generic queues keep baseline priority and remain unmasked across all modes.
+    for ([_]DecodeQosMode{ .off, .auto, .on }) |mode| {
+        const gh = resolveQueueQosPolicy(.high, false, false, mode);
+        try std.testing.expect(!gh.is_realtime);
+        try std.testing.expect(!gh.apply_auto_prefill_mask);
+        const gn = resolveQueueQosPolicy(.normal, false, false, mode);
+        try std.testing.expect(!gn.is_realtime);
+        try std.testing.expect(!gn.apply_auto_prefill_mask);
+    }
+    // Dedicated decode/prefill queues opt into realtime priority and auto CU mask unless `.off`.
+    try std.testing.expect(resolveQueueQosPolicy(.high, true, false, .auto).is_realtime);
+    try std.testing.expect(resolveQueueQosPolicy(.high, true, false, .on).is_realtime);
+    try std.testing.expect(!resolveQueueQosPolicy(.high, true, false, .off).is_realtime);
+    try std.testing.expect(resolveQueueQosPolicy(.normal, false, true, .auto).apply_auto_prefill_mask);
+    try std.testing.expect(resolveQueueQosPolicy(.normal, false, true, .on).apply_auto_prefill_mask);
+    try std.testing.expect(!resolveQueueQosPolicy(.normal, false, true, .off).apply_auto_prefill_mask);
+}
+
+test "setCuMaskWithIoctl and realtime priority fallback ladder encode Linux KFD UAPI cleanly" {
+    const MockIoctl = struct {
+        ret: linux.E = .SUCCESS,
+        fail_prio_above: u32 = 15,
+        fail_prio_errno: linux.E = .PERM,
+        calls: usize = 0,
+        last_req: u32 = 0,
+        last_qid: u32 = 0,
+        last_num_bits: u32 = 0,
+        last_w0: u32 = 0,
+        last_w1: u32 = 0,
+        last_prio: u32 = 0,
+
+        fn ioctlFn(self: *@This(), req: u32, arg_ptr: usize) linux.E {
+            self.calls += 1;
+            self.last_req = req;
+            if (req == IOC_SET_CU_MASK) {
+                const args: *const KfdSetCuMaskArgs = @ptrFromInt(arg_ptr);
+                self.last_qid = args.queue_id;
+                self.last_num_bits = args.num_cu_mask;
+                const words: [*]const u32 = @ptrFromInt(args.cu_mask_ptr);
+                self.last_w0 = words[0];
+                if (args.num_cu_mask >= 64) self.last_w1 = words[1];
+                return self.ret;
+            }
+            if (req == IOC_CREATE_QUEUE) {
+                const cq: *KfdCreateQueueArgs = @ptrFromInt(arg_ptr);
+                self.last_prio = cq.queue_priority;
+                if (cq.queue_priority > self.fail_prio_above) return self.fail_prio_errno;
+                return self.ret;
+            }
+            return .INVAL;
+        }
+    };
+
+    // Valid SET_CU_MASK on queue_id=0 (legal in KFD!) for 40-CU GPU (2 words -> 64 bits).
+    var m_ok = MockIoctl{};
+    const words = [_]u32{ 0xFFFF_FFFF, 0x0000_000F };
+    try setCuMaskWithIoctl(&m_ok, MockIoctl.ioctlFn, 0, &words, 40);
+    try std.testing.expectEqual(IOC_SET_CU_MASK, m_ok.last_req);
+    try std.testing.expectEqual(@as(u32, 0), m_ok.last_qid);
+    try std.testing.expectEqual(@as(u32, 64), m_ok.last_num_bits);
+    try std.testing.expectEqual(@as(u32, 0xFFFF_FFFF), m_ok.last_w0);
+    try std.testing.expectEqual(@as(u32, 0x0000_000F), m_ok.last_w1);
+
+    // Errno mappings
+    var m_err = MockIoctl{ .ret = .PERM };
+    try std.testing.expectError(error.PermissionDenied, setCuMaskWithIoctl(&m_err, MockIoctl.ioctlFn, 7, &words, 40));
+    m_err.ret = .INVAL;
+    try std.testing.expectError(error.InvalidArgument, setCuMaskWithIoctl(&m_err, MockIoctl.ioctlFn, 7, &words, 40));
+    m_err.ret = @fromBackingInt(@intCast(524));
+    try std.testing.expectError(error.Unsupported, setCuMaskWithIoctl(&m_err, MockIoctl.ioctlFn, 7, &words, 40));
+    m_err.ret = .NODEV;
+    try std.testing.expectError(error.IoctlFailed, setCuMaskWithIoctl(&m_err, MockIoctl.ioctlFn, 7, &words, 40));
+
+    // Realtime priority ladder: 15 succeeds when permitted.
+    var cq = KfdCreateQueueArgs{
+        .ring_base_address = 0,
+        .write_pointer_address = 0,
+        .read_pointer_address = 0,
+        .ring_size = 64,
+        .gpu_id = 1,
+        .queue_type = KFD_IOC_QUEUE_TYPE_COMPUTE_AQL,
+        .queue_percentage = KFD_MAX_QUEUE_PERCENTAGE,
+        .queue_priority = 0,
+        .eop_buffer_address = 0,
+        .eop_buffer_size = 0,
+        .ctx_save_restore_address = 0,
+        .ctx_save_restore_size = 0,
+        .ctl_stack_size = 0,
+    };
+    var m_p15 = MockIoctl{ .fail_prio_above = 15 };
+    try std.testing.expectEqual(KFD_QUEUE_PRIORITY_REALTIME, try createComputeQueueWithPriorityFallback(&m_p15, MockIoctl.ioctlFn, &cq, KFD_QUEUE_PRIORITY_REALTIME));
+    try std.testing.expectEqual(@as(usize, 1), m_p15.calls);
+
+    // Unprivileged kernel rejects 15 with EPERM -> falls back to 11.
+    var m_p11 = MockIoctl{ .fail_prio_above = 11, .fail_prio_errno = .PERM };
+    try std.testing.expectEqual(KFD_QUEUE_PRIORITY_HIGH, try createComputeQueueWithPriorityFallback(&m_p11, MockIoctl.ioctlFn, &cq, KFD_QUEUE_PRIORITY_REALTIME));
+    try std.testing.expectEqual(@as(usize, 2), m_p11.calls);
+
+    // Stricter kernel rejects 15 and 11 with EINVAL -> falls back to 7.
+    var m_p7 = MockIoctl{ .fail_prio_above = 7, .fail_prio_errno = .INVAL };
+    try std.testing.expectEqual(KFD_QUEUE_PRIORITY_MEDIUM, try createComputeQueueWithPriorityFallback(&m_p7, MockIoctl.ioctlFn, &cq, KFD_QUEUE_PRIORITY_REALTIME));
+    try std.testing.expectEqual(@as(usize, 3), m_p7.calls);
+
+    // Non-fallback error (ENOMEM) stops immediately on first call.
+    var m_nomem = MockIoctl{ .fail_prio_above = 0, .fail_prio_errno = .NOMEM };
+    try std.testing.expectError(error.IoctlFailed, createComputeQueueWithPriorityFallback(&m_nomem, MockIoctl.ioctlFn, &cq, KFD_QUEUE_PRIORITY_REALTIME));
+    try std.testing.expectEqual(@as(usize, 1), m_nomem.calls);
 }

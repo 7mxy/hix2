@@ -1271,6 +1271,27 @@ pub fn estimateServingVramFromFitqTp(
     return try weights.estimateServingVramFromConfig(&opened.mc, w_bytes, max_seq, max_chunk, kv_mode, w, false);
 }
 
+pub fn buildFitqMoeOffloadConfig(
+    dev_idx: u32,
+    mem_kind: hal.MemKind,
+    cfg: types.Qwen4EngineConfig,
+    min_slots_per_layer: usize,
+) expert_pager.MoeOffloadConfig {
+    return .{
+        .dev_idx = dev_idx,
+        .vram_kind = mem_kind,
+        .vram_budget_mb = cfg.moe_offload_vram_mb,
+        .ram_budget_mb = cfg.moe_offload_ram_mb,
+        .vram_slots_per_layer = cfg.moe_offload_vram_slots_per_layer,
+        .ram_slots_per_layer = cfg.moe_offload_ram_slots_per_layer,
+        .disk_path = cfg.moe_offload_disk_path,
+        .ssd_cache_dir = cfg.moe_ssd_cache_dir,
+        .ssd_offload = cfg.moe_ssd_offload,
+        .min_slots_per_layer = min_slots_per_layer,
+        .lookahead_stage_disk = false,
+    };
+}
+
 pub fn initFromFitqShardedEx(
     allocator: std.mem.Allocator,
     device: hal.DeviceHAL,
@@ -1339,17 +1360,12 @@ pub fn initFromFitqShardedEx(
         null;
     defer if (pb_per_layer) |pb| allocator.free(pb);
 
-    const pager_cfg_plan = expert_pager.MoeOffloadConfig{
-        .dev_idx = dev_idx,
-        .vram_kind = mem_kind,
-        .vram_budget_mb = cfg.moe_offload_vram_mb,
-        .ram_budget_mb = cfg.moe_offload_ram_mb,
-        .vram_slots_per_layer = cfg.moe_offload_vram_slots_per_layer,
-        .ram_slots_per_layer = cfg.moe_offload_ram_slots_per_layer,
-        .disk_path = cfg.moe_offload_disk_path,
-        .min_slots_per_layer = @max(@as(usize, 1), @as(usize, @intCast(mc.allocMoeTopk()))),
-        .lookahead_stage_disk = false,
-    };
+    const pager_cfg_plan = buildFitqMoeOffloadConfig(
+        dev_idx,
+        mem_kind,
+        cfg,
+        @max(@as(usize, 1), @as(usize, @intCast(mc.allocMoeTopk()))),
+    );
     const moe_planned_ram_bytes: u64 = if (pb_per_layer) |pb|
         try expert_pager.MoeExpertPager.computePlannedRamBytes(
             allocator,
@@ -2526,4 +2542,16 @@ test "fitq_loader readFitqVramInfo, estimateServingVramFromFitqTp, and initFromF
     try std.testing.expect(w_he.host_embed_buf != null);
     try std.testing.expectEqual(w_he.host_embed_buf.?.va, w_he.embed_row_i8.va);
     try std.testing.expect(w_he.embed_row_scale.va > w_he.embed_row_i8.va);
+}
+
+test "buildFitqMoeOffloadConfig forwards SSD cache options" {
+    const oc = buildFitqMoeOffloadConfig(0, .device_cached, .{
+        .moe_offload_vram_mb = 512,
+        .moe_offload_ram_mb = 1024,
+        .moe_ssd_cache_dir = "/nvme/hix2-cache",
+        .moe_ssd_offload = true,
+    }, 4);
+    try std.testing.expectEqualStrings("/nvme/hix2-cache", oc.ssd_cache_dir.?);
+    try std.testing.expectEqual(@as(?bool, true), oc.ssd_offload);
+    try std.testing.expect(oc.resolveSsdOffload());
 }

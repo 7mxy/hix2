@@ -14,6 +14,7 @@ const st = @import("../../loader/safetensors.zig");
 const mxfp = @import("../../quant/mxfp.zig");
 const ds41_cfg = @import("config.zig");
 const uni = @import("engram_unicode.zig");
+const pool_mod = @import("../../cpu/pool.zig");
 
 pub const DEAD_TOKEN: i32 = -1;
 pub const MAX_ENGRAM_LAYERS: usize = 8;
@@ -750,6 +751,16 @@ const LayerNvmeTable = struct {
     }
 
     fn gatherRows(self: *LayerNvmeTable, row_ids: []const u64, out_q: []u8, out_sc: []u8) !void {
+        return self.gatherRowsWithPool(row_ids, out_q, out_sc, null);
+    }
+
+    fn gatherRowsWithPool(
+        self: *LayerNvmeTable,
+        row_ids: []const u64,
+        out_q: []u8,
+        out_sc: []u8,
+        pool_opt: ?*pool_mod.ThreadPool,
+    ) !void {
         const hd: usize = self.head_dim;
         const ns: usize = self.n_scales;
         if (out_q.len != row_ids.len * hd or out_sc.len != row_ids.len * ns) return error.LengthMismatch;
@@ -837,8 +848,18 @@ const LayerNvmeTable = struct {
             .hd = hd,
             .ns = ns,
         };
-        const max_workers: usize = 8;
-        if (n_misses >= 32) {
+        if (pool_opt) |pool| {
+            if (n_misses >= 2) {
+                pool.parallelFor(n_misses, 1, &wctx, struct {
+                    fn work(ctx: *WorkerCtx, s: usize, e: usize) void {
+                        ctx.run(s, e);
+                    }
+                }.work);
+            } else {
+                wctx.run(0, n_misses);
+            }
+        } else if (n_misses >= 32) {
+            const max_workers: usize = 8;
             const nw = @min(max_workers, n_misses / 8);
             var threads: [max_workers - 1]std.Thread = undefined;
             var spawned: usize = 0;
@@ -879,12 +900,17 @@ const LayerNvmeTable = struct {
 pub const EngramNvmeStore = struct {
     allocator: std.mem.Allocator,
     tables: [MAX_ENGRAM_LAYERS]?LayerNvmeTable = @splat(null),
+    io_pool: ?*pool_mod.ThreadPool = null,
 
     pub fn init(allocator: std.mem.Allocator) EngramNvmeStore {
         return .{ .allocator = allocator };
     }
 
     pub fn deinit(self: *EngramNvmeStore) void {
+        if (self.io_pool) |p| {
+            p.deinit();
+            self.io_pool = null;
+        }
         for (&self.tables) |*t_opt| {
             if (t_opt.*) |*t| {
                 t.deinit();
@@ -920,7 +946,10 @@ pub const EngramNvmeStore = struct {
 
     pub fn gatherRows(self: *EngramNvmeStore, slot: usize, row_ids: []const u64, out_q: []u8, out_sc: []u8) !void {
         const tbl = &(self.tables[slot] orelse return error.MissingEngramWeights);
-        try tbl.gatherRows(row_ids, out_q, out_sc);
+        if (self.io_pool == null and row_ids.len >= 2) {
+            self.io_pool = pool_mod.ThreadPool.init(self.allocator, 8) catch null;
+        }
+        try tbl.gatherRowsWithPool(row_ids, out_q, out_sc, self.io_pool);
     }
 };
 

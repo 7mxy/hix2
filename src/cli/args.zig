@@ -872,7 +872,7 @@ pub fn applyArgs(c: *CliConfig, arg_it: anytype, out: anytype) !void {
                 } else if (std.mem.eql(u8, sp.flag, "--prefill-len")) {
                     c.prefill_len = std.fmt.parseInt(usize, try takeOptionValue(sp.flag, sp.eq_val, arg_it, out), 10) catch return error.InvalidArgs;
                 } else if (std.mem.eql(u8, sp.flag, "--prefill-chunk")) {
-                    c.prefill_chunk_opt = try parseIntRange(usize, try takeOptionValue(sp.flag, sp.eq_val, arg_it, out), 32, 2048);
+                    c.prefill_chunk_opt = try parseIntRange(usize, try takeOptionValue(sp.flag, sp.eq_val, arg_it, out), 32, 4096);
                 } else if (std.mem.eql(u8, sp.flag, "--golden-dir")) {
                     c.golden_dir = try takeOptionValue(sp.flag, sp.eq_val, arg_it, out);
                 } else if (std.mem.eql(u8, sp.flag, "--vision-golden-dir")) {

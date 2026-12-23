@@ -401,6 +401,93 @@ struct Hix2Ds41RemapI32Args {
     uint32_t map_len;
 };
 
+struct Hix2Ds41SparseMlaMqaArgs {
+    uint64_t q_va;           /* uint16_t[m_tokens, n_heads, 512] */
+    uint64_t window_va;      /* uint16_t[window_cap, 512] */
+    uint64_t recent_kv_va;   /* uint16_t[prefill_kv_len, 512] */
+    uint64_t main_kv_va;     /* uint16_t[main_kv_stride, 512] or 0 */
+    uint64_t selected_va;    /* int32_t[m_tokens, selected_stride] or 0 */
+    uint64_t sink_va;        /* float[n_heads] */
+    uint64_t out_va;         /* uint16_t[m_tokens, n_heads, 512] */
+    uint64_t partial_o_va;   /* float[m_tokens, split_k, n_heads, 512] when split_k > 1 */
+    uint64_t partial_lse_va; /* float2(high, denom)[m_tokens, split_k, n_heads] when split_k > 1 */
+    uint32_t m_tokens;
+    uint32_t start_pos;
+    uint32_t n_heads;        /* <= 64 */
+    uint32_t head_dim;       /* 512 */
+    uint32_t window_cap;
+    uint32_t ratio;
+    uint32_t selected_k;
+    uint32_t selected_stride;
+    uint32_t prefill_kv_len;
+    uint32_t split_k;        /* 1 = direct out_va; >1 = write partial_o + partial_lse */
+    float scale;
+    uint32_t pad0;
+};
+
+struct Hix2Ds41RmsNormFwhtArgs {
+    uint64_t x_va;
+    uint64_t w_va;
+    uint64_t out_f16_va;     /* optional fp16 normalized output (0 => skip) */
+    uint64_t out_i8_va;
+    uint64_t out_sc_va;
+    uint64_t prev_gates_va;  /* when in_is_f32 == 2: mHC pre_mix gates [m, 24] */
+    uint32_t m_tokens;
+    uint32_t hidden;
+    uint32_t in_stride;      /* 0 => hidden (or 4*hidden when in_is_f32 == 2) */
+    uint32_t w_is_bf16;
+    uint32_t in_is_f32;      /* 0: f16, 1: f32, 2: f32[m,4,hidden] mHC pre_mix + rmsnorm + fwht */
+    uint32_t rot_in;
+    uint32_t col_off;
+    uint32_t seed;
+    float eps;
+    uint32_t has_prev;
+};
+
+struct Hix2Ds41MoeAccumMhcArgs {
+    uint64_t routed_va;      /* uint16_t[m_tokens, top_k, hidden] */
+    uint64_t shared_va;      /* uint16_t[m_tokens, hidden] or 0 */
+    uint64_t weights_va;     /* float[m_tokens, top_k] */
+    uint64_t res_va;         /* float[m_tokens, 4, hidden] */
+    uint64_t gates_va;       /* float[m_tokens, 24] */
+    uint32_t m_tokens;
+    uint32_t hidden;
+    uint32_t top_k;
+    uint32_t has_shared;
+    uint32_t res_is_f32;
+    uint32_t pad0;
+};
+
+struct Hix2V6QkvP8Args {
+    uint64_t x_i8_va;
+    uint64_t x_sc_va;
+    uint64_t wq_desc_va;
+    uint64_t wkv_desc_va;
+    uint64_t widx_desc_va;
+    uint64_t out_q_va;
+    uint64_t out_kv_va;
+    uint64_t out_idx_va;
+    uint32_t r_q;
+    uint32_t r_kv;
+    uint32_t r_idx;
+    uint32_t pad0;
+};
+
+struct Hix2V6MoeM1W13Args {
+    uint64_t x_i8_va;
+    uint64_t x_sc_va;
+    uint64_t w1_desc_va;
+    uint64_t w3_desc_va;
+    uint64_t router_ids_va;
+    uint64_t out_va;
+    uint32_t m_tokens;
+    uint32_t out_stride;
+    uint32_t expert_mod;
+    uint32_t x_src_div;
+    uint32_t out_f32;
+    float limit;
+};
+
 #ifdef __cplusplus
 }
 #endif
@@ -435,6 +522,11 @@ static_assert(sizeof(struct Hix2Ds41DsparkMarkovArgs) == 56, "Hix2Ds41DsparkMark
 static_assert(sizeof(struct Hix2Ds41DsparkConfidenceArgs) == 48, "Hix2Ds41DsparkConfidenceArgs size");
 static_assert(sizeof(struct Hix2Ds41MxfpMoeSortArgs) == 56, "Hix2Ds41MxfpMoeSortArgs size");
 static_assert(sizeof(struct Hix2Ds41RemapI32Args) == 24, "Hix2Ds41RemapI32Args size");
+static_assert(sizeof(struct Hix2Ds41SparseMlaMqaArgs) == 120, "Hix2Ds41SparseMlaMqaArgs size");
+static_assert(sizeof(struct Hix2Ds41RmsNormFwhtArgs) == 88, "Hix2Ds41RmsNormFwhtArgs size");
+static_assert(sizeof(struct Hix2Ds41MoeAccumMhcArgs) == 64, "Hix2Ds41MoeAccumMhcArgs size");
+static_assert(sizeof(struct Hix2V6QkvP8Args) == 80, "Hix2V6QkvP8Args size");
+static_assert(sizeof(struct Hix2V6MoeM1W13Args) == 72, "Hix2V6MoeM1W13Args size");
 #endif
 
 #endif /* HIX2_DEEPSEEK41_ABI_H */

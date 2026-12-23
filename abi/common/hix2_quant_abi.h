@@ -911,6 +911,71 @@ struct Hix2V6BucketGemvArgs {
     uint32_t out_f32;
     uint32_t _pad0;
 };
+
+struct Hix2V6DecodeBatchI8Args {
+    uint64_t desc_va;
+    uint64_t active_eids_va;
+    uint64_t out_i8_va;
+    uint32_t r_total;
+    uint32_t n_kt;
+    uint32_t expert_mod;
+    uint32_t u_off;
+    uint32_t u_cnt;
+    uint32_t _pad0;
+};
+
+struct Hix2V6MoeTwoPassArgs {
+    uint64_t x_g_i8_va;
+    uint64_t x_g_sc_va;
+    uint64_t w_batch_i8_va;
+    uint64_t desc_va;
+    uint64_t active_eids_va;
+    uint64_t active_offs_va;
+    uint64_t sorted_pairs_va;
+    uint64_t out_va;
+    uint32_t out_stride;
+    uint32_t expert_mod;
+    uint32_t u_off;
+    uint32_t u_cnt;
+    uint32_t out_f32;
+    uint32_t _pad0;
+};
+
+struct Hix2V6MoeW13Args {
+    uint64_t x_i8_va;
+    uint64_t x_sc_va;
+    uint64_t w1_desc_va;
+    uint64_t w3_desc_va;
+    uint64_t active_eids_va;
+    uint64_t active_offs_va;
+    uint64_t sorted_pairs_va;
+    uint64_t out_va;
+    uint32_t max_active_u;
+    uint32_t out_stride;
+    uint32_t expert_mod;
+    uint32_t x_src_div;
+    uint32_t out_f32;
+    uint32_t grid_z;
+    float swiglu_limit;
+    uint32_t _pad0;
+};
+
+struct Hix2V6MoeChunkedArgs {
+    uint64_t x_i8_va;
+    uint64_t x_sc_va;
+    uint64_t desc_va;
+    uint64_t active_eids_va;
+    uint64_t active_offs_va;
+    uint64_t sorted_pairs_va;
+    uint64_t chunks_va;
+    uint64_t out_va;
+    uint32_t max_chunks;
+    uint32_t out_stride;
+    uint32_t expert_mod;
+    uint32_t x_src_div;
+    uint32_t out_f32;
+    uint32_t _pad0;
+};
 #ifdef __cplusplus
 }
 #endif
@@ -953,6 +1018,10 @@ static_assert(sizeof(struct Hix2Mxfp4MoeArgs) == 112, "Hix2Mxfp4MoeArgs size");
 static_assert(sizeof(struct Hix2Mxfp8GemmArgs) == 80, "Hix2Mxfp8GemmArgs size");
 static_assert(sizeof(struct Hix2Mxfp8MoeArgs) == 128, "Hix2Mxfp8MoeArgs size");
 static_assert(sizeof(struct Hix2V6BucketGemvArgs) == 80, "Hix2V6BucketGemvArgs size");
+static_assert(sizeof(struct Hix2V6DecodeBatchI8Args) == 48, "Hix2V6DecodeBatchI8Args size");
+static_assert(sizeof(struct Hix2V6MoeTwoPassArgs) == 88, "Hix2V6MoeTwoPassArgs size");
+static_assert(sizeof(struct Hix2V6MoeW13Args) == 96, "Hix2V6MoeW13Args size");
+static_assert(sizeof(struct Hix2V6MoeChunkedArgs) == 88, "Hix2V6MoeChunkedArgs size");
 #endif
 
 #endif /* HIX2_QUANT_ABI_H */

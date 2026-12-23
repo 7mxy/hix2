@@ -53,7 +53,7 @@ pub fn runBench(
     const max_seq: u32 = @max(tokens + iters + 64, 4096);
     const rcfg = ds41_runner.RunnerConfig{
         .max_seq_len = max_seq,
-        .max_chunk = 2048,
+        .max_chunk = 4096,
         .allow_no_engram = allow_no_engram,
     };
     var rn = try ds41_runner.Runner.init(allocator, io, device, q, sig, hsaco_dir, mem_kind, &w, rcfg);

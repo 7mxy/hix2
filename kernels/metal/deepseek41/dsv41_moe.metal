@@ -198,6 +198,128 @@ kernel void hix2_ds41_router_p2(
     }
 }
 
+#if HIX2_DS41_MOE_HAS_NAX
+// Direct device NAX router Pass 1: X_f16[M, K] @ gate_w_bf16/f16[E, K]^T -> scores_va[M, E] (raw dots)
+// Grid: (ceil(n_experts/64), ceil(m_tokens/64), 1), Block: (128, 1, 1)
+kernel void hix2_ds41_router_pf_nax(
+    constant Hix2Ds41RouterSplitArgs& a [[buffer(0)]],
+    uint3 gid [[threadgroup_position_in_grid]],
+    uint3 lid [[thread_position_in_threadgroup]]) {
+    const uint32_t n0 = gid.x * 64u;
+    const uint32_t m0 = gid.y * 64u;
+    if (m0 >= a.m_tokens || n0 >= a.n_experts) return;
+    const uint32_t tid = lid.x;
+
+    device half* x16 = reinterpret_cast<device half*>(a.x_va);
+    tensor<device half, dextents<int32_t, 2>, tensor_inline> tA(x16, dextents<int32_t, 2>(int(a.hidden), int(a.m_tokens)));
+    constexpr auto desc = matmul2d_descriptor(
+        64, 64, static_cast<int>(dynamic_extent), false, true, false,
+        matmul2d_descriptor::mode::multiply);
+    matmul2d<desc, execution_simdgroups<4>> op;
+    auto mA = tA.slice(0, int(m0));
+
+    threadgroup float s_c[64][64];
+    tensor<threadgroup float, dextents<int32_t, 2>, tensor_inline> tS(&s_c[0][0], dextents<int32_t, 2>(64, 64));
+
+    if (a.w_is_bf16 != 0u) {
+        device bfloat* wbf = reinterpret_cast<device bfloat*>(a.gate_w_va);
+        tensor<device bfloat, dextents<int32_t, 2>, tensor_inline> tB(wbf, dextents<int32_t, 2>(int(a.hidden), int(a.n_experts)));
+        auto mB = tB.slice(0, int(n0));
+        auto cT = op.get_destination_cooperative_tensor<decltype(mA), decltype(mB), float>();
+        #pragma unroll
+        for (uint16_t i = 0u; i < cT.get_capacity(); ++i) {
+            if (cT.is_valid_element(i)) cT[i] = 0.0f;
+        }
+        op.run(mA, mB, cT);
+        cT.store(tS);
+    } else {
+        device half* wh = reinterpret_cast<device half*>(a.gate_w_va);
+        tensor<device half, dextents<int32_t, 2>, tensor_inline> tB(wh, dextents<int32_t, 2>(int(a.hidden), int(a.n_experts)));
+        auto mB = tB.slice(0, int(n0));
+        auto cT = op.get_destination_cooperative_tensor<decltype(mA), decltype(mB), float>();
+        #pragma unroll
+        for (uint16_t i = 0u; i < cT.get_capacity(); ++i) {
+            if (cT.is_valid_element(i)) cT[i] = 0.0f;
+        }
+        op.run(mA, mB, cT);
+        cT.store(tS);
+    }
+    threadgroup_barrier(mem_flags::mem_threadgroup);
+
+    device float* sc_out = reinterpret_cast<device float*>(a.scores_va);
+    for (uint32_t idx = tid; idx < 64u * 64u; idx += 128u) {
+        const uint32_t mr = idx >> 6;
+        const uint32_t nc = idx & 63u;
+        const uint32_t gm = m0 + mr;
+        const uint32_t gn = n0 + nc;
+        if (gm < a.m_tokens && gn < a.n_experts) {
+            sc_out[uint64_t(gm) * a.n_experts + gn] = s_c[mr][nc];
+        }
+    }
+}
+#endif
+
+// Router Pass 2 from raw logits in scores_va: computes activation + bias + top-k in one TG per token.
+// Grid: (m_tokens, 1, 1), Block: (256, 1, 1)
+kernel void hix2_ds41_router_p2_raw(
+    constant Hix2Ds41RouterSplitArgs& a [[buffer(0)]],
+    uint3 gid [[threadgroup_position_in_grid]],
+    uint3 lid [[thread_position_in_threadgroup]]) {
+    const uint32_t m = gid.x;
+    if (m >= a.m_tokens || a.n_experts > 512u) return;
+    const uint32_t tid = lid.x;
+
+    device const float* raw_row = reinterpret_cast<device const float*>(a.scores_va) + uint64_t(m) * a.n_experts;
+    device const float* bias = reinterpret_cast<device const float*>(a.gate_bias_va);
+    device int32_t* out_eids = reinterpret_cast<device int32_t*>(a.out_eids_va) + uint64_t(m) * a.top_k;
+    device float* out_w = reinterpret_cast<device float*>(a.out_weights_va) + uint64_t(m) * a.top_k;
+
+    threadgroup float s_sc[512];
+    threadgroup float s_choice[512];
+    threadgroup float s_val[8];
+    threadgroup uint32_t s_idx[8];
+    for (uint32_t e = tid; e < a.n_experts; e += 256u) {
+        const float dot = raw_row[e];
+        const float sc = (a.scoring_sqrtsoftplus != 0u)
+            ? sqrt(fmax(ds41_softplus(dot), 1.0e-30f))
+            : (1.0f / (1.0f + exp(-dot)));
+        s_sc[e] = sc;
+        s_choice[e] = sc + ((bias != nullptr) ? bias[e] : 0.0f);
+    }
+    threadgroup_barrier(mem_flags::mem_threadgroup);
+
+    float sel_sum = 0.0f;
+    for (uint32_t slot = 0u; slot < a.top_k; ++slot) {
+        float bv = -INFINITY;
+        uint32_t bi = 0xFFFFFFFFu;
+        for (uint32_t e = tid; e < a.n_experts; e += 256u) {
+            const float cv = s_choice[e];
+            if (cv > bv || (cv == bv && e < bi)) {
+                bv = cv;
+                bi = e;
+            }
+        }
+        hix2_block_argmax_256(bv, bi, tid, s_val, s_idx);
+        const uint32_t best = s_idx[0];
+        if (tid == 0u) {
+            const float w = s_sc[best];
+            out_eids[slot] = int32_t(best);
+            out_w[slot] = w;
+            sel_sum += w;
+            s_choice[best] = -INFINITY;
+        }
+        threadgroup_barrier(mem_flags::mem_threadgroup);
+    }
+    if (tid == 0u) {
+        const float mul = (a.norm_topk_prob != 0u && sel_sum > 0.0f)
+            ? (a.routed_scaling_factor / sel_sum)
+            : a.routed_scaling_factor;
+        for (uint32_t slot = 0u; slot < a.top_k; ++slot) {
+            out_w[slot] *= mul;
+        }
+    }
+}
+
 kernel void hix2_ds41_clamped_swiglu(
     constant Hix2Ds41ClampedSwigluArgs& a [[buffer(0)]],
     uint3 gid [[threadgroup_position_in_grid]],
@@ -487,5 +609,64 @@ kernel void hix2_ds41_moe_bucket(
         const uint32_t eid = static_cast<uint32_t>(eids[p]) % a.n_experts;
         const uint32_t slot = atomic_fetch_add_explicit(&s_pos[eid], 1u, memory_order_relaxed);
         sorted_pairs[s_start[eid] + slot] = p;
+    }
+}
+
+// Emits flat (u << 16) | (base_p >> 6) chunks for skew-free MoE NAX scheduling.
+// Uses Hix2Ds41MoeBucketArgs: active_offs_va (in), active_eids_va -> out_chunks, pairs -> max_u, n_experts -> max_chunks.
+kernel void hix2_ds41_moe_make_chunks(
+    constant Hix2Ds41MoeBucketArgs& a [[buffer(0)]],
+    uint3 lid [[thread_position_in_threadgroup]]) {
+    if (lid.x != 0u) return;
+    device const uint32_t* act_offs = reinterpret_cast<device const uint32_t*>(a.active_offs_va);
+    device uint32_t* chunks = reinterpret_cast<device uint32_t*>(a.active_eids_va);
+    const uint32_t max_u = a.pairs;
+    const uint32_t max_c = a.n_experts;
+    uint32_t c = 0u;
+    for (uint32_t u = 0u; u < max_u && c < max_c; ++u) {
+        const uint32_t cnt = act_offs[u * 2u + 1u];
+        for (uint32_t p0 = 0u; p0 < cnt && c < max_c; p0 += 64u) {
+            chunks[c++] = (u << 16) | (p0 >> 6);
+        }
+    }
+    for (uint32_t i = c; i < max_c; ++i) {
+        chunks[i] = 0xFFFFFFFFu;
+    }
+}
+
+// Fused MoE weighted sum + mHC combine: Grid (m_tokens, ceil(hidden/256), 1), Block (256, 1, 1).
+kernel void hix2_ds41_moe_accum_mhc_combine(
+    constant Hix2Ds41MoeAccumMhcArgs& a [[buffer(0)]],
+    uint3 gid [[threadgroup_position_in_grid]],
+    uint3 lid [[thread_position_in_threadgroup]]) {
+    const uint32_t m = gid.x;
+    const uint32_t d = gid.y * 256u + lid.x;
+    if (m >= a.m_tokens || d >= a.hidden) return;
+    device const uint16_t* routed = reinterpret_cast<device const uint16_t*>(a.routed_va);
+    device const float* weights = reinterpret_cast<device const float*>(a.weights_va) + uint64_t(m) * a.top_k;
+    float acc = 0.0f;
+    for (uint32_t s = 0u; s < a.top_k; ++s) {
+        const float v = hix2_h_bits2f(routed[uint64_t(m * a.top_k + s) * a.hidden + d]);
+        acc = fma(weights[s], v, acc);
+    }
+    if (a.has_shared != 0u && a.shared_va != 0ull) {
+        acc += hix2_h_bits2f(reinterpret_cast<device const uint16_t*>(a.shared_va)[uint64_t(m) * a.hidden + d]);
+    }
+    const float dv = float(half(acc));
+
+    device uint16_t* res16 = reinterpret_cast<device uint16_t*>(a.res_va) + uint64_t(m) * 4u * a.hidden;
+    device float* res32 = reinterpret_cast<device float*>(a.res_va) + uint64_t(m) * 4u * a.hidden;
+    device const float* g = reinterpret_cast<device const float*>(a.gates_va) + uint64_t(m) * 24u;
+    float old_r[4];
+    for (uint32_t i = 0u; i < 4u; ++i) {
+        old_r[i] = (a.res_is_f32 != 0u) ? res32[uint64_t(i) * a.hidden + d] : hix2_h_bits2f(res16[uint64_t(i) * a.hidden + d]);
+    }
+    for (uint32_t j = 0u; j < 4u; ++j) {
+        float cacc = g[4u + j] * dv;
+        for (uint32_t i = 0u; i < 4u; ++i) {
+            cacc = fma(g[8u + i * 4u + j], old_r[i], cacc);
+        }
+        if (a.res_is_f32 != 0u) res32[uint64_t(j) * a.hidden + d] = cacc;
+        else res16[uint64_t(j) * a.hidden + d] = hix2_f2h_bits(cacc);
     }
 }

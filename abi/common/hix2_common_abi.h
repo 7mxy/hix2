@@ -306,12 +306,40 @@ struct Hix2AqlChainTicket {
     uint32_t pad;
 };
 
+enum {
+    HIX2_METAL_PIXEL_NV12_FULL_601 = 0u,
+    HIX2_METAL_PIXEL_NV12_VIDEO_709 = 1u,
+    HIX2_METAL_PIXEL_BGRA8 = 2u,
+    HIX2_METAL_PIXEL_NV12_FULL_709 = 3u,
+    HIX2_METAL_PIXEL_NV12_VIDEO_601 = 4u,
+};
+
+enum {
+    HIX2_METAL_FILTER_BILINEAR = 0u,
+    HIX2_METAL_FILTER_AREA_3X3 = 1u,
+};
+
+typedef struct {
+    uint64_t dst_va;       /* FP16 patch buffer OR RGB u8 output buffer */
+    uint32_t src_w;        /* decoded surface width */
+    uint32_t src_h;        /* decoded surface height */
+    uint32_t dst_w;        /* target resized width (multiple of 32 for patchify) */
+    uint32_t dst_h;        /* target resized height (multiple of 32 for patchify) */
+    uint32_t pixel_format; /* HIX2_METAL_PIXEL_* */
+    uint32_t t_mode;       /* 0 = write both temporal slots, 1 = write t0 only, 2 = write t1 only */
+    uint32_t filter_mode;  /* 0 = single TMU bilinear, 1 = 3x3 antialiased TMU taps */
+    uint32_t pad0;
+    float mean[3];         /* normalized [0,1] channel mean, e.g. {0.5, 0.5, 0.5} */
+    float inv_std[3];      /* normalized [0,1] inverse std, e.g. {2.0, 2.0, 2.0} */
+} Hix2MetalVisionPrepArgs; /* 64 bytes */
+
 #ifdef __cplusplus
 }
 
 static_assert(sizeof(Hix2BlitDesc) == 32, "Hix2BlitDesc size");
 static_assert(sizeof(Hix2AqlChainTicket) == 24, "Hix2AqlChainTicket size");
 static_assert(sizeof(Hix2P2pAllReducePipeArgs) == 88, "Hix2P2pAllReducePipeArgs size");
+static_assert(sizeof(Hix2MetalVisionPrepArgs) == 64, "Hix2MetalVisionPrepArgs size");
 #endif
 
 #endif /* HIX2_COMMON_ABI_H */

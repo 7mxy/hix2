@@ -58,6 +58,7 @@ const c = struct {
 
     extern "c" fn hix2_metal_create(out_info: *Hix2MetalDeviceInfo) ?*Hix2MetalContext;
     extern "c" fn hix2_metal_destroy(ctx: *Hix2MetalContext) void;
+    extern "c" fn hix2_metal_get_device(ctx: *Hix2MetalContext) ?*anyopaque;
     extern "c" fn hix2_metal_alloc_buffer(ctx: *Hix2MetalContext, bytes: u64, out_buf: *Hix2MetalBuffer) i32;
     extern "c" fn hix2_metal_free_buffer(ctx: *Hix2MetalContext, handle: u64) void;
     extern "c" fn hix2_metal_load_library(ctx: *Hix2MetalContext, data: [*]const u8, len: usize, out_mod_handle: *u64) i32;
@@ -77,6 +78,21 @@ const c = struct {
         lds_bytes: u32,
         kernargs: ?*const anyopaque,
         kernarg_len: usize,
+        sig_handle: u64,
+    ) i32;
+    extern "c" fn hix2_metal_submit_kernel_textures(
+        ctx: *Hix2MetalContext,
+        q_handle: u64,
+        kern_handle: u64,
+        grid: *const [3]u32,
+        block: *const [3]u32,
+        lds_bytes: u32,
+        kernargs: ?*const anyopaque,
+        kernarg_len: usize,
+        tex_refs: ?[*]const ?*const anyopaque,
+        num_textures: u32,
+        retain_refs: ?[*]const ?*const anyopaque,
+        num_retains: u32,
         sig_handle: u64,
     ) i32;
     extern "c" fn hix2_metal_submit_copy(ctx: *Hix2MetalContext, q_handle: u64, dst_va: u64, src_va: u64, nbytes: u64, sig_handle: u64) i32;
@@ -176,6 +192,46 @@ pub const MetalHal = struct {
 
     pub fn halHandle(self: *MetalHal) hal.DeviceHAL {
         return .{ .ctx = self, .vtable = &vtable };
+    }
+
+    pub fn metalDeviceRef(self: *const MetalHal) ?*anyopaque {
+        if (comptime !has_metal_bridge) return null;
+        if (self.ctx == null) return null;
+        return c.hix2_metal_get_device(self.bridgeCtx());
+    }
+
+    pub fn submitKernelWithTextures(
+        self: *MetalHal,
+        q: hal.QueueHandle,
+        k: hal.KernelDesc,
+        grid: [3]u32,
+        block: [3]u32,
+        lds_bytes: u32,
+        kernargs: []const u8,
+        tex_refs: []const ?*const anyopaque,
+        retain_refs: []const ?*const anyopaque,
+        signal: ?*hal.Signal,
+    ) hal.Error!void {
+        if (comptime !has_metal_bridge) return error.Unsupported;
+        if (q.idx >= self.queues.items.len or self.queues.items[q.idx] == 0) return error.InvalidGpu;
+        if (self.capture_graphs.items[q.idx] != null) return error.Unsupported;
+        const sig_h: u64 = if (signal) |s| s.handle_va else 0;
+        const rc = c.hix2_metal_submit_kernel_textures(
+            self.bridgeCtx(),
+            self.queues.items[q.idx],
+            k.symbol_ptr,
+            &grid,
+            &block,
+            lds_bytes,
+            if (kernargs.len > 0) kernargs.ptr else null,
+            kernargs.len,
+            if (tex_refs.len > 0) tex_refs.ptr else null,
+            @intCast(tex_refs.len),
+            if (retain_refs.len > 0) retain_refs.ptr else null,
+            @intCast(retain_refs.len),
+            sig_h,
+        );
+        if (rc != 0) return error.HipError;
     }
 
     fn fromCtx(ctx: *anyopaque) *MetalHal {

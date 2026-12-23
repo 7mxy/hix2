@@ -627,15 +627,24 @@ fn resolveSpillPaths(allocator: std.mem.Allocator, io: std.Io, spill_dir: ?[]con
 
 fn attachVcnAuto(
     eng: anytype,
-    backend_kind: hal.BackendKind,
-    topo: hal.TopologyInfo,
+    c: CommonServeOpts,
     label: []const u8,
     out: anytype,
 ) void {
-    if (backend_kind != .kfd_aql or topo.num_gpus == 0 or topo.gpus[0].drm_render_minor == 0) return;
-    eng.attachVcn(topo.gpus[0].drm_render_minor) catch |err| {
+    if (c.backend_kind == .metal) {
+        if (@hasDecl(@TypeOf(eng.*), "attachMetalMedia")) {
+            eng.attachMetalMedia(c.io, c.hsaco_dir) catch |err| {
+                out.print("[hix2-serve] {s} Apple Media Engine unavailable ({s}); using CPU fallback\n", .{
+                    label, @errorName(err),
+                }) catch {};
+            };
+        }
+        return;
+    }
+    if (c.backend_kind != .kfd_aql or c.topo.num_gpus == 0 or c.topo.gpus[0].drm_render_minor == 0) return;
+    eng.attachVcn(c.topo.gpus[0].drm_render_minor) catch |err| {
         out.print("[hix2-serve] {s} VCN unavailable on renderD{d} ({s}); using CPU fallback\n", .{
-            label, topo.gpus[0].drm_render_minor, @errorName(err),
+            label, c.topo.gpus[0].drm_render_minor, @errorName(err),
         }) catch {};
     };
 }
@@ -1773,7 +1782,7 @@ pub fn runQwen4ServeOrLoopback(opts: Qwen4ServeOpts, out: anytype) !void {
     }, c.tp_world, c.topo, c.gpu_ids, null);
     defer q4_eng.deinit();
     if (q4_eng.vision != null) {
-        attachVcnAuto(q4_eng, c.backend_kind, c.topo, "Qwen4", out);
+        attachVcnAuto(q4_eng, c, "Qwen4", out);
     }
 
     try serveHttpWithModel(
@@ -2420,7 +2429,7 @@ pub fn runLfm3Serve(opts: Lfm3ServeOpts, out: anytype) !void {
             }
         }
     }
-    attachVcnAuto(eng, c.backend_kind, c.topo, "LFM3", out);
+    attachVcnAuto(eng, c, "LFM3", out);
 
     try serveHttpWithModel(
         c,
@@ -3963,7 +3972,7 @@ pub fn runInkling2ServeOrLoopback(opts: Inkling2ServeOpts, out: anytype) !void {
     else
         try continuous_batch.ContinuousBatchEngine.initWithConfig(c.allocator, c.device, c.q, c.mem_kind, eng_cfg, opts.p3_k, opts.bk_s, opts.vk_s);
     defer eng.deinit();
-    attachVcnAuto(&eng, c.backend_kind, c.topo, "Inkling2", out);
+    attachVcnAuto(&eng, c, "Inkling2", out);
 
     try serveHttpWithModel(
         c,

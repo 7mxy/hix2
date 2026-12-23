@@ -12,6 +12,7 @@ const hal = @import("hal/hal.zig");
 const kfd_aql = @import("hal/kfd_aql.zig");
 const hip_thin = @import("hal/hip_thin.zig");
 const metal_hal = @import("hal/metal_hal.zig");
+const metal_media = @import("hal/metal_media.zig");
 const metal_arch = @import("gpu/metal_arch.zig");
 const cpu_hal = @import("hal/cpu_hal.zig");
 const elf_hsaco = @import("hal/elf_hsaco.zig");
@@ -106,6 +107,7 @@ comptime {
     if (@sizeOf(abi.Hix2Fwht128Args) != 32) @compileError("Hix2Fwht128Args size mismatch");
     if (@sizeOf(abi.Hix2FwhtScaleArgs) != 48) @compileError("Hix2FwhtScaleArgs size mismatch");
     if (@sizeOf(abi.Hix2GemvArgs) != 112) @compileError("Hix2GemvArgs size mismatch");
+    if (@sizeOf(abi.Hix2MetalVisionPrepArgs) != 64) @compileError("Hix2MetalVisionPrepArgs size mismatch");
 }
 
 fn resolveAssetDir(io: std.Io, override: ?[]const u8, local_rel: []const u8, local_probe: []const u8, opt_dir: []const u8, opt_probe: []const u8) []const u8 {
@@ -1126,6 +1128,9 @@ pub fn main(init: std.process.Init) !void {
     if (cli.run_bench_glimmer_kernels) {
         try glimmer_kernel_bench.runBenchGlimmerKernels(allocator, io, device, q, &sig, hsaco_dir, topo, mem_kind, cli.wmma_mode, cli.iters, out);
     }
+    if (cli.run_bench_metal_media) {
+        try lfm3_vision_test.runBenchMetalMedia(allocator, io, device, q, &sig, hsaco_dir, mem_kind, cli.iters, out);
+    }
     if (cli.run_test_vektor1) {
         try vektor1_test.runSelfTests(allocator, cli.cpu_isa_opt, cli.cpu_threads, out);
     }
@@ -1191,6 +1196,7 @@ test {
     _ = hal.aql_graph;
     _ = hip_thin;
     _ = metal_hal;
+    _ = metal_media;
     _ = metal_arch;
     _ = arena;
     _ = hazards;

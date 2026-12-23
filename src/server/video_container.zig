@@ -6,6 +6,7 @@ const mp4 = @import("../media/mp4.zig");
 const vg = @import("video_group.zig");
 const aac = @import("../media/aac.zig");
 const h264 = @import("../media/h264.zig");
+const metal_media = @import("../hal/metal_media.zig");
 
 pub const Options = struct {
     /// Source frame rate override for sources without a usable one (0 = use the container's).
@@ -68,7 +69,7 @@ pub fn append(
             };
             try prompt_out.appendSlice(allocator, "<|content_image|>");
         }
-    } else if (try decodeCodecFrames(allocator, &movie, v, plan, fps, clip_id, imgs_out)) {
+    } else if (try decodeCodecFrames(allocator, &movie, v, plan, fps, clip_id, opts.allow_vcn_defer, imgs_out)) {
         for (plan) |_| try prompt_out.appendSlice(allocator, "<|content_image|>");
     } else return error.UnsupportedMediaType;
 
@@ -85,7 +86,156 @@ pub fn append(
     }
 }
 
-/// H.264 (and other software-decoded) tracks. Returns false when the codec has no decoder.
+fn samplePtsNs(s: mp4.Sample, timescale: u32, fallback_idx: usize) !i64 {
+    const pts_ticks: i128 = @as(i128, s.dts) + s.cts_offset;
+    if (timescale > 0) {
+        return std.math.cast(i64, @divTrunc(pts_ticks * 1_000_000_000, timescale)) orelse return error.InvalidMediaPayload;
+    }
+    return std.math.cast(i64, @as(i128, @intCast(fallback_idx)) * 33_333_333) orelse return error.InvalidMediaPayload;
+}
+
+fn tryMetalVideoFrames(
+    allocator: std.mem.Allocator,
+    movie: *const mp4.Movie,
+    v: *const mp4.Track,
+    plan: []const usize,
+    fps: f64,
+    clip_id: u32,
+    allow_vcn_defer: bool,
+    imgs_out: *std.ArrayList(mm.DecodedImage),
+) !bool {
+    if (comptime !metal_media.has_metal_media) return false;
+    if (!metal_media.isEnabled() or v.samples.len == 0 or plan.len == 0) return false;
+
+    const codec: metal_media.Codec = if (v.is("avc1") or v.is("avc3"))
+        .h264
+    else if (v.is("hvc1") or v.is("hev1"))
+        .hevc
+    else if (v.is("av01"))
+        .av1
+    else
+        return false;
+
+    const OrderItem = struct { pts: i128, idx: usize };
+    const order = try allocator.alloc(OrderItem, v.samples.len);
+    defer allocator.free(order);
+    for (v.samples, 0..) |s, idx| {
+        order[idx] = .{ .pts = @as(i128, s.dts) + s.cts_offset, .idx = idx };
+    }
+    std.mem.sort(OrderItem, order, {}, struct {
+        fn less(_: void, a: OrderItem, b: OrderItem) bool {
+            if (a.pts != b.pts) return a.pts < b.pts;
+            return a.idx < b.idx;
+        }
+    }.less);
+
+    var max_pkt: usize = 0;
+    for (plan) |disp_idx| {
+        if (disp_idx >= order.len) return error.InvalidMediaPayload;
+        if (order[disp_idx].idx > max_pkt) max_pkt = order[disp_idx].idx;
+    }
+    const n_feed = max_pkt + 1;
+    const pkts = try allocator.alloc(metal_media.VideoPacket, n_feed);
+    defer allocator.free(pkts);
+    for (0..n_feed) |pi| {
+        const s = v.samples[pi];
+        const sb = try movie.sampleBytes(s);
+        const pts_ns = try samplePtsNs(s, v.timescale, pi);
+        pkts[pi] = .{
+            .data = sb.ptr,
+            .size = sb.len,
+            .pts_ns = pts_ns,
+            .is_keyframe = if (s.sync) 1 else 0,
+            .keep_output = 0,
+        };
+    }
+    for (plan) |disp_idx| {
+        pkts[order[disp_idx].idx].keep_output = 1;
+    }
+
+    const mc = metal_media.getSharedContext() catch return false;
+    const res = mc.decodeVideoPackets(
+        allocator,
+        codec,
+        v.width,
+        v.height,
+        if (v.extradata.len > 0) v.extradata else null,
+        false,
+        pkts,
+        false,
+        false,
+    ) catch return false;
+    defer {
+        for (res.surfaces) |ms| {
+            if (ms) |s| s.deinit();
+        }
+        allocator.free(res.surfaces);
+    }
+
+    const start_len = imgs_out.items.len;
+    errdefer {
+        while (imgs_out.items.len > start_len) {
+            var last = imgs_out.pop().?;
+            last.deinit();
+        }
+    }
+
+    for (plan) |disp_idx| {
+        const pkt_idx = order[disp_idx].idx;
+        if (res.surfaces[pkt_idx]) |surf| {
+            const si = try surf.info();
+            if (allow_vcn_defer) {
+                const c_hash = std.hash.Wyhash.hash(@as(u64, @intFromEnum(codec)) ^ @as(u64, @bitCast(pkts[pkt_idx].pts_ns)), pkts[pkt_idx].data[0..pkts[pkt_idx].size]);
+                try imgs_out.append(allocator, .{
+                    .allocator = allocator,
+                    .width = si.width,
+                    .height = si.height,
+                    .rgb = &.{},
+                    .hw_surface = surf.ptr,
+                    .content_hash = c_hash,
+                    .clip = clip_id,
+                    .clip_fps = @floatCast(fps),
+                    .src_index = @intCast(disp_idx),
+                });
+                res.surfaces[pkt_idx] = null;
+            } else {
+                const rgb = try surf.toRgbAlloc(allocator, mc);
+                errdefer allocator.free(rgb);
+                try imgs_out.append(allocator, .{
+                    .allocator = allocator,
+                    .width = si.width,
+                    .height = si.height,
+                    .rgb = rgb,
+                    .clip = clip_id,
+                    .clip_fps = @floatCast(fps),
+                    .src_index = @intCast(disp_idx),
+                });
+            }
+        } else {
+            const first_idx = blk: {
+                for (imgs_out.items[start_len..], start_len..) |im, k| {
+                    if (im.src_index == @as(i32, @intCast(disp_idx))) break :blk k;
+                }
+                return error.InvalidMediaPayload;
+            };
+            const src_im = &imgs_out.items[first_idx];
+            const rgb = try src_im.materializeRgbAlloc(allocator);
+            errdefer allocator.free(rgb);
+            try imgs_out.append(allocator, .{
+                .allocator = allocator,
+                .width = src_im.width,
+                .height = src_im.height,
+                .rgb = rgb,
+                .clip = clip_id,
+                .clip_fps = @floatCast(fps),
+                .src_index = @intCast(disp_idx),
+            });
+        }
+    }
+    return true;
+}
+
+/// H.264 / HEVC / AV1 tracks (hardware VideoToolbox on Apple Silicon when enabled, software H.264 fallback otherwise).
 fn decodeCodecFrames(
     allocator: std.mem.Allocator,
     movie: *const mp4.Movie,
@@ -93,8 +243,12 @@ fn decodeCodecFrames(
     plan: []const usize,
     fps: f64,
     clip_id: u32,
+    allow_vcn_defer: bool,
     imgs_out: *std.ArrayList(mm.DecodedImage),
 ) !bool {
+    if (try tryMetalVideoFrames(allocator, movie, v, plan, fps, clip_id, allow_vcn_defer, imgs_out)) {
+        return true;
+    }
     if (!v.is("avc1") and !v.is("avc3")) return false;
     const dec = try allocator.create(h264.Decoder);
     defer allocator.destroy(dec);
@@ -217,4 +371,30 @@ fn decodeAac(allocator: std.mem.Allocator, movie: *const mp4.Movie, a: *const mp
         error.OutOfMemory => return error.OutOfMemory,
         else => return error.InvalidMediaPayload,
     };
+}
+
+test "video_container H.264 MP4 decodes to hw_surface or rgb and materializes cleanly" {
+    const alloc = std.testing.allocator;
+    const mp4_bytes = @embedFile("../media/testdata/mp4_h264_aac.mp4");
+    var p = std.ArrayList(u8).empty;
+    defer p.deinit(alloc);
+    var imgs = std.ArrayList(mm.DecodedImage).empty;
+    defer {
+        for (imgs.items) |*im| im.deinit();
+        imgs.deinit(alloc);
+    }
+    try append(alloc, mp4_bytes, .{ .fps = 4, .audio = false, .allow_vcn_defer = true }, &p, &imgs);
+    try std.testing.expect(imgs.items.len > 0);
+    const rgb = try imgs.items[0].materializeRgbAlloc(alloc);
+    defer alloc.free(rgb);
+    try std.testing.expectEqual(@as(usize, imgs.items[0].width) * imgs.items[0].height * 3, rgb.len);
+}
+
+test "samplePtsNs rejects overflowing timescale conversions cleanly" {
+    const big = mp4.Sample{ .offset = 0, .size = 4, .dts = 10_000_000_000, .cts_offset = 0, .sync = true };
+    try std.testing.expectError(error.InvalidMediaPayload, samplePtsNs(big, 1, 0));
+    const u64_huge = mp4.Sample{ .offset = 0, .size = 4, .dts = std.math.maxInt(u64), .cts_offset = 100, .sync = true };
+    try std.testing.expectError(error.InvalidMediaPayload, samplePtsNs(u64_huge, 1000, 0));
+    const normal = mp4.Sample{ .offset = 0, .size = 4, .dts = 3000, .cts_offset = 1000, .sync = true };
+    try std.testing.expectEqual(@as(i64, 44_444_444), try samplePtsNs(normal, 90000, 0));
 }

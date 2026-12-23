@@ -2335,6 +2335,10 @@ pub const Qwen4Engine = struct {
                 const slot_id: usize = k & 1;
                 if (im.rgb.len > 0) {
                     _ = try vis.encodeImage(.{ .rgb_u8 = im.rgb }, im.width, im.height, mt.grid);
+                } else if (im.hw_surface != null) {
+                    const rgb_tmp = try im.materializeRgbAlloc(self.allocator);
+                    defer self.allocator.free(rgb_tmp);
+                    _ = try vis.encodeImage(.{ .rgb_u8 = rgb_tmp }, im.width, im.height, mt.grid);
                 } else if (im.jpeg_bytes) |jb| {
                     if (self.jpegAvailable() and self.vcn_pool != null) {
                         const pool = &(self.vcn_pool.?);

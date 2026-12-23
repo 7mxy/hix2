@@ -1972,6 +1972,7 @@ fn buildMetalModule(
 fn buildAllMetalModules(b: *std.Build, metal_step: *std.Build.Step) void {
     const specs = [_]struct { src: []const u8, stem: []const u8 }{
         .{ .src = "kernels/metal/common/doorbell_ping.metal", .stem = "doorbell_ping" },
+        .{ .src = "kernels/metal/common/vision_media.metal", .stem = "vision_media" },
         .{ .src = "kernels/metal/common/blit_copy.metal", .stem = "blit_copy" },
         .{ .src = "kernels/metal/common/common_ops.metal", .stem = "common_ops" },
         .{ .src = "kernels/metal/common/dense_gemm.metal", .stem = "dense_gemm" },
@@ -2142,16 +2143,28 @@ pub fn build(b: *std.Build) void {
     if (build_metal) {
         const objc_flags = [_][]const u8{ "-fobjc-arc", "-O2", "-Wall", "-Wextra" };
         exe_mod.addIncludePath(b.path("src"));
-        exe_mod.addCSourceFiles(.{ .files = &.{"src/hal/metal_bridge.m"}, .flags = &objc_flags });
+        exe_mod.addCSourceFiles(.{ .files = &.{ "src/hal/metal_bridge.m", "src/hal/metal_media.m" }, .flags = &objc_flags });
         exe_mod.linkFramework("Foundation", .{});
         exe_mod.linkFramework("Metal", .{});
         exe_mod.linkFramework("IOKit", .{});
+        exe_mod.linkFramework("VideoToolbox", .{});
+        exe_mod.linkFramework("CoreMedia", .{});
+        exe_mod.linkFramework("CoreVideo", .{});
+        exe_mod.linkFramework("ImageIO", .{});
+        exe_mod.linkFramework("CoreGraphics", .{});
+        exe_mod.linkFramework("IOSurface", .{});
 
         main_tests.root_module.addIncludePath(b.path("src"));
-        main_tests.root_module.addCSourceFiles(.{ .files = &.{"src/hal/metal_bridge.m"}, .flags = &objc_flags });
+        main_tests.root_module.addCSourceFiles(.{ .files = &.{ "src/hal/metal_bridge.m", "src/hal/metal_media.m" }, .flags = &objc_flags });
         main_tests.root_module.linkFramework("Foundation", .{});
         main_tests.root_module.linkFramework("Metal", .{});
         main_tests.root_module.linkFramework("IOKit", .{});
+        main_tests.root_module.linkFramework("VideoToolbox", .{});
+        main_tests.root_module.linkFramework("CoreMedia", .{});
+        main_tests.root_module.linkFramework("CoreVideo", .{});
+        main_tests.root_module.linkFramework("ImageIO", .{});
+        main_tests.root_module.linkFramework("CoreGraphics", .{});
+        main_tests.root_module.linkFramework("IOSurface", .{});
     }
 
     const cpu_isa_audit_step = b.step("cpu-isa-audit", "Verify x86_64 AVX2/AVX-512 SIMD object and binary ISA separation");

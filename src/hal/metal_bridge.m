@@ -21,11 +21,12 @@ typedef struct Hix2MetalSignalObj {
 } Hix2MetalSignalObj;
 
 typedef struct Hix2MetalQueueObj {
-    void* cmd_queue_ref; // retained id<MTLCommandQueue>
-    void* open_cmd_ref;  // retained id<MTLCommandBuffer>
-    void* open_enc_ref;  // retained id<MTLComputeCommandEncoder>
-    void* bound_pso_ref; // unretained borrow matching active pso
-    void* last_cmd_ref;  // retained id<MTLCommandBuffer>
+    void* cmd_queue_ref;    // retained id<MTLCommandQueue>
+    void* open_cmd_ref;     // retained id<MTLCommandBuffer>
+    void* open_enc_ref;     // retained id<MTLComputeCommandEncoder>
+    void* bound_pso_ref;    // unretained borrow matching active pso
+    void* last_cmd_ref;     // retained id<MTLCommandBuffer>
+    void* pending_refs_ref; // retained NSMutableArray* held until open_cmd completes
     uint32_t active;
 } Hix2MetalQueueObj;
 
@@ -200,6 +201,14 @@ static int commit_open_queue_locked(Hix2MetalContext* ctx, Hix2MetalQueueObj* q,
     }
     if (q->open_cmd_ref != NULL) {
         id<MTLCommandBuffer> cmd = (__bridge id<MTLCommandBuffer>)q->open_cmd_ref;
+        if (q->pending_refs_ref != NULL) {
+            NSArray* keep = CFBridgingRelease(q->pending_refs_ref);
+            q->pending_refs_ref = NULL;
+            [cmd addCompletedHandler:^(id<MTLCommandBuffer> _Nonnull completed) {
+                (void)completed;
+                (void)keep;
+            }];
+        }
         attach_signal_handler(ctx, cmd, sig_handle);
         [cmd commit];
         release_cf_slot(&q->last_cmd_ref);
@@ -331,6 +340,11 @@ void hix2_metal_destroy(Hix2MetalContext* ctx) {
         pthread_mutex_destroy(&ctx->lock);
         free(ctx);
     }
+}
+
+void* hix2_metal_get_device(Hix2MetalContext* ctx) {
+    if (!ctx) return NULL;
+    return ctx->device_ref;
 }
 
 int32_t hix2_metal_alloc_buffer(Hix2MetalContext* ctx, uint64_t bytes, Hix2MetalBuffer* out_buf) {
@@ -678,7 +692,7 @@ int32_t hix2_metal_wait_signal(Hix2MetalContext* ctx, uint64_t q_handle, uint64_
     }
 }
 
-int32_t hix2_metal_submit_kernel(
+int32_t hix2_metal_submit_kernel_textures(
     Hix2MetalContext* ctx,
     uint64_t q_handle,
     uint64_t kern_handle,
@@ -687,6 +701,10 @@ int32_t hix2_metal_submit_kernel(
     uint32_t lds_bytes,
     const void* kernargs,
     size_t kernarg_len,
+    const void* const* tex_refs,
+    uint32_t num_textures,
+    const void* const* retain_refs,
+    uint32_t num_retains,
     uint64_t sig_handle
 ) {
     if (!ctx || q_handle == 0 || kern_handle == 0) return -1;
@@ -719,6 +737,22 @@ int32_t hix2_metal_submit_kernel(
         if (kernargs && kernarg_len > 0) {
             [enc setBytes:kernargs length:(NSUInteger)kernarg_len atIndex:0];
         }
+        for (uint32_t ti = 0; ti < num_textures; ti++) {
+            id<MTLTexture> tex = (tex_refs && tex_refs[ti] != NULL) ? (__bridge id<MTLTexture>)tex_refs[ti] : nil;
+            [enc setTexture:tex atIndex:(NSUInteger)ti];
+        }
+        if (retain_refs && num_retains > 0) {
+            NSMutableArray* pending = q->pending_refs_ref ? (__bridge NSMutableArray*)q->pending_refs_ref : nil;
+            if (pending == nil) {
+                pending = [NSMutableArray arrayWithCapacity:num_retains];
+                q->pending_refs_ref = (void*)CFBridgingRetain(pending);
+            }
+            for (uint32_t ri = 0; ri < num_retains; ri++) {
+                if (retain_refs[ri] != NULL) {
+                    [pending addObject:(__bridge id)retain_refs[ri]];
+                }
+            }
+        }
         if (lds_bytes > 0) {
             [enc setThreadgroupMemoryLength:(NSUInteger)lds_bytes atIndex:0];
         }
@@ -731,6 +765,22 @@ int32_t hix2_metal_submit_kernel(
         pthread_mutex_unlock(&ctx->lock);
         return rc;
     }
+}
+
+int32_t hix2_metal_submit_kernel(
+    Hix2MetalContext* ctx,
+    uint64_t q_handle,
+    uint64_t kern_handle,
+    const uint32_t grid[3],
+    const uint32_t block[3],
+    uint32_t lds_bytes,
+    const void* kernargs,
+    size_t kernarg_len,
+    uint64_t sig_handle
+) {
+    return hix2_metal_submit_kernel_textures(
+        ctx, q_handle, kern_handle, grid, block, lds_bytes, kernargs, kernarg_len, NULL, 0, NULL, 0, sig_handle
+    );
 }
 
 int32_t hix2_metal_submit_copy(

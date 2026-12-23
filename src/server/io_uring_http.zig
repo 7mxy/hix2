@@ -1123,7 +1123,7 @@ pub const IoUringHttpServer = struct {
             self.served_model_name,
             .{
                 .template = self.chat_template,
-                .allow_vcn_defer = self.model_info.has_vcn,
+                .allow_vcn_defer = self.model_info.has_vcn or self.model_info.has_hw_media,
                 .supports_vision = self.model_info.supports_vision,
             },
         );

@@ -1814,13 +1814,17 @@ pub const ContinuousBatchEngine = struct {
             fallback_imgs.deinit(self.allocator);
         }
         const hw_vcn_ok = (self.vcn_ctx != null and self.vcn_ctx.?.hasHardwareJpeg());
-        if (!hw_vcn_ok) {
-            for (all_imgs.items) |*im| {
-                if (im.rgb.len == 0 and im.jpeg_bytes != null) {
-                    const dec = try mm.decodeBaselineJpegRgb(self.allocator, im.jpeg_bytes.?);
-                    try fallback_imgs.append(self.allocator, dec);
-                    im.* = dec;
-                }
+        for (all_imgs.items) |*im| {
+            if (im.rgb.len == 0 and (im.hw_surface != null or (!hw_vcn_ok and im.jpeg_bytes != null))) {
+                var dec = mm.DecodedImage{
+                    .allocator = self.allocator,
+                    .width = im.width,
+                    .height = im.height,
+                    .rgb = try im.materializeRgbAlloc(self.allocator),
+                };
+                errdefer dec.deinit();
+                try fallback_imgs.append(self.allocator, dec);
+                im.* = dec;
             }
         }
 

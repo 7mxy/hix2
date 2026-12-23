@@ -55,6 +55,7 @@ typedef struct Hix2MetalReplayOp {
 
 Hix2MetalContext* hix2_metal_create(Hix2MetalDeviceInfo* out_info);
 void hix2_metal_destroy(Hix2MetalContext* ctx);
+void* hix2_metal_get_device(Hix2MetalContext* ctx);
 
 int32_t hix2_metal_alloc_buffer(Hix2MetalContext* ctx, uint64_t bytes, Hix2MetalBuffer* out_buf);
 void hix2_metal_free_buffer(Hix2MetalContext* ctx, uint64_t handle);
@@ -79,6 +80,22 @@ int32_t hix2_metal_submit_kernel(
     uint32_t lds_bytes,
     const void* kernargs,
     size_t kernarg_len,
+    uint64_t sig_handle
+);
+
+int32_t hix2_metal_submit_kernel_textures(
+    Hix2MetalContext* ctx,
+    uint64_t q_handle,
+    uint64_t kern_handle,
+    const uint32_t grid[3],
+    const uint32_t block[3],
+    uint32_t lds_bytes,
+    const void* kernargs,
+    size_t kernarg_len,
+    const void* const* tex_refs,
+    uint32_t num_textures,
+    const void* const* retain_refs,
+    uint32_t num_retains,
     uint64_t sig_handle
 );
 

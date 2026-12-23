@@ -4,6 +4,8 @@
 const std = @import("std");
 const abi = @import("abi");
 const hal = @import("../../hal/hal.zig");
+const metal_hal = @import("../../hal/metal_hal.zig");
+const metal_media = @import("../../hal/metal_media.zig");
 const aql_graph = @import("../../hal/aql_graph.zig");
 const arena_mod = @import("../../mem/arena.zig");
 const hix2pack = @import("../../loader/hix2pack.zig");
@@ -410,5 +412,80 @@ pub const Vision = struct {
         try ops.biasAct(self.out, self.l2_b, M, out_dim, .none);
         if (sync_end) try self.ops.sync();
         return self.out;
+    }
+
+    pub fn encodeSurfaceAsync(
+        self: *Vision,
+        mh: *metal_hal.MetalHal,
+        mk: metal_media.VisionMediaKernels,
+        surf: metal_media.Surface,
+        grid: image_prep.Size,
+        filter_mode: metal_media.FilterMode,
+    ) !u64 {
+        if (grid.h == 0 or grid.w == 0 or (grid.h % 32) != 0 or (grid.w % 32) != 0) return error.InvalidImageSize;
+        const gh = grid.h / image_prep.patch;
+        const gw = grid.w / image_prep.patch;
+        const n: u32 = gh * gw;
+        if (n > self.max_patches) return error.TooManyPatches;
+        try metal_media.dispatchLfm3Patchify(
+            mh,
+            self.q,
+            mk,
+            surf,
+            self.px,
+            grid.w,
+            grid.h,
+            0,
+            filter_mode,
+            .{ 0.5, 0.5, 0.5 },
+            .{ 2.0, 2.0, 2.0 },
+            null,
+        );
+        return try self.encodeStagedImpl(gh, gw, 1, null, false);
+    }
+
+    pub fn encodeSurfacePairAsync(
+        self: *Vision,
+        mh: *metal_hal.MetalHal,
+        mk: metal_media.VisionMediaKernels,
+        surf_a: metal_media.Surface,
+        surf_b: metal_media.Surface,
+        grid: image_prep.Size,
+        filter_mode: metal_media.FilterMode,
+    ) !u64 {
+        if (grid.h == 0 or grid.w == 0 or (grid.h % 32) != 0 or (grid.w % 32) != 0) return error.InvalidImageSize;
+        const gh = grid.h / image_prep.patch;
+        const gw = grid.w / image_prep.patch;
+        const n: u32 = gh * gw;
+        if (n > self.max_patches) return error.TooManyPatches;
+        try metal_media.dispatchLfm3Patchify(
+            mh,
+            self.q,
+            mk,
+            surf_a,
+            self.px,
+            grid.w,
+            grid.h,
+            1,
+            filter_mode,
+            .{ 0.5, 0.5, 0.5 },
+            .{ 2.0, 2.0, 2.0 },
+            null,
+        );
+        try metal_media.dispatchLfm3Patchify(
+            mh,
+            self.q,
+            mk,
+            surf_b,
+            self.px,
+            grid.w,
+            grid.h,
+            2,
+            filter_mode,
+            .{ 0.5, 0.5, 0.5 },
+            .{ 2.0, 2.0, 2.0 },
+            null,
+        );
+        return try self.encodeStagedImpl(gh, gw, 1, null, false);
     }
 };

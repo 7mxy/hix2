@@ -23,6 +23,7 @@ pub const ModelInfo = struct {
     vision_max_cells: usize = 0,
     vision_max_images: usize = 0,
     has_vcn: bool = false,
+    has_hw_media: bool = false,
     /// When set, the server expands each image to `vision_start`, N image tokens, `vision_end` with N from this hook
     /// (width, height in pixels) instead of the ViT cell count.
     image_token_count: ?*const fn (width: u32, height: u32) u32 = null,

@@ -31,7 +31,7 @@ pub const Track = struct {
     sample_rate: u32 = 0,
     channels: u32 = 0,
     bits: u32 = 0,
-    /// `avcC` payload (video) or the AudioSpecificConfig out of `esds` (audio).
+    /// `avcC`/`hvcC`/`av1C` payload (video) or the AudioSpecificConfig out of `esds` (audio).
     extradata: []const u8 = &.{},
     /// Audio sample entry flags for raw PCM ('twos' big-endian signed, 'sowt' little-endian signed, 'lpcm' flags below).
     pcm_big_endian: bool = false,
@@ -319,9 +319,11 @@ fn parseStsd(t: *Track, stsd: []const u8) !void {
         t.height = try rd16(b, 26);
         if (b.len < 78) return error.InvalidMp4;
         var ci = BoxIter{ .data = b[78..] };
-        while (try ci.next()) |c| if (c.tag == fourcc("avcC")) {
-            t.extradata = c.body;
-        };
+        while (try ci.next()) |c| {
+            if (c.tag == fourcc("avcC") or c.tag == fourcc("hvcC") or c.tag == fourcc("av1C")) {
+                t.extradata = c.body;
+            }
+        }
     } else if (t.kind == .audio) {
         const version = try rd16(b, 8);
         t.channels = try rd16(b, 16);
@@ -444,4 +446,25 @@ test "mjpeg + pcm mov" {
 
 test "fragmented mp4 is rejected" {
     try std.testing.expectError(error.Unsupported, parse(std.testing.allocator, @embedFile("testdata/mp4_frag.mp4")));
+}
+
+test "parseStsd extracts hvcC and av1C video extradata" {
+    for ([_][]const u8{ "hvcC", "av1C" }) |box_name| {
+        const is_hevc = std.mem.eql(u8, box_name, "hvcC");
+        // 8B stsd header + 8B sample-entry header + 78B VisualSampleEntry + 12B codec config box = 106B
+        var stsd: [106]u8 = @splat(0);
+        std.mem.writeInt(u32, stsd[4..8], 1, .big); // entry_count = 1
+        std.mem.writeInt(u32, stsd[8..12], 98, .big); // sample entry size
+        @memcpy(stsd[12..16], if (is_hevc) "hvc1" else "av01");
+        std.mem.writeInt(u16, stsd[16 + 24 ..][0..2], 1280, .big);
+        std.mem.writeInt(u16, stsd[16 + 26 ..][0..2], 720, .big);
+        std.mem.writeInt(u32, stsd[94..98], 12, .big); // child box size
+        @memcpy(stsd[98..102], box_name);
+        @memcpy(stsd[102..106], "\x01\x02\x03\x04");
+        var tr = Track{ .id = 1, .kind = .video };
+        try parseStsd(&tr, &stsd);
+        try std.testing.expectEqual(@as(u32, 1280), tr.width);
+        try std.testing.expectEqual(@as(u32, 720), tr.height);
+        try std.testing.expectEqualSlices(u8, "\x01\x02\x03\x04", tr.extradata);
+    }
 }

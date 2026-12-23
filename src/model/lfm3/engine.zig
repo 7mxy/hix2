@@ -25,6 +25,8 @@ const speech_mod = @import("speech.zig");
 const depth_mod = @import("depth.zig");
 const prep = @import("image_prep.zig");
 const vcn = @import("../../hal/vcn.zig");
+const metal_hal = @import("../../hal/metal_hal.zig");
+const metal_media = @import("../../hal/metal_media.zig");
 const vcn_pool_mod = @import("../vcn_vision_pool.zig");
 const chunk_policy = @import("../../sched/chunk_policy.zig");
 const prof_mod = @import("../../sched/prof.zig");
@@ -169,6 +171,9 @@ pub const Lfm3Engine = struct {
     speech_h: arena_mod.VramSlice = undefined,
     vcn_ctx: ?vcn.VcnContext = null,
     vcn_pool: ?vcn_pool_mod.VcnVisionPool = null,
+    metal_media_ctx: ?metal_media.MediaContext = null,
+    metal_media_k: ?metal_media.VisionMediaKernels = null,
+    metal_hal_ref: ?*metal_hal.MetalHal = null,
     h: arena_mod.VramSlice,
     ids_scratch: []u32,
     slots: []Slot,
@@ -184,6 +189,7 @@ pub const Lfm3Engine = struct {
     total_prefix_hit_tokens: u64 = 0,
     total_vision_calls: u64 = 0,
     total_vcn_decodes: u64 = 0,
+    total_metal_media_decodes: u64 = 0,
     tick: u64 = 0,
     mixed_policy: chunk_policy.MixedBatchPolicy,
     prof: ?*prof_mod.ProfSession = null,
@@ -215,6 +221,9 @@ pub const Lfm3Engine = struct {
         eng.speech_h = undefined;
         eng.vcn_ctx = null;
         eng.vcn_pool = null;
+        eng.metal_media_ctx = null;
+        eng.metal_media_k = null;
+        eng.metal_hal_ref = null;
         eng.prof = null;
         eng.spotlight_head = null;
         eng.model_cfg = model_config.defaultsForArch(.lfm3_omni);
@@ -232,6 +241,7 @@ pub const Lfm3Engine = struct {
         eng.total_prefix_hit_tokens = 0;
         eng.total_vision_calls = 0;
         eng.total_vcn_decodes = 0;
+        eng.total_metal_media_decodes = 0;
         eng.tick = 0;
         const simd_cnt = device.simdCount(0);
         const cu_count: u32 = if (simd_cnt > 0) @max(@as(u32, 1), simd_cnt / 2) else 72;
@@ -341,6 +351,7 @@ pub const Lfm3Engine = struct {
         self.deltas.deinit(self.allocator);
         if (self.vcn_pool) |*p| p.deinit(if (self.vcn_ctx) |*c| c else null, null);
         if (self.vcn_ctx) |*c| c.deinit();
+        if (self.metal_media_ctx) |*mc| mc.deinit();
         for (self.slots) |*sl| {
             self.releaseImages(sl);
             sl.keys.deinit(self.allocator);
@@ -370,9 +381,31 @@ pub const Lfm3Engine = struct {
         sl.runs = &.{};
     }
 
-    /// Hardware JPEG decode (VCN) is attached for this device.
+    pub fn metalMediaAvailable(self: *const Lfm3Engine) bool {
+        return self.metal_media_ctx != null and self.metal_media_k != null and self.metal_hal_ref != null;
+    }
+
+    /// Hardware JPEG decode (AMD VCN) is attached for this device.
     fn jpegAvailable(self: *const Lfm3Engine) bool {
         return if (self.vcn_ctx) |*vc| vc.probe.hasHardwareJpeg() else false;
+    }
+
+    fn hwImageAvailable(self: *const Lfm3Engine) bool {
+        return self.jpegAvailable() or self.metalMediaAvailable();
+    }
+
+    /// Attach Apple Silicon VideoToolbox + ImageIO + Metal TMU pipeline on macOS Metal devices.
+    pub fn attachMetalMedia(self: *Lfm3Engine, io: std.Io, hsaco_dir: []const u8) !void {
+        if (self.vision == null) return;
+        if (comptime !metal_media.has_metal_media) return;
+        if (!metal_media.isEnabled() or self.device.gfxTarget(0) != hal.METAL_GFX_TARGET) return;
+        if (self.metal_media_ctx != null) return;
+        const mh: *metal_hal.MetalHal = @ptrCast(@alignCast(self.device.ctx));
+        const mk = try metal_media.VisionMediaKernels.loadFromDir(self.allocator, io, self.device, hsaco_dir);
+        const mc = try metal_media.MediaContext.init(mh);
+        self.metal_hal_ref = mh;
+        self.metal_media_k = mk;
+        self.metal_media_ctx = mc;
     }
 
     /// Attach the VCN JPEG decoder of the DRM render node `drm_render_minor` (no-op without a vision tower).
@@ -398,6 +431,80 @@ pub const Lfm3Engine = struct {
         try self.vcn_pool.?.markSlotGpuBusy(self.rn.q, slot_idx);
     }
 
+    fn resolveSurfaceForMetal(self: *Lfm3Engine, img: *const mm.DecodedImage) !struct { surf: metal_media.Surface, owned: bool, hw_dec: bool, width: u32, height: u32 } {
+        const mc = &(self.metal_media_ctx.?);
+        var surf: metal_media.Surface = undefined;
+        var owned: bool = true;
+        if (img.hw_surface) |hs| {
+            surf = .{ .ptr = hs };
+            owned = false;
+        } else if (img.jpeg_bytes) |jb| {
+            surf = try mc.decodeImage(jb, true);
+        } else if (img.hw_image_bytes) |hb| {
+            surf = try mc.decodeImage(hb, false);
+        } else {
+            surf = try mc.surfaceFromRgb(img.rgb, img.width, img.height);
+        }
+        errdefer if (owned) surf.deinit();
+        const si = try surf.info();
+        return .{ .surf = surf, .owned = owned, .hw_dec = (si.hw_decoded != 0), .width = si.width, .height = si.height };
+    }
+
+    fn encodeImageItemAsync(self: *Lfm3Engine, img: *const mm.DecodedImage, max_pixels: ?u32) !u64 {
+        const vis = &self.vision.?;
+        if (self.metalMediaAvailable() and (img.hw_surface != null or img.jpeg_bytes != null or img.hw_image_bytes != null or
+            (img.second != null and (img.second.?.hw_surface != null or img.second.?.jpeg_bytes != null or img.second.?.hw_image_bytes != null))))
+        {
+            const mh = self.metal_hal_ref.?;
+            const mk = self.metal_media_k.?;
+            const fa = try self.resolveSurfaceForMetal(img);
+            defer if (fa.owned) fa.surf.deinit();
+            if (fa.hw_dec) self.total_metal_media_decodes += 1;
+            const grid = if (max_pixels) |mp| blk_g: {
+                const cap = d1_engine.cappedImageDims(fa.width, fa.height, mp);
+                break :blk_g try prep.smartResize(cap.h, cap.w);
+            } else try prep.smartResize(fa.height, fa.width);
+            const filter: metal_media.FilterMode = if (fa.width > grid.w * 2 or fa.height > grid.h * 2) .area_3x3 else .bilinear;
+            if (img.second) |sec| {
+                const fb = try self.resolveSurfaceForMetal(sec);
+                defer if (fb.owned) fb.surf.deinit();
+                if (fb.hw_dec) self.total_metal_media_decodes += 1;
+                return try vis.encodeSurfacePairAsync(mh, mk, fa.surf, fb.surf, grid, filter);
+            }
+            return try vis.encodeSurfaceAsync(mh, mk, fa.surf, grid, filter);
+        }
+        const grid = if (max_pixels) |mp| blk_g: {
+            const cap = d1_engine.cappedImageDims(img.width, img.height, mp);
+            break :blk_g try prep.smartResize(cap.h, cap.w);
+        } else try prep.smartResize(img.height, img.width);
+        if (img.second) |sec| {
+            const ja: ?VcnJob = if (img.jpeg_bytes) |jb| try self.submitVcn(0, jb) else null;
+            const jb_job: ?VcnJob = if (sec.jpeg_bytes) |jb2| try self.submitVcn(1, jb2) else null;
+            const fa: vision_mod.Vision.Frame = if (ja) |j| try self.finishVcn(j) else .{ .src = .{ .rgb = img.rgb }, .width = img.width, .height = img.height };
+            const fb: vision_mod.Vision.Frame = if (jb_job) |j| try self.finishVcn(j) else .{ .src = .{ .rgb = sec.rgb }, .width = sec.width, .height = sec.height };
+            const va = try vis.encodePairDualAsync(fa, fb, grid);
+            if (ja != null) {
+                try self.markVcnSlotGpuBusy(0);
+                self.total_vcn_decodes += 1;
+            }
+            if (jb_job != null) {
+                try self.markVcnSlotGpuBusy(1);
+                self.total_vcn_decodes += 1;
+            }
+            return va;
+        }
+        if (img.jpeg_bytes) |jb| {
+            const j = try self.submitVcn(0, jb);
+            const fa = try self.finishVcn(j);
+            const slot_sig = self.vcn_pool.?.slotDoneSignal(0);
+            const va = try vis.encodeImageAsyncWithSig(fa.src, fa.width, fa.height, grid, slot_sig);
+            self.vcn_pool.?.noteSlotGpuSubmitted(0);
+            self.total_vcn_decodes += 1;
+            return va;
+        }
+        return try vis.encodeImageAsync(.{ .rgb = img.rgb }, img.width, img.height, grid);
+    }
+
     /// Encode image `run.img` into the slot's embedding buffer (once).
     fn encodeRun(self: *Lfm3Engine, sl: *Slot, run: *Run) !void {
         const img = &sl.images[run.img];
@@ -419,32 +526,7 @@ pub const Lfm3Engine = struct {
             run.encoded = true;
             return;
         }
-        const grid = try prep.smartResize(img.height, img.width);
-        const vis = &self.vision.?;
-        const out_va = if (img.second) |sec| blk: {
-            const ja: ?VcnJob = if (img.jpeg_bytes) |jb| try self.submitVcn(0, jb) else null;
-            const jb_job: ?VcnJob = if (sec.jpeg_bytes) |jb2| try self.submitVcn(1, jb2) else null;
-            const fa: vision_mod.Vision.Frame = if (ja) |j| try self.finishVcn(j) else .{ .src = .{ .rgb = img.rgb }, .width = img.width, .height = img.height };
-            const fb: vision_mod.Vision.Frame = if (jb_job) |j| try self.finishVcn(j) else .{ .src = .{ .rgb = sec.rgb }, .width = sec.width, .height = sec.height };
-            const va = try vis.encodePairDualAsync(fa, fb, grid);
-            if (ja != null) {
-                try self.markVcnSlotGpuBusy(0);
-                self.total_vcn_decodes += 1;
-            }
-            if (jb_job != null) {
-                try self.markVcnSlotGpuBusy(1);
-                self.total_vcn_decodes += 1;
-            }
-            break :blk va;
-        } else if (img.jpeg_bytes) |jb| blk: {
-            const j = try self.submitVcn(0, jb);
-            const fa = try self.finishVcn(j);
-            const slot_sig = self.vcn_pool.?.slotDoneSignal(0);
-            const va = try vis.encodeImageAsyncWithSig(fa.src, fa.width, fa.height, grid, slot_sig);
-            self.vcn_pool.?.noteSlotGpuSubmitted(0);
-            self.total_vcn_decodes += 1;
-            break :blk va;
-        } else try vis.encodeImageAsync(.{ .rgb = img.rgb }, img.width, img.height, grid);
+        const out_va = try self.encodeImageItemAsync(img, null);
         self.total_vision_calls += 1;
         try self.copyBytes(sl.img_emb.va + @as(u64, run.emb_off) * vision_mod.out_dim * 2, out_va, @as(usize, run.len) * vision_mod.out_dim * 2);
         run.encoded = true;
@@ -464,6 +546,16 @@ pub const Lfm3Engine = struct {
 
     pub fn setEosTokens(self: *Lfm3Engine, ids: []const u32) void {
         self.eos.set(ids);
+    }
+
+    fn imageCacheHash(img: *const mm.DecodedImage, fallback_nonce: u64, salt: u64) u64 {
+        const dims = (@as(u64, img.width) << 32) | img.height;
+        const seed = salt ^ dims;
+        if (img.jpeg_bytes) |jb| return std.hash.Wyhash.hash(seed, jb);
+        if (img.hw_image_bytes) |hb| return std.hash.Wyhash.hash(seed, hb);
+        if (img.rgb.len > 0) return std.hash.Wyhash.hash(seed, img.rgb);
+        if (img.content_hash != 0) return std.hash.Wyhash.hash(seed, std.mem.asBytes(&img.content_hash));
+        return std.hash.Wyhash.hash(seed ^ 0x4E4F4E43, std.mem.asBytes(&fallback_nonce));
     }
 
     pub fn enqueue(
@@ -513,13 +605,13 @@ pub const Lfm3Engine = struct {
                 h0 = std.hash.Wyhash.hash(0xA0D10, std.mem.sliceAsBytes(pcm));
             } else {
                 if (self.vision == null) return error.VisionNotAvailable;
-                if (img.rgb.len == 0 and !(img.jpeg_bytes != null and self.jpegAvailable())) return error.UnsupportedImageFormat;
+                if (img.rgb.len == 0 and img.hw_surface == null and !((img.jpeg_bytes != null or img.hw_image_bytes != null) and self.hwImageAvailable())) return error.UnsupportedImageFormat;
                 if (prep.tokenCount(img.width, img.height) != j - i) return error.ImageTokenCountMismatch;
                 if (prep.smartResize(img.height, img.width) catch null == null) return error.InvalidImageAspect;
-                h0 = std.hash.Wyhash.hash(@as(u64, img.width) << 32 | img.height, if (img.jpeg_bytes) |jb| jb else img.rgb);
+                h0 = imageCacheHash(img, self.next_req_id ^ @as(u64, k), 0x4D4D3031);
                 if (img.second) |sec| {
-                    if (sec.rgb.len == 0 and !(sec.jpeg_bytes != null and self.jpegAvailable())) return error.UnsupportedImageFormat;
-                    h0 = std.hash.Wyhash.hash(h0 ^ 0x71DE0, if (sec.jpeg_bytes) |jb| jb else sec.rgb);
+                    if (sec.rgb.len == 0 and sec.hw_surface == null and !((sec.jpeg_bytes != null or sec.hw_image_bytes != null) and self.hwImageAvailable())) return error.UnsupportedImageFormat;
+                    h0 = imageCacheHash(sec, self.next_req_id ^ @as(u64, k), h0 ^ 0x71DE0);
                 }
             }
             if (total_img_tokens + (j - i) > max_image_tokens) return error.TooManyImageTokens;
@@ -1166,6 +1258,7 @@ pub const Lfm3Engine = struct {
             .total_radix_hits = self.total_prefix_hits,
             .total_vision_calls = self.total_vision_calls,
             .total_vcn_decodes = self.total_vcn_decodes,
+            .total_metal_media_decodes = self.total_metal_media_decodes,
         };
     }
 
@@ -1235,33 +1328,7 @@ pub const Lfm3Engine = struct {
                     encoded_flags[item_idx] = true;
                     return;
                 }
-                const cap = d1_engine.cappedImageDims(img.width, img.height, max_pixels);
-                const grid = try prep.smartResize(cap.h, cap.w);
-                const vis = &e.vision.?;
-                const out_va = if (img.second) |sec| blk: {
-                    const ja: ?VcnJob = if (img.jpeg_bytes) |jb| try e.submitVcn(0, jb) else null;
-                    const jb_job: ?VcnJob = if (sec.jpeg_bytes) |jb2| try e.submitVcn(1, jb2) else null;
-                    const fa: vision_mod.Vision.Frame = if (ja) |j| try e.finishVcn(j) else .{ .src = .{ .rgb = img.rgb }, .width = img.width, .height = img.height };
-                    const fb: vision_mod.Vision.Frame = if (jb_job) |j| try e.finishVcn(j) else .{ .src = .{ .rgb = sec.rgb }, .width = sec.width, .height = sec.height };
-                    const va = try vis.encodePairDualAsync(fa, fb, grid);
-                    if (ja != null) {
-                        try e.markVcnSlotGpuBusy(0);
-                        e.total_vcn_decodes += 1;
-                    }
-                    if (jb_job != null) {
-                        try e.markVcnSlotGpuBusy(1);
-                        e.total_vcn_decodes += 1;
-                    }
-                    break :blk va;
-                } else if (img.jpeg_bytes) |jb| blk: {
-                    const j = try e.submitVcn(0, jb);
-                    const fa = try e.finishVcn(j);
-                    const slot_sig = e.vcn_pool.?.slotDoneSignal(0);
-                    const va = try vis.encodeImageAsyncWithSig(fa.src, fa.width, fa.height, grid, slot_sig);
-                    e.vcn_pool.?.noteSlotGpuSubmitted(0);
-                    e.total_vcn_decodes += 1;
-                    break :blk va;
-                } else try vis.encodeImageAsync(.{ .rgb = img.rgb }, img.width, img.height, grid);
+                const out_va = try e.encodeImageItemAsync(img, max_pixels);
                 e.total_vision_calls += 1;
                 try e.copyBytes(dst_emb_va, out_va, @as(usize, n_tok) * vision_mod.out_dim * 2);
                 encoded_flags[item_idx] = true;
@@ -1308,6 +1375,7 @@ pub const Lfm3Engine = struct {
             .image_token_id = image_token_id,
             .supports_vision = self.vision != null,
             .has_vcn = self.jpegAvailable(),
+            .has_hw_media = self.metalMediaAvailable(),
             .audio_token_count = if (self.audio != null) audio_mod.tokenCount else null,
             .audio_token_id = audio_token_id,
             .image_token_count = if (self.vision != null) prep.tokenCount else null,

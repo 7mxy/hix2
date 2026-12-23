@@ -1,13 +1,20 @@
 const std = @import("std");
 const abi = @import("abi");
 const vcn = @import("../hal/vcn.zig");
+const metal_media = @import("../hal/metal_media.zig");
 
 pub const DecodedImage = struct {
     allocator: std.mem.Allocator,
     width: u32,
     height: u32,
-    rgb: []u8, // [height * width * 3], empty when `jpeg_bytes != null` (decoded on VCN hardware)
+    rgb: []u8, // [height * width * 3], empty when deferred (`jpeg_bytes`, `hw_surface`, or `hw_image_bytes`)
     jpeg_bytes: ?[]u8 = null,
+    /// Zero-copy Apple Silicon IOSurface-backed decoded frame (`*metal_media.Surface`), owned.
+    hw_surface: ?*anyopaque = null,
+    /// Compressed image bytes deferred for Apple Media Engine decode, owned.
+    hw_image_bytes: ?[]u8 = null,
+    /// Content-derived hash when pixel/compressed payload is stored inside `hw_surface`.
+    content_hash: u64 = 0,
     /// Audio clip (16 kHz mono f32) instead of an image; `width`/`height` are 0. Items keep the order of their
     /// `<|content_image|>` / `<|content_audio|>` markers in the prompt.
     audio_f32: ?[]f32 = null,
@@ -33,7 +40,32 @@ pub const DecodedImage = struct {
         }
         if (self.rgb.len > 0) self.allocator.free(self.rgb);
         if (self.jpeg_bytes) |jb| self.allocator.free(jb);
+        if (self.hw_surface) |hs| metal_media.releaseRawSurface(hs);
+        if (self.hw_image_bytes) |hb| self.allocator.free(hb);
         if (self.audio_f32) |a| self.allocator.free(a);
+    }
+
+    pub fn materializeRgbAlloc(self: *const DecodedImage, allocator: std.mem.Allocator) ![]u8 {
+        if (self.rgb.len > 0) return allocator.dupe(u8, self.rgb);
+        if (self.hw_surface) |hs| return metal_media.rawSurfaceToRgbAlloc(allocator, hs);
+        if (self.jpeg_bytes) |jb| {
+            if (metal_media.has_metal_media and metal_media.isEnabled()) {
+                const mc = try metal_media.getSharedContext();
+                const surf = try mc.decodeImage(jb, true);
+                defer surf.deinit();
+                return surf.toRgbAlloc(allocator, mc);
+            }
+            var dec = try decodeBaselineJpegRgb(allocator, jb);
+            defer dec.rgb = &.{};
+            return dec.rgb;
+        }
+        if (self.hw_image_bytes) |hb| {
+            const mc = try metal_media.getSharedContext();
+            const surf = try mc.decodeImage(hb, false);
+            defer surf.deinit();
+            return surf.toRgbAlloc(allocator, mc);
+        }
+        return error.UnsupportedImageFormat;
     }
 
     pub fn cellCount(self: *const DecodedImage) usize {
@@ -279,22 +311,87 @@ pub fn decodeImageBytes(allocator: std.mem.Allocator, data: []const u8) !Decoded
     return decodeImageBytesOpts(allocator, data, true);
 }
 
+fn tryMetalMediaImage(allocator: std.mem.Allocator, data: []const u8, allow_vcn_defer: bool) !?DecodedImage {
+    if (comptime !metal_media.has_metal_media) return null;
+    if (!metal_media.isEnabled()) return null;
+    const mc = metal_media.getSharedContext() catch return null;
+    const surf = mc.decodeImage(data, true) catch return null;
+    errdefer surf.deinit();
+    const si = surf.info() catch return null;
+    if (allow_vcn_defer) {
+        return .{
+            .allocator = allocator,
+            .width = si.width,
+            .height = si.height,
+            .rgb = &.{},
+            .hw_surface = surf.ptr,
+            .content_hash = std.hash.Wyhash.hash(0x4D4D494D, data),
+        };
+    }
+    const rgb = try surf.toRgbAlloc(allocator, mc);
+    surf.deinit();
+    return .{
+        .allocator = allocator,
+        .width = si.width,
+        .height = si.height,
+        .rgb = rgb,
+    };
+}
+
+fn jpegHasExifApp1(data: []const u8) bool {
+    if (data.len < 12 or data[0] != 0xFF or data[1] != 0xD8) return false;
+    var i: usize = 2;
+    while (i + 3 < data.len) {
+        while (i < data.len and data[i] != 0xFF) i += 1;
+        while (i < data.len and data[i] == 0xFF) i += 1;
+        if (i >= data.len) break;
+        const marker = data[i];
+        i += 1;
+        if (marker == 0xD8 or marker == 0xD9 or marker == 0xDA or marker == 0x00 or (marker >= 0xD0 and marker <= 0xD7)) break;
+        if (i + 1 >= data.len) break;
+        const seg_len: usize = (@as(usize, data[i]) << 8) | data[i + 1];
+        if (seg_len < 2 or i + seg_len > data.len) break;
+        if (marker == 0xE1 and seg_len >= 8 and std.mem.eql(u8, data[i + 2 .. i + 8], "Exif\x00\x00")) {
+            return true;
+        }
+        i += seg_len;
+    }
+    return false;
+}
+
 pub fn decodeImageBytesOpts(allocator: std.mem.Allocator, data: []const u8, allow_vcn_defer: bool) !DecodedImage {
     if (data.len >= 4 and data[0] == 0xFF and data[1] == 0xD8) {
-        const jinfo = try vcn.parseJpegHeader(data);
-        if (allow_vcn_defer and (jinfo.is_baseline_yuv420 or jinfo.is_baseline_gray)) {
-            return .{
-                .allocator = allocator,
-                .width = jinfo.width,
-                .height = jinfo.height,
-                .rgb = &.{},
-                .jpeg_bytes = try allocator.dupe(u8, data),
-            };
+        if (allow_vcn_defer and metal_media.has_metal_media and metal_media.isEnabled() and jpegHasExifApp1(data)) {
+            if (try tryMetalMediaImage(allocator, data, true)) |mimg| return mimg;
         }
-        return try decodeBaselineJpegRgb(allocator, data);
+        if (vcn.parseJpegHeader(data)) |jinfo| {
+            if (allow_vcn_defer and (jinfo.is_baseline_yuv420 or jinfo.is_baseline_gray)) {
+                return .{
+                    .allocator = allocator,
+                    .width = jinfo.width,
+                    .height = jinfo.height,
+                    .rgb = &.{},
+                    .jpeg_bytes = try allocator.dupe(u8, data),
+                };
+            }
+            if (decodeBaselineJpegRgb(allocator, data)) |rgb_img| {
+                return rgb_img;
+            } else |err| {
+                if (try tryMetalMediaImage(allocator, data, allow_vcn_defer)) |mimg| return mimg;
+                return err;
+            }
+        } else |err| {
+            if (try tryMetalMediaImage(allocator, data, allow_vcn_defer)) |mimg| return mimg;
+            return err;
+        }
     }
     if (data.len >= 8 and std.mem.eql(u8, data[0..8], "\x89PNG\r\n\x1a\n")) {
-        return try decodePng(allocator, data);
+        if (decodePng(allocator, data)) |png_img| {
+            return png_img;
+        } else |err| {
+            if (try tryMetalMediaImage(allocator, data, allow_vcn_defer)) |mimg| return mimg;
+            return err;
+        }
     }
     if (data.len >= 2 and data[0] == 'P' and data[1] == '6') {
         return try decodePpm(allocator, data);
@@ -302,6 +399,7 @@ pub fn decodeImageBytesOpts(allocator: std.mem.Allocator, data: []const u8, allo
     if (data.len >= 54 and data[0] == 'B' and data[1] == 'M') {
         return try decodeBmp(allocator, data);
     }
+    if (try tryMetalMediaImage(allocator, data, allow_vcn_defer)) |mimg| return mimg;
     return error.UnsupportedImageFormat;
 }
 

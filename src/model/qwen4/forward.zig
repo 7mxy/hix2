@@ -4,6 +4,7 @@ const util = @import("util");
 const hal = @import("../../hal/hal.zig");
 const aql_graph = @import("../../hal/aql_graph.zig");
 const hi2_v5 = @import("../../loader/hi2_v5.zig");
+const solospec_adapter = @import("../../loader/solospec_adapter.zig");
 const vocab_head = @import("../../loader/vocab_head.zig");
 const ggml_quant = @import("../../loader/ggml_quant.zig");
 const qwen4_cfg = @import("config.zig");
@@ -2655,8 +2656,9 @@ pub fn canUseForwardGraph(
     if (verify_opt) |vo| {
         if (items.len > MAX_BANKED_VERIFY_BATCH and vo.num_banks != 0) return false;
     }
+    const max_item_toks: usize = if (verify_opt != null) abi.HIX2_SOLOSPEC_MAX_BLOCK else 8;
     for (items) |it| {
-        if (it.tokens.len < 1 or it.tokens.len > 8 or it.sl.slot_idx >= 256) return false;
+        if (it.tokens.len < 1 or it.tokens.len > max_item_toks or it.sl.slot_idx >= 256) return false;
         if (itemUsesMropeTable(it, compress_ratio) or itemHasVisInject(it)) return false;
     }
     return true;
@@ -5368,7 +5370,7 @@ pub fn submitLayerQsa(
             const attn_res_va: u64 = if (is_stage) 0 else qsa_kv_res_va;
             const span_i: u32 = if (use_sparse_i != 0) @min(seq_len_total_i, eff_budget) else seq_len_total_i;
 
-            if (len_i > 8 and graph_cap == null and h_kv > 0 and (h_q % h_kv) == 0 and (h_q / h_kv) <= 8 and D == 256) {
+            if (!self.solospec_draft_active and len_i > 8 and graph_cap == null and h_kv > 0 and (h_q % h_kv) == 0 and (h_q / h_kv) <= 8 and D == 256) {
                 const tile_q_i: u32 = if (len_i >= 12) (if (prefill_threads == 128) 16 else 8) else 4;
                 const min_blks_per_split: u32 = if (use_sparse_i != 0) 8 else 4;
                 const target_waves: u32 = if (span_i >= 512 and len_i <= self.max_split_toks) 2 else 1;
@@ -5657,7 +5659,7 @@ pub fn submitLayerQsa(
                     };
                     const sp_non_ws_sparse: bool = !is_ws_rank0 and
                         qsaUseSparseForSeqLen(seq_len_total_i, eff_budget, i_comp, qsa_shared_topk);
-                    const sp_use_sparse: u32 = if (!self.solospec_draft_active and i_d == 128 and i_h <= 8 and
+                    const sp_use_sparse: u32 = if (i_d == 128 and i_h <= 8 and
                         (sp_ws_sparse or sp_non_ws_sparse)) 1 else 0;
                     const sp_sel_blocks_va: u64 = if (sp_use_sparse != 0)
                         (if (is_ws_rank0) self.qsa_ws.?.sel_blocks_pin.va else rk.scratch.qsa_sel_blocks.va) + q_off * @as(u64, max_sel) * 4
@@ -6353,6 +6355,16 @@ fn computeLayerMoeNextHcReady(
     return .{ .s_hat = fuse_next_norm, .s_hat_i8 = next_prequant, .inj = next_precomp_inj, .s_hat_skip_f16 = next_skip_shat_f16 };
 }
 
+fn effectiveMoeTopk(self: anytype) u32 {
+    const full = self.w.mc.activeMoeTopk();
+    if (comptime @hasField(@TypeOf(self.*), "solospec_draft_active") and @hasField(@TypeOf(self.cfg), "solospec_lossy_topk")) {
+        if (self.solospec_draft_active) {
+            return solospec_adapter.effectiveDraftMoeTopk(full, self.cfg.solospec_lossy_topk);
+        }
+    }
+    return full;
+}
+
 fn submitLayerMoePreRouter(
     self: anytype,
     l: usize,
@@ -6364,7 +6376,7 @@ fn submitLayerMoePreRouter(
 ) !MoePreRouterState {
     const mc = &self.w.mc;
     const H: u32 = mc.hidden_size;
-    const top_k: u32 = mc.activeMoeTopk();
+    const top_k: u32 = effectiveMoeTopk(self);
     const router_norm_flags: u32 = types.packQwen4RouterNormFlags(mc.norm_topk_prob, mc.moeRouterAlphaTrainedTopk());
     const n_exp: u32 = mc.n_routed_experts;
     const num_layers = self.w.layers.len;
@@ -6567,7 +6579,7 @@ fn preparePagedLayerExperts(
 ) !PagedExpertsResult {
     const mc = &self.w.mc;
     const H: u32 = mc.hidden_size;
-    const top_k: u32 = mc.activeMoeTopk();
+    const top_k: u32 = effectiveMoeTopk(self);
     const pairs: u32 = m_tot * top_k;
     const num_layers = self.w.layers.len;
     const want_lookahead = self.cfg.moe_lookahead and (m_tot == 1) and (l + 1 < num_layers);
@@ -6693,7 +6705,8 @@ fn preparePagedLayerExperts(
     }
 
     const uniq_n = types.dedupU32Into(self.host_rids[0..pairs], self.host_uniq_eids);
-    if (uniq_n <= ep0.layerVramSlots(l)) {
+    const slot_budget = ep0.layerVramSlots(l);
+    if (uniq_n <= slot_budget) {
         const is_scan = (m_tot > 4);
         for (0..w) |r| {
             const rk = self.rankAt(r);
@@ -6704,6 +6717,37 @@ fn preparePagedLayerExperts(
             }
         }
         return .all_resident;
+    }
+    if (self.solospec_draft_active and slot_budget > 0) {
+        const n_exp: u32 = mc.n_routed_experts;
+        const ne: usize = @intCast(n_exp);
+        const draft_rwts = try self.allocator.alloc(f32, pairs);
+        defer self.allocator.free(draft_rwts);
+        try self.device.copyD2H(std.mem.sliceAsBytes(draft_rwts), self.scratch_arena.buf, self.scratch.rwts.offset);
+        const res_mask = try self.allocator.alloc(bool, ne);
+        defer self.allocator.free(res_mask);
+        for (0..ne) |ei| res_mask[ei] = ep0.isExpertResidentInVram(l, @intCast(ei));
+        const kept_n = try solospec_adapter.buildLossyBlockExpertUnion(
+            self.allocator,
+            self.host_rids[0..pairs],
+            draft_rwts,
+            m_tot,
+            top_k,
+            n_exp,
+            slot_budget,
+            res_mask,
+            self.host_uniq_eids,
+        );
+        if (kept_n > 0) {
+            for (0..w) |r| {
+                const rk = self.rankAt(r);
+                var ep_r = &(rk.w.expert_pager.?);
+                try self.device.copyH2D(rk.scratch_arena.buf, rk.scratch.rids.offset, std.mem.sliceAsBytes(self.host_rids[0..pairs]));
+                try self.device.copyH2D(rk.scratch_arena.buf, rk.scratch.rwts.offset, std.mem.sliceAsBytes(draft_rwts));
+                try ep_r.prepareLayerExpertsEx(l, self.host_uniq_eids[0..kept_n], rk.q, false);
+            }
+            return .all_resident;
+        }
     }
     return .need_sub_batches;
 }
@@ -6728,7 +6772,7 @@ fn finishLayerMoePostRouter(
     const H: u32 = mc.hidden_size;
     const HC: u32 = mc.hc_count;
     const inv_hc: f32 = 1.0 / @as(f32, @floatFromInt(HC));
-    const top_k: u32 = mc.activeMoeTopk();
+    const top_k: u32 = effectiveMoeTopk(self);
     const n_exp: u32 = mc.n_routed_experts;
     const num_layers = self.w.layers.len;
     const pairs: u32 = m_tot * top_k;
@@ -8137,6 +8181,28 @@ fn submitVerifyHeadAndFinish(
                 .pad = 0,
             };
             try self.device.submitKernelEx(rk0.q, rk0.k.solospec.carry_final, .{ m_tot, 1, 1 }, .{ 256, 1, 1 }, 0, std.mem.asBytes(&cf_args), null, q_pipe);
+        } else if (self.tp_group) |*tpg| {
+            const need_p2p_bytes = @as(usize, m_tot) * @as(usize, n_parts) * @as(usize, verify.solospec_carry_topk) * 8;
+            if (need_p2p_bytes <= tpg.max_bytes) {
+                for (0..w) |r| {
+                    const rk = self.rankAt(r);
+                    const tm_args = abi.Hix2SoloSpecCarryTpMergeArgs{
+                        .p2p_state_va = tpg.state_vas[r],
+                        .part_vals_va = verify.solospec_carry_part_vals_vas[r],
+                        .part_ids_va = verify.solospec_carry_part_ids_vas[r],
+                        .out_argmax_va = if (self.solospec_draft_active) verify.preds_vas[r] else 0,
+                        .out_ids_va = verify.solospec_carry_ids_vas[r],
+                        .out_wts_va = verify.solospec_carry_wts_vas[r],
+                        .m_tokens = m_tot,
+                        .num_parts = n_parts,
+                        .topk = verify.solospec_carry_topk,
+                        .vocab_offset = rk.w.sh.vocab_start,
+                        .n_blocks = 1,
+                        .pad = 0,
+                    };
+                    try self.device.submitKernelEx(rk.q, rk.k.solospec.carry_tp_merge, .{ 1, 1, 1 }, .{ 256, 1, 1 }, 0, std.mem.asBytes(&tm_args), null, q_pipe);
+                }
+            }
         }
         if (self.solospec_draft_active) {
             if (active_capture.*) {
@@ -9330,6 +9396,18 @@ test "canUseForwardGraph allows stochastic, c>=2, k=0 verify, mixed decode, and 
     vo_unbanked.num_banks = 0;
     try std.testing.expect(canUseForwardGraph(true, false, false, &c2_verify, vo_unbanked, 4));
     try std.testing.expect(canUseForwardGraph(true, false, false, &c9_verify, vo_unbanked, 4));
+
+    // SoloSpec verify/draft (verify_opt != null) allows S <= HIX2_SOLOSPEC_MAX_BLOCK (32) in AQL graphs;
+    // S > 32 and non-verify chunks > 8 remain ungraphed.
+    var tok16: [16]u32 = @splat(1);
+    var tok32: [32]u32 = @splat(1);
+    var tok33: [33]u32 = @splat(1);
+    const ss16 = [_]types.BatchSeqItem{.{ .sl = &sl_text, .tokens = &tok16, .pos_start = 10, .do_sample = false }};
+    const ss32 = [_]types.BatchSeqItem{.{ .sl = &sl_text, .tokens = &tok32, .pos_start = 10, .do_sample = false }};
+    const ss33 = [_]types.BatchSeqItem{.{ .sl = &sl_text, .tokens = &tok33, .pos_start = 10, .do_sample = false }};
+    try std.testing.expect(canUseForwardGraph(true, false, false, &ss16, vo_unbanked, 4));
+    try std.testing.expect(canUseForwardGraph(true, false, false, &ss32, vo_unbanked, 4));
+    try std.testing.expect(!canUseForwardGraph(true, false, false, &ss33, vo_unbanked, 4));
 
     // Chunk >8 tokens, qsa_ws, qsa_stage_active, or enable_graphs=false stay ungraphed
     const big_chunk = [_]types.BatchSeqItem{.{ .sl = &sl_text, .tokens = &tok9, .pos_start = 0, .do_sample = false }};

@@ -206,6 +206,7 @@ fn makeCommonServeOpts(
         .mtp_model_spec = cli.mtp_model_spec,
         .dflash2_model_spec = cli.dflash2_model_spec,
         .solospec_adapter_spec = cli.solospec_adapter_spec,
+        .solospec_lossy_topk = cli.solospec_lossy_topk,
         .serve_host = cli.serve_host,
         .serve_port = cli.serve_port,
         .run_test_server = cli.run_test_server,

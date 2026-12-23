@@ -867,9 +867,13 @@ test "emit matches repo hix2_arch_spec.h, src/gpu/arch_spec.zig, and dense_gemm.
         "hix2_solospec_lora_up_add_f16",
         "hix2_solospec_carry_part_f32",
         "hix2_solospec_carry_final_f32",
+        "hix2_solospec_carry_tp_merge_f32",
     }) |sym| {
         try std.testing.expect(std.mem.indexOf(u8, ss_src, sym) != null);
     }
+    try std.testing.expect(std.mem.indexOf(u8, ss_src, "active_world = local_only ? 1u : world") == null);
+    try std.testing.expect(std.mem.indexOf(u8, ss_src, "hix2_p2p_abort_ms(timeout_p, reinterpret_cast<G_PTR(uint64_t)>(ps->report_va)") != null);
+    try std.testing.expect(std.mem.indexOf(u8, ss_src, "hix2_g_atomic_store_sys_u64(report_p, hix2_p2p_ms_code(3u, rank, seq, 0ull, 2u))") != null);
 }
 
 test "quant-family pareto enumeration and scoring across gfx1030, gfx1100, and gfx1201" {

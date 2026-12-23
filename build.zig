@@ -311,10 +311,11 @@ fn buildAllHipModulesForArch(
 
     _ = buildHipHsacoModule(b, kir_exe, llvm_bin, rocm_path, gpu_arch, multi_arch, "kernels/hip/common/solospec_emit.hip", "solospec_kir", isa_audit_step, &.{
         .{ .name = "hix2_solospec_soft_embed_f16", .max_vgprs = "32", .forbid_insns = &.{"flat_load_|flat_store_"} },
-        .{ .name = "hix2_solospec_lora_down_f16", .max_vgprs = "48", .require_insns = &.{DOT2_F16}, .forbid_insns = &.{"flat_load_|flat_store_"} },
-        .{ .name = "hix2_solospec_lora_up_add_f16", .max_vgprs = "48", .require_insns = &.{DOT2_F16}, .forbid_insns = &.{"flat_load_|flat_store_"} },
+        .{ .name = "hix2_solospec_lora_down_f16", .max_vgprs = "48", .require_insns = &.{if (is_rdna3) WMMA_F16 else DOT2_F16}, .forbid_insns = &.{"flat_load_|flat_store_"} },
+        .{ .name = "hix2_solospec_lora_up_add_f16", .max_vgprs = "48", .require_insns = &.{if (is_rdna3) WMMA_F16 else DOT2_F16}, .forbid_insns = &.{"flat_load_|flat_store_"} },
         .{ .name = "hix2_solospec_carry_part_f32", .max_vgprs = "48", .forbid_insns = &.{"flat_load_|flat_store_"} },
         .{ .name = "hix2_solospec_carry_final_f32", .max_vgprs = "48", .forbid_insns = &.{"flat_load_|flat_store_"} },
+        .{ .name = "hix2_solospec_carry_tp_merge_f32", .max_vgprs = "48", .require_insns = &.{ if (is_rdna3) "buffer_gl0_inv" else "s_dcache_inv", "s_sleep" }, .forbid_insns = &.{"flat_load_|flat_store_"} },
     });
 
     _ = buildHipHsacoModule(b, kir_exe, llvm_bin, rocm_path, gpu_arch, multi_arch, "kernels/hip/quant/hi2_gemv.hip", "hi2_gemv", isa_audit_step, &.{

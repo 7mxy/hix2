@@ -189,6 +189,7 @@ pub const Qwen4EngineConfig = struct {
     dflash2_model_path: ?[]const u8 = null,
     solospec_adapter_path: ?[]const u8 = null,
     solospec_mask_token_id: ?u32 = null,
+    solospec_lossy_topk: u32 = 0,
     // weightle.ss GLP (spec_version = 3) steering configuration
     steer_file: ?[]const u8 = null,
     steer_alpha: ?f32 = null,
@@ -629,6 +630,7 @@ pub const SoloSpecKernels = struct {
     lora_up_add: hal.KernelDesc,
     carry_part: hal.KernelDesc,
     carry_final: hal.KernelDesc,
+    carry_tp_merge: hal.KernelDesc,
 };
 
 pub fn loadQwen4KernelsForDev(
@@ -1032,6 +1034,7 @@ pub fn loadQwen4KernelsForDevEx(
             .lora_up_add = if (solospec_mod) |sm| try device.getKernel(sm, "hix2_solospec_lora_up_add_f16") else zero_kern,
             .carry_part = if (solospec_mod) |sm| try device.getKernel(sm, "hix2_solospec_carry_part_f32") else zero_kern,
             .carry_final = if (solospec_mod) |sm| try device.getKernel(sm, "hix2_solospec_carry_final_f32") else zero_kern,
+            .carry_tp_merge = if (solospec_mod) |sm| try device.getKernel(sm, "hix2_solospec_carry_tp_merge_f32") else zero_kern,
         },
         .glp = glp_kernels,
         .ggml = ggml_kernels,

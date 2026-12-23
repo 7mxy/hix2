@@ -87,6 +87,7 @@ pub const CliConfig = struct {
     mtp_model_spec: ?[]const u8 = null,
     dflash2_model_spec: ?[]const u8 = null,
     solospec_adapter_spec: ?[]const u8 = null,
+    solospec_lossy_topk: u32 = 0,
     prof_mode: prof_mod.ProfMode = .off,
     // Opt-in default (.off) guarantees zero allocation, disk I/O, or probe overhead
     // unless enabled via --autotune <calibrate|bandit> or HIX2_AUTOTUNE.
@@ -283,31 +284,31 @@ pub const AUTOTUNE_HELP_LINES: []const u8 =
 fn isKnownOption(s: []const u8) bool {
     const sp = splitFlagEq(s);
     const known = [_][]const u8{
-        "-h",                          "--help",              "--model",
-        "--revision",                  "--cache-dir",         "--hf-token",
-        "--offline",                   "--tokenizer",         "--gpus",
-        "--arch",                      "--backend",           "--cpu-isa",
-        "--cpu-threads",               "--hsaco-dir",         "--sdma",
-        "--no-sdma",                   "--p2p",               "--wmma",
-        "--no-wmma",                   "--host",              "--port",
-        "--served-model-name",         "--port",              "--served-model-name",
-        "--max-seq-len",               "--max-active-seqs",   "--kv-cache",
-        "--moe-act",                   "--kv-resident",       "--kv-host-tokens",
-        "--gpu-memory-utilization",    "--ram-budget-mb",     "--moe-offload-pct",
-        "--spill-dir",                 "--speculator",        "--mtp-steps",
-        "--no-vision",                 "--spotlight",         "--spotlight-head",
-        "--allow-no-engram",           "--mtp-model",         "--dflash2-model",
-        "--solospec-adapter",          "--prune-safetensors", "--iters",
-        "--ref",                       "--prefill-len",       "--prefill-chunk",
-        "--golden-dir",                "--vision-golden-dir", "--video-golden-dir",
-        "--audio-golden-dir",          "--speech-golden-dir", "--profile",
-        "--autotune",                  "--tune-cache-dir",    "--base",
-        "--quant",                     "--text",              "--max-tokens",
-        "--out",                       "--target-bpw",        "--activation",
-        "--gate-tier",                 "--bootstrap",         "--min-tokens",
-        "--steer-file",                "--steer-alpha",       "--steer-layers",
-        "--steer-allow-hook-mismatch", "--host-embed",        "--no-host-embed",
-        "--moe-topk",                  "--moe-token-alpha",
+        "-h",                       "--help",                      "--model",
+        "--revision",               "--cache-dir",                 "--hf-token",
+        "--offline",                "--tokenizer",                 "--gpus",
+        "--arch",                   "--backend",                   "--cpu-isa",
+        "--cpu-threads",            "--hsaco-dir",                 "--sdma",
+        "--no-sdma",                "--p2p",                       "--wmma",
+        "--no-wmma",                "--host",                      "--port",
+        "--served-model-name",      "--port",                      "--served-model-name",
+        "--max-seq-len",            "--max-active-seqs",           "--kv-cache",
+        "--moe-act",                "--kv-resident",               "--kv-host-tokens",
+        "--gpu-memory-utilization", "--ram-budget-mb",             "--moe-offload-pct",
+        "--spill-dir",              "--speculator",                "--mtp-steps",
+        "--no-vision",              "--spotlight",                 "--spotlight-head",
+        "--allow-no-engram",        "--mtp-model",                 "--dflash2-model",
+        "--solospec-adapter",       "--solospec-lossy-topk",       "--prune-safetensors",
+        "--iters",                  "--ref",                       "--prefill-len",
+        "--prefill-chunk",          "--golden-dir",                "--vision-golden-dir",
+        "--video-golden-dir",       "--audio-golden-dir",          "--speech-golden-dir",
+        "--profile",                "--autotune",                  "--tune-cache-dir",
+        "--base",                   "--quant",                     "--text",
+        "--max-tokens",             "--out",                       "--target-bpw",
+        "--activation",             "--gate-tier",                 "--bootstrap",
+        "--min-tokens",             "--steer-file",                "--steer-alpha",
+        "--steer-layers",           "--steer-allow-hook-mismatch", "--host-embed",
+        "--no-host-embed",          "--moe-topk",                  "--moe-token-alpha",
     };
     for (known) |opt| {
         if (std.mem.eql(u8, sp.flag, opt)) return true;
@@ -666,6 +667,8 @@ fn parseServeOption(c: *CliConfig, arg: []const u8, arg_it: anytype, out: anytyp
         c.dflash2_model_spec = try takeOptionValue(sp.flag, sp.eq_val, arg_it, out);
     } else if (std.mem.eql(u8, sp.flag, "--solospec-adapter")) {
         c.solospec_adapter_spec = try takeOptionValue(sp.flag, sp.eq_val, arg_it, out);
+    } else if (std.mem.eql(u8, sp.flag, "--solospec-lossy-topk")) {
+        c.solospec_lossy_topk = try parseIntRange(u32, try takeOptionValue(sp.flag, sp.eq_val, arg_it, out), 0, 64);
     } else if (std.mem.eql(u8, sp.flag, "--profile")) {
         const pm_s = try takeOptionValue(sp.flag, sp.eq_val, arg_it, out);
         c.prof_mode = prof_mod.parseProfModeStr(pm_s) orelse {
@@ -1049,6 +1052,7 @@ pub fn printUsage(cmd: Command, out: anytype) !void {
             \\  --dflash2-model <dir|file>        Companion DFlash2 draft model (safetensors file or dir)
             \\  --host-embed / --no-host-embed    Keep embeddings in host RAM vs VRAM (Muse-Glimmer / Qwen4 / Inkling-2)
             \\  --solospec-adapter <dir>          NVIDIA SoloSpec LoRA adapter bundle dir (NVlabs/SoloSpec)
+            \\  --solospec-lossy-topk <u32>       Cap active MoE experts during SoloSpec Pass 1 draft (0 = full top_k; Pass 2 always exact)
             \\  --profile <off|step|phase|full>   Opt-in eBPF/AQL profiler + /debug/profile (default: off)
         ++ "\n" ++ AUTOTUNE_HELP_LINES ++
             \\
@@ -1825,11 +1829,12 @@ test "applyArgs supports --speculator and --mtp-model and rejects invalid values
     }
     {
         var c = CliConfig{};
-        const argv = [_][]const u8{ "serve", "/tmp/q4.hix2pack", "--speculator=solospec", "--solospec-adapter", "/tmp/solospec_dir" };
+        const argv = [_][]const u8{ "serve", "/tmp/q4.hix2pack", "--speculator=solospec", "--solospec-adapter", "/tmp/solospec_dir", "--solospec-lossy-topk", "4" };
         var it = SliceArgIter{ .items = &argv };
         try applyArgs(&c, &it, &disc.writer);
         try std.testing.expectEqual(spec.SpeculatorMode.solospec, c.speculator_mode);
         try std.testing.expectEqualStrings("/tmp/solospec_dir", c.solospec_adapter_spec.?);
+        try std.testing.expectEqual(@as(u32, 4), c.solospec_lossy_topk);
     }
     {
         var c = CliConfig{};

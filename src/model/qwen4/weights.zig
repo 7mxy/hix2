@@ -539,6 +539,7 @@ pub fn addSoloSpecVramEstimate(
     const desc_alloc_bytes = @max(@as(usize, 256), max_snap_descs * @sizeOf(abi.Hix2BatchCopyDesc));
 
     var r_est: u32 = 16;
+    var block_cap_est: usize = solospec_adapter.MAX_SOLOSPEC_BLOCK;
     var lora_vram: usize = 4096;
     var used_meta = false;
     if (adapter_spec) |dir| {
@@ -546,6 +547,7 @@ pub fn addSoloSpecVramEstimate(
             var meta = meta_val;
             defer meta.deinit();
             r_est = meta.cfg.r;
+            block_cap_est = @max(@as(usize, 2), @min(@as(usize, meta.cfg.block_size), solospec_adapter.MAX_SOLOSPEC_BLOCK));
             const num_layers: u32 = mc.num_hidden_layers;
             for (meta.pairs) |p| {
                 if (p.layer_idx >= num_layers) continue;
@@ -576,7 +578,8 @@ pub fn addSoloSpecVramEstimate(
         lora_vram += counts.qsa * qsa_lora + counts.gdn * gdn_lora;
     }
 
-    const runtime_scratch = solospec_adapter.computeSoloSpecRuntimeScratchBytes(
+    const runtime_scratch = solospec_adapter.computeSoloSpecRuntimeScratchBytesForBlock(
+        block_cap_est,
         r_est,
         H,
         @intCast(sh.vocab_local),
@@ -655,6 +658,37 @@ test "computeMtpVramExtra scales per_slot_bytes with context length" {
     try addSoloSpecVramEstimate(std.testing.allocator, std.testing.io, &est_ss, &mc40, 1, null);
     try std.testing.expect(est_ss.weights_bytes > w_before);
     try std.testing.expect(est_ss.scratch_bytes > s_before + 64 * 1024 * 1024);
+
+    // Preflight scratch estimate must follow adapter metadata block_size (8 vs 32 fallback).
+    var tmp_ss = std.testing.tmpDir(.{});
+    defer tmp_ss.cleanup();
+    const io = std.testing.io;
+    try tmp_ss.dir.writeFile(io, .{
+        .sub_path = "adapter_config.json",
+        .data = "{\"peft_type\":\"LORA\",\"r\":16,\"lora_alpha\":32,\"block_size\":8}",
+    });
+    const st_hdr = try std.fmt.allocPrint(
+        std.testing.allocator,
+        "{{\"model.layers.3.self_attn.q_proj.lora_A.weight\":{{\"dtype\":\"F16\",\"shape\":[16,{d}],\"data_offsets\":[0,0]}},\"model.layers.3.self_attn.q_proj.lora_B.weight\":{{\"dtype\":\"F16\",\"shape\":[{d},16],\"data_offsets\":[0,0]}}}}",
+        .{ mc40.hidden_size, mc40.hidden_size },
+    );
+    defer std.testing.allocator.free(st_hdr);
+    var st_buf: std.ArrayList(u8) = .empty;
+    defer st_buf.deinit(std.testing.allocator);
+    var hdr_len_le: [8]u8 = undefined;
+    std.mem.writeInt(u64, &hdr_len_le, @intCast(st_hdr.len), .little);
+    try st_buf.appendSlice(std.testing.allocator, &hdr_len_le);
+    try st_buf.appendSlice(std.testing.allocator, st_hdr);
+    try tmp_ss.dir.writeFile(io, .{ .sub_path = "adapter_model.safetensors", .data = st_buf.items });
+    var tmp_buf: [std.fs.max_path_bytes]u8 = undefined;
+    const tmp_len = try tmp_ss.dir.realPath(io, &tmp_buf);
+    var est_ss_b8 = try estimateServingVramFromConfig(&mc40, 19_000_000_000, 131072, 768, .int8_per32, 1, false);
+    try addSoloSpecVramEstimate(std.testing.allocator, io, &est_ss_b8, &mc40, 1, tmp_buf[0..tmp_len]);
+    const sh1 = try types.Qwen4ShardingPlan.init(&mc40, 1, 0);
+    const saved_bytes = solospec_adapter.computeSoloSpecRuntimeScratchBytesForBlock(32, 16, mc40.hidden_size, @intCast(sh1.vocab_local), 0, 0) -
+        solospec_adapter.computeSoloSpecRuntimeScratchBytesForBlock(8, 16, mc40.hidden_size, @intCast(sh1.vocab_local), 0, 0);
+    try std.testing.expectEqual(est_ss.scratch_bytes - @as(u64, saved_bytes), est_ss_b8.scratch_bytes);
+    try std.testing.expect(est_ss_b8.scratch_bytes < est_ss.scratch_bytes);
     // Optional snapshots must not be folded into required scratch_bytes
     try std.testing.expect(est_no_mtp.scratch_bytes < 700 * 1024 * 1024);
     // MTP 3 rollback banks (~185 MiB) must be reflected above non-MTP scratch

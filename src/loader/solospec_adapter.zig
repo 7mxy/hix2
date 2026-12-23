@@ -5,11 +5,186 @@ const std = @import("std");
 const builtin = @import("builtin");
 const st = @import("safetensors.zig");
 
-pub const MAX_SOLOSPEC_BLOCK: u32 = 8;
+pub const MAX_SOLOSPEC_BLOCK: u32 = 32;
 pub const DEFAULT_SOLOSPEC_BLOCK: u32 = 8;
+pub const LONG_CTX_CLAMP_THRESHOLD: usize = 131_072;
+pub const LONG_CTX_MAX_BLOCK: u32 = 16;
+pub const OFFLOAD_MAX_BLOCK: u32 = 8;
+pub const MIN_SNAP_BANKS: usize = 4;
+pub const MAX_SNAP_BANKS: usize = 8;
 pub const DEFAULT_CARRY_TOPK: u32 = 8;
 pub const CARRY_PARTS: usize = 64;
 pub const CARRY_TOPK: usize = 8;
+
+/// Resolve effective draft MoE active top-k (0 or >= full_topk keeps exact full routing).
+pub fn effectiveDraftMoeTopk(full_topk: u32, lossy_topk: u32) u32 {
+    if (lossy_topk > 0 and lossy_topk < full_topk) return lossy_topk;
+    return full_topk;
+}
+
+/// Auto-clamp SoloSpec block size for context length, MoE offload, slot capacity, and remaining room.
+pub fn clampBlockSize(
+    cfg_block: u32,
+    max_room: usize,
+    max_chunk: usize,
+    ctx_len: usize,
+    has_expert_pager: bool,
+    min_vram_slots: usize,
+    active_moe_topk: u32,
+    lossy_topk: u32,
+) usize {
+    var block_w: usize = @min(@as(usize, cfg_block), @as(usize, MAX_SOLOSPEC_BLOCK));
+    if (ctx_len >= LONG_CTX_CLAMP_THRESHOLD) {
+        block_w = @min(block_w, @as(usize, LONG_CTX_MAX_BLOCK));
+    }
+    if (has_expert_pager) {
+        block_w = @min(block_w, @as(usize, OFFLOAD_MAX_BLOCK));
+        const eff_topk: usize = @max(@as(usize, 1), @as(usize, effectiveDraftMoeTopk(active_moe_topk, lossy_topk)));
+        block_w = @min(block_w, min_vram_slots / eff_topk);
+    }
+    block_w = @min(block_w, @min(max_room, max_chunk));
+    return block_w;
+}
+
+/// Stride-banked snapshot schedule: maps up to 32-token blocks onto 4..8 GDN/PLE/ring snapshot pools
+/// with bounded remainder replay (0..3 tokens when max_banks == 8 and block_w <= 32).
+pub const StrideBankSchedule = struct {
+    block_w: usize,
+    num_banks: usize,
+    stride: usize,
+
+    pub fn plan(block_w: usize, min_banks: usize, max_banks: usize) StrideBankSchedule {
+        const eff_max: usize = @max(@as(usize, 1), max_banks);
+        const eff_min: usize = @max(@as(usize, 1), @min(min_banks, eff_max));
+        if (block_w <= 1) {
+            return .{ .block_w = block_w, .num_banks = 1, .stride = 1 };
+        }
+        const stride: usize = @max(@as(usize, 1), (block_w + eff_max - 1) / eff_max);
+        const needed: usize = (block_w + stride - 1) / stride;
+        const num_banks: usize = @min(eff_max, @max(@min(eff_min, block_w), needed));
+        return .{ .block_w = block_w, .num_banks = num_banks, .stride = stride };
+    }
+
+    pub fn bankIndexForCommit(self: StrideBankSchedule, commit_n: usize) usize {
+        if (self.num_banks <= 1 or self.stride == 0) return 0;
+        return @min(self.num_banks - 1, commit_n / self.stride);
+    }
+
+    pub fn bankPosOffset(self: StrideBankSchedule, bank_idx: usize) usize {
+        const clamped = @min(bank_idx, self.num_banks -| 1);
+        return clamped * self.stride;
+    }
+
+    pub fn replayLen(self: StrideBankSchedule, commit_n: usize) usize {
+        const b = self.bankIndexForCommit(commit_n);
+        return commit_n -| self.bankPosOffset(b);
+    }
+
+    /// Return the deepest populated bank index (bitmask `valid_mask`) at or before `commit_n`.
+    pub fn bestValidBankForCommit(self: StrideBankSchedule, commit_n: usize, valid_mask: u64) usize {
+        var best: usize = 0;
+        const limit = @min(self.num_banks, @as(usize, 64));
+        for (0..limit) |bi| {
+            if ((valid_mask & (@as(u64, 1) << @intCast(bi))) == 0) continue;
+            if (self.bankPosOffset(bi) <= commit_n) best = bi;
+        }
+        return best;
+    }
+};
+
+/// Build a capped block-shared expert union across all `[m_tokens, top_k]` draft routing slots.
+/// Ranks experts by (resident bonus + occurrence count + total routing weight, tie-break low eid),
+/// rewrites `rids`/`rwts` in-place so every slot references only kept experts in `out_uniq[0..kept]`,
+/// and renormalizes surviving weights per token.
+pub fn buildLossyBlockExpertUnion(
+    allocator: std.mem.Allocator,
+    rids: []u32,
+    rwts: []f32,
+    m_tokens: usize,
+    top_k: usize,
+    n_experts: u32,
+    slot_budget: usize,
+    resident_mask: ?[]const bool,
+    out_uniq: []u32,
+) !usize {
+    const pairs = m_tokens * top_k;
+    if (pairs == 0 or n_experts == 0 or slot_budget == 0 or out_uniq.len == 0) return 0;
+    if (rids.len < pairs or rwts.len < pairs) return error.InvalidShape;
+
+    const ne: usize = @intCast(n_experts);
+    const counts = try allocator.alloc(u32, ne);
+    defer allocator.free(counts);
+    @memset(counts, 0);
+    const wt_sums = try allocator.alloc(f32, ne);
+    defer allocator.free(wt_sums);
+    @memset(wt_sums, 0.0);
+
+    for (0..pairs) |pi| {
+        const eid = rids[pi];
+        if (eid < n_experts) {
+            counts[eid] += 1;
+            wt_sums[eid] += @max(@as(f32, 0.0), rwts[pi]);
+        }
+    }
+
+    const Cand = struct { eid: u32, resident: bool, count: u32, wt: f32 };
+    var cands: std.ArrayList(Cand) = .empty;
+    defer cands.deinit(allocator);
+    for (0..ne) |ei| {
+        if (counts[ei] == 0) continue;
+        const is_res = if (resident_mask) |rm| (ei < rm.len and rm[ei]) else false;
+        try cands.append(allocator, .{
+            .eid = @intCast(ei),
+            .resident = is_res,
+            .count = counts[ei],
+            .wt = wt_sums[ei],
+        });
+    }
+    if (cands.items.len == 0) return 0;
+
+    std.sort.block(Cand, cands.items, {}, struct {
+        fn lessThan(_: void, a: Cand, b: Cand) bool {
+            if (a.resident != b.resident) return a.resident;
+            if (a.count != b.count) return a.count > b.count;
+            if (a.wt != b.wt) return a.wt > b.wt;
+            return a.eid < b.eid;
+        }
+    }.lessThan);
+
+    const cap = @min(cands.items.len, @min(slot_budget, out_uniq.len));
+    const kept = try allocator.alloc(bool, ne);
+    defer allocator.free(kept);
+    @memset(kept, false);
+    for (0..cap) |ci| {
+        out_uniq[ci] = cands.items[ci].eid;
+        kept[cands.items[ci].eid] = true;
+    }
+
+    const fallback_eid = out_uniq[0];
+    for (0..m_tokens) |t| {
+        const base = t * top_k;
+        var orig_sum: f32 = 0.0;
+        var kept_sum: f32 = 0.0;
+        for (0..top_k) |k| {
+            const w = @max(@as(f32, 0.0), rwts[base + k]);
+            orig_sum += w;
+            const eid = rids[base + k];
+            if (eid < n_experts and kept[eid]) {
+                kept_sum += w;
+            } else {
+                rids[base + k] = fallback_eid;
+                rwts[base + k] = 0.0;
+            }
+        }
+        if (kept_sum > 0.0 and orig_sum > 0.0) {
+            const scale = orig_sum / kept_sum;
+            for (0..top_k) |k| {
+                rwts[base + k] *= scale;
+            }
+        }
+    }
+    return cap;
+}
 
 pub const ProjectionKind = enum(u8) {
     q_proj = 0,
@@ -379,7 +554,7 @@ fn ingestSafetensorsFile(
         const rows = std.math.cast(u32, tm.shape[0]) orelse return error.InvalidLoraTensorShape;
         const cols = std.math.cast(u32, tm.shape[1]) orelse return error.InvalidLoraTensorShape;
 
-        const key: u64 = (@as(u64, pk.layer_idx) << 8) | @intFromEnum(pk.proj);
+        const key: u64 = (@as(u64, pk.layer_idx) << 8) | @backingInt(pk.proj);
         const gop = try map.getOrPut(key);
         if (!gop.found_existing) {
             gop.value_ptr.* = .{
@@ -465,7 +640,7 @@ fn finalizePendingMap(
     std.sort.block(LoraMatrixPairHost, pairs, {}, struct {
         fn lessThan(_: void, lhs: LoraMatrixPairHost, rhs: LoraMatrixPairHost) bool {
             if (lhs.layer_idx != rhs.layer_idx) return lhs.layer_idx < rhs.layer_idx;
-            return @intFromEnum(lhs.proj) < @intFromEnum(rhs.proj);
+            return @backingInt(lhs.proj) < @backingInt(rhs.proj);
         }
     }.lessThan);
 
@@ -558,7 +733,7 @@ fn readSafetensorsHeaderPairs(
         const cols = jsonU32(shape_arr.items[1]) orelse return error.InvalidSafetensors;
         if (rows == 0 or cols == 0) return error.InvalidLoraTensorShape;
 
-        const key: u64 = (@as(u64, pk.layer_idx) << 8) | @intFromEnum(pk.proj);
+        const key: u64 = (@as(u64, pk.layer_idx) << 8) | @backingInt(pk.proj);
         const gop = try map.getOrPut(key);
         if (!gop.found_existing) {
             gop.value_ptr.* = .{
@@ -719,7 +894,33 @@ pub fn slicedLoraDims(
     };
 }
 
-/// Compute per-rank runtime scratch + snapshot pool VRAM bytes for SoloSpec.
+/// Compute per-rank runtime scratch + snapshot pool VRAM bytes for SoloSpec sized to `max_block`.
+pub fn computeSoloSpecRuntimeScratchBytesForBlock(
+    max_block: usize,
+    r: u32,
+    H: u32,
+    v_loc: usize,
+    fixed_snap_stride: usize,
+    snap_pool_count: usize,
+) usize {
+    const blk: usize = @max(@as(usize, 2), @min(max_block, @as(usize, MAX_SOLOSPEC_BLOCK)));
+    const sz_mid = blk * @as(usize, r) * 2 + 256;
+    const sz_in_ids = blk * CARRY_TOPK * 4 + 256;
+    const sz_in_wts = blk * CARRY_TOPK * 4 + 256;
+    const sz_vfh = blk * @as(usize, H) * 2 + 256;
+    const sz_logits = blk * v_loc * 4 + 256;
+    const sz_preds = blk * 4 + 256;
+    const sz_argmax = blk * 64 * 4 + 256;
+    const sz_cpart = blk * CARRY_PARTS * CARRY_TOPK * 4 + 256;
+    const sz_cvec = blk * CARRY_TOPK * 4 + 256;
+    const total_snap = snap_pool_count * (@max(fixed_snap_stride, 256) + 256);
+    return sz_mid + sz_in_ids + sz_in_wts +
+        sz_vfh + 2 * sz_logits + 4 * sz_preds + 2 * sz_argmax +
+        2 * sz_cpart + 2 * sz_cvec + total_snap + 64 * 1024;
+}
+
+/// Conservative per-rank runtime scratch + snapshot pool VRAM estimate sized for MAX_SOLOSPEC_BLOCK.
+/// Callers with adapter metadata should prefer computeSoloSpecRuntimeScratchBytesForBlock(meta.cfg.block_size, ...).
 pub fn computeSoloSpecRuntimeScratchBytes(
     r: u32,
     H: u32,
@@ -727,19 +928,14 @@ pub fn computeSoloSpecRuntimeScratchBytes(
     fixed_snap_stride: usize,
     snap_pool_count: usize,
 ) usize {
-    const sz_mid = MAX_SOLOSPEC_BLOCK * @as(usize, r) * 2 + 256;
-    const sz_in_ids = MAX_SOLOSPEC_BLOCK * CARRY_TOPK * 4 + 256;
-    const sz_in_wts = MAX_SOLOSPEC_BLOCK * CARRY_TOPK * 4 + 256;
-    const sz_vfh = MAX_SOLOSPEC_BLOCK * @as(usize, H) * 2 + 256;
-    const sz_logits = MAX_SOLOSPEC_BLOCK * v_loc * 4 + 256;
-    const sz_preds = MAX_SOLOSPEC_BLOCK * 4 + 256;
-    const sz_argmax = MAX_SOLOSPEC_BLOCK * 64 * 4 + 256;
-    const sz_cpart = MAX_SOLOSPEC_BLOCK * CARRY_PARTS * CARRY_TOPK * 4 + 256;
-    const sz_cvec = MAX_SOLOSPEC_BLOCK * CARRY_TOPK * 4 + 256;
-    const total_snap = snap_pool_count * (@max(fixed_snap_stride, 256) + 256);
-    return sz_mid + sz_in_ids + sz_in_wts +
-        sz_vfh + 2 * sz_logits + 4 * sz_preds + 2 * sz_argmax +
-        2 * sz_cpart + 2 * sz_cvec + total_snap + 64 * 1024;
+    return computeSoloSpecRuntimeScratchBytesForBlock(
+        MAX_SOLOSPEC_BLOCK,
+        r,
+        H,
+        v_loc,
+        fixed_snap_stride,
+        snap_pool_count,
+    );
 }
 
 /// Load a complete SoloSpec LoRA adapter bundle from a local adapter directory.
@@ -1003,9 +1199,14 @@ test "parseAdapterConfigJson validates LORA, scaling, DoRA rejection, and option
     );
     try std.testing.expectEqual(@as(u32, 128), cfg.r);
     try std.testing.expectApproxEqAbs(@as(f32, 2.0), cfg.scaling, 1e-6);
-    try std.testing.expectEqual(@as(u32, MAX_SOLOSPEC_BLOCK), cfg.block_size);
+    try std.testing.expectEqual(@as(u32, 16), cfg.block_size);
     try std.testing.expectEqual(@as(?u32, 248077), cfg.mask_token_id);
     try std.testing.expect(cfg.lora_off_at_seed);
+
+    const clamped_hi = try parseAdapterConfigJson(alloc,
+        \\{"peft_type": "LORA", "r": 16, "lora_alpha": 32, "block_size": 64}
+    );
+    try std.testing.expectEqual(MAX_SOLOSPEC_BLOCK, clamped_hi.block_size);
 
     try std.testing.expectError(error.UnsupportedSoloSpecDora, parseAdapterConfigJson(alloc,
         \\{"peft_type": "LORA", "r": 64, "lora_alpha": 128, "use_dora": true}
@@ -1106,8 +1307,8 @@ test "SoloSpec prediction carry extraction, shift, and TP candidate merge" {
     var wts: [MAX_SOLOSPEC_BLOCK * CARRY_TOPK]f32 = @splat(0.0);
 
     const logits = [_]f32{
-        0.1, 1.0, 3.0, -1.0, 99.0, 2.0,
-        4.0, -2.0, 0.0, 4.0, 50.0, -5.0,
+        0.1, 1.0,  3.0, -1.0, 99.0, 2.0,
+        4.0, -2.0, 0.0, 4.0,  50.0, -5.0,
     };
     extractCarryFromLogitsHost(&logits, 2, 6, 0.0, 4, 3, &ids, &wts);
     try std.testing.expectEqual(@as(u32, 2), ids[0]);
@@ -1186,4 +1387,98 @@ test "loadSafetensorsFromSlice rejects empty bundles and duplicate projections" 
     @memcpy(dup_buf[8 .. 8 + dup_hdr.len], dup_hdr);
     @memset(dup_buf[8 + dup_hdr.len ..], 0);
     try std.testing.expectError(error.DuplicateLoraMatrix, loadSafetensorsFromSlice(alloc, cfg, &.{ dup_buf, dup_buf }));
+}
+
+test "SoloSpec clampBlockSize, StrideBankSchedule, lossy MoE union, and TP=4 carry merge" {
+    const alloc = std.testing.allocator;
+
+    // Auto-clamp: 32 -> 16 at ctx >= 128K, 32 -> 8 under MoE offload, respects slot/lossy_topk budget.
+    try std.testing.expectEqual(@as(usize, 32), clampBlockSize(32, 64, 512, 65_536, false, 0, 8, 0));
+    try std.testing.expectEqual(@as(usize, 16), clampBlockSize(32, 64, 512, 131_072, false, 0, 8, 0));
+    try std.testing.expectEqual(@as(usize, 16), clampBlockSize(32, 64, 512, 262_144, false, 0, 8, 0));
+    try std.testing.expectEqual(@as(usize, 8), clampBlockSize(32, 64, 512, 65_536, true, 64, 8, 0));
+    try std.testing.expectEqual(@as(usize, 4), clampBlockSize(32, 64, 512, 65_536, true, 32, 8, 0));
+    try std.testing.expectEqual(@as(usize, 8), clampBlockSize(32, 64, 512, 65_536, true, 32, 8, 4));
+    try std.testing.expectEqual(@as(usize, 6), clampBlockSize(32, 6, 512, 65_536, false, 0, 8, 0));
+    try std.testing.expectEqual(@as(u32, 4), effectiveDraftMoeTopk(8, 4));
+    try std.testing.expectEqual(@as(u32, 8), effectiveDraftMoeTopk(8, 0));
+    try std.testing.expectEqual(@as(u32, 8), effectiveDraftMoeTopk(8, 12));
+
+    // Stride-banked snapshots: 4..8 banks, 0..3 remainder replay at block_w <= 32.
+    const s8 = StrideBankSchedule.plan(8, MIN_SNAP_BANKS, MAX_SNAP_BANKS);
+    try std.testing.expectEqual(@as(usize, 8), s8.num_banks);
+    try std.testing.expectEqual(@as(usize, 1), s8.stride);
+    for (0..8) |c| try std.testing.expectEqual(@as(usize, 0), s8.replayLen(c));
+
+    const s16 = StrideBankSchedule.plan(16, MIN_SNAP_BANKS, MAX_SNAP_BANKS);
+    try std.testing.expectEqual(@as(usize, 8), s16.num_banks);
+    try std.testing.expectEqual(@as(usize, 2), s16.stride);
+    try std.testing.expectEqual(@as(usize, 7), s16.bankIndexForCommit(15));
+    try std.testing.expectEqual(@as(usize, 1), s16.replayLen(15));
+
+    const s32 = StrideBankSchedule.plan(32, MIN_SNAP_BANKS, MAX_SNAP_BANKS);
+    try std.testing.expectEqual(@as(usize, 8), s32.num_banks);
+    try std.testing.expectEqual(@as(usize, 4), s32.stride);
+    for (0..32) |c| {
+        const rep = s32.replayLen(c);
+        try std.testing.expect(rep <= 3);
+        try std.testing.expectEqual(c, s32.bankPosOffset(s32.bankIndexForCommit(c)) + rep);
+    }
+    try std.testing.expectEqual(@as(usize, 0), s32.bestValidBankForCommit(19, 1));
+    try std.testing.expectEqual(@as(usize, 2), s32.bestValidBankForCommit(11, 0b0000_0101));
+    try std.testing.expectEqual(@as(usize, 4), s32.bestValidBankForCommit(19, 0b0001_0001));
+
+    // Lossy block-shared expert union prefers resident & frequent experts, caps to slot_budget, renormalizes weights.
+    var rids = [_]u32{ 1, 2, 1, 3, 4, 5 };
+    var rwts = [_]f32{ 0.6, 0.4, 0.5, 0.5, 0.7, 0.3 };
+    var resident = [_]bool{ false, false, false, true, false, false }; // expert 3 is resident
+    var uniq: [4]u32 = undefined;
+    const kept_n = try buildLossyBlockExpertUnion(alloc, &rids, &rwts, 3, 2, 6, 2, &resident, &uniq);
+    try std.testing.expectEqual(@as(usize, 2), kept_n);
+    try std.testing.expectEqual(@as(u32, 3), uniq[0]); // resident first
+    try std.testing.expectEqual(@as(u32, 1), uniq[1]); // most frequent non-resident next
+    for (rids) |rid| try std.testing.expect(rid == 3 or rid == 1);
+    try std.testing.expectApproxEqAbs(@as(f32, 1.0), rwts[0] + rwts[1], 1e-5);
+    try std.testing.expectApproxEqAbs(@as(f32, 1.0), rwts[2] + rwts[3], 1e-5);
+    try std.testing.expectApproxEqAbs(@as(f32, 0.0), rwts[4] + rwts[5], 1e-5);
+
+    // TP=4 carry merge across m_tokens = 16 with tie-break and sentinel 0xFFFFFFFF handling.
+    const w: usize = 4;
+    const m_toks: usize = 16;
+    const tk: usize = 4;
+    const rc = CARRY_PARTS * tk;
+    const pv = try alloc.alloc(f32, w * m_toks * rc);
+    defer alloc.free(pv);
+    const pi = try alloc.alloc(u32, w * m_toks * rc);
+    defer alloc.free(pi);
+    @memset(pv, -1.0e30);
+    @memset(pi, std.math.maxInt(u32));
+    for (0..m_toks) |t| {
+        // Tie at value 5.0 between rank 2 gid=205 and rank 1 gid=102 -> gid 102 must win.
+        pv[(1 * m_toks + t) * rc + 0] = 5.0;
+        pi[(1 * m_toks + t) * rc + 0] = 2;
+        pv[(2 * m_toks + t) * rc + 0] = 5.0;
+        pi[(2 * m_toks + t) * rc + 0] = 5;
+        // Duplicate of gid 102 must be suppressed.
+        pv[(1 * m_toks + t) * rc + 1] = 5.0;
+        pi[(1 * m_toks + t) * rc + 1] = 2;
+        pv[(3 * m_toks + t) * rc + 0] = 4.0;
+        pi[(3 * m_toks + t) * rc + 0] = 9;
+        pv[(0 * m_toks + t) * rc + 0] = 3.0;
+        pi[(0 * m_toks + t) * rc + 0] = @intCast(t);
+    }
+    var am: [MAX_SOLOSPEC_BLOCK]u32 = @splat(0);
+    var cids: [MAX_SOLOSPEC_BLOCK * CARRY_TOPK]u32 = @splat(0);
+    var cwts: [MAX_SOLOSPEC_BLOCK * CARRY_TOPK]f32 = @splat(0.0);
+    mergePartCandidatesHost(w, m_toks, tk, &.{ 0, 100, 200, 300 }, pv, pi, &am, &cids, &cwts);
+    for (0..m_toks) |t| {
+        try std.testing.expectEqual(@as(u32, 102), am[t]);
+        try std.testing.expectEqual(@as(u32, 102), cids[t * CARRY_TOPK + 0]);
+        try std.testing.expectEqual(@as(u32, 205), cids[t * CARRY_TOPK + 1]);
+        try std.testing.expectEqual(@as(u32, 309), cids[t * CARRY_TOPK + 2]);
+        try std.testing.expectEqual(@as(u32, @intCast(t)), cids[t * CARRY_TOPK + 3]);
+        var wsum: f32 = 0.0;
+        for (0..tk) |k| wsum += cwts[t * CARRY_TOPK + k];
+        try std.testing.expectApproxEqAbs(@as(f32, 1.0), wsum, 1e-5);
+    }
 }

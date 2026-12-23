@@ -2,7 +2,51 @@
 // HIX2-KIR Wave32 kernels for NVIDIA SoloSpec speculative decoding.
 // Method & adapter specification credited to NVIDIA Research (NVlabs/SoloSpec).
 #include "hix2_abi.h"
+#include "hix2_arch_spec.h"
 #include "hix2_common.h"
+#include "hix2_p2p_common.h"
+#include "hix2_wmma.h"
+
+static constexpr uint32_t kSoloSpecLoraDot2TileM = 8u;
+static constexpr uint32_t kSoloSpecLoraWavesPerCta = 4u;
+
+__device__ __forceinline__ void hix2_solospec_p2p_cache_inv() {
+#if defined(HIX2_RDNA1) || defined(HIX2_RDNA2)
+    asm volatile("buffer_gl1_inv\n\tbuffer_gl0_inv\n\ts_dcache_inv\n\ts_waitcnt vmcnt(0) lgkmcnt(0)" ::: "memory");
+#else
+    asm volatile("buffer_gl0_inv\n\ts_waitcnt vmcnt(0)" ::: "memory");
+#endif
+}
+
+#if defined(HIX2_RDNA3)
+static_assert(hix2_kir::kTargetArch.has_wmma_f16, "HIX2_RDNA3 target must support FP16 WMMA");
+static_assert(hix2_kir::kTargetArch.wmma_m == 16 && hix2_kir::kTargetArch.wmma_n == 16 &&
+              hix2_kir::kTargetArch.wmma_k == 16, "Expected 16x16x16 FP16 WMMA");
+
+__device__ __forceinline__ hix2_f16x16 hix2_solospec_load_f16x16(
+    G_CPTR(uint16_t) row_ptr,
+    uint32_t k0,
+    uint32_t k_dim,
+    bool aligned_v4) {
+    hix2_u32x8 w = {0u, 0u, 0u, 0u, 0u, 0u, 0u, 0u};
+    if (aligned_v4 && (k0 + 16u <= k_dim)) {
+        G_CPTR(v4u32) p4 = reinterpret_cast<G_CPTR(v4u32)>(row_ptr + k0);
+        const v4u32 lo = p4[0];
+        const v4u32 hi = p4[1];
+        w[0] = lo[0]; w[1] = lo[1]; w[2] = lo[2]; w[3] = lo[3];
+        w[4] = hi[0]; w[5] = hi[1]; w[6] = hi[2]; w[7] = hi[3];
+    } else {
+        #pragma unroll
+        for (uint32_t s = 0u; s < 8u; ++s) {
+            const uint32_t idx = k0 + s * 2u;
+            const uint32_t lo = (idx < k_dim) ? static_cast<uint32_t>(row_ptr[idx]) : 0u;
+            const uint32_t hi = (idx + 1u < k_dim) ? static_cast<uint32_t>(row_ptr[idx + 1u]) : 0u;
+            w[s] = lo | (hi << 16);
+        }
+    }
+    return __builtin_bit_cast(hix2_f16x16, w);
+}
+#endif
 
 extern "C" __global__ __launch_bounds__(256)
 void hix2_solospec_soft_embed_f16(Hix2SoloSpecSoftEmbedArgs args) {
@@ -46,51 +90,147 @@ void hix2_solospec_lora_down_f16(Hix2SoloSpecLoraDownArgs args) {
     const uint32_t tid = static_cast<uint32_t>(threadIdx.x);
     const uint32_t wave = hix2_readfirst_u32(tid >> 5);
     const uint32_t lane = tid & 31u;
-    const uint32_t ri = static_cast<uint32_t>(blockIdx.x) * 4u + wave;
-    const uint32_t t = static_cast<uint32_t>(blockIdx.y);
-    if (t >= args.m_tokens || ri >= args.rank) return;
+    const uint32_t eff_end = (args.row_end != 0u && args.row_end < args.m_tokens)
+        ? args.row_end
+        : args.m_tokens;
+#if defined(HIX2_RDNA3)
+    constexpr uint32_t kWM = static_cast<uint32_t>(hix2_kir::kTargetArch.wmma_m);
+    constexpr uint32_t kWN = static_cast<uint32_t>(hix2_kir::kTargetArch.wmma_n);
+    constexpr uint32_t kWK = static_cast<uint32_t>(hix2_kir::kTargetArch.wmma_k);
+    const uint32_t n0 = (static_cast<uint32_t>(blockIdx.x) * kSoloSpecLoraWavesPerCta + wave) * kWN;
+    const uint32_t m0 = static_cast<uint32_t>(blockIdx.y) * kWM;
+    if (m0 >= args.m_tokens || n0 >= args.rank) return;
 
-    G_PTR(uint16_t) out_mid = reinterpret_cast<G_PTR(uint16_t)>(args.out_mid_va) +
-                              static_cast<uint64_t>(t) * args.rank + ri;
-    if (t < args.row_start) {
-        if (lane == 0u) out_mid[0] = 0u;
+    const uint32_t l16 = lane & 15u;
+    if (eff_end <= args.row_start || m0 >= eff_end || m0 + kWM <= args.row_start) {
+        for (uint32_t tm = 0u; tm < kWM; ++tm) {
+            const uint32_t t = m0 + tm;
+            if (t >= args.m_tokens) break;
+            const uint32_t ri = n0 + l16;
+            if (lane < kWN && ri < args.rank) {
+                reinterpret_cast<G_PTR(uint16_t)>(args.out_mid_va)[
+                    static_cast<uint64_t>(t) * args.rank + ri] = 0u;
+            }
+        }
         return;
     }
 
+    const uint32_t m_tok = m0 + l16;
+    const uint32_t n_row = n0 + l16;
+    const bool m_active = (m_tok < args.m_tokens) && (m_tok >= args.row_start) && (m_tok < eff_end);
+    const bool n_active = (n_row < args.rank);
+    const bool can_v4 = ((args.in_dim & 7u) == 0u) && ((args.x_stride & 7u) == 0u) &&
+        (((args.x_va | args.lora_a_va) & 15ull) == 0ull);
     G_CPTR(uint16_t) xp = reinterpret_cast<G_CPTR(uint16_t)>(args.x_va) +
-                          static_cast<uint64_t>(t) * args.x_stride;
+                          static_cast<uint64_t>(m_tok) * args.x_stride;
+    G_CPTR(uint16_t) ap = reinterpret_cast<G_CPTR(uint16_t)>(args.lora_a_va) +
+                          static_cast<uint64_t>(n_row) * args.in_dim;
+    const hix2_u32x8 zw = {0u, 0u, 0u, 0u, 0u, 0u, 0u, 0u};
+    const hix2_f16x16 zf = __builtin_bit_cast(hix2_f16x16, zw);
+    hix2_f32x8 acc = {0.0f, 0.0f, 0.0f, 0.0f, 0.0f, 0.0f, 0.0f, 0.0f};
+    for (uint32_t k = 0u; k < args.in_dim; k += kWK) {
+        const hix2_f16x16 af = m_active ? hix2_solospec_load_f16x16(xp, k, args.in_dim, can_v4) : zf;
+        const hix2_f16x16 bf = n_active ? hix2_solospec_load_f16x16(ap, k, args.in_dim, can_v4) : zf;
+        acc = hix2_wmma_f32_f16(af, bf, acc);
+    }
+    G_PTR(uint16_t) out_base = reinterpret_cast<G_PTR(uint16_t)>(args.out_mid_va);
+    #pragma unroll
+    for (int i = 0; i < 8; ++i) {
+        const uint32_t t = m0 + static_cast<uint32_t>(hix2_wmma_row(static_cast<int>(lane), i));
+        const uint32_t ri = n0 + static_cast<uint32_t>(hix2_wmma_col(static_cast<int>(lane)));
+        if (t < args.m_tokens && ri < args.rank) {
+            const uint16_t bits = (t >= args.row_start && t < eff_end) ? hix2_f2h_bits(acc[i]) : 0u;
+            out_base[static_cast<uint64_t>(t) * args.rank + ri] = bits;
+        }
+    }
+#else
+    const uint32_t ri = static_cast<uint32_t>(blockIdx.x) * kSoloSpecLoraWavesPerCta + wave;
+    const uint32_t m0 = static_cast<uint32_t>(blockIdx.y) * kSoloSpecLoraDot2TileM;
+    if (m0 >= args.m_tokens || ri >= args.rank) return;
+
+    uint32_t active_mask = 0u;
+    #pragma unroll
+    for (uint32_t tm = 0u; tm < kSoloSpecLoraDot2TileM; ++tm) {
+        const uint32_t t = m0 + tm;
+        if (t >= args.row_start && t < eff_end) active_mask |= (1u << tm);
+    }
+    G_PTR(uint16_t) out_base = reinterpret_cast<G_PTR(uint16_t)>(args.out_mid_va) + ri;
+    if (active_mask == 0u) {
+        if (lane == 0u) {
+            #pragma unroll
+            for (uint32_t tm = 0u; tm < kSoloSpecLoraDot2TileM; ++tm) {
+                const uint32_t t = m0 + tm;
+                if (t < args.m_tokens) out_base[static_cast<uint64_t>(t) * args.rank] = 0u;
+            }
+        }
+        return;
+    }
+
+    float acc[kSoloSpecLoraDot2TileM];
+    #pragma unroll
+    for (uint32_t tm = 0u; tm < kSoloSpecLoraDot2TileM; ++tm) acc[tm] = 0.0f;
+    G_CPTR(uint16_t) xp0 = reinterpret_cast<G_CPTR(uint16_t)>(args.x_va) +
+                           static_cast<uint64_t>(m0) * args.x_stride;
     G_CPTR(uint16_t) ap = reinterpret_cast<G_CPTR(uint16_t)>(args.lora_a_va) +
                           static_cast<uint64_t>(ri) * args.in_dim;
-    float acc = 0.0f;
-    const bool can_v4 = ((args.in_dim & 7u) == 0u) &&
-        (((reinterpret_cast<uint64_t>(xp) | reinterpret_cast<uint64_t>(ap)) & 15ull) == 0ull);
+    const bool can_v4 = ((args.in_dim & 7u) == 0u) && ((args.x_stride & 7u) == 0u) &&
+        (((args.x_va | args.lora_a_va) & 15ull) == 0ull);
     if (can_v4) {
         const uint32_t n4 = args.in_dim >> 3;
-        G_CPTR(uint4) xp4 = reinterpret_cast<G_CPTR(uint4)>(xp);
+        const uint64_t xs4 = static_cast<uint64_t>(args.x_stride >> 3);
+        G_CPTR(uint4) xp4 = reinterpret_cast<G_CPTR(uint4)>(xp0);
         G_CPTR(uint4) ap4 = reinterpret_cast<G_CPTR(uint4)>(ap);
         for (uint32_t idx = lane; idx < n4; idx += 32u) {
-            const uint4 xv = xp4[idx];
             const uint4 av = ap4[idx];
-            acc = hix2_dot2_u32(xv.x, av.x, acc);
-            acc = hix2_dot2_u32(xv.y, av.y, acc);
-            acc = hix2_dot2_u32(xv.z, av.z, acc);
-            acc = hix2_dot2_u32(xv.w, av.w, acc);
+            #pragma unroll
+            for (uint32_t tm = 0u; tm < kSoloSpecLoraDot2TileM; ++tm) {
+                if ((active_mask & (1u << tm)) != 0u) {
+                    const uint4 xv = xp4[static_cast<uint64_t>(tm) * xs4 + idx];
+                    acc[tm] = hix2_dot2_u32(xv.x, av.x, acc[tm]);
+                    acc[tm] = hix2_dot2_u32(xv.y, av.y, acc[tm]);
+                    acc[tm] = hix2_dot2_u32(xv.z, av.z, acc[tm]);
+                    acc[tm] = hix2_dot2_u32(xv.w, av.w, acc[tm]);
+                }
+            }
         }
     } else {
         const uint32_t n2 = args.in_dim >> 1;
         for (uint32_t idx = lane; idx < n2; idx += 32u) {
             const uint32_t k = idx << 1;
-            const uint32_t x2 = static_cast<uint32_t>(xp[k]) | (static_cast<uint32_t>(xp[k + 1u]) << 16);
             const uint32_t a2 = static_cast<uint32_t>(ap[k]) | (static_cast<uint32_t>(ap[k + 1u]) << 16);
-            acc = hix2_dot2_u32(x2, a2, acc);
+            #pragma unroll
+            for (uint32_t tm = 0u; tm < kSoloSpecLoraDot2TileM; ++tm) {
+                if ((active_mask & (1u << tm)) != 0u) {
+                    G_CPTR(uint16_t) xp = xp0 + static_cast<uint64_t>(tm) * args.x_stride;
+                    const uint32_t x2 = static_cast<uint32_t>(xp[k]) | (static_cast<uint32_t>(xp[k + 1u]) << 16);
+                    acc[tm] = hix2_dot2_u32(x2, a2, acc[tm]);
+                }
+            }
         }
         if ((args.in_dim & 1u) != 0u && lane == 0u) {
             const uint32_t k = args.in_dim - 1u;
-            acc = fmaf(hix2_h_bits2f(xp[k]), hix2_h_bits2f(ap[k]), acc);
+            const float av_last = hix2_h_bits2f(ap[k]);
+            #pragma unroll
+            for (uint32_t tm = 0u; tm < kSoloSpecLoraDot2TileM; ++tm) {
+                if ((active_mask & (1u << tm)) != 0u) {
+                    G_CPTR(uint16_t) xp = xp0 + static_cast<uint64_t>(tm) * args.x_stride;
+                    acc[tm] = fmaf(hix2_h_bits2f(xp[k]), av_last, acc[tm]);
+                }
+            }
         }
     }
-    acc = hix2_wave_sum_f32(acc);
-    if (lane == 0u) out_mid[0] = hix2_f2h_bits(acc);
+    #pragma unroll
+    for (uint32_t tm = 0u; tm < kSoloSpecLoraDot2TileM; ++tm) {
+        const uint32_t t = m0 + tm;
+        if (t < args.m_tokens) {
+            const float sum = ((active_mask & (1u << tm)) != 0u) ? hix2_wave_sum_f32(acc[tm]) : 0.0f;
+            if (lane == 0u) {
+                out_base[static_cast<uint64_t>(t) * args.rank] =
+                    ((active_mask & (1u << tm)) != 0u) ? hix2_f2h_bits(sum) : 0u;
+            }
+        }
+    }
+#endif
 }
 
 extern "C" __global__ __launch_bounds__(128)
@@ -98,49 +238,124 @@ void hix2_solospec_lora_up_add_f16(Hix2SoloSpecLoraUpAddArgs args) {
     const uint32_t tid = static_cast<uint32_t>(threadIdx.x);
     const uint32_t wave = hix2_readfirst_u32(tid >> 5);
     const uint32_t lane = tid & 31u;
-    const uint32_t row = static_cast<uint32_t>(blockIdx.x) * 4u + wave;
-    const uint32_t t = static_cast<uint32_t>(blockIdx.y);
-    if (t >= args.m_tokens || t < args.row_start || row >= args.out_dim) return;
+    const uint32_t eff_end = (args.row_end != 0u && args.row_end < args.m_tokens)
+        ? args.row_end
+        : args.m_tokens;
+#if defined(HIX2_RDNA3)
+    constexpr uint32_t kWM = static_cast<uint32_t>(hix2_kir::kTargetArch.wmma_m);
+    constexpr uint32_t kWN = static_cast<uint32_t>(hix2_kir::kTargetArch.wmma_n);
+    constexpr uint32_t kWK = static_cast<uint32_t>(hix2_kir::kTargetArch.wmma_k);
+    const uint32_t n0 = (static_cast<uint32_t>(blockIdx.x) * kSoloSpecLoraWavesPerCta + wave) * kWN;
+    const uint32_t m0 = static_cast<uint32_t>(blockIdx.y) * kWM;
+    if (m0 >= eff_end || m0 + kWM <= args.row_start || eff_end <= args.row_start || n0 >= args.out_dim) return;
 
+    const uint32_t l16 = lane & 15u;
+    const uint32_t m_tok = m0 + l16;
+    const uint32_t n_row = n0 + l16;
+    const bool m_active = (m_tok >= args.row_start) && (m_tok < eff_end);
+    const bool n_active = (n_row < args.out_dim);
+    const bool can_v4 = ((args.rank & 7u) == 0u) && (((args.mid_va | args.lora_b_va) & 15ull) == 0ull);
     G_CPTR(uint16_t) mp = reinterpret_cast<G_CPTR(uint16_t)>(args.mid_va) +
-                          static_cast<uint64_t>(t) * args.rank;
+                          static_cast<uint64_t>(m_tok) * args.rank;
+    G_CPTR(uint16_t) bp = reinterpret_cast<G_CPTR(uint16_t)>(args.lora_b_va) +
+                          static_cast<uint64_t>(n_row) * args.rank;
+    const hix2_u32x8 zw = {0u, 0u, 0u, 0u, 0u, 0u, 0u, 0u};
+    const hix2_f16x16 zf = __builtin_bit_cast(hix2_f16x16, zw);
+    hix2_f32x8 acc = {0.0f, 0.0f, 0.0f, 0.0f, 0.0f, 0.0f, 0.0f, 0.0f};
+    for (uint32_t k = 0u; k < args.rank; k += kWK) {
+        const hix2_f16x16 af = m_active ? hix2_solospec_load_f16x16(mp, k, args.rank, can_v4) : zf;
+        const hix2_f16x16 bf = n_active ? hix2_solospec_load_f16x16(bp, k, args.rank, can_v4) : zf;
+        acc = hix2_wmma_f32_f16(af, bf, acc);
+    }
+    G_PTR(uint16_t) y_base = reinterpret_cast<G_PTR(uint16_t)>(args.y_va) + args.y_row_off;
+    #pragma unroll
+    for (int i = 0; i < 8; ++i) {
+        const uint32_t t = m0 + static_cast<uint32_t>(hix2_wmma_row(static_cast<int>(lane), i));
+        const uint32_t row = n0 + static_cast<uint32_t>(hix2_wmma_col(static_cast<int>(lane)));
+        if (t >= args.row_start && t < eff_end && row < args.out_dim) {
+            G_PTR(uint16_t) y_dst = y_base + static_cast<uint64_t>(t) * args.y_stride + row;
+            const float cur = hix2_h_bits2f(y_dst[0]);
+            y_dst[0] = hix2_f2h_bits(fmaf(args.scale, acc[i], cur));
+        }
+    }
+#else
+    const uint32_t row = static_cast<uint32_t>(blockIdx.x) * kSoloSpecLoraWavesPerCta + wave;
+    const uint32_t m0 = static_cast<uint32_t>(blockIdx.y) * kSoloSpecLoraDot2TileM;
+    if (m0 >= eff_end || row >= args.out_dim) return;
+
+    uint32_t active_mask = 0u;
+    #pragma unroll
+    for (uint32_t tm = 0u; tm < kSoloSpecLoraDot2TileM; ++tm) {
+        const uint32_t t = m0 + tm;
+        if (t >= args.row_start && t < eff_end) active_mask |= (1u << tm);
+    }
+    if (active_mask == 0u) return;
+
+    float acc[kSoloSpecLoraDot2TileM];
+    #pragma unroll
+    for (uint32_t tm = 0u; tm < kSoloSpecLoraDot2TileM; ++tm) acc[tm] = 0.0f;
+    G_CPTR(uint16_t) mp0 = reinterpret_cast<G_CPTR(uint16_t)>(args.mid_va) +
+                           static_cast<uint64_t>(m0) * args.rank;
     G_CPTR(uint16_t) bp = reinterpret_cast<G_CPTR(uint16_t)>(args.lora_b_va) +
                           static_cast<uint64_t>(row) * args.rank;
-    float acc = 0.0f;
-    const bool can_v4 = ((args.rank & 7u) == 0u) &&
-        (((reinterpret_cast<uint64_t>(mp) | reinterpret_cast<uint64_t>(bp)) & 15ull) == 0ull);
+    const bool can_v4 = ((args.rank & 7u) == 0u) && (((args.mid_va | args.lora_b_va) & 15ull) == 0ull);
     if (can_v4) {
         const uint32_t n4 = args.rank >> 3;
-        G_CPTR(uint4) mp4 = reinterpret_cast<G_CPTR(uint4)>(mp);
+        const uint64_t ms4 = static_cast<uint64_t>(n4);
+        G_CPTR(uint4) mp4 = reinterpret_cast<G_CPTR(uint4)>(mp0);
         G_CPTR(uint4) bp4 = reinterpret_cast<G_CPTR(uint4)>(bp);
         for (uint32_t idx = lane; idx < n4; idx += 32u) {
-            const uint4 mv = mp4[idx];
             const uint4 bv = bp4[idx];
-            acc = hix2_dot2_u32(mv.x, bv.x, acc);
-            acc = hix2_dot2_u32(mv.y, bv.y, acc);
-            acc = hix2_dot2_u32(mv.z, bv.z, acc);
-            acc = hix2_dot2_u32(mv.w, bv.w, acc);
+            #pragma unroll
+            for (uint32_t tm = 0u; tm < kSoloSpecLoraDot2TileM; ++tm) {
+                if ((active_mask & (1u << tm)) != 0u) {
+                    const uint4 mv = mp4[static_cast<uint64_t>(tm) * ms4 + idx];
+                    acc[tm] = hix2_dot2_u32(mv.x, bv.x, acc[tm]);
+                    acc[tm] = hix2_dot2_u32(mv.y, bv.y, acc[tm]);
+                    acc[tm] = hix2_dot2_u32(mv.z, bv.z, acc[tm]);
+                    acc[tm] = hix2_dot2_u32(mv.w, bv.w, acc[tm]);
+                }
+            }
         }
     } else {
         const uint32_t n2 = args.rank >> 1;
         for (uint32_t idx = lane; idx < n2; idx += 32u) {
             const uint32_t k = idx << 1;
-            const uint32_t m2 = static_cast<uint32_t>(mp[k]) | (static_cast<uint32_t>(mp[k + 1u]) << 16);
             const uint32_t b2 = static_cast<uint32_t>(bp[k]) | (static_cast<uint32_t>(bp[k + 1u]) << 16);
-            acc = hix2_dot2_u32(m2, b2, acc);
+            #pragma unroll
+            for (uint32_t tm = 0u; tm < kSoloSpecLoraDot2TileM; ++tm) {
+                if ((active_mask & (1u << tm)) != 0u) {
+                    G_CPTR(uint16_t) mp = mp0 + static_cast<uint64_t>(tm) * args.rank;
+                    const uint32_t m2 = static_cast<uint32_t>(mp[k]) | (static_cast<uint32_t>(mp[k + 1u]) << 16);
+                    acc[tm] = hix2_dot2_u32(m2, b2, acc[tm]);
+                }
+            }
         }
         if ((args.rank & 1u) != 0u && lane == 0u) {
             const uint32_t k = args.rank - 1u;
-            acc = fmaf(hix2_h_bits2f(mp[k]), hix2_h_bits2f(bp[k]), acc);
+            const float bv_last = hix2_h_bits2f(bp[k]);
+            #pragma unroll
+            for (uint32_t tm = 0u; tm < kSoloSpecLoraDot2TileM; ++tm) {
+                if ((active_mask & (1u << tm)) != 0u) {
+                    G_CPTR(uint16_t) mp = mp0 + static_cast<uint64_t>(tm) * args.rank;
+                    acc[tm] = fmaf(hix2_h_bits2f(mp[k]), bv_last, acc[tm]);
+                }
+            }
         }
     }
-    acc = hix2_wave_sum_f32(acc);
-    if (lane == 0u) {
-        G_PTR(uint16_t) y_dst = reinterpret_cast<G_PTR(uint16_t)>(args.y_va) +
-                                static_cast<uint64_t>(t) * args.y_stride + args.y_row_off + row;
-        const float cur = hix2_h_bits2f(y_dst[0]);
-        y_dst[0] = hix2_f2h_bits(fmaf(args.scale, acc, cur));
+    G_PTR(uint16_t) y_base = reinterpret_cast<G_PTR(uint16_t)>(args.y_va) + args.y_row_off + row;
+    #pragma unroll
+    for (uint32_t tm = 0u; tm < kSoloSpecLoraDot2TileM; ++tm) {
+        if ((active_mask & (1u << tm)) != 0u) {
+            const float sum = hix2_wave_sum_f32(acc[tm]);
+            if (lane == 0u) {
+                G_PTR(uint16_t) y_dst = y_base + static_cast<uint64_t>(m0 + tm) * args.y_stride;
+                const float cur = hix2_h_bits2f(y_dst[0]);
+                y_dst[0] = hix2_f2h_bits(fmaf(args.scale, sum, cur));
+            }
+        }
     }
+#endif
 }
 
 extern "C" __global__ __launch_bounds__(256)
@@ -273,5 +488,192 @@ void hix2_solospec_carry_final_f32(Hix2SoloSpecCarryFinalArgs args) {
                 dst_ids[k] = s_picked[0];
             }
         }
+    }
+}
+
+extern "C" __global__ __launch_bounds__(256)
+void hix2_solospec_carry_tp_merge_f32(Hix2SoloSpecCarryTpMergeArgs args) {
+    if (args.m_tokens == 0u || args.topk == 0u || args.topk > HIX2_SOLOSPEC_CARRY_TOPK || args.n_blocks != 1u) return;
+    const uint32_t tid = static_cast<uint32_t>(threadIdx.x);
+    const uint32_t n_cand = args.num_parts * args.topk;
+    const uint32_t n_elems = args.m_tokens * n_cand;
+
+    G_CPTR(Hix2P2pState) ps = reinterpret_cast<G_CPTR(Hix2P2pState)>(args.p2p_state_va);
+    G_CPTR(float) pvals = reinterpret_cast<G_CPTR(float)>(args.part_vals_va);
+    G_CPTR(uint32_t) pids = reinterpret_cast<G_CPTR(uint32_t)>(args.part_ids_va);
+    const uint32_t rank = ps->rank;
+    const uint32_t world = ps->world;
+    const uint64_t max_elems = ps->max_bytes / sizeof(Hix2P2pValIdxPair);
+    const bool host_mb = (ps->pad & HIX2_P2P_FLAG_HOST_MAILBOX) != 0u;
+
+    __shared__ uint32_t s_seq;
+    __shared__ uint32_t s_abort;
+    __shared__ float s_val[8];
+    __shared__ uint32_t s_idx[8];
+    __shared__ uint32_t s_picked[8];
+    __shared__ float s_best_v[8];
+
+    uint32_t p = 0u;
+    if (world > 1u) {
+        G_PTR(uint32_t) seq_p = reinterpret_cast<G_PTR(uint32_t)>(ps->seq_va);
+        G_PTR(uint32_t) timeout_p = reinterpret_cast<G_PTR(uint32_t)>(ps->timeout_va);
+        if (static_cast<uint64_t>(n_elems) > max_elems) {
+            if (tid == 0u) {
+                const uint32_t seq = __hip_atomic_load(seq_p, __ATOMIC_RELAXED, __HIP_MEMORY_SCOPE_AGENT) + 1u;
+                hix2_p2p_abort_ms(timeout_p, reinterpret_cast<G_PTR(uint64_t)>(ps->report_va), 3u, rank, seq, 0ull, 0u);
+            }
+            return;
+        }
+        if (tid == 0u) {
+            s_seq = __hip_atomic_load(seq_p, __ATOMIC_RELAXED, __HIP_MEMORY_SCOPE_AGENT) + 1u;
+            s_abort = (__hip_atomic_load(timeout_p, __ATOMIC_RELAXED, __HIP_MEMORY_SCOPE_AGENT) != 0u) ? 1u : 0u;
+        }
+        __syncthreads();
+        const uint32_t seq = s_seq;
+        p = seq & 1u;
+        if (s_abort != 0u) {
+            if (tid == 0u) {
+                __hip_atomic_store(seq_p, seq, __ATOMIC_RELAXED, __HIP_MEMORY_SCOPE_AGENT);
+                hix2_p2p_announce_fast<false>(ps, rank, world, seq);
+                G_PTR(uint64_t) report_p = reinterpret_cast<G_PTR(uint64_t)>(ps->report_va);
+                if ((__hip_atomic_load(report_p, __ATOMIC_RELAXED, __HIP_MEMORY_SCOPE_SYSTEM) & 1ull) == 0ull) {
+                    hix2_g_atomic_store_sys_u64(report_p, hix2_p2p_ms_code(3u, rank, seq, 0ull, 2u));
+                }
+            }
+            return;
+        }
+        const uint64_t slot_off = (static_cast<uint64_t>(p) * world + rank) * max_elems;
+        const bool pow2_world = (world & (world - 1u)) == 0u;
+        for (uint32_t i = tid; i < n_elems; i += 256u) {
+            const uint32_t raw_id = pids[i];
+            const Hix2P2pValIdxPair pair{
+                pvals[i],
+                (raw_id == 0xFFFFFFFFu) ? 0xFFFFFFFFu : (raw_id + args.vocab_offset)};
+            if (host_mb) {
+                G_PTR(Hix2P2pValIdxPair) self_dst =
+                    reinterpret_cast<G_PTR(Hix2P2pValIdxPair)>(ps->peer_stage_va[rank]) + slot_off;
+                self_dst[i] = pair;
+            } else {
+                for (uint32_t k = 1u; k < world; ++k) {
+                    const uint32_t j = pow2_world
+                        ? (rank ^ k)
+                        : ((rank + k < world) ? (rank + k) : (rank + k - world));
+                    G_PTR(Hix2P2pValIdxPair) dst =
+                        reinterpret_cast<G_PTR(Hix2P2pValIdxPair)>(ps->peer_stage_va[j]) + slot_off;
+                    dst[i] = pair;
+                }
+            }
+        }
+        asm volatile("s_waitcnt_vscnt null, 0" ::: "memory");
+        __syncthreads();
+        if (tid == 0u) {
+            __hip_atomic_store(seq_p, seq, __ATOMIC_RELAXED, __HIP_MEMORY_SCOPE_AGENT);
+            hix2_p2p_announce_fast<false>(ps, rank, world, seq);
+            if (hix2_p2p_wait_peers_fast<false>(ps, rank, world, seq)) {
+                s_abort = 1u;
+            }
+        }
+        __syncthreads();
+        hix2_solospec_p2p_cache_inv();
+        if (s_abort != 0u) {
+            if (tid == 0u) {
+                G_PTR(uint64_t) report_p = reinterpret_cast<G_PTR(uint64_t)>(ps->report_va);
+                if ((__hip_atomic_load(report_p, __ATOMIC_RELAXED, __HIP_MEMORY_SCOPE_SYSTEM) & 1ull) == 0ull) {
+                    hix2_g_atomic_store_sys_u64(report_p, hix2_p2p_ms_code(3u, rank, seq, 0ull, 2u));
+                }
+            }
+            return;
+        }
+    }
+
+    G_CPTR(Hix2P2pValIdxPair) mine_stage =
+        reinterpret_cast<G_CPTR(Hix2P2pValIdxPair)>(ps->peer_stage_va[rank]) +
+        static_cast<uint64_t>(p) * world * max_elems;
+
+    for (uint32_t t = 0u; t < args.m_tokens; ++t) {
+        if (tid < 8u) {
+            s_picked[tid] = 0xFFFFFFFFu;
+            s_best_v[tid] = -1.0e30f;
+        }
+        __syncthreads();
+        const uint64_t row_off = static_cast<uint64_t>(t) * n_cand;
+        for (uint32_t k = 0u; k < args.topk; ++k) {
+            float bv = -1.0e30f;
+            uint32_t bi = 0xFFFFFFFFu;
+            for (uint32_t wr = 0u; wr < world; ++wr) {
+                G_CPTR(Hix2P2pValIdxPair) src_pair = nullptr;
+                if (wr != rank) {
+                    src_pair = host_mb
+                        ? (reinterpret_cast<G_CPTR(Hix2P2pValIdxPair)>(ps->peer_stage_va[wr]) +
+                           (static_cast<uint64_t>(p) * world + wr) * max_elems + row_off)
+                        : (mine_stage + static_cast<uint64_t>(wr) * max_elems + row_off);
+                }
+                for (uint32_t ci = tid; ci < n_cand; ci += 256u) {
+                    uint32_t gid = 0xFFFFFFFFu;
+                    float val = -1.0e30f;
+                    if (wr == rank) {
+                        const uint32_t raw_id = pids[row_off + ci];
+                        if (raw_id != 0xFFFFFFFFu) {
+                            gid = raw_id + args.vocab_offset;
+                            val = pvals[row_off + ci];
+                        }
+                    } else {
+                        const Hix2P2pValIdxPair pr = src_pair[ci];
+                        gid = pr.idx;
+                        val = pr.v;
+                    }
+                    if (gid == 0xFFFFFFFFu) continue;
+                    bool seen = false;
+                    for (uint32_t q = 0u; q < k; ++q) {
+                        if (gid == s_picked[q]) seen = true;
+                    }
+                    if (seen) continue;
+                    if (val > bv || (val == bv && gid < bi)) {
+                        bv = val;
+                        bi = gid;
+                    }
+                }
+            }
+            hix2_block_argmax_256(bv, bi, tid, s_val, s_idx);
+            __syncthreads();
+            if (tid == 0u) {
+                s_picked[k] = s_idx[0];
+                s_best_v[k] = s_val[0];
+            }
+            __syncthreads();
+        }
+        if (tid == 0u) {
+            if (args.out_argmax_va != 0ull) {
+                reinterpret_cast<G_PTR(uint32_t)>(args.out_argmax_va)[t] = s_picked[0];
+            }
+            if (args.out_ids_va != 0ull && args.out_wts_va != 0ull) {
+                G_PTR(uint32_t) dst_ids = reinterpret_cast<G_PTR(uint32_t)>(args.out_ids_va) +
+                                          static_cast<uint64_t>(t) * HIX2_SOLOSPEC_CARRY_TOPK;
+                G_PTR(float) dst_wts = reinterpret_cast<G_PTR(float)>(args.out_wts_va) +
+                                       static_cast<uint64_t>(t) * HIX2_SOLOSPEC_CARRY_TOPK;
+                const float max_v = s_best_v[0];
+                float sum_e = 0.0f;
+                for (uint32_t k = 0u; k < args.topk; ++k) {
+                    if (s_picked[k] != 0xFFFFFFFFu) {
+                        const float e = expf(s_best_v[k] - max_v);
+                        dst_wts[k] = e;
+                        dst_ids[k] = s_picked[k];
+                        sum_e += e;
+                    } else {
+                        dst_wts[k] = 0.0f;
+                        dst_ids[k] = s_picked[0];
+                    }
+                }
+                const float inv_e = (sum_e > 0.0f) ? (1.0f / sum_e) : 1.0f;
+                for (uint32_t k = 0u; k < args.topk; ++k) {
+                    dst_wts[k] *= inv_e;
+                }
+                for (uint32_t k = args.topk; k < HIX2_SOLOSPEC_CARRY_TOPK; ++k) {
+                    dst_wts[k] = 0.0f;
+                    dst_ids[k] = s_picked[0];
+                }
+            }
+        }
+        __syncthreads();
     }
 }

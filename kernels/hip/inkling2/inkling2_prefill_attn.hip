@@ -469,10 +469,41 @@ __device__ __forceinline__ void prefill_attn_tiled_impl(const Hix2PrefillAttnSpl
                     }
                     *reinterpret_cast<u32x4*>(sK + (tp + 16 * p) * DK + cc * 8) = v0;
                     *reinterpret_cast<u32x4*>(sK + (tp + 16 * p + 8) * DK + cc * 8) = v1;
-                    __builtin_amdgcn_sched_barrier(0);
                 }
             }
             __syncthreads();
+
+            // Issue V[32][128] global loads across all 4 waves right after sK barrier so HBM latency
+            // overlaps QK^T WMMA, rel_bias, and online softmax.
+            u32x4 va0 = u32x4{0u, 0u, 0u, 0u}, vb0 = u32x4{0u, 0u, 0u, 0u};
+            u32x4 va1 = u32x4{0u, 0u, 0u, 0u}, vb1 = u32x4{0u, 0u, 0u, 0u};
+            {
+                const uint64_t v_head_base = kv_pool_va + head_off_b + rec_bytes;
+                const uint32_t voff_2a = static_cast<uint32_t>(2 * tp) * slot_stride + static_cast<uint32_t>(cc) * (IsFp16 ? 16u : 8u);
+                const uint32_t voff_2b = voff_2a + slot_stride;
+                const uint32_t vmeta_2a = static_cast<uint32_t>(2 * tp) * slot_stride + kHeadDim + static_cast<uint32_t>(cc >> 2) * 4u;
+                const uint32_t vmeta_2b = vmeta_2a + slot_stride;
+                G_CPTR(uint8_t) bp0 = reinterpret_cast<G_CPTR(uint8_t)>(
+                    v_head_base + static_cast<uint64_t>(hix2_readfirst_u32(blks[sub * 2u])) * blk_stride);
+                G_CPTR(uint8_t) bp1 = reinterpret_cast<G_CPTR(uint8_t)>(
+                    v_head_base + static_cast<uint64_t>(hix2_readfirst_u32(blks[sub * 2u + 1u])) * blk_stride);
+                if (full_tile) {
+                    va0 = load_kv_blk_16B<IsFp16>(bp0, voff_2a, vmeta_2a, kv_slc);
+                    vb0 = load_kv_blk_16B<IsFp16>(bp0, voff_2b, vmeta_2b, kv_slc);
+                    va1 = load_kv_blk_16B<IsFp16>(bp1, voff_2a, vmeta_2a, kv_slc);
+                    vb1 = load_kv_blk_16B<IsFp16>(bp1, voff_2b, vmeta_2b, kv_slc);
+                } else {
+                    const uint32_t n0a = n0_sub + static_cast<uint32_t>(2 * tp);
+                    const uint32_t n0b = n0a + 1u;
+                    const uint32_t n1a = n0a + 16u;
+                    const uint32_t n1b = n0b + 16u;
+                    if (n0a >= lo_all && n0a < hi_all) va0 = load_kv_blk_16B<IsFp16>(bp0, voff_2a, vmeta_2a, kv_slc);
+                    if (n0b >= lo_all && n0b < hi_all) vb0 = load_kv_blk_16B<IsFp16>(bp0, voff_2b, vmeta_2b, kv_slc);
+                    if (n1a >= lo_all && n1a < hi_all) va1 = load_kv_blk_16B<IsFp16>(bp1, voff_2a, vmeta_2a, kv_slc);
+                    if (n1b >= lo_all && n1b < hi_all) vb1 = load_kv_blk_16B<IsFp16>(bp1, voff_2b, vmeta_2b, kv_slc);
+                }
+            }
+            if (sub == 1u && (tile + 1u < t_hi)) fetch_blks(tile + 1u);
 
             // Wave 0..2: QK^T via Wave32 WMMA for M-tile `wave` (rows wave*16 .. wave*16+15) over 32 keys.
             hix2_f32x8 sacc[2];
@@ -485,13 +516,16 @@ __device__ __forceinline__ void prefill_attn_tiled_impl(const Hix2PrefillAttnSpl
                     const v4u32 q_lo = *reinterpret_cast<const v4u32*>(sQ + q_row * DK + kt * 16);
                     const v4u32 q_hi = *reinterpret_cast<const v4u32*>(sQ + q_row * DK + kt * 16 + 8);
                     const hix2_f16x16 q_frag = hix2_wmma_pack_f16x16(q_lo, q_hi);
+                    v4u32 k_lo[2], k_hi[2];
                     #pragma unroll
                     for (int ki = 0; ki < 2; ++ki) {
                         const int k_row = ki * 16 + lane_rc;
-                        const v4u32 k_lo = *reinterpret_cast<const v4u32*>(sK + k_row * DK + kt * 16);
-                        const v4u32 k_hi = *reinterpret_cast<const v4u32*>(sK + k_row * DK + kt * 16 + 8);
-                        sacc[ki] = hix2_wmma_f32_f16(q_frag, hix2_wmma_pack_f16x16(k_lo, k_hi), sacc[ki]);
-                        __builtin_amdgcn_sched_barrier(0);
+                        k_lo[ki] = *reinterpret_cast<const v4u32*>(sK + k_row * DK + kt * 16);
+                        k_hi[ki] = *reinterpret_cast<const v4u32*>(sK + k_row * DK + kt * 16 + 8);
+                    }
+                    #pragma unroll
+                    for (int ki = 0; ki < 2; ++ki) {
+                        sacc[ki] = hix2_wmma_f32_f16(q_frag, hix2_wmma_pack_f16x16(k_lo[ki], k_hi[ki]), sacc[ki]);
                     }
                 }
             }
@@ -545,44 +579,11 @@ __device__ __forceinline__ void prefill_attn_tiled_impl(const Hix2PrefillAttnSpl
                 }
             }
 
-            // Issue V[32][128] global loads across all 4 waves so DRAM latency overlaps online softmax.
-            // Thread tp (0..7) loads adjacent keys 2*tp and 2*tp+1 within each 16-key block.
-            u32x4 va0 = u32x4{0u, 0u, 0u, 0u}, vb0 = u32x4{0u, 0u, 0u, 0u};
-            u32x4 va1 = u32x4{0u, 0u, 0u, 0u}, vb1 = u32x4{0u, 0u, 0u, 0u};
-            {
-                const uint64_t v_head_base = kv_pool_va + head_off_b + rec_bytes;
-                const uint32_t voff_2a = static_cast<uint32_t>(2 * tp) * slot_stride + static_cast<uint32_t>(cc) * (IsFp16 ? 16u : 8u);
-                const uint32_t voff_2b = voff_2a + slot_stride;
-                const uint32_t vmeta_2a = static_cast<uint32_t>(2 * tp) * slot_stride + kHeadDim + static_cast<uint32_t>(cc >> 2) * 4u;
-                const uint32_t vmeta_2b = vmeta_2a + slot_stride;
-                G_CPTR(uint8_t) bp0 = reinterpret_cast<G_CPTR(uint8_t)>(
-                    v_head_base + static_cast<uint64_t>(hix2_readfirst_u32(blks[sub * 2u])) * blk_stride);
-                G_CPTR(uint8_t) bp1 = reinterpret_cast<G_CPTR(uint8_t)>(
-                    v_head_base + static_cast<uint64_t>(hix2_readfirst_u32(blks[sub * 2u + 1u])) * blk_stride);
-                if (full_tile) {
-                    va0 = load_kv_blk_16B<IsFp16>(bp0, voff_2a, vmeta_2a, kv_slc);
-                    vb0 = load_kv_blk_16B<IsFp16>(bp0, voff_2b, vmeta_2b, kv_slc);
-                    va1 = load_kv_blk_16B<IsFp16>(bp1, voff_2a, vmeta_2a, kv_slc);
-                    vb1 = load_kv_blk_16B<IsFp16>(bp1, voff_2b, vmeta_2b, kv_slc);
-                } else {
-                    const uint32_t n0a = n0_sub + static_cast<uint32_t>(2 * tp);
-                    const uint32_t n0b = n0a + 1u;
-                    const uint32_t n1a = n0a + 16u;
-                    const uint32_t n1b = n0b + 16u;
-                    if (n0a >= lo_all && n0a < hi_all) va0 = load_kv_blk_16B<IsFp16>(bp0, voff_2a, vmeta_2a, kv_slc);
-                    if (n0b >= lo_all && n0b < hi_all) vb0 = load_kv_blk_16B<IsFp16>(bp0, voff_2b, vmeta_2b, kv_slc);
-                    if (n1a >= lo_all && n1a < hi_all) va1 = load_kv_blk_16B<IsFp16>(bp1, voff_2a, vmeta_2a, kv_slc);
-                    if (n1b >= lo_all && n1b < hi_all) vb1 = load_kv_blk_16B<IsFp16>(bp1, voff_2b, vmeta_2b, kv_slc);
-                }
-            }
-
-            if (sub == 1u && (tile + 1u < t_hi)) fetch_blks(tile + 1u);
-
-            // Wave-local online softmax in registers -> store to sP_wave[wave].
+            // Wave-local online softmax in registers -> flush to sP_wave[wave] cleanly after reductions.
             if (active_wave) {
+                uint32_t ph_pair[8];
                 #pragma unroll
                 for (int i = 0; i < 8; ++i) {
-                    const int row_local = hix2_wmma_row(lane, i);
                     const float s0 = sacc[0][i];
                     const float s1 = sacc[1][i];
                     float mx = fmaxf(s0, s1);
@@ -603,9 +604,14 @@ __device__ __forceinline__ void prefill_attn_tiled_impl(const Hix2PrefillAttnSpl
                         #pragma unroll
                         for (int ni = 0; ni < 8; ++ni) o_acc[ni][i] *= o_scale;
                     }
-                    sP_wave[wave][row_local * DV_SUB + col] = hix2_f2h_bits(p0);
-                    sP_wave[wave][row_local * DV_SUB + 16 + col] = hix2_f2h_bits(p1);
-                    __builtin_amdgcn_sched_barrier(0);
+                    ph_pair[i] = static_cast<uint32_t>(hix2_f2h_bits(p0)) |
+                        (static_cast<uint32_t>(hix2_f2h_bits(p1)) << 16);
+                }
+                #pragma unroll
+                for (int i = 0; i < 8; ++i) {
+                    const int row_local = hix2_wmma_row(lane, i);
+                    sP_wave[wave][row_local * DV_SUB + col] = static_cast<uint16_t>(ph_pair[i]);
+                    sP_wave[wave][row_local * DV_SUB + 16 + col] = static_cast<uint16_t>(ph_pair[i] >> 16);
                 }
             }
 
@@ -628,7 +634,7 @@ __device__ __forceinline__ void prefill_attn_tiled_impl(const Hix2PrefillAttnSpl
             }
             __syncthreads();
 
-            // Wave 0..2: PV via Wave32 WMMA over 2 K-subtiles (32 keys) x 8 N-tiles (128 dims).
+            // Wave 0..2: PV via Wave32 WMMA over 2 K-subtiles (32 keys) x two 4-tile bursts (128 dims).
             if (active_wave) {
                 #pragma nounroll
                 for (int ki = 0; ki < 2; ++ki) {
@@ -636,11 +642,18 @@ __device__ __forceinline__ void prefill_attn_tiled_impl(const Hix2PrefillAttnSpl
                     const v4u32 p_hi = *reinterpret_cast<const v4u32*>(sP_wave[wave] + lane_rc * DV_SUB + ki * 16 + 8);
                     const hix2_f16x16 p_frag = hix2_wmma_pack_f16x16(p_lo, p_hi);
                     #pragma unroll
-                    for (int ni = 0; ni < 8; ++ni) {
-                        const int d_row = ni * 16 + lane_rc;
-                        const v4u32 v_lo = *reinterpret_cast<const v4u32*>(sVt + d_row * DV_SUB + ki * 16);
-                        const v4u32 v_hi = *reinterpret_cast<const v4u32*>(sVt + d_row * DV_SUB + ki * 16 + 8);
-                        o_acc[ni] = hix2_wmma_f32_f16(p_frag, hix2_wmma_pack_f16x16(v_lo, v_hi), o_acc[ni]);
+                    for (int ng = 0; ng < 2; ++ng) {
+                        v4u32 v_lo[4], v_hi[4];
+                        #pragma unroll
+                        for (int s = 0; s < 4; ++s) {
+                            const int d_row = (ng * 4 + s) * 16 + lane_rc;
+                            v_lo[s] = *reinterpret_cast<const v4u32*>(sVt + d_row * DV_SUB + ki * 16);
+                            v_hi[s] = *reinterpret_cast<const v4u32*>(sVt + d_row * DV_SUB + ki * 16 + 8);
+                        }
+                        #pragma unroll
+                        for (int s = 0; s < 4; ++s) {
+                            o_acc[ng * 4 + s] = hix2_wmma_f32_f16(p_frag, hix2_wmma_pack_f16x16(v_lo[s], v_hi[s]), o_acc[ng * 4 + s]);
+                        }
                         __builtin_amdgcn_sched_barrier(0);
                     }
                 }

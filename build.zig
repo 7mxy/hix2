@@ -870,6 +870,8 @@ fn buildAllHipModulesForArch(
         .{ .name = "hix2_glimmer_attn_tiled_split_nowmma_i8", .max_vgprs = "208", .forbid_insns = &.{ "flat_load_|flat_store_", WMMA_F16 }, .require_insns = &.{DOT2_F16} },
         .{ .name = "hix2_glimmer_attn_tiled_bq8_f16", .max_vgprs = "256", .forbid_insns = &.{"flat_load_|flat_store_"}, .require_insns = &.{if (is_rdna3) WMMA_F16 else DOT2_F16} },
         .{ .name = "hix2_glimmer_attn_tiled_bq8_i8", .max_vgprs = "256", .forbid_insns = &.{"flat_load_|flat_store_"}, .require_insns = &.{if (is_rdna3) WMMA_F16 else DOT2_F16} },
+        .{ .name = "hix2_glimmer_attn_tiled_split_bq8_f16", .max_vgprs = "256", .forbid_insns = &.{"flat_load_|flat_store_"}, .require_insns = &.{if (is_rdna3) WMMA_F16 else DOT2_F16} },
+        .{ .name = "hix2_glimmer_attn_tiled_split_bq8_i8", .max_vgprs = "256", .forbid_insns = &.{"flat_load_|flat_store_"}, .require_insns = &.{if (is_rdna3) WMMA_F16 else DOT2_F16} },
         .{ .name = "hix2_glimmer_swiglu_f16", .max_vgprs = "24", .forbid_insns = &.{"flat_load_|flat_store_"} },
         .{ .name = "hix2_glimmer_logit_scale_softcap_f32", .max_vgprs = "24", .forbid_insns = &.{"flat_load_|flat_store_"} },
         .{ .name = "hix2_glimmer_embed_gather_f16", .max_vgprs = "32", .forbid_insns = &.{"flat_load_|flat_store_"} },

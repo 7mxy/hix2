@@ -1114,7 +1114,7 @@ fn testGlimmerAttnTiledGpuForM(c: Ctx, wmma_on: bool, M: u32, start_pos: u32, pa
 
     if (wmma_on) {
         args.out_va = out_wmma_sl.va;
-        try launch(c, c.k.attn_tiled_f16, .{ (M + BQ - 1) / BQ, KV_HEADS, 1 }, .{ 256, 1, 1 }, args);
+        try launch(c, c.k.attn_tiled_f16, .{ (M + BQ - 1) / BQ, KV_HEADS, 1 }, .{ 128, 1, 1 }, args);
         const got_wmma = try c.allocator.alloc(u16, M * Q_HEADS * HD);
         defer c.allocator.free(got_wmma);
         try c.device.copyD2H(std.mem.sliceAsBytes(got_wmma), c.arena.buf, out_wmma_sl.offset);
@@ -1137,12 +1137,18 @@ fn testGlimmerAttnTiledGpuForM(c: Ctx, wmma_on: bool, M: u32, start_pos: u32, pa
     try report(out, try std.fmt.bufPrint(&label_buf, "glimmer_attn_tiled_split_nowmma_f16(m={d})", .{M}), util.common.compareF16VsF64(got_nowmma, ref), 3.0e-3);
     if (wmma_on) {
         sp_args.out_va = out_wmma_sl.va;
-        try launch(c, c.k.attn_tiled_split_f16, .{ (M + BQ - 1) / BQ, KV_HEADS, 4 }, .{ 256, 1, 1 }, sp_args);
+        try launch(c, c.k.attn_tiled_split_f16, .{ (M + BQ - 1) / BQ, KV_HEADS, 4 }, .{ 128, 1, 1 }, sp_args);
         try launch(c, c.k.attn_combine, .{ M, Q_HEADS, 1 }, .{ 32, 1, 1 }, sp_args);
         const got_wmma2 = try c.allocator.alloc(u16, M * Q_HEADS * HD);
         defer c.allocator.free(got_wmma2);
         try c.device.copyD2H(std.mem.sliceAsBytes(got_wmma2), c.arena.buf, out_wmma_sl.offset);
         try report(out, try std.fmt.bufPrint(&label_buf, "glimmer_attn_tiled_split_f16(m={d})", .{M}), util.common.compareF16VsF64(got_wmma2, ref), 3.0e-3);
+
+        const bq8: u32 = 128 / G;
+        try launch(c, c.k.attn_tiled_split_bq8_f16, .{ (M + bq8 - 1) / bq8, KV_HEADS, 4 }, .{ 256, 1, 1 }, sp_args);
+        try launch(c, c.k.attn_combine, .{ M, Q_HEADS, 1 }, .{ 32, 1, 1 }, sp_args);
+        try c.device.copyD2H(std.mem.sliceAsBytes(got_wmma2), c.arena.buf, out_wmma_sl.offset);
+        try report(out, try std.fmt.bufPrint(&label_buf, "glimmer_attn_tiled_split_bq8_f16(m={d})", .{M}), util.common.compareF16VsF64(got_wmma2, ref), 3.0e-3);
     }
 
     // Also test int8_per32 KV tiled + split kernels against exact dequantized FP64 reference.
@@ -1230,11 +1236,16 @@ fn testGlimmerAttnTiledGpuForM(c: Ctx, wmma_on: bool, M: u32, start_pos: u32, pa
     try report(out, try std.fmt.bufPrint(&label_buf, "glimmer_attn_tiled_nowmma_i8(m={d})", .{M}), util.common.compareF16VsF64(got_nowmma, ref), 3.0e-3);
     if (wmma_on) {
         i8_args.out_va = out_wmma_sl.va;
-        try launch(c, c.k.attn_tiled_i8, .{ (M + BQ - 1) / BQ, KV_HEADS, 1 }, .{ 256, 1, 1 }, i8_args);
+        try launch(c, c.k.attn_tiled_i8, .{ (M + BQ - 1) / BQ, KV_HEADS, 1 }, .{ 128, 1, 1 }, i8_args);
         const got_wmma_i8 = try c.allocator.alloc(u16, M * Q_HEADS * HD);
         defer c.allocator.free(got_wmma_i8);
         try c.device.copyD2H(std.mem.sliceAsBytes(got_wmma_i8), c.arena.buf, out_wmma_sl.offset);
         try report(out, try std.fmt.bufPrint(&label_buf, "glimmer_attn_tiled_i8(m={d})", .{M}), util.common.compareF16VsF64(got_wmma_i8, ref), 3.0e-3);
+
+        const bq8: u32 = 128 / G;
+        try launch(c, c.k.attn_tiled_bq8_i8, .{ (M + bq8 - 1) / bq8, KV_HEADS, 1 }, .{ 256, 1, 1 }, i8_args);
+        try c.device.copyD2H(std.mem.sliceAsBytes(got_wmma_i8), c.arena.buf, out_wmma_sl.offset);
+        try report(out, try std.fmt.bufPrint(&label_buf, "glimmer_attn_tiled_bq8_i8(m={d})", .{M}), util.common.compareF16VsF64(got_wmma_i8, ref), 3.0e-3);
     }
     var i8_sp_args = i8_args;
     i8_sp_args.partial_va = part_sl.va;
@@ -1246,12 +1257,18 @@ fn testGlimmerAttnTiledGpuForM(c: Ctx, wmma_on: bool, M: u32, start_pos: u32, pa
     try report(out, try std.fmt.bufPrint(&label_buf, "glimmer_attn_tiled_split_nowmma_i8(m={d})", .{M}), util.common.compareF16VsF64(got_nowmma, ref), 3.0e-3);
     if (wmma_on) {
         i8_sp_args.out_va = out_wmma_sl.va;
-        try launch(c, c.k.attn_tiled_split_i8, .{ (M + BQ - 1) / BQ, KV_HEADS, 4 }, .{ 256, 1, 1 }, i8_sp_args);
+        try launch(c, c.k.attn_tiled_split_i8, .{ (M + BQ - 1) / BQ, KV_HEADS, 4 }, .{ 128, 1, 1 }, i8_sp_args);
         try launch(c, c.k.attn_combine, .{ M, Q_HEADS, 1 }, .{ 32, 1, 1 }, i8_sp_args);
         const got_wmma_sp_i8 = try c.allocator.alloc(u16, M * Q_HEADS * HD);
         defer c.allocator.free(got_wmma_sp_i8);
         try c.device.copyD2H(std.mem.sliceAsBytes(got_wmma_sp_i8), c.arena.buf, out_wmma_sl.offset);
         try report(out, try std.fmt.bufPrint(&label_buf, "glimmer_attn_tiled_split_i8(m={d})", .{M}), util.common.compareF16VsF64(got_wmma_sp_i8, ref), 3.0e-3);
+
+        const bq8: u32 = 128 / G;
+        try launch(c, c.k.attn_tiled_split_bq8_i8, .{ (M + bq8 - 1) / bq8, KV_HEADS, 4 }, .{ 256, 1, 1 }, i8_sp_args);
+        try launch(c, c.k.attn_combine, .{ M, Q_HEADS, 1 }, .{ 32, 1, 1 }, i8_sp_args);
+        try c.device.copyD2H(std.mem.sliceAsBytes(got_wmma_sp_i8), c.arena.buf, out_wmma_sl.offset);
+        try report(out, try std.fmt.bufPrint(&label_buf, "glimmer_attn_tiled_split_bq8_i8(m={d})", .{M}), util.common.compareF16VsF64(got_wmma_sp_i8, ref), 3.0e-3);
     }
 }
 

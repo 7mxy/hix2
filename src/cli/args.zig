@@ -70,7 +70,7 @@ pub const CliConfig = struct {
     max_active_seqs: usize = continuous_batch.DEFAULT_MAX_ACTIVE_SEQS,
     kv_cache_mode_opt: ?kv_conv_pager.KvCacheMode = null,
     moe_prefill_act: ?continuous_batch.MoePrefillAct = null,
-    gpu_mem_util: f64 = 0.90,
+    gpu_mem_util: f64 = 0.94,
     ram_budget_mb: usize = 0,
     moe_offload_pct: ?u8 = null,
     kv_resident_tokens: u32 = 0,
@@ -1029,7 +1029,7 @@ pub fn printUsage(cmd: Command, out: anytype) !void {
             \\  --max-active-seqs <1..64>         Max concurrent scheduler slots (default: 8)
             \\  --kv-cache <auto|fp16|int8>       KV cache precision (default: auto)
             \\  --moe-act <a8|a16>                MoE prefill activation precision for Inkling2 (default: a8)
-            \\  --gpu-memory-utilization <f>      Fraction of GPU VRAM for auto-sizing (default: 0.90)
+            \\  --gpu-memory-utilization <f>      Fraction of GPU VRAM for auto-sizing (default: 0.94)
             \\  --ram-budget-mb <n>               Host RAM offload MiB (Inkling2/Qwen4; required >0 with --spill-dir for KV disk spill, default: 0)
             \\  --moe-offload-pct <0..100>        Percentage of routed MoE experts to offload from VRAM (default: auto)
             \\  --kv-resident <tokens>            VRAM KV ring tokens/layer for Qwen4 QSA / Mistral-5 DSA (0=all-VRAM, host-authoritative streaming when >0)

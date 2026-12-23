@@ -99,7 +99,7 @@ pub const ServingSizingInput = struct {
     pack_is_single_copy: bool = false,
     tp_world: u32 = 1,
     rank0_vram_bytes: u64 = 0,
-    gpu_mem_utilization: f64 = 0.90,
+    gpu_mem_utilization: f64 = 0.94,
     kv_mode: kv_conv_pager.KvCacheMode = .int8_per32,
     speculator_mode: continuous_batch.SpeculatorMode = .auto,
     max_active_seqs: usize = continuous_batch.DEFAULT_MAX_ACTIVE_SEQS,
@@ -111,6 +111,7 @@ pub const ServingSizingInput = struct {
     model_cfg: model_config.ModelConfig = .{},
     weights_per_rank_override: ?u64 = null,
     dspark_max_reqs: ?usize = null,
+    avail_budget_override: ?u64 = null,
 };
 
 pub const ServingSizingResult = struct {
@@ -122,7 +123,7 @@ pub fn resolveServingSeqAndKvBlocks(in: ServingSizingInput) ServingSizingResult 
     const fallback_vram: u64 = 32 * @as(u64, 1024 * 1024 * 1024);
     const vram_bytes: u64 = if (in.rank0_vram_bytes > 0) in.rank0_vram_bytes else fallback_vram;
     const util = std.math.clamp(in.gpu_mem_utilization, 0.10, 0.98);
-    const budget_bytes: u64 = @intFromFloat(@as(f64, @floatFromInt(vram_bytes)) * util);
+    const budget_bytes: u64 = in.avail_budget_override orelse @as(u64, @intFromFloat(@as(f64, @floatFromInt(vram_bytes)) * util));
 
     const w: u64 = @max(@as(u64, 1), in.tp_world);
     const mc = in.model_cfg;
@@ -2349,11 +2350,15 @@ pub fn runLfm3Serve(opts: Lfm3ServeOpts, out: anytype) !void {
         .spotlight_head_path = resolved_sh_path,
         .is_d1 = c.active_model_cfg.is_d1,
     };
-    const raw_vram_bytes: u64 = if (c.topo.num_gpus > 0 and c.topo.gpus[0].vram_bytes > 0)
-        c.topo.gpus[0].vram_bytes
+    var min_lfm_cfg = ecfg;
+    min_lfm_cfg.max_active_seqs = 1;
+    if (min_lfm_cfg.is_d1 and min_lfm_cfg.max_chunk > 512) min_lfm_cfg.max_chunk = 512;
+    const lfm_min_need = lfm3_engine.estimateVramBytes(min_lfm_cfg);
+    const lfm_util = std.math.clamp(c.gpu_mem_util, 0.10, 0.98);
+    const budget: u64 = if (c.topo.num_gpus > 0 and c.topo.gpus[0].vram_bytes > 0)
+        computeMinAvailVram(c.io, c.allocator, c.topo, 1, lfm_util, lfm_min_need)
     else
-        32 * @as(u64, 1024 * 1024 * 1024);
-    const budget: u64 = @intFromFloat(@as(f64, @floatFromInt(raw_vram_bytes)) * c.gpu_mem_util);
+        @intFromFloat(@as(f64, @floatFromInt(32 * @as(u64, 1024 * 1024 * 1024))) * lfm_util);
     while (ecfg.max_active_seqs > 1 and lfm3_engine.estimateVramBytes(ecfg) > budget) ecfg.max_active_seqs -= 1;
     if (ecfg.is_d1 and ecfg.max_chunk > 512) {
         const Lfm3FitCtx = struct {
@@ -3439,9 +3444,43 @@ pub fn resolveInkling2PlacementPlan(
     moe_offload_pct: ?u8,
     per_rank_ram_mb: usize,
 ) Inkling2PlacementPlan {
+    return resolveInkling2PlacementPlanWithBudget(
+        pack,
+        mc,
+        tp_world,
+        rank0_vram_bytes,
+        gpu_mem_util,
+        null,
+        kv_mode,
+        speculator_mode,
+        max_active_seqs,
+        explicit_max_seq_len,
+        no_vision,
+        host_embed_opt,
+        moe_offload_pct,
+        per_rank_ram_mb,
+    );
+}
+
+pub fn resolveInkling2PlacementPlanWithBudget(
+    pack: Inkling2PackSizing,
+    mc: model_config.ModelConfig,
+    tp_world: u32,
+    rank0_vram_bytes: u64,
+    gpu_mem_util: f64,
+    avail_budget_override: ?u64,
+    kv_mode: kv_conv_pager.KvCacheMode,
+    speculator_mode: continuous_batch.SpeculatorMode,
+    max_active_seqs: usize,
+    explicit_max_seq_len: ?usize,
+    no_vision: bool,
+    host_embed_opt: ?bool,
+    moe_offload_pct: ?u8,
+    per_rank_ram_mb: usize,
+) Inkling2PlacementPlan {
     const util = std.math.clamp(gpu_mem_util, 0.10, 0.98);
     const vram_eff: u64 = if (rank0_vram_bytes > 0) rank0_vram_bytes else 32 * @as(u64, 1024 * 1024 * 1024);
-    const avail_budget: u64 = @intFromFloat(@as(f64, @floatFromInt(vram_eff)) * util);
+    const avail_budget: u64 = avail_budget_override orelse @as(u64, @intFromFloat(@as(f64, @floatFromInt(vram_eff)) * util));
     const vis_cells_budget: ?usize = if (no_vision) 0 else null;
     const use_dspark = pack.has_dspark and (speculator_mode != .none);
     const base_headroom = computeInkling2RuntimeHeadroom(mc, kv_mode, tp_world, max_active_seqs, vis_cells_budget);
@@ -3600,6 +3639,7 @@ pub fn resolveInkling2PlacementPlan(
                 .model_cfg = mcfg,
                 .weights_per_rank_override = if (chosen_offload.moe_offload_vram_mb > 0) w_pair.offloaded else w_pair.full,
                 .dspark_max_reqs = chosen_ds_reqs,
+                .avail_budget_override = avail_b,
             });
             return .{
                 .offload = chosen_offload,
@@ -3708,9 +3748,13 @@ pub fn runInkling2ServeOrLoopback(opts: Inkling2ServeOpts, out: anytype) !void {
         }
     }
 
-    const avail_budget: u64 = @intFromFloat(@as(f64, @floatFromInt(if (min_vram_bytes > 0) min_vram_bytes else 32 * @as(u64, 1024 * 1024 * 1024))) * std.math.clamp(c.gpu_mem_util, 0.10, 0.98));
+    const ink_util = std.math.clamp(c.gpu_mem_util, 0.10, 0.98);
     const w64: u64 = @max(@as(u64, 1), c.tp_world);
     const min_runtime_and_kv: u64 = computeInkling2RuntimeHeadroom(c.active_model_cfg, opts.kv_cache_mode, c.tp_world, c.max_active_seqs, vis_cells_budget) + 256 * 1024 * 1024;
+    const avail_budget: u64 = if (active_gpus > 0 and min_vram_bytes > 0)
+        computeMinAvailVram(c.io, c.allocator, c.topo, @intCast(@min(active_gpus, c.tp_world)), ink_util, min_runtime_and_kv)
+    else
+        @intFromFloat(@as(f64, @floatFromInt(32 * @as(u64, 1024 * 1024 * 1024))) * ink_util);
     if (c.ram_budget_mb > 0 and c.ram_budget_mb < c.tp_world) {
         try out.print("Error: --ram-budget-mb ({d}) must be >= TP world size ({d})\n", .{ c.ram_budget_mb, c.tp_world });
         return error.InvalidArgs;
@@ -3720,12 +3764,13 @@ pub fn runInkling2ServeOrLoopback(opts: Inkling2ServeOpts, out: anytype) !void {
         try out.print("[hix2-serve] DSpark speculative decode is disabled under strict zero-eager serve until verifier graph capture lands; falling back to --speculator none\n", .{});
     }
     const per_rank_ram_mb = perRankRamBudgetMb(c.ram_budget_mb, c.tp_world);
-    const placement = resolveInkling2PlacementPlan(
+    const placement = resolveInkling2PlacementPlanWithBudget(
         pack,
         c.active_model_cfg,
         c.tp_world,
         min_vram_bytes,
-        c.gpu_mem_util,
+        ink_util,
+        avail_budget,
         opts.kv_cache_mode,
         effective_spec_mode,
         c.max_active_seqs,
@@ -3768,6 +3813,7 @@ pub fn runInkling2ServeOrLoopback(opts: Inkling2ServeOpts, out: anytype) !void {
         .model_cfg = c.active_model_cfg,
         .weights_per_rank_override = if (offload_plan.moe_offload_vram_mb > 0) placement.offloaded_per_rank else placement.full_weights_per_rank,
         .dspark_max_reqs = placement.dspark_max_reqs,
+        .avail_budget_override = avail_budget,
     }) else placement.sizing;
 
     if (placement.auto_host_embed) {
@@ -5228,6 +5274,14 @@ test "resolveInkling2PlacementPlan fits 8GiB TP=4 resident and TP=2 offload with
         const edge_hr = computeInkling2RuntimeHeadroom(mc, .int8_per32, 2, 4, 0) + edge_explicit.extra_prefill_scratch_bytes;
         try std.testing.expect(edge_explicit.active_weights_per_rank + edge_hr + edge_kv <= edge_avail);
     }
+
+    // 7. Occupancy-aware budget override clamps Inkling2 sizing to live-free VRAM (including 0 bytes without 32 GiB fallback).
+    const full_32g_094 = resolveInkling2PlacementPlanWithBudget(pack, mc, 4, 32 * gib, 0.94, null, .int8_per32, .none, 8, null, true, null, null, 0);
+    const occ_reduced = resolveInkling2PlacementPlanWithBudget(pack, mc, 4, 32 * gib, 0.94, 7200 * mib, .int8_per32, .none, 8, null, true, null, null, 0);
+    try std.testing.expect(full_32g_094.offload.can_fit);
+    try std.testing.expect(occ_reduced.sizing.blocks_per_visit <= full_32g_094.sizing.blocks_per_visit);
+    const occ_zero = resolveInkling2PlacementPlanWithBudget(pack, mc, 4, 32 * gib, 0.94, 0, .int8_per32, .none, 8, null, true, null, null, 0);
+    try std.testing.expect(!occ_zero.offload.can_fit);
 
     try std.testing.expectEqual(continuous_batch.SpeculatorMode.none, resolveInkling2ServeSpeculatorMode(.auto, true));
     try std.testing.expectEqual(continuous_batch.SpeculatorMode.none, resolveInkling2ServeSpeculatorMode(.dspark, true));

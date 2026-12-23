@@ -59,7 +59,7 @@ CPU SIMD (`AVX-512` / `AVX2` / ARM64 `NEON`) serves **`ctxprune-small`** (auto-s
 Default context sizing:
 - **Mistral-5-Nano:** `min(131072, model max)` (pass `--max-seq-len 262144` for `262K`; auto-fits KV / `dsa_kvstream` / chunk size to VRAM).
 - **Muse-Glimmer-1.5 / DeepSeek-V4.1:** `min(262144, model max)` (Muse-Glimmer steps down to `131072` if needed to fit VRAM).
-- **Inkling-2-Mini:** fits `--max-seq-len` to `--gpu-memory-utilization` (default `0.90`).
+- **Inkling-2-Mini:** fits `--max-seq-len` to `--gpu-memory-utilization` (default `0.94`).
 - **Qwen4:** `min(131072, model max)` (`TP=1`) or `min(262144, model max)` (`TP>=2`), auto-fit to VRAM.
 - **LFM3-Omni / `d1-2B` / `d1-Omni-2B`:** `min(32768, model max)` (SWA ring KV supports up to `256K` via `--max-seq-len`).
 - **`ctxprune-small` (`ModernBertForTokenClassification`):** `8,192`-token sliding windows with `1,024`-token overlap.
@@ -182,7 +182,7 @@ Tagged `v*` releases auto-publish the distroless image to `ghcr.io/blivioniag/hi
 | `--kv-host-tokens <tokens>` | — | `0` (`auto`) | integer >= 0 | Host pinned KV mirror capacity for Qwen4 / Mistral-5 KV streaming |
 | `--host-embed` / `--no-host-embed` | — | auto | flag | Keep token embeddings in host RAM vs VRAM (`Muse-Glimmer`, `Qwen4`, `Inkling-2`) |
 | `--moe-act <mode>` | — | `a8` | `a8` \| `a16` | MoE prefill activation precision (Inkling-2-Mini only) |
-| `--gpu-memory-utilization <f>` | — | `0.90` | `0.10..0.98` | Fraction of GPU VRAM used for sizing |
+| `--gpu-memory-utilization <f>` | — | `0.94` | `0.10..0.98` | Fraction of GPU VRAM used for sizing |
 | `--ram-budget-mb <n>` | — | `0` | `0` or `>= TP world` (MiB) | Host RAM offload budget (Inkling-2-Mini / Qwen4 / Mistral-5; required `> 0` for KV disk spill) |
 | `--moe-offload-pct <0..100>` | — | `auto` | `0..100` | Percentage of routed MoE experts to offload from VRAM (preserves AQL graphs) |
 | `--spill-dir <dir>` | — | `null` | directory path | Parent directory for private disk spill (Inkling-2-Mini / Qwen4 / Mistral-5; unsupported on `lfm3_omni`) |

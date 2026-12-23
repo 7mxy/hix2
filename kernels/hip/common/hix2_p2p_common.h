@@ -3,10 +3,75 @@
 #include "hix2_abi.h"
 #include "hix2_common.h"
 
+#ifndef HIX2_AR_MEGA_WAIT_MS
+#define HIX2_AR_MEGA_WAIT_MS 5000ull
+#endif
+
 struct Hix2P2pValIdxPair {
     float v;
     uint32_t idx;
 };
+
+struct Hix2P2pHierTopo {
+    uint32_t mode;            // 0 = coded_u4, 1 = int8_g32, 2 = raw_f16
+    uint32_t group_size;      // G peers per PCIe switch/island (>= 2)
+    uint32_t n_islands;       // world / G (>= 2)
+    uint32_t group_id;        // rank / G
+    uint32_t local_rank;      // rank % G
+    uint32_t group_base;      // group_id * G
+    uint32_t group_peer_mask; // intra-island peers excluding rank
+    uint32_t cross_peer_mask; // cross-island peers sharing local_rank excluding rank
+};
+
+// Decode hierarchical PCIe switch/island topology from `world`, `rank`, and `topo_cfg`:
+//   bits [1:0]: cross-island wire mode (0=coded_u4, 1=int8_g32, 2=raw_f16)
+//   bits [7:4]: explicit group_size from TopoInfo (0 => infer world/2 for even world >= 4)
+__device__ __forceinline__ Hix2P2pHierTopo hix2_p2p_decode_hier_topo(
+    uint32_t world,
+    uint32_t rank,
+    uint32_t topo_cfg) {
+    Hix2P2pHierTopo t{};
+    t.mode = topo_cfg & 0x3u;
+    const uint32_t cfg_g = (topo_cfg >> 4) & 0xFu;
+    const uint32_t g = (cfg_g != 0u)
+        ? cfg_g
+        : ((world >= 4u && (world & 1u) == 0u) ? (world >> 1) : 0u);
+    if (g < 2u || g >= world || (world % g) != 0u) {
+        return t;
+    }
+    t.group_size = g;
+    t.n_islands = world / g;
+    t.group_id = rank / g;
+    t.local_rank = rank - t.group_id * g;
+    t.group_base = t.group_id * g;
+    const uint32_t full_group = ((1u << g) - 1u) << t.group_base;
+    t.group_peer_mask = full_group & ~(1u << rank);
+    uint32_t cmask = 0u;
+    for (uint32_t isl = 0u; isl < t.n_islands; ++isl) {
+        if (isl != t.group_id) {
+            cmask |= (1u << (isl * g + t.local_rank));
+        }
+    }
+    t.cross_peer_mask = cmask;
+    return t;
+}
+
+// Resolve effective wait timeout ticks dynamically: explicit override > ps->wait_ticks >
+// configurable megakernel default (HIX2_AR_MEGA_WAIT_MS * ticks_per_ms).
+__device__ __forceinline__ uint64_t hix2_p2p_effective_wait_ticks(
+    G_CPTR(Hix2P2pState) ps,
+    uint64_t wait_ticks_override = 0ull) {
+    if (wait_ticks_override != 0ull) return wait_ticks_override;
+    if (ps->wait_ticks != 0ull) return ps->wait_ticks;
+    const uint64_t ticks_per_ms = (ps->ticks_per_ms != 0ull) ? ps->ticks_per_ms : 100000ull;
+    return HIX2_AR_MEGA_WAIT_MS * ticks_per_ms;
+}
+
+__device__ __forceinline__ uint64_t hix2_p2p_mega_wait_ticks(G_CPTR(Hix2P2pState) ps) {
+    const uint64_t ticks_per_ms = (ps->ticks_per_ms != 0ull) ? ps->ticks_per_ms : 100000ull;
+    const uint64_t cap = HIX2_AR_MEGA_WAIT_MS * ticks_per_ms;
+    return (ps->wait_ticks != 0ull && ps->wait_ticks < cap) ? ps->wait_ticks : cap;
+}
 
 __device__ __forceinline__ uint64_t hix2_p2p_ms_code(
     uint32_t phase, uint32_t peer, uint32_t seq, uint64_t ms, uint32_t bits) {
@@ -107,6 +172,28 @@ __device__ __forceinline__ void hix2_p2p_announce_fast(
     hix2_p2p_announce_impl<false, SelfRelease>(ps, rank, world, seq);
 }
 
+template <bool SelfRelease = true>
+__device__ __forceinline__ void hix2_p2p_announce_mask_fast(
+    G_CPTR(Hix2P2pState) ps,
+    uint32_t rank,
+    uint32_t peer_mask,
+    uint32_t seq) {
+    uint32_t m = peer_mask & ~(1u << rank);
+    while (m != 0u) {
+        const uint32_t j = static_cast<uint32_t>(__builtin_ctz(m));
+        m &= (m - 1u);
+        G_PTR(uint32_t) dst_flags = reinterpret_cast<G_PTR(uint32_t)>(ps->peer_flags_va[j]);
+        __hip_atomic_store(&dst_flags[rank], seq, __ATOMIC_RELAXED, __HIP_MEMORY_SCOPE_SYSTEM);
+    }
+    asm volatile("s_waitcnt_vscnt null, 0" ::: "memory");
+    G_PTR(uint32_t) self_flags = reinterpret_cast<G_PTR(uint32_t)>(ps->peer_flags_va[rank]);
+    __hip_atomic_store(
+        &self_flags[rank],
+        seq,
+        SelfRelease ? __ATOMIC_RELEASE : __ATOMIC_RELAXED,
+        __HIP_MEMORY_SCOPE_SYSTEM);
+}
+
 __device__ __forceinline__ bool hix2_p2p_peer_announced(
     G_CPTR(Hix2P2pState) ps,
     uint32_t j,
@@ -123,9 +210,10 @@ __device__ __forceinline__ bool hix2_p2p_wait_peers(
     uint32_t world,
     uint32_t seq,
     G_PTR(uint32_t) timeout_p,
-    G_PTR(uint64_t) report_p) {
+    G_PTR(uint64_t) report_p,
+    uint64_t wait_ticks_override = 0ull) {
     G_CPTR(uint32_t) myflags = reinterpret_cast<G_CPTR(uint32_t)>(ps->peer_flags_va[rank]);
-    const uint64_t wait_ticks = ps->wait_ticks;
+    const uint64_t wait_ticks = hix2_p2p_effective_wait_ticks(ps, wait_ticks_override);
     const uint64_t ticks_per_ms = (ps->ticks_per_ms != 0ull) ? ps->ticks_per_ms : 100000ull;
     const uint64_t slow_ticks = HIX2_AR_SLOW_MS * ticks_per_ms;
 
@@ -174,15 +262,18 @@ __device__ __forceinline__ bool hix2_p2p_wait_peers(
 }
 
 template <bool AcquireFence = false>
-__device__ __forceinline__ bool hix2_p2p_wait_peers_fast(
+__device__ __forceinline__ bool hix2_p2p_wait_mask_fast(
     G_CPTR(Hix2P2pState) ps,
     uint32_t rank,
-    uint32_t world,
-    uint32_t seq) {
+    uint32_t peer_mask,
+    uint32_t seq,
+    uint64_t wait_ticks_override = 0ull) {
     G_CPTR(uint32_t) myflags = reinterpret_cast<G_CPTR(uint32_t)>(ps->peer_flags_va[rank]);
+    uint32_t m = peer_mask & ~(1u << rank);
 
-    for (uint32_t j = 0u; j < world; ++j) {
-        if (j == rank) continue;
+    while (m != 0u) {
+        const uint32_t j = static_cast<uint32_t>(__builtin_ctz(m));
+        m &= (m - 1u);
         uint32_t poll_iter = 0u;
         uint64_t t0 = 0ull;
         uint64_t next_probe = 0ull;
@@ -194,7 +285,7 @@ __device__ __forceinline__ bool hix2_p2p_wait_peers_fast(
             __builtin_amdgcn_s_sleep(1);
             if ((++poll_iter & 255u) != 0u) continue;
             const uint64_t now = gpu_wall_clock64();
-            const uint64_t wait_ticks = ps->wait_ticks;
+            const uint64_t wait_ticks = hix2_p2p_effective_wait_ticks(ps, wait_ticks_override);
             const uint64_t ticks_per_ms = (ps->ticks_per_ms != 0ull) ? ps->ticks_per_ms : 100000ull;
             const uint64_t slow_ticks = HIX2_AR_SLOW_MS * ticks_per_ms;
             if (t0 == 0ull) {
@@ -228,6 +319,17 @@ __device__ __forceinline__ bool hix2_p2p_wait_peers_fast(
         __atomic_thread_fence(__ATOMIC_ACQUIRE);
     }
     return false;
+}
+
+template <bool AcquireFence = false>
+__device__ __forceinline__ bool hix2_p2p_wait_peers_fast(
+    G_CPTR(Hix2P2pState) ps,
+    uint32_t rank,
+    uint32_t world,
+    uint32_t seq,
+    uint64_t wait_ticks_override = 0ull) {
+    const uint32_t all_mask = (world >= 32u) ? 0xFFFFFFFFu : ((1u << world) - 1u);
+    return hix2_p2p_wait_mask_fast<AcquireFence>(ps, rank, all_mask, seq, wait_ticks_override);
 }
 
 __device__ __forceinline__ float4 hix2_p2p_load_sum_f4(
@@ -314,7 +416,8 @@ __device__ __forceinline__ bool hix2_p2p_is_aborted(G_CPTR(Hix2P2pState) ps) {
 
 __device__ __forceinline__ bool hix2_p2p_cta0_sync_seq(
     G_CPTR(Hix2P2pState) ps,
-    uint32_t seq) {
+    uint32_t seq,
+    uint64_t wait_ticks_override = 0ull) {
     const uint32_t rank = ps->rank;
     const uint32_t world = ps->world;
     G_PTR(uint32_t) timeout_p = reinterpret_cast<G_PTR(uint32_t)>(ps->timeout_va);
@@ -325,7 +428,52 @@ __device__ __forceinline__ bool hix2_p2p_cta0_sync_seq(
         __ATOMIC_RELAXED,
         __HIP_MEMORY_SCOPE_AGENT);
     hix2_p2p_announce(ps, rank, world, seq);
-    return hix2_p2p_wait_peers<false>(ps, rank, world, seq, timeout_p, report_p);
+    return hix2_p2p_wait_peers<false>(ps, rank, world, seq, timeout_p, report_p, wait_ticks_override);
+}
+
+// Non-temporal streaming P2P push (bypass L2/L3 for PCIe write-combining).
+__device__ __forceinline__ void hix2_p2p_push_f16_nt(
+    G_CPTR(Hix2P2pState) ps,
+    uint32_t seq,
+    G_CPTR(uint16_t) src_f16,
+    uint32_t n_elems,
+    uint32_t gid,
+    uint32_t gstride) {
+    const uint32_t rank = ps->rank;
+    const uint32_t world = ps->world;
+    const uint32_t slot = seq & 1u;
+    const bool pow2_world = (world & (world - 1u)) == 0u;
+    if (((reinterpret_cast<uint64_t>(src_f16) & 15ull) == 0ull) && ((n_elems & 7u) == 0u)) {
+        const uint32_t n4 = n_elems >> 3;
+        const uint64_t max_u4 = ps->max_bytes >> 4;
+        const uint64_t dst_off4 = (static_cast<uint64_t>(slot) * world + rank) * max_u4;
+        G_CPTR(uint4) src4 = reinterpret_cast<G_CPTR(uint4)>(src_f16);
+        for (uint32_t i = gid; i < n4; i += gstride) {
+            const uint4 v = src4[i];
+            const v4u32 vv{v.x, v.y, v.z, v.w};
+            for (uint32_t k = 1u; k < world; ++k) {
+                const uint32_t j = pow2_world
+                    ? (rank ^ k)
+                    : ((rank + k < world) ? (rank + k) : (rank + k - world));
+                G_PTR(v4u32) peer4 = reinterpret_cast<G_PTR(v4u32)>(ps->peer_stage_va[j]) + dst_off4;
+                __builtin_nontemporal_store(vv, peer4 + i);
+            }
+        }
+    } else {
+        const uint64_t max_u16 = ps->max_bytes >> 1;
+        const uint64_t dst_off = (static_cast<uint64_t>(slot) * world + rank) * max_u16;
+        for (uint32_t i = gid; i < n_elems; i += gstride) {
+            const uint16_t v = src_f16[i];
+            for (uint32_t k = 1u; k < world; ++k) {
+                const uint32_t j = pow2_world
+                    ? (rank ^ k)
+                    : ((rank + k < world) ? (rank + k) : (rank + k - world));
+                G_PTR(uint16_t) peer = reinterpret_cast<G_PTR(uint16_t)>(ps->peer_stage_va[j]) + dst_off;
+                __builtin_nontemporal_store(v, peer + i);
+            }
+        }
+    }
+    asm volatile("s_waitcnt_vscnt null, 0" ::: "memory");
 }
 
 __device__ __forceinline__ void hix2_p2p_push_f16(

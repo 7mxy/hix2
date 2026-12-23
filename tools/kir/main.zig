@@ -166,6 +166,7 @@ fn cmdCheckIsa(
     var hsaco_path_opt: ?[]const u8 = null;
     var kernel_opt: ?[]const u8 = null;
     var max_vgprs_opt: ?u32 = null;
+    var max_sgprs_opt: ?u32 = null;
     var threads_per_wg: ?u32 = null;
     var min_waves: ?u32 = null;
     var expected_waves: ?u32 = null;
@@ -189,6 +190,9 @@ fn cmdCheckIsa(
         } else if (std.mem.eql(u8, arg, "--max-vgprs")) {
             const v = try nextArgVal(it, arg, err_w);
             max_vgprs_opt = std.fmt.parseInt(u32, v, 10) catch return error.InvalidArgs;
+        } else if (std.mem.eql(u8, arg, "--max-sgprs")) {
+            const v = try nextArgVal(it, arg, err_w);
+            max_sgprs_opt = std.fmt.parseInt(u32, v, 10) catch return error.InvalidArgs;
         } else if (std.mem.eql(u8, arg, "--require-insn")) {
             try require_insns.append(allocator, try nextArgVal(it, arg, err_w));
         } else if (std.mem.eql(u8, arg, "--forbid-insn")) {
@@ -208,7 +212,7 @@ fn cmdCheckIsa(
         } else if (std.mem.eql(u8, arg, "--json")) {
             json_mode = true;
         } else if (std.mem.eql(u8, arg, "--help") or std.mem.eql(u8, arg, "-h")) {
-            try out.writeAll("Usage: kir check-isa --hsaco <path> --kernel <name> --max-vgprs <n> [--mcpu <arch>] [--llvm-bin <dir>] [--require-insn <pat>] [--forbid-insn <pat>] [--threads-per-wg <n>] [--min-waves-per-simd <n>] [--expected-waves-per-simd <n>] [--max-occupancy-delta <n>] [--json]\n");
+            try out.writeAll("Usage: kir check-isa --hsaco <path> --kernel <name> --max-vgprs <n> [--max-sgprs <n>] [--mcpu <arch>] [--llvm-bin <dir>] [--require-insn <pat>] [--forbid-insn <pat>] [--threads-per-wg <n>] [--min-waves-per-simd <n>] [--expected-waves-per-simd <n>] [--max-occupancy-delta <n>] [--json]\n");
             return 0;
         } else {
             try err_w.print("Unknown check-isa flag: {s}\n", .{arg});
@@ -252,6 +256,7 @@ fn cmdCheckIsa(
         .meta = meta,
         .kd_vgprs = kd_vgprs,
         .max_vgprs = max_vgprs,
+        .max_sgprs = max_sgprs_opt,
         .k_dis = k_dis,
         .require_insns = require_insns.items,
         .forbid_insns = forbid_insns.items,

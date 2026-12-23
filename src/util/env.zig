@@ -14,6 +14,7 @@ pub const Subsystem = enum {
     loader,
     model_qwen4,
     model_mistral5,
+    model_deepseek41,
     speculator,
     external_hf,
 };
@@ -96,6 +97,12 @@ pub const Names = struct {
     pub const m5_plain8_gemv: [:0]const u8 = "HIX2_M5_PLAIN8_GEMV";
     pub const m5_smalln_gemv: [:0]const u8 = "HIX2_M5_SMALLN_GEMV";
 
+    // DeepSeek-V4.1 unified RDNA2 A/B toggles (`src/model/deepseek41/*.zig`, `src/sched/p2p_tp.zig`)
+    pub const p2p_hier: [:0]const u8 = "HIX2_P2P_HIER";
+    pub const dsv41_i8_idx: [:0]const u8 = "HIX2_DSV41_I8_IDX";
+    pub const dsv41_kv_i8: [:0]const u8 = "HIX2_DSV41_KV_I8";
+    pub const dsv41_mega: [:0]const u8 = "HIX2_DSV41_MEGA";
+
     // Standard HuggingFace & POSIX vars read alongside HIX2_*
     pub const hf_hub_offline: [:0]const u8 = "HF_HUB_OFFLINE";
     pub const hf_home: [:0]const u8 = "HF_HOME";
@@ -158,6 +165,10 @@ pub const HIX2_ENV_DOCS = [_]EnvVarDoc{
     .{ .name = Names.m5_gdp_split, .subsystem = .model_mistral5, .values = "0|1", .default_value = "1", .description = "Enable split multi-CTA GDP decode recurrence across batches/banks for Mistral-5 (A/B toggle)" },
     .{ .name = Names.m5_dsa_4head, .subsystem = .model_mistral5, .values = "0|1", .default_value = "1", .description = "Enable 4-head Wave32 DSA MQA decode kernel for sm<=2 on Mistral-5 (A/B toggle)" },
     .{ .name = Names.m5_moe_dual_ar, .subsystem = .model_mistral5, .values = "0|1", .default_value = "1", .description = "Combine Shortcut MoE latent + shared_out all-reduce into a single TP collective on Mistral-5 (A/B toggle)" },
+    .{ .name = Names.p2p_hier, .subsystem = .sched, .values = "auto|1|0", .default_value = "auto", .description = "2-level hierarchical PCIe-switch PLX AllReduce (A/B toggle)" },
+    .{ .name = Names.dsv41_i8_idx, .subsystem = .model_deepseek41, .values = "auto|1|0", .default_value = "auto", .description = "INT8 sdot4 BM64 indexer scoring on DeepSeek-V4.1 RDNA (A/B toggle)" },
+    .{ .name = Names.dsv41_kv_i8, .subsystem = .model_deepseek41, .values = "auto|1|0", .default_value = "auto", .description = "INT8 per-32 compressed main KV + split-K MQA8 MLA on DeepSeek-V4.1 RDNA (A/B toggle)" },
+    .{ .name = Names.dsv41_mega, .subsystem = .model_deepseek41, .values = "auto|1|0", .default_value = "auto", .description = "Persistent Wave32 decode megakernel on DeepSeek-V4.1 RDNA (A/B toggle)" },
     .{ .name = Names.m5_graph_mtp, .subsystem = .model_mistral5, .values = "0|1", .default_value = "1", .description = "Enable AQL graph capture/replay for Mistral-5 MTP draft and verify steps (A/B toggle)" },
     .{ .name = Names.m5_batch_mtp, .subsystem = .model_mistral5, .values = "0|1", .default_value = "1", .description = "Enable batched c>=2 MTP verify/draft execution on Mistral-5 (A/B toggle)" },
     .{ .name = Names.m5_plain8_gemv, .subsystem = .model_mistral5, .values = "0|1", .default_value = "1", .description = "Enable HIX2-KIR plain8 SoA zero-LDS decode GEMV kernels for Mistral-5 (A/B toggle)" },
@@ -310,7 +321,7 @@ pub const CodedMode = enum(u8) {
 var cli_p2p_mode_override: std.atomic.Value(u8) = std.atomic.Value(u8).init(0);
 
 pub fn setP2pModeOverride(mode: ?P2pMode) void {
-    cli_p2p_mode_override.store(if (mode) |m| @intFromEnum(m) else 0, .release);
+    cli_p2p_mode_override.store(if (mode) |m| @backingInt(m) else 0, .release);
 }
 
 pub fn parseP2pMode(s: []const u8) ?P2pMode {
@@ -560,6 +571,36 @@ pub fn isM5SmallnGemvEnabled() bool {
     return parseBoolZeroFalse(s);
 }
 
+pub const AutoToggle = enum { auto, on, off };
+
+pub fn parseAutoToggle(raw: []const u8) ?AutoToggle {
+    if (std.ascii.eqlIgnoreCase(raw, "auto")) return .auto;
+    if (std.mem.eql(u8, raw, "1") or std.ascii.eqlIgnoreCase(raw, "on") or std.ascii.eqlIgnoreCase(raw, "true")) return .on;
+    if (std.mem.eql(u8, raw, "0") or std.ascii.eqlIgnoreCase(raw, "off") or std.ascii.eqlIgnoreCase(raw, "false")) return .off;
+    return null;
+}
+
+pub fn getAutoToggle(name: [:0]const u8) AutoToggle {
+    const s = getRawSlice(name) orelse return .auto;
+    return parseAutoToggle(s) orelse .auto;
+}
+
+pub fn getP2pHierMode() AutoToggle {
+    return getAutoToggle(Names.p2p_hier);
+}
+
+pub fn getDsv41I8IdxMode() AutoToggle {
+    return getAutoToggle(Names.dsv41_i8_idx);
+}
+
+pub fn getDsv41KvI8Mode() AutoToggle {
+    return getAutoToggle(Names.dsv41_kv_i8);
+}
+
+pub fn getDsv41MegaMode() AutoToggle {
+    return getAutoToggle(Names.dsv41_mega);
+}
+
 // ---------------------------------------------------------------------------
 // Tests
 // ---------------------------------------------------------------------------
@@ -791,4 +832,17 @@ test "Mistral-5 decode A/B toggle env vars default to on" {
     if (std.c.getenv(Names.m5_moe_dual_ar) == null) try std.testing.expect(isM5MoeDualArEnabled());
     if (std.c.getenv(Names.m5_graph_mtp) == null) try std.testing.expect(isM5GraphMtpEnabled());
     if (std.c.getenv(Names.m5_batch_mtp) == null) try std.testing.expect(isM5BatchMtpEnabled());
+}
+
+test "DeepSeek-V4.1 unified auto|1|0 toggles default to auto" {
+    try std.testing.expectEqual(@as(?AutoToggle, .auto), parseAutoToggle("auto"));
+    try std.testing.expectEqual(@as(?AutoToggle, .on), parseAutoToggle("1"));
+    try std.testing.expectEqual(@as(?AutoToggle, .on), parseAutoToggle("true"));
+    try std.testing.expectEqual(@as(?AutoToggle, .off), parseAutoToggle("0"));
+    try std.testing.expectEqual(@as(?AutoToggle, .off), parseAutoToggle("false"));
+    try std.testing.expectEqual(@as(?AutoToggle, null), parseAutoToggle("bogus"));
+    if (std.c.getenv(Names.p2p_hier) == null) try std.testing.expectEqual(AutoToggle.auto, getP2pHierMode());
+    if (std.c.getenv(Names.dsv41_i8_idx) == null) try std.testing.expectEqual(AutoToggle.auto, getDsv41I8IdxMode());
+    if (std.c.getenv(Names.dsv41_kv_i8) == null) try std.testing.expectEqual(AutoToggle.auto, getDsv41KvI8Mode());
+    if (std.c.getenv(Names.dsv41_mega) == null) try std.testing.expectEqual(AutoToggle.auto, getDsv41MegaMode());
 }

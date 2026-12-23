@@ -1,5 +1,6 @@
 // HIX2-KIR: DeepSeek-V4.1 MoE Router (sqrtsoftplus + noaux_tc), Clamped SwiGLU, Accum, and BF16/F16 Dense GEMV
 #include "hix2_abi.h"
+#include "hix2_arch_spec.h"
 #include "hix2_common.h"
 #include "hix2_fwht.h"
 
@@ -144,46 +145,64 @@ void hix2_ds41_router_p1(Hix2Ds41RouterSplitArgs a) {
     }
 }
 
+// Register-resident parallel top-k over n_experts <= 512:
+// keeps both elements per thread in VGPRs (eliminates s_choice[512] = 2 KiB LDS) and
+// double-buffers wave results so each top-k slot costs 1 barrier instead of 2.
 extern "C" __global__ __launch_bounds__(256)
 void hix2_ds41_router_p2(Hix2Ds41RouterSplitArgs a) {
     const uint32_t m = blockIdx.x;
     if (m >= a.m_tokens || a.n_experts > 512u) return;
     const uint32_t tid = threadIdx.x;
+    const uint32_t wave = tid >> 5;
+    const uint32_t lane = tid & 31u;
 
     G_CPTR(float) sc_row = reinterpret_cast<G_CPTR(float)>(a.scores_va) + static_cast<uint64_t>(m) * a.n_experts;
     G_CPTR(float) ch_row = reinterpret_cast<G_CPTR(float)>(a.choices_va) + static_cast<uint64_t>(m) * a.n_experts;
     G_PTR(int32_t) out_eids = reinterpret_cast<G_PTR(int32_t)>(a.out_eids_va) + static_cast<uint64_t>(m) * a.top_k;
     G_PTR(float) out_w = reinterpret_cast<G_PTR(float)>(a.out_weights_va) + static_cast<uint64_t>(m) * a.top_k;
 
-    __shared__ float s_choice[512];
-    __shared__ float s_val[8];
-    __shared__ uint32_t s_idx[8];
-    for (uint32_t e = tid; e < a.n_experts; e += 256u) {
-        s_choice[e] = ch_row[e];
-    }
-    __syncthreads();
+    __shared__ float s_val[2][8];
+    __shared__ uint32_t s_idx[2][8];
+
+    float c0 = (tid < a.n_experts) ? ch_row[tid] : -__builtin_huge_valf();
+    float c1 = (tid + 256u < a.n_experts) ? ch_row[tid + 256u] : -__builtin_huge_valf();
 
     float sel_sum = 0.0f;
     for (uint32_t slot = 0u; slot < a.top_k; ++slot) {
-        float bv = -__builtin_huge_valf();
-        uint32_t bi = 0xFFFFFFFFu;
-        for (uint32_t e = tid; e < a.n_experts; e += 256u) {
-            const float cv = s_choice[e];
-            if (cv > bv || (cv == bv && e < bi)) {
-                bv = cv;
-                bi = e;
-            }
+        const uint32_t buf = slot & 1u;
+        float bv = c0;
+        uint32_t bi = (tid < a.n_experts) ? tid : 0xFFFFFFFFu;
+        if (c1 > bv) {
+            bv = c1;
+            bi = tid + 256u;
         }
-        hix2_block_argmax_256(bv, bi, tid, s_val, s_idx);
-        const uint32_t best = s_idx[0];
+        hix2_argmax_step<16>(bv, bi);
+        hix2_argmax_step<8>(bv, bi);
+        hix2_argmax_step<4>(bv, bi);
+        hix2_argmax_step<2>(bv, bi);
+        hix2_argmax_step<1>(bv, bi);
+        if (lane == 0u) {
+            s_val[buf][wave] = bv;
+            s_idx[buf][wave] = bi;
+        }
+        __syncthreads();
+
+        float wv = (lane < 8u) ? s_val[buf][lane] : -__builtin_huge_valf();
+        uint32_t wi = (lane < 8u) ? s_idx[buf][lane] : 0xFFFFFFFFu;
+        hix2_argmax_step<4>(wv, wi);
+        hix2_argmax_step<2>(wv, wi);
+        hix2_argmax_step<1>(wv, wi);
+        const uint32_t best = static_cast<uint32_t>(__shfl(static_cast<int>(wi), 0, HIX2_WAVE_SIZE));
+
+        if (tid == best) c0 = -__builtin_huge_valf();
+        if (tid + 256u == best) c1 = -__builtin_huge_valf();
+
         if (tid == 0u) {
             const float w = sc_row[best];
             out_eids[slot] = static_cast<int32_t>(best);
             out_w[slot] = w;
             sel_sum += w;
-            s_choice[best] = -__builtin_huge_valf();
         }
-        __syncthreads();
     }
     if (tid == 0u) {
         const float mul = (a.norm_topk_prob != 0u && sel_sum > 0.0f)
@@ -191,6 +210,333 @@ void hix2_ds41_router_p2(Hix2Ds41RouterSplitArgs a) {
             : a.routed_scaling_factor;
         for (uint32_t slot = 0u; slot < a.top_k; ++slot) {
             out_w[slot] *= mul;
+        }
+    }
+}
+
+// Tiled 32x64x32 router GEMM for M >= 32 (BF16 exact FP32 FMA or FP16 native v_dot2_f32_f16).
+// Consumes existing Hix2Ds41RouterSplitArgs; grid = (ceil(n_experts/64), ceil(m_tokens/32), 1), block = 256.
+// Writes scores_va and choices_va directly for hix2_ds41_router_p2.
+extern "C" __global__ __launch_bounds__(256)
+void hix2_ds41_router_gemm_bf16(Hix2Ds41RouterSplitArgs a) {
+    const uint32_t n_tiles_n = (a.n_experts + 63u) >> 6;
+    const uint32_t n_tiles_m = (a.m_tokens + 31u) >> 5;
+    const uint32_t bid = static_cast<uint32_t>(blockIdx.y) * n_tiles_n + static_cast<uint32_t>(blockIdx.x);
+    if (bid >= n_tiles_m * n_tiles_n) return;
+
+    constexpr uint32_t kGroupM = static_cast<uint32_t>(hix2_kir::kTargetArch.default_rast_m(8, 4));
+    const uint32_t group_blocks = kGroupM * n_tiles_n;
+    const uint32_t group_id = bid / group_blocks;
+    const uint32_t id_in_group = bid - group_id * group_blocks;
+    const uint32_t first_bm = group_id * kGroupM;
+    const uint32_t gm = (n_tiles_m - first_bm < kGroupM) ? (n_tiles_m - first_bm) : kGroupM;
+    const uint32_t bm = first_bm + (id_in_group % gm);
+    const uint32_t col_in_gm = id_in_group / gm;
+    const uint32_t bn = ((bm & 1u) == 0u) ? col_in_gm : (n_tiles_n - 1u - col_in_gm);
+    const uint32_t m_base = bm * 32u;
+    const uint32_t n_base = bn * 64u;
+
+    const uint32_t tid = threadIdx.x;
+    const uint32_t wave = tid >> 5;
+    const uint32_t lane = tid & 31u;
+    const uint32_t wm = wave >> 2; // 0..1 (16 M-rows/wave)
+    const uint32_t wn = wave & 3u; // 0..3 (16 N-cols/wave)
+    const uint32_t lm = lane & 3u; // 4 M-rows/thread
+    const uint32_t ln = lane >> 2; // 8 lanes * 2 cols = 16 N-cols/wave
+
+    __shared__ uint32_t sX[32][17]; // 32 rows x 16 pairs (32 uint16_t), padded for bank-conflict freedom
+    __shared__ uint32_t sW[64][17]; // 64 cols x 16 pairs (32 uint16_t)
+
+    G_CPTR(uint16_t) x_ptr = reinterpret_cast<G_CPTR(uint16_t)>(a.x_va);
+    G_CPTR(uint16_t) w_ptr = reinterpret_cast<G_CPTR(uint16_t)>(a.gate_w_va);
+    G_CPTR(float) bias = reinterpret_cast<G_CPTR(float)>(a.gate_bias_va);
+
+    const bool vec_ok = ((a.hidden & 7u) == 0u) && (((a.x_va | a.gate_w_va) & 15ull) == 0ull);
+    const uint32_t x_row_l = tid >> 2;
+    const uint32_t x_k4 = tid & 3u;
+    const uint32_t x_row_g = m_base + x_row_l;
+    const uint32_t w_row_l = tid >> 2;
+    const uint32_t w_k4 = tid & 3u;
+    const uint32_t w_row_g = n_base + w_row_l;
+
+    float acc[4][2];
+    #pragma unroll
+    for (int r = 0; r < 4; ++r) {
+        acc[r][0] = 0.0f;
+        acc[r][1] = 0.0f;
+    }
+
+    for (uint32_t k0 = 0u; k0 < a.hidden; k0 += 32u) {
+        if (vec_ok) {
+            if (tid < 128u) {
+                const uint32_t kx = k0 + x_k4 * 8u;
+                uint4 xv = make_uint4(0u, 0u, 0u, 0u);
+                if (x_row_g < a.m_tokens && kx < a.hidden) {
+                    xv = *reinterpret_cast<G_CPTR(uint4)>(x_ptr + static_cast<uint64_t>(x_row_g) * a.hidden + kx);
+                }
+                sX[x_row_l][x_k4 * 4u + 0u] = xv.x;
+                sX[x_row_l][x_k4 * 4u + 1u] = xv.y;
+                sX[x_row_l][x_k4 * 4u + 2u] = xv.z;
+                sX[x_row_l][x_k4 * 4u + 3u] = xv.w;
+            }
+            {
+                const uint32_t kw = k0 + w_k4 * 8u;
+                uint4 wv = make_uint4(0u, 0u, 0u, 0u);
+                if (w_row_g < a.n_experts && kw < a.hidden) {
+                    wv = *reinterpret_cast<G_CPTR(uint4)>(w_ptr + static_cast<uint64_t>(w_row_g) * a.hidden + kw);
+                }
+                sW[w_row_l][w_k4 * 4u + 0u] = wv.x;
+                sW[w_row_l][w_k4 * 4u + 1u] = wv.y;
+                sW[w_row_l][w_k4 * 4u + 2u] = wv.z;
+                sW[w_row_l][w_k4 * 4u + 3u] = wv.w;
+            }
+        } else {
+            if (tid < 128u) {
+                const uint32_t kx = k0 + x_k4 * 8u;
+                #pragma unroll
+                for (uint32_t p = 0u; p < 4u; ++p) {
+                    const uint32_t c = kx + p * 2u;
+                    const uint32_t lo = (x_row_g < a.m_tokens && c < a.hidden) ? x_ptr[static_cast<uint64_t>(x_row_g) * a.hidden + c] : 0u;
+                    const uint32_t hi = (x_row_g < a.m_tokens && c + 1u < a.hidden) ? x_ptr[static_cast<uint64_t>(x_row_g) * a.hidden + c + 1u] : 0u;
+                    sX[x_row_l][x_k4 * 4u + p] = lo | (hi << 16);
+                }
+            }
+            {
+                const uint32_t kw = k0 + w_k4 * 8u;
+                #pragma unroll
+                for (uint32_t p = 0u; p < 4u; ++p) {
+                    const uint32_t c = kw + p * 2u;
+                    const uint32_t lo = (w_row_g < a.n_experts && c < a.hidden) ? w_ptr[static_cast<uint64_t>(w_row_g) * a.hidden + c] : 0u;
+                    const uint32_t hi = (w_row_g < a.n_experts && c + 1u < a.hidden) ? w_ptr[static_cast<uint64_t>(w_row_g) * a.hidden + c + 1u] : 0u;
+                    sW[w_row_l][w_k4 * 4u + p] = lo | (hi << 16);
+                }
+            }
+        }
+        __syncthreads();
+
+        const uint32_t m_l0 = wm * 16u + lm * 4u;
+        const uint32_t n_l0 = wn * 16u + ln * 2u;
+        if (a.w_is_bf16 != 0u) {
+            #pragma unroll 4
+            for (uint32_t kk = 0u; kk < 16u; ++kk) {
+                const uint32_t wp0 = sW[n_l0 + 0u][kk];
+                const uint32_t wp1 = sW[n_l0 + 1u][kk];
+                const float w00 = hix2_bf16_bits2f(static_cast<uint16_t>(wp0 & 0xFFFFu));
+                const float w01 = hix2_bf16_bits2f(static_cast<uint16_t>(wp0 >> 16));
+                const float w10 = hix2_bf16_bits2f(static_cast<uint16_t>(wp1 & 0xFFFFu));
+                const float w11 = hix2_bf16_bits2f(static_cast<uint16_t>(wp1 >> 16));
+                #pragma unroll
+                for (int r = 0; r < 4; ++r) {
+                    float x0, x1;
+                    hix2_unpack_h2_word(sX[m_l0 + static_cast<uint32_t>(r)][kk], x0, x1);
+                    acc[r][0] = fmaf(x1, w01, fmaf(x0, w00, acc[r][0]));
+                    acc[r][1] = fmaf(x1, w11, fmaf(x0, w10, acc[r][1]));
+                }
+            }
+        } else {
+            #pragma unroll 4
+            for (uint32_t kk = 0u; kk < 16u; ++kk) {
+                const uint32_t wp0 = sW[n_l0 + 0u][kk];
+                const uint32_t wp1 = sW[n_l0 + 1u][kk];
+                #pragma unroll
+                for (int r = 0; r < 4; ++r) {
+                    const uint32_t xp = sX[m_l0 + static_cast<uint32_t>(r)][kk];
+                    acc[r][0] = hix2_dot2_u32(xp, wp0, acc[r][0]);
+                    acc[r][1] = hix2_dot2_u32(xp, wp1, acc[r][1]);
+                }
+            }
+        }
+        __syncthreads();
+    }
+
+    float b_c[2];
+    #pragma unroll
+    for (int c = 0; c < 2; ++c) {
+        const uint32_t col = n_base + wn * 16u + ln * 2u + static_cast<uint32_t>(c);
+        b_c[c] = (bias != nullptr && col < a.n_experts) ? bias[col] : 0.0f;
+    }
+    G_PTR(float) scores = reinterpret_cast<G_PTR(float)>(a.scores_va);
+    G_PTR(float) choices = reinterpret_cast<G_PTR(float)>(a.choices_va);
+    #pragma unroll
+    for (int r = 0; r < 4; ++r) {
+        const uint32_t row = m_base + wm * 16u + lm * 4u + static_cast<uint32_t>(r);
+        if (row < a.m_tokens) {
+            #pragma unroll
+            for (int c = 0; c < 2; ++c) {
+                const uint32_t col = n_base + wn * 16u + ln * 2u + static_cast<uint32_t>(c);
+                if (col < a.n_experts) {
+                    const float dot = acc[r][c];
+                    const float sc = (a.scoring_sqrtsoftplus != 0u)
+                        ? sqrtf(fmaxf(ds41_softplus_f32(dot), 1.0e-30f))
+                        : ds41_sigmoid_f32(dot);
+                    const uint64_t idx = static_cast<uint64_t>(row) * a.n_experts + col;
+                    scores[idx] = sc;
+                    choices[idx] = sc + b_c[c];
+                }
+            }
+        }
+    }
+}
+
+// Hix2Ds41RouterGemmI8Args is defined in abi/deepseek41/hix2_deepseek41_abi.h.
+
+// Tiled 32x64x64 sdot4 int8 router GEMM for M >= 32 (zero wasted lanes on n_experts=384).
+// Grid = (ceil(n_experts/64), ceil(m_tokens/32), 1), block = 256.
+// Writes scores_va and choices_va directly for hix2_ds41_router_p2.
+extern "C" __global__ __launch_bounds__(256)
+void hix2_ds41_router_gemm_i8(Hix2Ds41RouterGemmI8Args a) {
+    const uint32_t n_tiles_n = (a.n_experts + 63u) >> 6;
+    const uint32_t n_tiles_m = (a.m_tokens + 31u) >> 5;
+    const uint32_t bid = static_cast<uint32_t>(blockIdx.y) * n_tiles_n + static_cast<uint32_t>(blockIdx.x);
+    if (bid >= n_tiles_m * n_tiles_n) return;
+
+    constexpr uint32_t kGroupM = static_cast<uint32_t>(hix2_kir::kTargetArch.default_rast_m(8, 4));
+    const uint32_t group_blocks = kGroupM * n_tiles_n;
+    const uint32_t group_id = bid / group_blocks;
+    const uint32_t id_in_group = bid - group_id * group_blocks;
+    const uint32_t first_bm = group_id * kGroupM;
+    const uint32_t gm = (n_tiles_m - first_bm < kGroupM) ? (n_tiles_m - first_bm) : kGroupM;
+    const uint32_t bm = first_bm + (id_in_group % gm);
+    const uint32_t col_in_gm = id_in_group / gm;
+    const uint32_t bn = ((bm & 1u) == 0u) ? col_in_gm : (n_tiles_n - 1u - col_in_gm);
+    const uint32_t m_base = bm * 32u;
+    const uint32_t n_base = bn * 64u;
+
+    const uint32_t tid = threadIdx.x;
+    const uint32_t wave = tid >> 5;
+    const uint32_t lane = tid & 31u;
+    const uint32_t wm = wave >> 2;
+    const uint32_t wn = wave & 3u;
+    const uint32_t lm = lane & 3u;
+    const uint32_t ln = lane >> 2;
+
+    __shared__ uint32_t sX[32][17]; // 32 rows x 64 bytes (16 u32 words)
+    __shared__ uint32_t sW[64][17]; // 64 cols x 64 bytes (16 u32 words)
+
+    G_CPTR(int8_t) x_ptr = reinterpret_cast<G_CPTR(int8_t)>(a.x_i8_va);
+    G_CPTR(int8_t) w_ptr = reinterpret_cast<G_CPTR(int8_t)>(a.gate_i8_va);
+
+    const bool vec_ok = ((a.hidden & 15u) == 0u) && (((a.x_i8_va | a.gate_i8_va) & 15ull) == 0ull);
+    const uint32_t x_row_l = tid >> 2;
+    const uint32_t x_k4 = tid & 3u;
+    const uint32_t x_row_g = m_base + x_row_l;
+    const uint32_t w_row_l = tid >> 2;
+    const uint32_t w_k4 = tid & 3u;
+    const uint32_t w_row_g = n_base + w_row_l;
+
+    int32_t acc[4][2];
+    #pragma unroll
+    for (int r = 0; r < 4; ++r) {
+        acc[r][0] = 0;
+        acc[r][1] = 0;
+    }
+
+    for (uint32_t k0 = 0u; k0 < a.hidden; k0 += 64u) {
+        if (vec_ok) {
+            if (tid < 128u) {
+                const uint32_t kx = k0 + x_k4 * 16u;
+                uint4 xv = make_uint4(0u, 0u, 0u, 0u);
+                if (x_row_g < a.m_tokens && kx < a.hidden) {
+                    xv = *reinterpret_cast<G_CPTR(uint4)>(x_ptr + static_cast<uint64_t>(x_row_g) * a.hidden + kx);
+                }
+                sX[x_row_l][x_k4 * 4u + 0u] = xv.x;
+                sX[x_row_l][x_k4 * 4u + 1u] = xv.y;
+                sX[x_row_l][x_k4 * 4u + 2u] = xv.z;
+                sX[x_row_l][x_k4 * 4u + 3u] = xv.w;
+            }
+            {
+                const uint32_t kw = k0 + w_k4 * 16u;
+                uint4 wv = make_uint4(0u, 0u, 0u, 0u);
+                if (w_row_g < a.n_experts && kw < a.hidden) {
+                    wv = *reinterpret_cast<G_CPTR(uint4)>(w_ptr + static_cast<uint64_t>(w_row_g) * a.hidden + kw);
+                }
+                sW[w_row_l][w_k4 * 4u + 0u] = wv.x;
+                sW[w_row_l][w_k4 * 4u + 1u] = wv.y;
+                sW[w_row_l][w_k4 * 4u + 2u] = wv.z;
+                sW[w_row_l][w_k4 * 4u + 3u] = wv.w;
+            }
+        } else {
+            if (tid < 128u) {
+                const uint32_t kx = k0 + x_k4 * 16u;
+                #pragma unroll
+                for (uint32_t p = 0u; p < 4u; ++p) {
+                    uint32_t pack = 0u;
+                    #pragma unroll
+                    for (uint32_t b = 0u; b < 4u; ++b) {
+                        const uint32_t c = kx + p * 4u + b;
+                        if (x_row_g < a.m_tokens && c < a.hidden) {
+                            pack |= static_cast<uint32_t>(static_cast<uint8_t>(x_ptr[static_cast<uint64_t>(x_row_g) * a.hidden + c])) << (b * 8u);
+                        }
+                    }
+                    sX[x_row_l][x_k4 * 4u + p] = pack;
+                }
+            }
+            {
+                const uint32_t kw = k0 + w_k4 * 16u;
+                #pragma unroll
+                for (uint32_t p = 0u; p < 4u; ++p) {
+                    uint32_t pack = 0u;
+                    #pragma unroll
+                    for (uint32_t b = 0u; b < 4u; ++b) {
+                        const uint32_t c = kw + p * 4u + b;
+                        if (w_row_g < a.n_experts && c < a.hidden) {
+                            pack |= static_cast<uint32_t>(static_cast<uint8_t>(w_ptr[static_cast<uint64_t>(w_row_g) * a.hidden + c])) << (b * 8u);
+                        }
+                    }
+                    sW[w_row_l][w_k4 * 4u + p] = pack;
+                }
+            }
+        }
+        __syncthreads();
+
+        const uint32_t m_l0 = wm * 16u + lm * 4u;
+        const uint32_t n_l0 = wn * 16u + ln * 2u;
+        #pragma unroll 4
+        for (uint32_t kk = 0u; kk < 16u; ++kk) {
+            const int32_t w0 = static_cast<int32_t>(sW[n_l0 + 0u][kk]);
+            const int32_t w1 = static_cast<int32_t>(sW[n_l0 + 1u][kk]);
+            #pragma unroll
+            for (int r = 0; r < 4; ++r) {
+                const int32_t xv = static_cast<int32_t>(sX[m_l0 + static_cast<uint32_t>(r)][kk]);
+                acc[r][0] = sdot4_i8(w0, xv, acc[r][0]);
+                acc[r][1] = sdot4_i8(w1, xv, acc[r][1]);
+            }
+        }
+        __syncthreads();
+    }
+
+    G_CPTR(float) x_sc = reinterpret_cast<G_CPTR(float)>(a.x_sc_va);
+    G_CPTR(float) w_sc = reinterpret_cast<G_CPTR(float)>(a.gate_sc_va);
+    G_CPTR(float) bias = reinterpret_cast<G_CPTR(float)>(a.gate_bias_va);
+    float ws_c[2];
+    float b_c[2];
+    #pragma unroll
+    for (int c = 0; c < 2; ++c) {
+        const uint32_t col = n_base + wn * 16u + ln * 2u + static_cast<uint32_t>(c);
+        ws_c[c] = (w_sc != nullptr && col < a.n_experts) ? w_sc[col] : 1.0f;
+        b_c[c] = (bias != nullptr && col < a.n_experts) ? bias[col] : 0.0f;
+    }
+
+    G_PTR(float) scores = reinterpret_cast<G_PTR(float)>(a.scores_va);
+    G_PTR(float) choices = reinterpret_cast<G_PTR(float)>(a.choices_va);
+    #pragma unroll
+    for (int r = 0; r < 4; ++r) {
+        const uint32_t row = m_base + wm * 16u + lm * 4u + static_cast<uint32_t>(r);
+        if (row < a.m_tokens) {
+            const float xs = (x_sc != nullptr) ? x_sc[row] : 1.0f;
+            #pragma unroll
+            for (int c = 0; c < 2; ++c) {
+                const uint32_t col = n_base + wn * 16u + ln * 2u + static_cast<uint32_t>(c);
+                if (col < a.n_experts) {
+                    const float dot = static_cast<float>(acc[r][c]) * (xs * ws_c[c]);
+                    const float sc = (a.scoring_sqrtsoftplus != 0u)
+                        ? sqrtf(fmaxf(ds41_softplus_f32(dot), 1.0e-30f))
+                        : ds41_sigmoid_f32(dot);
+                    const uint64_t idx = static_cast<uint64_t>(row) * a.n_experts + col;
+                    scores[idx] = sc;
+                    choices[idx] = sc + b_c[c];
+                }
+            }
         }
     }
 }

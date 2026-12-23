@@ -430,6 +430,53 @@ pub fn emitArchSpecZig(allocator: std.mem.Allocator) ![]u8 {
         \\    return (w_bytes > spec.llcThresholdBytes()) and (m_tokens <= tile_bm);
         \\}
         \\
+        \\/// Model-aware SLC streaming policy for dense/quantized matrices.
+        \\/// When `model_total_bytes` exceeds the device's LLC (`l3Bytes()` if present, else `l2Bytes()`),
+        \\/// single-pass `m <= 1` dense layers without cross-CTA reuse stream weights with `slc=1` even
+        \\/// when an individual matrix fits inside L2, preventing aggregate L3 thrashing (~1.7 GB/tok on
+        \\/// DeepSeek-V4.1) while keeping tiny vectors/biases (`<= 64 KiB`) cache-resident.
+        \\/// Passing `model_total_bytes == 0` preserves exact `useSlcForMatrix` behavior.
+        \\pub fn useSlcForMatrixInModel(
+        \\    spec: ArchSpec,
+        \\    m_tokens: u32,
+        \\    tile_bm: u32,
+        \\    n_rows: u32,
+        \\    k_cols: u32,
+        \\    weight_bpw_x16: u32,
+        \\    has_cross_cta_reuse: bool,
+        \\    model_total_bytes: u64,
+        \\) bool {
+        \\    if (m_tokens <= 1 and !has_cross_cta_reuse) {
+        \\        const cap = if (spec.l3Bytes() > 0) spec.l3Bytes() else spec.l2Bytes();
+        \\        if (model_total_bytes > cap) {
+        \\            const w_bytes = packedMatrixBytes(n_rows, k_cols, weight_bpw_x16);
+        \\            return w_bytes > (spec.l1Bytes() / 2);
+        \\        }
+        \\    }
+        \\    return useSlcForMatrix(spec, m_tokens, tile_bm, n_rows, k_cols, weight_bpw_x16, has_cross_cta_reuse);
+        \\}
+        \\
+        \\/// Select the two-pass int8 prefill GEMM M-tile height (`32` vs `64`) dynamically from
+        \\/// actual `m_tokens` / `m_e`, `n_rows` (with `tile_bn = 128`), and live CU count.
+        \\/// Chooses `BM32` whenever `m_tokens <= 32` (avoiding wasted M-lanes) or when halving M-tiles
+        \\/// closes an under-occupancy gap against `live_num_cus`.
+        \\pub fn selectPfDot4Bm(
+        \\    spec: ArchSpec,
+        \\    m_tokens: u32,
+        \\    n_rows: u32,
+        \\    live_num_cus: u32,
+        \\) u32 {
+        \\    if (m_tokens <= 32) return 32;
+        \\    const cus = if (live_num_cus > 0) live_num_cus else spec.default_cus;
+        \\    const tiles_n: u64 = (@as(u64, n_rows) + 127) / 128;
+        \\    const tiles_m64: u64 = (@as(u64, m_tokens) + 63) / 64;
+        \\    const tiles_m32: u64 = (@as(u64, m_tokens) + 31) / 32;
+        \\    if (tiles_m64 * tiles_n < cus and tiles_m32 * tiles_n >= tiles_m64 * tiles_n * 2) {
+        \\        return 32;
+        \\    }
+        \\    return 64;
+        \\}
+        \\
         \\/// Decide whether MoE expert GEMV should stream weights (`SLC` / `DLC`) based on token
         \\/// batching and total expert pool footprint relative to L2/L3 Infinity Cache.
         \\pub fn useSlcForMoe(
@@ -701,6 +748,39 @@ pub fn emitArchSpecZig(allocator: std.mem.Allocator) ![]u8 {
         \\    try std.testing.expect(!useSlcForMatrix(v620, 4, 16, 4096, 4096, 64, true));
         \\    try std.testing.expect(useSlcForMoe(v620, 1, 128, 4096, 1536, 42));
         \\    try std.testing.expect(!useSlcForMoe(v620, 4, 128, 4096, 1536, 42));
+        \\}
+        \\
+        \\test "useSlcForMatrixInModel streams m=1 dense layers in >>L3 models without breaking small/batched callers" {
+        \\    const g1 = specFor(.gfx1011);
+        \\    const v620 = specFor(.gfx1030);
+        \\    const xtx = specFor(.gfx1100);
+        \\    const gib20: u64 = 20 * 1024 * 1024 * 1024;
+        \\    const mib64: u64 = 64 * 1024 * 1024;
+        \\
+        \\    // model_total_bytes == 0 preserves legacy matrix-local rule (qwen4/mistral5/glimmer).
+        \\    try std.testing.expect(!useSlcForMatrixInModel(v620, 1, 16, 128, 4096, 256, false, 0));
+        \\    try std.testing.expect(useSlcForMatrixInModel(v620, 1, 16, 4096, 4096, 64, false, 0));
+        \\
+        \\    // Small model <= L3 keeps <= L2 dense matrices cached.
+        \\    try std.testing.expect(!useSlcForMatrixInModel(v620, 1, 16, 1536, 5120, 48, false, mib64));
+        \\    // Large >>L3 model streams <= L2 dense layers (e.g. wq_a, wkv, gate) at m=1 to prevent L3 thrash.
+        \\    try std.testing.expect(useSlcForMatrixInModel(v620, 1, 16, 1536, 5120, 48, false, gib20));
+        \\    try std.testing.expect(useSlcForMatrixInModel(v620, 1, 16, 384, 5120, 256, false, gib20));
+        \\    try std.testing.expect(useSlcForMatrixInModel(xtx, 1, 16, 5120, 2304, 48, false, gib20));
+        \\    try std.testing.expect(useSlcForMatrixInModel(g1, 1, 16, 128, 4096, 256, false, mib64));
+        \\    // Tiny <= L1/2 vectors/biases stay cached even in >>L3 models.
+        \\    try std.testing.expect(!useSlcForMatrixInModel(v620, 1, 16, 1, 5120, 256, false, gib20));
+        \\    // Cross-CTA reuse and m > 1 batched decode fall back to the matrix-local rule.
+        \\    try std.testing.expect(!useSlcForMatrixInModel(v620, 1, 16, 128, 4096, 256, true, gib20));
+        \\    try std.testing.expect(!useSlcForMatrixInModel(v620, 4, 16, 1536, 5120, 48, false, gib20));
+        \\    try std.testing.expect(!useSlcForMatrixInModel(v620, 4, 16, 4096, 4096, 64, true, gib20));
+        \\
+        \\    // Dynamic BM32 vs BM64 two-pass GEMM selection from m_tokens, n_rows, and live_num_cus.
+        \\    try std.testing.expectEqual(@as(u32, 32), selectPfDot4Bm(v620, 32, 2304, 72));
+        \\    try std.testing.expectEqual(@as(u32, 32), selectPfDot4Bm(v620, 24, 5120, 72));
+        \\    try std.testing.expectEqual(@as(u32, 32), selectPfDot4Bm(v620, 64, 2304, 72)); // 18 < 72 -> BM32 doubles CTAs to 36
+        \\    try std.testing.expectEqual(@as(u32, 64), selectPfDot4Bm(v620, 256, 5120, 72)); // 4*40=160 >= 72 -> BM64
+        \\    try std.testing.expectEqual(@as(u32, 32), selectPfDot4Bm(xtx, 128, 2304, 96)); // 2*18=36 < 96 -> BM32 doubles CTAs to 72
         \\}
         \\
     );

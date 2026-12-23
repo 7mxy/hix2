@@ -9,6 +9,7 @@ const std = @import("std");
 const abi = @import("abi");
 const util = @import("util");
 const hal = @import("../../hal/hal.zig");
+const arch_spec = @import("../../gpu/arch_spec.zig");
 const expert_pager = @import("../../mem/expert_pager.zig");
 const model_config = @import("../../loader/model_config.zig");
 const spec = @import("../../spec/spec.zig");
@@ -16,11 +17,21 @@ const backend_mod = @import("../backend.zig");
 const api = @import("../../server/openai_anthropic.zig");
 const mm = @import("../../server/multimodal_decode.zig");
 const engram_mod = @import("engram.zig");
+const mla_kvstream = @import("mla_kvstream.zig");
 const mtp_mod = @import("mtp.zig");
 const ds41_weights = @import("weights.zig");
 const ds41_runner = @import("runner.zig");
 
-pub const max_batch_slots: usize = 8;
+pub const max_batch_slots: usize = 64;
+
+pub fn maxBatchSlotsFor(
+    target_spec: arch_spec.ArchSpec,
+    mc: *const model_config.ModelConfig,
+    active_elem_bytes: ?u32,
+    vram_ring_budget_bytes: u64,
+) usize {
+    return @min(max_batch_slots, mla_kvstream.deriveMaxBatchSlots(target_spec, mc, active_elem_bytes, vram_ring_budget_bytes));
+}
 
 pub const EngineConfig = struct {
     max_seq_len: u32 = 262_144,
@@ -38,6 +49,8 @@ pub const EngineConfig = struct {
     moe_offload_vram_mb: usize = 0,
     moe_offload_ram_mb: usize = 0,
     moe_offload_disk_path: ?[]const u8 = null,
+    kv_resident_tokens: u32 = 0,
+    kv_i8: bool = false,
 };
 
 const WaitingReq = struct {
@@ -204,12 +217,20 @@ pub const DeepSeek41Engine = struct {
         var w_ptrs: [abi.HIX2_TP_MAX_WORLD]*ds41_weights.DeepSeek41Weights = undefined;
         for (0..tp_world) |ri| w_ptrs[ri] = &w_ranks[ri];
 
+        const eff_kv_ring: u32 = if (backend_kind != .metal and backend_kind != .cpu) cfg.kv_resident_tokens else 0;
+        const eff_kv_i8: bool = (eff_kv_ring == 0) and (backend_kind != .metal and backend_kind != .cpu) and switch (util.env.getDsv41KvI8Mode()) {
+            .on => true,
+            .off => false,
+            .auto => cfg.kv_i8,
+        };
         const rcfg = ds41_runner.RunnerConfig{
             .max_seq_len = cfg.max_seq_len,
             .max_chunk = cfg.max_chunk,
             .prefill_nax_min_m = cfg.prefill_nax_min_m,
             .nax_row_chunk = cfg.nax_row_chunk,
             .allow_no_engram = cfg.allow_no_engram,
+            .kv_resident_tokens = eff_kv_ring,
+            .kv_i8 = eff_kv_i8,
         };
         var rn = try ds41_runner.Runner.initEx(
             allocator,

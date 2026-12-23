@@ -131,10 +131,34 @@ void hix2_ds41_engram_gate_add(Hix2Ds41EngramGateArgs a) {
 extern "C" __global__ __launch_bounds__(256)
 void hix2_ds41_dspark_concat_taps(Hix2Ds41DsparkTapsArgs a) {
     const uint32_t m = static_cast<uint32_t>(blockIdx.x);
-    const uint32_t d = static_cast<uint32_t>(blockIdx.y) * 256u + static_cast<uint32_t>(threadIdx.x);
-    if (m >= a.m_tokens || d >= a.hidden) return;
+    if (m >= a.m_tokens) return;
     const bool res_f32 = (a.io_flags & 1u) != 0u;
     const bool out_f32 = (a.io_flags & 2u) != 0u;
+    const float inv_hc = 1.0f / static_cast<float>(a.hc_mult);
+    const uint32_t base_d = static_cast<uint32_t>(blockIdx.y) * 256u + static_cast<uint32_t>(threadIdx.x);
+    if (res_f32 && out_f32 && ((a.hidden & 3u) == 0u) && (((a.res_va | a.out_va) & 15ull) == 0ull)) {
+        const uint32_t d4 = base_d * 4u;
+        if (d4 + 3u < a.hidden) {
+            G_CPTR(float4) res4 = reinterpret_cast<G_CPTR(float4)>(
+                reinterpret_cast<G_CPTR(float)>(a.res_va) + static_cast<uint64_t>(m) * a.hc_mult * a.hidden);
+            const uint32_t stride4 = a.hidden >> 2;
+            const uint32_t idx4 = base_d;
+            float4 s = make_float4(0.0f, 0.0f, 0.0f, 0.0f);
+            for (uint32_t c = 0u; c < a.hc_mult; ++c) {
+                const float4 v = res4[static_cast<uint64_t>(c) * stride4 + idx4];
+                s.x += v.x;
+                s.y += v.y;
+                s.z += v.z;
+                s.w += v.w;
+            }
+            G_PTR(float4) out4 = reinterpret_cast<G_PTR(float4)>(
+                reinterpret_cast<G_PTR(float)>(a.out_va) + (static_cast<uint64_t>(m) * a.n_taps + a.tap_idx) * a.hidden);
+            out4[idx4] = make_float4(s.x * inv_hc, s.y * inv_hc, s.z * inv_hc, s.w * inv_hc);
+        }
+        return;
+    }
+    const uint32_t d = base_d;
+    if (d >= a.hidden) return;
     G_CPTR(uint16_t) res16 = reinterpret_cast<G_CPTR(uint16_t)>(a.res_va) +
         static_cast<uint64_t>(m) * a.hc_mult * a.hidden;
     G_CPTR(float) res32 = reinterpret_cast<G_CPTR(float)>(a.res_va) +
@@ -144,7 +168,7 @@ void hix2_ds41_dspark_concat_taps(Hix2Ds41DsparkTapsArgs a) {
         const uint64_t off = static_cast<uint64_t>(c) * a.hidden + d;
         sum += res_f32 ? res32[off] : hix2_h_bits2f(res16[off]);
     }
-    const float avg = sum / static_cast<float>(a.hc_mult);
+    const float avg = sum * inv_hc;
     if (out_f32) {
         G_PTR(float) out32 = reinterpret_cast<G_PTR(float)>(a.out_va) +
             (static_cast<uint64_t>(m) * a.n_taps + a.tap_idx) * a.hidden;

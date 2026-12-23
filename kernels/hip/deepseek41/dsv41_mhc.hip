@@ -187,6 +187,106 @@ void hix2_ds41_mhc_gates(Hix2Ds41MhcGatesArgs a) {
     }
 }
 
+// Parallel Wave32 Sinkhorn-20 finisher: all 32 lanes stay active during ds_swizzle;
+// lanes 0..15 hold the 4x4 routing matrix (row i = tid >> 2, col j = tid & 3),
+// lanes 0..7 compute pre/post sigmoid gates before the Sinkhorn loop.
+__device__ __forceinline__ void ds41_mhc_finish_gates_wave32(
+    uint32_t tid,
+    float proj_lane,
+    float r_inv,
+    G_CPTR(float) base,
+    G_CPTR(float) scale,
+    uint32_t sinkhorn_iters,
+    float hc_eps,
+    G_PTR(float) out_g) {
+    const float s0 = scale[0];
+    const float s1 = scale[1];
+    const float s2 = scale[2];
+
+    if (tid < 8u) {
+        const float sc_g = (tid < 4u) ? s0 : s1;
+        const float x = fmaf(proj_lane * r_inv, sc_g, base[tid]);
+        const float sig = ds41_sigmoid_f32(x);
+        out_g[tid] = (tid < 4u) ? (sig + hc_eps) : (2.0f * sig);
+    }
+
+    const float p_comb = __shfl(proj_lane, static_cast<int>((tid < 16u) ? (8u + tid) : 8u), 32);
+    const float b_comb = (tid < 16u) ? base[8u + tid] : 0.0f;
+    float v = fmaf(p_comb * r_inv, s2, b_comb);
+
+    // Initial row-wise softmax across 4-lane rows (xor 1, xor 2).
+    float hi = fmaxf(v, hix2_shfl_xor_f32<1>(v));
+    hi = fmaxf(hi, hix2_shfl_xor_f32<2>(hi));
+    float e = ds41_exp_f32(v - hi);
+    float rsum = e + hix2_shfl_xor_f32<1>(e);
+    rsum += hix2_shfl_xor_f32<2>(rsum);
+    v = e * (1.0f / rsum) + hc_eps;
+
+    for (uint32_t it = 0u; it < sinkhorn_iters; ++it) {
+        if (it != 0u) {
+            float rs = v + hix2_shfl_xor_f32<1>(v);
+            rs += hix2_shfl_xor_f32<2>(rs);
+            v *= (1.0f / (rs + hc_eps));
+        }
+        float cs = v + hix2_shfl_xor_f32<4>(v);
+        cs += hix2_shfl_xor_f32<8>(cs);
+        v *= (1.0f / (cs + hc_eps));
+    }
+    if (tid < 16u) {
+        out_g[8u + tid] = v;
+    }
+}
+
+__device__ __forceinline__ void ds41_mhc_p1_vec4_loop(
+    G_CPTR(uint16_t) res16,
+    G_CPTR(float) res32,
+    G_CPTR(float) fn,
+    uint32_t dim4,
+    uint32_t dim4_v,
+    uint32_t cv0,
+    uint32_t cv1,
+    uint32_t tid,
+    uint32_t res_is_f32,
+    uint32_t use_slc_fn,
+    float& sq,
+    float (&p)[24]) {
+    for (uint32_t cv = cv0 + tid; cv < cv1; cv += 128u) {
+        float v0, v1, v2, v3;
+        if (res_is_f32 != 0u) {
+            const uint4 rv = *reinterpret_cast<G_CPTR(uint4)>(res32 + static_cast<uint64_t>(cv) * 4u);
+            v0 = __uint_as_float(rv.x);
+            v1 = __uint_as_float(rv.y);
+            v2 = __uint_as_float(rv.z);
+            v3 = __uint_as_float(rv.w);
+        } else {
+            const uint2 rp = *reinterpret_cast<G_CPTR(uint2)>(res16 + static_cast<uint64_t>(cv) * 4u);
+            hix2_unpack_h2_word(rp.x, v0, v1);
+            hix2_unpack_h2_word(rp.y, v2, v3);
+        }
+        sq = fmaf(v0, v0, fmaf(v1, v1, fmaf(v2, v2, fmaf(v3, v3, sq))));
+        G_CPTR(uint4) fn_p = reinterpret_cast<G_CPTR(uint4)>(fn + static_cast<uint64_t>(cv) * 4u);
+        // Batch 4 row loads at a time so LLVM keeps ~16 VGPRs in flight (<=64 total VGPRs, 4x MLP).
+        #pragma unroll
+        for (int grp = 0; grp < 6; ++grp) {
+            uint4 fv[4];
+            #pragma unroll
+            for (int j = 0; j < 4; ++j) {
+                fv[j] = hix2_load_uint4_slc(fn_p, use_slc_fn);
+                fn_p += dim4_v;
+            }
+            #pragma unroll
+            for (int j = 0; j < 4; ++j) {
+                const int r = grp * 4 + j;
+                p[r] = fmaf(v0, __uint_as_float(fv[j].x),
+                       fmaf(v1, __uint_as_float(fv[j].y),
+                       fmaf(v2, __uint_as_float(fv[j].z),
+                       fmaf(v3, __uint_as_float(fv[j].w), p[r]))));
+                asm volatile("" : "+v"(p[r]));
+            }
+        }
+    }
+}
+
 extern "C" __global__ __launch_bounds__(128)
 void hix2_ds41_mhc_gates_p1(Hix2Ds41MhcGatesSplitArgs a) {
     const uint32_t m = blockIdx.x;
@@ -197,8 +297,6 @@ void hix2_ds41_mhc_gates_p1(Hix2Ds41MhcGatesSplitArgs a) {
     const uint32_t lane = tid & 31u;
     const uint32_t wave = tid >> 5;
     const uint32_t dim4 = a.hidden * 4u;
-    const uint32_t c0 = static_cast<uint32_t>((static_cast<uint64_t>(dim4) * ch) / a.n_chunks);
-    const uint32_t c1 = static_cast<uint32_t>((static_cast<uint64_t>(dim4) * (ch + 1u)) / a.n_chunks);
 
     G_CPTR(uint16_t) res16 = reinterpret_cast<G_CPTR(uint16_t)>(a.res_va) + static_cast<uint64_t>(m) * dim4;
     G_CPTR(float) res32 = reinterpret_cast<G_CPTR(float)>(a.res_va) + static_cast<uint64_t>(m) * dim4;
@@ -210,12 +308,32 @@ void hix2_ds41_mhc_gates_p1(Hix2Ds41MhcGatesSplitArgs a) {
     #pragma unroll
     for (int i = 0; i < 24; ++i) p[i] = 0.0f;
 
-    for (uint32_t c = c0 + tid; c < c1; c += 128u) {
-        const float v = (a.res_is_f32 != 0u) ? res32[c] : hix2_h_bits2f(res16[c]);
-        sq = fmaf(v, v, sq);
-        #pragma unroll
-        for (int r = 0; r < 24; ++r) {
-            p[r] = fmaf(v, fn[static_cast<uint64_t>(r) * dim4 + c], p[r]);
+    const bool res_aligned = (a.res_is_f32 != 0u)
+        ? ((a.res_va & 15ull) == 0ull)
+        : ((a.res_va & 7ull) == 0ull);
+    const bool vec4_ok = ((dim4 & 3u) == 0u) && ((a.fn_va & 15ull) == 0ull) && res_aligned;
+    if (vec4_ok) {
+        const uint32_t dim4_v = dim4 >> 2;
+        const uint32_t q = dim4_v / a.n_chunks;
+        const uint32_t rem = dim4_v % a.n_chunks;
+        const uint32_t cv0 = ch * q + ((ch < rem) ? ch : rem);
+        const uint32_t cv1 = cv0 + q + ((ch < rem) ? 1u : 0u);
+        const uint32_t use_slc_fn = (a.m_tokens <= 1u) ? 1u : 0u;
+        ds41_mhc_p1_vec4_loop(res16, res32, fn, dim4, dim4_v, cv0, cv1, tid, a.res_is_f32, use_slc_fn, sq, p);
+    } else {
+        const uint32_t q = dim4 / a.n_chunks;
+        const uint32_t rem = dim4 % a.n_chunks;
+        const uint32_t c0 = ch * q + ((ch < rem) ? ch : rem);
+        const uint32_t c1 = c0 + q + ((ch < rem) ? 1u : 0u);
+        for (uint32_t c = c0 + tid; c < c1; c += 128u) {
+            const float v = (a.res_is_f32 != 0u) ? res32[c] : hix2_h_bits2f(res16[c]);
+            sq = fmaf(v, v, sq);
+            G_CPTR(float) fn_p = fn + c;
+            #pragma unroll
+            for (int r = 0; r < 24; ++r) {
+                p[r] = fmaf(v, *fn_p, p[r]);
+                fn_p += dim4;
+            }
         }
     }
 
@@ -242,25 +360,29 @@ void hix2_ds41_mhc_gates_p2(Hix2Ds41MhcGatesSplitArgs a) {
     const uint32_t dim4 = a.hidden * 4u;
 
     G_CPTR(float) part = reinterpret_cast<G_CPTR(float)>(a.part_va) + static_cast<uint64_t>(m) * a.n_chunks * 25u;
-    __shared__ float s_proj[24];
-    __shared__ float s_inv;
-
+    float tot = 0.0f;
     if (tid < 25u) {
-        float tot = 0.0f;
-        for (uint32_t ch = 0u; ch < a.n_chunks; ++ch) {
+        uint32_t ch = 0u;
+        float t0 = 0.0f, t1 = 0.0f, t2 = 0.0f, t3 = 0.0f;
+        const uint32_t n4 = a.n_chunks & ~3u;
+        for (; ch < n4; ch += 4u) {
+            t0 += part[(ch + 0u) * 25u + tid];
+            t1 += part[(ch + 1u) * 25u + tid];
+            t2 += part[(ch + 2u) * 25u + tid];
+            t3 += part[(ch + 3u) * 25u + tid];
+        }
+        tot = (t0 + t1) + (t2 + t3);
+        for (; ch < a.n_chunks; ++ch) {
             tot += part[ch * 25u + tid];
         }
-        if (tid == 24u) s_inv = rsqrtf(tot / static_cast<float>(dim4) + a.rms_eps);
-        else s_proj[tid] = tot;
     }
-    __syncthreads();
+    const float tot_sq = __shfl(tot, 24, 32);
+    const float r_inv = rsqrtf(tot_sq / static_cast<float>(dim4) + a.rms_eps);
 
-    if (tid == 0u) {
-        G_CPTR(float) base = reinterpret_cast<G_CPTR(float)>(a.base_va);
-        G_CPTR(float) scale = reinterpret_cast<G_CPTR(float)>(a.scale_va);
-        G_PTR(float) out_g = reinterpret_cast<G_PTR(float)>(a.out_gates_va) + static_cast<uint64_t>(m) * 24u;
-        ds41_mhc_finish_gates(s_proj, s_inv, base, scale, a.sinkhorn_iters, a.hc_eps, out_g);
-    }
+    G_CPTR(float) base = reinterpret_cast<G_CPTR(float)>(a.base_va);
+    G_CPTR(float) scale = reinterpret_cast<G_CPTR(float)>(a.scale_va);
+    G_PTR(float) out_g = reinterpret_cast<G_PTR(float)>(a.out_gates_va) + static_cast<uint64_t>(m) * 24u;
+    ds41_mhc_finish_gates_wave32(tid, tot, r_inv, base, scale, a.sinkhorn_iters, a.hc_eps, out_g);
 }
 
 extern "C" __global__ __launch_bounds__(256)

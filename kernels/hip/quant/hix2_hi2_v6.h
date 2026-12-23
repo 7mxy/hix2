@@ -965,6 +965,63 @@ __device__ __forceinline__ void hix2_v6_decode_cid9_pre(
     q1_out = hix2_v6_decode_cid9_k(x1, f1, k1);
 }
 
+__device__ __forceinline__ void hix2_v6_decode_cid6_pre(
+    uint32_t ln, uint32_t w_lo, uint32_t& q0_out, uint32_t& q1_out) {
+    uint32_t x0 = 0u, x1 = 0u;
+    hix2_v6_extract_ksc8_pair(w_lo, ln, x0, x1);
+    const uint32_t f_raw = hix2_v6_shfl_u32(w_lo, 16u + (ln >> 2));
+    const uint32_t f_sh = f_raw >> ((ln & 3u) * 2u);
+    const uint32_t h = ln & 1u;
+    const uint32_t k0 = h ? kHix2V6U24K0[2] : kHix2V6U24K0[0];
+    const uint32_t k1 = h ? kHix2V6U24K0[3] : kHix2V6U24K0[1];
+    q0_out = hix2_v6_decode_cid6_k_fw1(x0, f_sh & 0x01010101u, k0);
+    q1_out = hix2_v6_decode_cid6_k_fw1(x1, (f_sh >> 1) & 0x01010101u, k1);
+}
+
+// LDS-free Wave32 in-register decode + sdot4 for one SoA cid=6 16x16 tile (n_words=24).
+// `codes_rt` points to `codes + rt * 24 * n_kt`. Lane `l` decodes row `r = l >> 1`,
+// half `h = l & 1` (cols 8*h..8*h+7). Caller reduces `acc` across `h` via
+// `acc += hix2_shfl_xor_i32<1>(acc)`. Zero LDS, zero scratch.
+template <bool USE_SLC = true>
+__device__ __forceinline__ void v6_dot_tile_soa_cid6_inreg(
+    G_CPTR(uint32_t) codes_rt,
+    uint32_t n_kt,
+    uint32_t kt,
+    uint32_t lane,
+    uint32_t x_w0,
+    uint32_t x_w1,
+    int32_t& acc,
+    uint32_t use_slc_rt = 0u) {
+    const uint32_t w_lo = (lane < 24u)
+        ? hix2_v6_load_u32<USE_SLC>(codes_rt + static_cast<size_t>(lane) * n_kt + kt, use_slc_rt)
+        : 0u;
+    uint32_t q0 = 0u, q1 = 0u;
+    hix2_v6_decode_cid6_pre(lane, w_lo, q0, q1);
+    acc = hix2_v6_sdot4(q0, x_w0, acc);
+    acc = hix2_v6_sdot4(q1, x_w1, acc);
+}
+
+template <int MAX_M, bool USE_SLC = true>
+__device__ __forceinline__ void v6_dot_tile_soa_cid6_inreg_m(
+    G_CPTR(uint32_t) codes_rt,
+    uint32_t n_kt,
+    uint32_t kt,
+    uint32_t lane,
+    const uint2 (&x_pairs)[MAX_M],
+    int32_t (&acc)[MAX_M],
+    uint32_t use_slc_rt = 0u) {
+    const uint32_t w_lo = (lane < 24u)
+        ? hix2_v6_load_u32<USE_SLC>(codes_rt + static_cast<size_t>(lane) * n_kt + kt, use_slc_rt)
+        : 0u;
+    uint32_t q0 = 0u, q1 = 0u;
+    hix2_v6_decode_cid6_pre(lane, w_lo, q0, q1);
+    #pragma unroll
+    for (int m = 0; m < MAX_M; ++m) {
+        acc[m] = hix2_v6_sdot4(q0, x_pairs[m].x, acc[m]);
+        acc[m] = hix2_v6_sdot4(q1, x_pairs[m].y, acc[m]);
+    }
+}
+
 __device__ __forceinline__ void hix2_v6_decode_cid10_pre_w(
     uint32_t ln, uint32_t w_lo, uint32_t w_hi, uint32_t& q0_out, uint32_t& q1_out) {
     uint32_t x0 = 0u, x1 = 0u;
@@ -1068,6 +1125,11 @@ __device__ __forceinline__ void hix2_v6_decode_tile_coop_w32_fn(
     if (cid == 9) {
         const uint32_t w_lo = ld_tp(ln);
         hix2_v6_decode_cid9_pre(ln, w_lo, q0_out, q1_out);
+        return;
+    }
+    if (cid == 6) {
+        const uint32_t w_lo = (ln < 24u) ? ld_tp(ln) : 0u;
+        hix2_v6_decode_cid6_pre(ln, w_lo, q0_out, q1_out);
         return;
     }
     if (cid == 10) {

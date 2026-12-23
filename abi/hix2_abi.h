@@ -12,5 +12,7 @@
 #include "lfm3/hix2_lfm3_abi.h"
 #include "mistral5/hix2_mistral5_abi.h"
 #include "deepseek41/hix2_deepseek41_abi.h"
+#include "deepseek41/hix2_dsv41_mega_abi.h"
+#include "deepseek41/hix2_dsv41_kvstream_abi.h"
 
 #endif /* HIX2_ABI_H */

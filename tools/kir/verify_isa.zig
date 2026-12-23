@@ -573,6 +573,7 @@ pub const AuditOptions = struct {
     meta: KernelMetadata,
     kd_vgprs: u32,
     max_vgprs: u32,
+    max_sgprs: ?u32 = null,
     k_dis: []const u8,
     require_insns: []const []const u8 = &.{},
     forbid_insns: []const []const u8 = &.{},
@@ -650,6 +651,15 @@ pub fn buildAuditReport(allocator: std.mem.Allocator, opts: AuditOptions) !Audit
             "{s}: vgpr_count={d} exceeds max {d}",
             .{ opts.kernel_name, m.vgpr_count, opts.max_vgprs },
         ));
+    }
+    if (opts.max_sgprs) |max_sgprs| {
+        if (m.sgpr_count > max_sgprs) {
+            try errors.append(allocator, try std.fmt.allocPrint(
+                allocator,
+                "{s}: sgpr_count={d} exceeds max {d}",
+                .{ opts.kernel_name, m.sgpr_count, max_sgprs },
+            ));
+        }
     }
 
     for (opts.require_insns) |pat| {
@@ -2756,4 +2766,64 @@ pub fn runLlvmObjdump(
         return error.LlvmObjdumpFailed;
     }
     return res.stdout;
+}
+
+test "buildAuditReport enforces optional max_sgprs ceiling" {
+    const meta = KernelMetadata{
+        .private_segment_fixed_size = 0,
+        .vgpr_count = 64,
+        .sgpr_count = 96,
+        .vgpr_spill_count = 0,
+        .sgpr_spill_count = 0,
+        .wavefront_size = 32,
+        .group_segment_fixed_size = 0,
+    };
+    const dis = "0000 <k_sgpr>:\n    s_endpgm\n";
+
+    var ok_unset = try buildAuditReport(std.testing.allocator, .{
+        .kernel_name = "k_sgpr",
+        .mcpu = "gfx1030",
+        .meta = .{
+            .private_segment_fixed_size = 0,
+            .vgpr_count = 64,
+            .sgpr_count = 104,
+            .vgpr_spill_count = 0,
+            .sgpr_spill_count = 0,
+            .wavefront_size = 32,
+            .group_segment_fixed_size = 0,
+        },
+        .kd_vgprs = 64,
+        .max_vgprs = 96,
+        .k_dis = dis,
+    });
+    defer ok_unset.deinit(std.testing.allocator);
+    try std.testing.expect(ok_unset.passed);
+
+    var ok_exact = try buildAuditReport(std.testing.allocator, .{
+        .kernel_name = "k_sgpr",
+        .mcpu = "gfx1030",
+        .meta = meta,
+        .kd_vgprs = 64,
+        .max_vgprs = 96,
+        .max_sgprs = 96,
+        .k_dis = dis,
+    });
+    defer ok_exact.deinit(std.testing.allocator);
+    try std.testing.expect(ok_exact.passed);
+
+    var bad_meta = meta;
+    bad_meta.sgpr_count = 97;
+    var bad_rep = try buildAuditReport(std.testing.allocator, .{
+        .kernel_name = "k_sgpr",
+        .mcpu = "gfx1030",
+        .meta = bad_meta,
+        .kd_vgprs = 64,
+        .max_vgprs = 96,
+        .max_sgprs = 96,
+        .k_dis = dis,
+    });
+    defer bad_rep.deinit(std.testing.allocator);
+    try std.testing.expect(!bad_rep.passed);
+    try std.testing.expectEqual(@as(usize, 1), bad_rep.errors.len);
+    try std.testing.expect(std.mem.indexOf(u8, bad_rep.errors[0], "sgpr_count=97 exceeds max 96") != null);
 }

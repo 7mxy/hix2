@@ -1309,13 +1309,17 @@ test {
     _ = @import("server/video_group.zig");
     _ = @import("quant/mxfp.zig");
     _ = @import("mem/engram_prefetch.zig");
+    _ = @import("mem/sparse_kv_ring.zig");
     _ = @import("model/deepseek41/config.zig");
     _ = @import("model/deepseek41/engram.zig");
+    _ = @import("model/deepseek41/megakernel.zig");
+    _ = @import("model/deepseek41/mla_kvstream.zig");
     _ = @import("model/deepseek41/mtp.zig");
     _ = @import("model/deepseek41/loader.zig");
     _ = @import("model/deepseek41/weights.zig");
     _ = @import("model/deepseek41/runner.zig");
     _ = @import("model/deepseek41/engine.zig");
+    _ = @import("model/deepseek41/test_indexer_fast.zig");
     _ = deepseek_engram_mtp_test;
     _ = deepseek41_test;
     _ = @import("model/modernbert/test.zig");

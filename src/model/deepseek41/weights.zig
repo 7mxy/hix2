@@ -34,6 +34,9 @@ pub const EngramLayerWeights = struct {
     embed_head_dim: u32,
     wkv: mtp_mod.Mxfp8MatrixGpu,
     qk_weight_va: u64, // float[hc_count, hidden] = f32(q_weight) * f32(k_weight)
+    wkv_sharded: bool = false,
+    wkv_row_start: u32 = 0,
+    wkv_total_rows: u32 = 0,
 };
 
 pub const LoadOptions = struct {
@@ -272,11 +275,25 @@ pub fn planTpSharding(mc: *const model_config.ModelConfig, tp_world: u32, tp_ran
         mc.shared_expert_intermediate_size
     else
         mc.intermediate_size;
-    const sh_tp_ok = (tp_world == 1) or
-        ((sh_inter % tp_world) == 0 and ((sh_inter / tp_world) % quant_align) == 0 and
-            (mc.hi2_blk_k == 0 or ((sh_inter / tp_world) % mc.hi2_blk_k) == 0));
-    const shared_inter_loc = if (sh_tp_ok) sh_inter / tp_world else sh_inter;
-    const shared_inter_start = if (sh_tp_ok) tp_rank * shared_inter_loc else 0;
+    // Pick the largest power-of-two shard count dividing tp_world where shared_inter
+    // divides cleanly on quant_align (and hi2_blk_k) boundaries (e.g. 2304 @ tp=8,
+    // align=128 -> 2x1152 on ranks 0 & 4 with zero repack).
+    var sh_groups: u32 = 1;
+    var cand_sh: u32 = tp_world;
+    while (cand_sh > 1) : (cand_sh /= 2) {
+        if ((tp_world % cand_sh) == 0 and (sh_inter % cand_sh) == 0 and
+            ((sh_inter / cand_sh) % quant_align) == 0 and
+            (mc.hi2_blk_k == 0 or ((sh_inter / cand_sh) % mc.hi2_blk_k) == 0))
+        {
+            sh_groups = cand_sh;
+            break;
+        }
+    }
+    const sh_stride: u32 = tp_world / sh_groups;
+    const shared_active = (sh_groups == tp_world) or ((tp_rank % sh_stride) == 0);
+    const shared_sharded = (sh_groups > 1);
+    const shared_inter_loc = sh_inter / sh_groups;
+    const shared_inter_start: u32 = if (shared_active and shared_sharded) (tp_rank / sh_stride) * shared_inter_loc else 0;
 
     const inter = mc.intermediate_size;
     const moe_ep_ok = (tp_world > 1) and ((mc.n_routed_experts % tp_world) == 0);
@@ -298,8 +315,8 @@ pub fn planTpSharding(mc: *const model_config.ModelConfig, tp_world: u32, tp_ran
         .head_start = tp_rank * n_heads_loc,
         .o_groups_local = o_groups_loc,
         .o_group_start = tp_rank * o_groups_loc,
-        .shared_active = sh_tp_ok or (tp_rank == 0),
-        .shared_sharded = sh_tp_ok and (tp_world > 1),
+        .shared_active = shared_active,
+        .shared_sharded = shared_sharded,
         .shared_inter_local = shared_inter_loc,
         .shared_inter_start = shared_inter_start,
         .moe_is_ep = !moe_tp_ok,
@@ -1327,22 +1344,32 @@ fn loadHi2BlobSliced(
     return try hi2_v6.sliceHi2V6BlobRowSharded(allocator, full, 0, hdr.r_slice);
 }
 
+fn engramWkvShardDivisor(n_rows: u32, tp_world: u32) u32 {
+    if (tp_world > 1 and (n_rows % tp_world) == 0 and ((n_rows / tp_world) % 32) == 0) {
+        return tp_world;
+    }
+    return 1;
+}
+
 fn measureEngramLayerBytes(
     allocator: std.mem.Allocator,
     dir: *SafetensorsDir,
     layer: u32,
+    tp_world: u32,
 ) !usize {
     var nb: [256]u8 = undefined;
     var total: usize = 0;
+    var wkv_div: usize = 1;
     if (try dir.getTensorLocation(allocator, try std.fmt.bufPrint(&nb, "layers.{d}.engram.wkv.weight", .{layer}))) |*loc_in| {
         var loc = loc_in.*;
         defer loc.deinit(allocator);
-        total += loc.byte_len + 1024;
+        if (loc.ndim == 2) wkv_div = engramWkvShardDivisor(@intCast(loc.shape[0]), tp_world);
+        total += (loc.byte_len + wkv_div - 1) / wkv_div + 1024;
     }
     if (try dir.getTensorLocation(allocator, try std.fmt.bufPrint(&nb, "layers.{d}.engram.wkv.scale", .{layer}))) |*loc_in| {
         var loc = loc_in.*;
         defer loc.deinit(allocator);
-        total += loc.byte_len + 1024;
+        total += (loc.byte_len + wkv_div - 1) / wkv_div + 1024;
     }
     if (try dir.getTensorLocation(allocator, try std.fmt.bufPrint(&nb, "layers.{d}.engram.q_weight", .{layer}))) |*loc_in| {
         var loc = loc_in.*;
@@ -1667,7 +1694,7 @@ pub fn measureModelFootprintEx(
     for (0..mc.num_hidden_layers) |li| {
         const l: u32 = @intCast(li);
         const engram_b: usize = if (has_engram_cfg and src == .dir and isEngramLayerConfigured(&mc, l))
-            try measureEngramLayerBytes(allocator, src.dir, l)
+            try measureEngramLayerBytes(allocator, src.dir, l, plan.tp_world)
         else
             0;
         dense_b += (try measureLayerDenseBytes(src, &mc, qmode, plan, l)) + engram_b;
@@ -1782,7 +1809,9 @@ fn loadEngramMxfp8ViaPread(
     arena: *VramArena,
     dir: *const SafetensorsDir,
     prefix: []const u8,
-) !mtp_mod.Mxfp8MatrixGpu {
+    tp_world: u32,
+    tp_rank: u32,
+) !struct { mat: mtp_mod.Mxfp8MatrixGpu, sharded: bool, row_start: u32, total_rows: u32 } {
     var nb: [256]u8 = undefined;
     const w_name = try std.fmt.bufPrint(&nb, "{s}.weight", .{prefix});
     var w_loc = (try dir.getTensorLocation(allocator, w_name)) orelse return error.MissingEngramWeights;
@@ -1795,22 +1824,42 @@ fn loadEngramMxfp8ViaPread(
     if (w_loc.ndim != 2) return error.InvalidShape;
     const n_rows: u32 = @intCast(w_loc.shape[0]);
     const k_cols: u32 = @intCast(w_loc.shape[1]);
+    const scale_2d32 = (s_loc.ndim >= 2 and s_loc.shape[0] * 32 == n_rows);
+    const s_total_rows: u32 = if (scale_2d32) n_rows / 32 else n_rows;
+    if (s_total_rows == 0 or (s_loc.byte_len % s_total_rows) != 0) return error.InvalidShape;
 
-    const w_raw = try engram_mod.preadFileRangeAlloc(allocator, w_loc.shard_path, w_loc.file_offset, w_loc.byte_len);
+    const shard_div = engramWkvShardDivisor(n_rows, tp_world);
+    const sharded = (shard_div > 1);
+    const row_count: u32 = n_rows / shard_div;
+    const row_start: u32 = if (sharded) tp_rank * row_count else 0;
+
+    const w_off: u64 = w_loc.file_offset + @as(u64, row_start) * k_cols;
+    const w_len: usize = @as(usize, row_count) * k_cols;
+    const s_row_bytes: usize = s_loc.byte_len / s_total_rows;
+    const s_r0: u32 = if (scale_2d32) row_start / 32 else row_start;
+    const s_rn: u32 = if (scale_2d32) row_count / 32 else row_count;
+    const s_off: u64 = s_loc.file_offset + @as(u64, s_r0) * s_row_bytes;
+    const s_len: usize = @as(usize, s_rn) * s_row_bytes;
+
+    const w_raw = try engram_mod.preadFileRangeAlloc(allocator, w_loc.shard_path, w_off, w_len);
     defer allocator.free(w_raw);
-    const s_raw = try engram_mod.preadFileRangeAlloc(allocator, s_loc.shard_path, s_loc.file_offset, s_loc.byte_len);
+    const s_raw = try engram_mod.preadFileRangeAlloc(allocator, s_loc.shard_path, s_off, s_len);
     defer allocator.free(s_raw);
 
     const q_slice = try arena.allocUpload(device, w_raw, 256);
     const sc_slice = try arena.allocUpload(device, s_raw, 256);
-    const scale_2d32 = (s_loc.ndim >= 2 and s_loc.shape[0] * 32 == n_rows);
     return .{
-        .q_va = q_slice.va,
-        .sc_va = sc_slice.va,
-        .n_rows = n_rows,
-        .k_cols = k_cols,
-        .group_size = 32,
-        .scale_2d32 = scale_2d32,
+        .mat = .{
+            .q_va = q_slice.va,
+            .sc_va = sc_slice.va,
+            .n_rows = row_count,
+            .k_cols = k_cols,
+            .group_size = 32,
+            .scale_2d32 = scale_2d32,
+        },
+        .sharded = sharded,
+        .row_start = row_start,
+        .total_rows = n_rows,
     };
 }
 
@@ -1998,7 +2047,7 @@ pub fn loadFromPathEx(
 
     var mtp_opt: ?mtp_mod.MtpWeights = null;
     errdefer if (mtp_opt) |*m| m.deinit();
-    if (tp_rank == 0 and tp_world == 1 and dir_opt != null) {
+    if (tp_rank == 0 and dir_opt != null) {
         const dir_ptr = &dir_opt.?;
         const has_mtp_files = mtp_mod.MtpWeights.hasMtpInDir(dir_ptr);
         const want_mtp = switch (opts.speculator_mode) {
@@ -2012,7 +2061,7 @@ pub fn loadFromPathEx(
             mtp_opt = try mtp_mod.MtpWeights.loadFromDir(allocator, device, dev_idx, mem_kind, dir_ptr, &mc, out_log);
             total_vram += mtp_opt.?.total_vram_bytes;
         }
-    } else if (opts.speculator_mode == .mtp or opts.speculator_mode == .dspark) {
+    } else if (tp_rank == 0 and (opts.speculator_mode == .mtp or opts.speculator_mode == .dspark)) {
         return error.UnsupportedSpeculatorMode;
     }
 
@@ -2048,7 +2097,7 @@ pub fn loadFromPathEx(
                 for (0..mc.num_hidden_layers) |li| {
                     const l: u32 = @intCast(li);
                     const engram_b: usize = if (engram_rt_opt) |*er|
-                        (if (er.layout.slotForLayer(l) != null) try measureEngramLayerBytes(allocator, &dir_opt.?, l) else 0)
+                        (if (er.layout.slotForLayer(l) != null) try measureEngramLayerBytes(allocator, &dir_opt.?, l, tp_world) else 0)
                     else
                         0;
                     non_routed_bytes += (try measureLayerDenseBytes(src, &mc, qmode, plan, l)) + engram_b;
@@ -2104,7 +2153,7 @@ pub fn loadFromPathEx(
         const engram_slot: ?usize = if (engram_rt_opt) |*er| er.layout.slotForLayer(l) else null;
         const is_moe_resident = (qmode == .hi2_v6) or (!is_metal) or (l < resident_moe_layers);
         const engram_b: usize = if (engram_slot != null and dir_opt != null)
-            try measureEngramLayerBytes(allocator, &dir_opt.?, l)
+            try measureEngramLayerBytes(allocator, &dir_opt.?, l, tp_world)
         else
             0;
         const dense_b = try measureLayerDenseBytes(src, &mc, qmode, plan, l);
@@ -2658,13 +2707,16 @@ pub fn loadFromPathEx(
             if (q_f32.len != k_f32.len) return error.LengthMismatch;
             for (q_f32, k_f32) |*qv, kv| qv.* *= kv;
             const qk_slice = try l_arena.allocUpload(device, std.mem.sliceAsBytes(q_f32), 256);
-            const e_wkv = try loadEngramMxfp8ViaPread(allocator, device, &l_arena, dir_ptr, try std.fmt.bufPrint(&nb, "layers.{d}.engram.wkv", .{l}));
+            const e_wkv = try loadEngramMxfp8ViaPread(allocator, device, &l_arena, dir_ptr, try std.fmt.bufPrint(&nb, "layers.{d}.engram.wkv", .{l}), tp_world, tp_rank);
             const tbl_hd: u32 = engram_rt_opt.?.nvme.tables[es].?.head_dim;
             engram_lay_opt = .{
                 .slot = es,
                 .embed_head_dim = tbl_hd,
-                .wkv = e_wkv,
+                .wkv = e_wkv.mat,
                 .qk_weight_va = qk_slice.va,
+                .wkv_sharded = e_wkv.sharded,
+                .wkv_row_start = e_wkv.row_start,
+                .wkv_total_rows = e_wkv.total_rows,
             };
         }
 
@@ -3063,10 +3115,30 @@ test "deepseek41 planTpSharding selects TP vs EP fallback for HI2 v6 vs MXFP" {
     try std.testing.expect(p_hi2_8.moe_is_ep);
     try std.testing.expectEqual(@as(u32, 16), p_hi2_8.n_experts_local);
     try std.testing.expect(!p_hi2_8.shared_active);
+    try std.testing.expect(p_hi2_8.shared_sharded);
+    try std.testing.expectEqual(@as(u32, 384), p_hi2_8.shared_inter_local);
 
     const p_hi2_8_r0 = try planTpSharding(&mc_hi2, 8, 0);
     try std.testing.expect(p_hi2_8_r0.shared_active);
-    try std.testing.expect(!p_hi2_8_r0.shared_sharded);
+    try std.testing.expect(p_hi2_8_r0.shared_sharded);
+    try std.testing.expectEqual(@as(u32, 0), p_hi2_8_r0.shared_inter_start);
+    try std.testing.expectEqual(@as(u32, 384), p_hi2_8_r0.shared_inter_local);
+
+    // Exact zero-repack TP=2 shared_expert sharding for 2304 @ TP=8, align=128 -> ranks 0 & 4 (1152 each).
+    var mc_hi2_sh2304 = mc_hi2;
+    mc_hi2_sh2304.shared_expert_intermediate_size = 2304;
+    const p_sh_r0 = try planTpSharding(&mc_hi2_sh2304, 8, 0);
+    const p_sh_r4 = try planTpSharding(&mc_hi2_sh2304, 8, 4);
+    const p_sh_r1 = try planTpSharding(&mc_hi2_sh2304, 8, 1);
+    try std.testing.expect(p_sh_r0.shared_active and p_sh_r0.shared_sharded);
+    try std.testing.expectEqual(@as(u32, 0), p_sh_r0.shared_inter_start);
+    try std.testing.expectEqual(@as(u32, 1152), p_sh_r0.shared_inter_local);
+    try std.testing.expect(p_sh_r4.shared_active and p_sh_r4.shared_sharded);
+    try std.testing.expectEqual(@as(u32, 1152), p_sh_r4.shared_inter_start);
+    try std.testing.expectEqual(@as(u32, 1152), p_sh_r4.shared_inter_local);
+    try std.testing.expect(!p_sh_r1.shared_active);
+    try std.testing.expectEqual(@as(u32, 8), engramWkvShardDivisor(25600, 8));
+    try std.testing.expectEqual(@as(u32, 1), engramWkvShardDivisor(25616, 8));
 }
 
 test "deepseek41 QuantMode.fromModelConfig maps HI2 v6 and MXFP modes" {

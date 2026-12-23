@@ -29,6 +29,7 @@ const ds41_engine = @import("../model/deepseek41/engine.zig");
 const ds41_mtp = @import("../model/deepseek41/mtp.zig");
 const ds41_weights = @import("../model/deepseek41/weights.zig");
 const ds41_runner = @import("../model/deepseek41/runner.zig");
+const ds41_kvstream = @import("../model/deepseek41/mla_kvstream.zig");
 const modernbert_engine = @import("../model/modernbert/engine.zig");
 const df_weights = @import("../loader/dflash2_weights.zig");
 const qwen4_runner = @import("../model/qwen4/runner.zig");
@@ -1941,6 +1942,10 @@ pub fn runDeepSeek41Serve(opts: DeepSeek41ServeOpts, out: anytype) !void {
         2048;
     const explicit_chunk: ?u32 = if (c.prefill_chunk_opt) |pc| @intCast(pc) else null;
     const dsv41_chunk: u32 = explicit_chunk orelse default_chunk;
+    const dsv41_kv_ring: u32 = if (c.topo.backend != .metal) c.kv_resident_tokens else 0;
+    // Measured on gfx1030 (131K compressed rows, cold IC): FP16 split-K MLA is 1.54x-1.92x faster than i8_g32
+    // at M=1 K=2048 and M=8 K=512/2048 due to per-32 dequant in P@V; keep i8 opt-in via HIX2_DSV41_KV_I8=1.
+    const dsv41_kv_i8: bool = (dsv41_kv_ring == 0) and (c.topo.backend != .metal) and (util_mod.env.getDsv41KvI8Mode() == .on);
     var ecfg = ds41_engine.EngineConfig{
         .max_seq_len = max_seq,
         .max_chunk = dsv41_chunk,
@@ -1952,6 +1957,8 @@ pub fn runDeepSeek41Serve(opts: DeepSeek41ServeOpts, out: anytype) !void {
         .mtp_steps = c.mtp_steps,
         .served_model_name = c.served_model_name,
         .host_embed = (c.host_embed_opt == @as(?bool, true)),
+        .kv_resident_tokens = dsv41_kv_ring,
+        .kv_i8 = dsv41_kv_i8,
     };
 
     var spill = SpillPaths{ .allocator = c.allocator };
@@ -1963,7 +1970,8 @@ pub fn runDeepSeek41Serve(opts: DeepSeek41ServeOpts, out: anytype) !void {
 
         const qmode_hint = try ds41_weights.QuantMode.fromModelConfig(&c.active_model_cfg);
         const has_engram_hint = ((c.active_model_cfg.engram_layer_mask != 0 or c.active_model_cfg.engram_layer_ids_len > 0) and !ecfg.allow_no_engram);
-        const has_mtp_hint = (ecfg.speculator_mode != .none and c.active_model_cfg.mtp_num_hidden_layers > 0 and c.tp_world == 1);
+        const has_mtp_hint = (ecfg.speculator_mode != .none and c.active_model_cfg.mtp_num_hidden_layers > 0);
+        const ds41_spec = arch_spec.specForGfxTarget(c.device.gfxTarget(c.gpu_ids[0]));
         const mtp_fp: ds41_mtp.MtpWeights.MtpFootprint = if (has_mtp_hint)
             try ds41_mtp.MtpWeights.estimateDirectoryFootprint(c.allocator, pfp, &c.active_model_cfg, default_chunk)
         else
@@ -2015,13 +2023,19 @@ pub fn runDeepSeek41Serve(opts: DeepSeek41ServeOpts, out: anytype) !void {
                 max_s: u32,
                 chk: u32,
                 allow_no_eng: bool,
+                kv_res_toks: u32,
+                kv_i8_en: bool,
+                target_spec: arch_spec.ArchSpec,
             ) struct { kv: u64, scratch: u64, floor: u64 } {
                 const rc = ds41_runner.RunnerConfig{
                     .max_seq_len = max_s,
                     .max_chunk = chk,
                     .allow_no_engram = allow_no_eng,
+                    .kv_resident_tokens = kv_res_toks,
+                    .kv_i8 = kv_i8_en,
                 };
-                const kv = ds41_runner.KvState.estimateBytes(mc_ptr, rc);
+                const bk: hal.BackendKind = if (is_mtl) .metal else .kfd_aql;
+                const kv = ds41_runner.KvState.estimateBytesForArch(mc_ptr, rc, target_spec, bk);
                 const scr = ds41_runner.Runner.estimateScratchBytesEx(mc_ptr, rc, tp_world, 0, is_mtl, engram_h, mtp_h, qm);
                 return .{ .kv = kv, .scratch = scr, .floor = kv +| scr +| mtp_rt_b };
             }
@@ -2038,7 +2052,7 @@ pub fn runDeepSeek41Serve(opts: DeepSeek41ServeOpts, out: anytype) !void {
         if (explicit_moe_mb == null) {
             const init_he = (c.host_embed_opt == @as(?bool, true));
             const init_full = if (init_he) base_full_weights -| fp.embed_bytes else base_full_weights;
-            const probe_floor = ds41MemFloor(&c.active_model_cfg, @intCast(c.tp_world), false, has_engram_hint, has_mtp_active, mtp_fp.runtimeBytes(), qmode_hint, ecfg.max_seq_len, default_chunk, ecfg.allow_no_engram);
+            const probe_floor = ds41MemFloor(&c.active_model_cfg, @intCast(c.tp_world), false, has_engram_hint, has_mtp_active, mtp_fp.runtimeBytes(), qmode_hint, ecfg.max_seq_len, default_chunk, ecfg.allow_no_engram, ecfg.kv_resident_tokens, ecfg.kv_i8, ds41_spec);
             budget = computeMinAvailVram(c.io, c.allocator, c.topo, @intCast(c.tp_world), gpu_util, @min(init_full +| probe_floor.floor, base_off_weights +| probe_floor.floor +| min_pool));
 
             const he_modes: []const bool = if (c.host_embed_opt != null or fp.embed_bytes == 0 or !host_embed_fits)
@@ -2051,7 +2065,7 @@ pub fn runDeepSeek41Serve(opts: DeepSeek41ServeOpts, out: anytype) !void {
                 &.{ default_chunk, @min(default_chunk, 1024), @min(default_chunk, 512), @min(default_chunk, 256) };
             var found_resident = false;
             for (cand_chunks) |cand_chk| {
-                const fl = ds41MemFloor(&c.active_model_cfg, @intCast(c.tp_world), false, has_engram_hint, has_mtp_active, mtp_fp.runtimeBytes(), qmode_hint, ecfg.max_seq_len, cand_chk, ecfg.allow_no_engram);
+                const fl = ds41MemFloor(&c.active_model_cfg, @intCast(c.tp_world), false, has_engram_hint, has_mtp_active, mtp_fp.runtimeBytes(), qmode_hint, ecfg.max_seq_len, cand_chk, ecfg.allow_no_engram, ecfg.kv_resident_tokens, ecfg.kv_i8, ds41_spec);
                 for (he_modes) |cand_he| {
                     // Only allow auto host_embed when moving embed.weight saves VRAM cleanly (check chunk=2048/1024 before chunk=512 dev).
                     if (cand_chk == dsv41_chunk or cand_he or he_modes.len == 1) {
@@ -2094,7 +2108,7 @@ pub fn runDeepSeek41Serve(opts: DeepSeek41ServeOpts, out: anytype) !void {
         if (!offload_plan.can_fit) {
             ecfg.max_chunk = dsv41_chunk;
             while (true) {
-                const fl = ds41MemFloor(&c.active_model_cfg, @intCast(c.tp_world), false, has_engram_hint, has_mtp_active, mtp_fp.runtimeBytes(), qmode_hint, ecfg.max_seq_len, ecfg.max_chunk, ecfg.allow_no_engram);
+                const fl = ds41MemFloor(&c.active_model_cfg, @intCast(c.tp_world), false, has_engram_hint, has_mtp_active, mtp_fp.runtimeBytes(), qmode_hint, ecfg.max_seq_len, ecfg.max_chunk, ecfg.allow_no_engram, ecfg.kv_resident_tokens, ecfg.kv_i8, ds41_spec);
                 kv_per_slot = fl.kv;
                 scratch_b = fl.scratch;
                 const fixed_floor = fl.floor;
@@ -2208,10 +2222,59 @@ pub fn runDeepSeek41Serve(opts: DeepSeek41ServeOpts, out: anytype) !void {
             off_weights +| (@as(u64, ecfg.moe_offload_vram_mb) * 1024 * 1024)
         else
             full_weights;
+        const ring_vram_budget = budget -| (w_active +| scratch_b);
+        const derived_slot_cap = ds41_engine.maxBatchSlotsFor(ds41_spec, &c.active_model_cfg, 2, ring_vram_budget);
+        ecfg.max_active_seqs = @min(ecfg.max_active_seqs, derived_slot_cap);
         while (ecfg.max_active_seqs > 1 and
             (w_active +| scratch_b +| (@as(u64, ecfg.max_active_seqs) * kv_per_slot)) > budget)
         {
             ecfg.max_active_seqs -= 1;
+        }
+        if (ecfg.kv_resident_tokens > 0) {
+            const ring_plan = try ds41_kvstream.planFromModelConfig(
+                &c.active_model_cfg,
+                ds41_spec,
+                2,
+                ecfg.max_seq_len,
+                8,
+                ecfg.kv_resident_tokens,
+                1,
+                true,
+                c.topo.backend,
+            );
+            if (ring_plan.enabled) {
+                const host_headroom: u64 = 8 * 1024 * 1024 * 1024;
+                const per_slot_host_bytes: u64 = ring_plan.host_total_bytes *| @as(u64, c.tp_world);
+                if (ds41_kvstream.readLinuxMemAvailableBytes()) |ring_mem_avail| {
+                    while (ecfg.max_active_seqs > 1 and
+                        (per_slot_host_bytes *| @as(u64, ecfg.max_active_seqs) +| host_headroom) > ring_mem_avail)
+                    {
+                        ecfg.max_active_seqs -= 1;
+                    }
+                    if ((per_slot_host_bytes +| host_headroom) > ring_mem_avail) {
+                        try out.print(
+                            "Error: deepseek41 --kv-resident={d} requires {d:.2} GiB host mirror across TP={d} (+8 GiB headroom), exceeding MemAvailable={d:.2} GiB\n",
+                            .{
+                                ecfg.kv_resident_tokens,
+                                @as(f64, @floatFromInt(per_slot_host_bytes)) / (1024.0 * 1024.0 * 1024.0),
+                                c.tp_world,
+                                @as(f64, @floatFromInt(ring_mem_avail)) / (1024.0 * 1024.0 * 1024.0),
+                            },
+                        );
+                        return error.OutOfHostRam;
+                    }
+                }
+                try out.print(
+                    "[hix2-serve] deepseek41 mla_kvstream enabled (kv_resident={d} owners={d} host_per_slot={d:.2}GiB vram_ring_per_slot={d:.1}MiB max_seqs={d})\n",
+                    .{
+                        ecfg.kv_resident_tokens,
+                        ring_plan.n_owners,
+                        @as(f64, @floatFromInt(ring_plan.host_total_bytes)) / (1024.0 * 1024.0 * 1024.0),
+                        @as(f64, @floatFromInt(ring_plan.vram_total_bytes)) / (1024.0 * 1024.0),
+                        ecfg.max_active_seqs,
+                    },
+                );
+            }
         }
     }
 
@@ -2243,7 +2306,7 @@ pub fn runDeepSeek41Serve(opts: DeepSeek41ServeOpts, out: anytype) !void {
         struct {
             fn log(cmn: CommonServeOpts, eng_ptr: *ds41_engine.DeepSeek41Engine, at: *const live_autotune.LiveAutotuner, w: anytype) !void {
                 try w.print(
-                    "[hix2-serve] arch=deepseek41 model={s} quant={s} tp={d} layers={d} engram={s} mtp={s} max_seq_len={d} chunk={d} max_seqs={d} host_embed={} offload_vram={d}MiB resident={d:.2}GiB",
+                    "[hix2-serve] arch=deepseek41 model={s} quant={s} tp={d} layers={d} engram={s} mtp={s} kv={s} max_seq_len={d} chunk={d} max_seqs={d} host_embed={} offload_vram={d}MiB resident={d:.2}GiB",
                     .{
                         cmn.served_model_name,
                         @tagName(eng_ptr.w.mc.quant_format),
@@ -2251,6 +2314,7 @@ pub fn runDeepSeek41Serve(opts: DeepSeek41ServeOpts, out: anytype) !void {
                         eng_ptr.w.layers.len,
                         if (eng_ptr.w.engram != null) "nvme_mxfp8" else "off",
                         if (eng_ptr.mtp_rt != null) "dspark_mxfp" else "off",
+                        if (eng_ptr.cfg.kv_resident_tokens > 0) "ring" else if (eng_ptr.cfg.kv_i8) "i8_g32" else "f16",
                         eng_ptr.cfg.max_seq_len,
                         eng_ptr.cfg.max_chunk,
                         eng_ptr.slots.len,

@@ -30,11 +30,105 @@ pub fn pickArgmaxBlocks(rows: usize) u32 {
     return 16;
 }
 
+/// Derive balanced PCIe-switch/island group size G from live GPU topology (`buses`, `numa_nodes`).
+/// Returns 0 when GPUs do not form >= 2 balanced contiguous islands of size >= 2.
+pub fn deriveHierGroupSize(world: u32, pcie_buses: []const u32, numa_nodes: []const i32) u32 {
+    if (world < 4 or pcie_buses.len < world or numa_nodes.len < world) return 0;
+    var g_cand: u32 = world / 2;
+    while (g_cand >= 2) : (g_cand -= 1) {
+        if ((world % g_cand) != 0) continue;
+        const n_isl = world / g_cand;
+        if (n_isl < 2) continue;
+
+        // Primary: PCIe bus clustering (contiguous islands within 0x10 bus span, distinct across islands).
+        var any_bus_nz = false;
+        for (0..world) |r| if (pcie_buses[r] != 0) {
+            any_bus_nz = true;
+            break;
+        };
+        if (any_bus_nz) {
+            var ok = true;
+            var max_intra_step: u32 = 0;
+            var isl_lo: [abi.HIX2_TP_MAX_WORLD]u32 = undefined;
+            var isl_hi: [abi.HIX2_TP_MAX_WORLD]u32 = undefined;
+            for (0..n_isl) |isl| {
+                const base = isl * g_cand;
+                var lo: u32 = pcie_buses[base];
+                var hi: u32 = lo;
+                for (1..g_cand) |k| {
+                    const prev = pcie_buses[base + k - 1];
+                    const b = pcie_buses[base + k];
+                    const step = if (b >= prev) b - prev else prev - b;
+                    if (step > max_intra_step) max_intra_step = step;
+                    if (b < lo) lo = b;
+                    if (b > hi) hi = b;
+                }
+                if (hi - lo > 0x10) {
+                    ok = false;
+                    break;
+                }
+                isl_lo[isl] = lo;
+                isl_hi[isl] = hi;
+            }
+            if (ok) {
+                for (0..n_isl) |i| {
+                    for (i + 1..n_isl) |j| {
+                        const gap = if (isl_lo[j] > isl_hi[i])
+                            isl_lo[j] - isl_hi[i]
+                        else if (isl_lo[i] > isl_hi[j])
+                            isl_lo[i] - isl_hi[j]
+                        else
+                            0;
+                        // Accept either a large bus window gap (> 0x10) or a clear jump above intra-switch stride
+                        // (e.g. par1-cs25 cb/d9 switches: cf,d2,d5,d8 | dd,e0,e3,e6 -> stride 3, inter-switch gap 5).
+                        if (gap <= 0x10 and (max_intra_step == 0 or gap <= max_intra_step)) {
+                            ok = false;
+                            break;
+                        }
+                    }
+                    if (!ok) break;
+                }
+                if (ok) return g_cand;
+            }
+        }
+
+        // Secondary: balanced distinct NUMA/root clusters when PCIe bus info is absent.
+        var ok_numa = true;
+        var isl_numa: [abi.HIX2_TP_MAX_WORLD]i32 = undefined;
+        for (0..n_isl) |isl| {
+            const base = isl * g_cand;
+            const n0 = numa_nodes[base];
+            if (n0 < 0) {
+                ok_numa = false;
+                break;
+            }
+            for (1..g_cand) |k| {
+                if (numa_nodes[base + k] != n0) {
+                    ok_numa = false;
+                    break;
+                }
+            }
+            if (!ok_numa) break;
+            for (0..isl) |prev| {
+                if (isl_numa[prev] == n0) {
+                    ok_numa = false;
+                    break;
+                }
+            }
+            if (!ok_numa) break;
+            isl_numa[isl] = n0;
+        }
+        if (ok_numa) return g_cand;
+    }
+    return 0;
+}
+
 pub const TpInitOpts = struct {
     p2p_mode: ?policy.P2pMode = null,
     shards_raw: ?[]const u8 = null,
     piecewise_mode: ?policy.PiecewiseMode = null,
     coded_mode: ?policy.CodedMode = null,
+    hier_mode: ?util.env.AutoToggle = null,
     prio_queue: ?bool = null,
     log_config: bool = true,
 };
@@ -82,6 +176,9 @@ pub const TpGroup = struct {
     ar_coded_u4_bf16: [abi.HIX2_TP_MAX_WORLD]hal.KernelDesc,
     ar_wht6_f16: [abi.HIX2_TP_MAX_WORLD]hal.KernelDesc,
     ar_wht6_bf16: [abi.HIX2_TP_MAX_WORLD]hal.KernelDesc,
+    ar_hier_f16: [abi.HIX2_TP_MAX_WORLD]?hal.KernelDesc = @splat(null),
+    hier_mode: util.env.AutoToggle = .auto,
+    hier_group_size: u32 = 0,
     use_ti8: bool,
     host_mailbox: bool,
     p2p_mode: policy.P2pMode,
@@ -168,6 +265,7 @@ pub const TpGroup = struct {
         const shards_raw = init_opts.shards_raw orelse util.env.getP2pShardsRaw();
         const piecewise_mode = init_opts.piecewise_mode orelse toPolicyPiecewiseMode(util.env.getP2pPiecewiseMode());
         const coded_mode = init_opts.coded_mode orelse toPolicyCodedMode(util.env.getP2pCodedMode());
+        const hier_mode = init_opts.hier_mode orelse util.env.getP2pHierMode();
         const prio_mode = init_opts.prio_queue orelse util.env.getTpPrioQueueMode();
         const prio_queue = prio_mode orelse true;
         const prio_queue_handoff = (prio_mode == true);
@@ -196,6 +294,7 @@ pub const TpGroup = struct {
             .p2p_mode = p2p_mode,
             .piecewise_mode = piecewise_mode,
             .coded_mode = coded_mode,
+            .hier_mode = hier_mode,
             .prio_queue = prio_queue,
             .prio_queue_handoff = prio_queue_handoff,
             .has_asymmetric_shards = false,
@@ -213,15 +312,18 @@ pub const TpGroup = struct {
             .state_bufs = undefined,
             .state_vas = @splat(0),
         };
+        var pcie_buses: [abi.HIX2_TP_MAX_WORLD]u32 = @splat(0);
         for (gpu_list, 0..) |gi, r| {
             self.gpu_indices[r] = gi;
             const info = device.gpuInfo(@intCast(r));
+            pcie_buses[r] = (info.location_id >> 8) & 0xFF;
             if (info.drm_render_minor > 0) {
                 const probed = policy.probeSysfsGpuInfo(allocator, io, info.drm_render_minor);
                 self.pcie_rates_gbs[r] = probed.bw_gbs;
                 self.numa_nodes[r] = probed.numa_node;
             }
         }
+        self.hier_group_size = deriveHierGroupSize(w, pcie_buses[0..w], self.numa_nodes[0..w]);
 
         self.has_asymmetric_shards = policy.resolveShardWeights(
             shards_raw,
@@ -262,6 +364,7 @@ pub const TpGroup = struct {
             self.ar_coded_u4_bf16[r] = try device.getKernel(mod, "hix2_p2p_allreduce_coded_u4_bf16");
             self.ar_wht6_f16[r] = try device.getKernel(mod, "hix2_p2p_allreduce_wht6_f16");
             self.ar_wht6_bf16[r] = try device.getKernel(mod, "hix2_p2p_allreduce_wht6_bf16");
+            self.ar_hier_f16[r] = device.getKernel(mod, "hix2_p2p_hier_4x2_allreduce_f16") catch null;
             self.ag_f16[r] = try device.getKernel(mod, "hix2_p2p_allgather_f16");
             self.argmax_f32[r] = try device.getKernel(mod, "hix2_p2p_argmax_f32");
             self.zero_u32[r] = try device.getKernel(mod, "hix2_p2p_zero_u32");
@@ -347,9 +450,11 @@ pub const TpGroup = struct {
             try device.waitSignal(self.queues[r], &self.sigs[r], 5_000_000_000);
         }
         if (init_opts.log_config and w > 1) {
-            std.debug.print("[P2P] world={d} transport={s} asym_shards={} coded={s} piecewise={s} prio_handoff={}\n", .{
+            std.debug.print("[P2P] world={d} transport={s} hier={s}(G={d}) asym_shards={} coded={s} piecewise={s} prio_handoff={}\n", .{
                 w,
                 if (self.host_mailbox) "host_mailbox" else "p2p_bar",
+                @tagName(hier_mode),
+                self.hier_group_size,
                 self.has_asymmetric_shards,
                 @tagName(coded_mode),
                 @tagName(piecewise_mode),
@@ -594,8 +699,50 @@ pub const TpGroup = struct {
             const slot_idx = self.handoff_seq % HANDOFF_RING_LEN;
             self.handoff_seq +%= 1;
 
+            const hier_g: u32 = if (self.hier_group_size >= 2 and self.hier_group_size <= self.world)
+                self.hier_group_size
+            else if (self.hier_mode == .on and self.world >= 4 and (self.world & 1) == 0)
+                self.world / 2
+            else
+                0;
+            const hier_chunk_vecs: u64 = if (hier_g >= 2) (@as(u64, chunk) + 7 + (@as(u64, hier_g) - 1) * 8) / (8 * @as(u64, hier_g)) else 0;
+            const hier_shard_bytes: u64 = hier_chunk_vecs * 8 * 2;
+            const hier_wire_mode: u32 = if (self.coded_mode == .u4 and chunk <= 8192) 0 else 2;
+            const hier_half_slot: u64 = (self.max_bytes >> 1) & ~@as(u64, 255);
+            const hier_cross_bytes: u64 = if (hier_wire_mode == 2) hier_shard_bytes * 2 else hier_shard_bytes + 256;
+            const hier_fits = (hier_g >= 2) and (self.max_bytes & 15) == 0 and
+                (hier_half_slot >= hier_shard_bytes) and
+                (hier_half_slot + hier_cross_bytes <= self.max_bytes);
+            const use_hier = (dtype == .f16) and
+                !self.host_mailbox and
+                !self.has_asymmetric_shards and
+                (self.ar_hier_f16[0] != null) and
+                (chunk >= 4096) and
+                hier_fits and
+                switch (self.hier_mode) {
+                    .off => false,
+                    .on => true,
+                    .auto => (self.hier_group_size >= 2),
+                };
+
             var wait_qs: [abi.HIX2_TP_MAX_WORLD]hal.QueueHandle = undefined;
             for (0..self.world) |r| {
+                if (use_hier) {
+                    // Default to exact FP32 cross-island subtotals (mode 2) with ascending rank/island order.
+                    const wire_mode: u32 = hier_wire_mode;
+                    const cfg_g: u32 = if (self.hier_group_size >= 2) self.hier_group_size else 0;
+                    const args = abi.Hix2P2pAllReduceArgs{
+                        .p2p_state_va = self.state_vas[r],
+                        .in_va = in_vas[r] + off * elem_bytes,
+                        .out_va = out_vas[r] + off * elem_bytes,
+                        .n_elems = @intCast(chunk),
+                        .n_blocks = nblocks,
+                        .dtype = @backingInt(dtype),
+                        .pad = wire_mode | (cfg_g << 4),
+                    };
+                    wait_qs[r] = try self.dispatchCollectiveKernel(r, self.ar_hier_f16[r].?, nblocks, std.mem.asBytes(&args), ext_queues, ext_sigs, sync_host, slot_idx);
+                    continue;
+                }
                 switch (plan.kernel) {
                     .legacy_one_or_two_shot, .legacy_ti8 => {
                         const kern = self.selectLegacyAllReduceKernel(r, dtype, plan.kernel == .legacy_ti8);
@@ -605,7 +752,7 @@ pub const TpGroup = struct {
                             .out_va = out_vas[r] + off * elem_bytes,
                             .n_elems = @intCast(chunk),
                             .n_blocks = nblocks,
-                            .dtype = @intFromEnum(dtype),
+                            .dtype = @backingInt(dtype),
                             .pad = 0,
                         };
                         wait_qs[r] = try self.dispatchCollectiveKernel(r, kern, nblocks, std.mem.asBytes(&args), ext_queues, ext_sigs, sync_host, slot_idx);
@@ -618,7 +765,7 @@ pub const TpGroup = struct {
                             .out_va = out_vas[r] + off * elem_bytes,
                             .n_elems = @intCast(chunk),
                             .n_blocks = nblocks,
-                            .dtype = @intFromEnum(dtype),
+                            .dtype = @backingInt(dtype),
                             .n_pieces = plan.n_pieces,
                             .shard_off = plan.shards.shard_off,
                             .sh_max = plan.shards.sh_max,
@@ -674,7 +821,7 @@ pub const TpGroup = struct {
                     .out_va = out_vas[r] + off * 2,
                     .n_elems = @intCast(chunk),
                     .n_blocks = nblocks,
-                    .dtype = @intFromEnum(policy.Dtype.f16),
+                    .dtype = @backingInt(policy.Dtype.f16),
                     .n_pieces = 1,
                     .shard_off = shards.shard_off,
                     .sh_max = shards.sh_max,
@@ -1513,15 +1660,29 @@ test "TpGroup skips async prefill linkHold/handoff barriers when prio_handoff=fa
         barriers: usize = 0,
         kernels: usize = 0,
 
-        fn uninit(_: *anyopaque, _: []const u32) hal.Error!hal.TopologyInfo { unreachable; }
+        fn uninit(_: *anyopaque, _: []const u32) hal.Error!hal.TopologyInfo {
+            unreachable;
+        }
         fn noop(_: *anyopaque) void {}
-        fn allocMem(_: *anyopaque, _: u32, _: usize, _: hal.MemKind) hal.Error!hal.GpuBuf { unreachable; }
-        fn imp(_: *anyopaque, _: u32, _: i32, _: usize) hal.Error!hal.GpuBuf { unreachable; }
+        fn allocMem(_: *anyopaque, _: u32, _: usize, _: hal.MemKind) hal.Error!hal.GpuBuf {
+            unreachable;
+        }
+        fn imp(_: *anyopaque, _: u32, _: i32, _: usize) hal.Error!hal.GpuBuf {
+            unreachable;
+        }
         fn freeMem(_: *anyopaque, _: hal.GpuBuf) void {}
-        fn peer(_: *anyopaque, _: u32, _: u32, _: hal.GpuBuf) hal.Error!u64 { unreachable; }
-        fn load(_: *anyopaque, _: u32, _: []const u8) hal.Error!hal.ModuleHandle { unreachable; }
-        fn kern(_: *anyopaque, _: hal.ModuleHandle, _: [:0]const u8) hal.Error!hal.KernelDesc { unreachable; }
-        fn cq(_: *anyopaque, _: u32, _: hal.QueuePriority) hal.Error!hal.QueueHandle { unreachable; }
+        fn peer(_: *anyopaque, _: u32, _: u32, _: hal.GpuBuf) hal.Error!u64 {
+            unreachable;
+        }
+        fn load(_: *anyopaque, _: u32, _: []const u8) hal.Error!hal.ModuleHandle {
+            unreachable;
+        }
+        fn kern(_: *anyopaque, _: hal.ModuleHandle, _: [:0]const u8) hal.Error!hal.KernelDesc {
+            unreachable;
+        }
+        fn cq(_: *anyopaque, _: u32, _: hal.QueuePriority) hal.Error!hal.QueueHandle {
+            unreachable;
+        }
         fn dq(_: *anyopaque, _: hal.QueueHandle) void {}
         fn sk(_: *anyopaque, _: hal.QueueHandle, _: hal.KernelDesc, _: [3]u32, _: [3]u32, _: u32, _: []const u8, _: ?*hal.Signal) hal.Error!void {}
         fn fq(_: *anyopaque, _: hal.QueueHandle) void {}
@@ -1530,10 +1691,16 @@ test "TpGroup skips async prefill linkHold/handoff barriers when prio_handoff=fa
         fn scba(_: *anyopaque, _: hal.QueueHandle, _: u64, _: u64, _: u32, _: ?*hal.Signal) hal.Error!void {}
         fn h2d(_: *anyopaque, _: hal.GpuBuf, _: usize, _: []const u8) hal.Error!void {}
         fn d2h(_: *anyopaque, _: []u8, _: hal.GpuBuf, _: usize) hal.Error!void {}
-        fn asig(_: *anyopaque, _: u32) hal.Error!hal.Signal { unreachable; }
+        fn asig(_: *anyopaque, _: u32) hal.Error!hal.Signal {
+            unreachable;
+        }
         fn fsig(_: *anyopaque, _: u32, _: hal.Signal) void {}
-        fn simd(_: *anyopaque, _: u32) u32 { return 144; }
-        fn gfx(_: *anyopaque, _: u32) u32 { return 100300; }
+        fn simd(_: *anyopaque, _: u32) u32 {
+            return 144;
+        }
+        fn gfx(_: *anyopaque, _: u32) u32 {
+            return 100300;
+        }
         fn bg(_: *anyopaque, _: hal.QueueHandle, _: *hal.AqlGraph) hal.Error!void {}
         fn eg(_: *anyopaque, _: hal.QueueHandle) hal.Error!void {}
         fn rg(_: *anyopaque, _: hal.QueueHandle, _: *const hal.AqlGraph, _: ?*hal.Signal) hal.Error!void {}
@@ -1557,7 +1724,9 @@ test "TpGroup skips async prefill linkHold/handoff barriers when prio_handoff=fa
             getSelf(ctx).barriers += 1;
         }
         fn waitSignal(_: *anyopaque, _: hal.QueueHandle, _: *hal.Signal, _: u64) hal.Error!void {}
-        fn pollSignal(_: *anyopaque, _: *const hal.Signal) bool { return true; }
+        fn pollSignal(_: *anyopaque, _: *const hal.Signal) bool {
+            return true;
+        }
     };
 
     var mock = MockCtx{};
@@ -1622,6 +1791,9 @@ test "TpGroup skips async prefill linkHold/handoff barriers when prio_handoff=fa
     grp.ar_coded_u4_bf16 = @splat(dummy_k);
     grp.ar_wht6_f16 = @splat(dummy_k);
     grp.ar_wht6_bf16 = @splat(dummy_k);
+    grp.ar_hier_f16 = @splat(null);
+    grp.hier_mode = .auto;
+    grp.hier_group_size = 0;
     grp.use_ti8 = false;
     grp.host_mailbox = false;
     grp.p2p_mode = .on;
@@ -1692,4 +1864,27 @@ test "TpGroup skips async prefill linkHold/handoff barriers when prio_handoff=fa
     try grp.allReduceF16(&in_vas, &out_vas, 6144, &ext_qs, null);
     try std.testing.expectEqual(@as(usize, 4), mock.link_holds);
     try std.testing.expectEqual(@as(usize, 4), mock.link_releases);
+}
+
+test "deriveHierGroupSize detects balanced PCIe bus and NUMA islands" {
+    const plx_buses = [_]u32{ 0xce, 0xd3, 0xd8, 0xdb, 0x0a, 0x0f, 0x14, 0x17 };
+    const no_numa = [_]i32{ -1, -1, -1, -1, -1, -1, -1, -1 };
+    try std.testing.expectEqual(@as(u32, 4), deriveHierGroupSize(8, &plx_buses, &no_numa));
+
+    // Real par1-cs25 cb/d9 dual PLX switches (intra stride 3, inter-switch gap 5).
+    const cs25_buses = [_]u32{ 0xcf, 0xd2, 0xd5, 0xd8, 0xdd, 0xe0, 0xe3, 0xe6 };
+    try std.testing.expectEqual(@as(u32, 4), deriveHierGroupSize(8, &cs25_buses, &no_numa));
+
+    // Evenly strided unswitched buses must not falsely report islands.
+    const flat_buses = [_]u32{ 0x10, 0x13, 0x16, 0x19, 0x1c, 0x1f, 0x22, 0x25 };
+    try std.testing.expectEqual(@as(u32, 0), deriveHierGroupSize(8, &flat_buses, &no_numa));
+
+    const zero_buses = [_]u32{ 0, 0, 0, 0, 0, 0, 0, 0 };
+    const bal_numa = [_]i32{ 0, 0, 0, 0, 1, 1, 1, 1 };
+    try std.testing.expectEqual(@as(u32, 4), deriveHierGroupSize(8, &zero_buses, &bal_numa));
+    try std.testing.expectEqual(@as(u32, 0), deriveHierGroupSize(8, &zero_buses, &no_numa));
+
+    const unbal_numa = [_]i32{ 0, 0, 0, 1, 1, 1, 1, 1 };
+    try std.testing.expectEqual(@as(u32, 0), deriveHierGroupSize(8, &zero_buses, &unbal_numa));
+    try std.testing.expectEqual(@as(u32, 0), deriveHierGroupSize(2, plx_buses[0..2], no_numa[0..2]));
 }

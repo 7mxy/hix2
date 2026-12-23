@@ -2329,7 +2329,7 @@ pub const Runner = struct {
                         .expert_mod = 1,
                         .x_src_div = 1,
                         .out_f32 = 0,
-                        .use_slc = slc_bit,
+                        .use_slc = arch_spec.v5GemvUseSlcFlags(slc_bit != 0, false, util.env.isKirPrefetchEnabled()),
                     };
                     const fast_k: ?hal.KernelDesc = if (v6_soa and no_cb3) switch (hm.desc.uniform_cid) {
                         18 => if (m_tokens <= 4) rk.k.v6_gemv_a8_cid18_soa_m4 else rk.k.v6_gemv_a8_cid18_soa_m8,
@@ -2365,7 +2365,7 @@ pub const Runner = struct {
                     .x_src_div = 1,
                     .out_stride = out_ld,
                     .expert_mod = 0,
-                    .out_f32 = 0,
+                    .out_f32 = arch_spec.v5GemmOutF32Flags(false, util.env.isKirPrefetchEnabled()),
                     .split_k = 0,
                 };
                 const use_bm64 = m_tokens >= 32;
@@ -2859,7 +2859,7 @@ pub const Runner = struct {
                         .out_va = rk.gate_buf_va,
                         .out_stride = inter_loc,
                         .out_f32 = 0,
-                        .use_slc = slc1,
+                        .use_slc = arch_spec.v5GemvUseSlcFlags(slc1 != 0, false, util.env.isKirPrefetchEnabled()),
                         .x_is_pid = 0,
                     };
                     try self.sub(rk, grp_k, .{ (inter_loc + 15) / 16, pairs, 1 }, .{ grp_bx, 1, 1 }, g1);
@@ -2872,7 +2872,7 @@ pub const Runner = struct {
                         .out_va = rk.up_buf_va,
                         .out_stride = inter_loc,
                         .out_f32 = 0,
-                        .use_slc = slc1,
+                        .use_slc = arch_spec.v5GemvUseSlcFlags(slc1 != 0, false, util.env.isKirPrefetchEnabled()),
                         .x_is_pid = 0,
                     };
                     try self.sub(rk, grp_k, .{ (inter_loc + 15) / 16, pairs, 1 }, .{ grp_bx, 1, 1 }, g3);
@@ -2920,7 +2920,7 @@ pub const Runner = struct {
                         .out_va = rk.routed_out_va,
                         .out_stride = h,
                         .out_f32 = 0,
-                        .use_slc = slc2,
+                        .use_slc = arch_spec.v5GemvUseSlcFlags(slc2 != 0, false, util.env.isKirPrefetchEnabled()),
                         .x_is_pid = 1,
                     };
                     try self.sub(rk, grp_k2, .{ (h + 15) / 16, pairs, 1 }, .{ grp_bx2, 1, 1 }, g2);
@@ -2962,7 +2962,7 @@ pub const Runner = struct {
                         .x_src_div = tk,
                         .out_stride = inter_loc,
                         .expert_mod = n_exp_arg,
-                        .out_f32 = 0,
+                        .out_f32 = arch_spec.v5GemmOutF32Flags(false, util.env.isKirPrefetchEnabled()),
                         .split_k = 0,
                     };
                     const gx13: u32 = if (use_bn128) (inter_loc + 127) / 128 else max_ctas;
@@ -3016,7 +3016,7 @@ pub const Runner = struct {
                         .x_src_div = 1,
                         .out_stride = h,
                         .expert_mod = n_exp_arg,
-                        .out_f32 = 0,
+                        .out_f32 = arch_spec.v5GemmOutF32Flags(false, util.env.isKirPrefetchEnabled()),
                         .split_k = 0,
                     };
                     const gx2: u32 = if (use_bn128) (h + 127) / 128 else max_ctas;

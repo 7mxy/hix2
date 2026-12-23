@@ -496,6 +496,19 @@ pub fn emitArchSpecZig(allocator: std.mem.Allocator) ![]u8 {
         \\    return single_bytes > spec.llcThresholdBytes();
         \\}
         \\
+        \\/// Pack `Hix2V5GemvA8Args.use_slc` / `Hix2V5GemvA8GroupedArgs.use_slc` flag bits.
+        \\pub fn v5GemvUseSlcFlags(slc: bool, disable_cid18: bool, prefetch: bool) u32 {
+        \\    return (if (slc) @as(u32, 1) else 0) |
+        \\        (if (disable_cid18) @as(u32, 2) else 0) |
+        \\        (if (prefetch) @as(u32, 4) else 0);
+        \\}
+        \\
+        \\/// Pack `Hix2V5GemmA8Args.out_f32` flag bits.
+        \\pub fn v5GemmOutF32Flags(out_f32: bool, prefetch: bool) u32 {
+        \\    return (if (out_f32) @as(u32, 1) else 0) |
+        \\        (if (prefetch) @as(u32, 1) << 31 else 0);
+        \\}
+        \\
         \\pub const RuntimeSchedulePlan = struct {
         \\    split_k: u32,
         \\    rast_m: u32,
@@ -781,6 +794,11 @@ pub fn emitArchSpecZig(allocator: std.mem.Allocator) ![]u8 {
         \\    try std.testing.expectEqual(@as(u32, 32), selectPfDot4Bm(v620, 64, 2304, 72)); // 18 < 72 -> BM32 doubles CTAs to 36
         \\    try std.testing.expectEqual(@as(u32, 64), selectPfDot4Bm(v620, 256, 5120, 72)); // 4*40=160 >= 72 -> BM64
         \\    try std.testing.expectEqual(@as(u32, 32), selectPfDot4Bm(xtx, 128, 2304, 96)); // 2*18=36 < 96 -> BM32 doubles CTAs to 72
+        \\    try std.testing.expectEqual(@as(u32, 0), v5GemvUseSlcFlags(false, false, false));
+        \\    try std.testing.expectEqual(@as(u32, 7), v5GemvUseSlcFlags(true, true, true));
+        \\    try std.testing.expectEqual(@as(u32, 0), v5GemmOutF32Flags(false, false));
+        \\    try std.testing.expectEqual(@as(u32, 1), v5GemmOutF32Flags(true, false));
+        \\    try std.testing.expectEqual(@as(u32, (@as(u32, 1) << 31) | 1), v5GemmOutF32Flags(true, true));
         \\}
         \\
     );
@@ -883,7 +901,7 @@ fn appendV5SlcGemvWrapper(
         "extern \"C\" __global__ __launch_bounds__({d})\nvoid {s}({s} args) {{\n",
         .{ threads, name, args_ty },
     );
-    try buf.appendSlice(allocator, "    if (hix2_readfirst_u32(args.use_slc) != 0u) {\n        hix2_kir::kir_hi2_v5_gemv_single_run<true");
+    try buf.appendSlice(allocator, "    if ((hix2_readfirst_u32(args.use_slc) & HIX2_V5_USE_SLC_BIT) != 0u) {\n        hix2_kir::kir_hi2_v5_gemv_single_run<true");
     try buf.appendSlice(allocator, tmpl_suffix);
     try buf.appendSlice(allocator, ">(args);\n    } else {\n        hix2_kir::kir_hi2_v5_gemv_single_run<false");
     try buf.appendSlice(allocator, tmpl_suffix);
@@ -902,7 +920,7 @@ fn appendV5GroupedWrapper(
         allocator,
         "extern \"C\" __global__ __launch_bounds__({d})\n" ++
             "void {s}(Hix2V5GemvA8GroupedArgs args) {{\n" ++
-            "    if (hix2_readfirst_u32(args.use_slc) != 0u) {{\n" ++
+            "    if ((hix2_readfirst_u32(args.use_slc) & HIX2_V5_USE_SLC_BIT) != 0u) {{\n" ++
             "        hix2_kir::kir_hi2_v5_gemv_grouped_entry<true, {d}u>(args);\n" ++
             "    }} else {{\n" ++
             "        hix2_kir::kir_hi2_v5_gemv_grouped_entry<false, {d}u>(args);\n" ++
@@ -927,7 +945,7 @@ fn appendV5M8Wrapper(
             "void {s}({s} args) {{\n" ++
             "    if ({s}args.m_tokens == 0u || args.m_tokens > 8u || blockIdx.y != 0u) return;\n" ++
             "    G_CPTR(Hix2Hi2V5Desc) desc = reinterpret_cast<G_CPTR(Hix2Hi2V5Desc)>(args.desc_va);\n" ++
-            "    if (hix2_readfirst_u32(args.use_slc) != 0u) {{\n" ++
+            "    if ((hix2_readfirst_u32(args.use_slc) & HIX2_V5_USE_SLC_BIT) != 0u) {{\n" ++
             "        hix2_kir::kir_hi2_v5_gemv_multi8_run<true, {s}>(\n" ++
             "            args, desc, args.m_tokens, 0x03020100u, 0x07060504u, 0x03020100u, 0x07060504u);\n" ++
             "    }} else {{\n" ++
@@ -1146,9 +1164,9 @@ pub fn emitHi2V6GemmHip(allocator: std.mem.Allocator) ![]u8 {
         \\    const bool blk_per_kt = has_bs && !single_blk;
         \\    V6HalfAccum acc;
         \\    if ((args.use_slc & 1u) != 0u) {
-        \\        v6_gemv_a8_half_accum<true>(desc, rt, xrow, static_cast<int>(half), static_cast<int>(lane), 32, n_kt, args.x_i8_va, blk_per_kt, acc);
+        \\        v6_gemv_a8_half_accum<true>(desc, rt, xrow, static_cast<int>(half), static_cast<int>(lane), 32, n_kt, args.x_i8_va, blk_per_kt, acc, args.use_slc);
         \\    } else {
-        \\        v6_gemv_a8_half_accum<false>(desc, rt, xrow, static_cast<int>(half), static_cast<int>(lane), 32, n_kt, args.x_i8_va, blk_per_kt, acc);
+        \\        v6_gemv_a8_half_accum<false>(desc, rt, xrow, static_cast<int>(half), static_cast<int>(lane), 32, n_kt, args.x_i8_va, blk_per_kt, acc, args.use_slc);
         \\    }
         \\    v6_gemv_a8_store_half(args, desc, rt, pid, xrow, half, lane, acc.reduce(lane), single_blk);
         \\}
@@ -1177,9 +1195,9 @@ pub fn emitHi2V6GemmHip(allocator: std.mem.Allocator) ![]u8 {
         \\    const bool blk_per_kt = has_bs && !single_blk;
         \\    V6HalfAccum acc;
         \\    if ((args.use_slc & 1u) != 0u) {
-        \\        v6_gemv_a8_half_accum<true>(desc, rt, xrow, static_cast<int>(half), static_cast<int>(sk_part * 32u + lane), 64, n_kt, args.x_i8_va, blk_per_kt, acc);
+        \\        v6_gemv_a8_half_accum<true>(desc, rt, xrow, static_cast<int>(half), static_cast<int>(sk_part * 32u + lane), 64, n_kt, args.x_i8_va, blk_per_kt, acc, args.use_slc);
         \\    } else {
-        \\        v6_gemv_a8_half_accum<false>(desc, rt, xrow, static_cast<int>(half), static_cast<int>(sk_part * 32u + lane), 64, n_kt, args.x_i8_va, blk_per_kt, acc);
+        \\        v6_gemv_a8_half_accum<false>(desc, rt, xrow, static_cast<int>(half), static_cast<int>(sk_part * 32u + lane), 64, n_kt, args.x_i8_va, blk_per_kt, acc, args.use_slc);
         \\    }
         \\    const float w_acc = acc.reduce(lane);
         \\    if (lane < 8u) {

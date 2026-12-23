@@ -255,6 +255,19 @@ pub fn useSlcForMoe(
     return single_bytes > spec.llcThresholdBytes();
 }
 
+/// Pack `Hix2V5GemvA8Args.use_slc` / `Hix2V5GemvA8GroupedArgs.use_slc` flag bits.
+pub fn v5GemvUseSlcFlags(slc: bool, disable_cid18: bool, prefetch: bool) u32 {
+    return (if (slc) @as(u32, 1) else 0) |
+        (if (disable_cid18) @as(u32, 2) else 0) |
+        (if (prefetch) @as(u32, 4) else 0);
+}
+
+/// Pack `Hix2V5GemmA8Args.out_f32` flag bits.
+pub fn v5GemmOutF32Flags(out_f32: bool, prefetch: bool) u32 {
+    return (if (out_f32) @as(u32, 1) else 0) |
+        (if (prefetch) @as(u32, 1) << 31 else 0);
+}
+
 pub const RuntimeSchedulePlan = struct {
     split_k: u32,
     rast_m: u32,
@@ -540,4 +553,9 @@ test "useSlcForMatrixInModel streams m=1 dense layers in >>L3 models without bre
     try std.testing.expectEqual(@as(u32, 32), selectPfDot4Bm(v620, 64, 2304, 72)); // 18 < 72 -> BM32 doubles CTAs to 36
     try std.testing.expectEqual(@as(u32, 64), selectPfDot4Bm(v620, 256, 5120, 72)); // 4*40=160 >= 72 -> BM64
     try std.testing.expectEqual(@as(u32, 32), selectPfDot4Bm(xtx, 128, 2304, 96)); // 2*18=36 < 96 -> BM32 doubles CTAs to 72
+    try std.testing.expectEqual(@as(u32, 0), v5GemvUseSlcFlags(false, false, false));
+    try std.testing.expectEqual(@as(u32, 7), v5GemvUseSlcFlags(true, true, true));
+    try std.testing.expectEqual(@as(u32, 0), v5GemmOutF32Flags(false, false));
+    try std.testing.expectEqual(@as(u32, 1), v5GemmOutF32Flags(true, false));
+    try std.testing.expectEqual(@as(u32, (@as(u32, 1) << 31) | 1), v5GemmOutF32Flags(true, true));
 }

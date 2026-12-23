@@ -47,9 +47,9 @@ void hix2_v6_gemv_a8(Hix2V5GemvA8Args args) {
     const bool blk_per_kt = has_bs && !single_blk;
     V6HalfAccum acc;
     if ((args.use_slc & 1u) != 0u) {
-        v6_gemv_a8_half_accum<true>(desc, rt, xrow, static_cast<int>(half), static_cast<int>(lane), 32, n_kt, args.x_i8_va, blk_per_kt, acc);
+        v6_gemv_a8_half_accum<true>(desc, rt, xrow, static_cast<int>(half), static_cast<int>(lane), 32, n_kt, args.x_i8_va, blk_per_kt, acc, args.use_slc);
     } else {
-        v6_gemv_a8_half_accum<false>(desc, rt, xrow, static_cast<int>(half), static_cast<int>(lane), 32, n_kt, args.x_i8_va, blk_per_kt, acc);
+        v6_gemv_a8_half_accum<false>(desc, rt, xrow, static_cast<int>(half), static_cast<int>(lane), 32, n_kt, args.x_i8_va, blk_per_kt, acc, args.use_slc);
     }
     v6_gemv_a8_store_half(args, desc, rt, pid, xrow, half, lane, acc.reduce(lane), single_blk);
 }
@@ -78,9 +78,9 @@ void hix2_v6_gemv_a8_cta_sk4(Hix2V5GemvA8Args args) {
     const bool blk_per_kt = has_bs && !single_blk;
     V6HalfAccum acc;
     if ((args.use_slc & 1u) != 0u) {
-        v6_gemv_a8_half_accum<true>(desc, rt, xrow, static_cast<int>(half), static_cast<int>(sk_part * 32u + lane), 64, n_kt, args.x_i8_va, blk_per_kt, acc);
+        v6_gemv_a8_half_accum<true>(desc, rt, xrow, static_cast<int>(half), static_cast<int>(sk_part * 32u + lane), 64, n_kt, args.x_i8_va, blk_per_kt, acc, args.use_slc);
     } else {
-        v6_gemv_a8_half_accum<false>(desc, rt, xrow, static_cast<int>(half), static_cast<int>(sk_part * 32u + lane), 64, n_kt, args.x_i8_va, blk_per_kt, acc);
+        v6_gemv_a8_half_accum<false>(desc, rt, xrow, static_cast<int>(half), static_cast<int>(sk_part * 32u + lane), 64, n_kt, args.x_i8_va, blk_per_kt, acc, args.use_slc);
     }
     const float w_acc = acc.reduce(lane);
     if (lane < 8u) {

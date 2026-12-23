@@ -1465,7 +1465,6 @@ pub const Runner = struct {
                     const spec = arch_spec.specForGfxTarget(self.device.gfxTarget(rk.dev_idx));
                     const bpw_x16: u32 = arch_spec.hi2V6BpwX16(hm.desc0.n_words);
                     const slc_bit: u32 = if (arch_spec.useSlcForMatrix(spec, m_tokens, 16, hm.rows, hm.cols, bpw_x16, false)) 1 else 0;
-                    const cid18_dis: u32 = if (self.m5_cid18_gemv) 0 else 2;
                     const dv = abi.Hix2V5GemvA8Args{
                         .x_i8_va = rk.scratch.x_i8.va,
                         .x_sc_va = rk.scratch.x_sc.va,
@@ -1477,7 +1476,7 @@ pub const Runner = struct {
                         .expert_mod = 1,
                         .x_src_div = 1,
                         .out_f32 = 0,
-                        .use_slc = slc_bit | cid18_dis,
+                        .use_slc = arch_spec.v5GemvUseSlcFlags(slc_bit != 0, !self.m5_cid18_gemv, util.env.isKirPrefetchEnabled()),
                     };
                     const v6_soa = (hm.desc0.flags & abi.HIX2_HI2V6_FLAG_SOA) != 0;
                     const no_cb3 = (hm.desc0.flags & abi.HIX2_HI2V6_FLAG_HAS_CB3) == 0;
@@ -1527,7 +1526,7 @@ pub const Runner = struct {
                     .x_src_div = 1,
                     .out_stride = hm.rows,
                     .expert_mod = 0,
-                    .out_f32 = 0,
+                    .out_f32 = arch_spec.v5GemmOutF32Flags(false, util.env.isKirPrefetchEnabled()),
                     .split_k = 0,
                 };
                 if (selectV6DenseBn128Kernel(&rk.k, &hm.desc0, m_tokens, rk.is_rdna2)) |bn| {
@@ -2117,7 +2116,6 @@ pub const Runner = struct {
                     try self.submitKernel(rk, rk.k.qwen4_moe_group_small_m.?, .{ 1, 1, 1 }, .{ 64, 1, 1 }, &ga);
 
                     const spec = arch_spec.specForGfxTarget(self.device.gfxTarget(rk.dev_idx));
-                    const cid18_dis: u32 = if (self.m5_cid18_gemv) 0 else 2;
                     const w1_slc: u32 = if (arch_spec.useSlcForMoe(spec, sub_m, eb.n_experts, eb.w1_rows_local, eb.w1_cols, arch_spec.hi2V6BpwX16(eb.w1_desc0.n_words))) 1 else 0;
                     const g1 = abi.Hix2V5GemvA8GroupedArgs{
                         .x_i8_va = rk.scratch.x_i8.va,
@@ -2128,7 +2126,7 @@ pub const Runner = struct {
                         .out_va = rk.scratch.moe_slot_w1.va,
                         .out_stride = eb.w1_rows_local,
                         .out_f32 = 0,
-                        .use_slc = w1_slc | cid18_dis,
+                        .use_slc = arch_spec.v5GemvUseSlcFlags(w1_slc != 0, !self.m5_cid18_gemv, util.env.isKirPrefetchEnabled()),
                         .x_is_pid = 0,
                     };
                     try self.submitKernel(rk, selectV6GroupedKernel(&rk.k, moe_plan.w1_fast_cid), .{ (eb.w1_rows_local + 15) / 16, sub_pairs, 1 }, .{ moe_plan.w1_blk, 1, 1 }, &g1);
@@ -2174,7 +2172,7 @@ pub const Runner = struct {
                         .out_va = rk.scratch.moe_slot_w2.va,
                         .out_stride = eb.w2_rows,
                         .out_f32 = 0,
-                        .use_slc = w2_slc | cid18_dis,
+                        .use_slc = arch_spec.v5GemvUseSlcFlags(w2_slc != 0, !self.m5_cid18_gemv, util.env.isKirPrefetchEnabled()),
                         .x_is_pid = 1,
                     };
                     try self.submitKernel(rk, selectV6GroupedKernel(&rk.k, moe_plan.w2_fast_cid), .{ (eb.w2_rows + 15) / 16, sub_pairs, 1 }, .{ moe_plan.w2_blk, 1, 1 }, &g2);
@@ -2206,7 +2204,7 @@ pub const Runner = struct {
                         .x_src_div = top_k,
                         .out_stride = eb.w1_rows_local,
                         .expert_mod = n_exp,
-                        .out_f32 = 0,
+                        .out_f32 = arch_spec.v5GemmOutF32Flags(false, util.env.isKirPrefetchEnabled()),
                         .split_k = 0,
                     };
                     const gk1 = if (use_bn128)
@@ -2271,7 +2269,7 @@ pub const Runner = struct {
                         .x_src_div = 1,
                         .out_stride = eb.w2_rows,
                         .expert_mod = n_exp,
-                        .out_f32 = 0,
+                        .out_f32 = arch_spec.v5GemmOutF32Flags(false, util.env.isKirPrefetchEnabled()),
                         .split_k = 0,
                     };
                     const g2_grid: [3]u32 = if (use_bn128)

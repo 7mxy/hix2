@@ -255,7 +255,7 @@ __device__ __forceinline__ uint32_t hi2_load_u32_slc(
 __device__ __forceinline__ uint32_t hi2_load_u32_slc(
     G_CPTR(uint32_t) __restrict__ p,
     uint32_t use_slc) {
-    return (use_slc != 0u) ? hi2_load_u32_slc<true>(p) : hi2_load_u32_slc<false>(p);
+    return ((use_slc & HIX2_V5_USE_SLC_BIT) != 0u) ? hi2_load_u32_slc<true>(p) : hi2_load_u32_slc<false>(p);
 }
 
 using hi2_u32x4 = uint32_t __attribute__((ext_vector_type(4)));
@@ -1958,7 +1958,7 @@ __device__ __forceinline__ void kir_hi2_v5_gemv_epilogue(
             st[0] = h0; st[1] = h1; st[2] = h2;
         }
     } else {
-        if (args.out_f32 != 0u) {
+        if ((args.out_f32 & HIX2_V5_GEMM_OUT_F32_BIT) != 0u) {
             G_PTR(float) __restrict__ out32 = reinterpret_cast<G_PTR(float)>(args.out_va);
             #pragma unroll
             for (uint32_t m = 0u; m < MaxM; ++m) {
@@ -2906,7 +2906,7 @@ __device__ __forceinline__ void kir_hi2_legacy_gemm_epilogue(
     auto store_elem = [&](int64_t off, auto acc_val, float row_sc, float xm) {
         if constexpr (Trait::IS_A16) {
             reinterpret_cast<G_PTR(uint16_t)>(out_va)[off] = hix2_f2h_bits(acc_val * row_sc);
-        } else if (out_f32 != 0u) {
+        } else if ((out_f32 & HIX2_V5_GEMM_OUT_F32_BIT) != 0u) {
             reinterpret_cast<G_PTR(float)>(out_va)[off] = static_cast<float>(acc_val) * (row_sc * xm);
         } else if constexpr (Trait::IS_V5) {
             reinterpret_cast<G_PTR(uint16_t)>(out_va)[off] = hi2_v5_scale_to_f16(acc_val, row_sc, xm);
@@ -3046,7 +3046,7 @@ __device__ __forceinline__ void kir_hi2_legacy_gemm_epilogue(
                             if (dst_col[0] >= 0) out16[roff + dst_col[0]] = hix2_f2h_bits(acc.v[m][0] * sc[0]);
                             if (dst_col[1] >= 0) out16[roff + dst_col[1]] = hix2_f2h_bits(acc.v[m][1] * sc[1]);
                         }
-                    } else if (out_f32 != 0u) {
+                    } else if ((out_f32 & HIX2_V5_GEMM_OUT_F32_BIT) != 0u) {
                         G_PTR(float) out32 = reinterpret_cast<G_PTR(float)>(out_va);
                         #pragma unroll
                         for (uint32_t j = 0u; j < Trait::RDNA2_COLS_PER_T; ++j) {
@@ -3424,7 +3424,7 @@ __device__ __forceinline__ void kir_hi2_legacy_gemm_run(ArgsT args) {
     uint32_t out_f32 = 0u;
     if constexpr (Trait::IS_V5) {
         out_va = args.out_va;
-        out_f32 = args.out_f32;
+        out_f32 = args.out_f32 & HIX2_V5_GEMM_OUT_F32_BIT;
     } else {
         out_va = args.out_f16_va;
         out_f32 = 0u;

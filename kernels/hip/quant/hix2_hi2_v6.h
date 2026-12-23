@@ -2,6 +2,7 @@
 
 #include "hix2_abi.h"
 #include "hix2_common.h"
+#include "hix2_kir_persistent.h"
 
 // ---------------------------------------------------------------------------
 // HI2 v6.0 / v6.1 Shared Device Decoders & Tile Primitives (Zero Duplication)
@@ -422,10 +423,79 @@ __device__ __forceinline__ uint32_t hix2_v6_load_u32(
     uint32_t use_slc_rt = 0u) {
     if constexpr (USE_SLC) {
         return __builtin_nontemporal_load(p);
-    } else if (use_slc_rt != 0u) {
+    } else if ((use_slc_rt & HIX2_V5_USE_SLC_BIT) != 0u) {
         return __builtin_nontemporal_load(p);
     } else {
         return *p;
+    }
+}
+
+template <bool USE_SLC>
+__device__ __forceinline__ void hix2_v6_prefetch_ptr(
+    G_CPTR(void) p,
+    uint32_t use_slc_rt = 0u) {
+    if constexpr (USE_SLC) {
+        HIX2_KIR_PREFETCH_L2(p);
+    } else if ((use_slc_rt & HIX2_V5_USE_SLC_BIT) != 0u) {
+        HIX2_KIR_PREFETCH_L2(p);
+    } else {
+        HIX2_KIR_PREFETCH_L1(p);
+    }
+}
+
+template <bool USE_SLC>
+__device__ __forceinline__ void hix2_v6_prefetch_ptr_lanes(
+    G_CPTR(void) p,
+    uint32_t use_slc_rt = 0u) {
+    uint32_t mask = static_cast<uint32_t>(__ballot(p != nullptr));
+    const uint64_t va = reinterpret_cast<uint64_t>(p);
+    const uint32_t lo = static_cast<uint32_t>(va);
+    const uint32_t hi = static_cast<uint32_t>(va >> 32);
+    while (mask != 0u) {
+        const uint32_t src_lane = static_cast<uint32_t>(__builtin_ctz(mask));
+        mask &= (mask - 1u);
+        const uint32_t u_lo = static_cast<uint32_t>(__shfl(static_cast<int>(lo), static_cast<int>(src_lane), 32));
+        const uint32_t u_hi = static_cast<uint32_t>(__shfl(static_cast<int>(hi), static_cast<int>(src_lane), 32));
+        const uint64_t u_va = static_cast<uint64_t>(u_lo) | (static_cast<uint64_t>(u_hi) << 32);
+        hix2_v6_prefetch_ptr<USE_SLC>(reinterpret_cast<G_CPTR(void)>(u_va), use_slc_rt);
+    }
+}
+
+template <bool USE_SLC, bool PER_LANE = false>
+__device__ __forceinline__ void hix2_v6_prefetch_kt_ahead(
+    G_CPTR(Hix2Hi2V6Desc) desc,
+    int rt,
+    int slice_idx,
+    int rows,
+    int next_kt,
+    int n_kt,
+    uint32_t use_slc_rt = 0u) {
+    if constexpr (!PER_LANE) {
+        if (next_kt >= n_kt) return;
+    }
+    G_CPTR(uint32_t) codes = reinterpret_cast<G_CPTR(uint32_t)>(desc->codes_va);
+    const int ucid = desc->uniform_cid;
+    const bool is_soa = (desc->flags & HIX2_HI2V6_FLAG_SOA) != 0u;
+    G_CPTR(void) pf_ptr = nullptr;
+    if (next_kt < n_kt) {
+        if (is_soa && ucid == 23) {
+            const size_t base_idx = (static_cast<size_t>(rt) * 64 + slice_idx * (rows * 4)) * n_kt + next_kt;
+            pf_ptr = codes + base_idx;
+        } else if (is_soa && ucid == 9) {
+            const size_t base_idx = static_cast<size_t>(rt) * 32 * n_kt + slice_idx * rows * n_kt + next_kt;
+            pf_ptr = codes + base_idx;
+        } else if (is_soa) {
+            const size_t base_idx = static_cast<size_t>(rt) * desc->n_words * n_kt + next_kt;
+            pf_ptr = codes + base_idx;
+        } else if (desc->tile_off_va != 0ull) {
+            G_CPTR(uint32_t) tile_off = reinterpret_cast<G_CPTR(uint32_t)>(desc->tile_off_va);
+            pf_ptr = codes + tile_off[rt * n_kt + next_kt];
+        }
+    }
+    if constexpr (PER_LANE) {
+        hix2_v6_prefetch_ptr_lanes<USE_SLC>(pf_ptr, use_slc_rt);
+    } else if (pf_ptr != nullptr) {
+        hix2_v6_prefetch_ptr<USE_SLC>(pf_ptr, use_slc_rt);
     }
 }
 
@@ -809,7 +879,7 @@ __device__ __forceinline__ void hix2_v6_visit_slice_soa(
 
 // Hoists `is_soa && uniform_cid` dispatch OUTSIDE the `kt` reduction loop so
 // fast-path SoA codebooks do not suffer register pressure from the generic path.
-template <int ROWS, bool USE_SLC, typename StepFn>
+template <int ROWS, bool USE_SLC, bool ALLOW_PREFETCH = true, typename StepFn>
 __device__ __forceinline__ void hix2_v6_run_kt_loop(
     G_CPTR(Hix2Hi2V6Desc) desc,
     int rt,
@@ -823,9 +893,13 @@ __device__ __forceinline__ void hix2_v6_run_kt_loop(
     const int ucid = desc->uniform_cid;
     const bool is_soa = (desc->flags & HIX2_HI2V6_FLAG_SOA) != 0u;
     const bool has_cb3 = (desc->flags & HIX2_HI2V6_FLAG_HAS_CB3) != 0u;
+    const bool do_prefetch = ALLOW_PREFETCH && ((use_slc_rt & HIX2_V5_KIR_PREFETCH_BIT) != 0u);
     auto run_loop = [&](auto visit_kt) __attribute__((always_inline)) {
         #pragma nounroll
         for (int kt = kt_start; kt < n_kt; kt += kt_stride) {
+            if (do_prefetch) {
+                hix2_v6_prefetch_kt_ahead<USE_SLC, true>(desc, rt, slice_idx, ROWS, kt + kt_stride, n_kt, use_slc_rt);
+            }
             visit_kt(kt, [&](int r_sub, uint32_t q0, uint32_t q1, uint32_t q2, uint32_t q3) {
                 step_fn(kt, r_sub, q0, q1, q2, q3);
             });

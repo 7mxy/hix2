@@ -374,7 +374,7 @@ __device__ __forceinline__ void kir_hi2_v5_gemm_bm64_bn128_run(Hix2V5GemmA8Args 
         if (row_a + 3u < r_total) sc3 = row_scale[row_a + 3u];
     }
 
-    if (args.out_f32 != 0u) {
+    if ((args.out_f32 & HIX2_V5_GEMM_OUT_F32_BIT) != 0u) {
         G_PTR(float) out_f32 = reinterpret_cast<G_PTR(float)>(args.out_va);
         const bool vec_aligned = ((args.out_stride & 3u) == 0u) && ((args.out_va & 15ull) == 0ull);
         #pragma unroll

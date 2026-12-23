@@ -3,7 +3,7 @@
 
 extern "C" __global__ __launch_bounds__(64)
 void hix2_v5_gemv_a8(Hix2V5GemvA8Args args) {
-    if (hix2_readfirst_u32(args.use_slc) != 0u) {
+    if ((hix2_readfirst_u32(args.use_slc) & HIX2_V5_USE_SLC_BIT) != 0u) {
         hix2_kir::kir_hi2_v5_gemv_single_run<true, false, 1u>(args);
     } else {
         hix2_kir::kir_hi2_v5_gemv_single_run<false, false, 1u>(args);
@@ -12,7 +12,7 @@ void hix2_v5_gemv_a8(Hix2V5GemvA8Args args) {
 
 extern "C" __global__ __launch_bounds__(64)
 void hix2_v5_gemv_a8_splitk(Hix2V5GemvA8Args args) {
-    if (hix2_readfirst_u32(args.use_slc) != 0u) {
+    if ((hix2_readfirst_u32(args.use_slc) & HIX2_V5_USE_SLC_BIT) != 0u) {
         hix2_kir::kir_hi2_v5_gemv_single_run<true, true, 1u>(args);
     } else {
         hix2_kir::kir_hi2_v5_gemv_single_run<false, true, 1u>(args);
@@ -21,7 +21,7 @@ void hix2_v5_gemv_a8_splitk(Hix2V5GemvA8Args args) {
 
 extern "C" __global__ __launch_bounds__(128)
 void hix2_v5_gemv_a8_cta_sk2(Hix2V5GemvA8Args args) {
-    if (hix2_readfirst_u32(args.use_slc) != 0u) {
+    if ((hix2_readfirst_u32(args.use_slc) & HIX2_V5_USE_SLC_BIT) != 0u) {
         hix2_kir::kir_hi2_v5_gemv_single_run<true, false, 2u>(args);
     } else {
         hix2_kir::kir_hi2_v5_gemv_single_run<false, false, 2u>(args);
@@ -30,7 +30,7 @@ void hix2_v5_gemv_a8_cta_sk2(Hix2V5GemvA8Args args) {
 
 extern "C" __global__ __launch_bounds__(256)
 void hix2_v5_gemv_a8_cta_sk4(Hix2V5GemvA8Args args) {
-    if (hix2_readfirst_u32(args.use_slc) != 0u) {
+    if ((hix2_readfirst_u32(args.use_slc) & HIX2_V5_USE_SLC_BIT) != 0u) {
         hix2_kir::kir_hi2_v5_gemv_single_run<true, false, 4u>(args);
     } else {
         hix2_kir::kir_hi2_v5_gemv_single_run<false, false, 4u>(args);
@@ -39,7 +39,7 @@ void hix2_v5_gemv_a8_cta_sk4(Hix2V5GemvA8Args args) {
 
 extern "C" __global__ __launch_bounds__(256)
 void hix2_v5_gemv_a8_cta_sk4_conv_silu(Hix2V5GemvA8ConvSiluArgs args) {
-    if (hix2_readfirst_u32(args.use_slc) != 0u) {
+    if ((hix2_readfirst_u32(args.use_slc) & HIX2_V5_USE_SLC_BIT) != 0u) {
         hix2_kir::kir_hi2_v5_gemv_single_run<true, false, 4u, true, Hix2V5GemvA8ConvSiluArgs>(args);
     } else {
         hix2_kir::kir_hi2_v5_gemv_single_run<false, false, 4u, true, Hix2V5GemvA8ConvSiluArgs>(args);
@@ -48,7 +48,7 @@ void hix2_v5_gemv_a8_cta_sk4_conv_silu(Hix2V5GemvA8ConvSiluArgs args) {
 
 extern "C" __global__ __launch_bounds__(64)
 void hix2_v5_gemv_a8_grouped(Hix2V5GemvA8GroupedArgs args) {
-    if (hix2_readfirst_u32(args.use_slc) != 0u) {
+    if ((hix2_readfirst_u32(args.use_slc) & HIX2_V5_USE_SLC_BIT) != 0u) {
         hix2_kir::kir_hi2_v5_gemv_grouped_entry<true, 1u>(args);
     } else {
         hix2_kir::kir_hi2_v5_gemv_grouped_entry<false, 1u>(args);
@@ -57,7 +57,7 @@ void hix2_v5_gemv_a8_grouped(Hix2V5GemvA8GroupedArgs args) {
 
 extern "C" __global__ __launch_bounds__(128)
 void hix2_v5_gemv_a8_cta_sk2_grouped(Hix2V5GemvA8GroupedArgs args) {
-    if (hix2_readfirst_u32(args.use_slc) != 0u) {
+    if ((hix2_readfirst_u32(args.use_slc) & HIX2_V5_USE_SLC_BIT) != 0u) {
         hix2_kir::kir_hi2_v5_gemv_grouped_entry<true, 2u>(args);
     } else {
         hix2_kir::kir_hi2_v5_gemv_grouped_entry<false, 2u>(args);
@@ -66,7 +66,7 @@ void hix2_v5_gemv_a8_cta_sk2_grouped(Hix2V5GemvA8GroupedArgs args) {
 
 extern "C" __global__ __launch_bounds__(256)
 void hix2_v5_gemv_a8_cta_sk4_grouped(Hix2V5GemvA8GroupedArgs args) {
-    if (hix2_readfirst_u32(args.use_slc) != 0u) {
+    if ((hix2_readfirst_u32(args.use_slc) & HIX2_V5_USE_SLC_BIT) != 0u) {
         hix2_kir::kir_hi2_v5_gemv_grouped_entry<true, 4u>(args);
     } else {
         hix2_kir::kir_hi2_v5_gemv_grouped_entry<false, 4u>(args);
@@ -77,7 +77,7 @@ extern "C" __global__ __launch_bounds__(256)
 void hix2_v5_gemv_a8_cta_sk4_m8(Hix2V5GemvA8Args args) {
     if (args.router_ids_va != 0ull || args.m_tokens == 0u || args.m_tokens > 8u || blockIdx.y != 0u) return;
     G_CPTR(Hix2Hi2V5Desc) desc = reinterpret_cast<G_CPTR(Hix2Hi2V5Desc)>(args.desc_va);
-    if (hix2_readfirst_u32(args.use_slc) != 0u) {
+    if ((hix2_readfirst_u32(args.use_slc) & HIX2_V5_USE_SLC_BIT) != 0u) {
         hix2_kir::kir_hi2_v5_gemv_multi8_run<true, 4u, false, Hix2V5GemvA8Args>(
             args, desc, args.m_tokens, 0x03020100u, 0x07060504u, 0x03020100u, 0x07060504u);
     } else {
@@ -90,7 +90,7 @@ extern "C" __global__ __launch_bounds__(256)
 void hix2_v5_gemv_a8_cta_sk4_conv_silu_m8(Hix2V5GemvA8ConvSiluArgs args) {
     if (args.batched_slots != 0u || args.m_tokens == 0u || args.m_tokens > 8u || blockIdx.y != 0u) return;
     G_CPTR(Hix2Hi2V5Desc) desc = reinterpret_cast<G_CPTR(Hix2Hi2V5Desc)>(args.desc_va);
-    if (hix2_readfirst_u32(args.use_slc) != 0u) {
+    if ((hix2_readfirst_u32(args.use_slc) & HIX2_V5_USE_SLC_BIT) != 0u) {
         hix2_kir::kir_hi2_v5_gemv_multi8_run<true, 4u, true, Hix2V5GemvA8ConvSiluArgs>(
             args, desc, args.m_tokens, 0x03020100u, 0x07060504u, 0x03020100u, 0x07060504u);
     } else {

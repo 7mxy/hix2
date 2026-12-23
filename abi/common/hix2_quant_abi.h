@@ -236,6 +236,12 @@ struct Hix2UnrotOut128Args {
     uint32_t out_stride;
 };
 
+#define HIX2_V5_USE_SLC_BIT       (1u << 0)
+#define HIX2_V5_DISABLE_CID18_BIT (1u << 1)
+#define HIX2_V5_KIR_PREFETCH_BIT  (1u << 2)
+#define HIX2_V5_GEMM_OUT_F32_BIT  (1u << 0)
+#define HIX2_V5_GEMM_PREFETCH_BIT (1u << 31)
+
 struct Hix2V5GemvA8Args {
     uint64_t x_i8_va;
     uint64_t x_sc_va;

@@ -151,8 +151,7 @@ __device__ __forceinline__ void layer_norm_row_inplace(
 #pragma unroll
     for (int v = 0; v < NV; ++v)
         if (v < nv) s += (x[v][0] + x[v][1]) + (x[v][2] + x[v][3]);
-#pragma unroll
-    for (int o = 16; o > 0; o >>= 1) s += __shfl_xor(s, o);
+    s = hix2_wave_sum_f32(s);
     const float mean = s / static_cast<float>(D);
     float q = 0.0f;
 #pragma unroll
@@ -161,8 +160,7 @@ __device__ __forceinline__ void layer_norm_row_inplace(
             const float a = x[v][0] - mean, c = x[v][1] - mean, d = x[v][2] - mean, e = x[v][3] - mean;
             q += (a * a + c * c) + (d * d + e * e);
         }
-#pragma unroll
-    for (int o = 16; o > 0; o >>= 1) q += __shfl_xor(q, o);
+    q = hix2_wave_sum_f32(q);
     const float rstd = rsqrtf(q / static_cast<float>(D) + eps);
 #pragma unroll
     for (int v = 0; v < NV; ++v)
@@ -494,10 +492,10 @@ void hix2_vit_attention(Hix2VitAttnArgs args) {
             const float s0 = (kcol0 < L) ? (s_acc[0][i] * cs) : -INFINITY;
             const float s1 = (kcol0 + 16 < L) ? (s_acc[1][i] * cs) : -INFINITY;
             float mx = fmaxf(s0, s1);
-            mx = fmaxf(mx, __shfl_xor(mx, 1));
-            mx = fmaxf(mx, __shfl_xor(mx, 2));
-            mx = fmaxf(mx, __shfl_xor(mx, 4));
-            mx = fmaxf(mx, __shfl_xor(mx, 8));
+            mx = fmaxf(mx, hix2_shfl_xor_f32<1>(mx));
+            mx = fmaxf(mx, hix2_shfl_xor_f32<2>(mx));
+            mx = fmaxf(mx, hix2_shfl_xor_f32<4>(mx));
+            mx = fmaxf(mx, hix2_shfl_xor_f32<8>(mx));
             const float m_new = fmaxf(m_run[i], mx);
             const float alpha = hw_exp2_f32(m_run[i] - m_new);
             const float p0 = hw_exp2_f32(s0 - m_new);
@@ -545,10 +543,10 @@ void hix2_vit_attention(Hix2VitAttnArgs args) {
 #pragma unroll
     for (int i = 0; i < 8; ++i) {
         float lt = l_run[i];
-        lt += __shfl_xor(lt, 1);
-        lt += __shfl_xor(lt, 2);
-        lt += __shfl_xor(lt, 4);
-        lt += __shfl_xor(lt, 8);
+        lt = hix2_dpp_add_step<1>(lt);
+        lt = hix2_dpp_add_step<2>(lt);
+        lt = hix2_dpp_add_step<4>(lt);
+        lt = hix2_dpp_add_step<8>(lt);
         const float inv = 1.0f / lt;
         const int q = q0 + row_base + hix2_wmma_row(lane, i);
         if (q < L) {
@@ -607,9 +605,9 @@ void hix2_vit_attention(Hix2VitAttnArgs args) {
                 s[i][j] = valid ? s[i][j] * cs : -INFINITY;
                 mx = fmaxf(mx, s[i][j]);
             }
-            mx = fmaxf(mx, __shfl_xor(mx, 1));
-            mx = fmaxf(mx, __shfl_xor(mx, 2));
-            mx = fmaxf(mx, __shfl_xor(mx, 4));
+            mx = fmaxf(mx, hix2_shfl_xor_f32<1>(mx));
+            mx = fmaxf(mx, hix2_shfl_xor_f32<2>(mx));
+            mx = fmaxf(mx, hix2_shfl_xor_f32<4>(mx));
             const float m_new = fmaxf(m[i], mx);
             const float alpha = hw_exp2_f32(m[i] - m_new);
             float rs = 0.0f;
@@ -654,9 +652,9 @@ void hix2_vit_attention(Hix2VitAttnArgs args) {
 #pragma unroll
     for (int i = 0; i < 4; ++i) {
         float lt = l[i];
-        lt += __shfl_xor(lt, 1);
-        lt += __shfl_xor(lt, 2);
-        lt += __shfl_xor(lt, 4);
+        lt = hix2_dpp_add_step<1>(lt);
+        lt = hix2_dpp_add_step<2>(lt);
+        lt = hix2_dpp_add_step<4>(lt);
         const float inv = 1.0f / lt;
         const int q = q0 + ty + 16 * i;
         if (q < L) {

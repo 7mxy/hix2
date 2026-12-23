@@ -274,10 +274,16 @@ void hix2_dspark_linear(Hix2DsparkLinearArgs args) {
         if (col + 8u <= args.k_cols) {
             const uint4 wv = load_u4_slc(reinterpret_cast<G_CPTR(uint4)>(w_row + col));
             #pragma unroll
-            for (uint32_t m = 0u; m < 8u; ++m) {
-                if (m < m_cnt) {
-                    const uint4 xv = *reinterpret_cast<G_CPTR(uint4)>(x_ptr + static_cast<uint64_t>(m) * args.ldx + col);
-                    acc[m] = dot8_u4(wv, xv, acc[m]);
+            for (uint32_t m = 0u; m < 8u; m += 2u) {
+                const bool ok0 = (m < m_cnt);
+                const bool ok1 = (m + 1u < m_cnt);
+                if (ok0 && ok1) {
+                    const uint4 x0 = *reinterpret_cast<G_CPTR(uint4)>(x_ptr + static_cast<uint64_t>(m) * args.ldx + col);
+                    const uint4 x1 = *reinterpret_cast<G_CPTR(uint4)>(x_ptr + static_cast<uint64_t>(m + 1u) * args.ldx + col);
+                    hix2_dot_u4_pair_f16(x0, wv, acc[m], x1, wv, acc[m + 1u]);
+                } else if (ok0) {
+                    const uint4 x0 = *reinterpret_cast<G_CPTR(uint4)>(x_ptr + static_cast<uint64_t>(m) * args.ldx + col);
+                    acc[m] = dot8_u4(wv, x0, acc[m]);
                 }
             }
         } else {
@@ -495,12 +501,20 @@ void hix2_dspark_attn_split(Hix2DsparkAttnSplitArgs args) {
                 const float vf2 = hix2_h_bits2f(static_cast<uint16_t>(vu.y & 0xFFFFu));
                 const float vf3 = hix2_h_bits2f(static_cast<uint16_t>(vu.y >> 16));
 
+                float d_part[8];
+                #pragma unroll
+                for (int r = 0; r < 8; r += 2) {
+                    float dp0 = hix2_dot2_u32(q_p0[r], ku.x, 0.0f);
+                    float dp1 = hix2_dot2_u32(q_p1[r + 1], ku.y, 0.0f);
+                    dp0 = hix2_dot2_u32(q_p1[r], ku.y, dp0);
+                    dp1 = hix2_dot2_u32(q_p0[r + 1], ku.x, dp1);
+                    d_part[r] = dp0;
+                    d_part[r + 1] = dp1;
+                }
+                hix2_wave_sum_n_f32<8>(d_part);
                 #pragma unroll
                 for (int r = 0; r < 8; ++r) {
-                    float d_part = 0.0f;
-                    d_part = hix2_dot2_u32(q_p0[r], ku.x, d_part);
-                    d_part = hix2_dot2_u32(q_p1[r], ku.y, d_part);
-                    const float score_l2 = hix2_wave_sum_f32(d_part) * kAttnScale128 * kLog2E;
+                    const float score_l2 = d_part[r] * kAttnScale128 * kLog2E;
                     const float new_m = fmaxf(m_max[r], score_l2);
                     const float alpha = (l_sum[r] > 0.0f) ? hw_exp2_f32(m_max[r] - new_m) : 0.0f;
                     const float pv = hw_exp2_f32(score_l2 - new_m);

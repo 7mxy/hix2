@@ -189,14 +189,7 @@ void hix2_dense_gemv_f16(
             const uint4 wv1 = hix2_load_uint4_slc(w4 + k + lane + 32u, use_slc);
             const uint4 xv0 = x4[k + lane];
             const uint4 xv1 = x4[k + lane + 32u];
-            s0 = hix2_dot2_u32(xv0.x, wv0.x, s0);
-            s0 = hix2_dot2_u32(xv0.y, wv0.y, s0);
-            s0 = hix2_dot2_u32(xv0.z, wv0.z, s0);
-            s0 = hix2_dot2_u32(xv0.w, wv0.w, s0);
-            s1 = hix2_dot2_u32(xv1.x, wv1.x, s1);
-            s1 = hix2_dot2_u32(xv1.y, wv1.y, s1);
-            s1 = hix2_dot2_u32(xv1.z, wv1.z, s1);
-            s1 = hix2_dot2_u32(xv1.w, wv1.w, s1);
+            hix2_dot_u4_pair_f16(xv0, wv0, s0, xv1, wv1, s1);
         }
         for (; k + lane < n_v4; k += 32u) {
             const uint4 wv = hix2_load_uint4_slc(w4 + k + lane, use_slc);
@@ -524,15 +517,21 @@ __device__ __forceinline__ void hix2_gemv_m8_dot_step(
         uint4 xa = x4[p];
         uint4 xb = hix2_load_u4_or_zero(x4, static_cast<uint64_t>(n_v4) + p, ExactM || rem_m > 1u);
         #pragma unroll
-        for (uint32_t m = 0u; m < NM; ++m) {
-            const uint4 xcur = ((m & 1u) == 0u) ? xa : xb;
+        for (uint32_t m = 0u; m < NM; m += 2u) {
+            const uint4 xc = xa;
+            const uint4 xd = xb;
             if (m + 2u < NM && (ExactM || (m + 2u) < rem_m)) {
-                const uint4 xnxt = x4[static_cast<uint64_t>(m + 2u) * n_v4 + p];
-                if ((m & 1u) == 0u) xa = xnxt;
-                else xb = xnxt;
+                xa = x4[static_cast<uint64_t>(m + 2u) * n_v4 + p];
             }
-            if (ExactM || m < rem_m) {
-                acc[m] = hix2_dot_u4_f16(xcur, wv, acc[m]);
+            if (m + 3u < NM && (ExactM || (m + 3u) < rem_m)) {
+                xb = x4[static_cast<uint64_t>(m + 3u) * n_v4 + p];
+            }
+            const bool ok0 = ExactM || (m < rem_m);
+            const bool ok1 = (m + 1u < NM) && (ExactM || (m + 1u) < rem_m);
+            if (ok0 && ok1) {
+                hix2_dot_u4_pair_f16(xc, wv, acc[m], xd, wv, acc[m + 1u]);
+            } else if (ok0) {
+                acc[m] = hix2_dot_u4_f16(xc, wv, acc[m]);
             }
         }
     }

@@ -62,7 +62,7 @@ __device__ __forceinline__ void hix2_inkling2_kv_prep_step(
 
     if (kv_mode == HIX2_KV_MODE_FP16) {
         const uint32_t h16 = hix2_f2h_bits(norm_val);
-        const uint32_t h16_hi = __shfl_xor(h16, 1, HIX2_WAVE_SIZE);
+        const uint32_t h16_hi = hix2_shfl_xor_u32<1>(h16);
         if ((d & 1u) == 0u) {
             reinterpret_cast<G_PTR(uint32_t)>(kv_pool)[(head_slot * head_dim + d) >> 1] = h16 | (h16_hi << 16);
         }
@@ -144,7 +144,7 @@ __device__ __forceinline__ void hix2_inkling2_rel_attn_split_wave(
     const float r_clip_mul = fminf(1.0f, rel_clip / (sqrtf(hix2_wave_sum_f32(rv * rv)) + 1.0e-6f));
     float rv_norm = (lane < d_rel) ? hix2_round_f16_f(rv * r_clip_mul) : 0.0f;
     if (window == 0u && lane < d_rel) rv_norm = hix2_round_f16_f(rv_norm * tau);
-    const float rv_hi = __shfl_xor(rv_norm, 1, HIX2_WAVE_SIZE);
+    const float rv_hi = hix2_shfl_xor_f32<1>(rv_norm);
     if ((lane & 1u) == 0u && (lane >> 1) < 8u) {
         rel_lds[lane >> 1] = hix2_pack_h2_bits(rv_norm, rv_hi);
     }
@@ -206,9 +206,9 @@ __device__ __forceinline__ void hix2_inkling2_rel_attn_split_wave(
             float k_sc, k_zp;
             hix2_unpack_h2_word(k_meta, k_sc, k_zp);
             int g_dot = sdot4_i8(q_i8x4, k_i8x4, 0);
-            g_dot += __shfl_xor(g_dot, 4, HIX2_WAVE_SIZE);
-            g_dot += __shfl_xor(g_dot, 2, HIX2_WAVE_SIZE);
-            g_dot += __shfl_xor(g_dot, 1, HIX2_WAVE_SIZE);
+            g_dot = hix2_dpp_add_i32_step<1>(g_dot);
+            g_dot = hix2_dpp_add_i32_step<2>(g_dot);
+            g_dot = hix2_dpp_add_i32_step<4>(g_dot);
             const float g_prod = (q_sc_g * k_sc) * static_cast<float>(g_dot);
             const float g_val = (sub_lane == 0u) ? fmaf(k_zp, q_fsum_g, g_prod) : 0.0f;
             dot_qk = hix2_wave_sum_f32(g_val);
@@ -223,10 +223,10 @@ __device__ __forceinline__ void hix2_inkling2_rel_attn_split_wave(
                 const uint32_t p_w = rel_proj_u32[static_cast<uint64_t>(dist) * (d_rel / 2u) + lane];
                 rb_part = hix2_dot2_u32(r_w, p_w, 0.0f);
             }
-            rb_part += __shfl_xor(rb_part, 1, HIX2_WAVE_SIZE);
-            rb_part += __shfl_xor(rb_part, 2, HIX2_WAVE_SIZE);
-            rb_part += __shfl_xor(rb_part, 4, HIX2_WAVE_SIZE);
-            score += __shfl(rb_part, 0, HIX2_WAVE_SIZE);
+            rb_part = hix2_dpp_add_step<1>(rb_part);
+            rb_part = hix2_dpp_add_step<2>(rb_part);
+            rb_part = hix2_dpp_add_step<4>(rb_part);
+            score += __builtin_bit_cast(float, __builtin_amdgcn_readfirstlane(__builtin_bit_cast(int, rb_part)));
         }
 
         const float new_m = fmaxf(m_max, score);

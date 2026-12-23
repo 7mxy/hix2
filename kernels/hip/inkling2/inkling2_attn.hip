@@ -172,7 +172,7 @@ void hix2_rel_attn_decode_f16(
     if (window == 0u && lane < d_rel) {
         rv_norm = round_f16_f(rv_norm * tau);
     }
-    const float rv_hi = __shfl_xor(rv_norm, 1, kWave);
+    const float rv_hi = hix2_shfl_xor_f32<1>(rv_norm);
     if ((lane & 1u) == 0u && (lane >> 1) < 8u) {
         rel_lds[lane >> 1] = pack_h2_bits(rv_norm, rv_hi);
     }
@@ -208,10 +208,10 @@ void hix2_rel_attn_decode_f16(
                 const uint32_t p_w = rel_proj_u32[static_cast<uint64_t>(dist) * (d_rel / 2u) + lane];
                 rb_part = __builtin_amdgcn_fdot2(as_v2h(r_w), as_v2h(p_w), 0.0f, false);
             }
-            rb_part += __shfl_xor(rb_part, 1, kWave);
-            rb_part += __shfl_xor(rb_part, 2, kWave);
-            rb_part += __shfl_xor(rb_part, 4, kWave);
-            score += __shfl(rb_part, 0, kWave);
+            rb_part = hix2_dpp_add_step<1>(rb_part);
+            rb_part = hix2_dpp_add_step<2>(rb_part);
+            rb_part = hix2_dpp_add_step<4>(rb_part);
+            score += __builtin_bit_cast(float, __builtin_amdgcn_readfirstlane(__builtin_bit_cast(int, rb_part)));
         }
 
         const float new_m = fmaxf(m_max, score);

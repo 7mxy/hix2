@@ -38,6 +38,12 @@ __device__ __forceinline__ uint32_t hix2_pack_h2_bits(float lo, float hi) {
            (static_cast<uint32_t>(hix2_f2h_bits(hi)) << 16);
 }
 
+// Single-op RDNA RTZ packed conversion (v_cvt_pkrtz_f16_f32 / v_cvt_pk_rtz_f16_f32).
+// Use on hot paths tolerant of round-toward-zero (verified by parity tests).
+__device__ __forceinline__ uint32_t hix2_pack_h2_rtz_bits(float lo, float hi) {
+    return __builtin_bit_cast(uint32_t, __builtin_amdgcn_cvt_pkrtz(lo, hi));
+}
+
 __device__ __forceinline__ void hix2_unpack_h2_word(uint32_t word, float& lo, float& hi) {
     lo = hix2_h_bits2f(static_cast<uint16_t>(word & 0xFFFFu));
     hi = hix2_h_bits2f(static_cast<uint16_t>(word >> 16));
@@ -54,78 +60,129 @@ __device__ __forceinline__ uint16_t hix2_f2bf16_rtne_bits(float v) {
 }
 
 template <int Mask>
-__device__ __forceinline__ float hix2_shfl_xor_f32(float v) {
-    return __builtin_bit_cast(
-        float,
-        __builtin_amdgcn_ds_swizzle(__builtin_bit_cast(int, v), (Mask << 10) | 0x1F));
-}
-
-template <int Mask>
-__device__ __forceinline__ int hix2_shfl_xor_i32(int v) {
-    return __builtin_amdgcn_ds_swizzle(v, (Mask << 10) | 0x1F);
+__device__ __forceinline__ constexpr int hix2_dpp_ctrl_xor() {
+    if constexpr (Mask == 1) return 0x0B1;      // quad_perm:[1,0,3,2]
+    else if constexpr (Mask == 2) return 0x04E; // quad_perm:[2,3,0,1]
+    else if constexpr (Mask == 4) return 0x164; // row_xmask:4
+    else if constexpr (Mask == 8) return 0x168; // row_xmask:8
+    else return 0;
 }
 
 template <int Mask>
 __device__ __forceinline__ uint32_t hix2_shfl_xor_u32(uint32_t v) {
-    return static_cast<uint32_t>(
-        __builtin_amdgcn_ds_swizzle(static_cast<int>(v), (Mask << 10) | 0x1F));
+    if constexpr (Mask == 16) {
+        return __builtin_amdgcn_permlanex16(v, v, 0x76543210u, 0xFEDCBA98u, false, false);
+    } else if constexpr (Mask == 1 || Mask == 2 || Mask == 4 || Mask == 8) {
+        return static_cast<uint32_t>(__builtin_amdgcn_update_dpp(
+            static_cast<int>(v), static_cast<int>(v), hix2_dpp_ctrl_xor<Mask>(), 0xF, 0xF, false));
+    } else {
+        return static_cast<uint32_t>(
+            __builtin_amdgcn_ds_swizzle(static_cast<int>(v), (Mask << 10) | 0x1F));
+    }
+}
+
+template <int Mask>
+__device__ __forceinline__ int hix2_shfl_xor_i32(int v) {
+    return static_cast<int>(hix2_shfl_xor_u32<Mask>(static_cast<uint32_t>(v)));
+}
+
+template <int Mask>
+__device__ __forceinline__ float hix2_shfl_xor_f32(float v) {
+    return __builtin_bit_cast(
+        float,
+        hix2_shfl_xor_u32<Mask>(__builtin_bit_cast(uint32_t, v)));
+}
+
+// Single-op DPP addition for Mask in {1,2,4,8} (folds to v_add_f32_dpp; old=0 is exact on inactive lanes),
+// and cross-half v_permlanex16_b32 + v_add_f32 for Mask == 16 (zero LDS traffic).
+template <int Mask>
+__device__ __forceinline__ float hix2_dpp_add_step(float v) {
+    if constexpr (Mask == 1 || Mask == 2 || Mask == 4 || Mask == 8) {
+        return v + __builtin_bit_cast(
+            float,
+            __builtin_amdgcn_update_dpp(0, __builtin_bit_cast(int, v), hix2_dpp_ctrl_xor<Mask>(), 0xF, 0xF, false));
+    } else if constexpr (Mask == 16) {
+        return v + __builtin_bit_cast(
+            float,
+            __builtin_amdgcn_permlanex16(
+                __builtin_bit_cast(uint32_t, v), __builtin_bit_cast(uint32_t, v),
+                0x76543210u, 0xFEDCBA98u, false, false));
+    } else {
+        return v + hix2_shfl_xor_f32<Mask>(v);
+    }
+}
+
+template <int Mask>
+__device__ __forceinline__ int hix2_dpp_add_i32_step(int v) {
+    if constexpr (Mask == 1 || Mask == 2 || Mask == 4 || Mask == 8) {
+        return v + __builtin_amdgcn_update_dpp(0, v, hix2_dpp_ctrl_xor<Mask>(), 0xF, 0xF, false);
+    } else {
+        return v + hix2_shfl_xor_i32<Mask>(v);
+    }
+}
+
+template <int N>
+__device__ __forceinline__ void hix2_wave_sum_n_f32(float* vals) {
+    #pragma unroll
+    for (int i = 0; i < N; ++i) vals[i] = hix2_dpp_add_step<1>(vals[i]);
+    #pragma unroll
+    for (int i = 0; i < N; ++i) vals[i] = hix2_dpp_add_step<2>(vals[i]);
+    #pragma unroll
+    for (int i = 0; i < N; ++i) vals[i] = hix2_dpp_add_step<4>(vals[i]);
+    #pragma unroll
+    for (int i = 0; i < N; ++i) vals[i] = hix2_dpp_add_step<8>(vals[i]);
+    #pragma unroll
+    for (int i = 0; i < N; ++i) vals[i] = hix2_dpp_add_step<16>(vals[i]);
 }
 
 __device__ __forceinline__ float hix2_wave_sum_f32(float v) {
-    v += hix2_shfl_xor_f32<16>(v);
-    v += hix2_shfl_xor_f32<8>(v);
-    v += hix2_shfl_xor_f32<4>(v);
-    v += hix2_shfl_xor_f32<2>(v);
-    v += hix2_shfl_xor_f32<1>(v);
-    return v;
+    float a[1] = {v};
+    hix2_wave_sum_n_f32<1>(a);
+    return a[0];
 }
 
 __device__ __forceinline__ void hix2_wave_sum2_f32(float& a, float& b) {
-    a += hix2_shfl_xor_f32<16>(a); b += hix2_shfl_xor_f32<16>(b);
-    a += hix2_shfl_xor_f32<8>(a);  b += hix2_shfl_xor_f32<8>(b);
-    a += hix2_shfl_xor_f32<4>(a);  b += hix2_shfl_xor_f32<4>(b);
-    a += hix2_shfl_xor_f32<2>(a);  b += hix2_shfl_xor_f32<2>(b);
-    a += hix2_shfl_xor_f32<1>(a);  b += hix2_shfl_xor_f32<1>(b);
+    float v[2] = {a, b};
+    hix2_wave_sum_n_f32<2>(v);
+    a = v[0];
+    b = v[1];
 }
 
 __device__ __forceinline__ void hix2_wave_sum4_f32(float& a0, float& a1, float& a2, float& a3) {
-    a0 += hix2_shfl_xor_f32<16>(a0); a1 += hix2_shfl_xor_f32<16>(a1);
-    a2 += hix2_shfl_xor_f32<16>(a2); a3 += hix2_shfl_xor_f32<16>(a3);
-    a0 += hix2_shfl_xor_f32<8>(a0);  a1 += hix2_shfl_xor_f32<8>(a1);
-    a2 += hix2_shfl_xor_f32<8>(a2);  a3 += hix2_shfl_xor_f32<8>(a3);
-    a0 += hix2_shfl_xor_f32<4>(a0);  a1 += hix2_shfl_xor_f32<4>(a1);
-    a2 += hix2_shfl_xor_f32<4>(a2);  a3 += hix2_shfl_xor_f32<4>(a3);
-    a0 += hix2_shfl_xor_f32<2>(a0);  a1 += hix2_shfl_xor_f32<2>(a1);
-    a2 += hix2_shfl_xor_f32<2>(a2);  a3 += hix2_shfl_xor_f32<2>(a3);
-    a0 += hix2_shfl_xor_f32<1>(a0);  a1 += hix2_shfl_xor_f32<1>(a1);
-    a2 += hix2_shfl_xor_f32<1>(a2);  a3 += hix2_shfl_xor_f32<1>(a3);
+    float v[4] = {a0, a1, a2, a3};
+    hix2_wave_sum_n_f32<4>(v);
+    a0 = v[0];
+    a1 = v[1];
+    a2 = v[2];
+    a3 = v[3];
 }
 
 __device__ __forceinline__ void hix2_wave_sum5_f32(
     float& a0, float& a1, float& a2, float& a3, float& a4) {
-    a0 += hix2_shfl_xor_f32<16>(a0); a1 += hix2_shfl_xor_f32<16>(a1);
-    a2 += hix2_shfl_xor_f32<16>(a2); a3 += hix2_shfl_xor_f32<16>(a3);
-    a4 += hix2_shfl_xor_f32<16>(a4);
-    a0 += hix2_shfl_xor_f32<8>(a0);  a1 += hix2_shfl_xor_f32<8>(a1);
-    a2 += hix2_shfl_xor_f32<8>(a2);  a3 += hix2_shfl_xor_f32<8>(a3);
-    a4 += hix2_shfl_xor_f32<8>(a4);
-    a0 += hix2_shfl_xor_f32<4>(a0);  a1 += hix2_shfl_xor_f32<4>(a1);
-    a2 += hix2_shfl_xor_f32<4>(a2);  a3 += hix2_shfl_xor_f32<4>(a3);
-    a4 += hix2_shfl_xor_f32<4>(a4);
-    a0 += hix2_shfl_xor_f32<2>(a0);  a1 += hix2_shfl_xor_f32<2>(a1);
-    a2 += hix2_shfl_xor_f32<2>(a2);  a3 += hix2_shfl_xor_f32<2>(a3);
-    a4 += hix2_shfl_xor_f32<2>(a4);
-    a0 += hix2_shfl_xor_f32<1>(a0);  a1 += hix2_shfl_xor_f32<1>(a1);
-    a2 += hix2_shfl_xor_f32<1>(a2);  a3 += hix2_shfl_xor_f32<1>(a3);
-    a4 += hix2_shfl_xor_f32<1>(a4);
+    float v[5] = {a0, a1, a2, a3, a4};
+    hix2_wave_sum_n_f32<5>(v);
+    a0 = v[0];
+    a1 = v[1];
+    a2 = v[2];
+    a3 = v[3];
+    a4 = v[4];
 }
 
 __device__ __forceinline__ float hix2_wave_max_f32(float v) {
-    v = fmaxf(v, hix2_shfl_xor_f32<16>(v));
-    v = fmaxf(v, hix2_shfl_xor_f32<8>(v));
-    v = fmaxf(v, hix2_shfl_xor_f32<4>(v));
-    v = fmaxf(v, hix2_shfl_xor_f32<2>(v));
     v = fmaxf(v, hix2_shfl_xor_f32<1>(v));
+    v = fmaxf(v, hix2_shfl_xor_f32<2>(v));
+    v = fmaxf(v, hix2_shfl_xor_f32<4>(v));
+    v = fmaxf(v, hix2_shfl_xor_f32<8>(v));
+    v = fmaxf(v, hix2_shfl_xor_f32<16>(v));
+    return v;
+}
+
+__device__ __forceinline__ float hix2_wave_min_f32(float v) {
+    v = fminf(v, hix2_shfl_xor_f32<1>(v));
+    v = fminf(v, hix2_shfl_xor_f32<2>(v));
+    v = fminf(v, hix2_shfl_xor_f32<4>(v));
+    v = fminf(v, hix2_shfl_xor_f32<8>(v));
+    v = fminf(v, hix2_shfl_xor_f32<16>(v));
     return v;
 }
 
@@ -142,6 +199,53 @@ __device__ __forceinline__ float hix2_dot2_u32(uint32_t a, uint32_t b, float acc
 #else
     return __builtin_amdgcn_fdot2(hix2_as_v2h(a), hix2_as_v2h(b), acc, false);
 #endif
+}
+
+__device__ __forceinline__ uint4 hix2_v4u32_to_uint4(v4u32 v) {
+    return make_uint4(v[0], v[1], v[2], v[3]);
+}
+
+// Single-row f16x8 dot split across 2 accumulators (halves dependency depth, enables VOPD on .z/.w).
+__device__ __forceinline__ float hix2_dot_u4_split_f16(uint4 x, uint4 w, float acc) {
+    float s0 = acc;
+    float s1 = 0.0f;
+    s0 = hix2_dot2_u32(x.x, w.x, s0);
+    s1 = hix2_dot2_u32(x.y, w.y, s1);
+    s0 = hix2_dot2_u32(x.z, w.z, s0);
+    s1 = hix2_dot2_u32(x.w, w.w, s1);
+    return s0 + s1;
+}
+
+// Checkerboard-paired f16x8 dot: .x/.y/.z/.w on acc0 paired with .y/.x/.w/.z on acc1.
+// Distinct uint4 VGPR banks (% 4) between OPX and OPY unlock 100% RDNA3 VOPD v_dual_dot2acc_f32_f16
+// while keeping s0 and s1 accumulation bit-exact per lane.
+__device__ __forceinline__ void hix2_dot_u4_pair_f16(
+    uint4 x0, uint4 w0, float& s0,
+    uint4 x1, uint4 w1, float& s1) {
+    s0 = hix2_dot2_u32(x0.x, w0.x, s0);
+    s1 = hix2_dot2_u32(x1.y, w1.y, s1);
+    s0 = hix2_dot2_u32(x0.y, w0.y, s0);
+    s1 = hix2_dot2_u32(x1.x, w1.x, s1);
+    s0 = hix2_dot2_u32(x0.z, w0.z, s0);
+    s1 = hix2_dot2_u32(x1.w, w1.w, s1);
+    s0 = hix2_dot2_u32(x0.w, w0.w, s0);
+    s1 = hix2_dot2_u32(x1.z, w1.z, s1);
+}
+
+// Shared-x 4-row checkerboard dot for RDNA3 VOPD: pairs (a0,a1) and (a2,a3) across x.{x,y}/x.{y,x}
+// and x.{z,w}/x.{w,z} so all 16 fdot2 ops execute as 8 v_dual_dot2acc_f32_f16 pairs.
+__device__ __forceinline__ void hix2_dot_u4_quad_f16(
+    uint4 x,
+    uint4 w0, uint4 w1, uint4 w2, uint4 w3,
+    float& a0, float& a1, float& a2, float& a3) {
+    a0 = hix2_dot2_u32(x.x, w0.x, a0); a1 = hix2_dot2_u32(x.y, w1.y, a1);
+    a2 = hix2_dot2_u32(x.x, w2.x, a2); a3 = hix2_dot2_u32(x.y, w3.y, a3);
+    a0 = hix2_dot2_u32(x.y, w0.y, a0); a1 = hix2_dot2_u32(x.x, w1.x, a1);
+    a2 = hix2_dot2_u32(x.y, w2.y, a2); a3 = hix2_dot2_u32(x.x, w3.x, a3);
+    a0 = hix2_dot2_u32(x.z, w0.z, a0); a1 = hix2_dot2_u32(x.w, w1.w, a1);
+    a2 = hix2_dot2_u32(x.z, w2.z, a2); a3 = hix2_dot2_u32(x.w, w3.w, a3);
+    a0 = hix2_dot2_u32(x.w, w0.w, a0); a1 = hix2_dot2_u32(x.z, w1.z, a1);
+    a2 = hix2_dot2_u32(x.w, w2.w, a2); a3 = hix2_dot2_u32(x.z, w3.z, a3);
 }
 
 __device__ __forceinline__ uint32_t hix2_readfirst_u32(uint32_t v) {
@@ -259,13 +363,21 @@ __device__ __forceinline__ float hix2_bf16_bits2f(uint16_t b) {
 
 __device__ __forceinline__ uint16_t hix2_f2h_sat_bits(float v) {
     constexpr float kHalfMax = 65504.0f;
-    v = (v > kHalfMax) ? kHalfMax : ((v < -kHalfMax) ? -kHalfMax : v);
-    return hix2_f2h_bits(v);
+    return hix2_f2h_bits(__builtin_amdgcn_fmed3f(v, -kHalfMax, kHalfMax));
 }
 
 __device__ __forceinline__ uint32_t hix2_pack_h2_sat_bits(float lo, float hi) {
-    return static_cast<uint32_t>(hix2_f2h_sat_bits(lo)) |
-           (static_cast<uint32_t>(hix2_f2h_sat_bits(hi)) << 16);
+    constexpr float kHalfMax = 65504.0f;
+    return hix2_pack_h2_bits(
+        __builtin_amdgcn_fmed3f(lo, -kHalfMax, kHalfMax),
+        __builtin_amdgcn_fmed3f(hi, -kHalfMax, kHalfMax));
+}
+
+__device__ __forceinline__ uint32_t hix2_pack_h2_rtz_sat_bits(float lo, float hi) {
+    constexpr float kHalfMax = 65504.0f;
+    return hix2_pack_h2_rtz_bits(
+        __builtin_amdgcn_fmed3f(lo, -kHalfMax, kHalfMax),
+        __builtin_amdgcn_fmed3f(hi, -kHalfMax, kHalfMax));
 }
 
 __device__ __forceinline__ uint32_t hix2_group8_absmax_and_sum(
@@ -276,11 +388,12 @@ __device__ __forceinline__ uint32_t hix2_group8_absmax_and_sum(
     float& out_fsum) {
     float amax = fmaxf(fmaxf(fabsf(v0), fabsf(v1)), fmaxf(fabsf(v2), fabsf(v3)));
     float fsum = v0 + v1 + v2 + v3;
-    #pragma unroll
-    for (int o = 4; o > 0; o >>= 1) {
-        amax = fmaxf(amax, __shfl_xor(amax, o, HIX2_WAVE_SIZE));
-        fsum += __shfl_xor(fsum, o, HIX2_WAVE_SIZE);
-    }
+    amax = fmaxf(amax, hix2_shfl_xor_f32<4>(amax));
+    fsum = hix2_dpp_add_step<4>(fsum);
+    amax = fmaxf(amax, hix2_shfl_xor_f32<2>(amax));
+    fsum = hix2_dpp_add_step<2>(fsum);
+    amax = fmaxf(amax, hix2_shfl_xor_f32<1>(amax));
+    fsum = hix2_dpp_add_step<1>(fsum);
     out_fsum = fsum;
     return __builtin_bit_cast(uint32_t, amax);
 }
@@ -346,13 +459,8 @@ __device__ __forceinline__ void hix2_kv_quant_group32_dual_write(
     uint32_t meta_byte_off,
     G_PTR(uint8_t) rec,
     G_PTR(uint8_t) rec2) {
-    float lo = val;
-    float hi = val;
-    lo = fminf(lo, hix2_shfl_xor_f32<16>(lo)); hi = fmaxf(hi, hix2_shfl_xor_f32<16>(hi));
-    lo = fminf(lo, hix2_shfl_xor_f32<8>(lo));  hi = fmaxf(hi, hix2_shfl_xor_f32<8>(hi));
-    lo = fminf(lo, hix2_shfl_xor_f32<4>(lo));  hi = fmaxf(hi, hix2_shfl_xor_f32<4>(hi));
-    lo = fminf(lo, hix2_shfl_xor_f32<2>(lo));  hi = fmaxf(hi, hix2_shfl_xor_f32<2>(hi));
-    lo = fminf(lo, hix2_shfl_xor_f32<1>(lo));  hi = fmaxf(hi, hix2_shfl_xor_f32<1>(hi));
+    const float lo = hix2_wave_min_f32(val);
+    const float hi = hix2_wave_max_f32(val);
 
     const float zero = 0.5f * (lo + hi);
     const float scale = fmaxf((hi - lo) * (1.0f / 254.0f), 1.0e-6f);

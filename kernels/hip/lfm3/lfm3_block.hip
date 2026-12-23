@@ -165,7 +165,7 @@ void hix2_lfm3_layernorm_f16(Hix2Lfm3LayerNormArgs a) {
                 float w0, w1, b0, b1;
                 hix2_unpack_h2_word(ww[k], w0, w1);
                 hix2_unpack_h2_word(bw[k], b0, b1);
-                ow[k] = hix2_pack_h2_bits(
+                ow[k] = hix2_pack_h2_rtz_bits(
                     xv[2 * k] * inv * w0 + b0,
                     xv[2 * k + 1] * inv * w1 + b1);
             }
@@ -412,10 +412,10 @@ void hix2_lfm3_attn_split_f16(Hix2Lfm3AttnArgs a) {
         for (uint32_t c = 0; c < cpr; ++c) {
             const lfm3_u32x4 qv = *reinterpret_cast<const lfm3_u32x4*>(&Qs[wave * 136u + c * 8u]);
             const lfm3_u32x4 kv = *reinterpret_cast<const lfm3_u32x4*>(&Ks[lane * 136u + c * 8u]);
-            s = hix2_dot2_u32(qv[0], kv[0], s);
-            s = hix2_dot2_u32(qv[1], kv[1], s);
-            s = hix2_dot2_u32(qv[2], kv[2], s);
-            s = hix2_dot2_u32(qv[3], kv[3], s);
+            s = hix2_dot_u4_split_f16(
+                make_uint4(qv[0], qv[1], qv[2], qv[3]),
+                make_uint4(kv[0], kv[1], kv[2], kv[3]),
+                s);
         }
         const bool valid = tile0 + lane < c1;
         s = valid ? s * scale : -INFINITY;
@@ -1055,11 +1055,12 @@ void hix2_lfm3_attn_tiled_fast_f16(Hix2Lfm3AttnArgs a) {
             const float m_new = fmaxf(m_run[ri], mx);
             const bool live = (m_new != -INFINITY);
             const float corr = live ? hw_exp2_f32(m_run[ri] - m_new) : 1.0f;
-            const uint16_t ph0 = hix2_f2h_bits(live ? hw_exp2_f32(sv[0] - m_new) : 0.0f);
-            const uint16_t ph1 = hix2_f2h_bits(live ? hw_exp2_f32(sv[1] - m_new) : 0.0f);
-            const uint16_t ph2 = hix2_f2h_bits(live ? hw_exp2_f32(sv[2] - m_new) : 0.0f);
-            const uint16_t ph3 = hix2_f2h_bits(live ? hw_exp2_f32(sv[3] - m_new) : 0.0f);
-            float lsum = hix2_h_bits2f(ph0) + hix2_h_bits2f(ph1) + hix2_h_bits2f(ph2) + hix2_h_bits2f(ph3);
+            const uint32_t p0 = hix2_pack_h2_rtz_bits(live ? hw_exp2_f32(sv[0] - m_new) : 0.0f, live ? hw_exp2_f32(sv[1] - m_new) : 0.0f);
+            const uint32_t p1 = hix2_pack_h2_rtz_bits(live ? hw_exp2_f32(sv[2] - m_new) : 0.0f, live ? hw_exp2_f32(sv[3] - m_new) : 0.0f);
+            float ph0_f, ph1_f, ph2_f, ph3_f;
+            hix2_unpack_h2_word(p0, ph0_f, ph1_f);
+            hix2_unpack_h2_word(p1, ph2_f, ph3_f);
+            float lsum = ph0_f + ph1_f + ph2_f + ph3_f;
             lsum += lfm3_dpp_row_xor<1>(lsum);
             lsum += lfm3_dpp_row_xor<2>(lsum);
             lsum += lfm3_dpp_row_xor<4>(lsum);
@@ -1068,8 +1069,8 @@ void hix2_lfm3_attn_tiled_fast_f16(Hix2Lfm3AttnArgs a) {
             m_run[ri] = m_new;
 #pragma unroll
             for (int d = 0; d < 8; ++d) o_acc[ri][d] *= corr;
-            p_pack[ri][0] = static_cast<uint32_t>(ph0) | (static_cast<uint32_t>(ph1) << 16);
-            p_pack[ri][1] = static_cast<uint32_t>(ph2) | (static_cast<uint32_t>(ph3) << 16);
+            p_pack[ri][0] = p0;
+            p_pack[ri][1] = p1;
         }
 
 #pragma unroll 1
@@ -1114,7 +1115,7 @@ void hix2_lfm3_attn_tiled_fast_f16(Hix2Lfm3AttnArgs a) {
         for (int w = 0; w < 4; ++w) {
             const float f0 = hix2_round_f16_f(o_acc[ri][2 * w] * inv_l) * sg;
             const float f1 = hix2_round_f16_f(o_acc[ri][2 * w + 1] * inv_l) * sg;
-            out4[w] = hix2_pack_h2_bits(f0, f1);
+            out4[w] = hix2_pack_h2_rtz_bits(f0, f1);
         }
         *reinterpret_cast<G_PTR(lfm3_u32x4)>(
             out + (static_cast<uint64_t>(tok) * n_q + head) * 128u + kg * 8u) = out4;
@@ -1307,7 +1308,7 @@ __device__ __forceinline__ void lfm3_mega_embed_rmsnorm_row(
         for (int k = 0; k < 4; ++k) {
             float w0, w1;
             hix2_unpack_h2_word(ww[k], w0, w1);
-            ow[k] = hix2_pack_h2_bits(hix2_round_f16_f(xv[2 * k] * inv) * w0, hix2_round_f16_f(xv[2 * k + 1] * inv) * w1);
+            ow[k] = hix2_pack_h2_rtz_bits(hix2_round_f16_f(xv[2 * k] * inv) * w0, hix2_round_f16_f(xv[2 * k + 1] * inv) * w1);
         }
         reinterpret_cast<G_PTR(uint4)>(n_out)[tid] = make_uint4(ow[0], ow[1], ow[2], ow[3]);
     }
@@ -1518,8 +1519,8 @@ __device__ __forceinline__ void lfm3_mega_attn_combine_wave(
     }
     const float g = hix2_h_bits2f(gate[static_cast<uint64_t>(sq) * n_q + h]);
     const float sg = hix2_round_f16_f(1.0f / (1.0f + expf(-g)));
-    const uint32_t p0 = hix2_pack_h2_bits(hix2_round_f16_f(acc[0] / l) * sg, hix2_round_f16_f(acc[1] / l) * sg);
-    const uint32_t p1 = hix2_pack_h2_bits(hix2_round_f16_f(acc[2] / l) * sg, hix2_round_f16_f(acc[3] / l) * sg);
+    const uint32_t p0 = hix2_pack_h2_rtz_bits(hix2_round_f16_f(acc[0] / l) * sg, hix2_round_f16_f(acc[1] / l) * sg);
+    const uint32_t p1 = hix2_pack_h2_rtz_bits(hix2_round_f16_f(acc[2] / l) * sg, hix2_round_f16_f(acc[3] / l) * sg);
     reinterpret_cast<G_PTR(uint2)>(out + (static_cast<uint64_t>(sq) * n_q + h) * hd)[lane] = make_uint2(p0, p1);
 }
 
@@ -1554,10 +1555,8 @@ __device__ __forceinline__ void lfm3_mega_b1_gemv_f16(
                 const uint4 x1 = xs4[p + lane + 32u];
                 const uint4 x2 = xs4[p + lane + 64u];
                 const uint4 x3 = xs4[p + lane + 96u];
-                s0 = lfm3_mega_dot_u4(x0, wv0, s0);
-                s1 = lfm3_mega_dot_u4(x1, wv1, s1);
-                s0 = lfm3_mega_dot_u4(x2, wv2, s0);
-                s1 = lfm3_mega_dot_u4(x3, wv3, s1);
+                hix2_dot_u4_pair_f16(x0, wv0, s0, x1, wv1, s1);
+                hix2_dot_u4_pair_f16(x2, wv2, s0, x3, wv3, s1);
             }
             for (; p + lane < n_v4; p += 32u) {
                 s0 = lfm3_mega_dot_u4(xs4[p + lane], lfm3_mega_load_u4_slc(&w4[p + lane]), s0);
@@ -1633,8 +1632,7 @@ __device__ __forceinline__ void lfm3_mega_b1_gemv_f16(
                 const uint4 wv1 = lfm3_mega_load_u4_slc(&w4[p + lane + 32u]);
                 const uint4 x0 = xs4[p + lane];
                 const uint4 x1 = xs4[p + lane + 32u];
-                s0 = lfm3_mega_dot_u4(x0, wv0, s0);
-                s1 = lfm3_mega_dot_u4(x1, wv1, s1);
+                hix2_dot_u4_pair_f16(x0, wv0, s0, x1, wv1, s1);
             }
             for (; p + lane < p1; p += 32u) {
                 s0 = lfm3_mega_dot_u4(xs4[p + lane], lfm3_mega_load_u4_slc(&w4[p + lane]), s0);
@@ -1795,8 +1793,7 @@ void hix2_lfm3_decode_mega_b1_f16(Hix2Lfm3DecodeMegaArgs a) {
                         for (; p + 64u <= p1; p += 64u) {
                             const uint4 wv0 = lfm3_mega_load_u4_slc(&w4[p + lane]);
                             const uint4 wv1 = lfm3_mega_load_u4_slc(&w4[p + lane + 32u]);
-                            s0 = lfm3_mega_dot_u4(s_x[p + lane], wv0, s0);
-                            s1 = lfm3_mega_dot_u4(s_x[p + lane + 32u], wv1, s1);
+                            hix2_dot_u4_pair_f16(s_x[p + lane], wv0, s0, s_x[p + lane + 32u], wv1, s1);
                         }
                         for (; p + lane < p1; p += 32u) {
                             s0 = lfm3_mega_dot_u4(s_x[p + lane], lfm3_mega_load_u4_slc(&w4[p + lane]), s0);
@@ -1898,13 +1895,16 @@ void hix2_lfm3_decode_mega_b1_f16(Hix2Lfm3DecodeMegaArgs a) {
                 for (uint32_t p = 0u; p + 64u <= nv4_h; p += 64u) {
                     const uint4 x0 = s_x[p + lane];
                     const uint4 x1 = s_x[p + lane + 32u];
-                    a0 = lfm3_mega_dot_u4(x0, lfm3_mega_load_u4_slc(&w1_row[p + lane]), a0);
-                    b0 = lfm3_mega_dot_u4(x0, lfm3_mega_load_u4_slc(&w3_row[p + lane]), b0);
-                    a1 = lfm3_mega_dot_u4(x1, lfm3_mega_load_u4_slc(&w1_row[p + lane + 32u]), a1);
-                    b1 = lfm3_mega_dot_u4(x1, lfm3_mega_load_u4_slc(&w3_row[p + lane + 32u]), b1);
+                    const uint4 w1_0 = lfm3_mega_load_u4_slc(&w1_row[p + lane]);
+                    const uint4 w3_0 = lfm3_mega_load_u4_slc(&w3_row[p + lane]);
+                    const uint4 w1_1 = lfm3_mega_load_u4_slc(&w1_row[p + lane + 32u]);
+                    const uint4 w3_1 = lfm3_mega_load_u4_slc(&w3_row[p + lane + 32u]);
+                    hix2_dot_u4_pair_f16(x0, w1_0, a0, x1, w3_1, b1);
+                    hix2_dot_u4_pair_f16(x0, w3_0, b0, x1, w1_1, a1);
                 }
-                const float sa = hix2_wave_sum_f32(a0 + a1);
-                const float sb = hix2_wave_sum_f32(b0 + b1);
+                float sa = a0 + a1;
+                float sb = b0 + b1;
+                hix2_wave_sum2_f32(sa, sb);
                 if (lane == 0u) {
                     const float ga = hix2_round_f16_f(sa);
                     const float gb = hix2_round_f16_f(sb);
@@ -1973,14 +1973,13 @@ void hix2_lfm3_decode_mega_b1_f16(Hix2Lfm3DecodeMegaArgs a) {
             const uint4 x1 = s_x[p + lane + 32u];
             const uint4 x2 = s_x[p + lane + 64u];
             const uint4 x3 = s_x[p + lane + 96u];
-            s0 = lfm3_mega_dot_u4(x0, wv0, s0);
-            s1 = lfm3_mega_dot_u4(x1, wv1, s1);
-            s0 = lfm3_mega_dot_u4(x2, wv2, s0);
-            s1 = lfm3_mega_dot_u4(x3, wv3, s1);
+            hix2_dot_u4_pair_f16(x0, wv0, s0, x1, wv1, s1);
+            hix2_dot_u4_pair_f16(x2, wv2, s0, x3, wv3, s1);
         }
         for (; p + 64u <= nv4_h; p += 64u) {
-            s0 = lfm3_mega_dot_u4(s_x[p + lane], lfm3_mega_load_u4_slc(&w4[p + lane]), s0);
-            s1 = lfm3_mega_dot_u4(s_x[p + lane + 32u], lfm3_mega_load_u4_slc(&w4[p + lane + 32u]), s1);
+            hix2_dot_u4_pair_f16(
+                s_x[p + lane], lfm3_mega_load_u4_slc(&w4[p + lane]), s0,
+                s_x[p + lane + 32u], lfm3_mega_load_u4_slc(&w4[p + lane + 32u]), s1);
         }
         const float tot = hix2_wave_sum_f32(s0 + s1);
         if (lane == 0u) {
@@ -1999,11 +1998,9 @@ void hix2_lfm3_decode_mega_b1_f16(Hix2Lfm3DecodeMegaArgs a) {
     if (wave == 0u) {
         float wv = (lane < 8u) ? s_amax_v[lane] : -1.0e30f;
         uint32_t wi = (lane < 8u) ? s_amax_i[lane] : 0xFFFFFFFFu;
-        for (int m = 4; m >= 1; m >>= 1) {
-            const float ov = __shfl_xor(wv, m);
-            const uint32_t oi = __shfl_xor(wi, m);
-            if (ov > wv || (ov == wv && oi < wi)) { wv = ov; wi = oi; }
-        }
+        hix2_argmax_step<4>(wv, wi);
+        hix2_argmax_step<2>(wv, wi);
+        hix2_argmax_step<1>(wv, wi);
         if (lane == 0u) {
             reinterpret_cast<G_PTR(float)>(st->argmax_val_va)[cta] = wv;
             reinterpret_cast<G_PTR(uint32_t)>(st->argmax_idx_va)[cta] = wi;
@@ -2021,11 +2018,11 @@ void hix2_lfm3_decode_mega_b1_f16(Hix2Lfm3DecodeMegaArgs a) {
             const uint32_t idx = ai[c];
             if (v > gb || (v == gb && idx < gi)) { gb = v; gi = idx; }
         }
-        for (int m = 16; m >= 1; m >>= 1) {
-            const float ov = __shfl_xor(gb, m);
-            const uint32_t oi = __shfl_xor(gi, m);
-            if (ov > gb || (ov == gb && oi < gi)) { gb = ov; gi = oi; }
-        }
+        hix2_argmax_step<16>(gb, gi);
+        hix2_argmax_step<8>(gb, gi);
+        hix2_argmax_step<4>(gb, gi);
+        hix2_argmax_step<2>(gb, gi);
+        hix2_argmax_step<1>(gb, gi);
         if (lane == 0u) {
             reinterpret_cast<G_PTR(uint32_t)>(st->out_tok_va)[0] = gi;
         }
@@ -2121,8 +2118,16 @@ __device__ __forceinline__ void lfm3_mega_batch_gemv(
                         for (uint32_t j = 0u; j < chk_v4; j += 32u) {
                             const uint4 wv = lfm3_mega_load_u4_slc(&w4[k_off + j + lane]);
 #pragma unroll
-                            for (uint32_t b = 0u; b < StripB; ++b) {
-                                if (b < bc) acc[b] = lfm3_mega_dot_u4(s_xb[b * ChkV4 + j + lane], wv, acc[b]);
+                            for (uint32_t b = 0u; b < StripB; b += 2u) {
+                                const bool ok0 = (b < bc);
+                                const bool ok1 = (b + 1u < StripB) && (b + 1u < bc);
+                                if (ok0 && ok1) {
+                                    hix2_dot_u4_pair_f16(
+                                        s_xb[b * ChkV4 + j + lane], wv, acc[b],
+                                        s_xb[(b + 1u) * ChkV4 + j + lane], wv, acc[b + 1u]);
+                                } else if (ok0) {
+                                    acc[b] = lfm3_mega_dot_u4(s_xb[b * ChkV4 + j + lane], wv, acc[b]);
+                                }
                             }
                         }
                     }
@@ -2583,11 +2588,9 @@ __device__ __forceinline__ void lfm3_decode_mega_batch_impl(Hix2Lfm3DecodeMegaAr
                 if (wave == 0u) {
                     float wv = (lane < 8u) ? s_amax_v[lane] : -1.0e30f;
                     uint32_t wi = (lane < 8u) ? s_amax_i[lane] : 0xFFFFFFFFu;
-                    for (int m = 4; m >= 1; m >>= 1) {
-                        const float ov = __shfl_xor(wv, m);
-                        const uint32_t oi = __shfl_xor(wi, m);
-                        if (ov > wv || (ov == wv && oi < wi)) { wv = ov; wi = oi; }
-                    }
+                    hix2_argmax_step<4>(wv, wi);
+                    hix2_argmax_step<2>(wv, wi);
+                    hix2_argmax_step<1>(wv, wi);
                     if (lane == 0u) {
                         reinterpret_cast<G_PTR(float)>(st->argmax_val_va)[static_cast<uint64_t>(b) * mega_ctas + cta] = wv;
                         reinterpret_cast<G_PTR(uint32_t)>(st->argmax_idx_va)[static_cast<uint64_t>(b) * mega_ctas + cta] = wi;
@@ -2648,11 +2651,9 @@ __device__ __forceinline__ void lfm3_decode_mega_batch_impl(Hix2Lfm3DecodeMegaAr
                     if (wave == 0u) {
                         float wv = (lane < 8u) ? s_amax_v[lane] : -1.0e30f;
                         uint32_t wi = (lane < 8u) ? s_amax_i[lane] : 0xFFFFFFFFu;
-                        for (int m = 4; m >= 1; m >>= 1) {
-                            const float ov = __shfl_xor(wv, m);
-                            const uint32_t oi = __shfl_xor(wi, m);
-                            if (ov > wv || (ov == wv && oi < wi)) { wv = ov; wi = oi; }
-                        }
+                        hix2_argmax_step<4>(wv, wi);
+                        hix2_argmax_step<2>(wv, wi);
+                        hix2_argmax_step<1>(wv, wi);
                         if (lane == 0u) {
                             reinterpret_cast<G_PTR(float)>(st->argmax_val_va)[static_cast<uint64_t>(b0 + b) * mega_ctas + cta] = wv;
                             reinterpret_cast<G_PTR(uint32_t)>(st->argmax_idx_va)[static_cast<uint64_t>(b0 + b) * mega_ctas + cta] = wi;
@@ -2677,11 +2678,11 @@ __device__ __forceinline__ void lfm3_decode_mega_batch_impl(Hix2Lfm3DecodeMegaAr
                 const uint32_t idx = ai[c];
                 if (v > gb || (v == gb && idx < gi)) { gb = v; gi = idx; }
             }
-            for (int m = 16; m >= 1; m >>= 1) {
-                const float ov = __shfl_xor(gb, m);
-                const uint32_t oi = __shfl_xor(gi, m);
-                if (ov > gb || (ov == gb && oi < gi)) { gb = ov; gi = oi; }
-            }
+            hix2_argmax_step<16>(gb, gi);
+            hix2_argmax_step<8>(gb, gi);
+            hix2_argmax_step<4>(gb, gi);
+            hix2_argmax_step<2>(gb, gi);
+            hix2_argmax_step<1>(gb, gi);
             if (lane == 0u) reinterpret_cast<G_PTR(uint32_t)>(st->out_tok_va)[b] = gi;
         }
     }

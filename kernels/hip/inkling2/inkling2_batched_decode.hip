@@ -460,33 +460,9 @@ void hix2_batched_moe_accum_sconv_res(Hix2BatchedMoeAccumSconvResArgs args) {
 // 11. Infinity Cache L3 Multi-Query Decode Split-KV (Shared-Prefix c=4..8 & DSpark K=2..4)
 //     grid=(num_kv_heads=8, num_splits, 1), block=(96=3*32, 1, 1)
 // ---------------------------------------------------------------------------
-template <int Mask>
-__device__ __forceinline__ float decode_l3_dpp_row_xor_f32(float v) {
-    return __builtin_bit_cast(
-        float,
-        __builtin_amdgcn_update_dpp(0, __builtin_bit_cast(int, v), 0x160 + Mask, 0xF, 0xF, false));
-}
-
-template <int Mask>
-__device__ __forceinline__ int decode_l3_dpp_row_xor_i32(int v) {
-    return __builtin_amdgcn_update_dpp(0, v, 0x160 + Mask, 0xF, 0xF, false);
-}
-
 template <int N>
 __device__ __forceinline__ void decode_l3_wave_sum_batch(float* d) {
-    #pragma unroll
-    for (int i = 0; i < N; ++i) d[i] += decode_l3_dpp_row_xor_f32<1>(d[i]);
-    #pragma unroll
-    for (int i = 0; i < N; ++i) d[i] += decode_l3_dpp_row_xor_f32<2>(d[i]);
-    #pragma unroll
-    for (int i = 0; i < N; ++i) d[i] += decode_l3_dpp_row_xor_f32<4>(d[i]);
-    #pragma unroll
-    for (int i = 0; i < N; ++i) d[i] += decode_l3_dpp_row_xor_f32<8>(d[i]);
-    float sw[N];
-    #pragma unroll
-    for (int i = 0; i < N; ++i) sw[i] = shfl_xor_f32<16>(d[i]);
-    #pragma unroll
-    for (int i = 0; i < N; ++i) d[i] += sw[i];
+    hix2_wave_sum_n_f32<N>(d);
 }
 
 template <int N>
@@ -502,22 +478,19 @@ __device__ __forceinline__ void decode_l3_i8_dot_batch(
     #pragma unroll
     for (int i = 0; i < N; ++i) gd[i] = sdot4_i8(q_i8x4[i], k_i8x4, 0);
     #pragma unroll
-    for (int i = 0; i < N; ++i) gd[i] += decode_l3_dpp_row_xor_i32<1>(gd[i]);
+    for (int i = 0; i < N; ++i) gd[i] = hix2_dpp_add_i32_step<1>(gd[i]);
     #pragma unroll
-    for (int i = 0; i < N; ++i) gd[i] += decode_l3_dpp_row_xor_i32<2>(gd[i]);
+    for (int i = 0; i < N; ++i) gd[i] = hix2_dpp_add_i32_step<2>(gd[i]);
     #pragma unroll
-    for (int i = 0; i < N; ++i) gd[i] += decode_l3_dpp_row_xor_i32<4>(gd[i]);
+    for (int i = 0; i < N; ++i) gd[i] = hix2_dpp_add_i32_step<4>(gd[i]);
     #pragma unroll
     for (int i = 0; i < N; ++i) {
         out_dot[i] = fmaf(k_zp, q_fsum_g[i], (q_sc_g[i] * k_sc) * static_cast<float>(gd[i]));
     }
     #pragma unroll
-    for (int i = 0; i < N; ++i) out_dot[i] += decode_l3_dpp_row_xor_f32<8>(out_dot[i]);
-    float sw[N];
+    for (int i = 0; i < N; ++i) out_dot[i] = hix2_dpp_add_step<8>(out_dot[i]);
     #pragma unroll
-    for (int i = 0; i < N; ++i) sw[i] = shfl_xor_f32<16>(out_dot[i]);
-    #pragma unroll
-    for (int i = 0; i < N; ++i) out_dot[i] += sw[i];
+    for (int i = 0; i < N; ++i) out_dot[i] = hix2_dpp_add_step<16>(out_dot[i]);
 }
 
 __device__ __forceinline__ float decode_l3_fp16_dot_qk(
@@ -528,11 +501,7 @@ __device__ __forceinline__ float decode_l3_fp16_dot_qk(
     float d_part = 0.0f;
     d_part = dot2_u32(q_p0, kp0, d_part);
     d_part = dot2_u32(q_p1, kp1, d_part);
-    d_part += decode_l3_dpp_row_xor_f32<1>(d_part);
-    d_part += decode_l3_dpp_row_xor_f32<2>(d_part);
-    d_part += decode_l3_dpp_row_xor_f32<4>(d_part);
-    d_part += decode_l3_dpp_row_xor_f32<8>(d_part);
-    return d_part + shfl_xor_f32<16>(d_part);
+    return hix2_wave_sum_f32(d_part);
 }
 
 __device__ __forceinline__ float decode_l3_i8_dot_qk(
@@ -543,12 +512,12 @@ __device__ __forceinline__ float decode_l3_i8_dot_qk(
     float k_sc,
     float k_zp) {
     int g_dot = sdot4_i8(q_i8x4, k_i8x4, 0);
-    g_dot += decode_l3_dpp_row_xor_i32<1>(g_dot);
-    g_dot += decode_l3_dpp_row_xor_i32<2>(g_dot);
-    g_dot += decode_l3_dpp_row_xor_i32<4>(g_dot);
+    g_dot = hix2_dpp_add_i32_step<1>(g_dot);
+    g_dot = hix2_dpp_add_i32_step<2>(g_dot);
+    g_dot = hix2_dpp_add_i32_step<4>(g_dot);
     float g_val = fmaf(k_zp, q_fsum_g, (q_sc_g * k_sc) * static_cast<float>(g_dot));
-    g_val += decode_l3_dpp_row_xor_f32<8>(g_val);
-    return g_val + shfl_xor_f32<16>(g_val);
+    g_val = hix2_dpp_add_step<8>(g_val);
+    return hix2_dpp_add_step<16>(g_val);
 }
 
 template <int MaxQ>
@@ -575,9 +544,9 @@ __device__ __forceinline__ float decode_l3_rel_score(
                 const uint32_t p_w = rel_proj_u32[static_cast<uint64_t>(dist) * (d_rel >> 1) + lane];
                 rb_part = dot2_u32(r_w, p_w, 0.0f);
             }
-            rb_part += decode_l3_dpp_row_xor_f32<1>(rb_part);
-            rb_part += decode_l3_dpp_row_xor_f32<2>(rb_part);
-            rb_part += decode_l3_dpp_row_xor_f32<4>(rb_part);
+            rb_part = hix2_dpp_add_step<1>(rb_part);
+            rb_part = hix2_dpp_add_step<2>(rb_part);
+            rb_part = hix2_dpp_add_step<4>(rb_part);
             const float rb = __builtin_bit_cast(float, readfirst_u32(__builtin_bit_cast(uint32_t, rb_part)));
             score_l2 = fmaf(rb, HIX2_LOG2E, score_l2);
         }

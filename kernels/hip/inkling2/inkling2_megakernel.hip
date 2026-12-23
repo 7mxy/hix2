@@ -83,28 +83,8 @@ __device__ __forceinline__ uint4 load_uint4(G_CPTR(uint4) __restrict__ p) {
     }
 }
 
-__device__ __forceinline__ void wave_sum4(float& a0, float& a1, float& a2, float& a3) {
-    float t0, t1, t2, t3;
-    t0 = shfl_xor_f32<16>(a0); t1 = shfl_xor_f32<16>(a1); t2 = shfl_xor_f32<16>(a2); t3 = shfl_xor_f32<16>(a3);
-    a0 += t0; a1 += t1; a2 += t2; a3 += t3;
-    t0 = shfl_xor_f32<8>(a0);  t1 = shfl_xor_f32<8>(a1);  t2 = shfl_xor_f32<8>(a2);  t3 = shfl_xor_f32<8>(a3);
-    a0 += t0; a1 += t1; a2 += t2; a3 += t3;
-    t0 = shfl_xor_f32<4>(a0);  t1 = shfl_xor_f32<4>(a1);  t2 = shfl_xor_f32<4>(a2);  t3 = shfl_xor_f32<4>(a3);
-    a0 += t0; a1 += t1; a2 += t2; a3 += t3;
-    t0 = shfl_xor_f32<2>(a0);  t1 = shfl_xor_f32<2>(a1);  t2 = shfl_xor_f32<2>(a2);  t3 = shfl_xor_f32<2>(a3);
-    a0 += t0; a1 += t1; a2 += t2; a3 += t3;
-    t0 = shfl_xor_f32<1>(a0);  t1 = shfl_xor_f32<1>(a1);  t2 = shfl_xor_f32<1>(a2);  t3 = shfl_xor_f32<1>(a3);
-    a0 += t0; a1 += t1; a2 += t2; a3 += t3;
-}
-
-__device__ __forceinline__ void wave_sum2(float& a0, float& a1) {
-    float t0, t1;
-    t0 = shfl_xor_f32<16>(a0); t1 = shfl_xor_f32<16>(a1); a0 += t0; a1 += t1;
-    t0 = shfl_xor_f32<8>(a0);  t1 = shfl_xor_f32<8>(a1);  a0 += t0; a1 += t1;
-    t0 = shfl_xor_f32<4>(a0);  t1 = shfl_xor_f32<4>(a1);  a0 += t0; a1 += t1;
-    t0 = shfl_xor_f32<2>(a0);  t1 = shfl_xor_f32<2>(a1);  a0 += t0; a1 += t1;
-    t0 = shfl_xor_f32<1>(a0);  t1 = shfl_xor_f32<1>(a1);  a0 += t0; a1 += t1;
-}
+#define wave_sum4 hix2_wave_sum4_f32
+#define wave_sum2 hix2_wave_sum2_f32
 
 __device__ __forceinline__ void stage_x_v4(
     G_CPTR(uint4) __restrict__ x_v4,
@@ -137,28 +117,19 @@ __device__ __forceinline__ void dot2_f16_lds_r2(
         const v4u32 w1a = has_r1 ? load_v4u32<UseSlc>(w1_v4 + p0) : v4u32{0u, 0u, 0u, 0u};
         const v4u32 w1b = (has_r1 && p1 < n_v4) ? load_v4u32<UseSlc>(w1_v4 + p1) : v4u32{0u, 0u, 0u, 0u};
         const uint4 xa = xs4[p0];
-        acc0 = __builtin_amdgcn_fdot2(as_v2h(xa.x), as_v2h(w0a[0]), acc0, false);
-        acc0 = __builtin_amdgcn_fdot2(as_v2h(xa.y), as_v2h(w0a[1]), acc0, false);
-        acc0 = __builtin_amdgcn_fdot2(as_v2h(xa.z), as_v2h(w0a[2]), acc0, false);
-        acc0 = __builtin_amdgcn_fdot2(as_v2h(xa.w), as_v2h(w0a[3]), acc0, false);
         if (has_r1) {
-            acc1 = __builtin_amdgcn_fdot2(as_v2h(xa.x), as_v2h(w1a[0]), acc1, false);
-            acc1 = __builtin_amdgcn_fdot2(as_v2h(xa.y), as_v2h(w1a[1]), acc1, false);
-            acc1 = __builtin_amdgcn_fdot2(as_v2h(xa.z), as_v2h(w1a[2]), acc1, false);
-            acc1 = __builtin_amdgcn_fdot2(as_v2h(xa.w), as_v2h(w1a[3]), acc1, false);
-        }
-        if (p1 < n_v4) {
-            const uint4 xb = xs4[p1];
-            acc0 = __builtin_amdgcn_fdot2(as_v2h(xb.x), as_v2h(w0b[0]), acc0, false);
-            acc0 = __builtin_amdgcn_fdot2(as_v2h(xb.y), as_v2h(w0b[1]), acc0, false);
-            acc0 = __builtin_amdgcn_fdot2(as_v2h(xb.z), as_v2h(w0b[2]), acc0, false);
-            acc0 = __builtin_amdgcn_fdot2(as_v2h(xb.w), as_v2h(w0b[3]), acc0, false);
-            if (has_r1) {
-                acc1 = __builtin_amdgcn_fdot2(as_v2h(xb.x), as_v2h(w1b[0]), acc1, false);
-                acc1 = __builtin_amdgcn_fdot2(as_v2h(xb.y), as_v2h(w1b[1]), acc1, false);
-                acc1 = __builtin_amdgcn_fdot2(as_v2h(xb.z), as_v2h(w1b[2]), acc1, false);
-                acc1 = __builtin_amdgcn_fdot2(as_v2h(xb.w), as_v2h(w1b[3]), acc1, false);
+            hix2_dot_u4_pair_f16(xa, hix2_v4u32_to_uint4(w0a), acc0, xa, hix2_v4u32_to_uint4(w1a), acc1);
+            if (p1 < n_v4) {
+                const uint4 xb = xs4[p1];
+                hix2_dot_u4_pair_f16(xb, hix2_v4u32_to_uint4(w0b), acc0, xb, hix2_v4u32_to_uint4(w1b), acc1);
             }
+        } else if (p1 < n_v4) {
+            const uint4 xb = xs4[p1];
+            float acc0_hi = 0.0f;
+            hix2_dot_u4_pair_f16(xa, hix2_v4u32_to_uint4(w0a), acc0, xb, hix2_v4u32_to_uint4(w0b), acc0_hi);
+            acc0 += acc0_hi;
+        } else {
+            acc0 = hix2_dot_u4_split_f16(xa, hix2_v4u32_to_uint4(w0a), acc0);
         }
     }
     out0 = wave_sum(acc0);
@@ -211,46 +182,28 @@ __device__ __forceinline__ void dot2_f16_lds_r4_rsrc(
         for (; p + kWave < u_nv4; p += kWave) {
             const uint4 x = xs4[p];
             const uint32_t next_voff = voff + vstep;
-            acc0 = __builtin_amdgcn_fdot2(as_v2h(x.x), as_v2h(w0[0]), acc0, false);
-            acc0 = __builtin_amdgcn_fdot2(as_v2h(x.y), as_v2h(w0[1]), acc0, false);
-            acc0 = __builtin_amdgcn_fdot2(as_v2h(x.z), as_v2h(w0[2]), acc0, false);
-            acc0 = __builtin_amdgcn_fdot2(as_v2h(x.w), as_v2h(w0[3]), acc0, false);
-            acc1 = __builtin_amdgcn_fdot2(as_v2h(x.x), as_v2h(w1[0]), acc1, false);
-            acc1 = __builtin_amdgcn_fdot2(as_v2h(x.y), as_v2h(w1[1]), acc1, false);
-            acc1 = __builtin_amdgcn_fdot2(as_v2h(x.z), as_v2h(w1[2]), acc1, false);
-            acc1 = __builtin_amdgcn_fdot2(as_v2h(x.w), as_v2h(w1[3]), acc1, false);
-            w0 = __builtin_amdgcn_raw_buffer_load_b128(rsrc, next_voff, s0, Aux);
-            w1 = __builtin_amdgcn_raw_buffer_load_b128(rsrc, next_voff, s1, Aux);
-            acc2 = __builtin_amdgcn_fdot2(as_v2h(x.x), as_v2h(w2[0]), acc2, false);
-            acc2 = __builtin_amdgcn_fdot2(as_v2h(x.y), as_v2h(w2[1]), acc2, false);
-            acc2 = __builtin_amdgcn_fdot2(as_v2h(x.z), as_v2h(w2[2]), acc2, false);
-            acc2 = __builtin_amdgcn_fdot2(as_v2h(x.w), as_v2h(w2[3]), acc2, false);
-            acc3 = __builtin_amdgcn_fdot2(as_v2h(x.x), as_v2h(w3[0]), acc3, false);
-            acc3 = __builtin_amdgcn_fdot2(as_v2h(x.y), as_v2h(w3[1]), acc3, false);
-            acc3 = __builtin_amdgcn_fdot2(as_v2h(x.z), as_v2h(w3[2]), acc3, false);
-            acc3 = __builtin_amdgcn_fdot2(as_v2h(x.w), as_v2h(w3[3]), acc3, false);
-            w2 = __builtin_amdgcn_raw_buffer_load_b128(rsrc, next_voff, s2, Aux);
-            w3 = __builtin_amdgcn_raw_buffer_load_b128(rsrc, next_voff, s3, Aux);
+            const v4u32 nw0 = __builtin_amdgcn_raw_buffer_load_b128(rsrc, next_voff, s0, Aux);
+            const v4u32 nw1 = __builtin_amdgcn_raw_buffer_load_b128(rsrc, next_voff, s1, Aux);
+            const v4u32 nw2 = __builtin_amdgcn_raw_buffer_load_b128(rsrc, next_voff, s2, Aux);
+            const v4u32 nw3 = __builtin_amdgcn_raw_buffer_load_b128(rsrc, next_voff, s3, Aux);
+            hix2_dot_u4_quad_f16(
+                x,
+                hix2_v4u32_to_uint4(w0), hix2_v4u32_to_uint4(w1),
+                hix2_v4u32_to_uint4(w2), hix2_v4u32_to_uint4(w3),
+                acc0, acc1, acc2, acc3);
+            w0 = nw0;
+            w1 = nw1;
+            w2 = nw2;
+            w3 = nw3;
             voff = next_voff;
         }
         {
             const uint4 x = xs4[p];
-            acc0 = __builtin_amdgcn_fdot2(as_v2h(x.x), as_v2h(w0[0]), acc0, false);
-            acc0 = __builtin_amdgcn_fdot2(as_v2h(x.y), as_v2h(w0[1]), acc0, false);
-            acc0 = __builtin_amdgcn_fdot2(as_v2h(x.z), as_v2h(w0[2]), acc0, false);
-            acc0 = __builtin_amdgcn_fdot2(as_v2h(x.w), as_v2h(w0[3]), acc0, false);
-            acc1 = __builtin_amdgcn_fdot2(as_v2h(x.x), as_v2h(w1[0]), acc1, false);
-            acc1 = __builtin_amdgcn_fdot2(as_v2h(x.y), as_v2h(w1[1]), acc1, false);
-            acc1 = __builtin_amdgcn_fdot2(as_v2h(x.z), as_v2h(w1[2]), acc1, false);
-            acc1 = __builtin_amdgcn_fdot2(as_v2h(x.w), as_v2h(w1[3]), acc1, false);
-            acc2 = __builtin_amdgcn_fdot2(as_v2h(x.x), as_v2h(w2[0]), acc2, false);
-            acc2 = __builtin_amdgcn_fdot2(as_v2h(x.y), as_v2h(w2[1]), acc2, false);
-            acc2 = __builtin_amdgcn_fdot2(as_v2h(x.z), as_v2h(w2[2]), acc2, false);
-            acc2 = __builtin_amdgcn_fdot2(as_v2h(x.w), as_v2h(w2[3]), acc2, false);
-            acc3 = __builtin_amdgcn_fdot2(as_v2h(x.x), as_v2h(w3[0]), acc3, false);
-            acc3 = __builtin_amdgcn_fdot2(as_v2h(x.y), as_v2h(w3[1]), acc3, false);
-            acc3 = __builtin_amdgcn_fdot2(as_v2h(x.z), as_v2h(w3[2]), acc3, false);
-            acc3 = __builtin_amdgcn_fdot2(as_v2h(x.w), as_v2h(w3[3]), acc3, false);
+            hix2_dot_u4_quad_f16(
+                x,
+                hix2_v4u32_to_uint4(w0), hix2_v4u32_to_uint4(w1),
+                hix2_v4u32_to_uint4(w2), hix2_v4u32_to_uint4(w3),
+                acc0, acc1, acc2, acc3);
         }
     }
     wave_sum4(acc0, acc1, acc2, acc3);
@@ -370,22 +323,11 @@ __device__ __forceinline__ void dot2_f16_lds_r4(
         const v4u32 w2 = load_v4u32<UseSlc>(w2_v4 + p);
         const v4u32 w3 = load_v4u32<UseSlc>(w3_v4 + p);
         const uint4 x = xs4[p];
-        acc0 = __builtin_amdgcn_fdot2(as_v2h(x.x), as_v2h(w0[0]), acc0, false);
-        acc0 = __builtin_amdgcn_fdot2(as_v2h(x.y), as_v2h(w0[1]), acc0, false);
-        acc0 = __builtin_amdgcn_fdot2(as_v2h(x.z), as_v2h(w0[2]), acc0, false);
-        acc0 = __builtin_amdgcn_fdot2(as_v2h(x.w), as_v2h(w0[3]), acc0, false);
-        acc1 = __builtin_amdgcn_fdot2(as_v2h(x.x), as_v2h(w1[0]), acc1, false);
-        acc1 = __builtin_amdgcn_fdot2(as_v2h(x.y), as_v2h(w1[1]), acc1, false);
-        acc1 = __builtin_amdgcn_fdot2(as_v2h(x.z), as_v2h(w1[2]), acc1, false);
-        acc1 = __builtin_amdgcn_fdot2(as_v2h(x.w), as_v2h(w1[3]), acc1, false);
-        acc2 = __builtin_amdgcn_fdot2(as_v2h(x.x), as_v2h(w2[0]), acc2, false);
-        acc2 = __builtin_amdgcn_fdot2(as_v2h(x.y), as_v2h(w2[1]), acc2, false);
-        acc2 = __builtin_amdgcn_fdot2(as_v2h(x.z), as_v2h(w2[2]), acc2, false);
-        acc2 = __builtin_amdgcn_fdot2(as_v2h(x.w), as_v2h(w2[3]), acc2, false);
-        acc3 = __builtin_amdgcn_fdot2(as_v2h(x.x), as_v2h(w3[0]), acc3, false);
-        acc3 = __builtin_amdgcn_fdot2(as_v2h(x.y), as_v2h(w3[1]), acc3, false);
-        acc3 = __builtin_amdgcn_fdot2(as_v2h(x.z), as_v2h(w3[2]), acc3, false);
-        acc3 = __builtin_amdgcn_fdot2(as_v2h(x.w), as_v2h(w3[3]), acc3, false);
+        hix2_dot_u4_quad_f16(
+            x,
+            hix2_v4u32_to_uint4(w0), hix2_v4u32_to_uint4(w1),
+            hix2_v4u32_to_uint4(w2), hix2_v4u32_to_uint4(w3),
+            acc0, acc1, acc2, acc3);
     }
     wave_sum4(acc0, acc1, acc2, acc3);
     out0 = acc0;
@@ -427,10 +369,7 @@ __device__ __forceinline__ float dot2_f16_lds_r1_splitk(
                 voff += vstep;
                 nw = __builtin_amdgcn_raw_buffer_load_b128(rsrc, voff, 0u, Aux);
             }
-            acc = __builtin_amdgcn_fdot2(as_v2h(x.x), as_v2h(w[0]), acc, false);
-            acc = __builtin_amdgcn_fdot2(as_v2h(x.y), as_v2h(w[1]), acc, false);
-            acc = __builtin_amdgcn_fdot2(as_v2h(x.z), as_v2h(w[2]), acc, false);
-            acc = __builtin_amdgcn_fdot2(as_v2h(x.w), as_v2h(w[3]), acc, false);
+            acc = hix2_dot_u4_split_f16(x, hix2_v4u32_to_uint4(w), acc);
             if (has_next) w = nw;
         }
     }
@@ -701,9 +640,9 @@ __device__ __forceinline__ float dot4_i3_lds(
 }
 
 __device__ __forceinline__ float rel16_wave_sum(float v) {
-    v += shfl_xor_f32<4>(v);
-    v += shfl_xor_f32<2>(v);
-    v += shfl_xor_f32<1>(v);
+    v = hix2_dpp_add_step<1>(v);
+    v = hix2_dpp_add_step<2>(v);
+    v = hix2_dpp_add_step<4>(v);
     return __builtin_bit_cast(float, __builtin_amdgcn_readfirstlane(__builtin_bit_cast(int, v)));
 }
 
@@ -831,9 +770,9 @@ __device__ __forceinline__ void stage_c2_gqa_loop(
                     unpack_h2_word(rr, r0, r1);
                     r0 *= rs.x; r1 *= rs.y;
                     float rss = r0 * r0 + r1 * r1;
-                    rss += shfl_xor_f32<1>(rss);
-                    rss += shfl_xor_f32<2>(rss);
-                    rss += shfl_xor_f32<4>(rss);
+                    rss = hix2_dpp_add_step<1>(rss);
+                    rss = hix2_dpp_add_step<2>(rss);
+                    rss = hix2_dpp_add_step<4>(rss);
                     const float rm = fminf(1.0f, rel_clip / (sqrtf(rss) + 1.0e-6f));
                     r0 = round_f16_f(r0 * rm);
                     r1 = round_f16_f(r1 * rm);
@@ -903,34 +842,24 @@ __device__ __forceinline__ void stage_c2_gqa_loop(
                     rb2 = __builtin_amdgcn_fdot2(as_v2h(rel_p[2]), as_v2h(pw_c), 0.0f, false);
                 }
 
-                float t0, t1, t2;
-                t0 = shfl_xor_f32<16>(dp0); t1 = shfl_xor_f32<16>(dp1); t2 = shfl_xor_f32<16>(dp2);
-                dp0 += t0; dp1 += t1; dp2 += t2;
-                t0 = shfl_xor_f32<8>(dp0);  t1 = shfl_xor_f32<8>(dp1);  t2 = shfl_xor_f32<8>(dp2);
-                dp0 += t0; dp1 += t1; dp2 += t2;
+                dp0 = hix2_dpp_add_step<16>(dp0); dp1 = hix2_dpp_add_step<16>(dp1); dp2 = hix2_dpp_add_step<16>(dp2);
+                dp0 = hix2_dpp_add_step<8>(dp0);  dp1 = hix2_dpp_add_step<8>(dp1);  dp2 = hix2_dpp_add_step<8>(dp2);
 
                 float rel_b[3] = {0.0f, 0.0f, 0.0f};
                 if (has_rel_c) {
-                    float r0, r1, r2;
-                    t0 = shfl_xor_f32<4>(dp0); t1 = shfl_xor_f32<4>(dp1); t2 = shfl_xor_f32<4>(dp2);
-                    r0 = shfl_xor_f32<4>(rb0); r1 = shfl_xor_f32<4>(rb1); r2 = shfl_xor_f32<4>(rb2);
-                    dp0 += t0; dp1 += t1; dp2 += t2; rb0 += r0; rb1 += r1; rb2 += r2;
-                    t0 = shfl_xor_f32<2>(dp0); t1 = shfl_xor_f32<2>(dp1); t2 = shfl_xor_f32<2>(dp2);
-                    r0 = shfl_xor_f32<2>(rb0); r1 = shfl_xor_f32<2>(rb1); r2 = shfl_xor_f32<2>(rb2);
-                    dp0 += t0; dp1 += t1; dp2 += t2; rb0 += r0; rb1 += r1; rb2 += r2;
-                    t0 = shfl_xor_f32<1>(dp0); t1 = shfl_xor_f32<1>(dp1); t2 = shfl_xor_f32<1>(dp2);
-                    r0 = shfl_xor_f32<1>(rb0); r1 = shfl_xor_f32<1>(rb1); r2 = shfl_xor_f32<1>(rb2);
-                    dp0 += t0; dp1 += t1; dp2 += t2; rb0 += r0; rb1 += r1; rb2 += r2;
+                    dp0 = hix2_dpp_add_step<4>(dp0); dp1 = hix2_dpp_add_step<4>(dp1); dp2 = hix2_dpp_add_step<4>(dp2);
+                    rb0 = hix2_dpp_add_step<4>(rb0); rb1 = hix2_dpp_add_step<4>(rb1); rb2 = hix2_dpp_add_step<4>(rb2);
+                    dp0 = hix2_dpp_add_step<2>(dp0); dp1 = hix2_dpp_add_step<2>(dp1); dp2 = hix2_dpp_add_step<2>(dp2);
+                    rb0 = hix2_dpp_add_step<2>(rb0); rb1 = hix2_dpp_add_step<2>(rb1); rb2 = hix2_dpp_add_step<2>(rb2);
+                    dp0 = hix2_dpp_add_step<1>(dp0); dp1 = hix2_dpp_add_step<1>(dp1); dp2 = hix2_dpp_add_step<1>(dp2);
+                    rb0 = hix2_dpp_add_step<1>(rb0); rb1 = hix2_dpp_add_step<1>(rb1); rb2 = hix2_dpp_add_step<1>(rb2);
                     rel_b[0] = __builtin_bit_cast(float, __builtin_amdgcn_readfirstlane(__builtin_bit_cast(int, rb0)));
                     rel_b[1] = __builtin_bit_cast(float, __builtin_amdgcn_readfirstlane(__builtin_bit_cast(int, rb1)));
                     rel_b[2] = __builtin_bit_cast(float, __builtin_amdgcn_readfirstlane(__builtin_bit_cast(int, rb2)));
                 } else {
-                    t0 = shfl_xor_f32<4>(dp0); t1 = shfl_xor_f32<4>(dp1); t2 = shfl_xor_f32<4>(dp2);
-                    dp0 += t0; dp1 += t1; dp2 += t2;
-                    t0 = shfl_xor_f32<2>(dp0); t1 = shfl_xor_f32<2>(dp1); t2 = shfl_xor_f32<2>(dp2);
-                    dp0 += t0; dp1 += t1; dp2 += t2;
-                    t0 = shfl_xor_f32<1>(dp0); t1 = shfl_xor_f32<1>(dp1); t2 = shfl_xor_f32<1>(dp2);
-                    dp0 += t0; dp1 += t1; dp2 += t2;
+                    dp0 = hix2_dpp_add_step<4>(dp0); dp1 = hix2_dpp_add_step<4>(dp1); dp2 = hix2_dpp_add_step<4>(dp2);
+                    dp0 = hix2_dpp_add_step<2>(dp0); dp1 = hix2_dpp_add_step<2>(dp1); dp2 = hix2_dpp_add_step<2>(dp2);
+                    dp0 = hix2_dpp_add_step<1>(dp0); dp1 = hix2_dpp_add_step<1>(dp1); dp2 = hix2_dpp_add_step<1>(dp2);
                 }
 
                 const float dp_arr[3] = {dp0, dp1, dp2};
@@ -1843,7 +1772,7 @@ void hix2_decode_megakernel(uint64_t state_va) {
                             const float norm_val = smem.kv.val[d] * mul;
                             if (kv_mode == HIX2_KV_MODE_FP16) {
                                 const uint32_t h16 = f2h_bits(norm_val);
-                                const uint32_t h16_hi = __shfl_xor(h16, 1, HIX2_WAVE_SIZE);
+                                const uint32_t h16_hi = shfl_xor_u32<1>(h16);
                                 if ((d & 1u) == 0u) {
                                     reinterpret_cast<G_PTR(uint32_t)>(kv_pool)[(head_slot * D + d) >> 1] = h16 | (h16_hi << 16);
                                 }

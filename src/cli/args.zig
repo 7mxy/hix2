@@ -78,6 +78,7 @@ pub const CliConfig = struct {
     host_embed_opt: ?bool = null,
     spill_dir: ?[]const u8 = null,
     speculator_mode: spec.SpeculatorMode = .auto,
+    suffix_spec_mode: spec.SuffixSpecMode = .off,
     mtp_steps: spec.MtpStepsMode = .auto,
     mtp_steps_explicit: bool = false,
     no_vision: bool = false,
@@ -284,31 +285,32 @@ pub const AUTOTUNE_HELP_LINES: []const u8 =
 fn isKnownOption(s: []const u8) bool {
     const sp = splitFlagEq(s);
     const known = [_][]const u8{
-        "-h",                       "--help",                      "--model",
-        "--revision",               "--cache-dir",                 "--hf-token",
-        "--offline",                "--tokenizer",                 "--gpus",
-        "--arch",                   "--backend",                   "--cpu-isa",
-        "--cpu-threads",            "--hsaco-dir",                 "--sdma",
-        "--no-sdma",                "--p2p",                       "--wmma",
-        "--no-wmma",                "--host",                      "--port",
-        "--served-model-name",      "--port",                      "--served-model-name",
-        "--max-seq-len",            "--max-active-seqs",           "--kv-cache",
-        "--moe-act",                "--kv-resident",               "--kv-host-tokens",
-        "--gpu-memory-utilization", "--ram-budget-mb",             "--moe-offload-pct",
-        "--spill-dir",              "--speculator",                "--mtp-steps",
-        "--no-vision",              "--spotlight",                 "--spotlight-head",
-        "--allow-no-engram",        "--mtp-model",                 "--dflash2-model",
-        "--solospec-adapter",       "--solospec-lossy-topk",       "--prune-safetensors",
-        "--iters",                  "--ref",                       "--prefill-len",
-        "--prefill-chunk",          "--golden-dir",                "--vision-golden-dir",
-        "--video-golden-dir",       "--audio-golden-dir",          "--speech-golden-dir",
-        "--profile",                "--autotune",                  "--tune-cache-dir",
-        "--base",                   "--quant",                     "--text",
-        "--max-tokens",             "--out",                       "--target-bpw",
-        "--activation",             "--gate-tier",                 "--bootstrap",
-        "--min-tokens",             "--steer-file",                "--steer-alpha",
-        "--steer-layers",           "--steer-allow-hook-mismatch", "--host-embed",
-        "--no-host-embed",          "--moe-topk",                  "--moe-token-alpha",
+        "-h",                       "--help",             "--model",
+        "--revision",               "--cache-dir",        "--hf-token",
+        "--offline",                "--tokenizer",        "--gpus",
+        "--arch",                   "--backend",          "--cpu-isa",
+        "--cpu-threads",            "--hsaco-dir",        "--sdma",
+        "--no-sdma",                "--p2p",              "--wmma",
+        "--no-wmma",                "--host",             "--port",
+        "--served-model-name",      "--port",             "--served-model-name",
+        "--max-seq-len",            "--max-active-seqs",  "--kv-cache",
+        "--moe-act",                "--kv-resident",      "--kv-host-tokens",
+        "--gpu-memory-utilization", "--ram-budget-mb",    "--moe-offload-pct",
+        "--spill-dir",              "--speculator",       "--spec-suffix",
+        "--mtp-steps",              "--no-vision",        "--spotlight",
+        "--spotlight-head",         "--allow-no-engram",  "--mtp-model",
+        "--dflash2-model",          "--solospec-adapter", "--solospec-lossy-topk",
+        "--prune-safetensors",      "--iters",            "--ref",
+        "--prefill-len",            "--prefill-chunk",    "--golden-dir",
+        "--vision-golden-dir",      "--video-golden-dir", "--audio-golden-dir",
+        "--speech-golden-dir",      "--profile",          "--autotune",
+        "--tune-cache-dir",         "--base",             "--quant",
+        "--text",                   "--max-tokens",       "--out",
+        "--target-bpw",             "--activation",       "--gate-tier",
+        "--bootstrap",              "--min-tokens",       "--steer-file",
+        "--steer-alpha",            "--steer-layers",     "--steer-allow-hook-mismatch",
+        "--host-embed",             "--no-host-embed",    "--moe-topk",
+        "--moe-token-alpha",
     };
     for (known) |opt| {
         if (std.mem.eql(u8, sp.flag, opt)) return true;
@@ -636,6 +638,12 @@ fn parseServeOption(c: *CliConfig, arg: []const u8, arg_it: anytype, out: anytyp
         const sm_s = try takeOptionValue(sp.flag, sp.eq_val, arg_it, out);
         c.speculator_mode = spec.parseSpeculatorMode(sm_s) catch {
             try out.print("Error: unknown --speculator '{s}' (expected auto, mtp, dflash2, dspark, solospec, or none)\n", .{sm_s});
+            return error.InvalidArgs;
+        };
+    } else if (std.mem.eql(u8, sp.flag, "--spec-suffix")) {
+        const ss_s = try takeOptionValue(sp.flag, sp.eq_val, arg_it, out);
+        c.suffix_spec_mode = spec.parseSuffixSpecMode(ss_s) catch {
+            try out.print("Error: unknown --spec-suffix '{s}' (expected auto, on, or off)\n", .{ss_s});
             return error.InvalidArgs;
         };
     } else if (std.mem.eql(u8, sp.flag, "--mtp-steps")) {
@@ -1043,6 +1051,7 @@ pub fn printUsage(cmd: Command, out: anytype) !void {
             \\  --spill-dir <dir>                 Disk spill directory (Inkling2/Qwen4; unsupported on lfm3_omni)
             \\  --speculator <auto|mtp|dflash2|dspark|solospec|none>
             \\                                    Speculative decoding mode (default: auto)
+            \\  --spec-suffix <auto|on|off>       Zero-VRAM suffix automaton + token recycling cascade (default: off; serve wiring pending)
             \\  --mtp-steps <auto|1|2|3>          MTP draft depth on mistral5 (auto = concurrency-adaptive K=1..3; 1/2/3 = fixed max K, default: auto)
             \\  --no-vision                       Skip loading vision encoder weights and vision scratch arena (text-only serve)
             \\  --spotlight                       Spotlight-only mode on LFM3-Omni (skips vision/audio/speech towers for minimal VRAM)
@@ -2026,6 +2035,26 @@ test "applyArgs and applyEnv parse --moe-topk and --moe-token-alpha with CLI ove
         try applyArgs(&c, &it, &disc.writer);
         try std.testing.expectEqual(@as(?u32, 16), c.moe_topk);
         try std.testing.expectEqual(model_config.MoeTokenAlphaMode.on, c.moe_token_alpha);
+    }
+    // --spec-suffix CLI flag parsing (default: off)
+    {
+        var c = CliConfig{};
+        try std.testing.expectEqual(spec.SuffixSpecMode.off, c.suffix_spec_mode);
+        const on_argv = [_][]const u8{ "serve", "/models/m", "--spec-suffix", "on" };
+        var on_it = SliceArgIter{ .items = &on_argv };
+        try applyArgs(&c, &on_it, &disc.writer);
+        try std.testing.expectEqual(spec.SuffixSpecMode.on, c.suffix_spec_mode);
+        const auto_argv = [_][]const u8{ "serve", "/models/m", "--spec-suffix", "auto" };
+        var auto_it = SliceArgIter{ .items = &auto_argv };
+        try applyArgs(&c, &auto_it, &disc.writer);
+        try std.testing.expectEqual(spec.SuffixSpecMode.auto, c.suffix_spec_mode);
+        const off_argv = [_][]const u8{ "serve", "/models/m", "--spec-suffix=off" };
+        var off_it = SliceArgIter{ .items = &off_argv };
+        try applyArgs(&c, &off_it, &disc.writer);
+        try std.testing.expectEqual(spec.SuffixSpecMode.off, c.suffix_spec_mode);
+        const bad_argv = [_][]const u8{ "serve", "/models/m", "--spec-suffix", "bogus" };
+        var bad_it = SliceArgIter{ .items = &bad_argv };
+        try std.testing.expectError(error.InvalidArgs, applyArgs(&c, &bad_it, &disc.writer));
     }
     for ([_][]const u8{ "0", "17", "abc" }) |bad_k| {
         var c = CliConfig{};

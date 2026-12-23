@@ -440,6 +440,10 @@ pub fn main(init: std.process.Init) !void {
         try out.print("Error: --allow-no-engram is only supported on deepseek41\n", .{});
         return error.InvalidArgs;
     }
+    if (cli.suffix_spec_mode != .off and (cli.run_test_server or cli.isServe())) {
+        try out.print("Error: --spec-suffix {s} is not yet wired into model serve loops (use off)\n", .{@import("spec/spec.zig").suffixSpecModeName(cli.suffix_spec_mode)});
+        return error.InvalidArgs;
+    }
 
     cli.backend_kind = cli_args.resolveEffectiveBackendKind(cli.backend_kind, is_modernbert_serve, cli.run_smoke);
 

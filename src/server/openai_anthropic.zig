@@ -41,6 +41,8 @@ pub const EngineMetricsSnapshot = struct {
     total_spec_steps: u64 = 0,
     total_spec_proposed: u64 = 0,
     total_spec_accepted: u64 = 0,
+    total_suffix_proposals: u64 = 0,
+    total_suffix_accepted: u64 = 0,
     total_vision_calls: u64 = 0,
     total_vcn_decodes: u64 = 0,
     total_metal_media_decodes: u64 = 0,
@@ -1069,6 +1071,10 @@ pub fn formatPrometheusMetrics(allocator: std.mem.Allocator, m: ServerMetricsSna
         @as(f64, @floatFromInt(e.total_spec_steps + e.total_spec_accepted)) / @as(f64, @floatFromInt(e.total_spec_steps))
     else
         0.0;
+    const suffix_hit_rate: f64 = if (e.total_suffix_proposals > 0)
+        @as(f64, @floatFromInt(e.total_suffix_accepted)) / @as(f64, @floatFromInt(e.total_suffix_proposals))
+    else
+        0.0;
     const kv_usage_perc: f64 = if (e.kv_blocks_total > 0)
         @as(f64, @floatFromInt(e.kv_blocks_total -| e.kv_blocks_free)) / @as(f64, @floatFromInt(e.kv_blocks_total))
     else
@@ -1152,6 +1158,12 @@ pub fn formatPrometheusMetrics(allocator: std.mem.Allocator, m: ServerMetricsSna
         \\hix2_moe_offload_cpu_cold_evals_total {d}
         \\# TYPE hix2_moe_offload_rebalances_total counter
         \\hix2_moe_offload_rebalances_total {d}
+        \\# TYPE hix2_spec_suffix_proposals_total counter
+        \\hix2_spec_suffix_proposals_total {d}
+        \\# TYPE hix2_spec_suffix_accepted_total counter
+        \\hix2_spec_suffix_accepted_total {d}
+        \\# TYPE hix2_spec_suffix_hit_rate gauge
+        \\hix2_spec_suffix_hit_rate {d:.6}
         \\
     ,
         .{
@@ -1163,6 +1175,9 @@ pub fn formatPrometheusMetrics(allocator: std.mem.Allocator, m: ServerMetricsSna
             e.moe_offload_lookahead_hits,
             e.moe_offload_cpu_cold_evals,
             e.moe_offload_rebalances,
+            e.total_suffix_proposals,
+            e.total_suffix_accepted,
+            suffix_hit_rate,
         },
     );
     defer allocator.free(moe_suffix);
@@ -1977,6 +1992,8 @@ test "Prometheus /metrics, error JSON formatting, and video_url frame-list parsi
             .total_spec_steps = 10,
             .total_spec_proposed = 20,
             .total_spec_accepted = 15,
+            .total_suffix_proposals = 12,
+            .total_suffix_accepted = 9,
         },
     });
     defer allocator.free(prom_spec);
@@ -1985,6 +2002,9 @@ test "Prometheus /metrics, error JSON formatting, and video_url frame-list parsi
     try std.testing.expect(std.mem.indexOf(u8, prom_spec, "hix2_spec_accepted_total 15") != null);
     try std.testing.expect(std.mem.indexOf(u8, prom_spec, "hix2_spec_accept_rate 0.750000") != null);
     try std.testing.expect(std.mem.indexOf(u8, prom_spec, "hix2_spec_tokens_per_step 2.500000") != null);
+    try std.testing.expect(std.mem.indexOf(u8, prom_spec, "hix2_spec_suffix_proposals_total 12") != null);
+    try std.testing.expect(std.mem.indexOf(u8, prom_spec, "hix2_spec_suffix_accepted_total 9") != null);
+    try std.testing.expect(std.mem.indexOf(u8, prom_spec, "hix2_spec_suffix_hit_rate 0.750000") != null);
     try std.testing.expect(std.mem.indexOf(u8, prom_spec, "vllm:spec_decode_num_drafts_total 10") != null);
     try std.testing.expect(std.mem.indexOf(u8, prom_spec, "vllm:spec_decode_num_draft_tokens_total 20") != null);
     try std.testing.expect(std.mem.indexOf(u8, prom_spec, "vllm:spec_decode_num_accepted_tokens_total 15") != null);

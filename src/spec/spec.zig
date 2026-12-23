@@ -1,6 +1,11 @@
 const std = @import("std");
 const util = @import("util");
 
+pub const suffix_recycle = @import("suffix_recycle.zig");
+pub const SuffixSpecMode = suffix_recycle.SuffixSpecMode;
+pub const parseSuffixSpecMode = suffix_recycle.parseSuffixSpecMode;
+pub const suffixSpecModeName = suffix_recycle.suffixSpecModeName;
+
 /// Speculative decoding backend selection across architectures.
 pub const SpeculatorMode = enum {
     auto,
@@ -819,8 +824,8 @@ test "spec verifyGreedy and verifyStochasticF32WithScratch preserve target distr
     const V: usize = 4;
     const draft_toks = [_]u32{ 1, 2 };
     var target_rows: [3 * V]f32 = .{
-        -5.0, 4.0, -5.0, -5.0,
-        -5.0, -5.0, 5.0, -5.0,
+        -5.0, 4.0,  -5.0, -5.0,
+        -5.0, -5.0, 5.0,  -5.0,
         -5.0, -5.0, -5.0, 6.0,
     };
     const gr = verifyGreedy(&draft_toks, &target_rows, V);
@@ -937,4 +942,8 @@ test "spec verifyGreedy and verifyStochasticF32WithScratch preserve target distr
     try std.testing.expect(probs_tie[0] > 0.0);
     try std.testing.expect(probs_tie[1] > 0.0);
     try std.testing.expectEqual(probs_tie[1], probs_tie[2]);
+}
+
+test {
+    _ = suffix_recycle;
 }

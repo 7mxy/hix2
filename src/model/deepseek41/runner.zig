@@ -193,17 +193,46 @@ const DecodePatch = struct {
     row_delta: u8 = 0,
     ratio: u32 = 1,
     m_tokens: u32 = 1,
+    seg_idx: u8 = 0,
 };
 
 const DecodeParityGraph = struct {
-    graph: ?aql_graph.AqlGraph = null,
+    segs: [3]?aql_graph.AqlGraph = .{ null, null, null },
+    seg_slot_masks: [3]u32 = .{ 0, 0, 0 },
+    seg_count: u8 = 0,
     patches: std.ArrayList(DecodePatch) = std.ArrayList(DecodePatch).empty,
 
     fn deinit(self: *DecodeParityGraph, allocator: std.mem.Allocator) void {
-        if (self.graph) |*g| g.deinit();
-        self.graph = null;
+        for (&self.segs) |*sg| {
+            if (sg.*) |*g| g.deinit();
+            sg.* = null;
+        }
+        self.seg_slot_masks = .{ 0, 0, 0 };
+        self.seg_count = 0;
         self.patches.deinit(allocator);
         self.patches = std.ArrayList(DecodePatch).empty;
+    }
+};
+
+pub const EngramPrefetchHint = struct {
+    tokens: []const u32,
+    start_pos: u32,
+    ngram_opt: ?*engram_mod.NgramHashState,
+};
+
+const PrefetchEngramState = struct {
+    active: bool = false,
+    kv_window_va: u64 = 0,
+    start_pos: u32 = 0,
+    m_tokens: usize = 0,
+    first_tok: u32 = 0,
+    last_tok: u32 = 0,
+    buf_idx: u1 = 0,
+
+    fn matches(self: *const PrefetchEngramState, kv_window_va: u64, start_pos: u32, tokens: []const u32) bool {
+        return self.active and self.kv_window_va == kv_window_va and self.start_pos == start_pos and
+            self.m_tokens == tokens.len and tokens.len > 0 and
+            self.first_tok == tokens[0] and self.last_tok == tokens[tokens.len - 1];
     }
 };
 
@@ -253,9 +282,12 @@ pub const Runner = struct {
     moe_slot_map_s: VramSlice = .{ .va = 0, .offset = 0, .size = 0 },
 
     engram_arena: ?VramArena = null,
-    engram_raw_q_s: [engram_mod.MAX_ENGRAM_LAYERS]VramSlice = @splat(.{ .va = 0, .offset = 0, .size = 0 }),
-    engram_raw_sc_s: [engram_mod.MAX_ENGRAM_LAYERS]VramSlice = @splat(.{ .va = 0, .offset = 0, .size = 0 }),
+    engram_raw_q_s: [2][engram_mod.MAX_ENGRAM_LAYERS]VramSlice = @splat(@splat(.{ .va = 0, .offset = 0, .size = 0 })),
+    engram_raw_sc_s: [2][engram_mod.MAX_ENGRAM_LAYERS]VramSlice = @splat(@splat(.{ .va = 0, .offset = 0, .size = 0 })),
     engram_row_ids_host: []u64 = &.{},
+    engram_row_slot_stride: usize = 0,
+    engram_async_slots: [2]AsyncEngramState = .{ .{}, .{} },
+    prefetch_eng: PrefetchEngramState = .{},
     engram_emb_va: u64 = 0,
     engram_kv_va: u64 = 0,
     dspark_taps_va: u64 = 0,
@@ -500,10 +532,11 @@ fn sharedInterDim(mc: *const model_config.ModelConfig) u32 {
 
         var engram_arena: ?VramArena = null;
         errdefer if (engram_arena) |*ea| ea.deinit(device);
-        var engram_raw_q_s: [engram_mod.MAX_ENGRAM_LAYERS]VramSlice = @splat(.{ .va = 0, .offset = 0, .size = 0 });
-        var engram_raw_sc_s: [engram_mod.MAX_ENGRAM_LAYERS]VramSlice = @splat(.{ .va = 0, .offset = 0, .size = 0 });
+        var engram_raw_q_s: [2][engram_mod.MAX_ENGRAM_LAYERS]VramSlice = @splat(@splat(.{ .va = 0, .offset = 0, .size = 0 }));
+        var engram_raw_sc_s: [2][engram_mod.MAX_ENGRAM_LAYERS]VramSlice = @splat(@splat(.{ .va = 0, .offset = 0, .size = 0 }));
         var engram_row_ids_host: []u64 = &.{};
         errdefer if (engram_row_ids_host.len > 0) allocator.free(engram_row_ids_host);
+        var engram_row_slot_stride: usize = 0;
         var engram_emb_va: u64 = 0;
         var engram_kv_va: u64 = 0;
 
@@ -516,18 +549,21 @@ fn sharedInterDim(mc: *const model_config.ModelConfig) u32 {
                 const n_cols = er.layout.layers[es].n_hash_cols;
                 max_cols = @max(max_cols, n_cols);
                 max_wkv_k = @max(max_wkv_k, n_cols * tbl.head_dim);
-                stage_bytes += m * n_cols * tbl.head_dim + m * n_cols * tbl.n_scales + 1024;
+                stage_bytes += (m * n_cols * tbl.head_dim + m * n_cols * tbl.n_scales + 1024) * 2;
             }
             const stage_kind: hal.MemKind = .host_gpu_cached;
             var ea = try VramArena.init(device, 0, stage_bytes, stage_kind);
             errdefer ea.deinit(device);
-            for (0..er.layout.n_layers) |es| {
-                const tbl = er.nvme.tables[es].?;
-                const n_cols = er.layout.layers[es].n_hash_cols;
-                engram_raw_q_s[es] = try ea.alloc(m * n_cols * tbl.head_dim, 256);
-                engram_raw_sc_s[es] = try ea.alloc(m * n_cols * tbl.n_scales, 256);
+            for (0..2) |bi| {
+                for (0..er.layout.n_layers) |es| {
+                    const tbl = er.nvme.tables[es].?;
+                    const n_cols = er.layout.layers[es].n_hash_cols;
+                    engram_raw_q_s[bi][es] = try ea.alloc(m * n_cols * tbl.head_dim, 256);
+                    engram_raw_sc_s[bi][es] = try ea.alloc(m * n_cols * tbl.n_scales, 256);
+                }
             }
-            engram_row_ids_host = try allocator.alloc(u64, er.layout.n_layers * m * max_cols);
+            engram_row_slot_stride = m * max_cols;
+            engram_row_ids_host = try allocator.alloc(u64, 2 * er.layout.n_layers * engram_row_slot_stride);
             engram_emb_va = (try arena.alloc(m * max_wkv_k * 2, 256)).va;
             engram_kv_va = (try arena.alloc(m * (hc + 1) * h * 2, 256)).va;
             engram_arena = ea;
@@ -571,6 +607,7 @@ fn sharedInterDim(mc: *const model_config.ModelConfig) u32 {
             .engram_raw_q_s = engram_raw_q_s,
             .engram_raw_sc_s = engram_raw_sc_s,
             .engram_row_ids_host = engram_row_ids_host,
+            .engram_row_slot_stride = engram_row_slot_stride,
             .engram_emb_va = engram_emb_va,
             .engram_kv_va = engram_kv_va,
             .dspark_taps_va = dspark_taps_va,
@@ -622,6 +659,8 @@ fn sharedInterDim(mc: *const model_config.ModelConfig) u32 {
     }
 
     pub fn deinit(self: *Runner) void {
+        self.cancelPrefetchEngram();
+        for (&self.engram_async_slots) |*st| st.join();
         for (&self.decode_graphs) |*gs| gs.deinit(self.allocator);
         for (&self.verify_graphs) |*gs| gs.deinit(self.allocator);
         if (self.eids_host.len > 0) self.allocator.free(self.eids_host);
@@ -652,13 +691,13 @@ fn sharedInterDim(mc: *const model_config.ModelConfig) u32 {
     }
 
     const AsyncEngramState = struct {
-        er: *engram_mod.EngramRuntimeData,
-        ea_host: [*]u8,
-        raw_q_s: [engram_mod.MAX_ENGRAM_LAYERS]VramSlice,
-        raw_sc_s: [engram_mod.MAX_ENGRAM_LAYERS]VramSlice,
-        row_ids_base: [*]u64,
-        slot_stride: usize,
-        m_tokens: usize,
+        er: *engram_mod.EngramRuntimeData = undefined,
+        ea_host: [*]u8 = undefined,
+        raw_q_s: [engram_mod.MAX_ENGRAM_LAYERS]VramSlice = @splat(.{ .va = 0, .offset = 0, .size = 0 }),
+        raw_sc_s: [engram_mod.MAX_ENGRAM_LAYERS]VramSlice = @splat(.{ .va = 0, .offset = 0, .size = 0 }),
+        row_ids_base: [*]u64 = undefined,
+        slot_stride: usize = 0,
+        m_tokens: usize = 0,
         ready: [engram_mod.MAX_ENGRAM_LAYERS]std.atomic.Value(bool) = @splat(std.atomic.Value(bool).init(false)),
         err: ?anyerror = null,
         thread: ?std.Thread = null,
@@ -702,15 +741,24 @@ fn sharedInterDim(mc: *const model_config.ModelConfig) u32 {
         }
     };
 
+    fn cancelPrefetchEngram(self: *Runner) void {
+        if (self.prefetch_eng.active) {
+            self.engram_async_slots[self.prefetch_eng.buf_idx].join();
+            self.prefetch_eng.active = false;
+        }
+    }
+
     fn startEngramAsync(
         self: *Runner,
         tokens: []const u32,
         start_pos: u32,
         ngram_opt: ?*engram_mod.NgramHashState,
+        buf_idx: u1,
         out_state: *AsyncEngramState,
     ) !bool {
         if (self.rcfg.allow_no_engram) return false;
         const er = if (self.w.engram) |*e| e else return false;
+        out_state.join();
         var tmp_ng: engram_mod.NgramHashState = undefined;
         var ng: *engram_mod.NgramHashState = undefined;
         var own_ng = false;
@@ -727,23 +775,46 @@ fn sharedInterDim(mc: *const model_config.ModelConfig) u32 {
         const m_tokens = tokens.len;
         const ea = self.engram_arena orelse return error.MissingHostPtr;
         const ea_host = ea.buf.host_ptr orelse return error.MissingHostPtr;
-        const slot_stride = self.engram_row_ids_host.len / er.layout.n_layers;
+        const slot_stride = self.engram_row_slot_stride;
+        const row_base_off = @as(usize, buf_idx) * er.layout.n_layers * slot_stride;
         for (0..er.layout.n_layers) |es| {
             const n_cols = er.layout.layers[es].n_hash_cols;
-            const row_ids = self.engram_row_ids_host[es * slot_stride .. es * slot_stride + m_tokens * n_cols];
+            const row_ids = self.engram_row_ids_host[row_base_off + es * slot_stride ..][0 .. m_tokens * n_cols];
             try ng.computeLayerHashes(&er.layout, &er.tmap, tokens, hash_start, null, es, row_ids);
         }
         out_state.* = .{
             .er = er,
             .ea_host = ea_host,
-            .raw_q_s = self.engram_raw_q_s,
-            .raw_sc_s = self.engram_raw_sc_s,
-            .row_ids_base = self.engram_row_ids_host.ptr,
+            .raw_q_s = self.engram_raw_q_s[buf_idx],
+            .raw_sc_s = self.engram_raw_sc_s[buf_idx],
+            .row_ids_base = self.engram_row_ids_host[row_base_off..].ptr,
             .slot_stride = slot_stride,
             .m_tokens = m_tokens,
         };
         out_state.thread = try std.Thread.spawn(.{}, AsyncEngramState.run, .{out_state});
         return true;
+    }
+
+    fn startPrefetchEngram(
+        self: *Runner,
+        kv: *const KvState,
+        hint: EngramPrefetchHint,
+        buf_idx: u1,
+    ) !void {
+        if (hint.tokens.len == 0 or hint.tokens.len > self.rcfg.max_chunk) return;
+        if (self.w.has_offloaded_moe or self.prof_phases or self.rcfg.allow_no_engram or self.w.engram == null) return;
+        self.cancelPrefetchEngram();
+        if (try self.startEngramAsync(hint.tokens, hint.start_pos, hint.ngram_opt, buf_idx, &self.engram_async_slots[buf_idx])) {
+            self.prefetch_eng = .{
+                .active = true,
+                .kv_window_va = kv.window_va,
+                .start_pos = hint.start_pos,
+                .m_tokens = hint.tokens.len,
+                .first_tok = hint.tokens[0],
+                .last_tok = hint.tokens[hint.tokens.len - 1],
+                .buf_idx = buf_idx,
+            };
+        }
     }
 
     fn prepareEngram(
@@ -775,8 +846,8 @@ fn sharedInterDim(mc: *const model_config.ModelConfig) u32 {
             const n_cols = er.layout.layers[es].n_hash_cols;
             const row_ids = self.engram_row_ids_host[0 .. m_tokens * n_cols];
             try ng.computeLayerHashes(&er.layout, &er.tmap, tokens, hash_start, null, es, row_ids);
-            const q_buf = ea_host + self.engram_raw_q_s[es].offset;
-            const sc_buf = ea_host + self.engram_raw_sc_s[es].offset;
+            const q_buf = ea_host + self.engram_raw_q_s[0][es].offset;
+            const sc_buf = ea_host + self.engram_raw_sc_s[0][es].offset;
             const q_bytes = m_tokens * n_cols * tbl.head_dim;
             const sc_bytes = m_tokens * n_cols * tbl.n_scales;
             try er.nvme.gatherRows(es, row_ids, q_buf[0..q_bytes], sc_buf[0..sc_bytes]);
@@ -964,8 +1035,29 @@ fn sharedInterDim(mc: *const model_config.ModelConfig) u32 {
         if (m_tokens < self.rcfg.prefill_nax_min_m) {
             const use_dsv41_fast = (mat.desc.flags & abi.HIX2_HI2V6_FLAG_HAS_CB3) == 0;
             if (m_tokens > 1 and m_tokens <= 8) {
-                const k_m8 = if (use_dsv41_fast) self.k.v6_gemv_a8_dsv41_sk16_m8 else self.k.v6_gemv_a8_sk16_m8;
-                try self.sub(k_m8, .{ (r + 15) / 16, 1, 1 }, .{ 512, 1, 1 }, abi.Hix2V5GemvA8Args{
+                const is_soa = (mat.desc.flags & abi.HIX2_HI2V6_FLAG_SOA) != 0;
+                const has_blk = (mat.desc.blk_scale_va != 0) and (mat.desc.blk_k > 0);
+                const use_p8_r4_m8 = use_dsv41_fast and is_soa and !has_blk and mat.desc.uniform_cid == 23 and (k_cols & 15) == 0 and self.m1_kernel_override != 1 and (self.k.v6_gemv_a8_dsv41_p8_r4_m8 != null);
+                if (use_p8_r4_m8) {
+                    try self.sub(self.k.v6_gemv_a8_dsv41_p8_r4_m8.?, .{ (r + 3) / 4, 1, 1 }, .{ 128, 1, 1 }, abi.Hix2V5GemvA8Args{
+                        .x_i8_va = x_i8_va,
+                        .x_sc_va = x_sc_va,
+                        .desc_va = mat.desc_va,
+                        .router_ids_va = 0,
+                        .out_va = out_va,
+                        .m_tokens = m_tokens,
+                        .out_stride = r,
+                        .expert_mod = 1,
+                        .x_src_div = 1,
+                        .out_f32 = 0,
+                        .use_slc = 0,
+                    });
+                    return;
+                }
+                const use_soa_h4_m8 = use_dsv41_fast and self.m1_kernel_override != 1 and (self.k.v6_gemv_a8_dsv41_soa_h4_m8 != null);
+                const k_m8 = if (use_soa_h4_m8) self.k.v6_gemv_a8_dsv41_soa_h4_m8.? else if (use_dsv41_fast) self.k.v6_gemv_a8_dsv41_sk16_m8 else self.k.v6_gemv_a8_sk16_m8;
+                const blk_m8: [3]u32 = if (use_soa_h4_m8) .{ 256, 1, 1 } else .{ 512, 1, 1 };
+                try self.sub(k_m8, .{ (r + 15) / 16, 1, 1 }, blk_m8, abi.Hix2V5GemvA8Args{
                     .x_i8_va = x_i8_va,
                     .x_sc_va = x_sc_va,
                     .desc_va = mat.desc_va,
@@ -1149,12 +1241,12 @@ fn sharedInterDim(mc: *const model_config.ModelConfig) u32 {
     }
 
     fn patchDecodeGraph(dg: *DecodeParityGraph, kv: *const KvState, start_pos: u32, mc: *const model_config.ModelConfig) void {
-        var g = &(dg.graph.?);
-        const hp = g.kernarg_buf.host_ptr orelse return;
         const head_dim = mc.head_dim;
         const idx_dim = mc.indexer_head_dim;
 
         for (dg.patches.items) |p| {
+            var g = &(dg.segs[p.seg_idx].?);
+            const hp = g.kernarg_buf.host_ptr orelse continue;
             switch (p.kind) {
                 .rope_pos => writeScalar(hp, p.ka_off + @offsetOf(abi.Hix2Ds41RopeArgs, "start_pos"), u32, start_pos),
                 .kv_copy_dst => {
@@ -1246,18 +1338,40 @@ fn sharedInterDim(mc: *const model_config.ModelConfig) u32 {
         }
     }
 
+    fn replaySegmentedGraph(self: *Runner, dg: *const DecodeParityGraph, engram_async: ?*const AsyncEngramState) !void {
+        var si: u8 = 0;
+        while (si < dg.seg_count) : (si += 1) {
+            if (engram_async) |ea_st| {
+                var mask = dg.seg_slot_masks[si];
+                while (mask != 0) {
+                    const slot: usize = @ctz(mask);
+                    try ea_st.waitSlot(slot);
+                    mask &= mask - 1;
+                }
+            }
+            const is_last = (si + 1 == dg.seg_count);
+            try self.device.replayGraph(self.q, &(dg.segs[si].?), if (is_last) self.sig else null);
+        }
+        try self.device.waitSignal(self.q, self.sig, 60_000_000_000);
+    }
+
     fn runForwardImpl(
         self: *Runner,
         kv: *KvState,
         tokens: []const u32,
         start_pos: u32,
-        patches_out: ?*std.ArrayList(DecodePatch),
-        active_graph: *const ?aql_graph.AqlGraph,
+        capture_dg: ?*DecodeParityGraph,
         capture_dspark_taps: bool,
         want_all_logits: bool,
         save_verify_comp: bool,
+        engram_buf_idx: u1,
         engram_async: ?*const AsyncEngramState,
     ) !void {
+        const no_graph_sentinel: ?aql_graph.AqlGraph = null;
+        const patches_out: ?*std.ArrayList(DecodePatch) = if (capture_dg) |dg| &dg.patches else null;
+        var active_graph: *const ?aql_graph.AqlGraph = if (capture_dg) |dg| &dg.segs[0] else &no_graph_sentinel;
+        var cur_seg: u8 = 0;
+        var seg_splits: [2]usize = .{ 0, 0 };
         const mc = &self.w.mc;
         const m_tokens: u32 = @intCast(tokens.len);
         const h = mc.hidden_size;
@@ -1290,7 +1404,7 @@ fn sharedInterDim(mc: *const model_config.ModelConfig) u32 {
         });
 
         var has_prev = false;
-        const do_prof = self.prof_phases and (active_graph.* == null) and (m_tokens == 1 or m_tokens >= 256);
+        const do_prof = self.prof_phases and (active_graph.* == null) and (m_tokens <= 8 or m_tokens >= 256);
         var p_acc: [9]f64 = @splat(0.0);
         const profTick = struct {
             fn tick(r: *const Runner, acc: *[9]f64, idx: usize, t_prev: *std.Io.Timestamp) !void {
@@ -1302,6 +1416,17 @@ fn sharedInterDim(mc: *const model_config.ModelConfig) u32 {
             }
         };
         var t_ph = std.Io.Timestamp.now(self.io, .awake);
+        if (capture_dg) |dg| {
+            if (cur_seg >= 1) {
+                const s0 = seg_splits[0];
+                const s1 = if (cur_seg >= 2) seg_splits[1] else dg.patches.items.len;
+                for (dg.patches.items[s0..s1]) |*p| p.seg_idx = 1;
+                if (cur_seg >= 2) {
+                    for (dg.patches.items[s1..]) |*p| p.seg_idx = 2;
+                }
+            }
+            dg.seg_count = cur_seg + 1;
+        }
         if (do_prof) {
             try self.device.submitBarrier(self.q, &.{}, self.sig);
             try self.device.waitSignal(self.q, self.sig, 60_000_000_000);
@@ -1313,12 +1438,28 @@ fn sharedInterDim(mc: *const model_config.ModelConfig) u32 {
             const l_u32: u32 = @intCast(li);
             if (!self.rcfg.allow_no_engram) {
                 if (lay.engram) |el| {
-                    if (engram_async) |ea_st| try ea_st.waitSlot(el.slot);
+                    if (capture_dg) |dg| {
+                        if (cur_seg < 2) {
+                            const next_seg: u8 = cur_seg + 1;
+                            seg_splits[next_seg - 1] = dg.patches.items.len;
+                            try self.device.endGraphCapture(self.q);
+                            dg.segs[next_seg] = try aql_graph.AqlGraph.init(self.allocator, self.device, 0, if (next_seg == 2) 512 * 1024 else 256 * 1024);
+                            cur_seg = next_seg;
+                            active_graph = &dg.segs[cur_seg];
+                            try self.device.beginGraphCapture(self.q, &(dg.segs[cur_seg].?));
+                        }
+                        if (el.slot < 32) {
+                            dg.seg_slot_masks[cur_seg] |= (@as(u32, 1) << @intCast(el.slot));
+                        }
+                    } else if (engram_async) |ea_st| {
+                        self.device.flushQueue(self.q);
+                        try ea_st.waitSlot(el.slot);
+                    }
                     const er = &self.w.engram.?;
                     const n_cols: u32 = @intCast(er.layout.layers[el.slot].n_hash_cols);
                     try self.sub(self.engram_dequant_k.?, .{ m_tokens * n_cols, 1, 1 }, .{ 256, 1, 1 }, abi.Hix2Ds41EngramDequantArgs{
-                        .raw_q_va = self.engram_raw_q_s[el.slot].va,
-                        .raw_sc_va = self.engram_raw_sc_s[el.slot].va,
+                        .raw_q_va = self.engram_raw_q_s[engram_buf_idx][el.slot].va,
+                        .raw_sc_va = self.engram_raw_sc_s[engram_buf_idx][el.slot].va,
                         .out_f16_va = self.engram_emb_va,
                         .token_mask_va = 0,
                         .m_tokens = m_tokens,
@@ -2058,7 +2199,11 @@ fn sharedInterDim(mc: *const model_config.ModelConfig) u32 {
                         self.selectM1Kernel(true);
                     try self.sub(m1_wo.kd, .{ (o_rank + m1_wo.row_div - 1) / m1_wo.row_div, o_groups, 1 }, m1_wo.blk, wo_args);
                 } else if (m_tokens <= 8) {
-                    try self.sub(self.k.v6_wo_a_dsv41_sk16_m8, .{ (o_rank + 15) / 16, o_groups, 1 }, .{ 512, 1, 1 }, wo_args);
+                    if (wo_a_all_p8 and self.m1_kernel_override != 1 and (o_grp_in & 63) == 0 and (o_rank & 15) == 0 and self.k.v6_p8_nax_16x64 != null) {
+                        try self.sub(self.k.v6_p8_nax_16x64.?, .{ (o_rank + 63) / 64, 1, @intCast(o_groups) }, .{ 128, 1, 1 }, wo_args);
+                    } else {
+                        try self.sub(self.k.v6_wo_a_dsv41_sk16_m8, .{ (o_rank + 15) / 16, o_groups, 1 }, .{ 512, 1, 1 }, wo_args);
+                    }
                 } else {
                     try self.sub(self.k.v6_wo_a_tg_nax_64x64, .{ (o_rank + 63) / 64, (m_tokens + 63) / 64, o_groups }, .{ 256, 1, 1 }, wo_args);
                 }
@@ -2485,6 +2630,8 @@ fn sharedInterDim(mc: *const model_config.ModelConfig) u32 {
                 const use_moe_nax = (m_tokens >= 64 and mc.hi2_blk_k == 0 and !lay.moe_has_blk_scales and !lay.moe_has_cb3 and (inter & 15) == 0 and (h & 63) == 0);
                 const use_chunked_moe = use_moe_nax and m_tokens >= 1024 and self.k.moe_make_chunks != null and self.k.v6_moe_nax_bucketed_bm64_bk128_chunked != null;
                 const use_fused_m1_w13 = (m_tokens == 1) and lay.moe_all_soa_shfl and self.m1_kernel_override != 1 and (self.k.v6_moe_m1_w13_swiglu != null);
+                const use_fused_m8_w13_opt = (m_tokens > 1 and m_tokens <= 8) and lay.moe_all_soa_shfl and self.m1_kernel_override != 1 and (self.k.v6_moe_bucketed_w13_soa_h4_opt != null);
+                const use_fused_m8_w13 = use_fused_m8_w13_opt or ((m_tokens > 1 and m_tokens <= 8) and lay.moe_all_soa_shfl and self.m1_kernel_override != 1 and (self.k.v6_moe_bucketed_w13_soa_h4 != null));
                 if (m_tokens > 1) {
                     const max_act_u = @min(pairs, ne);
                     try self.sub(self.k.moe_bucket, .{ 1, 1, 1 }, .{ 256, 1, 1 }, abi.Hix2Ds41MoeBucketArgs{
@@ -2539,6 +2686,27 @@ fn sharedInterDim(mc: *const model_config.ModelConfig) u32 {
                             .expert_mod = ne,
                             .x_src_div = tk,
                             .out_f32 = 0,
+                            ._pad0 = 0,
+                        });
+                    } else if (use_fused_m8_w13) {
+                        const w13_k = if (use_fused_m8_w13_opt) self.k.v6_moe_bucketed_w13_soa_h4_opt.? else self.k.v6_moe_bucketed_w13_soa_h4.?;
+                        const w13_blk: [3]u32 = if (use_fused_m8_w13_opt) .{ 128, 1, 1 } else .{ 256, 1, 1 };
+                        try self.sub(w13_k, .{ (inter + 15) / 16, max_act_u, 1 }, w13_blk, abi.Hix2V6MoeW13Args{
+                            .x_i8_va = self.x_i8_va,
+                            .x_sc_va = self.x_sc_va,
+                            .w1_desc_va = lay.w1_descs_va,
+                            .w3_desc_va = lay.w3_descs_va,
+                            .active_eids_va = self.moe_act_eids_va,
+                            .active_offs_va = self.moe_act_offs_va,
+                            .sorted_pairs_va = self.moe_sorted_pairs_va,
+                            .out_va = self.gate_buf_va,
+                            .max_active_u = max_act_u,
+                            .out_stride = inter,
+                            .expert_mod = ne,
+                            .x_src_div = tk,
+                            .out_f32 = 0,
+                            .grid_z = 1,
+                            .swiglu_limit = mc.swiglu_limit,
                             ._pad0 = 0,
                         });
                     } else {
@@ -2626,7 +2794,7 @@ fn sharedInterDim(mc: *const model_config.ModelConfig) u32 {
                         .use_slc = 0,
                     });
                 }
-                if (!use_fused_m1_w13) {
+                if (!use_fused_m1_w13 and !use_fused_m8_w13) {
                     try self.sub(self.k.clamped_swiglu, .{ (pairs * inter + 255) / 256, 1, 1 }, .{ 256, 1, 1 }, abi.Hix2Ds41ClampedSwigluArgs{
                         .gate_va = self.gate_buf_va,
                         .up_va = self.up_buf_va,
@@ -2665,15 +2833,21 @@ fn sharedInterDim(mc: *const model_config.ModelConfig) u32 {
                             ._pad0 = 0,
                         });
                     } else {
+                        const use_bkt_soa_w4 = !use_moe_nax and (m_tokens <= 8) and lay.moe_all_soa_shfl and self.m1_kernel_override != 1 and (self.k.v6_moe_bucketed_soa_h4_w4 != null);
+                        const use_bkt_soa_w2 = use_bkt_soa_w4 or (!use_moe_nax and (m_tokens <= 8) and lay.moe_all_soa_shfl and self.m1_kernel_override != 1 and (self.k.v6_moe_bucketed_soa_h4 != null));
                         const use_bk128_2 = use_moe_nax and m_tokens >= 3072 and self.k.v6_moe_nax_bucketed_bm64_bk128 != null;
                         const moe_k2 = if (use_bk128_2)
                             self.k.v6_moe_nax_bucketed_bm64_bk128.?
                         else if (use_moe_nax)
                             (if (m_tokens >= 3072) self.k.v6_moe_nax_bucketed_bm64 else self.k.v6_moe_nax_bucketed)
+                        else if (use_bkt_soa_w4)
+                            self.k.v6_moe_bucketed_soa_h4_w4.?
+                        else if (use_bkt_soa_w2)
+                            self.k.v6_moe_bucketed_soa_h4.?
                         else
                             (if (use_dsv41_moe) self.k.v6_gemv_a8_dsv41_bucketed_lds_u4 else self.k.v6_gemv_a8_bucketed);
                         const grid_x2: u32 = if (use_moe_nax) (h + 63) / 64 else (h + 15) / 16;
-                        const blk2: [3]u32 = if (use_bk128_2) .{ 256, 1, 1 } else if (use_moe_nax or use_dsv41_moe) .{ 128, 1, 1 } else .{ 256, 1, 1 };
+                        const blk2: [3]u32 = if (use_bkt_soa_w4) .{ 128, 1, 1 } else if (use_bk128_2 or use_bkt_soa_w2) .{ 256, 1, 1 } else if (use_moe_nax or use_dsv41_moe) .{ 128, 1, 1 } else .{ 256, 1, 1 };
                         try self.sub(moe_k2, .{ grid_x2, max_act_u, 1 }, blk2, abi.Hix2V6BucketGemvArgs{
                             .x_i8_va = self.x_i8_va,
                             .x_sc_va = self.x_sc_va,
@@ -2745,9 +2919,6 @@ fn sharedInterDim(mc: *const model_config.ModelConfig) u32 {
             }
             std.mem.swap(u64, &cur_gates_va, &cur_prev_gates_va);
             if (do_prof) try profTick.tick(self, &p_acc, 6, &t_ph);
-            if (engram_async != null and li == 0 and active_graph.* == null) {
-                self.device.flushQueue(self.q);
-            }
         }
 
         // Collapse 4 streams (last token or all verify tokens) + final norm + LM head + greedy argmax
@@ -2784,6 +2955,17 @@ fn sharedInterDim(mc: *const model_config.ModelConfig) u32 {
             .m_tokens = n_out,
             .vocab = mc.vocab_size,
         });
+        if (capture_dg) |dg| {
+            if (cur_seg >= 1) {
+                const s0 = seg_splits[0];
+                const s1 = if (cur_seg >= 2) seg_splits[1] else dg.patches.items.len;
+                for (dg.patches.items[s0..s1]) |*p| p.seg_idx = 1;
+                if (cur_seg >= 2) {
+                    for (dg.patches.items[s1..]) |*p| p.seg_idx = 2;
+                }
+            }
+            dg.seg_count = cur_seg + 1;
+        }
         if (do_prof) {
             try profTick.tick(self, &p_acc, 7, &t_ph);
             std.debug.print(
@@ -2835,17 +3017,41 @@ fn sharedInterDim(mc: *const model_config.ModelConfig) u32 {
         ngram_opt: ?*engram_mod.NgramHashState,
         capture_dspark_taps: bool,
     ) !u32 {
+        return self.forwardStepWithPrefetch(kv, tokens, start_pos, ngram_opt, capture_dspark_taps, null);
+    }
+
+    pub fn forwardStepWithPrefetch(
+        self: *Runner,
+        kv: *KvState,
+        tokens: []const u32,
+        start_pos: u32,
+        ngram_opt: ?*engram_mod.NgramHashState,
+        capture_dspark_taps: bool,
+        next_prefetch: ?EngramPrefetchHint,
+    ) !u32 {
         if (tokens.len == 0 or tokens.len > self.rcfg.max_chunk) return error.InvalidArgs;
         const graph_taps = (self.dspark_taps_va != 0);
-        const can_async_engram = (tokens.len >= 64 and !self.w.has_offloaded_moe and !self.prof_phases and !self.rcfg.allow_no_engram and self.w.engram != null);
-        var async_st: AsyncEngramState = undefined;
+        const use_graph = (!self.prof_phases and !self.w.has_offloaded_moe and tokens.len == 1 and start_pos >= 2 and capture_dspark_taps == graph_taps);
+        const can_async_engram = (!self.w.has_offloaded_moe and !self.prof_phases and !self.rcfg.allow_no_engram and self.w.engram != null and (tokens.len >= 64 or use_graph));
+        var active_buf: u1 = 0;
         var has_async = false;
-        defer if (has_async) async_st.join();
+        var async_ptr: ?*AsyncEngramState = null;
+        defer if (has_async) if (async_ptr) |ap| ap.join();
+
         const t_eng = std.Io.Timestamp.now(self.io, .awake);
-        if (can_async_engram) {
-            has_async = try self.startEngramAsync(tokens, start_pos, ngram_opt, &async_st);
+        if (!use_graph and self.prefetch_eng.matches(kv.window_va, start_pos, tokens)) {
+            active_buf = self.prefetch_eng.buf_idx;
+            self.prefetch_eng.active = false;
+            has_async = true;
+            async_ptr = &self.engram_async_slots[active_buf];
         } else {
-            try self.prepareEngram(tokens, start_pos, ngram_opt);
+            self.cancelPrefetchEngram();
+            if (can_async_engram) {
+                has_async = try self.startEngramAsync(tokens, start_pos, ngram_opt, 0, &self.engram_async_slots[0]);
+                if (has_async) async_ptr = &self.engram_async_slots[0];
+            } else {
+                try self.prepareEngram(tokens, start_pos, ngram_opt);
+            }
         }
         if (self.prof_phases and (tokens.len == 1 or tokens.len >= 256)) {
             const eng_ms = @as(f64, @floatFromInt(t_eng.durationTo(std.Io.Timestamp.now(self.io, .awake)).nanoseconds)) / 1.0e6;
@@ -2853,26 +3059,38 @@ fn sharedInterDim(mc: *const model_config.ModelConfig) u32 {
         }
         try self.scratch_arena.copyIn(self.device, self.ids_s, std.mem.sliceAsBytes(tokens));
 
-        if (!self.prof_phases and !self.w.has_offloaded_moe and tokens.len == 1 and start_pos >= 2 and capture_dspark_taps == graph_taps) {
+        if (use_graph) {
             const gs = self.getOrInitKvGraphSet(kv);
             const dg = &gs.parity[start_pos & 1];
-            if (dg.graph == null) {
-                dg.graph = try aql_graph.AqlGraph.init(self.allocator, self.device, 0, 512 * 1024);
-                try self.device.beginGraphCapture(self.q, &(dg.graph.?));
-                errdefer _ = self.device.endGraphCapture(self.q) catch {};
-                try self.runForwardImpl(kv, tokens, start_pos, &dg.patches, &dg.graph, graph_taps, false, false, null);
+            if (dg.seg_count == 0) {
+                const seg0_bytes: usize = if (has_async) 256 * 1024 else 512 * 1024;
+                dg.segs[0] = try aql_graph.AqlGraph.init(self.allocator, self.device, 0, seg0_bytes);
+                try self.device.beginGraphCapture(self.q, &(dg.segs[0].?));
+                errdefer {
+                    _ = self.device.endGraphCapture(self.q) catch {};
+                    dg.deinit(self.allocator);
+                }
+                try self.runForwardImpl(kv, tokens, start_pos, dg, graph_taps, false, false, 0, null);
                 try self.device.endGraphCapture(self.q);
             } else {
                 patchDecodeGraph(dg, kv, start_pos, &self.w.mc);
             }
-            try self.device.replayGraph(self.q, &(dg.graph.?), self.sig);
-            try self.device.waitSignal(self.q, self.sig, 60_000_000_000);
+            try self.replaySegmentedGraph(dg, async_ptr);
+            if (has_async) {
+                if (async_ptr) |ap| ap.join();
+                has_async = false;
+            }
         } else {
-            const no_graph: ?aql_graph.AqlGraph = null;
-            try self.runForwardImpl(kv, tokens, start_pos, null, &no_graph, capture_dspark_taps, false, false, if (has_async) &async_st else null);
+            try self.runForwardImpl(kv, tokens, start_pos, null, capture_dspark_taps, false, false, active_buf, async_ptr);
+            if (has_async) {
+                if (async_ptr) |ap| ap.join();
+                has_async = false;
+            }
             try self.device.submitBarrier(self.q, &.{}, self.sig);
+            if (next_prefetch) |np| {
+                try self.startPrefetchEngram(kv, np, active_buf ^ 1);
+            }
             try self.device.waitSignal(self.q, self.sig, 60_000_000_000);
-            if (has_async) async_st.join();
         }
 
         var next_tok: u32 = 0;
@@ -2898,27 +3116,43 @@ fn sharedInterDim(mc: *const model_config.ModelConfig) u32 {
         if (out_logits_rows) |lr| {
             if (lr.len != tokens.len * self.w.mc.vocab_size) return error.LengthMismatch;
         }
+        self.cancelPrefetchEngram();
+        const use_graph = (!self.prof_phases and !self.w.has_offloaded_moe and start_pos >= 2 and tokens.len <= mtp_mod.MAX_DRAFT_BLOCK + 1 and tokens.len <= kv.window_cap);
+        var has_async = false;
+        var async_ptr: ?*AsyncEngramState = null;
+        defer if (has_async) if (async_ptr) |ap| ap.join();
+        if (use_graph and !self.rcfg.allow_no_engram and self.w.engram != null) {
+            has_async = try self.startEngramAsync(tokens, start_pos, ngram_opt, 0, &self.engram_async_slots[0]);
+            if (has_async) async_ptr = &self.engram_async_slots[0];
+        } else {
+            try self.prepareEngram(tokens, start_pos, ngram_opt);
+        }
         try self.saveVerifyBackup(kv, start_pos, @intCast(tokens.len));
-        try self.prepareEngram(tokens, start_pos, ngram_opt);
         try self.scratch_arena.copyIn(self.device, self.ids_s, std.mem.sliceAsBytes(tokens));
         const graph_taps = (self.dspark_taps_va != 0);
-        if (!self.w.has_offloaded_moe and start_pos >= 2 and tokens.len <= mtp_mod.MAX_DRAFT_BLOCK + 1 and tokens.len <= kv.window_cap) {
+        if (use_graph) {
             const vgs = self.getOrInitKvVerifyGraphSet(kv);
             const dg = &vgs.by_m[tokens.len][start_pos & 1];
-            if (dg.graph == null) {
-                dg.graph = try aql_graph.AqlGraph.init(self.allocator, self.device, 0, 512 * 1024);
-                try self.device.beginGraphCapture(self.q, &(dg.graph.?));
-                errdefer _ = self.device.endGraphCapture(self.q) catch {};
-                try self.runForwardImpl(kv, tokens, start_pos, &dg.patches, &dg.graph, graph_taps, true, true, null);
+            if (dg.seg_count == 0) {
+                const seg0_bytes: usize = if (has_async) 256 * 1024 else 512 * 1024;
+                dg.segs[0] = try aql_graph.AqlGraph.init(self.allocator, self.device, 0, seg0_bytes);
+                try self.device.beginGraphCapture(self.q, &(dg.segs[0].?));
+                errdefer {
+                    _ = self.device.endGraphCapture(self.q) catch {};
+                    dg.deinit(self.allocator);
+                }
+                try self.runForwardImpl(kv, tokens, start_pos, dg, graph_taps, true, true, 0, null);
                 try self.device.endGraphCapture(self.q);
             } else {
                 patchDecodeGraph(dg, kv, start_pos, &self.w.mc);
             }
-            try self.device.replayGraph(self.q, &(dg.graph.?), self.sig);
-            try self.device.waitSignal(self.q, self.sig, 60_000_000_000);
+            try self.replaySegmentedGraph(dg, async_ptr);
+            if (has_async) {
+                if (async_ptr) |ap| ap.join();
+                has_async = false;
+            }
         } else {
-            const no_graph: ?aql_graph.AqlGraph = null;
-            try self.runForwardImpl(kv, tokens, start_pos, null, &no_graph, graph_taps, true, true, null);
+            try self.runForwardImpl(kv, tokens, start_pos, null, graph_taps, true, true, 0, null);
             try self.device.submitBarrier(self.q, &.{}, self.sig);
             try self.device.waitSignal(self.q, self.sig, 60_000_000_000);
         }
@@ -3007,9 +3241,15 @@ test "deepseek41 DecodeParityGraph deinit resets graph and patches for slot reus
     var pg = DecodeParityGraph{};
     try pg.patches.append(allocator, .{ .ka_off = 4, .kind = .rope_pos });
     pg.deinit(allocator);
-    try std.testing.expect(pg.graph == null);
+    try std.testing.expect(pg.segs[0] == null);
+    try std.testing.expectEqual(@as(u8, 0), pg.seg_count);
+    try std.testing.expectEqualSlices(u32, &.{ 0, 0, 0 }, &pg.seg_slot_masks);
     try std.testing.expectEqual(@as(usize, 0), pg.patches.items.len);
-    try pg.patches.append(allocator, .{ .ka_off = 8, .kind = .idx_score_nax, .m_tokens = 6 });
+    try pg.patches.append(allocator, .{ .ka_off = 8, .kind = .idx_score_nax, .m_tokens = 6, .seg_idx = 2 });
     pg.deinit(allocator);
     try std.testing.expectEqual(@as(usize, 0), pg.patches.items.len);
+    const pf = PrefetchEngramState{ .active = true, .kv_window_va = 0x1000, .start_pos = 4096, .m_tokens = 3, .first_tok = 11, .last_tok = 33, .buf_idx = 1 };
+    try std.testing.expect(pf.matches(0x1000, 4096, &.{ 11, 22, 33 }));
+    try std.testing.expect(!pf.matches(0x2000, 4096, &.{ 11, 22, 33 }));
+    try std.testing.expect(!pf.matches(0x1000, 4096, &.{ 11, 22, 99 }));
 }

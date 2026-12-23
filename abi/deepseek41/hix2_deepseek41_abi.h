@@ -370,6 +370,35 @@ struct Hix2Ds41DsparkMarkovArgs {
     uint32_t pad0;
 };
 
+struct Hix2Ds41DsparkMarkovStepArgs {
+    uint64_t markov_embed_va; /* uint16_t[vocab, rank] bf16/f16 */
+    uint64_t markov_head_va;  /* uint16_t[vocab, rank] bf16/f16 */
+    uint64_t logits_va;       /* float[vocab] updated in-place (+= bias) */
+    uint64_t out_embed_va;    /* float[rank] or f16[rank] for confidence head */
+    uint64_t tok_ids_va;      /* uint32_t[...] indirect token ids */
+    uint32_t tok_idx;         /* index into tok_ids_va */
+    uint32_t vocab;
+    uint32_t rank;            /* 256 */
+    uint32_t w_is_bf16;
+    uint32_t out_embed_f16;
+    uint32_t pad0;
+};
+
+struct Hix2Ds41Mxfp8WoAArgs {
+    uint64_t a_va;            /* uint16_t[m_tokens, o_groups * group_k] f16 */
+    uint64_t b_q_va;          /* uint8_t[o_groups, ...] E4M3 */
+    uint64_t b_scale_va;      /* uint8_t/uint16_t[o_groups, ...] */
+    uint64_t c_va;            /* uint16_t[m_tokens, o_groups * group_n] f16 */
+    uint32_t m_tokens;
+    uint32_t o_groups;
+    uint32_t group_n;
+    uint32_t group_k;
+    uint32_t q_stride;
+    uint32_t sc_stride;
+    uint32_t scale_mode;
+    uint32_t layout_flags;
+};
+
 struct Hix2Ds41DsparkConfidenceArgs {
     uint64_t hidden_va;       /* uint16_t[block_size, hidden] f16 */
     uint64_t markov_embed_va; /* uint16_t[block_size, rank] f16 */
@@ -519,6 +548,8 @@ static_assert(sizeof(struct Hix2Ds41SafeScaleF32ToF16Args) == 32, "Hix2Ds41SafeS
 static_assert(sizeof(struct Hix2Ds41DsparkKvCommitArgs) == 32, "Hix2Ds41DsparkKvCommitArgs size");
 static_assert(sizeof(struct Hix2Ds41DsparkSparseAttnArgs) == 64, "Hix2Ds41DsparkSparseAttnArgs size");
 static_assert(sizeof(struct Hix2Ds41DsparkMarkovArgs) == 56, "Hix2Ds41DsparkMarkovArgs size");
+static_assert(sizeof(struct Hix2Ds41DsparkMarkovStepArgs) == 64, "Hix2Ds41DsparkMarkovStepArgs size");
+static_assert(sizeof(struct Hix2Ds41Mxfp8WoAArgs) == 64, "Hix2Ds41Mxfp8WoAArgs size");
 static_assert(sizeof(struct Hix2Ds41DsparkConfidenceArgs) == 48, "Hix2Ds41DsparkConfidenceArgs size");
 static_assert(sizeof(struct Hix2Ds41MxfpMoeSortArgs) == 56, "Hix2Ds41MxfpMoeSortArgs size");
 static_assert(sizeof(struct Hix2Ds41RemapI32Args) == 24, "Hix2Ds41RemapI32Args size");

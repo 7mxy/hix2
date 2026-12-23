@@ -343,6 +343,7 @@ pub fn runTestDeepSeekEngramMtp(
     for ([_]struct { nh: usize, wc: usize, mp: usize }{
         .{ .nh = 4, .wc = 16, .mp = 11 },
         .{ .nh = 64, .wc = 128, .mp = 4 },
+        .{ .nh = 64, .wc = 128, .mp = 140 },
     }) |sp| {
         const n_heads: usize = sp.nh;
         const block_size: usize = 5;
@@ -400,7 +401,8 @@ pub fn runTestDeepSeekEngramMtp(
         try arena.copyOut(device, std.mem.sliceAsBytes(got), out_s);
 
         var max_err: f64 = 0.0;
-        const win_cnt = main_pos + 1;
+        const win_cnt = @min(main_pos + 1, win_cap);
+        const base_pos = (main_pos + 1) - win_cnt;
         const tot_keys = win_cnt + block_size;
         const scores_f64 = try allocator.alloc(f64, tot_keys);
         defer allocator.free(scores_f64);
@@ -409,7 +411,7 @@ pub fn runTestDeepSeekEngramMtp(
                 const qp = q_h[(bi * n_heads + hi) * hd ..][0..hd];
                 var mx: f64 = @floatCast(sinks[hi]);
                 for (0..tot_keys) |ki| {
-                    const kp = if (ki < win_cnt) main_kv[ki * hd ..][0..hd] else draft_kv[(ki - win_cnt) * hd ..][0..hd];
+                    const kp = if (ki < win_cnt) main_kv[(base_pos + ki) * hd ..][0..hd] else draft_kv[(ki - win_cnt) * hd ..][0..hd];
                     var dot: f64 = 0.0;
                     for (0..hd) |d| dot += f16BitsToF64(qp[d]) * f16BitsToF64(kp[d]);
                     scores_f64[ki] = dot * @as(f64, scale);
@@ -420,7 +422,7 @@ pub fn runTestDeepSeekEngramMtp(
                 for (0..hd) |d| {
                     var acc: f64 = 0.0;
                     for (0..tot_keys) |ki| {
-                        const kp = if (ki < win_cnt) main_kv[ki * hd ..][0..hd] else draft_kv[(ki - win_cnt) * hd ..][0..hd];
+                        const kp = if (ki < win_cnt) main_kv[(base_pos + ki) * hd ..][0..hd] else draft_kv[(ki - win_cnt) * hd ..][0..hd];
                         acc += @exp(scores_f64[ki] - mx) * f16BitsToF64(kp[d]);
                     }
                     const ref = acc / denom;
@@ -433,6 +435,36 @@ pub fn runTestDeepSeekEngramMtp(
         }
         if (!(max_err < 1e-2)) return error.ParityMismatch;
         try out.print("  [5/8] dspark_kv_commit + sparse_attn (nh={d},mp={d}) PASS (max_err={e:.2})\n", .{ n_heads, main_pos, max_err });
+
+        if (mk.sparse_attn_mqa) |mqa_k| {
+            try arena.zeroSlice(allocator, device, out_s);
+            try submitAndSync(device, q, sig, mqa_k, .{ (@as(u32, @intCast(n_heads)) + 7) / 8, block_size, 1 }, .{ 256, 1, 1 }, abi.Hix2Ds41DsparkSparseAttnArgs{
+                .q_va = q_s.va,
+                .window_va = win_s.va,
+                .draft_kv_va = dkv_s.va,
+                .sink_va = sink_s.va,
+                .out_va = out_s.va,
+                .block_size = block_size,
+                .start_pos = @intCast(main_pos),
+                .n_heads = @intCast(n_heads),
+                .head_dim = hd,
+                .window_cap = @intCast(win_cap),
+                .scale = scale,
+            });
+            const got_mqa = try allocator.alloc(u16, block_size * n_heads * hd);
+            defer allocator.free(got_mqa);
+            try arena.copyOut(device, std.mem.sliceAsBytes(got_mqa), out_s);
+            var mqa_err: f64 = 0.0;
+            for (got, got_mqa) |rv, gv| {
+                const rf = f16BitsToF64(rv);
+                const gf = f16BitsToF64(gv);
+                if (!std.math.isFinite(rf) or !std.math.isFinite(gf)) return error.ParityMismatch;
+                const diff = @abs(rf - gf);
+                if (diff > mqa_err) mqa_err = diff;
+            }
+            if (!(mqa_err < 1e-3)) return error.ParityMismatch;
+            try out.print("  [5b/8] dspark_sparse_attn_mqa (nh={d},mp={d}) PASS (max_err={e:.2})\n", .{ n_heads, main_pos, mqa_err });
+        }
     }
 
     // 6. DSpark markov_bias (BF16)
@@ -498,6 +530,68 @@ pub fn runTestDeepSeekEngramMtp(
         }
         if (!(max_err < 1e-4)) return error.ParityMismatch;
         try out.print("  [6/8] dspark_markov_bias PASS (max_err={e:.2})\n", .{max_err});
+
+        if (mk.markov_bias_step) |step_k| {
+            const svocab: usize = 64;
+            const srank: usize = 256;
+            const stoks = [_]u32{ 3, 27 };
+            const semb_bf = try allocator.alloc(u16, svocab * srank);
+            defer allocator.free(semb_bf);
+            const shd_bf = try allocator.alloc(u16, svocab * srank);
+            defer allocator.free(shd_bf);
+            const semb_f64 = try allocator.alloc(f64, svocab * srank);
+            defer allocator.free(semb_f64);
+            const shd_f64 = try allocator.alloc(f64, svocab * srank);
+            defer allocator.free(shd_f64);
+            const slog_in = try allocator.alloc(f32, svocab);
+            defer allocator.free(slog_in);
+            const slog_f64 = try allocator.alloc(f64, svocab);
+            defer allocator.free(slog_f64);
+            for (semb_bf, 0..) |*p, i| {
+                p.* = f32ToBf16Bits(@as(f32, @floatFromInt(@as(i32, @intCast(i % 13)) - 6)) * 0.08);
+                semb_f64[i] = bf16BitsToF64(p.*);
+            }
+            for (shd_bf, 0..) |*p, i| {
+                p.* = f32ToBf16Bits(@as(f32, @floatFromInt(@as(i32, @intCast(i % 11)) - 5)) * 0.11);
+                shd_f64[i] = bf16BitsToF64(p.*);
+            }
+            for (slog_in, 0..) |*p, i| {
+                p.* = @as(f32, @floatFromInt(i)) * 0.2 - 3.0;
+                slog_f64[i] = p.*;
+            }
+            const se_s = try arena.allocUpload(device, std.mem.sliceAsBytes(semb_bf), 256);
+            const sh_s = try arena.allocUpload(device, std.mem.sliceAsBytes(shd_bf), 256);
+            const sl_s = try arena.allocUpload(device, std.mem.sliceAsBytes(slog_in), 256);
+            const st_s = try arena.allocUpload(device, std.mem.sliceAsBytes(&stoks), 64);
+            const soe_s = try arena.alloc(srank * 2, 256);
+            try submitAndSync(device, q, sig, step_k, .{ (svocab + 15) / 16, 1, 1 }, .{ 128, 1, 1 }, abi.Hix2Ds41DsparkMarkovStepArgs{
+                .markov_embed_va = se_s.va,
+                .markov_head_va = sh_s.va,
+                .logits_va = sl_s.va,
+                .out_embed_va = soe_s.va,
+                .tok_ids_va = st_s.va,
+                .tok_idx = 1,
+                .vocab = svocab,
+                .rank = srank,
+                .w_is_bf16 = 1,
+                .out_embed_f16 = 1,
+            });
+            const sref_e = try allocator.alloc(f64, srank);
+            defer allocator.free(sref_e);
+            mtp_mod.dsparkMarkovLogitBiasF64(semb_f64, shd_f64, stoks[1], svocab, srank, slog_f64, sref_e);
+            const sgot = try allocator.alloc(f32, svocab);
+            defer allocator.free(sgot);
+            try arena.copyOut(device, std.mem.sliceAsBytes(sgot), sl_s);
+            var serr: f64 = 0.0;
+            for (sgot, slog_f64) |g, r| {
+                const gf: f64 = g;
+                if (!std.math.isFinite(gf) or !std.math.isFinite(r)) return error.ParityMismatch;
+                const diff = @abs(gf - r);
+                if (diff > serr) serr = diff;
+            }
+            if (!(serr < 1e-3)) return error.ParityMismatch;
+            try out.print("  [6b/8] dspark_markov_bias_step PASS (max_err={e:.2})\n", .{serr});
+        }
     }
 
     // 7. DSpark confidence head (BF16 weights)
@@ -785,6 +879,133 @@ pub fn runTestDeepSeekEngramMtp(
         const diff0 = @abs(f16BitsToF64(got[0]) - 16384.0);
         if (!(diff0 < 16.0)) return error.ParityMismatch;
         try out.print("  [9/9] f32_res_safe_scale PASS (row0_d0={d:.1})\n", .{f16BitsToF64(got[0])});
+    }
+
+    // 10. Wave 5C batched m<=8 MXFP8, MXFP4, and contiguous 8-group wo_a parity
+    if (mk.mxfp8_gemv_m8 != null and mk.mxfp4_gemv_m8 != null and mk.mxfp8_wo_a_gemv != null) {
+        const bm: usize = 5;
+        const bn: usize = 64;
+        const bk: usize = 128;
+        const a_h = try allocator.alloc(u16, bm * bk);
+        defer allocator.free(a_h);
+        for (a_h, 0..) |*p, i| p.* = f32ToF16Bits(@as(f32, @floatFromInt(@as(i32, @intCast(i % 13)) - 6)) * 0.15);
+        const w8_q = try allocator.alloc(u8, bn * bk);
+        defer allocator.free(w8_q);
+        for (w8_q, 0..) |*p, i| p.* = @intCast(((i * 17 + 5) % 90) | (if ((i & 1) != 0) @as(usize, 0x80) else 0));
+        const w8_sc = try allocator.alloc(u8, bn * (bk / 32));
+        defer allocator.free(w8_sc);
+        for (w8_sc, 0..) |*p, i| p.* = @intCast(125 + (i % 5));
+        const w4_q = try allocator.alloc(u8, bn * (bk / 2));
+        defer allocator.free(w4_q);
+        for (w4_q, 0..) |*p, i| p.* = encodeE2M1Nib(i * 3) | (encodeE2M1Nib(i * 5 + 2) << 4);
+
+        const a_s = try arena.allocUpload(device, std.mem.sliceAsBytes(a_h), 256);
+        const w8q_s = try arena.allocUpload(device, w8_q, 256);
+        const w8s_s = try arena.allocUpload(device, w8_sc, 256);
+        const w4q_s = try arena.allocUpload(device, w4_q, 256);
+        const out_ref = try arena.alloc(bm * bn * 2, 256);
+        const out_got = try arena.alloc(bm * bn * 2, 256);
+        const ref_h = try allocator.alloc(u16, bm * bn);
+        defer allocator.free(ref_h);
+        const got_h = try allocator.alloc(u16, bm * bn);
+        defer allocator.free(got_h);
+
+        var a8 = abi.Hix2Mxfp8GemmArgs{
+            .a_va = a_s.va,
+            .a_scale_va = 0,
+            .b_q_va = w8q_s.va,
+            .b_scale_va = w8s_s.va,
+            .c_va = out_ref.va,
+            .m_tokens = bm,
+            .n_rows = bn,
+            .k_cols = bk,
+            .ldc = bn,
+            .group_size = 32,
+            .scale_mode = abi.HIX2_MXFP_SCALE_UE8M0_32,
+            .a_scale_k_groups = 0,
+            .out_f32 = 0,
+            .use_slc = 0,
+            .layout_flags = abi.HIX2_MXFP_LAYOUT_N_MAJOR,
+        };
+        try submitAndSync(device, q, sig, mk.mxfp8_gemv, .{ (bn + 1) / 2, bm, 1 }, .{ 64, 1, 1 }, a8);
+        a8.c_va = out_got.va;
+        try submitAndSync(device, q, sig, mk.mxfp8_gemv_m8.?, .{ (bn + 3) / 4, 1, 1 }, .{ 128, 1, 1 }, a8);
+        try arena.copyOut(device, std.mem.sliceAsBytes(ref_h), out_ref);
+        try arena.copyOut(device, std.mem.sliceAsBytes(got_h), out_got);
+        var e8: f64 = 0.0;
+        for (ref_h, got_h) |r, g| e8 = @max(e8, @abs(f16BitsToF64(r) - f16BitsToF64(g)));
+        if (!(e8 < 1e-3)) {
+            try out.print("  [10/10] FAIL e8={e:.2}\n", .{e8});
+            return error.ParityMismatch;
+        }
+
+        var a4 = abi.Hix2Mxfp4GemmArgs{
+            .a_va = a_s.va,
+            .a_scale_va = 0,
+            .b_q_va = w4q_s.va,
+            .b_scale_va = w8s_s.va,
+            .c_va = out_ref.va,
+            .m_tokens = bm,
+            .n_rows = bn,
+            .k_cols = bk,
+            .ldc = bn,
+            .out_f32 = 0,
+            .use_slc = 0,
+            .layout_flags = abi.HIX2_MXFP_LAYOUT_N_MAJOR,
+            .split_k = 0,
+        };
+        try submitAndSync(device, q, sig, mk.mxfp4_gemv, .{ (bn + 1) / 2, bm, 1 }, .{ 64, 1, 1 }, a4);
+        a4.c_va = out_got.va;
+        try submitAndSync(device, q, sig, mk.mxfp4_gemv_m8.?, .{ (bn + 3) / 4, 1, 1 }, .{ 128, 1, 1 }, a4);
+        try arena.copyOut(device, std.mem.sliceAsBytes(ref_h), out_ref);
+        try arena.copyOut(device, std.mem.sliceAsBytes(got_h), out_got);
+        var e4: f64 = 0.0;
+        for (ref_h, got_h) |r, g| e4 = @max(e4, @abs(f16BitsToF64(r) - f16BitsToF64(g)));
+        if (!(e4 < 1e-3)) {
+            try out.print("  [10/10] FAIL e4={e:.2}\n", .{e4});
+            return error.ParityMismatch;
+        }
+
+        // Batched 4-group wo_a (group_k=32, group_n=16 => total_k=128, total_n=64)
+        const og: usize = 4;
+        const gn: usize = 16;
+        const gk: usize = 32;
+        const woa_a = abi.Hix2Ds41Mxfp8WoAArgs{
+            .a_va = a_s.va,
+            .b_q_va = w8q_s.va,
+            .b_scale_va = w8s_s.va,
+            .c_va = out_got.va,
+            .m_tokens = bm,
+            .o_groups = og,
+            .group_n = gn,
+            .group_k = gk,
+            .q_stride = gn * gk,
+            .sc_stride = gn * (gk / 32),
+            .scale_mode = abi.HIX2_MXFP_SCALE_UE8M0_32,
+            .layout_flags = abi.HIX2_MXFP_LAYOUT_N_MAJOR,
+        };
+        try submitAndSync(device, q, sig, mk.mxfp8_wo_a_gemv.?, .{ (gn + 3) / 4, og, 1 }, .{ 128, 1, 1 }, woa_a);
+        try arena.copyOut(device, std.mem.sliceAsBytes(got_h), out_got);
+        var ew: f64 = 0.0;
+        for (0..bm) |mi| {
+            for (0..og) |gi| {
+                for (0..gn) |ni| {
+                    const sc_val: f64 = @floatCast(mxfp.ue8m0OcpToF32(w8_sc[gi * gn + ni]));
+                    var acc: f64 = 0.0;
+                    for (0..gk) |ki| {
+                        const qb = w8_q[gi * gn * gk + ni * gk + ki];
+                        acc += f16BitsToF64(a_h[mi * bk + gi * gk + ki]) * (@as(f64, mxfp.fp8E4m3ToF32(qb)) * sc_val);
+                    }
+                    const diff = @abs(f16BitsToF64(got_h[mi * bn + gi * gn + ni]) - acc);
+                    ew = @max(ew, diff);
+                    if (!(diff <= @max(1e-2, @abs(acc) * 2e-3))) {
+                        try out.print("  [10/10] FAIL ew={e:.2} acc={e:.2}\n", .{ diff, acc });
+                        return error.ParityMismatch;
+                    }
+                }
+            }
+        }
+        try out.print("  [10/10] w5c mxfp8_m8/mxfp4_m8/wo_a_gemv PASS (e8={e:.2}, e4={e:.2}, ewoa={e:.2})\n", .{ e8, e4, ew });
     }
 
     try out.print("[deepseek-engram-mtp] ALL PARITY GATES PASSED\n", .{});

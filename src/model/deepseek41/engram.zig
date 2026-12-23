@@ -850,7 +850,8 @@ const LayerNvmeTable = struct {
         };
         if (pool_opt) |pool| {
             if (n_misses >= 2) {
-                pool.parallelFor(n_misses, 1, &wctx, struct {
+                const grain: usize = if (n_misses >= 256) @max(@as(usize, 1), n_misses / 128) else 1;
+                pool.parallelFor(n_misses, grain, &wctx, struct {
                     fn work(ctx: *WorkerCtx, s: usize, e: usize) void {
                         ctx.run(s, e);
                     }

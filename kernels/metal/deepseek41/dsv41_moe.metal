@@ -379,9 +379,47 @@ kernel void hix2_ds41_dense_bf16_gemv(
     constant Hix2Ds41Bf16GemvArgs& a [[buffer(0)]],
     uint3 gid [[threadgroup_position_in_grid]],
     uint3 lid [[thread_position_in_threadgroup]]) {
-    const uint32_t wave = lid.x >> 5;
-    const uint32_t lane = lid.x & 31u;
+    const uint32_t tid = lid.x;
+    const uint32_t wave = tid >> 5;
+    const uint32_t lane = tid & 31u;
     const uint32_t n = gid.x * 4u + wave;
+
+    if (a.pad0 == 1u && a.m_tokens <= 8u && (a.k_cols & 7u) == 0u &&
+        ((reinterpret_cast<uint64_t>(a.w_va) & 15ull) == 0ull) &&
+        ((reinterpret_cast<uint64_t>(a.x_va) & 15ull) == 0ull)) {
+        if (n >= a.n_rows) return;
+        const uint32_t m_lim = a.m_tokens;
+        device const uint16_t* w = reinterpret_cast<device const uint16_t*>(a.w_va) + uint64_t(n) * a.k_cols;
+        device const uint16_t* x_base = reinterpret_cast<device const uint16_t*>(a.x_va);
+        float acc[8] = { 0.0f, 0.0f, 0.0f, 0.0f, 0.0f, 0.0f, 0.0f, 0.0f };
+        for (uint32_t k = lane * 8u; k < a.k_cols; k += 256u) {
+            const uint4 w4 = *reinterpret_cast<device const uint4*>(w + k);
+            float4 w_lo, w_hi;
+            if (a.w_is_bf16 != 0u) {
+                w_lo = as_type<float4>(uint4((w4.x & 0xFFFFu) << 16, (w4.x >> 16) << 16, (w4.y & 0xFFFFu) << 16, (w4.y >> 16) << 16));
+                w_hi = as_type<float4>(uint4((w4.z & 0xFFFFu) << 16, (w4.z >> 16) << 16, (w4.w & 0xFFFFu) << 16, (w4.w >> 16) << 16));
+            } else {
+                w_lo = float4(as_type<half4>(uint2(w4.x, w4.y)));
+                w_hi = float4(as_type<half4>(uint2(w4.z, w4.w)));
+            }
+            for (uint32_t m = 0u; m < m_lim; ++m) {
+                const uint4 x4 = *reinterpret_cast<device const uint4*>(x_base + uint64_t(m) * a.k_cols + k);
+                const float4 x_lo = float4(as_type<half4>(uint2(x4.x, x4.y)));
+                const float4 x_hi = float4(as_type<half4>(uint2(x4.z, x4.w)));
+                acc[m] += dot(w_lo, x_lo) + dot(w_hi, x_hi);
+            }
+        }
+        for (uint32_t m = 0u; m < m_lim; ++m) {
+            const float s = simd_sum(acc[m]);
+            if (lane == 0u) {
+                const uint64_t o = uint64_t(m) * a.n_rows + n;
+                if (a.out_f32 != 0u) reinterpret_cast<device float*>(a.out_va)[o] = s;
+                else reinterpret_cast<device uint16_t*>(a.out_va)[o] = hix2_f2h_bits(s);
+            }
+        }
+        return;
+    }
+
     if (n >= a.n_rows) return;
     device const uint16_t* w = reinterpret_cast<device const uint16_t*>(a.w_va) + uint64_t(n) * a.k_cols;
 

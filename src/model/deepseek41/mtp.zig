@@ -8,6 +8,7 @@ const std = @import("std");
 const abi = @import("abi");
 const util = @import("util");
 const hal = @import("../../hal/hal.zig");
+const aql_graph = @import("../../hal/aql_graph.zig");
 const arena_mod = @import("../../mem/arena.zig");
 const st_dir_mod = @import("../../loader/safetensors_dir.zig");
 const st = @import("../../loader/safetensors.zig");
@@ -755,19 +756,24 @@ pub const MtpKvState = struct {
 
 pub const MtpKernels = struct {
     mxfp8_gemv: hal.KernelDesc,
+    mxfp8_gemv_m8: ?hal.KernelDesc,
     mxfp8_gemm: hal.KernelDesc,
     mxfp8_gemm_64: ?hal.KernelDesc,
     mxfp4_gemv: hal.KernelDesc,
+    mxfp4_gemv_m8: ?hal.KernelDesc,
     mxfp4_gemm: hal.KernelDesc,
     mxfp4_gemm_64: ?hal.KernelDesc,
     mxfp4_moe_gemv: hal.KernelDesc,
     mxfp4_moe_gemm: hal.KernelDesc,
     mxfp8_moe_gemv: hal.KernelDesc,
     mxfp8_moe_gemm: hal.KernelDesc,
+    mxfp8_wo_a_gemv: ?hal.KernelDesc,
     concat_taps: hal.KernelDesc,
     kv_commit: hal.KernelDesc,
     sparse_attn: hal.KernelDesc,
+    sparse_attn_mqa: ?hal.KernelDesc,
     markov_bias: hal.KernelDesc,
+    markov_bias_step: ?hal.KernelDesc,
     confidence: hal.KernelDesc,
     mxfp_moe_sort: hal.KernelDesc,
     safe_scale_f32_to_f16: hal.KernelDesc,
@@ -777,19 +783,24 @@ pub const MtpKernels = struct {
         const em_mod = try device.loadHsacoFile(allocator, io, 0, hsaco_dir, "dsv41_engram_mtp.hsaco");
         return .{
             .mxfp8_gemv = try device.getKernel(mxfp_mod, "hix2_mxfp8_w8a16_gemv"),
+            .mxfp8_gemv_m8 = device.getKernel(mxfp_mod, "hix2_mxfp8_w8a16_gemv_m8") catch null,
             .mxfp8_gemm = try device.getKernel(mxfp_mod, "hix2_mxfp8_w8a16_gemm"),
             .mxfp8_gemm_64 = device.getKernel(mxfp_mod, "hix2_mxfp8_w8a16_gemm_64x64") catch null,
             .mxfp4_gemv = try device.getKernel(mxfp_mod, "hix2_mxfp4_gemv_f16"),
+            .mxfp4_gemv_m8 = device.getKernel(mxfp_mod, "hix2_mxfp4_gemv_f16_m8") catch null,
             .mxfp4_gemm = try device.getKernel(mxfp_mod, "hix2_mxfp4_gemm_f16"),
             .mxfp4_gemm_64 = device.getKernel(mxfp_mod, "hix2_mxfp4_gemm_64x64") catch null,
             .mxfp4_moe_gemv = try device.getKernel(mxfp_mod, "hix2_mxfp4_moe_gemv_f16"),
             .mxfp4_moe_gemm = try device.getKernel(mxfp_mod, "hix2_mxfp4_moe_gemm_f16"),
             .mxfp8_moe_gemv = try device.getKernel(mxfp_mod, "hix2_mxfp8_moe_w8a16_gemv"),
             .mxfp8_moe_gemm = try device.getKernel(mxfp_mod, "hix2_mxfp8_moe_w8a16_gemm"),
+            .mxfp8_wo_a_gemv = device.getKernel(mxfp_mod, "hix2_mxfp8_wo_a_gemv") catch null,
             .concat_taps = try device.getKernel(em_mod, "hix2_ds41_dspark_concat_taps"),
             .kv_commit = try device.getKernel(em_mod, "hix2_ds41_dspark_kv_commit"),
             .sparse_attn = try device.getKernel(em_mod, "hix2_ds41_dspark_sparse_attn"),
+            .sparse_attn_mqa = device.getKernel(em_mod, "hix2_ds41_dspark_sparse_attn_mqa") catch null,
             .markov_bias = try device.getKernel(em_mod, "hix2_ds41_dspark_markov_bias"),
+            .markov_bias_step = device.getKernel(em_mod, "hix2_ds41_dspark_markov_bias_step") catch null,
             .confidence = try device.getKernel(em_mod, "hix2_ds41_dspark_confidence"),
             .mxfp_moe_sort = try device.getKernel(em_mod, "hix2_ds41_mxfp_moe_sort"),
             .safe_scale_f32_to_f16 = try device.getKernel(em_mod, "hix2_ds41_safe_scale_f32_to_f16"),
@@ -854,7 +865,9 @@ pub fn launchMxfpMatmul(
             .layout_flags = abi.HIX2_MXFP_LAYOUT_N_MAJOR,
             .split_k = 1,
         };
-        if (m_tokens <= 8) {
+        if (m_tokens > 1 and m_tokens <= 8 and mk.mxfp4_gemv_m8 != null) {
+            try device.submitKernelEx(q, mk.mxfp4_gemv_m8.?, .{ (mat.n_rows + 3) / 4, 1, 1 }, .{ 128, 1, 1 }, 0, std.mem.asBytes(&args), null, .{ .flush_doorbell = false });
+        } else if (m_tokens <= 8) {
             try device.submitKernelEx(q, mk.mxfp4_gemv, .{ (mat.n_rows + 1) / 2, (m_tokens + 3) / 4, 1 }, .{ 64, 1, 1 }, 0, std.mem.asBytes(&args), null, .{ .flush_doorbell = false });
         } else if (m_tokens > 32 and mk.mxfp4_gemm_64 != null) {
             try device.submitKernelEx(q, mk.mxfp4_gemm_64.?, .{ (mat.n_rows + 63) / 64, (m_tokens + 63) / 64, 1 }, .{ 128, 1, 1 }, 0, std.mem.asBytes(&args), null, .{ .flush_doorbell = false });
@@ -883,7 +896,9 @@ pub fn launchMxfpMatmul(
         .use_slc = 0,
         .layout_flags = lflags,
     };
-    if (m_tokens <= 8) {
+    if (m_tokens > 1 and m_tokens <= 8 and mk.mxfp8_gemv_m8 != null) {
+        try device.submitKernelEx(q, mk.mxfp8_gemv_m8.?, .{ (mat.n_rows + 3) / 4, 1, 1 }, .{ 128, 1, 1 }, 0, std.mem.asBytes(&args), null, .{ .flush_doorbell = false });
+    } else if (m_tokens <= 8) {
         try device.submitKernelEx(q, mk.mxfp8_gemv, .{ (mat.n_rows + 1) / 2, (m_tokens + 3) / 4, 1 }, .{ 64, 1, 1 }, 0, std.mem.asBytes(&args), null, .{ .flush_doorbell = false });
     } else if (m_tokens > 32 and mk.mxfp8_gemm_64 != null) {
         try device.submitKernelEx(q, mk.mxfp8_gemm_64.?, .{ (mat.n_rows + 63) / 64, (m_tokens + 63) / 64, 1 }, .{ 128, 1, 1 }, 0, std.mem.asBytes(&args), null, .{ .flush_doorbell = false });
@@ -908,6 +923,12 @@ pub const MtpDraftOutput = struct {
     tokens: [MAX_DRAFT_BLOCK]u32,
     confidences: [MAX_DRAFT_BLOCK]f32,
     len: usize,
+};
+
+pub const DsparkPatch = struct {
+    ka_off: u32,
+    kind: enum(u8) { main_pos, draft_pos, last_main_hidden, window_va },
+    stage: u8 = 0,
 };
 
 pub const MtpRuntime = struct {
@@ -957,6 +978,11 @@ pub const MtpRuntime = struct {
     conf_s: arena_mod.VramSlice,
     next_tok_s: arena_mod.VramSlice,
     logits_row_host: []f32,
+    draft_graph: ?aql_graph.AqlGraph = null,
+    draft_patches: std.ArrayList(DsparkPatch) = .empty,
+    draft_graph_embed_va: u64 = 0,
+    draft_graph_head_va: u64 = 0,
+    draft_graph_b: u32 = 0,
 
     pub fn init(
         allocator: std.mem.Allocator,
@@ -1067,8 +1093,33 @@ pub const MtpRuntime = struct {
     }
 
     pub fn deinit(self: *MtpRuntime) void {
+        if (self.draft_graph) |*g| g.deinit();
+        self.draft_patches.deinit(self.allocator);
         self.allocator.free(self.logits_row_host);
         self.scratch.deinit(self.device);
+    }
+
+    fn recordDraftPatch(self: *MtpRuntime, cap: bool, kind: @FieldType(DsparkPatch, "kind"), stage: u8, field_byte_offset: usize) !void {
+        if (!cap) return;
+        const g = self.draft_graph.?;
+        try self.draft_patches.append(self.allocator, .{
+            .ka_off = g.last_ka_off + @as(u32, @intCast(field_byte_offset)),
+            .kind = kind,
+            .stage = stage,
+        });
+    }
+
+    fn patchDraftGraph(self: *MtpRuntime, m_kv: *const MtpKvState, main_pos: u32, draft_pos: u32) void {
+        const g = &(self.draft_graph.?);
+        const hp = g.kernarg_buf.host_ptr orelse return;
+        for (self.draft_patches.items) |p| {
+            switch (p.kind) {
+                .main_pos => std.mem.writeInt(u32, hp[p.ka_off..][0..4], main_pos, .little),
+                .draft_pos => std.mem.writeInt(u32, hp[p.ka_off..][0..4], draft_pos, .little),
+                .last_main_hidden => std.mem.writeInt(u64, hp[p.ka_off..][0..8], m_kv.last_main_hidden_va, .little),
+                .window_va => std.mem.writeInt(u64, hp[p.ka_off..][0..8], m_kv.window_vas[p.stage], .little),
+            }
+        }
     }
 
     fn sub(self: *const MtpRuntime, kd: hal.KernelDesc, grid: [3]u32, block: [3]u32, args: anytype) !void {
@@ -1192,13 +1243,66 @@ pub const MtpRuntime = struct {
         const main_pos = m_kv.next_main_pos;
         const draft_pos = main_pos + 1;
         const mla_scale: f32 = 1.0 / @sqrt(@as(f32, @floatFromInt(hd)));
+        const greedy = util.sampling.isGreedy(sampling);
+        const can_graph = greedy and out_draft_logits == null and self.mk.markov_bias_step != null and b + 1 <= 16;
 
         var draft_ids: [MAX_DRAFT_BLOCK]u32 = @splat(self.mw.noise_token_id);
         draft_ids[0] = anchor_tok;
         try self.scratch.copyIn(self.device, self.ids_s, std.mem.sliceAsBytes(draft_ids[0..b]));
+        if (can_graph) {
+            const anc_arr = [_]u32{anchor_tok};
+            try self.scratch.copyIn(self.device, .{ .va = self.next_tok_s.va, .offset = self.next_tok_s.offset, .size = 4 }, std.mem.sliceAsBytes(&anc_arr));
+        }
+
+        var out = MtpDraftOutput{
+            .tokens = @splat(0),
+            .confidences = @splat(0.0),
+            .len = b,
+        };
+
+        if (can_graph and self.draft_graph != null and
+            self.draft_graph_embed_va == body_embed_va and
+            self.draft_graph_head_va == body_head_va and
+            self.draft_graph_b == b)
+        {
+            self.patchDraftGraph(m_kv, main_pos, draft_pos);
+            try self.device.replayGraph(self.q, &(self.draft_graph.?), self.sig);
+            try self.device.waitSignal(self.q, self.sig, 60_000_000_000);
+            try self.scratch.copyOut(self.device, std.mem.sliceAsBytes(out.tokens[0..b]), .{
+                .va = self.next_tok_s.va + 4,
+                .offset = self.next_tok_s.offset + 4,
+                .size = b * 4,
+            });
+            try self.scratch.copyOut(self.device, std.mem.sliceAsBytes(out.confidences[0..b]), .{
+                .va = self.conf_s.va,
+                .offset = self.conf_s.offset,
+                .size = b * 4,
+            });
+            return out;
+        }
+
+        var capturing = false;
+        if (can_graph) {
+            if (self.draft_graph) |*old| old.deinit();
+            self.draft_graph = null;
+            self.draft_patches.clearRetainingCapacity();
+            self.draft_graph = try aql_graph.AqlGraph.init(self.allocator, self.device, 0, 128 * 1024);
+            try self.device.beginGraphCapture(self.q, &(self.draft_graph.?));
+            capturing = true;
+            self.draft_graph_embed_va = body_embed_va;
+            self.draft_graph_head_va = body_head_va;
+            self.draft_graph_b = b;
+        }
+        errdefer if (capturing) {
+            _ = self.device.endGraphCapture(self.q) catch {};
+            if (self.draft_graph) |*old| old.deinit();
+            self.draft_graph = null;
+            self.draft_patches.clearRetainingCapacity();
+        };
 
         // main_x = main_norm(main_proj(last_main_hidden))
         try launchMxfp8Matmul(self.device, self.q, &self.mk, self.mw.main_proj, m_kv.last_main_hidden_va, 1, self.main_x_va);
+        try self.recordDraftPatch(capturing, .last_main_hidden, 0, if (self.mw.main_proj.is_mxfp4) @offsetOf(abi.Hix2Mxfp4GemmArgs, "a_va") else @offsetOf(abi.Hix2Mxfp8GemmArgs, "a_va"));
         try self.sub(self.bk.rmsnorm, .{ 1, 1, 1 }, .{ 256, 1, 1 }, abi.Hix2Ds41RmsNormArgs{
             .x_va = self.main_x_va,
             .w_va = self.mw.main_norm_va,
@@ -1302,6 +1406,7 @@ pub const MtpRuntime = struct {
                 .beta_slow = 1.0,
                 .pad0 = 0,
             });
+            try self.recordDraftPatch(capturing, .main_pos, @intCast(si), @offsetOf(abi.Hix2Ds41RopeArgs, "start_pos"));
             try self.sub(self.mk.kv_commit, .{ 1, (hd + 255) / 256, 1 }, .{ 256, 1, 1 }, abi.Hix2Ds41DsparkKvCommitArgs{
                 .kv_va = self.kv_va,
                 .window_va = m_kv.window_vas[si],
@@ -1310,6 +1415,8 @@ pub const MtpRuntime = struct {
                 .head_dim = hd,
                 .window_cap = m_kv.window_cap,
             });
+            try self.recordDraftPatch(capturing, .main_pos, @intCast(si), @offsetOf(abi.Hix2Ds41DsparkKvCommitArgs, "start_pos"));
+            try self.recordDraftPatch(capturing, .window_va, @intCast(si), @offsetOf(abi.Hix2Ds41DsparkKvCommitArgs, "window_va"));
 
             // Draft Q & draft KV at draft_pos..draft_pos+b
             try launchMxfp8Matmul(self.device, self.q, &self.mk, st_w.wq_a, self.norm_out_va, b, self.qr_va);
@@ -1344,6 +1451,7 @@ pub const MtpRuntime = struct {
                 .beta_slow = 1.0,
                 .pad0 = 0,
             });
+            try self.recordDraftPatch(capturing, .draft_pos, @intCast(si), @offsetOf(abi.Hix2Ds41RopeArgs, "start_pos"));
 
             try launchMxfp8Matmul(self.device, self.q, &self.mk, st_w.wkv, self.norm_out_va, b, self.draft_kv_va);
             try self.sub(self.bk.rmsnorm, .{ b, 1, 1 }, .{ 256, 1, 1 }, abi.Hix2Ds41RmsNormArgs{
@@ -1376,6 +1484,7 @@ pub const MtpRuntime = struct {
                 .beta_slow = 1.0,
                 .pad0 = 0,
             });
+            try self.recordDraftPatch(capturing, .draft_pos, @intCast(si), @offsetOf(abi.Hix2Ds41RopeArgs, "start_pos"));
 
             try self.sub(self.mk.sparse_attn, .{ n_heads, b, 1 }, .{ 128, 1, 1 }, abi.Hix2Ds41DsparkSparseAttnArgs{
                 .q_va = self.q_va,
@@ -1390,6 +1499,8 @@ pub const MtpRuntime = struct {
                 .window_cap = m_kv.window_cap,
                 .scale = mla_scale,
             });
+            try self.recordDraftPatch(capturing, .main_pos, @intCast(si), @offsetOf(abi.Hix2Ds41DsparkSparseAttnArgs, "start_pos"));
+            try self.recordDraftPatch(capturing, .window_va, @intCast(si), @offsetOf(abi.Hix2Ds41DsparkSparseAttnArgs, "window_va"));
             try self.sub(self.bk.rope_partial, .{ n_heads, b, 1 }, .{ 32, 1, 1 }, abi.Hix2Ds41RopeArgs{
                 .x_va = self.o_va,
                 .m_tokens = b,
@@ -1407,37 +1518,55 @@ pub const MtpRuntime = struct {
                 .beta_slow = 1.0,
                 .pad0 = 0,
             });
+            try self.recordDraftPatch(capturing, .draft_pos, @intCast(si), @offsetOf(abi.Hix2Ds41RopeArgs, "start_pos"));
 
             // Grouped wo_a -> wo_b
             const row_in_stride = n_heads * hd;
             const row_out_stride = o_tot;
-            for (0..o_groups) |g| {
-                try self.sub(self.bk.strided_copy_2d, .{ (b * o_grp_in + 255) / 256, 1, 1 }, .{ 256, 1, 1 }, abi.Hix2Ds41StridedCopy2dArgs{
-                    .src_va = self.o_va + @as(u64, g) * o_grp_in * 2,
-                    .dst_va = self.wo_a_in_va,
+            if (!st_w.wo_a_is_mxfp4 and self.mk.mxfp8_wo_a_gemv != null and row_in_stride == o_groups * o_grp_in and row_out_stride == o_groups * o_rank) {
+                try self.sub(self.mk.mxfp8_wo_a_gemv.?, .{ (st_w.wo_a_group_n + 3) / 4, o_groups, 1 }, .{ 128, 1, 1 }, abi.Hix2Ds41Mxfp8WoAArgs{
+                    .a_va = self.o_va,
+                    .b_q_va = st_w.wo_a_q_va,
+                    .b_scale_va = st_w.wo_a_sc_va,
+                    .c_va = self.grouped_va,
                     .m_tokens = b,
-                    .width = o_grp_in,
-                    .src_stride = row_in_stride,
-                    .dst_stride = o_grp_in,
+                    .o_groups = o_groups,
+                    .group_n = st_w.wo_a_group_n,
+                    .group_k = st_w.wo_a_group_k,
+                    .q_stride = @intCast(st_w.wo_a_q_stride),
+                    .sc_stride = @intCast(st_w.wo_a_sc_stride),
+                    .scale_mode = abi.HIX2_MXFP_SCALE_UE8M0_32,
+                    .layout_flags = abi.HIX2_MXFP_LAYOUT_N_MAJOR | (if (st_w.wo_a_scale_2d32) abi.HIX2_MXFP_LAYOUT_SCALE_2D32 else 0),
                 });
-                const gmat = Mxfp8MatrixGpu{
-                    .q_va = st_w.wo_a_q_va + g * st_w.wo_a_q_stride,
-                    .sc_va = st_w.wo_a_sc_va + g * st_w.wo_a_sc_stride,
-                    .n_rows = st_w.wo_a_group_n,
-                    .k_cols = st_w.wo_a_group_k,
-                    .group_size = 32,
-                    .scale_2d32 = st_w.wo_a_scale_2d32,
-                    .is_mxfp4 = st_w.wo_a_is_mxfp4,
-                };
-                try launchMxfp8Matmul(self.device, self.q, &self.mk, gmat, self.wo_a_in_va, b, self.wo_a_out_va);
-                try self.sub(self.bk.strided_copy_2d, .{ (b * o_rank + 255) / 256, 1, 1 }, .{ 256, 1, 1 }, abi.Hix2Ds41StridedCopy2dArgs{
-                    .src_va = self.wo_a_out_va,
-                    .dst_va = self.grouped_va + @as(u64, g) * o_rank * 2,
-                    .m_tokens = b,
-                    .width = o_rank,
-                    .src_stride = o_rank,
-                    .dst_stride = row_out_stride,
-                });
+            } else {
+                for (0..o_groups) |g| {
+                    try self.sub(self.bk.strided_copy_2d, .{ (b * o_grp_in + 255) / 256, 1, 1 }, .{ 256, 1, 1 }, abi.Hix2Ds41StridedCopy2dArgs{
+                        .src_va = self.o_va + @as(u64, g) * o_grp_in * 2,
+                        .dst_va = self.wo_a_in_va,
+                        .m_tokens = b,
+                        .width = o_grp_in,
+                        .src_stride = row_in_stride,
+                        .dst_stride = o_grp_in,
+                    });
+                    const gmat = Mxfp8MatrixGpu{
+                        .q_va = st_w.wo_a_q_va + g * st_w.wo_a_q_stride,
+                        .sc_va = st_w.wo_a_sc_va + g * st_w.wo_a_sc_stride,
+                        .n_rows = st_w.wo_a_group_n,
+                        .k_cols = st_w.wo_a_group_k,
+                        .group_size = 32,
+                        .scale_2d32 = st_w.wo_a_scale_2d32,
+                        .is_mxfp4 = st_w.wo_a_is_mxfp4,
+                    };
+                    try launchMxfp8Matmul(self.device, self.q, &self.mk, gmat, self.wo_a_in_va, b, self.wo_a_out_va);
+                    try self.sub(self.bk.strided_copy_2d, .{ (b * o_rank + 255) / 256, 1, 1 }, .{ 256, 1, 1 }, abi.Hix2Ds41StridedCopy2dArgs{
+                        .src_va = self.wo_a_out_va,
+                        .dst_va = self.grouped_va + @as(u64, g) * o_rank * 2,
+                        .m_tokens = b,
+                        .width = o_rank,
+                        .src_stride = o_rank,
+                        .dst_stride = row_out_stride,
+                    });
+                }
             }
             try launchMxfp8Matmul(self.device, self.q, &self.mk, st_w.wo_b, self.grouped_va, b, self.delta_va);
             try self.sub(self.bk.mhc_combine, .{ b, (h + 255) / 256, 1 }, .{ 256, 1, 1 }, abi.Hix2Ds41MhcCombineArgs{
@@ -1743,15 +1872,58 @@ pub const MtpRuntime = struct {
         });
 
         // Sequential markov_head loop i = 0..b-1
-        var out = MtpDraftOutput{
-            .tokens = @splat(0),
-            .confidences = @splat(0.0),
-            .len = b,
-        };
-        var cur_tok = anchor_tok;
         const v_sz = self.mc.vocab_size;
-        const greedy = util.sampling.isGreedy(sampling);
+        if (can_graph) {
+            for (0..b) |bi| {
+                const lrow_va = self.logits_s.va + @as(u64, bi) * v_sz * 4;
+                const emb_out_va = self.markov_embeds_va + @as(u64, bi) * self.mw.markov_rank * 2;
+                try self.sub(self.mk.markov_bias_step.?, .{ (v_sz + 15) / 16, 1, 1 }, .{ 128, 1, 1 }, abi.Hix2Ds41DsparkMarkovStepArgs{
+                    .markov_embed_va = self.mw.markov_embed_va,
+                    .markov_head_va = self.mw.markov_head_va,
+                    .logits_va = lrow_va,
+                    .out_embed_va = emb_out_va,
+                    .tok_ids_va = self.next_tok_s.va + @as(u64, bi) * 4,
+                    .vocab = v_sz,
+                    .rank = self.mw.markov_rank,
+                    .w_is_bf16 = @intFromBool(self.mw.markov_is_bf16),
+                    .out_embed_f16 = 1,
+                    .pad0 = 0,
+                });
+                try self.sub(self.bk.argmax_f32, .{ 1, 1, 1 }, .{ 256, 1, 1 }, abi.Hix2Ds41ArgmaxArgs{
+                    .logits_va = lrow_va,
+                    .out_ids_va = self.next_tok_s.va + @as(u64, bi + 1) * 4,
+                    .m_tokens = 1,
+                    .vocab = v_sz,
+                });
+            }
+            try self.sub(self.mk.confidence, .{ b, 1, 1 }, .{ 256, 1, 1 }, abi.Hix2Ds41DsparkConfidenceArgs{
+                .hidden_va = self.hidden_pre_va,
+                .markov_embed_va = self.markov_embeds_va,
+                .proj_w_va = self.mw.confidence_proj_va,
+                .out_conf_va = self.conf_s.va,
+                .block_size = b,
+                .hidden = h,
+                .rank = self.mw.markov_rank,
+                .w_dtype = self.mw.confidence_w_dtype,
+            });
+            try self.device.endGraphCapture(self.q);
+            capturing = false;
+            try self.device.replayGraph(self.q, &(self.draft_graph.?), self.sig);
+            try self.device.waitSignal(self.q, self.sig, 60_000_000_000);
+            try self.scratch.copyOut(self.device, std.mem.sliceAsBytes(out.tokens[0..b]), .{
+                .va = self.next_tok_s.va + 4,
+                .offset = self.next_tok_s.offset + 4,
+                .size = b * 4,
+            });
+            try self.scratch.copyOut(self.device, std.mem.sliceAsBytes(out.confidences[0..b]), .{
+                .va = self.conf_s.va,
+                .offset = self.conf_s.offset,
+                .size = b * 4,
+            });
+            return out;
+        }
 
+        var cur_tok = anchor_tok;
         for (0..b) |bi| {
             const lrow_va = self.logits_s.va + @as(u64, bi) * v_sz * 4;
             const lrow_off = self.logits_s.offset + bi * v_sz * 4;

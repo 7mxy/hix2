@@ -5,6 +5,7 @@ const linux = if (is_linux) std.os.linux else struct {};
 const util_mod = @import("util");
 const hf_hub = @import("../loader/hf_hub.zig");
 const fitq = @import("../loader/fitq.zig");
+const fitq2 = @import("../loader/fitq2.zig");
 const gguf = @import("../loader/gguf.zig");
 const hix2pack = @import("../loader/hix2pack.zig");
 const st_loader = @import("../loader/safetensors.zig");
@@ -473,6 +474,39 @@ fn prepareDirPack(
         (std.fs.path.dirname(dir_path) orelse ".")
     else
         dir_path;
+
+    const is_fitq2_dir = if (is_fitq_file or is_gguf_file) false else try fitq2.isDir(io, effective_dir);
+    if (is_fitq2_dir) {
+        try fitq2.checkConfig(allocator, io, effective_dir, null);
+        var hdr = try fitq2.readHeader(allocator, io, effective_dir, null);
+        defer hdr.deinit();
+        var cfg_f2 = (try model_config.loadFromDir(allocator, io, effective_dir)) orelse return error.BadQuantConfig;
+        try cfg_f2.validateKernelSupport();
+        cfg_f2.quant_format = .fitq;
+        cfg_f2.quant_version = 2;
+        if (cfg_f2.arch == .deepseek41) return error.UnsupportedPackFormat;
+        var tok_f2: ?[]u8 = if (opts.tokenizer_override) |t| try allocator.dupe(u8, t) else null;
+        errdefer if (tok_f2) |tp| allocator.free(tp);
+        if (tok_f2 == null) {
+            tok_f2 = try findTokenizerInDir(allocator, io, effective_dir);
+        }
+        const served_name = try allocator.dupe(u8, opts.served_model_name_override orelse default_served_name);
+        errdefer allocator.free(served_name);
+        const snap_dir_dup = try allocator.dupe(u8, effective_dir);
+        errdefer allocator.free(snap_dir_dup);
+        const ret_pack = try allocator.dupe(u8, effective_dir);
+        return .{
+            .allocator = allocator,
+            .pack_path = ret_pack,
+            .tokenizer_path = tok_f2,
+            .served_model_name = served_name,
+            .config = cfg_f2,
+            .eos_token_id = cfg_f2.eos_token_id,
+            .snapshot_dir = snap_dir_dup,
+            .from_cache = true,
+            .packed_now = false,
+        };
+    }
 
     const has_hf = if (is_gguf_file or is_fitq_file) false else try hasHfCheckpointInDir(allocator, io, effective_dir);
     const pack_path = if (opts.pack_file_override) |pf|
@@ -1426,4 +1460,76 @@ test "resolveOrAcquireModel supports standalone DeepSeek-V4.1 .hix2pack and prun
     defer res_dir.deinit();
     try std.testing.expectEqualStrings(pack_path, res_dir.pack_path);
     try std.testing.expectEqual(model_config.ModelArch.deepseek41, res_dir.config.arch);
+}
+
+test "resolveAndPrepareModel auto-detects FITQ 2.0 folder and refuses competing model.fitq" {
+    const allocator = std.testing.allocator;
+    const io = std.testing.io;
+    const Sha256 = std.crypto.hash.sha2.Sha256;
+
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    const dir = try tmp.dir.realPathFileAlloc(io, ".", allocator);
+    defer allocator.free(dir);
+
+    const cfg_json =
+        \\{"architectures":["MuseGlimmerForCausalLM"],"model_type":"muse_glimmer","hidden_size":256,"intermediate_size":256,"num_hidden_layers":1,"num_attention_heads":2,"num_key_value_heads":2,"head_dim":128,"vocab_size":64,"quantization_config":{"manifest":"fitq_manifest.json","quant_method":"fitq","tile_order":"input_major","version":"2.0"}}
+    ;
+    try tmp.dir.writeFile(io, .{ .sub_path = "config.json", .data = cfg_json });
+
+    const exact_data = [_]u8{ 0, 1, 2, 3, 4, 5, 6, 7 };
+    const hdr = "{\"a.exact\":{\"dtype\":\"BF16\",\"shape\":[2,2],\"data_offsets\":[0,8]}}";
+    const data_off = std.mem.alignForward(usize, 8 + hdr.len, 256);
+    const shard = try allocator.alloc(u8, data_off + exact_data.len);
+    defer allocator.free(shard);
+    std.mem.writeInt(u64, shard[0..8], data_off - 8, .little);
+    @memcpy(shard[8..][0..hdr.len], hdr);
+    @memset(shard[8 + hdr.len .. data_off], ' ');
+    @memcpy(shard[data_off..][0..exact_data.len], &exact_data);
+    try tmp.dir.writeFile(io, .{ .sub_path = "model.safetensors", .data = shard });
+
+    var sdig: [32]u8 = undefined;
+    Sha256.hash(shard, &sdig, .{});
+    var shex: [64]u8 = undefined;
+    _ = std.fmt.bufPrint(&shex, "{x}", .{sdig}) catch unreachable;
+    var tdig: [32]u8 = undefined;
+    Sha256.hash(&exact_data, &tdig, .{});
+    var thex: [64]u8 = undefined;
+    _ = std.fmt.bufPrint(&thex, "{x}", .{tdig}) catch unreachable;
+
+    const logical = try std.fmt.allocPrint(allocator, "{{\"tensor_sha256\":{{\"a.exact\":\"{s}\"}},\"tensors\":{{\"a.exact\":{{\"dtype\":\"BF16\",\"kind\":\"exact\",\"layer\":-1,\"role\":\"native\",\"shape\":[2,2]}}}}}}", .{thex});
+    defer allocator.free(logical);
+    var wdig: [32]u8 = undefined;
+    Sha256.hash(logical, &wdig, .{});
+    var whex: [64]u8 = undefined;
+    _ = std.fmt.bufPrint(&whex, "{x}", .{wdig}) catch unreachable;
+
+    const zeros64 = "0000000000000000000000000000000000000000000000000000000000000000";
+    const unsigned = try std.fmt.allocPrint(
+        allocator,
+        "{{\"format\":\"FITQ\",\"meta\":{{\"names\":{{\"embedding\":\"e\",\"experts\":\"x\",\"head\":\"h\",\"layers\":\"l\"}},\"partial\":null,\"shards\":[{{\"bytes\":{d},\"data_offset\":{d},\"file\":\"model.safetensors\",\"group\":\"core\",\"sha256\":\"{s}\"}}],\"signature\":\"{s}\",\"snapshot\":\"2.0\",\"tensor_sha256\":{{\"a.exact\":\"{s}\"}},\"weights_sha256\":\"{s}\"}},\"tensors\":{{\"a.exact\":{{\"dtype\":\"BF16\",\"kind\":\"exact\",\"layer\":-1,\"parts\":{{\"data\":\"a.exact\"}},\"role\":\"native\",\"shape\":[2,2],\"shard\":0}}}},\"tile_order\":\"input_major\",\"version\":2}}",
+        .{ shard.len, data_off, shex, zeros64, thex, whex },
+    );
+    defer allocator.free(unsigned);
+    var sigdig: [32]u8 = undefined;
+    Sha256.hash(unsigned, &sigdig, .{});
+    var sighex: [64]u8 = undefined;
+    _ = std.fmt.bufPrint(&sighex, "{x}", .{sigdig}) catch unreachable;
+    const at = std.mem.indexOf(u8, unsigned, zeros64) orelse return error.TestUnexpectedResult;
+    @memcpy(unsigned[at..][0..64], &sighex);
+    try tmp.dir.writeFile(io, .{ .sub_path = fitq2.manifest_filename, .data = unsigned });
+
+    var env_map = std.process.Environ.Map.init(allocator);
+    defer env_map.deinit();
+    var out_buf: [1024]u8 = undefined;
+    var ow = std.Io.Writer.fixed(&out_buf);
+    var resolved = try resolveAndPrepareModel(allocator, io, &env_map, .{ .model_spec = dir }, &ow);
+    defer resolved.deinit();
+    try std.testing.expectEqual(model_config.QuantFormat.fitq, resolved.config.quant_format);
+    try std.testing.expectEqual(@as(u32, 2), resolved.config.quant_version);
+    try std.testing.expectEqualStrings(dir, resolved.pack_path);
+
+    // Adding a competing model.fitq must fail closed with AmbiguousFolder.
+    try tmp.dir.writeFile(io, .{ .sub_path = "model.fitq", .data = "FITQ" });
+    try std.testing.expectError(error.AmbiguousFolder, resolveAndPrepareModel(allocator, io, &env_map, .{ .model_spec = dir }, &ow));
 }

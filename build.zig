@@ -2697,6 +2697,17 @@ pub fn build(b: *std.Build) void {
             .link_libc = true,
         }),
     });
+    const fitq2_tests = b.addTest(.{
+        .root_module = b.createModule(.{
+            .root_source_file = b.path("src/loader/fitq2.zig"),
+            .target = target,
+            .optimize = optimize,
+            .link_libc = true,
+            .imports = &.{
+                .{ .name = "abi", .module = abi_mod },
+            },
+        }),
+    });
     const solospec_adapter_tests = b.addTest(.{
         .root_module = b.createModule(.{
             .root_source_file = b.path("src/loader/solospec_adapter.zig"),
@@ -2790,6 +2801,7 @@ pub fn build(b: *std.Build) void {
     test_step.dependOn(&b.addRunArtifact(ggml_quant_tests).step);
     test_step.dependOn(&b.addRunArtifact(iq4_tests).step);
     test_step.dependOn(&b.addRunArtifact(fitq_tests).step);
+    test_step.dependOn(&b.addRunArtifact(fitq2_tests).step);
     test_step.dependOn(&b.addRunArtifact(solospec_adapter_tests).step);
     test_step.dependOn(&b.addRunArtifact(model_config_tests).step);
     test_step.dependOn(&b.addRunArtifact(glp_tests).step);

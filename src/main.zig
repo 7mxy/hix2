@@ -444,6 +444,10 @@ pub fn main(init: std.process.Init) !void {
         try out.print("Error: --spec-suffix {s} is not yet wired into model serve loops (use off)\n", .{@import("spec/spec.zig").suffixSpecModeName(cli.suffix_spec_mode)});
         return error.InvalidArgs;
     }
+    if (active_model_cfg.quant_format == .fitq and active_model_cfg.quant_version == 2 and (cli.run_test_server or cli.isServe())) {
+        try out.print("Error: FITQ 2.0 (fitq_manifest.json) serving is not yet wired into model serve loops\n", .{});
+        return error.UnsupportedPackFormat;
+    }
 
     cli.backend_kind = cli_args.resolveEffectiveBackendKind(cli.backend_kind, is_modernbert_serve, cli.run_smoke);
 
@@ -1267,6 +1271,8 @@ test {
     _ = @import("model/qwen4/pack.zig");
     _ = @import("model/qwen4/pack_test.zig");
     _ = @import("model/qwen4/fitq_loader.zig");
+    _ = @import("loader/fitq2.zig");
+    _ = @import("model/fitq2_test.zig");
     _ = @import("model/qwen4/ngram.zig");
     _ = @import("model/qwen4/engine.zig");
     _ = @import("model/qwen4/mtp.zig");

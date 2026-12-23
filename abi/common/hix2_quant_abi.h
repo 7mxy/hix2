@@ -640,20 +640,42 @@ struct Hix2GgmlGemmA8Args {
 #define HIX2_FITQ_TILE_H      16u
 #define HIX2_FITQ_TILE_W      16u
 
-#define HIX2_FITQ_CODE_T2     0u
-#define HIX2_FITQ_CODE_T2P5   1u
-#define HIX2_FITQ_CODE_T3     2u
-#define HIX2_FITQ_CODE_T3P5   3u
-#define HIX2_FITQ_CODE_T4     4u
-#define HIX2_FITQ_CODE_T5     5u
-#define HIX2_FITQ_CODE_T6     6u
-#define HIX2_FITQ_CODE_PLAIN8 7u
+#define HIX2_FITQ_CODE_T2         0u
+#define HIX2_FITQ_CODE_T2P5       1u
+#define HIX2_FITQ_CODE_T3         2u
+#define HIX2_FITQ_CODE_T3P5       3u
+#define HIX2_FITQ_CODE_T4         4u
+#define HIX2_FITQ_CODE_T5         5u
+#define HIX2_FITQ_CODE_T6         6u
+#define HIX2_FITQ_CODE_PLAIN8     7u
 
-#define HIX2_FITQ_FLAG_OUT_ROT (1u << 0)
+#define HIX2_FITQ_CODE_V2_BASE    16u
+#define HIX2_FITQ_CODE_FQ0P5      16u
+#define HIX2_FITQ_CODE_FQ0P75     17u
+#define HIX2_FITQ_CODE_FQ1        18u
+#define HIX2_FITQ_CODE_FQ1P25     19u
+#define HIX2_FITQ_CODE_FQ1P5      20u
+#define HIX2_FITQ_CODE_FQ1P75     21u
+#define HIX2_FITQ_CODE_FQ2        22u
+#define HIX2_FITQ_CODE_FQ2P5      23u
+#define HIX2_FITQ_CODE_FQ3        24u
+#define HIX2_FITQ_CODE_FQ3P5      25u
+#define HIX2_FITQ_CODE_FQ4        26u
+#define HIX2_FITQ_CODE_FQ4P5      27u
+#define HIX2_FITQ_CODE_FQ5        28u
+#define HIX2_FITQ_CODE_FQ5P5      29u
+#define HIX2_FITQ_CODE_FQ6        30u
+#define HIX2_FITQ_CODE_V2_PLAIN8  31u
+
+#define HIX2_FITQ_FLAG_OUT_ROT     (1u << 0)
+#define HIX2_FITQ_FLAG_V2          (1u << 1)
+#define HIX2_FITQ_FLAG_INPUT_MAJOR (1u << 2)
+
+#define HIX2_FITQ_A8_BLOCK_SIZE    128u
 
 struct Hix2FitqDesc {
-    uint64_t qdata_va;     /* packed: u32[r_tiles, k_tiles, W]; plain8: u8[r_total, k_cols] */
-    uint64_t eff_scale_va; /* float[r_total] = unit * f16_to_f32(s_row[r]) */
+    uint64_t qdata_va;     /* v1 packed: u32[r_tiles, k_tiles, W]; v2 packed: u32[k_tiles, r_tiles, W]; plain8: u8[r_total, k_cols] */
+    uint64_t eff_scale_va; /* v1: float[r_total] = unit * f16_to_f32(s_row[r]); v2: float[r_total] = s_row[r] */
     uint64_t sign_in_va;   /* uint32_t[k_cols/32] LSB-first sign bits, or 0 if rot_in == 1 */
     uint64_t out_signs_va; /* uint32_t[ceil(r_total/32)] LSB-first sign bits, or 0 if rot_out == 1 */
     uint32_t r_total;
@@ -662,7 +684,7 @@ struct Hix2FitqDesc {
     uint32_t rot_in;       /* power of 2 in [1..4096] */
     uint32_t rot_out;      /* power of 2 in [1..128] */
     uint32_t flags;        /* HIX2_FITQ_FLAG_* */
-    uint32_t pad[2];
+    uint32_t pad[2];       /* v1: reserved (0); v2: pad[0] = bit-cast float unit, pad[1] = reserved */
 };
 
 struct Hix2FitqQuantA8Args {
@@ -675,6 +697,20 @@ struct Hix2FitqQuantA8Args {
     uint32_t k_cols;
     uint32_t rot_in;       /* power of 2 in [1..4096] */
     uint32_t x_stride;     /* 0 => k_cols */
+};
+
+struct Hix2FitqQuantA8Blk128Args {
+    uint64_t x_va;         /* uint16_t[n_rows, x_stride] */
+    uint64_t sign_in_va;   /* uint32_t[k_cols/32], or 0 if rot_in == 1 */
+    uint64_t out_i8_va;    /* int8_t[n_rows, k_cols] */
+    uint64_t out_sc_va;    /* float[n_rows, ceil(k_cols / blk_size)] */
+    uint64_t out_sum_va;   /* int32_t[n_rows, ceil(k_cols / blk_size)] */
+    uint32_t n_rows;
+    uint32_t k_cols;
+    uint32_t rot_in;       /* power of 2 in [1..4096] */
+    uint32_t x_stride;     /* 0 => k_cols */
+    uint32_t blk_size;     /* 0 => HIX2_FITQ_A8_BLOCK_SIZE (128) */
+    uint32_t _pad;
 };
 
 struct Hix2FitqSwigluQuantA8Args {
@@ -1049,6 +1085,7 @@ static_assert(sizeof(struct Hix2GgmlGemvA8GroupedArgs) == 72, "Hix2GgmlGemvA8Gro
 static_assert(sizeof(struct Hix2GgmlGemmA8Args) == 88, "Hix2GgmlGemmA8Args size");
 static_assert(sizeof(struct Hix2FitqDesc) == 64, "Hix2FitqDesc size");
 static_assert(sizeof(struct Hix2FitqQuantA8Args) == 56, "Hix2FitqQuantA8Args size");
+static_assert(sizeof(struct Hix2FitqQuantA8Blk128Args) == 64, "Hix2FitqQuantA8Blk128Args size");
 static_assert(sizeof(struct Hix2FitqSwigluQuantA8Args) == 72, "Hix2FitqSwigluQuantA8Args size");
 static_assert(sizeof(struct Hix2FitqUnrotOutArgs) == 56, "Hix2FitqUnrotOutArgs size");
 static_assert(sizeof(struct Hix2FitqMoeUnrotReduceArgs) == 88, "Hix2FitqMoeUnrotReduceArgs size");

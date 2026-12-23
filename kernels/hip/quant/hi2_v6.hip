@@ -1139,10 +1139,12 @@ __device__ __forceinline__ void v6_gemm_a8_loop(
                 }
             }
             __syncthreads();
-            if ((args.out_f32 & HIX2_V5_GEMM_PREFETCH_BIT) != 0u && kt_base + kBK_KT < kt_end && lane == 0u) {
-                const int pf_rt = rt_base + static_cast<int>(wave * kRtPerWave);
-                if (pf_rt < n_rt) {
-                    hix2_v6_prefetch_kt_ahead<false>(desc, pf_rt, 0, 16, kt_base + kBK_KT, n_kt, 0u);
+            if constexpr (hix2_kir::kTargetArch.l3_infinity_cache_mb > 0 && BM > 16) {
+                if ((args.out_f32 & HIX2_V5_GEMM_PREFETCH_BIT) != 0u && kt_base + kBK_KT < kt_end && lane == 0u) {
+                    const int pf_rt = rt_base + static_cast<int>(wave * kRtPerWave);
+                    if (pf_rt < n_rt) {
+                        hix2_v6_prefetch_kt_ahead<false>(desc, pf_rt, 0, 16, kt_base + kBK_KT, n_kt, 0u);
+                    }
                 }
             }
 
@@ -4294,13 +4296,14 @@ __device__ __forceinline__ void v6_gemv_a8_multi_dot_soa_fast(
     bool is_cid9,
     V6MultiRowVal& mv,
     uint32_t use_slc = 0u) {
+    constexpr bool kAllowPf = ALLOW_PREFETCH && (hix2_kir::kTargetArch.l3_infinity_cache_mb > 0);
     const uint32_t raw_hint = hix2_readfirst_u32(use_slc);
     // Grouped MoE suppresses SLC (bit 0) while preserving DLC (bit 3) and optional prefetch (bit 2).
     const uint32_t use_slc_raw = IS_GROUPED
-        ? (raw_hint & (HIX2_V5_DLC_BYPASS_BIT | (ALLOW_PREFETCH ? HIX2_V5_KIR_PREFETCH_BIT : 0u)))
+        ? (raw_hint & (HIX2_V5_DLC_BYPASS_BIT | (kAllowPf ? HIX2_V5_KIR_PREFETCH_BIT : 0u)))
         : raw_hint;
     const uint32_t use_slc_s = use_slc_raw & (HIX2_V5_USE_SLC_BIT | HIX2_V5_DLC_BYPASS_BIT);
-    const bool do_prefetch = ALLOW_PREFETCH && ((use_slc_raw & HIX2_V5_KIR_PREFETCH_BIT) != 0u);
+    const bool do_prefetch = kAllowPf && ((use_slc_raw & HIX2_V5_KIR_PREFETCH_BIT) != 0u);
     const uint32_t n_kt_u = hix2_readfirst_u32(desc->k_cols / HIX2_HI2V6_TILE_W);
     G_CPTR(uint16_t) blk_scale = (desc->blk_scale_va != 0ull) ? reinterpret_cast<G_CPTR(uint16_t)>(desc->blk_scale_va) : nullptr;
     const bool has_bs = (blk_scale != nullptr);
@@ -4371,13 +4374,15 @@ __device__ __forceinline__ void v6_gemv_a8_multi_dot_soa_fast(
         }
 
         G_CPTR(uint32_t) wp = w_base + kt_v;
-        if (do_prefetch && (kt + 32 < static_cast<int>(n_kt_u)) && (lane == 0u)) {
-            const uint32_t n_pf_rows = is_cid9 ? 4u : 16u;
-            #pragma nounroll
-            for (uint32_t r = 0u; r < n_pf_rows; ++r) {
-                hix2_v6_prefetch_ptr<false>(
-                    w_base + static_cast<size_t>(r) * n_kt_s + kt_v + 32u,
-                    use_slc_s);
+        if constexpr (kAllowPf) {
+            if (do_prefetch && (kt + 32 < static_cast<int>(n_kt_u)) && (lane == 0u)) {
+                const uint32_t n_pf_rows = is_cid9 ? 4u : 16u;
+                #pragma nounroll
+                for (uint32_t r = 0u; r < n_pf_rows; ++r) {
+                    hix2_v6_prefetch_ptr<false>(
+                        w_base + static_cast<size_t>(r) * n_kt_s + kt_v + 32u,
+                        use_slc_s);
+                }
             }
         }
         uint32_t q00, q01, q02, q03;
@@ -5387,9 +5392,10 @@ __device__ __forceinline__ void v6_gemv_a8_multi_dot_soa_cid(
     uint32_t use_slc = 0u) {
     static_assert(CID == 18 || CID == 2 || CID == 5 || CID == 6, "unsupported fast SoA cid");
     constexpr uint32_t kNWords = (CID == 18) ? 30u : ((CID == 6) ? 24u : ((CID == 5) ? 22u : 20u));
+    constexpr bool kAllowPf = ALLOW_PREFETCH && (hix2_kir::kTargetArch.l3_infinity_cache_mb > 0);
     const uint32_t use_slc_raw = hix2_readfirst_u32(use_slc);
     const uint32_t use_slc_s = use_slc_raw & (HIX2_V5_USE_SLC_BIT | HIX2_V5_DLC_BYPASS_BIT);
-    const bool do_prefetch = ALLOW_PREFETCH && ((use_slc_raw & HIX2_V5_KIR_PREFETCH_BIT) != 0u);
+    const bool do_prefetch = kAllowPf && ((use_slc_raw & HIX2_V5_KIR_PREFETCH_BIT) != 0u);
     const uint32_t m_cnt_u = hix2_readfirst_u32(m_cnt);
     const uint32_t n_kt_u = hix2_readfirst_u32(desc->k_cols / HIX2_HI2V6_TILE_W);
     const uint32_t k_cols_u = n_kt_u * 16u;
@@ -5500,12 +5506,14 @@ __device__ __forceinline__ void v6_gemv_a8_multi_dot_soa_cid(
             }
         }
         __syncthreads();
-        if (do_prefetch && (kt0 + 16u < main_kt) && (lane == 0u)) {
-            #pragma nounroll
-            for (uint32_t w_i = wave; w_i < kNWords; w_i += 4u) {
-                hix2_v6_prefetch_ptr<false>(
-                    codes_rt + static_cast<size_t>(w_i) * static_cast<size_t>(n_kt_u) + kt0 + 16u,
-                    use_slc_s);
+        if constexpr (kAllowPf) {
+            if (do_prefetch && (kt0 + 16u < main_kt) && (lane == 0u)) {
+                #pragma nounroll
+                for (uint32_t w_i = wave; w_i < kNWords; w_i += 4u) {
+                    hix2_v6_prefetch_ptr<false>(
+                        codes_rt + static_cast<size_t>(w_i) * static_cast<size_t>(n_kt_u) + kt0 + 16u,
+                        use_slc_s);
+                }
             }
         }
 
@@ -5705,7 +5713,7 @@ __device__ __forceinline__ void v6_gemv_a8_multi_soa_exec(
     V6MultiRowVal mv = {};
     const uint32_t ucid = hix2_readfirst_u32(static_cast<uint32_t>(desc->uniform_cid));
     const uint32_t has_cb3 = hix2_readfirst_u32(desc->flags & HIX2_HI2V6_FLAG_HAS_CB3);
-    constexpr bool kAllowPrefetch = (MAX_M != 6);
+    constexpr bool kAllowPrefetch = (hix2_kir::kTargetArch.l3_infinity_cache_mb > 0) && (MAX_M != 6) && (MAX_M != 8);
     const uint32_t raw_slc = hix2_readfirst_u32(use_slc);
     const uint32_t slc_only = raw_slc & (HIX2_V5_USE_SLC_BIT | HIX2_V5_DLC_BYPASS_BIT | (kAllowPrefetch ? HIX2_V5_KIR_PREFETCH_BIT : 0u));
     const bool allow_cid18 = ((raw_slc & HIX2_V5_DISABLE_CID18_BIT) == 0u);
@@ -5772,7 +5780,8 @@ __device__ __forceinline__ void v6_gemv_a8_cid_soa_dense_impl(Hix2V5GemvA8Args a
     if (wave >= 4u) return;
     const uint32_t use_slc = hix2_readfirst_u32(args.use_slc);
     V6MultiRowVal mv = {};
-    v6_gemv_a8_multi_dot_soa_cid<MAX_M, false, CID>(
+    constexpr bool kAllowPrefetch = (hix2_kir::kTargetArch.l3_infinity_cache_mb > 0) && (MAX_M != 6) && (MAX_M != 8);
+    v6_gemv_a8_multi_dot_soa_cid<MAX_M, false, CID, kAllowPrefetch>(
         desc, rt, wave, lane, m_cnt, m_base, 0u, 0u, args.x_i8_va, mv, use_slc);
     v6_gemv_a8_multi_store<MAX_M, false>(
         desc, rt, wave, lane, m_cnt, m_base, 0u, 0u, 0u, 0u,
@@ -5839,7 +5848,7 @@ __device__ __forceinline__ void v6_gemv_a8_cid_soa_grouped_impl(Hix2V5GemvA8Grou
     const uint32_t use_slc = hix2_readfirst_u32(args.use_slc);
 
     V6MultiRowVal mv = {};
-    v6_gemv_a8_multi_dot_soa_cid<6, true, CID>(
+    v6_gemv_a8_multi_dot_soa_cid<6, true, CID, false>(
         desc, rt, wave, lane, m_cnt, 0u, xr_lo, xr_hi, args.x_i8_va, mv, use_slc);
     v6_gemv_a8_multi_store<6, true>(
         desc, rt, wave, lane, m_cnt, 0u, xr_lo, xr_hi, op_lo, op_hi,

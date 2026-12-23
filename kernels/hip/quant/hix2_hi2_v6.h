@@ -973,12 +973,15 @@ __device__ __forceinline__ void hix2_v6_run_kt_loop_dlc(
     const int ucid = desc->uniform_cid;
     const bool is_soa = (desc->flags & HIX2_HI2V6_FLAG_SOA) != 0u;
     const bool has_cb3 = (desc->flags & HIX2_HI2V6_FLAG_HAS_CB3) != 0u;
-    const bool do_prefetch = ALLOW_PREFETCH && ((use_slc_rt & HIX2_V5_KIR_PREFETCH_BIT) != 0u);
+    constexpr bool kAllowPf = ALLOW_PREFETCH && (hix2_kir::kTargetArch.l3_infinity_cache_mb > 0);
+    const bool do_prefetch = kAllowPf && ((use_slc_rt & HIX2_V5_KIR_PREFETCH_BIT) != 0u);
     auto run_loop = [&](auto visit_kt) __attribute__((always_inline)) {
         #pragma nounroll
         for (int kt = kt_start; kt < n_kt; kt += kt_stride) {
-            if (do_prefetch) {
-                hix2_v6_prefetch_kt_ahead<USE_SLC, true>(desc, rt, slice_idx, ROWS, kt + kt_stride, n_kt, use_slc_rt);
+            if constexpr (kAllowPf) {
+                if (do_prefetch) {
+                    hix2_v6_prefetch_kt_ahead<USE_SLC, true>(desc, rt, slice_idx, ROWS, kt + kt_stride, n_kt, use_slc_rt);
+                }
             }
             visit_kt(kt, [&](int r_sub, uint32_t q0, uint32_t q1, uint32_t q2, uint32_t q3) {
                 step_fn(kt, r_sub, q0, q1, q2, q3);

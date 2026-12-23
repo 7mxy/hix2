@@ -474,13 +474,14 @@ kernel void hix2_ds41_dspark_markov_bias_step(
     const uint32_t wave = tid >> 5;
     const uint32_t lane = tid & 31u;
     const uint32_t tok_id = reinterpret_cast<device const uint32_t*>(a.tok_ids_va)[a.tok_idx];
-    const uint64_t tok_off = (tok_id < a.vocab) ? uint64_t(tok_id) * a.rank : 0ull;
+    const uint32_t emb_vocab = (a.pad0 != 0u) ? a.pad0 : a.vocab;
+    const uint64_t tok_off = (tok_id < emb_vocab) ? uint64_t(tok_id) * a.rank : 0ull;
     device const uint16_t* emb_row = reinterpret_cast<device const uint16_t*>(a.markov_embed_va) + tok_off;
 
     threadgroup float s_emb[256];
     if (a.rank <= 256u) {
         for (uint32_t r = tid; r < a.rank; r += 128u) {
-            const float ev = (tok_id < a.vocab) ? ((a.w_is_bf16 != 0u) ? hix2_bf16_bits2f(emb_row[r]) : hix2_h_bits2f(emb_row[r])) : 0.0f;
+            const float ev = (tok_id < emb_vocab) ? ((a.w_is_bf16 != 0u) ? hix2_bf16_bits2f(emb_row[r]) : hix2_h_bits2f(emb_row[r])) : 0.0f;
             s_emb[r] = ev;
             if (gid.x == 0u && a.out_embed_va != 0ull) {
                 if (a.out_embed_f16 != 0u) reinterpret_cast<device uint16_t*>(a.out_embed_va)[r] = hix2_f2h_bits(ev);
@@ -490,7 +491,7 @@ kernel void hix2_ds41_dspark_markov_bias_step(
         threadgroup_barrier(mem_flags::mem_threadgroup);
     } else if (gid.x == 0u && a.out_embed_va != 0ull) {
         for (uint32_t r = tid; r < a.rank; r += 128u) {
-            const float ev = (tok_id < a.vocab) ? ((a.w_is_bf16 != 0u) ? hix2_bf16_bits2f(emb_row[r]) : hix2_h_bits2f(emb_row[r])) : 0.0f;
+            const float ev = (tok_id < emb_vocab) ? ((a.w_is_bf16 != 0u) ? hix2_bf16_bits2f(emb_row[r]) : hix2_h_bits2f(emb_row[r])) : 0.0f;
             if (a.out_embed_f16 != 0u) reinterpret_cast<device uint16_t*>(a.out_embed_va)[r] = hix2_f2h_bits(ev);
             else reinterpret_cast<device float*>(a.out_embed_va)[r] = ev;
         }
@@ -551,7 +552,7 @@ kernel void hix2_ds41_dspark_markov_bias_step(
         for (uint32_t r = lane; r < a.rank; r += 32u) {
             const float ev = (a.rank <= 256u)
                 ? s_emb[r]
-                : ((tok_id < a.vocab) ? ((a.w_is_bf16 != 0u) ? hix2_bf16_bits2f(emb_row[r]) : hix2_h_bits2f(emb_row[r])) : 0.0f);
+                : ((tok_id < emb_vocab) ? ((a.w_is_bf16 != 0u) ? hix2_bf16_bits2f(emb_row[r]) : hix2_h_bits2f(emb_row[r])) : 0.0f);
             const float hv = (a.w_is_bf16 != 0u) ? hix2_bf16_bits2f(hr[r]) : hix2_h_bits2f(hr[r]);
             acc = fma(ev, hv, acc);
         }

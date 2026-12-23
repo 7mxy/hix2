@@ -343,6 +343,91 @@ void hix2_ds41_dspark_markov_bias(Hix2Ds41DsparkMarkovArgs a) {
     }
 }
 
+// 6b. Indirect DSpark Markov step: reads token_id from tok_ids_va[tok_idx], caches embedding in LDS, 4 rows/wave.
+// Supports head_sharded vocab slices via pad0 = full_vocab_size (0 => pad0 defaults to a.vocab).
+// Grid: (ceil(vocab / 16), 1, 1), Block: (128, 1, 1)
+extern "C" __global__ __launch_bounds__(128)
+void hix2_ds41_dspark_markov_bias_step(Hix2Ds41DsparkMarkovStepArgs a) {
+    const uint32_t tid = static_cast<uint32_t>(threadIdx.x);
+    const uint32_t wave = tid >> 5;
+    const uint32_t lane = tid & 31u;
+    const uint32_t tok_id = reinterpret_cast<G_CPTR(uint32_t)>(a.tok_ids_va)[a.tok_idx];
+    const uint32_t emb_vocab = (a.pad0 != 0u) ? a.pad0 : a.vocab;
+    const uint64_t tok_off = (tok_id < emb_vocab) ? static_cast<uint64_t>(tok_id) * a.rank : 0ull;
+    G_CPTR(uint16_t) emb_row = reinterpret_cast<G_CPTR(uint16_t)>(a.markov_embed_va) + tok_off;
+
+    __shared__ float s_emb[256];
+    if (a.rank <= 256u) {
+        for (uint32_t r = tid; r < a.rank; r += 128u) {
+            const float ev = (tok_id < emb_vocab)
+                ? ((a.w_is_bf16 != 0u) ? hix2_bf16_bits2f(emb_row[r]) : hix2_h_bits2f(emb_row[r]))
+                : 0.0f;
+            s_emb[r] = ev;
+            if (static_cast<uint32_t>(blockIdx.x) == 0u && a.out_embed_va != 0ull) {
+                if (a.out_embed_f16 != 0u) reinterpret_cast<G_PTR(uint16_t)>(a.out_embed_va)[r] = hix2_f2h_bits(ev);
+                else reinterpret_cast<G_PTR(float)>(a.out_embed_va)[r] = ev;
+            }
+        }
+        __syncthreads();
+    } else if (static_cast<uint32_t>(blockIdx.x) == 0u && a.out_embed_va != 0ull) {
+        for (uint32_t r = tid; r < a.rank; r += 128u) {
+            const float ev = (tok_id < emb_vocab)
+                ? ((a.w_is_bf16 != 0u) ? hix2_bf16_bits2f(emb_row[r]) : hix2_h_bits2f(emb_row[r]))
+                : 0.0f;
+            if (a.out_embed_f16 != 0u) reinterpret_cast<G_PTR(uint16_t)>(a.out_embed_va)[r] = hix2_f2h_bits(ev);
+            else reinterpret_cast<G_PTR(float)>(a.out_embed_va)[r] = ev;
+        }
+    }
+
+    const uint32_t v_base = static_cast<uint32_t>(blockIdx.x) * 16u + wave * 4u;
+    if (v_base >= a.vocab) return;
+
+    G_CPTR(uint16_t) h_base = reinterpret_cast<G_CPTR(uint16_t)>(a.markov_head_va);
+    G_PTR(float) logits = reinterpret_cast<G_PTR(float)>(a.logits_va);
+    const bool fast4 = (v_base + 3u < a.vocab) && (a.rank <= 256u) && ((a.rank & 7u) == 0u) &&
+        ((reinterpret_cast<uint64_t>(h_base) & 15ull) == 0ull);
+
+    if (fast4) {
+        for (uint32_t i = 0u; i < 4u; ++i) {
+            const uint32_t v = v_base + i;
+            G_CPTR(uint16_t) hr = h_base + static_cast<uint64_t>(v) * a.rank;
+            float acc = 0.0f;
+            for (uint32_t r = lane * 8u; r < a.rank; r += 256u) {
+                const uint4 w = *reinterpret_cast<G_CPTR(uint4)>(hr + r);
+                const uint32_t words[4] = { w.x, w.y, w.z, w.w };
+                #pragma unroll
+                for (uint32_t j = 0u; j < 4u; ++j) {
+                    const uint16_t lo = static_cast<uint16_t>(words[j] & 0xFFFFu);
+                    const uint16_t hi = static_cast<uint16_t>(words[j] >> 16);
+                    const float w0 = (a.w_is_bf16 != 0u) ? hix2_bf16_bits2f(lo) : hix2_h_bits2f(lo);
+                    const float w1 = (a.w_is_bf16 != 0u) ? hix2_bf16_bits2f(hi) : hix2_h_bits2f(hi);
+                    acc = fmaf(s_emb[r + j * 2u + 0u], w0, acc);
+                    acc = fmaf(s_emb[r + j * 2u + 1u], w1, acc);
+                }
+            }
+            const float s = hix2_wave_sum_f32(acc);
+            if (lane == 0u) logits[v] += s;
+        }
+        return;
+    }
+
+    for (uint32_t i = 0u; i < 4u; ++i) {
+        const uint32_t v = v_base + i;
+        if (v >= a.vocab) break;
+        G_CPTR(uint16_t) hr = h_base + static_cast<uint64_t>(v) * a.rank;
+        float acc = 0.0f;
+        for (uint32_t r = lane; r < a.rank; r += 32u) {
+            const float ev = (a.rank <= 256u)
+                ? s_emb[r]
+                : ((tok_id < emb_vocab) ? ((a.w_is_bf16 != 0u) ? hix2_bf16_bits2f(emb_row[r]) : hix2_h_bits2f(emb_row[r])) : 0.0f);
+            const float hv = (a.w_is_bf16 != 0u) ? hix2_bf16_bits2f(hr[r]) : hix2_h_bits2f(hr[r]);
+            acc = fmaf(ev, hv, acc);
+        }
+        const float s = hix2_wave_sum_f32(acc);
+        if (lane == 0u) logits[v] += s;
+    }
+}
+
 // 7. DSpark Confidence Head
 // Grid: (block_size, 1, 1), Block: (256, 1, 1)
 extern "C" __global__ __launch_bounds__(256)
@@ -400,8 +485,9 @@ void hix2_ds41_mxfp_moe_sort(Hix2Ds41MxfpMoeSortArgs a) {
     __syncthreads();
 
     for (uint32_t p = tid; p < pairs; p += 256u) {
-        const uint32_t eid = static_cast<uint32_t>(eids[p]) % a.n_experts;
-        atomicAdd(&s_cnt[eid], 1u);
+        const int32_t raw_id = eids[p];
+        if (raw_id < 0 || static_cast<uint32_t>(raw_id) >= a.n_experts) continue;
+        atomicAdd(&s_cnt[static_cast<uint32_t>(raw_id)], 1u);
     }
     __syncthreads();
 
@@ -424,7 +510,9 @@ void hix2_ds41_mxfp_moe_sort(Hix2Ds41MxfpMoeSortArgs a) {
     __syncthreads();
 
     for (uint32_t p = tid; p < pairs; p += 256u) {
-        const uint32_t eid = static_cast<uint32_t>(eids[p]) % a.n_experts;
+        const int32_t raw_id = eids[p];
+        if (raw_id < 0 || static_cast<uint32_t>(raw_id) >= a.n_experts) continue;
+        const uint32_t eid = static_cast<uint32_t>(raw_id);
         const uint32_t slot = atomicAdd(&s_pos[eid], 1u);
         sorted_ids[s_start[eid] + slot] = static_cast<int32_t>(p);
     }

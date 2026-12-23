@@ -468,7 +468,7 @@ pub const MlaKvStream = struct {
             .dev_idx = dev_idx,
             .head_dim = mc.head_dim,
             .elem_bytes = eb,
-            .max_items = @max(max_active_seqs, 1),
+            .max_items = @max(max_active_seqs, plan.n_owners),
             .arch = spec,
             .live_num_cus = live_num_cus,
         });
@@ -519,10 +519,23 @@ pub const MlaKvStream = struct {
         self.last_n_items = @intCast(items.len);
     }
 
-    pub fn makeResolveArgs(self: *const MlaKvStream, owner_idx: usize, n_items: u32) ResolveArgs {
+    pub fn writeResolveItemAt(self: *MlaKvStream, item_idx: u32, item: ResolveItem) !void {
+        if (item_idx >= self.cfg.max_items) return error.TooManyResolveItems;
+        self.host_resolve_items[item_idx] = item;
+        if (self.device) |dev| {
+            try dev.copyH2D(
+                self.resolve_items_buf.?,
+                @as(usize, item_idx) * @sizeOf(ResolveItem),
+                std.mem.asBytes(&self.host_resolve_items[item_idx]),
+            );
+        }
+        if (item_idx + 1 > self.last_n_items) self.last_n_items = item_idx + 1;
+    }
+
+    pub fn makeResolveArgsAt(self: *const MlaKvStream, owner_idx: usize, item_idx: u32, n_items: u32) ResolveArgs {
         const lo = self.ring.ownerLayout(owner_idx);
         return .{
-            .items_va = self.resolveItemsVa(),
+            .items_va = self.resolveItemsVa() + @as(u64, item_idx) * @sizeOf(ResolveItem),
             .res_va = self.ring.resVa(owner_idx),
             .slot_block_va = self.ring.slotBlockVa(owner_idx),
             .slot_state_va = self.ring.slotStateVa(owner_idx),
@@ -533,6 +546,10 @@ pub const MlaKvStream = struct {
             .n_rows = @intCast(lo.n_host_blocks),
             .n_slots = @intCast(lo.n_ring_slots),
         };
+    }
+
+    pub fn makeResolveArgs(self: *const MlaKvStream, owner_idx: usize, n_items: u32) ResolveArgs {
+        return self.makeResolveArgsAt(owner_idx, 0, n_items);
     }
 
     pub fn makeCopyMissesArgs(self: *const MlaKvStream, owner_idx: usize) CopyMissesArgs {

@@ -221,9 +221,15 @@ __device__ __forceinline__ void dsv41_megakernel_body(
                 G_CPTR(Hix2Ds41MegaLayerDesc) lay = layer_ptr(st, hix2_uniform_u32<true>(lp.layer_idx));
                 for (uint32_t m = cta; m < m_tokens; m += mega_ctas) {
                     mhc_sinkhorn20_redundant(st, lay->hc_attn_base_va, lay->hc_attn_scale_va, st->gates_va, m, tid, smem.mhc.proj);
+                    float pm[4] = { 0.0f, 0.0f, 0.0f, 0.0f };
+                    if (lp.has_prev != 0u) {
+                        G_CPTR(float) prev_g = reinterpret_cast<G_CPTR(float)>(st->prev_gates_va) + static_cast<uint64_t>(m) * 24u;
+                        #pragma unroll
+                        for (int i = 0; i < 4; ++i) pm[i] = prev_g[i];
+                    }
                     phase_rmsnorm_fwht_i8_row(
                         st->res_va, lay->attn_norm_va, (lay->flags & HIX2_DS41_LAY_ATTN_NORM_BF16) != 0u,
-                        true, lp.has_prev != 0u, smem.mhc.proj,
+                        true, lp.has_prev != 0u, pm,
                         st->norm_out_va, st->x_i8_va, st->x_sc_va,
                         st->hidden_size, st->hc_count, m, 0u, st->hi2_rot_in, st->hi2_col_seed,
                         st->rms_eps, tid, wave, lane, smem.mhc.red);
@@ -316,12 +322,17 @@ __device__ __forceinline__ void dsv41_megakernel_body(
                 }
                 if (cta == 0u) {
                     const uint32_t row_start = pos_start / ratio;
-                    G_PTR(uint16_t) main_kv = reinterpret_cast<G_PTR(uint16_t)>(st->main_kv_vas[owner]);
+                    const bool main_kv_i8 = ((st->state_flags & HIX2_DS41_ST_MAIN_KV_I8) != 0u);
+                    G_PTR(uint16_t) main_kv = main_kv_i8
+                        ? reinterpret_cast<G_PTR(uint16_t)>(st->comp_kv_tmp_va)
+                        : (reinterpret_cast<G_PTR(uint16_t)>(st->main_kv_vas[owner]) + static_cast<uint64_t>(row_start) * hd);
                     G_CPTR(uint16_t) kv_tmp = reinterpret_cast<G_CPTR(uint16_t)>(st->comp_kv_tmp_va);
                     G_CPTR(uint16_t) gt_tmp = reinterpret_cast<G_CPTR(uint16_t)>(st->comp_gate_tmp_va);
                     if (ratio == 1u) {
-                        const uint32_t n = m_tokens * hd;
-                        for (uint32_t i = tid; i < n; i += kThreads) main_kv[static_cast<uint64_t>(row_start) * hd + i] = kv_tmp[i];
+                        if (!main_kv_i8) {
+                            const uint32_t n = m_tokens * hd;
+                            for (uint32_t i = tid; i < n; i += kThreads) main_kv[i] = kv_tmp[i];
+                        }
                     } else {
                         G_PTR(uint16_t) pkv = reinterpret_cast<G_PTR(uint16_t)>(st->partial_kv_vas[owner]);
                         G_PTR(uint16_t) pgt = reinterpret_cast<G_PTR(uint16_t)>(st->partial_gate_vas[owner]);
@@ -330,7 +341,7 @@ __device__ __forceinline__ void dsv41_megakernel_body(
                             for (uint32_t d = tid; d < hd; d += kThreads) {
                                 const float g0 = hix2_h_bits2f(pgt[d]), g1 = hix2_h_bits2f(gt_tmp[d]);
                                 const float hi = fmaxf(g0, g1), p0 = exp_f32(g0 - hi), p1 = exp_f32(g1 - hi);
-                                main_kv[static_cast<uint64_t>(row_start) * hd + d] =
+                                main_kv[d] =
                                     hix2_f2h_bits((hix2_h_bits2f(pkv[d]) * p0 + hix2_h_bits2f(kv_tmp[d]) * p1) / (p0 + p1));
                             }
                             nr = 1u; tok_off = 1u;
@@ -342,7 +353,7 @@ __device__ __forceinline__ void dsv41_megakernel_body(
                                 const float g0 = hix2_h_bits2f(gt_tmp[static_cast<uint64_t>(t0) * hd + d]);
                                 const float g1 = hix2_h_bits2f(gt_tmp[static_cast<uint64_t>(t0 + 1u) * hd + d]);
                                 const float hi = fmaxf(g0, g1), p0 = exp_f32(g0 - hi), p1 = exp_f32(g1 - hi);
-                                main_kv[static_cast<uint64_t>(row_start + nr + pr) * hd + d] =
+                                main_kv[static_cast<uint64_t>(nr + pr) * hd + d] =
                                     hix2_f2h_bits((hix2_h_bits2f(kv_tmp[static_cast<uint64_t>(t0) * hd + d]) * p0 +
                                                    hix2_h_bits2f(kv_tmp[static_cast<uint64_t>(t0 + 1u) * hd + d]) * p1) / (p0 + p1));
                             }
@@ -371,7 +382,10 @@ __device__ __forceinline__ void dsv41_megakernel_body(
             case kPhCompNormPrep: {
                 G_CPTR(Hix2Ds41MegaLayerDesc) lay = layer_ptr(st, hix2_uniform_u32<true>(lp.layer_idx));
                 const uint32_t row_start = pos_start / lay->compress_ratio;
-                const uint64_t main_dst = st->main_kv_vas[lay->kv_source_slot] + static_cast<uint64_t>(row_start) * st->head_dim * 2ull;
+                const bool main_kv_i8 = ((st->state_flags & HIX2_DS41_ST_MAIN_KV_I8) != 0u);
+                const uint64_t main_dst = main_kv_i8
+                    ? st->comp_kv_tmp_va
+                    : (st->main_kv_vas[lay->kv_source_slot] + static_cast<uint64_t>(row_start) * st->head_dim * 2ull);
                 const uint32_t new_rows = hix2_uniform_u32<true>(lp.comp_new_rows);
                 for (uint32_t nr = cta; nr < new_rows; nr += mega_ctas) {
                     phase_rmsnorm_fwht_i8_row(
@@ -393,7 +407,10 @@ __device__ __forceinline__ void dsv41_megakernel_body(
                 const uint32_t ratio = lay->compress_ratio;
                 const uint32_t row_start = pos_start / ratio;
                 const uint32_t new_rows = hix2_uniform_u32<true>(lp.comp_new_rows);
-                const uint64_t main_dst = st->main_kv_vas[lay->kv_source_slot] + static_cast<uint64_t>(row_start) * st->head_dim * 2ull;
+                const bool main_kv_i8 = ((st->state_flags & HIX2_DS41_ST_MAIN_KV_I8) != 0u);
+                const uint64_t main_dst = main_kv_i8
+                    ? st->comp_kv_tmp_va
+                    : (st->main_kv_vas[lay->kv_source_slot] + static_cast<uint64_t>(row_start) * st->head_dim * 2ull);
                 if (lay->idx_wk_desc_va != 0ull) {
                     const uint64_t idx_dst = st->index_k_vas[lay->kv_source_slot] + static_cast<uint64_t>(row_start) * st->indexer_head_dim * 2ull;
                     for (uint32_t nr = cta; nr < new_rows; nr += mega_ctas) {
@@ -417,6 +434,10 @@ __device__ __forceinline__ void dsv41_megakernel_body(
                     st->compress_rope_theta, st->rope_compress_factor, st->rope_compress_beta_fast, st->rope_compress_beta_slow,
                     cta * kWaves + wave, mega_ctas * kWaves, lane);
                 grid_sync(true, false);
+                if (main_kv_i8) {
+                    phase_kv_quant_i8_g32(st, lay, new_rows, row_start, cta, mega_ctas, wave, lane);
+                    grid_sync(true, false);
+                }
                 if (tid == 0u) {
                     if ((lay->flags & HIX2_DS41_LAY_IS_INDEX_SOURCE) != 0u) schedule_v6(kSiteIdxWqB, kPhIdxScore);
                     else lp.phase = kPhMlaSplitK;
@@ -440,7 +461,11 @@ __device__ __forceinline__ void dsv41_megakernel_body(
             }
             case kPhMlaSplitK: {
                 G_CPTR(Hix2Ds41MegaLayerDesc) lay = layer_ptr(st, hix2_uniform_u32<true>(lp.layer_idx));
-                phase_mla_splitk_mqa8(st, lay, m_tokens, pos_start, cta, mega_ctas, wave, lane, smem.mla.s_k, smem.mla.s_valid);
+                if ((st->state_flags & HIX2_DS41_ST_MAIN_KV_I8) != 0u) {
+                    phase_mla_splitk_mqa8<true, MaxM>(st, lay, m_tokens, pos_start, cta, mega_ctas, wave, lane, smem);
+                } else {
+                    phase_mla_splitk_mqa8<false, MaxM>(st, lay, m_tokens, pos_start, cta, mega_ctas, wave, lane, smem);
+                }
                 grid_sync(true, false);
                 if (tid == 0u) lp.phase = kPhMlaReduce;
                 break;

@@ -256,7 +256,25 @@ pub const TpShardPlan = struct {
     head_vocab_offset: u32 = 0,
 };
 
+pub const SharedShardMode = enum { exact, padded };
+
+pub fn sharedShardModeFromEnv(m: util.env.Dsv41SharedShardEnv) SharedShardMode {
+    return switch (m) {
+        .exact => .exact,
+        .auto, .padded => .padded,
+    };
+}
+
 pub fn planTpSharding(mc: *const model_config.ModelConfig, tp_world: u32, tp_rank: u32) !TpShardPlan {
+    return planTpShardingEx(mc, tp_world, tp_rank, .exact);
+}
+
+pub fn planTpShardingEx(
+    mc: *const model_config.ModelConfig,
+    tp_world: u32,
+    tp_rank: u32,
+    shared_mode: SharedShardMode,
+) !TpShardPlan {
     if (tp_world != 1 and tp_world != 2 and tp_world != 4 and tp_world != 8) return error.UnsupportedTpWorld;
     if (tp_rank >= tp_world) return error.InvalidTpRank;
     const o_groups = ds41_cfg.oGroups(mc);
@@ -275,25 +293,45 @@ pub fn planTpSharding(mc: *const model_config.ModelConfig, tp_world: u32, tp_ran
         mc.shared_expert_intermediate_size
     else
         mc.intermediate_size;
-    // Pick the largest power-of-two shard count dividing tp_world where shared_inter
-    // divides cleanly on quant_align (and hi2_blk_k) boundaries (e.g. 2304 @ tp=8,
-    // align=128 -> 2x1152 on ranks 0 & 4 with zero repack).
-    var sh_groups: u32 = 1;
-    var cand_sh: u32 = tp_world;
-    while (cand_sh > 1) : (cand_sh /= 2) {
-        if ((tp_world % cand_sh) == 0 and (sh_inter % cand_sh) == 0 and
-            ((sh_inter / cand_sh) % quant_align) == 0 and
-            (mc.hi2_blk_k == 0 or ((sh_inter / cand_sh) % mc.hi2_blk_k) == 0))
-        {
-            sh_groups = cand_sh;
-            break;
+    const stride_align: u32 = if (mc.hi2_blk_k > 0)
+        (quant_align / std.math.gcd(quant_align, mc.hi2_blk_k)) * mc.hi2_blk_k
+    else
+        quant_align;
+
+    var shared_active = true;
+    var shared_sharded = false;
+    var shared_inter_loc: u32 = sh_inter;
+    var shared_inter_start: u32 = 0;
+
+    if (shared_mode == .padded and tp_world > 1 and (sh_inter % stride_align) == 0) {
+        const min_chunk = (sh_inter + tp_world - 1) / tp_world;
+        const shard_local = std.mem.alignForward(u32, min_chunk, stride_align);
+        const active_ranks = (sh_inter + shard_local - 1) / shard_local;
+        shared_active = (tp_rank < active_ranks);
+        shared_sharded = (active_ranks > 1);
+        shared_inter_start = if (shared_active and shared_sharded) tp_rank * shard_local else 0;
+        shared_inter_loc = if (shared_active) @min(shard_local, sh_inter - shared_inter_start) else shard_local;
+    } else {
+        // Pick the largest power-of-two shard count dividing tp_world where shared_inter
+        // divides cleanly on quant_align (and hi2_blk_k) boundaries (e.g. 2304 @ tp=8,
+        // align=128 -> 2x1152 on ranks 0 & 4 with zero repack).
+        var sh_groups: u32 = 1;
+        var cand_sh: u32 = tp_world;
+        while (cand_sh > 1) : (cand_sh /= 2) {
+            if ((tp_world % cand_sh) == 0 and (sh_inter % cand_sh) == 0 and
+                ((sh_inter / cand_sh) % quant_align) == 0 and
+                (mc.hi2_blk_k == 0 or ((sh_inter / cand_sh) % mc.hi2_blk_k) == 0))
+            {
+                sh_groups = cand_sh;
+                break;
+            }
         }
+        const sh_stride: u32 = tp_world / sh_groups;
+        shared_active = (sh_groups == tp_world) or ((tp_rank % sh_stride) == 0);
+        shared_sharded = (sh_groups > 1);
+        shared_inter_loc = sh_inter / sh_groups;
+        shared_inter_start = if (shared_active and shared_sharded) (tp_rank / sh_stride) * shared_inter_loc else 0;
     }
-    const sh_stride: u32 = tp_world / sh_groups;
-    const shared_active = (sh_groups == tp_world) or ((tp_rank % sh_stride) == 0);
-    const shared_sharded = (sh_groups > 1);
-    const shared_inter_loc = sh_inter / sh_groups;
-    const shared_inter_start: u32 = if (shared_active and shared_sharded) (tp_rank / sh_stride) * shared_inter_loc else 0;
 
     const inter = mc.intermediate_size;
     const moe_ep_ok = (tp_world > 1) and ((mc.n_routed_experts % tp_world) == 0);
@@ -353,6 +391,8 @@ pub const LayerWeights = struct {
     ffn_norm_is_bf16: bool,
     gate_w_va: u64,
     gate_w_is_bf16: bool,
+    gate_i8_va: u64 = 0,
+    gate_sc_va: u64 = 0,
     gate_bias_va: u64,
     shared_w1: ?Ds41Mat = null,
     shared_w3: ?Ds41Mat = null,
@@ -992,6 +1032,70 @@ fn uploadRawF16OrBf16Rows(
     return .{ .va = s.va, .is_bf16 = (tv.meta.dtype == .bf16) };
 }
 
+pub const QuantizedRowsI8 = struct {
+    q: []i8,
+    sc: []f32,
+
+    pub fn deinit(self: *const QuantizedRowsI8, allocator: std.mem.Allocator) void {
+        allocator.free(self.q);
+        allocator.free(self.sc);
+    }
+};
+
+/// Symmetric per-row INT8 quantization (matching `hix2_ds41_router_quant_x_i8`:
+/// `scale = absmax / 127.0`, rounded to nearest-even and clamped to `[-127, 127]`).
+pub fn quantizeRowsSymI8(
+    allocator: std.mem.Allocator,
+    raw_bytes: []const u8,
+    dtype: st.DType,
+    n_rows: usize,
+    k_cols: usize,
+) !QuantizedRowsI8 {
+    const elem_bytes: usize = switch (dtype) {
+        .bf16, .f16 => 2,
+        .f32 => 4,
+        else => return error.UnsupportedDType,
+    };
+    const need = n_rows * k_cols * elem_bytes;
+    if (raw_bytes.len < need) return error.InvalidShape;
+
+    const q = try allocator.alloc(i8, n_rows * k_cols);
+    errdefer allocator.free(q);
+    const sc = try allocator.alloc(f32, n_rows);
+    errdefer allocator.free(sc);
+
+    for (0..n_rows) |r| {
+        const row_off = r * k_cols;
+        var amax: f32 = 0.0;
+        for (0..k_cols) |c| {
+            const b = (row_off + c) * elem_bytes;
+            const v: f32 = switch (dtype) {
+                .bf16 => @bitCast(@as(u32, std.mem.readInt(u16, raw_bytes[b..][0..2], .little)) << 16),
+                .f16 => @floatCast(@as(f16, @bitCast(std.mem.readInt(u16, raw_bytes[b..][0..2], .little)))),
+                .f32 => @bitCast(std.mem.readInt(u32, raw_bytes[b..][0..4], .little)),
+                else => unreachable,
+            };
+            const av = @abs(v);
+            if (av > amax) amax = av;
+        }
+        sc[r] = amax * (1.0 / 127.0);
+        const inv: f32 = if (amax > 0.0) 127.0 / amax else 0.0;
+        for (0..k_cols) |c| {
+            const b = (row_off + c) * elem_bytes;
+            const v: f32 = switch (dtype) {
+                .bf16 => @bitCast(@as(u32, std.mem.readInt(u16, raw_bytes[b..][0..2], .little)) << 16),
+                .f16 => @floatCast(@as(f16, @bitCast(std.mem.readInt(u16, raw_bytes[b..][0..2], .little)))),
+                .f32 => @bitCast(std.mem.readInt(u32, raw_bytes[b..][0..4], .little)),
+                else => unreachable,
+            };
+            const r_val = @round(v * inv);
+            const clamped = std.math.clamp(r_val, -127.0, 127.0);
+            q[row_off + c] = @intFromFloat(clamped);
+        }
+    }
+    return .{ .q = q, .sc = sc };
+}
+
 fn uploadRawF16OrBf16(
     device: hal.DeviceHAL,
     arena: *VramArena,
@@ -1503,6 +1607,9 @@ fn measureLayerDenseBytes(
         const k = try std.fmt.bufPrint(&nb, "layers.{d}.{s}", .{ layer, dn });
         if (try getTensorMeta(src, k)) |tm| {
             total += tm.numel() * 4 + 512;
+            if (std.mem.eql(u8, dn, "ffn.gate.weight") and tm.ndim == 2) {
+                total += tm.numel() + @as(usize, @intCast(tm.shape[0])) * 4 + 512;
+            }
         }
     }
     return total;
@@ -1676,7 +1783,7 @@ pub fn measureModelFootprintEx(
         break :blk .{ .dir = &(dir_opt.?) };
     };
     const mc = try resolveEffectiveModelConfig(src, mc_in);
-    const plan = try planTpSharding(&mc, tp_world, tp_rank);
+    const plan = try planTpShardingEx(&mc, tp_world, tp_rank, sharedShardModeFromEnv(util.env.getDsv41SharedShardMode()));
 
     const emb_m = (try getTensorMeta(src, "embed.weight")) orelse return error.MissingTensor;
     const head_m = if (plan.head_vocab_local > 0) (try getTensorMeta(src, "head.weight")) orelse return error.MissingTensor else null;
@@ -1896,7 +2003,7 @@ pub fn loadFromPathEx(
         break :blk .{ .dir = &(dir_opt.?) };
     };
     const mc = try resolveEffectiveModelConfig(src, mc_in);
-    const plan = try planTpSharding(&mc, tp_world, tp_rank);
+    const plan = try planTpShardingEx(&mc, tp_world, tp_rank, sharedShardModeFromEnv(util.env.getDsv41SharedShardMode()));
 
     var engram_rt_opt: ?engram_mod.EngramRuntimeData = null;
     errdefer if (engram_rt_opt) |*er| er.deinit();
@@ -2047,7 +2154,21 @@ pub fn loadFromPathEx(
 
     var mtp_opt: ?mtp_mod.MtpWeights = null;
     errdefer if (mtp_opt) |*m| m.deinit();
-    if (tp_rank == 0 and dir_opt != null) {
+    const mtp_ep_plan = mtp_mod.planMtpEpSharding(ds41_cfg.dsparkExperts(&mc), tp_world, tp_rank);
+    const mtp_head_compat = mtp_mod.canUseMtpWithHeadPlan(ds41_cfg.dsparkExperts(&mc), tp_world, plan.head_sharded);
+    const load_mtp_on_this_rank = mtp_head_compat and (mtp_ep_plan.is_ep or tp_rank == 0);
+    if (!mtp_head_compat and (opts.speculator_mode == .mtp or opts.speculator_mode == .dspark)) {
+        return error.UnsupportedTpGeometry;
+    }
+    if (!mtp_head_compat and opts.speculator_mode == .auto and tp_rank == 0) {
+        if (dir_opt) |*dir_ptr| {
+            if (mtp_mod.MtpWeights.hasMtpInDir(dir_ptr)) {
+                try out_log.print("[dsv41-mtp] skipped: head_sharded=true with non-EP DSpark fallback (expert count not divisible by tp_world)\n", .{});
+                try out_log.flush();
+            }
+        }
+    }
+    if (load_mtp_on_this_rank and dir_opt != null) {
         const dir_ptr = &dir_opt.?;
         const has_mtp_files = mtp_mod.MtpWeights.hasMtpInDir(dir_ptr);
         const want_mtp = switch (opts.speculator_mode) {
@@ -2058,7 +2179,17 @@ pub fn loadFromPathEx(
         };
         if (want_mtp) {
             if (!has_mtp_files) return error.MissingMtpWeights;
-            mtp_opt = try mtp_mod.MtpWeights.loadFromDir(allocator, device, dev_idx, mem_kind, dir_ptr, &mc, out_log);
+            mtp_opt = try mtp_mod.MtpWeights.loadFromDirEx(
+                allocator,
+                device,
+                dev_idx,
+                mem_kind,
+                dir_ptr,
+                &mc,
+                mtp_ep_plan.ep_world,
+                mtp_ep_plan.ep_rank,
+                out_log,
+            );
             total_vram += mtp_opt.?.total_vram_bytes;
         }
     } else if (tp_rank == 0 and (opts.speculator_mode == .mtp or opts.speculator_mode == .dspark)) {
@@ -2355,10 +2486,21 @@ pub fn loadFromPathEx(
             defer tv.deinit();
             break :blk try uploadNormF16OrBf16(allocator, device, &l_arena, tv);
         };
+        var gate_i8_va: u64 = 0;
+        var gate_sc_va: u64 = 0;
         const gate_w = blk: {
             var tv = try reqTensorView(allocator, src, try std.fmt.bufPrint(&nb, "layers.{d}.ffn.gate.weight", .{l}));
             defer tv.deinit();
-            break :blk try uploadRawF16OrBf16(device, &l_arena, tv);
+            const uploaded = try uploadRawF16OrBf16(device, &l_arena, tv);
+            if (!is_metal and util.env.getDsv41RouterI8Mode() != .off and tv.meta.ndim == 2) {
+                const n_rows: usize = @intCast(tv.meta.shape[0]);
+                const k_cols: usize = @intCast(tv.meta.shape[1]);
+                const qr = try quantizeRowsSymI8(allocator, tv.bytes, tv.meta.dtype, n_rows, k_cols);
+                defer qr.deinit(allocator);
+                gate_i8_va = (try l_arena.allocUpload(device, std.mem.sliceAsBytes(qr.q), 256)).va;
+                gate_sc_va = (try l_arena.allocUpload(device, std.mem.sliceAsBytes(qr.sc), 256)).va;
+            }
+            break :blk uploaded;
         };
         const gate_bias_va: u64 = if (try getTensorView(allocator, src, try std.fmt.bufPrint(&nb, "layers.{d}.ffn.gate.bias", .{l}))) |br| blk: {
             var tv = br;
@@ -2751,6 +2893,8 @@ pub fn loadFromPathEx(
             .ffn_norm_is_bf16 = ffn_norm.is_bf16,
             .gate_w_va = gate_w.va,
             .gate_w_is_bf16 = gate_w.is_bf16,
+            .gate_i8_va = gate_i8_va,
+            .gate_sc_va = gate_sc_va,
             .gate_bias_va = gate_bias_va,
             .shared_w1 = sh_w1,
             .shared_w3 = sh_w3,
@@ -3139,6 +3283,69 @@ test "deepseek41 planTpSharding selects TP vs EP fallback for HI2 v6 vs MXFP" {
     try std.testing.expect(!p_sh_r1.shared_active);
     try std.testing.expectEqual(@as(u32, 8), engramWkvShardDivisor(25600, 8));
     try std.testing.expectEqual(@as(u32, 1), engramWkvShardDivisor(25616, 8));
+
+    // Padded rot_in=128-aligned shared_expert sharding: 2304 @ TP=8 -> 6x384 (ranks 0..5),
+    // 1536 @ TP=8 -> 6x256, 2304 @ TP=2 -> 2x1152, partial tail 1408 @ TP=8 -> 5x256 + 128.
+    for (0..6) |r| {
+        const pr = try planTpShardingEx(&mc_hi2_sh2304, 8, @intCast(r), .padded);
+        try std.testing.expect(pr.shared_active and pr.shared_sharded);
+        try std.testing.expectEqual(@as(u32, @intCast(r * 384)), pr.shared_inter_start);
+        try std.testing.expectEqual(@as(u32, 384), pr.shared_inter_local);
+    }
+    for (6..8) |r| {
+        const pr = try planTpShardingEx(&mc_hi2_sh2304, 8, @intCast(r), .padded);
+        try std.testing.expect(!pr.shared_active);
+    }
+    const p_sh_tp2 = try planTpShardingEx(&mc_hi2_sh2304, 2, 1, .padded);
+    try std.testing.expect(p_sh_tp2.shared_active and p_sh_tp2.shared_sharded);
+    try std.testing.expectEqual(@as(u32, 1152), p_sh_tp2.shared_inter_start);
+    try std.testing.expectEqual(@as(u32, 1152), p_sh_tp2.shared_inter_local);
+
+    const p_1536_5 = try planTpShardingEx(&mc_hi2, 8, 5, .padded);
+    const p_1536_6 = try planTpShardingEx(&mc_hi2, 8, 6, .padded);
+    try std.testing.expect(p_1536_5.shared_active);
+    try std.testing.expectEqual(@as(u32, 256), p_1536_5.shared_inter_local);
+    try std.testing.expect(!p_1536_6.shared_active);
+
+    var mc_hi2_1408 = mc_hi2;
+    mc_hi2_1408.shared_expert_intermediate_size = 1408;
+    const p_1408_4 = try planTpShardingEx(&mc_hi2_1408, 8, 4, .padded);
+    const p_1408_5 = try planTpShardingEx(&mc_hi2_1408, 8, 5, .padded);
+    const p_1408_6 = try planTpShardingEx(&mc_hi2_1408, 8, 6, .padded);
+    try std.testing.expect(p_1408_4.shared_active and p_1408_5.shared_active and !p_1408_6.shared_active);
+    try std.testing.expectEqual(@as(u32, 256), p_1408_4.shared_inter_local);
+    try std.testing.expectEqual(@as(u32, 5 * 256), p_1408_5.shared_inter_start);
+    try std.testing.expectEqual(@as(u32, 128), p_1408_5.shared_inter_local);
+}
+
+test "deepseek41 quantizeRowsSymI8 matches symmetric per-row Q8 quantization" {
+    const allocator = std.testing.allocator;
+    const src_f32 = [_]f32{ 0.0, 1.0, -2.0, 0.5, 0.0, 0.0, 0.0, 0.0 };
+    const qr = try quantizeRowsSymI8(allocator, std.mem.sliceAsBytes(&src_f32), .f32, 2, 4);
+    defer qr.deinit(allocator);
+    try std.testing.expectApproxEqAbs(@as(f32, 2.0 / 127.0), qr.sc[0], 1e-6);
+    try std.testing.expectEqual(@as(i8, 0), qr.q[0]);
+    try std.testing.expectEqual(@as(i8, 64), qr.q[1]);
+    try std.testing.expectEqual(@as(i8, -127), qr.q[2]);
+    try std.testing.expectEqual(@as(i8, 32), qr.q[3]);
+    try std.testing.expectEqual(@as(f32, 0.0), qr.sc[1]);
+    for (qr.q[4..8]) |v| try std.testing.expectEqual(@as(i8, 0), v);
+
+    const src_f16 = [_]f16{ -1.5, 0.75, 0.0, 3.0 };
+    const qr16 = try quantizeRowsSymI8(allocator, std.mem.sliceAsBytes(&src_f16), .f16, 1, 4);
+    defer qr16.deinit(allocator);
+    try std.testing.expectApproxEqAbs(@as(f32, 3.0 / 127.0), qr16.sc[0], 1e-6);
+    try std.testing.expectEqual(@as(i8, -64), qr16.q[0]);
+    try std.testing.expectEqual(@as(i8, 127), qr16.q[3]);
+
+    const src_bf16 = [_]u16{
+        @intCast(@as(u32, @bitCast(@as(f32, 2.0))) >> 16),
+        @intCast(@as(u32, @bitCast(@as(f32, -1.0))) >> 16),
+    };
+    const qr_bf = try quantizeRowsSymI8(allocator, std.mem.sliceAsBytes(&src_bf16), .bf16, 1, 2);
+    defer qr_bf.deinit(allocator);
+    try std.testing.expectEqual(@as(i8, 127), qr_bf.q[0]);
+    try std.testing.expectEqual(@as(i8, -64), qr_bf.q[1]);
 }
 
 test "deepseek41 QuantMode.fromModelConfig maps HI2 v6 and MXFP modes" {

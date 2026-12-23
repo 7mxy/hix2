@@ -352,6 +352,150 @@ void hix2_ds41_mhc_gates_p1(Hix2Ds41MhcGatesSplitArgs a) {
     }
 }
 
+// Tiled M=Tm rows/CTA split-K phase 1 for mHC gates: reads each fn row ONCE per Tm tokens
+// and writes the exact existing part_va[m, n_chunks, 25] layout (so p2 stays unchanged).
+// Grid: (3, n_chunks, ceil(m_tokens / Tm)), Block: (128, 1, 1).
+// blockIdx.x = row-group (0..2, 8 fn rows per CTA) keeps all 3 row-groups co-scheduled on the same L2 res slice.
+template <uint32_t Tm>
+__device__ __forceinline__ void ds41_mhc_p1_tile_impl(Hix2Ds41MhcGatesSplitArgs a) {
+    const uint32_t r_grp = blockIdx.x;
+    const uint32_t ch = blockIdx.y;
+    const uint32_t m_base = blockIdx.z * Tm;
+    if (r_grp >= 3u || ch >= a.n_chunks || m_base >= a.m_tokens) return;
+
+    const uint32_t tid = threadIdx.x;
+    const uint32_t lane = tid & 31u;
+    const uint32_t wave = tid >> 5;
+    const uint32_t dim4 = a.hidden * 4u;
+    const uint32_t r_base = r_grp * 8u;
+    const uint32_t m_cnt = (a.m_tokens - m_base < Tm) ? (a.m_tokens - m_base) : Tm;
+
+    G_CPTR(uint16_t) res16_b = reinterpret_cast<G_CPTR(uint16_t)>(a.res_va) + static_cast<uint64_t>(m_base) * dim4;
+    G_CPTR(float) res32_b = reinterpret_cast<G_CPTR(float)>(a.res_va) + static_cast<uint64_t>(m_base) * dim4;
+    G_CPTR(float) fn = reinterpret_cast<G_CPTR(float)>(a.fn_va);
+
+    __shared__ float s_red[4][9];
+    float sq[Tm];
+    float p[Tm][8];
+    #pragma unroll
+    for (uint32_t t = 0u; t < Tm; ++t) {
+        sq[t] = 0.0f;
+        #pragma unroll
+        for (int r = 0; r < 8; ++r) p[t][r] = 0.0f;
+    }
+
+    const bool res_aligned = (a.res_is_f32 != 0u)
+        ? ((a.res_va & 15ull) == 0ull)
+        : ((a.res_va & 7ull) == 0ull);
+    const bool vec4_ok = ((dim4 & 3u) == 0u) && ((a.fn_va & 15ull) == 0ull) && res_aligned;
+    if (vec4_ok) {
+        const uint32_t dim4_v = dim4 >> 2;
+        const uint32_t q = dim4_v / a.n_chunks;
+        const uint32_t rem = dim4_v % a.n_chunks;
+        const uint32_t cv0 = ch * q + ((ch < rem) ? ch : rem);
+        const uint32_t cv1 = cv0 + q + ((ch < rem) ? 1u : 0u);
+        for (uint32_t cv = cv0 + tid; cv < cv1; cv += 128u) {
+            // Process fn in four 2-row groups with per-row sched fences so LLVM keeps 1 rv + 2 fv
+            // live at a time (~96-112 VGPRs for Tm=8, ~64 for Tm=4) with zero spills or v_movrel.
+            #pragma unroll
+            for (int grp = 0; grp < 4; ++grp) {
+                uint4 fv[2];
+                G_CPTR(uint4) fn_p = reinterpret_cast<G_CPTR(uint4)>(
+                    fn + (static_cast<uint64_t>(r_base + static_cast<uint32_t>(grp * 2)) * dim4) +
+                    static_cast<uint64_t>(cv) * 4u);
+                #pragma unroll
+                for (int j = 0; j < 2; ++j) {
+                    fv[j] = *fn_p;
+                    fn_p += dim4_v;
+                }
+                #pragma unroll
+                for (uint32_t t = 0u; t < Tm; ++t) {
+                    if (t >= m_cnt) break;
+                    float v0, v1, v2, v3;
+                    if (a.res_is_f32 != 0u) {
+                        const uint4 rv = *reinterpret_cast<G_CPTR(uint4)>(res32_b + static_cast<uint64_t>(t) * dim4 + static_cast<uint64_t>(cv) * 4u);
+                        v0 = __uint_as_float(rv.x);
+                        v1 = __uint_as_float(rv.y);
+                        v2 = __uint_as_float(rv.z);
+                        v3 = __uint_as_float(rv.w);
+                    } else {
+                        const uint2 rp = *reinterpret_cast<G_CPTR(uint2)>(res16_b + static_cast<uint64_t>(t) * dim4 + static_cast<uint64_t>(cv) * 4u);
+                        hix2_unpack_h2_word(rp.x, v0, v1);
+                        hix2_unpack_h2_word(rp.y, v2, v3);
+                    }
+                    if (grp == 0 && r_grp == 0u) {
+                        sq[t] = fmaf(v0, v0, fmaf(v1, v1, fmaf(v2, v2, fmaf(v3, v3, sq[t]))));
+                    }
+                    #pragma unroll
+                    for (int j = 0; j < 2; ++j) {
+                        const int r = grp * 2 + j;
+                        p[t][r] = fmaf(v0, __uint_as_float(fv[j].x),
+                                  fmaf(v1, __uint_as_float(fv[j].y),
+                                  fmaf(v2, __uint_as_float(fv[j].z),
+                                  fmaf(v3, __uint_as_float(fv[j].w), p[t][r]))));
+                        asm volatile("" : "+v"(p[t][r]));
+                    }
+                }
+            }
+        }
+    } else {
+        const uint32_t q = dim4 / a.n_chunks;
+        const uint32_t rem = dim4 % a.n_chunks;
+        const uint32_t c0 = ch * q + ((ch < rem) ? ch : rem);
+        const uint32_t c1 = c0 + q + ((ch < rem) ? 1u : 0u);
+        for (uint32_t c = c0 + tid; c < c1; c += 128u) {
+            float fv[8];
+            #pragma unroll
+            for (int r = 0; r < 8; ++r) {
+                fv[r] = fn[static_cast<uint64_t>(r_base + static_cast<uint32_t>(r)) * dim4 + c];
+            }
+            #pragma unroll
+            for (uint32_t t = 0u; t < Tm; ++t) {
+                if (t >= m_cnt) break;
+                const float v = (a.res_is_f32 != 0u)
+                    ? res32_b[static_cast<uint64_t>(t) * dim4 + c]
+                    : hix2_h_bits2f(res16_b[static_cast<uint64_t>(t) * dim4 + c]);
+                if (r_grp == 0u) sq[t] = fmaf(v, v, sq[t]);
+                #pragma unroll
+                for (int r = 0; r < 8; ++r) p[t][r] = fmaf(v, fv[r], p[t][r]);
+            }
+        }
+    }
+
+    #pragma unroll
+    for (uint32_t t = 0u; t < Tm; ++t) {
+        if (t >= m_cnt) break;
+        if (r_grp == 0u) {
+            const float s = hix2_wave_sum_f32(sq[t]);
+            if (lane == 0u) s_red[wave][8] = s;
+        }
+        #pragma unroll
+        for (int r = 0; r < 8; ++r) {
+            const float s = hix2_wave_sum_f32(p[t][r]);
+            if (lane == 0u) s_red[wave][r] = s;
+        }
+        __syncthreads();
+        const uint32_t m = m_base + t;
+        G_PTR(float) dst = reinterpret_cast<G_PTR(float)>(a.part_va) + (static_cast<uint64_t>(m) * a.n_chunks + ch) * 25u;
+        if (tid < 8u) {
+            dst[r_base + tid] = (s_red[0][tid] + s_red[1][tid]) + (s_red[2][tid] + s_red[3][tid]);
+        } else if (r_grp == 0u && tid == 8u) {
+            dst[24u] = (s_red[0][8] + s_red[1][8]) + (s_red[2][8] + s_red[3][8]);
+        }
+        __syncthreads();
+    }
+}
+
+extern "C" __global__ __launch_bounds__(128)
+void hix2_ds41_mhc_gates_p1_m4(Hix2Ds41MhcGatesSplitArgs a) {
+    ds41_mhc_p1_tile_impl<4u>(a);
+}
+
+extern "C" __global__ __launch_bounds__(128)
+void hix2_ds41_mhc_gates_p1_m8(Hix2Ds41MhcGatesSplitArgs a) {
+    ds41_mhc_p1_tile_impl<8u>(a);
+}
+
 extern "C" __global__ __launch_bounds__(32)
 void hix2_ds41_mhc_gates_p2(Hix2Ds41MhcGatesSplitArgs a) {
     const uint32_t m = blockIdx.x;

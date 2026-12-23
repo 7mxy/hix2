@@ -20,6 +20,7 @@ const ds41_cfg = @import("config.zig");
 pub const MEGA_MAX_CTAS: u32 = 96;
 pub const MEGA_MAX_M: u32 = 8;
 pub const MEGA_MAX_COMPRESS_LEVELS: usize = 4;
+pub const MEGA_MAX_INDEX_LEVELS: usize = 16;
 pub const MEGA_TIMEOUT_MS: u32 = 5000;
 pub const MEGA_SYNC_WORDS: usize = 256;
 pub const MEGA_ABORT_BYTE_OFF: usize = 128 * 4;
@@ -66,6 +67,7 @@ pub const LAY_FFN_NORM_BF16: u32 = 1 << 12;
 pub const LAY_GATE_W_BF16: u32 = 1 << 13;
 pub const LAY_HAS_WGATE: u32 = 1 << 14;
 pub const LAY_DSPARK_TAP: u32 = 1 << 15;
+pub const LAY_ENGRAM_WKV_SHARDED: u32 = 1 << 16;
 
 pub const ST_EMBED_BF16: u32 = 1 << 0;
 pub const ST_FINAL_NORM_BF16: u32 = 1 << 1;
@@ -75,6 +77,7 @@ pub const ST_NORM_TOPK_PROB: u32 = 1 << 4;
 pub const ST_HEAD_SHARDED: u32 = 1 << 5;
 pub const ST_MOE_IS_EP: u32 = 1 << 6;
 pub const ST_ALLOW_NO_ENGRAM: u32 = 1 << 7;
+pub const ST_MAIN_KV_I8: u32 = 1 << 8;
 
 pub const Hix2Ds41MegaLayerDesc = extern struct {
     compress_ratio: u32 = 0,
@@ -167,7 +170,7 @@ pub const Hix2Ds41MegaState = extern struct {
     index_k_vas: [MEGA_MAX_COMPRESS_LEVELS]u64 = @splat(0),
     partial_kv_vas: [MEGA_MAX_COMPRESS_LEVELS]u64 = @splat(0),
     partial_gate_vas: [MEGA_MAX_COMPRESS_LEVELS]u64 = @splat(0),
-    selected_slots_vas: [MEGA_MAX_COMPRESS_LEVELS]u64 = @splat(0),
+    selected_slots_vas: [MEGA_MAX_INDEX_LEVELS]u64 = @splat(0),
     res_va: u64 = 0,
     gates_va: u64 = 0,
     prev_gates_va: u64 = 0,
@@ -282,7 +285,7 @@ comptime {
     if (@sizeOf(Hix2Ds41MegaLayerDesc) != 392) @compileError("Hix2Ds41MegaLayerDesc size mismatch");
     if (@sizeOf(Hix2Ds41StepPacket) != 128) @compileError("Hix2Ds41StepPacket size mismatch");
     if (@offsetOf(Hix2Ds41StepPacket, "done_seq") != 64) @compileError("Hix2Ds41StepPacket cacheline split mismatch");
-    if (@sizeOf(Hix2Ds41MegaState) != 776 + 16) @compileError("Hix2Ds41MegaState size mismatch");
+    if (@sizeOf(Hix2Ds41MegaState) != 888) @compileError("Hix2Ds41MegaState size mismatch");
     if (@sizeOf(Hix2Ds41MegaLaunchArgs) != 8) @compileError("Hix2Ds41MegaLaunchArgs size mismatch");
     if (@sizeOf(Hix2Ds41MegaSliceArgs) != 24) @compileError("Hix2Ds41MegaSliceArgs size mismatch");
     if (@sizeOf(Hix2Ds41MegaLayerDesc) != @sizeOf(abi.Hix2Ds41MegaLayerDesc)) @compileError("Hix2Ds41MegaLayerDesc ABI drift");
@@ -811,7 +814,14 @@ test "dsv41 megakernel ABI sizes and cacheline packet alignment" {
     try std.testing.expectEqual(@as(usize, 392), @sizeOf(Hix2Ds41MegaLayerDesc));
     try std.testing.expectEqual(@as(usize, 128), @sizeOf(Hix2Ds41StepPacket));
     try std.testing.expectEqual(@as(usize, 64), @offsetOf(Hix2Ds41StepPacket, "done_seq"));
-    try std.testing.expectEqual(@as(usize, 792), @sizeOf(Hix2Ds41MegaState));
+    try std.testing.expectEqual(@as(usize, 888), @sizeOf(Hix2Ds41MegaState));
+    try std.testing.expectEqual(@as(usize, 16), MEGA_MAX_INDEX_LEVELS);
+    var st_idx = Hix2Ds41MegaState{};
+    st_idx.selected_slots_vas[4] = 0xDEAD_BEEF_0004;
+    st_idx.selected_slots_vas[7] = 0xDEAD_BEEF_0007;
+    try std.testing.expectEqual(@as(u64, 0xDEAD_BEEF_0004), st_idx.selected_slots_vas[4]);
+    try std.testing.expectEqual(@as(u64, 0xDEAD_BEEF_0007), st_idx.selected_slots_vas[7]);
+    try std.testing.expectEqual(@as(u64, 0), st_idx.res_va);
     try std.testing.expectEqual(@as(usize, 8), @sizeOf(Hix2Ds41MegaLaunchArgs));
     try std.testing.expectEqual(@as(usize, 24), @sizeOf(Hix2Ds41MegaSliceArgs));
 
@@ -917,4 +927,20 @@ test "dsv41 megakernel 3-segment Engram SliceRange plan and TP=2 shared 1152" {
     try std.testing.expectEqual(@as(u32, 1152), st.shared_inter_local);
     try std.testing.expectEqual(@as(u32, 0), st.shared_inter_local & 127);
     try std.testing.expectEqual(@as(u32, 0), st.mla_kvstream_flags);
+    try std.testing.expectEqual(@as(u32, 1 << 16), LAY_ENGRAM_WKV_SHARDED);
+    try std.testing.expectEqual(@as(u32, 1 << 8), ST_MAIN_KV_I8);
+
+    // Padded 128-aligned TP=8 shared_expert sharding (2304 -> 6 x 384, ranks 6..7 inactive).
+    const weights_mod = @import("weights.zig");
+    mc.quant_format = .hi2_v6_0;
+    mc.hi2_rot_in = 128;
+    const p2_0 = try weights_mod.planTpShardingEx(&mc, 2, 0, .padded);
+    try std.testing.expectEqual(@as(u32, 1152), p2_0.shared_inter_local);
+    try std.testing.expect(p2_0.shared_active and p2_0.shared_sharded);
+    const p8_5 = try weights_mod.planTpShardingEx(&mc, 8, 5, .padded);
+    const p8_6 = try weights_mod.planTpShardingEx(&mc, 8, 6, .padded);
+    try std.testing.expect(p8_5.shared_active and p8_5.shared_sharded);
+    try std.testing.expectEqual(@as(u32, 5 * 384), p8_5.shared_inter_start);
+    try std.testing.expectEqual(@as(u32, 384), p8_5.shared_inter_local);
+    try std.testing.expect(!p8_6.shared_active);
 }

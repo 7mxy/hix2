@@ -1962,6 +1962,7 @@ pub fn runDeepSeek41Serve(opts: DeepSeek41ServeOpts, out: anytype) !void {
         .host_embed = (c.host_embed_opt == @as(?bool, true)),
         .kv_resident_tokens = dsv41_kv_ring,
         .kv_i8 = dsv41_kv_i8,
+        .enforce_zero_eager_decode = (c.topo.backend != .metal),
     };
 
     var spill = SpillPaths{ .allocator = c.allocator };
@@ -1976,7 +1977,7 @@ pub fn runDeepSeek41Serve(opts: DeepSeek41ServeOpts, out: anytype) !void {
         const has_mtp_hint = (ecfg.speculator_mode != .none and c.active_model_cfg.mtp_num_hidden_layers > 0);
         const ds41_spec = arch_spec.specForGfxTarget(c.device.gfxTarget(c.gpu_ids[0]));
         const mtp_fp: ds41_mtp.MtpWeights.MtpFootprint = if (has_mtp_hint)
-            try ds41_mtp.MtpWeights.estimateDirectoryFootprint(c.allocator, pfp, &c.active_model_cfg, default_chunk)
+            try ds41_mtp.MtpWeights.estimateDirectoryFootprintEx(c.allocator, pfp, &c.active_model_cfg, default_chunk, @intCast(c.tp_world))
         else
             .{};
         const has_mtp_active = has_mtp_hint and (mtp_fp.weights_bytes > 0);

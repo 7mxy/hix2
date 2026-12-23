@@ -1177,3 +1177,66 @@ void hix2_ds41_fwht_quant_i8_strided(Hix2Ds41FwhtQuantStridedArgs a) {
         *reinterpret_cast<G_PTR(uint32_t)>(out_i8 + col0) = hix2_pack_i8x4_from_f(f[0], f[1], f[2], f[3], inv);
     }
 }
+
+// Per-row symmetric INT8 activation quantizer (unrotated) for hix2_ds41_router_gemm_i8.
+// Reuses Hix2Ds41RmsNormFwhtArgs (x_va=f16/f32 input, out_i8_va=int8[m,hidden], out_sc_va=float[m]).
+// Grid: (m_tokens, 1, 1), Block: (256, 1, 1).
+extern "C" __global__ __launch_bounds__(256)
+void hix2_ds41_router_quant_x_i8(Hix2Ds41RmsNormFwhtArgs a) {
+    const uint32_t m = blockIdx.x;
+    if (m >= a.m_tokens) return;
+    const uint32_t tid = threadIdx.x;
+    const uint32_t wave = tid >> 5;
+    const uint32_t lane = tid & 31u;
+    const uint32_t hidden = a.hidden;
+    const uint32_t in_st = (a.in_stride > 0u) ? a.in_stride : hidden;
+    const uint32_t n_vec = hidden >> 2;
+
+    G_CPTR(uint16_t) x16 = reinterpret_cast<G_CPTR(uint16_t)>(a.x_va) + static_cast<uint64_t>(m) * in_st;
+    G_CPTR(float) x32 = reinterpret_cast<G_CPTR(float)>(a.x_va) + static_cast<uint64_t>(m) * in_st;
+    G_PTR(int8_t) out_i8 = reinterpret_cast<G_PTR(int8_t)>(a.out_i8_va) + static_cast<uint64_t>(m) * hidden;
+    G_PTR(float) out_sc = reinterpret_cast<G_PTR(float)>(a.out_sc_va);
+
+    __shared__ float s_red[8];
+    float local_am = 0.0f;
+    for (uint32_t v = tid; v < n_vec; v += 256u) {
+        const uint32_t c0 = v * 4u;
+        float f0, f1, f2, f3;
+        if (a.in_is_f32 != 0u) {
+            const float4 r = *reinterpret_cast<G_CPTR(float4)>(x32 + c0);
+            f0 = r.x; f1 = r.y; f2 = r.z; f3 = r.w;
+        } else {
+            const uint2 p = *reinterpret_cast<G_CPTR(uint2)>(x16 + c0);
+            hix2_unpack_h2_word(p.x, f0, f1);
+            hix2_unpack_h2_word(p.y, f2, f3);
+        }
+        local_am = fmaxf(local_am, fmaxf(fmaxf(fabsf(f0), fabsf(f1)), fmaxf(fabsf(f2), fabsf(f3))));
+    }
+    for (uint32_t c = (n_vec << 2) + tid; c < hidden; c += 256u) {
+        const float f = (a.in_is_f32 != 0u) ? x32[c] : hix2_h_bits2f(x16[c]);
+        local_am = fmaxf(local_am, fabsf(f));
+    }
+    const float tok_am = ds41_reduce_tok_am_256(local_am, wave, lane, s_red);
+    const float inv = (tok_am > 0.0f) ? (127.0f / tok_am) : 0.0f;
+    if (tid == 0u) out_sc[m] = tok_am * (1.0f / 127.0f);
+
+    for (uint32_t v = tid; v < n_vec; v += 256u) {
+        const uint32_t c0 = v * 4u;
+        float f0, f1, f2, f3;
+        if (a.in_is_f32 != 0u) {
+            const float4 r = *reinterpret_cast<G_CPTR(float4)>(x32 + c0);
+            f0 = r.x; f1 = r.y; f2 = r.z; f3 = r.w;
+        } else {
+            const uint2 p = *reinterpret_cast<G_CPTR(uint2)>(x16 + c0);
+            hix2_unpack_h2_word(p.x, f0, f1);
+            hix2_unpack_h2_word(p.y, f2, f3);
+        }
+        *reinterpret_cast<G_PTR(uint32_t)>(out_i8 + c0) = hix2_pack_i8x4_from_f(f0, f1, f2, f3, inv);
+    }
+    for (uint32_t c = (n_vec << 2) + tid; c < hidden; c += 256u) {
+        const float f = (a.in_is_f32 != 0u) ? x32[c] : hix2_h_bits2f(x16[c]);
+        int32_t qv = static_cast<int32_t>(__builtin_rintf(f * inv));
+        qv = (qv < -127) ? -127 : ((qv > 127) ? 127 : qv);
+        out_i8[c] = static_cast<int8_t>(qv);
+    }
+}

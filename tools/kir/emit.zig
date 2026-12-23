@@ -1222,6 +1222,21 @@ pub fn emitHi2V6GemmHip(allocator: std.mem.Allocator) ![]u8 {
         \\    v6_gemv_a8_cid_soa_grouped_impl<5>(args);
         \\}
         \\
+        \\extern "C" __global__ __launch_bounds__(128, 8)
+        \\void hix2_v6_gemv_a8_cid6_soa_m4(Hix2V5GemvA8Args args) {
+        \\    v6_gemv_a8_cid_soa_dense_impl<4, 6>(args);
+        \\}
+        \\
+        \\extern "C" __global__ __launch_bounds__(128, 8)
+        \\void hix2_v6_gemv_a8_cid6_soa_m8(Hix2V5GemvA8Args args) {
+        \\    v6_gemv_a8_cid_soa_dense_impl<8, 6>(args);
+        \\}
+        \\
+        \\extern "C" __global__ __launch_bounds__(128, 8)
+        \\void hix2_v6_gemv_a8_cid6_soa_grouped(Hix2V5GemvA8GroupedArgs args) {
+        \\    v6_gemv_a8_cid_soa_grouped_impl<6>(args);
+        \\}
+        \\
         \\extern "C" __global__ __launch_bounds__(128, 12)
         \\void hix2_v6_gemv_a8_plain8_soa_m4(Hix2V5GemvA8Args args) {
         \\    v6_gemv_a8_plain8_soa_dense_impl<4>(args);
@@ -1334,6 +1349,14 @@ pub fn emitHi2V6GemmHip(allocator: std.mem.Allocator) ![]u8 {
     try appendV6ArchGemmWrapper(
         &buf,
         allocator,
+        "hix2_v6_gemm_a8_bm64_bn128_soa",
+        "extern \"C\" __global__ __launch_bounds__(256)",
+        "extern \"C\" __global__ __launch_bounds__(256) __attribute__((amdgpu_waves_per_eu(8, 8)))",
+        "v6_gemm_a8_bm64_bn128_impl<6>",
+    );
+    try appendV6ArchGemmWrapper(
+        &buf,
+        allocator,
         "hix2_v6_gemm_a8_bm32_bn128",
         "extern \"C\" __global__ __launch_bounds__(128)",
         "extern \"C\" __global__ __launch_bounds__(128) __attribute__((amdgpu_waves_per_eu(8, 8)))",
@@ -1355,6 +1378,14 @@ pub fn emitHi2V6GemmHip(allocator: std.mem.Allocator) ![]u8 {
         "extern \"C\" __global__ __launch_bounds__(128) __attribute__((amdgpu_waves_per_eu(8, 8)))",
         "v6_gemm_a8_bm32_bn128_impl<2>",
     );
+    try appendV6ArchGemmWrapper(
+        &buf,
+        allocator,
+        "hix2_v6_gemm_a8_bm32_bn128_soa",
+        "extern \"C\" __global__ __launch_bounds__(128)",
+        "extern \"C\" __global__ __launch_bounds__(128) __attribute__((amdgpu_waves_per_eu(8, 8)))",
+        "v6_gemm_a8_bm32_bn128_impl<6>",
+    );
 
     try buf.appendSlice(allocator,
         \\extern "C" __global__ __launch_bounds__(256)
@@ -1370,6 +1401,11 @@ pub fn emitHi2V6GemmHip(allocator: std.mem.Allocator) ![]u8 {
         \\extern "C" __global__ __launch_bounds__(256)
         \\void hix2_v6_decode_to_i8_soa(Hix2V6DecodeToI8Args args) {
         \\    hix2_kir::kir_v6_decode_to_i8_soa_impl(args);
+        \\}
+        \\
+        \\extern "C" __global__ __launch_bounds__(256)
+        \\void hix2_v6_decode_to_i8_soa_coop(Hix2V6DecodeToI8Args args) {
+        \\    hix2_kir::kir_v6_decode_to_i8_soa_coop_impl(args);
         \\}
         \\
         \\#if defined(HIX2_RDNA3)
@@ -1537,6 +1573,36 @@ pub fn emitMxfpGemmHip(allocator: std.mem.Allocator) ![]u8 {
         \\extern "C" __global__ __launch_bounds__(128, 2)
         \\void hix2_mxfp8_moe_w8a16_gemm(Hix2Mxfp8MoeArgs args) {
         \\    hix2_kir::kir_mxfp8_moe_gemm_impl(args);
+        \\}
+        \\
+        \\extern "C" __global__ __launch_bounds__(256)
+        \\void hix2_mxfp4_gemm_64x128_f16(Hix2Mxfp4GemmArgs args) {
+        \\    hix2_kir::kir_mxfp_gemm_64x128_impl<false>(args);
+        \\}
+        \\
+        \\extern "C" __global__ __launch_bounds__(256)
+        \\void hix2_mxfp8_w8a16_gemm_64x128(Hix2Mxfp8GemmArgs args) {
+        \\    hix2_kir::kir_mxfp_gemm_64x128_impl<true>(args);
+        \\}
+        \\
+        \\extern "C" __global__ __launch_bounds__(256)
+        \\void hix2_mxfp4_moe_gemm_32x128_f16(Hix2Mxfp4MoeArgs args) {
+        \\    hix2_kir::kir_mxfp_moe_32x128_impl<false>(args);
+        \\}
+        \\
+        \\extern "C" __global__ __launch_bounds__(256)
+        \\void hix2_mxfp8_moe_w8a16_gemm_32x128(Hix2Mxfp8MoeArgs args) {
+        \\    hix2_kir::kir_mxfp_moe_32x128_impl<true>(args);
+        \\}
+        \\
+        \\extern "C" __global__ __launch_bounds__(256)
+        \\void hix2_mxfp4_moe_gemm_16x128_f16(Hix2Mxfp4MoeArgs args) {
+        \\    hix2_kir::kir_mxfp_moe_16x128_impl<false>(args);
+        \\}
+        \\
+        \\extern "C" __global__ __launch_bounds__(256)
+        \\void hix2_mxfp8_moe_w8a16_gemm_16x128(Hix2Mxfp8MoeArgs args) {
+        \\    hix2_kir::kir_mxfp_moe_16x128_impl<true>(args);
         \\}
         \\
     );

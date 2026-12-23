@@ -82,6 +82,7 @@ pub fn runTestDeepSeekEngramMtp(
     device: hal.DeviceHAL,
     q: hal.QueueHandle,
     sig: *hal.Signal,
+    gpu_list: []const u32,
     hsaco_dir: []const u8,
     mem_kind: hal.MemKind,
     model_dir_opt: ?[]const u8,
@@ -89,12 +90,13 @@ pub fn runTestDeepSeekEngramMtp(
     tokenizer_opt: ?[]const u8,
     out: anytype,
 ) !void {
-    const mk = try mtp_mod.MtpKernels.load(allocator, io, device, hsaco_dir);
-    const em_mod = try device.loadHsacoFile(allocator, io, 0, hsaco_dir, "dsv41_engram_mtp.hsaco");
+    const primary_dev: u32 = if (gpu_list.len > 0) gpu_list[0] else 0;
+    const mk = try mtp_mod.MtpKernels.load(allocator, io, device, primary_dev, hsaco_dir);
+    const em_mod = try device.loadHsacoFile(allocator, io, primary_dev, hsaco_dir, "dsv41_engram_mtp.hsaco");
     const engram_dequant_k = try device.getKernel(em_mod, "hix2_ds41_engram_dequant_f8_to_f16");
     const engram_gate_k = try device.getKernel(em_mod, "hix2_ds41_engram_gate_add");
 
-    var arena = try VramArena.init(device, 0, 16 * 1024 * 1024, mem_kind);
+    var arena = try VramArena.init(device, primary_dev, 16 * 1024 * 1024, mem_kind);
     defer arena.deinit(device);
 
     try out.print("[deepseek-engram-mtp] running GPU vs CPU f64 parity gates...\n", .{});
@@ -1006,6 +1008,160 @@ pub fn runTestDeepSeekEngramMtp(
             }
         }
         try out.print("  [10/10] w5c mxfp8_m8/mxfp4_m8/wo_a_gemv PASS (e8={e:.2}, e4={e:.2}, ewoa={e:.2})\n", .{ e8, e4, ew });
+    }
+
+    // 11. Multi-GPU Engram per-rank module ownership + concurrent dispatch parity (when --gpus lists >1 GPU)
+    if (gpu_list.len > 1) {
+        const m: usize = 3;
+        const n_cols: usize = 4;
+        const emb_hd: usize = 64;
+        const k_in: usize = n_cols * emb_hd;
+        const hc: usize = 4;
+        const h: usize = 128;
+        const out_rows: usize = (hc + 1) * h;
+
+        const raw_q = try allocator.alloc(u8, m * n_cols * emb_hd);
+        defer allocator.free(raw_q);
+        const raw_sc = try allocator.alloc(u8, m * n_cols * (emb_hd / 32));
+        defer allocator.free(raw_sc);
+        const wkv_q = try allocator.alloc(u8, out_rows * k_in);
+        defer allocator.free(wkv_q);
+        const wkv_sc = try allocator.alloc(u8, out_rows * (k_in / 32));
+        defer allocator.free(wkv_sc);
+        const res_init = try allocator.alloc(u16, m * hc * h);
+        defer allocator.free(res_init);
+        const qk_w = try allocator.alloc(f32, hc * h);
+        defer allocator.free(qk_w);
+
+        for (raw_q, 0..) |*p, i| {
+            const v: f32 = @as(f32, @floatFromInt(@as(i32, @intCast(i % 13)) - 6)) * 0.125;
+            p.* = encodeF8E4M3Approx(v);
+        }
+        @memset(raw_sc, 127);
+        for (wkv_q, 0..) |*p, i| {
+            const v: f32 = @as(f32, @floatFromInt(@as(i32, @intCast((i * 5) % 11)) - 5)) * 0.0625;
+            p.* = encodeF8E4M3Approx(v);
+        }
+        @memset(wkv_sc, 127);
+        for (res_init, 0..) |*p, i| {
+            const v: f32 = @as(f32, @floatFromInt(@as(i32, @intCast(i % 9)) - 4)) * 0.25;
+            p.* = f32ToF16Bits(v);
+        }
+        for (qk_w, 0..) |*p, i| {
+            p.* = 0.75 + @as(f32, @floatFromInt(i % 5)) * 0.125;
+        }
+
+        const RankCtx = struct {
+            dev_idx: u32,
+            owns_q_sig: bool,
+            q: hal.QueueHandle,
+            sig: hal.Signal,
+            sig_ptr: *hal.Signal,
+            arena: VramArena,
+            res_s: arena_mod.VramSlice,
+        };
+        const r_ctxs = try allocator.alloc(RankCtx, gpu_list.len);
+        defer allocator.free(r_ctxs);
+        var inited: usize = 0;
+        defer {
+            for (r_ctxs[0..inited]) |*rc| {
+                rc.arena.deinit(device);
+                if (rc.owns_q_sig) {
+                    device.freeSignal(rc.dev_idx, rc.sig);
+                    device.destroyQueue(rc.q);
+                }
+            }
+        }
+
+        for (gpu_list, 0..) |dev_i, ri| {
+            const owns = (ri > 0);
+            var own_local = true;
+            const r_q = if (owns) try device.createQueue(dev_i, .normal) else q;
+            errdefer if (owns and own_local) device.destroyQueue(r_q);
+            var r_sig: hal.Signal = undefined;
+            if (owns) r_sig = try device.allocSignal(dev_i);
+            errdefer if (owns and own_local) device.freeSignal(dev_i, r_sig);
+
+            const r_mk = try mtp_mod.MtpKernels.load(allocator, io, device, dev_i, hsaco_dir);
+            const r_em = try device.loadHsacoFile(allocator, io, dev_i, hsaco_dir, "dsv41_engram_mtp.hsaco");
+            const r_deq = try device.getKernel(r_em, "hix2_ds41_engram_dequant_f8_to_f16");
+            const r_gate = try device.getKernel(r_em, "hix2_ds41_engram_gate_add");
+
+            var r_arena = try VramArena.init(device, dev_i, 2 * 1024 * 1024, mem_kind);
+            errdefer if (own_local) r_arena.deinit(device);
+
+            const raw_q_s = try r_arena.allocUpload(device, raw_q, 256);
+            const raw_sc_s = try r_arena.allocUpload(device, raw_sc, 256);
+            const wkv_q_s = try r_arena.allocUpload(device, wkv_q, 256);
+            const wkv_sc_s = try r_arena.allocUpload(device, wkv_sc, 256);
+            const res_s = try r_arena.allocUpload(device, std.mem.sliceAsBytes(res_init), 256);
+            const qk_s = try r_arena.allocUpload(device, std.mem.sliceAsBytes(qk_w), 256);
+            const emb_s = try r_arena.alloc(m * k_in * 2, 256);
+            const kv_s = try r_arena.alloc(m * out_rows * 2, 256);
+
+            r_ctxs[ri] = .{
+                .dev_idx = dev_i,
+                .owns_q_sig = owns,
+                .q = r_q,
+                .sig = r_sig,
+                .sig_ptr = undefined,
+                .arena = r_arena,
+                .res_s = res_s,
+            };
+            r_ctxs[ri].sig_ptr = if (owns) &r_ctxs[ri].sig else sig;
+            inited += 1;
+            own_local = false;
+
+            try device.submitKernelEx(r_q, r_deq, .{ m * n_cols, 1, 1 }, .{ 256, 1, 1 }, 0, std.mem.asBytes(&abi.Hix2Ds41EngramDequantArgs{
+                .raw_q_va = raw_q_s.va,
+                .raw_sc_va = raw_sc_s.va,
+                .out_f16_va = emb_s.va,
+                .token_mask_va = 0,
+                .m_tokens = @intCast(m),
+                .n_hash_cols = @intCast(n_cols),
+                .head_dim = @intCast(emb_hd),
+                .pad0 = 0,
+            }), null, .{ .flush_doorbell = false });
+            try mtp_mod.launchMxfp8Matmul(device, r_q, &r_mk, .{
+                .q_va = wkv_q_s.va,
+                .sc_va = wkv_sc_s.va,
+                .n_rows = @intCast(out_rows),
+                .k_cols = @intCast(k_in),
+            }, emb_s.va, @intCast(m), kv_s.va);
+            try device.submitKernelEx(r_q, r_gate, .{ m, hc, 1 }, .{ 256, 1, 1 }, 0, std.mem.asBytes(&abi.Hix2Ds41EngramGateArgs{
+                .res_va = res_s.va,
+                .kv_va = kv_s.va,
+                .qk_weight_va = qk_s.va,
+                .token_mask_va = 0,
+                .m_tokens = @intCast(m),
+                .hc_mult = @intCast(hc),
+                .hidden = @intCast(h),
+                .res_is_f32 = 0,
+                .rms_eps = 1e-6,
+                .clamp_value = 1e-6,
+                .inv_sqrt_dim = 1.0 / @sqrt(@as(f32, @floatFromInt(h))),
+                .pad1 = 0,
+            }), r_ctxs[ri].sig_ptr, .{});
+        }
+
+        const ref_out = try allocator.alloc(u16, m * hc * h);
+        defer allocator.free(ref_out);
+        const rank_out = try allocator.alloc(u16, m * hc * h);
+        defer allocator.free(rank_out);
+        for (r_ctxs[0..inited], 0..) |*rc, ri| {
+            try device.waitSignal(rc.q, rc.sig_ptr, 10_000_000_000);
+            try rc.arena.copyOut(device, std.mem.sliceAsBytes(rank_out), rc.res_s);
+            for (rank_out) |bits| {
+                if (!std.math.isFinite(f16BitsToF64(bits))) return error.ParityMismatch;
+            }
+            if (ri == 0) {
+                @memcpy(ref_out, rank_out);
+                if (std.mem.eql(u16, ref_out, res_init)) return error.ParityMismatch;
+            } else {
+                if (!std.mem.eql(u16, ref_out, rank_out)) return error.ParityMismatch;
+            }
+        }
+        try out.print("  [11/11] multi_gpu_engram_dispatch PASS (tp={d}, bit_exact=true)\n", .{gpu_list.len});
     }
 
     try out.print("[deepseek-engram-mtp] ALL PARITY GATES PASSED\n", .{});

@@ -76,6 +76,39 @@ __device__ __forceinline__ void kir_v6_decode_to_i8_soa_impl(Hix2V6DecodeToI8Arg
         });
 }
 
+// Pass 1 (SoA cooperative Wave32): 1 Wave32 per 16x16 tile -> row-major int8[ns, K].
+__device__ __forceinline__ void kir_v6_decode_to_i8_soa_coop_impl(Hix2V6DecodeToI8Args args) {
+    G_CPTR(Hix2Hi2V6Desc) desc = reinterpret_cast<G_CPTR(Hix2Hi2V6Desc)>(args.desc_va);
+    const uint32_t tid = static_cast<uint32_t>(threadIdx.x);
+    const uint32_t wave = tid >> 5;
+    const uint32_t lane = tid & 31u;
+    const uint32_t tile_local = static_cast<uint32_t>(blockIdx.x) * 8u + wave;
+    const uint32_t n_kt = args.n_kt;
+    const uint32_t n_rt = (args.ns + 15u) >> 4;
+    if (tile_local >= n_rt * n_kt) return;
+
+    const uint32_t rt_local = tile_local / n_kt;
+    const uint32_t kt = tile_local - rt_local * n_kt;
+    const uint32_t rt = (args.r0 >> 4) + rt_local;
+    const uint32_t nw = desc->n_words;
+    const int cid = desc->uniform_cid;
+    G_CPTR(uint32_t) codes = reinterpret_cast<G_CPTR(uint32_t)>(desc->codes_va);
+    G_CPTR(uint32_t) tile_ptr = codes + (static_cast<size_t>(rt) * nw) * n_kt + kt;
+
+    uint32_t q0 = 0u;
+    uint32_t q1 = 0u;
+    hix2_v6_decode_tile_coop_w32_strided<false>(desc, tile_ptr, n_kt, cid, lane, q0, q1);
+
+    const uint32_t row_local = rt_local * 16u + (lane >> 1);
+    if (row_local < args.ns) {
+        const uint32_t K = n_kt * 16u;
+        const uint32_t col = kt * 16u + (lane & 1u) * 8u;
+        G_PTR(uint2) dst = reinterpret_cast<G_PTR(uint2)>(
+            args.out_i8_va + static_cast<uint64_t>(row_local) * K + col);
+        *dst = make_uint2(q0, q1);
+    }
+}
+
 // Pass 2: 64x128x64 Wave32 large-M GEMM consuming cached int8 W[ns, K] + int8 X[M, K].
 // RDNA2 uses v_dot4c_i32_i8 (sdot4_i8) with XOR-swizzled conflict-free LDS.
 // RDNA3 uses v_wmma_i32_16x16x16_iu8_w32 (hix2_wmma_i32_s8).

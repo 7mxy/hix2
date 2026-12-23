@@ -29,21 +29,24 @@ pub fn runBench(
     allow_no_engram: bool,
     out: *std.Io.Writer,
 ) !void {
-    if (ds41_weights.isUnsupportedPackPath(model_dir)) {
-        try out.print("Error: deepseek41 requires a safetensors directory or HF repo (standalone .hix2pack/.fitq/.gguf inputs are not supported)\n", .{});
+    const backend_kind: hal.BackendKind = if (device.gfxTarget(0) == hal.METAL_GFX_TARGET) .metal else .kfd_aql;
+    if (ds41_weights.isUnsupportedContainerPath(model_dir) or
+        (backend_kind == .metal and ds41_weights.isUnsupportedPackPath(model_dir)))
+    {
+        try out.print("Error: deepseek41 unsupported model container path '{s}' for {s}\n", .{ model_dir, @tagName(backend_kind) });
         return error.UnsupportedPackFormat;
     }
-    ds41_runner.validateRunnerConfig(&mc, allow_no_engram) catch |err| {
+    ds41_runner.validateRunnerConfigEx(&mc, allow_no_engram, backend_kind) catch |err| {
         if (err == error.UnsupportedEngramLayers) {
-            try out.print("Error: deepseek41 checkpoint sets engram_layer_mask=0x{x} (Engram layers unsupported in base Metal PR); pass --allow-no-engram to run body-only\n", .{mc.engram_layer_mask});
+            try out.print("Error: deepseek41 checkpoint sets engram_layer_mask=0x{x} (Engram layers unsupported yet); pass --allow-no-engram to run body-only\n", .{mc.engram_layer_mask});
         } else if (err == error.UnsupportedQuantMethod) {
-            try out.print("Error: deepseek41 supports HI2 v6.x and native MXFP4/MXFP8 checkpoints (got quant={s})\n", .{@tagName(mc.quant_format)});
+            try out.print("Error: deepseek41 quant={s} unsupported on {s} backend\n", .{ @tagName(mc.quant_format), @tagName(backend_kind) });
         } else {
             try out.print("Error: deepseek41 checkpoint geometry unsupported ({s})\n", .{@errorName(err)});
         }
         return err;
     };
-    var w = try ds41_weights.loadFromDirWithOptions(allocator, io, device, mem_kind, model_dir, mc, .{
+    var w = try ds41_weights.loadFromPathEx(allocator, io, device, 0, mem_kind, model_dir, mc, 1, 0, null, .{
         .allow_no_engram = allow_no_engram,
         .tokenizer_path = tokenizer_path,
         .speculator_mode = .none,
@@ -56,10 +59,10 @@ pub fn runBench(
         .max_chunk = 4096,
         .allow_no_engram = allow_no_engram,
     };
-    var rn = try ds41_runner.Runner.init(allocator, io, device, q, sig, hsaco_dir, mem_kind, &w, rcfg);
+    var rn = try ds41_runner.Runner.initEx(allocator, io, device, null, &.{0}, q, sig, hsaco_dir, mem_kind, &.{&w}, rcfg);
     defer rn.deinit();
 
-    var kv = try ds41_runner.KvState.init(device, mem_kind, &w.mc, rcfg);
+    var kv = try ds41_runner.KvState.initEx(device, &.{0}, mem_kind, &w.mc, rcfg);
     defer kv.deinit(device);
 
     var ngram = engram_mod.NgramHashState.init(allocator);

@@ -94,11 +94,9 @@ const cli_graphs_bench = @import("cli/graphs_bench.zig");
 const cli_quality = @import("cli/quality.zig");
 
 fn allowDeepSeek41OnBackend(cli: cli_args.CliConfig) bool {
-    if (cli.backend_kind == .metal) return true;
-    return cli.run_test_deepseek_engram_mtp and
-        !cli.isServe() and
-        !cli.run_test_server and
-        !cli.run_bench_deepseek41;
+    return cli.backend_kind == .metal or
+        cli.backend_kind == .kfd_aql or
+        cli.backend_kind == .hip_thin;
 }
 
 const nowNs = util_mod.common.nowNs;
@@ -1034,12 +1032,16 @@ pub fn main(init: std.process.Init) !void {
         try deepseek41_test.runTestDeepSeek41(allocator, io, device, q, &sig, hsaco_dir, mem_kind, out);
     }
     if (cli.run_test_deepseek_engram_mtp) {
+        var engram_devs: [abi.HIX2_TP_MAX_WORLD]u32 = undefined;
+        const n_engram = @min(topo.num_gpus, abi.HIX2_TP_MAX_WORLD);
+        for (0..n_engram) |i| engram_devs[i] = topo.gpus[i].dev_idx;
         try deepseek_engram_mtp_test.runTestDeepSeekEngramMtp(
             allocator,
             io,
             device,
             q,
             &sig,
+            engram_devs[0..n_engram],
             hsaco_dir,
             mem_kind,
             pack_file_path,
@@ -1316,10 +1318,11 @@ test {
     _ = cli_serve;
 }
 
-test "allowDeepSeek41OnBackend permits RDNA deepseek-engram-mtp --model while keeping full serve Metal-only" {
+test "allowDeepSeek41OnBackend permits Metal and RDNA serve/bench while rejecting CPU" {
     try std.testing.expect(allowDeepSeek41OnBackend(.{ .backend_kind = .metal, .command = .serve }));
     try std.testing.expect(allowDeepSeek41OnBackend(.{ .backend_kind = .kfd_aql, .command = .@"test", .run_test_deepseek_engram_mtp = true }));
-    try std.testing.expect(!allowDeepSeek41OnBackend(.{ .backend_kind = .kfd_aql, .command = .serve }));
-    try std.testing.expect(!allowDeepSeek41OnBackend(.{ .backend_kind = .kfd_aql, .command = .bench, .run_bench_deepseek41 = true }));
-    try std.testing.expect(!allowDeepSeek41OnBackend(.{ .backend_kind = .kfd_aql, .command = .@"test", .run_test_deepseek_engram_mtp = true, .run_test_server = true }));
+    try std.testing.expect(allowDeepSeek41OnBackend(.{ .backend_kind = .kfd_aql, .command = .serve }));
+    try std.testing.expect(allowDeepSeek41OnBackend(.{ .backend_kind = .kfd_aql, .command = .bench, .run_bench_deepseek41 = true }));
+    try std.testing.expect(allowDeepSeek41OnBackend(.{ .backend_kind = .hip_thin, .command = .serve }));
+    try std.testing.expect(!allowDeepSeek41OnBackend(.{ .backend_kind = .cpu, .command = .serve }));
 }

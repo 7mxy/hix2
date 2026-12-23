@@ -80,3 +80,33 @@ extern "C" __global__ __launch_bounds__(128, 2)
 void hix2_mxfp8_moe_w8a16_gemm(Hix2Mxfp8MoeArgs args) {
     hix2_kir::kir_mxfp8_moe_gemm_impl(args);
 }
+
+extern "C" __global__ __launch_bounds__(256)
+void hix2_mxfp4_gemm_64x128_f16(Hix2Mxfp4GemmArgs args) {
+    hix2_kir::kir_mxfp_gemm_64x128_impl<false>(args);
+}
+
+extern "C" __global__ __launch_bounds__(256)
+void hix2_mxfp8_w8a16_gemm_64x128(Hix2Mxfp8GemmArgs args) {
+    hix2_kir::kir_mxfp_gemm_64x128_impl<true>(args);
+}
+
+extern "C" __global__ __launch_bounds__(256)
+void hix2_mxfp4_moe_gemm_32x128_f16(Hix2Mxfp4MoeArgs args) {
+    hix2_kir::kir_mxfp_moe_32x128_impl<false>(args);
+}
+
+extern "C" __global__ __launch_bounds__(256)
+void hix2_mxfp8_moe_w8a16_gemm_32x128(Hix2Mxfp8MoeArgs args) {
+    hix2_kir::kir_mxfp_moe_32x128_impl<true>(args);
+}
+
+extern "C" __global__ __launch_bounds__(256)
+void hix2_mxfp4_moe_gemm_16x128_f16(Hix2Mxfp4MoeArgs args) {
+    hix2_kir::kir_mxfp_moe_16x128_impl<false>(args);
+}
+
+extern "C" __global__ __launch_bounds__(256)
+void hix2_mxfp8_moe_w8a16_gemm_16x128(Hix2Mxfp8MoeArgs args) {
+    hix2_kir::kir_mxfp_moe_16x128_impl<true>(args);
+}

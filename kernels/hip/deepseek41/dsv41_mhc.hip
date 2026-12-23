@@ -1,0 +1,370 @@
+// HIX2-KIR: DeepSeek-V4.1 Embed Gather, RMSNorm (1e-20), and Delayed mHC (Sinkhorn-20)
+#include "hix2_abi.h"
+#include "hix2_common.h"
+
+__device__ __forceinline__ float ds41_exp_f32(float x) {
+    return (x < -88.0f) ? 0.0f : hw_exp2_f32(x * HIX2_LOG2E);
+}
+
+__device__ __forceinline__ float ds41_sigmoid_f32(float x) {
+    return 1.0f / (1.0f + ds41_exp_f32(-x));
+}
+
+__device__ __forceinline__ void ds41_mhc_finish_gates(
+    const float* s_proj,
+    float r_inv,
+    G_CPTR(float) base,
+    G_CPTR(float) scale,
+    uint32_t sinkhorn_iters,
+    float hc_eps,
+    G_PTR(float) out_g) {
+    const float s0 = scale[0];
+    const float s1 = scale[1];
+    const float s2 = scale[2];
+
+    #pragma unroll
+    for (int i = 0; i < 4; ++i) {
+        const float x0 = fmaf(s_proj[i] * r_inv, s0, base[i]);
+        out_g[i] = ds41_sigmoid_f32(x0) + hc_eps;
+        const float x1 = fmaf(s_proj[i + 4] * r_inv, s1, base[i + 4]);
+        out_g[i + 4] = 2.0f * ds41_sigmoid_f32(x1);
+    }
+
+    float comb[16];
+    #pragma unroll
+    for (int i = 0; i < 4; ++i) {
+        float hi = -__builtin_huge_valf();
+        #pragma unroll
+        for (int j = 0; j < 4; ++j) {
+            const int at = i * 4 + j;
+            const float v = fmaf(s_proj[at + 8] * r_inv, s2, base[at + 8]);
+            comb[at] = v;
+            hi = fmaxf(hi, v);
+        }
+        float denom = 0.0f;
+        #pragma unroll
+        for (int j = 0; j < 4; ++j) {
+            const float e = ds41_exp_f32(comb[i * 4 + j] - hi);
+            comb[i * 4 + j] = e;
+            denom += e;
+        }
+        const float inv_d = 1.0f / denom;
+        #pragma unroll
+        for (int j = 0; j < 4; ++j) {
+            comb[i * 4 + j] = comb[i * 4 + j] * inv_d + hc_eps;
+        }
+    }
+
+    for (uint32_t it = 0u; it < sinkhorn_iters; ++it) {
+        if (it != 0u) {
+            #pragma unroll
+            for (int i = 0; i < 4; ++i) {
+                const float inv_den = 1.0f / ((comb[i * 4] + comb[i * 4 + 2]) + (comb[i * 4 + 1] + comb[i * 4 + 3]) + hc_eps);
+                #pragma unroll
+                for (int j = 0; j < 4; ++j) comb[i * 4 + j] *= inv_den;
+            }
+        }
+        #pragma unroll
+        for (int j = 0; j < 4; ++j) {
+            const float inv_den = 1.0f / ((comb[j] + comb[8 + j]) + (comb[4 + j] + comb[12 + j]) + hc_eps);
+            #pragma unroll
+            for (int i = 0; i < 4; ++i) comb[i * 4 + j] *= inv_den;
+        }
+    }
+    #pragma unroll
+    for (int k = 0; k < 16; ++k) out_g[8 + k] = comb[k];
+}
+
+extern "C" __global__ __launch_bounds__(256)
+void hix2_ds41_embed_gather(Hix2Ds41EmbedArgs a) {
+    const uint32_t m = blockIdx.x;
+    if (m >= a.m_tokens) return;
+    const uint32_t tok = reinterpret_cast<G_CPTR(uint32_t)>(a.ids_va)[m];
+    G_CPTR(uint16_t) emb = reinterpret_cast<G_CPTR(uint16_t)>(a.embed_va) + static_cast<uint64_t>(tok) * a.hidden;
+    G_PTR(uint16_t) out16 = reinterpret_cast<G_PTR(uint16_t)>(a.out_va) + static_cast<uint64_t>(m) * a.stream_count * a.hidden;
+    G_PTR(float) out32 = reinterpret_cast<G_PTR(float)>(a.out_va) + static_cast<uint64_t>(m) * a.stream_count * a.hidden;
+    for (uint32_t h = threadIdx.x; h < a.hidden; h += 256u) {
+        const uint16_t raw = emb[h];
+        const float fv = (a.embed_is_bf16 != 0u) ? hix2_bf16_bits2f(raw) : hix2_h_bits2f(raw);
+        if (a.out_is_f32 != 0u) {
+            for (uint32_t s = 0u; s < a.stream_count; ++s) {
+                out32[static_cast<uint64_t>(s) * a.hidden + h] = fv;
+            }
+        } else {
+            const uint16_t f16v = (a.embed_is_bf16 != 0u) ? hix2_f2h_bits(fv) : raw;
+            for (uint32_t s = 0u; s < a.stream_count; ++s) {
+                out16[static_cast<uint64_t>(s) * a.hidden + h] = f16v;
+            }
+        }
+    }
+}
+
+extern "C" __global__ __launch_bounds__(256)
+void hix2_ds41_rmsnorm(Hix2Ds41RmsNormArgs a) {
+    const uint32_t m = blockIdx.x;
+    if (m >= a.m_tokens) return;
+    const uint32_t tid = threadIdx.x;
+    const uint32_t in_stride = (a.in_stride > 0u) ? a.in_stride : a.hidden;
+    const uint32_t out_stride = (a.out_stride > 0u) ? a.out_stride : a.hidden;
+    __shared__ float s_red[9];
+
+    G_CPTR(uint16_t) x16 = reinterpret_cast<G_CPTR(uint16_t)>(a.x_va) + static_cast<uint64_t>(m) * in_stride;
+    G_CPTR(float) x32 = reinterpret_cast<G_CPTR(float)>(a.x_va) + static_cast<uint64_t>(m) * in_stride;
+    G_CPTR(uint16_t) w = reinterpret_cast<G_CPTR(uint16_t)>(a.w_va);
+
+    float sq = 0.0f;
+    for (uint32_t h = tid; h < a.hidden; h += 256u) {
+        const float v = (a.in_is_f32 != 0u) ? x32[h] : hix2_h_bits2f(x16[h]);
+        sq = fmaf(v, v, sq);
+    }
+    const float inv = rsqrtf(hix2_block_sum_256_f32(sq, s_red) / static_cast<float>(a.hidden) + a.eps);
+
+    G_PTR(uint16_t) o16 = reinterpret_cast<G_PTR(uint16_t)>(a.out_va) + static_cast<uint64_t>(m) * out_stride;
+    G_PTR(float) o32 = reinterpret_cast<G_PTR(float)>(a.out_va) + static_cast<uint64_t>(m) * out_stride;
+    for (uint32_t h = tid; h < a.hidden; h += 256u) {
+        const float xv = (a.in_is_f32 != 0u) ? x32[h] : hix2_h_bits2f(x16[h]);
+        const float wv = (a.w_is_bf16 != 0u) ? hix2_bf16_bits2f(w[h]) : hix2_h_bits2f(w[h]);
+        const float y = xv * inv * wv;
+        if (a.out_is_f32 != 0u) o32[h] = y;
+        else o16[h] = hix2_f2h_bits(y);
+    }
+}
+
+extern "C" __global__ __launch_bounds__(256)
+void hix2_ds41_mhc_gates(Hix2Ds41MhcGatesArgs a) {
+    const uint32_t m = blockIdx.x;
+    if (m >= a.m_tokens) return;
+    const uint32_t tid = threadIdx.x;
+    const uint32_t lane = tid & 31u;
+    const uint32_t wave = tid >> 5;
+    const uint32_t dim4 = a.hidden * 4u;
+
+    G_CPTR(uint16_t) res16 = reinterpret_cast<G_CPTR(uint16_t)>(a.res_va) + static_cast<uint64_t>(m) * dim4;
+    G_CPTR(float) res32 = reinterpret_cast<G_CPTR(float)>(a.res_va) + static_cast<uint64_t>(m) * dim4;
+    G_CPTR(float) fn = reinterpret_cast<G_CPTR(float)>(a.fn_va);
+    G_CPTR(float) base = reinterpret_cast<G_CPTR(float)>(a.base_va);
+    G_CPTR(float) scale = reinterpret_cast<G_CPTR(float)>(a.scale_va);
+
+    __shared__ float s_red[8][25];
+    __shared__ float s_proj[24];
+    __shared__ float s_inv;
+
+    float sq = 0.0f;
+    float p[24];
+    #pragma unroll
+    for (int i = 0; i < 24; ++i) p[i] = 0.0f;
+
+    for (uint32_t c = tid; c < dim4; c += 256u) {
+        const float v = (a.res_is_f32 != 0u) ? res32[c] : hix2_h_bits2f(res16[c]);
+        sq = fmaf(v, v, sq);
+        #pragma unroll
+        for (int r = 0; r < 24; ++r) {
+            p[r] = fmaf(v, fn[static_cast<uint64_t>(r) * dim4 + c], p[r]);
+        }
+    }
+
+    sq = hix2_wave_sum_f32(sq);
+    if (lane == 0u) s_red[wave][24] = sq;
+    #pragma unroll
+    for (int r = 0; r < 24; ++r) {
+        const float s = hix2_wave_sum_f32(p[r]);
+        if (lane == 0u) s_red[wave][r] = s;
+    }
+    __syncthreads();
+
+    if (tid < 25u) {
+        float tot = 0.0f;
+        #pragma unroll
+        for (uint32_t w = 0u; w < 8u; ++w) tot += s_red[w][tid];
+        if (tid == 24u) s_inv = rsqrtf(tot / static_cast<float>(dim4) + a.rms_eps);
+        else s_proj[tid] = tot;
+    }
+    __syncthreads();
+
+    if (tid == 0u) {
+        G_PTR(float) out_g = reinterpret_cast<G_PTR(float)>(a.out_gates_va) + static_cast<uint64_t>(m) * 24u;
+        ds41_mhc_finish_gates(s_proj, s_inv, base, scale, a.sinkhorn_iters, a.hc_eps, out_g);
+    }
+}
+
+extern "C" __global__ __launch_bounds__(128)
+void hix2_ds41_mhc_gates_p1(Hix2Ds41MhcGatesSplitArgs a) {
+    const uint32_t m = blockIdx.x;
+    const uint32_t ch = blockIdx.y;
+    if (m >= a.m_tokens || ch >= a.n_chunks) return;
+
+    const uint32_t tid = threadIdx.x;
+    const uint32_t lane = tid & 31u;
+    const uint32_t wave = tid >> 5;
+    const uint32_t dim4 = a.hidden * 4u;
+    const uint32_t c0 = static_cast<uint32_t>((static_cast<uint64_t>(dim4) * ch) / a.n_chunks);
+    const uint32_t c1 = static_cast<uint32_t>((static_cast<uint64_t>(dim4) * (ch + 1u)) / a.n_chunks);
+
+    G_CPTR(uint16_t) res16 = reinterpret_cast<G_CPTR(uint16_t)>(a.res_va) + static_cast<uint64_t>(m) * dim4;
+    G_CPTR(float) res32 = reinterpret_cast<G_CPTR(float)>(a.res_va) + static_cast<uint64_t>(m) * dim4;
+    G_CPTR(float) fn = reinterpret_cast<G_CPTR(float)>(a.fn_va);
+
+    __shared__ float s_red[4][25];
+    float sq = 0.0f;
+    float p[24];
+    #pragma unroll
+    for (int i = 0; i < 24; ++i) p[i] = 0.0f;
+
+    for (uint32_t c = c0 + tid; c < c1; c += 128u) {
+        const float v = (a.res_is_f32 != 0u) ? res32[c] : hix2_h_bits2f(res16[c]);
+        sq = fmaf(v, v, sq);
+        #pragma unroll
+        for (int r = 0; r < 24; ++r) {
+            p[r] = fmaf(v, fn[static_cast<uint64_t>(r) * dim4 + c], p[r]);
+        }
+    }
+
+    sq = hix2_wave_sum_f32(sq);
+    if (lane == 0u) s_red[wave][24] = sq;
+    #pragma unroll
+    for (int r = 0; r < 24; ++r) {
+        const float s = hix2_wave_sum_f32(p[r]);
+        if (lane == 0u) s_red[wave][r] = s;
+    }
+    __syncthreads();
+
+    if (tid < 25u) {
+        const float tot = (s_red[0][tid] + s_red[1][tid]) + (s_red[2][tid] + s_red[3][tid]);
+        reinterpret_cast<G_PTR(float)>(a.part_va)[(static_cast<uint64_t>(m) * a.n_chunks + ch) * 25u + tid] = tot;
+    }
+}
+
+extern "C" __global__ __launch_bounds__(32)
+void hix2_ds41_mhc_gates_p2(Hix2Ds41MhcGatesSplitArgs a) {
+    const uint32_t m = blockIdx.x;
+    if (m >= a.m_tokens) return;
+    const uint32_t tid = threadIdx.x;
+    const uint32_t dim4 = a.hidden * 4u;
+
+    G_CPTR(float) part = reinterpret_cast<G_CPTR(float)>(a.part_va) + static_cast<uint64_t>(m) * a.n_chunks * 25u;
+    __shared__ float s_proj[24];
+    __shared__ float s_inv;
+
+    if (tid < 25u) {
+        float tot = 0.0f;
+        for (uint32_t ch = 0u; ch < a.n_chunks; ++ch) {
+            tot += part[ch * 25u + tid];
+        }
+        if (tid == 24u) s_inv = rsqrtf(tot / static_cast<float>(dim4) + a.rms_eps);
+        else s_proj[tid] = tot;
+    }
+    __syncthreads();
+
+    if (tid == 0u) {
+        G_CPTR(float) base = reinterpret_cast<G_CPTR(float)>(a.base_va);
+        G_CPTR(float) scale = reinterpret_cast<G_CPTR(float)>(a.scale_va);
+        G_PTR(float) out_g = reinterpret_cast<G_PTR(float)>(a.out_gates_va) + static_cast<uint64_t>(m) * 24u;
+        ds41_mhc_finish_gates(s_proj, s_inv, base, scale, a.sinkhorn_iters, a.hc_eps, out_g);
+    }
+}
+
+extern "C" __global__ __launch_bounds__(256)
+void hix2_ds41_mhc_pre_mix(Hix2Ds41MhcPreMixArgs a) {
+    const uint32_t m = blockIdx.x;
+    const uint32_t d = blockIdx.y * 256u + threadIdx.x;
+    if (m >= a.m_tokens || d >= a.hidden) return;
+    const bool res_f32 = (a.io_flags & 1u) != 0u;
+    const bool out_f32 = (a.io_flags & 2u) != 0u;
+    G_CPTR(uint16_t) res16 = reinterpret_cast<G_CPTR(uint16_t)>(a.res_va) + static_cast<uint64_t>(m) * 4u * a.hidden;
+    G_CPTR(float) res32 = reinterpret_cast<G_CPTR(float)>(a.res_va) + static_cast<uint64_t>(m) * 4u * a.hidden;
+    G_PTR(uint16_t) out16 = reinterpret_cast<G_PTR(uint16_t)>(a.out_va) + static_cast<uint64_t>(m) * a.hidden;
+    G_PTR(float) out32 = reinterpret_cast<G_PTR(float)>(a.out_va) + static_cast<uint64_t>(m) * a.hidden;
+    float sum = 0.0f;
+    if (a.has_prev == 0u || a.prev_gates_va == 0ull) {
+        sum = res_f32 ? res32[d] : hix2_h_bits2f(res16[d]);
+    } else {
+        G_CPTR(float) g = reinterpret_cast<G_CPTR(float)>(a.prev_gates_va) + static_cast<uint64_t>(m) * 24u;
+        #pragma unroll
+        for (uint32_t i = 0u; i < 4u; ++i) {
+            const float rv = res_f32 ? res32[static_cast<uint64_t>(i) * a.hidden + d]
+                                     : hix2_h_bits2f(res16[static_cast<uint64_t>(i) * a.hidden + d]);
+            sum = fmaf(g[i], rv, sum);
+        }
+    }
+    if (out_f32) out32[d] = sum;
+    else out16[d] = hix2_f2h_bits(sum);
+}
+
+extern "C" __global__ __launch_bounds__(256)
+void hix2_ds41_mhc_combine(Hix2Ds41MhcCombineArgs a) {
+    const uint32_t m = blockIdx.x;
+    const uint32_t d = blockIdx.y * 256u + threadIdx.x;
+    if (m >= a.m_tokens || d >= a.hidden) return;
+    G_PTR(uint16_t) res16 = reinterpret_cast<G_PTR(uint16_t)>(a.res_va) + static_cast<uint64_t>(m) * 4u * a.hidden;
+    G_PTR(float) res32 = reinterpret_cast<G_PTR(float)>(a.res_va) + static_cast<uint64_t>(m) * 4u * a.hidden;
+    const float dv = hix2_h_bits2f(reinterpret_cast<G_CPTR(uint16_t)>(a.delta_va)[static_cast<uint64_t>(m) * a.hidden + d]);
+    G_CPTR(float) g = reinterpret_cast<G_CPTR(float)>(a.gates_va) + static_cast<uint64_t>(m) * 24u;
+
+    float old_r[4];
+    #pragma unroll
+    for (uint32_t i = 0u; i < 4u; ++i) {
+        old_r[i] = (a.res_is_f32 != 0u) ? res32[static_cast<uint64_t>(i) * a.hidden + d]
+                                        : hix2_h_bits2f(res16[static_cast<uint64_t>(i) * a.hidden + d]);
+    }
+
+    #pragma unroll
+    for (uint32_t j = 0u; j < 4u; ++j) {
+        float acc = g[4u + j] * dv;
+        #pragma unroll
+        for (uint32_t i = 0u; i < 4u; ++i) {
+            acc = fmaf(g[8u + i * 4u + j], old_r[i], acc);
+        }
+        if (a.res_is_f32 != 0u) res32[static_cast<uint64_t>(j) * a.hidden + d] = acc;
+        else res16[static_cast<uint64_t>(j) * a.hidden + d] = hix2_f2h_bits(acc);
+    }
+}
+
+extern "C" __global__ __launch_bounds__(256)
+void hix2_ds41_mhc_collapse(Hix2Ds41MhcCollapseArgs a) {
+    const uint32_t m = blockIdx.x;
+    if (m >= a.m_tokens) return;
+    const uint32_t tid = threadIdx.x;
+    __shared__ float s_red[9];
+
+    G_CPTR(uint16_t) res16 = reinterpret_cast<G_CPTR(uint16_t)>(a.res_va) + static_cast<uint64_t>(m) * 4u * a.hidden;
+    G_CPTR(float) res32 = reinterpret_cast<G_CPTR(float)>(a.res_va) + static_cast<uint64_t>(m) * 4u * a.hidden;
+    G_CPTR(float) g = (a.has_prev != 0u && a.prev_gates_va != 0ull)
+        ? (reinterpret_cast<G_CPTR(float)>(a.prev_gates_va) + static_cast<uint64_t>(m) * 24u)
+        : nullptr;
+    G_PTR(uint16_t) out = reinterpret_cast<G_PTR(uint16_t)>(a.out_va) + static_cast<uint64_t>(m) * a.hidden;
+
+    float sq = 0.0f;
+    for (uint32_t d = tid; d < a.hidden; d += 256u) {
+        float v = 0.0f;
+        if (g != nullptr) {
+            #pragma unroll
+            for (uint32_t i = 0u; i < 4u; ++i) {
+                const float rv = (a.res_is_f32 != 0u) ? res32[static_cast<uint64_t>(i) * a.hidden + d]
+                                                : hix2_h_bits2f(res16[static_cast<uint64_t>(i) * a.hidden + d]);
+                v = fmaf(g[i], rv, v);
+            }
+        } else {
+            v = (a.res_is_f32 != 0u) ? res32[d] : hix2_h_bits2f(res16[d]);
+        }
+        if (a.norm_w_va == 0ull) out[d] = hix2_f2h_bits(v);
+        sq = fmaf(v, v, sq);
+    }
+    if (a.norm_w_va == 0ull) return;
+    const float inv = rsqrtf(hix2_block_sum_256_f32(sq, s_red) / static_cast<float>(a.hidden) + a.rms_eps);
+    G_CPTR(uint16_t) nw = reinterpret_cast<G_CPTR(uint16_t)>(a.norm_w_va);
+    for (uint32_t d = tid; d < a.hidden; d += 256u) {
+        float v = 0.0f;
+        if (g != nullptr) {
+            #pragma unroll
+            for (uint32_t i = 0u; i < 4u; ++i) {
+                const float rv = (a.res_is_f32 != 0u) ? res32[static_cast<uint64_t>(i) * a.hidden + d]
+                                                : hix2_h_bits2f(res16[static_cast<uint64_t>(i) * a.hidden + d]);
+                v = fmaf(g[i], rv, v);
+            }
+        } else {
+            v = (a.res_is_f32 != 0u) ? res32[d] : hix2_h_bits2f(res16[d]);
+        }
+        const float wv = (a.w_is_bf16 != 0u) ? hix2_bf16_bits2f(nw[d]) : hix2_h_bits2f(nw[d]);
+        out[d] = hix2_f2h_bits(v * inv * wv);
+    }
+}

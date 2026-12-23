@@ -389,7 +389,7 @@ fn kfdIoctlErrno(fd: i32, req: u32, arg_ptr: usize) linux.E {
 }
 
 fn isSdmaFallbackErrno(e: linux.E) bool {
-    const code = @intFromEnum(e);
+    const code = @backingInt(e);
     // EINVAL (22), EOPNOTSUPP/ENOTSUP (95), or Linux internal ENOTSUPP (524)
     return code == 22 or code == 95 or code == 524;
 }
@@ -1934,6 +1934,8 @@ pub const KfdAql = struct {
         const self = fromCtx(ctx);
         if (q_handle.idx >= self.queues.items.len) return error.InvalidGpu;
         const q = &(self.queues.items[q_handle.idx] orelse return error.InvalidGpu);
+        if (k.module_idx >= self.modules.items.len) return error.InvalidGpu;
+        if (self.modules.items[k.module_idx].dev_idx != q.dev_idx) return error.InvalidGpu;
 
         const dims: u16 = if (grid[2] > 1 or block[2] > 1)
             3
@@ -1952,6 +1954,8 @@ pub const KfdAql = struct {
                 lds_bytes,
             );
             const active_k = chain_sel.kernel;
+            if (active_k.module_idx >= self.modules.items.len) return error.InvalidGpu;
+            if (self.modules.items[active_k.module_idx].dev_idx != q.dev_idx) return error.InvalidGpu;
             const cap_alloc_sz = @max(@max(@as(usize, active_k.kernarg_size), kernarg_bytes.len), 256);
             const cap_aligned_sz = (cap_alloc_sz + 63) & ~@as(usize, 63);
             const ka_off = try g.allocKernarg(cap_aligned_sz);
@@ -2239,6 +2243,9 @@ pub const KfdAql = struct {
                             );
                         }
                     }
+                    if (q_handle.idx == std.math.maxInt(usize) and q_handle.dev_idx < self.num_devs) {
+                        self.stopDevSdmaLane(q_handle.dev_idx, .bulk);
+                    }
                     return error.Timeout;
                 }
                 // Idempotent re-ring handles async MEC MAP_QUEUES / Navi21 GFXOFF exit race cleanly.
@@ -2361,16 +2368,21 @@ pub const KfdAql = struct {
         const dummy_q = hal.QueueHandle{ .dev_idx = dev, .idx = std.math.maxInt(usize) };
         waitSignal(self, dummy_q, sig_ptr, 5_000_000_000) catch |err| {
             self.devs[dev].blit_poisoned = true;
-            const slot = &self.devs[dev].sdma_lanes[@intFromEnum(hal.SdmaLane.bulk)];
-            if (slot.q) |*sq| {
-                sq.mu.lock();
-                defer sq.mu.unlock();
-                _ = self.poisonAndStopSdmaQueue(slot, sq);
-            } else {
-                slot.ok.store(false, .release);
-            }
+            self.stopDevSdmaLane(dev, .bulk);
             return err;
         };
+    }
+
+    fn stopDevSdmaLane(self: *KfdAql, dev: u32, lane: hal.SdmaLane) void {
+        if (dev >= self.num_devs) return;
+        const slot = &self.devs[dev].sdma_lanes[@backingInt(lane)];
+        if (slot.q) |*sq| {
+            sq.mu.lock();
+            defer sq.mu.unlock();
+            _ = self.poisonAndStopSdmaQueue(slot, sq);
+        } else {
+            slot.ok.store(false, .release);
+        }
     }
 
     fn blitTransfer(self: *KfdAql, buf: hal.GpuBuf, offset: usize, src: ?[]const u8, dst: ?[]u8) hal.Error!void {
@@ -2782,7 +2794,7 @@ pub const KfdAql = struct {
 
     fn ensureSdmaSlot(self: *KfdAql, dev: u32, lane: hal.SdmaLane) ?*SdmaLaneSlot {
         if (!self.sdma_enabled or dev >= self.num_devs or self.kfd_fd < 0) return null;
-        const lane_idx: usize = @intFromEnum(lane);
+        const lane_idx: usize = @backingInt(lane);
         const d = &self.devs[dev];
         const slot = &d.sdma_lanes[lane_idx];
         if (!slot.tried.load(.acquire)) {
@@ -2834,7 +2846,7 @@ pub const KfdAql = struct {
             @intCast(sdma.RING_BYTES),
             rptr_va,
             wptr_va,
-            @intFromEnum(lane),
+            @backingInt(lane),
         );
         errdefer {
             var dq = KfdDestroyQueueArgs{ .queue_id = res.queue_id };
@@ -2933,6 +2945,7 @@ pub const KfdAql = struct {
         sq.mu.lock();
         defer sq.mu.unlock();
         if (sq.poisoned) return error.Timeout;
+        if (segs.len > 0) _ = self.host_write_gen.fetchAdd(1, .release);
         sq.ring.submitList(
             segs,
             wait_vas,
@@ -3221,8 +3234,24 @@ test "submitKernelEx capture clears AQL packet barrier bit under hix2_aql_chain"
     try g.enableChain(MockGraphHal.gpuInfo(&dummy, 0));
 
     var ka: KfdAql = .{ .allocator = std.testing.allocator };
-    defer ka.queues.deinit(std.testing.allocator);
+    defer {
+        ka.modules.deinit(std.testing.allocator);
+        ka.queues.deinit(std.testing.allocator);
+    }
     const dummy_buf: hal.GpuBuf = .{ .va = 0, .size = 0, .handle = 0, .host_ptr = null, .kind = .host_pinned, .dev_idx = 0 };
+    try ka.modules.append(std.testing.allocator, .{
+        .dev_idx = 0,
+        .host_code = false,
+        .elf_len = 0,
+        .sha256 = @splat(0),
+        .vram_buf = dummy_buf,
+        .parsed = .{
+            .min_vaddr = 0,
+            .total_size = 0,
+            .segments = &.{},
+            .kernels = &.{},
+        },
+    });
     var db_page: [4096]u8 align(4096) = @splat(0);
     var db_slot: u64 = 0;
     try ka.queues.append(std.testing.allocator, .{
@@ -3282,6 +3311,58 @@ test "submitKernelEx capture clears AQL packet barrier bit under hix2_aql_chain"
     try std.testing.expectEqual(@as(u64, 0x1111), p2.kernel_object);
     try std.testing.expect((p2.header & (1 << 8)) != 0);
     try std.testing.expect(!g.last_is_barrier_safe or p2.header != 0);
+
+    // Cross-device kernel module dispatch must fail closed with InvalidGpu (direct & capture_graph).
+    try ka.modules.append(std.testing.allocator, .{
+        .dev_idx = 1,
+        .host_code = false,
+        .elf_len = 0,
+        .sha256 = @splat(0),
+        .vram_buf = dummy_buf,
+        .parsed = .{
+            .min_vaddr = 0,
+            .total_size = 0,
+            .segments = &.{},
+            .kernels = &.{},
+        },
+    });
+    const wrong_dev_k: hal.KernelDesc = .{
+        .module_idx = 1,
+        .symbol_ptr = 0x3333,
+        .kernarg_size = 16,
+        .group_segment_size = 0,
+        .private_segment_size = 0,
+        .hidden_offset = null,
+        .vgpr_count = 32,
+    };
+    try std.testing.expectError(
+        error.InvalidGpu,
+        KfdAql.submitKernelEx(&ka, qh, wrong_dev_k, .{ 1, 1, 1 }, .{ 64, 1, 1 }, 0, &args, null, .{}),
+    );
+    try std.testing.expectError(
+        error.InvalidGpu,
+        KfdAql.submitKernelEx(&ka, qh, base_k, .{ 32, 1, 1 }, .{ 128, 1, 1 }, 0, &args, null, .{
+            .barrier = true,
+            .aql_chain = .{ .chain_kernel = wrong_dev_k, .m_tokens = 4 },
+        }),
+    );
+    ka.queues.items[0].capture_graph = null;
+    try std.testing.expectError(
+        error.InvalidGpu,
+        KfdAql.submitKernelEx(&ka, qh, wrong_dev_k, .{ 1, 1, 1 }, .{ 64, 1, 1 }, 0, &args, null, .{}),
+    );
+    try std.testing.expectError(
+        error.InvalidGpu,
+        KfdAql.submitKernelEx(&ka, qh, .{
+            .module_idx = 99,
+            .symbol_ptr = 0x4444,
+            .kernarg_size = 16,
+            .group_segment_size = 0,
+            .private_segment_size = 0,
+            .hidden_offset = null,
+            .vgpr_count = 32,
+        }, .{ 1, 1, 1 }, .{ 64, 1, 1 }, 0, &args, null, .{}),
+    );
 }
 
 test "createSdmaQueueWithIoctl selects engine_id on KFD >= 1.17 and falls back cleanly on KFD < 1.17" {
@@ -3307,7 +3388,7 @@ test "createSdmaQueueWithIoctl selects engine_id on KFD >= 1.17 and falls back c
                     },
                     .enotsupp_by_eng => {
                         if (cq.queue_type == KFD_IOC_QUEUE_TYPE_SDMA_BY_ENG_ID) {
-                            return @enumFromInt(524); // ENOTSUPP
+                            return @fromBackingInt(@intCast(524)); // ENOTSUPP
                         }
                         cq.queue_id = 200;
                         cq.doorbell_offset = 0x2010;

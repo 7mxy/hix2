@@ -210,6 +210,21 @@ void hix2_v6_gemv_a8_cid5_soa_grouped(Hix2V5GemvA8GroupedArgs args) {
     v6_gemv_a8_cid_soa_grouped_impl<5>(args);
 }
 
+extern "C" __global__ __launch_bounds__(128, 8)
+void hix2_v6_gemv_a8_cid6_soa_m4(Hix2V5GemvA8Args args) {
+    v6_gemv_a8_cid_soa_dense_impl<4, 6>(args);
+}
+
+extern "C" __global__ __launch_bounds__(128, 8)
+void hix2_v6_gemv_a8_cid6_soa_m8(Hix2V5GemvA8Args args) {
+    v6_gemv_a8_cid_soa_dense_impl<8, 6>(args);
+}
+
+extern "C" __global__ __launch_bounds__(128, 8)
+void hix2_v6_gemv_a8_cid6_soa_grouped(Hix2V5GemvA8GroupedArgs args) {
+    v6_gemv_a8_cid_soa_grouped_impl<6>(args);
+}
+
 extern "C" __global__ __launch_bounds__(128, 12)
 void hix2_v6_gemv_a8_plain8_soa_m4(Hix2V5GemvA8Args args) {
     v6_gemv_a8_plain8_soa_dense_impl<4>(args);
@@ -329,6 +344,15 @@ void hix2_v6_gemm_a8_bm64_bn128_cid5(Hix2V5GemmA8Args args) {
 }
 
 #if defined(HIX2_RDNA3)
+extern "C" __global__ __launch_bounds__(256)
+#else
+extern "C" __global__ __launch_bounds__(256) __attribute__((amdgpu_waves_per_eu(8, 8)))
+#endif
+void hix2_v6_gemm_a8_bm64_bn128_soa(Hix2V5GemmA8Args args) {
+    v6_gemm_a8_bm64_bn128_impl<6>(args);
+}
+
+#if defined(HIX2_RDNA3)
 extern "C" __global__ __launch_bounds__(128)
 #else
 extern "C" __global__ __launch_bounds__(128) __attribute__((amdgpu_waves_per_eu(8, 8)))
@@ -355,6 +379,15 @@ void hix2_v6_gemm_a8_bm32_bn128_cid9(Hix2V5GemmA8Args args) {
     v6_gemm_a8_bm32_bn128_impl<2>(args);
 }
 
+#if defined(HIX2_RDNA3)
+extern "C" __global__ __launch_bounds__(128)
+#else
+extern "C" __global__ __launch_bounds__(128) __attribute__((amdgpu_waves_per_eu(8, 8)))
+#endif
+void hix2_v6_gemm_a8_bm32_bn128_soa(Hix2V5GemmA8Args args) {
+    v6_gemm_a8_bm32_bn128_impl<6>(args);
+}
+
 extern "C" __global__ __launch_bounds__(256)
 void hix2_v6_splitk_reduce(Hix2V5SplitKReduceArgs args) {
     hix2_kir::kir_splitk_reduce_impl<Hix2V5SplitKReduceArgs, false, true>(args);
@@ -368,6 +401,11 @@ void hix2_v6_decode_to_i8_nosoa(Hix2V6DecodeToI8Args args) {
 extern "C" __global__ __launch_bounds__(256)
 void hix2_v6_decode_to_i8_soa(Hix2V6DecodeToI8Args args) {
     hix2_kir::kir_v6_decode_to_i8_soa_impl(args);
+}
+
+extern "C" __global__ __launch_bounds__(256)
+void hix2_v6_decode_to_i8_soa_coop(Hix2V6DecodeToI8Args args) {
+    hix2_kir::kir_v6_decode_to_i8_soa_coop_impl(args);
 }
 
 #if defined(HIX2_RDNA3)

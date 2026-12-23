@@ -1,17 +1,21 @@
-//! DeepSeek-V4.1-Flash (`HI2 v6.2` and native `MXFP4`/`MXFP8` safetensors, read-only) GPU weight loader.
+//! DeepSeek-V4.1 unified weight loader (Metal & RDNA, `HI2 v6.x` & native `MXFP4`/`MXFP8`).
 //!
-//! Allocates one `VramArena` per transformer layer (`MTLResourceStorageModeShared` on Metal)
-//! plus one globals arena (`embed`, `head`, `norm`). When a native `MXFP4`/`MXFP8` checkpoint
-//! exceeds the device working-set budget, upper MoE layers use a bounded NVMe `F_NOCACHE` LRU
-//! expert pool (`MxfpNvmeExpertPool`) with zero disk writes into the source checkpoint directory.
+//! Supports both safetensors directories and `.hix2pack` archives, TP (`1/2/4/8` with
+//! automatic EP fallback when HI2 `rot_in` prevents intermediate-dim K-sharding),
+//! 32x32 tiled -> per-row scale expansion for dense MXFP8, NVMe `F_NOCACHE` LRU expert pool
+//! (`MxfpNvmeExpertPool`) on Metal, and 3-tier MoE expert paging (`Ds41MoePager`) on RDNA.
 
 const std = @import("std");
 const abi = @import("abi");
 const util = @import("util");
 const hal = @import("../../hal/hal.zig");
 const arena_mod = @import("../../mem/arena.zig");
+const expert_pager = @import("../../mem/expert_pager.zig");
 const st_dir_mod = @import("../../loader/safetensors_dir.zig");
+const st_write = @import("../../loader/safetensors_write.zig");
 const st = @import("../../loader/safetensors.zig");
+const util_common = @import("util").common;
+const hix2pack = @import("../../loader/hix2pack.zig");
 const hi2_v6 = @import("../../loader/hi2_v6.zig");
 const hi2_blob = @import("../../loader/hi2_blob.zig");
 const model_config = @import("../../loader/model_config.zig");
@@ -20,6 +24,7 @@ const tokenizer_mod = @import("../../loader/tokenizer.zig");
 const ds41_cfg = @import("config.zig");
 const engram_mod = @import("engram.zig");
 const mtp_mod = @import("mtp.zig");
+const ds41_loader = @import("loader.zig");
 
 const SafetensorsDir = st_dir_mod.SafetensorsDir;
 const VramArena = arena_mod.VramArena;
@@ -38,14 +43,7 @@ pub const LoadOptions = struct {
     moe_offload_pct: ?u8 = null,
     moe_pool_slots: ?u32 = null,
     kv_reserve_bytes: usize = 16 * 1024 * 1024 * 1024,
-};
-
-pub const DenseFloatMatrixGpu = struct {
-    va: u64,
-    n_rows: u32,
-    k_cols: u32,
-    is_bf16: bool,
-    fp16_range_safe: bool = true,
+    host_embed: bool = false,
 };
 
 fn bf16BytesFitFp16(bytes: []const u8) bool {
@@ -60,36 +58,38 @@ fn bf16BytesFitFp16(bytes: []const u8) bool {
     return true;
 }
 
-fn sliceDenseWoAGroup(m: DenseFloatMatrixGpu, g: usize, o_rank: u32, o_grp_in: u32) MatrixGpu {
+fn sliceDenseWoAGroup(m: DenseFloatMatrixGpu, g: usize, o_rank: u32, o_grp_in: u32) Ds41Mat {
     const row_bytes: u64 = @as(u64, o_rank) * o_grp_in * 2;
-    return .{ .dense = .{
+    return .{ .f16_or_bf16 = .{
         .va = m.va + g * row_bytes,
-        .n_rows = o_rank,
-        .k_cols = o_grp_in,
+        .rows = o_rank,
+        .cols = o_grp_in,
         .is_bf16 = m.is_bf16,
         .fp16_range_safe = m.fp16_range_safe,
     } };
 }
 
-pub const MatrixGpu = union(enum) {
-    hi2_v6: Hi2MatrixGpu,
-    mxfp8: mtp_mod.Mxfp8MatrixGpu,
-    mxfp4: mtp_mod.Mxfp8MatrixGpu,
-    dense: DenseFloatMatrixGpu,
+pub const QuantMode = enum {
+    hi2_v6,
+    mxfp4,
+    mxfp8,
+    mxfp4_mxfp8,
 
-    pub fn rows(self: MatrixGpu) u32 {
-        return switch (self) {
-            .hi2_v6 => |m| m.desc.r_total,
-            .mxfp8, .mxfp4 => |m| m.n_rows,
-            .dense => |m| m.n_rows,
+    pub fn fromModelConfig(mc: *const model_config.ModelConfig) !QuantMode {
+        if (mc.quant_format.isHi2V6()) return .hi2_v6;
+        return switch (mc.quant_format) {
+            .mxfp4 => .mxfp4,
+            .mxfp8 => .mxfp8,
+            .mxfp4_mxfp8 => .mxfp4_mxfp8,
+            else => error.UnsupportedQuantMethod,
         };
     }
 
-    pub fn cols(self: MatrixGpu) u32 {
+    pub fn expertFormat(self: QuantMode) expert_pager.Ds41ExpertFormat {
         return switch (self) {
-            .hi2_v6 => |m| m.desc.k_cols,
-            .mxfp8, .mxfp4 => |m| m.k_cols,
-            .dense => |m| m.k_cols,
+            .hi2_v6 => .hi2v6,
+            .mxfp4, .mxfp4_mxfp8 => .mxfp4,
+            .mxfp8 => .mxfp8,
         };
     }
 };
@@ -100,26 +100,217 @@ pub const Hi2MatrixGpu = struct {
     blob_bytes: usize,
 };
 
+pub const MxfpMatrixGpu = struct {
+    b_q_va: u64,
+    b_sc_va: u64,
+    rows: u32,
+    cols: u32,
+    group_size: u32 = 32,
+    scale_mode: u32 = abi.HIX2_MXFP_SCALE_UE8M0_32,
+
+    pub fn toMtpMat(self: MxfpMatrixGpu, is_mxfp4: bool) mtp_mod.Mxfp8MatrixGpu {
+        return .{
+            .q_va = self.b_q_va,
+            .sc_va = self.b_sc_va,
+            .n_rows = self.rows,
+            .k_cols = self.cols,
+            .group_size = self.group_size,
+            .is_mxfp4 = is_mxfp4,
+            .scale_2d32 = false,
+        };
+    }
+};
+
+pub const DenseFloatMatrixGpu = struct {
+    va: u64,
+    rows: u32,
+    cols: u32,
+    is_bf16: bool,
+    fp16_range_safe: bool = true,
+};
+
+pub const Ds41Mat = union(enum) {
+    hi2v6: Hi2MatrixGpu,
+    mxfp4: MxfpMatrixGpu,
+    mxfp8: MxfpMatrixGpu,
+    f16_or_bf16: DenseFloatMatrixGpu,
+
+    pub fn rows(self: Ds41Mat) u32 {
+        return switch (self) {
+            .hi2v6 => |m| m.desc.r_total,
+            .mxfp4, .mxfp8 => |m| m.rows,
+            .f16_or_bf16 => |m| m.rows,
+        };
+    }
+
+    pub fn cols(self: Ds41Mat) u32 {
+        return switch (self) {
+            .hi2v6 => |m| m.desc.k_cols,
+            .mxfp4, .mxfp8 => |m| m.cols,
+            .f16_or_bf16 => |m| m.cols,
+        };
+    }
+
+    pub fn colOff(self: Ds41Mat) u32 {
+        return switch (self) {
+            .hi2v6 => |m| m.desc.col_off,
+            else => 0,
+        };
+    }
+};
+
+pub const Ds41ExpertBank = union(enum) {
+    hi2v6: struct {
+        w1_descs_va: u64,
+        w3_descs_va: u64,
+        w2_descs_va: u64,
+        w1_rows_local: u32,
+        w1_cols: u32,
+        w2_rows: u32,
+        w2_cols_local: u32,
+        w2_col_off: u32,
+        has_blk_scales: bool,
+        has_cb3: bool = false,
+        n_experts_global: u32,
+        n_experts_local: u32,
+        is_ep: bool,
+        ep_rank: u32,
+        ep_world: u32,
+        desc0_w1: abi.Hix2Hi2V6Desc,
+        desc0_w2: abi.Hix2Hi2V6Desc,
+        offloaded: bool,
+        moe_all_soa_shfl: bool = false,
+        all_soa: bool = false,
+    },
+    mxfp: struct {
+        is_mxfp8: bool,
+        w1_q_va: u64,
+        w1_sc_va: u64,
+        w3_q_va: u64,
+        w3_sc_va: u64,
+        w2_q_va: u64,
+        w2_sc_va: u64,
+        w1_rows_local: u32,
+        w1_cols: u32,
+        w2_rows: u32,
+        w2_cols_local: u32,
+        w1_q_stride_bytes: u32,
+        w1_sc_stride: u32,
+        w2_q_stride_bytes: u32,
+        w2_sc_stride: u32,
+        group_size: u32,
+        scale_mode: u32,
+        n_experts_global: u32,
+        n_experts_local: u32,
+        n_vram_slots: u32,
+        is_ep: bool,
+        ep_rank: u32,
+        ep_world: u32,
+        offloaded: bool,
+        moe_resident: bool = true,
+        moe_pool_layer_idx: u32 = 0,
+    },
+};
+
 pub const MhcGpu = struct {
-    fn_va: u64,   // float[24, 4*H]
+    fn_va: u64, // float[24, 4*H]
     base_va: u64, // float[24]
-    scale_va: u64,// float[3]
+    scale_va: u64, // float[3]
 };
 
 pub const CompressorGpu = struct {
-    wkv: MatrixGpu,
-    wgate: ?MatrixGpu = null,
+    wkv: Ds41Mat,
+    wgate: ?Ds41Mat = null,
     norm_va: u64,
     norm_is_bf16: bool,
 };
 
 pub const IndexerGpu = struct {
-    wq_b: MatrixGpu,
-    weights_proj: MatrixGpu,
-    wk: ?MatrixGpu = null,
+    wq_b: Ds41Mat,
+    weights_proj: Ds41Mat,
+    wk: ?Ds41Mat = null,
     k_norm_va: u64 = 0,
     k_norm_is_bf16: bool = true,
 };
+
+pub const TpShardPlan = struct {
+    tp_world: u32,
+    tp_rank: u32,
+    n_heads_local: u32,
+    head_start: u32,
+    o_groups_local: u32,
+    o_group_start: u32,
+    shared_active: bool,
+    shared_sharded: bool,
+    shared_inter_local: u32,
+    shared_inter_start: u32,
+    moe_is_ep: bool,
+    n_experts_local: u32,
+    moe_inter_local: u32,
+    moe_inter_start: u32,
+    head_sharded: bool = false,
+    head_vocab_local: u32 = 0,
+    head_vocab_offset: u32 = 0,
+};
+
+pub fn planTpSharding(mc: *const model_config.ModelConfig, tp_world: u32, tp_rank: u32) !TpShardPlan {
+    if (tp_world != 1 and tp_world != 2 and tp_world != 4 and tp_world != 8) return error.UnsupportedTpWorld;
+    if (tp_rank >= tp_world) return error.InvalidTpRank;
+    const o_groups = ds41_cfg.oGroups(mc);
+    if ((mc.num_attention_heads % tp_world) != 0 or (o_groups % tp_world) != 0) {
+        return error.UnsupportedTpGeometry;
+    }
+
+    const n_heads_loc = mc.num_attention_heads / tp_world;
+    const o_groups_loc = o_groups / tp_world;
+    const quant_align: u32 = if (mc.quant_format.isHi2V6())
+        @max(@as(u32, mc.hi2_rot_in), 16)
+    else
+        32;
+
+    const sh_inter: u32 = if (mc.shared_expert_intermediate_size > 0)
+        mc.shared_expert_intermediate_size
+    else
+        mc.intermediate_size;
+    const sh_tp_ok = (tp_world == 1) or
+        ((sh_inter % tp_world) == 0 and ((sh_inter / tp_world) % quant_align) == 0 and
+            (mc.hi2_blk_k == 0 or ((sh_inter / tp_world) % mc.hi2_blk_k) == 0));
+    const shared_inter_loc = if (sh_tp_ok) sh_inter / tp_world else sh_inter;
+    const shared_inter_start = if (sh_tp_ok) tp_rank * shared_inter_loc else 0;
+
+    const inter = mc.intermediate_size;
+    const moe_ep_ok = (tp_world > 1) and ((mc.n_routed_experts % tp_world) == 0);
+    const moe_tp_ok = (tp_world == 1) or
+        (!moe_ep_ok and (inter % tp_world) == 0 and ((inter / tp_world) % quant_align) == 0 and
+            (mc.hi2_blk_k == 0 or ((inter / tp_world) % mc.hi2_blk_k) == 0));
+    if (!moe_ep_ok and !moe_tp_ok) {
+        return error.UnsupportedTpGeometry;
+    }
+
+    const head_sharded = (tp_world > 1 and (mc.vocab_size % tp_world) == 0 and (mc.vocab_size / tp_world) >= 256);
+    const head_vocab_local: u32 = if (head_sharded) mc.vocab_size / tp_world else if (tp_rank == 0) mc.vocab_size else 0;
+    const head_vocab_offset: u32 = if (head_sharded) tp_rank * head_vocab_local else 0;
+
+    return .{
+        .tp_world = tp_world,
+        .tp_rank = tp_rank,
+        .n_heads_local = n_heads_loc,
+        .head_start = tp_rank * n_heads_loc,
+        .o_groups_local = o_groups_loc,
+        .o_group_start = tp_rank * o_groups_loc,
+        .shared_active = sh_tp_ok or (tp_rank == 0),
+        .shared_sharded = sh_tp_ok and (tp_world > 1),
+        .shared_inter_local = shared_inter_loc,
+        .shared_inter_start = shared_inter_start,
+        .moe_is_ep = !moe_tp_ok,
+        .n_experts_local = if (moe_tp_ok) mc.n_routed_experts else (mc.n_routed_experts / tp_world),
+        .moe_inter_local = if (moe_tp_ok) (inter / tp_world) else inter,
+        .moe_inter_start = if (moe_tp_ok) (tp_rank * (inter / tp_world)) else 0,
+        .head_sharded = head_sharded,
+        .head_vocab_local = head_vocab_local,
+        .head_vocab_offset = head_vocab_offset,
+    };
+}
 
 pub const LayerWeights = struct {
     arena: VramArena,
@@ -127,16 +318,16 @@ pub const LayerWeights = struct {
     hc_ffn: MhcGpu,
     attn_norm_va: u64,
     attn_norm_is_bf16: bool,
-    wq_a: MatrixGpu,
+    wq_a: Ds41Mat,
     q_norm_va: u64,
     q_norm_is_bf16: bool,
-    wq_b: MatrixGpu,
-    wkv: MatrixGpu,
+    wq_b: Ds41Mat,
+    wkv: Ds41Mat,
     kv_norm_va: u64,
     kv_norm_is_bf16: bool,
-    wo_a_groups: []MatrixGpu, // o_groups slices of [o_lora_rank, group_in]
-    wo_a_descs_va: u64, // Hix2Hi2V6Desc[o_groups] (HI2 v6 only)
-    wo_b: MatrixGpu,
+    wo_a_groups: []Ds41Mat,
+    wo_a_descs_va: u64, // Hix2Hi2V6Desc[o_groups_local] when quant_mode == .hi2_v6
+    wo_b: Ds41Mat,
     attn_sink_va: u64, // float[num_attention_heads]
     compressor: ?CompressorGpu = null,
     indexer: ?IndexerGpu = null,
@@ -146,31 +337,13 @@ pub const LayerWeights = struct {
     gate_w_va: u64,
     gate_w_is_bf16: bool,
     gate_bias_va: u64,
-    shared_w1: MatrixGpu,
-    shared_w3: MatrixGpu,
-    shared_w13_descs_va: u64, // Hix2Hi2V6Desc[2] (HI2 v6 only)
-    shared_w2: MatrixGpu,
-    w1_descs_va: u64, // Hix2Hi2V6Desc[n_routed_experts] (HI2 v6 only)
-    w3_descs_va: u64,
-    w2_descs_va: u64,
-    moe_has_blk_scales: bool = false,
-    moe_has_cb3: bool = false,
-    moe_all_soa_shfl: bool = false,
+    shared_w1: ?Ds41Mat = null,
+    shared_w3: ?Ds41Mat = null,
+    shared_w13_descs_va: u64 = 0, // Hix2Hi2V6Desc[2] when shared_active and quant_mode == .hi2_v6
+    shared_w2: ?Ds41Mat = null,
     shared_w13_has_cb3: bool = false,
-    moe_is_mxfp: bool = false,
-    moe_is_mxfp4: bool = true,
-    moe_resident: bool = true,
-    moe_pool_layer_idx: u32 = 0,
-    experts_w1_q_va: u64 = 0,
-    experts_w1_sc_va: u64 = 0,
-    experts_w3_q_va: u64 = 0,
-    experts_w3_sc_va: u64 = 0,
-    experts_w2_q_va: u64 = 0,
-    experts_w2_sc_va: u64 = 0,
-    w13_weight_stride: u32 = 0,
-    w13_scales_stride: u32 = 0,
-    w2_weight_stride: u32 = 0,
-    w2_scales_stride: u32 = 0,
+    moe_all_soa_shfl: bool = false,
+    experts: Ds41ExpertBank,
     compress_ratio: u32,
     kv_source_slot: ?usize,
     index_source_slot: ?usize,
@@ -571,8 +744,13 @@ pub const MxfpNvmeExpertPool = struct {
 pub const DeepSeek41Weights = struct {
     allocator: std.mem.Allocator,
     device: hal.DeviceHAL,
+    dev_idx: u32,
     mc: model_config.ModelConfig,
+    quant_mode: QuantMode,
+    tp_plan: TpShardPlan,
     globals_arena: VramArena,
+    embed_host_arena: ?VramArena = null,
+    host_embed: bool = false,
     embed_va: u64,
     embed_is_bf16: bool,
     head_va: u64,
@@ -584,6 +762,7 @@ pub const DeepSeek41Weights = struct {
     has_offloaded_moe: bool = false,
     engram: ?engram_mod.EngramRuntimeData = null,
     mtp: ?mtp_mod.MtpWeights = null,
+    expert_pager: ?*expert_pager.Ds41MoePager = null,
     total_vram_bytes: u64,
 
     pub fn deinit(self: *DeepSeek41Weights) void {
@@ -593,48 +772,122 @@ pub const DeepSeek41Weights = struct {
             p.deinit();
             self.allocator.destroy(p);
         }
+        if (self.expert_pager) |ep| {
+            ep.deinit();
+            self.allocator.destroy(ep);
+        }
         for (self.layers) |*lay| {
             self.allocator.free(lay.wo_a_groups);
             lay.arena.deinit(self.device);
         }
         self.allocator.free(self.layers);
+        if (self.embed_host_arena) |*eha| eha.deinit(self.device);
         self.globals_arena.deinit(self.device);
     }
 };
 
-fn uploadDenseConvertedF32(
+// ---------------------------------------------------------------------------
+// Unified Safetensors / .hix2pack Tensor Access
+// ---------------------------------------------------------------------------
+
+pub const TensorSource = union(enum) {
+    dir: *SafetensorsDir,
+    pack: *hix2pack.Hix2PackStream,
+};
+
+const TensorMeta = struct {
+    dtype: st.DType,
+    ndim: u8,
+    shape: [8]usize,
+    byte_len: usize,
+
+    fn shapeSlice(self: *const TensorMeta) []const usize {
+        return self.shape[0..self.ndim];
+    }
+
+    fn numel(self: *const TensorMeta) usize {
+        if (self.ndim == 0) return 0;
+        var acc: usize = 1;
+        for (self.shapeSlice()) |d| acc *= d;
+        return acc;
+    }
+};
+
+const TensorView = struct {
     allocator: std.mem.Allocator,
-    device: hal.DeviceHAL,
-    arena: *VramArena,
-    res: SafetensorsDir.LookupResult,
-) !u64 {
-    const n = res.meta.numel();
-    switch (res.meta.dtype) {
-        .f32 => {
-            const s = try arena.allocUpload(device, res.bytes, 256);
-            return s.va;
+    meta: TensorMeta,
+    bytes: []const u8,
+    owned_buf: ?[]align(64) u8 = null,
+
+    fn deinit(self: *TensorView) void {
+        if (self.owned_buf) |b| self.allocator.free(b);
+    }
+};
+
+fn getTensorMeta(src: TensorSource, name: []const u8) !?TensorMeta {
+    switch (src) {
+        .dir => |dir| {
+            const res = (try dir.getTensor(name)) orelse return null;
+            return .{
+                .dtype = res.meta.dtype,
+                .ndim = res.meta.ndim,
+                .shape = res.meta.shape,
+                .byte_len = res.bytes.len,
+            };
         },
-        .f16 => {
-            const tmp = try allocator.alloc(f32, n);
-            defer allocator.free(tmp);
-            for (0..n) |i| {
-                const bits = std.mem.readInt(u16, res.bytes[i * 2 ..][0..2], .little);
-                tmp[i] = @floatCast(@as(f16, @bitCast(bits)));
-            }
-            const s = try arena.allocUpload(device, std.mem.sliceAsBytes(tmp), 256);
-            return s.va;
+        .pack => |pack| {
+            const e = pack.getEntry(name) orelse return null;
+            return .{
+                .dtype = e.dtype,
+                .ndim = e.ndim,
+                .shape = e.shape,
+                .byte_len = @intCast(e.byte_len),
+            };
         },
-        .bf16 => {
-            const tmp = try allocator.alloc(f32, n);
-            defer allocator.free(tmp);
-            for (0..n) |i| {
-                const bits: u32 = @as(u32, std.mem.readInt(u16, res.bytes[i * 2 ..][0..2], .little)) << 16;
-                tmp[i] = @bitCast(bits);
-            }
-            const s = try arena.allocUpload(device, std.mem.sliceAsBytes(tmp), 256);
-            return s.va;
+    }
+}
+
+fn getTensorView(allocator: std.mem.Allocator, src: TensorSource, name: []const u8) !?TensorView {
+    switch (src) {
+        .dir => |dir| {
+            const res = (try dir.getTensor(name)) orelse return null;
+            return .{
+                .allocator = allocator,
+                .meta = .{
+                    .dtype = res.meta.dtype,
+                    .ndim = res.meta.ndim,
+                    .shape = res.meta.shape,
+                    .byte_len = res.bytes.len,
+                },
+                .bytes = res.bytes,
+            };
         },
-        else => return error.UnsupportedDType,
+        .pack => |pack| {
+            const e = pack.getEntry(name) orelse return null;
+            const buf = try pack.readEntryAllocDropCache(allocator, name);
+            return .{
+                .allocator = allocator,
+                .meta = .{
+                    .dtype = e.dtype,
+                    .ndim = e.ndim,
+                    .shape = e.shape,
+                    .byte_len = buf.len,
+                },
+                .bytes = buf,
+                .owned_buf = buf,
+            };
+        },
+    }
+}
+
+fn reqTensorView(allocator: std.mem.Allocator, src: TensorSource, name: []const u8) !TensorView {
+    return (try getTensorView(allocator, src, name)) orelse return error.MissingTensor;
+}
+
+fn releaseSourceCache(src: TensorSource) void {
+    switch (src) {
+        .dir => |dir| dir.releaseShards(),
+        .pack => {},
     }
 }
 
@@ -651,31 +904,85 @@ fn convertF32BytesToF16BytesAlloc(allocator: std.mem.Allocator, bytes: []const u
     return out;
 }
 
+fn uploadDenseConvertedF32(
+    allocator: std.mem.Allocator,
+    device: hal.DeviceHAL,
+    arena: *VramArena,
+    tv: TensorView,
+) !u64 {
+    const n = tv.meta.numel();
+    switch (tv.meta.dtype) {
+        .f32 => {
+            const s = try arena.allocUpload(device, tv.bytes, 256);
+            return s.va;
+        },
+        .f16 => {
+            const tmp = try allocator.alloc(f32, n);
+            defer allocator.free(tmp);
+            for (0..n) |i| {
+                const bits = std.mem.readInt(u16, tv.bytes[i * 2 ..][0..2], .little);
+                tmp[i] = @floatCast(@as(f16, @bitCast(bits)));
+            }
+            const s = try arena.allocUpload(device, std.mem.sliceAsBytes(tmp), 256);
+            return s.va;
+        },
+        .bf16 => {
+            const tmp = try allocator.alloc(f32, n);
+            defer allocator.free(tmp);
+            for (0..n) |i| {
+                const bits: u32 = @as(u32, std.mem.readInt(u16, tv.bytes[i * 2 ..][0..2], .little)) << 16;
+                tmp[i] = @bitCast(bits);
+            }
+            const s = try arena.allocUpload(device, std.mem.sliceAsBytes(tmp), 256);
+            return s.va;
+        },
+        else => return error.UnsupportedDType,
+    }
+}
+
 const UploadedTensor = struct { va: u64, is_bf16: bool };
 
 fn uploadNormF16OrBf16(
     allocator: std.mem.Allocator,
     device: hal.DeviceHAL,
     arena: *VramArena,
-    res: SafetensorsDir.LookupResult,
+    tv: TensorView,
 ) !UploadedTensor {
-    if (res.meta.dtype == .f32) {
-        const f16_bytes = try convertF32BytesToF16BytesAlloc(allocator, res.bytes);
+    if (tv.meta.dtype == .f32) {
+        const f16_bytes = try convertF32BytesToF16BytesAlloc(allocator, tv.bytes);
         defer allocator.free(f16_bytes);
         const s = try arena.allocUpload(device, f16_bytes, 256);
         return .{ .va = s.va, .is_bf16 = false };
     }
-    return uploadRawF16OrBf16(device, arena, res);
+    return uploadRawF16OrBf16(device, arena, tv);
+}
+
+fn uploadRawF16OrBf16Rows(
+    device: hal.DeviceHAL,
+    arena: *VramArena,
+    tv: TensorView,
+    row_start: u32,
+    row_count: u32,
+) !UploadedTensor {
+    if (tv.meta.dtype != .bf16 and tv.meta.dtype != .f16) return error.UnsupportedDType;
+    if (tv.meta.ndim < 2 or tv.meta.shape[0] == 0) return error.InvalidShape;
+    const n_rows: usize = @intCast(tv.meta.shape[0]);
+    if (@as(usize, row_start) + row_count > n_rows) return error.InvalidShape;
+    const row_bytes = tv.bytes.len / n_rows;
+    const off0 = @as(usize, row_start) * row_bytes;
+    const len = @as(usize, row_count) * row_bytes;
+    const s = try arena.allocUpload(device, tv.bytes[off0 .. off0 + len], 256);
+    return .{ .va = s.va, .is_bf16 = (tv.meta.dtype == .bf16) };
 }
 
 fn uploadRawF16OrBf16(
     device: hal.DeviceHAL,
     arena: *VramArena,
-    res: SafetensorsDir.LookupResult,
+    tv: TensorView,
 ) !UploadedTensor {
-    if (res.meta.dtype != .bf16 and res.meta.dtype != .f16) return error.UnsupportedDType;
-    const s = try arena.allocUpload(device, res.bytes, 256);
-    return .{ .va = s.va, .is_bf16 = (res.meta.dtype == .bf16) };
+    if (tv.meta.dtype != .bf16 and tv.meta.dtype != .f16) return error.UnsupportedDType;
+    const s = try arena.allocUpload(device, tv.bytes, 256);
+    return .{ .va = s.va, .is_bf16 = (tv.meta.dtype == .bf16) };
 }
 
 fn uploadHi2MatrixFromBlob(
@@ -694,16 +1001,309 @@ fn uploadHi2MatrixFromBlob(
     return .{ .desc = desc_arr[0], .desc_va = d_va, .blob_bytes = blob.len };
 }
 
-fn loadHi2MatrixFromDir(
+// ---------------------------------------------------------------------------
+// MXFP4 / MXFP8 Matrix Lookup, Slicing & 32x32 Scale Expansion
+// ---------------------------------------------------------------------------
+
+const MatrixSliceSpec = struct {
+    row_start: u32 = 0,
+    row_count: u32 = 0, // 0 => full rows
+    col_start: u32 = 0,
+    col_count: u32 = 0, // 0 => full cols
+};
+
+const MxfpLookup = struct {
+    q_name: []u8,
+    q_view: TensorView,
+    sc_view: ?TensorView,
+    is_unquantized: bool,
+    is_fp4: bool,
+    rows: u32,
+    cols: u32,
+    tiled_32: bool,
+    group_size: u32,
+    scale_mode: u32,
+
+    fn deinit(self: *MxfpLookup) void {
+        const alloc = self.q_view.allocator;
+        if (self.sc_view) |*sv| sv.deinit();
+        self.q_view.deinit();
+        alloc.free(self.q_name);
+    }
+};
+
+fn findMatrixEntryName(allocator: std.mem.Allocator, src: TensorSource, prefix: []const u8) ![]u8 {
+    for ([_][]const u8{ ".weight", ".blocks", "_blocks" }) |suffix| {
+        const cand = try std.fmt.allocPrint(allocator, "{s}{s}", .{ prefix, suffix });
+        if ((try getTensorMeta(src, cand)) != null) return cand;
+        allocator.free(cand);
+    }
+    return error.MissingTensor;
+}
+
+fn findScaleView(allocator: std.mem.Allocator, src: TensorSource, prefix: []const u8, q_name: []const u8) !?TensorView {
+    const primary = try ds41_loader.resolveScaleTensorName(allocator, q_name);
+    defer allocator.free(primary);
+    if (try getTensorView(allocator, src, primary)) |v| return v;
+
+    if (std.mem.endsWith(u8, q_name, ".weight")) {
+        const dot_sc = try std.fmt.allocPrint(allocator, "{s}.scale", .{prefix});
+        defer allocator.free(dot_sc);
+        if (try getTensorView(allocator, src, dot_sc)) |v| return v;
+        const dot_scs = try std.fmt.allocPrint(allocator, "{s}.scales", .{prefix});
+        defer allocator.free(dot_scs);
+        if (try getTensorView(allocator, src, dot_scs)) |v| return v;
+    }
+    for ([_][]const u8{ ".scales", "_scales", ".scale", "_scale_inv", ".weight_scale_inv" }) |sfx| {
+        const alt = try std.fmt.allocPrint(allocator, "{s}{s}", .{ prefix, sfx });
+        defer allocator.free(alt);
+        if (try getTensorView(allocator, src, alt)) |v| return v;
+    }
+    return null;
+}
+
+fn openMxfpMatrix(
+    allocator: std.mem.Allocator,
+    src: TensorSource,
+    mc: *const model_config.ModelConfig,
+    prefix: []const u8,
+) !MxfpLookup {
+    const q_name = try findMatrixEntryName(allocator, src, prefix);
+    errdefer allocator.free(q_name);
+    var q_view = try reqTensorView(allocator, src, q_name);
+    errdefer q_view.deinit();
+
+    if (q_view.meta.dtype == .f16 or q_view.meta.dtype == .bf16) {
+        if (q_view.meta.ndim != 2) return error.InvalidWeightShape;
+        return .{
+            .q_name = q_name,
+            .q_view = q_view,
+            .sc_view = null,
+            .is_unquantized = true,
+            .is_fp4 = false,
+            .rows = @intCast(q_view.meta.shape[0]),
+            .cols = @intCast(q_view.meta.shape[1]),
+            .tiled_32 = false,
+            .group_size = 1,
+            .scale_mode = 0,
+        };
+    }
+
+    const kind = ds41_loader.classifyLayerMatrixKind(mc, q_name);
+    const is_fp4 = (kind == .mxfp4_ue8m0_32);
+    if (kind == .unquantized) return error.InvalidWeightDType;
+    if (is_fp4) {
+        if (q_view.meta.dtype != .i8 and q_view.meta.dtype != .u8) return error.InvalidWeightDType;
+    } else {
+        if (q_view.meta.dtype != .f8_e4m3 and q_view.meta.dtype != .u8) return error.InvalidWeightDType;
+    }
+    if (q_view.meta.ndim != 2 or q_view.meta.shape[0] == 0 or q_view.meta.shape[1] == 0) {
+        return error.InvalidWeightShape;
+    }
+    const n_rows: u32 = @intCast(q_view.meta.shape[0]);
+    const k_cols: u32 = @intCast(if (is_fp4) q_view.meta.shape[1] * 2 else q_view.meta.shape[1]);
+    const gs: u32 = kind.groupSize(mc.mxfp_group_size);
+    if (gs < 32 and is_fp4) return error.UnsupportedQuantGroupSize;
+    if ((k_cols % gs) != 0) return error.UnalignedQuantK;
+
+    const sc_view = (try findScaleView(allocator, src, prefix, q_name)) orelse return error.MissingQuantScale;
+    errdefer {
+        var tmp = sc_view;
+        tmp.deinit();
+    }
+    if (sc_view.meta.ndim != 2 or sc_view.meta.shape[1] != k_cols / gs) {
+        return error.InvalidScaleShape;
+    }
+    const tiled_rows = (n_rows + 31) / 32;
+    const is_tiled = if (sc_view.meta.shape[0] == n_rows)
+        false
+    else if (!is_fp4 and sc_view.meta.shape[0] == tiled_rows)
+        true
+    else
+        return error.InvalidScaleShape;
+
+    return .{
+        .q_name = q_name,
+        .q_view = q_view,
+        .sc_view = sc_view,
+        .is_unquantized = false,
+        .is_fp4 = is_fp4,
+        .rows = n_rows,
+        .cols = k_cols,
+        .tiled_32 = is_tiled,
+        .group_size = gs,
+        .scale_mode = switch (kind.scaleMode()) {
+            .ue8m0_32 => abi.HIX2_MXFP_SCALE_UE8M0_32,
+            .e4m3_16 => abi.HIX2_MXFP_SCALE_E4M3_16,
+            .f16_grp => abi.HIX2_MXFP_SCALE_F16_GRP,
+        },
+    };
+}
+
+pub const SlicedMxfpHost = struct {
+    allocator: std.mem.Allocator,
+    is_unquantized: bool,
+    is_bf16: bool,
+    is_fp4: bool,
+    rows: u32,
+    cols: u32,
+    group_size: u32,
+    scale_mode: u32,
+    q_bytes: []u8,
+    sc_bytes: []u8,
+
+    pub fn deinit(self: *SlicedMxfpHost) void {
+        self.allocator.free(self.q_bytes);
+        if (self.sc_bytes.len > 0) self.allocator.free(self.sc_bytes);
+    }
+};
+
+/// Extract a sliced `(row_start..+row_count, col_start..+col_count)` MXFP matrix on host,
+/// expanding any 32x32 tiled MXFP8 scales `[ceil(N/32), K/32]` into per-row `[rows, cols/gs]` scales.
+pub fn extractSlicedMxfp(
+    allocator: std.mem.Allocator,
+    q_bytes_in: []const u8,
+    sc_bytes_in: ?[]const u8,
+    full_rows: u32,
+    full_cols: u32,
+    is_unquantized: bool,
+    is_bf16: bool,
+    is_fp4: bool,
+    tiled_32: bool,
+    group_size: u32,
+    scale_mode: u32,
+    sc_elem_bytes: usize,
+    slice_spec: MatrixSliceSpec,
+) !SlicedMxfpHost {
+    const r0 = slice_spec.row_start;
+    const rc = if (slice_spec.row_count == 0) full_rows else slice_spec.row_count;
+    const k0 = slice_spec.col_start;
+    const kc = if (slice_spec.col_count == 0) full_cols else slice_spec.col_count;
+    if (r0 + rc > full_rows or k0 + kc > full_cols) return error.InvalidShardGeometry;
+
+    if (is_unquantized) {
+        const full_rb: usize = @as(usize, full_cols) * 2;
+        const dst_rb: usize = @as(usize, kc) * 2;
+        const q_out = try allocator.alloc(u8, @as(usize, rc) * dst_rb);
+        errdefer allocator.free(q_out);
+        for (0..rc) |ri| {
+            const src_off = @as(usize, r0 + ri) * full_rb + @as(usize, k0) * 2;
+            @memcpy(q_out[ri * dst_rb ..][0..dst_rb], q_bytes_in[src_off .. src_off + dst_rb]);
+        }
+        return .{
+            .allocator = allocator,
+            .is_unquantized = true,
+            .is_bf16 = is_bf16,
+            .is_fp4 = false,
+            .rows = rc,
+            .cols = kc,
+            .group_size = 1,
+            .scale_mode = 0,
+            .q_bytes = q_out,
+            .sc_bytes = &.{},
+        };
+    }
+
+    if ((k0 % group_size) != 0 or (kc % group_size) != 0) return error.UnalignedQuantK;
+    const full_q_rb: usize = if (is_fp4) full_cols / 2 else full_cols;
+    const dst_q_rb: usize = if (is_fp4) kc / 2 else kc;
+    const k_q_off: usize = if (is_fp4) k0 / 2 else k0;
+
+    const full_sc_rb: usize = (@as(usize, full_cols) / group_size) * sc_elem_bytes;
+    const dst_sc_rb: usize = (@as(usize, kc) / group_size) * sc_elem_bytes;
+    const k_sc_off: usize = (@as(usize, k0) / group_size) * sc_elem_bytes;
+
+    const q_out = try allocator.alloc(u8, @as(usize, rc) * dst_q_rb);
+    errdefer allocator.free(q_out);
+    const sc_out = try allocator.alloc(u8, @as(usize, rc) * dst_sc_rb);
+    errdefer allocator.free(sc_out);
+    const sc_src = sc_bytes_in orelse return error.MissingQuantScale;
+
+    for (0..rc) |ri| {
+        const src_r = r0 + @as(u32, @intCast(ri));
+        const q_src_off = @as(usize, src_r) * full_q_rb + k_q_off;
+        @memcpy(q_out[ri * dst_q_rb ..][0..dst_q_rb], q_bytes_in[q_src_off .. q_src_off + dst_q_rb]);
+
+        const sc_r: usize = if (tiled_32) src_r / 32 else src_r;
+        const sc_src_off = sc_r * full_sc_rb + k_sc_off;
+        @memcpy(sc_out[ri * dst_sc_rb ..][0..dst_sc_rb], sc_src[sc_src_off .. sc_src_off + dst_sc_rb]);
+    }
+
+    return .{
+        .allocator = allocator,
+        .is_unquantized = false,
+        .is_bf16 = false,
+        .is_fp4 = is_fp4,
+        .rows = rc,
+        .cols = kc,
+        .group_size = group_size,
+        .scale_mode = scale_mode,
+        .q_bytes = q_out,
+        .sc_bytes = sc_out,
+    };
+}
+
+fn loadMxfpMatFromSource(
     allocator: std.mem.Allocator,
     device: hal.DeviceHAL,
     arena: *VramArena,
+    src: TensorSource,
+    mc: *const model_config.ModelConfig,
+    prefix: []const u8,
+    slice_spec: MatrixSliceSpec,
+) !Ds41Mat {
+    var lk = try openMxfpMatrix(allocator, src, mc, prefix);
+    defer lk.deinit();
+
+    const sc_elem_b: usize = if (lk.sc_view) |sv| sv.meta.dtype.byteSize() else 1;
+    var sl = try extractSlicedMxfp(
+        allocator,
+        lk.q_view.bytes,
+        if (lk.sc_view) |sv| sv.bytes else null,
+        lk.rows,
+        lk.cols,
+        lk.is_unquantized,
+        lk.q_view.meta.dtype == .bf16,
+        lk.is_fp4,
+        lk.tiled_32,
+        lk.group_size,
+        lk.scale_mode,
+        sc_elem_b,
+        slice_spec,
+    );
+    defer sl.deinit();
+
+    if (sl.is_unquantized) {
+        const s = try arena.allocUpload(device, sl.q_bytes, 256);
+        return .{ .f16_or_bf16 = .{
+            .va = s.va,
+            .rows = sl.rows,
+            .cols = sl.cols,
+            .is_bf16 = sl.is_bf16,
+            .fp16_range_safe = if (sl.is_bf16) bf16BytesFitFp16(sl.q_bytes) else true,
+        } };
+    }
+    const q_slice = try arena.allocUpload(device, sl.q_bytes, 256);
+    const sc_slice = try arena.allocUpload(device, sl.sc_bytes, 256);
+    const gm = MxfpMatrixGpu{
+        .b_q_va = q_slice.va,
+        .b_sc_va = sc_slice.va,
+        .rows = sl.rows,
+        .cols = sl.cols,
+        .group_size = sl.group_size,
+        .scale_mode = sl.scale_mode,
+    };
+    return if (sl.is_fp4) .{ .mxfp4 = gm } else .{ .mxfp8 = gm };
+}
+
+fn loadHi2BlobSliced(
+    allocator: std.mem.Allocator,
     dir: *SafetensorsDir,
     prefix: []const u8,
     mc: *const model_config.ModelConfig,
-    with_gpu_desc: bool,
-) !Hi2MatrixGpu {
-    const blob = try hi2_blob.packSingleHi2V6BlobFromDir(
+    slice_spec: MatrixSliceSpec,
+) ![]align(64) u8 {
+    const full = try hi2_blob.packSingleHi2V6BlobFromDir(
         allocator,
         dir,
         prefix,
@@ -714,99 +1314,424 @@ fn loadHi2MatrixFromDir(
         mc.hi2_row_seed,
         mc.hi2_blk_k,
     );
-    defer allocator.free(blob);
-    return uploadHi2MatrixFromBlob(device, arena, blob, with_gpu_desc);
+    if (slice_spec.row_count == 0 and slice_spec.col_count == 0) return full;
+    defer allocator.free(full);
+
+    const hdr = try hi2_v6.parseBlobHeader(full);
+    if (slice_spec.row_count > 0 and slice_spec.row_count < hdr.r_slice) {
+        return try hi2_v6.sliceHi2V6BlobRowSharded(allocator, full, slice_spec.row_start, slice_spec.row_count);
+    }
+    if (slice_spec.col_count > 0 and slice_spec.col_count < hdr.k_pad) {
+        return try hi2_v6.sliceHi2V6BlobKShard(allocator, full, slice_spec.col_start, slice_spec.col_count);
+    }
+    return try hi2_v6.sliceHi2V6BlobRowSharded(allocator, full, 0, hdr.r_slice);
 }
 
-fn loadMatrixFromDir(
+fn measureEngramLayerBytes(
+    allocator: std.mem.Allocator,
+    dir: *SafetensorsDir,
+    layer: u32,
+) !usize {
+    var nb: [256]u8 = undefined;
+    var total: usize = 0;
+    if (try dir.getTensorLocation(allocator, try std.fmt.bufPrint(&nb, "layers.{d}.engram.wkv.weight", .{layer}))) |*loc_in| {
+        var loc = loc_in.*;
+        defer loc.deinit(allocator);
+        total += loc.byte_len + 1024;
+    }
+    if (try dir.getTensorLocation(allocator, try std.fmt.bufPrint(&nb, "layers.{d}.engram.wkv.scale", .{layer}))) |*loc_in| {
+        var loc = loc_in.*;
+        defer loc.deinit(allocator);
+        total += loc.byte_len + 1024;
+    }
+    if (try dir.getTensorLocation(allocator, try std.fmt.bufPrint(&nb, "layers.{d}.engram.q_weight", .{layer}))) |*loc_in| {
+        var loc = loc_in.*;
+        defer loc.deinit(allocator);
+        total += loc.byte_len * 2 + 1024;
+    }
+    return total;
+}
+
+fn loadDs41Mat(
     allocator: std.mem.Allocator,
     device: hal.DeviceHAL,
     arena: *VramArena,
-    dir: *SafetensorsDir,
-    prefix: []const u8,
+    src: TensorSource,
     mc: *const model_config.ModelConfig,
-    with_gpu_desc: bool,
-) !MatrixGpu {
-    if (mc.quant_format.isHi2V6()) {
-        return .{ .hi2_v6 = try loadHi2MatrixFromDir(allocator, device, arena, dir, prefix, mc, with_gpu_desc) };
+    qmode: QuantMode,
+    prefix: []const u8,
+    slice_spec: MatrixSliceSpec,
+) !Ds41Mat {
+    if (qmode == .hi2_v6) {
+        if (src != .dir) return error.UnsupportedPackFormat;
+        const blob = try loadHi2BlobSliced(allocator, src.dir, prefix, mc, slice_spec);
+        defer allocator.free(blob);
+        return .{ .hi2v6 = try uploadHi2MatrixFromBlob(device, arena, blob, true) };
     }
-    var nb: [256]u8 = undefined;
-    const w_res = try reqTensor(dir, try std.fmt.bufPrint(&nb, "{s}.weight", .{prefix}));
-    if (w_res.meta.ndim != 2) return error.InvalidWeightShape;
-    const n_rows: u32 = @intCast(w_res.meta.shape[0]);
-    const raw_cols: u32 = @intCast(w_res.meta.shape[1]);
-
-    if (w_res.meta.dtype == .bf16 or w_res.meta.dtype == .f16) {
-        const is_bf16 = (w_res.meta.dtype == .bf16);
-        const w_s = try arena.allocUpload(device, w_res.bytes, 256);
-        return .{ .dense = .{
-            .va = w_s.va,
-            .n_rows = n_rows,
-            .k_cols = raw_cols,
-            .is_bf16 = is_bf16,
-            .fp16_range_safe = if (is_bf16) bf16BytesFitFp16(w_res.bytes) else true,
-        } };
-    }
-    const s_res = (try mtp_mod.MtpWeights.getScaleTensor(dir, prefix)) orelse return error.MissingQuantScale;
-    if (s_res.meta.dtype != .f8_e8m0 and s_res.meta.dtype != .u8) return error.InvalidScaleDType;
-    if (s_res.meta.ndim != 2) return error.InvalidScaleShape;
-
-    if (mtp_mod.isMxfp8WeightTensor(w_res.meta.dtype, n_rows, raw_cols, s_res.meta.shape[0], s_res.meta.shape[1], mc.quant_format)) {
-        const tiled_rows = (n_rows + 31) / 32;
-        const scale_2d32 = (s_res.meta.shape[0] == tiled_rows and n_rows != tiled_rows);
-        if (!scale_2d32 and s_res.meta.shape[0] != n_rows) return error.InvalidScaleShape;
-        if (s_res.meta.shape[1] != raw_cols / 32) return error.InvalidScaleShape;
-        const q_s = try arena.allocUpload(device, w_res.bytes, 256);
-        const sc_s = try arena.allocUpload(device, s_res.bytes, 256);
-        return .{ .mxfp8 = .{
-            .q_va = q_s.va,
-            .sc_va = sc_s.va,
-            .n_rows = n_rows,
-            .k_cols = raw_cols,
-            .group_size = 32,
-            .scale_2d32 = scale_2d32,
-        } };
-    }
-    if (w_res.meta.dtype == .i8 or w_res.meta.dtype == .u8) {
-        const k_cols = raw_cols * 2;
-        if (s_res.meta.shape[0] != n_rows or s_res.meta.shape[1] != k_cols / 32) return error.InvalidScaleShape;
-        const q_s = try arena.allocUpload(device, w_res.bytes, 256);
-        const sc_s = try arena.allocUpload(device, s_res.bytes, 256);
-        return .{ .mxfp4 = .{
-            .q_va = q_s.va,
-            .sc_va = sc_s.va,
-            .n_rows = n_rows,
-            .k_cols = k_cols,
-            .group_size = 32,
-            .scale_2d32 = false,
-        } };
-    }
-    return error.InvalidWeightDType;
+    return loadMxfpMatFromSource(allocator, device, arena, src, mc, prefix, slice_spec);
 }
 
-fn measureMatrixBytes(
-    allocator: std.mem.Allocator,
-    dir: *SafetensorsDir,
-    mc: *const model_config.ModelConfig,
-    prefix: []const u8,
-) !usize {
-    if (mc.quant_format.isHi2V6()) {
-        return @intCast(try hi2_blob.measureSingleHi2V6BlobBytes(dir, prefix, mc.hi2_rot_in, mc.hi2_blk_k));
+// ---------------------------------------------------------------------------
+// Measurement / Auto-Offload Estimation
+// ---------------------------------------------------------------------------
+
+fn align256(n: usize) usize {
+    return std.mem.alignForward(usize, n, 256);
+}
+
+fn scaleHi2ShardedBytes(full: usize, full_rows: u32, full_cols: u32, row_override: u32, col_override: u32) usize {
+    if (row_override == 0 and col_override == 0) return align256(full) + 256;
+    var scaled: u64 = @intCast(full);
+    if (row_override > 0 and full_rows > 0 and row_override < full_rows) {
+        scaled = (scaled * row_override + full_rows - 1) / full_rows;
     }
+    if (col_override > 0 and full_cols > 0 and col_override < full_cols) {
+        scaled = (scaled * col_override + full_cols - 1) / full_cols;
+    }
+    return align256(@intCast(scaled)) + 4096;
+}
+
+fn measureMatrixFootprint(
+    src: TensorSource,
+    mc: *const model_config.ModelConfig,
+    qmode: QuantMode,
+    prefix: []const u8,
+    row_override: u32,
+    col_override: u32,
+) !usize {
+    if (qmode == .hi2_v6) {
+        if (src != .dir) return error.UnsupportedPackFormat;
+        const info = try hi2_blob.measureSingleHi2V6BlobInfo(src.dir, prefix, mc.hi2_rot_in, mc.hi2_blk_k);
+        return scaleHi2ShardedBytes(@intCast(info.bytes), info.rows, info.cols, row_override, col_override);
+    }
+    var name_buf: [256]u8 = undefined;
+    for ([_][]const u8{ ".weight", ".blocks", "_blocks" }) |suffix| {
+        const cand = try std.fmt.bufPrint(&name_buf, "{s}{s}", .{ prefix, suffix });
+        if (try getTensorMeta(src, cand)) |tm| {
+            if (tm.dtype == .f16 or tm.dtype == .bf16) {
+                const r: usize = if (row_override > 0) row_override else tm.shape[0];
+                const c: usize = if (col_override > 0) col_override else tm.shape[1];
+                return align256(r * c * 2) + 256;
+            }
+            const kind = ds41_loader.classifyLayerMatrixKind(mc, cand);
+            const is_fp4 = (kind == .mxfp4_ue8m0_32);
+            const full_r: usize = tm.shape[0];
+            const full_c: usize = if (is_fp4) tm.shape[1] * 2 else tm.shape[1];
+            const r: usize = if (row_override > 0) row_override else full_r;
+            const c: usize = if (col_override > 0) col_override else full_c;
+            const q_bytes = if (is_fp4) r * (c / 2) else r * c;
+            const gs: usize = kind.groupSize(mc.mxfp_group_size);
+            const sc_bytes = r * (c / gs);
+            return align256(q_bytes) + align256(sc_bytes) + 256;
+        }
+    }
+    return error.MissingTensor;
+}
+
+fn measureLayerDenseBytes(
+    src: TensorSource,
+    mc: *const model_config.ModelConfig,
+    qmode: QuantMode,
+    plan: TpShardPlan,
+    layer: u32,
+) !usize {
     var nb: [256]u8 = undefined;
-    var w_loc = (try dir.getTensorLocation(allocator, try std.fmt.bufPrint(&nb, "{s}.weight", .{prefix}))) orelse return error.MissingTensor;
-    defer w_loc.deinit(allocator);
-    var total: usize = w_loc.byte_len + 512;
-    if (try dir.getTensorLocation(allocator, try std.fmt.bufPrint(&nb, "{s}.scale", .{prefix}))) |*sl_in| {
-        var sl = sl_in.*;
-        defer sl.deinit(allocator);
-        total += sl.byte_len + 512;
-    } else if (try dir.getTensorLocation(allocator, try std.fmt.bufPrint(&nb, "{s}.weight_scale_inv", .{prefix}))) |*sl_in| {
-        var sl = sl_in.*;
-        defer sl.deinit(allocator);
-        total += sl.byte_len + 512;
+    var total: usize = 2 * 1024 * 1024;
+    const h = mc.hidden_size;
+    const hd = mc.head_dim;
+
+    total += try measureMatrixFootprint(src, mc, qmode, try std.fmt.bufPrint(&nb, "layers.{d}.attn.wq_a", .{layer}), 0, 0);
+    total += try measureMatrixFootprint(src, mc, qmode, try std.fmt.bufPrint(&nb, "layers.{d}.attn.wq_b", .{layer}), plan.n_heads_local * hd, 0);
+    total += try measureMatrixFootprint(src, mc, qmode, try std.fmt.bufPrint(&nb, "layers.{d}.attn.wkv", .{layer}), 0, 0);
+    total += try measureMatrixFootprint(src, mc, qmode, try std.fmt.bufPrint(&nb, "layers.{d}.attn.wo_a", .{layer}), plan.o_groups_local * mc.o_lora_rank, 0);
+    total += try measureMatrixFootprint(src, mc, qmode, try std.fmt.bufPrint(&nb, "layers.{d}.attn.wo_b", .{layer}), 0, plan.o_groups_local * mc.o_lora_rank);
+    if (plan.shared_active) {
+        total += try measureMatrixFootprint(src, mc, qmode, try std.fmt.bufPrint(&nb, "layers.{d}.ffn.shared_experts.w1", .{layer}), plan.shared_inter_local, 0);
+        total += try measureMatrixFootprint(src, mc, qmode, try std.fmt.bufPrint(&nb, "layers.{d}.ffn.shared_experts.w3", .{layer}), plan.shared_inter_local, 0);
+        total += try measureMatrixFootprint(src, mc, qmode, try std.fmt.bufPrint(&nb, "layers.{d}.ffn.shared_experts.w2", .{layer}), 0, plan.shared_inter_local);
+    }
+
+    const ratio = ds41_cfg.compressRatioAt(mc, layer);
+    if (ratio > 0 and ds41_cfg.isKvSourceLayer(mc, layer)) {
+        total += try measureMatrixFootprint(src, mc, qmode, try std.fmt.bufPrint(&nb, "layers.{d}.attn.compressor.wkv", .{layer}), 0, 0);
+        if (ratio > 1) {
+            total += try measureMatrixFootprint(src, mc, qmode, try std.fmt.bufPrint(&nb, "layers.{d}.attn.compressor.wgate", .{layer}), 0, 0);
+        }
+        total += try measureMatrixFootprint(src, mc, qmode, try std.fmt.bufPrint(&nb, "layers.{d}.attn.indexer.wk", .{layer}), 0, 0);
+    }
+    if (ratio > 0 and ds41_cfg.isIndexSourceLayer(mc, layer)) {
+        total += try measureMatrixFootprint(src, mc, qmode, try std.fmt.bufPrint(&nb, "layers.{d}.attn.indexer.wq_b", .{layer}), 0, 0);
+        total += try measureMatrixFootprint(src, mc, qmode, try std.fmt.bufPrint(&nb, "layers.{d}.attn.indexer.weights_proj", .{layer}), 0, 0);
+    }
+    _ = h;
+
+    const dense_names = [_][]const u8{
+        "hc_attn_fn",       "hc_attn_base",                "hc_attn_scale",
+        "hc_ffn_fn",        "hc_ffn_base",                 "hc_ffn_scale",
+        "attn_norm.weight", "attn.q_norm.weight",          "attn.kv_norm.weight",
+        "attn.attn_sink",   "ffn_norm.weight",             "ffn.gate.weight",
+        "ffn.gate.bias",    "attn.compressor.norm.weight", "attn.indexer.k_norm.weight",
+    };
+    for (dense_names) |dn| {
+        const k = try std.fmt.bufPrint(&nb, "layers.{d}.{s}", .{ layer, dn });
+        if (try getTensorMeta(src, k)) |tm| {
+            total += tm.numel() * 4 + 512;
+        }
     }
     return total;
+}
+
+fn measureLayerExpertGeom(
+    allocator: std.mem.Allocator,
+    src: TensorSource,
+    mc: *const model_config.ModelConfig,
+    qmode: QuantMode,
+    plan: TpShardPlan,
+    layer: u32,
+) !expert_pager.Ds41LayerGeom {
+    var nb: [256]u8 = undefined;
+    if (qmode == .hi2_v6) {
+        if (src != .dir) return error.UnsupportedPackFormat;
+        var max_expert_bytes: usize = 0;
+        var total_expert_bytes: usize = 0;
+        for (0..plan.n_experts_local) |ei_loc| {
+            const geid: u32 = if (plan.moe_is_ep)
+                @intCast(ei_loc * plan.tp_world + plan.tp_rank)
+            else
+                @intCast(ei_loc);
+            var sum_e: usize = 0;
+            inline for (.{ "w1", "w3", "w2" }) |part| {
+                const p = try std.fmt.bufPrint(&nb, "layers.{d}.ffn.experts.{d}.{s}", .{ layer, geid, part });
+                const is_w2 = comptime std.mem.eql(u8, part, "w2");
+                const exact_b: usize = @intCast(if (!plan.moe_is_ep and plan.moe_inter_local < mc.intermediate_size)
+                    try hi2_blob.measureSingleHi2V6BlobSlicedBytes(
+                        allocator,
+                        src.dir,
+                        p,
+                        mc.hi2_rot_in,
+                        mc.hi2_blk_k,
+                        if (is_w2) 0 else plan.moe_inter_start,
+                        if (is_w2) 0 else plan.moe_inter_local,
+                        if (is_w2) plan.moe_inter_start else 0,
+                        if (is_w2) plan.moe_inter_local else 0,
+                    )
+                else
+                    try hi2_blob.measureSingleHi2V6BlobBytes(src.dir, p, mc.hi2_rot_in, mc.hi2_blk_k));
+                sum_e += align256(exact_b);
+            }
+            max_expert_bytes = @max(max_expert_bytes, sum_e);
+            total_expert_bytes += sum_e;
+        }
+        return .{
+            .slot_stride_bytes = align256(@max(max_expert_bytes, 256)),
+            .total_expert_bytes = align256(@max(total_expert_bytes, 256)),
+        };
+    }
+
+    const inter = plan.moe_inter_local;
+    const h = mc.hidden_size;
+    const is_fp4 = (qmode == .mxfp4 or qmode == .mxfp4_mxfp8);
+    const w1_q = if (is_fp4) inter * (h / 2) else inter * h;
+    const w1_sc = inter * (h / 32);
+    const w2_q = if (is_fp4) h * (inter / 2) else h * inter;
+    const w2_sc = h * (inter / 32);
+    const total = align256(w1_q) + align256(w1_sc) + align256(w1_q) + align256(w1_sc) + align256(w2_q) + align256(w2_sc);
+    const geom_base = expert_pager.Ds41LayerGeom{
+        .slot_stride_bytes = align256(total),
+        .w1_q_bytes = w1_q,
+        .w1_sc_bytes = w1_sc,
+        .w3_q_bytes = w1_q,
+        .w3_sc_bytes = w1_sc,
+        .w2_q_bytes = w2_q,
+        .w2_sc_bytes = w2_sc,
+    };
+    return .{
+        .slot_stride_bytes = geom_base.slot_stride_bytes,
+        .total_expert_bytes = expert_pager.Ds41MoePager.computeMxfpLayout(geom_base, plan.n_experts_local).total_bytes,
+        .w1_q_bytes = w1_q,
+        .w1_sc_bytes = w1_sc,
+        .w3_q_bytes = w1_q,
+        .w3_sc_bytes = w1_sc,
+        .w2_q_bytes = w2_q,
+        .w2_sc_bytes = w2_sc,
+    };
+}
+
+pub const ModelFootprint = struct {
+    mc: model_config.ModelConfig,
+    quant_mode: QuantMode,
+    tp_plan: TpShardPlan,
+    globals_bytes: usize,
+    embed_bytes: usize = 0,
+    dense_bytes: usize,
+    layer_geoms: []expert_pager.Ds41LayerGeom,
+    experts_resident_bytes: usize,
+
+    pub fn deinit(self: *const ModelFootprint, allocator: std.mem.Allocator) void {
+        allocator.free(self.layer_geoms);
+    }
+
+    pub fn nonMoeBytes(self: *const ModelFootprint) usize {
+        return self.globals_bytes + self.dense_bytes;
+    }
+};
+
+fn isEngramLayerConfigured(mc: *const model_config.ModelConfig, layer: u32) bool {
+    if (mc.engram_layer_ids_len > 0) {
+        for (mc.engram_layer_ids[0..mc.engram_layer_ids_len]) |lid| {
+            if (lid == layer) return true;
+        }
+        return false;
+    }
+    if (layer >= 64) return false;
+    return (mc.engram_layer_mask & (@as(u64, 1) << @intCast(layer))) != 0;
+}
+
+pub fn measureModelFootprint(
+    allocator: std.mem.Allocator,
+    model_path: []const u8,
+    mc: model_config.ModelConfig,
+    tp_world: u32,
+    tp_rank: u32,
+) !ModelFootprint {
+    return measureModelFootprintEx(allocator, model_path, mc, tp_world, tp_rank, false);
+}
+
+fn resolveEffectiveModelConfig(
+    src: TensorSource,
+    mc_in: model_config.ModelConfig,
+) !model_config.ModelConfig {
+    var mc = mc_in;
+    if (mc.hi2_blk_k > 0 or !mc.quant_format.isHi2V6() or src != .dir or mc.num_hidden_layers == 0) return mc;
+
+    const sh_inter: u32 = if (mc.shared_expert_intermediate_size > 0)
+        mc.shared_expert_intermediate_size
+    else
+        mc.intermediate_size;
+    if (sh_inter > 0) {
+        if (try getTensorMeta(src, "layers.0.ffn.shared_experts.w2.hi2v6_blk_scale")) |tm| {
+            if (tm.ndim == 2 and tm.shape[1] > 0 and (sh_inter % tm.shape[1]) == 0) {
+                mc.hi2_blk_k = @intCast(sh_inter / tm.shape[1]);
+                return mc;
+            }
+        }
+    }
+    if (mc.n_routed_experts > 0 and mc.intermediate_size > 0) {
+        if (try getTensorMeta(src, "layers.0.ffn.experts.0.w2.hi2v6_blk_scale")) |tm| {
+            if (tm.ndim == 2 and tm.shape[1] > 0 and (mc.intermediate_size % tm.shape[1]) == 0) {
+                mc.hi2_blk_k = @intCast(mc.intermediate_size / tm.shape[1]);
+                return mc;
+            }
+        }
+    }
+    return mc;
+}
+
+pub fn measureModelFootprintEx(
+    allocator: std.mem.Allocator,
+    model_path: []const u8,
+    mc_in: model_config.ModelConfig,
+    tp_world: u32,
+    tp_rank: u32,
+    allow_no_engram: bool,
+) !ModelFootprint {
+    var dir_opt: ?SafetensorsDir = null;
+    defer if (dir_opt) |*d| d.deinit();
+    var pack_opt: ?hix2pack.Hix2PackStream = null;
+    defer if (pack_opt) |*p| p.deinit();
+
+    const qmode = try QuantMode.fromModelConfig(&mc_in);
+    const src: TensorSource = if (std.mem.endsWith(u8, model_path, ".hix2pack")) blk: {
+        pack_opt = try hix2pack.Hix2PackStream.open(allocator, model_path, false, false);
+        break :blk .{ .pack = &(pack_opt.?) };
+    } else blk: {
+        dir_opt = try SafetensorsDir.open(allocator, model_path);
+        break :blk .{ .dir = &(dir_opt.?) };
+    };
+    const mc = try resolveEffectiveModelConfig(src, mc_in);
+    const plan = try planTpSharding(&mc, tp_world, tp_rank);
+
+    const emb_m = (try getTensorMeta(src, "embed.weight")) orelse return error.MissingTensor;
+    const head_m = if (plan.head_vocab_local > 0) (try getTensorMeta(src, "head.weight")) orelse return error.MissingTensor else null;
+    const norm_m = if (plan.head_vocab_local > 0) (try getTensorMeta(src, "norm.weight")) orelse return error.MissingTensor else null;
+    const head_b: usize = if (head_m) |hm| (hm.byte_len * plan.head_vocab_local) / @max(@as(usize, mc.vocab_size), 1) else 0;
+    const globals_b = emb_m.byte_len + head_b +
+        (if (norm_m) |nm| nm.byte_len else 0) +
+        64 * 1024;
+
+    var dense_b: usize = 0;
+    const layer_geoms = try allocator.alloc(expert_pager.Ds41LayerGeom, mc.num_hidden_layers);
+    errdefer allocator.free(layer_geoms);
+    const has_engram_cfg = !allow_no_engram and (mc.engram_layer_mask != 0 or mc.engram_layer_ids_len > 0);
+    var exp_b: usize = 0;
+    for (0..mc.num_hidden_layers) |li| {
+        const l: u32 = @intCast(li);
+        const engram_b: usize = if (has_engram_cfg and src == .dir and isEngramLayerConfigured(&mc, l))
+            try measureEngramLayerBytes(allocator, src.dir, l)
+        else
+            0;
+        dense_b += (try measureLayerDenseBytes(src, &mc, qmode, plan, l)) + engram_b;
+        const g = try measureLayerExpertGeom(allocator, src, &mc, qmode, plan, l);
+        layer_geoms[li] = g;
+        const layer_res_exp = if (qmode == .hi2_v6)
+            (if (g.total_expert_bytes > 0) g.total_expert_bytes else g.slot_stride_bytes * plan.n_experts_local)
+        else
+            expert_pager.Ds41MoePager.computeMxfpLayout(g, plan.n_experts_local).total_bytes;
+        exp_b += layer_res_exp + 256 * 1024;
+    }
+
+    return .{
+        .mc = mc,
+        .quant_mode = qmode,
+        .tp_plan = plan,
+        .globals_bytes = globals_b,
+        .embed_bytes = emb_m.byte_len,
+        .dense_bytes = dense_b,
+        .layer_geoms = layer_geoms,
+        .experts_resident_bytes = exp_b,
+    };
+}
+
+// ---------------------------------------------------------------------------
+// Loader Entrypoints
+// ---------------------------------------------------------------------------
+
+pub fn isUnsupportedPackPath(model_path: []const u8) bool {
+    return std.mem.endsWith(u8, model_path, ".hix2pack") or
+        std.mem.endsWith(u8, model_path, ".fitq") or
+        std.mem.endsWith(u8, model_path, ".gguf");
+}
+
+pub fn isUnsupportedContainerPath(model_path: []const u8) bool {
+    return std.mem.endsWith(u8, model_path, ".fitq") or
+        std.mem.endsWith(u8, model_path, ".gguf");
+}
+
+pub fn loadFromDir(
+    allocator: std.mem.Allocator,
+    io: std.Io,
+    device: hal.DeviceHAL,
+    mem_kind: hal.MemKind,
+    model_dir: []const u8,
+    mc: model_config.ModelConfig,
+    out_log: anytype,
+) !DeepSeek41Weights {
+    return loadFromDirWithOptions(allocator, io, device, mem_kind, model_dir, mc, .{}, out_log);
+}
+
+pub fn loadFromDirWithOptions(
+    allocator: std.mem.Allocator,
+    io: std.Io,
+    device: hal.DeviceHAL,
+    mem_kind: hal.MemKind,
+    model_dir: []const u8,
+    mc: model_config.ModelConfig,
+    opts: LoadOptions,
+    out_log: anytype,
+) !DeepSeek41Weights {
+    if (isUnsupportedPackPath(model_dir)) return error.UnsupportedPackFormat;
+    if (!mc.quant_format.isHi2V6() and !mc.quant_format.isMxfp()) return error.UnsupportedQuantMethod;
+    return loadFromPathEx(allocator, io, device, 0, mem_kind, model_dir, mc, 1, 0, null, opts, out_log);
 }
 
 fn reqLocation(allocator: std.mem.Allocator, dir: *SafetensorsDir, name: []const u8) !SafetensorsDir.TensorLocation {
@@ -889,129 +1814,47 @@ fn loadEngramMxfp8ViaPread(
     };
 }
 
-fn measureLayerBytes(
-    allocator: std.mem.Allocator,
-    dir: *SafetensorsDir,
-    mc: *const model_config.ModelConfig,
-    layer: u32,
-    with_engram: bool,
-    include_routed_moe: bool,
-) !usize {
-    var nb: [256]u8 = undefined;
-    var total: usize = 2 * 1024 * 1024; // descriptors + alignment slack
-    const prefixes = [_][]const u8{
-        "attn.wq_a", "attn.wq_b", "attn.wkv", "attn.wo_a", "attn.wo_b",
-        "ffn.shared_experts.w1", "ffn.shared_experts.w3", "ffn.shared_experts.w2",
-    };
-    for (prefixes) |sfx| {
-        const p = try std.fmt.bufPrint(&nb, "layers.{d}.{s}", .{ layer, sfx });
-        total += try measureMatrixBytes(allocator, dir, mc, p);
-    }
-    total += 2 * 1024 * 1024; // wo_a group header/desc slack
-    if (include_routed_moe) {
-        for (0..mc.n_routed_experts) |e| {
-            inline for (.{ "w1", "w3", "w2" }) |part| {
-                const p = try std.fmt.bufPrint(&nb, "layers.{d}.ffn.experts.{d}.{s}", .{ layer, e, part });
-                total += try measureMatrixBytes(allocator, dir, mc, p);
-                total += 512;
-            }
-        }
-    }
-    const ratio = ds41_cfg.compressRatioAt(mc, layer);
-    if (ratio > 0 and ds41_cfg.isKvSourceLayer(mc, layer)) {
-        const p_wkv = try std.fmt.bufPrint(&nb, "layers.{d}.attn.compressor.wkv", .{layer});
-        total += try measureMatrixBytes(allocator, dir, mc, p_wkv);
-        if (ratio > 1) {
-            const p_wg = try std.fmt.bufPrint(&nb, "layers.{d}.attn.compressor.wgate", .{layer});
-            total += try measureMatrixBytes(allocator, dir, mc, p_wg);
-        }
-        const p_wk = try std.fmt.bufPrint(&nb, "layers.{d}.attn.indexer.wk", .{layer});
-        total += try measureMatrixBytes(allocator, dir, mc, p_wk);
-    }
-    if (ratio > 0 and ds41_cfg.isIndexSourceLayer(mc, layer)) {
-        const p_qb = try std.fmt.bufPrint(&nb, "layers.{d}.attn.indexer.wq_b", .{layer});
-        total += try measureMatrixBytes(allocator, dir, mc, p_qb);
-        const p_wp = try std.fmt.bufPrint(&nb, "layers.{d}.attn.indexer.weights_proj", .{layer});
-        total += try measureMatrixBytes(allocator, dir, mc, p_wp);
-    }
-    // Add dense/norm/mHC/router tensors bytes directly from safetensors metadata
-    const dense_names = [_][]const u8{
-        "hc_attn_fn", "hc_attn_base", "hc_attn_scale",
-        "hc_ffn_fn",  "hc_ffn_base",  "hc_ffn_scale",
-        "attn_norm.weight", "attn.q_norm.weight", "attn.kv_norm.weight", "attn.attn_sink",
-        "ffn_norm.weight", "ffn.gate.weight", "ffn.gate.bias",
-        "attn.compressor.norm.weight", "attn.indexer.k_norm.weight",
-    };
-    for (dense_names) |dn| {
-        const k = try std.fmt.bufPrint(&nb, "layers.{d}.{s}", .{ layer, dn });
-        if (try dir.getTensor(k)) |tr| {
-            total += tr.meta.numel() * 4 + 512;
-        }
-    }
-    if (with_engram) {
-        if (try dir.getTensorLocation(allocator, try std.fmt.bufPrint(&nb, "layers.{d}.engram.wkv.weight", .{layer}))) |*loc_in| {
-            var loc = loc_in.*;
-            defer loc.deinit(allocator);
-            total += loc.byte_len + 1024;
-        }
-        if (try dir.getTensorLocation(allocator, try std.fmt.bufPrint(&nb, "layers.{d}.engram.wkv.scale", .{layer}))) |*loc_in| {
-            var loc = loc_in.*;
-            defer loc.deinit(allocator);
-            total += loc.byte_len + 1024;
-        }
-        if (try dir.getTensorLocation(allocator, try std.fmt.bufPrint(&nb, "layers.{d}.engram.q_weight", .{layer}))) |*loc_in| {
-            var loc = loc_in.*;
-            defer loc.deinit(allocator);
-            total += loc.byte_len * 2 + 1024;
-        }
-    }
-    return total;
-}
-
-fn reqTensor(dir: *SafetensorsDir, name: []const u8) !SafetensorsDir.LookupResult {
-    return (try dir.getTensor(name)) orelse return error.MissingTensor;
-}
-
-pub fn isUnsupportedPackPath(model_path: []const u8) bool {
-    return std.mem.endsWith(u8, model_path, ".hix2pack") or
-        std.mem.endsWith(u8, model_path, ".fitq") or
-        std.mem.endsWith(u8, model_path, ".gguf");
-}
-
-pub fn loadFromDir(
+pub fn loadFromPathEx(
     allocator: std.mem.Allocator,
     io: std.Io,
     device: hal.DeviceHAL,
+    dev_idx: u32,
     mem_kind: hal.MemKind,
-    model_dir: []const u8,
-    mc: model_config.ModelConfig,
-    out_log: anytype,
-) !DeepSeek41Weights {
-    return loadFromDirWithOptions(allocator, io, device, mem_kind, model_dir, mc, .{}, out_log);
-}
-
-pub fn loadFromDirWithOptions(
-    allocator: std.mem.Allocator,
-    io: std.Io,
-    device: hal.DeviceHAL,
-    mem_kind: hal.MemKind,
-    model_dir: []const u8,
-    mc: model_config.ModelConfig,
+    model_path: []const u8,
+    mc_in: model_config.ModelConfig,
+    tp_world: u32,
+    tp_rank: u32,
+    offload_cfg_opt: ?expert_pager.MoeOffloadConfig,
     opts: LoadOptions,
     out_log: anytype,
 ) !DeepSeek41Weights {
     _ = io;
-    if (isUnsupportedPackPath(model_dir)) return error.UnsupportedPackFormat;
-    if (!mc.quant_format.isHi2V6() and !mc.quant_format.isMxfp()) return error.UnsupportedQuantMethod;
-    var dir = try SafetensorsDir.open(allocator, model_dir);
-    defer dir.deinit();
+    if (isUnsupportedContainerPath(model_path)) return error.UnsupportedPackFormat;
+    const is_metal = (device.gfxTarget(dev_idx) == hal.METAL_GFX_TARGET);
+    const qmode = try QuantMode.fromModelConfig(&mc_in);
 
-    var nb: [256]u8 = undefined;
+    var dir_opt: ?SafetensorsDir = null;
+    defer if (dir_opt) |*d| d.deinit();
+    var pack_opt: ?hix2pack.Hix2PackStream = null;
+    defer if (pack_opt) |*p| p.deinit();
+
+    const src: TensorSource = if (std.mem.endsWith(u8, model_path, ".hix2pack")) blk: {
+        if (qmode == .hi2_v6 or is_metal) return error.UnsupportedPackFormat;
+        pack_opt = try hix2pack.Hix2PackStream.open(allocator, model_path, false, false);
+        break :blk .{ .pack = &(pack_opt.?) };
+    } else blk: {
+        dir_opt = try SafetensorsDir.open(allocator, model_path);
+        break :blk .{ .dir = &(dir_opt.?) };
+    };
+    const mc = try resolveEffectiveModelConfig(src, mc_in);
+    const plan = try planTpSharding(&mc, tp_world, tp_rank);
+
     var engram_rt_opt: ?engram_mod.EngramRuntimeData = null;
     errdefer if (engram_rt_opt) |*er| er.deinit();
     const has_engram_cfg = !opts.allow_no_engram and (mc.engram_layer_mask != 0 or mc.engram_layer_ids_len > 0);
     if (has_engram_cfg) {
-        const default_tok = try std.fmt.allocPrint(allocator, "{s}/tokenizer.json", .{model_dir});
+        const dir_ptr = if (dir_opt) |*d| d else return error.UnsupportedPackFormat;
+        const default_tok = try std.fmt.allocPrint(allocator, "{s}/tokenizer.json", .{model_path});
         defer allocator.free(default_tok);
         const tok_path = opts.tokenizer_path orelse default_tok;
         var tok = try tokenizer_mod.BpeTokenizer.loadFromFile(allocator, tok_path);
@@ -1022,12 +1865,13 @@ pub fn loadFromDirWithOptions(
         var nvme = engram_mod.EngramNvmeStore.init(allocator);
         errdefer nvme.deinit();
 
+        var enb: [256]u8 = undefined;
         for (0..layout.n_layers) |ei| {
             const lid = layout.layers[ei].layer_id;
-            var w_loc = (try dir.getTensorLocation(allocator, try std.fmt.bufPrint(&nb, "layers.{d}.engram.embed.weight", .{lid}))) orelse
+            var w_loc = (try dir_ptr.getTensorLocation(allocator, try std.fmt.bufPrint(&enb, "layers.{d}.engram.embed.weight", .{lid}))) orelse
                 return error.MissingEngramWeights;
             defer w_loc.deinit(allocator);
-            var s_loc = (try dir.getTensorLocation(allocator, try std.fmt.bufPrint(&nb, "layers.{d}.engram.embed.scale", .{lid}))) orelse
+            var s_loc = (try dir_ptr.getTensorLocation(allocator, try std.fmt.bufPrint(&enb, "layers.{d}.engram.embed.scale", .{lid}))) orelse
                 return error.MissingEngramWeights;
             defer s_loc.deinit(allocator);
             if (w_loc.dtype != .f8_e4m3 or s_loc.dtype != .f8_e8m0) return error.UnsupportedDType;
@@ -1044,11 +1888,13 @@ pub fn loadFromDirWithOptions(
                 @intCast(s_loc.shape[1]),
             );
         }
-        try out_log.print("[dsv41-engram] attached {d} NVMe MXFP8 tables (compressed_vocab={d})\n", .{
-            layout.n_layers,
-            tmap.compressed_vocab_size,
-        });
-        try out_log.flush();
+        if (tp_rank == 0) {
+            try out_log.print("[dsv41-engram] attached {d} NVMe MXFP8 tables (compressed_vocab={d})\n", .{
+                layout.n_layers,
+                tmap.compressed_vocab_size,
+            });
+            try out_log.flush();
+        }
         engram_rt_opt = .{
             .tmap = tmap,
             .layout = layout,
@@ -1056,22 +1902,84 @@ pub fn loadFromDirWithOptions(
         };
     }
 
-    const emb_res = try reqTensor(&dir, "embed.weight");
-    const head_res = try reqTensor(&dir, "head.weight");
-    const norm_res = try reqTensor(&dir, "norm.weight");
+    var emb_tv = try reqTensorView(allocator, src, "embed.weight");
+    defer emb_tv.deinit();
+    var head_tv_opt: ?TensorView = if (plan.head_vocab_local > 0) try reqTensorView(allocator, src, "head.weight") else null;
+    defer if (head_tv_opt) |*ht| ht.deinit();
+    var norm_tv_opt: ?TensorView = if (plan.head_vocab_local > 0) try reqTensorView(allocator, src, "norm.weight") else null;
+    defer if (norm_tv_opt) |*nt| nt.deinit();
 
-    const glob_size = emb_res.bytes.len + head_res.bytes.len + norm_res.bytes.len + 64 * 1024;
-    var globals_arena = try VramArena.init(device, 0, glob_size, mem_kind);
+    const head_bytes: usize = if (head_tv_opt) |ht|
+        (ht.bytes.len * plan.head_vocab_local) / @max(@as(usize, @intCast(ht.meta.shape[0])), 1)
+    else
+        0;
+    const glob_size = (if (opts.host_embed) 0 else emb_tv.bytes.len) +
+        head_bytes +
+        (if (norm_tv_opt) |nt| nt.bytes.len else 0) +
+        64 * 1024;
+    var globals_arena = try VramArena.init(device, dev_idx, glob_size, mem_kind);
     errdefer globals_arena.deinit(device);
 
-    const emb = try uploadRawF16OrBf16(device, &globals_arena, emb_res);
-    const head = try uploadRawF16OrBf16(device, &globals_arena, head_res);
-    const norm = try uploadNormF16OrBf16(allocator, device, &globals_arena, norm_res);
-    dir.releaseShards();
-    try out_log.print("[dsv41-weights] globals resident={d:.2} GiB\n", .{
-        @as(f64, @floatFromInt(globals_arena.usedBytes())) / (1024.0 * 1024.0 * 1024.0),
-    });
-    try out_log.flush();
+    var embed_host_arena: ?VramArena = null;
+    errdefer if (embed_host_arena) |*eha| eha.deinit(device);
+    const emb = if (opts.host_embed) blk_he: {
+        const he_kind: hal.MemKind = if (is_metal) .host_gpu_cached else .host_pinned;
+        var eha = try VramArena.init(device, dev_idx, emb_tv.bytes.len + 4096, he_kind);
+        errdefer eha.deinit(device);
+        const uploaded_emb = try uploadRawF16OrBf16(device, &eha, emb_tv);
+        embed_host_arena = eha;
+        break :blk_he uploaded_emb;
+    } else try uploadRawF16OrBf16(device, &globals_arena, emb_tv);
+    const head: UploadedTensor = if (head_tv_opt) |ht|
+        try uploadRawF16OrBf16Rows(device, &globals_arena, ht, plan.head_vocab_offset, plan.head_vocab_local)
+    else
+        .{ .va = 0, .is_bf16 = false };
+    const norm: UploadedTensor = if (norm_tv_opt) |nt| try uploadNormF16OrBf16(allocator, device, &globals_arena, nt) else .{ .va = 0, .is_bf16 = false };
+    releaseSourceCache(src);
+    if (tp_rank == 0) {
+        try out_log.print("[dsv41-weights] rank={d}/{d} quant={s} host_embed={} globals resident={d:.2} GiB\n", .{
+            tp_rank,
+            tp_world,
+            @tagName(qmode),
+            opts.host_embed,
+            @as(f64, @floatFromInt(globals_arena.usedBytes())) / (1024.0 * 1024.0 * 1024.0),
+        });
+        try out_log.flush();
+    }
+
+    const want_pager = if (offload_cfg_opt) |oc|
+        (oc.vram_budget_mb > 0 or oc.vram_slots_per_layer > 0 or oc.vram_slots_total > 0)
+    else
+        false;
+
+    const layer_geoms = try allocator.alloc(expert_pager.Ds41LayerGeom, mc.num_hidden_layers);
+    defer allocator.free(layer_geoms);
+    for (0..mc.num_hidden_layers) |li| {
+        layer_geoms[li] = try measureLayerExpertGeom(allocator, src, &mc, qmode, plan, @intCast(li));
+    }
+
+    var pager_opt: ?*expert_pager.Ds41MoePager = null;
+    errdefer if (pager_opt) |ep| {
+        ep.deinit();
+        allocator.destroy(ep);
+    };
+    if (want_pager) {
+        var eff_cfg = offload_cfg_opt.?;
+        eff_cfg.dev_idx = dev_idx;
+        eff_cfg.vram_kind = mem_kind;
+        eff_cfg.min_slots_per_layer = @max(eff_cfg.min_slots_per_layer, mc.num_experts_per_tok);
+        const ep_ptr = try allocator.create(expert_pager.Ds41MoePager);
+        errdefer allocator.destroy(ep_ptr);
+        ep_ptr.* = try expert_pager.Ds41MoePager.init(
+            allocator,
+            device,
+            qmode.expertFormat(),
+            layer_geoms,
+            plan.n_experts_local,
+            eff_cfg,
+        );
+        pager_opt = ep_ptr;
+    }
 
     const layers = try allocator.alloc(LayerWeights, mc.num_hidden_layers);
     errdefer allocator.free(layers);
@@ -1083,31 +1991,34 @@ pub fn loadFromDirWithOptions(
         }
     }
 
-    var total_vram: u64 = globals_arena.usedBytes();
-    const o_groups: usize = ds41_cfg.oGroups(&mc);
+    var total_vram: u64 = globals_arena.usedBytes() + if (pager_opt) |ep| ep.totalVramBytes() else 0;
     const o_rank: u32 = mc.o_lora_rank;
-    const o_grp_in: u32 = (mc.num_attention_heads * mc.head_dim) / @as(u32, @intCast(o_groups));
-    const ne: usize = mc.n_routed_experts;
-    const is_mxfp_ckpt = mc.quant_format.isMxfp();
+    const ne_loc: usize = plan.n_experts_local;
+    const hd: u32 = mc.head_dim;
 
     var mtp_opt: ?mtp_mod.MtpWeights = null;
     errdefer if (mtp_opt) |*m| m.deinit();
-    const has_mtp_files = mtp_mod.MtpWeights.hasMtpInDir(&dir);
-    const want_mtp = switch (opts.speculator_mode) {
-        .none => false,
-        .mtp, .dspark => true,
-        .auto => has_mtp_files,
-        else => return error.UnsupportedSpeculatorMode,
-    };
-    if (want_mtp) {
-        if (!has_mtp_files) return error.MissingMtpWeights;
-        mtp_opt = try mtp_mod.MtpWeights.loadFromDir(allocator, device, mem_kind, &dir, &mc, out_log);
-        total_vram += mtp_opt.?.total_vram_bytes;
+    if (tp_rank == 0 and tp_world == 1 and dir_opt != null) {
+        const dir_ptr = &dir_opt.?;
+        const has_mtp_files = mtp_mod.MtpWeights.hasMtpInDir(dir_ptr);
+        const want_mtp = switch (opts.speculator_mode) {
+            .none => false,
+            .mtp, .dspark => true,
+            .auto => has_mtp_files,
+            else => return error.UnsupportedSpeculatorMode,
+        };
+        if (want_mtp) {
+            if (!has_mtp_files) return error.MissingMtpWeights;
+            mtp_opt = try mtp_mod.MtpWeights.loadFromDir(allocator, device, dev_idx, mem_kind, dir_ptr, &mc, out_log);
+            total_vram += mtp_opt.?.total_vram_bytes;
+        }
+    } else if (opts.speculator_mode == .mtp or opts.speculator_mode == .dspark) {
+        return error.UnsupportedSpeculatorMode;
     }
 
-    var moe_is_mxfp4 = true;
-    if (is_mxfp_ckpt and ne > 0 and mc.num_hidden_layers > 0) {
-        var e0_loc = try reqLocation(allocator, &dir, "layers.0.ffn.experts.0.w1.weight");
+    var moe_is_mxfp4 = (qmode == .mxfp4 or qmode == .mxfp4_mxfp8);
+    if (is_metal and qmode != .hi2_v6 and dir_opt != null and ne_loc > 0 and mc.num_hidden_layers > 0) {
+        var e0_loc = try reqLocation(allocator, &dir_opt.?, "layers.0.ffn.experts.0.w1.weight");
         defer e0_loc.deinit(allocator);
         moe_is_mxfp4 = (e0_loc.dtype == .i8 or (e0_loc.dtype == .u8 and e0_loc.shapeSlice().len == 2 and e0_loc.shape[1] == mc.hidden_size / 2));
     }
@@ -1119,25 +2030,28 @@ pub fn loadFromDirWithOptions(
         allocator.destroy(p);
     };
 
-    if (is_mxfp_ckpt and mc.num_hidden_layers > 0 and ne > 0) {
+    if (is_metal and pager_opt == null and qmode != .hi2_v6 and dir_opt != null and mc.num_hidden_layers > 0 and ne_loc > 0) {
         const w13_q_bytes: usize = if (moe_is_mxfp4) @as(usize, mc.intermediate_size) * (mc.hidden_size / 2) else @as(usize, mc.intermediate_size) * mc.hidden_size;
         const w13_sc_bytes: usize = @as(usize, mc.intermediate_size) * (mc.hidden_size / 32);
         const w2_q_bytes: usize = if (moe_is_mxfp4) @as(usize, mc.hidden_size) * (mc.intermediate_size / 2) else @as(usize, mc.hidden_size) * mc.intermediate_size;
         const w2_sc_bytes: usize = @as(usize, mc.hidden_size) * (mc.intermediate_size / 32);
         const per_exp_bytes = w13_q_bytes * 2 + w13_sc_bytes * 2 + w2_q_bytes + w2_sc_bytes;
-        const per_moe_layer_bytes = ne * (per_exp_bytes + 512);
+        const per_moe_layer_bytes = ne_loc * (per_exp_bytes + 512);
 
         if (opts.moe_offload_pct) |pct| {
             const clamped_pct = @min(pct, @as(u8, 100));
             resident_moe_layers = (mc.num_hidden_layers * (@as(u32, 100) - clamped_pct)) / 100;
         } else {
-            const vram_budget = device.gpuInfo(0).vram_bytes;
+            const vram_budget = device.gpuInfo(dev_idx).vram_bytes;
             if (vram_budget > 0) {
                 var non_routed_bytes: usize = 0;
                 for (0..mc.num_hidden_layers) |li| {
                     const l: u32 = @intCast(li);
-                    const has_e = if (engram_rt_opt) |*er| er.layout.slotForLayer(l) != null else false;
-                    non_routed_bytes += try measureLayerBytes(allocator, &dir, &mc, l, has_e, false);
+                    const engram_b: usize = if (engram_rt_opt) |*er|
+                        (if (er.layout.slotForLayer(l) != null) try measureEngramLayerBytes(allocator, &dir_opt.?, l) else 0)
+                    else
+                        0;
+                    non_routed_bytes += (try measureLayerDenseBytes(src, &mc, qmode, plan, l)) + engram_b;
                 }
                 const fixed_bytes: usize = @as(usize, @intCast(total_vram)) + non_routed_bytes + opts.kv_reserve_bytes + 2 * 1024 * 1024 * 1024;
                 const full_bytes: usize = fixed_bytes + mc.num_hidden_layers * per_moe_layer_bytes;
@@ -1185,42 +2099,106 @@ pub fn loadFromDirWithOptions(
     }
 
     for (0..mc.num_hidden_layers) |li| {
+        var nb: [256]u8 = undefined;
         const l: u32 = @intCast(li);
         const engram_slot: ?usize = if (engram_rt_opt) |*er| er.layout.slotForLayer(l) else null;
-        const is_moe_resident = (!is_mxfp_ckpt) or (l < resident_moe_layers);
-        const l_bytes = try measureLayerBytes(allocator, &dir, &mc, l, engram_slot != null, is_moe_resident);
-        var l_arena = try VramArena.init(device, 0, l_bytes, mem_kind);
+        const is_moe_resident = (qmode == .hi2_v6) or (!is_metal) or (l < resident_moe_layers);
+        const engram_b: usize = if (engram_slot != null and dir_opt != null)
+            try measureEngramLayerBytes(allocator, &dir_opt.?, l)
+        else
+            0;
+        const dense_b = try measureLayerDenseBytes(src, &mc, qmode, plan, l);
+        const resident_exp_b: usize = if (pager_opt == null and is_moe_resident) blk_rb: {
+            const g = layer_geoms[li];
+            break :blk_rb if (qmode == .hi2_v6)
+                (if (g.total_expert_bytes > 0) g.total_expert_bytes else g.slot_stride_bytes * ne_loc) + 256 * 1024
+            else
+                expert_pager.Ds41MoePager.computeMxfpLayout(g, ne_loc).total_bytes + 256 * 1024;
+        } else 0;
+        var l_arena = try VramArena.init(device, dev_idx, dense_b + resident_exp_b + engram_b, mem_kind);
         errdefer l_arena.deinit(device);
 
-        const hc_attn = MhcGpu{
-            .fn_va = try uploadDenseConvertedF32(allocator, device, &l_arena, try reqTensor(&dir, try std.fmt.bufPrint(&nb, "layers.{d}.hc_attn_fn", .{l}))),
-            .base_va = try uploadDenseConvertedF32(allocator, device, &l_arena, try reqTensor(&dir, try std.fmt.bufPrint(&nb, "layers.{d}.hc_attn_base", .{l}))),
-            .scale_va = try uploadDenseConvertedF32(allocator, device, &l_arena, try reqTensor(&dir, try std.fmt.bufPrint(&nb, "layers.{d}.hc_attn_scale", .{l}))),
+        const hc_attn = blk: {
+            var fn_tv = try reqTensorView(allocator, src, try std.fmt.bufPrint(&nb, "layers.{d}.hc_attn_fn", .{l}));
+            defer fn_tv.deinit();
+            var b_tv = try reqTensorView(allocator, src, try std.fmt.bufPrint(&nb, "layers.{d}.hc_attn_base", .{l}));
+            defer b_tv.deinit();
+            var s_tv = try reqTensorView(allocator, src, try std.fmt.bufPrint(&nb, "layers.{d}.hc_attn_scale", .{l}));
+            defer s_tv.deinit();
+            break :blk MhcGpu{
+                .fn_va = try uploadDenseConvertedF32(allocator, device, &l_arena, fn_tv),
+                .base_va = try uploadDenseConvertedF32(allocator, device, &l_arena, b_tv),
+                .scale_va = try uploadDenseConvertedF32(allocator, device, &l_arena, s_tv),
+            };
         };
-        const hc_ffn = MhcGpu{
-            .fn_va = try uploadDenseConvertedF32(allocator, device, &l_arena, try reqTensor(&dir, try std.fmt.bufPrint(&nb, "layers.{d}.hc_ffn_fn", .{l}))),
-            .base_va = try uploadDenseConvertedF32(allocator, device, &l_arena, try reqTensor(&dir, try std.fmt.bufPrint(&nb, "layers.{d}.hc_ffn_base", .{l}))),
-            .scale_va = try uploadDenseConvertedF32(allocator, device, &l_arena, try reqTensor(&dir, try std.fmt.bufPrint(&nb, "layers.{d}.hc_ffn_scale", .{l}))),
+        const hc_ffn = blk: {
+            var fn_tv = try reqTensorView(allocator, src, try std.fmt.bufPrint(&nb, "layers.{d}.hc_ffn_fn", .{l}));
+            defer fn_tv.deinit();
+            var b_tv = try reqTensorView(allocator, src, try std.fmt.bufPrint(&nb, "layers.{d}.hc_ffn_base", .{l}));
+            defer b_tv.deinit();
+            var s_tv = try reqTensorView(allocator, src, try std.fmt.bufPrint(&nb, "layers.{d}.hc_ffn_scale", .{l}));
+            defer s_tv.deinit();
+            break :blk MhcGpu{
+                .fn_va = try uploadDenseConvertedF32(allocator, device, &l_arena, fn_tv),
+                .base_va = try uploadDenseConvertedF32(allocator, device, &l_arena, b_tv),
+                .scale_va = try uploadDenseConvertedF32(allocator, device, &l_arena, s_tv),
+            };
         };
 
-        const attn_norm = try uploadNormF16OrBf16(allocator, device, &l_arena, try reqTensor(&dir, try std.fmt.bufPrint(&nb, "layers.{d}.attn_norm.weight", .{l})));
-        const q_norm = try uploadNormF16OrBf16(allocator, device, &l_arena, try reqTensor(&dir, try std.fmt.bufPrint(&nb, "layers.{d}.attn.q_norm.weight", .{l})));
-        const kv_norm = try uploadNormF16OrBf16(allocator, device, &l_arena, try reqTensor(&dir, try std.fmt.bufPrint(&nb, "layers.{d}.attn.kv_norm.weight", .{l})));
-        const attn_sink_va = try uploadDenseConvertedF32(allocator, device, &l_arena, try reqTensor(&dir, try std.fmt.bufPrint(&nb, "layers.{d}.attn.attn_sink", .{l})));
+        const attn_norm = blk: {
+            var tv = try reqTensorView(allocator, src, try std.fmt.bufPrint(&nb, "layers.{d}.attn_norm.weight", .{l}));
+            defer tv.deinit();
+            break :blk try uploadNormF16OrBf16(allocator, device, &l_arena, tv);
+        };
+        const q_norm = blk: {
+            var tv = try reqTensorView(allocator, src, try std.fmt.bufPrint(&nb, "layers.{d}.attn.q_norm.weight", .{l}));
+            defer tv.deinit();
+            break :blk try uploadNormF16OrBf16(allocator, device, &l_arena, tv);
+        };
+        const kv_norm = blk: {
+            var tv = try reqTensorView(allocator, src, try std.fmt.bufPrint(&nb, "layers.{d}.attn.kv_norm.weight", .{l}));
+            defer tv.deinit();
+            break :blk try uploadNormF16OrBf16(allocator, device, &l_arena, tv);
+        };
+        const attn_sink_va = blk: {
+            var tv = try reqTensorView(allocator, src, try std.fmt.bufPrint(&nb, "layers.{d}.attn.attn_sink", .{l}));
+            defer tv.deinit();
+            const full_va = try uploadDenseConvertedF32(allocator, device, &l_arena, tv);
+            break :blk full_va + @as(u64, plan.head_start) * 4;
+        };
 
-        const wq_a = try loadMatrixFromDir(allocator, device, &l_arena, &dir, try std.fmt.bufPrint(&nb, "layers.{d}.attn.wq_a", .{l}), &mc, true);
-        const wq_b = try loadMatrixFromDir(allocator, device, &l_arena, &dir, try std.fmt.bufPrint(&nb, "layers.{d}.attn.wq_b", .{l}), &mc, true);
-        const wkv = try loadMatrixFromDir(allocator, device, &l_arena, &dir, try std.fmt.bufPrint(&nb, "layers.{d}.attn.wkv", .{l}), &mc, true);
-        const wo_b = try loadMatrixFromDir(allocator, device, &l_arena, &dir, try std.fmt.bufPrint(&nb, "layers.{d}.attn.wo_b", .{l}), &mc, true);
+        const wq_a = try loadDs41Mat(allocator, device, &l_arena, src, &mc, qmode, try std.fmt.bufPrint(&nb, "layers.{d}.attn.wq_a", .{l}), .{});
+        const wq_b = try loadDs41Mat(
+            allocator,
+            device,
+            &l_arena,
+            src,
+            &mc,
+            qmode,
+            try std.fmt.bufPrint(&nb, "layers.{d}.attn.wq_b", .{l}),
+            .{ .row_start = plan.head_start * hd, .row_count = plan.n_heads_local * hd },
+        );
+        const wkv = try loadDs41Mat(allocator, device, &l_arena, src, &mc, qmode, try std.fmt.bufPrint(&nb, "layers.{d}.attn.wkv", .{l}), .{});
+        const wo_b = try loadDs41Mat(
+            allocator,
+            device,
+            &l_arena,
+            src,
+            &mc,
+            qmode,
+            try std.fmt.bufPrint(&nb, "layers.{d}.attn.wo_b", .{l}),
+            .{ .col_start = plan.o_group_start * o_rank, .col_count = plan.o_groups_local * o_rank },
+        );
 
-        const wo_a_groups = try allocator.alloc(MatrixGpu, o_groups);
+        const wo_a_groups = try allocator.alloc(Ds41Mat, plan.o_groups_local);
         errdefer allocator.free(wo_a_groups);
-        var wo_a_descs_va: u64 = 0;
-        if (!is_mxfp_ckpt) {
-            const wo_a_full = try hi2_blob.packSingleHi2V6BlobFromDir(
+        const woa_pfx = try std.fmt.bufPrint(&nb, "layers.{d}.attn.wo_a", .{l});
+        if (qmode == .hi2_v6) {
+            if (src != .dir) return error.UnsupportedPackFormat;
+            const full_woa_blob = try hi2_blob.packSingleHi2V6BlobFromDir(
                 allocator,
-                &dir,
-                try std.fmt.bufPrint(&nb, "layers.{d}.attn.wo_a", .{l}),
+                src.dir,
+                woa_pfx,
                 mc.hi2_rot_in,
                 mc.hi2_rot_out,
                 mc.hi2_outer_svh,
@@ -1228,61 +2206,65 @@ pub fn loadFromDirWithOptions(
                 mc.hi2_row_seed,
                 mc.hi2_blk_k,
             );
-            defer allocator.free(wo_a_full);
-            const wo_a_descs = try allocator.alloc(abi.Hix2Hi2V6Desc, o_groups);
-            defer allocator.free(wo_a_descs);
-            for (0..o_groups) |g| {
-                const sub_blob = try hi2_v6.sliceHi2V6BlobRowSharded(allocator, wo_a_full, @intCast(g * o_rank), o_rank);
-                defer allocator.free(sub_blob);
-                const gm = try uploadHi2MatrixFromBlob(device, &l_arena, sub_blob, true);
-                wo_a_groups[g] = .{ .hi2_v6 = gm };
-                wo_a_descs[g] = gm.desc;
+            defer allocator.free(full_woa_blob);
+            for (0..plan.o_groups_local) |gl| {
+                const g_global: u32 = plan.o_group_start + @as(u32, @intCast(gl));
+                const g_blob = try hi2_v6.sliceHi2V6BlobRowSharded(allocator, full_woa_blob, g_global * o_rank, o_rank);
+                defer allocator.free(g_blob);
+                wo_a_groups[gl] = .{ .hi2v6 = try uploadHi2MatrixFromBlob(device, &l_arena, g_blob, true) };
             }
-            wo_a_descs_va = (try l_arena.allocUpload(device, std.mem.sliceAsBytes(wo_a_descs), 256)).va;
         } else {
-            const wo_a_mat = try loadMatrixFromDir(allocator, device, &l_arena, &dir, try std.fmt.bufPrint(&nb, "layers.{d}.attn.wo_a", .{l}), &mc, false);
-            switch (wo_a_mat) {
-                .mxfp8 => |m| {
-                    if (o_rank % 32 != 0 or o_grp_in % 32 != 0) return error.UnsupportedModelDimensions;
-                    const q_stride: u64 = @as(u64, o_rank) * o_grp_in;
-                    const sc_stride: u64 = if (m.scale_2d32)
-                        @as(u64, o_rank / 32) * (o_grp_in / 32)
-                    else
-                        @as(u64, o_rank) * (o_grp_in / 32);
-                    for (0..o_groups) |g| {
-                        wo_a_groups[g] = .{ .mxfp8 = .{
-                            .q_va = m.q_va + g * q_stride,
-                            .sc_va = m.sc_va + g * sc_stride,
-                            .n_rows = o_rank,
-                            .k_cols = o_grp_in,
-                            .group_size = m.group_size,
-                            .scale_2d32 = m.scale_2d32,
-                        } };
-                    }
-                },
-                .mxfp4 => |m| {
-                    if (o_rank % 32 != 0 or o_grp_in % 32 != 0) return error.UnsupportedModelDimensions;
-                    const q_stride: u64 = @as(u64, o_rank) * (o_grp_in / 2);
-                    const sc_stride: u64 = @as(u64, o_rank) * (o_grp_in / 32);
-                    for (0..o_groups) |g| {
-                        wo_a_groups[g] = .{ .mxfp4 = .{
-                            .q_va = m.q_va + g * q_stride,
-                            .sc_va = m.sc_va + g * sc_stride,
-                            .n_rows = o_rank,
-                            .k_cols = o_grp_in,
-                            .group_size = m.group_size,
-                            .scale_2d32 = false,
-                        } };
-                    }
-                },
-                .dense => |m| {
-                    for (0..o_groups) |g| {
-                        wo_a_groups[g] = sliceDenseWoAGroup(m, g, o_rank, o_grp_in);
-                    }
-                },
-                else => return error.InvalidWeightDType,
+            var lk = try openMxfpMatrix(allocator, src, &mc, woa_pfx);
+            defer lk.deinit();
+            const sc_elem_b: usize = if (lk.sc_view) |sv| sv.meta.dtype.byteSize() else 1;
+            for (0..plan.o_groups_local) |gl| {
+                const g_global: u32 = plan.o_group_start + @as(u32, @intCast(gl));
+                var sl = try extractSlicedMxfp(
+                    allocator,
+                    lk.q_view.bytes,
+                    if (lk.sc_view) |sv| sv.bytes else null,
+                    lk.rows,
+                    lk.cols,
+                    lk.is_unquantized,
+                    lk.q_view.meta.dtype == .bf16,
+                    lk.is_fp4,
+                    lk.tiled_32,
+                    lk.group_size,
+                    lk.scale_mode,
+                    sc_elem_b,
+                    .{ .row_start = g_global * o_rank, .row_count = o_rank },
+                );
+                defer sl.deinit();
+                if (sl.is_unquantized) {
+                    const s = try l_arena.allocUpload(device, sl.q_bytes, 256);
+                    wo_a_groups[gl] = .{ .f16_or_bf16 = .{
+                        .va = s.va,
+                        .rows = sl.rows,
+                        .cols = sl.cols,
+                        .is_bf16 = sl.is_bf16,
+                        .fp16_range_safe = if (sl.is_bf16) bf16BytesFitFp16(sl.q_bytes) else true,
+                    } };
+                } else {
+                    const q_slice = try l_arena.allocUpload(device, sl.q_bytes, 256);
+                    const sc_slice = try l_arena.allocUpload(device, sl.sc_bytes, 256);
+                    const gm = MxfpMatrixGpu{
+                        .b_q_va = q_slice.va,
+                        .b_sc_va = sc_slice.va,
+                        .rows = sl.rows,
+                        .cols = sl.cols,
+                        .group_size = sl.group_size,
+                        .scale_mode = sl.scale_mode,
+                    };
+                    wo_a_groups[gl] = if (sl.is_fp4) .{ .mxfp4 = gm } else .{ .mxfp8 = gm };
+                }
             }
         }
+        const wo_a_descs_va: u64 = if (qmode == .hi2_v6) blk: {
+            const ds = try allocator.alloc(abi.Hix2Hi2V6Desc, plan.o_groups_local);
+            defer allocator.free(ds);
+            for (wo_a_groups, 0..) |gm, gi| ds[gi] = gm.hi2v6.desc;
+            break :blk (try l_arena.allocUpload(device, std.mem.sliceAsBytes(ds), 256)).va;
+        } else 0;
 
         const ratio = ds41_cfg.compressRatioAt(&mc, l);
         const is_kv_src = (ratio > 0) and ds41_cfg.isKvSourceLayer(&mc, l);
@@ -1290,124 +2272,214 @@ pub fn loadFromDirWithOptions(
 
         var comp_opt: ?CompressorGpu = null;
         if (is_kv_src) {
-            const c_wkv = try loadMatrixFromDir(allocator, device, &l_arena, &dir, try std.fmt.bufPrint(&nb, "layers.{d}.attn.compressor.wkv", .{l}), &mc, true);
+            const c_wkv = try loadDs41Mat(allocator, device, &l_arena, src, &mc, qmode, try std.fmt.bufPrint(&nb, "layers.{d}.attn.compressor.wkv", .{l}), .{});
             const c_wgate = if (ratio > 1)
-                try loadMatrixFromDir(allocator, device, &l_arena, &dir, try std.fmt.bufPrint(&nb, "layers.{d}.attn.compressor.wgate", .{l}), &mc, true)
+                try loadDs41Mat(allocator, device, &l_arena, src, &mc, qmode, try std.fmt.bufPrint(&nb, "layers.{d}.attn.compressor.wgate", .{l}), .{})
             else
                 null;
-            const c_norm = try uploadNormF16OrBf16(allocator, device, &l_arena, try reqTensor(&dir, try std.fmt.bufPrint(&nb, "layers.{d}.attn.compressor.norm.weight", .{l})));
+            var c_norm_tv = try reqTensorView(allocator, src, try std.fmt.bufPrint(&nb, "layers.{d}.attn.compressor.norm.weight", .{l}));
+            defer c_norm_tv.deinit();
+            const c_norm = try uploadNormF16OrBf16(allocator, device, &l_arena, c_norm_tv);
             comp_opt = .{ .wkv = c_wkv, .wgate = c_wgate, .norm_va = c_norm.va, .norm_is_bf16 = c_norm.is_bf16 };
         }
 
         var idx_opt: ?IndexerGpu = null;
         if (is_idx_src) {
-            const i_qb = try loadMatrixFromDir(allocator, device, &l_arena, &dir, try std.fmt.bufPrint(&nb, "layers.{d}.attn.indexer.wq_b", .{l}), &mc, true);
-            const i_wp = try loadMatrixFromDir(allocator, device, &l_arena, &dir, try std.fmt.bufPrint(&nb, "layers.{d}.attn.indexer.weights_proj", .{l}), &mc, true);
-            var i_wk: ?MatrixGpu = null;
+            const i_qb = try loadDs41Mat(allocator, device, &l_arena, src, &mc, qmode, try std.fmt.bufPrint(&nb, "layers.{d}.attn.indexer.wq_b", .{l}), .{});
+            const i_wp = try loadDs41Mat(allocator, device, &l_arena, src, &mc, qmode, try std.fmt.bufPrint(&nb, "layers.{d}.attn.indexer.weights_proj", .{l}), .{});
+            var i_wk: ?Ds41Mat = null;
             var kn_va: u64 = 0;
             var kn_bf16 = true;
             if (is_kv_src) {
-                i_wk = try loadMatrixFromDir(allocator, device, &l_arena, &dir, try std.fmt.bufPrint(&nb, "layers.{d}.attn.indexer.wk", .{l}), &mc, true);
-                const kn = try uploadNormF16OrBf16(allocator, device, &l_arena, try reqTensor(&dir, try std.fmt.bufPrint(&nb, "layers.{d}.attn.indexer.k_norm.weight", .{l})));
+                i_wk = try loadDs41Mat(allocator, device, &l_arena, src, &mc, qmode, try std.fmt.bufPrint(&nb, "layers.{d}.attn.indexer.wk", .{l}), .{});
+                var kn_tv = try reqTensorView(allocator, src, try std.fmt.bufPrint(&nb, "layers.{d}.attn.indexer.k_norm.weight", .{l}));
+                defer kn_tv.deinit();
+                const kn = try uploadNormF16OrBf16(allocator, device, &l_arena, kn_tv);
                 kn_va = kn.va;
                 kn_bf16 = kn.is_bf16;
             }
             idx_opt = .{ .wq_b = i_qb, .weights_proj = i_wp, .wk = i_wk, .k_norm_va = kn_va, .k_norm_is_bf16 = kn_bf16 };
         }
 
-        const ffn_norm = try uploadNormF16OrBf16(allocator, device, &l_arena, try reqTensor(&dir, try std.fmt.bufPrint(&nb, "layers.{d}.ffn_norm.weight", .{l})));
-        const gate_w = try uploadRawF16OrBf16(device, &l_arena, try reqTensor(&dir, try std.fmt.bufPrint(&nb, "layers.{d}.ffn.gate.weight", .{l})));
-        const gate_bias_va: u64 = if (try dir.getTensor(try std.fmt.bufPrint(&nb, "layers.{d}.ffn.gate.bias", .{l}))) |br|
-            try uploadDenseConvertedF32(allocator, device, &l_arena, br)
-        else
-            0;
-
-        const sh_w1 = try loadMatrixFromDir(allocator, device, &l_arena, &dir, try std.fmt.bufPrint(&nb, "layers.{d}.ffn.shared_experts.w1", .{l}), &mc, true);
-        const sh_w3 = try loadMatrixFromDir(allocator, device, &l_arena, &dir, try std.fmt.bufPrint(&nb, "layers.{d}.ffn.shared_experts.w3", .{l}), &mc, true);
-        const shared_w13_descs_va: u64 = if (!is_mxfp_ckpt) blk_sh: {
-            const sh_w13_descs = [2]abi.Hix2Hi2V6Desc{ sh_w1.hi2_v6.desc, sh_w3.hi2_v6.desc };
-            break :blk_sh (try l_arena.allocUpload(device, std.mem.sliceAsBytes(&sh_w13_descs), 256)).va;
+        const ffn_norm = blk: {
+            var tv = try reqTensorView(allocator, src, try std.fmt.bufPrint(&nb, "layers.{d}.ffn_norm.weight", .{l}));
+            defer tv.deinit();
+            break :blk try uploadNormF16OrBf16(allocator, device, &l_arena, tv);
+        };
+        const gate_w = blk: {
+            var tv = try reqTensorView(allocator, src, try std.fmt.bufPrint(&nb, "layers.{d}.ffn.gate.weight", .{l}));
+            defer tv.deinit();
+            break :blk try uploadRawF16OrBf16(device, &l_arena, tv);
+        };
+        const gate_bias_va: u64 = if (try getTensorView(allocator, src, try std.fmt.bufPrint(&nb, "layers.{d}.ffn.gate.bias", .{l}))) |br| blk: {
+            var tv = br;
+            defer tv.deinit();
+            break :blk try uploadDenseConvertedF32(allocator, device, &l_arena, tv);
         } else 0;
-        const shared_w13_has_cb3 = (!is_mxfp_ckpt) and
-            (((sh_w1.hi2_v6.desc.flags | sh_w3.hi2_v6.desc.flags) & abi.HIX2_HI2V6_FLAG_HAS_CB3) != 0);
-        const sh_w2 = try loadMatrixFromDir(allocator, device, &l_arena, &dir, try std.fmt.bufPrint(&nb, "layers.{d}.ffn.shared_experts.w2", .{l}), &mc, true);
+        var sh_w1: ?Ds41Mat = null;
+        var sh_w3: ?Ds41Mat = null;
+        var sh_w2: ?Ds41Mat = null;
+        var sh_w13_descs_va: u64 = 0;
+        var shared_w13_has_cb3 = false;
+        if (plan.shared_active) {
+            sh_w1 = try loadDs41Mat(
+                allocator,
+                device,
+                &l_arena,
+                src,
+                &mc,
+                qmode,
+                try std.fmt.bufPrint(&nb, "layers.{d}.ffn.shared_experts.w1", .{l}),
+                .{ .row_start = plan.shared_inter_start, .row_count = plan.shared_inter_local },
+            );
+            sh_w3 = try loadDs41Mat(
+                allocator,
+                device,
+                &l_arena,
+                src,
+                &mc,
+                qmode,
+                try std.fmt.bufPrint(&nb, "layers.{d}.ffn.shared_experts.w3", .{l}),
+                .{ .row_start = plan.shared_inter_start, .row_count = plan.shared_inter_local },
+            );
+            sh_w2 = try loadDs41Mat(
+                allocator,
+                device,
+                &l_arena,
+                src,
+                &mc,
+                qmode,
+                try std.fmt.bufPrint(&nb, "layers.{d}.ffn.shared_experts.w2", .{l}),
+                .{ .col_start = plan.shared_inter_start, .col_count = plan.shared_inter_local },
+            );
+            if (qmode == .hi2_v6) {
+                shared_w13_has_cb3 = (((sh_w1.?.hi2v6.desc.flags | sh_w3.?.hi2v6.desc.flags) & abi.HIX2_HI2V6_FLAG_HAS_CB3) != 0);
+                const pair_descs = [2]abi.Hix2Hi2V6Desc{ sh_w1.?.hi2v6.desc, sh_w3.?.hi2v6.desc };
+                sh_w13_descs_va = (try l_arena.allocUpload(device, std.mem.sliceAsBytes(&pair_descs), 256)).va;
+            }
+        }
 
-        var w1_descs_va: u64 = 0;
-        var w3_descs_va: u64 = 0;
-        var w2_descs_va: u64 = 0;
-        var layer_moe_has_blk_scales = false;
-        var layer_moe_has_cb3 = false;
-        var layer_moe_all_soa_shfl = (!is_mxfp_ckpt and is_moe_resident and ne > 0);
-        var experts_w1_q_va: u64 = 0;
-        var experts_w1_sc_va: u64 = 0;
-        var experts_w3_q_va: u64 = 0;
-        var experts_w3_sc_va: u64 = 0;
-        var experts_w2_q_va: u64 = 0;
-        var experts_w2_sc_va: u64 = 0;
-        var w13_weight_stride: u32 = 0;
-        var w13_scales_stride: u32 = 0;
-        var w2_weight_stride: u32 = 0;
-        var w2_scales_stride: u32 = 0;
-        var moe_pool_layer_idx: u32 = 0;
-
-        if (!is_mxfp_ckpt) {
-            const w1_descs = try allocator.alloc(abi.Hix2Hi2V6Desc, ne);
-            defer allocator.free(w1_descs);
-            const w3_descs = try allocator.alloc(abi.Hix2Hi2V6Desc, ne);
-            defer allocator.free(w3_descs);
-            const w2_descs = try allocator.alloc(abi.Hix2Hi2V6Desc, ne);
-            defer allocator.free(w2_descs);
-
-            for (0..ne) |ei| {
-                const w1 = (try loadHi2MatrixFromDir(allocator, device, &l_arena, &dir, try std.fmt.bufPrint(&nb, "layers.{d}.ffn.experts.{d}.w1", .{ l, ei }), &mc, false)).desc;
-                const w3 = (try loadHi2MatrixFromDir(allocator, device, &l_arena, &dir, try std.fmt.bufPrint(&nb, "layers.{d}.ffn.experts.{d}.w3", .{ l, ei }), &mc, false)).desc;
-                const w2 = (try loadHi2MatrixFromDir(allocator, device, &l_arena, &dir, try std.fmt.bufPrint(&nb, "layers.{d}.ffn.experts.{d}.w2", .{ l, ei }), &mc, false)).desc;
-                w1_descs[ei] = w1;
-                w3_descs[ei] = w3;
-                w2_descs[ei] = w2;
-                if (w1.blk_k != 0 or w3.blk_k != 0 or w2.blk_k != 0) layer_moe_has_blk_scales = true;
-                if (((w1.flags | w3.flags | w2.flags) & abi.HIX2_HI2V6_FLAG_HAS_CB3) != 0) layer_moe_has_cb3 = true;
-                if (layer_moe_all_soa_shfl) {
-                    const ShflCheck = struct {
-                        fn ok(d: abi.Hix2Hi2V6Desc) bool {
-                            if ((d.flags & abi.HIX2_HI2V6_FLAG_SOA) == 0 or
-                                (d.flags & abi.HIX2_HI2V6_FLAG_HAS_CB3) != 0 or
-                                d.blk_k != 0 or d.n_words > 32 or
-                                ((d.k_cols >> 4) & 7) != 0 or (d.codes_va & 15) != 0) return false;
-                            return switch (d.uniform_cid) {
-                                1, 2, 5, 6, 17, 33, 38 => true,
-                                else => false,
-                            };
-                        }
-                    };
-                    if (!ShflCheck.ok(w1) or !ShflCheck.ok(w3) or !ShflCheck.ok(w2)) {
-                        layer_moe_all_soa_shfl = false;
+        const w1_spec = MatrixSliceSpec{ .row_start = plan.moe_inter_start, .row_count = plan.moe_inter_local };
+        const w2_spec = MatrixSliceSpec{ .col_start = plan.moe_inter_start, .col_count = plan.moe_inter_local };
+        const experts_bank: Ds41ExpertBank = if (qmode == .hi2_v6) blk_hi2: {
+            var w1_d0: abi.Hix2Hi2V6Desc = std.mem.zeroes(abi.Hix2Hi2V6Desc);
+            var w2_d0: abi.Hix2Hi2V6Desc = std.mem.zeroes(abi.Hix2Hi2V6Desc);
+            var has_blk = false;
+            var has_cb3 = false;
+            if (pager_opt) |ep| {
+                for (0..ne_loc) |ei_loc| {
+                    const geid: usize = if (plan.moe_is_ep) ei_loc * tp_world + tp_rank else ei_loc;
+                    const b1 = try loadHi2BlobSliced(allocator, src.dir, try std.fmt.bufPrint(&nb, "layers.{d}.ffn.experts.{d}.w1", .{ l, geid }), &mc, w1_spec);
+                    defer allocator.free(b1);
+                    const b3 = try loadHi2BlobSliced(allocator, src.dir, try std.fmt.bufPrint(&nb, "layers.{d}.ffn.experts.{d}.w3", .{ l, geid }), &mc, w1_spec);
+                    defer allocator.free(b3);
+                    const b2 = try loadHi2BlobSliced(allocator, src.dir, try std.fmt.bufPrint(&nb, "layers.{d}.ffn.experts.{d}.w2", .{ l, geid }), &mc, w2_spec);
+                    defer allocator.free(b2);
+                    var r1: [1]abi.Hix2Hi2V6Desc = undefined;
+                    var r3: [1]abi.Hix2Hi2V6Desc = undefined;
+                    var r2: [1]abi.Hix2Hi2V6Desc = undefined;
+                    try hi2_blob.fillV6DescsFromBlob(b1, 0, &r1);
+                    try hi2_blob.fillV6DescsFromBlob(b3, 0, &r3);
+                    try hi2_blob.fillV6DescsFromBlob(b2, 0, &r2);
+                    if (ei_loc == 0) {
+                        w1_d0 = r1[0];
+                        w2_d0 = r2[0];
+                    }
+                    if (r1[0].blk_k != 0 or r3[0].blk_k != 0 or r2[0].blk_k != 0) has_blk = true;
+                    if (((r1[0].flags | r3[0].flags | r2[0].flags) & abi.HIX2_HI2V6_FLAG_HAS_CB3) != 0) has_cb3 = true;
+                    try ep.stageHi2Expert(li, ei_loc, b1, b3, b2, r1[0], r3[0], r2[0]);
+                }
+                const pls = &ep.layers[li];
+                break :blk_hi2 .{ .hi2v6 = .{
+                    .w1_descs_va = pls.w1_descs_va,
+                    .w3_descs_va = pls.w3_descs_va,
+                    .w2_descs_va = pls.w2_descs_va,
+                    .w1_rows_local = plan.moe_inter_local,
+                    .w1_cols = mc.hidden_size,
+                    .w2_rows = mc.hidden_size,
+                    .w2_cols_local = plan.moe_inter_local,
+                    .w2_col_off = plan.moe_inter_start,
+                    .has_blk_scales = has_blk,
+                    .has_cb3 = has_cb3,
+                    .n_experts_global = mc.n_routed_experts,
+                    .n_experts_local = plan.n_experts_local,
+                    .is_ep = plan.moe_is_ep,
+                    .ep_rank = tp_rank,
+                    .ep_world = tp_world,
+                    .desc0_w1 = w1_d0,
+                    .desc0_w2 = w2_d0,
+                    .offloaded = (ep.layerVramSlots(li) < ne_loc),
+                    .moe_all_soa_shfl = false,
+                } };
+            } else {
+                const w1_descs = try allocator.alloc(abi.Hix2Hi2V6Desc, ne_loc);
+                defer allocator.free(w1_descs);
+                const w3_descs = try allocator.alloc(abi.Hix2Hi2V6Desc, ne_loc);
+                defer allocator.free(w3_descs);
+                const w2_descs = try allocator.alloc(abi.Hix2Hi2V6Desc, ne_loc);
+                defer allocator.free(w2_descs);
+                var all_soa_shfl = (ne_loc > 0);
+                var all_soa = (ne_loc > 0);
+                const ShflCheck = struct {
+                    fn ok(d: abi.Hix2Hi2V6Desc) bool {
+                        if ((d.flags & abi.HIX2_HI2V6_FLAG_SOA) == 0 or
+                            (d.flags & abi.HIX2_HI2V6_FLAG_HAS_CB3) != 0 or
+                            d.blk_k != 0 or d.n_words > 32 or
+                            ((d.k_cols >> 4) & 7) != 0 or (d.codes_va & 15) != 0) return false;
+                        return switch (d.uniform_cid) {
+                            1, 2, 5, 6, 17, 33, 38 => true,
+                            else => false,
+                        };
+                    }
+                };
+                for (0..ne_loc) |ei_loc| {
+                    const geid: usize = if (plan.moe_is_ep) ei_loc * tp_world + tp_rank else ei_loc;
+                    const b1 = try loadHi2BlobSliced(allocator, src.dir, try std.fmt.bufPrint(&nb, "layers.{d}.ffn.experts.{d}.w1", .{ l, geid }), &mc, w1_spec);
+                    defer allocator.free(b1);
+                    const b3 = try loadHi2BlobSliced(allocator, src.dir, try std.fmt.bufPrint(&nb, "layers.{d}.ffn.experts.{d}.w3", .{ l, geid }), &mc, w1_spec);
+                    defer allocator.free(b3);
+                    const b2 = try loadHi2BlobSliced(allocator, src.dir, try std.fmt.bufPrint(&nb, "layers.{d}.ffn.experts.{d}.w2", .{ l, geid }), &mc, w2_spec);
+                    defer allocator.free(b2);
+                    w1_descs[ei_loc] = (try uploadHi2MatrixFromBlob(device, &l_arena, b1, false)).desc;
+                    w3_descs[ei_loc] = (try uploadHi2MatrixFromBlob(device, &l_arena, b3, false)).desc;
+                    w2_descs[ei_loc] = (try uploadHi2MatrixFromBlob(device, &l_arena, b2, false)).desc;
+                    if (w1_descs[ei_loc].blk_k != 0 or w3_descs[ei_loc].blk_k != 0 or w2_descs[ei_loc].blk_k != 0) has_blk = true;
+                    if (((w1_descs[ei_loc].flags | w3_descs[ei_loc].flags | w2_descs[ei_loc].flags) & abi.HIX2_HI2V6_FLAG_HAS_CB3) != 0) has_cb3 = true;
+                    if (((w1_descs[ei_loc].flags & w3_descs[ei_loc].flags & w2_descs[ei_loc].flags) & abi.HIX2_HI2V6_FLAG_SOA) == 0) all_soa = false;
+                    if (!ShflCheck.ok(w1_descs[ei_loc]) or !ShflCheck.ok(w3_descs[ei_loc]) or !ShflCheck.ok(w2_descs[ei_loc])) {
+                        all_soa_shfl = false;
                     }
                 }
+                const w1_dva = (try l_arena.allocUpload(device, std.mem.sliceAsBytes(w1_descs), 256)).va;
+                const w3_dva = (try l_arena.allocUpload(device, std.mem.sliceAsBytes(w3_descs), 256)).va;
+                const w2_dva = (try l_arena.allocUpload(device, std.mem.sliceAsBytes(w2_descs), 256)).va;
+                break :blk_hi2 .{ .hi2v6 = .{
+                    .w1_descs_va = w1_dva,
+                    .w3_descs_va = w3_dva,
+                    .w2_descs_va = w2_dva,
+                    .w1_rows_local = plan.moe_inter_local,
+                    .w1_cols = mc.hidden_size,
+                    .w2_rows = mc.hidden_size,
+                    .w2_cols_local = plan.moe_inter_local,
+                    .w2_col_off = plan.moe_inter_start,
+                    .has_blk_scales = has_blk,
+                    .has_cb3 = has_cb3,
+                    .n_experts_global = mc.n_routed_experts,
+                    .n_experts_local = plan.n_experts_local,
+                    .is_ep = plan.moe_is_ep,
+                    .ep_rank = tp_rank,
+                    .ep_world = tp_world,
+                    .desc0_w1 = w1_descs[0],
+                    .desc0_w2 = w2_descs[0],
+                    .offloaded = false,
+                    .moe_all_soa_shfl = all_soa_shfl,
+                    .all_soa = all_soa,
+                } };
             }
-            w1_descs_va = (try l_arena.allocUpload(device, std.mem.sliceAsBytes(w1_descs), 256)).va;
-            w3_descs_va = (try l_arena.allocUpload(device, std.mem.sliceAsBytes(w3_descs), 256)).va;
-            w2_descs_va = (try l_arena.allocUpload(device, std.mem.sliceAsBytes(w2_descs), 256)).va;
-        } else if (is_moe_resident) {
-            var lay_pbuf: [64]u8 = undefined;
-            const lay_pref = try std.fmt.bufPrint(&lay_pbuf, "layers.{d}", .{l});
-            const exp_w1 = try mtp_mod.MtpWeights.uploadStackedMxfpExperts(allocator, device, &l_arena, &dir, lay_pref, mc.n_routed_experts, "w1", mc.intermediate_size, mc.hidden_size, moe_is_mxfp4);
-            const exp_w3 = try mtp_mod.MtpWeights.uploadStackedMxfpExperts(allocator, device, &l_arena, &dir, lay_pref, mc.n_routed_experts, "w3", mc.intermediate_size, mc.hidden_size, moe_is_mxfp4);
-            const exp_w2 = try mtp_mod.MtpWeights.uploadStackedMxfpExperts(allocator, device, &l_arena, &dir, lay_pref, mc.n_routed_experts, "w2", mc.hidden_size, mc.intermediate_size, moe_is_mxfp4);
-            experts_w1_q_va = exp_w1.q_va;
-            experts_w1_sc_va = exp_w1.sc_va;
-            experts_w3_q_va = exp_w3.q_va;
-            experts_w3_sc_va = exp_w3.sc_va;
-            experts_w2_q_va = exp_w2.q_va;
-            experts_w2_sc_va = exp_w2.sc_va;
-            w13_weight_stride = exp_w1.weight_stride_u32;
-            w13_scales_stride = exp_w1.scales_stride;
-            w2_weight_stride = exp_w2.weight_stride_u32;
-            w2_scales_stride = exp_w2.scales_stride;
-        } else {
+        } else if (is_metal and !is_moe_resident) blk_pool: {
             const pool = moe_pool_opt.?;
-            moe_pool_layer_idx = l - resident_moe_layers;
-            for (0..ne) |ei| {
+            const pool_lidx = l - resident_moe_layers;
+            for (0..ne_loc) |ei| {
                 const eid: u32 = @intCast(ei);
                 var p1: [160]u8 = undefined;
                 var p3: [160]u8 = undefined;
@@ -1418,38 +2490,165 @@ pub fn loadFromDirWithOptions(
                 var wb1: [176]u8 = undefined;
                 var wb3: [176]u8 = undefined;
                 var wb2: [176]u8 = undefined;
-                var w1_q = try reqLocation(allocator, &dir, try std.fmt.bufPrint(&wb1, "{s}.weight", .{pref1}));
+                var w1_q = try reqLocation(allocator, &dir_opt.?, try std.fmt.bufPrint(&wb1, "{s}.weight", .{pref1}));
                 defer w1_q.deinit(allocator);
-                var w1_sc = try reqScaleLocation(allocator, &dir, pref1);
+                var w1_sc = try reqScaleLocation(allocator, &dir_opt.?, pref1);
                 defer w1_sc.deinit(allocator);
-                var w3_q = try reqLocation(allocator, &dir, try std.fmt.bufPrint(&wb3, "{s}.weight", .{pref3}));
+                var w3_q = try reqLocation(allocator, &dir_opt.?, try std.fmt.bufPrint(&wb3, "{s}.weight", .{pref3}));
                 defer w3_q.deinit(allocator);
-                var w3_sc = try reqScaleLocation(allocator, &dir, pref3);
+                var w3_sc = try reqScaleLocation(allocator, &dir_opt.?, pref3);
                 defer w3_sc.deinit(allocator);
-                var w2_q = try reqLocation(allocator, &dir, try std.fmt.bufPrint(&wb2, "{s}.weight", .{pref2}));
+                var w2_q = try reqLocation(allocator, &dir_opt.?, try std.fmt.bufPrint(&wb2, "{s}.weight", .{pref2}));
                 defer w2_q.deinit(allocator);
-                var w2_sc = try reqScaleLocation(allocator, &dir, pref2);
+                var w2_sc = try reqScaleLocation(allocator, &dir_opt.?, pref2);
                 defer w2_sc.deinit(allocator);
-                try pool.registerExpertLoc(moe_pool_layer_idx, eid, &w1_q, &w1_sc, &w3_q, &w3_sc, &w2_q, &w2_sc);
+                try pool.registerExpertLoc(pool_lidx, eid, &w1_q, &w1_sc, &w3_q, &w3_sc, &w2_q, &w2_sc);
             }
-            experts_w1_q_va = pool.w1_q_s.va;
-            experts_w1_sc_va = pool.w1_sc_s.va;
-            experts_w3_q_va = pool.w3_q_s.va;
-            experts_w3_sc_va = pool.w3_sc_s.va;
-            experts_w2_q_va = pool.w2_q_s.va;
-            experts_w2_sc_va = pool.w2_sc_s.va;
-            w13_weight_stride = pool.w13_weight_stride;
-            w13_scales_stride = pool.w13_scales_stride;
-            w2_weight_stride = pool.w2_weight_stride;
-            w2_scales_stride = pool.w2_scales_stride;
-        }
+            break :blk_pool .{ .mxfp = .{
+                .is_mxfp8 = !moe_is_mxfp4,
+                .w1_q_va = pool.w1_q_s.va,
+                .w1_sc_va = pool.w1_sc_s.va,
+                .w3_q_va = pool.w3_q_s.va,
+                .w3_sc_va = pool.w3_sc_s.va,
+                .w2_q_va = pool.w2_q_s.va,
+                .w2_sc_va = pool.w2_sc_s.va,
+                .w1_rows_local = mc.intermediate_size,
+                .w1_cols = mc.hidden_size,
+                .w2_rows = mc.hidden_size,
+                .w2_cols_local = mc.intermediate_size,
+                .w1_q_stride_bytes = pool.w13_weight_stride * 4,
+                .w1_sc_stride = pool.w13_scales_stride,
+                .w2_q_stride_bytes = pool.w2_weight_stride * 4,
+                .w2_sc_stride = pool.w2_scales_stride,
+                .group_size = 32,
+                .scale_mode = abi.HIX2_MXFP_SCALE_UE8M0_32,
+                .n_experts_global = mc.n_routed_experts,
+                .n_experts_local = mc.n_routed_experts,
+                .n_vram_slots = pool.pool_slots,
+                .is_ep = false,
+                .ep_rank = 0,
+                .ep_world = 1,
+                .offloaded = true,
+                .moe_resident = false,
+                .moe_pool_layer_idx = pool_lidx,
+            } };
+        } else if (is_metal) blk_metal_mxfp: {
+            var lay_pbuf: [64]u8 = undefined;
+            const lay_pref = try std.fmt.bufPrint(&lay_pbuf, "layers.{d}", .{l});
+            const exp_w1 = try mtp_mod.MtpWeights.uploadStackedMxfpExperts(allocator, device, &l_arena, &dir_opt.?, lay_pref, mc.n_routed_experts, "w1", mc.intermediate_size, mc.hidden_size, moe_is_mxfp4);
+            const exp_w3 = try mtp_mod.MtpWeights.uploadStackedMxfpExperts(allocator, device, &l_arena, &dir_opt.?, lay_pref, mc.n_routed_experts, "w3", mc.intermediate_size, mc.hidden_size, moe_is_mxfp4);
+            const exp_w2 = try mtp_mod.MtpWeights.uploadStackedMxfpExperts(allocator, device, &l_arena, &dir_opt.?, lay_pref, mc.n_routed_experts, "w2", mc.hidden_size, mc.intermediate_size, moe_is_mxfp4);
+            break :blk_metal_mxfp .{ .mxfp = .{
+                .is_mxfp8 = !moe_is_mxfp4,
+                .w1_q_va = exp_w1.q_va,
+                .w1_sc_va = exp_w1.sc_va,
+                .w3_q_va = exp_w3.q_va,
+                .w3_sc_va = exp_w3.sc_va,
+                .w2_q_va = exp_w2.q_va,
+                .w2_sc_va = exp_w2.sc_va,
+                .w1_rows_local = mc.intermediate_size,
+                .w1_cols = mc.hidden_size,
+                .w2_rows = mc.hidden_size,
+                .w2_cols_local = mc.intermediate_size,
+                .w1_q_stride_bytes = exp_w1.weight_stride_u32 * 4,
+                .w1_sc_stride = exp_w1.scales_stride,
+                .w2_q_stride_bytes = exp_w2.weight_stride_u32 * 4,
+                .w2_sc_stride = exp_w2.scales_stride,
+                .group_size = 32,
+                .scale_mode = abi.HIX2_MXFP_SCALE_UE8M0_32,
+                .n_experts_global = mc.n_routed_experts,
+                .n_experts_local = mc.n_routed_experts,
+                .n_vram_slots = mc.n_routed_experts,
+                .is_ep = false,
+                .ep_rank = 0,
+                .ep_world = 1,
+                .offloaded = false,
+                .moe_resident = true,
+                .moe_pool_layer_idx = 0,
+            } };
+        } else blk_mxfp: {
+            const g = layer_geoms[li];
+            const n_slots: usize = if (pager_opt) |ep| ep.layerVramSlots(li) else ne_loc;
+            const ml = expert_pager.Ds41MoePager.computeMxfpLayout(g, n_slots);
+            var resident_buf_va: u64 = 0;
+            if (pager_opt == null) {
+                resident_buf_va = (try l_arena.alloc(ml.total_bytes, 256)).va;
+            }
+            const base_va: u64 = if (pager_opt) |ep| ep.layers[li].vram_va else resident_buf_va;
+            const is_mxfp8 = (qmode == .mxfp8);
+            var gs_val: u32 = 32;
+            var sm_val: u32 = abi.HIX2_MXFP_SCALE_UE8M0_32;
+
+            for (0..ne_loc) |ei_loc| {
+                const geid: usize = if (plan.moe_is_ep) ei_loc * tp_world + tp_rank else ei_loc;
+                var lk1 = try openMxfpMatrix(allocator, src, &mc, try std.fmt.bufPrint(&nb, "layers.{d}.ffn.experts.{d}.w1", .{ l, geid }));
+                defer lk1.deinit();
+                var lk3 = try openMxfpMatrix(allocator, src, &mc, try std.fmt.bufPrint(&nb, "layers.{d}.ffn.experts.{d}.w3", .{ l, geid }));
+                defer lk3.deinit();
+                var lk2 = try openMxfpMatrix(allocator, src, &mc, try std.fmt.bufPrint(&nb, "layers.{d}.ffn.experts.{d}.w2", .{ l, geid }));
+                defer lk2.deinit();
+
+                const sc_b1 = if (lk1.sc_view) |sv| sv.meta.dtype.byteSize() else 1;
+                const sc_b3 = if (lk3.sc_view) |sv| sv.meta.dtype.byteSize() else 1;
+                const sc_b2 = if (lk2.sc_view) |sv| sv.meta.dtype.byteSize() else 1;
+                var sl1 = try extractSlicedMxfp(allocator, lk1.q_view.bytes, if (lk1.sc_view) |sv| sv.bytes else null, lk1.rows, lk1.cols, lk1.is_unquantized, false, lk1.is_fp4, lk1.tiled_32, lk1.group_size, lk1.scale_mode, sc_b1, w1_spec);
+                defer sl1.deinit();
+                var sl3 = try extractSlicedMxfp(allocator, lk3.q_view.bytes, if (lk3.sc_view) |sv| sv.bytes else null, lk3.rows, lk3.cols, lk3.is_unquantized, false, lk3.is_fp4, lk3.tiled_32, lk3.group_size, lk3.scale_mode, sc_b3, w1_spec);
+                defer sl3.deinit();
+                var sl2 = try extractSlicedMxfp(allocator, lk2.q_view.bytes, if (lk2.sc_view) |sv| sv.bytes else null, lk2.rows, lk2.cols, lk2.is_unquantized, false, lk2.is_fp4, lk2.tiled_32, lk2.group_size, lk2.scale_mode, sc_b2, w2_spec);
+                defer sl2.deinit();
+
+                gs_val = sl1.group_size;
+                sm_val = sl1.scale_mode;
+
+                if (pager_opt) |ep| {
+                    try ep.stageMxfpExpert(li, ei_loc, sl1.q_bytes, sl1.sc_bytes, sl3.q_bytes, sl3.sc_bytes, sl2.q_bytes, sl2.sc_bytes);
+                } else {
+                    const slot_off = ei_loc;
+                    try device.copyH2D(l_arena.buf, (resident_buf_va - l_arena.buf.va) + ml.w1_q_off + slot_off * ml.w1_q_stride, sl1.q_bytes);
+                    try device.copyH2D(l_arena.buf, (resident_buf_va - l_arena.buf.va) + ml.w1_sc_off + slot_off * ml.w1_sc_stride, sl1.sc_bytes);
+                    try device.copyH2D(l_arena.buf, (resident_buf_va - l_arena.buf.va) + ml.w3_q_off + slot_off * ml.w3_q_stride, sl3.q_bytes);
+                    try device.copyH2D(l_arena.buf, (resident_buf_va - l_arena.buf.va) + ml.w3_sc_off + slot_off * ml.w3_sc_stride, sl3.sc_bytes);
+                    try device.copyH2D(l_arena.buf, (resident_buf_va - l_arena.buf.va) + ml.w2_q_off + slot_off * ml.w2_q_stride, sl2.q_bytes);
+                    try device.copyH2D(l_arena.buf, (resident_buf_va - l_arena.buf.va) + ml.w2_sc_off + slot_off * ml.w2_sc_stride, sl2.sc_bytes);
+                }
+            }
+
+            break :blk_mxfp .{ .mxfp = .{
+                .is_mxfp8 = is_mxfp8,
+                .w1_q_va = base_va + ml.w1_q_off,
+                .w1_sc_va = base_va + ml.w1_sc_off,
+                .w3_q_va = base_va + ml.w3_q_off,
+                .w3_sc_va = base_va + ml.w3_sc_off,
+                .w2_q_va = base_va + ml.w2_q_off,
+                .w2_sc_va = base_va + ml.w2_sc_off,
+                .w1_rows_local = plan.moe_inter_local,
+                .w1_cols = mc.hidden_size,
+                .w2_rows = mc.hidden_size,
+                .w2_cols_local = plan.moe_inter_local,
+                .w1_q_stride_bytes = @intCast(ml.w1_q_stride),
+                .w1_sc_stride = @intCast(ml.w1_sc_stride),
+                .w2_q_stride_bytes = @intCast(ml.w2_q_stride),
+                .w2_sc_stride = @intCast(ml.w2_sc_stride),
+                .group_size = gs_val,
+                .scale_mode = sm_val,
+                .n_experts_global = mc.n_routed_experts,
+                .n_experts_local = plan.n_experts_local,
+                .n_vram_slots = @intCast(n_slots),
+                .is_ep = plan.moe_is_ep,
+                .ep_rank = tp_rank,
+                .ep_world = tp_world,
+                .offloaded = (n_slots < ne_loc),
+            } };
+        };
 
         var engram_lay_opt: ?EngramLayerWeights = null;
         if (engram_slot) |es| {
-            var q_loc = (try dir.getTensorLocation(allocator, try std.fmt.bufPrint(&nb, "layers.{d}.engram.q_weight", .{l}))) orelse
+            const dir_ptr = &dir_opt.?;
+            var q_loc = (try dir_ptr.getTensorLocation(allocator, try std.fmt.bufPrint(&nb, "layers.{d}.engram.q_weight", .{l}))) orelse
                 return error.MissingEngramWeights;
             defer q_loc.deinit(allocator);
-            var k_loc = (try dir.getTensorLocation(allocator, try std.fmt.bufPrint(&nb, "layers.{d}.engram.k_weight", .{l}))) orelse
+            var k_loc = (try dir_ptr.getTensorLocation(allocator, try std.fmt.bufPrint(&nb, "layers.{d}.engram.k_weight", .{l}))) orelse
                 return error.MissingEngramWeights;
             defer k_loc.deinit(allocator);
             const q_f32 = try preadLocationF32Alloc(allocator, &q_loc);
@@ -1459,7 +2658,7 @@ pub fn loadFromDirWithOptions(
             if (q_f32.len != k_f32.len) return error.LengthMismatch;
             for (q_f32, k_f32) |*qv, kv| qv.* *= kv;
             const qk_slice = try l_arena.allocUpload(device, std.mem.sliceAsBytes(q_f32), 256);
-            const e_wkv = try loadEngramMxfp8ViaPread(allocator, device, &l_arena, &dir, try std.fmt.bufPrint(&nb, "layers.{d}.engram.wkv", .{l}));
+            const e_wkv = try loadEngramMxfp8ViaPread(allocator, device, &l_arena, dir_ptr, try std.fmt.bufPrint(&nb, "layers.{d}.engram.wkv", .{l}));
             const tbl_hd: u32 = engram_rt_opt.?.nvme.tables[es].?.head_dim;
             engram_lay_opt = .{
                 .slot = es,
@@ -1470,11 +2669,9 @@ pub fn loadFromDirWithOptions(
         }
 
         total_vram += l_arena.usedBytes();
-        if (!is_mxfp_ckpt or (l + 1) % 8 == 0 or l + 1 == mc.num_hidden_layers) {
-            dir.releaseShards();
-        }
-        if ((l + 1) % 5 == 0 or l == 0 or l + 1 == mc.num_hidden_layers) {
-            try out_log.print("[dsv41-weights] loaded layer {d}/{d} (resident={d:.2} GiB)\n", .{
+        releaseSourceCache(src);
+        if (tp_rank == 0 and ((l + 1) % 5 == 0 or l == 0 or l + 1 == mc.num_hidden_layers)) {
+            try out_log.print("[dsv41-weights] loaded layer {d}/{d} (per-rank vram={d:.2} GiB)\n", .{
                 l + 1, mc.num_hidden_layers, @as(f64, @floatFromInt(total_vram)) / (1024.0 * 1024.0 * 1024.0),
             });
             try out_log.flush();
@@ -1505,29 +2702,14 @@ pub fn loadFromDirWithOptions(
             .gate_bias_va = gate_bias_va,
             .shared_w1 = sh_w1,
             .shared_w3 = sh_w3,
-            .shared_w13_descs_va = shared_w13_descs_va,
+            .shared_w13_descs_va = sh_w13_descs_va,
             .shared_w2 = sh_w2,
-            .w1_descs_va = w1_descs_va,
-            .w3_descs_va = w3_descs_va,
-            .w2_descs_va = w2_descs_va,
-            .moe_has_blk_scales = layer_moe_has_blk_scales,
-            .moe_has_cb3 = layer_moe_has_cb3,
-            .moe_all_soa_shfl = layer_moe_all_soa_shfl,
             .shared_w13_has_cb3 = shared_w13_has_cb3,
-            .moe_is_mxfp = is_mxfp_ckpt,
-            .moe_is_mxfp4 = moe_is_mxfp4,
-            .moe_resident = is_moe_resident,
-            .moe_pool_layer_idx = moe_pool_layer_idx,
-            .experts_w1_q_va = experts_w1_q_va,
-            .experts_w1_sc_va = experts_w1_sc_va,
-            .experts_w3_q_va = experts_w3_q_va,
-            .experts_w3_sc_va = experts_w3_sc_va,
-            .experts_w2_q_va = experts_w2_q_va,
-            .experts_w2_sc_va = experts_w2_sc_va,
-            .w13_weight_stride = w13_weight_stride,
-            .w13_scales_stride = w13_scales_stride,
-            .w2_weight_stride = w2_weight_stride,
-            .w2_scales_stride = w2_scales_stride,
+            .moe_all_soa_shfl = switch (experts_bank) {
+                .hi2v6 => |h| h.moe_all_soa_shfl,
+                else => false,
+            },
+            .experts = experts_bank,
             .compress_ratio = ratio,
             .kv_source_slot = ds41_cfg.kvSourceSlotForLayer(&mc, l),
             .index_source_slot = ds41_cfg.indexSourceSlotForLayer(&mc, l),
@@ -1541,8 +2723,13 @@ pub fn loadFromDirWithOptions(
     return .{
         .allocator = allocator,
         .device = device,
+        .dev_idx = dev_idx,
         .mc = mc,
+        .quant_mode = qmode,
+        .tp_plan = plan,
         .globals_arena = globals_arena,
+        .embed_host_arena = embed_host_arena,
+        .host_embed = opts.host_embed,
         .embed_va = emb.va,
         .embed_is_bf16 = emb.is_bf16,
         .head_va = head.va,
@@ -1554,6 +2741,7 @@ pub fn loadFromDirWithOptions(
         .has_offloaded_moe = (moe_pool_opt != null),
         .engram = engram_rt_opt,
         .mtp = mtp_opt,
+        .expert_pager = pager_opt,
         .total_vram_bytes = total_vram,
     };
 }
@@ -1577,6 +2765,9 @@ test "deepseek41 isUnsupportedPackPath rejects standalone pack/fitq/gguf paths" 
     try std.testing.expect(isUnsupportedPackPath("/tmp/model.fitq"));
     try std.testing.expect(isUnsupportedPackPath("/tmp/model.gguf"));
     try std.testing.expect(!isUnsupportedPackPath("/tmp/DeepSeek-V4.1-Flash"));
+    try std.testing.expect(!isUnsupportedContainerPath("/tmp/model.hix2pack"));
+    try std.testing.expect(isUnsupportedContainerPath("/tmp/model.fitq"));
+    try std.testing.expect(isUnsupportedContainerPath("/tmp/model.gguf"));
     try std.testing.expect(model_config.QuantFormat.hi2_v6_1.isHi2V6());
     try std.testing.expect(!model_config.QuantFormat.mxfp4_mxfp8.isHi2V6());
     try std.testing.expect(model_config.QuantFormat.mxfp4_mxfp8.isMxfp());
@@ -1804,14 +2995,14 @@ test "bf16BytesFitFp16 detects overflow, Inf/NaN, and subnormal underflow + grou
 
     const parent_dense = DenseFloatMatrixGpu{
         .va = 0x1000,
-        .n_rows = 128,
-        .k_cols = 64,
+        .rows = 128,
+        .cols = 64,
         .is_bf16 = true,
         .fp16_range_safe = bf16BytesFitFp16(&tiny),
     };
     const grp = sliceDenseWoAGroup(parent_dense, 1, 64, 64);
-    try std.testing.expect(!grp.dense.fp16_range_safe);
-    try std.testing.expectEqual(@as(u64, 0x1000 + 64 * 64 * 2), grp.dense.va);
+    try std.testing.expect(!grp.f16_or_bf16.fp16_range_safe);
+    try std.testing.expectEqual(@as(u64, 0x1000 + 64 * 64 * 2), grp.f16_or_bf16.va);
 }
 
 test "isMxfp8WeightTensor classifies U8 MXFP8 vs packed MXFP4 accurately" {
@@ -1826,4 +3017,492 @@ test "isMxfp8WeightTensor classifies U8 MXFP8 vs packed MXFP4 accurately" {
     // f8_e4m3 always MXFP8, i8 always MXFP4
     try std.testing.expect(mtp_mod.isMxfp8WeightTensor(.f8_e4m3, 64, 128, 64, 4, .mxfp4_mxfp8));
     try std.testing.expect(!mtp_mod.isMxfp8WeightTensor(.i8, 64, 64, 64, 4, .mxfp4_mxfp8));
+}
+
+test "deepseek41 planTpSharding selects TP vs EP fallback for HI2 v6 vs MXFP" {
+    var mc_mxfp = ds41_cfg.defaultModelConfig();
+    const p_mxfp_8 = try planTpSharding(&mc_mxfp, 8, 3);
+    try std.testing.expectEqual(@as(u32, 8), p_mxfp_8.n_heads_local);
+    try std.testing.expectEqual(@as(u32, 24), p_mxfp_8.head_start);
+    try std.testing.expectEqual(@as(u32, 4), p_mxfp_8.o_groups_local);
+    try std.testing.expectEqual(@as(u32, 12), p_mxfp_8.o_group_start);
+    try std.testing.expect(p_mxfp_8.shared_sharded);
+    try std.testing.expectEqual(@as(u32, 192), p_mxfp_8.shared_inter_local);
+    try std.testing.expect(p_mxfp_8.moe_is_ep);
+    try std.testing.expectEqual(@as(u32, 16), p_mxfp_8.n_experts_local);
+    try std.testing.expectEqual(mc_mxfp.intermediate_size, p_mxfp_8.moe_inter_local);
+
+    var mc_mxfp_nondiv = mc_mxfp;
+    mc_mxfp_nondiv.n_routed_experts = 100;
+    const p_mxfp_tp_fb = try planTpSharding(&mc_mxfp_nondiv, 8, 3);
+    try std.testing.expect(!p_mxfp_tp_fb.moe_is_ep);
+    try std.testing.expectEqual(@as(u32, 192), p_mxfp_tp_fb.moe_inter_local);
+
+    var mc_hi2 = ds41_cfg.defaultModelConfig();
+    mc_hi2.quant_format = .hi2_v6_0;
+    mc_hi2.hi2_rot_in = 128;
+    const p_hi2_2 = try planTpSharding(&mc_hi2, 2, 1);
+    try std.testing.expect(p_hi2_2.moe_is_ep);
+    try std.testing.expectEqual(@as(u32, 64), p_hi2_2.n_experts_local);
+    try std.testing.expect(p_hi2_2.shared_sharded);
+    try std.testing.expectEqual(mc_hi2.intermediate_size, p_hi2_2.moe_inter_local);
+
+    const p_hi2_4 = try planTpSharding(&mc_hi2, 4, 2);
+    try std.testing.expect(p_hi2_4.moe_is_ep);
+    try std.testing.expectEqual(@as(u32, 32), p_hi2_4.n_experts_local);
+    try std.testing.expect(p_hi2_4.shared_sharded);
+
+    var mc_hi2_2304 = mc_hi2;
+    mc_hi2_2304.intermediate_size = 2304;
+    const p_hi2_2304_4 = try planTpSharding(&mc_hi2_2304, 4, 2);
+    try std.testing.expect(p_hi2_2304_4.moe_is_ep);
+    try std.testing.expectEqual(@as(u32, 32), p_hi2_2304_4.n_experts_local);
+    try std.testing.expect(p_hi2_2304_4.shared_sharded);
+
+    const p_hi2_8 = try planTpSharding(&mc_hi2, 8, 5);
+    try std.testing.expect(p_hi2_8.moe_is_ep);
+    try std.testing.expectEqual(@as(u32, 16), p_hi2_8.n_experts_local);
+    try std.testing.expect(!p_hi2_8.shared_active);
+
+    const p_hi2_8_r0 = try planTpSharding(&mc_hi2, 8, 0);
+    try std.testing.expect(p_hi2_8_r0.shared_active);
+    try std.testing.expect(!p_hi2_8_r0.shared_sharded);
+}
+
+test "deepseek41 QuantMode.fromModelConfig maps HI2 v6 and MXFP modes" {
+    var mc = ds41_cfg.defaultModelConfig();
+    try std.testing.expectEqual(QuantMode.mxfp4_mxfp8, try QuantMode.fromModelConfig(&mc));
+    mc.quant_format = .mxfp4;
+    try std.testing.expectEqual(QuantMode.mxfp4, try QuantMode.fromModelConfig(&mc));
+    mc.quant_format = .mxfp8;
+    try std.testing.expectEqual(QuantMode.mxfp8, try QuantMode.fromModelConfig(&mc));
+    mc.quant_format = .hi2_v6_0;
+    try std.testing.expectEqual(QuantMode.hi2_v6, try QuantMode.fromModelConfig(&mc));
+    mc.quant_format = .hi2_v6_1;
+    try std.testing.expectEqual(QuantMode.hi2_v6, try QuantMode.fromModelConfig(&mc));
+    mc.quant_format = .none;
+    try std.testing.expectError(error.UnsupportedQuantMethod, QuantMode.fromModelConfig(&mc));
+}
+
+test "deepseek41 measureModelFootprint reads synthetic MXFP4+MXFP8 .hix2pack across TP ranks" {
+    const allocator = std.testing.allocator;
+    const io = std.testing.io;
+
+    var mc = ds41_cfg.defaultModelConfig();
+    mc.quant_format = .mxfp4_mxfp8;
+    mc.num_hidden_layers = 1;
+    mc.num_attention_heads = 4;
+    mc.o_groups = 4;
+    mc.hidden_size = 64;
+    mc.q_lora_rank = 32;
+    mc.kv_lora_rank = 32;
+    mc.o_lora_rank = 32;
+    mc.qk_nope_head_dim = 32;
+    mc.qk_rope_head_dim = 32;
+    mc.head_dim = 64;
+    mc.v_head_dim = 64;
+    mc.intermediate_size = 64;
+    mc.shared_expert_intermediate_size = 64;
+    mc.n_routed_experts = 4;
+    mc.num_experts_per_tok = 2;
+    mc.indexer_n_heads = 2;
+    mc.indexer_head_dim = 32;
+    mc.vocab_size = 64;
+    mc.padded_vocab_size = 64;
+    mc.engram_layer_mask = 0;
+
+    const tmp_dir = try util.common.createPrivateTmpDir(allocator, "/tmp/hix2_ds41_wt_ut");
+    defer {
+        const dz = allocator.allocSentinel(u8, tmp_dir.len, 0) catch null;
+        if (dz) |d| {
+            @memcpy(d, tmp_dir);
+            util.common.rmdirZ(d.ptr);
+            allocator.free(d);
+        }
+        allocator.free(tmp_dir);
+    }
+
+    const pack_path = try std.fmt.allocPrint(allocator, "{s}/model.hix2pack", .{tmp_dir});
+    defer allocator.free(pack_path);
+    const pack_z = try allocator.allocSentinel(u8, pack_path.len, 0);
+    defer {
+        util.common.unlinkZ(pack_z.ptr);
+        allocator.free(pack_z);
+    }
+    @memcpy(pack_z, pack_path);
+
+    var bufs: std.ArrayList([]u8) = .empty;
+    defer {
+        for (bufs.items) |b| allocator.free(b);
+        bufs.deinit(allocator);
+    }
+    var shapes_owned: std.ArrayList([]usize) = .empty;
+    defer {
+        for (shapes_owned.items) |s| allocator.free(s);
+        shapes_owned.deinit(allocator);
+    }
+    var items: std.ArrayList(hix2pack.PackWriteItem) = .empty;
+    defer items.deinit(allocator);
+
+    const addTensor = struct {
+        fn call(
+            alloc: std.mem.Allocator,
+            b_list: *std.ArrayList([]u8),
+            sh_list: *std.ArrayList([]usize),
+            i_list: *std.ArrayList(hix2pack.PackWriteItem),
+            name: []const u8,
+            dtype: st.DType,
+            shape: []const usize,
+            byte_len: usize,
+        ) !void {
+            const name_owned = try alloc.dupe(u8, name);
+            try b_list.append(alloc, name_owned);
+            const sh_owned = try alloc.dupe(usize, shape);
+            try sh_list.append(alloc, sh_owned);
+            const buf = try alloc.alloc(u8, byte_len);
+            @memset(buf, 1);
+            try b_list.append(alloc, buf);
+            try i_list.append(alloc, .{
+                .name = name_owned,
+                .dtype = dtype,
+                .shape = sh_owned,
+                .data = buf,
+            });
+        }
+    }.call;
+
+    const addMxfp8Dense = struct {
+        fn call(
+            alloc: std.mem.Allocator,
+            b_list: *std.ArrayList([]u8),
+            sh_list: *std.ArrayList([]usize),
+            i_list: *std.ArrayList(hix2pack.PackWriteItem),
+            prefix: []const u8,
+            rows: usize,
+            cols: usize,
+            tiled_scale: bool,
+        ) !void {
+            var nb: [128]u8 = undefined;
+            const w_name = try std.fmt.bufPrint(&nb, "{s}.weight", .{prefix});
+            const s1 = [_]usize{ rows, cols };
+            try addTensor(alloc, b_list, sh_list, i_list, w_name, .f8_e4m3, &s1, rows * cols);
+            const sc_name = try std.fmt.bufPrint(&nb, "{s}.scale", .{prefix});
+            const sc_rows = if (tiled_scale) (rows + 31) / 32 else rows;
+            const s2 = [_]usize{ sc_rows, cols / 32 };
+            try addTensor(alloc, b_list, sh_list, i_list, sc_name, .u8, &s2, sc_rows * (cols / 32));
+        }
+    }.call;
+
+    try addMxfp8Dense(allocator, &bufs, &shapes_owned, &items, "layers.0.attn.wq_a", 32, 64, true);
+    try addMxfp8Dense(allocator, &bufs, &shapes_owned, &items, "layers.0.attn.wq_b", 256, 32, false);
+    try addMxfp8Dense(allocator, &bufs, &shapes_owned, &items, "layers.0.attn.wkv", 32, 64, false);
+    try addMxfp8Dense(allocator, &bufs, &shapes_owned, &items, "layers.0.attn.wo_a", 128, 64, false);
+    try addMxfp8Dense(allocator, &bufs, &shapes_owned, &items, "layers.0.attn.wo_b", 64, 128, false);
+    try addMxfp8Dense(allocator, &bufs, &shapes_owned, &items, "layers.0.ffn.shared_experts.w1", 64, 64, false);
+    try addMxfp8Dense(allocator, &bufs, &shapes_owned, &items, "layers.0.ffn.shared_experts.w3", 64, 64, false);
+    try addMxfp8Dense(allocator, &bufs, &shapes_owned, &items, "layers.0.ffn.shared_experts.w2", 64, 64, false);
+    try addMxfp8Dense(allocator, &bufs, &shapes_owned, &items, "layers.0.attn.compressor.wkv", 32, 32, false);
+    try addMxfp8Dense(allocator, &bufs, &shapes_owned, &items, "layers.0.attn.indexer.wk", 32, 64, false);
+    try addMxfp8Dense(allocator, &bufs, &shapes_owned, &items, "layers.0.attn.indexer.wq_b", 64, 32, false);
+    try addMxfp8Dense(allocator, &bufs, &shapes_owned, &items, "layers.0.attn.indexer.weights_proj", 2, 64, false);
+
+    // Routed experts in MXFP4 ([n_exp, rows, cols/2] blocks + [n_exp, rows, cols/32] scales)
+    {
+        const s_q = [_]usize{ 4, 64, 32 };
+        const s_sc = [_]usize{ 4, 64, 2 };
+        try addTensor(allocator, &bufs, &shapes_owned, &items, "layers.0.ffn.experts.w1.blocks", .u8, &s_q, 4 * 64 * 32);
+        try addTensor(allocator, &bufs, &shapes_owned, &items, "layers.0.ffn.experts.w1.scales", .u8, &s_sc, 4 * 64 * 2);
+        try addTensor(allocator, &bufs, &shapes_owned, &items, "layers.0.ffn.experts.w3.blocks", .u8, &s_q, 4 * 64 * 32);
+        try addTensor(allocator, &bufs, &shapes_owned, &items, "layers.0.ffn.experts.w3.scales", .u8, &s_sc, 4 * 64 * 2);
+        try addTensor(allocator, &bufs, &shapes_owned, &items, "layers.0.ffn.experts.w2.blocks", .u8, &s_q, 4 * 64 * 32);
+        try addTensor(allocator, &bufs, &shapes_owned, &items, "layers.0.ffn.experts.w2.scales", .u8, &s_sc, 4 * 64 * 2);
+    }
+
+    // Minimal dense norms + embed/head
+    const vec64 = [_]usize{64};
+    const mat_emb = [_]usize{ 64, 64 };
+    try addTensor(allocator, &bufs, &shapes_owned, &items, "embed.weight", .f16, &mat_emb, 64 * 64 * 2);
+    try addTensor(allocator, &bufs, &shapes_owned, &items, "norm.weight", .f32, &vec64, 64 * 4);
+    try addTensor(allocator, &bufs, &shapes_owned, &items, "head.weight", .f16, &mat_emb, 64 * 64 * 2);
+
+    var meta: hix2pack.ModelMeta = .{};
+    meta.hidden_size = mc.hidden_size;
+    meta.num_layers = mc.num_hidden_layers;
+    meta.vocab_size = mc.vocab_size;
+    _ = io;
+    _ = try hix2pack.writePackFile(allocator, pack_path, meta, items.items);
+
+    const fp1 = try measureModelFootprint(allocator, pack_path, mc, 1, 0);
+    defer fp1.deinit(allocator);
+    try std.testing.expectEqual(@as(usize, 1), fp1.layer_geoms.len);
+    try std.testing.expect(fp1.globals_bytes > 0);
+    try std.testing.expect(fp1.dense_bytes > 0);
+    try std.testing.expectEqual(@as(usize, 64 * 32), fp1.layer_geoms[0].w1_q_bytes);
+    try std.testing.expectEqual(@as(usize, 64 * 2), fp1.layer_geoms[0].w1_sc_bytes);
+    try std.testing.expect(fp1.layer_geoms[0].slot_stride_bytes >= 3 * (64 * 32 + 64 * 2));
+
+    const fp2 = try measureModelFootprint(allocator, pack_path, mc, 2, 1);
+    defer fp2.deinit(allocator);
+    try std.testing.expectEqual(@as(usize, 64 * 32), fp2.layer_geoms[0].w1_q_bytes);
+    try std.testing.expectEqual(@as(usize, 64 * 2), fp2.layer_geoms[0].w1_sc_bytes);
+    try std.testing.expect(fp2.tp_plan.moe_is_ep);
+    try std.testing.expectEqual(@as(u32, 2), fp2.tp_plan.n_experts_local);
+    try std.testing.expect(fp2.experts_resident_bytes < fp1.experts_resident_bytes);
+    // Rank > 0 omits head.weight and norm.weight in both loader and footprint estimator.
+    try std.testing.expectEqual(fp1.globals_bytes - (64 * 64 * 2 + 64 * 4), fp2.globals_bytes);
+}
+
+test "deepseek41 HI2 footprint uses exact total_expert_bytes and proportional shard scaling" {
+    const allocator = std.testing.allocator;
+    var threaded = std.Io.Threaded.init(allocator, .{ .environ = std.process.Environ.empty });
+    defer threaded.deinit();
+    const io = threaded.io();
+
+    // Proportional shard scaling for HI2 blobs
+    const full_b = scaleHi2ShardedBytes(8_000_000, 128 * 32, 5120, 0, 0);
+    const sharded_row_b = scaleHi2ShardedBytes(8_000_000, 128 * 32, 5120, 16 * 32, 0);
+    const sharded_col_b = scaleHi2ShardedBytes(8_000_000, 5120, 128 * 64, 0, 16 * 64);
+    try std.testing.expect(sharded_row_b < full_b / 4);
+    try std.testing.expect(sharded_col_b < full_b / 2);
+
+    // Mixed-rate HI2 SafetensorsDir: 3 compact experts (code_id=1 -> 2 bits/w) + 1 large expert (code_id=23 -> 8 bits/w)
+    const tmp_dir = try util_common.createPrivateTmpDir(allocator, "/tmp/hix2_ds41_hi2_geom_ut");
+    defer {
+        const dz = allocator.allocSentinel(u8, tmp_dir.len, 0) catch null;
+        if (dz) |d| {
+            @memcpy(d, tmp_dir);
+            util_common.rmdirZ(d.ptr);
+            allocator.free(d);
+        }
+        allocator.free(tmp_dir);
+    }
+
+    var mc = model_config.ModelConfig{};
+    mc.arch = .deepseek41;
+    mc.quant_format = .hi2_v6_1;
+    mc.hidden_size = 32;
+    mc.intermediate_size = 32;
+    mc.num_hidden_layers = 1;
+    mc.num_attention_heads = 2;
+    mc.head_dim = 32;
+    mc.q_lora_rank = 32;
+    mc.kv_lora_rank = 32;
+    mc.qk_rope_head_dim = 16;
+    mc.o_lora_rank = 32;
+    mc.o_groups = 1;
+    mc.indexer_n_heads = 2;
+    mc.indexer_head_dim = 32;
+    mc.n_routed_experts = 4;
+    mc.num_experts_per_tok = 2;
+    mc.shared_expert_intermediate_size = 32;
+    mc.hi2_rot_in = 0;
+
+    var fields: std.ArrayList(st_write.Field) = .empty;
+    defer fields.deinit(allocator);
+    var bufs: std.ArrayList([]u8) = .empty;
+    defer {
+        for (bufs.items) |b| allocator.free(b);
+        bufs.deinit(allocator);
+    }
+    var shapes: std.ArrayList([]usize) = .empty;
+    defer {
+        for (shapes.items) |s| allocator.free(s);
+        shapes.deinit(allocator);
+    }
+
+    const addSlimHi2 = struct {
+        fn call(
+            alloc: std.mem.Allocator,
+            f_list: *std.ArrayList(st_write.Field),
+            b_list: *std.ArrayList([]u8),
+            s_list: *std.ArrayList([]usize),
+            prefix: []const u8,
+            rows: usize,
+            cols: usize,
+            cid: u8,
+        ) !void {
+            const words_per_tile: usize = if (cid == 23) 128 else 32; // 8bpp vs 2bpp for 32x16 tile
+            const n_tiles = (rows / 32) * (cols / 16);
+            const total_words = n_tiles * words_per_tile;
+            const sh_c = try alloc.dupe(usize, &.{total_words});
+            try s_list.append(alloc, sh_c);
+            const b_c = try alloc.alloc(u8, total_words * 4);
+            @memset(b_c, 0);
+            try b_list.append(alloc, b_c);
+            const n_c = try std.fmt.allocPrint(alloc, "{s}.hi2v6_codes", .{prefix});
+            try b_list.append(alloc, n_c);
+            try f_list.append(alloc, .{ .name = n_c, .dtype = "I32", .shape = sh_c, .data = b_c });
+
+            const sh_t = try alloc.dupe(usize, &.{n_tiles});
+            try s_list.append(alloc, sh_t);
+            const b_t = try alloc.alloc(u8, n_tiles);
+            @memset(b_t, cid);
+            try b_list.append(alloc, b_t);
+            const n_t = try std.fmt.allocPrint(alloc, "{s}.hi2v6_tile_code_id", .{prefix});
+            try b_list.append(alloc, n_t);
+            try f_list.append(alloc, .{ .name = n_t, .dtype = "U8", .shape = sh_t, .data = b_t });
+
+            const sh_r = try alloc.dupe(usize, &.{rows});
+            try s_list.append(alloc, sh_r);
+            const b_r = try alloc.alloc(u8, rows * 4);
+            @memset(b_r, 0);
+            try b_list.append(alloc, b_r);
+            const n_r = try std.fmt.allocPrint(alloc, "{s}.hi2v6_row_scale", .{prefix});
+            try b_list.append(alloc, n_r);
+            try f_list.append(alloc, .{ .name = n_r, .dtype = "F32", .shape = sh_r, .data = b_r });
+        }
+    }.call;
+
+    const addExpertPart = struct {
+        fn add(alloc: std.mem.Allocator, fl: *std.ArrayList(st_write.Field), bl: *std.ArrayList([]u8), sl: *std.ArrayList([]usize), name: []const u8, dt: []const u8, shape: []const usize, nbytes: usize) !void {
+            const so = try alloc.dupe(usize, shape);
+            try sl.append(alloc, so);
+            const bo = try alloc.alloc(u8, nbytes);
+            @memset(bo, 0);
+            try bl.append(alloc, bo);
+            const no = try alloc.dupe(u8, name);
+            try bl.append(alloc, no);
+            try fl.append(alloc, .{ .name = no, .dtype = dt, .shape = so, .data = bo });
+        }
+    }.add;
+
+    for (0..4) |e| {
+        const cid: u8 = if (e == 0) 23 else 1;
+        inline for (.{ "w1", "w3", "w2" }) |part| {
+            var nb: [128]u8 = undefined;
+            const p = try std.fmt.bufPrint(&nb, "layers.0.ffn.experts.{d}.{s}", .{ e, part });
+            try addSlimHi2(allocator, &fields, &bufs, &shapes, p, 32, 32, cid);
+        }
+    }
+    try addExpertPart(allocator, &fields, &bufs, &shapes, "embed.weight", "F16", &.{ 32, 32 }, 32 * 32 * 2);
+    try addExpertPart(allocator, &fields, &bufs, &shapes, "norm.weight", "F32", &.{32}, 32 * 4);
+    try addExpertPart(allocator, &fields, &bufs, &shapes, "head.weight", "F16", &.{ 32, 32 }, 32 * 32 * 2);
+
+    const st_path = try std.fmt.allocPrint(allocator, "{s}/model.safetensors", .{tmp_dir});
+    defer allocator.free(st_path);
+    try st_write.write(allocator, io, st_path, fields.items);
+
+    var sdir = try SafetensorsDir.open(allocator, tmp_dir);
+    defer sdir.deinit();
+    const plan = try planTpSharding(&mc, 1, 0);
+    const geom = try measureLayerExpertGeom(allocator, .{ .dir = &sdir }, &mc, .hi2_v6, plan, 0);
+    try std.testing.expect(geom.total_expert_bytes > 0);
+    try std.testing.expect(geom.total_expert_bytes < geom.slot_stride_bytes * 4);
+}
+
+test "deepseek41 measureModelFootprintEx includes Engram tensors unless allow_no_engram is set" {
+    const allocator = std.testing.allocator;
+    const io = std.testing.io;
+
+    var tmp_dir_buf: [256]u8 = undefined;
+    const tmp_dir = try std.fmt.bufPrint(&tmp_dir_buf, "/tmp/hix2_ds41_eng_fp_{d}", .{std.c.getpid()});
+    std.Io.Dir.cwd().deleteTree(io, tmp_dir) catch {};
+    try std.Io.Dir.cwd().createDirPath(io, tmp_dir);
+    defer std.Io.Dir.cwd().deleteTree(io, tmp_dir) catch {};
+
+    var mc = model_config.ModelConfig{};
+    mc.num_hidden_layers = 1;
+    mc.hidden_size = 32;
+    mc.intermediate_size = 32;
+    mc.shared_expert_intermediate_size = 32;
+    mc.n_routed_experts = 1;
+    mc.vocab_size = 32;
+    mc.num_attention_heads = 1;
+    mc.num_key_value_heads = 1;
+    mc.head_dim = 32;
+    mc.q_lora_rank = 32;
+    mc.o_lora_rank = 32;
+    mc.o_groups = 1;
+    mc.indexer_n_heads = 1;
+    mc.indexer_head_dim = 32;
+    mc.quant_format = .mxfp8;
+    mc.engram_layer_mask = 1;
+
+    var fields = std.ArrayList(st_write.Field).empty;
+    defer fields.deinit(allocator);
+    var bufs = std.ArrayList([]u8).empty;
+    defer {
+        for (bufs.items) |b| allocator.free(b);
+        bufs.deinit(allocator);
+    }
+    var shapes = std.ArrayList([]usize).empty;
+    defer {
+        for (shapes.items) |s| allocator.free(s);
+        shapes.deinit(allocator);
+    }
+    const addT = struct {
+        fn add(alloc: std.mem.Allocator, fl: *std.ArrayList(st_write.Field), bl: *std.ArrayList([]u8), sl: *std.ArrayList([]usize), name: []const u8, dt: []const u8, shape: []const usize, nbytes: usize) !void {
+            const so = try alloc.dupe(usize, shape);
+            try sl.append(alloc, so);
+            const bo = try alloc.alloc(u8, nbytes);
+            @memset(bo, 0);
+            try bl.append(alloc, bo);
+            const no = try alloc.dupe(u8, name);
+            try bl.append(alloc, no);
+            try fl.append(alloc, .{ .name = no, .dtype = dt, .shape = so, .data = bo });
+        }
+    }.add;
+
+    try addT(allocator, &fields, &bufs, &shapes, "embed.weight", "F16", &.{ 32, 32 }, 32 * 32 * 2);
+    try addT(allocator, &fields, &bufs, &shapes, "norm.weight", "F32", &.{32}, 32 * 4);
+    try addT(allocator, &fields, &bufs, &shapes, "head.weight", "F16", &.{ 32, 32 }, 32 * 32 * 2);
+    inline for (.{
+        "layers.0.attn.wq_a.weight",
+        "layers.0.attn.wq_b.weight",
+        "layers.0.attn.wkv.weight",
+        "layers.0.attn.wo_a.weight",
+        "layers.0.attn.wo_b.weight",
+        "layers.0.ffn.shared_experts.w1.weight",
+        "layers.0.ffn.shared_experts.w3.weight",
+        "layers.0.ffn.shared_experts.w2.weight",
+    }) |tname| {
+        try addT(allocator, &fields, &bufs, &shapes, tname, "F16", &.{ 32, 32 }, 32 * 32 * 2);
+    }
+    try addT(allocator, &fields, &bufs, &shapes, "layers.0.engram.wkv.weight", "F8_E4M3", &.{ 32, 32 }, 1024);
+    try addT(allocator, &fields, &bufs, &shapes, "layers.0.engram.wkv.scale", "U8", &.{32}, 32);
+    try addT(allocator, &fields, &bufs, &shapes, "layers.0.engram.q_weight", "F16", &.{ 32, 32 }, 2048);
+
+    const st_path = try std.fmt.allocPrint(allocator, "{s}/model.safetensors", .{tmp_dir});
+    defer allocator.free(st_path);
+    try st_write.write(allocator, io, st_path, fields.items);
+
+    const fp_with = try measureModelFootprintEx(allocator, tmp_dir, mc, 1, 0, false);
+    defer fp_with.deinit(allocator);
+    const fp_no = try measureModelFootprintEx(allocator, tmp_dir, mc, 1, 0, true);
+    defer fp_no.deinit(allocator);
+    // Engram bytes = 1024+1024 + 32+1024 + 2048*2+1024 = 8224 bytes.
+    try std.testing.expectEqual(@as(usize, 8224), fp_with.dense_bytes - fp_no.dense_bytes);
+}
+
+test "deepseek41 extractSlicedMxfp expands 32x32 tiled MXFP8 scales and slices rows/cols" {
+    const allocator = std.testing.allocator;
+    const rows: u32 = 36;
+    const cols: u32 = 64;
+    const q = try allocator.alloc(u8, rows * cols);
+    defer allocator.free(q);
+    for (q, 0..) |*b, i| b.* = @intCast(i & 0xFF);
+    // 2 scale tiles along N (rows 0..31 -> tile 0, rows 32..35 -> tile 1), 2 K-groups of 32.
+    const sc = [_]u8{
+        101, 102, // tile 0
+        111, 112, // tile 1
+    };
+
+    var full = try extractSlicedMxfp(allocator, q, &sc, rows, cols, false, false, false, true, 32, abi.HIX2_MXFP_SCALE_UE8M0_32, 1, .{});
+    defer full.deinit();
+    try std.testing.expectEqual(@as(usize, rows * 2), full.sc_bytes.len);
+    try std.testing.expectEqual(@as(u8, 101), full.sc_bytes[31 * 2 + 0]);
+    try std.testing.expectEqual(@as(u8, 102), full.sc_bytes[31 * 2 + 1]);
+    try std.testing.expectEqual(@as(u8, 111), full.sc_bytes[32 * 2 + 0]);
+    try std.testing.expectEqual(@as(u8, 112), full.sc_bytes[35 * 2 + 1]);
+
+    var sliced = try extractSlicedMxfp(allocator, q, &sc, rows, cols, false, false, false, true, 32, abi.HIX2_MXFP_SCALE_UE8M0_32, 1, .{
+        .row_start = 30,
+        .row_count = 4,
+        .col_start = 32,
+        .col_count = 32,
+    });
+    defer sliced.deinit();
+    try std.testing.expectEqual(@as(u32, 4), sliced.rows);
+    try std.testing.expectEqual(@as(u32, 32), sliced.cols);
+    try std.testing.expectEqualSlices(u8, &.{ 102, 102, 112, 112 }, sliced.sc_bytes);
 }

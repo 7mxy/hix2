@@ -859,9 +859,9 @@ const LayerNvmeTable = struct {
             } else {
                 wctx.run(0, n_misses);
             }
-        } else if (n_misses >= 32) {
+        } else if (n_misses >= 4) {
             const max_workers: usize = 8;
-            const nw = @min(max_workers, n_misses / 8);
+            const nw = @min(max_workers, @max(@as(usize, 2), n_misses / 4));
             var threads: [max_workers - 1]std.Thread = undefined;
             var spawned: usize = 0;
             const chunk = (n_misses + nw - 1) / nw;

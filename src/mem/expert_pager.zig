@@ -2083,6 +2083,875 @@ pub fn buildWaveRids(
     return active_pairs;
 }
 
+pub const Ds41ExpertFormat = enum {
+    hi2v6,
+    mxfp4,
+    mxfp8,
+};
+
+pub const Ds41LayerGeom = struct {
+    slot_stride_bytes: usize,
+    total_expert_bytes: usize = 0,
+    // For MXFP4/MXFP8 fixed-stride layouts (0 for variable-size HI2 v6 blobs):
+    w1_q_bytes: usize = 0,
+    w1_sc_bytes: usize = 0,
+    w3_q_bytes: usize = 0,
+    w3_sc_bytes: usize = 0,
+    w2_q_bytes: usize = 0,
+    w2_sc_bytes: usize = 0,
+};
+
+fn ds41Align256(n: usize) usize {
+    return std.mem.alignForward(usize, n, 256);
+}
+
+fn relocateDs41Hi2V6Desc(rel: abi.Hix2Hi2V6Desc, base_va: u64) abi.Hix2Hi2V6Desc {
+    var d = rel;
+    if (d.codes_va != 0) d.codes_va += base_va;
+    if (d.tile_off_va != 0) d.tile_off_va += base_va;
+    if (d.tile_cid_va != 0) d.tile_cid_va += base_va;
+    if (d.row_scale_va != 0) d.row_scale_va += base_va;
+    if (d.blk_scale_va != 0) d.blk_scale_va += base_va;
+    return d;
+}
+
+/// 3-tier MoE Expert Pager for DeepSeek-V4.1 (`HI2 v6.x`, `MXFP4`, `MXFP8`).
+/// All routed weights are read-only, so evictions are zero-D2H clean overwrites.
+/// Host slabs reside in RAM up to `ram_budget_mb` and transparently spill overflow
+/// experts to an unlinked/exclusive scratch file when provided.
+pub const Ds41MoePager = struct {
+    pub const NONE: u32 = vpage.NONE;
+
+    pub const ExpertRec = struct {
+        tier: vpage.Tier = .none,
+        ram_buf: ?[]align(4096) u8 = null,
+        disk_off: u64 = 0,
+        bytes_len: usize = 0,
+        // HI2 v6 relative descriptors (base_va = 0) and sub-slot offsets:
+        rel_w1: abi.Hix2Hi2V6Desc = std.mem.zeroes(abi.Hix2Hi2V6Desc),
+        rel_w3: abi.Hix2Hi2V6Desc = std.mem.zeroes(abi.Hix2Hi2V6Desc),
+        rel_w2: abi.Hix2Hi2V6Desc = std.mem.zeroes(abi.Hix2Hi2V6Desc),
+        off_w1: usize = 0,
+        off_w3: usize = 0,
+        off_w2: usize = 0,
+        len_w1: usize = 0,
+        len_w3: usize = 0,
+        len_w2: usize = 0,
+    };
+
+    pub const MxfpVramLayout = struct {
+        w1_q_off: usize,
+        w1_q_stride: usize,
+        w1_sc_off: usize,
+        w1_sc_stride: usize,
+        w3_q_off: usize,
+        w3_q_stride: usize,
+        w3_sc_off: usize,
+        w3_sc_stride: usize,
+        w2_q_off: usize,
+        w2_q_stride: usize,
+        w2_sc_off: usize,
+        w2_sc_stride: usize,
+        total_bytes: usize,
+    };
+
+    pub const LayerState = struct {
+        geom: Ds41LayerGeom,
+        slots: usize,
+        pinned_slots: usize = 0,
+        vram_buf: ?hal.GpuBuf = null,
+        emu_vram: ?[]u8 = null,
+        vram_va: u64 = 0,
+        mxfp: ?MxfpVramLayout = null,
+        descs_buf: ?hal.GpuBuf = null,
+        emu_w1_descs: ?[]abi.Hix2Hi2V6Desc = null,
+        emu_w3_descs: ?[]abi.Hix2Hi2V6Desc = null,
+        emu_w2_descs: ?[]abi.Hix2Hi2V6Desc = null,
+        w1_descs_va: u64 = 0,
+        w3_descs_va: u64 = 0,
+        w2_descs_va: u64 = 0,
+        eid_to_slot: []u32,
+        slot_to_eid: []u32,
+        slot_last_used: []u64,
+        experts: []ExpertRec,
+    };
+
+    allocator: std.mem.Allocator,
+    device: ?hal.DeviceHAL,
+    dev_idx: u32 = 0,
+    format: Ds41ExpertFormat,
+    n_experts: usize,
+    layers: []LayerState,
+    ram_budget_bytes: usize,
+    ram_used_bytes: usize = 0,
+    disk_fd: ?util.common.Fd = null,
+    disk_path_z: ?[:0]u8 = null,
+    disk_cursor: u64 = 0,
+    clock: u64 = 0,
+    stage_tmp: ?[]align(4096) u8 = null,
+    sdma_stage_buf: ?hal.GpuBuf = null,
+    sdma_sig: ?hal.Signal = null,
+    sdma_segs: []hal.SdmaCopySeg = &.{},
+    sdma_cursor: usize = 0,
+    sdma_seg_len: usize = 0,
+    stats: MoeOffloadStats = .{},
+
+    pub fn computeMxfpLayout(geom: Ds41LayerGeom, slots: usize) MxfpVramLayout {
+        const s1q = ds41Align256(geom.w1_q_bytes);
+        const s1s = ds41Align256(geom.w1_sc_bytes);
+        const s3q = ds41Align256(geom.w3_q_bytes);
+        const s3s = ds41Align256(geom.w3_sc_bytes);
+        const s2q = ds41Align256(geom.w2_q_bytes);
+        const s2s = ds41Align256(geom.w2_sc_bytes);
+        var cur: usize = 0;
+        const w1_q_off = cur;
+        cur += slots * s1q;
+        const w1_sc_off = cur;
+        cur += slots * s1s;
+        const w3_q_off = cur;
+        cur += slots * s3q;
+        const w3_sc_off = cur;
+        cur += slots * s3s;
+        const w2_q_off = cur;
+        cur += slots * s2q;
+        const w2_sc_off = cur;
+        cur += slots * s2s;
+        return .{
+            .w1_q_off = w1_q_off,
+            .w1_q_stride = s1q,
+            .w1_sc_off = w1_sc_off,
+            .w1_sc_stride = s1s,
+            .w3_q_off = w3_q_off,
+            .w3_q_stride = s3q,
+            .w3_sc_off = w3_sc_off,
+            .w3_sc_stride = s3s,
+            .w2_q_off = w2_q_off,
+            .w2_q_stride = s2q,
+            .w2_sc_off = w2_sc_off,
+            .w2_sc_stride = s2s,
+            .total_bytes = ds41Align256(cur + 256),
+        };
+    }
+
+    pub fn layerPinnedCount(slots: usize, n_experts: usize, min_slots_per_layer: usize) usize {
+        if (slots >= n_experts) return slots;
+        const min_floor = @min(n_experts, @max(@as(usize, 1), min_slots_per_layer));
+        const dynamic_slots = @min(slots, @max(@as(usize, 16), min_floor * 2));
+        return slots -| dynamic_slots;
+    }
+
+    pub fn planLayerSlots(
+        allocator: std.mem.Allocator,
+        layer_geoms: []const Ds41LayerGeom,
+        n_experts: usize,
+        cfg: MoeOffloadConfig,
+    ) ![]usize {
+        if (layer_geoms.len == 0 or n_experts == 0) return error.InvalidArgs;
+        const n_layers = layer_geoms.len;
+
+        const min_floor = @min(n_experts, @max(@as(usize, 1), cfg.min_slots_per_layer));
+        const slots_per_layer = try allocator.alloc(usize, n_layers);
+        errdefer allocator.free(slots_per_layer);
+
+        if (cfg.vram_slots_per_layer > 0) {
+            const per = @min(n_experts, @max(min_floor, cfg.vram_slots_per_layer));
+            @memset(slots_per_layer, per);
+            return slots_per_layer;
+        }
+
+        var sum_pb: usize = 0;
+        for (layer_geoms) |g| sum_pb += @max(@as(usize, 256), ds41Align256(g.slot_stride_bytes));
+        const avg_pb = @max(@as(usize, 256), sum_pb / n_layers);
+        const raw_total_slots = if (cfg.vram_slots_total > 0)
+            @max(n_layers * min_floor, cfg.vram_slots_total)
+        else if (cfg.vram_budget_mb > 0) blk: {
+            const budget_b = cfg.vram_budget_mb * 1024 * 1024;
+            break :blk @max(n_layers * min_floor, budget_b / avg_pb);
+        } else n_layers * n_experts;
+
+        const bonus_budget = raw_total_slots -| (n_layers * min_floor);
+        const bonus_caps = try allocator.alloc(usize, n_layers);
+        defer allocator.free(bonus_caps);
+        const bonus_out = try allocator.alloc(usize, n_layers);
+        defer allocator.free(bonus_out);
+        const default_weights = try allocator.alloc(f32, n_layers);
+        defer allocator.free(default_weights);
+        for (0..n_layers) |l| {
+            bonus_caps[l] = n_experts - min_floor;
+            default_weights[l] = 1.0;
+        }
+        const weights = if (cfg.layer_weights) |lw| blk: {
+            if (lw.len != n_layers) return error.LengthMismatch;
+            break :blk lw;
+        } else default_weights;
+        vpage.allocateLayerSlots(bonus_budget, weights, bonus_caps, bonus_out);
+
+        if (cfg.vram_slots_total == 0 and cfg.vram_budget_mb > 0) {
+            var cur_bytes: u64 = 0;
+            for (0..n_layers) |l| {
+                cur_bytes +|= @as(u64, min_floor + bonus_out[l]) * @as(u64, ds41Align256(layer_geoms[l].slot_stride_bytes));
+            }
+            const cap_bytes: u64 = @as(u64, cfg.vram_budget_mb) * 1024 * 1024;
+            while (cur_bytes > cap_bytes) {
+                var trim_l: ?usize = null;
+                var best_score: f64 = -1.0;
+                for (0..n_layers) |l| {
+                    if (bonus_out[l] == 0) continue;
+                    const lw: f64 = if (weights[l] > 0.0) @floatCast(weights[l]) else 1.0e-6;
+                    const score = @as(f64, @floatFromInt(bonus_out[l])) / lw;
+                    if (trim_l == null or score > best_score) {
+                        trim_l = l;
+                        best_score = score;
+                    }
+                }
+                const tl = trim_l orelse break;
+                bonus_out[tl] -= 1;
+                cur_bytes -|= @as(u64, ds41Align256(layer_geoms[tl].slot_stride_bytes));
+            }
+        }
+        for (0..n_layers) |l| {
+            slots_per_layer[l] = @min(n_experts, min_floor + bonus_out[l]);
+        }
+        return slots_per_layer;
+    }
+
+    pub fn computeColdBackingBytes(
+        allocator: std.mem.Allocator,
+        layer_geoms: []const Ds41LayerGeom,
+        n_experts: usize,
+        cfg: MoeOffloadConfig,
+    ) !u64 {
+        const slots_per_layer = try planLayerSlots(allocator, layer_geoms, n_experts, cfg);
+        defer allocator.free(slots_per_layer);
+        var total: u64 = 0;
+        for (layer_geoms, 0..) |g, l| {
+            const slots = slots_per_layer[l];
+            if (slots >= n_experts) continue;
+            const pinned = layerPinnedCount(slots, n_experts, cfg.min_slots_per_layer);
+            const cold_count: u64 = @intCast(n_experts - pinned);
+            const stride: u64 = @max(@as(u64, 256), ds41Align256(g.slot_stride_bytes));
+            const layer_total: u64 = if (g.total_expert_bytes > 0)
+                @intCast(g.total_expert_bytes)
+            else
+                stride * @as(u64, n_experts);
+            const est = @min(cold_count * stride, layer_total);
+            total +|= est;
+        }
+        return total;
+    }
+
+    pub fn init(
+        allocator: std.mem.Allocator,
+        device: ?hal.DeviceHAL,
+        format: Ds41ExpertFormat,
+        layer_geoms: []const Ds41LayerGeom,
+        n_experts: usize,
+        cfg: MoeOffloadConfig,
+    ) !Ds41MoePager {
+        const slots_per_layer = try planLayerSlots(allocator, layer_geoms, n_experts, cfg);
+        defer allocator.free(slots_per_layer);
+        const n_layers = layer_geoms.len;
+
+        const layers = try allocator.alloc(LayerState, n_layers);
+        errdefer allocator.free(layers);
+        var inited: usize = 0;
+        var max_slot_stride: usize = 4096;
+        errdefer {
+            for (layers[0..inited]) |*ls| {
+                freeLayerState(allocator, device, ls);
+            }
+        }
+
+        const desc_sz = @sizeOf(abi.Hix2Hi2V6Desc);
+        for (layer_geoms, 0..) |g, l| {
+            const slots = slots_per_layer[l];
+            const stride = ds41Align256(@max(@as(usize, 256), g.slot_stride_bytes));
+            max_slot_stride = @max(max_slot_stride, stride);
+
+            var mxfp_opt: ?MxfpVramLayout = null;
+            const vram_bytes: usize = if (format == .hi2v6)
+                slots * stride
+            else blk: {
+                const ml = computeMxfpLayout(g, slots);
+                mxfp_opt = ml;
+                break :blk ml.total_bytes;
+            };
+
+            var vram_buf_opt: ?hal.GpuBuf = null;
+            var emu_vram_opt: ?[]u8 = null;
+            var vram_va: u64 = 0;
+            if (device) |dev| {
+                const vb = try dev.allocMem(cfg.dev_idx, vram_bytes, cfg.vram_kind);
+                vram_buf_opt = vb;
+                vram_va = vb.va;
+            } else {
+                const eb = try allocator.alloc(u8, vram_bytes);
+                @memset(eb, 0);
+                emu_vram_opt = eb;
+                vram_va = @intFromPtr(eb.ptr);
+            }
+            errdefer {
+                if (vram_buf_opt) |vb| device.?.freeMem(vb);
+                if (emu_vram_opt) |eb| allocator.free(eb);
+            }
+
+            var descs_buf_opt: ?hal.GpuBuf = null;
+            var emu_w1_d: ?[]abi.Hix2Hi2V6Desc = null;
+            var emu_w3_d: ?[]abi.Hix2Hi2V6Desc = null;
+            var emu_w2_d: ?[]abi.Hix2Hi2V6Desc = null;
+            var w1_dva: u64 = 0;
+            var w3_dva: u64 = 0;
+            var w2_dva: u64 = 0;
+            if (format == .hi2v6) {
+                const one_tbl = ds41Align256(n_experts * desc_sz);
+                if (device) |dev| {
+                    const db = try dev.allocMem(cfg.dev_idx, 3 * one_tbl, .host_pinned);
+                    descs_buf_opt = db;
+                    w1_dva = db.va;
+                    w3_dva = db.va + one_tbl;
+                    w2_dva = db.va + 2 * one_tbl;
+                } else {
+                    emu_w1_d = try allocator.alloc(abi.Hix2Hi2V6Desc, n_experts);
+                    errdefer allocator.free(emu_w1_d.?);
+                    emu_w3_d = try allocator.alloc(abi.Hix2Hi2V6Desc, n_experts);
+                    errdefer allocator.free(emu_w3_d.?);
+                    emu_w2_d = try allocator.alloc(abi.Hix2Hi2V6Desc, n_experts);
+                    w1_dva = @intFromPtr(emu_w1_d.?.ptr);
+                    w3_dva = @intFromPtr(emu_w3_d.?.ptr);
+                    w2_dva = @intFromPtr(emu_w2_d.?.ptr);
+                }
+            }
+            errdefer {
+                if (descs_buf_opt) |db| device.?.freeMem(db);
+                if (emu_w1_d) |d| allocator.free(d);
+                if (emu_w3_d) |d| allocator.free(d);
+                if (emu_w2_d) |d| allocator.free(d);
+            }
+
+            const e2s = try allocator.alloc(u32, n_experts);
+            errdefer allocator.free(e2s);
+            @memset(e2s, NONE);
+            const s2e = try allocator.alloc(u32, slots);
+            errdefer allocator.free(s2e);
+            @memset(s2e, NONE);
+            const slu = try allocator.alloc(u64, slots);
+            errdefer allocator.free(slu);
+            @memset(slu, 0);
+            const exps = try allocator.alloc(ExpertRec, n_experts);
+            @memset(exps, .{});
+
+            const pinned_slots = layerPinnedCount(slots, n_experts, cfg.min_slots_per_layer);
+            layers[l] = .{
+                .geom = .{
+                    .slot_stride_bytes = stride,
+                    .total_expert_bytes = if (g.total_expert_bytes > 0) g.total_expert_bytes else n_experts * stride,
+                    .w1_q_bytes = g.w1_q_bytes,
+                    .w1_sc_bytes = g.w1_sc_bytes,
+                    .w3_q_bytes = g.w3_q_bytes,
+                    .w3_sc_bytes = g.w3_sc_bytes,
+                    .w2_q_bytes = g.w2_q_bytes,
+                    .w2_sc_bytes = g.w2_sc_bytes,
+                },
+                .slots = slots,
+                .pinned_slots = pinned_slots,
+                .vram_buf = vram_buf_opt,
+                .emu_vram = emu_vram_opt,
+                .vram_va = vram_va,
+                .mxfp = mxfp_opt,
+                .descs_buf = descs_buf_opt,
+                .emu_w1_descs = emu_w1_d,
+                .emu_w3_descs = emu_w3_d,
+                .emu_w2_descs = emu_w2_d,
+                .w1_descs_va = w1_dva,
+                .w3_descs_va = w3_dva,
+                .w2_descs_va = w2_dva,
+                .eid_to_slot = e2s,
+                .slot_to_eid = s2e,
+                .slot_last_used = slu,
+                .experts = exps,
+            };
+            inited += 1;
+        }
+
+        const stage_tmp = try allocator.alignedAlloc(u8, .fromByteUnits(4096), std.mem.alignForward(usize, max_slot_stride, 4096));
+        errdefer allocator.free(stage_tmp);
+
+        const sdma_batch_bytes: usize = 32 * 1024 * 1024;
+        const sdma_max_segs: usize = 2048;
+        var sdma_stage_buf: ?hal.GpuBuf = null;
+        var sdma_sig: ?hal.Signal = null;
+        var sdma_segs: []hal.SdmaCopySeg = &.{};
+        errdefer {
+            if (sdma_segs.len > 0) allocator.free(sdma_segs);
+            if (sdma_sig) |sig| device.?.freeSignal(cfg.dev_idx, sig);
+            if (sdma_stage_buf) |sb| device.?.freeMem(sb);
+        }
+        if (device) |dev| {
+            if (dev.sdmaSupported(cfg.dev_idx, .bulk)) {
+                if (dev.allocMem(cfg.dev_idx, sdma_batch_bytes, .host_pinned)) |sb| {
+                    if (sb.host_ptr != null) {
+                        if (dev.allocSignal(cfg.dev_idx)) |sig| {
+                            sdma_stage_buf = sb;
+                            sdma_sig = sig;
+                            sdma_segs = try allocator.alloc(hal.SdmaCopySeg, sdma_max_segs);
+                        } else |_| {
+                            dev.freeMem(sb);
+                        }
+                    } else {
+                        dev.freeMem(sb);
+                    }
+                } else |_| {}
+            }
+        }
+
+        const ram_budget_bytes: usize = if (cfg.ram_budget_mb > 0)
+            cfg.ram_budget_mb * 1024 * 1024
+        else
+            std.math.maxInt(usize);
+
+        var disk_fd: ?util.common.Fd = null;
+        var disk_path_z: ?[:0]u8 = null;
+        if (cfg.disk_path) |dp| {
+            const p_z = try allocator.allocSentinel(u8, dp.len, 0);
+            errdefer allocator.free(p_z);
+            @memcpy(p_z, dp);
+            const opened = try vpage.openDirectOrBuffered(p_z.ptr);
+            disk_fd = opened.fd;
+            disk_path_z = p_z;
+        }
+
+        return .{
+            .allocator = allocator,
+            .device = device,
+            .dev_idx = cfg.dev_idx,
+            .format = format,
+            .n_experts = n_experts,
+            .layers = layers,
+            .ram_budget_bytes = ram_budget_bytes,
+            .disk_fd = disk_fd,
+            .disk_path_z = disk_path_z,
+            .stage_tmp = stage_tmp,
+            .sdma_stage_buf = sdma_stage_buf,
+            .sdma_sig = sdma_sig,
+            .sdma_segs = sdma_segs,
+        };
+    }
+
+    fn freeLayerState(allocator: std.mem.Allocator, device: ?hal.DeviceHAL, ls: *LayerState) void {
+        for (ls.experts) |ex| {
+            if (ex.ram_buf) |rb| allocator.free(rb);
+        }
+        allocator.free(ls.experts);
+        allocator.free(ls.slot_last_used);
+        allocator.free(ls.slot_to_eid);
+        allocator.free(ls.eid_to_slot);
+        if (ls.descs_buf) |db| {
+            if (device) |dev| dev.freeMem(db);
+        }
+        if (ls.emu_w1_descs) |d| allocator.free(d);
+        if (ls.emu_w3_descs) |d| allocator.free(d);
+        if (ls.emu_w2_descs) |d| allocator.free(d);
+        if (ls.vram_buf) |vb| {
+            if (device) |dev| dev.freeMem(vb);
+        }
+        if (ls.emu_vram) |eb| allocator.free(eb);
+    }
+
+    pub fn deinit(self: *Ds41MoePager) void {
+        if (self.sdma_segs.len > 0) self.allocator.free(self.sdma_segs);
+        if (self.sdma_sig) |sig| self.device.?.freeSignal(self.dev_idx, sig);
+        if (self.sdma_stage_buf) |sb| self.device.?.freeMem(sb);
+        if (self.stage_tmp) |tmp| self.allocator.free(tmp);
+        for (self.layers) |*ls| freeLayerState(self.allocator, self.device, ls);
+        self.allocator.free(self.layers);
+        if (self.disk_fd) |fd| util.common.closeFd(fd);
+        if (self.disk_path_z) |pz| {
+            util.common.unlinkZ(pz.ptr);
+            self.allocator.free(pz);
+        }
+    }
+
+    pub fn layerVramSlots(self: *const Ds41MoePager, l: usize) usize {
+        return self.layers[l].slots;
+    }
+
+    pub fn layerDynamicSlots(self: *const Ds41MoePager, l: usize) usize {
+        const ls = &self.layers[l];
+        return if (ls.slots >= self.n_experts) ls.slots else (ls.slots - ls.pinned_slots);
+    }
+
+    pub fn isExpertPinned(self: *const Ds41MoePager, l: usize, eid: u32) bool {
+        return @as(usize, eid) < self.layers[l].pinned_slots;
+    }
+
+    pub fn expertVramSlot(self: *const Ds41MoePager, l: usize, eid: u32) ?u32 {
+        if (eid >= self.n_experts) return null;
+        const s = self.layers[l].eid_to_slot[eid];
+        return if (s == NONE) null else s;
+    }
+
+    pub fn totalVramBytes(self: *const Ds41MoePager) u64 {
+        var tot: u64 = 0;
+        for (self.layers) |*ls| {
+            if (ls.vram_buf) |vb| tot += vb.size;
+            if (ls.emu_vram) |eb| tot += eb.len;
+            if (ls.descs_buf) |db| tot += db.size;
+        }
+        return tot;
+    }
+
+    fn flushSdmaBatch(self: *Ds41MoePager) !void {
+        if (self.sdma_seg_len == 0) return;
+        const dev = self.device.?;
+        const sig = &(self.sdma_sig.?);
+        if (comptime @import("builtin").cpu.arch == .x86_64) {
+            asm volatile ("mfence" ::: .{ .memory = true });
+        } else if (comptime @import("builtin").cpu.arch == .aarch64) {
+            asm volatile ("dmb sy" ::: .{ .memory = true });
+        }
+        try dev.submitSdmaCopyList(
+            self.dev_idx,
+            self.sdma_segs[0..self.sdma_seg_len],
+            &.{},
+            sig,
+            .{ .lane = .bulk, .yield_on_gate = true },
+        );
+        dev.waitSignal(.{ .dev_idx = self.dev_idx, .idx = std.math.maxInt(usize) }, sig, 10_000_000_000) catch |err| {
+            self.sdma_cursor = 0;
+            self.sdma_seg_len = 0;
+            return err;
+        };
+        self.sdma_cursor = 0;
+        self.sdma_seg_len = 0;
+    }
+
+    fn queueSdmaSeg(self: *Ds41MoePager, dst_va: u64, src: []const u8) !void {
+        if (src.len == 0) return;
+        const sb = self.sdma_stage_buf.?;
+        const hp = sb.host_ptr.?;
+        if (self.sdma_cursor + src.len > sb.size or self.sdma_seg_len >= self.sdma_segs.len) {
+            try self.flushSdmaBatch();
+        }
+        const off = self.sdma_cursor;
+        @memcpy(hp[off .. off + src.len], src);
+        self.sdma_segs[self.sdma_seg_len] = .{
+            .dst_va = dst_va,
+            .src_va = sb.va + off,
+            .nbytes = @intCast(src.len),
+        };
+        self.sdma_seg_len += 1;
+        self.sdma_cursor = off + src.len;
+    }
+
+    fn copyToVram(self: *Ds41MoePager, ls: *LayerState, dst_off: usize, src: []const u8) !void {
+        if (src.len == 0) return;
+        if (self.device) |dev| {
+            try dev.copyH2D(ls.vram_buf.?, dst_off, src);
+        } else {
+            @memcpy(ls.emu_vram.?[dst_off .. dst_off + src.len], src);
+        }
+    }
+
+    fn writeHi2DescsForExpert(
+        self: *Ds41MoePager,
+        ls: *LayerState,
+        eid: usize,
+        slot_va: u64,
+        last_write: *?LastDescWrite,
+    ) !void {
+        const ex = &ls.experts[eid];
+        const d1 = relocateDs41Hi2V6Desc(ex.rel_w1, slot_va + ex.off_w1);
+        const d3 = relocateDs41Hi2V6Desc(ex.rel_w3, slot_va + ex.off_w3);
+        const d2 = relocateDs41Hi2V6Desc(ex.rel_w2, slot_va + ex.off_w2);
+        const one_tbl = ds41Align256(self.n_experts * @sizeOf(abi.Hix2Hi2V6Desc));
+        const off_in_tbl = eid * @sizeOf(abi.Hix2Hi2V6Desc);
+        if (self.device) |dev| {
+            const db = ls.descs_buf.?;
+            try writeDescTable(dev, db, off_in_tbl, std.mem.asBytes(&d1), last_write);
+            try writeDescTable(dev, db, one_tbl + off_in_tbl, std.mem.asBytes(&d3), last_write);
+            try writeDescTable(dev, db, 2 * one_tbl + off_in_tbl, std.mem.asBytes(&d2), last_write);
+        } else {
+            ls.emu_w1_descs.?[eid] = d1;
+            ls.emu_w3_descs.?[eid] = d3;
+            ls.emu_w2_descs.?[eid] = d2;
+        }
+    }
+
+    fn storeBacking(self: *Ds41MoePager, ls: *LayerState, eid: usize, packed_bytes: []const u8) !void {
+        var ex = &ls.experts[eid];
+        ex.bytes_len = packed_bytes.len;
+        const can_ram = (self.ram_used_bytes + packed_bytes.len <= self.ram_budget_bytes);
+        if (can_ram or self.disk_fd == null) {
+            if (!can_ram and self.disk_fd == null) return error.OutOfHostRam;
+            const rb = try self.allocator.alignedAlloc(u8, .fromByteUnits(4096), std.mem.alignForward(usize, packed_bytes.len, 4096));
+            @memcpy(rb[0..packed_bytes.len], packed_bytes);
+            if (rb.len > packed_bytes.len) @memset(rb[packed_bytes.len..], 0);
+            ex.tier = .ram;
+            ex.ram_buf = rb;
+            self.ram_used_bytes += packed_bytes.len;
+        } else {
+            const fd = self.disk_fd.?;
+            const off = self.disk_cursor;
+            const aligned_len = vpage.alignDiskSize(packed_bytes.len);
+            const tmp = self.stage_tmp.?;
+            if (aligned_len > tmp.len) return error.LengthMismatch;
+            if (@intFromPtr(packed_bytes.ptr) != @intFromPtr(tmp.ptr)) {
+                @memcpy(tmp[0..packed_bytes.len], packed_bytes);
+            }
+            if (aligned_len > packed_bytes.len) @memset(tmp[packed_bytes.len..aligned_len], 0);
+            try vpage.pwriteExactFd(fd, tmp[0..aligned_len], off);
+            self.disk_cursor += aligned_len;
+            ex.tier = .disk;
+            ex.disk_off = off;
+        }
+    }
+
+    pub fn stageHi2Expert(
+        self: *Ds41MoePager,
+        l: usize,
+        eid: usize,
+        w1_blob: []const u8,
+        w3_blob: []const u8,
+        w2_blob: []const u8,
+        rel_w1: abi.Hix2Hi2V6Desc,
+        rel_w3: abi.Hix2Hi2V6Desc,
+        rel_w2: abi.Hix2Hi2V6Desc,
+    ) !void {
+        if (self.format != .hi2v6) return error.UnsupportedQuantMethod;
+        const ls = &self.layers[l];
+        const off1: usize = 0;
+        const off3: usize = ds41Align256(w1_blob.len);
+        const off2: usize = off3 + ds41Align256(w3_blob.len);
+        const total = off2 + ds41Align256(w2_blob.len);
+        if (total > ls.geom.slot_stride_bytes) return error.LengthMismatch;
+
+        const tmp = self.stage_tmp.?[0..total];
+        @memset(tmp, 0);
+        @memcpy(tmp[off1 .. off1 + w1_blob.len], w1_blob);
+        @memcpy(tmp[off3 .. off3 + w3_blob.len], w3_blob);
+        @memcpy(tmp[off2 .. off2 + w2_blob.len], w2_blob);
+
+        ls.experts[eid].rel_w1 = rel_w1;
+        ls.experts[eid].rel_w3 = rel_w3;
+        ls.experts[eid].rel_w2 = rel_w2;
+        ls.experts[eid].off_w1 = off1;
+        ls.experts[eid].off_w3 = off3;
+        ls.experts[eid].off_w2 = off2;
+        ls.experts[eid].len_w1 = w1_blob.len;
+        ls.experts[eid].len_w3 = w3_blob.len;
+        ls.experts[eid].len_w2 = w2_blob.len;
+
+        const need_backing = (ls.slots < self.n_experts) and (eid >= ls.pinned_slots);
+        if (need_backing) {
+            try self.storeBacking(ls, eid, tmp);
+        }
+        if (eid < ls.slots) {
+            const slot: u32 = @intCast(eid);
+            const slot_off = eid * ls.geom.slot_stride_bytes;
+            try self.copyToVram(ls, slot_off, tmp);
+            ls.eid_to_slot[eid] = slot;
+            ls.slot_to_eid[eid] = slot;
+            ls.slot_last_used[eid] = 1;
+            var lw: ?LastDescWrite = null;
+            try self.writeHi2DescsForExpert(ls, eid, ls.vram_va + slot_off, &lw);
+            try flushDescBar(self.device, lw);
+        }
+    }
+
+    pub fn stageMxfpExpert(
+        self: *Ds41MoePager,
+        l: usize,
+        eid: usize,
+        w1_q: []const u8,
+        w1_sc: []const u8,
+        w3_q: []const u8,
+        w3_sc: []const u8,
+        w2_q: []const u8,
+        w2_sc: []const u8,
+    ) !void {
+        if (self.format == .hi2v6) return error.UnsupportedQuantMethod;
+        const ls = &self.layers[l];
+        const ml = ls.mxfp.?;
+        if (w1_q.len != ls.geom.w1_q_bytes or w1_sc.len != ls.geom.w1_sc_bytes or
+            w3_q.len != ls.geom.w3_q_bytes or w3_sc.len != ls.geom.w3_sc_bytes or
+            w2_q.len != ls.geom.w2_q_bytes or w2_sc.len != ls.geom.w2_sc_bytes)
+        {
+            return error.LengthMismatch;
+        }
+        const total = w1_q.len + w1_sc.len + w3_q.len + w3_sc.len + w2_q.len + w2_sc.len;
+        const need_backing = (ls.slots < self.n_experts) and (eid >= ls.pinned_slots);
+        if (need_backing) {
+            const tmp = self.stage_tmp.?[0..total];
+            var cur: usize = 0;
+            for ([_][]const u8{ w1_q, w1_sc, w3_q, w3_sc, w2_q, w2_sc }) |part| {
+                @memcpy(tmp[cur .. cur + part.len], part);
+                cur += part.len;
+            }
+            try self.storeBacking(ls, eid, tmp);
+        }
+        if (eid < ls.slots) {
+            const slot: u32 = @intCast(eid);
+            try self.copyToVram(ls, ml.w1_q_off + eid * ml.w1_q_stride, w1_q);
+            try self.copyToVram(ls, ml.w1_sc_off + eid * ml.w1_sc_stride, w1_sc);
+            try self.copyToVram(ls, ml.w3_q_off + eid * ml.w3_q_stride, w3_q);
+            try self.copyToVram(ls, ml.w3_sc_off + eid * ml.w3_sc_stride, w3_sc);
+            try self.copyToVram(ls, ml.w2_q_off + eid * ml.w2_q_stride, w2_q);
+            try self.copyToVram(ls, ml.w2_sc_off + eid * ml.w2_sc_stride, w2_sc);
+            ls.eid_to_slot[eid] = slot;
+            ls.slot_to_eid[eid] = slot;
+            ls.slot_last_used[eid] = 1;
+        }
+    }
+
+    pub fn prepareLayerExperts(self: *Ds41MoePager, l: usize, wave_eids: []const u32) !void {
+        const ls = &self.layers[l];
+        if (wave_eids.len > ls.slots) return error.TooManyExpertsInWave;
+        self.clock +%= 1;
+        const clk = self.clock;
+
+        for (wave_eids) |eid| {
+            if (eid >= self.n_experts) return error.InvalidExpertId;
+            const s = ls.eid_to_slot[eid];
+            if (s != NONE) {
+                ls.slot_last_used[s] = clk;
+                self.stats.hits_vram += 1;
+            }
+        }
+
+        self.sdma_cursor = 0;
+        self.sdma_seg_len = 0;
+        const can_sdma_batch = (self.device != null and self.sdma_stage_buf != null and self.sdma_sig != null);
+        const RollbackRec = struct {
+            eid: u32,
+            slot: usize,
+        };
+        var rollbacks: std.ArrayListUnmanaged(RollbackRec) = .empty;
+        defer rollbacks.deinit(self.allocator);
+        try rollbacks.ensureTotalCapacity(self.allocator, wave_eids.len);
+        var committed = false;
+        errdefer {
+            self.sdma_cursor = 0;
+            self.sdma_seg_len = 0;
+            if (!committed) {
+                var ri = rollbacks.items.len;
+                while (ri > 0) {
+                    ri -= 1;
+                    const rb = rollbacks.items[ri];
+                    ls.eid_to_slot[rb.eid] = NONE;
+                    ls.slot_to_eid[rb.slot] = NONE;
+                    ls.slot_last_used[rb.slot] = 0;
+                }
+            }
+        }
+
+        var last_write: ?LastDescWrite = null;
+        for (wave_eids) |eid| {
+            if (ls.eid_to_slot[eid] != NONE) continue;
+            self.stats.demand_misses += 1;
+
+            // Find victim slot not holding any expert in wave_eids with smallest LRU clock.
+            // Permanently pinned slots [0..pinned_slots) are never evicted.
+            var victim_slot: ?usize = null;
+            var best_lru: u64 = std.math.maxInt(u64);
+            for (ls.pinned_slots..ls.slots) |si| {
+                const occ = ls.slot_to_eid[si];
+                if (occ != NONE and containsU32(wave_eids, occ)) continue;
+                if (occ == NONE) {
+                    victim_slot = si;
+                    break;
+                }
+                if (ls.slot_last_used[si] < best_lru) {
+                    best_lru = ls.slot_last_used[si];
+                    victim_slot = si;
+                }
+            }
+            const vs = victim_slot orelse return error.NoAvailableVramSlot;
+            const prev_eid = ls.slot_to_eid[vs];
+            const evicted_prev = (prev_eid != NONE);
+
+            const ex = &ls.experts[eid];
+            const src_slice: []const u8 = switch (ex.tier) {
+                .ram => ex.ram_buf.?[0..ex.bytes_len],
+                .disk => blk: {
+                    const aligned_len = vpage.alignDiskSize(ex.bytes_len);
+                    const dst = self.stage_tmp.?[0..aligned_len];
+                    try vpage.preadExactFd(self.disk_fd.?, dst, ex.disk_off);
+                    self.stats.bytes_disk_read += aligned_len;
+                    break :blk dst[0..ex.bytes_len];
+                },
+                else => return error.MissingHostExpertBacking,
+            };
+
+            if (evicted_prev) {
+                ls.eid_to_slot[prev_eid] = NONE;
+                self.stats.evictions_clean += 1;
+            }
+            ls.slot_to_eid[vs] = NONE;
+            rollbacks.appendAssumeCapacity(.{
+                .eid = eid,
+                .slot = vs,
+            });
+
+            const batch_expert = can_sdma_batch and src_slice.len <= self.sdma_stage_buf.?.size;
+            if (self.format == .hi2v6) {
+                const slot_off = vs * ls.geom.slot_stride_bytes;
+                if (batch_expert) {
+                    try self.queueSdmaSeg(ls.vram_va + slot_off, src_slice);
+                } else {
+                    try self.flushSdmaBatch();
+                    try self.copyToVram(ls, slot_off, src_slice);
+                }
+                self.stats.misses_h2d += 1;
+                self.stats.bytes_h2d += src_slice.len;
+                try self.writeHi2DescsForExpert(ls, eid, ls.vram_va + slot_off, &last_write);
+            } else {
+                const ml = ls.mxfp.?;
+                var cur: usize = 0;
+                const w1q = src_slice[cur .. cur + ls.geom.w1_q_bytes];
+                cur += ls.geom.w1_q_bytes;
+                const w1s = src_slice[cur .. cur + ls.geom.w1_sc_bytes];
+                cur += ls.geom.w1_sc_bytes;
+                const w3q = src_slice[cur .. cur + ls.geom.w3_q_bytes];
+                cur += ls.geom.w3_q_bytes;
+                const w3s = src_slice[cur .. cur + ls.geom.w3_sc_bytes];
+                cur += ls.geom.w3_sc_bytes;
+                const w2q = src_slice[cur .. cur + ls.geom.w2_q_bytes];
+                cur += ls.geom.w2_q_bytes;
+                const w2s = src_slice[cur .. cur + ls.geom.w2_sc_bytes];
+
+                if (batch_expert) {
+                    if (self.sdma_cursor + src_slice.len > self.sdma_stage_buf.?.size or self.sdma_seg_len + 6 > self.sdma_segs.len) {
+                        try self.flushSdmaBatch();
+                    }
+                    try self.queueSdmaSeg(ls.vram_va + ml.w1_q_off + vs * ml.w1_q_stride, w1q);
+                    try self.queueSdmaSeg(ls.vram_va + ml.w1_sc_off + vs * ml.w1_sc_stride, w1s);
+                    try self.queueSdmaSeg(ls.vram_va + ml.w3_q_off + vs * ml.w3_q_stride, w3q);
+                    try self.queueSdmaSeg(ls.vram_va + ml.w3_sc_off + vs * ml.w3_sc_stride, w3s);
+                    try self.queueSdmaSeg(ls.vram_va + ml.w2_q_off + vs * ml.w2_q_stride, w2q);
+                    try self.queueSdmaSeg(ls.vram_va + ml.w2_sc_off + vs * ml.w2_sc_stride, w2s);
+                } else {
+                    try self.flushSdmaBatch();
+                    try self.copyToVram(ls, ml.w1_q_off + vs * ml.w1_q_stride, w1q);
+                    try self.copyToVram(ls, ml.w1_sc_off + vs * ml.w1_sc_stride, w1s);
+                    try self.copyToVram(ls, ml.w3_q_off + vs * ml.w3_q_stride, w3q);
+                    try self.copyToVram(ls, ml.w3_sc_off + vs * ml.w3_sc_stride, w3s);
+                    try self.copyToVram(ls, ml.w2_q_off + vs * ml.w2_q_stride, w2q);
+                    try self.copyToVram(ls, ml.w2_sc_off + vs * ml.w2_sc_stride, w2s);
+                }
+                self.stats.misses_h2d += 1;
+                self.stats.bytes_h2d += src_slice.len;
+            }
+
+            ls.eid_to_slot[eid] = @intCast(vs);
+            ls.slot_to_eid[vs] = eid;
+            ls.slot_last_used[vs] = clk;
+        }
+        try self.flushSdmaBatch();
+        try flushDescBar(self.device, last_write);
+        committed = true;
+    }
+};
+
 fn buildTestBlob(
     allocator: std.mem.Allocator,
     n_exp: usize,
@@ -3309,4 +4178,202 @@ test "planResidentFirstWaves filters EP rank local expert IDs" {
     try std.testing.expectEqualSlices(u32, &.{
         abi.HIX2_MOE_SKIP_EID, 1, abi.HIX2_MOE_SKIP_EID, 3, abi.HIX2_MOE_SKIP_EID, 3, abi.HIX2_MOE_SKIP_EID,
     }, &wave);
+}
+
+test "Ds41MoePager stages HI2v6 + MXFP4 experts, relocalizes descs, and spills to disk" {
+    const allocator = std.testing.allocator;
+
+    // 1. HI2 v6 descriptor relocation + RAM -> VRAM LRU eviction
+    {
+        const geoms = [_]Ds41LayerGeom{.{ .slot_stride_bytes = 2048 }};
+        var pager = try Ds41MoePager.init(allocator, null, .hi2v6, &geoms, 4, .{
+            .vram_slots_per_layer = 2,
+            .min_slots_per_layer = 2,
+        });
+        defer pager.deinit();
+
+        const b1: [256]u8 = @splat(0x11);
+        const b3: [256]u8 = @splat(0x33);
+        const b2: [256]u8 = @splat(0x22);
+        for (0..4) |e| {
+            var d = std.mem.zeroes(abi.Hix2Hi2V6Desc);
+            d.r_total = @intCast(32 + e);
+            d.k_cols = 64;
+            d.codes_va = 64;
+            d.blk_scale_va = 128;
+            try pager.stageHi2Expert(0, e, &b1, &b3, &b2, d, d, d);
+        }
+        try std.testing.expectEqual(@as(?u32, 0), pager.expertVramSlot(0, 0));
+        try std.testing.expectEqual(@as(?u32, 1), pager.expertVramSlot(0, 1));
+        try std.testing.expectEqual(@as(?u32, null), pager.expertVramSlot(0, 2));
+
+        try pager.prepareLayerExperts(0, &.{ 2, 3 });
+        const slot2 = pager.expertVramSlot(0, 2).?;
+        const slot3 = pager.expertVramSlot(0, 3).?;
+        try std.testing.expect(slot2 != slot3);
+        try std.testing.expectEqual(@as(?u32, null), pager.expertVramSlot(0, 0));
+        const ls = &pager.layers[0];
+        const expected_va2 = ls.vram_va + @as(u64, slot2) * ls.geom.slot_stride_bytes;
+        try std.testing.expectEqual(expected_va2 + 64, ls.emu_w1_descs.?[2].codes_va);
+        try std.testing.expectEqual(expected_va2 + 128, ls.emu_w1_descs.?[2].blk_scale_va);
+        try std.testing.expectEqual(@as(u32, 34), ls.emu_w1_descs.?[2].r_total);
+    }
+
+    // 2. MXFP4 6-region staging + tight RAM budget -> temp disk spill + reload
+    {
+        const tmp_dir = try util.common.createPrivateTmpDir(allocator, "/tmp/hix2_ds41_pager_ut");
+        defer {
+            const dz = allocator.allocSentinel(u8, tmp_dir.len, 0) catch null;
+            if (dz) |d| {
+                @memcpy(d, tmp_dir);
+                util.common.rmdirZ(d.ptr);
+                allocator.free(d);
+            }
+            allocator.free(tmp_dir);
+        }
+        const disk_path = try std.fmt.allocPrint(allocator, "{s}/ds41_spill.bin", .{tmp_dir});
+        defer allocator.free(disk_path);
+
+        const geoms = [_]Ds41LayerGeom{.{
+            .slot_stride_bytes = 4096,
+            .w1_q_bytes = 512,
+            .w1_sc_bytes = 32,
+            .w3_q_bytes = 512,
+            .w3_sc_bytes = 32,
+            .w2_q_bytes = 512,
+            .w2_sc_bytes = 32,
+        }};
+        var pager = try Ds41MoePager.init(allocator, null, .mxfp4, &geoms, 4, .{
+            .vram_slots_per_layer = 2,
+            .min_slots_per_layer = 2,
+            .ram_budget_mb = 1,
+            .disk_path = disk_path,
+        });
+        defer pager.deinit();
+        // Tighten RAM budget below 2 experts so experts 1..3 spill to disk_fd.
+        pager.ram_budget_bytes = 3072;
+
+        for (0..4) |e| {
+            const q1: [512]u8 = @splat(@intCast(0xA0 + e));
+            const s1: [32]u8 = @splat(@intCast(0x10 + e));
+            const q3: [512]u8 = @splat(@intCast(0xB0 + e));
+            const s3: [32]u8 = @splat(@intCast(0x20 + e));
+            const q2: [512]u8 = @splat(@intCast(0xC0 + e));
+            const s2: [32]u8 = @splat(@intCast(0x30 + e));
+            try pager.stageMxfpExpert(0, e, &q1, &s1, &q3, &s3, &q2, &s2);
+        }
+        try std.testing.expectEqual(vpage.Tier.ram, pager.layers[0].experts[0].tier);
+        try std.testing.expectEqual(vpage.Tier.disk, pager.layers[0].experts[3].tier);
+
+        try pager.prepareLayerExperts(0, &.{ 2, 3 });
+        const slot3 = pager.expertVramSlot(0, 3).?;
+        const mxfp = pager.layers[0].mxfp.?;
+        const emu = pager.layers[0].emu_vram.?;
+        const q1_off = mxfp.w1_q_off + @as(usize, slot3) * mxfp.w1_q_stride;
+        const s2_off = mxfp.w2_sc_off + @as(usize, slot3) * mxfp.w2_sc_stride;
+        try std.testing.expectEqual(@as(u8, 0xA3), emu[q1_off]);
+        try std.testing.expectEqual(@as(u8, 0x33), emu[s2_off]);
+        const st = pager.stats;
+        try std.testing.expect(st.misses_h2d >= 2);
+        try std.testing.expect(st.bytes_disk_read > 0);
+    }
+}
+
+test "Ds41MoePager non-inclusive pinned VRAM keeps pinned slots unbacked and un-evictable" {
+    const allocator = std.testing.allocator;
+    const geoms = [_]Ds41LayerGeom{.{
+        .slot_stride_bytes = 2048,
+        .total_expert_bytes = 32 * 768,
+    }};
+    var pager = try Ds41MoePager.init(allocator, null, .hi2v6, &geoms, 32, .{
+        .vram_slots_per_layer = 24,
+        .min_slots_per_layer = 2,
+    });
+    defer pager.deinit();
+
+    // dynamic_slots = max(16, 2*2) = 16 -> pinned_slots = 24 - 16 = 8.
+    try std.testing.expectEqual(@as(usize, 8), pager.layers[0].pinned_slots);
+    try std.testing.expectEqual(@as(usize, 16), pager.layerDynamicSlots(0));
+
+    const b1: [256]u8 = @splat(0x11);
+    const b3: [256]u8 = @splat(0x33);
+    const b2: [256]u8 = @splat(0x22);
+    for (0..32) |e| {
+        const d = std.mem.zeroes(abi.Hix2Hi2V6Desc);
+        try pager.stageHi2Expert(0, e, &b1, &b3, &b2, d, d, d);
+    }
+
+    // Only unpinned experts [8..32) (24 of 32) consume host RAM backing!
+    try std.testing.expectEqual(@as(usize, 24 * 768), pager.ram_used_bytes);
+    for (0..8) |pe| {
+        try std.testing.expectEqual(vpage.Tier.none, pager.layers[0].experts[pe].tier);
+        try std.testing.expectEqual(@as(?u32, @intCast(pe)), pager.expertVramSlot(0, @intCast(pe)));
+    }
+    for (8..32) |ue| {
+        try std.testing.expectEqual(vpage.Tier.ram, pager.layers[0].experts[ue].tier);
+    }
+
+    // Cycling through unpinned experts must never evict any pinned slot 0..7.
+    try pager.prepareLayerExperts(0, &.{ 24, 25, 26, 27, 28, 29, 30, 31 });
+    for (0..8) |pe| {
+        try std.testing.expectEqual(@as(?u32, @intCast(pe)), pager.expertVramSlot(0, @intCast(pe)));
+    }
+    for (24..32) |ue| {
+        const sl = pager.expertVramSlot(0, @intCast(ue)).?;
+        try std.testing.expect(sl >= 8 and sl < 24);
+    }
+
+    // Cold backing estimator matches pinned partition savings.
+    const cold_est = try Ds41MoePager.computeColdBackingBytes(allocator, &geoms, 32, .{
+        .vram_slots_per_layer = 24,
+        .min_slots_per_layer = 2,
+    });
+    try std.testing.expect(cold_est < 32 * 2048);
+    try std.testing.expect(cold_est >= 24 * 768);
+}
+
+test "Ds41MoePager batches missing MXFP experts into single SDMA copy list" {
+    const allocator = std.testing.allocator;
+    var mock = TestMockEpHal{ .allocator = allocator, .sdma_ok = true };
+    defer mock.deinit();
+    const dev = hal.DeviceHAL{ .ctx = @ptrCast(&mock), .vtable = &TestMockEpHal.vtable };
+
+    const geoms = [_]Ds41LayerGeom{.{
+        .slot_stride_bytes = 256,
+        .w1_q_bytes = 64,
+        .w1_sc_bytes = 16,
+        .w3_q_bytes = 64,
+        .w3_sc_bytes = 16,
+        .w2_q_bytes = 64,
+        .w2_sc_bytes = 16,
+    }};
+    var pager = try Ds41MoePager.init(allocator, dev, .mxfp4, &geoms, 6, .{
+        .vram_slots_per_layer = 3,
+        .min_slots_per_layer = 1,
+    });
+    defer pager.deinit();
+
+    var exp_bufs: [6][64]u8 = undefined;
+    var sc_bufs: [6][16]u8 = undefined;
+    for (0..6) |e| {
+        @memset(&exp_bufs[e], @intCast(0x20 + e));
+        @memset(&sc_bufs[e], @intCast(0x80 + e));
+        try pager.stageMxfpExpert(0, e, &exp_bufs[e], &sc_bufs[e], &exp_bufs[e], &sc_bufs[e], &exp_bufs[e], &sc_bufs[e]);
+    }
+    try std.testing.expectEqual(@as(usize, 0), mock.sdma_calls);
+
+    // Prepare 3 cold experts in one wave -> should emit 1 batched SDMA submission for all 18 segments.
+    try pager.prepareLayerExperts(0, &.{ 3, 4, 5 });
+    try std.testing.expectEqual(@as(usize, 1), mock.sdma_calls);
+    try std.testing.expectEqual(hal.SdmaLane.bulk, mock.last_lane);
+    try std.testing.expectEqual(@as(u64, 3), pager.stats.misses_h2d);
+
+    const ls = &pager.layers[0];
+    const ml = ls.mxfp.?;
+    for ([_]u32{ 3, 4, 5 }) |eid| {
+        const sl = pager.expertVramSlot(0, eid).?;
+        const base: [*]const u8 = @ptrFromInt(ls.vram_va);
+        try std.testing.expectEqual(@as(u8, @intCast(0x20 + eid)), base[ml.w1_q_off + sl * ml.w1_q_stride]);
+        try std.testing.expectEqual(@as(u8, @intCast(0x80 + eid)), base[ml.w2_sc_off + sl * ml.w2_sc_stride]);
+    }
 }

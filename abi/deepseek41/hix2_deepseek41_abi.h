@@ -234,6 +234,14 @@ struct Hix2Ds41ArgmaxArgs {
     uint32_t vocab;
 };
 
+struct Hix2Ds41ArgmaxPairArgs {
+    uint64_t logits_va;   /* float[m_tokens, vocab] */
+    uint64_t out_vals_va; /* float[m_tokens] */
+    uint64_t out_ids_va;  /* uint32_t[m_tokens] */
+    uint32_t m_tokens;
+    uint32_t vocab;
+};
+
 struct Hix2Ds41MoeBucketArgs {
     uint64_t eids_va;         /* int32_t[pairs] */
     uint64_t active_eids_va;  /* uint32_t[n_experts] */
@@ -517,6 +525,44 @@ struct Hix2V6MoeM1W13Args {
     float limit;
 };
 
+struct Hix2Ds41Bf16GemvArgs {
+    uint64_t x_va;         /* uint16_t[m_tokens, k_cols] (f16) */
+    uint64_t w_va;         /* uint16_t[n_rows, k_cols] (bf16 or f16) */
+    uint64_t out_va;       /* float[m_tokens, n_rows] or f16[m_tokens, n_rows] */
+    uint32_t m_tokens;
+    uint32_t n_rows;
+    uint32_t k_cols;
+    uint32_t w_is_bf16;
+    uint32_t out_f32;
+    uint32_t pad0;
+};
+
+struct Hix2Ds41EpFilterArgs {
+    uint64_t in_eids_va;     /* int32_t[pairs] */
+    uint64_t in_weights_va;  /* float[pairs] */
+    uint64_t out_eids_va;    /* int32_t[pairs] (local eid or 0xFFFFFFFF) */
+    uint64_t out_weights_va; /* float[pairs] (weight or 0.0f) */
+    uint32_t pairs;
+    uint32_t n_experts;
+    uint32_t ep_rank;
+    uint32_t ep_world;
+};
+
+struct Hix2Ds41ClampedSwigluFwhtArgs {
+    uint64_t gate_va;      /* uint16_t[n_rows, in_stride] f16 */
+    uint64_t up_va;        /* uint16_t[n_rows, in_stride] f16 */
+    uint64_t out_i8_va;    /* int8_t[n_rows, inter_dim] */
+    uint64_t out_sc_va;    /* float[n_rows] */
+    uint32_t n_rows;
+    uint32_t inter_dim;
+    uint32_t in_stride;    /* 0 => inter_dim */
+    uint32_t rot_in;       /* <= 128 */
+    uint32_t col_off;
+    uint32_t seed;
+    float limit;
+    uint32_t pad0;
+};
+
 #ifdef __cplusplus
 }
 #endif
@@ -558,6 +604,10 @@ static_assert(sizeof(struct Hix2Ds41RmsNormFwhtArgs) == 88, "Hix2Ds41RmsNormFwht
 static_assert(sizeof(struct Hix2Ds41MoeAccumMhcArgs) == 64, "Hix2Ds41MoeAccumMhcArgs size");
 static_assert(sizeof(struct Hix2V6QkvP8Args) == 80, "Hix2V6QkvP8Args size");
 static_assert(sizeof(struct Hix2V6MoeM1W13Args) == 72, "Hix2V6MoeM1W13Args size");
+static_assert(sizeof(struct Hix2Ds41Bf16GemvArgs) == 48, "Hix2Ds41Bf16GemvArgs size");
+static_assert(sizeof(struct Hix2Ds41EpFilterArgs) == 48, "Hix2Ds41EpFilterArgs size");
+static_assert(sizeof(struct Hix2Ds41ClampedSwigluFwhtArgs) == 64, "Hix2Ds41ClampedSwigluFwhtArgs size");
+static_assert(sizeof(struct Hix2Ds41ArgmaxPairArgs) == 32, "Hix2Ds41ArgmaxPairArgs size");
 #endif
 
 #endif /* HIX2_DEEPSEEK41_ABI_H */

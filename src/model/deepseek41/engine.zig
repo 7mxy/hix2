@@ -6,8 +6,10 @@
 //! temperature/top-k/top-p sampling, plus exact continuation prefix reuse.
 
 const std = @import("std");
+const abi = @import("abi");
 const util = @import("util");
 const hal = @import("../../hal/hal.zig");
+const expert_pager = @import("../../mem/expert_pager.zig");
 const model_config = @import("../../loader/model_config.zig");
 const spec = @import("../../spec/spec.zig");
 const backend_mod = @import("../backend.zig");
@@ -32,6 +34,10 @@ pub const EngineConfig = struct {
     speculator_mode: spec.SpeculatorMode = .auto,
     mtp_steps: spec.MtpStepsMode = .auto,
     served_model_name: []const u8 = "deepseek41",
+    host_embed: bool = false,
+    moe_offload_vram_mb: usize = 0,
+    moe_offload_ram_mb: usize = 0,
+    moe_offload_disk_path: ?[]const u8 = null,
 };
 
 const WaitingReq = struct {
@@ -66,7 +72,8 @@ pub const DeepSeek41Engine = struct {
     allocator: std.mem.Allocator,
     device: hal.DeviceHAL,
     cfg: EngineConfig,
-    w: ds41_weights.DeepSeek41Weights,
+    w_ranks: []ds41_weights.DeepSeek41Weights,
+    w: *ds41_weights.DeepSeek41Weights,
     rn: ds41_runner.Runner,
     mtp_rt: ?mtp_mod.MtpRuntime = null,
     logits_host: []f32,
@@ -74,6 +81,7 @@ pub const DeepSeek41Engine = struct {
     verify_logits_host: []f32 = &.{},
     verify_scratch: spec.VerifyScratch = .{},
     spec_prior: spec.SpecPriorTracker = .{},
+    disk_paths: [abi.HIX2_TP_MAX_WORLD]?[]u8 = @splat(null),
 
     slots: []Slot,
     waiting: std.ArrayList(WaitingReq) = .empty,
@@ -108,29 +116,93 @@ pub const DeepSeek41Engine = struct {
         cfg: EngineConfig,
         out_log: anytype,
     ) !*DeepSeek41Engine {
+        return initEx(allocator, io, device, null, &.{0}, q, sig, hsaco_dir, mem_kind, model_dir, mc_in, cfg, out_log);
+    }
+
+    pub fn initEx(
+        allocator: std.mem.Allocator,
+        io: std.Io,
+        device: hal.DeviceHAL,
+        topo_opt: ?hal.TopologyInfo,
+        dev_indices: []const u32,
+        q0_opt: ?hal.QueueHandle,
+        sig0_opt: ?*hal.Signal,
+        hsaco_dir: []const u8,
+        mem_kind: hal.MemKind,
+        model_path: []const u8,
+        mc_in: model_config.ModelConfig,
+        cfg: EngineConfig,
+        out_log: anytype,
+    ) !*DeepSeek41Engine {
+        if (dev_indices.len == 0 or dev_indices.len > abi.HIX2_TP_MAX_WORLD) return error.UnsupportedTpWorld;
         const eng = try allocator.create(DeepSeek41Engine);
         errdefer allocator.destroy(eng);
 
         var mc = mc_in;
         if (mc.arch != .deepseek41) return error.UnsupportedModelArchitecture;
-        ds41_runner.validateRunnerConfig(&mc, cfg.allow_no_engram) catch |err| {
+        const backend_kind: hal.BackendKind = if (topo_opt) |tp| tp.backend else if (device.gfxTarget(dev_indices[0]) == hal.METAL_GFX_TARGET) .metal else .kfd_aql;
+        ds41_runner.validateRunnerConfigEx(&mc, cfg.allow_no_engram, backend_kind) catch |err| {
             if (err == error.UnsupportedEngramLayers) {
-                try out_log.print("Error: deepseek41 checkpoint sets engram_layer_mask=0x{x} (Engram layers unsupported in base Metal PR); pass --allow-no-engram to run body-only\n", .{mc.engram_layer_mask});
+                try out_log.print("Error: deepseek41 checkpoint sets engram_layer_mask=0x{x} (Engram layers unsupported yet); pass --allow-no-engram to run body-only\n", .{mc.engram_layer_mask});
             } else if (err == error.UnsupportedQuantMethod) {
-                try out_log.print("Error: deepseek41 supports HI2 v6.x and native MXFP4/MXFP8 checkpoints (got quant={s})\n", .{@tagName(mc.quant_format)});
+                try out_log.print("Error: deepseek41 quant={s} unsupported on {s} backend\n", .{ @tagName(mc.quant_format), @tagName(backend_kind) });
             } else {
                 try out_log.print("Error: deepseek41 checkpoint geometry unsupported ({s})\n", .{@errorName(err)});
             }
             return err;
         };
 
-        var w = try ds41_weights.loadFromDirWithOptions(allocator, io, device, mem_kind, model_dir, mc, .{
+        const tp_world: u32 = @intCast(dev_indices.len);
+        const w_ranks = try allocator.alloc(ds41_weights.DeepSeek41Weights, tp_world);
+        errdefer allocator.free(w_ranks);
+        var loaded_ranks: usize = 0;
+        var disk_paths: [abi.HIX2_TP_MAX_WORLD]?[]u8 = @splat(null);
+        errdefer {
+            for (w_ranks[0..loaded_ranks]) |*wr| wr.deinit();
+            for (disk_paths) |dp| if (dp) |p| allocator.free(p);
+        }
+
+        const want_offload = (cfg.moe_offload_vram_mb > 0);
+        const load_opts = ds41_weights.LoadOptions{
             .allow_no_engram = cfg.allow_no_engram,
             .tokenizer_path = cfg.tokenizer_path,
             .speculator_mode = cfg.speculator_mode,
             .moe_offload_pct = cfg.moe_offload_pct,
-        }, out_log);
-        errdefer w.deinit();
+            .host_embed = cfg.host_embed,
+        };
+        for (dev_indices, 0..) |dev_i, ri| {
+            var rank_ocfg: ?expert_pager.MoeOffloadConfig = null;
+            if (want_offload) {
+                if (cfg.moe_offload_disk_path) |dp| {
+                    disk_paths[ri] = try std.fmt.allocPrint(allocator, "{s}.ds41.r{d}.swap", .{ dp, ri });
+                }
+                rank_ocfg = .{
+                    .dev_idx = dev_i,
+                    .vram_kind = mem_kind,
+                    .vram_budget_mb = cfg.moe_offload_vram_mb,
+                    .ram_budget_mb = cfg.moe_offload_ram_mb,
+                    .disk_path = disk_paths[ri],
+                };
+            }
+            w_ranks[ri] = try ds41_weights.loadFromPathEx(
+                allocator,
+                io,
+                device,
+                dev_i,
+                mem_kind,
+                model_path,
+                mc,
+                tp_world,
+                @intCast(ri),
+                rank_ocfg,
+                load_opts,
+                out_log,
+            );
+            loaded_ranks += 1;
+        }
+
+        var w_ptrs: [abi.HIX2_TP_MAX_WORLD]*ds41_weights.DeepSeek41Weights = undefined;
+        for (0..tp_world) |ri| w_ptrs[ri] = &w_ranks[ri];
 
         const rcfg = ds41_runner.RunnerConfig{
             .max_seq_len = cfg.max_seq_len,
@@ -139,40 +211,49 @@ pub const DeepSeek41Engine = struct {
             .nax_row_chunk = cfg.nax_row_chunk,
             .allow_no_engram = cfg.allow_no_engram,
         };
-        var rn = try ds41_runner.Runner.init(allocator, io, device, q, sig, hsaco_dir, mem_kind, &w, rcfg);
+        var rn = try ds41_runner.Runner.initEx(
+            allocator,
+            io,
+            device,
+            topo_opt,
+            dev_indices,
+            q0_opt,
+            sig0_opt,
+            hsaco_dir,
+            mem_kind,
+            w_ptrs[0..tp_world],
+            rcfg,
+        );
         errdefer rn.deinit();
-
-        eng.w = w;
-        eng.rn = rn;
-        eng.rn.w = &eng.w;
 
         var mtp_rt_opt: ?mtp_mod.MtpRuntime = null;
         errdefer if (mtp_rt_opt) |*mr| mr.deinit();
-        if (eng.w.mtp) |*mw| {
+        if (w_ranks[0].mtp) |*mw| {
             mtp_rt_opt = try mtp_mod.MtpRuntime.init(
                 allocator,
                 io,
                 device,
-                q,
-                sig,
+                dev_indices[0],
+                rn.ranks[0].q,
+                rn.ranks[0].sig_ptr,
                 hsaco_dir,
                 mem_kind,
-                eng.w.mc,
+                w_ranks[0].mc,
                 mw,
-                eng.rn.baseKernels(),
+                rn.baseKernels(),
                 cfg.max_chunk,
             );
         }
 
-        const logits_host = try allocator.alloc(f32, eng.w.mc.vocab_size);
+        const logits_host = try allocator.alloc(f32, w_ranks[0].mc.vocab_size);
         errdefer allocator.free(logits_host);
         var draft_logits_host: []f32 = &.{};
         errdefer if (draft_logits_host.len > 0) allocator.free(draft_logits_host);
         var verify_logits_host: []f32 = &.{};
         errdefer if (verify_logits_host.len > 0) allocator.free(verify_logits_host);
-        if (eng.w.mtp) |*mw| {
-            draft_logits_host = try allocator.alloc(f32, @as(usize, mw.block_size) * eng.w.mc.vocab_size);
-            verify_logits_host = try allocator.alloc(f32, (@as(usize, mw.block_size) + 1) * eng.w.mc.vocab_size);
+        if (w_ranks[0].mtp) |*mw| {
+            draft_logits_host = try allocator.alloc(f32, @as(usize, mw.block_size) * w_ranks[0].mc.vocab_size);
+            verify_logits_host = try allocator.alloc(f32, (@as(usize, mw.block_size) + 1) * w_ranks[0].mc.vocab_size);
         }
 
         const n_slots = @max(@as(usize, 1), @min(cfg.max_active_seqs, max_batch_slots));
@@ -188,47 +269,39 @@ pub const DeepSeek41Engine = struct {
             }
         }
         for (slots, 0..) |*sl, i| {
-            var mtp_kv_opt: ?mtp_mod.MtpKvState = if (eng.w.mtp) |*mw|
-                try mtp_mod.MtpKvState.init(device, mem_kind, &eng.w.mc, mw.stages.len, mw.n_taps)
+            var mtp_kv_opt: ?mtp_mod.MtpKvState = if (w_ranks[0].mtp) |*mw|
+                try mtp_mod.MtpKvState.init(device, dev_indices[0], mem_kind, &w_ranks[0].mc, mw.stages.len, mw.n_taps)
             else
                 null;
             errdefer if (mtp_kv_opt) |*mk| mk.deinit(device);
             sl.* = .{
                 .slot_idx = i,
-                .kv = try ds41_runner.KvState.init(device, mem_kind, &eng.w.mc, rcfg),
+                .kv = try ds41_runner.KvState.initEx(device, dev_indices, mem_kind, &w_ranks[0].mc, rcfg),
                 .ngram = engram_mod.NgramHashState.init(allocator),
                 .mtp_kv = mtp_kv_opt,
             };
             slots_inited += 1;
         }
 
-        eng.allocator = allocator;
-        eng.device = device;
-        eng.cfg = cfg;
-        eng.mtp_rt = mtp_rt_opt;
-        eng.logits_host = logits_host;
-        eng.draft_logits_host = draft_logits_host;
-        eng.verify_logits_host = verify_logits_host;
-        eng.verify_scratch = .{};
-        eng.spec_prior = .{};
-        eng.slots = slots;
-        eng.waiting = .empty;
-        eng.deltas = .empty;
-        eng.next_req_id = 1;
-        eng.tick = 1;
-        eng.pf_cursor = 0;
-        eng.rr_cursor = 0;
-        eng.last_step_was_prefill = false;
-        eng.eos = .{};
-        eng.total_radix_hits = 0;
-        eng.total_prefill_tokens_saved = 0;
-        eng.total_prefill_tokens_computed = 0;
-        eng.total_decode_steps = 0;
-        eng.total_mtp_drafted = 0;
-        eng.total_mtp_accepted = 0;
-        eng.total_mtp_verify_steps = 0;
-        eng.total_requests_completed = 0;
-        eng.total_requests_cancelled = 0;
+        eng.* = .{
+            .allocator = allocator,
+            .device = device,
+            .cfg = cfg,
+            .w_ranks = w_ranks,
+            .w = &w_ranks[0],
+            .rn = rn,
+            .mtp_rt = mtp_rt_opt,
+            .logits_host = logits_host,
+            .draft_logits_host = draft_logits_host,
+            .verify_logits_host = verify_logits_host,
+            .verify_scratch = .{},
+            .spec_prior = .{},
+            .disk_paths = disk_paths,
+            .slots = slots,
+        };
+        for (0..tp_world) |ri| {
+            eng.rn.ranks[ri].w = &eng.w_ranks[ri];
+        }
         if (mc.eosTokenSlice().len > 0) eng.eos.set(mc.eosTokenSlice());
         return eng;
     }
@@ -250,7 +323,9 @@ pub const DeepSeek41Engine = struct {
         self.allocator.free(self.logits_host);
         if (self.mtp_rt) |*mr| mr.deinit();
         self.rn.deinit();
-        self.w.deinit();
+        for (self.w_ranks) |*wr| wr.deinit();
+        self.allocator.free(self.w_ranks);
+        for (self.disk_paths) |dp| if (dp) |p| self.allocator.free(p);
         self.allocator.destroy(self);
     }
 
@@ -492,7 +567,7 @@ pub const DeepSeek41Engine = struct {
                         const rem_ctx: usize = self.cfg.max_seq_len -| (p_pos + 1);
                         const max_k_avail: usize = @min(rem_gen -| 1, rem_ctx -| 1);
                         const want_k: u32 = if (self.cfg.mtp_steps != .auto)
-                            @min(mr.mw.block_size, @as(u32, @intFromEnum(self.cfg.mtp_steps)))
+                            @min(mr.mw.block_size, @as(u32, @backingInt(self.cfg.mtp_steps)))
                         else
                             @min(mr.mw.block_size, sl.spec_sched.stepSelectK(active_dec));
                         const cap_k: usize = @min(max_k_avail, want_k);
@@ -710,7 +785,7 @@ pub const DeepSeek41Engine = struct {
             .active_requests = active,
             .waiting_requests = self.waiting.items.len,
             .max_active_seqs = self.slots.len,
-            .tp_world = 1,
+            .tp_world = @intCast(self.w_ranks.len),
             .total_radix_hits = self.total_radix_hits,
             .total_prefill_tokens_saved = self.total_prefill_tokens_saved,
             .total_prefill_tokens_computed = self.total_prefill_tokens_computed,

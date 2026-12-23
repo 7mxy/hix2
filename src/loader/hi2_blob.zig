@@ -1615,12 +1615,18 @@ fn expandSlimHi2V6Layout(
     return .{ .tile_code_id = tile_code_id, .tile_off = tile_off, .n_kt = n_kt };
 }
 
-pub fn measureSingleHi2V6BlobBytes(
+pub const Hi2V6BlobInfo = struct {
+    bytes: u64,
+    rows: u32,
+    cols: u32,
+};
+
+pub fn measureSingleHi2V6BlobInfo(
     dir: *SafetensorsDir,
     prefix: []const u8,
     rot_in: u16,
     expected_blk_k: u32,
-) !u64 {
+) !Hi2V6BlobInfo {
     var name_buf: [256]u8 = undefined;
     const codes_res = (try dir.getTensor(try std.fmt.bufPrint(&name_buf, "{s}.hi2v6_codes", .{prefix}))) orelse return error.MissingHi2Tensor;
     const tc_res = (try dir.getTensor(try std.fmt.bufPrint(&name_buf, "{s}.hi2v6_tile_code_id", .{prefix}))) orelse return error.MissingHi2Tensor;
@@ -1660,6 +1666,111 @@ pub fn measureSingleHi2V6BlobBytes(
         0;
 
     const layout = try hi2_v6.computeV6BlobLayout(1, r_total, k_cols, tile_code_id, total_words, has_cb3, blk_k);
+    return .{
+        .bytes = @intCast(layout.total_bytes),
+        .rows = r_total,
+        .cols = k_cols,
+    };
+}
+
+pub fn measureSingleHi2V6BlobBytes(
+    dir: *SafetensorsDir,
+    prefix: []const u8,
+    rot_in: u16,
+    expected_blk_k: u32,
+) !u64 {
+    return (try measureSingleHi2V6BlobInfo(dir, prefix, rot_in, expected_blk_k)).bytes;
+}
+
+pub fn measureSingleHi2V6BlobSlicedBytes(
+    allocator: std.mem.Allocator,
+    dir: *SafetensorsDir,
+    prefix: []const u8,
+    rot_in: u16,
+    expected_blk_k: u32,
+    row_start: u32,
+    row_count: u32,
+    col_start: u32,
+    col_count: u32,
+) !u64 {
+    var name_buf: [256]u8 = undefined;
+    const codes_res = (try dir.getTensor(try std.fmt.bufPrint(&name_buf, "{s}.hi2v6_codes", .{prefix}))) orelse return error.MissingHi2Tensor;
+    const tc_res = (try dir.getTensor(try std.fmt.bufPrint(&name_buf, "{s}.hi2v6_tile_code_id", .{prefix}))) orelse return error.MissingHi2Tensor;
+    const rs_res = (try dir.getTensor(try std.fmt.bufPrint(&name_buf, "{s}.hi2v6_row_scale", .{prefix}))) orelse return error.MissingHi2Tensor;
+    const to_res_opt = try dir.getTensor(try std.fmt.bufPrint(&name_buf, "{s}.hi2v6_tile_off", .{prefix}));
+    const has_cb3 = (try dir.getTensor(try std.fmt.bufPrint(&name_buf, "{s}.hi2v6_cb3_a", .{prefix}))) != null or
+        (try dir.getTensor(try std.fmt.bufPrint(&name_buf, "{s}.hi2v6_cb3_b", .{prefix}))) != null;
+
+    const r_total: u32 = @intCast(rs_res.meta.numel());
+    if (r_total == 0 or (r_total % hi2_v6.TILE_H_V6) != 0) return error.InvalidHi2V6Shape;
+    const n_rt: usize = r_total / hi2_v6.TILE_H_V6;
+
+    var slim_opt: ?SlimHi2V6Layout = null;
+    defer if (slim_opt) |*s| s.deinit(allocator);
+    var tile_code_id: []const u8 = tc_res.bytes;
+    var n_kt: usize = 0;
+    var total_words: usize = 0;
+    if (to_res_opt) |to_res| {
+        const n_tiles: usize = tc_res.meta.numel();
+        if (n_tiles == 0 or (n_tiles % n_rt) != 0 or to_res.meta.numel() != n_tiles + 1) return error.LengthMismatch;
+        n_kt = n_tiles / n_rt;
+        total_words = try readNonNegI32(to_res.bytes, n_tiles);
+    } else {
+        const codes_words = codes_res.meta.numel();
+        const slim = try expandSlimHi2V6Layout(allocator, tc_res.bytes, codes_words, n_rt);
+        slim_opt = slim;
+        tile_code_id = slim.tile_code_id;
+        n_kt = slim.n_kt;
+        total_words = codes_words;
+    }
+    const k_cols: u32 = @intCast(n_kt * hi2_v6.TILE_W_V6);
+    const blk_k: u32 = if (try dir.getTensor(try std.fmt.bufPrint(&name_buf, "{s}.hi2v6_blk_scale", .{prefix}))) |bs_res|
+        try inferHi2V6BlkScaleShape(bs_res, r_total, k_cols, rot_in, expected_blk_k)
+    else
+        0;
+    var src_uniform = true;
+    for (tile_code_id) |cid| {
+        if (cid != tile_code_id[0]) {
+            src_uniform = false;
+            break;
+        }
+    }
+
+    if (row_count > 0 and row_count < r_total) {
+        if ((row_start % hi2_v6.TILE_H_V6) != 0 or (row_count % hi2_v6.TILE_H_V6) != 0 or row_start + row_count > r_total) {
+            return error.InvalidHi2V6TileBounds;
+        }
+        const t0: usize = (row_start / hi2_v6.TILE_H_V6) * n_kt;
+        const t1: usize = ((row_start + row_count) / hi2_v6.TILE_H_V6) * n_kt;
+        const w0: usize = if (to_res_opt) |to_res| try readNonNegI32(to_res.bytes, t0) else slim_opt.?.tile_off[t0];
+        const w1: usize = if (to_res_opt) |to_res| try readNonNegI32(to_res.bytes, t1) else slim_opt.?.tile_off[t1];
+        if (w1 < w0) return error.InvalidHi2V6TileBounds;
+        const layout = try hi2_v6.computeV6BlobLayoutEx(1, row_count, k_cols, tile_code_id[t0..t1], w1 - w0, has_cb3, blk_k, !src_uniform);
+        return @intCast(layout.total_bytes);
+    }
+    if (col_count > 0 and col_count < k_cols) {
+        if ((col_start % hi2_v6.TILE_W_V6) != 0 or (col_count % hi2_v6.TILE_W_V6) != 0 or col_start + col_count > k_cols) {
+            return error.InvalidHi2V6TileBounds;
+        }
+        const kt0: usize = col_start / hi2_v6.TILE_W_V6;
+        const n_kt_dst: usize = col_count / hi2_v6.TILE_W_V6;
+        const sub_tc = try allocator.alloc(u8, n_rt * n_kt_dst);
+        defer allocator.free(sub_tc);
+        var w_cnt: usize = 0;
+        for (0..n_rt) |rt| {
+            const t_base = rt * n_kt + kt0;
+            const t_end = t_base + n_kt_dst;
+            const w0: usize = if (to_res_opt) |to_res| try readNonNegI32(to_res.bytes, t_base) else slim_opt.?.tile_off[t_base];
+            const w1: usize = if (to_res_opt) |to_res| try readNonNegI32(to_res.bytes, t_end) else slim_opt.?.tile_off[t_end];
+            if (w1 < w0) return error.InvalidHi2V6TileBounds;
+            w_cnt += (w1 - w0);
+            @memcpy(sub_tc[rt * n_kt_dst ..][0..n_kt_dst], tile_code_id[t_base..t_end]);
+        }
+        const layout = try hi2_v6.computeV6BlobLayoutEx(1, r_total, col_count, sub_tc, w_cnt, has_cb3, blk_k, !src_uniform);
+        return @intCast(layout.total_bytes);
+    }
+
+    const layout = try hi2_v6.computeV6BlobLayoutEx(1, r_total, k_cols, tile_code_id, total_words, has_cb3, blk_k, !src_uniform);
     return @intCast(layout.total_bytes);
 }
 

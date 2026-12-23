@@ -361,18 +361,6 @@ kernel void hix2_ds41_moe_accum(
     reinterpret_cast<device uint16_t*>(a.out_va)[uint64_t(m) * a.hidden + d] = hix2_f2h_bits(acc);
 }
 
-struct Hix2Ds41Bf16GemvArgs {
-    uint64_t x_va;      /* uint16_t[M, K] (f16) */
-    uint64_t w_va;      /* uint16_t[N, K] (bf16 or f16) */
-    uint64_t out_va;    /* float[M, N] or f16[M, N] */
-    uint32_t m_tokens;
-    uint32_t n_rows;
-    uint32_t k_cols;
-    uint32_t w_is_bf16;
-    uint32_t out_f32;
-    uint32_t pad0;
-};
-
 // Grid: (ceil(n_rows/4), (pad0 == 1 ? 1 : m_tokens), 1), Block: (128, 1, 1) -> 4 waves, 1 row per wave
 // When a.pad0 == 1u and a.m_tokens <= 8u, reads each weight vector ONCE across all active m rows.
 kernel void hix2_ds41_dense_bf16_gemv(

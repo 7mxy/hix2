@@ -31,9 +31,13 @@ const cases = [_]Case{
     .{ .kernel = "hix2_mxfp4_moe_gemv_f16", .fp8 = false, .activation = .f16, .tile_m = 4 },
     .{ .kernel = "hix2_mxfp4_moe_w4a8_gemv", .fp8 = false, .activation = .i8, .tile_m = 4 },
     .{ .kernel = "hix2_mxfp4_moe_gemm_f16", .fp8 = false, .activation = .f16, .tile_m = 32 },
+    .{ .kernel = "hix2_mxfp4_moe_gemm_32x128_f16", .fp8 = false, .activation = .f16, .tile_m = 32 },
+    .{ .kernel = "hix2_mxfp4_moe_gemm_16x128_f16", .fp8 = false, .activation = .f16, .tile_m = 16 },
     .{ .kernel = "hix2_mxfp8_moe_w8a16_gemv", .fp8 = true, .activation = .f16, .tile_m = 4 },
     .{ .kernel = "hix2_mxfp8_moe_w8a8_gemv", .fp8 = true, .activation = .e4m3, .tile_m = 4 },
     .{ .kernel = "hix2_mxfp8_moe_w8a16_gemm", .fp8 = true, .activation = .f16, .tile_m = 32 },
+    .{ .kernel = "hix2_mxfp8_moe_w8a16_gemm_32x128", .fp8 = true, .activation = .f16, .tile_m = 32 },
+    .{ .kernel = "hix2_mxfp8_moe_w8a16_gemm_16x128", .fp8 = true, .activation = .f16, .tile_m = 16 },
 };
 
 const Routing = struct {
@@ -115,7 +119,7 @@ fn runCase(
     mem_kind: hal.MemKind,
     out: anytype,
     case: Case,
-) !void {
+) !bool {
     var host = std.heap.ArenaAllocator.init(parent);
     defer host.deinit();
     const allocator = host.allocator();
@@ -206,9 +210,14 @@ fn runCase(
     const pad_dev = try arena.allocUpload(device, std.mem.asBytes(&r.num_pad), 256);
     const c_dev = try arena.alloc(c.len * @sizeOf(f32), 256);
 
-    const kern = try device.getKernel(module, case.kernel);
-    const grid: [3]u32 = .{ if (gemv) (n + 1) / 2 else (n + 63) / 64, @intCast(blocks), 1 };
-    const block: [3]u32 = .{ if (gemv) 64 else 128, 1, 1 };
+    const is_metal = (device.gfxTarget(0) == hal.METAL_GFX_TARGET);
+    const kern = device.getKernel(module, case.kernel) catch |err| {
+        if (is_metal and std.mem.indexOf(u8, case.kernel, "x128") != null) return false;
+        return err;
+    };
+    const is_bn128 = std.mem.indexOf(u8, case.kernel, "x128") != null;
+    const grid: [3]u32 = .{ if (gemv) (n + 1) / 2 else if (is_bn128) (n + 127) / 128 else (n + 63) / 64, @intCast(blocks), 1 };
+    const block: [3]u32 = .{ if (gemv) 64 else if (is_bn128) 256 else 128, 1, 1 };
     const scale_va = if (case.activation == .f16) 0 else a_sc_dev.va;
     const guard: f32 = 12345.0;
 
@@ -284,6 +293,7 @@ fn runCase(
         });
         if (!pass) return error.VerificationFailed;
     }
+    return true;
 }
 
 pub fn runTestDeepSeekMxfpMoe(
@@ -297,12 +307,21 @@ pub fn runTestDeepSeekMxfpMoe(
     out: anytype,
 ) !void {
     const module = try device.loadHsacoFile(allocator, io, 0, hsaco_dir, "mxfp_gemm.hsaco");
-    for (cases) |case| try runCase(allocator, device, q, sig, module, mem_kind, out, case);
-    try out.print("[PASS] deepseek_mxfp_moe: 18/18 MXFP4/MXFP8 routed-expert cases within tolerance\n", .{});
+    const total_cases: usize = cases.len * 3;
+    var ran_cases: usize = 0;
+    for (cases) |case| {
+        if (try runCase(allocator, device, q, sig, module, mem_kind, out, case)) ran_cases += 3;
+    }
+    const skipped = total_cases - ran_cases;
+    if (skipped > 0) {
+        try out.print("[PASS] deepseek_mxfp_moe: {d}/{d} MXFP4/MXFP8 routed-expert cases within tolerance ({d} skipped)\n", .{ ran_cases, total_cases, skipped });
+    } else {
+        try out.print("[PASS] deepseek_mxfp_moe: {d}/{d} MXFP4/MXFP8 routed-expert cases within tolerance\n", .{ ran_cases, total_cases });
+    }
 }
 
 test "MoE fixture covers every route once with valid expert tiles and padding" {
-    for ([_]usize{ 4, 32 }) |tile_m| {
+    for ([_]usize{ 4, 16, 32 }) |tile_m| {
         const m: usize = if (tile_m == 4) 7 else max_m;
         const r = makeRouting(m, tile_m);
         const padded: usize = @intCast(r.num_pad);

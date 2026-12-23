@@ -143,6 +143,7 @@ pub const MtpWeights = struct {
     pub fn loadFromDir(
         allocator: std.mem.Allocator,
         device: hal.DeviceHAL,
+        dev_idx: u32,
         mem_kind: hal.MemKind,
         dir: *SafetensorsDir,
         mc: *const model_config.ModelConfig,
@@ -168,7 +169,7 @@ pub const MtpWeights = struct {
         const conf_res = (try dir.getTensor(try std.fmt.bufPrint(&nb, "mtp.{d}.confidence_head.proj.weight", .{last_stage}))) orelse return error.MissingMtpWeights;
         glob_bytes += final_norm_res.bytes.len + m_emb_res.bytes.len + m_head_res.bytes.len + conf_res.bytes.len + 4096;
 
-        var globals_arena = try VramArena.init(device, 0, glob_bytes, mem_kind);
+        var globals_arena = try VramArena.init(device, dev_idx, glob_bytes, mem_kind);
         errdefer globals_arena.deinit(device);
 
         const main_proj = try uploadMxfpMatrix(device, &globals_arena, dir, "mtp.0.main_proj", mc.quant_format);
@@ -203,7 +204,7 @@ pub const MtpWeights = struct {
         for (0..n_stages) |si| {
             const s_u32: u32 = @intCast(si);
             const s_bytes = try measureStageBytes(dir, s_u32, n_experts);
-            var s_arena = try VramArena.init(device, 0, s_bytes, mem_kind);
+            var s_arena = try VramArena.init(device, dev_idx, s_bytes, mem_kind);
             errdefer s_arena.deinit(device);
 
             const hc_attn = MhcGpu{
@@ -345,7 +346,7 @@ pub const MtpWeights = struct {
         var nb: [256]u8 = undefined;
         var total: usize = 2 * 1024 * 1024;
         const dense_prefixes = [_][]const u8{
-            "attn.wq_a", "attn.wq_b", "attn.wkv", "attn.wo_a", "attn.wo_b",
+            "attn.wq_a",             "attn.wq_b",             "attn.wkv",              "attn.wo_a", "attn.wo_b",
             "ffn.shared_experts.w1", "ffn.shared_experts.w3", "ffn.shared_experts.w2",
         };
         for (dense_prefixes) |p| {
@@ -356,10 +357,11 @@ pub const MtpWeights = struct {
             total += w_tr.bytes.len + s_tr.bytes.len + 512;
         }
         const small_names = [_][]const u8{
-            "hc_attn_fn", "hc_attn_base", "hc_attn_scale",
-            "hc_ffn_fn",  "hc_ffn_base",  "hc_ffn_scale",
-            "attn_norm.weight", "attn.q_norm.weight", "attn.kv_norm.weight", "attn.attn_sink",
-            "ffn_norm.weight", "ffn.gate.weight", "ffn.gate.bias",
+            "hc_attn_fn",       "hc_attn_base",       "hc_attn_scale",
+            "hc_ffn_fn",        "hc_ffn_base",        "hc_ffn_scale",
+            "attn_norm.weight", "attn.q_norm.weight", "attn.kv_norm.weight",
+            "attn.attn_sink",   "ffn_norm.weight",    "ffn.gate.weight",
+            "ffn.gate.bias",
         };
         for (small_names) |sn| {
             if (try dir.getTensor(try std.fmt.bufPrint(&nb, "mtp.{d}.{s}", .{ stage_idx, sn }))) |tr| {
@@ -376,6 +378,102 @@ pub const MtpWeights = struct {
             }
         }
         return total;
+    }
+
+    pub const MtpFootprint = struct {
+        weights_bytes: u64 = 0,
+        kv_bytes: u64 = 0,
+        scratch_bytes: u64 = 0,
+
+        pub fn runtimeBytes(self: MtpFootprint) u64 {
+            return self.kv_bytes +| self.scratch_bytes;
+        }
+    };
+
+    pub fn estimateDirectoryFootprint(
+        allocator: std.mem.Allocator,
+        model_path: []const u8,
+        mc: *const model_config.ModelConfig,
+        max_prefill_chunk: u32,
+    ) !MtpFootprint {
+        if (std.mem.endsWith(u8, model_path, ".hix2pack") or mc.mtp_num_hidden_layers == 0) return .{};
+        var dir = try SafetensorsDir.open(allocator, model_path);
+        defer dir.deinit();
+        if (!hasMtpInDir(&dir)) return .{};
+
+        const n_stages: usize = @min(@max(@as(usize, mc.mtp_num_hidden_layers), 1), MAX_MTP_STAGES);
+        const last_stage = n_stages - 1;
+        const n_experts = ds41_cfg.dsparkExperts(mc);
+        const top_k = ds41_cfg.dsparkTopK(mc);
+        const block_size: usize = @min(ds41_cfg.dsparkBlockSize(mc), @as(u32, MAX_DRAFT_BLOCK));
+        const n_taps: u32 = try validateDsparkTargets(mc);
+        const markov_rank = if (mc.mtp_markov_rank > 0) mc.mtp_markov_rank else 256;
+
+        var nb: [256]u8 = undefined;
+        const main_proj_w = try reqMtpTensor(&dir, "mtp.0.main_proj.weight");
+        const main_proj_s = (try getScaleTensor(&dir, "mtp.0.main_proj")) orelse return error.MissingMtpWeights;
+        const main_norm_tr = try reqMtpTensor(&dir, "mtp.0.main_norm.weight");
+        var weights_total: u64 = 512 * 1024 + main_proj_w.bytes.len + main_proj_s.bytes.len + main_norm_tr.bytes.len + 3 * 512;
+        const final_norm_res = (try dir.getTensor(try std.fmt.bufPrint(&nb, "mtp.{d}.norm.weight", .{last_stage}))) orelse return error.MissingMtpWeights;
+        const m_emb_res = (try dir.getTensor(try std.fmt.bufPrint(&nb, "mtp.{d}.markov_head.embed.weight", .{last_stage}))) orelse return error.MissingMtpWeights;
+        const m_head_res = (try dir.getTensor(try std.fmt.bufPrint(&nb, "mtp.{d}.markov_head.head.weight", .{last_stage}))) orelse return error.MissingMtpWeights;
+        const conf_res = (try dir.getTensor(try std.fmt.bufPrint(&nb, "mtp.{d}.confidence_head.proj.weight", .{last_stage}))) orelse return error.MissingMtpWeights;
+        weights_total += final_norm_res.bytes.len + m_emb_res.bytes.len + m_head_res.bytes.len + conf_res.bytes.len + 4096;
+
+        var sh_inter: usize = if (mc.shared_expert_intermediate_size > 0) mc.shared_expert_intermediate_size else mtpInterDim(mc);
+        for (0..n_stages) |si| {
+            const s_u32: u32 = @intCast(si);
+            weights_total += try measureStageBytes(&dir, s_u32, n_experts);
+            const sw1_res = (try dir.getTensor(try std.fmt.bufPrint(&nb, "mtp.{d}.ffn.shared_experts.w1.weight", .{s_u32}))) orelse return error.MissingMtpWeights;
+            if (sw1_res.meta.ndim == 2) sh_inter = @max(sh_inter, sw1_res.meta.shape[0]);
+        }
+
+        const win_cap: u64 = if (mc.sliding_window_size > 0) mc.sliding_window_size else 128;
+        const hd: u64 = mc.head_dim;
+        const taps_elems: u64 = @as(u64, n_taps) * mc.hidden_size;
+        const win_bytes: u64 = win_cap * hd * 2;
+        const kv_bytes: u64 = @as(u64, n_stages) * win_bytes + taps_elems * 2 + @as(u64, n_stages) * (MAX_DRAFT_BLOCK + 1) * hd * 2 + 4096;
+
+        const max_m: u64 = @max(@as(u64, max_prefill_chunk), block_size);
+        const h: u64 = mc.hidden_size;
+        const hc: u64 = @max(mc.hc_count, 4);
+        const n_heads: u64 = mc.num_attention_heads;
+        const o_groups: u64 = ds41_cfg.oGroups(mc);
+        const o_grp_in: u64 = (n_heads * hd) / o_groups;
+        const o_tot: u64 = ds41_cfg.oTotalRank(mc);
+        const inter: u64 = mtpInterDim(mc);
+        const tk: u64 = top_k;
+        const ne: u64 = n_experts;
+
+        var scr: u64 = 0;
+        scr += block_size * 4 + 256;
+        scr += max_m * n_taps * h * 2 + 256;
+        scr += max_m * h * 2 + 256;
+        scr += block_size * hc * h * 4 + 256;
+        scr += block_size * 24 * 4 * 2 + 512;
+        scr += block_size * 64 * 25 * 4 + 256;
+        scr += max_m * h * 4 + max_m * h * 2 * 2 + 1024;
+        scr += block_size * mc.q_lora_rank * 2 + 256;
+        scr += block_size * n_heads * hd * 2 * 2 + 512;
+        scr += max_m * hd * 2 + block_size * hd * 2 + 512;
+        scr += block_size * o_grp_in * 2 + block_size * mc.o_lora_rank * 2 + block_size * o_tot * 2 + 1024;
+        scr += block_size * ne * 4 * 2 + 512;
+        scr += block_size * tk * 4 * 2 + 512;
+        const max_padded = block_size * tk + ne * 32 + 64;
+        scr += max_padded * 4 + (max_padded / 4 + 16) * 4 + 256;
+        scr += @max(block_size * tk * inter, block_size * sh_inter) * 2 * 2 + 512;
+        scr += block_size * tk * h * 2 + block_size * h * 2 + 512;
+        scr += block_size * h * 2 * 2 + 512;
+        scr += block_size * mc.vocab_size * 4 + 256;
+        scr += block_size * markov_rank * 2 + 256;
+        scr += block_size * 4 + 256;
+        scr += 2 * 1024 * 1024 + 64;
+
+        return .{
+            .weights_bytes = weights_total,
+            .kv_bytes = kv_bytes,
+            .scratch_bytes = scr,
+        };
     }
 
     pub fn getScaleTensor(dir: *SafetensorsDir, prefix: []const u8) !?SafetensorsDir.LookupResult {
@@ -718,13 +816,13 @@ pub const MtpKvState = struct {
     next_main_pos: u32 = 0,
     has_seeded: bool = false,
 
-    pub fn init(device: hal.DeviceHAL, mem_kind: hal.MemKind, mc: *const model_config.ModelConfig, n_stages: usize, n_taps: u32) !MtpKvState {
+    pub fn init(device: hal.DeviceHAL, dev_idx: u32, mem_kind: hal.MemKind, mc: *const model_config.ModelConfig, n_stages: usize, n_taps: u32) !MtpKvState {
         const win_cap: u32 = if (mc.sliding_window_size > 0) mc.sliding_window_size else 128;
         const hd: u32 = mc.head_dim;
         const taps_elems: u32 = n_taps * mc.hidden_size;
         const win_bytes = @as(usize, win_cap) * hd * 2;
         const total = n_stages * win_bytes + taps_elems * 2 + n_stages * (MAX_DRAFT_BLOCK + 1) * hd * 2 + 4096;
-        var arena = try VramArena.init(device, 0, total, mem_kind);
+        var arena = try VramArena.init(device, dev_idx, total, mem_kind);
         errdefer arena.deinit(device);
 
         var window_vas: [MAX_MTP_STAGES]u64 = @splat(0);
@@ -778,9 +876,9 @@ pub const MtpKernels = struct {
     mxfp_moe_sort: hal.KernelDesc,
     safe_scale_f32_to_f16: hal.KernelDesc,
 
-    pub fn load(allocator: std.mem.Allocator, io: std.Io, device: hal.DeviceHAL, hsaco_dir: []const u8) !MtpKernels {
-        const mxfp_mod = try device.loadHsacoFile(allocator, io, 0, hsaco_dir, "mxfp_gemm.hsaco");
-        const em_mod = try device.loadHsacoFile(allocator, io, 0, hsaco_dir, "dsv41_engram_mtp.hsaco");
+    pub fn load(allocator: std.mem.Allocator, io: std.Io, device: hal.DeviceHAL, dev_idx: u32, hsaco_dir: []const u8) !MtpKernels {
+        const mxfp_mod = try device.loadHsacoFile(allocator, io, dev_idx, hsaco_dir, "mxfp_gemm.hsaco");
+        const em_mod = try device.loadHsacoFile(allocator, io, dev_idx, hsaco_dir, "dsv41_engram_mtp.hsaco");
         return .{
             .mxfp8_gemv = try device.getKernel(mxfp_mod, "hix2_mxfp8_w8a16_gemv"),
             .mxfp8_gemv_m8 = device.getKernel(mxfp_mod, "hix2_mxfp8_w8a16_gemv_m8") catch null,
@@ -988,6 +1086,7 @@ pub const MtpRuntime = struct {
         allocator: std.mem.Allocator,
         io: std.Io,
         device: hal.DeviceHAL,
+        dev_idx: u32,
         q: hal.QueueHandle,
         sig: *hal.Signal,
         hsaco_dir: []const u8,
@@ -997,7 +1096,7 @@ pub const MtpRuntime = struct {
         bk: BaseDs41Kernels,
         max_prefill_chunk: u32,
     ) !MtpRuntime {
-        const mk = try MtpKernels.load(allocator, io, device, hsaco_dir);
+        const mk = try MtpKernels.load(allocator, io, device, dev_idx, hsaco_dir);
         const max_m: usize = @max(@as(usize, max_prefill_chunk), mw.block_size);
         const b: usize = mw.block_size;
         const h: usize = mc.hidden_size;
@@ -1037,7 +1136,7 @@ pub const MtpRuntime = struct {
         tot += b * 4 + 256; // conf
         tot += 64;
 
-        var scratch = try VramArena.init(device, 0, tot + 2 * 1024 * 1024, mem_kind);
+        var scratch = try VramArena.init(device, dev_idx, tot + 2 * 1024 * 1024, mem_kind);
         errdefer scratch.deinit(device);
 
         const logits_row_host = try allocator.alloc(f32, mc.vocab_size);
@@ -1286,7 +1385,7 @@ pub const MtpRuntime = struct {
             if (self.draft_graph) |*old| old.deinit();
             self.draft_graph = null;
             self.draft_patches.clearRetainingCapacity();
-            self.draft_graph = try aql_graph.AqlGraph.init(self.allocator, self.device, 0, 128 * 1024);
+            self.draft_graph = try aql_graph.AqlGraph.init(self.allocator, self.device, self.scratch.buf.dev_idx, 128 * 1024);
             try self.device.beginGraphCapture(self.q, &(self.draft_graph.?));
             capturing = true;
             self.draft_graph_embed_va = body_embed_va;
@@ -2128,4 +2227,121 @@ test "deepseek41 MtpWeights.detectStageExpertsIsMxfp4 distinguishes pure mxfp8, 
         defer dir.deinit();
         try std.testing.expectEqual(c.want_mxfp4, try MtpWeights.detectStageExpertsIsMxfp4(&dir, 0, c.qfmt));
     }
+}
+
+test "deepseek41 MtpKernels.load forwards non-zero dev_idx to loadHsaco for all modules" {
+    const allocator = std.testing.allocator;
+    const io = std.testing.io;
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    {
+        var f1 = try tmp.dir.createFile(io, "mxfp_gemm.hsaco", .{});
+        defer f1.close(io);
+        try f1.writeStreamingAll(io, "ELF0");
+    }
+    {
+        var f2 = try tmp.dir.createFile(io, "dsv41_engram_mtp.hsaco", .{});
+        defer f2.close(io);
+        try f2.writeStreamingAll(io, "ELF1");
+    }
+    const dir_path = try tmp.dir.realPathFileAlloc(io, ".", allocator);
+    defer allocator.free(dir_path);
+
+    const MockState = struct {
+        devs: [2]u32 = .{ 999, 999 },
+        n_loads: usize = 0,
+        fn deinit(_: *anyopaque) void {}
+        fn initDevs(_: *anyopaque, _: []const u32) hal.Error!hal.TopologyInfo {
+            return error.InvalidGpu;
+        }
+        fn allocMem(_: *anyopaque, _: u32, _: usize, _: hal.MemKind) hal.Error!hal.GpuBuf {
+            return error.InvalidGpu;
+        }
+        fn importDma(_: *anyopaque, _: u32, _: i32, _: usize) hal.Error!hal.GpuBuf {
+            return error.InvalidGpu;
+        }
+        fn freeMem(_: *anyopaque, _: hal.GpuBuf) void {}
+        fn peer(_: *anyopaque, _: u32, _: u32, _: hal.GpuBuf) hal.Error!u64 {
+            return error.InvalidGpu;
+        }
+        fn loadHsaco(ctx: *anyopaque, dev: u32, _: []const u8) hal.Error!hal.ModuleHandle {
+            const mock_st: *@This() = @ptrCast(@alignCast(ctx));
+            if (mock_st.n_loads < mock_st.devs.len) mock_st.devs[mock_st.n_loads] = dev;
+            mock_st.n_loads += 1;
+            return .{ .dev_idx = dev, .idx = mock_st.n_loads - 1 };
+        }
+        fn getKernel(_: *anyopaque, mod: hal.ModuleHandle, _: [:0]const u8) hal.Error!hal.KernelDesc {
+            return .{ .module_idx = mod.idx, .symbol_ptr = 1, .kernarg_size = 64, .group_segment_size = 0, .private_segment_size = 0, .hidden_offset = null, .vgpr_count = 16 };
+        }
+        fn createQ(_: *anyopaque, _: u32, _: hal.QueuePriority) hal.Error!hal.QueueHandle {
+            return error.InvalidGpu;
+        }
+        fn destroyQ(_: *anyopaque, _: hal.QueueHandle) void {}
+        fn submit(_: *anyopaque, _: hal.QueueHandle, _: hal.KernelDesc, _: [3]u32, _: [3]u32, _: u32, _: []const u8, _: ?*hal.Signal) hal.Error!void {}
+        fn submitEx(_: *anyopaque, _: hal.QueueHandle, _: hal.KernelDesc, _: [3]u32, _: [3]u32, _: u32, _: []const u8, _: ?*hal.Signal, _: hal.DispatchOpts) hal.Error!void {}
+        fn flushQ(_: *anyopaque, _: hal.QueueHandle) void {}
+        fn barrier(_: *anyopaque, _: hal.QueueHandle, _: []const hal.Signal, _: ?*hal.Signal) hal.Error!void {}
+        fn waitSig(_: *anyopaque, _: hal.QueueHandle, _: *hal.Signal, _: u64) hal.Error!void {}
+        fn pollSig(_: *anyopaque, _: *const hal.Signal) bool {
+            return true;
+        }
+        fn copyAsync(_: *anyopaque, _: hal.QueueHandle, _: u64, _: u64, _: usize, _: ?*hal.Signal) hal.Error!void {}
+        fn copyBatchAsync(_: *anyopaque, _: hal.QueueHandle, _: u64, _: u64, _: u32, _: ?*hal.Signal) hal.Error!void {}
+        fn copyH2D(_: *anyopaque, _: hal.GpuBuf, _: usize, _: []const u8) hal.Error!void {}
+        fn copyD2H(_: *anyopaque, _: []u8, _: hal.GpuBuf, _: usize) hal.Error!void {}
+        fn allocSig(_: *anyopaque, _: u32) hal.Error!hal.Signal {
+            return error.InvalidGpu;
+        }
+        fn freeSig(_: *anyopaque, _: u32, _: hal.Signal) void {}
+        fn simd(_: *anyopaque, _: u32) u32 {
+            return 144;
+        }
+        fn gfx(_: *anyopaque, _: u32) u32 {
+            return 1030;
+        }
+        fn info(_: *anyopaque, dev: u32) hal.GpuInfo {
+            return .{ .dev_idx = dev, .gpu_id = 0, .drm_render_minor = 128, .simd_count = 144, .gfx_target = 1030 };
+        }
+        fn beginG(_: *anyopaque, _: hal.QueueHandle, _: *hal.AqlGraph) hal.Error!void {}
+        fn endG(_: *anyopaque, _: hal.QueueHandle) hal.Error!void {}
+        fn replayG(_: *anyopaque, _: hal.QueueHandle, _: *const hal.AqlGraph, _: ?*hal.Signal) hal.Error!void {}
+    };
+    var mock_st: MockState = .{};
+    const vt: hal.DeviceHAL.VTable = .{
+        .deinit = MockState.deinit,
+        .initDevices = MockState.initDevs,
+        .allocMem = MockState.allocMem,
+        .importDmabuf = MockState.importDma,
+        .freeMem = MockState.freeMem,
+        .enablePeerAccess = MockState.peer,
+        .loadHsaco = MockState.loadHsaco,
+        .getKernel = MockState.getKernel,
+        .createQueue = MockState.createQ,
+        .destroyQueue = MockState.destroyQ,
+        .submitKernel = MockState.submit,
+        .submitKernelEx = MockState.submitEx,
+        .flushQueue = MockState.flushQ,
+        .submitBarrier = MockState.barrier,
+        .waitSignal = MockState.waitSig,
+        .pollSignal = MockState.pollSig,
+        .submitCopyAsync = MockState.copyAsync,
+        .submitCopyBatchAsync = MockState.copyBatchAsync,
+        .copyH2D = MockState.copyH2D,
+        .copyD2H = MockState.copyD2H,
+        .allocSignal = MockState.allocSig,
+        .freeSignal = MockState.freeSig,
+        .simdCount = MockState.simd,
+        .gfxTarget = MockState.gfx,
+        .gpuInfo = MockState.info,
+        .beginGraphCapture = MockState.beginG,
+        .endGraphCapture = MockState.endG,
+        .replayGraph = MockState.replayG,
+    };
+    const dev: hal.DeviceHAL = .{ .ctx = &mock_st, .vtable = &vt };
+    const mk = try MtpKernels.load(allocator, io, dev, 5, dir_path);
+    try std.testing.expectEqual(@as(usize, 2), mock_st.n_loads);
+    try std.testing.expectEqual(@as(u32, 5), mock_st.devs[0]);
+    try std.testing.expectEqual(@as(u32, 5), mock_st.devs[1]);
+    try std.testing.expectEqual(@as(usize, 0), mk.mxfp8_gemv.module_idx);
+    try std.testing.expectEqual(@as(usize, 1), mk.concat_taps.module_idx);
 }

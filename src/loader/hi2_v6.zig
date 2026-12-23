@@ -729,6 +729,19 @@ pub fn computeV6BlobLayout(
     has_cb3: bool,
     blk_k: u32,
 ) !V6BlobLayout {
+    return computeV6BlobLayoutEx(num_slices, r_slice, k_pad, tile_code_id, total_code_words, has_cb3, blk_k, false);
+}
+
+pub fn computeV6BlobLayoutEx(
+    num_slices: u32,
+    r_slice: u32,
+    k_pad: u32,
+    tile_code_id: []const u8,
+    total_code_words: usize,
+    has_cb3: bool,
+    blk_k: u32,
+    preserve_mixed: bool,
+) !V6BlobLayout {
     if (num_slices == 0 or r_slice == 0 or k_pad == 0) return error.InvalidHi2V6Shape;
     if ((r_slice % TILE_H_V6) != 0 or (k_pad % TILE_W_V6) != 0) return error.InvalidHi2V6Shape;
     const has_blk_scale = (blk_k > 0);
@@ -741,12 +754,11 @@ pub fn computeV6BlobLayout(
 
     const cid0 = tile_code_id[0];
     const spec0 = try codeSpec(cid0);
-    var uniform = true;
+    var uniform = !preserve_mixed;
     for (tile_code_id) |cid| {
         if (cid >= CODES_V6.len) return error.UnknownHi2V6CodeId;
         if (cid != cid0) {
             uniform = false;
-            break;
         }
     }
     if (uniform and total_code_words != total_tiles * spec0.n_words) {

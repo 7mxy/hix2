@@ -1344,6 +1344,7 @@ test {
     _ = deepseek_engram_mtp_test;
     _ = deepseek41_test;
     _ = @import("model/modernbert/test.zig");
+    _ = @import("model/exlr8_test.zig");
     _ = cli_args;
     _ = cli_suites;
     _ = cli_serve;

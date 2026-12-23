@@ -1,6 +1,7 @@
 #pragma once
 // HIX2-KIR Header-Only Scheduling, Buffer Load, Rasterization & Double-Buffer Primitives
 
+#include "hix2_kir_tiles.h"
 #include "hix2_arch_spec.h"
 #include "hix2_common.h"
 
@@ -143,14 +144,258 @@ __device__ __forceinline__ void kir_split_k_range(int nk_total, int split_k, int
     kt1 = ((z + 1) * nk_total) / split_k;
 }
 
-__device__ __forceinline__ __amdgpu_buffer_rsrc_t kir_make_buffer_rsrc(uint64_t va, uint32_t size_bytes) {
-    return __builtin_amdgcn_make_buffer_rsrc(
-        const_cast<void*>(reinterpret_cast<const void*>(va)),
-        static_cast<short>(0),
-        static_cast<int>(size_bytes),
-        0x31014000);
+__device__ __forceinline__ auto kir_make_buffer_rsrc(uint64_t va, uint32_t size_bytes) {
+    return kir_uniform_srsrc(va, size_bytes);
 }
 
+// ---------------------------------------------------------------------------
+// Wave32 Instruction Scheduling, Priority & Partial Counter Drain Primitives
+//   - Zero gfx1250-only s_setreg encodings (portable SOPP s_setprio only).
+//   - Guards GFX11 (RDNA3) VALUTransUseHazard on sched_group_barrier.
+// ---------------------------------------------------------------------------
+namespace kir_sched_mask {
+inline constexpr int kNone = 0x0000;
+inline constexpr int kAllAlu = 0x0001;
+inline constexpr int kValu = 0x0002;      // Covers v_dot2_f32_f16 / sdot4 / dot8 on RDNA1/2.
+inline constexpr int kSalu = 0x0004;
+inline constexpr int kWmma = 0x0008;      // Covers v_wmma_* on RDNA3+ (MFMA on CDNA).
+inline constexpr int kVmem = 0x0010;
+inline constexpr int kVmemRead = 0x0020;
+inline constexpr int kVmemWrite = 0x0040;
+inline constexpr int kDs = 0x0080;
+inline constexpr int kDsRead = 0x0100;
+inline constexpr int kDsWrite = 0x0200;
+inline constexpr int kTrans = 0x0400;
+} // namespace kir_sched_mask
+
+constexpr bool kir_has_valu_trans_hazard(const ArchSpec& arch = kTargetArch) {
+    // RDNA3 (GFX11, vcn_major == 4) requires VA_VDST drain between inline-asm TRANS and VALU.
+    return arch.has_wmma_f16 && (arch.vcn.vcn_major == 4);
+}
+
+constexpr int kir_mma_sched_mask(const ArchSpec& arch = kTargetArch) {
+    return arch.has_wmma_f16 ? kir_sched_mask::kWmma : kir_sched_mask::kValu;
+}
+
+template <int Mask, int Count, int SyncId = 0>
+__device__ __forceinline__ void kir_sched_group() {
+    static_assert(Count >= 0, "kir_sched_group Count must be non-negative");
+    static_assert(
+        !(kir_has_valu_trans_hazard() &&
+          ((Mask & kir_sched_mask::kTrans) != 0) &&
+          ((Mask & (kir_sched_mask::kValu | kir_sched_mask::kAllAlu)) != 0)),
+        "GFX11 VALUTransUseHazard: do not combine TRANS and VALU in one kir_sched_group");
+#if defined(HIX2_RDNA)
+    __builtin_amdgcn_sched_group_barrier(Mask, Count, SyncId);
+#endif
+}
+
+// Portable SOPP s_setprio RAII guard (RDNA1/2/3). Always restores priority 0 on scope exit.
+template <int HighPrio = 1>
+struct KirSetPrioScope {
+    static_assert(HighPrio >= 0 && HighPrio <= 3, "SOPP s_setprio immediate must be in 0..3");
+    static constexpr bool kUsesGfx1250Setreg = false;
+
+    __device__ __forceinline__ KirSetPrioScope() {
+#if defined(HIX2_RDNA)
+        if constexpr (HighPrio > 0) {
+            __builtin_amdgcn_s_setprio(static_cast<short>(HighPrio));
+        }
+#endif
+    }
+
+    __device__ __forceinline__ ~KirSetPrioScope() {
+#if defined(HIX2_RDNA)
+        if constexpr (HighPrio > 0) {
+            __builtin_amdgcn_s_setprio(0);
+        }
+#endif
+    }
+
+    KirSetPrioScope(const KirSetPrioScope&) = delete;
+    KirSetPrioScope& operator=(const KirSetPrioScope&) = delete;
+};
+
+// Partial hardware wait counters (replaces blanket vmcnt(0)/lgkmcnt(0) drains in pipelined loops).
+template <int K>
+__device__ __forceinline__ void kir_wait_vmcnt() {
+    static_assert(K >= 0 && K <= 63, "vmcnt immediate must be in 0..63");
+#if defined(HIX2_RDNA)
+    asm volatile("s_waitcnt vmcnt(%0)" :: "n"(K) : "memory");
+#endif
+}
+
+template <int K>
+__device__ __forceinline__ void kir_wait_lgkmcnt() {
+    static_assert(K >= 0 && K <= 63, "lgkmcnt immediate must be in 0..63");
+#if defined(HIX2_RDNA)
+    asm volatile("s_waitcnt lgkmcnt(%0)" :: "n"(K) : "memory");
+#endif
+}
+
+template <int K>
+__device__ __forceinline__ void kir_wait_vscnt() {
+    static_assert(K >= 0 && K <= 63, "vscnt immediate must be in 0..63");
+#if defined(HIX2_RDNA)
+    asm volatile("s_waitcnt_vscnt null, %0" :: "n"(K) : "memory");
+#endif
+}
+
+template <int VmK, int LgkmK>
+__device__ __forceinline__ void kir_wait_vmcnt_lgkmcnt() {
+    static_assert(VmK >= 0 && VmK <= 63, "vmcnt immediate must be in 0..63");
+    static_assert(LgkmK >= 0 && LgkmK <= 63, "lgkmcnt immediate must be in 0..63");
+#if defined(HIX2_RDNA)
+    asm volatile("s_waitcnt vmcnt(%0) lgkmcnt(%1)" :: "n"(VmK), "n"(LgkmK) : "memory");
+#endif
+}
+
+// ---------------------------------------------------------------------------
+// DLC-only BYPASS_MALL_KEEP_L2 Global Loads (keeps L2 coalescing, protects L3/MALL)
+//   Use for single-use m=1 cold weights when kTargetArch.l3_infinity_cache_mb > 0.
+//   Degrades cleanly to cached loads on RDNA1 (no L3/MALL) and host stubs.
+//   Inline-asm branches declare volatile + "memory" and drain vmcnt(0) so standalone
+//   callers never read uncompleted registers or suffer CSE across stores; hot loops
+//   needing issue-ahead overlap should use kir_gl::try_make_srsrc() +
+//   kir_raw_buffer_load_{b32,b128}<KirCoherency::BYPASS_MALL_KEEP_L2>().
+// ---------------------------------------------------------------------------
+__device__ __forceinline__ uint32_t kir_load_u32_dlc(G_CPTR(uint32_t) p) {
+#if defined(HIX2_RDNA2)
+    if constexpr (kTargetArch.l3_infinity_cache_mb > 0) {
+        uint32_t v;
+        asm volatile(
+            "global_load_dword %0, %1, off dlc\n\ts_waitcnt vmcnt(0)"
+            : "=v"(v) : "v"(p) : "memory");
+        return v;
+    }
+    return *p;
+#elif defined(HIX2_RDNA3)
+    if constexpr (kTargetArch.l3_infinity_cache_mb > 0) {
+        uint32_t v;
+        asm volatile(
+            "global_load_b32 %0, %1, off dlc\n\ts_waitcnt vmcnt(0)"
+            : "=v"(v) : "v"(p) : "memory");
+        return v;
+    }
+    return *p;
+#else
+    return *p;
+#endif
+}
+
+__device__ __forceinline__ kir_u32x4 kir_load_u4_dlc(G_CPTR(kir_u32x4) p) {
+#if defined(HIX2_RDNA2)
+    if constexpr (kTargetArch.l3_infinity_cache_mb > 0) {
+        kir_u32x4 v;
+        asm volatile(
+            "global_load_dwordx4 %0, %1, off dlc\n\ts_waitcnt vmcnt(0)"
+            : "=v"(v) : "v"(p) : "memory");
+        return v;
+    }
+    return *p;
+#elif defined(HIX2_RDNA3)
+    if constexpr (kTargetArch.l3_infinity_cache_mb > 0) {
+        kir_u32x4 v;
+        asm volatile(
+            "global_load_b128 %0, %1, off dlc\n\ts_waitcnt vmcnt(0)"
+            : "=v"(v) : "v"(p) : "memory");
+        return v;
+    }
+    return *p;
+#else
+    return *p;
+#endif
+}
+
+__device__ __forceinline__ uint4 kir_load_uint4_dlc(G_CPTR(uint4) p) {
+    const kir_u32x4 v = kir_load_u4_dlc(reinterpret_cast<G_CPTR(kir_u32x4)>(p));
+    return make_uint4(v[0], v[1], v[2], v[3]);
+}
+
+// hint_bits matches Hix2V5GemvA8Args::use_slc: bit 0 = SLC, bit 1 = disable CID18,
+// bit 2 = HIX2_V5_KIR_PREFETCH_BIT (#242), bit 3 = DLC-only (BYPASS_MALL_KEEP_L2).
+// Standalone synchronous fallback: hot loops MUST use kir_load_u32_policy_view() /
+// kir_raw_buffer_load_{b32,b128}<BYPASS_MALL_KEEP_L2>() so loads stay asynchronous.
+inline constexpr uint32_t kKirCacheHintSlc = 1u << 0;
+inline constexpr uint32_t kKirCacheHintDlc = 1u << 3;
+
+// Asynchronous wave-uniform raw-buffer view for compiler-tracked DLC-only (BYPASS_MALL_KEEP_L2)
+// weight loops (zero s_waitcnt vmcnt(0) stalls; views > 4 GiB-1 cleanly degrade to async cached loads).
+struct KirRawBufferView {
+    uint64_t base_va;
+    decltype(kir_uniform_srsrc(0ull, 0u)) srsrc;
+    bool valid;
+};
+
+__device__ __forceinline__ uint32_t kir_dlc_srsrc_bytes32(uint64_t size_bytes, bool enable) {
+    const bool ok = enable &&
+                    (size_bytes > 0ull) &&
+                    (size_bytes <= 0xFFFFFFFFull) &&
+                    (kTargetArch.l3_infinity_cache_mb > 0);
+    return ok ? static_cast<uint32_t>(size_bytes) : 0u;
+}
+
+__device__ __forceinline__ KirRawBufferView kir_make_raw_buffer_view(
+    uint64_t base_va,
+    uint64_t size_bytes,
+    bool enable) {
+    const uint32_t bytes32 = kir_dlc_srsrc_bytes32(size_bytes, enable);
+    const bool ok = (bytes32 != 0u);
+    return KirRawBufferView{
+        base_va,
+        kir_uniform_srsrc(ok ? base_va : 0ull, bytes32),
+        ok,
+    };
+}
+
+__device__ __forceinline__ uint32_t kir_load_u32_policy_view(
+    G_CPTR(uint32_t) __restrict__ p,
+    const KirRawBufferView& view,
+    uint32_t hint_bits) {
+    if ((hint_bits & kKirCacheHintSlc) != 0u) {
+#if defined(HIX2_RDNA)
+        return __builtin_nontemporal_load(p);
+#else
+        return *p;
+#endif
+    }
+    if ((hint_bits & kKirCacheHintDlc) != 0u && view.valid) {
+        const uint64_t byte_off = reinterpret_cast<uint64_t>(p) - view.base_va;
+        return kir_raw_buffer_load_b32<KirCoherency::BYPASS_MALL_KEEP_L2>(
+            view.srsrc, static_cast<uint32_t>(byte_off));
+    }
+    return *p;
+}
+
+__device__ __forceinline__ uint32_t kir_load_u32_policy(G_CPTR(uint32_t) p, uint32_t hint_bits) {
+    if ((hint_bits & kKirCacheHintSlc) != 0u) {
+#if defined(HIX2_RDNA)
+        return __builtin_nontemporal_load(p);
+#else
+        return *p;
+#endif
+    }
+    if ((hint_bits & kKirCacheHintDlc) != 0u) {
+        return kir_load_u32_dlc(p);
+    }
+    return *p;
+}
+
+__device__ __forceinline__ kir_u32x4 kir_load_u4_policy(G_CPTR(kir_u32x4) p, uint32_t hint_bits) {
+    if ((hint_bits & kKirCacheHintSlc) != 0u) {
+#if defined(HIX2_RDNA)
+        return __builtin_nontemporal_load(p);
+#else
+        return *p;
+#endif
+    }
+    if ((hint_bits & kKirCacheHintDlc) != 0u) {
+        return kir_load_u4_dlc(p);
+    }
+    return *p;
+}
+
+#if defined(HIX2_RDNA)
 template <int Aux = 0>
 __device__ __forceinline__ u32x4 kir_buffer_load_b128(
     const __amdgpu_buffer_rsrc_t& rsrc,
@@ -225,6 +470,7 @@ __device__ __forceinline__ void kir_load_tile_abb(
         }
     }
 }
+#endif
 
 template <class P>
 __device__ __forceinline__ void kir_store_tile_a_lds(
@@ -352,6 +598,60 @@ __device__ __forceinline__ void kir_run_k_loop(
             compute(0);
             if (kt + 1 < kt1) __syncthreads();
         }
+    }
+}
+
+// 4-wave/CU (or 8-wave/WGP) Ping-Pong Double-Buffer K-loop for RDNA Wave32:
+//   - No warp specialization / setmaxnreg / mbarrier (uniform VGPR/WG budget on RDNA).
+//   - Upper wave half staggers by 1 barrier so math (s_setprio(1)) overlaps peer VMEM/LDS.
+//   - Barrier count is strictly identical (2 + 2 * (kt1 - kt0)) on both halves; zero race
+//     because lstore(next) always targets the opposite buffer from compute(cur).
+template <int BlockWaves, int VmWait = 0, class GLoadFn, class LStoreFn, class ComputeFn>
+__device__ __forceinline__ void kir_run_k_loop_pingpong(
+    int kt0,
+    int kt1,
+    int wave,
+    GLoadFn&& gload,
+    LStoreFn&& lstore,
+    ComputeFn&& compute) {
+    static_assert(kTargetArch.simds_per_cu == 2, "RDNA ping-pong assumes 2 SIMDs per CU");
+    static_assert(
+        BlockWaves == 4 || BlockWaves == 8,
+        "Use 4 waves/CU (2 w/SIMD) or 8 waves/WGP (2 w/SIMD across 2 CUs)");
+    if (kt0 >= kt1) return;
+
+    const bool upper_half = (wave >= (BlockWaves / 2));
+    gload(kt0);
+    kir_wait_vmcnt<VmWait>();
+    lstore(0);
+    __syncthreads();
+
+    if (upper_half) {
+        __syncthreads();
+    }
+
+    int cur = 0;
+    for (int kt = kt0; kt < kt1; ++kt) {
+        const bool has_next = (kt + 1 < kt1);
+        const int next = cur ^ 1;
+        if (has_next) {
+            gload(kt + 1);
+        }
+        __syncthreads();
+        {
+            KirSetPrioScope<1> prio_math;
+            compute(cur);
+        }
+        if (has_next) {
+            kir_wait_vmcnt<VmWait>();
+            lstore(next);
+        }
+        __syncthreads();
+        cur = next;
+    }
+
+    if (!upper_half) {
+        __syncthreads();
     }
 }
 

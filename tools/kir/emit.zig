@@ -1163,10 +1163,13 @@ pub fn emitHi2V6GemmHip(allocator: std.mem.Allocator) ![]u8 {
         \\    const bool single_blk = has_bs && (desc->blk_k == desc->k_cols);
         \\    const bool blk_per_kt = has_bs && !single_blk;
         \\    V6HalfAccum acc;
-        \\    if ((args.use_slc & 1u) != 0u) {
-        \\        v6_gemv_a8_half_accum<true>(desc, rt, xrow, static_cast<int>(half), static_cast<int>(lane), 32, n_kt, args.x_i8_va, blk_per_kt, acc, args.use_slc);
+        \\    const uint32_t cache_hint = hix2_readfirst_u32(args.use_slc);
+        \\    if ((cache_hint & hix2_kir::kKirCacheHintSlc) != 0u) {
+        \\        v6_gemv_a8_half_accum<true, false>(desc, rt, xrow, static_cast<int>(half), static_cast<int>(lane), 32, n_kt, args.x_i8_va, blk_per_kt, acc, cache_hint);
+        \\    } else if ((cache_hint & kHix2V6UseDlcBypassMall) != 0u) {
+        \\        v6_gemv_a8_half_accum<false, true>(desc, rt, xrow, static_cast<int>(half), static_cast<int>(lane), 32, n_kt, args.x_i8_va, blk_per_kt, acc, cache_hint);
         \\    } else {
-        \\        v6_gemv_a8_half_accum<false>(desc, rt, xrow, static_cast<int>(half), static_cast<int>(lane), 32, n_kt, args.x_i8_va, blk_per_kt, acc, args.use_slc);
+        \\        v6_gemv_a8_half_accum<false, false>(desc, rt, xrow, static_cast<int>(half), static_cast<int>(lane), 32, n_kt, args.x_i8_va, blk_per_kt, acc, cache_hint);
         \\    }
         \\    v6_gemv_a8_store_half(args, desc, rt, pid, xrow, half, lane, acc.reduce(lane), single_blk);
         \\}
@@ -1194,10 +1197,13 @@ pub fn emitHi2V6GemmHip(allocator: std.mem.Allocator) ![]u8 {
         \\    const bool single_blk = has_bs && (desc->blk_k == desc->k_cols);
         \\    const bool blk_per_kt = has_bs && !single_blk;
         \\    V6HalfAccum acc;
-        \\    if ((args.use_slc & 1u) != 0u) {
-        \\        v6_gemv_a8_half_accum<true>(desc, rt, xrow, static_cast<int>(half), static_cast<int>(sk_part * 32u + lane), 64, n_kt, args.x_i8_va, blk_per_kt, acc, args.use_slc);
+        \\    const uint32_t cache_hint = hix2_readfirst_u32(args.use_slc);
+        \\    if ((cache_hint & hix2_kir::kKirCacheHintSlc) != 0u) {
+        \\        v6_gemv_a8_half_accum<true, false>(desc, rt, xrow, static_cast<int>(half), static_cast<int>(sk_part * 32u + lane), 64, n_kt, args.x_i8_va, blk_per_kt, acc, cache_hint);
+        \\    } else if ((cache_hint & kHix2V6UseDlcBypassMall) != 0u) {
+        \\        v6_gemv_a8_half_accum<false, true>(desc, rt, xrow, static_cast<int>(half), static_cast<int>(sk_part * 32u + lane), 64, n_kt, args.x_i8_va, blk_per_kt, acc, cache_hint);
         \\    } else {
-        \\        v6_gemv_a8_half_accum<false>(desc, rt, xrow, static_cast<int>(half), static_cast<int>(sk_part * 32u + lane), 64, n_kt, args.x_i8_va, blk_per_kt, acc, args.use_slc);
+        \\        v6_gemv_a8_half_accum<false, false>(desc, rt, xrow, static_cast<int>(half), static_cast<int>(sk_part * 32u + lane), 64, n_kt, args.x_i8_va, blk_per_kt, acc, cache_hint);
         \\    }
         \\    const float w_acc = acc.reduce(lane);
         \\    if (lane < 8u) {
@@ -1223,10 +1229,13 @@ pub fn emitHi2V6GemmHip(allocator: std.mem.Allocator) ![]u8 {
         \\    if (!v6_gemv_a8_prologue(args, pid, desc, xrow, n_rt, n_kt)) return;
         \\    if (n_kt <= 0 || n_kt > 16) return;
         \\
-        \\    if ((args.use_slc & 1u) != 0u) {
-        \\        v6_gemv_a8_smallk_body<true>(args, desc, pid, xrow, lane, n_rt, n_kt);
+        \\    const uint32_t cache_hint = hix2_readfirst_u32(args.use_slc);
+        \\    if ((cache_hint & hix2_kir::kKirCacheHintSlc) != 0u) {
+        \\        v6_gemv_a8_smallk_body<true, false>(args, desc, pid, xrow, lane, n_rt, n_kt);
+        \\    } else if ((cache_hint & kHix2V6UseDlcBypassMall) != 0u) {
+        \\        v6_gemv_a8_smallk_body<false, true>(args, desc, pid, xrow, lane, n_rt, n_kt);
         \\    } else {
-        \\        v6_gemv_a8_smallk_body<false>(args, desc, pid, xrow, lane, n_rt, n_kt);
+        \\        v6_gemv_a8_smallk_body<false, false>(args, desc, pid, xrow, lane, n_rt, n_kt);
         \\    }
         \\}
         \\
@@ -1267,7 +1276,7 @@ pub fn emitHi2V6GemmHip(allocator: std.mem.Allocator) ![]u8 {
         \\    if ((hix2_readfirst_u32(desc->flags) & HIX2_HI2V6_FLAG_SOA) == 0u) {
         \\        v6_gemv_a8_multi_coop_non_soa<6, true>(
         \\            desc, rt, wave, lane, m_cnt, 0u, xr_lo, xr_hi, op_lo, op_hi,
-        \\            args.x_i8_va, args.x_sc_va, args.out_va, args.out_stride, args.out_f32);
+        \\            args.x_i8_va, args.x_sc_va, args.out_va, args.out_stride, args.out_f32, args.use_slc);
         \\    } else if (wave < 4u) {
         \\        v6_gemv_a8_multi_soa_exec<6, true>(
         \\            desc, rt, wave, lane, m_cnt, 0u, xr_lo, xr_hi, op_lo, op_hi,

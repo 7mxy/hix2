@@ -7,6 +7,7 @@ const abi = @import("abi");
 const util = @import("util");
 const hal = @import("../../hal/hal.zig");
 const arch_spec = @import("../../gpu/arch_spec.zig");
+const hi2_cache_hint = @import("../../gpu/hi2_cache_hint.zig");
 const aql_graph = @import("../../hal/aql_graph.zig");
 const arena_mod = @import("../../mem/arena.zig");
 const expert_pager = @import("../../mem/expert_pager.zig");
@@ -691,6 +692,7 @@ pub const Runner = struct {
     m5_batch_mtp: bool = true,
     m5_plain8_gemv: bool = true,
     m5_smalln_gemv: bool = true,
+    dlc_bypass_mode: hi2_cache_hint.DlcBypassMode = .auto,
     graphs: std.ArrayList(GraphEntry) = .empty,
     graph_clock: u64 = 0,
     host_tok_buf: [MAX_LOGIT_ROWS]u32 = @splat(0),
@@ -839,6 +841,9 @@ pub const Runner = struct {
             .m5_batch_mtp = util.env.isM5BatchMtpEnabled(),
             .m5_plain8_gemv = util.env.isM5Plain8GemvEnabled(),
             .m5_smalln_gemv = util.env.isM5SmallnGemvEnabled(),
+            .dlc_bypass_mode = hi2_cache_hint.parseDlcBypassMode(
+                if (std.c.getenv("HIX2_KIR_DLC_BYPASS")) |raw| std.mem.sliceTo(raw, 0) else null,
+            ),
         };
         errdefer {
             for (0..sig_cnt) |ri| {
@@ -1464,7 +1469,12 @@ pub const Runner = struct {
                 if (m_tokens <= 8) {
                     const spec = arch_spec.specForGfxTarget(self.device.gfxTarget(rk.dev_idx));
                     const bpw_x16: u32 = arch_spec.hi2V6BpwX16(hm.desc0.n_words);
-                    const slc_bit: u32 = if (arch_spec.useSlcForMatrix(spec, m_tokens, 16, hm.rows, hm.cols, bpw_x16, false)) 1 else 0;
+                    const slc_bit: u32 = hi2_cache_hint.hi2V6CacheHintBitsWithMode(
+                        spec,
+                        m_tokens,
+                        arch_spec.useSlcForMatrix(spec, m_tokens, 16, hm.rows, hm.cols, bpw_x16, false),
+                        self.dlc_bypass_mode,
+                    );
                     const dv = abi.Hix2V5GemvA8Args{
                         .x_i8_va = rk.scratch.x_i8.va,
                         .x_sc_va = rk.scratch.x_sc.va,
@@ -1476,7 +1486,8 @@ pub const Runner = struct {
                         .expert_mod = 1,
                         .x_src_div = 1,
                         .out_f32 = 0,
-                        .use_slc = arch_spec.v5GemvUseSlcFlags(slc_bit != 0, !self.m5_cid18_gemv, util.env.isKirPrefetchEnabled()),
+                        .use_slc = arch_spec.v5GemvUseSlcFlags((slc_bit & 1) != 0, !self.m5_cid18_gemv, util.env.isKirPrefetchEnabled()) |
+                            (slc_bit & hi2_cache_hint.HI2V6_CACHE_HINT_DLC_BYPASS_MALL),
                     };
                     const v6_soa = (hm.desc0.flags & abi.HIX2_HI2V6_FLAG_SOA) != 0;
                     const no_cb3 = (hm.desc0.flags & abi.HIX2_HI2V6_FLAG_HAS_CB3) == 0;
@@ -2116,7 +2127,12 @@ pub const Runner = struct {
                     try self.submitKernel(rk, rk.k.qwen4_moe_group_small_m.?, .{ 1, 1, 1 }, .{ 64, 1, 1 }, &ga);
 
                     const spec = arch_spec.specForGfxTarget(self.device.gfxTarget(rk.dev_idx));
-                    const w1_slc: u32 = if (arch_spec.useSlcForMoe(spec, sub_m, eb.n_experts, eb.w1_rows_local, eb.w1_cols, arch_spec.hi2V6BpwX16(eb.w1_desc0.n_words))) 1 else 0;
+                    const w1_slc: u32 = hi2_cache_hint.hi2V6CacheHintBitsWithMode(
+                        spec,
+                        sub_m,
+                        arch_spec.useSlcForMoe(spec, sub_m, eb.n_experts, eb.w1_rows_local, eb.w1_cols, arch_spec.hi2V6BpwX16(eb.w1_desc0.n_words)),
+                        self.dlc_bypass_mode,
+                    );
                     const g1 = abi.Hix2V5GemvA8GroupedArgs{
                         .x_i8_va = rk.scratch.x_i8.va,
                         .x_sc_va = rk.scratch.x_sc.va,
@@ -2126,7 +2142,8 @@ pub const Runner = struct {
                         .out_va = rk.scratch.moe_slot_w1.va,
                         .out_stride = eb.w1_rows_local,
                         .out_f32 = 0,
-                        .use_slc = arch_spec.v5GemvUseSlcFlags(w1_slc != 0, !self.m5_cid18_gemv, util.env.isKirPrefetchEnabled()),
+                        .use_slc = arch_spec.v5GemvUseSlcFlags((w1_slc & 1) != 0, !self.m5_cid18_gemv, util.env.isKirPrefetchEnabled()) |
+                            (w1_slc & hi2_cache_hint.HI2V6_CACHE_HINT_DLC_BYPASS_MALL),
                         .x_is_pid = 0,
                     };
                     try self.submitKernel(rk, selectV6GroupedKernel(&rk.k, moe_plan.w1_fast_cid), .{ (eb.w1_rows_local + 15) / 16, sub_pairs, 1 }, .{ moe_plan.w1_blk, 1, 1 }, &g1);
@@ -2162,7 +2179,12 @@ pub const Runner = struct {
                         try self.quantizeInputFwht(rk, rk.scratch.moe_slot_w1.va, sub_pairs, eb.w2_cols_local, eb.w2_col_off);
                     }
 
-                    const w2_slc: u32 = if (arch_spec.useSlcForMoe(spec, sub_m, eb.n_experts, eb.w2_rows, eb.w2_cols_local, arch_spec.hi2V6BpwX16(eb.w2_desc0.n_words))) 1 else 0;
+                    const w2_slc: u32 = hi2_cache_hint.hi2V6CacheHintBitsWithMode(
+                        spec,
+                        sub_m,
+                        arch_spec.useSlcForMoe(spec, sub_m, eb.n_experts, eb.w2_rows, eb.w2_cols_local, arch_spec.hi2V6BpwX16(eb.w2_desc0.n_words)),
+                        self.dlc_bypass_mode,
+                    );
                     const g2 = abi.Hix2V5GemvA8GroupedArgs{
                         .x_i8_va = rk.scratch.x_i8.va,
                         .x_sc_va = rk.scratch.x_sc.va,
@@ -2172,7 +2194,8 @@ pub const Runner = struct {
                         .out_va = rk.scratch.moe_slot_w2.va,
                         .out_stride = eb.w2_rows,
                         .out_f32 = 0,
-                        .use_slc = arch_spec.v5GemvUseSlcFlags(w2_slc != 0, !self.m5_cid18_gemv, util.env.isKirPrefetchEnabled()),
+                        .use_slc = arch_spec.v5GemvUseSlcFlags((w2_slc & 1) != 0, !self.m5_cid18_gemv, util.env.isKirPrefetchEnabled()) |
+                            (w2_slc & hi2_cache_hint.HI2V6_CACHE_HINT_DLC_BYPASS_MALL),
                         .x_is_pid = 1,
                     };
                     try self.submitKernel(rk, selectV6GroupedKernel(&rk.k, moe_plan.w2_fast_cid), .{ (eb.w2_rows + 15) / 16, sub_pairs, 1 }, .{ moe_plan.w2_blk, 1, 1 }, &g2);

@@ -2,6 +2,8 @@
 
 #include "hix2_arch_spec.h"
 #include "hix2_common.h"
+#include "hix2_kir_epilogue.h"
+#include "hix2_kir_sched.h"
 #include "hix2_rdna.h"
 #include "hix2_wmma.h"
 #include "common/hix2_quant_abi.h"
@@ -170,6 +172,31 @@ __device__ __forceinline__ void kir_v6_pf_dot4_64x128x64_impl(Hix2V6PfDot4Args a
     const bool w_valid0 = (w_row_g0 < N);
     const bool w_valid1 = (w_row_g1 < N);
 
+    // Single-use W_i8 (tiles_m == 1) bypasses MALL/L3 via compiler-tracked raw_buffer_load
+    // DLC-only (preserving L2 coalescing & async vmcnt overlap without serializing vmcnt(0)).
+    // Views > 4 GiB-1 fail the checked byte bound and fall back cleanly to cached global loads.
+    // Construct __amdgpu_buffer_rsrc_t directly (Clang 24 rejects `{}` brace-init on it).
+    const bool want_w_dlc = (tiles_m == 1) && (kTargetArch.l3_infinity_cache_mb > 0);
+    kir_gl<int8_t, 1, 1, -1, -1, false> g_w_i8(
+        w_i8, 1u, 1u, static_cast<uint32_t>(N), static_cast<uint32_t>(K));
+    uint64_t w_total_bytes = 0ull;
+    const bool w_dlc_sr = want_w_dlc &&
+                          g_w_i8.checked_total_bytes(w_total_bytes) &&
+                          (w_total_bytes > 0ull) &&
+                          (w_total_bytes <= decltype(g_w_i8)::kMaxBufferRsrcBytes);
+    const auto w_srsrc = kir_uniform_srsrc(
+        w_dlc_sr ? reinterpret_cast<uint64_t>(w_i8) : 0ull,
+        w_dlc_sr ? static_cast<uint32_t>(w_total_bytes) : 0u);
+    auto load_w_u4 = [&](int row_g, int col_k) __attribute__((always_inline)) -> uint4 {
+        const uint64_t byte_off = static_cast<uint64_t>(row_g) * static_cast<uint64_t>(K) + static_cast<uint64_t>(col_k);
+        if (w_dlc_sr) {
+            const kir_u32x4 q = kir_raw_buffer_load_b128<KirCoherency::BYPASS_MALL_KEEP_L2>(
+                w_srsrc, static_cast<uint32_t>(byte_off));
+            return make_uint4(q[0], q[1], q[2], q[3]);
+        }
+        return *reinterpret_cast<G_CPTR(uint4)>(w_i8 + byte_off);
+    };
+
     auto prefetch_k64 = [&](int kt64, uint4& av, uint4& wv0, uint4& wv1) __attribute__((always_inline)) {
         const int ka = kt64 * 64 + a_k4 * 16;
         if (a_valid && ka < K) {
@@ -179,12 +206,12 @@ __device__ __forceinline__ void kir_v6_pf_dot4_64x128x64_impl(Hix2V6PfDot4Args a
         }
         const int kw = kt64 * 64 + w_k4 * 16;
         if (w_valid0 && kw < K) {
-            wv0 = *reinterpret_cast<G_CPTR(uint4)>(w_i8 + static_cast<uint64_t>(w_row_g0) * K + kw);
+            wv0 = load_w_u4(w_row_g0, kw);
         } else {
             wv0 = make_uint4(0u, 0u, 0u, 0u);
         }
         if (w_valid1 && kw < K) {
-            wv1 = *reinterpret_cast<G_CPTR(uint4)>(w_i8 + static_cast<uint64_t>(w_row_g1) * K + kw);
+            wv1 = load_w_u4(w_row_g1, kw);
         } else {
             wv1 = make_uint4(0u, 0u, 0u, 0u);
         }
@@ -239,21 +266,26 @@ __device__ __forceinline__ void kir_v6_pf_dot4_64x128x64_impl(Hix2V6PfDot4Args a
             prefetch_k64(kt64 + 1, a_pref, w_pref0, w_pref1);
         }
 
-        #pragma nounroll
-        for (int kk = 0; kk < 4; ++kk) {
-            const int k_off = (kk ^ sw_l16) << 2;
-            const uint4 av0 = *reinterpret_cast<const uint4*>(&sA_w[m0_w + 0][k_off]);
-            const uint4 av1 = *reinterpret_cast<const uint4*>(&sA_w[m0_w + 16][k_off]);
-            const uint4 wv0 = *reinterpret_cast<const uint4*>(&sW_w[n0_w + 0][k_off]);
-            const uint4 wv1 = *reinterpret_cast<const uint4*>(&sW_w[n0_w + 16][k_off]);
-            const hix2_i32x4 a0 = {static_cast<int>(av0.x), static_cast<int>(av0.y), static_cast<int>(av0.z), static_cast<int>(av0.w)};
-            const hix2_i32x4 a1 = {static_cast<int>(av1.x), static_cast<int>(av1.y), static_cast<int>(av1.z), static_cast<int>(av1.w)};
-            const hix2_i32x4 b0 = {static_cast<int>(wv0.x), static_cast<int>(wv0.y), static_cast<int>(wv0.z), static_cast<int>(wv0.w)};
-            const hix2_i32x4 b1 = {static_cast<int>(wv1.x), static_cast<int>(wv1.y), static_cast<int>(wv1.z), static_cast<int>(wv1.w)};
-            acc[0][0] = hix2_wmma_i32_s8(a0, b0, acc[0][0]);
-            acc[0][1] = hix2_wmma_i32_s8(a0, b1, acc[0][1]);
-            acc[1][0] = hix2_wmma_i32_s8(a1, b0, acc[1][0]);
-            acc[1][1] = hix2_wmma_i32_s8(a1, b1, acc[1][1]);
+        {
+            KirSetPrioScope<1> prio_wmma;
+            #pragma nounroll
+            for (int kk = 0; kk < 4; ++kk) {
+                const int k_off = (kk ^ sw_l16) << 2;
+                const uint4 av0 = *reinterpret_cast<const uint4*>(&sA_w[m0_w + 0][k_off]);
+                const uint4 av1 = *reinterpret_cast<const uint4*>(&sA_w[m0_w + 16][k_off]);
+                const uint4 wv0 = *reinterpret_cast<const uint4*>(&sW_w[n0_w + 0][k_off]);
+                const uint4 wv1 = *reinterpret_cast<const uint4*>(&sW_w[n0_w + 16][k_off]);
+                const hix2_i32x4 a0 = {static_cast<int>(av0.x), static_cast<int>(av0.y), static_cast<int>(av0.z), static_cast<int>(av0.w)};
+                const hix2_i32x4 a1 = {static_cast<int>(av1.x), static_cast<int>(av1.y), static_cast<int>(av1.z), static_cast<int>(av1.w)};
+                const hix2_i32x4 b0 = {static_cast<int>(wv0.x), static_cast<int>(wv0.y), static_cast<int>(wv0.z), static_cast<int>(wv0.w)};
+                const hix2_i32x4 b1 = {static_cast<int>(wv1.x), static_cast<int>(wv1.y), static_cast<int>(wv1.z), static_cast<int>(wv1.w)};
+                kir_sched_group<kir_sched_mask::kDsRead, 4, 1>();
+                acc[0][0] = hix2_wmma_i32_s8(a0, b0, acc[0][0]);
+                acc[0][1] = hix2_wmma_i32_s8(a0, b1, acc[0][1]);
+                acc[1][0] = hix2_wmma_i32_s8(a1, b0, acc[1][0]);
+                acc[1][1] = hix2_wmma_i32_s8(a1, b1, acc[1][1]);
+                kir_sched_group<kir_mma_sched_mask(), 4, 1>();
+            }
         }
 
         if constexpr (HAS_BLK_SCALE) {
@@ -391,33 +423,35 @@ __device__ __forceinline__ void kir_v6_pf_dot4_64x128x64_impl(Hix2V6PfDot4Args a
             prefetch_k64(kt64 + 1, a_pref, w_pref0, w_pref1);
         }
 
-        // Stream LDS slices through single ar/wr temporaries so prefetch_k64 overlaps kt64+1 within VGPR budget.
-        #pragma unroll 4
-        for (int kk = 0; kk < 16; ++kk) {
-            const uint4 ar_cur = *reinterpret_cast<const uint4*>(&sA[kk][swz_idx(kk, m_lds)]);
-            const int av[4] = {
-                static_cast<int>(ar_cur.x), static_cast<int>(ar_cur.y),
-                static_cast<int>(ar_cur.z), static_cast<int>(ar_cur.w),
-            };
-            {
-                const uint4 wr = *reinterpret_cast<const uint4*>(&sW[kk][swz_idx(kk, n_lds0)]);
+        // Wave32 scheduled sdot4 loop: boost compute window with SOPP s_setprio(1) and pin
+        // DS_READ (3x b128) : VALU (32x sdot4) issue ratio so prefetch_k64 overlaps kt64+1.
+        {
+            KirSetPrioScope<1> prio_sdot;
+            #pragma unroll 4
+            for (int kk = 0; kk < 16; ++kk) {
+                const uint4 ar_cur = *reinterpret_cast<const uint4*>(&sA[kk][swz_idx(kk, m_lds)]);
+                const uint4 wr0 = *reinterpret_cast<const uint4*>(&sW[kk][swz_idx(kk, n_lds0)]);
+                const uint4 wr1 = *reinterpret_cast<const uint4*>(&sW[kk][swz_idx(kk, n_lds1)]);
+                kir_sched_group<kir_sched_mask::kDsRead, 3, 1>();
+                const int av[4] = {
+                    static_cast<int>(ar_cur.x), static_cast<int>(ar_cur.y),
+                    static_cast<int>(ar_cur.z), static_cast<int>(ar_cur.w),
+                };
                 #pragma unroll
                 for (int r = 0; r < 4; ++r) {
-                    tmp[r][0] = sdot4_i8(static_cast<int>(wr.x), av[r], tmp[r][0]);
-                    tmp[r][1] = sdot4_i8(static_cast<int>(wr.y), av[r], tmp[r][1]);
-                    tmp[r][2] = sdot4_i8(static_cast<int>(wr.z), av[r], tmp[r][2]);
-                    tmp[r][3] = sdot4_i8(static_cast<int>(wr.w), av[r], tmp[r][3]);
+                    tmp[r][0] = sdot4_i8(static_cast<int>(wr0.x), av[r], tmp[r][0]);
+                    tmp[r][1] = sdot4_i8(static_cast<int>(wr0.y), av[r], tmp[r][1]);
+                    tmp[r][2] = sdot4_i8(static_cast<int>(wr0.z), av[r], tmp[r][2]);
+                    tmp[r][3] = sdot4_i8(static_cast<int>(wr0.w), av[r], tmp[r][3]);
                 }
-            }
-            {
-                const uint4 wr = *reinterpret_cast<const uint4*>(&sW[kk][swz_idx(kk, n_lds1)]);
                 #pragma unroll
                 for (int r = 0; r < 4; ++r) {
-                    tmp[r][4] = sdot4_i8(static_cast<int>(wr.x), av[r], tmp[r][4]);
-                    tmp[r][5] = sdot4_i8(static_cast<int>(wr.y), av[r], tmp[r][5]);
-                    tmp[r][6] = sdot4_i8(static_cast<int>(wr.z), av[r], tmp[r][6]);
-                    tmp[r][7] = sdot4_i8(static_cast<int>(wr.w), av[r], tmp[r][7]);
+                    tmp[r][4] = sdot4_i8(static_cast<int>(wr1.x), av[r], tmp[r][4]);
+                    tmp[r][5] = sdot4_i8(static_cast<int>(wr1.y), av[r], tmp[r][5]);
+                    tmp[r][6] = sdot4_i8(static_cast<int>(wr1.z), av[r], tmp[r][6]);
+                    tmp[r][7] = sdot4_i8(static_cast<int>(wr1.w), av[r], tmp[r][7]);
                 }
+                kir_sched_group<kir_mma_sched_mask(), 32, 1>();
             }
         }
 
@@ -485,12 +519,13 @@ __device__ __forceinline__ void kir_v6_pf_dot4_64x128x64_impl(Hix2V6PfDot4Args a
                     const int col = n_base + wn * 32 + ln * 8 + c;
                     if (col < N) {
                         const float raw = HAS_BLK_SCALE ? facc[r][c] : static_cast<float>(tmp[r][c]);
-                        const float prod = raw * (rs_c[c] * xs);
-                        const uint64_t off = static_cast<uint64_t>(row) * args.out_stride + col;
+                        const kir_epilogue_chain<KirEpiScale> epi{{rs_c[c] * xs}, {}};
                         if (out_f32) {
-                            reinterpret_cast<G_PTR(float)>(args.out_va)[off] = prod;
+                            kir_epilogue_store_f32(
+                                epi, reinterpret_cast<G_PTR(float)>(args.out_va), args.out_stride, row, col, raw);
                         } else {
-                            reinterpret_cast<G_PTR(uint16_t)>(args.out_va)[off] = hix2_f2h_bits(prod);
+                            kir_epilogue_store_f16(
+                                epi, reinterpret_cast<G_PTR(uint16_t)>(args.out_va), args.out_stride, row, col, raw);
                         }
                     }
                 }

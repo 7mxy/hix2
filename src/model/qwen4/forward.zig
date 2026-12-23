@@ -24,6 +24,7 @@ const cpu_tail = @import("../../cpu/cpu_tail.zig");
 const step_pipeline = @import("../../sched/step_pipeline.zig");
 const arch_spec = @import("../../gpu/arch_spec.zig");
 const moe_adaptive_skip = @import("../moe_adaptive_skip.zig");
+const hi2_cache_hint = @import("../../gpu/hi2_cache_hint.zig");
 
 const q_pipe = types.q_pipe;
 const q_par = types.q_par;
@@ -96,9 +97,37 @@ fn archIdFromGfxTarget(gfx_target: u32) arch_spec.ArchId {
     return arch_spec.archIdFromGfxTarget(gfx_target);
 }
 
-fn computeV6GemvUseSlcQuant(gfx_target: u32, m_tokens: u32, r_total: u32, k_cols: u32, bpw_x16: u32) u32 {
+var qwen4_dlc_bypass_mode_cached = std.atomic.Value(u8).init(0);
+
+fn qwen4DlcBypassMode() hi2_cache_hint.DlcBypassMode {
+    const cached = qwen4_dlc_bypass_mode_cached.load(.acquire);
+    if (cached != 0) return @enumFromInt(cached - 1);
+    const mode = hi2_cache_hint.parseDlcBypassMode(
+        if (std.c.getenv("HIX2_KIR_DLC_BYPASS")) |raw| std.mem.sliceTo(raw, 0) else null,
+    );
+    qwen4_dlc_bypass_mode_cached.store(@as(u8, @intFromEnum(mode)) + 1, .release);
+    return mode;
+}
+
+fn computeV6GemvUseSlcQuantWithMode(
+    gfx_target: u32,
+    m_tokens: u32,
+    r_total: u32,
+    k_cols: u32,
+    bpw_x16: u32,
+    mode: hi2_cache_hint.DlcBypassMode,
+) u32 {
     const spec = arch_spec.specForGfxTarget(gfx_target);
-    return if (arch_spec.useSlcForMatrix(spec, m_tokens, 16, r_total, k_cols, bpw_x16, false)) 1 else 0;
+    return hi2_cache_hint.hi2V6CacheHintBitsWithMode(
+        spec,
+        m_tokens,
+        arch_spec.useSlcForMatrix(spec, m_tokens, 16, r_total, k_cols, bpw_x16, false),
+        mode,
+    );
+}
+
+fn computeV6GemvUseSlcQuant(gfx_target: u32, m_tokens: u32, r_total: u32, k_cols: u32, bpw_x16: u32) u32 {
+    return computeV6GemvUseSlcQuantWithMode(gfx_target, m_tokens, r_total, k_cols, bpw_x16, qwen4DlcBypassMode());
 }
 
 fn computeV6GemvUseSlc(gfx_target: u32, cu_count: u32, m_tokens: u32, r_total: u32, k_cols: u32) u32 {
@@ -739,7 +768,8 @@ fn makeV5GemvArgs(
     out_f32: bool,
     use_slc: u32,
 ) abi.Hix2V5GemvA8Args {
-    const slc_flags = arch_spec.v5GemvUseSlcFlags((use_slc & 1) != 0, (use_slc & 2) != 0, vh.isV6() and util.env.isKirPrefetchEnabled());
+    const slc_flags = arch_spec.v5GemvUseSlcFlags((use_slc & 1) != 0, (use_slc & 2) != 0, vh.isV6() and util.env.isKirPrefetchEnabled()) |
+        (if (vh.isV6()) (use_slc & hi2_cache_hint.HI2V6_CACHE_HINT_DLC_BYPASS_MALL) else 0);
     return dense_gemm.makeV5GemvArgs(x_i8_va, x_sc_va, vh.descs.va, 0, out_va, m_tokens, out_stride, 1, 1, out_f32, slc_flags);
 }
 
@@ -2260,7 +2290,17 @@ pub fn submitRoutedMoeWave(
 
             const moe_spec = arch_spec.specForGfxTarget(self.device.gfxTarget(@intCast(rk.dev_idx)));
             const w13_bpw_x16: u32 = if (use_v6_grouped) arch_spec.hi2V6BpwX16(lw.moe.w13.v6_desc0.n_words) else 64;
-            const w13_slc: u32 = if (arch_spec.useSlcForMoe(moe_spec, m_tokens, n_exp_local, 2 * inter, H, w13_bpw_x16)) 1 else 0;
+            const w13_slc: u32 = if (use_v6_grouped)
+                hi2_cache_hint.hi2V6CacheHintBitsWithMode(
+                    moe_spec,
+                    m_tokens,
+                    arch_spec.useSlcForMoe(moe_spec, m_tokens, n_exp_local, 2 * inter, H, w13_bpw_x16),
+                    qwen4DlcBypassMode(),
+                )
+            else if (arch_spec.useSlcForMoe(moe_spec, m_tokens, n_exp_local, 2 * inter, H, w13_bpw_x16))
+                1
+            else
+                0;
             const g13_args = abi.Hix2V5GemvA8GroupedArgs{
                 .x_i8_va = rk.scratch.x_i8.va,
                 .x_sc_va = rk.scratch.x_sc.va,
@@ -2270,7 +2310,8 @@ pub fn submitRoutedMoeWave(
                 .out_va = rk.scratch.gu.va,
                 .out_stride = 2 * inter,
                 .out_f32 = 0,
-                .use_slc = arch_spec.v5GemvUseSlcFlags(w13_slc != 0, false, use_v6_grouped and util.env.isKirPrefetchEnabled()),
+                .use_slc = arch_spec.v5GemvUseSlcFlags((w13_slc & 1) != 0, false, use_v6_grouped and util.env.isKirPrefetchEnabled()) |
+                    (w13_slc & hi2_cache_hint.HI2V6_CACHE_HINT_DLC_BYPASS_MALL),
                 .x_is_pid = if (w13_x_src_div == 1) 1 else 0,
             };
             if (use_v6_grouped) {
@@ -2304,7 +2345,17 @@ pub fn submitRoutedMoeWave(
             try submitMoeW13SwigluFwht(self, rk, lw, rids_va, pairs, m_tokens, sh_state, false);
 
             const w2_bpw_x16: u32 = if (use_v6_grouped) arch_spec.hi2V6BpwX16(lw.moe.w2.v6_desc0.n_words) else 64;
-            const w2_slc: u32 = if (arch_spec.useSlcForMoe(moe_spec, m_tokens, n_exp_local, H, inter, w2_bpw_x16)) 1 else 0;
+            const w2_slc: u32 = if (use_v6_grouped)
+                hi2_cache_hint.hi2V6CacheHintBitsWithMode(
+                    moe_spec,
+                    m_tokens,
+                    arch_spec.useSlcForMoe(moe_spec, m_tokens, n_exp_local, H, inter, w2_bpw_x16),
+                    qwen4DlcBypassMode(),
+                )
+            else if (arch_spec.useSlcForMoe(moe_spec, m_tokens, n_exp_local, H, inter, w2_bpw_x16))
+                1
+            else
+                0;
             const g2_args = abi.Hix2V5GemvA8GroupedArgs{
                 .x_i8_va = rk.scratch.x_i8.va,
                 .x_sc_va = rk.scratch.x_sc.va,
@@ -2314,7 +2365,8 @@ pub fn submitRoutedMoeWave(
                 .out_va = r_out_va,
                 .out_stride = H,
                 .out_f32 = 0,
-                .use_slc = arch_spec.v5GemvUseSlcFlags(w2_slc != 0, false, use_v6_grouped and util.env.isKirPrefetchEnabled()),
+                .use_slc = arch_spec.v5GemvUseSlcFlags((w2_slc & 1) != 0, false, use_v6_grouped and util.env.isKirPrefetchEnabled()) |
+                    (w2_slc & hi2_cache_hint.HI2V6_CACHE_HINT_DLC_BYPASS_MALL),
                 .x_is_pid = 1,
             };
             if (use_v6_grouped) {
@@ -2346,7 +2398,17 @@ pub fn submitRoutedMoeWave(
             }
             try maybeAdvanceShared(self, rk, sh_state, lw.moe, m_tokens);
         } else {
-            const v6_slc: u32 = arch_spec.v5GemvUseSlcFlags(!(is_v6_moe and m_tokens > 1), false, is_v6_moe and util.env.isKirPrefetchEnabled());
+            const v6_hint: u32 = if (is_v6_moe)
+                hi2_cache_hint.hi2V6CacheHintBitsWithMode(
+                    arch_spec.specForGfxTarget(self.device.gfxTarget(@intCast(rk.dev_idx))),
+                    m_tokens,
+                    m_tokens <= 1,
+                    qwen4DlcBypassMode(),
+                )
+            else
+                1;
+            const v6_slc: u32 = arch_spec.v5GemvUseSlcFlags((v6_hint & 1) != 0, false, is_v6_moe and util.env.isKirPrefetchEnabled()) |
+                (v6_hint & hi2_cache_hint.HI2V6_CACHE_HINT_DLC_BYPASS_MALL);
             const gv13 = abi.Hix2V5GemvA8Args{
                 .x_i8_va = rk.scratch.x_i8.va,
                 .x_sc_va = rk.scratch.x_sc.va,
@@ -6212,6 +6274,12 @@ fn trySubmitHybridCpuTailLayer(
 
                 const cpu_spec = arch_spec.specForGfxTarget(self.device.gfxTarget(@intCast(rk.dev_idx)));
                 const cpu_w13_bpw: u32 = if (is_v6_moe) arch_spec.hi2V6BpwX16(lw.moe.w13.v6_desc0.n_words) else 64;
+                const cpu_w13_hint: u32 = if (is_v6_moe)
+                    hi2_cache_hint.hi2V6CacheHintBitsWithMode(cpu_spec, m_tot, arch_spec.useSlcForMoe(cpu_spec, m_tot, cold_n, 2 * inter, H, cpu_w13_bpw), qwen4DlcBypassMode())
+                else if (arch_spec.useSlcForMoe(cpu_spec, m_tot, cold_n, 2 * inter, H, cpu_w13_bpw))
+                    1
+                else
+                    0;
                 const g13_args = abi.Hix2V5GemvA8GroupedArgs{
                     .x_i8_va = rk.scratch.x_i8.va,
                     .x_sc_va = rk.scratch.x_sc.va,
@@ -6221,7 +6289,8 @@ fn trySubmitHybridCpuTailLayer(
                     .out_va = rk.scratch.gu.va,
                     .out_stride = 2 * inter,
                     .out_f32 = 0,
-                    .use_slc = arch_spec.v5GemvUseSlcFlags(arch_spec.useSlcForMoe(cpu_spec, m_tot, cold_n, 2 * inter, H, cpu_w13_bpw), false, is_v6_moe and util.env.isKirPrefetchEnabled()),
+                    .use_slc = arch_spec.v5GemvUseSlcFlags((cpu_w13_hint & 1) != 0, false, is_v6_moe and util.env.isKirPrefetchEnabled()) |
+                        (cpu_w13_hint & hi2_cache_hint.HI2V6_CACHE_HINT_DLC_BYPASS_MALL),
                     .x_is_pid = if (pair_quant_13) 1 else 0,
                 };
                 if (is_v6_moe) {
@@ -6261,6 +6330,12 @@ fn trySubmitHybridCpuTailLayer(
                 try self.device.submitKernelEx(rk.q, rk.k.cpu_tail_fallback_swiglu, .{ cold_n, 1, 1 }, .{ 256, 1, 1 }, 0, std.mem.asBytes(&fsw_args), null, q_pipe);
 
                 const cpu_w2_bpw: u32 = if (is_v6_moe) arch_spec.hi2V6BpwX16(lw.moe.w2.v6_desc0.n_words) else 64;
+                const cpu_w2_hint: u32 = if (is_v6_moe)
+                    hi2_cache_hint.hi2V6CacheHintBitsWithMode(cpu_spec, m_tot, arch_spec.useSlcForMoe(cpu_spec, m_tot, cold_n, H, inter, cpu_w2_bpw), qwen4DlcBypassMode())
+                else if (arch_spec.useSlcForMoe(cpu_spec, m_tot, cold_n, H, inter, cpu_w2_bpw))
+                    1
+                else
+                    0;
                 const g2_args = abi.Hix2V5GemvA8GroupedArgs{
                     .x_i8_va = rk.scratch.x_i8.va,
                     .x_sc_va = rk.scratch.x_sc.va,
@@ -6270,7 +6345,8 @@ fn trySubmitHybridCpuTailLayer(
                     .out_va = rk.scratch.r_out.va,
                     .out_stride = H,
                     .out_f32 = 0,
-                    .use_slc = arch_spec.v5GemvUseSlcFlags(arch_spec.useSlcForMoe(cpu_spec, m_tot, cold_n, H, inter, cpu_w2_bpw), false, is_v6_moe and util.env.isKirPrefetchEnabled()),
+                    .use_slc = arch_spec.v5GemvUseSlcFlags((cpu_w2_hint & 1) != 0, false, is_v6_moe and util.env.isKirPrefetchEnabled()) |
+                        (cpu_w2_hint & hi2_cache_hint.HI2V6_CACHE_HINT_DLC_BYPASS_MALL),
                     .x_is_pid = 1,
                 };
                 if (is_v6_moe) {
@@ -9482,11 +9558,15 @@ test "GDN NT state ABI flag masks are disjoint" {
 
 test "computeV6GemvUseSlc streams cold >96 MiB weights and preserves L3-resident m=2..8" {
     const gfx1030_target = hal.parseGfxTarget("gfx1030");
+    const gfx1011_target = hal.parseGfxTarget("gfx1011");
     try std.testing.expectEqual(@as(u32, 0), computeV6GemvUseSlc(gfx1030_target, 72, 4, 4096, 4096));
-    try std.testing.expectEqual(@as(u32, 1), computeV6GemvUseSlc(gfx1030_target, 72, 4, 248320, 4096));
-    try std.testing.expectEqual(@as(u32, 1), computeV6GemvUseSlc(gfx1030_target, 72, 1, 24576, 4096));
+    try std.testing.expectEqual(hi2_cache_hint.HI2V6_CACHE_HINT_SLC, computeV6GemvUseSlc(gfx1030_target, 72, 4, 248320, 4096));
+    try std.testing.expectEqual(hi2_cache_hint.HI2V6_CACHE_HINT_DLC_BYPASS_MALL, computeV6GemvUseSlc(gfx1030_target, 72, 1, 24576, 4096));
+    try std.testing.expectEqual(hi2_cache_hint.HI2V6_CACHE_HINT_SLC, computeV6GemvUseSlc(gfx1011_target, 36, 1, 24576, 4096));
     try std.testing.expectEqual(@as(u32, 0), computeV6GemvUseSlcQuant(gfx1030_target, 4, 4096, 4096, 42));
-    try std.testing.expectEqual(@as(u32, 1), computeV6GemvUseSlcQuant(gfx1030_target, 4, 248320, 4096, 64));
+    try std.testing.expectEqual(hi2_cache_hint.HI2V6_CACHE_HINT_SLC, computeV6GemvUseSlcQuant(gfx1030_target, 4, 248320, 4096, 64));
+    try std.testing.expectEqual(hi2_cache_hint.HI2V6_CACHE_HINT_SLC, computeV6GemvUseSlcQuantWithMode(gfx1030_target, 1, 24576, 4096, 128, .off));
+    try std.testing.expectEqual(hi2_cache_hint.HI2V6_CACHE_HINT_DLC_BYPASS_MALL, computeV6GemvUseSlcQuantWithMode(gfx1030_target, 4, 248320, 4096, 64, .on));
 }
 
 test "shouldDeferWaveW2Unrot defers unrotation whenever W2 rot_out > 1" {

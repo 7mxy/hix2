@@ -9,6 +9,7 @@ const abi = @import("abi");
 const util = @import("util");
 const hal = @import("../../hal/hal.zig");
 const arch_spec = @import("../../gpu/arch_spec.zig");
+const hi2_cache_hint = @import("../../gpu/hi2_cache_hint.zig");
 const aql_graph = @import("../../hal/aql_graph.zig");
 const arena_mod = @import("../../mem/arena.zig");
 const tp_group_mod = @import("../../sched/p2p_tp.zig");
@@ -1010,6 +1011,7 @@ pub const Runner = struct {
     prof_phases: bool = false,
     prof_prefill: bool = false,
     w4a4_prefill: bool = false,
+    dlc_bypass_mode: hi2_cache_hint.DlcBypassMode = .auto,
     m1_kernel_override: u8 = 0,
     i8_idx_mode: util.env.AutoToggle = .auto,
     kv_i8_mode: util.env.AutoToggle = .auto,
@@ -1629,6 +1631,9 @@ pub const Runner = struct {
 
         const prof_prefill = util.env.getDsv41PrefillProfile();
         const w4a4_prefill = (!is_metal and util.env.getW4A4Prefill());
+        const dlc_bypass_mode: hi2_cache_hint.DlcBypassMode = hi2_cache_hint.parseDlcBypassMode(
+            if (std.c.getenv("HIX2_KIR_DLC_BYPASS")) |raw| std.mem.sliceTo(raw, 0) else null,
+        );
         if (w4a4_prefill) {
             std.debug.print("[hix2-warn] HIX2_W4A4_PREFILL=1 enables EXPERIMENTAL lossy W4A4 prefill (default off; measure KLD/needles before use)\n", .{});
         }
@@ -1641,6 +1646,7 @@ pub const Runner = struct {
             .prof_phases = prof_phases,
             .prof_prefill = prof_prefill,
             .w4a4_prefill = w4a4_prefill,
+            .dlc_bypass_mode = dlc_bypass_mode,
             .m1_kernel_override = m1_ov,
             .i8_idx_mode = util.env.getDsv41I8IdxMode(),
             .kv_i8_mode = util.env.getDsv41KvI8Mode(),
@@ -2482,7 +2488,12 @@ pub const Runner = struct {
                 const no_cb3 = (hm.desc.flags & abi.HIX2_HI2V6_FLAG_HAS_CB3) == 0;
                 if (m_tokens <= 8) {
                     const bpw_x16: u32 = arch_spec.hi2V6BpwX16(hm.desc.n_words);
-                    const slc_bit: u32 = if (arch_spec.useSlcForMatrixInModel(rk.arch_spec_v, m_tokens, 16, r, k_cols, bpw_x16, false, rk.w.total_vram_bytes)) 1 else 0;
+                    const slc_bit: u32 = hi2_cache_hint.hi2V6CacheHintBitsWithMode(
+                        rk.arch_spec_v,
+                        m_tokens,
+                        arch_spec.useSlcForMatrixInModel(rk.arch_spec_v, m_tokens, 16, r, k_cols, bpw_x16, false, rk.w.total_vram_bytes),
+                        self.dlc_bypass_mode,
+                    );
                     const dv = abi.Hix2V5GemvA8Args{
                         .x_i8_va = x_i8_va,
                         .x_sc_va = x_sc_va,
@@ -2494,7 +2505,8 @@ pub const Runner = struct {
                         .expert_mod = 1,
                         .x_src_div = 1,
                         .out_f32 = 0,
-                        .use_slc = arch_spec.v5GemvUseSlcFlags(slc_bit != 0, false, util.env.isKirPrefetchEnabled()),
+                        .use_slc = arch_spec.v5GemvUseSlcFlags((slc_bit & 1) != 0, false, util.env.isKirPrefetchEnabled()) |
+                            (slc_bit & hi2_cache_hint.HI2V6_CACHE_HINT_DLC_BYPASS_MALL),
                     };
                     const fast_k: ?hal.KernelDesc = if (v6_soa and no_cb3) switch (hm.desc.uniform_cid) {
                         18 => if (m_tokens <= 4) rk.k.v6_gemv_a8_cid18_soa_m4 else rk.k.v6_gemv_a8_cid18_soa_m8,
@@ -3064,8 +3076,18 @@ pub const Runner = struct {
                         eb.desc0_w1.uniform_cid == 6 and rk.k.v6_gemv_a8_cid6_soa_grouped != null;
                     const grp_k = if (use_cid6_grp) rk.k.v6_gemv_a8_cid6_soa_grouped.? else rk.k.v6_gemv_a8_grouped.?;
                     const grp_bx: u32 = if (use_cid6_grp) 128 else 256;
-                    const slc1: u32 = if (arch_spec.useSlcForMoe(rk.arch_spec_v, m_tokens, eb.n_experts_local, inter_loc, h, arch_spec.hi2V6BpwX16(eb.desc0_w1.n_words))) 1 else 0;
-                    const slc2: u32 = if (arch_spec.useSlcForMoe(rk.arch_spec_v, m_tokens, eb.n_experts_local, h, inter_loc, arch_spec.hi2V6BpwX16(eb.desc0_w2.n_words))) 1 else 0;
+                    const slc1: u32 = hi2_cache_hint.hi2V6CacheHintBitsWithMode(
+                        rk.arch_spec_v,
+                        m_tokens,
+                        arch_spec.useSlcForMoe(rk.arch_spec_v, m_tokens, eb.n_experts_local, inter_loc, h, arch_spec.hi2V6BpwX16(eb.desc0_w1.n_words)),
+                        self.dlc_bypass_mode,
+                    );
+                    const slc2: u32 = hi2_cache_hint.hi2V6CacheHintBitsWithMode(
+                        rk.arch_spec_v,
+                        m_tokens,
+                        arch_spec.useSlcForMoe(rk.arch_spec_v, m_tokens, eb.n_experts_local, h, inter_loc, arch_spec.hi2V6BpwX16(eb.desc0_w2.n_words)),
+                        self.dlc_bypass_mode,
+                    );
                     const g1 = abi.Hix2V5GemvA8GroupedArgs{
                         .x_i8_va = rk.x_i8_va,
                         .x_sc_va = rk.x_sc_va,
@@ -3075,7 +3097,8 @@ pub const Runner = struct {
                         .out_va = rk.gate_buf_va,
                         .out_stride = inter_loc,
                         .out_f32 = 0,
-                        .use_slc = arch_spec.v5GemvUseSlcFlags(slc1 != 0, false, util.env.isKirPrefetchEnabled()),
+                        .use_slc = arch_spec.v5GemvUseSlcFlags((slc1 & 1) != 0, false, util.env.isKirPrefetchEnabled()) |
+                            (slc1 & hi2_cache_hint.HI2V6_CACHE_HINT_DLC_BYPASS_MALL),
                         .x_is_pid = 0,
                     };
                     try self.sub(rk, grp_k, .{ (inter_loc + 15) / 16, pairs, 1 }, .{ grp_bx, 1, 1 }, g1);
@@ -3088,7 +3111,8 @@ pub const Runner = struct {
                         .out_va = rk.up_buf_va,
                         .out_stride = inter_loc,
                         .out_f32 = 0,
-                        .use_slc = arch_spec.v5GemvUseSlcFlags(slc1 != 0, false, util.env.isKirPrefetchEnabled()),
+                        .use_slc = arch_spec.v5GemvUseSlcFlags((slc1 & 1) != 0, false, util.env.isKirPrefetchEnabled()) |
+                            (slc1 & hi2_cache_hint.HI2V6_CACHE_HINT_DLC_BYPASS_MALL),
                         .x_is_pid = 0,
                     };
                     try self.sub(rk, grp_k, .{ (inter_loc + 15) / 16, pairs, 1 }, .{ grp_bx, 1, 1 }, g3);
@@ -3136,7 +3160,8 @@ pub const Runner = struct {
                         .out_va = rk.routed_out_va,
                         .out_stride = h,
                         .out_f32 = 0,
-                        .use_slc = arch_spec.v5GemvUseSlcFlags(slc2 != 0, false, util.env.isKirPrefetchEnabled()),
+                        .use_slc = arch_spec.v5GemvUseSlcFlags((slc2 & 1) != 0, false, util.env.isKirPrefetchEnabled()) |
+                            (slc2 & hi2_cache_hint.HI2V6_CACHE_HINT_DLC_BYPASS_MALL),
                         .x_is_pid = 1,
                     };
                     try self.sub(rk, grp_k2, .{ (h + 15) / 16, pairs, 1 }, .{ grp_bx2, 1, 1 }, g2);

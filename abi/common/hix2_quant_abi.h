@@ -239,6 +239,7 @@ struct Hix2UnrotOut128Args {
 #define HIX2_V5_USE_SLC_BIT       (1u << 0)
 #define HIX2_V5_DISABLE_CID18_BIT (1u << 1)
 #define HIX2_V5_KIR_PREFETCH_BIT  (1u << 2)
+#define HIX2_V5_DLC_BYPASS_BIT    (1u << 3)
 #define HIX2_V5_GEMM_OUT_F32_BIT  (1u << 0)
 #define HIX2_V5_GEMM_PREFETCH_BIT (1u << 31)
 

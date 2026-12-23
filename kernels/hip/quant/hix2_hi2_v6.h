@@ -3,6 +3,16 @@
 #include "hix2_abi.h"
 #include "hix2_common.h"
 #include "hix2_kir_persistent.h"
+#include "hix2_kir_sched.h"
+
+// Cache hint bits carried inside Hix2V5GemvA8Args::use_slc (zero ABI change):
+//   bit 0: HIX2_V5_USE_SLC_BIT       (SLC non-temporal, existing)
+//   bit 1: HIX2_V5_DISABLE_CID18_BIT (disallow cid=18 fast SoA path, existing)
+//   bit 2: HIX2_V5_KIR_PREFETCH_BIT  (HIX2_KIR_PREFETCH, #242)
+//   bit 3: HIX2_V5_DLC_BYPASS_BIT    (DLC-only BYPASS_MALL_KEEP_L2, 10C.5 / 10K P2)
+inline constexpr uint32_t kHix2V6UseDlcBypassMall = HIX2_V5_DLC_BYPASS_BIT;
+static_assert(kHix2V6UseDlcBypassMall == hix2_kir::kKirCacheHintDlc,
+              "HIX2_V5_DLC_BYPASS_BIT must match hix2_kir::kKirCacheHintDlc");
 
 // ---------------------------------------------------------------------------
 // HI2 v6.0 / v6.1 Shared Device Decoders & Tile Primitives (Zero Duplication)
@@ -417,15 +427,32 @@ __device__ __forceinline__ uint32_t hix2_v6_decode_u24_step_generic(
     return out;
 }
 
-template <bool USE_SLC>
+template <bool B>
+struct Hix2V6BoolTag {
+    static constexpr bool value = B;
+};
+struct Hix2V6NoDlc {};
+struct Hix2V6DlcCtx {
+    decltype(hix2_kir::kir_uniform_srsrc(0ull, 0u)) srsrc;
+    uint32_t base_lo;
+};
+
+template <bool USE_SLC, bool USE_DLC = false, typename DlcCtx = Hix2V6NoDlc>
 __device__ __forceinline__ uint32_t hix2_v6_load_u32(
     G_CPTR(uint32_t) __restrict__ p,
-    uint32_t use_slc_rt = 0u) {
+    uint32_t use_slc_rt = 0u,
+    const DlcCtx& dlc = {}) {
     if constexpr (USE_SLC) {
         return __builtin_nontemporal_load(p);
+    } else if constexpr (USE_DLC && (hix2_kir::kTargetArch.l3_infinity_cache_mb > 0)) {
+        // kir_dlc_srsrc_bytes32 guarantees size_bytes <= 0xFFFFFFFF, so mod-2^32 diff is exact.
+        const uint32_t byte_off = static_cast<uint32_t>(reinterpret_cast<uint64_t>(p)) - dlc.base_lo;
+        return hix2_kir::kir_raw_buffer_load_b32<hix2_kir::KirCoherency::BYPASS_MALL_KEEP_L2>(
+            dlc.srsrc, byte_off);
     } else if ((use_slc_rt & HIX2_V5_USE_SLC_BIT) != 0u) {
         return __builtin_nontemporal_load(p);
     } else {
+        (void)dlc;
         return *p;
     }
 }
@@ -499,23 +526,24 @@ __device__ __forceinline__ void hix2_v6_prefetch_kt_ahead(
     }
 }
 
-template <bool USE_SLC>
+template <bool USE_SLC, bool USE_DLC = false, typename DlcCtx = Hix2V6NoDlc>
 __device__ __forceinline__ uint32_t hix2_v6_extract_fine_word(
     G_CPTR(uint32_t) wf,
     int stride,
     int fb,
     int t,
-    uint32_t use_slc_rt = 0u) {
+    uint32_t use_slc_rt = 0u,
+    const DlcCtx& dlc = {}) {
     if (fb <= 0) return 0u;
     const int bit_pos = t * fb;
     const int wi = bit_pos >> 3;
     const int sb = bit_pos & 7;
     const int lo_b = (fb < (8 - sb)) ? fb : (8 - sb);
     const uint32_t lo_m = ((1u << lo_b) - 1u) * 0x01010101u;
-    uint32_t val = (hix2_v6_load_u32<USE_SLC>(wf + wi * stride, use_slc_rt) >> sb) & lo_m;
+    uint32_t val = (hix2_v6_load_u32<USE_SLC, USE_DLC>(wf + wi * stride, use_slc_rt, dlc) >> sb) & lo_m;
     if (lo_b < fb) {
         const uint32_t hi_m = (((1u << (fb - lo_b)) - 1u) << lo_b) * 0x01010101u;
-        val |= (hix2_v6_load_u32<USE_SLC>(wf + (wi + 1) * stride, use_slc_rt) << lo_b) & hi_m;
+        val |= (hix2_v6_load_u32<USE_SLC, USE_DLC>(wf + (wi + 1) * stride, use_slc_rt, dlc) << lo_b) & hi_m;
     }
     return val;
 }
@@ -536,8 +564,13 @@ struct Hix2V6BitStream {
     uint32_t w1;
     int s;
 
-    template <int ROWS>
-    __device__ __forceinline__ void init_slice(G_CPTR(uint32_t) p, int st, int slice_idx, uint32_t use_slc_rt = 0u) {
+    template <int ROWS, bool USE_DLC = false, typename DlcCtx = Hix2V6NoDlc>
+    __device__ __forceinline__ void init_slice(
+        G_CPTR(uint32_t) p,
+        int st,
+        int slice_idx,
+        uint32_t use_slc_rt = 0u,
+        const DlcCtx& dlc = {}) {
         constexpr int bc = 64 * KS_C;
         int s0 = (slice_idx * ROWS * 4 + 1) * KS_C - 24;
         if (s0 < 0) s0 += bc;
@@ -545,11 +578,14 @@ struct Hix2V6BitStream {
         stride = st;
         s = s0;
         wi = s >> 5;
-        w0 = hix2_v6_load_u32<USE_SLC>(p + wi * st, use_slc_rt);
-        w1 = hix2_v6_load_u32<USE_SLC>(p + ((wi + 1 < WC) ? (wi + 1) : 0) * st, use_slc_rt);
+        w0 = hix2_v6_load_u32<USE_SLC, USE_DLC>(p + wi * st, use_slc_rt, dlc);
+        w1 = hix2_v6_load_u32<USE_SLC, USE_DLC>(p + ((wi + 1 < WC) ? (wi + 1) : 0) * st, use_slc_rt, dlc);
     }
 
-    __device__ __forceinline__ uint32_t next(uint32_t use_slc_rt = 0u) {
+    template <bool USE_DLC = false, typename DlcCtx = Hix2V6NoDlc>
+    __device__ __forceinline__ uint32_t next(
+        uint32_t use_slc_rt = 0u,
+        const DlcCtx& dlc = {}) {
         const int sb = s & 31;
         const uint64_t pair = (static_cast<uint64_t>(w0) << 32) | static_cast<uint64_t>(w1);
         const uint32_t x_win = static_cast<uint32_t>(pair >> (40 - sb)) & 0xFFFFFFu;
@@ -561,7 +597,7 @@ struct Hix2V6BitStream {
             wi = next_wi;
             w0 = w1;
             const int w1_idx = (wi + 1 < WC) ? (wi + 1) : 0;
-            w1 = hix2_v6_load_u32<USE_SLC>(ptr + w1_idx * stride, use_slc_rt);
+            w1 = hix2_v6_load_u32<USE_SLC, USE_DLC>(ptr + w1_idx * stride, use_slc_rt, dlc);
         }
         return x_win;
     }
@@ -569,7 +605,7 @@ struct Hix2V6BitStream {
 
 // Parameterized slice visitors for ROWS in {4 (quarter), 8 (half), 16 (full tile)}.
 // Eliminates duplicate cid=9 / cid=18 / cid=20 / plain8 / fam=5,6,7 / generic u24 loops.
-template <int ROWS, bool USE_SLC, typename Fn>
+template <int ROWS, bool USE_SLC, bool USE_DLC = false, typename Fn, typename DlcCtx = Hix2V6NoDlc>
 __device__ __forceinline__ void hix2_v6_visit_plain8_slice(
     G_CPTR(uint32_t) codes,
     int rt,
@@ -577,19 +613,20 @@ __device__ __forceinline__ void hix2_v6_visit_plain8_slice(
     int n_kt,
     int slice_idx,
     Fn&& fn,
-    uint32_t use_slc_rt = 0u) {
+    uint32_t use_slc_rt = 0u,
+    const DlcCtx& dlc = {}) {
     G_CPTR(uint32_t) base = codes + (static_cast<size_t>(rt) * 64 + slice_idx * (ROWS * 4)) * n_kt + kt;
     #pragma nounroll
     for (int r_sub = 0; r_sub < ROWS; ++r_sub) {
         fn(r_sub,
-           hix2_v6_load_u32<USE_SLC>(base + (4 * r_sub + 0) * n_kt, use_slc_rt),
-           hix2_v6_load_u32<USE_SLC>(base + (4 * r_sub + 1) * n_kt, use_slc_rt),
-           hix2_v6_load_u32<USE_SLC>(base + (4 * r_sub + 2) * n_kt, use_slc_rt),
-           hix2_v6_load_u32<USE_SLC>(base + (4 * r_sub + 3) * n_kt, use_slc_rt));
+           hix2_v6_load_u32<USE_SLC, USE_DLC>(base + (4 * r_sub + 0) * n_kt, use_slc_rt, dlc),
+           hix2_v6_load_u32<USE_SLC, USE_DLC>(base + (4 * r_sub + 1) * n_kt, use_slc_rt, dlc),
+           hix2_v6_load_u32<USE_SLC, USE_DLC>(base + (4 * r_sub + 2) * n_kt, use_slc_rt, dlc),
+           hix2_v6_load_u32<USE_SLC, USE_DLC>(base + (4 * r_sub + 3) * n_kt, use_slc_rt, dlc));
     }
 }
 
-template <int ROWS, bool USE_SLC, typename Fn>
+template <int ROWS, bool USE_SLC, bool USE_DLC = false, typename Fn, typename DlcCtx = Hix2V6NoDlc>
 __device__ __forceinline__ void hix2_v6_visit_cid9_slice(
     G_CPTR(uint32_t) codes,
     int rt,
@@ -597,15 +634,16 @@ __device__ __forceinline__ void hix2_v6_visit_cid9_slice(
     int n_kt,
     int slice_idx,
     Fn&& fn,
-    uint32_t use_slc_rt = 0u) {
+    uint32_t use_slc_rt = 0u,
+    const DlcCtx& dlc = {}) {
     G_CPTR(uint32_t) base = codes + static_cast<size_t>(rt) * 32 * n_kt + kt;
     const int r_off = slice_idx * ROWS;
-    uint32_t prev = hix2_v6_load_u32<USE_SLC>(base + ((r_off == 0) ? 15 : (r_off - 1)) * n_kt, use_slc_rt);
+    uint32_t prev = hix2_v6_load_u32<USE_SLC, USE_DLC>(base + ((r_off == 0) ? 15 : (r_off - 1)) * n_kt, use_slc_rt, dlc);
     #pragma nounroll
     for (int r_sub = 0; r_sub < ROWS; ++r_sub) {
         const int r = r_off + r_sub;
-        const uint32_t cw = hix2_v6_load_u32<USE_SLC>(base + r * n_kt, use_slc_rt);
-        const uint32_t fw = hix2_v6_load_u32<USE_SLC>(base + (16 + r) * n_kt, use_slc_rt);
+        const uint32_t cw = hix2_v6_load_u32<USE_SLC, USE_DLC>(base + r * n_kt, use_slc_rt, dlc);
+        const uint32_t fw = hix2_v6_load_u32<USE_SLC, USE_DLC>(base + (16 + r) * n_kt, use_slc_rt, dlc);
         const uint32_t s0 = hix2_v_perm_u32(prev, cw, 0x06050403u);
         const uint32_t s1 = hix2_v_perm_u32(prev, cw, 0x05040302u);
         prev = cw;
@@ -653,39 +691,41 @@ __device__ __forceinline__ void hix2_v6_decode_store_cid9_4kt(
     step_one(kw_base + 12, cw4.w, fw4.w);
 }
 
-template <int ROWS, bool USE_SLC, typename Fn>
+template <int ROWS, bool USE_SLC, bool USE_DLC = false, typename Fn, typename DlcCtx = Hix2V6NoDlc>
 __device__ __forceinline__ void hix2_v6_visit_cid18_slice(
     G_CPTR(uint32_t) tile_ptr,
     int stride,
     int slice_idx,
     Fn&& fn,
-    uint32_t use_slc_rt = 0u) {
+    uint32_t use_slc_rt = 0u,
+    const DlcCtx& dlc = {}) {
     Hix2V6BitStream<7, 14, USE_SLC> bs;
-    bs.template init_slice<ROWS>(tile_ptr, stride, slice_idx, use_slc_rt);
+    bs.template init_slice<ROWS, USE_DLC>(tile_ptr, stride, slice_idx, use_slc_rt, dlc);
     const uint32_t vz = hix2_v6_vz_from_v(bs.w0);
     const uint32_t a1 = kHix2V6Cid18Lut[1] ^ vz;
     const uint32_t b1 = kHix2V6Cid18Lut[3] ^ vz;
     G_CPTR(uint32_t) wf = tile_ptr + (14 + slice_idx * ROWS) * stride;
     #pragma nounroll
     for (int r = 0; r < ROWS; ++r) {
-        const uint32_t f_raw = hix2_v6_load_u32<USE_SLC>(wf + r * stride, use_slc_rt);
-        const uint32_t q0 = hix2_v6_decode_cid18_k_luts(bs.next(use_slc_rt), f_raw & 0x03030303u, kHix2V6U24K0[0], a1, b1);
-        const uint32_t q1 = hix2_v6_decode_cid18_k_luts(bs.next(use_slc_rt), (f_raw >> 2) & 0x03030303u, kHix2V6U24K0[1], a1, b1);
-        const uint32_t q2 = hix2_v6_decode_cid18_k_luts(bs.next(use_slc_rt), (f_raw >> 4) & 0x03030303u, kHix2V6U24K0[2], a1, b1);
-        const uint32_t q3 = hix2_v6_decode_cid18_k_luts(bs.next(use_slc_rt), (f_raw >> 6) & 0x03030303u, kHix2V6U24K0[3], a1, b1);
+        const uint32_t f_raw = hix2_v6_load_u32<USE_SLC, USE_DLC>(wf + r * stride, use_slc_rt, dlc);
+        const uint32_t q0 = hix2_v6_decode_cid18_k_luts(bs.template next<USE_DLC>(use_slc_rt, dlc), f_raw & 0x03030303u, kHix2V6U24K0[0], a1, b1);
+        const uint32_t q1 = hix2_v6_decode_cid18_k_luts(bs.template next<USE_DLC>(use_slc_rt, dlc), (f_raw >> 2) & 0x03030303u, kHix2V6U24K0[1], a1, b1);
+        const uint32_t q2 = hix2_v6_decode_cid18_k_luts(bs.template next<USE_DLC>(use_slc_rt, dlc), (f_raw >> 4) & 0x03030303u, kHix2V6U24K0[2], a1, b1);
+        const uint32_t q3 = hix2_v6_decode_cid18_k_luts(bs.template next<USE_DLC>(use_slc_rt, dlc), (f_raw >> 6) & 0x03030303u, kHix2V6U24K0[3], a1, b1);
         fn(r, q0, q1, q2, q3);
     }
 }
 
-template <int ROWS, bool USE_SLC, typename Fn>
+template <int ROWS, bool USE_SLC, bool USE_DLC = false, typename Fn, typename DlcCtx = Hix2V6NoDlc>
 __device__ __forceinline__ void hix2_v6_visit_cid20_slice(
     G_CPTR(uint32_t) tile_ptr,
     int stride,
     int slice_idx,
     Fn&& fn,
-    uint32_t use_slc_rt = 0u) {
+    uint32_t use_slc_rt = 0u,
+    const DlcCtx& dlc = {}) {
     Hix2V6BitStream<9, 18, USE_SLC> bs;
-    bs.template init_slice<ROWS>(tile_ptr, stride, slice_idx, use_slc_rt);
+    bs.template init_slice<ROWS, USE_DLC>(tile_ptr, stride, slice_idx, use_slc_rt, dlc);
     const uint32_t vz = hix2_v6_vz_from_v(bs.w0);
     const uint32_t l1 = kHix2V6Cid20Lut[1] ^ vz;
     const uint32_t l3 = kHix2V6Cid20Lut[3] ^ vz;
@@ -696,18 +736,18 @@ __device__ __forceinline__ void hix2_v6_visit_cid20_slice(
     #pragma nounroll
     for (int r = 0; r < ROWS; ++r) {
         if ((r & 1) == 0) {
-            f_raw = hix2_v6_load_u32<USE_SLC>(wf + (r >> 1) * stride, use_slc_rt);
+            f_raw = hix2_v6_load_u32<USE_SLC, USE_DLC>(wf + (r >> 1) * stride, use_slc_rt, dlc);
         }
         const uint32_t fnib = (r & 1) ? (f_raw >> 4) : f_raw;
-        const uint32_t q0 = hix2_v6_decode_cid20_k_luts_fw5(bs.next(use_slc_rt), (fnib << 5) & 0x20202020u, kHix2V6U24K0[0], l1, l3, l5, l7);
-        const uint32_t q1 = hix2_v6_decode_cid20_k_luts_fw5(bs.next(use_slc_rt), (fnib << 4) & 0x20202020u, kHix2V6U24K0[1], l1, l3, l5, l7);
-        const uint32_t q2 = hix2_v6_decode_cid20_k_luts_fw5(bs.next(use_slc_rt), (fnib << 3) & 0x20202020u, kHix2V6U24K0[2], l1, l3, l5, l7);
-        const uint32_t q3 = hix2_v6_decode_cid20_k_luts_fw5(bs.next(use_slc_rt), (fnib << 2) & 0x20202020u, kHix2V6U24K0[3], l1, l3, l5, l7);
+        const uint32_t q0 = hix2_v6_decode_cid20_k_luts_fw5(bs.template next<USE_DLC>(use_slc_rt, dlc), (fnib << 5) & 0x20202020u, kHix2V6U24K0[0], l1, l3, l5, l7);
+        const uint32_t q1 = hix2_v6_decode_cid20_k_luts_fw5(bs.template next<USE_DLC>(use_slc_rt, dlc), (fnib << 4) & 0x20202020u, kHix2V6U24K0[1], l1, l3, l5, l7);
+        const uint32_t q2 = hix2_v6_decode_cid20_k_luts_fw5(bs.template next<USE_DLC>(use_slc_rt, dlc), (fnib << 3) & 0x20202020u, kHix2V6U24K0[2], l1, l3, l5, l7);
+        const uint32_t q3 = hix2_v6_decode_cid20_k_luts_fw5(bs.template next<USE_DLC>(use_slc_rt, dlc), (fnib << 2) & 0x20202020u, kHix2V6U24K0[3], l1, l3, l5, l7);
         fn(r, q0, q1, q2, q3);
     }
 }
 
-template <int ROWS, bool USE_SLC, bool VgprIdx = false, typename Fn>
+template <int ROWS, bool USE_SLC, bool VgprIdx = false, bool USE_DLC = false, typename Fn, typename DlcCtx = Hix2V6NoDlc>
 __device__ __forceinline__ void hix2_v6_visit_slice_generic_g(
     G_CPTR(uint32_t) tile_ptr,
     int stride,
@@ -719,14 +759,15 @@ __device__ __forceinline__ void hix2_v6_visit_slice_generic_g(
     uint32_t cb3_b1,
     int slice_idx,
     Fn&& fn,
-    uint32_t use_slc_rt = 0u) {
+    uint32_t use_slc_rt = 0u,
+    const DlcCtx& dlc = {}) {
     static_assert(ROWS == 16 || ROWS == 8 || ROWS == 4, "ROWS must divide 16");
     if (cid == 20) {
-        hix2_v6_visit_cid20_slice<ROWS, USE_SLC>(tile_ptr, stride, slice_idx, fn, use_slc_rt);
+        hix2_v6_visit_cid20_slice<ROWS, USE_SLC, USE_DLC>(tile_ptr, stride, slice_idx, fn, use_slc_rt, dlc);
         return;
     }
     if (cid == 18 && !has_cb3) {
-        hix2_v6_visit_cid18_slice<ROWS, USE_SLC>(tile_ptr, stride, slice_idx, fn, use_slc_rt);
+        hix2_v6_visit_cid18_slice<ROWS, USE_SLC, USE_DLC>(tile_ptr, stride, slice_idx, fn, use_slc_rt, dlc);
         return;
     }
     const Hix2V6CodeMeta meta = hix2_v6_code_meta(cid);
@@ -735,10 +776,10 @@ __device__ __forceinline__ void hix2_v6_visit_slice_generic_g(
         #pragma nounroll
         for (int r_sub = 0; r_sub < ROWS; ++r_sub) {
             fn(r_sub,
-               hix2_v6_load_u32<USE_SLC>(tile_ptr + (w_off + 4 * r_sub + 0) * stride, use_slc_rt),
-               hix2_v6_load_u32<USE_SLC>(tile_ptr + (w_off + 4 * r_sub + 1) * stride, use_slc_rt),
-               hix2_v6_load_u32<USE_SLC>(tile_ptr + (w_off + 4 * r_sub + 2) * stride, use_slc_rt),
-               hix2_v6_load_u32<USE_SLC>(tile_ptr + (w_off + 4 * r_sub + 3) * stride, use_slc_rt));
+               hix2_v6_load_u32<USE_SLC, USE_DLC>(tile_ptr + (w_off + 4 * r_sub + 0) * stride, use_slc_rt, dlc),
+               hix2_v6_load_u32<USE_SLC, USE_DLC>(tile_ptr + (w_off + 4 * r_sub + 1) * stride, use_slc_rt, dlc),
+               hix2_v6_load_u32<USE_SLC, USE_DLC>(tile_ptr + (w_off + 4 * r_sub + 2) * stride, use_slc_rt, dlc),
+               hix2_v6_load_u32<USE_SLC, USE_DLC>(tile_ptr + (w_off + 4 * r_sub + 3) * stride, use_slc_rt, dlc));
         }
         return;
     }
@@ -746,9 +787,9 @@ __device__ __forceinline__ void hix2_v6_visit_slice_generic_g(
         const int w_off = slice_idx * (ROWS * 3);
         #pragma nounroll
         for (int r_sub = 0; r_sub < ROWS; ++r_sub) {
-            const uint32_t w0 = hix2_v6_load_u32<USE_SLC>(tile_ptr + (w_off + 3 * r_sub + 0) * stride, use_slc_rt);
-            const uint32_t w1 = hix2_v6_load_u32<USE_SLC>(tile_ptr + (w_off + 3 * r_sub + 1) * stride, use_slc_rt);
-            const uint32_t w2 = hix2_v6_load_u32<USE_SLC>(tile_ptr + (w_off + 3 * r_sub + 2) * stride, use_slc_rt);
+            const uint32_t w0 = hix2_v6_load_u32<USE_SLC, USE_DLC>(tile_ptr + (w_off + 3 * r_sub + 0) * stride, use_slc_rt, dlc);
+            const uint32_t w1 = hix2_v6_load_u32<USE_SLC, USE_DLC>(tile_ptr + (w_off + 3 * r_sub + 1) * stride, use_slc_rt, dlc);
+            const uint32_t w2 = hix2_v6_load_u32<USE_SLC, USE_DLC>(tile_ptr + (w_off + 3 * r_sub + 2) * stride, use_slc_rt, dlc);
             const uint32_t u0 = w0 & 0x3F3F3F3Fu;
             const uint32_t u1 = ((w0 >> 6) & 0x03030303u) | ((w1 & 0x0F0F0F0Fu) << 2);
             const uint32_t u2 = ((w1 >> 4) & 0x0F0F0F0Fu) | ((w2 & 0x03030303u) << 4);
@@ -767,13 +808,13 @@ __device__ __forceinline__ void hix2_v6_visit_slice_generic_g(
         #pragma nounroll
         for (int g = 0; g < kPairs; ++g) {
             const int b = 7 * (g_off + g);
-            const uint32_t w0 = hix2_v6_load_u32<USE_SLC>(tile_ptr + (b + 0) * stride, use_slc_rt);
-            const uint32_t w1 = hix2_v6_load_u32<USE_SLC>(tile_ptr + (b + 1) * stride, use_slc_rt);
-            const uint32_t w2 = hix2_v6_load_u32<USE_SLC>(tile_ptr + (b + 2) * stride, use_slc_rt);
-            const uint32_t w3 = hix2_v6_load_u32<USE_SLC>(tile_ptr + (b + 3) * stride, use_slc_rt);
-            const uint32_t w4 = hix2_v6_load_u32<USE_SLC>(tile_ptr + (b + 4) * stride, use_slc_rt);
-            const uint32_t w5 = hix2_v6_load_u32<USE_SLC>(tile_ptr + (b + 5) * stride, use_slc_rt);
-            const uint32_t w6 = hix2_v6_load_u32<USE_SLC>(tile_ptr + (b + 6) * stride, use_slc_rt);
+            const uint32_t w0 = hix2_v6_load_u32<USE_SLC, USE_DLC>(tile_ptr + (b + 0) * stride, use_slc_rt, dlc);
+            const uint32_t w1 = hix2_v6_load_u32<USE_SLC, USE_DLC>(tile_ptr + (b + 1) * stride, use_slc_rt, dlc);
+            const uint32_t w2 = hix2_v6_load_u32<USE_SLC, USE_DLC>(tile_ptr + (b + 2) * stride, use_slc_rt, dlc);
+            const uint32_t w3 = hix2_v6_load_u32<USE_SLC, USE_DLC>(tile_ptr + (b + 3) * stride, use_slc_rt, dlc);
+            const uint32_t w4 = hix2_v6_load_u32<USE_SLC, USE_DLC>(tile_ptr + (b + 4) * stride, use_slc_rt, dlc);
+            const uint32_t w5 = hix2_v6_load_u32<USE_SLC, USE_DLC>(tile_ptr + (b + 5) * stride, use_slc_rt, dlc);
+            const uint32_t w6 = hix2_v6_load_u32<USE_SLC, USE_DLC>(tile_ptr + (b + 6) * stride, use_slc_rt, dlc);
             const uint32_t u0 = w0 & 0x7F7F7F7Fu;
             const uint32_t u1 = ((w0 >> 7) & 0x01010101u) | ((w1 & 0x3F3F3F3Fu) << 1);
             const uint32_t u2 = ((w1 >> 6) & 0x03030303u) | ((w2 & 0x1F1F1F1Fu) << 2);
@@ -818,15 +859,15 @@ __device__ __forceinline__ void hix2_v6_visit_slice_generic_g(
             if (s < 0) s += bc;
             const int wi = s >> 5;
             const int sb = s & 31;
-            const uint32_t w_hi = hix2_v6_load_u32<USE_SLC>(tile_ptr + wi * v_stride, use_slc_rt);
+            const uint32_t w_hi = hix2_v6_load_u32<USE_SLC, USE_DLC>(tile_ptr + wi * v_stride, use_slc_rt, dlc);
             uint32_t x_win;
             if (sb <= 8) {
                 x_win = (w_hi >> (8 - sb)) & 0xFFFFFFu;
             } else {
-                const uint32_t w_lo = hix2_v6_load_u32<USE_SLC>(tile_ptr + ((wi + 1 < wc) ? (wi + 1) : 0) * v_stride, use_slc_rt);
+                const uint32_t w_lo = hix2_v6_load_u32<USE_SLC, USE_DLC>(tile_ptr + ((wi + 1 < wc) ? (wi + 1) : 0) * v_stride, use_slc_rt, dlc);
                 x_win = ((w_hi << (sb - 8)) | (w_lo >> (40 - sb))) & 0xFFFFFFu;
             }
-            const uint32_t fw = hix2_v6_extract_fine_word<USE_SLC>(wf, v_stride, meta.f_bits, t, use_slc_rt);
+            const uint32_t fw = hix2_v6_extract_fine_word<USE_SLC, USE_DLC>(wf, v_stride, meta.f_bits, t, use_slc_rt, dlc);
             const uint32_t qw = hix2_v6_decode_u24_step_generic<VgprIdx>(meta, x_win, fw, p, has_cb3, cb3_a0, cb3_a1, cb3_b0, cb3_b1);
             if (p == 0) q0 = qw;
             else if (p == 1) q1 = qw;
@@ -837,6 +878,72 @@ __device__ __forceinline__ void hix2_v6_visit_slice_generic_g(
     }
 }
 
+template <int ROWS, bool USE_SLC, bool USE_DLC, bool ASSUME_SOA = false, bool VgprIdx = false, typename Fn>
+__device__ __forceinline__ void hix2_v6_visit_slice_soa_dlc(
+    G_CPTR(Hix2Hi2V6Desc) desc,
+    int rt,
+    int kt,
+    int n_kt,
+    int slice_idx,
+    Fn&& fn,
+    uint32_t use_slc_rt = 0u) {
+    G_CPTR(uint32_t) codes = reinterpret_cast<G_CPTR(uint32_t)>(desc->codes_va);
+    const int ucid = desc->uniform_cid;
+    const bool is_soa = ASSUME_SOA || ((desc->flags & HIX2_HI2V6_FLAG_SOA) != 0u);
+    auto dispatch = [&](auto dlc_tag, const auto& dlc) __attribute__((always_inline)) {
+        constexpr bool kDlc = decltype(dlc_tag)::value;
+        if (is_soa && ucid == 23) {
+            hix2_v6_visit_plain8_slice<ROWS, USE_SLC, kDlc>(codes, rt, kt, n_kt, slice_idx, fn, use_slc_rt, dlc);
+            return;
+        }
+        if (is_soa && ucid == 9) {
+            hix2_v6_visit_cid9_slice<ROWS, USE_SLC, kDlc>(codes, rt, kt, n_kt, slice_idx, fn, use_slc_rt, dlc);
+            return;
+        }
+        const bool has_cb3 = (desc->flags & HIX2_HI2V6_FLAG_HAS_CB3) != 0u;
+        G_CPTR(uint32_t) tile_ptr = nullptr;
+        int tile_stride = 1;
+        int cid_t = ucid;
+        if (is_soa) {
+            tile_ptr = codes + (static_cast<size_t>(rt) * desc->n_words) * n_kt + kt;
+            tile_stride = n_kt;
+        } else {
+            const int tid_tile = rt * n_kt + kt;
+            G_CPTR(uint32_t) tile_off = reinterpret_cast<G_CPTR(uint32_t)>(desc->tile_off_va);
+            G_CPTR(uint8_t) tile_cid = reinterpret_cast<G_CPTR(uint8_t)>(desc->tile_cid_va);
+            tile_ptr = codes + tile_off[tid_tile];
+            cid_t = static_cast<int>(tile_cid[tid_tile]);
+        }
+        hix2_v6_visit_slice_generic_g<ROWS, USE_SLC, VgprIdx, kDlc>(
+            tile_ptr, tile_stride, cid_t, has_cb3,
+            desc->cb3_a_words[0], desc->cb3_a_words[1],
+            desc->cb3_b_words[0], desc->cb3_b_words[1],
+            slice_idx, fn, use_slc_rt, dlc);
+    };
+    if constexpr (!USE_SLC && USE_DLC && (hix2_kir::kTargetArch.l3_infinity_cache_mb > 0)) {
+        G_CPTR(uint32_t) sr_base = is_soa
+            ? (codes + (static_cast<size_t>(rt) * desc->n_words) * n_kt)
+            : codes;
+        uint64_t sr_bytes = 0ull;
+        if (is_soa) {
+            sr_bytes = static_cast<uint64_t>(desc->n_words) * static_cast<uint64_t>(n_kt) * 4ull;
+        } else if (desc->tile_off_va != 0ull) {
+            const uint32_t n_rt = desc->r_total / HIX2_HI2V6_TILE_H;
+            G_CPTR(uint32_t) tile_off = reinterpret_cast<G_CPTR(uint32_t)>(desc->tile_off_va);
+            sr_bytes = static_cast<uint64_t>(tile_off[static_cast<size_t>(n_rt) * n_kt]) * 4ull;
+        }
+        const uint32_t bytes32 = hix2_kir::kir_dlc_srsrc_bytes32(sr_bytes, true);
+        if (bytes32 != 0u) {
+            const uint64_t base_va = reinterpret_cast<uint64_t>(sr_base);
+            const uint32_t base_lo = hix2_readfirst_u32(static_cast<uint32_t>(base_va));
+            const Hix2V6DlcCtx dlc{hix2_kir::kir_uniform_srsrc(base_va, bytes32), base_lo};
+            dispatch(Hix2V6BoolTag<true>{}, dlc);
+            return;
+        }
+    }
+    dispatch(Hix2V6BoolTag<false>{}, Hix2V6NoDlc{});
+}
+
 template <int ROWS, bool USE_SLC, bool ASSUME_SOA = false, bool VgprIdx = false, typename Fn>
 __device__ __forceinline__ void hix2_v6_visit_slice_soa(
     G_CPTR(Hix2Hi2V6Desc) desc,
@@ -844,43 +951,16 @@ __device__ __forceinline__ void hix2_v6_visit_slice_soa(
     int kt,
     int n_kt,
     int slice_idx,
-    Fn&& fn) {
-    G_CPTR(uint32_t) codes = reinterpret_cast<G_CPTR(uint32_t)>(desc->codes_va);
-    const int ucid = desc->uniform_cid;
-    const bool is_soa = ASSUME_SOA || ((desc->flags & HIX2_HI2V6_FLAG_SOA) != 0u);
-    if (is_soa && ucid == 23) {
-        hix2_v6_visit_plain8_slice<ROWS, USE_SLC>(codes, rt, kt, n_kt, slice_idx, fn);
-        return;
-    }
-    if (is_soa && ucid == 9) {
-        hix2_v6_visit_cid9_slice<ROWS, USE_SLC>(codes, rt, kt, n_kt, slice_idx, fn);
-        return;
-    }
-    const bool has_cb3 = (desc->flags & HIX2_HI2V6_FLAG_HAS_CB3) != 0u;
-    G_CPTR(uint32_t) tile_ptr = nullptr;
-    int tile_stride = 1;
-    int cid_t = ucid;
-    if (is_soa) {
-        tile_ptr = codes + (static_cast<size_t>(rt) * desc->n_words) * n_kt + kt;
-        tile_stride = n_kt;
-    } else {
-        const int tid_tile = rt * n_kt + kt;
-        G_CPTR(uint32_t) tile_off = reinterpret_cast<G_CPTR(uint32_t)>(desc->tile_off_va);
-        G_CPTR(uint8_t) tile_cid = reinterpret_cast<G_CPTR(uint8_t)>(desc->tile_cid_va);
-        tile_ptr = codes + tile_off[tid_tile];
-        cid_t = static_cast<int>(tile_cid[tid_tile]);
-    }
-    hix2_v6_visit_slice_generic_g<ROWS, USE_SLC, VgprIdx>(
-        tile_ptr, tile_stride, cid_t, has_cb3,
-        desc->cb3_a_words[0], desc->cb3_a_words[1],
-        desc->cb3_b_words[0], desc->cb3_b_words[1],
-        slice_idx, fn);
+    Fn&& fn,
+    uint32_t use_slc_rt = 0u) {
+    hix2_v6_visit_slice_soa_dlc<ROWS, USE_SLC, false, ASSUME_SOA, VgprIdx>(
+        desc, rt, kt, n_kt, slice_idx, fn, use_slc_rt);
 }
 
 // Hoists `is_soa && uniform_cid` dispatch OUTSIDE the `kt` reduction loop so
 // fast-path SoA codebooks do not suffer register pressure from the generic path.
-template <int ROWS, bool USE_SLC, bool ALLOW_PREFETCH = true, typename StepFn>
-__device__ __forceinline__ void hix2_v6_run_kt_loop(
+template <int ROWS, bool USE_SLC, bool USE_DLC, bool ALLOW_PREFETCH = true, typename StepFn>
+__device__ __forceinline__ void hix2_v6_run_kt_loop_dlc(
     G_CPTR(Hix2Hi2V6Desc) desc,
     int rt,
     int slice_idx,
@@ -905,40 +985,79 @@ __device__ __forceinline__ void hix2_v6_run_kt_loop(
             });
         }
     };
-    if (is_soa && ucid == 23) {
-        run_loop([&](int kt, auto&& fn) {
-            hix2_v6_visit_plain8_slice<ROWS, USE_SLC>(codes, rt, kt, n_kt, slice_idx, fn, use_slc_rt);
-        });
-    } else if (is_soa && ucid == 9) {
-        run_loop([&](int kt, auto&& fn) {
-            hix2_v6_visit_cid9_slice<ROWS, USE_SLC>(codes, rt, kt, n_kt, slice_idx, fn, use_slc_rt);
-        });
-    } else if (is_soa && ucid == 20) {
-        const size_t row_off = static_cast<size_t>(rt) * desc->n_words * n_kt;
-        run_loop([&](int kt, auto&& fn) {
-            hix2_v6_visit_cid20_slice<ROWS, USE_SLC>(codes + row_off + kt, n_kt, slice_idx, fn, use_slc_rt);
-        });
-    } else if (is_soa && ucid == 18 && !has_cb3) {
-        const size_t row_off = static_cast<size_t>(rt) * desc->n_words * n_kt;
-        run_loop([&](int kt, auto&& fn) {
-            hix2_v6_visit_cid18_slice<ROWS, USE_SLC>(codes + row_off + kt, n_kt, slice_idx, fn, use_slc_rt);
-        });
-    } else {
-        G_CPTR(uint32_t) tile_off = reinterpret_cast<G_CPTR(uint32_t)>(desc->tile_off_va);
-        G_CPTR(uint8_t) tile_cid = reinterpret_cast<G_CPTR(uint8_t)>(desc->tile_cid_va);
-        run_loop([&](int kt, auto&& fn) {
-            const int tid_tile = rt * n_kt + kt;
-            G_CPTR(uint32_t) tile_ptr = is_soa
-                ? (codes + (static_cast<size_t>(rt) * desc->n_words) * n_kt + kt)
-                : (codes + tile_off[tid_tile]);
-            const int cid_t = is_soa ? ucid : static_cast<int>(tile_cid[tid_tile]);
-            hix2_v6_visit_slice_generic_g<ROWS, USE_SLC>(
-                tile_ptr, is_soa ? n_kt : 1, cid_t, has_cb3,
-                desc->cb3_a_words[0], desc->cb3_a_words[1],
-                desc->cb3_b_words[0], desc->cb3_b_words[1],
-                slice_idx, fn, use_slc_rt);
-        });
+    auto dispatch = [&](auto dlc_tag, const auto& dlc) __attribute__((always_inline)) {
+        constexpr bool kDlc = decltype(dlc_tag)::value;
+        if (is_soa && ucid == 23) {
+            run_loop([&](int kt, auto&& fn) {
+                hix2_v6_visit_plain8_slice<ROWS, USE_SLC, kDlc>(codes, rt, kt, n_kt, slice_idx, fn, use_slc_rt, dlc);
+            });
+        } else if (is_soa && ucid == 9) {
+            run_loop([&](int kt, auto&& fn) {
+                hix2_v6_visit_cid9_slice<ROWS, USE_SLC, kDlc>(codes, rt, kt, n_kt, slice_idx, fn, use_slc_rt, dlc);
+            });
+        } else if (is_soa && ucid == 20) {
+            const size_t row_off = static_cast<size_t>(rt) * desc->n_words * n_kt;
+            run_loop([&](int kt, auto&& fn) {
+                hix2_v6_visit_cid20_slice<ROWS, USE_SLC, kDlc>(codes + row_off + kt, n_kt, slice_idx, fn, use_slc_rt, dlc);
+            });
+        } else if (is_soa && ucid == 18 && !has_cb3) {
+            const size_t row_off = static_cast<size_t>(rt) * desc->n_words * n_kt;
+            run_loop([&](int kt, auto&& fn) {
+                hix2_v6_visit_cid18_slice<ROWS, USE_SLC, kDlc>(codes + row_off + kt, n_kt, slice_idx, fn, use_slc_rt, dlc);
+            });
+        } else {
+            G_CPTR(uint32_t) tile_off = reinterpret_cast<G_CPTR(uint32_t)>(desc->tile_off_va);
+            G_CPTR(uint8_t) tile_cid = reinterpret_cast<G_CPTR(uint8_t)>(desc->tile_cid_va);
+            run_loop([&](int kt, auto&& fn) {
+                const int tid_tile = rt * n_kt + kt;
+                G_CPTR(uint32_t) tile_ptr = is_soa
+                    ? (codes + (static_cast<size_t>(rt) * desc->n_words) * n_kt + kt)
+                    : (codes + tile_off[tid_tile]);
+                const int cid_t = is_soa ? ucid : static_cast<int>(tile_cid[tid_tile]);
+                hix2_v6_visit_slice_generic_g<ROWS, USE_SLC, false, kDlc>(
+                    tile_ptr, is_soa ? n_kt : 1, cid_t, has_cb3,
+                    desc->cb3_a_words[0], desc->cb3_a_words[1],
+                    desc->cb3_b_words[0], desc->cb3_b_words[1],
+                    slice_idx, fn, use_slc_rt, dlc);
+            });
+        }
+    };
+    if constexpr (!USE_SLC && USE_DLC && (hix2_kir::kTargetArch.l3_infinity_cache_mb > 0)) {
+        G_CPTR(uint32_t) sr_base = is_soa
+            ? (codes + (static_cast<size_t>(rt) * desc->n_words) * n_kt)
+            : codes;
+        uint64_t sr_bytes = 0ull;
+        if (is_soa) {
+            sr_bytes = static_cast<uint64_t>(desc->n_words) * static_cast<uint64_t>(n_kt) * 4ull;
+        } else if (desc->tile_off_va != 0ull) {
+            const uint32_t n_rt = desc->r_total / HIX2_HI2V6_TILE_H;
+            G_CPTR(uint32_t) tile_off = reinterpret_cast<G_CPTR(uint32_t)>(desc->tile_off_va);
+            sr_bytes = static_cast<uint64_t>(tile_off[static_cast<size_t>(n_rt) * n_kt]) * 4ull;
+        }
+        const uint32_t bytes32 = hix2_kir::kir_dlc_srsrc_bytes32(sr_bytes, true);
+        if (bytes32 != 0u) {
+            const uint64_t base_va = reinterpret_cast<uint64_t>(sr_base);
+            const uint32_t base_lo = hix2_readfirst_u32(static_cast<uint32_t>(base_va));
+            const Hix2V6DlcCtx dlc{hix2_kir::kir_uniform_srsrc(base_va, bytes32), base_lo};
+            dispatch(Hix2V6BoolTag<true>{}, dlc);
+            return;
+        }
     }
+    dispatch(Hix2V6BoolTag<false>{}, Hix2V6NoDlc{});
+}
+
+template <int ROWS, bool USE_SLC, bool ALLOW_PREFETCH = true, typename StepFn>
+__device__ __forceinline__ void hix2_v6_run_kt_loop(
+    G_CPTR(Hix2Hi2V6Desc) desc,
+    int rt,
+    int slice_idx,
+    int kt_start,
+    int kt_stride,
+    int n_kt,
+    StepFn&& step_fn,
+    uint32_t use_slc_rt = 0u) {
+    hix2_v6_run_kt_loop_dlc<ROWS, USE_SLC, false, ALLOW_PREFETCH>(
+        desc, rt, slice_idx, kt_start, kt_stride, n_kt, step_fn, use_slc_rt);
 }
 
 __device__ __forceinline__ uint32_t hix2_v6_shfl_u32(uint32_t v, uint32_t src_lane) {

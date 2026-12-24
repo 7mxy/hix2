@@ -1,0 +1,863 @@
+const std = @import("std");
+const abi = @import("abi");
+const spec = @import("spec.zig");
+
+pub const MAX_BLOCK_M: usize = abi.HIX2_SPEC_MAX_BLOCK_M;
+pub const MAX_K: u32 = abi.HIX2_SPEC_MAX_BLOCK_M - 1;
+pub const MAX_SPARSE_CAND: usize = abi.HIX2_SPEC_MAX_SPARSE_CAND;
+pub const MAX_REJ_SIBLINGS: usize = 8;
+pub const NEG_INF_LOGIT: f64 = -1.0e30;
+
+pub const STREAM_TAG_LINEAR: u32 = 0x4C494E45;
+pub const STREAM_TAG_TREE: u32 = 0x54524545;
+
+// Philox-4x32-10 constants (Salmon et al. 2011 / Random123 standard).
+const PHILOX_M0: u32 = 0xD2511F53;
+const PHILOX_M1: u32 = 0xCD9E8D57;
+const PHILOX_W0: u32 = 0x9E3779B9;
+const PHILOX_W1: u32 = 0xBB67AE85;
+
+comptime {
+    if (@sizeOf(abi.Hix2SpecVerifyDecision) != 16) @compileError("Hix2SpecVerifyDecision must be 16 bytes");
+    if (@offsetOf(abi.Hix2SpecVerifyDecision, "n_accepted") != 0) @compileError("n_accepted offset");
+    if (@offsetOf(abi.Hix2SpecVerifyDecision, "bonus_or_fix_tok") != 4) @compileError("bonus_or_fix_tok offset");
+    if (@offsetOf(abi.Hix2SpecVerifyDecision, "commit_bank_idx") != 8) @compileError("commit_bank_idx offset");
+    if (@offsetOf(abi.Hix2SpecVerifyDecision, "flags") != 12) @compileError("flags offset");
+
+    if (@sizeOf(abi.Hix2SpecBlockMaskDesc) != 528) @compileError("Hix2SpecBlockMaskDesc must be 528 bytes");
+    if (@offsetOf(abi.Hix2SpecBlockMaskDesc, "m_tokens") != 512) @compileError("m_tokens offset");
+    if (@offsetOf(abi.Hix2SpecBlockMaskDesc, "mode_flags") != 520) @compileError("mode_flags offset");
+
+    if (@sizeOf(abi.Hix2SpecVerifyDesc) != 112) @compileError("Hix2SpecVerifyDesc must be 112 bytes");
+    if (@offsetOf(abi.Hix2SpecVerifyDesc, "block_mask_va") != 32) @compileError("block_mask_va offset");
+    if (@offsetOf(abi.Hix2SpecVerifyDesc, "seed") != 48) @compileError("seed offset");
+    if (@offsetOf(abi.Hix2SpecVerifyDesc, "active_k") != 64) @compileError("active_k offset");
+    if (@offsetOf(abi.Hix2SpecVerifyDesc, "anchor_tok") != 72) @compileError("anchor_tok offset");
+    if (@offsetOf(abi.Hix2SpecVerifyDesc, "base_bank") != 76) @compileError("base_bank offset");
+
+    if (@sizeOf(abi.Hix2SpecRollbackEntry) != 40) @compileError("Hix2SpecRollbackEntry must be 40 bytes");
+    if (@sizeOf(abi.Hix2SpecRollbackDesc) != 40) @compileError("Hix2SpecRollbackDesc must be 40 bytes");
+    if (@offsetOf(abi.Hix2SpecRollbackDesc, "fallback_bank") != 24) @compileError("fallback_bank offset");
+}
+
+pub fn philox4x32_10(c_in: [4]u32, key_in: [2]u32) [4]u32 {
+    var c0 = c_in[0];
+    var c1 = c_in[1];
+    var c2 = c_in[2];
+    var c3 = c_in[3];
+    var k0 = key_in[0];
+    var k1 = key_in[1];
+    inline for (0..10) |_| {
+        const p0: u64 = @as(u64, PHILOX_M0) * @as(u64, c0);
+        const hi0: u32 = @truncate(p0 >> 32);
+        const lo0: u32 = @truncate(p0);
+        const p1: u64 = @as(u64, PHILOX_M1) * @as(u64, c2);
+        const hi1: u32 = @truncate(p1 >> 32);
+        const lo1: u32 = @truncate(p1);
+        c0 = hi1 ^ c1 ^ k0;
+        c1 = lo1;
+        c2 = hi0 ^ c3 ^ k1;
+        c3 = lo0;
+        k0 +%= PHILOX_W0;
+        k1 +%= PHILOX_W1;
+    }
+    return .{ c0, c1, c2, c3 };
+}
+
+/// Bit-identical 24-bit uniform draw in [0.0, 1.0) matching HIP & Metal kernels.
+pub fn philoxU01F32(seed: u64, row_idx: u32, draw_idx: u32, stream_tag: u32) f32 {
+    const out = philox4x32_10(
+        .{ row_idx, draw_idx, stream_tag, 0 },
+        .{ @truncate(seed), @truncate(seed >> 32) },
+    );
+    return @as(f32, @floatFromInt(out[0] >> 8)) * (1.0 / 16777216.0);
+}
+
+pub fn philoxU01F64(seed: u64, row_idx: u32, draw_idx: u32, stream_tag: u32) f64 {
+    return @as(f64, philoxU01F32(seed, row_idx, draw_idx, stream_tag));
+}
+
+pub fn packDecisionFlags(status_bits: u32, last_node_idx: u32, active_k: u32) u32 {
+    return (status_bits & 0xFFFF) |
+        ((last_node_idx & abi.HIX2_SPEC_DEC_LAST_NODE_MASK) << abi.HIX2_SPEC_DEC_LAST_NODE_SHIFT) |
+        ((active_k & abi.HIX2_SPEC_DEC_ACTIVE_K_MASK) << abi.HIX2_SPEC_DEC_ACTIVE_K_SHIFT);
+}
+
+pub const DecisionDecoded = struct {
+    n_accepted: u32,
+    bonus_or_fix_tok: u32,
+    commit_bank_idx: u32,
+    status_bits: u16,
+    last_node_idx: u8,
+    active_k_echo: u8,
+
+    pub fn ok(self: DecisionDecoded) bool {
+        return (self.status_bits & abi.HIX2_SPEC_DEC_OK) != 0;
+    }
+
+    pub fn invalidInput(self: DecisionDecoded) bool {
+        return (self.status_bits & abi.HIX2_SPEC_DEC_INVALID_INPUT) != 0;
+    }
+
+    pub fn allAccepted(self: DecisionDecoded) bool {
+        return (self.status_bits & abi.HIX2_SPEC_DEC_ALL_ACCEPTED) != 0;
+    }
+
+    pub fn isTreeMode(self: DecisionDecoded) bool {
+        return (self.status_bits & abi.HIX2_SPEC_DEC_TREE_MODE) != 0;
+    }
+
+    pub fn isStochastic(self: DecisionDecoded) bool {
+        return (self.status_bits & abi.HIX2_SPEC_DEC_STOCHASTIC) != 0;
+    }
+
+    pub fn usedFallback(self: DecisionDecoded) bool {
+        return (self.status_bits & abi.HIX2_SPEC_DEC_FALLBACK_ARGMAX) != 0;
+    }
+};
+
+pub fn decodeDecision(dec: abi.Hix2SpecVerifyDecision) DecisionDecoded {
+    return .{
+        .n_accepted = dec.n_accepted,
+        .bonus_or_fix_tok = dec.bonus_or_fix_tok,
+        .commit_bank_idx = dec.commit_bank_idx,
+        .status_bits = @truncate(dec.flags & 0xFFFF),
+        .last_node_idx = @truncate((dec.flags >> abi.HIX2_SPEC_DEC_LAST_NODE_SHIFT) & abi.HIX2_SPEC_DEC_LAST_NODE_MASK),
+        .active_k_echo = @truncate((dec.flags >> abi.HIX2_SPEC_DEC_ACTIVE_K_SHIFT) & abi.HIX2_SPEC_DEC_ACTIVE_K_MASK),
+    };
+}
+
+pub fn computeCommitBank(
+    base_bank: u32,
+    num_banks: u32,
+    n_accepted: u32,
+    last_node_idx: u32,
+    bank_by_node: bool,
+) u32 {
+    const delta = if (bank_by_node) last_node_idx else n_accepted;
+    const raw = base_bank +% delta;
+    if (num_banks == 0) return raw;
+    return raw % num_banks;
+}
+
+/// Builds a linear lower-triangular causal attention mask for `m = active_k + 1` tokens.
+pub fn buildLinearBlockMask(active_k: u32) !abi.Hix2SpecBlockMaskDesc {
+    if (active_k > MAX_K) return error.InvalidDraftDepth;
+    var desc: abi.Hix2SpecBlockMaskDesc = std.mem.zeroes(abi.Hix2SpecBlockMaskDesc);
+    const m: usize = @intCast(active_k + 1);
+    for (0..m) |r| {
+        desc.intra_mask[r] = if (r == 63) ~@as(u64, 0) else ((@as(u64, 1) << @intCast(r + 1)) - 1);
+    }
+    desc.m_tokens = @intCast(m);
+    desc.depth_max = active_k;
+    desc.mode_flags = 0;
+    return desc;
+}
+
+/// Builds a causal tree block attention mask from `parents[0..m]` where
+/// `parents[0] == 0` (root anchor) and every node `c > 0` satisfies `parents[c] < c`.
+pub fn buildTreeBlockMask(parents: []const u32, bank_by_node: bool) !abi.Hix2SpecBlockMaskDesc {
+    if (parents.len == 0 or parents.len > MAX_BLOCK_M) return error.InvalidTreeSize;
+    var desc: abi.Hix2SpecBlockMaskDesc = std.mem.zeroes(abi.Hix2SpecBlockMaskDesc);
+    var depths: [MAX_BLOCK_M]u32 = @splat(0);
+    var max_depth: u32 = 0;
+
+    desc.intra_mask[0] = 1;
+    for (1..parents.len) |c| {
+        const p = parents[c];
+        if (p >= c) return error.InvalidTreeParentOrder;
+        desc.intra_mask[c] = desc.intra_mask[p] | (@as(u64, 1) << @intCast(c));
+        depths[c] = depths[p] + 1;
+        if (depths[c] > max_depth) max_depth = depths[c];
+    }
+    desc.m_tokens = @intCast(parents.len);
+    desc.depth_max = max_depth;
+    desc.mode_flags = abi.HIX2_SPEC_MASK_FLAG_TREE |
+        (if (bank_by_node) abi.HIX2_SPEC_MASK_FLAG_BANK_NODE else 0);
+    return desc;
+}
+
+pub fn treeParentOf(mask: *const abi.Hix2SpecBlockMaskDesc, node: u32) ?u32 {
+    if (node == 0 or node >= mask.m_tokens or node >= MAX_BLOCK_M) return null;
+    const anc_mask = mask.intra_mask[node] & ((@as(u64, 1) << @intCast(node)) - 1);
+    if (anc_mask == 0) return null;
+    return 63 - @clz(anc_mask);
+}
+
+pub fn treeNextChild(mask: *const abi.Hix2SpecBlockMaskDesc, parent: u32, start_c: u32) ?u32 {
+    var c: u32 = start_c;
+    while (c < mask.m_tokens) : (c += 1) {
+        if (treeParentOf(mask, c)) |p| {
+            if (p == parent) return c;
+        }
+    }
+    return null;
+}
+
+pub const VerifyDescOptions = struct {
+    target_logits_va: u64,
+    draft_logits_va: u64 = 0,
+    draft_tokens_va: u64 = 0,
+    draft_cand_ids_va: u64 = 0,
+    block_mask_va: u64 = 0,
+    out_decision_va: u64,
+    seed: u64 = 0,
+    vocab_size: u32,
+    draft_vocab_size: u32 = 0,
+    active_k: u32,
+    max_k: u32,
+    anchor_tok: u32 = 0,
+    base_bank: u32 = 0,
+    num_banks: u32 = 0,
+    flags: u32 = 0,
+    top_k: u32 = 0,
+    mask_token_id: u32 = abi.HIX2_SPEC_MASK_TOKEN_NONE,
+    softcap: f32 = 0.0,
+    temperature: f32 = 0.0,
+    top_p: f32 = 1.0,
+};
+
+pub fn buildVerifyDesc(opts: VerifyDescOptions) !abi.Hix2SpecVerifyDesc {
+    if (opts.vocab_size == 0) return error.InvalidVocabSize;
+    if (opts.max_k > MAX_K or opts.active_k > opts.max_k) return error.InvalidDraftDepth;
+    if (opts.target_logits_va == 0 or opts.out_decision_va == 0) return error.NullBufferVa;
+    if ((opts.out_decision_va & 15) != 0) return error.UnalignedDecisionBuffer;
+    if (opts.active_k > 0 and opts.draft_tokens_va == 0) return error.NullBufferVa;
+    if ((opts.flags & abi.HIX2_SPEC_FLAG_DRAFT_SPARSE) != 0) {
+        if (opts.draft_vocab_size == 0 or opts.draft_vocab_size > MAX_SPARSE_CAND or opts.draft_cand_ids_va == 0) {
+            return error.InvalidSparseConfig;
+        }
+    }
+    if ((opts.flags & abi.HIX2_SPEC_FLAG_DRAFT_HOT_IDS) != 0 and
+        (opts.flags & abi.HIX2_SPEC_FLAG_DRAFT_SPARSE) == 0)
+    {
+        if (opts.draft_vocab_size == 0 or opts.draft_cand_ids_va == 0) {
+            return error.InvalidHotIdsConfig;
+        }
+    }
+    return .{
+        .target_logits_va = opts.target_logits_va,
+        .draft_logits_va = opts.draft_logits_va,
+        .draft_tokens_va = opts.draft_tokens_va,
+        .draft_cand_ids_va = opts.draft_cand_ids_va,
+        .block_mask_va = opts.block_mask_va,
+        .out_decision_va = opts.out_decision_va,
+        .seed = opts.seed,
+        .vocab_size = opts.vocab_size,
+        .draft_vocab_size = if (opts.draft_vocab_size != 0) opts.draft_vocab_size else opts.vocab_size,
+        .active_k = opts.active_k,
+        .max_k = opts.max_k,
+        .anchor_tok = opts.anchor_tok,
+        .base_bank = opts.base_bank,
+        .num_banks = opts.num_banks,
+        .flags = opts.flags,
+        .top_k = opts.top_k,
+        .mask_token_id = opts.mask_token_id,
+        .softcap = opts.softcap,
+        .temperature = opts.temperature,
+        .top_p = opts.top_p,
+        .pad = 0,
+    };
+}
+
+/// CPU greedy mirror matching `hix2_kir_spec_verify_greedy` (linear chain or causal tree).
+pub fn verifyGreedyCpu(
+    draft_tokens: []const u32,
+    target_logits_rows: []const f32,
+    vocab_size: usize,
+    active_k: u32,
+    block_mask: ?*const abi.Hix2SpecBlockMaskDesc,
+    base_bank: u32,
+    num_banks: u32,
+    write_bank: bool,
+) abi.Hix2SpecVerifyDecision {
+    const tree_mode = (block_mask != null) and
+        ((block_mask.?.mode_flags & abi.HIX2_SPEC_MASK_FLAG_TREE) != 0);
+    const bank_by_node = tree_mode and
+        ((block_mask.?.mode_flags & abi.HIX2_SPEC_MASK_FLAG_BANK_NODE) != 0);
+    const m_tokens: u32 = if (tree_mode) block_mask.?.m_tokens else (active_k + 1);
+
+    if (vocab_size == 0 or active_k > MAX_K or m_tokens == 0 or m_tokens > MAX_BLOCK_M or
+        target_logits_rows.len < @as(usize, m_tokens) * vocab_size or
+        (active_k > 0 and draft_tokens.len < m_tokens - 1))
+    {
+        return .{
+            .n_accepted = 0,
+            .bonus_or_fix_tok = 0,
+            .commit_bank_idx = if (write_bank) computeCommitBank(base_bank, num_banks, 0, 0, false) else 0,
+            .flags = packDecisionFlags(abi.HIX2_SPEC_DEC_INVALID_INPUT, 0, active_k),
+        };
+    }
+
+    var cur: u32 = 0;
+    var n_acc: u32 = 0;
+    var out_tok: u32 = 0;
+    while (true) {
+        const row = target_logits_rows[@as(usize, cur) * vocab_size ..][0..vocab_size];
+        const pred = spec.argmaxF32(row);
+        var matched_child: ?u32 = null;
+        if (n_acc < active_k) {
+            if (tree_mode) {
+                var c: u32 = cur + 1;
+                while (treeNextChild(block_mask.?, cur, c)) |nc| {
+                    if (draft_tokens[nc - 1] == pred) {
+                        matched_child = nc;
+                        break;
+                    }
+                    c = nc + 1;
+                }
+            } else if (cur + 1 < m_tokens and draft_tokens[cur] == pred) {
+                matched_child = cur + 1;
+            }
+        }
+        if (matched_child) |mc| {
+            cur = mc;
+            n_acc += 1;
+        } else {
+            out_tok = pred;
+            break;
+        }
+    }
+
+    var status: u32 = abi.HIX2_SPEC_DEC_OK;
+    if (tree_mode) status |= abi.HIX2_SPEC_DEC_TREE_MODE;
+    if (n_acc == active_k) status |= abi.HIX2_SPEC_DEC_ALL_ACCEPTED;
+    return .{
+        .n_accepted = n_acc,
+        .bonus_or_fix_tok = out_tok,
+        .commit_bank_idx = if (write_bank) computeCommitBank(base_bank, num_banks, n_acc, cur, bank_by_node) else 0,
+        .flags = packDecisionFlags(status, cur, active_k),
+    };
+}
+
+fn sampleCategoricalWithU(probs: []const f64, u: f64) u32 {
+    var cum: f64 = 0.0;
+    for (probs, 0..) |p, i| {
+        if (p > 0.0) {
+            cum += p;
+            if (u < cum) return @intCast(i);
+        }
+    }
+    return @intCast(probs.len - 1);
+}
+
+fn prepareDraftProbF64(
+    draft_logits_f32: []const f32,
+    cand_ids: ?[]const u32,
+    row_idx: usize,
+    draft_v: usize,
+    vocab_size: usize,
+    sparse_mode: bool,
+    hot_mode: bool,
+    softcap: f32,
+    temp: f64,
+    top_k: u32,
+    top_p: f64,
+    mask_token_id: ?u32,
+    work_f32: []f32,
+    out_q: []f64,
+    tmp_idx: []usize,
+) void {
+    if (sparse_mode) {
+        const cids = cand_ids.?[row_idx * draft_v ..][0..draft_v];
+        const scores = draft_logits_f32[row_idx * draft_v ..][0..draft_v];
+        var q_sp: [MAX_SPARSE_CAND]f64 = @splat(0.0);
+        var q_idx: [MAX_SPARSE_CAND]usize = undefined;
+        for (scores, 0..) |rv, j| {
+            const scv: f32 = if (softcap > 0.0)
+                @floatCast(std.math.tanh(@as(f64, rv) / @as(f64, softcap)) * @as(f64, softcap))
+            else
+                rv;
+            const masked = (mask_token_id != null and cids[j] == mask_token_id.?);
+            work_f32[j] = if (masked) -std.math.inf(f32) else scv;
+        }
+        spec.softmaxTempF64(work_f32[0..draft_v], temp, q_sp[0..draft_v]);
+        spec.applyTopKTopP(q_sp[0..draft_v], top_k, top_p, q_idx[0..draft_v]);
+        @memset(out_q, 0.0);
+        for (cids, 0..) |cid, j| {
+            if (cid < vocab_size) out_q[cid] += q_sp[j];
+        }
+    } else if (hot_mode) {
+        const hids = cand_ids.?[0..draft_v];
+        const src = draft_logits_f32[row_idx * draft_v ..][0..draft_v];
+        @memset(work_f32[0..vocab_size], -1.0e30);
+        for (hids, 0..) |gid, j| {
+            if (gid < vocab_size) {
+                work_f32[gid] = src[j];
+            }
+        }
+        spec.prepareProbRowFromLogits(
+            work_f32[0..vocab_size],
+            work_f32[0..vocab_size],
+            out_q,
+            tmp_idx,
+            softcap,
+            temp,
+            top_k,
+            top_p,
+            mask_token_id,
+        );
+    } else {
+        spec.prepareProbRowFromLogits(
+            draft_logits_f32[row_idx * vocab_size ..][0..vocab_size],
+            work_f32[0..vocab_size],
+            out_q,
+            tmp_idx,
+            softcap,
+            temp,
+            top_k,
+            top_p,
+            mask_token_id,
+        );
+    }
+}
+
+/// CPU `f64` oracle matching `hix2_kir_spec_verify_stochastic` (Philox-4x32-10,
+/// linear chain or causal tree, dense / hot-ids / sparse draft, softcap + mask).
+pub fn verifyStochasticPhiloxF64(
+    allocator: std.mem.Allocator,
+    draft_tokens: []const u32,
+    draft_logits_f32: []const f32,
+    cand_ids: ?[]const u32,
+    target_logits_f32: []const f32,
+    vocab_size: usize,
+    draft_vocab_size: usize,
+    active_k: u32,
+    block_mask: ?*const abi.Hix2SpecBlockMaskDesc,
+    sparse_mode: bool,
+    hot_mode: bool,
+    softcap: f32,
+    temp: f64,
+    top_k: u32,
+    top_p: f64,
+    mask_token_id: ?u32,
+    seed: u64,
+    base_bank: u32,
+    num_banks: u32,
+    write_bank: bool,
+) !abi.Hix2SpecVerifyDecision {
+    if (temp <= 0.0 or top_k == 1) {
+        return verifyGreedyCpu(
+            draft_tokens,
+            target_logits_f32,
+            vocab_size,
+            active_k,
+            block_mask,
+            base_bank,
+            num_banks,
+            write_bank,
+        );
+    }
+    const tree_mode = (block_mask != null) and
+        ((block_mask.?.mode_flags & abi.HIX2_SPEC_MASK_FLAG_TREE) != 0);
+    const bank_by_node = tree_mode and
+        ((block_mask.?.mode_flags & abi.HIX2_SPEC_MASK_FLAG_BANK_NODE) != 0);
+    const m_tokens: u32 = if (tree_mode) block_mask.?.m_tokens else (active_k + 1);
+    const stream_tag: u32 = if (tree_mode) STREAM_TAG_TREE else STREAM_TAG_LINEAR;
+    const draft_v = if (draft_vocab_size != 0) draft_vocab_size else vocab_size;
+
+    const p = try allocator.alloc(f64, vocab_size);
+    defer allocator.free(p);
+    const p_rem = try allocator.alloc(f64, vocab_size);
+    defer allocator.free(p_rem);
+    const q = try allocator.alloc(f64, vocab_size);
+    defer allocator.free(q);
+    const work = try allocator.alloc(f32, @max(vocab_size, draft_v));
+    defer allocator.free(work);
+    const tmp_idx = try allocator.alloc(usize, vocab_size);
+    defer allocator.free(tmp_idx);
+
+    var cur: u32 = 0;
+    var n_acc: u32 = 0;
+    var out_tok: u32 = 0;
+    while (true) {
+        spec.prepareProbRowFromLogits(
+            target_logits_f32[@as(usize, cur) * vocab_size ..][0..vocab_size],
+            work[0..vocab_size],
+            p,
+            tmp_idx,
+            softcap,
+            temp,
+            top_k,
+            top_p,
+            null,
+        );
+        @memcpy(p_rem, p);
+
+        var child_opt: ?u32 = null;
+        if (n_acc < active_k) {
+            child_opt = if (tree_mode)
+                treeNextChild(block_mask.?, cur, cur + 1)
+            else if (cur + 1 < m_tokens)
+                cur + 1
+            else
+                null;
+        }
+        if (child_opt == null) {
+            const u_samp = philoxU01F64(seed, cur, 1, stream_tag);
+            out_tok = sampleCategoricalWithU(p, u_samp);
+            break;
+        }
+
+        var accepted_any = false;
+        var child = child_opt.?;
+        while (true) {
+            const d_row: usize = child - 1;
+            const dt = draft_tokens[d_row];
+            prepareDraftProbF64(
+                draft_logits_f32,
+                cand_ids,
+                d_row,
+                draft_v,
+                vocab_size,
+                sparse_mode,
+                hot_mode,
+                softcap,
+                temp,
+                top_k,
+                top_p,
+                mask_token_id,
+                work,
+                q,
+                tmp_idx,
+            );
+            const pv = p_rem[dt];
+            const qv = q[dt];
+            const u_acc = philoxU01F64(seed, if (tree_mode) child else cur, 0, stream_tag);
+            if (qv > 0.0 and u_acc * qv < pv) {
+                cur = child;
+                n_acc += 1;
+                accepted_any = true;
+                break;
+            }
+
+            const next_child_opt: ?u32 = if (tree_mode)
+                treeNextChild(block_mask.?, cur, child + 1)
+            else
+                null;
+            var res_sum: f64 = 0.0;
+            for (0..vocab_size) |v| {
+                const d = @max(0.0, p_rem[v] - q[v]);
+                p_rem[v] = d;
+                res_sum += d;
+            }
+            if (next_child_opt) |nc| {
+                if (res_sum > 0.0) {
+                    const inv = 1.0 / res_sum;
+                    for (p_rem) |*v_ref| v_ref.* *= inv;
+                }
+                child = nc;
+                continue;
+            }
+            const u_samp = philoxU01F64(seed, if (tree_mode) child else cur, 1, stream_tag);
+            if (res_sum > 0.0) {
+                const inv = 1.0 / res_sum;
+                for (p_rem) |*v_ref| v_ref.* *= inv;
+                out_tok = sampleCategoricalWithU(p_rem, u_samp);
+            } else {
+                out_tok = sampleCategoricalWithU(p, u_samp);
+            }
+            accepted_any = false;
+            break;
+        }
+        if (!accepted_any) break;
+    }
+
+    var status: u32 = abi.HIX2_SPEC_DEC_OK | abi.HIX2_SPEC_DEC_STOCHASTIC;
+    if (tree_mode) status |= abi.HIX2_SPEC_DEC_TREE_MODE;
+    if (n_acc == active_k) status |= abi.HIX2_SPEC_DEC_ALL_ACCEPTED;
+    return .{
+        .n_accepted = n_acc,
+        .bonus_or_fix_tok = out_tok,
+        .commit_bank_idx = if (write_bank) computeCommitBank(base_bank, num_banks, n_acc, cur, bank_by_node) else 0,
+        .flags = packDecisionFlags(status, cur, active_k),
+    };
+}
+
+test "verify_core ABI sizes, offsets, and Philox-4x32-10 KAT determinism" {
+    // Official Random123 Philox-4x32-10 known-answer vector for counter=0, key=0.
+    const z = philox4x32_10(.{ 0, 0, 0, 0 }, .{ 0, 0 });
+    try std.testing.expectEqual(@as(u32, 0x6627e8d5), z[0]);
+    try std.testing.expectEqual(@as(u32, 0xe169c58d), z[1]);
+    try std.testing.expectEqual(@as(u32, 0xbc57ac4c), z[2]);
+    try std.testing.expectEqual(@as(u32, 0x9b00dbd8), z[3]);
+
+    // Determinism and exact [0, 1) range.
+    const draw0 = philoxU01F32(0x1234_5678_9abc_def0, 3, 0, STREAM_TAG_LINEAR);
+    const draw1 = philoxU01F32(0x1234_5678_9abc_def0, 3, 0, STREAM_TAG_LINEAR);
+    const draw2 = philoxU01F32(0x1234_5678_9abc_def0, 3, 1, STREAM_TAG_LINEAR);
+    try std.testing.expectEqual(draw0, draw1);
+    try std.testing.expect(draw0 != draw2);
+    try std.testing.expect(draw0 >= 0.0 and draw0 < 1.0);
+    try std.testing.expect(draw2 >= 0.0 and draw2 < 1.0);
+    try std.testing.expectEqual(@as(f64, draw0), philoxU01F64(0x1234_5678_9abc_def0, 3, 0, STREAM_TAG_LINEAR));
+
+    // VerifyDescBuilder alignment & validation guards.
+    const desc = try buildVerifyDesc(.{
+        .target_logits_va = 0x1000,
+        .draft_logits_va = 0x2000,
+        .draft_tokens_va = 0x3000,
+        .out_decision_va = 0x4000,
+        .seed = 99,
+        .vocab_size = 32000,
+        .active_k = 3,
+        .max_k = 7,
+        .base_bank = 2,
+        .num_banks = 4,
+        .flags = abi.HIX2_SPEC_FLAG_WRITE_BANK_IDX,
+    });
+    try std.testing.expectEqual(@as(u32, 32000), desc.draft_vocab_size);
+    try std.testing.expectError(error.UnalignedDecisionBuffer, buildVerifyDesc(.{
+        .target_logits_va = 0x1000,
+        .out_decision_va = 0x4004,
+        .vocab_size = 16,
+        .active_k = 0,
+        .max_k = 4,
+    }));
+}
+
+test "verify_core greedy parity vs spec.zig oracle and causal tree masks" {
+    const V: usize = 6;
+    const draft_toks = [_]u32{ 2, 4, 1 };
+    const target_rows = [_]f32{
+        -1.0, 0.0, 5.0, 1.0, 2.0, -3.0, // argmax 2 (accept)
+        0.0, 1.0, 2.0, 0.5, 9.0, -1.0, // argmax 4 (accept)
+        0.0, 2.0, 1.0, 8.0, 0.0, 0.0, // argmax 3 != 1 (fix=3)
+        0.0, 0.0, 0.0, 0.0, 0.0, 7.0,
+    };
+    const oracle = spec.verifyGreedy(&draft_toks, &target_rows, V);
+    const dec_raw = verifyGreedyCpu(&draft_toks, &target_rows, V, 3, null, 2, 4, true);
+    const dec = decodeDecision(dec_raw);
+    try std.testing.expect(dec.ok());
+    try std.testing.expect(!dec.allAccepted());
+    try std.testing.expectEqual(@as(u32, @intCast(oracle.n_accepted)), dec.n_accepted);
+    try std.testing.expectEqual(oracle.bonus_or_fix_tok, dec.bonus_or_fix_tok);
+    try std.testing.expectEqual(@as(u32, 0), dec.commit_bank_idx); // (2 + 2) % 4 = 0
+    try std.testing.expectEqual(@as(u8, 2), dec.last_node_idx);
+    try std.testing.expectEqual(@as(u8, 3), dec.active_k_echo);
+
+    // Causal tree: root=0 -> children {1(tok=2), 2(tok=5)}; 1 -> {3(tok=4)}; 2 -> {4(tok=3)}.
+    const parents = [_]u32{ 0, 0, 0, 1, 2 };
+    const mask = try buildTreeBlockMask(&parents, true);
+    try std.testing.expectEqual(@as(?u32, 0), treeParentOf(&mask, 1));
+    try std.testing.expectEqual(@as(?u32, 0), treeParentOf(&mask, 2));
+    try std.testing.expectEqual(@as(?u32, 1), treeParentOf(&mask, 3));
+    try std.testing.expectEqual(@as(?u32, 2), treeParentOf(&mask, 4));
+    try std.testing.expectError(error.InvalidTreeParentOrder, buildTreeBlockMask(&[_]u32{ 0, 2, 1 }, false));
+
+    const tree_draft = [_]u32{ 2, 5, 4, 3 };
+    const tree_logits = [_]f32{
+        0, 0, 0, 0, 0, 8, // root picks 5 -> matches child node 2!
+        0, 0, 0, 0, 0, 0, // node 1 unused
+        0, 0, 0, 9, 0, 0, // node 2 picks 3 -> matches child node 4!
+        0, 0, 0, 0, 0, 0, // node 3 unused
+        0, 7, 0, 0, 0, 0, // node 4 bonus = 1
+    };
+    const tdec = decodeDecision(verifyGreedyCpu(&tree_draft, &tree_logits, V, 2, &mask, 1, 8, true));
+    try std.testing.expect(tdec.ok());
+    try std.testing.expect(tdec.isTreeMode());
+    try std.testing.expect(tdec.allAccepted());
+    try std.testing.expectEqual(@as(u32, 2), tdec.n_accepted);
+    try std.testing.expectEqual(@as(u32, 1), tdec.bonus_or_fix_tok);
+    try std.testing.expectEqual(@as(u8, 4), tdec.last_node_idx);
+    try std.testing.expectEqual(@as(u32, 5), tdec.commit_bank_idx); // bank_by_node: (1 + 4) % 8
+}
+
+test "verify_core stochastic Philox f64 oracle preserves target distribution across linear, sparse, and tree modes" {
+    const V: usize = 4;
+    const target_rows = [_]f32{
+        1.2,  0.3, -0.4, -0.9,
+        -0.3, 0.9, 0.2,  -1.1,
+    };
+    const draft_row = [_]f32{ 0.1, 1.4, -0.2, -1.0 };
+    var p_exact: [V]f64 = undefined;
+    var q_exact: [V]f64 = undefined;
+    spec.softmaxTempF64(target_rows[0..V], 1.0, &p_exact);
+    spec.softmaxTempF64(&draft_row, 1.0, &q_exact);
+
+    var rng: u64 = 0xCAFE_BABE_1234_5678;
+    const N: usize = 12_000;
+    var lin_counts: [V]usize = @splat(0);
+    for (0..N) |step| {
+        const dt = spec.sampleCategorical(&q_exact, &rng);
+        const dec = try verifyStochasticPhiloxF64(
+            std.testing.allocator,
+            &[_]u32{dt},
+            &draft_row,
+            null,
+            &target_rows,
+            V,
+            V,
+            1,
+            null,
+            false,
+            false,
+            0.0,
+            1.0,
+            0,
+            1.0,
+            null,
+            0x9E37_79B9_0000_0000 +% step,
+            0,
+            4,
+            true,
+        );
+        const tok = if (dec.n_accepted >= 1) dt else dec.bonus_or_fix_tok;
+        lin_counts[tok] += 1;
+    }
+    var tvd_lin: f64 = 0.0;
+    for (0..V) |v| {
+        const emp = @as(f64, @floatFromInt(lin_counts[v])) / @as(f64, @floatFromInt(N));
+        tvd_lin += 0.5 * @abs(emp - p_exact[v]);
+    }
+    try std.testing.expect(tvd_lin < 0.015);
+
+    // Verify sparse draft with softcap + mask_token_id against spec.zig oracle semantics.
+    const cand_ids = [_]u32{ 1, 0, 2 };
+    const sp_scores = [_]f32{ 1.4, 0.1, -0.2 };
+    var q_sp: [3]f64 = undefined;
+    spec.softmaxTempF64(&sp_scores, 1.0, &q_sp);
+    var sp_counts: [V]usize = @splat(0);
+    for (0..N) |step| {
+        const dt = cand_ids[spec.sampleCategorical(&q_sp, &rng)];
+        const dec = try verifyStochasticPhiloxF64(
+            std.testing.allocator,
+            &[_]u32{dt},
+            &sp_scores,
+            &cand_ids,
+            &target_rows,
+            V,
+            3,
+            1,
+            null,
+            true,
+            false,
+            0.0,
+            1.0,
+            0,
+            1.0,
+            null,
+            0xABCD_0000_0000_0000 +% step,
+            0,
+            4,
+            true,
+        );
+        const tok = if (dec.n_accepted >= 1) dt else dec.bonus_or_fix_tok;
+        sp_counts[tok] += 1;
+    }
+    var tvd_sp: f64 = 0.0;
+    for (0..V) |v| {
+        const emp = @as(f64, @floatFromInt(sp_counts[v])) / @as(f64, @floatFromInt(N));
+        tvd_sp += 0.5 * @abs(emp - p_exact[v]);
+    }
+    try std.testing.expect(tvd_sp < 0.015);
+
+    // Verify 2-sibling causal tree preserves exact target distribution at root.
+    const parents = [_]u32{ 0, 0, 0 };
+    const tree_mask = try buildTreeBlockMask(&parents, true);
+    var tree_target: [3 * V]f32 = undefined;
+    @memcpy(tree_target[0..V], target_rows[0..V]);
+    @memcpy(tree_target[V .. 2 * V], target_rows[V .. 2 * V]);
+    @memcpy(tree_target[2 * V .. 3 * V], target_rows[V .. 2 * V]);
+    var tree_draft_logits: [2 * V]f32 = undefined;
+    @memcpy(tree_draft_logits[0..V], &draft_row);
+    @memcpy(tree_draft_logits[V .. 2 * V], &draft_row);
+
+    var tree_counts: [V]usize = @splat(0);
+    for (0..N) |step| {
+        const d0 = spec.sampleCategorical(&q_exact, &rng);
+        const d1 = spec.sampleCategorical(&q_exact, &rng);
+        const d_toks = [_]u32{ d0, d1 };
+        const dec_raw = try verifyStochasticPhiloxF64(
+            std.testing.allocator,
+            &d_toks,
+            &tree_draft_logits,
+            null,
+            &tree_target,
+            V,
+            V,
+            1,
+            &tree_mask,
+            false,
+            false,
+            0.0,
+            1.0,
+            0,
+            1.0,
+            null,
+            0x7777_0000_0000_0000 +% step,
+            0,
+            4,
+            true,
+        );
+        const d = decodeDecision(dec_raw);
+        const tok = if (d.n_accepted >= 1) d_toks[d.last_node_idx - 1] else d.bonus_or_fix_tok;
+        tree_counts[tok] += 1;
+    }
+    var tvd_tree: f64 = 0.0;
+    for (0..V) |v| {
+        const emp = @as(f64, @floatFromInt(tree_counts[v])) / @as(f64, @floatFromInt(N));
+        tvd_tree += 0.5 * @abs(emp - p_exact[v]);
+    }
+    // Two independent sibling proposals from q under normalized residual rejection preserve exact p.
+    try std.testing.expect(tvd_tree < 0.015);
+
+    // Regression: 3-sibling tree with distinct proposal distributions requires iterative
+    // residual normalization (unnormalized subtraction collapses residual mass to 0).
+    const p3 = [_]f64{ 0.6, 0.3, 0.1 };
+    const q3_0 = [_]f64{ 0.9, 0.05, 0.05 };
+    const q3_1 = [_]f64{ 0.05, 0.8, 0.15 };
+    const q3_2 = [_]f64{ 0.1, 0.1, 0.8 };
+    const p3_logits = [_]f32{
+        @floatCast(@log(p3[0])), @floatCast(@log(p3[1])), @floatCast(@log(p3[2])),
+        0,                       0,                       0,
+        0,                       0,                       0,
+        0,                       0,                       0,
+    };
+    const q3_logits = [_]f32{
+        @floatCast(@log(q3_0[0])), @floatCast(@log(q3_0[1])), @floatCast(@log(q3_0[2])),
+        @floatCast(@log(q3_1[0])), @floatCast(@log(q3_1[1])), @floatCast(@log(q3_1[2])),
+        @floatCast(@log(q3_2[0])), @floatCast(@log(q3_2[1])), @floatCast(@log(q3_2[2])),
+    };
+    const parents3 = [_]u32{ 0, 0, 0, 0 };
+    const tree_mask3 = try buildTreeBlockMask(&parents3, true);
+    var tree3_counts: [3]usize = @splat(0);
+    for (0..N) |step| {
+        const d_toks3 = [_]u32{
+            spec.sampleCategorical(&q3_0, &rng),
+            spec.sampleCategorical(&q3_1, &rng),
+            spec.sampleCategorical(&q3_2, &rng),
+        };
+        const dec_raw = try verifyStochasticPhiloxF64(
+            std.testing.allocator,
+            &d_toks3,
+            &q3_logits,
+            null,
+            &p3_logits,
+            3,
+            3,
+            1,
+            &tree_mask3,
+            false,
+            false,
+            0.0,
+            1.0,
+            0,
+            1.0,
+            null,
+            0x8888_0000_0000_0000 +% step,
+            0,
+            4,
+            true,
+        );
+        const d = decodeDecision(dec_raw);
+        const tok = if (d.n_accepted >= 1) d_toks3[d.last_node_idx - 1] else d.bonus_or_fix_tok;
+        tree3_counts[tok] += 1;
+    }
+    var tvd_tree3: f64 = 0.0;
+    for (0..3) |v| {
+        const emp = @as(f64, @floatFromInt(tree3_counts[v])) / @as(f64, @floatFromInt(N));
+        tvd_tree3 += 0.5 * @abs(emp - p3[v]);
+    }
+    try std.testing.expect(tvd_tree3 < 0.015);
+}

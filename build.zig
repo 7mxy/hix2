@@ -455,6 +455,30 @@ fn buildAllHipModulesForArch(
         .{ .name = "hix2_solospec_carry_tp_merge_f32", .max_vgprs = "48", .require_insns = &.{ if (is_rdna3) "buffer_gl0_inv" else "s_dcache_inv", "s_sleep" }, .forbid_insns = &.{"flat_load_|flat_store_"} },
     });
 
+    _ = buildHipHsacoModule(b, kir_exe, llvm_bin, rocm_path, gpu_arch, multi_arch, filter, built_hsacos, "kernels/hip/common/kir_spec_ops.hip", "kir_spec_ops", isa_audit_step, &.{
+        .{
+            .name = "hix2_kir_spec_verify_greedy",
+            .max_vgprs = "64",
+            .max_sgprs = "96",
+            .require_insns = &.{"v_permlanex16_b32"},
+            .forbid_insns = &.{"flat_load_|flat_store_"},
+        },
+        .{
+            .name = "hix2_kir_spec_verify_stochastic",
+            .max_vgprs = "96",
+            .max_sgprs = "96",
+            .require_insns = &.{"v_permlanex16_b32"},
+            .forbid_insns = &.{"flat_load_|flat_store_"},
+        },
+        .{
+            .name = "hix2_kir_spec_rollback_copy",
+            .max_vgprs = "48",
+            .max_sgprs = "96",
+            .require_insns = &.{"global_load_.*slc"},
+            .forbid_insns = &.{"flat_load_|flat_store_"},
+        },
+    });
+
     _ = buildHipHsacoModule(b, kir_exe, llvm_bin, rocm_path, gpu_arch, multi_arch, filter, built_hsacos, "kernels/hip/common/moe_adaptive_kir.hip", "moe_adaptive_kir", isa_audit_step, &.{
         .{ .name = "hix2_moe_adaptive_skip_f32", .max_vgprs = "48", .require_insns = &.{"v_permlanex16_b32"}, .forbid_insns = &.{"flat_load_|flat_store_"} },
     });
@@ -2161,6 +2185,20 @@ fn buildAllHipModulesForArch(
         },
     });
 
+    _ = buildHipHsacoModule(b, kir_exe, llvm_bin, rocm_path, gpu_arch, multi_arch, filter, built_hsacos, "kernels/hip/common/lean_attn_emit.hip", "lean_attn_emit", isa_audit_step, &.{
+        .{ .name = "hix2_lean_attn_gqa128_fp16", .max_vgprs = "64", .require_insns = &.{DOT2_F16}, .forbid_insns = &.{ "flat_load_|flat_store_", "flat_atomic_" } },
+        .{ .name = "hix2_lean_attn_gqa128_i8", .max_vgprs = "64", .forbid_insns = &.{ "flat_load_|flat_store_", "flat_atomic_" } },
+        .{ .name = "hix2_lean_attn_gqa256_fp16", .max_vgprs = "64", .require_insns = &.{DOT2_F16}, .forbid_insns = &.{ "flat_load_|flat_store_", "flat_atomic_" } },
+        .{ .name = "hix2_lean_attn_gqa256_i8", .max_vgprs = "80", .forbid_insns = &.{ "flat_load_|flat_store_", "flat_atomic_" } },
+        .{ .name = "hix2_lean_attn_mla576_fp16", .max_vgprs = "96", .require_insns = &.{DOT2_F16}, .forbid_insns = &.{ "flat_load_|flat_store_", "flat_atomic_" } },
+        .{ .name = "hix2_lean_attn_mla576_i8", .max_vgprs = "96", .forbid_insns = &.{ "flat_load_|flat_store_", "flat_atomic_" } },
+    });
+
+    _ = buildHipHsacoModule(b, kir_exe, llvm_bin, rocm_path, gpu_arch, multi_arch, filter, built_hsacos, "kernels/hip/common/grammar_mask_emit.hip", "grammar_mask_emit", isa_audit_step, &.{
+        .{ .name = "hix2_grammar_mask_f32", .max_vgprs = "32", .forbid_insns = &.{"flat_load_|flat_store_"} },
+        .{ .name = "hix2_grammar_mask_f16", .max_vgprs = "32", .forbid_insns = &.{"flat_load_|flat_store_"} },
+    });
+
     // Bootstrap small-BAR GPU blit copy module (embedded in hix2 binary)
     return buildHipHsacoModule(b, kir_exe, llvm_bin, rocm_path, gpu_arch, multi_arch, filter, built_hsacos, "kernels/hip/common/blit_copy.hip", "blit_copy", isa_audit_step, &.{
         .{ .name = "hix2_blit_copy", .max_vgprs = "32" },
@@ -2192,9 +2230,12 @@ fn buildMetalModule(
         "abi/hix2_abi.h",
         "abi/common/hix2_common_abi.h",
         "abi/common/hix2_quant_abi.h",
+        "abi/common/hix2_spec_abi.h",
         "abi/lfm3/hix2_lfm3_abi.h",
         "abi/deepseek41/hix2_deepseek41_abi.h",
         "kernels/metal/common/hix2_metal_common.h",
+        "kernels/metal/common/hix2_metal_reduce.h",
+        "kernels/metal/common/hix2_metal_tiles.h",
         "kernels/metal/quant/hix2_metal_hi2_v6.h",
     };
     for (dep_headers) |hdr| {
@@ -2224,7 +2265,10 @@ fn buildAllMetalModules(b: *std.Build, metal_step: *std.Build.Step, filter: *Hip
         .{ .src = "kernels/metal/common/vision_media.metal", .stem = "vision_media" },
         .{ .src = "kernels/metal/common/blit_copy.metal", .stem = "blit_copy" },
         .{ .src = "kernels/metal/common/common_ops.metal", .stem = "common_ops" },
+        .{ .src = "kernels/metal/common/kir_spec_metal.metal", .stem = "kir_spec_ops" },
         .{ .src = "kernels/metal/common/dense_gemm.metal", .stem = "dense_gemm" },
+        .{ .src = "kernels/metal/common/lean_attn_metal.metal", .stem = "lean_attn_metal" },
+        .{ .src = "kernels/metal/common/grammar_mask_metal.metal", .stem = "grammar_mask_metal" },
         .{ .src = "kernels/metal/lfm3/lfm3_block.metal", .stem = "lfm3_block" },
         .{ .src = "kernels/metal/lfm3/lfm3_vision.metal", .stem = "lfm3_vision" },
         .{ .src = "kernels/metal/lfm3/lfm3_audio.metal", .stem = "lfm3_audio" },
@@ -2784,6 +2828,20 @@ pub fn build(b: *std.Build) void {
             .optimize = optimize,
         }),
     });
+    const lean_attn_sched_tests = b.addTest(.{
+        .root_module = b.createModule(.{
+            .root_source_file = b.path("src/gpu/lean_attn_sched.zig"),
+            .target = target,
+            .optimize = optimize,
+        }),
+    });
+    const grammar_mask_tests = b.addTest(.{
+        .root_module = b.createModule(.{
+            .root_source_file = b.path("src/server/grammar_mask.zig"),
+            .target = target,
+            .optimize = optimize,
+        }),
+    });
     const spec_tests = b.addTest(.{
         .root_module = b.createModule(.{
             .root_source_file = b.path("src/spec/spec.zig"),
@@ -2791,6 +2849,41 @@ pub fn build(b: *std.Build) void {
             .optimize = optimize,
             .link_libc = true,
             .imports = &.{
+                .{ .name = "util", .module = util_mod },
+            },
+        }),
+    });
+    const spec_verify_core_tests = b.addTest(.{
+        .root_module = b.createModule(.{
+            .root_source_file = b.path("src/spec/verify_core.zig"),
+            .target = target,
+            .optimize = optimize,
+            .link_libc = true,
+            .imports = &.{
+                .{ .name = "abi", .module = abi_mod },
+                .{ .name = "util", .module = util_mod },
+            },
+        }),
+    });
+    const spec_rollback_core_tests = b.addTest(.{
+        .root_module = b.createModule(.{
+            .root_source_file = b.path("src/spec/rollback_core.zig"),
+            .target = target,
+            .optimize = optimize,
+            .link_libc = true,
+            .imports = &.{
+                .{ .name = "abi", .module = abi_mod },
+            },
+        }),
+    });
+    const spec_depth_controller_tests = b.addTest(.{
+        .root_module = b.createModule(.{
+            .root_source_file = b.path("src/spec/depth_controller.zig"),
+            .target = target,
+            .optimize = optimize,
+            .link_libc = true,
+            .imports = &.{
+                .{ .name = "abi", .module = abi_mod },
                 .{ .name = "util", .module = util_mod },
             },
         }),
@@ -2862,7 +2955,12 @@ pub fn build(b: *std.Build) void {
     test_step.dependOn(&b.addRunArtifact(engram_prefetch_tests).step);
     test_step.dependOn(&b.addRunArtifact(step_pipeline_tests).step);
     test_step.dependOn(&b.addRunArtifact(wait_queue_tests).step);
+    test_step.dependOn(&b.addRunArtifact(lean_attn_sched_tests).step);
+    test_step.dependOn(&b.addRunArtifact(grammar_mask_tests).step);
     test_step.dependOn(&b.addRunArtifact(spec_tests).step);
+    test_step.dependOn(&b.addRunArtifact(spec_verify_core_tests).step);
+    test_step.dependOn(&b.addRunArtifact(spec_rollback_core_tests).step);
+    test_step.dependOn(&b.addRunArtifact(spec_depth_controller_tests).step);
     const kir_persistent_host_test = b.addExecutable(.{
         .name = "test_kir_persistent_host",
         .root_module = b.createModule(.{

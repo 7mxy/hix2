@@ -14,6 +14,7 @@ const hip_thin = @import("hal/hip_thin.zig");
 const metal_hal = @import("hal/metal_hal.zig");
 const metal_media = @import("hal/metal_media.zig");
 const metal_arch = @import("gpu/metal_arch.zig");
+const lean_attn_sched = @import("gpu/lean_attn_sched.zig");
 const cpu_hal = @import("hal/cpu_hal.zig");
 const elf_hsaco = @import("hal/elf_hsaco.zig");
 const safetensors = @import("loader/safetensors.zig");
@@ -1107,6 +1108,9 @@ pub fn main(init: std.process.Init) !void {
     if (cli.run_test_glimmer) {
         try glimmer_test.runTestGlimmer(allocator, io, device, q, &sig, hsaco_dir, topo, mem_kind, cli.wmma_mode, out);
     }
+    if (cli.run_test_lean_attn) {
+        try lean_attn_sched.runLeanAttnParitySuite(allocator, io, device, q, &sig, hsaco_dir, mem_kind, cli.backend_kind, out);
+    }
     if (cli.run_test_lfm3) {
         try lfm3_test.runTestLfm3Ops(allocator, io, device, q, &sig, hsaco_dir, topo, mem_kind, out);
         if (pack_file_path != null and cli.lfm3_vision_dir != null) {
@@ -1224,6 +1228,7 @@ test {
     _ = metal_hal;
     _ = metal_media;
     _ = metal_arch;
+    _ = lean_attn_sched;
     _ = arena;
     _ = hazards;
     _ = @import("sched/prof.zig");
@@ -1261,6 +1266,7 @@ test {
     _ = multimodal_decode;
     _ = openai_anthropic;
     _ = io_uring_http;
+    _ = @import("server/grammar_mask.zig");
     _ = @import("server/reasoning.zig");
     _ = @import("model/mistral5/tools.zig");
     _ = @import("model/moe_adaptive_skip.zig");
@@ -1357,6 +1363,10 @@ test {
     _ = deepseek41_test;
     _ = @import("model/modernbert/test.zig");
     _ = @import("model/exlr8_test.zig");
+    _ = @import("spec/verify_core.zig");
+    _ = @import("spec/rollback_core.zig");
+    _ = @import("spec/depth_controller.zig");
+    _ = @import("spec/patch_table.zig");
     _ = cli_args;
     _ = cli_suites;
     _ = cli_serve;

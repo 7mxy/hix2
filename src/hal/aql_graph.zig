@@ -20,6 +20,11 @@ pub const PatchKind = enum(u8) {
     uv_va_u64,
     glp_alphas_va_u64,
     glp_masks_va_u64,
+    spec_anchor_tok_u32,
+    spec_seed_u64,
+    spec_block_mask_va_u64,
+    spec_active_k_u32,
+    spec_bank_idx_u32,
 };
 
 pub const PatchContext = struct {
@@ -36,6 +41,11 @@ pub const PatchContext = struct {
     base_bank: u32 = 0,
     glp_alphas_va: u64 = 0,
     glp_masks_va: u64 = 0,
+    spec_anchor_tok_per_seq: ?[]const u32 = null,
+    spec_seed_per_seq: ?[]const u64 = null,
+    spec_block_mask_va: ?u64 = null,
+    spec_active_k_per_seq: ?[]const u32 = null,
+    spec_bank_idx_per_seq: ?[]const u32 = null,
 };
 
 pub const VisionPlaneVas = struct {
@@ -558,7 +568,7 @@ pub const AqlGraph = struct {
     pub fn recordPatch(self: *AqlGraph, seq_idx: u16, field_byte_offset: usize, kind: PatchKind) hal.Error!void {
         const off = @as(usize, self.last_ka_off) + field_byte_offset;
         const sz: usize = switch (kind) {
-            .ple_e_va_u64, .y_va_u64, .uv_va_u64, .glp_alphas_va_u64, .glp_masks_va_u64 => 8,
+            .ple_e_va_u64, .y_va_u64, .uv_va_u64, .glp_alphas_va_u64, .glp_masks_va_u64, .spec_seed_u64, .spec_block_mask_va_u64 => 8,
             else => 4,
         };
         if (off + sz > self.kernarg_cap) return error.OutOfMemory;
@@ -1150,6 +1160,39 @@ pub fn applyPatchesToSliceWithContext(
             .glp_masks_va_u64 => {
                 if (ctx.glp_masks_va != 0) {
                     std.mem.writeInt(u64, hp[slot.kernarg_off..][0..8], ctx.glp_masks_va, .little);
+                }
+            },
+            .spec_anchor_tok_u32 => {
+                if (ctx.spec_anchor_tok_per_seq) |s| {
+                    if (si < s.len) {
+                        std.mem.writeInt(u32, hp[slot.kernarg_off..][0..4], s[si], .little);
+                    }
+                }
+            },
+            .spec_seed_u64 => {
+                if (ctx.spec_seed_per_seq) |s| {
+                    if (si < s.len) {
+                        std.mem.writeInt(u64, hp[slot.kernarg_off..][0..8], s[si], .little);
+                    }
+                }
+            },
+            .spec_block_mask_va_u64 => {
+                if (ctx.spec_block_mask_va) |va| {
+                    std.mem.writeInt(u64, hp[slot.kernarg_off..][0..8], va, .little);
+                }
+            },
+            .spec_active_k_u32 => {
+                if (ctx.spec_active_k_per_seq) |s| {
+                    if (si < s.len) {
+                        std.mem.writeInt(u32, hp[slot.kernarg_off..][0..4], s[si], .little);
+                    }
+                }
+            },
+            .spec_bank_idx_u32 => {
+                if (ctx.spec_bank_idx_per_seq) |s| {
+                    if (si < s.len) {
+                        std.mem.writeInt(u32, hp[slot.kernarg_off..][0..4], s[si], .little);
+                    }
                 }
             },
             .y_va_u64, .uv_va_u64 => {},
@@ -2277,4 +2320,38 @@ test "applyPatchesToSliceWithContext patches tok_len_u32 and seq_len_u32 per seq
     try std.testing.expectEqual(@as(u32, 104), std.mem.readInt(u32, ka[8..12], .little));
     try std.testing.expectEqual(@as(u32, 2), std.mem.readInt(u32, ka[12..16], .little));
     try std.testing.expectEqual(@as(u32, 252), std.mem.readInt(u32, ka[16..20], .little));
+}
+
+test "applyPatchesToSliceWithContext patches all five speculator PatchKind variants" {
+    var ka: [64]u8 = @splat(0xAA);
+    const patches = [_]PatchSlot{
+        .{ .kernarg_off = 0, .seq_idx = 0, .kind = .spec_anchor_tok_u32 },
+        .{ .kernarg_off = 8, .seq_idx = 0, .kind = .spec_seed_u64 },
+        .{ .kernarg_off = 16, .seq_idx = 0, .kind = .spec_block_mask_va_u64 },
+        .{ .kernarg_off = 24, .seq_idx = 1, .kind = .spec_active_k_u32 },
+        .{ .kernarg_off = 28, .seq_idx = 1, .kind = .spec_bank_idx_u32 },
+    };
+    const anchors = [_]u32{4242};
+    const seeds = [_]u64{0xDEAD_BEEF_CAFE_BABE};
+    const ks = [_]u32{ 3, 5 };
+    const banks = [_]u32{ 1, 2 };
+    applyPatchesToSliceWithContext(&ka, &patches, &.{}, .{
+        .spec_anchor_tok_per_seq = &anchors,
+        .spec_seed_per_seq = &seeds,
+        .spec_block_mask_va = 0x1000_2000_3000_4000,
+        .spec_active_k_per_seq = &ks,
+        .spec_bank_idx_per_seq = &banks,
+    });
+    try std.testing.expectEqual(@as(u32, 4242), std.mem.readInt(u32, ka[0..4], .little));
+    try std.testing.expectEqual(@as(u64, 0xDEAD_BEEF_CAFE_BABE), std.mem.readInt(u64, ka[8..16], .little));
+    try std.testing.expectEqual(@as(u64, 0x1000_2000_3000_4000), std.mem.readInt(u64, ka[16..24], .little));
+    try std.testing.expectEqual(@as(u32, 5), std.mem.readInt(u32, ka[24..28], .little));
+    try std.testing.expectEqual(@as(u32, 2), std.mem.readInt(u32, ka[28..32], .little));
+
+    // Explicit null leaves fields untouched; explicit 0 clears block_mask_va to linear mode.
+    applyPatchesToSliceWithContext(&ka, &patches, &.{}, .{
+        .spec_block_mask_va = 0,
+    });
+    try std.testing.expectEqual(@as(u32, 4242), std.mem.readInt(u32, ka[0..4], .little));
+    try std.testing.expectEqual(@as(u64, 0), std.mem.readInt(u64, ka[16..24], .little));
 }

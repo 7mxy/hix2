@@ -1,0 +1,984 @@
+//! HIX2-KIR Stream-K LeanAttention scheduler, ABI descriptors, zero-eager graph sizing,
+//! zero-env auto-selection helper, and standalone GPU parity harness.
+//!
+//! Matches:
+//!   - `kernels/hip/common/hix2_kir_lean_attn.h`
+//!   - `kernels/hip/common/lean_attn_emit.hip`
+//!   - `kernels/metal/common/lean_attn_metal.metal`
+const std = @import("std");
+const arch_spec = @import("arch_spec.zig");
+const metal_arch = @import("metal_arch.zig");
+
+const WAIT_TIMEOUT_NS: u64 = 10_000_000_000;
+
+pub const BLOCK_THREADS: u32 = 128;
+pub const WAVE_SIZE: u32 = 32;
+pub const NUM_WAVES: u32 = BLOCK_THREADS / WAVE_SIZE;
+pub const INT8_GROUP_SIZE: u32 = 32;
+
+pub const LeanAttnOutDesc = extern struct {
+    batch_idx: u32 = 0,
+    q_head_idx: u32 = 0,
+    kv_head_idx: u32 = 0,
+    seq_len: u32 = 0,
+    tile_base: u32 = 0,
+    tile_end: u32 = 0,
+    partial_slot_base: u32 = 0,
+    split_count: u32 = 0,
+};
+
+pub const LeanAttnCtaDesc = extern struct {
+    out_begin: u32 = 0,
+    out_count: u32 = 0,
+    first_kv_start: u32 = 0,
+    last_kv_end: u32 = 0,
+    first_split_idx: u32 = 0,
+    pad0: u32 = 0,
+    pad1: u32 = 0,
+    pad2: u32 = 0,
+};
+
+pub const LeanAttnArgs = extern struct {
+    q_va: u64 = 0,
+    k_va: u64 = 0,
+    k_scale_va: u64 = 0,
+    v_va: u64 = 0,
+    v_scale_va: u64 = 0,
+    out_va: u64 = 0,
+    out_desc_va: u64 = 0,
+    cta_desc_va: u64 = 0,
+    partial_va: u64 = 0,
+    arrive_va: u64 = 0,
+    kv_seq_stride: u64 = 0,
+    kv_head_stride: u64 = 0,
+    kv_tok_stride: u64 = 0,
+    sc_seq_stride: u64 = 0,
+    sc_head_stride: u64 = 0,
+    sc_tok_stride: u64 = 0,
+    q_stride_elems: u32 = 0,
+    out_stride_elems: u32 = 0,
+    active_ctas: u32 = 0,
+    num_outputs: u32 = 0,
+    tile_k: u32 = 32,
+    n_q_heads: u32 = 1,
+    attn_scale: f32 = 1.0,
+    out_is_f32: u32 = 0,
+};
+
+comptime {
+    if (@sizeOf(LeanAttnOutDesc) != 32) @compileError("LeanAttnOutDesc size mismatch");
+    if (@sizeOf(LeanAttnCtaDesc) != 32) @compileError("LeanAttnCtaDesc size mismatch");
+    if (@sizeOf(LeanAttnArgs) != 160) @compileError("LeanAttnArgs size mismatch");
+    if (@offsetOf(LeanAttnArgs, "q_stride_elems") != 128) @compileError("LeanAttnArgs q_stride_elems offset mismatch");
+    if (@offsetOf(LeanAttnArgs, "attn_scale") != 152) @compileError("LeanAttnArgs attn_scale offset mismatch");
+}
+
+pub const KvDtype = enum {
+    fp16,
+    int8_per32,
+};
+
+pub const AttnShape = struct {
+    head_dim_qk: u32,
+    head_dim_v: u32,
+    is_mla: bool,
+    n_q_heads: u32,
+    n_kv_heads: u32,
+    tile_k: u32 = 32,
+
+    pub fn gqa128(n_q_heads: u32, n_kv_heads: u32, tile_k: u32) AttnShape {
+        return .{
+            .head_dim_qk = 128,
+            .head_dim_v = 128,
+            .is_mla = false,
+            .n_q_heads = n_q_heads,
+            .n_kv_heads = n_kv_heads,
+            .tile_k = tile_k,
+        };
+    }
+
+    pub fn gqa256(n_q_heads: u32, n_kv_heads: u32, tile_k: u32) AttnShape {
+        return .{
+            .head_dim_qk = 256,
+            .head_dim_v = 256,
+            .is_mla = false,
+            .n_q_heads = n_q_heads,
+            .n_kv_heads = n_kv_heads,
+            .tile_k = tile_k,
+        };
+    }
+
+    pub fn mla576(n_q_heads: u32, tile_k: u32) AttnShape {
+        return .{
+            .head_dim_qk = 576,
+            .head_dim_v = 512,
+            .is_mla = true,
+            .n_q_heads = n_q_heads,
+            .n_kv_heads = 1,
+            .tile_k = tile_k,
+        };
+    }
+
+    pub fn ldsBytes(self: AttnShape) u32 {
+        // Matches hix2_kir_lean_attn.h: s_o[4][Dv] + s_m[4] + s_l[4] + s_red[4] + ctrl(16B).
+        return NUM_WAVES * self.head_dim_v * @sizeOf(f32) + 64;
+    }
+
+    pub fn estVgprs(self: AttnShape, kv_dtype: KvDtype) u32 {
+        return switch (self.head_dim_v) {
+            128 => if (kv_dtype == .fp16) 44 else 48,
+            256 => if (kv_dtype == .fp16) 56 else 60,
+            512 => if (kv_dtype == .fp16) 80 else 80,
+            else => 96,
+        };
+    }
+
+    pub fn validate(self: AttnShape) !void {
+        const supported = (self.head_dim_qk == 128 and self.head_dim_v == 128 and !self.is_mla) or
+            (self.head_dim_qk == 256 and self.head_dim_v == 256 and !self.is_mla) or
+            (self.head_dim_qk == 576 and self.head_dim_v == 512 and self.is_mla);
+        if (!supported) return error.UnsupportedAttnShape;
+        if (self.n_q_heads == 0 or self.n_kv_heads == 0 or (self.n_q_heads % self.n_kv_heads) != 0) {
+            return error.InvalidHeadConfig;
+        }
+        if (self.is_mla and self.n_kv_heads != 1) return error.InvalidHeadConfig;
+        if (self.tile_k == 0) return error.InvalidTileK;
+    }
+};
+
+/// Zero-env automatic Stream-K eligibility heuristic based on sequence length,
+/// ragged batch imbalance, and target GPU persistent CTA capacity.
+/// Intended for follow-up model decode dispatch after GPU parity & ABBA validation
+/// (no runtime `HIX2_*` knob required for users).
+pub fn selectLeanAttnAuto(
+    spec: arch_spec.ArchSpec,
+    live_num_cus: u32,
+    shape: AttnShape,
+    seq_lens: []const u32,
+    kv_dtype: KvDtype,
+) bool {
+    shape.validate() catch return false;
+    if (seq_lens.len == 0) return false;
+    const max_ctas = maxPersistentCtasForArch(spec, live_num_cus, shape, kv_dtype);
+    if (max_ctas == 0) return false;
+
+    var total_tiles: u64 = 0;
+    var min_nz: u32 = std.math.maxInt(u32);
+    var max_seq: u32 = 0;
+    for (seq_lens) |sl| {
+        total_tiles += @as(u64, tileCountForSeq(sl, shape.tile_k)) * shape.n_q_heads;
+        if (sl > 0 and sl < min_nz) min_nz = sl;
+        if (sl > max_seq) max_seq = sl;
+    }
+    if (max_seq == 0 or total_tiles < max_ctas) return false;
+    const is_ragged = (min_nz < std.math.maxInt(u32)) and (max_seq >= min_nz *| 2);
+    return is_ragged or (max_seq >= 16384);
+}
+
+pub fn kernelSymbol(shape: AttnShape, kv_dtype: KvDtype) ![:0]const u8 {
+    try shape.validate();
+    return switch (shape.head_dim_v) {
+        128 => if (kv_dtype == .fp16) "hix2_lean_attn_gqa128_fp16" else "hix2_lean_attn_gqa128_i8",
+        256 => if (kv_dtype == .fp16) "hix2_lean_attn_gqa256_fp16" else "hix2_lean_attn_gqa256_i8",
+        512 => if (kv_dtype == .fp16) "hix2_lean_attn_mla576_fp16" else "hix2_lean_attn_mla576_i8",
+        else => error.UnsupportedAttnShape,
+    };
+}
+
+/// Derives fixed persistent CTA grid capacity from RDNA `ArchSpec`, live CU count,
+/// VGPR granule occupancy, and LDS allocation granule (zero hardcoded CU counts).
+pub fn maxPersistentCtasForArch(
+    spec: arch_spec.ArchSpec,
+    live_num_cus: u32,
+    shape: AttnShape,
+    kv_dtype: KvDtype,
+) u32 {
+    const cus = if (live_num_cus > 0) live_num_cus else @max(@as(u32, 1), spec.default_cus);
+    const gran = @max(@as(u32, 1), spec.vgpr_granule);
+    const est_v = @max(gran, shape.estVgprs(kv_dtype));
+    const vgpr_alloc = ((est_v + gran - 1) / gran) * gran;
+    const waves_per_simd = @min(spec.max_waves_per_simd, spec.vgprs_per_simd / vgpr_alloc);
+    const waves_per_cu = @max(@as(u32, 1), waves_per_simd * spec.simds_per_cu);
+    const block_waves = @max(@as(u32, 1), BLOCK_THREADS / @max(@as(u32, 1), spec.wave_size));
+    const ctas_by_waves = @max(@as(u32, 1), waves_per_cu / block_waves);
+
+    const lds_gran = @max(@as(u32, 1), spec.lds_alloc_granule);
+    const alloc_lds = ((shape.ldsBytes() + lds_gran - 1) / lds_gran) * lds_gran;
+    const ctas_by_lds = if (alloc_lds == 0) ctas_by_waves else @max(@as(u32, 1), spec.lds_per_cu_bytes / alloc_lds);
+
+    // Cap at 2 CTAs/CU to preserve memory-latency hiding without excessive Stream-K split overhead.
+    const ctas_per_cu = @min(@as(u32, 2), @min(ctas_by_waves, ctas_by_lds));
+    return @max(@as(u32, 1), cus * @max(@as(u32, 1), ctas_per_cu));
+}
+
+/// Derives fixed persistent threadgroup grid capacity from Apple Silicon `MetalCapabilities`.
+pub fn maxPersistentCtasForMetal(
+    caps: metal_arch.MetalCapabilities,
+    shape: AttnShape,
+) u32 {
+    const cores = @max(@as(u32, 1), caps.gpu_cores);
+    const lds_need = shape.ldsBytes();
+    if (lds_need > caps.max_tg_mem_bytes) return 0;
+    const tg_per_core: u32 = @min(@as(u32, 2), @max(@as(u32, 1), caps.max_tg_mem_bytes / @max(@as(u32, 1), lds_need)));
+    return cores * tg_per_core;
+}
+
+/// Exact tight upper bound on Stream-K partial scratch slots for ANY ragged batch
+/// with up to `max_outputs` outputs and `max_ctas` persistent CTAs.
+pub fn maxPartialSlots(max_ctas: u32, max_outputs: u32) u32 {
+    if (max_ctas <= 1 or max_outputs == 0) return 0;
+    const b1 = 2 * (max_ctas - 1);
+    const b2 = max_outputs + (max_ctas - 1);
+    return @min(b1, b2);
+}
+
+pub fn partialSlotStrideF32(head_dim_v: u32) u32 {
+    return head_dim_v + 4;
+}
+
+pub fn partialScratchBytes(max_ctas: u32, max_outputs: u32, head_dim_v: u32) usize {
+    return @as(usize, maxPartialSlots(max_ctas, max_outputs)) *
+        @as(usize, partialSlotStrideF32(head_dim_v)) *
+        @sizeOf(f32);
+}
+
+pub const LeanAttnPlan = struct {
+    fixed_grid_ctas: u32,
+    active_ctas: u32,
+    num_outputs: u32,
+    total_tiles: u64,
+    split_outputs: u32,
+    partial_slots_used: u32,
+    max_partial_slots: u32,
+    min_tiles_per_cta: u64,
+    max_tiles_per_cta: u64,
+};
+
+fn tileCountForSeq(seq_len: u32, tile_k: u32) u32 {
+    if (seq_len == 0) return 1; // Synthetic zero-write tile guarantees deterministic zero output.
+    return (seq_len + tile_k - 1) / tile_k;
+}
+
+/// Builds a balanced, zero-gap, zero-duplicate Stream-K descriptor schedule for a
+/// ragged batch while keeping `fixed_grid_ctas = max_ctas` invariant for zero-eager graphs.
+pub fn buildSchedule(
+    max_ctas: u32,
+    shape: AttnShape,
+    seq_lens: []const u32,
+    out_descs: []LeanAttnOutDesc,
+    cta_descs: []LeanAttnCtaDesc,
+) !LeanAttnPlan {
+    try shape.validate();
+    if (max_ctas == 0) return error.InvalidGridSize;
+    if (cta_descs.len < max_ctas) return error.CtaDescBufferTooSmall;
+
+    const batch_size = seq_lens.len;
+    const num_outputs_u64 = @as(u64, batch_size) * @as(u64, shape.n_q_heads);
+    if (num_outputs_u64 > std.math.maxInt(u32)) return error.TooManyOutputs;
+    const num_outputs: u32 = @intCast(num_outputs_u64);
+    if (out_descs.len < num_outputs) return error.OutDescBufferTooSmall;
+
+    // Zero all CTA descriptors so unused tail CTAs exit immediately under fixed grid.
+    for (cta_descs[0..max_ctas]) |*cd| cd.* = .{};
+
+    if (num_outputs == 0) {
+        return .{
+            .fixed_grid_ctas = max_ctas,
+            .active_ctas = 0,
+            .num_outputs = 0,
+            .total_tiles = 0,
+            .split_outputs = 0,
+            .partial_slots_used = 0,
+            .max_partial_slots = 0,
+            .min_tiles_per_cta = 0,
+            .max_tiles_per_cta = 0,
+        };
+    }
+
+    const gqa_group = shape.n_q_heads / shape.n_kv_heads;
+    var cursor_tile: u64 = 0;
+    var out_idx: usize = 0;
+    for (seq_lens, 0..) |sl, bi| {
+        const n_tiles = tileCountForSeq(sl, shape.tile_k);
+        var qh: u32 = 0;
+        while (qh < shape.n_q_heads) : (qh += 1) {
+            if (cursor_tile + n_tiles > std.math.maxInt(u32)) return error.TileSpaceOverflow;
+            out_descs[out_idx] = .{
+                .batch_idx = @intCast(bi),
+                .q_head_idx = qh,
+                .kv_head_idx = if (shape.is_mla) 0 else (qh / gqa_group),
+                .seq_len = sl,
+                .tile_base = @intCast(cursor_tile),
+                .tile_end = @intCast(cursor_tile + n_tiles),
+                .partial_slot_base = 0,
+                .split_count = 0,
+            };
+            cursor_tile += n_tiles;
+            out_idx += 1;
+        }
+    }
+
+    const total_tiles = cursor_tile;
+    const active_ctas: u32 = @intCast(@min(@as(u64, max_ctas), total_tiles));
+    const max_slots = maxPartialSlots(max_ctas, num_outputs);
+
+    // First pass: assign contiguous global tile ranges [g_start, g_end) to each active CTA.
+    var cur_out: usize = 0;
+    var min_t: u64 = std.math.maxInt(u64);
+    var max_t: u64 = 0;
+    var c: u32 = 0;
+    while (c < active_ctas) : (c += 1) {
+        const g_start: u64 = (@as(u64, c) * total_tiles) / @as(u64, active_ctas);
+        const g_end: u64 = (@as(u64, c + 1) * total_tiles) / @as(u64, active_ctas);
+        const span = g_end - g_start;
+        if (span < min_t) min_t = span;
+        if (span > max_t) max_t = span;
+
+        while (cur_out < num_outputs and out_descs[cur_out].tile_end <= g_start) {
+            cur_out += 1;
+        }
+        const out_begin = cur_out;
+        const first_split_idx = out_descs[out_begin].split_count;
+        const first_kv_start: u32 = @intCast(g_start - out_descs[out_begin].tile_base);
+
+        var scan = out_begin;
+        var last_kv_end: u32 = 0;
+        while (scan < num_outputs and out_descs[scan].tile_base < g_end) : (scan += 1) {
+            out_descs[scan].split_count += 1;
+            const local_end: u64 = @min(@as(u64, out_descs[scan].tile_end), g_end) - out_descs[scan].tile_base;
+            last_kv_end = @intCast(local_end);
+        }
+        cta_descs[c] = .{
+            .out_begin = @intCast(out_begin),
+            .out_count = @intCast(scan - out_begin),
+            .first_kv_start = first_kv_start,
+            .last_kv_end = last_kv_end,
+            .first_split_idx = first_split_idx,
+            .pad0 = 0,
+            .pad1 = 0,
+            .pad2 = 0,
+        };
+        // Keep cur_out at the last output touched in case the next CTA continues it.
+        cur_out = if (scan > 0) scan - 1 else 0;
+    }
+
+    // Second pass: allocate bounded partial scratch slots strictly for outputs with split_count >= 2.
+    var slot_cursor: u32 = 0;
+    var split_outputs: u32 = 0;
+    for (out_descs[0..num_outputs]) |*od| {
+        if (od.split_count >= 2) {
+            od.partial_slot_base = slot_cursor;
+            slot_cursor += od.split_count;
+            split_outputs += 1;
+        } else {
+            od.partial_slot_base = 0;
+        }
+    }
+    if (slot_cursor > max_slots) return error.ScratchBoundExceeded;
+
+    return .{
+        .fixed_grid_ctas = max_ctas,
+        .active_ctas = active_ctas,
+        .num_outputs = num_outputs,
+        .total_tiles = total_tiles,
+        .split_outputs = split_outputs,
+        .partial_slots_used = slot_cursor,
+        .max_partial_slots = max_slots,
+        .min_tiles_per_cta = if (active_ctas > 0) min_t else 0,
+        .max_tiles_per_cta = max_t,
+    };
+}
+
+/// Computes worst-case per-CTA tile load under classic fixed split-K across ragged seq lengths
+/// (each output gets `max(1, fixed_splits_per_out)` equal slices; CTAs round-robin outputs).
+pub fn classicFixedSplitMaxTilesPerCta(
+    max_ctas: u32,
+    shape: AttnShape,
+    seq_lens: []const u32,
+    splits_per_output: u32,
+) u64 {
+    const sp = @max(@as(u32, 1), splits_per_output);
+    const total_work_items = seq_lens.len * @as(usize, shape.n_q_heads) * @as(usize, sp);
+    if (total_work_items == 0 or max_ctas == 0) return 0;
+
+    var max_load: u64 = 0;
+    var c: u32 = 0;
+    while (c < max_ctas) : (c += 1) {
+        var load: u64 = 0;
+        var item: usize = c;
+        while (item < total_work_items) : (item += max_ctas) {
+            const out_id = item / sp;
+            const split_id: u32 = @intCast(item % sp);
+            const batch_idx = out_id / shape.n_q_heads;
+            const nt = tileCountForSeq(seq_lens[batch_idx], shape.tile_k);
+            const t0 = (@as(u64, split_id) * nt) / sp;
+            const t1 = (@as(u64, split_id + 1) * nt) / sp;
+            load += t1 - t0;
+        }
+        if (load > max_load) max_load = load;
+    }
+    return max_load;
+}
+
+/// Associative online-softmax partial state in natural log2 domain matching GPU kernels.
+pub const SoftmaxPartial = struct {
+    m_log2: f64,
+    l_sum: f64,
+    o_unnorm: []const f64,
+};
+
+pub fn computeOnlineSoftmaxPartialF64(
+    scores_nat: []const f64,
+    values: []const f64, // [n_tokens, head_dim_v]
+    head_dim_v: usize,
+    dst_o_unnorm: []f64,
+) SoftmaxPartial {
+    const log2e: f64 = std.math.log2e;
+    var m: f64 = -std.math.inf(f64);
+    var l: f64 = 0.0;
+    @memset(dst_o_unnorm, 0.0);
+    for (scores_nat, 0..) |s_nat, t| {
+        if (!std.math.isFinite(s_nat) and s_nat < 0.0) continue;
+        const s = s_nat * log2e;
+        if (s > m) {
+            const alpha: f64 = if (m == -std.math.inf(f64)) 0.0 else std.math.exp2(m - s);
+            m = s;
+            l = l * alpha + 1.0;
+            for (0..head_dim_v) |d| {
+                dst_o_unnorm[d] = dst_o_unnorm[d] * alpha + values[t * head_dim_v + d];
+            }
+        } else {
+            const p = std.math.exp2(s - m);
+            l += p;
+            for (0..head_dim_v) |d| {
+                dst_o_unnorm[d] += p * values[t * head_dim_v + d];
+            }
+        }
+    }
+    return .{ .m_log2 = m, .l_sum = l, .o_unnorm = dst_o_unnorm };
+}
+
+pub fn mergeSoftmaxPartialsF64(partials: []const SoftmaxPartial, dst_out: []f64) void {
+    var m_all: f64 = -std.math.inf(f64);
+    for (partials) |pt| {
+        if (pt.m_log2 > m_all) m_all = pt.m_log2;
+    }
+    if (!(m_all > -std.math.inf(f64))) {
+        @memset(dst_out, 0.0);
+        return;
+    }
+    var l_all: f64 = 0.0;
+    @memset(dst_out, 0.0);
+    for (partials) |pt| {
+        if (!(pt.m_log2 > -std.math.inf(f64))) continue;
+        const w = std.math.exp2(pt.m_log2 - m_all);
+        l_all += w * pt.l_sum;
+        for (dst_out, 0..) |*o, d| {
+            o.* += w * pt.o_unnorm[d];
+        }
+    }
+    if (!(l_all > 0.0)) {
+        @memset(dst_out, 0.0);
+        return;
+    }
+    const inv_l = 1.0 / l_all;
+    for (dst_out) |*o| o.* *= inv_l;
+}
+
+// ---------------------------------------------------------------------------
+// Standalone GPU Parity Harness (`hix2 test lean-attn`)
+// ---------------------------------------------------------------------------
+fn genF16(seed: u64) u16 {
+    const x: f64 = @sin(@as(f64, @floatFromInt(seed)) * 0.1731) * 0.65 +
+        @cos(@as(f64, @floatFromInt(seed)) * 0.0419) * 0.35;
+    return @bitCast(@as(f16, @floatCast(x)));
+}
+
+fn f16ToF64(bits: u16) f64 {
+    return @floatCast(@as(f16, @bitCast(bits)));
+}
+
+fn runOneParityCase(
+    allocator: std.mem.Allocator,
+    device: anytype,
+    q: anytype,
+    sig: anytype,
+    mod: anytype,
+    mem_kind: anytype,
+    max_ctas: u32,
+    shape: AttnShape,
+    kv_dtype: KvDtype,
+    seq_lens: []const u32,
+    out_w: anytype,
+) !void {
+    const sym = try kernelSymbol(shape, kv_dtype);
+    const kern = try device.getKernel(mod, sym);
+    const dk = shape.head_dim_qk;
+    const dv = shape.head_dim_v;
+    const bsz = seq_lens.len;
+    const num_outputs: u32 = @intCast(bsz * shape.n_q_heads);
+    const attn_scale: f32 = @floatCast(1.0 / @sqrt(@as(f64, @floatFromInt(dk))));
+
+    var max_seq: u32 = 0;
+    for (seq_lens) |sl| {
+        if (sl > max_seq) max_seq = sl;
+    }
+    const max_seq_alloc = @max(@as(u32, 1), max_seq);
+
+    const out_descs = try allocator.alloc(LeanAttnOutDesc, num_outputs);
+    defer allocator.free(out_descs);
+    const cta_descs = try allocator.alloc(LeanAttnCtaDesc, max_ctas);
+    defer allocator.free(cta_descs);
+    const plan = try buildSchedule(max_ctas, shape, seq_lens, out_descs, cta_descs);
+
+    const q_host = try allocator.alloc(u16, @as(usize, num_outputs) * dk);
+    defer allocator.free(q_host);
+    for (q_host, 0..) |*qh, i| qh.* = genF16(1000 + i);
+
+    const kv_tok_stride: u64 = dk;
+    const kv_head_stride: u64 = @as(u64, max_seq_alloc) * kv_tok_stride;
+    const kv_seq_stride: u64 = @as(u64, shape.n_kv_heads) * kv_head_stride;
+    const total_kv_elems: usize = @intCast(@as(u64, bsz) * kv_seq_stride);
+
+    const n_groups: u64 = dk / INT8_GROUP_SIZE;
+    const sc_tok_stride: u64 = n_groups;
+    const sc_head_stride: u64 = @as(u64, max_seq_alloc) * sc_tok_stride;
+    const sc_seq_stride: u64 = @as(u64, shape.n_kv_heads) * sc_head_stride;
+    const total_sc_elems: usize = @intCast(@as(u64, bsz) * sc_seq_stride);
+
+    const q_dev = try device.allocMem(0, q_host.len * @sizeOf(u16), mem_kind);
+    defer device.freeMem(q_dev);
+    try device.copyH2D(q_dev, 0, std.mem.sliceAsBytes(q_host));
+
+    var k_fp16_host: []u16 = &.{};
+    var v_fp16_host: []u16 = &.{};
+    var k_i8_host: []i8 = &.{};
+    var v_i8_host: []i8 = &.{};
+    var k_sc_host: []u16 = &.{};
+    var v_sc_host: []u16 = &.{};
+    defer if (k_fp16_host.len > 0) allocator.free(k_fp16_host);
+    defer if (v_fp16_host.len > 0) allocator.free(v_fp16_host);
+    defer if (k_i8_host.len > 0) allocator.free(k_i8_host);
+    defer if (v_i8_host.len > 0) allocator.free(v_i8_host);
+    defer if (k_sc_host.len > 0) allocator.free(k_sc_host);
+    defer if (v_sc_host.len > 0) allocator.free(v_sc_host);
+
+    const elem_bytes: usize = if (kv_dtype == .fp16) 2 else 1;
+    const k_dev = try device.allocMem(0, total_kv_elems * elem_bytes, mem_kind);
+    defer device.freeMem(k_dev);
+    const v_dev = if (shape.is_mla) k_dev else try device.allocMem(0, total_kv_elems * elem_bytes, mem_kind);
+    defer if (!shape.is_mla) device.freeMem(v_dev);
+
+    var k_sc_dev_opt: ?@TypeOf(k_dev) = null;
+    var v_sc_dev_opt: ?@TypeOf(k_dev) = null;
+    defer if (k_sc_dev_opt) |b| device.freeMem(b);
+    defer if (!shape.is_mla) if (v_sc_dev_opt) |b| device.freeMem(b);
+
+    if (kv_dtype == .fp16) {
+        k_fp16_host = try allocator.alloc(u16, total_kv_elems);
+        for (k_fp16_host, 0..) |*kh, i| kh.* = genF16(50000 + i);
+        try device.copyH2D(k_dev, 0, std.mem.sliceAsBytes(k_fp16_host));
+        if (!shape.is_mla) {
+            v_fp16_host = try allocator.alloc(u16, total_kv_elems);
+            for (v_fp16_host, 0..) |*vh, i| vh.* = genF16(150000 + i);
+            try device.copyH2D(v_dev, 0, std.mem.sliceAsBytes(v_fp16_host));
+        }
+    } else {
+        k_i8_host = try allocator.alloc(i8, total_kv_elems);
+        k_sc_host = try allocator.alloc(u16, total_sc_elems);
+        for (k_i8_host, 0..) |*ki, i| ki.* = @intCast((@as(i32, @intCast(i * 17 % 201))) - 100);
+        for (k_sc_host, 0..) |*sc, i| {
+            const sf: f32 = 0.004 + @as(f32, @floatFromInt(i % 7)) * 0.0015;
+            sc.* = @bitCast(@as(f16, @floatCast(sf)));
+        }
+        try device.copyH2D(k_dev, 0, std.mem.sliceAsBytes(k_i8_host));
+        const k_sc_dev = try device.allocMem(0, k_sc_host.len * @sizeOf(u16), mem_kind);
+        k_sc_dev_opt = k_sc_dev;
+        try device.copyH2D(k_sc_dev, 0, std.mem.sliceAsBytes(k_sc_host));
+
+        if (!shape.is_mla) {
+            v_i8_host = try allocator.alloc(i8, total_kv_elems);
+            v_sc_host = try allocator.alloc(u16, total_sc_elems);
+            for (v_i8_host, 0..) |*vi, i| vi.* = @intCast((@as(i32, @intCast((i * 29 + 13) % 201))) - 100);
+            for (v_sc_host, 0..) |*sc, i| {
+                const sf: f32 = 0.003 + @as(f32, @floatFromInt((i + 3) % 7)) * 0.0015;
+                sc.* = @bitCast(@as(f16, @floatCast(sf)));
+            }
+            try device.copyH2D(v_dev, 0, std.mem.sliceAsBytes(v_i8_host));
+            const v_sc_dev = try device.allocMem(0, v_sc_host.len * @sizeOf(u16), mem_kind);
+            v_sc_dev_opt = v_sc_dev;
+            try device.copyH2D(v_sc_dev, 0, std.mem.sliceAsBytes(v_sc_host));
+        } else {
+            v_sc_dev_opt = k_sc_dev;
+        }
+    }
+
+    const out_elems = @as(usize, num_outputs) * dv;
+    const out_dev = try device.allocMem(0, out_elems * @sizeOf(f32), mem_kind);
+    defer device.freeMem(out_dev);
+    const out_desc_dev = try device.allocMem(0, out_descs.len * @sizeOf(LeanAttnOutDesc), mem_kind);
+    defer device.freeMem(out_desc_dev);
+    const cta_desc_dev = try device.allocMem(0, cta_descs.len * @sizeOf(LeanAttnCtaDesc), mem_kind);
+    defer device.freeMem(cta_desc_dev);
+    const scratch_bytes = @max(@as(usize, 256), partialScratchBytes(max_ctas, num_outputs, dv));
+    const partial_dev = try device.allocMem(0, scratch_bytes, mem_kind);
+    defer device.freeMem(partial_dev);
+    const arrive_zero = try allocator.alloc(u32, num_outputs);
+    defer allocator.free(arrive_zero);
+    @memset(arrive_zero, 0);
+    const arrive_dev = try device.allocMem(0, arrive_zero.len * @sizeOf(u32), mem_kind);
+    defer device.freeMem(arrive_dev);
+
+    try device.copyH2D(out_desc_dev, 0, std.mem.sliceAsBytes(out_descs));
+    try device.copyH2D(cta_desc_dev, 0, std.mem.sliceAsBytes(cta_descs));
+    try device.copyH2D(arrive_dev, 0, std.mem.sliceAsBytes(arrive_zero));
+
+    const args = LeanAttnArgs{
+        .q_va = q_dev.va,
+        .k_va = k_dev.va,
+        .k_scale_va = if (k_sc_dev_opt) |b| b.va else 0,
+        .v_va = v_dev.va,
+        .v_scale_va = if (v_sc_dev_opt) |b| b.va else 0,
+        .out_va = out_dev.va,
+        .out_desc_va = out_desc_dev.va,
+        .cta_desc_va = cta_desc_dev.va,
+        .partial_va = partial_dev.va,
+        .arrive_va = arrive_dev.va,
+        .kv_seq_stride = kv_seq_stride,
+        .kv_head_stride = kv_head_stride,
+        .kv_tok_stride = kv_tok_stride,
+        .sc_seq_stride = sc_seq_stride,
+        .sc_head_stride = sc_head_stride,
+        .sc_tok_stride = sc_tok_stride,
+        .q_stride_elems = dk,
+        .out_stride_elems = dv,
+        .active_ctas = plan.active_ctas,
+        .num_outputs = num_outputs,
+        .tile_k = shape.tile_k,
+        .n_q_heads = shape.n_q_heads,
+        .attn_scale = attn_scale,
+        .out_is_f32 = 1,
+    };
+
+    const run1 = try allocator.alloc(f32, out_elems);
+    defer allocator.free(run1);
+    const run2 = try allocator.alloc(f32, out_elems);
+    defer allocator.free(run2);
+
+    // Run twice with NO memset between runs to verify self-resetting arrive counters.
+    try device.submitKernel(q, kern, .{ plan.fixed_grid_ctas, 1, 1 }, .{ BLOCK_THREADS, 1, 1 }, 0, std.mem.asBytes(&args), sig);
+    try device.waitSignal(q, sig, WAIT_TIMEOUT_NS);
+    try device.copyD2H(std.mem.sliceAsBytes(run1), out_dev, 0);
+
+    try device.submitKernel(q, kern, .{ plan.fixed_grid_ctas, 1, 1 }, .{ BLOCK_THREADS, 1, 1 }, 0, std.mem.asBytes(&args), sig);
+    try device.waitSignal(q, sig, WAIT_TIMEOUT_NS);
+    try device.copyD2H(std.mem.sliceAsBytes(run2), out_dev, 0);
+
+    for (run1, run2) |a, b| {
+        if (a != b) return error.NonDeterministicReplay;
+    }
+
+    // FP64 reference verification.
+    const ref_o = try allocator.alloc(f64, dv);
+    defer allocator.free(ref_o);
+    const scale_f64: f64 = @floatCast(attn_scale);
+    var max_err: f64 = 0.0;
+    for (out_descs) |od| {
+        const row_idx = od.batch_idx * shape.n_q_heads + od.q_head_idx;
+        if (od.seq_len == 0) {
+            for (0..dv) |d| {
+                const err = @abs(@as(f64, run1[@as(usize, row_idx) * dv + d]));
+                if (err > max_err) max_err = err;
+            }
+            continue;
+        }
+        const kv_base: usize = @intCast(@as(u64, od.batch_idx) * kv_seq_stride + @as(u64, od.kv_head_idx) * kv_head_stride);
+        const sc_base: usize = @intCast(@as(u64, od.batch_idx) * sc_seq_stride + @as(u64, od.kv_head_idx) * sc_head_stride);
+        var m: f64 = -std.math.inf(f64);
+        var l: f64 = 0.0;
+        @memset(ref_o, 0.0);
+        for (0..od.seq_len) |t| {
+            const tok_off = kv_base + t * dk;
+            const sc_off = sc_base + t * @as(usize, @intCast(n_groups));
+            var dot: f64 = 0.0;
+            for (0..dk) |d| {
+                const qv = f16ToF64(q_host[@as(usize, row_idx) * dk + d]);
+                const kv = if (kv_dtype == .fp16)
+                    f16ToF64(k_fp16_host[tok_off + d])
+                else
+                    @as(f64, @floatFromInt(k_i8_host[tok_off + d])) * f16ToF64(k_sc_host[sc_off + (d / INT8_GROUP_SIZE)]);
+                dot += qv * kv;
+            }
+            const s = dot * scale_f64;
+            const alpha: f64 = if (s > m) (if (m == -std.math.inf(f64)) 0.0 else @exp(m - s)) else 1.0;
+            const p: f64 = if (s > m) 1.0 else @exp(s - m);
+            if (s > m) m = s;
+            l = l * alpha + p;
+            for (0..dv) |d| {
+                const vv = if (kv_dtype == .fp16)
+                    (if (shape.is_mla) f16ToF64(k_fp16_host[tok_off + d]) else f16ToF64(v_fp16_host[tok_off + d]))
+                else if (shape.is_mla)
+                    @as(f64, @floatFromInt(k_i8_host[tok_off + d])) * f16ToF64(k_sc_host[sc_off + (d / INT8_GROUP_SIZE)])
+                else
+                    @as(f64, @floatFromInt(v_i8_host[tok_off + d])) * f16ToF64(v_sc_host[sc_off + (d / INT8_GROUP_SIZE)]);
+                ref_o[d] = ref_o[d] * alpha + p * vv;
+            }
+        }
+        const inv_l = 1.0 / l;
+        for (0..dv) |d| {
+            const got: f64 = run1[@as(usize, row_idx) * dv + d];
+            const err = @abs(got - ref_o[d] * inv_l);
+            if (err > max_err) max_err = err;
+        }
+    }
+
+    try out_w.print("[PASS] {s}: grid={d} active={d} splits={d} slots={d}/{d} max_abs_err_vs_f64={e:.3}\n", .{
+        sym,
+        plan.fixed_grid_ctas,
+        plan.active_ctas,
+        plan.split_outputs,
+        plan.partial_slots_used,
+        plan.max_partial_slots,
+        max_err,
+    });
+    if (max_err > 1.5e-3) return error.VerificationFailed;
+}
+
+pub fn runLeanAttnParitySuite(
+    allocator: std.mem.Allocator,
+    io: std.Io,
+    device: anytype,
+    q: anytype,
+    sig: anytype,
+    hsaco_dir: []const u8,
+    mem_kind: anytype,
+    backend_kind: anytype,
+    out_w: anytype,
+) !void {
+    const mod_name = if (backend_kind == .metal) "lean_attn_metal.hsaco" else "lean_attn_emit.hsaco";
+    const mod = try device.loadHsacoFile(allocator, io, 0, hsaco_dir, mod_name);
+
+    const spec = arch_spec.specForGfxTarget(device.gfxTarget(0));
+    const simds_per_cu: u32 = if (backend_kind == .metal) 2 else @max(@as(u32, 1), spec.simds_per_cu);
+    const live_cus: u32 = @max(@as(u32, 1), device.simdCount(0) / simds_per_cu);
+
+    // Ragged batch covering seq=0, seq=1, tile boundary, and multi-CTA Stream-K splits.
+    const ragged_seqs = [_]u32{ 0, 1, 31, 32, 193, 513 };
+    const shapes = [_]AttnShape{
+        AttnShape.gqa128(4, 2, 32),
+        AttnShape.gqa256(4, 2, 32),
+        AttnShape.mla576(4, 32),
+    };
+    const dtypes = [_]KvDtype{ .fp16, .int8_per32 };
+
+    for (shapes) |sh| {
+        for (dtypes) |dt| {
+            const max_ctas = if (backend_kind == .metal)
+                maxPersistentCtasForMetal(.{ .gpu_cores = live_cus }, sh)
+            else
+                maxPersistentCtasForArch(spec, live_cus, sh, dt);
+            try runOneParityCase(allocator, device, q, sig, mod, mem_kind, max_ctas, sh, dt, &ragged_seqs, out_w);
+        }
+    }
+    try out_w.print("[PASS] lean-attn standalone parity suite complete (6/6 kernels)\n", .{});
+}
+
+// ---------------------------------------------------------------------------
+// Host Unit Tests
+// ---------------------------------------------------------------------------
+fn verifyExactTileCoverage(
+    allocator: std.mem.Allocator,
+    max_ctas: u32,
+    shape: AttnShape,
+    seq_lens: []const u32,
+) !LeanAttnPlan {
+    const num_outputs = seq_lens.len * shape.n_q_heads;
+    const out_descs = try allocator.alloc(LeanAttnOutDesc, num_outputs);
+    defer allocator.free(out_descs);
+    const cta_descs = try allocator.alloc(LeanAttnCtaDesc, max_ctas);
+    defer allocator.free(cta_descs);
+
+    const plan = try buildSchedule(max_ctas, shape, seq_lens, out_descs, cta_descs);
+    try std.testing.expectEqual(max_ctas, plan.fixed_grid_ctas);
+    try std.testing.expect(plan.active_ctas <= max_ctas);
+    try std.testing.expect(plan.partial_slots_used <= maxPartialSlots(max_ctas, @intCast(num_outputs)));
+
+    const total_tiles: usize = @intCast(plan.total_tiles);
+    const hits = try allocator.alloc(u32, total_tiles);
+    defer allocator.free(hits);
+    @memset(hits, 0);
+
+    var split_seen = try allocator.alloc(u32, num_outputs);
+    defer allocator.free(split_seen);
+    @memset(split_seen, 0);
+
+    var slot_hits = try allocator.alloc(u32, plan.partial_slots_used);
+    defer allocator.free(slot_hits);
+    @memset(slot_hits, 0);
+
+    for (cta_descs[0..plan.active_ctas]) |cd| {
+        try std.testing.expect(cd.out_count > 0);
+        for (0..cd.out_count) |oi| {
+            const out_idx = cd.out_begin + oi;
+            const od = out_descs[out_idx];
+            const local_t0: u32 = if (oi == 0) cd.first_kv_start else 0;
+            const local_t1: u32 = if (oi + 1 == cd.out_count) cd.last_kv_end else (od.tile_end - od.tile_base);
+            try std.testing.expect(local_t0 < local_t1);
+            try std.testing.expect(local_t1 <= (od.tile_end - od.tile_base));
+            if (od.seq_len == 0) try std.testing.expectEqual(@as(u32, 1), od.split_count);
+
+            const split_idx: u32 = if (oi == 0) cd.first_split_idx else 0;
+            try std.testing.expect(split_idx < od.split_count);
+            split_seen[out_idx] += 1;
+
+            if (od.split_count >= 2) {
+                const slot = od.partial_slot_base + split_idx;
+                try std.testing.expect(slot < plan.partial_slots_used);
+                slot_hits[slot] += 1;
+            }
+            for (od.tile_base + local_t0..od.tile_base + local_t1) |gt| {
+                hits[gt] += 1;
+            }
+        }
+    }
+    for (cta_descs[plan.active_ctas..max_ctas]) |cd| {
+        try std.testing.expectEqual(@as(u32, 0), cd.out_count);
+    }
+    for (hits) |h| try std.testing.expectEqual(@as(u32, 1), h);
+    for (out_descs, 0..) |od, i| try std.testing.expectEqual(od.split_count, split_seen[i]);
+    for (slot_hits) |sh| try std.testing.expectEqual(@as(u32, 1), sh);
+
+    // Stream-K balance guarantee: max_tiles_per_cta - min_tiles_per_cta <= 1 always.
+    try std.testing.expect(plan.max_tiles_per_cta - plan.min_tiles_per_cta <= 1);
+    return plan;
+}
+
+test "selectLeanAttnAuto picks Stream-K for long/ragged decode without env knobs" {
+    const v620 = arch_spec.specFor(.gfx1030);
+    const g1 = arch_spec.specFor(.gfx1011);
+    const xtx = arch_spec.specFor(.gfx1100);
+    const sh = AttnShape.mla576(8, 64);
+
+    // Tiny short uniform batch stays off Stream-K.
+    const short_u = [_]u32{ 128, 128 };
+    try std.testing.expect(!selectLeanAttnAuto(v620, v620.default_cus, sh, &short_u, .fp16));
+    // All-empty batch stays off Stream-K.
+    const empty_b = [_]u32{ 0, 0 };
+    try std.testing.expect(!selectLeanAttnAuto(v620, v620.default_cus, sh, &empty_b, .fp16));
+    // Ragged long-context batch activates Stream-K across RDNA1/2/3.
+    const ragged = [_]u32{ 64, 65536, 262144 };
+    try std.testing.expect(selectLeanAttnAuto(g1, g1.default_cus, sh, &ragged, .int8_per32));
+    try std.testing.expect(selectLeanAttnAuto(v620, v620.default_cus, sh, &ragged, .int8_per32));
+    try std.testing.expect(selectLeanAttnAuto(xtx, xtx.default_cus, sh, &ragged, .fp16));
+    // Uniform 64K long-context decode activates Stream-K.
+    const long_u = [_]u32{65536};
+    try std.testing.expect(selectLeanAttnAuto(v620, v620.default_cus, sh, &long_u, .fp16));
+}
+
+test "exact tile coverage, zero gaps/duplicates, and bounded scratch across gfx1011/gfx1030/gfx1100/Metal" {
+    const ragged = [_]u32{ 0, 1, 31, 32, 65536, 131072, 200000, 262144 };
+    const shapes = [_]AttnShape{
+        AttnShape.gqa128(4, 2, 64),
+        AttnShape.gqa256(4, 1, 64),
+        AttnShape.mla576(4, 64),
+    };
+    const arches = [_]arch_spec.ArchId{ .gfx1011, .gfx1030, .gfx1100 };
+
+    for (arches) |aid| {
+        const sp = arch_spec.specFor(aid);
+        for (shapes) |sh| {
+            for ([_]KvDtype{ .fp16, .int8_per32 }) |dt| {
+                const max_ctas = maxPersistentCtasForArch(sp, sp.default_cus, sh, dt);
+                try std.testing.expect(max_ctas > 0);
+                _ = try verifyExactTileCoverage(std.testing.allocator, max_ctas, sh, &ragged);
+            }
+        }
+    }
+
+    const m4pro = metal_arch.MetalCapabilities{ .gpu_cores = 20 };
+    const m5ultra = metal_arch.MetalCapabilities{ .gpu_cores = 64, .family = .apple10, .has_metal4 = true, .has_tensor_ops = true, .has_nax = true };
+    for ([_]metal_arch.MetalCapabilities{ m4pro, m5ultra }) |caps| {
+        for (shapes) |sh| {
+            const max_ctas = maxPersistentCtasForMetal(caps, sh);
+            try std.testing.expect(max_ctas > 0);
+            _ = try verifyExactTileCoverage(std.testing.allocator, max_ctas, sh, &ragged);
+        }
+    }
+
+    // Extreme single-output split (all CTAs hit one 262K sequence) and tiny batch (more CTAs than tiles).
+    const single_262k = [_]u32{262144};
+    const p_split = try verifyExactTileCoverage(std.testing.allocator, 144, AttnShape.mla576(1, 64), &single_262k);
+    try std.testing.expectEqual(@as(u32, 1), p_split.split_outputs);
+    try std.testing.expectEqual(@as(u32, 144), p_split.partial_slots_used);
+
+    const tiny = [_]u32{ 1, 2 };
+    const p_tiny = try verifyExactTileCoverage(std.testing.allocator, 192, AttnShape.gqa128(2, 1, 64), &tiny);
+    try std.testing.expectEqual(@as(u32, 4), p_tiny.active_ctas);
+    try std.testing.expectEqual(@as(u32, 0), p_tiny.partial_slots_used);
+}
+
+test "Stream-K balances extreme ragged 64K-262K batch strictly better than classic fixed split" {
+    const ragged = [_]u32{ 64, 128, 65536, 262144 };
+    const sh = AttnShape.mla576(8, 64);
+    const sp = arch_spec.specFor(.gfx1030);
+    const max_ctas = maxPersistentCtasForArch(sp, sp.default_cus, sh, .int8_per32);
+
+    const plan = try verifyExactTileCoverage(std.testing.allocator, max_ctas, sh, &ragged);
+    const classic_max = classicFixedSplitMaxTilesPerCta(max_ctas, sh, &ragged, 4);
+    try std.testing.expect(plan.max_tiles_per_cta < classic_max);
+    try std.testing.expect(plan.max_tiles_per_cta - plan.min_tiles_per_cta <= 1);
+}
+
+test "associative online-softmax merge parity vs FP64 reference including extreme logits and -inf masks" {
+    const inf_neg = -std.math.inf(f64);
+    const dim: usize = 8;
+
+    // 1. Extreme logit range (+1000 vs -1000) and interleaved -inf masks across 3 uneven splits.
+    const scores = [_]f64{
+        inf_neg, -1000.0, 999.5,   -500.0,
+        1000.0,  inf_neg, 998.0,   1000.25,
+        -1000.0, 999.0,   inf_neg, inf_neg,
+    };
+    var vals: [scores.len * dim]f64 = undefined;
+    for (0..scores.len) |t| {
+        for (0..dim) |d| {
+            vals[t * dim + d] = @sin(@as(f64, @floatFromInt(t * 11 + d * 3)) * 0.27);
+        }
+    }
+
+    var full_o: [dim]f64 = undefined;
+    const full_p = computeOnlineSoftmaxPartialF64(&scores, &vals, dim, &full_o);
+    var ref_out: [dim]f64 = undefined;
+    mergeSoftmaxPartialsF64(&.{full_p}, &ref_out);
+
+    var o0: [dim]f64 = undefined;
+    var o1: [dim]f64 = undefined;
+    var o2: [dim]f64 = undefined;
+    const p0 = computeOnlineSoftmaxPartialF64(scores[0..4], vals[0 .. 4 * dim], dim, &o0);
+    const p1 = computeOnlineSoftmaxPartialF64(scores[4..8], vals[4 * dim .. 8 * dim], dim, &o1);
+    const p2 = computeOnlineSoftmaxPartialF64(scores[8..12], vals[8 * dim .. 12 * dim], dim, &o2);
+
+    var merged: [dim]f64 = undefined;
+    mergeSoftmaxPartialsF64(&.{ p0, p1, p2 }, &merged);
+    for (ref_out, merged) |r, m| {
+        try std.testing.expect(@abs(r - m) < 1e-14);
+    }
+
+    // Associativity / commutativity under reversed split order.
+    var merged_rev: [dim]f64 = undefined;
+    mergeSoftmaxPartialsF64(&.{ p2, p0, p1 }, &merged_rev);
+    for (ref_out, merged_rev) |r, m| {
+        try std.testing.expect(@abs(r - m) < 1e-14);
+    }
+
+    // 2. All -inf masked sequence produces exact zeros (no NaN).
+    const all_inf = [_]f64{ inf_neg, inf_neg, inf_neg, inf_neg };
+    var o_inf: [dim]f64 = undefined;
+    const p_inf = computeOnlineSoftmaxPartialF64(&all_inf, vals[0 .. 4 * dim], dim, &o_inf);
+    var out_inf: [dim]f64 = undefined;
+    mergeSoftmaxPartialsF64(&.{ p_inf, p_inf }, &out_inf);
+    for (out_inf) |v| {
+        try std.testing.expect(!std.math.isNan(v));
+        try std.testing.expectEqual(@as(f64, 0.0), v);
+    }
+}

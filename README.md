@@ -94,8 +94,10 @@ AMD runs are verified with `0B` register scratch, `0 ms` KFD evictions, and no R
 | Model | Hardware | Decode | Cold Prefill |
 |---|---|---:|---:|
 | **DeepSeek-V4.1** (`2.8bpw`, `262K`) | M5 Ultra (Metal, DSpark) | `42.9 / 36.9 tok/s` | `1,504 / 1,361 / 1,225 / 1,144 tok/s` (`64K–256K`) |
-| **DeepSeek-V4.1** (`2.8bpw`, `262K`, partial) | `8×` V620 (`TP=8`, NVMe Engrams) | `—` (`code512` `36.9`, partial) | `1,219 / 1,141 / 1,075 / 1,039 tok/s` (`64K–255K`) |
-| **Mistral-5-Nano** (`3.9bpw`, `262K`) | `4×` V620 (`TP=4`, MTP) | `105.5 / 98.4 tok/s` | `4,219 / 3,547 / 2,985 / 2,651 tok/s` (`64K–256K`) |
+| **DeepSeek-V4.1** (`HI2 2.8bpw`, `262K` ctx, `#315`, partial, `max_seqs=1`) | `8×` V620 (`TP=8`, NVMe Engrams, DSpark) | `81.2 / 69.1 tok/s` | `2,163 / 2,124 / 2,109 / 2,095 tok/s` (`64K–238K`) |
+| **DeepSeek-V4.1** (`TrellisMX 2.35bpw`, `262K` ctx, `#316`, partial) | `8×` V620 (`TP=8`, NVMe Engrams, DSpark) | `46.6 / 46.5 tok/s` | `1,060 / 1,048 / 1,047 / 1,047 tok/s` (`64K–238K`) |
+| **Mistral-5-Nano** (`3.9bpw`, `262K` ctx, `#300`, partial) | `4×` V620 (`TP=4`, MTP) | `109.1 / 92.7 tok/s` | `5,072 / 3,484 tok/s` (`64K / 256K`) |
+| **Mistral-5-Nano** (`3.9bpw`, `131K` ctx, `#300`, partial) | `2×` V620 (`TP=2`, `int8` KV, MTP) | `55.5 / 48.1 tok/s` | `1,115 tok/s` (`64K`) |
 | **Qwen3.8-Flash-Next** (`3.9bpw`) | `4×` V620 (`TP=4`, MTP) | `186.4 / 128.7 tok/s` | `4,992 / 4,870 / 4,696 tok/s` (`16K–128K`) |
 | **Qwen4-35B-A3B** (`HI2 v6`, `4bpw`) | `1×` V620 (MTP / no-spec) | `107.8 / 84.8 tok/s` (`65.5` off) | `3,344 / 3,258 / 3,167 tok/s` (`16K–128K`) |
 | **Qwen4-35B-A3B** (`HI2 v5`, `262K`) | `4×` V520 (`gfx1011`, `TP=4`, no-vision) | `112.6 / 92.6 tok/s` | `3,371 / 3,139 / 2,926 / 2,818 tok/s` (`64K–256K`) |
@@ -105,11 +107,12 @@ AMD runs are verified with `0B` register scratch, `0 ms` KFD evictions, and no R
 | **Inkling-2-Mini** (`3.5bpw`, `262K`) | RX 7900 XTX (`gfx1100`) | `99.8 / 99.0 tok/s` | `1,362 tok/s` (`256K`) |
 | **Inkling-2-Mini** (`3.5bpw`, `262K`) | `4×` V520 (`gfx1011`, `TP=4`) | `64.8 / 65.0 tok/s` | `1,393 / 1,223 / 1,056 / 961 tok/s` (`64K–256K`) |
 
-Decode pairs report `c=1` `math512 / code512` where measured. Full receipts, `LFM3-Omni` / speech RT results, concurrency tables, needle checks, and methodology: [docs/BENCHMARKS.md](docs/BENCHMARKS.md) · [BENCHMARKING.md](BENCHMARKING.md).
+Decode pairs report `c=1` `math512 / code512` where measured (`#315`/`#316`/`#300` partial: `#315` `max_seqs=1` queued `C4_4K`/`MIXED`, all three omit sustained `16K`/`64K` `c=1` decode, and `#315`/`#316` top cold prompt is `~238K` tokens under `--max-seq-len 262144`; `#315`/`#316`/`#300` `par1-cs25` runs left host caps untouched: `GPU[1..7]=175 W`, pre-existing `GPU[0]=250 W` default, observed draw `93–121 W/GPU` on `#315`/`#316`; `#315`/`#316` with `--speculator auto`, `#300` with MTP active). Full receipts, `LFM3-Omni` / speech RT results, concurrency tables, needle checks, and methodology: [docs/BENCHMARKS.md](docs/BENCHMARKS.md) · [BENCHMARKING.md](BENCHMARKING.md).
 
 ## Docs
 
 - [MANUAL.md](docs/MANUAL.md) — CLI flags, env vars, API endpoints, and troubleshooting
+- [ROADMAP.md](ROADMAP.md) — Post-`v0.6.0` roadmap (RDNA1/2/3, Metal/NAX, CPU SIMD)
 - [ARCHITECTURE.md](docs/ARCHITECTURE.md) — `/dev/kfd` AQL HAL, HI2 layout, megakernel, and P2P TP
 - [SPOTLIGHT_AND_DECISIONS.md](docs/SPOTLIGHT_AND_DECISIONS.md) · [spotlight_architecture.md](docs/spotlight_architecture.md) — `/v1/spotlight` and `/v1/decisions`
 - [KIR_SPEC.md](docs/KIR_SPEC.md) · [KIR_GLP_V3_V4_SPEC.md](docs/KIR_GLP_V3_V4_SPEC.md) — HIX2-KIR IR and GLP v1–v4 steering

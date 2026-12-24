@@ -58,7 +58,7 @@ COPY --chmod=0755 zig-out/hsaco/ /opt/hix2/hsaco/
 COPY --chmod=0755 zig-out/ebpf/ /opt/hix2/ebpf/
 
 LABEL org.opencontainers.image.title="hix2" \
-      org.opencontainers.image.description="Zero-ROCm bare-metal KFD/AQL RDNA2/RDNA3 (gfx1030/gfx1100) LLM inference engine" \
+      org.opencontainers.image.description="Zero-ROCm bare-metal KFD/AQL RDNA1/RDNA2/RDNA3 (gfx1011/gfx1030/gfx1100) LLM inference engine" \
       org.opencontainers.image.source="https://github.com/BlivionIaG/hix2"
 
 ENV HF_HOME=/cache/huggingface
@@ -76,7 +76,7 @@ WORKDIR /opt/hix2
 COPY --from=builder /opt/hix2/ /opt/hix2/
 
 LABEL org.opencontainers.image.title="hix2" \
-      org.opencontainers.image.description="Zero-ROCm bare-metal KFD/AQL RDNA2/RDNA3 (gfx1030/gfx1100) LLM inference engine" \
+      org.opencontainers.image.description="Zero-ROCm bare-metal KFD/AQL RDNA1/RDNA2/RDNA3 (gfx1011/gfx1030/gfx1100) LLM inference engine" \
       org.opencontainers.image.source="https://github.com/BlivionIaG/hix2"
 
 ENV HF_HOME=/cache/huggingface

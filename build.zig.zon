@@ -1,6 +1,6 @@
 .{
     .name = .hix2,
-    .version = "0.5.0",
+    .version = "0.6.0",
     .fingerprint = 0xb7e15221226330ad,
     .minimum_zig_version = "0.17.1",
     .dependencies = .{},
@@ -13,5 +13,6 @@
         "src",
         "docs",
         "README.md",
+        "ROADMAP.md",
     },
 }

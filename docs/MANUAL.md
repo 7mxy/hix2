@@ -70,7 +70,7 @@ If the default exceeds available VRAM, `hix2` reports the shortfall and prompts 
 |---|---|---|---|---|---|
 | **Mistral-5-Nano** (`mistral5`) | 1, 2, or 4 GPUs (`RDNA2/3`, `TP=1, 2, 4`) | No | Text, Image (VCN Pixtral) | Yes (MoE + `dsa_kvstream`) | dynamic (`fp16` / `int8`) |
 | **Muse-Glimmer-1.5** (`muse_glimmer`) | 1 GPU (`gfx1030`, `gfx1100`) | No | Text | No (rejected; supports `--host-embed`) | `int8` |
-| **DeepSeek-V4.1** (`deepseek41`) | 1 GPU on Apple Silicon Metal (`M5U`; RDNA2 `8× V620` serve in-flight in `#218`) | No (`pack` / KFD kernel suites) | Text (NVMe Engrams + DSpark MTP) | Hybrid NVMe LRU MoE pool (`--moe-offload-pct`) | MXFP / compressed MLA |
+| **DeepSeek-V4.1** (`deepseek41`) | 1 GPU on Apple Silicon Metal (`M5U`), 8× V620 RDNA2 (`TP=8`, `--host-embed`) | No (`pack` / KFD kernel suites) | Text (NVMe Engrams + DSpark MTP) | Hybrid NVMe LRU MoE pool (`--moe-offload-pct`) | MXFP / compressed MLA |
 | **Inkling-2-Mini** (`inkling2_loop`) | 1–8 GPUs (`RDNA1/2/3`, `TP=1, 2, 4` P2P) | No | Text, Image, MJPEG | Yes (KV + MoE + `--host-embed`) | `int8` |
 | **Qwen4** (`qwen4_moe`) | 1, 2, or 4 GPUs (`RDNA1/2/3`) | No | Text, Image, MJPEG, `/v1/spotlight` | Yes (KV + MoE + `qsa_kvstream` + `--host-embed`) | dynamic (`fp16` / `int8` by VRAM & ctx fit) |
 | **LFM3-Omni / LFM3-2B** (`lfm3_omni`, `lfm3`) | 1 GPU (`RDNA1/2/3`, Metal) | Yes (`AVX-512` / `AVX2` / ARM64 `NEON`) | Text, Image, Video, Audio, Speech, `/v1/spotlight` | No (rejected) | `fp16` |
@@ -172,21 +172,21 @@ Tagged `v*` releases auto-publish the distroless image to `ghcr.io/blivioniag/hi
 | `--backend <name>` | — | `metal` (macOS) / `kfd` (Linux) | `kfd` \| `hip` \| `metal` \| `cpu` | HAL backend (`kfd` zero-ROCm Linux, `metal` Apple Silicon, `cpu` SIMD serve/test, `hip` glibc profiler) |
 | `--cpu-isa <isa>` | — | `auto` | `auto` \| `scalar` \| `avx2` \| `avx512` | Select CPU SIMD ISA for `--backend cpu` |
 | `--cpu-threads <n>` | — | `0` (`auto`) | integer >= 0 | Worker threads for `--backend cpu` / ModernBERT |
-| `--hsaco-dir <dir>` | `HIX2_HSACO_DIR` | auto | directory path | Override GPU kernel directory (`zig-out/hsaco` or `/opt/hix2/hsaco`) |
+| `--hsaco-dir <dir>` | `HIX2_HSACO_DIR` | `auto` | directory path | Override kernel dir (default order: on Metal, `zig-out/metallib`→`zig-out/hsaco`, falling back to `zig-out/metallib` without checking the embedded bundle; on other non-CPU backends, embedded bundle if present, else `zig-out/hsaco`→`/opt/hix2/hsaco`) |
 | `--p2p <mode>` | `HIX2_P2P` | `auto` | `auto` \| `on` \| `off` | Peer-to-peer BAR transport or host-mailbox fallback |
 | `--wmma <mode>` / `--no-wmma` | — | `auto` | `auto` \| `on` \| `off` | Toggle RDNA3 WMMA kernels vs Wave32 dot2/sdot4 fallback |
 | `--max-seq-len <n>` | — | auto-fit per family | `>= 128` (up to model max) | Maximum context length |
 | `--max-active-seqs <n>` | — | `8` | `1..64` (per-engine caps apply) | Maximum concurrent scheduler slots |
-| `--kv-cache <mode>` | — | `auto` | `auto` \| `fp16` \| `int8` | KV cache precision |
+| `--kv-cache <mode>` | — | `auto` | `auto` \| `fp16` \| `int8` | KV cache precision (`auto` selects per-family default from table above) |
 | `--kv-resident <tokens>` | — | `0` | integer >= 0 | VRAM KV ring tokens/layer for Qwen4 `qsa_kvstream` / Mistral-5 `dsa_kvstream` (`0` = all-VRAM) |
 | `--kv-host-tokens <tokens>` | — | `0` (`auto`) | integer >= 0 | Host pinned KV mirror capacity for Qwen4 / Mistral-5 KV streaming |
-| `--host-embed` / `--no-host-embed` | — | auto | flag | Keep token embeddings in host RAM vs VRAM (`Muse-Glimmer`, `Qwen4`, `Inkling-2`) |
+| `--host-embed` / `--no-host-embed` | — | `auto` | flag | Keep token embeddings in host RAM vs VRAM (`Muse-Glimmer`, `Qwen4`, `Inkling-2`; `DeepSeek-V4.1` leaves it disabled on Metal and skips auto-sizing, and auto-enables on non-Metal backends only when RAM and residency checks pass) |
 | `--moe-act <mode>` | — | `a8` | `a8` \| `a16` | MoE prefill activation precision (Inkling-2-Mini only) |
 | `--gpu-memory-utilization <f>` | — | `0.94` | `0.10..0.98` | Fraction of GPU VRAM used for sizing |
 | `--ram-budget-mb <n>` | — | `0` | `0` or `>= TP world` (MiB) | Host RAM offload budget (Inkling-2-Mini / Qwen4 / Mistral-5; required `> 0` for KV disk spill) |
 | `--moe-offload-pct <0..100>` | — | `auto` | `0..100` | Percentage of routed MoE experts to offload from VRAM (preserves AQL graphs) |
 | `--spill-dir <dir>` | — | `null` | directory path | Parent directory for private disk spill (Inkling-2-Mini / Qwen4 / Mistral-5; unsupported on `lfm3_omni`) |
-| `--speculator <mode>` | — | `auto` | `auto` \| `mtp` \| `dflash2` \| `dspark` \| `solospec` \| `none` | Speculative decoding mode |
+| `--speculator <mode>` | — | `auto` | `auto` \| `mtp` \| `dflash2` \| `dspark` \| `solospec` \| `none` | Speculative decoding mode (`auto` selects native draft weights where serve supports them: `mistral5`/`deepseek41` MTP/DSpark, `qwen4_moe` MTP or SoloSpec when `--solospec-adapter` is set, `muse_glimmer` DFlash-2 when `--dflash2-model` is set; Linux KFD `inkling2_loop` strict zero-eager serve forces `none`) |
 | `--mtp-steps <mode>` | — | `auto` | `auto` \| `1` \| `2` \| `3` | MTP draft depth (`mistral5` and `deepseek41`; `auto` adapts to concurrency) |
 | `--mtp-model <dir\|file>` | — | `null` | path | Companion/override MTP safetensors weights |
 | `--dflash2-model <dir\|file>` | — | `null` | path | Companion DFlash-2 draft model weights |
@@ -211,7 +211,7 @@ Tagged `v*` releases auto-publish the distroless image to `ghcr.io/blivioniag/hi
 
 Repacks a safetensors directory into a `.hix2pack` archive (defaults to `<model-dir>/model.hix2pack`). Pass `--prune-safetensors` to delete top-level `*.safetensors` after `.hix2pack` header check (keep backups until payload integrity is independently verified).
 
-This command supports the native DeepSeek-V4.1-Flash-1214 safetensors layout, with short tensor names such as `layers.*.attn.wq_a.weight` and routed/shared experts in every transformer layer. The archive preserves the indexed tensor names, dtypes, shapes, and values, including packed FP4 experts, 32×32 FP8 scale tiles, and per-row Engram scales. Configuration, tokenizer, and available generation metadata are embedded, and `--prune-safetensors` deletes only the exact archived shards recorded in `meta.source_shards`. Note that `hix2 serve` for DeepSeek-V4.1 currently loads directly from a safetensors directory or HF repo on Apple Silicon Metal (`hix2-kir-metal`; RDNA2 `8× V620` serve runtime is in-flight in `#218`), so retain the safetensors directory for serving.
+This command supports the native DeepSeek-V4.1-Flash-1214 safetensors layout, with short tensor names such as `layers.*.attn.wq_a.weight` and routed/shared experts in every transformer layer. The archive preserves the indexed tensor names, dtypes, shapes, and values, including packed FP4 experts, 32×32 FP8 scale tiles, and per-row Engram scales. Configuration, tokenizer, and available generation metadata are embedded, and `--prune-safetensors` deletes only the exact archived shards recorded in `meta.source_shards`. Note that `hix2 serve` for DeepSeek-V4.1 loads directly from a safetensors directory or HF repo on both Apple Silicon Metal (`hix2-kir-metal`) and RDNA2 (`8× V620`), so retain the safetensors directory for serving.
 
 ---
 
@@ -285,6 +285,7 @@ flowchart LR
 
 ### HTTP Limits and Error Codes
 
+- **HTTP Request Defaults & Logging (`#299`):** When `max_tokens` / `max_completion_tokens` is omitted or `null` on OpenAI/Anthropic HTTP requests, `DEFAULT_API_MAX_TOKENS` defaults to **`16384`** (internal benches/tests keep `SamplingParams.max_tokens = 32`). Explicit `max_tokens: null` falls back to `max_completion_tokens` when present; oversized `max_tokens` / `top_k` clamp to `u32` max, and all engines bound generation by active `max_seq_len`. Concise 1-line `[hix2-serve] req=...` completion and error logs are enabled by default outside tests (`ServerConfig.log_requests`).
 - **Limits:** `64 KiB` max headers, `64 MiB` max request body, `32` max concurrent connections.
 - **`400 Bad Request`:** Malformed HTTP/JSON, invalid prompt, or headers exceeding `64 KiB`.
 - **`404 Not Found`:** Unknown endpoint.

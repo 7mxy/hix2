@@ -70,7 +70,61 @@ Measured on **`8× Radeon PRO V620`** (`gfx1030`, `4+4` PLX `cb/d9`, `--backend 
 - **`TP=8` Hierarchical P2P & Roofline Microbenches (`8× V620`):**
   - `hix2 test p2p --backend kfd --gpus 0,1,2,3,4,5,6,7` (post-`352cf518` `p2p_allreduce.hip`): ALL suites (`f16`, `ti8_f16`, `f32`, `pipe_f16`, `coded_u4_{f16,bf16}`, `host_mailbox`, `ag`, `argmax`) **PASS** (`max_abs=0.000e0`, `rank_diff_bytes=0`, `aborts=0`, `ev=0`). `ar_64KB_f16`: `p50=74.00 us` (`6.20 GB/s`) vs flat `130.94 us` (`3.50 GB/s`, **`1.77×`**); `hix2_p2p_hier_4x2_allreduce_f16` `vgpr=35/96`, `spill=0v/0s`, `lds=20B`, `scratch=0B`.
   - V620 microbenches: `indexer_score_i8_bm64` `50.77 TOPS` (`64K`) / `46.61 TOPS` (`262K`), compact `16K` `topk_radix` `3.40–4.32×`, `mhc_gates` `1.97×`, `router_gemm_i8` `3.29×`, `dspark_concat_taps` `3.58×`, `cid=6 m=1` `3.35×`, `bm32_bn128` `2.69×`.
-  - Scope notes: `HIX2_DSV41_MEGA` and `HIX2_DSV41_KV_I8` remain opt-in (`=1`), and `--speculator auto` (`7.39 GiB` DSpark) triggers `Ds41MoePager` (`8.1 GiB` offloaded) on `32 GiB` V620s.
+  - Scope notes: `HIX2_DSV41_MEGA` and `HIX2_DSV41_KV_I8` remain opt-in (`=1`), and `--speculator auto` (`7.39 GiB` DSpark) triggers `Ds41MoePager` (`8.1 GiB` offloaded) on `32 GiB` V620s. *(Superseded by Wave 5A `#315` and TrellisMX `#316` below.)*
+
+### `8× Radeon PRO V620` Wave 5A (`HI2 v6.2 2.8bpw`, `262K`, `PR #315`, `f94a6adb`)
+
+Measured on `par1-cs25` (`8× Radeon PRO V620 gfx1030`, caps untouched as observed on host: `GPU[1..7]=175 W`, pre-existing `GPU[0]=250 W` default cap; actual draw `108–121 W/GPU`, strictly `< 175 W`, `--max-seq-len 262144 --host-embed --speculator auto`, `env -u HIX2_MTP_PROF`, `engram=nvme_mxfp8`, `mtp=dspark_mxfp`, `kv=f16`, `resident=25.12GiB`, `offload_vram=0MiB`, `max_seqs=1`, `kfd_evicted_ms_delta=0.0`, `zero_rocm_maps=true`):
+
+- **Fast `--hsaco-dir` A/B screen (`hsaco_baseline_e2240794` → `f94a6adb`):** `DEC_math512` `59.75 →` **`85.14 tok/s`** (`+42.5%`; `+6.5%` vs `#298` `79.97`), `DEC_code512` `60.23 →` **`64.29 tok/s`** (`+6.7%`), `COLD_64K eff_pf` `2,163.49 → 2,161.74 tok/s` (`-0.08%`), `COLD_64K dec` `68.15 →` **`71.10 tok/s`** (`+4.3%`, needle **PASS**), `spec_accept_rate / tok_per_step` `0.5259 / 2.805 → 0.5400 / 2.829`.
+- **Partial Stage B `262K`-ctx receipt (`max_seqs=1` — `C4_4K`/`MIXED` are serialized single-slot queue observations, not a multi-slot concurrent `c=4`/mixed ITL guard; omits sustained `16K`/`64K` `c=1` decode; `COLD_256K` prompt is `238,166` tokens, below `262,144`; `spec_accept_rate=0.555286`, `2.911519 tok/step`, `2,290/4,124` over `1,198` steps, `decode_steps_total=3,778`):**
+
+| Workload | Prompt / Gen | `eff_pf` / TTFT | `dec` tok/s | `itl_p50 / p95` | Verdict / Notes |
+|---|---:|---:|---:|---:|---|
+| `DEC_math512` | `181 / 512` | `186.1 ms` | **`81.15`** | `0.04 ms / 39.87 ms` | `p99=42.77 ms` |
+| `DEC_code512` | `94 / 512` | `139.8 ms` | **`69.14`** | `0.04 ms / 40.45 ms` | `p99=42.37 ms` |
+| `COLD_16K` | `15,069 / 462` | **`2,138.99 tok/s`** (`7.045s`) | **`63.93`** | `0.04 ms / 41.21 ms` | needle **PASS** (`ev=0.0`) |
+| `COLD_64K` | `60,670 / 402` | **`2,162.98 tok/s`** (`28.049s`) | **`59.78`** | `0.05 ms / 42.69 ms` | needle **PASS** (`ev=0.0`) |
+| `COLD_128K` | `121,892 / 128` | **`2,124.30 tok/s`** (`57.380s`) | **`63.82`** | `0.04 ms / 42.98 ms` | needle **PASS** (`ev=0.0`) |
+| `COLD_200K` | `190,439 / 64` | **`2,108.82 tok/s`** (`90.306s`) | **`79.71`** | `0.04 ms / 45.36 ms` | needle **PASS** (`ev=0.0`) |
+| `COLD_256K` (`238K` tok) | `238,166 / 128` | **`2,094.69 tok/s`** (`113.700s`) | **`62.36`** | `0.04 ms / 48.17 ms` | needle **PASS** (`ev=0.0`) |
+| `C4_4K` (`max_seqs=1`) | `1,024` (`20.01s`) | `agg_e2e=51.17` | `per_req=81.10` | `0.04 ms / 40.16 ms` | `max=52.04 ms` (queued) |
+| `MIXED_1D4K_1P16K` (`max_seqs=1`) | `15,402 / 512` | BG `1,103.82` (`13.953s`) | **`68.89`** | `0.04 ms / 40.39 ms` | `during_pf_max=43.21 ms`, `stalls_250/500=0/0` (queued) |
+
+- **Gate 0/1:** All audited modules `relocs=0`, `v_movrel=0`, `flat_ops=0`, `spill=0v/0s`, `scratch=0B` (`hi2_v6` `69/72` on local ROCm 7.14 due to pre-existing `gemv_a8_{m6,grouped}` register counts identical to `e2240794`); `test p2p --gpus 0,1,2,3` and `test deepseek41 --gpus 0,1` **PASS**.
+
+### `8× Radeon PRO V620` TrellisMX (`2.35bpw-FLARE`, `262K`, `PR #316`, `e2240794 → 34bf127c → cc85e697`)
+
+Measured on `par1-cs25` (`8× Radeon PRO V620 gfx1030`, `backend=kfd_aql`, `p2p_bar hier=auto(G=4)`, caps untouched as observed on host: `GPU[1..7]=175 W`, pre-existing `GPU[0]=250 W` default cap; actual draw `93–108 W/GPU`, strictly `< 175 W`, `--max-seq-len 262144 --host-embed --speculator auto`, `env -u HIX2_MTP_PROF`, `engram=nvme_mxfp8`, `mtp=dspark_mxfp`, `kv=f16`, `max_seqs=4`, `chunk=2048`, `offload_vram=0MiB`, `resident=22.37GiB/rank`, `kfd_evicted_ms_delta=0.0`, `zero_rocm_maps=true`):
+
+- **Gate 0/1 (`cc85e697`, ROCm 7.14):** `dsv41_trellismx.hsaco` (`relocs=0`, `v_movrel=0`, `flat_ops=0`, `spill=0v/0s`, `scratch=0B`, `kir verify-graph: 28/28 PASS`); `test deepseek41-trellismx --gpus 0` **29/29 PASS**; `test deepseek41 --gpus 0,1` **PASS**.
+- **Progression (`--profile full --speculator none` & `HIX2_MTP_PROF=1`, `e2240794` → `34bf127c` → `cc85e697`):**
+
+| Metric | `e2240794` (baseline) | `34bf127c` (R1) | `cc85e697` (R2) | R2 vs Baseline |
+|---|---:|---:|---:|---:|
+| PF chunk (`m=2024 / 1926 / 2004`, `pos=0`) `moe` | `1,882.49 ms` | `690.06 ms` | **`677.48 ms`** | **`2.78×`** (`2.75×/tok`) |
+| PF chunk `ar2` | `2,853.70 ms` | `530.72 ms` | **`520.55 ms`** | **`5.48×`** |
+| PF chunk `qkv + ffn_sh` | `349.02 ms` | `333.03 ms` | `350.10 ms` | `1.00×` |
+| PF chunk `sum` (`tok/s` compute) | `5,434.29 ms` (`372.5`) | `1,890.69 ms` (`1,018.7`) | **`1,909.48 ms`** (`1,049.5`) | **`2.82×/tok`** |
+| `m=16, pos=0` (`sum / moe / ar2`) | `366.49 / 166.22 / 150.70 ms` | `134.32 / 59.39 / 27.95 ms` | **`132.43 / 58.58 / 27.11 ms`** | **`2.77×`** |
+| `m=1` decode (`--speculator none`) | `16.3 tok/s` (`61.28 ms`) | `27.7 tok/s` (`36.16 ms`) | **`28.2 tok/s`** (`35.45 ms`) | **`1.73×`** |
+| `HIX2_MTP_PROF=1` (`--speculator auto`, `pt=16 ct=24`) | `26.1 tok/s` (`96.2–117.2 ms`) | `46.3 tok/s` (`53.1–56.9 ms`) | `45.7 tok/s` (`51.9–57.1 ms`) | **`1.75×`** |
+
+- **Partial Stage B `262K`-ctx receipt (`--speculator auto`, `env -u HIX2_MTP_PROF`, `spec_accept_rate=0.575839`, `2.991989 tok/step`, `1,492/2,591` over `749` steps, `5/5` needles PASS; omits sustained `16K`/`64K` `c=1` decode, and `COLD_256K` TTFT/rate implies `~238K` prompt tokens, below `262,144`):**
+
+| Cell | `e2240794` | `cc85e697` | Speedup |
+|---|---:|---:|---:|
+| `DEC_math512` (`tok/s`, `e2e`) | `25.31` (`24.23`) | **`46.63`** (`45.24`) | **`1.84×`** |
+| `DEC_code512` (`tok/s`, `e2e`) | `19.85` (`19.33`) | **`46.48`** (`45.44`) | **`2.34×`** |
+| `COLD_16K` (`eff_pf` / `dec` / needle) | `386.33 / 22.53` / PASS | **`1,030.08` (`14.629s`) / `46.93`** / PASS | **`2.67×` pf / `2.08×` dec** |
+| `COLD_64K` (`eff_pf` / `dec` / needle) | `418.46 / 25.34` / PASS | **`1,059.90` (`57.241s`) / `46.08`** / PASS | **`2.53×` pf / `1.82×` dec** |
+| `COLD_128K` (`eff_pf` / `dec` / needle) | `435.80 / 24.52` / PASS | **`1,048.25` (`116.282s`) / `41.24`** / PASS | **`2.41×` pf / `1.68×` dec** |
+| `COLD_200K` (`eff_pf` / `dec` / needle) | `444.80 / 25.42` / PASS | **`1,047.47` (`181.808s`) / `40.91`** / PASS | **`2.35×` pf / `1.61×` dec** |
+| `COLD_256K` (`~238K` tok implied) | `447.59 / 16.07` / PASS | **`1,047.24` (`227.422s`) / `36.82`** / PASS | **`2.34×` pf / `2.29×` dec** |
+| `C4_4K` (`agg_e2e / per_req_dec / p95 / max`) | `9.71 / 3.70 / 252.28 ms / 16,076.33 ms` | **`19.50 / 6.46 / 151.09 ms / 5,774.44 ms`** | **`2.01×`** |
+| `MIXED_1D4K_1P16K` (`eff_pf / dec / during_pf_max / stalls`) | `315.92 / 8.70 / 5,770.16 ms / 7,7` | **`916.89 / 18.27 / 2,091.31 ms / 8,8`** | **`2.90×` pf / `2.10×` dec** |
+
+*(R1 `34bf127c` quick `--speculator auto`: `DEC_math512=45.59`, `DEC_code512=40.51`, `COLD_64K=1,029.62 / 36.69` PASS.)*
 
 ---
 
@@ -158,6 +212,22 @@ Quiet-window single-run **partial** serving check on `par1-cs25` (`kfd_evicted_m
 |---|---|---|---|
 | `TP=2 --kv-cache int8` (`131K`) | `p2p_bar/coded_auto` (`1.97 ms` / `23.6 µs`) | `DEC_math512 = 54.51 tok/s` (`p95 = 46.11 ms`) | `COLD_64K = 1,114.83 tok/s` (`dec = 47.47`, **PASS**) |
 | `TP=4` (`262K`, `0xcf,0xd2,0xd5,0xd8`) | `p2p_bar/coded_auto` (`0.72 ms` / `28.3 µs`, `2.17×` vs `p2p_bar/exact`, `15.1×` vs `host_mailbox/exact`) | `DEC_math512 = 105.98 tok/s` (`p50 = 0.04 ms`, `p95 = 21.06 ms`, `p99 = 21.41 ms`), `DEC_code512 = 92.10 tok/s` (`p50 = 17.89 ms`, `p95 = 19.32 ms`, `p99 = 20.93 ms`), `C4_4K agg_e2e = 102.63 tok/s` (`per_req_dec = 37.87 tok/s`, `itl_p50 = 22.14 ms`, `itl_p95 = 104.12 ms`, `itl_max = 181.51 ms`) | `64K = 4,923.47` (`dec = 93.19`, **PASS**), `128K = 4,427.12` (`dec = 97.33`, **PASS**), `200K = 3,810.28` (`dec = 90.35`, **PASS**), `256K = 3,476.39` (`dec = 92.90`, **PASS**) |
+
+### Non-Regression A/B (`PR #300`, `6e26a177` → `5902a609`, `par1-cs25`, `Mistral-5-Nano-95B-A7B-HI2-v6.2-3.9bpw/model.hix2pack`)
+
+Same host (`8× Radeon PRO V620 gfx1030`, caps untouched as observed on host: `GPU[1..7]=175 W`, pre-existing `GPU[0]=250 W` default cap), `env -u HIX2_MTP_PROF`, `zero_rocm_maps=true`, `kfd_evicted_ms_delta=0.0`, `test p2p --gpus 0,1,2,3` **PASS** (`same_pex_switch=true`, `aborts=0`, `rank_diff_bytes=0`, `ev=0 ms`), MTP active (`spec_accept_rate` rose `0.4889 → 0.5037` on `TP=4` and `0.4748 → 0.4806` on `TP=2`):
+
+| Config / Workload | `6e26a177` (`origin/main`) | `5902a609` (`#300`) | Delta / Notes |
+|---|---:|---:|---|
+| `TP=4` (`262K`) `DEC_math512` / `DEC_code512` | `105.33` / `94.12 tok/s` | **`109.13`** / `92.68 tok/s` | `+3.61%` / `-1.53%` |
+| `TP=4` (`262K`) `C4_4K` `agg_e2e` / `per_req_dec` | `99.01` / `36.69 tok/s` | **`100.83`** / `36.67 tok/s` | `+1.84%` / `-0.05%` (`itl_p50` `21.97 → 22.52 ms`, `itl_p95` `80.46 → 78.02 ms`) |
+| `TP=4` (`262K`) `MIXED_1D4K_1P16K` BG PF / dec | `3,335.64` / `53.99 tok/s` | **`3,464.17`** / **`58.37 tok/s`** | `+3.85%` / `+8.11%` (`during_pf_p95` `163.63 → 151.87 ms`, `stalls=0`) |
+| `TP=4` (`262K`) `COLD_64K` `eff_pf` / `dec` | `4,612.19` / `100.56 tok/s` | **`5,071.76`** / `97.02 tok/s` | `+9.96%` / `-3.52%` (short `ct=133/131`, needle **PASS**) |
+| `TP=4` (`262K`) `COLD_256K` `eff_pf` / `dec` | `2,860.07` / `90.39 tok/s` | **`3,483.68`** / **`91.54 tok/s`** | `+21.80%` / `+1.27%` (needle **PASS**) |
+| `TP=2` (`131K`, `int8`) `DEC_math512` / `DEC_code512` | `54.90` / `49.25 tok/s` | **`55.47`** / `48.05 tok/s` | `+1.04%` / `-2.44%` |
+| `TP=2` (`131K`, `int8`) `COLD_64K` `eff_pf` / `dec` | `1,095.54` / `45.33 tok/s` | **`1,115.32`** / **`48.14 tok/s`** | `+1.81%` / `+6.20%` (needle **PASS**) |
+
+`[P2P-AUTOTUNE]` selected `p2p_bar/coded_auto` on both `TP=4` (`0.72 ms` vs `1.55 ms`) and `TP=2` (`1.97 ms` vs `2.00 ms`).
 
 ---
 

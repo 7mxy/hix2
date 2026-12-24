@@ -940,6 +940,68 @@ pub fn runTestDeepSeekEngramMtp(
             try out.print("  [10/10] FAIL e8={e:.2}\n", .{e8});
             return error.ParityMismatch;
         }
+        const mxfp_mod_p = try device.loadHsacoFile(allocator, io, 0, hsaco_dir, "mxfp_gemm.hsaco");
+        if (device.getKernel(mxfp_mod_p, "hix2_mxfp8_w8a16_gemv_m8_16t") catch null) |k_16t| {
+            try submitAndSync(device, q, sig, k_16t, .{ (bn + 7) / 8, 1, 1 }, .{ 128, 1, 1 }, a8);
+            try arena.copyOut(device, std.mem.sliceAsBytes(got_h), out_got);
+            var e16t: f64 = 0.0;
+            for (ref_h, got_h) |r, g| e16t = @max(e16t, @abs(f16BitsToF64(r) - f16BitsToF64(g)));
+            if (!(e16t < 1e-3)) {
+                try out.print("  [10/10] FAIL m8_16t e={e:.2}\n", .{e16t});
+                return error.ParityMismatch;
+            }
+        }
+        if (device.getKernel(mxfp_mod_p, "hix2_mxfp8_w13_swiglu_m8") catch null) |k_w13_sw| {
+            const k_w13_sw_w1 = try device.getKernel(mxfp_mod_p, "hix2_mxfp8_w13_swiglu_m8_w1");
+            const out_up_ref = try arena.alloc(bm * bn * 2, 256);
+            const up_h = try allocator.alloc(u16, bm * bn);
+            defer allocator.free(up_h);
+            var a8_3 = a8;
+            a8_3.b_q_va = w8q_s.va;
+            a8_3.b_scale_va = w8s_s.va;
+            a8_3.c_va = out_up_ref.va;
+            try submitAndSync(device, q, sig, mk.mxfp8_gemv_m8.?, .{ (bn + 3) / 4, 1, 1 }, .{ 128, 1, 1 }, a8_3);
+            try arena.copyOut(device, std.mem.sliceAsBytes(up_h), out_up_ref);
+            const sw_a = abi.Hix2Mxfp8W13SwigluArgs{
+                .a_va = a_s.va,
+                .w1_q_va = w8q_s.va,
+                .w1_scale_va = w8s_s.va,
+                .w3_q_va = w8q_s.va,
+                .w3_scale_va = w8s_s.va,
+                .c_va = out_got.va,
+                .m_tokens = bm,
+                .n_rows = bn,
+                .k_cols = bk,
+                .ldc = bn,
+                .group_size = 32,
+                .scale_mode = abi.HIX2_MXFP_SCALE_UE8M0_32,
+                .layout_flags = abi.HIX2_MXFP_LAYOUT_N_MAJOR,
+                .limit = 10.0,
+            };
+            for ([_]hal.KernelDesc{ k_w13_sw, k_w13_sw_w1 }, [_]u32{ (bn + 3) / 4, bn }, [_]u32{ 128, 32 }) |ks, gx, bx| {
+                try submitAndSync(device, q, sig, ks, .{ gx, 1, 1 }, .{ bx, 1, 1 }, sw_a);
+                try arena.copyOut(device, std.mem.sliceAsBytes(got_h), out_got);
+                var sum_sq_err: f64 = 0.0;
+                var sum_sq_ref: f64 = 0.0;
+                var esw: f64 = 0.0;
+                for (ref_h, up_h, got_h) |rg, ru, got_v| {
+                    var gv = f16BitsToF64(rg);
+                    var uv = f16BitsToF64(ru);
+                    if (gv > 10.0) gv = 10.0;
+                    uv = @max(-10.0, @min(10.0, uv));
+                    const ref_sw: f64 = @floatCast(@as(f16, @floatCast((gv / (1.0 + @exp(-gv))) * uv)));
+                    const d = ref_sw - f16BitsToF64(got_v);
+                    sum_sq_err += d * d;
+                    sum_sq_ref += ref_sw * ref_sw;
+                    esw = @max(esw, @abs(d));
+                }
+                const rel_l2 = if (sum_sq_ref > 0.0) @sqrt(sum_sq_err / sum_sq_ref) else @sqrt(sum_sq_err);
+                if (!(rel_l2 < 1e-3 and esw <= 5e-2)) {
+                    try out.print("  [10/10] FAIL w13_swiglu rel_l2={e:.2} max_abs={e:.2}\n", .{ rel_l2, esw });
+                    return error.ParityMismatch;
+                }
+            }
+        }
 
         var a4 = abi.Hix2Mxfp4GemmArgs{
             .a_va = a_s.va,

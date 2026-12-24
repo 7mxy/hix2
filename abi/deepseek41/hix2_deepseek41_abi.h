@@ -999,6 +999,23 @@ struct Hix2Ds41I8BlkGemvArgs {
 #define HIX2_DS41_IDX_FAST_HTILE 4u
 #define HIX2_DS41_TOPK_COARSE_BLOCKS 256u
 
+struct Hix2Mxfp8W13SwigluArgs {
+    uint64_t a_va;        /* uint16_t[M, K] */
+    uint64_t w1_q_va;     /* uint8_t[N, K] N-major */
+    uint64_t w1_scale_va; /* u8/u16 [N/32 or N, K/gs] */
+    uint64_t w3_q_va;     /* uint8_t[N, K] N-major */
+    uint64_t w3_scale_va; /* u8/u16 [N/32 or N, K/gs] */
+    uint64_t c_va;        /* uint16_t[M, ldc] */
+    uint32_t m_tokens;
+    uint32_t n_rows;
+    uint32_t k_cols;
+    uint32_t ldc;
+    uint32_t group_size;
+    uint32_t scale_mode;
+    uint32_t layout_flags;
+    float limit;
+};
+
 #ifdef __cplusplus
 }
 #endif
@@ -1069,6 +1086,7 @@ static_assert(sizeof(struct Hix2Ds41IndexerScoreI8CrowsArgs) == 104, "Hix2Ds41In
 static_assert(sizeof(struct Hix2Ds41SparseMlaMqaI8Args) == 128, "Hix2Ds41SparseMlaMqaI8Args size");
 static_assert(sizeof(struct Hix2Ds41ClampedSwigluFwhtCtaArgs) == 104, "Hix2Ds41ClampedSwigluFwhtCtaArgs size");
 static_assert(sizeof(struct Hix2Ds41RmsNormFwhtRouterArgs) == 104, "Hix2Ds41RmsNormFwhtRouterArgs size");
+static_assert(sizeof(struct Hix2Mxfp8W13SwigluArgs) == 80, "Hix2Mxfp8W13SwigluArgs size");
 #endif
 
 #endif /* HIX2_DEEPSEEK41_ABI_H */

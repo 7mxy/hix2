@@ -943,7 +943,7 @@ pub const Ds41Kernels = struct {
                 out.trellis_moe_nax_bm16_bn64 = try device.getKernel(tm_mod, "hix2_ds41_trellismx_moe_nax_bm16_bn64");
                 out.trellis_moe_nax_bm64_bn128 = try device.getKernel(tm_mod, "hix2_ds41_trellismx_moe_nax_bm64_bn128");
                 out.trellis_moe_nax_bm64_bk128 = try device.getKernel(tm_mod, "hix2_ds41_trellismx_moe_nax_bm64_bk128");
-                out.trellis_moe_nax_bm64_bk128_chunked = try device.getKernel(tm_mod, "hix2_ds41_trellismx_moe_nax_bm64_bk128_chunked");
+                out.trellis_moe_nax_bm64_bk128_chunked = try device.getKernel(tm_mod, "hix2_ds41_trellismx_moe_nax_bm64_bk128_u32_chunked");
             }
             return out;
         }
@@ -6233,7 +6233,19 @@ pub const Runner = struct {
                     const sw1 = sh_w1.?;
                     const sw3 = sh_w3.?;
                     const sw2 = lay.shared_w2.?;
-                    if (mtl != null and rk.w.quant_mode == .hi2_v6 and m_tokens == 1 and !lay.shared_w13_has_cb3 and lay.shared_w13_descs_va != 0) {
+                    if (self.is_metal and rk.mk_opt != null and sw1 == .mxfp8 and sw3 == .mxfp8 and
+                        sw1.mxfp8.scale_mode == abi.HIX2_MXFP_SCALE_UE8M0_32 and sw3.mxfp8.scale_mode == abi.HIX2_MXFP_SCALE_UE8M0_32 and
+                        mtp_mod.canUseMxfp8W13Swiglu(&rk.mk_opt.?, sw1.mxfp8.toMtpMat(false), sw3.mxfp8.toMtpMat(false), m_tokens, rk.norm_out_va))
+                    {
+                        const mk_p = &rk.mk_opt.?;
+                        const m1w = sw1.mxfp8.toMtpMat(false);
+                        const m3w = sw3.mxfp8.toMtpMat(false);
+                        const sw_k = if (m_tokens == 1) mk_p.mxfp8_w13_swiglu_m8_w1.? else mk_p.mxfp8_w13_swiglu_m8.?;
+                        const sw_gx: u32 = if (m_tokens == 1) sh_inter_loc else (sh_inter_loc + 3) / 4;
+                        const sw_bx: u32 = if (m_tokens == 1) 32 else 128;
+                        try self.sub(rk, sw_k, .{ sw_gx, 1, 1 }, .{ sw_bx, 1, 1 }, mtp_mod.buildMxfp8W13SwigluArgs(m1w, m3w, rk.norm_out_va, m_tokens, rk.gate_buf_va, mc.swiglu_limit));
+                        try self.submitMat(rk, sw2, rk.gate_buf_va, rk.x_i8_alt_va, rk.x_sc_alt_va, m_tokens, rk.shared_out_va);
+                    } else if (mtl != null and rk.w.quant_mode == .hi2_v6 and m_tokens == 1 and !lay.shared_w13_has_cb3 and lay.shared_w13_descs_va != 0) {
                         const sh_args = abi.Hix2V5GemvA8Args{
                             .x_i8_va = rk.x_i8_va,
                             .x_sc_va = rk.x_sc_va,

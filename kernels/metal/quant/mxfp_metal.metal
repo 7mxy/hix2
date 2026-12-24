@@ -908,6 +908,88 @@ kernel void hix2_mxfp8_w8a16_gemm_64x64(
 #endif
 }
 
+#if HIX2_MXFP_HAS_NAX
+template <uint32_t BM, uint32_t BN>
+union MxfpNaxTile64 {
+    struct {
+        half a[BM][64u];
+        half b[BN][64u];
+    } ab;
+    float c[BM][BN];
+};
+
+static inline void mxfp8_dequant_32_to_tg(
+    device const uint4* b_q4,
+    device const uint8_t* b_q8,
+    device const uint8_t* b_sc8,
+    device const uint16_t* b_sc16,
+    uint32_t n_rows,
+    uint32_t k_cols,
+    uint32_t gs,
+    uint32_t groups,
+    uint32_t chunks,
+    uint32_t scale_mode,
+    bool k_major,
+    bool scale_2d32,
+    uint32_t n_sc_stride,
+    uint32_t gn,
+    uint32_t k_abs,
+    threadgroup half* dst) {
+    if (gn >= n_rows || k_abs >= k_cols) {
+        for (uint32_t k = 0u; k < 32u; k += 2u) {
+            *reinterpret_cast<threadgroup half2*>(dst + k) = half2(0.0f);
+        }
+        return;
+    }
+    const uint32_t gn_sc = scale_2d32 ? (gn >> 5) : gn;
+    const uint32_t g0 = k_abs / gs;
+    const uint64_t sidx0 = k_major ? (uint64_t(g0) * n_sc_stride + gn_sc) : (uint64_t(gn_sc) * groups + g0);
+    const uint32_t sraw0 = (scale_mode == HIX2_MXFP_SCALE_F16_GRP) ? uint32_t(b_sc16[sidx0]) : uint32_t(b_sc8[sidx0]);
+    const float sc0 = mxfp_scale_w8a16_f32(scale_mode, sraw0);
+    const bool aligned_gs = (gs >= 32u) && ((k_abs % gs) == 0u);
+    const bool full_32 = ((k_abs + 31u) < k_cols);
+
+    if (!k_major && aligned_gs && full_32) {
+        const float2 sv = float2(sc0, sc0);
+        const uint32_t c0 = k_abs >> 4;
+        const uint4 q0 = b_q4[uint64_t(gn) * chunks + c0 + 0u];
+        const uint4 q1 = b_q4[uint64_t(gn) * chunks + c0 + 1u];
+        const uint32_t bw[8] = { q0.x, q0.y, q0.z, q0.w, q1.x, q1.y, q1.z, q1.w };
+        for (int w = 0; w < 8; ++w) {
+            uint32_t h01, h23;
+            mxfp8_e4m3x4_to_raw_h2(bw[w], h01, h23);
+            *reinterpret_cast<threadgroup half2*>(dst + w * 4 + 0) = half2(float2(as_type<half2>(h01)) * sv);
+            *reinterpret_cast<threadgroup half2*>(dst + w * 4 + 2) = half2(float2(as_type<half2>(h23)) * sv);
+        }
+        return;
+    }
+
+    for (uint32_t k = 0u; k < 32u; k += 2u) {
+        const uint32_t kk = k_abs + k;
+        float v0 = 0.0f;
+        float v1 = 0.0f;
+        if (kk < k_cols) {
+            const uint32_t gk = kk / gs;
+            const uint64_t si = k_major ? (uint64_t(gk) * n_sc_stride + gn_sc) : (uint64_t(gn_sc) * groups + gk);
+            const uint32_t sr = (scale_mode == HIX2_MXFP_SCALE_F16_GRP) ? uint32_t(b_sc16[si]) : uint32_t(b_sc8[si]);
+            const float sc = mxfp_scale_w8a16_f32(scale_mode, sr);
+            const uint64_t qi = k_major ? (uint64_t(kk) * n_rows + gn) : (uint64_t(gn) * k_cols + kk);
+            v0 = mxfp_e4m3_to_f32(b_q8[qi]) * sc;
+        }
+        if ((kk + 1u) < k_cols) {
+            const uint32_t gk = (kk + 1u) / gs;
+            const uint64_t si = k_major ? (uint64_t(gk) * n_sc_stride + gn_sc) : (uint64_t(gn_sc) * groups + gk);
+            const uint32_t sr = (scale_mode == HIX2_MXFP_SCALE_F16_GRP) ? uint32_t(b_sc16[si]) : uint32_t(b_sc8[si]);
+            const float sc = mxfp_scale_w8a16_f32(scale_mode, sr);
+            const uint64_t qi = k_major ? (uint64_t(kk + 1u) * n_rows + gn) : (uint64_t(gn) * k_cols + kk + 1u);
+            v1 = mxfp_e4m3_to_f32(b_q8[qi]) * sc;
+        }
+        *reinterpret_cast<threadgroup half2*>(dst + k) = half2(float2(v0, v1));
+    }
+}
+
+#endif
+
 // Grid: (ceil(N/64), ceil(M/16), 1), Block: (128, 1, 1)
 kernel void hix2_mxfp8_w8a16_gemm_16x64(
     constant Hix2Mxfp8GemmArgs& a [[buffer(0)]],
@@ -1767,6 +1849,217 @@ kernel void hix2_mxfp8_w8a16_gemv_m8_w1(
     mxfp8_w8a16_gemv_m8_row(a, lid.x & 31u, gid.x);
 }
 
+// 16-lane sub-warp m=2..8 GEMV (8 rows/TG, 2 rows/wave) for medium-K shapes (K=1280/2304).
+// Grid: (ceil(n_rows/8), 1, 1), Block: (128, 1, 1)
+kernel void hix2_mxfp8_w8a16_gemv_m8_16t(
+    constant Hix2Mxfp8GemmArgs& a [[buffer(0)]],
+    uint3 gid [[threadgroup_position_in_grid]],
+    uint3 lid [[thread_position_in_threadgroup]]) {
+    const uint32_t m_lim = min(a.m_tokens, 8u);
+    const uint32_t sub = lid.x >> 4;
+    const uint32_t k_lane = lid.x & 15u;
+    const uint32_t n = gid.x * 8u + sub;
+    if (n >= a.n_rows || m_lim == 0u) return;
+
+    const uint32_t K = a.k_cols;
+    const uint32_t gs = a.group_size;
+    const uint32_t groups = K / gs;
+    const bool k_major = (a.layout_flags & HIX2_MXFP_LAYOUT_N_MAJOR) == 0u;
+    const bool scale_2d32 = (a.layout_flags & HIX2_MXFP_LAYOUT_SCALE_2D32) != 0u;
+    const uint32_t n_sc = scale_2d32 ? (n >> 5) : n;
+    const uint32_t n_sc_stride = scale_2d32 ? ((a.n_rows + 31u) >> 5) : a.n_rows;
+
+    device const uint16_t* a16 = reinterpret_cast<device const uint16_t*>(a.a_va);
+    device const uint8_t* b_q = reinterpret_cast<device const uint8_t*>(a.b_q_va);
+    device const uint8_t* b_sc8 = reinterpret_cast<device const uint8_t*>(a.b_scale_va);
+    device const uint16_t* b_sc16 = reinterpret_cast<device const uint16_t*>(a.b_scale_va);
+    float acc[8] = { 0.0f, 0.0f, 0.0f, 0.0f, 0.0f, 0.0f, 0.0f, 0.0f };
+
+    const bool fast_nm32 = !k_major && (gs == 32u) && ((K & 31u) == 0u) &&
+        ((reinterpret_cast<uint64_t>(a.b_q_va) & 15ull) == 0ull) &&
+        ((reinterpret_cast<uint64_t>(a.a_va) & 15ull) == 0ull);
+    if (fast_nm32) {
+        device const uint4* b_q4 = reinterpret_cast<device const uint4*>(b_q + uint64_t(n) * K);
+        for (uint32_t g = k_lane; g < groups; g += 16u) {
+            const uint4 bw0 = b_q4[g * 2u + 0u];
+            const uint4 bw1 = b_q4[g * 2u + 1u];
+            const uint64_t sidx = uint64_t(n_sc) * groups + g;
+            const uint32_t sraw = (a.scale_mode == HIX2_MXFP_SCALE_F16_GRP) ? uint32_t(b_sc16[sidx]) : uint32_t(b_sc8[sidx]);
+            const float w_scale = mxfp_scale_w8a16_f32(a.scale_mode, sraw);
+            uint32_t bh0, bh1, bh2, bh3, bh4, bh5, bh6, bh7, bh8, bh9, bha, bhb, bhc, bhd, bhe, bhf;
+            mxfp8_e4m3x4_to_raw_h2(bw0.x, bh0, bh1);
+            mxfp8_e4m3x4_to_raw_h2(bw0.y, bh2, bh3);
+            mxfp8_e4m3x4_to_raw_h2(bw0.z, bh4, bh5);
+            mxfp8_e4m3x4_to_raw_h2(bw0.w, bh6, bh7);
+            mxfp8_e4m3x4_to_raw_h2(bw1.x, bh8, bh9);
+            mxfp8_e4m3x4_to_raw_h2(bw1.y, bha, bhb);
+            mxfp8_e4m3x4_to_raw_h2(bw1.z, bhc, bhd);
+            mxfp8_e4m3x4_to_raw_h2(bw1.w, bhe, bhf);
+            const uint32_t k_off = g * 32u;
+            for (uint32_t m = 0u; m < m_lim; ++m) {
+                device const uint4* ar4 = reinterpret_cast<device const uint4*>(a16 + uint64_t(m) * K + k_off);
+                const uint4 a0 = ar4[0], a1 = ar4[1], a2 = ar4[2], a3 = ar4[3];
+                float cdot = 0.0f;
+                cdot = hix2_dot2_u32(bh0, a0.x, cdot); cdot = hix2_dot2_u32(bh1, a0.y, cdot);
+                cdot = hix2_dot2_u32(bh2, a0.z, cdot); cdot = hix2_dot2_u32(bh3, a0.w, cdot);
+                cdot = hix2_dot2_u32(bh4, a1.x, cdot); cdot = hix2_dot2_u32(bh5, a1.y, cdot);
+                cdot = hix2_dot2_u32(bh6, a1.z, cdot); cdot = hix2_dot2_u32(bh7, a1.w, cdot);
+                cdot = hix2_dot2_u32(bh8, a2.x, cdot); cdot = hix2_dot2_u32(bh9, a2.y, cdot);
+                cdot = hix2_dot2_u32(bha, a2.z, cdot); cdot = hix2_dot2_u32(bhb, a2.w, cdot);
+                cdot = hix2_dot2_u32(bhc, a3.x, cdot); cdot = hix2_dot2_u32(bhd, a3.y, cdot);
+                cdot = hix2_dot2_u32(bhe, a3.z, cdot); cdot = hix2_dot2_u32(bhf, a3.w, cdot);
+                acc[m] = fma(cdot, w_scale, acc[m]);
+            }
+        }
+    } else {
+        for (uint32_t k = k_lane; k < K; k += 16u) {
+            const uint32_t g = k / gs;
+            const uint64_t sidx = k_major ? (uint64_t(g) * n_sc_stride + n_sc) : (uint64_t(n_sc) * groups + g);
+            const uint32_t sraw = (a.scale_mode == HIX2_MXFP_SCALE_F16_GRP) ? uint32_t(b_sc16[sidx]) : uint32_t(b_sc8[sidx]);
+            const float w_scale = mxfp_scale_to_f32(a.scale_mode, sraw);
+            const uint64_t qidx = k_major ? (uint64_t(k) * a.n_rows + n) : (uint64_t(n) * K + k);
+            const float wv = mxfp_e4m3_to_f32(b_q[qidx]) * w_scale;
+            for (uint32_t m = 0u; m < m_lim; ++m) acc[m] = fma(hix2_h_bits2f(a16[uint64_t(m) * K + k]), wv, acc[m]);
+        }
+    }
+
+    for (uint32_t m = 0u; m < m_lim; ++m) {
+        float s = acc[m];
+        s += simd_shuffle_xor(s, ushort(1));
+        s += simd_shuffle_xor(s, ushort(2));
+        s += simd_shuffle_xor(s, ushort(4));
+        s += simd_shuffle_xor(s, ushort(8));
+        if (k_lane == 0u) {
+            const uint64_t oidx = uint64_t(m) * a.ldc + n;
+            if (a.out_f32 != 0u) reinterpret_cast<device float*>(a.c_va)[oidx] = s;
+            else reinterpret_cast<device uint16_t*>(a.c_va)[oidx] = hix2_f2h_bits(s);
+        }
+    }
+}
+
+static inline void mxfp8_w13_swiglu_m8_row(
+    constant Hix2Mxfp8W13SwigluArgs& a,
+    uint32_t lane,
+    uint32_t n) {
+    const uint32_t m_lim = min(a.m_tokens, 8u);
+    if (n >= a.n_rows || m_lim == 0u) return;
+
+    const uint32_t K = a.k_cols;
+    const uint32_t gs = a.group_size;
+    const uint32_t groups = K / gs;
+    const bool k_major = (a.layout_flags & HIX2_MXFP_LAYOUT_N_MAJOR) == 0u;
+    const bool scale_2d32 = (a.layout_flags & HIX2_MXFP_LAYOUT_SCALE_2D32) != 0u;
+    const uint32_t n_sc = scale_2d32 ? (n >> 5) : n;
+    const uint32_t n_sc_stride = scale_2d32 ? ((a.n_rows + 31u) >> 5) : a.n_rows;
+
+    device const uint16_t* a16 = reinterpret_cast<device const uint16_t*>(a.a_va);
+    device const uint8_t* w1_q = reinterpret_cast<device const uint8_t*>(a.w1_q_va);
+    device const uint8_t* w3_q = reinterpret_cast<device const uint8_t*>(a.w3_q_va);
+    device const uint8_t* w1_sc8 = reinterpret_cast<device const uint8_t*>(a.w1_scale_va);
+    device const uint16_t* w1_sc16 = reinterpret_cast<device const uint16_t*>(a.w1_scale_va);
+    device const uint8_t* w3_sc8 = reinterpret_cast<device const uint8_t*>(a.w3_scale_va);
+    device const uint16_t* w3_sc16 = reinterpret_cast<device const uint16_t*>(a.w3_scale_va);
+
+    float acc1[8] = { 0.0f, 0.0f, 0.0f, 0.0f, 0.0f, 0.0f, 0.0f, 0.0f };
+    float acc3[8] = { 0.0f, 0.0f, 0.0f, 0.0f, 0.0f, 0.0f, 0.0f, 0.0f };
+    const bool fast_nm32 = !k_major && (gs == 32u) && ((K & 31u) == 0u) &&
+        ((reinterpret_cast<uint64_t>(a.w1_q_va) & 15ull) == 0ull) &&
+        ((reinterpret_cast<uint64_t>(a.w3_q_va) & 15ull) == 0ull) &&
+        ((reinterpret_cast<uint64_t>(a.a_va) & 15ull) == 0ull);
+
+    if (fast_nm32) {
+        device const uint4* b1_q4 = reinterpret_cast<device const uint4*>(w1_q + uint64_t(n) * K);
+        device const uint4* b3_q4 = reinterpret_cast<device const uint4*>(w3_q + uint64_t(n) * K);
+        for (uint32_t g = lane; g < groups; g += 32u) {
+            const uint4 bw1_0 = b1_q4[g * 2u + 0u], bw1_1 = b1_q4[g * 2u + 1u];
+            const uint4 bw3_0 = b3_q4[g * 2u + 0u], bw3_1 = b3_q4[g * 2u + 1u];
+            const uint64_t sidx = uint64_t(n_sc) * groups + g;
+            const uint32_t sr1 = (a.scale_mode == HIX2_MXFP_SCALE_F16_GRP) ? uint32_t(w1_sc16[sidx]) : uint32_t(w1_sc8[sidx]);
+            const uint32_t sr3 = (a.scale_mode == HIX2_MXFP_SCALE_F16_GRP) ? uint32_t(w3_sc16[sidx]) : uint32_t(w3_sc8[sidx]);
+            const float ws1 = mxfp_scale_w8a16_f32(a.scale_mode, sr1);
+            const float ws3 = mxfp_scale_w8a16_f32(a.scale_mode, sr3);
+            uint32_t h1_0, h1_1, h1_2, h1_3, h1_4, h1_5, h1_6, h1_7, h1_8, h1_9, h1_a, h1_b, h1_c, h1_d, h1_e, h1_f;
+            uint32_t h3_0, h3_1, h3_2, h3_3, h3_4, h3_5, h3_6, h3_7, h3_8, h3_9, h3_a, h3_b, h3_c, h3_d, h3_e, h3_f;
+            mxfp8_e4m3x4_to_raw_h2(bw1_0.x, h1_0, h1_1); mxfp8_e4m3x4_to_raw_h2(bw1_0.y, h1_2, h1_3);
+            mxfp8_e4m3x4_to_raw_h2(bw1_0.z, h1_4, h1_5); mxfp8_e4m3x4_to_raw_h2(bw1_0.w, h1_6, h1_7);
+            mxfp8_e4m3x4_to_raw_h2(bw1_1.x, h1_8, h1_9); mxfp8_e4m3x4_to_raw_h2(bw1_1.y, h1_a, h1_b);
+            mxfp8_e4m3x4_to_raw_h2(bw1_1.z, h1_c, h1_d); mxfp8_e4m3x4_to_raw_h2(bw1_1.w, h1_e, h1_f);
+            mxfp8_e4m3x4_to_raw_h2(bw3_0.x, h3_0, h3_1); mxfp8_e4m3x4_to_raw_h2(bw3_0.y, h3_2, h3_3);
+            mxfp8_e4m3x4_to_raw_h2(bw3_0.z, h3_4, h3_5); mxfp8_e4m3x4_to_raw_h2(bw3_0.w, h3_6, h3_7);
+            mxfp8_e4m3x4_to_raw_h2(bw3_1.x, h3_8, h3_9); mxfp8_e4m3x4_to_raw_h2(bw3_1.y, h3_a, h3_b);
+            mxfp8_e4m3x4_to_raw_h2(bw3_1.z, h3_c, h3_d); mxfp8_e4m3x4_to_raw_h2(bw3_1.w, h3_e, h3_f);
+            const uint32_t k_off = g * 32u;
+            for (uint32_t m = 0u; m < m_lim; ++m) {
+                device const uint4* ar4 = reinterpret_cast<device const uint4*>(a16 + uint64_t(m) * K + k_off);
+                const uint4 a0 = ar4[0], a1 = ar4[1], a2 = ar4[2], a3 = ar4[3];
+                float c1 = 0.0f, c3 = 0.0f;
+                c1 = hix2_dot2_u32(h1_0, a0.x, c1); c3 = hix2_dot2_u32(h3_0, a0.x, c3);
+                c1 = hix2_dot2_u32(h1_1, a0.y, c1); c3 = hix2_dot2_u32(h3_1, a0.y, c3);
+                c1 = hix2_dot2_u32(h1_2, a0.z, c1); c3 = hix2_dot2_u32(h3_2, a0.z, c3);
+                c1 = hix2_dot2_u32(h1_3, a0.w, c1); c3 = hix2_dot2_u32(h3_3, a0.w, c3);
+                c1 = hix2_dot2_u32(h1_4, a1.x, c1); c3 = hix2_dot2_u32(h3_4, a1.x, c3);
+                c1 = hix2_dot2_u32(h1_5, a1.y, c1); c3 = hix2_dot2_u32(h3_5, a1.y, c3);
+                c1 = hix2_dot2_u32(h1_6, a1.z, c1); c3 = hix2_dot2_u32(h3_6, a1.z, c3);
+                c1 = hix2_dot2_u32(h1_7, a1.w, c1); c3 = hix2_dot2_u32(h3_7, a1.w, c3);
+                c1 = hix2_dot2_u32(h1_8, a2.x, c1); c3 = hix2_dot2_u32(h3_8, a2.x, c3);
+                c1 = hix2_dot2_u32(h1_9, a2.y, c1); c3 = hix2_dot2_u32(h3_9, a2.y, c3);
+                c1 = hix2_dot2_u32(h1_a, a2.z, c1); c3 = hix2_dot2_u32(h3_a, a2.z, c3);
+                c1 = hix2_dot2_u32(h1_b, a2.w, c1); c3 = hix2_dot2_u32(h3_b, a2.w, c3);
+                c1 = hix2_dot2_u32(h1_c, a3.x, c1); c3 = hix2_dot2_u32(h3_c, a3.x, c3);
+                c1 = hix2_dot2_u32(h1_d, a3.y, c1); c3 = hix2_dot2_u32(h3_d, a3.y, c3);
+                c1 = hix2_dot2_u32(h1_e, a3.z, c1); c3 = hix2_dot2_u32(h3_e, a3.z, c3);
+                c1 = hix2_dot2_u32(h1_f, a3.w, c1); c3 = hix2_dot2_u32(h3_f, a3.w, c3);
+                acc1[m] = fma(c1, ws1, acc1[m]);
+                acc3[m] = fma(c3, ws3, acc3[m]);
+            }
+        }
+    } else {
+        for (uint32_t k = lane; k < K; k += 32u) {
+            const uint32_t g = k / gs;
+            const uint64_t sidx = k_major ? (uint64_t(g) * n_sc_stride + n_sc) : (uint64_t(n_sc) * groups + g);
+            const uint32_t sr1 = (a.scale_mode == HIX2_MXFP_SCALE_F16_GRP) ? uint32_t(w1_sc16[sidx]) : uint32_t(w1_sc8[sidx]);
+            const uint32_t sr3 = (a.scale_mode == HIX2_MXFP_SCALE_F16_GRP) ? uint32_t(w3_sc16[sidx]) : uint32_t(w3_sc8[sidx]);
+            const uint64_t qidx = k_major ? (uint64_t(k) * a.n_rows + n) : (uint64_t(n) * K + k);
+            const float w1v = mxfp_e4m3_to_f32(w1_q[qidx]) * mxfp_scale_to_f32(a.scale_mode, sr1);
+            const float w3v = mxfp_e4m3_to_f32(w3_q[qidx]) * mxfp_scale_to_f32(a.scale_mode, sr3);
+            for (uint32_t m = 0u; m < m_lim; ++m) {
+                const float av = hix2_h_bits2f(a16[uint64_t(m) * K + k]);
+                acc1[m] = fma(av, w1v, acc1[m]);
+                acc3[m] = fma(av, w3v, acc3[m]);
+            }
+        }
+    }
+
+    for (uint32_t m = 0u; m < m_lim; ++m) {
+        float g_v = simd_sum(acc1[m]);
+        float u_v = simd_sum(acc3[m]);
+        if (lane == 0u) {
+            // Round intermediates to f16 to match separate w1/w3 + clamped_swiglu numerically.
+            float g = hix2_h_bits2f(hix2_f2h_bits(g_v));
+            float u = hix2_h_bits2f(hix2_f2h_bits(u_v));
+            if (a.limit > 0.0f) {
+                g = min(g, a.limit);
+                u = clamp(u, -a.limit, a.limit);
+            }
+            reinterpret_cast<device uint16_t*>(a.c_va)[uint64_t(m) * a.ldc + n] = hix2_f2h_bits(hix2_silu_f32(g) * u);
+        }
+    }
+}
+
+kernel void hix2_mxfp8_w13_swiglu_m8(
+    constant Hix2Mxfp8W13SwigluArgs& a [[buffer(0)]],
+    uint3 gid [[threadgroup_position_in_grid]],
+    uint3 lid [[thread_position_in_threadgroup]]) {
+    mxfp8_w13_swiglu_m8_row(a, lid.x & 31u, gid.x * 4u + (lid.x >> 5));
+}
+
+kernel void hix2_mxfp8_w13_swiglu_m8_w1(
+    constant Hix2Mxfp8W13SwigluArgs& a [[buffer(0)]],
+    uint3 gid [[threadgroup_position_in_grid]],
+    uint3 lid [[thread_position_in_threadgroup]]) {
+    mxfp8_w13_swiglu_m8_row(a, lid.x & 31u, gid.x);
+}
+
 // Reads MXFP4 weights ONCE across m_tokens <= 8. Grid: (ceil(n_rows/4), 1, 1), Block: (128, 1, 1).
 kernel void hix2_mxfp4_gemv_f16_m8(
     constant Hix2Mxfp4GemmArgs& a [[buffer(0)]],
@@ -1975,14 +2268,14 @@ kernel void hix2_mxfp8_wo_a_gemm(
     device uint16_t* c16 = reinterpret_cast<device uint16_t*>(a.c_va) + g * a.group_n;
 
 #if HIX2_MXFP_HAS_NAX
-    threadgroup MxfpNaxTile<64u, 64u> s_mem;
-    constexpr uint32_t BK = 32u;
+    threadgroup MxfpNaxTile64<64u, 64u> s_mem;
+    constexpr uint32_t BK = 64u;
     constexpr auto mm_desc = matmul2d_descriptor(
-        64, 64, 32, false, true, false,
+        64, 64, 64, false, true, false,
         matmul2d_descriptor::mode::multiply_accumulate);
     matmul2d<mm_desc, execution_simdgroups<4>> op;
-    tensor<threadgroup half, dextents<int32_t, 2>, tensor_inline> tA(&s_mem.ab.a[0][0], dextents<int32_t, 2>(32, 64));
-    tensor<threadgroup half, dextents<int32_t, 2>, tensor_inline> tB(&s_mem.ab.b[0][0], dextents<int32_t, 2>(32, 64));
+    tensor<threadgroup half, dextents<int32_t, 2>, tensor_inline> tA(&s_mem.ab.a[0][0], dextents<int32_t, 2>(64, 64));
+    tensor<threadgroup half, dextents<int32_t, 2>, tensor_inline> tB(&s_mem.ab.b[0][0], dextents<int32_t, 2>(64, 64));
     tensor<threadgroup float, dextents<int32_t, 2>, tensor_inline> tC(&s_mem.c[0][0], dextents<int32_t, 2>(64, 64));
     auto cT = op.template get_destination_cooperative_tensor<decltype(tA), decltype(tB), float>();
     #pragma unroll
@@ -1992,12 +2285,18 @@ kernel void hix2_mxfp8_wo_a_gemm(
 
     for (uint32_t k0 = 0u; k0 < K; k0 += BK) {
         for (uint32_t idx = tid; idx < (64u * BK) / 8u; idx += 128u) {
-            const uint32_t mr = idx >> 2;
-            const uint32_t kc = (idx & 3u) * 8u;
+            const uint32_t mr = idx >> 3;
+            const uint32_t kc = (idx & 7u) * 8u;
             const uint32_t gm = m0 + mr;
             uint4 av = uint4(0u);
-            if (gm < a.m_tokens && (k0 + kc) < K) {
+            if (gm < a.m_tokens && (k0 + kc + 7u) < K) {
                 av = *reinterpret_cast<device const uint4*>(a16 + uint64_t(gm) * a_stride + k0 + kc);
+            } else if (gm < a.m_tokens && (k0 + kc) < K) {
+                uint16_t tmp[8] = { 0, 0, 0, 0, 0, 0, 0, 0 };
+                for (uint32_t kk = 0u; kk < 8u && (k0 + kc + kk) < K; ++kk) {
+                    tmp[kk] = a16[uint64_t(gm) * a_stride + k0 + kc + kk];
+                }
+                av = *reinterpret_cast<const thread uint4*>(tmp);
             }
             *reinterpret_cast<threadgroup uint4*>(&s_mem.ab.a[mr][kc]) = av;
         }
@@ -2005,39 +2304,13 @@ kernel void hix2_mxfp8_wo_a_gemm(
         const uint32_t nr = tid >> 1;
         const uint32_t kh = tid & 1u;
         const uint32_t gn = n0 + nr;
-        const uint32_t kc_base = kh * 16u;
+        const uint32_t kc_base = kh * 32u;
         const uint32_t k_abs = k0 + kc_base;
-        if (gn < a.group_n && k_abs < K) {
-            const uint32_t gn_sc = scale_2d32 ? (gn >> 5) : gn;
-            const uint32_t g0 = k_abs >> 5;
-            const uint64_t sidx0 = k_major ? (uint64_t(g0) * n_sc_stride + gn_sc) : (uint64_t(gn_sc) * groups + g0);
-            const uint32_t sraw0 = (a.scale_mode == HIX2_MXFP_SCALE_F16_GRP) ? uint32_t(b_sc16[sidx0]) : uint32_t(b_sc8[sidx0]);
-            const float sc0 = mxfp_scale_w8a16_f32(a.scale_mode, sraw0);
-            uint32_t bw[4];
-            if (k_major) {
-                for (int w = 0; w < 4; ++w) {
-                    const uint64_t kb = k_abs + uint32_t(w) * 4u;
-                    bw[w] = uint32_t(b_q8[(kb + 0u) * a.group_n + gn]) |
-                            (uint32_t(b_q8[(kb + 1u) * a.group_n + gn]) << 8) |
-                            (uint32_t(b_q8[(kb + 2u) * a.group_n + gn]) << 16) |
-                            (uint32_t(b_q8[(kb + 3u) * a.group_n + gn]) << 24);
-                }
-            } else {
-                const uint4 qv = b_q4[uint64_t(gn) * chunks + (k_abs >> 4)];
-                bw[0] = qv.x; bw[1] = qv.y; bw[2] = qv.z; bw[3] = qv.w;
-            }
-            const float2 sv = float2(sc0, sc0);
-            for (int w = 0; w < 4; ++w) {
-                uint32_t h01, h23;
-                mxfp8_e4m3x4_to_raw_h2(bw[w], h01, h23);
-                *reinterpret_cast<threadgroup half2*>(&s_mem.ab.b[nr][kc_base + w * 4 + 0]) = half2(float2(as_type<half2>(h01)) * sv);
-                *reinterpret_cast<threadgroup half2*>(&s_mem.ab.b[nr][kc_base + w * 4 + 2]) = half2(float2(as_type<half2>(h23)) * sv);
-            }
-        } else {
-            for (uint32_t k = 0u; k < 16u; k += 2u) {
-                *reinterpret_cast<threadgroup half2*>(&s_mem.ab.b[nr][kc_base + k]) = half2(0.0f);
-            }
-        }
+        mxfp8_dequant_32_to_tg(
+            b_q4, b_q8, b_sc8, b_sc16,
+            a.group_n, K, gs, groups, chunks, a.scale_mode, k_major, scale_2d32, n_sc_stride,
+            gn, k_abs, &s_mem.ab.b[nr][kc_base]);
+
         threadgroup_barrier(mem_flags::mem_threadgroup);
         op.run(tA, tB, cT);
         threadgroup_barrier(mem_flags::mem_threadgroup);

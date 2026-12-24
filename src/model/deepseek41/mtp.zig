@@ -947,6 +947,9 @@ pub const MtpKernels = struct {
     mxfp8_gemv_fast_w1: ?hal.KernelDesc,
     mxfp8_gemv_m8: ?hal.KernelDesc,
     mxfp8_gemv_m8_w1: ?hal.KernelDesc,
+    mxfp8_gemv_m8_16t: ?hal.KernelDesc = null,
+    mxfp8_w13_swiglu_m8: ?hal.KernelDesc = null,
+    mxfp8_w13_swiglu_m8_w1: ?hal.KernelDesc = null,
     mxfp8_gemm: hal.KernelDesc,
     mxfp8_gemm_64: ?hal.KernelDesc,
     mxfp8_gemm_64x128: ?hal.KernelDesc = null,
@@ -980,6 +983,9 @@ pub const MtpKernels = struct {
             .mxfp8_gemv_fast_w1 = device.getKernel(mxfp_mod, "hix2_mxfp8_w8a16_gemv_fast_w1") catch null,
             .mxfp8_gemv_m8 = device.getKernel(mxfp_mod, "hix2_mxfp8_w8a16_gemv_m8") catch null,
             .mxfp8_gemv_m8_w1 = device.getKernel(mxfp_mod, "hix2_mxfp8_w8a16_gemv_m8_w1") catch null,
+            .mxfp8_gemv_m8_16t = device.getKernel(mxfp_mod, "hix2_mxfp8_w8a16_gemv_m8_16t") catch null,
+            .mxfp8_w13_swiglu_m8 = device.getKernel(mxfp_mod, "hix2_mxfp8_w13_swiglu_m8") catch null,
+            .mxfp8_w13_swiglu_m8_w1 = device.getKernel(mxfp_mod, "hix2_mxfp8_w13_swiglu_m8_w1") catch null,
             .mxfp8_gemm = try device.getKernel(mxfp_mod, "hix2_mxfp8_w8a16_gemm"),
             .mxfp8_gemm_64 = device.getKernel(mxfp_mod, "hix2_mxfp8_w8a16_gemm_64x64") catch null,
             .mxfp8_gemm_64x128 = device.getKernel(mxfp_mod, "hix2_mxfp8_w8a16_gemm_64x128") catch null,
@@ -1102,6 +1108,8 @@ pub fn launchMxfpMatmul(
         try device.submitKernelEx(q, mk.mxfp8_gemv_fast_w1.?, .{ (mat.n_rows + 1) / 2, 1, 1 }, .{ 32, 1, 1 }, 0, std.mem.asBytes(&args), null, .{ .flush_doorbell = false });
     } else if (m_tokens == 1 and mk.mxfp8_gemv_fast != null and aligned_nm32) {
         try device.submitKernelEx(q, mk.mxfp8_gemv_fast.?, .{ (mat.n_rows + 7) / 8, 1, 1 }, .{ 128, 1, 1 }, 0, std.mem.asBytes(&args), null, .{ .flush_doorbell = false });
+    } else if (m_tokens > 1 and m_tokens <= 8 and mk.mxfp8_gemv_m8_16t != null and aligned_nm32 and mat.n_rows >= 8192 and mat.k_cols >= 512 and mat.k_cols <= 1536) {
+        try device.submitKernelEx(q, mk.mxfp8_gemv_m8_16t.?, .{ (mat.n_rows + 7) / 8, 1, 1 }, .{ 128, 1, 1 }, 0, std.mem.asBytes(&args), null, .{ .flush_doorbell = false });
     } else if (m_tokens > 1 and m_tokens <= 8 and mk.mxfp8_gemv_m8_w1 != null and aligned_nm32 and mat.n_rows <= 8192) {
         try device.submitKernelEx(q, mk.mxfp8_gemv_m8_w1.?, .{ mat.n_rows, 1, 1 }, .{ 32, 1, 1 }, 0, std.mem.asBytes(&args), null, .{ .flush_doorbell = false });
     } else if (m_tokens > 1 and m_tokens <= 8 and mk.mxfp8_gemv_m8 != null) {
@@ -1167,6 +1175,51 @@ pub fn launchMxfp8Matmul(
     out_va: u64,
 ) !void {
     return launchMxfpMatmul(device, q, mk, mat, mat.is_mxfp4, a_va, m_tokens, out_va);
+}
+
+pub fn canUseMxfp8W13Swiglu(
+    mk: *const MtpKernels,
+    w1: Mxfp8MatrixGpu,
+    w3: Mxfp8MatrixGpu,
+    m_tokens: u32,
+    a_va: u64,
+) bool {
+    if (m_tokens == 0 or m_tokens > 8) return false;
+    if (w1.is_mxfp4 or w3.is_mxfp4) return false;
+    if (w1.n_rows != w3.n_rows or w1.k_cols != w3.k_cols) return false;
+    if (w1.group_size != 32 or w3.group_size != 32 or (w1.k_cols & 31) != 0) return false;
+    if (w1.scale_2d32 != w3.scale_2d32) return false;
+    if ((a_va & 15) != 0 or (w1.q_va & 15) != 0 or (w3.q_va & 15) != 0) return false;
+    if (m_tokens == 1) return mk.mxfp8_w13_swiglu_m8_w1 != null;
+    return mk.mxfp8_w13_swiglu_m8 != null;
+}
+
+pub fn buildMxfp8W13SwigluArgs(
+    w1: Mxfp8MatrixGpu,
+    w3: Mxfp8MatrixGpu,
+    a_va: u64,
+    m_tokens: u32,
+    out_va: u64,
+    limit: f32,
+) abi.Hix2Mxfp8W13SwigluArgs {
+    const lflags: u32 = abi.HIX2_MXFP_LAYOUT_N_MAJOR |
+        (if (w1.scale_2d32) abi.HIX2_MXFP_LAYOUT_SCALE_2D32 else 0);
+    return .{
+        .a_va = a_va,
+        .w1_q_va = w1.q_va,
+        .w1_scale_va = w1.sc_va,
+        .w3_q_va = w3.q_va,
+        .w3_scale_va = w3.sc_va,
+        .c_va = out_va,
+        .m_tokens = m_tokens,
+        .n_rows = w1.n_rows,
+        .k_cols = w1.k_cols,
+        .ldc = w1.n_rows,
+        .group_size = w1.group_size,
+        .scale_mode = abi.HIX2_MXFP_SCALE_UE8M0_32,
+        .layout_flags = lflags,
+        .limit = limit,
+    };
 }
 
 pub const MtpDraftOutput = struct {
@@ -2142,19 +2195,26 @@ pub const MtpRuntime = struct {
         // Shared expert computed on rank 0 only so AllReduce adds shared exactly once.
         if (rv.mw.ep_rank == 0) {
             const sh_inter = st_w.shared_w1.n_rows;
-            try launchMxfp8Matmul(self.device, rv.q, rv.mk, st_w.shared_w1, rv.norm_out_va, b, rv.gate_buf_va);
-            try launchMxfp8Matmul(self.device, rv.q, rv.mk, st_w.shared_w3, rv.norm_out_va, b, rv.up_buf_va);
-            try rv.sub(self.device, rv.bk.clamped_swiglu, .{ (b * sh_inter + 255) / 256, 1, 1 }, .{ 256, 1, 1 }, abi.Hix2Ds41ClampedSwigluArgs{
-                .gate_va = rv.gate_buf_va,
-                .up_va = rv.up_buf_va,
-                .out_va = rv.gate_buf_va,
-                .n_rows = b,
-                .inter_dim = sh_inter,
-                .in_stride = sh_inter,
-                .out_stride = sh_inter,
-                .limit = self.mc.swiglu_limit,
-                .pad0 = 0,
-            });
+            if (canUseMxfp8W13Swiglu(rv.mk, st_w.shared_w1, st_w.shared_w3, b, rv.norm_out_va)) {
+                const sw_k = if (b == 1) rv.mk.mxfp8_w13_swiglu_m8_w1.? else rv.mk.mxfp8_w13_swiglu_m8.?;
+                const sw_gx: u32 = if (b == 1) sh_inter else (sh_inter + 3) / 4;
+                const sw_bx: u32 = if (b == 1) 32 else 128;
+                try rv.sub(self.device, sw_k, .{ sw_gx, 1, 1 }, .{ sw_bx, 1, 1 }, buildMxfp8W13SwigluArgs(st_w.shared_w1, st_w.shared_w3, rv.norm_out_va, b, rv.gate_buf_va, self.mc.swiglu_limit));
+            } else {
+                try launchMxfp8Matmul(self.device, rv.q, rv.mk, st_w.shared_w1, rv.norm_out_va, b, rv.gate_buf_va);
+                try launchMxfp8Matmul(self.device, rv.q, rv.mk, st_w.shared_w3, rv.norm_out_va, b, rv.up_buf_va);
+                try rv.sub(self.device, rv.bk.clamped_swiglu, .{ (b * sh_inter + 255) / 256, 1, 1 }, .{ 256, 1, 1 }, abi.Hix2Ds41ClampedSwigluArgs{
+                    .gate_va = rv.gate_buf_va,
+                    .up_va = rv.up_buf_va,
+                    .out_va = rv.gate_buf_va,
+                    .n_rows = b,
+                    .inter_dim = sh_inter,
+                    .in_stride = sh_inter,
+                    .out_stride = sh_inter,
+                    .limit = self.mc.swiglu_limit,
+                    .pad0 = 0,
+                });
+            }
             try launchMxfp8Matmul(self.device, rv.q, rv.mk, st_w.shared_w2, rv.gate_buf_va, b, rv.shared_out_va);
         }
 
@@ -2912,19 +2972,26 @@ pub const MtpRuntime = struct {
 
                 // Shared expert (MXFP8)
                 const sh_inter = st_w.shared_w1.n_rows;
-                try launchMxfp8Matmul(self.device, self.q, &self.mk, st_w.shared_w1, self.norm_out_va, b, self.gate_buf_va);
-                try launchMxfp8Matmul(self.device, self.q, &self.mk, st_w.shared_w3, self.norm_out_va, b, self.up_buf_va);
-                try self.sub(self.bk.clamped_swiglu, .{ (b * sh_inter + 255) / 256, 1, 1 }, .{ 256, 1, 1 }, abi.Hix2Ds41ClampedSwigluArgs{
-                    .gate_va = self.gate_buf_va,
-                    .up_va = self.up_buf_va,
-                    .out_va = self.gate_buf_va,
-                    .n_rows = b,
-                    .inter_dim = sh_inter,
-                    .in_stride = sh_inter,
-                    .out_stride = sh_inter,
-                    .limit = self.mc.swiglu_limit,
-                    .pad0 = 0,
-                });
+                if (canUseMxfp8W13Swiglu(&self.mk, st_w.shared_w1, st_w.shared_w3, b, self.norm_out_va)) {
+                    const sw_k = if (b == 1) self.mk.mxfp8_w13_swiglu_m8_w1.? else self.mk.mxfp8_w13_swiglu_m8.?;
+                    const sw_gx: u32 = if (b == 1) sh_inter else (sh_inter + 3) / 4;
+                    const sw_bx: u32 = if (b == 1) 32 else 128;
+                    try self.sub(sw_k, .{ sw_gx, 1, 1 }, .{ sw_bx, 1, 1 }, buildMxfp8W13SwigluArgs(st_w.shared_w1, st_w.shared_w3, self.norm_out_va, b, self.gate_buf_va, self.mc.swiglu_limit));
+                } else {
+                    try launchMxfp8Matmul(self.device, self.q, &self.mk, st_w.shared_w1, self.norm_out_va, b, self.gate_buf_va);
+                    try launchMxfp8Matmul(self.device, self.q, &self.mk, st_w.shared_w3, self.norm_out_va, b, self.up_buf_va);
+                    try self.sub(self.bk.clamped_swiglu, .{ (b * sh_inter + 255) / 256, 1, 1 }, .{ 256, 1, 1 }, abi.Hix2Ds41ClampedSwigluArgs{
+                        .gate_va = self.gate_buf_va,
+                        .up_va = self.up_buf_va,
+                        .out_va = self.gate_buf_va,
+                        .n_rows = b,
+                        .inter_dim = sh_inter,
+                        .in_stride = sh_inter,
+                        .out_stride = sh_inter,
+                        .limit = self.mc.swiglu_limit,
+                        .pad0 = 0,
+                    });
+                }
                 try launchMxfp8Matmul(self.device, self.q, &self.mk, st_w.shared_w2, self.gate_buf_va, b, self.shared_out_va);
 
                 // Router + Routed MXFP4 MoE

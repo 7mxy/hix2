@@ -2021,11 +2021,25 @@ pub const ContinuousBatchEngine = struct {
         return util.sampling.sampleFromLogits(logits_in, p, softcap, u);
     }
 
+    pub fn clampedEnsureLen(start_pos: usize, want_len: usize, max_seq_len: usize) usize {
+        return @min(want_len, max_seq_len -| start_pos);
+    }
+
+    pub fn isTokenLengthLimitReached(
+        generated_len: usize,
+        max_new_tokens: usize,
+        seq_pos_after: usize,
+        max_seq_len: usize,
+    ) bool {
+        return (generated_len >= max_new_tokens) or (seq_pos_after >= max_seq_len);
+    }
+
     fn recordCompletedRequest(self: *ContinuousBatchEngine, slot_idx: usize, tok: u32) !void {
         var sl = &self.slots[slot_idx];
         try sl.generated.append(self.allocator, tok);
         const hit_eos = self.eos.contains(sl.eos_token_id, tok);
-        const done = hit_eos or (sl.generated.items.len >= sl.max_new_tokens);
+        const hit_len = isTokenLengthLimitReached(sl.generated.items.len, sl.max_new_tokens, @as(usize, sl.seq_pos), self.m.pager.max_seq_len);
+        const done = hit_eos or hit_len;
         const fr: []const u8 = if (hit_eos) "stop" else if (done) "length" else "";
 
         try self.deltas.append(self.allocator, .{
@@ -2421,7 +2435,7 @@ pub const ContinuousBatchEngine = struct {
             const ctok = ver_out[ci];
             commit_n += 1;
             const hit_eos = if (sl.eos_token_id) |eid| ctok == eid else false;
-            const hit_len = (sl.generated.items.len + commit_n >= sl.max_new_tokens);
+            const hit_len = (sl.generated.items.len + commit_n >= sl.max_new_tokens) or (pos_before + commit_n >= self.m.pager.max_seq_len);
             if (hit_eos or hit_len) {
                 finished_in_spec = true;
                 break;
@@ -2487,12 +2501,10 @@ pub const ContinuousBatchEngine = struct {
             );
         }
 
-        const next_pos: u32 = @intCast(pos_before + commit_n);
-        const last_committed = ver_out[commit_n - 1];
         for (0..commit_n) |ci| {
             if (sl.in_use) {
-                sl.seq_pos = next_pos;
-                sl.last_tok = last_committed;
+                sl.seq_pos = @intCast(pos_before + ci + 1);
+                sl.last_tok = ver_out[ci];
                 try self.recordCompletedRequest(si, ver_out[ci]);
             }
         }
@@ -2559,11 +2571,13 @@ pub const ContinuousBatchEngine = struct {
         const prof_rag0 = self.total_ragged_steps;
         const prof_ghit0 = self.b_ws.graph_hits;
 
-        // Pre-ensure +2 KV blocks for each currently decoding slot (preemption-safe before building batch lists).
+        // Pre-ensure +2 KV blocks for each currently decoding slot (preemption-safe before building batch lists),
+        // clamped to remaining sequence capacity so block-aligned `max_seq_len` boundaries never request `max_full`.
         for (0..self.slots.len) |si| {
             const sl = &self.slots[si];
             if (sl.in_use and sl.phase == .decoding) {
-                try self.ensureSeqRangeAllRanks(si, sl.seq_pos, 2);
+                const ensure_len = clampedEnsureLen(sl.seq_pos, 2, self.m.pager.max_seq_len);
+                if (ensure_len > 0) try self.ensureSeqRangeAllRanks(si, sl.seq_pos, ensure_len);
             }
         }
 
@@ -2595,7 +2609,8 @@ pub const ContinuousBatchEngine = struct {
             const cur_m = @min(max_p, target_end - psl.prefill_cursor);
             if (cur_m > 0) {
                 const prem_before = self.total_preemptions;
-                try self.ensureSeqRangeAllRanks(pref_si, psl.prefill_cursor, cur_m + 2);
+                const pf_ensure_len = clampedEnsureLen(psl.prefill_cursor, cur_m + 2, self.m.pager.max_seq_len);
+                if (pf_ensure_len > 0) try self.ensureSeqRangeAllRanks(pref_si, psl.prefill_cursor, pf_ensure_len);
                 if (self.total_preemptions != prem_before) {
                     n_dec = self.collectDecodingBatch(&dec_slots, &dec_tokens, &dec_pos, &dec_seq_ids, &need_logits, &min_shared);
                 }
@@ -2954,7 +2969,8 @@ pub const ContinuousBatchEngine = struct {
             const cur_m = @min(self.prefill_chunk, rem);
             const is_prompt_end = (sl.prefill_cursor + cur_m == sl.prompt_tokens.len);
 
-            try self.ensureSeqRangeAllRanks(si, sl.prefill_cursor, cur_m + 2);
+            const pf_ensure_len = clampedEnsureLen(sl.prefill_cursor, cur_m + 2, self.m.pager.max_seq_len);
+            if (pf_ensure_len > 0) try self.ensureSeqRangeAllRanks(si, sl.prefill_cursor, pf_ensure_len);
 
             var vis_positions = std.ArrayList(u32).empty;
             defer vis_positions.deinit(self.allocator);
@@ -3296,4 +3312,19 @@ test "Inkling2 MixedBatchPolicy aligns ragged prefill cap to dense tile_bm=64" {
     mp.observeStep(2, 0, 8.0);
     for (0..4) |_| mp.observeStep(2, 62, 11.0);
     try std.testing.expectEqual(@as(usize, 128), mp.mixedTotalCap(2));
+}
+
+test "Inkling2 clamps KV ensure lookahead at block-aligned max_seq_len and checks speculative per-token stop" {
+    // Block-aligned max_seq_len=4096 at seq_pos=4095: lookahead 2 must clamp to 1
+    // (avoiding logical block 4096 / BLOCK_SIZE == max_full OOM).
+    try std.testing.expectEqual(@as(usize, 2), ContinuousBatchEngine.clampedEnsureLen(4094, 2, 4096));
+    try std.testing.expectEqual(@as(usize, 1), ContinuousBatchEngine.clampedEnsureLen(4095, 2, 4096));
+    try std.testing.expectEqual(@as(usize, 0), ContinuousBatchEngine.clampedEnsureLen(4096, 2, 4096));
+
+    // Speculative commit of 2 tokens starting at pos_before=4094 with max_seq_len=4096:
+    // token 0 advances to seq_pos_after=4095 (must NOT terminate early and drop token 1),
+    // token 1 advances to seq_pos_after=4096 (terminates cleanly with finish_reason="length").
+    const pos_before: usize = 4094;
+    try std.testing.expect(!ContinuousBatchEngine.isTokenLengthLimitReached(1, 16384, pos_before + 1, 4096));
+    try std.testing.expect(ContinuousBatchEngine.isTokenLengthLimitReached(2, 16384, pos_before + 2, 4096));
 }

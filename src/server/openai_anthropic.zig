@@ -11,6 +11,11 @@ const mistral5_tools = @import("../model/mistral5/tools.zig");
 pub const SamplingParams = util.sampling.SamplingParams;
 pub const ChatTemplate = model_config.ChatTemplateKind;
 
+/// Default maximum completion tokens for HTTP API requests when `max_tokens` /
+/// `max_completion_tokens` is omitted or `null` (engines still bound generation
+/// by their active `max_seq_len`).
+pub const DEFAULT_API_MAX_TOKENS: u32 = 16384;
+
 pub const RouteKind = enum {
     health,
     models,
@@ -616,7 +621,7 @@ pub fn parseApiRequestWithOpts(
         images.deinit(allocator);
     }
 
-    var sampling = SamplingParams{ .seed = 0x1234_5678_9ABC_DEF0 };
+    var sampling = SamplingParams{ .max_tokens = DEFAULT_API_MAX_TOKENS, .seed = 0x1234_5678_9ABC_DEF0 };
     var include_usage = false;
     var allow_native_tools = false;
     var mistral_reasoning_effort: []const u8 = "high";
@@ -650,13 +655,18 @@ pub fn parseApiRequestWithOpts(
             model_name = try allocator.dupe(u8, mv.string);
         }
     }
-    if (root.get("max_tokens")) |mt| {
+    const max_tok_val: ?std.json.Value = blk: {
+        if (root.get("max_tokens")) |mt| {
+            if (mt != .null) break :blk mt;
+        }
+        if (root.get("max_completion_tokens")) |mt2| {
+            if (mt2 != .null) break :blk mt2;
+        }
+        break :blk null;
+    };
+    if (max_tok_val) |mt| {
         if (jsonInt(mt)) |i| if (i > 0) {
-            sampling.max_tokens = @intCast(i);
-        };
-    } else if (root.get("max_completion_tokens")) |mt2| {
-        if (jsonInt(mt2)) |i| if (i > 0) {
-            sampling.max_tokens = @intCast(i);
+            sampling.max_tokens = @intCast(@min(i, std.math.maxInt(u32)));
         };
     }
     if (root.get("temperature")) |tv| {
@@ -667,7 +677,7 @@ pub fn parseApiRequestWithOpts(
     }
     if (root.get("top_k")) |kv| {
         if (jsonInt(kv)) |i| if (i >= 0) {
-            sampling.top_k = @intCast(i);
+            sampling.top_k = @intCast(@min(i, std.math.maxInt(u32)));
         };
     }
     if (root.get("seed")) |sv| {
@@ -2377,4 +2387,43 @@ test "request numeric overflow is rejected without contaminating sampling" {
 
     const steer_body = "{\"model\":\"mistral5\",\"steer_alpha\":1e999,\"messages\":[{\"role\":\"user\",\"content\":\"Hi\"}]}";
     try std.testing.expectError(error.InvalidJsonBody, parseApiRequestWithTemplate(allocator, "POST", "/v1/chat/completions", steer_body, "mistral5", .mistral5));
+}
+
+test "HTTP API defaults max_tokens when omitted or null and honors explicit values" {
+    const allocator = std.testing.allocator;
+
+    const omitted_body = "{\"model\":\"mistral5\",\"messages\":[{\"role\":\"user\",\"content\":\"Hi\"}]}";
+    var omitted = try parseApiRequestWithTemplate(allocator, "POST", "/v1/chat/completions", omitted_body, "mistral5", .mistral5);
+    defer omitted.deinit();
+    try std.testing.expectEqual(DEFAULT_API_MAX_TOKENS, omitted.sampling.max_tokens);
+
+    const null_body = "{\"model\":\"mistral5\",\"max_tokens\":null,\"messages\":[{\"role\":\"user\",\"content\":\"Hi\"}]}";
+    var null_req = try parseApiRequestWithTemplate(allocator, "POST", "/v1/chat/completions", null_body, "mistral5", .mistral5);
+    defer null_req.deinit();
+    try std.testing.expectEqual(DEFAULT_API_MAX_TOKENS, null_req.sampling.max_tokens);
+
+    const null_fallback_body = "{\"model\":\"mistral5\",\"max_tokens\":null,\"max_completion_tokens\":512,\"messages\":[{\"role\":\"user\",\"content\":\"Hi\"}]}";
+    var fallback_req = try parseApiRequestWithTemplate(allocator, "POST", "/v1/chat/completions", null_fallback_body, "mistral5", .mistral5);
+    defer fallback_req.deinit();
+    try std.testing.expectEqual(@as(u32, 512), fallback_req.sampling.max_tokens);
+
+    const null_both_body = "{\"model\":\"mistral5\",\"max_tokens\":null,\"max_completion_tokens\":null,\"messages\":[{\"role\":\"user\",\"content\":\"Hi\"}]}";
+    var null_both = try parseApiRequestWithTemplate(allocator, "POST", "/v1/chat/completions", null_both_body, "mistral5", .mistral5);
+    defer null_both.deinit();
+    try std.testing.expectEqual(DEFAULT_API_MAX_TOKENS, null_both.sampling.max_tokens);
+
+    const explicit_body = "{\"model\":\"mistral5\",\"max_tokens\":64,\"messages\":[{\"role\":\"user\",\"content\":\"Hi\"}]}";
+    var explicit = try parseApiRequestWithTemplate(allocator, "POST", "/v1/chat/completions", explicit_body, "mistral5", .mistral5);
+    defer explicit.deinit();
+    try std.testing.expectEqual(@as(u32, 64), explicit.sampling.max_tokens);
+
+    const anth_omitted_body = "{\"model\":\"mistral5\",\"messages\":[{\"role\":\"user\",\"content\":\"Hi\"}]}";
+    var anth_omitted = try parseApiRequestWithTemplate(allocator, "POST", "/v1/messages", anth_omitted_body, "mistral5", .mistral5);
+    defer anth_omitted.deinit();
+    try std.testing.expectEqual(DEFAULT_API_MAX_TOKENS, anth_omitted.sampling.max_tokens);
+
+    const huge_body = "{\"model\":\"mistral5\",\"max_tokens\":9999999999999,\"messages\":[{\"role\":\"user\",\"content\":\"Hi\"}]}";
+    var huge = try parseApiRequestWithTemplate(allocator, "POST", "/v1/chat/completions", huge_body, "mistral5", .mistral5);
+    defer huge.deinit();
+    try std.testing.expectEqual(std.math.maxInt(u32), huge.sampling.max_tokens);
 }

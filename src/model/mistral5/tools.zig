@@ -10,6 +10,7 @@ const std = @import("std");
 pub const available_tools_marker = "[AVAILABLE_TOOLS]";
 pub const available_tools_end_marker = "[/AVAILABLE_TOOLS]";
 pub const tool_call_marker = "[TOOL_CALLS]";
+pub const call_id_marker = "[CALL_ID]";
 pub const args_marker = "[ARGS]";
 
 fn appendJsonString(allocator: std.mem.Allocator, out: *std.ArrayList(u8), s: []const u8) !void {
@@ -136,6 +137,545 @@ fn jsonValueEnd(bytes: []const u8) ?usize {
     return null;
 }
 
+const MAX_RECOVERED_CALL_ID_LEN: usize = 40;
+
+fn recoverValidJson(allocator: std.mem.Allocator, s: []const u8) !bool {
+    var arena = std.heap.ArenaAllocator.init(allocator);
+    defer arena.deinit();
+    const parsed = std.json.parseFromSlice(std.json.Value, arena.allocator(), s, .{ .parse_numbers = false }) catch |err| switch (err) {
+        error.OutOfMemory => return error.OutOfMemory,
+        else => return false,
+    };
+    return parsed.value == .object or parsed.value == .array;
+}
+
+fn isBareKeyStart(c: u8) bool {
+    return std.ascii.isAlphabetic(c) or c == '_' or c == '$';
+}
+
+fn isBareKeyChar(c: u8) bool {
+    return std.ascii.isAlphanumeric(c) or c == '_' or c == '$';
+}
+
+/// Returns the index immediately after `ident":` if `s[pos..]` starts with a
+/// half-quoted bare JSON key (missing opening quote, e.g. `limit":`), else null.
+fn matchHalfQuotedKeyEnd(s: []const u8, pos: usize) ?usize {
+    if (pos >= s.len or !isBareKeyStart(s[pos])) return null;
+    var j = pos + 1;
+    while (j < s.len and isBareKeyChar(s[j])) : (j += 1) {}
+    if (j + 1 < s.len and s[j] == '"' and s[j + 1] == ':') return j + 2;
+    return null;
+}
+
+fn recoverQuoteBareKeys(allocator: std.mem.Allocator, s: []const u8) !?[]u8 {
+    var out = std.ArrayList(u8).empty;
+    defer out.deinit(allocator);
+    var changed = false;
+    var in_str = false;
+    var esc = false;
+    var i: usize = 0;
+    while (i < s.len) : (i += 1) {
+        const ch = s[i];
+        if (in_str) {
+            try out.append(allocator, ch);
+            if (esc) esc = false else if (ch == '\\') esc = true else if (ch == '"') in_str = false;
+            continue;
+        }
+        if (ch == '"') {
+            in_str = true;
+            try out.append(allocator, ch);
+            continue;
+        }
+        if (matchHalfQuotedKeyEnd(s, i)) |key_end| {
+            try out.append(allocator, '"');
+            try out.appendSlice(allocator, s[i .. key_end - 2]);
+            try out.appendSlice(allocator, "\":");
+            changed = true;
+            i = key_end - 1;
+            continue;
+        }
+        if (isBareKeyStart(ch)) {
+            var j = i + 1;
+            while (j < s.len and isBareKeyChar(s[j])) : (j += 1) {}
+            try out.appendSlice(allocator, s[i..j]);
+            i = j - 1;
+            continue;
+        }
+        try out.append(allocator, ch);
+    }
+    if (!changed or in_str or esc) return null;
+    return try out.toOwnedSlice(allocator);
+}
+
+/// Conservatively removes trailing commas immediately before `}` or `]` outside
+/// JSON strings. Unlike permissive repair, this NEVER closes unterminated
+/// strings or unclosed `{`/`[` containers, and rejects mismatched or excess
+/// closing delimiters so truncated `max_tokens` payloads fall back to raw text.
+fn recoverStripTrailingCommas(allocator: std.mem.Allocator, s: []const u8) !?[]u8 {
+    var stack: [64]u8 = undefined;
+    var n: usize = 0;
+    var in_str = false;
+    var esc = false;
+    var out = std.ArrayList(u8).empty;
+    defer out.deinit(allocator);
+    var i: usize = 0;
+    while (i < s.len) : (i += 1) {
+        const ch = s[i];
+        if (in_str) {
+            try out.append(allocator, ch);
+            if (esc) {
+                esc = false;
+            } else if (ch == '\\') {
+                esc = true;
+            } else if (ch == '"') {
+                in_str = false;
+            }
+            continue;
+        }
+        switch (ch) {
+            '"' => {
+                in_str = true;
+                try out.append(allocator, ch);
+            },
+            '{', '[' => {
+                if (n >= stack.len) return null;
+                stack[n] = ch;
+                n += 1;
+                try out.append(allocator, ch);
+            },
+            '}', ']' => {
+                if (n == 0) return null;
+                const top = stack[n - 1];
+                if ((top == '{') != (ch == '}')) return null;
+                n -= 1;
+                try out.append(allocator, ch);
+            },
+            ',' => {
+                var j = i + 1;
+                while (j < s.len and isJsonWhitespace(s[j])) : (j += 1) {}
+                if (j < s.len and (s[j] == '}' or s[j] == ']')) continue;
+                try out.append(allocator, ch);
+            },
+            else => try out.append(allocator, ch),
+        }
+    }
+    if (esc or in_str or n != 0) return null;
+    const candidate = try out.toOwnedSlice(allocator);
+    errdefer allocator.free(candidate);
+    if (try recoverValidJson(allocator, candidate)) return candidate;
+    allocator.free(candidate);
+    return null;
+}
+
+fn recoverArgs(allocator: std.mem.Allocator, args: []const u8) !?[]u8 {
+    const trimmed = std.mem.trim(u8, args, " \n\r\t");
+    if (trimmed.len == 0) return null;
+    if (trimmed[0] == '{' or trimmed[0] == '[') {
+        if (try recoverValidJson(allocator, trimmed)) return try allocator.dupe(u8, trimmed);
+        if (try recoverStripTrailingCommas(allocator, trimmed)) |fixed| return fixed;
+        if (trimmed[0] == '{') {
+            if (try recoverQuoteBareKeys(allocator, trimmed)) |quoted| {
+                defer allocator.free(quoted);
+                if (try recoverValidJson(allocator, quoted)) return try allocator.dupe(u8, quoted);
+                if (try recoverStripTrailingCommas(allocator, quoted)) |fixed| return fixed;
+            }
+        }
+        return null;
+    }
+
+    // Missing opening `{` only (must still end with `}`; never fabricate a
+    // missing closing brace on truncated output and never strip arbitrary
+    // prose before `{`).
+    if (trimmed[trimmed.len - 1] != '}') return null;
+
+    const prefixes = [_][]const u8{ "{", "{\"" };
+    for (prefixes) |prefix| {
+        var out = std.ArrayList(u8).empty;
+        errdefer out.deinit(allocator);
+        try out.appendSlice(allocator, prefix);
+        try out.appendSlice(allocator, trimmed);
+        const candidate = try out.toOwnedSlice(allocator);
+        errdefer allocator.free(candidate);
+        if (try recoverValidJson(allocator, candidate)) return candidate;
+        if (try recoverStripTrailingCommas(allocator, candidate)) |fixed| {
+            allocator.free(candidate);
+            return fixed;
+        }
+        allocator.free(candidate);
+    }
+    if (try recoverQuoteBareKeys(allocator, trimmed)) |quoted| {
+        defer allocator.free(quoted);
+        var out = std.ArrayList(u8).empty;
+        errdefer out.deinit(allocator);
+        try out.append(allocator, '{');
+        try out.appendSlice(allocator, quoted);
+        const candidate = try out.toOwnedSlice(allocator);
+        errdefer allocator.free(candidate);
+        if (try recoverValidJson(allocator, candidate)) return candidate;
+        if (try recoverStripTrailingCommas(allocator, candidate)) |fixed| {
+            allocator.free(candidate);
+            return fixed;
+        }
+        allocator.free(candidate);
+    }
+    return null;
+}
+
+fn isCallIdChars(id: []const u8) bool {
+    if (id.len == 0) return false;
+    for (id) |c| {
+        if (!std.ascii.isAlphanumeric(c) and c != '_' and c != '-') return false;
+    }
+    return true;
+}
+
+fn recoverValidCallId(id: []const u8) bool {
+    return id.len <= MAX_RECOVERED_CALL_ID_LEN and isCallIdChars(id);
+}
+
+const GluedCallId = struct {
+    id: []const u8,
+    args: []const u8,
+};
+
+fn splitGluedCallIdPrefix(text: []const u8) ?GluedCallId {
+    const open = std.mem.indexOfAny(u8, text, "{[") orelse return null;
+    if (open == 0) return null;
+    const prefix = std.mem.trim(u8, text[0..open], " \n\r\t");
+    if (!isCallIdChars(prefix)) return null;
+    return .{ .id = prefix, .args = text[open..] };
+}
+
+const RecoveredParts = struct {
+    name: []const u8,
+    args: []const u8,
+    id: ?[]const u8 = null,
+};
+
+/// Finds the start of the JSON payload (`{` or `[`) in a tool-call segment,
+/// skipping leading `[CALL_ID]` / `[ARGS]` header markers.
+fn findJsonPayloadStart(text: []const u8) ?usize {
+    var i: usize = 0;
+    while (i < text.len) {
+        if (std.mem.startsWith(u8, text[i..], args_marker)) {
+            i += args_marker.len;
+            continue;
+        }
+        if (std.mem.startsWith(u8, text[i..], call_id_marker)) {
+            i += call_id_marker.len;
+            continue;
+        }
+        if (text[i] == '{' or text[i] == '[') return i;
+        i += 1;
+    }
+    return null;
+}
+
+fn recoverParts(segment: []const u8) !RecoveredParts {
+    const text = std.mem.trim(u8, segment, " \n\r\t");
+    if (text.len == 0) return error.InvalidToolCall;
+
+    // Restrict header-marker searches (`[CALL_ID]`, `[ARGS]`) to bytes before
+    // the JSON payload opener so literal markers inside string arguments
+    // (e.g. `bash{"command":"echo [ARGS]"}`) are never misread as separators.
+    const header_end = findJsonPayloadStart(text) orelse text.len;
+    const header = text[0..header_end];
+
+    // 1. Documented `[CALL_ID]id[ARGS]{...}` grammar.
+    if (std.mem.indexOf(u8, header, call_id_marker)) |cid_pos| {
+        const name = std.mem.trim(u8, header[0..cid_pos], " \n\r\t");
+        if (isValidFunctionName(name)) {
+            const after_cid_off = cid_pos + call_id_marker.len;
+            const after_cid_hdr = header[after_cid_off..];
+            if (std.mem.indexOf(u8, after_cid_hdr, args_marker)) |args_pos| {
+                const possible_id = std.mem.trim(u8, after_cid_hdr[0..args_pos], " \n\r\t");
+                if (isCallIdChars(possible_id)) {
+                    return .{
+                        .name = name,
+                        .args = text[after_cid_off + args_pos + args_marker.len ..],
+                        .id = possible_id,
+                    };
+                }
+            }
+        }
+    }
+
+    // 2. `[ARGS]` marker forms: `[ARGS]id[ARGS]{...}`, `[ARGS]id{...}`, `[ARGS]{...}`.
+    if (std.mem.indexOf(u8, header, args_marker)) |args_pos| {
+        const name = std.mem.trim(u8, header[0..args_pos], " \n\r\t");
+        if (!isValidFunctionName(name)) return error.InvalidToolCall;
+        const rest_off = args_pos + args_marker.len;
+        const rest_hdr = header[rest_off..];
+        const rest = text[rest_off..];
+        if (std.mem.indexOf(u8, rest_hdr, args_marker)) |second| {
+            const possible_id = std.mem.trim(u8, rest_hdr[0..second], " \n\r\t");
+            if (isCallIdChars(possible_id)) {
+                return .{
+                    .name = name,
+                    .args = text[rest_off + second + args_marker.len ..],
+                    .id = possible_id,
+                };
+            }
+        }
+        if (splitGluedCallIdPrefix(rest)) |glued| {
+            return .{ .name = name, .args = glued.args, .id = glued.id };
+        }
+        return .{ .name = name, .args = rest, .id = null };
+    }
+
+    // 3. Direct `name{...}` or `name[...]` (missing `[ARGS]`), checked BEFORE
+    //    colon or bare-key splitting so names like `run_command` / `get_path`
+    //    are never split mid-identifier.
+    if (std.mem.indexOfAny(u8, text, "{[")) |open| {
+        const name = std.mem.trim(u8, text[0..open], " \n\r\t");
+        if (isValidFunctionName(name)) return .{ .name = name, .args = text[open..] };
+    }
+
+    // 4. Colon-glued bare-key fragment: `read:limit":80,...}` or `bash:command":"ls"}`.
+    //    `recoverArgs` no longer strips arbitrary prose before `{`, so prose
+    //    such as `Note: example {"x":1}` fails cleanly.
+    if (std.mem.indexOfScalar(u8, text, ':')) |colon| {
+        const name = std.mem.trim(u8, text[0..colon], " \n\r\t");
+        if (isValidFunctionName(name)) return .{ .name = name, .args = text[colon + 1 ..] };
+    }
+
+    // 5. Missing `{` + glued name/key fragment: `readlimit":60,offset":1,path":"/tmp/a"}`.
+    //    Only matches when the leading identifier itself ends with a known key
+    //    immediately followed by `":` (never matches inside values or valid `{` calls).
+    if (text[text.len - 1] == '}') {
+        if (matchHalfQuotedKeyEnd(text, 0)) |key_end| {
+            const ident = text[0 .. key_end - 2];
+            const glued_keys = [_][]const u8{ "command", "limit", "offset", "path", "workdir", "query" };
+            for (glued_keys) |key| {
+                if (ident.len > key.len and std.mem.endsWith(u8, ident, key)) {
+                    const split_pos = ident.len - key.len;
+                    const name = ident[0..split_pos];
+                    if (isValidFunctionName(name)) return .{ .name = name, .args = text[split_pos..] };
+                }
+            }
+        }
+    }
+
+    return error.InvalidToolCall;
+}
+
+fn hasCallId(calls: []const ToolCall, id: []const u8) bool {
+    for (calls) |call| {
+        if (std.mem.eql(u8, call.id, id)) return true;
+    }
+    return false;
+}
+
+fn recoverAppendCall(
+    allocator: std.mem.Allocator,
+    calls: *std.ArrayList(ToolCall),
+    req_id: u64,
+    name: []const u8,
+    args_text: []const u8,
+    id: ?[]const u8,
+) !void {
+    const trimmed_name = std.mem.trim(u8, name, " \n\r\t");
+    if (!isValidFunctionName(trimmed_name)) return error.InvalidToolCall;
+    const repaired = (try recoverArgs(allocator, args_text)) orelse return error.InvalidToolCall;
+    defer allocator.free(repaired);
+    if (!(try recoverValidJson(allocator, repaired))) return error.InvalidToolCall;
+    const owned_name = try allocator.dupe(u8, trimmed_name);
+    errdefer allocator.free(owned_name);
+    const owned_args = try allocator.dupe(u8, repaired);
+    errdefer allocator.free(owned_args);
+    const owned_id = blk: {
+        if (id) |value| {
+            const trimmed_id = std.mem.trim(u8, value, " \n\r\t");
+            if (recoverValidCallId(trimmed_id) and !hasCallId(calls.items, trimmed_id)) {
+                break :blk try allocator.dupe(u8, trimmed_id);
+            }
+        }
+        var idx = calls.items.len;
+        while (true) : (idx += 1) {
+            const gen = try makeToolCallId(allocator, req_id, idx);
+            if (!hasCallId(calls.items, gen)) break :blk gen;
+            allocator.free(gen);
+        }
+    };
+    errdefer allocator.free(owned_id);
+    try calls.append(allocator, .{ .id = owned_id, .name = owned_name, .arguments = owned_args });
+}
+
+fn recoverLegacyArray(
+    allocator: std.mem.Allocator,
+    calls: *std.ArrayList(ToolCall),
+    req_id: u64,
+    text: []const u8,
+) !void {
+    var arena = std.heap.ArenaAllocator.init(allocator);
+    defer arena.deinit();
+    const parsed = std.json.parseFromSlice(std.json.Value, arena.allocator(), text, .{ .parse_numbers = false }) catch |err| switch (err) {
+        error.OutOfMemory => return error.OutOfMemory,
+        else => return error.InvalidToolCall,
+    };
+    if (parsed.value != .array or parsed.value.array.items.len == 0) return error.InvalidToolCall;
+    for (parsed.value.array.items) |element| {
+        if (element != .object) return error.InvalidToolCall;
+        const name_value = element.object.get("name") orelse element.object.get("tool") orelse return error.InvalidToolCall;
+        if (name_value != .string) return error.InvalidToolCall;
+        const args_value = element.object.get("arguments") orelse element.object.get("parameters");
+        var args = std.ArrayList(u8).empty;
+        defer args.deinit(allocator);
+        if (args_value) |value| {
+            if (value == .string) {
+                try args.appendSlice(allocator, value.string);
+            } else if (value == .object or value == .array) {
+                try appendJsonValue(allocator, &args, value);
+            } else {
+                return error.InvalidToolCall;
+            }
+        } else {
+            try args.appendSlice(allocator, "{}");
+        }
+        const id_value = element.object.get("id");
+        if (id_value != null and id_value.? != .null and id_value.? != .string) return error.InvalidToolCall;
+        const id: ?[]const u8 = if (id_value != null and id_value.? == .string) id_value.?.string else null;
+        try recoverAppendCall(allocator, calls, req_id, name_value.string, args.items, id);
+    }
+}
+
+/// Scans a missing-brace / half-quoted-key segment forward to the next
+/// `[TOOL_CALLS]` marker outside JSON string values. Returns `InvalidToolCall`
+/// if a string literal is unterminated.
+fn scanBareSegmentEnd(raw: []const u8, start: usize) !usize {
+    var in_str = false;
+    var esc = false;
+    var i = start;
+    while (i < raw.len) : (i += 1) {
+        const ch = raw[i];
+        if (in_str) {
+            if (esc) {
+                esc = false;
+            } else if (ch == '\\') {
+                esc = true;
+            } else if (ch == '"') {
+                in_str = false;
+            }
+            continue;
+        }
+        if (std.mem.startsWith(u8, raw[i..], tool_call_marker)) return i;
+        if (matchHalfQuotedKeyEnd(raw, i)) |key_end| {
+            i = key_end - 1;
+            continue;
+        }
+        if (ch == '"') in_str = true;
+    }
+    if (in_str or esc) return error.InvalidToolCall;
+    return raw.len;
+}
+
+/// Like `jsonValueEnd`, but recognizes half-quoted bare object keys (`ident":`)
+/// anywhere inside a `{...}` payload so recovery can locate the true closing
+/// brace before `recoverQuoteBareKeys` repairs the keys. Still rejects
+/// unterminated strings and unbalanced containers (truncated payloads).
+fn jsonValueEndWithHalfQuotedKeys(bytes: []const u8) ?usize {
+    var start: usize = 0;
+    while (start < bytes.len and isJsonWhitespace(bytes[start])) start += 1;
+    if (start >= bytes.len or bytes[start] != '{') return null;
+
+    var depth: usize = 0;
+    var in_string = false;
+    var escaped = false;
+    var i = start;
+    while (i < bytes.len) : (i += 1) {
+        const c = bytes[i];
+        if (in_string) {
+            if (escaped) {
+                escaped = false;
+            } else if (c == '\\') {
+                escaped = true;
+            } else if (c == '"') {
+                in_string = false;
+            }
+            continue;
+        }
+        if (matchHalfQuotedKeyEnd(bytes, i)) |key_end| {
+            i = key_end - 1;
+            continue;
+        }
+        switch (c) {
+            '"' => in_string = true,
+            '{', '[' => depth += 1,
+            '}', ']' => {
+                if (depth == 0) return null;
+                depth -= 1;
+                if (depth == 0) return i + 1;
+            },
+            else => {},
+        }
+    }
+    return null;
+}
+
+/// Finds the end of one call segment starting at `start` (right after
+/// `[TOOL_CALLS]`), respecting JSON string literals so `[TOOL_CALLS]` inside a
+/// quoted argument never splits a call or injects a second call.
+fn recoverSegmentEnd(raw: []const u8, start: usize) !usize {
+    var scan = start;
+    // Skip any leading `[CALL_ID]` / `[ARGS]` header markers (without crossing
+    // into a JSON container or string) to locate the start of the JSON payload.
+    while (scan < raw.len) {
+        if (std.mem.startsWith(u8, raw[scan..], tool_call_marker)) return error.InvalidToolCall;
+        if (std.mem.startsWith(u8, raw[scan..], args_marker)) {
+            scan += args_marker.len;
+            continue;
+        }
+        if (std.mem.startsWith(u8, raw[scan..], call_id_marker)) {
+            scan += call_id_marker.len;
+            continue;
+        }
+        if (raw[scan] == '{' or raw[scan] == '[') {
+            if (jsonValueEnd(raw[scan..])) |len| return scan + len;
+            if (raw[scan] == '{') {
+                if (jsonValueEndWithHalfQuotedKeys(raw[scan..])) |len| return scan + len;
+            }
+            return error.InvalidToolCall;
+        }
+        if (raw[scan] == '"') {
+            return scanBareSegmentEnd(raw, start);
+        }
+        scan += 1;
+    }
+    return error.InvalidToolCall;
+}
+
+fn recoverParseOutput(allocator: std.mem.Allocator, req_id: u64, raw: []const u8) !ParsedOutput {
+    const first_marker = std.mem.indexOf(u8, raw, tool_call_marker) orelse return error.InvalidToolCall;
+    const content = try allocator.dupe(u8, raw[0..first_marker]);
+    errdefer allocator.free(content);
+    var calls = std.ArrayList(ToolCall).empty;
+    errdefer {
+        for (calls.items) |*call| call.deinit(allocator);
+        calls.deinit(allocator);
+    }
+    var cursor = first_marker + tool_call_marker.len;
+    while (true) {
+        while (cursor < raw.len and isJsonWhitespace(raw[cursor])) cursor += 1;
+        if (cursor == raw.len) break;
+        if (raw[cursor] == '[') {
+            const len = jsonValueEnd(raw[cursor..]) orelse return error.InvalidToolCall;
+            try recoverLegacyArray(allocator, &calls, req_id, raw[cursor .. cursor + len]);
+            cursor += len;
+        } else {
+            const end = try recoverSegmentEnd(raw, cursor);
+            const parts = try recoverParts(raw[cursor..end]);
+            try recoverAppendCall(allocator, &calls, req_id, parts.name, parts.args, parts.id);
+            cursor = end;
+        }
+        while (cursor < raw.len and isJsonWhitespace(raw[cursor])) cursor += 1;
+        if (cursor == raw.len) break;
+        if (!std.mem.startsWith(u8, raw[cursor..], tool_call_marker)) return error.InvalidToolCall;
+        cursor += tool_call_marker.len;
+    }
+    if (calls.items.len == 0) return error.InvalidToolCall;
+    return .{ .content = content, .calls = try calls.toOwnedSlice(allocator) };
+}
+
 fn makeToolCallId(allocator: std.mem.Allocator, req_id: u64, index: usize) ![]u8 {
     // Mistral tool-call IDs are nine alphanumeric characters. Keep them
     // deterministic for reproducible responses and tests.
@@ -240,18 +780,23 @@ fn parseOutputFallible(allocator: std.mem.Allocator, req_id: u64, raw: []const u
     return .{ .content = content, .calls = try calls.toOwnedSlice(allocator) };
 }
 
+fn rawOutput(allocator: std.mem.Allocator, raw: []const u8) !ParsedOutput {
+    const content = try allocator.dupe(u8, raw);
+    errdefer allocator.free(content);
+    const calls = try allocator.alloc(ToolCall, 0);
+    return .{ .content = content, .calls = calls };
+}
+
 /// Parse a complete Mistral 5 response. Malformed tool payloads are treated as
 /// ordinary text instead of failing the HTTP request; valid calls are returned
 /// as OpenAI-compatible function calls with deterministic IDs.
 pub fn parseOutput(allocator: std.mem.Allocator, req_id: u64, raw: []const u8) !ParsedOutput {
-    return parseOutputFallible(allocator, req_id, raw) catch |err| switch (err) {
-        error.OutOfMemory => return error.OutOfMemory,
-        else => blk: {
-            const content = try allocator.dupe(u8, raw);
-            errdefer allocator.free(content);
-            const calls = try allocator.alloc(ToolCall, 0);
-            break :blk ParsedOutput{ .content = content, .calls = calls };
-        },
+    return parseOutputFallible(allocator, req_id, raw) catch |err| {
+        if (err == error.OutOfMemory) return error.OutOfMemory;
+        return recoverParseOutput(allocator, req_id, raw) catch |recover_err| {
+            if (recover_err == error.OutOfMemory) return error.OutOfMemory;
+            return rawOutput(allocator, raw);
+        };
     };
 }
 
@@ -628,4 +1173,154 @@ test "Mistral5 disabled tools preserve marker-like text" {
     try std.testing.expectEqualStrings(raw, content.items);
     try std.testing.expect(!stream.in_tool_calls);
     try std.testing.expectEqual(@as(usize, 0), stream.finishContent().len);
+}
+
+fn expectRecoveredCall(
+    allocator: std.mem.Allocator,
+    raw: []const u8,
+    expected_name: []const u8,
+    expected_id: ?[]const u8,
+    expected_args: []const u8,
+) !void {
+    var parsed = try parseOutput(allocator, 99, raw);
+    defer parsed.deinit(allocator);
+    try std.testing.expectEqual(@as(usize, 1), parsed.calls.len);
+    try std.testing.expectEqualStrings(expected_name, parsed.calls[0].name);
+    if (expected_id) |id| try std.testing.expectEqualStrings(id, parsed.calls[0].id);
+    try std.testing.expectEqualStrings(expected_args, parsed.calls[0].arguments);
+    try std.testing.expect(try recoverValidJson(allocator, parsed.calls[0].arguments));
+}
+
+test "Mistral5 recovers issue 263 separator, CALL_ID, and glued call IDs" {
+    const allocator = std.testing.allocator;
+    const wrong_separator = try std.mem.concat(allocator, u8, &.{
+        tool_call_marker, "bash", args_marker, "call_0", args_marker, "{\"command\":\"ls\"}",
+    });
+    defer allocator.free(wrong_separator);
+    try expectRecoveredCall(allocator, wrong_separator, "bash", "call_0", "{\"command\":\"ls\"}");
+
+    const call_id_form = try std.mem.concat(allocator, u8, &.{
+        tool_call_marker, "bash", call_id_marker, "call_7", args_marker, "{\"command\":\"pwd\"}",
+    });
+    defer allocator.free(call_id_form);
+    try expectRecoveredCall(allocator, call_id_form, "bash", "call_7", "{\"command\":\"pwd\"}");
+
+    const glued_id = try std.mem.concat(allocator, u8, &.{
+        tool_call_marker, "bash", args_marker, "call_2{\"command\":\"ls\"}",
+    });
+    defer allocator.free(glued_id);
+    try expectRecoveredCall(allocator, glued_id, "bash", "call_2", "{\"command\":\"ls\"}");
+}
+
+test "Mistral5 recovers issue 263 malformed JSON and legacy arrays" {
+    const allocator = std.testing.allocator;
+    const glued_name = try std.mem.concat(allocator, u8, &.{
+        tool_call_marker, "read:limit\":80,offset\":1,path\":\"/tmp/x\"}",
+    });
+    defer allocator.free(glued_name);
+    try expectRecoveredCall(allocator, glued_name, "read", null, "{\"limit\":80,\"offset\":1,\"path\":\"/tmp/x\"}");
+
+    const missing_brace = try std.mem.concat(allocator, u8, &.{
+        tool_call_marker, "readlimit\":60,offset\": 1,path\": \"/tmp/a\"}",
+    });
+    defer allocator.free(missing_brace);
+    try expectRecoveredCall(allocator, missing_brace, "read", null, "{\"limit\":60,\"offset\": 1,\"path\": \"/tmp/a\"}");
+
+    const trailing_comma = try std.mem.concat(allocator, u8, &.{
+        tool_call_marker, "bash", args_marker, "{\"command\":\"ls\",}",
+    });
+    defer allocator.free(trailing_comma);
+    try expectRecoveredCall(allocator, trailing_comma, "bash", null, "{\"command\":\"ls\"}");
+
+    const legacy_array = try std.mem.concat(allocator, u8, &.{
+        tool_call_marker, " [{\"name\":\"bash\",\"arguments\":{\"command\":\"ls\"}}]",
+    });
+    defer allocator.free(legacy_array);
+    try expectRecoveredCall(allocator, legacy_array, "bash", null, "{\"command\":\"ls\"}");
+}
+
+test "Mistral5 recovery preserves quoted markers, tool names, array args, and rejects unsafe inputs" {
+    const allocator = std.testing.allocator;
+
+    // 1. [TOOL_CALLS] inside a quoted string must not split or inject a second call.
+    const quoted_marker = "[TOOL_CALLS]bash[ARGS]call_0[ARGS]{\"command\":\"echo [TOOL_CALLS]rm:{\\\"p\\\":\\\"/\\\"}\"}[TOOL_CALLS]bash[ARGS]call_1[ARGS]{\"command\":\"ls\",}";
+    {
+        var parsed = try parseOutput(allocator, 10, quoted_marker);
+        defer parsed.deinit(allocator);
+        try std.testing.expectEqual(@as(usize, 2), parsed.calls.len);
+        try std.testing.expectEqualStrings("bash", parsed.calls[0].name);
+        try std.testing.expectEqualStrings("call_0", parsed.calls[0].id);
+        try std.testing.expectEqualStrings("{\"command\":\"echo [TOOL_CALLS]rm:{\\\"p\\\":\\\"/\\\"}\"}", parsed.calls[0].arguments);
+        try std.testing.expectEqualStrings("bash", parsed.calls[1].name);
+        try std.testing.expectEqualStrings("call_1", parsed.calls[1].id);
+        try std.testing.expectEqualStrings("{\"command\":\"ls\"}", parsed.calls[1].arguments);
+    }
+
+    // 2. Truncated JSON payloads (e.g. max_tokens cutoff) must fall back to text, never execute.
+    const truncated_cases = [_][]const u8{
+        "[TOOL_CALLS]bash[ARGS]{\"command\":\"rm -rf /tmp/foo",
+        "[TOOL_CALLS]bash[ARGS]{\"limit\":12",
+        "[TOOL_CALLS]bash[ARGS]{\"command\":\"ls\"]",
+        "[TOOL_CALLS]bash[ARGS]{\"command\":\"ls\"}}",
+        "[TOOL_CALLS]readlimit\":60,path\":\"/tmp/a",
+    };
+    for (truncated_cases) |raw| {
+        var parsed = try parseOutput(allocator, 11, raw);
+        defer parsed.deinit(allocator);
+        try std.testing.expectEqual(@as(usize, 0), parsed.calls.len);
+        try std.testing.expectEqualStrings(raw, parsed.content);
+    }
+
+    // 3. Tool names containing key substrings without [ARGS] must not be split mid-name.
+    try expectRecoveredCall(allocator, "[TOOL_CALLS]run_command{\"cmd\":\"ls\"}", "run_command", null, "{\"cmd\":\"ls\"}");
+    try expectRecoveredCall(allocator, "[TOOL_CALLS]get_path{\"id\":1}", "get_path", null, "{\"id\":1}");
+    try expectRecoveredCall(allocator, "[TOOL_CALLS]search_query{\"q\":\"x\"}", "search_query", null, "{\"q\":\"x\"}");
+
+    // 4. Prose with ':' and '{...}' must fall back to raw text (no false positive).
+    const prose = "[TOOL_CALLS]Note: example {\"x\":1}";
+    {
+        var parsed = try parseOutput(allocator, 12, prose);
+        defer parsed.deinit(allocator);
+        try std.testing.expectEqual(@as(usize, 0), parsed.calls.len);
+        try std.testing.expectEqualStrings(prose, parsed.content);
+    }
+
+    // 5. JSON array arguments with trailing comma preserve outer array.
+    try expectRecoveredCall(allocator, "[TOOL_CALLS]batch[ARGS][{\"a\":2},]", "batch", null, "[{\"a\":2}]");
+
+    // 6. Duplicate or overlong (>40 char) model-supplied IDs fall back to unique deterministic IDs.
+    const dup_and_long = "[TOOL_CALLS]bash[ARGS]call_0[ARGS]{\"command\":\"a\"}[TOOL_CALLS]bash[ARGS]call_0[ARGS]{\"command\":\"b\"}[TOOL_CALLS]bash[ARGS]aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa[ARGS]{\"command\":\"c\"}";
+    {
+        var parsed = try parseOutput(allocator, 13, dup_and_long);
+        defer parsed.deinit(allocator);
+        try std.testing.expectEqual(@as(usize, 3), parsed.calls.len);
+        try std.testing.expectEqualStrings("call_0", parsed.calls[0].id);
+        try std.testing.expect(!std.mem.eql(u8, parsed.calls[0].id, parsed.calls[1].id));
+        try std.testing.expect(parsed.calls[2].id.len <= MAX_RECOVERED_CALL_ID_LEN);
+        try std.testing.expect(!std.mem.eql(u8, parsed.calls[1].id, parsed.calls[2].id));
+    }
+
+    // 7. Malformed element in a legacy JSON array rejects the array instead of silently dropping it.
+    const bad_legacy = "[TOOL_CALLS][{\"name\":\"bash\",\"arguments\":{\"command\":\"ls\"}},{\"bad\":1}]";
+    {
+        var parsed = try parseOutput(allocator, 14, bad_legacy);
+        defer parsed.deinit(allocator);
+        try std.testing.expectEqual(@as(usize, 0), parsed.calls.len);
+        try std.testing.expectEqualStrings(bad_legacy, parsed.content);
+    }
+
+    // 8. Literal [ARGS] / [CALL_ID] inside JSON strings of glued `name{...}` calls must not hijack header parsing.
+    try expectRecoveredCall(allocator, "[TOOL_CALLS]bash{\"command\":\"echo [ARGS]\"}", "bash", null, "{\"command\":\"echo [ARGS]\"}");
+    try expectRecoveredCall(allocator, "[TOOL_CALLS]bash{\"command\":\"echo [CALL_ID]foo[ARGS]bar\"}", "bash", null, "{\"command\":\"echo [CALL_ID]foo[ARGS]bar\"}");
+
+    // 9. Half-quoted keys after the first properly-quoted object member are recovered safely,
+    //    while truncated objects with half-quoted keys still fall back to raw text.
+    try expectRecoveredCall(allocator, "[TOOL_CALLS]read[ARGS]{\"limit\":60,path\":\"/tmp/a\"}", "read", null, "{\"limit\":60,\"path\":\"/tmp/a\"}");
+    const trunc_half_quoted = "[TOOL_CALLS]read[ARGS]{\"limit\":60,path\":\"/tmp/a";
+    {
+        var parsed = try parseOutput(allocator, 15, trunc_half_quoted);
+        defer parsed.deinit(allocator);
+        try std.testing.expectEqual(@as(usize, 0), parsed.calls.len);
+        try std.testing.expectEqualStrings(trunc_half_quoted, parsed.content);
+    }
 }

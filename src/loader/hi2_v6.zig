@@ -2287,3 +2287,174 @@ test "HI2 v6 SWAR bias subtraction (<128 lanes) and u24 multiply bit-exact parit
         try std.testing.expectEqual(m1, m2);
     }
 }
+
+test "HI2 v6 SWAR cid=2/5/17 shard identities match decodeTileV6 bit-for-bit" {
+    const spec2 = CODES_V6[2];
+    const spec5 = CODES_V6[5];
+    const spec17 = CODES_V6[17];
+    try std.testing.expectEqual(FAM_U24_TRI, spec2.fam);
+    try std.testing.expectEqual(FAM_U24_TRI, spec5.fam);
+    try std.testing.expectEqual(FAM_U24_P3SUM, spec17.fam);
+    try std.testing.expectEqual(@as(u8, 0), spec2.f_bits);
+    try std.testing.expectEqual(@as(u8, 1), spec5.f_bits);
+    try std.testing.expectEqual(@as(u8, 1), spec17.f_bits);
+    try std.testing.expectEqual(@as(u32, 4), spec5.delta);
+    try std.testing.expectEqual(@as(u32, 16), spec17.delta);
+
+    var prng = std.Random.DefaultPrng.init(0xD541_3C17);
+    const rng = prng.random();
+
+    // Exhaustive sweep of (ia, ib, fw1) for cid=17 !has_cb3 SWAR identity:
+    // va_pk = DEFAULT_CB3_A[ia] + 64, vb_pk = DEFAULT_CB3_B[ib] + 64,
+    // swar = ((va_pk + vb_pk + (fw1 << 5)) - 0x10101010) ^ 0x80808080
+    for (0..8) |ia| {
+        for (0..8) |ib| {
+            for (0..2) |fw1| {
+                const va: u32 = @intCast(@as(i32, DEFAULT_CB3_A[ia]) + 64);
+                const vb: u32 = @intCast(@as(i32, DEFAULT_CB3_B[ib]) + 64);
+                const va_pk = va *% 0x01010101;
+                const vb_pk = vb *% 0x01010101;
+                const fw1_pk = @as(u32, @intCast(fw1)) *% 0x01010101;
+                const swar = ((va_pk +% vb_pk +% (fw1_pk << 5)) -% 0x10101010) ^ 0x80808080;
+                const ref_val: i8 = @intCast(@as(i32, DEFAULT_CB3_A[ia]) + @as(i32, DEFAULT_CB3_B[ib]) +
+                    16 * (2 * @as(i32, @intCast(fw1)) - 1));
+                for (0..4) |lane| {
+                    const got: i8 = @bitCast(@as(u8, @truncate(swar >> @intCast(lane * 8))));
+                    try std.testing.expectEqual(ref_val, got);
+                }
+            }
+        }
+    }
+
+    // Random coarse + fine tile parity for cid=2, cid=5, cid=17 against decodeTileV6
+    var words2: [20]u32 = undefined;
+    var words5: [22]u32 = undefined;
+    var words17: [26]u32 = undefined;
+    var out_ref: [256]i8 = undefined;
+    for (0..32) |_| {
+        for (0..20) |i| words2[i] = rng.int(u32);
+        for (0..22) |i| words5[i] = rng.int(u32);
+        for (0..26) |i| words17[i] = rng.int(u32);
+
+        // cid=2 (ks_c=10, n_words=20): ((hi + 0x80808080) - lo) ^ 0x80808080
+        try decodeTileV6(2, &words2, null, null, true, &out_ref);
+        for (0..64) |t| {
+            const x = extractStreamBits24(&words2, t * 10 + 10);
+            const a = x *% U24_K0[t & 3];
+            const hi = (a >> 4) & 0x0F0F0F0F;
+            const lo = a & 0x0F0F0F0F;
+            const swar = ((hi +% 0x80808080) -% lo) ^ 0x80808080;
+            for (0..4) |lane| {
+                const got: i8 = @bitCast(@as(u8, @truncate(swar >> @intCast(lane * 8))));
+                try std.testing.expectEqual(out_ref[t * 4 + lane], got);
+            }
+        }
+
+        // cid=5 (ks_c=7, n_words=22, f_bits=1): ((hi + fw8 + 0x7C7C7C7C) - lo) ^ 0x80808080
+        try decodeTileV6(5, &words5, null, null, true, &out_ref);
+        for (0..64) |t| {
+            const x = extractStreamBits24(words5[0..14], t * 7 + 7);
+            const a = x *% U24_K0[t & 3];
+            const hi = (a >> 4) & 0x0F0F0F0F;
+            const lo = a & 0x0F0F0F0F;
+            const fw_word = words5[14 + (t >> 3)];
+            const fw1 = (fw_word >> @intCast(t & 7)) & 0x01010101;
+            const swar = ((hi +% (fw1 << 3) +% 0x7C7C7C7C) -% lo) ^ 0x80808080;
+            for (0..4) |lane| {
+                const got: i8 = @bitCast(@as(u8, @truncate(swar >> @intCast(lane * 8))));
+                try std.testing.expectEqual(out_ref[t * 4 + lane], got);
+            }
+        }
+
+        // cid=17 (ks_c=9, n_words=26, f_bits=1, !has_cb3):
+        // ((va_pk + vb_pk + (fw1 << 5)) - 0x10101010) ^ 0x80808080
+        try decodeTileV6(17, &words17, null, null, true, &out_ref);
+        for (0..64) |t| {
+            const x = extractStreamBits24(words17[0..18], t * 9 + 9);
+            const a = x *% U24_K0[t & 3];
+            const fw_word = words17[18 + (t >> 3)];
+            const fw1 = (fw_word >> @intCast(t & 7)) & 0x01010101;
+            var va_pk: u32 = 0;
+            var vb_pk: u32 = 0;
+            for (0..4) |lane| {
+                const sh: u5 = @intCast(lane * 8);
+                const ia = ((a >> sh) >> 5) & 7;
+                const ib = ((a >> sh) >> 1) & 7;
+                const va: u32 = @intCast(@as(i32, DEFAULT_CB3_A[ia]) + 64);
+                const vb: u32 = @intCast(@as(i32, DEFAULT_CB3_B[ib]) + 64);
+                va_pk |= va << sh;
+                vb_pk |= vb << sh;
+            }
+            const swar = ((va_pk +% vb_pk +% (fw1 << 5)) -% 0x10101010) ^ 0x80808080;
+            for (0..4) |lane| {
+                const got: i8 = @bitCast(@as(u8, @truncate(swar >> @intCast(lane * 8))));
+                try std.testing.expectEqual(out_ref[t * 4 + lane], got);
+            }
+        }
+    }
+
+    // Verify fast Wave32 circular bit-stream pair extractors (ksc10/cid=2, ksc9, ksc7)
+    // match extractStreamBits24 across all 32 lanes (t = 2*ln, 2*ln+1).
+    for (0..32) |ln| {
+        // ksc=10 (cid=2, 20 coarse words)
+        var s0_10: i32 = @as(i32, @intCast(2 * ln + 1)) * 10 - 24;
+        if (s0_10 < 0) s0_10 += 640;
+        const wi0_10: usize = @intCast(s0_10 >> 5);
+        const sb0_10: u32 = @intCast(s0_10 & 31);
+        const wi1_10: usize = if (wi0_10 + 1 < 20) wi0_10 + 1 else 0;
+        const wa_10 = words2[wi0_10];
+        const wb_10 = words2[wi1_10];
+        const x0_10 = (if (sb0_10 <= 8) (wa_10 >> @intCast(8 - sb0_10)) else alignBit32(wa_10, wb_10, 40 - sb0_10)) & 0xFFFFFF;
+        const x1_10 = alignBit32(wa_10, wb_10, 30 - sb0_10) & 0xFFFFFF;
+        try std.testing.expectEqual(extractStreamBits24(&words2, (2 * ln) * 10 + 10), x0_10);
+        try std.testing.expectEqual(extractStreamBits24(&words2, (2 * ln + 1) * 10 + 10), x1_10);
+
+        // ksc=9 (cid=17, 18 coarse words)
+        var s0_9: i32 = @as(i32, @intCast(2 * ln + 1)) * 9 - 24;
+        if (s0_9 < 0) s0_9 += 576;
+        const wi0_9: usize = @intCast(s0_9 >> 5);
+        const sb0_9: u32 = @intCast(s0_9 & 31);
+        const wi1_9: usize = if (wi0_9 + 1 < 18) wi0_9 + 1 else 0;
+        const wa_9 = words17[wi0_9];
+        const wb_9 = words17[wi1_9];
+        const x1_9 = alignBit32(wa_9, wb_9, 31 - sb0_9) & 0xFFFFFF;
+        const x0_9 = (if (sb0_9 < 9) (wa_9 >> @intCast(8 - sb0_9)) else alignBit32(wa_9, wb_9, 40 - sb0_9)) & 0xFFFFFF;
+        try std.testing.expectEqual(extractStreamBits24(words17[0..18], (2 * ln) * 9 + 9), x0_9);
+        try std.testing.expectEqual(extractStreamBits24(words17[0..18], (2 * ln + 1) * 9 + 9), x1_9);
+
+        // ksc=7 (cid=5, 14 coarse words)
+        var s0_7: i32 = @as(i32, @intCast(2 * ln + 1)) * 7 - 24;
+        if (s0_7 < 0) s0_7 += 448;
+        const wi0_7: usize = @intCast(s0_7 >> 5);
+        const sb0_7: u32 = @intCast(s0_7 & 31);
+        const wi1_7: usize = if (wi0_7 + 1 < 14) wi0_7 + 1 else 0;
+        const wa_7 = words5[wi0_7];
+        const wb_7 = words5[wi1_7];
+        const w31_7 = if (sb0_7 >= 2)
+            alignBit32(wa_7, wb_7, 33 - sb0_7)
+        else if (sb0_7 == 1)
+            wa_7
+        else
+            (wa_7 >> 1);
+        try std.testing.expectEqual(extractStreamBits24(words5[0..14], (2 * ln) * 7 + 7), (w31_7 >> 7) & 0xFFFFFF);
+        try std.testing.expectEqual(extractStreamBits24(words5[0..14], (2 * ln + 1) * 7 + 7), w31_7 & 0xFFFFFF);
+    }
+}
+
+fn alignBit32(hi: u32, lo: u32, shift: u32) u32 {
+    const sh: u5 = @intCast(shift & 31);
+    if (sh == 0) return lo;
+    const inv: u5 = @intCast(32 - @as(u32, sh));
+    return (lo >> sh) | (hi << inv);
+}
+
+fn extractStreamBits24(words: []const u32, end_pos_val: usize) u32 {
+    const end_pos: i64 = @intCast(end_pos_val);
+    const bc: u32 = @intCast(words.len * 32);
+    var x: u32 = 0;
+    for (0..24) |off| {
+        const bit = streamBit(words, bc, end_pos - 24 + @as(i64, @intCast(off)));
+        x = (x << 1) | bit;
+    }
+    return x;
+}

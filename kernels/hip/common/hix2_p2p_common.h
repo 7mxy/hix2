@@ -13,7 +13,7 @@ struct Hix2P2pValIdxPair {
 };
 
 struct Hix2P2pHierTopo {
-    uint32_t mode;            // 0 = coded_u4, 1 = int8_g32, 2 = raw_f16
+    uint32_t mode;            // 0=coded_u4, 1=i8g32, 2=raw_f32, 3=f16wire, 4=i8g32_3hop, 5=i8g32_f16s_3hop, 6=coded_u4_3hop
     uint32_t group_size;      // G peers per PCIe switch/island (>= 2)
     uint32_t n_islands;       // world / G (>= 2)
     uint32_t group_id;        // rank / G
@@ -24,14 +24,16 @@ struct Hix2P2pHierTopo {
 };
 
 // Decode hierarchical PCIe switch/island topology from `world`, `rank`, and `topo_cfg`:
-//   bits [1:0]: cross-island wire mode (0=coded_u4, 1=int8_g32, 2=raw_f16)
+//   bits [2:0]: hierarchical wire mode (0..3 = L2-only modes, 4 = 3-hop int8_g32 FP32 scale,
+//               5 = 3-hop int8_g32 FP16 scale, 6 = 3-hop lossless coded_u4)
+//   bit  [3]:   reserved (0)
 //   bits [7:4]: explicit group_size from TopoInfo (0 => infer world/2 for even world >= 4)
 __device__ __forceinline__ Hix2P2pHierTopo hix2_p2p_decode_hier_topo(
     uint32_t world,
     uint32_t rank,
     uint32_t topo_cfg) {
     Hix2P2pHierTopo t{};
-    t.mode = topo_cfg & 0x3u;
+    t.mode = topo_cfg & 0x7u;
     const uint32_t cfg_g = (topo_cfg >> 4) & 0xFu;
     const uint32_t g = (cfg_g != 0u)
         ? cfg_g

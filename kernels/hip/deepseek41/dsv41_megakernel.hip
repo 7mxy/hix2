@@ -570,12 +570,15 @@ __device__ __forceinline__ void dsv41_megakernel_body(
                 const uint32_t pairs = m_tokens * st->top_k;
                 const uint32_t inter = st->moe_inter_local;
                 G_CPTR(int32_t) rids = reinterpret_cast<G_CPTR(int32_t)>(st->router_ids_va);
+                G_CPTR(Hix2Hi2V6Desc) w2_descs = reinterpret_cast<G_CPTR(Hix2Hi2V6Desc)>(lay->moe_w2_descs_va);
                 for (uint32_t p = cta; p < pairs; p += mega_ctas) {
                     const uint32_t eid = static_cast<uint32_t>(rids[p]);
                     if (eid == kSkipEid || eid >= st->n_experts_local) continue;
+                    const uint32_t e_inter = w2_descs[eid].k_cols;
+                    const uint32_t e_col_off = w2_descs[eid].col_off;
                     phase_fwht_quant_f16_row(
-                        st->gate_buf_va, st->x_i8_va, st->x_sc_va, inter, p, p,
-                        st->moe_w2_col_off, st->hi2_rot_in, st->hi2_col_seed, tid, wave, lane, smem.red);
+                        st->gate_buf_va, st->x_i8_va, st->x_sc_va, e_inter, p, p,
+                        e_col_off, st->hi2_rot_in, st->hi2_col_seed, tid, wave, lane, smem.red, inter);
                 }
                 if ((lay->flags & HIX2_DS41_LAY_SHARED_ACTIVE) != 0u) {
                     const uint32_t sh_inter = st->shared_inter_local; // exact TP=2 1152 = 9 * 128

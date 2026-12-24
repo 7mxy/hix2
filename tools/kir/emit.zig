@@ -509,6 +509,16 @@ pub fn emitArchSpecZig(allocator: std.mem.Allocator) ![]u8 {
         \\        (if (prefetch) @as(u32, 1) << 31 else 0);
         \\}
         \\
+        \\/// Pack `Hix2V5GemmA8Args.out_f32` / `Hix2V5GemvA8GroupedArgs.out_f32` flag bits,
+        \\/// encoding an optional activation row stride (`x_stride`, multiple of 16, `0` => `K`)
+        \\/// in bits `8..23`.
+        \\pub fn v5GemmOutF32FlagsWithXStride(out_f32: bool, prefetch: bool, x_stride: u32) u32 {
+        \\    std.debug.assert((x_stride & 15) == 0);
+        \\    const k16: u32 = x_stride >> 4;
+        \\    std.debug.assert(k16 <= 0xFFFF);
+        \\    return v5GemmOutF32Flags(out_f32, prefetch) | (k16 << 8);
+        \\}
+        \\
         \\pub const RuntimeSchedulePlan = struct {
         \\    split_k: u32,
         \\    rast_m: u32,
@@ -799,6 +809,9 @@ pub fn emitArchSpecZig(allocator: std.mem.Allocator) ![]u8 {
         \\    try std.testing.expectEqual(@as(u32, 0), v5GemmOutF32Flags(false, false));
         \\    try std.testing.expectEqual(@as(u32, 1), v5GemmOutF32Flags(true, false));
         \\    try std.testing.expectEqual(@as(u32, (@as(u32, 1) << 31) | 1), v5GemmOutF32Flags(true, true));
+        \\    try std.testing.expectEqual(@as(u32, 0), v5GemmOutF32FlagsWithXStride(false, false, 0));
+        \\    try std.testing.expectEqual(@as(u32, 40 << 8), v5GemmOutF32FlagsWithXStride(false, false, 640));
+        \\    try std.testing.expectEqual(@as(u32, (@as(u32, 1) << 31) | (40 << 8) | 1), v5GemmOutF32FlagsWithXStride(true, true, 640));
         \\}
         \\
     );
@@ -1551,6 +1564,69 @@ pub fn emitHi2V6GemmHip(allocator: std.mem.Allocator) ![]u8 {
         \\    hix2_kir::kir_v6_pf_dot4_64x128x64_impl<true, true>(args);
         \\}
         \\
+        \\#if defined(HIX2_RDNA3)
+        \\extern "C" __global__ __launch_bounds__(256)
+        \\#else
+        \\extern "C" __global__ __launch_bounds__(256) __attribute__((amdgpu_waves_per_eu(10, 10)))
+        \\#endif
+        \\void hix2_v6_pf_dot4_64x128x64_plain8(Hix2V5GemmA8Args args) {
+        \\    hix2_kir::kir_v6_pf_dot4_64x128x64_plain8_impl(args);
+        \\}
+        \\
+        \\#if defined(HIX2_RDNA3)
+        \\extern "C" __global__ __launch_bounds__(256)
+        \\#else
+        \\extern "C" __global__ __launch_bounds__(256) __attribute__((amdgpu_waves_per_eu(10, 10)))
+        \\#endif
+        \\void hix2_v6_pf_dot4_32x128x64_cid2(Hix2V5GemmA8Args args) {
+        \\    hix2_kir::kir_v6_pf_dot4_32x128x64_soa_impl<2>(args);
+        \\}
+        \\
+        \\#if defined(HIX2_RDNA3)
+        \\extern "C" __global__ __launch_bounds__(256)
+        \\#else
+        \\extern "C" __global__ __launch_bounds__(256) __attribute__((amdgpu_waves_per_eu(10, 10)))
+        \\#endif
+        \\void hix2_v6_pf_dot4_32x128x64_cid5(Hix2V5GemmA8Args args) {
+        \\    hix2_kir::kir_v6_pf_dot4_32x128x64_soa_impl<5>(args);
+        \\}
+        \\
+        \\#if defined(HIX2_RDNA3)
+        \\extern "C" __global__ __launch_bounds__(256)
+        \\#else
+        \\extern "C" __global__ __launch_bounds__(256) __attribute__((amdgpu_waves_per_eu(10, 10)))
+        \\#endif
+        \\void hix2_v6_pf_dot4_32x128x64_cid6(Hix2V5GemmA8Args args) {
+        \\    hix2_kir::kir_v6_pf_dot4_32x128x64_soa_impl<6>(args);
+        \\}
+        \\
+        \\#if defined(HIX2_RDNA3)
+        \\extern "C" __global__ __launch_bounds__(256)
+        \\#else
+        \\extern "C" __global__ __launch_bounds__(256) __attribute__((amdgpu_waves_per_eu(10, 10)))
+        \\#endif
+        \\void hix2_v6_pf_dot4_32x128x64_cid17(Hix2V5GemmA8Args args) {
+        \\    hix2_kir::kir_v6_pf_dot4_32x128x64_soa_impl<17>(args);
+        \\}
+        \\
+        \\#if defined(HIX2_RDNA3)
+        \\extern "C" __global__ __launch_bounds__(256)
+        \\#else
+        \\extern "C" __global__ __launch_bounds__(256) __attribute__((amdgpu_waves_per_eu(10, 16)))
+        \\#endif
+        \\void hix2_v6_pf_dot4_32x128x64_soa_fast(Hix2V5GemmA8Args args) {
+        \\    hix2_kir::kir_v6_pf_dot4_32x128x64_soa_impl<-2>(args);
+        \\}
+        \\
+        \\#if defined(HIX2_RDNA3)
+        \\extern "C" __global__ __launch_bounds__(256)
+        \\#else
+        \\extern "C" __global__ __launch_bounds__(256) __attribute__((amdgpu_waves_per_eu(8, 8)))
+        \\#endif
+        \\void hix2_v6_pf_dot4_32x128x64_soa(Hix2V5GemmA8Args args) {
+        \\    hix2_kir::kir_v6_pf_dot4_32x128x64_soa_impl<-1>(args);
+        \\}
+        \\
     );
 
     return buf.toOwnedSlice(allocator);
@@ -1690,6 +1766,11 @@ pub fn emitMxfpGemmHip(allocator: std.mem.Allocator) ![]u8 {
         \\extern "C" __global__ __launch_bounds__(256)
         \\void hix2_mxfp8_w8a16_gemm_64x128(Hix2Mxfp8GemmArgs args) {
         \\    hix2_kir::kir_mxfp_gemm_64x128_impl<true>(args);
+        \\}
+        \\
+        \\extern "C" __global__ __launch_bounds__(256)
+        \\void hix2_mxfp8_w8a8_sdot4_gemm_64x128(Hix2Mxfp8GemmArgs args) {
+        \\    hix2_kir::kir_mxfp8_w8a8_sdot4_gemm_64x128_impl(args);
         \\}
         \\
         \\extern "C" __global__ __launch_bounds__(256)

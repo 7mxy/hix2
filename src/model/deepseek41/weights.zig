@@ -188,6 +188,7 @@ pub const Ds41ExpertBank = union(enum) {
         w2_col_off: u32,
         has_blk_scales: bool,
         has_cb3: bool = false,
+        has_variable_inter: bool = false,
         n_experts_global: u32,
         n_experts_local: u32,
         is_ep: bool,
@@ -199,6 +200,9 @@ pub const Ds41ExpertBank = union(enum) {
         moe_all_soa_shfl: bool = false,
         moe_all_w13_coal_ok: bool = false,
         all_soa: bool = false,
+        w1_cid_mask: u64 = 0,
+        w3_cid_mask: u64 = 0,
+        w2_cid_mask: u64 = 0,
     },
     mxfp: struct {
         is_mxfp8: bool,
@@ -267,10 +271,51 @@ pub const TpShardPlan = struct {
     n_experts_local: u32,
     moe_inter_local: u32,
     moe_inter_start: u32,
+    moe_ep_world: u32 = 1,
+    moe_ep_rank: u32 = 0,
+    moe_tp_world: u32 = 1,
+    moe_tp_rank: u32 = 0,
+    moe_inter_min: u32 = 0,
+    moe_stride_align: u32 = 0,
+    moe_inter_total: u32 = 0,
     head_sharded: bool = false,
     head_vocab_local: u32 = 0,
     head_vocab_offset: u32 = 0,
 };
+
+pub const MoeExpertSlice = struct {
+    start: u32,
+    count: u32,
+};
+
+/// Generalized rotated `moe_stride_align`-block intermediate slice for hybrid `TPxEP` MoE.
+/// Every `ei_loc` partitions `[0..moe_inter_total)` across `moe_tp_world` ranks with zero
+/// overlap/gaps, rotating remainder blocks by `(ei_loc * rem_b) % moe_tp_world` so every rank
+/// holds balanced total weights and VRAM across experts.
+pub fn planMoeExpertSlice(plan: TpShardPlan, ei_loc: u32) MoeExpertSlice {
+    if (plan.moe_tp_world <= 1) {
+        return .{ .start = plan.moe_inter_start, .count = plan.moe_inter_local };
+    }
+    const inter = if (plan.moe_inter_total > 0) plan.moe_inter_total else plan.moe_inter_local * plan.moe_tp_world;
+    const align_k = @max(@as(u32, 1), plan.moe_stride_align);
+    const n_blocks = inter / align_k;
+    const base_b = n_blocks / plan.moe_tp_world;
+    const rem_b = n_blocks % plan.moe_tp_world;
+    const rot = (ei_loc * rem_b) % plan.moe_tp_world;
+    var start_b: u32 = 0;
+    var my_b: u32 = base_b;
+    for (0..plan.moe_tp_world) |k_u| {
+        const k: u32 = @intCast(k_u);
+        const b_k = base_b + @as(u32, if (((k + plan.moe_tp_world - rot) % plan.moe_tp_world) < rem_b) 1 else 0);
+        if (k < plan.moe_tp_rank) {
+            start_b += b_k;
+        } else if (k == plan.moe_tp_rank) {
+            my_b = b_k;
+            break;
+        }
+    }
+    return .{ .start = start_b * align_k, .count = my_b * align_k };
+}
 
 pub const SharedShardMode = enum { exact, padded };
 
@@ -279,6 +324,17 @@ pub fn sharedShardModeFromEnv(m: util.env.Dsv41SharedShardEnv) SharedShardMode {
         .exact => .exact,
         .auto, .padded => .padded,
     };
+}
+
+pub fn hi2DescCidMaskBit(d: abi.Hix2Hi2V6Desc) u64 {
+    if ((d.flags & abi.HIX2_HI2V6_FLAG_SOA) == 0 or
+        (d.flags & abi.HIX2_HI2V6_FLAG_HAS_CB3) != 0 or
+        d.blk_k != 0 or
+        d.uniform_cid >= 63)
+    {
+        return @as(u64, 1) << 63;
+    }
+    return @as(u64, 1) << @intCast(d.uniform_cid);
 }
 
 pub fn planTpSharding(mc: *const model_config.ModelConfig, tp_world: u32, tp_rank: u32) !TpShardPlan {
@@ -352,12 +408,56 @@ pub fn planTpShardingEx(
     }
 
     const inter = mc.intermediate_size;
-    const moe_ep_ok = (tp_world > 1) and ((mc.n_routed_experts % tp_world) == 0);
-    const moe_tp_ok = (tp_world == 1) or
-        (!moe_ep_ok and (inter % tp_world) == 0 and ((inter / tp_world) % quant_align) == 0 and
-            (mc.hi2_blk_k == 0 or ((inter / tp_world) % mc.hi2_blk_k) == 0));
-    if (!moe_ep_ok and !moe_tp_ok) {
-        return error.UnsupportedTpGeometry;
+    var moe_ep_world: u32 = 1;
+    var moe_ep_rank: u32 = 0;
+    var moe_tp_world: u32 = 1;
+    var moe_tp_rank: u32 = 0;
+    var moe_inter_local: u32 = inter;
+    var moe_inter_min: u32 = inter;
+    var moe_inter_start: u32 = 0;
+    var moe_is_ep: bool = false;
+    var n_experts_local: u32 = mc.n_routed_experts;
+
+    if (mc.quant_format.isHi2V6() and mc.hi2_blk_k == 0 and tp_world >= 4 and (inter % stride_align) == 0) {
+        const n_blocks = inter / stride_align;
+        var cand_tp: u32 = @min(tp_world, @as(u32, 4));
+        while (cand_tp > 1) : (cand_tp /= 2) {
+            const cand_ep = tp_world / cand_tp;
+            if ((tp_world % cand_tp) == 0 and n_blocks >= cand_tp and (mc.n_routed_experts % cand_ep) == 0) {
+                moe_tp_world = cand_tp;
+                moe_ep_world = cand_ep;
+                break;
+            }
+        }
+    }
+    if (moe_tp_world > 1) {
+        moe_ep_rank = tp_rank / moe_tp_world;
+        moe_tp_rank = tp_rank % moe_tp_world;
+        moe_is_ep = (moe_ep_world > 1);
+        n_experts_local = mc.n_routed_experts / moe_ep_world;
+        const n_blocks = inter / stride_align;
+        const base_b = n_blocks / moe_tp_world;
+        const rem_b = n_blocks % moe_tp_world;
+        moe_inter_min = base_b * stride_align;
+        moe_inter_local = (base_b + @as(u32, if (rem_b > 0) 1 else 0)) * stride_align;
+        moe_inter_start = if (rem_b == 0) moe_tp_rank * moe_inter_local else 0;
+    } else {
+        const moe_ep_ok = (tp_world > 1) and ((mc.n_routed_experts % tp_world) == 0);
+        const moe_tp_ok = (tp_world == 1) or
+            (!moe_ep_ok and (inter % tp_world) == 0 and ((inter / tp_world) % quant_align) == 0 and
+                (mc.hi2_blk_k == 0 or ((inter / tp_world) % mc.hi2_blk_k) == 0));
+        if (!moe_ep_ok and !moe_tp_ok) {
+            return error.UnsupportedTpGeometry;
+        }
+        moe_is_ep = !moe_tp_ok;
+        moe_ep_world = if (moe_is_ep) tp_world else 1;
+        moe_ep_rank = if (moe_is_ep) tp_rank else 0;
+        moe_tp_world = if (moe_tp_ok) tp_world else 1;
+        moe_tp_rank = if (moe_tp_ok) tp_rank else 0;
+        n_experts_local = if (moe_tp_ok) mc.n_routed_experts else (mc.n_routed_experts / tp_world);
+        moe_inter_local = if (moe_tp_ok) (inter / tp_world) else inter;
+        moe_inter_min = moe_inter_local;
+        moe_inter_start = if (moe_tp_ok) (tp_rank * (inter / tp_world)) else 0;
     }
 
     const head_sharded = (tp_world > 1 and (mc.vocab_size % tp_world) == 0 and (mc.vocab_size / tp_world) >= 256);
@@ -375,10 +475,17 @@ pub fn planTpShardingEx(
         .shared_sharded = shared_sharded,
         .shared_inter_local = shared_inter_loc,
         .shared_inter_start = shared_inter_start,
-        .moe_is_ep = !moe_tp_ok,
-        .n_experts_local = if (moe_tp_ok) mc.n_routed_experts else (mc.n_routed_experts / tp_world),
-        .moe_inter_local = if (moe_tp_ok) (inter / tp_world) else inter,
-        .moe_inter_start = if (moe_tp_ok) (tp_rank * (inter / tp_world)) else 0,
+        .moe_is_ep = moe_is_ep,
+        .n_experts_local = n_experts_local,
+        .moe_inter_local = moe_inter_local,
+        .moe_inter_start = moe_inter_start,
+        .moe_ep_world = moe_ep_world,
+        .moe_ep_rank = moe_ep_rank,
+        .moe_tp_world = moe_tp_world,
+        .moe_tp_rank = moe_tp_rank,
+        .moe_inter_min = moe_inter_min,
+        .moe_stride_align = stride_align,
+        .moe_inter_total = inter,
         .head_sharded = head_sharded,
         .head_vocab_local = head_vocab_local,
         .head_vocab_offset = head_vocab_offset,
@@ -1713,24 +1820,26 @@ fn measureLayerExpertGeom(
         var total_expert_bytes: usize = 0;
         for (0..plan.n_experts_local) |ei_loc| {
             const geid: u32 = if (plan.moe_is_ep)
-                @intCast(ei_loc * plan.tp_world + plan.tp_rank)
+                @intCast(ei_loc * plan.moe_ep_world + plan.moe_ep_rank)
             else
                 @intCast(ei_loc);
+            const es = planMoeExpertSlice(plan, @intCast(ei_loc));
+            const is_sliced = (es.count < mc.intermediate_size) or (es.start != 0);
             var sum_e: usize = 0;
             inline for (.{ "w1", "w3", "w2" }) |part| {
                 const p = try std.fmt.bufPrint(&nb, "layers.{d}.ffn.experts.{d}.{s}", .{ layer, geid, part });
                 const is_w2 = comptime std.mem.eql(u8, part, "w2");
-                const exact_b: usize = @intCast(if (!plan.moe_is_ep and plan.moe_inter_local < mc.intermediate_size)
+                const exact_b: usize = @intCast(if (is_sliced)
                     try hi2_blob.measureSingleHi2V6BlobSlicedBytes(
                         allocator,
                         src.dir,
                         p,
                         mc.hi2_rot_in,
                         mc.hi2_blk_k,
-                        if (is_w2) 0 else plan.moe_inter_start,
-                        if (is_w2) 0 else plan.moe_inter_local,
-                        if (is_w2) plan.moe_inter_start else 0,
-                        if (is_w2) plan.moe_inter_local else 0,
+                        if (is_w2) 0 else es.start,
+                        if (is_w2) 0 else es.count,
+                        if (is_w2) es.start else 0,
+                        if (is_w2) es.count else 0,
                     )
                 else
                     try hi2_blob.measureSingleHi2V6BlobBytes(src.dir, p, mc.hi2_rot_in, mc.hi2_blk_k));
@@ -2703,14 +2812,20 @@ pub fn loadFromPathEx(
             var w2_d0: abi.Hix2Hi2V6Desc = std.mem.zeroes(abi.Hix2Hi2V6Desc);
             var has_blk = false;
             var has_cb3 = false;
+            var w1_cid_mask: u64 = 0;
+            var w3_cid_mask: u64 = 0;
+            var w2_cid_mask: u64 = 0;
             if (pager_opt) |ep| {
                 for (0..ne_loc) |ei_loc| {
-                    const geid: usize = if (plan.moe_is_ep) ei_loc * tp_world + tp_rank else ei_loc;
-                    const b1 = try loadHi2BlobSliced(allocator, src.dir, try std.fmt.bufPrint(&nb, "layers.{d}.ffn.experts.{d}.w1", .{ l, geid }), &mc, w1_spec);
+                    const geid: usize = if (plan.moe_is_ep) ei_loc * plan.moe_ep_world + plan.moe_ep_rank else ei_loc;
+                    const es = planMoeExpertSlice(plan, @intCast(ei_loc));
+                    const ew1_spec = MatrixSliceSpec{ .row_start = es.start, .row_count = es.count };
+                    const ew2_spec = MatrixSliceSpec{ .col_start = es.start, .col_count = es.count };
+                    const b1 = try loadHi2BlobSliced(allocator, src.dir, try std.fmt.bufPrint(&nb, "layers.{d}.ffn.experts.{d}.w1", .{ l, geid }), &mc, ew1_spec);
                     defer allocator.free(b1);
-                    const b3 = try loadHi2BlobSliced(allocator, src.dir, try std.fmt.bufPrint(&nb, "layers.{d}.ffn.experts.{d}.w3", .{ l, geid }), &mc, w1_spec);
+                    const b3 = try loadHi2BlobSliced(allocator, src.dir, try std.fmt.bufPrint(&nb, "layers.{d}.ffn.experts.{d}.w3", .{ l, geid }), &mc, ew1_spec);
                     defer allocator.free(b3);
-                    const b2 = try loadHi2BlobSliced(allocator, src.dir, try std.fmt.bufPrint(&nb, "layers.{d}.ffn.experts.{d}.w2", .{ l, geid }), &mc, w2_spec);
+                    const b2 = try loadHi2BlobSliced(allocator, src.dir, try std.fmt.bufPrint(&nb, "layers.{d}.ffn.experts.{d}.w2", .{ l, geid }), &mc, ew2_spec);
                     defer allocator.free(b2);
                     var r1: [1]abi.Hix2Hi2V6Desc = undefined;
                     var r3: [1]abi.Hix2Hi2V6Desc = undefined;
@@ -2724,6 +2839,9 @@ pub fn loadFromPathEx(
                     }
                     if (r1[0].blk_k != 0 or r3[0].blk_k != 0 or r2[0].blk_k != 0) has_blk = true;
                     if (((r1[0].flags | r3[0].flags | r2[0].flags) & abi.HIX2_HI2V6_FLAG_HAS_CB3) != 0) has_cb3 = true;
+                    w1_cid_mask |= hi2DescCidMaskBit(r1[0]);
+                    w3_cid_mask |= hi2DescCidMaskBit(r3[0]);
+                    w2_cid_mask |= hi2DescCidMaskBit(r2[0]);
                     try ep.stageHi2Expert(li, ei_loc, b1, b3, b2, r1[0], r3[0], r2[0]);
                 }
                 const pls = &ep.layers[li];
@@ -2738,15 +2856,19 @@ pub fn loadFromPathEx(
                     .w2_col_off = plan.moe_inter_start,
                     .has_blk_scales = has_blk,
                     .has_cb3 = has_cb3,
+                    .has_variable_inter = (plan.moe_inter_min != plan.moe_inter_local),
                     .n_experts_global = mc.n_routed_experts,
                     .n_experts_local = plan.n_experts_local,
                     .is_ep = plan.moe_is_ep,
-                    .ep_rank = tp_rank,
-                    .ep_world = tp_world,
+                    .ep_rank = plan.moe_ep_rank,
+                    .ep_world = plan.moe_ep_world,
                     .desc0_w1 = w1_d0,
                     .desc0_w2 = w2_d0,
                     .offloaded = (ep.layerVramSlots(li) < ne_loc),
                     .moe_all_soa_shfl = false,
+                    .w1_cid_mask = w1_cid_mask,
+                    .w3_cid_mask = w3_cid_mask,
+                    .w2_cid_mask = w2_cid_mask,
                 } };
             } else {
                 const w1_descs = try allocator.alloc(abi.Hix2Hi2V6Desc, ne_loc);
@@ -2771,12 +2893,15 @@ pub fn loadFromPathEx(
                     }
                 };
                 for (0..ne_loc) |ei_loc| {
-                    const geid: usize = if (plan.moe_is_ep) ei_loc * tp_world + tp_rank else ei_loc;
-                    const b1 = try loadHi2BlobSliced(allocator, src.dir, try std.fmt.bufPrint(&nb, "layers.{d}.ffn.experts.{d}.w1", .{ l, geid }), &mc, w1_spec);
+                    const geid: usize = if (plan.moe_is_ep) ei_loc * plan.moe_ep_world + plan.moe_ep_rank else ei_loc;
+                    const es = planMoeExpertSlice(plan, @intCast(ei_loc));
+                    const ew1_spec = MatrixSliceSpec{ .row_start = es.start, .row_count = es.count };
+                    const ew2_spec = MatrixSliceSpec{ .col_start = es.start, .col_count = es.count };
+                    const b1 = try loadHi2BlobSliced(allocator, src.dir, try std.fmt.bufPrint(&nb, "layers.{d}.ffn.experts.{d}.w1", .{ l, geid }), &mc, ew1_spec);
                     defer allocator.free(b1);
-                    const b3 = try loadHi2BlobSliced(allocator, src.dir, try std.fmt.bufPrint(&nb, "layers.{d}.ffn.experts.{d}.w3", .{ l, geid }), &mc, w1_spec);
+                    const b3 = try loadHi2BlobSliced(allocator, src.dir, try std.fmt.bufPrint(&nb, "layers.{d}.ffn.experts.{d}.w3", .{ l, geid }), &mc, ew1_spec);
                     defer allocator.free(b3);
-                    const b2 = try loadHi2BlobSliced(allocator, src.dir, try std.fmt.bufPrint(&nb, "layers.{d}.ffn.experts.{d}.w2", .{ l, geid }), &mc, w2_spec);
+                    const b2 = try loadHi2BlobSliced(allocator, src.dir, try std.fmt.bufPrint(&nb, "layers.{d}.ffn.experts.{d}.w2", .{ l, geid }), &mc, ew2_spec);
                     defer allocator.free(b2);
                     w1_descs[ei_loc] = (try uploadHi2MatrixFromBlob(device, &l_arena, b1, false)).desc;
                     w3_descs[ei_loc] = (try uploadHi2MatrixFromBlob(device, &l_arena, b3, false)).desc;
@@ -2784,6 +2909,9 @@ pub fn loadFromPathEx(
                     if (w1_descs[ei_loc].blk_k != 0 or w3_descs[ei_loc].blk_k != 0 or w2_descs[ei_loc].blk_k != 0) has_blk = true;
                     if (((w1_descs[ei_loc].flags | w3_descs[ei_loc].flags | w2_descs[ei_loc].flags) & abi.HIX2_HI2V6_FLAG_HAS_CB3) != 0) has_cb3 = true;
                     if (((w1_descs[ei_loc].flags & w3_descs[ei_loc].flags & w2_descs[ei_loc].flags) & abi.HIX2_HI2V6_FLAG_SOA) == 0) all_soa = false;
+                    w1_cid_mask |= hi2DescCidMaskBit(w1_descs[ei_loc]);
+                    w3_cid_mask |= hi2DescCidMaskBit(w3_descs[ei_loc]);
+                    w2_cid_mask |= hi2DescCidMaskBit(w2_descs[ei_loc]);
                     if (!ShflCheck.ok(w1_descs[ei_loc]) or !ShflCheck.ok(w3_descs[ei_loc]) or !ShflCheck.ok(w2_descs[ei_loc])) {
                         all_soa_shfl = false;
                     }
@@ -2805,17 +2933,21 @@ pub fn loadFromPathEx(
                     .w2_col_off = plan.moe_inter_start,
                     .has_blk_scales = has_blk,
                     .has_cb3 = has_cb3,
+                    .has_variable_inter = (plan.moe_inter_min != plan.moe_inter_local),
                     .n_experts_global = mc.n_routed_experts,
                     .n_experts_local = plan.n_experts_local,
                     .is_ep = plan.moe_is_ep,
-                    .ep_rank = tp_rank,
-                    .ep_world = tp_world,
+                    .ep_rank = plan.moe_ep_rank,
+                    .ep_world = plan.moe_ep_world,
                     .desc0_w1 = w1_descs[0],
                     .desc0_w2 = w2_descs[0],
                     .offloaded = false,
                     .moe_all_soa_shfl = all_soa_shfl,
                     .moe_all_w13_coal_ok = all_w13_coal_ok,
                     .all_soa = all_soa,
+                    .w1_cid_mask = w1_cid_mask,
+                    .w3_cid_mask = w3_cid_mask,
+                    .w2_cid_mask = w2_cid_mask,
                 } };
             }
         } else if (is_metal and !is_moe_resident) blk_pool: {
@@ -3400,23 +3532,79 @@ test "deepseek41 planTpSharding selects TP vs EP fallback for HI2 v6 vs MXFP" {
     try std.testing.expectEqual(mc_hi2.intermediate_size, p_hi2_2.moe_inter_local);
 
     const p_hi2_4 = try planTpSharding(&mc_hi2, 4, 2);
-    try std.testing.expect(p_hi2_4.moe_is_ep);
-    try std.testing.expectEqual(@as(u32, 32), p_hi2_4.n_experts_local);
+    try std.testing.expect(!p_hi2_4.moe_is_ep);
+    try std.testing.expectEqual(@as(u32, 4), p_hi2_4.moe_tp_world);
+    try std.testing.expectEqual(@as(u32, 1), p_hi2_4.moe_ep_world);
+    try std.testing.expectEqual(@as(u32, 128), p_hi2_4.n_experts_local);
+    try std.testing.expectEqual(@as(u32, 384), p_hi2_4.moe_inter_local);
     try std.testing.expect(p_hi2_4.shared_sharded);
 
     var mc_hi2_2304 = mc_hi2;
     mc_hi2_2304.intermediate_size = 2304;
     const p_hi2_2304_4 = try planTpSharding(&mc_hi2_2304, 4, 2);
-    try std.testing.expect(p_hi2_2304_4.moe_is_ep);
-    try std.testing.expectEqual(@as(u32, 32), p_hi2_2304_4.n_experts_local);
+    try std.testing.expect(!p_hi2_2304_4.moe_is_ep);
+    try std.testing.expectEqual(@as(u32, 4), p_hi2_2304_4.moe_tp_world);
+    try std.testing.expectEqual(@as(u32, 1), p_hi2_2304_4.moe_ep_world);
+    try std.testing.expectEqual(@as(u32, 128), p_hi2_2304_4.n_experts_local);
+    try std.testing.expectEqual(@as(u32, 640), p_hi2_2304_4.moe_inter_local);
+    try std.testing.expectEqual(@as(u32, 512), p_hi2_2304_4.moe_inter_min);
     try std.testing.expect(p_hi2_2304_4.shared_sharded);
 
     const p_hi2_8 = try planTpSharding(&mc_hi2, 8, 5);
     try std.testing.expect(p_hi2_8.moe_is_ep);
-    try std.testing.expectEqual(@as(u32, 16), p_hi2_8.n_experts_local);
+    try std.testing.expectEqual(@as(u32, 2), p_hi2_8.moe_ep_world);
+    try std.testing.expectEqual(@as(u32, 1), p_hi2_8.moe_ep_rank);
+    try std.testing.expectEqual(@as(u32, 4), p_hi2_8.moe_tp_world);
+    try std.testing.expectEqual(@as(u32, 1), p_hi2_8.moe_tp_rank);
+    try std.testing.expectEqual(@as(u32, 64), p_hi2_8.n_experts_local);
+    try std.testing.expectEqual(@as(u32, 384), p_hi2_8.moe_inter_local);
     try std.testing.expect(!p_hi2_8.shared_active);
     try std.testing.expect(p_hi2_8.shared_sharded);
     try std.testing.expectEqual(@as(u32, 384), p_hi2_8.shared_inter_local);
+
+    // Hybrid TP=4 x EP=2 for DSV4.1 HI2-2.8bpw (inter=2304=18*128, ne=384, TP=8).
+    var mc_ds41_hi2 = mc_hi2;
+    mc_ds41_hi2.intermediate_size = 2304;
+    mc_ds41_hi2.n_routed_experts = 384;
+    var rank_total_inter: [8]u64 = @splat(0);
+    for (0..8) |r| {
+        const p = try planTpSharding(&mc_ds41_hi2, 8, @intCast(r));
+        try std.testing.expect(p.moe_is_ep);
+        try std.testing.expectEqual(@as(u32, 2), p.moe_ep_world);
+        try std.testing.expectEqual(@as(u32, @intCast(r / 4)), p.moe_ep_rank);
+        try std.testing.expectEqual(@as(u32, 4), p.moe_tp_world);
+        try std.testing.expectEqual(@as(u32, @intCast(r % 4)), p.moe_tp_rank);
+        try std.testing.expectEqual(@as(u32, 192), p.n_experts_local);
+        try std.testing.expectEqual(@as(u32, 640), p.moe_inter_local);
+        try std.testing.expectEqual(@as(u32, 512), p.moe_inter_min);
+        try std.testing.expectEqual(@as(u32, 128), p.moe_stride_align);
+        try std.testing.expectEqual(@as(u32, 2304), p.moe_inter_total);
+        for (0..p.n_experts_local) |ei| {
+            const es = planMoeExpertSlice(p, @intCast(ei));
+            try std.testing.expect((es.start % 128) == 0 and (es.count % 128) == 0);
+            try std.testing.expect(es.count == 512 or es.count == 640);
+            rank_total_inter[r] += es.count;
+        }
+    }
+    // Every rank holds identical total intermediate rows (96*640 + 96*512 = 110592 = 48*2304).
+    for (rank_total_inter) |tot_i| {
+        try std.testing.expectEqual(@as(u64, 48 * 2304), tot_i);
+    }
+    // Every local expert partitions [0..2304) with zero overlap and zero gaps.
+    for (0..192) |ei| {
+        for (0..2) |ep_r| {
+            var cursor: u32 = 0;
+            for (0..4) |tp_r| {
+                const p = try planTpSharding(&mc_ds41_hi2, 8, @intCast(ep_r * 4 + tp_r));
+                const es = planMoeExpertSlice(p, @intCast(ei));
+                try std.testing.expectEqual(cursor, es.start);
+                const exp_cnt: u32 = if (((ei & 1) == 0 and tp_r < 2) or ((ei & 1) == 1 and tp_r >= 2)) 640 else 512;
+                try std.testing.expectEqual(exp_cnt, es.count);
+                cursor += es.count;
+            }
+            try std.testing.expectEqual(@as(u32, 2304), cursor);
+        }
+    }
 
     const p_hi2_8_r0 = try planTpSharding(&mc_hi2, 8, 0);
     try std.testing.expect(p_hi2_8_r0.shared_active);
@@ -3971,4 +4159,33 @@ test "deepseek41 TrellisMX TP=8 sharding keeps 64-element blk_k alignment and EP
     const plan_odd = try planTpSharding(&mc, 8, 3);
     try std.testing.expect(!plan_odd.shared_active);
     try std.testing.expectEqual(@as(u32, 48), plan_odd.n_experts_local);
+}
+
+test "deepseek41 hi2DescCidMaskBit tracks uniform SoA CIDs and fallback sentinel" {
+    var d = std.mem.zeroes(abi.Hix2Hi2V6Desc);
+    d.flags = abi.HIX2_HI2V6_FLAG_SOA;
+    d.uniform_cid = 6;
+    try std.testing.expectEqual(@as(u64, 1) << 6, hi2DescCidMaskBit(d));
+
+    d.uniform_cid = 17;
+    try std.testing.expectEqual(@as(u64, 1) << 17, hi2DescCidMaskBit(d));
+
+    d.uniform_cid = 33;
+    try std.testing.expectEqual(@as(u64, 1) << 33, hi2DescCidMaskBit(d));
+
+    var cb3 = d;
+    cb3.flags |= abi.HIX2_HI2V6_FLAG_HAS_CB3;
+    try std.testing.expectEqual(@as(u64, 1) << 63, hi2DescCidMaskBit(cb3));
+
+    var blk = d;
+    blk.blk_k = 128;
+    try std.testing.expectEqual(@as(u64, 1) << 63, hi2DescCidMaskBit(blk));
+
+    var aos = d;
+    aos.flags = 0;
+    try std.testing.expectEqual(@as(u64, 1) << 63, hi2DescCidMaskBit(aos));
+
+    var oob = d;
+    oob.uniform_cid = 63;
+    try std.testing.expectEqual(@as(u64, 1) << 63, hi2DescCidMaskBit(oob));
 }

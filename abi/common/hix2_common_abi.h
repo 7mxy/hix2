@@ -239,6 +239,20 @@ struct Hix2P2pAllReduceArgs {
     uint32_t pad;
 };
 
+struct Hix2P2pAllReduceMhcArgs {
+    uint64_t p2p_state_va;
+    uint64_t in_va;      /* uint16_t[n_elems] local partial delta (f16) */
+    uint64_t out_va;     /* optional uint16_t[n_elems] or 0 to skip delta write */
+    uint64_t res_va;     /* f16 or f32[m_tokens, 4, hidden] updated in-place */
+    uint64_t gates_va;   /* float[m_tokens, 24] */
+    uint32_t n_elems;    /* m_tokens * hidden */
+    uint32_t n_blocks;
+    uint32_t hidden;
+    uint32_t res_is_f32; /* 1 = fp32 res_va, 0 = fp16 res_va */
+    uint32_t pad;        /* [1:0]=wire_mode (0=coded_u4,1=i8,2=f32,3=f16_ov), [7:4]=group_size */
+    uint32_t pad1;
+};
+
 struct Hix2P2pAllReducePipeArgs {
     uint64_t p2p_state_va;
     uint64_t in_va;
@@ -339,6 +353,7 @@ typedef struct {
 static_assert(sizeof(Hix2BlitDesc) == 32, "Hix2BlitDesc size");
 static_assert(sizeof(Hix2AqlChainTicket) == 24, "Hix2AqlChainTicket size");
 static_assert(sizeof(Hix2P2pAllReducePipeArgs) == 88, "Hix2P2pAllReducePipeArgs size");
+static_assert(sizeof(Hix2P2pAllReduceMhcArgs) == 64, "Hix2P2pAllReduceMhcArgs size");
 static_assert(sizeof(Hix2MetalVisionPrepArgs) == 64, "Hix2MetalVisionPrepArgs size");
 #endif
 

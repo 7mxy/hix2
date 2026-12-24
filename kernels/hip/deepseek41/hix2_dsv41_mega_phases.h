@@ -782,10 +782,12 @@ __device__ __forceinline__ void phase_fwht_quant_f16_row(
     uint32_t tid,
     uint32_t wave,
     uint32_t lane,
-    float* s_red) {
+    float* s_red,
+    uint32_t row_stride = 0u) {
     const uint32_t tiles = dim >> 7;
-    G_CPTR(uint16_t) xr = reinterpret_cast<G_CPTR(uint16_t)>(x_f16_va) + static_cast<uint64_t>(row_in) * dim;
-    G_PTR(int8_t) oi8 = reinterpret_cast<G_PTR(int8_t)>(out_i8_va) + static_cast<uint64_t>(row_out) * dim;
+    const uint32_t st = (row_stride > 0u) ? row_stride : dim;
+    G_CPTR(uint16_t) xr = reinterpret_cast<G_CPTR(uint16_t)>(x_f16_va) + static_cast<uint64_t>(row_in) * st;
+    G_PTR(int8_t) oi8 = reinterpret_cast<G_PTR(int8_t)>(out_i8_va) + static_cast<uint64_t>(row_out) * st;
     G_PTR(float) osc = reinterpret_cast<G_PTR(float)>(out_sc_va) + static_cast<uint64_t>(row_out);
     float local_am = 0.0f;
     for (uint32_t t = wave; t < tiles; t += kWaves) {
@@ -1254,8 +1256,12 @@ __device__ __forceinline__ void phase_v6_dispatch_site(
                         eval_row = r_base;
                         desc = &reinterpret_cast<G_CPTR(Hix2Hi2V6Desc)>(
                             (sub == 0u) ? lay_d->moe_w1_descs_va : lay_d->moe_w3_descs_va)[g_idx];
-                        x_u32 = reinterpret_cast<G_CPTR(uint32_t)>(st_d->x_i8_va + static_cast<uint64_t>(m_idx) * h_d);
-                        x_sc = reinterpret_cast<G_CPTR(float)>(st_d->x_sc_va)[m_idx];
+                        if (eval_row >= desc->r_total) {
+                            active = false;
+                        } else {
+                            x_u32 = reinterpret_cast<G_CPTR(uint32_t)>(st_d->x_i8_va + static_cast<uint64_t>(m_idx) * h_d);
+                            x_sc = reinterpret_cast<G_CPTR(float)>(st_d->x_sc_va)[m_idx];
+                        }
                     } else if (site_d == kSiteMoeW2) {
                         eval_row = r_base;
                         if (sub_idx == kSkipEid) {

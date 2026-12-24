@@ -1240,3 +1240,544 @@ void hix2_ds41_router_quant_x_i8(Hix2Ds41RmsNormFwhtArgs a) {
         out_i8[c] = static_cast<int8_t>(qv);
     }
 }
+
+// Vectorized uint4 (8x f16 per thread, 2048 elements/CTA) MoE output accumulator.
+// Reduces grid count by 8x vs scalar moe_accum, broadcasts weights[0..top_k-1] via LDS,
+// and uniformly skips zero-weight EP slots.
+extern "C" __global__ __launch_bounds__(256)
+void hix2_ds41_moe_accum_vec8(Hix2Ds41MoeAccumArgs a) {
+    const uint32_t m = blockIdx.x;
+    const uint32_t tid = threadIdx.x;
+    const uint32_t d0 = (blockIdx.y * 256u + tid) * 8u;
+    if (m >= a.m_tokens || a.top_k > 16u || (a.hidden & 7u) != 0u) return;
+
+    const bool vec_ok = ((a.routed_va | a.shared_va | a.out_va) & 15ull) == 0ull;
+    if (!vec_ok) {
+        G_CPTR(uint16_t) routed = reinterpret_cast<G_CPTR(uint16_t)>(a.routed_va);
+        G_CPTR(float) weights = reinterpret_cast<G_CPTR(float)>(a.weights_va) + static_cast<uint64_t>(m) * a.top_k;
+        for (uint32_t i = 0u; i < 8u; ++i) {
+            const uint32_t d = d0 + i;
+            if (d >= a.hidden) break;
+            float acc = 0.0f;
+            for (uint32_t s = 0u; s < a.top_k; ++s) {
+                const float w = weights[s];
+                if (w != 0.0f) {
+                    acc = fmaf(w, hix2_h_bits2f(routed[static_cast<uint64_t>(m * a.top_k + s) * a.hidden + d]), acc);
+                }
+            }
+            if (a.has_shared != 0u && a.shared_va != 0ull) {
+                acc += hix2_h_bits2f(reinterpret_cast<G_CPTR(uint16_t)>(a.shared_va)[static_cast<uint64_t>(m) * a.hidden + d]);
+            }
+            reinterpret_cast<G_PTR(uint16_t)>(a.out_va)[static_cast<uint64_t>(m) * a.hidden + d] = hix2_f2h_bits(acc);
+        }
+        return;
+    }
+
+    __shared__ float s_w[16];
+    G_CPTR(float) weights = reinterpret_cast<G_CPTR(float)>(a.weights_va) + static_cast<uint64_t>(m) * a.top_k;
+    if (tid < a.top_k) s_w[tid] = weights[tid];
+    __syncthreads();
+
+    if (d0 >= a.hidden) return;
+    G_CPTR(uint16_t) routed = reinterpret_cast<G_CPTR(uint16_t)>(a.routed_va);
+    float acc[8];
+    #pragma unroll
+    for (int i = 0; i < 8; ++i) acc[i] = 0.0f;
+
+    for (uint32_t s = 0u; s < a.top_k; ++s) {
+        const float w = s_w[s];
+        if (w == 0.0f) continue;
+        const uint4 v4 = *reinterpret_cast<G_CPTR(uint4)>(routed + static_cast<uint64_t>(m * a.top_k + s) * a.hidden + d0);
+        float f0, f1, f2, f3, f4, f5, f6, f7;
+        hix2_unpack_h2_word(v4.x, f0, f1);
+        hix2_unpack_h2_word(v4.y, f2, f3);
+        hix2_unpack_h2_word(v4.z, f4, f5);
+        hix2_unpack_h2_word(v4.w, f6, f7);
+        acc[0] = fmaf(w, f0, acc[0]);
+        acc[1] = fmaf(w, f1, acc[1]);
+        acc[2] = fmaf(w, f2, acc[2]);
+        acc[3] = fmaf(w, f3, acc[3]);
+        acc[4] = fmaf(w, f4, acc[4]);
+        acc[5] = fmaf(w, f5, acc[5]);
+        acc[6] = fmaf(w, f6, acc[6]);
+        acc[7] = fmaf(w, f7, acc[7]);
+    }
+    if (a.has_shared != 0u && a.shared_va != 0ull) {
+        const uint4 sh4 = *reinterpret_cast<G_CPTR(uint4)>(
+            reinterpret_cast<G_CPTR(uint16_t)>(a.shared_va) + static_cast<uint64_t>(m) * a.hidden + d0);
+        float s0, s1, s2, s3, s4, s5, s6, s7;
+        hix2_unpack_h2_word(sh4.x, s0, s1);
+        hix2_unpack_h2_word(sh4.y, s2, s3);
+        hix2_unpack_h2_word(sh4.z, s4, s5);
+        hix2_unpack_h2_word(sh4.w, s6, s7);
+        acc[0] += s0; acc[1] += s1; acc[2] += s2; acc[3] += s3;
+        acc[4] += s4; acc[5] += s5; acc[6] += s6; acc[7] += s7;
+    }
+    const uint4 out4 = make_uint4(
+        static_cast<uint32_t>(hix2_f2h_bits(acc[0])) | (static_cast<uint32_t>(hix2_f2h_bits(acc[1])) << 16),
+        static_cast<uint32_t>(hix2_f2h_bits(acc[2])) | (static_cast<uint32_t>(hix2_f2h_bits(acc[3])) << 16),
+        static_cast<uint32_t>(hix2_f2h_bits(acc[4])) | (static_cast<uint32_t>(hix2_f2h_bits(acc[5])) << 16),
+        static_cast<uint32_t>(hix2_f2h_bits(acc[6])) | (static_cast<uint32_t>(hix2_f2h_bits(acc[7])) << 16));
+    *reinterpret_cast<G_PTR(uint4)>(reinterpret_cast<G_PTR(uint16_t)>(a.out_va) + static_cast<uint64_t>(m) * a.hidden + d0) = out4;
+}
+
+// Single-pass fused mHC pre_mix + RMSNorm + FWHT-128 quantizer + optional unrotated router INT8 quantizer.
+// Eliminates norm_out_va f16 HBM round-trip and separate hix2_ds41_router_quant_x_i8 launch in FFN blocks.
+// Grid: (m_tokens, 1, 1), Block: (256, 1, 1).
+extern "C" __global__ __launch_bounds__(256)
+void hix2_ds41_rmsnorm_fwht_router_i8(Hix2Ds41RmsNormFwhtRouterArgs a) {
+    const uint32_t m = blockIdx.x;
+    if (m >= a.m_tokens) return;
+    const uint32_t tid = threadIdx.x;
+    const uint32_t wave = tid >> 5;
+    const uint32_t lane = tid & 31u;
+    const uint32_t hidden = a.hidden;
+    const bool do_pre_mix = (a.in_is_f32 == 2u);
+    const uint32_t in_stride = do_pre_mix ? (hidden * 4u) : ((a.in_stride > 0u) ? a.in_stride : hidden);
+    const uint32_t tiles = hidden >> 7;
+
+    G_CPTR(uint16_t) x16 = reinterpret_cast<G_CPTR(uint16_t)>(a.x_va) + static_cast<uint64_t>(m) * in_stride;
+    G_CPTR(float) x32 = reinterpret_cast<G_CPTR(float)>(a.x_va) + static_cast<uint64_t>(m) * in_stride;
+    float pm_g[4] = { 1.0f, 0.0f, 0.0f, 0.0f };
+    if (do_pre_mix && a.has_prev != 0u && a.prev_gates_va != 0ull) {
+        const float4 pg = *reinterpret_cast<G_CPTR(float4)>(reinterpret_cast<G_CPTR(float)>(a.prev_gates_va) + static_cast<uint64_t>(m) * 24u);
+        pm_g[0] = pg.x; pm_g[1] = pg.y; pm_g[2] = pg.z; pm_g[3] = pg.w;
+    }
+    G_CPTR(uint16_t) w = reinterpret_cast<G_CPTR(uint16_t)>(a.w_va);
+    G_PTR(uint16_t) o16 = (a.out_f16_va != 0ull)
+        ? (reinterpret_cast<G_PTR(uint16_t)>(a.out_f16_va) + static_cast<uint64_t>(m) * hidden)
+        : nullptr;
+    G_PTR(int8_t) out_i8 = reinterpret_cast<G_PTR(int8_t)>(a.out_i8_va) + static_cast<uint64_t>(m) * hidden;
+    G_PTR(float) out_sc = reinterpret_cast<G_PTR(float)>(a.out_sc_va);
+    G_PTR(int8_t) r_i8 = (a.out_router_i8_va != 0ull)
+        ? (reinterpret_cast<G_PTR(int8_t)>(a.out_router_i8_va) + static_cast<uint64_t>(m) * hidden)
+        : nullptr;
+    G_PTR(float) r_sc = (a.out_router_sc_va != 0ull) ? reinterpret_cast<G_PTR(float)>(a.out_router_sc_va) : nullptr;
+
+    __shared__ float s_red[2][9];
+
+    auto load_x = [&](uint32_t col0, float (&xv)[4]) __attribute__((always_inline)) {
+        if (do_pre_mix) {
+            if (a.has_prev != 0u && a.prev_gates_va != 0ull) {
+                const float4 r0 = *reinterpret_cast<G_CPTR(float4)>(x32 + static_cast<uint64_t>(0u) * hidden + col0);
+                const float4 r1 = *reinterpret_cast<G_CPTR(float4)>(x32 + static_cast<uint64_t>(1u) * hidden + col0);
+                const float4 r2 = *reinterpret_cast<G_CPTR(float4)>(x32 + static_cast<uint64_t>(2u) * hidden + col0);
+                const float4 r3 = *reinterpret_cast<G_CPTR(float4)>(x32 + static_cast<uint64_t>(3u) * hidden + col0);
+                xv[0] = fmaf(pm_g[3], r3.x, fmaf(pm_g[2], r2.x, fmaf(pm_g[1], r1.x, pm_g[0] * r0.x)));
+                xv[1] = fmaf(pm_g[3], r3.y, fmaf(pm_g[2], r2.y, fmaf(pm_g[1], r1.y, pm_g[0] * r0.y)));
+                xv[2] = fmaf(pm_g[3], r3.z, fmaf(pm_g[2], r2.z, fmaf(pm_g[1], r1.z, pm_g[0] * r0.z)));
+                xv[3] = fmaf(pm_g[3], r3.w, fmaf(pm_g[2], r2.w, fmaf(pm_g[1], r1.w, pm_g[0] * r0.w)));
+            } else {
+                const float4 r0 = *reinterpret_cast<G_CPTR(float4)>(x32 + col0);
+                xv[0] = r0.x; xv[1] = r0.y; xv[2] = r0.z; xv[3] = r0.w;
+            }
+        } else if (a.in_is_f32 != 0u) {
+            const float4 r0 = *reinterpret_cast<G_CPTR(float4)>(x32 + col0);
+            xv[0] = r0.x; xv[1] = r0.y; xv[2] = r0.z; xv[3] = r0.w;
+        } else {
+            const uint2 xp = *reinterpret_cast<G_CPTR(uint2)>(x16 + col0);
+            hix2_unpack_h2_word(xp.x, xv[0], xv[1]);
+            hix2_unpack_h2_word(xp.y, xv[2], xv[3]);
+        }
+    };
+
+    auto load_w = [&](uint32_t col0, float (&wv)[4]) __attribute__((always_inline)) {
+        const uint2 wp = *reinterpret_cast<G_CPTR(uint2)>(w + col0);
+        if (a.w_is_bf16 != 0u) {
+            wv[0] = hix2_bf16_bits2f(static_cast<uint16_t>(wp.x & 0xFFFFu));
+            wv[1] = hix2_bf16_bits2f(static_cast<uint16_t>(wp.x >> 16));
+            wv[2] = hix2_bf16_bits2f(static_cast<uint16_t>(wp.y & 0xFFFFu));
+            wv[3] = hix2_bf16_bits2f(static_cast<uint16_t>(wp.y >> 16));
+        } else {
+            hix2_unpack_h2_word(wp.x, wv[0], wv[1]);
+            hix2_unpack_h2_word(wp.y, wv[2], wv[3]);
+        }
+    };
+
+    if (tiles <= 40u) {
+        float4 rx[5];
+        uint2 h_pk[5];
+        float sq = 0.0f;
+        #pragma unroll
+        for (uint32_t slot = 0u; slot < 5u; ++slot) {
+            const uint32_t t = slot * 8u + wave;
+            if (t < tiles) {
+                const uint32_t col0 = t * 128u + lane * 4u;
+                float xv[4];
+                load_x(col0, xv);
+                sq = fmaf(xv[0], xv[0], fmaf(xv[1], xv[1], fmaf(xv[2], xv[2], fmaf(xv[3], xv[3], sq))));
+                rx[slot] = make_float4(xv[0], xv[1], xv[2], xv[3]);
+            }
+        }
+        const float rms_inv = rsqrtf(hix2_block_sum_256_f32(sq, s_red[0]) / static_cast<float>(hidden) + a.eps);
+
+        float local_am_rot = 0.0f;
+        float local_am_unr = 0.0f;
+        #pragma unroll
+        for (uint32_t slot = 0u; slot < 5u; ++slot) {
+            const uint32_t t = slot * 8u + wave;
+            if (t < tiles) {
+                const uint32_t col0 = t * 128u + lane * 4u;
+                float wv[4];
+                load_w(col0, wv);
+                const uint16_t h0 = hix2_f2h_bits(rx[slot].x * rms_inv * wv[0]);
+                const uint16_t h1 = hix2_f2h_bits(rx[slot].y * rms_inv * wv[1]);
+                const uint16_t h2 = hix2_f2h_bits(rx[slot].z * rms_inv * wv[2]);
+                const uint16_t h3 = hix2_f2h_bits(rx[slot].w * rms_inv * wv[3]);
+                const uint2 pk = make_uint2(
+                    static_cast<uint32_t>(h0) | (static_cast<uint32_t>(h1) << 16),
+                    static_cast<uint32_t>(h2) | (static_cast<uint32_t>(h3) << 16));
+                if (o16 != nullptr) *reinterpret_cast<G_PTR(uint2)>(o16 + col0) = pk;
+                h_pk[slot] = pk;
+                const float u0 = hix2_h_bits2f(h0);
+                const float u1 = hix2_h_bits2f(h1);
+                const float u2 = hix2_h_bits2f(h2);
+                const float u3 = hix2_h_bits2f(h3);
+                if (r_i8 != nullptr) {
+                    local_am_unr = fmaxf(local_am_unr, fmaxf(fmaxf(fabsf(u0), fabsf(u1)), fmaxf(fabsf(u2), fabsf(u3))));
+                }
+                float f[4] = {
+                    u0 * hix2_rademacher_sign(a.seed, a.col_off + col0 + 0u),
+                    u1 * hix2_rademacher_sign(a.seed, a.col_off + col0 + 1u),
+                    u2 * hix2_rademacher_sign(a.seed, a.col_off + col0 + 2u),
+                    u3 * hix2_rademacher_sign(a.seed, a.col_off + col0 + 3u),
+                };
+                if (a.rot_in >= 128u) hix2_fwht128_wave32_regs(f, lane);
+                rx[slot] = make_float4(f[0], f[1], f[2], f[3]);
+                local_am_rot = fmaxf(local_am_rot, fmaxf(fmaxf(fabsf(f[0]), fabsf(f[1])), fmaxf(fabsf(f[2]), fabsf(f[3]))));
+            }
+        }
+        const float wm_rot = hix2_wave_max_f32(local_am_rot);
+        const float wm_unr = hix2_wave_max_f32(local_am_unr);
+        __syncthreads();
+        if (lane == 0u) {
+            s_red[0][wave] = wm_rot;
+            s_red[1][wave] = wm_unr;
+        }
+        __syncthreads();
+        float tok_am_rot = 0.0f;
+        float tok_am_unr = 0.0f;
+        #pragma unroll
+        for (int wg = 0; wg < 8; ++wg) {
+            tok_am_rot = fmaxf(tok_am_rot, s_red[0][wg]);
+            tok_am_unr = fmaxf(tok_am_unr, s_red[1][wg]);
+        }
+        const float inv_rot = (tok_am_rot > 0.0f) ? (127.0f / tok_am_rot) : 0.0f;
+        const float inv_unr = (tok_am_unr > 0.0f) ? (127.0f / tok_am_unr) : 0.0f;
+        if (tid == 0u) {
+            out_sc[m] = tok_am_rot * (1.0f / 127.0f);
+            if (r_sc != nullptr) r_sc[m] = tok_am_unr * (1.0f / 127.0f);
+        }
+
+        #pragma unroll
+        for (uint32_t slot = 0u; slot < 5u; ++slot) {
+            const uint32_t t = slot * 8u + wave;
+            if (t < tiles) {
+                const uint32_t col0 = t * 128u + lane * 4u;
+                const float4 rv = rx[slot];
+                *reinterpret_cast<G_PTR(uint32_t)>(out_i8 + col0) = hix2_pack_i8x4_from_f(rv.x, rv.y, rv.z, rv.w, inv_rot);
+                if (r_i8 != nullptr) {
+                    float u0, u1, u2, u3;
+                    hix2_unpack_h2_word(h_pk[slot].x, u0, u1);
+                    hix2_unpack_h2_word(h_pk[slot].y, u2, u3);
+                    *reinterpret_cast<G_PTR(uint32_t)>(r_i8 + col0) = hix2_pack_i8x4_from_f(u0, u1, u2, u3, inv_unr);
+                }
+            }
+        }
+        return;
+    }
+
+    float sq = 0.0f;
+    for (uint32_t t = wave; t < tiles; t += 8u) {
+        const uint32_t col0 = t * 128u + lane * 4u;
+        float xv[4];
+        load_x(col0, xv);
+        sq = fmaf(xv[0], xv[0], fmaf(xv[1], xv[1], fmaf(xv[2], xv[2], fmaf(xv[3], xv[3], sq))));
+    }
+    const float rms_inv = rsqrtf(hix2_block_sum_256_f32(sq, s_red[0]) / static_cast<float>(hidden) + a.eps);
+
+    float local_am_rot = 0.0f;
+    float local_am_unr = 0.0f;
+    for (uint32_t t = wave; t < tiles; t += 8u) {
+        const uint32_t col0 = t * 128u + lane * 4u;
+        float xv[4], wv[4];
+        load_x(col0, xv);
+        load_w(col0, wv);
+        const uint16_t h0 = hix2_f2h_bits(xv[0] * rms_inv * wv[0]);
+        const uint16_t h1 = hix2_f2h_bits(xv[1] * rms_inv * wv[1]);
+        const uint16_t h2 = hix2_f2h_bits(xv[2] * rms_inv * wv[2]);
+        const uint16_t h3 = hix2_f2h_bits(xv[3] * rms_inv * wv[3]);
+        if (o16 != nullptr) {
+            *reinterpret_cast<G_PTR(uint2)>(o16 + col0) = make_uint2(
+                static_cast<uint32_t>(h0) | (static_cast<uint32_t>(h1) << 16),
+                static_cast<uint32_t>(h2) | (static_cast<uint32_t>(h3) << 16));
+        }
+        const float u0 = hix2_h_bits2f(h0);
+        const float u1 = hix2_h_bits2f(h1);
+        const float u2 = hix2_h_bits2f(h2);
+        const float u3 = hix2_h_bits2f(h3);
+        if (r_i8 != nullptr) {
+            local_am_unr = fmaxf(local_am_unr, fmaxf(fmaxf(fabsf(u0), fabsf(u1)), fmaxf(fabsf(u2), fabsf(u3))));
+        }
+        float f[4] = {
+            u0 * hix2_rademacher_sign(a.seed, a.col_off + col0 + 0u),
+            u1 * hix2_rademacher_sign(a.seed, a.col_off + col0 + 1u),
+            u2 * hix2_rademacher_sign(a.seed, a.col_off + col0 + 2u),
+            u3 * hix2_rademacher_sign(a.seed, a.col_off + col0 + 3u),
+        };
+        if (a.rot_in >= 128u) hix2_fwht128_wave32_regs(f, lane);
+        local_am_rot = fmaxf(local_am_rot, fmaxf(fmaxf(fabsf(f[0]), fabsf(f[1])), fmaxf(fabsf(f[2]), fabsf(f[3]))));
+    }
+    const float wm_rot = hix2_wave_max_f32(local_am_rot);
+    const float wm_unr = hix2_wave_max_f32(local_am_unr);
+    __syncthreads();
+    if (lane == 0u) {
+        s_red[0][wave] = wm_rot;
+        s_red[1][wave] = wm_unr;
+    }
+    __syncthreads();
+    float tok_am_rot = 0.0f;
+    float tok_am_unr = 0.0f;
+    #pragma unroll
+    for (int wg = 0; wg < 8; ++wg) {
+        tok_am_rot = fmaxf(tok_am_rot, s_red[0][wg]);
+        tok_am_unr = fmaxf(tok_am_unr, s_red[1][wg]);
+    }
+    const float inv_rot = (tok_am_rot > 0.0f) ? (127.0f / tok_am_rot) : 0.0f;
+    const float inv_unr = (tok_am_unr > 0.0f) ? (127.0f / tok_am_unr) : 0.0f;
+    if (tid == 0u) {
+        out_sc[m] = tok_am_rot * (1.0f / 127.0f);
+        if (r_sc != nullptr) r_sc[m] = tok_am_unr * (1.0f / 127.0f);
+    }
+    for (uint32_t t = wave; t < tiles; t += 8u) {
+        const uint32_t col0 = t * 128u + lane * 4u;
+        float xv[4], wv[4];
+        load_x(col0, xv);
+        load_w(col0, wv);
+        const float u0 = hix2_round_f16_f(xv[0] * rms_inv * wv[0]);
+        const float u1 = hix2_round_f16_f(xv[1] * rms_inv * wv[1]);
+        const float u2 = hix2_round_f16_f(xv[2] * rms_inv * wv[2]);
+        const float u3 = hix2_round_f16_f(xv[3] * rms_inv * wv[3]);
+        if (r_i8 != nullptr) {
+            *reinterpret_cast<G_PTR(uint32_t)>(r_i8 + col0) = hix2_pack_i8x4_from_f(u0, u1, u2, u3, inv_unr);
+        }
+        float f[4] = {
+            u0 * hix2_rademacher_sign(a.seed, a.col_off + col0 + 0u),
+            u1 * hix2_rademacher_sign(a.seed, a.col_off + col0 + 1u),
+            u2 * hix2_rademacher_sign(a.seed, a.col_off + col0 + 2u),
+            u3 * hix2_rademacher_sign(a.seed, a.col_off + col0 + 3u),
+        };
+        if (a.rot_in >= 128u) hix2_fwht128_wave32_regs(f, lane);
+        *reinterpret_cast<G_PTR(uint32_t)>(out_i8 + col0) = hix2_pack_i8x4_from_f(f[0], f[1], f[2], f[3], inv_rot);
+    }
+}
+
+__device__ __forceinline__ void ds41_swiglu_fwht_eval_tile(
+    G_CPTR(uint16_t) g_row,
+    G_CPTR(uint16_t) u_row,
+    uint32_t col0,
+    uint32_t rot_in,
+    uint32_t col_off,
+    uint32_t seed,
+    float limit,
+    uint32_t lane,
+    float (&f)[4]) {
+    const uint2 gp = *reinterpret_cast<G_CPTR(uint2)>(g_row + col0);
+    const uint2 up = *reinterpret_cast<G_CPTR(uint2)>(u_row + col0);
+    float gv[4], uv[4];
+    hix2_unpack_h2_word(gp.x, gv[0], gv[1]);
+    hix2_unpack_h2_word(gp.y, gv[2], gv[3]);
+    hix2_unpack_h2_word(up.x, uv[0], uv[1]);
+    hix2_unpack_h2_word(up.y, uv[2], uv[3]);
+    #pragma unroll
+    for (int i = 0; i < 4; ++i) {
+        float g = gv[i];
+        float u = uv[i];
+        if (limit > 0.0f) {
+            g = fminf(g, limit);
+            u = fminf(fmaxf(u, -limit), limit);
+        }
+        const float prod = hix2_round_f16_f(ds41_silu_f32(g) * u);
+        f[i] = prod * hix2_rademacher_sign(seed, col_off + col0 + static_cast<uint32_t>(i));
+    }
+    if (rot_in >= 128u) hix2_fwht128_wave32_regs(f, lane);
+}
+
+// Zero-LDS Wave32-per-row clamped SwiGLU + FWHT-128 + INT8 quant for inter_dim <= 512 (e.g. TP=8 shared FFN 256/384).
+// Eliminates 62.5%-75% idle waves, both CTA barriers, and cuts CTA count 8x.
+// Grid: (ceil(n_rows / 8), 1, 1), Block: (256, 1, 1).
+extern "C" __global__ __launch_bounds__(256)
+void hix2_ds41_clamped_swiglu_fwht_i8_w32(Hix2Ds41ClampedSwigluFwhtArgs a) {
+    const uint32_t tid = threadIdx.x;
+    const uint32_t wave = tid >> 5;
+    const uint32_t lane = tid & 31u;
+    const uint32_t r = blockIdx.x * 8u + wave;
+    const uint32_t inter_dim = a.inter_dim;
+    const uint32_t tiles = inter_dim >> 7;
+    if (r >= a.n_rows || tiles == 0u || tiles > 4u || (inter_dim & 127u) != 0u) return;
+
+    const uint32_t in_st = (a.in_stride > 0u) ? a.in_stride : inter_dim;
+    G_CPTR(uint16_t) g_row = reinterpret_cast<G_CPTR(uint16_t)>(a.gate_va) + static_cast<uint64_t>(r) * in_st;
+    G_CPTR(uint16_t) u_row = reinterpret_cast<G_CPTR(uint16_t)>(a.up_va) + static_cast<uint64_t>(r) * in_st;
+    G_PTR(int8_t) out_i8 = reinterpret_cast<G_PTR(int8_t)>(a.out_i8_va) + static_cast<uint64_t>(r) * inter_dim;
+    G_PTR(float) out_sc = reinterpret_cast<G_PTR(float)>(a.out_sc_va);
+
+    float4 rx[4];
+    float local_am = 0.0f;
+    #pragma unroll
+    for (uint32_t t = 0u; t < 4u; ++t) {
+        if (t < tiles) {
+            const uint32_t col0 = t * 128u + lane * 4u;
+            float f[4];
+            ds41_swiglu_fwht_eval_tile(g_row, u_row, col0, a.rot_in, a.col_off, a.seed, a.limit, lane, f);
+            rx[t] = make_float4(f[0], f[1], f[2], f[3]);
+            local_am = fmaxf(local_am, fmaxf(fmaxf(fabsf(f[0]), fabsf(f[1])), fmaxf(fabsf(f[2]), fabsf(f[3]))));
+        }
+    }
+    const float tok_am = hix2_wave_max_f32(local_am);
+    const float inv = (tok_am > 0.0f) ? (127.0f / tok_am) : 0.0f;
+    if (lane == 0u) out_sc[r] = tok_am * (1.0f / 127.0f);
+    #pragma unroll
+    for (uint32_t t = 0u; t < 4u; ++t) {
+        if (t < tiles) {
+            const uint32_t col0 = t * 128u + lane * 4u;
+            const float4 rv = rx[t];
+            *reinterpret_cast<G_PTR(uint32_t)>(out_i8 + col0) = hix2_pack_i8x4_from_f(rv.x, rv.y, rv.z, rv.w, inv);
+        }
+    }
+}
+
+__device__ __forceinline__ void ds41_swiglu_fwht_row_128(
+    uint32_t r,
+    uint32_t inter_dim,
+    uint32_t in_st,
+    uint32_t out_st,
+    uint32_t rot_in,
+    uint32_t col_off,
+    uint32_t seed,
+    float limit,
+    uint32_t tiles,
+    uint32_t wave,
+    uint32_t lane,
+    uint32_t tid,
+    uint64_t gate_va,
+    uint64_t up_va,
+    uint64_t out_i8_va,
+    uint64_t out_sc_va,
+    float* s_red) {
+    G_CPTR(uint16_t) g_row = reinterpret_cast<G_CPTR(uint16_t)>(gate_va) + static_cast<uint64_t>(r) * in_st;
+    G_CPTR(uint16_t) u_row = reinterpret_cast<G_CPTR(uint16_t)>(up_va) + static_cast<uint64_t>(r) * in_st;
+    G_PTR(int8_t) out_i8 = reinterpret_cast<G_PTR(int8_t)>(out_i8_va) + static_cast<uint64_t>(r) * out_st;
+    G_PTR(float) out_sc = reinterpret_cast<G_PTR(float)>(out_sc_va);
+
+    auto reduce_128 = [&](float lam) __attribute__((always_inline)) -> float {
+        __syncthreads();
+        lam = hix2_wave_max_f32(lam);
+        if (lane == 0u) s_red[wave] = lam;
+        __syncthreads();
+        return fmaxf(fmaxf(s_red[0], s_red[1]), fmaxf(s_red[2], s_red[3]));
+    };
+
+    if (tiles <= 20u) {
+        float4 rx[5];
+        float local_am = 0.0f;
+        #pragma unroll
+        for (uint32_t slot = 0u; slot < 5u; ++slot) {
+            const uint32_t t = slot * 4u + wave;
+            if (t < tiles) {
+                const uint32_t col0 = t * 128u + lane * 4u;
+                float f[4];
+                ds41_swiglu_fwht_eval_tile(g_row, u_row, col0, rot_in, col_off, seed, limit, lane, f);
+                rx[slot] = make_float4(f[0], f[1], f[2], f[3]);
+                local_am = fmaxf(local_am, fmaxf(fmaxf(fabsf(f[0]), fabsf(f[1])), fmaxf(fabsf(f[2]), fabsf(f[3]))));
+            }
+        }
+        const float tok_am = reduce_128(local_am);
+        const float inv = (tok_am > 0.0f) ? (127.0f / tok_am) : 0.0f;
+        if (tid == 0u) out_sc[r] = tok_am * (1.0f / 127.0f);
+        #pragma unroll
+        for (uint32_t slot = 0u; slot < 5u; ++slot) {
+            const uint32_t t = slot * 4u + wave;
+            if (t < tiles) {
+                const uint32_t col0 = t * 128u + lane * 4u;
+                const float4 rv = rx[slot];
+                *reinterpret_cast<G_PTR(uint32_t)>(out_i8 + col0) = hix2_pack_i8x4_from_f(rv.x, rv.y, rv.z, rv.w, inv);
+            }
+        }
+        return;
+    }
+
+    float local_am = 0.0f;
+    for (uint32_t t = wave; t < tiles; t += 4u) {
+        const uint32_t col0 = t * 128u + lane * 4u;
+        float f[4];
+        ds41_swiglu_fwht_eval_tile(g_row, u_row, col0, rot_in, col_off, seed, limit, lane, f);
+        local_am = fmaxf(local_am, fmaxf(fmaxf(fabsf(f[0]), fabsf(f[1])), fmaxf(fabsf(f[2]), fabsf(f[3]))));
+    }
+    const float tok_am = reduce_128(local_am);
+    const float inv = (tok_am > 0.0f) ? (127.0f / tok_am) : 0.0f;
+    if (tid == 0u) out_sc[r] = tok_am * (1.0f / 127.0f);
+    for (uint32_t t = wave; t < tiles; t += 4u) {
+        const uint32_t col0 = t * 128u + lane * 4u;
+        float f[4];
+        ds41_swiglu_fwht_eval_tile(g_row, u_row, col0, rot_in, col_off, seed, limit, lane, f);
+        *reinterpret_cast<G_PTR(uint32_t)>(out_i8 + col0) = hix2_pack_i8x4_from_f(f[0], f[1], f[2], f[3], inv);
+    }
+}
+
+// 4-wave (128-thread) EP-sparse / dense clamped SwiGLU + FWHT-128 + INT8 quantizer.
+// When cta_info_va != 0, iterates ONLY active sorted EP pairs via cta_info_va[0..num_ctas_va[0]],
+// eliminating ~87.5% wasted HBM traffic and FWHT work under EP=8.
+// Grid: (max_ctas, 8, 1) when sparse, or (n_rows, 1, 1) when dense (cta_info_va == 0); Block: (128, 1, 1).
+extern "C" __global__ __launch_bounds__(128)
+void hix2_ds41_clamped_swiglu_fwht_i8_cta(Hix2Ds41ClampedSwigluFwhtCtaArgs a) {
+    const uint32_t tid = threadIdx.x;
+    const uint32_t wave = tid >> 5;
+    const uint32_t lane = tid & 31u;
+    const uint32_t inter_dim = a.inter_dim;
+    const uint32_t in_st = (a.in_stride > 0u) ? a.in_stride : inter_dim;
+    const uint32_t tiles = inter_dim >> 7;
+    if (tiles == 0u || (inter_dim & 127u) != 0u) return;
+
+    __shared__ float s_red[4];
+
+    if (a.cta_info_va != 0ull && a.sorted_ids_va != 0ull && a.num_ctas_va != 0ull) {
+        const uint32_t c = blockIdx.x;
+        const uint32_t n_ctas = hix2_readfirst_u32(*reinterpret_cast<G_CPTR(uint32_t)>(a.num_ctas_va));
+        if (c >= n_ctas) return;
+        const Hix2MoeCtaInfo info = reinterpret_cast<G_CPTR(Hix2MoeCtaInfo)>(a.cta_info_va)[c];
+        if (info.count <= 0) return;
+        uint32_t row_inter = inter_dim;
+        uint32_t row_col_off = a.col_off;
+        uint32_t row_tiles = tiles;
+        uint32_t out_st = inter_dim;
+        if (a.w2_descs_va != 0ull && a.expert_mod > 0u && info.eid >= 0) {
+            G_CPTR(Hix2Hi2V6Desc) d2 = reinterpret_cast<G_CPTR(Hix2Hi2V6Desc)>(a.w2_descs_va) +
+                                       (static_cast<uint32_t>(info.eid) % a.expert_mod);
+            row_inter = hix2_readfirst_u32(d2->k_cols);
+            row_col_off = hix2_readfirst_u32(d2->col_off);
+            row_tiles = row_inter >> 7;
+            if (row_tiles == 0u || (row_inter & 127u) != 0u) return;
+            // Write at stride in_st (max_inter) so variable-inter rows never overlap.
+            out_st = in_st;
+        }
+        G_CPTR(int32_t) sorted = reinterpret_cast<G_CPTR(int32_t)>(a.sorted_ids_va);
+        const uint32_t cnt = static_cast<uint32_t>(info.count);
+        for (uint32_t ri = blockIdx.y; ri < cnt; ri += gridDim.y) {
+            const int32_t pid_i = sorted[info.start + static_cast<int32_t>(ri)];
+            if (pid_i < 0) continue;
+            const uint32_t r = static_cast<uint32_t>(pid_i);
+            if (r >= a.n_rows) continue;
+            ds41_swiglu_fwht_row_128(
+                r, row_inter, in_st, out_st, a.rot_in, row_col_off, a.seed, a.limit, row_tiles,
+                wave, lane, tid, a.gate_va, a.up_va, a.out_i8_va, a.out_sc_va, s_red);
+        }
+        return;
+    }
+
+    const uint32_t r = blockIdx.x;
+    if (r >= a.n_rows) return;
+    ds41_swiglu_fwht_row_128(
+        r, inter_dim, in_st, inter_dim, a.rot_in, a.col_off, a.seed, a.limit, tiles,
+        wave, lane, tid, a.gate_va, a.up_va, a.out_i8_va, a.out_sc_va, s_red);
+}

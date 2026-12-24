@@ -175,6 +175,18 @@ __device__ __forceinline__ uint32_t hix2_v6_decode_cid6_k_fw1(uint32_t x_win, ui
     return ((hi + fw1 * 6u + 0x7D7D7D7Du) - lo) ^ 0x80808080u;
 }
 
+__device__ __forceinline__ uint32_t hix2_v6_decode_cid17_k_fw1(
+    uint32_t x_win, uint32_t fw1, uint32_t k, uint32_t p3_a1, uint32_t p3_b1, uint32_t vz) {
+    const uint32_t a = hix2_v6_umul24(x_win, k);
+    const uint32_t ia = (a >> 5) & 0x07070707u;
+    const uint32_t ib = (a >> 1) & 0x07070707u;
+    const uint32_t va_pk = hix2_v_perm_u32(p3_a1, kHix2V6P3Lut[0] ^ vz, ia);
+    const uint32_t vb_pk = hix2_v_perm_u32(p3_b1, kHix2V6P3Lut[2] ^ vz, ib);
+    // DEFAULT_CB3_A+64 in [26..102], DEFAULT_CB3_B+64 in [43..85], fw1<<5 in {0,32}:
+    // (va_pk + vb_pk + (fw1<<5) - 16) stays in [53..203] (exact [-75..+75] + 128), zero clamp needed.
+    return ((va_pk + vb_pk + (fw1 << 5)) - 0x10101010u) ^ 0x80808080u;
+}
+
 template <int PHASE>
 __device__ __forceinline__ uint32_t hix2_v6_decode_cid9_step(uint32_t x_win, uint32_t fw) {
     uint32_t fw4;
@@ -1174,6 +1186,75 @@ __device__ __forceinline__ void hix2_v6_decode_cid6_pre(
     q1_out = hix2_v6_decode_cid6_k_fw1(x1, (f_sh >> 1) & 0x01010101u, k1);
 }
 
+__device__ __forceinline__ void hix2_v6_decode_cid1_pre(
+    uint32_t ln, uint32_t w_lo, uint32_t& q0_out, uint32_t& q1_out) {
+    uint32_t x0 = 0u, x1 = 0u;
+    hix2_v6_extract_ksc8_pair(w_lo, ln, x0, x1);
+    const uint32_t h = ln & 1u;
+    const uint32_t k0 = h ? kHix2V6U24K0[2] : kHix2V6U24K0[0];
+    const uint32_t k1 = h ? kHix2V6U24K0[3] : kHix2V6U24K0[1];
+    q0_out = hix2_v6_decode_cid2_k(x0, k0);
+    q1_out = hix2_v6_decode_cid2_k(x1, k1);
+}
+
+__device__ __forceinline__ void hix2_v6_decode_cid33_pre(
+    uint32_t ln, uint32_t w_lo, uint32_t& q0_out, uint32_t& q1_out) {
+    uint32_t x0 = 0u, x1 = 0u;
+    hix2_v6_extract_ksc9_pair(w_lo, ln, x0, x1);
+    const uint32_t h = ln & 1u;
+    const uint32_t k0 = h ? kHix2V6U24K0[2] : kHix2V6U24K0[0];
+    const uint32_t k1 = h ? kHix2V6U24K0[3] : kHix2V6U24K0[1];
+    q0_out = hix2_v6_decode_cid2_k(x0, k0);
+    q1_out = hix2_v6_decode_cid2_k(x1, k1);
+}
+
+__device__ __forceinline__ void hix2_v6_decode_cid2_pre(
+    uint32_t ln, uint32_t w_lo, uint32_t& q0_out, uint32_t& q1_out) {
+    int s0 = static_cast<int>(2u * ln + 1u) * 10 - 24;
+    if (s0 < 0) s0 += 640;
+    const uint32_t wi0 = static_cast<uint32_t>(s0 >> 5);
+    const uint32_t sb0 = static_cast<uint32_t>(s0 & 31);
+    const uint32_t wi1 = (wi0 + 1u < 20u) ? (wi0 + 1u) : 0u;
+    const uint32_t wa = hix2_v6_shfl_u32(w_lo, wi0);
+    const uint32_t wb = hix2_v6_shfl_u32(w_lo, wi1);
+    const uint32_t x0 = ((sb0 <= 8u) ? (wa >> (8u - sb0)) : __builtin_amdgcn_alignbit(wa, wb, 40u - sb0)) & 0xFFFFFFu;
+    const uint32_t x1 = __builtin_amdgcn_alignbit(wa, wb, 30u - sb0) & 0xFFFFFFu;
+    const uint32_t h = ln & 1u;
+    const uint32_t k0 = h ? kHix2V6U24K0[2] : kHix2V6U24K0[0];
+    const uint32_t k1 = h ? kHix2V6U24K0[3] : kHix2V6U24K0[1];
+    q0_out = hix2_v6_decode_cid2_k(x0, k0);
+    q1_out = hix2_v6_decode_cid2_k(x1, k1);
+}
+
+__device__ __forceinline__ void hix2_v6_decode_cid5_pre(
+    uint32_t ln, uint32_t w_lo, uint32_t& q0_out, uint32_t& q1_out) {
+    uint32_t x0 = 0u, x1 = 0u;
+    hix2_v6_extract_ksc7_pair(w_lo, ln, x0, x1);
+    const uint32_t f_raw = hix2_v6_shfl_u32(w_lo, 14u + (ln >> 2));
+    const uint32_t f_sh = f_raw >> ((ln & 3u) * 2u);
+    const uint32_t h = ln & 1u;
+    const uint32_t k0 = h ? kHix2V6U24K0[2] : kHix2V6U24K0[0];
+    const uint32_t k1 = h ? kHix2V6U24K0[3] : kHix2V6U24K0[1];
+    q0_out = hix2_v6_decode_cid5_k_fw8(x0, (f_sh << 3) & 0x08080808u, k0);
+    q1_out = hix2_v6_decode_cid5_k_fw8(x1, (f_sh << 2) & 0x08080808u, k1);
+}
+
+__device__ __forceinline__ void hix2_v6_decode_cid17_pre(
+    uint32_t ln, uint32_t w_lo, uint32_t& q0_out, uint32_t& q1_out) {
+    uint32_t x0 = 0u, x1 = 0u;
+    hix2_v6_extract_ksc9_pair(w_lo, ln, x0, x1);
+    const uint32_t f_raw = hix2_v6_shfl_u32(w_lo, 18u + (ln >> 2));
+    const uint32_t f_sh = f_raw >> ((ln & 3u) * 2u);
+    const uint32_t h = ln & 1u;
+    const uint32_t k0 = h ? kHix2V6U24K0[2] : kHix2V6U24K0[0];
+    const uint32_t k1 = h ? kHix2V6U24K0[3] : kHix2V6U24K0[1];
+    const uint32_t vz = hix2_v6_vz_from_v(w_lo);
+    const uint32_t a1 = kHix2V6P3Lut[1] ^ vz;
+    const uint32_t b1 = kHix2V6P3Lut[3] ^ vz;
+    q0_out = hix2_v6_decode_cid17_k_fw1(x0, f_sh & 0x01010101u, k0, a1, b1, vz);
+    q1_out = hix2_v6_decode_cid17_k_fw1(x1, (f_sh >> 1) & 0x01010101u, k1, a1, b1, vz);
+}
+
 // LDS-free Wave32 in-register decode + sdot4 for one SoA cid=6 16x16 tile (n_words=24).
 // `codes_rt` points to `codes + rt * 24 * n_kt`. Lane `l` decodes row `r = l >> 1`,
 // half `h = l & 1` (cols 8*h..8*h+7). Caller reduces `acc` across `h` via
@@ -1282,76 +1363,18 @@ __device__ __forceinline__ void hix2_v6_decode_cid25_27_pre(
     hix2_v6_decode_cid25_27_pre_w(cid, ln, w_lo, w_hi, q0_out, q1_out);
 }
 
-// Wave32-cooperative-per-tile decoder for non-SoA (`stride == 1`) HI2v6/v6.1 tiles:
-// `lane` (`0..31`) computes row `r = lane >> 1` (`0..15`), half `h = lane & 1`:
-// `q0_out` holds columns `0..3` (`h == 0`) or `8..11` (`h == 1`), `q1_out` holds `4..7` or `12..15`.
-// `cid`, `has_cb3`, and `tile_ptr` must be wave-uniform (`cid` via `hix2_readfirst_u32`).
-template <bool USE_SLC, bool SKIP_FAST_CIDS = false, bool STRIDED = false, typename GetDesc>
-__device__ __forceinline__ void hix2_v6_decode_tile_coop_w32_fn(
+// Generic Wave32 decoder from already-loaded (w_lo, w_hi) tile words (supports all CIDs 0..38 incl. cid=33 & has_cb3).
+template <typename GetDesc>
+__device__ __forceinline__ void hix2_v6_decode_tile_coop_w32_generic_w_fn(
     GetDesc&& get_desc,
     bool has_cb3,
-    G_CPTR(uint32_t) tile_ptr,
     int cid,
-    uint32_t lane,
+    uint32_t ln,
+    uint32_t w_lo,
+    uint32_t w_hi,
     uint32_t& q0_out,
-    uint32_t& q1_out,
-    uint32_t tile_stride = 1u) {
-    // Keep per-CID lane indexing inside each active branch rather than LICM-hoisting
-    // all decoders' shuffle offsets and SGPR compare masks across the kt loop.
-    uint32_t ln = lane;
-    asm volatile("" : "+v"(ln));
-    auto ld_tp = [&](uint32_t idx) __attribute__((always_inline)) -> uint32_t {
-        if constexpr (STRIDED) {
-            return hix2_v6_load_u32<USE_SLC>(tile_ptr + static_cast<size_t>(idx) * tile_stride);
-        } else {
-            return hix2_v6_load_u32<USE_SLC>(tile_ptr + idx);
-        }
-    };
-    if constexpr (!SKIP_FAST_CIDS) {
-    if (cid == 20) {
-        const uint32_t w_lo = (ln < 26u) ? ld_tp(ln) : 0u;
-        hix2_v6_decode_cid20_pre(ln, w_lo, q0_out, q1_out);
-        return;
-    }
-    if (cid == 18 && !has_cb3) {
-        const uint32_t w_lo = (ln < 30u) ? ld_tp(ln) : 0u;
-        hix2_v6_decode_cid18_pre(ln, w_lo, q0_out, q1_out);
-        return;
-    }
-    if (cid == 9) {
-        const uint32_t w_lo = ld_tp(ln);
-        hix2_v6_decode_cid9_pre(ln, w_lo, q0_out, q1_out);
-        return;
-    }
-    if (cid == 6) {
-        const uint32_t w_lo = (ln < 24u) ? ld_tp(ln) : 0u;
-        hix2_v6_decode_cid6_pre(ln, w_lo, q0_out, q1_out);
-        return;
-    }
-    if (cid == 10) {
-        const uint32_t w_lo = ld_tp(ln);
-        const uint32_t w_hi = (ln < 2u) ? ld_tp(32u + ln) : 0u;
-        hix2_v6_decode_cid10_pre_w(ln, w_lo, w_hi, q0_out, q1_out);
-        return;
-    }
-    if (cid == 25 || cid == 27) {
-        const uint32_t nw_f3 = (cid == 27) ? 42u : 40u;
-        const uint32_t w_lo = ld_tp(ln);
-        const uint32_t w_hi = (32u + ln < nw_f3) ? ld_tp(32u + ln) : 0u;
-        hix2_v6_decode_cid25_27_pre_w(cid, ln, w_lo, w_hi, q0_out, q1_out);
-        return;
-    }
-    }
-    if (cid == 23) {
-        q0_out = ld_tp(2u * ln);
-        q1_out = ld_tp(2u * ln + 1u);
-        return;
-    }
-
+    uint32_t& q1_out) {
     const Hix2V6CodeMeta meta = hix2_v6_code_meta(cid);
-    const uint32_t nw = static_cast<uint32_t>(meta.n_words);
-    const uint32_t w_lo = (ln < nw) ? ld_tp(ln) : 0u;
-    const uint32_t w_hi = (32u + ln < nw) ? ld_tp(32u + ln) : 0u;
     if (meta.fam == 6) {
         const uint32_t idx0 = (ln & 15u) * 2u;
         const uint32_t a0 = hix2_v6_shfl_u32(w_lo, idx0);
@@ -1460,7 +1483,97 @@ __device__ __forceinline__ void hix2_v6_decode_tile_coop_w32_fn(
     }
 }
 
-template <bool USE_SLC>
+// Wave32-cooperative-per-tile decoder for non-SoA (`stride == 1`) HI2v6/v6.1 tiles:
+// `lane` (`0..31`) computes row `r = lane >> 1` (`0..15`), half `h = lane & 1`:
+// `q0_out` holds columns `0..3` (`h == 0`) or `8..11` (`h == 1`), `q1_out` holds `4..7` or `12..15`.
+// `cid`, `has_cb3`, and `tile_ptr` must be wave-uniform (`cid` via `hix2_readfirst_u32`).
+template <bool USE_SLC, bool SKIP_FAST_CIDS = false, bool STRIDED = false, bool ENABLE_DSV41_SHARD_CIDS = false, typename GetDesc>
+__device__ __forceinline__ void hix2_v6_decode_tile_coop_w32_fn(
+    GetDesc&& get_desc,
+    bool has_cb3,
+    G_CPTR(uint32_t) tile_ptr,
+    int cid,
+    uint32_t lane,
+    uint32_t& q0_out,
+    uint32_t& q1_out,
+    uint32_t tile_stride = 1u) {
+    // Keep per-CID lane indexing inside each active branch rather than LICM-hoisting
+    // all decoders' shuffle offsets and SGPR compare masks across the kt loop.
+    uint32_t ln = lane;
+    asm volatile("" : "+v"(ln));
+    auto ld_tp = [&](uint32_t idx) __attribute__((always_inline)) -> uint32_t {
+        if constexpr (STRIDED) {
+            return hix2_v6_load_u32<USE_SLC>(tile_ptr + static_cast<size_t>(idx) * tile_stride);
+        } else {
+            return hix2_v6_load_u32<USE_SLC>(tile_ptr + idx);
+        }
+    };
+    if constexpr (!SKIP_FAST_CIDS) {
+    if (cid == 20) {
+        const uint32_t w_lo = (ln < 26u) ? ld_tp(ln) : 0u;
+        hix2_v6_decode_cid20_pre(ln, w_lo, q0_out, q1_out);
+        return;
+    }
+    if (cid == 18 && !has_cb3) {
+        const uint32_t w_lo = (ln < 30u) ? ld_tp(ln) : 0u;
+        hix2_v6_decode_cid18_pre(ln, w_lo, q0_out, q1_out);
+        return;
+    }
+    if (cid == 9) {
+        const uint32_t w_lo = ld_tp(ln);
+        hix2_v6_decode_cid9_pre(ln, w_lo, q0_out, q1_out);
+        return;
+    }
+    if (cid == 6) {
+        const uint32_t w_lo = (ln < 24u) ? ld_tp(ln) : 0u;
+        hix2_v6_decode_cid6_pre(ln, w_lo, q0_out, q1_out);
+        return;
+    }
+    if constexpr (ENABLE_DSV41_SHARD_CIDS) {
+        if (cid == 5) {
+            const uint32_t w_lo = (ln < 22u) ? ld_tp(ln) : 0u;
+            hix2_v6_decode_cid5_pre(ln, w_lo, q0_out, q1_out);
+            return;
+        }
+        if (cid == 2) {
+            const uint32_t w_lo = (ln < 20u) ? ld_tp(ln) : 0u;
+            hix2_v6_decode_cid2_pre(ln, w_lo, q0_out, q1_out);
+            return;
+        }
+        if (cid == 17 && !has_cb3) {
+            const uint32_t w_lo = (ln < 26u) ? ld_tp(ln) : 0u;
+            hix2_v6_decode_cid17_pre(ln, w_lo, q0_out, q1_out);
+            return;
+        }
+    }
+    if (cid == 10) {
+        const uint32_t w_lo = ld_tp(ln);
+        const uint32_t w_hi = (ln < 2u) ? ld_tp(32u + ln) : 0u;
+        hix2_v6_decode_cid10_pre_w(ln, w_lo, w_hi, q0_out, q1_out);
+        return;
+    }
+    if (cid == 25 || cid == 27) {
+        const uint32_t nw_f3 = (cid == 27) ? 42u : 40u;
+        const uint32_t w_lo = ld_tp(ln);
+        const uint32_t w_hi = (32u + ln < nw_f3) ? ld_tp(32u + ln) : 0u;
+        hix2_v6_decode_cid25_27_pre_w(cid, ln, w_lo, w_hi, q0_out, q1_out);
+        return;
+    }
+    }
+    if (cid == 23) {
+        q0_out = ld_tp(2u * ln);
+        q1_out = ld_tp(2u * ln + 1u);
+        return;
+    }
+
+    const Hix2V6CodeMeta meta = hix2_v6_code_meta(cid);
+    const uint32_t nw = static_cast<uint32_t>(meta.n_words);
+    const uint32_t w_lo = (ln < nw) ? ld_tp(ln) : 0u;
+    const uint32_t w_hi = (32u + ln < nw) ? ld_tp(32u + ln) : 0u;
+    hix2_v6_decode_tile_coop_w32_generic_w_fn(get_desc, has_cb3, cid, ln, w_lo, w_hi, q0_out, q1_out);
+}
+
+template <bool USE_SLC, bool ENABLE_DSV41_SHARD_CIDS = false>
 __device__ __forceinline__ void hix2_v6_decode_tile_coop_w32(
     G_CPTR(Hix2Hi2V6Desc) desc,
     G_CPTR(uint32_t) tile_ptr,
@@ -1469,12 +1582,12 @@ __device__ __forceinline__ void hix2_v6_decode_tile_coop_w32(
     uint32_t& q0_out,
     uint32_t& q1_out) {
     const bool has_cb3 = (desc->flags & HIX2_HI2V6_FLAG_HAS_CB3) != 0u;
-    hix2_v6_decode_tile_coop_w32_fn<USE_SLC, false, false>(
+    hix2_v6_decode_tile_coop_w32_fn<USE_SLC, false, false, ENABLE_DSV41_SHARD_CIDS>(
         [&]() __attribute__((always_inline)) { return desc; },
         has_cb3, tile_ptr, cid, lane, q0_out, q1_out);
 }
 
-template <bool USE_SLC>
+template <bool USE_SLC, bool ENABLE_DSV41_SHARD_CIDS = false>
 __device__ __forceinline__ void hix2_v6_decode_tile_coop_w32_strided(
     G_CPTR(Hix2Hi2V6Desc) desc,
     G_CPTR(uint32_t) tile_ptr,
@@ -1484,7 +1597,7 @@ __device__ __forceinline__ void hix2_v6_decode_tile_coop_w32_strided(
     uint32_t& q0_out,
     uint32_t& q1_out) {
     const bool has_cb3 = (desc->flags & HIX2_HI2V6_FLAG_HAS_CB3) != 0u;
-    hix2_v6_decode_tile_coop_w32_fn<USE_SLC, false, true>(
+    hix2_v6_decode_tile_coop_w32_fn<USE_SLC, false, true, ENABLE_DSV41_SHARD_CIDS>(
         [&]() __attribute__((always_inline)) { return desc; },
         has_cb3, tile_ptr, cid, lane, q0_out, q1_out, tile_stride);
 }

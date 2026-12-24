@@ -12,6 +12,7 @@ const arch_spec = @import("../../gpu/arch_spec.zig");
 const hi2_cache_hint = @import("../../gpu/hi2_cache_hint.zig");
 const aql_graph = @import("../../hal/aql_graph.zig");
 const arena_mod = @import("../../mem/arena.zig");
+const prof_mod = @import("../../sched/prof.zig");
 const tp_group_mod = @import("../../sched/p2p_tp.zig");
 const model_config = @import("../../loader/model_config.zig");
 const ds41_cfg = @import("config.zig");
@@ -46,6 +47,109 @@ pub fn resolveIndexerSubChunk(
     max_chunk: u32,
 ) u32 {
     return mla_kvstream.deriveIndexerSubChunk(spec, Runner.maxCompressedLen(mc, max_seq_len), max_chunk, 0);
+}
+
+/// Derive the token sub-chunk size for fused mHC gates + pre_mix + rmsnorm so the
+/// residual stream (`m * hc * hidden * sizeof(elem)`) stays inside the device LLC
+/// across consecutive reads (preventing L3 thrashing at e.g. m=2048 on 128 MiB V620).
+pub fn deriveMhcNormSubChunk(
+    spec: arch_spec.ArchSpec,
+    m_tokens: u32,
+    hc: u32,
+    hidden: u32,
+    res_is_f32: bool,
+) u32 {
+    if (m_tokens <= 1 or hc == 0 or hidden == 0) return @max(m_tokens, 1);
+    const elem_bytes: u64 = if (res_is_f32) 4 else 2;
+    const per_tok: u64 = @as(u64, hc) * @as(u64, hidden) * elem_bytes;
+    const budget: u64 = spec.llcThresholdBytes();
+    const fit_u64: u64 = budget / @max(per_tok, 1);
+    if (fit_u64 >= m_tokens) return m_tokens;
+    const wave_sz: u32 = @max(spec.wave_size, 1);
+    const fit: u32 = @intCast(fit_u64);
+    if (fit >= wave_sz) return (fit / wave_sz) * wave_sz;
+    return @max(@as(u32, 1), fit);
+}
+
+pub const IdxTokenShard = struct {
+    m_chunk: u32,
+    m_start: u32,
+    m_loc: u32,
+};
+
+pub const comp_idx_shard_min_m: u32 = 64;
+pub const comp_idx_shard_min_c_rows: u32 = 4096;
+pub const mhc_gates_shard_min_m: u32 = 64;
+pub const mhc_gates_cols: usize = 24;
+
+pub fn shouldShardMhcGates(
+    is_metal: bool,
+    world: usize,
+    has_tp_group: bool,
+    is_graph_capture: bool,
+    m_tokens: u32,
+    has_shard_buf: bool,
+) bool {
+    return !is_metal and world > 1 and has_tp_group and !is_graph_capture and m_tokens >= mhc_gates_shard_min_m and has_shard_buf;
+}
+
+pub fn computeIdxTokenShard(m_tokens: u32, world: usize, rank: usize) IdxTokenShard {
+    const w: u32 = @intCast(@max(world, 1));
+    const r: u32 = @intCast(rank);
+    const m_chunk: u32 = (m_tokens + w - 1) / w;
+    const m_start: u32 = r * m_chunk;
+    const m_loc: u32 = if (m_start < m_tokens) @min(m_chunk, m_tokens - m_start) else 0;
+    return .{ .m_chunk = m_chunk, .m_start = m_start, .m_loc = m_loc };
+}
+
+pub fn computeSelAllocRows(max_m: usize, world: usize) usize {
+    if (world <= 1) return max_m;
+    return ((max_m + world - 1) / world) * world;
+}
+
+pub fn computeIdxSelShardRows(max_m: usize, world: usize) usize {
+    if (world <= 1) return 0;
+    return (max_m + world - 1) / world;
+}
+
+pub fn computeIdxAllGatherChunks(n_u32_per_rank: usize, max_bytes: usize) usize {
+    if (n_u32_per_rank == 0) return 0;
+    const max_chunk_u16 = @max(@as(usize, 1), max_bytes / 2);
+    const total_u16 = n_u32_per_rank * 2;
+    return (total_u16 + max_chunk_u16 - 1) / max_chunk_u16;
+}
+
+pub fn shouldShardCompIdx(
+    is_metal: bool,
+    world: usize,
+    has_tp_group: bool,
+    is_graph_capture: bool,
+    is_index_source: bool,
+    m_tokens: u32,
+    max_c_rows: u32,
+    cand_sharded_for_chunk: bool,
+    has_shard_buf: bool,
+) bool {
+    if (is_metal or world <= 1 or !has_tp_group or is_graph_capture or !is_index_source or !has_shard_buf) return false;
+    if (m_tokens < comp_idx_shard_min_m) return false;
+    return cand_sharded_for_chunk or (max_c_rows >= comp_idx_shard_min_c_rows);
+}
+
+/// Derive dynamic indexer sub-chunk size from actual `scores_va` capacity and the
+/// current row stride (`max_c_rows` for dense layers, `cand_idx_cap` for compact layers).
+pub fn deriveDynamicIdxSubChunk(
+    scores_cap_floats: usize,
+    row_stride: u32,
+    m_tokens: u32,
+    tile_align: u32,
+) u32 {
+    if (m_tokens <= 1 or row_stride == 0 or scores_cap_floats == 0) return @max(m_tokens, 1);
+    const fit_usize = @min(@as(usize, m_tokens), scores_cap_floats / @as(usize, row_stride));
+    const fit: u32 = @intCast(@max(@as(usize, 1), fit_usize));
+    if (fit == m_tokens) return m_tokens;
+    const align_u: u32 = @max(tile_align, 1);
+    if (fit >= align_u) return (fit / align_u) * align_u;
+    return fit;
 }
 
 pub fn selectMlaSplitK(live_cus: u32, n_heads_loc: u32, m_tokens: u32, selected_k: u32, max_split_k: u32) u32 {
@@ -495,11 +599,14 @@ const DecodePatch = struct {
         kv_main_quant_i8,
         idx_score,
         idx_score_i8,
+        idx_score_i8_bn64,
+        idx_score_i8_compact,
         idx_score_nax,
         idx_score_i8_crows,
         idx_topk,
         idx_topk_radix,
         idx_topk_multi,
+        idx_topk_radix_compact,
         sparse_mla_pos,
         sparse_mla_mqa_pos,
         sparse_mla_mqa_ring_pos,
@@ -605,6 +712,8 @@ pub const Ds41Kernels = struct {
     mhc_gates_p1: hal.KernelDesc,
     mhc_gates_p1_m4: ?hal.KernelDesc = null,
     mhc_gates_p1_m8: ?hal.KernelDesc = null,
+    mhc_gates_p1_gemm: ?hal.KernelDesc = null,
+    mhc_gates_p1_pre_mix: ?hal.KernelDesc = null,
     mhc_gates_p2: hal.KernelDesc,
     mhc_pre_mix: hal.KernelDesc,
     mhc_combine: hal.KernelDesc,
@@ -617,6 +726,8 @@ pub const Ds41Kernels = struct {
     indexer_score_bm32: ?hal.KernelDesc = null,
     indexer_quant_i8: ?hal.KernelDesc = null,
     indexer_score_i8_bm64: ?hal.KernelDesc = null,
+    indexer_score_i8_bm32_bn64_h4: ?hal.KernelDesc = null,
+    indexer_score_i8_compact: ?hal.KernelDesc = null,
     indexer_topk: hal.KernelDesc,
     indexer_topk_radix: ?hal.KernelDesc = null,
     kv_quant_i8_g32: ?hal.KernelDesc = null,
@@ -646,6 +757,7 @@ pub const Ds41Kernels = struct {
     router_quant_x_i8: ?hal.KernelDesc = null,
     clamped_swiglu: hal.KernelDesc,
     moe_accum: hal.KernelDesc,
+    moe_accum_vec8: ?hal.KernelDesc = null,
     dense_bf16_gemv: hal.KernelDesc,
     dense_bf16_gemm: ?hal.KernelDesc = null,
     argmax_f32: hal.KernelDesc,
@@ -653,7 +765,10 @@ pub const Ds41Kernels = struct {
     moe_bucket: hal.KernelDesc,
     ds41_ep_filter_routes: ?hal.KernelDesc = null,
     ds41_rmsnorm_fwht_i8: ?hal.KernelDesc = null,
+    ds41_rmsnorm_fwht_router_i8: ?hal.KernelDesc = null,
     ds41_clamped_swiglu_fwht_i8: ?hal.KernelDesc = null,
+    ds41_clamped_swiglu_fwht_i8_w32: ?hal.KernelDesc = null,
+    ds41_clamped_swiglu_fwht_i8_cta: ?hal.KernelDesc = null,
     ds41_fwht_quant_i8_strided: ?hal.KernelDesc = null,
     w4a4_pack_act: ?hal.KernelDesc = null,
     w4a4_pack_w_i8: ?hal.KernelDesc = null,
@@ -696,8 +811,15 @@ pub const Ds41Kernels = struct {
     v6_decode_i8_nosoa: ?hal.KernelDesc = null,
     v6_pf_dot4_64x128x64: ?hal.KernelDesc = null,
     v6_pf_dot4_64x128x64_blk: ?hal.KernelDesc = null,
+    v6_pf_dot4_64x128x64_plain8: ?hal.KernelDesc = null,
     v6_pf_dot4_32x128x64: ?hal.KernelDesc = null,
     v6_pf_dot4_32x128x64_blk: ?hal.KernelDesc = null,
+    v6_pf_dot4_32x128x64_soa: ?hal.KernelDesc = null,
+    v6_pf_dot4_32x128x64_soa_fast: ?hal.KernelDesc = null,
+    v6_pf_dot4_32x128x64_cid2: ?hal.KernelDesc = null,
+    v6_pf_dot4_32x128x64_cid5: ?hal.KernelDesc = null,
+    v6_pf_dot4_32x128x64_cid6: ?hal.KernelDesc = null,
+    v6_pf_dot4_32x128x64_cid17: ?hal.KernelDesc = null,
     qwen4_moe_sort_tiles_1cta: ?hal.KernelDesc = null,
     qwen4_moe_group_small_m: ?hal.KernelDesc = null,
 
@@ -755,6 +877,8 @@ pub const Ds41Kernels = struct {
             .mhc_gates_p1 = try device.getKernel(mhc_mod, "hix2_ds41_mhc_gates_p1"),
             .mhc_gates_p1_m4 = if (!is_metal) device.getKernel(mhc_mod, "hix2_ds41_mhc_gates_p1_m4") catch null else null,
             .mhc_gates_p1_m8 = if (!is_metal) device.getKernel(mhc_mod, "hix2_ds41_mhc_gates_p1_m8") catch null else null,
+            .mhc_gates_p1_gemm = if (!is_metal) device.getKernel(mhc_mod, "hix2_ds41_mhc_gates_p1_gemm") catch null else null,
+            .mhc_gates_p1_pre_mix = if (!is_metal) device.getKernel(mhc_mod, "hix2_ds41_mhc_gates_p1_pre_mix") catch null else null,
             .mhc_gates_p2 = try device.getKernel(mhc_mod, "hix2_ds41_mhc_gates_p2"),
             .mhc_pre_mix = try device.getKernel(mhc_mod, "hix2_ds41_mhc_pre_mix"),
             .mhc_combine = try device.getKernel(mhc_mod, "hix2_ds41_mhc_combine"),
@@ -767,6 +891,8 @@ pub const Ds41Kernels = struct {
             .indexer_score_bm32 = if (!is_metal) device.getKernel(mla_mod, "hix2_ds41_indexer_score_bm32") catch null else null,
             .indexer_quant_i8 = if (!is_metal) device.getKernel(mla_mod, "hix2_ds41_indexer_quant_i8") catch null else null,
             .indexer_score_i8_bm64 = if (!is_metal) device.getKernel(mla_mod, "hix2_ds41_indexer_score_i8_bm64") catch null else null,
+            .indexer_score_i8_bm32_bn64_h4 = if (!is_metal) device.getKernel(mla_mod, "hix2_ds41_indexer_score_i8_bm32_bn64_h4") catch null else null,
+            .indexer_score_i8_compact = if (!is_metal) device.getKernel(mla_mod, "hix2_ds41_indexer_score_i8_compact") catch null else null,
             .indexer_topk = try device.getKernel(mla_mod, "hix2_ds41_indexer_topk"),
             .indexer_topk_radix = if (!is_metal) device.getKernel(mla_mod, "hix2_ds41_indexer_topk_radix") catch null else null,
             .kv_quant_i8_g32 = if (!is_metal) device.getKernel(mla_mod, "hix2_ds41_kv_quant_i8_g32") catch null else null,
@@ -787,6 +913,7 @@ pub const Ds41Kernels = struct {
             .router_quant_x_i8 = if (!is_metal) device.getKernel(moe_mod, "hix2_ds41_router_quant_x_i8") catch null else null,
             .clamped_swiglu = try device.getKernel(moe_mod, "hix2_ds41_clamped_swiglu"),
             .moe_accum = try device.getKernel(moe_mod, "hix2_ds41_moe_accum"),
+            .moe_accum_vec8 = if (!is_metal) device.getKernel(moe_mod, "hix2_ds41_moe_accum_vec8") catch null else null,
             .dense_bf16_gemv = try device.getKernel(moe_mod, "hix2_ds41_dense_bf16_gemv"),
             .dense_bf16_gemm = device.getKernel(moe_mod, "hix2_ds41_dense_bf16_gemm") catch null,
             .argmax_f32 = try device.getKernel(moe_mod, "hix2_ds41_argmax_f32"),
@@ -794,7 +921,10 @@ pub const Ds41Kernels = struct {
             .moe_bucket = try device.getKernel(moe_mod, "hix2_ds41_moe_bucket"),
             .ds41_ep_filter_routes = if (!is_metal) device.getKernel(moe_mod, "hix2_ds41_ep_filter_routes") catch null else null,
             .ds41_rmsnorm_fwht_i8 = if (!is_metal) device.getKernel(moe_mod, "hix2_ds41_rmsnorm_fwht_i8") catch null else null,
+            .ds41_rmsnorm_fwht_router_i8 = if (!is_metal) device.getKernel(moe_mod, "hix2_ds41_rmsnorm_fwht_router_i8") catch null else null,
             .ds41_clamped_swiglu_fwht_i8 = if (!is_metal) device.getKernel(moe_mod, "hix2_ds41_clamped_swiglu_fwht_i8") catch null else null,
+            .ds41_clamped_swiglu_fwht_i8_w32 = if (!is_metal) device.getKernel(moe_mod, "hix2_ds41_clamped_swiglu_fwht_i8_w32") catch null else null,
+            .ds41_clamped_swiglu_fwht_i8_cta = if (!is_metal) device.getKernel(moe_mod, "hix2_ds41_clamped_swiglu_fwht_i8_cta") catch null else null,
             .ds41_fwht_quant_i8_strided = if (!is_metal) device.getKernel(moe_mod, "hix2_ds41_fwht_quant_i8_strided") catch null else null,
         };
 
@@ -841,7 +971,15 @@ pub const Ds41Kernels = struct {
             const v6_mod = try device.loadHsacoFile(allocator, io, dev_idx, hsaco_dir, "hi2_v6.hsaco");
             const qmoe_mod = try device.loadHsacoFile(allocator, io, dev_idx, hsaco_dir, "qwen4_moe.hsaco");
             out.v6_pf_dot4_64x128x64_blk = device.getKernel(v6_mod, "hix2_v6_pf_dot4_64x128x64_blk") catch null;
+            out.v6_pf_dot4_64x128x64_plain8 = device.getKernel(v6_mod, "hix2_v6_pf_dot4_64x128x64_plain8") catch null;
+            out.v6_pf_dot4_32x128x64 = device.getKernel(v6_mod, "hix2_v6_pf_dot4_32x128x64") catch null;
             out.v6_pf_dot4_32x128x64_blk = device.getKernel(v6_mod, "hix2_v6_pf_dot4_32x128x64_blk") catch null;
+            out.v6_pf_dot4_32x128x64_soa = device.getKernel(v6_mod, "hix2_v6_pf_dot4_32x128x64_soa") catch null;
+            out.v6_pf_dot4_32x128x64_soa_fast = device.getKernel(v6_mod, "hix2_v6_pf_dot4_32x128x64_soa_fast") catch null;
+            out.v6_pf_dot4_32x128x64_cid2 = device.getKernel(v6_mod, "hix2_v6_pf_dot4_32x128x64_cid2") catch null;
+            out.v6_pf_dot4_32x128x64_cid5 = device.getKernel(v6_mod, "hix2_v6_pf_dot4_32x128x64_cid5") catch null;
+            out.v6_pf_dot4_32x128x64_cid6 = device.getKernel(v6_mod, "hix2_v6_pf_dot4_32x128x64_cid6") catch null;
+            out.v6_pf_dot4_32x128x64_cid17 = device.getKernel(v6_mod, "hix2_v6_pf_dot4_32x128x64_cid17") catch null;
             out.qwen4_moe_sort_tiles_1cta = try device.getKernel(qmoe_mod, "hix2_qwen4_moe_sort_tiles_1cta");
             out.qwen4_moe_group_small_m = try device.getKernel(qmoe_mod, "hix2_qwen4_moe_group_small_m");
             if (qmode == .hi2_v6) {
@@ -927,17 +1065,20 @@ pub const RankState = struct {
     mk_opt: ?mtp_mod.MtpKernels = null,
     engram_dequant_k: ?hal.KernelDesc = null,
     engram_gate_k: ?hal.KernelDesc = null,
+    engram_copy_k: ?hal.KernelDesc = null,
     dspark_concat_taps_k: ?hal.KernelDesc = null,
     engram_arena: ?VramArena = null,
     engram_raw_q_s: [2][engram_mod.MAX_ENGRAM_LAYERS]VramSlice = @splat(@splat(.{ .va = 0, .offset = 0, .size = 0 })),
     engram_raw_sc_s: [2][engram_mod.MAX_ENGRAM_LAYERS]VramSlice = @splat(@splat(.{ .va = 0, .offset = 0, .size = 0 })),
     engram_emb_va: u64 = 0,
+    engram_emb_size: usize = 0,
     engram_kv_va: u64 = 0,
     engram_kv_shard_va: u64 = 0,
     arch_spec_v: arch_spec.ArchSpec = arch_spec.specFor(.gfx1030),
     live_cus: u32 = 72,
     mla_max_split_k: u32 = 16,
     idx_sub_chunk: u32 = indexer_sub_chunk,
+    scores_cap_floats: usize = 0,
     cand_idx_cap: u32 = 0,
     use_i8_idx: bool = false,
 
@@ -946,6 +1087,7 @@ pub const RankState = struct {
     res_va: u64,
     gates_va: u64,
     prev_gates_va: u64,
+    mhc_gates_shard_va: u64 = 0,
     mhc_part_va: u64,
     router_sc_va: u64,
     router_ch_va: u64,
@@ -975,6 +1117,7 @@ pub const RankState = struct {
     cand_mask_va: u64,
     cand_idx_va: u64 = 0,
     cand_cnt_va: u64 = 0,
+    idx_sel_shard_va: u64 = 0,
     selected_slots: [16]u64,
     o_va: u64,
     mla_part_o_va: u64,
@@ -1059,6 +1202,9 @@ pub const Runner = struct {
     rcfg: RunnerConfig,
     prof_phases: bool = false,
     prof_prefill: bool = false,
+    prof_sys_freq: u64 = 100_000_000,
+    prof_ts_sigs: []hal.Signal = &.{},
+    prof_ts_buckets: []u8 = &.{},
     w4a4_prefill: bool = false,
     dlc_bypass_mode: hi2_cache_hint.DlcBypassMode = .auto,
     m1_kernel_override: u8 = 0,
@@ -1170,7 +1316,11 @@ pub const Runner = struct {
         var tot: usize = 0;
         tot += m * 4 + 256; // ids
         tot += m * hc * h * 4 + 256; // res (f32: avoids FP16 65504 overflow on BOS/outliers)
-        tot += m * 24 * 4 * 2 + 512; // gates + prev_gates
+        const gates_alloc_rows: usize = computeSelAllocRows(m, @max(tp_world, 1));
+        tot += gates_alloc_rows * mhc_gates_cols * 4 * 2 + 512; // gates + prev_gates (padded to W * m_chunk)
+        if (!is_metal and tp_world > 1) {
+            tot += computeIdxSelShardRows(m, tp_world) * mhc_gates_cols * 4 + 256; // mhc_gates_shard_va
+        }
         tot += m * 64 * 25 * 4 + 512; // mhc_part
         tot += m * ne * 4 * 2 + 512; // router scores + choices
         tot += m * h * 4 + m * h * 2 * 3 + 1024; // layer_in (f32), norm_out, delta, shared_out
@@ -1218,7 +1368,12 @@ pub const Runner = struct {
             tot += m * @as(usize, mc.head_dim) * 2 + 256; // comp_kv_stage_va for kv_i8 / ring
             tot += @as(usize, megakernel.MEGA_MAX_M) * @as(usize, megakernel.MEGA_MAX_CTAS) * 4 * 2 + 512; // mega argmax val/idx
         }
-        tot += 16 * m * mc.indexer_budget * 4 + 4096; // selected_slots
+        const sel_alloc_rows: usize = computeSelAllocRows(m, @max(tp_world, 1));
+        tot += 16 * sel_alloc_rows * mc.indexer_budget * 4 + 4096; // selected_slots (padded to W * m_chunk)
+        if (!is_metal and tp_world > 1) {
+            const shard_rows = computeIdxSelShardRows(m, tp_world);
+            tot += shard_rows * mc.indexer_budget * 4 + 256; // idx_sel_shard_va
+        }
         tot += m * o_tot_loc * 2 + 256; // grouped
         tot += m * tk * 4 * 4 + 1024; // eids, eweights, wave_eids, wave_eweights
         const max_moe_blocks: usize = @max(@as(usize, 512), (max_pairs + 512 * 32 + 3) / 4 + 64);
@@ -1338,6 +1493,7 @@ pub const Runner = struct {
             var rk_remap_i32_k: ?hal.KernelDesc = null;
             var rk_engram_dequant_k: ?hal.KernelDesc = null;
             var rk_engram_gate_k: ?hal.KernelDesc = null;
+            var rk_engram_copy_k: ?hal.KernelDesc = null;
             var rk_dspark_concat_taps_k: ?hal.KernelDesc = null;
             const need_dspark_taps = (w_r.mtp != null);
             if ((is_metal and (w_r.mc.quant_format.isMxfp() or w_r.mc.quant_format.isTrellisMx())) or w_r.has_offloaded_moe or w_r.engram != null or need_dspark_taps) {
@@ -1350,6 +1506,10 @@ pub const Runner = struct {
                     if (w_r.engram != null) {
                         rk_engram_dequant_k = try device.getKernel(em_mod, "hix2_ds41_engram_dequant_f8_to_f16");
                         rk_engram_gate_k = try device.getKernel(em_mod, "hix2_ds41_engram_gate_add");
+                        if (!is_metal) {
+                            const common_mod = device.loadHsacoFile(allocator, io, dev_i, hsaco_dir, "common_ops.hsaco") catch null;
+                            if (common_mod) |cm| rk_engram_copy_k = device.getKernel(cm, "hix2_copy_bytes_u32") catch null;
+                        }
                     }
                     if (need_dspark_taps) {
                         rk_dspark_concat_taps_k = try device.getKernel(em_mod, "hix2_ds41_dspark_concat_taps");
@@ -1383,8 +1543,11 @@ pub const Runner = struct {
 
             const ids_s = try arena.alloc(m * 4, 256);
             const res_va = (try arena.alloc(m * hc * h * res_elem_bytes, 256)).va;
-            const gates_va = (try arena.alloc(m * 24 * 4, 256)).va;
-            const prev_gates_va = (try arena.alloc(m * 24 * 4, 256)).va;
+            const gates_alloc_rows: usize = computeSelAllocRows(m, w_ranks.len);
+            const mhc_gates_shard_rows: usize = if (!is_metal and w_ranks.len > 1) computeIdxSelShardRows(m, w_ranks.len) else 0;
+            const gates_va = (try arena.alloc(gates_alloc_rows * mhc_gates_cols * 4, 256)).va;
+            const prev_gates_va = (try arena.alloc(gates_alloc_rows * mhc_gates_cols * 4, 256)).va;
+            const mhc_gates_shard_va: u64 = if (mhc_gates_shard_rows > 0) (try arena.alloc(mhc_gates_shard_rows * mhc_gates_cols * 4, 256)).va else 0;
             const mhc_part_va = (try arena.alloc(m * 64 * 25 * 4, 256)).va;
             const router_sc_va = (try arena.alloc(m * mc.n_routed_experts * 4, 256)).va;
             const router_ch_va = (try arena.alloc(m * mc.n_routed_experts * 4, 256)).va;
@@ -1444,9 +1607,12 @@ pub const Runner = struct {
                 0;
             const cand_idx_va: u64 = if (cand_idx_cap_u32 > 0) (try arena.alloc(m * @as(usize, cand_idx_cap_u32) * 4, 256)).va else 0;
             const cand_cnt_va: u64 = if (cand_idx_cap_u32 > 0) (try arena.alloc(m * 4, 256)).va else 0;
+            const sel_alloc_rows: usize = computeSelAllocRows(m, w_ranks.len);
+            const idx_sel_shard_rows: usize = if (!is_metal and w_ranks.len > 1) computeIdxSelShardRows(m, w_ranks.len) else 0;
+            const idx_sel_shard_va: u64 = if (idx_sel_shard_rows > 0) (try arena.alloc(idx_sel_shard_rows * mc.indexer_budget * 4, 256)).va else 0;
             var selected_slots: [16]u64 = undefined;
             for (&selected_slots) |*slot| {
-                slot.* = (try arena.alloc(m * mc.indexer_budget * 4, 256)).va;
+                slot.* = (try arena.alloc(sel_alloc_rows * mc.indexer_budget * 4, 256)).va;
             }
             const o_va = (try arena.alloc(m * n_heads_loc * mc.head_dim * 2, 256)).va;
             const mla_max_sk = estimateMlaSplitKMax(n_heads_loc, is_metal);
@@ -1501,6 +1667,7 @@ pub const Runner = struct {
             var engram_raw_q_s: [2][engram_mod.MAX_ENGRAM_LAYERS]VramSlice = @splat(@splat(.{ .va = 0, .offset = 0, .size = 0 }));
             var engram_raw_sc_s: [2][engram_mod.MAX_ENGRAM_LAYERS]VramSlice = @splat(@splat(.{ .va = 0, .offset = 0, .size = 0 }));
             var engram_emb_va: u64 = 0;
+            var engram_emb_size: usize = 0;
             var engram_kv_va: u64 = 0;
             var engram_kv_shard_va: u64 = 0;
             if (w_r.engram) |*er| {
@@ -1526,7 +1693,9 @@ pub const Runner = struct {
                         engram_raw_sc_s[bi][es] = try ea.alloc(m * n_cols * tbl.n_scales, 256);
                     }
                 }
-                engram_emb_va = (try arena.alloc(m * max_wkv_k * 2, 256)).va;
+                const emb_sl = try arena.alloc(m * max_wkv_k * 2, 256);
+                engram_emb_va = emb_sl.va;
+                engram_emb_size = emb_sl.size;
                 engram_kv_va = (try arena.alloc(m * (hc + 1) * h * 2, 256)).va;
                 if (w_ranks.len > 1) {
                     engram_kv_shard_va = (try arena.alloc(m * (((hc + 1) * h) / w_ranks.len + 32) * 2, 256)).va;
@@ -1559,24 +1728,28 @@ pub const Runner = struct {
                 .mk_opt = rk_mk_opt,
                 .engram_dequant_k = rk_engram_dequant_k,
                 .engram_gate_k = rk_engram_gate_k,
+                .engram_copy_k = rk_engram_copy_k,
                 .dspark_concat_taps_k = rk_dspark_concat_taps_k,
                 .engram_arena = engram_arena,
                 .engram_raw_q_s = engram_raw_q_s,
                 .engram_raw_sc_s = engram_raw_sc_s,
                 .engram_emb_va = engram_emb_va,
+                .engram_emb_size = engram_emb_size,
                 .engram_kv_va = engram_kv_va,
                 .engram_kv_shard_va = engram_kv_shard_va,
                 .arch_spec_v = rk_spec,
                 .live_cus = rk_live_cus,
                 .mla_max_split_k = @intCast(mla_max_sk),
                 .idx_sub_chunk = rk_idx_sub_chunk,
+                .scores_cap_floats = idx_sub_m * max_comp_len,
                 .cand_idx_cap = cand_idx_cap_u32,
-                .use_i8_idx = (!is_metal and util.env.getDsv41I8IdxMode() != .off and (util.env.getDsv41I8IdxMode() == .on or rk_spec.has_dot4_i8) and k.indexer_quant_i8 != null and k.indexer_score_i8_bm64 != null),
+                .use_i8_idx = (!is_metal and util.env.getDsv41I8IdxMode() != .off and (util.env.getDsv41I8IdxMode() == .on or rk_spec.has_dot4_i8) and k.indexer_quant_i8 != null and (k.indexer_score_i8_bm64 != null or k.indexer_score_i8_bm32_bn64_h4 != null)),
                 .scratch_arena = arena,
                 .ids_s = ids_s,
                 .res_va = res_va,
                 .gates_va = gates_va,
                 .prev_gates_va = prev_gates_va,
+                .mhc_gates_shard_va = mhc_gates_shard_va,
                 .mhc_part_va = mhc_part_va,
                 .router_sc_va = router_sc_va,
                 .router_ch_va = router_ch_va,
@@ -1608,6 +1781,7 @@ pub const Runner = struct {
                 .cand_mask_va = cand_mask_va,
                 .cand_idx_va = cand_idx_va,
                 .cand_cnt_va = cand_cnt_va,
+                .idx_sel_shard_va = idx_sel_shard_va,
                 .selected_slots = selected_slots,
                 .o_va = o_va,
                 .mla_part_o_va = mla_part_o_va,
@@ -1678,10 +1852,14 @@ pub const Runner = struct {
             &.{};
         errdefer if (engram_row_ids_host.len > 0) allocator.free(engram_row_ids_host);
 
-        const prof_phases = if (std.c.getenv("HIX2_DSV41_PHASE_PROF")) |raw|
-            !std.mem.eql(u8, std.mem.sliceTo(raw, 0), "0")
-        else
-            false;
+        const cli_prof_mode = prof_mod.parseProfModeEnv();
+        // Keep AQL graph capture enabled under enforce_zero_eager_decode so `--profile phase`
+        // profiles prefill chunks (`prof_prefill`) without triggering EagerDecodeForbidden on decode.
+        const prof_phases = (!rcfg.enforce_zero_eager_decode and (cli_prof_mode == .phase or cli_prof_mode == .full)) or
+            if (std.c.getenv("HIX2_DSV41_PHASE_PROF")) |raw|
+                !std.mem.eql(u8, std.mem.sliceTo(raw, 0), "0")
+            else
+                false;
         const m1_ov: u8 = if (std.c.getenv("HIX2_DSV41_M1")) |raw| blk_ov: {
             const s = std.mem.sliceTo(raw, 0);
             if (std.mem.eql(u8, s, "sk16")) break :blk_ov 1;
@@ -1690,7 +1868,29 @@ pub const Runner = struct {
             break :blk_ov 0;
         } else 0;
 
-        const prof_prefill = util.env.getDsv41PrefillProfile();
+        const prof_prefill = util.env.getDsv41PrefillProfile() or (cli_prof_mode == .phase or cli_prof_mode == .full);
+        // AmdSignal.start_ts/end_ts ticks at the 100 MHz GPU wall clock on RDNA2/3 KFD
+        // (verified on gfx1030 via AMDGPU_INFO_TIMESTAMP and gpu_clock_counter), NOT
+        // AMDKFD_IOC_GET_CLOCK_COUNTERS.system_clock_freq (1 GHz CLOCK_MONOTONIC).
+        const prof_sys_freq: u64 = 100_000_000;
+        var prof_ts_sigs: []hal.Signal = &.{};
+        var prof_ts_sigs_init: usize = 0;
+        var prof_ts_buckets: []u8 = &.{};
+        errdefer {
+            for (prof_ts_sigs[0..prof_ts_sigs_init]) |s| device.freeSignal(dev_indices[0], s);
+            if (prof_ts_sigs.len > 0) allocator.free(prof_ts_sigs);
+            if (prof_ts_buckets.len > 0) allocator.free(prof_ts_buckets);
+        }
+        if ((prof_phases or prof_prefill) and !is_metal and device.vtable.readSignalTs != null) {
+            const n_ts: usize = @as(usize, mc.num_hidden_layers) * 10 + 16;
+            device.setQueueProfiling(ranks[0].q, true);
+            prof_ts_sigs = try allocator.alloc(hal.Signal, n_ts);
+            for (prof_ts_sigs) |*s| {
+                s.* = try device.allocSignal(dev_indices[0]);
+                prof_ts_sigs_init += 1;
+            }
+            prof_ts_buckets = try allocator.alloc(u8, n_ts);
+        }
         const w4a4_prefill = (!is_metal and util.env.getW4A4Prefill());
         const dlc_bypass_mode: hi2_cache_hint.DlcBypassMode = hi2_cache_hint.parseDlcBypassMode(
             if (std.c.getenv("HIX2_KIR_DLC_BYPASS")) |raw| std.mem.sliceTo(raw, 0) else null,
@@ -1706,6 +1906,9 @@ pub const Runner = struct {
             .rcfg = rcfg,
             .prof_phases = prof_phases,
             .prof_prefill = prof_prefill,
+            .prof_sys_freq = prof_sys_freq,
+            .prof_ts_sigs = prof_ts_sigs,
+            .prof_ts_buckets = prof_ts_buckets,
             .w4a4_prefill = w4a4_prefill,
             .dlc_bypass_mode = dlc_bypass_mode,
             .m1_kernel_override = m1_ov,
@@ -1738,6 +1941,12 @@ pub const Runner = struct {
         for (&self.mega_sessions) |*ms| ms.deinit();
         if (self.eids_host.len > 0) self.allocator.free(self.eids_host);
         if (self.engram_row_ids_host.len > 0) self.allocator.free(self.engram_row_ids_host);
+        if (self.prof_ts_sigs.len > 0) {
+            const dev0 = self.ranks[0].dev_idx;
+            for (self.prof_ts_sigs) |s| self.device.freeSignal(dev0, s);
+            self.allocator.free(self.prof_ts_sigs);
+            self.allocator.free(self.prof_ts_buckets);
+        }
         if (self.tp_group) |*tp| tp.deinit();
         self.allocator.free(self.host_wts);
         self.allocator.free(self.host_rids);
@@ -2106,7 +2315,101 @@ pub const Runner = struct {
         try self.device.submitKernelEx(rk.q, kd, grid, block, 0, std.mem.asBytes(&args), null, .{ .flush_doorbell = false });
     }
 
-    fn submitMhcGatesP1(
+    fn engramSdot4StagingScOff(
+        m_tokens: u32,
+        n_cols: u32,
+        embed_head_dim: u32,
+        wkv_k_cols: u32,
+        raw_q_size: usize,
+        raw_sc_size: usize,
+        emb_size: usize,
+    ) ?usize {
+        if (m_tokens <= 8 or (embed_head_dim & 31) != 0) return null;
+        if (@as(usize, n_cols) * embed_head_dim != wkv_k_cols) return null;
+        const q_bytes: usize = @as(usize, m_tokens) * n_cols * embed_head_dim;
+        const sc_bytes: usize = @as(usize, m_tokens) * n_cols * (embed_head_dim >> 5);
+        if (q_bytes == 0 or sc_bytes == 0 or (q_bytes & 3) != 0 or (sc_bytes & 3) != 0) return null;
+        if (q_bytes > raw_q_size or sc_bytes > raw_sc_size) return null;
+        const sc_off = std.mem.alignForward(usize, q_bytes, 256);
+        if (sc_off + sc_bytes > emb_size) return null;
+        return sc_off;
+    }
+
+    fn launchEngramWkv(
+        self: *const Runner,
+        rk: *const RankState,
+        el: weights_mod.EngramLayerWeights,
+        m_tokens: u32,
+        engram_buf_idx: u1,
+    ) !void {
+        const er = &rk.w.engram.?;
+        const n_cols: u32 = @intCast(er.layout.layers[el.slot].n_hash_cols);
+        const raw_q_sl = rk.engram_raw_q_s[engram_buf_idx][el.slot];
+        const raw_sc_sl = rk.engram_raw_sc_s[engram_buf_idx][el.slot];
+        const dst_kv_va = if (el.wkv_sharded) rk.engram_kv_shard_va else rk.engram_kv_va;
+        // Stage raw E4M3 + UE8M0 once from host_pinned into VRAM (reusing engram_emb_va) before sdot4
+        // so the 64x128 GEMM never re-reads host_pinned over PCIe N_tiles times.
+        if (!self.is_metal and !el.wkv.is_mxfp4 and el.wkv.group_size == 32 and (el.wkv.k_cols & 31) == 0) {
+            if (rk.engram_copy_k) |copy_k| {
+                if (engramSdot4StagingScOff(m_tokens, n_cols, el.embed_head_dim, el.wkv.k_cols, raw_q_sl.size, raw_sc_sl.size, rk.engram_emb_size)) |sc_off| {
+                    if (rk.mk_opt) |*mk| {
+                        if (mk.mxfp8_w8a8_sdot4_64x128 != null) {
+                            const q_u32: u32 = @intCast((@as(usize, m_tokens) * n_cols * el.embed_head_dim) >> 2);
+                            const sc_u32: u32 = @intCast((@as(usize, m_tokens) * n_cols * (el.embed_head_dim >> 5)) >> 2);
+                            const q_grid: u32 = @min((q_u32 + 1023) / 1024, 1024);
+                            const sc_grid: u32 = @min((sc_u32 + 1023) / 1024, 1024);
+                            try self.sub(rk, copy_k, .{ q_grid, 1, 1 }, .{ 256, 1, 1 }, abi.Hix2CopyBytesU32Args{
+                                .src_va = raw_q_sl.va,
+                                .dst_va = rk.engram_emb_va,
+                                .count_u32 = q_u32,
+                                .pad = 0,
+                            });
+                            try self.sub(rk, copy_k, .{ sc_grid, 1, 1 }, .{ 256, 1, 1 }, abi.Hix2CopyBytesU32Args{
+                                .src_va = raw_sc_sl.va,
+                                .dst_va = rk.engram_emb_va + sc_off,
+                                .count_u32 = sc_u32,
+                                .pad = 0,
+                            });
+                            if (try mtp_mod.launchMxfp8W8a8Sdot4Matmul(
+                                self.device,
+                                rk.q,
+                                mk,
+                                el.wkv,
+                                rk.engram_emb_va,
+                                rk.engram_emb_va + sc_off,
+                                m_tokens,
+                                el.embed_head_dim,
+                                dst_kv_va,
+                            )) return;
+                        }
+                    }
+                }
+            }
+        }
+        try self.sub(rk, rk.engram_dequant_k.?, .{ m_tokens * n_cols, 1, 1 }, .{ 256, 1, 1 }, abi.Hix2Ds41EngramDequantArgs{
+            .raw_q_va = raw_q_sl.va,
+            .raw_sc_va = raw_sc_sl.va,
+            .out_f16_va = rk.engram_emb_va,
+            .token_mask_va = 0,
+            .m_tokens = m_tokens,
+            .n_hash_cols = n_cols,
+            .head_dim = el.embed_head_dim,
+            .pad0 = 0,
+        });
+        try mtp_mod.launchMxfp8Matmul(self.device, rk.q, &rk.mk_opt.?, el.wkv, rk.engram_emb_va, m_tokens, dst_kv_va);
+    }
+
+    pub fn selectMhcGatesP1Chunks(live_cus: u32, m_tokens: u32, hidden: u32) u32 {
+        const cus = @max(@as(u32, 1), live_cus);
+        const m_tiles = (m_tokens + 31) / 32;
+        const max_chunks = @max(@as(u32, 1), @min(@as(u32, 64), hidden));
+        const target_ctas = cus * 2;
+        var chunks: u32 = 8;
+        while (chunks < max_chunks and m_tiles * chunks < target_ctas) : (chunks *= 2) {}
+        return @min(chunks, max_chunks);
+    }
+
+    fn submitMhcGatesP1AndP2(
         self: *const Runner,
         rk: *const RankState,
         m_tokens: u32,
@@ -2114,19 +2417,98 @@ pub const Runner = struct {
     ) !void {
         if (!self.is_metal and self.mhc_tile_mode != .off) {
             if (m_tokens >= 8) {
+                if (rk.k.mhc_gates_p1_gemm) |kg| {
+                    var g_args = args;
+                    const n_chunks = selectMhcGatesP1Chunks(rk.live_cus, m_tokens, args.hidden);
+                    g_args.n_chunks = n_chunks;
+                    // Keep res_va L3-cached (pad0=0) so rmsnorm_fwht_i8 right after stays hot.
+                    g_args.pad0 = 0;
+                    try self.sub(rk, kg, .{ 1, n_chunks, (m_tokens + 31) / 32 }, .{ 256, 1, 1 }, g_args);
+                    try self.sub(rk, rk.k.mhc_gates_p2, .{ m_tokens, 1, 1 }, .{ 32, 1, 1 }, g_args);
+                    return;
+                }
+            }
+            if (m_tokens >= 8) {
                 if (rk.k.mhc_gates_p1_m8) |k8| {
                     try self.sub(rk, k8, .{ 3, args.n_chunks, (m_tokens + 7) / 8 }, .{ 128, 1, 1 }, args);
+                    try self.sub(rk, rk.k.mhc_gates_p2, .{ m_tokens, 1, 1 }, .{ 32, 1, 1 }, args);
                     return;
                 }
             }
             if (m_tokens >= 4) {
                 if (rk.k.mhc_gates_p1_m4) |k4| {
                     try self.sub(rk, k4, .{ 3, args.n_chunks, (m_tokens + 3) / 4 }, .{ 128, 1, 1 }, args);
+                    try self.sub(rk, rk.k.mhc_gates_p2, .{ m_tokens, 1, 1 }, .{ 32, 1, 1 }, args);
                     return;
                 }
             }
         }
         try self.sub(rk, rk.k.mhc_gates_p1, .{ m_tokens, args.n_chunks, 1 }, .{ 128, 1, 1 }, args);
+        try self.sub(rk, rk.k.mhc_gates_p2, .{ m_tokens, 1, 1 }, .{ 32, 1, 1 }, args);
+    }
+
+    fn submitShardedMhcGates(
+        self: *Runner,
+        li: usize,
+        is_ffn: bool,
+        do_combine_first: bool,
+        cur_gates_vas: []const u64,
+        out_gates_vas: []const u64,
+        m_tokens: u32,
+        hc: u32,
+        h: u32,
+        eps: f32,
+        res_f32: u32,
+        sinkhorn_iters: u32,
+        hc_eps: f32,
+    ) !void {
+        const w = self.ranks.len;
+        const m_chunk = computeIdxTokenShard(m_tokens, w, 0).m_chunk;
+        const res_eb: u64 = if (res_f32 != 0) 4 else 2;
+        var in_vas: [abi.HIX2_TP_MAX_WORLD]u64 = undefined;
+        var out_vas: [abi.HIX2_TP_MAX_WORLD]u64 = undefined;
+        for (self.ranks, 0..) |*rk, ri| {
+            if (do_combine_first) {
+                try self.sub(rk, rk.k.mhc_combine, .{ m_tokens, (h + 255) / 256, 1 }, .{ 256, 1, 1 }, abi.Hix2Ds41MhcCombineArgs{
+                    .res_va = rk.res_va,
+                    .delta_va = rk.delta_va,
+                    .gates_va = cur_gates_vas[ri],
+                    .m_tokens = m_tokens,
+                    .hidden = h,
+                    .res_is_f32 = res_f32,
+                    .pad0 = 0,
+                });
+            }
+            const s = computeIdxTokenShard(m_tokens, w, ri);
+            if (s.m_loc > 0) {
+                const lay = &rk.w.layers[li];
+                const hc_w = if (is_ffn) lay.hc_ffn else lay.hc_attn;
+                try self.submitMhcGatesP1AndP2(rk, s.m_loc, .{
+                    .res_va = rk.res_va + @as(u64, s.m_start) * hc * h * res_eb,
+                    .fn_va = hc_w.fn_va,
+                    .base_va = hc_w.base_va,
+                    .scale_va = hc_w.scale_va,
+                    .part_va = rk.mhc_part_va,
+                    .out_gates_va = rk.mhc_gates_shard_va,
+                    .m_tokens = s.m_loc,
+                    .hidden = h,
+                    .n_chunks = 64,
+                    .sinkhorn_iters = sinkhorn_iters,
+                    .hc_eps = hc_eps,
+                    .rms_eps = eps,
+                    .res_is_f32 = res_f32,
+                    .pad0 = 0,
+                });
+            }
+            in_vas[ri] = rk.mhc_gates_shard_va;
+            out_vas[ri] = out_gates_vas[ri];
+        }
+        try self.tp_group.?.allGatherU32Async(
+            in_vas[0..w],
+            out_vas[0..w],
+            @as(usize, m_chunk) * mhc_gates_cols,
+            self.tp_queues[0..w],
+        );
     }
 
     const M1KernelSel = struct { kd: hal.KernelDesc, blk: [3]u32, row_div: u32 = 16 };
@@ -2208,8 +2590,8 @@ pub const Runner = struct {
         const lay = &rk.w.layers[li];
         const plan = rk.w.tp_plan;
         const is_ep = plan.moe_is_ep;
-        const ep_w = plan.tp_world;
-        const ep_r = plan.tp_rank;
+        const ep_w = plan.moe_ep_world;
+        const ep_r = plan.moe_ep_rank;
 
         var raw_cnt: usize = 0;
         for (0..pairs) |pi| {
@@ -2334,6 +2716,39 @@ pub const Runner = struct {
         var vas: [abi.HIX2_TP_MAX_WORLD]u64 = undefined;
         for (0..w) |ri| vas[ri] = getVa(&self.ranks[ri]);
         try self.tp_group.?.allReduceF16Async(vas[0..w], vas[0..w], n_elems, self.tp_queues[0..w]);
+    }
+
+    fn tryAllReduceMhcCombineF16(
+        self: *Runner,
+        gates_vas: []const u64,
+        m_tokens: u32,
+        hidden: u32,
+        res_f32: u32,
+    ) !bool {
+        const w = self.ranks.len;
+        if (w <= 1 or self.is_metal or self.tp_group == null) return false;
+        const tp = &self.tp_group.?;
+        if (tp.hier_mode == .off or tp.ar_hier_mhc_f16[0] == null) return false;
+        var in_vas: [abi.HIX2_TP_MAX_WORLD]u64 = undefined;
+        var res_vas: [abi.HIX2_TP_MAX_WORLD]u64 = undefined;
+        for (0..w) |ri| {
+            in_vas[ri] = self.ranks[ri].delta_va;
+            res_vas[ri] = self.ranks[ri].res_va;
+        }
+        tp.allReduceMhcCombineF16Async(
+            in_vas[0..w],
+            null,
+            res_vas[0..w],
+            gates_vas[0..w],
+            m_tokens,
+            hidden,
+            res_f32 != 0,
+            self.tp_queues[0..w],
+        ) catch |err| switch (err) {
+            error.InvalidChunkSize, error.UnsupportedTopology => return false,
+            else => return err,
+        };
+        return true;
     }
 
     fn quantizeAct(self: *const Runner, rk: *const RankState, src_va: u64, n_rows: u32, k_cols: u32, dst_i8_va: u64, dst_sc_va: u64) !void {
@@ -2645,6 +3060,7 @@ pub const Runner = struct {
                     (rk.w4a4_aq_va != 0 and rk.w4a4_wq_va != 0) and
                     (rk.k.w4a4_pack_act != null and rk.k.w4a4_pack_w_i8 != null and rk.k.w4a4_gemm_64x128 != null);
                 if (is_plain8_bm64) {
+                    // Use proven BK=128 bm64_bn128_plain8 (1.70 ms @ m=2048, 0.124 ms @ m=47 vs 4.73 ms / 0.166 ms for 64x128x64_plain8).
                     try self.sub(rk, rk.k.v6_gemm_a8_bm64_bn128_plain8.?, .{ (r + 127) / 128, (m_tokens + 63) / 64, 1 }, .{ 256, 1, 1 }, mm);
                 } else if (two_pass_k != null and dec_pass_k != null) {
                     const max_chunk_rows: u32 = @min(@max(self.rcfg.nax_row_chunk, 2048), 2048);
@@ -3069,9 +3485,9 @@ pub const Runner = struct {
                     writeScalar(hp, p.ka_off + @offsetOf(abi.Hix2Ds41IndexerScoreArgs, "max_kv_stride"), u32, max_c_rows);
                     writeScalar(hp, p.ka_off + @offsetOf(abi.Hix2Ds41IndexerScoreArgs, "start_pos"), u32, start_pos);
                 },
-                .idx_score_i8 => {
+                .idx_score_i8, .idx_score_i8_bn64 => {
                     const max_c_rows: u32 = (start_pos + p.m_tokens) / p.ratio;
-                    const grid_x = (max_c_rows + 127) / 128;
+                    const grid_x = if (p.kind == .idx_score_i8_bn64) (max_c_rows + 63) / 64 else (max_c_rows + 127) / 128;
                     if (g.packets.items.len > 0) {
                         const pkt = &g.packets.items[p.op_idx];
                         const wg_x = std.mem.readInt(u16, pkt[4..6], .little);
@@ -3082,6 +3498,11 @@ pub const Runner = struct {
                     writeScalar(hp, p.ka_off + @offsetOf(abi.Hix2Ds41IndexerScoreI8Args, "kv_len"), u32, max_c_rows);
                     writeScalar(hp, p.ka_off + @offsetOf(abi.Hix2Ds41IndexerScoreI8Args, "max_kv_stride"), u32, max_c_rows);
                     writeScalar(hp, p.ka_off + @offsetOf(abi.Hix2Ds41IndexerScoreI8Args, "start_pos"), u32, start_pos);
+                },
+                .idx_score_i8_compact => {
+                    const max_c_rows: u32 = (start_pos + p.m_tokens) / p.ratio;
+                    writeScalar(hp, p.ka_off + @offsetOf(abi.Hix2Ds41IndexerScoreI8CompactArgs, "kv_len"), u32, max_c_rows);
+                    writeScalar(hp, p.ka_off + @offsetOf(abi.Hix2Ds41IndexerScoreI8CompactArgs, "start_pos"), u32, start_pos);
                 },
                 .idx_score_nax => {
                     const max_c_rows: u32 = (start_pos + p.m_tokens) / p.ratio;
@@ -3116,6 +3537,11 @@ pub const Runner = struct {
                     }
                     writeScalar(hp, p.ka_off + @offsetOf(abi.Hix2Ds41IndexerTopkMultiArgs, "start_pos"), u32, start_pos);
                     writeScalar(hp, p.ka_off + @offsetOf(abi.Hix2Ds41IndexerTopkMultiArgs, "fixed_kv_len"), u32, max_c_rows);
+                },
+                .idx_topk_radix_compact => {
+                    const max_c_rows: u32 = (start_pos + p.m_tokens) / p.ratio;
+                    writeScalar(hp, p.ka_off + @offsetOf(abi.Hix2Ds41IndexerTopkRadixArgs, "start_pos"), u32, start_pos);
+                    writeScalar(hp, p.ka_off + @offsetOf(abi.Hix2Ds41IndexerTopkRadixArgs, "fixed_kv_len"), u32, max_c_rows);
                 },
                 .sparse_mla_pos => writeScalar(hp, p.ka_off + @offsetOf(abi.Hix2Ds41SparseMlaArgs, "start_pos"), u32, start_pos),
                 .sparse_mla_mqa_pos => writeScalar(hp, p.ka_off + @offsetOf(abi.Hix2Ds41SparseMlaMqaArgs, "start_pos"), u32, start_pos),
@@ -3179,6 +3605,51 @@ pub const Runner = struct {
             n += 1;
         }
         return n;
+    }
+
+    fn submitRdnaMoe32x128Soa(
+        self: *const Runner,
+        rk: *const RankState,
+        args_in: abi.Hix2V5GemmA8Args,
+        gx: u32,
+        max_ctas: u32,
+        cid_mask: u64,
+        has_cb3: bool,
+        has_blk: bool,
+    ) !void {
+        const k_spec_mask: u64 = (@as(u64, 1) << 2) | (@as(u64, 1) << 5) | (@as(u64, 1) << 6) | (@as(u64, 1) << 17);
+        const k_fast_mask: u64 = (@as(u64, 1) << 1) | k_spec_mask | (@as(u64, 1) << 33);
+        const k_soa = rk.k.v6_pf_dot4_32x128x64_soa.?;
+        if (!has_cb3 and !has_blk and cid_mask != 0) {
+            const known = cid_mask & k_spec_mask;
+            const other = cid_mask & ~k_spec_mask;
+            // Single uniform CID in {2, 5, 6, 17}: use compile-time specialized 10w/simd kernel.
+            if (other == 0 and @popCount(known) == 1 and
+                rk.k.v6_pf_dot4_32x128x64_cid2 != null and
+                rk.k.v6_pf_dot4_32x128x64_cid5 != null and
+                rk.k.v6_pf_dot4_32x128x64_cid6 != null and
+                rk.k.v6_pf_dot4_32x128x64_cid17 != null)
+            {
+                const kd = if ((known & (@as(u64, 1) << 5)) != 0)
+                    rk.k.v6_pf_dot4_32x128x64_cid5.?
+                else if ((known & (@as(u64, 1) << 6)) != 0)
+                    rk.k.v6_pf_dot4_32x128x64_cid6.?
+                else if ((known & (@as(u64, 1) << 2)) != 0)
+                    rk.k.v6_pf_dot4_32x128x64_cid2.?
+                else
+                    rk.k.v6_pf_dot4_32x128x64_cid17.?;
+                try self.sub(rk, kd, .{ gx, max_ctas, 1 }, .{ 256, 1, 1 }, args_in);
+                return;
+            }
+            // Mixed/uniform DeepSeek-V4.1 shard CIDs in {1, 2, 5, 6, 17, 33}: single shared 10w/simd loop.
+            if ((cid_mask & ~k_fast_mask) == 0) {
+                if (rk.k.v6_pf_dot4_32x128x64_soa_fast) |k_fast| {
+                    try self.sub(rk, k_fast, .{ gx, max_ctas, 1 }, .{ 256, 1, 1 }, args_in);
+                    return;
+                }
+            }
+        }
+        try self.sub(rk, k_soa, .{ gx, max_ctas, 1 }, .{ 256, 1, 1 }, args_in);
     }
 
     fn submitRdnaRoutedMoeDispatch(
@@ -3394,7 +3865,57 @@ pub const Runner = struct {
                     };
                     try self.sub(rk, grp_k, .{ (inter_loc + 15) / 16, pairs, 1 }, .{ grp_bx, 1, 1 }, g3);
 
-                    if (rk.k.ds41_clamped_swiglu_fwht_i8 != null and (inter_loc & 127) == 0 and rk.w.mc.hi2_rot_in <= 128) {
+                    if (eb.has_variable_inter and rk.k.ds41_clamped_swiglu_fwht_i8_cta != null and rk.k.qwen4_moe_sort_tiles_1cta != null and (inter_loc & 127) == 0 and rk.w.mc.hi2_rot_in <= 128) {
+                        const sa_s = abi.Hix2MoeSortTilesArgs{
+                            .router_ids_va = rids_va,
+                            .sorted_ids_va = rk.moe_sorted_ids_va,
+                            .cta_info_va = rk.moe_cta_info_va,
+                            .num_ctas_va = rk.moe_n_cta_va,
+                            .m_tokens = m_tokens,
+                            .top_k = tk,
+                            .expert_mod = n_exp_arg,
+                            .tile_bm = 32,
+                        };
+                        try self.sub(rk, rk.k.qwen4_moe_sort_tiles_1cta.?, .{ 1, 1, 1 }, .{ 256, 1, 1 }, sa_s);
+                        const max_ctas_s: u32 = @min(pairs, n_exp_arg) + (pairs + 31) / 32;
+                        try self.sub(rk, rk.k.ds41_clamped_swiglu_fwht_i8_cta.?, .{ max_ctas_s, 8, 1 }, .{ 128, 1, 1 }, abi.Hix2Ds41ClampedSwigluFwhtCtaArgs{
+                            .gate_va = rk.gate_buf_va,
+                            .up_va = rk.up_buf_va,
+                            .out_i8_va = rk.x_i8_va,
+                            .out_sc_va = rk.x_sc_va,
+                            .sorted_ids_va = rk.moe_sorted_ids_va,
+                            .cta_info_va = rk.moe_cta_info_va,
+                            .num_ctas_va = rk.moe_n_cta_va,
+                            .n_rows = pairs,
+                            .inter_dim = inter_loc,
+                            .in_stride = inter_loc,
+                            .rot_in = rk.w.mc.hi2_rot_in,
+                            .col_off = eb.w2_col_off,
+                            .seed = rk.w.mc.hi2_col_seed,
+                            .limit = clamp_lim,
+                            .pad0 = 0,
+                            .w2_descs_va = eb.w2_descs_va,
+                            .expert_mod = n_exp_arg,
+                            .pad1 = 0,
+                        });
+                    } else if (eb.has_variable_inter) {
+                        return error.MissingKernel;
+                    } else if (rk.k.ds41_clamped_swiglu_fwht_i8_w32 != null and inter_loc <= 512 and (inter_loc & 127) == 0 and rk.w.mc.hi2_rot_in <= 128) {
+                        try self.sub(rk, rk.k.ds41_clamped_swiglu_fwht_i8_w32.?, .{ (pairs + 7) / 8, 1, 1 }, .{ 256, 1, 1 }, abi.Hix2Ds41ClampedSwigluFwhtArgs{
+                            .gate_va = rk.gate_buf_va,
+                            .up_va = rk.up_buf_va,
+                            .out_i8_va = rk.x_i8_va,
+                            .out_sc_va = rk.x_sc_va,
+                            .n_rows = pairs,
+                            .inter_dim = inter_loc,
+                            .in_stride = inter_loc,
+                            .rot_in = rk.w.mc.hi2_rot_in,
+                            .col_off = eb.w2_col_off,
+                            .seed = rk.w.mc.hi2_col_seed,
+                            .limit = clamp_lim,
+                            .pad0 = 0,
+                        });
+                    } else if (rk.k.ds41_clamped_swiglu_fwht_i8 != null and (inter_loc & 127) == 0 and rk.w.mc.hi2_rot_in <= 128) {
                         try self.sub(rk, rk.k.ds41_clamped_swiglu_fwht_i8.?, .{ pairs, 1, 1 }, .{ 256, 1, 1 }, abi.Hix2Ds41ClampedSwigluFwhtArgs{
                             .gate_va = rk.gate_buf_va,
                             .up_va = rk.up_buf_va,
@@ -3436,22 +3957,23 @@ pub const Runner = struct {
                         .num_uniq_va = rk.moe_num_uniq_va,
                         .out_va = rk.routed_out_va,
                         .out_stride = h,
-                        .out_f32 = 0,
+                        .out_f32 = arch_spec.v5GemmOutF32FlagsWithXStride(false, false, if (eb.has_variable_inter) inter_loc else 0),
                         .use_slc = arch_spec.v5GemvUseSlcFlags((slc2 & 1) != 0, false, util.env.isKirPrefetchEnabled()) |
                             (slc2 & hi2_cache_hint.HI2V6_CACHE_HINT_DLC_BYPASS_MALL),
                         .x_is_pid = 1,
                     };
                     try self.sub(rk, grp_k2, .{ (h + 15) / 16, pairs, 1 }, .{ grp_bx2, 1, 1 }, g2);
                 } else {
-                    const can_bn128 = (m_tokens >= 256 and
+                    const can_bn128 = (m_tokens >= 64 and
                         eb.all_soa and !eb.has_cb3 and !eb.has_blk_scales and
                         (inter_loc & 127) == 0 and (h & 127) == 0 and
-                        (rk.k.v6_gemm_a8_bm32_bn128_soa != null or rk.k.v6_gemm_a8_bm64_bn128_soa != null));
-                    const sel_bm = if (can_bn128) arch_spec.selectPfDot4Bm(rk.arch_spec_v, m_tokens, inter_loc, rk.live_cus) else 0;
-                    const use_bm64_bn128 = can_bn128 and sel_bm == 64 and rk.k.v6_gemm_a8_bm64_bn128_soa != null;
-                    const use_bm32_bn128 = can_bn128 and !use_bm64_bn128 and rk.k.v6_gemm_a8_bm32_bn128_soa != null;
-                    const use_bn128 = use_bm64_bn128 or use_bm32_bn128;
-                    const tile_bm: u32 = if (use_bm64_bn128) 64 else if (use_bm32_bn128) 32 else if (m_tokens >= 768) 64 else 16;
+                        (rk.k.v6_pf_dot4_32x128x64_soa != null or rk.k.v6_gemm_a8_bm32_bn128_soa != null or rk.k.v6_gemm_a8_bm64_bn128_soa != null));
+                    const use_pf_32x128_soa = can_bn128 and rk.k.v6_pf_dot4_32x128x64_soa != null;
+                    const sel_bm = if (can_bn128 and !use_pf_32x128_soa) arch_spec.selectPfDot4Bm(rk.arch_spec_v, m_tokens, inter_loc, rk.live_cus) else 0;
+                    const use_bm64_bn128 = can_bn128 and !use_pf_32x128_soa and sel_bm == 64 and rk.k.v6_gemm_a8_bm64_bn128_soa != null;
+                    const use_bm32_bn128 = can_bn128 and !use_pf_32x128_soa and !use_bm64_bn128 and rk.k.v6_gemm_a8_bm32_bn128_soa != null;
+                    const use_bn128 = use_pf_32x128_soa or use_bm64_bn128 or use_bm32_bn128;
+                    const tile_bm: u32 = if (use_bm64_bn128) 64 else if (use_pf_32x128_soa or use_bm32_bn128) 32 else if (m_tokens >= 768) 64 else 16;
                     const sa = abi.Hix2MoeSortTilesArgs{
                         .router_ids_va = rids_va,
                         .sorted_ids_va = rk.moe_sorted_ids_va,
@@ -3465,8 +3987,8 @@ pub const Runner = struct {
                     try self.sub(rk, rk.k.qwen4_moe_sort_tiles_1cta.?, .{ 1, 1, 1 }, .{ 256, 1, 1 }, sa);
 
                     const max_ctas: u32 = @min(pairs, n_exp_arg) + (pairs + tile_bm - 1) / tile_bm;
-                    const gk = if (use_bm64_bn128) rk.k.v6_gemm_a8_bm64_bn128_soa.? else if (use_bm32_bn128) rk.k.v6_gemm_a8_bm32_bn128_soa.? else if (tile_bm == 64) rk.k.v6_gemm_a8_bm64.? else rk.k.v6_gemm_a8_bm16.?;
-                    const blk: u32 = if (use_bm64_bn128) 256 else if (use_bm32_bn128) 128 else if (tile_bm == 64 or rk.is_rdna3) 128 else 64;
+                    const gk = if (use_pf_32x128_soa) rk.k.v6_pf_dot4_32x128x64_soa.? else if (use_bm64_bn128) rk.k.v6_gemm_a8_bm64_bn128_soa.? else if (use_bm32_bn128) rk.k.v6_gemm_a8_bm32_bn128_soa.? else if (tile_bm == 64) rk.k.v6_gemm_a8_bm64.? else rk.k.v6_gemm_a8_bm16.?;
+                    const blk: u32 = if (use_pf_32x128_soa or use_bm64_bn128) 256 else if (use_bm32_bn128) 128 else if (tile_bm == 64 or rk.is_rdna3) 128 else 64;
 
                     const mm1 = abi.Hix2V5GemmA8Args{
                         .x_i8_va = rk.x_i8_va,
@@ -3485,14 +4007,45 @@ pub const Runner = struct {
                     };
                     const gx13: u32 = if (use_bn128) (inter_loc + 127) / 128 else max_ctas;
                     const gy13: u32 = if (use_bn128) max_ctas else (inter_loc + 15) / 16;
-                    try self.sub(rk, gk, .{ gx13, gy13, 1 }, .{ blk, 1, 1 }, mm1);
+                    if (use_pf_32x128_soa) {
+                        try self.submitRdnaMoe32x128Soa(rk, mm1, gx13, max_ctas, eb.w1_cid_mask, eb.has_cb3, eb.has_blk_scales);
+                    } else {
+                        try self.sub(rk, gk, .{ gx13, gy13, 1 }, .{ blk, 1, 1 }, mm1);
+                    }
 
                     var mm3 = mm1;
                     mm3.descs_va = eb.w3_descs_va;
                     mm3.out_va = rk.up_buf_va;
-                    try self.sub(rk, gk, .{ gx13, gy13, 1 }, .{ blk, 1, 1 }, mm3);
+                    if (use_pf_32x128_soa) {
+                        try self.submitRdnaMoe32x128Soa(rk, mm3, gx13, max_ctas, eb.w3_cid_mask, eb.has_cb3, eb.has_blk_scales);
+                    } else {
+                        try self.sub(rk, gk, .{ gx13, gy13, 1 }, .{ blk, 1, 1 }, mm3);
+                    }
 
-                    if (rk.k.ds41_clamped_swiglu_fwht_i8 != null and (inter_loc & 127) == 0 and rk.w.mc.hi2_rot_in <= 128) {
+                    if (rk.k.ds41_clamped_swiglu_fwht_i8_cta != null and (inter_loc & 127) == 0 and rk.w.mc.hi2_rot_in <= 128) {
+                        try self.sub(rk, rk.k.ds41_clamped_swiglu_fwht_i8_cta.?, .{ max_ctas, 8, 1 }, .{ 128, 1, 1 }, abi.Hix2Ds41ClampedSwigluFwhtCtaArgs{
+                            .gate_va = rk.gate_buf_va,
+                            .up_va = rk.up_buf_va,
+                            .out_i8_va = rk.x_i8_va,
+                            .out_sc_va = rk.x_sc_va,
+                            .sorted_ids_va = rk.moe_sorted_ids_va,
+                            .cta_info_va = rk.moe_cta_info_va,
+                            .num_ctas_va = rk.moe_n_cta_va,
+                            .n_rows = pairs,
+                            .inter_dim = inter_loc,
+                            .in_stride = inter_loc,
+                            .rot_in = rk.w.mc.hi2_rot_in,
+                            .col_off = eb.w2_col_off,
+                            .seed = rk.w.mc.hi2_col_seed,
+                            .limit = clamp_lim,
+                            .pad0 = 0,
+                            .w2_descs_va = if (eb.has_variable_inter) eb.w2_descs_va else 0,
+                            .expert_mod = n_exp_arg,
+                            .pad1 = 0,
+                        });
+                    } else if (eb.has_variable_inter) {
+                        return error.MissingKernel;
+                    } else if (rk.k.ds41_clamped_swiglu_fwht_i8 != null and (inter_loc & 127) == 0 and rk.w.mc.hi2_rot_in <= 128) {
                         try self.sub(rk, rk.k.ds41_clamped_swiglu_fwht_i8.?, .{ pairs, 1, 1 }, .{ 256, 1, 1 }, abi.Hix2Ds41ClampedSwigluFwhtArgs{
                             .gate_va = rk.gate_buf_va,
                             .up_va = rk.up_buf_va,
@@ -3534,12 +4087,16 @@ pub const Runner = struct {
                         .x_src_div = 1,
                         .out_stride = h,
                         .expert_mod = n_exp_arg,
-                        .out_f32 = arch_spec.v5GemmOutF32Flags(false, util.env.isKirPrefetchEnabled()),
+                        .out_f32 = arch_spec.v5GemmOutF32FlagsWithXStride(false, util.env.isKirPrefetchEnabled(), if (eb.has_variable_inter) inter_loc else 0),
                         .split_k = 0,
                     };
                     const gx2: u32 = if (use_bn128) (h + 127) / 128 else max_ctas;
                     const gy2: u32 = if (use_bn128) max_ctas else (h + 15) / 16;
-                    try self.sub(rk, gk, .{ gx2, gy2, 1 }, .{ blk, 1, 1 }, mm2);
+                    if (use_pf_32x128_soa) {
+                        try self.submitRdnaMoe32x128Soa(rk, mm2, gx2, max_ctas, eb.w2_cid_mask, eb.has_cb3, eb.has_blk_scales);
+                    } else {
+                        try self.sub(rk, gk, .{ gx2, gy2, 1 }, .{ blk, 1, 1 }, mm2);
+                    }
                 }
             },
             .mxfp => |eb| {
@@ -3783,11 +4340,24 @@ pub const Runner = struct {
         }
 
         var has_prev = false;
+        var cand_sharded_for_chunk = false;
         const do_prof = (self.prof_phases and (parity_graph == null) and (m_tokens <= 8 or m_tokens >= 256)) or
             (self.prof_prefill and (parity_graph == null) and m_tokens >= 16);
+        const use_gpu_ts = do_prof and (!self.is_metal and self.device.vtable.readSignalTs != null and self.prof_ts_sigs.len > 1);
+        var ts_len: usize = 0;
         var p_acc: [10]f64 = @splat(0.0);
         const profTick = struct {
-            fn tick(r: *const Runner, acc: *[10]f64, idx: usize, t_prev: *std.Io.Timestamp) !void {
+            fn tick(r: *const Runner, acc: *[10]f64, idx: usize, t_prev: *std.Io.Timestamp, gpu_ts: bool, n_ts: *usize) !void {
+                if (gpu_ts) {
+                    if (n_ts.* < r.prof_ts_sigs.len) {
+                        const self_mut = @constCast(r);
+                        const slot = n_ts.*;
+                        try r.device.submitBarrierEx(r.ranks[0].q, &.{}, &self_mut.prof_ts_sigs[slot], .{ .flush_doorbell = false });
+                        self_mut.prof_ts_buckets[slot] = @intCast(idx);
+                        n_ts.* = slot + 1;
+                    }
+                    return;
+                }
                 if (r.ranks.len > 1) {
                     try @constCast(r).syncAll();
                 } else {
@@ -3802,14 +4372,19 @@ pub const Runner = struct {
         };
         var t_ph = std.Io.Timestamp.now(self.io, .awake);
         if (do_prof) {
-            if (self.ranks.len > 1) {
+            if (use_gpu_ts) {
+                try self.device.submitBarrierEx(self.ranks[0].q, &.{}, &self.prof_ts_sigs[0], .{ .flush_doorbell = false });
+                self.prof_ts_buckets[0] = 0xFF;
+                ts_len = 1;
+            } else if (self.ranks.len > 1) {
                 try @constCast(self).syncAll();
+                t_ph = std.Io.Timestamp.now(self.io, .awake);
             } else {
                 const rk0_p = &self.ranks[0];
                 try self.device.submitBarrier(rk0_p.q, &.{}, rk0_p.sig_ptr);
                 try self.device.waitSignal(rk0_p.q, rk0_p.sig_ptr, 60_000_000_000);
+                t_ph = std.Io.Timestamp.now(self.io, .awake);
             }
-            t_ph = std.Io.Timestamp.now(self.io, .awake);
         }
         var cur_gates_vas: [abi.HIX2_TP_MAX_WORLD]u64 = @splat(0);
         var cur_prev_gates_vas: [abi.HIX2_TP_MAX_WORLD]u64 = @splat(0);
@@ -3838,20 +4413,7 @@ pub const Runner = struct {
                     }
                     for (self.ranks) |*rk| {
                         const el = rk.w.layers[cand_li].engram.?;
-                        const er = &rk.w.engram.?;
-                        const n_cols: u32 = @intCast(er.layout.layers[el.slot].n_hash_cols);
-                        try self.sub(rk, rk.engram_dequant_k.?, .{ m_tokens * n_cols, 1, 1 }, .{ 256, 1, 1 }, abi.Hix2Ds41EngramDequantArgs{
-                            .raw_q_va = rk.engram_raw_q_s[engram_buf_idx][el.slot].va,
-                            .raw_sc_va = rk.engram_raw_sc_s[engram_buf_idx][el.slot].va,
-                            .out_f16_va = rk.engram_emb_va,
-                            .token_mask_va = 0,
-                            .m_tokens = m_tokens,
-                            .n_hash_cols = n_cols,
-                            .head_dim = el.embed_head_dim,
-                            .pad0 = 0,
-                        });
-                        const dst_kv_va = if (el.wkv_sharded) rk.engram_kv_shard_va else rk.engram_kv_va;
-                        try mtp_mod.launchMxfp8Matmul(self.device, rk.q, &rk.mk_opt.?, el.wkv, rk.engram_emb_va, m_tokens, dst_kv_va);
+                        try self.launchEngramWkv(rk, el, m_tokens, engram_buf_idx);
                     }
                     engram_wkv_prelaunched_li = cand_li;
                 }
@@ -3883,20 +4445,7 @@ pub const Runner = struct {
                                 try ea_st.waitSlot(el.slot);
                             }
                         }
-                        const er = &rk.w.engram.?;
-                        const n_cols: u32 = @intCast(er.layout.layers[el.slot].n_hash_cols);
-                        try self.sub(rk, rk.engram_dequant_k.?, .{ m_tokens * n_cols, 1, 1 }, .{ 256, 1, 1 }, abi.Hix2Ds41EngramDequantArgs{
-                            .raw_q_va = rk.engram_raw_q_s[engram_buf_idx][el.slot].va,
-                            .raw_sc_va = rk.engram_raw_sc_s[engram_buf_idx][el.slot].va,
-                            .out_f16_va = rk.engram_emb_va,
-                            .token_mask_va = 0,
-                            .m_tokens = m_tokens,
-                            .n_hash_cols = n_cols,
-                            .head_dim = el.embed_head_dim,
-                            .pad0 = 0,
-                        });
-                        const dst_kv_va = if (el.wkv_sharded) rk.engram_kv_shard_va else rk.engram_kv_va;
-                        try mtp_mod.launchMxfp8Matmul(self.device, rk.q, &rk.mk_opt.?, el.wkv, rk.engram_emb_va, m_tokens, dst_kv_va);
+                        try self.launchEngramWkv(rk, el, m_tokens, engram_buf_idx);
                     }
                 }
                 if (el0.wkv_sharded and self.ranks.len > 1) {
@@ -3927,6 +4476,31 @@ pub const Runner = struct {
                     });
                 }
             }
+            const shard_mhc_attn = shouldShardMhcGates(
+                self.is_metal,
+                self.ranks.len,
+                self.tp_group != null,
+                parity_graph != null,
+                m_tokens,
+                self.ranks[0].mhc_gates_shard_va != 0,
+            );
+            if (shard_mhc_attn) {
+                if (do_prof) try profTick.tick(self, &p_acc, 0, &t_ph, use_gpu_ts, &ts_len);
+                try self.submitShardedMhcGates(
+                    li,
+                    false,
+                    false,
+                    cur_gates_vas[0..self.ranks.len],
+                    cur_gates_vas[0..self.ranks.len],
+                    m_tokens,
+                    hc,
+                    h,
+                    eps,
+                    res_f32,
+                    mc.hc_sinkhorn_iters,
+                    mc.hc_eps,
+                );
+            }
             for (self.ranks, 0..) |*rk, ri| {
                 const patches_out: ?*std.ArrayList(DecodePatch) = if (parity_graph) |pg| &pg.ranks[ri].patches else null;
                 const active_graph: *const ?aql_graph.AqlGraph = if (parity_graph) |pg| &pg.ranks[ri].segs[if (ri == 0) cur_seg else 0] else &null_graph;
@@ -3935,7 +4509,6 @@ pub const Runner = struct {
                 const rkv = &kv.ranks[ri];
                 const plan = rk.w.tp_plan;
                 const n_heads_loc = plan.n_heads_local;
-                const o_groups_loc = plan.o_groups_local;
                 const cur_gates_va = cur_gates_vas[ri];
                 const cur_prev_gates_va = cur_prev_gates_vas[ri];
                 if (capture_dspark_taps and self.rank_dspark_taps_va[ri] != 0) {
@@ -3953,42 +4526,14 @@ pub const Runner = struct {
                     }
                 }
                 const ratio = lay.compress_ratio;
-                if (do_prof) try profTick.tick(self, &p_acc, 0, &t_ph);
+                if (do_prof and ri == 0 and !shard_mhc_attn) try profTick.tick(self, &p_acc, 0, &t_ph, use_gpu_ts, &ts_len);
                 const compressed: u32 = if (ratio != 0) 1 else 0;
                 const rope_theta: f32 = if (ratio != 0) mc.compress_rope_theta else mc.rope_theta;
                 const orig_pos: u32 = if (ratio != 0) mc.rope_compress_orig_max_pos else 0;
 
-                // 1. Attention Delayed mHC gates + pre_mix + attn_norm
+                // 1. Attention Delayed mHC gates + pre_mix + attn_norm (L3-resident token sub-chunks)
                 const mtl = rk.k.metal;
                 const use_p1_r25 = (mtl != null and m_tokens <= 8 and mtl.?.mhc_gates_p1_r25 != null);
-                const attn_mhc_args = abi.Hix2Ds41MhcGatesSplitArgs{
-                    .res_va = rk.res_va,
-                    .fn_va = lay.hc_attn.fn_va,
-                    .base_va = lay.hc_attn.base_va,
-                    .scale_va = lay.hc_attn.scale_va,
-                    .part_va = rk.mhc_part_va,
-                    .out_gates_va = cur_gates_va,
-                    .m_tokens = m_tokens,
-                    .hidden = h,
-                    .n_chunks = if (use_p1_r25) 8 else 64,
-                    .sinkhorn_iters = mc.hc_sinkhorn_iters,
-                    .hc_eps = mc.hc_eps,
-                    .rms_eps = eps,
-                    .res_is_f32 = res_f32,
-                    .pad0 = 0,
-                };
-                if (mtl != null and m_tokens >= 64 and mtl.?.mhc_gates_pf_nax != null and mtl.?.mhc_gates_pf_sq_p2 != null) {
-                    try self.sub(rk, mtl.?.mhc_gates_pf_nax.?, .{ 1, (m_tokens + 15) / 16, 1 }, .{ 128, 1, 1 }, attn_mhc_args);
-                    try self.sub(rk, mtl.?.mhc_gates_pf_sq_p2.?, .{ m_tokens, 1, 1 }, .{ 256, 1, 1 }, attn_mhc_args);
-                } else if (use_p1_r25) {
-                    try self.sub(rk, mtl.?.mhc_gates_p1_r25.?, .{ m_tokens, 25, 8 }, .{ 128, 1, 1 }, attn_mhc_args);
-                    try self.sub(rk, rk.k.mhc_gates_p2, .{ m_tokens, 1, 1 }, .{ 32, 1, 1 }, attn_mhc_args);
-                } else {
-                    try self.submitMhcGatesP1(rk, m_tokens, attn_mhc_args);
-                    try self.sub(rk, rk.k.mhc_gates_p2, .{ m_tokens, 1, 1 }, .{ 32, 1, 1 }, attn_mhc_args);
-                }
-
-                // 2. Q & KV projections (with optional Metal fused mhc_pre_mix + rmsnorm + fwht_quant)
                 const need_norm_i8 = (rk.w.quant_mode == .hi2_v6) and
                     ((lay.wq_a == .hi2v6) or (lay.wkv == .hi2v6) or
                         (lay.is_index_source and lay.indexer.?.weights_proj == .hi2v6) or
@@ -3997,49 +4542,115 @@ pub const Runner = struct {
                     (!lay.is_index_source or lay.indexer.?.weights_proj == .hi2v6) and
                     (!lay.is_kv_source or (lay.compressor.?.wkv == .hi2v6 and (lay.compressor.?.wgate == null or lay.compressor.?.wgate.? == .hi2v6)));
                 const attn_fused_norm_k: ?hal.KernelDesc = if (mtl) |m_k| m_k.ds41_rmsnorm_fwht_i8 else rk.k.ds41_rmsnorm_fwht_i8;
-                if (attn_fused_norm_k != null and need_norm_i8 and res_f32 != 0 and rk.w.mc.hi2_rot_in <= 128 and (h & 127) == 0 and h <= 5120) {
-                    try self.sub(rk, attn_fused_norm_k.?, .{ m_tokens, 1, 1 }, .{ 256, 1, 1 }, abi.Hix2Ds41RmsNormFwhtArgs{
-                        .x_va = rk.res_va,
-                        .w_va = lay.attn_norm_va,
-                        .out_f16_va = if (all_norm_hi2) 0 else rk.norm_out_va,
-                        .out_i8_va = rk.x_i8_va,
-                        .out_sc_va = rk.x_sc_va,
-                        .prev_gates_va = if (has_prev) cur_prev_gates_va else 0,
-                        .m_tokens = m_tokens,
+                const attn_res_eb: u64 = if (res_f32 != 0) 4 else 2;
+                const attn_mhc_sub_cap: u32 = if (mtl != null) m_tokens else deriveMhcNormSubChunk(rk.arch_spec_v, m_tokens, hc, h, res_f32 != 0);
+                var attn_m0: u32 = 0;
+                while (attn_m0 < m_tokens) : (attn_m0 += attn_mhc_sub_cap) {
+                    const sm: u32 = @min(attn_mhc_sub_cap, m_tokens - attn_m0);
+                    const sub_res_va = rk.res_va + @as(u64, attn_m0) * hc * h * attn_res_eb;
+                    const sub_gates_va = cur_gates_va + @as(u64, attn_m0) * 24 * 4;
+                    const sub_prev_gates_va = cur_prev_gates_va + @as(u64, attn_m0) * 24 * 4;
+                    const sub_layer_in_va = rk.layer_in_va + @as(u64, attn_m0) * h * attn_res_eb;
+                    const sub_norm_va = rk.norm_out_va + @as(u64, attn_m0) * h * 2;
+                    const sub_x_i8_va = rk.x_i8_va + @as(u64, attn_m0) * h;
+                    const sub_x_sc_va = rk.x_sc_va + @as(u64, attn_m0) * 4;
+                    const attn_mhc_args = abi.Hix2Ds41MhcGatesSplitArgs{
+                        .res_va = sub_res_va,
+                        .fn_va = lay.hc_attn.fn_va,
+                        .base_va = lay.hc_attn.base_va,
+                        .scale_va = lay.hc_attn.scale_va,
+                        .part_va = rk.mhc_part_va,
+                        .out_gates_va = sub_gates_va,
+                        .m_tokens = sm,
                         .hidden = h,
-                        .in_stride = 4 * h,
-                        .w_is_bf16 = @intFromBool(lay.attn_norm_is_bf16),
-                        .in_is_f32 = 2,
-                        .rot_in = rk.w.mc.hi2_rot_in,
-                        .col_off = 0,
-                        .seed = rk.w.mc.hi2_col_seed,
-                        .eps = eps,
-                        .has_prev = @intFromBool(has_prev),
-                    });
-                } else {
-                    try self.sub(rk, rk.k.mhc_pre_mix, .{ m_tokens, (h + 255) / 256, 1 }, .{ 256, 1, 1 }, abi.Hix2Ds41MhcPreMixArgs{
-                        .res_va = rk.res_va,
-                        .prev_gates_va = if (has_prev) cur_prev_gates_va else 0,
-                        .out_va = rk.layer_in_va,
-                        .m_tokens = m_tokens,
-                        .hidden = h,
-                        .has_prev = @intFromBool(has_prev),
-                        .io_flags = if (res_f32 != 0) 3 else 0,
-                    });
-                    try self.sub(rk, rk.k.rmsnorm, .{ m_tokens, 1, 1 }, .{ 256, 1, 1 }, abi.Hix2Ds41RmsNormArgs{
-                        .x_va = rk.layer_in_va,
-                        .w_va = lay.attn_norm_va,
-                        .out_va = rk.norm_out_va,
-                        .m_tokens = m_tokens,
-                        .hidden = h,
-                        .in_stride = h,
-                        .out_stride = h,
-                        .w_is_bf16 = @intFromBool(lay.attn_norm_is_bf16),
-                        .in_is_f32 = res_f32,
-                        .out_is_f32 = 0,
-                        .eps = eps,
-                    });
-                    try self.quantizeAct(rk, rk.norm_out_va, m_tokens, h, rk.x_i8_va, rk.x_sc_va);
+                        .n_chunks = if (use_p1_r25) 8 else 64,
+                        .sinkhorn_iters = mc.hc_sinkhorn_iters,
+                        .hc_eps = mc.hc_eps,
+                        .rms_eps = eps,
+                        .res_is_f32 = res_f32,
+                        .pad0 = 0,
+                    };
+                    const attn_fused_norm = (attn_fused_norm_k != null and need_norm_i8 and res_f32 != 0 and rk.w.mc.hi2_rot_in <= 128 and (h & 127) == 0 and h <= 5120);
+                    const attn_p1_pre_mix = (!shard_mhc_attn and !attn_fused_norm and !use_p1_r25 and !(mtl != null and sm >= 64 and mtl.?.mhc_gates_pf_nax != null and mtl.?.mhc_gates_pf_sq_p2 != null) and rk.k.mhc_gates_p1_pre_mix != null);
+                    if (!shard_mhc_attn) {
+                        if (mtl != null and sm >= 64 and mtl.?.mhc_gates_pf_nax != null and mtl.?.mhc_gates_pf_sq_p2 != null) {
+                            try self.sub(rk, mtl.?.mhc_gates_pf_nax.?, .{ 1, (sm + 15) / 16, 1 }, .{ 128, 1, 1 }, attn_mhc_args);
+                            try self.sub(rk, mtl.?.mhc_gates_pf_sq_p2.?, .{ sm, 1, 1 }, .{ 256, 1, 1 }, attn_mhc_args);
+                        } else if (use_p1_r25) {
+                            try self.sub(rk, mtl.?.mhc_gates_p1_r25.?, .{ sm, 25, 8 }, .{ 128, 1, 1 }, attn_mhc_args);
+                            try self.sub(rk, rk.k.mhc_gates_p2, .{ sm, 1, 1 }, .{ 32, 1, 1 }, attn_mhc_args);
+                        } else if (attn_p1_pre_mix) {
+                            try self.sub(rk, rk.k.mhc_gates_p1_pre_mix.?, .{ sm, 64, 1 }, .{ 128, 1, 1 }, abi.Hix2Ds41MhcGatesPreMixArgs{
+                                .res_va = sub_res_va,
+                                .fn_va = lay.hc_attn.fn_va,
+                                .base_va = lay.hc_attn.base_va,
+                                .scale_va = lay.hc_attn.scale_va,
+                                .part_va = rk.mhc_part_va,
+                                .out_gates_va = sub_gates_va,
+                                .prev_gates_va = if (has_prev) sub_prev_gates_va else 0,
+                                .out_va = sub_layer_in_va,
+                                .m_tokens = sm,
+                                .hidden = h,
+                                .n_chunks = 64,
+                                .sinkhorn_iters = mc.hc_sinkhorn_iters,
+                                .hc_eps = mc.hc_eps,
+                                .rms_eps = eps,
+                                .has_prev = @intFromBool(has_prev),
+                                .io_flags = if (res_f32 != 0) 3 else 0,
+                            });
+                            try self.sub(rk, rk.k.mhc_gates_p2, .{ sm, 1, 1 }, .{ 32, 1, 1 }, attn_mhc_args);
+                        } else {
+                            try self.submitMhcGatesP1AndP2(rk, sm, attn_mhc_args);
+                        }
+                    }
+
+                    // 2. Fused mhc_pre_mix + rmsnorm + fwht_quant
+                    if (attn_fused_norm) {
+                        try self.sub(rk, attn_fused_norm_k.?, .{ sm, 1, 1 }, .{ 256, 1, 1 }, abi.Hix2Ds41RmsNormFwhtArgs{
+                            .x_va = sub_res_va,
+                            .w_va = lay.attn_norm_va,
+                            .out_f16_va = if (all_norm_hi2) 0 else sub_norm_va,
+                            .out_i8_va = sub_x_i8_va,
+                            .out_sc_va = sub_x_sc_va,
+                            .prev_gates_va = if (has_prev) sub_prev_gates_va else 0,
+                            .m_tokens = sm,
+                            .hidden = h,
+                            .in_stride = 4 * h,
+                            .w_is_bf16 = @intFromBool(lay.attn_norm_is_bf16),
+                            .in_is_f32 = 2,
+                            .rot_in = rk.w.mc.hi2_rot_in,
+                            .col_off = 0,
+                            .seed = rk.w.mc.hi2_col_seed,
+                            .eps = eps,
+                            .has_prev = @intFromBool(has_prev),
+                        });
+                    } else {
+                        if (!attn_p1_pre_mix) {
+                            try self.sub(rk, rk.k.mhc_pre_mix, .{ sm, (h + 255) / 256, 1 }, .{ 256, 1, 1 }, abi.Hix2Ds41MhcPreMixArgs{
+                                .res_va = sub_res_va,
+                                .prev_gates_va = if (has_prev) sub_prev_gates_va else 0,
+                                .out_va = sub_layer_in_va,
+                                .m_tokens = sm,
+                                .hidden = h,
+                                .has_prev = @intFromBool(has_prev),
+                                .io_flags = if (res_f32 != 0) 3 else 0,
+                            });
+                        }
+                        try self.sub(rk, rk.k.rmsnorm, .{ sm, 1, 1 }, .{ 256, 1, 1 }, abi.Hix2Ds41RmsNormArgs{
+                            .x_va = sub_layer_in_va,
+                            .w_va = lay.attn_norm_va,
+                            .out_va = sub_norm_va,
+                            .m_tokens = sm,
+                            .hidden = h,
+                            .in_stride = h,
+                            .out_stride = h,
+                            .w_is_bf16 = @intFromBool(lay.attn_norm_is_bf16),
+                            .in_is_f32 = res_f32,
+                            .out_is_f32 = 0,
+                            .eps = eps,
+                        });
+                        try self.quantizeAct(rk, sub_norm_va, sm, h, sub_x_i8_va, sub_x_sc_va);
+                    }
                 }
 
                 const qkv_p8_ok = (mtl != null and m_tokens == 1 and self.m1_kernel_override != 1 and mtl.?.v6_gemv_qkv_p8_r4 != null and
@@ -4124,8 +4735,9 @@ pub const Runner = struct {
 
                 const need_qr_i8 = (rk.w.quant_mode == .hi2_v6) and ((lay.wq_b == .hi2v6) or (lay.is_index_source and lay.indexer.?.wq_b == .hi2v6));
                 const all_qr_hi2 = (lay.wq_b == .hi2v6) and (!lay.is_index_source or lay.indexer.?.wq_b == .hi2v6);
-                if (mtl != null and need_qr_i8 and mtl.?.ds41_rmsnorm_fwht_i8 != null and rk.w.mc.hi2_rot_in <= 128 and (q_rank & 127) == 0 and q_rank <= 5120) {
-                    try self.sub(rk, mtl.?.ds41_rmsnorm_fwht_i8.?, .{ m_tokens, 1, 1 }, .{ 256, 1, 1 }, abi.Hix2Ds41RmsNormFwhtArgs{
+                const qn_fused_k: ?hal.KernelDesc = if (mtl) |m_k| m_k.ds41_rmsnorm_fwht_i8 else rk.k.ds41_rmsnorm_fwht_i8;
+                if (qn_fused_k != null and need_qr_i8 and rk.w.mc.hi2_rot_in <= 128 and (q_rank & 127) == 0 and q_rank <= 5120) {
+                    try self.sub(rk, qn_fused_k.?, .{ m_tokens, 1, 1 }, .{ 256, 1, 1 }, abi.Hix2Ds41RmsNormFwhtArgs{
                         .x_va = rk.qr_va,
                         .w_va = lay.q_norm_va,
                         .out_f16_va = if (all_qr_hi2) 0 else rk.qr_va,
@@ -4212,7 +4824,7 @@ pub const Runner = struct {
                 if (can_record_patch) try recordPatch(patches_out, active_graph, .{ .ka_off = 0, .kind = .rope_pos });
 
                 // 3. Publish compressed main_kv & index_k if kv_source
-                if (do_prof) try profTick.tick(self, &p_acc, 1, &t_ph);
+                if (do_prof and ri == 0) try profTick.tick(self, &p_acc, 1, &t_ph, use_gpu_ts, &ts_len);
                 if (lay.is_kv_source) {
                     const owner = lay.kv_source_slot.?;
                     const comp = lay.compressor.?;
@@ -4456,245 +5068,357 @@ pub const Runner = struct {
                     }
                 }
 
-                // 4. Indexer scoring & topk
-                if (lay.is_index_source) {
+                // 4. Indexer scoring & topk (run below Loop 1 so TP=W query-token sharding can gather cleanly).
+            }
+
+            // 4. Indexer scoring & topk: shard query tokens across TP=W ranks on long prefill chunks.
+            const lay0_idx = &self.ranks[0].w.layers[li];
+            const ratio0_idx = lay0_idx.compress_ratio;
+            const max_c_rows0: u32 = if (lay0_idx.is_index_source and ratio0_idx > 0) (start_pos + m_tokens) / ratio0_idx else 0;
+            const is_cand_src0: bool = (lay0_idx.is_index_source and mc.candidate_source_layer_id >= 0 and li == @as(usize, @intCast(mc.candidate_source_layer_id)));
+            const use_cand0: bool = (lay0_idx.is_index_source and mc.candidate_source_layer_id >= 0 and li > @as(usize, @intCast(mc.candidate_source_layer_id)));
+            const shard_idx_now = shouldShardCompIdx(
+                self.is_metal,
+                self.ranks.len,
+                self.tp_group != null,
+                parity_graph != null,
+                lay0_idx.is_index_source,
+                m_tokens,
+                max_c_rows0,
+                use_cand0 and cand_sharded_for_chunk,
+                self.ranks[0].idx_sel_shard_va != 0,
+            );
+            if (is_cand_src0) {
+                cand_sharded_for_chunk = shard_idx_now;
+            }
+            if (lay0_idx.is_index_source and max_c_rows0 > 0) {
+                for (self.ranks, 0..) |*rk, ri| {
+                    const patches_out: ?*std.ArrayList(DecodePatch) = if (parity_graph) |pg| &pg.ranks[ri].patches else null;
+                    const active_graph: *const ?aql_graph.AqlGraph = if (parity_graph) |pg| &pg.ranks[ri].segs[if (ri == 0) cur_seg else 0] else &null_graph;
+                    const can_record_patch = (patches_out != null);
+                    const lay = &rk.w.layers[li];
+                    const rkv = &kv.ranks[ri];
+                    const mtl = rk.k.metal;
+                    const ratio = lay.compress_ratio;
                     const idxr = lay.indexer.?;
                     const owner = lay.index_source_slot.?;
                     const kv_owner = lay.kv_source_slot.?;
                     const max_c_rows: u32 = (start_pos + m_tokens) / ratio;
-                    if (max_c_rows > 0) {
-                        try self.submitMat(rk, idxr.wq_b, rk.qr_va, rk.x_i8_alt_va, rk.x_sc_alt_va, m_tokens, rk.q_idx_va);
-                        try self.sub(rk, rk.k.rope_partial, .{ idx_heads, m_tokens, 1 }, .{ 32, 1, 1 }, abi.Hix2Ds41RopeArgs{
-                            .x_va = rk.q_idx_va,
-                            .m_tokens = m_tokens,
-                            .n_heads = idx_heads,
+                    const shard = if (shard_idx_now)
+                        computeIdxTokenShard(m_tokens, self.ranks.len, ri)
+                    else
+                        IdxTokenShard{ .m_chunk = m_tokens, .m_start = 0, .m_loc = m_tokens };
+                    if (shard.m_loc == 0) continue;
+                    const slice_start_pos: u32 = start_pos + shard.m_start;
+                    const slice_qr_va = rk.qr_va + @as(u64, shard.m_start) * q_rank * 2;
+                    const slice_x_i8_alt_va = rk.x_i8_alt_va + @as(u64, shard.m_start) * q_rank;
+                    const slice_x_sc_alt_va = rk.x_sc_alt_va + @as(u64, shard.m_start) * 4;
+                    const out_sel_base = if (shard_idx_now) rk.idx_sel_shard_va else rk.selected_slots[owner];
+
+                    try self.submitMat(rk, idxr.wq_b, slice_qr_va, slice_x_i8_alt_va, slice_x_sc_alt_va, shard.m_loc, rk.q_idx_va);
+                    try self.sub(rk, rk.k.rope_partial, .{ idx_heads, shard.m_loc, 1 }, .{ 32, 1, 1 }, abi.Hix2Ds41RopeArgs{
+                        .x_va = rk.q_idx_va,
+                        .m_tokens = shard.m_loc,
+                        .n_heads = idx_heads,
+                        .head_dim = idx_dim,
+                        .rope_dim = mc.qk_rope_head_dim,
+                        .start_pos = slice_start_pos,
+                        .pos_stride = 1,
+                        .inverse = 0,
+                        .compressed = 1,
+                        .orig_max_pos = mc.rope_compress_orig_max_pos,
+                        .theta = mc.compress_rope_theta,
+                        .factor = mc.rope_compress_factor,
+                        .beta_fast = mc.rope_compress_beta_fast,
+                        .beta_slow = mc.rope_compress_beta_slow,
+                        .pad0 = 0,
+                    });
+                    if (can_record_patch) try recordPatch(patches_out, active_graph, .{ .ka_off = 0, .kind = .rope_pos });
+
+                    const use_cand: u32 = if (mc.candidate_source_layer_id >= 0 and li > @as(usize, @intCast(mc.candidate_source_layer_id))) 1 else 0;
+                    const is_cand_src: bool = (mc.candidate_source_layer_id >= 0 and li == @as(usize, @intCast(mc.candidate_source_layer_id)));
+                    const use_i8_idx_now = !self.is_metal and rk.use_i8_idx and idx_dim == 128 and idx_heads <= 32 and rkv.index_k_i8_vas[kv_owner] != 0 and rk.q_idx_i8_va != 0;
+                    if (use_i8_idx_now) {
+                        try self.sub(rk, rk.k.indexer_quant_i8.?, .{ (shard.m_loc * idx_heads + 7) / 8, 1, 1 }, .{ 256, 1, 1 }, abi.Hix2Ds41IndexerQuantI8Args{
+                            .src_f16_va = rk.q_idx_va,
+                            .dst_i8_va = rk.q_idx_i8_va,
+                            .dst_sc_va = rk.q_idx_sc_va,
+                            .n_rows = shard.m_loc * idx_heads,
                             .head_dim = idx_dim,
-                            .rope_dim = mc.qk_rope_head_dim,
-                            .start_pos = start_pos,
-                            .pos_stride = 1,
-                            .inverse = 0,
-                            .compressed = 1,
-                            .orig_max_pos = mc.rope_compress_orig_max_pos,
-                            .theta = mc.compress_rope_theta,
-                            .factor = mc.rope_compress_factor,
-                            .beta_fast = mc.rope_compress_beta_fast,
-                            .beta_slow = mc.rope_compress_beta_slow,
+                            .src_stride = idx_dim,
                             .pad0 = 0,
                         });
-                        if (can_record_patch) try recordPatch(patches_out, active_graph, .{ .ka_off = 0, .kind = .rope_pos });
+                    }
+                    const use_radix_topk = (!self.is_metal and rk.k.indexer_topk_radix != null);
+                    const use_compact_cand = use_radix_topk and (use_cand != 0) and (rk.cand_idx_cap > 0);
+                    const use_compact_score = use_i8_idx_now and use_compact_cand and (rk.k.indexer_score_i8_compact != null);
+                    const score_stride_now: u32 = if (use_compact_score) rk.cand_idx_cap else max_c_rows;
+                    const sub_cap: u32 = if (use_compact_score)
+                        deriveDynamicIdxSubChunk(rk.scores_cap_floats, rk.cand_idx_cap, shard.m_loc, 1)
+                    else if (can_record_patch)
+                        rk.idx_sub_chunk
+                    else
+                        deriveDynamicIdxSubChunk(rk.scores_cap_floats, max_c_rows, shard.m_loc, 64);
+                    var idx_m0: u32 = 0;
+                    while (idx_m0 < shard.m_loc) : (idx_m0 += sub_cap) {
+                        const sub_m: u32 = @min(sub_cap, shard.m_loc - idx_m0);
+                        const global_m0: u32 = shard.m_start + idx_m0;
+                        const sub_q_va = rk.q_idx_va + @as(u64, idx_m0) * idx_heads * idx_dim * 2;
+                        const sub_w_va = rk.w_idx_va + @as(u64, global_m0) * idx_heads * 2;
+                        const sub_cand_va = rk.cand_mask_va + @as(u64, global_m0) * max_c_rows;
+                        const sub_cand_idx_va: u64 = if (rk.cand_idx_cap > 0) rk.cand_idx_va + @as(u64, global_m0) * rk.cand_idx_cap * 4 else 0;
+                        const sub_cand_cnt_va: u64 = if (rk.cand_idx_cap > 0) rk.cand_cnt_va + @as(u64, global_m0) * 4 else 0;
+                        const sub_sel_va = out_sel_base + @as(u64, idx_m0) * idx_topk * 4;
+                        const sub_start_pos = slice_start_pos + idx_m0;
 
-                        const use_cand: u32 = if (mc.candidate_source_layer_id >= 0 and li > @as(usize, @intCast(mc.candidate_source_layer_id))) 1 else 0;
-                        const is_cand_src: bool = (mc.candidate_source_layer_id >= 0 and li == @as(usize, @intCast(mc.candidate_source_layer_id)));
-                        const use_i8_idx_now = !self.is_metal and rk.use_i8_idx and idx_dim == 128 and idx_heads <= 32 and rkv.index_k_i8_vas[kv_owner] != 0 and rk.q_idx_i8_va != 0;
-                        if (use_i8_idx_now) {
-                            try self.sub(rk, rk.k.indexer_quant_i8.?, .{ (m_tokens * idx_heads + 7) / 8, 1, 1 }, .{ 256, 1, 1 }, abi.Hix2Ds41IndexerQuantI8Args{
-                                .src_f16_va = rk.q_idx_va,
-                                .dst_i8_va = rk.q_idx_i8_va,
-                                .dst_sc_va = rk.q_idx_sc_va,
-                                .n_rows = m_tokens * idx_heads,
+                        const max_cand_blocks: u32 = if (mc.candidate_block_size > 0) (max_c_rows + mc.candidate_block_size - 1) / mc.candidate_block_size else 0;
+                        const use_w6a_crows: bool = mtl != null and self.is_metal and self.ranks.len == 1 and
+                            m_tokens <= 8 and sub_m == m_tokens and
+                            idx_topk <= 2048 and
+                            mc.candidate_topk_blocks <= 2048 and
+                            mc.candidate_block_size > 0 and
+                            max_cand_blocks <= 65536 and
+                            rkv.cand_row_stride > 0 and
+                            rkv.cand_rows_va != 0 and rkv.cand_len_va != 0 and rkv.topk_ws_va != 0 and
+                            mtl.?.indexer_topk_p1 != null and mtl.?.indexer_topk_fin != null and
+                            mtl.?.idx_k_quant_i8 != null and
+                            mtl.?.indexer_score_i8_m1_nax != null and rkv.index_k_i8_vas[kv_owner] != 0 and
+                            idx_dim == 128 and idx_heads <= 32;
+
+                        if (use_w6a_crows and use_cand != 0) {
+                            const crs = rkv.cand_row_stride;
+                            try self.sub(rk, mtl.?.indexer_score_i8_m1_nax.?, .{ (crs + 31) / 32, sub_m, 1 }, .{ 256, 1, 1 }, abi.Hix2Ds41IndexerScoreI8CrowsArgs{
+                                .q_idx_va = sub_q_va,
+                                .weights_va = sub_w_va,
+                                .k_idx_i8_va = rkv.index_k_i8_vas[kv_owner],
+                                .k_idx_sc_va = rkv.index_k_sc_vas[kv_owner],
+                                .cand_rows_va = rkv.cand_rows_va,
+                                .cand_len_va = rkv.cand_len_va,
+                                .cand_mask_va = 0,
+                                .out_scores_va = rk.scores_va,
+                                .m_tokens = sub_m,
+                                .kv_len = max_c_rows,
+                                .out_stride = crs,
+                                .n_heads = idx_heads,
                                 .head_dim = idx_dim,
-                                .src_stride = idx_dim,
-                                .pad0 = 0,
+                                .cand_row_stride = crs,
+                                .start_pos = sub_start_pos,
+                                .ratio = ratio,
+                                .weight_scale = idx_w_scale,
+                                .use_cand_mask = 0,
                             });
-                        }
-                        const use_radix_topk = (!self.is_metal and rk.k.indexer_topk_radix != null);
-                        const use_compact_cand = use_radix_topk and (use_cand != 0) and (rk.cand_idx_cap > 0);
-                        const sub_cap: u32 = rk.idx_sub_chunk;
-                        var idx_m0: u32 = 0;
-                        while (idx_m0 < m_tokens) : (idx_m0 += sub_cap) {
-                            const sub_m: u32 = @min(sub_cap, m_tokens - idx_m0);
-                            const sub_q_va = rk.q_idx_va + @as(u64, idx_m0) * idx_heads * idx_dim * 2;
-                            const sub_w_va = rk.w_idx_va + @as(u64, idx_m0) * idx_heads * 2;
-                            const sub_cand_va = rk.cand_mask_va + @as(u64, idx_m0) * max_c_rows;
-                            const sub_cand_idx_va: u64 = if (rk.cand_idx_cap > 0) rk.cand_idx_va + @as(u64, idx_m0) * rk.cand_idx_cap * 4 else 0;
-                            const sub_cand_cnt_va: u64 = if (rk.cand_idx_cap > 0) rk.cand_cnt_va + @as(u64, idx_m0) * 4 else 0;
-                            const sub_sel_va = rk.selected_slots[owner] + @as(u64, idx_m0) * idx_topk * 4;
-                            const sub_start_pos = start_pos + idx_m0;
-
-                            const max_cand_blocks: u32 = if (mc.candidate_block_size > 0) (max_c_rows + mc.candidate_block_size - 1) / mc.candidate_block_size else 0;
-                            const use_w6a_crows: bool = mtl != null and self.is_metal and self.ranks.len == 1 and
-                                m_tokens <= 8 and sub_m == m_tokens and
-                                idx_topk <= 2048 and
-                                mc.candidate_topk_blocks <= 2048 and
-                                mc.candidate_block_size > 0 and
-                                max_cand_blocks <= 65536 and
-                                rkv.cand_row_stride > 0 and
-                                rkv.cand_rows_va != 0 and rkv.cand_len_va != 0 and rkv.topk_ws_va != 0 and
-                                mtl.?.indexer_topk_p1 != null and mtl.?.indexer_topk_fin != null and
-                                mtl.?.idx_k_quant_i8 != null and
-                                mtl.?.indexer_score_i8_m1_nax != null and rkv.index_k_i8_vas[kv_owner] != 0 and
-                                idx_dim == 128 and idx_heads <= 32;
-
-                            if (use_w6a_crows and use_cand != 0) {
-                                const crs = rkv.cand_row_stride;
-                                try self.sub(rk, mtl.?.indexer_score_i8_m1_nax.?, .{ (crs + 31) / 32, sub_m, 1 }, .{ 256, 1, 1 }, abi.Hix2Ds41IndexerScoreI8CrowsArgs{
-                                    .q_idx_va = sub_q_va,
+                            if (can_record_patch) try recordPatch(patches_out, active_graph, .{ .ka_off = 0, .kind = .idx_score_i8_crows, .ratio = ratio, .m_tokens = sub_m });
+                            try self.sub(rk, mtl.?.indexer_topk_fin.?, .{ 1, sub_m, 1 }, .{ 256, 1, 1 }, abi.Hix2Ds41IndexerTopkMultiArgs{
+                                .scores_va = rk.scores_va,
+                                .out_indices_va = sub_sel_va,
+                                .out_cand_va = 0,
+                                .out_cand_rows_va = rkv.cand_rows_va,
+                                .out_cand_len_va = rkv.cand_len_va,
+                                .scratch_va = rkv.topk_ws_va,
+                                .m_tokens = sub_m,
+                                .score_stride = crs,
+                                .start_pos = sub_start_pos,
+                                .ratio = ratio,
+                                .fixed_kv_len = max_c_rows,
+                                .topk = idx_topk,
+                                .candidate_blocks = 0,
+                                .block_size = mc.candidate_block_size,
+                                .cand_row_stride = crs,
+                                .n_tg = 0,
+                            });
+                            if (can_record_patch) try recordPatch(patches_out, active_graph, .{ .ka_off = 0, .kind = .idx_topk_multi, .row_delta = 1, .ratio = ratio, .m_tokens = sub_m });
+                        } else {
+                            if (use_compact_score) {
+                                const compact_args = abi.Hix2Ds41IndexerScoreI8CompactArgs{
+                                    .q_i8_va = rk.q_idx_i8_va + @as(u64, idx_m0) * idx_heads * idx_dim,
+                                    .q_sc_va = rk.q_idx_sc_va + @as(u64, idx_m0) * idx_heads * 4,
                                     .weights_va = sub_w_va,
-                                    .k_idx_i8_va = rkv.index_k_i8_vas[kv_owner],
-                                    .k_idx_sc_va = rkv.index_k_sc_vas[kv_owner],
-                                    .cand_rows_va = rkv.cand_rows_va,
-                                    .cand_len_va = rkv.cand_len_va,
-                                    .cand_mask_va = 0,
+                                    .k_i8_va = rkv.index_k_i8_vas[kv_owner],
+                                    .k_sc_va = rkv.index_k_sc_vas[kv_owner],
+                                    .in_cand_idx_va = sub_cand_idx_va,
+                                    .in_cand_cnt_va = sub_cand_cnt_va,
                                     .out_scores_va = rk.scores_va,
                                     .m_tokens = sub_m,
                                     .kv_len = max_c_rows,
-                                    .out_stride = crs,
+                                    .in_cand_stride = rk.cand_idx_cap,
                                     .n_heads = idx_heads,
                                     .head_dim = idx_dim,
-                                    .cand_row_stride = crs,
                                     .start_pos = sub_start_pos,
                                     .ratio = ratio,
                                     .weight_scale = idx_w_scale,
-                                    .use_cand_mask = 0,
-                                });
-                                if (can_record_patch) try recordPatch(patches_out, active_graph, .{ .ka_off = 0, .kind = .idx_score_i8_crows, .ratio = ratio, .m_tokens = sub_m });
-                                try self.sub(rk, mtl.?.indexer_topk_fin.?, .{ 1, sub_m, 1 }, .{ 256, 1, 1 }, abi.Hix2Ds41IndexerTopkMultiArgs{
+                                };
+                                try self.sub(rk, rk.k.indexer_score_i8_compact.?, .{ (rk.cand_idx_cap + 127) / 128, sub_m, 1 }, .{ 256, 1, 1 }, compact_args);
+                                if (can_record_patch) try recordPatch(patches_out, active_graph, .{ .ka_off = 0, .kind = .idx_score_i8_compact, .ratio = ratio, .m_tokens = sub_m });
+                            } else if (!self.is_metal and use_i8_idx_now) {
+                                const idx_i8_args = abi.Hix2Ds41IndexerScoreI8Args{
+                                    .q_i8_va = rk.q_idx_i8_va + @as(u64, idx_m0) * idx_heads * idx_dim,
+                                    .q_sc_va = rk.q_idx_sc_va + @as(u64, idx_m0) * idx_heads * 4,
+                                    .weights_va = sub_w_va,
+                                    .k_i8_va = rkv.index_k_i8_vas[kv_owner],
+                                    .k_sc_va = rkv.index_k_sc_vas[kv_owner],
+                                    .cand_mask_va = if (use_cand != 0) sub_cand_va else 0,
+                                    .out_scores_va = rk.scores_va,
+                                    .m_tokens = sub_m,
+                                    .kv_len = max_c_rows,
+                                    .max_kv_stride = max_c_rows,
+                                    .n_heads = idx_heads,
+                                    .head_dim = idx_dim,
+                                    .use_cand_mask = use_cand,
+                                    .start_pos = sub_start_pos,
+                                    .ratio = ratio,
+                                    .weight_scale = idx_w_scale,
+                                    .pad0 = 0,
+                                };
+                                if (rk.k.indexer_score_i8_bm64 != null) {
+                                    try self.sub(rk, rk.k.indexer_score_i8_bm64.?, .{ (max_c_rows + 127) / 128, (sub_m + 63) / 64, 1 }, .{ 256, 1, 1 }, idx_i8_args);
+                                    if (can_record_patch) try recordPatch(patches_out, active_graph, .{ .ka_off = 0, .kind = .idx_score_i8, .ratio = ratio, .m_tokens = sub_m });
+                                } else {
+                                    try self.sub(rk, rk.k.indexer_score_i8_bm32_bn64_h4.?, .{ (max_c_rows + 63) / 64, (sub_m + 31) / 32, 1 }, .{ 256, 1, 1 }, idx_i8_args);
+                                    if (can_record_patch) try recordPatch(patches_out, active_graph, .{ .ka_off = 0, .kind = .idx_score_i8_bn64, .ratio = ratio, .m_tokens = sub_m });
+                                }
+                            } else {
+                                const idx_args = abi.Hix2Ds41IndexerScoreArgs{
+                                    .q_idx_va = sub_q_va,
+                                    .weights_va = sub_w_va,
+                                    .k_idx_va = rkv.index_k_vas[kv_owner],
+                                    .cand_mask_va = if (use_cand != 0) sub_cand_va else 0,
+                                    .out_scores_va = rk.scores_va,
+                                    .m_tokens = sub_m,
+                                    .kv_len = max_c_rows,
+                                    .max_kv_stride = max_c_rows,
+                                    .n_heads = idx_heads,
+                                    .head_dim = idx_dim,
+                                    .use_cand_mask = use_cand,
+                                    .start_pos = sub_start_pos,
+                                    .ratio = ratio,
+                                    .weight_scale = idx_w_scale,
+                                    .pad0 = 0,
+                                };
+                                if (mtl != null and idx_dim == 128 and sub_m >= 2) {
+                                    try self.sub(rk, mtl.?.indexer_score_nax, .{ (max_c_rows + 31) / 32, (sub_m + 31) / 32, 1 }, .{ 256, 1, 1 }, idx_args);
+                                    if (can_record_patch) try recordPatch(patches_out, active_graph, .{ .ka_off = 0, .kind = .idx_score_nax, .ratio = ratio, .m_tokens = sub_m });
+                                } else if (mtl != null and idx_dim == 128 and idx_heads <= 32 and mtl.?.indexer_score_m1_nax != null) {
+                                    try self.sub(rk, mtl.?.indexer_score_m1_nax.?, .{ (max_c_rows + 31) / 32, sub_m, 1 }, .{ 256, 1, 1 }, idx_args);
+                                    if (can_record_patch) try recordPatch(patches_out, active_graph, .{ .ka_off = 0, .kind = .idx_score_nax, .ratio = ratio, .m_tokens = sub_m });
+                                } else {
+                                    const use_b8 = (!self.is_metal and idx_heads <= 32 and idx_dim == 128);
+                                    const use_bm32 = use_b8 and sub_m >= 8 and (rk.k.indexer_score_bm32 != null);
+                                    const idx_kern = if (use_bm32) rk.k.indexer_score_bm32.? else if (use_b8) rk.k.indexer_score_b8 else rk.k.indexer_score;
+                                    const idx_gx: u32 = if (use_b8) (max_c_rows + 7) / 8 else max_c_rows;
+                                    const idx_gy: u32 = if (use_bm32) (sub_m + 31) / 32 else sub_m;
+                                    const idx_bx: u32 = if (use_b8) 256 else 32;
+                                    try self.sub(rk, idx_kern, .{ idx_gx, idx_gy, 1 }, .{ idx_bx, 1, 1 }, idx_args);
+                                    if (can_record_patch) try recordPatch(patches_out, active_graph, .{ .ka_off = 0, .kind = .idx_score, .ratio = ratio, .m_tokens = sub_m });
+                                }
+                            }
+
+                            if (use_w6a_crows and is_cand_src) {
+                                const tk_m = abi.Hix2Ds41IndexerTopkMultiArgs{
                                     .scores_va = rk.scores_va,
                                     .out_indices_va = sub_sel_va,
-                                    .out_cand_va = 0,
+                                    .out_cand_va = sub_cand_va,
                                     .out_cand_rows_va = rkv.cand_rows_va,
                                     .out_cand_len_va = rkv.cand_len_va,
                                     .scratch_va = rkv.topk_ws_va,
                                     .m_tokens = sub_m,
-                                    .score_stride = crs,
+                                    .score_stride = max_c_rows,
                                     .start_pos = sub_start_pos,
                                     .ratio = ratio,
                                     .fixed_kv_len = max_c_rows,
                                     .topk = idx_topk,
-                                    .candidate_blocks = 0,
+                                    .candidate_blocks = mc.candidate_topk_blocks,
                                     .block_size = mc.candidate_block_size,
-                                    .cand_row_stride = crs,
-                                    .n_tg = 0,
+                                    .cand_row_stride = rkv.cand_row_stride,
+                                    .n_tg = 16,
+                                };
+                                try self.sub(rk, mtl.?.indexer_topk_p1.?, .{ 16, sub_m, 1 }, .{ 256, 1, 1 }, tk_m);
+                                if (can_record_patch) try recordPatch(patches_out, active_graph, .{ .ka_off = 0, .kind = .idx_topk_multi, .row_delta = 0, .ratio = ratio, .m_tokens = sub_m });
+                                try self.sub(rk, mtl.?.indexer_topk_fin.?, .{ 1, sub_m, 1 }, .{ 256, 1, 1 }, tk_m);
+                                if (can_record_patch) try recordPatch(patches_out, active_graph, .{ .ka_off = 0, .kind = .idx_topk_multi, .row_delta = 0, .ratio = ratio, .m_tokens = sub_m });
+                            } else if (use_radix_topk) {
+                                try self.sub(rk, rk.k.indexer_topk_radix.?, .{ sub_m, 1, 1 }, .{ 256, 1, 1 }, abi.Hix2Ds41IndexerTopkRadixArgs{
+                                    .scores_va = rk.scores_va,
+                                    .out_indices_va = sub_sel_va,
+                                    .out_cand_va = if (is_cand_src) sub_cand_va else 0,
+                                    .in_cand_idx_va = if (use_compact_cand) sub_cand_idx_va else 0,
+                                    .in_cand_cnt_va = if (use_compact_cand) sub_cand_cnt_va else 0,
+                                    .out_cand_idx_va = if (is_cand_src) sub_cand_idx_va else 0,
+                                    .out_cand_cnt_va = if (is_cand_src) sub_cand_cnt_va else 0,
+                                    .m_tokens = sub_m,
+                                    .score_stride = score_stride_now,
+                                    .start_pos = sub_start_pos,
+                                    .ratio = ratio,
+                                    .fixed_kv_len = max_c_rows,
+                                    .topk = idx_topk,
+                                    .candidate_blocks = if (is_cand_src) mc.candidate_topk_blocks else 0,
+                                    .block_size = mc.candidate_block_size,
+                                    .in_cand_stride = if (use_compact_cand) rk.cand_idx_cap else 0,
+                                    .in_cand_len = 0,
+                                    .out_cand_stride = if (is_cand_src) rk.cand_idx_cap else 0,
+                                    .cand_mode = if (use_compact_score) 2 else if (use_compact_cand) 1 else 0,
                                 });
-                                if (can_record_patch) try recordPatch(patches_out, active_graph, .{ .ka_off = 0, .kind = .idx_topk_multi, .row_delta = 1, .ratio = ratio, .m_tokens = sub_m });
+                                if (can_record_patch) try recordPatch(patches_out, active_graph, .{
+                                    .ka_off = 0,
+                                    .kind = if (use_compact_score) .idx_topk_radix_compact else .idx_topk_radix,
+                                    .ratio = ratio,
+                                    .m_tokens = sub_m,
+                                });
                             } else {
-                                if (!self.is_metal and use_i8_idx_now) {
-                                    const idx_i8_args = abi.Hix2Ds41IndexerScoreI8Args{
-                                        .q_i8_va = rk.q_idx_i8_va + @as(u64, idx_m0) * idx_heads * idx_dim,
-                                        .q_sc_va = rk.q_idx_sc_va + @as(u64, idx_m0) * idx_heads * 4,
-                                        .weights_va = sub_w_va,
-                                        .k_i8_va = rkv.index_k_i8_vas[kv_owner],
-                                        .k_sc_va = rkv.index_k_sc_vas[kv_owner],
-                                        .cand_mask_va = if (use_cand != 0) sub_cand_va else 0,
-                                        .out_scores_va = rk.scores_va,
-                                        .m_tokens = sub_m,
-                                        .kv_len = max_c_rows,
-                                        .max_kv_stride = max_c_rows,
-                                        .n_heads = idx_heads,
-                                        .head_dim = idx_dim,
-                                        .use_cand_mask = use_cand,
-                                        .start_pos = sub_start_pos,
-                                        .ratio = ratio,
-                                        .weight_scale = idx_w_scale,
-                                        .pad0 = 0,
-                                    };
-                                    try self.sub(rk, rk.k.indexer_score_i8_bm64.?, .{ (max_c_rows + 127) / 128, (sub_m + 63) / 64, 1 }, .{ 256, 1, 1 }, idx_i8_args);
-                                    if (can_record_patch) try recordPatch(patches_out, active_graph, .{ .ka_off = 0, .kind = .idx_score_i8, .ratio = ratio, .m_tokens = sub_m });
-                                } else {
-                                    const idx_args = abi.Hix2Ds41IndexerScoreArgs{
-                                        .q_idx_va = sub_q_va,
-                                        .weights_va = sub_w_va,
-                                        .k_idx_va = rkv.index_k_vas[kv_owner],
-                                        .cand_mask_va = if (use_cand != 0) sub_cand_va else 0,
-                                        .out_scores_va = rk.scores_va,
-                                        .m_tokens = sub_m,
-                                        .kv_len = max_c_rows,
-                                        .max_kv_stride = max_c_rows,
-                                        .n_heads = idx_heads,
-                                        .head_dim = idx_dim,
-                                        .use_cand_mask = use_cand,
-                                        .start_pos = sub_start_pos,
-                                        .ratio = ratio,
-                                        .weight_scale = idx_w_scale,
-                                        .pad0 = 0,
-                                    };
-                                    if (mtl != null and idx_dim == 128 and sub_m >= 2) {
-                                        try self.sub(rk, mtl.?.indexer_score_nax, .{ (max_c_rows + 31) / 32, (sub_m + 31) / 32, 1 }, .{ 256, 1, 1 }, idx_args);
-                                        if (can_record_patch) try recordPatch(patches_out, active_graph, .{ .ka_off = 0, .kind = .idx_score_nax, .ratio = ratio, .m_tokens = sub_m });
-                                    } else if (mtl != null and idx_dim == 128 and idx_heads <= 32 and mtl.?.indexer_score_m1_nax != null) {
-                                        try self.sub(rk, mtl.?.indexer_score_m1_nax.?, .{ (max_c_rows + 31) / 32, sub_m, 1 }, .{ 256, 1, 1 }, idx_args);
-                                        if (can_record_patch) try recordPatch(patches_out, active_graph, .{ .ka_off = 0, .kind = .idx_score_nax, .ratio = ratio, .m_tokens = sub_m });
-                                    } else {
-                                        const use_b8 = (!self.is_metal and idx_heads <= 32 and idx_dim == 128);
-                                        const use_bm32 = use_b8 and sub_m >= 8 and (rk.k.indexer_score_bm32 != null);
-                                        const idx_kern = if (use_bm32) rk.k.indexer_score_bm32.? else if (use_b8) rk.k.indexer_score_b8 else rk.k.indexer_score;
-                                        const idx_gx: u32 = if (use_b8) (max_c_rows + 7) / 8 else max_c_rows;
-                                        const idx_gy: u32 = if (use_bm32) (sub_m + 31) / 32 else sub_m;
-                                        const idx_bx: u32 = if (use_b8) 256 else 32;
-                                        try self.sub(rk, idx_kern, .{ idx_gx, idx_gy, 1 }, .{ idx_bx, 1, 1 }, idx_args);
-                                        if (can_record_patch) try recordPatch(patches_out, active_graph, .{ .ka_off = 0, .kind = .idx_score, .ratio = ratio, .m_tokens = sub_m });
-                                    }
-                                }
-
-                                if (use_w6a_crows and is_cand_src) {
-                                    const tk_m = abi.Hix2Ds41IndexerTopkMultiArgs{
-                                        .scores_va = rk.scores_va,
-                                        .out_indices_va = sub_sel_va,
-                                        .out_cand_va = sub_cand_va,
-                                        .out_cand_rows_va = rkv.cand_rows_va,
-                                        .out_cand_len_va = rkv.cand_len_va,
-                                        .scratch_va = rkv.topk_ws_va,
-                                        .m_tokens = sub_m,
-                                        .score_stride = max_c_rows,
-                                        .start_pos = sub_start_pos,
-                                        .ratio = ratio,
-                                        .fixed_kv_len = max_c_rows,
-                                        .topk = idx_topk,
-                                        .candidate_blocks = mc.candidate_topk_blocks,
-                                        .block_size = mc.candidate_block_size,
-                                        .cand_row_stride = rkv.cand_row_stride,
-                                        .n_tg = 16,
-                                    };
-                                    try self.sub(rk, mtl.?.indexer_topk_p1.?, .{ 16, sub_m, 1 }, .{ 256, 1, 1 }, tk_m);
-                                    if (can_record_patch) try recordPatch(patches_out, active_graph, .{ .ka_off = 0, .kind = .idx_topk_multi, .row_delta = 0, .ratio = ratio, .m_tokens = sub_m });
-                                    try self.sub(rk, mtl.?.indexer_topk_fin.?, .{ 1, sub_m, 1 }, .{ 256, 1, 1 }, tk_m);
-                                    if (can_record_patch) try recordPatch(patches_out, active_graph, .{ .ka_off = 0, .kind = .idx_topk_multi, .row_delta = 0, .ratio = ratio, .m_tokens = sub_m });
-                                } else if (use_radix_topk) {
-                                    try self.sub(rk, rk.k.indexer_topk_radix.?, .{ sub_m, 1, 1 }, .{ 256, 1, 1 }, abi.Hix2Ds41IndexerTopkRadixArgs{
-                                        .scores_va = rk.scores_va,
-                                        .out_indices_va = sub_sel_va,
-                                        .out_cand_va = if (is_cand_src) sub_cand_va else 0,
-                                        .in_cand_idx_va = if (use_compact_cand) sub_cand_idx_va else 0,
-                                        .in_cand_cnt_va = if (use_compact_cand) sub_cand_cnt_va else 0,
-                                        .out_cand_idx_va = if (is_cand_src) sub_cand_idx_va else 0,
-                                        .out_cand_cnt_va = if (is_cand_src) sub_cand_cnt_va else 0,
-                                        .m_tokens = sub_m,
-                                        .score_stride = max_c_rows,
-                                        .start_pos = sub_start_pos,
-                                        .ratio = ratio,
-                                        .fixed_kv_len = max_c_rows,
-                                        .topk = idx_topk,
-                                        .candidate_blocks = if (is_cand_src) mc.candidate_topk_blocks else 0,
-                                        .block_size = mc.candidate_block_size,
-                                        .in_cand_stride = if (use_compact_cand) rk.cand_idx_cap else 0,
-                                        .in_cand_len = 0,
-                                        .out_cand_stride = if (is_cand_src) rk.cand_idx_cap else 0,
-                                        .cand_mode = if (use_compact_cand) 1 else 0,
-                                    });
-                                    if (can_record_patch) try recordPatch(patches_out, active_graph, .{ .ka_off = 0, .kind = .idx_topk_radix, .ratio = ratio, .m_tokens = sub_m });
-                                } else {
-                                    try self.sub(rk, rk.k.indexer_topk, .{ sub_m, 1, 1 }, .{ 256, 1, 1 }, abi.Hix2Ds41IndexerTopkArgs{
-                                        .scores_va = rk.scores_va,
-                                        .out_indices_va = sub_sel_va,
-                                        .out_cand_va = if (is_cand_src) sub_cand_va else 0,
-                                        .m_tokens = sub_m,
-                                        .score_stride = max_c_rows,
-                                        .start_pos = sub_start_pos,
-                                        .ratio = ratio,
-                                        .fixed_kv_len = max_c_rows,
-                                        .topk = idx_topk,
-                                        .candidate_blocks = if (is_cand_src) mc.candidate_topk_blocks else 0,
-                                        .block_size = mc.candidate_block_size,
-                                    });
-                                    if (can_record_patch) try recordPatch(patches_out, active_graph, .{ .ka_off = 0, .kind = .idx_topk, .ratio = ratio, .m_tokens = sub_m });
-                                }
+                                try self.sub(rk, rk.k.indexer_topk, .{ sub_m, 1, 1 }, .{ 256, 1, 1 }, abi.Hix2Ds41IndexerTopkArgs{
+                                    .scores_va = rk.scores_va,
+                                    .out_indices_va = sub_sel_va,
+                                    .out_cand_va = if (is_cand_src) sub_cand_va else 0,
+                                    .m_tokens = sub_m,
+                                    .score_stride = max_c_rows,
+                                    .start_pos = sub_start_pos,
+                                    .ratio = ratio,
+                                    .fixed_kv_len = max_c_rows,
+                                    .topk = idx_topk,
+                                    .candidate_blocks = if (is_cand_src) mc.candidate_topk_blocks else 0,
+                                    .block_size = mc.candidate_block_size,
+                                });
+                                if (can_record_patch) try recordPatch(patches_out, active_graph, .{ .ka_off = 0, .kind = .idx_topk, .ratio = ratio, .m_tokens = sub_m });
                             }
                         }
                     }
                 }
+                if (shard_idx_now) {
+                    const w = self.ranks.len;
+                    const owner = lay0_idx.index_source_slot.?;
+                    const m_chunk = computeIdxTokenShard(m_tokens, w, 0).m_chunk;
+                    var in_vas: [abi.HIX2_TP_MAX_WORLD]u64 = undefined;
+                    var out_vas: [abi.HIX2_TP_MAX_WORLD]u64 = undefined;
+                    for (0..w) |ri| {
+                        in_vas[ri] = self.ranks[ri].idx_sel_shard_va;
+                        out_vas[ri] = self.ranks[ri].selected_slots[owner];
+                    }
+                    try self.tp_group.?.allGatherU32Async(
+                        in_vas[0..w],
+                        out_vas[0..w],
+                        @as(usize, m_chunk) * idx_topk,
+                        self.tp_queues[0..w],
+                    );
+                }
+            }
+
+            if (do_prof) try profTick.tick(self, &p_acc, 2, &t_ph, use_gpu_ts, &ts_len);
+
+            for (self.ranks, 0..) |*rk, ri| {
+                const patches_out: ?*std.ArrayList(DecodePatch) = if (parity_graph) |pg| &pg.ranks[ri].patches else null;
+                const active_graph: *const ?aql_graph.AqlGraph = if (parity_graph) |pg| &pg.ranks[ri].segs[if (ri == 0) cur_seg else 0] else &null_graph;
+                const can_record_patch = (patches_out != null);
+                const lay = &rk.w.layers[li];
+                const rkv = &kv.ranks[ri];
+                const plan = rk.w.tp_plan;
+                const n_heads_loc = plan.n_heads_local;
+                const o_groups_loc = plan.o_groups_local;
+                const ratio = lay.compress_ratio;
+                const compressed: u32 = if (ratio != 0) 1 else 0;
+                const rope_theta: f32 = if (ratio != 0) mc.compress_rope_theta else mc.rope_theta;
+                const orig_pos: u32 = if (ratio != 0) mc.rope_compress_orig_max_pos else 0;
+                const mtl = rk.k.metal;
 
                 // 5. Sparse MLA + SWA window store + inverse RoPE + grouped wo_a -> wo_b
-                if (do_prof) try profTick.tick(self, &p_acc, 2, &t_ph);
                 const win_layer_va = rkv.window_va + li * kv.window_cap * head_dim * 2;
                 const kv_owner_opt = lay.kv_source_slot;
                 const idx_owner_opt = lay.index_source_slot;
@@ -5027,7 +5751,7 @@ pub const Runner = struct {
                 if (can_record_patch) try recordPatch(patches_out, active_graph, .{ .ka_off = 0, .kind = .rope_pos });
 
                 // Grouped wo_a -> wo_b
-                if (do_prof) try profTick.tick(self, &p_acc, 3, &t_ph);
+                if (do_prof and ri == 0) try profTick.tick(self, &p_acc, 3, &t_ph, use_gpu_ts, &ts_len);
                 const o_grp_in = (n_heads_loc * head_dim) / o_groups_loc;
                 var wo_a_all_hi2 = (mtl != null and lay.wo_a_descs_va != 0);
                 var wo_a_all_2p = wo_a_all_hi2 and
@@ -5243,11 +5967,40 @@ pub const Runner = struct {
                 try self.submitMat(rk, lay.wo_b, rk.grouped_va, rk.x_i8_va, rk.x_sc_va, m_tokens, rk.delta_va);
             }
 
-            if (do_prof) try profTick.tick(self, &p_acc, 4, &t_ph);
+            if (do_prof) try profTick.tick(self, &p_acc, 4, &t_ph, use_gpu_ts, &ts_len);
+            var attn_ar_mhc_fused = false;
             if (self.ranks.len > 1) {
-                try self.allReduceF16(getDeltaVa, @as(usize, m_tokens) * h);
+                attn_ar_mhc_fused = try self.tryAllReduceMhcCombineF16(cur_gates_vas[0..self.ranks.len], m_tokens, h, res_f32);
+                if (!attn_ar_mhc_fused) {
+                    try self.allReduceF16(getDeltaVa, @as(usize, m_tokens) * h);
+                }
             }
-            if (do_prof) try profTick.tick(self, &p_acc, 5, &t_ph);
+            if (do_prof) try profTick.tick(self, &p_acc, 5, &t_ph, use_gpu_ts, &ts_len);
+
+            const shard_mhc_ffn = shouldShardMhcGates(
+                self.is_metal,
+                self.ranks.len,
+                self.tp_group != null,
+                parity_graph != null,
+                m_tokens,
+                self.ranks[0].mhc_gates_shard_va != 0,
+            );
+            if (shard_mhc_ffn) {
+                try self.submitShardedMhcGates(
+                    li,
+                    true,
+                    !attn_ar_mhc_fused,
+                    cur_gates_vas[0..self.ranks.len],
+                    cur_prev_gates_vas[0..self.ranks.len],
+                    m_tokens,
+                    hc,
+                    h,
+                    eps,
+                    res_f32,
+                    mc.hc_sinkhorn_iters,
+                    mc.hc_eps,
+                );
+            }
 
             for (self.ranks, 0..) |*rk, ri| {
                 // 6. FFN Delayed mHC + router + shared expert
@@ -5258,92 +6011,158 @@ pub const Runner = struct {
                 const cur_gates_va = cur_gates_vas[ri];
                 const cur_prev_gates_va = cur_prev_gates_vas[ri];
 
-                try self.sub(rk, rk.k.mhc_combine, .{ m_tokens, (h + 255) / 256, 1 }, .{ 256, 1, 1 }, abi.Hix2Ds41MhcCombineArgs{
-                    .res_va = rk.res_va,
-                    .delta_va = rk.delta_va,
-                    .gates_va = cur_gates_va,
-                    .m_tokens = m_tokens,
-                    .hidden = h,
-                    .res_is_f32 = res_f32,
-                    .pad0 = 0,
-                });
-
                 const use_ffn_p1_r25 = (mtl != null and m_tokens <= 8 and mtl.?.mhc_gates_p1_r25 != null);
-                const ffn_mhc_args = abi.Hix2Ds41MhcGatesSplitArgs{
-                    .res_va = rk.res_va,
-                    .fn_va = lay.hc_ffn.fn_va,
-                    .base_va = lay.hc_ffn.base_va,
-                    .scale_va = lay.hc_ffn.scale_va,
-                    .part_va = rk.mhc_part_va,
-                    .out_gates_va = cur_prev_gates_va,
-                    .m_tokens = m_tokens,
-                    .hidden = h,
-                    .n_chunks = if (use_ffn_p1_r25) 8 else 64,
-                    .sinkhorn_iters = mc.hc_sinkhorn_iters,
-                    .hc_eps = mc.hc_eps,
-                    .rms_eps = eps,
-                    .res_is_f32 = res_f32,
-                    .pad0 = 0,
-                };
-                if (mtl != null and m_tokens >= 64 and mtl.?.mhc_gates_pf_nax != null and mtl.?.mhc_gates_pf_sq_p2 != null) {
-                    try self.sub(rk, mtl.?.mhc_gates_pf_nax.?, .{ 1, (m_tokens + 15) / 16, 1 }, .{ 128, 1, 1 }, ffn_mhc_args);
-                    try self.sub(rk, mtl.?.mhc_gates_pf_sq_p2.?, .{ m_tokens, 1, 1 }, .{ 256, 1, 1 }, ffn_mhc_args);
-                } else if (use_ffn_p1_r25) {
-                    try self.sub(rk, mtl.?.mhc_gates_p1_r25.?, .{ m_tokens, 25, 8 }, .{ 128, 1, 1 }, ffn_mhc_args);
-                    try self.sub(rk, rk.k.mhc_gates_p2, .{ m_tokens, 1, 1 }, .{ 32, 1, 1 }, ffn_mhc_args);
-                } else {
-                    try self.submitMhcGatesP1(rk, m_tokens, ffn_mhc_args);
-                    try self.sub(rk, rk.k.mhc_gates_p2, .{ m_tokens, 1, 1 }, .{ 32, 1, 1 }, ffn_mhc_args);
-                }
-                const sh_w1 = lay.shared_w1;
-                const sh_w3 = lay.shared_w3;
                 const ffn_need_norm_i8 = (rk.w.quant_mode == .hi2_v6);
                 const ffn_fused_norm_k: ?hal.KernelDesc = if (mtl) |m_k| m_k.ds41_rmsnorm_fwht_i8 else rk.k.ds41_rmsnorm_fwht_i8;
                 const ffn_fused_norm = (ffn_fused_norm_k != null and ffn_need_norm_i8 and res_f32 != 0 and rk.w.mc.hi2_rot_in <= 128 and (h & 127) == 0 and h <= 5120);
-                if (ffn_fused_norm) {
-                    try self.sub(rk, ffn_fused_norm_k.?, .{ m_tokens, 1, 1 }, .{ 256, 1, 1 }, abi.Hix2Ds41RmsNormFwhtArgs{
-                        .x_va = rk.res_va,
-                        .w_va = lay.ffn_norm_va,
-                        .out_f16_va = rk.norm_out_va,
-                        .out_i8_va = rk.x_i8_va,
-                        .out_sc_va = rk.x_sc_va,
-                        .prev_gates_va = cur_gates_va,
-                        .m_tokens = m_tokens,
+                const use_router_i8_now = (!self.is_metal and m_tokens >= 32 and self.router_i8_mode != .off and
+                    rk.k.router_quant_x_i8 != null and rk.k.router_gemm_i8 != null and
+                    lay.gate_i8_va != 0 and lay.gate_sc_va != 0 and rk.router_x_i8_va != 0);
+                const ffn_fuse_router_i8 = ffn_fused_norm and use_router_i8_now and (rk.k.ds41_rmsnorm_fwht_router_i8 != null);
+                const ffn_res_eb: u64 = if (res_f32 != 0) 4 else 2;
+                const ffn_mhc_sub_cap: u32 = if (mtl != null) m_tokens else deriveMhcNormSubChunk(rk.arch_spec_v, m_tokens, hc, h, res_f32 != 0);
+                var ffn_m0: u32 = 0;
+                while (ffn_m0 < m_tokens) : (ffn_m0 += ffn_mhc_sub_cap) {
+                    const sm: u32 = @min(ffn_mhc_sub_cap, m_tokens - ffn_m0);
+                    const sub_res_va = rk.res_va + @as(u64, ffn_m0) * hc * h * ffn_res_eb;
+                    const sub_delta_va = rk.delta_va + @as(u64, ffn_m0) * h * 2;
+                    const sub_gates_va = cur_gates_va + @as(u64, ffn_m0) * 24 * 4;
+                    const sub_prev_gates_va = cur_prev_gates_va + @as(u64, ffn_m0) * 24 * 4;
+                    const sub_layer_in_va = rk.layer_in_va + @as(u64, ffn_m0) * h * ffn_res_eb;
+                    const sub_norm_va = rk.norm_out_va + @as(u64, ffn_m0) * h * 2;
+                    const sub_x_i8_va = rk.x_i8_va + @as(u64, ffn_m0) * h;
+                    const sub_x_sc_va = rk.x_sc_va + @as(u64, ffn_m0) * 4;
+
+                    if (!attn_ar_mhc_fused and !shard_mhc_ffn) {
+                        try self.sub(rk, rk.k.mhc_combine, .{ sm, (h + 255) / 256, 1 }, .{ 256, 1, 1 }, abi.Hix2Ds41MhcCombineArgs{
+                            .res_va = sub_res_va,
+                            .delta_va = sub_delta_va,
+                            .gates_va = sub_gates_va,
+                            .m_tokens = sm,
+                            .hidden = h,
+                            .res_is_f32 = res_f32,
+                            .pad0 = 0,
+                        });
+                    }
+
+                    const ffn_mhc_args = abi.Hix2Ds41MhcGatesSplitArgs{
+                        .res_va = sub_res_va,
+                        .fn_va = lay.hc_ffn.fn_va,
+                        .base_va = lay.hc_ffn.base_va,
+                        .scale_va = lay.hc_ffn.scale_va,
+                        .part_va = rk.mhc_part_va,
+                        .out_gates_va = sub_prev_gates_va,
+                        .m_tokens = sm,
                         .hidden = h,
-                        .in_stride = 4 * h,
-                        .w_is_bf16 = @intFromBool(lay.ffn_norm_is_bf16),
-                        .in_is_f32 = 2,
-                        .rot_in = rk.w.mc.hi2_rot_in,
-                        .col_off = 0,
-                        .seed = rk.w.mc.hi2_col_seed,
-                        .eps = eps,
-                        .has_prev = 1,
-                    });
-                } else {
-                    try self.sub(rk, rk.k.mhc_pre_mix, .{ m_tokens, (h + 255) / 256, 1 }, .{ 256, 1, 1 }, abi.Hix2Ds41MhcPreMixArgs{
-                        .res_va = rk.res_va,
-                        .prev_gates_va = cur_gates_va,
-                        .out_va = rk.layer_in_va,
-                        .m_tokens = m_tokens,
-                        .hidden = h,
-                        .has_prev = 1,
-                        .io_flags = if (res_f32 != 0) 3 else 0,
-                    });
-                    try self.sub(rk, rk.k.rmsnorm, .{ m_tokens, 1, 1 }, .{ 256, 1, 1 }, abi.Hix2Ds41RmsNormArgs{
-                        .x_va = rk.layer_in_va,
-                        .w_va = lay.ffn_norm_va,
-                        .out_va = rk.norm_out_va,
-                        .m_tokens = m_tokens,
-                        .hidden = h,
-                        .in_stride = h,
-                        .out_stride = h,
-                        .w_is_bf16 = @intFromBool(lay.ffn_norm_is_bf16),
-                        .in_is_f32 = res_f32,
-                        .out_is_f32 = 0,
-                        .eps = eps,
-                    });
-                    try self.quantizeAct(rk, rk.norm_out_va, m_tokens, h, rk.x_i8_va, rk.x_sc_va);
+                        .n_chunks = if (use_ffn_p1_r25) 8 else 64,
+                        .sinkhorn_iters = mc.hc_sinkhorn_iters,
+                        .hc_eps = mc.hc_eps,
+                        .rms_eps = eps,
+                        .res_is_f32 = res_f32,
+                        .pad0 = 0,
+                    };
+                    const ffn_p1_pre_mix = (!shard_mhc_ffn and !ffn_fused_norm and !use_ffn_p1_r25 and !(mtl != null and sm >= 64 and mtl.?.mhc_gates_pf_nax != null and mtl.?.mhc_gates_pf_sq_p2 != null) and rk.k.mhc_gates_p1_pre_mix != null);
+                    if (!shard_mhc_ffn) {
+                        if (mtl != null and sm >= 64 and mtl.?.mhc_gates_pf_nax != null and mtl.?.mhc_gates_pf_sq_p2 != null) {
+                            try self.sub(rk, mtl.?.mhc_gates_pf_nax.?, .{ 1, (sm + 15) / 16, 1 }, .{ 128, 1, 1 }, ffn_mhc_args);
+                            try self.sub(rk, mtl.?.mhc_gates_pf_sq_p2.?, .{ sm, 1, 1 }, .{ 256, 1, 1 }, ffn_mhc_args);
+                        } else if (use_ffn_p1_r25) {
+                            try self.sub(rk, mtl.?.mhc_gates_p1_r25.?, .{ sm, 25, 8 }, .{ 128, 1, 1 }, ffn_mhc_args);
+                            try self.sub(rk, rk.k.mhc_gates_p2, .{ sm, 1, 1 }, .{ 32, 1, 1 }, ffn_mhc_args);
+                        } else if (ffn_p1_pre_mix) {
+                            try self.sub(rk, rk.k.mhc_gates_p1_pre_mix.?, .{ sm, 64, 1 }, .{ 128, 1, 1 }, abi.Hix2Ds41MhcGatesPreMixArgs{
+                                .res_va = sub_res_va,
+                                .fn_va = lay.hc_ffn.fn_va,
+                                .base_va = lay.hc_ffn.base_va,
+                                .scale_va = lay.hc_ffn.scale_va,
+                                .part_va = rk.mhc_part_va,
+                                .out_gates_va = sub_prev_gates_va,
+                                .prev_gates_va = sub_gates_va,
+                                .out_va = sub_layer_in_va,
+                                .m_tokens = sm,
+                                .hidden = h,
+                                .n_chunks = 64,
+                                .sinkhorn_iters = mc.hc_sinkhorn_iters,
+                                .hc_eps = mc.hc_eps,
+                                .rms_eps = eps,
+                                .has_prev = 1,
+                                .io_flags = if (res_f32 != 0) 3 else 0,
+                            });
+                            try self.sub(rk, rk.k.mhc_gates_p2, .{ sm, 1, 1 }, .{ 32, 1, 1 }, ffn_mhc_args);
+                        } else {
+                            try self.submitMhcGatesP1AndP2(rk, sm, ffn_mhc_args);
+                        }
+                    }
+                    if (ffn_fuse_router_i8) {
+                        try self.sub(rk, rk.k.ds41_rmsnorm_fwht_router_i8.?, .{ sm, 1, 1 }, .{ 256, 1, 1 }, abi.Hix2Ds41RmsNormFwhtRouterArgs{
+                            .x_va = sub_res_va,
+                            .w_va = lay.ffn_norm_va,
+                            .out_f16_va = if (rk.w.has_offloaded_moe) sub_norm_va else 0,
+                            .out_i8_va = sub_x_i8_va,
+                            .out_sc_va = sub_x_sc_va,
+                            .out_router_i8_va = rk.router_x_i8_va + @as(u64, ffn_m0) * h,
+                            .out_router_sc_va = rk.router_x_sc_va + @as(u64, ffn_m0) * 4,
+                            .prev_gates_va = sub_gates_va,
+                            .m_tokens = sm,
+                            .hidden = h,
+                            .in_stride = 4 * h,
+                            .w_is_bf16 = @intFromBool(lay.ffn_norm_is_bf16),
+                            .in_is_f32 = 2,
+                            .rot_in = rk.w.mc.hi2_rot_in,
+                            .col_off = 0,
+                            .seed = rk.w.mc.hi2_col_seed,
+                            .eps = eps,
+                            .has_prev = 1,
+                        });
+                    } else if (ffn_fused_norm) {
+                        try self.sub(rk, ffn_fused_norm_k.?, .{ sm, 1, 1 }, .{ 256, 1, 1 }, abi.Hix2Ds41RmsNormFwhtArgs{
+                            .x_va = sub_res_va,
+                            .w_va = lay.ffn_norm_va,
+                            .out_f16_va = sub_norm_va,
+                            .out_i8_va = sub_x_i8_va,
+                            .out_sc_va = sub_x_sc_va,
+                            .prev_gates_va = sub_gates_va,
+                            .m_tokens = sm,
+                            .hidden = h,
+                            .in_stride = 4 * h,
+                            .w_is_bf16 = @intFromBool(lay.ffn_norm_is_bf16),
+                            .in_is_f32 = 2,
+                            .rot_in = rk.w.mc.hi2_rot_in,
+                            .col_off = 0,
+                            .seed = rk.w.mc.hi2_col_seed,
+                            .eps = eps,
+                            .has_prev = 1,
+                        });
+                    } else {
+                        if (!ffn_p1_pre_mix) {
+                            try self.sub(rk, rk.k.mhc_pre_mix, .{ sm, (h + 255) / 256, 1 }, .{ 256, 1, 1 }, abi.Hix2Ds41MhcPreMixArgs{
+                                .res_va = sub_res_va,
+                                .prev_gates_va = sub_gates_va,
+                                .out_va = sub_layer_in_va,
+                                .m_tokens = sm,
+                                .hidden = h,
+                                .has_prev = 1,
+                                .io_flags = if (res_f32 != 0) 3 else 0,
+                            });
+                        }
+                        try self.sub(rk, rk.k.rmsnorm, .{ sm, 1, 1 }, .{ 256, 1, 1 }, abi.Hix2Ds41RmsNormArgs{
+                            .x_va = sub_layer_in_va,
+                            .w_va = lay.ffn_norm_va,
+                            .out_va = sub_norm_va,
+                            .m_tokens = sm,
+                            .hidden = h,
+                            .in_stride = h,
+                            .out_stride = h,
+                            .w_is_bf16 = @intFromBool(lay.ffn_norm_is_bf16),
+                            .in_is_f32 = res_f32,
+                            .out_is_f32 = 0,
+                            .eps = eps,
+                        });
+                        try self.quantizeAct(rk, sub_norm_va, sm, h, sub_x_i8_va, sub_x_sc_va);
+                    }
                 }
+                const sh_w1 = lay.shared_w1;
+                const sh_w3 = lay.shared_w3;
 
                 const rt_args = abi.Hix2Ds41RouterSplitArgs{
                     .x_va = rk.norm_out_va,
@@ -5365,28 +6184,27 @@ pub const Runner = struct {
                 if (mtl != null and m_tokens >= 64 and mtl.?.router_pf_nax != null and mtl.?.router_p2_raw != null) {
                     try self.sub(rk, mtl.?.router_pf_nax.?, .{ (ne + 63) / 64, (m_tokens + 63) / 64, 1 }, .{ 128, 1, 1 }, rt_args);
                     try self.sub(rk, mtl.?.router_p2_raw.?, .{ m_tokens, 1, 1 }, .{ 256, 1, 1 }, rt_args);
-                } else if (!self.is_metal and m_tokens >= 32 and self.router_i8_mode != .off and
-                    rk.k.router_quant_x_i8 != null and rk.k.router_gemm_i8 != null and
-                    lay.gate_i8_va != 0 and lay.gate_sc_va != 0 and rk.router_x_i8_va != 0)
-                {
-                    try self.sub(rk, rk.k.router_quant_x_i8.?, .{ m_tokens, 1, 1 }, .{ 256, 1, 1 }, abi.Hix2Ds41RmsNormFwhtArgs{
-                        .x_va = rk.norm_out_va,
-                        .w_va = 0,
-                        .out_f16_va = 0,
-                        .out_i8_va = rk.router_x_i8_va,
-                        .out_sc_va = rk.router_x_sc_va,
-                        .prev_gates_va = 0,
-                        .m_tokens = m_tokens,
-                        .hidden = h,
-                        .in_stride = h,
-                        .w_is_bf16 = 0,
-                        .in_is_f32 = 0,
-                        .rot_in = 0,
-                        .col_off = 0,
-                        .seed = 0,
-                        .eps = 0.0,
-                        .has_prev = 0,
-                    });
+                } else if (use_router_i8_now) {
+                    if (!ffn_fuse_router_i8) {
+                        try self.sub(rk, rk.k.router_quant_x_i8.?, .{ m_tokens, 1, 1 }, .{ 256, 1, 1 }, abi.Hix2Ds41RmsNormFwhtArgs{
+                            .x_va = rk.norm_out_va,
+                            .w_va = 0,
+                            .out_f16_va = 0,
+                            .out_i8_va = rk.router_x_i8_va,
+                            .out_sc_va = rk.router_x_sc_va,
+                            .prev_gates_va = 0,
+                            .m_tokens = m_tokens,
+                            .hidden = h,
+                            .in_stride = h,
+                            .w_is_bf16 = 0,
+                            .in_is_f32 = 0,
+                            .rot_in = 0,
+                            .col_off = 0,
+                            .seed = 0,
+                            .eps = 0.0,
+                            .has_prev = 0,
+                        });
+                    }
                     try self.sub(rk, rk.k.router_gemm_i8.?, .{ (ne + 63) / 64, (m_tokens + 31) / 32, 1 }, .{ 256, 1, 1 }, abi.Hix2Ds41RouterGemmI8Args{
                         .x_i8_va = rk.router_x_i8_va,
                         .x_sc_va = rk.router_x_sc_va,
@@ -5459,20 +6277,58 @@ pub const Runner = struct {
                     } else if (!self.is_metal and rk.w.quant_mode == .hi2_v6 and rk.k.ds41_clamped_swiglu_fwht_i8 != null and (sh_inter_loc & 127) == 0 and rk.w.mc.hi2_rot_in <= 128) {
                         try self.submitMat(rk, sw1, rk.norm_out_va, rk.x_i8_va, rk.x_sc_va, m_tokens, rk.gate_buf_va);
                         try self.submitMat(rk, sw3, rk.norm_out_va, rk.x_i8_va, rk.x_sc_va, m_tokens, rk.up_buf_va);
-                        try self.sub(rk, rk.k.ds41_clamped_swiglu_fwht_i8.?, .{ m_tokens, 1, 1 }, .{ 256, 1, 1 }, abi.Hix2Ds41ClampedSwigluFwhtArgs{
-                            .gate_va = rk.gate_buf_va,
-                            .up_va = rk.up_buf_va,
-                            .out_i8_va = rk.x_i8_alt_va,
-                            .out_sc_va = rk.x_sc_alt_va,
-                            .n_rows = m_tokens,
-                            .inter_dim = sh_inter_loc,
-                            .in_stride = sh_inter_loc,
-                            .rot_in = rk.w.mc.hi2_rot_in,
-                            .col_off = sw2.colOff(),
-                            .seed = rk.w.mc.hi2_col_seed,
-                            .limit = mc.swiglu_limit,
-                            .pad0 = 0,
-                        });
+                        if (sh_inter_loc <= 512 and rk.k.ds41_clamped_swiglu_fwht_i8_w32 != null) {
+                            try self.sub(rk, rk.k.ds41_clamped_swiglu_fwht_i8_w32.?, .{ (m_tokens + 7) / 8, 1, 1 }, .{ 256, 1, 1 }, abi.Hix2Ds41ClampedSwigluFwhtArgs{
+                                .gate_va = rk.gate_buf_va,
+                                .up_va = rk.up_buf_va,
+                                .out_i8_va = rk.x_i8_alt_va,
+                                .out_sc_va = rk.x_sc_alt_va,
+                                .n_rows = m_tokens,
+                                .inter_dim = sh_inter_loc,
+                                .in_stride = sh_inter_loc,
+                                .rot_in = rk.w.mc.hi2_rot_in,
+                                .col_off = sw2.colOff(),
+                                .seed = rk.w.mc.hi2_col_seed,
+                                .limit = mc.swiglu_limit,
+                                .pad0 = 0,
+                            });
+                        } else if (rk.k.ds41_clamped_swiglu_fwht_i8_cta != null) {
+                            try self.sub(rk, rk.k.ds41_clamped_swiglu_fwht_i8_cta.?, .{ m_tokens, 1, 1 }, .{ 128, 1, 1 }, abi.Hix2Ds41ClampedSwigluFwhtCtaArgs{
+                                .gate_va = rk.gate_buf_va,
+                                .up_va = rk.up_buf_va,
+                                .out_i8_va = rk.x_i8_alt_va,
+                                .out_sc_va = rk.x_sc_alt_va,
+                                .sorted_ids_va = 0,
+                                .cta_info_va = 0,
+                                .num_ctas_va = 0,
+                                .n_rows = m_tokens,
+                                .inter_dim = sh_inter_loc,
+                                .in_stride = sh_inter_loc,
+                                .rot_in = rk.w.mc.hi2_rot_in,
+                                .col_off = sw2.colOff(),
+                                .seed = rk.w.mc.hi2_col_seed,
+                                .limit = mc.swiglu_limit,
+                                .pad0 = 0,
+                                .w2_descs_va = 0,
+                                .expert_mod = 0,
+                                .pad1 = 0,
+                            });
+                        } else {
+                            try self.sub(rk, rk.k.ds41_clamped_swiglu_fwht_i8.?, .{ m_tokens, 1, 1 }, .{ 256, 1, 1 }, abi.Hix2Ds41ClampedSwigluFwhtArgs{
+                                .gate_va = rk.gate_buf_va,
+                                .up_va = rk.up_buf_va,
+                                .out_i8_va = rk.x_i8_alt_va,
+                                .out_sc_va = rk.x_sc_alt_va,
+                                .n_rows = m_tokens,
+                                .inter_dim = sh_inter_loc,
+                                .in_stride = sh_inter_loc,
+                                .rot_in = rk.w.mc.hi2_rot_in,
+                                .col_off = sw2.colOff(),
+                                .seed = rk.w.mc.hi2_col_seed,
+                                .limit = mc.swiglu_limit,
+                                .pad0 = 0,
+                            });
+                        }
                         try self.submitMat(rk, sw2, rk.gate_buf_va, rk.x_i8_alt_va, rk.x_sc_alt_va, m_tokens, rk.shared_out_va);
                     } else {
                         try self.submitMat(rk, sw1, rk.norm_out_va, rk.x_i8_va, rk.x_sc_va, m_tokens, rk.gate_buf_va);
@@ -5495,7 +6351,7 @@ pub const Runner = struct {
             }
 
             // 7. Routed MoE
-            if (do_prof) try profTick.tick(self, &p_acc, 6, &t_ph);
+            if (do_prof) try profTick.tick(self, &p_acc, 6, &t_ph, use_gpu_ts, &ts_len);
             const lay0 = &self.ranks[0].w.layers[li];
             const need_wave_host: bool = switch (lay0.experts) {
                 .hi2v6 => |eb| eb.offloaded,
@@ -6153,6 +7009,16 @@ pub const Runner = struct {
                     };
                     var rids_va = rk.eids_va;
                     if (is_ep) {
+                        const ep_r: u32 = switch (lay.experts) {
+                            .hi2v6 => |eb| eb.ep_rank,
+                            .mxfp => |eb| eb.ep_rank,
+                            .trellismx => |eb| eb.ep_rank,
+                        };
+                        const ep_w: u32 = switch (lay.experts) {
+                            .hi2v6 => |eb| eb.ep_world,
+                            .mxfp => |eb| eb.ep_world,
+                            .trellismx => |eb| eb.ep_world,
+                        };
                         try self.sub(rk, rk.k.ds41_ep_filter_routes.?, .{ (pairs + 255) / 256, 1, 1 }, .{ 256, 1, 1 }, abi.Hix2Ds41EpFilterArgs{
                             .in_eids_va = rk.eids_va,
                             .in_weights_va = rk.eweights_va,
@@ -6160,8 +7026,8 @@ pub const Runner = struct {
                             .out_weights_va = rk.wave_eweights_va,
                             .pairs = pairs,
                             .n_experts = ne,
-                            .ep_rank = rk.w.tp_plan.tp_rank,
-                            .ep_world = rk.w.tp_plan.tp_world,
+                            .ep_rank = ep_r,
+                            .ep_world = ep_w,
                         });
                         rids_va = rk.wave_eids_va;
                     }
@@ -6255,7 +7121,10 @@ pub const Runner = struct {
                     },
                     else => {
                         for (self.ranks) |*rk| {
-                            try self.sub(rk, rk.k.moe_accum, .{ m_tokens, (h + 255) / 256, 1 }, .{ 256, 1, 1 }, abi.Hix2Ds41MoeAccumArgs{
+                            const use_accum_vec8 = (!self.is_metal and (h & 7) == 0 and tk <= 16 and rk.k.moe_accum_vec8 != null and ((rk.routed_out_va | rk.shared_out_va | rk.delta_va) & 15) == 0);
+                            const accum_k = if (use_accum_vec8) rk.k.moe_accum_vec8.? else rk.k.moe_accum;
+                            const accum_gy: u32 = if (use_accum_vec8) (h + 2047) / 2048 else (h + 255) / 256;
+                            try self.sub(rk, accum_k, .{ m_tokens, accum_gy, 1 }, .{ 256, 1, 1 }, abi.Hix2Ds41MoeAccumArgs{
                                 .routed_va = rk.routed_out_va,
                                 .shared_va = rk.shared_out_va,
                                 .weights_va = if (accum_use_wave_wts) rk.wave_eweights_va else rk.eweights_va,
@@ -6269,22 +7138,28 @@ pub const Runner = struct {
                     },
                 }
 
-                if (do_prof) try profTick.tick(self, &p_acc, 7, &t_ph);
+                if (do_prof) try profTick.tick(self, &p_acc, 7, &t_ph, use_gpu_ts, &ts_len);
+                var ffn_ar_mhc_fused = false;
                 if (self.ranks.len > 1) {
-                    try self.allReduceF16(getDeltaVa, @as(usize, m_tokens) * h);
+                    ffn_ar_mhc_fused = try self.tryAllReduceMhcCombineF16(cur_prev_gates_vas[0..self.ranks.len], m_tokens, h, res_f32);
+                    if (!ffn_ar_mhc_fused) {
+                        try self.allReduceF16(getDeltaVa, @as(usize, m_tokens) * h);
+                    }
                 }
-                if (do_prof) try profTick.tick(self, &p_acc, 8, &t_ph);
+                if (do_prof) try profTick.tick(self, &p_acc, 8, &t_ph, use_gpu_ts, &ts_len);
 
-                for (self.ranks, 0..) |*rk, ri| {
-                    try self.sub(rk, rk.k.mhc_combine, .{ m_tokens, (h + 255) / 256, 1 }, .{ 256, 1, 1 }, abi.Hix2Ds41MhcCombineArgs{
-                        .res_va = rk.res_va,
-                        .delta_va = rk.delta_va,
-                        .gates_va = cur_prev_gates_vas[ri],
-                        .m_tokens = m_tokens,
-                        .hidden = h,
-                        .res_is_f32 = res_f32,
-                        .pad0 = 0,
-                    });
+                if (!ffn_ar_mhc_fused) {
+                    for (self.ranks, 0..) |*rk, ri| {
+                        try self.sub(rk, rk.k.mhc_combine, .{ m_tokens, (h + 255) / 256, 1 }, .{ 256, 1, 1 }, abi.Hix2Ds41MhcCombineArgs{
+                            .res_va = rk.res_va,
+                            .delta_va = rk.delta_va,
+                            .gates_va = cur_prev_gates_vas[ri],
+                            .m_tokens = m_tokens,
+                            .hidden = h,
+                            .res_is_f32 = res_f32,
+                            .pad0 = 0,
+                        });
+                    }
                 }
             }
             has_prev = true;
@@ -6387,7 +7262,11 @@ pub const Runner = struct {
             }
         }
         if (do_prof) {
-            try profTick.tick(self, &p_acc, 9, &t_ph);
+            try profTick.tick(self, &p_acc, 9, &t_ph, use_gpu_ts, &ts_len);
+            if (use_gpu_ts and ts_len > 1) {
+                try self.device.waitSignal(self.ranks[0].q, &self.prof_ts_sigs[ts_len - 1], 60_000_000_000);
+                harvestGpuPhaseSignals(self.device, self.prof_ts_sigs[0..ts_len], self.prof_ts_buckets[0..ts_len], self.prof_sys_freq, &p_acc);
+            }
             const sum_ms = p_acc[0] + p_acc[1] + p_acc[2] + p_acc[3] + p_acc[4] + p_acc[5] + p_acc[6] + p_acc[7] + p_acc[8] + p_acc[9];
             if (self.prof_prefill and m_tokens >= 16) {
                 std.debug.print(
@@ -6483,8 +7362,8 @@ pub const Runner = struct {
         const gpu_info = self.device.gpuInfo(rk.dev_idx);
         const mega_ctas = megakernel.resolveMegaCtas(gpu_info);
         const mla_sk = selectMlaSplitK(rk.live_cus, tp_plan.n_heads_local, m_cap, mc.indexer_budget, rk.mla_max_split_k);
-        const ep_world: u32 = if (tp_plan.moe_is_ep) tp_plan.tp_world else 1;
-        const ep_rank: u32 = if (tp_plan.moe_is_ep) tp_plan.tp_rank else 0;
+        const ep_world: u32 = tp_plan.moe_ep_world;
+        const ep_rank: u32 = tp_plan.moe_ep_rank;
         var st = megakernel.buildStateBase(mc, kv.window_cap, mega_ctas, mla_sk, tp_plan.tp_world, tp_plan.tp_rank, ep_world, ep_rank, self.rcfg.allow_no_engram);
         st.n_heads_local = tp_plan.n_heads_local;
         st.o_groups_local = tp_plan.o_groups_local;
@@ -6678,6 +7557,7 @@ pub const Runner = struct {
             const el = rk.w.layers[li].engram.?;
             const er = &rk.w.engram.?;
             const n_cols: u32 = @intCast(er.layout.layers[el.slot].n_hash_cols);
+            const dst_kv_va = if (el.wkv_sharded) rk.engram_kv_shard_va else rk.engram_kv_va;
             try self.sub(rk, rk.engram_dequant_k.?, .{ m_tokens * n_cols, 1, 1 }, .{ 256, 1, 1 }, abi.Hix2Ds41EngramDequantArgs{
                 .raw_q_va = rk.engram_raw_q_s[engram_buf_idx][el.slot].va,
                 .raw_sc_va = rk.engram_raw_sc_s[engram_buf_idx][el.slot].va,
@@ -6688,7 +7568,6 @@ pub const Runner = struct {
                 .head_dim = el.embed_head_dim,
                 .pad0 = 0,
             });
-            const dst_kv_va = if (el.wkv_sharded) rk.engram_kv_shard_va else rk.engram_kv_va;
             try mtp_mod.launchMxfp8Matmul(self.device, rk.q, &rk.mk_opt.?, el.wkv, rk.engram_emb_va, m_tokens, dst_kv_va);
         }
         if (el0.wkv_sharded and self.ranks.len > 1) {
@@ -8064,4 +8943,260 @@ test "deepseek41 TrellisMX config validation, scratch sizing, and AQL decode gra
     try std.testing.expectEqual(expected_main_va, std.mem.readInt(u64, ka_buf[128 + @offsetOf(abi.Hix2Ds41QuantI8RowArgs, "x_va") ..][0..8], .little));
     try std.testing.expectEqual(expected_idx_va, std.mem.readInt(u64, ka_buf[256 + @offsetOf(abi.Hix2Ds41I8BlkGemvArgs, "out_va") ..][0..8], .little));
     try std.testing.expectEqual(expected_idx_va, std.mem.readInt(u64, ka_buf[384 + @offsetOf(abi.Hix2V6PfDot4Args, "out_va") ..][0..8], .little));
+}
+
+test "deepseek41 deriveMhcNormSubChunk keeps res_va within LLC budget on gfx1030" {
+    const v620 = arch_spec.specFor(.gfx1030);
+    // V620 LLC threshold = 96 MiB; per-token FP32 res_va = 4 * 5120 * 4 = 81920 B.
+    // 96 MiB / 81920 = 1228 -> wave-aligned to 1216 tokens.
+    try std.testing.expectEqual(@as(u32, 1216), deriveMhcNormSubChunk(v620, 2048, 4, 5120, true));
+    // Below threshold stays single-shot.
+    try std.testing.expectEqual(@as(u32, 1024), deriveMhcNormSubChunk(v620, 1024, 4, 5120, true));
+    try std.testing.expectEqual(@as(u32, 1), deriveMhcNormSubChunk(v620, 1, 4, 5120, true));
+    // FP16 residual halves footprint so m=2048 fits in one pass.
+    try std.testing.expectEqual(@as(u32, 2048), deriveMhcNormSubChunk(v620, 2048, 4, 5120, false));
+}
+
+test "deepseek41 engramSdot4StagingScOff fits aligned E4M3 + UE8M0 inside engram_emb_va" {
+    const m: u32 = 2048;
+    const n_cols: u32 = 6;
+    const hd: u32 = 1024;
+    const k: u32 = n_cols * hd;
+    const q_bytes: usize = @as(usize, m) * k;
+    const sc_bytes: usize = @as(usize, m) * (k / 32);
+    const emb_bytes: usize = q_bytes * 2;
+    const sc_off = Runner.engramSdot4StagingScOff(m, n_cols, hd, k, q_bytes, sc_bytes, emb_bytes).?;
+    try std.testing.expectEqual(q_bytes, sc_off);
+    try std.testing.expect((sc_off & 255) == 0);
+    try std.testing.expect(sc_off + sc_bytes <= emb_bytes);
+    // Rejects small decode batches, unaligned bytes, mismatched k_cols, and undersized arenas.
+    try std.testing.expect(Runner.engramSdot4StagingScOff(8, n_cols, hd, k, q_bytes, sc_bytes, emb_bytes) == null);
+    try std.testing.expect(Runner.engramSdot4StagingScOff(9, 1, 32, 32, 288, 9, 576) == null);
+    try std.testing.expect(Runner.engramSdot4StagingScOff(m, n_cols, hd, k - 32, q_bytes, sc_bytes, emb_bytes) == null);
+    try std.testing.expect(Runner.engramSdot4StagingScOff(m, n_cols, hd, k, q_bytes, sc_bytes, sc_off + sc_bytes - 1) == null);
+}
+
+pub fn harvestGpuPhaseSignals(
+    device: hal.DeviceHAL,
+    sigs: []const hal.Signal,
+    buckets: []const u8,
+    sys_freq: u64,
+    out_ms: *[10]f64,
+) void {
+    if (sigs.len < 2 or buckets.len < sigs.len or sys_freq == 0) return;
+    const freq_f: f64 = @floatFromInt(sys_freq);
+    var prev_ts: u64 = 0;
+    for (sigs, buckets) |*sig, b| {
+        const ts = device.readSignalTs(sig);
+        const cur = if (ts.end_ts != 0) ts.end_ts else ts.start_ts;
+        if (cur == 0) continue;
+        if (prev_ts != 0 and cur >= prev_ts and b < out_ms.len) {
+            out_ms[b] += (@as(f64, @floatFromInt(cur - prev_ts)) * 1000.0) / freq_f;
+        }
+        prev_ts = cur;
+    }
+}
+
+test "deepseek41 deriveDynamicIdxSubChunk scales sub_m with actual row stride" {
+    // 64 * 262144 = 16,777,216 floats buffer.
+    const cap: usize = 64 * 262_144;
+    // Dense ratio=1 at 65K -> 256 tokens per launch (4x fewer than worst-case 64).
+    try std.testing.expectEqual(@as(u32, 256), deriveDynamicIdxSubChunk(cap, 65_536, 2048, 64));
+    // Dense ratio=2 at 32K -> 512 tokens per launch (8x fewer).
+    try std.testing.expectEqual(@as(u32, 512), deriveDynamicIdxSubChunk(cap, 32_768, 2048, 64));
+    // Compact cand_idx_cap=2048 -> single launch covering all 2048 tokens.
+    try std.testing.expectEqual(@as(u32, 2048), deriveDynamicIdxSubChunk(cap, 2048, 2048, 1));
+    // Compact cand_idx_cap=16384 -> 1024 tokens per launch.
+    try std.testing.expectEqual(@as(u32, 1024), deriveDynamicIdxSubChunk(cap, 16_384, 2048, 1));
+}
+
+test "deepseek41 harvestGpuPhaseSignals accumulates AmdSignal end_ts deltas without syncAll" {
+    const Mock = struct {
+        fn readTs(_: *anyopaque, sig: *const hal.Signal) hal.SignalTimestamps {
+            return .{ .start_ts = sig.handle_va, .end_ts = sig.handle_va };
+        }
+    };
+    const vt = hal.DeviceHAL.VTable{
+        .initDevices = undefined,
+        .deinit = undefined,
+        .allocMem = undefined,
+        .importDmabuf = undefined,
+        .freeMem = undefined,
+        .enablePeerAccess = undefined,
+        .loadHsaco = undefined,
+        .getKernel = undefined,
+        .createQueue = undefined,
+        .destroyQueue = undefined,
+        .submitKernel = undefined,
+        .submitKernelEx = undefined,
+        .flushQueue = undefined,
+        .submitBarrier = undefined,
+        .waitSignal = undefined,
+        .pollSignal = undefined,
+        .submitCopyAsync = undefined,
+        .submitCopyBatchAsync = undefined,
+        .copyH2D = undefined,
+        .copyD2H = undefined,
+        .allocSignal = undefined,
+        .freeSignal = undefined,
+        .simdCount = undefined,
+        .gfxTarget = undefined,
+        .beginGraphCapture = undefined,
+        .endGraphCapture = undefined,
+        .replayGraph = undefined,
+        .readSignalTs = Mock.readTs,
+    };
+    var dummy_ctx: u8 = 0;
+    const dev = hal.DeviceHAL{ .ctx = @ptrCast(&dummy_ctx), .vtable = &vt };
+    const sigs = [_]hal.Signal{
+        .{ .handle_va = 1_000_000, .host_ptr = null },
+        .{ .handle_va = 1_500_000, .host_ptr = null },
+        .{ .handle_va = 3_000_000, .host_ptr = null },
+        .{ .handle_va = 3_250_000, .host_ptr = null },
+    };
+    const buckets = [_]u8{ 0xFF, 0, 2, 0 };
+    var acc: [10]f64 = @splat(0.0);
+    harvestGpuPhaseSignals(dev, &sigs, &buckets, 1_000_000_000, &acc);
+    try std.testing.expectApproxEqAbs(@as(f64, 0.75), acc[0], 1e-9);
+    try std.testing.expectApproxEqAbs(@as(f64, 1.50), acc[2], 1e-9);
+}
+
+test "deepseek41 TP=W comp_idx token sharding handles uneven tails, empty ranks, causal offsets, and allGather chunking" {
+    // 1. Even split: m=2048, W=8 -> 256 tokens/rank, zero padding.
+    try std.testing.expectEqual(@as(usize, 2048), computeSelAllocRows(2048, 8));
+    try std.testing.expectEqual(@as(usize, 256), computeIdxSelShardRows(2048, 8));
+    for (0..8) |r| {
+        const s = computeIdxTokenShard(2048, 8, r);
+        try std.testing.expectEqual(@as(u32, 256), s.m_chunk);
+        try std.testing.expectEqual(@as(u32, @intCast(r * 256)), s.m_start);
+        try std.testing.expectEqual(@as(u32, 256), s.m_loc);
+    }
+
+    // 2. Uneven split: m=2001, W=8 -> m_chunk=251, rank 7 gets 244, padded rows=2008.
+    try std.testing.expectEqual(@as(usize, 2008), computeSelAllocRows(2001, 8));
+    try std.testing.expectEqual(@as(usize, 251), computeIdxSelShardRows(2001, 8));
+    var covered: u32 = 0;
+    const start_pos: u32 = 235_000;
+    for (0..8) |r| {
+        const s = computeIdxTokenShard(2001, 8, r);
+        try std.testing.expectEqual(@as(u32, 251), s.m_chunk);
+        try std.testing.expectEqual(covered, s.m_start);
+        try std.testing.expectEqual(start_pos + covered, start_pos + s.m_start);
+        const exp_loc: u32 = if (r < 7) 251 else 244;
+        try std.testing.expectEqual(exp_loc, s.m_loc);
+        covered += s.m_loc;
+    }
+    try std.testing.expectEqual(@as(u32, 2001), covered);
+
+    // 3. Tail empty rank: m=73, W=16 -> m_chunk=5, ranks 0..13 get 5, rank 14 gets 3, rank 15 gets 0.
+    try std.testing.expectEqual(@as(usize, 80), computeSelAllocRows(73, 16));
+    try std.testing.expectEqual(@as(usize, 5), computeIdxSelShardRows(73, 16));
+    covered = 0;
+    for (0..16) |r| {
+        const s = computeIdxTokenShard(73, 16, r);
+        try std.testing.expectEqual(@as(u32, 5), s.m_chunk);
+        try std.testing.expectEqual(@as(u32, @intCast(r * 5)), s.m_start);
+        const exp_loc: u32 = if (r < 14) 5 else if (r == 14) 3 else 0;
+        try std.testing.expectEqual(exp_loc, s.m_loc);
+        covered += s.m_loc;
+    }
+    try std.testing.expectEqual(@as(u32, 73), covered);
+
+    // 4. TP=1 sizing remains unpadded with zero shard buffer.
+    try std.testing.expectEqual(@as(usize, 2001), computeSelAllocRows(2001, 1));
+    try std.testing.expectEqual(@as(usize, 0), computeIdxSelShardRows(2001, 1));
+
+    // 5. Gating policy + candidate-source consistency when downstream ratio yields max_c_rows < 4096.
+    try std.testing.expect(shouldShardCompIdx(false, 8, true, false, true, 2048, 118_524, false, true));
+    try std.testing.expect(!shouldShardCompIdx(false, 8, true, false, true, 63, 118_524, false, true));
+    try std.testing.expect(!shouldShardCompIdx(false, 8, true, false, true, 2048, 4095, false, true));
+    try std.testing.expect(shouldShardCompIdx(false, 8, true, false, true, 2048, 3671, true, true));
+    try std.testing.expect(!shouldShardCompIdx(false, 8, true, true, true, 2048, 118_524, false, true));
+    try std.testing.expect(!shouldShardCompIdx(true, 8, true, false, true, 2048, 118_524, false, true));
+    try std.testing.expect(!shouldShardCompIdx(false, 1, true, false, true, 2048, 118_524, false, true));
+
+    // 6. allGather byte sizing & max_bytes chunking (m=2048, W=8, topk=2048 -> 2 MiB/rank, 16 MiB total).
+    const per_rank_u32: usize = 256 * 2048;
+    try std.testing.expectEqual(@as(usize, 2 * 1024 * 1024), per_rank_u32 * 4);
+    try std.testing.expectEqual(@as(usize, 1), computeIdxAllGatherChunks(per_rank_u32, 20 * 1024 * 1024));
+    try std.testing.expectEqual(@as(usize, 2), computeIdxAllGatherChunks(per_rank_u32, 1024 * 1024));
+    try std.testing.expectEqual(@as(usize, 4), computeIdxAllGatherChunks(per_rank_u32, 512 * 1024));
+    // Odd byte budget: 251 * 2048 * 4 = 2,056,192 B > 1 MiB -> 2 chunks.
+    try std.testing.expectEqual(@as(usize, 2), computeIdxAllGatherChunks(251 * 2048, 1024 * 1024));
+    try std.testing.expectEqual(@as(usize, 0), computeIdxAllGatherChunks(0, 1024 * 1024));
+}
+
+test "selectMhcGatesP1Chunks scales chunks dynamically from live_cus and caps at 64" {
+    try std.testing.expectEqual(@as(u32, 8), Runner.selectMhcGatesP1Chunks(72, 2048, 5120));
+    try std.testing.expectEqual(@as(u32, 8), Runner.selectMhcGatesP1Chunks(72, 1024, 5120));
+    try std.testing.expectEqual(@as(u32, 16), Runner.selectMhcGatesP1Chunks(72, 512, 5120));
+    try std.testing.expectEqual(@as(u32, 32), Runner.selectMhcGatesP1Chunks(72, 256, 5120));
+    try std.testing.expectEqual(@as(u32, 64), Runner.selectMhcGatesP1Chunks(72, 64, 5120));
+    try std.testing.expectEqual(@as(u32, 8), Runner.selectMhcGatesP1Chunks(96, 2048, 5120));
+    try std.testing.expectEqual(@as(u32, 16), Runner.selectMhcGatesP1Chunks(72, 16, 16));
+}
+
+test "deepseek41 TP=W mhc_gates sharding handles uneven tails, empty ranks, gating, and allGather sizing" {
+    // 1. Even split: m=2048, W=8 -> 256 tokens/rank (20 MiB res_va/rank < 128 MiB L3), 24 KiB allGather/rank.
+    try std.testing.expectEqual(@as(usize, 2048), computeSelAllocRows(2048, 8));
+    try std.testing.expectEqual(@as(usize, 256 * mhc_gates_cols * 4), computeIdxSelShardRows(2048, 8) * mhc_gates_cols * 4);
+    const even_u32: usize = @as(usize, computeIdxTokenShard(2048, 8, 0).m_chunk) * mhc_gates_cols;
+    try std.testing.expectEqual(@as(usize, 6144), even_u32);
+    try std.testing.expectEqual(@as(usize, 24 * 1024), even_u32 * 4);
+    try std.testing.expectEqual(@as(usize, 1), computeIdxAllGatherChunks(even_u32, 20 * 1024 * 1024));
+
+    // 2. Uneven split: m=2001, W=8 -> m_chunk=251, padded out_gates=2008*24, rank 7 has 244 active rows.
+    const odd_alloc_bytes = computeSelAllocRows(2001, 8) * mhc_gates_cols * 4;
+    const odd_shard_bytes = computeIdxSelShardRows(2001, 8) * mhc_gates_cols * 4;
+    try std.testing.expectEqual(@as(usize, 2008 * 24 * 4), odd_alloc_bytes);
+    try std.testing.expectEqual(@as(usize, 251 * 24 * 4), odd_shard_bytes);
+    try std.testing.expectEqual(odd_alloc_bytes, odd_shard_bytes * 8);
+    var covered: u32 = 0;
+    for (0..8) |r| {
+        const s = computeIdxTokenShard(2001, 8, r);
+        try std.testing.expectEqual(@as(u32, 251), s.m_chunk);
+        try std.testing.expectEqual(covered, s.m_start);
+        try std.testing.expectEqual(@as(u32, if (r < 7) 251 else 244), s.m_loc);
+        // Every gathered slot [r * m_chunk .. (r + 1) * m_chunk) fits inside padded out_gates_va.
+        try std.testing.expect((r + 1) * @as(usize, s.m_chunk) * mhc_gates_cols * 4 <= odd_alloc_bytes);
+        covered += s.m_loc;
+    }
+    try std.testing.expectEqual(@as(u32, 2001), covered);
+
+    // 3. Smaller uneven m=65, W=16 -> m_chunk=5, ranks 13..15 empty (m_loc=0), padded alloc covers 80 rows.
+    const small_alloc_bytes = computeSelAllocRows(65, 16) * mhc_gates_cols * 4;
+    try std.testing.expectEqual(@as(usize, 80 * 24 * 4), small_alloc_bytes);
+    try std.testing.expectEqual(@as(usize, 5 * 24 * 4), computeIdxSelShardRows(65, 16) * mhc_gates_cols * 4);
+    covered = 0;
+    for (0..16) |r| {
+        const s = computeIdxTokenShard(65, 16, r);
+        try std.testing.expectEqual(@as(u32, 5), s.m_chunk);
+        try std.testing.expectEqual(@as(u32, if (r < 13) 5 else 0), s.m_loc);
+        try std.testing.expect((r + 1) * @as(usize, s.m_chunk) * mhc_gates_cols * 4 <= small_alloc_bytes);
+        covered += s.m_loc;
+    }
+    try std.testing.expectEqual(@as(u32, 65), covered);
+
+    // 4. All runtime m <= max_m fit cleanly inside max_m's padded allocation and shard buffer.
+    const max_alloc_rows = computeSelAllocRows(2048, 8);
+    const max_shard_rows = computeIdxSelShardRows(2048, 8);
+    for ([_]u32{ 64, 65, 127, 255, 257, 1023, 2001, 2048 }) |mt| {
+        const s0 = computeIdxTokenShard(mt, 8, 0);
+        try std.testing.expect(@as(usize, s0.m_chunk) <= max_shard_rows);
+        try std.testing.expect(@as(usize, s0.m_chunk) * 8 <= max_alloc_rows);
+    }
+
+    // 5. Gating policy: non-metal, TP>1, tp_group present, no graph capture, m>=64, shard buf present.
+    try std.testing.expect(shouldShardMhcGates(false, 8, true, false, 2048, true));
+    try std.testing.expect(shouldShardMhcGates(false, 8, true, false, 64, true));
+    try std.testing.expect(!shouldShardMhcGates(false, 8, true, false, 63, true));
+    try std.testing.expect(!shouldShardMhcGates(false, 8, true, true, 2048, true));
+    try std.testing.expect(!shouldShardMhcGates(false, 8, false, false, 2048, true));
+    try std.testing.expect(!shouldShardMhcGates(false, 1, true, false, 2048, true));
+    try std.testing.expect(!shouldShardMhcGates(true, 8, true, false, 2048, true));
+    try std.testing.expect(!shouldShardMhcGates(false, 8, true, false, 2048, false));
+
+    // 6. AllGather chunking handles tight max_bytes budgets cleanly.
+    try std.testing.expectEqual(@as(usize, 2), computeIdxAllGatherChunks(251 * mhc_gates_cols, 16 * 1024));
+    try std.testing.expectEqual(@as(usize, 1), computeIdxAllGatherChunks(251 * mhc_gates_cols, 32 * 1024));
 }

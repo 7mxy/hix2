@@ -949,6 +949,8 @@ pub const MtpKernels = struct {
     mxfp8_gemv_m8_w1: ?hal.KernelDesc,
     mxfp8_gemm: hal.KernelDesc,
     mxfp8_gemm_64: ?hal.KernelDesc,
+    mxfp8_gemm_64x128: ?hal.KernelDesc = null,
+    mxfp8_w8a8_sdot4_64x128: ?hal.KernelDesc = null,
     mxfp4_gemv: hal.KernelDesc,
     mxfp4_gemv_m8: ?hal.KernelDesc,
     mxfp4_gemm: hal.KernelDesc,
@@ -980,6 +982,8 @@ pub const MtpKernels = struct {
             .mxfp8_gemv_m8_w1 = device.getKernel(mxfp_mod, "hix2_mxfp8_w8a16_gemv_m8_w1") catch null,
             .mxfp8_gemm = try device.getKernel(mxfp_mod, "hix2_mxfp8_w8a16_gemm"),
             .mxfp8_gemm_64 = device.getKernel(mxfp_mod, "hix2_mxfp8_w8a16_gemm_64x64") catch null,
+            .mxfp8_gemm_64x128 = device.getKernel(mxfp_mod, "hix2_mxfp8_w8a16_gemm_64x128") catch null,
+            .mxfp8_w8a8_sdot4_64x128 = device.getKernel(mxfp_mod, "hix2_mxfp8_w8a8_sdot4_gemm_64x128") catch null,
             .mxfp4_gemv = try device.getKernel(mxfp_mod, "hix2_mxfp4_gemv_f16"),
             .mxfp4_gemv_m8 = device.getKernel(mxfp_mod, "hix2_mxfp4_gemv_f16_m8") catch null,
             .mxfp4_gemm = try device.getKernel(mxfp_mod, "hix2_mxfp4_gemm_f16"),
@@ -1104,11 +1108,53 @@ pub fn launchMxfpMatmul(
         try device.submitKernelEx(q, mk.mxfp8_gemv_m8.?, .{ (mat.n_rows + 3) / 4, 1, 1 }, .{ 128, 1, 1 }, 0, std.mem.asBytes(&args), null, .{ .flush_doorbell = false });
     } else if (m_tokens <= 8) {
         try device.submitKernelEx(q, mk.mxfp8_gemv, .{ (mat.n_rows + 1) / 2, (m_tokens + 3) / 4, 1 }, .{ 64, 1, 1 }, 0, std.mem.asBytes(&args), null, .{ .flush_doorbell = false });
+    } else if ((mat.k_cols % 32 == 0) and (mat.group_size >= 16 and mat.group_size % 16 == 0) and mk.mxfp8_gemm_64x128 != null) {
+        try device.submitKernelEx(q, mk.mxfp8_gemm_64x128.?, .{ (mat.n_rows + 127) / 128, (m_tokens + 63) / 64, 1 }, .{ 256, 1, 1 }, 0, std.mem.asBytes(&args), null, .{ .flush_doorbell = false });
     } else if (m_tokens > 32 and mk.mxfp8_gemm_64 != null) {
         try device.submitKernelEx(q, mk.mxfp8_gemm_64.?, .{ (mat.n_rows + 63) / 64, (m_tokens + 63) / 64, 1 }, .{ 128, 1, 1 }, 0, std.mem.asBytes(&args), null, .{ .flush_doorbell = false });
     } else {
         try device.submitKernelEx(q, mk.mxfp8_gemm, .{ (mat.n_rows + 63) / 64, (m_tokens + 31) / 32, 1 }, .{ 128, 1, 1 }, 0, std.mem.asBytes(&args), null, .{ .flush_doorbell = false });
     }
+}
+
+/// Dispatches the MXFP8 W8A8 sdot4 64x128 kernel. Callers must pass VRAM-resident
+/// `a_q_va` / `a_sc_va` (never `.host_pinned`, which triggers N_tiles x PCIe re-reads).
+pub fn launchMxfp8W8a8Sdot4Matmul(
+    device: hal.DeviceHAL,
+    q: hal.QueueHandle,
+    mk: *const MtpKernels,
+    mat: Mxfp8MatrixGpu,
+    a_q_va: u64,
+    a_sc_va: u64,
+    m_tokens: u32,
+    embed_head_dim: u32,
+    out_va: u64,
+) !bool {
+    const k = mk.mxfp8_w8a8_sdot4_64x128 orelse return false;
+    if (mat.is_mxfp4 or m_tokens <= 8 or mat.group_size != 32 or (mat.k_cols & 31) != 0 or (embed_head_dim & 31) != 0 or a_q_va == 0 or a_sc_va == 0) {
+        return false;
+    }
+    const lflags: u32 = abi.HIX2_MXFP_LAYOUT_N_MAJOR |
+        (if (mat.scale_2d32) abi.HIX2_MXFP_LAYOUT_SCALE_2D32 else 0);
+    const args = abi.Hix2Mxfp8GemmArgs{
+        .a_va = a_q_va,
+        .a_scale_va = a_sc_va,
+        .b_q_va = mat.q_va,
+        .b_scale_va = mat.sc_va,
+        .c_va = out_va,
+        .m_tokens = m_tokens,
+        .n_rows = mat.n_rows,
+        .k_cols = mat.k_cols,
+        .ldc = mat.n_rows,
+        .group_size = 32,
+        .scale_mode = abi.HIX2_MXFP_SCALE_UE8M0_32,
+        .a_scale_k_groups = mat.k_cols / 32,
+        .out_f32 = 0,
+        .use_slc = 0,
+        .layout_flags = lflags,
+    };
+    try device.submitKernelEx(q, k, .{ (mat.n_rows + 127) / 128, (m_tokens + 63) / 64, 1 }, .{ 256, 1, 1 }, 0, std.mem.asBytes(&args), null, .{ .flush_doorbell = false });
+    return true;
 }
 
 pub fn launchMxfp8Matmul(
@@ -4289,6 +4335,7 @@ test "deepseek41 TP=8 EP draftBlockEx captures and replays all 8 AQL graphs (gre
     tp_g.piecewise_mode = .off;
     tp_g.coded_mode = .off;
     tp_g.hier_mode = .off;
+    tp_g.hier_prefill_mode = .auto;
     tp_g.hier_group_size = 0;
     tp_g.handoff_seq = 0;
     tp_g.shard_weights = @splat(1);

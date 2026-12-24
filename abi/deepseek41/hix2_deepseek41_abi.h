@@ -277,6 +277,25 @@ struct Hix2Ds41MhcGatesSplitArgs {
     uint32_t pad0;
 };
 
+struct Hix2Ds41MhcGatesPreMixArgs {
+    uint64_t res_va;        /* f16 or f32[m_tokens, 4, hidden] */
+    uint64_t fn_va;         /* float[24, 4 * hidden] */
+    uint64_t base_va;       /* float[24] */
+    uint64_t scale_va;      /* float[3] */
+    uint64_t part_va;       /* float[m_tokens, n_chunks, 25] */
+    uint64_t out_gates_va;  /* float[m_tokens, 24] */
+    uint64_t prev_gates_va; /* float[m_tokens, 24] or 0 (uses stream 0) */
+    uint64_t out_va;        /* f16 or f32[m_tokens, hidden] */
+    uint32_t m_tokens;
+    uint32_t hidden;
+    uint32_t n_chunks;
+    uint32_t sinkhorn_iters;
+    float hc_eps;
+    float rms_eps;
+    uint32_t has_prev;
+    uint32_t io_flags;      /* bit0: res_is_f32, bit1: out_is_f32 */
+};
+
 struct Hix2Ds41RouterSplitArgs {
     uint64_t x_va;         /* uint16_t[m_tokens, hidden] (f16) */
     uint64_t gate_w_va;    /* uint16_t[n_experts, hidden] (f16 or bf16) */
@@ -608,6 +627,25 @@ struct Hix2Ds41IndexerScoreI8Args {
     uint32_t pad0;
 };
 
+struct Hix2Ds41IndexerScoreI8CompactArgs {
+    uint64_t q_i8_va;        /* int8_t[m_tokens, n_heads, head_dim] */
+    uint64_t q_sc_va;        /* float[m_tokens, n_heads] */
+    uint64_t weights_va;     /* uint16_t[m_tokens, n_heads] (f16) */
+    uint64_t k_i8_va;        /* int8_t[kv_len, head_dim] */
+    uint64_t k_sc_va;        /* float[kv_len] */
+    uint64_t in_cand_idx_va; /* int32_t[m_tokens, in_cand_stride] */
+    uint64_t in_cand_cnt_va; /* uint32_t[m_tokens] or 0 */
+    uint64_t out_scores_va;  /* float[m_tokens, in_cand_stride] (packed for cand_mode=2) */
+    uint32_t m_tokens;
+    uint32_t kv_len;
+    uint32_t in_cand_stride;
+    uint32_t n_heads;        /* 32 */
+    uint32_t head_dim;       /* 128 */
+    uint32_t start_pos;
+    uint32_t ratio;
+    float weight_scale;      /* 1 / sqrt(head_dim * n_heads) = 1/64 */
+};
+
 struct Hix2Ds41IndexerTopkRadixArgs {
     uint64_t scores_va;       /* float[m_tokens, score_stride] */
     uint64_t out_indices_va;  /* int32_t[m_tokens, topk] (sorted ascending) */
@@ -653,6 +691,48 @@ struct Hix2Ds41RouterGemmI8Args {
     uint32_t scoring_sqrtsoftplus;
     uint32_t pad0;
     uint32_t pad1;
+};
+
+struct Hix2Ds41ClampedSwigluFwhtCtaArgs {
+    uint64_t gate_va;      /* uint16_t[pairs, in_stride] f16 */
+    uint64_t up_va;        /* uint16_t[pairs, in_stride] f16 */
+    uint64_t out_i8_va;    /* int8_t[pairs, inter_dim] */
+    uint64_t out_sc_va;    /* float[pairs] */
+    uint64_t sorted_ids_va;/* int32_t[] active pair IDs or 0 for dense */
+    uint64_t cta_info_va;  /* struct Hix2MoeCtaInfo[] or 0 for dense */
+    uint64_t num_ctas_va;  /* uint32_t[2] (num_ctas = [0]) or 0 for dense */
+    uint32_t n_rows;       /* pairs (or dense n_rows) */
+    uint32_t inter_dim;
+    uint32_t in_stride;    /* 0 => inter_dim */
+    uint32_t rot_in;       /* <= 128 */
+    uint32_t col_off;
+    uint32_t seed;
+    float limit;
+    uint32_t pad0;
+    uint64_t w2_descs_va;  /* optional Hix2Hi2V6Desc[expert_mod] for variable-inter TPxEP */
+    uint32_t expert_mod;   /* descriptor table modulo when w2_descs_va != 0 */
+    uint32_t pad1;
+};
+
+struct Hix2Ds41RmsNormFwhtRouterArgs {
+    uint64_t x_va;
+    uint64_t w_va;
+    uint64_t out_f16_va;        /* optional fp16 normalized output (0 => skip) */
+    uint64_t out_i8_va;
+    uint64_t out_sc_va;
+    uint64_t out_router_i8_va;  /* optional unrotated int8[m, hidden] for router_gemm_i8 */
+    uint64_t out_router_sc_va;  /* optional float[m] scale for out_router_i8_va */
+    uint64_t prev_gates_va;     /* when in_is_f32 == 2: mHC pre_mix gates [m, 24] */
+    uint32_t m_tokens;
+    uint32_t hidden;
+    uint32_t in_stride;         /* 0 => hidden (or 4*hidden when in_is_f32 == 2) */
+    uint32_t w_is_bf16;
+    uint32_t in_is_f32;         /* 0: f16, 1: f32, 2: f32[m,4,hidden] mHC pre_mix */
+    uint32_t rot_in;
+    uint32_t col_off;
+    uint32_t seed;
+    float eps;
+    uint32_t has_prev;
 };
 
 struct Hix2Ds41SparseMlaMqaRingArgs {
@@ -913,6 +993,11 @@ struct Hix2Ds41I8BlkGemvArgs {
     uint32_t use_slc;
     uint32_t pad0;
 };
+/* Wave 3C dense indexer BM32xBN64 H_TILE=4 & topk coarse block-max/min constants. */
+#define HIX2_DS41_IDX_FAST_BM 32u
+#define HIX2_DS41_IDX_FAST_BN 64u
+#define HIX2_DS41_IDX_FAST_HTILE 4u
+#define HIX2_DS41_TOPK_COARSE_BLOCKS 256u
 
 #ifdef __cplusplus
 }
@@ -948,6 +1033,7 @@ static_assert(sizeof(struct Hix2Ds41MoeAccumArgs) == 48, "Hix2Ds41MoeAccumArgs s
 static_assert(sizeof(struct Hix2Ds41MoeBucketArgs) == 40, "Hix2Ds41MoeBucketArgs size");
 static_assert(sizeof(struct Hix2Ds41StridedCopy2dArgs) == 32, "Hix2Ds41StridedCopy2dArgs size");
 static_assert(sizeof(struct Hix2Ds41MhcGatesSplitArgs) == 80, "Hix2Ds41MhcGatesSplitArgs size");
+static_assert(sizeof(struct Hix2Ds41MhcGatesPreMixArgs) == 96, "Hix2Ds41MhcGatesPreMixArgs size");
 static_assert(sizeof(struct Hix2Ds41RouterSplitArgs) == 88, "Hix2Ds41RouterSplitArgs size");
 static_assert(sizeof(struct Hix2Ds41EngramDequantArgs) == 48, "Hix2Ds41EngramDequantArgs size");
 static_assert(sizeof(struct Hix2Ds41EngramGateArgs) == 64, "Hix2Ds41EngramGateArgs size");
@@ -973,6 +1059,7 @@ static_assert(sizeof(struct Hix2Ds41FwhtQuantStridedArgs) == 48, "Hix2Ds41FwhtQu
 static_assert(sizeof(struct Hix2Ds41ArgmaxPairArgs) == 32, "Hix2Ds41ArgmaxPairArgs size");
 static_assert(sizeof(struct Hix2Ds41IndexerQuantI8Args) == 40, "Hix2Ds41IndexerQuantI8Args size");
 static_assert(sizeof(struct Hix2Ds41IndexerScoreI8Args) == 96, "Hix2Ds41IndexerScoreI8Args size");
+static_assert(sizeof(struct Hix2Ds41IndexerScoreI8CompactArgs) == 96, "Hix2Ds41IndexerScoreI8CompactArgs size");
 static_assert(sizeof(struct Hix2Ds41IndexerTopkRadixArgs) == 104, "Hix2Ds41IndexerTopkRadixArgs size");
 static_assert(sizeof(struct Hix2Ds41KvQuantI8G32Args) == 32, "Hix2Ds41KvQuantI8G32Args size");
 static_assert(sizeof(struct Hix2Ds41RouterGemmI8Args) == 80, "Hix2Ds41RouterGemmI8Args size");
@@ -980,6 +1067,8 @@ static_assert(sizeof(struct Hix2Ds41SparseMlaMqaRingArgs) == 136, "Hix2Ds41Spars
 static_assert(sizeof(struct Hix2Ds41IndexerTopkMultiArgs) == 88, "Hix2Ds41IndexerTopkMultiArgs size");
 static_assert(sizeof(struct Hix2Ds41IndexerScoreI8CrowsArgs) == 104, "Hix2Ds41IndexerScoreI8CrowsArgs size");
 static_assert(sizeof(struct Hix2Ds41SparseMlaMqaI8Args) == 128, "Hix2Ds41SparseMlaMqaI8Args size");
+static_assert(sizeof(struct Hix2Ds41ClampedSwigluFwhtCtaArgs) == 104, "Hix2Ds41ClampedSwigluFwhtCtaArgs size");
+static_assert(sizeof(struct Hix2Ds41RmsNormFwhtRouterArgs) == 104, "Hix2Ds41RmsNormFwhtRouterArgs size");
 #endif
 
 #endif /* HIX2_DEEPSEEK41_ABI_H */

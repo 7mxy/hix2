@@ -496,6 +496,349 @@ void hix2_ds41_mhc_gates_p1_m8(Hix2Ds41MhcGatesSplitArgs a) {
     ds41_mhc_p1_tile_impl<8u>(a);
 }
 
+__device__ __forceinline__ uint2 ds41_load_u2_slc(G_CPTR(uint2) __restrict__ p, uint32_t use_slc) {
+    if (use_slc != 0u) {
+        using v2u32 = uint32_t __attribute__((ext_vector_type(2)));
+        const v2u32 v = __builtin_nontemporal_load(reinterpret_cast<G_CPTR(v2u32)>(p));
+        return make_uint2(v[0], v[1]);
+    }
+    return *p;
+}
+
+// Single-pass res_va-read-once LDS-tiled FP32 GEMM for all 24 mHC projection rows + sq.
+// Grid: (1, n_chunks, ceil(m_tokens / 32)), Block: (256, 1, 1) -> BM=32 tokens/CTA, BK=32 floats.
+// Thread mapping: m_l = tid >> 3 (0..31), r_grp = tid & 7 (0..7) owning rows {r_grp, r_grp+8, r_grp+16}.
+// Zero wasted lanes, res_va loaded strictly 1x per chunk (12x cut vs p1_m8), fn reused 32x in LDS,
+// and sq accumulated in store_lds (after k4=0..7 completes) so both global loads overlap the FMA loop.
+// `a.pad0 & 1u`: stream res_va with SLC/DLC when res_bytes exceeds LLC so fn stays pinned in L2/L3.
+// Writes exact part_va[m, n_chunks, 25] layout (drop-in compatible with hix2_ds41_mhc_gates_p2).
+#if defined(HIX2_RDNA3)
+extern "C" __global__ __launch_bounds__(256)
+#else
+extern "C" __global__ __launch_bounds__(256) __attribute__((amdgpu_waves_per_eu(12, 16)))
+#endif
+void hix2_ds41_mhc_gates_p1_gemm(Hix2Ds41MhcGatesSplitArgs a) {
+    const uint32_t ch = blockIdx.y;
+    const uint32_t m_base = blockIdx.z * 32u;
+    if (ch >= a.n_chunks || m_base >= a.m_tokens) return;
+
+    const uint32_t tid = threadIdx.x;
+    const uint32_t m_l = tid >> 3;    // 0..31 (4 tokens per Wave32)
+    const uint32_t r_grp = tid & 7u;  // 0..7  (8 threads per token, 3 fn rows/thread)
+    const uint32_t m_g = m_base + m_l;
+    const uint32_t dim4 = a.hidden * 4u;
+    const uint32_t use_slc_res = a.pad0 & 1u;
+
+    // 7,680 B total LDS (16w/SIMD on gfx1030):
+    // - sRes[32][9]: stride 36 words (4 mod 32) avoids 4-way bank conflicts across Wave32 tokens.
+    // - sFn[8][24]:  8 contiguous float4s across r_grp=0..7 hit all 32 banks exactly once.
+    __shared__ float4 sRes[32][9];
+    __shared__ float4 sFn[8][24];
+
+    G_CPTR(uint16_t) res16 = reinterpret_cast<G_CPTR(uint16_t)>(a.res_va) + static_cast<uint64_t>(m_g) * dim4;
+    G_CPTR(float) res32 = reinterpret_cast<G_CPTR(float)>(a.res_va) + static_cast<uint64_t>(m_g) * dim4;
+    G_CPTR(float) fn = reinterpret_cast<G_CPTR(float)>(a.fn_va);
+
+    const bool m_valid = (m_g < a.m_tokens);
+    const bool fn_loader = (tid < 192u);
+    const uint32_t f_r = tid >> 3;   // 0..23
+    const uint32_t f_k4 = tid & 7u;  // 0..7
+
+    float acc0 = 0.0f;
+    float acc1 = 0.0f;
+    float acc2 = 0.0f;
+    float sq_acc = 0.0f;
+
+    const bool res_aligned = (a.res_is_f32 != 0u)
+        ? ((a.res_va & 15ull) == 0ull)
+        : ((a.res_va & 7ull) == 0ull);
+    const bool vec4_ok = ((dim4 & 3u) == 0u) && ((a.fn_va & 15ull) == 0ull) && res_aligned;
+
+    if (vec4_ok) {
+        const uint32_t dim4_v = dim4 >> 2;
+        const uint32_t q = dim4_v / a.n_chunks;
+        const uint32_t rem = dim4_v % a.n_chunks;
+        const uint32_t cv_start = ch * q + ((ch < rem) ? ch : rem);
+        const uint32_t cv_end = cv_start + q + ((ch < rem) ? 1u : 0u);
+        G_CPTR(uint4) fn_v = reinterpret_cast<G_CPTR(uint4)>(fn) + static_cast<uint64_t>(f_r) * dim4_v;
+
+        // Raw uint4 prefetch: zero dependent ALU (no f16 unpack, no sq_acc FMA) before both global
+        // loads issue, so res32 and fn_v fully overlap the k4=0..7 FMA loop without vmcnt(0) stalls.
+        auto prefetch_step = [&](uint32_t cv0, uint4& rv_out, uint4& fv_out) __attribute__((always_inline)) {
+            const uint32_t cv_r = cv0 + r_grp;
+            if (m_valid && cv_r < cv_end) {
+                if (a.res_is_f32 != 0u) {
+                    rv_out = hix2_load_uint4_slc(
+                        reinterpret_cast<G_CPTR(uint4)>(res32) + cv_r, use_slc_res);
+                } else {
+                    const uint2 rp = ds41_load_u2_slc(
+                        reinterpret_cast<G_CPTR(uint2)>(res16) + cv_r, use_slc_res);
+                    rv_out = make_uint4(rp.x, rp.y, 0u, 0u);
+                }
+            } else {
+                rv_out = make_uint4(0u, 0u, 0u, 0u);
+            }
+            const uint32_t cv_f = cv0 + f_k4;
+            if (fn_loader && cv_f < cv_end) {
+                fv_out = fn_v[cv_f];
+            } else {
+                fv_out = make_uint4(0u, 0u, 0u, 0u);
+            }
+        };
+
+        auto store_lds = [&](const uint4& rv_in, const uint4& fv_in) __attribute__((always_inline)) {
+            float4 rv_f;
+            if (a.res_is_f32 != 0u) {
+                rv_f = make_float4(
+                    __uint_as_float(rv_in.x), __uint_as_float(rv_in.y),
+                    __uint_as_float(rv_in.z), __uint_as_float(rv_in.w));
+            } else {
+                float v0, v1, v2, v3;
+                hix2_unpack_h2_word(rv_in.x, v0, v1);
+                hix2_unpack_h2_word(rv_in.y, v2, v3);
+                rv_f = make_float4(v0, v1, v2, v3);
+            }
+            sRes[m_l][r_grp] = rv_f;
+            if (fn_loader) {
+                sFn[f_k4][f_r] = make_float4(
+                    __uint_as_float(fv_in.x), __uint_as_float(fv_in.y),
+                    __uint_as_float(fv_in.z), __uint_as_float(fv_in.w));
+            }
+            sq_acc = fmaf(rv_f.x, rv_f.x,
+                     fmaf(rv_f.y, rv_f.y,
+                     fmaf(rv_f.z, rv_f.z,
+                     fmaf(rv_f.w, rv_f.w, sq_acc))));
+        };
+
+        if (cv_start < cv_end) {
+            uint4 rv_pref, fv_pref;
+            prefetch_step(cv_start, rv_pref, fv_pref);
+            store_lds(rv_pref, fv_pref);
+            __syncthreads();
+
+            for (uint32_t cv0 = cv_start; cv0 < cv_end; cv0 += 8u) {
+                const bool has_next = (cv0 + 8u < cv_end);
+                if (has_next) {
+                    prefetch_step(cv0 + 8u, rv_pref, fv_pref);
+                }
+                #pragma unroll 2
+                for (int k4 = 0; k4 < 8; ++k4) {
+                    const float4 xv = sRes[m_l][k4];
+                    const float4 f0 = sFn[k4][r_grp];
+                    const float4 f1 = sFn[k4][r_grp + 8u];
+                    const float4 f2 = sFn[k4][r_grp + 16u];
+                    acc0 = fmaf(xv.x, f0.x, fmaf(xv.y, f0.y, fmaf(xv.z, f0.z, fmaf(xv.w, f0.w, acc0))));
+                    acc1 = fmaf(xv.x, f1.x, fmaf(xv.y, f1.y, fmaf(xv.z, f1.z, fmaf(xv.w, f1.w, acc1))));
+                    acc2 = fmaf(xv.x, f2.x, fmaf(xv.y, f2.y, fmaf(xv.z, f2.z, fmaf(xv.w, f2.w, acc2))));
+                }
+                if (has_next) {
+                    __syncthreads();
+                    store_lds(rv_pref, fv_pref);
+                    __syncthreads();
+                }
+            }
+        }
+    } else {
+        const uint32_t q = dim4 / a.n_chunks;
+        const uint32_t rem = dim4 % a.n_chunks;
+        const uint32_t c_start = ch * q + ((ch < rem) ? ch : rem);
+        const uint32_t c_end = c_start + q + ((ch < rem) ? 1u : 0u);
+        for (uint32_t c0 = c_start; c0 < c_end; c0 += 32u) {
+            const uint32_t cr = c0 + r_grp * 4u;
+            float rv[4] = { 0.0f, 0.0f, 0.0f, 0.0f };
+            if (m_valid) {
+                #pragma unroll
+                for (uint32_t j = 0u; j < 4u; ++j) {
+                    const uint32_t cc = cr + j;
+                    if (cc < c_end) {
+                        const float v = (a.res_is_f32 != 0u) ? res32[cc] : hix2_h_bits2f(res16[cc]);
+                        rv[j] = v;
+                        sq_acc = fmaf(v, v, sq_acc);
+                    }
+                }
+            }
+            sRes[m_l][r_grp] = make_float4(rv[0], rv[1], rv[2], rv[3]);
+            if (fn_loader) {
+                const uint32_t cf = c0 + f_k4 * 4u;
+                float fv[4] = { 0.0f, 0.0f, 0.0f, 0.0f };
+                G_CPTR(float) frow = fn + static_cast<uint64_t>(f_r) * dim4;
+                #pragma unroll
+                for (uint32_t j = 0u; j < 4u; ++j) {
+                    const uint32_t cc = cf + j;
+                    if (cc < c_end) fv[j] = frow[cc];
+                }
+                sFn[f_k4][f_r] = make_float4(fv[0], fv[1], fv[2], fv[3]);
+            }
+            __syncthreads();
+            #pragma unroll 2
+            for (int k4 = 0; k4 < 8; ++k4) {
+                const float4 xv = sRes[m_l][k4];
+                const float4 f0 = sFn[k4][r_grp];
+                const float4 f1 = sFn[k4][r_grp + 8u];
+                const float4 f2 = sFn[k4][r_grp + 16u];
+                acc0 = fmaf(xv.x, f0.x, fmaf(xv.y, f0.y, fmaf(xv.z, f0.z, fmaf(xv.w, f0.w, acc0))));
+                acc1 = fmaf(xv.x, f1.x, fmaf(xv.y, f1.y, fmaf(xv.z, f1.z, fmaf(xv.w, f1.w, acc1))));
+                acc2 = fmaf(xv.x, f2.x, fmaf(xv.y, f2.y, fmaf(xv.z, f2.z, fmaf(xv.w, f2.w, acc2))));
+            }
+            __syncthreads();
+        }
+    }
+
+    // Reduce sq_acc across the 8 lanes belonging to token m_l (zero LDS, zero barriers).
+    sq_acc += hix2_shfl_xor_f32<1>(sq_acc);
+    sq_acc += hix2_shfl_xor_f32<2>(sq_acc);
+    sq_acc += hix2_shfl_xor_f32<4>(sq_acc);
+
+    if (m_valid) {
+        G_PTR(float) dst = reinterpret_cast<G_PTR(float)>(a.part_va) +
+                           (static_cast<uint64_t>(m_g) * a.n_chunks + ch) * 25u;
+        dst[r_grp] = acc0;
+        dst[r_grp + 8u] = acc1;
+        dst[r_grp + 16u] = acc2;
+        if (r_grp == 0u) dst[24u] = sq_acc;
+    }
+}
+
+// Single-pass fused mHC gate projection partial (p1) + pre_mix: partitions `n_chunks` along
+// `hidden` (instead of `4*hidden`) so each CTA reads all 4 residual streams `[m, 0..3, d]`
+// exactly once, producing both `part_va[m, ch, 0..24]` (compatible with `hix2_ds41_mhc_gates_p2`)
+// and `out_va[m, d]`. Eliminates the separate `mhc_pre_mix` kernel and halves `res_va` HBM reads.
+extern "C" __global__ __launch_bounds__(128)
+void hix2_ds41_mhc_gates_p1_pre_mix(Hix2Ds41MhcGatesPreMixArgs a) {
+    const uint32_t m = blockIdx.x;
+    const uint32_t ch = blockIdx.y;
+    if (m >= a.m_tokens || ch >= a.n_chunks) return;
+
+    const uint32_t tid = threadIdx.x;
+    const uint32_t lane = tid & 31u;
+    const uint32_t wave = tid >> 5;
+    const uint32_t h = a.hidden;
+    const uint32_t dim4 = h * 4u;
+    const bool res_f32 = (a.io_flags & 1u) != 0u;
+    const bool out_f32 = (a.io_flags & 2u) != 0u;
+    const bool use_prev = (a.has_prev != 0u) && (a.prev_gates_va != 0ull);
+
+    G_CPTR(uint16_t) res16 = reinterpret_cast<G_CPTR(uint16_t)>(a.res_va) + static_cast<uint64_t>(m) * dim4;
+    G_CPTR(float) res32 = reinterpret_cast<G_CPTR(float)>(a.res_va) + static_cast<uint64_t>(m) * dim4;
+    G_CPTR(float) fn = reinterpret_cast<G_CPTR(float)>(a.fn_va);
+    G_CPTR(float) prev_g = use_prev
+        ? (reinterpret_cast<G_CPTR(float)>(a.prev_gates_va) + static_cast<uint64_t>(m) * 24u)
+        : nullptr;
+    G_PTR(uint16_t) out16 = reinterpret_cast<G_PTR(uint16_t)>(a.out_va) + static_cast<uint64_t>(m) * h;
+    G_PTR(float) out32 = reinterpret_cast<G_PTR(float)>(a.out_va) + static_cast<uint64_t>(m) * h;
+
+    __shared__ float s_red[4][25];
+    float sq = 0.0f;
+    float p[24];
+    #pragma unroll
+    for (int i = 0; i < 24; ++i) p[i] = 0.0f;
+
+    const bool res_aligned = res_f32 ? ((a.res_va & 15ull) == 0ull) : ((a.res_va & 7ull) == 0ull);
+    const bool out_aligned = out_f32 ? ((a.out_va & 15ull) == 0ull) : ((a.out_va & 7ull) == 0ull);
+    const bool vec4_ok = ((h & 3u) == 0u) && ((a.fn_va & 15ull) == 0ull) && res_aligned && out_aligned;
+
+    if (vec4_ok) {
+        const uint32_t h_v = h >> 2;
+        const uint32_t dim4_v = dim4 >> 2;
+        const uint32_t q = h_v / a.n_chunks;
+        const uint32_t rem = h_v % a.n_chunks;
+        const uint32_t dv0 = ch * q + ((ch < rem) ? ch : rem);
+        const uint32_t dv1 = dv0 + q + ((ch < rem) ? 1u : 0u);
+        const uint32_t use_slc_fn = (a.m_tokens <= 1u) ? 1u : 0u;
+
+        for (uint32_t dv = dv0 + tid; dv < dv1; dv += 128u) {
+            float mix0 = 0.0f, mix1 = 0.0f, mix2 = 0.0f, mix3 = 0.0f;
+            #pragma nounroll
+            for (uint32_t s = 0u; s < 4u; ++s) {
+                const uint32_t cv = s * h_v + dv;
+                float v0, v1, v2, v3;
+                if (res_f32) {
+                    const uint4 rv = *reinterpret_cast<G_CPTR(uint4)>(res32 + static_cast<uint64_t>(cv) * 4u);
+                    v0 = __uint_as_float(rv.x);
+                    v1 = __uint_as_float(rv.y);
+                    v2 = __uint_as_float(rv.z);
+                    v3 = __uint_as_float(rv.w);
+                } else {
+                    const uint2 rp = *reinterpret_cast<G_CPTR(uint2)>(res16 + static_cast<uint64_t>(cv) * 4u);
+                    hix2_unpack_h2_word(rp.x, v0, v1);
+                    hix2_unpack_h2_word(rp.y, v2, v3);
+                }
+                sq = fmaf(v0, v0, fmaf(v1, v1, fmaf(v2, v2, fmaf(v3, v3, sq))));
+                const float gs = use_prev ? prev_g[s] : ((s == 0u) ? 1.0f : 0.0f);
+                mix0 = fmaf(gs, v0, mix0);
+                mix1 = fmaf(gs, v1, mix1);
+                mix2 = fmaf(gs, v2, mix2);
+                mix3 = fmaf(gs, v3, mix3);
+
+                G_CPTR(uint4) fn_p = reinterpret_cast<G_CPTR(uint4)>(fn + static_cast<uint64_t>(cv) * 4u);
+                #pragma unroll
+                for (int grp = 0; grp < 12; ++grp) {
+                    uint4 fv[2];
+                    #pragma unroll
+                    for (int j = 0; j < 2; ++j) {
+                        fv[j] = hix2_load_uint4_slc(fn_p, use_slc_fn);
+                        fn_p += dim4_v;
+                    }
+                    #pragma unroll
+                    for (int j = 0; j < 2; ++j) {
+                        const int r = grp * 2 + j;
+                        p[r] = fmaf(v0, __uint_as_float(fv[j].x),
+                               fmaf(v1, __uint_as_float(fv[j].y),
+                               fmaf(v2, __uint_as_float(fv[j].z),
+                               fmaf(v3, __uint_as_float(fv[j].w), p[r]))));
+                        asm volatile("" : "+v"(p[r]));
+                    }
+                }
+            }
+            if (out_f32) {
+                reinterpret_cast<G_PTR(float4)>(out32)[dv] = make_float4(mix0, mix1, mix2, mix3);
+            } else {
+                reinterpret_cast<G_PTR(uint2)>(out16)[dv] = make_uint2(
+                    hix2_pack_h2_bits(mix0, mix1),
+                    hix2_pack_h2_bits(mix2, mix3));
+            }
+        }
+    } else {
+        const uint32_t q = h / a.n_chunks;
+        const uint32_t rem = h % a.n_chunks;
+        const uint32_t d0 = ch * q + ((ch < rem) ? ch : rem);
+        const uint32_t d1 = d0 + q + ((ch < rem) ? 1u : 0u);
+        for (uint32_t d = d0 + tid; d < d1; d += 128u) {
+            float mix = 0.0f;
+            #pragma nounroll
+            for (uint32_t s = 0u; s < 4u; ++s) {
+                const uint32_t c = s * h + d;
+                const float v = res_f32 ? res32[c] : hix2_h_bits2f(res16[c]);
+                sq = fmaf(v, v, sq);
+                const float gs = use_prev ? prev_g[s] : ((s == 0u) ? 1.0f : 0.0f);
+                mix = fmaf(gs, v, mix);
+                G_CPTR(float) fn_p = fn + c;
+                #pragma unroll
+                for (int r = 0; r < 24; ++r) {
+                    p[r] = fmaf(v, *fn_p, p[r]);
+                    fn_p += dim4;
+                }
+            }
+            if (out_f32) out32[d] = mix;
+            else out16[d] = hix2_f2h_bits(mix);
+        }
+    }
+
+    sq = hix2_wave_sum_f32(sq);
+    if (lane == 0u) s_red[wave][24] = sq;
+    #pragma unroll
+    for (int r = 0; r < 24; ++r) {
+        const float s = hix2_wave_sum_f32(p[r]);
+        if (lane == 0u) s_red[wave][r] = s;
+    }
+    __syncthreads();
+
+    if (tid < 25u) {
+        const float tot = (s_red[0][tid] + s_red[1][tid]) + (s_red[2][tid] + s_red[3][tid]);
+        reinterpret_cast<G_PTR(float)>(a.part_va)[(static_cast<uint64_t>(m) * a.n_chunks + ch) * 25u + tid] = tot;
+    }
+}
+
 extern "C" __global__ __launch_bounds__(32)
 void hix2_ds41_mhc_gates_p2(Hix2Ds41MhcGatesSplitArgs a) {
     const uint32_t m = blockIdx.x;

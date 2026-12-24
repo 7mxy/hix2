@@ -211,6 +211,8 @@ __device__ __forceinline__ void v6_gemm_a8_loop_rdna3(
     }
 
     const int a_iters = (ci_count * kBK_KT + 127) >> 7;
+    const uint32_t x_stride_k16 = (hix2_readfirst_u32(args.out_f32) >> HIX2_V5_GEMM_X_STRIDE_K16_SHIFT) & HIX2_V5_GEMM_X_STRIDE_K16_MASK;
+    const int x_row_stride = (x_stride_k16 != 0u) ? static_cast<int>(x_stride_k16 << 4) : k;
     G_CPTR(int8_t) x_i8 = reinterpret_cast<G_CPTR(int8_t)>(args.x_i8_va);
 
     auto load_buf = [&](int kt_base, int buf_idx) __attribute__((always_inline)) {
@@ -223,7 +225,7 @@ __device__ __forceinline__ void v6_gemm_a8_loop_rdna3(
                 uint4 v = make_uint4(0u, 0u, 0u, 0u);
                 if (xrow >= 0 && (kt_base + ch) < kt_end) {
                     v = *reinterpret_cast<G_CPTR(uint4)>(
-                        x_i8 + static_cast<int64_t>(xrow) * k + (kt_base + ch) * 16);
+                        x_i8 + static_cast<int64_t>(xrow) * x_row_stride + (kt_base + ch) * 16);
                 }
                 *reinterpret_cast<uint4*>(&lds_a[buf_idx][mr][ch * 4]) = v;
             }
@@ -806,6 +808,8 @@ __device__ __forceinline__ void v6_gemm_a8_loop(
     struct SoaTagF { char x[1]; };
     const int nrg = (ci_count + kRowsPerTw - 1) / kRowsPerTw;
     const int a_iters = (nrg * kRowsPerTw * 8 + kNT - 1) / kNT;
+    const uint32_t x_stride_k16 = (hix2_readfirst_u32(args.out_f32) >> HIX2_V5_GEMM_X_STRIDE_K16_SHIFT) & HIX2_V5_GEMM_X_STRIDE_K16_MASK;
+    const int x_row_stride = (x_stride_k16 != 0u) ? static_cast<int>(x_stride_k16 << 4) : k;
     G_CPTR(int8_t) x_i8 = reinterpret_cast<G_CPTR(int8_t)>(args.x_i8_va);
     G_CPTR(uint32_t) codes = reinterpret_cast<G_CPTR(uint32_t)>(desc->codes_va);
     G_CPTR(uint32_t) tile_off = is_soa ? nullptr : reinterpret_cast<G_CPTR(uint32_t)>(desc->tile_off_va);
@@ -848,7 +852,7 @@ __device__ __forceinline__ void v6_gemm_a8_loop(
                     uint4 v = make_uint4(0u, 0u, 0u, 0u);
                     if (xrow >= 0 && (kt_base + ch) < kt_end) {
                         v = *reinterpret_cast<G_CPTR(uint4)>(
-                            x_i8 + static_cast<int64_t>(xrow) * k + (kt_base + ch) * 16);
+                            x_i8 + static_cast<int64_t>(xrow) * x_row_stride + (kt_base + ch) * 16);
                     }
                     *reinterpret_cast<uint4*>(&lds_a[mr][ch * 4]) = v;
                 }
@@ -1534,8 +1538,10 @@ __device__ __forceinline__ void v6_gemm_a8_bm64_bn128_impl(Hix2V5GemmA8Args args
     const int32_t safe_xrow = static_cast<int32_t>(hix2_readfirst_u32(static_cast<uint32_t>(sh_xrow[0])));
     const int32_t atk_raw = sh_xrow[static_cast<uint32_t>(wave * 8) + (lane >> 2)];
     const int32_t atk = (atk_raw >= 0) ? atk_raw : safe_xrow;
+    const uint32_t x_stride_k16 = (hix2_readfirst_u32(args.out_f32) >> HIX2_V5_GEMM_X_STRIDE_K16_SHIFT) & HIX2_V5_GEMM_X_STRIDE_K16_MASK;
+    const int x_row_stride = (x_stride_k16 != 0u) ? static_cast<int>(x_stride_k16 << 4) : k;
     G_CPTR(int8_t) __restrict__ a_row_ptr = (atk >= 0)
-        ? (reinterpret_cast<G_CPTR(int8_t) __restrict__>(args.x_i8_va) + static_cast<int64_t>(atk) * k)
+        ? (reinterpret_cast<G_CPTR(int8_t) __restrict__>(args.x_i8_va) + static_cast<int64_t>(atk) * x_row_stride)
         : nullptr;
     if (tid == 0) sh_all_a = (safe_xrow >= 0) ? 1u : 0u;
     if constexpr (IS_ANY_SOA) v6_lds_barrier();
@@ -3074,8 +3080,10 @@ __device__ __forceinline__ void v6_gemm_a8_bm32_bn128_impl(Hix2V5GemmA8Args args
 
     const int32_t atk = sh_xrow[static_cast<uint32_t>(wave * 8) + (lane >> 2)];
     const bool cta_all_a = ((k & 3) == 0);
+    const uint32_t x_stride_k16 = (hix2_readfirst_u32(args.out_f32) >> HIX2_V5_GEMM_X_STRIDE_K16_SHIFT) & HIX2_V5_GEMM_X_STRIDE_K16_MASK;
+    const size_t x_row_stride = (x_stride_k16 != 0u) ? static_cast<size_t>(x_stride_k16 << 4) : static_cast<size_t>(k);
     G_CPTR(int8_t) __restrict__ x_i8 = reinterpret_cast<G_CPTR(int8_t) __restrict__>(args.x_i8_va);
-    const size_t atk_byte_off = (atk >= 0) ? (static_cast<size_t>(atk) * static_cast<size_t>(k)) : 0ull;
+    const size_t atk_byte_off = (atk >= 0) ? (static_cast<size_t>(atk) * x_row_stride) : 0ull;
 
     union {
         int32_t i[8][4];
@@ -4295,7 +4303,8 @@ __device__ __forceinline__ void v6_gemv_a8_multi_dot_soa_fast(
     uint64_t x_i8_va,
     bool is_cid9,
     V6MultiRowVal& mv,
-    uint32_t use_slc = 0u) {
+    uint32_t use_slc = 0u,
+    uint32_t x_row_stride_in = 0u) {
     constexpr bool kAllowPf = ALLOW_PREFETCH && (hix2_kir::kTargetArch.l3_infinity_cache_mb > 0);
     const uint32_t raw_hint = hix2_readfirst_u32(use_slc);
     // Grouped MoE suppresses SLC (bit 0) while preserving DLC (bit 3) and optional prefetch (bit 2).
@@ -4311,6 +4320,7 @@ __device__ __forceinline__ void v6_gemv_a8_multi_dot_soa_fast(
     const int tiles_per_blk = has_bs ? static_cast<int>(desc->blk_k / HIX2_HI2V6_TILE_W) : 0;
     const uint32_t n_bk_u = has_bs ? hix2_readfirst_u32(n_kt_u / static_cast<uint32_t>(tiles_per_blk)) : 0u;
     const uint32_t k_cols = IS_GROUPED ? hix2_readfirst_u32(desc->k_cols) : desc->k_cols;
+    const uint32_t x_row_stride = (x_row_stride_in != 0u) ? x_row_stride_in : k_cols;
     auto get_xrow = [&](uint32_t m) __attribute__((always_inline)) -> uint32_t {
         if constexpr (IS_GROUPED) {
             return hix2_readfirst_u32((((m < 4u) ? xr_lo : xr_hi) >> ((m & 3u) * 8u)) & 0xFFu);
@@ -4319,13 +4329,13 @@ __device__ __forceinline__ void v6_gemv_a8_multi_dot_soa_fast(
         }
     };
     G_CPTR(int8_t) x_i8_root = reinterpret_cast<G_CPTR(int8_t)>(x_i8_va);
-    G_CPTR(int8_t) x_i8_base = IS_GROUPED ? x_i8_root : (x_i8_root + static_cast<uint64_t>(hix2_readfirst_u32(m_base)) * k_cols);
+    G_CPTR(int8_t) x_i8_base = IS_GROUPED ? x_i8_root : (x_i8_root + static_cast<uint64_t>(hix2_readfirst_u32(m_base)) * x_row_stride);
     auto load_x_u4 = [&](uint32_t m, uint32_t x0_off) __attribute__((always_inline)) -> uint4 {
         if constexpr (IS_GROUPED) {
-            G_CPTR(int8_t) x_row = x_i8_root + static_cast<uint64_t>(get_xrow(m)) * k_cols;
+            G_CPTR(int8_t) x_row = x_i8_root + static_cast<uint64_t>(get_xrow(m)) * x_row_stride;
             return *reinterpret_cast<G_CPTR(uint4)>(x_row + x0_off);
         } else {
-            return *reinterpret_cast<G_CPTR(uint4)>(x_i8_base + (static_cast<uint64_t>(m) * k_cols + x0_off));
+            return *reinterpret_cast<G_CPTR(uint4)>(x_i8_base + (static_cast<uint64_t>(m) * x_row_stride + x0_off));
         }
     };
 
@@ -4605,7 +4615,8 @@ __device__ __forceinline__ void v6_gemv_a8_multi_dot(
     uint32_t xr_hi,
     uint64_t x_i8_va,
     V6MultiRowVal& mv,
-    uint32_t use_slc = 0u) {
+    uint32_t use_slc = 0u,
+    uint32_t x_row_stride_in = 0u) {
     const uint32_t raw_hint = hix2_readfirst_u32(use_slc);
     // Grouped MoE suppresses SLC (bit 0) but preserves DLC-only MALL bypass (bit 3).
     const uint32_t use_slc_s = IS_GROUPED ? (raw_hint & HIX2_V5_DLC_BYPASS_BIT) : raw_hint;
@@ -4617,6 +4628,7 @@ __device__ __forceinline__ void v6_gemv_a8_multi_dot(
     const int tiles_per_blk = has_bs ? static_cast<int>(desc->blk_k / HIX2_HI2V6_TILE_W) : 0;
     const int n_blk_k = has_bs ? (n_kt / tiles_per_blk) : 0;
     const uint32_t k_cols = IS_GROUPED ? hix2_readfirst_u32(desc->k_cols) : desc->k_cols;
+    const uint32_t x_row_stride = (x_row_stride_in != 0u) ? x_row_stride_in : k_cols;
     auto get_xrow = [&](uint32_t m) __attribute__((always_inline)) -> uint32_t {
         if constexpr (IS_GROUPED) {
             return hix2_readfirst_u32((((m < 4u) ? xr_lo : xr_hi) >> ((m & 3u) * 8u)) & 0xFFu);
@@ -4625,13 +4637,13 @@ __device__ __forceinline__ void v6_gemv_a8_multi_dot(
         }
     };
     G_CPTR(int8_t) x_i8_root = reinterpret_cast<G_CPTR(int8_t)>(x_i8_va);
-    G_CPTR(int8_t) x_i8_base = IS_GROUPED ? x_i8_root : (x_i8_root + static_cast<uint64_t>(hix2_readfirst_u32(m_base)) * k_cols);
+    G_CPTR(int8_t) x_i8_base = IS_GROUPED ? x_i8_root : (x_i8_root + static_cast<uint64_t>(hix2_readfirst_u32(m_base)) * x_row_stride);
     auto load_x_u4 = [&](uint32_t m, uint32_t x0_off) __attribute__((always_inline)) -> uint4 {
         if constexpr (IS_GROUPED) {
-            G_CPTR(int8_t) x_row = x_i8_root + static_cast<uint64_t>(get_xrow(m)) * k_cols;
+            G_CPTR(int8_t) x_row = x_i8_root + static_cast<uint64_t>(get_xrow(m)) * x_row_stride;
             return *reinterpret_cast<G_CPTR(uint4)>(x_row + x0_off);
         } else {
-            return *reinterpret_cast<G_CPTR(uint4)>(x_i8_base + (static_cast<uint64_t>(m) * k_cols + x0_off));
+            return *reinterpret_cast<G_CPTR(uint4)>(x_i8_base + (static_cast<uint64_t>(m) * x_row_stride + x0_off));
         }
     };
 
@@ -4806,6 +4818,8 @@ __device__ __forceinline__ void v6_gemv_a8_multi_coop_non_soa(
         }
     }
     const uint32_t k_cols = hix2_readfirst_u32(desc->k_cols);
+    const uint32_t x_stride_k16 = (hix2_readfirst_u32(out_f32) >> HIX2_V5_GEMM_X_STRIDE_K16_SHIFT) & HIX2_V5_GEMM_X_STRIDE_K16_MASK;
+    const uint32_t x_row_stride = (x_stride_k16 != 0u) ? (x_stride_k16 << 4) : k_cols;
     const int n_kt = static_cast<int>(k_cols / HIX2_HI2V6_TILE_W);
     const uint32_t desc_flags = hix2_readfirst_u32(desc->flags);
     const bool has_cb3 = (desc_flags & HIX2_HI2V6_FLAG_HAS_CB3) != 0u;
@@ -4869,10 +4883,10 @@ __device__ __forceinline__ void v6_gemv_a8_multi_coop_non_soa(
             ptok1 = (i1 * 410u) >> 16; pt1 = i1 - ptok1 * 160u;
             ptok2 = (i2 * 410u) >> 16; pt2 = i2 - ptok2 * 160u;
             ptok3 = (i3 * 410u) >> 16; pt3 = i3 - ptok3 * 160u;
-            if (pv0) px0 = *reinterpret_cast<G_CPTR(uint4)>(x_i8_base + static_cast<uint64_t>(m_base + ptok0) * k_cols + static_cast<uint64_t>(pt0) * 16ull);
-            if (pv1) px1 = *reinterpret_cast<G_CPTR(uint4)>(x_i8_base + static_cast<uint64_t>(m_base + ptok1) * k_cols + static_cast<uint64_t>(pt1) * 16ull);
-            if (pv2) px2 = *reinterpret_cast<G_CPTR(uint4)>(x_i8_base + static_cast<uint64_t>(m_base + ptok2) * k_cols + static_cast<uint64_t>(pt2) * 16ull);
-            if (pv3) px3 = *reinterpret_cast<G_CPTR(uint4)>(x_i8_base + static_cast<uint64_t>(m_base + ptok3) * k_cols + static_cast<uint64_t>(pt3) * 16ull);
+            if (pv0) px0 = *reinterpret_cast<G_CPTR(uint4)>(x_i8_base + static_cast<uint64_t>(m_base + ptok0) * x_row_stride + static_cast<uint64_t>(pt0) * 16ull);
+            if (pv1) px1 = *reinterpret_cast<G_CPTR(uint4)>(x_i8_base + static_cast<uint64_t>(m_base + ptok1) * x_row_stride + static_cast<uint64_t>(pt1) * 16ull);
+            if (pv2) px2 = *reinterpret_cast<G_CPTR(uint4)>(x_i8_base + static_cast<uint64_t>(m_base + ptok2) * x_row_stride + static_cast<uint64_t>(pt2) * 16ull);
+            if (pv3) px3 = *reinterpret_cast<G_CPTR(uint4)>(x_i8_base + static_cast<uint64_t>(m_base + ptok3) * x_row_stride + static_cast<uint64_t>(pt3) * 16ull);
             x_preloaded = true;
         }
     }
@@ -4921,7 +4935,7 @@ __device__ __forceinline__ void v6_gemv_a8_multi_coop_non_soa(
                     const uint32_t tok = idx / u_ct;
                     const uint32_t t_loc = idx - tok * u_ct;
                     const uint4 xv = *reinterpret_cast<G_CPTR(uint4)>(
-                        x_i8_base + static_cast<uint64_t>(m_base + tok) * k_cols + static_cast<uint64_t>(kt_chunk + static_cast<int>(t_loc)) * 16ull);
+                        x_i8_base + static_cast<uint64_t>(m_base + tok) * x_row_stride + static_cast<uint64_t>(kt_chunk + static_cast<int>(t_loc)) * 16ull);
                     *reinterpret_cast<uint4*>(&s_buf.x_u32[tok][t_loc * 4u]) = xv;
                 }
             }
@@ -4938,11 +4952,11 @@ __device__ __forceinline__ void v6_gemv_a8_multi_coop_non_soa(
                 const bool v1 = (idx1 < total_x) && (static_cast<int>(t1) < chunk_tiles);
                 if (v0) {
                     xv0 = *reinterpret_cast<G_CPTR(uint4)>(
-                        x_i8_base + static_cast<uint64_t>(get_xrow(tok0)) * k_cols + static_cast<uint64_t>(kt_chunk + static_cast<int>(t0)) * 16ull);
+                        x_i8_base + static_cast<uint64_t>(get_xrow(tok0)) * x_row_stride + static_cast<uint64_t>(kt_chunk + static_cast<int>(t0)) * 16ull);
                 }
                 if (v1) {
                     xv1 = *reinterpret_cast<G_CPTR(uint4)>(
-                        x_i8_base + static_cast<uint64_t>(get_xrow(tok1)) * k_cols + static_cast<uint64_t>(kt_chunk + static_cast<int>(t1)) * 16ull);
+                        x_i8_base + static_cast<uint64_t>(get_xrow(tok1)) * x_row_stride + static_cast<uint64_t>(kt_chunk + static_cast<int>(t1)) * 16ull);
                 }
                 if (v0) *reinterpret_cast<uint4*>(&s_buf.x_u32[tok0][t0 * 4u]) = xv0;
                 if (v1) *reinterpret_cast<uint4*>(&s_buf.x_u32[tok1][t1 * 4u]) = xv1;
@@ -4953,7 +4967,7 @@ __device__ __forceinline__ void v6_gemv_a8_multi_coop_non_soa(
                     if (static_cast<int>(t_loc) < chunk_tiles) {
                         const uint32_t xr = get_xrow(tok);
                         const uint4 xv = *reinterpret_cast<G_CPTR(uint4)>(
-                            x_i8_base + static_cast<uint64_t>(xr) * k_cols + static_cast<uint64_t>(kt_chunk + static_cast<int>(t_loc)) * 16ull);
+                            x_i8_base + static_cast<uint64_t>(xr) * x_row_stride + static_cast<uint64_t>(kt_chunk + static_cast<int>(t_loc)) * 16ull);
                         *reinterpret_cast<uint4*>(&s_buf.x_u32[tok][t_loc * 4u]) = xv;
                     }
                 }
@@ -5365,7 +5379,7 @@ __device__ __forceinline__ void v6_gemv_a8_multi_coop_non_soa(
             const uint32_t op = get_op_ep(m);
             const float val = sum * (xs_m * sc_rb);
             const uint64_t dst_idx = static_cast<uint64_t>(op) * ep_out_stride + row;
-            if (ep_out_f32 != 0u) {
+            if ((ep_out_f32 & HIX2_V5_GEMM_OUT_F32_BIT) != 0u) {
                 reinterpret_cast<G_PTR(float)>(ep_out_va)[dst_idx] = val;
             } else {
                 reinterpret_cast<G_PTR(uint16_t)>(ep_out_va)[dst_idx] = hix2_f2h_bits(val);
@@ -5389,7 +5403,8 @@ __device__ __forceinline__ void v6_gemv_a8_multi_dot_soa_cid(
     uint32_t xr_hi,
     uint64_t x_i8_va,
     V6MultiRowVal& mv,
-    uint32_t use_slc = 0u) {
+    uint32_t use_slc = 0u,
+    uint32_t x_row_stride_in = 0u) {
     static_assert(CID == 18 || CID == 2 || CID == 5 || CID == 6, "unsupported fast SoA cid");
     constexpr uint32_t kNWords = (CID == 18) ? 30u : ((CID == 6) ? 24u : ((CID == 5) ? 22u : 20u));
     constexpr bool kAllowPf = ALLOW_PREFETCH && (hix2_kir::kTargetArch.l3_infinity_cache_mb > 0);
@@ -5399,6 +5414,7 @@ __device__ __forceinline__ void v6_gemv_a8_multi_dot_soa_cid(
     const uint32_t m_cnt_u = hix2_readfirst_u32(m_cnt);
     const uint32_t n_kt_u = hix2_readfirst_u32(desc->k_cols / HIX2_HI2V6_TILE_W);
     const uint32_t k_cols_u = n_kt_u * 16u;
+    const uint32_t x_row_stride_u = (x_row_stride_in != 0u) ? x_row_stride_in : k_cols_u;
     G_CPTR(uint16_t) blk_scale = (desc->blk_scale_va != 0ull) ? reinterpret_cast<G_CPTR(uint16_t)>(desc->blk_scale_va) : nullptr;
     const bool has_bs = (blk_scale != nullptr);
     const bool single_blk = has_bs && (desc->blk_k == desc->k_cols);
@@ -5423,9 +5439,9 @@ __device__ __forceinline__ void v6_gemv_a8_multi_dot_soa_cid(
     auto get_xoff = [&](uint32_t m) __attribute__((always_inline)) -> uint32_t {
         if constexpr (IS_GROUPED) {
             const uint32_t xr = (((m < 4u) ? xr_lo : xr_hi) >> ((m & 3u) * 8u)) & 0xFFu;
-            return (xr * k_cols_u) >> 2;
+            return (xr * x_row_stride_u) >> 2;
         } else {
-            return ((m_base + m) * k_cols_u) >> 2;
+            return ((m_base + m) * x_row_stride_u) >> 2;
         }
     };
 
@@ -5717,18 +5733,20 @@ __device__ __forceinline__ void v6_gemv_a8_multi_soa_exec(
     const uint32_t raw_slc = hix2_readfirst_u32(use_slc);
     const uint32_t slc_only = raw_slc & (HIX2_V5_USE_SLC_BIT | HIX2_V5_DLC_BYPASS_BIT | (kAllowPrefetch ? HIX2_V5_KIR_PREFETCH_BIT : 0u));
     const bool allow_cid18 = ((raw_slc & HIX2_V5_DISABLE_CID18_BIT) == 0u);
+    const uint32_t x_stride_k16 = (hix2_readfirst_u32(out_f32) >> HIX2_V5_GEMM_X_STRIDE_K16_SHIFT) & HIX2_V5_GEMM_X_STRIDE_K16_MASK;
+    const uint32_t x_row_stride_in = x_stride_k16 << 4;
     if (ucid == 23u || ucid == 9u) {
-        v6_gemv_a8_multi_dot_soa_fast<MAX_M, IS_GROUPED, kAllowPrefetch>(desc, rt, wave, lane, m_cnt, m_base, xr_lo, xr_hi, x_i8_va, ucid == 9u, mv, slc_only);
+        v6_gemv_a8_multi_dot_soa_fast<MAX_M, IS_GROUPED, kAllowPrefetch>(desc, rt, wave, lane, m_cnt, m_base, xr_lo, xr_hi, x_i8_va, ucid == 9u, mv, slc_only, x_row_stride_in);
     } else if (allow_cid18 && ucid == 18u && has_cb3 == 0u) {
-        v6_gemv_a8_multi_dot_soa_cid<MAX_M, IS_GROUPED, 18, kAllowPrefetch>(desc, rt, wave, lane, m_cnt, m_base, xr_lo, xr_hi, x_i8_va, mv, slc_only);
+        v6_gemv_a8_multi_dot_soa_cid<MAX_M, IS_GROUPED, 18, kAllowPrefetch>(desc, rt, wave, lane, m_cnt, m_base, xr_lo, xr_hi, x_i8_va, mv, slc_only, x_row_stride_in);
     } else if (IS_GROUPED && ucid == 5u && has_cb3 == 0u) {
-        v6_gemv_a8_multi_dot_soa_cid<MAX_M, IS_GROUPED, 5, kAllowPrefetch>(desc, rt, wave, lane, m_cnt, m_base, xr_lo, xr_hi, x_i8_va, mv, slc_only);
+        v6_gemv_a8_multi_dot_soa_cid<MAX_M, IS_GROUPED, 5, kAllowPrefetch>(desc, rt, wave, lane, m_cnt, m_base, xr_lo, xr_hi, x_i8_va, mv, slc_only, x_row_stride_in);
     } else if (IS_GROUPED && ucid == 6u && has_cb3 == 0u) {
-        v6_gemv_a8_multi_dot_soa_cid<MAX_M, IS_GROUPED, 6, kAllowPrefetch>(desc, rt, wave, lane, m_cnt, m_base, xr_lo, xr_hi, x_i8_va, mv, slc_only);
+        v6_gemv_a8_multi_dot_soa_cid<MAX_M, IS_GROUPED, 6, kAllowPrefetch>(desc, rt, wave, lane, m_cnt, m_base, xr_lo, xr_hi, x_i8_va, mv, slc_only, x_row_stride_in);
     } else if (IS_GROUPED && ucid == 2u && has_cb3 == 0u) {
-        v6_gemv_a8_multi_dot_soa_cid<MAX_M, IS_GROUPED, 2, kAllowPrefetch>(desc, rt, wave, lane, m_cnt, m_base, xr_lo, xr_hi, x_i8_va, mv, slc_only);
+        v6_gemv_a8_multi_dot_soa_cid<MAX_M, IS_GROUPED, 2, kAllowPrefetch>(desc, rt, wave, lane, m_cnt, m_base, xr_lo, xr_hi, x_i8_va, mv, slc_only, x_row_stride_in);
     } else {
-        v6_gemv_a8_multi_dot<MAX_M, IS_GROUPED>(desc, rt, wave, lane, m_cnt, m_base, xr_lo, xr_hi, x_i8_va, mv, slc_only);
+        v6_gemv_a8_multi_dot<MAX_M, IS_GROUPED>(desc, rt, wave, lane, m_cnt, m_base, xr_lo, xr_hi, x_i8_va, mv, slc_only, x_row_stride_in);
     }
     v6_gemv_a8_multi_store<MAX_M, IS_GROUPED>(desc, rt, wave, lane, m_cnt, m_base, xr_lo, xr_hi, op_lo, op_hi, x_sc_va, out_va, out_stride, out_f32, mv);
 }
@@ -5847,9 +5865,10 @@ __device__ __forceinline__ void v6_gemv_a8_cid_soa_grouped_impl(Hix2V5GemvA8Grou
     const uint32_t xr_hi = (args.x_is_pid != 0u) ? op_hi : xr_hi_raw;
     const uint32_t use_slc = hix2_readfirst_u32(args.use_slc);
 
+    const uint32_t x_stride_k16 = (hix2_readfirst_u32(args.out_f32) >> HIX2_V5_GEMM_X_STRIDE_K16_SHIFT) & HIX2_V5_GEMM_X_STRIDE_K16_MASK;
     V6MultiRowVal mv = {};
     v6_gemv_a8_multi_dot_soa_cid<6, true, CID, false>(
-        desc, rt, wave, lane, m_cnt, 0u, xr_lo, xr_hi, args.x_i8_va, mv, use_slc);
+        desc, rt, wave, lane, m_cnt, 0u, xr_lo, xr_hi, args.x_i8_va, mv, use_slc, x_stride_k16 << 4);
     v6_gemv_a8_multi_store<6, true>(
         desc, rt, wave, lane, m_cnt, 0u, xr_lo, xr_hi, op_lo, op_hi,
         args.x_sc_va, args.out_va, args.out_stride, args.out_f32, mv);

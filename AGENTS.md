@@ -6,7 +6,7 @@ Operational rules for agents and contributors modifying, building, and qualifyin
 
 1. **Never Trade Quality for Speed:**
    - Keep FP32 accumulation (`v_dot2_f32_f16`, `v_dot4_i32_i8`/`sdot4`, RMSNorm, AttnRes, MessageGate, softmax/log-scaling, Sconv, DSpark, softcap `30.0`).
-   - Preserve deterministic left-to-right rank-ordered FP32 TP reduction (`rank 0 -> 1 -> ... -> W-1`).
+   - Preserve deterministic fixed-order FP32 TP reduction: left-to-right rank order (`rank 0 -> 1 -> ... -> W-1`) for flat collectives, and deterministic ascending island-tree order (`rank 0..G-1` per island in FP32, then island `0..N-1` in FP32, `rank_diff_bytes == 0`) for multi-island hierarchical collectives (`HIX2_P2P_HIER=auto` mode 2).
    - Preserve exact `HI2 v4.1` `col_off` / `act_offset` 128-tile alignment and codebooks, lossless DSpark rejection sampling, and the `>= 100K` (`131,072` `128K`) minimum context contract.
 2. **Zero ROCm in Production Runtime:**
    - Native `./zig-out/bin/hix2-smoke` (`ldd`) must link **only** `linux-vdso.so.1`, `libc.so.6`, and `/lib64/ld-linux-x86-64.so.2`.

@@ -125,12 +125,20 @@ pub fn deriveHierGroupSize(world: u32, pcie_buses: []const u32, numa_nodes: []co
 
 pub const HIER_I8_GROUP_ELEMS: u64 = 32;
 pub const HIER_I8_GROUP_BYTES: u64 = 36; // 32x int8 + float32 scale
+pub const HIER_I8_F16S_GROUP_BYTES: u64 = 34; // 32x int8 + fp16 scale
 pub const HIER_PREFILL_MIN_ELEMS: usize = 32768; // e.g. M>=6 * H=5120
+pub const HIER_F16_MAX_FINITE: f32 = 65504.0;
 
-/// Production hierarchical wire-mode selector: always returns exact FP32 cross-island
-/// subtotals (`mode=2`) so neither `coded_u4` (`mode=0`, rounds subtotals to FP16) nor
-/// `int8_g32` (`mode=1`) introduces intermediate rounding in TP reductions.
-/// Use `allReduceHierCodedU4ExperimentalF16` / `allReduceHierI8ExperimentalF16` for self-tests.
+pub fn hierF16OvBytes(chunk_elems: u64) u64 {
+    const n_vec: u64 = (chunk_elems + 7) >> 3;
+    const ov_words: u64 = ((n_vec + 31) >> 5) + 1;
+    return (ov_words * 4 + 15) & ~@as(u64, 15);
+}
+
+/// Hierarchical cross-island wire-mode selector:
+/// Preserves deterministic rank-ordered FP32 TP accumulation (`mode=2`, AGENTS.md) in
+/// automatic mode and raw override; compressed/FP16-wire modes (`0/1/3/4/5`) remain
+/// explicit test/experimental helpers only.
 pub fn selectHierWireMode(
     hier_prefill_mode: util.env.HierPrefillMode,
     coded_mode: policy.CodedMode,
@@ -144,8 +152,10 @@ pub fn selectHierWireMode(
 
 pub fn hierCrossMaxBytes(chunk_elems: u64, wire_mode: u32) u64 {
     return switch (wire_mode) {
+        5 => (chunk_elems / HIER_I8_GROUP_ELEMS) * HIER_I8_F16S_GROUP_BYTES + 96,
+        4, 1 => (chunk_elems / HIER_I8_GROUP_ELEMS) * HIER_I8_GROUP_BYTES + 96,
+        3 => ((chunk_elems * 2 + 15) & ~@as(u64, 15)) + hierF16OvBytes(chunk_elems),
         2 => chunk_elems * 4,
-        1 => (chunk_elems / HIER_I8_GROUP_ELEMS) * HIER_I8_GROUP_BYTES + 96,
         else => (chunk_elems / policy.CODED_U4_TILE_ELEMS) * policy.CODED_U4_TILE_SLOT_BYTES + 96,
     };
 }
@@ -154,9 +164,9 @@ pub fn hierFitsHalfSlot(chunk: usize, hier_g: u32, wire_mode: u32, max_bytes: us
     if (hier_g < 2 or (max_bytes & 15) != 0) return false;
     const chunk_vecs: u64 = (@as(u64, chunk) + 7 + (@as(u64, hier_g) - 1) * 8) / (8 * @as(u64, hier_g));
     const chunk_elems: u64 = chunk_vecs * 8;
-    const shard_bytes: u64 = chunk_elems * 2;
-    const half_slot: u64 = (@as(u64, max_bytes) >> 1) & ~@as(u64, 255);
     const cross_bytes: u64 = hierCrossMaxBytes(chunk_elems, wire_mode);
+    const shard_bytes: u64 = if (wire_mode >= 4) cross_bytes else chunk_elems * 2;
+    const half_slot: u64 = (@as(u64, max_bytes) >> 1) & ~@as(u64, 255);
     return (half_slot >= shard_bytes) and (half_slot + cross_bytes <= max_bytes);
 }
 
@@ -215,6 +225,7 @@ pub const TpGroup = struct {
     ar_wht6_f16: [abi.HIX2_TP_MAX_WORLD]hal.KernelDesc,
     ar_wht6_bf16: [abi.HIX2_TP_MAX_WORLD]hal.KernelDesc,
     ar_hier_f16: [abi.HIX2_TP_MAX_WORLD]?hal.KernelDesc = @splat(null),
+    ar_hier_mhc_f16: [abi.HIX2_TP_MAX_WORLD]?hal.KernelDesc = @splat(null),
     hier_mode: util.env.AutoToggle = .auto,
     hier_prefill_mode: util.env.HierPrefillMode = .auto,
     hier_group_size: u32 = 0,
@@ -230,6 +241,7 @@ pub const TpGroup = struct {
     pcie_rates_gbs: [abi.HIX2_TP_MAX_WORLD]f64,
     numa_nodes: [abi.HIX2_TP_MAX_WORLD]i32,
     ag_f16: [abi.HIX2_TP_MAX_WORLD]hal.KernelDesc,
+    ag_hier_f16: [abi.HIX2_TP_MAX_WORLD]?hal.KernelDesc = @splat(null),
     argmax_f32: [abi.HIX2_TP_MAX_WORLD]hal.KernelDesc,
     zero_u32: [abi.HIX2_TP_MAX_WORLD]hal.KernelDesc,
     stage_bufs: [abi.HIX2_TP_MAX_WORLD]hal.GpuBuf,
@@ -406,7 +418,9 @@ pub const TpGroup = struct {
             self.ar_wht6_f16[r] = try device.getKernel(mod, "hix2_p2p_allreduce_wht6_f16");
             self.ar_wht6_bf16[r] = try device.getKernel(mod, "hix2_p2p_allreduce_wht6_bf16");
             self.ar_hier_f16[r] = device.getKernel(mod, "hix2_p2p_hier_4x2_allreduce_f16") catch null;
+            self.ar_hier_mhc_f16[r] = device.getKernel(mod, "hix2_p2p_hier_4x2_allreduce_mhc_combine_f16") catch null;
             self.ag_f16[r] = try device.getKernel(mod, "hix2_p2p_allgather_f16");
+            self.ag_hier_f16[r] = device.getKernel(mod, "hix2_p2p_hier_4x2_allgather_rows_f16") catch null;
             self.argmax_f32[r] = try device.getKernel(mod, "hix2_p2p_argmax_f32");
             self.zero_u32[r] = try device.getKernel(mod, "hix2_p2p_zero_u32");
 
@@ -774,7 +788,7 @@ pub const TpGroup = struct {
                         .n_elems = @intCast(chunk),
                         .n_blocks = nblocks,
                         .dtype = @backingInt(dtype),
-                        .pad = wire_mode | (cfg_g << 4),
+                        .pad = (wire_mode & 7) | (cfg_g << 4),
                     };
                     wait_qs[r] = try self.dispatchCollectiveKernel(r, self.ar_hier_f16[r].?, nblocks, std.mem.asBytes(&args), ext_queues, ext_sigs, sync_host, slot_idx);
                     continue;
@@ -862,7 +876,7 @@ pub const TpGroup = struct {
                     .n_elems = @intCast(chunk),
                     .n_blocks = nblocks,
                     .dtype = @backingInt(policy.Dtype.f16),
-                    .pad = (wire_mode & 3) | (cfg_g << 4),
+                    .pad = (wire_mode & 7) | (cfg_g << 4),
                 };
                 wait_qs[r] = try self.dispatchCollectiveKernel(r, self.ar_hier_f16[r].?, nblocks, std.mem.asBytes(&args), null, null, true, slot_idx);
             }
@@ -872,6 +886,159 @@ pub const TpGroup = struct {
             try self.checkAbort();
             off += chunk;
         }
+        released = true;
+        try self.releaseAllLinks(null, held_n);
+    }
+
+    /// Explicit FP16-wire overflow-guarded hierarchical helper (`mode=3`) for parity testing / microbench.
+    pub fn allReduceHierF16WireF16(
+        self: *TpGroup,
+        in_vas: []const u64,
+        out_vas: []const u64,
+        n_elems: usize,
+    ) !void {
+        return self.allReduceHierModeExperimentalF16(in_vas, out_vas, n_elems, 3);
+    }
+
+    /// Explicit 3-hop (L1+L2+L3) `int8_g32` FP32-scale helper (`mode=4`, `36B/32 = 1.125 B/elem`).
+    pub fn allReduceHierI83HopF16(
+        self: *TpGroup,
+        in_vas: []const u64,
+        out_vas: []const u64,
+        n_elems: usize,
+    ) !void {
+        return self.allReduceHierModeExperimentalF16(in_vas, out_vas, n_elems, 4);
+    }
+
+    /// Explicit 3-hop (L1+L2+L3) `int8_g32` FP16-scale helper (`mode=5`, `34B/32 = 1.0625 B/elem`).
+    pub fn allReduceHierI8F16s3HopF16(
+        self: *TpGroup,
+        in_vas: []const u64,
+        out_vas: []const u64,
+        n_elems: usize,
+    ) !void {
+        return self.allReduceHierModeExperimentalF16(in_vas, out_vas, n_elems, 5);
+    }
+
+    /// Explicit 3-hop (L1+L2+L3) lossless `coded_u4` helper (`mode=6`).
+    pub fn allReduceHierCodedU43HopF16(
+        self: *TpGroup,
+        in_vas: []const u64,
+        out_vas: []const u64,
+        n_elems: usize,
+    ) !void {
+        return self.allReduceHierModeExperimentalF16(in_vas, out_vas, n_elems, 6);
+    }
+
+    /// Fused hierarchical 4+4 PLX FP16 AllReduce + mHC residual combine.
+    /// Pass `out_vas == null` to skip writing `delta_va` completely (saves `2 * m * H * 2 B` HBM traffic).
+    pub fn allReduceMhcCombineF16Async(
+        self: *TpGroup,
+        in_vas: []const u64,
+        out_vas: ?[]const u64,
+        res_vas: []const u64,
+        gates_vas: []const u64,
+        m_tokens: usize,
+        hidden: usize,
+        res_is_f32: bool,
+        ext_queues: []const hal.QueueHandle,
+    ) !void {
+        if (self.world <= 1 or m_tokens == 0 or hidden == 0) return;
+        const n_elems = m_tokens * hidden;
+        if (in_vas.len < self.world or res_vas.len < self.world or gates_vas.len < self.world) return error.InvalidArgs;
+        if (out_vas) |ov| {
+            if (ov.len < self.world) return error.InvalidArgs;
+        }
+        if (self.host_mailbox or self.has_asymmetric_shards or self.ar_hier_mhc_f16[0] == null) {
+            return error.UnsupportedTopology;
+        }
+        const hier_g: u32 = if (self.hier_group_size >= 2 and self.hier_group_size <= self.world)
+            self.hier_group_size
+        else if (self.hier_mode == .on and self.world >= 4 and (self.world & 1) == 0)
+            self.world / 2
+        else
+            return error.UnsupportedTopology;
+        const wire_mode = selectHierWireMode(self.hier_prefill_mode, self.coded_mode, n_elems);
+        if (n_elems > self.max_bytes / 2 or !hierFitsHalfSlot(n_elems, hier_g, wire_mode, self.max_bytes)) {
+            return error.InvalidChunkSize;
+        }
+        const nblocks = pickBlocks(n_elems * 2, self.world);
+        const slot_idx = self.handoff_seq % HANDOFF_RING_LEN;
+        self.handoff_seq +%= 1;
+        const cfg_g: u32 = if (self.hier_group_size >= 2) self.hier_group_size else 0;
+        const held_n = try self.holdAllLinks(ext_queues, false);
+        var released = false;
+        errdefer if (!released) self.releaseAllLinks(ext_queues, held_n) catch {};
+        for (0..self.world) |r| {
+            const args = abi.Hix2P2pAllReduceMhcArgs{
+                .p2p_state_va = self.state_vas[r],
+                .in_va = in_vas[r],
+                .out_va = if (out_vas) |ov| ov[r] else 0,
+                .res_va = res_vas[r],
+                .gates_va = gates_vas[r],
+                .n_elems = @intCast(n_elems),
+                .n_blocks = nblocks,
+                .hidden = @intCast(hidden),
+                .res_is_f32 = @intFromBool(res_is_f32),
+                .pad = (wire_mode & 7) | (cfg_g << 4),
+                .pad1 = 0,
+            };
+            _ = try self.dispatchCollectiveKernel(r, self.ar_hier_mhc_f16[r].?, nblocks, std.mem.asBytes(&args), ext_queues, null, false, slot_idx);
+        }
+        released = true;
+        try self.releaseAllLinks(ext_queues, held_n);
+    }
+
+    /// Explicit-mode fused hierarchical AllReduce + mHC combine helper for parity testing.
+    pub fn allReduceMhcCombineModeExperimentalF16(
+        self: *TpGroup,
+        in_vas: []const u64,
+        res_vas: []const u64,
+        gates_vas: []const u64,
+        m_tokens: usize,
+        hidden: usize,
+        res_is_f32: bool,
+        wire_mode: u32,
+    ) !void {
+        if (self.world <= 1 or m_tokens == 0 or hidden == 0) return;
+        const n_elems = m_tokens * hidden;
+        if (in_vas.len < self.world or res_vas.len < self.world or gates_vas.len < self.world) return error.InvalidArgs;
+        if (self.host_mailbox or self.has_asymmetric_shards or self.ar_hier_mhc_f16[0] == null) return error.UnsupportedTopology;
+        const hier_g: u32 = if (self.hier_group_size >= 2 and self.hier_group_size <= self.world)
+            self.hier_group_size
+        else if (self.world >= 4 and (self.world & 1) == 0)
+            self.world / 2
+        else
+            return error.UnsupportedTopology;
+        if (n_elems > self.max_bytes / 2 or !hierFitsHalfSlot(n_elems, hier_g, wire_mode, self.max_bytes)) return error.InvalidChunkSize;
+        const nblocks = pickBlocks(n_elems * 2, self.world);
+        const slot_idx = self.handoff_seq % HANDOFF_RING_LEN;
+        self.handoff_seq +%= 1;
+        const cfg_g: u32 = if (self.hier_group_size >= 2) self.hier_group_size else 0;
+        const held_n = try self.holdAllLinks(null, true);
+        var released = false;
+        errdefer if (!released) self.releaseAllLinks(null, held_n) catch {};
+        var wait_qs: [abi.HIX2_TP_MAX_WORLD]hal.QueueHandle = undefined;
+        for (0..self.world) |r| {
+            const args = abi.Hix2P2pAllReduceMhcArgs{
+                .p2p_state_va = self.state_vas[r],
+                .in_va = in_vas[r],
+                .out_va = 0,
+                .res_va = res_vas[r],
+                .gates_va = gates_vas[r],
+                .n_elems = @intCast(n_elems),
+                .n_blocks = nblocks,
+                .hidden = @intCast(hidden),
+                .res_is_f32 = @intFromBool(res_is_f32),
+                .pad = (wire_mode & 7) | (cfg_g << 4),
+                .pad1 = 0,
+            };
+            wait_qs[r] = try self.dispatchCollectiveKernel(r, self.ar_hier_mhc_f16[r].?, nblocks, std.mem.asBytes(&args), null, null, true, slot_idx);
+        }
+        for (0..self.world) |r| {
+            try self.device.waitSignal(wait_qs[r], &self.sigs[r], 65_000_000_000);
+        }
+        try self.checkAbort();
         released = true;
         try self.releaseAllLinks(null, held_n);
     }
@@ -1012,6 +1179,25 @@ pub const TpGroup = struct {
         try self.submitAllReduceTyped(in_vas, out_vas, n_elems, .f32, ext_queues, null, false);
     }
 
+    pub fn shouldUseHierAllGather(
+        host_mailbox: bool,
+        has_kernel: bool,
+        hier_mode: util.env.AutoToggle,
+        world: u32,
+        hier_group_size: u32,
+        chunk_elems: usize,
+        max_bytes: usize,
+    ) bool {
+        return !host_mailbox and
+            has_kernel and
+            hier_mode != .off and
+            world == 8 and
+            hier_group_size == 4 and
+            chunk_elems >= 8 and
+            (chunk_elems & 7) == 0 and
+            chunk_elems <= max_bytes / 2;
+    }
+
     fn dispatchAllGatherChunk(
         self: *TpGroup,
         in_vas: []const u64,
@@ -1028,6 +1214,17 @@ pub const TpGroup = struct {
         const nblocks = pickBlocks(chunk_elems * 2, self.world);
         const slot_idx = self.handoff_seq % HANDOFF_RING_LEN;
         self.handoff_seq +%= 1;
+        const row_eff: usize = if (row_arg != 0) row_arg else chunk_elems;
+        const stride_eff: usize = if (stride_arg != 0) stride_arg else row_eff;
+        const use_hier = shouldUseHierAllGather(
+            self.host_mailbox,
+            self.ag_hier_f16[0] != null,
+            self.hier_mode,
+            self.world,
+            self.hier_group_size,
+            chunk_elems,
+            self.max_bytes,
+        ) and (row_eff & 7) == 0 and (stride_eff & 7) == 0;
 
         var wait_qs: [abi.HIX2_TP_MAX_WORLD]hal.QueueHandle = undefined;
         for (0..self.world) |r| {
@@ -1040,7 +1237,8 @@ pub const TpGroup = struct {
                 .dtype = row_arg,
                 .pad = stride_arg,
             };
-            wait_qs[r] = try self.dispatchCollectiveKernel(r, self.ag_f16[r], nblocks, std.mem.asBytes(&args), ext_queues, ext_sigs, sync_host, slot_idx);
+            const kd = if (use_hier) (self.ag_hier_f16[r] orelse self.ag_f16[r]) else self.ag_f16[r];
+            wait_qs[r] = try self.dispatchCollectiveKernel(r, kd, nblocks, std.mem.asBytes(&args), ext_queues, ext_sigs, sync_host, slot_idx);
         }
         if (sync_host) {
             for (0..self.world) |r| {
@@ -1164,6 +1362,19 @@ pub const TpGroup = struct {
         ext_queues: ?[]const hal.QueueHandle,
     ) !void {
         try self.submitAllGatherF16(in_vas, out_vas, m_rows, row_elems_per_rank, ext_queues, null, false);
+    }
+
+    /// Gathers `[n_u32_per_rank]` raw 32-bit words per rank into `[world * n_u32_per_rank]`
+    /// on all ranks asynchronously via `hix2_p2p_allgather_f16` (auto-chunks at `max_bytes`).
+    pub fn allGatherU32Async(
+        self: *TpGroup,
+        in_vas: []const u64,
+        out_vas: []const u64,
+        n_u32_per_rank: usize,
+        ext_queues: ?[]const hal.QueueHandle,
+    ) !void {
+        const n_u16 = try std.math.mul(usize, n_u32_per_rank, 2);
+        try self.submitAllGatherF16(in_vas, out_vas, 1, n_u16, ext_queues, null, false);
     }
 
     fn submitArgmaxF32(
@@ -1604,23 +1815,67 @@ pub fn runP2pSelfTest(
             .{ .m_rows = 4, .row_elems = 80 },
             .{ .m_rows = 16, .row_elems = 512 },
             .{ .m_rows = 32, .row_elems = 640 },
+            .{ .m_rows = 64, .row_elems = 3200 },
+            .{ .m_rows = 2048, .row_elems = 3200 },
         };
+        const max_ag_out_bytes: usize = @max(max_test_bytes, w * grp.max_bytes * 2);
         for (ag_cases) |ac| {
             const per_rank_elems = ac.m_rows * ac.row_elems;
             const per_rank_bytes = per_rank_elems * 2;
             const out_bytes = w * per_rank_bytes;
-            if (out_bytes > max_test_bytes) continue;
+            if (out_bytes > max_ag_out_bytes) continue;
 
-            const h16 = std.mem.bytesAsSlice(u16, host_in[0..per_rank_bytes]);
+            const use_tmp = (out_bytes > max_test_bytes);
+            var ag_in_bufs: [abi.HIX2_TP_MAX_WORLD]hal.GpuBuf = undefined;
+            var ag_out_bufs: [abi.HIX2_TP_MAX_WORLD]hal.GpuBuf = undefined;
+            var ag_in_vas: [abi.HIX2_TP_MAX_WORLD]u64 = undefined;
+            var ag_out_vas: [abi.HIX2_TP_MAX_WORLD]u64 = undefined;
+            var tmp_inited: usize = 0;
+            defer if (use_tmp) {
+                for (0..tmp_inited) |r| {
+                    device.freeMem(ag_in_bufs[r]);
+                    device.freeMem(ag_out_bufs[r]);
+                }
+            };
+            var tmp_host_in: []u8 = &.{};
+            var tmp_host_out0: []u8 = &.{};
+            var tmp_host_out_r: []u8 = &.{};
+            defer {
+                if (tmp_host_in.len > 0) allocator.free(tmp_host_in);
+                if (tmp_host_out0.len > 0) allocator.free(tmp_host_out0);
+                if (tmp_host_out_r.len > 0) allocator.free(tmp_host_out_r);
+            }
+            if (use_tmp) {
+                for (0..w) |r| {
+                    ag_in_bufs[r] = try device.allocMem(@intCast(r), per_rank_bytes, mem_kind);
+                    errdefer device.freeMem(ag_in_bufs[r]);
+                    ag_out_bufs[r] = try device.allocMem(@intCast(r), out_bytes, mem_kind);
+                    ag_in_vas[r] = ag_in_bufs[r].va;
+                    ag_out_vas[r] = ag_out_bufs[r].va;
+                    tmp_inited += 1;
+                }
+                tmp_host_in = try allocator.alloc(u8, per_rank_bytes);
+                tmp_host_out0 = try allocator.alloc(u8, out_bytes);
+                tmp_host_out_r = try allocator.alloc(u8, out_bytes);
+            }
+            const cur_in_bufs = if (use_tmp) ag_in_bufs[0..w] else in_bufs[0..w];
+            const cur_out_bufs = if (use_tmp) ag_out_bufs[0..w] else out_bufs[0..w];
+            const cur_in_vas = if (use_tmp) ag_in_vas[0..w] else in_vas[0..w];
+            const cur_out_vas = if (use_tmp) ag_out_vas[0..w] else out_vas[0..w];
+            const cur_host_in = if (use_tmp) tmp_host_in else host_in[0..per_rank_bytes];
+            const cur_host_out0 = if (use_tmp) tmp_host_out0 else host_out0[0..out_bytes];
+            const cur_host_out_r = if (use_tmp) tmp_host_out_r else host_out_r[0..out_bytes];
+
+            const h16 = std.mem.bytesAsSlice(u16, cur_host_in);
             for (0..w) |r| {
                 for (0..per_rank_elems) |i| {
                     h16[i] = @bitCast(@as(f16, @floatCast(detPatternF64(r, i))));
                 }
-                try device.copyH2D(in_bufs[r], 0, host_in[0..per_rank_bytes]);
+                try device.copyH2D(cur_in_bufs[r], 0, cur_host_in);
             }
-            try grp.allGatherRowsF16(in_vas[0..w], out_vas[0..w], ac.m_rows, ac.row_elems, null, null);
-            try device.copyD2H(host_out0[0..out_bytes], out_bufs[0], 0);
-            const got0 = std.mem.bytesAsSlice(u16, host_out0[0..out_bytes]);
+            try grp.allGatherRowsF16(cur_in_vas, cur_out_vas, ac.m_rows, ac.row_elems, null, null);
+            try device.copyD2H(cur_host_out0, cur_out_bufs[0], 0);
+            const got0 = std.mem.bytesAsSlice(u16, cur_host_out0);
             for (0..ac.m_rows) |t| {
                 for (0..w) |r| {
                     for (0..ac.row_elems) |c| {
@@ -1632,8 +1887,8 @@ pub fn runP2pSelfTest(
                 }
             }
             for (1..w) |r| {
-                try device.copyD2H(host_out_r[0..out_bytes], out_bufs[r], 0);
-                if (!std.mem.eql(u8, host_out0[0..out_bytes], host_out_r[0..out_bytes])) {
+                try device.copyD2H(cur_host_out_r, cur_out_bufs[r], 0);
+                if (!std.mem.eql(u8, cur_host_out0, cur_host_out_r)) {
                     return error.VerificationFailed;
                 }
             }
@@ -1728,6 +1983,171 @@ pub fn runP2pSelfTest(
         try out.print("[P2P_BENCH] {s} (W={d}, {d} iters): min={d:.2} us p50={d:.2} us p99={d:.2} us peer_push_bw={d:.2} GB/s aborts=0\n", .{
             bc.label, w, bc.iters, min_us, p50_us, p99_us, eff_gbps,
         });
+    }
+
+    // 4. Real DeepSeek-V4.1 prefill chunk shootout (m=2048 x H=5120 = 20.97 MiB FP16):
+    // mode=2 (FP32 exact) vs mode=3 (FP16-wire) vs mode=1 (INT8 g32) vs mode=0 (coded_u4).
+    if (!grp.host_mailbox and grp.ar_hier_f16[0] != null and w >= 4 and (w & 1) == 0) {
+        const big_n: usize = 2048 * 5120;
+        const big_bytes: usize = big_n * 2;
+        var big_in_bufs: [abi.HIX2_TP_MAX_WORLD]hal.GpuBuf = undefined;
+        var big_out_bufs: [abi.HIX2_TP_MAX_WORLD]hal.GpuBuf = undefined;
+        var big_in_vas: [abi.HIX2_TP_MAX_WORLD]u64 = undefined;
+        var big_out_vas: [abi.HIX2_TP_MAX_WORLD]u64 = undefined;
+        for (0..w) |r| {
+            big_in_bufs[r] = try device.allocMem(@intCast(r), big_bytes, mem_kind);
+            big_out_bufs[r] = try device.allocMem(@intCast(r), big_bytes, mem_kind);
+            big_in_vas[r] = big_in_bufs[r].va;
+            big_out_vas[r] = big_out_bufs[r].va;
+        }
+        defer for (0..w) |r| {
+            device.freeMem(big_in_bufs[r]);
+            device.freeMem(big_out_bufs[r]);
+        };
+        const big_h_in = try allocator.alloc(u8, big_bytes);
+        defer allocator.free(big_h_in);
+        const big_h_out0 = try allocator.alloc(u8, big_bytes);
+        defer allocator.free(big_h_out0);
+        const big_h_outr = try allocator.alloc(u8, big_bytes);
+        defer allocator.free(big_h_outr);
+        const b16 = std.mem.bytesAsSlice(u16, big_h_in);
+        for (0..w) |r| {
+            for (0..big_n) |i| b16[i] = @bitCast(@as(f16, @floatCast(detPatternF64(r, i))));
+            try device.copyH2D(big_in_bufs[r], 0, big_h_in);
+        }
+
+        const big_hier_g: u32 = if (grp.hier_group_size >= 2 and grp.hier_group_size <= w) grp.hier_group_size else @intCast(w / 2);
+        const big_chunk_vecs: u64 = (@as(u64, big_n) + 7 + (@as(u64, big_hier_g) - 1) * 8) / (8 * @as(u64, big_hier_g));
+        const big_chunk_elems: u64 = big_chunk_vecs * 8;
+        const big_need_half: usize = @intCast(@max(big_chunk_elems * 2, hierCrossMaxBytes(big_chunk_elems, 2)));
+        const big_slot_bytes: usize = @max(big_bytes + 4096, (big_need_half * 2 + 4096 + 255) & ~@as(usize, 255));
+        var big_grp = try TpGroup.initWithOpts(allocator, io, device, hsaco_dir, topo, mem_kind, gpu_list, big_slot_bytes, .{
+            .hier_prefill_mode = .raw,
+            .log_config = false,
+        });
+        defer big_grp.deinit();
+
+        const mode_labels = [_]struct { label: []const u8, mode: u32 }{
+            .{ .label = "hier_mode2_fp32", .mode = 2 },
+            .{ .label = "hier_mode3_f16wire", .mode = 3 },
+            .{ .label = "hier_mode1_i8g32", .mode = 1 },
+            .{ .label = "hier_mode0_coded_u4", .mode = 0 },
+            .{ .label = "hier_mode4_i8g32_3hop", .mode = 4 },
+            .{ .label = "hier_mode5_i8f16s_3hop", .mode = 5 },
+            .{ .label = "hier_mode6_coded_u4_3hop", .mode = 6 },
+        };
+        const big_iters: usize = 25;
+        for (mode_labels) |ml| {
+            for (0..3) |_| {
+                try big_grp.allReduceHierModeExperimentalF16(big_in_vas[0..w], big_out_vas[0..w], big_n, ml.mode);
+            }
+            for (0..big_iters) |it| {
+                const t0 = nowNs();
+                try big_grp.allReduceHierModeExperimentalF16(big_in_vas[0..w], big_out_vas[0..w], big_n, ml.mode);
+                lats[it] = @intCast(nowNs() - t0);
+            }
+            try device.copyD2H(big_h_out0, big_out_bufs[0], 0);
+            const got0 = std.mem.bytesAsSlice(u16, big_h_out0);
+            var max_abs: f64 = 0.0;
+            for (0..big_n) |i| {
+                var ref_sum: f64 = 0.0;
+                for (0..w) |r| ref_sum += @as(f64, @floatCast(@as(f16, @floatCast(detPatternF64(r, i)))));
+                max_abs = @max(max_abs, @abs(@as(f64, @floatCast(@as(f16, @bitCast(got0[i])))) - ref_sum));
+            }
+            var diff_bytes: usize = 0;
+            for (1..w) |r| {
+                try device.copyD2H(big_h_outr, big_out_bufs[r], 0);
+                for (big_h_out0, big_h_outr) |a, b| {
+                    if (a != b) diff_bytes += 1;
+                }
+            }
+            std.mem.sort(i64, lats[0..big_iters], {}, std.sort.asc(i64));
+            const min_ms = @as(f64, @floatFromInt(lats[0])) / 1.0e6;
+            const p50_ms = @as(f64, @floatFromInt(lats[big_iters / 2])) / 1.0e6;
+            const p99_ms = @as(f64, @floatFromInt(lats[(big_iters * 99) / 100])) / 1.0e6;
+            try out.print("[P2P_20MB] {s} (W={d}, n={d}, {d} iters): min={d:.3} ms p50={d:.3} ms p99={d:.3} ms max_abs={e:.3} rank_diff_bytes={d} aborts=0\n", .{
+                ml.label, w, big_n, big_iters, min_ms, p50_ms, p99_ms, max_abs, diff_bytes,
+            });
+        }
+
+        if (big_grp.ar_hier_mhc_f16[0] != null) {
+            const mhc_m: usize = 179;
+            const mhc_h: usize = 5120;
+            const mhc_n: usize = mhc_m * mhc_h;
+            const res_elems: usize = mhc_m * 4 * mhc_h;
+            const gates_elems: usize = mhc_m * 24;
+            var res_bufs: [abi.HIX2_TP_MAX_WORLD]hal.GpuBuf = undefined;
+            var gates_bufs: [abi.HIX2_TP_MAX_WORLD]hal.GpuBuf = undefined;
+            var res_vas: [abi.HIX2_TP_MAX_WORLD]u64 = undefined;
+            var gates_vas: [abi.HIX2_TP_MAX_WORLD]u64 = undefined;
+            for (0..w) |r| {
+                res_bufs[r] = try device.allocMem(@intCast(r), res_elems * 4, mem_kind);
+                gates_bufs[r] = try device.allocMem(@intCast(r), gates_elems * 4, mem_kind);
+                res_vas[r] = res_bufs[r].va;
+                gates_vas[r] = gates_bufs[r].va;
+            }
+            defer for (0..w) |r| {
+                device.freeMem(res_bufs[r]);
+                device.freeMem(gates_bufs[r]);
+            };
+            const h_res_init = try allocator.alloc(f32, res_elems);
+            defer allocator.free(h_res_init);
+            const h_res_got0 = try allocator.alloc(f32, res_elems);
+            defer allocator.free(h_res_got0);
+            const h_res_gotr = try allocator.alloc(f32, res_elems);
+            defer allocator.free(h_res_gotr);
+            const h_gates = try allocator.alloc(f32, gates_elems);
+            defer allocator.free(h_gates);
+            for (0..res_elems) |i| {
+                const v: i32 = @intCast((i * 19 + 5) % 101);
+                h_res_init[i] = @as(f32, @floatFromInt(v - 50)) * 0.01;
+            }
+            for (0..mhc_m) |mi| {
+                const base = mi * 24;
+                for (0..4) |j| h_gates[base + j] = 0.25;
+                for (0..4) |j| h_gates[base + 4 + j] = 0.1 + @as(f32, @floatFromInt(j)) * 0.05;
+                for (0..16) |k| h_gates[base + 8 + k] = if ((k / 4) == (k % 4)) 0.85 else 0.05;
+            }
+            for (0..w) |r| try device.copyH2D(gates_bufs[r], 0, std.mem.sliceAsBytes(h_gates));
+            const mhc_modes = [_]struct { label: []const u8, mode: u32, tol: f64 }{
+                .{ .label = "mhc_mode3_f16wire", .mode = 3, .tol = 0.05 },
+                .{ .label = "mhc_mode4_i8g32_3hop", .mode = 4, .tol = 0.25 },
+                .{ .label = "mhc_mode5_i8f16s_3hop", .mode = 5, .tol = 0.25 },
+            };
+            for (mhc_modes) |mm| {
+                for (0..w) |r| try device.copyH2D(res_bufs[r], 0, std.mem.sliceAsBytes(h_res_init));
+                try big_grp.allReduceMhcCombineModeExperimentalF16(big_in_vas[0..w], res_vas[0..w], gates_vas[0..w], mhc_m, mhc_h, true, mm.mode);
+                try device.copyD2H(std.mem.sliceAsBytes(h_res_got0), res_bufs[0], 0);
+                var mhc_max_abs: f64 = 0.0;
+                for (0..mhc_n) |idx_e| {
+                    const mi = idx_e / mhc_h;
+                    const di = idx_e % mhc_h;
+                    var dv: f64 = 0.0;
+                    for (0..w) |r| dv += @as(f64, @floatCast(@as(f16, @floatCast(detPatternF64(r, idx_e)))));
+                    if (mm.mode == 3) dv = @as(f64, @floatCast(@as(f16, @floatCast(dv))));
+                    const gbase = mi * 24;
+                    for (0..4) |j| {
+                        var acc: f64 = @as(f64, h_gates[gbase + 4 + j]) * dv;
+                        for (0..4) |i| {
+                            acc += @as(f64, h_gates[gbase + 8 + i * 4 + j]) * @as(f64, h_res_init[(mi * 4 + i) * mhc_h + di]);
+                        }
+                        const got_v: f64 = @floatCast(h_res_got0[(mi * 4 + j) * mhc_h + di]);
+                        mhc_max_abs = @max(mhc_max_abs, @abs(got_v - acc));
+                    }
+                }
+                var mhc_diff_ranks: usize = 0;
+                for (1..w) |r| {
+                    try device.copyD2H(std.mem.sliceAsBytes(h_res_gotr), res_bufs[r], 0);
+                    for (h_res_got0, h_res_gotr) |a, b| {
+                        if (a != b) mhc_diff_ranks += 1;
+                    }
+                }
+                try out.print("[P2P_MHC] {s} (W={d}, m={d}, H={d}): max_abs={e:.3} rank_diff_elems={d}\n", .{
+                    mm.label, w, mhc_m, mhc_h, mhc_max_abs, mhc_diff_ranks,
+                });
+                if (mhc_max_abs > mm.tol or mhc_diff_ranks != 0) return error.VerificationFailed;
+            }
+        }
     }
     try out.flush();
 }
@@ -1901,7 +2321,9 @@ test "TpGroup skips async prefill linkHold/handoff barriers when prio_handoff=fa
     grp.ar_wht6_f16 = @splat(dummy_k);
     grp.ar_wht6_bf16 = @splat(dummy_k);
     grp.ar_hier_f16 = @splat(null);
+    grp.ar_hier_mhc_f16 = @splat(null);
     grp.hier_mode = .auto;
+    grp.hier_prefill_mode = .auto;
     grp.hier_group_size = 0;
     grp.use_ti8 = false;
     grp.host_mailbox = false;
@@ -1915,6 +2337,7 @@ test "TpGroup skips async prefill linkHold/handoff barriers when prio_handoff=fa
     grp.pcie_rates_gbs = @splat(0.0);
     grp.numa_nodes = @splat(-1);
     grp.ag_f16 = @splat(dummy_k);
+    grp.ag_hier_f16 = @splat(null);
     grp.argmax_f32 = @splat(dummy_k);
     grp.zero_u32 = @splat(dummy_k);
     grp.state_vas = @splat(0x1000);
@@ -1998,29 +2421,338 @@ test "deriveHierGroupSize detects balanced PCIe bus and NUMA islands" {
     try std.testing.expectEqual(@as(u32, 0), deriveHierGroupSize(2, plx_buses[0..2], no_numa[0..2]));
 }
 
-test "selectHierWireMode preserves exact FP32 and hierFitsHalfSlot matches HIP kernel layout" {
-    // Production TP reductions must never round island subtotals to FP16 (mode=0) or int8 (mode=1).
+test "selectHierWireMode preserves exact FP32 mode=2 and hierFitsHalfSlot matches HIP kernel layout" {
+    // Strict AGENTS.md FP32 TP reduction: automatic and raw modes both select mode=2.
     try std.testing.expectEqual(@as(u32, 2), selectHierWireMode(.auto, .auto, 2048 * 5120));
-    try std.testing.expectEqual(@as(u32, 2), selectHierWireMode(.raw, .u4, 2048 * 5120));
     try std.testing.expectEqual(@as(u32, 2), selectHierWireMode(.auto, .u4, 2048 * 5120));
+    try std.testing.expectEqual(@as(u32, 2), selectHierWireMode(.raw, .u4, 2048 * 5120));
     try std.testing.expectEqual(@as(u32, 2), selectHierWireMode(.raw, .auto, 5120));
     try std.testing.expectEqual(@as(u32, 2), selectHierWireMode(.auto, .u4, 5120));
 
-    // Check cross-island byte sizing: mode=1 (36B/32) < mode=0 (68B/32) < mode=2 (128B/32).
+    // Check cross-island byte sizing: mode=1 (36B/32) < mode=0 (68B/32) < mode=3 (~64.5B/32) vs mode=2 (128B/32).
     const chunk_e: u64 = 2048 * 5120 / 4;
     const b_raw = hierCrossMaxBytes(chunk_e, 2);
+    const b_f16 = hierCrossMaxBytes(chunk_e, 3);
     const b_u4 = hierCrossMaxBytes(chunk_e, 0);
     const b_i8 = hierCrossMaxBytes(chunk_e, 1);
-    try std.testing.expect(b_i8 < b_u4 and b_u4 < b_raw);
+    try std.testing.expect(b_i8 < b_f16 and b_f16 < b_u4 and b_u4 < b_raw);
     try std.testing.expect(b_raw > b_i8 * 3); // >= 3.5x smaller than FP32 cross-island
+    try std.testing.expect(b_f16 * 2 <= b_raw + 90_000); // ~1.98x smaller than FP32 cross-island
 
     // Slot fit checks for G=4 and G=2 on real 20 MiB + 4096B max_bytes slot.
     const slot: usize = (2048 * 5120 * 2 + 4096 + 255) & ~@as(usize, 255);
+    try std.testing.expect(hierFitsHalfSlot(2048 * 5120, 4, 3, slot));
     try std.testing.expect(hierFitsHalfSlot(2048 * 5120, 4, 2, slot));
     try std.testing.expect(hierFitsHalfSlot(2048 * 5120, 4, 1, slot));
     try std.testing.expect(hierFitsHalfSlot(2048 * 5120, 4, 0, slot));
+    try std.testing.expect(!hierFitsHalfSlot(2048 * 5120, 2, 3, slot)); // G=2 f16 + ov bitmap exceeds tight 20MiB+4K half-slot
     try std.testing.expect(!hierFitsHalfSlot(2048 * 5120, 2, 2, slot)); // G=2 raw_f32 exceeds half-slot
     try std.testing.expect(hierFitsHalfSlot(2048 * 5120, 2, 1, slot)); // G=2 i8_g32 fits easily!
     try std.testing.expect(!hierFitsHalfSlot(2048 * 5120, 1, 2, slot));
     try std.testing.expect(!hierFitsHalfSlot(2048 * 5120, 4, 2, slot + 1)); // unaligned max_bytes
+    try std.testing.expectEqual(@as(usize, 64), @sizeOf(abi.Hix2P2pAllReduceMhcArgs));
+    try std.testing.expectEqual(@as(usize, 96), @sizeOf(abi.Hix2Ds41MhcGatesPreMixArgs));
+}
+
+fn refHierMode2F16(inputs: [8][16]f16) [16]f16 {
+    var out: [16]f16 = undefined;
+    for (0..16) |i| {
+        const s0: f32 = (@as(f32, inputs[0][i]) + @as(f32, inputs[1][i])) + (@as(f32, inputs[2][i]) + @as(f32, inputs[3][i]));
+        const s1: f32 = (@as(f32, inputs[4][i]) + @as(f32, inputs[5][i])) + (@as(f32, inputs[6][i]) + @as(f32, inputs[7][i]));
+        out[i] = @floatCast(s0 + s1);
+    }
+    return out;
+}
+
+fn refHierMode3F16(inputs: [8][16]f16) [16]f16 {
+    const ov_scale: f32 = 4.0;
+    const ov_inv: f32 = 0.25;
+    var wire: [2][2][8]f16 = undefined;
+    var ov_mask: [2][2]bool = @splat(@splat(false));
+    for (0..2) |isl| {
+        for (0..2) |v| {
+            var a: [8]f32 = @splat(0);
+            var ov = false;
+            for (0..4) |lj| {
+                const r = isl * 4 + lj;
+                for (0..8) |k| a[k] += @as(f32, inputs[r][v * 8 + k]);
+            }
+            for (a) |x| {
+                if (!std.math.isFinite(x) or @abs(x) > HIER_F16_MAX_FINITE) ov = true;
+            }
+            ov_mask[isl][v] = ov;
+            for (0..8) |k| wire[isl][v][k] = @floatCast(if (ov) a[k] * ov_inv else a[k]);
+        }
+    }
+    var out: [16]f16 = undefined;
+    for (0..2) |v| {
+        for (0..8) |k| {
+            const sc0: f32 = if (ov_mask[0][v]) ov_scale else 1.0;
+            const sc1: f32 = if (ov_mask[1][v]) ov_scale else 1.0;
+            const acc: f32 = @as(f32, wire[0][v][k]) * sc0 + @as(f32, wire[1][v][k]) * sc1;
+            out[v * 8 + k] = @floatCast(acc);
+        }
+    }
+    return out;
+}
+
+test "mode=3 FP16-wire overflow guard matches mode=2 on normal, cancelling-overflow, and NaN/Inf" {
+    var inputs: [8][16]f16 = undefined;
+    for (0..8) |r| {
+        for (0..16) |i| {
+            const val: f32 = @as(f32, @floatFromInt(@as(i32, @intCast((r * 17 + i * 13) % 29)) - 14)) * 0.25;
+            inputs[r][i] = @floatCast(val);
+        }
+    }
+    // Vector 0: extreme cancelling overflow (+240000 on island 0, -240000 on island 1 -> 0.0 exact!).
+    for (0..4) |lj| {
+        inputs[lj][0] = 60000.0;
+        inputs[4 + lj][0] = -60000.0;
+    }
+    // Vector 1: non-finite propagation (+Inf, NaN).
+    inputs[0][8] = std.math.inf(f16);
+    inputs[1][9] = std.math.nan(f16);
+
+    const ref2 = refHierMode2F16(inputs);
+    const got3 = refHierMode3F16(inputs);
+
+    try std.testing.expectEqual(@as(f16, 0.0), got3[0]);
+    try std.testing.expectEqual(ref2[0], got3[0]);
+    try std.testing.expect(std.math.isPositiveInf(got3[8]));
+    try std.testing.expect(std.math.isNan(got3[9]));
+    for (1..8) |i| try std.testing.expectApproxEqAbs(@as(f32, ref2[i]), @as(f32, got3[i]), 0.01);
+    for (10..16) |i| try std.testing.expectApproxEqAbs(@as(f32, ref2[i]), @as(f32, got3[i]), 0.01);
+}
+
+fn refI8G32Roundtrip(vals: *const [32]f32, comptime f16_scale: bool, out: *[32]f32) void {
+    var any_nf = false;
+    var amax: f32 = 0.0;
+    for (vals) |x| {
+        if (!std.math.isFinite(x)) {
+            any_nf = true;
+        } else {
+            amax = @max(amax, @abs(x));
+        }
+    }
+    if (any_nf) {
+        for (vals, 0..) |x, i| {
+            out[i] = if (std.math.isNan(x))
+                std.math.nan(f32)
+            else if (std.math.isInf(x))
+                if (x > 0) std.math.inf(f32) else -std.math.inf(f32)
+            else
+                0.0;
+        }
+        return;
+    }
+    if (amax == 0.0) {
+        out.* = @splat(0.0);
+        return;
+    }
+    var sc: f32 = amax * (1.0 / 127.0);
+    if (f16_scale) {
+        const sh: f16 = @floatCast(sc);
+        sc = @as(f32, sh);
+        if (sc <= 0.0 or !std.math.isFinite(sc)) {
+            out.* = @splat(0.0);
+            return;
+        }
+    }
+    const inv: f32 = 1.0 / sc;
+    for (vals, 0..) |x, i| {
+        const q_f = @round(std.math.clamp(x * inv, -127.0, 127.0));
+        const q_i: i8 = @intFromFloat(q_f);
+        out[i] = @as(f32, @floatFromInt(q_i)) * sc;
+    }
+}
+
+fn refHierI83Hop(inputs: [8][32]f16, comptime f16_scale: bool) [32]f16 {
+    // Hop 1: rank 0..3 -> rank 0 (island 0), rank 4..7 -> rank 4 (island 1) via int8_g32.
+    var p1: [8][32]f32 = undefined;
+    for (0..8) |r| {
+        var f: [32]f32 = undefined;
+        for (0..32) |i| f[i] = @as(f32, inputs[r][i]);
+        refI8G32Roundtrip(&f, f16_scale, &p1[r]);
+    }
+    // Hop 2: local reduce in ascending global rank order + int8_g32 re-encode across islands.
+    var p2: [2][32]f32 = undefined;
+    for (0..2) |isl| {
+        var acc: [32]f32 = @splat(0.0);
+        for (0..4) |lj| {
+            const r = isl * 4 + lj;
+            for (0..32) |i| {
+                acc[i] += if (lj == 0) @as(f32, inputs[r][i]) else p1[r][i];
+            }
+        }
+        refI8G32Roundtrip(&acc, f16_scale, &p2[isl]);
+    }
+    // Hop 3: cross-island reduce in ascending island order + int8_g32 broadcast.
+    var acc3: [32]f32 = @splat(0.0);
+    for (0..32) |i| acc3[i] = p2[0][i] + p2[1][i];
+    var p3: [32]f32 = undefined;
+    refI8G32Roundtrip(&acc3, f16_scale, &p3);
+    var out: [32]f16 = undefined;
+    for (0..32) |i| out[i] = @floatCast(p3[i]);
+    return out;
+}
+
+test "3-hop modes 4/5/6 slot sizing, HierFastDiv exactness, and int8_g32 3-hop parity" {
+    // Byte sizing & slot fit checks (mode=4: 36B/32, mode=5: 34B/32, mode=6: 68B/32 max).
+    const chunk_e: u64 = 2048 * 5120 / 4;
+    const b_f16 = hierCrossMaxBytes(chunk_e, 3);
+    const b_i8 = hierCrossMaxBytes(chunk_e, 4);
+    const b_i8_f16s = hierCrossMaxBytes(chunk_e, 5);
+    const b_u4_3h = hierCrossMaxBytes(chunk_e, 6);
+    try std.testing.expect(b_i8_f16s < b_i8 and b_i8 < b_f16 and b_f16 < b_u4_3h);
+    try std.testing.expectEqual(hierCrossMaxBytes(chunk_e, 1), b_i8);
+    try std.testing.expectEqual(hierCrossMaxBytes(chunk_e, 0), b_u4_3h);
+
+    const slot: usize = (2048 * 5120 * 2 + 4096 + 255) & ~@as(usize, 255);
+    try std.testing.expect(hierFitsHalfSlot(2048 * 5120, 4, 4, slot));
+    try std.testing.expect(hierFitsHalfSlot(2048 * 5120, 4, 5, slot));
+    try std.testing.expect(hierFitsHalfSlot(2048 * 5120, 4, 6, slot));
+    try std.testing.expect(hierFitsHalfSlot(2048 * 5120, 2, 4, slot));
+    try std.testing.expect(hierFitsHalfSlot(2048 * 5120, 2, 5, slot));
+    try std.testing.expect(!hierFitsHalfSlot(2048 * 5120, 2, 6, slot));
+
+    // Verify HierFastDiv math matches exact division across edge dimensions.
+    for ([_]u32{ 1, 2, 3, 7, 128, 4096, 5120, 5121, 7168, 8192 }) |d| {
+        const is_p2 = (d <= 1) or ((d & (d - 1)) == 0);
+        const shift: u5 = if (d <= 1) 0 else if (is_p2) @intCast(@ctz(d)) else @intCast(31 - @clz(d - 1));
+        const magic: u32 = if (is_p2) 0 else @intCast(((@as(u64, 1) << (@as(u6, 32) + shift)) + d - 1) / d);
+        for ([_]u32{ 0, 1, d - 1, d, d + 1, 2048 * d - 1, 10_485_759 }) |x| {
+            const q: u32 = if (is_p2) (x >> shift) else @intCast((@as(u64, x) * magic) >> (@as(u6, 32) + shift));
+            const r: u32 = if (is_p2 and d > 1) (x & (d - 1)) else (x - q * d);
+            try std.testing.expectEqual(x / d, q);
+            try std.testing.expectEqual(x % d, r);
+        }
+    }
+
+    // Simulated 8-rank 4+4 PLX 3-hop parity on normal activations (both FP32 and FP16 scales).
+    var norm_in: [8][32]f16 = undefined;
+    var ref_norm: [32]f32 = @splat(0.0);
+    for (0..8) |r| {
+        for (0..32) |i| {
+            const val: f32 = @as(f32, @floatFromInt(@as(i32, @intCast((r * 17 + i * 13) % 29)) - 14)) * 0.25;
+            norm_in[r][i] = @floatCast(val);
+            ref_norm[i] += @as(f32, norm_in[r][i]);
+        }
+    }
+    const got4 = refHierI83Hop(norm_in, false);
+    const got5 = refHierI83Hop(norm_in, true);
+    var max_abs4: f32 = 0.0;
+    var max_abs5: f32 = 0.0;
+    var ref_max: f32 = 0.0;
+    for (0..32) |i| {
+        ref_max = @max(ref_max, @abs(ref_norm[i]));
+        max_abs4 = @max(max_abs4, @abs(@as(f32, got4[i]) - ref_norm[i]));
+        max_abs5 = @max(max_abs5, @abs(@as(f32, got5[i]) - ref_norm[i]));
+    }
+    // 3-hop int8_g32 relative error stays < 3% of group peak on balanced activations.
+    try std.testing.expect(max_abs4 / ref_max < 0.03);
+    try std.testing.expect(max_abs5 / ref_max < 0.03);
+
+    // Outlier + cancelling overflow: +60000 on island 0, -60000 on island 1 -> finite ~0.
+    var ov_in = norm_in;
+    for (0..4) |lj| {
+        ov_in[lj][0] = 60000.0;
+        ov_in[4 + lj][0] = -60000.0;
+    }
+    const ov4 = refHierI83Hop(ov_in, false);
+    const ov5 = refHierI83Hop(ov_in, true);
+    try std.testing.expect(std.math.isFinite(ov4[0]) and @abs(@as(f32, ov4[0])) < 1.0);
+    try std.testing.expect(std.math.isFinite(ov5[0]) and @abs(@as(f32, ov5[0])) < 1.0);
+
+    // Non-finite propagation via negative scale sentinel (`sc = -1.0f` / `0xBC00`).
+    var nf_in = norm_in;
+    nf_in[0][5] = std.math.inf(f16);
+    nf_in[2][6] = -std.math.inf(f16);
+    nf_in[7][7] = std.math.nan(f16);
+    const nf4 = refHierI83Hop(nf_in, false);
+    const nf5 = refHierI83Hop(nf_in, true);
+    try std.testing.expect(std.math.isPositiveInf(nf4[5]) and std.math.isNegativeInf(nf4[6]) and std.math.isNan(nf4[7]));
+    try std.testing.expect(std.math.isPositiveInf(nf5[5]) and std.math.isNegativeInf(nf5[6]) and std.math.isNan(nf5[7]));
+}
+
+test "shouldUseHierAllGather gating and 4+4 hierarchical allGatherRowsF16 bit-exactness" {
+    const max_b: usize = 20 * 1024 * 1024;
+    try std.testing.expect(TpGroup.shouldUseHierAllGather(false, true, .auto, 8, 4, 2048 * 3200, max_b));
+    try std.testing.expect(TpGroup.shouldUseHierAllGather(false, true, .auto, 8, 4, 64 * 3200, max_b));
+    try std.testing.expect(!TpGroup.shouldUseHierAllGather(true, true, .auto, 8, 4, 64 * 3200, max_b));
+    try std.testing.expect(!TpGroup.shouldUseHierAllGather(false, false, .auto, 8, 4, 64 * 3200, max_b));
+    try std.testing.expect(!TpGroup.shouldUseHierAllGather(false, true, .off, 8, 4, 64 * 3200, max_b));
+    try std.testing.expect(!TpGroup.shouldUseHierAllGather(false, true, .auto, 4, 4, 64 * 3200, max_b));
+    try std.testing.expect(!TpGroup.shouldUseHierAllGather(false, true, .auto, 8, 2, 64 * 3200, max_b));
+    try std.testing.expect(!TpGroup.shouldUseHierAllGather(false, true, .auto, 8, 4, 64 * 3200 + 1, max_b));
+    try std.testing.expect(!TpGroup.shouldUseHierAllGather(false, true, .auto, 8, 4, max_b / 2 + 8, max_b));
+
+    // Bit-exact simulation of hix2_p2p_hier_4x2_allgather_rows_f16 (Phase 1 1:1 cross-island push
+    // + Phase 2 local PLX gather) on the exact wave3i shapes: (64, 3200) and (2048, 3200).
+    const shapes = [_]struct { m_rows: usize, row_elems: usize }{
+        .{ .m_rows = 64, .row_elems = 3200 },
+        .{ .m_rows = 2048, .row_elems = 3200 },
+    };
+    const strip_rows: usize = 64;
+    var stage_self: [8][]u16 = undefined;
+    var stage_peer: [8][]u16 = undefined;
+    var inputs: [8][]u16 = undefined;
+    const row_buf = try std.testing.allocator.alloc(u16, 8 * 3200);
+    defer std.testing.allocator.free(row_buf);
+    var alloc_ok: usize = 0;
+    defer for (0..alloc_ok) |r| {
+        std.testing.allocator.free(inputs[r]);
+        std.testing.allocator.free(stage_self[r]);
+        std.testing.allocator.free(stage_peer[r]);
+    };
+    for (0..8) |r| {
+        inputs[r] = try std.testing.allocator.alloc(u16, strip_rows * 3200);
+        stage_self[r] = try std.testing.allocator.alloc(u16, strip_rows * 3200);
+        stage_peer[r] = try std.testing.allocator.alloc(u16, strip_rows * 3200);
+        alloc_ok += 1;
+    }
+    for (shapes) |sh| {
+        const total_n = sh.m_rows * sh.row_elems;
+        try std.testing.expect(total_n * 2 <= max_b);
+        var row0: usize = 0;
+        while (row0 < sh.m_rows) : (row0 += strip_rows) {
+            const cur_rows = @min(strip_rows, sh.m_rows - row0);
+            const cur_n = cur_rows * sh.row_elems;
+            for (0..8) |r| {
+                for (0..cur_n) |i| {
+                    const gi = row0 * sh.row_elems + i;
+                    inputs[r][i] = @truncate((r *% 1315423911 +% gi *% 2654435761) >> 16);
+                }
+            }
+            // Phase 1: write self + push to (r ^ 4).
+            for (0..8) |r| {
+                const opp = r ^ 4;
+                @memcpy(stage_self[r][0..cur_n], inputs[r][0..cur_n]);
+                @memcpy(stage_peer[opp][0..cur_n], inputs[r][0..cur_n]);
+            }
+            // Phase 2: verify every rank reconstructs all 8 columns from local + 3 intra-island peers.
+            for (0..8) |r| {
+                const opp = r ^ 4;
+                const local_base = r & ~@as(usize, 3);
+                const local_rank = r & 3;
+                for (0..cur_rows) |t| {
+                    const src_off = t * sh.row_elems;
+                    @memcpy(row_buf[r * sh.row_elems .. (r + 1) * sh.row_elems], inputs[r][src_off .. src_off + sh.row_elems]);
+                    @memcpy(row_buf[opp * sh.row_elems .. (opp + 1) * sh.row_elems], stage_peer[r][src_off .. src_off + sh.row_elems]);
+                    for (1..4) |k| {
+                        const lp = local_base + ((local_rank + k) & 3);
+                        const op = lp ^ 4;
+                        @memcpy(row_buf[lp * sh.row_elems .. (lp + 1) * sh.row_elems], stage_self[lp][src_off .. src_off + sh.row_elems]);
+                        @memcpy(row_buf[op * sh.row_elems .. (op + 1) * sh.row_elems], stage_peer[lp][src_off .. src_off + sh.row_elems]);
+                    }
+                    for (0..8) |src_r| {
+                        try std.testing.expectEqualSlices(
+                            u16,
+                            inputs[src_r][src_off .. src_off + sh.row_elems],
+                            row_buf[src_r * sh.row_elems .. (src_r + 1) * sh.row_elems],
+                        );
+                    }
+                }
+            }
+        }
+    }
 }

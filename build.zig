@@ -740,6 +740,13 @@ fn buildAllHipModulesForArch(
             .forbid_insns = &.{"flat_load_|flat_store_"},
         },
         .{
+            .name = "hix2_v6_wo_a_soa_m6",
+            .max_vgprs = if (is_rdna3) "128" else "96",
+            .max_sgprs = "96",
+            .require_insns = &.{DOT4_I8},
+            .forbid_insns = &.{"flat_load_|flat_store_"},
+        },
+        .{
             .name = "hix2_v6_gemv_a8_plain8_soa_m4",
             .max_vgprs = if (is_rdna3) "80" else "64",
             .require_insns = &.{DOT4_I8},
@@ -2064,6 +2071,13 @@ fn buildAllHipModulesForArch(
         .{ .name = "hix2_mxfp8_moe_w8a16_gemm_32x128", .max_vgprs = if (is_rdna3) "144" else "96", .require_insns = if (is_rdna3) &.{ WMMA_F16, "global_load_.*slc" } else &.{ DOT2_F16, "global_load_.*slc" }, .forbid_insns = &.{"flat_load_|flat_store_"} },
         .{ .name = "hix2_mxfp4_moe_gemm_16x128_f16", .max_vgprs = if (is_rdna3) "96" else "64", .require_insns = if (is_rdna3) &.{ WMMA_F16, "global_load_.*slc" } else &.{ DOT2_F16, "global_load_.*slc" }, .forbid_insns = &.{"flat_load_|flat_store_"} },
         .{ .name = "hix2_mxfp8_moe_w8a16_gemm_16x128", .max_vgprs = if (is_rdna3) "112" else "64", .require_insns = if (is_rdna3) &.{ WMMA_F16, "global_load_.*slc" } else &.{ DOT2_F16, "global_load_.*slc" }, .forbid_insns = &.{"flat_load_|flat_store_"} },
+        .{ .name = "hix2_mxfp4_gemv_f16_m8", .max_vgprs = if (is_rdna3) "96" else "80", .require_insns = &.{ DOT2_F16, "global_load_.*slc" }, .forbid_insns = &.{"flat_load_|flat_store_"} },
+        .{ .name = "hix2_mxfp8_w8a16_gemv_m8", .max_vgprs = if (is_rdna3) "96" else "80", .require_insns = &.{ DOT2_F16, "global_load_.*slc" }, .forbid_insns = &.{"flat_load_|flat_store_"} },
+        .{ .name = "hix2_mxfp8_w8a16_gemv_m8_w1", .max_vgprs = if (is_rdna3) "80" else "64", .require_insns = &.{ DOT2_F16, "global_load_.*slc" }, .forbid_insns = &.{"flat_load_|flat_store_"} },
+        .{ .name = "hix2_mxfp8_w8a16_gemv_m8_16t", .max_vgprs = if (is_rdna3) "96" else "80", .require_insns = &.{ DOT2_F16, "global_load_.*slc" }, .forbid_insns = &.{"flat_load_|flat_store_"} },
+        .{ .name = "hix2_mxfp8_w13_swiglu_m8", .max_vgprs = if (is_rdna3) "120" else "96", .require_insns = &.{DOT2_F16}, .forbid_insns = &.{"flat_load_|flat_store_"} },
+        .{ .name = "hix2_mxfp8_w13_swiglu_m8_w1", .max_vgprs = if (is_rdna3) "112" else "96", .require_insns = &.{DOT2_F16}, .forbid_insns = &.{"flat_load_|flat_store_"} },
+        .{ .name = "hix2_mxfp8_wo_a_gemv", .max_vgprs = if (is_rdna3) "80" else "64", .require_insns = &.{DOT2_F16}, .forbid_insns = &.{"flat_load_|flat_store_"} },
     });
 
     _ = buildHipHsacoModule(b, kir_exe, llvm_bin, rocm_path, gpu_arch, multi_arch, filter, built_hsacos, "kernels/hip/deepseek41/dsv41_engram_mtp.hip", "dsv41_engram_mtp", isa_audit_step, &.{
@@ -2241,6 +2255,7 @@ fn buildAllHipModulesForArch(
         .{ .name = "hix2_ds41_clamped_swiglu", .max_vgprs = "32", .forbid_insns = &.{"flat_load_|flat_store_"} },
         .{ .name = "hix2_ds41_moe_accum", .max_vgprs = "32", .forbid_insns = &.{"flat_load_|flat_store_"} },
         .{ .name = "hix2_ds41_moe_accum_vec8", .max_vgprs = "48", .forbid_insns = &.{"flat_load_|flat_store_"} },
+        .{ .name = "hix2_ds41_moe_accum_vec8_p2p_stage", .max_vgprs = "64", .forbid_insns = &.{"flat_load_|flat_store_"} },
         .{ .name = "hix2_ds41_dense_bf16_gemv", .max_vgprs = "48", .require_insns = &.{"global_load_.*slc"}, .forbid_insns = &.{"flat_load_|flat_store_"} },
         .{ .name = "hix2_ds41_argmax_f32", .max_vgprs = "32", .forbid_insns = &.{"flat_load_|flat_store_"} },
         .{ .name = "hix2_ds41_argmax_pair_f32", .max_vgprs = "32", .forbid_insns = &.{"flat_load_|flat_store_"} },

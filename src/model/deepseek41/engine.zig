@@ -307,6 +307,7 @@ pub const DeepSeek41Engine = struct {
                 w_ranks[0].tp_plan.head_sharded,
                 w_ranks[0].tp_plan.head_vocab_local,
             );
+            mtp_rt_opt.?.setRdnaMode(backend_kind != .metal and backend_kind != .cpu);
             mtp_rt_opt.?.enforce_zero_eager_decode = cfg.enforce_zero_eager_decode and (backend_kind != .metal and backend_kind != .cpu);
         }
 

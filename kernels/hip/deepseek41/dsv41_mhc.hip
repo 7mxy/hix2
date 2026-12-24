@@ -374,7 +374,7 @@ __device__ __forceinline__ void ds41_mhc_p1_tile_impl(Hix2Ds41MhcGatesSplitArgs 
     G_CPTR(float) res32_b = reinterpret_cast<G_CPTR(float)>(a.res_va) + static_cast<uint64_t>(m_base) * dim4;
     G_CPTR(float) fn = reinterpret_cast<G_CPTR(float)>(a.fn_va);
 
-    __shared__ float s_red[4][9];
+    __shared__ float s_red[4][Tm][9];
     float sq[Tm];
     float p[Tm][8];
     #pragma unroll
@@ -467,22 +467,26 @@ __device__ __forceinline__ void ds41_mhc_p1_tile_impl(Hix2Ds41MhcGatesSplitArgs 
         if (t >= m_cnt) break;
         if (r_grp == 0u) {
             const float s = hix2_wave_sum_f32(sq[t]);
-            if (lane == 0u) s_red[wave][8] = s;
+            if (lane == 0u) s_red[wave][t][8] = s;
         }
         #pragma unroll
         for (int r = 0; r < 8; ++r) {
             const float s = hix2_wave_sum_f32(p[t][r]);
-            if (lane == 0u) s_red[wave][r] = s;
+            if (lane == 0u) s_red[wave][t][r] = s;
         }
-        __syncthreads();
+    }
+    __syncthreads();
+    if (tid < m_cnt * 8u) {
+        const uint32_t t = tid >> 3;
+        const uint32_t r = tid & 7u;
         const uint32_t m = m_base + t;
         G_PTR(float) dst = reinterpret_cast<G_PTR(float)>(a.part_va) + (static_cast<uint64_t>(m) * a.n_chunks + ch) * 25u;
-        if (tid < 8u) {
-            dst[r_base + tid] = (s_red[0][tid] + s_red[1][tid]) + (s_red[2][tid] + s_red[3][tid]);
-        } else if (r_grp == 0u && tid == 8u) {
-            dst[24u] = (s_red[0][8] + s_red[1][8]) + (s_red[2][8] + s_red[3][8]);
-        }
-        __syncthreads();
+        dst[r_base + r] = (s_red[0][t][r] + s_red[1][t][r]) + (s_red[2][t][r] + s_red[3][t][r]);
+    } else if (r_grp == 0u && tid < m_cnt * 8u + m_cnt) {
+        const uint32_t t = tid - m_cnt * 8u;
+        const uint32_t m = m_base + t;
+        G_PTR(float) dst = reinterpret_cast<G_PTR(float)>(a.part_va) + (static_cast<uint64_t>(m) * a.n_chunks + ch) * 25u;
+        dst[24u] = (s_red[0][t][8] + s_red[1][t][8]) + (s_red[2][t][8] + s_red[3][t][8]);
     }
 }
 

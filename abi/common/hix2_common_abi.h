@@ -206,6 +206,7 @@ enum {
     HIX2_AR_REC_LIVE  = 2u,
     HIX2_AR_REC_SEEN  = 4u,
     HIX2_P2P_FLAG_HOST_MAILBOX = 1u << 0,
+    HIX2_P2P_HIER_FLAG_PRESTAGED_L1 = 1u << 8,
 };
 
 #define HIX2_AR_SLOW_MS  2000ull

@@ -210,6 +210,20 @@ struct Hix2Ds41MoeAccumArgs {
     uint32_t has_shared;
 };
 
+struct Hix2Ds41MoeAccumP2pArgs {
+    uint64_t routed_va;    /* uint16_t[m_tokens * top_k, hidden] */
+    uint64_t shared_va;    /* uint16_t[m_tokens, hidden] or 0 */
+    uint64_t weights_va;   /* float[m_tokens, top_k] */
+    uint64_t p2p_state_va; /* Hix2P2pState* */
+    uint32_t m_tokens;
+    uint32_t hidden;
+    uint32_t top_k;
+    uint32_t has_shared;
+    uint32_t topo_pad;     /* [7:4]=group_size */
+    uint32_t pad0;
+    uint64_t pad1;
+};
+
 struct Hix2Ds41Int8QuantizeArgs {
     uint64_t src_f16_va; /* uint16_t[n_rows, dim] */
     uint64_t dst_i8_va;  /* int8_t[n_rows, dim] */
@@ -1047,6 +1061,7 @@ static_assert(sizeof(struct Hix2Ds41SparseMlaArgs) == 96, "Hix2Ds41SparseMlaArgs
 static_assert(sizeof(struct Hix2Ds41RouterArgs) == 72, "Hix2Ds41RouterArgs size");
 static_assert(sizeof(struct Hix2Ds41ClampedSwigluArgs) == 48, "Hix2Ds41ClampedSwigluArgs size");
 static_assert(sizeof(struct Hix2Ds41MoeAccumArgs) == 48, "Hix2Ds41MoeAccumArgs size");
+static_assert(sizeof(struct Hix2Ds41MoeAccumP2pArgs) == 64, "Hix2Ds41MoeAccumP2pArgs size");
 static_assert(sizeof(struct Hix2Ds41MoeBucketArgs) == 40, "Hix2Ds41MoeBucketArgs size");
 static_assert(sizeof(struct Hix2Ds41StridedCopy2dArgs) == 32, "Hix2Ds41StridedCopy2dArgs size");
 static_assert(sizeof(struct Hix2Ds41MhcGatesSplitArgs) == 80, "Hix2Ds41MhcGatesSplitArgs size");

@@ -764,6 +764,7 @@ pub const Ds41Kernels = struct {
     clamped_swiglu: hal.KernelDesc,
     moe_accum: hal.KernelDesc,
     moe_accum_vec8: ?hal.KernelDesc = null,
+    moe_accum_vec8_p2p_stage: ?hal.KernelDesc = null,
     dense_bf16_gemv: hal.KernelDesc,
     dense_bf16_gemm: ?hal.KernelDesc = null,
     argmax_f32: hal.KernelDesc,
@@ -803,6 +804,7 @@ pub const Ds41Kernels = struct {
     v6_gemv_a8_cid6_soa_m8: ?hal.KernelDesc = null,
     v6_gemv_a8_cid6_soa_grouped: ?hal.KernelDesc = null,
     v6_gemv_a8_soa_fast_grouped: ?hal.KernelDesc = null,
+    v6_wo_a_soa_m6: ?hal.KernelDesc = null,
     v6_gemv_a8_plain8_soa_m4: ?hal.KernelDesc = null,
     v6_gemv_a8_plain8_soa_m8: ?hal.KernelDesc = null,
     v6_gemm_a8_bm16: ?hal.KernelDesc = null,
@@ -923,6 +925,7 @@ pub const Ds41Kernels = struct {
             .clamped_swiglu = try device.getKernel(moe_mod, "hix2_ds41_clamped_swiglu"),
             .moe_accum = try device.getKernel(moe_mod, "hix2_ds41_moe_accum"),
             .moe_accum_vec8 = if (!is_metal) device.getKernel(moe_mod, "hix2_ds41_moe_accum_vec8") catch null else null,
+            .moe_accum_vec8_p2p_stage = if (!is_metal) device.getKernel(moe_mod, "hix2_ds41_moe_accum_vec8_p2p_stage") catch null else null,
             .dense_bf16_gemv = try device.getKernel(moe_mod, "hix2_ds41_dense_bf16_gemv"),
             .dense_bf16_gemm = device.getKernel(moe_mod, "hix2_ds41_dense_bf16_gemm") catch null,
             .argmax_f32 = try device.getKernel(moe_mod, "hix2_ds41_argmax_f32"),
@@ -1013,6 +1016,7 @@ pub const Ds41Kernels = struct {
                 out.v6_gemv_a8_cid6_soa_m8 = device.getKernel(v6_mod, "hix2_v6_gemv_a8_cid6_soa_m8") catch null;
                 out.v6_gemv_a8_cid6_soa_grouped = device.getKernel(v6_mod, "hix2_v6_gemv_a8_cid6_soa_grouped") catch null;
                 out.v6_gemv_a8_soa_fast_grouped = device.getKernel(v6_mod, "hix2_v6_gemv_a8_soa_fast_grouped") catch null;
+                out.v6_wo_a_soa_m6 = device.getKernel(v6_mod, "hix2_v6_wo_a_soa_m6") catch null;
                 out.v6_gemv_a8_plain8_soa_m4 = try device.getKernel(v6_mod, "hix2_v6_gemv_a8_plain8_soa_m4");
                 out.v6_gemv_a8_plain8_soa_m8 = try device.getKernel(v6_mod, "hix2_v6_gemv_a8_plain8_soa_m8");
                 out.v6_gemm_a8_bm16 = try device.getKernel(v6_mod, "hix2_v6_gemm_a8_bm16");
@@ -2606,7 +2610,7 @@ pub const Runner = struct {
         args: abi.Hix2Ds41MhcGatesSplitArgs,
     ) !void {
         if (!self.is_metal and self.mhc_tile_mode != .off) {
-            if (m_tokens >= 4) {
+            if (m_tokens > 8) {
                 if (rk.k.mhc_gates_p1_gemm) |kg| {
                     var g_args = args;
                     const n_chunks = selectMhcGatesP1Chunks(rk.live_cus, m_tokens, args.hidden);
@@ -2618,7 +2622,7 @@ pub const Runner = struct {
                     return;
                 }
             }
-            if (m_tokens >= 8) {
+            if (m_tokens >= 5) {
                 if (rk.k.mhc_gates_p1_m8) |k8| {
                     try self.sub(rk, k8, .{ 3, args.n_chunks, (m_tokens + 7) / 8 }, .{ 128, 1, 1 }, args);
                     try self.sub(rk, rk.k.mhc_gates_p2, .{ m_tokens, 1, 1 }, .{ 32, 1, 1 }, args);
@@ -2629,6 +2633,17 @@ pub const Runner = struct {
                 if (rk.k.mhc_gates_p1_m4) |k4| {
                     try self.sub(rk, k4, .{ 3, args.n_chunks, (m_tokens + 3) / 4 }, .{ 128, 1, 1 }, args);
                     try self.sub(rk, rk.k.mhc_gates_p2, .{ m_tokens, 1, 1 }, .{ 32, 1, 1 }, args);
+                    return;
+                }
+            }
+            if (m_tokens >= 4) {
+                if (rk.k.mhc_gates_p1_gemm) |kg| {
+                    var g_args = args;
+                    const n_chunks = selectMhcGatesP1Chunks(rk.live_cus, m_tokens, args.hidden);
+                    g_args.n_chunks = n_chunks;
+                    g_args.pad0 = 0;
+                    try self.sub(rk, kg, .{ 1, n_chunks, (m_tokens + 31) / 32 }, .{ 256, 1, 1 }, g_args);
+                    try self.sub(rk, rk.k.mhc_gates_p2, .{ m_tokens, 1, 1 }, .{ 32, 1, 1 }, g_args);
                     return;
                 }
             }
@@ -3253,20 +3268,31 @@ pub const Runner = struct {
                     // Use proven BK=128 bm64_bn128_plain8 (1.70 ms @ m=2048, 0.124 ms @ m=47 vs 4.73 ms / 0.166 ms for 64x128x64_plain8).
                     try self.sub(rk, rk.k.v6_gemm_a8_bm64_bn128_plain8.?, .{ (r + 127) / 128, (m_tokens + 63) / 64, 1 }, .{ 256, 1, 1 }, mm);
                 } else if (!use_w4a4_now and
-                    canUseDirectDenseSoaFast(hm.desc, m_tokens, r, k_cols) and
-                    rk.k.v6_pf_dot4_32x128x64_soa != null)
+                    ((canUseDirectDenseSoaFastBm64(hm.desc, m_tokens, r, k_cols, rk.live_cus) and rk.k.v6_pf_dot4_64x128x64_soa_fast != null) or
+                        (canUseDirectDenseSoaFast(hm.desc, m_tokens, r, k_cols) and rk.k.v6_pf_dot4_32x128x64_soa != null)))
                 {
                     // Direct-decode uniform non-plain8 Hi2 V6 SoA ({1,2,5,6,17,33}) in dense mode (cta_info_va==0),
                     // eliminating two-pass v6_decode_i8_soa_coop -> w_i8_pf_va -> v6_pf_dot4_64x128x64 HBM round-trips.
-                    try self.submitRdnaMoe32x128Soa(
-                        rk,
-                        mm,
-                        (r + 127) / 128,
-                        (m_tokens + 31) / 32,
-                        weights_mod.hi2DescCidMaskBit(hm.desc),
-                        false,
-                        false,
-                    );
+                    // Prefer BM=64 (2x fewer weight decodes/loads + L3 reuse) when the grid saturates live CUs.
+                    if (canUseDirectDenseSoaFastBm64(hm.desc, m_tokens, r, k_cols, rk.live_cus) and
+                        rk.k.v6_pf_dot4_64x128x64_soa_fast != null)
+                    {
+                        try self.sub(rk, rk.k.v6_pf_dot4_64x128x64_soa_fast.?, .{ (r + 127) / 128, (m_tokens + 63) / 64, 1 }, .{ 256, 1, 1 }, abi.Hix2V6GemmA8DualArgs{
+                            .base = mm,
+                            .descs3_va = 0,
+                            .out3_va = 0,
+                        });
+                    } else {
+                        try self.submitRdnaMoe32x128Soa(
+                            rk,
+                            mm,
+                            (r + 127) / 128,
+                            (m_tokens + 31) / 32,
+                            weights_mod.hi2DescCidMaskBit(hm.desc),
+                            false,
+                            false,
+                        );
+                    }
                 } else if (two_pass_k != null and dec_pass_k != null) {
                     const max_chunk_rows: u32 = @min(@max(self.rcfg.nax_row_chunk, 2048), 2048);
                     const n_kt = k_cols / 16;
@@ -4027,18 +4053,8 @@ pub const Runner = struct {
                     try self.sub(rk, rk.k.qwen4_moe_group_small_m.?, .{ 1, 1, 1 }, .{ 64, 1, 1 }, ga);
                     const k_fast_grp_mask: u64 = (@as(u64, 1) << 1) | (@as(u64, 1) << 2) | (@as(u64, 1) << 5) |
                         (@as(u64, 1) << 6) | (@as(u64, 1) << 17) | (@as(u64, 1) << 33);
-                    const w13_mask = eb.w1_cid_mask | eb.w3_cid_mask;
-                    const use_cid6_grp = eb.all_soa and !eb.has_cb3 and !eb.has_blk_scales and
-                        w13_mask == (@as(u64, 1) << 6) and rk.k.v6_gemv_a8_cid6_soa_grouped != null;
-                    const use_fast_grp = !use_cid6_grp and eb.all_soa and !eb.has_cb3 and !eb.has_blk_scales and
-                        w13_mask != 0 and (w13_mask & ~k_fast_grp_mask) == 0 and rk.k.v6_gemv_a8_soa_fast_grouped != null;
-                    const grp_k = if (use_cid6_grp)
-                        rk.k.v6_gemv_a8_cid6_soa_grouped.?
-                    else if (use_fast_grp)
-                        rk.k.v6_gemv_a8_soa_fast_grouped.?
-                    else
-                        rk.k.v6_gemv_a8_grouped.?;
-                    const grp_bx: u32 = if (use_cid6_grp or use_fast_grp) 128 else 256;
+                    const k_skip_fast_shard_bit: u32 = 1 << 4;
+                    const can_fast_grp = eb.all_soa and !eb.has_cb3 and !eb.has_blk_scales and rk.k.v6_gemv_a8_soa_fast_grouped != null;
                     const slc1: u32 = hi2_cache_hint.hi2V6CacheHintBitsWithMode(
                         rk.arch_spec_v,
                         m_tokens,
@@ -4051,6 +4067,35 @@ pub const Runner = struct {
                         arch_spec.useSlcForMoe(rk.arch_spec_v, m_tokens, eb.n_experts_local, h, inter_loc, arch_spec.hi2V6BpwX16(eb.desc0_w2.n_words)),
                         self.dlc_bypass_mode,
                     );
+                    const use_slc1 = arch_spec.v5GemvUseSlcFlags((slc1 & 1) != 0, false, util.env.isKirPrefetchEnabled()) |
+                        (slc1 & hi2_cache_hint.HI2V6_CACHE_HINT_DLC_BYPASS_MALL);
+                    const submit_grp = struct {
+                        fn run(
+                            s: *const Runner,
+                            rk_p: *const RankState,
+                            mask: u64,
+                            can_fast: bool,
+                            fast_mask: u64,
+                            skip_bit: u32,
+                            grid_x: u32,
+                            pairs_u: u32,
+                            base_args: abi.Hix2V5GemvA8GroupedArgs,
+                        ) !void {
+                            if (can_fast and mask == (@as(u64, 1) << 6) and rk_p.k.v6_gemv_a8_cid6_soa_grouped != null) {
+                                try s.sub(rk_p, rk_p.k.v6_gemv_a8_cid6_soa_grouped.?, .{ grid_x, pairs_u, 1 }, .{ 128, 1, 1 }, base_args);
+                            } else if (can_fast and mask != 0 and (mask & ~fast_mask) == 0) {
+                                try s.sub(rk_p, rk_p.k.v6_gemv_a8_soa_fast_grouped.?, .{ grid_x, pairs_u, 1 }, .{ 128, 1, 1 }, base_args);
+                            } else if (can_fast and (mask & fast_mask) != 0) {
+                                // Per-expert fast routing: fast shards run on 128t kernel; remaining experts skip them on 256t fallback.
+                                try s.sub(rk_p, rk_p.k.v6_gemv_a8_soa_fast_grouped.?, .{ grid_x, pairs_u, 1 }, .{ 128, 1, 1 }, base_args);
+                                var slow_args = base_args;
+                                slow_args.use_slc |= skip_bit;
+                                try s.sub(rk_p, rk_p.k.v6_gemv_a8_grouped.?, .{ grid_x, pairs_u, 1 }, .{ 256, 1, 1 }, slow_args);
+                            } else {
+                                try s.sub(rk_p, rk_p.k.v6_gemv_a8_grouped.?, .{ grid_x, pairs_u, 1 }, .{ 256, 1, 1 }, base_args);
+                            }
+                        }
+                    }.run;
                     const g1 = abi.Hix2V5GemvA8GroupedArgs{
                         .x_i8_va = rk.x_i8_va,
                         .x_sc_va = rk.x_sc_va,
@@ -4060,11 +4105,10 @@ pub const Runner = struct {
                         .out_va = rk.gate_buf_va,
                         .out_stride = inter_loc,
                         .out_f32 = 0,
-                        .use_slc = arch_spec.v5GemvUseSlcFlags((slc1 & 1) != 0, false, util.env.isKirPrefetchEnabled()) |
-                            (slc1 & hi2_cache_hint.HI2V6_CACHE_HINT_DLC_BYPASS_MALL),
+                        .use_slc = use_slc1,
                         .x_is_pid = 0,
                     };
-                    try self.sub(rk, grp_k, .{ (inter_loc + 15) / 16, pairs, 1 }, .{ grp_bx, 1, 1 }, g1);
+                    try submit_grp(self, rk, eb.w1_cid_mask, can_fast_grp, k_fast_grp_mask, k_skip_fast_shard_bit, (inter_loc + 15) / 16, pairs, g1);
                     const g3 = abi.Hix2V5GemvA8GroupedArgs{
                         .x_i8_va = rk.x_i8_va,
                         .x_sc_va = rk.x_sc_va,
@@ -4074,11 +4118,10 @@ pub const Runner = struct {
                         .out_va = rk.up_buf_va,
                         .out_stride = inter_loc,
                         .out_f32 = 0,
-                        .use_slc = arch_spec.v5GemvUseSlcFlags((slc1 & 1) != 0, false, util.env.isKirPrefetchEnabled()) |
-                            (slc1 & hi2_cache_hint.HI2V6_CACHE_HINT_DLC_BYPASS_MALL),
+                        .use_slc = use_slc1,
                         .x_is_pid = 0,
                     };
-                    try self.sub(rk, grp_k, .{ (inter_loc + 15) / 16, pairs, 1 }, .{ grp_bx, 1, 1 }, g3);
+                    try submit_grp(self, rk, eb.w3_cid_mask, can_fast_grp, k_fast_grp_mask, k_skip_fast_shard_bit, (inter_loc + 15) / 16, pairs, g3);
 
                     if (eb.has_variable_inter and rk.k.ds41_clamped_swiglu_fwht_i8_cta != null and rk.k.qwen4_moe_sort_tiles_1cta != null and (inter_loc & 127) == 0 and rk.w.mc.hi2_rot_in <= 128) {
                         const sa_s = abi.Hix2MoeSortTilesArgs{
@@ -4160,17 +4203,6 @@ pub const Runner = struct {
                         try self.quantizeActWithOff(rk, rk.gate_buf_va, pairs, inter_loc, eb.w2_col_off, rk.x_i8_va, rk.x_sc_va);
                     }
 
-                    const use_cid6_grp2 = eb.all_soa and !eb.has_cb3 and !eb.has_blk_scales and
-                        eb.w2_cid_mask == (@as(u64, 1) << 6) and rk.k.v6_gemv_a8_cid6_soa_grouped != null;
-                    const use_fast_grp2 = !use_cid6_grp2 and eb.all_soa and !eb.has_cb3 and !eb.has_blk_scales and
-                        eb.w2_cid_mask != 0 and (eb.w2_cid_mask & ~k_fast_grp_mask) == 0 and rk.k.v6_gemv_a8_soa_fast_grouped != null;
-                    const grp_k2 = if (use_cid6_grp2)
-                        rk.k.v6_gemv_a8_cid6_soa_grouped.?
-                    else if (use_fast_grp2)
-                        rk.k.v6_gemv_a8_soa_fast_grouped.?
-                    else
-                        rk.k.v6_gemv_a8_grouped.?;
-                    const grp_bx2: u32 = if (use_cid6_grp2 or use_fast_grp2) 128 else 256;
                     const g2 = abi.Hix2V5GemvA8GroupedArgs{
                         .x_i8_va = rk.x_i8_va,
                         .x_sc_va = rk.x_sc_va,
@@ -4184,7 +4216,7 @@ pub const Runner = struct {
                             (slc2 & hi2_cache_hint.HI2V6_CACHE_HINT_DLC_BYPASS_MALL),
                         .x_is_pid = 1,
                     };
-                    try self.sub(rk, grp_k2, .{ (h + 15) / 16, pairs, 1 }, .{ grp_bx2, 1, 1 }, g2);
+                    try submit_grp(self, rk, eb.w2_cid_mask, can_fast_grp, k_fast_grp_mask, k_skip_fast_shard_bit, (h + 15) / 16, pairs, g2);
                 } else {
                     const can_bn128 = (m_tokens >= 64 and
                         eb.all_soa and !eb.has_cb3 and !eb.has_blk_scales and
@@ -5574,7 +5606,14 @@ pub const Runner = struct {
                         in_vas[ri] = self.ranks[ri].engram_kv_shard_va;
                         out_vas[ri] = self.ranks[ri].engram_kv_va;
                     }
-                    try self.tp_group.?.allGatherRowsF16Async(in_vas[0..w], out_vas[0..w], m_tokens, el0.wkv.n_rows, self.tp_queues[0..w]);
+                    if (!self.is_metal and m_tokens >= 64) {
+                        self.tp_group.?.allGatherRowsI8WireF16Async(in_vas[0..w], out_vas[0..w], m_tokens, el0.wkv.n_rows, self.tp_queues[0..w]) catch |err| switch (err) {
+                            error.UnsupportedTopology => try self.tp_group.?.allGatherRowsF16Async(in_vas[0..w], out_vas[0..w], m_tokens, el0.wkv.n_rows, self.tp_queues[0..w]),
+                            else => return err,
+                        };
+                    } else {
+                        try self.tp_group.?.allGatherRowsF16Async(in_vas[0..w], out_vas[0..w], m_tokens, el0.wkv.n_rows, self.tp_queues[0..w]);
+                    }
                 }
                 for (self.ranks) |*rk| {
                     const el = rk.w.layers[li].engram.?;
@@ -6378,6 +6417,43 @@ pub const Runner = struct {
                     } else {
                         try self.sub(rk, rk.mk_opt.?.mxfp8_wo_a_gemm.?, .{ (wm.group_n + 63) / 64, (m_tokens + 63) / 64, o_groups_loc }, .{ 128, 1, 1 }, woa_args);
                     }
+                } else if (!self.is_metal and m_tokens <= 6 and o_groups_loc > 1 and
+                    @as(u32, m_tokens) * o_groups_loc <= 255 and
+                    (n_heads_loc * head_dim) == (o_groups_loc * o_grp_in) and
+                    (o_rank & 15) == 0 and lay.wo_a_descs_va != 0 and
+                    rk.k.v6_wo_a_soa_m6 != null and
+                    blk: {
+                        for (0..o_groups_loc) |g| {
+                            switch (lay.wo_a_groups[g]) {
+                                .hi2v6 => |hm| {
+                                    if ((hm.desc.flags & abi.HIX2_HI2V6_FLAG_SOA) == 0 or
+                                        (hm.desc.flags & abi.HIX2_HI2V6_FLAG_HAS_CB3) != 0 or
+                                        hm.desc.k_cols != o_grp_in or hm.desc.r_total != o_rank)
+                                    {
+                                        break :blk false;
+                                    }
+                                },
+                                else => break :blk false,
+                            }
+                        }
+                        break :blk true;
+                    })
+                {
+                    try self.quantizeAct(rk, rk.o_va, m_tokens * o_groups_loc, o_grp_in, rk.x_i8_va, rk.x_sc_va);
+                    const wo_a_args = abi.Hix2V5GemvA8Args{
+                        .x_i8_va = rk.x_i8_va,
+                        .x_sc_va = rk.x_sc_va,
+                        .desc_va = lay.wo_a_descs_va,
+                        .router_ids_va = 0,
+                        .out_va = rk.grouped_va,
+                        .m_tokens = m_tokens,
+                        .out_stride = o_rank,
+                        .expert_mod = o_groups_loc,
+                        .x_src_div = 1,
+                        .out_f32 = 0,
+                        .use_slc = arch_spec.v5GemvUseSlcFlags(false, false, util.env.isKirPrefetchEnabled()),
+                    };
+                    try self.sub(rk, rk.k.v6_wo_a_soa_m6.?, .{ o_rank / 16, o_groups_loc, 1 }, .{ 128, 1, 1 }, wo_a_args);
                 } else if (m_tokens == 1) {
                     for (0..o_groups_loc) |g| {
                         const grp_in_va = rk.o_va + @as(u64, g) * o_grp_in * 2;
@@ -6401,7 +6477,60 @@ pub const Runner = struct {
                     const in_elems = m_tokens * o_grp_in;
                     const out_elems = m_tokens * o_rank;
                     const can_strided_in = (!self.is_metal and rk.w.quant_mode == .hi2_v6 and rk.k.ds41_fwht_quant_i8_strided != null and (o_grp_in & 127) == 0 and rk.w.mc.hi2_rot_in <= 128);
-                    for (0..o_groups_loc) |g| {
+                    var all_strided_hi2 = can_strided_in and o_groups_loc > 1;
+                    if (all_strided_hi2) {
+                        for (0..o_groups_loc) |g| {
+                            if (lay.wo_a_groups[g] != .hi2v6) {
+                                all_strided_hi2 = false;
+                                break;
+                            }
+                        }
+                    }
+                    if (all_strided_hi2) {
+                        // Batch all o_groups_loc FWHT-128+INT8 quantizations into a single launch (grid.y = o_groups_loc).
+                        try self.sub(rk, rk.k.ds41_fwht_quant_i8_strided.?, .{ m_tokens, o_groups_loc, 1 }, .{ 256, 1, 1 }, abi.Hix2Ds41FwhtQuantStridedArgs{
+                            .x_va = rk.o_va,
+                            .out_i8_va = rk.x_i8_va,
+                            .out_sc_va = rk.x_sc_va,
+                            .n_rows = m_tokens,
+                            .k_cols = o_grp_in,
+                            .src_stride = row_in_stride,
+                            .rot_in = rk.w.mc.hi2_rot_in,
+                            .col_off = 0,
+                            .seed = rk.w.mc.hi2_col_seed,
+                        });
+                        if (lay.wo_a_descs_va != 0 and rk.k.v6_pf_dot4_64x128x64_soa_fast != null and
+                            canBatchWoASoaFast(lay.wo_a_groups[0..o_groups_loc], m_tokens, o_rank, o_grp_in, rk.live_cus))
+                        {
+                            // Single batched BM=64 GEMM across all o_groups_loc groups (blockIdx.z = group).
+                            try self.sub(rk, rk.k.v6_pf_dot4_64x128x64_soa_fast.?, .{ (o_rank + 127) / 128, (m_tokens + 63) / 64, o_groups_loc }, .{ 256, 1, 1 }, abi.Hix2V6GemmA8DualArgs{
+                                .base = abi.Hix2V5GemmA8Args{
+                                    .x_i8_va = rk.x_i8_va,
+                                    .x_sc_va = rk.x_sc_va,
+                                    .sorted_ids_va = 0,
+                                    .cta_info_va = 0,
+                                    .num_ctas_va = 0,
+                                    .descs_va = lay.wo_a_descs_va,
+                                    .out_va = rk.grouped_va,
+                                    .pairs = m_tokens,
+                                    .x_src_div = 1,
+                                    .out_stride = row_out_stride,
+                                    .expert_mod = 0,
+                                    .out_f32 = arch_spec.v5GemmOutF32Flags(false, util.env.isKirPrefetchEnabled()),
+                                    .split_k = 0,
+                                },
+                                .descs3_va = 0,
+                                .out3_va = 0,
+                            });
+                        } else {
+                            for (0..o_groups_loc) |g| {
+                                const grp_out_va = rk.grouped_va + @as(u64, g) * o_rank * 2;
+                                const g_x_i8 = rk.x_i8_va + @as(u64, g) * m_tokens * o_grp_in;
+                                const g_x_sc = rk.x_sc_va + @as(u64, g) * m_tokens * 4;
+                                try self.submitMatStrided(rk, lay.wo_a_groups[g], rk.q_idx_va, g_x_i8, g_x_sc, m_tokens, grp_out_va, row_out_stride);
+                            }
+                        }
+                    } else for (0..o_groups_loc) |g| {
                         const grp_in_va = rk.o_va + @as(u64, g) * o_grp_in * 2;
                         const grp_out_va = rk.grouped_va + @as(u64, g) * o_rank * 2;
                         const mat_g = lay.wo_a_groups[g];
@@ -7597,6 +7726,7 @@ pub const Runner = struct {
                     .trellismx => |eb| eb.is_ep,
                 };
                 const accum_use_wave_wts = (!self.is_metal and !need_wave_host and lay0_is_ep);
+                var prestaged_ar2 = false;
                 switch (lay0.experts) {
                     .trellismx => {
                         for (self.ranks) |*rk| {
@@ -7615,20 +7745,52 @@ pub const Runner = struct {
                         }
                     },
                     else => {
-                        for (self.ranks) |*rk| {
-                            const use_accum_vec8 = (!self.is_metal and (h & 7) == 0 and tk <= 16 and rk.k.moe_accum_vec8 != null and ((rk.routed_out_va | rk.shared_out_va | rk.delta_va) & 15) == 0);
-                            const accum_k = if (use_accum_vec8) rk.k.moe_accum_vec8.? else rk.k.moe_accum;
-                            const accum_gy: u32 = if (use_accum_vec8) (h + 2047) / 2048 else (h + 255) / 256;
-                            try self.sub(rk, accum_k, .{ m_tokens, accum_gy, 1 }, .{ 256, 1, 1 }, abi.Hix2Ds41MoeAccumArgs{
-                                .routed_va = rk.routed_out_va,
-                                .shared_va = rk.shared_out_va,
-                                .weights_va = if (accum_use_wave_wts) rk.wave_eweights_va else rk.eweights_va,
-                                .out_va = rk.delta_va,
-                                .m_tokens = m_tokens,
-                                .hidden = h,
-                                .top_k = tk,
-                                .has_shared = @intFromBool(rk.w.tp_plan.shared_active),
-                            });
+                        var can_prestage_l1 = (!self.is_metal and self.ranks.len > 1 and m_tokens >= 64 and
+                            (h & 7) == 0 and tk <= 16 and self.tp_group != null and
+                            self.tp_group.?.canPrestageHierMhcL1(@as(usize, m_tokens) * h));
+                        if (can_prestage_l1) {
+                            for (self.ranks) |*rk| {
+                                if (rk.k.moe_accum_vec8_p2p_stage == null or ((rk.routed_out_va | rk.shared_out_va) & 15) != 0) {
+                                    can_prestage_l1 = false;
+                                    break;
+                                }
+                            }
+                        }
+                        if (can_prestage_l1) {
+                            const tp = &self.tp_group.?;
+                            const topo_pad = tp.hierTopoPadForPrestage();
+                            for (self.ranks, 0..) |*rk, ri| {
+                                try self.sub(rk, rk.k.moe_accum_vec8_p2p_stage.?, .{ m_tokens, (h + 2047) / 2048, 1 }, .{ 256, 1, 1 }, abi.Hix2Ds41MoeAccumP2pArgs{
+                                    .routed_va = rk.routed_out_va,
+                                    .shared_va = rk.shared_out_va,
+                                    .weights_va = if (accum_use_wave_wts) rk.wave_eweights_va else rk.eweights_va,
+                                    .p2p_state_va = tp.state_vas[ri],
+                                    .m_tokens = m_tokens,
+                                    .hidden = h,
+                                    .top_k = tk,
+                                    .has_shared = @intFromBool(rk.w.tp_plan.shared_active),
+                                    .topo_pad = topo_pad,
+                                    .pad0 = 0,
+                                    .pad1 = 0,
+                                });
+                            }
+                            prestaged_ar2 = true;
+                        } else {
+                            for (self.ranks) |*rk| {
+                                const use_accum_vec8 = (!self.is_metal and (h & 7) == 0 and tk <= 16 and rk.k.moe_accum_vec8 != null and ((rk.routed_out_va | rk.shared_out_va | rk.delta_va) & 15) == 0);
+                                const accum_k = if (use_accum_vec8) rk.k.moe_accum_vec8.? else rk.k.moe_accum;
+                                const accum_gy: u32 = if (use_accum_vec8) (h + 2047) / 2048 else (h + 255) / 256;
+                                try self.sub(rk, accum_k, .{ m_tokens, accum_gy, 1 }, .{ 256, 1, 1 }, abi.Hix2Ds41MoeAccumArgs{
+                                    .routed_va = rk.routed_out_va,
+                                    .shared_va = rk.shared_out_va,
+                                    .weights_va = if (accum_use_wave_wts) rk.wave_eweights_va else rk.eweights_va,
+                                    .out_va = rk.delta_va,
+                                    .m_tokens = m_tokens,
+                                    .hidden = h,
+                                    .top_k = tk,
+                                    .has_shared = @intFromBool(rk.w.tp_plan.shared_active),
+                                });
+                            }
                         }
                     },
                 }
@@ -7636,9 +7798,23 @@ pub const Runner = struct {
                 if (do_prof) try profTick.tick(self, &p_acc, 7, &t_ph, use_gpu_ts, &ts_len);
                 var ffn_ar_mhc_fused = false;
                 if (self.ranks.len > 1) {
-                    ffn_ar_mhc_fused = try self.tryAllReduceMhcCombineF16(cur_prev_gates_vas[0..self.ranks.len], m_tokens, h, res_f32);
-                    if (!ffn_ar_mhc_fused) {
-                        try self.allReduceF16(getDeltaVa, @as(usize, m_tokens) * h);
+                    if (prestaged_ar2) {
+                        var res_vas: [abi.HIX2_TP_MAX_WORLD]u64 = undefined;
+                        for (0..self.ranks.len) |ri| res_vas[ri] = self.ranks[ri].res_va;
+                        try self.tp_group.?.allReduceMhcCombinePrestagedL1F16Async(
+                            res_vas[0..self.ranks.len],
+                            cur_prev_gates_vas[0..self.ranks.len],
+                            m_tokens,
+                            h,
+                            res_f32 != 0,
+                            self.tp_queues[0..self.ranks.len],
+                        );
+                        ffn_ar_mhc_fused = true;
+                    } else {
+                        ffn_ar_mhc_fused = try self.tryAllReduceMhcCombineF16(cur_prev_gates_vas[0..self.ranks.len], m_tokens, h, res_f32);
+                        if (!ffn_ar_mhc_fused) {
+                            try self.allReduceF16(getDeltaVa, @as(usize, m_tokens) * h);
+                        }
                     }
                 }
                 if (do_prof) try profTick.tick(self, &p_acc, 8, &t_ph, use_gpu_ts, &ts_len);
@@ -7664,7 +7840,7 @@ pub const Runner = struct {
         const rk0 = &self.ranks[0];
         const n_out: u32 = if (want_all_logits) m_tokens else 1;
         const head_tp = (self.ranks.len > 1 and rk0.w.tp_plan.head_sharded and rk0.k.argmax_pair_f32 != null and self.tp_group != null);
-        const lm_batched = self.is_metal and (n_out > 1 and n_out <= 8);
+        const lm_batched = (n_out > 1 and n_out <= 8);
         if (head_tp) {
             var val_vas: [abi.HIX2_TP_MAX_WORLD]u64 = undefined;
             var id_vas: [abi.HIX2_TP_MAX_WORLD]u64 = undefined;
@@ -9828,6 +10004,83 @@ pub fn canUseDirectDenseSoaFast(desc: abi.Hix2Hi2V6Desc, m_tokens: u32, r: u32, 
     if ((k_cols & 63) != 0 or r < 128 or (r & 127) != 0) return false;
     if (desc.uniform_cid < 0) return false;
     return (weights_mod.hi2DescCidMaskBit(desc) & k_direct_fast_mask) != 0;
+}
+
+pub fn canBatchWoASoaFast(
+    groups: []const weights_mod.Ds41Mat,
+    m_tokens: u32,
+    o_rank: u32,
+    o_grp_in: u32,
+    live_cus: u32,
+) bool {
+    if (groups.len <= 1 or m_tokens < 48) return false;
+    const ctas: u64 = @as(u64, (o_rank + 127) / 128) * @as(u64, (m_tokens + 63) / 64) * @as(u64, groups.len);
+    if (live_cus > 0 and ctas < @as(u64, live_cus)) return false;
+    if (live_cus == 0 and m_tokens < 128) return false;
+    for (groups) |g| {
+        switch (g) {
+            .hi2v6 => |hm| {
+                if (!canUseDirectDenseSoaFast(hm.desc, m_tokens, o_rank, o_grp_in)) return false;
+            },
+            else => return false,
+        }
+    }
+    return true;
+}
+
+test "canBatchWoASoaFast gating" {
+    var d = std.mem.zeroes(abi.Hix2Hi2V6Desc);
+    d.flags = abi.HIX2_HI2V6_FLAG_SOA;
+    d.blk_k = 0;
+    d.uniform_cid = 6;
+    const hm: weights_mod.Hi2MatrixGpu = .{
+        .desc = d,
+        .desc_va = 0x1000,
+        .blob_bytes = 256,
+    };
+    const g2 = [_]weights_mod.Ds41Mat{ .{ .hi2v6 = hm }, .{ .hi2v6 = hm } };
+    try std.testing.expect(canBatchWoASoaFast(&g2, 2048, 512, 2048, 72));
+    try std.testing.expect(canBatchWoASoaFast(&g2, 64, 512, 2048, 8));
+    try std.testing.expect(!canBatchWoASoaFast(g2[0..1], 2048, 512, 2048, 72));
+    try std.testing.expect(!canBatchWoASoaFast(&g2, 32, 512, 2048, 72));
+    // Reject plain8 (cid=23).
+    var dp = d;
+    dp.uniform_cid = 23;
+    const g_mixed = [_]weights_mod.Ds41Mat{ .{ .hi2v6 = hm }, .{ .hi2v6 = .{ .desc = dp, .desc_va = 0x2000, .blob_bytes = 256 } } };
+    try std.testing.expect(!canBatchWoASoaFast(&g_mixed, 2048, 512, 2048, 72));
+}
+
+pub fn canUseDirectDenseSoaFastBm64(desc: abi.Hix2Hi2V6Desc, m_tokens: u32, r: u32, k_cols: u32, live_cus: u32) bool {
+    if (!canUseDirectDenseSoaFast(desc, m_tokens, r, k_cols)) return false;
+    if (m_tokens < 48) return false;
+    const ctas: u64 = @as(u64, (r + 127) / 128) * @as(u64, (m_tokens + 63) / 64);
+    if (live_cus > 0) return ctas >= @as(u64, live_cus);
+    return m_tokens >= 128;
+}
+
+test "canUseDirectDenseSoaFastBm64 gating" {
+    var d = std.mem.zeroes(abi.Hix2Hi2V6Desc);
+    d.flags = abi.HIX2_HI2V6_FLAG_SOA;
+    d.blk_k = 0;
+    d.uniform_cid = 6;
+
+    // 72 CUs (V620): saturate on large dense prefill shapes, fall back to BM=32 on small grids.
+    try std.testing.expect(canUseDirectDenseSoaFastBm64(d, 2048, 5120, 5120, 72));
+    try std.testing.expect(canUseDirectDenseSoaFastBm64(d, 2048, 1536, 5120, 72));
+    try std.testing.expect(canUseDirectDenseSoaFastBm64(d, 2048, 512, 5120, 72));
+    try std.testing.expect(canUseDirectDenseSoaFastBm64(d, 128, 5120, 5120, 72));
+    try std.testing.expect(canUseDirectDenseSoaFastBm64(d, 48, 10240, 5120, 72));
+    try std.testing.expect(!canUseDirectDenseSoaFastBm64(d, 64, 5120, 5120, 72));
+    try std.testing.expect(!canUseDirectDenseSoaFastBm64(d, 256, 1536, 5120, 72));
+    try std.testing.expect(!canUseDirectDenseSoaFastBm64(d, 32, 10240, 5120, 72));
+
+    // Unknown CU count defaults to m_tokens >= 128.
+    try std.testing.expect(canUseDirectDenseSoaFastBm64(d, 128, 128, 64, 0));
+    try std.testing.expect(!canUseDirectDenseSoaFastBm64(d, 127, 5120, 5120, 0));
+
+    // Inherits base descriptor gating.
+    d.uniform_cid = 23;
+    try std.testing.expect(!canUseDirectDenseSoaFastBm64(d, 2048, 5120, 5120, 72));
 }
 
 test "canUseDirectDenseSoaFast gating" {

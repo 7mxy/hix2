@@ -2855,4 +2855,560 @@ __device__ __forceinline__ void kir_mxfp8_w8a8_sdot4_gemm_64x128_impl(Hix2Mxfp8G
     }
 }
 
+// ---------------------------------------------------------------------------
+// 12. Batched m<=8 MXFP4 / MXFP8 GEMV, Fused w1+w3+Clamped-SwiGLU & wo_a
+//     VGPR-tight HIP ports for DSpark draft decoding on RDNA2/RDNA3.
+//     Decodes one uint32 weight word at a time per m loop so register
+//     pressure stays <= 64 VGPRs (16w/simd on gfx1030) with 0v/0s spills.
+// ---------------------------------------------------------------------------
+
+__device__ __forceinline__ float mxfp_silu_f32(float x) {
+    return x / (1.0f + exp2f(-x * HIX2_LOG2E));
+}
+
+__device__ __forceinline__ float mxfp_subwarp16_sum_f32(float v) {
+    v = hix2_dpp_add_step<1>(v);
+    v = hix2_dpp_add_step<2>(v);
+    v = hix2_dpp_add_step<4>(v);
+    v = hix2_dpp_add_step<8>(v);
+    return v;
+}
+
+template <uint32_t SUB_LANES>
+__device__ __forceinline__ void kir_mxfp8_gemv_m8_row(
+    Hix2Mxfp8GemmArgs args, uint32_t k_lane, uint32_t n) {
+    const uint32_t m_lim = hix2_readfirst_u32((args.m_tokens < 8u) ? args.m_tokens : 8u);
+    if (n >= args.n_rows || m_lim == 0u) return;
+
+    const uint32_t K = args.k_cols;
+    const uint32_t gs = (args.group_size > 0u) ? args.group_size : K;
+    if (gs == 0u || (K % gs) != 0u) return;
+    const uint32_t groups = K / gs;
+    const bool k_major = (args.layout_flags & HIX2_MXFP_LAYOUT_N_MAJOR) == 0u;
+    const bool scale_2d32 = (args.layout_flags & HIX2_MXFP_LAYOUT_SCALE_2D32) != 0u;
+    const uint32_t n_sc = scale_2d32 ? (n >> 5) : n;
+    const uint32_t n_sc_stride = scale_2d32 ? ((args.n_rows + 31u) >> 5) : args.n_rows;
+    const uint32_t use_slc = hix2_readfirst_u32(args.use_slc);
+
+    G_CPTR(uint16_t) a16 = reinterpret_cast<G_CPTR(uint16_t)>(args.a_va);
+    G_CPTR(uint8_t) b_q = reinterpret_cast<G_CPTR(uint8_t)>(args.b_q_va);
+    G_CPTR(uint8_t) b_sc8 = reinterpret_cast<G_CPTR(uint8_t)>(args.b_scale_va);
+    G_CPTR(uint16_t) b_sc16 = reinterpret_cast<G_CPTR(uint16_t)>(args.b_scale_va);
+
+    float acc[8];
+    #pragma unroll
+    for (int m = 0; m < 8; ++m) acc[m] = 0.0f;
+
+    const bool fast_nm32 = !k_major && (gs == 32u) && ((K & 31u) == 0u) &&
+        ((args.b_q_va & 15ull) == 0ull) && ((args.a_va & 15ull) == 0ull);
+    const bool fast_nm = !k_major && ((K & 15u) == 0u) && ((gs & 15u) == 0u) &&
+        ((args.b_q_va & 15ull) == 0ull) && ((args.a_va & 15ull) == 0ull);
+
+    if (fast_nm32) {
+        G_CPTR(uint4) b_q4 = reinterpret_cast<G_CPTR(uint4)>(b_q + static_cast<uint64_t>(n) * K);
+        for (uint32_t g = k_lane; g < groups; g += SUB_LANES) {
+            const uint64_t sidx = static_cast<uint64_t>(n_sc) * groups + g;
+            const uint32_t sraw = (args.scale_mode == HIX2_MXFP_SCALE_F16_GRP)
+                ? static_cast<uint32_t>(b_sc16[sidx])
+                : static_cast<uint32_t>(b_sc8[sidx]);
+            const float w_scale = mxfp_scale_to_f32<true>(args.scale_mode, sraw);
+            #pragma unroll
+            for (uint32_t h = 0u; h < 2u; ++h) {
+                const uint4 bw = mxfp_load_u128(b_q4 + static_cast<uint64_t>(g) * 2u + h, use_slc);
+                const uint32_t k_off = g * 32u + h * 16u;
+                #pragma unroll
+                for (uint32_t m = 0u; m < 8u; ++m) {
+                    if (m < m_lim) {
+                        G_CPTR(uint4) ar4 = reinterpret_cast<G_CPTR(uint4)>(a16 + static_cast<uint64_t>(m) * K + k_off);
+                        const uint4 a0 = ar4[0];
+                        const uint4 a1 = ar4[1];
+                        float cdot = 0.0f;
+                        uint32_t h0, h1;
+                        mxfp_e4m3x4_to_raw_h2(bw.x, h0, h1);
+                        cdot = hix2_dot2_u32(h0, a0.x, cdot);
+                        cdot = hix2_dot2_u32(h1, a0.y, cdot);
+                        mxfp_e4m3x4_to_raw_h2(bw.y, h0, h1);
+                        cdot = hix2_dot2_u32(h0, a0.z, cdot);
+                        cdot = hix2_dot2_u32(h1, a0.w, cdot);
+                        mxfp_e4m3x4_to_raw_h2(bw.z, h0, h1);
+                        cdot = hix2_dot2_u32(h0, a1.x, cdot);
+                        cdot = hix2_dot2_u32(h1, a1.y, cdot);
+                        mxfp_e4m3x4_to_raw_h2(bw.w, h0, h1);
+                        cdot = hix2_dot2_u32(h0, a1.z, cdot);
+                        cdot = hix2_dot2_u32(h1, a1.w, cdot);
+                        acc[m] = fmaf(cdot, w_scale, acc[m]);
+                    }
+                }
+            }
+        }
+    } else if (fast_nm) {
+        G_CPTR(uint4) b_q4 = reinterpret_cast<G_CPTR(uint4)>(b_q + static_cast<uint64_t>(n) * K);
+        const uint32_t k_chunks = K >> 4;
+        const uint32_t c_per_g = gs >> 4;
+        for (uint32_t c = k_lane; c < k_chunks; c += SUB_LANES) {
+            const uint4 bw = mxfp_load_u128(b_q4 + c, use_slc);
+            const uint32_t g = c / c_per_g;
+            const uint64_t sidx = static_cast<uint64_t>(n_sc) * groups + g;
+            const uint32_t sraw = (args.scale_mode == HIX2_MXFP_SCALE_F16_GRP)
+                ? static_cast<uint32_t>(b_sc16[sidx])
+                : static_cast<uint32_t>(b_sc8[sidx]);
+            const float w_scale = mxfp_scale_to_f32<true>(args.scale_mode, sraw);
+            const uint32_t k_off = c * 16u;
+            #pragma unroll
+            for (uint32_t m = 0u; m < 8u; ++m) {
+                if (m < m_lim) {
+                    G_CPTR(uint4) ar4 = reinterpret_cast<G_CPTR(uint4)>(a16 + static_cast<uint64_t>(m) * K + k_off);
+                    const uint4 a0 = ar4[0];
+                    const uint4 a1 = ar4[1];
+                    float cdot = 0.0f;
+                    uint32_t h0, h1;
+                    mxfp_e4m3x4_to_raw_h2(bw.x, h0, h1);
+                    cdot = hix2_dot2_u32(h0, a0.x, cdot);
+                    cdot = hix2_dot2_u32(h1, a0.y, cdot);
+                    mxfp_e4m3x4_to_raw_h2(bw.y, h0, h1);
+                    cdot = hix2_dot2_u32(h0, a0.z, cdot);
+                    cdot = hix2_dot2_u32(h1, a0.w, cdot);
+                    mxfp_e4m3x4_to_raw_h2(bw.z, h0, h1);
+                    cdot = hix2_dot2_u32(h0, a1.x, cdot);
+                    cdot = hix2_dot2_u32(h1, a1.y, cdot);
+                    mxfp_e4m3x4_to_raw_h2(bw.w, h0, h1);
+                    cdot = hix2_dot2_u32(h0, a1.z, cdot);
+                    cdot = hix2_dot2_u32(h1, a1.w, cdot);
+                    acc[m] = fmaf(cdot, w_scale, acc[m]);
+                }
+            }
+        }
+    } else {
+        for (uint32_t k = k_lane; k < K; k += SUB_LANES) {
+            const uint32_t g = k / gs;
+            const uint64_t sidx = k_major
+                ? (static_cast<uint64_t>(g) * n_sc_stride + n_sc)
+                : (static_cast<uint64_t>(n_sc) * groups + g);
+            const uint32_t sraw = (args.scale_mode == HIX2_MXFP_SCALE_F16_GRP)
+                ? static_cast<uint32_t>(b_sc16[sidx])
+                : static_cast<uint32_t>(b_sc8[sidx]);
+            const float w_scale = mxfp_scale_to_f32<false>(args.scale_mode, sraw);
+            const uint64_t qidx = k_major
+                ? (static_cast<uint64_t>(k) * args.n_rows + n)
+                : (static_cast<uint64_t>(n) * K + k);
+            const float wv = mxfp_e4m3_to_f32(b_q[qidx]) * w_scale;
+            #pragma unroll
+            for (uint32_t m = 0u; m < 8u; ++m) {
+                if (m < m_lim) {
+                    acc[m] = fmaf(hix2_h_bits2f(a16[static_cast<uint64_t>(m) * K + k]), wv, acc[m]);
+                }
+            }
+        }
+    }
+
+    #pragma unroll
+    for (uint32_t m = 0u; m < 8u; ++m) {
+        if (m < m_lim) {
+            const float s = (SUB_LANES == 16u) ? mxfp_subwarp16_sum_f32(acc[m]) : hix2_wave_sum_f32(acc[m]);
+            if (k_lane == 0u) {
+                mxfp_store_out(args.c_va, static_cast<uint64_t>(m) * args.ldc + n, s, args.out_f32);
+            }
+        }
+    }
+}
+
+// Mode 0: 4 waves/WG (1 row/wave, grid ceil(N/4), block 128)
+// Mode 1: 1 wave/WG  (1 row/wave, grid N,         block 32)
+// Mode 2: 16-lane sub-warp (8 rows/WG, grid ceil(N/8), block 128)
+template <int MODE>
+__device__ __forceinline__ void kir_mxfp8_gemv_m8_impl(Hix2Mxfp8GemmArgs args) {
+    const uint32_t tid = static_cast<uint32_t>(threadIdx.x);
+    if constexpr (MODE == 2) {
+        const uint32_t sub = tid >> 4;
+        const uint32_t k_lane = tid & 15u;
+        kir_mxfp8_gemv_m8_row<16u>(args, k_lane, static_cast<uint32_t>(blockIdx.x) * 8u + sub);
+    } else if constexpr (MODE == 1) {
+        kir_mxfp8_gemv_m8_row<32u>(args, tid & 31u, static_cast<uint32_t>(blockIdx.x));
+    } else {
+        kir_mxfp8_gemv_m8_row<32u>(args, tid & 31u, static_cast<uint32_t>(blockIdx.x) * 4u + (tid >> 5));
+    }
+}
+
+template <bool SingleWave>
+__device__ __forceinline__ void kir_mxfp8_w13_swiglu_m8_impl(Hix2Mxfp8W13SwigluArgs args) {
+    const uint32_t tid = static_cast<uint32_t>(threadIdx.x);
+    const uint32_t lane = tid & 31u;
+    const uint32_t n = SingleWave
+        ? static_cast<uint32_t>(blockIdx.x)
+        : (static_cast<uint32_t>(blockIdx.x) * 4u + (tid >> 5));
+    const uint32_t m_lim = hix2_readfirst_u32((args.m_tokens < 8u) ? args.m_tokens : 8u);
+    if (n >= args.n_rows || m_lim == 0u) return;
+
+    const uint32_t K = args.k_cols;
+    const uint32_t gs = (args.group_size > 0u) ? args.group_size : K;
+    if (gs == 0u || (K % gs) != 0u) return;
+    const uint32_t groups = K / gs;
+    const bool k_major = (args.layout_flags & HIX2_MXFP_LAYOUT_N_MAJOR) == 0u;
+    const bool scale_2d32 = (args.layout_flags & HIX2_MXFP_LAYOUT_SCALE_2D32) != 0u;
+    const uint32_t n_sc = scale_2d32 ? (n >> 5) : n;
+    const uint32_t n_sc_stride = scale_2d32 ? ((args.n_rows + 31u) >> 5) : args.n_rows;
+
+    G_CPTR(uint16_t) a16 = reinterpret_cast<G_CPTR(uint16_t)>(args.a_va);
+    G_CPTR(uint8_t) w1_q = reinterpret_cast<G_CPTR(uint8_t)>(args.w1_q_va);
+    G_CPTR(uint8_t) w3_q = reinterpret_cast<G_CPTR(uint8_t)>(args.w3_q_va);
+    G_CPTR(uint8_t) w1_sc8 = reinterpret_cast<G_CPTR(uint8_t)>(args.w1_scale_va);
+    G_CPTR(uint16_t) w1_sc16 = reinterpret_cast<G_CPTR(uint16_t)>(args.w1_scale_va);
+    G_CPTR(uint8_t) w3_sc8 = reinterpret_cast<G_CPTR(uint8_t)>(args.w3_scale_va);
+    G_CPTR(uint16_t) w3_sc16 = reinterpret_cast<G_CPTR(uint16_t)>(args.w3_scale_va);
+
+    float acc1[8];
+    float acc3[8];
+    #pragma unroll
+    for (int m = 0; m < 8; ++m) {
+        acc1[m] = 0.0f;
+        acc3[m] = 0.0f;
+    }
+
+    const bool fast_nm32 = !k_major && (gs == 32u) && ((K & 31u) == 0u) &&
+        ((args.w1_q_va & 15ull) == 0ull) &&
+        ((args.w3_q_va & 15ull) == 0ull) &&
+        ((args.a_va & 15ull) == 0ull);
+
+    if (fast_nm32) {
+        G_CPTR(uint4) b1_q4 = reinterpret_cast<G_CPTR(uint4)>(w1_q + static_cast<uint64_t>(n) * K);
+        G_CPTR(uint4) b3_q4 = reinterpret_cast<G_CPTR(uint4)>(w3_q + static_cast<uint64_t>(n) * K);
+        for (uint32_t g = lane; g < groups; g += 32u) {
+            const uint64_t sidx = static_cast<uint64_t>(n_sc) * groups + g;
+            const uint32_t sr1 = (args.scale_mode == HIX2_MXFP_SCALE_F16_GRP)
+                ? static_cast<uint32_t>(w1_sc16[sidx])
+                : static_cast<uint32_t>(w1_sc8[sidx]);
+            const float ws1 = mxfp_scale_to_f32<true>(args.scale_mode, sr1);
+            #pragma unroll
+            for (uint32_t h = 0u; h < 2u; ++h) {
+                const uint4 bw1 = mxfp_load_u128(b1_q4 + static_cast<uint64_t>(g) * 2u + h, 0u);
+                const uint32_t k_off = g * 32u + h * 16u;
+                #pragma unroll
+                for (uint32_t m = 0u; m < 8u; ++m) {
+                    if (m < m_lim) {
+                        G_CPTR(uint4) ar4 = reinterpret_cast<G_CPTR(uint4)>(a16 + static_cast<uint64_t>(m) * K + k_off);
+                        const uint4 a0 = ar4[0];
+                        const uint4 a1 = ar4[1];
+                        float c1 = 0.0f;
+                        uint32_t h0, h1;
+                        mxfp_e4m3x4_to_raw_h2(bw1.x, h0, h1);
+                        c1 = hix2_dot2_u32(h0, a0.x, c1);
+                        c1 = hix2_dot2_u32(h1, a0.y, c1);
+                        mxfp_e4m3x4_to_raw_h2(bw1.y, h0, h1);
+                        c1 = hix2_dot2_u32(h0, a0.z, c1);
+                        c1 = hix2_dot2_u32(h1, a0.w, c1);
+                        mxfp_e4m3x4_to_raw_h2(bw1.z, h0, h1);
+                        c1 = hix2_dot2_u32(h0, a1.x, c1);
+                        c1 = hix2_dot2_u32(h1, a1.y, c1);
+                        mxfp_e4m3x4_to_raw_h2(bw1.w, h0, h1);
+                        c1 = hix2_dot2_u32(h0, a1.z, c1);
+                        c1 = hix2_dot2_u32(h1, a1.w, c1);
+                        acc1[m] = fmaf(c1, ws1, acc1[m]);
+                    }
+                }
+            }
+            const uint32_t sr3 = (args.scale_mode == HIX2_MXFP_SCALE_F16_GRP)
+                ? static_cast<uint32_t>(w3_sc16[sidx])
+                : static_cast<uint32_t>(w3_sc8[sidx]);
+            const float ws3 = mxfp_scale_to_f32<true>(args.scale_mode, sr3);
+            #pragma unroll
+            for (uint32_t h = 0u; h < 2u; ++h) {
+                const uint4 bw3 = mxfp_load_u128(b3_q4 + static_cast<uint64_t>(g) * 2u + h, 0u);
+                const uint32_t k_off = g * 32u + h * 16u;
+                #pragma unroll
+                for (uint32_t m = 0u; m < 8u; ++m) {
+                    if (m < m_lim) {
+                        G_CPTR(uint4) ar4 = reinterpret_cast<G_CPTR(uint4)>(a16 + static_cast<uint64_t>(m) * K + k_off);
+                        const uint4 a0 = ar4[0];
+                        const uint4 a1 = ar4[1];
+                        float c3 = 0.0f;
+                        uint32_t h0, h1;
+                        mxfp_e4m3x4_to_raw_h2(bw3.x, h0, h1);
+                        c3 = hix2_dot2_u32(h0, a0.x, c3);
+                        c3 = hix2_dot2_u32(h1, a0.y, c3);
+                        mxfp_e4m3x4_to_raw_h2(bw3.y, h0, h1);
+                        c3 = hix2_dot2_u32(h0, a0.z, c3);
+                        c3 = hix2_dot2_u32(h1, a0.w, c3);
+                        mxfp_e4m3x4_to_raw_h2(bw3.z, h0, h1);
+                        c3 = hix2_dot2_u32(h0, a1.x, c3);
+                        c3 = hix2_dot2_u32(h1, a1.y, c3);
+                        mxfp_e4m3x4_to_raw_h2(bw3.w, h0, h1);
+                        c3 = hix2_dot2_u32(h0, a1.z, c3);
+                        c3 = hix2_dot2_u32(h1, a1.w, c3);
+                        acc3[m] = fmaf(c3, ws3, acc3[m]);
+                    }
+                }
+            }
+        }
+    } else {
+        for (uint32_t k = lane; k < K; k += 32u) {
+            const uint32_t g = k / gs;
+            const uint64_t sidx = k_major
+                ? (static_cast<uint64_t>(g) * n_sc_stride + n_sc)
+                : (static_cast<uint64_t>(n_sc) * groups + g);
+            const uint32_t sr1 = (args.scale_mode == HIX2_MXFP_SCALE_F16_GRP)
+                ? static_cast<uint32_t>(w1_sc16[sidx])
+                : static_cast<uint32_t>(w1_sc8[sidx]);
+            const uint32_t sr3 = (args.scale_mode == HIX2_MXFP_SCALE_F16_GRP)
+                ? static_cast<uint32_t>(w3_sc16[sidx])
+                : static_cast<uint32_t>(w3_sc8[sidx]);
+            const uint64_t qidx = k_major
+                ? (static_cast<uint64_t>(k) * args.n_rows + n)
+                : (static_cast<uint64_t>(n) * K + k);
+            const float w1v = mxfp_e4m3_to_f32(w1_q[qidx]) * mxfp_scale_to_f32<false>(args.scale_mode, sr1);
+            const float w3v = mxfp_e4m3_to_f32(w3_q[qidx]) * mxfp_scale_to_f32<false>(args.scale_mode, sr3);
+            #pragma unroll
+            for (uint32_t m = 0u; m < 8u; ++m) {
+                if (m < m_lim) {
+                    const float av = hix2_h_bits2f(a16[static_cast<uint64_t>(m) * K + k]);
+                    acc1[m] = fmaf(av, w1v, acc1[m]);
+                    acc3[m] = fmaf(av, w3v, acc3[m]);
+                }
+            }
+        }
+    }
+
+    G_PTR(uint16_t) c16 = reinterpret_cast<G_PTR(uint16_t)>(args.c_va);
+    #pragma unroll
+    for (uint32_t m = 0u; m < 8u; ++m) {
+        if (m < m_lim) {
+            const float g_v = hix2_wave_sum_f32(acc1[m]);
+            const float u_v = hix2_wave_sum_f32(acc3[m]);
+            if (lane == 0u) {
+                // Round intermediates to f16 to match separate w1/w3 + clamped_swiglu numerically.
+                float g = hix2_h_bits2f(hix2_f2h_bits(g_v));
+                float u = hix2_h_bits2f(hix2_f2h_bits(u_v));
+                if (args.limit > 0.0f) {
+                    g = fminf(g, args.limit);
+                    u = fmaxf(-args.limit, fminf(u, args.limit));
+                }
+                c16[static_cast<uint64_t>(m) * args.ldc + n] = hix2_f2h_bits(mxfp_silu_f32(g) * u);
+            }
+        }
+    }
+}
+
+// Reads MXFP4 weights once across m_tokens <= 8.
+// Grid: (ceil(N/4), 1, 1), Block: (128).
+__device__ __forceinline__ void kir_mxfp4_gemv_f16_m8_impl(Hix2Mxfp4GemmArgs args) {
+    const uint32_t tid = static_cast<uint32_t>(threadIdx.x);
+    const uint32_t wave = tid >> 5;
+    const uint32_t lane = tid & 31u;
+    const uint32_t n = static_cast<uint32_t>(blockIdx.x) * 4u + wave;
+    const uint32_t m_lim = hix2_readfirst_u32((args.m_tokens < 8u) ? args.m_tokens : 8u);
+    if (n >= args.n_rows || m_lim == 0u) return;
+
+    const uint32_t K = args.k_cols;
+    const uint32_t groups = K >> 5;
+    const bool k_major = (args.layout_flags & HIX2_MXFP_LAYOUT_N_MAJOR) == 0u;
+    const uint32_t use_slc = hix2_readfirst_u32(args.use_slc);
+    const bool fast_nm = !k_major && ((args.a_va & 15ull) == 0ull) && ((args.b_q_va & 15ull) == 0ull);
+
+    G_CPTR(uint16_t) a16 = reinterpret_cast<G_CPTR(uint16_t)>(args.a_va);
+    G_CPTR(uint8_t) b_sc = reinterpret_cast<G_CPTR(uint8_t)>(args.b_scale_va);
+
+    float acc[8];
+    #pragma unroll
+    for (int m = 0; m < 8; ++m) acc[m] = 0.0f;
+
+    if (fast_nm) {
+        G_CPTR(uint4) b_q4 = reinterpret_cast<G_CPTR(uint4)>(args.b_q_va) + static_cast<uint64_t>(n) * groups;
+        G_CPTR(uint8_t) s_row = b_sc + static_cast<uint64_t>(n) * groups;
+        G_CPTR(uint32_t) a_u32 = reinterpret_cast<G_CPTR(uint32_t)>(args.a_va);
+        const uint32_t a_stride_u32 = K >> 1;
+        for (uint32_t g = lane; g < groups; g += 32u) {
+            const uint4 bw = mxfp_load_u128(b_q4 + g, use_slc);
+            const float w_scale = mxfp_ue8m0_to_f32<false>(s_row[g]);
+            auto step_p = [&](uint32_t wp, uint32_t p_idx) __attribute__((always_inline)) {
+                uint32_t dq[4];
+                mxfp4_dequant_8_f16(wp, dq);
+                G_CPTR(uint32_t) ar = a_u32 + static_cast<uint64_t>(g) * 16u + p_idx * 4u;
+                #pragma unroll
+                for (uint32_t m = 0u; m < 8u; ++m) {
+                    if (m < m_lim) {
+                        const uint4 av = *reinterpret_cast<G_CPTR(uint4)>(ar);
+                        float d = 0.0f;
+                        d = hix2_dot2_u32(dq[0], av.x, d);
+                        d = hix2_dot2_u32(dq[1], av.y, d);
+                        d = hix2_dot2_u32(dq[2], av.z, d);
+                        d = hix2_dot2_u32(dq[3], av.w, d);
+                        acc[m] = fmaf(d, w_scale, acc[m]);
+                        asm volatile("" : "+v"(acc[m]));
+                    }
+                    ar += a_stride_u32;
+                }
+            };
+            step_p(bw.x, 0u);
+            step_p(bw.y, 1u);
+            step_p(bw.z, 2u);
+            step_p(bw.w, 3u);
+        }
+    } else {
+        G_CPTR(uint8_t) b_q8 = reinterpret_cast<G_CPTR(uint8_t)>(args.b_q_va);
+        for (uint32_t g = lane; g < groups; g += 32u) {
+            const uint64_t sidx = k_major
+                ? (static_cast<uint64_t>(g) * args.n_rows + n)
+                : (static_cast<uint64_t>(n) * groups + g);
+            const float w_scale = mxfp_ue8m0_to_f32<false>(b_sc[sidx]);
+            for (uint32_t p = 0u; p < 4u; ++p) {
+                uint32_t w = 0u;
+                if (k_major) {
+                    const uint64_t kb = static_cast<uint64_t>(g) * 16u + p * 4u;
+                    #pragma unroll
+                    for (uint32_t b = 0u; b < 4u; ++b) {
+                        const uint8_t vb = (use_slc != 0u)
+                            ? __builtin_nontemporal_load(b_q8 + (kb + b) * args.n_rows + n)
+                            : b_q8[(kb + b) * args.n_rows + n];
+                        w |= static_cast<uint32_t>(vb) << (b * 8u);
+                    }
+                } else {
+                    const uint64_t kb = static_cast<uint64_t>(n) * (K >> 1) + static_cast<uint64_t>(g) * 16u + p * 4u;
+                    #pragma unroll
+                    for (uint32_t b = 0u; b < 4u; ++b) {
+                        const uint8_t vb = (use_slc != 0u)
+                            ? __builtin_nontemporal_load(b_q8 + kb + b)
+                            : b_q8[kb + b];
+                        w |= static_cast<uint32_t>(vb) << (b * 8u);
+                    }
+                }
+                uint32_t dq[4];
+                mxfp4_dequant_8_f16(w, dq);
+                G_CPTR(uint16_t) ar = a16 + static_cast<uint64_t>(g) * 32u + p * 8u;
+                #pragma unroll
+                for (uint32_t m = 0u; m < 8u; ++m) {
+                    if (m < m_lim) {
+                        float d = 0.0f;
+                        #pragma unroll
+                        for (int i = 0; i < 4; ++i) {
+                            const uint32_t aw = static_cast<uint32_t>(ar[i * 2 + 0]) |
+                                                (static_cast<uint32_t>(ar[i * 2 + 1]) << 16);
+                            d = hix2_dot2_u32(dq[i], aw, d);
+                        }
+                        acc[m] = fmaf(d, w_scale, acc[m]);
+                        asm volatile("" : "+v"(acc[m]));
+                    }
+                    ar += K;
+                }
+            }
+        }
+    }
+
+    #pragma unroll
+    for (uint32_t m = 0u; m < 8u; ++m) {
+        if (m < m_lim) {
+            const float s = hix2_wave_sum_f32(acc[m]);
+            if (lane == 0u) {
+                mxfp_store_out(args.c_va, static_cast<uint64_t>(m) * args.ldc + n, s, args.out_f32);
+            }
+        }
+    }
+}
+
+// Batched contiguous o_groups MXFP8 wo_a GEMV.
+// Grid: (ceil(group_n/4), o_groups, 1), Block: (128).
+__device__ __forceinline__ void kir_mxfp8_wo_a_gemv_impl(Hix2Ds41Mxfp8WoAArgs args) {
+    const uint32_t tid = static_cast<uint32_t>(threadIdx.x);
+    const uint32_t wave = tid >> 5;
+    const uint32_t lane = tid & 31u;
+    const uint32_t g = static_cast<uint32_t>(blockIdx.y);
+    const uint32_t n = static_cast<uint32_t>(blockIdx.x) * 4u + wave;
+    if (g >= args.o_groups || n >= args.group_n || args.m_tokens == 0u) return;
+
+    const uint32_t K = args.group_k;
+    const uint32_t gs = 32u;
+    const uint32_t groups = K / gs;
+    const uint32_t a_stride = args.o_groups * K;
+    const uint32_t c_stride = args.o_groups * args.group_n;
+    const uint32_t a_col_off = g * K;
+    const uint32_t c_col_off = g * args.group_n + n;
+    const bool k_major = (args.layout_flags & HIX2_MXFP_LAYOUT_N_MAJOR) == 0u;
+    const bool scale_2d32 = (args.layout_flags & HIX2_MXFP_LAYOUT_SCALE_2D32) != 0u;
+    const uint32_t n_sc = scale_2d32 ? (n >> 5) : n;
+    const uint32_t n_sc_stride = scale_2d32 ? ((args.group_n + 31u) >> 5) : args.group_n;
+
+    G_CPTR(uint16_t) a16 = reinterpret_cast<G_CPTR(uint16_t)>(args.a_va) + a_col_off;
+    G_CPTR(uint8_t) b_q = reinterpret_cast<G_CPTR(uint8_t)>(args.b_q_va) + static_cast<uint64_t>(g) * args.q_stride;
+    G_CPTR(uint8_t) b_sc8 = reinterpret_cast<G_CPTR(uint8_t)>(args.b_scale_va) + static_cast<uint64_t>(g) * args.sc_stride;
+    G_CPTR(uint16_t) b_sc16 = reinterpret_cast<G_CPTR(uint16_t)>(args.b_scale_va) + static_cast<uint64_t>(g) * (args.sc_stride >> 1);
+    G_PTR(uint16_t) c16 = reinterpret_cast<G_PTR(uint16_t)>(args.c_va) + c_col_off;
+
+    const bool fast_nm = !k_major && ((K & 15u) == 0u) &&
+        ((reinterpret_cast<uint64_t>(b_q) & 15ull) == 0ull) &&
+        ((reinterpret_cast<uint64_t>(a16) & 15ull) == 0ull);
+
+    for (uint32_t b0 = 0u; b0 < args.m_tokens; b0 += 8u) {
+        const uint32_t m_lim = hix2_readfirst_u32((args.m_tokens - b0 < 8u) ? (args.m_tokens - b0) : 8u);
+        float acc[8];
+        #pragma unroll
+        for (int m = 0; m < 8; ++m) acc[m] = 0.0f;
+
+        if (fast_nm) {
+            G_CPTR(uint4) b_q4 = reinterpret_cast<G_CPTR(uint4)>(b_q + static_cast<uint64_t>(n) * K);
+            const uint32_t k_chunks = K >> 4;
+            for (uint32_t c = lane; c < k_chunks; c += 32u) {
+                const uint4 bw = mxfp_load_u128(b_q4 + c, 0u);
+                const uint32_t grp = c >> 1;
+                const uint64_t sidx = static_cast<uint64_t>(n_sc) * groups + grp;
+                const uint32_t sraw = (args.scale_mode == HIX2_MXFP_SCALE_F16_GRP)
+                    ? static_cast<uint32_t>(b_sc16[sidx])
+                    : static_cast<uint32_t>(b_sc8[sidx]);
+                const float w_scale = mxfp_scale_to_f32<true>(args.scale_mode, sraw);
+                const uint32_t k_off = c * 16u;
+                #pragma unroll
+                for (uint32_t m = 0u; m < 8u; ++m) {
+                    if (m < m_lim) {
+                        G_CPTR(uint4) ar4 = reinterpret_cast<G_CPTR(uint4)>(
+                            a16 + static_cast<uint64_t>(b0 + m) * a_stride + k_off);
+                        const uint4 a0 = ar4[0];
+                        const uint4 a1 = ar4[1];
+                        float cdot = 0.0f;
+                        uint32_t h0, h1;
+                        mxfp_e4m3x4_to_raw_h2(bw.x, h0, h1);
+                        cdot = hix2_dot2_u32(h0, a0.x, cdot);
+                        cdot = hix2_dot2_u32(h1, a0.y, cdot);
+                        mxfp_e4m3x4_to_raw_h2(bw.y, h0, h1);
+                        cdot = hix2_dot2_u32(h0, a0.z, cdot);
+                        cdot = hix2_dot2_u32(h1, a0.w, cdot);
+                        mxfp_e4m3x4_to_raw_h2(bw.z, h0, h1);
+                        cdot = hix2_dot2_u32(h0, a1.x, cdot);
+                        cdot = hix2_dot2_u32(h1, a1.y, cdot);
+                        mxfp_e4m3x4_to_raw_h2(bw.w, h0, h1);
+                        cdot = hix2_dot2_u32(h0, a1.z, cdot);
+                        cdot = hix2_dot2_u32(h1, a1.w, cdot);
+                        acc[m] = fmaf(cdot, w_scale, acc[m]);
+                    }
+                }
+            }
+        } else {
+            for (uint32_t k = lane; k < K; k += 32u) {
+                const uint32_t grp = k / gs;
+                const uint64_t sidx = k_major
+                    ? (static_cast<uint64_t>(grp) * n_sc_stride + n_sc)
+                    : (static_cast<uint64_t>(n_sc) * groups + grp);
+                const uint32_t sraw = (args.scale_mode == HIX2_MXFP_SCALE_F16_GRP)
+                    ? static_cast<uint32_t>(b_sc16[sidx])
+                    : static_cast<uint32_t>(b_sc8[sidx]);
+                const float w_scale = mxfp_scale_to_f32<false>(args.scale_mode, sraw);
+                const uint64_t qidx = k_major
+                    ? (static_cast<uint64_t>(k) * args.group_n + n)
+                    : (static_cast<uint64_t>(n) * K + k);
+                const float wv = mxfp_e4m3_to_f32(b_q[qidx]) * w_scale;
+                #pragma unroll
+                for (uint32_t m = 0u; m < 8u; ++m) {
+                    if (m < m_lim) {
+                        acc[m] = fmaf(hix2_h_bits2f(a16[static_cast<uint64_t>(b0 + m) * a_stride + k]), wv, acc[m]);
+                    }
+                }
+            }
+        }
+
+        #pragma unroll
+        for (uint32_t m = 0u; m < 8u; ++m) {
+            if (m < m_lim) {
+                const float s = hix2_wave_sum_f32(acc[m]);
+                if (lane == 0u) c16[static_cast<uint64_t>(b0 + m) * c_stride] = hix2_f2h_bits(s);
+            }
+        }
+    }
+}
+
 } // namespace hix2_kir

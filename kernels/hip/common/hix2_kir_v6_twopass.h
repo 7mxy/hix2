@@ -2005,8 +2005,9 @@ __device__ __forceinline__ void kir_v6_pf_dot4_bm_soa_fast_dual_impl(Hix2V6GemmA
     }
 
     const bool is_routed = (args.cta_info_va != 0ull);
-    if (!is_routed) return;
-    const uint32_t gy = hix2_readfirst_u32(*reinterpret_cast<G_CPTR(uint32_t)>(args.num_ctas_va));
+    const uint32_t gy = is_routed
+        ? hix2_readfirst_u32(*reinterpret_cast<G_CPTR(uint32_t)>(args.num_ctas_va))
+        : ((args.pairs + static_cast<uint32_t>(BM) - 1u) / static_cast<uint32_t>(BM));
     if (mb >= gy) return;
     {
         constexpr uint32_t kRastM = static_cast<uint32_t>(kTargetArch.default_rast_m(8, 4));
@@ -2025,21 +2026,31 @@ __device__ __forceinline__ void kir_v6_pf_dot4_bm_soa_fast_dual_impl(Hix2V6GemmA
         }
     }
 
-    G_CPTR(Hix2MoeCtaInfo) cta_info = reinterpret_cast<G_CPTR(Hix2MoeCtaInfo)>(args.cta_info_va);
-    const int role = kir_v6_moe_tile_pair_role(cta_info, mb, gy);
-    if constexpr (BM == 64) {
-        if (role != 1) return;
-    } else {
-        if (role != 0) return;
-    }
+    int32_t ci_start = 0;
+    int32_t ci_count = 0;
+    G_CPTR(Hix2Hi2V6Desc) desc = nullptr;
+    if (is_routed) {
+        G_CPTR(Hix2MoeCtaInfo) cta_info = reinterpret_cast<G_CPTR(Hix2MoeCtaInfo)>(args.cta_info_va);
+        const int role = kir_v6_moe_tile_pair_role(cta_info, mb, gy);
+        if constexpr (BM == 64) {
+            if (role != 1) return;
+        } else {
+            if (role != 0) return;
+        }
 
-    const Hix2MoeCtaInfo ci0 = cta_info[mb];
-    const int32_t ci_start = static_cast<int32_t>(__builtin_amdgcn_readfirstlane(ci0.start));
-    const int32_t ci_count = (BM == 64)
-        ? (32 + static_cast<int32_t>(__builtin_amdgcn_readfirstlane(cta_info[mb + 1u].count)))
-        : static_cast<int32_t>(__builtin_amdgcn_readfirstlane(ci0.count));
-    const uint32_t eid_u = hix2_readfirst_u32(static_cast<uint32_t>(ci0.eid));
-    G_CPTR(Hix2Hi2V6Desc) desc = reinterpret_cast<G_CPTR(Hix2Hi2V6Desc)>(args.descs_va) + (eid_u % args.expert_mod);
+        const Hix2MoeCtaInfo ci0 = cta_info[mb];
+        ci_start = static_cast<int32_t>(__builtin_amdgcn_readfirstlane(ci0.start));
+        ci_count = (BM == 64)
+            ? (32 + static_cast<int32_t>(__builtin_amdgcn_readfirstlane(cta_info[mb + 1u].count)))
+            : static_cast<int32_t>(__builtin_amdgcn_readfirstlane(ci0.count));
+        const uint32_t eid_u = hix2_readfirst_u32(static_cast<uint32_t>(ci0.eid));
+        desc = reinterpret_cast<G_CPTR(Hix2Hi2V6Desc)>(args.descs_va) + (eid_u % args.expert_mod);
+    } else {
+        desc = reinterpret_cast<G_CPTR(Hix2Hi2V6Desc)>(args.descs_va);
+        if (!dual_w13 && gridDim.z > 1u) {
+            desc += static_cast<uint32_t>(blockIdx.z);
+        }
+    }
 
     if ((desc->flags & HIX2_HI2V6_FLAG_SOA) == 0u || (desc->flags & HIX2_HI2V6_FLAG_HAS_CB3) != 0u ||
         (desc->blk_scale_va != 0ull && desc->blk_k > 0u) || desc->n_words == 0u || desc->n_words > 32u) {
@@ -2050,6 +2061,13 @@ __device__ __forceinline__ void kir_v6_pf_dot4_bm_soa_fast_dual_impl(Hix2V6GemmA
 
     const int N = static_cast<int>(hix2_readfirst_u32(desc->r_total));
     const int K = static_cast<int>(hix2_readfirst_u32(desc->k_cols));
+    if (!is_routed && !dual_w13 && gridDim.z > 1u) {
+        const uint32_t grp = static_cast<uint32_t>(blockIdx.z);
+        const bool grp_out_f32 = (hix2_readfirst_u32(args.out_f32) & HIX2_V5_GEMM_OUT_F32_BIT) != 0u;
+        args.x_i8_va += static_cast<uint64_t>(grp) * static_cast<uint64_t>(args.pairs) * static_cast<uint64_t>(K);
+        args.x_sc_va += static_cast<uint64_t>(grp) * static_cast<uint64_t>(args.pairs) * 4ull;
+        args.out_va += static_cast<uint64_t>(grp) * static_cast<uint64_t>(N) * (grp_out_f32 ? 4ull : 2ull);
+    }
     const uint32_t x_stride_k16 = (hix2_readfirst_u32(args.out_f32) >> HIX2_V5_GEMM_X_STRIDE_K16_SHIFT) & HIX2_V5_GEMM_X_STRIDE_K16_MASK;
     const int x_row_stride = (x_stride_k16 != 0u) ? static_cast<int>(x_stride_k16 << 4) : K;
     const int n_rt = N >> 4;
@@ -2078,13 +2096,22 @@ __device__ __forceinline__ void kir_v6_pf_dot4_bm_soa_fast_dual_impl(Hix2V6GemmA
     G_CPTR(float) x_sc = reinterpret_cast<G_CPTR(float)>(args.x_sc_va);
     if (tid < BM) {
         int32_t pid = -1;
-        if (tid < ci_count) {
-            pid = reinterpret_cast<G_CPTR(int32_t)>(args.sorted_ids_va)[ci_start + tid];
+        int32_t xrow = -1;
+        bool ok = false;
+        if (is_routed) {
+            if (tid < ci_count) {
+                pid = reinterpret_cast<G_CPTR(int32_t)>(args.sorted_ids_va)[ci_start + tid];
+            }
+            ok = (pid >= 0 && static_cast<uint32_t>(pid) < args.pairs);
+            xrow = ok
+                ? static_cast<int32_t>((args.x_src_div > 1u) ? (static_cast<uint32_t>(pid) / args.x_src_div) : static_cast<uint32_t>(pid))
+                : -1;
+        } else {
+            const int32_t row = static_cast<int32_t>(mb) * BM + tid;
+            ok = (static_cast<uint32_t>(row) < args.pairs);
+            pid = ok ? row : -1;
+            xrow = pid;
         }
-        const bool ok = (pid >= 0 && static_cast<uint32_t>(pid) < args.pairs);
-        const int32_t xrow = ok
-            ? static_cast<int32_t>((args.x_src_div > 1u) ? (static_cast<uint32_t>(pid) / args.x_src_div) : static_cast<uint32_t>(pid))
-            : -1;
         sh_id[tid] = ok ? pid : -1;
         sh_xrow[tid] = xrow;
         sh_xsc[tid] = (ok && x_sc != nullptr) ? x_sc[xrow] : 1.0f;
@@ -2101,7 +2128,8 @@ __device__ __forceinline__ void kir_v6_pf_dot4_bm_soa_fast_dual_impl(Hix2V6GemmA
     G_CPTR(uint32_t) codes = reinterpret_cast<G_CPTR(uint32_t)>(desc->codes_va);
     const uint32_t nw_u = hix2_readfirst_u32(desc->n_words);
 
-    const bool want_w_dlc = (kTargetArch.l3_infinity_cache_mb > 0);
+    // Bypass MALL/L3 only for single-use routed expert weights; dense weights reuse across M-tiles.
+    const bool want_w_dlc = is_routed && (kTargetArch.l3_infinity_cache_mb > 0);
     const uint64_t w_total_bytes = static_cast<uint64_t>(n_rt) * static_cast<uint64_t>(nw_u) * static_cast<uint64_t>(n_kt) * 4ull;
     const bool w_dlc_sr = want_w_dlc && (w_total_bytes > 0ull) && (w_total_bytes <= 0xFFFFFFFFull);
     const auto w_srsrc = kir_uniform_srsrc(

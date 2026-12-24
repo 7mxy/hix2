@@ -1276,6 +1276,7 @@ pub fn emitHi2V6GemmHip(allocator: std.mem.Allocator) ![]u8 {
         \\    const uint32_t m_cnt = (raw_cnt <= 6u) ? raw_cnt : 6u;
         \\
         \\    G_CPTR(Hix2Hi2V6Desc) desc = reinterpret_cast<G_CPTR(Hix2Hi2V6Desc)>(args.desc_va) + eid;
+        \\    if ((hix2_readfirst_u32(args.use_slc) & kHix2V6SkipFastShardBit) != 0u && v6_is_dsv41_fast_shard_desc(desc)) return;
         \\    const uint32_t n_rt = desc->r_total / HIX2_HI2V6_TILE_H;
         \\    if (rt >= n_rt) return;
         \\
@@ -1360,6 +1361,11 @@ pub fn emitHi2V6GemmHip(allocator: std.mem.Allocator) ![]u8 {
         \\extern "C" __global__ __launch_bounds__(128, 8)
         \\void hix2_v6_gemv_a8_soa_fast_grouped(Hix2V5GemvA8GroupedArgs args) {
         \\    v6_gemv_a8_soa_fast_grouped_impl(args);
+        \\}
+        \\
+        \\extern "C" __global__ __launch_bounds__(128) __attribute__((amdgpu_waves_per_eu(8, 12)))
+        \\void hix2_v6_wo_a_soa_m6(Hix2V5GemvA8Args args) {
+        \\    v6_gemv_a8_wo_a_soa_impl(args);
         \\}
         \\
         \\extern "C" __global__ __launch_bounds__(128, 12)
@@ -1814,6 +1820,45 @@ pub fn emitMxfpGemmHip(allocator: std.mem.Allocator) ![]u8 {
         \\extern "C" __global__ __launch_bounds__(256)
         \\void hix2_mxfp8_moe_w8a16_gemm_16x128(Hix2Mxfp8MoeArgs args) {
         \\    hix2_kir::kir_mxfp_moe_16x128_impl<true>(args);
+        \\}
+        \\
+        \\#if defined(HIX2_RDNA3)
+        \\extern "C" __global__ __launch_bounds__(128) __attribute__((amdgpu_waves_per_eu(10, 16)))
+        \\#else
+        \\extern "C" __global__ __launch_bounds__(128) __attribute__((amdgpu_waves_per_eu(12, 16)))
+        \\#endif
+        \\void hix2_mxfp4_gemv_f16_m8(Hix2Mxfp4GemmArgs args) {
+        \\    hix2_kir::kir_mxfp4_gemv_f16_m8_impl(args);
+        \\}
+        \\
+        \\extern "C" __global__ __launch_bounds__(128, 4)
+        \\void hix2_mxfp8_w8a16_gemv_m8(Hix2Mxfp8GemmArgs args) {
+        \\    hix2_kir::kir_mxfp8_gemv_m8_impl<0>(args);
+        \\}
+        \\
+        \\extern "C" __global__ __launch_bounds__(32)
+        \\void hix2_mxfp8_w8a16_gemv_m8_w1(Hix2Mxfp8GemmArgs args) {
+        \\    hix2_kir::kir_mxfp8_gemv_m8_impl<1>(args);
+        \\}
+        \\
+        \\extern "C" __global__ __launch_bounds__(128, 4)
+        \\void hix2_mxfp8_w8a16_gemv_m8_16t(Hix2Mxfp8GemmArgs args) {
+        \\    hix2_kir::kir_mxfp8_gemv_m8_impl<2>(args);
+        \\}
+        \\
+        \\extern "C" __global__ __launch_bounds__(128, 2)
+        \\void hix2_mxfp8_w13_swiglu_m8(Hix2Mxfp8W13SwigluArgs args) {
+        \\    hix2_kir::kir_mxfp8_w13_swiglu_m8_impl<false>(args);
+        \\}
+        \\
+        \\extern "C" __global__ __launch_bounds__(32)
+        \\void hix2_mxfp8_w13_swiglu_m8_w1(Hix2Mxfp8W13SwigluArgs args) {
+        \\    hix2_kir::kir_mxfp8_w13_swiglu_m8_impl<true>(args);
+        \\}
+        \\
+        \\extern "C" __global__ __launch_bounds__(128, 4)
+        \\void hix2_mxfp8_wo_a_gemv(Hix2Ds41Mxfp8WoAArgs args) {
+        \\    hix2_kir::kir_mxfp8_wo_a_gemv_impl(args);
         \\}
         \\
     );

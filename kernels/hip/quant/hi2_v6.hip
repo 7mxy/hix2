@@ -412,9 +412,14 @@ __device__ __forceinline__ void v6_coop_decode_batch4(
     auto issue_w = [&](int t, uint32_t& toff_o, int& cid_o, uint32_t& wlo_o, uint32_t& whi_o) __attribute__((always_inline)) {
         toff_o = hix2_readfirst_u32(hix2_v6_shfl_u32(toff_lane, static_cast<uint32_t>(kb + t)));
         cid_o = static_cast<int>(hix2_readfirst_u32(hix2_v6_shfl_u32(tcid_lane, static_cast<uint32_t>(kb + t))));
-        const uint32_t nw_p = (cid_o == 20) ? 26u
+        const uint32_t nw_p = (cid_o == 1) ? 16u
+            : ((cid_o == 33) ? 18u
+            : ((cid_o == 2) ? 20u
+            : ((cid_o == 5) ? 22u
+            : ((cid_o == 6) ? 24u
+            : (((cid_o == 20) || (cid_o == 17 && !has_cb3)) ? 26u
             : ((cid_o == 18 && !has_cb3) ? 30u
-            : ((cid_o == 9 || cid_o == 10 || cid_o == 25 || cid_o == 27) ? 32u : 0u));
+            : ((cid_o == 9 || cid_o == 10 || cid_o == 25 || cid_o == 27) ? 32u : 0u)))))));
         wlo_o = (lane < nw_p) ? hix2_v6_load_u32_codes_rt(codes, toff_o + lane, use_slc_s, dlc_bytes32) : 0u;
         if constexpr (PRELOAD_WHI) {
             const uint32_t nw_hi = (cid_o == 10) ? 2u : ((cid_o == 25) ? 8u : ((cid_o == 27) ? 10u : 0u));
@@ -5907,6 +5912,17 @@ __device__ __forceinline__ void v6_gemv_dsv41_fast_step4(
     }
 }
 
+__device__ __forceinline__ bool v6_is_dsv41_fast_shard_desc(G_CPTR(Hix2Hi2V6Desc) desc) {
+    const uint32_t dflags = hix2_readfirst_u32(desc->flags);
+    const uint32_t nw_u = hix2_readfirst_u32(desc->n_words);
+    const uint32_t ucid = hix2_readfirst_u32(static_cast<uint32_t>(desc->uniform_cid));
+    if ((dflags & HIX2_HI2V6_FLAG_SOA) == 0u || (dflags & HIX2_HI2V6_FLAG_HAS_CB3) != 0u ||
+        (desc->blk_scale_va != 0ull && desc->blk_k > 0u) || nw_u == 0u || nw_u > 26u) {
+        return false;
+    }
+    return (ucid == 1u || ucid == 2u || ucid == 5u || ucid == 6u || ucid == 17u || ucid == 33u);
+}
+
 // 128-thread Wave32 grouped GEMV covering all DeepSeek-V4.1 MoE shard CIDs {1,2,5,6,17,33}
 // (SoA, no cb3, no blk_scales, nw <= 26). Eliminates the 50% dead waves in 256-thread
 // hix2_v6_gemv_a8_grouped and keeps I-cache compact via a single shared main/tail loop.
@@ -5930,14 +5946,9 @@ __device__ __forceinline__ void v6_gemv_a8_soa_fast_grouped_impl(Hix2V5GemvA8Gro
     const uint32_t n_rt = hix2_readfirst_u32(desc->r_total / HIX2_HI2V6_TILE_H);
     if (rt >= n_rt) return;
 
-    const uint32_t dflags = hix2_readfirst_u32(desc->flags);
+    if (!v6_is_dsv41_fast_shard_desc(desc)) return;
     const uint32_t nw_u = hix2_readfirst_u32(desc->n_words);
     const uint32_t ucid = hix2_readfirst_u32(static_cast<uint32_t>(desc->uniform_cid));
-    if ((dflags & HIX2_HI2V6_FLAG_SOA) == 0u || (dflags & HIX2_HI2V6_FLAG_HAS_CB3) != 0u ||
-        (desc->blk_scale_va != 0ull && desc->blk_k > 0u) || nw_u == 0u || nw_u > 26u) {
-        return;
-    }
-    if (ucid != 1u && ucid != 2u && ucid != 5u && ucid != 6u && ucid != 17u && ucid != 33u) return;
 
     const uint32_t xr_lo_raw = hix2_readfirst_u32(*reinterpret_cast<G_CPTR(uint32_t)>(&grp->xrow[0]));
     const uint32_t xr_hi_raw = hix2_readfirst_u32(*reinterpret_cast<G_CPTR(uint32_t)>(&grp->xrow[4]));
@@ -6165,6 +6176,41 @@ __device__ __forceinline__ void v6_gemv_a8_soa_fast_grouped_impl(Hix2V5GemvA8Gro
     }
     v6_gemv_a8_multi_store<6, true>(
         desc, rt, wave, lane, m_cnt_u, 0u, xr_lo, xr_hi, op_lo, op_hi,
+        args.x_sc_va, args.out_va, args.out_stride, args.out_f32, mv);
+}
+
+// Batched contiguous o_groups HI2-v6 SoA GEMV for decode/verify wo_a (m_tokens <= 6).
+// Grid: (o_rank / 16, o_groups_loc, 1), Block: (128, 1, 1).
+__device__ __forceinline__ void v6_gemv_a8_wo_a_soa_impl(Hix2V5GemvA8Args args) {
+    const uint32_t rt = static_cast<uint32_t>(blockIdx.x);
+    const uint32_t g = static_cast<uint32_t>(blockIdx.y);
+    const uint32_t o_groups = hix2_readfirst_u32(args.expert_mod);
+    const uint32_t m_tot = hix2_readfirst_u32(args.m_tokens);
+    if (g >= o_groups || m_tot == 0u || m_tot > 6u || m_tot * o_groups > 255u) return;
+    const uint32_t tid = static_cast<uint32_t>(threadIdx.x);
+    const uint32_t wave = tid >> 5;
+    const uint32_t lane = tid & 31u;
+    if (wave >= 4u) return;
+
+    G_CPTR(Hix2Hi2V6Desc) desc = reinterpret_cast<G_CPTR(Hix2Hi2V6Desc)>(args.desc_va) + g;
+    if ((hix2_readfirst_u32(desc->flags) & HIX2_HI2V6_FLAG_SOA) == 0u) return;
+    const uint32_t n_rt = hix2_readfirst_u32(desc->r_total / HIX2_HI2V6_TILE_H);
+    if (rt >= n_rt) return;
+
+    uint32_t op_lo = 0u, op_hi = 0u;
+    #pragma unroll
+    for (uint32_t m = 0u; m < 6u; ++m) {
+        const uint32_t pid = (m < m_tot) ? (m * o_groups + g) : 0u;
+        if (m < 4u) op_lo |= (pid & 0xFFu) << (m * 8u);
+        else op_hi |= (pid & 0xFFu) << ((m - 4u) * 8u);
+    }
+    const uint32_t use_slc = hix2_readfirst_u32(args.use_slc) & (HIX2_V5_USE_SLC_BIT | HIX2_V5_DLC_BYPASS_BIT);
+    V6MultiRowVal mv = {};
+    v6_gemv_a8_multi_dot<6, true>(
+        desc, rt, wave, lane, m_tot, 0u, op_lo, op_hi,
+        args.x_i8_va, mv, use_slc, 0u);
+    v6_gemv_a8_multi_store<6, true>(
+        desc, rt, wave, lane, m_tot, 0u, op_lo, op_hi, op_lo, op_hi,
         args.x_sc_va, args.out_va, args.out_stride, args.out_f32, mv);
 }
 

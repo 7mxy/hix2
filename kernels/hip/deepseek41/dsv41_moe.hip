@@ -3,6 +3,8 @@
 #include "hix2_arch_spec.h"
 #include "hix2_common.h"
 #include "hix2_fwht.h"
+#include "hix2_kir_sched.h"
+#include "hix2_p2p_common.h"
 
 #ifndef HIX2_MOE_SKIP_EID
 #define HIX2_MOE_SKIP_EID 0xFFFFFFFFu
@@ -511,6 +513,7 @@ void hix2_ds41_router_gemm_i8(Hix2Ds41RouterGemmI8Args a) {
             if (has_next) {
                 prefetch_k64(kt64, x_pref, w_pref0, w_pref1);
             }
+            hix2_kir::KirSetPrioScope<1> prio_sdot;
             #pragma unroll 1
             for (uint32_t k4 = 0u; k4 < 4u; ++k4) {
                 const uint32_t kk_base = k4 << 2;
@@ -523,11 +526,15 @@ void hix2_ds41_router_gemm_i8(Hix2Ds41RouterGemmI8Args a) {
                     const uint4 ar_cur = *reinterpret_cast<const uint4*>(&sX[cur_buf][kk][m_swz]);
                     {
                         const uint4 wr0 = *reinterpret_cast<const uint4*>(&sW[cur_buf][kk][n_swz0]);
+                        hix2_kir::kir_sched_group<hix2_kir::kir_sched_mask::kDsRead, 2, 1>();
                         sdot_half(ar_cur, wr0, 0);
+                        hix2_kir::kir_sched_group<hix2_kir::kir_sched_mask::kValu, 16, 1>();
                     }
                     {
                         const uint4 wr1 = *reinterpret_cast<const uint4*>(&sW[cur_buf][kk][n_swz0 + 4u]);
+                        hix2_kir::kir_sched_group<hix2_kir::kir_sched_mask::kDsRead, 1, 1>();
                         sdot_half(ar_cur, wr1, 4);
+                        hix2_kir::kir_sched_group<hix2_kir::kir_sched_mask::kValu, 16, 1>();
                     }
                 }
             }
@@ -554,22 +561,48 @@ void hix2_ds41_router_gemm_i8(Hix2Ds41RouterGemmI8Args a) {
 
     G_PTR(float) scores = reinterpret_cast<G_PTR(float)>(a.scores_va);
     G_PTR(float) choices = reinterpret_cast<G_PTR(float)>(a.choices_va);
+    const uint32_t col_base = n_base + wn * 32u + ln * 8u;
+    const bool vec_out = ((a.n_experts & 7u) == 0u) && (((a.scores_va | a.choices_va) & 15ull) == 0ull) &&
+        (col_base + 7u < a.n_experts);
     #pragma unroll
     for (int r = 0; r < 4; ++r) {
         const uint32_t row = m_base + wm * 32u + lm * 4u + static_cast<uint32_t>(r);
         if (row < a.m_tokens) {
             const float xs = (x_sc != nullptr) ? x_sc[row] : 1.0f;
-            #pragma unroll
-            for (int c = 0; c < 8; ++c) {
-                const uint32_t col = n_base + wn * 32u + ln * 8u + static_cast<uint32_t>(c);
-                if (col < a.n_experts) {
+            if (vec_out) {
+                float sc_v[8];
+                float ch_v[8];
+                #pragma unroll
+                for (int c = 0; c < 8; ++c) {
                     const float dot = static_cast<float>(acc[r][c]) * (xs * ws_c[c]);
                     const float sc = (a.scoring_sqrtsoftplus != 0u)
                         ? sqrtf(fmaxf(ds41_softplus_f32(dot), 1.0e-30f))
                         : ds41_sigmoid_f32(dot);
-                    const uint64_t idx = static_cast<uint64_t>(row) * a.n_experts + col;
-                    scores[idx] = sc;
-                    choices[idx] = sc + b_c[c];
+                    sc_v[c] = sc;
+                    ch_v[c] = sc + b_c[c];
+                }
+                const uint64_t row_off = static_cast<uint64_t>(row) * a.n_experts + col_base;
+                *reinterpret_cast<G_PTR(float4)>(scores + row_off + 0u) =
+                    make_float4(sc_v[0], sc_v[1], sc_v[2], sc_v[3]);
+                *reinterpret_cast<G_PTR(float4)>(scores + row_off + 4u) =
+                    make_float4(sc_v[4], sc_v[5], sc_v[6], sc_v[7]);
+                *reinterpret_cast<G_PTR(float4)>(choices + row_off + 0u) =
+                    make_float4(ch_v[0], ch_v[1], ch_v[2], ch_v[3]);
+                *reinterpret_cast<G_PTR(float4)>(choices + row_off + 4u) =
+                    make_float4(ch_v[4], ch_v[5], ch_v[6], ch_v[7]);
+            } else {
+                #pragma unroll
+                for (int c = 0; c < 8; ++c) {
+                    const uint32_t col = col_base + static_cast<uint32_t>(c);
+                    if (col < a.n_experts) {
+                        const float dot = static_cast<float>(acc[r][c]) * (xs * ws_c[c]);
+                        const float sc = (a.scoring_sqrtsoftplus != 0u)
+                            ? sqrtf(fmaxf(ds41_softplus_f32(dot), 1.0e-30f))
+                            : ds41_sigmoid_f32(dot);
+                        const uint64_t idx = static_cast<uint64_t>(row) * a.n_experts + col;
+                        scores[idx] = sc;
+                        choices[idx] = sc + b_c[c];
+                    }
                 }
             }
         }
@@ -1137,10 +1170,12 @@ void hix2_ds41_clamped_swiglu_fwht_i8(Hix2Ds41ClampedSwigluFwhtArgs a) {
 }
 
 // Strided FWHT-128 + per-row INT8 quantization (eliminates wo_a input strided_copy_2d).
-// Grid: (n_rows, 1, 1), Block: (256, 1, 1). Requires (k_cols & 127) == 0, rot_in <= 128.
+// Grid: (n_rows, n_groups, 1), Block: (256, 1, 1). Requires (k_cols & 127) == 0, rot_in <= 128.
+// Setting grid.y > 1 batches wo_a groups contiguously into out_i8_va/out_sc_va (zero ABI change).
 extern "C" __global__ __launch_bounds__(256)
 void hix2_ds41_fwht_quant_i8_strided(Hix2Ds41FwhtQuantStridedArgs a) {
     const uint32_t r = blockIdx.x;
+    const uint32_t g = blockIdx.y;
     if (r >= a.n_rows || (a.k_cols & 127u) != 0u || a.rot_in > 128u) return;
     const uint32_t tid = threadIdx.x;
     const uint32_t wave = tid >> 5;
@@ -1149,9 +1184,12 @@ void hix2_ds41_fwht_quant_i8_strided(Hix2Ds41FwhtQuantStridedArgs a) {
     const uint32_t in_st = (a.src_stride > 0u) ? a.src_stride : k_cols;
     const uint32_t tiles = k_cols >> 7;
 
-    G_CPTR(uint16_t) x_row = reinterpret_cast<G_CPTR(uint16_t)>(a.x_va) + static_cast<uint64_t>(r) * in_st;
-    G_PTR(int8_t) out_i8 = reinterpret_cast<G_PTR(int8_t)>(a.out_i8_va) + static_cast<uint64_t>(r) * k_cols;
-    G_PTR(float) out_sc = reinterpret_cast<G_PTR(float)>(a.out_sc_va);
+    G_CPTR(uint16_t) x_row = reinterpret_cast<G_CPTR(uint16_t)>(a.x_va) +
+        static_cast<uint64_t>(g) * k_cols + static_cast<uint64_t>(r) * in_st;
+    G_PTR(int8_t) out_i8 = reinterpret_cast<G_PTR(int8_t)>(a.out_i8_va) +
+        (static_cast<uint64_t>(g) * a.n_rows + static_cast<uint64_t>(r)) * k_cols;
+    G_PTR(float) out_sc = reinterpret_cast<G_PTR(float)>(a.out_sc_va) +
+        static_cast<uint64_t>(g) * a.n_rows;
     __shared__ float s_red[8];
 
     auto eval_tile = [&](uint32_t col0, float (&f)[4]) __attribute__((always_inline)) {
@@ -1354,6 +1392,105 @@ void hix2_ds41_moe_accum_vec8(Hix2Ds41MoeAccumArgs a) {
         static_cast<uint32_t>(hix2_f2h_bits(acc[4])) | (static_cast<uint32_t>(hix2_f2h_bits(acc[5])) << 16),
         static_cast<uint32_t>(hix2_f2h_bits(acc[6])) | (static_cast<uint32_t>(hix2_f2h_bits(acc[7])) << 16));
     *reinterpret_cast<G_PTR(uint4)>(reinterpret_cast<G_PTR(uint16_t)>(a.out_va) + static_cast<uint64_t>(m) * a.hidden + d0) = out4;
+}
+
+// Fused MoE output accumulation -> hierarchical mode=3 P2P Level-1 staging.
+// Writes each 8-element FP16 output vector straight into the owning intra-island peer's
+// p1 stage slot (skipping delta_va write+read and the redundant Level-1 scatter loop).
+extern "C" __global__ __launch_bounds__(256)
+void hix2_ds41_moe_accum_vec8_p2p_stage(Hix2Ds41MoeAccumP2pArgs a) {
+    using p2p_v4u32 = uint32_t __attribute__((ext_vector_type(4)));
+    const uint32_t m = blockIdx.x;
+    const uint32_t tid = threadIdx.x;
+    const uint32_t d0 = (blockIdx.y * 256u + tid) * 8u;
+    if (m >= a.m_tokens || a.top_k > 16u || (a.hidden & 7u) != 0u || a.p2p_state_va == 0ull) return;
+    if (((a.routed_va | a.shared_va) & 15ull) != 0ull) return;
+
+    __shared__ float s_w[16];
+    __shared__ uint64_t s_max_bytes;
+    __shared__ uint32_t s_p1;
+    __shared__ uint32_t s_rank;
+    __shared__ uint32_t s_world;
+    __shared__ uint32_t s_group_base;
+    __shared__ uint32_t s_chunk_elems;
+    __shared__ uint32_t s_abort;
+
+    G_CPTR(float) weights = reinterpret_cast<G_CPTR(float)>(a.weights_va) + static_cast<uint64_t>(m) * a.top_k;
+    if (tid < a.top_k) s_w[tid] = weights[tid];
+    G_CPTR(Hix2P2pState) ps = reinterpret_cast<G_CPTR(Hix2P2pState)>(a.p2p_state_va);
+    if (tid == 0u) {
+        const uint32_t rank = ps->rank;
+        const uint32_t world = ps->world;
+        const Hix2P2pHierTopo topo = hix2_p2p_decode_hier_topo(world, rank, a.topo_pad);
+        const uint32_t n_elems = a.m_tokens * a.hidden;
+        const uint32_t n_vec_ceil = (n_elems + 7u) >> 3;
+        const uint32_t chunk_vecs = (topo.group_size >= 2u) ? ((n_vec_ceil + topo.group_size - 1u) / topo.group_size) : 0u;
+        const uint32_t seq_base = __hip_atomic_load(
+            reinterpret_cast<G_PTR(uint32_t)>(ps->seq_va), __ATOMIC_RELAXED, __HIP_MEMORY_SCOPE_AGENT);
+        const uint32_t timeout = (ps->timeout_va != 0ull)
+            ? __hip_atomic_load(reinterpret_cast<G_PTR(uint32_t)>(ps->timeout_va), __ATOMIC_RELAXED, __HIP_MEMORY_SCOPE_AGENT)
+            : 0u;
+        s_max_bytes = ps->max_bytes;
+        s_p1 = (seq_base + 1u) & 1u;
+        s_rank = rank;
+        s_world = world;
+        s_group_base = topo.group_base;
+        s_chunk_elems = chunk_vecs << 3;
+        s_abort = (timeout != 0u || chunk_vecs == 0u || topo.group_size < 2u || topo.n_islands < 2u) ? 1u : 0u;
+    }
+    __syncthreads();
+
+    if (s_abort != 0u || d0 >= a.hidden) return;
+    G_CPTR(uint16_t) routed = reinterpret_cast<G_CPTR(uint16_t)>(a.routed_va);
+    float acc[8] = { 0.0f, 0.0f, 0.0f, 0.0f, 0.0f, 0.0f, 0.0f, 0.0f };
+    for (uint32_t s = 0u; s < a.top_k; ++s) {
+        const float w = s_w[s];
+        if (w == 0.0f) continue;
+        const uint4 v4 = *reinterpret_cast<G_CPTR(uint4)>(routed + static_cast<uint64_t>(m * a.top_k + s) * a.hidden + d0);
+        float f0, f1, f2, f3, f4, f5, f6, f7;
+        hix2_unpack_h2_word(v4.x, f0, f1);
+        hix2_unpack_h2_word(v4.y, f2, f3);
+        hix2_unpack_h2_word(v4.z, f4, f5);
+        hix2_unpack_h2_word(v4.w, f6, f7);
+        acc[0] = fmaf(w, f0, acc[0]);
+        acc[1] = fmaf(w, f1, acc[1]);
+        acc[2] = fmaf(w, f2, acc[2]);
+        acc[3] = fmaf(w, f3, acc[3]);
+        acc[4] = fmaf(w, f4, acc[4]);
+        acc[5] = fmaf(w, f5, acc[5]);
+        acc[6] = fmaf(w, f6, acc[6]);
+        acc[7] = fmaf(w, f7, acc[7]);
+    }
+    if (a.has_shared != 0u && a.shared_va != 0ull) {
+        const uint4 sh4 = *reinterpret_cast<G_CPTR(uint4)>(
+            reinterpret_cast<G_CPTR(uint16_t)>(a.shared_va) + static_cast<uint64_t>(m) * a.hidden + d0);
+        float s0, s1, s2, s3, s4, s5, s6, s7;
+        hix2_unpack_h2_word(sh4.x, s0, s1);
+        hix2_unpack_h2_word(sh4.y, s2, s3);
+        hix2_unpack_h2_word(sh4.z, s4, s5);
+        hix2_unpack_h2_word(sh4.w, s6, s7);
+        acc[0] += s0; acc[1] += s1; acc[2] += s2; acc[3] += s3;
+        acc[4] += s4; acc[5] += s5; acc[6] += s6; acc[7] += s7;
+    }
+    const p2p_v4u32 rv{
+        static_cast<uint32_t>(hix2_f2h_bits(acc[0])) | (static_cast<uint32_t>(hix2_f2h_bits(acc[1])) << 16),
+        static_cast<uint32_t>(hix2_f2h_bits(acc[2])) | (static_cast<uint32_t>(hix2_f2h_bits(acc[3])) << 16),
+        static_cast<uint32_t>(hix2_f2h_bits(acc[4])) | (static_cast<uint32_t>(hix2_f2h_bits(acc[5])) << 16),
+        static_cast<uint32_t>(hix2_f2h_bits(acc[6])) | (static_cast<uint32_t>(hix2_f2h_bits(acc[7])) << 16),
+    };
+    const uint32_t idx = m * a.hidden + d0;
+    const uint32_t local_j = idx / s_chunk_elems;
+    const uint32_t local_off = idx - local_j * s_chunk_elems;
+    const uint32_t peer = s_group_base + local_j;
+    G_PTR(uint8_t) dst_b = reinterpret_cast<G_PTR(uint8_t)>(ps->peer_stage_va[peer]) +
+                           (static_cast<uint64_t>(s_p1) * s_world + s_rank) * s_max_bytes;
+    G_PTR(p2p_v4u32) dst4 = reinterpret_cast<G_PTR(p2p_v4u32)>(dst_b) + (local_off >> 3);
+    if (peer == s_rank) {
+        *reinterpret_cast<G_PTR(uint4)>(dst4) = make_uint4(rv[0], rv[1], rv[2], rv[3]);
+    } else {
+        __builtin_nontemporal_store(rv, dst4);
+    }
+    asm volatile("s_waitcnt_vscnt null, 0" ::: "memory");
 }
 
 // Single-pass fused mHC pre_mix + RMSNorm + FWHT-128 quantizer + optional unrotated router INT8 quantizer.

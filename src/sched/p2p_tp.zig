@@ -946,6 +946,27 @@ pub const TpGroup = struct {
         return self.allReduceHierModeExperimentalF16(in_vas, out_vas, n_elems, 7);
     }
 
+    pub fn canPrestageHierMhcL1(self: *const TpGroup, n_elems: usize) bool {
+        if (self.world < 4 or n_elems == 0 or (n_elems & 7) != 0) return false;
+        if (self.host_mailbox or self.has_asymmetric_shards or self.ar_hier_mhc_f16[0] == null) return false;
+        if (self.hier_mode == .off) return false;
+        const hier_g: u32 = if (self.hier_group_size >= 2 and self.hier_group_size <= self.world)
+            self.hier_group_size
+        else if (self.hier_mode == .on and self.world >= 4 and (self.world & 1) == 0)
+            self.world / 2
+        else
+            return false;
+        if ((self.world % hier_g) != 0 or self.world / hier_g < 2) return false;
+        const wire_mode = selectHierWireMode(self.hier_prefill_mode, self.coded_mode, n_elems);
+        if (wire_mode != 3) return false;
+        return n_elems <= self.max_bytes / 2 and hierFitsHalfSlot(n_elems, hier_g, 3, self.max_bytes);
+    }
+
+    pub fn hierTopoPadForPrestage(self: *const TpGroup) u32 {
+        const cfg_g: u32 = if (self.hier_group_size >= 2) self.hier_group_size else 0;
+        return 3 | (cfg_g << 4) | abi.HIX2_P2P_HIER_FLAG_PRESTAGED_L1;
+    }
+
     /// Fused hierarchical 4+4 PLX FP16 AllReduce + mHC residual combine.
     /// Pass `out_vas == null` to skip writing `delta_va` completely (saves `2 * m * H * 2 B` HBM traffic).
     pub fn allReduceMhcCombineF16Async(
@@ -958,6 +979,36 @@ pub const TpGroup = struct {
         hidden: usize,
         res_is_f32: bool,
         ext_queues: []const hal.QueueHandle,
+    ) !void {
+        return self.allReduceMhcCombineF16AsyncImpl(in_vas, out_vas, res_vas, gates_vas, m_tokens, hidden, res_is_f32, ext_queues, false);
+    }
+
+    /// Variant for mode=3 when the upstream producer (e.g. `moe_accum_vec8_p2p_stage`)
+    /// already wrote each rank's 8-element FP16 shards directly into peers' `p1` stage buffers.
+    pub fn allReduceMhcCombinePrestagedL1F16Async(
+        self: *TpGroup,
+        res_vas: []const u64,
+        gates_vas: []const u64,
+        m_tokens: usize,
+        hidden: usize,
+        res_is_f32: bool,
+        ext_queues: []const hal.QueueHandle,
+    ) !void {
+        var zeros: [abi.HIX2_TP_MAX_WORLD]u64 = @splat(0);
+        return self.allReduceMhcCombineF16AsyncImpl(zeros[0..self.world], null, res_vas, gates_vas, m_tokens, hidden, res_is_f32, ext_queues, true);
+    }
+
+    fn allReduceMhcCombineF16AsyncImpl(
+        self: *TpGroup,
+        in_vas: []const u64,
+        out_vas: ?[]const u64,
+        res_vas: []const u64,
+        gates_vas: []const u64,
+        m_tokens: usize,
+        hidden: usize,
+        res_is_f32: bool,
+        ext_queues: []const hal.QueueHandle,
+        prestaged_l1: bool,
     ) !void {
         if (self.world <= 1 or m_tokens == 0 or hidden == 0) return;
         const n_elems = m_tokens * hidden;
@@ -975,6 +1026,7 @@ pub const TpGroup = struct {
         else
             return error.UnsupportedTopology;
         const wire_mode = selectHierWireMode(self.hier_prefill_mode, self.coded_mode, n_elems);
+        if (prestaged_l1 and (wire_mode != 3 or (n_elems & 7) != 0)) return error.UnsupportedTopology;
         if (n_elems > self.max_bytes / 2 or !hierFitsHalfSlot(n_elems, hier_g, wire_mode, self.max_bytes)) {
             return error.InvalidChunkSize;
         }
@@ -982,13 +1034,14 @@ pub const TpGroup = struct {
         const slot_idx = self.handoff_seq % HANDOFF_RING_LEN;
         self.handoff_seq +%= 1;
         const cfg_g: u32 = if (self.hier_group_size >= 2) self.hier_group_size else 0;
+        const pre_flag: u32 = if (prestaged_l1) abi.HIX2_P2P_HIER_FLAG_PRESTAGED_L1 else 0;
         const held_n = try self.holdAllLinks(ext_queues, false);
         var released = false;
         errdefer if (!released) self.releaseAllLinks(ext_queues, held_n) catch {};
         for (0..self.world) |r| {
             const args = abi.Hix2P2pAllReduceMhcArgs{
                 .p2p_state_va = self.state_vas[r],
-                .in_va = in_vas[r],
+                .in_va = if (prestaged_l1) 0 else in_vas[r],
                 .out_va = if (out_vas) |ov| ov[r] else 0,
                 .res_va = res_vas[r],
                 .gates_va = gates_vas[r],
@@ -996,7 +1049,7 @@ pub const TpGroup = struct {
                 .n_blocks = nblocks,
                 .hidden = @intCast(hidden),
                 .res_is_f32 = @intFromBool(res_is_f32),
-                .pad = (wire_mode & 7) | (cfg_g << 4),
+                .pad = (wire_mode & 7) | (cfg_g << 4) | pre_flag,
                 .pad1 = 0,
             };
             _ = try self.dispatchCollectiveKernel(r, self.ar_hier_mhc_f16[r].?, nblocks, std.mem.asBytes(&args), ext_queues, null, false, slot_idx);
@@ -3250,4 +3303,27 @@ test "shouldUseHierAllGatherI8 gating, wire sizing, accuracy and rank determinis
     nf_in[17] = std.math.nan(f32);
     refI8G32Roundtrip(&nf_in, true, &nf_out);
     try std.testing.expect(std.math.isPositiveInf(nf_out[3]) and std.math.isNegativeInf(nf_out[9]) and std.math.isNan(nf_out[17]));
+}
+
+test "mode=3 prestaged L1 sharding matches p2p_hier_4x2_impl vec8 alignment" {
+    const group_size: usize = 4;
+    for ([_]usize{ 2048 * 5120, 64 * 5120, 100 * 5120, 13 * 8 }) |n_elems| {
+        try std.testing.expectEqual(@as(usize, 0), n_elems & 7);
+        const n_vec_ceil = (n_elems + 7) / 8;
+        const chunk_vecs = (n_vec_ceil + group_size - 1) / group_size;
+        const chunk_elems = chunk_vecs * 8;
+        var seen: usize = 0;
+        var idx: usize = 0;
+        while (idx < n_elems) : (idx += 8) {
+            const local_j = idx / chunk_elems;
+            const local_off = idx - local_j * chunk_elems;
+            try std.testing.expect(local_j < group_size);
+            try std.testing.expectEqual(@as(usize, 0), local_off & 7);
+            try std.testing.expect(local_off + 8 <= chunk_elems);
+            try std.testing.expectEqual(local_j, (idx + 7) / chunk_elems);
+            seen += 8;
+        }
+        try std.testing.expectEqual(n_elems, seen);
+    }
+    try std.testing.expectEqual(@as(u32, 3 | (4 << 4) | abi.HIX2_P2P_HIER_FLAG_PRESTAGED_L1), @as(u32, 0x143));
 }

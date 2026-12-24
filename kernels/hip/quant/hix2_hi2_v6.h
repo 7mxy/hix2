@@ -11,6 +11,7 @@
 //   bit 2: HIX2_V5_KIR_PREFETCH_BIT  (HIX2_KIR_PREFETCH, #242)
 //   bit 3: HIX2_V5_DLC_BYPASS_BIT    (DLC-only BYPASS_MALL_KEEP_L2, 10C.5 / 10K P2)
 inline constexpr uint32_t kHix2V6UseDlcBypassMall = HIX2_V5_DLC_BYPASS_BIT;
+inline constexpr uint32_t kHix2V6SkipFastShardBit = (1u << 4);
 static_assert(kHix2V6UseDlcBypassMall == hix2_kir::kKirCacheHintDlc,
               "HIX2_V5_DLC_BYPASS_BIT must match hix2_kir::kKirCacheHintDlc");
 
@@ -1604,8 +1605,8 @@ __device__ __forceinline__ void hix2_v6_decode_tile_coop_w32_strided(
 
 // Pre-loaded `w_lo` (and optional `w_hi`) variant of `hix2_v6_decode_tile_coop_w32_fn`
 // for Batch-2/4 tile prefetching in non-SoA (`stride == 1`) decoders: caller pre-loads
-// `w_lo` for CID 20 (words 0..25), CID 18 (!has_cb3, words 0..29), and CID 9/10/25/27
-// (words 0..31), and when `HAS_WHI` is true also pre-loads `w_hi` for CID 10 (words 32..33),
+// `w_lo` for CID 1/33/2/5/6/17(!cb3)/20/18(!cb3)/9/10/25/27 (words 0..min(nw,32)-1),
+// and when `HAS_WHI` is true also pre-loads `w_hi` for CID 10 (words 32..33),
 // CID 25 (words 32..39), and CID 27 (words 32..41). Other CIDs fall back to `fn<USE_SLC>`.
 template <bool USE_SLC, bool HAS_WHI, typename GetDesc>
 __device__ __forceinline__ void hix2_v6_decode_tile_coop_w32_pre_impl(
@@ -1626,6 +1627,30 @@ __device__ __forceinline__ void hix2_v6_decode_tile_coop_w32_pre_impl(
     }
     if (cid == 18 && !has_cb3) {
         hix2_v6_decode_cid18_pre(ln, w_lo, q0_out, q1_out);
+        return;
+    }
+    if (cid == 6) {
+        hix2_v6_decode_cid6_pre(ln, w_lo, q0_out, q1_out);
+        return;
+    }
+    if (cid == 5) {
+        hix2_v6_decode_cid5_pre(ln, w_lo, q0_out, q1_out);
+        return;
+    }
+    if (cid == 2) {
+        hix2_v6_decode_cid2_pre(ln, w_lo, q0_out, q1_out);
+        return;
+    }
+    if (cid == 1) {
+        hix2_v6_decode_cid1_pre(ln, w_lo, q0_out, q1_out);
+        return;
+    }
+    if (cid == 33) {
+        hix2_v6_decode_cid33_pre(ln, w_lo, q0_out, q1_out);
+        return;
+    }
+    if (cid == 17 && !has_cb3) {
+        hix2_v6_decode_cid17_pre(ln, w_lo, q0_out, q1_out);
         return;
     }
     if (cid == 9) {

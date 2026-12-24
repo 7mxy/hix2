@@ -905,6 +905,11 @@ pub const MtpKvState = struct {
     next_main_pos: u32 = 0,
     has_seeded: bool = false,
 
+    pub fn setRdnaMode(self: *MtpRuntime, is_rdna: bool) void {
+        self.mk.is_rdna = is_rdna;
+        for (self.peers) |*p| p.mk.is_rdna = is_rdna;
+    }
+
     pub fn init(device: hal.DeviceHAL, dev_idx: u32, mem_kind: hal.MemKind, mc: *const model_config.ModelConfig, n_stages: usize, n_taps: u32) !MtpKvState {
         const win_cap: u32 = if (mc.sliding_window_size > 0) mc.sliding_window_size else 128;
         const hd: u32 = mc.head_dim;
@@ -975,6 +980,8 @@ pub const MtpKernels = struct {
     confidence: hal.KernelDesc,
     mxfp_moe_sort: hal.KernelDesc,
     safe_scale_f32_to_f16: hal.KernelDesc,
+    /// True on AMD RDNA (HIP) backends; prefers 4-wave GEMV over 1-wave `_w1` and avoids over-tiled `16x128` MXFP4 MoE at low local pairs.
+    is_rdna: bool = false,
 
     pub fn load(allocator: std.mem.Allocator, io: std.Io, device: hal.DeviceHAL, dev_idx: u32, hsaco_dir: []const u8) !MtpKernels {
         const mxfp_mod = try device.loadHsacoFile(allocator, io, dev_idx, hsaco_dir, "mxfp_gemm.hsaco");
@@ -1114,7 +1121,7 @@ pub fn launchMxfpMatmul(
         try device.submitKernelEx(q, mk.mxfp8_gemv_fast.?, .{ (mat.n_rows + 7) / 8, 1, 1 }, .{ 128, 1, 1 }, 0, std.mem.asBytes(&args), null, .{ .flush_doorbell = false });
     } else if (m_tokens > 1 and m_tokens <= 8 and mk.mxfp8_gemv_m8_16t != null and aligned_nm32 and mat.n_rows >= 8192 and mat.k_cols >= 512 and mat.k_cols <= 1536) {
         try device.submitKernelEx(q, mk.mxfp8_gemv_m8_16t.?, .{ (mat.n_rows + 7) / 8, 1, 1 }, .{ 128, 1, 1 }, 0, std.mem.asBytes(&args), null, .{ .flush_doorbell = false });
-    } else if (m_tokens > 1 and m_tokens <= 8 and mk.mxfp8_gemv_m8_w1 != null and aligned_nm32 and mat.n_rows <= 8192) {
+    } else if (!mk.is_rdna and m_tokens > 1 and m_tokens <= 8 and mk.mxfp8_gemv_m8_w1 != null and aligned_nm32 and mat.n_rows <= 8192) {
         try device.submitKernelEx(q, mk.mxfp8_gemv_m8_w1.?, .{ mat.n_rows, 1, 1 }, .{ 32, 1, 1 }, 0, std.mem.asBytes(&args), null, .{ .flush_doorbell = false });
     } else if (m_tokens > 1 and m_tokens <= 8 and mk.mxfp8_gemv_m8 != null) {
         try device.submitKernelEx(q, mk.mxfp8_gemv_m8.?, .{ (mat.n_rows + 3) / 4, 1, 1 }, .{ 128, 1, 1 }, 0, std.mem.asBytes(&args), null, .{ .flush_doorbell = false });
@@ -1232,9 +1239,10 @@ pub const DraftMoeDispatch = struct {
     use_16x128: bool,
 };
 
-pub fn selectDraftMoeDispatch(
+pub fn selectDraftMoeDispatchEx(
     mk: *const MtpKernels,
     is_mxfp4: bool,
+    ep_world: u32,
     b: u32,
     pairs: u32,
     n_experts: u32,
@@ -1243,8 +1251,11 @@ pub fn selectDraftMoeDispatch(
     w13_weight_stride: u32,
     w2_weight_stride: u32,
 ) DraftMoeDispatch {
+    const ep_w = @max(@as(u32, 1), ep_world);
+    const pairs_per_rank = (pairs + ep_w - 1) / ep_w;
+    const rdna_sparse_mxfp4 = mk.is_rdna and is_mxfp4 and pairs_per_rank <= 16;
     const has_16 = if (is_mxfp4) mk.mxfp4_moe_gemm_16x128 != null else mk.mxfp8_moe_gemm_16x128 != null;
-    const can_16 = b > 1 and has_16 and (h & 31) == 0 and (inter & 31) == 0 and (w13_weight_stride & 3) == 0 and (w2_weight_stride & 3) == 0;
+    const can_16 = !rdna_sparse_mxfp4 and b > 1 and has_16 and (h & 31) == 0 and (inter & 31) == 0 and (w13_weight_stride & 3) == 0 and (w2_weight_stride & 3) == 0;
     if (can_16) {
         return .{
             .block_m = 16,
@@ -1257,6 +1268,20 @@ pub fn selectDraftMoeDispatch(
         .max_blocks = (pairs + @min(pairs, n_experts) * 3) / 4 + 1,
         .use_16x128 = false,
     };
+}
+
+pub fn selectDraftMoeDispatch(
+    mk: *const MtpKernels,
+    is_mxfp4: bool,
+    b: u32,
+    pairs: u32,
+    n_experts: u32,
+    h: u32,
+    inter: u32,
+    w13_weight_stride: u32,
+    w2_weight_stride: u32,
+) DraftMoeDispatch {
+    return selectDraftMoeDispatchEx(mk, is_mxfp4, 1, b, pairs, n_experts, h, inter, w13_weight_stride, w2_weight_stride);
 }
 
 pub const MtpDraftOutput = struct {
@@ -1437,6 +1462,11 @@ pub const MtpRuntime = struct {
     tp_queues: [abi.HIX2_TP_MAX_WORLD]hal.QueueHandle = undefined,
     head_sharded: bool = false,
     head_vocab_local: u32 = 0,
+
+    pub fn setRdnaMode(self: *MtpRuntime, is_rdna: bool) void {
+        self.mk.is_rdna = is_rdna;
+        for (self.peers) |*p| p.mk.is_rdna = is_rdna;
+    }
 
     pub fn init(
         allocator: std.mem.Allocator,
@@ -2312,9 +2342,10 @@ pub const MtpRuntime = struct {
         h: u32,
         inter: u32,
     ) !void {
-        const disp = selectDraftMoeDispatch(
+        const disp = selectDraftMoeDispatchEx(
             rv.mk,
             st_w.experts_is_mxfp4,
+            rv.mw.ep_world,
             b,
             pairs,
             n_experts,
@@ -4652,4 +4683,129 @@ test "deepseek41 selectDraftMoeDispatch chooses 16x128 when aligned and falls ba
     try std.testing.expect(!fb.use_16x128);
     try std.testing.expectEqual(@as(u32, 4), fb.block_m);
     try std.testing.expectEqual(@as(u32, 37), fb.max_blocks);
+
+    // RDNA prefers Wave32 MXFP4 GEMV (block_m=4) over over-tiled 16x128 at sparse EP=8 local pairs,
+    // while keeping 16x128 for dense batches or MXFP8.
+    mk.mxfp4_moe_gemm_16x128 = fake_kd;
+    mk.is_rdna = true;
+    const rdna_ep8_15 = selectDraftMoeDispatchEx(&mk, true, 8, 5, 15, 32, 5120, 1536, 4096, 4096);
+    try std.testing.expect(!rdna_ep8_15.use_16x128);
+    try std.testing.expectEqual(@as(u32, 4), rdna_ep8_15.block_m);
+    const rdna_ep8_48 = selectDraftMoeDispatchEx(&mk, true, 8, 6, 48, 32, 5120, 1536, 4096, 4096);
+    try std.testing.expect(!rdna_ep8_48.use_16x128);
+    try std.testing.expectEqual(@as(u32, 4), rdna_ep8_48.block_m);
+    const rdna_ep1_big = selectDraftMoeDispatchEx(&mk, true, 1, 6, 48, 32, 5120, 1536, 4096, 4096);
+    try std.testing.expect(rdna_ep1_big.use_16x128);
+    const rdna_fp8_ep8 = selectDraftMoeDispatchEx(&mk, false, 8, 6, 48, 32, 5120, 1536, 4096, 4096);
+    try std.testing.expect(rdna_fp8_ep8.use_16x128);
+}
+
+test "deepseek41 launchMxfpMatmul prefers 4-wave mxfp8_gemv_m8 on RDNA over 1-wave w1" {
+    const Cap = struct {
+        sym: u64 = 0,
+        gx: u32 = 0,
+        bx: u32 = 0,
+        fn submitEx(
+            ctx: *anyopaque,
+            _: hal.QueueHandle,
+            kd: hal.KernelDesc,
+            grid: [3]u32,
+            block: [3]u32,
+            _: u32,
+            _: []const u8,
+            _: ?*hal.Signal,
+            _: hal.DispatchOpts,
+        ) hal.Error!void {
+            const self: *@This() = @ptrCast(@alignCast(ctx));
+            self.sym = kd.symbol_ptr;
+            self.gx = grid[0];
+            self.bx = block[0];
+        }
+    };
+    var cap: Cap = .{};
+    const vt: hal.DeviceHAL.VTable = .{
+        .initDevices = undefined,
+        .deinit = undefined,
+        .allocMem = undefined,
+        .importDmabuf = undefined,
+        .freeMem = undefined,
+        .enablePeerAccess = undefined,
+        .loadHsaco = undefined,
+        .getKernel = undefined,
+        .createQueue = undefined,
+        .destroyQueue = undefined,
+        .submitKernel = undefined,
+        .submitKernelEx = Cap.submitEx,
+        .flushQueue = undefined,
+        .submitBarrier = undefined,
+        .waitSignal = undefined,
+        .pollSignal = undefined,
+        .submitCopyAsync = undefined,
+        .submitCopyBatchAsync = undefined,
+        .copyH2D = undefined,
+        .copyD2H = undefined,
+        .allocSignal = undefined,
+        .freeSignal = undefined,
+        .simdCount = undefined,
+        .gfxTarget = undefined,
+        .beginGraphCapture = undefined,
+        .endGraphCapture = undefined,
+        .replayGraph = undefined,
+    };
+    const dev: hal.DeviceHAL = .{ .ctx = &cap, .vtable = &vt };
+    const q_dummy: hal.QueueHandle = .{ .dev_idx = 0, .idx = 0 };
+    const mk_kd = struct {
+        fn d(s: u64) hal.KernelDesc {
+            return .{ .module_idx = 0, .symbol_ptr = s, .kernarg_size = 64, .group_segment_size = 0, .private_segment_size = 0, .hidden_offset = null, .vgpr_count = 16 };
+        }
+    }.d;
+    var mk: MtpKernels = .{
+        .mxfp8_gemv = mk_kd(1),
+        .mxfp8_gemv_fast = null,
+        .mxfp8_gemv_fast_w1 = null,
+        .mxfp8_gemv_m8 = mk_kd(2),
+        .mxfp8_gemv_m8_w1 = mk_kd(3),
+        .mxfp8_gemv_m8_16t = null,
+        .mxfp8_w13_swiglu_m8 = mk_kd(4),
+        .mxfp8_w13_swiglu_m8_w1 = mk_kd(5),
+        .mxfp8_gemm = mk_kd(6),
+        .mxfp8_gemm_64 = null,
+        .mxfp4_gemv = mk_kd(7),
+        .mxfp4_gemv_m8 = mk_kd(8),
+        .mxfp4_gemm = mk_kd(9),
+        .mxfp4_gemm_64 = null,
+        .mxfp4_moe_gemv = mk_kd(10),
+        .mxfp4_moe_gemm = mk_kd(11),
+        .mxfp8_moe_gemv = mk_kd(12),
+        .mxfp8_moe_gemm = mk_kd(13),
+        .mxfp8_wo_a_gemv = mk_kd(14),
+        .mxfp8_wo_a_gemm = null,
+        .concat_taps = mk_kd(15),
+        .kv_commit = mk_kd(16),
+        .sparse_attn = mk_kd(17),
+        .sparse_attn_mqa = null,
+        .markov_bias = mk_kd(18),
+        .markov_bias_step = null,
+        .confidence = mk_kd(19),
+        .mxfp_moe_sort = mk_kd(20),
+        .safe_scale_f32_to_f16 = mk_kd(21),
+        .is_rdna = true,
+    };
+    const mat: Mxfp8MatrixGpu = .{ .q_va = 0x1000, .sc_va = 0x2000, .n_rows = 5120, .k_cols = 512, .group_size = 32 };
+    // RDNA picks 4-wave mxfp8_gemv_m8 (block=128) over 1-wave _w1 (block=32).
+    try launchMxfpMatmul(dev, q_dummy, &mk, mat, false, 0x3000, 5, 0x4000);
+    try std.testing.expectEqual(@as(u64, 2), cap.sym);
+    try std.testing.expectEqual(@as(u32, 1280), cap.gx);
+    try std.testing.expectEqual(@as(u32, 128), cap.bx);
+    // RDNA picks mxfp4_gemv_f16_m8 for m=5.
+    try launchMxfpMatmul(dev, q_dummy, &mk, mat, true, 0x3000, 5, 0x4000);
+    try std.testing.expectEqual(@as(u64, 8), cap.sym);
+    try std.testing.expectEqual(@as(u32, 1280), cap.gx);
+    try std.testing.expectEqual(@as(u32, 128), cap.bx);
+    // Metal keeps 1-wave _w1 preference for n_rows <= 8192.
+    mk.is_rdna = false;
+    try launchMxfpMatmul(dev, q_dummy, &mk, mat, false, 0x3000, 5, 0x4000);
+    try std.testing.expectEqual(@as(u64, 3), cap.sym);
+    try std.testing.expectEqual(@as(u32, 5120), cap.gx);
+    try std.testing.expectEqual(@as(u32, 32), cap.bx);
 }

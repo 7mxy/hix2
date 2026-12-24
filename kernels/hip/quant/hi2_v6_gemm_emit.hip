@@ -153,6 +153,7 @@ void hix2_v6_gemv_a8_grouped(Hix2V5GemvA8GroupedArgs args) {
     const uint32_t m_cnt = (raw_cnt <= 6u) ? raw_cnt : 6u;
 
     G_CPTR(Hix2Hi2V6Desc) desc = reinterpret_cast<G_CPTR(Hix2Hi2V6Desc)>(args.desc_va) + eid;
+    if ((hix2_readfirst_u32(args.use_slc) & kHix2V6SkipFastShardBit) != 0u && v6_is_dsv41_fast_shard_desc(desc)) return;
     const uint32_t n_rt = desc->r_total / HIX2_HI2V6_TILE_H;
     if (rt >= n_rt) return;
 
@@ -237,6 +238,11 @@ void hix2_v6_gemv_a8_cid6_soa_grouped(Hix2V5GemvA8GroupedArgs args) {
 extern "C" __global__ __launch_bounds__(128, 8)
 void hix2_v6_gemv_a8_soa_fast_grouped(Hix2V5GemvA8GroupedArgs args) {
     v6_gemv_a8_soa_fast_grouped_impl(args);
+}
+
+extern "C" __global__ __launch_bounds__(128) __attribute__((amdgpu_waves_per_eu(8, 12)))
+void hix2_v6_wo_a_soa_m6(Hix2V5GemvA8Args args) {
+    v6_gemv_a8_wo_a_soa_impl(args);
 }
 
 extern "C" __global__ __launch_bounds__(128, 12)

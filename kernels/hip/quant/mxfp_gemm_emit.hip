@@ -115,3 +115,42 @@ extern "C" __global__ __launch_bounds__(256)
 void hix2_mxfp8_moe_w8a16_gemm_16x128(Hix2Mxfp8MoeArgs args) {
     hix2_kir::kir_mxfp_moe_16x128_impl<true>(args);
 }
+
+#if defined(HIX2_RDNA3)
+extern "C" __global__ __launch_bounds__(128) __attribute__((amdgpu_waves_per_eu(10, 16)))
+#else
+extern "C" __global__ __launch_bounds__(128) __attribute__((amdgpu_waves_per_eu(12, 16)))
+#endif
+void hix2_mxfp4_gemv_f16_m8(Hix2Mxfp4GemmArgs args) {
+    hix2_kir::kir_mxfp4_gemv_f16_m8_impl(args);
+}
+
+extern "C" __global__ __launch_bounds__(128, 4)
+void hix2_mxfp8_w8a16_gemv_m8(Hix2Mxfp8GemmArgs args) {
+    hix2_kir::kir_mxfp8_gemv_m8_impl<0>(args);
+}
+
+extern "C" __global__ __launch_bounds__(32)
+void hix2_mxfp8_w8a16_gemv_m8_w1(Hix2Mxfp8GemmArgs args) {
+    hix2_kir::kir_mxfp8_gemv_m8_impl<1>(args);
+}
+
+extern "C" __global__ __launch_bounds__(128, 4)
+void hix2_mxfp8_w8a16_gemv_m8_16t(Hix2Mxfp8GemmArgs args) {
+    hix2_kir::kir_mxfp8_gemv_m8_impl<2>(args);
+}
+
+extern "C" __global__ __launch_bounds__(128, 2)
+void hix2_mxfp8_w13_swiglu_m8(Hix2Mxfp8W13SwigluArgs args) {
+    hix2_kir::kir_mxfp8_w13_swiglu_m8_impl<false>(args);
+}
+
+extern "C" __global__ __launch_bounds__(32)
+void hix2_mxfp8_w13_swiglu_m8_w1(Hix2Mxfp8W13SwigluArgs args) {
+    hix2_kir::kir_mxfp8_w13_swiglu_m8_impl<true>(args);
+}
+
+extern "C" __global__ __launch_bounds__(128, 4)
+void hix2_mxfp8_wo_a_gemv(Hix2Ds41Mxfp8WoAArgs args) {
+    hix2_kir::kir_mxfp8_wo_a_gemv_impl(args);
+}

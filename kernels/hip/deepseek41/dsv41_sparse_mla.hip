@@ -91,7 +91,9 @@ constexpr uint32_t kDs41MlaI8GroupSize = 32u;
 constexpr uint32_t kDs41MlaI8MaxGroups = kDs41MlaMaxHeadDim / kDs41MlaI8GroupSize;
 constexpr uint32_t kDs41MlaMaxSplitKLds = 128u;
 // Double-buffered MLA shared-memory storage specialized by KV precision:
-// INT8 g32 allocates only 9,232 B (~9 KiB -> 4 WGs/CU), avoiding FP16 union inflation (16.4 KiB).
+// INT8 g32 allocates 12,304 B (~12 KiB -> still 4 WGs/CU = 16w/SIMD on RDNA2/3), avoiding FP16 union inflation.
+// Pre-unpacking h2(scale, zero) once into LDS (k_sc_zp for QK, k_sc_zp_u8 = k_zp - 128*k_sc for ubyte PV)
+// removes repeated per-head/per-pass hix2_unpack_h2_word conversions without adding persistent VGPRs.
 template <bool MainKvI8>
 struct Ds41MlaSmem;
 
@@ -107,12 +109,13 @@ struct Ds41MlaSmem<true> {
         uint2 k_f16[8][128];
         struct {
             uint32_t k_i8[2][8][128];
-            uint32_t k_meta[2][8][16];
+            float2 k_sc_zp[2][8][16];
+            float2 k_sc_zp_u8[2][8][16];
         } i8;
     } u;
     uint8_t valid[2][8];
 };
-static_assert(sizeof(Ds41MlaSmem<true>) <= 10u * 1024u, "INT8 MLA double-buffered LDS exceeds 10 KiB");
+static_assert(sizeof(Ds41MlaSmem<true>) <= 14u * 1024u, "INT8 MLA double-buffered LDS exceeds 14 KiB");
 static_assert(sizeof(Ds41MlaSmem<false>) <= 18u * 1024u, "FP16 MLA double-buffered LDS exceeds 18 KiB");
 } // namespace
 
@@ -3038,6 +3041,12 @@ __device__ __forceinline__ void ds41_sparse_mla_mqa8_impl(
                     return nullptr;
                 }
             };
+            auto store_i8_meta_to_lds = [&](uint32_t buf, uint32_t w, uint32_t g, uint32_t km) __attribute__((always_inline)) {
+                float k_sc = 0.0f, k_zp = 0.0f;
+                hix2_unpack_h2_word(km, k_sc, k_zp);
+                s_m.u.i8.k_sc_zp[buf][w][g] = make_float2(k_sc, k_zp);
+                s_m.u.i8.k_sc_zp_u8[buf][w][g] = make_float2(k_sc, fmaf(-128.0f, k_sc, k_zp));
+            };
             // Software-pipelined prefetch: 5 VGPRs (uint4 kv4 + uint32_t km) for aligned_hd128.
             // Non-aligned head_dim falls back to writing disjoint nxt_buf directly.
             auto prefetch_i8_regs = [&](uint32_t buf, uint32_t s_base, uint4& kv4, uint32_t& km, uint32_t& valid_out) __attribute__((always_inline)) {
@@ -3058,7 +3067,7 @@ __device__ __forceinline__ void ds41_sparse_mla_mqa8_impl(
                             s_m.u.i8.k_i8[buf][wave][wi] = reinterpret_cast<G_CPTR(uint32_t)>(key_rec)[wi];
                         }
                         if (lane < n_grp) {
-                            s_m.u.i8.k_meta[buf][wave][lane] = reinterpret_cast<G_CPTR(uint32_t)>(key_rec + head_dim)[lane];
+                            store_i8_meta_to_lds(buf, wave, lane, reinterpret_cast<G_CPTR(uint32_t)>(key_rec + head_dim)[lane]);
                         }
                     }
                 }
@@ -3070,7 +3079,7 @@ __device__ __forceinline__ void ds41_sparse_mla_mqa8_impl(
                         *reinterpret_cast<uint4*>(&s_m.u.i8.k_i8[buf][wave][lane * 4u]) = kv4;
                     }
                     if (lane < n_grp) {
-                        s_m.u.i8.k_meta[buf][wave][lane] = km;
+                        store_i8_meta_to_lds(buf, wave, lane, km);
                     }
                 }
             };
@@ -3105,11 +3114,9 @@ __device__ __forceinline__ void ds41_sparse_mla_mqa8_impl(
                             const uint32_t d = static_cast<uint32_t>(b) * 128u + lane * 4u;
                             if (d + 3u < head_dim) {
                                 const uint32_t kw = s_m.u.i8.k_i8[cur_buf][kt][static_cast<uint32_t>(b) * 32u + lane];
-                                const uint32_t km = s_m.u.i8.k_meta[cur_buf][kt][static_cast<uint32_t>(b) * 4u + g_in_b];
-                                float k_sc = 0.0f, k_zp = 0.0f;
-                                hix2_unpack_h2_word(km, k_sc, k_zp);
+                                const float2 ksz = s_m.u.i8.k_sc_zp[cur_buf][kt][static_cast<uint32_t>(b) * 4u + g_in_b];
                                 const int32_t gd = sdot4_i8(q_i8[b], static_cast<int32_t>(kw), 0);
-                                d_acc = fmaf(k_zp, q_lane_sum[b], fmaf(q_sc[b] * k_sc, static_cast<float>(gd), d_acc));
+                                d_acc = fmaf(ksz.y, q_lane_sum[b], fmaf(q_sc[b] * ksz.x, static_cast<float>(gd), d_acc));
                             }
                         }
                         const float score = hix2_wave_sum_f32(d_acc);
@@ -3132,16 +3139,16 @@ __device__ __forceinline__ void ds41_sparse_mla_mqa8_impl(
                             const uint32_t d = static_cast<uint32_t>(b) * 128u + lane * 4u;
                             if (d + 3u < head_dim) {
                                 const uint32_t kw = s_m.u.i8.k_i8[cur_buf][kt][static_cast<uint32_t>(b) * 32u + lane];
-                                const uint32_t km = s_m.u.i8.k_meta[cur_buf][kt][static_cast<uint32_t>(b) * 4u + g_in_b];
-                                float k_sc = 0.0f, k_zp = 0.0f;
-                                hix2_unpack_h2_word(km, k_sc, k_zp);
-                                const float p_sc = p * k_sc;
-                                zp_acc[b] = fmaf(p, k_zp, zp_acc[b]);
-                                const int32_t kwi = static_cast<int32_t>(kw);
-                                const float v0 = static_cast<float>(static_cast<int8_t>(kw));
-                                const float v1 = static_cast<float>(static_cast<int8_t>(kw >> 8));
-                                const float v2 = static_cast<float>(static_cast<int8_t>(kw >> 16));
-                                const float v3 = static_cast<float>(kwi >> 24);
+                                const float2 ksz = s_m.u.i8.k_sc_zp_u8[cur_buf][kt][static_cast<uint32_t>(b) * 4u + g_in_b];
+                                const float p_sc = p * ksz.x;
+                                zp_acc[b] = fmaf(p, ksz.y, zp_acc[b]);
+                                // Bias-shift signed int8 -> unsigned uint8 (x = (x^0x80) - 128) so AMDGPU lowers
+                                // each byte straight to v_cvt_f32_ubyte{0..3} with -128*k_sc folded into k_sc_zp_u8.
+                                const uint32_t kwu = kw ^ 0x80808080u;
+                                const float v0 = static_cast<float>(kwu & 0xFFu);
+                                const float v1 = static_cast<float>((kwu >> 8) & 0xFFu);
+                                const float v2 = static_cast<float>((kwu >> 16) & 0xFFu);
+                                const float v3 = static_cast<float>(kwu >> 24);
                                 acc[b * 4 + 0] = fmaf(p_sc, v0, acc[b * 4 + 0]);
                                 acc[b * 4 + 1] = fmaf(p_sc, v1, acc[b * 4 + 1]);
                                 acc[b * 4 + 2] = fmaf(p_sc, v2, acc[b * 4 + 2]);

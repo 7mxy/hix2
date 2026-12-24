@@ -2447,6 +2447,16 @@ pub const VirtualPagePool = struct {
             }
         }
 
+        try self.collectWaitSignals(page_ids, q_compute);
+    }
+
+    /// Gathers unique in-flight H2D wait signals for `page_ids` and submits compute-queue barriers.
+    pub fn collectWaitSignals(
+        self: *VirtualPagePool,
+        page_ids: []const PageId,
+        q_compute: ?hal.QueueHandle,
+    ) !void {
+        self.scratch_wait_sigs.clearRetainingCapacity();
         // Gather wait signals AFTER all allocOrEvictVramSlot/pollCompletions calls so none can be recycled mid-loop.
         for (page_ids) |pid| {
             const e = &self.entries[pid];

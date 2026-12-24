@@ -241,7 +241,8 @@ pub fn estimateScratchBytes(
         m * dsa_qh * hd * 2 +
         4096;
     const moe_raw: u64 =
-        m * (n_exp * 2 + top_k * 4 + top_k * 4 + top_k * e_hid_loc * 2 + top_k * l_lat * 2 + l_lat * 2) +
+        m * (n_exp * 2 + top_k * 4 + top_k * 4 + top_k * e_hid_loc * 2 + top_k * l_lat * 2 + l_lat * 2 +
+            l_lat + 4 + runner_mod.MAX_BATCHED_MOE_WAVES * top_k * 4) +
         (m * top_k + n_exp * 32 + 64) * 16 +
         4096;
     const steer_raw: u64 = m * H * 4 + 4096;

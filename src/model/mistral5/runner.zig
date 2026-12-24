@@ -31,6 +31,7 @@ const MAX_DSA_SPLITS: u32 = 64;
 const MAX_LOGIT_ROWS: u32 = 16;
 const MAX_DECODE_M: u32 = 16;
 const DSA_IDX_BATCH: u32 = 32;
+pub const MAX_BATCHED_MOE_WAVES: usize = 8;
 
 pub const VisionEmbedInject = struct {
     vis_emb_f16: []const u16,
@@ -84,6 +85,9 @@ pub const Scratch = struct {
     moe_num_uniq: arena_mod.VramSlice,
     moe_cta_info: arena_mod.VramSlice,
     moe_n_cta: arena_mod.VramSlice,
+    moe_in_i8: arena_mod.VramSlice,
+    moe_in_sc: arena_mod.VramSlice,
+    moe_wave_ids: arena_mod.VramSlice,
     steer_sum_f32: arena_mod.VramSlice,
 
     final_h: arena_mod.VramSlice,
@@ -186,6 +190,9 @@ pub const Scratch = struct {
         const moe_num_uniq = try arena.alloc(16, 256);
         const moe_cta_info = try arena.alloc((m * top_k + n_exp + 64) * @sizeOf(abi.Hix2MoeCtaInfo), 256);
         const moe_n_cta = try arena.alloc(16, 256);
+        const moe_in_i8 = try arena.alloc(m * l_lat, 256);
+        const moe_in_sc = try arena.alloc(m * 4, 256);
+        const moe_wave_ids = try arena.alloc(MAX_BATCHED_MOE_WAVES * m * top_k * 4, 256);
         const moe_end = arena.offset;
         arena.reset(phase_mark);
 
@@ -238,6 +245,9 @@ pub const Scratch = struct {
             .moe_num_uniq = moe_num_uniq,
             .moe_cta_info = moe_cta_info,
             .moe_n_cta = moe_n_cta,
+            .moe_in_i8 = moe_in_i8,
+            .moe_in_sc = moe_in_sc,
+            .moe_wave_ids = moe_wave_ids,
             .steer_sum_f32 = steer_sum_f32,
             .final_h = final_h,
             .logits = logits,
@@ -673,6 +683,8 @@ pub const Runner = struct {
     tp_group: ?tp_group_mod.TpGroup = null,
     tp_queues: [abi.HIX2_TP_MAX_WORLD]hal.QueueHandle = undefined,
     sigs: [abi.HIX2_TP_MAX_WORLD]hal.Signal = undefined,
+    router_sigs: [abi.HIX2_TP_MAX_WORLD]hal.Signal = undefined,
+    router_sig_armed: bool = false,
     max_m: u32,
     max_seq_len: u32,
     n_gdp_banks: u32 = types.GDP_BANKS,
@@ -699,6 +711,9 @@ pub const Runner = struct {
     host_rids: []u32 = &.{},
     host_uniq_eids: []u32 = &.{},
     host_wave_rids: []u32 = &.{},
+    host_all_wave_rids: []u32 = &.{},
+    last_layer_eids: []u32 = &.{},
+    last_layer_eids_len: []u32 = &.{},
     steer: ?types.Mistral5SteerRuntime = null,
 
     pub fn init(
@@ -813,10 +828,29 @@ pub const Runner = struct {
             (oc.vram_budget_mb > 0 or oc.vram_slots_per_layer > 0 or oc.vram_slots_total > 0)
         else
             false;
+        const max_top_k: usize = @max(@as(usize, 1), mc.num_experts_per_tok);
+        const max_moe_layers: usize = @max(@as(usize, 1), mc.num_hidden_layers);
+        const host_all_wave_rids: []u32 = if (need_pager)
+            try allocator.alloc(u32, MAX_BATCHED_MOE_WAVES * max_pairs)
+        else
+            &.{};
+        errdefer if (host_all_wave_rids.len > 0) allocator.free(host_all_wave_rids);
+        const last_layer_eids: []u32 = if (need_pager)
+            try allocator.alloc(u32, max_moe_layers * max_top_k)
+        else
+            &.{};
+        errdefer if (last_layer_eids.len > 0) allocator.free(last_layer_eids);
+        const last_layer_eids_len: []u32 = if (need_pager)
+            try allocator.alloc(u32, max_moe_layers)
+        else
+            &.{};
+        errdefer if (last_layer_eids_len.len > 0) allocator.free(last_layer_eids_len);
+        if (last_layer_eids_len.len > 0) @memset(last_layer_eids_len, 0);
 
         const ranks = try allocator.alloc(RankState, tp_world);
         var init_cnt: usize = 0;
         var sig_cnt: usize = 0;
+        var router_sig_cnt: usize = 0;
         var res = Runner{
             .allocator = allocator,
             .device = device,
@@ -832,6 +866,9 @@ pub const Runner = struct {
             .host_rids = host_rids,
             .host_uniq_eids = host_uniq_eids,
             .host_wave_rids = host_wave_rids,
+            .host_all_wave_rids = host_all_wave_rids,
+            .last_layer_eids = last_layer_eids,
+            .last_layer_eids_len = last_layer_eids_len,
             .m5_cid18_gemv = util.env.isM5Cid18GemvEnabled(),
             .m5_fused_wr_fwht = util.env.isM5FusedWrFwhtEnabled(),
             .m5_gdp_split = util.env.isM5GdpSplitEnabled(),
@@ -846,6 +883,9 @@ pub const Runner = struct {
             ),
         };
         errdefer {
+            for (0..router_sig_cnt) |ri| {
+                device.freeSignal(@intCast(ri), res.router_sigs[ri]);
+            }
             for (0..sig_cnt) |ri| {
                 device.freeSignal(@intCast(ri), res.sigs[ri]);
             }
@@ -956,6 +996,8 @@ pub const Runner = struct {
             res.tp_queues[ri] = q;
             res.sigs[ri] = try device.allocSignal(dev_i);
             sig_cnt += 1;
+            res.router_sigs[ri] = try device.allocSignal(dev_i);
+            router_sig_cnt += 1;
         }
 
         if (tp_world > 1) {
@@ -1091,6 +1133,7 @@ pub const Runner = struct {
         self.allocator.free(self.ref_counts);
         if (self.tp_group) |*tp| tp.deinit();
         for (self.ranks, 0..) |*rk, ri| {
+            self.device.freeSignal(rk.dev_idx, self.router_sigs[ri]);
             self.device.freeSignal(rk.dev_idx, self.sigs[ri]);
             if (rk.dsa_kv_stream) |*ds| ds.deinit();
             self.allocator.free(rk.kv_pool_k);
@@ -1103,6 +1146,9 @@ pub const Runner = struct {
             rk.arena_weights.deinit(self.device);
             self.device.destroyQueue(rk.q);
         }
+        if (self.last_layer_eids_len.len > 0) self.allocator.free(self.last_layer_eids_len);
+        if (self.last_layer_eids.len > 0) self.allocator.free(self.last_layer_eids);
+        if (self.host_all_wave_rids.len > 0) self.allocator.free(self.host_all_wave_rids);
         self.allocator.free(self.host_rids);
         self.allocator.free(self.host_uniq_eids);
         self.allocator.free(self.host_wave_rids);
@@ -1345,6 +1391,7 @@ pub const Runner = struct {
         for (self.ranks, 0..) |*rk, ri| {
             try self.device.waitSignal(rk.q, &self.sigs[ri], 65_000_000_000);
         }
+        self.router_sig_armed = false;
         if (self.tp_group) |*tp| try tp.checkAbort();
     }
 
@@ -1428,14 +1475,14 @@ pub const Runner = struct {
         _ = try dense_gemm.submitExWithSplitK(self.device, rk.q, rk.dev_idx, rk.k.dense_gemm, m_tokens, m.cols, &seg, false, pbuf, null, pipe_opts);
     }
 
-    fn quantizeInputFwht(self: *Runner, rk: *RankState, x_va: u64, m_tokens: u32, k_cols: u32, col_off: u32) !void {
+    fn quantizeInputFwhtInto(self: *Runner, rk: *RankState, x_va: u64, out_i8_va: u64, out_sc_va: u64, m_tokens: u32, k_cols: u32, col_off: u32) !void {
         const qa = abi.Hix2FwhtQuantI8Args{
             .x_va = x_va,
             .inv_col_scale_va = 0,
             .experts_desc_va = 0,
             .router_ids_va = 0,
-            .out_i8_va = rk.scratch.x_i8.va,
-            .out_sc_va = rk.scratch.x_sc.va,
+            .out_i8_va = out_i8_va,
+            .out_sc_va = out_sc_va,
             .n_rows = m_tokens,
             .x_src_div = 1,
             .expert_mod = 0,
@@ -1455,6 +1502,10 @@ pub const Runner = struct {
         } else {
             try self.submitKernel(rk, rk.k.v5_fwht_quant.?, .{ m_tokens, 1, 1 }, .{ 256, 1, 1 }, &qa);
         }
+    }
+
+    fn quantizeInputFwht(self: *Runner, rk: *RankState, x_va: u64, m_tokens: u32, k_cols: u32, col_off: u32) !void {
+        return self.quantizeInputFwhtInto(rk, x_va, rk.scratch.x_i8.va, rk.scratch.x_sc.va, m_tokens, k_cols, col_off);
     }
 
     fn submitMat(self: *Runner, rk: *RankState, mat: types.Mat, x_va: u64, out_va: u64, m_tokens: u32, col_off: u32, already_quantized: bool) !void {
@@ -1973,22 +2024,58 @@ pub const Runner = struct {
 
     fn preparePagedLayer(self: *Runner, moe_idx: u32, m_tokens: u32, is_decode: bool) !bool {
         if (self.ranks[0].w.expert_pager == null) return true;
-        try self.syncAll();
+        if (self.router_sig_armed) {
+            try self.device.waitSignal(self.ranks[0].q, &self.router_sigs[0], 65_000_000_000);
+            self.router_sig_armed = false;
+            if (self.tp_group) |*tp| try tp.checkAbort();
+        } else {
+            try self.syncAll();
+        }
         const mc0 = &self.ranks[0].w.mc;
-        const pairs: usize = @as(usize, m_tokens) * mc0.num_experts_per_tok;
+        const top_k: usize = mc0.num_experts_per_tok;
+        const pairs: usize = @as(usize, m_tokens) * top_k;
         try self.device.copyD2H(
             std.mem.sliceAsBytes(self.host_rids[0..pairs]),
             self.ranks[0].arena_scratch.buf,
             self.ranks[0].scratch.moe_ids.offset,
         );
         const uniq_n = expert_pager.dedupU32Into(self.host_rids[0..pairs], self.host_uniq_eids);
+        if (moe_idx < self.last_layer_eids_len.len and top_k > 0) {
+            const save_n = @min(uniq_n, top_k);
+            @memcpy(self.last_layer_eids[moe_idx * top_k ..][0..save_n], self.host_uniq_eids[0..save_n]);
+            self.last_layer_eids_len[moe_idx] = @intCast(save_n);
+        }
         const slot_budget = self.layerMinVramSlotsAcrossRanks(moe_idx).?;
         if (uniq_n <= slot_budget) {
             const is_scan = (!is_decode) and (m_tokens > 4);
-            for (self.ranks) |*rk| {
+            var handles: [abi.HIX2_TP_MAX_WORLD]expert_pager.PrepareHandle = undefined;
+            var started: usize = 0;
+            errdefer for (0..started) |ri| self.ranks[ri].w.expert_pager.?.unpinLayer(moe_idx);
+            for (self.ranks, 0..) |*rk, ri| {
                 var ep = &(rk.w.expert_pager.?);
                 if (moe_idx > 0) ep.unpinLayer(moe_idx - 1);
-                try ep.prepareLayerExpertsEx(moe_idx, self.host_uniq_eids[0..uniq_n], rk.q, is_scan);
+                handles[ri] = try ep.beginPrepareLayerExpertsEx(moe_idx, self.host_uniq_eids[0..uniq_n], is_scan);
+                started += 1;
+            }
+            started = 0;
+            for (self.ranks, 0..) |*rk, ri| {
+                var ep = &(rk.w.expert_pager.?);
+                try ep.finishPrepareLayerExperts(handles[ri], rk.q);
+            }
+            // Match qwen4: only prefetch next layer on single-sequence decode (`m_tokens == 1`)
+            // so multi-sequence batches (`c=4`) do not evict warm slots with stale guesses,
+            // and do it after all ranks have queued their current-layer waits.
+            if (is_decode and m_tokens == 1) {
+                for (self.ranks) |*rk| {
+                    var ep = &(rk.w.expert_pager.?);
+                    if (moe_idx + 1 < rk.w.n_moe and moe_idx + 1 < self.last_layer_eids_len.len) {
+                        const next_len = self.last_layer_eids_len[moe_idx + 1];
+                        if (next_len > 0 and ep.core.layers[moe_idx + 1].pinned_eids.items.len == 0) {
+                            const next_off = (moe_idx + 1) * top_k;
+                            try ep.prefetchLayerExperts(moe_idx + 1, self.last_layer_eids[next_off .. next_off + next_len]);
+                        }
+                    }
+                }
             }
             return true;
         }
@@ -2007,13 +2094,37 @@ pub const Runner = struct {
         m_tokens: u32,
         shared_out_va: []const u64,
         ffn_prequantized: bool,
+        emit_router_sig: bool,
     ) !void {
         const mc0 = &self.ranks[0].w.mc;
         const n_exp = mc0.n_routed_experts;
         const top_k = mc0.num_experts_per_tok;
+        // 1) Router FIRST across all ranks. `moe.gate` uses F16 GEMM/GEMV and `sigmoid_topk_route`
+        // only touches `moe_gate_logits`/`moe_ids`/`moe_wts`, so `x_i8`/`x_sc` stay valid for `shared_w1`
+        // and Rank 0 can signal `router_sigs[0]` immediately while `shared` + `routed_down` execute.
         for (self.ranks, 0..) |*rk, ri| {
             const moe = if (is_mtp) rk.w.mtp.?.moe else rk.w.blocks[block_idx].moe.?;
-            // 1) Shared expert on ffn_in: w1 -> clampedReLU^2 -> w2
+            try self.submitF16Mat(rk, moe.gate, shortcut_in_va[ri], rk.scratch.moe_gate_logits.va, m_tokens, false);
+            const ra = abi.Hix2Mistral5RouterArgs{
+                .logits_va = rk.scratch.moe_gate_logits.va,
+                .biases_va = moe.router_biases_va,
+                .ids_va = rk.scratch.moe_ids.va,
+                .weights_va = rk.scratch.moe_wts.va,
+                .m_tokens = m_tokens,
+                .num_experts = n_exp,
+                .top_k = top_k,
+                .routed_scale = mc0.routed_scaling_factor,
+            };
+            try self.submitKernel(rk, rk.k.sigmoid_topk_route, .{ m_tokens, 1, 1 }, .{ 256, 1, 1 }, &ra);
+            if (emit_router_sig and ri == 0) {
+                try self.device.submitBarrier(rk.q, &.{}, &self.router_sigs[0]);
+                self.device.flushQueue(rk.q);
+                self.router_sig_armed = true;
+            }
+        }
+        // 2) Shared expert + routed_down overlap behind Rank 0 router & host TP=2 SDMA expert staging.
+        for (self.ranks, 0..) |*rk, ri| {
+            const moe = if (is_mtp) rk.w.mtp.?.moe else rk.w.blocks[block_idx].moe.?;
             try self.submitMat(rk, moe.shared_w1, ffn_in_va[ri], rk.scratch.ffn_h.va, m_tokens, 0, ffn_prequantized and (moe.shared_w1 == .hi2v6));
             const can_fuse_sh = (moe.shared_w2 == .hi2v6) and
                 (moe.shared_inter_local >= 128) and (moe.shared_inter_local <= 3072) and ((moe.shared_inter_local & 127) == 0);
@@ -2048,20 +2159,6 @@ pub const Runner = struct {
                 try self.submitKernel(rk, rk.k.clamped_relu2, .{ (act_sh.n_elems + 255) / 256, 1, 1 }, .{ 256, 1, 1 }, &act_sh);
                 try self.submitMat(rk, moe.shared_w2, rk.scratch.ffn_h.va, shared_out_va[ri], m_tokens, moe.shared_w2_col_off, false);
             }
-
-            // 2) Router + down_proj on shortcut_in
-            try self.submitF16Mat(rk, moe.gate, shortcut_in_va[ri], rk.scratch.moe_gate_logits.va, m_tokens, false);
-            const ra = abi.Hix2Mistral5RouterArgs{
-                .logits_va = rk.scratch.moe_gate_logits.va,
-                .biases_va = moe.router_biases_va,
-                .ids_va = rk.scratch.moe_ids.va,
-                .weights_va = rk.scratch.moe_wts.va,
-                .m_tokens = m_tokens,
-                .num_experts = n_exp,
-                .top_k = top_k,
-                .routed_scale = mc0.routed_scaling_factor,
-            };
-            try self.submitKernel(rk, rk.k.sigmoid_topk_route, .{ m_tokens, 1, 1 }, .{ 256, 1, 1 }, &ra);
             try self.submitMat(rk, moe.routed_down, shortcut_in_va[ri], rk.scratch.moe_latent.va, m_tokens, 0, false);
         }
     }
@@ -2076,7 +2173,7 @@ pub const Runner = struct {
         dual_ar: bool,
         shared_out_va: u64,
     ) !void {
-        return self.submitShortcutMoeRoutedBatchEx(rk, experts, m_tokens, t_start, sub_m, dual_ar, shared_out_va, true);
+        return self.submitShortcutMoeRoutedBatchEx(rk, experts, m_tokens, t_start, sub_m, dual_ar, shared_out_va, true, 0, 0, 0);
     }
 
     fn submitShortcutMoeRoutedBatchEx(
@@ -2089,6 +2186,9 @@ pub const Runner = struct {
         dual_ar: bool,
         shared_out_va: u64,
         reduce_after: bool,
+        prequant_i8_va: u64,
+        prequant_sc_va: u64,
+        ids_override_va: u64,
     ) !void {
         const mc0 = &self.ranks[0].w.mc;
         const n_exp = mc0.n_routed_experts;
@@ -2097,7 +2197,7 @@ pub const Runner = struct {
         const H = mc0.hidden_size;
         const sub_pairs = sub_m * top_k;
         const lat_sub_va = rk.scratch.moe_latent.va + @as(u64, t_start) * l_lat * 2;
-        const ids_sub_va = rk.scratch.moe_ids.va + @as(u64, t_start) * top_k * 4;
+        const ids_sub_va: u64 = if (ids_override_va != 0) ids_override_va else (rk.scratch.moe_ids.va + @as(u64, t_start) * top_k * 4);
         const wts_sub_va = rk.scratch.moe_wts.va + @as(u64, t_start) * top_k * 4;
         const latent_dst_va: u64 = if (dual_ar)
             (shared_out_va + @as(u64, m_tokens) * H * 2 + @as(u64, t_start) * l_lat * 2)
@@ -2106,7 +2206,11 @@ pub const Runner = struct {
 
         switch (experts) {
             .hi2v6 => |eb| {
-                try self.quantizeInputFwht(rk, lat_sub_va, sub_m, l_lat, 0);
+                const w1_i8_va: u64 = if (prequant_i8_va != 0) prequant_i8_va else rk.scratch.x_i8.va;
+                const w1_sc_va: u64 = if (prequant_sc_va != 0) prequant_sc_va else rk.scratch.x_sc.va;
+                if (prequant_i8_va == 0) {
+                    try self.quantizeInputFwht(rk, lat_sub_va, sub_m, l_lat, 0);
+                }
                 const moe_plan = planHi2MoeKernelsEx(
                     eb,
                     self.m5_cid18_gemv,
@@ -2134,8 +2238,8 @@ pub const Runner = struct {
                         self.dlc_bypass_mode,
                     );
                     const g1 = abi.Hix2V5GemvA8GroupedArgs{
-                        .x_i8_va = rk.scratch.x_i8.va,
-                        .x_sc_va = rk.scratch.x_sc.va,
+                        .x_i8_va = w1_i8_va,
+                        .x_sc_va = w1_sc_va,
                         .desc_va = eb.w1_descs_va,
                         .groups_va = rk.scratch.moe_groups.va,
                         .num_uniq_va = rk.scratch.moe_num_uniq.va,
@@ -2216,8 +2320,8 @@ pub const Runner = struct {
 
                     const max_ctas: u32 = @min(sub_pairs, n_exp) + (sub_pairs + tile_bm - 1) / tile_bm;
                     const mm1 = abi.Hix2V5GemmA8Args{
-                        .x_i8_va = rk.scratch.x_i8.va,
-                        .x_sc_va = rk.scratch.x_sc.va,
+                        .x_i8_va = w1_i8_va,
+                        .x_sc_va = w1_sc_va,
                         .sorted_ids_va = rk.scratch.moe_sorted_ids.va,
                         .cta_info_va = rk.scratch.moe_cta_info.va,
                         .num_ctas_va = rk.scratch.moe_n_cta.va,
@@ -2446,25 +2550,92 @@ pub const Runner = struct {
                 self.host_uniq_eids,
             );
             const uniq_n = plan.uniq_n;
+            // Preserve the full `slot_budget` per wave (never halve capacity, which doubles
+            // waves and evicts warm slots across waves/chunks on PCIe-bound MoE layers).
+            const n_waves: usize = if (slot_budget > 0) (uniq_n + slot_budget - 1) / slot_budget else 0;
+            const use_batched_wave_ids = (n_waves >= 2) and (n_waves <= MAX_BATCHED_MOE_WAVES) and (pairs > 0) and
+                (n_waves * pairs <= self.host_all_wave_rids.len);
+            var batched_active_n: [MAX_BATCHED_MOE_WAVES]usize = @splat(0);
+            if (use_batched_wave_ids) {
+                var b_start: usize = 0;
+                var b_idx: usize = 0;
+                while (b_start < uniq_n) : (b_idx += 1) {
+                    const b_end = @min(uniq_n, b_start + slot_budget);
+                    batched_active_n[b_idx] = expert_pager.buildWaveRids(
+                        self.host_rids[0..pairs],
+                        self.host_all_wave_rids[b_idx * pairs ..][0..pairs],
+                        self.host_uniq_eids[b_start..b_end],
+                        n_exp,
+                        1,
+                        0,
+                    );
+                    b_start = b_end;
+                }
+                const total_bytes = n_waves * pairs * 4;
+                for (self.ranks) |*rk| {
+                    try self.device.copyH2D(
+                        rk.arena_scratch.buf,
+                        rk.scratch.moe_wave_ids.offset,
+                        std.mem.sliceAsBytes(self.host_all_wave_rids[0 .. n_waves * pairs])[0..total_bytes],
+                    );
+                }
+            }
+            // Hoist latent FWHT quantization once into non-aliased `moe_in_i8`/`moe_in_sc`
+            // so `w2`'s `clamped_relu2_fwht` writing `x_i8`/`x_sc` never clobbers it across waves.
+            for (self.ranks) |*rk| {
+                const moe = rk.w.blocks[block_idx].moe.?;
+                if (moe.experts == .hi2v6) {
+                    try self.quantizeInputFwhtInto(rk, rk.scratch.moe_latent.va, rk.scratch.moe_in_i8.va, rk.scratch.moe_in_sc.va, m_tokens, l_lat, 0);
+                }
+            }
             var w_start: usize = 0;
-            while (w_start < uniq_n) {
+            var raw_wave_idx: usize = 0;
+            while (w_start < uniq_n) : (raw_wave_idx += 1) {
                 const w_end = @min(uniq_n, w_start + slot_budget);
-                const active_n = expert_pager.buildWaveRids(
-                    self.host_rids[0..pairs],
-                    self.host_wave_rids[0..pairs],
-                    self.host_uniq_eids[w_start..w_end],
-                    n_exp,
-                    1,
-                    0,
-                );
+                const active_n = if (use_batched_wave_ids)
+                    batched_active_n[raw_wave_idx]
+                else
+                    expert_pager.buildWaveRids(
+                        self.host_rids[0..pairs],
+                        self.host_wave_rids[0..pairs],
+                        self.host_uniq_eids[w_start..w_end],
+                        n_exp,
+                        1,
+                        0,
+                    );
                 if (active_n > 0) {
+                    const more_waves = (w_end < uniq_n);
+                    var handles: [abi.HIX2_TP_MAX_WORLD]expert_pager.PrepareHandle = undefined;
+                    var started: usize = 0;
+                    errdefer for (0..started) |ri| self.ranks[ri].w.expert_pager.?.unpinLayer(moe_idx);
                     for (self.ranks, 0..) |*rk, ri| {
-                        try rk.w.expert_pager.?.prepareLayerExpertsEx(moe_idx, self.host_uniq_eids[w_start..w_end], rk.q, true);
-                        try self.device.copyH2D(rk.arena_scratch.buf, rk.scratch.moe_ids.offset, std.mem.sliceAsBytes(self.host_wave_rids[0..pairs]));
-                        const moe = rk.w.blocks[block_idx].moe.?;
-                        try self.submitShortcutMoeRoutedBatchEx(rk, moe.experts, m_tokens, 0, m_tokens, dual_ar, shared_out_va[ri], false);
+                        handles[ri] = try rk.w.expert_pager.?.beginPrepareLayerExpertsEx(moe_idx, self.host_uniq_eids[w_start..w_end], true);
+                        started += 1;
                     }
-                    if (w_end < uniq_n) try self.syncAll();
+                    started = 0;
+                    for (self.ranks, 0..) |*rk, ri| {
+                        try rk.w.expert_pager.?.finishPrepareLayerExperts(handles[ri], rk.q);
+                        const wave_ids_va: u64 = if (use_batched_wave_ids)
+                            (rk.scratch.moe_wave_ids.va + @as(u64, raw_wave_idx * pairs * 4))
+                        else blk_u: {
+                            try self.device.copyH2D(rk.arena_scratch.buf, rk.scratch.moe_ids.offset, std.mem.sliceAsBytes(self.host_wave_rids[0..pairs]));
+                            break :blk_u rk.scratch.moe_ids.va;
+                        };
+                        const moe = rk.w.blocks[block_idx].moe.?;
+                        const pq_i8: u64 = if (moe.experts == .hi2v6) rk.scratch.moe_in_i8.va else 0;
+                        const pq_sc: u64 = if (moe.experts == .hi2v6) rk.scratch.moe_in_sc.va else 0;
+                        try self.submitShortcutMoeRoutedBatchEx(rk, moe.experts, m_tokens, 0, m_tokens, dual_ar, shared_out_va[ri], false, pq_i8, pq_sc, wave_ids_va);
+                        if (more_waves) {
+                            try self.device.submitBarrier(rk.q, &.{}, &self.sigs[ri]);
+                            self.device.flushQueue(rk.q);
+                        }
+                    }
+                    if (more_waves) {
+                        for (self.ranks, 0..) |*rk, ri| {
+                            try self.device.waitSignal(rk.q, &self.sigs[ri], 65_000_000_000);
+                        }
+                        if (self.tp_group) |*tp| try tp.checkAbort();
+                    }
                 }
                 w_start = w_end;
             }
@@ -2536,7 +2707,7 @@ pub const Runner = struct {
         routed_out_va: []const u64,
         ffn_prequantized: bool,
     ) !void {
-        try self.submitShortcutMoePre(block_idx, is_mtp, shortcut_in_va, ffn_in_va, m_tokens, shared_out_va, ffn_prequantized);
+        try self.submitShortcutMoePre(block_idx, is_mtp, shortcut_in_va, ffn_in_va, m_tokens, shared_out_va, ffn_prequantized, false);
         try self.submitShortcutMoePost(block_idx, 0, is_mtp, m_tokens, shared_out_va, routed_out_va, true);
     }
 
@@ -3340,7 +3511,8 @@ pub const Runner = struct {
                                 try self.submitKernel(rk, rk.k.wide_read_rmsnorm, .{ m_tokens, 1, 1 }, .{ 256, 1, 1 }, &wr);
                             }
                         }
-                        try self.submitShortcutMoePre(bi, false, sc_in_vas[0..w], x_in_vas[0..w], m_tokens, sh_out_vas[0..w], fuse_sc_wr);
+                        const emit_router_sig = (!use_split_graph and self.ranks[0].w.expert_pager != null);
+                        try self.submitShortcutMoePre(bi, false, sc_in_vas[0..w], x_in_vas[0..w], m_tokens, sh_out_vas[0..w], fuse_sc_wr, emit_router_sig);
                     }
                     if (use_split_graph) {
                         if (active_graph_ent) |ent| {
@@ -4455,6 +4627,58 @@ test "mistral5 graph cache LRU eviction bounds main and MTP pools independently"
     try std.testing.expectEqual(@as(?usize, 1), selectLruGraphEvictIdx(entries.items, true, false));
     try std.testing.expectEqual(@as(?usize, null), selectLruGraphEvictIdx(entries.items, false, false));
     try std.testing.expectEqual(@as(?usize, null), selectLruGraphEvictIdx(entries.items, false, true));
+}
+
+fn slicesDisjoint(a: arena_mod.VramSlice, b: arena_mod.VramSlice) bool {
+    return (a.offset + a.size <= b.offset) or (b.offset + b.size <= a.offset);
+}
+
+test "mistral5 router-first scratch and hoisted prequant buffers are disjoint" {
+    var mc = model_config.ModelConfig{
+        .hidden_size = 3072,
+        .wide_residual_streams = 3,
+        .gdp_n_v_heads = 24,
+        .num_attention_heads = 24,
+        .head_dim = 128,
+        .num_experts_per_tok = 8,
+        .intermediate_size = 1024,
+        .d_rel = 1024,
+        .shared_expert_intermediate_size = 1024,
+        .moe_latent_dim = 768,
+        .n_routed_experts = 128,
+        .dsa_n_heads = 8,
+        .dsa_head_dim = 128,
+        .dsa_topk = 2048,
+        .vocab_size = 32768,
+    };
+    var arena = Arena.initFromBuf(.{
+        .va = 0x1000_0000,
+        .size = 512 * 1024 * 1024,
+        .handle = 0,
+        .host_ptr = null,
+        .kind = .device_cached,
+        .dev_idx = 0,
+    });
+    const max_m: u32 = 64;
+    const sc = try Scratch.init(&arena, &mc, max_m, 4096, 2);
+
+    // Router outputs must not alias shared_expert / routed_down / hoisted prequant scratch.
+    const router_bufs = [_]arena_mod.VramSlice{ sc.moe_gate_logits, sc.moe_ids, sc.moe_wts };
+    const pre_bufs = [_]arena_mod.VramSlice{ sc.ffn_h, sc.x_i8, sc.x_sc, sc.moe_latent, sc.moe_in_i8, sc.moe_in_sc, sc.moe_wave_ids };
+    for (router_bufs) |rb| {
+        for (pre_bufs) |pb| {
+            try std.testing.expect(slicesDisjoint(rb, pb));
+        }
+    }
+    // Hoisted w1 prequant buffer must not alias w2's clamped_relu2_fwht scratch (`x_i8`/`x_sc`).
+    try std.testing.expect(slicesDisjoint(sc.moe_in_i8, sc.x_i8));
+    try std.testing.expect(slicesDisjoint(sc.moe_in_i8, sc.x_sc));
+    try std.testing.expect(slicesDisjoint(sc.moe_in_sc, sc.x_i8));
+    try std.testing.expect(slicesDisjoint(sc.moe_in_sc, sc.x_sc));
+    // Batched wave IDs buffer holds MAX_BATCHED_MOE_WAVES full wave masks.
+    try std.testing.expectEqual(@as(usize, MAX_BATCHED_MOE_WAVES) * max_m * mc.num_experts_per_tok * 4, sc.moe_wave_ids.size);
+    try std.testing.expect(slicesDisjoint(sc.moe_wave_ids, sc.moe_in_i8));
+    try std.testing.expect(slicesDisjoint(sc.moe_wave_ids, sc.moe_in_sc));
 }
 
 test "mistral5 cid2 and cid5 uniform and mixed expert bank kernel planning" {

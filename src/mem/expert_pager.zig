@@ -165,6 +165,14 @@ pub fn computeFitqLayerPageBytes(experts: []const FitqExpertLayout) !usize {
 
 var spill_tmp_seq: std.atomic.Value(u32) = std.atomic.Value(u32).init(0);
 
+/// Opaque token connecting `beginPrepareLayerExpertsEx` and `finishPrepareLayerExperts`
+/// so multi-rank TP setups can launch all ranks' SDMA transfers concurrently before waiting.
+pub const PrepareHandle = struct {
+    layer_idx: usize,
+    n_pin: usize,
+    last_write: ?LastDescWrite = null,
+};
+
 /// Generic 3-tier MoE Expert Weight Pager (VRAM slot pool <-> Pinned Host RAM <-> Disk)
 /// built on `VirtualPagePool` + `vpage.allocateLayerSlots` knapsack allocation.
 pub fn ExpertPager(comptime Format: type) type {
@@ -891,13 +899,12 @@ pub fn ExpertPager(comptime Format: type) type {
             return self.prepareLayerExpertsEx(layer_idx, expert_ids, q_compute, expert_ids.len > 16);
         }
 
-        pub fn prepareLayerExpertsEx(
+        pub fn beginPrepareLayerExpertsEx(
             self: *Self,
             layer_idx: usize,
             expert_ids: []const u32,
-            q_compute: ?hal.QueueHandle,
             is_scan: bool,
-        ) !void {
+        ) !PrepareHandle {
             const lp = &self.layers[layer_idx];
             self.unpinLayer(layer_idx);
             errdefer self.unpinLayer(layer_idx);
@@ -916,7 +923,7 @@ pub fn ExpertPager(comptime Format: type) type {
             lp.prefetched_eids.clearRetainingCapacity();
 
             const n_pin = lp.pinned_eids.items.len;
-            if (n_pin == 0) return;
+            if (n_pin == 0) return .{ .layer_idx = layer_idx, .n_pin = 0 };
 
             var stack_vas: [128]u64 = undefined;
             const heap_vas: ?[]u64 = if (n_pin > stack_vas.len) try self.allocator.alloc(u64, n_pin) else null;
@@ -925,7 +932,7 @@ pub fn ExpertPager(comptime Format: type) type {
 
             const miss_before = lp.pool.stats.demand_misses;
             const hit_before = lp.pool.stats.hits_vram;
-            try lp.pool.ensureManyResidentEx(lp.pinned_eids.items, q_compute, slot_vas, is_scan);
+            try lp.pool.ensureManyResidentEx(lp.pinned_eids.items, null, slot_vas, is_scan);
             const d_miss = lp.pool.stats.demand_misses - miss_before;
             const d_hit = lp.pool.stats.hits_vram - hit_before;
             if (!is_scan) {
@@ -940,7 +947,79 @@ pub fn ExpertPager(comptime Format: type) type {
                 try Format.writeExpertDescs(self.device, &lp.tables, &lp.metas[eid], eid, slot_va, &last_write);
                 lp.cached_slot_va[eid] = slot_va;
             }
+            return .{ .layer_idx = layer_idx, .n_pin = n_pin, .last_write = last_write };
+        }
+
+        pub fn finishPrepareLayerExperts(
+            self: *Self,
+            handle: PrepareHandle,
+            q_compute: ?hal.QueueHandle,
+        ) !void {
+            if (handle.n_pin == 0) return;
+            try flushDescBar(self.device, handle.last_write);
+            const lp = &self.layers[handle.layer_idx];
+            try lp.pool.collectWaitSignals(lp.pinned_eids.items, q_compute);
+        }
+
+        pub fn prepareLayerExpertsEx(
+            self: *Self,
+            layer_idx: usize,
+            expert_ids: []const u32,
+            q_compute: ?hal.QueueHandle,
+            is_scan: bool,
+        ) !void {
+            const handle = try self.beginPrepareLayerExpertsEx(layer_idx, expert_ids, is_scan);
+            try self.finishPrepareLayerExperts(handle, q_compute);
+        }
+
+        /// Non-blocking wave-`w+1` SDMA prefetch into unpinned VRAM slots for the ACTIVE layer.
+        /// Unlike `prefetchLayerExperts`, this never calls `unpinLayer`, leaving wave-`w` pinned
+        /// experts untouched while staging wave-`w+1` behind compute.
+        pub fn prefetchWaveExperts(
+            self: *Self,
+            layer_idx: usize,
+            next_wave_ids: []const u32,
+        ) !usize {
+            const lp = &self.layers[layer_idx];
+            const cap_v = lp.pool.activeVramSlots();
+            const pinned_n = lp.pinned_eids.items.len;
+            const avail = cap_v -| (pinned_n + lp.prefetched_eids.items.len);
+            if (avail == 0 or next_wave_ids.len == 0) return 0;
+
+            var stack_ids: [128]u32 = undefined;
+            const heap_ids: ?[]u32 = if (avail > stack_ids.len) try self.allocator.alloc(u32, avail) else null;
+            defer if (heap_ids) |hi| self.allocator.free(hi);
+            const batch_buf = if (heap_ids) |hi| hi else stack_ids[0..avail];
+            var batch_len: usize = 0;
+
+            for (next_wave_ids) |eid| {
+                if (eid >= self.num_experts) continue;
+                if (containsU32(lp.pinned_eids.items, eid)) continue;
+                if (containsU32(lp.prefetched_eids.items, eid)) continue;
+                const e = lp.pool.entries[eid];
+                if (e.tier == .vram or e.transfer == .h2d or (!self.lookahead_stage_disk and e.ram_slot == vpage.NONE)) continue;
+                batch_buf[batch_len] = eid;
+                batch_len += 1;
+                try lp.prefetched_eids.append(self.allocator, eid);
+                if (batch_len == avail) break;
+            }
+            if (batch_len == 0) return 0;
+
+            const to_prefetch = batch_buf[0..batch_len];
+            const started_n = try lp.pool.prefetchManyH2DEx(to_prefetch, self.lookahead_stage_disk);
+            self.lookahead_prefetches += started_n;
+
+            var last_write: ?LastDescWrite = null;
+            for (to_prefetch) |eid| {
+                const vslot = lp.pool.entries[eid].vram_slot;
+                if (vslot == vpage.NONE) continue;
+                const slot_va = lp.pool.vramSlotVa(vslot);
+                if (lp.cached_slot_va[eid] == slot_va) continue;
+                try Format.writeExpertDescs(self.device, &lp.tables, &lp.metas[eid], eid, slot_va, &last_write);
+                lp.cached_slot_va[eid] = slot_va;
+            }
             try flushDescBar(self.device, last_write);
+            return started_n;
         }
 
         pub fn prefetchLayerExperts(
@@ -2078,8 +2157,20 @@ pub const MoeExpertPager = struct {
         return self.core.prepareLayerExperts(layer_idx, expert_ids, q_compute);
     }
 
+    pub fn beginPrepareLayerExpertsEx(self: *MoeExpertPager, layer_idx: usize, expert_ids: []const u32, is_scan: bool) !PrepareHandle {
+        return self.core.beginPrepareLayerExpertsEx(layer_idx, expert_ids, is_scan);
+    }
+
+    pub fn finishPrepareLayerExperts(self: *MoeExpertPager, handle: PrepareHandle, q_compute: ?hal.QueueHandle) !void {
+        return self.core.finishPrepareLayerExperts(handle, q_compute);
+    }
+
     pub fn prepareLayerExpertsEx(self: *MoeExpertPager, layer_idx: usize, expert_ids: []const u32, q_compute: ?hal.QueueHandle, is_scan: bool) !void {
         return self.core.prepareLayerExpertsEx(layer_idx, expert_ids, q_compute, is_scan);
+    }
+
+    pub fn prefetchWaveExperts(self: *MoeExpertPager, layer_idx: usize, next_wave_ids: []const u32) !usize {
+        return self.core.prefetchWaveExperts(layer_idx, next_wave_ids);
     }
 
     pub fn prefetchLayerExperts(self: *MoeExpertPager, layer_idx: usize, pred_ids: []const u32) !void {
@@ -4841,4 +4932,77 @@ test "dedupU32Into skips HIX2_MOE_SKIP_EID sentinels while preserving active IDs
 
     const all_skip = [_]u32{ abi.HIX2_MOE_SKIP_EID, abi.HIX2_MOE_SKIP_EID };
     try std.testing.expectEqual(@as(usize, 0), dedupU32Into(&all_skip, &dst));
+}
+
+test "MoeExpertPager two-phase parallel TP=2 prepare and spare-slot prefetchWaveExperts" {
+    const a = std.testing.allocator;
+    var w13_blobs: [1][]u8 = .{try buildTestBlob(a, 8, 128, 128, 0x111)};
+    var w2_blobs: [1][]u8 = .{try buildTestBlob(a, 8, 128, 128, 0x333)};
+    defer {
+        a.free(w13_blobs[0]);
+        a.free(w2_blobs[0]);
+    }
+
+    var mock0 = TestMockEpHal{ .allocator = a };
+    defer mock0.deinit();
+    var mock1 = TestMockEpHal{ .allocator = a };
+    defer mock1.deinit();
+    const dev0 = hal.DeviceHAL{ .ctx = &mock0, .vtable = &TestMockEpHal.vtable };
+    const dev1 = hal.DeviceHAL{ .ctx = &mock1, .vtable = &TestMockEpHal.vtable };
+    const q0 = hal.QueueHandle{ .dev_idx = 0, .idx = 9 };
+    const q1 = hal.QueueHandle{ .dev_idx = 1, .idx = 9 };
+
+    var p0 = try MoeExpertPager.initFromBlobs(a, dev0, null, &w13_blobs, &w2_blobs, .{
+        .vram_slots_per_layer = 4,
+        .min_slots_per_layer = 4,
+        .non_inclusive = false,
+    });
+    defer p0.deinit();
+    var p1 = try MoeExpertPager.initFromBlobs(a, dev1, null, &w13_blobs, &w2_blobs, .{
+        .vram_slots_per_layer = 4,
+        .min_slots_per_layer = 4,
+        .non_inclusive = false,
+    });
+    defer p1.deinit();
+
+    // Two-phase TP=2 prepare: both ranks launch SDMA before either waits/flushes on q_compute.
+    const h0 = try p0.beginPrepareLayerExpertsEx(0, &.{ 0, 1 }, true);
+    const h1 = try p1.beginPrepareLayerExpertsEx(0, &.{ 0, 1 }, true);
+    try std.testing.expectEqual(@as(usize, 1), mock0.sdma_calls);
+    try std.testing.expectEqual(@as(usize, 1), mock1.sdma_calls);
+    try p0.finishPrepareLayerExperts(h0, q0);
+    try p1.finishPrepareLayerExperts(h1, q1);
+    // Complete mock SDMA signals so entries transition from `.h2d` to `.vram`.
+    p0.pollLayerCompletions(0);
+    p1.pollLayerCompletions(0);
+    try std.testing.expect(p0.isExpertResidentInVram(0, 0));
+    try std.testing.expect(p0.isExpertResidentInVram(0, 1));
+    try std.testing.expect(p1.isExpertResidentInVram(0, 0));
+    try std.testing.expect(p1.isExpertResidentInVram(0, 1));
+
+    // Ping-pong wave prefetch stages wave 1 (2, 3) into bank B without unpinning wave 0 (0, 1).
+    const started0 = try p0.prefetchWaveExperts(0, &.{ 0, 2, 3, 4 });
+    const started1 = try p1.prefetchWaveExperts(0, &.{ 1, 2, 3, 4 });
+    try std.testing.expectEqual(@as(usize, 2), started0);
+    try std.testing.expectEqual(@as(usize, 2), started1);
+    try std.testing.expect(p0.isExpertResidentInVram(0, 0));
+    try std.testing.expect(p0.isExpertResidentInVram(0, 1));
+    try std.testing.expectEqual(@as(usize, 2), p0.core.layers[0].pinned_eids.items.len);
+    try std.testing.expectEqual(@as(u16, 1), p0.core.layers[0].pool.entries[0].pin_count);
+    try std.testing.expectEqual(@as(u16, 1), p0.core.layers[0].pool.entries[1].pin_count);
+    try std.testing.expect(!p0.isExpertResidentInVram(0, 4));
+
+    // Transitioning to wave 1 registers both prefetched experts as lookahead hits.
+    const h0_w1 = try p0.beginPrepareLayerExpertsEx(0, &.{ 2, 3 }, true);
+    const h1_w1 = try p1.beginPrepareLayerExpertsEx(0, &.{ 2, 3 }, true);
+    try p0.finishPrepareLayerExperts(h0_w1, q0);
+    try p1.finishPrepareLayerExperts(h1_w1, q1);
+    p0.pollLayerCompletions(0);
+    p1.pollLayerCompletions(0);
+    try std.testing.expect(p0.isExpertResidentInVram(0, 2));
+    try std.testing.expect(p0.isExpertResidentInVram(0, 3));
+    try std.testing.expectEqual(@as(u64, 2), p0.core.lookahead_hits);
+    try std.testing.expectEqual(@as(u64, 2), p1.core.lookahead_hits);
+    try std.testing.expectEqual(@as(usize, 2), mock0.sdma_calls);
+    try std.testing.expectEqual(@as(usize, 2), mock1.sdma_calls);
 }

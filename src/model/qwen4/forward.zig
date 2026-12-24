@@ -6745,8 +6745,22 @@ fn preparePagedLayerExperts(
                     re_rids[n_gpu + ci] = route.cold_eids[ci];
                     re_rwts[n_gpu + ci] = orig_rwts[route.cold_orig_k[ci]];
                 }
-                try self.device.copyH2D(rk.scratch_arena.buf, rk.scratch.rids.offset, std.mem.sliceAsBytes(re_rids[0..top_k]));
-                try self.device.copyH2D(rk.scratch_arena.buf, rk.scratch.rwts.offset, std.mem.sliceAsBytes(re_rwts[0..top_k]));
+                const pairs_bytes: usize = @as(usize, top_k) * 4;
+                const rwts_rel = rk.scratch.rwts.offset -| rk.scratch.rids.offset;
+                const pack_span = rwts_rel + pairs_bytes;
+                const can_pack_rr = (rk.scratch.rwts.offset > rk.scratch.rids.offset) and
+                    (rk.scratch.rwts.offset == std.mem.alignForward(usize, rk.scratch.rids.offset + rk.scratch.rids.size, 256)) and
+                    (pack_span <= 4096) and (cold_out_off + pack_span <= hyb_buf.size);
+                if (can_pack_rr) {
+                    const pack_slice = hp[cold_out_off .. cold_out_off + pack_span];
+                    @memset(pack_slice, 0);
+                    @memcpy(pack_slice[0..pairs_bytes], std.mem.sliceAsBytes(re_rids[0..top_k]));
+                    @memcpy(pack_slice[rwts_rel .. rwts_rel + pairs_bytes], std.mem.sliceAsBytes(re_rwts[0..top_k]));
+                    try self.device.copyH2D(rk.scratch_arena.buf, rk.scratch.rids.offset, pack_slice);
+                } else {
+                    try self.device.copyH2D(rk.scratch_arena.buf, rk.scratch.rids.offset, std.mem.sliceAsBytes(re_rids[0..top_k]));
+                    try self.device.copyH2D(rk.scratch_arena.buf, rk.scratch.rwts.offset, std.mem.sliceAsBytes(re_rwts[0..top_k]));
+                }
                 try submitRoutedMoe(
                     self,
                     rk,
@@ -6812,11 +6826,24 @@ fn preparePagedLayerExperts(
     const slot_budget = ep0.layerVramSlots(l);
     if (uniq_n <= slot_budget) {
         const is_scan = (m_tot > 4);
+        var handles: [abi.HIX2_TP_MAX_WORLD]expert_pager.PrepareHandle = undefined;
+        var started: usize = 0;
+        errdefer for (0..started) |ri| self.rankAt(ri).w.expert_pager.?.unpinLayer(l);
+        for (0..w) |r| {
+            var ep_r = &(self.rankAt(r).w.expert_pager.?);
+            handles[r] = try ep_r.beginPrepareLayerExpertsEx(l, self.host_uniq_eids[0..uniq_n], is_scan);
+            started += 1;
+        }
+        started = 0;
         for (0..w) |r| {
             const rk = self.rankAt(r);
             var ep_r = &(rk.w.expert_pager.?);
-            try ep_r.prepareLayerExpertsEx(l, self.host_uniq_eids[0..uniq_n], rk.q, is_scan);
-            if (want_lookahead) {
+            try ep_r.finishPrepareLayerExperts(handles[r], rk.q);
+        }
+        // Kick L+1 lookahead only after all ranks have queued their layer-L waits.
+        if (want_lookahead) {
+            for (0..w) |r| {
+                var ep_r = &(self.rankAt(r).w.expert_pager.?);
                 try ep_r.prefetchLayerExperts(l + 1, self.host_pred_rids[0..top_k]);
             }
         }
@@ -6843,12 +6870,20 @@ fn preparePagedLayerExperts(
             self.host_uniq_eids,
         );
         if (kept_n > 0) {
+            var handles: [abi.HIX2_TP_MAX_WORLD]expert_pager.PrepareHandle = undefined;
+            var started: usize = 0;
+            errdefer for (0..started) |ri| self.rankAt(ri).w.expert_pager.?.unpinLayer(l);
             for (0..w) |r| {
                 const rk = self.rankAt(r);
-                var ep_r = &(rk.w.expert_pager.?);
                 try self.device.copyH2D(rk.scratch_arena.buf, rk.scratch.rids.offset, std.mem.sliceAsBytes(self.host_rids[0..pairs]));
                 try self.device.copyH2D(rk.scratch_arena.buf, rk.scratch.rwts.offset, std.mem.sliceAsBytes(draft_rwts));
-                try ep_r.prepareLayerExpertsEx(l, self.host_uniq_eids[0..kept_n], rk.q, false);
+                handles[r] = try rk.w.expert_pager.?.beginPrepareLayerExpertsEx(l, self.host_uniq_eids[0..kept_n], false);
+                started += 1;
+            }
+            started = 0;
+            for (0..w) |r| {
+                const rk = self.rankAt(r);
+                try rk.w.expert_pager.?.finishPrepareLayerExperts(handles[r], rk.q);
             }
             return .all_resident;
         }
@@ -6957,32 +6992,78 @@ fn finishLayerMoePostRouter(
                     0,
                     self.host_uniq_eids,
                 );
+                // Preserve the full `slot_budget` per wave (never halve capacity, which doubles
+                // waves and evicts warm slots across waves/chunks on PCIe-bound MoE layers).
+                const n_waves: usize = if (slot_budget > 0) (plan.uniq_n + slot_budget - 1) / slot_budget else 0;
+                const use_batched_rids = (n_waves >= 2) and (n_waves <= 64) and (pairs_usize > 0) and
+                    (n_waves * pairs_usize <= self.host_wave_rids.len) and
+                    (n_waves * pairs_usize * 4 <= self.rankAt(0).scratch.rids.size);
+                var batched_active_n: [64]usize = @splat(0);
+                if (use_batched_rids) {
+                    var b_start: usize = 0;
+                    var b_idx: usize = 0;
+                    while (b_start < plan.uniq_n) : (b_idx += 1) {
+                        const b_end = @min(plan.uniq_n, b_start + slot_budget);
+                        batched_active_n[b_idx] = expert_pager.buildWaveRids(
+                            self.host_rids[0..pairs_usize],
+                            self.host_wave_rids[b_idx * pairs_usize ..][0..pairs_usize],
+                            self.host_uniq_eids[b_start..b_end],
+                            n_exp,
+                            1,
+                            0,
+                        );
+                        b_start = b_end;
+                    }
+                    const total_bytes = n_waves * pairs_usize * 4;
+                    for (0..w) |r| {
+                        const rk = self.rankAt(r);
+                        try self.device.copyH2D(rk.scratch_arena.buf, rk.scratch.rids.offset, std.mem.sliceAsBytes(self.host_wave_rids[0 .. n_waves * pairs_usize])[0..total_bytes]);
+                    }
+                }
                 var w_start: usize = 0;
+                var raw_wave_idx: usize = 0;
                 var wave_idx: usize = 0;
-                while (w_start < plan.uniq_n) {
+                while (w_start < plan.uniq_n) : (raw_wave_idx += 1) {
                     const w_end = @min(plan.uniq_n, w_start + slot_budget);
-                    const active_n = expert_pager.buildWaveRids(
-                        self.host_rids[0..pairs_usize],
-                        self.host_wave_rids[0..pairs_usize],
-                        self.host_uniq_eids[w_start..w_end],
-                        n_exp,
-                        1,
-                        0,
-                    );
+                    const active_n = if (use_batched_rids)
+                        batched_active_n[raw_wave_idx]
+                    else
+                        expert_pager.buildWaveRids(
+                            self.host_rids[0..pairs_usize],
+                            self.host_wave_rids[0..pairs_usize],
+                            self.host_uniq_eids[w_start..w_end],
+                            n_exp,
+                            1,
+                            0,
+                        );
                     if (active_n > 0) {
                         const more_waves = (w_end < plan.uniq_n);
+                        var handles: [abi.HIX2_TP_MAX_WORLD]expert_pager.PrepareHandle = undefined;
+                        var started: usize = 0;
+                        errdefer for (0..started) |ri| self.rankAt(ri).w.expert_pager.?.unpinLayer(l);
+                        for (0..w) |r| {
+                            var ep_r = &(self.rankAt(r).w.expert_pager.?);
+                            handles[r] = try ep_r.beginPrepareLayerExpertsEx(l, self.host_uniq_eids[w_start..w_end], true);
+                            started += 1;
+                        }
+                        started = 0;
                         for (0..w) |r| {
                             const rk = self.rankAt(r);
                             const lw = &rk.w.layers[l];
                             var ep_r = &(rk.w.expert_pager.?);
-                            try ep_r.prepareLayerExpertsEx(l, self.host_uniq_eids[w_start..w_end], rk.q, true);
-                            try self.device.copyH2D(rk.scratch_arena.buf, rk.scratch.rids.offset, std.mem.sliceAsBytes(self.host_wave_rids[0..pairs_usize]));
+                            try ep_r.finishPrepareLayerExperts(handles[r], rk.q);
+                            const wave_rids_va: u64 = if (use_batched_rids)
+                                (rk.scratch.rids.va + @as(u64, raw_wave_idx * pairs_usize * 4))
+                            else blk_u: {
+                                try self.device.copyH2D(rk.scratch_arena.buf, rk.scratch.rids.offset, std.mem.sliceAsBytes(self.host_wave_rids[0..pairs_usize]));
+                                break :blk_u rk.scratch.rids.va;
+                            };
                             try submitRoutedMoeWave(
                                 self,
                                 rk,
                                 lw,
                                 rk.scratch.blk_in.va,
-                                rk.scratch.rids.va,
+                                wave_rids_va,
                                 rk.scratch.r_out.va,
                                 m_tot,
                                 pairs,
@@ -6993,7 +7074,10 @@ fn finishLayerMoePostRouter(
                                 shouldDeferWaveW2Unrot(lw.moe.w2.desc0.rot_out),
                                 false,
                             );
-                            if (more_waves) try self.device.submitBarrier(rk.q, &.{}, rk.sig);
+                            if (more_waves) {
+                                try self.device.submitBarrier(rk.q, &.{}, rk.sig);
+                                self.device.flushQueue(rk.q);
+                            }
                         }
                         if (more_waves) {
                             for (0..w) |r| {
@@ -7010,7 +7094,7 @@ fn finishLayerMoePostRouter(
                         const rk = self.rankAt(r);
                         const lw = &rk.w.layers[l];
                         if (shouldDeferWaveW2Unrot(lw.moe.w2.desc0.rot_out)) {
-                            if (lw.moe.w2.isV6()) {
+                            if (lw.moe.w2.isV6() or use_batched_rids) {
                                 try self.device.copyH2D(rk.scratch_arena.buf, rk.scratch.rids.offset, std.mem.sliceAsBytes(self.host_rids[0..pairs_usize]));
                             }
                             try submitRoutedW2Unrot(self, rk, lw, rk.scratch.rids.va, rk.scratch.r_out.va, pairs, H, 0);

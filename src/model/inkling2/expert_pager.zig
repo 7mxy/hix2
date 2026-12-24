@@ -643,6 +643,14 @@ pub const Inkling2ExpertPager = struct {
         return self.core.prepareLayerExperts(layer_idx, expert_ids, q_compute);
     }
 
+    pub fn beginPrepareLayerExpertsEx(self: *Inkling2ExpertPager, layer_idx: usize, expert_ids: []const u32, is_scan: bool) !expert_pager.PrepareHandle {
+        return self.core.beginPrepareLayerExpertsEx(layer_idx, expert_ids, is_scan);
+    }
+
+    pub fn finishPrepareLayerExperts(self: *Inkling2ExpertPager, handle: expert_pager.PrepareHandle, q_compute: ?hal.QueueHandle) !void {
+        return self.core.finishPrepareLayerExperts(handle, q_compute);
+    }
+
     pub fn prepareLayerExpertsEx(self: *Inkling2ExpertPager, layer_idx: usize, expert_ids: []const u32, q_compute: ?hal.QueueHandle, is_scan: bool) !void {
         return self.core.prepareLayerExpertsEx(layer_idx, expert_ids, q_compute, is_scan);
     }
@@ -1008,4 +1016,59 @@ test "Inkling2ExpertPager measureStreamedPageBytesFromStream matches TP=1 and TP
             try std.testing.expectEqual(pager.core.layers[0].pool.cfg.page_bytes, got_pb[0]);
         }
     }
+}
+
+test "Inkling2ExpertPager two-phase begin/finish prepare overlaps across ranks" {
+    const allocator = std.testing.allocator;
+    const n_exp: usize = 8;
+    const inter: u32 = 256;
+    const hidden: u32 = 256;
+
+    const w13_raw = try buildTestHi2Blob(allocator, n_exp, 2 * inter, hidden, 0x400, true);
+    defer allocator.free(w13_raw);
+    const w2_raw = try buildTestHi2Blob(allocator, n_exp, hidden, inter, 0x500, true);
+    defer allocator.free(w2_raw);
+
+    var pager0 = try Inkling2ExpertPager.initFromBlobs(allocator, null, null, &.{w13_raw}, null, &.{w2_raw}, .{
+        .vram_slots_per_layer = 4,
+        .ram_slots_per_layer = 8,
+        .min_slots_per_layer = 4,
+    });
+    defer pager0.deinit();
+    var pager1 = try Inkling2ExpertPager.initFromBlobs(allocator, null, null, &.{w13_raw}, null, &.{w2_raw}, .{
+        .vram_slots_per_layer = 4,
+        .ram_slots_per_layer = 8,
+        .min_slots_per_layer = 4,
+    });
+    defer pager1.deinit();
+
+    var d13_0: [n_exp]abi.Hix2Hi2ExpertDesc = undefined;
+    var d2_0: [n_exp]abi.Hix2Hi2ExpertDesc = undefined;
+    var d13_1: [n_exp]abi.Hix2Hi2ExpertDesc = undefined;
+    var d2_1: [n_exp]abi.Hix2Hi2ExpertDesc = undefined;
+    pager0.attachHostEmuDescs(0, &d13_0, null, &d2_0);
+    pager1.attachHostEmuDescs(0, &d13_1, null, &d2_1);
+
+    const active = [_]u32{ 1, 3, 5, 7 };
+    var started: usize = 0;
+    var pagers = [_]*Inkling2ExpertPager{ &pager0, &pager1 };
+    var handles: [2]expert_pager.PrepareHandle = undefined;
+    errdefer for (0..started) |ri| pagers[ri].unpinLayer(0);
+    for (pagers, 0..) |p, ri| {
+        handles[ri] = try p.beginPrepareLayerExpertsEx(0, &active, false);
+        started += 1;
+    }
+    started = 0;
+    for (pagers, 0..) |p, ri| {
+        try p.finishPrepareLayerExperts(handles[ri], null);
+    }
+
+    for (active) |eid| {
+        try std.testing.expect(pager0.isExpertResidentInVram(0, eid));
+        try std.testing.expect(pager1.isExpertResidentInVram(0, eid));
+        try std.testing.expect(d13_0[eid].row_scale_va != 0);
+        try std.testing.expect(d2_1[eid].row_scale_va != 0);
+    }
+    pager0.unpinAllLayers();
+    pager1.unpinAllLayers();
 }

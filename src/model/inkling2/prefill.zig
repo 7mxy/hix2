@@ -1153,6 +1153,22 @@ fn submitVisitMoEA8PrefillCore(
     count: usize,
     first_opts: hal.DispatchOpts,
 ) !void {
+    const top_k = cfg.num_experts_per_tok;
+    const rids_off_va = ws.router_ids_s.va + @as(u64, row_offset) * top_k * @sizeOf(u32);
+    return submitVisitMoEA8PrefillCoreAt(m, ws, q, k, v, row_offset, count, rids_off_va, first_opts);
+}
+
+fn submitVisitMoEA8PrefillCoreAt(
+    m: *decode.MegaModel,
+    ws: *PrefillWorkspace,
+    q: hal.QueueHandle,
+    k: Phase3Kernels,
+    v: usize,
+    row_offset: usize,
+    count: usize,
+    rids_off_va: u64,
+    first_opts: hal.DispatchOpts,
+) !void {
     const H = cfg.hidden_size;
     const inter = m.inter_local;
     const top_k = cfg.num_experts_per_tok;
@@ -1161,7 +1177,6 @@ fn submitVisitMoEA8PrefillCore(
     const lay = &m.layer_descs[ve.layer_idx];
     const emod = lay.expert_mod;
 
-    const rids_off_va = ws.router_ids_s.va + @as(u64, row_offset) * top_k * @sizeOf(u32);
     const ln2_off_va = ws.ln2_s.va + @as(u64, row_offset) * H * @sizeOf(u16);
     const exp_out_off_va = ws.expert_outs_s.va + @as(u64, row_offset) * top_k * H * @sizeOf(u16);
 
@@ -1741,27 +1756,88 @@ fn runPrefillChunkMulti(
                         const pred_emod = models[0].layer_descs[next_lay_idx].expert_mod;
                         pred_uniq_n = decode.dedupU32ModInto(models[0].host_pred_rids[0..tk_usize], pred_emod, models[0].host_pred_uniq);
                     }
+                    const is_scan = uniq_n > 16;
+                    var handles: [abi.HIX2_TP_MAX_WORLD]expert_pager.PrepareHandle = undefined;
+                    var started: usize = 0;
+                    errdefer for (0..started) |ri| models[ri].expert_pager.?.unpinLayer(ve.layer_idx);
                     for (0..w) |r| {
-                        try models[r].expert_pager.?.prepareLayerExperts(ve.layer_idx, models[0].host_uniq_eids[0..uniq_n], queues[r]);
-                        if (do_lookahead) {
-                            models[r].expert_pager.?.prefetchLayerExperts(next_lay_idx, models[0].host_pred_uniq[0..pred_uniq_n]) catch {};
-                        }
+                        handles[r] = try models[r].expert_pager.?.beginPrepareLayerExpertsEx(ve.layer_idx, models[0].host_uniq_eids[0..uniq_n], is_scan);
+                        started += 1;
+                    }
+                    started = 0;
+                    for (0..w) |r| {
+                        try models[r].expert_pager.?.finishPrepareLayerExperts(handles[r], queues[r]);
                         try submitVisitMoEA8PrefillCore(models[r], workspaces[r], queues[r], kernels[r], v, 0, cur_m, q_pipe);
                         try submitPrefillMoeWeightedSum(models[r], workspaces[r], queues[r], kernels[r], cur_m);
                     }
+                    // Kick L+1 lookahead only after all ranks have queued their layer-L MoE kernels.
+                    if (do_lookahead) {
+                        for (0..w) |r| {
+                            models[r].expert_pager.?.prefetchLayerExperts(next_lay_idx, models[0].host_pred_uniq[0..pred_uniq_n]) catch {};
+                        }
+                    }
                 } else {
-                    const wave_rids = try models[0].ensureWaveRids(rids_host.len);
+                    const pairs_usize = rids_host.len;
                     const plan = expert_pager.planResidentFirstWaves(&models[0].expert_pager.?, ve.layer_idx, rids_host, emod, 1, 0, models[0].host_uniq_eids);
+                    // Keep full `cap_slots` per wave (never halve capacity, which doubles waves and evicts warm slots).
+                    const n_waves: usize = if (cap_slots > 0) (plan.uniq_n + cap_slots - 1) / cap_slots else 0;
+                    var rids_fit = (n_waves >= 2) and (n_waves <= 64) and (pairs_usize > 0);
+                    if (rids_fit) {
+                        const total_bytes = n_waves * pairs_usize * @sizeOf(u32);
+                        for (0..w) |r| {
+                            if (total_bytes > workspaces[r].router_ids_s.size) {
+                                rids_fit = false;
+                                break;
+                            }
+                        }
+                    }
+                    const wave_rids = try models[0].ensureWaveRids(if (rids_fit) n_waves * pairs_usize else pairs_usize);
+                    var batched_active_n: [64]usize = @splat(0);
+                    if (rids_fit) {
+                        var b_start: usize = 0;
+                        var b_idx: usize = 0;
+                        while (b_start < plan.uniq_n) : (b_idx += 1) {
+                            const b_end = @min(plan.uniq_n, b_start + cap_slots);
+                            batched_active_n[b_idx] = expert_pager.buildWaveRids(
+                                rids_host,
+                                wave_rids[b_idx * pairs_usize ..][0..pairs_usize],
+                                models[0].host_uniq_eids[b_start..b_end],
+                                emod,
+                                1,
+                                0,
+                            );
+                            b_start = b_end;
+                        }
+                        const total_bytes = n_waves * pairs_usize * @sizeOf(u32);
+                        for (0..w) |r| {
+                            try models[r].device.copyH2D(workspaces[r].arena.buf, workspaces[r].router_ids_s.offset, std.mem.sliceAsBytes(wave_rids[0 .. n_waves * pairs_usize])[0..total_bytes]);
+                        }
+                    }
                     var w_start: usize = 0;
-                    while (w_start < plan.uniq_n) {
+                    var raw_wave_idx: usize = 0;
+                    while (w_start < plan.uniq_n) : (raw_wave_idx += 1) {
                         const w_end = @min(plan.uniq_n, w_start + cap_slots);
-                        const active_n = expert_pager.buildWaveRids(rids_host, wave_rids, models[0].host_uniq_eids[w_start..w_end], emod, 1, 0);
+                        const active_n = if (rids_fit)
+                            batched_active_n[raw_wave_idx]
+                        else
+                            expert_pager.buildWaveRids(rids_host, wave_rids[0..pairs_usize], models[0].host_uniq_eids[w_start..w_end], emod, 1, 0);
                         if (active_n > 0) {
                             const more_waves = (w_end < plan.uniq_n);
+                            var handles: [abi.HIX2_TP_MAX_WORLD]expert_pager.PrepareHandle = undefined;
+                            var started: usize = 0;
+                            errdefer for (0..started) |ri| models[ri].expert_pager.?.unpinLayer(ve.layer_idx);
                             for (0..w) |r| {
-                                try models[r].expert_pager.?.prepareLayerExpertsEx(ve.layer_idx, models[0].host_uniq_eids[w_start..w_end], queues[r], true);
-                                try models[r].device.copyH2D(workspaces[r].arena.buf, workspaces[r].router_ids_s.offset, std.mem.sliceAsBytes(wave_rids));
-                                try submitVisitMoEA8PrefillCore(models[r], workspaces[r], queues[r], kernels[r], v, 0, cur_m, q_pipe);
+                                handles[r] = try models[r].expert_pager.?.beginPrepareLayerExpertsEx(ve.layer_idx, models[0].host_uniq_eids[w_start..w_end], true);
+                                started += 1;
+                            }
+                            started = 0;
+                            const wave_off_bytes: u64 = if (rids_fit) @as(u64, raw_wave_idx * pairs_usize * @sizeOf(u32)) else 0;
+                            for (0..w) |r| {
+                                try models[r].expert_pager.?.finishPrepareLayerExperts(handles[r], queues[r]);
+                                if (!rids_fit) {
+                                    try models[r].device.copyH2D(workspaces[r].arena.buf, workspaces[r].router_ids_s.offset, std.mem.sliceAsBytes(wave_rids[0..pairs_usize]));
+                                }
+                                try submitVisitMoEA8PrefillCoreAt(models[r], workspaces[r], queues[r], kernels[r], v, 0, cur_m, workspaces[r].router_ids_s.va + wave_off_bytes, q_pipe);
                                 if (more_waves) try models[r].device.submitBarrier(queues[r], &.{}, &sigs[r]);
                             }
                             if (more_waves) {
@@ -3109,13 +3185,29 @@ fn submitRaggedDecodeMoeBody(
     dec_count: usize,
     first_opts: hal.DispatchOpts,
 ) !void {
+    const top_k: u32 = cfg.num_experts_per_tok;
+    const rids_va = ws.router_ids_s.va + @as(u64, row_offset) * top_k * @sizeOf(u32);
+    return submitRaggedDecodeMoeBodyAt(m, ws, rs, q, rk, lay, row_offset, dec_count, rids_va, first_opts);
+}
+
+fn submitRaggedDecodeMoeBodyAt(
+    m: *const decode.MegaModel,
+    ws: *const PrefillWorkspace,
+    rs: RaggedDecodeScratch,
+    q: hal.QueueHandle,
+    rk: RaggedDecodeKernels,
+    lay: *const abi.Hix2LayerDesc,
+    row_offset: usize,
+    dec_count: usize,
+    rids_va: u64,
+    first_opts: hal.DispatchOpts,
+) !void {
     const H: u32 = cfg.hidden_size;
     const inter: u32 = m.inter_local;
     const top_k: u32 = cfg.num_experts_per_tok;
     const emod = lay.expert_mod;
     const d_u32: u32 = @intCast(dec_count);
     const d_pairs: u32 = d_u32 * top_k;
-    const rids_va = ws.router_ids_s.va + @as(u64, row_offset) * top_k * @sizeOf(u32);
     const ln2_va = ws.ln2_s.va + @as(u64, row_offset) * H * @sizeOf(u16);
     const exp_out_va = ws.expert_outs_s.va + @as(u64, row_offset) * top_k * H * @sizeOf(u16);
 
@@ -3651,29 +3743,89 @@ pub fn runRaggedStep48VisitTp(
             const cap_slots = decode.MegaModel.minLayerVramSlots(models[0..w], ve.layer_idx);
             const uniq_all = decode.dedupU32ModInto(rids_host, emod, models[0].host_uniq_eids);
             if (uniq_all <= cap_slots) {
+                const is_scan = uniq_all > 16;
+                var handles: [abi.HIX2_TP_MAX_WORLD]expert_pager.PrepareHandle = undefined;
+                var started: usize = 0;
+                errdefer for (0..started) |ri| models[ri].expert_pager.?.unpinLayer(ve.layer_idx);
                 for (0..w) |r| {
-                    try models[r].expert_pager.?.prepareLayerExperts(ve.layer_idx, models[0].host_uniq_eids[0..uniq_all], queues[r]);
+                    handles[r] = try models[r].expert_pager.?.beginPrepareLayerExpertsEx(ve.layer_idx, models[0].host_uniq_eids[0..uniq_all], is_scan);
+                    started += 1;
+                }
+                started = 0;
+                for (0..w) |r| {
+                    try models[r].expert_pager.?.finishPrepareLayerExperts(handles[r], queues[r]);
                     try submitRaggedDecodeMoeBody(models[r], workspaces[r], scratches[r], queues[r], r_kernels[r], &models[r].layer_descs[ve.layer_idx], 0, D_len, q_pipe);
                     try submitVisitMoEA8PrefillCore(models[r], workspaces[r], queues[r], kernels[r], v, D_len, P_len, q_par);
                     try submitPrefillMoeWeightedSum(models[r], workspaces[r], queues[r], kernels[r], M_tot);
                 }
             } else {
-                const wave_rids = try models[0].ensureWaveRids(rids_host.len);
+                const pairs_usize = rids_host.len;
                 const plan = expert_pager.planResidentFirstWaves(&models[0].expert_pager.?, ve.layer_idx, rids_host, emod, 1, 0, models[0].host_uniq_eids);
+                // Keep full `cap_slots` per wave (never halve capacity, which doubles waves and evicts warm slots).
+                const n_waves: usize = if (cap_slots > 0) (plan.uniq_n + cap_slots - 1) / cap_slots else 0;
+                var rids_fit = (n_waves >= 2) and (n_waves <= 64) and (pairs_usize > 0);
+                if (rids_fit) {
+                    const total_bytes = n_waves * pairs_usize * @sizeOf(u32);
+                    for (0..w) |r| {
+                        if (total_bytes > workspaces[r].router_ids_s.size) {
+                            rids_fit = false;
+                            break;
+                        }
+                    }
+                }
+                const wave_rids = try models[0].ensureWaveRids(if (rids_fit) n_waves * pairs_usize else pairs_usize);
+                var batched_active_n: [64]usize = @splat(0);
+                if (rids_fit) {
+                    var b_start: usize = 0;
+                    var b_idx: usize = 0;
+                    while (b_start < plan.uniq_n) : (b_idx += 1) {
+                        const b_end = @min(plan.uniq_n, b_start + cap_slots);
+                        batched_active_n[b_idx] = expert_pager.buildWaveRids(
+                            rids_host,
+                            wave_rids[b_idx * pairs_usize ..][0..pairs_usize],
+                            models[0].host_uniq_eids[b_start..b_end],
+                            emod,
+                            1,
+                            0,
+                        );
+                        b_start = b_end;
+                    }
+                    const total_bytes = n_waves * pairs_usize * @sizeOf(u32);
+                    for (0..w) |r| {
+                        try models[r].device.copyH2D(workspaces[r].arena.buf, workspaces[r].router_ids_s.offset, std.mem.sliceAsBytes(wave_rids[0 .. n_waves * pairs_usize])[0..total_bytes]);
+                    }
+                }
                 var w_start: usize = 0;
-                while (w_start < plan.uniq_n) {
+                var raw_wave_idx: usize = 0;
+                while (w_start < plan.uniq_n) : (raw_wave_idx += 1) {
                     const w_end = @min(plan.uniq_n, w_start + cap_slots);
-                    const active_n = expert_pager.buildWaveRids(rids_host, wave_rids, models[0].host_uniq_eids[w_start..w_end], emod, 1, 0);
+                    const active_n = if (rids_fit)
+                        batched_active_n[raw_wave_idx]
+                    else
+                        expert_pager.buildWaveRids(rids_host, wave_rids[0..pairs_usize], models[0].host_uniq_eids[w_start..w_end], emod, 1, 0);
                     if (active_n > 0) {
                         const more_waves = (w_end < plan.uniq_n);
+                        var handles: [abi.HIX2_TP_MAX_WORLD]expert_pager.PrepareHandle = undefined;
+                        var started: usize = 0;
+                        errdefer for (0..started) |ri| models[ri].expert_pager.?.unpinLayer(ve.layer_idx);
                         for (0..w) |r| {
-                            try models[r].expert_pager.?.prepareLayerExpertsEx(ve.layer_idx, models[0].host_uniq_eids[w_start..w_end], queues[r], true);
-                            try models[r].device.copyH2D(workspaces[r].arena.buf, workspaces[r].router_ids_s.offset, std.mem.sliceAsBytes(wave_rids));
+                            handles[r] = try models[r].expert_pager.?.beginPrepareLayerExpertsEx(ve.layer_idx, models[0].host_uniq_eids[w_start..w_end], true);
+                            started += 1;
+                        }
+                        started = 0;
+                        const wave_off_bytes: u64 = if (rids_fit) @as(u64, raw_wave_idx * pairs_usize * @sizeOf(u32)) else 0;
+                        const pref_off_bytes: u64 = @as(u64, D_len) * @as(u64, cfg.num_experts_per_tok) * @sizeOf(u32);
+                        for (0..w) |r| {
+                            try models[r].expert_pager.?.finishPrepareLayerExperts(handles[r], queues[r]);
+                            if (!rids_fit) {
+                                try models[r].device.copyH2D(workspaces[r].arena.buf, workspaces[r].router_ids_s.offset, std.mem.sliceAsBytes(wave_rids[0..pairs_usize]));
+                            }
+                            const wave_rids_va = workspaces[r].router_ids_s.va + wave_off_bytes;
                             if (D_len > 0) {
-                                try submitRaggedDecodeMoeBody(models[r], workspaces[r], scratches[r], queues[r], r_kernels[r], &models[r].layer_descs[ve.layer_idx], 0, D_len, q_pipe);
+                                try submitRaggedDecodeMoeBodyAt(models[r], workspaces[r], scratches[r], queues[r], r_kernels[r], &models[r].layer_descs[ve.layer_idx], 0, D_len, wave_rids_va, q_pipe);
                             }
                             if (P_len > 0) {
-                                try submitVisitMoEA8PrefillCore(models[r], workspaces[r], queues[r], kernels[r], v, D_len, P_len, q_pipe);
+                                try submitVisitMoEA8PrefillCoreAt(models[r], workspaces[r], queues[r], kernels[r], v, D_len, P_len, wave_rids_va + pref_off_bytes, q_pipe);
                             }
                             if (more_waves) try models[r].device.submitBarrier(queues[r], &.{}, &sigs[r]);
                         }

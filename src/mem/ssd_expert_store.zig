@@ -21,6 +21,7 @@ const linux = if (is_linux) std.os.linux else struct {};
 pub const DISK_ALIGN: usize = vpage.DISK_ALIGN;
 pub const SLAB_MAGIC: [8]u8 = .{ 'H', 'X', '2', 'S', 'S', 'D', '0', '1' };
 pub const SLAB_VERSION: u32 = 1;
+pub const HEADER_FLAG_CRC32C: u32 = 1 << 0;
 pub const ENTRY_FLAG_VALID: u32 = 1;
 pub const MAX_BATCH_OPS: usize = vpage.DirectIoRing.RING_ENTRIES;
 pub const LARGE_BAR_MIN_BYTES: u64 = 1024 * 1024 * 1024;
@@ -86,14 +87,172 @@ pub fn computeCrc32(bytes: []const u8) u32 {
     return crc.final();
 }
 
+const CRC32C_POLY: u32 = 0x82f63b78;
+const Crc32cRef = std.hash.crc.@"CRC-32/ISCSI";
+
+fn gf2MatrixTimes(mat: *const [32]u32, vec_in: u32) u32 {
+    var sum: u32 = 0;
+    var vec = vec_in;
+    var i: usize = 0;
+    while (vec != 0) : (i += 1) {
+        if ((vec & 1) != 0) sum ^= mat[i];
+        vec >>= 1;
+    }
+    return sum;
+}
+
+fn gf2MatrixSquare(square: *[32]u32, mat: *const [32]u32) void {
+    for (0..32) |n| square[n] = gf2MatrixTimes(mat, mat[n]);
+}
+
+/// Exact GF(2) combination of two finalized CRC32C (Castagnoli) digests where `crc2` spans `len2` bytes.
+pub fn crc32cCombine(crc1: u32, crc2: u32, len2: usize) u32 {
+    if (len2 == 0) return crc1;
+    var odd: [32]u32 = undefined;
+    var even: [32]u32 = undefined;
+    odd[0] = CRC32C_POLY;
+    var row: u32 = 1;
+    for (1..32) |n| {
+        odd[n] = row;
+        row <<= 1;
+    }
+    gf2MatrixSquare(&even, &odd);
+    gf2MatrixSquare(&odd, &even);
+    var c1 = crc1;
+    var l = len2;
+    while (true) {
+        gf2MatrixSquare(&even, &odd);
+        if ((l & 1) != 0) c1 = gf2MatrixTimes(&even, c1);
+        l >>= 1;
+        if (l == 0) break;
+        gf2MatrixSquare(&odd, &even);
+        if ((l & 1) != 0) c1 = gf2MatrixTimes(&odd, c1);
+        l >>= 1;
+        if (l == 0) break;
+    }
+    return c1 ^ crc2;
+}
+
+fn crc32cByteTail(state: u32, bytes: []const u8) u32 {
+    var c = state;
+    for (bytes) |b| {
+        c ^= b;
+        inline for (0..8) |_| {
+            const mask = 0 -% (c & 1);
+            c = (c >> 1) ^ (CRC32C_POLY & mask);
+        }
+    }
+    return c;
+}
+
+var x86_sse42_state: std.atomic.Value(u8) = .init(0); // 0=unknown, 1=absent, 2=present
+
+fn hasX86Sse42() bool {
+    if (comptime builtin.cpu.arch != .x86_64) return false;
+    const cached = x86_sse42_state.load(.monotonic);
+    if (cached != 0) return cached == 2;
+    var ecx: u32 = undefined;
+    asm volatile ("cpuid"
+        : [_] "={ecx}" (ecx),
+        : [_] "{eax}" (@as(u32, 1)),
+          [_] "{ecx}" (@as(u32, 0)),
+        : .{ .eax = true, .ebx = true, .edx = true });
+    const ok = (ecx & (1 << 20)) != 0;
+    x86_sse42_state.store(if (ok) 2 else 1, .monotonic);
+    return ok;
+}
+
+fn crc32cHwStepU64(state: u64, val: u64) u64 {
+    if (comptime builtin.cpu.arch == .x86_64) {
+        var c = state;
+        asm ("crc32q %[v], %[c]"
+            : [c] "+r" (c),
+            : [v] "r" (val),
+        );
+        return c;
+    } else if (comptime builtin.cpu.arch == .aarch64 and std.Target.aarch64.featureSetHas(builtin.cpu.features, .crc)) {
+        var out: u32 = undefined;
+        asm ("crc32cx %[out:w], %[in:w], %[v:x]"
+            : [out] "=r" (out),
+            : [in] "r" (@as(u32, @truncate(state))),
+              [v] "r" (val),
+        );
+        return out;
+    } else {
+        unreachable;
+    }
+}
+
+fn computeCrc32cHw(bytes: []const u8) u32 {
+    var pos: usize = 0;
+    var state: u64 = 0xFFFF_FFFF;
+
+    // 3-way ILP unrolled loop hides the 3-cycle crc32q/crc32cx latency on large slabs.
+    if (bytes.len >= 4096) {
+        const chunk_len: usize = (bytes.len / 3) & ~@as(usize, 7);
+        if (chunk_len >= 64) {
+            var c0: u64 = 0xFFFF_FFFF;
+            var c1: u64 = 0xFFFF_FFFF;
+            var c2: u64 = 0xFFFF_FFFF;
+            const p0 = bytes.ptr;
+            const p1 = bytes.ptr + chunk_len;
+            const p2 = bytes.ptr + 2 * chunk_len;
+            var off: usize = 0;
+            while (off + 8 <= chunk_len) : (off += 8) {
+                const v0 = std.mem.readInt(u64, p0[off..][0..8], .little);
+                const v1 = std.mem.readInt(u64, p1[off..][0..8], .little);
+                const v2 = std.mem.readInt(u64, p2[off..][0..8], .little);
+                c0 = crc32cHwStepU64(c0, v0);
+                c1 = crc32cHwStepU64(c1, v1);
+                c2 = crc32cHwStepU64(c2, v2);
+            }
+            const m01 = crc32cCombine(~@as(u32, @truncate(c0)), ~@as(u32, @truncate(c1)), chunk_len);
+            const m012 = crc32cCombine(m01, ~@as(u32, @truncate(c2)), chunk_len);
+            state = ~m012;
+            pos = 3 * chunk_len;
+        }
+    }
+
+    while (pos + 8 <= bytes.len) : (pos += 8) {
+        const v = std.mem.readInt(u64, bytes[pos..][0..8], .little);
+        state = crc32cHwStepU64(state, v);
+    }
+    return ~crc32cByteTail(@truncate(state), bytes[pos..]);
+}
+
+pub fn hasHardwareCrc32c() bool {
+    if (comptime builtin.cpu.arch == .x86_64) return hasX86Sse42();
+    if (comptime builtin.cpu.arch == .aarch64 and std.Target.aarch64.featureSetHas(builtin.cpu.features, .crc)) return true;
+    return false;
+}
+
+/// Hardware-accelerated CRC32C (Castagnoli) with automatic runtime fallback to `std.hash.crc.Crc32Iscsi`.
+pub fn computeCrc32c(bytes: []const u8) u32 {
+    if (comptime builtin.cpu.arch == .x86_64) {
+        if (hasX86Sse42()) return computeCrc32cHw(bytes);
+    } else if (comptime builtin.cpu.arch == .aarch64 and std.Target.aarch64.featureSetHas(builtin.cpu.features, .crc)) {
+        return computeCrc32cHw(bytes);
+    }
+    return Crc32cRef.hash(bytes);
+}
+
+pub fn computeChecksum(use_crc32c: bool, bytes: []const u8) u32 {
+    return if (use_crc32c) computeCrc32c(bytes) else computeCrc32(bytes);
+}
+
 pub fn computeHeaderCrc32(hdr: SlabFileHeader) u32 {
     var copy = hdr;
     copy.header_crc32 = 0;
-    return computeCrc32(std.mem.asBytes(&copy));
+    const use_crc32c = (hdr.flags & HEADER_FLAG_CRC32C) != 0;
+    return computeChecksum(use_crc32c, std.mem.asBytes(&copy));
 }
 
 pub fn computeIndexCrc32(entries: []const SlabEntry) u32 {
     return computeCrc32(std.mem.sliceAsBytes(entries));
+}
+
+pub fn computeIndexChecksum(use_crc32c: bool, entries: []const SlabEntry) u32 {
+    return computeChecksum(use_crc32c, std.mem.sliceAsBytes(entries));
 }
 
 pub const OpenedSlabFile = struct {
@@ -188,6 +347,7 @@ pub const SsdExpertStore = struct {
     read_only: bool,
     direct_io: bool,
     nocache: bool,
+    use_crc32c: bool = true,
     num_layers: u32,
     num_experts: u32,
     slot_stride_bytes: usize,
@@ -281,6 +441,7 @@ pub const SsdExpertStore = struct {
             .read_only = false,
             .direct_io = opened.direct,
             .nocache = opened.nocache,
+            .use_crc32c = true,
             .num_layers = @intCast(opts.num_layers),
             .num_experts = @intCast(opts.num_experts),
             .slot_stride_bytes = slot_stride,
@@ -323,10 +484,11 @@ pub const SsdExpertStore = struct {
         defer allocator.free(idx_buf);
         try util.common.preadExactFd(opened.fd, idx_buf[0..idx_padded_len], DISK_ALIGN);
 
+        const use_crc32c = (hdr.flags & HEADER_FLAG_CRC32C) != 0;
         const entries = try allocator.alloc(SlabEntry, @intCast(hdr.entry_count));
         errdefer allocator.free(entries);
         @memcpy(std.mem.sliceAsBytes(entries), idx_buf[0..raw_idx_bytes]);
-        if (hdr.index_crc32 != computeIndexCrc32(entries)) return error.SlabIndexCorrupt;
+        if (hdr.index_crc32 != computeIndexChecksum(use_crc32c, entries)) return error.SlabIndexCorrupt;
 
         const slot_stride: usize = @intCast(hdr.slot_stride_bytes);
         for (entries) |en| {
@@ -357,6 +519,7 @@ pub const SsdExpertStore = struct {
             .read_only = true,
             .direct_io = opened.direct,
             .nocache = opened.nocache,
+            .use_crc32c = use_crc32c,
             .num_layers = hdr.num_layers,
             .num_experts = hdr.num_experts,
             .slot_stride_bytes = slot_stride,
@@ -409,12 +572,13 @@ pub const SsdExpertStore = struct {
         @memcpy(self.io_buf[DISK_ALIGN .. DISK_ALIGN + raw_idx.len], raw_idx);
 
         var hdr = SlabFileHeader{
+            .flags = if (self.use_crc32c) HEADER_FLAG_CRC32C else 0,
             .num_layers = self.num_layers,
             .num_experts = self.num_experts,
             .slot_stride_bytes = self.slot_stride_bytes,
             .payload_offset = self.payload_offset,
             .entry_count = self.entries.len,
-            .index_crc32 = computeIndexCrc32(self.entries),
+            .index_crc32 = computeIndexChecksum(self.use_crc32c, self.entries),
         };
         hdr.header_crc32 = computeHeaderCrc32(hdr);
         @memcpy(self.io_buf[0..@sizeOf(SlabFileHeader)], std.mem.asBytes(&hdr));
@@ -454,7 +618,7 @@ pub const SsdExpertStore = struct {
             .file_offset = off,
             .payload_len = @intCast(payload.len),
             .padded_len = @intCast(padded_len),
-            .crc32 = computeCrc32(payload),
+            .crc32 = computeChecksum(self.use_crc32c, payload),
         };
         self.stats.writes_issued += 1;
         self.stats.bytes_written += padded_len;
@@ -533,10 +697,10 @@ pub const SsdExpertStore = struct {
         for (batch.reqs, batch.entries, batch.ops) |req, en, op| {
             self.stats.bytes_read += op.len;
             if (req.verify_crc) {
-                self.stats.crc_checks += 1;
-                const got_crc = computeCrc32(req.dst[0..en.payload_len]);
+                _ = @atomicRmw(u64, &self.stats.crc_checks, .Add, 1, .monotonic);
+                const got_crc = computeChecksum(self.use_crc32c, req.dst[0..en.payload_len]);
                 if (got_crc != en.crc32) {
-                    self.stats.crc_failures += 1;
+                    _ = @atomicRmw(u64, &self.stats.crc_failures, .Add, 1, .monotonic);
                     return error.SlabCrcMismatch;
                 }
             }
@@ -583,10 +747,10 @@ pub const SsdExpertStore = struct {
         const en = self.entries[@intCast(idx_u64)];
         if ((en.flags & ENTRY_FLAG_VALID) == 0) return error.SlabNotPresent;
         if (buf.len < en.payload_len) return error.BufferTooSmall;
-        self.stats.crc_checks += 1;
-        const got_crc = computeCrc32(buf[0..en.payload_len]);
+        _ = @atomicRmw(u64, &self.stats.crc_checks, .Add, 1, .monotonic);
+        const got_crc = computeChecksum(self.use_crc32c, buf[0..en.payload_len]);
         if (got_crc != en.crc32) {
-            self.stats.crc_failures += 1;
+            _ = @atomicRmw(u64, &self.stats.crc_failures, .Add, 1, .monotonic);
             return error.SlabCrcMismatch;
         }
     }
@@ -1233,4 +1397,89 @@ test "SsdExpertStore rejects overlapping async read batches until waited" {
     try store.waitReadBatch(&b1);
     try std.testing.expect(!store.batch_in_flight);
     try std.testing.expectEqual(@as(u8, 0xA5), dst[0]);
+}
+
+test "CRC32C matches std.hash.crc.Crc32Iscsi across sizes/alignments and legacy IEEE slabs still load" {
+    const allocator = std.testing.allocator;
+    const io = std.testing.io;
+
+    const total_len: usize = 1024 * 1024 + 37;
+    const buf = try allocator.alloc(u8, total_len);
+    defer allocator.free(buf);
+    var prng = std.Random.DefaultPrng.init(0x5A17_C32C);
+    prng.random().bytes(buf);
+
+    // Exhaustive edge sizes + unaligned slices + 1 MiB+ buffers.
+    const test_lens = [_]usize{ 0, 1, 2, 3, 7, 8, 9, 15, 63, 64, 4095, 4096, 4097, 65535, 65536, 1024 * 1024, 1024 * 1024 + 13 };
+    for (test_lens) |len| {
+        const expected = Crc32cRef.hash(buf[0..len]);
+        try std.testing.expectEqual(expected, computeCrc32c(buf[0..len]));
+        if (len + 7 <= buf.len) {
+            for ([_]usize{ 1, 3, 7 }) |off| {
+                const exp_un = Crc32cRef.hash(buf[off .. off + len]);
+                try std.testing.expectEqual(exp_un, computeCrc32c(buf[off .. off + len]));
+            }
+        }
+    }
+
+    // Legacy IEEE slab (`flags = 0`) remains 100% readable and verified via IEEE Crc32.
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    var dir_buf: [std.fs.max_path_bytes]u8 = undefined;
+    const dir_len = try tmp.dir.realPath(io, &dir_buf);
+    const dir = dir_buf[0..dir_len];
+
+    var legacy = try SsdExpertStore.create(allocator, .{
+        .dir = dir,
+        .filename = "legacy_ieee.slab",
+        .num_layers = 1,
+        .num_experts = 1,
+        .slot_stride_bytes = DISK_ALIGN,
+        .unlink_on_deinit = false,
+        .probe_p2pdma = false,
+    });
+    legacy.use_crc32c = false;
+    _ = try legacy.writeExpert(0, 0, buf[0..512]);
+    try legacy.flushHeaderAndIndex();
+    const legacy_path = try allocator.dupe(u8, legacy.filePath());
+    defer allocator.free(legacy_path);
+    legacy.deinit();
+
+    var reopened = try SsdExpertStore.openExistingReadOnly(allocator, legacy_path, false);
+    defer reopened.deinit();
+    try std.testing.expect(!reopened.use_crc32c);
+    const dst = try allocAlignedSlab(allocator, DISK_ALIGN);
+    defer allocator.free(dst);
+    const payload = try reopened.readExpertVerified(0, 0, dst);
+    try std.testing.expectEqualSlices(u8, buf[0..512], payload);
+    util.common.unlinkZ(reopened.path_z.ptr);
+}
+
+test "CRC32C single-thread throughput microbench" {
+    const allocator = std.testing.allocator;
+    const slab_len: usize = 4 * 1024 * 1024;
+    const buf = try allocator.alloc(u8, slab_len);
+    defer allocator.free(buf);
+    var prng = std.Random.DefaultPrng.init(0xBEEF_1234);
+    prng.random().bytes(buf);
+
+    const iters: usize = 16;
+    const t0 = util.common.nowNs();
+    var acc_c: u32 = 0;
+    for (0..iters) |_| acc_c ^= computeCrc32c(buf);
+    const dt_c: u64 = @intCast(@max(@as(i128, 1), util.common.nowNs() - t0));
+
+    const t1 = util.common.nowNs();
+    var acc_i: u32 = 0;
+    for (0..iters) |_| acc_i ^= computeCrc32(buf);
+    const dt_i: u64 = @intCast(@max(@as(i128, 1), util.common.nowNs() - t1));
+
+    const total_gb = @as(f64, @floatFromInt(slab_len * iters)) / (1024.0 * 1024.0 * 1024.0);
+    std.debug.print("[crc-bench] hw_crc32c={} crc32c={d:.2}GB/s ieee={d:.2}GB/s (acc={x}/{x})\n", .{
+        hasHardwareCrc32c(),
+        total_gb / (@as(f64, @floatFromInt(dt_c)) / 1.0e9),
+        total_gb / (@as(f64, @floatFromInt(dt_i)) / 1.0e9),
+        acc_c,
+        acc_i,
+    });
 }

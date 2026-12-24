@@ -956,7 +956,7 @@ pub fn ExpertPager(comptime Format: type) type {
             for (pred_ids) |eid| {
                 if (eid >= self.num_experts) continue;
                 const e = lp.pool.entries[eid];
-                if (e.tier == .vram or e.transfer == .h2d or (!self.lookahead_stage_disk and e.ram_slot == vpage.NONE)) continue;
+                if (e.tier == .vram or e.transfer == .h2d or e.disk_loading or (!self.lookahead_stage_disk and e.ram_slot == vpage.NONE)) continue;
                 if (containsU32(lp.prefetched_eids.items, eid)) continue;
                 if (lp.prefetched_eids.items.len >= cap_v) break;
                 try lp.prefetched_eids.append(self.allocator, eid);
@@ -2098,7 +2098,7 @@ pub const MoeExpertPager = struct {
         if (layer_idx >= self.core.num_layers or eid >= self.core.num_experts) return null;
         const lp = &self.core.layers[layer_idx];
         const e = lp.pool.entries[eid];
-        if (e.ram_slot == vpage.NONE) return null;
+        if (e.ram_slot == vpage.NONE or e.disk_loading) return null;
         return lp.pool.ramSlotSlice(e.ram_slot);
     }
 

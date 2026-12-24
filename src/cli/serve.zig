@@ -1612,7 +1612,7 @@ pub fn runQwen4ServeOrLoopback(opts: Qwen4ServeOpts, out: anytype) !void {
         );
         return error.OutOfMemory;
     }
-    if (offload_plan.moe_offload_vram_mb > 0 and offload_plan.moe_offload_ram_mb > 0 and c.spill_dir == null) {
+    if (offload_plan.moe_offload_vram_mb > 0 and offload_plan.moe_offload_ram_mb > 0 and c.spill_dir == null and c.moe_ssd_cache == null) {
         const non_inc = util_mod.env.isMoeNonInclusiveEnabled();
         const q4_min_slots = @max(@as(usize, 1), @as(usize, @intCast(pack_info.mc.allocMoeTopk())));
         const offloaded_experts = full_w -| off_weights;
@@ -3333,7 +3333,7 @@ pub fn runMistral5Serve(opts: Mistral5ServeOpts, out: anytype) !void {
         });
         return error.OutOfMemory;
     }
-    if (offload_plan.moe_offload_vram_mb > 0 and offload_plan.moe_offload_ram_mb > 0 and c.spill_dir == null) {
+    if (offload_plan.moe_offload_vram_mb > 0 and offload_plan.moe_offload_ram_mb > 0 and c.spill_dir == null and c.moe_ssd_cache == null) {
         const non_inc = util_mod.env.isMoeNonInclusiveEnabled();
         const offloaded_experts = full_weights -| off_weights;
         const needed_ram = try requiredMoeOffloadRamBytesPlanned(
@@ -4052,7 +4052,7 @@ pub fn runInkling2ServeOrLoopback(opts: Inkling2ServeOpts, out: anytype) !void {
             sizing.max_seq_len,
         });
     }
-    if (offload_plan.moe_offload_vram_mb > 0 and offload_plan.moe_offload_ram_mb > 0 and c.spill_dir == null) {
+    if (offload_plan.moe_offload_vram_mb > 0 and offload_plan.moe_offload_ram_mb > 0 and c.spill_dir == null and c.moe_ssd_cache == null) {
         const offloaded_experts = placement.full_weights_per_rank -| placement.offloaded_per_rank;
         const ink_min_slots = (expert_pager.MoeOffloadConfig{}).min_slots_per_layer;
         const non_inc = util_mod.env.isMoeNonInclusiveEnabled();

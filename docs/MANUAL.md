@@ -140,7 +140,7 @@ docker build --target prebuilt -t hix2:distroless .
 # docker build --build-arg GPU_ARCH=gfx1100 -t hix2:rdna3 .
 ```
 
-Tagged `v*` releases auto-publish the distroless image to `ghcr.io/blivioniag/hix2` and a standalone static tarball via [release.yml](../.github/workflows/release.yml).
+Commits to `main` auto-build and push `ghcr.io/blivioniag/hix2:latest` (`:main`, `:sha-<short>`); tagged `v*` releases additionally publish versioned image tags and a standalone static tarball via [release.yml](../.github/workflows/release.yml).
 
 ---
 

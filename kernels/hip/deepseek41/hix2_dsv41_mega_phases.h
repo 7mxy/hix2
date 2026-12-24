@@ -154,6 +154,7 @@ struct MegaLoopState {
     uint32_t engram_buf_idx;
     uint32_t run_lm;
     uint32_t need_full_logits;
+    uint32_t lm_n_out;
     uint32_t p2p_seq_ar1;
     uint32_t p2p_seq_ar2;
     uint32_t p2p_ar1_active;
@@ -754,15 +755,25 @@ __device__ __forceinline__ void phase_rmsnorm_fwht_i8_row(
     if (tid == 0u && osc != nullptr) osc[0] = tok_am * (1.0f / 127.0f);
     for (uint32_t t = wave; t < tiles; t += kWaves) {
         const uint32_t col0 = t * 128u + lane * 4u;
-        float xv[4], wv[4];
-        load_x4(col0, xv);
-        load_w4(col0, wv);
-        float f[4] = {
-            hix2_round_f16_f(xv[0] * rms_inv * wv[0]) * hix2_rademacher_sign(seed, col_off + col0 + 0u),
-            hix2_round_f16_f(xv[1] * rms_inv * wv[1]) * hix2_rademacher_sign(seed, col_off + col0 + 1u),
-            hix2_round_f16_f(xv[2] * rms_inv * wv[2]) * hix2_rademacher_sign(seed, col_off + col0 + 2u),
-            hix2_round_f16_f(xv[3] * rms_inv * wv[3]) * hix2_rademacher_sign(seed, col_off + col0 + 3u),
-        };
+        float f[4];
+        if (o16 != nullptr) {
+            // Read normalized FP16 outputs from o16 so in-place (x_va == out_f16_va) never double-applies rms_inv * wv.
+            const uint2 hp = *reinterpret_cast<G_CPTR(uint2)>(o16 + col0);
+            hix2_unpack_h2_word(hp.x, f[0], f[1]);
+            hix2_unpack_h2_word(hp.y, f[2], f[3]);
+            #pragma unroll
+            for (int i = 0; i < 4; ++i) {
+                f[i] *= hix2_rademacher_sign(seed, col_off + col0 + static_cast<uint32_t>(i));
+            }
+        } else {
+            float xv[4], wv[4];
+            load_x4(col0, xv);
+            load_w4(col0, wv);
+            f[0] = hix2_round_f16_f(xv[0] * rms_inv * wv[0]) * hix2_rademacher_sign(seed, col_off + col0 + 0u);
+            f[1] = hix2_round_f16_f(xv[1] * rms_inv * wv[1]) * hix2_rademacher_sign(seed, col_off + col0 + 1u);
+            f[2] = hix2_round_f16_f(xv[2] * rms_inv * wv[2]) * hix2_rademacher_sign(seed, col_off + col0 + 2u);
+            f[3] = hix2_round_f16_f(xv[3] * rms_inv * wv[3]) * hix2_rademacher_sign(seed, col_off + col0 + 3u);
+        }
         if (rot_in >= 128u) hix2_fwht128_wave32_regs(f, lane);
         *reinterpret_cast<G_PTR(uint32_t)>(oi8 + col0) = hix2_pack_i8x4_from_f(f[0], f[1], f[2], f[3], inv);
     }
@@ -1017,7 +1028,7 @@ __device__ __forceinline__ float v6_eval_row_single_site(
         }
         raw = __shfl(acc_f, static_cast<int>(ri * 2u), kWaveSize);
     }
-    const bool apply_rs = ((desc->flags & HIX2_HI2V6_FLAG_APPLY_RS) != 0u) || (desc->rot_out <= 1u);
+    const bool apply_rs = (desc->flags & HIX2_HI2V6_FLAG_APPLY_RS) != 0u;
     const float rs = (apply_rs && desc->row_scale_va != 0ull)
         ? reinterpret_cast<G_CPTR(float)>(desc->row_scale_va)[row]
         : 1.0f;
@@ -1108,7 +1119,7 @@ __device__ __forceinline__ void phase_v6_dispatch_site(
                 : 0u;
             tot_jobs = pairs * h + sh_jobs;
         } else if (site == kSiteLmHead) {
-            const uint32_t n_out = (lp.need_full_logits != 0u) ? m_tokens : 1u;
+            const uint32_t n_out = hix2_uniform_u32<false>(lp.lm_n_out);
             tot_jobs = n_out * st->head_vocab_local;
             use_slc_u = 1u;
             is_lm_top1_u = 1u;

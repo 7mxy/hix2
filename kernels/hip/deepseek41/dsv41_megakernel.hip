@@ -112,6 +112,7 @@ __device__ __forceinline__ void dsv41_megakernel_body(
         lp.engram_buf_idx = ((pkt_flags & HIX2_DS41_PKT_FLAG_ENGRAM_BUF1) != 0u) ? 1u : 0u;
         lp.run_lm = run_lm;
         lp.need_full_logits = ((pkt_flags & HIX2_DS41_PKT_FLAG_FULL_LOGITS) != 0u) ? 1u : 0u;
+        lp.lm_n_out = (IsVerify || ((pkt_flags & HIX2_DS41_PKT_FLAG_FULL_LOGITS) != 0u)) ? m_clamped : 1u;
         lp.p2p_seq_ar1 = 0u;
         lp.p2p_seq_ar2 = 0u;
         lp.p2p_ar1_active = 0u;
@@ -582,10 +583,13 @@ __device__ __forceinline__ void dsv41_megakernel_body(
                 }
                 if ((lay->flags & HIX2_DS41_LAY_SHARED_ACTIVE) != 0u) {
                     const uint32_t sh_inter = st->shared_inter_local; // exact TP=2 1152 = 9 * 128
+                    const uint32_t sh_col_off = (lay->shared_w2_desc_va != 0ull)
+                        ? reinterpret_cast<G_CPTR(Hix2Hi2V6Desc)>(lay->shared_w2_desc_va)->col_off
+                        : st->shared_w2_col_off;
                     for (uint32_t m = cta; m < m_tokens; m += mega_ctas) {
                         phase_fwht_quant_f16_row(
                             st->up_buf_va, st->x_i8_alt_va, st->x_sc_alt_va, sh_inter, m, m,
-                            st->shared_w2_col_off, st->hi2_rot_in, st->hi2_col_seed, tid, wave, lane, smem.red);
+                            sh_col_off, st->hi2_rot_in, st->hi2_col_seed, tid, wave, lane, smem.red);
                     }
                 }
                 if constexpr (IsTp) {
@@ -637,8 +641,8 @@ __device__ __forceinline__ void dsv41_megakernel_body(
                 break;
             }
             case kPhFinalCollapse: {
-                const uint32_t n_out = (lp.need_full_logits != 0u) ? m_tokens : 1u;
-                const uint32_t m_off = (lp.need_full_logits != 0u) ? 0u : (m_tokens - 1u);
+                const uint32_t n_out = hix2_uniform_u32<false>(lp.lm_n_out);
+                const uint32_t m_off = (n_out > 1u) ? 0u : (m_tokens - 1u);
                 phase_final_collapse_norm(st, n_out, m_off, lp.has_prev != 0u, cta, mega_ctas, tid, wave, lane, smem.red);
                 if (st->head_desc_va != 0ull) {
                     grid_sync(true, false);
@@ -656,7 +660,7 @@ __device__ __forceinline__ void dsv41_megakernel_body(
                 break;
             }
             case kPhLmHeadDense: {
-                const uint32_t n_out = (lp.need_full_logits != 0u) ? m_tokens : 1u;
+                const uint32_t n_out = hix2_uniform_u32<false>(lp.lm_n_out);
                 phase_lm_head_dense_top1(
                     st, n_out, lp.need_full_logits != 0u, cta, mega_ctas, tid, wave, lane, smem.lm.s_val, smem.lm.s_idx);
                 if constexpr (EnableProfile) prof_mark(st->profile_va, 8u, cta, tid);
@@ -666,7 +670,7 @@ __device__ __forceinline__ void dsv41_megakernel_body(
             }
             case kPhLmFinish: {
                 if (cta == 0u) {
-                    const uint32_t n_out = (lp.need_full_logits != 0u) ? m_tokens : 1u;
+                    const uint32_t n_out = hix2_uniform_u32<false>(lp.lm_n_out);
                     G_CPTR(float) av = reinterpret_cast<G_CPTR(float)>(st->argmax_val_va);
                     G_CPTR(uint32_t) ai = reinterpret_cast<G_CPTR(uint32_t)>(st->argmax_idx_va);
                     if (tid < n_out) {

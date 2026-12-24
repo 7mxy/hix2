@@ -378,13 +378,25 @@ pub fn planTpShardingEx(
     var shared_inter_start: u32 = 0;
 
     if (shared_mode == .padded and tp_world > 1 and (sh_inter % stride_align) == 0) {
-        const min_chunk = (sh_inter + tp_world - 1) / tp_world;
-        const shard_local = std.mem.alignForward(u32, min_chunk, stride_align);
-        const active_ranks = (sh_inter + shard_local - 1) / shard_local;
-        shared_active = (tp_rank < active_ranks);
-        shared_sharded = (active_ranks > 1);
-        shared_inter_start = if (shared_active and shared_sharded) tp_rank * shard_local else 0;
-        shared_inter_loc = if (shared_active) @min(shard_local, sh_inter - shared_inter_start) else shard_local;
+        const n_blocks = sh_inter / stride_align;
+        if (n_blocks >= tp_world) {
+            const base_b = n_blocks / tp_world;
+            const rem_b = n_blocks % tp_world;
+            const start_b = tp_rank * base_b + @min(tp_rank, rem_b);
+            const count_b = base_b + @as(u32, if (tp_rank < rem_b) 1 else 0);
+            shared_active = true;
+            shared_sharded = true;
+            shared_inter_start = start_b * stride_align;
+            shared_inter_loc = count_b * stride_align;
+        } else {
+            const min_chunk = (sh_inter + tp_world - 1) / tp_world;
+            const shard_local = std.mem.alignForward(u32, min_chunk, stride_align);
+            const active_ranks = (sh_inter + shard_local - 1) / shard_local;
+            shared_active = (tp_rank < active_ranks);
+            shared_sharded = (active_ranks > 1);
+            shared_inter_start = if (shared_active and shared_sharded) tp_rank * shard_local else 0;
+            shared_inter_loc = if (shared_active) @min(shard_local, sh_inter - shared_inter_start) else shard_local;
+        }
     } else {
         // Pick the largest power-of-two shard count dividing tp_world where shared_inter
         // divides cleanly on quant_align (and hi2_blk_k) boundaries (e.g. 2304 @ tp=8,
@@ -3628,38 +3640,57 @@ test "deepseek41 planTpSharding selects TP vs EP fallback for HI2 v6 vs MXFP" {
     try std.testing.expectEqual(@as(u32, 8), engramWkvShardDivisor(25600, 8));
     try std.testing.expectEqual(@as(u32, 1), engramWkvShardDivisor(25616, 8));
 
-    // Padded rot_in=128-aligned shared_expert sharding: 2304 @ TP=8 -> 6x384 (ranks 0..5),
-    // 1536 @ TP=8 -> 6x256, 2304 @ TP=2 -> 2x1152, partial tail 1408 @ TP=8 -> 5x256 + 128.
-    for (0..6) |r| {
+    // Balanced rot_in=128-aligned shared_expert sharding across all ranks when n_blocks >= tp_world:
+    // 2304 @ TP=8 -> [384,384,256x6], 1536 @ TP=8 -> [256x4,128x4], 1408 @ TP=8 -> [256x3,128x5],
+    // 2304 @ TP=2 -> 2x1152; falls back to padded active_ranks when n_blocks < tp_world (e.g. 512 @ TP=8).
+    var sh_cursor: u32 = 0;
+    for (0..8) |r| {
         const pr = try planTpShardingEx(&mc_hi2_sh2304, 8, @intCast(r), .padded);
+        const exp_cnt: u32 = if (r < 2) 384 else 256;
         try std.testing.expect(pr.shared_active and pr.shared_sharded);
-        try std.testing.expectEqual(@as(u32, @intCast(r * 384)), pr.shared_inter_start);
-        try std.testing.expectEqual(@as(u32, 384), pr.shared_inter_local);
+        try std.testing.expectEqual(sh_cursor, pr.shared_inter_start);
+        try std.testing.expectEqual(exp_cnt, pr.shared_inter_local);
+        sh_cursor += pr.shared_inter_local;
     }
-    for (6..8) |r| {
-        const pr = try planTpShardingEx(&mc_hi2_sh2304, 8, @intCast(r), .padded);
-        try std.testing.expect(!pr.shared_active);
-    }
+    try std.testing.expectEqual(@as(u32, 2304), sh_cursor);
     const p_sh_tp2 = try planTpShardingEx(&mc_hi2_sh2304, 2, 1, .padded);
     try std.testing.expect(p_sh_tp2.shared_active and p_sh_tp2.shared_sharded);
     try std.testing.expectEqual(@as(u32, 1152), p_sh_tp2.shared_inter_start);
     try std.testing.expectEqual(@as(u32, 1152), p_sh_tp2.shared_inter_local);
 
-    const p_1536_5 = try planTpShardingEx(&mc_hi2, 8, 5, .padded);
-    const p_1536_6 = try planTpShardingEx(&mc_hi2, 8, 6, .padded);
-    try std.testing.expect(p_1536_5.shared_active);
-    try std.testing.expectEqual(@as(u32, 256), p_1536_5.shared_inter_local);
-    try std.testing.expect(!p_1536_6.shared_active);
+    var sh1536_cursor: u32 = 0;
+    for (0..8) |r| {
+        const pr = try planTpShardingEx(&mc_hi2, 8, @intCast(r), .padded);
+        const exp_cnt: u32 = if (r < 4) 256 else 128;
+        try std.testing.expect(pr.shared_active and pr.shared_sharded);
+        try std.testing.expectEqual(sh1536_cursor, pr.shared_inter_start);
+        try std.testing.expectEqual(exp_cnt, pr.shared_inter_local);
+        sh1536_cursor += pr.shared_inter_local;
+    }
+    try std.testing.expectEqual(@as(u32, 1536), sh1536_cursor);
 
     var mc_hi2_1408 = mc_hi2;
     mc_hi2_1408.shared_expert_intermediate_size = 1408;
-    const p_1408_4 = try planTpShardingEx(&mc_hi2_1408, 8, 4, .padded);
-    const p_1408_5 = try planTpShardingEx(&mc_hi2_1408, 8, 5, .padded);
-    const p_1408_6 = try planTpShardingEx(&mc_hi2_1408, 8, 6, .padded);
-    try std.testing.expect(p_1408_4.shared_active and p_1408_5.shared_active and !p_1408_6.shared_active);
-    try std.testing.expectEqual(@as(u32, 256), p_1408_4.shared_inter_local);
-    try std.testing.expectEqual(@as(u32, 5 * 256), p_1408_5.shared_inter_start);
-    try std.testing.expectEqual(@as(u32, 128), p_1408_5.shared_inter_local);
+    var sh1408_cursor: u32 = 0;
+    for (0..8) |r| {
+        const pr = try planTpShardingEx(&mc_hi2_1408, 8, @intCast(r), .padded);
+        const exp_cnt: u32 = if (r < 3) 256 else 128;
+        try std.testing.expect(pr.shared_active and pr.shared_sharded);
+        try std.testing.expectEqual(sh1408_cursor, pr.shared_inter_start);
+        try std.testing.expectEqual(exp_cnt, pr.shared_inter_local);
+        sh1408_cursor += pr.shared_inter_local;
+    }
+    try std.testing.expectEqual(@as(u32, 1408), sh1408_cursor);
+
+    // Fallback when n_blocks < tp_world: 512 @ TP=8, align=128 -> 4x128 active + 4 inactive.
+    var mc_hi2_512 = mc_hi2;
+    mc_hi2_512.shared_expert_intermediate_size = 512;
+    const p_512_3 = try planTpShardingEx(&mc_hi2_512, 8, 3, .padded);
+    const p_512_4 = try planTpShardingEx(&mc_hi2_512, 8, 4, .padded);
+    try std.testing.expect(p_512_3.shared_active and p_512_3.shared_sharded);
+    try std.testing.expectEqual(@as(u32, 3 * 128), p_512_3.shared_inter_start);
+    try std.testing.expectEqual(@as(u32, 128), p_512_3.shared_inter_local);
+    try std.testing.expect(!p_512_4.shared_active);
 }
 
 test "deepseek41 quantizeRowsSymI8 matches symmetric per-row Q8 quantization" {

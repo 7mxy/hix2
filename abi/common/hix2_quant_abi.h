@@ -275,6 +275,12 @@ struct Hix2V5GemmA8Args {
     uint32_t split_k;       /* 0 or 1 = normal, >1 = K slices for hix2_v5_gemm_a8_splitk */
 };
 
+struct Hix2V6GemmA8DualArgs {
+    struct Hix2V5GemmA8Args base;
+    uint64_t descs3_va;     /* optional fused w3 descriptor array (0 = single matrix) */
+    uint64_t out3_va;       /* optional fused w3 output buffer (0 = single matrix) */
+};
+
 struct Hix2V5SplitKReduceArgs {
     uint64_t partial_va;    /* int32_t[split_k, m_tokens, r_total] */
     uint64_t row_scale_va;  /* float[r_total] */

@@ -930,17 +930,23 @@ test "dsv41 megakernel 3-segment Engram SliceRange plan and TP=2 shared 1152" {
     try std.testing.expectEqual(@as(u32, 1 << 16), LAY_ENGRAM_WKV_SHARDED);
     try std.testing.expectEqual(@as(u32, 1 << 8), ST_MAIN_KV_I8);
 
-    // Padded 128-aligned TP=8 shared_expert sharding (2304 -> 6 x 384, ranks 6..7 inactive).
+    // Balanced 128-aligned TP=8 shared_expert sharding (2304 -> [384,384,256x6], all 8 ranks active).
     const weights_mod = @import("weights.zig");
     mc.quant_format = .hi2_v6_0;
     mc.hi2_rot_in = 128;
     const p2_0 = try weights_mod.planTpShardingEx(&mc, 2, 0, .padded);
     try std.testing.expectEqual(@as(u32, 1152), p2_0.shared_inter_local);
     try std.testing.expect(p2_0.shared_active and p2_0.shared_sharded);
-    const p8_5 = try weights_mod.planTpShardingEx(&mc, 8, 5, .padded);
-    const p8_6 = try weights_mod.planTpShardingEx(&mc, 8, 6, .padded);
-    try std.testing.expect(p8_5.shared_active and p8_5.shared_sharded);
-    try std.testing.expectEqual(@as(u32, 5 * 384), p8_5.shared_inter_start);
-    try std.testing.expectEqual(@as(u32, 384), p8_5.shared_inter_local);
-    try std.testing.expect(!p8_6.shared_active);
+    const p8_1 = try weights_mod.planTpShardingEx(&mc, 8, 1, .padded);
+    const p8_2 = try weights_mod.planTpShardingEx(&mc, 8, 2, .padded);
+    const p8_7 = try weights_mod.planTpShardingEx(&mc, 8, 7, .padded);
+    try std.testing.expect(p8_1.shared_active and p8_1.shared_sharded);
+    try std.testing.expectEqual(@as(u32, 384), p8_1.shared_inter_start);
+    try std.testing.expectEqual(@as(u32, 384), p8_1.shared_inter_local);
+    try std.testing.expect(p8_2.shared_active and p8_2.shared_sharded);
+    try std.testing.expectEqual(@as(u32, 768), p8_2.shared_inter_start);
+    try std.testing.expectEqual(@as(u32, 256), p8_2.shared_inter_local);
+    try std.testing.expect(p8_7.shared_active and p8_7.shared_sharded);
+    try std.testing.expectEqual(@as(u32, 2048), p8_7.shared_inter_start);
+    try std.testing.expectEqual(@as(u32, 256), p8_7.shared_inter_local);
 }

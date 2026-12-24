@@ -960,8 +960,10 @@ pub const MtpKernels = struct {
     mxfp4_gemm_64: ?hal.KernelDesc,
     mxfp4_moe_gemv: hal.KernelDesc,
     mxfp4_moe_gemm: hal.KernelDesc,
+    mxfp4_moe_gemm_16x128: ?hal.KernelDesc = null,
     mxfp8_moe_gemv: hal.KernelDesc,
     mxfp8_moe_gemm: hal.KernelDesc,
+    mxfp8_moe_gemm_16x128: ?hal.KernelDesc = null,
     mxfp8_wo_a_gemv: ?hal.KernelDesc,
     mxfp8_wo_a_gemm: ?hal.KernelDesc,
     concat_taps: hal.KernelDesc,
@@ -996,8 +998,10 @@ pub const MtpKernels = struct {
             .mxfp4_gemm_64 = device.getKernel(mxfp_mod, "hix2_mxfp4_gemm_64x64") catch null,
             .mxfp4_moe_gemv = try device.getKernel(mxfp_mod, "hix2_mxfp4_moe_gemv_f16"),
             .mxfp4_moe_gemm = try device.getKernel(mxfp_mod, "hix2_mxfp4_moe_gemm_f16"),
+            .mxfp4_moe_gemm_16x128 = device.getKernel(mxfp_mod, "hix2_mxfp4_moe_gemm_16x128_f16") catch null,
             .mxfp8_moe_gemv = try device.getKernel(mxfp_mod, "hix2_mxfp8_moe_w8a16_gemv"),
             .mxfp8_moe_gemm = try device.getKernel(mxfp_mod, "hix2_mxfp8_moe_w8a16_gemm"),
+            .mxfp8_moe_gemm_16x128 = device.getKernel(mxfp_mod, "hix2_mxfp8_moe_w8a16_gemm_16x128") catch null,
             .mxfp8_wo_a_gemv = device.getKernel(mxfp_mod, "hix2_mxfp8_wo_a_gemv") catch null,
             .mxfp8_wo_a_gemm = device.getKernel(mxfp_mod, "hix2_mxfp8_wo_a_gemm") catch null,
             .concat_taps = try device.getKernel(em_mod, "hix2_ds41_dspark_concat_taps"),
@@ -1219,6 +1223,39 @@ pub fn buildMxfp8W13SwigluArgs(
         .scale_mode = abi.HIX2_MXFP_SCALE_UE8M0_32,
         .layout_flags = lflags,
         .limit = limit,
+    };
+}
+
+pub const DraftMoeDispatch = struct {
+    block_m: u32,
+    max_blocks: u32,
+    use_16x128: bool,
+};
+
+pub fn selectDraftMoeDispatch(
+    mk: *const MtpKernels,
+    is_mxfp4: bool,
+    b: u32,
+    pairs: u32,
+    n_experts: u32,
+    h: u32,
+    inter: u32,
+    w13_weight_stride: u32,
+    w2_weight_stride: u32,
+) DraftMoeDispatch {
+    const has_16 = if (is_mxfp4) mk.mxfp4_moe_gemm_16x128 != null else mk.mxfp8_moe_gemm_16x128 != null;
+    const can_16 = b > 1 and has_16 and (h & 31) == 0 and (inter & 31) == 0 and (w13_weight_stride & 3) == 0 and (w2_weight_stride & 3) == 0;
+    if (can_16) {
+        return .{
+            .block_m = 16,
+            .max_blocks = @min(pairs, n_experts) + (pairs + 15) / 16,
+            .use_16x128 = true,
+        };
+    }
+    return .{
+        .block_m = 4,
+        .max_blocks = (pairs + @min(pairs, n_experts) * 3) / 4 + 1,
+        .use_16x128 = false,
     };
 }
 
@@ -2249,20 +2286,60 @@ pub const MtpRuntime = struct {
             .ep_rank = rv.mw.ep_rank,
             .ep_world = rv.mw.ep_world,
         });
+        try self.runDraftRoutedMoe(rv, st_w, rv.filt_eids_va, b, tk, pairs, ne_loc, h, inter);
+
+        try rv.sub(self.device, rv.bk.moe_accum, .{ b, (h + 255) / 256, 1 }, .{ 256, 1, 1 }, abi.Hix2Ds41MoeAccumArgs{
+            .routed_va = rv.routed_out_va,
+            .shared_va = rv.shared_out_va,
+            .weights_va = rv.filt_wts_va,
+            .out_va = rv.delta_va,
+            .m_tokens = b,
+            .hidden = h,
+            .top_k = tk,
+            .has_shared = @intFromBool(rv.mw.ep_rank == 0),
+        });
+    }
+
+    fn runDraftRoutedMoe(
+        self: *const MtpRuntime,
+        rv: MtpRankView,
+        st_w: *const MtpStageWeights,
+        eids_va: u64,
+        b: u32,
+        tk: u32,
+        pairs: u32,
+        n_experts: u32,
+        h: u32,
+        inter: u32,
+    ) !void {
+        const disp = selectDraftMoeDispatch(
+            rv.mk,
+            st_w.experts_is_mxfp4,
+            b,
+            pairs,
+            n_experts,
+            h,
+            inter,
+            st_w.w13_weight_stride,
+            st_w.w2_weight_stride,
+        );
         try rv.sub(self.device, rv.mk.mxfp_moe_sort, .{ 1, 1, 1 }, .{ 256, 1, 1 }, abi.Hix2Ds41MxfpMoeSortArgs{
-            .eids_va = rv.filt_eids_va,
+            .eids_va = eids_va,
             .sorted_token_ids_va = rv.sorted_ids_va,
             .expert_ids_va = rv.expert_ids_va,
             .num_tokens_post_padded_va = rv.num_pad_va,
             .size_m = b,
             .top_k = tk,
-            .n_experts = ne_loc,
-            .block_m = 4,
+            .n_experts = n_experts,
+            .block_m = disp.block_m,
             .identity_routes = 0,
             .pad0 = 0,
         });
-        const max_blocks: u32 = (pairs + @min(pairs, ne_loc) * 3) / 4 + 1;
+        const w13_grid: [3]u32 = if (disp.use_16x128) .{ (inter + 127) / 128, disp.max_blocks, 1 } else .{ (inter + 1) / 2, disp.max_blocks, 1 };
+        const w2_grid: [3]u32 = if (disp.use_16x128) .{ (h + 127) / 128, disp.max_blocks, 1 } else .{ (h + 1) / 2, disp.max_blocks, 1 };
+        const moe_blk: [3]u32 = if (disp.use_16x128) .{ 256, 1, 1 } else .{ 64, 1, 1 };
         if (st_w.experts_is_mxfp4) {
+            const kd = if (disp.use_16x128) rv.mk.mxfp4_moe_gemm_16x128.? else rv.mk.mxfp4_moe_gemv;
             const w1_moe_args = abi.Hix2Mxfp4MoeArgs{
                 .a_va = rv.norm_out_va,
                 .a_scale_va = 0,
@@ -2284,13 +2361,14 @@ pub const MtpRuntime = struct {
                 .use_slc = 0,
                 .out_f32 = 0,
             };
-            try rv.sub(self.device, rv.mk.mxfp4_moe_gemv, .{ (inter + 1) / 2, max_blocks, 1 }, .{ 64, 1, 1 }, w1_moe_args);
+            try rv.sub(self.device, kd, w13_grid, moe_blk, w1_moe_args);
             var w3_moe_args = w1_moe_args;
             w3_moe_args.c_va = rv.up_buf_va;
             w3_moe_args.b_q_va = st_w.experts_w3_q_va;
             w3_moe_args.b_scale_va = st_w.experts_w3_sc_va;
-            try rv.sub(self.device, rv.mk.mxfp4_moe_gemv, .{ (inter + 1) / 2, max_blocks, 1 }, .{ 64, 1, 1 }, w3_moe_args);
+            try rv.sub(self.device, kd, w13_grid, moe_blk, w3_moe_args);
         } else {
+            const kd = if (disp.use_16x128) rv.mk.mxfp8_moe_gemm_16x128.? else rv.mk.mxfp8_moe_gemv;
             const w1_moe8_args = abi.Hix2Mxfp8MoeArgs{
                 .a_va = rv.norm_out_va,
                 .a_scale_va = 0,
@@ -2316,12 +2394,12 @@ pub const MtpRuntime = struct {
                 .out_f32 = 0,
                 .pad = 0,
             };
-            try rv.sub(self.device, rv.mk.mxfp8_moe_gemv, .{ (inter + 1) / 2, max_blocks, 1 }, .{ 64, 1, 1 }, w1_moe8_args);
+            try rv.sub(self.device, kd, w13_grid, moe_blk, w1_moe8_args);
             var w3_moe8_args = w1_moe8_args;
             w3_moe8_args.c_va = rv.up_buf_va;
             w3_moe8_args.b_q_va = st_w.experts_w3_q_va;
             w3_moe8_args.b_scale_va = st_w.experts_w3_sc_va;
-            try rv.sub(self.device, rv.mk.mxfp8_moe_gemv, .{ (inter + 1) / 2, max_blocks, 1 }, .{ 64, 1, 1 }, w3_moe8_args);
+            try rv.sub(self.device, kd, w13_grid, moe_blk, w3_moe8_args);
         }
 
         try rv.sub(self.device, rv.bk.clamped_swiglu, .{ (pairs * inter + 255) / 256, 1, 1 }, .{ 256, 1, 1 }, abi.Hix2Ds41ClampedSwigluArgs{
@@ -2336,6 +2414,7 @@ pub const MtpRuntime = struct {
             .pad0 = 0,
         });
         if (st_w.experts_is_mxfp4) {
+            const kd = if (disp.use_16x128) rv.mk.mxfp4_moe_gemm_16x128.? else rv.mk.mxfp4_moe_gemv;
             const w2_moe_args = abi.Hix2Mxfp4MoeArgs{
                 .a_va = rv.gate_buf_va,
                 .a_scale_va = 0,
@@ -2357,8 +2436,9 @@ pub const MtpRuntime = struct {
                 .use_slc = 0,
                 .out_f32 = 0,
             };
-            try rv.sub(self.device, rv.mk.mxfp4_moe_gemv, .{ (h + 1) / 2, max_blocks, 1 }, .{ 64, 1, 1 }, w2_moe_args);
+            try rv.sub(self.device, kd, w2_grid, moe_blk, w2_moe_args);
         } else {
+            const kd = if (disp.use_16x128) rv.mk.mxfp8_moe_gemm_16x128.? else rv.mk.mxfp8_moe_gemv;
             const w2_moe8_args = abi.Hix2Mxfp8MoeArgs{
                 .a_va = rv.gate_buf_va,
                 .a_scale_va = 0,
@@ -2384,19 +2464,8 @@ pub const MtpRuntime = struct {
                 .out_f32 = 0,
                 .pad = 0,
             };
-            try rv.sub(self.device, rv.mk.mxfp8_moe_gemv, .{ (h + 1) / 2, max_blocks, 1 }, .{ 64, 1, 1 }, w2_moe8_args);
+            try rv.sub(self.device, kd, w2_grid, moe_blk, w2_moe8_args);
         }
-
-        try rv.sub(self.device, rv.bk.moe_accum, .{ b, (h + 255) / 256, 1 }, .{ 256, 1, 1 }, abi.Hix2Ds41MoeAccumArgs{
-            .routed_va = rv.routed_out_va,
-            .shared_va = rv.shared_out_va,
-            .weights_va = rv.filt_wts_va,
-            .out_va = rv.delta_va,
-            .m_tokens = b,
-            .hidden = h,
-            .top_k = tk,
-            .has_shared = @intFromBool(rv.mw.ep_rank == 0),
-        });
     }
 
     fn runRankStageEpPart2(self: *const MtpRuntime, rv: MtpRankView, b: u32, h: u32) !void {
@@ -2477,7 +2546,15 @@ pub const MtpRuntime = struct {
         const need_argmax = greedy and out_draft_logits == null;
         const can_graph = (self.mk.markov_bias_step != null and b + 1 <= 16 and b <= MAX_DRAFT_BLOCK);
         if (self.enforce_zero_eager_decode and !can_graph) return error.EagerDecodeForbidden;
-        const fused_mode = can_graph and !is_ep and need_argmax and !self.head_sharded;
+        const fused_head_sharded = blk: {
+            if (!can_graph or !need_argmax or !self.head_sharded or self.tp_group == null) break :blk false;
+            if (self.bk.argmax_pair_f32 == null) break :blk false;
+            for (self.peers) |*p| {
+                if (p.bk.argmax_pair_f32 == null) break :blk false;
+            }
+            break :blk true;
+        };
+        const fused_mode = (can_graph and need_argmax and !self.head_sharded) or fused_head_sharded;
         const n_ranks: usize = if (is_ep) self.peers.len + 1 else 1;
         const markov_ranks: usize = if (self.head_sharded) n_ranks else 1;
 
@@ -2492,6 +2569,11 @@ pub const MtpRuntime = struct {
         if (fused_mode) {
             const anc_arr = [_]u32{anchor_tok};
             try self.scratch.copyIn(self.device, .{ .va = self.next_tok_s.va, .offset = self.next_tok_s.offset, .size = 4 }, std.mem.sliceAsBytes(&anc_arr));
+            if (fused_head_sharded) {
+                for (self.peers) |*p| {
+                    try p.scratch.copyIn(self.device, .{ .va = p.next_tok_s.va, .offset = p.next_tok_s.offset, .size = 4 }, std.mem.sliceAsBytes(&anc_arr));
+                }
+            }
         }
 
         var out = MtpDraftOutput{
@@ -3016,143 +3098,7 @@ pub const MtpRuntime = struct {
                 try self.sub(self.bk.router_p2, .{ b, 1, 1 }, .{ 256, 1, 1 }, rt_args);
 
                 const pairs = b * tk;
-                try self.sub(self.mk.mxfp_moe_sort, .{ 1, 1, 1 }, .{ 256, 1, 1 }, abi.Hix2Ds41MxfpMoeSortArgs{
-                    .eids_va = self.eids_va,
-                    .sorted_token_ids_va = self.sorted_ids_va,
-                    .expert_ids_va = self.expert_ids_va,
-                    .num_tokens_post_padded_va = self.num_pad_va,
-                    .size_m = b,
-                    .top_k = tk,
-                    .n_experts = ne,
-                    .block_m = 4,
-                    .identity_routes = 0,
-                    .pad0 = 0,
-                });
-                const max_blocks: u32 = (pairs + @min(pairs, ne) * 3) / 4 + 1;
-                if (st_w.experts_is_mxfp4) {
-                    const w1_moe_args = abi.Hix2Mxfp4MoeArgs{
-                        .a_va = self.norm_out_va,
-                        .a_scale_va = 0,
-                        .c_va = self.gate_buf_va,
-                        .b_q_va = st_w.experts_w1_q_va,
-                        .b_scale_va = st_w.experts_w1_sc_va,
-                        .topk_weights_va = 0,
-                        .sorted_token_ids_va = self.sorted_ids_va,
-                        .expert_ids_va = self.expert_ids_va,
-                        .num_tokens_post_padded_va = self.num_pad_va,
-                        .size_m = b,
-                        .size_n = inter,
-                        .size_k = h,
-                        .top_k = tk,
-                        .expert_weight_stride = st_w.w13_weight_stride,
-                        .expert_scales_stride = st_w.w13_scales_stride,
-                        .mul_topk_weight = 0,
-                        .output_topk = 0,
-                        .use_slc = 0,
-                        .out_f32 = 0,
-                    };
-                    try self.sub(self.mk.mxfp4_moe_gemv, .{ (inter + 1) / 2, max_blocks, 1 }, .{ 64, 1, 1 }, w1_moe_args);
-                    var w3_moe_args = w1_moe_args;
-                    w3_moe_args.c_va = self.up_buf_va;
-                    w3_moe_args.b_q_va = st_w.experts_w3_q_va;
-                    w3_moe_args.b_scale_va = st_w.experts_w3_sc_va;
-                    try self.sub(self.mk.mxfp4_moe_gemv, .{ (inter + 1) / 2, max_blocks, 1 }, .{ 64, 1, 1 }, w3_moe_args);
-                } else {
-                    const w1_moe8_args = abi.Hix2Mxfp8MoeArgs{
-                        .a_va = self.norm_out_va,
-                        .a_scale_va = 0,
-                        .c_va = self.gate_buf_va,
-                        .b_q_va = st_w.experts_w1_q_va,
-                        .b_scale_va = st_w.experts_w1_sc_va,
-                        .topk_weights_va = 0,
-                        .sorted_token_ids_va = self.sorted_ids_va,
-                        .expert_ids_va = self.expert_ids_va,
-                        .num_tokens_post_padded_va = self.num_pad_va,
-                        .size_m = b,
-                        .size_n = inter,
-                        .size_k = h,
-                        .group_size = 32,
-                        .scale_mode = abi.HIX2_MXFP_SCALE_UE8M0_32,
-                        .top_k = tk,
-                        .expert_weight_stride = st_w.w13_weight_stride * 4,
-                        .expert_scales_stride = st_w.w13_scales_stride,
-                        .mul_topk_weight = 0,
-                        .output_topk = 0,
-                        .use_slc = 0,
-                        .a_scale_k_groups = 0,
-                        .out_f32 = 0,
-                        .pad = 0,
-                    };
-                    try self.sub(self.mk.mxfp8_moe_gemv, .{ (inter + 1) / 2, max_blocks, 1 }, .{ 64, 1, 1 }, w1_moe8_args);
-                    var w3_moe8_args = w1_moe8_args;
-                    w3_moe8_args.c_va = self.up_buf_va;
-                    w3_moe8_args.b_q_va = st_w.experts_w3_q_va;
-                    w3_moe8_args.b_scale_va = st_w.experts_w3_sc_va;
-                    try self.sub(self.mk.mxfp8_moe_gemv, .{ (inter + 1) / 2, max_blocks, 1 }, .{ 64, 1, 1 }, w3_moe8_args);
-                }
-
-                try self.sub(self.bk.clamped_swiglu, .{ (pairs * inter + 255) / 256, 1, 1 }, .{ 256, 1, 1 }, abi.Hix2Ds41ClampedSwigluArgs{
-                    .gate_va = self.gate_buf_va,
-                    .up_va = self.up_buf_va,
-                    .out_va = self.gate_buf_va,
-                    .n_rows = pairs,
-                    .inter_dim = inter,
-                    .in_stride = inter,
-                    .out_stride = inter,
-                    .limit = self.mc.swiglu_limit,
-                    .pad0 = 0,
-                });
-                if (st_w.experts_is_mxfp4) {
-                    const w2_moe_args = abi.Hix2Mxfp4MoeArgs{
-                        .a_va = self.gate_buf_va,
-                        .a_scale_va = 0,
-                        .c_va = self.routed_out_va,
-                        .b_q_va = st_w.experts_w2_q_va,
-                        .b_scale_va = st_w.experts_w2_sc_va,
-                        .topk_weights_va = 0,
-                        .sorted_token_ids_va = self.sorted_ids_va,
-                        .expert_ids_va = self.expert_ids_va,
-                        .num_tokens_post_padded_va = self.num_pad_va,
-                        .size_m = pairs,
-                        .size_n = h,
-                        .size_k = inter,
-                        .top_k = 1,
-                        .expert_weight_stride = st_w.w2_weight_stride,
-                        .expert_scales_stride = st_w.w2_scales_stride,
-                        .mul_topk_weight = 0,
-                        .output_topk = 0,
-                        .use_slc = 0,
-                        .out_f32 = 0,
-                    };
-                    try self.sub(self.mk.mxfp4_moe_gemv, .{ (h + 1) / 2, max_blocks, 1 }, .{ 64, 1, 1 }, w2_moe_args);
-                } else {
-                    const w2_moe8_args = abi.Hix2Mxfp8MoeArgs{
-                        .a_va = self.gate_buf_va,
-                        .a_scale_va = 0,
-                        .c_va = self.routed_out_va,
-                        .b_q_va = st_w.experts_w2_q_va,
-                        .b_scale_va = st_w.experts_w2_sc_va,
-                        .topk_weights_va = 0,
-                        .sorted_token_ids_va = self.sorted_ids_va,
-                        .expert_ids_va = self.expert_ids_va,
-                        .num_tokens_post_padded_va = self.num_pad_va,
-                        .size_m = pairs,
-                        .size_n = h,
-                        .size_k = inter,
-                        .group_size = 32,
-                        .scale_mode = abi.HIX2_MXFP_SCALE_UE8M0_32,
-                        .top_k = 1,
-                        .expert_weight_stride = st_w.w2_weight_stride * 4,
-                        .expert_scales_stride = st_w.w2_scales_stride,
-                        .mul_topk_weight = 0,
-                        .output_topk = 0,
-                        .use_slc = 0,
-                        .a_scale_k_groups = 0,
-                        .out_f32 = 0,
-                        .pad = 0,
-                    };
-                    try self.sub(self.mk.mxfp8_moe_gemv, .{ (h + 1) / 2, max_blocks, 1 }, .{ 64, 1, 1 }, w2_moe8_args);
-                }
+                try self.runDraftRoutedMoe(self.rank0View(), st_w, self.eids_va, b, tk, pairs, ne, h, inter);
 
                 try self.sub(self.bk.moe_accum, .{ b, (h + 255) / 256, 1 }, .{ 256, 1, 1 }, abi.Hix2Ds41MoeAccumArgs{
                     .routed_va = self.routed_out_va,
@@ -3267,31 +3213,87 @@ pub const MtpRuntime = struct {
             }
         }
 
-        // Mode 1: Single-rank fused graph (body + b Markov/argmax steps + confidence in one AQL graph).
+        // Mode 1: Fused graph (body + LM head + b Markov/argmax steps + confidence on rank 0).
+        // Applies to single-rank, EP non-head_sharded, AND head_sharded TP via in-graph P2P argmaxF32Async,
+        // eliminating b+1 extra replays and 6 host<->GPU sync round-trips per draft block.
         if (fused_mode) {
             if (!graph_hit) {
                 for (0..b) |bi| {
-                    const lrow_va = self.logits_s.va + @as(u64, bi) * v_sz * 4;
+                    const lrow_va = self.logits_s.va + @as(u64, bi) * v_loc * 4;
                     const emb_out_va = self.markov_embeds_va + @as(u64, bi) * self.mw.markov_rank * 2;
-                    try self.sub(self.mk.markov_bias_step.?, .{ (v_sz + 15) / 16, 1, 1 }, .{ 128, 1, 1 }, abi.Hix2Ds41DsparkMarkovStepArgs{
+                    try self.sub(self.mk.markov_bias_step.?, .{ (v_loc + 15) / 16, 1, 1 }, .{ 128, 1, 1 }, abi.Hix2Ds41DsparkMarkovStepArgs{
                         .markov_embed_va = self.mw.markov_embed_va,
                         .markov_head_va = self.mw.markov_head_va,
                         .logits_va = lrow_va,
                         .out_embed_va = emb_out_va,
                         .tok_ids_va = self.next_tok_s.va,
                         .tok_idx = @intCast(bi),
-                        .vocab = v_sz,
+                        .vocab = v_loc,
                         .rank = self.mw.markov_rank,
                         .w_is_bf16 = @intFromBool(self.mw.markov_is_bf16),
                         .out_embed_f16 = 1,
                         .pad0 = v_sz,
                     });
-                    try self.sub(self.bk.argmax_f32, .{ 1, 1, 1 }, .{ 256, 1, 1 }, abi.Hix2Ds41ArgmaxArgs{
-                        .logits_va = lrow_va,
-                        .out_ids_va = self.next_tok_s.va + @as(u64, bi + 1) * 4,
-                        .m_tokens = 1,
-                        .vocab = v_sz,
-                    });
+                    if (fused_head_sharded) {
+                        const tok_out_off: u64 = @as(u64, bi + 1) * 4;
+                        try self.sub(self.bk.argmax_pair_f32.?, .{ 1, 1, 1 }, .{ 256, 1, 1 }, abi.Hix2Ds41ArgmaxPairArgs{
+                            .logits_va = lrow_va,
+                            .out_vals_va = self.argmax_val_s.va,
+                            .out_ids_va = self.next_tok_s.va + tok_out_off,
+                            .m_tokens = 1,
+                            .vocab = v_loc,
+                        });
+                        var val_vas: [abi.HIX2_TP_MAX_WORLD]u64 = undefined;
+                        var id_vas: [abi.HIX2_TP_MAX_WORLD]u64 = undefined;
+                        var vocab_offs: [abi.HIX2_TP_MAX_WORLD]u32 = undefined;
+                        val_vas[0] = self.argmax_val_s.va;
+                        id_vas[0] = self.next_tok_s.va + tok_out_off;
+                        vocab_offs[0] = 0;
+                        for (self.peers, 0..) |*p, idx| {
+                            const pv = peerView(p);
+                            const v_off: u64 = @as(u64, idx + 1) * v_loc;
+                            const plrow_va = p.logits_s.va + @as(u64, bi) * v_loc * 4;
+                            try pv.sub(self.device, pv.mk.markov_bias_step.?, .{ (v_loc + 15) / 16, 1, 1 }, .{ 128, 1, 1 }, abi.Hix2Ds41DsparkMarkovStepArgs{
+                                .markov_embed_va = pv.mw.markov_embed_va,
+                                .markov_head_va = pv.mw.markov_head_va + v_off * pv.mw.markov_rank * 2,
+                                .logits_va = plrow_va,
+                                .out_embed_va = 0,
+                                .tok_ids_va = p.next_tok_s.va,
+                                .tok_idx = @intCast(bi),
+                                .vocab = v_loc,
+                                .rank = pv.mw.markov_rank,
+                                .w_is_bf16 = @intFromBool(pv.mw.markov_is_bf16),
+                                .out_embed_f16 = 1,
+                                .pad0 = v_sz,
+                            });
+                            try pv.sub(self.device, pv.bk.argmax_pair_f32.?, .{ 1, 1, 1 }, .{ 256, 1, 1 }, abi.Hix2Ds41ArgmaxPairArgs{
+                                .logits_va = plrow_va,
+                                .out_vals_va = p.argmax_val_s.va,
+                                .out_ids_va = p.next_tok_s.va + tok_out_off,
+                                .m_tokens = 1,
+                                .vocab = v_loc,
+                            });
+                            val_vas[idx + 1] = p.argmax_val_s.va;
+                            id_vas[idx + 1] = p.next_tok_s.va + tok_out_off;
+                            vocab_offs[idx + 1] = @intCast(v_off);
+                        }
+                        try self.tp_group.?.argmaxF32Async(
+                            val_vas[0..n_ranks],
+                            id_vas[0..n_ranks],
+                            id_vas[0..n_ranks],
+                            vocab_offs[0..n_ranks],
+                            1,
+                            self.tp_queues[0..n_ranks],
+                            null,
+                        );
+                    } else {
+                        try self.sub(self.bk.argmax_f32, .{ 1, 1, 1 }, .{ 256, 1, 1 }, abi.Hix2Ds41ArgmaxArgs{
+                            .logits_va = lrow_va,
+                            .out_ids_va = self.next_tok_s.va + @as(u64, bi + 1) * 4,
+                            .m_tokens = 1,
+                            .vocab = v_sz,
+                        });
+                    }
                 }
                 try self.sub(self.mk.confidence, .{ b, 1, 1 }, .{ 256, 1, 1 }, abi.Hix2Ds41DsparkConfidenceArgs{
                     .hidden_va = self.hidden_pre_va,
@@ -3303,16 +3305,35 @@ pub const MtpRuntime = struct {
                     .rank = self.mw.markov_rank,
                     .w_dtype = self.mw.confidence_w_dtype,
                 });
-                try self.device.endGraphCapture(self.q);
+                for (0..cap_count) |ri| {
+                    try self.device.endGraphCapture(cap_queues[ri]);
+                }
                 cap_count = 0;
                 capturing = false;
             } else {
                 self.patchDraftGraphAt(0, m_kv, main_pos, draft_pos);
+                if (is_ep) {
+                    for (self.peers, 0..) |_, idx| {
+                        self.patchDraftGraphAt(idx + 1, peer_kvs[idx].?, main_pos, draft_pos);
+                    }
+                }
             }
-            const g0_ptrs = [_]*const aql_graph.AqlGraph{&(self.draft_graphs[0].?)};
-            try aql_graph.validateMultiRankGraphsNonEmpty(&g0_ptrs, self.enforce_zero_eager_decode);
-            try self.device.replayGraph(self.q, g0_ptrs[0], self.sig);
+            var g_ptrs: [abi.HIX2_TP_MAX_WORLD]*const aql_graph.AqlGraph = undefined;
+            for (0..n_ranks) |ri| g_ptrs[ri] = &(self.draft_graphs[ri].?);
+            try aql_graph.validateMultiRankGraphsNonEmpty(g_ptrs[0..n_ranks], self.enforce_zero_eager_decode);
+            try self.device.replayGraph(self.q, g_ptrs[0], self.sig);
+            if (is_ep) {
+                self.device.flushQueue(self.q);
+                for (self.peers, 0..) |*p, idx| {
+                    try self.device.replayGraph(p.q, g_ptrs[idx + 1], p.sig);
+                    self.device.flushQueue(p.q);
+                }
+            }
             try self.device.waitSignal(self.q, self.sig, 60_000_000_000);
+            if (is_ep) {
+                for (self.peers) |*p| try self.device.waitSignal(p.q, p.sig, 60_000_000_000);
+                if (self.tp_group) |tp| try tp.checkAbort();
+            }
             try self.scratch.copyOut(self.device, std.mem.sliceAsBytes(out.tokens[0..b]), .{
                 .va = self.next_tok_s.va + 4,
                 .offset = self.next_tok_s.offset + 4,
@@ -4416,6 +4437,7 @@ test "deepseek41 TP=8 EP draftBlockEx captures and replays all 8 AQL graphs (gre
     tp_g.ar_coded_u4_f16 = @splat(fake_kd);
     tp_g.ar_coded_u4_bf16 = @splat(fake_kd);
     tp_g.ar_hier_f16 = @splat(null);
+    tp_g.argmax_f32 = @splat(fake_kd);
     tp_g.queues = queues;
     tp_g.sigs = sigs;
     for (0..8) |ri| {
@@ -4532,30 +4554,30 @@ test "deepseek41 TP=8 EP draftBlockEx captures and replays all 8 AQL graphs (gre
     defer rt.deinit();
 
     var prng: u64 = 12345;
-    // Greedy TP=8 EP head_sharded: call 1 captures 8 body + 24 markov + 1 conf = 33 graphs, call 2 replays all 33.
+    // Greedy TP=8 EP head_sharded: fuses body + sharded LM head + 3 Markov + P2P argmaxF32Async + conf into 8 graphs total (0 extra host round-trips).
     _ = try rt.draftBlockEx(&kvs[0], &peer_kvs, 7, 0x3000, &peer_embed_vas, false, 0x4000, &peer_head_vas, false, .{}, &prng, null);
     try std.testing.expectEqual(@as(usize, 0), mst.eager_submits);
-    try std.testing.expectEqual(@as(usize, 33), mst.begin_count);
-    try std.testing.expectEqual(@as(usize, 33), mst.end_count);
-    try std.testing.expectEqual(@as(usize, 33), mst.replay_count);
+    try std.testing.expectEqual(@as(usize, 8), mst.begin_count);
+    try std.testing.expectEqual(@as(usize, 8), mst.end_count);
+    try std.testing.expectEqual(@as(usize, 8), mst.replay_count);
     for (0..8) |ri| {
-        const expected: usize = if (ri == 0) 5 else 4;
-        try std.testing.expectEqual(expected, mst.replays_by_dev[ri]);
+        try std.testing.expectEqual(@as(usize, 1), mst.replays_by_dev[ri]);
     }
     kvs[0].next_main_pos = 5;
     _ = try rt.draftBlockEx(&kvs[0], &peer_kvs, 9, 0x3000, &peer_embed_vas, false, 0x4000, &peer_head_vas, false, .{}, &prng, null);
     try std.testing.expectEqual(@as(usize, 0), mst.eager_submits);
-    try std.testing.expectEqual(@as(usize, 33), mst.begin_count);
-    try std.testing.expectEqual(@as(usize, 66), mst.replay_count);
+    try std.testing.expectEqual(@as(usize, 8), mst.begin_count);
+    try std.testing.expectEqual(@as(usize, 16), mst.replay_count);
 
-    // Sampled + out_draft_logits TP=8 EP head_sharded: re-captures 33 graphs and replays with zero eager submits.
+    // Sampled + out_draft_logits TP=8 EP head_sharded: re-captures 33 segmented graphs (8 body + 24 markov + 1 conf) and replays with zero eager submits.
     const draft_logits = try allocator.alloc(f32, 3 * 128);
     defer allocator.free(draft_logits);
     const sampled_params: api.SamplingParams = .{ .temperature = 0.8, .top_p = 0.9 };
     _ = try rt.draftBlockEx(&kvs[0], &peer_kvs, 11, 0x3000, &peer_embed_vas, false, 0x4000, &peer_head_vas, false, sampled_params, &prng, draft_logits);
     try std.testing.expectEqual(@as(usize, 0), mst.eager_submits);
-    try std.testing.expectEqual(@as(usize, 66), mst.begin_count);
-    try std.testing.expectEqual(@as(usize, 99), mst.replay_count);
+    try std.testing.expectEqual(@as(usize, 41), mst.begin_count);
+    try std.testing.expectEqual(@as(usize, 41), mst.end_count);
+    try std.testing.expectEqual(@as(usize, 49), mst.replay_count);
 
     // enforce_zero_eager_decode rejects fallback when markov_bias_step is missing.
     rt.mk.markov_bias_step = null;
@@ -4563,4 +4585,71 @@ test "deepseek41 TP=8 EP draftBlockEx captures and replays all 8 AQL graphs (gre
         error.EagerDecodeForbidden,
         rt.draftBlockEx(&kvs[0], &peer_kvs, 11, 0x3000, &peer_embed_vas, false, 0x4000, &peer_head_vas, false, .{}, &prng, null),
     );
+
+    // Greedy TP=8 EP non-head_sharded: fuses Markov+argmax+confidence into rank 0 body graph (8 graphs total, 0 extra round-trips).
+    rt.head_sharded = false;
+    rt.head_vocab_local = mc.vocab_size;
+    rt.mk.markov_bias_step = fake_kd;
+    const pre_begin = mst.begin_count;
+    const pre_end = mst.end_count;
+    const pre_replay = mst.replay_count;
+    _ = try rt.draftBlockEx(&kvs[0], &peer_kvs, 13, 0x3000, &peer_embed_vas, false, 0x4000, &.{}, false, .{}, &prng, null);
+    try std.testing.expectEqual(@as(usize, 0), mst.eager_submits);
+    try std.testing.expectEqual(pre_begin + 8, mst.begin_count);
+    try std.testing.expectEqual(pre_end + 8, mst.end_count);
+    try std.testing.expectEqual(pre_replay + 8, mst.replay_count);
+}
+
+test "deepseek41 selectDraftMoeDispatch chooses 16x128 when aligned and falls back safely" {
+    const fake_kd: hal.KernelDesc = .{ .module_idx = 0, .symbol_ptr = 1, .kernarg_size = 64, .group_segment_size = 0, .private_segment_size = 0, .hidden_offset = null, .vgpr_count = 16 };
+    var mk: MtpKernels = .{
+        .mxfp8_gemv = fake_kd,
+        .mxfp8_gemv_fast = null,
+        .mxfp8_gemv_fast_w1 = null,
+        .mxfp8_gemv_m8 = null,
+        .mxfp8_gemv_m8_w1 = null,
+        .mxfp8_gemm = fake_kd,
+        .mxfp8_gemm_64 = null,
+        .mxfp4_gemv = fake_kd,
+        .mxfp4_gemv_m8 = null,
+        .mxfp4_gemm = fake_kd,
+        .mxfp4_gemm_64 = null,
+        .mxfp4_moe_gemv = fake_kd,
+        .mxfp4_moe_gemm = fake_kd,
+        .mxfp4_moe_gemm_16x128 = fake_kd,
+        .mxfp8_moe_gemv = fake_kd,
+        .mxfp8_moe_gemm = fake_kd,
+        .mxfp8_moe_gemm_16x128 = fake_kd,
+        .mxfp8_wo_a_gemv = null,
+        .mxfp8_wo_a_gemm = null,
+        .concat_taps = fake_kd,
+        .kv_commit = fake_kd,
+        .sparse_attn = fake_kd,
+        .sparse_attn_mqa = null,
+        .markov_bias = fake_kd,
+        .markov_bias_step = fake_kd,
+        .confidence = fake_kd,
+        .mxfp_moe_sort = fake_kd,
+        .safe_scale_f32_to_f16 = fake_kd,
+    };
+
+    const d4 = selectDraftMoeDispatch(&mk, true, 6, 48, 32, 5120, 1536, 4096, 4096);
+    try std.testing.expect(d4.use_16x128);
+    try std.testing.expectEqual(@as(u32, 16), d4.block_m);
+    try std.testing.expectEqual(@as(u32, 35), d4.max_blocks);
+
+    const d8 = selectDraftMoeDispatch(&mk, false, 6, 48, 64, 5120, 1536, 4096, 4096);
+    try std.testing.expect(d8.use_16x128);
+    try std.testing.expectEqual(@as(u32, 16), d8.block_m);
+    try std.testing.expectEqual(@as(u32, 51), d8.max_blocks);
+
+    // Fallback on b=1, unaligned K/inter, unaligned stride, or missing kernel.
+    try std.testing.expect(!selectDraftMoeDispatch(&mk, true, 1, 8, 32, 5120, 1536, 4096, 4096).use_16x128);
+    try std.testing.expect(!selectDraftMoeDispatch(&mk, true, 6, 48, 32, 5120, 1520, 4096, 4096).use_16x128);
+    try std.testing.expect(!selectDraftMoeDispatch(&mk, false, 6, 48, 32, 5120, 1536, 4098, 4096).use_16x128);
+    mk.mxfp4_moe_gemm_16x128 = null;
+    const fb = selectDraftMoeDispatch(&mk, true, 6, 48, 32, 5120, 1536, 4096, 4096);
+    try std.testing.expect(!fb.use_16x128);
+    try std.testing.expectEqual(@as(u32, 4), fb.block_m);
+    try std.testing.expectEqual(@as(u32, 37), fb.max_blocks);
 }

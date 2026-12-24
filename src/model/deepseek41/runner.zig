@@ -796,6 +796,7 @@ pub const Ds41Kernels = struct {
     v6_gemv_a8_cid6_soa_m4: ?hal.KernelDesc = null,
     v6_gemv_a8_cid6_soa_m8: ?hal.KernelDesc = null,
     v6_gemv_a8_cid6_soa_grouped: ?hal.KernelDesc = null,
+    v6_gemv_a8_soa_fast_grouped: ?hal.KernelDesc = null,
     v6_gemv_a8_plain8_soa_m4: ?hal.KernelDesc = null,
     v6_gemv_a8_plain8_soa_m8: ?hal.KernelDesc = null,
     v6_gemm_a8_bm16: ?hal.KernelDesc = null,
@@ -816,6 +817,8 @@ pub const Ds41Kernels = struct {
     v6_pf_dot4_32x128x64_blk: ?hal.KernelDesc = null,
     v6_pf_dot4_32x128x64_soa: ?hal.KernelDesc = null,
     v6_pf_dot4_32x128x64_soa_fast: ?hal.KernelDesc = null,
+    v6_pf_dot4_32x128x64_soa_fast_dual: ?hal.KernelDesc = null,
+    v6_pf_dot4_64x128x64_soa_fast: ?hal.KernelDesc = null,
     v6_pf_dot4_32x128x64_cid2: ?hal.KernelDesc = null,
     v6_pf_dot4_32x128x64_cid5: ?hal.KernelDesc = null,
     v6_pf_dot4_32x128x64_cid6: ?hal.KernelDesc = null,
@@ -976,6 +979,8 @@ pub const Ds41Kernels = struct {
             out.v6_pf_dot4_32x128x64_blk = device.getKernel(v6_mod, "hix2_v6_pf_dot4_32x128x64_blk") catch null;
             out.v6_pf_dot4_32x128x64_soa = device.getKernel(v6_mod, "hix2_v6_pf_dot4_32x128x64_soa") catch null;
             out.v6_pf_dot4_32x128x64_soa_fast = device.getKernel(v6_mod, "hix2_v6_pf_dot4_32x128x64_soa_fast") catch null;
+            out.v6_pf_dot4_32x128x64_soa_fast_dual = device.getKernel(v6_mod, "hix2_v6_pf_dot4_32x128x64_soa_fast_dual") catch null;
+            out.v6_pf_dot4_64x128x64_soa_fast = device.getKernel(v6_mod, "hix2_v6_pf_dot4_64x128x64_soa_fast") catch null;
             out.v6_pf_dot4_32x128x64_cid2 = device.getKernel(v6_mod, "hix2_v6_pf_dot4_32x128x64_cid2") catch null;
             out.v6_pf_dot4_32x128x64_cid5 = device.getKernel(v6_mod, "hix2_v6_pf_dot4_32x128x64_cid5") catch null;
             out.v6_pf_dot4_32x128x64_cid6 = device.getKernel(v6_mod, "hix2_v6_pf_dot4_32x128x64_cid6") catch null;
@@ -1001,6 +1006,7 @@ pub const Ds41Kernels = struct {
                 out.v6_gemv_a8_cid6_soa_m4 = device.getKernel(v6_mod, "hix2_v6_gemv_a8_cid6_soa_m4") catch null;
                 out.v6_gemv_a8_cid6_soa_m8 = device.getKernel(v6_mod, "hix2_v6_gemv_a8_cid6_soa_m8") catch null;
                 out.v6_gemv_a8_cid6_soa_grouped = device.getKernel(v6_mod, "hix2_v6_gemv_a8_cid6_soa_grouped") catch null;
+                out.v6_gemv_a8_soa_fast_grouped = device.getKernel(v6_mod, "hix2_v6_gemv_a8_soa_fast_grouped") catch null;
                 out.v6_gemv_a8_plain8_soa_m4 = try device.getKernel(v6_mod, "hix2_v6_gemv_a8_plain8_soa_m4");
                 out.v6_gemv_a8_plain8_soa_m8 = try device.getKernel(v6_mod, "hix2_v6_gemv_a8_plain8_soa_m8");
                 out.v6_gemm_a8_bm16 = try device.getKernel(v6_mod, "hix2_v6_gemm_a8_bm16");
@@ -1236,6 +1242,7 @@ pub const Runner = struct {
     next_verify_graph_slot: usize = 0,
     mega_sessions: [8]MegaKvSessionSet = @splat(.{}),
     next_mega_slot: usize = 0,
+    total_megakernel_steps: u64 = 0,
 
     pub fn sharedInterDim(mc: *const model_config.ModelConfig) u32 {
         return if (mc.shared_expert_intermediate_size > 0) mc.shared_expert_intermediate_size else mc.intermediate_size;
@@ -1385,8 +1392,8 @@ pub const Runner = struct {
         tot += h * 2 + 256; // hidden_last
         const verify_cap: usize = if (has_mtp) mtp_mod.MAX_DRAFT_BLOCK + 1 else 1;
         const head_vocab_loc: usize = if (plan.head_sharded) mc.vocab_size / @max(tp_world, 1) else if (tp_rank == 0) mc.vocab_size else 0;
+        tot += verify_cap * h * 2 + 256; // hidden_last verify extension (all ranks for mega HIX2_DSV41_MEGA=1)
         if (head_vocab_loc > 0) {
-            tot += verify_cap * h * 2 + 256; // hidden_last verify extension
             tot += verify_cap * head_vocab_loc * 4 + 256; // logits f32
             tot += verify_cap * 4 + 64; // argmax_val_s
         }
@@ -1650,7 +1657,7 @@ pub const Runner = struct {
             const routed_out_va = (try arena.alloc(m * tk * h * 2, 256)).va;
             const shared_out_va = (try arena.alloc(m * h * 2, 256)).va;
             const head_vocab_loc: usize = w_r.tp_plan.head_vocab_local;
-            const hidden_last_va = (try arena.alloc((if (head_vocab_loc > 0) verify_cap else 1) * h * 2, 256)).va;
+            const hidden_last_va = (try arena.alloc(verify_cap * h * 2, 256)).va;
             const logits_s: VramSlice = if (head_vocab_loc > 0) try arena.alloc(verify_cap * head_vocab_loc * 4, 256) else .{ .va = 0, .offset = 0, .size = 0 };
             const argmax_val_s: VramSlice = if (head_vocab_loc > 0) try arena.alloc(verify_cap * 4 + 64, 64) else .{ .va = 0, .offset = 0, .size = 0 };
             const next_tok_s = try arena.alloc(verify_cap * 4 + 64, 64);
@@ -2399,6 +2406,101 @@ pub const Runner = struct {
         try mtp_mod.launchMxfp8Matmul(self.device, rk.q, &rk.mk_opt.?, el.wkv, rk.engram_emb_va, m_tokens, dst_kv_va);
     }
 
+    fn launchEngramSdot4IslandAllRanks(
+        self: *Runner,
+        li: usize,
+        m_tokens: u32,
+        engram_buf_idx: u1,
+    ) !bool {
+        if (self.is_metal) return false;
+        const tp = if (self.tp_group) |*t| t else return false;
+        const w = self.ranks.len;
+        if (w < 2 or w > abi.HIX2_TP_MAX_WORLD) return false;
+        const el0 = self.ranks[0].w.layers[li].engram orelse return false;
+        if (el0.wkv.is_mxfp4 or el0.wkv.group_size != 32 or (el0.wkv.k_cols & 31) != 0) return false;
+        const er0 = self.ranks[0].w.engram orelse return false;
+        const n_cols: u32 = @intCast(er0.layout.layers[el0.slot].n_hash_cols);
+        const q_bytes: usize = @as(usize, m_tokens) * n_cols * el0.embed_head_dim;
+        const sc_bytes: usize = @as(usize, m_tokens) * n_cols * (el0.embed_head_dim >> 5);
+        const q_u32: usize = q_bytes >> 2;
+        const sc_u32: usize = sc_bytes >> 2;
+        if (!tp_group_mod.TpGroup.shouldUseIslandHostGather(
+            tp.host_mailbox,
+            tp.ag_island_u32[0] != null,
+            tp.hier_mode,
+            tp.world,
+            tp.hier_group_size,
+            q_u32,
+            tp.max_bytes,
+        )) return false;
+
+        const gather_sc = tp_group_mod.TpGroup.shouldUseIslandHostGather(
+            tp.host_mailbox,
+            tp.ag_island_u32[0] != null,
+            tp.hier_mode,
+            tp.world,
+            tp.hier_group_size,
+            sc_u32,
+            tp.max_bytes,
+        );
+
+        var src_q_vas: [abi.HIX2_TP_MAX_WORLD]u64 = undefined;
+        var dst_q_vas: [abi.HIX2_TP_MAX_WORLD]u64 = undefined;
+        var src_sc_vas: [abi.HIX2_TP_MAX_WORLD]u64 = undefined;
+        var dst_sc_vas: [abi.HIX2_TP_MAX_WORLD]u64 = undefined;
+        var sc_offs: [abi.HIX2_TP_MAX_WORLD]usize = undefined;
+        for (self.ranks, 0..) |*rk, ri| {
+            const el = rk.w.layers[li].engram orelse return false;
+            if (el.wkv.is_mxfp4 or el.wkv.group_size != 32 or el.wkv.k_cols != el0.wkv.k_cols or el.embed_head_dim != el0.embed_head_dim or el.slot != el0.slot) return false;
+            const mk = if (rk.mk_opt) |*m| m else return false;
+            if (mk.mxfp8_w8a8_sdot4_64x128 == null) return false;
+            const raw_q_sl = rk.engram_raw_q_s[engram_buf_idx][el.slot];
+            const raw_sc_sl = rk.engram_raw_sc_s[engram_buf_idx][el.slot];
+            const sc_off = engramSdot4StagingScOff(m_tokens, n_cols, el.embed_head_dim, el.wkv.k_cols, raw_q_sl.size, raw_sc_sl.size, rk.engram_emb_size) orelse return false;
+            if (!gather_sc and rk.engram_copy_k == null) return false;
+            if (((raw_q_sl.va | rk.engram_emb_va | raw_sc_sl.va | (rk.engram_emb_va + sc_off)) & 15) != 0) return false;
+            if (raw_q_sl.va == rk.engram_emb_va or raw_sc_sl.va == rk.engram_emb_va + sc_off) return false;
+            src_q_vas[ri] = raw_q_sl.va;
+            dst_q_vas[ri] = rk.engram_emb_va;
+            src_sc_vas[ri] = raw_sc_sl.va;
+            dst_sc_vas[ri] = rk.engram_emb_va + sc_off;
+            sc_offs[ri] = sc_off;
+        }
+
+        try tp.islandHostGatherU32Async(src_q_vas[0..w], dst_q_vas[0..w], q_u32, self.tp_queues[0..w]);
+        if (gather_sc) {
+            try tp.islandHostGatherU32Async(src_sc_vas[0..w], dst_sc_vas[0..w], sc_u32, self.tp_queues[0..w]);
+        } else {
+            const sc_grid: u32 = @min((@as(u32, @intCast(sc_u32)) + 1023) / 1024, 1024);
+            for (self.ranks, 0..) |*rk, ri| {
+                try self.sub(rk, rk.engram_copy_k.?, .{ sc_grid, 1, 1 }, .{ 256, 1, 1 }, abi.Hix2CopyBytesU32Args{
+                    .src_va = src_sc_vas[ri],
+                    .dst_va = dst_sc_vas[ri],
+                    .count_u32 = @intCast(sc_u32),
+                    .pad = 0,
+                });
+            }
+        }
+
+        for (self.ranks, 0..) |*rk, ri| {
+            const el = rk.w.layers[li].engram.?;
+            const dst_kv_va = if (el.wkv_sharded) rk.engram_kv_shard_va else rk.engram_kv_va;
+            const ok = try mtp_mod.launchMxfp8W8a8Sdot4Matmul(
+                self.device,
+                rk.q,
+                &rk.mk_opt.?,
+                el.wkv,
+                rk.engram_emb_va,
+                rk.engram_emb_va + sc_offs[ri],
+                m_tokens,
+                el.embed_head_dim,
+                dst_kv_va,
+            );
+            if (!ok) return error.MissingKernel;
+        }
+        return true;
+    }
+
     pub fn selectMhcGatesP1Chunks(live_cus: u32, m_tokens: u32, hidden: u32) u32 {
         const cus = @max(@as(u32, 1), live_cus);
         const m_tiles = (m_tokens + 31) / 32;
@@ -2416,7 +2518,7 @@ pub const Runner = struct {
         args: abi.Hix2Ds41MhcGatesSplitArgs,
     ) !void {
         if (!self.is_metal and self.mhc_tile_mode != .off) {
-            if (m_tokens >= 8) {
+            if (m_tokens >= 4) {
                 if (rk.k.mhc_gates_p1_gemm) |kg| {
                     var g_args = args;
                     const n_chunks = selectMhcGatesP1Chunks(rk.live_cus, m_tokens, args.hidden);
@@ -3062,6 +3164,21 @@ pub const Runner = struct {
                 if (is_plain8_bm64) {
                     // Use proven BK=128 bm64_bn128_plain8 (1.70 ms @ m=2048, 0.124 ms @ m=47 vs 4.73 ms / 0.166 ms for 64x128x64_plain8).
                     try self.sub(rk, rk.k.v6_gemm_a8_bm64_bn128_plain8.?, .{ (r + 127) / 128, (m_tokens + 63) / 64, 1 }, .{ 256, 1, 1 }, mm);
+                } else if (!use_w4a4_now and
+                    canUseDirectDenseSoaFast(hm.desc, m_tokens, r, k_cols) and
+                    rk.k.v6_pf_dot4_32x128x64_soa != null)
+                {
+                    // Direct-decode uniform non-plain8 Hi2 V6 SoA ({1,2,5,6,17,33}) in dense mode (cta_info_va==0),
+                    // eliminating two-pass v6_decode_i8_soa_coop -> w_i8_pf_va -> v6_pf_dot4_64x128x64 HBM round-trips.
+                    try self.submitRdnaMoe32x128Soa(
+                        rk,
+                        mm,
+                        (r + 127) / 128,
+                        (m_tokens + 31) / 32,
+                        weights_mod.hi2DescCidMaskBit(hm.desc),
+                        false,
+                        false,
+                    );
                 } else if (two_pass_k != null and dec_pass_k != null) {
                     const max_chunk_rows: u32 = @min(@max(self.rcfg.nax_row_chunk, 2048), 2048);
                     const n_kt = k_cols / 16;
@@ -3820,10 +3937,20 @@ pub const Runner = struct {
                         .pad = 2,
                     };
                     try self.sub(rk, rk.k.qwen4_moe_group_small_m.?, .{ 1, 1, 1 }, .{ 64, 1, 1 }, ga);
+                    const k_fast_grp_mask: u64 = (@as(u64, 1) << 1) | (@as(u64, 1) << 2) | (@as(u64, 1) << 5) |
+                        (@as(u64, 1) << 6) | (@as(u64, 1) << 17) | (@as(u64, 1) << 33);
+                    const w13_mask = eb.w1_cid_mask | eb.w3_cid_mask;
                     const use_cid6_grp = eb.all_soa and !eb.has_cb3 and !eb.has_blk_scales and
-                        eb.desc0_w1.uniform_cid == 6 and rk.k.v6_gemv_a8_cid6_soa_grouped != null;
-                    const grp_k = if (use_cid6_grp) rk.k.v6_gemv_a8_cid6_soa_grouped.? else rk.k.v6_gemv_a8_grouped.?;
-                    const grp_bx: u32 = if (use_cid6_grp) 128 else 256;
+                        w13_mask == (@as(u64, 1) << 6) and rk.k.v6_gemv_a8_cid6_soa_grouped != null;
+                    const use_fast_grp = !use_cid6_grp and eb.all_soa and !eb.has_cb3 and !eb.has_blk_scales and
+                        w13_mask != 0 and (w13_mask & ~k_fast_grp_mask) == 0 and rk.k.v6_gemv_a8_soa_fast_grouped != null;
+                    const grp_k = if (use_cid6_grp)
+                        rk.k.v6_gemv_a8_cid6_soa_grouped.?
+                    else if (use_fast_grp)
+                        rk.k.v6_gemv_a8_soa_fast_grouped.?
+                    else
+                        rk.k.v6_gemv_a8_grouped.?;
+                    const grp_bx: u32 = if (use_cid6_grp or use_fast_grp) 128 else 256;
                     const slc1: u32 = hi2_cache_hint.hi2V6CacheHintBitsWithMode(
                         rk.arch_spec_v,
                         m_tokens,
@@ -3946,9 +4073,16 @@ pub const Runner = struct {
                     }
 
                     const use_cid6_grp2 = eb.all_soa and !eb.has_cb3 and !eb.has_blk_scales and
-                        eb.desc0_w2.uniform_cid == 6 and rk.k.v6_gemv_a8_cid6_soa_grouped != null;
-                    const grp_k2 = if (use_cid6_grp2) rk.k.v6_gemv_a8_cid6_soa_grouped.? else rk.k.v6_gemv_a8_grouped.?;
-                    const grp_bx2: u32 = if (use_cid6_grp2) 128 else 256;
+                        eb.w2_cid_mask == (@as(u64, 1) << 6) and rk.k.v6_gemv_a8_cid6_soa_grouped != null;
+                    const use_fast_grp2 = !use_cid6_grp2 and eb.all_soa and !eb.has_cb3 and !eb.has_blk_scales and
+                        eb.w2_cid_mask != 0 and (eb.w2_cid_mask & ~k_fast_grp_mask) == 0 and rk.k.v6_gemv_a8_soa_fast_grouped != null;
+                    const grp_k2 = if (use_cid6_grp2)
+                        rk.k.v6_gemv_a8_cid6_soa_grouped.?
+                    else if (use_fast_grp2)
+                        rk.k.v6_gemv_a8_soa_fast_grouped.?
+                    else
+                        rk.k.v6_gemv_a8_grouped.?;
+                    const grp_bx2: u32 = if (use_cid6_grp2 or use_fast_grp2) 128 else 256;
                     const g2 = abi.Hix2V5GemvA8GroupedArgs{
                         .x_i8_va = rk.x_i8_va,
                         .x_sc_va = rk.x_sc_va,
@@ -4007,18 +4141,28 @@ pub const Runner = struct {
                     };
                     const gx13: u32 = if (use_bn128) (inter_loc + 127) / 128 else max_ctas;
                     const gy13: u32 = if (use_bn128) max_ctas else (inter_loc + 15) / 16;
-                    if (use_pf_32x128_soa) {
-                        try self.submitRdnaMoe32x128Soa(rk, mm1, gx13, max_ctas, eb.w1_cid_mask, eb.has_cb3, eb.has_blk_scales);
-                    } else {
-                        try self.sub(rk, gk, .{ gx13, gy13, 1 }, .{ blk, 1, 1 }, mm1);
-                    }
-
                     var mm3 = mm1;
                     mm3.descs_va = eb.w3_descs_va;
                     mm3.out_va = rk.up_buf_va;
-                    if (use_pf_32x128_soa) {
+                    const k_dual_fast_mask: u64 = (@as(u64, 1) << 1) | (@as(u64, 1) << 2) | (@as(u64, 1) << 5) |
+                        (@as(u64, 1) << 6) | (@as(u64, 1) << 17) | (@as(u64, 1) << 33);
+                    const w13_dual_mask = eb.w1_cid_mask | eb.w3_cid_mask;
+                    const use_hybrid_dual_w13 = use_pf_32x128_soa and !eb.has_cb3 and !eb.has_blk_scales and
+                        w13_dual_mask != 0 and (w13_dual_mask & ~k_dual_fast_mask) == 0 and
+                        rk.k.v6_pf_dot4_64x128x64_soa_fast != null and rk.k.v6_pf_dot4_32x128x64_soa_fast_dual != null;
+                    if (use_hybrid_dual_w13) {
+                        const d13 = abi.Hix2V6GemmA8DualArgs{
+                            .base = mm1,
+                            .descs3_va = eb.w3_descs_va,
+                            .out3_va = rk.up_buf_va,
+                        };
+                        try self.sub(rk, rk.k.v6_pf_dot4_64x128x64_soa_fast.?, .{ 2 * gx13, max_ctas, 1 }, .{ 256, 1, 1 }, d13);
+                        try self.sub(rk, rk.k.v6_pf_dot4_32x128x64_soa_fast_dual.?, .{ 2 * gx13, max_ctas, 1 }, .{ 256, 1, 1 }, d13);
+                    } else if (use_pf_32x128_soa) {
+                        try self.submitRdnaMoe32x128Soa(rk, mm1, gx13, max_ctas, eb.w1_cid_mask, eb.has_cb3, eb.has_blk_scales);
                         try self.submitRdnaMoe32x128Soa(rk, mm3, gx13, max_ctas, eb.w3_cid_mask, eb.has_cb3, eb.has_blk_scales);
                     } else {
+                        try self.sub(rk, gk, .{ gx13, gy13, 1 }, .{ blk, 1, 1 }, mm1);
                         try self.sub(rk, gk, .{ gx13, gy13, 1 }, .{ blk, 1, 1 }, mm3);
                     }
 
@@ -4092,7 +4236,18 @@ pub const Runner = struct {
                     };
                     const gx2: u32 = if (use_bn128) (h + 127) / 128 else max_ctas;
                     const gy2: u32 = if (use_bn128) max_ctas else (h + 15) / 16;
-                    if (use_pf_32x128_soa) {
+                    const use_hybrid_w2 = use_pf_32x128_soa and !eb.has_cb3 and !eb.has_blk_scales and
+                        eb.w2_cid_mask != 0 and (eb.w2_cid_mask & ~k_dual_fast_mask) == 0 and
+                        rk.k.v6_pf_dot4_64x128x64_soa_fast != null and rk.k.v6_pf_dot4_32x128x64_soa_fast_dual != null;
+                    if (use_hybrid_w2) {
+                        const d2 = abi.Hix2V6GemmA8DualArgs{
+                            .base = mm2,
+                            .descs3_va = 0,
+                            .out3_va = 0,
+                        };
+                        try self.sub(rk, rk.k.v6_pf_dot4_64x128x64_soa_fast.?, .{ gx2, max_ctas, 1 }, .{ 256, 1, 1 }, d2);
+                        try self.sub(rk, rk.k.v6_pf_dot4_32x128x64_soa_fast_dual.?, .{ gx2, max_ctas, 1 }, .{ 256, 1, 1 }, d2);
+                    } else if (use_pf_32x128_soa) {
                         try self.submitRdnaMoe32x128Soa(rk, mm2, gx2, max_ctas, eb.w2_cid_mask, eb.has_cb3, eb.has_blk_scales);
                     } else {
                         try self.sub(rk, gk, .{ gx2, gy2, 1 }, .{ blk, 1, 1 }, mm2);
@@ -4411,9 +4566,11 @@ pub const Runner = struct {
                     if (engram_async) |ea_st| {
                         if (ea_st.err != null or !ea_st.ready[el0_p.slot].load(.acquire)) break :prelaunch;
                     }
-                    for (self.ranks) |*rk| {
-                        const el = rk.w.layers[cand_li].engram.?;
-                        try self.launchEngramWkv(rk, el, m_tokens, engram_buf_idx);
+                    if (!try self.launchEngramSdot4IslandAllRanks(cand_li, m_tokens, engram_buf_idx)) {
+                        for (self.ranks) |*rk| {
+                            const el = rk.w.layers[cand_li].engram.?;
+                            try self.launchEngramWkv(rk, el, m_tokens, engram_buf_idx);
+                        }
                     }
                     engram_wkv_prelaunched_li = cand_li;
                 }
@@ -4445,7 +4602,12 @@ pub const Runner = struct {
                                 try ea_st.waitSlot(el.slot);
                             }
                         }
-                        try self.launchEngramWkv(rk, el, m_tokens, engram_buf_idx);
+                    }
+                    if (!try self.launchEngramSdot4IslandAllRanks(li, m_tokens, engram_buf_idx)) {
+                        for (self.ranks) |*rk| {
+                            const el = rk.w.layers[li].engram.?;
+                            try self.launchEngramWkv(rk, el, m_tokens, engram_buf_idx);
+                        }
                     }
                 }
                 if (el0.wkv_sharded and self.ranks.len > 1) {
@@ -6205,7 +6367,7 @@ pub const Runner = struct {
                             .has_prev = 0,
                         });
                     }
-                    try self.sub(rk, rk.k.router_gemm_i8.?, .{ (ne + 63) / 64, (m_tokens + 31) / 32, 1 }, .{ 256, 1, 1 }, abi.Hix2Ds41RouterGemmI8Args{
+                    try self.sub(rk, rk.k.router_gemm_i8.?, .{ (ne + 127) / 128, (m_tokens + 63) / 64, 1 }, .{ 256, 1, 1 }, abi.Hix2Ds41RouterGemmI8Args{
                         .x_i8_va = rk.router_x_i8_va,
                         .x_sc_va = rk.router_x_sc_va,
                         .gate_i8_va = lay.gate_i8_va,
@@ -7622,8 +7784,9 @@ pub const Runner = struct {
     ) !megakernel.StepResult {
         const mc = &self.ranks[0].w.mc;
         const nl: u32 = mc.num_hidden_layers;
-        const e0: u32 = if (mc.engram_layer_ids_len >= 1) mc.engram_layer_ids[0] else nl;
-        const e1: u32 = if (mc.engram_layer_ids_len >= 2) mc.engram_layer_ids[1] else nl;
+        const eng_ids = megakernel.resolveEngramLayerIds(mc);
+        const e0: u32 = @min(eng_ids.e0, nl);
+        const e1: u32 = @min(eng_ids.e1, nl);
         var segs = megakernel.planEngramSegments(nl, e0, e1, false, false);
         // External host Engram layers clear LAY_HAS_ENGRAM, so drop WAIT_ENGRAM.
         for (&segs) |*seg| seg.flags &= ~megakernel.SLICE_FLAG_WAIT_ENGRAM;
@@ -7668,6 +7831,17 @@ pub const Runner = struct {
         return res0;
     }
 
+    fn isMegaEnabled(self: *const Runner, kv: *const KvState) bool {
+        if (self.is_metal or kv.kv_ring_active) return false;
+        const rk0 = &self.ranks[0];
+        if (rk0.w.has_offloaded_moe or rk0.w.expert_pager != null) return false;
+        return switch (self.mega_mode) {
+            .off => false,
+            .on => true,
+            .auto => false,
+        };
+    }
+
     fn tryRunMegaDecodeM1(
         self: *Runner,
         kv: *KvState,
@@ -7676,7 +7850,7 @@ pub const Runner = struct {
         engram_buf_idx: u1,
         engram_ready: bool,
     ) !?u32 {
-        if (self.mega_mode != .on or self.is_metal or kv.kv_ring_active) return null;
+        if (!self.isMegaEnabled(kv)) return null;
         const ms = self.getOrInitMegaSessionSet(kv);
         if (ms.init_m1_failed) return null;
         if (ms.m1[0] == null) {
@@ -7726,6 +7900,7 @@ pub const Runner = struct {
         const toks = [_]u32{tok};
         if (ms.ext_engram_m1) {
             const res = try self.executeMegaExtEngramSlices(&ms.m1, &toks, start_pos, pkt_flags, engram_buf_idx);
+            self.total_megakernel_steps += 1;
             return res.preds[0];
         }
         var seqs: [abi.HIX2_TP_MAX_WORLD]u64 = @splat(0);
@@ -7738,6 +7913,7 @@ pub const Runner = struct {
             if (res.status != megakernel.STATUS_OK) return error.MegakernelAborted;
             if (ri == 0) res0 = res;
         }
+        self.total_megakernel_steps += 1;
         return res0.preds[0];
     }
 
@@ -7751,7 +7927,7 @@ pub const Runner = struct {
         engram_ready: bool,
         out_argmax: []u32,
     ) !bool {
-        if (self.mega_mode != .on or self.is_metal or kv.kv_ring_active) return false;
+        if (!self.isMegaEnabled(kv)) return false;
         if (tokens.len == 0 or tokens.len > 8) return false;
         const use_m6 = (tokens.len <= 6);
         const ms = self.getOrInitMegaSessionSet(kv);
@@ -7815,6 +7991,7 @@ pub const Runner = struct {
             if (ms.ext_engram_m6) {
                 const res = try self.executeMegaExtEngramSlices(&ms.m6, tokens, start_pos, pkt_flags, engram_buf_idx);
                 @memcpy(out_argmax, res.preds[0..tokens.len]);
+                self.total_megakernel_steps += 1;
                 return true;
             }
             for (self.ranks, 0..) |*rk, ri| {
@@ -7825,6 +8002,7 @@ pub const Runner = struct {
                 if (res.status != megakernel.STATUS_OK) return error.MegakernelAborted;
                 if (ri == 0) @memcpy(out_argmax, res.preds[0..tokens.len]);
             }
+            self.total_megakernel_steps += 1;
             return true;
         }
 
@@ -7878,6 +8056,7 @@ pub const Runner = struct {
         if (ms.ext_engram_m8) {
             const res = try self.executeMegaExtEngramSlices(&ms.m8, tokens, start_pos, pkt_flags, engram_buf_idx);
             @memcpy(out_argmax, res.preds[0..tokens.len]);
+            self.total_megakernel_steps += 1;
             return true;
         }
         for (self.ranks, 0..) |*rk, ri| {
@@ -7888,6 +8067,7 @@ pub const Runner = struct {
             if (res.status != megakernel.STATUS_OK) return error.MegakernelAborted;
             if (ri == 0) @memcpy(out_argmax, res.preds[0..tokens.len]);
         }
+        self.total_megakernel_steps += 1;
         return true;
     }
 
@@ -7945,7 +8125,7 @@ pub const Runner = struct {
             try rk.scratch_arena.copyIn(self.device, rk.ids_s, std.mem.sliceAsBytes(tokens));
         }
 
-        if (tokens.len == 1 and self.mega_mode == .on and !self.is_metal and !kv.kv_ring_active and !rk0.w.has_offloaded_moe and rk0.w.expert_pager == null) {
+        if (tokens.len == 1 and self.isMegaEnabled(kv)) {
             if (has_async) {
                 if (async_ptr) |ap| ap.join();
                 has_async = false;
@@ -8065,7 +8245,7 @@ pub const Runner = struct {
         }
         if (self.rcfg.enforce_zero_eager_decode and !self.is_metal and !use_graph and
             start_pos >= 2 and tokens.len <= mtp_mod.MAX_DRAFT_BLOCK + 1 and tokens.len <= kv.window_cap and
-            !(self.mega_mode == .on and !kv.kv_ring_active and !rk0.w.has_offloaded_moe and rk0.w.expert_pager == null and tokens.len <= 8))
+            !(self.isMegaEnabled(kv) and tokens.len <= 8))
         {
             return error.EagerDecodeForbidden;
         }
@@ -8074,7 +8254,7 @@ pub const Runner = struct {
             try rk.scratch_arena.copyIn(self.device, rk.ids_s, std.mem.sliceAsBytes(tokens));
         }
         const graph_taps = (self.dspark_taps_va != 0);
-        if (self.mega_mode == .on and !self.is_metal and !kv.kv_ring_active and !rk0.w.has_offloaded_moe and rk0.w.expert_pager == null and tokens.len <= 8) {
+        if (self.isMegaEnabled(kv) and tokens.len <= 8) {
             if (has_async) {
                 if (async_ptr) |ap| ap.join();
                 has_async = false;
@@ -8957,6 +9137,45 @@ test "deepseek41 TrellisMX config validation, scratch sizing, and AQL decode gra
     try std.testing.expectEqual(expected_idx_va, std.mem.readInt(u64, ka_buf[384 + @offsetOf(abi.Hix2V6PfDot4Args, "out_va") ..][0..8], .little));
 }
 
+test "deepseek41 isMegaEnabled keeps megakernel opt-in (.auto => false) and respects guards" {
+    var w0: weights_mod.DeepSeek41Weights = undefined;
+    w0.has_offloaded_moe = false;
+    w0.expert_pager = null;
+    var ranks: [1]RankState = undefined;
+    ranks[0].w = &w0;
+    ranks[0].is_rdna2 = true;
+    var kv: KvState = undefined;
+    kv.kv_ring_active = false;
+    var rn: Runner = undefined;
+    rn.is_metal = false;
+    rn.mega_mode = .auto;
+    rn.ranks = &ranks;
+
+    // Auto stays off on RDNA2 and non-RDNA2; explicit .on enables only when eligible.
+    try std.testing.expect(!rn.isMegaEnabled(&kv));
+    ranks[0].is_rdna2 = false;
+    try std.testing.expect(!rn.isMegaEnabled(&kv));
+    rn.mega_mode = .on;
+    try std.testing.expect(rn.isMegaEnabled(&kv));
+    ranks[0].is_rdna2 = true;
+    try std.testing.expect(rn.isMegaEnabled(&kv));
+    rn.mega_mode = .off;
+    try std.testing.expect(!rn.isMegaEnabled(&kv));
+
+    rn.mega_mode = .on;
+    rn.is_metal = true;
+    try std.testing.expect(!rn.isMegaEnabled(&kv));
+    rn.is_metal = false;
+    kv.kv_ring_active = true;
+    try std.testing.expect(!rn.isMegaEnabled(&kv));
+    kv.kv_ring_active = false;
+    w0.has_offloaded_moe = true;
+    try std.testing.expect(!rn.isMegaEnabled(&kv));
+    w0.has_offloaded_moe = false;
+    w0.expert_pager = @ptrFromInt(0x1000);
+    try std.testing.expect(!rn.isMegaEnabled(&kv));
+}
+
 test "deepseek41 deriveMhcNormSubChunk keeps res_va within LLC budget on gfx1030" {
     const v620 = arch_spec.specFor(.gfx1030);
     // V620 LLC threshold = 96 MiB; per-token FP32 res_va = 4 * 5120 * 4 = 81920 B.
@@ -9211,4 +9430,52 @@ test "deepseek41 TP=W mhc_gates sharding handles uneven tails, empty ranks, gati
     // 6. AllGather chunking handles tight max_bytes budgets cleanly.
     try std.testing.expectEqual(@as(usize, 2), computeIdxAllGatherChunks(251 * mhc_gates_cols, 16 * 1024));
     try std.testing.expectEqual(@as(usize, 1), computeIdxAllGatherChunks(251 * mhc_gates_cols, 32 * 1024));
+}
+
+pub fn canUseDirectDenseSoaFast(desc: abi.Hix2Hi2V6Desc, m_tokens: u32, r: u32, k_cols: u32) bool {
+    const k_direct_fast_mask: u64 = (@as(u64, 1) << 1) |
+        (@as(u64, 1) << 2) |
+        (@as(u64, 1) << 5) |
+        (@as(u64, 1) << 6) |
+        (@as(u64, 1) << 17) |
+        (@as(u64, 1) << 33);
+    if (m_tokens < 17) return false;
+    if ((desc.flags & abi.HIX2_HI2V6_FLAG_SOA) == 0) return false;
+    if ((desc.flags & abi.HIX2_HI2V6_FLAG_HAS_CB3) != 0) return false;
+    if (desc.blk_k != 0) return false;
+    if ((k_cols & 63) != 0 or r < 128 or (r & 127) != 0) return false;
+    if (desc.uniform_cid < 0) return false;
+    return (weights_mod.hi2DescCidMaskBit(desc) & k_direct_fast_mask) != 0;
+}
+
+test "canUseDirectDenseSoaFast gating" {
+    var d = std.mem.zeroes(abi.Hix2Hi2V6Desc);
+    d.flags = abi.HIX2_HI2V6_FLAG_SOA;
+    d.blk_k = 0;
+
+    for ([_]i32{ 1, 2, 5, 6, 17, 33 }) |cid| {
+        d.uniform_cid = cid;
+        try std.testing.expect(canUseDirectDenseSoaFast(d, 2048, 5120, 5120));
+        try std.testing.expect(canUseDirectDenseSoaFast(d, 17, 128, 64));
+    }
+
+    // Disallowed CIDs (plain8, mixed, or unsupported CID).
+    for ([_]i32{ -1, 0, 9, 18, 20, 23, 38, 63 }) |cid| {
+        d.uniform_cid = cid;
+        try std.testing.expect(!canUseDirectDenseSoaFast(d, 2048, 5120, 5120));
+    }
+
+    // Alignment, shape, and descriptor flags.
+    d.uniform_cid = 6;
+    try std.testing.expect(!canUseDirectDenseSoaFast(d, 16, 5120, 5120));
+    try std.testing.expect(!canUseDirectDenseSoaFast(d, 2048, 64, 5120));
+    try std.testing.expect(!canUseDirectDenseSoaFast(d, 2048, 5184, 5120));
+    try std.testing.expect(!canUseDirectDenseSoaFast(d, 2048, 5120, 5152));
+    d.blk_k = 64;
+    try std.testing.expect(!canUseDirectDenseSoaFast(d, 2048, 5120, 5120));
+    d.blk_k = 0;
+    d.flags = abi.HIX2_HI2V6_FLAG_SOA | abi.HIX2_HI2V6_FLAG_HAS_CB3;
+    try std.testing.expect(!canUseDirectDenseSoaFast(d, 2048, 5120, 5120));
+    d.flags = 0;
+    try std.testing.expect(!canUseDirectDenseSoaFast(d, 2048, 5120, 5120));
 }

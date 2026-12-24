@@ -91,7 +91,7 @@ void hix2_mxfp8_w8a16_gemm_64x128(Hix2Mxfp8GemmArgs args) {
     hix2_kir::kir_mxfp_gemm_64x128_impl<true>(args);
 }
 
-extern "C" __global__ __launch_bounds__(256)
+extern "C" __global__ __launch_bounds__(256, 2)
 void hix2_mxfp8_w8a8_sdot4_gemm_64x128(Hix2Mxfp8GemmArgs args) {
     hix2_kir::kir_mxfp8_w8a8_sdot4_gemm_64x128_impl(args);
 }
